@@ -32,7 +32,6 @@ func TestQCReviseTriageDecodeDefaultsAndExplicit(t *testing.T) {
 	require.NoError(t, err)
 	rt := w.planned.QC.ReviseTriage
 	require.NotNil(t, rt)
-	require.True(t, rt.Enabled)
 	require.Equal(t, "60s", rt.Timeout)
 	dur, err := rt.TimeoutDuration()
 	require.NoError(t, err)
@@ -50,7 +49,6 @@ func TestQCReviseTriageDecodeDefaultsAndExplicit(t *testing.T) {
   qc {
     criteria = { correctness = "ok" }
     revise_triage {
-      enabled          = false
       model_provider   = model_provider.fast
       model            = "fast-model"
       reasoning_effort = "low"
@@ -62,7 +60,6 @@ func TestQCReviseTriageDecodeDefaultsAndExplicit(t *testing.T) {
 	require.NoError(t, err)
 	rt = w.planned.QC.ReviseTriage
 	require.NotNil(t, rt)
-	require.False(t, rt.Enabled)
 	require.True(t, rt.ModelProviderSet)
 	require.Equal(t, "model_provider.fast", BlockAddress(rt.ModelProvider))
 	require.Equal(t, "fast-model", rt.Model)
@@ -92,6 +89,66 @@ func TestQCReviseTriageRejectsInvalidBoundsAndSchema(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+}
+
+func TestQCReviseTriageRejectsEnabledAttribute(t *testing.T) {
+	for name, body := range map[string]string{
+		"enabled true":  `revise_triage { enabled = true }`,
+		"enabled false": `revise_triage { enabled = false }`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := decodeQCWorker(t, "    criteria = { correctness = \"ok\" }\n    "+body, reviseTriageProviderVariables())
+			require.Error(t, err)
+			require.ErrorContains(t, err, `unsupported argument "enabled"`)
+		})
+	}
+}
+
+func TestQCReviseTriageDynamicBlockExpansion(t *testing.T) {
+	t.Run("zero elements disables triage", func(t *testing.T) {
+		w, err := decodeQCWorker(t, `    criteria = { correctness = "ok" }
+    dynamic "revise_triage" {
+      for_each = []
+      content {}
+    }`, reviseTriageProviderVariables())
+		require.NoError(t, err)
+		require.Nil(t, w.planned.QC.ReviseTriage)
+		require.NoError(t, w.validatePlannedReviseTriage())
+		settings, err := EffectiveReviseTriageSettings(w.planned)
+		require.NoError(t, err)
+		require.False(t, settings.Enabled)
+		require.False(t, settings.Configured)
+	})
+
+	t.Run("one element enables triage", func(t *testing.T) {
+		w, err := decodeQCWorker(t, `    criteria = { correctness = "ok" }
+    dynamic "revise_triage" {
+      for_each = [1]
+      content {
+        model_provider = model_provider.fast
+        timeout        = "30s"
+      }
+    }`, reviseTriageProviderVariables())
+		require.NoError(t, err)
+		require.NotNil(t, w.planned.QC.ReviseTriage)
+		require.Equal(t, "model_provider.fast", BlockAddress(w.planned.QC.ReviseTriage.ModelProvider))
+		require.Equal(t, "30s", w.planned.QC.ReviseTriage.Timeout)
+		require.NoError(t, w.validatePlannedReviseTriage())
+		settings, err := EffectiveReviseTriageSettings(w.planned)
+		require.NoError(t, err)
+		require.True(t, settings.Enabled)
+		require.True(t, settings.Configured)
+	})
+
+	t.Run("multiple elements rejected", func(t *testing.T) {
+		_, err := decodeQCWorker(t, `    criteria = { correctness = "ok" }
+    dynamic "revise_triage" {
+      for_each = [1, 2]
+      content {}
+    }`, reviseTriageProviderVariables())
+		require.Error(t, err)
+		require.ErrorContains(t, err, "qc supports at most one revise_triage block")
+	})
 }
 
 func TestQCReviseTriageEffectiveSettingsInheritanceAndValidation(t *testing.T) {
@@ -178,14 +235,15 @@ func TestQCReviseTriageEffectiveSettingsInheritanceAndValidation(t *testing.T) {
   qc {
     criteria = { correctness = "ok" }
     model_provider = null
-    revise_triage { enabled = false }
   }
 }`, reviseTriageProviderVariables())
 		require.NoError(t, err)
+		require.Nil(t, w.planned.QC.ReviseTriage)
 		require.NoError(t, w.validatePlannedReviseTriage())
 		settings, err := EffectiveReviseTriageSettings(w.planned)
 		require.NoError(t, err)
 		require.False(t, settings.Enabled)
+		require.False(t, settings.Configured)
 		require.Empty(t, settings.ModelProvider)
 		require.True(t, settings.ModelProviderScoped)
 	})
@@ -264,6 +322,7 @@ func TestDeferredQCReviseTriageUnknownProvider(t *testing.T) {
 	require.Contains(t, expr, "model_provider = module.front.out")
 	require.Contains(t, expr, `timeout = "30s"`)
 	require.Contains(t, expr, "max_output_tokens = 2048")
+	require.NotContains(t, expr, "enabled")
 	require.NoError(t, withBlock.validatePlannedReviseTriage())
 
 	withoutBlock, err := decodeWorkerHCL(t, `worker "w" {
@@ -280,9 +339,75 @@ func TestDeferredQCReviseTriageUnknownProvider(t *testing.T) {
 	require.NotContains(t, withoutBlock.WorkerConfig().DeferredExpression, "revise_triage")
 }
 
+func TestDeferredQCReviseTriageDynamicBlock(t *testing.T) {
+	t.Run("zero elements omits revise_triage from deferred expression", func(t *testing.T) {
+		w, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = module.front.out
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  qc {
+    criteria = { correctness = "ok" }
+    dynamic "revise_triage" {
+      for_each = []
+      content {}
+    }
+  }
+}`, deferredArbitratorVariables())
+		require.NoError(t, err)
+		require.NotContains(t, w.WorkerConfig().DeferredExpression, "revise_triage")
+		require.NoError(t, w.validatePlannedReviseTriage())
+	})
+
+	t.Run("one element writes revise_triage without enabled", func(t *testing.T) {
+		w, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = module.front.out
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  qc {
+    criteria = { correctness = "ok" }
+    dynamic "revise_triage" {
+      for_each = [1]
+      content {
+        model_provider = module.front.out
+        timeout        = "30s"
+      }
+    }
+  }
+}`, deferredArbitratorVariables())
+		require.NoError(t, err)
+		expr := w.WorkerConfig().DeferredExpression
+		require.Contains(t, expr, "revise_triage = {")
+		require.Contains(t, expr, `timeout = "30s"`)
+		require.NotContains(t, expr, "enabled")
+		require.NoError(t, w.validatePlannedReviseTriage())
+	})
+
+	t.Run("multiple elements rejected", func(t *testing.T) {
+		_, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = module.front.out
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  qc {
+    criteria = { correctness = "ok" }
+    dynamic "revise_triage" {
+      for_each = [1, 2]
+      content {}
+    }
+  }
+}`, deferredArbitratorVariables())
+		require.Error(t, err)
+		require.ErrorContains(t, err, "qc supports at most one revise_triage block")
+	})
+}
+
 func TestQCReviseTriageJSONAndCloneRoundTrip(t *testing.T) {
 	spec := &QCReviseTriageSpec{
-		Enabled:          true,
 		ModelProvider:    cty.ObjectVal(map[string]cty.Value{"address": cty.StringVal("model_provider.fast"), "kind": cty.StringVal("model_provider"), "name": cty.StringVal("fast")}),
 		ModelProviderSet: true,
 		Model:            "fast-model",
@@ -296,7 +421,6 @@ func TestQCReviseTriageJSONAndCloneRoundTrip(t *testing.T) {
 	var decoded QCConfig
 	require.NoError(t, json.Unmarshal(data, &decoded))
 	require.NotNil(t, decoded.ReviseTriage)
-	require.Equal(t, spec.Enabled, decoded.ReviseTriage.Enabled)
 	require.Equal(t, spec.ModelProviderSet, decoded.ReviseTriage.ModelProviderSet)
 	require.Equal(t, "model_provider.fast", BlockAddress(decoded.ReviseTriage.ModelProvider))
 	require.Equal(t, spec.Model, decoded.ReviseTriage.Model)

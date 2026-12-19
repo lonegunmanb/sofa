@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/lonegunmanb/golden"
@@ -15,6 +16,7 @@ func buildDeferredExpression(
 	block *golden.HclBlock,
 	imports map[string]ImportArtifact,
 	fallbacks []FallbackConfig,
+	triageMeta *deferredReviseTriageMeta,
 ) (string, error) {
 	var builder strings.Builder
 	builder.WriteString("{\n")
@@ -23,7 +25,7 @@ func buildDeferredExpression(
 	writeDeferredArtifacts(&builder, block)
 	writeDeferredImportArtifacts(&builder, block, imports)
 	writeDeferredToolUses(&builder, block)
-	writeDeferredQCSection(&builder, block)
+	writeDeferredQCSection(&builder, block, triageMeta)
 	writeDeferredFallbacks(&builder, block, fallbacks)
 	builder.WriteString("}\n")
 
@@ -88,14 +90,14 @@ func writeDeferredToolUses(builder *strings.Builder, block *golden.HclBlock) {
 	builder.WriteString("}\n")
 }
 
-func writeDeferredQCSection(builder *strings.Builder, block *golden.HclBlock) {
+func writeDeferredQCSection(builder *strings.Builder, block *golden.HclBlock, triageMeta *deferredReviseTriageMeta) {
 	qcBlocks := nestedBlocksByType(block, "qc")
 	builder.WriteString("qc = ")
 	if len(qcBlocks) == 0 {
 		builder.WriteString("null\n")
 		return
 	}
-	writeDeferredQC(builder, qcBlocks[0])
+	writeDeferredQC(builder, qcBlocks[0], triageMeta)
 }
 
 func writeDeferredFallbacks(builder *strings.Builder, block *golden.HclBlock, fallbacks []FallbackConfig) {
@@ -124,7 +126,7 @@ func writeDeferredFallbacks(builder *strings.Builder, block *golden.HclBlock, fa
 	builder.WriteString("}\n")
 }
 
-func writeDeferredQC(builder *strings.Builder, block *golden.HclBlock) {
+func writeDeferredQC(builder *strings.Builder, block *golden.HclBlock, triageMeta *deferredReviseTriageMeta) {
 	builder.WriteString("{\n")
 	if _, ok := block.Attributes()["max_qc_rounds"]; !ok {
 		fmt.Fprintf(builder, "max_qc_rounds = %d\n", DefaultMaxQCRounds)
@@ -155,14 +157,7 @@ func writeDeferredQC(builder *strings.Builder, block *golden.HclBlock) {
 	} else {
 		writeDeferredObject(builder, retryBlocks[0], nil, nil)
 	}
-	if reviseBlocks := nestedBlocksByType(block, "revise_triage"); len(reviseBlocks) > 0 {
-		builder.WriteString("revise_triage = ")
-		writeDeferredObject(builder, reviseBlocks[0], map[string]string{
-			"enabled":           "true",
-			"timeout":           strconv.Quote(defaultReviseTriageTimeoutText),
-			"max_output_tokens": strconv.Itoa(DefaultReviseTriageMaxOutputTokens),
-		}, nil)
-	}
+	writeDeferredReviseTriage(builder, nestedBlocksByType(block, "revise_triage"), triageMeta)
 	builder.WriteString("gatekeeper = {\n")
 	for _, gk := range nestedBlocksByType(block, "gatekeeper") {
 		name := labelOf(gk)
@@ -176,6 +171,104 @@ func writeDeferredQC(builder *strings.Builder, block *golden.HclBlock) {
 	}
 	builder.WriteString("}\n")
 	builder.WriteString("}\n")
+}
+
+func writeDeferredReviseTriage(builder *strings.Builder, reviseBlocks []*golden.HclBlock, meta *deferredReviseTriageMeta) {
+	defaults := map[string]string{
+		"timeout":           strconv.Quote(defaultReviseTriageTimeoutText),
+		"max_output_tokens": strconv.Itoa(DefaultReviseTriageMaxOutputTokens),
+	}
+	if meta == nil || (meta.known == nil && len(meta.unknown) == 0) {
+		if len(reviseBlocks) > 0 {
+			builder.WriteString("revise_triage = ")
+			writeDeferredObject(builder, reviseBlocks[0], defaults, nil)
+		}
+		return
+	}
+	if len(meta.unknown) == 0 && len(reviseBlocks) > 0 && !blockUsesIterator(reviseBlocks[0], meta.known.iteratorName) {
+		builder.WriteString("revise_triage = ")
+		writeDeferredObject(builder, reviseBlocks[0], defaults, nil)
+		return
+	}
+	var parts []string
+	for _, reviseBlock := range reviseBlocks {
+		body := renderDeferredBlockObject(reviseBlock, defaults)
+		if meta.known != nil && blockUsesIterator(reviseBlock, meta.known.iteratorName) {
+			parts = append(parts, buildDynamicTriageList(meta.known, body))
+			continue
+		}
+		parts = append(parts, "["+body+"]")
+	}
+	for _, decl := range meta.unknown {
+		if decl == nil || decl.content == nil {
+			continue
+		}
+		body := renderDeferredBlockObject(decl.content, defaults)
+		parts = append(parts, buildDynamicTriageList(decl, body))
+	}
+	if len(parts) == 0 {
+		return
+	}
+	builder.WriteString("revise_triage = ")
+	if len(parts) == 1 {
+		builder.WriteString(parts[0])
+		builder.WriteString("\n")
+		return
+	}
+	builder.WriteString("concat(")
+	builder.WriteString(strings.Join(parts, ", "))
+	builder.WriteString(")\n")
+}
+
+func renderDeferredBlockObject(block *golden.HclBlock, defaults map[string]string) string {
+	var body strings.Builder
+	writeDeferredObject(&body, block, defaults, nil)
+	return strings.TrimSpace(body.String())
+}
+
+func buildDynamicTriageList(decl *dynamicReviseTriageDecl, objectBody string) string {
+	if strings.TrimSpace(decl.iteratorList) != "" {
+		return fmt.Sprintf("[for %s in %s : %s]", decl.iteratorName, decl.iteratorList, objectBody)
+	}
+	forEachExpr := strings.TrimSpace(decl.forEachExpr)
+	var inner string
+	if decl.setCollection {
+		inner = fmt.Sprintf("[for __sofa_qc_value in (%s) : { key = __sofa_qc_value, value = __sofa_qc_value }]", forEachExpr)
+	} else {
+		inner = fmt.Sprintf("[for __sofa_qc_key, __sofa_qc_value in (%s) : { key = __sofa_qc_key, value = __sofa_qc_value }]", forEachExpr)
+	}
+	return fmt.Sprintf("[for %s in %s : %s]", decl.iteratorName, inner, objectBody)
+}
+
+func blockUsesIterator(block *golden.HclBlock, iterator string) bool {
+	if block == nil {
+		return false
+	}
+	for name, attr := range block.Attributes() {
+		if golden.MetaAttributeNames.Contains(name) || attr == nil {
+			continue
+		}
+		if lit, ok := attr.Expr.(*hclsyntax.LiteralValueExpr); ok && lit.SrcRange.Empty() && lit.Val.IsWhollyKnown() {
+			continue
+		}
+		if exprUsesRootVariable(attr.ExprString(), iterator) {
+			return true
+		}
+	}
+	return false
+}
+
+func exprUsesRootVariable(exprSrc, name string) bool {
+	expr, diags := hclsyntax.ParseExpression([]byte(exprSrc), "", hcl.Pos{Line: 1, Column: 1})
+	if diags.HasErrors() {
+		return strings.Contains(exprSrc, name)
+	}
+	for _, traversal := range expr.Variables() {
+		if traversal.RootName() == name {
+			return true
+		}
+	}
+	return false
 }
 
 func writeDeferredObject(

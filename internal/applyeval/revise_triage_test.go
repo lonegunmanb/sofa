@@ -20,7 +20,7 @@ func TestDecodeQCFromPlanValReviseTriage(t *testing.T) {
 	criteria := cty.MapVal(map[string]cty.Value{"ok": cty.StringVal("yes")})
 	base := map[string]cty.Value{"criteria": criteria}
 
-	absent, err := decodeQCFromPlanVal(cty.ObjectVal(base), nil, "worker.w")
+	absent, err := decodeQCFromPlanValMode(cty.ObjectVal(base), nil, "worker.w", false)
 	require.NoError(t, err)
 	require.Nil(t, absent.ReviseTriage)
 
@@ -28,14 +28,13 @@ func TestDecodeQCFromPlanValReviseTriage(t *testing.T) {
 		"criteria":      criteria,
 		"revise_triage": cty.NullVal(cty.EmptyObject),
 	}
-	nullQC, err := decodeQCFromPlanVal(cty.ObjectVal(withNull), nil, "worker.w")
+	nullQC, err := decodeQCFromPlanValMode(cty.ObjectVal(withNull), nil, "worker.w", false)
 	require.NoError(t, err)
 	require.Nil(t, nullQC.ReviseTriage)
 
 	withRT := map[string]cty.Value{
 		"criteria": criteria,
 		"revise_triage": cty.ObjectVal(map[string]cty.Value{
-			"enabled":            cty.BoolVal(true),
 			"model_provider":     applyevalProviderRef("fast"),
 			"model_provider_set": cty.BoolVal(true),
 			"model":              cty.StringVal("fast-model"),
@@ -44,10 +43,9 @@ func TestDecodeQCFromPlanValReviseTriage(t *testing.T) {
 			"max_output_tokens":  cty.NumberIntVal(1024),
 		}),
 	}
-	decoded, err := decodeQCFromPlanVal(cty.ObjectVal(withRT), nil, "worker.w")
+	decoded, err := decodeQCFromPlanValMode(cty.ObjectVal(withRT), nil, "worker.w", false)
 	require.NoError(t, err)
 	require.NotNil(t, decoded.ReviseTriage)
-	require.True(t, decoded.ReviseTriage.Enabled)
 	require.True(t, decoded.ReviseTriage.ModelProviderSet)
 	require.Equal(t, "model_provider.fast", workerspec.BlockAddress(decoded.ReviseTriage.ModelProvider))
 	require.Equal(t, "fast-model", decoded.ReviseTriage.Model)
@@ -64,7 +62,7 @@ func TestValidateWorkerQCReviseTriageMatrix(t *testing.T) {
 	t.Run("inherits worker provider", func(t *testing.T) {
 		cfg := baseWorker(&workerspec.QCConfig{
 			Criteria:     criteria,
-			ReviseTriage: &workerspec.QCReviseTriageSpec{Enabled: true, Timeout: "60s", MaxOutputTokens: 2048},
+			ReviseTriage: &workerspec.QCReviseTriageSpec{Timeout: "60s", MaxOutputTokens: 2048},
 		})
 		require.NoError(t, validateWorkerQC(&cfg, "worker.w"))
 	})
@@ -73,18 +71,17 @@ func TestValidateWorkerQCReviseTriageMatrix(t *testing.T) {
 			Criteria:         criteria,
 			ModelProvider:    cty.NullVal(cty.EmptyObject),
 			ModelProviderSet: true,
-			ReviseTriage:     &workerspec.QCReviseTriageSpec{Enabled: true, Timeout: "60s", MaxOutputTokens: 2048},
+			ReviseTriage:     &workerspec.QCReviseTriageSpec{Timeout: "60s", MaxOutputTokens: 2048},
 		})
 		err := validateWorkerQC(&cfg, "worker.w")
 		require.Error(t, err)
 		require.ErrorContains(t, err, "model_provider")
 	})
-	t.Run("disabled bypasses provider check", func(t *testing.T) {
+	t.Run("absent block bypasses provider check", func(t *testing.T) {
 		cfg := baseWorker(&workerspec.QCConfig{
 			Criteria:         criteria,
 			ModelProvider:    cty.NullVal(cty.EmptyObject),
 			ModelProviderSet: true,
-			ReviseTriage:     &workerspec.QCReviseTriageSpec{Enabled: false, Timeout: "60s", MaxOutputTokens: 2048},
 		})
 		require.NoError(t, validateWorkerQC(&cfg, "worker.w"))
 	})
@@ -94,7 +91,7 @@ func TestValidateWorkerQCReviseTriageMatrix(t *testing.T) {
 			ModelProvider:    cty.NullVal(cty.EmptyObject),
 			ModelProviderSet: true,
 			ReviseTriage: &workerspec.QCReviseTriageSpec{
-				Enabled: true, ModelProvider: applyevalProviderRef("fast"), ModelProviderSet: true,
+				ModelProvider: applyevalProviderRef("fast"), ModelProviderSet: true,
 				Timeout: "60s", MaxOutputTokens: 2048,
 			},
 		})
@@ -102,8 +99,8 @@ func TestValidateWorkerQCReviseTriageMatrix(t *testing.T) {
 	})
 	t.Run("bounds rejected", func(t *testing.T) {
 		for name, rt := range map[string]*workerspec.QCReviseTriageSpec{
-			"timeout": {Enabled: true, Timeout: "4s", MaxOutputTokens: 2048},
-			"tokens":  {Enabled: true, Timeout: "60s", MaxOutputTokens: 255},
+			"timeout": {Timeout: "4s", MaxOutputTokens: 2048},
+			"tokens":  {Timeout: "60s", MaxOutputTokens: 255},
 		} {
 			cfg := baseWorker(&workerspec.QCConfig{Criteria: criteria, ReviseTriage: rt})
 			err := validateWorkerQC(&cfg, "worker.w")

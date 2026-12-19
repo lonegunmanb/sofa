@@ -90,7 +90,7 @@ func TestReviseTriagePhase_RunnerRunFullDowngradeSkipsReworkAndEmitsSinglePassSu
 				Harness:                baseHarnessRef("antigravity"),
 				MaxQCRounds:            4,
 				MaxQCNegotiationRounds: 2,
-				ReviseTriage:           &workerspec.QCReviseTriageSpec{Enabled: true},
+				ReviseTriage:           &workerspec.QCReviseTriageSpec{},
 			},
 		},
 		OnEvent: func(ev harnessruntime.Event) { events = append(events, ev) },

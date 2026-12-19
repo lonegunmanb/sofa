@@ -1115,7 +1115,8 @@ func decodeWorkerConfigFromPlanVal(val cty.Value, scope string) (workerspec.Conf
 	if cfg.Imports, err = decodeImportsFromPlanMap(attrOrNil(val, "imports"), false); err != nil {
 		return workerspec.Config{}, fmt.Errorf("%s: %w", scope, err)
 	}
-	if cfg.QC, err = decodeQCFromPlanVal(attrOrNil(val, "qc"), nil, scope); err != nil {
+	allowUnknownTriage := strings.TrimSpace(cfg.DeferredExpression) != ""
+	if cfg.QC, err = decodeQCFromPlanValMode(attrOrNil(val, "qc"), nil, scope, allowUnknownTriage); err != nil {
 		return workerspec.Config{}, err
 	}
 	if cfg.Fallbacks, err = decodeFallbacksFromPlanList(attrOrNil(val, "fallbacks")); err != nil {
@@ -1345,7 +1346,7 @@ func applyDeferredQCAndFallbacks(cfg *workerspec.Config, val cty.Value, planned 
 		if unmarkedQC.IsNull() {
 			cfg.QC = nil
 		} else {
-			qc, err := decodeQCFromPlanVal(qcVal, planned.QC, scope)
+			qc, err := decodeQCFromPlanValMode(qcVal, planned.QC, scope, false)
 			if err != nil {
 				return err
 			}
@@ -1696,7 +1697,7 @@ func decodeGatekeepersFromPlanVal(val cty.Value, scope string) ([]workerspec.Gat
 	}
 }
 
-func decodeQCFromPlanVal(val cty.Value, plannedQC *workerspec.QCConfig, scope string) (*workerspec.QCConfig, error) {
+func decodeQCFromPlanValMode(val cty.Value, plannedQC *workerspec.QCConfig, scope string, allowUnknownTriage bool) (*workerspec.QCConfig, error) {
 	if val == cty.NilVal {
 		return nil, nil
 	}
@@ -1739,7 +1740,7 @@ func decodeQCFromPlanVal(val cty.Value, plannedQC *workerspec.QCConfig, scope st
 	if err != nil {
 		return nil, err
 	}
-	reviseTriage, err := decodeQCReviseTriageFromPlanVal(val, scope)
+	reviseTriage, err := decodeQCReviseTriageFromPlanValMode(val, scope, allowUnknownTriage)
 	if err != nil {
 		return nil, err
 	}
@@ -1777,34 +1778,138 @@ func decodeQCFromPlanVal(val cty.Value, plannedQC *workerspec.QCConfig, scope st
 	}, nil
 }
 
-func decodeQCReviseTriageFromPlanVal(val cty.Value, scope string) (*workerspec.QCReviseTriageSpec, error) {
+func decodeQCReviseTriageFromPlanValMode(val cty.Value, scope string, allowUnknown bool) (*workerspec.QCReviseTriageSpec, error) {
 	raw := attrOrNil(val, "revise_triage")
 	if raw == cty.NilVal {
 		return nil, nil
 	}
+	return decodeQCReviseTriageValue(raw, scope, allowUnknown)
+}
+
+func decodeQCReviseTriageValue(raw cty.Value, scope string, allowUnknown bool) (*workerspec.QCReviseTriageSpec, error) {
 	unmarked, _ := raw.UnmarkDeep()
 	if unmarked == cty.NilVal || unmarked.IsNull() {
 		return nil, nil
 	}
-	if !unmarked.IsWhollyKnown() || !unmarked.Type().IsObjectType() {
+	switch {
+	case unmarked.Type().IsListType() || unmarked.Type().IsTupleType():
+		if !unmarked.IsKnown() || !unmarked.CanIterateElements() {
+			if allowUnknown {
+				return workerspec.DefaultQCReviseTriageSpec(), nil
+			}
+			return nil, fmt.Errorf("%s qc revise_triage must be a known object", scope)
+		}
+		count := unmarked.LengthInt()
+		if count == 0 {
+			return nil, nil
+		}
+		if count > 1 {
+			return nil, fmt.Errorf("%s qc supports at most one revise_triage block", scope)
+		}
+		return decodeQCReviseTriageValue(unmarked.Index(cty.NumberIntVal(0)), scope, allowUnknown)
+	case unmarked.Type().IsObjectType() || unmarked.Type().IsMapType():
+		return decodeQCReviseTriageObject(unmarked, raw, scope, allowUnknown)
+	default:
+		if !unmarked.IsKnown() && allowUnknown {
+			return workerspec.DefaultQCReviseTriageSpec(), nil
+		}
 		return nil, fmt.Errorf("%s qc revise_triage must be a known object", scope)
 	}
+}
+
+func decodeQCReviseTriageObject(unmarked, raw cty.Value, scope string, allowUnknown bool) (*workerspec.QCReviseTriageSpec, error) {
 	spec := workerspec.DefaultQCReviseTriageSpec()
-	spec.Enabled = readBoolAttr(raw, "enabled", true)
-	spec.ModelProvider = defaultNullObject(attrOrNil(raw, "model_provider"))
-	spec.ModelProviderSet = readBoolAttr(raw, "model_provider_set", hasAttr(raw, "model_provider"))
-	spec.Model = readStringAttr(raw, "model")
-	spec.ReasoningEffort = readStringAttr(raw, "reasoning_effort")
-	if timeout := strings.TrimSpace(readStringAttr(raw, "timeout")); timeout != "" {
-		spec.Timeout = timeout
+	if unmarked.IsKnown() {
+		unmarkedRaw, _ := raw.UnmarkDeep()
+		spec.ModelProvider = defaultNullObject(attrOrNil(raw, "model_provider"))
+		spec.ModelProviderSet = readBoolAttr(raw, "model_provider_set", hasAttr(raw, "model_provider"))
+		if err := applyQCReviseTriageFields(unmarkedRaw, spec, scope); err != nil {
+			return nil, err
+		}
 	}
-	if n, ok := readOptionalIntAttr(raw, "max_output_tokens"); ok {
-		spec.MaxOutputTokens = n
+	if !unmarked.IsWhollyKnown() {
+		if !allowUnknown {
+			return nil, fmt.Errorf("%s qc revise_triage must be a known object", scope)
+		}
+		if err := workerspec.ValidateQCReviseTriageSpec(spec); err != nil {
+			return nil, fmt.Errorf("%s qc revise_triage: %w", scope, err)
+		}
+		return spec, nil
+	}
+	if spec.ModelProviderSet {
+		provider, _ := spec.ModelProvider.UnmarkDeep()
+		if provider != cty.NilVal && !provider.IsNull() {
+			if err := validateKnownBlockRef(spec.ModelProvider, "model_provider", scope+" qc revise_triage model_provider"); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if err := workerspec.ValidateQCReviseTriageSpec(spec); err != nil {
 		return nil, fmt.Errorf("%s qc revise_triage: %w", scope, err)
 	}
 	return spec, nil
+}
+
+// applyQCReviseTriageFields mirrors the Plan-time strict decoders so deferred Apply cannot
+// silently default a wrong-typed timeout or truncate a non-integral token budget.
+func applyQCReviseTriageFields(raw cty.Value, spec *workerspec.QCReviseTriageSpec, scope string) error {
+	if model, ok, err := optionalQCReviseTriageString(raw, "model", scope); err != nil {
+		return err
+	} else if ok {
+		spec.Model = model
+	}
+	if effort, ok, err := optionalQCReviseTriageString(raw, "reasoning_effort", scope); err != nil {
+		return err
+	} else if ok {
+		spec.ReasoningEffort = effort
+	}
+	if timeout, ok, err := optionalQCReviseTriageString(raw, "timeout", scope); err != nil {
+		return err
+	} else if ok && timeout != "" {
+		spec.Timeout = timeout
+	}
+	if tokens, ok, err := optionalQCReviseTriageTokens(raw, "max_output_tokens", scope); err != nil {
+		return err
+	} else if ok {
+		spec.MaxOutputTokens = tokens
+	}
+	return nil
+}
+
+func optionalQCReviseTriageString(raw cty.Value, attr, scope string) (string, bool, error) {
+	if !hasAttr(raw, attr) {
+		return "", false, nil
+	}
+	value, _ := raw.GetAttr(attr).UnmarkDeep()
+	if value == cty.NilVal || value.IsNull() || !value.IsKnown() {
+		return "", false, nil
+	}
+	if !value.Type().Equals(cty.String) {
+		return "", false, fmt.Errorf("%s qc revise_triage %s must be a string", scope, attr)
+	}
+	return strings.TrimSpace(value.AsString()), true, nil
+}
+
+func optionalQCReviseTriageTokens(raw cty.Value, attr, scope string) (int, bool, error) {
+	if !hasAttr(raw, attr) {
+		return 0, false, nil
+	}
+	value, _ := raw.GetAttr(attr).UnmarkDeep()
+	if value == cty.NilVal || value.IsNull() || !value.IsKnown() {
+		return 0, false, nil
+	}
+	if !value.Type().Equals(cty.Number) {
+		return 0, false, fmt.Errorf("%s qc revise_triage %s must be an integer", scope, attr)
+	}
+	bf := value.AsBigFloat()
+	if bf.IsInf() || !bf.IsInt() {
+		return 0, false, fmt.Errorf("%s qc revise_triage %s must be a finite whole integer", scope, attr)
+	}
+	i64, acc := bf.Int64()
+	if acc != big.Exact || i64 < math.MinInt || i64 > math.MaxInt {
+		return 0, false, fmt.Errorf("%s qc revise_triage %s integer value is out of range", scope, attr)
+	}
+	return int(i64), true, nil
 }
 
 func applyPlanContextAndReadQuota(cfg *workerspec.Config, val cty.Value, scope string) error {

@@ -21,7 +21,6 @@ func TestEffectiveNibProviderAddressesIncludesEnabledReviseTriage(t *testing.T) 
 		ModelProvider: runProviderRef("openai"),
 		QC: &workerspec.QCConfig{
 			ReviseTriage: &workerspec.QCReviseTriageSpec{
-				Enabled:          true,
 				ModelProvider:    runProviderRef("fast"),
 				ModelProviderSet: true,
 			},
@@ -32,19 +31,12 @@ func TestEffectiveNibProviderAddressesIncludesEnabledReviseTriage(t *testing.T) 
 	require.Contains(t, addresses, "model_provider.fast")
 
 	disabled := worker
-	disabled.QC = &workerspec.QCConfig{
-		ReviseTriage: &workerspec.QCReviseTriageSpec{
-			Enabled:          false,
-			ModelProvider:    runProviderRef("fast"),
-			ModelProviderSet: true,
-		},
-	}
+	disabled.QC = &workerspec.QCConfig{}
 	require.NotContains(t, effectiveNibProviderAddresses(disabled), "model_provider.fast")
 
 	unset := worker
 	unset.QC = &workerspec.QCConfig{
 		ReviseTriage: &workerspec.QCReviseTriageSpec{
-			Enabled:       true,
 			ModelProvider: runProviderRef("fast"),
 		},
 	}

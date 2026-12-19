@@ -59,7 +59,6 @@ var (
 )
 
 var reviseTriageAllowedAttrs = map[string]struct{}{
-	"enabled":           {},
 	"model_provider":    {},
 	"model":             {},
 	"reasoning_effort":  {},
@@ -70,7 +69,6 @@ var reviseTriageAllowedAttrs = map[string]struct{}{
 // QCReviseTriageSpec is the decoded `qc { revise_triage { ... } }` block. A nil pointer on
 // QCConfig means the block was not configured at all, preserving backward compatibility.
 type QCReviseTriageSpec struct {
-	Enabled          bool
 	ModelProvider    cty.Value
 	ModelProviderSet bool
 	Model            string
@@ -82,7 +80,6 @@ type QCReviseTriageSpec struct {
 // DefaultQCReviseTriageSpec returns the decoded defaults for a configured `revise_triage {}`.
 func DefaultQCReviseTriageSpec() *QCReviseTriageSpec {
 	return &QCReviseTriageSpec{
-		Enabled:         true,
 		ModelProvider:   cty.NullVal(cty.EmptyObject),
 		Timeout:         defaultReviseTriageTimeoutText,
 		MaxOutputTokens: DefaultReviseTriageMaxOutputTokens,
@@ -535,9 +532,6 @@ func decodeQCReviseTriage(block *golden.HclBlock, ctx *hcl.EvalContext, deferred
 	}
 	decoder := &reviseTriageDecoder{block: block, ctx: ctx, deferred: deferred}
 	result := DefaultQCReviseTriageSpec()
-	if err := decoder.decodeEnabled(&result.Enabled); err != nil {
-		return nil, err
-	}
 	if err := decoder.decodeTimeout(&result.Timeout); err != nil {
 		return nil, err
 	}
@@ -596,19 +590,6 @@ func (d *reviseTriageDecoder) eval(name string) (reviseTriageAttr, error) {
 		return reviseTriageAttr{present: true, unknown: true, raw: value}, nil
 	}
 	return reviseTriageAttr{present: true, value: value}, nil
-}
-
-func (d *reviseTriageDecoder) decodeEnabled(dst *bool) error {
-	attr, err := d.eval("enabled")
-	if err != nil || !attr.present || attr.unknown || attr.value == cty.NilVal {
-		return err
-	}
-	unmarked, _ := attr.value.UnmarkDeep()
-	if !unmarked.Type().Equals(cty.Bool) {
-		return fail("qc revise_triage enabled must be a bool")
-	}
-	*dst = unmarked.True()
-	return nil
 }
 
 func (d *reviseTriageDecoder) decodeTimeout(dst *string) error {

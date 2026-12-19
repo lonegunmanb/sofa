@@ -31,7 +31,7 @@ func triageTestWorker() workerspec.Config {
 		ModelProvider:   runnerProviderRef("openai"),
 		Model:           "gpt-5",
 		ReasoningEffort: "low",
-		QC:              &workerspec.QCConfig{},
+		QC:              &workerspec.QCConfig{ReviseTriage: workerspec.DefaultQCReviseTriageSpec()},
 	}
 }
 
@@ -501,9 +501,7 @@ func TestReviseTriagePhase_SkipsWhenDisabledOrMisconfigured(t *testing.T) {
 		t.Parallel()
 		ledger, criteria := newTriageLedger(t)
 		worker := triageTestWorker()
-		rt := workerspec.DefaultQCReviseTriageSpec()
-		rt.Enabled = false
-		worker.QC.ReviseTriage = rt
+		worker.QC.ReviseTriage = nil
 		called := false
 		completer := funcReviseTriageCompleter(func(context.Context, ReviseTriageRequest) (ReviseTriageAssessment, error) {
 			called = true

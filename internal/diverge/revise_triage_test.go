@@ -23,13 +23,13 @@ func TestDivergeQCSelfValueReviseTriage(t *testing.T) {
 	withRT := qcSelfValue(&workerspec.QCConfig{
 		Criteria: cty.MapVal(map[string]cty.Value{"ok": cty.StringVal("yes")}),
 		ReviseTriage: &workerspec.QCReviseTriageSpec{
-			Enabled: true, ModelProvider: divergeProviderObject("openai"), ModelProviderSet: true,
+			ModelProvider: divergeProviderObject("openai"), ModelProviderSet: true,
 			Model: "fast-model", ReasoningEffort: "low", Timeout: "45s", MaxOutputTokens: 1024,
 		},
 	})
 	rt := withRT.GetAttr("revise_triage")
 	require.False(t, rt.IsNull())
-	require.True(t, rt.GetAttr("enabled").True())
+	require.False(t, rt.Type().HasAttribute("enabled"))
 	require.Equal(t, "model_provider.openai", rt.GetAttr("model_provider").GetAttr("address").AsString())
 	require.Equal(t, "fast-model", rt.GetAttr("model").AsString())
 	require.Equal(t, "low", rt.GetAttr("reasoning_effort").AsString())
@@ -39,7 +39,7 @@ func TestDivergeQCSelfValueReviseTriage(t *testing.T) {
 }
 
 func TestApplyHCLOverrideValidatesReviseTriage(t *testing.T) {
-	source := func(enabled string) string {
+	source := func(reviseTriageBody string) string {
 		return `
 worker "implement" {
   upstream       = source.repo
@@ -51,45 +51,130 @@ worker "implement" {
   qc {
     criteria       = { correctness = "must pass" }
     model_provider = null
-    revise_triage {
-      enabled = ` + enabled + `
-    }
+` + reviseTriageBody + `
   }
 }
 `
 	}
-	failed := ApplyHCLOverride(ApplyHCLOverrideRequest{
+	enabled := ApplyHCLOverride(ApplyHCLOverrideRequest{
 		NodeAddr:    "worker.implement",
 		Kind:        "worker",
 		ShortName:   "implement",
-		OriginalHCL: source("true"),
-		Override:    source("true"),
+		OriginalHCL: source("    revise_triage {}"),
+		Override:    source("    revise_triage {}"),
 		Mode:        OverrideModeReplace,
 		EvalCtx:     testEvalContext(t),
 	})
-	require.NotEmpty(t, failed.Diagnostics)
-	require.Contains(t, failed.Diagnostics[0].Summary, "revise_triage")
+	require.NotEmpty(t, enabled.Diagnostics)
+	require.Contains(t, enabled.Diagnostics[0].Summary, "revise_triage")
 
 	disabled := ApplyHCLOverride(ApplyHCLOverrideRequest{
 		NodeAddr:    "worker.implement",
 		Kind:        "worker",
 		ShortName:   "implement",
-		OriginalHCL: source("false"),
-		Override:    source("false"),
+		OriginalHCL: source(""),
+		Override:    source(""),
 		Mode:        OverrideModeReplace,
 		EvalCtx:     testEvalContext(t),
 	})
 	require.Empty(t, disabled.Diagnostics, "%#v", disabled.Diagnostics)
 	require.NotNil(t, disabled.Worker)
-	require.NotNil(t, disabled.Worker.QC.ReviseTriage)
-	require.False(t, disabled.Worker.QC.ReviseTriage.Enabled)
+	require.NotNil(t, disabled.Worker.QC)
+	require.Nil(t, disabled.Worker.QC.ReviseTriage)
+
+	enabledAttr := ApplyHCLOverride(ApplyHCLOverrideRequest{
+		NodeAddr:    "worker.implement",
+		Kind:        "worker",
+		ShortName:   "implement",
+		OriginalHCL: source(""),
+		Override:    source(`    revise_triage { enabled = true }`),
+		Mode:        OverrideModeReplace,
+		EvalCtx:     testEvalContext(t),
+	})
+	require.NotEmpty(t, enabledAttr.Diagnostics)
+	combined := enabledAttr.Diagnostics[0].Summary + enabledAttr.Diagnostics[0].Detail
+	require.Contains(t, combined, `unsupported argument "enabled"`)
+}
+
+func TestApplyHCLOverrideDynamicReviseTriage(t *testing.T) {
+	source := func(reviseTriageBody string) string {
+		return `
+worker "implement" {
+  upstream       = source.repo
+  sandbox        = sandbox.go_env
+  harness        = harness.local
+  model_provider = model_provider.openai
+  model          = "gpt-5"
+  system_prompt  = "sys"
+  qc {
+    criteria = { correctness = "must pass" }
+` + reviseTriageBody + `
+  }
+}
+`
+	}
+	t.Run("zero elements disables", func(t *testing.T) {
+		block := `    dynamic "revise_triage" {
+      for_each = []
+      content {}
+    }`
+		res := ApplyHCLOverride(ApplyHCLOverrideRequest{
+			NodeAddr:    "worker.implement",
+			Kind:        "worker",
+			ShortName:   "implement",
+			OriginalHCL: source(block),
+			Override:    source(block),
+			Mode:        OverrideModeReplace,
+			EvalCtx:     testEvalContext(t),
+		})
+		require.Empty(t, res.Diagnostics, "%#v", res.Diagnostics)
+		require.NotNil(t, res.Worker)
+		require.NotNil(t, res.Worker.QC)
+		require.Nil(t, res.Worker.QC.ReviseTriage)
+	})
+	t.Run("one element enables", func(t *testing.T) {
+		block := `    dynamic "revise_triage" {
+      for_each = [1]
+      content {}
+    }`
+		res := ApplyHCLOverride(ApplyHCLOverrideRequest{
+			NodeAddr:    "worker.implement",
+			Kind:        "worker",
+			ShortName:   "implement",
+			OriginalHCL: source(block),
+			Override:    source(block),
+			Mode:        OverrideModeReplace,
+			EvalCtx:     testEvalContext(t),
+		})
+		require.Empty(t, res.Diagnostics, "%#v", res.Diagnostics)
+		require.NotNil(t, res.Worker)
+		require.NotNil(t, res.Worker.QC)
+		require.NotNil(t, res.Worker.QC.ReviseTriage)
+	})
+	t.Run("multiple elements rejected", func(t *testing.T) {
+		block := `    dynamic "revise_triage" {
+      for_each = [1, 2]
+      content {}
+    }`
+		res := ApplyHCLOverride(ApplyHCLOverrideRequest{
+			NodeAddr:    "worker.implement",
+			Kind:        "worker",
+			ShortName:   "implement",
+			OriginalHCL: source(block),
+			Override:    source(block),
+			Mode:        OverrideModeReplace,
+			EvalCtx:     testEvalContext(t),
+		})
+		require.NotEmpty(t, res.Diagnostics)
+		combined := res.Diagnostics[0].Summary + res.Diagnostics[0].Detail
+		require.Contains(t, combined, "qc supports at most one revise_triage block")
+	})
 }
 
 func TestExportDynamicShardReviseTriageRoundTrip(t *testing.T) {
 	ctx := testEvalContext(t)
 	criteria := cty.MapVal(map[string]cty.Value{"ok": cty.StringVal("yes")})
 	rtSpec := &workerspec.QCReviseTriageSpec{
-		Enabled:          true,
 		ModelProvider:    divergeProviderObject("openai"),
 		ModelProviderSet: true,
 		Model:            "fast-model",
@@ -131,6 +216,7 @@ func TestExportDynamicShardReviseTriageRoundTrip(t *testing.T) {
 	})
 	require.Empty(t, res.Diagnostics)
 	require.Contains(t, res.HCL, "revise_triage {")
+	require.NotContains(t, res.HCL, "enabled")
 	require.Contains(t, res.HCL, "= model_provider.openai")
 	require.Contains(t, res.HCL, `"fast-model"`)
 	require.Contains(t, res.HCL, `"45s"`)

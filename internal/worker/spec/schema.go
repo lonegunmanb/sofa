@@ -381,14 +381,23 @@ func (w *WorkerBlock) Decode(block *golden.HclBlock, baseCtx *hcl.EvalContext) e
 	w.hostSandbox = w.resolveHostSandbox(block, baseCtx)
 
 	expanded := block
+	var triageMeta *deferredReviseTriageMeta
 	if hasDynamicBlocks(block) {
 		if err := w.decodeNestedDeclarations(block, baseCtx); err != nil {
 			return err
 		}
-		var err error
-		expanded, err = block.ExpandDynamicBlocks(w.contextWithBase(baseCtx))
+		dynamicCtx := w.contextWithBase(baseCtx)
+		filtered, meta, err := w.prepareDynamicExpansion(block, dynamicCtx)
 		if err != nil {
 			return err
+		}
+		triageMeta = meta
+		expanded = filtered
+		if hasDynamicBlocks(filtered) {
+			expanded, err = filtered.ExpandDynamicBlocks(dynamicCtx)
+			if err != nil {
+				return err
+			}
 		}
 		if err := w.validateSchema(expanded); err != nil {
 			return err
@@ -404,6 +413,9 @@ func (w *WorkerBlock) Decode(block *golden.HclBlock, baseCtx *hcl.EvalContext) e
 	ctx := w.contextWithBase(baseCtx)
 
 	var deferred bool
+	if triageMeta != nil && len(triageMeta.unknown) > 0 {
+		deferred = true
+	}
 	for _, imp := range w.planned.Imports {
 		if !imp.Sources.IsWhollyKnown() {
 			deferred = true
@@ -424,7 +436,7 @@ func (w *WorkerBlock) Decode(block *golden.HclBlock, baseCtx *hcl.EvalContext) e
 	w.planned.Imports = maps.Clone(w.planned.Imports)
 	w.expandedBlock = expanded
 	if deferred {
-		expr, err := buildDeferredExpression(expanded, w.planned.Imports, w.planned.Fallbacks)
+		expr, err := buildDeferredExpression(expanded, w.planned.Imports, w.planned.Fallbacks, triageMeta)
 		if err != nil {
 			return err
 		}
