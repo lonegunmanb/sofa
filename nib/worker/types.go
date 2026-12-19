@@ -81,6 +81,10 @@ type Options struct {
 	Registry          RegistryClient
 	Tasks             TaskClient
 	BlobStore         blob.Store
+	// SofaTaskAdapter opts a host into the Sofa run/node task adaptation:
+	// routing-derived log archiving and canonical task-scoped checkpoint keys.
+	// Generic nib workers leave this false.
+	SofaTaskAdapter bool
 	// TaskBlobStore resolves an authorized per-task blob store when no global
 	// BlobStore is configured. The resolver must return a store scoped to the
 	// exact task shard; nil leaves archival disabled.
