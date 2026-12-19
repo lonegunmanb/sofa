@@ -132,17 +132,6 @@ func newStoreWithClient(cfg Config, client s3API) (*Store, error) {
 	return store, nil
 }
 
-// newStoreWithPresignClient is the test seam that injects a prebuilt presign
-// client so SigV4 signing can be exercised fully offline.
-func newStoreWithPresignClient(cfg Config, client s3API, presign *s3.PresignClient) (*Store, error) {
-	store, err := newStoreWithClient(cfg, client)
-	if err != nil {
-		return nil, err
-	}
-	store.presign = presign
-	return store, nil
-}
-
 func normalizeConfig(cfg Config) (Config, error) {
 	cfg.Bucket = strings.TrimSpace(cfg.Bucket)
 	if cfg.Bucket == "" {
