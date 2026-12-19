@@ -49,6 +49,8 @@ type workerOneShotRoutes struct {
 	hostEngine       *sandboxruntime.HostEngine
 	container        actionruntime.ContainerRunner
 	containerFactory func([]sandboxspec.AllocatedDevice) actionruntime.ContainerRunner
+	githubAPIBase    string
+	httpClient       *http.Client
 }
 
 func newWorkerOneShotRoutes(opts workerRuntimeOptions, worker *nibworker.TaskWorker) *workerOneShotRoutes {
@@ -66,6 +68,8 @@ func newWorkerOneShotRoutes(opts workerRuntimeOptions, worker *nibworker.TaskWor
 		trapPoller:    runner.NewSofaTrapPoller(),
 		leaseLister:   leaseListerFromRegistry(opts.Registry),
 		warnf:         opts.Warnf,
+		githubAPIBase: opts.ActionGitHubAPIBase,
+		httpClient:    opts.ActionHTTPClient,
 	}
 }
 
@@ -189,11 +193,13 @@ func (r *workerOneShotRoutes) actionExecutionEnv(
 		ContainerFor: func([]sandboxspec.AllocatedDevice) actionruntime.ContainerRunner {
 			return r.containerRunnerFor(devices)
 		},
-		LookupEnv: r.lookupEnv,
-		AllowHost: r.allowHost,
-		TempRoot:  strings.TrimSpace(r.tempDir),
-		HostOS:    runtime.GOOS,
-		PluginDir: strings.TrimSpace(r.pluginDir),
+		LookupEnv:     r.lookupEnv,
+		AllowHost:     r.allowHost,
+		TempRoot:      strings.TrimSpace(r.tempDir),
+		HostOS:        runtime.GOOS,
+		PluginDir:     strings.TrimSpace(r.pluginDir),
+		GitHubAPIBase: strings.TrimSpace(r.githubAPIBase),
+		HTTPClient:    r.httpClient,
 	}, nil
 }
 
@@ -340,11 +346,13 @@ func (r *workerOneShotRoutes) pollTrapExecutionEnv(ctx context.Context, req runn
 		ContainerFor: func([]sandboxspec.AllocatedDevice) actionruntime.ContainerRunner {
 			return r.containerRunnerFor(devices)
 		},
-		LookupEnv: r.lookupEnv,
-		AllowHost: r.allowHost,
-		TempRoot:  strings.TrimSpace(r.tempDir),
-		HostOS:    runtime.GOOS,
-		PluginDir: strings.TrimSpace(r.pluginDir),
+		LookupEnv:     r.lookupEnv,
+		AllowHost:     r.allowHost,
+		TempRoot:      strings.TrimSpace(r.tempDir),
+		HostOS:        runtime.GOOS,
+		PluginDir:     strings.TrimSpace(r.pluginDir),
+		GitHubAPIBase: strings.TrimSpace(r.githubAPIBase),
+		HTTPClient:    r.httpClient,
 	}
 }
 

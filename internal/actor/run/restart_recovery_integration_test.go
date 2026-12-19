@@ -21,6 +21,7 @@ import (
 	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
 	genmerge "github.com/lonegunmanb/sofa/internal/actor/gen/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/cli"
 	appcfg "github.com/lonegunmanb/sofa/internal/config"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/plan"
@@ -339,6 +340,10 @@ output "final_branch" {
 		}))
 
 		regCh := make(chan struct{})
+		regClient := &itSignalRegistryClient{
+			DaprRegistryClient: nibworker.DaprRegistryClient{ClientProvider: clientProvider},
+			registered:         regCh,
+		}
 		worker, err := nibworker.NewTaskWorker(nibworker.Options{
 			ProcessID: processID,
 			AppID:     appID,
@@ -352,16 +357,18 @@ output "final_branch" {
 				AllocatableMemoryBytes: 8 << 30,
 			},
 			HeartbeatInterval: 150 * time.Millisecond,
-			Registry: &itSignalRegistryClient{
-				DaprRegistryClient: nibworker.DaprRegistryClient{ClientProvider: clientProvider},
-				registered:         regCh,
-			},
-			Tasks:     nibworker.DaprTaskClient{ClientProvider: clientProvider},
-			BlobStore: blobStore,
-			Clock:     clock,
+			Registry:          regClient,
+			Tasks:             nibworker.DaprTaskClient{ClientProvider: clientProvider},
+			BlobStore:         blobStore,
+			Clock:             clock,
 		})
 		require.NoError(t, err)
-		routes := &itCanonicalWorkerRoutes{worker: worker, blobStore: blobStore, gitAdapter: gitAdapter}
+		cli.RegisterCanonicalWorkerRoutes(worker, cli.WorkerRuntimeOptions{
+			BlobStore:     blobStore,
+			SandboxEngine: &itSandboxEngine{},
+			Registry:      regClient,
+		})
+		routes := &itCanonicalWorkerRoutes{worker: worker}
 		routes.mount(router)
 
 		svc := daprhttp.NewServiceWithMux(fmt.Sprintf("127.0.0.1:%d", port), router)

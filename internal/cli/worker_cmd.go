@@ -204,8 +204,7 @@ func startStandaloneWorker(
 	if err != nil {
 		return fmt.Errorf("create TaskWorker: %w", err)
 	}
-	return serveStandaloneWorker(ctx, command, wd, startup.listen, startup.appToken, maxConcurrency,
-		newWorkerOneShotRoutes(runtimeOpts, wd))
+	return serveStandaloneWorker(ctx, command, wd, startup.listen, startup.appToken, maxConcurrency)
 }
 
 func defaultWorkerHostHelpers() map[string]nibworker.HostHelperRegistration {
@@ -590,6 +589,27 @@ type workerRuntimeOptions struct {
 	HostHelpers            map[string]nibworker.HostHelperRegistration
 	SidecarOpener          nibworker.SidecarOpener
 	SidecarEventSink       nibworker.SidecarEventSink
+	ActionGitHubAPIBase    string
+	ActionHTTPClient       *http.Client
+}
+
+// WorkerRuntimeOptions is the exported alias of the canonical runtime option set used to assemble
+// a production TaskWorker without legacy daemons.
+type WorkerRuntimeOptions = workerRuntimeOptions
+
+// NewTaskWorkerFromRuntimeOptions builds the production canonical TaskWorker and registers the
+// execute_action and poll_trap callback routes on its router.
+func NewTaskWorkerFromRuntimeOptions(opts WorkerRuntimeOptions) (*nibworker.TaskWorker, error) {
+	return newTaskWorkerFromRuntimeOptions(opts)
+}
+
+// RegisterCanonicalWorkerRoutes installs the production execute_action and poll_trap callback
+// routes on an already-built TaskWorker.
+func RegisterCanonicalWorkerRoutes(worker *nibworker.TaskWorker, opts WorkerRuntimeOptions) {
+	if worker == nil {
+		return
+	}
+	worker.RegisterRoutes(newWorkerOneShotRoutes(opts, worker).register)
 }
 
 func newTaskWorkerFromRuntimeOptions(opts workerRuntimeOptions) (*nibworker.TaskWorker, error) {
@@ -617,7 +637,7 @@ func newTaskWorkerFromRuntimeOptions(opts workerRuntimeOptions) (*nibworker.Task
 	if taskBlobStore == nil {
 		taskBlobStore = newEnvTaskBlobStoreResolver(os.LookupEnv)
 	}
-	return nibworker.NewTaskWorker(nibworker.Options{
+	worker, err := nibworker.NewTaskWorker(nibworker.Options{
 		ProcessID:        processID,
 		AppID:            appID,
 		Executors:        executors,
@@ -646,6 +666,13 @@ func newTaskWorkerFromRuntimeOptions(opts workerRuntimeOptions) (*nibworker.Task
 		DeviceHealthInterval: opts.DeviceHealthInterval,
 		Warnf:                opts.Warnf,
 	})
+	if err != nil {
+		return nil, err
+	}
+	resolvedOpts := opts
+	resolvedOpts.TaskBlobStore = taskBlobStore
+	RegisterCanonicalWorkerRoutes(worker, resolvedOpts)
+	return worker, nil
 }
 
 func buildSofaRuntimeExecutors(
@@ -721,7 +748,7 @@ func unwrapSofaWorkerExecutor(exec nibexecutor.TaskExecutor) (*runner.SofaWorker
 
 // workerDaemonNew makes TaskWorker construction injectable so startup tests can capture the
 // resolved capacity/labels without a live Dapr sidecar.
-var workerDaemonNew = newTaskWorkerFromRuntimeOptions
+var workerDaemonNew = NewTaskWorkerFromRuntimeOptions
 
 // hostCapacityFlags are the startup knobs that shape the reported node capacity.
 type hostCapacityFlags struct {

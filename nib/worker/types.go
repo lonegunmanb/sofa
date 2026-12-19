@@ -229,4 +229,5 @@ type TaskWorker struct {
 	devices             []sched.NodeDeviceGroup
 	registered          chan struct{}
 	sidecar             *SidecarManager
+	routeHooks          []workerRouteHook
 }

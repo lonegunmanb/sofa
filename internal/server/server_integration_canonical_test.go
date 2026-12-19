@@ -62,9 +62,11 @@ func mountServerITNibWorkerRoutes(t *testing.T, handler http.Handler, worker *ni
 	router, ok := handler.(*chi.Mux)
 	require.True(t, ok, "internal handler must be *chi.Mux")
 	mux := worker.Mux()
-	for _, route := range []string{"/ping", "/start_task", "/abort_task", "/pause_task", "/sidecar_ask", "/sidecar_get", "/sidecar_reset"} {
-		router.Post(route, mux.ServeHTTP)
-	}
+	err := chi.Walk(mux, func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
+		router.Method(method, route, mux)
+		return nil
+	})
+	require.NoError(t, err)
 }
 
 type itServerNibPlane struct {

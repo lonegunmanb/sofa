@@ -3,9 +3,11 @@
 package run_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"os"
@@ -23,11 +25,11 @@ import (
 	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
 	genmerge "github.com/lonegunmanb/sofa/internal/actor/gen/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/cli"
 	appcfg "github.com/lonegunmanb/sofa/internal/config"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/planner"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	genregistry "github.com/lonegunmanb/sofa/nib/actor/gen/registry"
@@ -37,8 +39,6 @@ import (
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
 	"github.com/lonegunmanb/sofa/nib/daprhost"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
-	nibredact "github.com/lonegunmanb/sofa/nib/redact"
-	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	nibserver "github.com/lonegunmanb/sofa/nib/server"
 	nibworker "github.com/lonegunmanb/sofa/nib/worker"
 	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
@@ -96,122 +96,66 @@ func (i *itDaprRunCallbackInvoker) InvokeOnTrapPollResult(ctx context.Context, r
 }
 
 type itCanonicalWorkerRoutes struct {
-	worker        *nibworker.TaskWorker
-	blobStore     blob.Store
-	gitAdapter    git.Adapter
-	hook          func(runner.ExecuteActionRequest)
-	onPoll        func(runner.PollTrapRequest)
-	allowHost     bool
-	githubAPIBase string
-	httpClient    *http.Client
-}
-
-func (h *itCanonicalWorkerRoutes) executionEnv(runID, nodeAddr string, epoch uint64) runner.ExecutionEnv {
-	hostEngine := sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{})
-	return runner.ExecutionEnv{
-		RunID:         runID,
-		NodeAddr:      nodeAddr,
-		Epoch:         epoch,
-		BlobStore:     h.blobStore,
-		Redactor:      nibredact.New(nil),
-		GitAdapter:    h.gitAdapter,
-		SandboxEngine: &itSandboxEngine{},
-		HostEngineFor: func([]sandboxspec.AllocatedDevice) *sandboxruntime.HostEngine {
-			return hostEngine
-		},
-		LookupEnv:     os.LookupEnv,
-		AllowHost:     h.allowHost,
-		GitHubAPIBase: h.githubAPIBase,
-		HTTPClient:    h.httpClient,
-	}
+	worker *nibworker.TaskWorker
+	hook   func(runner.ExecuteActionRequest)
+	onPoll func(runner.PollTrapRequest)
 }
 
 func (h *itCanonicalWorkerRoutes) mount(router *chi.Mux) {
 	mux := h.worker.Mux()
-	for _, route := range []string{"/ping", "/start_task", "/abort_task", "/pause_task", "/sidecar_ask", "/sidecar_get", "/sidecar_reset"} {
-		router.Post(route, mux.ServeHTTP)
+	handler := http.Handler(mux)
+	if h.hook != nil || h.onPoll != nil {
+		handler = itObserveWorkerRequest(h.hook, h.onPoll, mux)
 	}
-	router.Post("/execute_action", h.handleExecuteAction)
-	router.Post("/poll_trap", h.handlePollTrap)
+	err := chi.Walk(mux, func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
+		router.Method(method, route, handler)
+		return nil
+	})
+	if err != nil {
+		panic(err)
+	}
 }
 
-func (h *itCanonicalWorkerRoutes) handleExecuteAction(w http.ResponseWriter, r *http.Request) {
-	var req runner.ExecuteActionRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "decode execute_action: "+err.Error(), http.StatusBadRequest)
-		return
+func itObserveWorkerRequest(
+	hook func(runner.ExecuteActionRequest),
+	onPoll func(runner.PollTrapRequest),
+	next http.Handler,
+) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/execute_action":
+			if hook != nil {
+				raw, err := io.ReadAll(r.Body)
+				if err != nil {
+					http.Error(w, "read execute_action: "+err.Error(), http.StatusBadRequest)
+					return
+				}
+				var req runner.ExecuteActionRequest
+				if err := json.Unmarshal(raw, &req); err != nil {
+					http.Error(w, "decode execute_action: "+err.Error(), http.StatusBadRequest)
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(raw))
+				hook(req)
+			}
+		case "/poll_trap":
+			if onPoll != nil {
+				raw, err := io.ReadAll(r.Body)
+				if err != nil {
+					http.Error(w, "read poll_trap: "+err.Error(), http.StatusBadRequest)
+					return
+				}
+				var req runner.PollTrapRequest
+				if err := json.Unmarshal(raw, &req); err != nil {
+					http.Error(w, "decode poll_trap: "+err.Error(), http.StatusBadRequest)
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(raw))
+				onPoll(req)
+			}
+		}
+		next.ServeHTTP(w, r)
 	}
-	if h.hook != nil {
-		h.hook(req)
-	}
-	result, err := runner.NewSofaActionExecutor().ExecuteAction(r.Context(), req, h.executionEnv(req.RunID, req.HostNodeAddr, req.Epoch))
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	output, err := runner.EncodeActionWireValue(result.Output)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	resp := runner.ExecuteActionResponse{
-		ProcessID:     h.worker.ProcessID(),
-		RunID:         req.RunID,
-		HostNodeAddr:  req.HostNodeAddr,
-		Epoch:         req.Epoch,
-		StepIndex:     req.StepIndex,
-		Accepted:      true,
-		Output:        output,
-		Attempts:      result.Attempts,
-		DurationNanos: result.DurationNanos,
-		UpdatedURL:    result.UpdatedURL,
-		UpdatedBranch: result.UpdatedBranch,
-		UpdatedSHA:    result.UpdatedSHA,
-	}
-	writeITJSON(w, http.StatusOK, resp)
-}
-
-func (h *itCanonicalWorkerRoutes) handlePollTrap(w http.ResponseWriter, r *http.Request) {
-	var req runner.PollTrapRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "decode poll_trap: "+err.Error(), http.StatusBadRequest)
-		return
-	}
-	if h.onPoll != nil {
-		h.onPoll(req)
-	}
-	result, err := runner.NewSofaTrapPoller().PollTrap(r.Context(), req, h.executionEnv(req.RunID, req.HostNodeAddr, req.Epoch))
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	output, err := runner.EncodeActionWireValue(result.Output)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	resp := runner.PollTrapResponse{
-		ProcessID:        h.worker.ProcessID(),
-		RunID:            req.RunID,
-		HostNodeAddr:     req.HostNodeAddr,
-		Epoch:            req.Epoch,
-		StepIndex:        req.StepIndex,
-		Accepted:         true,
-		State:            result.State,
-		Output:           output,
-		Summary:          result.Summary,
-		ReworkName:       result.ReworkName,
-		ReworkOn:         result.ReworkOn,
-		LastObserved:     result.LastObserved,
-		Details:          result.Details,
-		UpdatedURL:       result.UpdatedURL,
-		UpdatedBranch:    result.UpdatedBranch,
-		UpdatedSHA:       result.UpdatedSHA,
-		ExpectedHeadSHA:  req.ExpectedHeadSHA,
-		ArmedAtUnixNano:  req.ArmedAtUnixNano,
-		PolledAtUnixNano: result.PolledAtUnixNano,
-	}
-	writeITJSON(w, http.StatusOK, resp)
 }
 
 func startCanonicalAfterChainITEnv(
@@ -374,15 +318,19 @@ func startCanonicalAfterChainITEnv(
 	})
 	require.NoError(t, err)
 
+	cli.RegisterCanonicalWorkerRoutes(worker, cli.WorkerRuntimeOptions{
+		DevMode:             opts.devMode,
+		AllowHostSandbox:    opts.devMode,
+		BlobStore:           blobStore,
+		SandboxEngine:       &itSandboxEngine{},
+		Registry:            regClient,
+		ActionGitHubAPIBase: opts.actionGitHubAPIBase,
+		ActionHTTPClient:    opts.actionHTTPClient,
+	})
 	routes := &itCanonicalWorkerRoutes{
-		worker:        worker,
-		blobStore:     blobStore,
-		gitAdapter:    gitAdapter,
-		hook:          opts.hook,
-		onPoll:        opts.onPoll,
-		allowHost:     opts.devMode,
-		githubAPIBase: opts.actionGitHubAPIBase,
-		httpClient:    opts.actionHTTPClient,
+		worker: worker,
+		hook:   opts.hook,
+		onPoll: opts.onPoll,
 	}
 	routes.mount(cpRouter)
 

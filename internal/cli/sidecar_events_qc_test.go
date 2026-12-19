@@ -218,6 +218,18 @@ func TestSlice215cSidecarProductionFactoriesPublishEvents(t *testing.T) {
 				t.Fatal("executor did not register its live session")
 			}
 
+			getBystander := post("/sidecar_get", map[string]any{"run_id": "r", "node_addr": "worker.b", "epoch": 1})
+			require.Equal(t, http.StatusOK, getBystander.Code, getBystander.Body.String())
+			var bystanderResp nibworker.SidecarGetResponse
+			require.NoError(t, json.Unmarshal(getBystander.Body.Bytes(), &bystanderResp))
+			assert.False(t, bystanderResp.Running)
+
+			resetBeforeAsk := post("/sidecar_reset", map[string]any{"run_id": "r", "node_addr": "worker.a", "epoch": 1})
+			require.Equal(t, http.StatusOK, resetBeforeAsk.Code, resetBeforeAsk.Body.String())
+			var resetBeforeResp nibworker.SidecarResetResponse
+			require.NoError(t, json.Unmarshal(resetBeforeAsk.Body.Bytes(), &resetBeforeResp))
+			assert.False(t, resetBeforeResp.Closed)
+
 			askRec := post("/sidecar_ask", map[string]any{
 				"run_id": "r", "node_addr": "worker.a", "epoch": 1, "question": "status?",
 			})
@@ -243,6 +255,12 @@ func TestSlice215cSidecarProductionFactoriesPublishEvents(t *testing.T) {
 			var resetResp nibworker.SidecarResetResponse
 			require.NoError(t, json.Unmarshal(resetRec.Body.Bytes(), &resetResp))
 			assert.True(t, resetResp.Closed)
+
+			repeatReset := post("/sidecar_reset", map[string]any{"run_id": "r", "node_addr": "worker.a", "epoch": 1})
+			require.Equal(t, http.StatusOK, repeatReset.Code, repeatReset.Body.String())
+			var repeatResp nibworker.SidecarResetResponse
+			require.NoError(t, json.Unmarshal(repeatReset.Body.Bytes(), &repeatResp))
+			assert.False(t, repeatResp.Closed)
 
 			topics, events := pubsub.snapshot()
 			require.NotEmpty(t, events)
