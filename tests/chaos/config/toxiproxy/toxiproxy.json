@@ -7,6 +7,12 @@
       "enabled": true
     },
     {
+      "name": "toxi_sofa_cp_dapr",
+      "listen": "0.0.0.0:15003",
+      "upstream": "sofa-cp:15003",
+      "enabled": true
+    },
+    {
       "name": "toxi_w1_dapr",
       "listen": "0.0.0.0:15001",
       "upstream": "worker-1:15001",

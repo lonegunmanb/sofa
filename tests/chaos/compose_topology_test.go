@@ -364,13 +364,14 @@ func TestToxiproxyBridgesEveryCrossSubnetFlow(t *testing.T) {
 		t.Fatalf("parse toxiproxy.json: %v", err)
 	}
 	want := map[string]string{
-		"toxi_w1_dapr":   "worker-1:15001",
-		"toxi_w2_dapr":   "worker-2:15002",
-		"toxi_cp_dapr":   "cp-node:15000",
-		"toxi_placement": "dapr-placement:50005",
-		"toxi_vgw":       "versitygw:7070",
-		"toxi_redis":     "redis:6379",
-		"toxi_consul":    "consul:8500",
+		"toxi_w1_dapr":      "worker-1:15001",
+		"toxi_w2_dapr":      "worker-2:15002",
+		"toxi_cp_dapr":      "cp-node:15000",
+		"toxi_sofa_cp_dapr": "sofa-cp:15003",
+		"toxi_placement":    "dapr-placement:50005",
+		"toxi_vgw":          "versitygw:7070",
+		"toxi_redis":        "redis:6379",
+		"toxi_consul":       "consul:8500",
 	}
 	seen := map[string]bool{}
 	listen := map[string]string{}
@@ -380,6 +381,9 @@ func TestToxiproxyBridgesEveryCrossSubnetFlow(t *testing.T) {
 		}
 		if proxy.Name == "toxi_vgw" && proxy.Listen != "0.0.0.0:17070" {
 			t.Errorf("toxi_vgw listen = %q, want 0.0.0.0:17070", proxy.Listen)
+		}
+		if proxy.Name == "toxi_sofa_cp_dapr" && proxy.Listen != "0.0.0.0:15003" {
+			t.Errorf("toxi_sofa_cp_dapr listen = %q, want 0.0.0.0:15003", proxy.Listen)
 		}
 		if !proxy.Enabled {
 			t.Errorf("%s must start enabled", proxy.Name)
