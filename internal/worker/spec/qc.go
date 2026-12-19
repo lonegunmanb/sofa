@@ -19,13 +19,13 @@ const (
 	DefaultMaxGatekeeperReworks   = 3
 	DefaultMaxQCNegotiationRounds = 10
 
-	DefaultReviseTriageTimeout          = 60 * time.Second
-	MinReviseTriageTimeout              = 5 * time.Second
-	MaxReviseTriageTimeout              = 5 * time.Minute
-	DefaultReviseTriageMaxOutputTokens  = 2048
-	MinReviseTriageMaxOutputTokens      = 256
-	MaxReviseTriageMaxOutputTokens      = 16384
-	defaultReviseTriageTimeoutText      = "60s"
+	DefaultReviseTriageTimeout         = 60 * time.Second
+	MinReviseTriageTimeout             = 5 * time.Second
+	MaxReviseTriageTimeout             = 5 * time.Minute
+	DefaultReviseTriageMaxOutputTokens = 2048
+	MinReviseTriageMaxOutputTokens     = 256
+	MaxReviseTriageMaxOutputTokens     = 16384
+	defaultReviseTriageTimeoutText     = "60s"
 )
 
 var (
@@ -123,6 +123,24 @@ func (s *QCReviseTriageSpec) timeoutText() string {
 		return defaultReviseTriageTimeoutText
 	}
 	return raw
+}
+
+// ValidateQCReviseTriageSpec validates the configured timeout and output-token bounds.
+func ValidateQCReviseTriageSpec(spec *QCReviseTriageSpec) error {
+	if spec == nil {
+		return nil
+	}
+	if _, err := spec.TimeoutDuration(); err != nil {
+		return err
+	}
+	tokens := spec.MaxOutputTokens
+	if tokens == 0 {
+		tokens = DefaultReviseTriageMaxOutputTokens
+	}
+	if tokens < MinReviseTriageMaxOutputTokens || tokens > MaxReviseTriageMaxOutputTokens {
+		return fail("qc revise_triage max_output_tokens must be between 256 and 16384")
+	}
+	return nil
 }
 
 type QCConfig struct {
@@ -456,11 +474,14 @@ func decodeQCNestedSettings(
 	result *QCConfig,
 ) error {
 	var retryBlocks []*golden.HclBlock
+	var reviseTriageBlocks []*golden.HclBlock
 	gatekeeperNames := map[string]struct{}{}
 	for _, nested := range block.NestedBlocks() {
 		switch nested.Type {
 		case "retry":
 			retryBlocks = append(retryBlocks, nested)
+		case "revise_triage":
+			reviseTriageBlocks = append(reviseTriageBlocks, nested)
 		case "gatekeeper":
 			gk, hasUnknown, err := decodeGatekeeper(nested, ctx, deferred != nil)
 			if err != nil {
@@ -486,10 +507,138 @@ func decodeQCNestedSettings(
 		}
 		result.Retry = retry
 	}
+	if len(reviseTriageBlocks) > 1 {
+		return fail("qc supports at most one revise_triage block")
+	}
+	if len(reviseTriageBlocks) == 1 {
+		reviseTriage, err := decodeQCReviseTriage(reviseTriageBlocks[0], ctx, deferred)
+		if err != nil {
+			return err
+		}
+		result.ReviseTriage = reviseTriage
+	}
 	if !hasCriteria && len(result.Gatekeepers) == 0 {
 		return fail("qc block must declare at least one gatekeeper or non-empty criteria")
 	}
 	return nil
+}
+
+// decodeQCReviseTriage decodes the optional `qc { revise_triage { ... } }` nested block.
+// Unknown attribute values defer evaluation to apply time; an unknown model_provider mirrors
+// decodeQCArbitrator and marks the whole worker deferred.
+func decodeQCReviseTriage(block *golden.HclBlock, ctx *hcl.EvalContext, deferred *bool) (*QCReviseTriageSpec, error) {
+	if len(block.Labels) != 0 {
+		return nil, fail("qc revise_triage block does not accept labels")
+	}
+	if err := validateNestedBlockSchema(block, "qc revise_triage", reviseTriageAllowedAttrs, nil); err != nil {
+		return nil, err
+	}
+	result := DefaultQCReviseTriageSpec()
+	unknown := false
+	evalAttr := func(name string) (cty.Value, bool, error) {
+		attr, ok := block.Attributes()[name]
+		if !ok {
+			return cty.NilVal, false, nil
+		}
+		value, diags := attr.Expr.Value(ctx)
+		if diags.HasErrors() {
+			return cty.NilVal, true, diags
+		}
+		unmarked, _ := value.UnmarkDeep()
+		if unmarked == cty.NilVal || unmarked.IsNull() {
+			return cty.NilVal, true, nil
+		}
+		if !unmarked.IsWhollyKnown() {
+			unknown = true
+			if deferred != nil {
+				*deferred = true
+			}
+			return cty.NilVal, true, nil
+		}
+		return value, true, nil
+	}
+	if value, present, err := evalAttr("enabled"); err != nil {
+		return nil, err
+	} else if present && value != cty.NilVal {
+		unmarked, _ := value.UnmarkDeep()
+		if !unmarked.Type().Equals(cty.Bool) {
+			return nil, fail("qc revise_triage enabled must be a bool")
+		}
+		result.Enabled = unmarked.True()
+	}
+	if value, present, err := evalAttr("timeout"); err != nil {
+		return nil, err
+	} else if present && value != cty.NilVal {
+		unmarked, _ := value.UnmarkDeep()
+		if !unmarked.Type().Equals(cty.String) {
+			return nil, fail("qc revise_triage timeout must be a string")
+		}
+		result.Timeout = strings.TrimSpace(unmarked.AsString())
+		if result.Timeout == "" {
+			result.Timeout = defaultReviseTriageTimeoutText
+		}
+	}
+	if value, present, err := evalAttr("max_output_tokens"); err != nil {
+		return nil, err
+	} else if present && value != cty.NilVal {
+		unmarked, _ := value.UnmarkDeep()
+		tokens, err := ctyToWholeInt(unmarked, "qc revise_triage max_output_tokens")
+		if err != nil {
+			return nil, err
+		}
+		result.MaxOutputTokens = tokens
+	}
+	for _, field := range []struct {
+		name string
+		dst  *string
+	}{
+		{name: "model", dst: &result.Model},
+		{name: "reasoning_effort", dst: &result.ReasoningEffort},
+	} {
+		value, present, err := evalAttr(field.name)
+		if err != nil {
+			return nil, err
+		}
+		if !present || value == cty.NilVal {
+			continue
+		}
+		unmarked, _ := value.UnmarkDeep()
+		if !unmarked.Type().Equals(cty.String) {
+			return nil, fail("qc revise_triage %s must be a string", field.name)
+		}
+		*field.dst = strings.TrimSpace(unmarked.AsString())
+	}
+	if attr, ok := block.Attributes()["model_provider"]; ok {
+		result.ModelProviderSet = true
+		value, diags := attr.Expr.Value(ctx)
+		if diags.HasErrors() {
+			return nil, diags
+		}
+		unmarked, _ := value.UnmarkDeep()
+		switch {
+		case unmarked == cty.NilVal || unmarked.IsNull():
+			result.ModelProvider = cty.NullVal(cty.EmptyObject)
+		case !unmarked.IsWhollyKnown():
+			result.ModelProvider = value
+			unknown = true
+			if deferred != nil {
+				*deferred = true
+			} else {
+				return nil, fail("qc revise_triage model_provider must reference a model_provider block")
+			}
+		default:
+			if err := validateBlockReference(value, "model_provider", "qc revise_triage model_provider"); err != nil {
+				return nil, err
+			}
+			result.ModelProvider = value
+		}
+	}
+	if !unknown {
+		if err := ValidateQCReviseTriageSpec(result); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
 }
 
 // decodeQCArbitrator decodes the optional `arbitrator` reference from its already-evaluated
