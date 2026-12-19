@@ -194,9 +194,18 @@ func runFakeAppServer() {
 					}
 					var params struct {
 						ThreadID string `json:"threadId"`
+						Input    []struct {
+							Text string `json:"text"`
+						} `json:"input"`
 					}
 					_ = json.Unmarshal(frame.Params, &params)
+					prompt := ""
+					for _, item := range params.Input {
+						prompt += item.Text
+					}
 					turn := state.beginTurn(params.ThreadID)
+					turn.prompt = prompt
+					turn.wedged = state.turnMode == "interrupt-wedge" && strings.Contains(prompt, "wedge")
 					writeFrame(map[string]any{"id": frame.ID, "result": map[string]any{
 						"turn": map[string]any{"id": turn.turnID, "status": "inProgress"},
 					}})
@@ -207,8 +216,13 @@ func runFakeAppServer() {
 						ThreadID string `json:"threadId"`
 					}
 					_ = json.Unmarshal(frame.Params, &params)
+					if state.interruptThread(params.ThreadID) {
+						state.logEvent("turn/interrupt-failed:" + params.ThreadID)
+						writeFrame(map[string]any{"id": frame.ID, "error": map[string]any{
+							"code": -32603, "message": "turn interrupt failed"}})
+						continue
+					}
 					state.logEvent("turn/interrupt:" + params.ThreadID)
-					state.interruptThread(params.ThreadID)
 					writeFrame(map[string]any{"id": frame.ID, "result": map[string]any{}})
 				case "turn/steer":
 					var params struct {
@@ -252,6 +266,8 @@ type fakeTurn struct {
 	threadID  string
 	turnID    string
 	number    int
+	prompt    string
+	wedged    bool
 	interrupt chan struct{}
 	once      sync.Once
 }
@@ -266,7 +282,7 @@ func newFakeAppState() *fakeAppState {
 	state := &fakeAppState{
 		issue82Mode:   issue82,
 		turnMode:      turnMode,
-		uniqueIDs:     issue82 != "" || turnMode == "interrupted-tool" || turnMode == "stale-completion",
+		uniqueIDs:     issue82 != "" || turnMode == "interrupted-tool" || turnMode == "stale-completion" || turnMode == "interrupt-wedge",
 		turnsByThread: map[string]int{},
 		active:        map[string]*fakeTurn{},
 	}
@@ -326,7 +342,9 @@ func (s *fakeAppState) finishTurn(turn *fakeTurn) {
 	}
 }
 
-func (s *fakeAppState) interruptThread(threadID string) {
+// interruptThread signals the active turn and reports whether it is wedged and
+// therefore refuses to cancel.
+func (s *fakeAppState) interruptThread(threadID string) bool {
 	s.mu.Lock()
 	turn := s.active[threadID]
 	if turn == nil {
@@ -335,10 +353,12 @@ func (s *fakeAppState) interruptThread(threadID string) {
 			break
 		}
 	}
+	wedged := turn != nil && turn.wedged
 	s.mu.Unlock()
-	if turn != nil {
+	if turn != nil && !wedged {
 		turn.signalInterrupt()
 	}
+	return wedged
 }
 
 func (s *fakeAppState) logEvent(event string) {
@@ -365,6 +385,13 @@ func scriptTurn(notify func(string, any), state *fakeAppState, turn *fakeTurn) {
 		return
 	}
 	switch state.turnMode {
+	case "interrupt-wedge":
+		if turn.wedged {
+			scriptWedgedTurn(notify, state, turn)
+			return
+		}
+		scriptNormalTurn(notify, state, turn)
+		return
 	case "interrupted-tool":
 		if turn.number == 1 {
 			scriptInterruptedToolTurn(notify, state, turn)
@@ -385,6 +412,20 @@ func scriptTurn(notify func(string, any), state *fakeAppState, turn *fakeTurn) {
 	default:
 		scriptClassicTurn(notify, state, turn)
 	}
+}
+
+// scriptWedgedTurn models an app-server turn that ignores interruption and
+// never completes, so the harness must detect the wedge and restart the child.
+func scriptWedgedTurn(notify func(string, any), state *fakeAppState, turn *fakeTurn) {
+	notify("item/started", map[string]any{
+		"threadId": turn.threadID, "turnId": turn.turnID,
+		"item": map[string]any{
+			"id": "call_issue121_wedged", "type": "commandExecution",
+			"command": json.RawMessage(`["sleep","600"]`), "status": "inProgress",
+		},
+	})
+	state.logEvent("turn/wedged:" + turn.turnID)
+	time.Sleep(60 * time.Second)
 }
 
 func scriptIssue82Turn(notify func(string, any), state *fakeAppState, turn *fakeTurn) {

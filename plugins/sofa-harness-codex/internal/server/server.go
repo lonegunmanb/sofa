@@ -351,12 +351,20 @@ func (s *Server) startSessionClient(ctx context.Context, req *harnessv1.OpenSess
 	env := mergeEnv(sanitizeChildEnv(os.Environ()), forwardHarnessEnv(req.GetHarnessEnv()))
 	env = mergeEnv(env, st.auth.ExtraEnv)
 	env = mergeEnv(env, map[string]string{"CODEX_HOME": st.home, "RUST_LOG": "error", "RUST_BACKTRACE": "0"})
+	launch := &clientLaunchSpec{
+		command:      st.codexBin,
+		args:         appArgs,
+		env:          env,
+		dir:          st.cwd,
+		capabilities: initializeCapabilities(req.GetHarnessOptionsJson()),
+		providerName: st.auth.ProviderName,
+	}
 
 	client, startErr := appserver.Start(ctx, appserver.Options{
-		Command:        st.codexBin,
-		Args:           appArgs,
-		Env:            env,
-		Dir:            st.cwd,
+		Command:        launch.command,
+		Args:           launch.args,
+		Env:            launch.env,
+		Dir:            launch.dir,
 		OnNotification: st.sess.onNotification,
 		OnRequest:      st.sess.onServerRequest,
 	})
@@ -364,13 +372,14 @@ func (s *Server) startSessionClient(ctx context.Context, req *harnessv1.OpenSess
 		st.sess.cleanup()
 		return classifyCodexError(startErr)
 	}
+	st.sess.launch = launch
 	st.sess.client = client
 
 	initCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	st.initCtx, st.initCancel = initCtx, cancel
 	if err := client.Call(initCtx, "initialize", appserver.InitializeParams{
 		ClientInfo:   appserver.ClientInfo{Name: harnessName, Title: "sofa", Version: s.version},
-		Capabilities: initializeCapabilities(req.GetHarnessOptionsJson()),
+		Capabilities: launch.capabilities,
 	}, nil); err != nil {
 		stderrTail := client.Stderr()
 		st.sess.cleanup()
@@ -488,8 +497,12 @@ func (s *Server) RunTurn(stream harnessv1.AgentHarness_RunTurnServer) error {
 	}
 
 	router := newTurnRouter()
-	sess.beginTurn(stream, router, start.GetTurnId())
-	defer sess.endTurn()
+	sess.turnMu.Lock()
+	turnGen := sess.beginTurn(stream, router, start.GetTurnId())
+	defer func() {
+		sess.endTurnFor(turnGen)
+		sess.turnMu.Unlock()
+	}()
 
 	go func() {
 		for {
@@ -521,11 +534,16 @@ func (s *Server) AbortTurn(ctx context.Context, req *harnessv1.AbortTurnRequest)
 	return &harnessv1.AbortTurnResponse{}, nil
 }
 
-// ResumeSession acknowledges that the session is still alive.
-func (s *Server) ResumeSession(_ context.Context, req *harnessv1.ResumeSessionRequest) (*harnessv1.ResumeSessionResponse, error) {
-	if s.session(req.GetSessionId()) == nil {
+// ResumeSession waits for any interrupted turn to settle and restarts the
+// codex app-server subprocess when the live client is dead or wedged.
+func (s *Server) ResumeSession(ctx context.Context, req *harnessv1.ResumeSessionRequest) (*harnessv1.ResumeSessionResponse, error) {
+	sess := s.session(req.GetSessionId())
+	if sess == nil {
 		return &harnessv1.ResumeSessionResponse{Error: errorDetail(
 			harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404, "unknown session %q", req.GetSessionId())}, nil
+	}
+	if err := sess.ensureLiveClient(ctx); err != nil {
+		return &harnessv1.ResumeSessionResponse{Error: classifyCodexError(err)}, nil
 	}
 	return &harnessv1.ResumeSessionResponse{}, nil
 }
@@ -608,6 +626,17 @@ func (e *postToolExchange) wait(ctx context.Context) string {
 	}
 }
 
+// clientLaunchSpec captures everything needed to restart the app-server child
+// with the same configuration as the original OpenSession.
+type clientLaunchSpec struct {
+	command      string
+	args         []string
+	env          []string
+	dir          string
+	capabilities *appserver.InitializeCapabilities
+	providerName string
+}
+
 // session is one live codex thread plus its bridge plumbing.
 type session struct {
 	server   *Server
@@ -621,6 +650,12 @@ type session struct {
 	effort   string
 	sandbox  string
 	readOnly bool
+
+	launch *clientLaunchSpec
+	wedged atomic.Bool
+
+	turnMu  sync.Mutex
+	turnGen atomic.Uint64
 
 	configuredContextWindow    int64
 	configuredAutoCompactLimit int64
@@ -687,8 +722,10 @@ type sequencedNote struct {
 	note appserver.Notification
 }
 
-// beginTurn installs the streaming state for one turn.
-func (s *session) beginTurn(stream harnessv1.AgentHarness_RunTurnServer, router *turnRouter, turnID string) {
+// beginTurn installs the streaming state for one turn and returns its
+// generation token so stale cleanup cannot clobber a newer turn.
+func (s *session) beginTurn(stream harnessv1.AgentHarness_RunTurnServer, router *turnRouter, turnID string) uint64 {
+	gen := s.turnGen.Add(1)
 	s.sendMu.Lock()
 	s.stream = stream
 	s.sendMu.Unlock()
@@ -724,14 +761,28 @@ func (s *session) beginTurn(stream harnessv1.AgentHarness_RunTurnServer, router 
 	s.postExchanges = map[string]*postToolExchange{}
 	s.mu().Unlock()
 	s.setCompacting(false)
+	return gen
 }
 
-// endTurn clears the streaming state.
+// endTurn clears the streaming state for the currently active turn.
 func (s *session) endTurn() {
+	s.endTurnFor(s.turnGen.Load())
+}
+
+// endTurnFor clears the streaming state only if gen is still the active turn.
+func (s *session) endTurnFor(gen uint64) {
 	s.sendMu.Lock()
+	if s.turnGen.Load() != gen {
+		s.sendMu.Unlock()
+		return
+	}
 	s.stream = nil
 	s.sendMu.Unlock()
 	s.mu().Lock()
+	if s.turnGen.Load() != gen {
+		s.mu().Unlock()
+		return
+	}
 	s.router = nil
 	s.turnID = ""
 	s.codexTurnID = ""
@@ -741,6 +792,80 @@ func (s *session) endTurn() {
 }
 
 func (s *session) mu() *sync.Mutex { return &s.stateMu }
+
+func (s *session) currentClient() appServerClient {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.client
+}
+
+func (s *session) setClient(client appServerClient) {
+	s.stateMu.Lock()
+	s.client = client
+	s.stateMu.Unlock()
+}
+
+// ensureLiveClient serializes against any settling turn, then restarts the
+// app-server subprocess and re-attaches the thread if the client died or a
+// cancelled turn left it wedged.
+func (s *session) ensureLiveClient(ctx context.Context) error {
+	s.turnMu.Lock()
+	defer s.turnMu.Unlock()
+	client := s.currentClient()
+	if client != nil && client.Alive() && !s.wedged.Load() {
+		return nil
+	}
+	return s.restartClient(ctx)
+}
+
+// restartClient replaces the app-server subprocess and re-attaches the same
+// codex thread. Callers must hold turnMu.
+func (s *session) restartClient(ctx context.Context) error {
+	launch := s.launch
+	if launch == nil {
+		return errors.New("session has no launch configuration")
+	}
+	if old := s.currentClient(); old != nil {
+		_ = old.Close()
+		s.setClient(nil)
+	}
+	client, err := appserver.Start(ctx, appserver.Options{
+		Command:        launch.command,
+		Args:           launch.args,
+		Env:            launch.env,
+		Dir:            launch.dir,
+		OnNotification: s.onNotification,
+		OnRequest:      s.onServerRequest,
+	})
+	if err != nil {
+		return err
+	}
+	initCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	if err := client.Call(initCtx, "initialize", appserver.InitializeParams{
+		ClientInfo:   appserver.ClientInfo{Name: harnessName, Title: "sofa", Version: s.server.version},
+		Capabilities: launch.capabilities,
+	}, nil); err != nil {
+		_ = client.Close()
+		return err
+	}
+	var resumed appserver.ThreadStartResult
+	if err := client.Call(initCtx, "thread/resume", appserver.ThreadResumeParams{
+		ThreadID:       s.id,
+		Model:          s.model,
+		ModelProvider:  launch.providerName,
+		Cwd:            s.cwd,
+		ApprovalPolicy: "never",
+		Sandbox:        s.sandbox,
+		Config:         s.hookConfig,
+	}, &resumed); err != nil {
+		_ = client.Close()
+		return err
+	}
+	s.setClient(client)
+	s.wedged.Store(false)
+	return nil
+}
 
 func (s *session) turnContext() context.Context {
 	s.stateMu.Lock()
@@ -837,7 +962,8 @@ func (s *session) onServerRequest(method string, _ json.RawMessage) (any, *appse
 // runTurn drives one codex turn to completion.
 func (s *session) runTurn(ctx context.Context, start *harnessv1.StartTurnRequest) *harnessv1.TurnResult {
 	result := &harnessv1.TurnResult{TurnId: start.GetTurnId()}
-	if s.client == nil {
+	client := s.currentClient()
+	if client == nil {
 		result.Error = errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "session is not connected")
 		return result
 	}
@@ -861,7 +987,7 @@ func (s *session) runTurn(ctx context.Context, start *harnessv1.StartTurnRequest
 		SandboxPolicy:  s.sandboxPolicyValue(),
 	}
 	var started appserver.TurnStartResult
-	if err := s.client.Call(ctx, "turn/start", params, &started); err != nil {
+	if err := client.Call(ctx, "turn/start", params, &started); err != nil {
 		result.Error = classifyCodexError(err)
 		return result
 	}
@@ -940,10 +1066,14 @@ func turnCompletionMatches(activeTurnID, completedTurnID string) bool {
 func (s *session) settleInterruptedTurn(activeTurnID string) {
 	settleCtx, cancel := context.WithTimeout(context.Background(), turnInterruptSettleTimeout)
 	defer cancel()
-	_ = s.interrupt(settleCtx)
+	if err := s.interrupt(settleCtx); err != nil {
+		s.wedged.Store(true)
+		return
+	}
 	for {
 		select {
 		case <-settleCtx.Done():
+			s.wedged.Store(true)
 			return
 		case completed := <-s.turnDone:
 			if turnCompletionMatches(activeTurnID, completed.Turn.ID) {
@@ -1248,13 +1378,14 @@ func (s *session) isCompacting() bool {
 // compacting, in which case turn/steer must be suppressed.
 func (s *session) steerTurn(ctx context.Context, text string) error {
 	text = strings.TrimSpace(text)
-	if text == "" || s.isCompacting() || s.client == nil {
+	client := s.currentClient()
+	if text == "" || s.isCompacting() || client == nil {
 		return nil
 	}
 	s.mu().Lock()
 	expectedTurnID := s.codexTurnID
 	s.mu().Unlock()
-	err := s.client.CallLocked(ctx, "turn/steer", appserver.TurnSteerParams{
+	err := client.CallLocked(ctx, "turn/steer", appserver.TurnSteerParams{
 		ThreadID:       s.id,
 		Input:          []appserver.TextUserInput{{Type: "text", Text: text}},
 		ExpectedTurnID: expectedTurnID,
@@ -1477,12 +1608,17 @@ func (s *session) sandboxPolicyValue() *appserver.SandboxPolicy {
 
 // interrupt cancels the in-flight codex turn.
 func (s *session) interrupt(ctx context.Context) error {
-	if s.client == nil {
+	client := s.currentClient()
+	if client == nil {
 		return nil
 	}
 	sendCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	return s.client.Call(sendCtx, "turn/interrupt", appserver.TurnInterruptParams{ThreadID: s.id}, nil)
+	err := client.Call(sendCtx, "turn/interrupt", appserver.TurnInterruptParams{ThreadID: s.id}, nil)
+	if err != nil {
+		s.wedged.Store(true)
+	}
+	return err
 }
 
 // hostToolList renders the host tools for codex's MCP tool discovery.
@@ -2262,9 +2398,9 @@ func (s *session) currentRouter() *turnRouter {
 
 // cleanup releases bridge resources for a failed OpenSession.
 func (s *session) cleanup() {
-	if s.client != nil {
-		_ = s.client.Close()
-		s.client = nil
+	if client := s.currentClient(); client != nil {
+		_ = client.Close()
+		s.setClient(nil)
 	}
 	if s.broker != nil {
 		_ = s.broker.Close()
