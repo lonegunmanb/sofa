@@ -19,6 +19,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/blob/presigned"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
+	nibworker "github.com/lonegunmanb/sofa/nib/worker"
 )
 
 const (
@@ -26,7 +27,11 @@ const (
 	envTaskBlobAPIToken   = "SOFA_API_TOKEN"
 )
 
-var checkpointObjectRe = regexp.MustCompile(`^seq-([0-9]{6})-e([0-9]+)-artifacts\.zip$`)
+var (
+	checkpointObjectRe     = regexp.MustCompile(`^seq-([0-9]{6})-e([0-9]+)-artifacts\.zip$`)
+	productionCheckpointRe = regexp.MustCompile(`^seq-[0-9]{6}\.json$`)
+	attemptScopeRe         = regexp.MustCompile(`^g([0-9]+)-a([0-9]+)$`)
+)
 
 // presignBlobClient is the control-plane boundary that mints short-lived object
 // capabilities for a single task shard.
@@ -81,7 +86,7 @@ func newEnvTaskBlobStoreResolverWithProvider(
 		lookup = func(string) (string, bool) { return "", false }
 	}
 	fence := &assignmentEpochFence{}
-	return func(_ context.Context, runID, nodeAddr string, epoch uint64) (blob.Store, error) {
+	return func(ctx context.Context, runID, nodeAddr string, epoch uint64) (blob.Store, error) {
 		fence.observe(runID, nodeAddr, epoch)
 		if strings.TrimSpace(runID) == "" || strings.TrimSpace(nodeAddr) == "" || epoch == 0 {
 			return nil, errors.New("task blob scope requires run_id, node_addr and a non-zero epoch")
@@ -91,7 +96,7 @@ func newEnvTaskBlobStoreResolverWithProvider(
 			return newDaprTaskScopedStore(cpProvider, fence, runID, nodeAddr, epoch)
 		}
 		client := nibclient.New(addr, strings.TrimSpace(envOrDefault(lookup, envTaskBlobAPIToken, "")))
-		return newTaskScopedPresignedStoreWithProvider(client, cpProvider, fence, runID, nodeAddr, epoch)
+		return newTaskScopedPresignedStoreWithProviderCtx(ctx, client, cpProvider, fence, runID, nodeAddr, epoch)
 	}
 }
 
@@ -100,16 +105,29 @@ func newTaskBlobStoreResolverWithProvider(
 	cpProvider func() daprclient.Client,
 ) func(context.Context, string, string, uint64) (blob.Store, error) {
 	fence := &assignmentEpochFence{}
-	return func(_ context.Context, runID, nodeAddr string, epoch uint64) (blob.Store, error) {
+	return func(ctx context.Context, runID, nodeAddr string, epoch uint64) (blob.Store, error) {
 		fence.observe(runID, nodeAddr, epoch)
 		if client == nil {
 			return nil, nil
 		}
-		return newTaskScopedPresignedStoreWithProvider(client, cpProvider, fence, runID, nodeAddr, epoch)
+		return newTaskScopedPresignedStoreWithProviderCtx(ctx, client, cpProvider, fence, runID, nodeAddr, epoch)
 	}
 }
 
 func newTaskScopedPresignedStoreWithProvider(
+	client presignBlobClient,
+	cpProvider func() daprclient.Client,
+	fence *assignmentEpochFence,
+	runID, nodeAddr string,
+	epoch uint64,
+) (blob.Store, error) {
+	return newTaskScopedPresignedStoreWithProviderCtx(
+		context.Background(), client, cpProvider, fence, runID, nodeAddr, epoch,
+	)
+}
+
+func newTaskScopedPresignedStoreWithProviderCtx(
+	ctx context.Context,
 	client presignBlobClient,
 	cpProvider func() daprclient.Client,
 	fence *assignmentEpochFence,
@@ -122,6 +140,15 @@ func newTaskScopedPresignedStoreWithProvider(
 	if strings.TrimSpace(runID) == "" || strings.TrimSpace(nodeAddr) == "" || epoch == 0 {
 		return nil, errors.New("task blob scope requires run_id, node_addr and a non-zero epoch")
 	}
+	generation, attempt := uint64(1), uint64(1)
+	if scope, ok := nibworker.TaskAssignmentScopeFromContext(ctx); ok {
+		if scope.Generation > 0 {
+			generation = scope.Generation
+		}
+		if scope.Attempt > 0 {
+			attempt = scope.Attempt
+		}
+	}
 	minter := &taskScopedBlobMinter{
 		client:     client,
 		cpProvider: cpProvider,
@@ -129,9 +156,12 @@ func newTaskScopedPresignedStoreWithProvider(
 		runID:      runID,
 		nodeAddr:   nodeAddr,
 		epoch:      epoch,
+		generation: generation,
+		attempt:    attempt,
 		nodeLogKey: runner.NodeLogBlobKey(runID, nodeAddr, epoch),
 		runSeg:     sanitizeRunSegment(runID),
 		nodeSeg:    sanitizeNodeSegment(nodeAddr),
+		nodeAlias:  sofaSanitizeSegment(nodeAddr, "worker"),
 	}
 	return presigned.New(presigned.Options{Minter: minter, PutMinter: minter})
 }
@@ -162,9 +192,12 @@ type taskScopedBlobMinter struct {
 	runID      string
 	nodeAddr   string
 	epoch      uint64
+	generation uint64
+	attempt    uint64
 	nodeLogKey string
 	runSeg     string
 	nodeSeg    string
+	nodeAlias  string
 }
 
 func (m *taskScopedBlobMinter) MintGetURL(ctx context.Context, key string) (blob.PresignedURL, error) {
@@ -352,42 +385,108 @@ func stateDispatchAllowsKey(
 	epoch uint64,
 	key, method string,
 ) bool {
-	if key == runner.NodeLogBlobKey(runID, nodeAddr, epoch) {
+	rest, scopeOK := stripAttemptScopeKey(key)
+	if !scopeOK {
+		return false
+	}
+	if method != http.MethodPut && stateDispatchExactKey(state, key, rest) {
+		return true
+	}
+	if rest == runner.NodeLogBlobKey(runID, nodeAddr, epoch) {
 		return true
 	}
 	runSeg := sanitizeRunSegment(runID)
-	if strings.HasPrefix(key, "runs/"+runSeg+"/checkpoints/") {
-		suffix := strings.TrimPrefix(key, "runs/"+runSeg+"/checkpoints/")
+	if strings.HasPrefix(rest, "runs/"+runSeg+"/checkpoints/") {
+		suffix := strings.TrimPrefix(rest, "runs/"+runSeg+"/checkpoints/")
 		slash := strings.IndexByte(suffix, '/')
-		if slash > 0 && suffix[:slash] == sanitizeNodeSegment(nodeAddr) {
-			objectEpoch, ok := checkpointObjectEpoch(suffix[slash+1:])
-			return ok && (method != http.MethodPut || objectEpoch == epoch)
+		if slash > 0 && checkpointNodeSegmentMatches(suffix[:slash], nodeAddr) {
+			return checkpointObjectAllows(suffix[slash+1:], method, epoch, true)
 		}
 		return false
 	}
-	if strings.HasPrefix(key, "runs/"+runSeg+"/artifacts/") {
-		name := strings.TrimPrefix(key, "runs/"+runSeg+"/artifacts/")
+	if strings.HasPrefix(rest, "runs/"+runSeg+"/artifacts/") {
+		name := strings.TrimPrefix(rest, "runs/"+runSeg+"/artifacts/")
 		return method == http.MethodPut && isArtifactObjectName(name)
 	}
-	if method != http.MethodPut && strings.HasPrefix(key, "runs/"+runSeg+"/plan/") {
-		suffix := strings.TrimPrefix(key, "runs/"+runSeg+"/plan/")
+	if method != http.MethodPut && strings.HasPrefix(rest, "runs/"+runSeg+"/plan/") {
+		suffix := strings.TrimPrefix(rest, "runs/"+runSeg+"/plan/")
 		if suffix != "" && !strings.Contains(suffix, "/") {
 			return true
 		}
 	}
-	if method != http.MethodPut && state.Dispatch != nil {
-		if state.Dispatch.PlanBlobKey != "" && key == state.Dispatch.PlanBlobKey {
-			return true
-		}
-		for _, imp := range state.Dispatch.Imports {
-			for _, src := range imp.Sources {
-				if src.Artifact.BlobKey != "" && key == src.Artifact.BlobKey {
-					return true
-				}
+	return false
+}
+
+func stateDispatchExactKey(state *runpkg.GetNodeStateResp, key, rest string) bool {
+	if state == nil || state.Dispatch == nil {
+		return false
+	}
+	if state.Dispatch.PlanBlobKey != "" && (key == state.Dispatch.PlanBlobKey || rest == state.Dispatch.PlanBlobKey) {
+		return true
+	}
+	for _, imp := range state.Dispatch.Imports {
+		for _, src := range imp.Sources {
+			blobKey := src.Artifact.BlobKey
+			if blobKey != "" && (key == blobKey || rest == blobKey) {
+				return true
 			}
 		}
 	}
 	return false
+}
+
+func stripAttemptScopeKey(key string) (string, bool) {
+	slash := strings.IndexByte(key, '/')
+	if slash <= 0 {
+		return key, true
+	}
+	first := key[:slash]
+	if !strings.HasPrefix(first, "g") || !strings.Contains(first, "-a") {
+		return key, true
+	}
+	if attemptScopeRe.FindStringSubmatch(first) == nil {
+		return "", false
+	}
+	return key[slash+1:], true
+}
+
+func checkpointNodeSegmentMatches(segment, nodeAddr string) bool {
+	return segment == sanitizeNodeSegment(nodeAddr) || segment == sofaSanitizeSegment(nodeAddr, "worker")
+}
+
+func checkpointObjectAllows(name, method string, epoch uint64, hasAttemptScope bool) bool {
+	if objectEpoch, ok := checkpointObjectEpoch(name); ok {
+		return method != http.MethodPut || objectEpoch == epoch
+	}
+	if productionCheckpointRe.MatchString(name) {
+		if method == http.MethodPut {
+			return hasAttemptScope
+		}
+		return true
+	}
+	return false
+}
+
+func sofaSanitizeSegment(raw, fallback string) string {
+	var b strings.Builder
+	prevDash := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			b.WriteByte(c)
+			prevDash = false
+			continue
+		}
+		if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	out := strings.Trim(b.String(), "-_")
+	if out == "" {
+		return fallback
+	}
+	return out
 }
 
 func isControlPlaneMethodUnavailable(err error) bool {
@@ -402,37 +501,37 @@ func isControlPlaneMethodUnavailable(err error) bool {
 }
 
 func (m *taskScopedBlobMinter) localAllow(key, method string) (allowed bool, hardDenied bool) {
-	if key == m.nodeLogKey {
+	rest, hasScope, scopeOK := m.stripAttemptScope(key, method)
+	if !scopeOK || rest == "" {
+		return false, true
+	}
+	if rest == m.nodeLogKey {
 		return true, false
 	}
 	ownLogPrefix := "runs/" + m.runSeg + "/logs/"
-	if strings.HasPrefix(key, ownLogPrefix) {
+	if strings.HasPrefix(rest, ownLogPrefix) {
 		return false, true
 	}
 	ownCheckpointPrefix := "runs/" + m.runSeg + "/checkpoints/"
-	if strings.HasPrefix(key, ownCheckpointPrefix) {
-		suffix := strings.TrimPrefix(key, ownCheckpointPrefix)
+	if strings.HasPrefix(rest, ownCheckpointPrefix) {
+		suffix := strings.TrimPrefix(rest, ownCheckpointPrefix)
 		slash := strings.IndexByte(suffix, '/')
 		if slash <= 0 {
 			return false, true
 		}
 		segment := suffix[:slash]
 		name := suffix[slash+1:]
-		if segment != m.nodeSeg {
+		if segment != m.nodeSeg && segment != m.nodeAlias {
 			return false, true
 		}
-		objectEpoch, ok := checkpointObjectEpoch(name)
-		if !ok {
-			return false, true
-		}
-		if method == http.MethodPut && objectEpoch != m.epoch {
+		if !checkpointObjectAllows(name, method, m.epoch, hasScope) {
 			return false, true
 		}
 		return true, false
 	}
 	ownArtifactPrefix := "runs/" + m.runSeg + "/artifacts/"
-	if strings.HasPrefix(key, ownArtifactPrefix) {
-		name := strings.TrimPrefix(key, ownArtifactPrefix)
+	if strings.HasPrefix(rest, ownArtifactPrefix) {
+		name := strings.TrimPrefix(rest, ownArtifactPrefix)
 		if method == http.MethodPut {
 			if isArtifactObjectName(name) {
 				return true, false
@@ -444,14 +543,48 @@ func (m *taskScopedBlobMinter) localAllow(key, method string) (allowed bool, har
 	if method == http.MethodPut {
 		return false, true
 	}
-	if strings.HasPrefix(key, "runs/"+m.runSeg+"/plan/") {
-		suffix := strings.TrimPrefix(key, "runs/"+m.runSeg+"/plan/")
+	if strings.HasPrefix(rest, "runs/"+m.runSeg+"/plan/") {
+		suffix := strings.TrimPrefix(rest, "runs/"+m.runSeg+"/plan/")
 		if suffix != "" && !strings.Contains(suffix, "/") {
 			return true, false
 		}
 		return false, true
 	}
 	return false, false
+}
+
+func (m *taskScopedBlobMinter) stripAttemptScope(key, method string) (rest string, hasScope bool, ok bool) {
+	slash := strings.IndexByte(key, '/')
+	if slash <= 0 {
+		return key, false, true
+	}
+	first := key[:slash]
+	if !strings.HasPrefix(first, "g") || !strings.Contains(first, "-a") {
+		return key, false, true
+	}
+	match := attemptScopeRe.FindStringSubmatch(first)
+	if match == nil {
+		return "", false, false
+	}
+	gen, genErr := strconv.ParseUint(match[1], 10, 64)
+	attempt, attemptErr := strconv.ParseUint(match[2], 10, 64)
+	if genErr != nil || attemptErr != nil || gen == 0 || attempt == 0 {
+		return "", false, false
+	}
+	if strings.EqualFold(strings.TrimSpace(method), http.MethodPut) {
+		boundGen := m.generation
+		if boundGen == 0 {
+			boundGen = 1
+		}
+		boundAttempt := m.attempt
+		if boundAttempt == 0 {
+			boundAttempt = 1
+		}
+		if gen != boundGen || attempt != boundAttempt {
+			return "", false, false
+		}
+	}
+	return key[slash+1:], true, true
 }
 
 type daprTaskBlobMinter struct {

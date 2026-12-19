@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -341,6 +342,12 @@ func (s *qcBlobObjectSink) object(key string) string {
 	return string(s.objs[key])
 }
 
+func (b *qcPresignBoundary) object(key string) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.objects[key])
+}
+
 func (b *qcPresignBoundary) seedObject(key string, data []byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -453,37 +460,180 @@ func (c *qcBlobNodeDaprClient) ImplActorClientStub(stub actor.Client, _ ...confi
 
 func (s *qcBlobNodeState) allowsKey(key, method string, epoch uint64) bool {
 	method = strings.ToUpper(strings.TrimSpace(method))
+	rest, ok := stripAttemptScopeKey(key)
+	if !ok {
+		return false
+	}
+	hasScope := rest != key
 	runSeg := sanitizeRunSegment(s.runID)
-	nodeSeg := sanitizeNodeSegment(s.nodeAddr)
 	if method == http.MethodPut {
-		if key == runner.NodeLogBlobKey(s.runID, s.nodeAddr, epoch) {
+		if rest == runner.NodeLogBlobKey(s.runID, s.nodeAddr, epoch) {
 			return true
 		}
-		if strings.HasPrefix(key, "runs/"+runSeg+"/artifacts/") {
-			return isArtifactObjectName(strings.TrimPrefix(key, "runs/"+runSeg+"/artifacts/"))
+		if strings.HasPrefix(rest, "runs/"+runSeg+"/artifacts/") {
+			return isArtifactObjectName(strings.TrimPrefix(rest, "runs/"+runSeg+"/artifacts/"))
 		}
-		prefix := "runs/" + runSeg + "/checkpoints/" + nodeSeg + "/"
-		if strings.HasPrefix(key, prefix) {
-			objectEpoch, ok := checkpointObjectEpoch(strings.TrimPrefix(key, prefix))
-			return ok && objectEpoch == epoch
+		if strings.HasPrefix(rest, "runs/"+runSeg+"/checkpoints/") {
+			suffix := strings.TrimPrefix(rest, "runs/"+runSeg+"/checkpoints/")
+			slash := strings.IndexByte(suffix, '/')
+			if slash > 0 && checkpointNodeSegmentMatches(suffix[:slash], s.nodeAddr) {
+				return checkpointObjectAllows(suffix[slash+1:], method, epoch, hasScope)
+			}
 		}
 		return false
 	}
 	if method != http.MethodGet && method != http.MethodHead {
 		return false
 	}
-	if s.planKey != "" && key == s.planKey {
+	if s.planKey != "" && (key == s.planKey || rest == s.planKey) {
 		return true
 	}
 	for _, imp := range s.imports {
-		if key == imp {
+		if key == imp || rest == imp {
 			return true
 		}
 	}
-	prefix := "runs/" + runSeg + "/checkpoints/" + nodeSeg + "/"
-	if strings.HasPrefix(key, prefix) {
-		_, ok := checkpointObjectEpoch(strings.TrimPrefix(key, prefix))
-		return ok
+	if strings.HasPrefix(rest, "runs/"+runSeg+"/checkpoints/") {
+		suffix := strings.TrimPrefix(rest, "runs/"+runSeg+"/checkpoints/")
+		slash := strings.IndexByte(suffix, '/')
+		if slash > 0 && checkpointNodeSegmentMatches(suffix[:slash], s.nodeAddr) {
+			return checkpointObjectAllows(suffix[slash+1:], method, epoch, hasScope)
+		}
 	}
 	return false
+}
+
+// QC-008: the production Sofa checkpoint writer emits attempt-prefixed .json
+// keys. Exact active-assignment keys must be accepted while sibling attempts,
+// generations, nodes and stale epochs remain hard denied.
+func TestQC215cScopedCheckpointAttemptKeyParity(t *testing.T) {
+	m := &taskScopedBlobMinter{
+		runID:      "r",
+		nodeAddr:   "worker.a",
+		epoch:      2,
+		generation: 1,
+		attempt:    1,
+		nodeLogKey: runner.NodeLogBlobKey("r", "worker.a", 2),
+		runSeg:     sanitizeRunSegment("r"),
+		nodeSeg:    sanitizeNodeSegment("worker.a"),
+		nodeAlias:  sofaSanitizeSegment("worker.a", "worker"),
+	}
+	allowed := []struct {
+		name   string
+		key    string
+		method string
+	}{
+		{"production checkpoint hashed segment", "g1-a1/runs/r/checkpoints/worker_a_51dc5787/seq-000001.json", http.MethodPut},
+		{"production checkpoint writer segment", "g1-a1/runs/r/checkpoints/worker-a/seq-000001.json", http.MethodPut},
+		{"production checkpoint read", "g1-a1/runs/r/checkpoints/worker-a/seq-000001.json", http.MethodGet},
+		{"legacy current epoch zip", "runs/r/checkpoints/worker_a_51dc5787/seq-000001-e2-artifacts.zip", http.MethodPut},
+		{"own artifact", "runs/r/artifacts/local.zip", http.MethodPut},
+		{"assigned plan read", "runs/r/plan/plan.zip", http.MethodGet},
+	}
+	for _, tc := range allowed {
+		t.Run(tc.name, func(t *testing.T) {
+			got, hardDenied := m.localAllow(tc.key, tc.method)
+			assert.True(t, got, "key=%s method=%s", tc.key, tc.method)
+			assert.False(t, hardDenied)
+		})
+	}
+	denied := []struct {
+		name   string
+		key    string
+		method string
+	}{
+		{"stale attempt write", "g1-a2/runs/r/checkpoints/worker-a/seq-000001.json", http.MethodPut},
+		{"stale generation write", "g2-a1/runs/r/checkpoints/worker-a/seq-000001.json", http.MethodPut},
+		{"sibling node write", "g1-a1/runs/r/checkpoints/worker-b/seq-000001.json", http.MethodPut},
+		{"sibling node hashed write", "g1-a1/runs/r/checkpoints/worker_b_f577cc71/seq-000001.json", http.MethodPut},
+		{"stale epoch zip write", "runs/r/checkpoints/worker_a_51dc5787/seq-000001-e1-artifacts.zip", http.MethodPut},
+		{"malformed attempt prefix", "g1-ax/runs/r/checkpoints/worker-a/seq-000001.json", http.MethodPut},
+		{"bare production json write", "runs/r/checkpoints/worker-a/seq-000001.json", http.MethodPut},
+		{"unassigned run write", "g1-a1/runs/other/artifacts/x.zip", http.MethodPut},
+	}
+	for _, tc := range denied {
+		t.Run(tc.name, func(t *testing.T) {
+			got, hardDenied := m.localAllow(tc.key, tc.method)
+			assert.False(t, got, "key=%s method=%s", tc.key, tc.method)
+			assert.True(t, hardDenied)
+		})
+	}
+}
+
+// QC-003/QC-008: through the configured task store with no global BlobStore,
+// production attempt-prefixed checkpoints and artifacts are authorized and
+// stored, assigned reads remain available, and sibling/stale attempts are
+// denied before any presign request.
+func TestQC215cScopedProductionCheckpointStoreParity(t *testing.T) {
+	t.Setenv("SOFA_SERVER_ADDR", "")
+	t.Setenv("SOFA_API_TOKEN", "")
+	boundary := newQCPresignBoundary(t, "fixture-token")
+	state := newQCBlobNodeState("r", "worker.a", 2)
+	state.planKey = "runs/r/plan/plan.zip"
+	state.imports = []string{"runs/upstream-run/artifacts/art_up.zip"}
+	state.dispatchImports = []artifact.ImportRequest{{
+		Name: "up",
+		Sources: []artifact.ImportSource{{
+			Artifact: artifact.PublishedArtifact{BlobKey: "runs/upstream-run/artifacts/art_up.zip"},
+		}},
+	}}
+	client := &qcBlobNodeDaprClient{state: state, objectBase: boundary.server.URL}
+	opts := captureFactoryOptions(t, func() error {
+		return startStandaloneWorker(context.Background(), &cobra.Command{},
+			&workerCommandConfig{runtimeBin: "/nonexistent-podman-qc"},
+			&workerStartup{listen: "127.0.0.1:0", tempDir: t.TempDir()}, nil,
+			func() daprclient.Client { return client })
+	})
+	t.Setenv("SOFA_SERVER_ADDR", boundary.server.URL)
+	t.Setenv("SOFA_API_TOKEN", "fixture-token")
+	ctx := context.Background()
+	store, err := opts.TaskBlobStore(ctx, "r", "worker.a", 2)
+	require.NoError(t, err)
+	require.NotNil(t, store)
+
+	checkpointKey := "g1-a1/runs/r/checkpoints/worker-a/seq-000001.json"
+	checkpointBytes := []byte(`{"seq":1,"diary":"step 1"}`)
+	meta, err := store.Put(ctx, checkpointKey, bytes.NewReader(checkpointBytes), "")
+	require.NoError(t, err)
+	assert.Equal(t, checkpointKey, meta.Key)
+	assert.Equal(t, checkpointBytes, []byte(boundary.object(checkpointKey)))
+
+	artifactKey := "g1-a1/runs/r/artifacts/local.zip"
+	_, err = store.Put(ctx, artifactKey, strings.NewReader("archive fixture"), "")
+	require.NoError(t, err)
+	assert.Equal(t, "archive fixture", boundary.object(artifactKey))
+
+	boundary.seedObject("runs/r/plan/plan.zip", []byte("plan fixture"))
+	boundary.seedObject("runs/upstream-run/artifacts/art_up.zip", []byte("import fixture"))
+	priorKey := "g1-a2/runs/r/checkpoints/worker-a/seq-000000.json"
+	boundary.seedObject(priorKey, []byte("prior checkpoint"))
+	for key, want := range map[string]string{
+		"runs/r/plan/plan.zip":                   "plan fixture",
+		"runs/upstream-run/artifacts/art_up.zip": "import fixture",
+		priorKey:                                 "prior checkpoint",
+		"g1-a1/runs/r/checkpoints/worker-a/seq-000001.json": `{"seq":1,"diary":"step 1"}`,
+	} {
+		rc, _, getErr := store.Get(ctx, key, "")
+		require.NoErrorf(t, getErr, "assigned read %s", key)
+		data, readErr := io.ReadAll(rc)
+		require.NoError(t, rc.Close())
+		require.NoError(t, readErr)
+		assert.Equalf(t, want, string(data), "assigned read %s", key)
+	}
+
+	beforeDenied := len(boundary.requests())
+	deniedPuts := []string{
+		"g1-a2/runs/r/checkpoints/worker-a/seq-000001.json",
+		"g2-a1/runs/r/checkpoints/worker-a/seq-000001.json",
+		"g1-a1/runs/r/checkpoints/worker-b/seq-000001.json",
+	}
+	for _, key := range deniedPuts {
+		_, putErr := store.Put(ctx, key, strings.NewReader("denied"), "")
+		require.Errorf(t, putErr, "stale/sibling PUT %s", key)
+	}
+	_, putErr := store.Put(ctx, "runs/r/checkpoints/worker_a_51dc5787/seq-000001-e1-artifacts.zip", strings.NewReader("stale epoch"), "")
+	require.Error(t, putErr)
+	_, _, getErr := store.Get(ctx, "runs/other/artifacts/unassigned.zip", "")
+	require.Error(t, getErr)
+	assert.Equal(t, beforeDenied, len(boundary.requests()), "denied operations must not reach presign")
 }

@@ -3,7 +3,6 @@ package worker
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"github.com/lonegunmanb/sofa/nib/worker/executor"
 	"strings"
 )
 
@@ -78,8 +77,4 @@ func sanitizeCheckpointNodeSegment(nodeAddr string) string {
 	}
 	sum := sha256.Sum256([]byte(nodeAddr))
 	return prefix + "_" + hex.EncodeToString(sum[:4])
-}
-
-func isSofaNodeAssignment(assign executor.AssignedTask) bool {
-	return assign.Spec.Owner.Namespace == "sofa" && assign.Spec.Owner.Kind == "sofa.node"
 }

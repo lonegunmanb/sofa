@@ -55,8 +55,9 @@ func runArchiveTask(
 		Capacity:      nibworker.Capacity{MaxConcurrency: 1, Arch: runtime.GOOS + "/" + runtime.GOARCH},
 		Registry:      &matrixLogRegistry{},
 		Tasks:         tasks,
-		BlobStore:     store,
-		TaskBlobStore: taskStoreResolver,
+		BlobStore:       store,
+		TaskBlobStore:   taskStoreResolver,
+		SofaTaskAdapter: true,
 		SecretResolver: secrets.NewHostResolver(secrets.HostResolverOptions{
 			LookupEnv: func(key string) (string, bool) {
 				if key == "SOFA_LOG_REDACT" {
@@ -243,8 +244,9 @@ func TestSlice215cArchiveSurfacesExhaustedFailure(t *testing.T) {
 		Executors: registryExec,
 		Capacity:  nibworker.Capacity{MaxConcurrency: 1, Arch: runtime.GOOS + "/" + runtime.GOARCH},
 		Registry:  &matrixLogRegistry{},
-		Tasks:     tasks,
-		BlobStore: failing,
+		Tasks:           tasks,
+		BlobStore:       failing,
+		SofaTaskAdapter: true,
 		SecretResolver: secrets.NewHostResolver(secrets.HostResolverOptions{
 			LookupEnv: func(key string) (string, bool) {
 				if key == "SOFA_LOG_REDACT" {

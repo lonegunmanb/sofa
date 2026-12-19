@@ -487,14 +487,15 @@ func newTaskRuntime(w *TaskWorker, act *activeTask) *taskRuntime {
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		resolved, err := w.opts.TaskBlobStore(ctx, runID, nodeAddr, epoch)
+		resolveCtx := contextWithTaskAssignmentScope(ctx, act.assign.Generation, act.assign.Attempt, act.assign.LeaseID)
+		resolved, err := w.opts.TaskBlobStore(resolveCtx, runID, nodeAddr, epoch)
 		if err != nil {
 			w.warnf("resolve task blob store: %v", err)
 		} else {
 			store = resolved
 		}
 	}
-	sofaAdapter := w.opts.SofaTaskAdapter || isSofaNodeAssignment(act.assign)
+	sofaAdapter := w.opts.SofaTaskAdapter
 	if sofaAdapter && runID != "" && nodeAddr != "" {
 		archive = newNodeLogArchiveSink(store, w.opts.Clock, w.processID, runID, nodeAddr, epoch)
 	}
@@ -519,7 +520,7 @@ func newTaskRuntime(w *TaskWorker, act *activeTask) *taskRuntime {
 		runID:        runID,
 		nodeAddr:     nodeAddr,
 		epoch:        epoch,
-		canonicalKey: (sofaAdapter || w.opts.TaskBlobStore != nil) && runID != "" && nodeAddr != "",
+		canonicalKey: sofaAdapter && runID != "" && nodeAddr != "",
 		lastSeq:      act.assign.CheckpointSeq,
 		secrets:      act.secrets,
 	}
