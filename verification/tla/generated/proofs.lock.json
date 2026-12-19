@@ -127,6 +127,19 @@
       "cfg_file": "verification/tla/generated/TaskRegistryCluster.cfg",
       "artifact_sha256": "9eef5b974fc9d855e0fe685b3f5043271792c7d9e36ee7b56c9f55ee4a763770",
       "distinct_states": 6084
+    },
+    "TurnGate": {
+      "kind": "single",
+      "actors": [
+        "TurnGateActor"
+      ],
+      "source_specs": [
+        "nib/contracts/turngate/turn_gate_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/TurnGate.tla",
+      "cfg_file": "verification/tla/generated/TurnGate.cfg",
+      "artifact_sha256": "76175d7e10e169fae56d84820f1df095b16d66486059d88862b37c3b5e880485",
+      "distinct_states": 47320
     }
   }
 }

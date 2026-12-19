@@ -269,6 +269,7 @@ nib/actor/relay/bus.go turnLockedInvoker.InvokeActor # nib substrate API/helper 
 nib/actor/relay/bus.go turnLockedInvoker.acquireTurn # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actor/relay/bus.go turnLockedInvoker.releaseTurn # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actor/task/domain/state.go NewState # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/envelope.go MapTrueCount # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actorrt/envelope.go SeqPrepend # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actorrt/envelope.go SeqTail # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actorrt/envelope.go SortedKeys # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products

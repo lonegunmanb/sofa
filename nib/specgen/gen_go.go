@@ -3519,6 +3519,11 @@ func (g *goActorGen) renderCall(e ExprIR, ctrlVar string) string {
 				g.useNext = true
 				return "actorrt.MapGet(" + g.renderExpr(e.Args[0], "nextCtrl") + ", " + g.renderExpr(e.Args[1], ctrlVar) + ")"
 			}
+		case "MapTrueCount":
+			if len(e.Args) == 1 {
+				g.useNext = true
+				return "actorrt.MapTrueCount(" + g.renderExpr(e.Args[0], "nextCtrl") + ")"
+			}
 		case "SeqHas", "SeqLen", "SeqHead", "SeqTail", "SetHas", "SetLen", "SetPeek":
 			return g.renderActorrtCall(name, e.Args, ctrlVar)
 		case "MapSet", "SeqAppend", "SeqPrepend", "SeqRemove", "SetInsert", "SetRemove":
