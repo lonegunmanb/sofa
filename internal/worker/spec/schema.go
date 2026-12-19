@@ -1609,10 +1609,6 @@ func optionalKnownString(block *golden.HclBlock, ctx *hcl.EvalContext, name, sco
 	return unmarked.AsString(), true, nil
 }
 
-func RequiredStringAllowUnknown(block *golden.HclBlock, ctx *hcl.EvalContext, name, scope string) (cty.Value, error) {
-	return requiredStringAllowUnknown(block, ctx, name, scope)
-}
-
 func requiredStringAllowUnknown(block *golden.HclBlock, ctx *hcl.EvalContext, name, scope string) (cty.Value, error) {
 	attr, ok := block.Attributes()[name]
 	if !ok {
