@@ -204,10 +204,11 @@ type Server struct {
 	mcpQuotaMu           sync.Mutex
 	mcpQuotaReservations map[string]struct{}
 
-	taskEvents       *task.TaskEventBuffer
-	taskEventsOnce   sync.Once
-	taskBridgeCancel context.CancelFunc
-	taskBridgeDone   chan struct{}
+	taskEvents         *task.TaskEventBuffer
+	taskEventsOnce     sync.Once
+	taskBridgeCancel   context.CancelFunc
+	taskBridgeDone     chan struct{}
+	qcVerdictPersistMu sync.Mutex
 
 	mu              sync.Mutex
 	started         bool

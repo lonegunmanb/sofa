@@ -67,6 +67,9 @@ type WSHub struct {
 	clients    map[*wsClient]struct{}
 	closed     bool
 	bufferSize int
+
+	qcVerdictMu sync.RWMutex
+	onQCVerdict func(context.Context, mcpserver.QCVerdictEventInput)
 }
 
 // NewWSHub constructs a thread-safe WebSocket fan-out hub with bounded per-client buffers.
@@ -149,6 +152,48 @@ func (h *WSHub) Publish(ev WSEvent) {
 			c.cancel()
 		}
 	}
+	if ev.Topic == runner.EventsTopic && ev.Type == runner.QCVerdictSummaryKind {
+		h.scheduleQCVerdictFrame(ev)
+	}
+}
+
+// scheduleQCVerdictFrame copies the payload bytes and moves all verdict frame decoding and
+// conversion off Publish's delivery path.
+func (h *WSHub) scheduleQCVerdictFrame(ev WSEvent) {
+	payload := append(json.RawMessage(nil), ev.Payload...)
+	frame := ev
+	frame.Payload = payload
+	go h.observeQCVerdictFrame(frame)
+}
+
+func (h *WSHub) observeQCVerdictFrame(ev WSEvent) {
+	var frame struct {
+		RunID     string     `json:"run_id"`
+		NodeAddr  string     `json:"node_addr"`
+		Epoch     uint64     `json:"epoch"`
+		Text      string     `json:"text"`
+		Timestamp *time.Time `json:"timestamp"`
+	}
+	if err := json.Unmarshal(ev.Payload, &frame); err != nil {
+		return
+	}
+	runID := frame.RunID
+	if runID == "" {
+		runID = ev.RunID
+	}
+	nodeAddr := frame.NodeAddr
+	if nodeAddr == "" {
+		nodeAddr = ev.NodeAddr
+	}
+	epoch := frame.Epoch
+	if epoch == 0 {
+		epoch = ev.Epoch
+	}
+	ts := ev.Timestamp
+	if frame.Timestamp != nil && !frame.Timestamp.IsZero() {
+		ts = frame.Timestamp.UTC()
+	}
+	h.observeQCVerdict(runID, nodeAddr, epoch, ts, frame.Text)
 }
 
 // wantsTopic reports whether the subscriber subscribed to topic; a nil whitelist accepts all.
@@ -199,6 +244,21 @@ func (h *WSHub) Close() {
 	}
 }
 
+// SetOnQCVerdict registers the best-effort observer invoked for each qc_verdict_summary node log.
+// The callback runs asynchronously and must never call RunActor RPCs synchronously.
+func (h *WSHub) SetOnQCVerdict(fn func(context.Context, mcpserver.QCVerdictEventInput)) {
+	h.qcVerdictMu.Lock()
+	h.onQCVerdict = fn
+	h.qcVerdictMu.Unlock()
+}
+
+func (h *WSHub) qcVerdictObserver() func(context.Context, mcpserver.QCVerdictEventInput) {
+	h.qcVerdictMu.RLock()
+	fn := h.onQCVerdict
+	h.qcVerdictMu.RUnlock()
+	return fn
+}
+
 // HandlePubSubEvent normalizes raw Dapr PubSub payloads from sofa-events, sofa.run.events or
 // sofa.worker.events and fans them out.
 func (h *WSHub) HandlePubSubEvent(_ context.Context, topic string, rawData []byte) error {
@@ -245,6 +305,51 @@ func (h *WSHub) HandlePubSubEvent(_ context.Context, topic string, rawData []byt
 		Payload:   json.RawMessage(trimmed),
 	})
 	return nil
+}
+
+// observeQCVerdict forwards a qc_verdict_summary node log to the registered observer without
+// blocking the PubSub delivery goroutine.
+func (h *WSHub) observeQCVerdict(runID, nodeAddr string, epoch uint64, ts time.Time, text string) {
+	observer := h.qcVerdictObserver()
+	if observer == nil {
+		return
+	}
+	summary, ok := runner.ParseQCRoundVerdictSummary(text)
+	if !ok {
+		return
+	}
+	issues := make([]mcpserver.QCVerdictIssueInput, 0, len(summary.Issues))
+	for _, issue := range summary.Issues {
+		issues = append(issues, mcpserver.QCVerdictIssueInput{
+			ID:        issue.ID,
+			Criterion: issue.Criterion,
+			Code:      issue.Code,
+			Severity:  issue.Severity,
+			Message:   issue.Message,
+			Path:      issue.Path,
+		})
+	}
+	observedAt := summary.Timestamp
+	if observedAt.IsZero() {
+		observedAt = ts
+	}
+	input := mcpserver.QCVerdictEventInput{
+		RunID:        runID,
+		NodeAddr:     nodeAddr,
+		Epoch:        epoch,
+		Round:        summary.Round,
+		Decision:     summary.Decision,
+		Summary:      summary.Summary,
+		BlockerCount: summary.BlockerCount,
+		NitCount:     summary.NitCount,
+		Issues:       issues,
+		Timestamp:    observedAt,
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		observer(ctx, input)
+	}()
 }
 
 // handleWorkerLifecycleEvent fans one sofa.worker.events payload out. The registry only ever emits

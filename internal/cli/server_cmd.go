@@ -29,6 +29,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/git"
+	"github.com/lonegunmanb/sofa/internal/mcpserver"
 	"github.com/lonegunmanb/sofa/internal/server"
 	"github.com/lonegunmanb/sofa/internal/webui"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
@@ -1383,10 +1384,26 @@ func newDevServer(
 	if err != nil {
 		return nil, fmt.Errorf("create server: %w", err)
 	}
+	wireQCVerdictIngestion(srv)
 	if err := mountNibWorkerHandlers(srv, nibWorker); err != nil {
 		return nil, err
 	}
 	return srv, nil
+}
+
+// wireQCVerdictIngestion forwards qc_verdict_summary node log frames from the WebSocket hub to
+// the SEP-3415 event journal asynchronously.
+func wireQCVerdictIngestion(srv *server.Server) {
+	if srv == nil {
+		return
+	}
+	ingestor := srv.MCPEventIngestor()
+	if ingestor == nil {
+		return
+	}
+	srv.Hub().SetOnQCVerdict(func(ctx context.Context, ev mcpserver.QCVerdictEventInput) {
+		_ = ingestor.RecordQCVerdict(ctx, ev)
+	})
 }
 
 func newDevDaprHost(absStateDir string, srv *server.Server) (*daprhost.Manager, error) {
@@ -1694,6 +1711,7 @@ func newDistributedServer(
 	if err != nil {
 		return nil, fmt.Errorf("create server: %w", err)
 	}
+	wireQCVerdictIngestion(srv)
 	return srv, nil
 }
 

@@ -52,6 +52,13 @@ type NodeSessionDetail struct {
 type runtimeDigest struct {
 	activePhase string
 	roles       map[string]*roleRuntimeDigest
+	qcVerdicts  []shardQCVerdict
+}
+
+// shardQCVerdict pairs one persisted qc_verdict_summary payload with its recorded epoch.
+type shardQCVerdict struct {
+	epoch   uint64
+	summary runner.QCRoundVerdictSummary
 }
 
 // roleRuntimeDigest carries the latest identity and aggregated token usage of one role.
@@ -158,12 +165,23 @@ func accumulateSessionRuntimeLine(digest *runtimeDigest, raw string) *runtimeDig
 }
 
 func accumulateSessionRuntimeLogEvent(digest *runtimeDigest, ev runner.LogEvent) *runtimeDigest {
+	if ev.Kind == runner.QCVerdictSummaryKind {
+		if summary, ok := runner.ParseQCRoundVerdictSummary(ev.Text); ok {
+			if digest == nil {
+				digest = &runtimeDigest{}
+			}
+			digest.qcVerdicts = append(digest.qcVerdicts, shardQCVerdict{epoch: ev.Epoch, summary: summary})
+		}
+	}
 	phase := phaseForSessionRole(ev.SessionRole)
 	if phase == "" {
 		return digest
 	}
 	if digest == nil {
-		digest = &runtimeDigest{roles: map[string]*roleRuntimeDigest{}}
+		digest = &runtimeDigest{}
+	}
+	if digest.roles == nil {
+		digest.roles = map[string]*roleRuntimeDigest{}
 	}
 	digest.activePhase = phase
 
@@ -256,8 +274,13 @@ func (s *Server) readSessionRuntime(ctx context.Context, runID, nodeAddr string,
 	}
 	defer func() { _ = reader.Close() }()
 	digest, err := summarizeSessionRuntime(reader)
-	if err != nil || digest == nil {
+	if err != nil {
 		return nil
+	}
+	if digest == nil {
+		// Cache an empty digest so a later projection pass within or across requests reuses this
+		// read instead of re-fetching an unattributable shard.
+		digest = &runtimeDigest{}
 	}
 	// Cache under the revision actually read. Stat ran before Get, so a concurrent overwrite in
 	// between makes meta stale; keying on Get's metadata prevents a digest derived from revision B
@@ -337,6 +360,17 @@ func (d *runtimeDigest) clone() *runtimeDigest {
 		return nil
 	}
 	out := &runtimeDigest{activePhase: d.activePhase}
+	if len(d.qcVerdicts) > 0 {
+		out.qcVerdicts = make([]shardQCVerdict, len(d.qcVerdicts))
+		for i, v := range d.qcVerdicts {
+			cp := shardQCVerdict{epoch: v.epoch, summary: v.summary}
+			if v.summary.Issues != nil {
+				cp.summary.Issues = make([]runner.QCRoundVerdictIssueSummary, len(v.summary.Issues))
+				copy(cp.summary.Issues, v.summary.Issues)
+			}
+			out.qcVerdicts[i] = cp
+		}
+	}
 	if d.roles != nil {
 		out.roles = make(map[string]*roleRuntimeDigest, len(d.roles))
 		for role, src := range d.roles {

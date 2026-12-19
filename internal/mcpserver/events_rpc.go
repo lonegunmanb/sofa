@@ -58,6 +58,7 @@ func eventsCatalog() []eventDescriptor {
 	out = append(out, builder.decisionEventDescriptors()...)
 	out = append(out, builder.nodeEventDescriptors()...)
 	out = append(out, builder.workerEventDescriptors()...)
+	out = append(out, builder.qcVerdictEventDescriptor())
 	out = append(out, builder.aggregateEventDescriptor())
 	return out
 }
@@ -211,6 +212,20 @@ func (b eventSchemaBuilder) workerEventDescriptors() []eventDescriptor {
 				"target_statuses": b.strList,
 			}),
 		},
+	}
+}
+
+func (b eventSchemaBuilder) qcVerdictEventDescriptor() eventDescriptor {
+	return eventDescriptor{
+		Name:        EventQCVerdict,
+		Description: "A QC round completed with a pass or revise verdict.",
+		Delivery:    b.push,
+		InputSchema: b.filter(map[string]any{
+			"namespace": b.str,
+			"run_id":    b.str,
+			"node_addr": b.str,
+			"decision":  b.str,
+		}),
 	}
 }
 

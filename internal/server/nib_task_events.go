@@ -67,6 +67,7 @@ type nibNodeLogPage struct {
 type taskEventPayloadFields struct {
 	Kind          string                     `json:"kind"`
 	Text          string                     `json:"text"`
+	Result        json.RawMessage            `json:"result,omitempty"`
 	Error         string                     `json:"error"`
 	FailureReason string                     `json:"failure_reason"`
 	PauseReason   string                     `json:"pause_reason"`
@@ -110,6 +111,7 @@ func (s *Server) handleNibTaskEvent(ctx context.Context, event task.TaskEvent) e
 	if stored.Type == task.TaskEventTaskStarted || stored.Type == "sofa.worker.outcome" {
 		s.invalidateRunCache(stored.RunID)
 	}
+	s.persistNibQCVerdictEvent(ctx, stored, "", "")
 	s.publishNibTaskLog(stored)
 	switch stored.Type {
 	case task.TaskEventTaskStarted:
@@ -384,6 +386,11 @@ func taskEventToDaemonLog(event task.TaskEvent) runner.LogEvent {
 	if errText == "" {
 		errText = fields.PauseReason
 	}
+	text := fields.Text
+	if text == "" && kind == runner.QCVerdictSummaryKind && len(fields.Result) > 0 {
+		// The finite structured transport preserves the public LogEvent.Text JSON contract.
+		text = strings.TrimSpace(string(fields.Result))
+	}
 	return runner.LogEvent{
 		Timestamp:   taskEventTimestamp(event),
 		RunID:       event.RunID,
@@ -394,7 +401,7 @@ func taskEventToDaemonLog(event task.TaskEvent) runner.LogEvent {
 		Kind:        kind,
 		ToolCallID:  fields.ToolCallID,
 		ToolName:    fields.ToolName,
-		Text:        fields.Text,
+		Text:        text,
 		Error:       errText,
 		Usage:       fields.Usage,
 		SessionRole: role,
@@ -769,6 +776,7 @@ func (s *Server) projectNibNodeLogs(
 		return nibNodeLogPage{}, err != nil, err
 	}
 	events := query.Events
+	s.persistNibQCVerdictEvents(ctx, events, runID, canonical)
 	hasEpoch := epoch == 0 || len(events) > 0
 	events, filtered := trimTaskEventTail(events, tailLines)
 	page := nibNodeLogPage{

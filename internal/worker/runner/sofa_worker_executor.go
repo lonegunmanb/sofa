@@ -2537,6 +2537,9 @@ type harnessEventPayload struct {
 
 func harnessEventPayloadFor(event harnessruntime.Event, secrets nibworker.SecretAccess) harnessEventPayload {
 	strictScrub := func(value string) string { return scrubStrictSecretMessage(secrets, value) }
+	if event.Kind == EventKindQCVerdictSummary {
+		return qcVerdictHarnessEventPayload(event, strictScrub)
+	}
 	scrub := strictScrub
 	text := strictScrub(event.Text)
 	if strings.TrimSpace(text) == "" && event.Kind == harnessruntime.EventToolExecutionStart && len(event.ArgumentsJSON) > 0 {
@@ -2567,6 +2570,45 @@ func cloneTokenUsage(usage *harnessruntime.TokenUsage) *harnessruntime.TokenUsag
 	}
 	cloned := *usage
 	return &cloned
+}
+
+// qcVerdictHarnessEventPayload transports the verdict summary as a finite structured `result`
+// record. Redaction happens on the decoded string fields before the payload is encoded, so a
+// legal secret value such as a double quote can never corrupt the JSON schema. Using `result`
+// also keeps nib/worker's streaming scrubber from holding back the final brace as a possible
+// secret prefix.
+func qcVerdictHarnessEventPayload(event harnessruntime.Event, strictScrub func(string) string) harnessEventPayload {
+	payload := harnessEventPayload{
+		EventID:      strictScrub(event.EventID),
+		Kind:         QCVerdictSummaryKind,
+		MessageID:    strictScrub(event.MessageID),
+		ToolCallID:   strictScrub(event.ToolCallID),
+		ToolName:     strictScrub(event.ToolName),
+		SubagentName: strictScrub(event.SubagentName),
+		Error:        strictScrub(event.ErrorMessage),
+		SessionRole:  event.SessionRole,
+		Round:        event.Round,
+		SessionID:    strictScrub(event.SessionID),
+		Model:        strictScrub(event.Model),
+		Usage:        cloneTokenUsage(event.Usage),
+	}
+	summary, ok := ParseQCRoundVerdictSummary(event.Text)
+	if !ok {
+		return payload
+	}
+	// Preserve the schema keys, enum decision and issue severity; redact only free text.
+	summary.Summary = strictScrub(summary.Summary)
+	for index := range summary.Issues {
+		issue := &summary.Issues[index]
+		issue.Message = strictScrub(issue.Message)
+		issue.Path = strictScrub(issue.Path)
+	}
+	encoded, err := json.Marshal(summary)
+	if err != nil {
+		return payload
+	}
+	payload.Result = json.RawMessage(encoded)
+	return payload
 }
 
 func scrubSecretValue(secrets nibworker.SecretAccess, value string) string {
@@ -2789,6 +2831,8 @@ func harnessEventKindName(kind harnessruntime.EventKind) string {
 		return "context_pressure"
 	case harnessruntime.EventCompactionCompleted:
 		return "compaction_completed"
+	case EventKindQCVerdictSummary:
+		return QCVerdictSummaryKind
 	default:
 		return "unspecified"
 	}

@@ -17,6 +17,7 @@ import type {
   LogUsage,
   NodeDetailResponse,
   PublishedArtifact,
+  QCRoundVerdictSummary,
   RespondDecisionPayload
 } from '../api/types'
 import { buildLogLines } from '../lib/logStream'
@@ -272,6 +273,16 @@ function currentSelectionKey() {
 const currentDetail = computed(() =>
   detail.value && detailSelectionKey.value === currentSelectionKey() ? detail.value : null
 )
+
+const showQCVerdicts = ref(false)
+
+const latestQCVerdict = computed<QCRoundVerdictSummary | null>(() => {
+  // The REST projection orders entries ascending by (epoch, round), so the tail is the
+  // newest verdict even across a round reset in a later epoch.
+  const verdicts = currentDetail.value?.qc_verdicts ?? []
+  if (!verdicts.length) return null
+  return verdicts[verdicts.length - 1] ?? null
+})
 
 // Only addresses belonging to the current selection are considered; a stale
 // detail payload must never widen the decision filter.
@@ -697,6 +708,53 @@ async function handleSendBoardMessage() {
           <div class="muted">Worker Process</div>
           <code class="mono">{{ currentDetail.worker_process_id }}</code>
         </div>
+      </section>
+
+      <section
+        v-if="latestQCVerdict"
+        class="section-block qc-verdicts-bar"
+        data-testid="qc-verdicts"
+      >
+        <div class="qc-verdicts-head row">
+          <h4>QC Verdicts</h4>
+          <span
+            class="badge mono"
+            :class="latestQCVerdict.decision === 'pass' ? 'verdict-pass' : 'verdict-revise'"
+            data-testid="qc-verdict-badge"
+          >
+            {{ latestQCVerdict.decision === 'pass' ? 'PASS' : 'REVISE' }}
+          </span>
+          <span class="muted mono">round {{ latestQCVerdict.round }}</span>
+          <span class="badge mono" data-testid="qc-verdict-blockers">
+            {{ latestQCVerdict.blocker_count }} blocker
+          </span>
+          <span class="badge mono" data-testid="qc-verdict-nits">
+            {{ latestQCVerdict.nit_count }} nit
+          </span>
+          <button
+            type="button"
+            data-testid="qc-verdict-toggle"
+            @click="showQCVerdicts = !showQCVerdicts"
+          >
+            {{ showQCVerdicts ? 'Hide' : 'Details' }}
+          </button>
+        </div>
+        <p v-if="latestQCVerdict.summary" class="qc-verdict-summary">
+          {{ latestQCVerdict.summary }}
+        </p>
+        <ul v-if="showQCVerdicts && latestQCVerdict.issues?.length" class="qc-verdict-issues">
+          <li
+            v-for="(issue, issueIndex) in latestQCVerdict.issues ?? []"
+            :key="issue.id || issueIndex"
+            class="qc-verdict-issue mono"
+          >
+            <span class="badge">{{ issue.severity || 'blocker' }}</span>
+            <span v-if="issue.criterion">{{ issue.criterion }}</span>
+            <span v-if="issue.code">[{{ issue.code }}]</span>
+            <span v-if="issue.path">{{ issue.path }}: </span>
+            <span>{{ issue.message }}</span>
+          </li>
+        </ul>
       </section>
 
       <section
