@@ -97,7 +97,7 @@ func newNodeLogArchiveSink(store blob.Store, clock func() time.Time, processID, 
 }
 
 func (s *nodeLogArchiveSink) Emit(_ context.Context, event executor.Event) error {
-	if s == nil {
+	if s == nil || s.store == nil {
 		return nil
 	}
 	eventType := strings.TrimSpace(event.Type)

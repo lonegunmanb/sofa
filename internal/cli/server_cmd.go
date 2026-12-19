@@ -723,7 +723,7 @@ func newEmbeddedNibWorkPlane(
 	}
 	client := nibclient.New("http://"+nibSrv.PublicAddr(), cfg.APIToken)
 	registration := newWorkerStartupSignal()
-	worker, err := newEmbeddedNibWorker(cfg, env, cpClientProvider, registration)
+	worker, err := newEmbeddedNibWorker(cfg, env, cpClientProvider, registration, client)
 	if err != nil {
 		_ = nibSrv.Stop(context.Background())
 		return nil, err
@@ -767,10 +767,15 @@ func newEmbeddedNibWorker(
 	env *devEnvironment,
 	cpClientProvider func() daprclient.Client,
 	registration *workerStartupSignal,
+	nibClients ...*nibclient.Client,
 ) (*nibworker.TaskWorker, error) {
 	executors, err := newEmbeddedSofaExecutors(cfg, env)
 	if err != nil {
 		return nil, fmt.Errorf("build co-located nib executors: %w", err)
+	}
+	taskBlobStore := newEnvTaskBlobStoreResolver(os.LookupEnv)
+	if len(nibClients) > 0 && nibClients[0] != nil {
+		taskBlobStore = newTaskBlobStoreResolver(nibClients[0])
 	}
 	worker, err := workerDaemonNew(workerRuntimeOptions{
 		AppID:                  "sofa-dev",
@@ -787,6 +792,7 @@ func newEmbeddedNibWorker(
 		Devices:                cfg.Devices,
 		DeviceProbe:            cfg.DeviceProbe,
 		BlobStore:              env.blobStore,
+		TaskBlobStore:          taskBlobStore,
 		SandboxEngine:          env.eng,
 		TempDir:                env.tempDir,
 		PluginDir:              strings.TrimSpace(cfg.PluginDir),
