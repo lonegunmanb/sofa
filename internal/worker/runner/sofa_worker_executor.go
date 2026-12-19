@@ -866,6 +866,8 @@ func (o *llmProxyOpener) Open(ctx context.Context, cfg harnessruntime.SessionCon
 }
 
 var _ harnessruntime.Relauncher = (*llmProxyOpener)(nil)
+var _ harnessruntime.GenerationRelauncher = (*llmProxyOpener)(nil)
+var _ harnessruntime.SessionGenerationLookup = (*llmProxyOpener)(nil)
 
 // Relaunch forwards to the wrapped opener when it supports relaunching a dead plugin.
 func (o *llmProxyOpener) Relaunch(ctx context.Context) error {
@@ -874,6 +876,23 @@ func (o *llmProxyOpener) Relaunch(ctx context.Context) error {
 		return harnessruntime.ErrRelaunchUnsupported
 	}
 	return relauncher.Relaunch(ctx)
+}
+
+// RelaunchGeneration forwards generation-aware relaunch to the wrapped opener.
+func (o *llmProxyOpener) RelaunchGeneration(ctx context.Context, failedGeneration uint64) error {
+	if generationRelauncher, ok := o.Opener.(harnessruntime.GenerationRelauncher); ok {
+		return generationRelauncher.RelaunchGeneration(ctx, failedGeneration)
+	}
+	return o.Relaunch(ctx)
+}
+
+// SessionGenerationByID forwards session generation lookup to the wrapped opener.
+func (o *llmProxyOpener) SessionGenerationByID(sessionID string) (uint64, bool) {
+	lookup, ok := o.Opener.(harnessruntime.SessionGenerationLookup)
+	if !ok {
+		return 0, false
+	}
+	return lookup.SessionGenerationByID(sessionID)
 }
 
 func providerUsesProxyCredential(providerCfg *harnessruntime.ProviderConfig, virtualToken string) bool {

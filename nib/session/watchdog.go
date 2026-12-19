@@ -806,7 +806,11 @@ func (r *RetryExecutor) reopenDeadSession(
 		}
 		*attempts++
 
-		fresh, err := boundedSessionOpen(ctx, timeout, func(callCtx context.Context) (runtime.Session, error) {
+		openCtx := ctx
+		if generation, ok := runtime.SessionGeneration(dead); ok {
+			openCtx = runtime.WithFailedGeneration(ctx, generation)
+		}
+		fresh, err := boundedSessionOpen(openCtx, timeout, func(callCtx context.Context) (runtime.Session, error) {
 			return opts.Reopen(callCtx, resumeSessionID)
 		})
 		if err == nil {

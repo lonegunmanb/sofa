@@ -1765,7 +1765,20 @@ func newSessionReopenerWithSummary(
 	setActive func(runtime.Session),
 ) func(ctx context.Context, resumeSessionID string) (runtime.Session, error) {
 	return func(ctx context.Context, resumeSessionID string) (runtime.Session, error) {
-		if relauncher, ok := opener.(runtime.Relauncher); ok {
+		failedGeneration, hasGeneration := runtime.FailedGenerationFromContext(ctx)
+		if !hasGeneration {
+			if lookup, ok := opener.(runtime.SessionGenerationLookup); ok {
+				failedGeneration, hasGeneration = lookup.SessionGenerationByID(resumeSessionID)
+			}
+		}
+		if generationRelauncher, ok := opener.(runtime.GenerationRelauncher); ok {
+			if !hasGeneration {
+				failedGeneration = 0
+			}
+			if err := generationRelauncher.RelaunchGeneration(ctx, failedGeneration); err != nil && !errors.Is(err, runtime.ErrRelaunchUnsupported) {
+				return nil, err
+			}
+		} else if relauncher, ok := opener.(runtime.Relauncher); ok {
 			if err := relauncher.Relaunch(ctx); err != nil && !errors.Is(err, runtime.ErrRelaunchUnsupported) {
 				return nil, err
 			}
