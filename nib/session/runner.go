@@ -1766,7 +1766,7 @@ func newSessionReopenerWithSummary(
 ) func(ctx context.Context, resumeSessionID string) (runtime.Session, error) {
 	return func(ctx context.Context, resumeSessionID string) (runtime.Session, error) {
 		if relauncher, ok := opener.(runtime.Relauncher); ok {
-			if err := relauncher.Relaunch(ctx); err != nil {
+			if err := relauncher.Relaunch(ctx); err != nil && !errors.Is(err, runtime.ErrRelaunchUnsupported) {
 				return nil, err
 			}
 		}

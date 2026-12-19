@@ -227,7 +227,7 @@ func startPluginClient(ctx context.Context, cfg *plugin.ClientConfig, appendSani
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	clientCfg, socketDir, err := prepareClientConfig(ctx, cfg, appendSanitizers)
+	clientCfg, socketDir, err := prepareClientConfigForLaunch(ctx, cfg, appendSanitizers)
 	if err != nil {
 		return startedPlugin{}, err
 	}
@@ -291,7 +291,6 @@ func cloneClientConfig(cfg *plugin.ClientConfig) *plugin.ClientConfig {
 	cloned := *cfg
 	cloned.Cmd = cloneExecCommand(cfg.Cmd)
 	cloned.GRPCDialOptions = append([]grpc.DialOption(nil), cfg.GRPCDialOptions...)
-	cloned.Env = append([]string(nil), cfg.Env...)
 	if cfg.Plugins != nil {
 		cloned.Plugins = make(plugin.PluginSet, len(cfg.Plugins))
 		for name, p := range cfg.Plugins {
@@ -333,7 +332,12 @@ func cloneExecCommandContext(ctx context.Context, cmd *exec.Cmd) *exec.Cmd {
 	return cloned
 }
 
-func prepareClientConfig(ctx context.Context, cfg *plugin.ClientConfig, appendSanitizers bool) (*plugin.ClientConfig, string, error) {
+func prepareClientConfig(cfg *plugin.ClientConfig, appendSanitizers bool) (*plugin.ClientConfig, error) {
+	prepared, _, err := prepareClientConfigForLaunch(context.Background(), cfg, appendSanitizers)
+	return prepared, err
+}
+
+func prepareClientConfigForLaunch(ctx context.Context, cfg *plugin.ClientConfig, appendSanitizers bool) (*plugin.ClientConfig, string, error) {
 	if cfg == nil {
 		return nil, "", errors.New("plugin client config is required")
 	}
@@ -348,7 +352,7 @@ func prepareClientConfig(ctx context.Context, cfg *plugin.ClientConfig, appendSa
 	}
 	socketDir := ""
 	if goruntime.GOOS != "windows" && clientCfg.RunnerFunc == nil && clientCfg.Cmd != nil {
-		dir, err := os.MkdirTemp("", "sofa-plugin-sock-*")
+		dir, err := createPluginSocketDir()
 		if err != nil {
 			return nil, "", fmt.Errorf("create plugin socket dir: %w", err)
 		}
@@ -356,7 +360,6 @@ func prepareClientConfig(ctx context.Context, cfg *plugin.ClientConfig, appendSa
 		// A private socket directory per owned launch guarantees a crashed plugin's Unix socket
 		// is removed with the directory instead of leaking in a shared TMPDIR.
 		clientCfg.Cmd.Env = setEnvEntry(clientCfg.Cmd.Env, plugin.EnvUnixSocketDir, dir)
-		clientCfg.Env = setEnvEntry(clientCfg.Env, plugin.EnvUnixSocketDir, dir)
 	}
 	clampStartTimeout(ctx, clientCfg)
 	if err := ctx.Err(); err != nil {
@@ -366,6 +369,28 @@ func prepareClientConfig(ctx context.Context, cfg *plugin.ClientConfig, appendSa
 		return nil, "", err
 	}
 	return clientCfg, socketDir, nil
+}
+
+func createPluginSocketDir() (string, error) {
+	// Unix socket paths are capped near 108 bytes; a deeply nested TMPDIR plus go-plugin's
+	// socket filename can exceed that limit, so fall back to the short /tmp path.
+	const maxSocketDirLen = 80
+	dir, err := os.MkdirTemp("", "s-")
+	if err == nil {
+		if len(dir) <= maxSocketDirLen {
+			return dir, nil
+		}
+		_ = os.RemoveAll(dir)
+	}
+	if goruntime.GOOS != "windows" && os.TempDir() != "/tmp" {
+		if shortDir, shortErr := os.MkdirTemp("/tmp", "s-"); shortErr == nil {
+			return shortDir, nil
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	return "", errors.New("plugin socket directory path is too long")
 }
 
 func setEnvEntry(env []string, key, value string) []string {
@@ -547,16 +572,48 @@ func (o *GRPCClientOpener) relaunch(ctx context.Context, force bool, failedGen u
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	started, err := startPluginClient(ctx, cfg, o.appendSanitizers)
+	started, err := launchWithContext(ctx, cfg, o.appendSanitizers)
 	if err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		started.close()
 		return err
 	}
 	o.publishRelaunch(started)
 	return nil
+}
+
+type pluginStartResult struct {
+	started startedPlugin
+	err     error
+}
+
+// launchWithContext starts the plugin in the background so an attempt's cancellation returns
+// promptly even if go-plugin's handshake blocks. A late success is closed, never published.
+func launchWithContext(ctx context.Context, cfg *plugin.ClientConfig, appendSanitizers bool) (startedPlugin, error) {
+	results := make(chan pluginStartResult, 1)
+	go func() {
+		started, err := startPluginClient(ctx, cfg, appendSanitizers)
+		results <- pluginStartResult{started: started, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		go func() {
+			if res := <-results; res.err == nil {
+				res.started.close()
+			}
+		}()
+		return startedPlugin{}, ctx.Err()
+	case res := <-results:
+		if res.err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return startedPlugin{}, ctxErr
+			}
+			return startedPlugin{}, res.err
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			res.started.close()
+			return startedPlugin{}, ctxErr
+		}
+		return res.started, nil
+	}
 }
 
 func (o *GRPCClientOpener) beginRelaunch(

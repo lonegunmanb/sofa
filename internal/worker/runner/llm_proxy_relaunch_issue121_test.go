@@ -72,10 +72,10 @@ func TestLLMProxyOpenerRelaunchForwardsAndPreservesProxy_Issue121(t *testing.T) 
 	require.Equal(t, "127.0.0.1:8080", inner.lastCfg.LLMProxy.UpstreamHost)
 }
 
-func TestLLMProxyOpenerRelaunchNoOpWithoutRelauncher_Issue121(t *testing.T) {
+func TestLLMProxyOpenerRelaunchUnsupportedWithoutRelauncher_Issue121(t *testing.T) {
 	inner := &issue121PlainOpener{}
 	wrapped := &llmProxyOpener{Opener: inner}
-	require.NoError(t, wrapped.Relaunch(context.Background()))
+	require.ErrorIs(t, wrapped.Relaunch(context.Background()), harnessruntime.ErrRelaunchUnsupported)
 	require.Equal(t, 0, inner.calls)
 }
 

@@ -400,6 +400,7 @@ func (r *RetryExecutor) runSingleTurnWithWatchdog(
 	var abortMu sync.Mutex
 	stopWatch := make(chan struct{})
 	var watchWg sync.WaitGroup
+	var warnWg sync.WaitGroup
 	abortGrace := resolveAbortGrace(opts.AbortGracePeriod)
 
 	// The turn runs on its own child context so the watchdog can break a gRPC stream that
@@ -423,10 +424,12 @@ func (r *RetryExecutor) runSingleTurnWithWatchdog(
 		turnFinishedCh: turnFinishedCh,
 		abortGrace:     abortGrace,
 		wg:             &watchWg,
+		warnWg:         &warnWg,
 	})
 	res := runSessionTurn(turnCtx, sess, prompt, wrappedEvent, &turnFinished, &abortMu, turnFinishedCh)
 	close(stopWatch)
 	watchWg.Wait()
+	warnWg.Wait()
 
 	return res.summary, stalled.Load(), TurnPreemptReason(preemptReason.Load()), res.err
 }
@@ -469,6 +472,7 @@ type turnWatchConfig struct {
 	turnFinishedCh <-chan struct{}
 	abortGrace     time.Duration
 	wg             *sync.WaitGroup
+	warnWg         *sync.WaitGroup
 }
 
 func startTurnWatchdogs(cfg turnWatchConfig) {
@@ -488,6 +492,7 @@ func startTurnWatchdogs(cfg turnWatchConfig) {
 		stopWatch:      cfg.stopWatch,
 		turnFinishedCh: cfg.turnFinishedCh,
 		abortGrace:     cfg.abortGrace,
+		warnWg:         cfg.warnWg,
 	}
 	if cfg.opts.StallTimeout > 0 {
 		cfg.wg.Add(1)
@@ -539,6 +544,7 @@ type stallWatchdog struct {
 	stopWatch      <-chan struct{}
 	turnFinishedCh <-chan struct{}
 	abortGrace     time.Duration
+	warnWg         *sync.WaitGroup
 }
 
 func runStallWatchdog(watch stallWatchdog) {
@@ -621,9 +627,24 @@ func (watch stallWatchdog) triggerStall() {
 			return false
 		}
 		watch.stalled.Store(true)
-		watch.emitStallWarning(silence)
+		watch.scheduleStallWarning(silence)
 		return true
 	})
+}
+
+func (watch stallWatchdog) scheduleStallWarning(silence time.Duration) {
+	if watch.opts.OnEvent == nil {
+		return
+	}
+	if watch.warnWg != nil {
+		watch.warnWg.Add(1)
+		go func() {
+			defer watch.warnWg.Done()
+			watch.emitStallWarning(silence)
+		}()
+		return
+	}
+	go watch.emitStallWarning(silence)
 }
 
 func (watch stallWatchdog) emitStallWarning(silence time.Duration) {

@@ -871,7 +871,7 @@ var _ harnessruntime.Relauncher = (*llmProxyOpener)(nil)
 func (o *llmProxyOpener) Relaunch(ctx context.Context) error {
 	relauncher, ok := o.Opener.(harnessruntime.Relauncher)
 	if !ok {
-		return nil
+		return harnessruntime.ErrRelaunchUnsupported
 	}
 	return relauncher.Relaunch(ctx)
 }

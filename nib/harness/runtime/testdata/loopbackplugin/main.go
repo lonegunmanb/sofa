@@ -7,6 +7,9 @@ import (
 	"os"
 	"sync"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/lonegunmanb/sofa/pkg/harnessplugin"
 	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 )
@@ -54,6 +57,9 @@ func (s *loopbackServer) GetCapabilities(_ context.Context, _ *harnessv1.GetCapa
 }
 
 func (s *loopbackServer) OpenSession(_ context.Context, req *harnessv1.OpenSessionRequest) (*harnessv1.OpenSessionResponse, error) {
+	if req.SessionId == "invalid" || req.ResumeSessionId == "invalid" {
+		return nil, status.Error(codes.InvalidArgument, "invalid input label: broken pipe")
+	}
 	if req.ResumeSessionId == "missing-session" {
 		return &harnessv1.OpenSessionResponse{
 			Error: &harnessv1.ErrorDetail{
@@ -74,6 +80,9 @@ func (s *loopbackServer) OpenSession(_ context.Context, req *harnessv1.OpenSessi
 	}
 
 	sessionID := req.SessionId
+	if sessionID == "" && req.ResumeSessionId != "" {
+		sessionID = req.ResumeSessionId
+	}
 	if sessionID == "" {
 		sessionID = "sess-loopback-1"
 	}
@@ -662,6 +671,21 @@ func (s *loopbackServer) CloseSession(_ context.Context, req *harnessv1.CloseSes
 	return &harnessv1.CloseSessionResponse{}, nil
 }
 
+func maybeWithholdHandshake() {
+	countFile := os.Getenv("SOFA_LOOPBACK_HANG_ON_LAUNCH_FILE")
+	if countFile == "" {
+		return
+	}
+	if _, err := os.Stat(countFile); err == nil {
+		if marker := os.Getenv("SOFA_LOOPBACK_PID_MARKER"); marker != "" {
+			_ = os.WriteFile(marker, []byte(fmt.Sprintf("%d", os.Getpid())), 0o600)
+		}
+		select {}
+	}
+	_ = os.WriteFile(countFile, []byte(fmt.Sprintf("%d", os.Getpid())), 0o600)
+}
+
 func main() {
+	maybeWithholdHandshake()
 	harnessplugin.Serve(newLoopbackServer())
 }
