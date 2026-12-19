@@ -678,7 +678,7 @@ func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
 		CloseSession:        opened.closeCurrent,
 		Gates:               setup.gates,
 		RetryExec:           setup.retryExec,
-		InitialPrompt:       cfg.Prompt,
+		InitialPrompt:       cfg.Prompt + qcSeverityAndRealisticTriggerPrompt,
 		MaxProtocolAttempts: opened.maxProtocol,
 		MaxTurns:            opened.maxTurns,
 		StallTimeout:        cfg.StallTimeout,
@@ -740,6 +740,7 @@ func prepareQCPhase(cfg QCSessionConfig, holder *sessionHolder) (*qcPhaseSetup, 
 	}
 	protoSpecs, protoHandlers := QCProtocolTools(gates, ledger)
 	sessionCfg := assembleSessionConfig(cfg.BaseSession, gates, protoSpecs, protoHandlers, customSpecs, customHandlers)
+	sessionCfg.SystemPrompt = normalizeQCVerdictContract(sessionCfg.SystemPrompt)
 	return &qcPhaseSetup{
 		ledger: ledger, quota: quota, gates: gates, retryExec: retryExec, sessionCfg: sessionCfg, relay: relay,
 	}, nil
@@ -1411,7 +1412,7 @@ func outputTruncationPhaseGuidance(p turnLoopParams) string {
 		}
 		return fmt.Sprintf("Keep your response and tool arguments concise in this turn, and invoke %s with the complete required payload instead of producing a long single-turn response.", tool)
 	case p.IsQC:
-		return fmt.Sprintf("Continue the read-only audit in smaller inspection steps, keep your output concise, and finish the audit by calling %s.", ToolSofaQCSubmitVerdict)
+		return fmt.Sprintf("Continue the read-only audit in smaller inspection steps, keep your output concise, record minor non-blocking observations as severity nit or suggestion, include realistic_trigger for any blocker, and finish the audit by calling %s (pass requires zero open blockers; revise requires at least one open blocker).", ToolSofaQCSubmitVerdict)
 	default:
 		return "Do not emit oversized patches, full-file rewrites, or lengthy responses in a single turn. Break the remaining edits into smaller incremental steps and check the current workspace state before continuing."
 	}
@@ -2010,8 +2011,31 @@ func workContinuationPrompt(hasCustomTerminate, rejectedHandoff bool) string {
 	return fmt.Sprintf("Continue working on the task. When all work is verified and ready, call %s (or sofa_request_decision / sofa_pause_for_human if human input is required).", completeTool)
 }
 
+const (
+	legacyQCVerdictClause      = "`pass` requires zero open issues; `revise` requires at least one open issue."
+	blockerOnlyQCVerdictClause = "`pass` requires zero open blockers (open nits and suggestions do not block `pass`); `revise` requires at least one open blocker"
+)
+
+// normalizeQCVerdictContract aligns the delivered QC system prompt with the
+// blocker-only ledger verdict contract regardless of the inherited host clause.
+func normalizeQCVerdictContract(systemPrompt string) string {
+	if strings.Contains(systemPrompt, legacyQCVerdictClause) {
+		systemPrompt = strings.ReplaceAll(systemPrompt, legacyQCVerdictClause, blockerOnlyQCVerdictClause+".")
+	}
+	if !strings.Contains(systemPrompt, "zero open blockers") {
+		systemPrompt = appendPromptSection(systemPrompt, "## QC verdict contract\n\n- "+blockerOnlyQCVerdictClause+".")
+	}
+	return systemPrompt
+}
+
+const qcSeverityAndRealisticTriggerPrompt = "\n\n## QC severity and realistic counterexample rules\n\n" +
+	"- Before opening any blocker, construct a realistic production/caller/protocol-contract counterexample and describe it in the issue's realistic_trigger field. Artificially contrived mocks that violate upstream contract guarantees (for example permanently hanging an active RPC stream while concurrently queuing new calls and closing, or forcibly reusing random temp socket paths) are not valid blockers.\n" +
+	"- Each blocker (including one with omitted severity, which defaults to blocker) MUST include a non-empty realistic_trigger; otherwise sofa_qc_open_issues rejects the batch.\n" +
+	"- QC verdicts are blocker-only: call sofa_qc_submit_verdict with decision pass only when zero open blockers remain (open nits and suggestions do not block pass), and with decision revise only when at least one open blocker exists. Leave nits and suggestions open when appropriate; do not block work over non-blocking nits.\n" +
+	"- Record minor non-blocking observations (small shutdown latency jitter, ephemeral temp/PID files, style or wording preferences, documentation nits) as severity nit or suggestion.\n"
+
 func qcProtocolReminderPrompt() string {
-	return "Continue your QC audit. Record any defects with sofa_qc_open_issues, verify and close fixed issues with sofa_qc_resolve_issues, and conclude by calling sofa_qc_submit_verdict."
+	return "Continue your QC audit. Record any defects with sofa_qc_open_issues (blockers require a realistic production trigger in realistic_trigger; minor non-blocking observations must use nit or suggestion and must not block pass), verify and close fixed issues with sofa_qc_resolve_issues, and conclude by calling sofa_qc_submit_verdict (pass requires zero open blockers; revise requires at least one open blocker)."
 }
 
 func workNegotiationReminderPrompt() string {

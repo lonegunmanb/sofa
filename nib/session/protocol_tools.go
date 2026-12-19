@@ -271,7 +271,7 @@ func QCProtocolTools(gates *GateController, ledger QCLedger) ([]runtime.HostTool
 	specs := []runtime.HostToolSpec{
 		{
 			Name:                 ToolSofaQCOpenIssues,
-			Description:          "Open one or more concrete QC issues tied to declared criteria. Use blocker only for real engineering defects; documentation and style notes are non-blocking suggestions. The host assigns sequential QC-xxx IDs.",
+			Description:          "Open one or more concrete QC issues tied to declared criteria. Use blocker only for real engineering defects with a realistic production trigger; documentation, style, or minor non-blocking observations must use nit or suggestion. The host assigns sequential QC-xxx IDs.",
 			ParametersJSONSchema: qcOpenIssuesSchemaJSON(),
 		},
 		{
@@ -281,7 +281,7 @@ func QCProtocolTools(gates *GateController, ledger QCLedger) ([]runtime.HostTool
 		},
 		{
 			Name:                 ToolSofaQCSubmitVerdict,
-			Description:          "Submit final QC verdict ('pass' when 0 open blocker issues remain; open suggestions do not block pass, or 'revise' when >=1 open blocker issues exist).",
+			Description:          "Submit final QC verdict ('pass' when 0 open blocker issues remain; open suggestions and nits do not block pass, or 'revise' when >=1 open blocker issues exist).",
 			ParametersJSONSchema: qcSubmitVerdictSchemaJSON(),
 		},
 	}
@@ -779,17 +779,18 @@ type qcListIssuesPayload struct {
 }
 
 type qcListIssuesEntry struct {
-	ID            string  `json:"id"`
-	Criterion     string  `json:"criterion"`
-	Code          string  `json:"code"`
-	Severity      string  `json:"severity"`
-	Status        string  `json:"status"`
-	Path          string  `json:"path"`
-	Message       string  `json:"message"`
-	Evidence      string  `json:"evidence"`
-	RepairHint    *string `json:"repair_hint,omitempty"`
-	OpenedRound   int     `json:"opened_round"`
-	ResolvedRound int     `json:"resolved_round"`
+	ID               string  `json:"id"`
+	Criterion        string  `json:"criterion"`
+	Code             string  `json:"code"`
+	Severity         string  `json:"severity"`
+	Status           string  `json:"status"`
+	Path             string  `json:"path"`
+	Message          string  `json:"message"`
+	Evidence         string  `json:"evidence"`
+	RealisticTrigger string  `json:"realistic_trigger,omitempty"`
+	RepairHint       *string `json:"repair_hint,omitempty"`
+	OpenedRound      int     `json:"opened_round"`
+	ResolvedRound    int     `json:"resolved_round"`
 }
 
 func wrapReadOnlyHostTool(gates *GateController, toolName string, handler runtime.ToolHandler) runtime.ToolHandler {
@@ -898,15 +899,16 @@ func projectQCListIssue(issue QCIssue, stripRepairHints bool) qcListIssuesEntry 
 		status = "resolved"
 	}
 	entry := qcListIssuesEntry{
-		ID:          issue.ID,
-		Criterion:   issue.Criterion,
-		Code:        issue.Code,
-		Severity:    issue.Severity,
-		Status:      status,
-		Path:        issue.Path,
-		Message:     issue.Message,
-		Evidence:    issue.Evidence,
-		OpenedRound: issue.OpenedRound,
+		ID:               issue.ID,
+		Criterion:        issue.Criterion,
+		Code:             issue.Code,
+		Severity:         issue.Severity,
+		Status:           status,
+		Path:             issue.Path,
+		Message:          issue.Message,
+		Evidence:         issue.Evidence,
+		RealisticTrigger: issue.RealisticTrigger,
+		OpenedRound:      issue.OpenedRound,
 	}
 	if !stripRepairHints && issue.ResolutionEvidence != QCSupersededByArbitrationReason {
 		hint := issue.RepairHint
@@ -1488,8 +1490,12 @@ func qcOpenIssuesSchemaJSON() []byte {
 						"repair_hint": map[string]any{"type": "string"},
 						"severity": map[string]any{
 							"type":        "string",
-							"enum":        []string{QCSeverityBlocker, QCSeveritySuggestion},
-							"description": "Use blocker only for real engineering defects (logic or contract bugs, security/isolation invariant violations, missing tests, gate failures, or out-of-scope edits). Style and documentation wording notes must use suggestion; open suggestions do not block pass.",
+							"enum":        []string{QCSeverityBlocker, QCSeverityNit, QCSeveritySuggestion},
+							"description": "Use blocker only for real engineering defects (logic or contract bugs, security/isolation invariant violations, missing tests, gate failures, or out-of-scope edits) that are reachable through a realistic production/caller/protocol contract; blocker REQUIRES a non-empty realistic_trigger. Record non-blocking minor observations (e.g. minor shutdown latency, ephemeral temp files, style/wording) as nit or suggestion; open nits and suggestions do not block pass.",
+						},
+						"realistic_trigger": map[string]any{
+							"type":        "string",
+							"description": "Required when severity is blocker (including the default when severity is omitted): describe how a realistic production caller or protocol contract triggers the defect. Artificially contrived extreme mocks that violate upstream contract guarantees (for example permanently blocking an RPC stream while concurrently queueing/closing, or forcing random temp socket reuse) are invalid triggers; record such observations as nit or suggestion instead.",
 						},
 					},
 					"required":             []string{"criterion", "code", "message"},

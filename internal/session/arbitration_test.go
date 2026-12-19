@@ -322,8 +322,8 @@ func TestQCLedgerSupersedeAllOpenIssues(t *testing.T) {
 	ledger.SetCurrentRound(2)
 
 	opened, err := ledger.OpenIssues([]session.QCIssueInput{
-		{Criterion: "spec", Code: "MISSING", Message: "the spec item is missing", RepairHint: "add it"},
-		{Criterion: "spec", Code: "WRONG", Message: "the spec item is wrong", RepairHint: "fix it"},
+		{Criterion: "spec", Code: "MISSING", Message: "the spec item is missing", RepairHint: "add it", RealisticTrigger: "A production caller invokes the missing spec branch."},
+		{Criterion: "spec", Code: "WRONG", Message: "the spec item is wrong", RepairHint: "fix it", RealisticTrigger: "A production caller hits the wrong spec behavior."},
 	})
 	require.NoError(t, err)
 	require.Len(t, opened, 2)
@@ -382,13 +382,14 @@ func TestFormatArbitratorExpertPrompt(t *testing.T) {
 		GatekeeperSummary: "go test ./... passed",
 		QCIssues: []session.QCIssue{
 			{
-				ID:         "QC-001",
-				Criterion:  "spec",
-				Code:       "MISSING",
-				Message:    "the loader rejects nested widgets",
-				Path:       "internal/widget/loader.go",
-				Evidence:   "line 42",
-				RepairHint: "use a recursive walk",
+				ID:               "QC-001",
+				Criterion:        "spec",
+				Code:             "MISSING",
+				Message:          "the loader rejects nested widgets",
+				Path:             "internal/widget/loader.go",
+				Evidence:         "line 42",
+				RealisticTrigger: "A production config with nested widgets is rejected by LoadWidget.",
+				RepairHint:       "use a recursive walk",
 			},
 		},
 	})
@@ -398,10 +399,156 @@ func TestFormatArbitratorExpertPrompt(t *testing.T) {
 	assert.Contains(t, prompt, "Loader matches the specification.")
 	assert.Contains(t, prompt, "go test ./... passed")
 	assert.Contains(t, prompt, "QC-001")
+	assert.Contains(t, prompt, "- Severity: blocker")
 	assert.Contains(t, prompt, "the loader rejects nested widgets")
+	assert.Contains(t, prompt, "- Realistic trigger: A production config with nested widgets is rejected by LoadWidget.")
+	assert.Contains(t, prompt, "Scrutinize QC's constructed counterexample or reproduction for realism")
 	assert.Contains(t, prompt, session.ArbitratorOpinionToolName)
 	assert.Contains(t, prompt, "read-only")
 	assert.NotContains(t, prompt, "expert2", "an expert must never see the sibling expert's identity or opinion")
+}
+
+func TestFormatArbitratorExpertPromptOmitsEmptyRealisticTrigger(t *testing.T) {
+	prompt := session.FormatArbitratorExpertPrompt(session.ArbitratorExpertPromptInput{
+		ExpertRole: "expert2",
+		Round:      1,
+		Criteria:   map[string]string{"spec": "Loader matches the specification."},
+		QCIssues: []session.QCIssue{
+			{
+				ID:        "QC-001",
+				Criterion: "spec",
+				Code:      "NIT",
+				Message:   "style note",
+				Severity:  session.QCSeverityNit,
+			},
+		},
+	})
+	assert.Contains(t, prompt, "- Severity: nit")
+	assert.NotContains(t, prompt, "- Realistic trigger:")
+	assert.Contains(t, prompt, "style note")
+}
+
+func TestFormatArbitratorExpertPromptRendersSeverityPerIssue(t *testing.T) {
+	type wantSection struct {
+		severity  string
+		trigger   string
+		forbidden []string
+	}
+	tests := []struct {
+		name         string
+		buildPrompt  func(t *testing.T) string
+		wantSections map[string]wantSection
+	}{
+		{
+			name: "nit and blocker each keep own severity and trigger",
+			buildPrompt: func(t *testing.T) string {
+				t.Helper()
+				ledger, err := session.NewQCLedger(map[string]string{"quality": "Implementation quality"})
+				require.NoError(t, err)
+				opened, err := ledger.OpenIssues([]session.QCIssueInput{
+					{
+						Criterion:        "quality",
+						Code:             "WORDING",
+						Message:          "Diagnostic wording is unclear.",
+						Severity:         session.QCSeverityNit,
+						RealisticTrigger: "Read the Production Wiring section",
+					},
+					{
+						Criterion:        "quality",
+						Code:             "DATA_LOSS",
+						Message:          "Job is dropped on empty public API input.",
+						Severity:         session.QCSeverityBlocker,
+						RealisticTrigger: "A queued job with an empty payload reaches the dispatcher.",
+					},
+				})
+				require.NoError(t, err)
+				require.Len(t, opened, 2)
+				_, err = ledger.SubmitVerdict("revise", "blocker requires rework")
+				require.NoError(t, err)
+				return session.FormatArbitratorExpertPrompt(session.ArbitratorExpertPromptInput{
+					ExpertRole: "expert1",
+					Round:      2,
+					Criteria:   map[string]string{"quality": "Implementation quality"},
+					QCIssues:   ledger.OpenIssuesSnapshot(),
+				})
+			},
+			wantSections: map[string]wantSection{
+				"QC-001": {
+					severity:  "- Severity: nit",
+					trigger:   "- Realistic trigger: Read the Production Wiring section",
+					forbidden: []string{"- Severity: blocker", "A queued job with an empty payload reaches the dispatcher."},
+				},
+				"QC-002": {
+					severity:  "- Severity: blocker",
+					trigger:   "- Realistic trigger: A queued job with an empty payload reaches the dispatcher.",
+					forbidden: []string{"- Severity: nit", "Read the Production Wiring section"},
+				},
+			},
+		},
+		{
+			name: "restored legacy blocker defaults severity and omits trigger line",
+			buildPrompt: func(t *testing.T) string {
+				t.Helper()
+				legacy := []byte(`{
+					"criteria": {"quality": "Implementation quality"},
+					"next_seq": 2,
+					"history": [{
+						"id": "QC-001",
+						"criterion": "quality",
+						"code": "legacy",
+						"message": "Legacy blocker without severity or trigger",
+						"resolved": false
+					}]
+				}`)
+				var ledger session.QCLedger
+				require.NoError(t, ledger.Restore(legacy))
+				_, err := ledger.SubmitVerdict("revise", "legacy blocker still blocks")
+				require.NoError(t, err)
+				return session.FormatArbitratorExpertPrompt(session.ArbitratorExpertPromptInput{
+					ExpertRole: "expert2",
+					Round:      1,
+					Criteria:   map[string]string{"quality": "Implementation quality"},
+					QCIssues:   ledger.OpenIssuesSnapshot(),
+				})
+			},
+			wantSections: map[string]wantSection{
+				"QC-001": {
+					severity:  "- Severity: blocker",
+					forbidden: []string{"- Realistic trigger:", "- Severity: nit"},
+				},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			prompt := tc.buildPrompt(t)
+			for id, want := range tc.wantSections {
+				section := arbitratorPromptIssueSection(t, prompt, id)
+				assert.Contains(t, section, want.severity)
+				if want.trigger != "" {
+					assert.Contains(t, section, want.trigger)
+				}
+				for _, bad := range want.forbidden {
+					assert.NotContains(t, section, bad)
+				}
+			}
+		})
+	}
+}
+
+func arbitratorPromptIssueSection(t *testing.T, prompt, id string) string {
+	t.Helper()
+	heading := "### " + id + " "
+	start := strings.Index(prompt, heading)
+	require.NotEqual(t, -1, start, "prompt missing section for %s", id)
+	rest := prompt[start+len(heading):]
+	if end := strings.Index(rest, "\n### "); end >= 0 {
+		rest = rest[:end]
+	} else if end := strings.Index(rest, "\n## "); end >= 0 {
+		rest = rest[:end]
+	}
+	return heading + rest
 }
 
 func TestFormatArbitrationReworkPromptStripsRepairHint(t *testing.T) {

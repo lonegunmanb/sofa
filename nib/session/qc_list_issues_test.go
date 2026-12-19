@@ -116,17 +116,18 @@ type qcListIssuesEnvelope struct {
 }
 
 type qcListIssuesTestEntry struct {
-	ID            string  `json:"id"`
-	Criterion     string  `json:"criterion"`
-	Code          string  `json:"code"`
-	Severity      string  `json:"severity"`
-	Status        string  `json:"status"`
-	Path          string  `json:"path"`
-	Message       string  `json:"message"`
-	Evidence      string  `json:"evidence"`
-	RepairHint    *string `json:"repair_hint"`
-	OpenedRound   int     `json:"opened_round"`
-	ResolvedRound int     `json:"resolved_round"`
+	ID               string  `json:"id"`
+	Criterion        string  `json:"criterion"`
+	Code             string  `json:"code"`
+	Severity         string  `json:"severity"`
+	Status           string  `json:"status"`
+	Path             string  `json:"path"`
+	Message          string  `json:"message"`
+	Evidence         string  `json:"evidence"`
+	RealisticTrigger string  `json:"realistic_trigger"`
+	RepairHint       *string `json:"repair_hint"`
+	OpenedRound      int     `json:"opened_round"`
+	ResolvedRound    int     `json:"resolved_round"`
 }
 
 func newQCListIssuesFakeLedger() *qcListIssuesFakeLedger {
@@ -143,15 +144,16 @@ func newQCListIssuesFakeLedger() *qcListIssuesFakeLedger {
 		OpenedRound: 1,
 	}
 	openBlocker := QCIssue{
-		ID:          "QC-001",
-		Criterion:   "quality",
-		Code:        "MISSING_GUARD",
-		Severity:    QCSeverityBlocker,
-		Path:        "pkg/a.go",
-		Message:     "guard is missing",
-		Evidence:    "go test fails",
-		RepairHint:  "add guard",
-		OpenedRound: 2,
+		ID:               "QC-001",
+		Criterion:        "quality",
+		Code:             "MISSING_GUARD",
+		Severity:         QCSeverityBlocker,
+		Path:             "pkg/a.go",
+		Message:          "guard is missing",
+		Evidence:         "go test fails",
+		RealisticTrigger: "A production request reaches the unguarded path.",
+		RepairHint:       "add guard",
+		OpenedRound:      2,
 	}
 	openSuggestion := QCIssue{
 		ID:          "QC-003",
@@ -235,7 +237,9 @@ func TestQCListIssuesDefaultOpenAndAllFiltering(t *testing.T) {
 	assert.Contains(t, defaultOut.TextResultForLLM, `"severity":"blocker"`)
 	assert.Contains(t, defaultOut.TextResultForLLM, `"path":"pkg/a.go"`)
 	assert.Contains(t, defaultOut.TextResultForLLM, `"evidence":"go test fails"`)
+	assert.Contains(t, defaultOut.TextResultForLLM, `"realistic_trigger":"A production request reaches the unguarded path."`)
 	assert.Contains(t, defaultOut.TextResultForLLM, `"repair_hint":"add guard"`)
+	assert.NotContains(t, defaultOut.TextResultForLLM, `"realistic_trigger":""`, "empty realistic_trigger must be omitted")
 	assert.Contains(t, defaultOut.TextResultForLLM, `"opened_round":2`)
 	assert.Contains(t, defaultOut.TextResultForLLM, `"resolved_round":0`)
 
@@ -410,6 +414,43 @@ func TestQCListIssuesSuppressesArbitrationSupersededRepairHints(t *testing.T) {
 	require.NotNil(t, envelope.Issues[2].RepairHint)
 	assert.Equal(t, "normal open hint", *envelope.Issues[2].RepairHint)
 	assert.Empty(t, ledger.mutationNames())
+}
+
+func TestQCProtocolToolsNitSeverityAndRealisticTriggerSchema(t *testing.T) {
+	ledger := newQCListIssuesFakeLedger()
+	specs, _ := QCProtocolTools(NewGateController(GateControllerConfig{}), ledger)
+
+	var openSpec runtime.HostToolSpec
+	var verdictSpec runtime.HostToolSpec
+	for _, spec := range specs {
+		switch spec.Name {
+		case ToolSofaQCOpenIssues:
+			openSpec = spec
+		case ToolSofaQCSubmitVerdict:
+			verdictSpec = spec
+		}
+	}
+	require.NotEmpty(t, openSpec.Name)
+	require.NotEmpty(t, verdictSpec.Name)
+	assert.Contains(t, openSpec.Description, "nit")
+	assert.Contains(t, openSpec.Description, "realistic production trigger")
+	assert.Contains(t, verdictSpec.Description, "nits")
+
+	var schemaObject map[string]any
+	require.NoError(t, json.Unmarshal(openSpec.ParametersJSONSchema, &schemaObject))
+	issueSchema := schemaObject["properties"].(map[string]any)["issues"].(map[string]any)["items"].(map[string]any)
+	properties := issueSchema["properties"].(map[string]any)
+	severity := properties["severity"].(map[string]any)
+	assert.ElementsMatch(t, []any{"blocker", "nit", "suggestion"}, severity["enum"].([]any))
+	assert.Contains(t, severity["description"], "realistic_trigger")
+	assert.Contains(t, severity["description"], "nit")
+
+	trigger := properties["realistic_trigger"].(map[string]any)
+	assert.Equal(t, "string", trigger["type"])
+	triggerDesc := trigger["description"].(string)
+	assert.Contains(t, triggerDesc, "Required when severity is blocker")
+	assert.Contains(t, triggerDesc, "Artificially contrived")
+	assert.Contains(t, triggerDesc, "nit or suggestion")
 }
 
 func TestQCListIssuesRegistrationRequiresLedger(t *testing.T) {

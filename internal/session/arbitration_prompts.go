@@ -80,6 +80,7 @@ func FormatArbitratorExpertPrompt(in ArbitratorExpertPromptInput) string {
 	} else {
 		for _, issue := range cloneQCIssues(in.QCIssues) {
 			fmt.Fprintf(&b, "### %s [%s]\n", issue.ID, issue.Criterion)
+			fmt.Fprintf(&b, "- Severity: %s\n", issueSeverity(issue))
 			fmt.Fprintf(&b, "- Code: %s\n", issue.Code)
 			fmt.Fprintf(&b, "- Message: %s\n", issue.Message)
 			if issue.Path != "" {
@@ -87,6 +88,9 @@ func FormatArbitratorExpertPrompt(in ArbitratorExpertPromptInput) string {
 			}
 			if issue.Evidence != "" {
 				fmt.Fprintf(&b, "- Evidence: %s\n", issue.Evidence)
+			}
+			if trigger := strings.TrimSpace(issue.RealisticTrigger); trigger != "" {
+				fmt.Fprintf(&b, "- Realistic trigger: %s\n", trigger)
 			}
 			if issue.RepairHint != "" {
 				fmt.Fprintf(&b, "- Repair hint: %s\n", issue.RepairHint)
@@ -102,6 +106,7 @@ func FormatArbitratorExpertPrompt(in ArbitratorExpertPromptInput) string {
 
 	b.WriteString("## Pragmatic Overrule Standard\n\n")
 	b.WriteString("- Evaluate whether QC's rejection reflects a REAL defect under realistic caller/protocol contracts.\n")
+	b.WriteString("- Scrutinize QC's constructed counterexample or reproduction for realism: verify the claimed realistic_trigger and evidence describe a plausible production/caller/protocol path. If QC's case depends on an extreme or artificial mock that violates real upstream/protocol guarantees (for example permanently hanging an active RPC stream or callback while concurrently queuing new calls and closing, or forcibly reusing random temp socket paths), vote `" + ArbitratorVerdictOverruleQC + "` and approve the work.\n")
 	b.WriteString("- If all assigned specification requirements and Gatekeepers pass, you SHOULD vote `" + ArbitratorVerdictOverruleQC + "` (approve/ignore the objection) when QC's remaining issue(s) rely only on:\n")
 	b.WriteString("  1. Artificially contrived extreme edge cases that violate fundamental upstream/protocol guarantees (e.g., synthetic mocks that hang an active RPC stream or callback forever while concurrently queuing new calls and closing, or forcibly reusing random temp socket paths);\n")
 	b.WriteString("  2. Out-of-scope non-blocking nits (e.g., minor non-hanging shutdown latency jitter, ephemeral container temp/PID files, or cosmetic/style preferences).\n")

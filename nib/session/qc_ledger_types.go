@@ -2,6 +2,7 @@ package session
 
 const (
 	QCSeverityBlocker    = "blocker"
+	QCSeverityNit        = "nit"
 	QCSeveritySuggestion = "suggestion"
 )
 
@@ -11,13 +12,14 @@ const QCSupersededByArbitrationReason = "superseded_by_arbitration"
 
 // QCIssueInput describes a single issue opened by the QC agent without a model-chosen ID.
 type QCIssueInput struct {
-	Criterion  string `json:"criterion"`
-	Code       string `json:"code"`
-	Message    string `json:"message"`
-	Path       string `json:"path,omitempty"`
-	Evidence   string `json:"evidence,omitempty"`
-	RepairHint string `json:"repair_hint,omitempty"`
-	Severity   string `json:"severity,omitempty"`
+	Criterion        string `json:"criterion"`
+	Code             string `json:"code"`
+	Message          string `json:"message"`
+	Path             string `json:"path,omitempty"`
+	Evidence         string `json:"evidence,omitempty"`
+	RepairHint       string `json:"repair_hint,omitempty"`
+	Severity         string `json:"severity,omitempty"`
+	RealisticTrigger string `json:"realistic_trigger,omitempty"`
 }
 
 // QCNegotiationEntry records one Worker/QC exchange on a specific issue.
@@ -40,6 +42,7 @@ type QCIssue struct {
 	Resolved           bool                 `json:"resolved"`
 	ResolutionEvidence string               `json:"resolution_evidence,omitempty"`
 	Severity           string               `json:"severity"`
+	RealisticTrigger   string               `json:"realistic_trigger,omitempty"`
 	OpenedRound        int                  `json:"opened_round,omitempty"`
 	NegotiationHistory []QCNegotiationEntry `json:"negotiation_history,omitempty"`
 }

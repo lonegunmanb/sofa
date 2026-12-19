@@ -19,10 +19,11 @@ func TestQCLedgerSeverityControlsVerdictsAndDowngrade(t *testing.T) {
 
 	opened, err := ledger.OpenIssues([]session.QCIssueInput{
 		{
-			Criterion: "quality",
-			Code:      "missing_test",
-			Message:   "The edge case has no test.",
-			Severity:  session.QCSeverityBlocker,
+			Criterion:        "quality",
+			Code:             "missing_test",
+			Message:          "The edge case has no test.",
+			Severity:         session.QCSeverityBlocker,
+			RealisticTrigger: "A production request with an empty payload reaches this handler without the new unit test.",
 		},
 		{
 			Criterion: "docs",
@@ -69,9 +70,10 @@ func TestQCLedgerOmittedSeverityIsBlockerAndSuggestionOnlyPasses(t *testing.T) {
 	require.NoError(t, err)
 
 	opened, err := ledger.OpenIssues([]session.QCIssueInput{{
-		Criterion: "quality",
-		Code:      "legacy",
-		Message:   "legacy omitted severity",
+		Criterion:        "quality",
+		Code:             "legacy",
+		Message:          "legacy omitted severity",
+		RealisticTrigger: "A caller omitting the optional field reaches this branch.",
 	}})
 	require.NoError(t, err)
 	require.Equal(t, session.QCSeverityBlocker, opened[0].Severity)
@@ -99,10 +101,11 @@ func TestQCLedgerInvalidSeverityRejectsWholeBatchWithoutConsumingSequence(t *tes
 
 	_, err = ledger.OpenIssues([]session.QCIssueInput{
 		{
-			Criterion: "quality",
-			Code:      "valid_first",
-			Message:   "This input is valid.",
-			Severity:  session.QCSeverityBlocker,
+			Criterion:        "quality",
+			Code:             "valid_first",
+			Message:          "This input is valid.",
+			Severity:         session.QCSeverityBlocker,
+			RealisticTrigger: "A production request reaches the unguarded branch.",
 		},
 		{
 			Criterion: "quality",
@@ -111,13 +114,14 @@ func TestQCLedgerInvalidSeverityRejectsWholeBatchWithoutConsumingSequence(t *tes
 			Severity:  "warning",
 		},
 	})
-	require.ErrorContains(t, err, `severity must be "blocker" or "suggestion"`)
+	require.ErrorContains(t, err, `severity must be "blocker", "nit", or "suggestion"`)
 	require.Empty(t, ledger.AllIssues())
 
 	opened, err := ledger.OpenIssues([]session.QCIssueInput{{
-		Criterion: "quality",
-		Code:      "after_rejection",
-		Message:   "The first committed issue must be QC-001.",
+		Criterion:        "quality",
+		Code:             "after_rejection",
+		Message:          "The first committed issue must be QC-001.",
+		RealisticTrigger: "A production request reaches the unguarded branch.",
 	}})
 	require.NoError(t, err)
 	require.Equal(t, "QC-001", opened[0].ID)
@@ -131,13 +135,14 @@ func TestQCLedgerSnapshotRestoreAndHistoryAreStable(t *testing.T) {
 	require.NoError(t, err)
 	ledger.SetCurrentRound(2)
 	_, err = ledger.OpenIssues([]session.QCIssueInput{{
-		Criterion:  "quality",
-		Code:       "missing_edge_case",
-		Message:    "The empty-input path is unhandled.",
-		Path:       "internal/example.go",
-		Evidence:   "go test ./...: panic on empty input",
-		RepairHint: "Add an empty-input guard and a regression test.",
-		Severity:   session.QCSeverityBlocker,
+		Criterion:        "quality",
+		Code:             "missing_edge_case",
+		Message:          "The empty-input path is unhandled.",
+		Path:             "internal/example.go",
+		Evidence:         "go test ./...: panic on empty input",
+		RepairHint:       "Add an empty-input guard and a regression test.",
+		Severity:         session.QCSeverityBlocker,
+		RealisticTrigger: "A production request with an empty payload reaches the handler and panics.",
 	}})
 	require.NoError(t, err)
 	ledger.SetCurrentRound(4)
@@ -189,6 +194,7 @@ func TestQCLedgerSnapshotRestoreAndHistoryAreStable(t *testing.T) {
 	require.Contains(t, history, "- Code: missing_edge_case")
 	require.Contains(t, history, "- Path: internal/example.go")
 	require.Contains(t, history, "- Evidence: go test ./...: panic on empty input")
+	require.Contains(t, history, "- Realistic trigger: A production request with an empty payload reaches the handler and panics.")
 	require.Contains(t, history, "- Repair hint: Add an empty-input guard and a regression test.")
 	require.Contains(t, history, "  - round 2 worker dispute: The nil path is already covered by TestNil.")
 	require.Contains(t, history, "  - round 2 qc uphold: TestNil calls a different entry point.")
@@ -252,14 +258,17 @@ func TestQCProtocolToolsDescribeSeverityAndBlockerOnlyVerdicts(t *testing.T) {
 	require.NotEmpty(t, verdictDescription)
 	require.Contains(t, verdictDescription, "0 open blocker")
 	require.Contains(t, verdictDescription, "suggestions")
+	require.Contains(t, verdictDescription, "nits")
 	require.Contains(t, verdictDescription, ">=1 open blocker")
+	require.Contains(t, openDescription, "nit")
+	require.Contains(t, openDescription, "realistic")
 
 	var schemaObject map[string]any
 	require.NoError(t, json.Unmarshal(openSchema, &schemaObject))
 	issueSchema := schemaObject["properties"].(map[string]any)["issues"].(map[string]any)["items"].(map[string]any)
 	severity := issueSchema["properties"].(map[string]any)["severity"].(map[string]any)
 	require.Equal(t, "string", severity["type"])
-	require.ElementsMatch(t, []any{"blocker", "suggestion"}, severity["enum"].([]any))
+	require.ElementsMatch(t, []any{"blocker", "nit", "suggestion"}, severity["enum"].([]any))
 	require.NotEmpty(t, severity["description"])
 }
 
