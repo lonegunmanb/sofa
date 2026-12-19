@@ -700,11 +700,11 @@ func findDecisionInList(resp *nibclient.ListDecisionsResponse, cardID string) (*
 }
 
 type nibDecisionAnswer struct {
-	SelectedOption       string                              `json:"selected_option,omitempty"`
-	AnswerText           string                              `json:"answer_text,omitempty"`
-	Outcome              string                              `json:"outcome,omitempty"`
-	Feedback             string                              `json:"feedback,omitempty"`
-	Answers              map[string]runpkg.DecisionAnswer    `json:"answers,omitempty"`
+	SelectedOption       string                                `json:"selected_option,omitempty"`
+	AnswerText           string                                `json:"answer_text,omitempty"`
+	Outcome              string                                `json:"outcome,omitempty"`
+	Feedback             string                                `json:"feedback,omitempty"`
+	Answers              map[string]runpkg.DecisionAnswer      `json:"answers,omitempty"`
 	ArbitrationDirective *runnerpkg.ArbitrationResumeDirective `json:"arbitration_directive,omitempty"`
 }
 
