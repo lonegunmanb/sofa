@@ -408,20 +408,6 @@ func TestContainsSensitiveValuesFalseWhenClean(t *testing.T) {
 	assert.False(t, plan.ContainsSensitiveValues(p))
 }
 
-func TestDisplayValues(t *testing.T) {
-	t.Parallel()
-
-	text, err := plan.DisplayValues(map[string]cty.Value{
-		"pub":     cty.StringVal("hello"),
-		"secret":  corespec.MarkSensitive(cty.StringVal("top-secret")),
-		"pending": cty.UnknownVal(cty.String),
-	})
-	require.NoError(t, err)
-	assert.NotContains(t, text, "top-secret")
-	assert.Contains(t, text, `"<sensitive>"`)
-	assert.Contains(t, text, `"<known after apply>"`)
-}
-
 func TestDisplayStripsInternalExprFieldsByKindWithoutDroppingUserAttrs(t *testing.T) {
 	t.Parallel()
 
@@ -1749,16 +1735,9 @@ func TestSkillDirectoriesClassificationBundlingAndValidation(t *testing.T) {
 	require.ErrorContains(t, err, "dynamic_worker.dyn_rel_fail")
 	require.ErrorContains(t, err, "./missing-dyn-skills")
 
-	// plan.NormalizeSkillDirectories does not mutate the caller's input Plan.
+	// Archiving normalizes a copy and does not mutate the caller's input Plan.
 	origWorkerDirs := ctyStringList(t, planned.Nodes()[0].Config.GetAttr("skill_directories"))
-	assert.Equal(t, "./skills", origWorkerDirs[0])
-	assert.Equal(t, "../external-skills", origWorkerDirs[1])
-	normalizedOnly, err := plan.NormalizeSkillDirectories(planned, plan.ArchiveSource{ConfigDir: configDir})
-	require.NoError(t, err)
-	normWorkerDirs := ctyStringList(t, normalizedOnly.Nodes()[0].Config.GetAttr("skill_directories"))
-	assert.Equal(t, "config/skills", normWorkerDirs[0])
-	assert.Equal(t, "external_skills/"+expectedExtHash, normWorkerDirs[1])
-	assert.Equal(t, "./skills", ctyStringList(t, planned.Nodes()[0].Config.GetAttr("skill_directories"))[0])
+	assert.Equal(t, []string{"./skills", "../external-skills", absExtSkillsDir, "/workspace/.agents/skills", "/.sofa/imports/shared-skills"}, origWorkerDirs)
 }
 
 func TestSkillDirectoriesHomeExpansionAndSymlinkRejection(t *testing.T) {

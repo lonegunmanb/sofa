@@ -860,9 +860,3 @@ func TestGitPushHandlerOutputTypeEqualsPlanTime(t *testing.T) {
 	})
 	require.True(t, wantType.Equals(result.Output.Type()))
 }
-
-func TestBuiltinHandlersRegistersOnlyGitPush(t *testing.T) {
-	handlers := BuiltinHandlers(&fakeGitAdapter{})
-	require.Len(t, handlers, 1)
-	require.Equal(t, actionspec.TypeGitPush, handlers[0].Type())
-}

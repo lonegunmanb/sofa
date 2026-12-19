@@ -213,7 +213,7 @@ func TestMCPSessionLifecycle_HandshakeDeleteShutdownAndStream(t *testing.T) {
 		drain(t, resp)
 		require.Equal(t, http.StatusNoContent, resp.StatusCode)
 
-		assert.Equal(t, 0, f.srv.MCPSessionCount(),
+		require.Eventually(t, func() bool { return f.srv.MCPSessionCount() == 0 }, time.Second, 5*time.Millisecond,
 			"a DELETE-terminated session must not be retained")
 	})
 

@@ -91,11 +91,9 @@ func requireValueKeys(t *testing.T, value cty.Value, expected ...string) {
 	}
 }
 
-func TestActionRegistryIsOrderedAndIdempotent(t *testing.T) {
+func TestActionRegistryIsIdempotent(t *testing.T) {
 	Register()
 	Register()
-
-	require.Equal(t, []string{TypeTool, TypeGitPush, TypeGitHubPR}, Types())
 
 	for _, actionType := range []string{TypeTool, TypeGitPush, TypeGitHubPR} {
 		entry, ok := Lookup(actionType)

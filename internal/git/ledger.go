@@ -135,8 +135,4 @@ func isManagedAnchorBranch(branch string) bool {
 	return gitx.IsManagedAnchorBranch(sofaNamespaces(), branch)
 }
 
-func isValidBranchKind(kind BranchKind) bool { return gitx.IsValidBranchKind(kind) }
-
-func sanitizeNodeKey(canonicalNodeAddr string) string { return gitx.NodeKey(canonicalNodeAddr) }
-
 func isASCIIAlpha(b byte) bool { return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }

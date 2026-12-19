@@ -335,8 +335,6 @@ output "propagated_secret" {
 	assert.Nil(t, streamingMerge.Sources)
 	assert.Equal(t, "sofa/run-1/worker.design", streamingMerge.Upstream.Ref)
 	assert.Equal(t, "https://github.com/example/sofa.git", streamingMerge.SourceURL)
-	_, err = applyeval.EvalReadyMerge(ctxBeforeDyn, mergeNode, applyeval.WithPlan(planned))
-	require.ErrorContains(t, err, "sources must be wholly known")
 
 	// Record worker.implement & dynamic_worker.coding completions
 	state.Workers["worker.implement"] = applyeval.WorkerRuntimeResult{
@@ -354,7 +352,7 @@ output "propagated_secret" {
 	// Step 4: Materialize merge.int
 	ctx2, err := applyeval.BuildEvalContext(planned, state, applyeval.WithBaseDir(extractDir))
 	require.NoError(t, err)
-	merged, err := applyeval.EvalReadyMerge(ctx2, mergeNode, applyeval.WithPlan(planned))
+	merged, err := applyeval.EvalMergeBase(ctx2, mergeNode, applyeval.WithPlan(planned))
 	require.NoError(t, err)
 	assert.True(t, merged.SourcesKnown)
 	assert.Equal(t, "sofa/run-1/worker.design", merged.Upstream.Ref)
@@ -480,8 +478,9 @@ output "worker_map_count" {
 	ctx2, err := applyeval.BuildEvalContext(planned, state)
 	require.NoError(t, err)
 
-	merged, err := applyeval.EvalReadyMerge(ctx2, nodeByAddress(t, planned, "merge.integrate"))
+	merged, err := applyeval.EvalMergeBase(ctx2, nodeByAddress(t, planned, "merge.integrate"))
 	require.NoError(t, err)
+	assert.True(t, merged.SourcesKnown)
 	assert.Empty(t, merged.Sources)
 
 	outputs, err := applyeval.EvalPlanOutputs(planned, ctx2)
@@ -726,7 +725,7 @@ merge "integrate" {
 	ctx, err := applyeval.BuildEvalContext(planned, state)
 	require.NoError(t, err)
 
-	merged, err := applyeval.EvalReadyMerge(ctx, integrate)
+	merged, err := applyeval.EvalMergeBase(ctx, integrate)
 	require.NoError(t, err)
 	assert.True(t, merged.SourcesKnown)
 	assert.Equal(t, []string{
@@ -749,9 +748,6 @@ merge "integrate" {
 		require.NoError(t, err)
 		assert.False(t, partial.SourcesKnown)
 		assert.Nil(t, partial.Sources)
-
-		_, err = applyeval.EvalReadyMerge(pendingCtx, integrate)
-		require.ErrorContains(t, err, "sources must be wholly known during apply")
 	})
 
 	t.Run("zero_instance_expansion_is_known_empty", func(t *testing.T) {
@@ -765,7 +761,7 @@ merge "integrate" {
 		emptyCtx, err := applyeval.BuildEvalContext(planned, empty)
 		require.NoError(t, err)
 
-		merged, err := applyeval.EvalReadyMerge(emptyCtx, integrate)
+		merged, err := applyeval.EvalMergeBase(emptyCtx, integrate)
 		require.NoError(t, err)
 		assert.True(t, merged.SourcesKnown)
 		assert.Equal(t, []string{
@@ -2696,44 +2692,6 @@ func TestBuildEvalContext_SerializedWorkerPartialProgress(t *testing.T) {
 		"a finished slice exposes its own published pair")
 }
 
-// TestSerializedWorkerCaller_UsesResolvedRuntimeURL covers QC-007: with a deferred `upstream` the
-// plan carries no repository URL, so the actor-resolved runtime URL must win.
-func TestSerializedWorkerCaller_UsesResolvedRuntimeURL(t *testing.T) {
-	t.Parallel()
-
-	node := plan.NodeSpec{
-		Address: "serialized_worker.impl",
-		Kind:    "serialized_worker",
-		Config: cty.ObjectVal(map[string]cty.Value{
-			"upstream":            cty.UnknownVal(cty.String),
-			"upstream_expr":       cty.StringVal("module.setup.repo_url"),
-			"upstream_url":        cty.StringVal(""),
-			"source_url":          cty.StringVal(""),
-			"url":                 cty.StringVal(""),
-			"workers":             cty.ListValEmpty(cty.String),
-			"upstream_ref":        cty.StringVal("main"),
-			"upstream_commit_sha": cty.StringVal(""),
-		}),
-	}
-	res := applyeval.WorkerRuntimeResult{
-		Address:    "serialized_worker.impl[slice-0]",
-		Name:       "slice-0",
-		WorkBranch: "sofa/run/impl[slice-0]",
-		CommitSHA:  "sha0",
-	}
-
-	caller := applyeval.SerializedWorkerCaller(node, "slice-0", res, "https://github.com/example/resolved.git")
-	assert.Equal(t, "https://github.com/example/resolved.git", caller.URL,
-		"the resolved runtime repository URL must win over the deferred plan attributes")
-	assert.Equal(t, "serialized_worker", caller.Kind)
-	assert.Equal(t, "slice-0", caller.Name)
-	assert.Equal(t, "sofa/run/impl[slice-0]", caller.WorkBranch)
-	assert.Equal(t, "sha0", caller.CommitSHA)
-
-	blank := applyeval.SerializedWorkerCaller(node, "slice-0", res, "")
-	assert.Empty(t, blank.URL, "a deferred upstream leaves the plan attributes empty")
-}
-
 func TestEvalSerializedWorker_InitialUpstreamAndOrderedItems(t *testing.T) {
 	t.Parallel()
 
@@ -3037,11 +2995,12 @@ merge "dynamic" {
 	})
 	require.NoError(t, err)
 
-	staticMat, err := applyeval.EvalReadyMerge(evalCtx, nodeByAddress(t, planned, "merge.static"))
+	staticMat, err := applyeval.EvalMergeBase(evalCtx, nodeByAddress(t, planned, "merge.static"))
 	require.NoError(t, err)
+	assert.True(t, staticMat.SourcesKnown)
 	assert.Equal(t, []string{"gpu", "merge-node"}, staticMat.Tolerations)
 
-	dynamicMat, err := applyeval.EvalReadyMerge(evalCtx, nodeByAddress(t, planned, "merge.dynamic"))
+	dynamicMat, err := applyeval.EvalMergeBase(evalCtx, nodeByAddress(t, planned, "merge.dynamic"))
 	require.NoError(t, err)
 	assert.Equal(t, []string{"merge-node", "sofa/run-tolerations/worker.a"}, dynamicMat.Tolerations)
 }

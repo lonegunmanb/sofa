@@ -5,9 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"testing"
-
 	"sync"
+	"testing"
 
 	"github.com/stretchr/testify/require"
 )
@@ -21,6 +20,12 @@ func lockHostGitignoreTrust(t *testing.T) {
 	t.Helper()
 	hostGitignoreTrustTestMu.Lock()
 	t.Cleanup(hostGitignoreTrustTestMu.Unlock)
+}
+
+func resetHostGitignoreTrustForTests() {
+	hostGitignoreTrust.mu.Lock()
+	hostGitignoreTrust.digests = make(map[string]struct{})
+	hostGitignoreTrust.mu.Unlock()
 }
 
 func gitignoreHook(tracked ...string) func(context.Context, string, []string, []string, ...string) (string, string, int, error) {

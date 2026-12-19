@@ -71,13 +71,6 @@ func hostWroteGitignoreDigest(digest string) bool {
 	return ok
 }
 
-// resetHostGitignoreTrustForTests clears the host-memory trust registry.
-func resetHostGitignoreTrustForTests() {
-	hostGitignoreTrust.mu.Lock()
-	hostGitignoreTrust.digests = make(map[string]struct{})
-	hostGitignoreTrust.mu.Unlock()
-}
-
 // GitignoreTrusted reports whether the on-disk .gitignore of workspaceDir is byte-for-byte the file a
 // host tool last wrote. A missing file, a symlink, an unreadable file, or any direct Agent edit
 // (bash/edit/chmod) hashes differently and is therefore not trusted.
