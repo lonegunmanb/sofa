@@ -2837,7 +2837,7 @@ merge "integrate" {
 		RepoURL: "https://github.com/example/sofa.git", Branch: "main", BaseSHA: shaBase, Kind: git.KindWorkBranch,
 	})
 	require.NoError(t, regErr)
-	require.ErrorIs(t, run.DecodeRegisterManagedBranchError(regResp, regErr), git.ErrProtectedSourceBranch)
+	require.Equal(t, run.ErrCodeProtectedSourceBranch, regResp.ErrorCode)
 
 	// Simulate WAITING_HUMAN + ListDecisions.
 	hDec.nodeCtrl.mu.Lock()

@@ -1049,23 +1049,6 @@ func DecodeDeleteRunError(resp *DeleteRunResp, err error) error {
 	return nil
 }
 
-// DecodeRegisterManagedBranchError translates RegisterManagedBranchResp codes into Go errors.
-func DecodeRegisterManagedBranchError(resp *RegisterManagedBranchResp, err error) error {
-	if err != nil {
-		return err
-	}
-	if resp == nil {
-		return errors.New("run: nil RegisterManagedBranch response")
-	}
-	if resp.ErrorCode != "" {
-		return mapRunErrorCode(resp.ErrorCode, resp.ErrorMessage)
-	}
-	if !resp.OK {
-		return ErrRunConflict
-	}
-	return nil
-}
-
 func mapRunErrorCode(code, msg string) error {
 	wrap := func(sentinel error) error {
 		if msg != "" {

@@ -1,7 +1,6 @@
 package runner
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -209,12 +208,4 @@ func SidecarErrorCode(err error) (string, bool) {
 		return biz.code, true
 	}
 	return "", false
-}
-
-// ClosedSidecarOpener is the fail-closed default when the host injects no sidecar opener.
-type ClosedSidecarOpener struct{}
-
-// Open always reports that no sidecar session can be opened.
-func (ClosedSidecarOpener) Open(context.Context, LiveSessionRecord) (SidecarSessionHandle, error) {
-	return nil, NewSidecarError(SidecarErrorUnsupported, ErrSidecarUnsupported)
 }

@@ -27,25 +27,6 @@ func NewNibTaskClient(baseURL, token string, httpClient *http.Client) MergeTaskC
 	return c
 }
 
-// SubmitMergeTask builds the deterministic sofa.merge.v1 TaskSpec and submits it
-// through the injected nib/client boundary.
-func SubmitMergeTask(
-	ctx context.Context,
-	client MergeTaskClient,
-	actorID, ticketID string,
-	candidate CandidateTicket,
-	issuedAt time.Time,
-) (*task.SubmitTaskResp, error) {
-	if client == nil {
-		return nil, errors.New("merge: nib task client unavailable")
-	}
-	spec, err := BuildMergeTaskSpec(actorID, ticketID, candidate, "", 0)
-	if err != nil {
-		return nil, err
-	}
-	return SubmitMergeTaskSpec(ctx, client, spec, issuedAt)
-}
-
 // SubmitMergeTaskSpec submits one already-rendered deterministic TaskSpec.
 func SubmitMergeTaskSpec(
 	ctx context.Context,
@@ -188,24 +169,4 @@ func NewClientStub(actorID string, client daprclient.Client) *ClientStub {
 		client.ImplActorClientStub(stub)
 	}
 	return stub
-}
-
-// NewClientStubForTarget resolves the deterministic actor id of a merge target and
-// binds a stub to it.
-func NewClientStubForTarget(repoURL, effectiveTargetBranch string, client daprclient.Client) (*ClientStub, error) {
-	actorID, err := MergeActorID(repoURL, effectiveTargetBranch)
-	if err != nil {
-		return nil, err
-	}
-	return NewClientStub(actorID, client), nil
-}
-
-// ActorIDForTarget exposes the deterministic actor id of one merge target.
-func ActorIDForTarget(repoURL, effectiveTargetBranch string) (string, error) {
-	return MergeActorID(repoURL, effectiveTargetBranch)
-}
-
-// TargetBranchForNode resolves the managed target branch of a merge node.
-func TargetBranchForNode(runID, mergeNodeCanonicalAddr string) (string, error) {
-	return EffectiveTargetBranch(runID, mergeNodeCanonicalAddr)
 }

@@ -471,9 +471,19 @@ func TestEventIngestor_ProductionPubSubAndSamplerSeams(t *testing.T) {
 		[]byte(`{"kind":"board_message","run_id":"run_pubsub","node_addr":"worker.alpha","epoch":1,"timeline_seq":7,"entry_id":"entry_1"}`)))
 	afterBoard := f.backend.runStateReadCount()
 
-	// A run frame is the only frame the ingestor projects from run state, and it reads exactly once.
+	// A run frame is the only frame the ingestor projects from run state, and it reads exactly once
+	// asynchronously (observation is coalesced off the Dapr PubSub delivery goroutine). Queue a
+	// sentinel frame behind it on the single observation worker so the target observation has fully
+	// drained before the exact read delta is asserted.
 	require.NoError(t, f.srv.HandlePubSubEvent(ctx, run.DefaultRunEventsTopic, []byte(`{"run_id":"run_pubsub"}`)))
-	assert.Equal(t, afterBoard+1, f.backend.runStateReadCount(), "one run frame is one state read")
+	const barrierRunID = "run_pubsub_observer_barrier"
+	require.NoError(t, f.srv.HandlePubSubEvent(ctx, run.DefaultRunEventsTopic, []byte(`{"run_id":"`+barrierRunID+`"}`)))
+	require.Eventually(t, func() bool {
+		return f.backend.runStateReadCount() == afterBoard+2
+	}, 5*time.Second, 10*time.Millisecond,
+		"one target read plus one barrier read must be visible after the target observation drains")
+	assert.Equal(t, afterBoard+2, f.backend.runStateReadCount(),
+		"one run frame is one state read")
 
 	// The registry sampler is the production capacity seam wired by Server.New: it must surface
 	// the global queue depth even when no worker is healthy.

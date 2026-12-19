@@ -5498,21 +5498,6 @@ func isSerializedMergeSource(st *persistedRunState, source string) bool {
 	return rec != nil && rec.Kind == "serialized_worker"
 }
 
-// resolveWorkerBasePair resolves the (BasedSource, BaseSHA) dispatch pair as a single unit.
-// A BaseSHA already locked by a merge rework (or by persisted state) keeps its paired source and
-// only re-derives the source when the persisted one is empty, so the pair is never torn.
-func resolveWorkerBasePair(
-	rec *nodeStateRecord,
-	mat WorkerConfig,
-	resolveSHA func(basedSource string) (string, error),
-) (string, string, error) {
-	src, sha, _, err := resolveWorkerBasePairPending(rec, mat, func(basedSource string) (string, bool, error) {
-		sha, rerr := resolveSHA(basedSource)
-		return sha, false, rerr
-	})
-	return src, sha, err
-}
-
 // resolveWorkerBasePairPending is resolveWorkerBasePair with an out-of-turn resolver: the resolver
 // may report that the node is now suspended on a pending Git operation instead of answering. In
 // that case the pair is left unresolved and the caller must not pin, anchor or dispatch the node.
@@ -8401,13 +8386,6 @@ func nibResumeRequestForNode(rec *nodeStateRecord) (NibResumeRequest, bool) {
 		PendingDecisionID:     decisionID,
 		DecisionID:            decisionID,
 	}, true
-}
-
-// recordNibTaskResumed CAS-applies an accepted resume reply. A reply that lost the race to a newer
-// generation, control version, pause intent or decision key is discarded instead of rolling back.
-func (a *RunActor) recordNibTaskResumed(ctx context.Context, canon string, req NibResumeRequest, status model.TaskStatus) error {
-	_, err := a.recordNibTaskResumedOutcome(ctx, canon, req, status)
-	return err
 }
 
 func (a *RunActor) recordNibTaskResumedOutcome(ctx context.Context, canon string, req NibResumeRequest, status model.TaskStatus) (bool, error) {

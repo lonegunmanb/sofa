@@ -175,7 +175,9 @@ func TestSubmitMergeTaskSetsDeadlineAndUsesClientBoundary(t *testing.T) {
 	candidate := sampleCandidate()
 	client := &recordingTaskClient{}
 	issuedAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	resp, err := merge.SubmitMergeTask(context.Background(), client, "merge-a", candidate.RequestID, candidate, issuedAt)
+	spec, err := merge.BuildMergeTaskSpec("merge-a", candidate.RequestID, candidate, "", 0)
+	require.NoError(t, err)
+	resp, err := merge.SubmitMergeTaskSpec(context.Background(), client, spec, issuedAt)
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	require.Equal(t, []string{"submit"}, client.calls)
