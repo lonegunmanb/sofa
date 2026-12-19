@@ -17,6 +17,11 @@ import (
 // Deprecated: use nib/session.QCSeverityBlocker instead.
 const QCSeverityBlocker = nibsession.QCSeverityBlocker
 
+// QCSeverityNit is the QC issue severity for non-blocking minor findings.
+//
+// Deprecated: use nib/session.QCSeverityNit instead.
+const QCSeverityNit = nibsession.QCSeverityNit
+
 // QCSeveritySuggestion is the QC issue severity for non-blocking suggestions.
 //
 // Deprecated: use nib/session.QCSeveritySuggestion instead.
@@ -121,8 +126,12 @@ func (l *QCLedger) OpenIssues(inputs []QCIssueInput) ([]QCIssue, error) {
 		if _, ok := l.criteria[in.Criterion]; !ok {
 			return nil, fmt.Errorf("issues[%d]: unknown criterion %q (allowed: %s)", i, in.Criterion, strings.Join(l.sortedCriteriaKeysLocked(), ", "))
 		}
-		if _, err := normalizeQCSeverity(in.Severity); err != nil {
+		severity, err := normalizeQCSeverity(in.Severity)
+		if err != nil {
 			return nil, fmt.Errorf("issues[%d]: %w", i, err)
+		}
+		if severity == QCSeverityBlocker && strings.TrimSpace(in.RealisticTrigger) == "" {
+			return nil, fmt.Errorf("issues[%d]: realistic_trigger is required when severity is %q: describe the realistic production/caller path that triggers the defect, or use severity %q or %q for a non-blocking observation", i, QCSeverityBlocker, QCSeverityNit, QCSeveritySuggestion)
 		}
 		if strings.TrimSpace(in.Code) == "" {
 			return nil, fmt.Errorf("issues[%d]: code is required", i)
@@ -138,15 +147,16 @@ func (l *QCLedger) OpenIssues(inputs []QCIssueInput) ([]QCIssue, error) {
 		l.nextSeq++
 		severity, _ := normalizeQCSeverity(in.Severity)
 		issue := QCIssue{
-			ID:          id,
-			Criterion:   in.Criterion,
-			Code:        strings.TrimSpace(in.Code),
-			Message:     strings.TrimSpace(in.Message),
-			Path:        strings.TrimSpace(in.Path),
-			Evidence:    strings.TrimSpace(in.Evidence),
-			RepairHint:  strings.TrimSpace(in.RepairHint),
-			Severity:    severity,
-			OpenedRound: l.currentRound,
+			ID:               id,
+			Criterion:        in.Criterion,
+			Code:             strings.TrimSpace(in.Code),
+			Message:          strings.TrimSpace(in.Message),
+			Path:             strings.TrimSpace(in.Path),
+			Evidence:         strings.TrimSpace(in.Evidence),
+			RepairHint:       strings.TrimSpace(in.RepairHint),
+			Severity:         severity,
+			RealisticTrigger: strings.TrimSpace(in.RealisticTrigger),
+			OpenedRound:      l.currentRound,
 		}
 		l.byID[id] = len(l.history)
 		l.history = append(l.history, issue)
@@ -471,6 +481,9 @@ func (l *QCLedger) FormatHistoryForPrompt() string {
 		if issue.Evidence != "" {
 			fmt.Fprintf(&b, "- Evidence: %s\n", issue.Evidence)
 		}
+		if issue.RealisticTrigger != "" {
+			fmt.Fprintf(&b, "- Realistic trigger: %s\n", issue.RealisticTrigger)
+		}
 		if issue.RepairHint != "" {
 			fmt.Fprintf(&b, "- Repair hint: %s\n", issue.RepairHint)
 		}
@@ -630,18 +643,21 @@ func normalizeQCSeverity(severity string) (string, error) {
 		return QCSeverityBlocker, nil
 	case QCSeverityBlocker:
 		return QCSeverityBlocker, nil
+	case QCSeverityNit:
+		return QCSeverityNit, nil
 	case QCSeveritySuggestion:
 		return QCSeveritySuggestion, nil
 	default:
-		return "", fmt.Errorf("severity must be %q or %q, got %q", QCSeverityBlocker, QCSeveritySuggestion, severity)
+		return "", fmt.Errorf("severity must be %q, %q, or %q, got %q", QCSeverityBlocker, QCSeverityNit, QCSeveritySuggestion, severity)
 	}
 }
 
 func issueSeverity(issue QCIssue) string {
-	if strings.TrimSpace(issue.Severity) == "" {
+	severity := strings.TrimSpace(issue.Severity)
+	if severity == "" {
 		return QCSeverityBlocker
 	}
-	return issue.Severity
+	return severity
 }
 
 func cloneQCIssue(issue QCIssue) QCIssue {

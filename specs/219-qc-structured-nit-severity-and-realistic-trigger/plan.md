@@ -1,0 +1,40 @@
+# Plan 219 — QC Structured `nit` Severity & Required `blocker` `realistic_trigger`
+
+## Touched Files
+- `nib/session/qc_ledger_types.go`
+- `internal/session/qc_ledger.go`
+- `nib/session/protocol_tools.go`
+- `internal/session/arbitration_prompts.go`
+- `nib/session/runner.go`
+- Tests: `internal/session/qc_ledger_nit_trigger_test.go`,
+  `nib/session/qc_list_issues_test.go`, `internal/session/arbitration_test.go`,
+  plus existing in-scope fixtures that open blockers.
+
+## Steps
+1. Add `QCSeverityNit` and `RealisticTrigger` fields in `nib/session/qc_ledger_types.go`.
+2. Export `QCSeverityNit`, extend `normalizeQCSeverity`, enforce atomic
+   `realistic_trigger` validation for blockers, persist/render `RealisticTrigger`, keep
+   `nit`/`suggestion` non-blocking in `SubmitVerdict` in `internal/session/qc_ledger.go`.
+3. Update `sofa_qc_open_issues` schema/description and `sofa_qc_list_issues` projection in
+   `nib/session/protocol_tools.go`.
+4. Render `- Realistic trigger:` and strengthen `## Pragmatic Overrule Standard` in
+   `internal/session/arbitration_prompts.go`.
+5. Add built-in QC start/continuation severity guidance in `nib/session/runner.go`.
+6. Add positive/negative/backward-compat/adversarial tests and update in-scope existing fixtures.
+
+## Old-Path Parity Table
+| Existing Path / Contract | Preserved Behavior | Production Caller | Test |
+| --- | --- | --- | --- |
+| `QCSeverityBlocker = "blocker"` | Unchanged constant; default when severity omitted; blocks `pass`, enables `revise` | `internal/session/qc_ledger.go` `normalizeQCSeverity` / `issueSeverity` | `TestQCLedgerOmittedSeverityIsBlockerAndSuggestionOnlyPasses` (updated with realistic_trigger) |
+| `QCSeveritySuggestion = "suggestion"` | Unchanged; non-blocking; `revise` rejected | `internal/session/qc_ledger.go` `issueSeverity` / `SubmitVerdict` | `TestQCLedgerSeverityControlsVerdictsAndDowngrade` |
+| `OpenIssues` atomic validation | Unknown criterion/code/message rejects whole batch without consuming `next_seq` | `nib/session/protocol_tools.go` `qcOpenIssuesHandler` -> `ledger.OpenIssues` | `TestQCLedgerInvalidSeverityRejectsWholeBatchWithoutConsumingSequence` + `TestQCLedgerBlockerRequiresRealisticTriggerAtomically` |
+| `Restore` legacy snapshots | Missing `severity` defaults to blocker; missing `realistic_trigger` still restores | `internal/session/qc_ledger.go` `Restore` | `TestQCLedgerLegacySnapshotDefaultsSeverityAndRejectsUnknownSeverity` + `TestQCLedgerLegacySnapshotWithoutRealisticTriggerRestores` |
+| `sofa_qc_list_issues` JSON output | Existing fields (`id`, `criterion`, `code`, `severity`, `status`, `path`, `message`, `evidence`, `repair_hint`, `opened_round`, `resolved_round`) unchanged; additive `realistic_trigger` (`omitempty`) | `nib/session/protocol_tools.go` `projectQCListIssue` | `TestQCListIssuesDefaultOpenAndAllFiltering` + `TestQCListIssuesProjectsRealisticTrigger` |
+| `FormatHistoryForPrompt` format | Existing headings/fields unchanged; additive `- Realistic trigger:` line only when non-empty | `internal/session/qc_ledger.go` `FormatHistoryForPrompt` | `TestQCLedgerSnapshotRestoreAndHistoryAreStable` + `TestQCLedgerBlockerRequiresRealisticTriggerAtomically` |
+| `FormatArbitratorExpertPrompt` ledger rendering | Existing fields/sections unchanged; additive `- Realistic trigger:` line only when non-empty | `internal/session/arbitration_prompts.go` `FormatArbitratorExpertPrompt` | `TestFormatArbitratorExpertPromptRendersRealisticTriggerOnlyWhenPresent` |
+| `DowngradeIssue` | Still requires an open blocker and converts to suggestion | `nib/session/protocol_tools.go` `qcResolveDisputesHandler` | `TestQCLedgerSeverityControlsVerdictsAndDowngrade` |
+| QC start/continuation prompts | Existing task prompt preserved; additive severity/trigger guidance | `nib/session/runner.go` `RunQCPhase` / `qcProtocolReminderPrompt` | `TestRunQCPhaseInjectsQCSeverityGuidanceIntoStartAndContinuationPrompts` |
+
+## Risks
+- Existing out-of-scope test fixtures that open blockers without `realistic_trigger` are not
+  modified per scope isolation; in-scope fixtures are updated.
