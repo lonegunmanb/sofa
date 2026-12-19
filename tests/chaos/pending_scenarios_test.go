@@ -710,8 +710,11 @@ func TestPendingClosedClaimsThreePathClose(t *testing.T) {
 	}
 	assertClaimClosed(t, ctx, queuedKey)
 
-	if released, err := releaseChaosSlot(ctx, preClosedKey); err != nil || !released {
-		t.Fatalf("ReleaseClosed %s: released=%v err=%v, want a closed-claim confirmation", preClosedKey, released, err)
+	// ReleaseSlot reports Released only when a live lease or queued reservation was
+	// actually freed; the early-closure path still tombstones ClaimKey and returns
+	// Released=false, which assertClaimClosed then proves through a rejected replay.
+	if released, err := releaseChaosSlot(ctx, preClosedKey); err != nil || released {
+		t.Fatalf("ReleaseClosed %s: released=%v err=%v, want closed-claim tombstone with released=false", preClosedKey, released, err)
 	}
 	assertClaimClosed(t, ctx, preClosedKey)
 }
@@ -726,8 +729,8 @@ func TestPendingOutOfOrderClaimRelease(t *testing.T) {
 
 	key := newChaosKey("out-of-order")
 	releaseOnCleanup(t, key)
-	if released, err := releaseChaosSlot(ctx, key); err != nil || !released {
-		t.Fatalf("pre-close %s: released=%v err=%v", key, released, err)
+	if released, err := releaseChaosSlot(ctx, key); err != nil || released {
+		t.Fatalf("pre-close %s: released=%v err=%v, want closed-claim tombstone with released=false", key, released, err)
 	}
 	if err := sleepContext(ctx, 750*time.Millisecond); err != nil {
 		t.Fatalf("delay claim: %v", err)

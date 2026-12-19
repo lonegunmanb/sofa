@@ -7,7 +7,7 @@ This directory is the Stage-A baseline for Stage 13. It contains three layers:
 | `compose_topology_test.go`, `fixtures_test.go`, `composeutil/*_test.go` | none | no | The multi-subnet Dapr/Toxiproxy/VersityGW topology, the 8-line `nvidia-smi` stub, and the Compose detection/lifecycle wiring are pinned as executable facts. |
 | `network_selfcheck_test.go` (slice 194) | `chaos` | yes | Five blackhole behaviours plus the VersityGW presigned/multipart round trip. |
 | `baseline_regression_test.go` (slice 195) | `chaos` | yes | The hard anti-regression gate: dual-machine full-load admission, virtual-GPU isolation, GPU card-loss degradation, `kill -9` takeover, blackhole takeover, Redis blip recovery, fast-clock timing. |
-| `pending_scenarios_test.go` (slice 195) | `chaos` | yes (bodies skipped) | Every not-yet-implemented protocol scenario, fully written and explicitly `Pending`, bound to its transition slices. |
+| `pending_scenarios_test.go` (slice 195; activated through 216a) | `chaos` | yes | The activated data-plane/lease scenarios plus the remaining explicit `Pending` protocol scenarios bound to their transition slices. |
 
 Untagged `go test ./...` stays hermetic. Everything that needs Compose is behind `//go:build chaos`.
 
@@ -73,10 +73,21 @@ service (`sofa server --nib-endpoint http://cp-node:8080`, published on `18081:8
 pure control-plane mode with its own Dapr sidecar. This is a harness correction inside
 `tests/chaos/**`, not a production change.
 
+A standalone `dapr-scheduler` service on `cp_net` backs actor reminders (liveness sweeps and
+outbox retries). Every external `daprd` connects to it through Toxiproxy's `toxi_scheduler` proxy
+(`toxiproxy:15006 -> dapr-scheduler:50006`), keeping Toxiproxy as the only cross-subnet bridge.
+`upStack` provisions the `sofa-chaos` S3 bucket through the host-published VersityGW endpoint
+before any test submits a task.
+
 Workers are identified by `app_id` (`worker-1` / `worker-2`), never by process UUID: a restarted
 worker self-fences to a fresh process id, and its old record stays `HEALTHY` until the liveness
 sweep marks it `DEAD`. Baseline helpers wait for exactly one healthy row per app before asserting
-capacity or devices.
+capacity or devices. Observing a `DEAD` row also requires `GET /api/v1/workers?include_dead=true`,
+because the public list endpoint hides dead workers by default.
+
+Network blackhole self-checks disable both `toxi_cp_dapr` and `toxi_w1_dapr`: heartbeats travel
+from the worker through the control-plane sidecar proxy (`toxi_cp_dapr`), while reverse probes and
+`InvokeMethod` checks enter the worker through `toxi_w1_dapr`.
 
 ## Fast clock
 
@@ -163,7 +174,7 @@ passing set:
 | Test | Transition slices | Assertion |
 | :--- | :--- | :--- |
 | `TestPendingStaleAttemptLateWriteIsolation` | `202` + `203` | A stale `(Generation, Attempt, LeaseID)` checkpoint/terminal is rejected and cannot advance `CheckpointSeq` |
-| `TestPendingClosedClaimsThreePathClose` | `202` | `ReleaseFreed`, `ReleaseReservation`, `ReleaseClosed` all write `ClosedClaims`; every replayed `ClaimKey` is denied |
+| `TestPendingClosedClaimsThreePathClose` | `202` | `ReleaseFreed`, `ReleaseReservation`, `ReleaseClosed` all write `ClosedClaims`; every replayed `ClaimKey` is denied (`ReleaseClosed` tombstones early and returns `Released=false`) |
 | `TestPendingOutOfOrderClaimRelease` | `202` | A delayed claim after its close never resurrects a lease |
 
 The fifth network-blackhole self-check (`05_stale_checkpoint_rejected`) also now asserts stale
@@ -185,10 +196,10 @@ require a `HEALTHY` worker advertising `nib.demo.v1`. They submit through the pu
 tracks the task with its Dispatcher. A missing task after the fault is a hard failure; the
 crash scenario never accepts an empty recovery.
 
-The Stage-A compose topology still runs the legacy `sofa server` / `sofa worker` binaries,
-which do not register `nib` `TaskActor` or `nib.demo.v1`. Slice `216` switches the live compose
-topology to the `nib server` / `nib worker` stack; until then the preflight fails clearly instead
-of allowing the scenarios to pass without exercising `TaskActor`.
+Slice 216a switched the live compose topology to the `nib server` / `nib worker` stack (with
+`sofa-cp` as the pure control plane and `dapr-scheduler` for actor reminders), so the preflight
+now runs against the real `nib` `TaskActor`, `nib.demo.v1` executor, and VersityGW/S3 wiring
+rather than the legacy `sofa server` / `sofa worker` binaries.
 
 The daemon-free contract suite in `outbox_contract_test.go` runs under plain
 `go test ./tests/chaos`. It drives a real generated `TaskActor` over its Dapr actor HTTP shape
@@ -207,7 +218,7 @@ A sandbox without a Docker/Podman daemon can still verify everything except live
 
 ```bash
 go test ./tests/chaos -count=1                 # daemon-free topology/fixtures/composeutil + Outbox contract
-go test -tags=chaos -c -o /tmp/chaos207.test ./tests/chaos   # live suite compiles
+go test -tags=chaos -c -o /tmp/chaos216a.test ./tests/chaos   # live suite compiles
 go test -tags=chaos ./tests/chaos -count=1 -run TestPendingScenarioMatrixIsFullyBound
 ```
 

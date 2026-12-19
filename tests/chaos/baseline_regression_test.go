@@ -50,10 +50,81 @@ type chaosWorkerRow struct {
 	Devices      []chaosDeviceRow `json:"devices"`
 }
 
+// UnmarshalJSON accepts both the nib server shape (flat resources counters and
+// devices[].instances[]) and the sofa control-plane shape (nested resources and
+// flat per-instance devices[]).
+func (row *chaosWorkerRow) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		ProcessID      string              `json:"process_id"`
+		AppID          string              `json:"app_id"`
+		Status         string              `json:"status"`
+		ActiveSlots    int                 `json:"active_slots"`
+		MaxConcurrency int                 `json:"max_concurrency"`
+		UsedMilliCPU   int64               `json:"used_milli_cpu"`
+		Resources      *chaosResources     `json:"resources"`
+		ActiveLeases   []chaosLeaseRow     `json:"active_leases"`
+		Devices        []chaosDeviceRecord `json:"devices"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	row.ProcessID = wire.ProcessID
+	row.AppID = wire.AppID
+	row.Status = wire.Status
+	row.ActiveLeases = wire.ActiveLeases
+	if wire.Resources != nil {
+		row.Resources = *wire.Resources
+	} else {
+		row.Resources = chaosResources{
+			ActiveSlots:    wire.ActiveSlots,
+			MaxConcurrency: wire.MaxConcurrency,
+			UsedMilliCPU:   wire.UsedMilliCPU,
+		}
+	}
+	row.Devices = make([]chaosDeviceRow, 0, len(wire.Devices))
+	for _, device := range wire.Devices {
+		if len(device.Instances) == 0 {
+			row.Devices = append(row.Devices, chaosDeviceRow{
+				Vendor:     device.Vendor,
+				Type:       device.Type,
+				ID:         device.ID,
+				Healthy:    device.Healthy,
+				HealthDesc: device.HealthDesc,
+			})
+			continue
+		}
+		for _, instance := range device.Instances {
+			row.Devices = append(row.Devices, chaosDeviceRow{
+				Vendor:     device.Vendor,
+				Type:       device.Type,
+				ID:         instance.ID,
+				Healthy:    instance.Healthy,
+				HealthDesc: instance.HealthDesc,
+			})
+		}
+	}
+	return nil
+}
+
 type chaosResources struct {
 	ActiveSlots    int   `json:"active_slots"`
 	MaxConcurrency int   `json:"max_concurrency"`
 	UsedMilliCPU   int64 `json:"used_milli_cpu"`
+}
+
+type chaosDeviceRecord struct {
+	Vendor     string                `json:"vendor"`
+	Type       string                `json:"type"`
+	ID         string                `json:"id"`
+	Healthy    bool                  `json:"healthy"`
+	HealthDesc string                `json:"health_desc"`
+	Instances  []chaosDeviceInstance `json:"instances"`
+}
+
+type chaosDeviceInstance struct {
+	ID         string `json:"id"`
+	Healthy    bool   `json:"healthy"`
+	HealthDesc string `json:"health_desc"`
 }
 
 type chaosLeaseRow struct {
@@ -910,4 +981,62 @@ func TestBaselineZZStackResetForSiblingSuites(t *testing.T) {
 		t.Fatalf("reset stack up: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 	settleChaosCluster(t, ctx)
+}
+
+// TestChaosWorkerRowDecodesNibAndControlPlaneShapes pins backward compatibility for both the
+// nib server workers projection (nested devices[].instances[], flat resources) and the sofa
+// control-plane projection (flat devices[], nested resources).
+func TestChaosWorkerRowDecodesNibAndControlPlaneShapes(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		payload  string
+		wantMax  int
+		wantUsed int64
+		wantGPUs []string
+		wantBad  bool
+	}{
+		{
+			name: "nib_nested_instances",
+			payload: `{"process_id":"p1","app_id":"worker-1","status":"HEALTHY",
+				"active_slots":1,"max_concurrency":1,"used_milli_cpu":100,
+				"devices":[{"vendor":"nvidia","type":"gpu","model":"A100","instances":[
+					{"id":"GPU-1","healthy":true},{"id":"GPU-2","healthy":false,"health_desc":"lost"}]}]}`,
+			wantMax:  1,
+			wantUsed: 100,
+			wantGPUs: []string{"GPU-1"},
+			wantBad:  true,
+		},
+		{
+			name: "sofa_control_plane_flat_devices",
+			payload: `{"process_id":"p2","app_id":"worker-2","status":"HEALTHY",
+				"resources":{"active_slots":1,"max_concurrency":1,"used_milli_cpu":50},
+				"devices":[{"vendor":"nvidia","type":"gpu","id":"GPU-3","healthy":true},
+					{"vendor":"nvidia","type":"gpu","id":"GPU-4","healthy":true}]}`,
+			wantMax:  1,
+			wantUsed: 50,
+			wantGPUs: []string{"GPU-3", "GPU-4"},
+			wantBad:  false,
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var row chaosWorkerRow
+			if err := json.Unmarshal([]byte(tc.payload), &row); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if row.Resources.MaxConcurrency != tc.wantMax || row.Resources.UsedMilliCPU != tc.wantUsed {
+				t.Fatalf("resources = %+v, want max=%d used=%d", row.Resources, tc.wantMax, tc.wantUsed)
+			}
+			got := healthyGPUDeviceIDs(row)
+			if strings.Join(got, ",") != strings.Join(tc.wantGPUs, ",") {
+				t.Fatalf("healthy GPUs = %v, want %v", got, tc.wantGPUs)
+			}
+			if hasUnhealthyDevice(row) != tc.wantBad {
+				t.Fatalf("hasUnhealthyDevice = %v, want %v", hasUnhealthyDevice(row), tc.wantBad)
+			}
+		})
+	}
 }

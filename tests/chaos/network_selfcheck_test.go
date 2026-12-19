@@ -96,6 +96,34 @@ func upStack() {
 		defer downCancel()
 		_, _ = stackBackend.Down(downCtx, composeutil.SystemRunner(), stackDir, composeFile)
 	}
+	bucketCtx, bucketCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer bucketCancel()
+	if err := provisionChaosBucket(bucketCtx); err != nil {
+		stackErr = fmt.Errorf("provision chaos bucket: %w", err)
+	}
+}
+
+// provisionChaosBucket creates the workload object bucket once the stack is up
+// so every test can run independently of TestVersityGWPresignedRoundTrip.
+func provisionChaosBucket(ctx context.Context) error {
+	endpoint := envOr("SOFA_CHAOS_HOST_VGW_ENDPOINT", defaultHostVGW)
+	bucket := envOr("SOFA_CHAOS_S3_BUCKET", "sofa-chaos")
+	client := newS3Client(endpoint)
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	var lastErr error
+	for {
+		_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(bucket)})
+		if err == nil || strings.Contains(err.Error(), "BucketAlreadyOwnedByYou") || strings.Contains(err.Error(), "exists") {
+			return nil
+		}
+		lastErr = err
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("create bucket %s at %s: %w (last error: %v)", bucket, endpoint, ctx.Err(), lastErr)
+		case <-ticker.C:
+		}
+	}
 }
 
 // TestNetworkBlackholeSelfCheck drives the five disconnect behaviours from the
@@ -113,8 +141,14 @@ func TestNetworkBlackholeSelfCheck(t *testing.T) {
 	}
 	cpAPI := envOr("SOFA_CHAOS_CP_API", defaultCPAPI)
 	waitForWorker(t, ctx, cpAPI, "worker-1", "HEALTHY")
-	if err := toxi.SetEnabled(ctx, "toxi_w1_dapr", false); err != nil {
-		t.Fatalf("blackhole toxi_w1_dapr: %v", err)
+	// Worker heartbeats leave worker-1 through the shared control-plane Dapr
+	// ingress proxy (toxiproxy has no per-source filtering), while reverse
+	// pings and registry probes enter worker-1 through toxi_w1_dapr. Disabling
+	// both cuts the worker's Dapr plane in both directions.
+	for _, proxy := range []string{"toxi_cp_dapr", "toxi_w1_dapr"} {
+		if err := toxi.SetEnabled(ctx, proxy, false); err != nil {
+			t.Fatalf("blackhole %s: %v", proxy, err)
+		}
 	}
 	t.Run("01_heartbeat_stops", func(t *testing.T) { assertHeartbeatStops(t, cpAPI) })
 	t.Run("02_reverse_ping_fails", func(t *testing.T) { assertReversePingFails(t, ctx) })
@@ -412,7 +446,7 @@ type workersResponse struct {
 }
 
 func fetchWorkerStatus(ctx context.Context, cpAPI, workerID string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(cpAPI, "/")+"/api/v1/workers", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(cpAPI, "/")+"/api/v1/workers?include_dead=true", nil)
 	if err != nil {
 		return "", err
 	}
