@@ -1,6 +1,7 @@
 // Package hookspurity implements a golang.org/x/tools/go/analysis analyzer that
-// enforces the HP001-HP005 purity rules on the actor domain packages, both the
-// legacy internal/actor/*/domain and the extracted nib/actor/*/domain tree.
+// enforces the HP001-HP005 purity rules on actor, turn, and harness domain
+// packages: legacy internal/actor/*/domain plus the extracted nib/actor/*/domain,
+// nib/session/*/domain, and nib/harness/*/domain trees.
 //
 // Actor domain packages are compiled twice: into production Go actor code and
 // into a TLA+ model. Any concurrency, wall-clock, random or mutable-service-state
@@ -31,7 +32,7 @@ const (
 // Analyzer reports HP001-HP005 violations in actor domain packages.
 var Analyzer = &analysis.Analyzer{
 	Name: "hookspurity",
-	Doc:  "checks that the actor domain packages (internal/actor/*/domain and nib/actor/*/domain) stay deterministic and free of concurrency, external I/O and mutable service state (HP001-HP005)",
+	Doc:  "checks that actor, turn, and harness domain packages (internal/actor/*/domain, nib/actor/*/domain, nib/session/*/domain, and nib/harness/*/domain) stay deterministic and free of concurrency, external I/O and mutable service state (HP001-HP005)",
 	Run:  run,
 }
 
@@ -53,7 +54,7 @@ func run(pass *analysis.Pass) (any, error) {
 }
 
 // isTargetDomainPkg matches both real module paths and analysistest GOPATH
-// fixtures such as "sofa/internal/actor/bad/domain" or "sofa/nib/actor/bad/domain";
+// fixtures such as "sofa/internal/actor/bad/domain" or "sofa/nib/harness/bad/domain";
 // a module prefix check would silently skip every fixture.
 func isTargetDomainPkg(pkg *types.Package) bool {
 	if pkg == nil || pkg.Name() != "domain" {
@@ -63,7 +64,19 @@ func isTargetDomainPkg(pkg *types.Package) bool {
 	if !strings.HasSuffix(path, "/domain") {
 		return false
 	}
-	return strings.Contains(path, "/internal/actor/") || strings.Contains(path, "/nib/actor/")
+	for _, scope := range targetDomainScopes {
+		if strings.Contains(path, scope) {
+			return true
+		}
+	}
+	return false
+}
+
+var targetDomainScopes = []string{
+	"/internal/actor/",
+	"/nib/actor/",
+	"/nib/session/",
+	"/nib/harness/",
 }
 
 // HP001: concurrency primitives.

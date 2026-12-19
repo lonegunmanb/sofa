@@ -888,3 +888,57 @@ func Eval() {
 		}
 	}
 }
+
+// TestHooksPurity_TurnGateDomainPackages proves Stage 14 extends the purity
+// gate to the turn/harness domain packages under nib/session and nib/harness,
+// while still rejecting near-miss paths and non-domain package names.
+func TestHooksPurity_TurnGateDomainPackages(t *testing.T) {
+	const body = `
+import "sync"
+
+func Eval() {
+	var mu sync.Mutex
+	_ = mu
+}
+`
+	src := func(pkgName string) string { return "package " + pkgName + "\n" + body }
+
+	positives := []string{
+		"github.com/lonegunmanb/sofa/nib/session/domain",
+		"github.com/lonegunmanb/sofa/nib/session/runner/domain",
+		"github.com/lonegunmanb/sofa/nib/harness/domain",
+		"github.com/lonegunmanb/sofa/nib/harness/codex/domain",
+	}
+	for _, path := range positives {
+		got := runScratchAt(t, scratchOptions{pkgPath: path, imp: importer.Default()}, src("domain"))
+		if len(got) != 1 {
+			t.Fatalf("diagnostics = %v, want 1 HP001 for %s", got, path)
+		}
+		if !strings.HasPrefix(got[0].msg, "[HP001]") {
+			t.Fatalf("unexpected diagnostic %q", got[0].msg)
+		}
+	}
+
+	negatives := []string{
+		"github.com/lonegunmanb/sofa/nib/sessionx/domain",
+		"github.com/lonegunmanb/sofa/nib/session/domainish",
+		"github.com/lonegunmanb/sofa/nib/session",
+		"github.com/lonegunmanb/sofa/nib/harnessx/domain",
+		"github.com/lonegunmanb/sofa/nib/harness/domainish",
+		"github.com/lonegunmanb/sofa/nib/harness/internal/impl",
+	}
+	for _, path := range negatives {
+		got := runScratchAt(t, scratchOptions{pkgPath: path, imp: importer.Default()}, src("domain"))
+		if len(got) != 0 {
+			t.Fatalf("diagnostics = %v, want none for %s", got, path)
+		}
+	}
+
+	got := runScratchAt(t, scratchOptions{
+		pkgPath: "github.com/lonegunmanb/sofa/nib/session/runner/domain",
+		imp:     importer.Default(),
+	}, src("impl"))
+	if len(got) != 0 {
+		t.Fatalf("diagnostics = %v, want none for non-domain package name", got)
+	}
+}

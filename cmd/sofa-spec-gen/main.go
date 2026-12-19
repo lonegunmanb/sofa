@@ -34,8 +34,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/lonegunmanb/sofa/internal/tlcrunner"
 	"github.com/lonegunmanb/sofa/nib/specgen"
+	"github.com/lonegunmanb/sofa/nib/tlcrunner"
 )
 
 const (
