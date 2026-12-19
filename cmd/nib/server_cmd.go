@@ -86,8 +86,8 @@ func newServerCommand() *cobra.Command {
 	cmd.Flags().StringVar(&cfg.redisPassword, "redis-password", envDefault("NIB_REDIS_PASSWORD"), "Redis password for cluster pubsub.redis (env: NIB_REDIS_PASSWORD)")
 	cmd.Flags().BoolVar(&cfg.redisTLS, "redis-tls", false, "enable TLS for cluster pubsub.redis")
 	cmd.Flags().BoolVar(&cfg.dev, "dev", false, "allow tokenless loopback development mode")
-	cmd.Flags().DurationVar(&cfg.blobGCInterval, "blob-gc-interval", time.Hour, "periodic blob garbage collection interval (0 disables)")
-	cmd.Flags().StringVar(&cfg.blobGCPrefix, "blob-gc-prefix", "runs/", "blob key prefix eligible for garbage collection")
+	cmd.Flags().DurationVar(&cfg.blobGCInterval, "blob-gc-interval", 0, "periodic blob garbage collection interval (0 disables; default disabled; positive values are rejected until authoritative cross-process artifact retirement coordination exists)")
+	cmd.Flags().StringVar(&cfg.blobGCPrefix, "blob-gc-prefix", "", "blob key prefix eligible for garbage collection (empty means the whole store; enforced as a hard deletion boundary)")
 	bindBlobFlags(cmd, &cfg.blob)
 	return cmd
 }

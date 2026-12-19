@@ -242,8 +242,8 @@ func newServerCommand(opts Options) *cobra.Command {
 	cmd.Flags().StringVar(&cfg.appAPIToken, "app-api-token", "", "Dapr internal callback token (env: APP_API_TOKEN)")
 	cmd.Flags().StringVar(&cfg.daprGRPCPort, "dapr-grpc-port", "", "external Dapr sidecar gRPC port (env: DAPR_GRPC_PORT)")
 	bindBlobStoreFlags(cmd, &cfg.bf)
-	cmd.Flags().DurationVar(&cfg.blobGCInterval, "blob-gc-interval", time.Hour, "periodic blob garbage collection interval (0 disables)")
-	cmd.Flags().StringVar(&cfg.blobGCPrefix, "blob-gc-prefix", "runs/", "blob key prefix eligible for garbage collection")
+	cmd.Flags().DurationVar(&cfg.blobGCInterval, "blob-gc-interval", 0, "periodic blob garbage collection interval (0 disables; default disabled; positive values are rejected until authoritative cross-process artifact retirement coordination exists)")
+	cmd.Flags().StringVar(&cfg.blobGCPrefix, "blob-gc-prefix", "", "blob key prefix eligible for garbage collection (empty means the whole store; enforced as a hard deletion boundary)")
 	return cmd
 }
 

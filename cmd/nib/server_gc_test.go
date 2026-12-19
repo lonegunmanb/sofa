@@ -19,53 +19,93 @@ func putServerGCBlob(t *testing.T, store blob.Store, key, content string) {
 	require.NoError(t, err)
 }
 
-func TestStartServerBlobGC_SweepsArtifactsAndStopsGracefully(t *testing.T) {
+type nonListingServerBlobStore struct {
+	blob.Store
+}
+
+func TestStartServerBlobGC_RejectsUnsupportedPeriodicReclamationWithoutSweeping(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	store, err := blob.NewLocalStore(t.TempDir())
+	raw, err := blob.NewLocalStore(t.TempDir())
 	require.NoError(t, err)
-	putServerGCBlob(t, store, "runs/r1/artifacts/pinned.zip", "pinned")
-	putServerGCBlob(t, store, "runs/r1/artifacts/orphan.zip", "orphan")
-	putServerGCBlob(t, store, "runs/r1/plan/plan.sofaplan", "plan")
+	store := &recordingServerGCStore{Store: raw}
+	putServerGCBlob(t, store, "g2-a1/runs/r1/artifacts/pinned.zip", "pinned")
+	putServerGCBlob(t, store, "g2-a1/runs/r1/artifacts/orphan.zip", "orphan")
+	putServerGCBlob(t, store, "g2-a1/runs/r1/checkpoints/live.zip", "checkpoint")
+	putServerGCBlob(t, store, "runs/r1/artifacts/legacy-live.zip", "legacy")
 
 	pins := artifact.NewMemoryPinStore()
 	require.NoError(t, pins.Pin(ctx, artifact.Pin{
-		Holder: "sofa.run:r1", BlobKeys: []string{"runs/r1/artifacts/pinned.zip"},
+		Holder:   "nib.terminal:task-1",
+		BlobKeys: []string{"g2-a1/runs/r1/artifacts/pinned.zip"},
 	}))
 
 	stop, err := startServerBlobGC(ctx, store, pins, serverConfig{
-		blobGCInterval: 5 * time.Millisecond,
+		blobGCInterval: 10 * time.Millisecond,
 		blobGCPrefix:   "runs/",
 	}, nil)
-	require.NoError(t, err)
-
-	require.Eventually(t, func() bool {
-		_, statErr := store.Stat(ctx, "runs/r1/artifacts/orphan.zip")
-		return statErr != nil
-	}, 2*time.Second, 5*time.Millisecond)
-	_, err = store.Stat(ctx, "runs/r1/artifacts/pinned.zip")
-	assert.NoError(t, err)
-	_, err = store.Stat(ctx, "runs/r1/plan/plan.sofaplan")
-	assert.NoError(t, err)
-
-	stop()
-	stop()
+	require.ErrorContains(t, err, "unsupported")
+	require.ErrorContains(t, err, "authoritative cross-process artifact retirement")
+	assert.Nil(t, stop)
+	assert.Empty(t, store.listedPrefixes())
+	for _, key := range []string{
+		"g2-a1/runs/r1/artifacts/pinned.zip",
+		"g2-a1/runs/r1/artifacts/orphan.zip",
+		"g2-a1/runs/r1/checkpoints/live.zip",
+		"runs/r1/artifacts/legacy-live.zip",
+	} {
+		_, statErr := raw.Stat(ctx, key)
+		assert.NoError(t, statErr, key)
+	}
 }
 
-func TestStartServerBlobGC_DisabledAndInvalid(t *testing.T) {
+func TestStartServerBlobGC_DisabledAndStartupRejections(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	store, err := blob.NewLocalStore(t.TempDir())
 	require.NoError(t, err)
-	putServerGCBlob(t, store, "runs/r1/artifacts/orphan.zip", "orphan")
+	putServerGCBlob(t, store, "g2-a1/runs/r1/artifacts/orphan.zip", "orphan")
 
-	stop, err := startServerBlobGC(ctx, store, artifact.NewMemoryPinStore(), serverConfig{blobGCInterval: 0}, nil)
+	stop, err := startServerBlobGC(ctx, store, artifact.NewMemoryPinStore(), serverConfig{
+		blobGCInterval: 0,
+		blobGCPrefix:   "runs/../",
+	}, nil)
 	require.NoError(t, err)
-	time.Sleep(20 * time.Millisecond)
-	_, statErr := store.Stat(ctx, "runs/r1/artifacts/orphan.zip")
+	_, statErr := store.Stat(ctx, "g2-a1/runs/r1/artifacts/orphan.zip")
 	assert.NoError(t, statErr)
 	stop()
 
-	_, err = startServerBlobGC(ctx, nil, artifact.NewMemoryPinStore(), serverConfig{blobGCInterval: time.Second}, nil)
+	_, err = startServerBlobGC(ctx, nil, artifact.NewMemoryPinStore(), serverConfig{blobGCInterval: time.Second, blobGCPrefix: "runs/"}, nil)
 	require.Error(t, err)
+
+	_, err = startServerBlobGC(ctx, store, artifact.NewMemoryPinStore(), serverConfig{
+		blobGCInterval: time.Second,
+		blobGCPrefix:   "runs/../",
+	}, nil)
+	require.Error(t, err)
+
+	_, err = startServerBlobGC(ctx, nonListingServerBlobStore{Store: store}, artifact.NewMemoryPinStore(), serverConfig{
+		blobGCInterval: time.Second,
+		blobGCPrefix:   "runs/",
+	}, nil)
+	require.ErrorContains(t, err, "does not support key listing")
+
+	_, err = startServerBlobGC(ctx, store, artifact.NewMemoryPinStore(), serverConfig{
+		blobGCInterval: time.Second,
+		blobGCPrefix:   "runs/",
+	}, nil)
+	require.ErrorContains(t, err, "unsupported")
+}
+
+func TestServerBlobGCClassifier_HandlesAttemptAndBaseArtifacts(t *testing.T) {
+	t.Parallel()
+	pins := artifact.NewMemoryPinStore()
+	protector := artifactBlobGCProtector(pins)
+	require.NotNil(t, protector)
+	assert.True(t, protector.IsProtected("g2-a1/runs/r1/artifacts/orphan.zip"))
+	assert.True(t, protector.IsProtected("runs/r1/artifacts/base.zip"))
+	assert.True(t, protector.IsProtected("g2-a1/runs/r1/checkpoints/live.zip"))
+	assert.True(t, protector.IsProtected("runs/r1/plan/plan.sofaplan"))
+	assert.True(t, isArtifactBlobKey("g2-a1/runs/r1/artifacts/attempt.zip"))
+	assert.True(t, isArtifactBlobKey("runs/r1/artifacts/base.zip"))
 }
