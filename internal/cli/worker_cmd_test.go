@@ -17,6 +17,7 @@ import (
 	runtimepb "github.com/dapr/dapr/pkg/proto/runtime/v1"
 	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/lonegunmanb/sofa/nib/sysinfo"
+	nibworker "github.com/lonegunmanb/sofa/nib/worker"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -471,11 +472,11 @@ var errDaemonCaptureStop = errors.New("daemon capture stop")
 
 // captureDaemonOptions replaces daemon construction so startup wiring can be asserted
 // without a live Dapr sidecar or worker runtime.
-func captureDaemonOptions(t *testing.T) *legacyWorkerDaemonOptions {
+func captureDaemonOptions(t *testing.T) *workerRuntimeOptions {
 	t.Helper()
-	var captured legacyWorkerDaemonOptions
+	var captured workerRuntimeOptions
 	original := workerDaemonNew
-	workerDaemonNew = func(opts legacyWorkerDaemonOptions) (*legacyWorkerDaemon, error) {
+	workerDaemonNew = func(opts workerRuntimeOptions) (*nibworker.TaskWorker, error) {
 		captured = opts
 		return nil, errDaemonCaptureStop
 	}
@@ -1380,7 +1381,7 @@ func TestWorkerAllowHostSandboxFlagWiresDaemonAndCapability(t *testing.T) {
 	)
 	require.ErrorIs(t, err, errDaemonCaptureStop)
 
-	assert.True(t, captured.AllowHostSandbox, "the flag must reach legacyWorkerDaemonOptions so every host gate opens")
+	assert.True(t, captured.AllowHostSandbox, "the flag must reach workerRuntimeOptions so every host gate opens")
 	assert.True(t, gotOpts.AllowHostSandbox, "the flag must reach the host probe options")
 	assert.Contains(t, runtimeSet(captured.Attributes["runtime"]), "host",
 		"a host-capable worker must advertise the host runtime capability, got %q", captured.Attributes["runtime"])
@@ -2012,7 +2013,7 @@ func TestWorkerRejectsInvalidStartupTaintsBeforeDapr(t *testing.T) {
 
 // TestDevServerRegistrationCarriesStartupTaints lives here rather than in server_cmd_test.go
 // because proving the resolved set reaches the embedded WorkerDaemon needs the in-package
-// legacyWorkerDaemonOptions capture hook.
+// workerRuntimeOptions capture hook.
 func TestDevServerRegistrationCarriesStartupTaints(t *testing.T) {
 	captured := captureDaemonOptions(t)
 	reader := &cliFakeReader{

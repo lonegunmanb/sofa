@@ -47,11 +47,9 @@ import (
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 	nibserver "github.com/lonegunmanb/sofa/nib/server"
-	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
 	nibworker "github.com/lonegunmanb/sofa/nib/worker"
 	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/lonegunmanb/sofa/nib/worker/secrets"
-	githosthelper "github.com/lonegunmanb/sofa/pkg/hosthelper/git"
 	"github.com/spf13/cobra"
 )
 
@@ -586,15 +584,6 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 		probeDispatcher: probeDispatcher.dispatch,
 		artifactPinner:  env.artifactPinner,
 	}
-	if strings.TrimSpace(cfg.NibEndpoint) == "" {
-		// The embedded work plane now runs the co-located nib worker instead of the legacy
-		// WorkerDaemon. Construct (but never start or register) the legacy daemon until Stage H
-		// retires the legacy stack in 215a-215c; this keeps the existing --dev option plumbing
-		// validated without mounting duplicate worker handlers on the internal callback mux.
-		if _, err := newDevWorkerDaemon(cmd, cfg, env, cpClientProvider, adapter, wiring); err != nil {
-			return err
-		}
-	}
 	plane, err := newDevNibWorkPlane(ctx, cfg, env, cpClientProvider)
 	if err != nil {
 		return err
@@ -783,38 +772,36 @@ func newEmbeddedNibWorker(
 	if err != nil {
 		return nil, fmt.Errorf("build co-located nib executors: %w", err)
 	}
-	worker, err := nibworker.NewTaskWorker(nibworker.Options{
-		AppID:     "sofa-dev",
-		Executors: executors,
-		Capacity: nibworker.Capacity{
-			MaxConcurrency:         env.maxConc,
-			Arch:                   env.platform.Key(),
-			TotalMilliCPU:          cfg.TotalMilliCPU,
-			AllocatableMilliCPU:    cfg.AllocatableMilliCPU,
-			TotalMemoryBytes:       cfg.TotalMemoryBytes,
-			AllocatableMemoryBytes: cfg.AllocatableMemoryBytes,
-			Attributes:             cfg.Attributes,
-			Devices:                cfg.Devices,
-			AllowHostSandbox:       cfg.AllowHostSandbox,
-		},
-		Taints: slices.Clone(cfg.InitialTaints),
+	worker, err := workerDaemonNew(workerRuntimeOptions{
+		AppID:                  "sofa-dev",
+		DevMode:                true,
+		AllowHostSandbox:       cfg.AllowHostSandbox,
+		MaxConcurrency:         env.maxConc,
+		Arch:                   env.platform.Key(),
+		InitialTaints:          slices.Clone(cfg.InitialTaints),
+		TotalMilliCPU:          cfg.TotalMilliCPU,
+		AllocatableMilliCPU:    cfg.AllocatableMilliCPU,
+		TotalMemoryBytes:       cfg.TotalMemoryBytes,
+		AllocatableMemoryBytes: cfg.AllocatableMemoryBytes,
+		Attributes:             cfg.Attributes,
+		Devices:                cfg.Devices,
+		DeviceProbe:            cfg.DeviceProbe,
+		BlobStore:              env.blobStore,
+		SandboxEngine:          env.eng,
+		TempDir:                env.tempDir,
+		PluginDir:              strings.TrimSpace(cfg.PluginDir),
+		Executors:              executors,
 		Registry: &observedWorkerRegistry{
 			inner:  nibworker.DaprRegistryClient{ClientProvider: cpClientProvider},
 			signal: registration,
 		},
-		Tasks:     nibworker.DaprTaskClient{ClientProvider: cpClientProvider},
-		BlobStore: env.blobStore,
+		Tasks: nibworker.DaprTaskClient{ClientProvider: cpClientProvider},
 		SecretResolver: configBackedSecretResolver{
 			clientProvider: cpClientProvider,
 			lookupEnv:      os.LookupEnv,
 			authorizer:     embeddedSecretAuthorizer(),
 		},
-		HostHelpers: map[string]nibworker.HostHelperRegistration{
-			githosthelper.HelperName: {
-				Scopes: []string{model.SecretScopeGitCredHelper},
-				Helper: githosthelper.New(),
-			},
-		},
+		HostHelpers: defaultWorkerHostHelpers(),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create co-located nib worker: %w", err)
@@ -1188,85 +1175,6 @@ func mountNibWorkerHandlers(srv *server.Server, w *nibworker.TaskWorker) error {
 		mux.Handle(route, handler)
 	}
 	return nil
-}
-
-func newDevWorkerDaemon(
-	cmd *cobra.Command,
-	cfg devServerConfig,
-	env *devEnvironment,
-	cpClientProvider func() daprclient.Client,
-	adapter *daprControlPlaneAdapter,
-	wiring controlPlaneWiring,
-) (*legacyWorkerDaemon, error) {
-	wd, err := workerDaemonNew(legacyWorkerDaemonOptions{
-		AppID:                  "sofa-dev",
-		FixedAppID:             "sofa-dev",
-		DevMode:                true,
-		AllowHostSandbox:       cfg.AllowHostSandbox,
-		MaxConcurrency:         env.maxConc,
-		Arch:                   env.platform.Key(),
-		InitialTaints:          slices.Clone(cfg.InitialTaints),
-		TotalMilliCPU:          cfg.TotalMilliCPU,
-		AllocatableMilliCPU:    cfg.AllocatableMilliCPU,
-		TotalMemoryBytes:       cfg.TotalMemoryBytes,
-		AllocatableMemoryBytes: cfg.AllocatableMemoryBytes,
-		Attributes:             cfg.Attributes,
-		Devices:                cfg.Devices,
-		DeviceProbe:            cfg.DeviceProbe,
-		Warnf:                  daemonWarnf(cmd, "sofa server"),
-		Registry:               adapter,
-		PubSub:                 adapter,
-		BlobStore:              env.blobStore,
-		SandboxEngine:          env.eng,
-		NodeReporter:           adapter,
-		MergeReporter:          adapter,
-		TempDir:                env.tempDir,
-		PluginDir:              strings.TrimSpace(cfg.PluginDir),
-		ActionExecutor:         runner.NewSofaActionExecutor(),
-		TrapPoller:             runner.NewSofaTrapPoller(),
-		MergeExecutor:          runner.NewSofaMergeExecutor(),
-		SidecarOpener:          runner.NewSofaSidecarOpener(),
-		NodeExecutor:           newDevNodeExecutor(env, cpClientProvider),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("create co-located WorkerDaemon: %w", err)
-	}
-	return wd, nil
-}
-
-func newDevNodeExecutor(env *devEnvironment, cpClientProvider func() daprclient.Client) *runner.SofaNodeExecutor {
-	return &runner.SofaNodeExecutor{
-		BlobStore: env.blobStore,
-		DepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
-			remoteCP, cpErr := run.NewRemoteNodeControlPlaneForNode(cpClientProvider(), req.RunID, req.NodeAddr, req.Epoch)
-			if cpErr != nil {
-				return runner.WorkerRunnerDeps{}, cpErr
-			}
-			remoteCP.WithDomain(sofahooks.New())
-			gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv})
-			nodeEng := sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{
-				Host: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}),
-				Container: sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
-					RuntimeBin:  env.runtimeBin,
-					GitAdapter:  gitAdapter,
-					TLSTempRoot: env.tempDir,
-				}),
-			})
-			installer := harnessinstaller.NewInstaller()
-			toolCacheDir := filepath.Join(env.absStateDir, "tool-cache")
-			return runner.WorkerRunnerDeps{
-				ControlPlane:    remoteCP,
-				GitAdapter:      gitAdapter,
-				BlobStore:       env.blobStore,
-				ArtifactSvc:     artifact.NewService(env.blobStore, artifact.ServiceOptions{}),
-				SandboxEngine:   nodeEng,
-				SessionLauncher: devSessionLauncher(installer, toolCacheDir, 60*time.Second),
-				ToolExecFactory: func(containerID string) toolruntime.ContainerExecFunc {
-					return toolruntime.NewPodmanContainerExec(nodeEng, containerID)
-				},
-			}, nil
-		},
-	}
 }
 
 func newDevServer(
@@ -1774,15 +1682,6 @@ type controlPlaneActorOptions struct {
 func registerControlPlaneActors(svc common.Service, opts controlPlaneActorOptions) {
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 		return actorcfg.NewConfigActor(opts.clientProvider)
-	})
-	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-		return newLegacyNodeActor(legacyNodeActorOptions{
-			ClientProvider: opts.clientProvider,
-			BlobStore:      opts.blobStore,
-			RelayPublisher: opts.wiring.relayPublisher,
-			Hooks:          sofahooks.New(),
-			Domain:         sofahooks.New(),
-		})
 	})
 	mergeOpts := genmerge.Options{
 		ClientProvider: opts.clientProvider,
