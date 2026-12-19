@@ -16,9 +16,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
@@ -1101,3 +1103,209 @@ func requireNoNibWorkerUsage(t *testing.T, detail *NodeDetailResponse) {
 var _ NibClient = (*nibTaskTestClient)(nil)
 var _ NibTaskEventReader = (*nibTaskTestClient)(nil)
 var _ NibTaskEventWatcher = (*nibTaskTestClient)(nil)
+
+func newNibTaskExternalTestServer(t *testing.T, client *nibTaskTestClient) *Server {
+	t.Helper()
+	srv, err := New(Config{
+		PublicAddr:   "127.0.0.1:0",
+		InternalAddr: "127.0.0.1:0",
+		APIToken:     "test-token",
+		DevMode:      false,
+		NibClient:    client,
+		Clock:        func() time.Time { return time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC) },
+	})
+	require.NoError(t, err)
+	return srv
+}
+
+func subscribeNibRunNodeStatus(t *testing.T, srv *Server, runID string) <-chan []byte {
+	t.Helper()
+	sub, ch, ok := srv.hub.subscribe(runID, map[string]struct{}{run.DefaultRunEventsTopic: {}}, func() {})
+	require.True(t, ok)
+	t.Cleanup(func() { srv.hub.unsubscribe(sub) })
+	return ch
+}
+
+func readNodeStatusFrame(t *testing.T, ch <-chan []byte) (WSEvent, map[string]any) {
+	t.Helper()
+	frame := readWSFrame(t, ch)
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal(frame.Payload, &payload))
+	return frame, payload
+}
+
+func assertNoRunFrame(t *testing.T, ch <-chan []byte, label string) {
+	t.Helper()
+	select {
+	case raw := <-ch:
+		t.Fatalf("%s: unexpected frame %s", label, string(raw))
+	case <-time.After(80 * time.Millisecond):
+	}
+}
+
+func TestPublishNibWorkerOutcomeStatus(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name        string
+		payload     string
+		wantStatus  run.NodeStatus
+		expectFrame bool
+	}{
+		{name: "outcome_succeeded", payload: `{"outcome_status":"succeeded"}`, wantStatus: run.StatusSucceeded, expectFrame: true},
+		{name: "outcome_failed", payload: `{"outcome_status":"failed"}`, wantStatus: run.StatusFailed, expectFrame: true},
+		{name: "outcome_paused", payload: `{"outcome_status":"paused"}`, wantStatus: run.StatusPaused, expectFrame: true},
+		{name: "outcome_fallback_triggered", payload: `{"outcome_status":"fallback_triggered"}`, wantStatus: run.StatusFallbackTriggered, expectFrame: true},
+		{name: "status_succeeded_fallback", payload: `{"status":"SUCCEEDED"}`, wantStatus: run.StatusSucceeded, expectFrame: true},
+		{name: "status_failed_fallback", payload: `{"status":"FAILED"}`, wantStatus: run.StatusFailed, expectFrame: true},
+		{name: "status_paused_fallback", payload: `{"status":"PAUSED"}`, wantStatus: run.StatusPaused, expectFrame: true},
+		{name: "outcome_wins_over_status", payload: `{"outcome_status":"fallback_triggered","status":"FAILED"}`, wantStatus: run.StatusFallbackTriggered, expectFrame: true},
+		{name: "case_insensitive_trimmed", payload: `{"outcome_status":"  SUCCEEDED  "}`, wantStatus: run.StatusSucceeded, expectFrame: true},
+		{name: "unknown_status_ignored", payload: `{"outcome_status":"mystery","status":"CANCELED"}`, expectFrame: false},
+		{name: "empty_payload_ignored", payload: ``, expectFrame: false},
+		{name: "malformed_payload_ignored", payload: `{`, expectFrame: false},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			client := newNibTaskTestClient()
+			srv := newNibTaskTestServer(t, client, nil, nil)
+			ch := subscribeNibRunNodeStatus(t, srv, "run-111")
+			event := nibTaskEventFixture("outcome-"+tc.name, "task-111", 2, 1, "lease-111", "run-111", "worker.a", 3,
+				"sofa.worker.outcome", tc.payload, base)
+			require.NoError(t, srv.handleNibTaskEvent(context.Background(), event))
+			if !tc.expectFrame {
+				assertNoRunFrame(t, ch, tc.name)
+				return
+			}
+			frame, payload := readNodeStatusFrame(t, ch)
+			assert.Equal(t, run.DefaultRunEventsTopic, frame.Topic)
+			assert.Equal(t, "node_status", frame.Type)
+			assert.Equal(t, "run-111", frame.RunID)
+			assert.Equal(t, "worker.a", frame.NodeAddr)
+			assert.Equal(t, string(tc.wantStatus), payload["status"])
+			assert.Equal(t, "run-111", payload["run_id"])
+			assert.Equal(t, "worker.a", payload["node_addr"])
+			assertNoRunFrame(t, ch, tc.name+"_after")
+		})
+	}
+}
+
+func TestNibWorkerOutcomeWaitingHumanDoesNotDuplicateStatusFrame(t *testing.T) {
+	t.Parallel()
+	client := newNibTaskTestClient()
+	srv := newNibTaskTestServer(t, client, nil, nil)
+	ch := subscribeNibRunNodeStatus(t, srv, "run-wait")
+	event := nibTaskEventFixture("outcome-wait", "task-wait", 1, 1, "lease-wait", "run-wait", "worker.a", 1,
+		"sofa.worker.outcome", `{"outcome_status":"waiting_human","status":"WAITING_HUMAN","pause_reason":"need approval"}`,
+		time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC))
+	require.NoError(t, srv.handleNibTaskEvent(context.Background(), event))
+	frame, payload := readNodeStatusFrame(t, ch)
+	assert.Equal(t, "node_status", frame.Type)
+	assert.Equal(t, string(run.StatusWaitingHuman), payload["status"])
+	assertNoRunFrame(t, ch, "waiting_human_duplicate")
+}
+
+func TestNibWorkerEventsBridgeExternalServer(t *testing.T) {
+	t.Parallel()
+	stream := newNibTaskTestStream()
+	client := newNibTaskTestClient()
+	client.watch = func(context.Context) (nibclient.TaskEventStream, error) { return stream, nil }
+	srv := newNibTaskExternalTestServer(t, client)
+	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	journal := mcpjournal.NewMemoryJournal()
+	journal.SetClock(func() time.Time { return now })
+	ingestor := mcpserver.NewEventIngestor(mcpserver.EventIngestorOptions{Journal: journal, Now: func() time.Time { return now }})
+	srv.mcpEvents = ingestor
+	sub, ch, ok := srv.hub.subscribe("run-111", map[string]struct{}{registry.DefaultWorkerEventsTopic: {}}, func() {})
+	require.True(t, ok)
+	defer srv.hub.unsubscribe(sub)
+
+	srv.mu.Lock()
+	srv.startNibTaskEventBridgeLocked()
+	srv.mu.Unlock()
+	defer srv.stopNibTaskEventBridge()
+
+	raw := json.RawMessage(`{"event_id":"evt-111","seq":7,"kind":"task_started","process_id":"w1","app_id":"sofa-worker",` +
+		`"hostname":"w1-host","timestamp":"2026-12-18T10:00:00Z","active_slots":1,"max_concurrency":16,` +
+		`"taints":[],"tainted":false,"task_kind":"worker","run_id":"run-111","node_addr":"node-a"}`)
+	stream.push(nibclient.WSEvent{Topic: registry.DefaultWorkerEventsTopic, Type: registry.WorkerEventTaskStarted, Payload: raw})
+
+	frame := readWSFrame(t, ch)
+	assert.Equal(t, registry.DefaultWorkerEventsTopic, frame.Topic)
+	assert.Equal(t, registry.WorkerEventTaskStarted, frame.Type)
+	assert.Equal(t, "run-111", frame.RunID)
+	assert.Equal(t, "node-a", frame.NodeAddr)
+	require.Eventually(t, func() bool { return ingestor.MirrorSize() >= 1 }, 2*time.Second, 10*time.Millisecond,
+		"bridged worker event must flow into observeForEvents")
+}
+
+func TestNibWorkerEventsBridgeSkippedInEmbeddedDevMode(t *testing.T) {
+	t.Parallel()
+	stream := newNibTaskTestStream()
+	client := newNibTaskTestClient()
+	client.watch = func(context.Context) (nibclient.TaskEventStream, error) { return stream, nil }
+	srv := newNibTaskTestServer(t, client, nil, nil)
+	ctx := context.Background()
+	sub, ch, ok := srv.hub.subscribe("run-111", map[string]struct{}{registry.DefaultWorkerEventsTopic: {}}, func() {})
+	require.True(t, ok)
+	defer srv.hub.unsubscribe(sub)
+
+	srv.mu.Lock()
+	srv.startNibTaskEventBridgeLocked()
+	srv.mu.Unlock()
+	defer srv.stopNibTaskEventBridge()
+
+	raw := []byte(`{"event_id":"evt-111","seq":7,"kind":"task_started","process_id":"w1","app_id":"sofa-worker",` +
+		`"hostname":"w1-host","timestamp":"2026-12-18T10:00:00Z","active_slots":1,"max_concurrency":16,` +
+		`"taints":[],"tainted":false,"task_kind":"worker","run_id":"run-111","node_addr":"node-a"}`)
+	require.NoError(t, srv.HandlePubSubEvent(ctx, registry.DefaultWorkerEventsTopic, raw))
+	frame := readWSFrame(t, ch)
+	assert.Equal(t, registry.WorkerEventTaskStarted, frame.Type)
+	stream.push(nibclient.WSEvent{Topic: registry.DefaultWorkerEventsTopic, Type: registry.WorkerEventTaskStarted, Payload: raw})
+	assertNoRunFrame(t, ch, "embedded_duplicate")
+}
+
+func TestIssue111_Adversarial(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name             string
+		eventID          string
+		eventType        string
+		payload          string
+		runID            string
+		wantStatus       run.NodeStatus
+		wantFrame        bool
+		duplicateTrigger bool
+	}{
+		{name: "positive_succeeded", eventID: "adv-1", eventType: "sofa.worker.outcome", payload: `{"outcome_status":"succeeded"}`, runID: "run-111", wantStatus: run.StatusSucceeded, wantFrame: true},
+		{name: "negative_unknown_outcome", eventID: "adv-2", eventType: "sofa.worker.outcome", payload: `{"outcome_status":"bogus"}`, runID: "run-111", wantFrame: false},
+		{name: "negative_wrong_topic_isolation", eventID: "adv-3", eventType: "harness.assistant_message", payload: `{"outcome_status":"succeeded"}`, runID: "run-111", wantFrame: false},
+		{name: "idempotent_duplicate_event_id", eventID: "adv-dup", eventType: "sofa.worker.outcome", payload: `{"outcome_status":"paused"}`, runID: "run-111", wantStatus: run.StatusPaused, wantFrame: true, duplicateTrigger: true},
+		{name: "fallback_status_field_compat", eventID: "adv-4", eventType: "sofa.worker.outcome", payload: `{"status":"FAILED"}`, runID: "run-111", wantStatus: run.StatusFailed, wantFrame: true},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			client := newNibTaskTestClient()
+			srv := newNibTaskTestServer(t, client, nil, nil)
+			ch := subscribeNibRunNodeStatus(t, srv, tc.runID)
+			event := nibTaskEventFixture(tc.eventID, "task-adv", 1, 1, "lease-adv", tc.runID, "worker.a", 1,
+				tc.eventType, tc.payload, base)
+			require.NoError(t, srv.handleNibTaskEvent(context.Background(), event))
+			if tc.duplicateTrigger {
+				require.NoError(t, srv.handleNibTaskEvent(context.Background(), event))
+			}
+			if !tc.wantFrame {
+				assertNoRunFrame(t, ch, tc.name)
+				return
+			}
+			_, payload := readNodeStatusFrame(t, ch)
+			assert.Equal(t, string(tc.wantStatus), payload["status"])
+			assertNoRunFrame(t, ch, tc.name+"_after")
+		})
+	}
+}

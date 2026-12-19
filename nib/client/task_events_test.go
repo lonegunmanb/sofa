@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -53,4 +55,70 @@ func TestListTaskEventsPropagatesAPIError(t *testing.T) {
 	var apiErr *APIError
 	require.ErrorAs(t, err, &apiErr)
 	assert.Equal(t, http.StatusNotFound, apiErr.StatusCode)
+}
+
+func TestWatchTaskEventsIncludesWorkerEventsTopic(t *testing.T) {
+	topicsCh := make(chan string, 1)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case topicsCh <- r.URL.Query().Get("topics"):
+		default:
+		}
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		_ = conn.Write(r.Context(), websocket.MessageText, []byte(`{"topic":"nib.task.logs","type":"task_started"}`))
+	}))
+	defer ts.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stream, err := New(ts.URL, "token").WatchTaskEvents(ctx)
+	require.NoError(t, err)
+	t.Cleanup(stream.CloseNow)
+	topics := <-topicsCh
+	assert.Contains(t, topics, TopicTaskLogs)
+	assert.Contains(t, topics, TopicWorkerEvents)
+}
+
+func TestWorkerEventsTopicAndWatchStream(t *testing.T) {
+	assert.Equal(t, "sofa.worker.events", TopicWorkerEvents)
+	assert.Equal(t, registry.DefaultWorkerEventsTopic, TopicWorkerEvents)
+
+	topicsCh := make(chan string, 1)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case topicsCh <- r.URL.Query().Get("topics"):
+		default:
+		}
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		raw, _ := json.Marshal(WSEvent{
+			Topic:    TopicWorkerEvents,
+			Type:     registry.WorkerEventTaskStarted,
+			RunID:    "run-1",
+			NodeAddr: "node-a",
+			Payload:  json.RawMessage(`{"kind":"task_started","process_id":"w1"}`),
+		})
+		_ = conn.Write(r.Context(), websocket.MessageText, raw)
+	}))
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stream, err := New(ts.URL, "worker-token").WatchWorkerEvents(ctx)
+	require.NoError(t, err)
+	t.Cleanup(stream.CloseNow)
+	assert.Equal(t, TopicWorkerEvents, <-topicsCh)
+
+	event, err := stream.Next(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, TopicWorkerEvents, event.Topic)
+	assert.Equal(t, registry.WorkerEventTaskStarted, event.Type)
+	assert.Equal(t, "run-1", event.RunID)
+	assert.Equal(t, "node-a", event.NodeAddr)
 }
