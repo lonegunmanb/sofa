@@ -305,6 +305,68 @@ func TestIssue109NodeDetailProjectsNibCheckpointDiary(t *testing.T) {
 	assert.True(t, foundCheckpointEntry, "checkpoint diary must be projected into the timeline conversation")
 }
 
+func TestIssue109NodeDetailProjectsRetainedHistoryWithoutList(t *testing.T) {
+	const currentKey = "task-1/g5-a1/checkpoints/3.json"
+	current := issueCheckpointRecord()
+	currentRaw, err := json.Marshal(current)
+	require.NoError(t, err)
+
+	prior := issueCheckpointRecord()
+	prior.Seq = 2
+	prior.TimelineSeq = 6
+	prior.Epoch = 4
+	prior.Diary.Completed = []string{"prior generation work"}
+	priorRaw, err := json.Marshal(prior)
+	require.NoError(t, err)
+
+	cases := []struct {
+		name     string
+		priorKey string
+	}{
+		{name: "unscoped runner mirror", priorKey: "runs/run-1/checkpoints/worker.a/seq-000002.json"},
+		{name: "sanitized runner mirror", priorKey: "runs/run-1/checkpoints/worker-a/seq-000002.json"},
+		{name: "scoped prior generation runner mirror", priorKey: "g4-a1/runs/run-1/checkpoints/worker.a/seq-000002.json"},
+		{name: "same generation task fallback", priorKey: "task-1/g5-a1/checkpoints/2.json"},
+		{name: "prior generation task fallback", priorKey: "task-1/g4-a1/checkpoints/2.json"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newIssueBlobStore()
+			store.objects[currentKey] = currentRaw
+			store.objects[tc.priorKey] = priorRaw
+			var storeIfc blob.Store = store
+			_, hasList := storeIfc.(blobKeyLister)
+			require.False(t, hasList, "regression must exercise a Store without List support")
+			nib := &issueNibClient{task: &task.GetTaskResp{
+				Found: true, Status: model.TaskStatusRunning, Generation: 5, Attempt: 1,
+				ProcessID: "proc-9", AppID: "app-9", CheckpointSeq: 3, CheckpointBlobKey: currentKey,
+			}}
+			backend := &issueBackend{
+				runState:     issueWorkerRunState("task-1", 5, 5),
+				nodeStateErr: errors.Join(run.ErrNodeNotFound, errors.New("legacy actor missing")),
+			}
+			ts := issueTestServer(t, backend, nib, store)
+
+			resp := issueHTTP(t, ts, http.MethodGet, "/api/v1/runs/run-1/nodes/worker.a", "")
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			var detail NodeDetailResponse
+			issueDecodeJSON(t, resp, &detail)
+			require.Len(t, detail.Checkpoints, 2)
+			assert.Equal(t, uint64(2), detail.Checkpoints[0].Seq)
+			assert.Equal(t, []string{"prior generation work"}, detail.Checkpoints[0].Diary.Completed)
+			assert.Equal(t, uint64(3), detail.Checkpoints[1].Seq)
+			assert.Equal(t, []string{"finished implementation"}, detail.Checkpoints[1].Diary.Completed)
+			var checkpointEntries int
+			for _, entry := range detail.Conversation {
+				if entry.Kind == checkpointConversationKind {
+					checkpointEntries++
+				}
+			}
+			assert.Equal(t, 2, checkpointEntries)
+		})
+	}
+}
+
 func TestIssue110NodeDetailProjectsNibMetadataAndBoardChat(t *testing.T) {
 	nib := &issueNibClient{task: &task.GetTaskResp{
 		Found: true, Status: model.TaskStatusPaused, Generation: 5,

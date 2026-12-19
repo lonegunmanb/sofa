@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 
@@ -389,6 +390,51 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 	}
 	return nil
 }
+
+// List returns every stored key under prefix on a strict '/' boundary within KeyPrefix,
+// sorted ascending. It implements blob.KeyLister.
+func (s *Store) List(ctx context.Context, prefix string) ([]string, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if err := blob.ValidatePrefix(prefix); err != nil {
+		return nil, err
+	}
+
+	paginator := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{
+		Bucket:  aws.String(s.bucket),
+		Prefix:  aws.String(s.s3Prefix(prefix)),
+		MaxKeys: aws.Int32(maxDeleteBatchSize),
+	})
+	keys := make([]string, 0)
+	for paginator.HasMorePages() {
+		page, err := paginator.NextPage(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("list s3 prefix %q: %w", prefix, err)
+		}
+		for _, item := range page.Contents {
+			if item.Key == nil || *item.Key == "" {
+				continue
+			}
+			key := s.logicalKey(aws.ToString(item.Key))
+			if blob.ValidateKey(key) != nil {
+				continue
+			}
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	return keys, nil
+}
+
+func (s *Store) logicalKey(s3Key string) string {
+	if s.keyPrefix == "" {
+		return s3Key
+	}
+	return strings.TrimPrefix(s3Key, s.keyPrefix+"/")
+}
+
+var _ blob.KeyLister = (*Store)(nil)
 
 // DeletePrefix deletes all objects matching prefix on a strict '/' boundary within KeyPrefix.
 func (s *Store) DeletePrefix(ctx context.Context, prefix string) error {
