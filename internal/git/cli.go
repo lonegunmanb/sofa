@@ -358,9 +358,21 @@ func (a *CLIAdapter) runGit(ctx context.Context, workDir string, env []string, s
 	return stdoutStr, stderrStr, exitCode, fmt.Errorf("git %s: %s", args[0], errMsg)
 }
 
-func isolatedRepoInitCommands() [][]string {
+// objectFormatForSHA returns "sha256" for 64-char SHA-256 commit hashes and "" (Git default SHA-1) otherwise.
+func objectFormatForSHA(sha string) string {
+	if len(strings.TrimSpace(sha)) == 64 {
+		return "sha256"
+	}
+	return ""
+}
+
+func isolatedRepoInitCommands(objectFormat string) [][]string {
+	initCmd := []string{"init"}
+	if objectFormat == "sha256" {
+		initCmd = append(initCmd, "--object-format=sha256")
+	}
 	return [][]string{
-		{"init"},
+		initCmd,
 		{"config", "user.name", "sofa-worker"},
 		{"config", "user.email", "sofa-worker@sofa.local"},
 		{"config", "commit.gpgsign", "false"},
@@ -370,9 +382,13 @@ func isolatedRepoInitCommands() [][]string {
 
 // isolatedBareRepoInitCommands is the minimal no-worktree repository used by the batch anchor
 // path: anchors only need object transfer and ref updates, never a checkout.
-func isolatedBareRepoInitCommands() [][]string {
+func isolatedBareRepoInitCommands(objectFormat string) [][]string {
+	initCmd := []string{"init", "--bare"}
+	if objectFormat == "sha256" {
+		initCmd = append(initCmd, "--object-format=sha256")
+	}
 	return [][]string{
-		{"init", "--bare"},
+		initCmd,
 		{"config", "user.name", "sofa-worker"},
 		{"config", "user.email", "sofa-worker@sofa.local"},
 		{"config", "commit.gpgsign", "false"},
@@ -380,11 +396,11 @@ func isolatedBareRepoInitCommands() [][]string {
 	}
 }
 
-func (a *CLIAdapter) initIsolatedBareRepo(ctx context.Context, dir string, env []string, secrets []string) error {
+func (a *CLIAdapter) initIsolatedBareRepo(ctx context.Context, dir, objectFormat string, env []string, secrets []string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create bare git directory %q: %w", dir, err)
 	}
-	for _, args := range isolatedBareRepoInitCommands() {
+	for _, args := range isolatedBareRepoInitCommands(objectFormat) {
 		if _, _, _, err := a.runGit(ctx, dir, env, secrets, args...); err != nil {
 			return err
 		}
@@ -392,11 +408,11 @@ func (a *CLIAdapter) initIsolatedBareRepo(ctx context.Context, dir string, env [
 	return nil
 }
 
-func (a *CLIAdapter) initIsolatedRepo(ctx context.Context, dir string, env []string, secrets []string) error {
+func (a *CLIAdapter) initIsolatedRepo(ctx context.Context, dir, objectFormat string, env []string, secrets []string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create git directory %q: %w", dir, err)
 	}
-	for _, args := range isolatedRepoInitCommands() {
+	for _, args := range isolatedRepoInitCommands(objectFormat) {
 		if _, _, _, err := a.runGit(ctx, dir, env, secrets, args...); err != nil {
 			return err
 		}
@@ -477,7 +493,7 @@ func (a *CLIAdapter) PrepareWorkspace(ctx context.Context, repoURL, fetchBranch,
 	}
 	defer cleanup()
 
-	if err := a.initIsolatedRepo(ctx, destDir, env, secrets); err != nil {
+	if err := a.initIsolatedRepo(ctx, destDir, objectFormatForSHA(pinSHA), env, secrets); err != nil {
 		return err
 	}
 
@@ -1223,7 +1239,7 @@ func (a *CLIAdapter) AnchorBranchesAtCommits(ctx context.Context, repoURL string
 		return fmt.Errorf("create anchor repository: %w", err)
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
-	if err := a.initIsolatedBareRepo(ctx, dir, env, secrets); err != nil {
+	if err := a.initIsolatedBareRepo(ctx, dir, objectFormatForSHA(uniqueSHAs[0]), env, secrets); err != nil {
 		return err
 	}
 
@@ -1416,7 +1432,7 @@ func (a *CLIAdapter) BranchContainsSHA(ctx context.Context, repoURL, remoteBranc
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
-	if err := a.initIsolatedRepo(ctx, tmpDir, env, secrets); err != nil {
+	if err := a.initIsolatedRepo(ctx, tmpDir, objectFormatForSHA(targetSHA), env, secrets); err != nil {
 		return "", false, err
 	}
 
@@ -1603,7 +1619,13 @@ func (a *CLIAdapter) integrateCandidate(ctx context.Context, repoURL, targetBran
 	}
 	defer cleanup()
 
-	if err := a.initIsolatedRepo(ctx, workDir, env, secrets); err != nil {
+	objectFormat := objectFormatForSHA(candidateCommitSHA)
+	if objectFormat == "" && strings.TrimSpace(candidateCommitSHA) == "" {
+		if probedSHA, probeErr := a.lsRemoteBranchSHA(ctx, cleanURL, cleanTarget, env, secrets); probeErr == nil && probedSHA != "" {
+			objectFormat = objectFormatForSHA(probedSHA)
+		}
+	}
+	if err := a.initIsolatedRepo(ctx, workDir, objectFormat, env, secrets); err != nil {
 		return RebaseOutcome{}, err
 	}
 

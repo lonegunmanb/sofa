@@ -408,8 +408,13 @@ func TestNormalizeBranchNameAndPrefixBypassPrevention(t *testing.T) {
 
 func TestIsolatedRepoInitCommandsDisableAutoCRLF(t *testing.T) {
 	t.Parallel()
-	cmds := isolatedRepoInitCommands()
+	cmds := isolatedRepoInitCommands("")
+	require.Contains(t, cmds, []string{"init"})
 	require.Contains(t, cmds, []string{"config", "core.autocrlf", "false"})
+
+	sha256Cmds := isolatedRepoInitCommands("sha256")
+	require.Contains(t, sha256Cmds, []string{"init", "--object-format=sha256"})
+	require.Contains(t, sha256Cmds, []string{"config", "core.autocrlf", "false"})
 }
 
 func TestLedgerBaseBranchKindAndName(t *testing.T) {

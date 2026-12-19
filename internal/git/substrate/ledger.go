@@ -71,13 +71,13 @@ var (
 	ErrProtectedSourceBranch = errors.New("cannot register protected source branch")
 	// ErrBranchOwnershipConflict is returned when a different node or kind claims an already registered branch.
 	ErrBranchOwnershipConflict = errors.New("branch ownership conflict")
-	// ErrInvalidBaseSHA is returned when base_sha is not a 40-character lowercase hexadecimal commit SHA.
-	ErrInvalidBaseSHA = errors.New("base_sha must be a 40-character lowercase hex SHA")
+	// ErrInvalidBaseSHA is returned when base_sha is not a 40- or 64-character lowercase hexadecimal commit SHA.
+	ErrInvalidBaseSHA = errors.New("base_sha must be a 40- or 64-character lowercase hex SHA")
 )
 
 var (
-	sha40LowerPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
-	scpRepoPattern    = regexp.MustCompile(`^([^@\s]+)@([^:\s]+):([^\s]+)$`)
+	commitSHALowerPattern = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
+	scpRepoPattern        = regexp.MustCompile(`^([^@\s]+)@([^:\s]+):([^\s]+)$`)
 )
 
 // SourceRef identifies a protected source repository branch.
@@ -182,9 +182,10 @@ func canonicalBranchForMatch(branch string) string {
 	return strings.TrimPrefix(trimmed, "refs/heads/")
 }
 
-// IsValidCommitSHA reports whether sha is an exact 40-character lowercase hex Git commit hash.
+// IsValidCommitSHA reports whether sha is an exact 40-character (SHA-1) or 64-character (SHA-256)
+// lowercase hex Git commit hash.
 func IsValidCommitSHA(sha string) bool {
-	return sha40LowerPattern.MatchString(sha)
+	return commitSHALowerPattern.MatchString(sha)
 }
 
 // WorkBranchName returns the deterministic managed work branch name for a node.
