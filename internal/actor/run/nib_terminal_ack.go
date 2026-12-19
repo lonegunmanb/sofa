@@ -535,7 +535,7 @@ func publishedArtifactsFromRefs(refs []model.ArtifactRef) []nibartifact.Publishe
 			name = blobKey
 		}
 		out = append(out, nibartifact.PublishedArtifact{
-			ID: name, Name: name, BlobKey: blobKey, SHA256: ref.Digest, SizeBytes: ref.SizeBytes,
+			ID: name, Name: name, Type: strings.TrimSpace(ref.Type), RelPath: strings.TrimSpace(ref.RelPath), BlobKey: blobKey, SHA256: ref.Digest, SizeBytes: ref.SizeBytes,
 		})
 	}
 	return out

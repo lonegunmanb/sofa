@@ -2260,6 +2260,8 @@ func appendPublicationRefs(refs []model.ArtifactRef, scope attemptScope, items [
 	for _, item := range items {
 		refs = append(refs, model.ArtifactRef{
 			Name:      item.Name,
+			Type:      item.Type,
+			RelPath:   item.RelPath,
 			BlobKey:   scope.scopeBlobKey(item.BlobKey),
 			Digest:    item.SHA256,
 			SizeBytes: item.SizeBytes,

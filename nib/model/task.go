@@ -241,6 +241,8 @@ func (r ResourceRequest) Validate() error {
 // ArtifactRef is an authorized read-only input blob reference.
 type ArtifactRef struct {
 	Name      string `json:"name"`
+	Type      string `json:"type,omitempty"`
+	RelPath   string `json:"rel_path,omitempty"`
 	BlobKey   string `json:"blob_key"`
 	Digest    string `json:"digest,omitempty"`
 	SizeBytes int64  `json:"size_bytes,omitempty"`
