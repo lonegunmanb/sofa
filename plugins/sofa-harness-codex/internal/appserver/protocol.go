@@ -133,7 +133,7 @@ type TurnStartParams struct {
 // TurnInterruptParams is the turn/interrupt request payload.
 type TurnInterruptParams struct {
 	ThreadID string `json:"threadId"`
-	TurnID   string `json:"turnId,omitempty"`
+	TurnID   string `json:"turnId"`
 }
 
 // TurnSteerParams is the turn/steer request payload used to append user-visible
