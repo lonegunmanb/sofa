@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nib-harness-sdk"
+version = "0.1.0"
+description = "Thin stateless-forwarder SDK for nib harness plugins (go-plugin AutoMTLS + v2 proto)"
+requires-python = ">=3.10"
+dependencies = [
+  "grpcio>=1.86.1",
+  "grpcio-health-checking>=1.86.1",
+  "protobuf>=7.37.1",
+  "cryptography>=44.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0.0",
+  "pytest-asyncio>=0.24.0",
+]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[dependency-groups]
+dev = [
+  "pytest>=8.0.0",
+  "pytest-asyncio>=0.24.0",
+]

@@ -27,6 +27,7 @@ var hostEnvStripKeys = map[string]struct{}{
 	"APP_API_TOKEN":       {},
 	"SOFA_API_TOKEN":      {},
 	"SOFA_HARNESS_PLUGIN": {},
+	"NIB_HARNESS_PLUGIN":  {},
 	"GIT_DIR":             {},
 	"GIT_WORK_TREE":       {},
 	"GIT_INDEX_FILE":      {},

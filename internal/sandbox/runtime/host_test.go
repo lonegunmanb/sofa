@@ -445,6 +445,7 @@ func TestSanitizeHostBaseEnvParityBetweenPackages(t *testing.T) {
 		"APP_API_TOKEN=a",
 		"SOFA_API_TOKEN=b",
 		"SOFA_HARNESS_PLUGIN=c",
+		"NIB_HARNESS_PLUGIN=n",
 		"PLUGIN_X=d",
 		"GIT_DIR=e",
 		"GIT_WORK_TREE=f",

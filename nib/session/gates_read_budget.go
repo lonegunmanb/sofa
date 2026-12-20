@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
+	"github.com/lonegunmanb/sofa/nib/session/gen/turngate/domain"
 )
 
 type inFlightReadRecord struct {
@@ -144,8 +145,12 @@ func workspaceSnapshotMutated(prevDigest, nextDigest string, prevChanged, nextCh
 func (g *GateController) preToolReadGuardLocked(
 	input runtime.PreToolUseInput,
 	additionalCtx string,
+	existingReservation bool,
 ) (bool, *runtime.PreToolUseOutput) {
-	if isExemptProtocolTool(input.ToolName) {
+	if deny := g.readOnlyPreToolDenyLocked(input, existingReservation, additionalCtx); deny != nil {
+		return false, deny
+	}
+	if existingReservation || isExemptProtocolTool(input.ToolName) {
 		return false, nil
 	}
 	readKey, isPureRead := BuildCanonicalReadKey(
@@ -184,67 +189,6 @@ func (g *GateController) preToolReadDenyLocked(reason, additionalCtx string) *ru
 
 func (g *GateController) preToolNegotiationDenial() runtime.PreToolUseOutput {
 	return g.denyPreToolUse(NegotiationToolLockDenialReason, "")
-}
-
-func (g *GateController) rememberReadMetaLocked(input runtime.PreToolUseInput, exemptScratchpad bool) {
-	readKey, _ := BuildCanonicalReadKey(
-		input.Category,
-		input.ToolName,
-		input.ArgumentsJSON,
-		input.CommandPreview,
-	)
-	record := inFlightReadRecord{
-		canonicalReadKey: readKey,
-		commandPreview:   input.CommandPreview,
-		toolName:         input.ToolName,
-		category:         input.Category,
-		argsJSON:         append([]byte(nil), input.ArgumentsJSON...),
-		recordFactRead:   !isExemptProtocolTool(input.ToolName) && isFactReadCandidate(input),
-		exemptScratchpad: exemptScratchpad,
-	}
-	key := correlationKey(input.ToolCallID)
-	if key == "" {
-		if g.anonReadMeta == nil {
-			g.anonReadMeta = make(map[string][]inFlightReadRecord)
-		}
-		g.anonReadMeta[input.ToolName] = append(g.anonReadMeta[input.ToolName], record)
-		return
-	}
-	if g.inFlightReadMeta == nil {
-		g.inFlightReadMeta = make(map[string]inFlightReadRecord)
-	}
-	g.inFlightReadMeta[key] = record
-	delete(g.settledReadCalls, key)
-}
-
-func (g *GateController) takeNamedReadMetaLocked(key string) inFlightReadRecord {
-	rec := g.inFlightReadMeta[key]
-	delete(g.inFlightReadMeta, key)
-	return rec
-}
-
-func (g *GateController) popAnonymousReadMetaLocked(toolName, preview string) inFlightReadRecord {
-	queue := g.anonReadMeta[toolName]
-	if len(queue) == 0 {
-		return inFlightReadRecord{commandPreview: preview}
-	}
-	index := 0
-	if strings.TrimSpace(preview) != "" {
-		for i, rec := range queue {
-			if rec.commandPreview == preview {
-				index = i
-				break
-			}
-		}
-	}
-	rec := queue[index]
-	queue = append(queue[:index], queue[index+1:]...)
-	if len(queue) == 0 {
-		delete(g.anonReadMeta, toolName)
-	} else {
-		g.anonReadMeta[toolName] = queue
-	}
-	return rec
 }
 
 // PostToolUseContext releases post-tool reservations, settles the read-only budget against a
@@ -910,7 +854,12 @@ func (g *GateController) attachPendingAdvisoryOnDenyLocked(reason string) string
 }
 
 func (g *GateController) consumePendingForAllowLocked(additionalCtx string) string {
-	if !g.supportsPostToolContext || !g.denyFeedbackMode.EffectiveInline() {
+	if !g.supportsPostToolContext {
+		// Without PostToolUse context injection the pending advisory must survive
+		// until the next host-tool return or a single PreToolUse denial delivers it.
+		return additionalCtx
+	}
+	if !g.denyFeedbackMode.EffectiveInline() {
 		return additionalCtx
 	}
 	return appendContext(additionalCtx, g.consumePendingAdvisoryLocked())
@@ -926,6 +875,128 @@ func (g *GateController) appendPendingAdvisoryToToolOutput(out *runtime.ToolOutp
 	if pending != "" {
 		out.TextResultForLLM = appendContext(out.TextResultForLLM, pending)
 	}
+}
+
+// preToolExistingSlot returns the already-admitted slot correlated with input,
+// if any, so a second observation channel (HOOK + PERMISSION) reuses the single
+// reservation instead of charging the read bucket twice.
+func (a *turnGateAdapter) preToolExistingSlot(input runtime.PreToolUseInput) (*adapterSlot, bool) {
+	if a == nil {
+		return nil, false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	obs := a.preToolObservationLocked(input, false)
+	_, res := domain.CorrelateObservation(a.domainConfigLocked(), a.preCorrelationSlotsLocked(obs), obs)
+	if res.Matched {
+		slot, ok := a.slots[res.SlotID]
+		return slot, ok
+	}
+	if slot := a.escalationExistingSlotLocked(obs); slot != nil {
+		return slot, true
+	}
+	return nil, false
+}
+
+// removeSlotForPreToolDeny removes the correlated slot when an escalated
+// read-only denial aborts a previously admitted call and returns it once.
+func (a *turnGateAdapter) removeSlotForPreToolDeny(
+	input runtime.PreToolUseInput,
+	slot *adapterSlot,
+) *adapterSlot {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	var removed *adapterSlot
+	if slot != nil {
+		if current, ok := a.slots[slot.actorKey]; ok {
+			a.removeSlotLocked(current)
+			removed = current
+		}
+	}
+	if removed == nil {
+		obs := a.preToolObservationLocked(input, false)
+		_, res := domain.CorrelateObservation(a.domainConfigLocked(), a.domainSlotsLocked(), obs)
+		if res.Matched {
+			if current, ok := a.slots[res.SlotID]; ok {
+				a.removeSlotLocked(current)
+				removed = current
+			}
+		}
+	}
+	a.mu.Unlock()
+	if removed != nil {
+		a.observePost(removed.actorKey)
+	}
+	return removed
+}
+
+// bindSession injects the opened harness session's v2 builtin manifest, dynamic
+// host-tool namespace, and Flush hook into the TurnGate adapter.
+func (a *turnGateAdapter) bindSession(
+	sess runtime.Session,
+	caps runtime.Capabilities,
+	namespace runtime.HostToolNamespace,
+) {
+	if a == nil {
+		return
+	}
+	trimmedNamespace := strings.TrimSpace(string(namespace))
+	if trimmedNamespace == "" {
+		trimmedNamespace = runtime.DefaultHostToolNamespace
+	}
+	a.mu.Lock()
+	a.hostToolNamespace = trimmedNamespace
+	if len(caps.BuiltinTools) > 0 || caps.ProtocolVersion >= 2 {
+		a.manifest.Builtins = buildBuiltinManifest(turnGateAdapterConfig{
+			BuiltinTools:    caps.BuiltinTools,
+			ProtocolVersion: caps.ProtocolVersion,
+		})
+	}
+	if caps.ProtocolVersion > a.protocolVersion {
+		a.protocolVersion = caps.ProtocolVersion
+	}
+	if flusher, ok := sess.(runtime.Flusher); ok && flusher != nil {
+		a.flushHook = flusher.Flush
+	}
+	shouldRebuild := a.actor != nil && len(a.slots) == 0
+	oldActor := a.actor
+	if shouldRebuild {
+		a.actor = a.newActorLocked()
+	}
+	a.mu.Unlock()
+	if shouldRebuild && oldActor != nil {
+		oldActor.Close()
+	}
+}
+
+// BindSession applies the opened session's capabilities, builtin manifest,
+// host-tool namespace, and Flush method to the gate controller.
+func (g *GateController) BindSession(
+	sess runtime.Session,
+	caps runtime.Capabilities,
+	namespace runtime.HostToolNamespace,
+) {
+	if g == nil {
+		return
+	}
+	g.SetCapabilities(caps)
+	if g.turnGate != nil {
+		g.turnGate.bindSession(sess, caps, namespace)
+	}
+}
+
+// BindSessionTransport applies only the session transport hooks (dynamic
+// host-tool namespace and Flush) without overwriting capabilities.
+func (g *GateController) BindSessionTransport(
+	sess runtime.Session,
+	namespace runtime.HostToolNamespace,
+) {
+	if g == nil || g.turnGate == nil {
+		return
+	}
+	g.turnGate.bindSession(sess, runtime.Capabilities{}, namespace)
 }
 
 func appendAdvisory(parts []string, advisory string) []string {

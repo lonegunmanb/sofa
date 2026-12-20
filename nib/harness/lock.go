@@ -29,7 +29,17 @@ const (
 	LockFileName = "plugins.lock.json"
 	// LockFormatVersion is the schema version of plugins.lock.json.
 	LockFormatVersion = 1
+	// BinaryPrefixNib is the preferred harness plugin executable/archive prefix.
+	BinaryPrefixNib = "nib-harness-"
+	// BinaryPrefixLegacy is the legacy sofa harness plugin prefix kept for compatibility.
+	BinaryPrefixLegacy = "sofa-harness-"
 )
+
+// DefaultBinaryPrefixes is the ordered prefix preference list used when probing
+// local harness plugins, remote release assets, and lockfile entries.
+func DefaultBinaryPrefixes() []string {
+	return []string{BinaryPrefixNib, BinaryPrefixLegacy}
+}
 
 // ErrAttestationNotFound indicates a release has no GitHub artifact attestation
 // (distinct from an invalid/forged attestation or network failure).
@@ -79,6 +89,40 @@ type LockOptions struct {
 	ReleaseFetcher      ReleaseFetcher
 	AttestationVerifier AttestationVerifier
 	LookupEnv           func(string) (string, bool)
+	// BinaryPrefix overrides the preferred plugin executable/archive prefix.
+	BinaryPrefix string
+	// BinaryPrefixes configures additional prefixes probed in order.
+	BinaryPrefixes []string
+}
+
+// ResolveBinaryPrefixes returns configured prefixes followed by the default nib/legacy
+// fallback prefixes, preserving order and removing duplicates.
+func ResolveBinaryPrefixes(binaryPrefix string, binaryPrefixes []string) []string {
+	candidates := make([]string, 0, 2+len(binaryPrefixes))
+	if prefix := strings.TrimSpace(binaryPrefix); prefix != "" {
+		candidates = append(candidates, prefix)
+	}
+	for _, prefix := range binaryPrefixes {
+		if trimmed := strings.TrimSpace(prefix); trimmed != "" {
+			candidates = append(candidates, trimmed)
+		}
+	}
+	candidates = append(candidates, DefaultBinaryPrefixes()...)
+	seen := make(map[string]struct{}, len(candidates))
+	prefixes := make([]string, 0, len(candidates))
+	for _, prefix := range candidates {
+		if _, dup := seen[prefix]; dup {
+			continue
+		}
+		seen[prefix] = struct{}{}
+		prefixes = append(prefixes, prefix)
+	}
+	return prefixes
+}
+
+// Prefixes returns the configured binary prefixes followed by the default fallbacks.
+func (o LockOptions) Prefixes() []string {
+	return ResolveBinaryPrefixes(o.BinaryPrefix, o.BinaryPrefixes)
 }
 
 // NewDefaultReleaseFetcher returns the default HTTP ReleaseFetcher used to download GitHub Release assets.
@@ -90,6 +134,11 @@ func NewDefaultReleaseFetcher() ReleaseFetcher {
 // verifies remote releases according to their signature policy, and atomically writes plugins.lock.json.
 // ReadLockFile reads and validates <stateDir>/plugins.lock.json.
 func ReadLockFile(stateDir string) (PluginLockFile, error) {
+	return ReadLockFileWithOptions(stateDir, LockOptions{})
+}
+
+// ReadLockFileWithOptions reads and validates <stateDir>/plugins.lock.json using opts prefixes.
+func ReadLockFileWithOptions(stateDir string, opts LockOptions) (PluginLockFile, error) {
 	lockPath := filepath.Join(stateDir, LockFileName)
 	encoded, err := os.ReadFile(lockPath)
 	if err != nil {
@@ -99,7 +148,7 @@ func ReadLockFile(stateDir string) (PluginLockFile, error) {
 	if err := json.Unmarshal(encoded, &lockFile); err != nil {
 		return PluginLockFile{}, fmt.Errorf("decode plugin lockfile %q: %w", lockPath, err)
 	}
-	if err := ValidateLockFile(lockFile); err != nil {
+	if err := ValidateLockFileWithOptions(lockFile, opts); err != nil {
 		return PluginLockFile{}, fmt.Errorf("invalid plugin lockfile %q: %w", lockPath, err)
 	}
 	if lockFile.Plugins == nil {
@@ -110,16 +159,21 @@ func ReadLockFile(stateDir string) (PluginLockFile, error) {
 
 // ValidateLockFile verifies the schema version, entry invariants, and uniqueness of lockFile.
 func ValidateLockFile(lockFile PluginLockFile) error {
-	return validateLockFile(lockFile)
+	return ValidateLockFileWithOptions(lockFile, LockOptions{})
 }
 
-func validateLockFile(lockFile PluginLockFile) error {
+// ValidateLockFileWithOptions verifies lockFile using opts' configured binary prefixes.
+func ValidateLockFileWithOptions(lockFile PluginLockFile, opts LockOptions) error {
+	return validateLockFile(lockFile, opts.Prefixes())
+}
+
+func validateLockFile(lockFile PluginLockFile, prefixes []string) error {
 	if lockFile.FormatVersion != LockFormatVersion {
 		return fmt.Errorf("unsupported format_version %d", lockFile.FormatVersion)
 	}
 	seen := make(map[string]struct{}, len(lockFile.Plugins))
 	for _, entry := range lockFile.Plugins {
-		if err := validateLockEntry(entry); err != nil {
+		if err := validateLockEntry(entry, prefixes); err != nil {
 			return err
 		}
 		if _, dup := seen[entry.Name]; dup {
@@ -130,7 +184,7 @@ func validateLockFile(lockFile PluginLockFile) error {
 	return nil
 }
 
-func validateLockEntry(entry PluginLockEntry) error {
+func validateLockEntry(entry PluginLockEntry, prefixes []string) error {
 	cfg := harnessspec.HarnessConfig{
 		Name:    entry.Name,
 		Source:  entry.Source,
@@ -152,13 +206,34 @@ func validateLockEntry(entry PluginLockEntry) error {
 	default:
 		return fmt.Errorf("plugin %q has invalid verified_signature %q", entry.Name, entry.VerifiedSignature)
 	}
-	if err := validateLockedAssets(entry.Name, entry.Assets); err != nil {
+	if err := validateLockedAssets(entry.Name, entry.Assets, prefixes); err != nil {
 		return fmt.Errorf("plugin %q: %w", entry.Name, err)
 	}
 	return nil
 }
 
-func validateLockedAssets(pluginName string, assets map[string]PluginAsset) error {
+func lockedAssetFilename(pluginName, platformKey, prefix string) string {
+	return fmt.Sprintf("%s%s_%s.zip", prefix, pluginName, platformKey)
+}
+
+func isValidLockedAssetFilename(pluginName, platformKey, filename string, prefixes []string) bool {
+	for _, prefix := range prefixes {
+		if filename == lockedAssetFilename(pluginName, platformKey, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func formatExpectedLockedAssets(pluginName, platformKey string, prefixes []string) string {
+	expected := make([]string, 0, len(prefixes))
+	for _, prefix := range prefixes {
+		expected = append(expected, fmt.Sprintf("%q", lockedAssetFilename(pluginName, platformKey, prefix)))
+	}
+	return strings.Join(expected, " or ")
+}
+
+func validateLockedAssets(pluginName string, assets map[string]PluginAsset, prefixes []string) error {
 	if len(assets) == 0 {
 		return fmt.Errorf("assets must not be empty")
 	}
@@ -167,9 +242,11 @@ func validateLockedAssets(pluginName string, assets map[string]PluginAsset) erro
 		if len(parts) != 2 || !assetTokenPattern.MatchString(parts[0]) || !assetTokenPattern.MatchString(parts[1]) {
 			return fmt.Errorf("invalid asset platform key %q", key)
 		}
-		expectedFilename := fmt.Sprintf("sofa-harness-%s_%s.zip", pluginName, key)
-		if asset.Filename != expectedFilename {
-			return fmt.Errorf("asset %q filename %q does not match expected %q", key, asset.Filename, expectedFilename)
+		if !isValidLockedAssetFilename(pluginName, key, asset.Filename, prefixes) {
+			return fmt.Errorf(
+				"asset %q filename %q does not match expected %s",
+				key, asset.Filename, formatExpectedLockedAssets(pluginName, key, prefixes),
+			)
 		}
 		if !sha256HexPattern.MatchString(asset.SHA256) {
 			return fmt.Errorf("asset %q has invalid lowercase SHA-256 digest %q", key, asset.SHA256)
@@ -219,9 +296,15 @@ func normalizeHostEnvSuffix(host string) string {
 // CanSatisfyHarnessLock verifies whether cfg (when referencing a remote release) is satisfied
 // by an entry in lockFile under the exact same signature rules as LockPlugins.
 func CanSatisfyHarnessLock(cfg harnessspec.HarnessConfig, lockFile PluginLockFile) error {
+	return CanSatisfyHarnessLockWithOptions(cfg, lockFile, LockOptions{})
+}
+
+// CanSatisfyHarnessLockWithOptions verifies whether cfg is satisfied by lockFile using opts prefixes.
+func CanSatisfyHarnessLockWithOptions(cfg harnessspec.HarnessConfig, lockFile PluginLockFile, opts LockOptions) error {
 	if cfg.Source == "" {
 		return nil
 	}
+	prefixes := opts.Prefixes()
 	for _, entry := range lockFile.Plugins {
 		if entry.Name != cfg.Name {
 			continue
@@ -232,7 +315,7 @@ func CanSatisfyHarnessLock(cfg harnessspec.HarnessConfig, lockFile PluginLockFil
 				cfg.Name, entry.Source, entry.Version, cfg.Source, cfg.Version,
 			)
 		}
-		if !canReuseCachedEntry(cfg, entry) {
+		if !canReuseCachedEntryWithPrefixes(cfg, entry, prefixes) {
 			return fmt.Errorf(
 				"harness %q lockfile entry does not satisfy signature policy %q; run sofa init --upgrade",
 				cfg.Name, cfg.Signature,
@@ -244,10 +327,14 @@ func CanSatisfyHarnessLock(cfg harnessspec.HarnessConfig, lockFile PluginLockFil
 }
 
 func canReuseCachedEntry(cfg harnessspec.HarnessConfig, entry PluginLockEntry) bool {
+	return canReuseCachedEntryWithPrefixes(cfg, entry, DefaultBinaryPrefixes())
+}
+
+func canReuseCachedEntryWithPrefixes(cfg harnessspec.HarnessConfig, entry PluginLockEntry, prefixes []string) bool {
 	if entry.Name != cfg.Name || entry.Source != cfg.Source || entry.Version != cfg.Version {
 		return false
 	}
-	if validateLockEntry(entry) != nil {
+	if validateLockEntry(entry, prefixes) != nil {
 		return false
 	}
 	switch cfg.Signature {
@@ -289,6 +376,7 @@ func resolveAndVerifyPlugin(
 	fetcher ReleaseFetcher,
 	verifier AttestationVerifier,
 	lookupEnv func(string) (string, bool),
+	prefixes []string,
 ) (PluginLockEntry, error) {
 	tag := "v" + cfg.Version
 	token := ResolveGitHubToken(cfg.SourceHost, lookupEnv)
@@ -298,7 +386,7 @@ func resolveAndVerifyPlugin(
 		return PluginLockEntry{}, fmt.Errorf("harness %q fetch checksums.txt: %w", cfg.Name, redactTokenErr(err, token))
 	}
 
-	assets, err := parseChecksums(cfg.Name, checksumsBytes)
+	assets, err := parseChecksumsWithPrefixes(cfg.Name, checksumsBytes, prefixes)
 	if err != nil {
 		return PluginLockEntry{}, fmt.Errorf("harness %q: %w", cfg.Name, err)
 	}
@@ -359,12 +447,33 @@ func resolveAndVerifyPlugin(
 	}, nil
 }
 
+func checksumAssetPlatform(harnessName, filename string, prefixes []string) (platform string, prefixRank int, ok bool) {
+	const suffix = ".zip"
+	for rank, prefix := range prefixes {
+		assetPrefix := prefix + harnessName + "_"
+		if !strings.HasPrefix(filename, assetPrefix) || !strings.HasSuffix(filename, suffix) {
+			continue
+		}
+		platform = strings.TrimSuffix(strings.TrimPrefix(filename, assetPrefix), suffix)
+		parts := strings.Split(platform, "_")
+		if len(parts) != 2 || !assetTokenPattern.MatchString(parts[0]) || !assetTokenPattern.MatchString(parts[1]) {
+			continue
+		}
+		return parts[0] + "_" + parts[1], rank, true
+	}
+	return "", 0, false
+}
+
 func parseChecksums(harnessName string, data []byte) (map[string]PluginAsset, error) {
-	prefix := "sofa-harness-" + harnessName + "_"
+	return parseChecksumsWithPrefixes(harnessName, data, DefaultBinaryPrefixes())
+}
+
+func parseChecksumsWithPrefixes(harnessName string, data []byte, prefixes []string) (map[string]PluginAsset, error) {
 	const suffix = ".zip"
 
 	seenFilenames := make(map[string]struct{})
 	assets := make(map[string]PluginAsset)
+	assetRanks := make(map[string]int)
 
 	lines := strings.Split(string(data), "\n")
 	for lineIdx, rawLine := range lines {
@@ -389,15 +498,14 @@ func parseChecksums(harnessName string, data []byte) (map[string]PluginAsset, er
 		}
 		seenFilenames[filename] = struct{}{}
 
-		if !strings.HasPrefix(filename, prefix) || !strings.HasSuffix(filename, suffix) {
+		key, rank, ok := checksumAssetPlatform(harnessName, filename, prefixes)
+		if !ok {
 			continue
 		}
-		platform := strings.TrimSuffix(strings.TrimPrefix(filename, prefix), suffix)
-		parts := strings.Split(platform, "_")
-		if len(parts) != 2 || !assetTokenPattern.MatchString(parts[0]) || !assetTokenPattern.MatchString(parts[1]) {
+		if existingRank, exists := assetRanks[key]; exists && existingRank <= rank {
 			continue
 		}
-		key := parts[0] + "_" + parts[1]
+		assetRanks[key] = rank
 		assets[key] = PluginAsset{
 			Filename: filename,
 			SHA256:   digest,
@@ -405,7 +513,11 @@ func parseChecksums(harnessName string, data []byte) (map[string]PluginAsset, er
 	}
 
 	if len(assets) == 0 {
-		return nil, fmt.Errorf("checksums.txt contains no release archives matching %s<os>_<arch>%s", prefix, suffix)
+		formats := make([]string, 0, len(prefixes))
+		for _, prefix := range prefixes {
+			formats = append(formats, fmt.Sprintf("%s%s<os>_<arch>%s", prefix, harnessName, suffix))
+		}
+		return nil, fmt.Errorf("checksums.txt contains no release archives matching %s", strings.Join(formats, " or "))
 	}
 	_, hasAMD64 := assets["linux_amd64"]
 	_, hasARM64 := assets["linux_arm64"]
@@ -678,6 +790,11 @@ func CanReuseCachedEntry(cfg harnessspec.HarnessConfig, entry PluginLockEntry) b
 	return canReuseCachedEntry(cfg, entry)
 }
 
+// CanReuseCachedEntryWithOptions reports whether a cached lock entry satisfies cfg using opts prefixes.
+func CanReuseCachedEntryWithOptions(cfg harnessspec.HarnessConfig, entry PluginLockEntry, opts LockOptions) bool {
+	return canReuseCachedEntryWithPrefixes(cfg, entry, opts.Prefixes())
+}
+
 // CloneLockEntry deep-copies a lock entry.
 func CloneLockEntry(entry PluginLockEntry) PluginLockEntry {
 	return cloneLockEntry(entry)
@@ -696,7 +813,19 @@ func ResolveAndVerifyPlugin(
 	verifier AttestationVerifier,
 	lookupEnv func(string) (string, bool),
 ) (PluginLockEntry, error) {
-	return resolveAndVerifyPlugin(ctx, cfg, fetcher, verifier, lookupEnv)
+	return resolveAndVerifyPlugin(ctx, cfg, fetcher, verifier, lookupEnv, DefaultBinaryPrefixes())
+}
+
+// ResolveAndVerifyPluginWithOptions resolves one remote release using opts' configured prefixes.
+func ResolveAndVerifyPluginWithOptions(
+	ctx context.Context,
+	cfg harnessspec.HarnessConfig,
+	fetcher ReleaseFetcher,
+	verifier AttestationVerifier,
+	lookupEnv func(string) (string, bool),
+	opts LockOptions,
+) (PluginLockEntry, error) {
+	return resolveAndVerifyPlugin(ctx, cfg, fetcher, verifier, lookupEnv, opts.Prefixes())
 }
 
 // PrimaryKeyFingerprint returns the fingerprint of an armored OpenPGP primary key.

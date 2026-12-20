@@ -31,6 +31,7 @@ func TestSanitizeHostBaseEnvTable(t *testing.T) {
 			"SOFA_KEEP=1",
 			"SOFA_API_TOKEN=sofa-secret",
 			"SOFA_HARNESS_PLUGIN=copilot",
+			"NIB_HARNESS_PLUGIN=nib-harness-v2",
 			"PLUGIN_X=plugin-secret",
 			"PLUGIN_=empty-suffix",
 			"GIT_DIR=/tmp/gitdir",
@@ -57,6 +58,7 @@ func TestSanitizeHostBaseEnvTable(t *testing.T) {
 			"path=/bin",
 			"App_Api_Token=x",
 			"sofa_api_token=y",
+			"nib_harness_plugin=v2",
 			"plugin_lower=z",
 			"git_dir=d",
 			"Git_Terminal_Prompt=1",
@@ -82,6 +84,21 @@ func TestSanitizeHostBaseEnvTable(t *testing.T) {
 		got := runtime.SanitizeHostBaseEnv([]string{"PATH=/bin", "SOME_KEY=a=b=c"})
 		assert.Equal(t, []string{"PATH=/bin", "SOME_KEY=a=b=c"}, got)
 	})
+}
+
+func TestNewClientConfigProtocolSelection(t *testing.T) {
+	t.Parallel()
+
+	legacy := runtime.NewClientConfig(runtime.OpenerOptions{})
+	assert.Equal(t, "SOFA_HARNESS_PLUGIN", legacy.MagicCookieKey)
+	assert.Equal(t, "sofa-harness-v1", legacy.MagicCookieValue)
+	assert.Contains(t, legacy.Plugins, "agent_harness")
+
+	v2Only := runtime.NewClientConfig(runtime.OpenerOptions{V2Only: true})
+	assert.Equal(t, "NIB_HARNESS_PLUGIN", v2Only.MagicCookieKey)
+	assert.Equal(t, "nib-harness-v2", v2Only.MagicCookieValue)
+	assert.Equal(t, uint(2), v2Only.ProtocolVersion)
+	assert.Contains(t, v2Only.Plugins, "agent_harness")
 }
 
 func TestNewHostSubprocessOpenerHandshakeAndCapabilities(t *testing.T) {

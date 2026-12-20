@@ -80,6 +80,7 @@ type handoffTestSession struct {
 	turnCount  int
 	abortCount int
 	closeCount int
+	flushCount int
 	abortCh    chan struct{}
 	abortOnce  sync.Once
 }
@@ -120,6 +121,13 @@ func (s *handoffTestSession) ReadMCPResource(context.Context, string, string) ([
 func (s *handoffTestSession) Close(context.Context) error {
 	s.mu.Lock()
 	s.closeCount++
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *handoffTestSession) Flush(context.Context) error {
+	s.mu.Lock()
+	s.flushCount++
 	s.mu.Unlock()
 	return nil
 }
@@ -166,6 +174,12 @@ func (s *handoffTestSession) closes() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.closeCount
+}
+
+func (s *handoffTestSession) flushes() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.flushCount
 }
 
 type handoffTestOpener struct {
@@ -977,6 +991,89 @@ func TestContextHandoff_FastCheckpointRotatesBeforeNextOldTurn(t *testing.T) {
 	assert.Equal(t, 1, sess1.closes(), "the old session must close before the fresh session runs")
 	assert.Equal(t, 2, opener.openCount())
 	assert.Zero(t, sess2.aborts(), "the delayed checkpoint signal must not abort the fresh session")
+}
+
+func TestContextHandoff_Issue97IncidentAFlushReclaimImmediatePreempt(t *testing.T) {
+	ctx := context.Background()
+	hooks := &handoffTestHooks{checkpointResult: CheckpointResult{NoChanges: true}}
+
+	sess1 := newHandoffTestSession("issue97-1", func(
+		tctx context.Context,
+		s *handoffTestSession,
+		cfg runtime.SessionConfig,
+		_ string,
+		onEvent func(runtime.Event),
+	) (runtime.TurnSummary, error) {
+		if s.turns() > 1 {
+			return s.waitAborted(tctx)
+		}
+		pre, err := handoffInvokePreTool(tctx, cfg, "orphan-patch", "apply_patch", runtime.ToolCategoryWrite, "edit")
+		if err != nil {
+			return runtime.TurnSummary{}, err
+		}
+		if !pre.Allow {
+			return runtime.TurnSummary{}, handoffTestFailure("apply_patch must be approved before watermark: %s", pre.DenyReason)
+		}
+		onEvent(runtime.Event{Kind: runtime.EventModelStepStarted})
+		onEvent(handoffPressureEvent(164000, 200000, 0.82))
+		out, err := handoffInvokeHost(tctx, cfg, "issue97-checkpoint", ToolSofaCheckpoint, map[string]any{
+			"completed":  []string{"saved orphan flush"},
+			"next_steps": []string{"continue in fresh session"},
+		})
+		if err != nil {
+			return runtime.TurnSummary{}, err
+		}
+		if out.ResultType != runtime.HostToolResultSuccess {
+			return runtime.TurnSummary{}, handoffTestFailure("checkpoint failed: %s", out.TextResultForLLM)
+		}
+		return runtime.TurnSummary{TurnID: "issue97-turn-1", FinalContent: "checkpointed"}, nil
+	})
+	sess2 := newHandoffTestSession("issue97-2", func(
+		tctx context.Context,
+		_ *handoffTestSession,
+		cfg runtime.SessionConfig,
+		_ string,
+		_ func(runtime.Event),
+	) (runtime.TurnSummary, error) {
+		out, err := handoffInvokeHost(tctx, cfg, "issue97-complete", ToolSofaCompleteWork, map[string]any{
+			"summary": "issue 97 incident A complete",
+		})
+		if err != nil {
+			return runtime.TurnSummary{}, err
+		}
+		if out.ResultType != runtime.HostToolResultSuccess {
+			return runtime.TurnSummary{}, handoffTestFailure("complete failed: %s", out.TextResultForLLM)
+		}
+		return runtime.TurnSummary{TurnID: "issue97-turn-2", FinalContent: "done"}, nil
+	})
+	opener := &handoffTestOpener{
+		caps: runtime.Capabilities{
+			ProtocolVersion:         2,
+			DenyFeedbackMode:        runtime.DenyFeedbackInline,
+			SupportsPostToolContext: true,
+			BuiltinTools: []runtime.BuiltinToolSpec{
+				{Name: "apply_patch", Category: runtime.ToolCategoryWrite, PathArgKeys: []string{"path"}, ExpectsStreamStart: true},
+				{Name: "shell", Category: runtime.ToolCategoryExec, ExpectsStreamStart: true},
+				{Name: "read_file", Category: runtime.ToolCategoryRead},
+			},
+		},
+		sessions: []*handoffTestSession{sess1, sess2},
+	}
+	result, gates, err := runWorkPhaseWithGates(ctx, WorkSessionConfig{
+		Opener:              opener,
+		Prompt:              "issue 97 incident A",
+		Hooks:               hooks,
+		SessionRole:         "worker",
+		SessionCloseTimeout: time.Second,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, OutcomeSucceeded, result.Outcome.Status)
+	assert.Equal(t, 1, sess1.turns(), "the old session must not receive a continuation turn")
+	assert.Equal(t, 1, sess1.closes(), "the old session must close before the fresh session runs")
+	assert.Equal(t, 1, sess1.flushes(), "sofa_checkpoint must Flush to reclaim the orphaned apply_patch")
+	assert.Equal(t, 2, opener.openCount())
+	assert.Zero(t, sess2.aborts(), "the immediate preempt must not abort the fresh session")
+	assert.Zero(t, gates.turnGate.activeCount(), "Flush reclaim must remove the orphaned apply_patch slot")
 }
 
 func TestContextHandoff_BlindDenyAfterCheckpointPrefersReadyHandoff(t *testing.T) {

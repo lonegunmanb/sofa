@@ -1,11 +1,13 @@
 package session
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
+	turngatedomain "github.com/lonegunmanb/sofa/nib/session/gen/turngate/domain"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -269,5 +271,71 @@ func TestIsReadOnlyBuiltInToolStage11Boundary(t *testing.T) {
 	}
 	for _, tool := range append(forbidden, scratchpadTestTools...) {
 		assert.False(t, isReadOnlyBuiltInTool(tool), tool)
+	}
+}
+
+func TestQCPhase_ReadOnlyExecAllowAllowsGoTestDeniesWriteAndUnknown(t *testing.T) {
+	ctx := context.Background()
+	gates := NewGateController(GateControllerConfig{
+		SessionRole:      "qc",
+		PermissionMode:   readOnlyPermissionMode,
+		ReadOnlyExecMode: turngatedomain.ReadOnlyExecAllow,
+		ProtocolVersion:  2,
+		BuiltinTools: []runtime.BuiltinToolSpec{
+			{Name: "Bash", Category: runtime.ToolCategoryExec, ExpectsStreamStart: true},
+			{Name: "shell", Category: runtime.ToolCategoryExec, ExpectsStreamStart: true},
+			{Name: "write_file", Category: runtime.ToolCategoryWrite},
+			{Name: "read_file", Category: runtime.ToolCategoryRead},
+		},
+		FlushHook: func(context.Context) error { return nil },
+	})
+
+	allowed := []struct {
+		callID  string
+		tool    string
+		command string
+	}{
+		{callID: "qc-bash-go-test", tool: "Bash", command: "go test ./..."},
+		{callID: "qc-shell-git-diff", tool: "shell", command: "git diff"},
+	}
+	for _, tc := range allowed {
+		pre, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+			ToolCallID:     tc.callID,
+			ToolName:       tc.tool,
+			Category:       runtime.ToolCategoryExec,
+			CommandPreview: tc.command,
+		})
+		require.NoError(t, err)
+		require.True(t, pre.Allow, "%s must be allowed: %s", tc.command, pre.DenyReason)
+		_, err = gates.PostToolUseContext(ctx, runtime.PostToolUseInput{
+			ToolCallID:     tc.callID,
+			ToolName:       tc.tool,
+			Succeeded:      true,
+			CommandPreview: tc.command,
+		})
+		require.NoError(t, err)
+	}
+
+	denied := []struct {
+		name   string
+		tool   string
+		cat    runtime.ToolCategory
+		reason string
+	}{
+		{name: "registered write", tool: "write_file", cat: runtime.ToolCategoryWrite, reason: "write tools are denied"},
+		{name: "unregistered worktree", tool: "EnterWorktree", cat: runtime.ToolCategoryRead, reason: "unregistered"},
+		{name: "unregistered write", tool: "write_to_file", cat: runtime.ToolCategoryWrite, reason: "write tools are denied"},
+	}
+	for _, tc := range denied {
+		t.Run(tc.name, func(t *testing.T) {
+			pre, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+				ToolCallID: "qc-deny-" + tc.name,
+				ToolName:   tc.tool,
+				Category:   tc.cat,
+			})
+			require.NoError(t, err)
+			assert.False(t, pre.Allow, "%s must be denied in read-only QC", tc.tool)
+			assert.Contains(t, pre.DenyReason, tc.reason)
+		})
 	}
 }

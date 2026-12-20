@@ -211,6 +211,9 @@ func TestCLIAdapterDeleteRemoteBranchesTimeoutReleasesInheritedChildPipes(t *tes
 	const branch = "sofa/work/run/child-tree/live"
 	wrapper := filepath.Join(t.TempDir(), "git-wrapper.sh")
 	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"init\" ]; then\n" +
+		"  exit 0\n" +
+		"fi\n" +
 		"if [ \"$1\" = \"ls-remote\" ]; then\n" +
 		"  printf '%s\\trefs/heads/%s\\n' '" + branchDeleteTestSHA + "' '" + branch + "'\n" +
 		"  exit 0\n" +

@@ -176,6 +176,17 @@ func MapGet[K cmp.Ordered, V any](m map[K]V, key K) V {
 	return m[key]
 }
 
+// MapTrueCount returns how many entries in a boolean map are true.
+func MapTrueCount[K cmp.Ordered](m map[K]bool) int64 {
+	var count int64
+	for _, value := range m {
+		if value {
+			count++
+		}
+	}
+	return count
+}
+
 // MapDelete returns a copy of m without key. The absent value is the TLA+ model's total-function
 // stand-in for "not present"; at runtime a deleted key reads back as the Go zero value and
 // never survives in the persisted projection.

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
+	turngatedomain "github.com/lonegunmanb/sofa/nib/session/gen/turngate/domain"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -141,12 +142,14 @@ func TestWatermarkHandoff_PostCheckpointDenialsUseReadyMessageForReadAndWrite(t 
 
 func TestHostToolCompletionGate_InFlightRejectionIncludesToolDiagnostic(t *testing.T) {
 	gates := NewGateController(GateControllerConfig{SessionRole: "worker"})
-	gates.inFlightNonHost = map[string]nonHostReservation{
-		"call-shell": {toolName: "shell"},
-	}
+	gates.turnGate.addPreToolSlot(context.Background(), runtime.PreToolUseInput{
+		ToolCallID: "call-shell",
+		ToolName:   "shell",
+		Category:   runtime.ToolCategoryExec,
+	}, false, false)
 	gates.activeHostTools = 1
 	gates.mu.Lock()
-	out := gates.hostToolCompletionGateLocked(HostToolCompleteWork, "")
+	out := gates.hostToolCompletionGateLocked(HostToolCompleteWork, true, "")
 	gates.mu.Unlock()
 
 	require.NotNil(t, out)
@@ -789,4 +792,223 @@ func TestGateControllerScratchpadAndStopToolsRespectReadOnlyBoundary(t *testing.
 	assert.False(t, IsReadOnlyBuiltInTool("stop_bash"))
 	assert.False(t, IsReadOnlyBuiltInTool("stop_powershell"))
 	_ = time.Second
+}
+
+func slice238Manifest() []runtime.BuiltinToolSpec {
+	return []runtime.BuiltinToolSpec{
+		{Name: "read_probe", Category: runtime.ToolCategoryRead},
+		{Name: "write_probe", Category: runtime.ToolCategoryWrite},
+		{Name: "shell_probe", Category: runtime.ToolCategoryExec, ExpectsStreamStart: true},
+		{Name: "meta_probe", Category: runtime.ToolCategoryMeta},
+	}
+}
+
+func newSlice238Gate(cfg GateControllerConfig) *GateController {
+	if cfg.BuiltinTools == nil {
+		cfg.BuiltinTools = slice238Manifest()
+	}
+	if cfg.ProtocolVersion == 0 {
+		cfg.ProtocolVersion = 2
+	}
+	if cfg.FlushHook == nil {
+		cfg.FlushHook = func(context.Context) error { return nil }
+	}
+	return NewGateController(cfg)
+}
+
+func TestSlice238ReadOnlyExecModes(t *testing.T) {
+	cases := []struct {
+		name    string
+		mode    turngatedomain.ReadOnlyExecMode
+		allowed bool
+	}{
+		{name: "allow", mode: turngatedomain.ReadOnlyExecAllow, allowed: true},
+		{name: "deny", mode: turngatedomain.ReadOnlyExecDeny, allowed: false},
+		{name: "pure_read_only", mode: turngatedomain.ReadOnlyExecPureReadOnly, allowed: false},
+		{name: "default_deny", mode: "", allowed: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gates := newSlice238Gate(GateControllerConfig{
+				SessionRole:      "qc",
+				ReadOnlyExecMode: tc.mode,
+			})
+			ctx := context.Background()
+			pre, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+				ToolCallID: "exec-1",
+				ToolName:   "shell_probe",
+				Category:   runtime.ToolCategoryExec,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tc.allowed, pre.Allow, pre.DenyReason)
+			if !tc.allowed {
+				assert.Contains(t, pre.DenyReason, "read-only")
+				return
+			}
+			_, err = gates.PostToolUseContext(ctx, runtime.PostToolUseInput{
+				ToolCallID: "exec-1",
+				ToolName:   "shell_probe",
+				Succeeded:  true,
+			})
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestSlice238V2UnregisteredToolDeniedInReadOnly(t *testing.T) {
+	ctx := context.Background()
+	gates := newSlice238Gate(GateControllerConfig{
+		SessionRole:      "qc",
+		ReadOnlyExecMode: turngatedomain.ReadOnlyExecAllow,
+	})
+	pre, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+		ToolCallID: "unknown-1",
+		ToolName:   "mystery_probe",
+		Category:   runtime.ToolCategoryRead,
+	})
+	require.NoError(t, err)
+	assert.False(t, pre.Allow)
+	assert.Contains(t, pre.DenyReason, "unregistered")
+
+	pre, err = gates.PreToolUse(ctx, runtime.PreToolUseInput{
+		ToolCallID: "write-1",
+		ToolName:   "write_probe",
+		Category:   runtime.ToolCategoryRead,
+	})
+	require.NoError(t, err)
+	assert.False(t, pre.Allow)
+	assert.Contains(t, pre.DenyReason, "write tools are denied")
+
+	pre, err = gates.PreToolUse(ctx, runtime.PreToolUseInput{
+		ToolCallID: "read-1",
+		ToolName:   "read_probe",
+		Category:   runtime.ToolCategoryRead,
+	})
+	require.NoError(t, err)
+	assert.True(t, pre.Allow, pre.DenyReason)
+}
+
+func TestSlice238DualObserverEscalationFlip(t *testing.T) {
+	ctx := context.Background()
+	quota, err := NewQuotaTracker(map[string]int{"read_probe": 3})
+	require.NoError(t, err)
+	gates := newSlice238Gate(GateControllerConfig{
+		SessionRole: "qc",
+		Quota:       quota,
+	})
+	first, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+		ToolCallID:    "dual-1",
+		ToolName:      "read_probe",
+		Category:      runtime.ToolCategoryRead,
+		ArgumentsJSON: []byte(`{}`),
+		Channel:       runtime.ObservationChannelHook,
+		SubagentID:    "sub-1",
+	})
+	require.NoError(t, err)
+	require.True(t, first.Allow, first.DenyReason)
+	remaining, limited := quota.Remaining("read_probe")
+	require.True(t, limited)
+	assert.Equal(t, 2, remaining)
+	second, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+		ToolCallID:    "dual-1",
+		ToolName:      "read_probe",
+		Category:      runtime.ToolCategoryWrite,
+		ArgumentsJSON: []byte(`{}`),
+		Channel:       runtime.ObservationChannelPermission,
+	})
+	require.NoError(t, err)
+	assert.False(t, second.Allow)
+	assert.Contains(t, second.DenyReason, "write tools are denied")
+	remaining, limited = quota.Remaining("read_probe")
+	require.True(t, limited)
+	assert.Equal(t, 3, remaining)
+	assert.Equal(t, 0, gates.turnGate.activeCount())
+}
+
+func TestSlice238NonBarrierHostToolNotBlocked(t *testing.T) {
+	ctx := context.Background()
+	gates := newSlice238Gate(GateControllerConfig{})
+	ledger := newQCListIssuesFakeLedger()
+	_, handlers := WorkProtocolTools(gates, WorkProtocolOptions{Ledger: ledger})
+	listIssues := handlers[ToolSofaQCListIssues]
+	completeWork := handlers[ToolSofaCompleteWork]
+	require.NotNil(t, listIssues)
+	require.NotNil(t, completeWork)
+
+	pre, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+		ToolCallID: "read-in-flight",
+		ToolName:   "read_probe",
+		Category:   runtime.ToolCategoryRead,
+	})
+	require.NoError(t, err)
+	require.True(t, pre.Allow, pre.DenyReason)
+
+	out, err := listIssues(ctx, runtime.ToolInvocation{
+		ToolCallID:    "host-list",
+		ToolName:      ToolSofaQCListIssues,
+		ArgumentsJSON: []byte(`{}`),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, runtime.HostToolResultSuccess, out.ResultType, out.TextResultForLLM)
+	assert.Equal(t, 1, ledger.readCount())
+
+	blocked, err := completeWork(ctx, runtime.ToolInvocation{
+		ToolCallID:    "host-done",
+		ToolName:      ToolSofaCompleteWork,
+		ArgumentsJSON: []byte(`{"summary":"done"}`),
+	})
+	require.NoError(t, err)
+	assert.Contains(t, blocked.TextResultForLLM, "still in flight")
+	assert.Contains(t, blocked.TextResultForLLM, `"accepted":false`)
+
+	_, err = gates.PostToolUseContext(ctx, runtime.PostToolUseInput{
+		ToolCallID: "read-in-flight",
+		ToolName:   "read_probe",
+		Succeeded:  true,
+	})
+	require.NoError(t, err)
+	out, err = completeWork(ctx, runtime.ToolInvocation{
+		ToolCallID:    "host-done-2",
+		ToolName:      ToolSofaCompleteWork,
+		ArgumentsJSON: []byte(`{"summary":"done"}`),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, runtime.HostToolResultSuccess, out.ResultType, out.TextResultForLLM)
+}
+
+func TestSlice238NonBarrierHostToolKeepsFrontGates(t *testing.T) {
+	ctx := context.Background()
+	gates := newSlice238Gate(GateControllerConfig{})
+	ledger := newQCListIssuesFakeLedger()
+	_, handlers := WorkProtocolTools(gates, WorkProtocolOptions{Ledger: ledger})
+	listIssues := handlers[ToolSofaQCListIssues]
+	require.NotNil(t, listIssues)
+
+	gates.mu.Lock()
+	gates.checkpointPending = true
+	gates.mu.Unlock()
+	out, err := listIssues(ctx, runtime.ToolInvocation{
+		ToolCallID:    "list-checkpoint",
+		ToolName:      ToolSofaQCListIssues,
+		ArgumentsJSON: []byte(`{}`),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, runtime.HostToolResultFailure, out.ResultType)
+	assert.Contains(t, out.TextResultForLLM, "checkpoint")
+
+	paused := false
+	pausedGates := newSlice238Gate(GateControllerConfig{
+		PauseRequested: func() bool { return paused },
+	})
+	_, pausedHandlers := WorkProtocolTools(pausedGates, WorkProtocolOptions{Ledger: ledger})
+	pausedList := pausedHandlers[ToolSofaQCListIssues]
+	paused = true
+	out, err = pausedList(ctx, runtime.ToolInvocation{
+		ToolCallID:    "list-paused",
+		ToolName:      ToolSofaQCListIssues,
+		ArgumentsJSON: []byte(`{}`),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, runtime.HostToolResultFailure, out.ResultType)
+	assert.Contains(t, out.TextResultForLLM, "pause")
 }

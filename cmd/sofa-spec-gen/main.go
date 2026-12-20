@@ -34,8 +34,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/lonegunmanb/sofa/internal/tlcrunner"
 	"github.com/lonegunmanb/sofa/nib/specgen"
+	"github.com/lonegunmanb/sofa/nib/tlcrunner"
 )
 
 const (
@@ -300,16 +300,34 @@ func (l *stringList) Set(value string) error {
 }
 
 // discoverContracts lists every actor spec and cluster declaration under
-// contracts/actors. It backs the bare `--verify` invocation the CI gate and
-// scripts/verify-tla.* run.
+// contracts/actors and nib/contracts/turngate. It backs the bare `--verify`
+// invocation the CI gate and scripts/verify-tla.* run. A missing turngate
+// directory is skipped so the standalone actor specs stay discoverable until
+// the turngate contract lands.
 func discoverContracts(specs, composes *stringList) error {
 	root, err := tlcrunner.FindRepoRoot()
 	if err != nil {
 		return err
 	}
-	dir := filepath.Join(root, "contracts", "actors")
+	for _, rel := range []string{filepath.Join("contracts", "actors"), filepath.Join("nib", "contracts", "turngate")} {
+		if err := discoverContractsInDir(filepath.Join(root, rel), specs, composes); err != nil {
+			return err
+		}
+	}
+	if len(specs.values) == 0 && len(composes.values) == 0 {
+		return fmt.Errorf("no actor spec or compose declaration found under %s or %s",
+			filepath.ToSlash(filepath.Join(root, "contracts", "actors")),
+			filepath.ToSlash(filepath.Join(root, "nib", "contracts", "turngate")))
+	}
+	return nil
+}
+
+func discoverContractsInDir(dir string, specs, composes *stringList) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 		return fmt.Errorf("discover contracts: %w", err)
 	}
 	names := make([]string, 0, len(entries))
@@ -328,9 +346,6 @@ func discoverContracts(specs, composes *stringList) error {
 		case strings.HasSuffix(name, "_compose.go"):
 			composes.values = append(composes.values, path)
 		}
-	}
-	if len(specs.values) == 0 && len(composes.values) == 0 {
-		return fmt.Errorf("no actor spec or compose declaration found under %s", filepath.ToSlash(dir))
 	}
 	return nil
 }
@@ -419,6 +434,7 @@ func nibModuleImports(root, dir string) map[string]string {
 	return map[string]string{
 		"actorrt":  "github.com/lonegunmanb/sofa/nib/actorrt",
 		"protocol": "github.com/lonegunmanb/sofa/nib/protocol",
+		"turnrt":   "github.com/lonegunmanb/sofa/nib/turnrt",
 	}
 }
 
@@ -482,6 +498,7 @@ func scanGeneratedPackages(root string, names []string, anchor, pkg string) ([]s
 		filepath.Join(root, "internal", "actor", "gen"),
 		filepath.Join(root, "nib", "actor"),
 		filepath.Join(root, "nib", "actor", "gen"),
+		filepath.Join(root, "nib", "session", "gen"),
 	}
 	var candidates []string
 	for _, actorRoot := range roots {

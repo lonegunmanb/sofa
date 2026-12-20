@@ -38,7 +38,7 @@ func LockPlugins(ctx context.Context, stateDir string, opts nibharness.LockOptio
 
 	var existingCache map[string]nibharness.PluginLockEntry
 	if !opts.Upgrade {
-		cached, cacheErr := nibharness.ReadLockFile(absState)
+		cached, cacheErr := nibharness.ReadLockFileWithOptions(absState, opts)
 		if cacheErr == nil {
 			existingCache = make(map[string]nibharness.PluginLockEntry, len(cached.Plugins))
 			for _, entry := range cached.Plugins {
@@ -75,12 +75,12 @@ func LockPlugins(ctx context.Context, stateDir string, opts nibharness.LockOptio
 	for _, name := range names {
 		cfg := configs[name]
 		if !opts.Upgrade {
-			if cached, ok := existingCache[name]; ok && nibharness.CanReuseCachedEntry(cfg.Pure(), cached) {
+			if cached, ok := existingCache[name]; ok && nibharness.CanReuseCachedEntryWithOptions(cfg.Pure(), cached, opts) {
 				lockFile.Plugins = append(lockFile.Plugins, nibharness.CloneLockEntry(cached))
 				continue
 			}
 		}
-		entry, err := nibharness.ResolveAndVerifyPlugin(ctx, cfg.Pure(), fetcher, verifier, opts.LookupEnv)
+		entry, err := nibharness.ResolveAndVerifyPluginWithOptions(ctx, cfg.Pure(), fetcher, verifier, opts.LookupEnv, opts)
 		if err != nil {
 			return nibharness.PluginLockFile{}, err
 		}

@@ -11,6 +11,26 @@ import (
 // ToolHandler executes a host-managed tool invocation (sofa_*, go_tool, external_tool, sofa_read_mcp_resource).
 type ToolHandler func(ctx context.Context, call ToolInvocation) (ToolOutput, error)
 
+// FlushFunc requests a host-to-plugin pipeline drain barrier (FlushRequest -> FlushAck).
+type FlushFunc func(ctx context.Context) error
+
+// HostToolNamespace is the OpenSessionRequest.host_tool_namespace value used by plugins to
+// namespace bridged host tools. Empty means the v2 SDK default ("nib_host").
+type HostToolNamespace = string
+
+// DefaultHostToolNamespace is the SDK default host tool namespace when the host leaves it empty.
+const DefaultHostToolNamespace HostToolNamespace = "nib_host"
+
+// ObservationChannel identifies which plugin channel observed a tool event.
+type ObservationChannel int
+
+const (
+	ObservationChannelUnspecified ObservationChannel = iota
+	ObservationChannelHook
+	ObservationChannelStream
+	ObservationChannelPermission
+)
+
 // PreToolUseHook gates and optionally rewrites or augments non-host tool calls before execution.
 type PreToolUseHook func(ctx context.Context, input PreToolUseInput) (PreToolUseOutput, error)
 
@@ -34,6 +54,11 @@ type Session interface {
 	Resume(ctx context.Context) error
 	ReadMCPResource(ctx context.Context, serverName, uri string) ([]MCPResourceContent, error)
 	Close(ctx context.Context) error
+}
+
+// Flusher is implemented by sessions that support host-to-plugin pipeline drain barriers.
+type Flusher interface {
+	Flush(ctx context.Context) error
 }
 
 // Opener introspects harness capabilities and opens or resumes sessions.
@@ -64,7 +89,16 @@ const (
 	ToolCategoryRead
 	ToolCategoryWrite
 	ToolCategoryExec
+	ToolCategoryMeta
 )
+
+// BuiltinToolSpec declares a plugin built-in tool and its TurnGate classification metadata.
+type BuiltinToolSpec struct {
+	Name               string
+	Category           ToolCategory
+	PathArgKeys        []string
+	ExpectsStreamStart bool
+}
 
 // Capabilities describes the feature matrix reported by a harness plugin.
 type Capabilities struct {
@@ -83,6 +117,9 @@ type Capabilities struct {
 	// SupportsPostToolContext reports whether PostToolUseAck.AdditionalContext can be appended
 	// synchronously to the model-visible tool result.
 	SupportsPostToolContext bool
+	// BuiltinTools lists plugin built-in tools and their categories from v2 GetCapabilities.
+	// It is nil for legacy v1 plugins.
+	BuiltinTools []BuiltinToolSpec
 }
 
 // SessionConfig configures an OpenSession call with materialized credentials and host hooks.
@@ -99,6 +136,7 @@ type SessionConfig struct {
 	WorkingDirectory      string
 	SessionStoreDirectory string
 	PermissionMode        string
+	HostToolNamespace     HostToolNamespace
 	ContextWindowTokens   int64
 	AutoCompactTokenLimit int64
 	Provider              *ProviderConfig
@@ -138,6 +176,9 @@ type HostToolSpec struct {
 	Name                 string
 	Description          string
 	ParametersJSONSchema []byte
+	// RequiresNonHostDrain marks terminal/archive/pause/decision host tools that must drain
+	// in-flight non-host tools before execution.
+	RequiresNonHostDrain bool
 }
 
 // ToolFilter distinguishes an unconfigured filter (Configured=false) from an explicit empty list.
@@ -200,6 +241,8 @@ type PreToolUseInput struct {
 	ArgumentsJSON  []byte
 	Category       ToolCategory
 	CommandPreview string
+	Channel        ObservationChannel
+	SubagentID     string
 }
 
 // PreToolUseOutput carries the host gate decision for a non-host tool call.
@@ -220,6 +263,9 @@ type PostToolUseInput struct {
 	CommandPreview string
 	ExitCode       int32
 	HasExitCode    bool
+	Channel        ObservationChannel
+	SubagentID     string
+	ArgumentsJSON  []byte
 }
 
 // EventKind identifies streaming session event types emitted during RunTurn.
@@ -249,6 +295,7 @@ const (
 	EventBoardMessage
 	EventContextPressure
 	EventCompactionCompleted
+	EventModelStepStarted
 )
 
 // TokenUsage reports model token accounting metrics.

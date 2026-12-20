@@ -173,6 +173,19 @@ func MapGet[K cmp.Ordered, V any](m map[K]V, key K) V {
 	return zero
 }
 
+// MapTrueCount returns how many entries in a boolean map are true. The TLA+
+// backend lowers it to the cardinality of the true-key subset so per-call
+// accounting scalars stay derived from the persisted map.
+func MapTrueCount[K cmp.Ordered](m map[K]bool) int64 {
+	var count int64
+	for _, value := range m {
+		if value {
+			count++
+		}
+	}
+	return count
+}
+
 // MapDelete declares the removal of one map key. TLA+ functions are total over their model
 // set, so the generator lowers this to an assignment of the absent value there and to a real
 // Go map deletion at runtime. That keeps the persisted control projection sparse and bounded:

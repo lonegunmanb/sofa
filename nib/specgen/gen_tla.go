@@ -620,15 +620,6 @@ func (g *tlaGen) discoverProbeChannel() error {
 		}
 	}
 	if g.probeNonce == nil {
-		for _, name := range g.ctrlOrder {
-			if c := g.ctrl[name]; c.Kind == "Map" && c.Numeric {
-				g.probeNonce = c
-				g.probeKeySet = c.KeySet
-				break
-			}
-		}
-	}
-	if g.probeNonce == nil {
 		return nil
 	}
 	for _, name := range g.ctrlOrder {
@@ -1198,6 +1189,20 @@ func (g *tlaGen) translateActorspecCall(e *ExprIR, sc *tlaScope, p *tlaPath) (st
 	if op, ok := tlaSetOperators[e.X.Name]; ok {
 		text, err := g.translateOpArgs(e, sc, p, e.X.Name, op.arity, op.render, false)
 		return text, true, err
+	}
+	if e.X.Name == "MapTrueCount" {
+		if len(e.Args) != 1 {
+			return "", true, fmt.Errorf("MapTrueCount expects 1 argument")
+		}
+		c := g.ctrlFieldOfExpr(&e.Args[0], sc)
+		if c == nil || c.Kind != "Map" || c.ValSet != "BOOLEAN" {
+			return "", true, fmt.Errorf("MapTrueCount requires a boolean map ctrl field")
+		}
+		value, err := g.currentValue(c, sc, p)
+		if err != nil {
+			return "", true, err
+		}
+		return "Cardinality({tlaTrueKey \\in " + c.KeySet + " : " + value + "[tlaTrueKey]})", true, nil
 	}
 	return "", false, nil
 }

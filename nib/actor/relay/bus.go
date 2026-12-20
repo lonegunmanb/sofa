@@ -618,7 +618,7 @@ func (b *DaprRelayBus) HandleOutboxEvent(
 			"topic", event.Topic,
 			"err", err,
 		)
-		return false, nil //nolint:nilerr // malformed outbox deliveries are dropped deliberately
+		return false, nil // malformed outbox deliveries are dropped deliberately
 	}
 	b.deliverOutboxEvent(ctx, env)
 	return false, nil
@@ -719,7 +719,7 @@ func (b *DaprRelayBus) HandleWakeEvent(
 			"topic", event.Topic,
 			"err", err,
 		)
-		return false, nil //nolint:nilerr // malformed wake deliveries are dropped deliberately
+		return false, nil // malformed wake deliveries are dropped deliberately
 	}
 	if !b.inbox.markSeen(wakeInboxKey(event)) {
 		return false, nil

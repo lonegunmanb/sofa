@@ -9,6 +9,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/lonegunmanb/sofa/nib/provider"
+	turngatedomain "github.com/lonegunmanb/sofa/nib/session/gen/turngate/domain"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -206,4 +207,238 @@ func waitForPreemptSignal(
 	case <-time.After(3 * time.Second):
 		t.Fatal("controlled preemption never triggered Abort")
 	}
+}
+
+type wiredPhase struct {
+	opened  *openedPhaseSession
+	gates   *GateController
+	session *handoffTestSession
+}
+
+func newWiringSession(id string) *handoffTestSession {
+	return newHandoffTestSession(id, func(
+		context.Context,
+		*handoffTestSession,
+		runtime.SessionConfig,
+		string,
+		func(runtime.Event),
+	) (runtime.TurnSummary, error) {
+		return runtime.TurnSummary{TurnID: id, FinalContent: "done"}, nil
+	})
+}
+
+func wiredPhaseCaps() runtime.Capabilities {
+	return runtime.Capabilities{
+		ProtocolVersion:         2,
+		DenyFeedbackMode:        runtime.DenyFeedbackInline,
+		SupportsPostToolContext: true,
+		BuiltinTools: []runtime.BuiltinToolSpec{
+			{Name: "Bash", Category: runtime.ToolCategoryExec, ExpectsStreamStart: true},
+			{Name: "Read", Category: runtime.ToolCategoryRead, PathArgKeys: []string{"file_path"}},
+		},
+	}
+}
+
+func newWiringOpener(sess *handoffTestSession) *handoffTestOpener {
+	return &handoffTestOpener{caps: wiredPhaseCaps(), sessions: []*handoffTestSession{sess}}
+}
+
+func openWiredWorkPhase(t *testing.T, ctx context.Context, namespace string) wiredPhase {
+	t.Helper()
+	sess := newWiringSession("work-wired")
+	cfg := WorkSessionConfig{
+		Opener:              newWiringOpener(sess),
+		BaseSession:         runtime.SessionConfig{HostToolNamespace: namespace},
+		SessionRole:         "worker",
+		SessionCloseTimeout: time.Second,
+	}
+	holder := &sessionHolder{}
+	setup, err := prepareWorkPhase(cfg, holder)
+	require.NoError(t, err)
+	opened, err := openWorkPhaseSession(ctx, cfg, setup, holder)
+	require.NoError(t, err)
+	t.Cleanup(func() { opened.closeCurrent(opened.session) })
+	return wiredPhase{opened: opened, gates: setup.gates, session: sess}
+}
+
+func openWiredQCPhase(t *testing.T, ctx context.Context, namespace string) wiredPhase {
+	t.Helper()
+	sess := newWiringSession("qc-wired")
+	cfg := QCSessionConfig{
+		Opener:              newWiringOpener(sess),
+		BaseSession:         runtime.SessionConfig{PermissionMode: readOnlyPermissionMode, HostToolNamespace: namespace},
+		Ledger:              closeTestQCLedger{},
+		SessionRole:         "qc",
+		SessionCloseTimeout: time.Second,
+	}
+	holder := &sessionHolder{}
+	setup, err := prepareQCPhase(cfg, holder)
+	require.NoError(t, err)
+	opened, err := openQCPhaseSession(ctx, cfg, setup, holder)
+	require.NoError(t, err)
+	t.Cleanup(func() { opened.closeCurrent(opened.session) })
+	return wiredPhase{opened: opened, gates: setup.gates, session: sess}
+}
+
+func openWiredArbitratorPhase(t *testing.T, ctx context.Context, namespace string) wiredPhase {
+	t.Helper()
+	sess := newWiringSession("arb-wired")
+	cfg := ArbitratorSessionConfig{
+		Opener:              newWiringOpener(sess),
+		BaseSession:         runtime.SessionConfig{PermissionMode: readOnlyPermissionMode, HostToolNamespace: namespace},
+		ExpertRole:          "expert1",
+		SessionRole:         "expert1",
+		SessionCloseTimeout: time.Second,
+	}
+	holder := &sessionHolder{}
+	setup, err := prepareArbitratorPhase(cfg, holder)
+	require.NoError(t, err)
+	opened, err := openArbitratorPhaseSession(ctx, cfg, setup, holder)
+	require.NoError(t, err)
+	t.Cleanup(func() { opened.closeCurrent(opened.session) })
+	return wiredPhase{opened: opened, gates: setup.gates, session: sess}
+}
+
+func openWiredNegotiation(t *testing.T, ctx context.Context, qc bool, namespace string) wiredPhase {
+	t.Helper()
+	sess := newWiringSession("negotiation-wired")
+	opener := newWiringOpener(sess)
+	holder := &sessionHolder{}
+	var setup *negotiationPhaseSetup
+	var role string
+	if qc {
+		cfg := QCNegotiationConfig{
+			Opener:              opener,
+			BaseSession:         runtime.SessionConfig{PermissionMode: readOnlyPermissionMode, HostToolNamespace: namespace},
+			Ledger:              closeTestQCLedger{},
+			NegotiationRound:    1,
+			SessionRole:         "qc-negotiation",
+			SessionCloseTimeout: time.Second,
+		}
+		var err error
+		setup, err = prepareQCNegotiation(cfg)
+		require.NoError(t, err)
+		role = "qc-negotiation"
+	} else {
+		cfg := WorkNegotiationConfig{
+			Opener:              opener,
+			BaseSession:         runtime.SessionConfig{HostToolNamespace: namespace},
+			Ledger:              closeTestQCLedger{},
+			NegotiationRound:    1,
+			SessionRole:         "worker-negotiation",
+			SessionCloseTimeout: time.Second,
+		}
+		var err error
+		setup, err = prepareWorkNegotiation(cfg)
+		require.NoError(t, err)
+		role = "worker-negotiation"
+	}
+	opened, err := openNegotiationSession(
+		ctx, opener, setup, holder, role, 1, "model", nil, time.Second, 0, 1,
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { opened.closeCurrent(opened.session) })
+	return wiredPhase{opened: opened, gates: setup.gates, session: sess}
+}
+
+func hasWiredBashBuiltin(specs []turngatedomain.BuiltinToolSpec) bool {
+	for _, spec := range specs {
+		if spec.Name == "Bash" && spec.Category == turngatedomain.CategoryExec && spec.ExpectsStreamStart {
+			return true
+		}
+	}
+	return false
+}
+
+func assertPhaseTurnGateWiring(
+	t *testing.T,
+	ctx context.Context,
+	phase wiredPhase,
+	wantNamespace string,
+	wantReadOnlyExec bool,
+) {
+	t.Helper()
+	gates := phase.gates
+	require.NotNil(t, gates)
+	require.NotNil(t, gates.turnGate)
+	require.NotNil(t, phase.opened.emit)
+	assert.True(t, hasWiredBashBuiltin(gates.turnGate.manifest.Builtins),
+		"opened session BuiltinTools must bind into the TurnGate manifest")
+	assert.Equal(t, wantNamespace, gates.turnGate.hostToolNamespace)
+	require.NotNil(t, gates.turnGate.flushHook)
+	before := phase.session.flushes()
+	require.NoError(t, gates.turnGate.flushHook(ctx))
+	assert.Equal(t, before+1, phase.session.flushes(), "bindSession flush hook must invoke session Flush")
+	if wantReadOnlyExec {
+		assert.Equal(t, turngatedomain.ReadOnlyExecAllow, gates.turnGate.readOnlyExecMode)
+	}
+	seq := gates.turnGate.modelStepSeq
+	phase.opened.emit(runtime.Event{Kind: runtime.EventModelStepStarted})
+	assert.Equal(t, seq+1, gates.turnGate.modelStepSeq,
+		"real-time emitter must forward main-session model step events into ObserveSessionEvent")
+	phase.opened.emit(runtime.Event{Kind: runtime.EventModelStepStarted, SubagentName: "subagent"})
+	phase.opened.emit(runtime.Event{Kind: runtime.EventAssistantUsage, Usage: &runtime.TokenUsage{InputTokens: 100}})
+	phase.opened.emit(runtime.Event{Kind: runtime.EventAssistantMessage})
+	assert.Equal(t, seq+1, gates.turnGate.modelStepSeq,
+		"subagent and assistant usage/message events must not advance modelStepSeq")
+}
+
+func workSlotStreamState(gates *GateController, id string) (bool, bool) {
+	gates.turnGate.mu.Lock()
+	defer gates.turnGate.mu.Unlock()
+	for _, slot := range gates.turnGate.slots {
+		if slot.hasBoundID(id) {
+			return slot.streamStarted, slot.completed
+		}
+	}
+	return false, false
+}
+
+func assertWorkStreamEventForwarding(t *testing.T, ctx context.Context, phase wiredPhase) {
+	t.Helper()
+	pre, err := phase.gates.PreToolUse(ctx, runtime.PreToolUseInput{
+		ToolCallID:     "stream-call",
+		ToolName:       "Bash",
+		Category:       runtime.ToolCategoryExec,
+		CommandPreview: "go test ./...",
+	})
+	require.NoError(t, err)
+	require.True(t, pre.Allow, "Bash must be allowed in work phase: %s", pre.DenyReason)
+	phase.opened.emit(runtime.Event{Kind: runtime.EventToolExecutionStart, ToolCallID: "stream-call", ToolName: "Bash"})
+	started, _ := workSlotStreamState(phase.gates, "stream-call")
+	assert.True(t, started, "tool execution start must mark the slot StreamStarted")
+	phase.opened.emit(runtime.Event{Kind: runtime.EventToolExecutionComplete, ToolCallID: "stream-call", ToolName: "Bash"})
+	_, completed := workSlotStreamState(phase.gates, "stream-call")
+	assert.True(t, completed, "tool execution complete must mark the slot Completed")
+}
+
+func TestRunner_FivePhaseTurnGateWiring(t *testing.T) {
+	ctx := context.Background()
+	const namespace = "phase_custom_host"
+
+	t.Run("work", func(t *testing.T) {
+		phase := openWiredWorkPhase(t, ctx, namespace)
+		assertPhaseTurnGateWiring(t, ctx, phase, namespace, false)
+		assertWorkStreamEventForwarding(t, ctx, phase)
+	})
+	t.Run("work_default_namespace", func(t *testing.T) {
+		phase := openWiredWorkPhase(t, ctx, "")
+		assertPhaseTurnGateWiring(t, ctx, phase, runtime.DefaultHostToolNamespace, false)
+	})
+	t.Run("qc", func(t *testing.T) {
+		phase := openWiredQCPhase(t, ctx, namespace)
+		assertPhaseTurnGateWiring(t, ctx, phase, namespace, true)
+	})
+	t.Run("arbitrator", func(t *testing.T) {
+		phase := openWiredArbitratorPhase(t, ctx, namespace)
+		assertPhaseTurnGateWiring(t, ctx, phase, namespace, true)
+	})
+	t.Run("work_negotiation", func(t *testing.T) {
+		phase := openWiredNegotiation(t, ctx, false, namespace)
+		assertPhaseTurnGateWiring(t, ctx, phase, namespace, false)
+	})
+	t.Run("qc_negotiation", func(t *testing.T) {
+		phase := openWiredNegotiation(t, ctx, true, namespace)
+		assertPhaseTurnGateWiring(t, ctx, phase, namespace, false)
+	})
 }

@@ -135,7 +135,7 @@ func buildContainerHandshakeEnv(cmdEnv []string, useTCP bool, containerPort int)
 		if !ok || key == "" {
 			continue
 		}
-		if key != "SOFA_HARNESS_PLUGIN" && !strings.HasPrefix(key, "PLUGIN_") {
+		if key != "SOFA_HARNESS_PLUGIN" && key != "NIB_HARNESS_PLUGIN" && !strings.HasPrefix(key, "PLUGIN_") {
 			continue
 		}
 		if !useTCP {

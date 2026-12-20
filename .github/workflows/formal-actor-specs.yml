@@ -29,7 +29,11 @@ on:
       - 'nib/daprhost/**'
       - 'nib/sched/**'
       - 'nib/spec/**'
+      - 'nib/contracts/**'
       - 'nib/specgen/**'
+      - 'nib/session/**'
+      - 'nib/tlcrunner/**'
+      - 'nib/turnrt/**'
       - 'verification/tla/**'
       - 'scripts/fetch-tla2tools.*'
       - 'scripts/verify-tla.*'
@@ -53,7 +57,11 @@ on:
       - 'nib/daprhost/**'
       - 'nib/sched/**'
       - 'nib/spec/**'
+      - 'nib/contracts/**'
       - 'nib/specgen/**'
+      - 'nib/session/**'
+      - 'nib/tlcrunner/**'
+      - 'nib/turnrt/**'
       - 'verification/tla/**'
       - 'scripts/fetch-tla2tools.*'
       - 'scripts/verify-tla.*'
@@ -97,7 +105,7 @@ jobs:
       # The extracted nib/actor/*/domain packages are gated exactly like the
       # internal/actor/*/domain ones they came from.
       - name: Hook purity
-        run: go run ./cmd/hookspurity ./internal/actor/... ./nib/actor/...
+        run: go run ./cmd/hookspurity ./internal/actor/... ./nib/...
 
       - name: Fetch pinned TLC jar
         run: bash scripts/fetch-tla2tools.sh
@@ -114,15 +122,6 @@ jobs:
       - name: Verify affected models
         run: >-
           go run ./cmd/sofa-spec-gen
-          --spec contracts/actors/claim_gc_spec.go
-          --spec contracts/actors/merge_claim_timing_spec.go
-          --spec contracts/actors/merge_spec.go
-          --spec contracts/actors/registry_spec.go
-          --spec contracts/actors/task_spec.go
-          --spec contracts/actors/publication_spec.go
-          --compose contracts/actors/merge_registry_compose.go
-          --compose contracts/actors/task_registry_compose.go
-          --compose contracts/actors/controller_task_compose.go
           --verify
           --tla-out verification/tla/generated
           --check-lock
@@ -131,4 +130,4 @@ jobs:
       # The cluster obligations are only worth committing if a defect actually
       # refutes them, so the negative controls run against the same pinned TLC.
       - name: Formal negative controls
-        run: go test -tags formal ./internal/specgen/... ./verification/tla/... -run TestFormal -count=1 -v
+        run: go test -tags formal ./internal/specgen/... ./nib/specgen/... ./verification/tla/... -run TestFormal -count=1 -v

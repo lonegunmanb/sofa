@@ -271,7 +271,6 @@ nib/actor/relay/bus.go turnLockedInvoker.releaseTurn # nib substrate API/helper 
 nib/actor/task/domain/state.go NewState # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actorrt/envelope.go SeqPrepend # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actorrt/envelope.go SeqTail # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
-nib/actorrt/envelope.go SortedKeys # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actorrt/mem_harness.go MemHarness.Fallback # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actorrt/mem_harness.go MemHarness.FallbackDeliveries # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actorrt/mem_harness.go MemHarness.OutOfOrderDeliveries # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
@@ -320,16 +319,25 @@ nib/daprhost/manager.go Manager.HTTPAddress # nib substrate API/helper retained 
 nib/daprhost/manager.go Manager.SchedulerAddress # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/daprhost/manager.go resolveBinary # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/daprhost/state_manager.go cachedStateManager.stagedSnapshot # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/harness/installer/installer.go isVerifiedCacheHit # single-prefix cache-hit compatibility seam retained for existing hardening tests; production uses isVerifiedCacheHitAny
+nib/harness/lock.go CanReuseCachedEntry # public default-prefix cache-policy compatibility API; configurable callers use CanReuseCachedEntryWithOptions
+nib/harness/lock.go ResolveAndVerifyPlugin # public default-prefix release-resolution compatibility API; configurable callers use ResolveAndVerifyPluginWithOptions
+nib/harness/lock.go canReuseCachedEntry # private default-prefix helper backing the public compatibility API
+nib/harness/lock.go parseChecksums # default-prefix checksum parser compatibility/test seam; production uses parseChecksumsWithPrefixes
 nib/harness/runtime/client.go IsSessionNotFound # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/client.go IsUnsupportedCapability # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/client.go NewClientConfig # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/client.go NewGRPCClientOpener # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/harness/runtime/client.go NewGRPCClientOpenerV2 # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/client.go NewLocalSubprocessOpener # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/client.go NewLocalSubprocessOpenerWithOptions # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/client.go NewOpenerFromClientConfig # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/client.go hasErrorCategory # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/llm_proxy.go MaterializeProviderConfigForLLMProxy # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/llm_proxy.go NewLLMProxyHTTPClient # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/harness/verify/cmdline.go formatWindowsBatchCommandLine # Windows batch launcher helper invoked via build-tagged build_windows.go and cross-platform unit tests
+nib/harness/verify/cmdline.go quoteWindowsBatchArg # helper backing the Windows batch launcher retained for Windows builds and unit tests
+nib/harness/verify/mock_llm_server.go MockLLMServer.Reset # exported mock LLM server API retained for verifier/plugin integration tests
 nib/protocol/table.go DefaultTables # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/protocol/validate.go ValidateAllTables # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/protocol/validate.go ValidateTables # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
@@ -380,6 +388,22 @@ nib/server/server.go Server.RelayBus # nib substrate API/helper retained outside
 nib/server/server.go Server.SetAppAPIToken # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/server/server.go Server.Start # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/server/server.go Server.StopPublic # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/session/gen/turngate/domain/correlate.go BindModifiedArguments # pure TurnGate domain public API retained for downstream embedders and domain tests
+nib/session/gen/turngate/domain/manifest.go CheckPauseGate # pure TurnGate domain public API retained for downstream embedders and domain tests
+nib/session/gen/turngate/domain/manifest.go EffectiveCategory # pure TurnGate domain compatibility alias retained for downstream embedders and domain tests
+nib/session/gen/turngate/domain/manifest.go EvaluateReadOnlyEscalation # pure TurnGate domain public API retained for downstream embedders and domain tests
+nib/session/gen/turngate/domain/policy.go AppendAdvisoryContext # pure TurnGate domain compatibility alias retained for downstream embedders and domain tests
+nib/session/gen/turngate/domain/policy.go AppendPendingAdvisory # pure TurnGate domain public API retained for downstream embedders and domain tests
+nib/session/gen/turngate/domain/policy.go ConsumePendingAdvisory # pure TurnGate domain public API retained for downstream embedders and domain tests
+nib/session/gen/turngate/domain/policy.go DeliverAdvisories # pure TurnGate domain public API retained for downstream embedders and domain tests
+nib/session/gen/turngate/domain/policy.go DeliverPendingAdvisory # pure TurnGate domain public API retained for downstream embedders and domain tests
+nib/session/gen/turngate/domain/policy.go HandoffDenialReason # pure TurnGate domain public API retained for downstream embedders and domain tests
+nib/session/gen/turngate/domain/policy.go PostCheckpointHandoffGuidance # pure TurnGate domain public API retained for downstream embedders and domain tests
+nib/session/gen/turngate/domain/policy.go RemoveAdvisoryPart # pure TurnGate domain public API retained for downstream embedders and domain tests
+nib/session/gen/turngate/domain/policy.go RemovePendingAdvisory # pure TurnGate domain compatibility alias retained for downstream embedders and domain tests
+nib/session/gen/turngate/domain/policy.go advisoryBlockPresent # helper for pure TurnGate domain public advisory APIs retained for domain tests
+nib/session/gen/turngate/domain/policy.go advisoryBlocks # helper for pure TurnGate domain public advisory APIs retained for domain tests
+nib/session/gen/turngate/service.go NewTurnGateLogic # generated TurnGate logic compatibility constructor retained for downstream embedders
 nib/session/read_budget.go IsExemptProtocolTool # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/session/recent_diary.go CheckpointDiaryFromRecord # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/session/watchdog.go RetryExecutor.RunTurnWithRetryAndWatchdog # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
