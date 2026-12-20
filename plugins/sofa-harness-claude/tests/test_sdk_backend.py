@@ -107,7 +107,7 @@ def test_host_tool_namespace_is_dynamic_and_does_not_swallow_user_sofamcp():
         name="sofa",
         http=harness_pb2.MCPHTTPTransport(url="https://example.invalid/mcp"),
     )
-    params, runtime = _runtime(
+    _params, runtime = _runtime(
         host_tools=[_host_tool()],
         host_tool_namespace="acme_ops",
         mcp_servers=[user_sofa],
@@ -730,7 +730,7 @@ async def test_subagent_parent_tool_use_id_filtered_from_context_pressure():
 
 
 def test_auto_compact_window_env_injected():
-    params, runtime = _runtime(
+    _params, runtime = _runtime(
         context_window_tokens=1000000,
         auto_compact_token_limit=800000,
     )
@@ -850,7 +850,7 @@ async def test_context_usage_probe_minimizes_configured_compact_limit(
 async def test_context_usage_probe_timeout_is_silent_and_cached(monkeypatch):
     import asyncio
 
-    import sofa_harness_claude.sdk_backend as sdk_backend
+    from sofa_harness_claude import sdk_backend
 
     real_wait_for = asyncio.wait_for
     observed_timeouts: list[float] = []
@@ -860,7 +860,7 @@ async def test_context_usage_probe_timeout_is_silent_and_cached(monkeypatch):
         if getattr(code, "co_name", "") == "get_context_usage":
             observed_timeouts.append(timeout)
             awaitable.close()
-            raise asyncio.TimeoutError()
+            raise TimeoutError()
         return await real_wait_for(awaitable, timeout)
 
     monkeypatch.setattr(sdk_backend.asyncio, "wait_for", fake_wait_for)
@@ -1920,7 +1920,7 @@ def test_external_mcp_server_cannot_shadow_host_tool_namespace():
             mcp_servers=[_mcp("acme_ops")],
         )
 
-    params, runtime = _runtime(host_tools=[_host_tool()], mcp_servers=[_mcp("other_server")])
+    _params, runtime = _runtime(host_tools=[_host_tool()], mcp_servers=[_mcp("other_server")])
     assert "nib_host" in runtime.options.mcp_servers
     assert "other_server" in runtime.options.mcp_servers
 

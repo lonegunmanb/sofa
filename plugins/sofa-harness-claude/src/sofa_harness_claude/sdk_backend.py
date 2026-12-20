@@ -6,9 +6,12 @@ import asyncio
 import contextlib
 import copy
 import json
+import logging
 import os
 import re
+import time
 import uuid
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -35,8 +38,10 @@ from sofa_harness_claude.backend import (
     resolve_wire_model,
 )
 from sofa_harness_claude.proxy import AuthProxy
-from sofa_harness_claude.scrub import Scrubber, default_scrubber
+from sofa_harness_claude.scrub import REDACTED, Scrubber, default_scrubber
 from sofa_harness_claude.utf8_guard import sanitize_proto_strings, sanitize_utf8
+
+logger = logging.getLogger(__name__)
 
 PERMISSION_MODE_DEFAULT = "default"
 PERMISSION_MODE_READ_ONLY = "read_only"
@@ -106,6 +111,72 @@ TOOL_ARGUMENT_SUMMARY_MAX_CHARS = 400
 TOOL_RESULT_SUMMARY_MAX_CHARS = 2000
 TOOL_SHELL_OUTPUT_MAX_CHARS = 8000
 TOOL_ARGUMENTS_JSON_MAX_BYTES = 64 * 1024
+WARNING_TEXT_MAX_CHARS = 2000
+STDERR_TAIL_MAX_LINES = 40
+STDERR_WARNING_MIN_INTERVAL_SECONDS = 5.0
+_CREDENTIAL_ARGUMENT_KEYS = frozenset(
+    {
+        "authorization",
+        "proxy_authorization",
+        "authentication",
+        "api_key",
+        "apikey",
+        "x_api_key",
+        "bearer",
+        "bearer_token",
+        "token",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "auth_token",
+        "secret",
+        "client_secret",
+        "password",
+        "passwd",
+        "credential",
+        "credentials",
+        "cookie",
+        "set_cookie",
+    }
+)
+_CREDENTIAL_ARGUMENT_KEY_SUFFIXES = (
+    "_authorization",
+    "_authentication",
+    "_api_key",
+    "_apikey",
+    "_token",
+    "_secret",
+    "_password",
+    "_passwd",
+    "_credential",
+    "_credentials",
+    "_cookie",
+)
+_KEY_NORMALIZER = re.compile(r"[^a-z0-9]+")
+
+
+def _credential_argument_key(key: str) -> bool:
+    normalized = _KEY_NORMALIZER.sub("_", key.strip().lower()).strip("_")
+    return normalized in _CREDENTIAL_ARGUMENT_KEYS or normalized.endswith(
+        _CREDENTIAL_ARGUMENT_KEY_SUFFIXES
+    )
+
+_STDERR_ERROR_PATTERN = re.compile(
+    r"(?i)("
+    r"connect(?:ion)?\s*(?:error|refused|reset|closed|failed|failure)|"
+    r"econn(?:refused|reset|aborted)|enetunreach|ehostunreach|"
+    r"socket\s*(?:hang up|error|closed|reset)|network\s*(?:error|unreachable)|"
+    r"timed?\s*out|timeout|"
+    r"retry(?:ing)?|retries|"
+    r"rate[_\s-]?limit|too\s+many\s+requests|"
+    r"overloaded(?:[_\s-]?error)?|"
+    r"api\s*error|upstream\s*(?:error|failed|unreachable)|"
+    r"proxy\s*(?:error|failed|failure)|fetch\s+failed|"
+    r"(?:http|status(?:\s*code)?|code|error)\s*[:=#]?\s*(?:429|5\d\d)|"
+    r"\b(?:429|500|502|503|504|520|521|522|523|524|529)\b\s*"
+    r"(?:service|bad|internal|gateway|overloaded|too\s+many|error|unavailable|timeout)"
+    r")"
+)
 
 _FILE_PATH_TOOL_NAMES = frozenset(
     {"Read", "Edit", "MultiEdit", "Write", "NotebookRead", "NotebookEdit"}
@@ -115,6 +186,174 @@ _PATTERN_TOOL_NAMES = frozenset({"Grep", "Glob"})
 
 class SDKUnavailableError(RuntimeError):
     """Raised when claude-agent-sdk is not importable in the plugin runtime."""
+
+
+def _bound_warning(
+    scrubber: Scrubber | None,
+    text: str,
+    limit: int = WARNING_TEXT_MAX_CHARS,
+) -> str:
+    value = (scrubber or default_scrubber).scrub(str(text or "")).strip()
+    if len(value) > limit:
+        if limit > 3:
+            value = value[: limit - 3].rstrip() + "..."
+        else:
+            value = value[:limit]
+    return value
+
+
+def stderr_indicates_upstream_error(line: str) -> bool:
+    return bool(_STDERR_ERROR_PATTERN.search(line or ""))
+
+
+_WARNING_SUBTYPE_HINTS = (
+    "retry",
+    "error",
+    "warning",
+    "rate_limit",
+    "rate-limit",
+    "ratelimit",
+    "overload",
+    "timeout",
+    "unavailable",
+)
+_PAYLOAD_WARNING_KEYS = (
+    "message",
+    "error",
+    "detail",
+    "reason",
+    "text",
+    "content",
+    "status",
+    "status_code",
+    "status_message",
+    "attempt",
+    "retry_after",
+    "type",
+)
+_PAYLOAD_WARNING_PATTERN = re.compile(
+    r"(?i)(retry|error|warning|rate[ _-]?limit|too many requests|overloaded|"
+    r"unavailable|timed? out|connection|failed|failure)"
+)
+
+
+def _payload_warning_summary(data: Any) -> str:
+    if isinstance(data, Mapping):
+        parts: list[str] = []
+        for key in _PAYLOAD_WARNING_KEYS:
+            value = data.get(key)
+            if value is None or value == "":
+                continue
+            if isinstance(value, (Mapping, list, tuple)):
+                try:
+                    rendered = json.dumps(value, ensure_ascii=False, default=str)
+                except (TypeError, ValueError):
+                    rendered = str(value)
+            else:
+                rendered = str(value)
+            parts.append(f"{key}: {rendered}")
+        return "; ".join(parts)
+    if data in (None, ""):
+        return ""
+    if isinstance(data, (list, tuple)):
+        return "; ".join(str(entry) for entry in data if entry not in (None, ""))
+    return str(data)
+
+
+def system_message_warning_text(message: Any) -> str | None:
+    subtype = str(getattr(message, "subtype", "") or "")
+    subtype_lower = subtype.lower()
+    payload = _payload_warning_summary(getattr(message, "data", None))
+    subtype_warning = subtype_lower in {"api_retry", "error", "warning"} or any(
+        hint in subtype_lower for hint in _WARNING_SUBTYPE_HINTS
+    )
+    payload_warning = bool(payload and _PAYLOAD_WARNING_PATTERN.search(payload))
+    if not (subtype_warning or payload_warning):
+        return None
+    label = f"claude system {subtype}" if subtype else "claude system message"
+    return f"{label}: {payload}" if payload else label
+
+
+def stream_event_error_text(event: Mapping[str, Any]) -> str | None:
+    if event.get("type") != "error":
+        return None
+    parts: list[str] = []
+    for key in ("message", "error", "detail", "reason", "type"):
+        value = event.get(key)
+        if value in (None, "") or key == "type":
+            continue
+        if isinstance(value, Mapping):
+            inner = _payload_warning_summary(value)
+            if inner:
+                parts.append(inner)
+            elif value:
+                try:
+                    parts.append(json.dumps(value, ensure_ascii=False, default=str))
+                except (TypeError, ValueError):
+                    parts.append(str(value))
+        else:
+            parts.append(str(value))
+    detail = "; ".join(parts)
+    return f"claude stream error: {detail}" if detail else "claude stream error"
+
+
+class RuntimeDiagnostics:
+    """Bounded child-stderr tail plus rate-limited scrubbed warning forwarding."""
+
+    def __init__(
+        self,
+        scrubber: Scrubber | None = None,
+        *,
+        tail: deque[str] | None = None,
+        min_warning_interval: float = STDERR_WARNING_MIN_INTERVAL_SECONDS,
+    ) -> None:
+        self.scrubber = scrubber or default_scrubber
+        self.stderr_tail: deque[str] = tail if tail is not None else deque(maxlen=STDERR_TAIL_MAX_LINES)
+        self._min_warning_interval = min_warning_interval
+        self._last_warning_at: float | None = None
+        self._warning_sink: Callable[[str], Any] | None = None
+
+    def bind_warning_sink(self, sink: Callable[[str], Any] | None) -> None:
+        self._warning_sink = sink
+
+    def emit_warning(self, message: str) -> bool:
+        sink = self._warning_sink
+        if sink is None:
+            return False
+        text = _bound_warning(self.scrubber, message)
+        if not text:
+            return False
+        try:
+            result = sink(text)
+        except Exception:  # noqa: BLE001 - warning delivery must never crash the loop
+            return False
+        return True if result is None else bool(result)
+
+    def handle_stderr(self, line: str) -> None:
+        try:
+            text = _bound_warning(self.scrubber, line)
+            if not text:
+                return
+            self.stderr_tail.append(text)
+            # Supplying options.stderr stops the SDK from inheriting our stderr,
+            # so preserve scrubbed CLI diagnostics in the worker plugin log for
+            # every line, independent of active-turn warning delivery.
+            with contextlib.suppress(Exception):
+                logger.warning("claude stderr: %s", text)
+            if self._warning_sink is None:
+                return
+            if not stderr_indicates_upstream_error(text):
+                return
+            now = time.monotonic()
+            if (
+                self._last_warning_at is not None
+                and now - self._last_warning_at < self._min_warning_interval
+            ):
+                return
+            if self.emit_warning(f"claude stderr: {text}"):
+                self._last_warning_at = now
+        except Exception:  # noqa: BLE001 - stderr callback is awaited by the SDK loop
+            return
 
 
 @dataclass(slots=True)
@@ -128,6 +367,10 @@ class ClaudeRuntime:
     bridge: HostToolBridge | None = None
     reported_window_tokens: int = 0
     effective_auto_compact_limit: int = 0
+    diagnostics: RuntimeDiagnostics | None = None
+    stderr_tail: deque[str] = field(
+        default_factory=lambda: deque(maxlen=STDERR_TAIL_MAX_LINES)
+    )
 
 
 def select_tools(params: SessionOpenParams) -> list[str] | None:
@@ -374,7 +617,7 @@ def _positive_int(value: Any) -> int:
         parsed = int(value)
     except (TypeError, ValueError):
         return 0
-    return parsed if parsed > 0 else 0
+    return max(0, parsed)
 
 
 def resolve_claude_compact_limits(
@@ -499,11 +742,20 @@ def build_claude_runtime(
     # --fork-session." An ordinary resume must let the CLI keep the source id,
     # so `session_id` is pinned only for fresh sessions and native forks.
     pinned_session_id = session_id if (not resume_id or fork_session) else ""
+    scrubber = scrubber or default_scrubber
+    for secret in resolution.secrets:
+        scrubber.register(secret)
+    if resolution.proxy is not None:
+        scrubber.register(resolution.proxy.secret)
+        for value in resolution.proxy.extra_headers.values():
+            scrubber.register(value)
+    diagnostics = RuntimeDiagnostics(scrubber)
     options = sdk.ClaudeAgentOptions(
         cwd=params.working_directory or None,
         model=resolve_wire_model(params) or None,
         system_prompt=params.system_prompt or None,
         env=env,
+        stderr=diagnostics.handle_stderr,
         # Container-root safe: default mode + can_use_tool instead of bypass.
         permission_mode=PERMISSION_MODE_DEFAULT,
         setting_sources=[],
@@ -529,6 +781,8 @@ def build_claude_runtime(
         bridge=bridge,
         reported_window_tokens=reported_window,
         effective_auto_compact_limit=effective_limit,
+        diagnostics=diagnostics,
+        stderr_tail=diagnostics.stderr_tail,
     )
 
 
@@ -792,6 +1046,76 @@ class ClaudeAgentSession:
         self._pending_resume_id: str | None = None
         self._has_started_session = False
         self._observation_queue: asyncio.Queue[Any] | None = None
+        self._warning_tasks: set[asyncio.Task[Any]] = set()
+        diagnostics = getattr(runtime, "diagnostics", None)
+        if diagnostics is None:
+            existing_tail = getattr(runtime, "stderr_tail", None)
+            diagnostics = RuntimeDiagnostics(
+                self._scrubber,
+                tail=existing_tail if isinstance(existing_tail, deque) else None,
+            )
+            with contextlib.suppress(Exception):
+                runtime.diagnostics = diagnostics
+        diagnostics.scrubber = self._scrubber
+        with contextlib.suppress(Exception):
+            runtime.stderr_tail = diagnostics.stderr_tail
+        diagnostics.bind_warning_sink(self._on_runtime_warning)
+        if proxy is not None:
+            setter = getattr(proxy, "set_on_upstream_error", None)
+            if callable(setter):
+                with contextlib.suppress(Exception):
+                    setter(self._on_upstream_error)
+            elif hasattr(proxy, "on_upstream_error"):
+                with contextlib.suppress(Exception):
+                    proxy.on_upstream_error = self._on_upstream_error
+
+    # ---- session warnings -------------------------------------------------
+    async def _emit_warning(
+        self, message: str, callbacks: TurnCallbacks | None = None
+    ) -> None:
+        callbacks = callbacks or self._callbacks
+        if callbacks is None:
+            return
+        text = _bound_warning(self._scrubber, message)
+        if not text:
+            return
+        try:
+            await callbacks.emit_event(
+                _event(harness_pb2.SESSION_EVENT_KIND_SESSION_WARNING, text=text)
+            )
+        except Exception:  # noqa: BLE001 - warnings must never crash a turn
+            return
+
+    async def _on_upstream_error(self, message: str) -> None:
+        await self._emit_warning(f"claude proxy warning: {message}")
+
+    def _on_runtime_warning(self, message: str) -> bool:
+        if self._callbacks is None:
+            return False
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        try:
+            task = loop.create_task(self._emit_warning(message))
+        except Exception:  # noqa: BLE001 - stderr hooks must never crash the SDK loop
+            return False
+        self._warning_tasks.add(task)
+        task.add_done_callback(self._warning_tasks.discard)
+        return True
+
+    async def _drain_warning_tasks(self) -> None:
+        while True:
+            pending = [task for task in self._warning_tasks if not task.done()]
+            if not pending:
+                break
+            await asyncio.gather(*pending, return_exceptions=True)
+        for task in list(self._warning_tasks):
+            if task.done():
+                self._warning_tasks.discard(task)
+
+    async def drain_warnings(self) -> None:
+        await self._drain_warning_tasks()
 
     # ---- hooks -----------------------------------------------------------
     def _display_name(self, tool_name: str) -> str:
@@ -914,29 +1238,39 @@ class ClaudeAgentSession:
     def _scrub_json_value(self, value: Any) -> Any:
         if isinstance(value, str):
             return self._scrubber.scrub(value)
-        if isinstance(value, dict):
-            return {
-                (self._scrubber.scrub(str(key)) if isinstance(key, str) else key): self._scrub_json_value(entry)
-                for key, entry in value.items()
-            }
+        if isinstance(value, Mapping):
+            redacted: dict[Any, Any] = {}
+            for key, entry in value.items():
+                if isinstance(key, str):
+                    clean_key = self._scrubber.scrub(key)
+                    redacted[clean_key] = (
+                        REDACTED if _credential_argument_key(key) else self._scrub_json_value(entry)
+                    )
+                else:
+                    redacted[key] = self._scrub_json_value(entry)
+            return redacted
         if isinstance(value, (list, tuple)):
             return [self._scrub_json_value(entry) for entry in value]
         return value
 
     def _arguments_json(self, arguments: Any, summary: str) -> bytes:
         payload = arguments if arguments is not None else {}
+        safe_summary = self._scrubber.scrub(str(summary or ""))
         try:
-            raw = json.dumps(
+            encoded = json.dumps(
                 self._scrub_json_value(payload), ensure_ascii=False, separators=(",", ":")
-            )
-        except (TypeError, ValueError):
-            raw = json.dumps({"summary": summary}, ensure_ascii=False)
-        scrubbed = self._scrubber.scrub(raw).encode("utf-8")
-        if len(scrubbed) > TOOL_ARGUMENTS_JSON_MAX_BYTES:
-            return self._scrubber.scrub(
-                json.dumps({"summary": summary, "truncated": True}, ensure_ascii=False)
             ).encode("utf-8")
-        return scrubbed
+        except (TypeError, ValueError, UnicodeEncodeError):
+            encoded = json.dumps(
+                {"summary": safe_summary}, ensure_ascii=False, separators=(",", ":")
+            ).encode("utf-8")
+        if len(encoded) > TOOL_ARGUMENTS_JSON_MAX_BYTES:
+            return json.dumps(
+                {"summary": safe_summary, "truncated": True},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        return encoded
 
     async def _emit_tool_start(self, tool_use_id: str, tool_name: str, arguments: Any) -> None:
         callbacks = self._callbacks
@@ -1091,7 +1425,7 @@ class ClaudeAgentSession:
             usage = await asyncio.wait_for(
                 get_context_usage(), timeout=CONTEXT_USAGE_PROBE_TIMEOUT_SECONDS
             )
-        except Exception:
+        except Exception:  # noqa: BLE001 - optional context probe must not fail turn
             return
         if usage is None:
             return
@@ -1147,6 +1481,8 @@ class ClaudeAgentSession:
                 await self.reset_after_abort()
                 raise
             finally:
+                with contextlib.suppress(BaseException):
+                    await self._drain_warning_tasks()
                 self._callbacks = None
                 self._compaction_emitted = False
                 if self._bridge is not None:
@@ -1188,6 +1524,11 @@ class ClaudeAgentSession:
                 message_id = message_id or f"msg-{uuid.uuid4().hex[:12]}"
                 parent_tool_use_id = getattr(message, "parent_tool_use_id", None)
                 is_subagent = parent_tool_use_id is not None
+                assistant_error = getattr(message, "error", None)
+                if assistant_error:
+                    await self._emit_warning(
+                        f"claude assistant error: {assistant_error}", callbacks
+                    )
                 if not is_subagent:
                     await callbacks.emit_event(
                         _event(
@@ -1240,6 +1581,10 @@ class ClaudeAgentSession:
             elif _is_sdk_instance(message, sdk, "SystemMessage") or name == "SystemMessage":
                 if getattr(message, "subtype", "") == "compact_boundary":
                     await self._emit_compaction_completed()
+                else:
+                    warning = system_message_warning_text(message)
+                    if warning:
+                        await self._emit_warning(warning, callbacks)
 
         worker_task = asyncio.get_running_loop().create_task(_observation_worker())
         self._observation_queue = observation_queue
@@ -1275,6 +1620,8 @@ class ClaudeAgentSession:
                 worker_task.cancel()
                 with contextlib.suppress(BaseException):
                     await worker_task
+            with contextlib.suppress(BaseException):
+                await self._drain_warning_tasks()
 
     async def _maybe_emit_context_pressure(
         self, message: Any, message_id: str, callbacks: TurnCallbacks
@@ -1350,6 +1697,10 @@ class ClaudeAgentSession:
     async def _emit_stream_event(self, message: Any, callbacks: TurnCallbacks) -> None:
         event = getattr(message, "event", None) or {}
         if not isinstance(event, dict):
+            return
+        error_text = stream_event_error_text(event)
+        if error_text:
+            await self._emit_warning(error_text, callbacks)
             return
         if event.get("type") != "content_block_delta":
             return

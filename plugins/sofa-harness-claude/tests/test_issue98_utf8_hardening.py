@@ -6,7 +6,6 @@ import asyncio
 import json
 from types import SimpleNamespace
 
-import pytest
 from conftest import open_params
 from nib_harness_sdk import harness_pb2
 

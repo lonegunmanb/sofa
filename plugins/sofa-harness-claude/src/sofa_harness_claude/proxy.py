@@ -12,18 +12,23 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import secrets
 import socket
+from collections.abc import Callable
+from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
 
 from sofa_harness_claude.auth import ProxyConfig
+from sofa_harness_claude.scrub import Scrubber
 
 LOOPBACK_HOST = "127.0.0.1"
 CAPABILITY_PATH_PREFIX = "/s/"
 MAX_HEADER_BYTES = 64 * 1024
 MAX_BUFFERED_BODY_BYTES = 32 * 1024 * 1024
+MAX_WARNING_CHARS = 2000
 
 HOP_BY_HOP_HEADERS = {
     "connection",
@@ -49,12 +54,41 @@ STRIPPED_RESPONSE_HEADERS = HOP_BY_HOP_HEADERS | {"content-length"}
 class AuthProxy:
     """Capability-scoped loopback proxy that injects the real Anthropic credentials."""
 
-    def __init__(self, config: ProxyConfig, capability_token: str | None = None) -> None:
+    def __init__(
+        self,
+        config: ProxyConfig,
+        capability_token: str | None = None,
+        on_upstream_error: Callable[[str], Any] | None = None,
+    ) -> None:
         self._config = config
         self._cap = capability_token or secrets.token_hex(16)
         self._server: asyncio.AbstractServer | None = None
         self._client: httpx.AsyncClient | None = None
         self._port = 0
+        self.on_upstream_error = on_upstream_error
+        self._scrubber = Scrubber()
+        self._scrubber.register(config.secret)
+        for value in config.extra_headers.values():
+            self._scrubber.register(value)
+
+    def set_on_upstream_error(self, callback: Callable[[str], Any] | None) -> None:
+        self.on_upstream_error = callback
+
+    async def _notify_upstream_error(self, message: str) -> None:
+        callback = self.on_upstream_error
+        if callback is None:
+            return
+        try:
+            text = self._scrubber.scrub(str(message or "")).strip()
+            if len(text) > MAX_WARNING_CHARS:
+                text = text[: MAX_WARNING_CHARS - 3].rstrip() + "..."
+            if not text:
+                return
+            result = callback(text)
+            if inspect.isawaitable(result):
+                await result
+        except Exception:  # noqa: BLE001 - warnings must never break proxying
+            return
 
     @property
     def capability_token(self) -> str:
@@ -143,6 +177,13 @@ class AuthProxy:
         request_headers = httpx.Headers(outgoing)
         try:
             async with client.stream(method, url, headers=request_headers, content=body) as upstream:
+                status_code = upstream.status_code
+                if status_code == 429 or 500 <= status_code < 600:
+                    reason = (upstream.reason_phrase or "").strip()
+                    detail = f"upstream HTTP {status_code}"
+                    if reason:
+                        detail = f"{detail} {reason}"
+                    await self._notify_upstream_error(detail)
                 # Constraint 1: a 3xx is relayed verbatim, never followed.
                 status_line = f"HTTP/1.1 {upstream.status_code} {upstream.reason_phrase}\r\n".encode(
                     "latin-1", errors="replace"
@@ -166,6 +207,9 @@ class AuthProxy:
                 writer.write(b"0\r\n\r\n")
                 await writer.drain()
         except httpx.HTTPError as exc:
+            await self._notify_upstream_error(
+                f"upstream request failed: {type(exc).__name__}: {exc}"
+            )
             await _write_simple(writer, 502, f"upstream error: {type(exc).__name__}".encode())
 
 
