@@ -63,7 +63,7 @@ func assertNoPreemptSignal(t *testing.T, gates *GateController) {
 
 func TestGateControllerEventFallbackNeverStealsInFlightReservation(t *testing.T) {
 	ctx := context.Background()
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		WorkspaceProbe:          &scriptedDigestProbe{digest: "snap-1"},
 		ReadOnlyCallCap:         10,
 		SupportsPostToolContext: true,
@@ -104,7 +104,7 @@ func TestGateControllerEventFallbackNeverStealsInFlightReservation(t *testing.T)
 
 func TestWatermarkHandoff_PostCheckpointDenialsUseReadyMessageForReadAndWrite(t *testing.T) {
 	ctx := context.Background()
-	gates := NewGateController(GateControllerConfig{SessionRole: "worker"})
+	gates := newTestGateController(GateControllerConfig{SessionRole: "worker"})
 	gates.BeginTurn()
 	gates.mu.Lock()
 	gates.handoffDraining = true
@@ -141,7 +141,7 @@ func TestWatermarkHandoff_PostCheckpointDenialsUseReadyMessageForReadAndWrite(t 
 }
 
 func TestHostToolCompletionGate_InFlightRejectionIncludesToolDiagnostic(t *testing.T) {
-	gates := NewGateController(GateControllerConfig{SessionRole: "worker"})
+	gates := newTestGateController(GateControllerConfig{SessionRole: "worker"})
 	gates.turnGate.addPreToolSlot(context.Background(), runtime.PreToolUseInput{
 		ToolCallID: "call-shell",
 		ToolName:   "shell",
@@ -164,7 +164,7 @@ func TestGateToolFamilyIncludesShellAliases(t *testing.T) {
 
 func TestGateControllerAdvisoryPreservedWithoutPostToolContext(t *testing.T) {
 	ctx := context.Background()
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		ReadOnlyCallCap:         11,
 		SupportsPostToolContext: false,
 		DenyFeedbackMode:        runtime.DenyFeedbackInline,
@@ -203,7 +203,7 @@ func TestGateControllerAdvisoryPreservedWithoutPostToolContext(t *testing.T) {
 
 func TestGateControllerAdvisoryPreservedOnDuplicateAllowWithoutPostToolContext(t *testing.T) {
 	ctx := context.Background()
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		SupportsPostToolContext: false,
 		DenyFeedbackMode:        runtime.DenyFeedbackInline,
 	})
@@ -235,7 +235,7 @@ func TestGateControllerDenyFoldsAdditionalContextAfterBlindDenyRecording(t *test
 	ctx := context.Background()
 	item := HumanInterjection{Message: "please pause and call sofa_checkpoint"}
 	hooks := &scriptedInterjectionHooks{items: []HumanInterjection{item}}
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		Hooks:            hooks,
 		DenyFeedbackMode: runtime.DenyFeedbackBlind,
 	})
@@ -266,7 +266,7 @@ func TestGateControllerDenyFoldDeduplicatesExistingContext(t *testing.T) {
 	ctx := context.Background()
 	item := HumanInterjection{Message: "same human question"}
 	interjectionCtx := formatInterjectionsContext([]HumanInterjection{item})
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		Hooks:            &scriptedInterjectionHooks{items: []HumanInterjection{item}},
 		DenyFeedbackMode: runtime.DenyFeedbackInline,
 	})
@@ -289,7 +289,7 @@ func TestGateControllerDenyFoldDeduplicatesExistingContext(t *testing.T) {
 
 func TestGateControllerInlineDenyDeliversPendingAdvisoryWithoutPostToolContext(t *testing.T) {
 	ctx := context.Background()
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		Hooks:                   failingInterjectionHooks{err: errors.New("drain offline")},
 		SupportsPostToolContext: false,
 		DenyFeedbackMode:        runtime.DenyFeedbackInline,
@@ -322,7 +322,7 @@ func TestGateControllerFailingVerifierExitCodeRefillsOnce(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			gates := NewGateController(GateControllerConfig{
+			gates := newTestGateController(GateControllerConfig{
 				WorkspaceProbe:          &scriptedDigestProbe{digest: "snap"},
 				ReadOnlyCallCap:         1,
 				SupportsPostToolContext: true,
@@ -365,7 +365,7 @@ func TestGateControllerFailingVerifierExitCodeRefillsOnce(t *testing.T) {
 
 func TestGateControllerEventFirstFailingVerifierKeepsQualifiedRefill(t *testing.T) {
 	ctx := context.Background()
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		WorkspaceProbe:          &scriptedDigestProbe{digest: "snap"},
 		ReadOnlyCallCap:         1,
 		SupportsPostToolContext: true,
@@ -411,7 +411,7 @@ func TestGateControllerEventFirstFailingVerifierKeepsQualifiedRefill(t *testing.
 
 func TestGateControllerEventFirstUnqualifiedFailureThenQualifiedDefinitiveRefills(t *testing.T) {
 	ctx := context.Background()
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		WorkspaceProbe:          &scriptedDigestProbe{digest: "snap"},
 		ReadOnlyCallCap:         1,
 		SupportsPostToolContext: true,
@@ -459,7 +459,7 @@ func TestGateControllerEventFirstUnqualifiedFailureThenQualifiedDefinitiveRefill
 
 func TestGateControllerScratchpadExemptionSkipsBudgetAndHandoff(t *testing.T) {
 	ctx := context.Background()
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		WorkspaceProbe:          &scriptedDigestProbe{digest: "snap-1"},
 		ReadOnlyCallCap:         10,
 		SupportsPostToolContext: true,
@@ -517,7 +517,7 @@ func TestGateControllerScratchpadExemptionSkipsBudgetAndHandoff(t *testing.T) {
 
 func TestGateControllerScratchpadZeroTokenDoesNotSpendProbation(t *testing.T) {
 	ctx := context.Background()
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		WorkspaceProbe:          &scriptedDigestProbe{digest: "snap-1"},
 		ReadOnlyCallCap:         1,
 		SupportsPostToolContext: true,
@@ -567,7 +567,7 @@ func TestGateControllerScratchpadZeroTokenDoesNotSpendProbation(t *testing.T) {
 func TestGateControllerScratchpadResetsOnDigestChange(t *testing.T) {
 	ctx := context.Background()
 	probe := &scriptedDigestProbe{digest: "snap-1"}
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		WorkspaceProbe:          probe,
 		ReadOnlyCallCap:         10,
 		SupportsPostToolContext: true,
@@ -626,7 +626,7 @@ func TestGateControllerScratchpadResetsOnDigestChange(t *testing.T) {
 
 func TestGateControllerScratchpadAtZeroGraceDoesNotForceHandoff(t *testing.T) {
 	ctx := context.Background()
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		WorkspaceProbe:          &scriptedDigestProbe{digest: "snap-1"},
 		ReadOnlyCallCap:         10,
 		SupportsPostToolContext: true,
@@ -659,7 +659,7 @@ func TestGateControllerScratchpadAtZeroGraceDoesNotForceHandoff(t *testing.T) {
 func TestGateControllerScratchpadDoesNotBypassHardGates(t *testing.T) {
 	ctx := context.Background()
 	t.Run("gate 2 checkpoint", func(t *testing.T) {
-		gates := NewGateController(GateControllerConfig{SupportsPostToolContext: true})
+		gates := newTestGateController(GateControllerConfig{SupportsPostToolContext: true})
 		gates.mu.Lock()
 		gates.checkpointPending = true
 		gates.mu.Unlock()
@@ -673,7 +673,7 @@ func TestGateControllerScratchpadDoesNotBypassHardGates(t *testing.T) {
 		assert.Contains(t, out.DenyReason, "checkpoint")
 	})
 	t.Run("gate 2b pause", func(t *testing.T) {
-		gates := NewGateController(GateControllerConfig{
+		gates := newTestGateController(GateControllerConfig{
 			PauseRequested: func() bool { return true },
 		})
 		out, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
@@ -686,7 +686,7 @@ func TestGateControllerScratchpadDoesNotBypassHardGates(t *testing.T) {
 		assert.Contains(t, out.DenyReason, "pause")
 	})
 	t.Run("gate 3 round complete", func(t *testing.T) {
-		gates := NewGateController(GateControllerConfig{})
+		gates := newTestGateController(GateControllerConfig{})
 		gates.mu.Lock()
 		gates.roundComplete = true
 		gates.mu.Unlock()
@@ -700,7 +700,7 @@ func TestGateControllerScratchpadDoesNotBypassHardGates(t *testing.T) {
 		assert.Contains(t, out.DenyReason, "round already complete")
 	})
 	t.Run("negotiation lock", func(t *testing.T) {
-		gates := NewGateController(GateControllerConfig{})
+		gates := newTestGateController(GateControllerConfig{})
 		gates.SetNegotiationOnly(true)
 		out, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
 			ToolCallID: "scratch-negotiation",
@@ -715,7 +715,7 @@ func TestGateControllerScratchpadDoesNotBypassHardGates(t *testing.T) {
 
 func TestGateControllerGate1ReadAndScratchpadAllowance(t *testing.T) {
 	ctx := context.Background()
-	gates := NewGateController(GateControllerConfig{SupportsPostToolContext: true})
+	gates := newTestGateController(GateControllerConfig{SupportsPostToolContext: true})
 	gates.mu.Lock()
 	gates.mustPauseForHuman = true
 	gates.mu.Unlock()
@@ -752,7 +752,7 @@ func TestGateControllerGate1ReadAndScratchpadAllowance(t *testing.T) {
 
 func TestGateControllerStopShellToolAtZeroTokensStillCountsCall(t *testing.T) {
 	ctx := context.Background()
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		WorkspaceProbe:          &scriptedDigestProbe{digest: "snap-1"},
 		ReadOnlyCallCap:         1,
 		SupportsPostToolContext: true,
@@ -813,7 +813,7 @@ func newSlice238Gate(cfg GateControllerConfig) *GateController {
 	if cfg.FlushHook == nil {
 		cfg.FlushHook = func(context.Context) error { return nil }
 	}
-	return NewGateController(cfg)
+	return newTestGateController(cfg)
 }
 
 func TestSlice238ReadOnlyExecModes(t *testing.T) {

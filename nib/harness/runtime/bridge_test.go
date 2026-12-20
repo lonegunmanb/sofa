@@ -22,12 +22,12 @@ import (
 	"time"
 
 	"github.com/hashicorp/go-plugin/runner"
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
 	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
 	mcppkg "github.com/lonegunmanb/sofa/nib/mcp"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -63,7 +63,7 @@ func TestLocalLoopbackBridgeAllRPCsAndSecurity(t *testing.T) {
 	caps, err := opener.Capabilities(t.Context())
 	require.NoError(t, err)
 	assert.Equal(t, "loopback", caps.HarnessName)
-	assert.Equal(t, uint32(1), caps.ProtocolVersion)
+	assert.Equal(t, uint32(2), caps.ProtocolVersion)
 	assert.Equal(t, []string{"openai", "azure", "anthropic"}, caps.SupportedProviderTypes)
 	assert.True(t, caps.SupportsSessionResume)
 	assert.True(t, caps.SupportsMCPServers)
@@ -394,10 +394,10 @@ func assertRogueClientsRejected(t *testing.T, addr net.Addr) {
 	plainConn, err := grpc.NewClient("passthrough:///rogue", dialOpt, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	defer func() { _ = plainConn.Close() }()
-	plainClient := harnessv1.NewAgentHarnessClient(plainConn)
+	plainClient := harnessv2.NewAgentHarnessClient(plainConn)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_, err = plainClient.GetCapabilities(ctx, &harnessv1.GetCapabilitiesRequest{})
+	_, err = plainClient.GetCapabilities(ctx, &harnessv2.GetCapabilitiesRequest{})
 	require.Error(t, err, "plaintext client must be rejected by AutoMTLS server")
 
 	// 2. TLS client presenting a rogue self-signed client certificate must fail mTLS verification.
@@ -411,10 +411,10 @@ func assertRogueClientsRejected(t *testing.T, addr net.Addr) {
 	tlsConn, err := grpc.NewClient("passthrough:///rogue-tls", dialOpt, grpc.WithTransportCredentials(credentials.NewTLS(rogueTLS)))
 	require.NoError(t, err)
 	defer func() { _ = tlsConn.Close() }()
-	tlsClient := harnessv1.NewAgentHarnessClient(tlsConn)
+	tlsClient := harnessv2.NewAgentHarnessClient(tlsConn)
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel2()
-	_, err = tlsClient.GetCapabilities(ctx2, &harnessv1.GetCapabilitiesRequest{})
+	_, err = tlsClient.GetCapabilities(ctx2, &harnessv2.GetCapabilitiesRequest{})
 	require.Error(t, err, "rogue self-signed client cert must be rejected at mTLS handshake")
 }
 
@@ -530,15 +530,31 @@ func TestMaterializeMissingSecretErrors(t *testing.T) {
 }
 
 type failingSendMockClient struct {
-	harnessv1.AgentHarnessClient
+	harnessv2.AgentHarnessClient
 	sendErr error
 }
 
-func (m *failingSendMockClient) OpenSession(_ context.Context, req *harnessv1.OpenSessionRequest, _ ...grpc.CallOption) (*harnessv1.OpenSessionResponse, error) {
-	return &harnessv1.OpenSessionResponse{SessionId: req.GetSessionId()}, nil
+func (m *failingSendMockClient) GetCapabilities(
+	context.Context,
+	*harnessv2.GetCapabilitiesRequest,
+	...grpc.CallOption,
+) (*harnessv2.GetCapabilitiesResponse, error) {
+	return &harnessv2.GetCapabilitiesResponse{
+		HarnessName:     "failing-send",
+		ProtocolVersion: 2,
+		BuiltinTools: []*harnessv2.BuiltinToolSpec{{
+			Name:               "bash",
+			Category:           harnessv2.ToolCategory_TOOL_CATEGORY_EXEC,
+			ExpectsStreamStart: true,
+		}},
+	}, nil
 }
 
-func (m *failingSendMockClient) RunTurn(ctx context.Context, _ ...grpc.CallOption) (grpc.BidiStreamingClient[harnessv1.HostTurnFrame, harnessv1.PluginTurnFrame], error) {
+func (m *failingSendMockClient) OpenSession(_ context.Context, req *harnessv2.OpenSessionRequest, _ ...grpc.CallOption) (*harnessv2.OpenSessionResponse, error) {
+	return &harnessv2.OpenSessionResponse{SessionId: req.GetSessionId()}, nil
+}
+
+func (m *failingSendMockClient) RunTurn(ctx context.Context, _ ...grpc.CallOption) (grpc.BidiStreamingClient[harnessv2.HostTurnFrame, harnessv2.PluginTurnFrame], error) {
 	return &failingSendMockStream{ctx: ctx, sendErr: m.sendErr}, nil
 }
 
@@ -548,7 +564,7 @@ type failingSendMockStream struct {
 	recvCount int
 }
 
-func (s *failingSendMockStream) Send(frame *harnessv1.HostTurnFrame) error {
+func (s *failingSendMockStream) Send(frame *harnessv2.HostTurnFrame) error {
 	// Allow initial StartTurnRequest; fail on InvokeHostToolResponse.
 	if frame.GetInvokeHostToolResponse() != nil {
 		return s.sendErr
@@ -556,12 +572,12 @@ func (s *failingSendMockStream) Send(frame *harnessv1.HostTurnFrame) error {
 	return nil
 }
 
-func (s *failingSendMockStream) Recv() (*harnessv1.PluginTurnFrame, error) {
+func (s *failingSendMockStream) Recv() (*harnessv2.PluginTurnFrame, error) {
 	if s.recvCount == 0 {
 		s.recvCount++
-		return &harnessv1.PluginTurnFrame{
-			Payload: &harnessv1.PluginTurnFrame_InvokeHostTool{
-				InvokeHostTool: &harnessv1.InvokeHostToolRequest{
+		return &harnessv2.PluginTurnFrame{
+			Payload: &harnessv2.PluginTurnFrame_InvokeHostTool{
+				InvokeHostTool: &harnessv2.InvokeHostToolRequest{
 					ToolCallId:    "tc-fail-send",
 					ToolName:      "echo_host",
 					ArgumentsJson: []byte(`{}`),
@@ -781,7 +797,7 @@ func TestExecContainerOpenerWindowsTCP(t *testing.T) {
 	assert.Equal(t, "tcp", revNet)
 	assert.Equal(t, "127.0.0.1:19500", revAddr)
 
-	// The real harness handshake advertises 0.0.0.0:19500 (pkg/harnessplugin) or [::1]:19500,
+	// The real harness handshake advertises 0.0.0.0:19500 (nib/sdk/go) or [::1]:19500,
 	// so the wildcard and IPv6 loopback forms must translate to the published host port.
 	for _, wildcardAddr := range []string{"0.0.0.0:19500", "[::1]:19500", "[::]:19500", ":19500"} {
 		gotNet, gotAddr, gotErr := translator.PluginToHost("tcp", wildcardAddr)

@@ -125,15 +125,14 @@ type GateControllerConfig struct {
 	SupportsPostToolContext bool
 	// DenyFeedbackMode controls whether pending advisories can be attached to PreToolUse deny output.
 	DenyFeedbackMode runtime.DenyFeedbackMode
-	// BuiltinTools is the v2 handshake builtin tool manifest. When empty and
-	// ProtocolVersion < 2 a transitional legacy classification table is used.
+	// BuiltinTools is the v2 handshake builtin tool manifest.
 	BuiltinTools []runtime.BuiltinToolSpec
 	// ReadOnlyExecMode grades exec execution in read-only sessions: deny
 	// (default), allow, or pure_read_only.
 	ReadOnlyExecMode domain.ReadOnlyExecMode
 	// FlushHook is invoked at host-tool drain barriers before checking activeNonHost.
 	FlushHook runtime.FlushFunc
-	// ProtocolVersion selects the v2 strict tool manifest when >= 2.
+	// ProtocolVersion must be 2 (nib.harness.v2); v1 manifests are unsupported.
 	ProtocolVersion uint32
 }
 

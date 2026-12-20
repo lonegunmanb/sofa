@@ -15,7 +15,7 @@ import (
 
 	"google.golang.org/grpc/metadata"
 
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 )
 
 // fakeExecEnv marks the re-executed test binary as the fake codex app server.
@@ -356,6 +356,8 @@ func runFakeAppServer() {
 					_ = json.Unmarshal(frame.Params, &params)
 					state.logEvent("turn/steer:" + params.ThreadID)
 					writeFrame(map[string]any{"id": frame.ID, "result": map[string]any{}})
+				case "thread/loaded/list":
+					writeFrame(map[string]any{"id": frame.ID, "result": map[string]any{"data": []any{}}})
 				default:
 					writeFrame(map[string]any{"id": frame.ID, "error": map[string]any{
 						"code": -32601, "message": "unsupported: " + frame.Method}})
@@ -984,24 +986,24 @@ func waitForFakeGate(path string) {
 type fakeStream struct {
 	ctx context.Context
 
-	in   chan *harnessv1.HostTurnFrame
-	sent chan *harnessv1.PluginTurnFrame
+	in   chan *harnessv2.HostTurnFrame
+	sent chan *harnessv2.PluginTurnFrame
 }
 
 func newFakeStream(ctx context.Context) *fakeStream {
 	return &fakeStream{
 		ctx:  ctx,
-		in:   make(chan *harnessv1.HostTurnFrame, 16),
-		sent: make(chan *harnessv1.PluginTurnFrame, 256),
+		in:   make(chan *harnessv2.HostTurnFrame, 16),
+		sent: make(chan *harnessv2.PluginTurnFrame, 256),
 	}
 }
 
-func (f *fakeStream) Send(frame *harnessv1.PluginTurnFrame) error {
+func (f *fakeStream) Send(frame *harnessv2.PluginTurnFrame) error {
 	f.sent <- frame
 	return nil
 }
 
-func (f *fakeStream) Recv() (*harnessv1.HostTurnFrame, error) {
+func (f *fakeStream) Recv() (*harnessv2.HostTurnFrame, error) {
 	frame, ok := <-f.in
 	if !ok {
 		return nil, io.EOF
@@ -1017,9 +1019,9 @@ func (f *fakeStream) SendMsg(any) error            { return nil }
 func (f *fakeStream) RecvMsg(any) error            { return nil }
 
 // collect reads plugin frames until the turn result arrives.
-func (f *fakeStream) collect(t *testing.T) ([]*harnessv1.PluginTurnFrame, *harnessv1.TurnResult) {
+func (f *fakeStream) collect(t *testing.T) ([]*harnessv2.PluginTurnFrame, *harnessv2.TurnResult) {
 	t.Helper()
-	var frames []*harnessv1.PluginTurnFrame
+	var frames []*harnessv2.PluginTurnFrame
 	deadline := time.After(30 * time.Second)
 	for {
 		select {
@@ -1035,7 +1037,7 @@ func (f *fakeStream) collect(t *testing.T) ([]*harnessv1.PluginTurnFrame, *harne
 }
 
 // waitFrame reads plugin frames until match reports true.
-func (f *fakeStream) waitFrame(t *testing.T, match func(*harnessv1.PluginTurnFrame) bool) *harnessv1.PluginTurnFrame {
+func (f *fakeStream) waitFrame(t *testing.T, match func(*harnessv2.PluginTurnFrame) bool) *harnessv2.PluginTurnFrame {
 	t.Helper()
 	deadline := time.After(30 * time.Second)
 	for {

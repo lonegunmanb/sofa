@@ -37,6 +37,7 @@ func (s *emittingSession) RunTurn(_ context.Context, _ string, emit func(harness
 
 func (s *emittingSession) Abort(_ context.Context) error  { return nil }
 func (s *emittingSession) Resume(_ context.Context) error { return nil }
+func (s *emittingSession) Flush(_ context.Context) error  { return nil }
 
 func (s *emittingSession) ReadMCPResource(_ context.Context, _, _ string) ([]harnessruntime.MCPResourceContent, error) {
 	return nil, nil

@@ -106,7 +106,7 @@ func runSlice238QCCase(t *testing.T, tc slice238QCCase) {
 			return nil
 		}
 	}
-	g := NewGateController(cfg)
+	g := newTestGateController(cfg)
 	t.Cleanup(func() {
 		if g.turnGate != nil && g.turnGate.actor != nil {
 			g.turnGate.actor.Close()

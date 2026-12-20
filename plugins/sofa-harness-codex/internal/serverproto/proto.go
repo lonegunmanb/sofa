@@ -24,6 +24,7 @@ type Request struct {
 	CommandPreview string          `json:"command_preview,omitempty"`
 	ExitCode       int32           `json:"exit_code,omitempty"`
 	HasExitCode    bool            `json:"has_exit_code,omitempty"`
+	SessionID      string          `json:"session_id,omitempty"`
 }
 
 // Tool describes a host tool for MCP discovery.

@@ -12,8 +12,8 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -34,28 +34,40 @@ func utf16LEDiagnostic(s string) string {
 // utf8RecordingHarness is a real in-memory AgentHarness server: it requests a host tool, then a
 // non-host pre-tool-use decision, and keeps the frames the host actually marshaled back.
 type utf8RecordingHarness struct {
-	harnessv1.UnimplementedAgentHarnessServer
+	harnessv2.UnimplementedAgentHarnessServer
 
-	startTurn       *harnessv1.StartTurnRequest
-	toolResponse    *harnessv1.InvokeHostToolResponse
-	preToolDecision *harnessv1.PreToolUseDecision
-	postToolAck     *harnessv1.PostToolUseAck
+	startTurn       *harnessv2.StartTurnRequest
+	toolResponse    *harnessv2.InvokeHostToolResponse
+	preToolDecision *harnessv2.PreToolUseDecision
+	postToolAck     *harnessv2.PostToolUseAck
 }
 
-func (h *utf8RecordingHarness) OpenSession(_ context.Context, req *harnessv1.OpenSessionRequest) (*harnessv1.OpenSessionResponse, error) {
-	return &harnessv1.OpenSessionResponse{SessionId: req.GetSessionId()}, nil
+func (h *utf8RecordingHarness) GetCapabilities(context.Context, *harnessv2.GetCapabilitiesRequest) (*harnessv2.GetCapabilitiesResponse, error) {
+	return &harnessv2.GetCapabilitiesResponse{
+		HarnessName:     "utf8-recording",
+		ProtocolVersion: 2,
+		BuiltinTools: []*harnessv2.BuiltinToolSpec{{
+			Name:               "bash",
+			Category:           harnessv2.ToolCategory_TOOL_CATEGORY_EXEC,
+			ExpectsStreamStart: true,
+		}},
+	}, nil
 }
 
-func (h *utf8RecordingHarness) RunTurn(stream grpc.BidiStreamingServer[harnessv1.HostTurnFrame, harnessv1.PluginTurnFrame]) error {
+func (h *utf8RecordingHarness) OpenSession(_ context.Context, req *harnessv2.OpenSessionRequest) (*harnessv2.OpenSessionResponse, error) {
+	return &harnessv2.OpenSessionResponse{SessionId: req.GetSessionId()}, nil
+}
+
+func (h *utf8RecordingHarness) RunTurn(stream grpc.BidiStreamingServer[harnessv2.HostTurnFrame, harnessv2.PluginTurnFrame]) error {
 	frame, err := stream.Recv()
 	if err != nil {
 		return err
 	}
 	h.startTurn = frame.GetStartTurn()
 
-	if err := stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_InvokeHostTool{
-			InvokeHostTool: &harnessv1.InvokeHostToolRequest{
+	if err := stream.Send(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_InvokeHostTool{
+			InvokeHostTool: &harnessv2.InvokeHostToolRequest{
 				ToolCallId:    "tc-utf8",
 				ToolName:      "echo_host",
 				ArgumentsJson: []byte(`{}`),
@@ -69,9 +81,9 @@ func (h *utf8RecordingHarness) RunTurn(stream grpc.BidiStreamingServer[harnessv1
 	}
 	h.toolResponse = frame.GetInvokeHostToolResponse()
 
-	if err := stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_PreToolUse{
-			PreToolUse: &harnessv1.PreToolUseRequest{
+	if err := stream.Send(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_PreToolUse{
+			PreToolUse: &harnessv2.PreToolUseRequest{
 				HookCallId: "hook-utf8",
 				ToolCallId: "tc-write",
 				ToolName:   "write_file",
@@ -85,9 +97,9 @@ func (h *utf8RecordingHarness) RunTurn(stream grpc.BidiStreamingServer[harnessv1
 	}
 	h.preToolDecision = frame.GetPreToolUseDecision()
 
-	if err := stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_PostToolUse{
-			PostToolUse: &harnessv1.PostToolUseRequest{
+	if err := stream.Send(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_PostToolUse{
+			PostToolUse: &harnessv2.PostToolUseRequest{
 				HookCallId:   "post-hook-utf8",
 				ToolCallId:   "tc-write",
 				ToolName:     "write_file",
@@ -103,9 +115,9 @@ func (h *utf8RecordingHarness) RunTurn(stream grpc.BidiStreamingServer[harnessv1
 	}
 	h.postToolAck = frame.GetPostToolUseAck()
 
-	return stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_TurnResult{
-			TurnResult: &harnessv1.TurnResult{TurnId: "turn-utf8", FinalContent: "done"},
+	return stream.Send(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_TurnResult{
+			TurnResult: &harnessv2.TurnResult{TurnId: "turn-utf8", FinalContent: "done"},
 		},
 	})
 }
@@ -113,9 +125,9 @@ func (h *utf8RecordingHarness) RunTurn(stream grpc.BidiStreamingServer[harnessv1
 func TestProtoMarshalRejectsInvalidUTF8InHostTurnFrame(t *testing.T) {
 	t.Parallel()
 
-	_, err := proto.Marshal(&harnessv1.HostTurnFrame{
-		Payload: &harnessv1.HostTurnFrame_StartTurn{
-			StartTurn: &harnessv1.StartTurnRequest{SessionId: "s", TurnId: "t", Prompt: "bad \xff byte"},
+	_, err := proto.Marshal(&harnessv2.HostTurnFrame{
+		Payload: &harnessv2.HostTurnFrame_StartTurn{
+			StartTurn: &harnessv2.StartTurnRequest{SessionId: "s", TurnId: "t", Prompt: "bad \xff byte"},
 		},
 	})
 	require.Error(t, err, "the raw invalid payload is exactly what used to break RunTurn")
@@ -123,21 +135,33 @@ func TestProtoMarshalRejectsInvalidUTF8InHostTurnFrame(t *testing.T) {
 }
 
 type rawFrameHarness struct {
-	harnessv1.UnimplementedAgentHarnessServer
+	harnessv2.UnimplementedAgentHarnessServer
 
 	mu      sync.Mutex
-	openReq *harnessv1.OpenSessionRequest
-	frames  []*harnessv1.HostTurnFrame
+	openReq *harnessv2.OpenSessionRequest
+	frames  []*harnessv2.HostTurnFrame
 }
 
-func (h *rawFrameHarness) OpenSession(_ context.Context, req *harnessv1.OpenSessionRequest) (*harnessv1.OpenSessionResponse, error) {
+func (h *rawFrameHarness) GetCapabilities(context.Context, *harnessv2.GetCapabilitiesRequest) (*harnessv2.GetCapabilitiesResponse, error) {
+	return &harnessv2.GetCapabilitiesResponse{
+		HarnessName:     "raw-frame",
+		ProtocolVersion: 2,
+		BuiltinTools: []*harnessv2.BuiltinToolSpec{{
+			Name:               "bash",
+			Category:           harnessv2.ToolCategory_TOOL_CATEGORY_EXEC,
+			ExpectsStreamStart: true,
+		}},
+	}, nil
+}
+
+func (h *rawFrameHarness) OpenSession(_ context.Context, req *harnessv2.OpenSessionRequest) (*harnessv2.OpenSessionResponse, error) {
 	h.mu.Lock()
 	h.openReq = req
 	h.mu.Unlock()
-	return &harnessv1.OpenSessionResponse{SessionId: req.GetSessionId()}, nil
+	return &harnessv2.OpenSessionResponse{SessionId: req.GetSessionId()}, nil
 }
 
-func (h *rawFrameHarness) RunTurn(stream grpc.BidiStreamingServer[harnessv1.HostTurnFrame, harnessv1.PluginTurnFrame]) error {
+func (h *rawFrameHarness) RunTurn(stream grpc.BidiStreamingServer[harnessv2.HostTurnFrame, harnessv2.PluginTurnFrame]) error {
 	for {
 		frame, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
@@ -150,9 +174,9 @@ func (h *rawFrameHarness) RunTurn(stream grpc.BidiStreamingServer[harnessv1.Host
 		h.frames = append(h.frames, frame)
 		h.mu.Unlock()
 	}
-	return stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_TurnResult{
-			TurnResult: &harnessv1.TurnResult{TurnId: "turn-raw", FinalContent: "done"},
+	return stream.Send(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_TurnResult{
+			TurnResult: &harnessv2.TurnResult{TurnId: "turn-raw", FinalContent: "done"},
 		},
 	})
 }
@@ -181,14 +205,14 @@ func TestConfiguredHarnessDialOptionsSanitizeUnaryAndStreamRPCs(t *testing.T) {
 	harness := &rawFrameHarness{}
 	listener := bufconn.Listen(1 << 20)
 	server := grpc.NewServer()
-	harnessv1.RegisterAgentHarnessServer(server, harness)
+	harnessv2.RegisterAgentHarnessServer(server, harness)
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
 
 	conn := newHarnessBufconnConn(t, listener)
-	client := harnessv1.NewAgentHarnessClient(conn)
+	client := harnessv2.NewAgentHarnessClient(conn)
 
-	openReq := &harnessv1.OpenSessionRequest{
+	openReq := &harnessv2.OpenSessionRequest{
 		SessionId:    "sess-raw",
 		Model:        "gpt-5",
 		SystemPrompt: "system \xff",
@@ -207,14 +231,14 @@ func TestConfiguredHarnessDialOptionsSanitizeUnaryAndStreamRPCs(t *testing.T) {
 
 	stream, err := client.RunTurn(t.Context())
 	require.NoError(t, err)
-	startFrame := &harnessv1.HostTurnFrame{
-		Payload: &harnessv1.HostTurnFrame_StartTurn{
-			StartTurn: &harnessv1.StartTurnRequest{SessionId: "sess-raw", TurnId: "turn-raw", Prompt: "prompt \xff"},
+	startFrame := &harnessv2.HostTurnFrame{
+		Payload: &harnessv2.HostTurnFrame_StartTurn{
+			StartTurn: &harnessv2.StartTurnRequest{SessionId: "sess-raw", TurnId: "turn-raw", Prompt: "prompt \xff"},
 		},
 	}
-	ackFrame := &harnessv1.HostTurnFrame{
-		Payload: &harnessv1.HostTurnFrame_PostToolUseAck{
-			PostToolUseAck: &harnessv1.PostToolUseAck{HookCallId: "hook-raw", AdditionalContext: "ack \xff"},
+	ackFrame := &harnessv2.HostTurnFrame{
+		Payload: &harnessv2.HostTurnFrame_PostToolUseAck{
+			PostToolUseAck: &harnessv2.PostToolUseAck{HookCallId: "hook-raw", AdditionalContext: "ack \xff"},
 		},
 	}
 	require.NoError(t, stream.Send(startFrame))
@@ -226,7 +250,7 @@ func TestConfiguredHarnessDialOptionsSanitizeUnaryAndStreamRPCs(t *testing.T) {
 	require.NotNil(t, reply.GetTurnResult())
 
 	harness.mu.Lock()
-	frames := append([]*harnessv1.HostTurnFrame(nil), harness.frames...)
+	frames := append([]*harnessv2.HostTurnFrame(nil), harness.frames...)
 	harness.mu.Unlock()
 	require.Len(t, frames, 2)
 	assert.True(t, utf8.ValidString(frames[0].GetStartTurn().GetPrompt()))
@@ -243,13 +267,13 @@ func TestRunTurnSanitizesInvalidUTF8BeforeMarshaling(t *testing.T) {
 	harness := &utf8RecordingHarness{}
 	listener := bufconn.Listen(1 << 20)
 	server := grpc.NewServer()
-	harnessv1.RegisterAgentHarnessServer(server, harness)
+	harnessv2.RegisterAgentHarnessServer(server, harness)
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
 
 	conn := newHarnessBufconnConn(t, listener)
 
-	opener := runtime.NewGRPCClientOpener(harnessv1.NewAgentHarnessClient(conn))
+	opener := runtime.NewGRPCClientOpener(harnessv2.NewAgentHarnessClient(conn))
 	sess, err := opener.Open(t.Context(), runtime.SessionConfig{
 		SessionID: "sess-utf8",
 		Model:     "gpt-5",

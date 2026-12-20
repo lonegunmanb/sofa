@@ -114,7 +114,7 @@ func TestGateControllerEmitToolOutputEmitsAndAdvancesActivity(t *testing.T) {
 	clock := &atomicClock{now: time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)}
 	var emitted []runtime.Event
 	var emitMu sync.Mutex
-	gates := session.NewGateController(session.GateControllerConfig{
+	gates := newTestGateController(session.GateControllerConfig{
 		Now: clock.Now,
 		OnEvent: func(ev runtime.Event) {
 			emitMu.Lock()

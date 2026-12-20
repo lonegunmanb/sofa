@@ -32,7 +32,7 @@ func (h *watchdogResultHooks) OnCheckpointRequestedWithResult(context.Context, D
 
 func newWatchdogCheckpointHandler(t *testing.T, cfg GateControllerConfig, opts WorkProtocolOptions) runtime.ToolHandler {
 	t.Helper()
-	gates := NewGateController(cfg)
+	gates := newTestGateController(cfg)
 	_, handlers := WorkProtocolTools(gates, opts)
 	handler := handlers[ToolSofaCheckpoint]
 	require.NotNil(t, handler)
@@ -313,7 +313,7 @@ func TestCheckpointWatchdogPostCommitStallAfterChangedCheckpoint(t *testing.T) {
 		{NoChanges: true, CommitSHA: "sha-2"},
 		{NoChanges: true, CommitSHA: "sha-2"},
 	}}
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		Hooks:                   hooks,
 		WorkspaceProbe:          probe,
 		ReadOnlyCallCap:         100,
@@ -367,7 +367,7 @@ func TestCheckpointWatchdogPostCommitStallAfterChangedCheckpoint(t *testing.T) {
 func TestGateController_ContinuousMarkdownOrArtifactEditsZeroFalsePositive(t *testing.T) {
 	ctx := context.Background()
 	probe := &stubWorkspaceProbe{digest: "doc-0"}
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		WorkspaceProbe:          probe,
 		SupportsPostToolContext: true,
 	})
@@ -390,7 +390,7 @@ func TestGateController_ContinuousMarkdownOrArtifactEditsZeroFalsePositive(t *te
 func TestCheckpointWatchdogHandoffDrainingSkipsNoChangeIncrement(t *testing.T) {
 	ctx := context.Background()
 	hooks := &watchdogResultHooks{results: []CheckpointResult{{NoChanges: true}}}
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		Hooks:                   hooks,
 		WorkspaceProbe:          &stubWorkspaceProbe{digest: "handoff-snap"},
 		SupportsPostToolContext: true,

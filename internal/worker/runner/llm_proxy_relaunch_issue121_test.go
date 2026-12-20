@@ -19,6 +19,7 @@ func (s *issue121FakeSession) RunTurn(context.Context, string, func(harnessrunti
 
 func (s *issue121FakeSession) Abort(context.Context) error  { return nil }
 func (s *issue121FakeSession) Resume(context.Context) error { return nil }
+func (s *issue121FakeSession) Flush(context.Context) error  { return nil }
 
 func (s *issue121FakeSession) ReadMCPResource(context.Context, string, string) ([]harnessruntime.MCPResourceContent, error) {
 	return nil, nil
@@ -33,7 +34,7 @@ type issue121ProxyOpener struct {
 }
 
 func (o *issue121ProxyOpener) Capabilities(context.Context) (harnessruntime.Capabilities, error) {
-	return harnessruntime.Capabilities{}, nil
+	return V2TestCapabilitiesForTest(harnessruntime.Capabilities{}), nil
 }
 
 func (o *issue121ProxyOpener) Open(_ context.Context, cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
@@ -84,7 +85,7 @@ type issue121PlainOpener struct {
 }
 
 func (o *issue121PlainOpener) Capabilities(context.Context) (harnessruntime.Capabilities, error) {
-	return harnessruntime.Capabilities{}, nil
+	return V2TestCapabilitiesForTest(harnessruntime.Capabilities{}), nil
 }
 
 func (o *issue121PlainOpener) Open(context.Context, harnessruntime.SessionConfig) (harnessruntime.Session, error) {

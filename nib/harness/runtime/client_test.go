@@ -14,8 +14,8 @@ import (
 	"time"
 
 	"github.com/hashicorp/go-hclog"
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -89,16 +89,11 @@ func TestSanitizeHostBaseEnvTable(t *testing.T) {
 func TestNewClientConfigProtocolSelection(t *testing.T) {
 	t.Parallel()
 
-	legacy := runtime.NewClientConfig(runtime.OpenerOptions{})
-	assert.Equal(t, "SOFA_HARNESS_PLUGIN", legacy.MagicCookieKey)
-	assert.Equal(t, "sofa-harness-v1", legacy.MagicCookieValue)
-	assert.Contains(t, legacy.Plugins, "agent_harness")
-
-	v2Only := runtime.NewClientConfig(runtime.OpenerOptions{V2Only: true})
-	assert.Equal(t, "NIB_HARNESS_PLUGIN", v2Only.MagicCookieKey)
-	assert.Equal(t, "nib-harness-v2", v2Only.MagicCookieValue)
-	assert.Equal(t, uint(2), v2Only.ProtocolVersion)
-	assert.Contains(t, v2Only.Plugins, "agent_harness")
+	cfg := runtime.NewClientConfig(runtime.OpenerOptions{})
+	assert.Equal(t, "NIB_HARNESS_PLUGIN", cfg.MagicCookieKey)
+	assert.Equal(t, "nib-harness-v2", cfg.MagicCookieValue)
+	assert.Equal(t, uint(2), cfg.ProtocolVersion)
+	assert.Contains(t, cfg.Plugins, "agent_harness")
 }
 
 func TestNewHostSubprocessOpenerHandshakeAndCapabilities(t *testing.T) {
@@ -118,7 +113,7 @@ func TestNewHostSubprocessOpenerHandshakeAndCapabilities(t *testing.T) {
 	caps, err := opener.Capabilities(t.Context())
 	require.NoError(t, err)
 	assert.Equal(t, "loopback", caps.HarnessName)
-	assert.Equal(t, uint32(1), caps.ProtocolVersion)
+	assert.Equal(t, uint32(2), caps.ProtocolVersion)
 
 	sess, err := opener.Open(t.Context(), runtime.SessionConfig{SessionID: "host-opener-session", Model: "loopback-model"})
 	require.NoError(t, err)
@@ -171,28 +166,28 @@ func TestCapabilitiesDenyFeedbackAndPostToolContextMapping(t *testing.T) {
 
 	tests := []struct {
 		name             string
-		protoMode        harnessv1.DenyFeedbackMode
+		protoMode        harnessv2.DenyFeedbackMode
 		wantMode         runtime.DenyFeedbackMode
 		wantInline       bool
 		supportsPostTool bool
 	}{
 		{
 			name:             "unspecified defaults to inline for backward compatibility",
-			protoMode:        harnessv1.DenyFeedbackMode_DENY_FEEDBACK_MODE_UNSPECIFIED,
+			protoMode:        harnessv2.DenyFeedbackMode_DENY_FEEDBACK_MODE_UNSPECIFIED,
 			wantMode:         runtime.DenyFeedbackUnspecified,
 			wantInline:       true,
 			supportsPostTool: false,
 		},
 		{
 			name:             "inline mode reports inline feedback",
-			protoMode:        harnessv1.DenyFeedbackMode_DENY_FEEDBACK_MODE_INLINE,
+			protoMode:        harnessv2.DenyFeedbackMode_DENY_FEEDBACK_MODE_INLINE,
 			wantMode:         runtime.DenyFeedbackInline,
 			wantInline:       true,
 			supportsPostTool: true,
 		},
 		{
 			name:             "blind mode does not report inline feedback",
-			protoMode:        harnessv1.DenyFeedbackMode_DENY_FEEDBACK_MODE_BLIND,
+			protoMode:        harnessv2.DenyFeedbackMode_DENY_FEEDBACK_MODE_BLIND,
 			wantMode:         runtime.DenyFeedbackBlind,
 			wantInline:       false,
 			supportsPostTool: true,
@@ -202,15 +197,53 @@ func TestCapabilitiesDenyFeedbackAndPostToolContextMapping(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			opener := runtime.NewGRPCClientOpener(&fakeHarnessClient{caps: &harnessv1.GetCapabilitiesResponse{
+			opener := runtime.NewGRPCClientOpener(&fakeHarnessClient{caps: &harnessv2.GetCapabilitiesResponse{
+				ProtocolVersion:         2,
 				DenyFeedbackMode:        tt.protoMode,
 				SupportsPostToolContext: tt.supportsPostTool,
+				BuiltinTools:            []*harnessv2.BuiltinToolSpec{{Name: "bash"}},
 			}})
 			caps, err := opener.Capabilities(t.Context())
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantMode, caps.DenyFeedbackMode)
 			assert.Equal(t, tt.wantInline, caps.DenyFeedbackMode.EffectiveInline())
 			assert.Equal(t, tt.supportsPostTool, caps.SupportsPostToolContext)
+		})
+	}
+}
+
+func TestCapabilitiesRejectsLegacyOrIncompleteManifest(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		caps    *harnessv2.GetCapabilitiesResponse
+		wantErr string
+	}{
+		{
+			name: "protocol version 1 rejected",
+			caps: &harnessv2.GetCapabilitiesResponse{
+				ProtocolVersion: 1,
+				BuiltinTools:    []*harnessv2.BuiltinToolSpec{{Name: "bash"}},
+			},
+			wantErr: "unsupported harness protocol_version 1",
+		},
+		{
+			name: "missing builtin tools rejected",
+			caps: &harnessv2.GetCapabilitiesResponse{
+				ProtocolVersion: 2,
+			},
+			wantErr: "at least one builtin tool",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			opener := runtime.NewGRPCClientOpener(&fakeHarnessClient{caps: tt.caps})
+			_, err := opener.Capabilities(t.Context())
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
 		})
 	}
 }

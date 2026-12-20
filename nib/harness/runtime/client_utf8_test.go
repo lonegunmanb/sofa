@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/go-plugin"
-	"github.com/lonegunmanb/sofa/pkg/grpcutf8"
+	"github.com/lonegunmanb/sofa/nib/grpcutf8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"

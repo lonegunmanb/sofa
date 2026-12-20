@@ -21,7 +21,7 @@ func newPendingWorkGates(t *testing.T, hooks *mockHooks) (*session.GateControlle
 	opts := session.WorkProtocolOptions{
 		WritablePaths: []string{"internal/**"},
 	}
-	gates := session.NewGateController(session.GateControllerConfig{
+	gates := newTestGateController(session.GateControllerConfig{
 		Hooks:               hooks,
 		CheckpointToolCalls: 1,
 		CheckpointInterval:  time.Hour,
@@ -225,7 +225,7 @@ func TestGate2RemediationHandoffValidationErrorGrantsGrace(t *testing.T) {
 		TopDirectories: []git.WorkspaceDirCount{{Dir: "node_modules", Files: 4000}},
 		SamplePaths:    []string{"node_modules/a.js"},
 	}
-	gates := session.NewGateController(session.GateControllerConfig{
+	gates := newTestGateController(session.GateControllerConfig{
 		Hooks:               guardHooks{validateErr: limitErr},
 		CheckpointToolCalls: 1,
 		CheckpointInterval:  time.Hour,

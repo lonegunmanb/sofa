@@ -4,16 +4,16 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestSanitizeHostTurnFrameSanitizesPostToolUseAdditionalContext(t *testing.T) {
 	t.Parallel()
-	frame := &harnessv1.HostTurnFrame{
-		Payload: &harnessv1.HostTurnFrame_PostToolUseAck{
-			PostToolUseAck: &harnessv1.PostToolUseAck{
+	frame := &harnessv2.HostTurnFrame{
+		Payload: &harnessv2.HostTurnFrame_PostToolUseAck{
+			PostToolUseAck: &harnessv2.PostToolUseAck{
 				HookCallId:        "hook-1",
 				AdditionalContext: "extra \xff context",
 			},

@@ -275,7 +275,7 @@ func TestMultiRuntimeNodeContainerLifecycle(t *testing.T) {
 }
 
 // TestMultiRuntimeIsolatedKernelHarnessPluginRoundTrip cross-compiles the minimal
-// pkg/harnessplugin probe, mounts it into a real Kata node container and completes one
+// nib/sdk/go v2 probe, mounts it into a real Kata node container and completes one
 // GetCapabilities RPC over the RSA-4096 loopback TCP transport ("0.0.0.0:19500" is translated to
 // "127.0.0.1:<HostPluginPort>"), which a unix socket can never carry across a kernel boundary.
 func TestMultiRuntimeIsolatedKernelHarnessPluginRoundTrip(t *testing.T) {
@@ -310,7 +310,7 @@ func TestMultiRuntimeIsolatedKernelHarnessPluginRoundTrip(t *testing.T) {
 			caps, err := opener.Capabilities(t.Context())
 			require.NoError(t, err, "GetCapabilities over 127.0.0.1:%d failed", handle.HostPluginPort)
 			assert.Equal(t, "capprobe", caps.HarnessName)
-			assert.Equal(t, uint32(1), caps.ProtocolVersion)
+			assert.Equal(t, uint32(2), caps.ProtocolVersion)
 			assert.Equal(t, []string{"openai"}, caps.SupportedProviderTypes)
 		})
 	}

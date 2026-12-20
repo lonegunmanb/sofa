@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 	"github.com/lonegunmanb/sofa-harness-codex/internal/appserver"
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 )
 
 func TestIssue100ClassifyOutputTruncation(t *testing.T) {
@@ -32,7 +32,7 @@ func TestIssue100ClassifyOutputTruncation(t *testing.T) {
 				if detail == nil {
 					t.Fatalf("classifyMessage(%q, %d) returned nil", message, code)
 				}
-				if detail.GetCategory() != harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL {
+				if detail.GetCategory() != harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL {
 					t.Fatalf("code=%d category = %v, want INTERNAL", code, detail.GetCategory())
 				}
 				if detail.GetHttpStatusCode() != 0 {
@@ -48,14 +48,14 @@ func TestIssue100ClassifyOutputTruncation(t *testing.T) {
 	negative := []struct {
 		name     string
 		message  string
-		category harnessv1.ErrorCategory
+		category harnessv2.ErrorCategory
 		status   int32
 	}{
-		{name: "unsupported parameter", message: "unsupported parameter: max_output_tokens", category: harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, status: 400},
-		{name: "invalid value", message: "invalid value for max_output_tokens: must be <= 4096", category: harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, status: 400},
-		{name: "must be", message: "max_output_tokens must be a positive integer", category: harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, status: 400},
-		{name: "unknown parameter", message: "unknown parameter: max_output_tokens", category: harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, status: 400},
-		{name: "unrecognized field", message: "unrecognized field: max_output_tokens", category: harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, status: 400},
+		{name: "unsupported parameter", message: "unsupported parameter: max_output_tokens", category: harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, status: 400},
+		{name: "invalid value", message: "invalid value for max_output_tokens: must be <= 4096", category: harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, status: 400},
+		{name: "must be", message: "max_output_tokens must be a positive integer", category: harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, status: 400},
+		{name: "unknown parameter", message: "unknown parameter: max_output_tokens", category: harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, status: 400},
+		{name: "unrecognized field", message: "unrecognized field: max_output_tokens", category: harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, status: 400},
 	}
 	for _, tc := range negative {
 		t.Run("negative/"+tc.name, func(t *testing.T) {
@@ -74,7 +74,7 @@ func TestIssue100ClassifyOutputTruncation(t *testing.T) {
 	if detail := classifyMessage("invalid model: gpt-unknown", 0); detail.GetHttpStatusCode() != 500 {
 		t.Fatalf("generic INTERNAL fallback status = %d, want 500", detail.GetHttpStatusCode())
 	}
-	if detail := errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 0, "explicit zero"); detail.GetHttpStatusCode() != 0 {
+	if detail := errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, 0, "explicit zero"); detail.GetHttpStatusCode() != 0 {
 		t.Fatalf("errorDetail status = %d, want explicit 0 preserved", detail.GetHttpStatusCode())
 	}
 }
@@ -92,7 +92,7 @@ func TestIssue101ClassifyTransientMidStreamDisconnect(t *testing.T) {
 	for _, message := range positive {
 		t.Run("transient/"+message, func(t *testing.T) {
 			detail := classifyMessage(message, 0)
-			if detail.GetCategory() != harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT {
+			if detail.GetCategory() != harnessv2.ErrorCategory_ERROR_CATEGORY_TRANSIENT {
 				t.Fatalf("category = %v, want TRANSIENT", detail.GetCategory())
 			}
 			if detail.GetHttpStatusCode() != 503 {
@@ -107,21 +107,21 @@ func TestIssue101ClassifyTransientMidStreamDisconnect(t *testing.T) {
 	negative := []struct {
 		name     string
 		message  string
-		category harnessv1.ErrorCategory
+		category harnessv2.ErrorCategory
 		status   int32
 	}{
-		{name: "auth wins", message: "stream disconnected before completion: 401 Unauthorized", category: harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION, status: 401},
-		{name: "authz wins", message: "stream disconnected before completion: 403 Forbidden", category: harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION, status: 403},
-		{name: "context limit wins", message: "stream disconnected: context window exceeded", category: harnessv1.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT, status: 400},
-		{name: "truncation wins", message: "stream disconnected: max_output_tokens limit reached", category: harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, status: 0},
-		{name: "bad request config", message: "stream disconnected: 400 Bad Request: invalid value for max_output_tokens", category: harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, status: 500},
-		{name: "unsupported config", message: "stream disconnected: unsupported parameter max_output_tokens", category: harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, status: 500},
-		{name: "unknown parameter config", message: "stream disconnected: unknown parameter: max_output_tokens", category: harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, status: 500},
+		{name: "auth wins", message: "stream disconnected before completion: 401 Unauthorized", category: harnessv2.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION, status: 401},
+		{name: "authz wins", message: "stream disconnected before completion: 403 Forbidden", category: harnessv2.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION, status: 403},
+		{name: "context limit wins", message: "stream disconnected: context window exceeded", category: harnessv2.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT, status: 400},
+		{name: "truncation wins", message: "stream disconnected: max_output_tokens limit reached", category: harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, status: 0},
+		{name: "bad request config", message: "stream disconnected: 400 Bad Request: invalid value for max_output_tokens", category: harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, status: 500},
+		{name: "unsupported config", message: "stream disconnected: unsupported parameter max_output_tokens", category: harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, status: 500},
+		{name: "unknown parameter config", message: "stream disconnected: unknown parameter: max_output_tokens", category: harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, status: 500},
 	}
 	for _, tc := range negative {
 		t.Run("negative/"+tc.name, func(t *testing.T) {
 			detail := classifyMessage(tc.message, 0)
-			if detail.GetCategory() == harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT {
+			if detail.GetCategory() == harnessv2.ErrorCategory_ERROR_CATEGORY_TRANSIENT {
 				t.Fatalf("classification = %v/%d, must not be TRANSIENT", detail.GetCategory(), detail.GetHttpStatusCode())
 			}
 			if detail.GetCategory() != tc.category || detail.GetHttpStatusCode() != tc.status {
@@ -136,7 +136,7 @@ func TestIssue100FinishTurnInspectsStructuredErrorDetail(t *testing.T) {
 	tests := []struct {
 		name       string
 		completed  appserver.TurnCompleted
-		wantCat    harnessv1.ErrorCategory
+		wantCat    harnessv2.ErrorCategory
 		wantStatus int32
 		wantSubstr []string
 	}{
@@ -146,7 +146,7 @@ func TestIssue100FinishTurnInspectsStructuredErrorDetail(t *testing.T) {
 				ID: "turn-1", Status: "failed",
 				Error: &appserver.TurnError{AdditionalDetail: "max_output_tokens limit reached"},
 			}},
-			wantCat:    harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+			wantCat:    harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL,
 			wantStatus: 0,
 			wantSubstr: []string{"max_output_tokens limit reached"},
 		},
@@ -159,7 +159,7 @@ func TestIssue100FinishTurnInspectsStructuredErrorDetail(t *testing.T) {
 					CodexErrorInfo: json.RawMessage(`{"max_output_tokens":"limit reached"}`),
 				},
 			}},
-			wantCat:    harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+			wantCat:    harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL,
 			wantStatus: 0,
 			wantSubstr: []string{"turn failed", "max_output_tokens"},
 		},
@@ -172,7 +172,7 @@ func TestIssue100FinishTurnInspectsStructuredErrorDetail(t *testing.T) {
 					CodexErrorInfo: json.RawMessage(`{"maxOutputTokens":{}}`),
 				},
 			}},
-			wantCat:    harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+			wantCat:    harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL,
 			wantStatus: 0,
 			wantSubstr: []string{"turn failed", "maxOutputTokens"},
 		},
@@ -182,7 +182,7 @@ func TestIssue100FinishTurnInspectsStructuredErrorDetail(t *testing.T) {
 				ID: "turn-1", Status: "failed",
 				Error: &appserver.TurnError{Message: "turn failed", AdditionalDetail: "max_output_tokens exceeded"},
 			}},
-			wantCat:    harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+			wantCat:    harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL,
 			wantStatus: 0,
 			wantSubstr: []string{"turn failed", "max_output_tokens exceeded"},
 		},
@@ -191,7 +191,7 @@ func TestIssue100FinishTurnInspectsStructuredErrorDetail(t *testing.T) {
 			completed: appserver.TurnCompleted{Turn: appserver.Turn{
 				ID: "turn-1", Status: "failed",
 			}},
-			wantCat:    harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+			wantCat:    harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL,
 			wantStatus: 500,
 			wantSubstr: []string{"codex turn failed without an error message"},
 		},
@@ -201,7 +201,7 @@ func TestIssue100FinishTurnInspectsStructuredErrorDetail(t *testing.T) {
 				ID: "turn-1", Status: "failed",
 				Error: &appserver.TurnError{Message: "401 Unauthorized", AdditionalDetail: "trace-id=abc"},
 			}},
-			wantCat:    harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION,
+			wantCat:    harnessv2.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION,
 			wantStatus: 401,
 			wantSubstr: []string{"401 Unauthorized"},
 		},
@@ -239,7 +239,7 @@ func TestIssue100RunTurnRecoversNextTurnOnSameSession(t *testing.T) {
 	if detail == nil {
 		t.Fatal("first turn must fail with max_output_tokens")
 	}
-	if detail.GetCategory() != harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL || detail.GetHttpStatusCode() != 0 {
+	if detail.GetCategory() != harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL || detail.GetHttpStatusCode() != 0 {
 		t.Fatalf("first turn error = %v/%d, want INTERNAL/0", detail.GetCategory(), detail.GetHttpStatusCode())
 	}
 	if !strings.Contains(detail.GetMessage(), "max_output_tokens") {

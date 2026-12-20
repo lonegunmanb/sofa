@@ -19,7 +19,7 @@ func TestGateController_AgyCrossChannelNativeIDCorrelation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		gates := NewGateController(GateControllerConfig{
+		gates := newTestGateController(GateControllerConfig{
 			SessionRole:     "qc",
 			ProtocolVersion: 2,
 			BuiltinTools:    tools,
@@ -86,7 +86,7 @@ func TestGateController_AgyCrossChannelNativeIDCorrelation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		gates := NewGateController(GateControllerConfig{
+		gates := newTestGateController(GateControllerConfig{
 			SessionRole:     "qc",
 			ProtocolVersion: 2,
 			BuiltinTools:    tools,
@@ -131,62 +131,12 @@ func TestGateController_AgyCrossChannelNativeIDCorrelation(t *testing.T) {
 		}
 	})
 
-	t.Run("legacy v1 protocol does not cross-channel alias distinct native IDs", func(t *testing.T) {
-		quota, err := NewQuotaTracker(map[string]int{"bash": 2})
-		if err != nil {
-			t.Fatal(err)
-		}
-		gates := NewGateController(GateControllerConfig{
-			SessionRole:     "qc",
-			ProtocolVersion: 1,
-			Quota:           quota,
-		})
-		t.Cleanup(func() {
-			if gates.turnGate != nil && gates.turnGate.actor != nil {
-				gates.turnGate.actor.Close()
-			}
-		})
-		v1Args := []byte(`{"command":"cat README.md"}`)
-		hook, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
-			ToolCallID:    "hook-v1-1",
-			ToolName:      "bash",
-			Category:      runtime.ToolCategoryExec,
-			ArgumentsJSON: v1Args,
-			Channel:       runtime.ObservationChannelHook,
-		})
-		if err != nil {
-			t.Fatalf("hook PreToolUse: %v", err)
-		}
-		if !hook.Allow {
-			t.Fatalf("hook denied: %s", hook.DenyReason)
-		}
-		permission, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
-			ToolCallID:    "acp-v1-2",
-			ToolName:      "bash",
-			Category:      runtime.ToolCategoryExec,
-			ArgumentsJSON: v1Args,
-			Channel:       runtime.ObservationChannelPermission,
-		})
-		if err != nil {
-			t.Fatalf("permission PreToolUse: %v", err)
-		}
-		if !permission.Allow {
-			t.Fatalf("permission denied: %s", permission.DenyReason)
-		}
-		if remaining, limited := quota.Remaining("bash"); !limited || remaining != 0 {
-			t.Fatalf("v1 distinct native IDs must reserve independently: remaining=%d limited=%v", remaining, limited)
-		}
-		if active := gates.ActiveToolCalls(); active != 2 {
-			t.Fatalf("active calls=%d want 2 distinct v1 reservations", active)
-		}
-	})
-
 	t.Run("disjoint line ranges reserve independently", func(t *testing.T) {
 		quota, err := NewQuotaTracker(map[string]int{"file_tool": 2})
 		if err != nil {
 			t.Fatal(err)
 		}
-		gates := NewGateController(GateControllerConfig{
+		gates := newTestGateController(GateControllerConfig{
 			SessionRole:     "qc",
 			ProtocolVersion: 2,
 			BuiltinTools:    tools,
@@ -254,7 +204,7 @@ func TestGateController_AgyCrossChannelNormalizedArguments(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		gates := NewGateController(GateControllerConfig{
+		gates := newTestGateController(GateControllerConfig{
 			SessionRole:     role,
 			ProtocolVersion: 2,
 			BuiltinTools:    agyTools,

@@ -10,36 +10,41 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/lonegunmanb/sofa/pkg/harnessplugin"
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
+	sdk "github.com/lonegunmanb/nib/sdk/go"
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 )
 
 type scriptedServer struct {
-	harnessv1.UnimplementedAgentHarnessServer
+	harnessv2.UnimplementedAgentHarnessServer
 
 	mu       sync.Mutex
-	sessions map[string]*harnessv1.OpenSessionRequest
+	sessions map[string]*harnessv2.OpenSessionRequest
 }
 
 func newScriptedServer() *scriptedServer {
 	return &scriptedServer{
-		sessions: make(map[string]*harnessv1.OpenSessionRequest),
+		sessions: make(map[string]*harnessv2.OpenSessionRequest),
 	}
 }
 
-func (s *scriptedServer) GetCapabilities(_ context.Context, _ *harnessv1.GetCapabilitiesRequest) (*harnessv1.GetCapabilitiesResponse, error) {
-	return &harnessv1.GetCapabilitiesResponse{
+func (s *scriptedServer) GetCapabilities(_ context.Context, _ *harnessv2.GetCapabilitiesRequest) (*harnessv2.GetCapabilitiesResponse, error) {
+	return &harnessv2.GetCapabilitiesResponse{
 		HarnessName:            "scripted",
 		HarnessVersion:         "0.1.0",
-		ProtocolVersion:        1,
+		ProtocolVersion:        2,
 		SupportedProviderTypes: []string{"openai", "azure", "anthropic"},
 		SupportsSessionResume:  true,
 		SupportsMcpServers:     true,
 		SupportsMcpResources:   true,
+		BuiltinTools: []*harnessv2.BuiltinToolSpec{
+			{Name: "bash", Category: harnessv2.ToolCategory_TOOL_CATEGORY_EXEC},
+			{Name: "edit", Category: harnessv2.ToolCategory_TOOL_CATEGORY_WRITE},
+			{Name: "read", Category: harnessv2.ToolCategory_TOOL_CATEGORY_READ},
+		},
 	}, nil
 }
 
-func (s *scriptedServer) OpenSession(_ context.Context, req *harnessv1.OpenSessionRequest) (*harnessv1.OpenSessionResponse, error) {
+func (s *scriptedServer) OpenSession(_ context.Context, req *harnessv2.OpenSessionRequest) (*harnessv2.OpenSessionResponse, error) {
 	sessionID := req.SessionId
 	if sessionID == "" {
 		sessionID = "sess-scripted-" + req.Model
@@ -53,13 +58,13 @@ func (s *scriptedServer) OpenSession(_ context.Context, req *harnessv1.OpenSessi
 	s.mu.Lock()
 	s.sessions[sessionID] = req
 	s.mu.Unlock()
-	return &harnessv1.OpenSessionResponse{
+	return &harnessv2.OpenSessionResponse{
 		SessionId: sessionID,
 		Resumed:   req.ResumeSessionId != "",
 	}, nil
 }
 
-func (s *scriptedServer) RunTurn(stream harnessv1.AgentHarness_RunTurnServer) error {
+func (s *scriptedServer) RunTurn(stream harnessv2.AgentHarness_RunTurnServer) error {
 	firstFrame, err := stream.Recv()
 	if err != nil {
 		return err
@@ -101,7 +106,7 @@ type scriptedPaths struct {
 	host      bool
 }
 
-func resolveScriptedPaths(req *harnessv1.OpenSessionRequest) scriptedPaths {
+func resolveScriptedPaths(req *harnessv2.OpenSessionRequest) scriptedPaths {
 	if os.Getenv("SOFA_SCRIPTED_HOST_MODE") != "1" {
 		return scriptedPaths{workspace: "/workspace", sofa: "/.sofa"}
 	}
@@ -112,7 +117,7 @@ func resolveScriptedPaths(req *harnessv1.OpenSessionRequest) scriptedPaths {
 	return scriptedPaths{workspace: ws, sofa: filepath.Join(ws, ".sofa"), host: true}
 }
 
-func verifyContainerSkills(req *harnessv1.OpenSessionRequest) error {
+func verifyContainerSkills(req *harnessv2.OpenSessionRequest) error {
 	disabled := make(map[string]struct{}, len(req.DisabledSkills))
 	for _, d := range req.DisabledSkills {
 		disabled[d] = struct{}{}
@@ -153,7 +158,7 @@ func verifyContainerSkills(req *harnessv1.OpenSessionRequest) error {
 // first Work round of an epoch warms SOFA_SCRIPTED_CACHE_PROBE, and any later round proves the
 // directory survived by recording a hit. A per-session container would reset it, because the probe
 // lives outside the mounted workspace, in the container's own /tmp.
-func runCacheProbe(req *harnessv1.OpenSessionRequest, paths scriptedPaths) error {
+func runCacheProbe(req *harnessv2.OpenSessionRequest, paths scriptedPaths) error {
 	if paths.host {
 		return nil
 	}
@@ -177,14 +182,14 @@ func runCacheProbe(req *harnessv1.OpenSessionRequest, paths scriptedPaths) error
 	return nil
 }
 
-func invokeHostTool(stream harnessv1.AgentHarness_RunTurnServer, callID, toolName string, payload any) (*harnessv1.InvokeHostToolResponse, error) {
+func invokeHostTool(stream harnessv2.AgentHarness_RunTurnServer, callID, toolName string, payload any) (*harnessv2.InvokeHostToolResponse, error) {
 	argsBytes, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
-	if err := stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_InvokeHostTool{
-			InvokeHostTool: &harnessv1.InvokeHostToolRequest{
+	if err := stream.Send(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_InvokeHostTool{
+			InvokeHostTool: &harnessv2.InvokeHostToolRequest{
 				ToolCallId:    callID,
 				ToolName:      toolName,
 				ArgumentsJson: argsBytes,
@@ -216,7 +221,7 @@ type nestedProbe struct {
 	output   string
 }
 
-func readNestedProbe(req *harnessv1.OpenSessionRequest) (nestedProbe, error) {
+func readNestedProbe(req *harnessv2.OpenSessionRequest) (nestedProbe, error) {
 	env := req.GetHarnessEnv()
 	probe := nestedProbe{commands: map[string][]string{}, output: strings.TrimSpace(env["SOFA_SCRIPTED_NESTED_OUTPUT"])}
 	raw := strings.TrimSpace(env["SOFA_SCRIPTED_NESTED_COMMAND"])
@@ -270,7 +275,7 @@ func (p nestedProbe) run(phase string, paths scriptedPaths) error {
 	return nil
 }
 
-func (s *scriptedServer) runWork(stream harnessv1.AgentHarness_RunTurnServer, startReq *harnessv1.StartTurnRequest, sessReq *harnessv1.OpenSessionRequest, paths scriptedPaths, probe nestedProbe) error {
+func (s *scriptedServer) runWork(stream harnessv2.AgentHarness_RunTurnServer, startReq *harnessv2.StartTurnRequest, sessReq *harnessv2.OpenSessionRequest, paths scriptedPaths, probe nestedProbe) error {
 	if err := probe.run("work", paths); err != nil {
 		return err
 	}
@@ -285,9 +290,9 @@ func (s *scriptedServer) runWork(stream harnessv1.AgentHarness_RunTurnServer, st
 		}); err != nil {
 			return err
 		}
-		return stream.Send(&harnessv1.PluginTurnFrame{
-			Payload: &harnessv1.PluginTurnFrame_TurnResult{
-				TurnResult: &harnessv1.TurnResult{
+		return stream.Send(&harnessv2.PluginTurnFrame{
+			Payload: &harnessv2.PluginTurnFrame_TurnResult{
+				TurnResult: &harnessv2.TurnResult{
 					TurnId:             startReq.TurnId,
 					AssistantMessageId: "msg-work-paused",
 					FinalContent:       "paused for a human",
@@ -324,9 +329,9 @@ func (s *scriptedServer) runWork(stream harnessv1.AgentHarness_RunTurnServer, st
 		return err
 	}
 
-	return stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_TurnResult{
-			TurnResult: &harnessv1.TurnResult{
+	return stream.Send(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_TurnResult{
+			TurnResult: &harnessv2.TurnResult{
 				TurnId:             startReq.TurnId,
 				AssistantMessageId: "msg-work",
 				FinalContent:       "work completed",
@@ -335,7 +340,7 @@ func (s *scriptedServer) runWork(stream harnessv1.AgentHarness_RunTurnServer, st
 	})
 }
 
-func (s *scriptedServer) runQC(stream harnessv1.AgentHarness_RunTurnServer, startReq *harnessv1.StartTurnRequest, sessReq *harnessv1.OpenSessionRequest, paths scriptedPaths, probe nestedProbe) error {
+func (s *scriptedServer) runQC(stream harnessv2.AgentHarness_RunTurnServer, startReq *harnessv2.StartTurnRequest, sessReq *harnessv2.OpenSessionRequest, paths scriptedPaths, probe nestedProbe) error {
 	var issues []map[string]any
 	var shallowOK, excludeOK bool
 
@@ -485,9 +490,9 @@ func (s *scriptedServer) runQC(stream harnessv1.AgentHarness_RunTurnServer, star
 		}
 	}
 
-	return stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_TurnResult{
-			TurnResult: &harnessv1.TurnResult{
+	return stream.Send(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_TurnResult{
+			TurnResult: &harnessv2.TurnResult{
 				TurnId:             startReq.TurnId,
 				AssistantMessageId: "msg-qc",
 				FinalContent:       "qc completed",
@@ -496,25 +501,25 @@ func (s *scriptedServer) runQC(stream harnessv1.AgentHarness_RunTurnServer, star
 	})
 }
 
-func (s *scriptedServer) AbortTurn(_ context.Context, _ *harnessv1.AbortTurnRequest) (*harnessv1.AbortTurnResponse, error) {
-	return &harnessv1.AbortTurnResponse{}, nil
+func (s *scriptedServer) AbortTurn(_ context.Context, _ *harnessv2.AbortTurnRequest) (*harnessv2.AbortTurnResponse, error) {
+	return &harnessv2.AbortTurnResponse{}, nil
 }
 
-func (s *scriptedServer) ResumeSession(_ context.Context, _ *harnessv1.ResumeSessionRequest) (*harnessv1.ResumeSessionResponse, error) {
-	return &harnessv1.ResumeSessionResponse{}, nil
+func (s *scriptedServer) ResumeSession(_ context.Context, _ *harnessv2.ResumeSessionRequest) (*harnessv2.ResumeSessionResponse, error) {
+	return &harnessv2.ResumeSessionResponse{}, nil
 }
 
-func (s *scriptedServer) ReadMCPResource(_ context.Context, _ *harnessv1.ReadMCPResourceRequest) (*harnessv1.ReadMCPResourceResponse, error) {
-	return &harnessv1.ReadMCPResourceResponse{}, nil
+func (s *scriptedServer) ReadMCPResource(_ context.Context, _ *harnessv2.ReadMCPResourceRequest) (*harnessv2.ReadMCPResourceResponse, error) {
+	return &harnessv2.ReadMCPResourceResponse{}, nil
 }
 
-func (s *scriptedServer) CloseSession(_ context.Context, req *harnessv1.CloseSessionRequest) (*harnessv1.CloseSessionResponse, error) {
+func (s *scriptedServer) CloseSession(_ context.Context, req *harnessv2.CloseSessionRequest) (*harnessv2.CloseSessionResponse, error) {
 	s.mu.Lock()
 	delete(s.sessions, req.SessionId)
 	s.mu.Unlock()
-	return &harnessv1.CloseSessionResponse{}, nil
+	return &harnessv2.CloseSessionResponse{}, nil
 }
 
 func main() {
-	harnessplugin.Serve(newScriptedServer())
+	sdk.Serve(newScriptedServer())
 }

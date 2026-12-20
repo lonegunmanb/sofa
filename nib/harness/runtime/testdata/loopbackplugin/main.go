@@ -10,8 +10,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/lonegunmanb/sofa/pkg/harnessplugin"
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
+	"github.com/lonegunmanb/nib/sdk/go"
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 )
 
 type activeTurn struct {
@@ -27,52 +27,57 @@ func (a *activeTurn) cancel() {
 }
 
 type loopbackServer struct {
-	harnessv1.UnimplementedAgentHarnessServer
+	harnessv2.UnimplementedAgentHarnessServer
 
 	mu       sync.Mutex
-	sessions map[string]*harnessv1.OpenSessionRequest
+	sessions map[string]*harnessv2.OpenSessionRequest
 	turns    map[string]*activeTurn
 }
 
 func newLoopbackServer() *loopbackServer {
 	return &loopbackServer{
-		sessions: make(map[string]*harnessv1.OpenSessionRequest),
+		sessions: make(map[string]*harnessv2.OpenSessionRequest),
 		turns:    make(map[string]*activeTurn),
 	}
 }
 
-func (s *loopbackServer) GetCapabilities(_ context.Context, _ *harnessv1.GetCapabilitiesRequest) (*harnessv1.GetCapabilitiesResponse, error) {
-	return &harnessv1.GetCapabilitiesResponse{
+func (s *loopbackServer) GetCapabilities(_ context.Context, _ *harnessv2.GetCapabilitiesRequest) (*harnessv2.GetCapabilitiesResponse, error) {
+	return &harnessv2.GetCapabilitiesResponse{
 		HarnessName:             "loopback",
 		HarnessVersion:          "0.1.0",
-		ProtocolVersion:         1,
+		ProtocolVersion:         2,
 		SupportedProviderTypes:  []string{"openai", "azure", "anthropic"},
 		SupportsSessionResume:   true,
 		SupportsMcpServers:      true,
 		SupportsMcpResources:    true,
 		SupportsSkills:          true,
-		DenyFeedbackMode:        harnessv1.DenyFeedbackMode_DENY_FEEDBACK_MODE_INLINE,
+		DenyFeedbackMode:        harnessv2.DenyFeedbackMode_DENY_FEEDBACK_MODE_INLINE,
 		SupportsPostToolContext: true,
+		BuiltinTools: []*harnessv2.BuiltinToolSpec{
+			{Name: "bash", Category: harnessv2.ToolCategory_TOOL_CATEGORY_EXEC},
+			{Name: "edit", Category: harnessv2.ToolCategory_TOOL_CATEGORY_WRITE},
+			{Name: "read", Category: harnessv2.ToolCategory_TOOL_CATEGORY_READ},
+		},
 	}, nil
 }
 
-func (s *loopbackServer) OpenSession(_ context.Context, req *harnessv1.OpenSessionRequest) (*harnessv1.OpenSessionResponse, error) {
+func (s *loopbackServer) OpenSession(_ context.Context, req *harnessv2.OpenSessionRequest) (*harnessv2.OpenSessionResponse, error) {
 	if req.SessionId == "invalid" || req.ResumeSessionId == "invalid" {
 		return nil, status.Error(codes.InvalidArgument, "invalid input label: broken pipe")
 	}
 	if req.ResumeSessionId == "missing-session" {
-		return &harnessv1.OpenSessionResponse{
-			Error: &harnessv1.ErrorDetail{
-				Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND,
+		return &harnessv2.OpenSessionResponse{
+			Error: &harnessv2.ErrorDetail{
+				Category:       harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND,
 				HttpStatusCode: 404,
 				Message:        "session not found",
 			},
 		}, nil
 	}
 	if req.Provider != nil && req.Provider.Type == "unsupported" {
-		return &harnessv1.OpenSessionResponse{
-			Error: &harnessv1.ErrorDetail{
-				Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY,
+		return &harnessv2.OpenSessionResponse{
+			Error: &harnessv2.ErrorDetail{
+				Category:       harnessv2.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY,
 				HttpStatusCode: 400,
 				Message:        "unsupported provider",
 			},
@@ -90,13 +95,13 @@ func (s *loopbackServer) OpenSession(_ context.Context, req *harnessv1.OpenSessi
 	s.sessions[sessionID] = req
 	s.mu.Unlock()
 
-	return &harnessv1.OpenSessionResponse{
+	return &harnessv2.OpenSessionResponse{
 		SessionId: sessionID,
 		Resumed:   req.ResumeSessionId != "",
 	}, nil
 }
 
-func (s *loopbackServer) RunTurn(stream harnessv1.AgentHarness_RunTurnServer) error {
+func (s *loopbackServer) RunTurn(stream harnessv2.AgentHarness_RunTurnServer) error {
 	firstFrame, err := stream.Recv()
 	if err != nil {
 		return err
@@ -133,12 +138,12 @@ func (s *loopbackServer) RunTurn(stream harnessv1.AgentHarness_RunTurnServer) er
 	case "prompt:block-until-abort":
 		return s.runBlockUntilAbort(stream, startReq, turn)
 	case "prompt:rate-limit":
-		return stream.Send(&harnessv1.PluginTurnFrame{
-			Payload: &harnessv1.PluginTurnFrame_TurnResult{
-				TurnResult: &harnessv1.TurnResult{
+		return stream.Send(&harnessv2.PluginTurnFrame{
+			Payload: &harnessv2.PluginTurnFrame_TurnResult{
+				TurnResult: &harnessv2.TurnResult{
 					TurnId: startReq.TurnId,
-					Error: &harnessv1.ErrorDetail{
-						Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT,
+					Error: &harnessv2.ErrorDetail{
+						Category:       harnessv2.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT,
 						HttpStatusCode: 429,
 						Message:        "rate limit exceeded",
 					},
@@ -150,38 +155,38 @@ func (s *loopbackServer) RunTurn(stream harnessv1.AgentHarness_RunTurnServer) er
 	}
 }
 
-func (s *loopbackServer) runSimple(stream harnessv1.AgentHarness_RunTurnServer, startReq *harnessv1.StartTurnRequest) error {
-	for _, ev := range []*harnessv1.SessionEvent{
+func (s *loopbackServer) runSimple(stream harnessv2.AgentHarness_RunTurnServer, startReq *harnessv2.StartTurnRequest) error {
+	for _, ev := range []*harnessv2.SessionEvent{
 		{
 			EventId: "ev-1",
-			Kind:    harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_REASONING_DELTA,
+			Kind:    harnessv2.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_REASONING_DELTA,
 			Text:    "thinking...",
 		},
 		{
 			EventId: "ev-2",
-			Kind:    harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_MESSAGE_DELTA,
+			Kind:    harnessv2.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_MESSAGE_DELTA,
 			Text:    "hello ",
 		},
 		{
 			EventId: "ev-3",
-			Kind:    harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_USAGE,
-			Usage: &harnessv1.TokenUsage{
+			Kind:    harnessv2.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_USAGE,
+			Usage: &harnessv2.TokenUsage{
 				Model:        "gpt-5",
 				InputTokens:  10,
 				OutputTokens: 5,
 			},
 		},
 	} {
-		if err := stream.Send(&harnessv1.PluginTurnFrame{
-			Payload: &harnessv1.PluginTurnFrame_Event{Event: ev},
+		if err := stream.Send(&harnessv2.PluginTurnFrame{
+			Payload: &harnessv2.PluginTurnFrame_Event{Event: ev},
 		}); err != nil {
 			return err
 		}
 	}
 
-	if err := stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_InvokeHostTool{
-			InvokeHostTool: &harnessv1.InvokeHostToolRequest{
+	if err := stream.Send(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_InvokeHostTool{
+			InvokeHostTool: &harnessv2.InvokeHostToolRequest{
 				ToolCallId:    "call-echo-1",
 				ToolName:      "echo_host",
 				ArgumentsJson: []byte(`{"prompt":"` + startReq.Prompt + `"}`),
@@ -200,9 +205,9 @@ func (s *loopbackServer) runSimple(stream harnessv1.AgentHarness_RunTurnServer, 
 		return fmt.Errorf("expected InvokeHostToolResponse")
 	}
 
-	return stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_TurnResult{
-			TurnResult: &harnessv1.TurnResult{
+	return stream.Send(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_TurnResult{
+			TurnResult: &harnessv2.TurnResult{
 				TurnId:             startReq.TurnId,
 				AssistantMessageId: "msg-simple",
 				FinalContent:       "done:" + toolResp.TextResultForLlm,
@@ -211,12 +216,12 @@ func (s *loopbackServer) runSimple(stream harnessv1.AgentHarness_RunTurnServer, 
 	})
 }
 
-func (s *loopbackServer) runHooksAndParallel(stream harnessv1.AgentHarness_RunTurnServer, startReq *harnessv1.StartTurnRequest) error {
-	if err := stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_Event{
-			Event: &harnessv1.SessionEvent{
+func (s *loopbackServer) runHooksAndParallel(stream harnessv2.AgentHarness_RunTurnServer, startReq *harnessv2.StartTurnRequest) error {
+	if err := stream.Send(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_Event{
+			Event: &harnessv2.SessionEvent{
 				EventId: "ev-hp-1",
-				Kind:    harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_MESSAGE_DELTA,
+				Kind:    harnessv2.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_MESSAGE_DELTA,
 				Text:    "running hooks",
 			},
 		},
@@ -224,7 +229,7 @@ func (s *loopbackServer) runHooksAndParallel(stream harnessv1.AgentHarness_RunTu
 		return err
 	}
 
-	allowDec, err := exchangePreToolUse(stream, &harnessv1.PreToolUseRequest{
+	allowDec, err := exchangePreToolUse(stream, &harnessv2.PreToolUseRequest{
 		HookCallId:    "hook-allow-1",
 		ToolCallId:    "tc-bash-1",
 		ToolName:      "bash",
@@ -236,7 +241,7 @@ func (s *loopbackServer) runHooksAndParallel(stream harnessv1.AgentHarness_RunTu
 	if allowDec == nil || !allowDec.Allow {
 		return fmt.Errorf("expected allow decision for bash")
 	}
-	if err := exchangePostToolUse(stream, &harnessv1.PostToolUseRequest{
+	if err := exchangePostToolUse(stream, &harnessv2.PostToolUseRequest{
 		HookCallId:   "hook-post-1",
 		ToolCallId:   "tc-bash-1",
 		ToolName:     "bash",
@@ -246,7 +251,7 @@ func (s *loopbackServer) runHooksAndParallel(stream harnessv1.AgentHarness_RunTu
 		return err
 	}
 
-	denyDec, err := exchangePreToolUse(stream, &harnessv1.PreToolUseRequest{
+	denyDec, err := exchangePreToolUse(stream, &harnessv2.PreToolUseRequest{
 		HookCallId:    "hook-deny-1",
 		ToolCallId:    "tc-edit-1",
 		ToolName:      "edit",
@@ -272,9 +277,9 @@ func (s *loopbackServer) runHooksAndParallel(stream harnessv1.AgentHarness_RunTu
 		"tool_b":             toolResults["call-par-b"],
 	}
 	summaryBytes, _ := json.Marshal(summary)
-	return stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_TurnResult{
-			TurnResult: &harnessv1.TurnResult{
+	return stream.Send(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_TurnResult{
+			TurnResult: &harnessv2.TurnResult{
 				TurnId:             startReq.TurnId,
 				AssistantMessageId: "msg-hp",
 				FinalContent:       string(summaryBytes),
@@ -284,11 +289,11 @@ func (s *loopbackServer) runHooksAndParallel(stream harnessv1.AgentHarness_RunTu
 }
 
 func exchangePreToolUse(
-	stream harnessv1.AgentHarness_RunTurnServer,
-	req *harnessv1.PreToolUseRequest,
-) (*harnessv1.PreToolUseDecision, error) {
-	if err := stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_PreToolUse{PreToolUse: req},
+	stream harnessv2.AgentHarness_RunTurnServer,
+	req *harnessv2.PreToolUseRequest,
+) (*harnessv2.PreToolUseDecision, error) {
+	if err := stream.Send(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_PreToolUse{PreToolUse: req},
 	}); err != nil {
 		return nil, err
 	}
@@ -300,11 +305,11 @@ func exchangePreToolUse(
 }
 
 func exchangePostToolUse(
-	stream harnessv1.AgentHarness_RunTurnServer,
-	req *harnessv1.PostToolUseRequest,
+	stream harnessv2.AgentHarness_RunTurnServer,
+	req *harnessv2.PostToolUseRequest,
 ) error {
-	if err := stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_PostToolUse{PostToolUse: req},
+	if err := stream.Send(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_PostToolUse{PostToolUse: req},
 	}); err != nil {
 		return err
 	}
@@ -318,16 +323,16 @@ func exchangePostToolUse(
 	return nil
 }
 
-func exchangeParallelHostTools(stream harnessv1.AgentHarness_RunTurnServer) (map[string]string, error) {
+func exchangeParallelHostTools(stream harnessv2.AgentHarness_RunTurnServer) (map[string]string, error) {
 	for _, call := range []struct {
 		id, tool, args string
 	}{
 		{"call-par-a", "tool_a", `{"side":"a"}`},
 		{"call-par-b", "tool_b", `{"side":"b"}`},
 	} {
-		if err := stream.Send(&harnessv1.PluginTurnFrame{
-			Payload: &harnessv1.PluginTurnFrame_InvokeHostTool{
-				InvokeHostTool: &harnessv1.InvokeHostToolRequest{
+		if err := stream.Send(&harnessv2.PluginTurnFrame{
+			Payload: &harnessv2.PluginTurnFrame_InvokeHostTool{
+				InvokeHostTool: &harnessv2.InvokeHostToolRequest{
 					ToolCallId:    call.id,
 					ToolName:      call.tool,
 					ArgumentsJson: []byte(call.args),
@@ -352,13 +357,13 @@ func exchangeParallelHostTools(stream harnessv1.AgentHarness_RunTurnServer) (map
 	return toolResults, nil
 }
 
-func (s *loopbackServer) sendContextPressureEvents(stream harnessv1.AgentHarness_RunTurnServer) error {
-	events := []*harnessv1.SessionEvent{
+func (s *loopbackServer) sendContextPressureEvents(stream harnessv2.AgentHarness_RunTurnServer) error {
+	events := []*harnessv2.SessionEvent{
 		{
 			EventId:   "ev-ctx-pressure-1",
 			MessageId: "msg-ctx-1",
-			Kind:      harnessv1.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE,
-			ContextPressure: &harnessv1.ContextPressure{
+			Kind:      harnessv2.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE,
+			ContextPressure: &harnessv2.ContextPressure{
 				Known:                     true,
 				CurrentContextTokens:      96000,
 				ReportedWindowTokens:      128000,
@@ -368,12 +373,12 @@ func (s *loopbackServer) sendContextPressureEvents(stream harnessv1.AgentHarness
 		},
 		{
 			EventId: "ev-compaction-1",
-			Kind:    harnessv1.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED,
+			Kind:    harnessv2.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED,
 		},
 	}
 	for _, ev := range events {
-		if err := stream.Send(&harnessv1.PluginTurnFrame{
-			Payload: &harnessv1.PluginTurnFrame_Event{Event: ev},
+		if err := stream.Send(&harnessv2.PluginTurnFrame{
+			Payload: &harnessv2.PluginTurnFrame_Event{Event: ev},
 		}); err != nil {
 			return err
 		}
@@ -382,20 +387,20 @@ func (s *loopbackServer) sendContextPressureEvents(stream harnessv1.AgentHarness
 }
 
 func (s *loopbackServer) runContextPressureAndPostToolContext(
-	stream harnessv1.AgentHarness_RunTurnServer,
-	startReq *harnessv1.StartTurnRequest,
+	stream harnessv2.AgentHarness_RunTurnServer,
+	startReq *harnessv2.StartTurnRequest,
 ) error {
 	if err := s.sendContextPressureEvents(stream); err != nil {
 		return err
 	}
-	if err := stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_PreToolUse{
-			PreToolUse: &harnessv1.PreToolUseRequest{
+	if err := stream.Send(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_PreToolUse{
+			PreToolUse: &harnessv2.PreToolUseRequest{
 				HookCallId:     "hook-ctx-pre-1",
 				ToolCallId:     "tc-ctx-exec-1",
 				ToolName:       "bash",
 				ArgumentsJson:  []byte(`{"cmd":"go test ./..."}`),
-				ToolCategory:   harnessv1.ToolCategory_TOOL_CATEGORY_EXEC,
+				ToolCategory:   harnessv2.ToolCategory_TOOL_CATEGORY_EXEC,
 				CommandPreview: "go test ./...",
 			},
 		},
@@ -409,9 +414,9 @@ func (s *loopbackServer) runContextPressureAndPostToolContext(
 	if dec := preFrame.GetPreToolUseDecision(); dec == nil || !dec.GetAllow() {
 		return fmt.Errorf("expected allow decision for context pressure pre-tool use")
 	}
-	if err := stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_PostToolUse{
-			PostToolUse: &harnessv1.PostToolUseRequest{
+	if err := stream.Send(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_PostToolUse{
+			PostToolUse: &harnessv2.PostToolUseRequest{
 				HookCallId:     "hook-ctx-post-1",
 				ToolCallId:     "tc-ctx-exec-1",
 				ToolName:       "bash",
@@ -435,9 +440,9 @@ func (s *loopbackServer) runContextPressureAndPostToolContext(
 	if ack.GetHookCallId() != "hook-ctx-post-1" {
 		return fmt.Errorf("unexpected PostToolUseAck hook_call_id %q", ack.GetHookCallId())
 	}
-	return stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_TurnResult{
-			TurnResult: &harnessv1.TurnResult{
+	return stream.Send(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_TurnResult{
+			TurnResult: &harnessv2.TurnResult{
 				TurnId:             startReq.TurnId,
 				AssistantMessageId: "msg-ctx-pressure",
 				FinalContent:       ack.GetAdditionalContext(),
@@ -448,10 +453,10 @@ func (s *loopbackServer) runContextPressureAndPostToolContext(
 
 // sendEventOnlyPreTool sends an allow-gated PreToolUse for the given call and
 // awaits the decision.
-func (s *loopbackServer) sendEventOnlyPreTool(stream harnessv1.AgentHarness_RunTurnServer, callID string) error {
-	if err := stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_PreToolUse{
-			PreToolUse: &harnessv1.PreToolUseRequest{
+func (s *loopbackServer) sendEventOnlyPreTool(stream harnessv2.AgentHarness_RunTurnServer, callID string) error {
+	if err := stream.Send(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_PreToolUse{
+			PreToolUse: &harnessv2.PreToolUseRequest{
 				HookCallId: "hook-event-" + callID,
 				ToolCallId: callID,
 				ToolName:   "bash",
@@ -472,15 +477,15 @@ func (s *loopbackServer) sendEventOnlyPreTool(stream harnessv1.AgentHarness_RunT
 
 // runEventCompleteOnlyNoPost emits PreToolUse followed only by a
 // TOOL_EXECUTION_COMPLETE event, with no PostToolUseRequest frame at all.
-func (s *loopbackServer) runEventCompleteOnlyNoPost(stream harnessv1.AgentHarness_RunTurnServer, startReq *harnessv1.StartTurnRequest) error {
+func (s *loopbackServer) runEventCompleteOnlyNoPost(stream harnessv2.AgentHarness_RunTurnServer, startReq *harnessv2.StartTurnRequest) error {
 	if err := s.sendEventOnlyPreTool(stream, "tc-event-only"); err != nil {
 		return err
 	}
-	if err := stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_Event{
-			Event: &harnessv1.SessionEvent{
+	if err := stream.Send(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_Event{
+			Event: &harnessv2.SessionEvent{
 				EventId:    "event-complete-only",
-				Kind:       harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE,
+				Kind:       harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE,
 				ToolCallId: "tc-event-only",
 				ToolName:   "bash",
 			},
@@ -488,9 +493,9 @@ func (s *loopbackServer) runEventCompleteOnlyNoPost(stream harnessv1.AgentHarnes
 	}); err != nil {
 		return err
 	}
-	return stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_TurnResult{
-			TurnResult: &harnessv1.TurnResult{
+	return stream.Send(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_TurnResult{
+			TurnResult: &harnessv2.TurnResult{
 				TurnId:       startReq.TurnId,
 				FinalContent: "event complete",
 			},
@@ -501,15 +506,15 @@ func (s *loopbackServer) runEventCompleteOnlyNoPost(stream harnessv1.AgentHarnes
 // runEventCompleteThenFailedPost emits a TOOL_EXECUTION_COMPLETE event with an
 // empty ErrorMessage first, then a real PostToolUseRequest with
 // Succeeded=false, verifying the definitive outcome still reaches the hook.
-func (s *loopbackServer) runEventCompleteThenFailedPost(stream harnessv1.AgentHarness_RunTurnServer, startReq *harnessv1.StartTurnRequest) error {
+func (s *loopbackServer) runEventCompleteThenFailedPost(stream harnessv2.AgentHarness_RunTurnServer, startReq *harnessv2.StartTurnRequest) error {
 	if err := s.sendEventOnlyPreTool(stream, "tc-event-fail"); err != nil {
 		return err
 	}
-	if err := stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_Event{
-			Event: &harnessv1.SessionEvent{
+	if err := stream.Send(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_Event{
+			Event: &harnessv2.SessionEvent{
 				EventId:    "event-complete-fail",
-				Kind:       harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE,
+				Kind:       harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE,
 				ToolCallId: "tc-event-fail",
 				ToolName:   "bash",
 			},
@@ -517,9 +522,9 @@ func (s *loopbackServer) runEventCompleteThenFailedPost(stream harnessv1.AgentHa
 	}); err != nil {
 		return err
 	}
-	if err := stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_PostToolUse{
-			PostToolUse: &harnessv1.PostToolUseRequest{
+	if err := stream.Send(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_PostToolUse{
+			PostToolUse: &harnessv2.PostToolUseRequest{
 				HookCallId:   "hook-event-fail-post",
 				ToolCallId:   "tc-event-fail",
 				ToolName:     "bash",
@@ -537,9 +542,9 @@ func (s *loopbackServer) runEventCompleteThenFailedPost(stream harnessv1.AgentHa
 	if frame.GetPostToolUseAck() == nil {
 		return fmt.Errorf("expected PostToolUseAck")
 	}
-	return stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_TurnResult{
-			TurnResult: &harnessv1.TurnResult{
+	return stream.Send(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_TurnResult{
+			TurnResult: &harnessv2.TurnResult{
 				TurnId:       startReq.TurnId,
 				FinalContent: "event then failed post",
 			},
@@ -547,12 +552,12 @@ func (s *loopbackServer) runEventCompleteThenFailedPost(stream harnessv1.AgentHa
 	})
 }
 
-func (s *loopbackServer) runBlockUntilAbort(stream harnessv1.AgentHarness_RunTurnServer, startReq *harnessv1.StartTurnRequest, turn *activeTurn) error {
-	if err := stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_Event{
-			Event: &harnessv1.SessionEvent{
+func (s *loopbackServer) runBlockUntilAbort(stream harnessv2.AgentHarness_RunTurnServer, startReq *harnessv2.StartTurnRequest, turn *activeTurn) error {
+	if err := stream.Send(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_Event{
+			Event: &harnessv2.SessionEvent{
 				EventId: "ev-block-1",
-				Kind:    harnessv1.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING,
+				Kind:    harnessv2.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING,
 				Text:    "blocking",
 			},
 		},
@@ -562,12 +567,12 @@ func (s *loopbackServer) runBlockUntilAbort(stream harnessv1.AgentHarness_RunTur
 
 	select {
 	case <-turn.cancelCh:
-		return stream.Send(&harnessv1.PluginTurnFrame{
-			Payload: &harnessv1.PluginTurnFrame_TurnResult{
-				TurnResult: &harnessv1.TurnResult{
+		return stream.Send(&harnessv2.PluginTurnFrame{
+			Payload: &harnessv2.PluginTurnFrame_TurnResult{
+				TurnResult: &harnessv2.TurnResult{
 					TurnId: startReq.TurnId,
-					Error: &harnessv1.ErrorDetail{
-						Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT,
+					Error: &harnessv2.ErrorDetail{
+						Category:       harnessv2.ErrorCategory_ERROR_CATEGORY_TRANSIENT,
 						HttpStatusCode: 499,
 						Message:        "turn aborted",
 					},
@@ -579,37 +584,37 @@ func (s *loopbackServer) runBlockUntilAbort(stream harnessv1.AgentHarness_RunTur
 	}
 }
 
-func (s *loopbackServer) AbortTurn(_ context.Context, req *harnessv1.AbortTurnRequest) (*harnessv1.AbortTurnResponse, error) {
+func (s *loopbackServer) AbortTurn(_ context.Context, req *harnessv2.AbortTurnRequest) (*harnessv2.AbortTurnResponse, error) {
 	s.mu.Lock()
 	turn := s.turns[req.SessionId]
 	s.mu.Unlock()
 	if turn != nil {
 		turn.cancel()
 	}
-	return &harnessv1.AbortTurnResponse{}, nil
+	return &harnessv2.AbortTurnResponse{}, nil
 }
 
-func (s *loopbackServer) ResumeSession(_ context.Context, req *harnessv1.ResumeSessionRequest) (*harnessv1.ResumeSessionResponse, error) {
+func (s *loopbackServer) ResumeSession(_ context.Context, req *harnessv2.ResumeSessionRequest) (*harnessv2.ResumeSessionResponse, error) {
 	s.mu.Lock()
 	_, ok := s.sessions[req.SessionId]
 	s.mu.Unlock()
 	if !ok {
-		return &harnessv1.ResumeSessionResponse{
-			Error: &harnessv1.ErrorDetail{
-				Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND,
+		return &harnessv2.ResumeSessionResponse{
+			Error: &harnessv2.ErrorDetail{
+				Category:       harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND,
 				HttpStatusCode: 404,
 				Message:        "session not found",
 			},
 		}, nil
 	}
-	return &harnessv1.ResumeSessionResponse{}, nil
+	return &harnessv2.ResumeSessionResponse{}, nil
 }
 
-func (s *loopbackServer) ReadMCPResource(_ context.Context, req *harnessv1.ReadMCPResourceRequest) (*harnessv1.ReadMCPResourceResponse, error) {
+func (s *loopbackServer) ReadMCPResource(_ context.Context, req *harnessv2.ReadMCPResourceRequest) (*harnessv2.ReadMCPResourceResponse, error) {
 	if req.ServerName == "loopback" && req.Uri == "loopback://env" {
 		raw, _ := json.Marshal(os.Environ())
-		return &harnessv1.ReadMCPResourceResponse{
-			Contents: []*harnessv1.MCPResourceContent{{
+		return &harnessv2.ReadMCPResourceResponse{
+			Contents: []*harnessv2.MCPResourceContent{{
 				Uri:      req.Uri,
 				MimeType: "application/json",
 				Text:     string(raw),
@@ -619,8 +624,8 @@ func (s *loopbackServer) ReadMCPResource(_ context.Context, req *harnessv1.ReadM
 	if req.ServerName == "loopback" && req.Uri == "loopback://cwd" {
 		wd, _ := os.Getwd()
 		raw, _ := json.Marshal(wd)
-		return &harnessv1.ReadMCPResourceResponse{
-			Contents: []*harnessv1.MCPResourceContent{{
+		return &harnessv2.ReadMCPResourceResponse{
+			Contents: []*harnessv2.MCPResourceContent{{
 				Uri:      req.Uri,
 				MimeType: "application/json",
 				Text:     string(raw),
@@ -632,9 +637,9 @@ func (s *loopbackServer) ReadMCPResource(_ context.Context, req *harnessv1.ReadM
 		sess := s.sessions[req.SessionId]
 		s.mu.Unlock()
 		if sess == nil {
-			return &harnessv1.ReadMCPResourceResponse{
-				Error: &harnessv1.ErrorDetail{
-					Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND,
+			return &harnessv2.ReadMCPResourceResponse{
+				Error: &harnessv2.ErrorDetail{
+					Category:       harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND,
 					HttpStatusCode: 404,
 					Message:        "session not found",
 				},
@@ -654,16 +659,16 @@ func (s *loopbackServer) ReadMCPResource(_ context.Context, req *harnessv1.ReadM
 			"auto_compact_token_limit": sess.AutoCompactTokenLimit,
 		}
 		raw, _ := json.Marshal(snapshot)
-		return &harnessv1.ReadMCPResourceResponse{
-			Contents: []*harnessv1.MCPResourceContent{{
+		return &harnessv2.ReadMCPResourceResponse{
+			Contents: []*harnessv2.MCPResourceContent{{
 				Uri:      req.Uri,
 				MimeType: "application/json",
 				Text:     string(raw),
 			}},
 		}, nil
 	}
-	return &harnessv1.ReadMCPResourceResponse{
-		Contents: []*harnessv1.MCPResourceContent{{
+	return &harnessv2.ReadMCPResourceResponse{
+		Contents: []*harnessv2.MCPResourceContent{{
 			Uri:      req.Uri,
 			MimeType: "text/plain",
 			Text:     "resource:" + req.ServerName + ":" + req.Uri,
@@ -671,11 +676,11 @@ func (s *loopbackServer) ReadMCPResource(_ context.Context, req *harnessv1.ReadM
 	}, nil
 }
 
-func (s *loopbackServer) CloseSession(_ context.Context, req *harnessv1.CloseSessionRequest) (*harnessv1.CloseSessionResponse, error) {
+func (s *loopbackServer) CloseSession(_ context.Context, req *harnessv2.CloseSessionRequest) (*harnessv2.CloseSessionResponse, error) {
 	s.mu.Lock()
 	delete(s.sessions, req.SessionId)
 	s.mu.Unlock()
-	return &harnessv1.CloseSessionResponse{}, nil
+	return &harnessv2.CloseSessionResponse{}, nil
 }
 
 func maybeWithholdHandshake() {
@@ -694,5 +699,5 @@ func maybeWithholdHandshake() {
 
 func main() {
 	maybeWithholdHandshake()
-	harnessplugin.Serve(newLoopbackServer())
+	sdk.Serve(newLoopbackServer())
 }

@@ -29,10 +29,10 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/grpcutf8"
 	"github.com/lonegunmanb/sofa/nib/model"
 	sofaexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/lonegunmanb/sofa/nib/worker/executor/grpccontrol"
-	"github.com/lonegunmanb/sofa/pkg/grpcutf8"
 	nibexecutorv1 "github.com/lonegunmanb/sofa/pkg/nibexecutor/v1"
 )
 

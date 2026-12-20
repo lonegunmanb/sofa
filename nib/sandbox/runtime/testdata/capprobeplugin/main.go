@@ -6,23 +6,26 @@ package main
 import (
 	"context"
 
-	"github.com/lonegunmanb/sofa/pkg/harnessplugin"
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
+	"github.com/lonegunmanb/nib/sdk/go"
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 )
 
 type capProbeServer struct {
-	harnessv1.UnimplementedAgentHarnessServer
+	harnessv2.UnimplementedAgentHarnessServer
 }
 
-func (s *capProbeServer) GetCapabilities(_ context.Context, _ *harnessv1.GetCapabilitiesRequest) (*harnessv1.GetCapabilitiesResponse, error) {
-	return &harnessv1.GetCapabilitiesResponse{
+func (s *capProbeServer) GetCapabilities(_ context.Context, _ *harnessv2.GetCapabilitiesRequest) (*harnessv2.GetCapabilitiesResponse, error) {
+	return &harnessv2.GetCapabilitiesResponse{
 		HarnessName:            "capprobe",
 		HarnessVersion:         "0.1.0",
-		ProtocolVersion:        1,
+		ProtocolVersion:        2,
 		SupportedProviderTypes: []string{"openai"},
+		BuiltinTools: []*harnessv2.BuiltinToolSpec{
+			{Name: "bash", Category: harnessv2.ToolCategory_TOOL_CATEGORY_EXEC},
+		},
 	}, nil
 }
 
 func main() {
-	harnessplugin.Serve(&capProbeServer{})
+	sdk.Serve(&capProbeServer{})
 }

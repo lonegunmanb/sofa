@@ -127,7 +127,7 @@ func TestSidecarExecutorContainerReadOnlyLayoutAndForkConfig(t *testing.T) {
 	rec.HarnessName = "claude"
 
 	opener := &sidecarFakeOpener{
-		caps: harnessruntime.Capabilities{HarnessName: "claude", SupportsSessionFork: true},
+		caps: V2TestCapabilitiesForTest(harnessruntime.Capabilities{HarnessName: "claude", SupportsSessionFork: true}),
 		sess: &sidecarFakeSession{id: "fork-1"},
 	}
 	container := &sidecarRecordingLauncher{opener: opener}
@@ -274,7 +274,7 @@ func TestSidecarExecutorHostModeHarnessGates(t *testing.T) {
 			rec.HarnessName = tc.harness
 
 			opener := &sidecarFakeOpener{
-				caps: harnessruntime.Capabilities{HarnessName: tc.harness, SupportsSessionFork: true},
+				caps: V2TestCapabilitiesForTest(harnessruntime.Capabilities{HarnessName: tc.harness, SupportsSessionFork: true}),
 				sess: &sidecarFakeSession{id: "fork-host-1"},
 			}
 			host := &sidecarRecordingLauncher{opener: opener}
@@ -378,7 +378,7 @@ func TestSidecarExecutorHostBaseEnvCarriesGitOptionalLocks(t *testing.T) {
 func TestSidecarSessionCloseIsIdempotent(t *testing.T) {
 	rec := sidecarTestRecord(t, "podman")
 	opener := &sidecarFakeOpener{
-		caps: harnessruntime.Capabilities{HarnessName: "claude", SupportsSessionFork: true},
+		caps: V2TestCapabilitiesForTest(harnessruntime.Capabilities{HarnessName: "claude", SupportsSessionFork: true}),
 		sess: &sidecarFakeSession{id: "fork-close"},
 	}
 	container := &sidecarRecordingLauncher{opener: opener}
@@ -398,7 +398,7 @@ func TestSidecarSessionCloseIsIdempotent(t *testing.T) {
 func TestSidecarExecutorFailsWhenForkCapabilityDisappears(t *testing.T) {
 	rec := sidecarTestRecord(t, "podman")
 	opener := &sidecarFakeOpener{
-		caps: harnessruntime.Capabilities{HarnessName: "claude", SupportsSessionFork: false},
+		caps: V2TestCapabilitiesForTest(harnessruntime.Capabilities{HarnessName: "claude", SupportsSessionFork: false}),
 		sess: &sidecarFakeSession{id: "fork-no"},
 	}
 	container := &sidecarRecordingLauncher{opener: opener}
@@ -435,7 +435,7 @@ func TestOnSessionOpenedFiresBeforeFirstTurn(t *testing.T) {
 		return harnessruntime.TurnSummary{FinalContent: "done"}, nil
 	}
 	opener := &sidecarFakeOpener{
-		caps: harnessruntime.Capabilities{HarnessName: "claude", SupportsSessionFork: true},
+		caps: V2TestCapabilitiesForTest(harnessruntime.Capabilities{HarnessName: "claude", SupportsSessionFork: true}),
 		sess: sess,
 	}
 
@@ -476,7 +476,7 @@ func TestOnSessionOpenedProbeFailureIsFailClosed(t *testing.T) {
 	}
 
 	called := 0
-	res, err := session.RunWorkPhase(context.Background(), session.WorkSessionConfig{
+	_, err := session.RunWorkPhase(context.Background(), session.WorkSessionConfig{
 		Opener:                opener,
 		Prompt:                "work",
 		CheckpointEveryRounds: 5,
@@ -485,9 +485,9 @@ func TestOnSessionOpenedProbeFailureIsFailClosed(t *testing.T) {
 			assert.False(t, caps.SupportsSessionFork, "a failed probe must never advertise fork support")
 		},
 	})
-	require.NoError(t, err, "a failed capability probe must never fail the phase")
-	assert.Equal(t, session.OutcomeSucceeded, res.Outcome.Status)
-	assert.Equal(t, 1, called)
+	require.Error(t, err, "a failed capability probe must reject the session instead of running turns")
+	assert.Contains(t, err.Error(), "capabilities unavailable")
+	assert.Zero(t, called, "OnSessionOpened must not report a session whose capabilities were not validated")
 }
 
 func TestOnSessionOpenedFiresForQCPhase(t *testing.T) {
@@ -502,7 +502,7 @@ func TestOnSessionOpenedFiresForQCPhase(t *testing.T) {
 		return harnessruntime.TurnSummary{}, nil
 	}
 	opener := &sidecarFakeOpener{
-		caps: harnessruntime.Capabilities{HarnessName: "claude", SupportsSessionFork: true},
+		caps: V2TestCapabilitiesForTest(harnessruntime.Capabilities{HarnessName: "claude", SupportsSessionFork: true}),
 		sess: sess,
 	}
 	ledger, err := session.NewQCLedger(map[string]string{"tests": "pass"})
@@ -561,7 +561,7 @@ func TestLiveSessionRegistrationFromWorkAndQCMountLayouts(t *testing.T) {
 		ResolveOpts: harnessinstaller.ResolveOptions{PluginDir: "/host/plugins"},
 	}.callback()
 
-	hook("sess-work-7", harnessruntime.Capabilities{HarnessName: "claude", SupportsSessionFork: true})
+	hook("sess-work-7", V2TestCapabilitiesForTest(harnessruntime.Capabilities{HarnessName: "claude", SupportsSessionFork: true}))
 
 	rec, err := reg.Resolve(SidecarRoleWork)
 	require.NoError(t, err)
@@ -592,7 +592,7 @@ func TestLiveSessionRegistrationFromWorkAndQCMountLayouts(t *testing.T) {
 		Base:     base,
 		Harness:  harnessspecHarness("claude"),
 	}.callback()
-	expertHook("sess-expert-1", harnessruntime.Capabilities{SupportsSessionFork: true})
+	expertHook("sess-expert-1", V2TestCapabilitiesForTest(harnessruntime.Capabilities{SupportsSessionFork: true}))
 	assert.Empty(t, reg2.Snapshot(), "expert sessions must never enter the live session registry")
 
 	nilHook := liveSessionRegistration{Role: SidecarRoleWork}.callback()
@@ -753,7 +753,7 @@ type sidecarFakeOpener struct {
 
 func (o *sidecarFakeOpener) Capabilities(context.Context) (harnessruntime.Capabilities, error) {
 	if o.capsErr != nil {
-		return harnessruntime.Capabilities{}, o.capsErr
+		return V2TestCapabilitiesForTest(harnessruntime.Capabilities{}), o.capsErr
 	}
 	return o.caps, nil
 }
@@ -814,6 +814,7 @@ func (s *sidecarFakeSession) RunTurn(ctx context.Context, prompt string, _ func(
 
 func (s *sidecarFakeSession) Abort(context.Context) error  { return nil }
 func (s *sidecarFakeSession) Resume(context.Context) error { return nil }
+func (s *sidecarFakeSession) Flush(context.Context) error  { return nil }
 
 func (s *sidecarFakeSession) ReadMCPResource(context.Context, string, string) ([]harnessruntime.MCPResourceContent, error) {
 	return nil, nil

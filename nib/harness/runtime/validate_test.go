@@ -4,15 +4,15 @@ import (
 	"context"
 	"testing"
 
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 )
 
 type controlRecordingClient struct {
-	harnessv1.AgentHarnessClient
+	harnessv2.AgentHarnessClient
 
 	openSessionID string
 	openCalls     int
@@ -20,53 +20,69 @@ type controlRecordingClient struct {
 	abortCalls    int
 	resumeCalls   int
 	closeCalls    int
-	lastOpenReq   *harnessv1.OpenSessionRequest
+	lastOpenReq   *harnessv2.OpenSessionRequest
+}
+
+func (c *controlRecordingClient) GetCapabilities(
+	context.Context,
+	*harnessv2.GetCapabilitiesRequest,
+	...grpc.CallOption,
+) (*harnessv2.GetCapabilitiesResponse, error) {
+	return &harnessv2.GetCapabilitiesResponse{
+		HarnessName:     "recording",
+		ProtocolVersion: 2,
+		BuiltinTools: []*harnessv2.BuiltinToolSpec{{
+			Name:               "bash",
+			Category:           harnessv2.ToolCategory_TOOL_CATEGORY_EXEC,
+			ExpectsStreamStart: true,
+		}},
+	}, nil
 }
 
 func (c *controlRecordingClient) OpenSession(
 	_ context.Context,
-	in *harnessv1.OpenSessionRequest,
+	in *harnessv2.OpenSessionRequest,
 	_ ...grpc.CallOption,
-) (*harnessv1.OpenSessionResponse, error) {
+) (*harnessv2.OpenSessionResponse, error) {
 	c.openCalls++
 	c.lastOpenReq = in
-	return &harnessv1.OpenSessionResponse{SessionId: c.openSessionID}, nil
+	return &harnessv2.OpenSessionResponse{SessionId: c.openSessionID}, nil
 }
 
 func (c *controlRecordingClient) ReadMCPResource(
 	context.Context,
-	*harnessv1.ReadMCPResourceRequest,
+	*harnessv2.ReadMCPResourceRequest,
 	...grpc.CallOption,
-) (*harnessv1.ReadMCPResourceResponse, error) {
+) (*harnessv2.ReadMCPResourceResponse, error) {
 	c.readMCPCalls++
-	return &harnessv1.ReadMCPResourceResponse{}, nil
+	return &harnessv2.ReadMCPResourceResponse{}, nil
 }
 
 func (c *controlRecordingClient) AbortTurn(
 	context.Context,
-	*harnessv1.AbortTurnRequest,
+	*harnessv2.AbortTurnRequest,
 	...grpc.CallOption,
-) (*harnessv1.AbortTurnResponse, error) {
+) (*harnessv2.AbortTurnResponse, error) {
 	c.abortCalls++
-	return &harnessv1.AbortTurnResponse{}, nil
+	return &harnessv2.AbortTurnResponse{}, nil
 }
 
 func (c *controlRecordingClient) ResumeSession(
 	context.Context,
-	*harnessv1.ResumeSessionRequest,
+	*harnessv2.ResumeSessionRequest,
 	...grpc.CallOption,
-) (*harnessv1.ResumeSessionResponse, error) {
+) (*harnessv2.ResumeSessionResponse, error) {
 	c.resumeCalls++
-	return &harnessv1.ResumeSessionResponse{}, nil
+	return &harnessv2.ResumeSessionResponse{}, nil
 }
 
 func (c *controlRecordingClient) CloseSession(
 	context.Context,
-	*harnessv1.CloseSessionRequest,
+	*harnessv2.CloseSessionRequest,
 	...grpc.CallOption,
-) (*harnessv1.CloseSessionResponse, error) {
+) (*harnessv2.CloseSessionResponse, error) {
 	c.closeCalls++
-	return &harnessv1.CloseSessionResponse{}, nil
+	return &harnessv2.CloseSessionResponse{}, nil
 }
 
 func TestOpenRejectsInvalidUTF8ControlFieldsBeforeRPC(t *testing.T) {

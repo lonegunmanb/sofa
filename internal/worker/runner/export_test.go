@@ -5,6 +5,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/session"
+	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 )
 
@@ -115,4 +116,59 @@ func MergePendingInterjectionsForTest(entries []session.ConversationEntry, pendi
 // part of the production API.
 func FormatGatekeeperFailurePromptForTest(f *sandboxruntime.GatekeeperFailure) string {
 	return formatGatekeeperFailurePrompt(f)
+}
+
+// V2TestCapabilitiesForTest upgrades a mock opener's capabilities to strict protocol v2 with a
+// complete built-in manifest matching the removed legacy compatibility catalog.
+func V2TestCapabilitiesForTest(c harnessruntime.Capabilities) harnessruntime.Capabilities {
+	if c.ProtocolVersion == 0 {
+		c.ProtocolVersion = 2
+	}
+	if len(c.BuiltinTools) == 0 {
+		c.BuiltinTools = v2TestBuiltinTools()
+	}
+	return c
+}
+
+func v2TestBuiltinTools() []harnessruntime.BuiltinToolSpec {
+	type spec struct {
+		name   string
+		cat    harnessruntime.ToolCategory
+		stream bool
+	}
+	specs := []spec{
+		{"bash", harnessruntime.ToolCategoryExec, true}, {"shell", harnessruntime.ToolCategoryExec, true},
+		{"powershell", harnessruntime.ToolCategoryExec, true}, {"pwsh", harnessruntime.ToolCategoryExec, true},
+		{"sh", harnessruntime.ToolCategoryExec, true}, {"cmd", harnessruntime.ToolCategoryExec, true},
+		{"exec_command", harnessruntime.ToolCategoryExec, true}, {"unified_exec", harnessruntime.ToolCategoryExec, true},
+		{"local_shell", harnessruntime.ToolCategoryExec, true}, {"local_shell_call", harnessruntime.ToolCategoryExec, true},
+		{"locallshellcall", harnessruntime.ToolCategoryExec, true}, {"run_command", harnessruntime.ToolCategoryExec, true},
+		{"run_cmd", harnessruntime.ToolCategoryExec, true},
+		{"apply_patch", harnessruntime.ToolCategoryWrite, true}, {"applypatch", harnessruntime.ToolCategoryWrite, true},
+		{"filechange", harnessruntime.ToolCategoryWrite, true}, {"file_change", harnessruntime.ToolCategoryWrite, true},
+		{"patch", harnessruntime.ToolCategoryWrite, true}, {"write_file", harnessruntime.ToolCategoryWrite, true},
+		{"write", harnessruntime.ToolCategoryWrite, true}, {"edit", harnessruntime.ToolCategoryWrite, true},
+		{"create_file", harnessruntime.ToolCategoryWrite, true},
+		{"view", harnessruntime.ToolCategoryRead, false}, {"view_image", harnessruntime.ToolCategoryRead, false},
+		{"view_file", harnessruntime.ToolCategoryRead, false}, {"view_file_chunked", harnessruntime.ToolCategoryRead, false},
+		{"view_file_outline", harnessruntime.ToolCategoryRead, false}, {"view_code_item", harnessruntime.ToolCategoryRead, false},
+		{"view_content_chunk", harnessruntime.ToolCategoryRead, false}, {"read", harnessruntime.ToolCategoryRead, false},
+		{"read_file", harnessruntime.ToolCategoryRead, false}, {"notebookread", harnessruntime.ToolCategoryRead, false},
+		{"read_notebook", harnessruntime.ToolCategoryRead, false}, {"grep", harnessruntime.ToolCategoryRead, false},
+		{"grep_search", harnessruntime.ToolCategoryRead, false}, {"glob", harnessruntime.ToolCategoryRead, false},
+		{"glob_files", harnessruntime.ToolCategoryRead, false}, {"list_dir", harnessruntime.ToolCategoryRead, false},
+		{"list_directory", harnessruntime.ToolCategoryRead, false}, {"search", harnessruntime.ToolCategoryRead, false},
+		{"search_directory", harnessruntime.ToolCategoryRead, false}, {"find_file", harnessruntime.ToolCategoryRead, false},
+		{"find_by_name", harnessruntime.ToolCategoryRead, false}, {"ls", harnessruntime.ToolCategoryRead, false},
+		{"skill_lookup", harnessruntime.ToolCategoryRead, false}, {"web_search", harnessruntime.ToolCategoryRead, false},
+		{"websearch", harnessruntime.ToolCategoryRead, false},
+		{"todo_draft", harnessruntime.ToolCategoryMeta, false}, {"todowrite", harnessruntime.ToolCategoryMeta, false},
+		{"report_intent", harnessruntime.ToolCategoryMeta, false}, {"update_steps", harnessruntime.ToolCategoryMeta, false},
+		{"task_boundary", harnessruntime.ToolCategoryMeta, false},
+	}
+	out := make([]harnessruntime.BuiltinToolSpec, 0, len(specs))
+	for _, s := range specs {
+		out = append(out, harnessruntime.BuiltinToolSpec{Name: s.name, Category: s.cat, ExpectsStreamStart: s.stream})
+	}
+	return out
 }

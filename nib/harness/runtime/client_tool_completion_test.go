@@ -5,47 +5,51 @@ import (
 	"testing"
 	"time"
 
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 )
 
 type captureRunTurnStream struct {
 	grpc.ClientStream
-	sent chan *harnessv1.HostTurnFrame
+	sent chan *harnessv2.HostTurnFrame
 }
 
-func (s *captureRunTurnStream) Send(frame *harnessv1.HostTurnFrame) error {
+func (s *captureRunTurnStream) Send(frame *harnessv2.HostTurnFrame) error {
 	s.sent <- frame
 	return nil
 }
 
-func (s *captureRunTurnStream) Recv() (*harnessv1.PluginTurnFrame, error) {
+func (s *captureRunTurnStream) Recv() (*harnessv2.PluginTurnFrame, error) {
 	return nil, nil
 }
 
 func TestStartPostToolUseMarksCompletionBeforeAsyncHook(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
-	stream := &captureRunTurnStream{sent: make(chan *harnessv1.HostTurnFrame, 1)}
-	sess := &GRPCSession{
-		postToolUseContextHook: func(context.Context, PostToolUseInput) (PostToolUseOutput, error) {
+	stream := &captureRunTurnStream{sent: make(chan *harnessv2.HostTurnFrame, 1)}
+	sess := newV2GRPCSession("sess-post-tool", nil, 0, SessionConfig{
+		PostToolUseContextHook: func(context.Context, PostToolUseInput) (PostToolUseOutput, error) {
 			close(started)
 			<-release
 			return PostToolUseOutput{}, nil
 		},
-	}
-	state := &turnRunState{
+	})
+	state := &v2TurnState{
 		session:       sess,
 		ctx:           context.Background(),
 		stream:        stream,
 		toolCompleted: make(map[string]bool),
 	}
-	state.startPostToolUse(&harnessv1.PostToolUseRequest{
-		HookCallId: "hk-post-1",
-		ToolCallId: "call-1",
-		ToolName:   "shell",
-	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		state.handlePostToolUse(&harnessv2.PostToolUseRequest{
+			HookCallId: "hk-post-1",
+			ToolCallId: "call-1",
+			ToolName:   "shell",
+		})
+	}()
 	select {
 	case <-started:
 	case <-time.After(time.Second):
@@ -60,5 +64,9 @@ func TestStartPostToolUseMarksCompletionBeforeAsyncHook(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("post-tool ack was not sent")
 	}
-	state.wg.Wait()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("post-tool hook did not finish")
+	}
 }

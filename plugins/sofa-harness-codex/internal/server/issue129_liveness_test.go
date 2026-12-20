@@ -9,7 +9,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 )
 
 func TestIssue129AbortTurnTimeoutKillsWedgedAppServerAndReturnsUnavailable(t *testing.T) {
@@ -40,13 +40,13 @@ func TestIssue129AbortTurnTimeoutKillsWedgedAppServerAndReturnsUnavailable(t *te
 	stream.in <- issue82StartFrame(sessionID, "host-turn-hung-interrupt", "run a long tool")
 	done := make(chan error, 1)
 	go func() { done <- srv.RunTurn(stream) }()
-	stream.waitFrame(t, func(frame *harnessv1.PluginTurnFrame) bool {
+	stream.waitFrame(t, func(frame *harnessv2.PluginTurnFrame) bool {
 		ev := frame.GetEvent()
-		return ev != nil && ev.GetKind() == harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
+		return ev != nil && ev.GetKind() == harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
 	})
 
 	start := time.Now()
-	_, err := srv.AbortTurn(context.Background(), &harnessv1.AbortTurnRequest{
+	_, err := srv.AbortTurn(context.Background(), &harnessv2.AbortTurnRequest{
 		SessionId: sessionID,
 		TurnId:    "host-turn-hung-interrupt",
 	})
@@ -92,7 +92,7 @@ func TestIssue129ResumeSessionTimeoutKillsWedgedAppServerAndReturnsUnavailable(t
 	sess.wedged.Store(true)
 
 	start := time.Now()
-	_, err := srv.ResumeSession(context.Background(), &harnessv1.ResumeSessionRequest{SessionId: sessionID})
+	_, err := srv.ResumeSession(context.Background(), &harnessv2.ResumeSessionRequest{SessionId: sessionID})
 	elapsed := time.Since(start)
 	if status.Code(err) != codes.Unavailable {
 		t.Fatalf("ResumeSession error = %v (code=%v), want codes.Unavailable", err, status.Code(err))

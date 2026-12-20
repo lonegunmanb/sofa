@@ -18,14 +18,15 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	nibsdk "github.com/lonegunmanb/nib/sdk/go"
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 	"github.com/lonegunmanb/sofa-harness-codex/internal/appserver"
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 )
 
 const (
 	harnessName    = "sofa-harness-codex"
 	defaultVersion = "0.1.0"
-	protocolVer    = 1
+	protocolVer    = 2
 	// hostToolTimeout bounds a blocked MCP host-tool round trip.
 	hostToolTimeout = 30 * time.Minute
 	// hookTimeout bounds a blocked PreToolUse/PostToolUse round trip.
@@ -113,7 +114,7 @@ func WithLivenessTimeout(d time.Duration) Option {
 
 // Server implements the 7-RPC AgentHarness service on top of codex app-server.
 type Server struct {
-	harnessv1.UnimplementedAgentHarnessServer
+	harnessv2.UnimplementedAgentHarnessServer
 
 	version         string
 	execPath        func() (string, error)
@@ -148,43 +149,47 @@ func New(opts ...Option) *Server {
 }
 
 // GetCapabilities implements the capability handshake.
-func (s *Server) GetCapabilities(context.Context, *harnessv1.GetCapabilitiesRequest) (*harnessv1.GetCapabilitiesResponse, error) {
-	return &harnessv1.GetCapabilitiesResponse{
+func (s *Server) GetCapabilities(context.Context, *harnessv2.GetCapabilitiesRequest) (*harnessv2.GetCapabilitiesResponse, error) {
+	resp, err := nibsdk.CapabilitiesBuilder{
 		HarnessName:            harnessName,
 		HarnessVersion:         s.version,
-		ProtocolVersion:        protocolVer,
 		SupportedProviderTypes: []string{"openai", "azure"},
 		SupportsSessionResume:  true,
 		SupportsSessionFork:    true,
 		SupportsMcpServers:     true,
 		SupportsMcpResources:   false,
 		SupportsSkills:         true,
-		DenyFeedbackMode:       harnessv1.DenyFeedbackMode_DENY_FEEDBACK_MODE_INLINE,
+		DenyFeedbackMode:       harnessv2.DenyFeedbackMode_DENY_FEEDBACK_MODE_INLINE,
 		// Codex 0.174.0's PostToolUse additionalContext corrupts Responses API
 		// function_call_output pairing on strict providers (e.g. DeepSeek
 		// "No tool output found for tool call"). Keep PostToolUse silent and
 		// let nib/session deliver advisories atomically via PreToolUse (Iron Rule #9).
 		SupportsPostToolContext: false,
-	}, nil
+		BuiltinTools:            codexBuiltinTools(),
+	}.Build()
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "build capabilities: %v", err)
+	}
+	return resp, nil
 }
 
 // OpenSession creates or resumes a codex thread.
-func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequest) (*harnessv1.OpenSessionResponse, error) {
+func (s *Server) OpenSession(ctx context.Context, req *harnessv2.OpenSessionRequest) (*harnessv2.OpenSessionResponse, error) {
 	st, detail := s.resolveOpenSession(req)
 	if detail != nil {
-		return &harnessv1.OpenSessionResponse{Error: detail}, nil
+		return &harnessv2.OpenSessionResponse{Error: detail}, nil
 	}
 	if detail := s.startSessionBroker(ctx, req, st); detail != nil {
-		return &harnessv1.OpenSessionResponse{Error: detail}, nil
+		return &harnessv2.OpenSessionResponse{Error: detail}, nil
 	}
 	if detail := s.startSessionClient(ctx, req, st); detail != nil {
-		return &harnessv1.OpenSessionResponse{Error: detail}, nil
+		return &harnessv2.OpenSessionResponse{Error: detail}, nil
 	}
 	defer st.initCancel()
 
 	threadID, resumed, detail := s.openSessionThread(ctx, req, st)
 	if detail != nil {
-		return &harnessv1.OpenSessionResponse{Error: detail}, nil
+		return &harnessv2.OpenSessionResponse{Error: detail}, nil
 	}
 
 	st.sess.id = threadID
@@ -192,15 +197,15 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 	st.sess.effort = strings.TrimSpace(req.GetReasoningEffort())
 	if err := writeThreadRecord(st.sessDir, threadID); err != nil {
 		st.sess.cleanup()
-		return &harnessv1.OpenSessionResponse{Error: errorDetail(
-			harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "persist thread record: %v", err)}, nil
+		return &harnessv2.OpenSessionResponse{Error: errorDetail(
+			harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "persist thread record: %v", err)}, nil
 	}
 
 	s.mu.Lock()
 	s.sessions[threadID] = st.sess
 	s.mu.Unlock()
 
-	return &harnessv1.OpenSessionResponse{SessionId: threadID, Resumed: resumed}, nil
+	return &harnessv2.OpenSessionResponse{SessionId: threadID, Resumed: resumed}, nil
 }
 
 // openSessionState carries the resolved inputs and live runtime of one session.
@@ -223,7 +228,7 @@ type openSessionState struct {
 	initCancel            context.CancelFunc
 }
 
-func (s *Server) resolveOpenSession(req *harnessv1.OpenSessionRequest) (*openSessionState, *harnessv1.ErrorDetail) {
+func (s *Server) resolveOpenSession(req *harnessv2.OpenSessionRequest) (*openSessionState, *harnessv2.ErrorDetail) {
 	opts, optErr := parseOptions(req.GetHarnessOptionsJson())
 	if optErr != nil {
 		return nil, optErr
@@ -247,7 +252,7 @@ func (s *Server) resolveOpenSession(req *harnessv1.OpenSessionRequest) (*openSes
 	codexBin, err := s.resolveCodex(opts, s.execPath, s.lookPath)
 	if err != nil {
 		return nil, errorDetail(
-			harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY, 500,
+			harnessv2.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY, 500,
 			"bundled codex executable is missing: %v", err)
 	}
 
@@ -262,12 +267,12 @@ func (s *Server) resolveOpenSession(req *harnessv1.OpenSessionRequest) (*openSes
 		// Resuming the source and forking it in one call would let the sidecar
 		// append to the very transcript the fork must leave untouched.
 		return nil, errorDetail(
-			harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 400,
+			harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, 400,
 			"resume_session_id and fork_from_session_id are mutually exclusive")
 	}
 	storeRoot := sessionStoreRoot(req.GetSessionStoreDirectory())
 	var sessDir, home string
-	var findErr *harnessv1.ErrorDetail
+	var findErr *harnessv2.ErrorDetail
 	if forkID != "" {
 		sessDir, home, findErr = locateForkSession(storeRoot, forkID, auth)
 	} else {
@@ -301,9 +306,10 @@ func (s *Server) resolveOpenSession(req *harnessv1.OpenSessionRequest) (*openSes
 	}, nil
 }
 
-func (s *Server) startSessionBroker(ctx context.Context, req *harnessv1.OpenSessionRequest, st *openSessionState) *harnessv1.ErrorDetail {
+func (s *Server) startSessionBroker(ctx context.Context, req *harnessv2.OpenSessionRequest, st *openSessionState) *harnessv2.ErrorDetail {
 	st.sess = &session{
 		server:                     s,
+		hostToolNamespace:          req.GetHostToolNamespace(),
 		dir:                        st.sessDir,
 		home:                       st.home,
 		codexBin:                   st.codexBin,
@@ -314,8 +320,6 @@ func (s *Server) startSessionBroker(ctx context.Context, req *harnessv1.OpenSess
 		sandbox:                    st.sandboxMode,
 		scrubber:                   scrubberForSession(req, st.auth),
 		toolNames:                  map[string]string{},
-		hookPosted:                 map[string]bool{},
-		hookDeclined:               map[string]bool{},
 		configuredContextWindow:    st.contextWindowTokens,
 		configuredAutoCompactLimit: st.autoCompactTokenLimit,
 		nativeOpenAIAuth:           st.auth.Mode == authModeHost,
@@ -323,13 +327,13 @@ func (s *Server) startSessionBroker(ctx context.Context, req *harnessv1.OpenSess
 	br, brokerErr := startBroker(ctx, st.sess, filepath.Join(st.sessDir, "run"))
 	if brokerErr != nil {
 		_ = os.RemoveAll(st.sessDir)
-		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "start bridge socket: %v", brokerErr)
+		return errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "start bridge socket: %v", brokerErr)
 	}
 	st.sess.broker = br
 	return nil
 }
 
-func (s *Server) startSessionClient(ctx context.Context, req *harnessv1.OpenSessionRequest, st *openSessionState) *harnessv1.ErrorDetail {
+func (s *Server) startSessionClient(ctx context.Context, req *harnessv2.OpenSessionRequest, st *openSessionState) *harnessv2.ErrorDetail {
 	cfg := codexConfig{
 		Executable:                 st.execPath,
 		SocketPath:                 st.sess.broker.Path(),
@@ -342,6 +346,7 @@ func (s *Server) startSessionClient(ctx context.Context, req *harnessv1.OpenSess
 		ModelAutoCompactTokenLimit: st.autoCompactTokenLimit,
 		TrustedProject:             st.cwd,
 		MCPServers:                 req.GetMcpServers(),
+		HostToolNamespace:          st.sess.hostToolNamespace,
 	}
 	if st.auth.Mode == authModeProvider {
 		cfg.Provider = &st.auth.Provider
@@ -353,10 +358,10 @@ func (s *Server) startSessionClient(ctx context.Context, req *harnessv1.OpenSess
 		// (the operator's ~/.codex, or the source session's directory that a
 		// fork must leave byte-identical), so session settings travel as -c
 		// flags and pre-existing mcp_servers tables are disabled, never rewritten.
-		appArgs = cfg.overrideArgs(rogueMCPNames(filepath.Join(st.home, "config.toml")))
+		appArgs = cfg.overrideArgs(rogueMCPNames(filepath.Join(st.home, "config.toml"), cfg.HostToolNamespace))
 	} else if err := writeConfig(st.home, cfg); err != nil {
 		st.sess.cleanup()
-		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "write codex config: %v", err)
+		return errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "write codex config: %v", err)
 	}
 	st.sess.hookConfig = cfg.trustedHookConfig(st.home, useOverrideArgs)
 
@@ -410,7 +415,7 @@ func (s *Server) startSessionClient(ctx context.Context, req *harnessv1.OpenSess
 	return nil
 }
 
-func (s *Server) openSessionThread(ctx context.Context, req *harnessv1.OpenSessionRequest, st *openSessionState) (string, bool, *harnessv1.ErrorDetail) {
+func (s *Server) openSessionThread(ctx context.Context, req *harnessv2.OpenSessionRequest, st *openSessionState) (string, bool, *harnessv2.ErrorDetail) {
 	if st.resumeID != "" {
 		var resumedThread appserver.ThreadStartResult
 		resumeParams := appserver.ThreadResumeParams{
@@ -425,8 +430,8 @@ func (s *Server) openSessionThread(ctx context.Context, req *harnessv1.OpenSessi
 		if err := st.sess.client.Call(st.initCtx, "thread/resume", resumeParams, &resumedThread); err != nil {
 			st.sess.cleanup()
 			detail := classifyCodexError(err)
-			if detail.Category == harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL {
-				detail = errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404,
+			if detail.Category == harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL {
+				detail = errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404,
 					"resume codex thread %q: %s", st.resumeID, detail.Message)
 			}
 			return "", false, detail
@@ -452,8 +457,8 @@ func (s *Server) openSessionThread(ctx context.Context, req *harnessv1.OpenSessi
 		if err := st.sess.client.Call(st.initCtx, "thread/fork", forkParams, &forked); err != nil {
 			st.sess.cleanup()
 			detail := classifyCodexError(err)
-			if detail.Category == harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL {
-				detail = errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404,
+			if detail.Category == harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL {
+				detail = errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404,
 					"fork codex thread %q: %s", st.forkID, detail.Message)
 			}
 			return "", false, detail
@@ -461,7 +466,7 @@ func (s *Server) openSessionThread(ctx context.Context, req *harnessv1.OpenSessi
 		threadID := forked.Thread.ID
 		if threadID == "" {
 			st.sess.cleanup()
-			return "", false, errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "codex returned an empty fork thread id")
+			return "", false, errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "codex returned an empty fork thread id")
 		}
 		// codex builds that ignore developerInstructions on thread/fork would
 		// otherwise run the fork without its read-only system prompt, so it is
@@ -486,87 +491,117 @@ func (s *Server) openSessionThread(ctx context.Context, req *harnessv1.OpenSessi
 	threadID := started.Thread.ID
 	if threadID == "" {
 		st.sess.cleanup()
-		return "", false, errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "codex returned an empty thread id")
+		return "", false, errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "codex returned an empty thread id")
 	}
 	return threadID, false, nil
 }
 
 // RunTurn executes one turn and streams events back to the host.
-func (s *Server) RunTurn(stream harnessv1.AgentHarness_RunTurnServer) error {
-	first, err := stream.Recv()
+func (s *Server) RunTurn(stream harnessv2.AgentHarness_RunTurnServer) error {
+	forwarder := nibsdk.NewTurnForwarder(stream)
+	defer forwarder.Close()
+	start, err := waitForTurnStart(stream, forwarder)
 	if err != nil {
 		return err
 	}
-	start := first.GetStartTurn()
-	if start == nil {
-		return status.Error(codes.InvalidArgument, "the first RunTurn frame must be StartTurnRequest")
-	}
 	sess := s.session(start.GetSessionId())
 	if sess == nil {
-		_ = stream.Send(&harnessv1.PluginTurnFrame{Payload: &harnessv1.PluginTurnFrame_TurnResult{
-			TurnResult: &harnessv1.TurnResult{
-				TurnId: start.GetTurnId(),
-				Error: errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404,
-					"unknown session %q", start.GetSessionId()),
-			},
-		}})
+		finishTurnWithError(forwarder, start.GetTurnId(), errorDetail(
+			harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404, "unknown session %q", start.GetSessionId()))
 		return nil
 	}
 
 	if err := sess.acquireTurn(stream.Context()); err != nil {
-		_ = stream.Send(&harnessv1.PluginTurnFrame{Payload: &harnessv1.PluginTurnFrame_TurnResult{
-			TurnResult: &harnessv1.TurnResult{TurnId: start.GetTurnId(), Error: contextErrorDetail(err)},
-		}})
+		finishTurnWithError(forwarder, start.GetTurnId(), contextErrorDetail(err))
 		return nil
 	}
 	defer sess.releaseTurn()
 	if err := stream.Context().Err(); err != nil {
-		_ = stream.Send(&harnessv1.PluginTurnFrame{Payload: &harnessv1.PluginTurnFrame_TurnResult{
-			TurnResult: &harnessv1.TurnResult{TurnId: start.GetTurnId(), Error: contextErrorDetail(err)},
-		}})
+		finishTurnWithError(forwarder, start.GetTurnId(), contextErrorDetail(err))
 		return nil
 	}
 	if detail := sess.admissionError(); detail != nil {
-		_ = stream.Send(&harnessv1.PluginTurnFrame{Payload: &harnessv1.PluginTurnFrame_TurnResult{
-			TurnResult: &harnessv1.TurnResult{TurnId: start.GetTurnId(), Error: detail},
-		}})
+		finishTurnWithError(forwarder, start.GetTurnId(), detail)
 		return nil
 	}
 
 	turnCtx, cancelTurn := sess.operationContext(stream.Context())
 	defer cancelTurn()
-	router := newTurnRouter()
-	turnGen := sess.beginTurn(stream, router, start.GetTurnId())
+	pipe := nibsdk.NewPipeChannel[*harnessv2.PluginTurnFrame]()
+	if err := forwarder.RegisterFramePipe(pipe); err != nil {
+		return status.Errorf(codes.Internal, "register turn frame pipe: %v", err)
+	}
+	defer func() { _ = pipe.Close() }()
+	forwarder.AddPreFlushHook(sess.flushPreFlush)
+	turnGen := sess.beginTurn(stream, forwarder, pipe, start.GetTurnId())
 	defer sess.endTurnFor(turnGen)
 
-	go func() {
-		for {
-			frame, recvErr := stream.Recv()
-			if recvErr != nil {
-				router.close()
-				return
-			}
-			router.deliver(frame)
-		}
-	}()
+	go readHostFrames(stream, forwarder, turnCtx, cancelTurn)
 
 	result, rpcErr := sess.runTurn(turnCtx, start)
-	if !sess.forcedClose.Load() {
-		sess.closeOutstandingToolCalls(turnCtx)
-	}
-	if rpcErr != nil {
+	if rpcErr != nil || sess.forcedClose.Load() {
 		return rpcErr
 	}
-	_ = sess.send(&harnessv1.PluginTurnFrame{Payload: &harnessv1.PluginTurnFrame_TurnResult{TurnResult: result}})
+	sess.drainEvents(turnCtx)
+	if sess.forcedClose.Load() {
+		return nil
+	}
+	if err := forwarder.FinishTurn(result); err != nil {
+		if sess.forcedClose.Load() {
+			return nil
+		}
+		return err
+	}
 	return nil
 }
 
+func finishTurnWithError(forwarder *nibsdk.TurnForwarder, turnID string, detail *harnessv2.ErrorDetail) {
+	if forwarder == nil || detail == nil {
+		return
+	}
+	_ = forwarder.FinishTurn(&harnessv2.TurnResult{TurnId: turnID, Error: detail})
+}
+
+func readHostFrames(stream harnessv2.AgentHarness_RunTurnServer, forwarder *nibsdk.TurnForwarder, turnCtx context.Context, cancel context.CancelFunc) {
+	for {
+		frame, recvErr := stream.Recv()
+		if recvErr != nil {
+			cancel()
+			return
+		}
+		if err := forwarder.HandleHostFrame(turnCtx, frame); err != nil && !errors.Is(err, nibsdk.ErrUnsupportedHostFrame) {
+			cancel()
+			return
+		}
+	}
+}
+
+func waitForTurnStart(stream harnessv2.AgentHarness_RunTurnServer, forwarder *nibsdk.TurnForwarder) (*harnessv2.StartTurnRequest, error) {
+	for {
+		frame, recvErr := stream.Recv()
+		if recvErr != nil {
+			return nil, recvErr
+		}
+		if flushReq := frame.GetFlushRequest(); flushReq != nil {
+			if err := forwarder.HandleFlushRequest(stream.Context(), flushReq); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		start := frame.GetStartTurn()
+		if start == nil {
+			return nil, status.Error(codes.InvalidArgument, "RunTurn frames before StartTurnRequest may only be FlushRequest")
+		}
+		return start, nil
+	}
+}
+
 // AbortTurn interrupts the in-flight codex turn.
-func (s *Server) AbortTurn(ctx context.Context, req *harnessv1.AbortTurnRequest) (*harnessv1.AbortTurnResponse, error) {
+func (s *Server) AbortTurn(ctx context.Context, req *harnessv2.AbortTurnRequest) (*harnessv2.AbortTurnResponse, error) {
 	sess := s.session(req.GetSessionId())
 	if sess == nil {
-		return &harnessv1.AbortTurnResponse{Error: errorDetail(
-			harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404, "unknown session %q", req.GetSessionId())}, nil
+		return &harnessv2.AbortTurnResponse{Error: errorDetail(
+			harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404, "unknown session %q", req.GetSessionId())}, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -575,47 +610,47 @@ func (s *Server) AbortTurn(ctx context.Context, req *harnessv1.AbortTurnRequest)
 		if errors.Is(err, errAppServerUnresponsive) {
 			return nil, status.Errorf(codes.Unavailable, "%v", err)
 		}
-		return &harnessv1.AbortTurnResponse{Error: contextErrorDetail(err)}, nil
+		return &harnessv2.AbortTurnResponse{Error: contextErrorDetail(err)}, nil
 	}
-	return &harnessv1.AbortTurnResponse{}, nil
+	return &harnessv2.AbortTurnResponse{}, nil
 }
 
 // ResumeSession waits for any interrupted turn to settle and restarts the
 // codex app-server subprocess when the live client is dead or wedged.
-func (s *Server) ResumeSession(ctx context.Context, req *harnessv1.ResumeSessionRequest) (*harnessv1.ResumeSessionResponse, error) {
+func (s *Server) ResumeSession(ctx context.Context, req *harnessv2.ResumeSessionRequest) (*harnessv2.ResumeSessionResponse, error) {
 	sess := s.session(req.GetSessionId())
 	if sess == nil {
-		return &harnessv1.ResumeSessionResponse{Error: errorDetail(
-			harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404, "unknown session %q", req.GetSessionId())}, nil
+		return &harnessv2.ResumeSessionResponse{Error: errorDetail(
+			harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404, "unknown session %q", req.GetSessionId())}, nil
 	}
 	if err := sess.ensureLiveClient(ctx); err != nil {
 		if sess.closed.Load() {
-			return &harnessv1.ResumeSessionResponse{Error: errorDetail(
-				harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404, "session %q is closed", req.GetSessionId())}, nil
+			return &harnessv2.ResumeSessionResponse{Error: errorDetail(
+				harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404, "session %q is closed", req.GetSessionId())}, nil
 		}
 		if errors.Is(err, errAppServerUnresponsive) {
 			return nil, status.Errorf(codes.Unavailable, "%v", err)
 		}
-		return &harnessv1.ResumeSessionResponse{Error: contextErrorDetail(err)}, nil
+		return &harnessv2.ResumeSessionResponse{Error: contextErrorDetail(err)}, nil
 	}
-	return &harnessv1.ResumeSessionResponse{}, nil
+	return &harnessv2.ResumeSessionResponse{}, nil
 }
 
 // ReadMCPResource is unsupported by codex; the host must handle resources.
-func (s *Server) ReadMCPResource(_ context.Context, req *harnessv1.ReadMCPResourceRequest) (*harnessv1.ReadMCPResourceResponse, error) {
-	return &harnessv1.ReadMCPResourceResponse{Error: errorDetail(
-		harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY, 501,
+func (s *Server) ReadMCPResource(_ context.Context, req *harnessv2.ReadMCPResourceRequest) (*harnessv2.ReadMCPResourceResponse, error) {
+	return &harnessv2.ReadMCPResourceResponse{Error: errorDetail(
+		harnessv2.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY, 501,
 		"codex app-server does not expose MCP resources for %q", req.GetUri())}, nil
 }
 
 // CloseSession terminates the codex process and removes scratch state.
-func (s *Server) CloseSession(ctx context.Context, req *harnessv1.CloseSessionRequest) (*harnessv1.CloseSessionResponse, error) {
+func (s *Server) CloseSession(ctx context.Context, req *harnessv2.CloseSessionRequest) (*harnessv2.CloseSessionResponse, error) {
 	s.mu.Lock()
 	sess := s.sessions[req.GetSessionId()]
 	delete(s.sessions, req.GetSessionId())
 	s.mu.Unlock()
 	if sess == nil {
-		return &harnessv1.CloseSessionResponse{}, nil
+		return &harnessv2.CloseSessionResponse{}, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -628,7 +663,7 @@ func (s *Server) CloseSession(ctx context.Context, req *harnessv1.CloseSessionRe
 		sess.shutdown()
 		sess.releaseTurn()
 	}
-	return &harnessv1.CloseSessionResponse{}, nil
+	return &harnessv2.CloseSessionResponse{}, nil
 }
 
 func (s *Server) session(id string) *session {
@@ -644,49 +679,12 @@ func (s *Server) session(id string) *session {
 
 // appServerClient is the app-server surface a session depends on.
 type appServerClient interface {
+	FlushStdoutFence(ctx context.Context) error
 	Call(ctx context.Context, method string, params, out any) error
 	CallLocked(ctx context.Context, method string, params, out any, lock sync.Locker, allowed func() bool) error
 	Close() error
 	Stderr() string
 	Alive() bool
-}
-
-// postToolExchange carries the single host PostToolUse acknowledgement context
-// from whichever reporter (item completion or hook) sent the frame to a hook
-// that arrives later.
-type postToolExchange struct {
-	done    chan struct{}
-	once    sync.Once
-	context string
-}
-
-func newPostToolExchange() *postToolExchange {
-	return &postToolExchange{done: make(chan struct{})}
-}
-
-func (e *postToolExchange) complete(additionalContext string) {
-	if e == nil {
-		return
-	}
-	e.once.Do(func() {
-		e.context = additionalContext
-		close(e.done)
-	})
-}
-
-func (e *postToolExchange) wait(ctx context.Context) string {
-	if e == nil {
-		return ""
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	select {
-	case <-e.done:
-		return e.context
-	case <-ctx.Done():
-		return ""
-	}
 }
 
 // clientLaunchSpec captures everything needed to restart the app-server child
@@ -702,17 +700,18 @@ type clientLaunchSpec struct {
 
 // session is one live codex thread plus its bridge plumbing.
 type session struct {
-	server   *Server
-	id       string
-	dir      string
-	home     string
-	execPath string
-	codexBin string
-	cwd      string
-	model    string
-	effort   string
-	sandbox  string
-	readOnly bool
+	server            *Server
+	hostToolNamespace string
+	id                string
+	dir               string
+	home              string
+	execPath          string
+	codexBin          string
+	cwd               string
+	model             string
+	effort            string
+	sandbox           string
+	readOnly          bool
 
 	launch      *clientLaunchSpec
 	wedged      atomic.Bool
@@ -738,16 +737,16 @@ type session struct {
 	broker      *broker
 	cleanupOnce sync.Once
 
-	hostTools []*harnessv1.HostToolSpec
+	hostTools []*harnessv2.HostToolSpec
 
 	// pendingSystemPrompt is prepended to the first turn input of a native fork.
 	pendingSystemPrompt string
 
-	sendMu       sync.Mutex
-	streamSendMu sync.Mutex
-	stream       harnessv1.AgentHarness_RunTurnServer
-	router       *turnRouter
-	turnID       string
+	sendMu    sync.Mutex
+	stream    harnessv2.AgentHarness_RunTurnServer
+	forwarder *nibsdk.TurnForwarder
+	pipe      *nibsdk.PipeChannel[*harnessv2.PluginTurnFrame]
+	turnID    string
 	// codexTurnID is the app-server turn id returned by turn/start, distinct
 	// from the host turn id in turnID. It fences stale turn/completed events.
 	codexTurnID  string
@@ -756,7 +755,6 @@ type session struct {
 	seq          int64
 
 	notes        chan sequencedNote
-	noteSeq      atomic.Uint64
 	noteSync     chan chan struct{}
 	noteLoopDone chan struct{}
 	turnDone     chan appserver.TurnCompleted
@@ -769,30 +767,10 @@ type session struct {
 	toolNames          map[string]string
 	toolOutputStreamed map[string]bool
 	hookConfig         map[string]any
-	hookPosted         map[string]bool
-	hookDeclined       map[string]bool
-	approvedTools      map[string]string
-	gatePending        map[string]bool
-	approvedAtSeq      map[string]uint64
-	startedTools       map[string]bool
-	unmatchedStarted   map[string]string
-	itemAlias          map[string]string
-	hookSeen           map[string]bool
-	hookMissingWarned  map[string]bool
 	stateMu            sync.Mutex
-
-	// postMu tracks PostToolUse frames that were sent but not yet acknowledged
-	// by the host. Host tool calls (notably sofa_complete_work) wait on this
-	// barrier so they cannot race ahead of a release the host still counts as
-	// an in-flight non-host reservation.
-	postMu        sync.Mutex
-	postPending   int
-	postIdle      chan struct{}
-	postExchanges map[string]*postToolExchange
 }
 
 type sequencedNote struct {
-	seq  uint64
 	note appserver.Notification
 }
 
@@ -902,11 +880,13 @@ func (s *session) publishClient(client appServerClient) bool {
 
 // beginTurn installs the streaming state for one turn and returns its
 // generation token so stale cleanup cannot clobber a newer turn.
-func (s *session) beginTurn(stream harnessv1.AgentHarness_RunTurnServer, router *turnRouter, turnID string) uint64 {
+func (s *session) beginTurn(stream harnessv2.AgentHarness_RunTurnServer, forwarder *nibsdk.TurnForwarder, pipe *nibsdk.PipeChannel[*harnessv2.PluginTurnFrame], turnID string) uint64 {
 	gen := s.turnGen.Add(1)
 	s.sendMu.Lock()
 	if !s.forcedClose.Load() {
 		s.stream = stream
+		s.forwarder = forwarder
+		s.pipe = pipe
 	}
 	s.sendMu.Unlock()
 	s.eventsMu.Lock()
@@ -914,38 +894,24 @@ func (s *session) beginTurn(stream harnessv1.AgentHarness_RunTurnServer, router 
 	s.msgID = ""
 	s.eventsMu.Unlock()
 
+	turnCtx := context.Background()
+	if stream != nil && stream.Context() != nil {
+		turnCtx = stream.Context()
+	}
 	s.mu().Lock()
-	s.turnCtx = stream.Context()
+	s.turnCtx = turnCtx
 	s.notes = make(chan sequencedNote, eventBuffer)
-	s.noteSeq.Store(0)
 	// Leave headroom for stale turn/completed notifications that arrive before
 	// turn/start returns the active app-server turn id.
 	s.turnDone = make(chan appserver.TurnCompleted, 8)
 	s.turnErrs = make(chan appserver.ErrorNotification, 8)
-	s.router = router
 	s.turnID = turnID
 	s.codexTurnID = ""
 	s.abortPending = false
-	s.hookPosted = map[string]bool{}
-	s.hookDeclined = map[string]bool{}
-	s.approvedTools = map[string]string{}
-	s.gatePending = map[string]bool{}
-	s.approvedAtSeq = map[string]uint64{}
-	s.startedTools = map[string]bool{}
-	s.unmatchedStarted = map[string]string{}
-	s.itemAlias = map[string]string{}
-	s.hookSeen = map[string]bool{}
-	s.hookMissingWarned = map[string]bool{}
 	s.toolOutputStreamed = map[string]bool{}
-	s.postExchanges = map[string]*postToolExchange{}
 	s.mu().Unlock()
 	s.setCompacting(false)
 	return gen
-}
-
-// endTurn clears the streaming state for the currently active turn.
-func (s *session) endTurn() {
-	s.endTurnFor(s.turnGen.Load())
 }
 
 // endTurnFor clears the streaming state only if gen is still the active turn.
@@ -956,13 +922,18 @@ func (s *session) endTurnFor(gen uint64) {
 		return
 	}
 	s.stream = nil
+	s.forwarder = nil
+	pipe := s.pipe
+	s.pipe = nil
 	s.sendMu.Unlock()
+	if pipe != nil {
+		_ = pipe.Close()
+	}
 	s.mu().Lock()
 	if s.turnGen.Load() != gen {
 		s.mu().Unlock()
 		return
 	}
-	s.router = nil
 	s.turnID = ""
 	s.codexTurnID = ""
 	s.turnCtx = nil
@@ -1003,17 +974,17 @@ func forceCloseClient(client appServerClient) {
 	_ = client.Close()
 }
 
-func (s *session) admissionError() *harnessv1.ErrorDetail {
+func (s *session) admissionError() *harnessv2.ErrorDetail {
 	if s.closed.Load() {
-		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 503, "session is closed")
+		return errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, 503, "session is closed")
 	}
 	if s.wedged.Load() {
-		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT, 503,
+		return errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_TRANSIENT, 503,
 			"codex app-server is wedged; call ResumeSession")
 	}
 	client := s.currentClient()
 	if client == nil || !client.Alive() {
-		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT, 503,
+		return errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_TRANSIENT, 503,
 			"codex app-server is not available; call ResumeSession")
 	}
 	return nil
@@ -1142,18 +1113,18 @@ func (s *session) attachReplacement(ctx context.Context, client appServerClient,
 	return s.opErr(ctx)
 }
 
-func contextErrorDetail(err error) *harnessv1.ErrorDetail {
+func contextErrorDetail(err error) *harnessv2.ErrorDetail {
 	if err == nil {
 		return nil
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT, 504, "request deadline exceeded")
+		return errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_TRANSIENT, 504, "request deadline exceeded")
 	}
 	if errors.Is(err, context.Canceled) {
-		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT, 499, "turn cancelled")
+		return errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_TRANSIENT, 499, "turn cancelled")
 	}
 	if errors.Is(err, errSessionClosed) {
-		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404, "session is closed")
+		return errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404, "session is closed")
 	}
 	return classifyCodexError(err)
 }
@@ -1167,57 +1138,60 @@ func (s *session) turnContext() context.Context {
 	return context.Background()
 }
 
-// send writes a frame to the host when a turn is active.
-func (s *session) send(frame *harnessv1.PluginTurnFrame) error {
-	stream := s.outboundStream()
-	if stream == nil {
-		return nil
-	}
-	s.streamSendMu.Lock()
-	defer s.streamSendMu.Unlock()
-	if s.forcedClose.Load() {
-		return nil
-	}
-	return stream.Send(frame)
-}
-
-// emitEvent sends one SessionEvent.
-func (s *session) emitEvent(mutate func(*harnessv1.SessionEvent)) error {
+// emitEvent queues one SessionEvent on the active frame pipe so the
+// TurnForwarder pump preserves causal ordering with hook and host-tool frames.
+func (s *session) emitEvent(mutate func(*harnessv2.SessionEvent)) error {
 	s.sendMu.Lock()
-	if s.stream == nil || s.forcedClose.Load() {
-		s.sendMu.Unlock()
+	defer s.sendMu.Unlock()
+	if s.pipe == nil || s.forcedClose.Load() {
 		return nil
 	}
 	s.seq++
-	event := &harnessv1.SessionEvent{
+	event := &harnessv2.SessionEvent{
 		EventId:           fmt.Sprintf("codex-%s-%d", s.id, s.seq),
 		TimestampUnixNano: s.server.clock().UnixNano(),
 	}
 	mutate(event)
-	stream := s.stream
-	s.sendMu.Unlock()
-	s.streamSendMu.Lock()
-	defer s.streamSendMu.Unlock()
-	if s.forcedClose.Load() {
+	err := s.pipe.Push(&harnessv2.PluginTurnFrame{Payload: &harnessv2.PluginTurnFrame_Event{Event: event}})
+	if errors.Is(err, nibsdk.ErrPipeClosed) {
 		return nil
 	}
-	return stream.Send(&harnessv1.PluginTurnFrame{Payload: &harnessv1.PluginTurnFrame_Event{Event: event}})
+	return err
 }
 
-func (s *session) outboundStream() harnessv1.AgentHarness_RunTurnServer {
+func (s *session) currentForwarder() *nibsdk.TurnForwarder {
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
-	if s.stream == nil || s.forcedClose.Load() {
+	if s.forwarder == nil || s.forcedClose.Load() {
 		return nil
 	}
-	return s.stream
+	return s.forwarder
+}
+
+func (s *session) currentPipe() *nibsdk.PipeChannel[*harnessv2.PluginTurnFrame] {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	if s.pipe == nil || s.forcedClose.Load() {
+		return nil
+	}
+	return s.pipe
+}
+
+func (s *session) drainEvents(ctx context.Context) {
+	pipe := s.currentPipe()
+	if pipe == nil {
+		return
+	}
+	select {
+	case <-pipe.InjectBarrier():
+	case <-ctx.Done():
+	}
 }
 
 // onNotification routes codex notifications into per-turn queues. Channel
 // publication is guarded by stateMu so beginTurn/endTurn cannot race the
 // app-server reader.
 func (s *session) onNotification(method string, params json.RawMessage) {
-	seq := s.noteSeq.Add(1)
 	switch method {
 	case "turn/completed":
 		var payload appserver.TurnCompleted
@@ -1263,10 +1237,7 @@ func (s *session) onNotification(method string, params json.RawMessage) {
 			return
 		}
 		select {
-		case notes <- sequencedNote{
-			seq:  seq,
-			note: appserver.Notification{Method: method, Params: params},
-		}:
+		case notes <- sequencedNote{note: appserver.Notification{Method: method, Params: params}}:
 		default:
 		}
 	}
@@ -1297,18 +1268,39 @@ func (s *session) onServerRequest(method string, _ json.RawMessage) (any, *appse
 }
 
 // runTurn drives one codex turn to completion.
-func (s *session) runTurn(ctx context.Context, start *harnessv1.StartTurnRequest) (*harnessv1.TurnResult, error) {
-	result := &harnessv1.TurnResult{TurnId: start.GetTurnId()}
+func (s *session) namespace() nibsdk.HostToolNamespace {
+	return nibsdk.ResolveHostToolNamespace(s.hostToolNamespace)
+}
+
+func (s *session) isHostTool(toolName string) bool {
+	return s.namespace().IsHostTool(toolName)
+}
+
+// flushPreFlush runs before the TurnForwarder drains the frame pipe: it
+// fences app-server stdout and drains queued codex notifications into the pipe
+// so every prior event precedes the FlushAck on the wire.
+func (s *session) flushPreFlush(ctx context.Context) error {
+	if client := s.currentClient(); client != nil {
+		if err := client.FlushStdoutFence(ctx); err != nil {
+			return fmt.Errorf("flush codex stdout fence: %w", err)
+		}
+	}
+	s.syncNotifications(ctx)
+	return nil
+}
+
+func (s *session) runTurn(ctx context.Context, start *harnessv2.StartTurnRequest) (*harnessv2.TurnResult, error) {
+	result := &harnessv2.TurnResult{TurnId: start.GetTurnId()}
 	client := s.currentClient()
 	if client == nil {
-		result.Error = errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "session is not connected")
+		result.Error = errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "session is not connected")
 		return result, nil
 	}
 	s.mu().Lock()
 	notes, turnDone, turnErrs := s.notes, s.turnDone, s.turnErrs
 	s.mu().Unlock()
 	if notes == nil {
-		result.Error = errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "turn was not initialized")
+		result.Error = errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "turn was not initialized")
 		return result, nil
 	}
 	prompt, err := s.consumeTurnPrompt(ctx, start.GetPrompt())
@@ -1392,7 +1384,7 @@ func (s *session) consumeTurnPrompt(ctx context.Context, raw string) (string, er
 	return prompt, nil
 }
 
-func (s *session) awaitTurn(ctx context.Context, hostTurnID, codexTurnID string, client appServerClient, notes chan sequencedNote, turnDone chan appserver.TurnCompleted, turnErrs chan appserver.ErrorNotification, noteSync chan chan struct{}, noteLoopDone chan struct{}, result *harnessv1.TurnResult) *harnessv1.TurnResult {
+func (s *session) awaitTurn(ctx context.Context, hostTurnID, codexTurnID string, client appServerClient, notes chan sequencedNote, turnDone chan appserver.TurnCompleted, turnErrs chan appserver.ErrorNotification, noteSync chan chan struct{}, noteLoopDone chan struct{}, result *harnessv2.TurnResult) *harnessv2.TurnResult {
 	for {
 		select {
 		case <-ctx.Done():
@@ -1420,8 +1412,8 @@ func (s *session) awaitTurn(ctx context.Context, hostTurnID, codexTurnID string,
 				continue
 			}
 			if !failure.WillRetry && failure.Error != nil {
-				_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
-					e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING
+				_ = s.emitEvent(func(e *harnessv2.SessionEvent) {
+					e.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING
 					e.Text = truncate(failure.Error.Message, 2000)
 				})
 			}
@@ -1503,14 +1495,6 @@ func (s *session) markWedgedIfActive(client appServerClient, hostTurnID, codexTu
 	return true
 }
 
-// drainNotes flushes notifications that arrived before turn/completed.
-func (s *session) drainNotes() {
-	s.mu().Lock()
-	notes, activeTurnID := s.notes, s.codexTurnID
-	s.mu().Unlock()
-	s.drainNotesFor(notes, activeTurnID)
-}
-
 // drainNotesFor flushes notifications that arrived before turn/completed.
 func (s *session) drainNotesFor(notes chan sequencedNote, activeTurnID string) {
 	for {
@@ -1525,7 +1509,7 @@ func (s *session) drainNotesFor(notes chan sequencedNote, activeTurnID string) {
 
 // handleNotification converts one codex notification into sofa events.
 func (s *session) handleNotification(note appserver.Notification) {
-	s.handleSequencedNotification(sequencedNote{seq: s.noteSeq.Load(), note: note})
+	s.handleSequencedNotification(sequencedNote{note: note})
 }
 
 func (s *session) handleSequencedNotification(sequenced sequencedNote) {
@@ -1539,7 +1523,7 @@ func (s *session) handleSequencedNotification(sequenced sequencedNote) {
 		"item/fileChange/outputDelta", "applyPatchOutputDelta":
 		s.handleToolOutputDelta(note.Method, note.Params)
 	case "item/started", "item/completed":
-		s.handleItemNotificationAtSeq(note.Method == "item/started", note.Params, sequenced.seq)
+		s.handleItemNotification(note.Method == "item/started", note.Params)
 	case "thread/tokenUsage/updated":
 		s.handleTokenUsage(note.Params)
 	}
@@ -1553,8 +1537,8 @@ func (s *session) handleAgentMessageDelta(params json.RawMessage) {
 	s.eventsMu.Lock()
 	s.finalText.WriteString(delta.Delta)
 	s.eventsMu.Unlock()
-	_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
-		e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_MESSAGE_DELTA
+	_ = s.emitEvent(func(e *harnessv2.SessionEvent) {
+		e.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_MESSAGE_DELTA
 		e.MessageId = delta.ItemID
 		e.Text = delta.Delta
 	})
@@ -1565,8 +1549,8 @@ func (s *session) handleReasoningTextDelta(params json.RawMessage) {
 	if err := json.Unmarshal(params, &delta); err != nil {
 		return
 	}
-	_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
-		e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_REASONING_DELTA
+	_ = s.emitEvent(func(e *harnessv2.SessionEvent) {
+		e.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_REASONING_DELTA
 		e.MessageId = delta.ItemID
 		e.Text = delta.Delta
 	})
@@ -1581,24 +1565,17 @@ func (s *session) handleToolOutputDelta(method string, params json.RawMessage) {
 	if text == "" || delta.ItemID == "" {
 		return
 	}
-	callID, reservedName, resolved := s.reservationForItem(delta.ItemID)
-	if resolved {
-		s.markStartedTool(callID)
-	}
 	toolName := s.toolNameFor(delta.ItemID, outputDeltaToolName(method))
-	if resolved && reservedName != "" {
-		toolName = reservedName
-	}
 	s.markToolOutputStreamed(delta.ItemID)
-	_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
-		e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT
+	_ = s.emitEvent(func(e *harnessv2.SessionEvent) {
+		e.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT
 		e.ToolCallId = delta.ItemID
 		e.ToolName = toolName
 		e.Text = s.scrubText(text)
 	})
 }
 
-func (s *session) handleItemNotificationAtSeq(started bool, params json.RawMessage, noteSeq uint64) {
+func (s *session) handleItemNotification(started bool, params json.RawMessage) {
 	var payload appserver.ItemNotification
 	if err := json.Unmarshal(params, &payload); err != nil {
 		return
@@ -1608,7 +1585,10 @@ func (s *session) handleItemNotificationAtSeq(started bool, params json.RawMessa
 	}
 	if started && s.isMainThreadID(payload.ThreadID) &&
 		(payload.Item.Type == "reasoning" || payload.Item.Type == "agentMessage") {
-		s.releaseUnstartedApprovedTools(noteSeq)
+		_ = s.emitEvent(func(e *harnessv2.SessionEvent) {
+			e.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_MODEL_STEP_STARTED
+			e.MessageId = payload.Item.ID
+		})
 	}
 	s.handleItem(started, payload.Item)
 }
@@ -1622,9 +1602,9 @@ func (s *session) handleTokenUsage(params json.RawMessage) {
 		return
 	}
 	last := usage.TokenUsage.EffectiveLast()
-	_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
-		e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_USAGE
-		e.Usage = &harnessv1.TokenUsage{
+	_ = s.emitEvent(func(e *harnessv2.SessionEvent) {
+		e.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_USAGE
+		e.Usage = &harnessv2.TokenUsage{
 			Model:           s.model,
 			InputTokens:     last.InputTokens,
 			OutputTokens:    last.OutputTokens,
@@ -1633,8 +1613,8 @@ func (s *session) handleTokenUsage(params json.RawMessage) {
 		}
 	})
 	if pressure, ok := s.computeContextPressure(usage); ok {
-		_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
-			e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE
+		_ = s.emitEvent(func(e *harnessv2.SessionEvent) {
+			e.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE
 			e.ContextPressure = pressure
 		})
 	}
@@ -1654,13 +1634,13 @@ func (s *session) isMainThreadID(threadID string) bool {
 	return threadID == "" || threadID == s.id
 }
 
-func (s *session) computeContextPressure(usage appserver.TokenUsageNotification) (*harnessv1.ContextPressure, bool) {
+func (s *session) computeContextPressure(usage appserver.TokenUsageNotification) (*harnessv2.ContextPressure, bool) {
 	if !s.isMainThreadUsage(usage) {
 		return nil, false
 	}
 	current := usage.TokenUsage.EffectiveLast().CurrentWindowTokens()
 	reported, limit, known := s.resolveContextWindow(usage)
-	pressure := &harnessv1.ContextPressure{
+	pressure := &harnessv2.ContextPressure{
 		Known:                     known,
 		CurrentContextTokens:      current,
 		ReportedWindowTokens:      reported,
@@ -1692,57 +1672,17 @@ func (s *session) resolveContextWindow(usage appserver.TokenUsageNotification) (
 	return reported, limit, limit > 0
 }
 
-// handleItem converts a thread item lifecycle transition into sofa events.
-//
-// Codex does not guarantee that the app-server item id equals the hook
-// tool_use_id that created the host reservation, and several tool item types
-// (custom/dynamic tools, extensions) are not covered by itemToolName. Resolve
-// the item against live reservations first so a completed tool can never leave
-// a phantom reservation behind just because its type or id shape changed.
+// handleItem converts a thread item lifecycle transition into observability
+// events using the native app-server item id as ToolCallId.
 func (s *session) handleItem(started bool, item appserver.ThreadItem) {
 	if s.handleNonToolItem(started, item) {
 		return
 	}
-	toolName := itemToolName(item)
-	callID := ""
-	// Bind only on item/started. Binding on item/completed could misattribute a
-	// completion whose PostToolUse hook already released a different call to an
-	// unrelated live reservation.
-	if toolName == "" {
-		if id, name, ok := s.reservationForItem(item.ID); ok {
-			callID = id
-			toolName = name
-		} else if started && isToolItemType(item.Type) {
-			callID, _, _ = s.bindItem(item.ID, "")
-		}
-	} else if started {
-		boundID, boundName, bound := s.bindItem(item.ID, toolName)
-		callID = boundID
-		if bound {
-			toolName = boundName
-		}
-	}
-	if started {
-		if callID != "" {
-			s.markStartedTool(callID)
-		} else if isToolItemType(item.Type) && toolName != "" {
-			s.stateMu.Lock()
-			if s.unmatchedStarted == nil {
-				s.unmatchedStarted = map[string]string{}
-			}
-			s.unmatchedStarted[item.ID] = toolName
-			s.stateMu.Unlock()
-		}
-	} else if item.ID != "" {
-		s.stateMu.Lock()
-		delete(s.unmatchedStarted, item.ID)
-		s.stateMu.Unlock()
-	}
+	toolName := itemToolName(item, s.namespace())
 	if toolName == "" {
 		s.handleAssistantMessage(started, item)
 		return
 	}
-	s.warnIfHookMissing(toolName, item.ID)
 	if started {
 		s.handleItemStarted(item, toolName)
 		return
@@ -1768,8 +1708,8 @@ func (s *session) handleContextCompaction(started bool) {
 	if started {
 		return
 	}
-	_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
-		e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED
+	_ = s.emitEvent(func(e *harnessv2.SessionEvent) {
+		e.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED
 		e.Text = "codex context compaction completed"
 	})
 }
@@ -1779,8 +1719,8 @@ func (s *session) handleReasoningItem(started bool, item appserver.ThreadItem) {
 	if started || text == "" {
 		return
 	}
-	_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
-		e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_REASONING
+	_ = s.emitEvent(func(e *harnessv2.SessionEvent) {
+		e.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_REASONING
 		e.MessageId = item.ID
 		e.Text = text
 	})
@@ -1845,8 +1785,8 @@ func (s *session) handleAssistantMessage(started bool, item appserver.ThreadItem
 	s.finalText.Reset()
 	s.finalText.WriteString(full)
 	s.eventsMu.Unlock()
-	_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
-		e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_MESSAGE
+	_ = s.emitEvent(func(e *harnessv2.SessionEvent) {
+		e.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_MESSAGE
 		e.MessageId = item.ID
 		e.Text = full
 	})
@@ -1870,8 +1810,8 @@ func (s *session) handleItemStarted(item appserver.ThreadItem, toolName string) 
 	}
 	args = s.scrubBytes(args)
 	text = s.scrubText(text)
-	_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
-		e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
+	_ = s.emitEvent(func(e *harnessv2.SessionEvent) {
+		e.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
 		e.ToolCallId = item.ID
 		e.ToolName = toolName
 		e.ArgumentsJson = args
@@ -1884,8 +1824,8 @@ func (s *session) handleItemCompleted(item appserver.ThreadItem, toolName string
 		if aggregate := aggregatedToolOutput(item); aggregate != "" {
 			s.markToolOutputStreamed(item.ID)
 			text := s.scrubText(aggregate)
-			_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
-				e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT
+			_ = s.emitEvent(func(e *harnessv2.SessionEvent) {
+				e.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT
 				e.ToolCallId = item.ID
 				e.ToolName = toolName
 				e.Text = text
@@ -1895,8 +1835,8 @@ func (s *session) handleItemCompleted(item appserver.ThreadItem, toolName string
 
 	failed, failure := toolFailure(item)
 	text := toolCompletionText(item, failed, failure)
-	_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
-		e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE
+	_ = s.emitEvent(func(e *harnessv2.SessionEvent) {
+		e.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE
 		e.ToolCallId = item.ID
 		e.ToolName = toolName
 		e.ResultJson = s.scrubBytes(completionResultJSON(item))
@@ -1905,76 +1845,6 @@ func (s *session) handleItemCompleted(item appserver.ThreadItem, toolName string
 			e.ErrorMessage = s.scrubText(failure)
 		}
 	})
-	s.reportCompletedTool(item, toolName, failed, failure)
-}
-
-// reportCompletedTool releases the reservation that produced this completion.
-// The PostToolUse frame must carry the original pre-tool call id, because that
-// is the key the host reserved; sending the app-server item id instead would
-// leave inFlightNonHost permanently elevated for the turn.
-func (s *session) reportCompletedTool(item appserver.ThreadItem, toolName string, failed bool, failure string) {
-	itemID := item.ID
-	callID, reservedName, reserved := s.resolveCompletionReservation(itemID, toolName)
-	reportID := itemID
-	if reserved {
-		reportID = callID
-		if reservedName != "" {
-			toolName = reservedName
-		}
-	} else if !failed || s.hasSameFamilyReservation(toolName) {
-		// A failed item with no reservation is reported only when no live
-		// same-family reservation exists; otherwise the terminal id is an
-		// alias of that reservation and must never be misattributed.
-		return
-	}
-	if !s.shouldReportCompletedTool(reportID, failed) {
-		return
-	}
-	succeeded := !failed
-	req := controlRequest{
-		Op:        opPostToolUse,
-		Tool:      toolName,
-		CallID:    reportID,
-		HookID:    reportID,
-		Succeeded: &succeeded,
-		Error:     s.scrubText(failure),
-	}
-	populatePostToolCommand(&req, item)
-	s.afterToolAsync(s.turnContext(), req)
-}
-
-func populatePostToolCommand(req *controlRequest, item appserver.ThreadItem) {
-	if item.Type != "commandExecution" {
-		return
-	}
-	req.CommandPreview = commandPreviewFromItem(item)
-	if code := commandExitCode(item); code != nil {
-		req.ExitCode = int32(*code)
-		req.HasExitCode = true
-	}
-}
-
-func commandPreviewFromItem(item appserver.ThreadItem) string {
-	raw := item.Command
-	if len(raw) == 0 {
-		raw = item.Arguments
-	}
-	return commandPreviewFromJSON(raw)
-}
-
-func commandPreviewFromJSON(raw json.RawMessage) string {
-	if len(raw) == 0 {
-		return ""
-	}
-	var single string
-	if err := json.Unmarshal(raw, &single); err == nil {
-		return strings.TrimSpace(single)
-	}
-	var parts []string
-	if err := json.Unmarshal(raw, &parts); err == nil {
-		return strings.TrimSpace(strings.Join(parts, " "))
-	}
-	return ""
 }
 
 func toolCompletionText(item appserver.ThreadItem, failed bool, failure string) string {
@@ -2001,8 +1871,8 @@ func toolCompletionText(item appserver.ThreadItem, failed bool, failure string) 
 }
 
 // finishTurn builds the final result for a completed turn.
-func (s *session) finishTurn(turnID string, completed appserver.TurnCompleted) *harnessv1.TurnResult {
-	result := &harnessv1.TurnResult{TurnId: turnID}
+func (s *session) finishTurn(turnID string, completed appserver.TurnCompleted) *harnessv2.TurnResult {
+	result := &harnessv2.TurnResult{TurnId: turnID}
 	s.eventsMu.Lock()
 	result.FinalContent = s.finalText.String()
 	result.AssistantMessageId = s.msgID
@@ -2012,7 +1882,7 @@ func (s *session) finishTurn(turnID string, completed appserver.TurnCompleted) *
 		return result
 	}
 	if completed.Turn.Status == "failed" {
-		result.Error = errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "codex turn failed without an error message")
+		result.Error = errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "codex turn failed without an error message")
 	}
 	return result
 }
@@ -2107,7 +1977,7 @@ func (s *session) hostToolList() []controlTool {
 }
 
 // findHostTool looks up a declared host tool by name.
-func (s *session) findHostTool(name string) *harnessv1.HostToolSpec {
+func (s *session) findHostTool(name string) *harnessv2.HostToolSpec {
 	for _, spec := range s.hostTools {
 		if spec.GetName() == name {
 			return spec
@@ -2116,7 +1986,7 @@ func (s *session) findHostTool(name string) *harnessv1.HostToolSpec {
 	return nil
 }
 
-// callHostTool forwards an MCP tool call to the host over RunTurn.
+// callHostTool forwards an MCP tool call to the host over the turn forwarder.
 func (s *session) callHostTool(req controlRequest) controlResponse {
 	name := strings.TrimSpace(req.Tool)
 	if name == "" {
@@ -2125,78 +1995,72 @@ func (s *session) callHostTool(req controlRequest) controlResponse {
 	if s.findHostTool(name) == nil {
 		return controlResponse{Error: "unknown host tool " + name}
 	}
-	router := s.currentRouter()
-	if router == nil {
+	forwarder := s.currentForwarder()
+	if forwarder == nil {
 		return controlResponse{Error: "no active turn for host tool " + name}
 	}
-	// Serialize a handoff/completion call behind every PostToolUse frame that
-	// has already been sent. The host dispatches PostToolUse and InvokeHostTool
-	// on independent goroutines, so without this barrier sofa_complete_work
-	// could observe the just-finished tool as still in flight.
-	s.syncNotifications(router)
-	s.waitForPendingPosts(router)
-	callID := strings.TrimSpace(req.CallID)
-	if callID == "" {
-		callID = newCallID("tool")
-	}
-	ch := router.registerTool(callID)
-	defer router.dropTool(callID)
+	ctx := s.turnContext()
+	s.syncNotifications(ctx)
+	s.drainEvents(ctx)
 
 	args := req.Args
 	if len(args) == 0 {
 		args = []byte("{}")
 	}
-	if err := s.send(&harnessv1.PluginTurnFrame{Payload: &harnessv1.PluginTurnFrame_InvokeHostTool{
-		InvokeHostTool: &harnessv1.InvokeHostToolRequest{
-			ToolCallId:    callID,
-			ToolName:      name,
-			ArgumentsJson: args,
-		},
-	}}); err != nil {
-		return controlResponse{Error: "send host tool request: " + err.Error()}
+	callCtx, cancel := context.WithTimeout(ctx, hostToolTimeout)
+	defer cancel()
+	resp, err := forwarder.InvokeHostTool(callCtx, &harnessv2.InvokeHostToolRequest{
+		ToolCallId:    req.CallID,
+		ToolName:      name,
+		ArgumentsJson: args,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			return controlResponse{Error: "host tool " + name + " timed out"}
+		case errors.Is(err, context.Canceled), errors.Is(err, nibsdk.ErrForwarderClosed),
+			errors.Is(err, nibsdk.ErrPipeClosed):
+			return controlResponse{Error: "turn ended before host tool " + name + " completed"}
+		default:
+			return controlResponse{Error: "send host tool request: " + err.Error()}
+		}
 	}
-
-	select {
-	case resp := <-ch:
-		payload, err := json.Marshal(map[string]any{"text": resp.GetTextResultForLlm()})
-		if err != nil {
-			return controlResponse{Error: err.Error()}
-		}
-		return controlResponse{
-			ResultType: int32(resp.GetResultType()),
-			Text:       string(payload),
-			HandlerErr: resp.GetHandlerError(),
-			OK:         true,
-		}
-	case <-time.After(hostToolTimeout):
-		return controlResponse{Error: "host tool " + name + " timed out"}
-	case <-router.closedCh():
-		return controlResponse{Error: "turn ended before host tool " + name + " completed"}
+	payload, err := json.Marshal(map[string]any{"text": resp.GetTextResultForLlm()})
+	if err != nil {
+		return controlResponse{Error: err.Error()}
+	}
+	return controlResponse{
+		ResultType: int32(resp.GetResultType()),
+		Text:       string(payload),
+		HandlerErr: resp.GetHandlerError(),
+		OK:         true,
 	}
 }
 
-func (s *session) syncNotifications(router *turnRouter) {
+func (s *session) syncNotifications(ctx context.Context) {
 	s.stateMu.Lock()
 	noteSync, noteLoopDone := s.noteSync, s.noteLoopDone
 	s.stateMu.Unlock()
-	if noteSync == nil {
+	if noteSync == nil || noteLoopDone == nil {
 		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, pendingPostTimeout)
+	defer cancel()
 	done := make(chan struct{})
 	select {
 	case noteSync <- done:
 	case <-noteLoopDone:
 		return
-	case <-router.closedCh():
-		return
-	case <-time.After(pendingPostTimeout):
+	case <-waitCtx.Done():
 		return
 	}
 	select {
 	case <-done:
 	case <-noteLoopDone:
-	case <-router.closedCh():
-	case <-time.After(pendingPostTimeout):
+	case <-waitCtx.Done():
 	}
 }
 
@@ -2206,647 +2070,100 @@ func (s *session) gateTool(ctx context.Context, req controlRequest) controlRespo
 	if name == "" {
 		return controlResponse{Error: "pre_tool_use requires a tool name"}
 	}
-	if isHostTool(name) || s.findHostTool(name) != nil {
+	if s.isHostTool(name) || s.findHostTool(name) != nil {
 		// Anti-double-interception: host tools never pass through agent hooks.
 		return controlResponse{Allow: true, OK: true}
 	}
-	router := s.currentRouter()
-	if router == nil {
+	forwarder := s.currentForwarder()
+	if forwarder == nil {
 		return controlResponse{Allow: true, OK: true}
 	}
-	hookID := strings.TrimSpace(req.HookID)
-	if hookID == "" {
-		hookID = newCallID("hook")
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	ch := router.registerHook(hookID)
-	defer router.dropHook(hookID)
-
-	args := req.Args
+	hookCtx, cancel := context.WithTimeout(ctx, hookTimeout)
+	defer cancel()
+	args := s.scrubBytes(req.Args)
 	if len(args) == 0 {
 		args = []byte("{}")
 	}
-	if err := s.send(&harnessv1.PluginTurnFrame{Payload: &harnessv1.PluginTurnFrame_PreToolUse{
-		PreToolUse: &harnessv1.PreToolUseRequest{
-			HookCallId:     hookID,
-			ToolCallId:     req.CallID,
-			ToolName:       name,
-			ArgumentsJson:  args,
-			ToolCategory:   toolCategoryFromControl(req.Category),
-			CommandPreview: req.CommandPreview,
-		},
-	}}); err != nil {
-		return controlResponse{Error: "send pre-tool-use request: " + err.Error()}
-	}
-	// Reserve locally as soon as the host is asked to reserve. If the decision
-	// frame is lost or times out after the host already recorded the call, a
-	// later item completion can still release it instead of leaking until turn
-	// end.
-	s.noteGatePending(req.CallID, name)
-
-	select {
-	case decision := <-ch:
-		s.recordGateDecision(req.CallID, name, decision.GetAllow())
-		return controlResponse{
-			Allow:       decision.GetAllow(),
-			Reason:      decision.GetDenyReason(),
-			Context:     decision.GetAdditionalContext(),
-			UpdatedArgs: json.RawMessage(decision.GetModifiedArgumentsJson()),
-			OK:          true,
+	decision, err := forwarder.ObservePreTool(hookCtx, &harnessv2.PreToolUseRequest{
+		HookCallId:     req.HookID,
+		ToolCallId:     req.CallID,
+		ToolName:       name,
+		ArgumentsJson:  args,
+		ToolCategory:   toolCategoryFromControl(req.Category),
+		CommandPreview: req.CommandPreview,
+		Channel:        harnessv2.ObservationChannel_OBSERVATION_CHANNEL_HOOK,
+		SubagentId:     s.subagentIDFor(req.SessionID),
+	})
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return controlResponse{Allow: false, Reason: "sofa host did not answer the pre-tool-use gate in time"}
 		}
-	case <-time.After(hookTimeout):
-		return controlResponse{Allow: false, Reason: "sofa host did not answer the pre-tool-use gate in time"}
-	case <-router.closedCh():
 		return controlResponse{Allow: false, Reason: "sofa host turn ended before the tool gate resolved"}
 	}
+	if decision == nil {
+		decision = &harnessv2.PreToolUseDecision{}
+	}
+	return controlResponse{
+		Allow:       decision.GetAllow(),
+		Reason:      decision.GetDenyReason(),
+		Context:     decision.GetAdditionalContext(),
+		UpdatedArgs: json.RawMessage(decision.GetModifiedArgumentsJson()),
+		OK:          true,
+	}
 }
 
-type postToolPost struct {
-	router   *turnRouter
-	waitCh   chan string
-	hookID   string
-	exchange *postToolExchange
-}
-
-// afterTool reports a completed tool execution to the host and returns any
-// additional context the host attaches to the single PostToolUse exchange.
+// afterTool forwards a PostToolUse hook observation to the host and returns any
+// additional context the host attaches to that acknowledgement.
 func (s *session) afterTool(ctx context.Context, req controlRequest) controlResponse {
-	if shared := s.takePostToolExchange(req.CallID); shared != nil {
-		return controlResponse{OK: true, Context: shared.wait(ctx)}
-	}
-	post, ok := s.beginAfterTool(req, false)
-	if ok {
-		additionalContext := s.finishOwnedPost(ctx, post)
-		return controlResponse{OK: true, Context: additionalContext}
-	}
-	// Another reporter may have published the exchange between the first lookup
-	// and beginAfterTool.
-	if shared := s.takePostToolExchange(req.CallID); shared != nil {
-		return controlResponse{OK: true, Context: shared.wait(ctx)}
-	}
-	return controlResponse{OK: true}
-}
-
-func (s *session) finishOwnedPost(ctx context.Context, post *postToolPost) string {
-	defer func() {
-		post.router.dropAck(post.hookID)
-		s.endPostPending()
-	}()
-	additionalContext := s.waitPostToolAck(ctx, post.router, post.waitCh)
-	post.exchange.complete(additionalContext)
-	return additionalContext
-}
-
-// afterToolAsync publishes the PostToolUse frame before returning, but waits
-// for the host acknowledgement in a goroutine so app-server notifications are
-// never held behind a slow host.
-func (s *session) afterToolAsync(ctx context.Context, req controlRequest) {
-	post, ok := s.beginAfterTool(req, true)
-	if !ok {
-		return
-	}
-	go func() {
-		defer func() {
-			post.router.dropAck(post.hookID)
-			s.endPostPending()
-		}()
-		post.exchange.complete(s.waitPostToolAck(ctx, post.router, post.waitCh))
-	}()
-}
-
-func (s *session) beginAfterTool(req controlRequest, publish bool) (*postToolPost, bool) {
 	name := strings.TrimSpace(req.Tool)
-	if name == "" || isHostTool(name) || s.findHostTool(name) != nil {
-		return nil, false
+	if name == "" || s.isHostTool(name) || s.findHostTool(name) != nil {
+		return controlResponse{OK: true}
 	}
-	exchange, claimed := s.claimPostTool(req.CallID, publish)
-	if !claimed {
-		return nil, false
+	forwarder := s.currentForwarder()
+	if forwarder == nil {
+		return controlResponse{OK: true}
 	}
-	router := s.currentRouter()
-	if router == nil {
-		exchange.complete("")
-		s.forgetPostToolExchange(req.CallID, exchange)
-		return nil, false
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	hookID := strings.TrimSpace(req.HookID)
-	if hookID == "" {
-		hookID = newCallID("hook")
-	}
+	hookCtx, cancel := context.WithTimeout(ctx, hookTimeout)
+	defer cancel()
 	succeeded := true
 	if req.Succeeded != nil {
 		succeeded = *req.Succeeded
 	}
-	// Register the pending barrier before Send so a concurrent host tool call
-	// cannot slip between the frame write and the counter increment.
-	s.beginPostPending()
-	waitCh := router.registerAck(hookID)
-	if err := s.send(s.postToolUseFrame(req, name, hookID, succeeded)); err != nil {
-		router.dropAck(hookID)
-		s.endPostPending()
-		// The release never reached the host; restore the reservation so the
-		// turn-end sweep can retry it instead of leaking it permanently.
-		s.unmarkHookPosted(req.CallID, name)
-		s.forgetPostToolExchange(req.CallID, exchange)
-		exchange.complete("")
-		return nil, false
-	}
-	return &postToolPost{router: router, waitCh: waitCh, hookID: hookID, exchange: exchange}, true
-}
-
-func (s *session) postToolUseFrame(req controlRequest, name, hookID string, succeeded bool) *harnessv1.PluginTurnFrame {
-	return &harnessv1.PluginTurnFrame{Payload: &harnessv1.PluginTurnFrame_PostToolUse{
-		PostToolUse: &harnessv1.PostToolUseRequest{
-			HookCallId:     hookID,
-			ToolCallId:     req.CallID,
-			ToolName:       name,
-			Succeeded:      succeeded,
-			ErrorMessage:   req.Error,
-			CommandPreview: req.CommandPreview,
-			ExitCode:       req.ExitCode,
-			HasExitCode:    req.HasExitCode,
-		},
-	}}
-}
-
-func (s *session) waitPostToolAck(ctx context.Context, router *turnRouter, waitCh chan string) string {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	select {
-	case additionalContext := <-waitCh:
-		return additionalContext
-	case <-time.After(30 * time.Second):
-	case <-router.closedCh():
-	case <-ctx.Done():
-	}
-	return ""
-}
-
-// beginPostPending registers an in-flight PostToolUse frame.
-func (s *session) beginPostPending() {
-	s.postMu.Lock()
-	defer s.postMu.Unlock()
-	if s.postPending == 0 {
-		s.postIdle = make(chan struct{})
-	}
-	s.postPending++
-}
-
-// endPostPending marks one PostToolUse frame as fully acknowledged.
-func (s *session) endPostPending() {
-	s.postMu.Lock()
-	defer s.postMu.Unlock()
-	if s.postPending <= 0 {
-		return
-	}
-	s.postPending--
-	if s.postPending == 0 && s.postIdle != nil {
-		close(s.postIdle)
-		s.postIdle = nil
-	}
-}
-
-// waitForPendingPosts blocks a host tool call until every PostToolUse frame
-// sent earlier has been acknowledged by the host, so the host gate has already
-// released those reservations before it evaluates the handoff barrier.
-func (s *session) waitForPendingPosts(router *turnRouter) {
-	s.postMu.Lock()
-	if s.postPending == 0 {
-		s.postMu.Unlock()
-		return
-	}
-	idle := s.postIdle
-	s.postMu.Unlock()
-	select {
-	case <-idle:
-	case <-time.After(pendingPostTimeout):
-	case <-router.closedCh():
-	}
-}
-
-func (s *session) claimPostTool(callID string, publish bool) (*postToolExchange, bool) {
-	exchange := newPostToolExchange()
-	if callID == "" {
-		return exchange, true
-	}
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	if s.hookPosted[callID] || s.hookDeclined[callID] {
-		return nil, false
-	}
-	s.hookPosted[callID] = true
-	delete(s.approvedTools, callID)
-	if publish {
-		if s.postExchanges == nil {
-			s.postExchanges = make(map[string]*postToolExchange)
-		}
-		s.postExchanges[callID] = exchange
-	}
-	return exchange, true
-}
-
-func (s *session) takePostToolExchange(callID string) *postToolExchange {
-	if callID == "" {
-		return nil
-	}
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	exchange := s.postExchanges[callID]
-	if exchange != nil {
-		delete(s.postExchanges, callID)
-	}
-	return exchange
-}
-
-func (s *session) forgetPostToolExchange(callID string, exchange *postToolExchange) {
-	if callID == "" {
-		return
-	}
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	if s.postExchanges[callID] == exchange {
-		delete(s.postExchanges, callID)
-	}
-}
-
-// unmarkHookPosted restores a reservation whose PostToolUse frame could not be
-// sent, so a later turn-end sweep can still release it on the host.
-func (s *session) unmarkHookPosted(callID, toolName string) {
-	if callID == "" {
-		return
-	}
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	if s.hookDeclined[callID] {
-		return
-	}
-	delete(s.hookPosted, callID)
-	if _, exists := s.approvedTools[callID]; !exists && toolName != "" {
-		s.approvedTools[callID] = toolName
-	}
-}
-
-func (s *session) shouldReportCompletedTool(callID string, failed bool) bool {
-	if callID == "" {
-		return false
-	}
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	if s.hookPosted[callID] || s.hookDeclined[callID] {
-		return false
-	}
-	if !failed && s.approvedTools[callID] == "" {
-		return false
-	}
-	return true
-}
-
-func (s *session) noteGatePending(callID, toolName string) {
-	if callID == "" {
-		return
-	}
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	if s.hookPosted[callID] || s.hookDeclined[callID] {
-		return
-	}
-	if s.gatePending == nil {
-		s.gatePending = map[string]bool{}
-	}
-	if s.approvedTools == nil {
-		s.approvedTools = map[string]string{}
-	}
-	if s.unmatchedStarted == nil {
-		s.unmatchedStarted = map[string]string{}
-	}
-	if s.startedTools == nil {
-		s.startedTools = map[string]bool{}
-	}
-	s.hookSeen[callID] = true
-	s.approvedTools[callID] = toolName
-	s.gatePending[callID] = true
-	var matchID string
-	family := toolFamily(toolName)
-	for itemID, startedName := range s.unmatchedStarted {
-		if itemID == callID {
-			matchID = itemID
-			break
-		}
-		if family == "" || toolFamily(startedName) != family {
-			continue
-		}
-		if matchID != "" {
-			matchID = ""
-			break
-		}
-		matchID = itemID
-	}
-	if matchID != "" {
-		if s.itemAlias == nil {
-			s.itemAlias = map[string]string{}
-		}
-		s.itemAlias[matchID] = callID
-		s.startedTools[callID] = true
-		delete(s.unmatchedStarted, matchID)
-	}
-}
-
-func (s *session) recordGateDecision(callID, toolName string, allowed bool) {
-	if callID == "" {
-		return
-	}
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	if s.hookSeen == nil {
-		s.hookSeen = map[string]bool{}
-	}
-	if s.hookDeclined == nil {
-		s.hookDeclined = map[string]bool{}
-	}
-	if s.approvedTools == nil {
-		s.approvedTools = map[string]string{}
-	}
-	if s.gatePending == nil {
-		s.gatePending = map[string]bool{}
-	}
-	if s.approvedAtSeq == nil {
-		s.approvedAtSeq = map[string]uint64{}
-	}
-	s.hookSeen[callID] = true
-	delete(s.gatePending, callID)
-	if !allowed {
-		s.hookDeclined[callID] = true
-		delete(s.approvedTools, callID)
-		return
-	}
-	if s.hookPosted[callID] || s.hookDeclined[callID] {
-		return
-	}
-	s.approvedTools[callID] = toolName
-	delete(s.gatePending, callID)
-	s.approvedAtSeq[callID] = s.noteSeq.Load()
-}
-
-func (s *session) closeOutstandingToolCalls(ctx context.Context) {
-	s.stateMu.Lock()
-	outstanding := make(map[string]string, len(s.approvedTools))
-	for callID, toolName := range s.approvedTools {
-		outstanding[callID] = toolName
-	}
-	s.stateMu.Unlock()
-
-	callIDs := make([]string, 0, len(outstanding))
-	for callID := range outstanding {
-		callIDs = append(callIDs, callID)
-	}
-	sort.Strings(callIDs)
-	succeeded := false
-	for _, callID := range callIDs {
-		if !s.toolCallOutstanding(callID) {
-			continue
-		}
-		s.afterTool(ctx, controlRequest{
-			Op:        opPostToolUse,
-			Tool:      outstanding[callID],
-			CallID:    callID,
-			HookID:    "turn-end-" + callID,
-			Succeeded: &succeeded,
-			Error:     "codex turn ended before the tool reported completion",
-		})
-	}
-}
-
-func (s *session) toolCallOutstanding(callID string) bool {
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	return !s.hookPosted[callID] && !s.hookDeclined[callID] && s.approvedTools[callID] != ""
-}
-
-func (s *session) markStartedTool(callID string) {
-	if callID == "" {
-		return
-	}
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	if s.startedTools == nil {
-		s.startedTools = map[string]bool{}
-	}
-	s.startedTools[callID] = true
-}
-
-func (s *session) releaseUnstartedApprovedTools(noteSeq uint64) {
-	if noteSeq == 0 {
-		return
-	}
-	s.stateMu.Lock()
-	callIDs := make([]string, 0)
-	tools := make(map[string]string)
-	for callID, toolName := range s.approvedTools {
-		approvedSeq, approved := s.approvedAtSeq[callID]
-		if !approved || approvedSeq >= noteSeq ||
-			s.hookPosted[callID] || s.hookDeclined[callID] ||
-			s.gatePending[callID] || s.startedTools[callID] ||
-			!isItemStartedToolFamily(toolName) {
-			continue
-		}
-		callIDs = append(callIDs, callID)
-		tools[callID] = toolName
-	}
-	s.stateMu.Unlock()
-
-	sort.Strings(callIDs)
-	succeeded := false
-	for _, callID := range callIDs {
-		s.afterToolAsync(s.turnContext(), controlRequest{
-			Op:        opPostToolUse,
-			Tool:      tools[callID],
-			CallID:    callID,
-			HookID:    "unstarted-" + callID,
-			Succeeded: &succeeded,
-			Error:     "codex tool did not start execution before next model step",
-		})
-	}
-}
-
-func isItemStartedToolFamily(name string) bool {
-	name = strings.ToLower(strings.TrimSpace(name))
-	family := toolFamily(name)
-	return family == "shell" || family == "apply_patch" || family == "web_search" ||
-		strings.HasPrefix(name, "mcp__")
-}
-
-// hasSameFamilyReservation reports whether a live reservation shares the
-// completed item's tool family, which means the item is an id alias rather than
-// an independent unreserved call.
-func (s *session) hasSameFamilyReservation(toolName string) bool {
-	family := toolFamily(toolName)
-	if family == "" {
-		return false
-	}
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	for callID, name := range s.approvedTools {
-		if s.hookPosted[callID] || s.hookDeclined[callID] {
-			continue
-		}
-		if toolFamily(name) == family {
-			return true
-		}
-	}
-	return false
-}
-
-// reservationForItem resolves an app-server item id to the live pre-tool
-// reservation that owns it. Exact ids are the common case; itemAlias covers
-// harnesses (or future codex versions) that report a different id from the
-// hook tool_use_id.
-func (s *session) reservationForItem(itemID string) (string, string, bool) {
-	if itemID == "" {
-		return "", "", false
-	}
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	return s.reservationForItemLocked(itemID)
-}
-
-func (s *session) reservationForItemLocked(itemID string) (string, string, bool) {
-	if itemID == "" || s.approvedTools == nil {
-		return "", "", false
-	}
-	if alias, ok := s.itemAlias[itemID]; ok {
-		if s.hookPosted[alias] || s.hookDeclined[alias] {
-			s.hookPosted[itemID] = true
-			return "", "", false
-		}
-		if name, live := s.approvedTools[alias]; live {
-			return alias, name, true
-		}
-		delete(s.itemAlias, itemID)
-	}
-	if name, live := s.approvedTools[itemID]; live {
-		return itemID, name, true
-	}
-	return "", "", false
-}
-
-// resolveCompletionReservation returns the reservation bound to a completed
-// item. It only trusts an exact id or an alias established on item/started:
-// binding at completion could steal an unrelated live reservation.
-func (s *session) resolveCompletionReservation(itemID, toolName string) (string, string, bool) {
-	if id, name, ok := s.reservationForItem(itemID); ok {
-		return id, name, true
-	}
-	return "", "", false
-}
-
-// bindItem associates an app-server item id with a live reservation. It is
-// idempotent and returns false when no compatible reservation exists.
-func (s *session) bindItem(itemID, toolName string) (string, string, bool) {
-	if itemID == "" {
-		return "", "", false
-	}
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	if s.hookPosted[itemID] || s.hookDeclined[itemID] {
-		return "", "", false
-	}
-	if id, name, ok := s.reservationForItemLocked(itemID); ok {
-		return id, name, true
-	}
-	matches := s.unboundReservationsLocked(toolName)
-	if len(matches) == 0 {
-		return "", "", false
-	}
-	if s.itemAlias == nil {
-		s.itemAlias = map[string]string{}
-	}
-	s.itemAlias[itemID] = matches[0]
-	return matches[0], s.approvedTools[matches[0]], true
-}
-
-// unboundReservationsLocked returns the live reservations that are neither
-// posted nor already bound to another app-server item. When toolName is set,
-// same-family reservations take precedence; otherwise only a single overall
-// unbound reservation is accepted.
-func (s *session) unboundReservationsLocked(toolName string) []string {
-	bound := make(map[string]bool, len(s.itemAlias))
-	for _, callID := range s.itemAlias {
-		bound[callID] = true
-	}
-	family := toolFamily(toolName)
-	matches := make([]string, 0, len(s.approvedTools))
-	unbound := make([]string, 0, len(s.approvedTools))
-	for callID := range s.approvedTools {
-		if s.hookPosted[callID] || s.hookDeclined[callID] || bound[callID] {
-			continue
-		}
-		unbound = append(unbound, callID)
-		if family != "" && toolFamily(s.approvedTools[callID]) == family {
-			matches = append(matches, callID)
-		}
-	}
-	if family != "" {
-		if len(matches) == 0 {
-			return nil
-		}
-		// Bind started items in sorted order so two genuinely concurrent
-		// same-family calls each get a distinct reservation instead of both
-		// leaking when the harness reports ids that differ from the hooks.
-		sort.Strings(matches)
-		return matches
-	}
-	if len(unbound) == 1 {
-		return unbound
-	}
-	return nil
-}
-
-// toolFamily normalizes the names different codex versions use for one logical
-// tool so an item completion can be matched to a reservation by tool as well as
-// by call id.
-func toolFamily(name string) string {
-	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "bash", "shell", "exec_command", "unified_exec", "local_shell", "local_shell_call", "locallshellcall":
-		return "shell"
-	case "apply_patch", "applypatch", "filechange", "file_change", "patch":
-		return "apply_patch"
-	case "web_search", "websearch":
-		return "web_search"
-	case "commandexecution", "command_execution":
-		return "shell"
-	default:
-		return strings.ToLower(strings.TrimSpace(name))
-	}
-}
-
-// isToolItemType reports whether an app-server item type can represent a tool
-// invocation. Assistant/reasoning/user items are excluded so they never consume
-// an unrelated reservation.
-func isToolItemType(itemType string) bool {
-	switch itemType {
-	case "", "agentMessage", "reasoning", "userMessage", "hookPrompt", "contextCompaction",
-		"enteredReviewMode", "exitedReviewMode", "subAgentActivity":
-		return false
-	default:
-		return true
-	}
-}
-
-func (s *session) warnIfHookMissing(toolName, callID string) {
-	if callID == "" || isHostTool(toolName) || s.findHostTool(toolName) != nil {
-		return
-	}
-	s.stateMu.Lock()
-	if s.hookSeen[callID] || s.hookMissingWarned[callID] {
-		s.stateMu.Unlock()
-		return
-	}
-	s.hookMissingWarned[callID] = true
-	s.stateMu.Unlock()
-	_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
-		e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING
-		e.Text = fmt.Sprintf("codex tool %q (%s) was observed without a PreToolUse hook; sofa gates may have been bypassed", toolName, callID)
+	args := s.scrubBytes(req.Args)
+	if len(args) == 0 {
+		args = []byte("{}")
+	}
+	ack, err := forwarder.ObservePostTool(hookCtx, &harnessv2.PostToolUseRequest{
+		HookCallId:     req.HookID,
+		ToolCallId:     req.CallID,
+		ToolName:       name,
+		Succeeded:      succeeded,
+		ErrorMessage:   s.scrubText(req.Error),
+		CommandPreview: req.CommandPreview,
+		ExitCode:       req.ExitCode,
+		HasExitCode:    req.HasExitCode,
+		ArgumentsJson:  args,
+		Channel:        harnessv2.ObservationChannel_OBSERVATION_CHANNEL_HOOK,
+		SubagentId:     s.subagentIDFor(req.SessionID),
 	})
+	if err != nil || ack == nil {
+		return controlResponse{OK: true}
+	}
+	return controlResponse{OK: true, Context: ack.GetAdditionalContext()}
+}
+
+func (s *session) subagentIDFor(sessionID string) string {
+	trimmed := strings.TrimSpace(sessionID)
+	if trimmed == "" || trimmed == s.id {
+		return ""
+	}
+	return strings.ToValidUTF8(trimmed, "\uFFFD")
 }
 
 func unsuccessfulToolStatus(status string) bool {
@@ -2858,21 +2175,24 @@ func unsuccessfulToolStatus(status string) bool {
 	}
 }
 
-func (s *session) currentRouter() *turnRouter {
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	return s.router
-}
-
-// detachTurn fences late outbound frames and releases any active turn's host
-// exchanges when a close deadline expires before RunTurn unwinds. It never
-// waits on the turn gate or the host stream.
+// detachTurn fences late outbound frames and unblocks in-flight host exchanges
+// when a close deadline expires before RunTurn unwinds. It never waits on the
+// turn gate or the host stream.
 func (s *session) detachTurn() {
 	s.forcedClose.Store(true)
 	s.sendMu.Lock()
 	s.stream = nil
+	forwarder := s.forwarder
+	pipe := s.pipe
+	s.forwarder = nil
+	s.pipe = nil
 	s.sendMu.Unlock()
-	s.currentRouter().close()
+	if forwarder != nil {
+		forwarder.Close()
+	}
+	if pipe != nil {
+		_ = pipe.Close()
+	}
 }
 
 // cleanup releases bridge resources for a failed OpenSession.
@@ -2902,123 +2222,8 @@ func (s *session) shutdown() {
 
 // ---- helpers -------------------------------------------------------------
 
-// turnRouter correlates host replies with plugin requests within one turn.
-type turnRouter struct {
-	mu     sync.Mutex
-	hooks  map[string]chan *harnessv1.PreToolUseDecision
-	tools  map[string]chan *harnessv1.InvokeHostToolResponse
-	acks   map[string]chan string
-	closed chan struct{}
-	once   sync.Once
-}
-
-func newTurnRouter() *turnRouter {
-	return &turnRouter{
-		hooks:  make(map[string]chan *harnessv1.PreToolUseDecision),
-		tools:  make(map[string]chan *harnessv1.InvokeHostToolResponse),
-		acks:   make(map[string]chan string),
-		closed: make(chan struct{}),
-	}
-}
-
-func (r *turnRouter) closedCh() <-chan struct{} { return r.closed }
-
-func (r *turnRouter) close() {
-	if r == nil {
-		return
-	}
-	r.once.Do(func() { close(r.closed) })
-}
-
-func (r *turnRouter) registerHook(id string) chan *harnessv1.PreToolUseDecision {
-	ch := make(chan *harnessv1.PreToolUseDecision, 1)
-	r.mu.Lock()
-	r.hooks[id] = ch
-	r.mu.Unlock()
-	return ch
-}
-
-func (r *turnRouter) dropHook(id string) {
-	r.mu.Lock()
-	delete(r.hooks, id)
-	r.mu.Unlock()
-}
-
-func (r *turnRouter) registerTool(id string) chan *harnessv1.InvokeHostToolResponse {
-	ch := make(chan *harnessv1.InvokeHostToolResponse, 1)
-	r.mu.Lock()
-	r.tools[id] = ch
-	r.mu.Unlock()
-	return ch
-}
-
-func (r *turnRouter) dropTool(id string) {
-	r.mu.Lock()
-	delete(r.tools, id)
-	r.mu.Unlock()
-}
-
-func (r *turnRouter) registerAck(id string) chan string {
-	ch := make(chan string, 1)
-	r.mu.Lock()
-	r.acks[id] = ch
-	r.mu.Unlock()
-	return ch
-}
-
-func (r *turnRouter) dropAck(id string) {
-	r.mu.Lock()
-	delete(r.acks, id)
-	r.mu.Unlock()
-}
-
-// deliver routes one inbound host frame to the waiting caller.
-func (r *turnRouter) deliver(frame *harnessv1.HostTurnFrame) {
-	if frame == nil {
-		return
-	}
-	switch payload := frame.GetPayload().(type) {
-	case *harnessv1.HostTurnFrame_PreToolUseDecision:
-		decision := payload.PreToolUseDecision
-		r.mu.Lock()
-		ch := r.hooks[decision.GetHookCallId()]
-		r.mu.Unlock()
-		if ch != nil {
-			select {
-			case ch <- decision:
-			default:
-			}
-		}
-	case *harnessv1.HostTurnFrame_InvokeHostToolResponse:
-		resp := payload.InvokeHostToolResponse
-		r.mu.Lock()
-		ch := r.tools[resp.GetToolCallId()]
-		r.mu.Unlock()
-		if ch != nil {
-			select {
-			case ch <- resp:
-			default:
-			}
-		}
-	case *harnessv1.HostTurnFrame_PostToolUseAck:
-		ack := payload.PostToolUseAck
-		if ack == nil {
-			return
-		}
-		r.mu.Lock()
-		ch := r.acks[ack.GetHookCallId()]
-		r.mu.Unlock()
-		if ch != nil {
-			select {
-			case ch <- ack.GetAdditionalContext():
-			default:
-			}
-		}
-	}
-}
-
 // itemToolName maps a thread item to the tool name it represents, or "".
-func itemToolName(item appserver.ThreadItem) string {
+func itemToolName(item appserver.ThreadItem, ns nibsdk.HostToolNamespace) string {
 	switch item.Type {
 	case "commandExecution":
 		return "shell"
@@ -3029,8 +2234,8 @@ func itemToolName(item appserver.ThreadItem) string {
 			return ""
 		}
 		server := strings.TrimSpace(item.Server)
-		if server == "" {
-			server = "sofa"
+		if server == "" || server == ns.Name() {
+			return ns.MCPToolName(item.Tool)
 		}
 		return "mcp__" + server + "__" + item.Tool
 	case "webSearch":
@@ -3041,7 +2246,7 @@ func itemToolName(item appserver.ThreadItem) string {
 }
 
 // filterHostTools applies the host's available/excluded tool filters.
-func filterHostTools(specs []*harnessv1.HostToolSpec, available, excluded *harnessv1.ToolFilter) []*harnessv1.HostToolSpec {
+func filterHostTools(specs []*harnessv2.HostToolSpec, available, excluded *harnessv2.ToolFilter) []*harnessv2.HostToolSpec {
 	if len(specs) == 0 {
 		return nil
 	}
@@ -3057,7 +2262,7 @@ func filterHostTools(specs []*harnessv1.HostToolSpec, available, excluded *harne
 			deny[name] = struct{}{}
 		}
 	}
-	out := make([]*harnessv1.HostToolSpec, 0, len(specs))
+	out := make([]*harnessv2.HostToolSpec, 0, len(specs))
 	for _, spec := range specs {
 		name := spec.GetName()
 		if name == "" {
@@ -3086,10 +2291,10 @@ func sessionStoreRoot(configured string) string {
 }
 
 // locateSession returns the state directory and codex home for a session.
-func locateSession(storeRoot, resumeID string, auth authResolution) (string, string, *harnessv1.ErrorDetail) {
+func locateSession(storeRoot, resumeID string, auth authResolution) (string, string, *harnessv2.ErrorDetail) {
 	sessionsDir := filepath.Join(storeRoot, "sessions")
 	if err := os.MkdirAll(sessionsDir, 0o700); err != nil {
-		return "", "", errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500,
+		return "", "", errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500,
 			"create session store %q: %v", sessionsDir, err)
 	}
 	if resumeID != "" {
@@ -3100,12 +2305,12 @@ func locateSession(storeRoot, resumeID string, auth authResolution) (string, str
 			}
 			return dir, home, nil
 		}
-		return "", "", errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404,
+		return "", "", errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404,
 			"no local state for codex thread %q", resumeID)
 	}
 	dir := filepath.Join(sessionsDir, newSessionToken())
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", "", errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500,
+		return "", "", errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500,
 			"create session dir %q: %v", dir, err)
 	}
 	home := auth.CodexHome
@@ -3122,24 +2327,24 @@ func locateSession(storeRoot, resumeID string, auth authResolution) (string, str
 // bridge socket and config stay isolated, and CloseSession therefore cannot
 // delete the source. The source CODEX_HOME is reused read-only (see
 // overrideArgs), never rewritten.
-func locateForkSession(storeRoot, forkFromID string, auth authResolution) (string, string, *harnessv1.ErrorDetail) {
+func locateForkSession(storeRoot, forkFromID string, auth authResolution) (string, string, *harnessv2.ErrorDetail) {
 	sessionsDir := filepath.Join(storeRoot, "sessions")
 	if err := os.MkdirAll(sessionsDir, 0o700); err != nil {
-		return "", "", errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500,
+		return "", "", errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500,
 			"create session store %q: %v", sessionsDir, err)
 	}
 	sourceHome := auth.CodexHome
 	if sourceHome == "" {
 		dir, ok := findThreadDir(sessionsDir, forkFromID)
 		if !ok {
-			return "", "", errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404,
+			return "", "", errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404,
 				"no local state for codex thread %q", forkFromID)
 		}
 		sourceHome = filepath.Join(dir, "codex-home")
 	}
 	dir := filepath.Join(sessionsDir, newSessionToken())
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", "", errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500,
+		return "", "", errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500,
 			"create session dir %q: %v", dir, err)
 	}
 	return dir, sourceHome, nil
@@ -3192,15 +2397,6 @@ func newSessionToken() string {
 		return fmt.Sprintf("sess-%d", time.Now().UnixNano())
 	}
 	return hex.EncodeToString(buf)
-}
-
-// newCallID mints a correlation id for a hook or tool call.
-func newCallID(prefix string) string {
-	buf := make([]byte, 8)
-	if _, err := rand.Read(buf); err != nil {
-		return fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())
-	}
-	return prefix + "-" + hex.EncodeToString(buf)
 }
 
 // lookPathDefault wraps exec.LookPath without importing os/exec elsewhere.

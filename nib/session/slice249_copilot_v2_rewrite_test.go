@@ -22,7 +22,15 @@ type slice249V2PluginServer struct {
 }
 
 func (s *slice249V2PluginServer) GetCapabilities(context.Context, *harnessv2.GetCapabilitiesRequest) (*harnessv2.GetCapabilitiesResponse, error) {
-	return &harnessv2.GetCapabilitiesResponse{HarnessName: "copilot-sim", ProtocolVersion: 2}, nil
+	return &harnessv2.GetCapabilitiesResponse{
+		HarnessName:     "copilot-sim",
+		ProtocolVersion: 2,
+		BuiltinTools: []*harnessv2.BuiltinToolSpec{{
+			Name:               "bash",
+			Category:           harnessv2.ToolCategory_TOOL_CATEGORY_EXEC,
+			ExpectsStreamStart: true,
+		}},
+	}, nil
 }
 
 func (s *slice249V2PluginServer) OpenSession(_ context.Context, req *harnessv2.OpenSessionRequest) (*harnessv2.OpenSessionResponse, error) {
@@ -201,7 +209,7 @@ func slice249SendAnonymousPost(
 
 func TestSlice249Copilot_V2HookRewriteBindsTurnGateSlot(t *testing.T) {
 	ctx := context.Background()
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		ProtocolVersion: 2,
 		BuiltinTools:    slice249CopilotManifest(),
 		ReadOnlyCallCap: 4,

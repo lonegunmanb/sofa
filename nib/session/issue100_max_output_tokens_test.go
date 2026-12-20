@@ -48,6 +48,7 @@ func (s *issue100Session) RunTurn(ctx context.Context, prompt string, onEvent fu
 
 func (s *issue100Session) Abort(context.Context) error  { return nil }
 func (s *issue100Session) Resume(context.Context) error { return nil }
+func (s *issue100Session) Flush(context.Context) error  { return nil }
 
 func (s *issue100Session) ReadMCPResource(context.Context, string, string) ([]runtime.MCPResourceContent, error) {
 	return nil, nil
@@ -80,7 +81,7 @@ type issue100Opener struct {
 }
 
 func (o *issue100Opener) Capabilities(context.Context) (runtime.Capabilities, error) {
-	return runtime.Capabilities{HarnessName: "issue100"}, nil
+	return withV2TestCapabilities(runtime.Capabilities{HarnessName: "issue100"}), nil
 }
 
 func (o *issue100Opener) Open(_ context.Context, cfg runtime.SessionConfig) (runtime.Session, error) {
@@ -415,7 +416,7 @@ func TestIssue100_DrainDeferredInterjectionsPreservesPendingForRecovery(t *testi
 	var nilGates *GateController
 	assert.Nil(t, nilGates.DrainDeferredInterjections(), "nil receiver must be safe")
 
-	gates := NewGateController(GateControllerConfig{Hooks: hooks})
+	gates := newTestGateController(GateControllerConfig{Hooks: hooks})
 	first, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{ToolCallID: "tc-1", ToolName: "view"})
 	require.NoError(t, err)
 	require.True(t, first.Allow)
@@ -480,7 +481,7 @@ func TestIssue100_NudgeMergesDeferredInterjections(t *testing.T) {
 func TestIssue100_ContinuationPromptAppendsActiveGateReminders(t *testing.T) {
 	ctx := context.Background()
 	sentinel := errors.New("stop after capturing nudge")
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		Hooks:          &issue100Hooks{},
 		PauseRequested: func() bool { return true },
 	})
@@ -648,11 +649,11 @@ func TestIssue100_TurnPreemptContextHandoffRotatesBeforeNudge(t *testing.T) {
 		return runtime.TurnSummary{TurnID: "issue100-handoff-turn-2", FinalContent: "done"}, nil
 	})
 	opener := &handoffTestOpener{
-		caps: runtime.Capabilities{
+		caps: withV2TestCapabilities(runtime.Capabilities{
 			HarnessName:             "issue100-handoff",
 			DenyFeedbackMode:        runtime.DenyFeedbackInline,
 			SupportsPostToolContext: true,
-		},
+		}),
 		sessions: []*handoffTestSession{sess1, sess2},
 	}
 

@@ -172,7 +172,7 @@ func newQCListIssuesFakeLedger() *qcListIssuesFakeLedger {
 
 func qcListIssuesWorkHandler(t *testing.T, ledger QCLedger, stripRepairHints bool) runtime.ToolHandler {
 	t.Helper()
-	gates := NewGateController(GateControllerConfig{})
+	gates := newTestGateController(GateControllerConfig{})
 	_, handlers := WorkProtocolTools(gates, WorkProtocolOptions{
 		HasCustomTerminate: true,
 		Ledger:             ledger,
@@ -351,7 +351,7 @@ func TestQCListIssuesStripRepairHintsOption(t *testing.T) {
 	unstrippedOut := invokeQCListIssuesRaw(t, qcListIssuesWorkHandler(t, ledger, false), []byte(`{}`))
 	assert.Contains(t, unstrippedOut.TextResultForLLM, `"repair_hint":"add guard"`)
 
-	gates := NewGateController(GateControllerConfig{})
+	gates := newTestGateController(GateControllerConfig{})
 	_, qcHandlers := QCProtocolTools(gates, ledger)
 	qcOut := invokeQCListIssuesRaw(t, qcHandlers[ToolSofaQCListIssues], []byte(`{}`))
 	assert.Contains(t, qcOut.TextResultForLLM, `"repair_hint":"add guard"`)
@@ -396,7 +396,7 @@ func TestQCListIssuesSuppressesArbitrationSupersededRepairHints(t *testing.T) {
 		all:      []QCIssue{superseded, normalResolved, open},
 	}
 
-	gates := NewGateController(GateControllerConfig{})
+	gates := newTestGateController(GateControllerConfig{})
 	_, qcHandlers := QCProtocolTools(gates, ledger)
 	handler := qcHandlers[ToolSofaQCListIssues]
 	require.NotNil(t, handler)
@@ -418,7 +418,7 @@ func TestQCListIssuesSuppressesArbitrationSupersededRepairHints(t *testing.T) {
 
 func TestQCProtocolToolsNitSeverityAndRealisticTriggerSchema(t *testing.T) {
 	ledger := newQCListIssuesFakeLedger()
-	specs, _ := QCProtocolTools(NewGateController(GateControllerConfig{}), ledger)
+	specs, _ := QCProtocolTools(newTestGateController(GateControllerConfig{}), ledger)
 
 	var openSpec runtime.HostToolSpec
 	var verdictSpec runtime.HostToolSpec
@@ -455,7 +455,7 @@ func TestQCProtocolToolsNitSeverityAndRealisticTriggerSchema(t *testing.T) {
 
 func TestQCListIssuesRegistrationRequiresLedger(t *testing.T) {
 	ledger := newQCListIssuesFakeLedger()
-	gates := NewGateController(GateControllerConfig{})
+	gates := newTestGateController(GateControllerConfig{})
 
 	workSpecs, workHandlers := WorkProtocolTools(gates, WorkProtocolOptions{HasCustomTerminate: true})
 	assert.False(t, toolSpecPresent(workSpecs, ToolSofaQCListIssues))

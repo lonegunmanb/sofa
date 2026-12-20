@@ -142,6 +142,9 @@
         "github.com/lonegunmanb/sofa/nib/model"
       ]
     },
+    "github.com/lonegunmanb/sofa/nib/grpcutf8": {
+      "imports": []
+    },
     "github.com/lonegunmanb/sofa/nib/harness": {
       "imports": [
         "github.com/lonegunmanb/sofa/nib/harness/spec"
@@ -155,12 +158,10 @@
     },
     "github.com/lonegunmanb/sofa/nib/harness/runtime": {
       "imports": [
+        "github.com/lonegunmanb/sofa/nib/grpcutf8",
         "github.com/lonegunmanb/sofa/nib/llmproxy",
         "github.com/lonegunmanb/sofa/nib/mcp",
-        "github.com/lonegunmanb/sofa/nib/sandbox/runtime",
-        "github.com/lonegunmanb/sofa/pkg/grpcutf8",
-        "github.com/lonegunmanb/sofa/pkg/harnessplugin",
-        "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
+        "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
       ]
     },
     "github.com/lonegunmanb/sofa/nib/harness/spec": {
@@ -185,6 +186,9 @@
       "imports": []
     },
     "github.com/lonegunmanb/sofa/nib/model": {
+      "imports": []
+    },
+    "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1": {
       "imports": []
     },
     "github.com/lonegunmanb/sofa/nib/protocol": {
@@ -320,11 +324,11 @@
     },
     "github.com/lonegunmanb/sofa/nib/worker/executor/process": {
       "imports": [
+        "github.com/lonegunmanb/sofa/nib/grpcutf8",
         "github.com/lonegunmanb/sofa/nib/model",
+        "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1",
         "github.com/lonegunmanb/sofa/nib/worker/executor",
-        "github.com/lonegunmanb/sofa/nib/worker/executor/grpccontrol",
-        "github.com/lonegunmanb/sofa/pkg/grpcutf8",
-        "github.com/lonegunmanb/sofa/pkg/nibexecutor/v1"
+        "github.com/lonegunmanb/sofa/nib/worker/executor/grpccontrol"
       ]
     },
     "github.com/lonegunmanb/sofa/nib/worker/secrets": {

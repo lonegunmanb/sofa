@@ -194,7 +194,7 @@ func launchAuditPlugin(ctx context.Context, opts StaticAuditOptions, exe string)
 	}()
 	opener, err := nibruntime.NewRunnerOpener(
 		newAuditRunnerFunc(ctx, exe, opts.Args, opts.WorkDir, auditBaseEnv(opts.Env), ref, ownership),
-		nibruntime.OpenerOptions{StartTimeout: startTimeout, V2Only: true},
+		nibruntime.OpenerOptions{StartTimeout: startTimeout},
 	)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {

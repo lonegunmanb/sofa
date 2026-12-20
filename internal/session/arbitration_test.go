@@ -630,7 +630,7 @@ func TestFormatFreshQCArbitrationNotice(t *testing.T) {
 
 func TestArbitratorProtocolTool(t *testing.T) {
 	criteria := map[string]string{"spec": "match the spec"}
-	gates := session.NewGateController(session.GateControllerConfig{})
+	gates := newTestGateController(session.GateControllerConfig{})
 	specs, handlers, state := session.ArbitratorProtocolTools(gates, criteria, "expert1")
 	require.True(t, hasHostTool(specs, session.ArbitratorOpinionToolName))
 	handler, ok := handlers[session.ArbitratorOpinionToolName]

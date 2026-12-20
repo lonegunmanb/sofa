@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package nib.executor.v1;
 
-option go_package = "github.com/lonegunmanb/sofa/pkg/nibexecutor/v1;nibexecutorv1";
+option go_package = "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1;nibexecutorv1";
 
 // ExecutorPlugin is implemented by a local executor plugin process and called
 // by a nib worker over a host-owned local endpoint. Endpoint addresses use the

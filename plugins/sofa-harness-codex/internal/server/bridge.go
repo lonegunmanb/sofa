@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 	serverproto "github.com/lonegunmanb/sofa-harness-codex/internal/serverproto"
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 )
 
 // Control-socket opcodes shared by the MCP stdio bridge and the hook bridge.
@@ -183,24 +183,17 @@ func (b *broker) Close() error {
 // by the session using its own context.
 var ctxBackground = context.Background()
 
-// hostToolPrefix is codex's MCP namespacing for the sofa bridge server.
-const hostToolPrefix = "mcp__sofa__"
-
-// isHostTool reports whether toolName addresses a host tool through the sofa
-// MCP bridge. Host tools bypass PreToolUse/PostToolUse by contract.
-func isHostTool(toolName string) bool {
-	return strings.HasPrefix(toolName, hostToolPrefix)
-}
-
-func toolCategoryFromControl(raw string) harnessv1.ToolCategory {
+func toolCategoryFromControl(raw string) harnessv2.ToolCategory {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case serverproto.ToolCategoryRead:
-		return harnessv1.ToolCategory_TOOL_CATEGORY_READ
+		return harnessv2.ToolCategory_TOOL_CATEGORY_READ
 	case serverproto.ToolCategoryWrite:
-		return harnessv1.ToolCategory_TOOL_CATEGORY_WRITE
+		return harnessv2.ToolCategory_TOOL_CATEGORY_WRITE
 	case serverproto.ToolCategoryExec:
-		return harnessv1.ToolCategory_TOOL_CATEGORY_EXEC
+		return harnessv2.ToolCategory_TOOL_CATEGORY_EXEC
+	case "meta":
+		return harnessv2.ToolCategory_TOOL_CATEGORY_META
 	default:
-		return harnessv1.ToolCategory_TOOL_CATEGORY_UNSPECIFIED
+		return harnessv2.ToolCategory_TOOL_CATEGORY_UNSPECIFIED
 	}
 }

@@ -56,7 +56,7 @@ func windowsOptions(ws chmodWorkspace, setter session.GitExecutableModeSetter) s
 
 func mountGitChmod(t *testing.T, opts session.WorkProtocolOptions) (runtime.ToolHandler, bool) {
 	t.Helper()
-	gates := session.NewGateController(session.GateControllerConfig{})
+	gates := newTestGateController(session.GateControllerConfig{})
 	specs, handlers := session.WorkProtocolTools(gates, opts)
 	mounted := false
 	for _, spec := range specs {

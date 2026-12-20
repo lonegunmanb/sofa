@@ -18,7 +18,7 @@ import (
 // schema, strict decoding, and handler validation exactly as an Agent would.
 func newRequestDecisionTools(t *testing.T) (*session.GateController, runtime.ToolHandler) {
 	t.Helper()
-	gates := session.NewGateController(session.GateControllerConfig{})
+	gates := newTestGateController(session.GateControllerConfig{})
 	_, handlers := session.WorkProtocolTools(gates, session.WorkProtocolOptions{})
 	decision := handlers[session.ToolSofaRequestDecision]
 	require.NotNil(t, decision)
@@ -306,7 +306,7 @@ func TestRequestDecisionQuestionValidation(t *testing.T) {
 // TestRequestDecisionSchemaAdvertisesProtocolFields pins that strict decoding can never reject a
 // field the schema advertises, and that the host-only category is not offered to the model.
 func TestRequestDecisionSchemaAdvertisesProtocolFields(t *testing.T) {
-	gates := session.NewGateController(session.GateControllerConfig{})
+	gates := newTestGateController(session.GateControllerConfig{})
 	specs, _ := session.WorkProtocolTools(gates, session.WorkProtocolOptions{})
 	var raw []byte
 	for _, spec := range specs {
@@ -376,7 +376,7 @@ func TestCallerSource_SanitizeAndInterjectionPromptFencing(t *testing.T) {
 			},
 			{ID: "ij-human", Message: "ship it"},
 		}}}
-		gates := session.NewGateController(session.GateControllerConfig{Hooks: hooks})
+		gates := newTestGateController(session.GateControllerConfig{Hooks: hooks})
 		out, err := gates.PreToolUse(context.Background(), runtime.PreToolUseInput{
 			ToolName:   "view",
 			ToolCallID: "tc-mcp",
@@ -396,7 +396,7 @@ func TestCallerSource_SanitizeAndInterjectionPromptFencing(t *testing.T) {
 		hooks := &mockHooks{interjections: [][]session.HumanInterjection{
 			{{ID: "ij-human", Message: "please rotate keys"}},
 		}}
-		gates := session.NewGateController(session.GateControllerConfig{Hooks: hooks})
+		gates := newTestGateController(session.GateControllerConfig{Hooks: hooks})
 		out, err := gates.PreToolUse(context.Background(), runtime.PreToolUseInput{
 			ToolName:   "view",
 			ToolCallID: "tc-human",
@@ -634,7 +634,7 @@ func newCheckpointPendingProtocolTools(t *testing.T) (*session.GateController, m
 		AgentEscalatedFallbacks: []string{"replan"},
 		WritablePaths:           []string{"internal/**"},
 	}
-	gates := session.NewGateController(session.GateControllerConfig{
+	gates := newTestGateController(session.GateControllerConfig{
 		CheckpointToolCalls: 1,
 		CheckpointInterval:  time.Hour,
 		WritablePaths:       opts.WritablePaths,

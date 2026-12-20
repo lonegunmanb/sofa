@@ -13,7 +13,7 @@ import (
 
 func newCheckpointThresholdGates(t *testing.T, cfg session.GateControllerConfig) (*session.GateController, runtime.ToolHandler) {
 	t.Helper()
-	gates := session.NewGateController(cfg)
+	gates := newTestGateController(cfg)
 	_, handlers := session.WorkProtocolTools(gates, session.WorkProtocolOptions{HasCustomTerminate: true})
 	checkpoint := handlers[session.ToolSofaCheckpoint]
 	require.NotNil(t, checkpoint)

@@ -170,10 +170,6 @@ type turnGateAdapterConfig struct {
 
 func newTurnGateAdapter(cfg turnGateAdapterConfig) *turnGateAdapter {
 	mode := domain.ParseReadOnlyExecMode(cfg.ReadOnlyExecMode)
-	if strings.TrimSpace(string(cfg.ReadOnlyExecMode)) == "" && cfg.ProtocolVersion < 2 && len(cfg.BuiltinTools) == 0 {
-		// Legacy v1 stubs without a manifest keep pre-slice read-only exec behavior.
-		mode = domain.ReadOnlyExecAllow
-	}
 	a := &turnGateAdapter{
 		hostSpecs:        make(map[string]runtime.HostToolSpec),
 		readOnly:         cfg.ReadOnly,
@@ -191,92 +187,13 @@ func newTurnGateAdapter(cfg turnGateAdapterConfig) *turnGateAdapter {
 }
 
 func buildBuiltinManifest(cfg turnGateAdapterConfig) []domain.BuiltinToolSpec {
-	if len(cfg.BuiltinTools) > 0 {
-		out := make([]domain.BuiltinToolSpec, 0, len(cfg.BuiltinTools))
-		for _, spec := range cfg.BuiltinTools {
-			out = append(out, domain.BuiltinToolSpec{
-				Name:               spec.Name,
-				Category:           runtimeToDomainCategory(spec.Category),
-				PathArgKeys:        append([]string(nil), spec.PathArgKeys...),
-				ExpectsStreamStart: spec.ExpectsStreamStart,
-			})
-		}
-		return out
-	}
-	if cfg.ProtocolVersion < 2 {
-		return legacyBuiltinManifest()
-	}
-	return nil
-}
-
-// legacyBuiltinManifest keeps legacy v1 test stubs working when callers do not
-// provide BuiltinTools. TODO(slice-251): delete after v1 protocol removal.
-func legacyBuiltinManifest() []domain.BuiltinToolSpec {
-	type legacySpec struct {
-		name     string
-		category domain.Category
-		stream   bool
-	}
-	specs := []legacySpec{
-		{"bash", domain.CategoryExec, true},
-		{"shell", domain.CategoryExec, true},
-		{"powershell", domain.CategoryExec, true},
-		{"pwsh", domain.CategoryExec, true},
-		{"sh", domain.CategoryExec, true},
-		{"cmd", domain.CategoryExec, true},
-		{"exec_command", domain.CategoryExec, true},
-		{"unified_exec", domain.CategoryExec, true},
-		{"local_shell", domain.CategoryExec, true},
-		{"local_shell_call", domain.CategoryExec, true},
-		{"locallshellcall", domain.CategoryExec, true},
-		{"run_command", domain.CategoryExec, true},
-		{"run_cmd", domain.CategoryExec, true},
-		{"apply_patch", domain.CategoryWrite, true},
-		{"applypatch", domain.CategoryWrite, true},
-		{"filechange", domain.CategoryWrite, true},
-		{"file_change", domain.CategoryWrite, true},
-		{"patch", domain.CategoryWrite, true},
-		{"write_file", domain.CategoryWrite, true},
-		{"write", domain.CategoryWrite, true},
-		{"edit", domain.CategoryWrite, true},
-		{"create_file", domain.CategoryWrite, true},
-		{"view", domain.CategoryRead, false},
-		{"view_image", domain.CategoryRead, false},
-		{"view_file", domain.CategoryRead, false},
-		{"view_file_chunked", domain.CategoryRead, false},
-		{"view_file_outline", domain.CategoryRead, false},
-		{"view_code_item", domain.CategoryRead, false},
-		{"view_content_chunk", domain.CategoryRead, false},
-		{"read", domain.CategoryRead, false},
-		{"read_file", domain.CategoryRead, false},
-		{"notebookread", domain.CategoryRead, false},
-		{"read_notebook", domain.CategoryRead, false},
-		{"grep", domain.CategoryRead, false},
-		{"grep_search", domain.CategoryRead, false},
-		{"glob", domain.CategoryRead, false},
-		{"glob_files", domain.CategoryRead, false},
-		{"list_dir", domain.CategoryRead, false},
-		{"list_directory", domain.CategoryRead, false},
-		{"search", domain.CategoryRead, false},
-		{"search_directory", domain.CategoryRead, false},
-		{"find_file", domain.CategoryRead, false},
-		{"find_by_name", domain.CategoryRead, false},
-		{"ls", domain.CategoryRead, false},
-		{"skill_lookup", domain.CategoryRead, false},
-		{"web_search", domain.CategoryRead, false},
-		{"websearch", domain.CategoryRead, false},
-		{"todo_draft", domain.CategoryMeta, false},
-		{"todowrite", domain.CategoryMeta, false},
-		{"report_intent", domain.CategoryMeta, false},
-		{"update_steps", domain.CategoryMeta, false},
-		{"task_boundary", domain.CategoryMeta, false},
-	}
-	out := make([]domain.BuiltinToolSpec, 0, len(specs))
-	for _, spec := range specs {
+	out := make([]domain.BuiltinToolSpec, 0, len(cfg.BuiltinTools))
+	for _, spec := range cfg.BuiltinTools {
 		out = append(out, domain.BuiltinToolSpec{
-			Name:               spec.name,
-			Category:           spec.category,
-			ExpectsStreamStart: spec.stream,
+			Name:               spec.Name,
+			Category:           runtimeToDomainCategory(spec.Category),
+			PathArgKeys:        append([]string(nil), spec.PathArgKeys...),
+			ExpectsStreamStart: spec.ExpectsStreamStart,
 		})
 	}
 	return out
@@ -742,7 +659,7 @@ func (a *turnGateAdapter) operationFingerprint(obs domain.ToolObservation) strin
 // retained) matches. Same-channel observations and distinct operations always
 // reserve independently.
 func (a *turnGateAdapter) acceptsCrossChannelAlias(s *adapterSlot, obs domain.ToolObservation) bool {
-	if a == nil || a.protocolVersion < 2 || s == nil || obs.Channel == domain.ObservationChannelUnknown || len(s.observedChannels) == 0 {
+	if a == nil || a.protocolVersion != 2 || s == nil || obs.Channel == domain.ObservationChannelUnknown || len(s.observedChannels) == 0 {
 		return false
 	}
 	if s.observedChannel(obs.Channel) {
@@ -1176,19 +1093,6 @@ func (a *turnGateAdapter) observePost(actorKey string) {
 	}
 }
 
-func (a *turnGateAdapter) firstAnonymousSlotLocked(toolName string) *adapterSlot {
-	var oldest *adapterSlot
-	for _, slot := range a.slots {
-		if !slot.anonymous || slot.toolName != toolName || slot.completed {
-			continue
-		}
-		if oldest == nil || slot.admissionSeq < oldest.admissionSeq {
-			oldest = slot
-		}
-	}
-	return oldest
-}
-
 func (a *turnGateAdapter) uniqueNamedFamilySlotLocked(toolName string) *adapterSlot {
 	family := gateToolFamily(toolName)
 	if family == "" {
@@ -1277,12 +1181,7 @@ func (a *turnGateAdapter) completionFallbackLocked(
 		return nil
 	}
 	if rawID == "" {
-		if a.protocolVersion >= 2 {
-			return nil
-		}
-		// Legacy v1 harnesses emit anonymous hook pairs with mismatched hook IDs
-		// and no subject metadata; preserve the original FIFO release behavior.
-		return a.firstAnonymousSlotLocked(input.ToolName)
+		return nil
 	}
 	return a.uniqueNamedFamilySlotLocked(input.ToolName)
 }
@@ -1445,7 +1344,6 @@ func (a *turnGateAdapter) effectFlush() {
 	a.mu.Lock()
 	hook := a.flushHook
 	ctx := a.flushContext
-	version := a.protocolVersion
 	a.mu.Unlock()
 	if ctx == nil {
 		ctx = context.Background()
@@ -1453,9 +1351,6 @@ func (a *turnGateAdapter) effectFlush() {
 	ack := false
 	if hook != nil {
 		ack = hook(ctx) == nil
-	} else if version < 2 {
-		// Legacy v1 configurations with no flush hook keep pre-slice compatibility.
-		ack = true
 	}
 	a.mu.Lock()
 	a.lastFlushAck = ack

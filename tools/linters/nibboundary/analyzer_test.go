@@ -147,10 +147,16 @@ func TestNibBoundary_AllowsValidImportsAndIgnoresNonNibPackages(t *testing.T) {
 			importPath: "github.com/lonegunmanb/sofa/nib/internal/wire",
 		},
 		{
-			name:       "nib imports public pkg package",
+			name:       "nib imports relocated nib pkg package",
 			pkgPath:    "github.com/lonegunmanb/sofa/nib/harness",
 			pkgName:    "harness",
-			importPath: "github.com/lonegunmanb/sofa/pkg/harnessplugin",
+			importPath: "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1",
+		},
+		{
+			name:       "nib imports external nib sdk module",
+			pkgPath:    "github.com/lonegunmanb/sofa/nib/harness",
+			pkgName:    "harness",
+			importPath: "github.com/lonegunmanb/nib/sdk/go",
 		},
 		{
 			name:       "nib imports stdlib",
@@ -220,6 +226,61 @@ func TestNibBoundary_AllowsValidImportsAndIgnoresNonNibPackages(t *testing.T) {
 			diags := runOnSource(t, tc.pkgPath, src)
 			if len(diags) != 0 {
 				t.Fatalf("expected 0 diagnostics, got %d: %v", len(diags), diags)
+			}
+		})
+	}
+}
+
+const nib003MessageFormat = "[NIB003] nib package must be standalone and must not import non-nib sofa package %q | FIX: move shared types/helpers into nib/ (including nib/pkg/...); nib/ may only import packages under github.com/lonegunmanb/sofa/nib/."
+
+func TestNibBoundary_RejectsNIB003OuterSofaImports(t *testing.T) {
+	cases := []struct {
+		name       string
+		pkgPath    string
+		pkgName    string
+		importPath string
+	}{
+		{
+			name:       "nib imports public sofa pkg package",
+			pkgPath:    "github.com/lonegunmanb/sofa/nib/harness/runtime",
+			pkgName:    "runtime",
+			importPath: "github.com/lonegunmanb/sofa/pkg/harnessplugin",
+		},
+		{
+			name:       "external nib test package imports sofa pkg executor pb",
+			pkgPath:    "github.com/lonegunmanb/sofa/nib/worker/executor/process_test",
+			pkgName:    "process_test",
+			importPath: "github.com/lonegunmanb/sofa/pkg/nibexecutor/v1",
+		},
+		{
+			name:       "nib imports bare sofa module root",
+			pkgPath:    "github.com/lonegunmanb/sofa/nib/blob",
+			pkgName:    "blob",
+			importPath: "github.com/lonegunmanb/sofa",
+		},
+		{
+			name:       "nib imports sofa top-level non-nib package",
+			pkgPath:    "github.com/lonegunmanb/sofa/nib/blob",
+			pkgName:    "blob",
+			importPath: "github.com/lonegunmanb/sofa/examples",
+		},
+		{
+			name:       "fixture prefix nib imports sofa pkg package",
+			pkgPath:    "sofa/nib/blob",
+			pkgName:    "blob",
+			importPath: "sofa/pkg/grpcutf8",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := fmt.Sprintf("package %s\n\nimport _ %q\n", tc.pkgName, tc.importPath)
+			diags := runOnSource(t, tc.pkgPath, src)
+			if len(diags) != 1 {
+				t.Fatalf("expected 1 diagnostic, got %d: %v", len(diags), diags)
+			}
+			if got, want := diags[0], fmt.Sprintf(nib003MessageFormat, tc.importPath); got != want {
+				t.Fatalf("unexpected diagnostic:\n got: %s\nwant: %s", got, want)
 			}
 		})
 	}

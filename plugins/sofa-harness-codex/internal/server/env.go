@@ -16,14 +16,14 @@ const containerMarker = "/.sofa/harness"
 // providerKeyEnv and providerAuthHeaderEnv carry provider credentials to the
 // codex child process in memory only; they never reach codex config.toml.
 const (
-	providerKeyEnv        = "SOFA_CODEX_PROVIDER_API_KEY"
-	providerAuthHeaderEnv = "SOFA_CODEX_PROVIDER_AUTHORIZATION"
+	providerKeyEnv        = "CODEX_BRIDGE_PROVIDER_API_KEY"
+	providerAuthHeaderEnv = "CODEX_BRIDGE_PROVIDER_AUTHORIZATION"
 )
 
 // scrubbedEnvPrefixes lists every environment prefix that must never be
 // inherited by the codex child process.
 var scrubbedEnvPrefixes = []string{
-	"OPENAI_", "ANTHROPIC_", "AZURE_OPENAI_", "CODEX_", "SOFA_CODEX_",
+	"OPENAI_", "ANTHROPIC_", "AZURE_OPENAI_", "CODEX_", "CODEX_BRIDGE_", "SOFA_CODEX_",
 	"SOFA_HARNESS_", "SOFA_MCP_", "SOFA_API_", "PLUGIN_", "COHERE_", "GOOGLE_",
 	"MISTRAL_", "GROQ_", "TOGETHER_", "HF_", "HUGGING_FACE_", "REPLICATE_",
 	"AWS_SECRET", "AWS_SESSION", "AZURE_CLIENT_SECRET", "GITHUB_TOKEN",

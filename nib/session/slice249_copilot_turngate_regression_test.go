@@ -21,7 +21,7 @@ func slice249CopilotManifest() []runtime.BuiltinToolSpec {
 func TestSlice249Copilot_RealTurnGateConcurrentBashOutOfOrderAndRefill(t *testing.T) {
 	ctx := context.Background()
 	probe := &stubWorkspaceProbe{digest: "snap-1"}
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		ProtocolVersion: 2,
 		BuiltinTools:    slice249CopilotManifest(),
 		ReadOnlyCallCap: 4,

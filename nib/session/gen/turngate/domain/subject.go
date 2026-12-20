@@ -323,6 +323,94 @@ func firstChangePath(entry map[string]any) string {
 	return ""
 }
 
+func isMoveDestinationKey(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "movepath", "move_path", "moveto", "move_to",
+		"destination", "dest", "newpath", "new_path":
+		return true
+	default:
+		return false
+	}
+}
+
+func appendMoveDestinationValues(raw any, out *[]string) {
+	switch value := raw.(type) {
+	case string:
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			*out = append(*out, trimmed)
+		}
+	case []any:
+		for _, item := range value {
+			appendMoveDestinationValues(item, out)
+		}
+	case map[string]any:
+		keys := make([]string, 0, len(value))
+		for key := range value {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			if isMoveDestinationKey(key) {
+				appendMoveDestinationValues(value[key], out)
+			}
+		}
+	}
+}
+
+// appendChangeEntryMoves collects move destinations from a single change entry
+// (for example Codex fileChange items where kind.movePath holds the rename
+// destination alongside the source path).
+func appendChangeEntryMoves(entry map[string]any, out *[]string) {
+	keys := make([]string, 0, len(entry))
+	for key := range entry {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if isMoveDestinationKey(key) {
+			appendMoveDestinationValues(entry[key], out)
+		}
+	}
+	for _, nestedKey := range []string{"kind", "change", "operation"} {
+		if nested, ok := entry[nestedKey].(map[string]any); ok {
+			appendChangeEntryMoves(nested, out)
+		}
+	}
+}
+
+func looksLikeChangeEntry(entry map[string]any) bool {
+	for _, key := range []string{
+		"type", "kind", "path", "operation", "op", "change",
+		"movePath", "move_path", "moveTo", "move_to", "destination", "dest",
+	} {
+		if _, ok := entry[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// appendChangeMapPaths handles map-keyed change shapes such as
+// {"src/a.go":{"type":"update","movePath":"src/b.go"}} where keys are paths and
+// values are change descriptors (rather than nested under "changes").
+func appendChangeMapPaths(value map[string]any, out *[]string) {
+	keys := make([]string, 0, len(value))
+	for key := range value {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		entry, ok := value[key].(map[string]any)
+		if !ok || !looksLikeChangeEntry(entry) {
+			continue
+		}
+		if trimmed := strings.TrimSpace(key); trimmed != "" {
+			*out = append(*out, trimmed)
+		}
+		appendChangeEntryMoves(entry, out)
+	}
+}
+
 func appendChangePaths(raw any, out *[]string) {
 	switch value := raw.(type) {
 	case string:
@@ -340,6 +428,7 @@ func appendChangePaths(raw any, out *[]string) {
 		}
 		if path := firstChangePath(value); path != "" {
 			*out = append(*out, path)
+			appendChangeEntryMoves(value, out)
 			return
 		}
 		keys := make([]string, 0, len(value))
@@ -350,6 +439,9 @@ func appendChangePaths(raw any, out *[]string) {
 		for _, key := range keys {
 			if trimmed := strings.TrimSpace(key); trimmed != "" {
 				*out = append(*out, trimmed)
+			}
+			if entry, ok := value[key].(map[string]any); ok {
+				appendChangeEntryMoves(entry, out)
 			}
 		}
 	}
@@ -422,6 +514,12 @@ func extractPathSubject(object map[string]any, family string, pathArgKeys []stri
 	rawPaths = append(rawPaths, collectChangePaths(object)...)
 	if family == "apply_patch" {
 		collectPatchValues(object, &rawPaths)
+		appendChangeEntryMoves(object, &rawPaths)
+		if len(rawPaths) == 0 {
+			if _, hasChanges := object["changes"]; !hasChanges {
+				appendChangeMapPaths(object, &rawPaths)
+			}
+		}
 	}
 	paths := normalizeUniquePaths(rawPaths, workDir)
 	return strings.Join(paths, "\n")

@@ -7,9 +7,9 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/lonegunmanb/nib/sdk/go"
 	"github.com/lonegunmanb/sofa-harness-codex/internal/bridge"
 	"github.com/lonegunmanb/sofa-harness-codex/internal/server"
-	"github.com/lonegunmanb/sofa/pkg/harnessplugin"
 )
 
 func main() {
@@ -27,5 +27,5 @@ func main() {
 		}
 		return
 	}
-	harnessplugin.Serve(server.New())
+	sdk.Serve(server.New())
 }

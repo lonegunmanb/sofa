@@ -179,7 +179,17 @@ type itFakeOpener struct {
 }
 
 func (o *itFakeOpener) Capabilities(_ context.Context) (harnessruntime.Capabilities, error) {
-	return harnessruntime.Capabilities{HarnessName: "copilot", SupportsSessionResume: true}, nil
+	return harnessruntime.Capabilities{
+		HarnessName:           "copilot",
+		ProtocolVersion:       2,
+		SupportsSessionResume: true,
+		BuiltinTools: []harnessruntime.BuiltinToolSpec{
+			{Name: "bash", Category: harnessruntime.ToolCategoryExec, ExpectsStreamStart: true},
+			{Name: "read", Category: harnessruntime.ToolCategoryRead},
+			{Name: "write", Category: harnessruntime.ToolCategoryWrite, ExpectsStreamStart: true},
+			{Name: "apply_patch", Category: harnessruntime.ToolCategoryWrite, ExpectsStreamStart: true},
+		},
+	}, nil
 }
 
 func (o *itFakeOpener) Open(_ context.Context, cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {

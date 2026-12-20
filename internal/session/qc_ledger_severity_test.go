@@ -240,7 +240,7 @@ func TestQCLedgerLegacySnapshotDefaultsSeverityAndRejectsUnknownSeverity(t *test
 func TestQCProtocolToolsDescribeSeverityAndBlockerOnlyVerdicts(t *testing.T) {
 	ledger, err := session.NewQCLedger(map[string]string{"quality": "quality"})
 	require.NoError(t, err)
-	gates := session.NewGateController(session.GateControllerConfig{})
+	gates := newTestGateController(session.GateControllerConfig{})
 	specs, _ := session.QCProtocolTools(gates, ledger)
 
 	var openDescription, verdictDescription string

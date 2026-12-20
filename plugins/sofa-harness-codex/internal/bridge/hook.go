@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	nibsdk "github.com/lonegunmanb/nib/sdk/go"
 	"github.com/lonegunmanb/sofa-harness-codex/internal/serverproto"
 )
 
@@ -21,12 +22,16 @@ type hookInput struct {
 	SessionID     string          `json:"session_id"`
 }
 
-// hostToolPrefix mirrors codex's MCP namespacing for the sofa bridge server.
-const hostToolPrefix = "mcp__sofa__"
-
-// RunHookBridge asks the sofa host for a PreToolUse decision (or reports a
-// PostToolUse outcome) and prints the hook response codex expects.
+// RunHookBridge asks the host for a PreToolUse decision (or reports a
+// PostToolUse outcome) using the default host tool namespace.
 func RunHookBridge(socket string, in io.Reader, out io.Writer) error {
+	return RunHookBridgeForNamespace(socket, "", in, out)
+}
+
+// RunHookBridgeForNamespace asks the host for a PreToolUse decision (or reports
+// a PostToolUse outcome) for the configured host tool namespace and prints the
+// hook response codex expects.
+func RunHookBridgeForNamespace(socket, namespace string, in io.Reader, out io.Writer) error {
 	payload, err := io.ReadAll(io.LimitReader(in, 4<<20))
 	if err != nil {
 		return err
@@ -43,7 +48,7 @@ func RunHookBridge(socket string, in io.Reader, out io.Writer) error {
 			event = "PreToolUse"
 		}
 	}
-	if strings.HasPrefix(input.ToolName, hostToolPrefix) {
+	if nibsdk.ResolveHostToolNamespace(namespace).IsHostTool(input.ToolName) {
 		// Anti-double-interception: host tools never pass through agent hooks.
 		return writeJSONLine(out, map[string]any{})
 	}
@@ -109,10 +114,10 @@ func preToolControlRequest(input hookInput) controlRequest {
 		Op:             "pre_tool_use",
 		Tool:           input.ToolName,
 		CallID:         input.ToolUseID,
-		HookID:         input.ToolUseID,
 		Args:           input.ToolInput,
 		Category:       category,
 		CommandPreview: preview,
+		SessionID:      input.SessionID,
 	}
 }
 
@@ -128,13 +133,14 @@ func postToolControlRequest(input hookInput, event string) controlRequest {
 		Op:             "post_tool_use",
 		Tool:           input.ToolName,
 		CallID:         input.ToolUseID,
-		HookID:         input.ToolUseID,
+		Args:           input.ToolInput,
 		Succeeded:      &succeeded,
 		Error:          hookErrorText(input.Error),
 		Category:       category,
 		CommandPreview: preview,
 		ExitCode:       exitCode,
 		HasExitCode:    hasExitCode,
+		SessionID:      input.SessionID,
 	}
 }
 

@@ -9,7 +9,7 @@ import (
 	"sort"
 	"strings"
 
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 )
 
 // Credential modes accepted through harness_options_json.auth_mode.
@@ -47,7 +47,7 @@ type sessionOptions struct {
 }
 
 // parseOptions decodes and validates harness_options_json.
-func parseOptions(raw []byte) (sessionOptions, *harnessv1.ErrorDetail) {
+func parseOptions(raw []byte) (sessionOptions, *harnessv2.ErrorDetail) {
 	out := sessionOptions{}
 	if len(raw) == 0 {
 		return out, nil
@@ -197,7 +197,7 @@ func detectContainer() bool {
 //	provider   -- any sandbox runtime, credentials arrive in ProviderConfig
 //	host       -- sandbox.runtime = "host" only, reuses ~/.codex/login
 //	none       -- rejected with 401
-func resolveAuth(req *harnessv1.OpenSessionRequest, opts sessionOptions, container bool) (authResolution, *harnessv1.ErrorDetail) {
+func resolveAuth(req *harnessv2.OpenSessionRequest, opts sessionOptions, container bool) (authResolution, *harnessv2.ErrorDetail) {
 	res := authResolution{Mode: authModeProvider}
 	provider := req.GetProvider()
 
@@ -210,7 +210,7 @@ func resolveAuth(req *harnessv1.OpenSessionRequest, opts sessionOptions, contain
 	return resolveProviderAuth(res, req, opts, provider)
 }
 
-func validateAuthMode(opts sessionOptions, provider *harnessv1.ProviderConfig, hostEnv []string) *harnessv1.ErrorDetail {
+func validateAuthMode(opts sessionOptions, provider *harnessv2.ProviderConfig, hostEnv []string) *harnessv2.ErrorDetail {
 	explicitProvider := provider != nil
 
 	switch opts.AuthMode {
@@ -230,7 +230,7 @@ func validateAuthMode(opts sessionOptions, provider *harnessv1.ProviderConfig, h
 	return nil
 }
 
-func authUsesHost(opts sessionOptions, provider *harnessv1.ProviderConfig) bool {
+func authUsesHost(opts sessionOptions, provider *harnessv2.ProviderConfig) bool {
 	switch opts.AuthMode {
 	case authModeHost:
 		return true
@@ -240,7 +240,7 @@ func authUsesHost(opts sessionOptions, provider *harnessv1.ProviderConfig) bool 
 	return provider == nil
 }
 
-func resolveHostAuth(req *harnessv1.OpenSessionRequest, opts sessionOptions, container bool) (authResolution, *harnessv1.ErrorDetail) {
+func resolveHostAuth(req *harnessv2.OpenSessionRequest, opts sessionOptions, container bool) (authResolution, *harnessv2.ErrorDetail) {
 	res := authResolution{Mode: authModeProvider}
 	if container {
 		return res, authFailure(401, "host credential reuse requires sandbox.runtime = \"host\"; this session runs inside a container where the operator's codex login is unavailable")
@@ -262,9 +262,9 @@ func resolveHostAuth(req *harnessv1.OpenSessionRequest, opts sessionOptions, con
 	return res, nil
 }
 
-func resolveProviderAuth(res authResolution, req *harnessv1.OpenSessionRequest, opts sessionOptions, provider *harnessv1.ProviderConfig) (authResolution, *harnessv1.ErrorDetail) {
+func resolveProviderAuth(res authResolution, req *harnessv2.OpenSessionRequest, opts sessionOptions, provider *harnessv2.ProviderConfig) (authResolution, *harnessv2.ErrorDetail) {
 	if provider.GetType() != "openai" && provider.GetType() != "azure" {
-		return res, errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY, 400,
+		return res, errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY, 400,
 			"codex supports provider type openai or azure, got %q", provider.GetType())
 	}
 	wireAPI := strings.ToLower(strings.TrimSpace(provider.GetWireApi()))
@@ -275,7 +275,7 @@ func resolveProviderAuth(res authResolution, req *harnessv1.OpenSessionRequest, 
 		wireAPI = "responses"
 	}
 	if wireAPI != "responses" {
-		return res, errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY, 400,
+		return res, errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY, 400,
 			"codex supports wire_api \"responses\" only, got %q", provider.GetWireApi())
 	}
 	if strings.TrimSpace(provider.GetBaseUrl()) == "" {

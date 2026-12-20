@@ -2,7 +2,7 @@
 // versions:
 // - protoc-gen-go-grpc v1.6.2
 // - protoc             v6.30.2
-// source: nib/executor/v1/executor.proto
+// source: nib/proto/nib/executor/v1/executor.proto
 
 package nibexecutorv1
 

@@ -19,11 +19,9 @@ import (
 	pluginrunner "github.com/hashicorp/go-plugin/runner"
 	sdk "github.com/lonegunmanb/nib/sdk/go"
 	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
+	"github.com/lonegunmanb/sofa/nib/grpcutf8"
 	mcppkg "github.com/lonegunmanb/sofa/nib/mcp"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
-	"github.com/lonegunmanb/sofa/pkg/grpcutf8"
-	"github.com/lonegunmanb/sofa/pkg/harnessplugin"
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -37,10 +35,6 @@ type OpenerOptions struct {
 	SyncStderr   io.Writer
 	StartTimeout time.Duration
 	RuntimeBin   string
-	// V2Only selects the nib.harness.v2 handshake exclusively instead of the default
-	// v1-first automatic negotiation. Use this when a dual-protocol executable serves both
-	// protocols and the caller requires the v2 harness client.
-	V2Only bool
 }
 
 // defaultOpenSessionRPCTimeout bounds a single OpenSession RPC when the caller supplies no
@@ -113,7 +107,6 @@ type GRPCClientOpener struct {
 	mu                 sync.RWMutex
 	pluginClient       *plugin.Client
 	addr               net.Addr
-	rpcClient          harnessv1.AgentHarnessClient
 	rpcClientV2        harnessv2.AgentHarnessClient
 	socketDir          string
 	socketPath         string
@@ -138,14 +131,16 @@ var _ Relauncher = (*GRPCClientOpener)(nil)
 var _ GenerationRelauncher = (*GRPCClientOpener)(nil)
 var _ SessionGenerationLookup = (*GRPCClientOpener)(nil)
 
-// NewGRPCClientOpener wraps an already-connected AgentHarnessClient as an Opener.
-func NewGRPCClientOpener(client harnessv1.AgentHarnessClient) *GRPCClientOpener {
-	return &GRPCClientOpener{rpcClient: client}
+// NewGRPCClientOpener wraps an already-connected nib.harness.v2 AgentHarnessClient as an Opener.
+func NewGRPCClientOpener(client harnessv2.AgentHarnessClient) *GRPCClientOpener {
+	return &GRPCClientOpener{rpcClientV2: client}
 }
 
 // NewGRPCClientOpenerV2 wraps an already-connected nib.harness.v2 AgentHarnessClient.
+//
+// Deprecated: use NewGRPCClientOpener, which is v2-only.
 func NewGRPCClientOpenerV2(client harnessv2.AgentHarnessClient) *GRPCClientOpener {
-	return &GRPCClientOpener{rpcClientV2: client}
+	return NewGRPCClientOpener(client)
 }
 
 // v2GRPCPlugin adapts the nib.harness.v2 client for hashicorp/go-plugin's Dispense boundary.
@@ -159,24 +154,6 @@ func (p *v2GRPCPlugin) GRPCServer(_ *plugin.GRPCBroker, _ *grpc.Server) error {
 
 func (p *v2GRPCPlugin) GRPCClient(_ context.Context, _ *plugin.GRPCBroker, conn *grpc.ClientConn) (any, error) {
 	return harnessv2.NewAgentHarnessClient(conn), nil
-}
-
-func isHarnessV1Config(cfg *plugin.ClientConfig) bool {
-	if cfg == nil {
-		return false
-	}
-	return cfg.MagicCookieKey == harnessplugin.Handshake.MagicCookieKey
-}
-
-func v2ClientConfig(cfg *plugin.ClientConfig) *plugin.ClientConfig {
-	cloned := cloneClientConfig(cfg)
-	cloned.HandshakeConfig = sdk.Handshake
-	cloned.Plugins = plugin.PluginSet{sdk.PluginName: &v2GRPCPlugin{}}
-	return cloned
-}
-
-func isV2ClientConfig(cfg *plugin.ClientConfig) bool {
-	return cfg != nil && cfg.MagicCookieKey == sdk.Handshake.MagicCookieKey
 }
 
 // NewLocalSubprocessOpener starts a local plugin executable with SkipHostEnv and AutoMTLS.
@@ -265,9 +242,9 @@ func baseClientConfig(opts OpenerOptions) *plugin.ClientConfig {
 		}
 	}
 	cfg := &plugin.ClientConfig{
-		HandshakeConfig: harnessplugin.Handshake,
+		HandshakeConfig: sdk.Handshake,
 		Plugins: plugin.PluginSet{
-			harnessplugin.PluginName: &harnessplugin.GRPCPlugin{},
+			sdk.PluginName: &v2GRPCPlugin{},
 		},
 		AllowedProtocols: []plugin.Protocol{plugin.ProtocolGRPC},
 		SkipHostEnv:      true,
@@ -281,9 +258,6 @@ func baseClientConfig(opts OpenerOptions) *plugin.ClientConfig {
 			grpc.WithChainStreamInterceptor(grpcutf8.StreamClientInterceptor()),
 		},
 	}
-	if opts.V2Only {
-		return v2ClientConfig(cfg)
-	}
 	return cfg
 }
 
@@ -293,8 +267,7 @@ func NewOpenerFromClientConfig(cfg *plugin.ClientConfig) (*GRPCClientOpener, err
 }
 
 // NewRunnerOpener starts and connects a plugin using a caller-supplied runner factory while
-// retaining the runtime's owned short socket directory setup and default v1-to-v2 negotiation.
-// Set OpenerOptions.V2Only to select the v2 handshake exclusively.
+// retaining the runtime's owned short socket directory setup and v2-only handshake.
 func NewRunnerOpener(
 	runnerFunc func(hclog.Logger, *exec.Cmd, string) (pluginrunner.Runner, error),
 	opts OpenerOptions,
@@ -323,7 +296,6 @@ func newOpenerFromClientConfigOptions(cfg *plugin.ClientConfig, appendSanitizers
 	return &GRPCClientOpener{
 		pluginClient:     started.client,
 		addr:             started.addr,
-		rpcClient:        started.rpcClient,
 		rpcClientV2:      started.rpcClientV2,
 		socketDir:        started.socketDir,
 		socketPath:       started.socketPath,
@@ -338,7 +310,7 @@ func newOpenerFromClientConfigOptions(cfg *plugin.ClientConfig, appendSanitizers
 	}, nil
 }
 
-// RPCClientV2 returns the current raw v2 harness client, or nil for v1-only or closed openers.
+// RPCClientV2 returns the current raw v2 harness client, or nil for closed openers.
 func (o *GRPCClientOpener) RPCClientV2() harnessv2.AgentHarnessClient {
 	client, _ := o.snapshotRPCClientV2()
 	return client
@@ -347,7 +319,6 @@ func (o *GRPCClientOpener) RPCClientV2() harnessv2.AgentHarnessClient {
 type startedPlugin struct {
 	client      *plugin.Client
 	addr        net.Addr
-	rpcClient   harnessv1.AgentHarnessClient
 	rpcClientV2 harnessv2.AgentHarnessClient
 	socketDir   string
 	socketPath  string
@@ -503,18 +474,7 @@ func startPluginClientWithOptions(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	started, err := startPluginClientOnce(ctx, cfg, appendSanitizers, ownRunnerSocket)
-	if err == nil || ctx.Err() != nil || !isHarnessV1Config(cfg) {
-		return started, err
-	}
-	v2Started, v2Err := startPluginClientOnce(ctx, v2ClientConfig(cfg), appendSanitizers, ownRunnerSocket)
-	if v2Err == nil {
-		return v2Started, nil
-	}
-	if ctx.Err() != nil {
-		return startedPlugin{}, ctx.Err()
-	}
-	return startedPlugin{}, err
+	return startPluginClientOnce(ctx, cfg, appendSanitizers, ownRunnerSocket)
 }
 
 func startPluginClientOnce(
@@ -564,23 +524,7 @@ func startPluginClientOnce(
 	if err := waitForPluginPing(ctx, client, rpcClientProtocol, clientCfg.StartTimeout); err != nil {
 		return failStart("wait for harness plugin health", err)
 	}
-	if isV2ClientConfig(clientCfg) {
-		return dispenseV2(started, client, rpcClientProtocol, socketDir, procCancel, forceStop, guard)
-	}
-	raw, err := rpcClientProtocol.Dispense(harnessplugin.PluginName)
-	if err != nil {
-		return failStart(fmt.Sprintf("dispense %q plugin", harnessplugin.PluginName), err)
-	}
-	grpcClient, ok := raw.(harnessv1.AgentHarnessClient)
-	if !ok {
-		return failStart("dispense harness plugin", fmt.Errorf("dispensed plugin %T does not implement AgentHarnessClient", raw))
-	}
-	if err := guard.commit(); err != nil {
-		stopOwnedPlugin(client, socketDir, started.socketPath, procCancel, forceStop)
-		return startedPlugin{}, err
-	}
-	started.rpcClient = grpcClient
-	return started, nil
+	return dispenseV2(started, client, rpcClientProtocol, socketDir, procCancel, forceStop, guard)
 }
 
 func dispenseV2(
@@ -821,15 +765,6 @@ func pingPlugin(ctx context.Context, proto plugin.ClientProtocol) error {
 	}
 }
 
-func (o *GRPCClientOpener) snapshotRPCClient() (harnessv1.AgentHarnessClient, uint64) {
-	if o == nil {
-		return nil, 0
-	}
-	o.mu.RLock()
-	defer o.mu.RUnlock()
-	return o.rpcClient, o.generation
-}
-
 func (o *GRPCClientOpener) snapshotRPCClientV2() (harnessv2.AgentHarnessClient, uint64) {
 	if o == nil {
 		return nil, 0
@@ -874,7 +809,7 @@ func (o *GRPCClientOpener) deadState() (uint64, bool) {
 	if o.buildConfig == nil {
 		return 0, false
 	}
-	dead := o.pluginClient == nil || (o.rpcClient == nil && o.rpcClientV2 == nil) || o.pluginClient.Exited()
+	dead := o.pluginClient == nil || o.rpcClientV2 == nil || o.pluginClient.Exited()
 	return o.generation, dead
 }
 
@@ -1093,7 +1028,7 @@ func (o *GRPCClientOpener) beginRelaunch(
 		o.mu.Unlock()
 		return nil, oldPluginLaunch{}, false, ErrOpenerClosed
 	}
-	alive := o.pluginClient != nil && (o.rpcClient != nil || o.rpcClientV2 != nil) && !o.pluginClient.Exited()
+	alive := o.pluginClient != nil && o.rpcClientV2 != nil && !o.pluginClient.Exited()
 	if !force && o.generation != failedGen && alive {
 		o.mu.Unlock()
 		return nil, oldPluginLaunch{}, true, nil
@@ -1107,7 +1042,6 @@ func (o *GRPCClientOpener) beginRelaunch(
 	}
 	o.pluginClient = nil
 	o.addr = nil
-	o.rpcClient = nil
 	o.rpcClientV2 = nil
 	o.socketDir = ""
 	o.socketPath = ""
@@ -1126,7 +1060,6 @@ func (o *GRPCClientOpener) publishRelaunch(started startedPlugin) {
 	o.mu.Lock()
 	o.pluginClient = started.client
 	o.addr = started.addr
-	o.rpcClient = started.rpcClient
 	o.rpcClientV2 = started.rpcClientV2
 	o.socketDir = started.socketDir
 	o.socketPath = started.socketPath
@@ -1176,7 +1109,6 @@ func (o *GRPCClientOpener) Close() error {
 	forceStop := o.forceStop
 	o.pluginClient = nil
 	o.addr = nil
-	o.rpcClient = nil
 	o.rpcClientV2 = nil
 	o.socketDir = ""
 	o.socketPath = ""
@@ -1222,16 +1154,8 @@ func (o *GRPCClientOpener) SessionGenerationByID(sessionID string) (uint64, bool
 	return generation, ok
 }
 
-func (o *GRPCClientOpener) getCapabilitiesRPC(ctx context.Context) (*harnessv1.GetCapabilitiesResponse, uint64, error) {
-	rpcClient, gen := o.snapshotRPCClient()
-	if rpcClient == nil {
-		return nil, gen, errors.New("harness opener is not connected")
-	}
-	resp, err := rpcClient.GetCapabilities(ctx, &harnessv1.GetCapabilitiesRequest{})
-	return resp, gen, err
-}
-
-// Capabilities queries the plugin's GetCapabilities RPC.
+// Capabilities queries the plugin's GetCapabilities RPC and requires a valid
+// nib.harness.v2 manifest (ProtocolVersion 2 and at least one builtin tool).
 func (o *GRPCClientOpener) Capabilities(ctx context.Context) (Capabilities, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1239,31 +1163,7 @@ func (o *GRPCClientOpener) Capabilities(ctx context.Context) (Capabilities, erro
 	if err := o.EnsureAlive(ctx); err != nil {
 		return Capabilities{}, err
 	}
-	if v2Client, _ := o.snapshotRPCClientV2(); v2Client != nil {
-		return o.capabilitiesV2(ctx)
-	}
-	resp, gen, err := o.getCapabilitiesRPC(ctx)
-	if err != nil && o.canRelaunch() && ctx.Err() == nil && isRelaunchableTransportError(err) {
-		if relaunchErr := o.ensureReplacement(ctx, gen); relaunchErr == nil {
-			resp, _, err = o.getCapabilitiesRPC(ctx)
-		}
-	}
-	if err != nil {
-		return Capabilities{}, err
-	}
-	return Capabilities{
-		HarnessName:             resp.GetHarnessName(),
-		HarnessVersion:          resp.GetHarnessVersion(),
-		ProtocolVersion:         resp.GetProtocolVersion(),
-		SupportedProviderTypes:  append([]string(nil), resp.GetSupportedProviderTypes()...),
-		SupportsSessionResume:   resp.GetSupportsSessionResume(),
-		SupportsMCPServers:      resp.GetSupportsMcpServers(),
-		SupportsMCPResources:    resp.GetSupportsMcpResources(),
-		SupportsSkills:          resp.GetSupportsSkills(),
-		SupportsSessionFork:     resp.GetSupportsSessionFork(),
-		DenyFeedbackMode:        fromProtoDenyFeedbackMode(resp.GetDenyFeedbackMode()),
-		SupportsPostToolContext: resp.GetSupportsPostToolContext(),
-	}, nil
+	return o.capabilitiesV2(ctx)
 }
 
 func (o *GRPCClientOpener) getCapabilitiesRPCV2(ctx context.Context) (*harnessv2.GetCapabilitiesResponse, uint64, error) {
@@ -1285,7 +1185,17 @@ func (o *GRPCClientOpener) capabilitiesV2(ctx context.Context) (Capabilities, er
 	if err != nil {
 		return Capabilities{}, err
 	}
-	return fromV2GetCapabilitiesResponse(resp), nil
+	caps := fromV2GetCapabilitiesResponse(resp)
+	if caps.ProtocolVersion != sdk.ProtocolVersion {
+		return Capabilities{}, fmt.Errorf(
+			"unsupported harness protocol_version %d (want %d)",
+			caps.ProtocolVersion, sdk.ProtocolVersion,
+		)
+	}
+	if len(caps.BuiltinTools) == 0 {
+		return Capabilities{}, errors.New("harness capabilities must declare at least one builtin tool")
+	}
+	return caps, nil
 }
 
 // Open invokes OpenSession over the AutoMTLS gRPC channel and returns a Session handle.
@@ -1315,43 +1225,10 @@ func (o *GRPCClientOpener) Open(ctx context.Context, cfg SessionConfig) (Session
 	if err := o.EnsureAlive(ctx); err != nil {
 		return nil, err
 	}
-	if v2Client, _ := o.snapshotRPCClientV2(); v2Client != nil {
-		return o.openSessionV2(ctx, cfg)
-	}
-	req := toProtoOpenSessionRequest(cfg)
-	resp, rpcClient, gen, err := o.openSessionRPC(ctx, req)
-	if err != nil && o.canRelaunch() && ctx.Err() == nil && isRelaunchableTransportError(err) {
-		if relaunchErr := o.ensureReplacement(ctx, gen); relaunchErr == nil {
-			resp, rpcClient, gen, err = o.openSessionRPC(ctx, req)
-		}
-	}
-	if err != nil {
+	if _, err := o.capabilitiesV2(ctx); err != nil {
 		return nil, err
 	}
-	if resp.GetError() != nil {
-		return nil, fromProtoError(resp.GetError())
-	}
-	sessionID := resp.GetSessionId()
-	if sessionID == "" {
-		sessionID = cfg.SessionID
-	}
-	o.rememberSessionGeneration(sessionID, gen)
-
-	handlers := make(map[string]ToolHandler, len(cfg.ToolHandlers))
-	for name, h := range cfg.ToolHandlers {
-		handlers[name] = h
-	}
-
-	return &GRPCSession{
-		id:                     sessionID,
-		client:                 rpcClient,
-		generation:             gen,
-		preToolUseHook:         cfg.PreToolUseHook,
-		preToolUseRewriteHook:  cfg.PreToolUseRewriteHook,
-		postToolUseHook:        cfg.PostToolUseHook,
-		postToolUseContextHook: cfg.PostToolUseContextHook,
-		toolHandlers:           handlers,
-	}, nil
+	return o.openSessionV2(ctx, cfg)
 }
 
 func (o *GRPCClientOpener) openSessionV2(ctx context.Context, cfg SessionConfig) (Session, error) {
@@ -1359,6 +1236,9 @@ func (o *GRPCClientOpener) openSessionV2(ctx context.Context, cfg SessionConfig)
 	resp, rpcClient, gen, err := o.openSessionRPCV2(ctx, req)
 	if err != nil && o.canRelaunch() && ctx.Err() == nil && isRelaunchableTransportError(err) {
 		if relaunchErr := o.ensureReplacement(ctx, gen); relaunchErr == nil {
+			if _, capErr := o.capabilitiesV2(ctx); capErr != nil {
+				return nil, capErr
+			}
 			resp, rpcClient, gen, err = o.openSessionRPCV2(ctx, req)
 		}
 	}
@@ -1381,20 +1261,6 @@ func (o *GRPCClientOpener) openSessionRPCV2(
 	req *harnessv2.OpenSessionRequest,
 ) (*harnessv2.OpenSessionResponse, harnessv2.AgentHarnessClient, uint64, error) {
 	rpcClient, gen := o.snapshotRPCClientV2()
-	if rpcClient == nil {
-		return nil, nil, gen, errors.New("harness opener is not connected")
-	}
-	callCtx, cancel := o.openCallContext(ctx)
-	defer cancel()
-	resp, err := rpcClient.OpenSession(callCtx, req)
-	return resp, rpcClient, gen, err
-}
-
-func (o *GRPCClientOpener) openSessionRPC(
-	ctx context.Context,
-	req *harnessv1.OpenSessionRequest,
-) (*harnessv1.OpenSessionResponse, harnessv1.AgentHarnessClient, uint64, error) {
-	rpcClient, gen := o.snapshotRPCClient()
 	if rpcClient == nil {
 		return nil, nil, gen, errors.New("harness opener is not connected")
 	}
@@ -1584,17 +1450,6 @@ func MaterializeHarnessEnv(envRefs map[string]string, lookupEnv func(string) (st
 	return out, nil
 }
 
-func fromProtoError(ed *harnessv1.ErrorDetail) *HarnessError {
-	if ed == nil {
-		return nil
-	}
-	return &HarnessError{
-		Category:       fromProtoErrorCategory(ed.GetCategory()),
-		HTTPStatusCode: ed.GetHttpStatusCode(),
-		Message:        ed.GetMessage(),
-	}
-}
-
 // IsUnsupportedCapability reports whether err carries the structured
 // ERROR_CATEGORY_UNSUPPORTED_CAPABILITY harness error. It unwraps, so callers never need to match
 // error strings when mapping unsupported features to HTTP 422.
@@ -1617,29 +1472,4 @@ func hasErrorCategory(err error, category ErrorCategory) bool {
 		return false
 	}
 	return harnessErr.Category == category
-}
-
-func fromProtoErrorCategory(c harnessv1.ErrorCategory) ErrorCategory {
-	switch c {
-	case harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT:
-		return ErrorCategoryTransient
-	case harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT:
-		return ErrorCategoryRateLimit
-	case harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION:
-		return ErrorCategoryAuthentication
-	case harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION:
-		return ErrorCategoryAuthorization
-	case harnessv1.ErrorCategory_ERROR_CATEGORY_QUOTA:
-		return ErrorCategoryQuota
-	case harnessv1.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT:
-		return ErrorCategoryContextLimit
-	case harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND:
-		return ErrorCategorySessionNotFound
-	case harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY:
-		return ErrorCategoryUnsupportedCapability
-	case harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL:
-		return ErrorCategoryInternal
-	default:
-		return ErrorCategoryUnspecified
-	}
 }

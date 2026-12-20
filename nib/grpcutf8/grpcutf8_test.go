@@ -6,7 +6,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/lonegunmanb/sofa/pkg/grpcutf8"
+	"github.com/lonegunmanb/sofa/nib/grpcutf8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"

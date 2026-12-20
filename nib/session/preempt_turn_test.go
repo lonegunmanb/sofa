@@ -21,7 +21,7 @@ type preemptTurnOutcome struct {
 }
 
 func TestRunTurnWithPreemption_DrainsInFlightHostToolAndSkipsRetry(t *testing.T) {
-	gates := NewGateController(GateControllerConfig{})
+	gates := newTestGateController(GateControllerConfig{})
 	slowStarted := make(chan struct{})
 	releaseSlow := make(chan struct{})
 	slowDone := make(chan struct{})

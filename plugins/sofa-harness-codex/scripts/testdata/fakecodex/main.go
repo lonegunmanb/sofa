@@ -200,6 +200,8 @@ func (c *conn) handle(line []byte) {
 		go c.scriptTurn()
 	case "turn/interrupt":
 		c.w.reply(f.ID, map[string]any{})
+	case "thread/loaded/list":
+		c.w.reply(f.ID, map[string]any{"data": []any{}})
 	default:
 		c.w.fail(f.ID, -32601, "method not found: "+f.Method)
 	}

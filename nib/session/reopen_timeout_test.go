@@ -210,7 +210,7 @@ type blockingOpenOpener struct {
 }
 
 func (o *blockingOpenOpener) Capabilities(context.Context) (runtime.Capabilities, error) {
-	return runtime.Capabilities{}, nil
+	return withV2TestCapabilities(runtime.Capabilities{}), nil
 }
 
 func (o *blockingOpenOpener) Open(context.Context, runtime.SessionConfig) (runtime.Session, error) {
