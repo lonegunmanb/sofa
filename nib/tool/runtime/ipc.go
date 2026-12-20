@@ -88,7 +88,7 @@ func openPerCallResultChannel(hostToolIPCDir, containerToolIPCDir string, hostMo
 		if err != nil {
 			return nil, errors.New("create tool ipc root failed")
 		}
-		if chmodErr := os.Chmod(tmp, HostToolIPCRootPerm); chmodErr != nil {
+		if chmodErr := os.Chmod(tmp, HostToolIPCRootPerm); chmodErr != nil { //nolint:gosec // G302: private tool IPC directory requires the owner execute bit (0700)
 			_ = os.RemoveAll(tmp)
 			return nil, errors.New("create tool ipc root failed")
 		}
@@ -257,7 +257,7 @@ func RestrictHostToolIPCDir(dir string) error {
 	if trimmed == "" {
 		return nil
 	}
-	if err := os.Chmod(trimmed, HostToolIPCRootPerm); err != nil {
+	if err := os.Chmod(trimmed, HostToolIPCRootPerm); err != nil { //nolint:gosec // G302: private tool IPC directory requires the owner execute bit (0700)
 		return errors.New("restrict tool ipc directory failed")
 	}
 	return restrictHostIPCRoot(trimmed)
@@ -278,7 +278,7 @@ func ScrubToolIPCDir(hostDir string, hostMode bool) error {
 	if err := os.MkdirAll(trimmed, HostToolIPCRootPerm); err != nil {
 		return errors.New("prepare tool ipc directory failed")
 	}
-	if err := os.Chmod(trimmed, HostToolIPCRootPerm); err != nil {
+	if err := os.Chmod(trimmed, HostToolIPCRootPerm); err != nil { //nolint:gosec // G302: private tool IPC directory requires the owner execute bit (0700)
 		return errors.New("prepare tool ipc directory failed")
 	}
 	root, err := os.OpenRoot(trimmed)

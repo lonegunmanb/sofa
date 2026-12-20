@@ -762,7 +762,7 @@ func buildPluginCommand(ctx context.Context, exe string, args []string, workDir 
 		}
 		cmd = newWindowsBatchCommand(ctx, shell, exe, args)
 	} else {
-		cmd = exec.CommandContext(ctx, exe, args...)
+		cmd = exec.CommandContext(ctx, exe, args...) //nolint:gosec // G204: exe is the local harness plugin executable explicitly selected by the operator or API caller for static audit
 	}
 	configureProcessGroup(cmd)
 	cmd.WaitDelay = 2 * time.Second

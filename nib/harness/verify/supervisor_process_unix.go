@@ -56,7 +56,7 @@ func newSupervisorProcess(pluginCmd *exec.Cmd) (*supervisorProcess, error) {
 		closeFiles(controlR, controlW)
 		return nil, fmt.Errorf("create supervisor status pipe: %w", err)
 	}
-	supCmd := exec.CommandContext(context.Background(), exe)
+	supCmd := exec.CommandContext(context.Background(), exe) //nolint:gosec // G204: exe is the current binary from os.Executable for the audit supervisor
 	supCmd.Env = append(filterSupervisorEnv(os.Environ()), supervisorModeEnv+"=1", supervisorConfigEnv+"="+encoded)
 	supCmd.Stdin = pluginCmd.Stdin
 	supCmd.ExtraFiles = []*os.File{controlR, statusW}

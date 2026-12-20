@@ -271,14 +271,14 @@ func (i *Installer) prepareRemotePlugin(ctx context.Context, cfg harnessspec.Har
 	if hit, ok := isVerifiedCacheHitAny(cacheDir, exeNames, platform.OS, asset.SHA256); ok {
 		return PreparedPlugin{
 			Name:          cfg.Name,
-			HostDir:       cacheDir,
+			HostDir:       filepath.Dir(hit),
 			HostPath:      hit,
 			ContainerPath: "/.sofa/harness/" + filepath.Base(hit),
 		}, nil
 	}
 
 	// Missing or corrupt cache marker: purge any stale target directory before fetching.
-	if err := os.RemoveAll(cacheDir); err != nil {
+	if err := removePluginCacheDir(cacheDir); err != nil {
 		return PreparedPlugin{}, fmt.Errorf("purge stale plugin cache %q: %w", cacheDir, err)
 	}
 
@@ -396,56 +396,123 @@ func (i *Installer) installRemotePluginArchive(
 	opts ResolveOptions,
 ) (PreparedPlugin, error) {
 	exeNames := pluginExeNames(cfg.Name, binaryPrefixes(opts))
-	parent := filepath.Dir(cacheDir)
-	if err := os.MkdirAll(parent, 0o755); err != nil {
-		return PreparedPlugin{}, fmt.Errorf("create harness cache parent %q: %w", parent, err)
+	absCacheDir, err := filepath.Abs(cacheDir)
+	if err != nil {
+		return PreparedPlugin{}, fmt.Errorf("resolve harness cache %q: %w", cacheDir, err)
 	}
-	stagingDir, err := os.MkdirTemp(parent, ".tmp-*")
+	absCacheDir = filepath.Clean(absCacheDir)
+	cacheBase := filepath.Base(absCacheDir)
+	if cacheBase == "." || cacheBase == ".." || strings.ContainsAny(cacheBase, `/\`) {
+		return PreparedPlugin{}, fmt.Errorf("invalid harness cache directory name %q", cacheBase)
+	}
+	parentRoot, parentResolved, err := ensureTrustedPluginCacheParent(filepath.Dir(absCacheDir))
+	if err != nil {
+		return PreparedPlugin{}, err
+	}
+	defer func() { _ = parentRoot.Close() }()
+	stagingName, err := addTempPluginDir(parentRoot, ".tmp-", 0o700)
 	if err != nil {
 		return PreparedPlugin{}, fmt.Errorf("create harness staging directory: %w", err)
+	}
+	stagingDir := filepath.Join(parentResolved, stagingName)
+	if err := securePluginCachePath(stagingDir, 0o700, true); err != nil {
+		_ = parentRoot.RemoveAll(stagingName)
+		return PreparedPlugin{}, fmt.Errorf("secure harness staging directory: %w", err)
 	}
 	cleanupStaging := true
 	defer func() {
 		if cleanupStaging {
-			_ = os.RemoveAll(stagingDir)
+			_ = parentRoot.RemoveAll(stagingName)
 		}
 	}()
 
-	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	hitName, err := i.preparePluginStaging(cfg, asset, platform, zipBytes, stagingDir, exeNames, opts)
 	if err != nil {
-		return PreparedPlugin{}, fmt.Errorf("open harness %q archive %q: %w", cfg.Name, asset.Filename, err)
+		return PreparedPlugin{}, err
 	}
 
-	maxSingle, maxTotal, maxEntries := i.archiveLimits(opts)
-	if err := extractPluginZipToDir(stagingDir, zr, maxSingle, maxTotal, maxEntries); err != nil {
-		return PreparedPlugin{}, fmt.Errorf("extract harness %q archive %q: %w", cfg.Name, asset.Filename, err)
-	}
-
-	hit, found, probeErr := probePluginEntrypoints(stagingDir, exeNames, platform.OS, i.chmodFn())
-	if probeErr != nil || !found {
-		return PreparedPlugin{}, fmt.Errorf("harness %q archive %q did not produce a regular file %q at bundle root", cfg.Name, asset.Filename, strings.Join(exeNames, `" or "`))
-	}
-	hitName := filepath.Base(hit)
-
-	markerPath := filepath.Join(stagingDir, verifiedMarkerFile)
-	if err := os.WriteFile(markerPath, []byte(asset.SHA256+"\n"), 0o644); err != nil {
-		return PreparedPlugin{}, fmt.Errorf("write harness cache verification marker: %w", err)
-	}
-
-	if err := os.RemoveAll(cacheDir); err != nil {
+	if err := parentRoot.RemoveAll(cacheBase); err != nil {
 		return PreparedPlugin{}, fmt.Errorf("clear stale harness cache %q: %w", cacheDir, err)
 	}
-	if err := os.Rename(stagingDir, cacheDir); err != nil {
+	if err := parentRoot.Rename(stagingName, cacheBase); err != nil {
 		return PreparedPlugin{}, fmt.Errorf("activate harness cache %q: %w", cacheDir, err)
 	}
 	cleanupStaging = false
+	installedCacheDir := filepath.Join(parentResolved, cacheBase)
+	validatedCacheDir, err := validateTrustedPluginInstalledCache(installedCacheDir, hitName)
+	if err != nil {
+		return PreparedPlugin{}, err
+	}
 
 	return PreparedPlugin{
 		Name:          cfg.Name,
-		HostDir:       cacheDir,
-		HostPath:      filepath.Join(cacheDir, hitName),
+		HostDir:       validatedCacheDir,
+		HostPath:      filepath.Join(validatedCacheDir, hitName),
 		ContainerPath: "/.sofa/harness/" + hitName,
 	}, nil
+}
+
+func (i *Installer) preparePluginStaging(
+	cfg harnessspec.HarnessConfig,
+	asset harness.PluginAsset,
+	platform Platform,
+	zipBytes []byte,
+	stagingDir string,
+	exeNames []string,
+	opts ResolveOptions,
+) (string, error) {
+	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	if err != nil {
+		return "", fmt.Errorf("open harness %q archive %q: %w", cfg.Name, asset.Filename, err)
+	}
+	maxSingle, maxTotal, maxEntries := i.archiveLimits(opts)
+	if err := extractPluginZipToDir(stagingDir, zr, maxSingle, maxTotal, maxEntries); err != nil {
+		return "", fmt.Errorf("extract harness %q archive %q: %w", cfg.Name, asset.Filename, err)
+	}
+	hit, found, probeErr := probePluginEntrypoints(stagingDir, exeNames, platform.OS, i.chmodFn())
+	if probeErr != nil || !found {
+		return "", fmt.Errorf("harness %q archive %q did not produce a regular file %q at bundle root", cfg.Name, asset.Filename, strings.Join(exeNames, `" or "`))
+	}
+	hitName := filepath.Base(hit)
+	if hitName == "." || hitName == ".." || strings.ContainsAny(hitName, `/\`) {
+		return "", fmt.Errorf("invalid harness entrypoint name %q", hitName)
+	}
+	if err := writeTrustedPluginStagingFiles(stagingDir, hitName, asset.SHA256); err != nil {
+		return "", err
+	}
+	return hitName, nil
+}
+
+func writeTrustedPluginStagingFiles(stagingDir, hitName, digest string) error {
+	stagingRoot, err := os.OpenRoot(stagingDir)
+	if err != nil {
+		return fmt.Errorf("open harness staging root: %w", err)
+	}
+	defer func() { _ = stagingRoot.Close() }()
+	if err := stagingRoot.WriteFile(verifiedMarkerFile, []byte(digest+"\n"), 0o600); err != nil {
+		return fmt.Errorf("write harness cache verification marker: %w", err)
+	}
+	for _, item := range []struct {
+		name  string
+		label string
+	}{
+		{name: verifiedMarkerFile, label: "plugin cache marker"},
+		{name: hitName, label: "plugin cache entrypoint"},
+	} {
+		file, openErr := openTrustedPluginFileInDir(stagingRoot, stagingDir, item.name, item.label)
+		if openErr != nil {
+			return fmt.Errorf("verify extracted %s: %w", item.label, openErr)
+		}
+		info, statErr := file.Stat()
+		_ = file.Close()
+		if statErr != nil {
+			return fmt.Errorf("inspect extracted %s: %w", item.label, statErr)
+		}
+		if err := securePluginCachePath(filepath.Join(stagingDir, item.name), info.Mode().Perm(), false); err != nil {
+			return fmt.Errorf("secure extracted %s: %w", item.label, err)
+		}
+	}
+	return nil
 }
 
 func (i *Installer) lockTarget(key string) func() {
@@ -494,52 +561,6 @@ func (i *Installer) archiveLimits(opts ResolveOptions) (int64, int64, int) {
 	return maxSingle, maxTotal, maxEntries
 }
 
-// ensureNoSymlinkPathComponents verifies that root and every component of target below root are real
-// directories/files. A verified cache marker or entrypoint reached through a symlink must never be trusted.
-func ensureNoSymlinkPathComponents(root, target string) error {
-	absRoot, err := filepath.Abs(root)
-	if err != nil {
-		return fmt.Errorf("resolve %q: %w", root, err)
-	}
-	absTarget, err := filepath.Abs(target)
-	if err != nil {
-		return fmt.Errorf("resolve %q: %w", target, err)
-	}
-	absRoot = filepath.Clean(absRoot)
-	absTarget = filepath.Clean(absTarget)
-	rel, err := filepath.Rel(absRoot, absTarget)
-	if err != nil {
-		return fmt.Errorf("relativize %q against %q: %w", absTarget, absRoot, err)
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return fmt.Errorf("%q is outside %q", absTarget, absRoot)
-	}
-	check := func(p string) error {
-		info, statErr := os.Lstat(p)
-		if statErr != nil {
-			return fmt.Errorf("inspect %q: %w", p, statErr)
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("%q must not be a symlink", p)
-		}
-		return nil
-	}
-	if err := check(absRoot); err != nil {
-		return err
-	}
-	current := absRoot
-	for _, part := range strings.Split(rel, string(filepath.Separator)) {
-		if part == "" || part == "." {
-			continue
-		}
-		current = filepath.Join(current, part)
-		if err := check(current); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func probePluginEntrypoints(dir string, exeNames []string, targetOS string, chmodFn func(string, os.FileMode) error) (string, bool, error) {
 	for _, exeName := range exeNames {
 		hit, found, err := probePluginEntrypoint(dir, exeName, targetOS, chmodFn)
@@ -557,25 +578,67 @@ func isVerifiedCacheHit(cacheDir, exeName, targetOS, expectedSHA string) (string
 	return isVerifiedCacheHitAny(cacheDir, []string{exeName}, targetOS, expectedSHA)
 }
 
-func isVerifiedCacheHitAny(cacheDir string, exeNames []string, targetOS, expectedSHA string) (string, bool) {
-	if err := ensureNoSymlinkPathComponents(cacheDir, filepath.Join(cacheDir, verifiedMarkerFile)); err != nil {
-		return "", false
+func validateTrustedPluginInstalledCache(cacheDir, hitName string) (string, error) {
+	root, resolved, err := openTrustedPluginCacheDir(cacheDir)
+	if err != nil {
+		return "", fmt.Errorf("verify installed harness cache %q: %w", cacheDir, err)
 	}
-	markerBytes, err := os.ReadFile(filepath.Join(cacheDir, verifiedMarkerFile))
+	defer func() { _ = root.Close() }()
+	for _, item := range []struct {
+		name  string
+		label string
+	}{
+		{name: verifiedMarkerFile, label: "plugin cache marker"},
+		{name: hitName, label: "plugin cache entrypoint"},
+	} {
+		file, err := openTrustedPluginFileInDir(root, resolved, item.name, item.label)
+		if err != nil {
+			return "", fmt.Errorf("verify installed %s: %w", item.label, err)
+		}
+		if err := file.Close(); err != nil {
+			return "", fmt.Errorf("verify installed %s: %w", item.label, err)
+		}
+	}
+	return resolved, nil
+}
+
+func isVerifiedCacheHitAny(cacheDir string, exeNames []string, targetOS, expectedSHA string) (string, bool) {
+	root, resolved, err := openTrustedPluginCacheDir(cacheDir)
 	if err != nil {
 		return "", false
 	}
-	if strings.TrimSpace(string(markerBytes)) != expectedSHA {
+	defer func() { _ = root.Close() }()
+	marker, err := readTrustedPluginMarker(root, resolved, verifiedMarkerFile)
+	if err != nil || marker != expectedSHA {
 		return "", false
 	}
-	hit, found, err := probePluginEntrypoints(cacheDir, exeNames, targetOS, os.Chmod)
+	trustedChmod := func(path string, mode os.FileMode) error {
+		base := filepath.Base(path)
+		file, openErr := openTrustedPluginFileInDir(root, resolved, base, "plugin cache entrypoint")
+		if openErr != nil {
+			return openErr
+		}
+		if closeErr := file.Close(); closeErr != nil {
+			return closeErr
+		}
+		return securePluginCachePath(filepath.Join(resolved, base), mode, false)
+	}
+	hit, found, err := probePluginEntrypoints(resolved, exeNames, targetOS, trustedChmod)
 	if err != nil || !found {
 		return "", false
 	}
-	if err := ensureNoSymlinkPathComponents(cacheDir, hit); err != nil {
+	hitName := filepath.Base(hit)
+	if hitName == "." || hitName == ".." || strings.ContainsAny(hitName, `/\`) {
 		return "", false
 	}
-	return hit, true
+	file, err := openTrustedPluginFileInDir(root, resolved, hitName, "plugin cache entrypoint")
+	if err != nil {
+		return "", false
+	}
+	if err := file.Close(); err != nil {
+		return "", false
+	}
+	return filepath.Join(resolved, hitName), true
 }
 
 func extractPluginZipToDir(stagingDir string, zr *zip.Reader, maxSingle, maxTotal int64, maxEntries int) error {

@@ -220,7 +220,7 @@ func (r *ExecContainerRunner) Start(ctx context.Context) error {
 
 	// Bind a context for noctx lint; go-plugin cancels startCtx right after Start returns, so a
 	// background context is used deliberately and shutdown stays managed by Kill.
-	cmd := exec.CommandContext(context.Background(), r.runtimeBin, r.startArgs()...)
+	cmd := exec.CommandContext(context.Background(), r.runtimeBin, r.startArgs()...) //nolint:gosec // G204: runtimeBin is the operator-configured sandbox runtime CLI
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return fmt.Errorf("attach exec stdout pipe: %w", err)
@@ -287,7 +287,7 @@ func (r *ExecContainerRunner) ForceStop(ctx context.Context) error {
 				"i=0; while [ -d \"/proc/$p\" ] && [ $i -lt 50 ]; do sleep 0.02; i=$((i+1)); done; fi",
 			r.pidFile,
 		)
-		cmd := exec.CommandContext(ctx, r.runtimeBin, "exec", r.containerName, "/bin/sh", "-c", script)
+		cmd := exec.CommandContext(ctx, r.runtimeBin, "exec", r.containerName, "/bin/sh", "-c", script) //nolint:gosec // G204: runtimeBin is the operator-configured sandbox runtime CLI
 		if err := cmd.Run(); err != nil {
 			stopErr = fmt.Errorf("force-stop harness plugin in container %q: %w", r.containerName, err)
 		}

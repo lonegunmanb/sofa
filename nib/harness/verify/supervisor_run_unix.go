@@ -50,7 +50,7 @@ func supervisePlugin(statusFile, controlFile *os.File, cfg supervisorConfig) int
 }
 
 func supervisorRootCommand(cfg supervisorConfig) *exec.Cmd {
-	root := exec.CommandContext(context.Background(), cfg.Path, cfg.Args...)
+	root := exec.CommandContext(context.Background(), cfg.Path, cfg.Args...) //nolint:gosec // G204: re-executes the audited plugin executable passed through the supervisor config
 	root.Env = cfg.Env
 	root.Dir = cfg.Dir
 	root.Stdin = os.Stdin

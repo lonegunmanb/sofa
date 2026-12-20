@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -58,7 +59,7 @@ type Compiler struct {
 func NewCompiler(opts CompilerOptions) *Compiler {
 	cacheDir := strings.TrimSpace(opts.CacheDir)
 	if cacheDir == "" {
-		cacheDir = filepath.Join(os.TempDir(), "sofa-tool-cache")
+		cacheDir = defaultCompilerCacheDir()
 	}
 	targetOS := strings.TrimSpace(opts.TargetOS)
 	if targetOS == "" {
@@ -83,6 +84,59 @@ func NewCompiler(opts CompilerOptions) *Compiler {
 	}
 }
 
+const (
+	compilerCacheRootMode   os.FileMode = 0o700
+	compilerCacheKeyDirMode os.FileMode = 0o750
+)
+
+func defaultCompilerCacheDir() string {
+	candidates := defaultCompilerCacheCandidates()
+	last := candidates[len(candidates)-1]
+	for _, candidate := range candidates {
+		if strings.TrimSpace(candidate) == "" {
+			continue
+		}
+		last = candidate
+		root, _, err := openTrustedCacheRoot(candidate, compilerCacheRootMode)
+		if err == nil {
+			_ = root.Close()
+			return candidate
+		}
+	}
+	return last
+}
+
+func defaultCompilerCacheCandidates() []string {
+	var candidates []string
+	if base, err := os.UserCacheDir(); err == nil && strings.TrimSpace(base) != "" {
+		candidates = append(candidates, filepath.Join(base, "sofa", "tool-cache"))
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		candidates = append(candidates, filepath.Join(home, ".cache", "sofa", "tool-cache"))
+	}
+	if accountID := os.Geteuid(); accountID >= 0 {
+		candidates = append(candidates, tempCompilerCacheDir(accountID))
+		candidates = append(candidates, tempCompilerCacheDirWithSuffix(accountID))
+	} else {
+		candidates = append(candidates,
+			filepath.Join(os.TempDir(), fmt.Sprintf("sofa-tool-cache-unknown-%d", os.Getpid())),
+		)
+	}
+	return slices.Compact(candidates)
+}
+
+func tempCompilerCacheDir(accountID int) string {
+	return filepath.Join(os.TempDir(), fmt.Sprintf("sofa-tool-cache-%d", accountID))
+}
+
+func tempCompilerCacheDirWithSuffix(accountID int) string {
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return filepath.Join(os.TempDir(), fmt.Sprintf("sofa-tool-cache-%d-%d", accountID, os.Getpid()))
+	}
+	return filepath.Join(os.TempDir(), fmt.Sprintf("sofa-tool-cache-%d-%s", accountID, hex.EncodeToString(suffix[:])))
+}
+
 func normalizeGoVersion(raw string) string {
 	v := strings.TrimSpace(raw)
 	if v == "" {
@@ -96,7 +150,7 @@ func normalizeGoVersion(raw string) string {
 }
 
 func defaultGoBuildFunc(ctx context.Context, dir string, env []string, args ...string) error {
-	cmd := exec.CommandContext(ctx, "go", args...)
+	cmd := exec.CommandContext(ctx, "go", args...) //nolint:gosec // G204: launches the operator-path-selected Go toolchain with compiler-generated arguments
 	cmd.Dir = dir
 	cmd.Env = env
 	out, err := cmd.CombinedOutput()
@@ -277,6 +331,9 @@ func (c *Compiler) Compile(ctx context.Context, spec ToolSpecDTO) (CompiledTool,
 	if err != nil {
 		return CompiledTool{}, err
 	}
+	if err := c.ensureCacheRoot(); err != nil {
+		return CompiledTool{}, err
+	}
 
 	wrappedSource := GenerateGoToolWrapper(spec.Source)
 	cacheKey := computeToolCacheKey(wrappedSource, sortedDeps, c.targetOS, c.targetArch, c.goVersion)
@@ -290,10 +347,14 @@ func (c *Compiler) Compile(ctx context.Context, spec ToolSpecDTO) (CompiledTool,
 	finalBinPath := filepath.Join(keyDir, binName)
 	containerPath := containerToolsDir + "/" + spec.ID + executableSuffix(c.targetOS)
 
-	if isCachedBinaryReady(finalBinPath) {
+	ready, err := cachedBinaryReady(c.cacheDir, cacheKey, binName)
+	if err != nil {
+		return CompiledTool{}, err
+	}
+	if ready {
 		return c.compiledTool(spec, cacheKey, finalBinPath, containerPath), nil
 	}
-	if err := c.buildIntoCache(ctx, spec, cacheKey, wrappedSource, sortedDeps, keyDir, finalBinPath); err != nil {
+	if err := c.buildIntoCache(ctx, spec, cacheKey, wrappedSource, sortedDeps); err != nil {
 		return CompiledTool{}, err
 	}
 	return c.compiledTool(spec, cacheKey, finalBinPath, containerPath), nil
@@ -330,29 +391,361 @@ func (c *Compiler) compiledTool(spec ToolSpecDTO, cacheKey, binaryPath, containe
 	}
 }
 
+func (c *Compiler) ensureCacheRoot() error {
+	root, _, err := openTrustedCacheRoot(c.cacheDir, compilerCacheRootMode)
+	if err != nil {
+		return err
+	}
+	return root.Close()
+}
+
+// openTrustedCacheRoot creates (if absent) and opens a pinned cache directory only after
+// validating the entire resolved ancestor chain: every ancestor must be either owned and
+// non-writable by other accounts, a protected administrator-owned directory, or a protected
+// administrator-owned sticky directory (such as /tmp). The cache root itself must be owned and
+// exclusively writable by the current account. The returned *os.Root pins the directory so later
+// cache operations cannot be redirected by replacing a higher path component.
+func openTrustedCacheRoot(path string, mode os.FileMode) (*os.Root, string, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, "", errors.New("compiler cache directory is empty")
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, "", fmt.Errorf("resolve cache directory %q: %w", path, err)
+	}
+	clean := filepath.Clean(abs)
+	if err := createTrustedCacheDirIfMissing(clean, mode); err != nil {
+		return nil, "", err
+	}
+	return openTrustedDedicatedDir(clean, "cache directory", "cache", mode)
+}
+
+func createTrustedCacheDirIfMissing(abs string, mode os.FileMode) error {
+	info, err := os.Lstat(abs)
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("cache path %q must not be a symlink", abs)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("cache path %q is not a directory", abs)
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect cache directory %q: %w", abs, err)
+	}
+	anchor := filepath.Dir(abs)
+	for {
+		parentInfo, parentErr := os.Stat(anchor)
+		if parentErr == nil {
+			if !parentInfo.IsDir() {
+				return fmt.Errorf("cache parent %q is not a directory", anchor)
+			}
+			resolvedAnchor, resolveErr := filepath.EvalSymlinks(anchor)
+			if resolveErr != nil {
+				return fmt.Errorf("resolve cache parent directory %q: %w", anchor, resolveErr)
+			}
+			if err := validateTrustedAncestorDirectories(resolvedAnchor, "cache"); err != nil {
+				return err
+			}
+			break
+		}
+		if !errors.Is(parentErr, os.ErrNotExist) {
+			return fmt.Errorf("inspect cache parent directory %q: %w", anchor, parentErr)
+		}
+		next := filepath.Dir(anchor)
+		if next == anchor {
+			return fmt.Errorf("no existing ancestor for cache directory %q", abs)
+		}
+		anchor = next
+	}
+	if err := os.MkdirAll(abs, mode); err != nil {
+		return fmt.Errorf("create cache directory %q: %w", abs, err)
+	}
+	_, leafInfo, err := resolveTrustedExistingPath(abs, "cache directory", "cache")
+	if err != nil {
+		return err
+	}
+	if !leafInfo.IsDir() {
+		return fmt.Errorf("cache path %q is not a directory", abs)
+	}
+	if !pathOwnedAndControlled(abs, leafInfo) {
+		return fmt.Errorf("cache directory %q is not owned and exclusively writable by the current account", abs)
+	}
+	if err := secureCachePath(abs, mode, true); err != nil {
+		return fmt.Errorf("secure cache directory %q: %w", abs, err)
+	}
+	return nil
+}
+
+func resolveTrustedExistingPath(abs, leafLabel, parentLabel string) (string, os.FileInfo, error) {
+	info, err := os.Lstat(abs)
+	if err != nil {
+		return "", nil, fmt.Errorf("inspect %s %q: %w", leafLabel, abs, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", nil, fmt.Errorf("%s %q must not be a symlink", leafLabel, abs)
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", nil, fmt.Errorf("resolve %s %q: %w", leafLabel, abs, err)
+	}
+	resolvedInfo, err := os.Lstat(resolved)
+	if err != nil {
+		return "", nil, fmt.Errorf("inspect resolved %s %q: %w", leafLabel, resolved, err)
+	}
+	if resolvedInfo.Mode()&os.ModeSymlink != 0 {
+		return "", nil, fmt.Errorf("%s %q must not be a symlink", leafLabel, abs)
+	}
+	if !os.SameFile(info, resolvedInfo) {
+		return "", nil, fmt.Errorf("%s %q changed while validating", leafLabel, abs)
+	}
+	if err := validateTrustedAncestorDirectories(filepath.Dir(resolved), parentLabel); err != nil {
+		return "", nil, err
+	}
+	return resolved, resolvedInfo, nil
+}
+
+func validateTrustedAncestorDirectories(dir, parentLabel string) error {
+	chain := append(dirAncestors(dir), dir)
+	seen := make(map[string]struct{}, len(chain))
+	for _, ancestor := range chain {
+		if _, ok := seen[ancestor]; ok {
+			continue
+		}
+		seen[ancestor] = struct{}{}
+		info, err := os.Lstat(ancestor)
+		if err != nil {
+			return fmt.Errorf("inspect %s parent directory %q: %w", parentLabel, ancestor, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%s parent directory %q must not be a symlink", parentLabel, ancestor)
+		}
+		if !pathTrustedAncestor(ancestor, info) {
+			return fmt.Errorf("%s parent directory %q is not trusted", parentLabel, ancestor)
+		}
+	}
+	return nil
+}
+
+func dirAncestors(dir string) []string {
+	clean := filepath.Clean(dir)
+	var ancestors []string
+	for {
+		parent := filepath.Dir(clean)
+		if parent == clean {
+			return append(ancestors, parent)
+		}
+		ancestors = append(ancestors, parent)
+		clean = parent
+	}
+}
+
+func openTrustedDedicatedDir(abs, leafLabel, parentLabel string, mode os.FileMode) (*os.Root, string, error) {
+	resolved, info, err := resolveTrustedExistingPath(abs, leafLabel, parentLabel)
+	if err != nil {
+		return nil, "", err
+	}
+	if !info.IsDir() {
+		return nil, "", fmt.Errorf("%s %q is not a directory", leafLabel, abs)
+	}
+	if !pathOwnedAndControlled(resolved, info) {
+		return nil, "", fmt.Errorf("%s %q is not owned and exclusively writable by the current account", leafLabel, abs)
+	}
+	root, err := os.OpenRoot(resolved)
+	if err != nil {
+		return nil, "", fmt.Errorf("open %s %q: %w", leafLabel, abs, err)
+	}
+	if err := verifyRootMatchesTrustedDir(root, resolved, info, leafLabel, parentLabel); err != nil {
+		_ = root.Close()
+		return nil, "", err
+	}
+	if mode != 0 {
+		if err := secureCachePath(resolved, mode, true); err != nil {
+			_ = root.Close()
+			return nil, "", fmt.Errorf("secure %s %q: %w", leafLabel, abs, err)
+		}
+	}
+	return root, resolved, nil
+}
+
+func verifyRootMatchesTrustedDir(root *os.Root, resolved string, expected os.FileInfo, leafLabel, parentLabel string) error {
+	handle, err := root.Open(".")
+	if err != nil {
+		return fmt.Errorf("open %s handle %q: %w", leafLabel, resolved, err)
+	}
+	defer func() { _ = handle.Close() }()
+	info, err := handle.Stat()
+	if err != nil {
+		return fmt.Errorf("inspect %s handle %q: %w", leafLabel, resolved, err)
+	}
+	if !os.SameFile(expected, info) {
+		return fmt.Errorf("%s %q changed while opening", leafLabel, resolved)
+	}
+	if !info.IsDir() || !pathOwnedAndControlledHandle(handle, info) {
+		return fmt.Errorf("%s %q is not owned and exclusively writable by the current account", leafLabel, resolved)
+	}
+	if parentLabel != "" {
+		if err := validateTrustedAncestorDirectories(filepath.Dir(resolved), parentLabel); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func openTrustedChildDir(
+	parent *os.Root,
+	parentResolved, name, leafLabel, parentLabel string,
+	mode os.FileMode,
+	create bool,
+) (*os.Root, string, error) {
+	if name == "" || strings.ContainsAny(name, `/\`) || name == "." || name == ".." {
+		return nil, "", fmt.Errorf("invalid %s name %q", leafLabel, name)
+	}
+	info, err := parent.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) && create {
+		if err := parent.Mkdir(name, mode); err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, "", fmt.Errorf("create %s %q: %w", leafLabel, name, err)
+		}
+		info, err = parent.Lstat(name)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, "", os.ErrNotExist
+	}
+	if err != nil {
+		return nil, "", fmt.Errorf("inspect %s %q: %w", leafLabel, name, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, "", fmt.Errorf("%s %q must not be a symlink", leafLabel, name)
+	}
+	if !info.IsDir() {
+		return nil, "", fmt.Errorf("%s %q is not a directory", leafLabel, name)
+	}
+	childResolved := filepath.Join(parentResolved, name)
+	if !pathOwnedAndControlled(childResolved, info) {
+		return nil, "", fmt.Errorf("%s %q is not owned and exclusively writable by the current account", leafLabel, name)
+	}
+	child, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, "", fmt.Errorf("open %s %q: %w", leafLabel, name, err)
+	}
+	if err := verifyRootMatchesTrustedDir(child, childResolved, info, leafLabel, parentLabel); err != nil {
+		_ = child.Close()
+		return nil, "", err
+	}
+	if mode != 0 {
+		if err := secureCachePath(childResolved, mode, true); err != nil {
+			_ = child.Close()
+			return nil, "", fmt.Errorf("secure %s %q: %w", leafLabel, name, err)
+		}
+	}
+	return child, childResolved, nil
+}
+
+func openTrustedRegularFileInDir(root *os.Root, dirResolved, name, label string) (*os.File, error) {
+	info, err := root.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, os.ErrNotExist
+	}
+	if err != nil {
+		return nil, fmt.Errorf("inspect %s %q: %w", label, name, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%s %q must not be a symlink", label, name)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s %q is not a regular file", label, name)
+	}
+	path := filepath.Join(dirResolved, name)
+	if !pathOwnedAndControlled(path, info) {
+		return nil, fmt.Errorf("%s %q is not owned and exclusively writable by the current account", label, path)
+	}
+	file, err := openRegularNoFollow(root, name)
+	if err != nil {
+		return nil, err
+	}
+	handleInfo, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, fmt.Errorf("inspect %s handle %q: %w", label, path, err)
+	}
+	if !os.SameFile(info, handleInfo) {
+		_ = file.Close()
+		return nil, fmt.Errorf("%s %q changed while opening", label, path)
+	}
+	if !handleInfo.Mode().IsRegular() || !pathOwnedAndControlledHandle(file, handleInfo) {
+		_ = file.Close()
+		return nil, fmt.Errorf("%s %q is not owned and exclusively writable by the current account", label, path)
+	}
+	return file, nil
+}
+
+func openTrustedSourceFile(path string) (*os.File, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("resolve source file %q: %w", path, err)
+	}
+	info, err := os.Lstat(abs)
+	if err != nil {
+		return nil, fmt.Errorf("inspect source file %q: %w", path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("source file %q must not be a symlink", path)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("source file %q is not a regular file", path)
+	}
+	parentResolved, parentInfo, err := resolveTrustedExistingPath(filepath.Dir(abs), "source directory", "source")
+	if err != nil {
+		return nil, err
+	}
+	if !pathOwnedAndControlled(parentResolved, parentInfo) {
+		return nil, fmt.Errorf("source directory %q is not owned and exclusively writable by the current account", filepath.Dir(abs))
+	}
+	parentRoot, err := os.OpenRoot(parentResolved)
+	if err != nil {
+		return nil, fmt.Errorf("open source directory %q: %w", parentResolved, err)
+	}
+	defer func() { _ = parentRoot.Close() }()
+	if err := verifyRootMatchesTrustedDir(parentRoot, parentResolved, parentInfo, "source directory", "source"); err != nil {
+		return nil, err
+	}
+	file, err := openTrustedRegularFileInDir(parentRoot, parentResolved, filepath.Base(abs), "source file")
+	if err != nil {
+		return nil, err
+	}
+	return file, nil
+}
+
 func (c *Compiler) buildIntoCache(
 	ctx context.Context,
 	spec ToolSpecDTO,
 	cacheKey string,
 	wrappedSource string,
 	sortedDeps []string,
-	keyDir string,
-	finalBinPath string,
 ) error {
-	if err := os.MkdirAll(c.cacheDir, 0o755); err != nil {
-		return fmt.Errorf("create compiler cache dir %q: %w", c.cacheDir, err)
+	root, cacheResolved, err := openTrustedCacheRoot(c.cacheDir, compilerCacheRootMode)
+	if err != nil {
+		return err
 	}
-	stagingDir, err := os.MkdirTemp(c.cacheDir, ".build-"+cacheKey[:12]+"-*")
+	defer func() { _ = root.Close() }()
+
+	stagingName, err := mkdirTempInRoot(root, ".build-"+cacheKey[:12]+"-", compilerCacheRootMode)
 	if err != nil {
 		return fmt.Errorf("create staging dir: %w", err)
 	}
-	defer func() { _ = os.RemoveAll(stagingDir) }()
+	defer func() { _ = root.RemoveAll(stagingName) }()
+	stagingRoot, stagingDir, err := openTrustedChildDir(root, cacheResolved, stagingName, "staging directory", "cache", compilerCacheRootMode, false)
+	if err != nil {
+		return fmt.Errorf("open staging dir: %w", err)
+	}
+	defer func() { _ = stagingRoot.Close() }()
 
 	goMod := fmt.Sprintf("module sofa.inline.tool\n\ngo %s\n", c.goVersion)
-	if err := os.WriteFile(filepath.Join(stagingDir, "go.mod"), []byte(goMod), 0o644); err != nil {
+	if err := writeTrustedFileInDir(stagingRoot, stagingDir, "go.mod", []byte(goMod), 0o600); err != nil {
 		return fmt.Errorf("write go.mod: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(stagingDir, "main.go"), []byte(wrappedSource), 0o644); err != nil {
+	if err := writeTrustedFileInDir(stagingRoot, stagingDir, "main.go", []byte(wrappedSource), 0o600); err != nil {
 		return fmt.Errorf("write main.go: %w", err)
 	}
 
@@ -364,19 +757,112 @@ func (c *Compiler) buildIntoCache(
 		}
 	}
 
-	tmpBinPath := filepath.Join(stagingDir, filepath.Base(finalBinPath))
+	binName := "tool" + executableSuffix(c.targetOS)
+	tmpBinPath := filepath.Join(stagingDir, binName)
 	if err := c.buildFn(ctx, stagingDir, env, "build", "-trimpath", "-o", tmpBinPath, "main.go"); err != nil {
 		return fmt.Errorf("compile go_tool %q: %w", spec.ID, err)
 	}
-	if err := os.Chmod(tmpBinPath, 0o755); err != nil {
-		return fmt.Errorf("chmod compiled binary %q: %w", tmpBinPath, err)
+	srcFile, err := openTrustedRegularFileInDir(stagingRoot, stagingDir, binName, "compiled binary")
+	if err != nil {
+		return fmt.Errorf("validate compiled binary %q: %w", tmpBinPath, err)
+	}
+	defer func() { _ = srcFile.Close() }()
+	info, err := srcFile.Stat()
+	if err != nil {
+		return fmt.Errorf("inspect compiled binary %q: %w", tmpBinPath, err)
+	}
+	if info.Size() == 0 {
+		return fmt.Errorf("compiled binary %q is empty", tmpBinPath)
 	}
 
-	if err := os.MkdirAll(keyDir, 0o755); err != nil {
-		return fmt.Errorf("create cache entry dir %q: %w", keyDir, err)
+	keyRoot, keyResolved, err := openTrustedChildDir(root, cacheResolved, cacheKey, "cache directory", "cache", compilerCacheKeyDirMode, true)
+	if err != nil {
+		return err
 	}
-	if err := atomicInstallFile(tmpBinPath, finalBinPath, 0o755); err != nil {
-		return fmt.Errorf("cache compiled binary %q: %w", finalBinPath, err)
+	defer func() { _ = keyRoot.Close() }()
+	if err := installFileFromHandle(srcFile, keyRoot, keyResolved, binName, 0o755, true); err != nil {
+		return fmt.Errorf("cache compiled binary %q: %w", filepath.Join(keyResolved, binName), err)
+	}
+	return nil
+}
+
+func writeTrustedFileInDir(root *os.Root, dirResolved, name string, data []byte, mode os.FileMode) error {
+	if err := root.WriteFile(name, data, mode); err != nil {
+		return err
+	}
+	path := filepath.Join(dirResolved, name)
+	if err := secureCachePath(path, mode, false); err != nil {
+		return err
+	}
+	file, err := openTrustedRegularFileInDir(root, dirResolved, name, "staging file")
+	if err != nil {
+		return err
+	}
+	return file.Close()
+}
+
+func randomCacheName(prefix string) (string, error) {
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return "", err
+	}
+	return prefix + hex.EncodeToString(suffix[:]), nil
+}
+
+func mkdirTempInRoot(root *os.Root, prefix string, mode os.FileMode) (string, error) {
+	for range 16 {
+		name, err := randomCacheName(prefix)
+		if err != nil {
+			return "", err
+		}
+		if err := root.Mkdir(name, mode); err == nil {
+			return name, nil
+		} else if !errors.Is(err, os.ErrExist) {
+			return "", err
+		}
+	}
+	return "", errors.New("could not allocate unique temporary directory")
+}
+
+func createTempFileInRoot(root *os.Root, prefix string, mode os.FileMode) (string, *os.File, error) {
+	for range 16 {
+		name, err := randomCacheName(prefix)
+		if err != nil {
+			return "", nil, err
+		}
+		file, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+		if err == nil {
+			return name, file, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return "", nil, err
+		}
+	}
+	return "", nil, errors.New("could not allocate unique temporary file")
+}
+
+func installFileFromHandle(src *os.File, dstRoot *os.Root, dstDirResolved, dstName string, mode os.FileMode, secureCacheEntry bool) error {
+	tmpName, tmpFile, err := createTempFileInRoot(dstRoot, ".tmp-", 0o600)
+	if err != nil {
+		return err
+	}
+	tmpPath := filepath.Join(dstDirResolved, tmpName)
+	_, copyErr := io.Copy(tmpFile, src)
+	chmodErr := tmpFile.Chmod(mode) //nolint:gosec // G302: executable tool and cached binaries require execute bits for sandbox users
+	closeErr := tmpFile.Close()
+	if err := errors.Join(copyErr, chmodErr, closeErr); err != nil {
+		_ = dstRoot.Remove(tmpName)
+		return err
+	}
+	if secureCacheEntry {
+		if err := secureCachePath(tmpPath, mode, true); err != nil {
+			_ = dstRoot.Remove(tmpName)
+			return err
+		}
+	}
+	if err := dstRoot.Rename(tmpName, dstName); err != nil {
+		_ = dstRoot.Remove(tmpName)
+		return err
 	}
 	return nil
 }
@@ -402,10 +888,16 @@ func StageToolsDir(ctx context.Context, destToolsDir string, compiled []Compiled
 	if strings.TrimSpace(destToolsDir) == "" {
 		return errors.New("destination tools directory is required")
 	}
-	if err := os.MkdirAll(destToolsDir, 0o755); err != nil {
+	if err := os.MkdirAll(destToolsDir, 0o755); err != nil { //nolint:gosec // G301: staged tools directory is mounted read-only for the non-root container user
 		return fmt.Errorf("create tools staging dir %q: %w", destToolsDir, err)
 	}
 
+	destRoot, err := os.OpenRoot(destToolsDir)
+	if err != nil {
+		return fmt.Errorf("open tools staging dir %q: %w", destToolsDir, err)
+	}
+	defer func() { _ = destRoot.Close() }()
+	var destResolved string
 	for _, ct := range compiled {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -413,14 +905,36 @@ func StageToolsDir(ctx context.Context, destToolsDir string, compiled []Compiled
 		if strings.TrimSpace(ct.ToolID) == "" || strings.ContainsAny(ct.ToolID, `/\`) || ct.ToolID == "." || ct.ToolID == ".." {
 			return fmt.Errorf("invalid compiled tool id %q", ct.ToolID)
 		}
-		dst := filepath.Join(destToolsDir, ct.ToolID+executableSuffix(ct.TargetOS))
-		_ = os.Remove(dst)
-		if err := os.Link(ct.BinaryPath, dst); err == nil {
-			_ = os.Chmod(dst, 0o755)
-			continue
-		}
-		if err := atomicInstallFile(ct.BinaryPath, dst, 0o755); err != nil {
+		src, err := openTrustedSourceFile(ct.BinaryPath)
+		if err != nil {
 			return fmt.Errorf("stage tool %q: %w", ct.ToolID, err)
+		}
+		info, statErr := src.Stat()
+		if statErr != nil {
+			_ = src.Close()
+			return fmt.Errorf("stage tool %q: inspect source: %w", ct.ToolID, statErr)
+		}
+		if info.Size() == 0 {
+			_ = src.Close()
+			return fmt.Errorf("stage tool %q: source binary %q is empty", ct.ToolID, ct.BinaryPath)
+		}
+		if destResolved == "" {
+			destResolved, err = filepath.EvalSymlinks(destToolsDir)
+			if err != nil {
+				_ = src.Close()
+				return fmt.Errorf("resolve tools staging dir %q: %w", destToolsDir, err)
+			}
+		}
+		destName := ct.ToolID + executableSuffix(ct.TargetOS)
+		if err := destRoot.Rename(destName, ".old-"+destName); err == nil {
+			_ = destRoot.Remove(".old-" + destName)
+		}
+		if err := installFileFromHandle(src, destRoot, destResolved, destName, 0o755, false); err != nil {
+			_ = src.Close()
+			return fmt.Errorf("stage tool %q: %w", ct.ToolID, err)
+		}
+		if err := src.Close(); err != nil {
+			return fmt.Errorf("stage tool %q: close source: %w", ct.ToolID, err)
 		}
 	}
 	return nil
@@ -454,16 +968,39 @@ func computeToolCacheKey(wrappedSource string, sortedDeps []string, targetOS, ta
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func isCachedBinaryReady(path string) bool {
-	info, err := os.Lstat(path)
+func cachedBinaryReady(cacheDir, cacheKey, binName string) (bool, error) {
+	root, cacheResolved, err := openTrustedCacheRoot(cacheDir, compilerCacheRootMode)
 	if err != nil {
-		return false
+		return false, fmt.Errorf("inspect cached binary %q: %w", filepath.Join(cacheDir, cacheKey, binName), err)
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() == 0 {
-		return false
+	defer func() { _ = root.Close() }()
+	keyRoot, keyResolved, err := openTrustedChildDir(root, cacheResolved, cacheKey, "cache directory", "cache", 0, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
 	}
-	_ = os.Chmod(path, 0o755)
-	return true
+	if err != nil {
+		return false, fmt.Errorf("inspect cached binary %q: %w", filepath.Join(cacheDir, cacheKey, binName), err)
+	}
+	defer func() { _ = keyRoot.Close() }()
+	file, err := openTrustedRegularFileInDir(keyRoot, keyResolved, binName, "cached binary")
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("inspect cached binary %q: %w", filepath.Join(cacheDir, cacheKey, binName), err)
+	}
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil {
+		return false, fmt.Errorf("inspect cached binary %q: %w", filepath.Join(cacheDir, cacheKey, binName), err)
+	}
+	if info.Size() == 0 {
+		return false, nil
+	}
+	if err := secureCachePath(filepath.Join(keyResolved, binName), 0o755, false); err != nil { //nolint:gosec // G302: cached compiled tool binary must stay executable
+		return false, fmt.Errorf("secure cached binary %q: %w", filepath.Join(cacheDir, cacheKey, binName), err)
+	}
+	return true, nil
 }
 
 func buildGoEnv(targetOS, targetArch string) []string {
@@ -490,35 +1027,4 @@ func buildGoEnv(targetOS, targetArch string) []string {
 		out = append(out, k+"="+v)
 	}
 	return out
-}
-
-func atomicInstallFile(srcPath, dstPath string, mode os.FileMode) error {
-	src, err := os.Open(srcPath)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = src.Close() }()
-
-	dstDir := filepath.Dir(dstPath)
-	tmpFile, err := os.CreateTemp(dstDir, ".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmpFile.Name()
-
-	_, copyErr := io.Copy(tmpFile, src)
-	closeErr := tmpFile.Close()
-	if err := errors.Join(copyErr, closeErr); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Chmod(tmpPath, mode); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, dstPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return nil
 }

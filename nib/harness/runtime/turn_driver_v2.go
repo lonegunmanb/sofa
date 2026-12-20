@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -810,7 +811,7 @@ func toV2ProtoMCPServerConfig(cfg MCPServerConfig) *harnessv2.MCPServerConfig {
 	server := &harnessv2.MCPServerConfig{
 		Name:      cfg.Name,
 		Tools:     append([]string(nil), cfg.Tools...),
-		TimeoutMs: int32(cfg.Timeout / time.Millisecond),
+		TimeoutMs: durationToProtoMillis(cfg.Timeout),
 	}
 	if cfg.HTTP != nil {
 		server.Transport = &harnessv2.MCPServerConfig_Http{
@@ -999,4 +1000,15 @@ func fromV2ProtoErrorCategory(c harnessv2.ErrorCategory) ErrorCategory {
 	default:
 		return ErrorCategoryUnspecified
 	}
+}
+
+func durationToProtoMillis(d time.Duration) int32 {
+	if d <= 0 {
+		return 0
+	}
+	ms := d / time.Millisecond
+	if ms > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(ms)
 }

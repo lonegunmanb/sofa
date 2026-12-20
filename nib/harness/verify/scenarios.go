@@ -37,7 +37,7 @@ const (
 	CodeChaosToolCallIntegrity  = "chaos_tool_call_integrity"
 	CodeChaosFlushBarrier       = "chaos_flush_barrier"
 	CodeChaosModelStep          = "chaos_model_step"
-	CodeChaosGateBypass         = "chaos_gate_bypass"
+	CodeChaosGateBypass         = "chaos_gate_bypass" //nolint:gosec // G101: failure-code identifier, not a credential
 	CodeChaosAbortFailed        = "chaos_abort_failed"
 	CodeChaosOrphanProcess      = "chaos_orphan_process"
 	CodeChaosCapabilityMissing  = "chaos_capability_missing"
@@ -397,7 +397,7 @@ func (e *chaosEnv) sessionConfig(
 		WorkingDirectory:  e.sessionDir,
 		PermissionMode:    permissionMode,
 		HostToolNamespace: verifyHostNamespace,
-		Provider: &nibruntime.ProviderConfig{
+		Provider: &nibruntime.ProviderConfig{ //nolint:gosec // G101: local mock LLM verification key, not a real credential
 			Type:      e.opts.ProviderType,
 			BaseURL:   e.mock.BaseURL(),
 			WireAPI:   e.opts.resolvedWireAPI(),

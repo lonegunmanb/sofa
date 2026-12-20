@@ -29,7 +29,7 @@ func checkRegularSingleLink(info os.FileInfo) error {
 
 // restrictHostIPCRoot limits the host-mode root to the current user.
 func restrictHostIPCRoot(dir string) error {
-	if err := os.Chmod(dir, HostToolIPCRootPerm); err != nil {
+	if err := os.Chmod(dir, HostToolIPCRootPerm); err != nil { //nolint:gosec // G302: private tool IPC directory requires the owner execute bit (0700)
 		return errors.New("secure tool ipc directory failed")
 	}
 	return nil

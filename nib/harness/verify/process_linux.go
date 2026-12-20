@@ -68,7 +68,7 @@ func acquireProcessOwnership() *processOwnership {
 
 func getChildSubreaper() (int, bool) {
 	var value int32
-	if err := unix.Prctl(prGetChildSubreaper, uintptr(unsafe.Pointer(&value)), 0, 0, 0); err != nil {
+	if err := unix.Prctl(prGetChildSubreaper, uintptr(unsafe.Pointer(&value)), 0, 0, 0); err != nil { //nolint:gosec // G103: unix.Prctl requires a pointer to an int32 output argument
 		return 0, false
 	}
 	return int(value), true

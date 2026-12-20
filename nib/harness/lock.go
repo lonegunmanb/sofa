@@ -133,6 +133,38 @@ func NewDefaultReleaseFetcher() ReleaseFetcher {
 // LockPlugins scans <stateDir>/config and <stateDir>/modules/** for harness declarations,
 // verifies remote releases according to their signature policy, and atomically writes plugins.lock.json.
 // ReadLockFile reads and validates <stateDir>/plugins.lock.json.
+
+func readLockFileWithinRoot(stateDir string) ([]byte, error) {
+	root, err := os.OpenRoot(stateDir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	info, err := root.Lstat(LockFileName)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%s must not be a symlink", LockFileName)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s must be a regular file", LockFileName)
+	}
+	file, err := openLockFileNoFollow(root, LockFileName)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = file.Close() }()
+	handleInfo, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !handleInfo.Mode().IsRegular() || !os.SameFile(info, handleInfo) {
+		return nil, fmt.Errorf("%s changed while opening", LockFileName)
+	}
+	return io.ReadAll(file)
+}
+
 func ReadLockFile(stateDir string) (PluginLockFile, error) {
 	return ReadLockFileWithOptions(stateDir, LockOptions{})
 }
@@ -140,7 +172,7 @@ func ReadLockFile(stateDir string) (PluginLockFile, error) {
 // ReadLockFileWithOptions reads and validates <stateDir>/plugins.lock.json using opts prefixes.
 func ReadLockFileWithOptions(stateDir string, opts LockOptions) (PluginLockFile, error) {
 	lockPath := filepath.Join(stateDir, LockFileName)
-	encoded, err := os.ReadFile(lockPath)
+	encoded, err := readLockFileWithinRoot(stateDir)
 	if err != nil {
 		return PluginLockFile{}, fmt.Errorf("read plugin lockfile %q: %w", lockPath, err)
 	}

@@ -65,7 +65,7 @@ func PrepareSidecarTLSBundle(tempRoot string) (*SidecarTLSBundle, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create sidecar TLS bundle root: %w", err)
 	}
-	if err := os.Chmod(outerDir, 0o700); err != nil {
+	if err := os.Chmod(outerDir, 0o700); err != nil { //nolint:gosec // G302: host-private bundle root directory needs the owner execute bit
 		_ = os.RemoveAll(outerDir)
 		return nil, fmt.Errorf("restrict sidecar TLS bundle root %q: %w", outerDir, err)
 	}
@@ -81,12 +81,12 @@ func buildSidecarTLSBundle(outerDir string) (*SidecarTLSBundle, error) {
 	serverDir := filepath.Join(outerDir, sidecarTLSServerDirName)
 	clientDir := filepath.Join(outerDir, sidecarTLSClientDirName)
 	for _, dir := range []string{serverDir, clientDir} {
-		if err := os.Mkdir(dir, 0o711); err != nil {
+		if err := os.Mkdir(dir, 0o711); err != nil { //nolint:gosec // G301: non-root container users need traverse access to the read-only TLS mount
 			return nil, fmt.Errorf("create sidecar TLS directory %q: %w", dir, err)
 		}
 		// Mkdir honours the process umask; the mount points must stay traversable for the
 		// non-root container users while remaining unlistable.
-		if err := os.Chmod(dir, 0o711); err != nil {
+		if err := os.Chmod(dir, 0o711); err != nil { //nolint:gosec // G302: non-root container users need traverse access to the read-only TLS mount
 			return nil, fmt.Errorf("open sidecar TLS directory %q: %w", dir, err)
 		}
 	}

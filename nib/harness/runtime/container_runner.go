@@ -173,7 +173,7 @@ func (r *ContainerRunner) Start(ctx context.Context) error {
 
 	// go-plugin cancels startCtx immediately after Start returns; container shutdown is managed
 	// explicitly by Kill, so bind a background context for noctx and keep process lifetime here.
-	cmd := exec.CommandContext(context.Background(), r.runtimeBin, r.runArgs...)
+	cmd := exec.CommandContext(context.Background(), r.runtimeBin, r.runArgs...) //nolint:gosec // G204: runtimeBin is the operator-configured sandbox runtime CLI
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return fmt.Errorf("attach container stdout pipe: %w", err)
@@ -247,7 +247,7 @@ func (r *ContainerRunner) Kill(ctx context.Context) error {
 	if r.supportsRmTimeout {
 		rmArgs = []string{"rm", "-f", "-t", "2", r.containerName}
 	}
-	out, rmErr := exec.CommandContext(rmCtx, r.runtimeBin, rmArgs...).CombinedOutput()
+	out, rmErr := exec.CommandContext(rmCtx, r.runtimeBin, rmArgs...).CombinedOutput() //nolint:gosec // G204: runtimeBin is the operator-configured sandbox runtime CLI
 	if r.cmd != nil && r.cmd.Process != nil {
 		select {
 		case <-r.waitDone:
@@ -322,7 +322,7 @@ func (r *ContainerRunner) PluginToHost(pluginNet, pluginAddr string) (string, st
 	for attempt := 0; attempt < 10; attempt++ {
 		// .Output() keeps stdout free of the runtime's own stderr: a WSL2 `wsl.exe` proxy warning
 		// mixed into the mapping would become a bogus host port.
-		out, err := exec.CommandContext(context.Background(), r.runtimeBin, "port", r.containerName, portArg).Output()
+		out, err := exec.CommandContext(context.Background(), r.runtimeBin, "port", r.containerName, portArg).Output() //nolint:gosec // G204: runtimeBin is the operator-configured sandbox runtime CLI
 		if err == nil {
 			addr, _, normErr := sandboxruntime.NormalizePublishedLoopbackAddr(string(out))
 			if normErr == nil {
