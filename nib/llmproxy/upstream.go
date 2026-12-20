@@ -84,8 +84,12 @@ func resolveAllowedIP(ctx context.Context, host string, allowPrivate bool) (net.
 }
 
 func buildUpstreamRequest(incoming *http.Request, up normalizedUpstream, secret string) (*http.Request, error) {
-	targetURL := upstreamTargetURL(up.baseURL, incoming)
-	outReq, err := http.NewRequestWithContext(incoming.Context(), incoming.Method, targetURL, incoming.Body)
+	target := upstreamTarget(up.baseURL, incoming)
+	if target.Scheme != up.baseURL.Scheme || target.Host != up.baseURL.Host {
+		return nil, errors.New("upstream target escaped allowlisted base URL")
+	}
+	//nolint:gosec // G704: scheme/host are fixed from the allowlisted base URL; Transport dialer enforces IP policy
+	outReq, err := http.NewRequestWithContext(incoming.Context(), incoming.Method, target.String(), incoming.Body)
 	if err != nil {
 		return nil, fmt.Errorf("build upstream request: %w", err)
 	}
@@ -96,7 +100,7 @@ func buildUpstreamRequest(incoming *http.Request, up normalizedUpstream, secret 
 	return outReq, nil
 }
 
-func upstreamTargetURL(base *url.URL, incoming *http.Request) string {
+func upstreamTarget(base *url.URL, incoming *http.Request) *url.URL {
 	target := *base
 	target.Path = incoming.URL.Path
 	if target.Path == "" {
@@ -106,7 +110,7 @@ func upstreamTargetURL(base *url.URL, incoming *http.Request) string {
 	target.RawQuery = incoming.URL.RawQuery
 	target.ForceQuery = incoming.URL.ForceQuery
 	target.Fragment = ""
-	return target.String()
+	return &target
 }
 
 func copyForwardHeaders(dst, src http.Header) {

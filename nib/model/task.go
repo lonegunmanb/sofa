@@ -21,7 +21,7 @@ import (
 // consume a resolved secret value. redact_only is never exposed as a value.
 const (
 	SecretScopeLLMProxy      = "llm_proxy"
-	SecretScopeGitCredHelper = "git_cred_helper"
+	SecretScopeGitCredHelper = "git_cred_helper" //nolint:gosec // G101: secret scope identifier, not a credential
 	SecretScopeHarnessEnv    = "harness_env"
 	SecretScopeRedactOnly    = "redact_only"
 

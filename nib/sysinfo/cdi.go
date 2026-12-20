@@ -128,6 +128,7 @@ func cdiDirHasNVIDIADevices(dir string) bool {
 }
 
 func cdiSpecFileHasNVIDIADevices(path string, isJSON bool) bool {
+	//nolint:gosec // G304: path is enumerated from the configured CDI search directory; symlinks are intentionally followed
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return false

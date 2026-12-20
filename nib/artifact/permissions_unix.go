@@ -9,5 +9,6 @@ func restrictArtifactFile(path string) error {
 }
 
 func restrictArtifactDir(path string) error {
+	//nolint:gosec // G302: directory requires owner execute bit for traversal
 	return os.Chmod(path, 0o700)
 }

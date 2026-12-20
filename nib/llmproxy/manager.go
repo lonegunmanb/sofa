@@ -258,6 +258,7 @@ func (m *Manager) createListener(ctx context.Context) (string, string, net.Liste
 		_ = os.RemoveAll(dir)
 		return "", "", nil, fmt.Errorf("llmproxy: listen on unix socket: %w", err)
 	}
+	//nolint:gosec // G302: Unix socket needs group access for the container-side proxy bridge
 	if err := os.Chmod(socketPath, 0o660); err != nil {
 		_ = listener.Close()
 		_ = os.RemoveAll(dir)
@@ -271,6 +272,7 @@ func (m *Manager) makeSocketDir(root string) (string, string, error) {
 	if err != nil {
 		return "", "", fmt.Errorf("llmproxy: create socket directory: %w", err)
 	}
+	//nolint:gosec // G302: directory requires owner execute bit for traversal
 	if err := os.Chmod(dir, 0o700); err != nil {
 		_ = os.RemoveAll(dir)
 		return "", "", fmt.Errorf("llmproxy: chmod socket directory: %w", err)

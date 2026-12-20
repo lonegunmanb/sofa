@@ -24,7 +24,7 @@ const (
 	ContainerSocketPath = "/.nib/llm-proxy.sock"
 	// EnvSocket, EnvToken, and EnvUpstream are the only proxy-related container env vars.
 	EnvSocket   = "SOFA_LLM_PROXY_SOCKET"
-	EnvToken    = "SOFA_LLM_PROXY_TOKEN"
+	EnvToken    = "SOFA_LLM_PROXY_TOKEN" //nolint:gosec // G101: environment variable name, not a credential value
 	EnvUpstream = "SOFA_LLM_PROXY_UPSTREAM"
 )
 

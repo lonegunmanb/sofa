@@ -108,6 +108,9 @@ func parseMemoryReserveLiteral(raw string) (uint64, error) {
 		if err != nil {
 			return 0, fmt.Errorf("sysinfo: invalid --memory-reserve %q: %w", raw, err)
 		}
+		if bytes <= 0 {
+			return 0, fmt.Errorf("sysinfo: invalid --memory-reserve %q: must be greater than zero", raw)
+		}
 		return uint64(bytes), nil
 	}
 }

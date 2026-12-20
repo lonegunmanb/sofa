@@ -117,6 +117,7 @@ var (
 // actor specs, so `go build ./contracts/...` is what guarantees the edges still
 // name real methods.
 func ParseComposeFile(path string) (*ComposeUnit, error) {
+	//nolint:gosec // G304: path is the operator-supplied spec/compose input path
 	src, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -298,6 +299,7 @@ func resolveComposeParticipants(unit *ComposeUnit) error {
 
 // participantActor reads the //sofa:actor type= declaration of one participant.
 func participantActor(path string) (string, error) {
+	//nolint:gosec // G304: path is a participant spec resolved from the operator-supplied //sofa:compose file
 	src, err := os.ReadFile(path)
 	if err != nil {
 		return "", fmt.Errorf("participant spec %s: %w", path, err)

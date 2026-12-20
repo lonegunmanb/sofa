@@ -517,16 +517,16 @@ func hasNonNullTeeTarget(args []string) bool {
 func isVersionControlWriteWords(args []shellWord) bool {
 	index := 0
 	for index < len(args) {
-		token := args[index].value
-		if token == "--no-optional-locks" || token == "--no-pager" {
+		word := args[index].value
+		if word == "--no-optional-locks" || word == "--no-pager" {
 			index++
 			continue
 		}
-		if token == "-C" {
+		if word == "-C" {
 			index += 2
 			continue
 		}
-		if strings.HasPrefix(token, "-") {
+		if strings.HasPrefix(word, "-") {
 			return false
 		}
 		break
@@ -764,16 +764,16 @@ func isPureReadGoplsSubcommand(subcommand string) bool {
 func isVersionControlReadWords(args []shellWord) bool {
 	index := 0
 	for index < len(args) {
-		token := args[index].value
-		if token == "--no-optional-locks" || token == "--no-pager" {
+		word := args[index].value
+		if word == "--no-optional-locks" || word == "--no-pager" {
 			index++
 			continue
 		}
-		if token == "-C" {
+		if word == "-C" {
 			index += 2
 			continue
 		}
-		if strings.HasPrefix(token, "-") {
+		if strings.HasPrefix(word, "-") {
 			return false
 		}
 		break

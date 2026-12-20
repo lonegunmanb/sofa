@@ -462,7 +462,12 @@ func writeMemoryFixturePackage(t *testing.T, specBody, harness string) (string, 
 
 func runGeneratedGoTest(t *testing.T, dir string) {
 	t.Helper()
-	cmd := exec.Command("go", "test", "-count=1", "-race", ".")
+	args := []string{"test", "-count=1"}
+	if os.Getenv("CGO_ENABLED") != "0" {
+		args = append(args, "-race")
+	}
+	args = append(args, ".")
+	cmd := exec.Command("go", args...)
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
 	if err != nil {
