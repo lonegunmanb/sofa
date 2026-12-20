@@ -86,6 +86,21 @@ func TestSanitizeHostBaseEnvTable(t *testing.T) {
 	})
 }
 
+func TestNewClientConfigProtocolSelection(t *testing.T) {
+	t.Parallel()
+
+	legacy := runtime.NewClientConfig(runtime.OpenerOptions{})
+	assert.Equal(t, "SOFA_HARNESS_PLUGIN", legacy.MagicCookieKey)
+	assert.Equal(t, "sofa-harness-v1", legacy.MagicCookieValue)
+	assert.Contains(t, legacy.Plugins, "agent_harness")
+
+	v2Only := runtime.NewClientConfig(runtime.OpenerOptions{V2Only: true})
+	assert.Equal(t, "NIB_HARNESS_PLUGIN", v2Only.MagicCookieKey)
+	assert.Equal(t, "nib-harness-v2", v2Only.MagicCookieValue)
+	assert.Equal(t, uint(2), v2Only.ProtocolVersion)
+	assert.Contains(t, v2Only.Plugins, "agent_harness")
+}
+
 func TestNewHostSubprocessOpenerHandshakeAndCapabilities(t *testing.T) {
 	pluginBin := buildLocalLoopbackPlugin(t)
 	workDir := t.TempDir()

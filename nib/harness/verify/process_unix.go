@@ -10,6 +10,8 @@ import (
 	"time"
 )
 
+const processTreeWaitTimeout = 2 * time.Second
+
 func configureProcessGroup(cmd *exec.Cmd) {
 	if cmd == nil {
 		return
@@ -25,27 +27,65 @@ func killProcessTree(cmd *exec.Cmd) error {
 	if pid <= 0 {
 		return nil
 	}
-	killDescendants(pid)
-	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	killProcessTreePID(pid, processMarkerFromEnv(cmd.Env))
 	return fallbackKill(cmd)
 }
 
-func killDescendants(rootPID int) {
-	deadline := time.Now().Add(2 * time.Second)
+func killProcessTreePID(rootPID int, token string) {
+	seen := make(map[int]struct{})
+	deadline := time.Now().Add(processTreeWaitTimeout)
 	for {
-		descendants := descendantPIDs(rootPID)
-		if len(descendants) == 0 {
-			return
+		targets := collectProcessTreeTargets(rootPID, token)
+		for _, target := range targets {
+			seen[target] = struct{}{}
 		}
-		for _, child := range descendants {
-			_ = syscall.Kill(-child, syscall.SIGKILL)
-			_ = syscall.Kill(child, syscall.SIGKILL)
+		if processAlive(rootPID) {
+			_ = syscall.Kill(-rootPID, syscall.SIGKILL)
+			_ = syscall.Kill(rootPID, syscall.SIGKILL)
+		}
+		for _, target := range targets {
+			_ = syscall.Kill(-target, syscall.SIGKILL)
+			_ = syscall.Kill(target, syscall.SIGKILL)
+		}
+		if !processTreePresent(seen) && !processAlive(rootPID) {
+			return
 		}
 		if time.Now().After(deadline) {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+func collectProcessTreeTargets(rootPID int, token string) []int {
+	seen := map[int]struct{}{rootPID: {}}
+	var targets []int
+	appendTarget := func(pid int) {
+		if pid <= 0 {
+			return
+		}
+		if _, exists := seen[pid]; exists {
+			return
+		}
+		seen[pid] = struct{}{}
+		targets = append(targets, pid)
+	}
+	for _, pid := range descendantPIDs(rootPID) {
+		appendTarget(pid)
+	}
+	for _, pid := range markerPIDs(token) {
+		appendTarget(pid)
+	}
+	return targets
+}
+
+func processTreePresent(pids map[int]struct{}) bool {
+	for pid := range pids {
+		if processPresent(pid) {
+			return true
+		}
+	}
+	return false
 }
 
 func fallbackKill(cmd *exec.Cmd) error {

@@ -37,6 +37,10 @@ type OpenerOptions struct {
 	SyncStderr   io.Writer
 	StartTimeout time.Duration
 	RuntimeBin   string
+	// V2Only selects the nib.harness.v2 handshake exclusively instead of the default
+	// v1-first automatic negotiation. Use this when a dual-protocol executable serves both
+	// protocols and the caller requires the v2 harness client.
+	V2Only bool
 }
 
 // defaultOpenSessionRPCTimeout bounds a single OpenSession RPC when the caller supplies no
@@ -260,7 +264,7 @@ func baseClientConfig(opts OpenerOptions) *plugin.ClientConfig {
 			}
 		}
 	}
-	return &plugin.ClientConfig{
+	cfg := &plugin.ClientConfig{
 		HandshakeConfig: harnessplugin.Handshake,
 		Plugins: plugin.PluginSet{
 			harnessplugin.PluginName: &harnessplugin.GRPCPlugin{},
@@ -277,6 +281,10 @@ func baseClientConfig(opts OpenerOptions) *plugin.ClientConfig {
 			grpc.WithChainStreamInterceptor(grpcutf8.StreamClientInterceptor()),
 		},
 	}
+	if opts.V2Only {
+		return v2ClientConfig(cfg)
+	}
+	return cfg
 }
 
 // NewOpenerFromClientConfig starts and connects a plugin.Client using the given configuration.
@@ -285,7 +293,8 @@ func NewOpenerFromClientConfig(cfg *plugin.ClientConfig) (*GRPCClientOpener, err
 }
 
 // NewRunnerOpener starts and connects a plugin using a caller-supplied runner factory while
-// retaining the runtime's owned short socket directory setup and v1-to-v2 negotiation.
+// retaining the runtime's owned short socket directory setup and default v1-to-v2 negotiation.
+// Set OpenerOptions.V2Only to select the v2 handshake exclusively.
 func NewRunnerOpener(
 	runnerFunc func(hclog.Logger, *exec.Cmd, string) (pluginrunner.Runner, error),
 	opts OpenerOptions,

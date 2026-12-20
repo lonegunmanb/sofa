@@ -187,7 +187,7 @@ func launchAuditPlugin(ctx context.Context, opts StaticAuditOptions, exe string)
 	ref := &runnerRef{}
 	opener, err := nibruntime.NewRunnerOpener(
 		newAuditRunnerFunc(ctx, exe, opts.Args, opts.WorkDir, auditBaseEnv(opts.Env), ref),
-		nibruntime.OpenerOptions{StartTimeout: startTimeout},
+		nibruntime.OpenerOptions{StartTimeout: startTimeout, V2Only: true},
 	)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -710,7 +710,7 @@ func newAuditRunnerFunc(
 			pluginEnv = spec.Env
 			cmd.Stdin = spec.Stdin
 		}
-		cmd.Env = mergeEnv(baseEnv, pluginEnv)
+		cmd.Env = withProcessMarkerEnv(mergeEnv(baseEnv, pluginEnv))
 		r, err := newAuditRunner(cmd, exe)
 		if err != nil {
 			return nil, err
@@ -825,16 +825,28 @@ func (r *auditRunner) Wait(_ context.Context) error {
 }
 
 func (r *auditRunner) Kill(_ context.Context) error {
+	return r.terminateProcessTree()
+}
+
+// ForceStop terminates the launched process tree even if the immediate launcher has already
+// exited, ensuring wrapper-spawned plugin workers cannot outlive failed audits.
+func (r *auditRunner) ForceStop(_ context.Context) error {
+	return r.terminateProcessTree()
+}
+
+func (r *auditRunner) terminateProcessTree() error {
 	r.mu.Lock()
-	if r.exited || !r.started || r.cmd.Process == nil {
+	if !r.started || r.cmd == nil || r.cmd.Process == nil {
 		r.mu.Unlock()
 		return nil
 	}
+	cmd := r.cmd
+	wasExited := r.exited
 	r.mu.Unlock()
-	err := killProcessTree(r.cmd)
+	err := killProcessTree(cmd)
 	if err == nil {
 		r.mu.Lock()
-		if !r.exited {
+		if !wasExited && !r.exited {
 			r.forcedKill = true
 		}
 		r.mu.Unlock()

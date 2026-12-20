@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -15,6 +16,8 @@ import (
 
 	sdk "github.com/lonegunmanb/nib/sdk/go"
 	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
+	"github.com/lonegunmanb/sofa/pkg/harnessplugin"
+	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -25,6 +28,10 @@ type auditStubHarness struct {
 	expectedModel string
 }
 
+type auditV1StubHarness struct {
+	harnessv1.UnimplementedAgentHarnessServer
+}
+
 func TestVerifyHelperPlugin(t *testing.T) {
 	mode := os.Getenv("NIB_VERIFY_PLUGIN_MODE")
 	if mode == "" {
@@ -32,6 +39,17 @@ func TestVerifyHelperPlugin(t *testing.T) {
 	}
 	if pidFile := os.Getenv("NIB_VERIFY_PID_FILE"); pidFile != "" {
 		_ = os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0o600)
+	}
+	if mode == "dual_protocol" {
+		if os.Getenv(harnessplugin.Handshake.MagicCookieKey) == harnessplugin.Handshake.MagicCookieValue {
+			harnessplugin.Serve(&auditV1StubHarness{})
+			return
+		}
+		sdk.Serve(&auditStubHarness{
+			mode:          "compliant",
+			expectedModel: os.Getenv("NIB_VERIFY_EXPECTED_MODEL"),
+		})
+		os.Exit(0)
 	}
 	sdk.Serve(&auditStubHarness{mode: mode, expectedModel: os.Getenv("NIB_VERIFY_EXPECTED_MODEL")})
 	os.Exit(0)
@@ -559,19 +577,127 @@ func TestRunStaticAudit_DeepTempDirSocketFallback(t *testing.T) {
 	}
 }
 
+func TestRunStaticAudit_DualProtocolExecutableSelectsV2(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		deep := filepath.Join(t.TempDir(), strings.Repeat("nested-directory-", 10))
+		if err := os.MkdirAll(deep, 0o755); err != nil {
+			t.Fatalf("mkdir deep temp dir: %v", err)
+		}
+		if len(deep) <= 60 {
+			t.Fatalf("deep temp dir %q is not long enough (%d chars)", deep, len(deep))
+		}
+		t.Setenv("TMPDIR", deep)
+	}
+	runCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	report, err := RunStaticAudit(runCtx, testPluginAuditOptions(t, "dual_protocol"))
+	if err != nil {
+		t.Fatalf("RunStaticAudit: %v", err)
+	}
+	if !report.Passed {
+		t.Fatalf("dual-protocol report failed: %s", report.FormatText())
+	}
+}
+
+func runWrapperTimeoutAudit(t *testing.T, wrapper string, startTimeout time.Duration) *Report {
+	t.Helper()
+	runCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	report, err := RunStaticAudit(runCtx, StaticAuditOptions{
+		PluginPath:   wrapper,
+		StartTimeout: startTimeout,
+		RPCTimeout:   2 * time.Second,
+		FlushTimeout: 200 * time.Millisecond,
+		ExitTimeout:  2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("RunStaticAudit: %v", err)
+	}
+	if report.Passed || !report.HasFailureCode(CodeLaunchFailed) {
+		t.Fatalf("wrapper timeout report = %+v, want launch_failed", report)
+	}
+	return report
+}
+
+func readWorkerPID(t *testing.T, pidFile string) int {
+	t.Helper()
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read worker pid file %s: %v", pidFile, err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid worker pid %q: %v", raw, err)
+	}
+	t.Cleanup(func() {
+		if proc, findErr := os.FindProcess(pid); findErr == nil {
+			_ = proc.Kill()
+		}
+	})
+	return pid
+}
+
+func assertWorkerGoneImmediately(t *testing.T, pid int) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		return
+	}
+	if linuxProcessRunning(pid) {
+		t.Fatalf("wrapper-spawned worker %d still running after RunStaticAudit returned", pid)
+	}
+	if _, err := os.Stat(fmt.Sprintf("/proc/%d", pid)); !os.IsNotExist(err) {
+		t.Fatalf("wrapper-spawned worker %d still present in /proc after RunStaticAudit returned: err=%v", pid, err)
+	}
+}
+
 func TestRunStaticAudit_WrapperTimeoutReapsLaunchedChild(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("posix process group wrapper test")
 	}
 	root := t.TempDir()
 	pidFile := filepath.Join(root, "worker.pid")
+	logFile := filepath.Join(root, "worker.log")
 	wrapper := filepath.Join(root, "audit-wrapper")
-	script := fmt.Sprintf("#!/bin/sh\nsleep 30 &\necho $! > '%s'\nwait\n", pidFile)
+	script := fmt.Sprintf("#!/bin/sh\nsleep 30 > '%s' 2>&1 &\necho $! > '%s'\nwait\n", logFile, pidFile)
+	writeExecutableScript(t, wrapper, script)
+	runWrapperTimeoutAudit(t, wrapper, 800*time.Millisecond)
+	pid := readWorkerPID(t, pidFile)
+	assertWorkerGoneImmediately(t, pid)
+}
+
+func TestRunStaticAudit_OrphanedWorkerReapedOnTimeout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("posix process group wrapper test")
+	}
+	root := t.TempDir()
+	pidFile := filepath.Join(root, "worker.pid")
+	wrapper := filepath.Join(root, "audit-wrapper")
+	script := fmt.Sprintf("#!/bin/sh\nsleep 30 &\necho $! > '%s'\nexit 0\n", pidFile)
+	writeExecutableScript(t, wrapper, script)
+	runWrapperTimeoutAudit(t, wrapper, 600*time.Millisecond)
+	pid := readWorkerPID(t, pidFile)
+	assertWorkerGoneImmediately(t, pid)
+}
+
+func TestRunStaticAudit_WrapperRealPluginWorkerReapedOnTimeout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("posix shell wrapper test")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	root := t.TempDir()
+	pidFile := filepath.Join(root, "worker.pid")
+	logFile := filepath.Join(root, "worker.log")
+	wrapper := filepath.Join(root, "audit-wrapper")
+	script := fmt.Sprintf("#!/bin/sh\n%q -test.run='^TestVerifyHelperPlugin$' > %q 2>&1 &\necho $! > %q\nwait\n", exe, logFile, pidFile)
 	writeExecutableScript(t, wrapper, script)
 	runCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	report, err := RunStaticAudit(runCtx, StaticAuditOptions{
 		PluginPath:   wrapper,
+		Env:          append(os.Environ(), "NIB_VERIFY_PLUGIN_MODE=compliant"),
 		StartTimeout: 800 * time.Millisecond,
 		RPCTimeout:   2 * time.Second,
 		FlushTimeout: 200 * time.Millisecond,
@@ -583,35 +709,44 @@ func TestRunStaticAudit_WrapperTimeoutReapsLaunchedChild(t *testing.T) {
 	if report.Passed || !report.HasFailureCode(CodeLaunchFailed) {
 		t.Fatalf("wrapper timeout report = %+v, want launch_failed", report)
 	}
-	var pid int
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		raw, readErr := os.ReadFile(pidFile)
-		if readErr == nil {
-			if parsed, convErr := strconv.Atoi(strings.TrimSpace(string(raw))); convErr == nil && parsed > 0 {
-				pid = parsed
-				break
-			}
-		}
-		time.Sleep(20 * time.Millisecond)
+	pid := readWorkerPID(t, pidFile)
+	assertWorkerGoneImmediately(t, pid)
+}
+
+func TestRunStaticAudit_DetachedOrphanWorkerReapedOnTimeout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("posix detached-session wrapper test")
 	}
-	if pid <= 0 {
-		t.Fatal("worker pid file was not written")
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid is not available")
 	}
-	defer func() {
-		if proc, findErr := os.FindProcess(pid); findErr == nil {
-			_ = proc.Kill()
-		}
-	}()
-	if runtime.GOOS == "linux" {
-		deadline = time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) && linuxProcessRunning(pid) {
-			time.Sleep(20 * time.Millisecond)
-		}
-		if linuxProcessRunning(pid) {
-			t.Fatalf("wrapper-spawned worker %d still running after RunStaticAudit returned", pid)
-		}
+	root := t.TempDir()
+	pidFile := filepath.Join(root, "worker.pid")
+	logFile := filepath.Join(root, "worker.log")
+	wrapper := filepath.Join(root, "audit-wrapper")
+	script := fmt.Sprintf("#!/bin/sh\nsetsid sleep 30 > '%s' 2>&1 &\necho $! > '%s'\nexit 0\n", logFile, pidFile)
+	writeExecutableScript(t, wrapper, script)
+	runWrapperTimeoutAudit(t, wrapper, 500*time.Millisecond)
+	pid := readWorkerPID(t, pidFile)
+	assertWorkerGoneImmediately(t, pid)
+}
+
+func TestRunStaticAudit_DetachedWaitingWrapperTimeoutReapsWorker(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("posix detached-session wrapper test")
 	}
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid is not available")
+	}
+	root := t.TempDir()
+	pidFile := filepath.Join(root, "worker.pid")
+	logFile := filepath.Join(root, "worker.log")
+	wrapper := filepath.Join(root, "audit-wrapper")
+	script := fmt.Sprintf("#!/bin/sh\nsetsid sleep 30 > '%s' 2>&1 &\necho $! > '%s'\nwait\n", logFile, pidFile)
+	writeExecutableScript(t, wrapper, script)
+	runWrapperTimeoutAudit(t, wrapper, 500*time.Millisecond)
+	pid := readWorkerPID(t, pidFile)
+	assertWorkerGoneImmediately(t, pid)
 }
 
 func linuxProcessRunning(pid int) bool {

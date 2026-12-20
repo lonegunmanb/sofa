@@ -20,16 +20,23 @@
   preserved); `Model` defaults to a non-empty audit model and is populated on both `OpenSession`
   probes along with session identity/working directory.
 - Launch routes through the mandated runtime v2 opener: `nib/harness/runtime.NewRunnerOpener`
-  builds the owner config, performs the v1-to-v2 AutoMTLS negotiation, creates the owned short
-  socket directory (runtime `createPluginSocketDirWithBudget`, 60-character budget for the nested
+  with `OpenerOptions{V2Only: true}` explicitly selecting the v2 AutoMTLS handshake (so a
+  dual-protocol executable that serves v1 and v2 based on its handshake cookie is not accepted as
+  v1 and then rejected for lacking a v2 client; default `V2Only: false` keeps existing callers'
+  v1-first-to-v2 negotiation unchanged). It creates the owned short socket directory (runtime
+  `createPluginSocketDirWithBudget`, 60-character budget for the nested
   `plugin-dir`/`plugin` socket path with `/tmp` fallback), and runs the custom go-plugin runner
   that records real child exit status and forced-kill state. Verify consumes
   `opener.RPCClientV2()` for raw v2 RPC probes and `opener.Close()` for shutdown, with no direct
   go-plugin client construction or `UnixSocketConfig` shim in verify. Startup honors caller
   context cancellation. Forced cleanup owns and terminates the launched process tree (Linux
-  `/proc/<pid>/stat` descendant walk killed deepest-first before group/root; other POSIX process
-  group; Windows `taskkill /T /F`) with bounded fallback; Windows `.cmd`/`.bat` launchers use
-  `cmd.exe /d /s /c ""script" "args""` quoting.
+  `/proc/<pid>/stat` descendant walk plus unique per-launch `SOFA_VERIFY_PROCESS_TOKEN` marker
+  located through `/proc/<pid>/environ` for detached/reparented workers, killed deepest-first
+  before group/root; other POSIX process group; Windows `taskkill /T /F`) with bounded fallback
+  and verification that tracked descendants leave `/proc`, including when the immediate launcher
+  has already exited (audit runner exposes `ForceStop` and kills its process group/descendants
+  even after root exit); Windows `.cmd`/`.bat` launchers use `cmd.exe /d /s /c ""script" "args""`
+  quoting.
 - Executable resolution:
   - Reject empty path.
   - Resolve relative paths with `filepath.Abs` so `exec.CommandContext` never performs a PATH
@@ -84,14 +91,17 @@ All existing runtime/SDK contracts remain untouched:
 
 | Existing Surface | Parity Requirement | Verification |
 | --- | --- | --- |
-| `nib/harness/runtime` opener/config/launch behavior | Additive only: exported `NewRunnerOpener` and `GRPCClientOpener.RPCClientV2()` preserve all existing opener/relaunch/container behavior and the Cmd-path 80-character socket limit; runner path uses nested-path-safe 60-character budget with `/tmp` fallback | existing runtime tests + `go test ./nib/harness/runtime/...` + `TestRunStaticAudit_DeepTempDirSocketFallback` |
+| `nib/harness/runtime` opener/config/launch behavior | Additive only: exported `NewRunnerOpener`, `GRPCClientOpener.RPCClientV2()`, and `OpenerOptions.V2Only` preserve all existing opener/relaunch/container behavior and the Cmd-path 80-character socket limit; default (`V2Only: false`) keeps v1-first-to-v2 negotiation, while `V2Only: true` selects the v2 handshake exclusively; runner path uses nested-path-safe 60-character budget with `/tmp` fallback | existing runtime tests + `TestNewClientConfigProtocolSelection` + `go test ./nib/harness/runtime/...` + `TestRunStaticAudit_DeepTempDirSocketFallback` + `TestRunStaticAudit_DualProtocolExecutableSelectsV2` |
 | `nib/sdk/go` Serve/handshake/manifest behavior | No modifications; test stubs use real SDK | existing SDK tests + new static audit tests |
-| `nib/harness/verify` public API | New package; `RunStaticAudit` returns report + failure codes | `static_audit_test.go` |
+| `nib/harness/verify` public API | New package; `RunStaticAudit` returns report + failure codes; timeout/failure cleanup exposes audit runner `ForceStop` and reaps wrapper-spawned, orphaned, and detached/reparented workers via deepest-first `/proc` descendant kill, unique launch env-marker ownership, process-group kill, and bounded `/proc` disappearance verification; `SOFA_VERIFY_PROCESS_TOKEN` is injected into the launched plugin environment | `static_audit_test.go` (`TestRunStaticAudit_WrapperTimeoutReapsLaunchedChild`, `TestRunStaticAudit_OrphanedWorkerReapedOnTimeout`, `TestRunStaticAudit_WrapperRealPluginWorkerReapedOnTimeout`, `TestRunStaticAudit_DetachedOrphanWorkerReapedOnTimeout`, `TestRunStaticAudit_DetachedWaitingWrapperTimeoutReapsWorker`) |
 | Mock LLM wire schema | Standard OpenAI Responses/Chat + Anthropic Messages SSE fields preserved | `mock_llm_server_test.go` |
 
 ## Risks / Edge Cases
 
-- Child process leak on audit timeout: force kill + reap must be guaranteed via `defer` cleanup.
+- Child process leak on audit timeout, including wrapper-spawned workers that detach into a new
+  session or are reparented after the wrapper exits: ownership must come from the unique launch
+  env marker as well as `/proc` PPID links, kill + `/proc` disappearance must be bounded, and
+  graceful clean-exit reporting must remain independent (`forcedKill` only when root was alive).
 - Relative executable path without separator must not resolve via PATH.
 - Default launcher env must retain caller `PATH` for wrapper scripts.
 - Clean exit detection must not confuse crash or forced kill with exit code 0.
