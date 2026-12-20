@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -186,10 +185,10 @@ func launchAuditPlugin(ctx context.Context, opts StaticAuditOptions, exe string)
 		}
 	}
 	ref := &runnerRef{}
-	ownership := acquireProcessOwnership()
+	ownership := acquireHostProcessOwnership()
 	launched := false
 	defer func() {
-		if !launched {
+		if !launched && ownership != nil {
 			ownership.release()
 		}
 	}()
@@ -237,6 +236,7 @@ func (p *auditPlugin) finalize() auditExitState {
 		}
 		_ = r.ForceStop(context.Background())
 		p.exitState = r.state()
+		r.Close()
 	}
 	if p.ownership != nil {
 		p.ownership.release()
@@ -700,11 +700,8 @@ type auditExitState struct {
 }
 
 type auditRunner struct {
-	cmd               *exec.Cmd
 	path              string
-	stdout            io.ReadCloser
-	stderr            io.ReadCloser
-	ownership         *processOwnership
+	proc              auditProcess
 	mu                sync.Mutex
 	started           bool
 	exited            bool
@@ -800,32 +797,27 @@ func mergeEnv(base, overlay []string) []string {
 }
 
 func newAuditRunner(cmd *exec.Cmd, path string, ownership *processOwnership) (*auditRunner, error) {
-	stdout, err := cmd.StdoutPipe()
+	proc, err := newAuditProcess(cmd, ownership)
 	if err != nil {
-		return nil, fmt.Errorf("create plugin stdout pipe: %w", err)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, fmt.Errorf("create plugin stderr pipe: %w", err)
+		return nil, err
 	}
 	return &auditRunner{
-		cmd:       cmd,
-		path:      path,
-		stdout:    stdout,
-		stderr:    stderr,
-		ownership: ownership,
-		waitDone:  make(chan struct{}),
+		path:     path,
+		proc:     proc,
+		waitDone: make(chan struct{}),
 	}, nil
 }
 
 func (r *auditRunner) Start(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := r.cmd.Start(); err != nil {
+	if err := r.proc.Start(ctx); err != nil {
 		return err
 	}
-	r.ownership.attachRoot(r.cmd)
 	r.mu.Lock()
 	r.started = true
 	r.mu.Unlock()
@@ -833,18 +825,22 @@ func (r *auditRunner) Start(ctx context.Context) error {
 }
 
 func (r *auditRunner) Wait(_ context.Context) error {
-	err := r.cmd.Wait()
-	code := -1
-	if r.cmd.ProcessState != nil {
-		code = r.cmd.ProcessState.ExitCode()
-	}
+	result := r.proc.Wait()
 	r.mu.Lock()
-	r.exited = true
-	r.exitCode = code
-	r.waitErr = err
-	close(r.waitDone)
-	r.mu.Unlock()
-	return err
+	defer r.mu.Unlock()
+	if !r.exited {
+		r.exited = true
+		r.exitCode = result.ExitCode
+		r.waitErr = result.WaitErr
+		if result.ForcedKill {
+			r.forcedKill = true
+		}
+		if result.DescendantsKilled {
+			r.descendantsKilled = true
+		}
+		close(r.waitDone)
+	}
+	return result.WaitErr
 }
 
 func (r *auditRunner) Kill(_ context.Context) error {
@@ -859,17 +855,13 @@ func (r *auditRunner) ForceStop(_ context.Context) error {
 
 func (r *auditRunner) terminateProcessTree() error {
 	r.mu.Lock()
-	if !r.started || r.cmd == nil || r.cmd.Process == nil {
+	if !r.started || r.proc == nil {
 		r.mu.Unlock()
 		return nil
 	}
-	cmd := r.cmd
-	ownership := r.ownership
+	proc := r.proc
 	r.mu.Unlock()
-	if ownership == nil {
-		return nil
-	}
-	killedRoot, killedDescendants, err := ownership.terminate(cmd)
+	killedRoot, killedDescendants, err := proc.Terminate()
 	if killedRoot || killedDescendants {
 		r.mu.Lock()
 		if killedRoot {
@@ -884,6 +876,12 @@ func (r *auditRunner) terminateProcessTree() error {
 		return err
 	}
 	return nil
+}
+
+func (r *auditRunner) Close() {
+	if r.proc != nil {
+		r.proc.Close()
+	}
 }
 
 func (r *auditRunner) waitExited(timeout time.Duration) bool {
@@ -916,19 +914,21 @@ func (r *auditRunner) state() auditExitState {
 	}
 }
 
-func (r *auditRunner) Stdout() io.ReadCloser { return r.stdout }
+func (r *auditRunner) Stdout() io.ReadCloser { return r.proc.Stdout() }
 
-func (r *auditRunner) Stderr() io.ReadCloser { return r.stderr }
+func (r *auditRunner) Stderr() io.ReadCloser { return r.proc.Stderr() }
 
 func (r *auditRunner) Name() string { return r.path }
 
 func (r *auditRunner) ID() string {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !r.started || r.cmd.Process == nil {
+	started := r.started
+	proc := r.proc
+	r.mu.Unlock()
+	if !started || proc == nil {
 		return ""
 	}
-	return strconv.Itoa(r.cmd.Process.Pid)
+	return proc.ID()
 }
 
 func (r *auditRunner) Diagnose(_ context.Context) string {

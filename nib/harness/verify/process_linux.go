@@ -37,15 +37,15 @@ type procStat struct {
 	startTime uint64
 }
 
-var processOwnershipMu sync.Mutex
-
+// processOwnership is acquired only by the dedicated per-audit supervisor
+// process. That process has no unrelated caller children, so direct children
+// and subreaper-adopted orphans belong to the launched audit plugin tree.
 type processOwnership struct {
 	mu               sync.Mutex
 	selfPID          int
 	rootPID          int
 	rootStart        uint64
 	token            string
-	baseline         map[pidIdentity]struct{}
 	tracked          map[pidIdentity]struct{}
 	prevSubreaper    int
 	restoreSubreaper bool
@@ -53,16 +53,9 @@ type processOwnership struct {
 }
 
 func acquireProcessOwnership() *processOwnership {
-	processOwnershipMu.Lock()
 	o := &processOwnership{
-		selfPID:  os.Getpid(),
-		baseline: make(map[pidIdentity]struct{}),
-		tracked:  make(map[pidIdentity]struct{}),
-	}
-	for pid, st := range scanProcStats() {
-		if st.ppid == o.selfPID {
-			o.baseline[pidIdentity{pid: pid, startTime: st.startTime}] = struct{}{}
-		}
+		selfPID: os.Getpid(),
+		tracked: make(map[pidIdentity]struct{}),
 	}
 	if prev, ok := getChildSubreaper(); ok {
 		o.prevSubreaper = prev
@@ -242,14 +235,14 @@ func (o *processOwnership) collectTargetsLocked(stats map[int]procStat) map[pidI
 		if !exists || pid == o.selfPID {
 			continue
 		}
-		id := pidIdentity{pid: pid, startTime: st.startTime}
-		staleRoot := pid == o.rootPID && o.rootStart != 0 && st.startTime != o.rootStart
-		if _, base := o.baseline[id]; !base && !staleRoot {
-			if pid != o.rootPID || isLiveProcStat(st) {
-				targets[id] = st
-			}
-			o.tracked[id] = struct{}{}
+		if pid == o.rootPID && o.rootStart != 0 && st.startTime != o.rootStart {
+			continue
 		}
+		id := pidIdentity{pid: pid, startTime: st.startTime}
+		if pid != o.rootPID || isLiveProcStat(st) {
+			targets[id] = st
+		}
+		o.tracked[id] = struct{}{}
 		for _, child := range children[pid] {
 			if _, seen := visited[child]; seen || child == o.selfPID {
 				continue
@@ -270,7 +263,7 @@ func (o *processOwnership) seedPIDsLocked(stats map[int]procStat) map[int]struct
 		if o.rootPID > 0 && st.pgrp == o.rootPID && (o.rootStart == 0 || st.startTime >= o.rootStart) {
 			seeds[pid] = struct{}{}
 		}
-		if st.ppid == o.selfPID && pid != o.selfPID && o.isOwnedOrphanLocked(pidIdentity{pid: pid, startTime: st.startTime}, st) {
+		if st.ppid == o.selfPID && pid != o.selfPID {
 			seeds[pid] = struct{}{}
 		}
 	}
@@ -285,19 +278,9 @@ func (o *processOwnership) seedPIDsLocked(stats map[int]procStat) map[int]struct
 	return seeds
 }
 
-func (o *processOwnership) isOwnedOrphanLocked(id pidIdentity, st procStat) bool {
-	if _, base := o.baseline[id]; base {
-		return false
-	}
-	return o.rootStart == 0 || st.startTime >= o.rootStart
-}
-
 func (o *processOwnership) reapAdoptedLocked(stats map[int]procStat) {
 	for pid, st := range stats {
 		if pid == o.selfPID || pid == o.rootPID || st.ppid != o.selfPID {
-			continue
-		}
-		if !o.isOwnedOrphanLocked(pidIdentity{pid: pid, startTime: st.startTime}, st) {
 			continue
 		}
 		var status unix.WaitStatus
@@ -322,7 +305,6 @@ func (o *processOwnership) release() {
 		_ = setChildSubreaper(o.prevSubreaper)
 	}
 	o.mu.Unlock()
-	processOwnershipMu.Unlock()
 }
 
 func scanProcStats() map[int]procStat {

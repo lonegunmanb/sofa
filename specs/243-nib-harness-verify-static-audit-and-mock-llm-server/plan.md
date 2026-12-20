@@ -29,20 +29,20 @@
   that records real child exit status and forced-kill state. Verify consumes
   `opener.RPCClientV2()` for raw v2 RPC probes and `opener.Close()` for shutdown, with no direct
   go-plugin client construction or `UnixSocketConfig` shim in verify. Startup honors caller
-  context cancellation. Forced cleanup owns and terminates the launched process tree: on Linux,
-  a serialized per-launch owner enables `PR_SET_CHILD_SUBREAPER` (restored on release), snapshots
-  existing direct children, tracks the root start time, and on every cleanup scans `/proc/<pid>/stat`
-  (parent/process-group/session/start-time) to collect root descendants and process-group members
-  even after the launcher has exited, seeds baseline-excluded adopted direct children and tracked
-  identities, supplements with unique `SOFA_VERIFY_PROCESS_TOKEN` matches from
-  `/proc/<pid>/environ`, signals target PIDs and the owned process group, reaps non-root adopted
-  zombies with non-blocking `wait4`, and verifies disappearance in a bounded loop; `wait4` reaping
-  and subreaper adoption are Linux-specific. Other POSIX systems use process-group/root signals
-  (Darwin has no `/proc` descendant scan or subreaper adoption); Windows assigns the root to a
-  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` job object via `AssignProcessToJobObject`, terminates the
-  job on cleanup and falls back to `taskkill /T /F` when job assignment is unavailable. The
-  custom runner exposes `ForceStop` and records both forced root kills and repaired surviving
-  descendants so `clean_exit` fails when ordinary shutdown leaves provider/helper children.
+  context cancellation. On Unix, every launch runs in a dedicated per-audit supervisor subprocess
+  (re-executed from the verify binary via the `SOFA_VERIFY_SUPERVISOR` control/status FD protocol)
+  that has no unrelated caller children, so ownership signaling and reaping are tied strictly to
+  the audit launch and unrelated host children are never killed or reaped. The supervisor owns the
+  plugin launcher in its own process group: on Linux it enables `PR_SET_CHILD_SUBREAPER` (restored
+  on release), tracks root start time and PID identities, scans `/proc/<pid>/stat` for descendants,
+  adopted direct children, and process-group members even after the launcher exits, supplements
+  with unique `SOFA_VERIFY_PROCESS_TOKEN` `/proc/<pid>/environ` matches, reaps non-root adopted
+  zombies with non-blocking `wait4`, and verifies disappearance in a bounded loop. Darwin/other
+  POSIX supervisors combine process-group/root signals with available process enumeration and
+  platform marker lookup (`kern.proc.all`/`kern.procargs2` or `ps`); Windows keeps host Job Objects
+  (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) with `taskkill /T /F` fallback. The custom runner exposes
+  `ForceStop` and records both forced root kills and repaired surviving descendants so `clean_exit`
+  fails when ordinary shutdown leaves provider/helper children.
   Windows `.cmd`/`.bat` launchers use `cmd.exe /d /s /c ""script" "args""` quoting.
 - Executable resolution:
   - Reject empty path.
@@ -100,17 +100,19 @@ All existing runtime/SDK contracts remain untouched:
 | --- | --- | --- |
 | `nib/harness/runtime` opener/config/launch behavior | Additive only: exported `NewRunnerOpener`, `GRPCClientOpener.RPCClientV2()`, and `OpenerOptions.V2Only` preserve all existing opener/relaunch/container behavior and the Cmd-path 80-character socket limit; default (`V2Only: false`) keeps v1-first-to-v2 negotiation, while `V2Only: true` selects the v2 handshake exclusively; runner path uses nested-path-safe 60-character budget with `/tmp` fallback | existing runtime tests + `TestNewClientConfigProtocolSelection` + `go test ./nib/harness/runtime/...` + `TestRunStaticAudit_DeepTempDirSocketFallback` + `TestRunStaticAudit_DualProtocolExecutableSelectsV2` |
 | `nib/sdk/go` Serve/handshake/manifest behavior | No modifications; test stubs use real SDK | existing SDK tests + new static audit tests |
-| `nib/harness/verify` public API | New package; `RunStaticAudit` returns report + failure codes; timeout/failure cleanup exposes audit runner `ForceStop` and reaps wrapper-spawned, allowlisted-environment, orphaned, detached/reparented, and provider workers via Linux `/proc` process-group/descendant scans independent of leader liveness, `PR_SET_CHILD_SUBREAPER` adopted-child ownership with non-blocking `wait4` reap, unique launch env-marker scan, bounded `/proc` disappearance verification, other-POSIX process-group signaling, and Windows Job Objects with `taskkill /T /F` fallback; surviving descendants fail `clean_exit` | `static_audit_test.go` (`TestRunStaticAudit_WrapperTimeoutReapsLaunchedChild`, `TestRunStaticAudit_OrphanedWorkerReapedOnTimeout`, `TestRunStaticAudit_WrapperRealPluginWorkerReapedOnTimeout`, `TestRunStaticAudit_DetachedOrphanWorkerReapedOnTimeout`, `TestRunStaticAudit_DetachedWaitingWrapperTimeoutReapsWorker`, `TestRunStaticAudit_AllowlistedOrphanSameGroupReapedOnTimeout`, `TestRunStaticAudit_AllowlistedOrphanDetachedReapedOnTimeout`, `TestRunStaticAudit_GracefulShutdownLiveProviderFailsAndReaps`) |
+| `nib/harness/verify` public API | New package; `RunStaticAudit` returns report + failure codes; timeout/failure cleanup exposes audit runner `ForceStop`. On Unix each audit launch is isolated in a dedicated supervisor subprocess with no unrelated caller children; Linux combines `/proc` process-group/descendant scans independent of leader lifetime, `PR_SET_CHILD_SUBREAPER` adoption with non-blocking `wait4` reap, unique launch env-marker scan, and bounded disappearance checks, while Darwin/other POSIX use group/root signaling plus available process enumeration/marker lookup and Windows uses Job Objects with `taskkill /T /F` fallback. Wrapper-spawned, allowlisted-environment, orphaned, detached/reparented, and provider workers are reaped; unrelated caller subprocesses started during the audit survive; concurrent audits use independent ownership and honor caller context deadlines; surviving descendants fail `clean_exit` | `static_audit_test.go` (`TestRunStaticAudit_WrapperTimeoutReapsLaunchedChild`, `TestRunStaticAudit_OrphanedWorkerReapedOnTimeout`, `TestRunStaticAudit_WrapperRealPluginWorkerReapedOnTimeout`, `TestRunStaticAudit_DetachedOrphanWorkerReapedOnTimeout`, `TestRunStaticAudit_DetachedWaitingWrapperTimeoutReapsWorker`, `TestRunStaticAudit_AllowlistedOrphanSameGroupReapedOnTimeout`, `TestRunStaticAudit_AllowlistedOrphanDetachedReapedOnTimeout`, `TestRunStaticAudit_GracefulShutdownLiveProviderFailsAndReaps`, `TestRunStaticAudit_UnrelatedCallerChildSurvivesDuringAudit`, `TestRunStaticAudit_ConcurrentAuditRespectsContextDeadline`) |
 | Mock LLM wire schema | Standard OpenAI Responses/Chat + Anthropic Messages SSE fields preserved | `mock_llm_server_test.go` |
 
 ## Risks / Edge Cases
 
 - Child process leak on audit timeout or graceful shutdown, including wrapper-spawned workers
   with allowlisted environments, workers in the owned process group after the leader is reaped,
-  detached/reparented workers, and provider children left after normal root exit: Linux ownership
-  combines independent process-group tracking, `/proc` PPID/identity scans, subreaper adoption,
-  environment-marker scanning, and non-root `wait4` reaping; cleanup is bounded and surviving
-  descendants force `clean_exit` failure even when the root exited with code 0.
+  detached/reparented workers, and provider children left after normal root exit: Unix launches
+  are isolated in a dedicated per-audit supervisor subprocess so ownership is never inferred from
+  unrelated host children. Linux combines independent process-group tracking, `/proc` PPID/identity
+  scans, subreaper adoption, environment-marker scanning, and non-root `wait4` reaping; Darwin/other
+  POSIX combine group/root signals with process enumeration and marker lookup; cleanup is bounded
+  and surviving descendants force `clean_exit` failure even when the root exited with code 0.
 - Relative executable path without separator must not resolve via PATH.
 - Default launcher env must retain caller `PATH` for wrapper scripts.
 - Clean exit detection must not confuse crash or forced kill with exit code 0.

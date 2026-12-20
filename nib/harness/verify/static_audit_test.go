@@ -89,7 +89,23 @@ func startHelperProvider(detached bool) error {
 	return nil
 }
 
-func (s *auditStubHarness) GetCapabilities(_ context.Context, _ *harnessv2.GetCapabilitiesRequest) (*harnessv2.GetCapabilitiesResponse, error) {
+func (s *auditStubHarness) GetCapabilities(ctx context.Context, _ *harnessv2.GetCapabilitiesRequest) (*harnessv2.GetCapabilitiesResponse, error) {
+	if started := os.Getenv("NIB_VERIFY_GATE_STARTED"); started != "" {
+		if err := os.WriteFile(started, []byte("ready"), 0o600); err != nil {
+			return nil, err
+		}
+		release := os.Getenv("NIB_VERIFY_GATE_RELEASE")
+		for {
+			if _, err := os.Stat(release); err == nil {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	}
 	resp := &harnessv2.GetCapabilitiesResponse{
 		HarnessName:         "verify-audit-stub",
 		HarnessVersion:      "0.0.1",
@@ -855,6 +871,156 @@ func TestRunStaticAudit_GracefulShutdownLiveProviderFailsAndReaps(t *testing.T) 
 			}
 			assertWorkerGoneImmediately(t, readWorkerPID(t, pidFile))
 		})
+	}
+}
+
+func TestRunStaticAudit_UnrelatedCallerChildSurvivesDuringAudit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("posix unrelated-child regression")
+	}
+	sleepPath, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("sleep is not available")
+	}
+	root := t.TempDir()
+	startedFile := filepath.Join(root, "getcapabilities.started")
+	releaseFile := filepath.Join(root, "getcapabilities.release")
+	opts := testPluginAuditOptions(t, "compliant",
+		"NIB_VERIFY_GATE_STARTED="+startedFile,
+		"NIB_VERIFY_GATE_RELEASE="+releaseFile,
+	)
+	runCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	type auditResult struct {
+		report *Report
+		err    error
+	}
+	done := make(chan auditResult, 1)
+	go func() {
+		report, auditErr := RunStaticAudit(runCtx, opts)
+		done <- auditResult{report: report, err: auditErr}
+	}()
+	waitForTestFile(t, startedFile)
+	helper := exec.Command(sleepPath, "30")
+	if err := helper.Start(); err != nil {
+		t.Fatalf("start unrelated caller child: %v", err)
+	}
+	helperWaited := false
+	defer func() {
+		if helperWaited || helper.Process == nil {
+			return
+		}
+		_ = helper.Process.Kill()
+		_, _ = helper.Process.Wait()
+	}()
+	if err := os.WriteFile(releaseFile, []byte("go"), 0o600); err != nil {
+		t.Fatalf("release GetCapabilities gate: %v", err)
+	}
+	result := <-done
+	if result.err != nil {
+		t.Fatalf("RunStaticAudit: %v", result.err)
+	}
+	if !result.report.Passed {
+		t.Fatalf("audit failed with unrelated caller child present: %s", result.report.FormatText())
+	}
+	if !linuxProcessRunning(helper.Process.Pid) {
+		t.Fatalf("unrelated caller child %d was killed during audit", helper.Process.Pid)
+	}
+	if err := helper.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		t.Fatalf("kill unrelated caller child: %v", err)
+	}
+	waitErr := helper.Wait()
+	helperWaited = true
+	if waitErr == nil {
+		t.Fatalf("unrelated caller child exited without expected signal")
+	}
+	if strings.Contains(waitErr.Error(), "no child processes") {
+		t.Fatalf("caller Wait lost the unrelated child: %v", waitErr)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(waitErr, &exitErr) {
+		t.Fatalf("caller Wait error = %T %v, want *exec.ExitError", waitErr, waitErr)
+	}
+}
+
+func TestRunStaticAudit_ConcurrentAuditRespectsContextDeadline(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("posix supervisor concurrency regression")
+	}
+	root := t.TempDir()
+	startedFile := filepath.Join(root, "first.started")
+	releaseFile := filepath.Join(root, "first.release")
+	firstCtx, cancelFirst := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelFirst()
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		_, _ = RunStaticAudit(firstCtx, testPluginAuditOptions(t, "compliant",
+			"NIB_VERIFY_GATE_STARTED="+startedFile,
+			"NIB_VERIFY_GATE_RELEASE="+releaseFile,
+		))
+	}()
+	released := false
+	defer func() {
+		if !released {
+			_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+		}
+		cancelFirst()
+		select {
+		case <-firstDone:
+		case <-time.After(10 * time.Second):
+			t.Errorf("first audit did not finish after release")
+		}
+	}()
+	waitForTestFile(t, startedFile)
+	secondCtx, cancelSecond := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancelSecond()
+	secondStart := time.Now()
+	secondOpts := testPluginAuditOptions(t, "compliant",
+		"NIB_VERIFY_GATE_STARTED="+filepath.Join(root, "second.started"),
+		"NIB_VERIFY_GATE_RELEASE="+filepath.Join(root, "second.release"),
+	)
+	secondErr := make(chan error, 1)
+	go func() {
+		_, err := RunStaticAudit(secondCtx, secondOpts)
+		secondErr <- err
+	}()
+	select {
+	case err := <-secondErr:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("second audit error = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed := time.Since(secondStart); elapsed > 4*time.Second {
+			t.Fatalf("second audit returned after %s, expected prompt deadline handling", elapsed)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("second audit blocked behind active audit instead of honoring context deadline")
+	}
+	select {
+	case <-firstDone:
+		t.Fatal("first audit finished before its GetCapabilities gate was released")
+	default:
+	}
+	released = true
+	if err := os.WriteFile(releaseFile, []byte("go"), 0o600); err != nil {
+		t.Fatalf("release first GetCapabilities gate: %v", err)
+	}
+	<-firstDone
+}
+
+func waitForTestFile(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", path)
+		}
+		<-ticker.C
 	}
 }
 

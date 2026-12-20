@@ -16,8 +16,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-var processOwnershipMu sync.Mutex
-
 type windowsJobAccounting struct {
 	TotalUserTime             int64
 	TotalKernelTime           int64
@@ -37,7 +35,6 @@ type processOwnership struct {
 }
 
 func acquireProcessOwnership() *processOwnership {
-	processOwnershipMu.Lock()
 	return &processOwnership{}
 }
 
@@ -173,7 +170,6 @@ func (o *processOwnership) release() {
 	if job != 0 {
 		_ = windows.CloseHandle(job)
 	}
-	processOwnershipMu.Unlock()
 }
 
 func configureProcessGroup(cmd *exec.Cmd) {
