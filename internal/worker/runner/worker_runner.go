@@ -362,6 +362,9 @@ func runQCNegotiationLoop(ctx context.Context, cfg qcNegotiationLoopConfig) (boo
 		if persistErr := cfg.Persist(ctx); persistErr != nil {
 			return false, "", persistErr
 		}
+		if workResult.Outcome.Status == session.OutcomeWaitingHuman {
+			return false, "", nil
+		}
 		for _, id := range workResult.AcceptedIDs {
 			acceptedIDs[id] = true
 		}
@@ -813,7 +816,7 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 	if p.OnSessionConfig != nil {
 		p.OnSessionConfig(qcBaseSession)
 	}
-	qcPrompt := buildQCPrompt(req.QCPrompt, p.Round, p.Criteria, p.Ledger)
+	qcPrompt := buildQCPrompt(SecretRedactorFromContext(ctx), req.QCPrompt, p.Round, p.Criteria, p.Ledger)
 	if strings.TrimSpace(p.PromptOverride) != "" {
 		qcPrompt = p.PromptOverride
 	}
@@ -1495,6 +1498,7 @@ func formatQCRevisePrompt(verdict session.QCVerdict, openIssues []session.QCIssu
 		}
 		b.WriteByte('\n')
 	}
+	fmt.Fprintf(&b, "\nScope-boundary deadlock fast path: if QC raised a scope-boundary blocker alongside a functional blocker, immediately call `%s` to request operator scope approval instead of burning extra QC rounds debating scope with QC.", session.ToolSofaRequestDecision)
 	fmt.Fprintf(&b, "\nIf context compaction or session resume has dropped this list, call `%s` to re-fetch the current QC ledger instead of re-reading files.", toolSofaQCListIssues)
 	return strings.TrimSpace(b.String())
 }
@@ -1527,7 +1531,7 @@ func formatRecoveredQCPrompt(ledger *session.QCLedger, stripRepairHints bool) st
 	return appendPromptSection(base, formatQCLedgerHistoryForPrompt(ledger, stripRepairHints))
 }
 
-func buildQCPrompt(explicit string, round int, criteria map[string]string, ledger *session.QCLedger) string {
+func buildQCPrompt(redactor *redact.Redactor, explicit string, round int, criteria map[string]string, ledger *session.QCLedger) string {
 	var b strings.Builder
 	if strings.TrimSpace(explicit) != "" {
 		b.WriteString(strings.TrimSpace(explicit))
@@ -1563,6 +1567,11 @@ func buildQCPrompt(explicit string, round int, criteria map[string]string, ledge
 			for _, iss := range informational {
 				fmt.Fprintf(&b, "- %s [%s] [%s/%s]: %s\n", iss.ID, normalizeQCIssueSeverity(iss.Severity), iss.Criterion, iss.Code, iss.Message)
 			}
+		}
+		if notice := formatTriageAntiResurrectionNotice(triageDowngradedIssuesFromLedger(ledger, round, redactor)); notice != "" {
+			b.WriteString("\n")
+			b.WriteString(notice)
+			b.WriteString("\n")
 		}
 	}
 	fmt.Fprintf(&b, "\nInspect frozen /workspace and /.sofa/artifacts, use %s to inspect the ledger, %s / %s as needed, and finish with %s.",

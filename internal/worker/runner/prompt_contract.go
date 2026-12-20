@@ -295,11 +295,12 @@ func buildWorkNegotiationSystemPrompt(base string, ledger *session.QCLedger) str
 	var b strings.Builder
 	b.WriteString("## QC Negotiation Phase\n\n")
 	b.WriteString("Workspace, shell, MCP, edit, create, and all ordinary host tools are physically locked. ")
-	b.WriteString("The only available host tool is `sofa_qc_respond_review`.\n\n")
+	b.WriteString("The only available host tools are `sofa_qc_respond_review` and `sofa_request_decision`.\n\n")
 	b.WriteString("- Do not blindly comply with QC. Re-check every open blocker against the original blueprint, frozen contracts, source evidence, and the complete review ledger.\n")
 	b.WriteString("- You must cross-check historical review records for duplicate findings and self-contradictory QC requirements across rounds.\n")
 	b.WriteString("- If a finding is factually wrong, contradicts an earlier QC requirement, duplicates an already settled point, or is only a non-blocking documentation/style detail, mark it `dispute` and cite concrete evidence.\n")
 	b.WriteString("- Mark `accept` only when the finding is a genuine engineering defect that requires a code or test change.\n")
+	b.WriteString("- If a finding cannot be soundly repaired inside the frozen scope, or QC flags a scope-boundary blocker alongside a functional blocker, call `" + session.ToolSofaRequestDecision + "` immediately to request operator scope approval instead of accepting, disputing, or attempting edits. The negotiation edit lock stays active and the run pauses for the human decision.\n")
 	if ledger != nil {
 		b.WriteString("\n")
 		b.WriteString(ledger.FormatHistoryForPrompt())
@@ -324,6 +325,7 @@ func buildWorkNegotiationPrompt(pending []session.QCIssue, ledger *session.QCLed
 		b.WriteByte('\n')
 	}
 	b.WriteString("\nDispute with concrete historical or source evidence when the finding is not a real blocker. Accept only genuine defects.")
+	b.WriteString("\n\nIf a blocker cannot be soundly repaired inside the frozen scope, or QC flags a scope-boundary blocker, call `" + session.ToolSofaRequestDecision + "` now to request operator scope approval instead of accepting or disputing; workspace and edit tools remain locked during negotiation.")
 	if board := formatBoardDecisionContext(conversation); board != "" {
 		b.WriteString("\n\n")
 		b.WriteString(board)
@@ -393,6 +395,7 @@ func criticalQCReworkContract(ledger *session.QCLedger, stripRepairHints bool) s
 - Do not blindly comply with QC. Before editing, verify each blocker against the original blueprint, frozen contracts, source, and the complete historical review ledger.
 - Cross-check duplicate findings and self-contradictory QC requirements across rounds. Do not implement mutually inconsistent requests.
 - Repair genuine engineering defects. If a requirement is contradictory or evidence disproves a finding, escalate the conflict through the available Work protocol instead of silently degrading the design.
+- If QC raises a scope-boundary blocker alongside a functional blocker, do not burn extra QC rounds debating scope with QC: immediately call ` + "`" + session.ToolSofaRequestDecision + "`" + ` to request operator scope approval.
 - If context compaction drops the rework list, call ` + "`" + toolSofaQCListIssues + "`" + ` to re-fetch the current QC ledger instead of re-reading files.`)
 	history := formatQCLedgerHistoryForPrompt(ledger, stripRepairHints)
 	if history == "" {

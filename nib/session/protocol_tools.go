@@ -323,18 +323,32 @@ func WorkNegotiationProtocolTools(
 	round int,
 ) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler, *NegotiationTurnState) {
 	state := &NegotiationTurnState{}
-	specs := []runtime.HostToolSpec{{
-		Name:                 ToolSofaQCRespondReview,
-		Description:          "Respond to every pending open QC blocker with accept or dispute and a concrete rationale. Workspace and shell tools are locked during this negotiation turn.",
-		ParametersJSONSchema: qcRespondReviewSchemaJSON(),
-		RequiresNonHostDrain: true,
-	}}
+	specs := []runtime.HostToolSpec{
+		{
+			Name:                 ToolSofaQCRespondReview,
+			Description:          "Respond to every pending open QC blocker with accept or dispute and a concrete rationale. Workspace and shell tools are locked during this negotiation turn.",
+			ParametersJSONSchema: qcRespondReviewSchemaJSON(),
+			RequiresNonHostDrain: true,
+		},
+		{
+			Name:                 ToolSofaRequestDecision,
+			Description:          "Pause execution to ask the human operator a structured decision question, for example scope approval when a QC blocker cannot be soundly repaired inside the frozen scope.",
+			ParametersJSONSchema: requestDecisionSchemaJSON(),
+			RequiresNonHostDrain: true,
+		},
+	}
 	handlers := map[string]runtime.ToolHandler{
 		ToolSofaQCRespondReview: gates.WrapHostTool(
 			ToolSofaQCRespondReview,
 			HostToolNegotiation,
 			"",
 			qcRespondReviewHandler(gates, ledger, pendingIDs, round, state),
+		),
+		ToolSofaRequestDecision: gates.WrapHostTool(
+			ToolSofaRequestDecision,
+			HostToolHandoff,
+			"",
+			requestDecisionHandler(gates),
 		),
 	}
 	if gates != nil {

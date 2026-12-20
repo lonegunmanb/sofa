@@ -33,7 +33,7 @@ func TestNegotiationOnlyGateLocksWorkspaceShellAndNonNegotiationHostTools(t *tes
 	}{
 		{name: session.ToolSofaCheckpoint, kind: session.HostToolCheckpoint},
 		{name: session.ToolSofaCompleteWork, kind: session.HostToolCompleteWork},
-		{name: session.ToolSofaRequestDecision, kind: session.HostToolHandoff},
+		{name: session.ToolSofaPauseForHuman, kind: session.HostToolHandoff},
 		{name: "custom_tool", kind: session.HostToolBusiness},
 	}
 	for _, tc := range hostCases {
@@ -57,6 +57,17 @@ func TestNegotiationOnlyGateLocksWorkspaceShellAndNonNegotiationHostTools(t *tes
 	assert.Equal(t, runtime.HostToolResultSuccess, out.ResultType)
 	assert.Equal(t, "allowed", out.TextResultForLLM)
 
+	decision := gates.WrapHostTool(session.ToolSofaRequestDecision, session.HostToolHandoff, "", func(context.Context, runtime.ToolInvocation) (runtime.ToolOutput, error) {
+		return runtime.ToolOutput{ResultType: runtime.HostToolResultSuccess, TextResultForLLM: "scope-request"}, nil
+	})
+	decisionOut, err := decision(ctx, runtime.ToolInvocation{
+		ToolCallID: "decision",
+		ToolName:   session.ToolSofaRequestDecision,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, runtime.HostToolResultSuccess, decisionOut.ResultType)
+	assert.Equal(t, "scope-request", decisionOut.TextResultForLLM)
+
 	gates.SetNegotiationOnly(false)
 	preOut, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
 		HookCallID: "hook-bash-after",
@@ -78,10 +89,12 @@ func TestWorkNegotiationProtocolRequiresExactPendingBlockerSetAndCompletes(t *te
 		1,
 	)
 
-	require.Len(t, specs, 1)
+	require.Len(t, specs, 2)
 	assert.Equal(t, session.ToolSofaQCRespondReview, specs[0].Name)
-	assert.Equal(t, []string{session.ToolSofaQCRespondReview}, mapKeys(handlers))
+	assert.Equal(t, session.ToolSofaRequestDecision, specs[1].Name)
+	assert.Equal(t, []string{session.ToolSofaQCRespondReview, session.ToolSofaRequestDecision}, mapKeys(handlers))
 	assertJSONSchemaHasStrictDecisions(t, specs[0].ParametersJSONSchema)
+	require.NotNil(t, handlers[session.ToolSofaRequestDecision])
 
 	handler := handlers[session.ToolSofaQCRespondReview]
 	require.NotNil(t, handler)

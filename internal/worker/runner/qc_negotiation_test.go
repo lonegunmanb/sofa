@@ -63,8 +63,64 @@ func TestQCNegotiationAllAcceptedThenReworkPasses(t *testing.T) {
 	assert.Contains(t, negotiationCfg.SystemPrompt, "cross-check")
 	assert.Contains(t, negotiationCfg.SystemPrompt, "sofa_qc_respond_review")
 	assert.NotNil(t, negotiationCfg.ToolHandlers[session.ToolSofaQCRespondReview])
-	assert.Len(t, negotiationCfg.ToolHandlers, 1)
+	assert.NotNil(t, negotiationCfg.ToolHandlers[session.ToolSofaRequestDecision])
+	assert.Len(t, negotiationCfg.ToolHandlers, 2)
 	assert.Equal(t, "work-sess-1", negotiationCfg.ResumeSessionID)
+}
+
+func TestQCNegotiationScopeDeadlockRequestsDecisionImmediately(t *testing.T) {
+	var negotiationCfg harnessruntime.SessionConfig
+	var negotiationPrompt string
+	workNegotiation := func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
+		return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
+			negotiationCfg = cfg
+			return &scriptedSession{
+				id:  "work-sess-1",
+				cfg: cfg,
+				onTurn: func(prompt string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+					negotiationPrompt = prompt
+					invokeToolMustOK(t, cfg, session.ToolSofaRequestDecision, map[string]any{
+						"question": "May the repair change the shared adapter outside the frozen scope?",
+						"context":  "QC flagged a functional blocker whose only sound repair crosses the frozen scope boundary.",
+						"options":  []string{"Approve scope expansion", "Keep scope frozen"},
+					})
+					return harnessruntime.TurnSummary{FinalContent: "requested scope decision"}, nil
+				},
+			}, nil
+		}}
+	}
+
+	cp, launcher, outcome := runQCNegotiationScenario(t, "run-negotiation-scope-approval", 3, []func(string, runner.SessionLaunchRequest) harnessruntime.Opener{
+		workCompleteOpener(t, "work-sess-1"),
+		qcOpenReviseOpener(t, "qc-sess-1", []session.QCIssueInput{
+			{Code: "functional", Message: "real functional defect in the allowed caller"},
+			{Code: "scope", Message: "only sound repair crosses the frozen scope boundary"},
+		}),
+		workNegotiation,
+	})
+
+	require.NoError(t, outcome.err)
+	require.Equal(t, runner.StatusWaitingHuman, outcome.value.Status)
+	require.NotNil(t, outcome.value.DecisionRequest)
+	assert.Contains(t, outcome.value.DecisionRequest.Question, "outside the frozen scope")
+	assert.Equal(t, []string{"work", "qc", "work-negotiation"}, launchPhases(launcher))
+	assert.Contains(t, negotiationPrompt, session.ToolSofaQCRespondReview)
+	assert.Contains(t, negotiationPrompt, session.ToolSofaRequestDecision)
+	assert.Contains(t, negotiationCfg.SystemPrompt, session.ToolSofaQCRespondReview)
+	assert.Contains(t, negotiationCfg.SystemPrompt, session.ToolSofaRequestDecision)
+	assert.NotNil(t, negotiationCfg.ToolHandlers[session.ToolSofaQCRespondReview])
+	assert.NotNil(t, negotiationCfg.ToolHandlers[session.ToolSofaRequestDecision])
+	assert.Len(t, negotiationCfg.ToolHandlers, 2)
+	assert.Equal(t, "work-sess-1", negotiationCfg.ResumeSessionID)
+
+	snapshot, err := cp.LoadQCLedgerSnapshot(context.Background())
+	require.NoError(t, err)
+	var restored session.QCLedger
+	require.NoError(t, restored.Restore(snapshot))
+	assert.Len(t, restored.OpenBlockerIssuesSnapshot(), 2)
+	for _, issue := range restored.AllIssues() {
+		assert.Empty(t, negotiationActions(issue))
+	}
 }
 
 func TestQCNegotiationAllDisputedWithdrawDowngradePassesWithoutRework(t *testing.T) {

@@ -105,21 +105,25 @@ func writeWorkerObjectMember(sb *strings.Builder, indent, blockType string, val 
 	if !unmarked.IsKnown() {
 		return fail("%s must be fully known when the workers list is known at plan time", blockType)
 	}
+	// Only the top-level mark is stripped; nested sensitivity marks must survive so the
+	// synthesized worker block reproduces them when the real decoder evaluates it.
+	shallow, _ := val.Unmark()
 	switch blockType {
 	case "artifact", "import_artifact":
-		return writeNamedObjectBlocks(sb, indent, blockType, unmarked, binder)
+		return writeNamedObjectBlocks(sb, indent, blockType, shallow, binder)
 	case "fallback", "tool_use":
-		return writeObjectListBlocks(sb, indent, blockType, unmarked, binder)
+		return writeObjectListBlocks(sb, indent, blockType, shallow, binder)
 	case "qc":
-		return writeQCBlock(sb, indent, unmarked, binder)
+		return writeQCBlock(sb, indent, shallow, binder)
 	case "retry":
-		return writeAnonymousBlock(sb, indent, blockType, unmarked, binder, nil)
+		return writeAnonymousBlock(sb, indent, blockType, shallow, binder, nil)
 	default:
 		return fail("%s is not supported inside a workers element", blockType)
 	}
 }
 
 func writeNamedObjectBlocks(sb *strings.Builder, indent, blockType string, val cty.Value, binder *workerObjectBinder) error {
+	val, _ = val.Unmark()
 	if !val.Type().IsObjectType() && !val.Type().IsMapType() {
 		return fail("%s must be an object keyed by name", blockType)
 	}
@@ -133,6 +137,7 @@ func writeNamedObjectBlocks(sb *strings.Builder, indent, blockType string, val c
 }
 
 func writeObjectListBlocks(sb *strings.Builder, indent, blockType string, val cty.Value, binder *workerObjectBinder) error {
+	val, _ = val.Unmark()
 	t := val.Type()
 	if !t.IsListType() && !t.IsTupleType() && !t.IsSetType() {
 		return fail("%s must be a list of objects", blockType)
@@ -148,7 +153,8 @@ func writeObjectListBlocks(sb *strings.Builder, indent, blockType string, val ct
 		if err != nil {
 			return err
 		}
-		if err := writeAnonymousBlock(sb, indent, blockType, body, binder, &label); err != nil {
+		shallow, _ := elem.Unmark()
+		if err := writeAnonymousBlock(sb, indent, blockType, shallow, binder, &label); err != nil {
 			return err
 		}
 		idx++
@@ -157,6 +163,7 @@ func writeObjectListBlocks(sb *strings.Builder, indent, blockType string, val ct
 }
 
 func writeQCBlock(sb *strings.Builder, indent string, val cty.Value, binder *workerObjectBinder) error {
+	val, _ = val.Unmark()
 	if !val.Type().IsObjectType() && !val.Type().IsMapType() {
 		return fail("qc must be an object")
 	}
@@ -196,7 +203,8 @@ func writeAnonymousBlock(
 		fmt.Fprintf(sb, "%s%s {\n", indent, blockType)
 	}
 	inner := indent + "  "
-	if err := writeAnonymousBlockAttributes(sb, inner, blockType, unmarked, binder, label); err != nil {
+	shallow, _ := val.Unmark()
+	if err := writeAnonymousBlockAttributes(sb, inner, blockType, shallow, binder, label); err != nil {
 		return err
 	}
 	if err := writeAnonymousNestedBlocks(sb, inner, nested, binder); err != nil {
@@ -219,15 +227,16 @@ func validateAnonymousBlockValue(unmarked cty.Value, blockType string, label *st
 func writeAnonymousBlockAttributes(
 	sb *strings.Builder,
 	inner, blockType string,
-	unmarked cty.Value,
+	val cty.Value,
 	binder *workerObjectBinder,
 	label *string,
 ) error {
-	for _, key := range sortedValueKeys(unmarked.AsValueMap()) {
+	val, _ = val.Unmark()
+	for _, key := range sortedValueKeys(val.AsValueMap()) {
 		if key == "name" && label != nil {
 			continue
 		}
-		attrVal := unmarked.GetAttr(key)
+		attrVal := val.GetAttr(key)
 		if blockType == "fallback" && key == "target" {
 			address, ok := workerObjectReferenceAddress(attrVal)
 			if !ok {

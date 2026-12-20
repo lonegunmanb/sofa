@@ -99,6 +99,7 @@ type ReviseTriageSettings struct {
 	ReasoningEffort     string
 	Timeout             time.Duration
 	MaxOutputTokens     int
+	Guidance            string
 	Configured          bool
 }
 
@@ -135,6 +136,7 @@ func EffectiveReviseTriageSettings(worker Config) (ReviseTriageSettings, error) 
 	if strings.TrimSpace(rt.ReasoningEffort) != "" {
 		settings.ReasoningEffort = strings.TrimSpace(rt.ReasoningEffort)
 	}
+	settings.Guidance = strings.TrimSpace(rt.Guidance)
 	deferredProvider := false
 	if rt.ModelProviderSet {
 		settings.ModelProviderScoped = true

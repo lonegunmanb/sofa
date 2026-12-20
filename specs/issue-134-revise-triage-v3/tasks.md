@@ -1,0 +1,26 @@
+# Tasks — Issue #134 (`revise_triage` v3)
+
+- [x] Add `Round`, `PriorQCRounds`, `OperatorGuidance` fields and 4 KiB caps to `ReviseTriagePromptInput`.
+- [x] Add fenced `<untrusted_prior_qc_rounds>` and `<operator_triage_guidance>` rendering with generalized closing-tag escaping.
+- [x] Add rubric rules for Catch-22 contradictions, `round >= 3` goalpost-moving, generic blast-radius tiering, scope-approval deadlock `request_decision`, and operator guidance.
+- [x] Implement `revise_triage_context.go`: prior-round ledger summary, triage-downgraded record collection, anti-resurrection notice, UTF-8 truncation and compaction helpers.
+- [x] Wire `runReviseTriageGate` / `buildReviseTriageInput` to pass Round, Round >= 2 prior-round context, and redacted/capped `guidance`.
+- [x] Inject anti-resurrection notice in `buildQCPrompt` from accumulated triage downgrades.
+- [x] Add scope-approval deadlock fast-path guidance to `formatQCRevisePrompt` and `criticalQCReworkContract`.
+- [x] Add optional `guidance` to HCL schema/settings (`internal/worker/spec/qc.go`, `session_settings.go`).
+- [x] Round-trip `guidance` through `internal/planner`, `internal/applyeval`, and `internal/diverge` (including `self.qc.revise_triage`).
+- [x] Update `docs/hcl-contract.md` for `guidance` semantics, redaction/4 KiB cap, and legacy compatibility.
+- [x] Add prompt tests for rubric, optional sections, caps, escaping, UTF-8 safety.
+- [x] Add phase tests for Round >= 2 prior-round context, Round 1 omission, redaction/bounds/truncation, and anti-resurrection accumulation across rounds.
+- [x] Add scope-deadlock guidance test.
+- [x] Add HCL schema/plan/applyeval/diverge tests for omitted vs set `guidance` and legacy compatibility.
+- [x] QC-001: Record round-aware `resolved_round` on `QCIssue` in `ResolveIssues`/`SupersedeAllOpenIssues`, reconstruct prior rounds as of each round, support legacy snapshots, and add regression test `TestReviseTriagePhase_PriorRoundsHistoryAsOfRoundAndLegacySnapshot`.
+- [x] QC-002: Scrub original prior-round and blocker fields before normalization/clipping/4 KiB selection and add credential-boundary regression test `TestReviseTriagePhase_PriorRoundsScrubsCredentialSpanningSummaryBoundary`.
+- [x] QC-003: Mount `sofa_request_decision` in negotiation tools, guide scope approval in negotiation prompts, propagate `OutcomeWaitingHuman` through negotiation pause/ledger persistence, and add `TestQCNegotiationScopeDeadlockRequestsDecisionImmediately`.
+- [x] QC-004: Append binding triage rulings to same-epoch fresh arbitration QC prompt while keeping stateless audit and excluding superseded blockers/prior QC arguments; add `TestWorkerRunnerFreshQCCarriesBindingTriageRulings`.
+- [x] QC-005: Emit `guidance` with HCL literal string tokens in diverge export and cover literal template/directive round-trip in `TestDivergeReviseTriageGuidanceLiteralAndSensitiveRoundTrip`.
+- [x] QC-006: Preserve `guidance` sensitivity through spec decode, planner encode/display, applyeval decode, and diverge self/export; add sensitivity tests across spec/planner/applyeval/diverge.
+- [x] QC-007: Preserve nested `guidance` sensitivity marks through `dynamic_worker` / `serialized_worker` object-to-HCL binding (`internal/worker/spec/object_source.go`) and add plan-backed `EvalDynamicWorkerList` + diverge export/reapply regressions `TestEvalDynamicWorkerListPreservesSensitiveReviseTriageGuidance` and `TestDivergeDynamicShardSensitiveGuidancePlanRoundTrip`.
+- [x] QC-008: Correct summary wording so guidance sensitivity is described on `QCReviseTriageSpec.GuidanceSensitive`, not as prompt metadata.
+- [x] Run targeted and `-race` tests for changed packages; pass `golangci-lint` on changed packages.
+- [x] Write Spec-First artifacts and `/.sofa/artifacts/summary.md`.

@@ -260,7 +260,7 @@ func TestReviseTriagePhase_PartialDowngradeKeepsRemainingBlockerIsolated(t *test
 	assert.Equal(t, blockers[1].ID, duoIssues[0].ID, "duo_review must never see downgraded nits")
 	assert.Nil(t, duoReviewBlockingIssues(nil))
 
-	prompt := buildQCPrompt("", 3, criteria, ledger)
+	prompt := buildQCPrompt(nil, "", 3, criteria, ledger)
 	blockerHeader := "Previously opened unresolved issues (verify and close via sofa_qc_resolve_issues if fixed):"
 	infoHeader := "Previously recorded non-blocking nits/suggestions (informational only; do not block pass):"
 	require.Contains(t, prompt, blockerHeader)
@@ -685,7 +685,7 @@ func TestLookupReviseTriageProviderAndBuildPromptPartition(t *testing.T) {
 
 	ledger, criteria := newTriageLedger(t)
 	require.NoError(t, ledger.DowngradeIssueToNit("QC-001", "revise_triage", "style nit"))
-	prompt := buildQCPrompt("", 1, criteria, ledger)
+	prompt := buildQCPrompt(nil, "", 1, criteria, ledger)
 	blockerHeader := "Previously opened unresolved issues (verify and close via sofa_qc_resolve_issues if fixed):"
 	infoHeader := "Previously recorded non-blocking nits/suggestions (informational only; do not block pass):"
 	require.Contains(t, prompt, blockerHeader)
@@ -694,7 +694,7 @@ func TestLookupReviseTriageProviderAndBuildPromptPartition(t *testing.T) {
 
 	// Only non-blocking issues still uses the informational section without the blocker section.
 	nitLedger, nitCriteria := newOnlyNitLedger(t)
-	nitPrompt := buildQCPrompt("", 2, nitCriteria, nitLedger)
+	nitPrompt := buildQCPrompt(nil, "", 2, nitCriteria, nitLedger)
 	assert.NotContains(t, nitPrompt, blockerHeader)
 	assert.Contains(t, nitPrompt, infoHeader)
 }

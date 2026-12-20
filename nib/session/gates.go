@@ -55,7 +55,7 @@ const (
 const unansweredHumanBoardMessageRejection = "unanswered human board message(s) pending: call " +
 	ToolSofaPostMessage + " to reply to the human operator on the node board before completing work"
 
-const NegotiationToolLockDenialReason = "Denied by preToolUse hook: negotiation phase active — all workspace/shell tools are locked; call sofa_qc_respond_review to accept or dispute each open blocker."
+const NegotiationToolLockDenialReason = "Denied by preToolUse hook: negotiation phase active — all workspace/shell tools are locked; call sofa_qc_respond_review to accept or dispute each open blocker, or sofa_request_decision to request operator scope approval."
 
 const (
 	handoffReadOnlyDenyReason        = "HANDOFF_DRAINING: read-only exploration is locked at the 80% context watermark; save pending edits and call sofa_checkpoint now with exact file:line:function coordinates, verified hypotheses, and the next edit."
@@ -1831,16 +1831,22 @@ func (g *GateController) hostRequiresDrain(toolName string, kind HostToolKind) b
 	return isHandoffKind(kind)
 }
 
+func negotiationHostToolAllowed(toolName string, kind HostToolKind) bool {
+	name := strings.TrimSpace(toolName)
+	return (kind == HostToolNegotiation && name == ToolSofaQCRespondReview) ||
+		(kind == HostToolHandoff && name == ToolSofaRequestDecision)
+}
+
 // WrapHostTool wraps any host-managed tool (protocol, typed tool, or MCP resource reader)
 // with active tool accounting and Gates 1-4.
 func (g *GateController) WrapHostTool(toolName string, kind HostToolKind, quotaKey string, handler runtime.ToolHandler) runtime.ToolHandler {
 	return func(ctx context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
-		if g.NegotiationOnly() &&
-			(kind != HostToolNegotiation || strings.TrimSpace(toolName) != ToolSofaQCRespondReview) {
+		if g.NegotiationOnly() && !negotiationHostToolAllowed(toolName, kind) {
 			return gateDenyFailure(fmt.Sprintf(
-				"negotiation phase active: host tool %q is locked; call %s to accept or dispute each open blocker",
+				"negotiation phase active: host tool %q is locked; call %s to accept or dispute each open blocker or %s to request operator scope approval",
 				toolName,
 				ToolSofaQCRespondReview,
+				ToolSofaRequestDecision,
 			)), nil
 		}
 

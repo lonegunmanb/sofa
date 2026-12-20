@@ -40,6 +40,7 @@ type QCIssue struct {
 	Evidence           string               `json:"evidence,omitempty"`
 	RepairHint         string               `json:"repair_hint,omitempty"`
 	Resolved           bool                 `json:"resolved"`
+	ResolvedRound      int                  `json:"resolved_round,omitempty"`
 	ResolutionEvidence string               `json:"resolution_evidence,omitempty"`
 	Severity           string               `json:"severity"`
 	RealisticTrigger   string               `json:"realistic_trigger,omitempty"`
