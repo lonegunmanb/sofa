@@ -62,9 +62,8 @@ func finalizeTerminal(st *State, status model.TaskStatus, digest string, refs []
 	rec.ArtifactPin = tasktypes.ArtifactPin{
 		Holder: holder, TaskID: rec.TaskID, Generation: rec.Generation, Refs: refs, PinnedAt: now.UTC(),
 	}
-	if rec.LeaseID != "" || rec.LeaseKey != "" {
-		release := tasktypes.PendingRelease{LeaseID: rec.LeaseID, LeaseKey: rec.LeaseKey, RequestedAt: now.UTC()}
-		st.PendingReleases = append(st.PendingReleases, release)
+	if rec.LeaseID != "" || rec.LeaseKey != "" || rec.PendingClaimKey != "" {
+		releaseActiveClaim(st, rec, now)
 	}
 	receipt := &tasktypes.TerminalReceipt{
 		TaskID: rec.TaskID, Generation: rec.Generation, Status: status,

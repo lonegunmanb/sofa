@@ -464,6 +464,13 @@ func Claim(st *State, pol Policy, req *regtypes.ClaimSlotReq, now time.Time) (Ve
 	pruneDeadRecords(st, now)
 	prunePendingClaims(st, now, pol.SchedulerAlg)
 	pruneClosedClaims(st, now, pol.ClosedClaimTTL)
+	if supersedePendingClaims(st, pol, req, leaseKey, now) {
+		return ClaimRejected, &regtypes.ClaimSlotResp{
+			Granted:  false,
+			LeaseKey: leaseKey,
+			Reason:   "stale claim superseded by a newer claim for the same run/node",
+		}, nil
+	}
 
 	milliCPU, memoryBytes := resolveDemand(req.MilliCPU, req.MemoryBytes)
 	outcome := rankCandidates(st, pol.SchedulerAlg, req, milliCPU, memoryBytes, requiredArch)
@@ -770,7 +777,16 @@ func domainNoQueueResponse(req *regtypes.ClaimSlotReq, leaseKey string, milliCPU
 
 func queueDomainClaim(st *State, pol Policy, req *regtypes.ClaimSlotReq, leaseKey string, milliCPU int64, memoryBytes uint64, issuedAt, deadline time.Time, now time.Time, outcome placementOutcome) (*regtypes.PendingClaim, string) {
 	claim := upsertPendingClaim(st, req, milliCPU, memoryBytes, issuedAt, deadline, now, outcome.rejections)
-	ensureDrainReservation(st, drainEligibleClaim(st, pol.SchedulerAlg), now, pol.SchedulerAlg)
+	eligible := drainEligibleClaim(st, pol.SchedulerAlg)
+	// Only a claim that is itself the queue head may create or renew the drain
+	// reservation. A blocked newcomer must never revive an expired reservation
+	// for an abandoned head or extend that head's TTL.
+	if eligible != nil && eligible.LeaseKey == claim.LeaseKey {
+		ensureDrainReservation(st, eligible, now, pol.SchedulerAlg)
+		if st.ActiveDrain != nil && st.ActiveDrain.LeaseKey == claim.LeaseKey {
+			st.ActiveDrain.ReservedAt = now
+		}
+	}
 
 	reason := "queued: no fit (" + outcome.rejections.Summary() + ")"
 	if req.RequireHostSandbox && outcome.rejections.HostDisabled > 0 && !hasHostCapableWorker(st.Processes) {
@@ -837,12 +853,15 @@ func emitReleaseDrained(st *State, lease regtypes.SlotLease, now time.Time) {
 // both its queue entry and any head-of-line reservation it owns, or records the
 // third closure path when no live lease or queued reservation matched.
 func releaseQueuedOrClosed(st *State, pol Policy, leaseKey string, now time.Time) (Verdict, *regtypes.ReleaseSlotResp, error) {
+	clearedDrain := leaseKey != "" && clearDrainFor(st, leaseKey, "")
 	if leaseKey != "" && pendingClaimExists(st, leaseKey) {
 		removePendingClaim(st, leaseKey)
-		clearDrainFor(st, leaseKey, "")
 		ensureDrainReservation(st, drainEligibleClaim(st, pol.SchedulerAlg), now, pol.SchedulerAlg)
 		closeClaim(st, pol, leaseKey, now)
 		return ReleaseReservation, &regtypes.ReleaseSlotResp{Released: true}, nil
+	}
+	if clearedDrain {
+		ensureDrainReservation(st, drainEligibleClaim(st, pol.SchedulerAlg), now, pol.SchedulerAlg)
 	}
 	return releaseClosed(st, pol, leaseKey, now)
 }

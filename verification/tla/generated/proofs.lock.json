@@ -83,8 +83,8 @@
       ],
       "tla_file": "verification/tla/generated/ProcessRegistry.tla",
       "cfg_file": "verification/tla/generated/ProcessRegistry.cfg",
-      "artifact_sha256": "72f9dcc28e8b31a84b629c44cef6017c922d5f675e16fec52cada48e1855481b",
-      "distinct_states": 85140
+      "artifact_sha256": "8b0c5b42618fcfe4c72b37506657c53a0841919f244c6b36fafa2016a634b9dd",
+      "distinct_states": 54864
     },
     "Publication": {
       "kind": "single",
@@ -109,8 +109,8 @@
       ],
       "tla_file": "verification/tla/generated/Task.tla",
       "cfg_file": "verification/tla/generated/Task.cfg",
-      "artifact_sha256": "49e13b267da7cafb69e74963e5050cf19c78f5d595ac14c402421569f81d93dd",
-      "distinct_states": 999
+      "artifact_sha256": "5edf13c840b1f7677e9b286398a9d976a26b867393500f1aad2cc6cdc7bec37d",
+      "distinct_states": 879
     },
     "TaskRegistryCluster": {
       "kind": "compose",
@@ -125,8 +125,8 @@
       ],
       "tla_file": "verification/tla/generated/TaskRegistryCluster.tla",
       "cfg_file": "verification/tla/generated/TaskRegistryCluster.cfg",
-      "artifact_sha256": "9eef5b974fc9d855e0fe685b3f5043271792c7d9e36ee7b56c9f55ee4a763770",
-      "distinct_states": 6084
+      "artifact_sha256": "d512c07a60e1861644df9dc34486bd65e7b9d10718c0e5233e3d7fa2c792d96e",
+      "distinct_states": 1336435
     },
     "TurnGate": {
       "kind": "single",

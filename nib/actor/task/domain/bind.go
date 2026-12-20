@@ -33,6 +33,7 @@ func BindLease(st *State, req *tasktypes.BindLeaseReq, now time.Time) (BindVerdi
 	rec.Attempt = expected
 	rec.LeaseID = req.LeaseID
 	rec.LeaseKey = req.LeaseKey
+	rec.PendingClaimKey = ""
 	rec.ProcessID = req.ProcessID
 	rec.AppID = req.AppID
 	rec.Status = model.TaskStatusLaunching
@@ -79,10 +80,7 @@ func WorkerDead(st *State, req *tasktypes.WorkerDeadReq, now time.Time) (WorkerD
 	if !deadNoticeMatches(rec, req) {
 		return WorkerDeadIgnored, &tasktypes.WorkerDeadResp{Accepted: true, Reason: "dead notice does not match the active lease"}
 	}
-	st.PendingReleases = append(st.PendingReleases, tasktypes.PendingRelease{
-		LeaseID: rec.LeaseID, LeaseKey: rec.LeaseKey, RequestedAt: now.UTC(),
-	})
-	clearTaskLease(rec)
+	releaseActiveClaim(st, rec, now)
 	rec.Status = model.TaskStatusPausing
 	rec.Attempt++
 	rec.RequeueAfterRelease = true

@@ -10,7 +10,7 @@ import "github.com/lonegunmanb/sofa/nib/actorspec"
 //
 //sofa:compose name=TaskRegistryCluster pattern=task_registry specs=task_spec.go,registry_spec.go
 //tla:model_set Workers = {w1, w2}
-//tla:model_set Claims = {c1, c2}
+//tla:model_set Claims = {c1, c2, c3}
 //tla:wire_reply ClaimSlot = {Granted}
 //tla:wire_reply ReleaseSlot = {Freed}
 

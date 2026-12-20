@@ -564,6 +564,7 @@ func projectWaitHumanCtrl(prev TaskCtrl, dom TaskDomain) TaskCtrl {
 	ctrl.Status = string(dom.Task.Status)
 	ctrl.DecisionID = "d1"
 	ctrl.LeaseHeld = false
+	ctrl.ClaimPending = false
 	ctrl.RequeueAfterRelease = false
 	if len(dom.PendingReleases) > 0 && !actorrt.SetHas(ctrl.PendingReleases, "l1") {
 		ctrl.PendingReleases = actorrt.SetInsert(ctrl.PendingReleases, "l1")

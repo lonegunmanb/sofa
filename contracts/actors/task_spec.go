@@ -68,6 +68,22 @@ const (
 	BindRejected  BindOutcome = "rejected"
 )
 
+// RecordPendingClaimOutcome is the pending-claim recording verdict.
+type RecordPendingClaimOutcome string
+
+const (
+	RecordPendingClaimAccepted RecordPendingClaimOutcome = "accepted"
+	RecordPendingClaimRejected RecordPendingClaimOutcome = "rejected"
+)
+
+// ClearPendingClaimOutcome is the pending-claim clearing verdict.
+type ClearPendingClaimOutcome string
+
+const (
+	ClearPendingClaimCleared  ClearPendingClaimOutcome = "cleared"
+	ClearPendingClaimRejected ClearPendingClaimOutcome = "rejected"
+)
+
 // WorkerDeadOutcome is the dead-worker notice verdict.
 type WorkerDeadOutcome string
 
@@ -155,6 +171,7 @@ type TaskCtrl struct {
 	Status                   string   `tla:"kind=Scalar, values={QUEUED,CLAIMING,LAUNCHING,RUNNING,WAITING_HUMAN,DECISION_ANSWERED,PAUSING,PAUSED,SUCCEEDED,FAILED,CANCELED}, desc=Closed task lifecycle" json:"status,omitempty"`
 	Attempt                  uint64   `tla:"kind=Scalar, desc=Monotonic attempt generation" json:"attempt,omitempty"`
 	LeaseHeld                bool     `tla:"kind=Scalar, desc=Whether the active attempt holds a lease" json:"lease_held,omitempty"`
+	ClaimPending             bool     `tla:"kind=Scalar, desc=Whether a queued registry claim awaits a lease grant" json:"claim_pending,omitempty"`
 	CheckpointSeq            uint64   `tla:"kind=Scalar, desc=Monotonic checkpoint sequence" json:"checkpoint_seq,omitempty"`
 	ControlVersion           uint64   `tla:"kind=Scalar, desc=Applied upper-layer control version" json:"control_version,omitempty"`
 	DecisionID               string   `tla:"kind=Scalar, values={none,d1}, desc=Pending human decision binding" json:"decision_id,omitempty"`
@@ -173,6 +190,8 @@ type TaskDomain interface {
 	Checkpoint(req *tasktypes.CheckpointReq) CheckpointOutcome
 	StartExecution(req *tasktypes.StartExecutionReq) StartExecutionOutcome
 	BindLease(req *tasktypes.BindLeaseReq) BindOutcome
+	RecordPendingClaim(req *tasktypes.RecordPendingClaimReq) RecordPendingClaimOutcome
+	ClearPendingClaim(req *tasktypes.ClearPendingClaimReq) ClearPendingClaimOutcome
 	WorkerDead(req *tasktypes.WorkerDeadReq) WorkerDeadOutcome
 	CompleteTask(req *tasktypes.CompleteTaskReq) CompleteOutcome
 	SubmitDecision(req *tasktypes.SubmitDecisionReq) DecisionOutcome
@@ -196,6 +215,7 @@ func OnSubmitTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktyp
 		ctrl.Status = "QUEUED"
 		ctrl.Attempt = 0
 		ctrl.LeaseHeld = false
+		ctrl.ClaimPending = false
 		ctrl.CheckpointSeq = 0
 		ctrl.ControlVersion = 0
 		ctrl.DecisionID = "none"
@@ -219,7 +239,7 @@ func OnCheckpoint(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktyp
 	outcome := actorspec.Eval[CheckpointOutcome](dom.Checkpoint(req))
 	switch outcome {
 	case CheckpointAccepted:
-		if ctrl.TerminalStatus == "none" && ctrl.Status != "PAUSING" && ctrl.Status != "PAUSED" &&
+		if ctrl.TerminalStatus == "none" && ctrl.LeaseHeld && ctrl.Status != "PAUSING" && ctrl.Status != "PAUSED" &&
 			ctrl.Status != "WAITING_HUMAN" && ctrl.Status != "DECISION_ANSWERED" {
 			ctrl.Status = "RUNNING"
 			ctrl.LeaseHeld = true
@@ -238,8 +258,11 @@ func OnStartExecution(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tas
 	outcome := actorspec.Eval[StartExecutionOutcome](dom.StartExecution(req))
 	switch outcome {
 	case StartExecutionAccepted:
-		ctrl.Status = "RUNNING"
-		ctrl.LeaseHeld = true
+		if ctrl.TerminalStatus == "none" && ctrl.LeaseHeld &&
+			(ctrl.Status == "LAUNCHING" || ctrl.Status == "RUNNING") {
+			ctrl.Status = "RUNNING"
+			ctrl.LeaseHeld = true
+		}
 	case StartExecutionStale:
 	case StartExecutionRejected:
 	}
@@ -256,6 +279,7 @@ func OnBindLease(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktype
 		if ctrl.TerminalStatus == "none" && (ctrl.Status == "QUEUED" || ctrl.Status == "LAUNCHING") {
 			ctrl.Status = "LAUNCHING"
 			ctrl.LeaseHeld = true
+			ctrl.ClaimPending = false
 			if ctrl.Attempt == 0 {
 				ctrl.Attempt = 1
 			}
@@ -268,6 +292,40 @@ func OnBindLease(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktype
 	return actorspec.DomainResp[*tasktypes.BindLeaseResp]()
 }
 
+// OnRecordPendingClaim records a queued registry claim key before any lease is
+// granted so a later pause or cancel can release it.
+//
+//sofa:rpc method=RecordPendingClaim req=*tasktypes.RecordPendingClaimReq resp=*tasktypes.RecordPendingClaimResp
+func OnRecordPendingClaim(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktypes.RecordPendingClaimReq) *tasktypes.RecordPendingClaimResp {
+	outcome := actorspec.Eval[RecordPendingClaimOutcome](dom.RecordPendingClaim(req))
+	switch outcome {
+	case RecordPendingClaimAccepted:
+		if ctrl.TerminalStatus == "none" && !ctrl.LeaseHeld &&
+			(ctrl.Status == "QUEUED" || ctrl.Status == "CLAIMING") {
+			ctrl.ClaimPending = true
+		}
+	case RecordPendingClaimRejected:
+	}
+	return actorspec.DomainResp[*tasktypes.RecordPendingClaimResp]()
+}
+
+// OnClearPendingClaim drops a recorded pending claim key the dispatcher has
+// definitively established was never admitted to the registry queue.
+//
+//sofa:rpc method=ClearPendingClaim req=*tasktypes.ClearPendingClaimReq resp=*tasktypes.ClearPendingClaimResp
+func OnClearPendingClaim(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktypes.ClearPendingClaimReq) *tasktypes.ClearPendingClaimResp {
+	outcome := actorspec.Eval[ClearPendingClaimOutcome](dom.ClearPendingClaim(req))
+	switch outcome {
+	case ClearPendingClaimCleared:
+		if ctrl.TerminalStatus == "none" && !ctrl.LeaseHeld &&
+			(ctrl.Status == "QUEUED" || ctrl.Status == "CLAIMING") {
+			ctrl.ClaimPending = false
+		}
+	case ClearPendingClaimRejected:
+	}
+	return actorspec.DomainResp[*tasktypes.ClearPendingClaimResp]()
+}
+
 // HandleWorkerDead requeues a task whose worker lease was declared DEAD.
 //
 //sofa:rpc method=OnWorkerDead req=*tasktypes.WorkerDeadReq resp=*tasktypes.WorkerDeadResp
@@ -278,6 +336,7 @@ func HandleWorkerDead(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tas
 		if ctrl.TerminalStatus == "none" && ctrl.LeaseHeld {
 			ctrl.Status = "PAUSING"
 			ctrl.LeaseHeld = false
+			ctrl.ClaimPending = false
 			ctrl.Attempt = ctrl.Attempt + 1
 			actorspec.SetAdd(&ctrl.PendingReleases, "l1")
 			ctrl.RequeueAfterRelease = true
@@ -301,6 +360,7 @@ func OnCompleteTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *taskt
 			ctrl.TerminalAcked = false
 			ctrl.ArtifactPinned = true
 			ctrl.LeaseHeld = false
+			ctrl.ClaimPending = false
 			ctrl.RequeueAfterRelease = false
 			ctrl.WaitForHumanAfterRelease = false
 			actorspec.SetAdd(&ctrl.PendingReleases, "l1")
@@ -310,6 +370,7 @@ func OnCompleteTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *taskt
 		ctrl.TerminalStatus = "SUCCEEDED"
 		ctrl.ArtifactPinned = true
 		ctrl.LeaseHeld = false
+		ctrl.ClaimPending = false
 	case CompleteStale:
 	case CompleteRejected:
 	}
@@ -346,6 +407,7 @@ func OnResumeTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktyp
 			ctrl.ControlVersion = ctrl.ControlVersion + 1
 			ctrl.DecisionID = "none"
 			ctrl.LeaseHeld = false
+			ctrl.ClaimPending = false
 			ctrl.RequeueAfterRelease = false
 			ctrl.WaitForHumanAfterRelease = false
 		}
@@ -362,10 +424,12 @@ func OnWaitForHuman(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *taskt
 	outcome := actorspec.Eval[WaitHumanOutcome](dom.WaitForHuman(req))
 	switch outcome {
 	case WaitHumanAccepted:
-		if ctrl.TerminalStatus == "none" && ctrl.LeaseHeld && ctrl.Status != "PAUSING" && ctrl.Status != "WAITING_HUMAN" && ctrl.Status != "PAUSED" {
+		if ctrl.TerminalStatus == "none" && (ctrl.LeaseHeld || ctrl.ClaimPending) &&
+			ctrl.Status != "PAUSING" && ctrl.Status != "WAITING_HUMAN" && ctrl.Status != "PAUSED" {
 			ctrl.Status = "PAUSING"
 			actorspec.SetAdd(&ctrl.PendingReleases, "l1")
 			ctrl.LeaseHeld = false
+			ctrl.ClaimPending = false
 			ctrl.WaitForHumanAfterRelease = true
 			ctrl.RequeueAfterRelease = false
 		}
@@ -383,18 +447,21 @@ func OnPauseTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktype
 	switch outcome {
 	case PauseAccepted:
 		if ctrl.TerminalStatus == "none" && ctrl.Status != "PAUSING" && ctrl.Status != "PAUSED" {
-			if ctrl.LeaseHeld {
+			if ctrl.LeaseHeld || ctrl.ClaimPending {
 				ctrl.Status = "PAUSING"
 				actorspec.SetAdd(&ctrl.PendingReleases, "l1")
 				ctrl.LeaseHeld = false
+				ctrl.ClaimPending = false
 			} else {
 				ctrl.Status = "PAUSED"
+				ctrl.ClaimPending = false
 			}
 			ctrl.RequeueAfterRelease = false
 			ctrl.WaitForHumanAfterRelease = false
 		}
 	case PausePaused:
 		ctrl.LeaseHeld = false
+		ctrl.ClaimPending = false
 		ctrl.RequeueAfterRelease = false
 		ctrl.WaitForHumanAfterRelease = false
 		if actorspec.SetLen(ctrl.PendingReleases) == 0 {
@@ -417,10 +484,11 @@ func OnCancelTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktyp
 			ctrl.TerminalStatus = "CANCELED"
 			ctrl.TerminalAcked = false
 			ctrl.ArtifactPinned = true
-			if ctrl.LeaseHeld {
+			if ctrl.LeaseHeld || ctrl.ClaimPending {
 				actorspec.SetAdd(&ctrl.PendingReleases, "l1")
 			}
 			ctrl.LeaseHeld = false
+			ctrl.ClaimPending = false
 			ctrl.RequeueAfterRelease = false
 			ctrl.WaitForHumanAfterRelease = false
 		}
@@ -428,10 +496,11 @@ func OnCancelTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktyp
 		ctrl.Status = "CANCELED"
 		ctrl.TerminalStatus = "CANCELED"
 		ctrl.ArtifactPinned = true
-		if ctrl.LeaseHeld {
+		if ctrl.LeaseHeld || ctrl.ClaimPending {
 			actorspec.SetAdd(&ctrl.PendingReleases, "l1")
 		}
 		ctrl.LeaseHeld = false
+		ctrl.ClaimPending = false
 		ctrl.RequeueAfterRelease = false
 		ctrl.WaitForHumanAfterRelease = false
 	case CancelRejected:
@@ -467,7 +536,9 @@ func OnConfirmRelease(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tas
 	outcome := actorspec.Eval[TaskReleaseOutcome](dom.ConfirmRelease(req))
 	switch outcome {
 	case TaskReleaseCleared:
-		actorspec.SetDel(&ctrl.PendingReleases, "l1")
+		if ctrl.Status != "PAUSING" || actorspec.SetLen(ctrl.PendingReleases) > 1 {
+			actorspec.SetDel(&ctrl.PendingReleases, "l1")
+		}
 	case TaskReleaseWaitingHuman:
 		s.BranchRequire(ctrl.Status == "PAUSING" && ctrl.WaitForHumanAfterRelease && actorspec.SetLen(ctrl.PendingReleases) == 1 && actorspec.SetHas(ctrl.PendingReleases, "l1"))
 		actorspec.SetDel(&ctrl.PendingReleases, "l1")
@@ -537,4 +608,18 @@ func Inv_PendingReleaseConverging(ctrl *TaskCtrl) bool {
 	return actorspec.Implies(actorspec.SetLen(ctrl.PendingReleases) > 0,
 		ctrl.Status == "PAUSING" || ctrl.Status == "SUCCEEDED" || ctrl.Status == "FAILED" ||
 			ctrl.Status == "CANCELED")
+}
+
+// Inv_PausingRequiresPendingRelease asserts a PAUSING task always retains a
+// release obligation, so a queued pending claim cannot be dropped without a
+// registry release.
+func Inv_PausingRequiresPendingRelease(ctrl *TaskCtrl) bool {
+	return actorspec.Implies(ctrl.Status == "PAUSING", actorspec.SetLen(ctrl.PendingReleases) > 0)
+}
+
+// Inv_PendingClaimBeforeLease asserts a tracked registry pending claim exists
+// only before any lease is bound to the task.
+func Inv_PendingClaimBeforeLease(ctrl *TaskCtrl) bool {
+	return actorspec.Implies(ctrl.ClaimPending, !ctrl.LeaseHeld &&
+		(ctrl.Status == "QUEUED" || ctrl.Status == "CLAIMING"))
 }

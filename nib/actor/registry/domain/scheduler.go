@@ -3,6 +3,7 @@ package domain
 import (
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -486,6 +487,100 @@ func drainEligibleClaim(state *State, alg wontonsched.ScoringStrategy) *regtypes
 	return nil
 }
 
+type leaseKeyOrder struct {
+	generation uint64
+	attempt    uint64
+	claimSeq   uint64
+}
+
+// parseLeaseKeyOrder decodes the canonical "<task>|g<gen>|a<attempt>|c<seq>"
+// lease key emitted by the dispatcher. Non-canonical legacy keys are left
+// untouched by superseding.
+func parseLeaseKeyOrder(key string) (leaseKeyOrder, bool) {
+	parts := strings.Split(strings.TrimSpace(key), "|")
+	if len(parts) != 4 || parts[0] == "" ||
+		!strings.HasPrefix(parts[1], "g") ||
+		!strings.HasPrefix(parts[2], "a") ||
+		!strings.HasPrefix(parts[3], "c") {
+		return leaseKeyOrder{}, false
+	}
+	gen, err := strconv.ParseUint(parts[1][1:], 10, 64)
+	if err != nil {
+		return leaseKeyOrder{}, false
+	}
+	attempt, err := strconv.ParseUint(parts[2][1:], 10, 64)
+	if err != nil {
+		return leaseKeyOrder{}, false
+	}
+	claimSeq, err := strconv.ParseUint(parts[3][1:], 10, 64)
+	if err != nil {
+		return leaseKeyOrder{}, false
+	}
+	return leaseKeyOrder{generation: gen, attempt: attempt, claimSeq: claimSeq}, true
+}
+
+// leaseKeySupersedes reports whether incoming is a strictly newer generation
+// (or attempt/claim retry) than existing for the same run/node ownership.
+func leaseKeySupersedes(incoming, existing string) bool {
+	incoming, existing = strings.TrimSpace(incoming), strings.TrimSpace(existing)
+	if incoming == "" || existing == "" || incoming == existing {
+		return false
+	}
+	in, ok := parseLeaseKeyOrder(incoming)
+	if !ok {
+		return false
+	}
+	ex, ok := parseLeaseKeyOrder(existing)
+	if !ok {
+		return false
+	}
+	if in.generation != ex.generation {
+		return in.generation > ex.generation
+	}
+	if in.attempt != ex.attempt {
+		return in.attempt > ex.attempt
+	}
+	return in.claimSeq > ex.claimSeq
+}
+
+// supersedePendingClaims removes older queued claims for the same non-empty
+// (RunID, NodeAddr) pair, clears any drain reservation they owned and tombstones
+// them so a replay cannot resurrect the orphan. It returns true when the
+// incoming key is itself stale relative to an already-queued newer claim.
+func supersedePendingClaims(state *State, pol Policy, req *regtypes.ClaimSlotReq, incomingKey string, now time.Time) bool {
+	if req == nil || strings.TrimSpace(req.RunID) == "" || strings.TrimSpace(req.NodeAddr) == "" {
+		return false
+	}
+	for i := range state.PendingQueue {
+		claim := state.PendingQueue[i]
+		if claim.RunID == req.RunID && claim.NodeAddr == req.NodeAddr &&
+			leaseKeySupersedes(claim.LeaseKey, incomingKey) {
+			// A newer claim already owns this (run, node). Refuse the stale replay
+			// before it can queue a zombie claim or mutate queue state.
+			return true
+		}
+	}
+	removedDrain := false
+	kept := state.PendingQueue[:0]
+	for i := range state.PendingQueue {
+		claim := state.PendingQueue[i]
+		if claim.RunID != req.RunID || claim.NodeAddr != req.NodeAddr ||
+			!leaseKeySupersedes(incomingKey, claim.LeaseKey) {
+			kept = append(kept, claim)
+			continue
+		}
+		if clearDrainFor(state, claim.LeaseKey, "") {
+			removedDrain = true
+		}
+		closeClaim(state, pol, claim.LeaseKey, now)
+	}
+	state.PendingQueue = kept
+	if removedDrain {
+		ensureDrainReservation(state, drainEligibleClaim(state, pol.SchedulerAlg), now, pol.SchedulerAlg)
+	}
+	return false
+}
+
 // pendingClaimByKey returns the queued claim for leaseKey, if any.
 func pendingClaimByKey(state *State, leaseKey string) *regtypes.PendingClaim {
 	for i := range state.PendingQueue {
@@ -541,11 +636,36 @@ func reconcileDrain(state *State, now time.Time, alg wontonsched.ScoringStrategy
 	ensureDrainReservation(state, claim, now, alg)
 }
 
+// claimAttemptIsRecent reports whether the claim itself has issued a retry or
+// admission attempt inside the retry interval. Unrelated queue traffic must not
+// revive a reservation for a claim that stopped retrying.
+func claimAttemptIsRecent(claim *regtypes.PendingClaim, now time.Time) bool {
+	if claim == nil {
+		return false
+	}
+	last := claim.LastAttemptAt
+	if last.IsZero() {
+		last = claim.RequestedAt
+	}
+	if last.IsZero() {
+		return false
+	}
+	return now.Sub(last) < regtypes.DefaultClaimRetryInterval
+}
+
 // ensureDrainReservation rebuilds the single head-of-line reservation from the
-// eligible claim's CURRENT demand.
+// eligible claim's CURRENT demand. A reservation may only be created, retargeted
+// or renewed for a claim whose own attempt is recent; another key's queue
+// traffic must never resurrect an expired head or steal an active reservation.
 func ensureDrainReservation(state *State, claim *regtypes.PendingClaim, now time.Time, alg wontonsched.ScoringStrategy) {
 	if claim == nil {
 		state.ActiveDrain = nil
+		return
+	}
+	if !claimAttemptIsRecent(claim, now) {
+		if current := state.ActiveDrain; current != nil && current.LeaseKey == claim.LeaseKey {
+			state.ActiveDrain = nil
+		}
 		return
 	}
 	current := state.ActiveDrain
@@ -562,7 +682,8 @@ func ensureDrainReservation(state *State, claim *regtypes.PendingClaim, now time
 		state.ActiveDrain = nil
 		return
 	}
-	if current == nil || current.LeaseKey != claim.LeaseKey || current.TargetProcessID != target.ProcessID {
+	fresh := current == nil || current.LeaseKey != claim.LeaseKey || current.TargetProcessID != target.ProcessID
+	if fresh {
 		current = &regtypes.DrainReservation{LeaseKey: claim.LeaseKey}
 		state.ActiveDrain = current
 	}
@@ -572,7 +693,11 @@ func ensureDrainReservation(state *State, claim *regtypes.PendingClaim, now time
 	current.MilliCPU = claim.MilliCPU
 	current.MemoryBytes = claim.MemoryBytes
 	current.RequestedDevices = cloneRequestedDevices(claim.RequestedDevices)
-	current.ReservedAt = now
+	// Only a fresh reservation starts/changes the TTL clock. Unrelated claims
+	// and reconciliation must never let a zombie queued claim renew forever.
+	if fresh || current.ReservedAt.IsZero() {
+		current.ReservedAt = now
+	}
 }
 
 // clearDrainFor clears the reservation when it belongs to leaseKey or targets

@@ -126,7 +126,14 @@ func TestGenerateCompose_TaskRegistryCluster(t *testing.T) {
 		"ClusterInv_UniqueLease ==",
 		"ClusterInv_ClosedNeverReopened ==",
 		"ClusterInv_ReleaseConsistent ==",
+		"ClusterInv_DrainOwnership ==",
+		"ClusterInv_SupersededStaysClosed ==",
 		"ClusterLive_NoLeaseAfterCancel ==",
+		"ClusterLive_DrainEventuallyClears ==",
+		"RegistryQueueClaim(c) ==",
+		"RegistryPromoteQueued(c, w) ==",
+		"RegistryCloseQueued(c) ==",
+		"TaskPause(c) ==",
 		"close_reason",
 	} {
 		if !strings.Contains(text, want) {
@@ -145,13 +152,130 @@ func TestGenerateCompose_TaskRegistryCluster(t *testing.T) {
 		"  ClusterInv_UniqueLease",
 		"  ClusterInv_ClosedNeverReopened",
 		"  ClusterInv_ReleaseConsistent",
+		"  ClusterInv_DrainOwnership",
+		"  ClusterInv_SupersededStaysClosed",
 		"  ClusterLive_NoLeaseAfterCancel",
+		"  ClusterLive_DrainEventuallyClears",
 	} {
 		if !strings.Contains(config, want) {
 			t.Fatalf("task-registry config is missing %q:\n%s", want, config)
 		}
 	}
 	assertByteStable(t, unit, tla, cfg)
+}
+
+// TestGenerateCompose_TaskRegistrySupersedingOwners proves the model carries the
+// same-owner generation relation when the compose declaration projects three
+// claims: c1 (s025 g3), c2 (s025 g4) supersede each other, c3 is unrelated.
+func TestGenerateCompose_TaskRegistrySupersedingOwners(t *testing.T) {
+	t.Parallel()
+
+	unit := parseFixtureCompose(t, taskRegistryFixtureDir, taskRegistryCompose)
+	found := false
+	for i := range unit.ModelSets {
+		if unit.ModelSets[i].Name == "Claims" {
+			unit.ModelSets[i].Values = []string{"c1", "c2", "c3"}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("fixture declares no Claims model set")
+	}
+
+	tla, cfg, err := specgen.GenerateCompose(unit)
+	if err != nil {
+		t.Fatalf("GenerateCompose: %v", err)
+	}
+	text := string(tla)
+	for _, want := range []string{
+		`Claims == {"c1", "c2", "c3"}`,
+		`ClaimOwner(c) == CASE c = "c1" -> "s025" [] c = "c2" -> "s025" [] OTHER -> "s026"`,
+		`ClaimGen(c) == CASE c = "c1" -> 3 [] c = "c2" -> 4 [] OTHER -> 1`,
+		`SameOwner(a, b) == (ClaimOwner(a) = ClaimOwner(b))`,
+		`Supersedes(newer, older) == SameOwner(newer, older) /\ (ClaimGen(newer) > ClaimGen(older))`,
+		`ClusterInv_DrainOwnership ==`,
+		`ClusterInv_SupersededStaysClosed ==`,
+		`ClusterLive_DrainEventuallyClears ==`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("superseding task-registry module is missing %q", want)
+		}
+	}
+	for _, want := range []string{
+		"  ClusterInv_DrainOwnership",
+		"  ClusterInv_SupersededStaysClosed",
+		"  ClusterLive_DrainEventuallyClears",
+	} {
+		if !strings.Contains(string(cfg), want) {
+			t.Fatalf("superseding task-registry config is missing %q:\n%s", want, string(cfg))
+		}
+	}
+}
+
+// TestGenerateCompose_TaskRegistrySupersededTombstone proves that same-owner
+// superseding durably tombstones the evicted claim so a delayed ClaimSlot retry
+// cannot re-enter queued, reserved, or leased state.
+func TestGenerateCompose_TaskRegistrySupersededTombstone(t *testing.T) {
+	t.Parallel()
+
+	unit := parseFixtureCompose(t, taskRegistryFixtureDir, taskRegistryCompose)
+	found := false
+	for i := range unit.ModelSets {
+		if unit.ModelSets[i].Name == "Claims" {
+			unit.ModelSets[i].Values = []string{"c1", "c2", "c3"}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("fixture declares no Claims model set")
+	}
+	tla, cfg, err := specgen.GenerateCompose(unit)
+	if err != nil {
+		t.Fatalf("GenerateCompose: %v", err)
+	}
+	text := string(tla)
+
+	queue := actionBody(t, text, "RegistryQueueClaim")
+	for _, want := range []string{
+		`queued' = (queued \ {drain_holder}) \cup {c}`,
+		`closed' = IF drain_holder = NONE THEN closed ELSE closed \cup {drain_holder}`,
+		`close_reason' = IF drain_holder = NONE THEN close_reason`,
+		`[close_reason EXCEPT ![drain_holder] = "Superseded"]`,
+		`superseded' = IF drain_holder = NONE THEN superseded`,
+		`ELSE superseded \cup {drain_holder}`,
+	} {
+		if !strings.Contains(queue, want) {
+			t.Fatalf("RegistryQueueClaim is missing tombstone clause %q:\n%s", want, queue)
+		}
+	}
+	for _, action := range []string{"RegistryQueueClaim", "RegistryReserveClaim", "NetworkDuplicateClaim"} {
+		body := actionBody(t, text, action)
+		if !strings.Contains(body, `c \notin closed`) {
+			t.Fatalf("%s must reject closed/superseded claims:\n%s", action, body)
+		}
+	}
+	reject := actionBody(t, text, "RegistryRejectClosed")
+	if !strings.Contains(reject, `c \in closed`) {
+		t.Fatalf("RegistryRejectClosed must fence a delayed retry once the claim is closed:\n%s", reject)
+	}
+	inv := actionBody(t, text, "ClusterInv_SupersededStaysClosed")
+	for _, want := range []string{
+		`c \in superseded`,
+		`c \in closed`,
+		`close_reason[c] = "Superseded"`,
+		`c \notin pending`,
+		`c \notin queued`,
+		`~HasReservation(c)`,
+		`~Leased(c)`,
+		`drain_holder # c`,
+	} {
+		if !strings.Contains(inv, want) {
+			t.Fatalf("ClusterInv_SupersededStaysClosed is missing %q:\n%s", want, inv)
+		}
+	}
+	if !strings.Contains(string(cfg), "  ClusterInv_SupersededStaysClosed") {
+		t.Fatalf("config must enable ClusterInv_SupersededStaysClosed:\n%s", string(cfg))
+	}
 }
 
 // TestGenerateCompose_TaskRegistryCloseTraces pins the three distinct closure

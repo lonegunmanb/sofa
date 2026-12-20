@@ -221,6 +221,14 @@ func (c *dispatchTaskClient) BindLease(_ context.Context, req *task.BindLeaseReq
 	return &task.BindLeaseResp{Accepted: true, Attempt: c.attempt}, nil
 }
 
+func (c *dispatchTaskClient) RecordPendingClaim(context.Context, *task.RecordPendingClaimReq) (*task.RecordPendingClaimResp, error) {
+	return &task.RecordPendingClaimResp{Accepted: true}, nil
+}
+
+func (c *dispatchTaskClient) ClearPendingClaim(context.Context, *task.ClearPendingClaimReq) (*task.ClearPendingClaimResp, error) {
+	return &task.ClearPendingClaimResp{Accepted: true}, nil
+}
+
 func (c *dispatchTaskClient) WorkerDead(context.Context, string, *task.WorkerDeadReq) (*task.WorkerDeadResp, error) {
 	return &task.WorkerDeadResp{Accepted: true, Requeued: true}, nil
 }

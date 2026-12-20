@@ -387,11 +387,7 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 			nextCtrl.ClaimWorker = actorrt.MapSet(nextCtrl.ClaimWorker, req.LeaseKey, workerID)
 			dirty = true
 		}
-		sfBool1 := prevCtrl.DrainActive
-		if sfBool1 {
-			sfBool1 = prevCtrl.DrainHolder == req.LeaseKey
-		}
-		if sfBool1 {
+		if prevCtrl.DrainActive {
 			nextCtrl.DrainPhase = "IDLE"
 			dirty = true
 			nextCtrl.DrainActive = false
@@ -401,13 +397,29 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 			nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
 			dirty = true
 		}
+	case ClaimGrantedDraining:
+		sfBool1 := !(nextCtrl.ClaimHeld[req.LeaseKey])
+		if sfBool1 {
+			sfBool1 = nextCtrl.DrainHolder != req.LeaseKey
+		}
+		sfBool2 := sfBool1
+		if sfBool2 {
+			sfBool2 = actorrt.SetLen(nextCtrl.ReadyWorkers) > 0
+		}
+		if sfBool2 {
+			workerID := actorrt.SetPeek(nextCtrl.ReadyWorkers)
+			nextCtrl.ClaimHeld = actorrt.MapSet(nextCtrl.ClaimHeld, req.LeaseKey, true)
+			dirty = true
+			nextCtrl.ClaimWorker = actorrt.MapSet(nextCtrl.ClaimWorker, req.LeaseKey, workerID)
+			dirty = true
+		}
 	case ClaimIdempotent:
 		if nextCtrl.ClaimHeld[req.LeaseKey] {
-			sfBool2 := nextCtrl.DrainActive
-			if sfBool2 {
-				sfBool2 = nextCtrl.DrainHolder == req.LeaseKey
+			sfBool3 := nextCtrl.DrainActive
+			if sfBool3 {
+				sfBool3 = nextCtrl.DrainHolder == req.LeaseKey
 			}
-			if sfBool2 {
+			if sfBool3 {
 				nextCtrl.DrainPhase = "IDLE"
 				dirty = true
 				nextCtrl.DrainActive = false
@@ -424,46 +436,67 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 				dirty = true
 				nextCtrl.ClaimWorker = actorrt.MapSet(nextCtrl.ClaimWorker, req.LeaseKey, workerID)
 				dirty = true
+				sfBool4 := nextCtrl.DrainActive
+				if sfBool4 {
+					sfBool4 = nextCtrl.DrainHolder == req.LeaseKey
+				}
+				if sfBool4 {
+					nextCtrl.DrainPhase = "IDLE"
+					dirty = true
+					nextCtrl.DrainActive = false
+					dirty = true
+					nextCtrl.DrainHolder = "none"
+					dirty = true
+					nextCtrl.DrainEpoch = nextCtrl.DrainEpoch + 1
+					dirty = true
+				}
 			}
 		}
 	case ClaimQueued:
-		nextCtrl.DrainPhase = "RESERVED"
-		dirty = true
-		nextCtrl.DrainActive = true
-		dirty = true
-		nextCtrl.DrainHolder = req.LeaseKey
-		dirty = true
-		nextCtrl.DrainEpoch = nextCtrl.DrainEpoch + 1
-		dirty = true
-		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+	case ClaimQueuedReserved, ClaimRejectedDrainRetargeted:
+		sfBool5 := !(nextCtrl.ClaimHeld[req.LeaseKey])
+		if sfBool5 {
+			sfBool6 := !(nextCtrl.DrainActive)
+			if !sfBool6 {
+				sfBool6 = nextCtrl.DrainHolder != req.LeaseKey
+			}
+			sfBool5 = sfBool6
+		}
+		if sfBool5 {
+			nextCtrl.DrainPhase = "RESERVED"
+			dirty = true
+			nextCtrl.DrainActive = true
+			dirty = true
+			nextCtrl.DrainHolder = req.LeaseKey
+			dirty = true
+			nextCtrl.DrainEpoch = nextCtrl.DrainEpoch + 1
+			dirty = true
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.armReminder(ctx, "process-liveness-probe", time.Minute); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env7, err := a.loadEnvelope(ctx)
+			if err != nil {
 				a.turnMu.Unlock()
 				return nil, err
 			}
+			prevCtrl = env7.Control
+			nextCtrl = cloneRegistryCtrl(prevCtrl)
+			nextDom = env7.Domain
+			nextOutbox = env7.Outbox
+			nextOutboxSeq = env7.NextOutboxSeq
 			dirty = false
 		}
-		a.turnMu.Unlock()
-		if reminderErr := a.armReminder(ctx, "process-liveness-probe", time.Minute); reminderErr != nil {
-			return nil, reminderErr
-		}
-		a.turnMu.Lock()
-		env3, err := a.loadEnvelope(ctx)
-		if err != nil {
-			a.turnMu.Unlock()
-			return nil, err
-		}
-		prevCtrl = env3.Control
-		nextCtrl = cloneRegistryCtrl(prevCtrl)
-		nextDom = env3.Domain
-		nextOutbox = env3.Outbox
-		nextOutboxSeq = env3.NextOutboxSeq
-		dirty = false
-	case ClaimDrainBlocked:
-		sfBool4 := prevCtrl.DrainActive
-		if sfBool4 {
-			sfBool4 = prevCtrl.DrainHolder == req.LeaseKey
-		}
-		if sfBool4 {
+	case ClaimQueuedNoDrain, ClaimRejectedDrainCleared:
+		if prevCtrl.DrainActive {
 			nextCtrl.DrainPhase = "IDLE"
 			dirty = true
 			nextCtrl.DrainActive = false
@@ -471,6 +504,21 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 			nextCtrl.DrainHolder = "none"
 			dirty = true
 			nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
+			dirty = true
+		}
+	case ClaimDrainBlocked:
+		sfBool8 := nextCtrl.DrainActive
+		if sfBool8 {
+			sfBool8 = nextCtrl.DrainHolder == req.LeaseKey
+		}
+		if sfBool8 {
+			nextCtrl.DrainPhase = "IDLE"
+			dirty = true
+			nextCtrl.DrainActive = false
+			dirty = true
+			nextCtrl.DrainHolder = "none"
+			dirty = true
+			nextCtrl.DrainEpoch = nextCtrl.DrainEpoch + 1
 			dirty = true
 		}
 	case ClaimRejected:
@@ -528,16 +576,64 @@ func (a *ProcessRegistryActor) ReleaseSlot(ctx context.Context, req *regtypes.Re
 		nextCtrl.ClaimWorker = actorrt.MapDelete(nextCtrl.ClaimWorker, req.LeaseKey, "none")
 		dirty = true
 	case ReleaseReservation:
-		nextCtrl.DrainPhase = "IDLE"
-		dirty = true
-		nextCtrl.DrainActive = false
-		dirty = true
-		nextCtrl.DrainHolder = "none"
-		dirty = true
-		nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
-		dirty = true
+		sfBool1 := prevCtrl.DrainActive
+		if sfBool1 {
+			sfBool1 = prevCtrl.DrainHolder == req.LeaseKey
+		}
+		if sfBool1 {
+			nextCtrl.DrainPhase = "IDLE"
+			dirty = true
+			nextCtrl.DrainActive = false
+			dirty = true
+			nextCtrl.DrainHolder = "none"
+			dirty = true
+			nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
+			dirty = true
+		}
 		nextCtrl.ClaimHeld = actorrt.MapDelete(nextCtrl.ClaimHeld, req.LeaseKey, false)
 		dirty = true
+	case ReleaseReservationRetargeted:
+		sfBool2 := !(nextCtrl.ClaimHeld[req.LeaseKey])
+		if sfBool2 {
+			sfBool3 := !(nextCtrl.DrainActive)
+			if !sfBool3 {
+				sfBool3 = nextCtrl.DrainHolder != req.LeaseKey
+			}
+			sfBool2 = sfBool3
+		}
+		if sfBool2 {
+			nextCtrl.DrainPhase = "RESERVED"
+			dirty = true
+			nextCtrl.DrainActive = true
+			dirty = true
+			nextCtrl.DrainHolder = req.LeaseKey
+			dirty = true
+			nextCtrl.DrainEpoch = nextCtrl.DrainEpoch + 1
+			dirty = true
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.armReminder(ctx, "process-liveness-probe", time.Minute); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env4, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env4.Control
+			nextCtrl = cloneRegistryCtrl(prevCtrl)
+			nextDom = env4.Domain
+			nextOutbox = env4.Outbox
+			nextOutboxSeq = env4.NextOutboxSeq
+			dirty = false
+		}
 	case ReleaseClosed:
 		nextCtrl.ClaimHeld = actorrt.MapDelete(nextCtrl.ClaimHeld, req.LeaseKey, false)
 		dirty = true

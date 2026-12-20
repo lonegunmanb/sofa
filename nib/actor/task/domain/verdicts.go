@@ -53,6 +53,22 @@ const (
 	DecisionRejected DecisionVerdict = "rejected"
 )
 
+// RecordPendingClaimVerdict is the pending-claim recording verdict.
+type RecordPendingClaimVerdict string
+
+const (
+	RecordPendingClaimAccepted RecordPendingClaimVerdict = "accepted"
+	RecordPendingClaimRejected RecordPendingClaimVerdict = "rejected"
+)
+
+// ClearPendingClaimVerdict is the pending-claim clearing verdict.
+type ClearPendingClaimVerdict string
+
+const (
+	ClearPendingClaimCleared  ClearPendingClaimVerdict = "cleared"
+	ClearPendingClaimRejected ClearPendingClaimVerdict = "rejected"
+)
+
 // WaitHumanVerdict is the WaitHuman transition verdict.
 type WaitHumanVerdict string
 

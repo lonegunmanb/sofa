@@ -159,6 +159,8 @@ func (a *TaskActor) SubmitTask(ctx context.Context, req *tasktypes.SubmitTaskReq
 		dirty = true
 		nextCtrl.LeaseHeld = false
 		dirty = true
+		nextCtrl.ClaimPending = false
+		dirty = true
 		nextCtrl.CheckpointSeq = 0
 		dirty = true
 		nextCtrl.ControlVersion = 0
@@ -231,21 +233,25 @@ func (a *TaskActor) Checkpoint(ctx context.Context, req *tasktypes.CheckpointReq
 	case CheckpointAccepted:
 		sfBool1 := prevCtrl.TerminalStatus == "none"
 		if sfBool1 {
-			sfBool1 = prevCtrl.Status != "PAUSING"
+			sfBool1 = prevCtrl.LeaseHeld
 		}
 		sfBool2 := sfBool1
 		if sfBool2 {
-			sfBool2 = prevCtrl.Status != "PAUSED"
+			sfBool2 = prevCtrl.Status != "PAUSING"
 		}
 		sfBool3 := sfBool2
 		if sfBool3 {
-			sfBool3 = prevCtrl.Status != "WAITING_HUMAN"
+			sfBool3 = prevCtrl.Status != "PAUSED"
 		}
 		sfBool4 := sfBool3
 		if sfBool4 {
-			sfBool4 = prevCtrl.Status != "DECISION_ANSWERED"
+			sfBool4 = prevCtrl.Status != "WAITING_HUMAN"
 		}
-		if sfBool4 {
+		sfBool5 := sfBool4
+		if sfBool5 {
+			sfBool5 = prevCtrl.Status != "DECISION_ANSWERED"
+		}
+		if sfBool5 {
 			nextCtrl.Status = "RUNNING"
 			dirty = true
 			nextCtrl.LeaseHeld = true
@@ -303,10 +309,24 @@ func (a *TaskActor) StartExecution(ctx context.Context, req *tasktypes.StartExec
 	outcome := sfOut3
 	switch outcome {
 	case StartExecutionAccepted:
-		nextCtrl.Status = "RUNNING"
-		dirty = true
-		nextCtrl.LeaseHeld = true
-		dirty = true
+		sfBool1 := prevCtrl.TerminalStatus == "none"
+		if sfBool1 {
+			sfBool1 = prevCtrl.LeaseHeld
+		}
+		sfBool2 := sfBool1
+		if sfBool2 {
+			sfBool3 := prevCtrl.Status == "LAUNCHING"
+			if !sfBool3 {
+				sfBool3 = prevCtrl.Status == "RUNNING"
+			}
+			sfBool2 = sfBool3
+		}
+		if sfBool2 {
+			nextCtrl.Status = "RUNNING"
+			dirty = true
+			nextCtrl.LeaseHeld = true
+			dirty = true
+		}
 	case StartExecutionStale:
 	case StartExecutionRejected:
 	}
@@ -370,6 +390,8 @@ func (a *TaskActor) BindLease(ctx context.Context, req *tasktypes.BindLeaseReq) 
 			dirty = true
 			nextCtrl.LeaseHeld = true
 			dirty = true
+			nextCtrl.ClaimPending = false
+			dirty = true
 			if prevCtrl.Attempt == 0 {
 				nextCtrl.Attempt = 1
 				dirty = true
@@ -396,10 +418,10 @@ func (a *TaskActor) BindLease(ctx context.Context, req *tasktypes.BindLeaseReq) 
 	return sfResp4, nil
 }
 
-// OnWorkerDead handles one OnWorkerDead turn on this actor instance.
-func (a *TaskActor) OnWorkerDead(ctx context.Context, req *tasktypes.WorkerDeadReq) (*tasktypes.WorkerDeadResp, error) {
+// RecordPendingClaim handles one RecordPendingClaim turn on this actor instance.
+func (a *TaskActor) RecordPendingClaim(ctx context.Context, req *tasktypes.RecordPendingClaimReq) (*tasktypes.RecordPendingClaimResp, error) {
 	if req == nil {
-		return nil, errors.New("TaskActor: OnWorkerDead request is nil")
+		return nil, errors.New("TaskActor: RecordPendingClaim request is nil")
 	}
 	a.turnMu.Lock()
 	sm := a.GetStateManager()
@@ -419,7 +441,7 @@ func (a *TaskActor) OnWorkerDead(ctx context.Context, req *tasktypes.WorkerDeadR
 		a.turnMu.Unlock()
 		return nil, sfCloneErr5
 	}
-	sfDom5, sfOut5, sfResp5, sfErr5 := a.logic.WorkerDead(prevCtrl, sfDomIn5, req)
+	sfDom5, sfOut5, sfResp5, sfErr5 := a.logic.RecordPendingClaim(prevCtrl, sfDomIn5, req)
 	if sfErr5 != nil {
 		a.turnMu.Unlock()
 		return nil, sfErr5
@@ -427,6 +449,136 @@ func (a *TaskActor) OnWorkerDead(ctx context.Context, req *tasktypes.WorkerDeadR
 	nextDom = sfDom5
 	dirty = true
 	outcome := sfOut5
+	switch outcome {
+	case RecordPendingClaimAccepted:
+		sfBool1 := prevCtrl.TerminalStatus == "none"
+		if sfBool1 {
+			sfBool1 = !(prevCtrl.LeaseHeld)
+		}
+		sfBool2 := sfBool1
+		if sfBool2 {
+			sfBool3 := prevCtrl.Status == "QUEUED"
+			if !sfBool3 {
+				sfBool3 = prevCtrl.Status == "CLAIMING"
+			}
+			sfBool2 = sfBool3
+		}
+		if sfBool2 {
+			nextCtrl.ClaimPending = true
+			dirty = true
+		}
+	case RecordPendingClaimRejected:
+	}
+	if dirty {
+		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+			a.turnMu.Unlock()
+			return nil, err
+		}
+		dirty = false
+	}
+	a.turnMu.Unlock()
+	if err := a.flushOutbox(ctx, sm); err != nil {
+		return nil, err
+	}
+	return sfResp5, nil
+}
+
+// ClearPendingClaim handles one ClearPendingClaim turn on this actor instance.
+func (a *TaskActor) ClearPendingClaim(ctx context.Context, req *tasktypes.ClearPendingClaimReq) (*tasktypes.ClearPendingClaimResp, error) {
+	if req == nil {
+		return nil, errors.New("TaskActor: ClearPendingClaim request is nil")
+	}
+	a.turnMu.Lock()
+	sm := a.GetStateManager()
+	env0, err := a.loadEnvelope(ctx)
+	if err != nil {
+		a.turnMu.Unlock()
+		return nil, err
+	}
+	prevCtrl := env0.Control
+	nextCtrl := cloneTaskCtrl(prevCtrl)
+	nextDom := env0.Domain
+	nextOutbox := env0.Outbox
+	nextOutboxSeq := env0.NextOutboxSeq
+	dirty := false
+	sfDomIn6, sfCloneErr6 := actorrt.CloneDomain(nextDom)
+	if sfCloneErr6 != nil {
+		a.turnMu.Unlock()
+		return nil, sfCloneErr6
+	}
+	sfDom6, sfOut6, sfResp6, sfErr6 := a.logic.ClearPendingClaim(prevCtrl, sfDomIn6, req)
+	if sfErr6 != nil {
+		a.turnMu.Unlock()
+		return nil, sfErr6
+	}
+	nextDom = sfDom6
+	dirty = true
+	outcome := sfOut6
+	switch outcome {
+	case ClearPendingClaimCleared:
+		sfBool1 := prevCtrl.TerminalStatus == "none"
+		if sfBool1 {
+			sfBool1 = !(prevCtrl.LeaseHeld)
+		}
+		sfBool2 := sfBool1
+		if sfBool2 {
+			sfBool3 := prevCtrl.Status == "QUEUED"
+			if !sfBool3 {
+				sfBool3 = prevCtrl.Status == "CLAIMING"
+			}
+			sfBool2 = sfBool3
+		}
+		if sfBool2 {
+			nextCtrl.ClaimPending = false
+			dirty = true
+		}
+	case ClearPendingClaimRejected:
+	}
+	if dirty {
+		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+			a.turnMu.Unlock()
+			return nil, err
+		}
+		dirty = false
+	}
+	a.turnMu.Unlock()
+	if err := a.flushOutbox(ctx, sm); err != nil {
+		return nil, err
+	}
+	return sfResp6, nil
+}
+
+// OnWorkerDead handles one OnWorkerDead turn on this actor instance.
+func (a *TaskActor) OnWorkerDead(ctx context.Context, req *tasktypes.WorkerDeadReq) (*tasktypes.WorkerDeadResp, error) {
+	if req == nil {
+		return nil, errors.New("TaskActor: OnWorkerDead request is nil")
+	}
+	a.turnMu.Lock()
+	sm := a.GetStateManager()
+	env0, err := a.loadEnvelope(ctx)
+	if err != nil {
+		a.turnMu.Unlock()
+		return nil, err
+	}
+	prevCtrl := env0.Control
+	nextCtrl := cloneTaskCtrl(prevCtrl)
+	nextDom := env0.Domain
+	nextOutbox := env0.Outbox
+	nextOutboxSeq := env0.NextOutboxSeq
+	dirty := false
+	sfDomIn7, sfCloneErr7 := actorrt.CloneDomain(nextDom)
+	if sfCloneErr7 != nil {
+		a.turnMu.Unlock()
+		return nil, sfCloneErr7
+	}
+	sfDom7, sfOut7, sfResp7, sfErr7 := a.logic.WorkerDead(prevCtrl, sfDomIn7, req)
+	if sfErr7 != nil {
+		a.turnMu.Unlock()
+		return nil, sfErr7
+	}
+	nextDom = sfDom7
+	dirty = true
+	outcome := sfOut7
 	switch outcome {
 	case WorkerDeadRequeued:
 		sfBool1 := prevCtrl.TerminalStatus == "none"
@@ -437,6 +589,8 @@ func (a *TaskActor) OnWorkerDead(ctx context.Context, req *tasktypes.WorkerDeadR
 			nextCtrl.Status = "PAUSING"
 			dirty = true
 			nextCtrl.LeaseHeld = false
+			dirty = true
+			nextCtrl.ClaimPending = false
 			dirty = true
 			nextCtrl.Attempt = prevCtrl.Attempt + 1
 			dirty = true
@@ -460,7 +614,7 @@ func (a *TaskActor) OnWorkerDead(ctx context.Context, req *tasktypes.WorkerDeadR
 	if err := a.flushOutbox(ctx, sm); err != nil {
 		return nil, err
 	}
-	return sfResp5, nil
+	return sfResp7, nil
 }
 
 // CompleteTask handles one CompleteTask turn on this actor instance.
@@ -481,19 +635,19 @@ func (a *TaskActor) CompleteTask(ctx context.Context, req *tasktypes.CompleteTas
 	nextOutbox := env0.Outbox
 	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
-	sfDomIn6, sfCloneErr6 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr6 != nil {
+	sfDomIn8, sfCloneErr8 := actorrt.CloneDomain(nextDom)
+	if sfCloneErr8 != nil {
 		a.turnMu.Unlock()
-		return nil, sfCloneErr6
+		return nil, sfCloneErr8
 	}
-	sfDom6, sfOut6, sfResp6, sfErr6 := a.logic.CompleteTask(prevCtrl, sfDomIn6, req)
-	if sfErr6 != nil {
+	sfDom8, sfOut8, sfResp8, sfErr8 := a.logic.CompleteTask(prevCtrl, sfDomIn8, req)
+	if sfErr8 != nil {
 		a.turnMu.Unlock()
-		return nil, sfErr6
+		return nil, sfErr8
 	}
-	nextDom = sfDom6
+	nextDom = sfDom8
 	dirty = true
-	outcome := sfOut6
+	outcome := sfOut8
 	switch outcome {
 	case CompleteAccepted:
 		if prevCtrl.TerminalStatus == "none" {
@@ -506,6 +660,8 @@ func (a *TaskActor) CompleteTask(ctx context.Context, req *tasktypes.CompleteTas
 			nextCtrl.ArtifactPinned = true
 			dirty = true
 			nextCtrl.LeaseHeld = false
+			dirty = true
+			nextCtrl.ClaimPending = false
 			dirty = true
 			nextCtrl.RequeueAfterRelease = false
 			dirty = true
@@ -523,6 +679,8 @@ func (a *TaskActor) CompleteTask(ctx context.Context, req *tasktypes.CompleteTas
 		dirty = true
 		nextCtrl.LeaseHeld = false
 		dirty = true
+		nextCtrl.ClaimPending = false
+		dirty = true
 	case CompleteStale:
 	case CompleteRejected:
 	}
@@ -537,7 +695,7 @@ func (a *TaskActor) CompleteTask(ctx context.Context, req *tasktypes.CompleteTas
 	if err := a.flushOutbox(ctx, sm); err != nil {
 		return nil, err
 	}
-	return sfResp6, nil
+	return sfResp8, nil
 }
 
 // SubmitDecision handles one SubmitDecision turn on this actor instance.
@@ -558,19 +716,19 @@ func (a *TaskActor) SubmitDecision(ctx context.Context, req *tasktypes.SubmitDec
 	nextOutbox := env0.Outbox
 	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
-	sfDomIn7, sfCloneErr7 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr7 != nil {
+	sfDomIn9, sfCloneErr9 := actorrt.CloneDomain(nextDom)
+	if sfCloneErr9 != nil {
 		a.turnMu.Unlock()
-		return nil, sfCloneErr7
+		return nil, sfCloneErr9
 	}
-	sfDom7, sfOut7, sfResp7, sfErr7 := a.logic.SubmitDecision(prevCtrl, sfDomIn7, req)
-	if sfErr7 != nil {
+	sfDom9, sfOut9, sfResp9, sfErr9 := a.logic.SubmitDecision(prevCtrl, sfDomIn9, req)
+	if sfErr9 != nil {
 		a.turnMu.Unlock()
-		return nil, sfErr7
+		return nil, sfErr9
 	}
-	nextDom = sfDom7
+	nextDom = sfDom9
 	dirty = true
-	outcome := sfOut7
+	outcome := sfOut9
 	switch outcome {
 	case DecisionAccepted:
 		sfBool1 := prevCtrl.TerminalStatus == "none"
@@ -598,7 +756,7 @@ func (a *TaskActor) SubmitDecision(ctx context.Context, req *tasktypes.SubmitDec
 	if err := a.flushOutbox(ctx, sm); err != nil {
 		return nil, err
 	}
-	return sfResp7, nil
+	return sfResp9, nil
 }
 
 // ResumeTask handles one ResumeTask turn on this actor instance.
@@ -619,19 +777,19 @@ func (a *TaskActor) ResumeTask(ctx context.Context, req *tasktypes.ResumeTaskReq
 	nextOutbox := env0.Outbox
 	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
-	sfDomIn8, sfCloneErr8 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr8 != nil {
+	sfDomIn10, sfCloneErr10 := actorrt.CloneDomain(nextDom)
+	if sfCloneErr10 != nil {
 		a.turnMu.Unlock()
-		return nil, sfCloneErr8
+		return nil, sfCloneErr10
 	}
-	sfDom8, sfOut8, sfResp8, sfErr8 := a.logic.ResumeTask(prevCtrl, sfDomIn8, req)
-	if sfErr8 != nil {
+	sfDom10, sfOut10, sfResp10, sfErr10 := a.logic.ResumeTask(prevCtrl, sfDomIn10, req)
+	if sfErr10 != nil {
 		a.turnMu.Unlock()
-		return nil, sfErr8
+		return nil, sfErr10
 	}
-	nextDom = sfDom8
+	nextDom = sfDom10
 	dirty = true
-	outcome := sfOut8
+	outcome := sfOut10
 	switch outcome {
 	case ResumeAccepted:
 		sfBool1 := prevCtrl.TerminalStatus == "none"
@@ -653,6 +811,8 @@ func (a *TaskActor) ResumeTask(ctx context.Context, req *tasktypes.ResumeTaskReq
 			dirty = true
 			nextCtrl.LeaseHeld = false
 			dirty = true
+			nextCtrl.ClaimPending = false
+			dirty = true
 			nextCtrl.RequeueAfterRelease = false
 			dirty = true
 			nextCtrl.WaitForHumanAfterRelease = false
@@ -672,7 +832,7 @@ func (a *TaskActor) ResumeTask(ctx context.Context, req *tasktypes.ResumeTaskReq
 	if err := a.flushOutbox(ctx, sm); err != nil {
 		return nil, err
 	}
-	return sfResp8, nil
+	return sfResp10, nil
 }
 
 // WaitForHuman handles one WaitForHuman turn on this actor instance.
@@ -693,43 +853,49 @@ func (a *TaskActor) WaitForHuman(ctx context.Context, req *tasktypes.WaitForHuma
 	nextOutbox := env0.Outbox
 	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
-	sfDomIn9, sfCloneErr9 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr9 != nil {
+	sfDomIn11, sfCloneErr11 := actorrt.CloneDomain(nextDom)
+	if sfCloneErr11 != nil {
 		a.turnMu.Unlock()
-		return nil, sfCloneErr9
+		return nil, sfCloneErr11
 	}
-	sfDom9, sfOut9, sfResp9, sfErr9 := a.logic.WaitForHuman(prevCtrl, sfDomIn9, req)
-	if sfErr9 != nil {
+	sfDom11, sfOut11, sfResp11, sfErr11 := a.logic.WaitForHuman(prevCtrl, sfDomIn11, req)
+	if sfErr11 != nil {
 		a.turnMu.Unlock()
-		return nil, sfErr9
+		return nil, sfErr11
 	}
-	nextDom = sfDom9
+	nextDom = sfDom11
 	dirty = true
-	outcome := sfOut9
+	outcome := sfOut11
 	switch outcome {
 	case WaitHumanAccepted:
 		sfBool1 := prevCtrl.TerminalStatus == "none"
 		if sfBool1 {
-			sfBool1 = prevCtrl.LeaseHeld
+			sfBool2 := prevCtrl.LeaseHeld
+			if !sfBool2 {
+				sfBool2 = prevCtrl.ClaimPending
+			}
+			sfBool1 = sfBool2
 		}
-		sfBool2 := sfBool1
-		if sfBool2 {
-			sfBool2 = prevCtrl.Status != "PAUSING"
-		}
-		sfBool3 := sfBool2
+		sfBool3 := sfBool1
 		if sfBool3 {
-			sfBool3 = prevCtrl.Status != "WAITING_HUMAN"
+			sfBool3 = prevCtrl.Status != "PAUSING"
 		}
 		sfBool4 := sfBool3
 		if sfBool4 {
-			sfBool4 = prevCtrl.Status != "PAUSED"
+			sfBool4 = prevCtrl.Status != "WAITING_HUMAN"
 		}
-		if sfBool4 {
+		sfBool5 := sfBool4
+		if sfBool5 {
+			sfBool5 = prevCtrl.Status != "PAUSED"
+		}
+		if sfBool5 {
 			nextCtrl.Status = "PAUSING"
 			dirty = true
 			nextCtrl.PendingReleases = actorrt.SetInsert(nextCtrl.PendingReleases, "l1")
 			dirty = true
 			nextCtrl.LeaseHeld = false
+			dirty = true
+			nextCtrl.ClaimPending = false
 			dirty = true
 			nextCtrl.WaitForHumanAfterRelease = true
 			dirty = true
@@ -750,7 +916,7 @@ func (a *TaskActor) WaitForHuman(ctx context.Context, req *tasktypes.WaitForHuma
 	if err := a.flushOutbox(ctx, sm); err != nil {
 		return nil, err
 	}
-	return sfResp9, nil
+	return sfResp11, nil
 }
 
 // PauseTask handles one PauseTask turn on this actor instance.
@@ -771,19 +937,19 @@ func (a *TaskActor) PauseTask(ctx context.Context, req *tasktypes.PauseTaskReq) 
 	nextOutbox := env0.Outbox
 	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
-	sfDomIn10, sfCloneErr10 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr10 != nil {
+	sfDomIn12, sfCloneErr12 := actorrt.CloneDomain(nextDom)
+	if sfCloneErr12 != nil {
 		a.turnMu.Unlock()
-		return nil, sfCloneErr10
+		return nil, sfCloneErr12
 	}
-	sfDom10, sfOut10, sfResp10, sfErr10 := a.logic.PauseTask(prevCtrl, sfDomIn10, req)
-	if sfErr10 != nil {
+	sfDom12, sfOut12, sfResp12, sfErr12 := a.logic.PauseTask(prevCtrl, sfDomIn12, req)
+	if sfErr12 != nil {
 		a.turnMu.Unlock()
-		return nil, sfErr10
+		return nil, sfErr12
 	}
-	nextDom = sfDom10
+	nextDom = sfDom12
 	dirty = true
-	outcome := sfOut10
+	outcome := sfOut12
 	switch outcome {
 	case PauseAccepted:
 		sfBool1 := prevCtrl.TerminalStatus == "none"
@@ -795,15 +961,23 @@ func (a *TaskActor) PauseTask(ctx context.Context, req *tasktypes.PauseTaskReq) 
 			sfBool2 = prevCtrl.Status != "PAUSED"
 		}
 		if sfBool2 {
-			if prevCtrl.LeaseHeld {
+			sfBool3 := prevCtrl.LeaseHeld
+			if !sfBool3 {
+				sfBool3 = prevCtrl.ClaimPending
+			}
+			if sfBool3 {
 				nextCtrl.Status = "PAUSING"
 				dirty = true
 				nextCtrl.PendingReleases = actorrt.SetInsert(nextCtrl.PendingReleases, "l1")
 				dirty = true
 				nextCtrl.LeaseHeld = false
 				dirty = true
+				nextCtrl.ClaimPending = false
+				dirty = true
 			} else {
 				nextCtrl.Status = "PAUSED"
+				dirty = true
+				nextCtrl.ClaimPending = false
 				dirty = true
 			}
 			nextCtrl.RequeueAfterRelease = false
@@ -813,6 +987,8 @@ func (a *TaskActor) PauseTask(ctx context.Context, req *tasktypes.PauseTaskReq) 
 		}
 	case PausePaused:
 		nextCtrl.LeaseHeld = false
+		dirty = true
+		nextCtrl.ClaimPending = false
 		dirty = true
 		nextCtrl.RequeueAfterRelease = false
 		dirty = true
@@ -835,7 +1011,7 @@ func (a *TaskActor) PauseTask(ctx context.Context, req *tasktypes.PauseTaskReq) 
 	if err := a.flushOutbox(ctx, sm); err != nil {
 		return nil, err
 	}
-	return sfResp10, nil
+	return sfResp12, nil
 }
 
 // CancelTask handles one CancelTask turn on this actor instance.
@@ -856,19 +1032,19 @@ func (a *TaskActor) CancelTask(ctx context.Context, req *tasktypes.CancelTaskReq
 	nextOutbox := env0.Outbox
 	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
-	sfDomIn11, sfCloneErr11 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr11 != nil {
+	sfDomIn13, sfCloneErr13 := actorrt.CloneDomain(nextDom)
+	if sfCloneErr13 != nil {
 		a.turnMu.Unlock()
-		return nil, sfCloneErr11
+		return nil, sfCloneErr13
 	}
-	sfDom11, sfOut11, sfResp11, sfErr11 := a.logic.CancelTask(prevCtrl, sfDomIn11, req)
-	if sfErr11 != nil {
+	sfDom13, sfOut13, sfResp13, sfErr13 := a.logic.CancelTask(prevCtrl, sfDomIn13, req)
+	if sfErr13 != nil {
 		a.turnMu.Unlock()
-		return nil, sfErr11
+		return nil, sfErr13
 	}
-	nextDom = sfDom11
+	nextDom = sfDom13
 	dirty = true
-	outcome := sfOut11
+	outcome := sfOut13
 	switch outcome {
 	case CancelAccepted:
 		if prevCtrl.TerminalStatus == "none" {
@@ -880,11 +1056,17 @@ func (a *TaskActor) CancelTask(ctx context.Context, req *tasktypes.CancelTaskReq
 			dirty = true
 			nextCtrl.ArtifactPinned = true
 			dirty = true
-			if prevCtrl.LeaseHeld {
+			sfBool1 := prevCtrl.LeaseHeld
+			if !sfBool1 {
+				sfBool1 = prevCtrl.ClaimPending
+			}
+			if sfBool1 {
 				nextCtrl.PendingReleases = actorrt.SetInsert(nextCtrl.PendingReleases, "l1")
 				dirty = true
 			}
 			nextCtrl.LeaseHeld = false
+			dirty = true
+			nextCtrl.ClaimPending = false
 			dirty = true
 			nextCtrl.RequeueAfterRelease = false
 			dirty = true
@@ -898,11 +1080,17 @@ func (a *TaskActor) CancelTask(ctx context.Context, req *tasktypes.CancelTaskReq
 		dirty = true
 		nextCtrl.ArtifactPinned = true
 		dirty = true
-		if nextCtrl.LeaseHeld {
+		sfBool2 := nextCtrl.LeaseHeld
+		if !sfBool2 {
+			sfBool2 = nextCtrl.ClaimPending
+		}
+		if sfBool2 {
 			nextCtrl.PendingReleases = actorrt.SetInsert(nextCtrl.PendingReleases, "l1")
 			dirty = true
 		}
 		nextCtrl.LeaseHeld = false
+		dirty = true
+		nextCtrl.ClaimPending = false
 		dirty = true
 		nextCtrl.RequeueAfterRelease = false
 		dirty = true
@@ -921,7 +1109,7 @@ func (a *TaskActor) CancelTask(ctx context.Context, req *tasktypes.CancelTaskReq
 	if err := a.flushOutbox(ctx, sm); err != nil {
 		return nil, err
 	}
-	return sfResp11, nil
+	return sfResp13, nil
 }
 
 // AckTaskTerminal handles one AckTaskTerminal turn on this actor instance.
@@ -942,19 +1130,19 @@ func (a *TaskActor) AckTaskTerminal(ctx context.Context, req *tasktypes.AckTaskT
 	nextOutbox := env0.Outbox
 	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
-	sfDomIn12, sfCloneErr12 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr12 != nil {
+	sfDomIn14, sfCloneErr14 := actorrt.CloneDomain(nextDom)
+	if sfCloneErr14 != nil {
 		a.turnMu.Unlock()
-		return nil, sfCloneErr12
+		return nil, sfCloneErr14
 	}
-	sfDom12, sfOut12, sfResp12, sfErr12 := a.logic.AckTaskTerminal(prevCtrl, sfDomIn12, req)
-	if sfErr12 != nil {
+	sfDom14, sfOut14, sfResp14, sfErr14 := a.logic.AckTaskTerminal(prevCtrl, sfDomIn14, req)
+	if sfErr14 != nil {
 		a.turnMu.Unlock()
-		return nil, sfErr12
+		return nil, sfErr14
 	}
-	nextDom = sfDom12
+	nextDom = sfDom14
 	dirty = true
-	outcome := sfOut12
+	outcome := sfOut14
 	switch outcome {
 	case TaskAckAccepted:
 		if prevCtrl.TerminalStatus != "none" {
@@ -983,7 +1171,7 @@ func (a *TaskActor) AckTaskTerminal(ctx context.Context, req *tasktypes.AckTaskT
 	if err := a.flushOutbox(ctx, sm); err != nil {
 		return nil, err
 	}
-	return sfResp12, nil
+	return sfResp14, nil
 }
 
 // ConfirmRelease handles one ConfirmRelease turn on this actor instance.
@@ -1004,37 +1192,43 @@ func (a *TaskActor) ConfirmRelease(ctx context.Context, req *tasktypes.ConfirmRe
 	nextOutbox := env0.Outbox
 	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
-	sfDomIn13, sfCloneErr13 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr13 != nil {
+	sfDomIn15, sfCloneErr15 := actorrt.CloneDomain(nextDom)
+	if sfCloneErr15 != nil {
 		a.turnMu.Unlock()
-		return nil, sfCloneErr13
+		return nil, sfCloneErr15
 	}
-	sfDom13, sfOut13, sfResp13, sfErr13 := a.logic.ConfirmRelease(prevCtrl, sfDomIn13, req)
-	if sfErr13 != nil {
+	sfDom15, sfOut15, sfResp15, sfErr15 := a.logic.ConfirmRelease(prevCtrl, sfDomIn15, req)
+	if sfErr15 != nil {
 		a.turnMu.Unlock()
-		return nil, sfErr13
+		return nil, sfErr15
 	}
-	nextDom = sfDom13
+	nextDom = sfDom15
 	dirty = true
-	outcome := sfOut13
+	outcome := sfOut15
 	switch outcome {
 	case TaskReleaseCleared:
-		nextCtrl.PendingReleases = actorrt.SetRemove(nextCtrl.PendingReleases, "l1")
-		dirty = true
-	case TaskReleaseWaitingHuman:
-		sfBool1 := prevCtrl.Status == "PAUSING"
-		if sfBool1 {
-			sfBool1 = prevCtrl.WaitForHumanAfterRelease
+		sfBool1 := prevCtrl.Status != "PAUSING"
+		if !sfBool1 {
+			sfBool1 = actorrt.SetLen(nextCtrl.PendingReleases) > 1
 		}
-		sfBool2 := sfBool1
+		if sfBool1 {
+			nextCtrl.PendingReleases = actorrt.SetRemove(nextCtrl.PendingReleases, "l1")
+			dirty = true
+		}
+	case TaskReleaseWaitingHuman:
+		sfBool2 := prevCtrl.Status == "PAUSING"
 		if sfBool2 {
-			sfBool2 = actorrt.SetLen(nextCtrl.PendingReleases) == 1
+			sfBool2 = prevCtrl.WaitForHumanAfterRelease
 		}
 		sfBool3 := sfBool2
 		if sfBool3 {
-			sfBool3 = actorrt.SetHas(nextCtrl.PendingReleases, "l1")
+			sfBool3 = actorrt.SetLen(nextCtrl.PendingReleases) == 1
 		}
-		if !(sfBool3) {
+		sfBool4 := sfBool3
+		if sfBool4 {
+			sfBool4 = actorrt.SetHas(nextCtrl.PendingReleases, "l1")
+		}
+		if !(sfBool4) {
 			a.turnMu.Unlock()
 			// Firewall: discard every staged byte so the rejected branch leaves no residue.
 			sm.Flush(ctx)
@@ -1051,23 +1245,23 @@ func (a *TaskActor) ConfirmRelease(ctx context.Context, req *tasktypes.ConfirmRe
 		nextCtrl.RequeueAfterRelease = false
 		dirty = true
 	case TaskReleasePaused:
-		sfBool4 := nextCtrl.Status == "PAUSING"
-		if sfBool4 {
-			sfBool4 = !(nextCtrl.RequeueAfterRelease)
-		}
-		sfBool5 := sfBool4
+		sfBool5 := nextCtrl.Status == "PAUSING"
 		if sfBool5 {
-			sfBool5 = !(nextCtrl.WaitForHumanAfterRelease)
+			sfBool5 = !(nextCtrl.RequeueAfterRelease)
 		}
 		sfBool6 := sfBool5
 		if sfBool6 {
-			sfBool6 = actorrt.SetLen(nextCtrl.PendingReleases) == 1
+			sfBool6 = !(nextCtrl.WaitForHumanAfterRelease)
 		}
 		sfBool7 := sfBool6
 		if sfBool7 {
-			sfBool7 = actorrt.SetHas(nextCtrl.PendingReleases, "l1")
+			sfBool7 = actorrt.SetLen(nextCtrl.PendingReleases) == 1
 		}
-		if !(sfBool7) {
+		sfBool8 := sfBool7
+		if sfBool8 {
+			sfBool8 = actorrt.SetHas(nextCtrl.PendingReleases, "l1")
+		}
+		if !(sfBool8) {
 			a.turnMu.Unlock()
 			// Firewall: discard every staged byte so the rejected branch leaves no residue.
 			sm.Flush(ctx)
@@ -1084,23 +1278,23 @@ func (a *TaskActor) ConfirmRelease(ctx context.Context, req *tasktypes.ConfirmRe
 		nextCtrl.WaitForHumanAfterRelease = false
 		dirty = true
 	case TaskReleaseRequeued:
-		sfBool8 := nextCtrl.Status == "PAUSING"
-		if sfBool8 {
-			sfBool8 = nextCtrl.RequeueAfterRelease
-		}
-		sfBool9 := sfBool8
+		sfBool9 := nextCtrl.Status == "PAUSING"
 		if sfBool9 {
-			sfBool9 = !(nextCtrl.WaitForHumanAfterRelease)
+			sfBool9 = nextCtrl.RequeueAfterRelease
 		}
 		sfBool10 := sfBool9
 		if sfBool10 {
-			sfBool10 = actorrt.SetLen(nextCtrl.PendingReleases) == 1
+			sfBool10 = !(nextCtrl.WaitForHumanAfterRelease)
 		}
 		sfBool11 := sfBool10
 		if sfBool11 {
-			sfBool11 = actorrt.SetHas(nextCtrl.PendingReleases, "l1")
+			sfBool11 = actorrt.SetLen(nextCtrl.PendingReleases) == 1
 		}
-		if !(sfBool11) {
+		sfBool12 := sfBool11
+		if sfBool12 {
+			sfBool12 = actorrt.SetHas(nextCtrl.PendingReleases, "l1")
+		}
+		if !(sfBool12) {
 			a.turnMu.Unlock()
 			// Firewall: discard every staged byte so the rejected branch leaves no residue.
 			sm.Flush(ctx)
@@ -1128,7 +1322,7 @@ func (a *TaskActor) ConfirmRelease(ctx context.Context, req *tasktypes.ConfirmRe
 	if err := a.flushOutbox(ctx, sm); err != nil {
 		return nil, err
 	}
-	return sfResp13, nil
+	return sfResp15, nil
 }
 
 // RetryQueues handles one RetryQueues turn on this actor instance.
@@ -1149,19 +1343,19 @@ func (a *TaskActor) RetryQueues(ctx context.Context, req *tasktypes.RetryQueuesR
 	nextOutbox := env0.Outbox
 	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
-	sfDomIn14, sfCloneErr14 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr14 != nil {
+	sfDomIn16, sfCloneErr16 := actorrt.CloneDomain(nextDom)
+	if sfCloneErr16 != nil {
 		a.turnMu.Unlock()
-		return nil, sfCloneErr14
+		return nil, sfCloneErr16
 	}
-	sfDom14, sfOut14, sfResp14, sfErr14 := a.logic.RetryQueues(prevCtrl, sfDomIn14, req)
-	if sfErr14 != nil {
+	sfDom16, sfOut16, sfResp16, sfErr16 := a.logic.RetryQueues(prevCtrl, sfDomIn16, req)
+	if sfErr16 != nil {
 		a.turnMu.Unlock()
-		return nil, sfErr14
+		return nil, sfErr16
 	}
-	nextDom = sfDom14
+	nextDom = sfDom16
 	dirty = true
-	outcome := sfOut14
+	outcome := sfOut16
 	switch outcome {
 	case TaskSweepApplied:
 	case TaskSweepIdle:
@@ -1177,7 +1371,7 @@ func (a *TaskActor) RetryQueues(ctx context.Context, req *tasktypes.RetryQueuesR
 	if err := a.flushOutbox(ctx, sm); err != nil {
 		return nil, err
 	}
-	return sfResp14, nil
+	return sfResp16, nil
 }
 
 // GetTask handles one GetTask turn on this actor instance.

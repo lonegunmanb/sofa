@@ -20,6 +20,7 @@ func Project(st State, req tasktypes.GetTaskReq) *tasktypes.GetTaskResp {
 		Spec:              cloneSpec(rec.Spec),
 		LeaseID:           rec.LeaseID,
 		LeaseKey:          rec.LeaseKey,
+		PendingClaimKey:   rec.PendingClaimKey,
 		ProcessID:         rec.ProcessID,
 		AppID:             rec.AppID,
 		ManualPaused:      rec.ManualPaused,

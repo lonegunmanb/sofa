@@ -85,11 +85,27 @@ type ClaimOutcome string
 
 // ClaimOutcome values.
 const (
-	ClaimGranted      ClaimOutcome = "granted"
-	ClaimIdempotent   ClaimOutcome = "idempotent"
-	ClaimQueued       ClaimOutcome = "queued"
-	ClaimDrainBlocked ClaimOutcome = "drain_blocked"
-	ClaimRejected     ClaimOutcome = "rejected"
+	ClaimGranted ClaimOutcome = "granted"
+	// ClaimGrantedDraining is a grant that left another claim's drain
+	// reservation untouched because the granted claim did not own it.
+	ClaimGrantedDraining ClaimOutcome = "granted_draining"
+	ClaimIdempotent      ClaimOutcome = "idempotent"
+	ClaimQueued          ClaimOutcome = "queued"
+	// ClaimQueuedReserved is a queued claim that owns the post-transition drain
+	// reservation (including a superseding generation that replaced the head).
+	ClaimQueuedReserved ClaimOutcome = "queued_reserved"
+	// ClaimQueuedNoDrain is a queued claim that left no active reservation
+	// because the stale reservation expired during the same turn.
+	ClaimQueuedNoDrain ClaimOutcome = "queued_no_drain"
+	ClaimDrainBlocked  ClaimOutcome = "drain_blocked"
+	ClaimRejected      ClaimOutcome = "rejected"
+	// ClaimRejectedDrainCleared is a rejection whose reconcile pass expired the
+	// previous drain reservation.
+	ClaimRejectedDrainCleared ClaimOutcome = "rejected_drain_cleared"
+	// ClaimRejectedDrainRetargeted is a rejection (superseded generation) whose
+	// reconcile pass moved the reservation to another queued claim named by
+	// req.LeaseKey.
+	ClaimRejectedDrainRetargeted ClaimOutcome = "rejected_drain_retargeted"
 	// ClaimNoFit is the NoQueue short-probe verdict: the claim matched no worker
 	// and, because the caller opted out of queueing, nothing at all was written.
 	ClaimNoFit ClaimOutcome = "no_fit"
@@ -102,6 +118,9 @@ type ReleaseOutcome string
 const (
 	ReleaseFreed       ReleaseOutcome = "freed"
 	ReleaseReservation ReleaseOutcome = "reservation"
+	// ReleaseReservationRetargeted is a reservation release that handed the
+	// drain to the next eligible queued claim named by req.LeaseKey.
+	ReleaseReservationRetargeted ReleaseOutcome = "reservation_retargeted"
 	// ReleaseClosed is the third closure path: no live lease and no queued reservation
 	// matched, yet the release still records the ClosedClaims tombstone.
 	ReleaseClosed       ReleaseOutcome = "closed"
@@ -293,11 +312,21 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 			actorspec.MapSet(&ctrl.ClaimHeld, req.LeaseKey, true)
 			actorspec.MapSet(&ctrl.ClaimWorker, req.LeaseKey, workerID)
 		}
-		if ctrl.DrainActive && ctrl.DrainHolder == req.LeaseKey {
+		if ctrl.DrainActive {
+			// The granted claim owned the reservation (or no drain survives in the
+			// post-domain state), so the projection clears the reservation.
 			ctrl.DrainPhase = "IDLE"
 			ctrl.DrainActive = false
 			ctrl.DrainHolder = "none"
 			ctrl.DrainEpoch = ctrl.DrainEpoch + 1
+		}
+	case ClaimGrantedDraining:
+		// An independent grant while another claim's drain reservation is still
+		// active must leave that reservation persisted exactly as the domain kept it.
+		if !ctrl.ClaimHeld[req.LeaseKey] && ctrl.DrainHolder != req.LeaseKey && actorspec.SetLen(ctrl.ReadyWorkers) > 0 {
+			workerID := actorspec.SetPeek(ctrl.ReadyWorkers)
+			actorspec.MapSet(&ctrl.ClaimHeld, req.LeaseKey, true)
+			actorspec.MapSet(&ctrl.ClaimWorker, req.LeaseKey, workerID)
 		}
 	case ClaimIdempotent:
 		if ctrl.ClaimHeld[req.LeaseKey] {
@@ -311,13 +340,36 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 			workerID := actorspec.SetPeek(ctrl.ReadyWorkers)
 			actorspec.MapSet(&ctrl.ClaimHeld, req.LeaseKey, true)
 			actorspec.MapSet(&ctrl.ClaimWorker, req.LeaseKey, workerID)
+			if ctrl.DrainActive && ctrl.DrainHolder == req.LeaseKey {
+				ctrl.DrainPhase = "IDLE"
+				ctrl.DrainActive = false
+				ctrl.DrainHolder = "none"
+				ctrl.DrainEpoch = ctrl.DrainEpoch + 1
+			}
 		}
 	case ClaimQueued:
-		ctrl.DrainPhase = "RESERVED"
-		ctrl.DrainActive = true
-		ctrl.DrainHolder = req.LeaseKey
-		ctrl.DrainEpoch = ctrl.DrainEpoch + 1
-		s.ScheduleReminder("process-liveness-probe", time.Minute, ctrl.DrainEpoch)
+		// Queueing behind an existing reservation must never steal it from the
+		// claim the domain is actually reserving capacity for.
+	case ClaimQueuedReserved, ClaimRejectedDrainRetargeted:
+		// The incoming claim is the post-domain drain holder, whether it became
+		// the new head, superseded a previous generation while the pool stayed full,
+		// or a rejected retry retargeted the reservation.
+		if !ctrl.ClaimHeld[req.LeaseKey] && (!ctrl.DrainActive || ctrl.DrainHolder != req.LeaseKey) {
+			ctrl.DrainPhase = "RESERVED"
+			ctrl.DrainActive = true
+			ctrl.DrainHolder = req.LeaseKey
+			ctrl.DrainEpoch = ctrl.DrainEpoch + 1
+			s.ScheduleReminder("process-liveness-probe", time.Minute, ctrl.DrainEpoch)
+		}
+	case ClaimQueuedNoDrain, ClaimRejectedDrainCleared:
+		// The stale reservation expired during this turn or was explicitly cleared,
+		// so the persisted reservation must be cleared too.
+		if ctrl.DrainActive {
+			ctrl.DrainPhase = "IDLE"
+			ctrl.DrainActive = false
+			ctrl.DrainHolder = "none"
+			ctrl.DrainEpoch = ctrl.DrainEpoch + 1
+		}
 	case ClaimDrainBlocked:
 		if ctrl.DrainActive && ctrl.DrainHolder == req.LeaseKey {
 			ctrl.DrainPhase = "IDLE"
@@ -351,11 +403,23 @@ func OnReleaseSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req
 		actorspec.MapDelete(&ctrl.ClaimHeld, req.LeaseKey, false)
 		actorspec.MapDelete(&ctrl.ClaimWorker, req.LeaseKey, "none")
 	case ReleaseReservation:
-		ctrl.DrainPhase = "IDLE"
-		ctrl.DrainActive = false
-		ctrl.DrainHolder = "none"
-		ctrl.DrainEpoch = ctrl.DrainEpoch + 1
+		if ctrl.DrainActive && ctrl.DrainHolder == req.LeaseKey {
+			ctrl.DrainPhase = "IDLE"
+			ctrl.DrainActive = false
+			ctrl.DrainHolder = "none"
+			ctrl.DrainEpoch = ctrl.DrainEpoch + 1
+		}
 		actorspec.MapDelete(&ctrl.ClaimHeld, req.LeaseKey, false)
+	case ReleaseReservationRetargeted:
+		// The domain handed the reservation to the next eligible queued claim
+		// carried in req.LeaseKey, so the projection follows that new holder.
+		if !ctrl.ClaimHeld[req.LeaseKey] && (!ctrl.DrainActive || ctrl.DrainHolder != req.LeaseKey) {
+			ctrl.DrainPhase = "RESERVED"
+			ctrl.DrainActive = true
+			ctrl.DrainHolder = req.LeaseKey
+			ctrl.DrainEpoch = ctrl.DrainEpoch + 1
+			s.ScheduleReminder("process-liveness-probe", time.Minute, ctrl.DrainEpoch)
+		}
 	case ReleaseClosed:
 		// Early closure of a claim that never reached Leases or PendingQueue still
 		// tombstones the key, exactly like the other two paths.
@@ -483,6 +547,15 @@ func Inv_DeadWorkerZeroLoad(ctrl *RegistryCtrl) bool {
 // boolean twin never diverge.
 func Inv_ConsistentDrainState(ctrl *RegistryCtrl) bool {
 	return actorspec.Implies(ctrl.DrainPhase == "RESERVED", ctrl.DrainActive) && actorspec.Implies(ctrl.DrainActive, ctrl.DrainPhase == "RESERVED")
+}
+
+// Inv_DrainHolderNotLeased asserts ActiveDrain ownership is disjoint from live
+// leases: a drain reservation held for a queued pending claim can never remain
+// attached to a claim that has already been granted a slot, and a claim key
+// can never hold both a lease and a drain reservation at the same time.
+func Inv_DrainHolderNotLeased(ctrl *RegistryCtrl) bool {
+	return actorspec.Implies(ctrl.DrainHolder == "c1", !ctrl.ClaimHeld["c1"]) &&
+		actorspec.Implies(ctrl.DrainHolder == "c2", !ctrl.ClaimHeld["c2"])
 }
 
 // Live_DrainEventuallyClears asserts an open drain reservation is always

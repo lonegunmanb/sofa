@@ -208,7 +208,7 @@ ReportSuspect ==
 ClaimSlot ==
   \/ \E req_lease_key \in LeaseKeys :
      /\ (Cardinality(state.ready_workers) > 0)
-     /\ (state.drain_active /\ (state.drain_holder = req_lease_key))
+     /\ state.drain_active
      /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_holder = "none", !.drain_phase = "IDLE"], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
@@ -216,7 +216,7 @@ ClaimSlot ==
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
      /\ (Cardinality(state.ready_workers) > 0)
-     /\ ~((state.drain_active /\ (state.drain_holder = req_lease_key)))
+     /\ ~(state.drain_active)
      /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
@@ -224,7 +224,7 @@ ClaimSlot ==
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
      /\ ~((Cardinality(state.ready_workers) > 0))
-     /\ (state.drain_active /\ (state.drain_holder = req_lease_key))
+     /\ state.drain_active
      /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_holder = "none", !.drain_phase = "IDLE"], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
@@ -232,7 +232,21 @@ ClaimSlot ==
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
      /\ ~((Cardinality(state.ready_workers) > 0))
-     /\ ~((state.drain_active /\ (state.drain_holder = req_lease_key)))
+     /\ ~(state.drain_active)
+     /\ state' = CanonicalizeState(state, probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
@@ -257,6 +271,16 @@ ClaimSlot ==
   \/ \E req_lease_key \in LeaseKeys :
      /\ ~(state.claim_held[req_lease_key])
      /\ (Cardinality(state.ready_workers) > 0)
+     /\ (state.drain_active /\ (state.drain_holder = req_lease_key))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_holder = "none", !.drain_phase = "IDLE"], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     /\ ~(state.claim_held[req_lease_key])
+     /\ (Cardinality(state.ready_workers) > 0)
+     /\ ~((state.drain_active /\ (state.drain_holder = req_lease_key)))
      /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
@@ -271,9 +295,37 @@ ClaimSlot ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
+     /\ state' = CanonicalizeState(state, probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     /\ (~(state.claim_held[req_lease_key]) /\ ((~(state.drain_active) \/ (state.drain_holder # req_lease_key))))
      /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_holder = req_lease_key, !.drain_phase = "RESERVED"], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     /\ ~((~(state.claim_held[req_lease_key]) /\ ((~(state.drain_active) \/ (state.drain_holder # req_lease_key)))))
+     /\ state' = CanonicalizeState(state, probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     /\ state.drain_active
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_holder = "none", !.drain_phase = "IDLE"], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     /\ ~(state.drain_active)
+     /\ state' = CanonicalizeState(state, probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
@@ -311,7 +363,29 @@ ReleaseSlot ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
+     /\ (state.drain_active /\ (state.drain_holder = req_lease_key))
      /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_holder = "none", !.drain_phase = "IDLE"], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     /\ ~((state.drain_active /\ (state.drain_holder = req_lease_key)))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     /\ (~(state.claim_held[req_lease_key]) /\ ((~(state.drain_active) \/ (state.drain_holder # req_lease_key))))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_holder = req_lease_key, !.drain_phase = "RESERVED"], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     /\ ~((~(state.claim_held[req_lease_key]) /\ ((~(state.drain_active) \/ (state.drain_holder # req_lease_key)))))
+     /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
@@ -474,6 +548,8 @@ Inv_NoOversubscription == (((("w1" \in state.ready_workers)) => ((state.worker_m
 Inv_DeadWorkerZeroLoad == ((((state.worker_status["w1"] = "DEAD")) => (((state.worker_slots["w1"] = 0) /\ ~(("w1" \in state.ready_workers))))) /\ (((state.worker_status["w2"] = "DEAD")) => (((state.worker_slots["w2"] = 0) /\ ~(("w2" \in state.ready_workers))))))
 
 Inv_ConsistentDrainState == ((((state.drain_phase = "RESERVED")) => (state.drain_active)) /\ ((state.drain_active) => ((state.drain_phase = "RESERVED"))))
+
+Inv_DrainHolderNotLeased == ((((state.drain_holder = "c1")) => (~(state.claim_held["c1"]))) /\ (((state.drain_holder = "c2")) => (~(state.claim_held["c2"]))))
 
 Live_DrainEventuallyClears == ((state.drain_phase = "RESERVED")) ~> ((state.drain_phase = "IDLE"))
 

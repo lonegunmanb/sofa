@@ -69,6 +69,14 @@ func (f *waitFakeTaskClient) BindLease(context.Context, *task.BindLeaseReq) (*ta
 	return nil, errors.New("unexpected BindLease call")
 }
 
+func (f *waitFakeTaskClient) RecordPendingClaim(context.Context, *task.RecordPendingClaimReq) (*task.RecordPendingClaimResp, error) {
+	return nil, errors.New("unexpected RecordPendingClaim call")
+}
+
+func (f *waitFakeTaskClient) ClearPendingClaim(context.Context, *task.ClearPendingClaimReq) (*task.ClearPendingClaimResp, error) {
+	return nil, errors.New("unexpected ClearPendingClaim call")
+}
+
 func (f *waitFakeTaskClient) WorkerDead(context.Context, string, *task.WorkerDeadReq) (*task.WorkerDeadResp, error) {
 	return nil, errors.New("unexpected WorkerDead call")
 }

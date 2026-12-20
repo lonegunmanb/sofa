@@ -48,6 +48,7 @@ type trackedTask struct {
 	taskID           string
 	generation       uint64
 	claimSeq         uint64
+	attempt          uint64
 	leaseKey         string
 	issuedAt         time.Time
 	pending          bool
@@ -106,6 +107,7 @@ func (d *Dispatcher) TrackTask(taskID string, generation uint64) {
 	}
 	existing.generation = generation
 	existing.claimSeq = 1
+	existing.attempt = 0
 	existing.leaseKey = ""
 	existing.issuedAt = time.Time{}
 	existing.pending = false
@@ -183,8 +185,15 @@ func (d *Dispatcher) stepTask(ctx context.Context, taskID string) error {
 		return d.maybeRecoverStuckLaunch(ctx, taskID, taskResp)
 	}
 	d.clearLaunching(taskID)
-	snap = d.beginClaim(taskID, taskResp.Attempt)
+	snap = d.beginClaim(taskID, taskResp.Attempt, taskResp.PendingClaimKey)
 	claimReq := buildClaimRequest(snap, taskResp)
+	// The claim key is recorded on TaskActor BEFORE ClaimSlot so the task owns
+	// the durable release obligation across every registry outcome, including a
+	// lost ClaimSlot reply or a pause/cancel racing the admission.
+	if err := d.ensurePendingClaimRecorded(ctx, snap, claimReq); err != nil {
+		d.deferTask(taskID, d.interval())
+		return err
+	}
 	claimResp, err := d.Registry.ClaimSlot(ctx, claimReq)
 	if err != nil {
 		d.deferTask(taskID, d.interval())
@@ -266,6 +275,7 @@ func (d *Dispatcher) handleClaim(
 	claimResp *registry.ClaimSlotResp,
 ) error {
 	if claimResp == nil {
+		// Ambiguous reply: keep the task-owned durable pending key and retry.
 		d.deferTask(snap.taskID, d.interval())
 		return nil
 	}
@@ -273,6 +283,8 @@ func (d *Dispatcher) handleClaim(
 		return d.dispatchGranted(ctx, snap, taskResp, claimReq, claimResp)
 	}
 	if claimResp.Pending {
+		// The task already recorded the claim key before ClaimSlot; pause or
+		// cancel now owns a durable release obligation for it.
 		delay := claimResp.RetryAfter
 		if delay <= 0 {
 			delay = d.interval()
@@ -280,7 +292,56 @@ func (d *Dispatcher) handleClaim(
 		d.deferTask(snap.taskID, delay)
 		return nil
 	}
+	if err := d.clearPendingClaim(ctx, snap, claimReq.LeaseKey); err != nil {
+		d.deferTask(snap.taskID, d.interval())
+		return err
+	}
 	d.rotateClaim(snap.taskID, d.interval())
+	return nil
+}
+
+// ensurePendingClaimRecorded stores the claim key on TaskActor before any
+// ClaimSlot call. A transport error or rejection leaves the dispatcher on the
+// same key without touching the registry, so no admission can be orphaned.
+func (d *Dispatcher) ensurePendingClaimRecorded(ctx context.Context, snap trackedTask, claimReq *registry.ClaimSlotReq) error {
+	resp, err := d.Tasks.RecordPendingClaim(ctx, &task.RecordPendingClaimReq{
+		TaskID:     snap.taskID,
+		Generation: snap.generation,
+		LeaseKey:   claimReq.LeaseKey,
+	})
+	if err != nil {
+		return fmt.Errorf("nib server: dispatcher RecordPendingClaim %q: %w", snap.taskID, err)
+	}
+	if resp == nil || !resp.Accepted {
+		reason := "RecordPendingClaim rejected"
+		if resp != nil && resp.Reason != "" {
+			reason = resp.Reason
+		}
+		return errors.New("nib server: dispatcher RecordPendingClaim " + reason)
+	}
+	return nil
+}
+
+// clearPendingClaim drops a task-owned pending key after a definitive
+// non-pending ClaimSlot verdict. Any rejection means pause/cancel or another
+// lease already owns the obligation, so the dispatcher only defers on transport
+// errors and never revives an unowned key.
+func (d *Dispatcher) clearPendingClaim(ctx context.Context, snap trackedTask, leaseKey string) error {
+	resp, err := d.Tasks.ClearPendingClaim(ctx, &task.ClearPendingClaimReq{
+		TaskID:     snap.taskID,
+		Generation: snap.generation,
+		LeaseKey:   leaseKey,
+	})
+	if err != nil {
+		return fmt.Errorf("nib server: dispatcher ClearPendingClaim %q: %w", snap.taskID, err)
+	}
+	if resp == nil || !resp.Accepted {
+		reason := "ClearPendingClaim rejected"
+		if resp != nil && resp.Reason != "" {
+			reason = resp.Reason
+		}
+		return errors.New("nib server: dispatcher ClearPendingClaim " + reason)
+	}
 	return nil
 }
 
@@ -300,10 +361,28 @@ func (d *Dispatcher) dispatchGranted(
 		ProcessID:  claimResp.ProcessID,
 		AppID:      claimResp.AppID,
 	})
-	if bindErr != nil || bindResp == nil || !bindResp.Accepted {
+	if bindErr != nil {
+		// Ambiguous bind outcome: the task may have committed LAUNCHING with the
+		// lease or still hold the durable pending key. Keep the same key so the
+		// next tick observes the task and never orphans the registry claim.
+		d.deferTask(snap.taskID, d.interval())
+		return describeBindFailure(bindErr, nil)
+	}
+	if bindResp == nil || !bindResp.Accepted {
+		// Release the registry lease BEFORE clearing the task-owned pending key:
+		// if the release fails, the task keeps its durable release obligation so
+		// a pause/cancel racing this failure still converges.
 		releaseErr := d.releaseLease(ctx, claimResp.LeaseID, claimReq.LeaseKey)
+		if releaseErr != nil {
+			d.deferTask(snap.taskID, d.interval())
+			return errors.Join(describeBindFailure(nil, bindResp), releaseErr)
+		}
+		if clearErr := d.clearPendingClaim(ctx, snap, claimReq.LeaseKey); clearErr != nil {
+			d.deferTask(snap.taskID, d.interval())
+			return errors.Join(describeBindFailure(nil, bindResp), clearErr)
+		}
 		d.rotateClaim(snap.taskID, d.interval())
-		return errors.Join(describeBindFailure(bindErr, bindResp), releaseErr)
+		return describeBindFailure(nil, bindResp)
 	}
 	startReq := buildStartTaskReq(snap, taskResp, claimReq, claimResp, bindResp.Attempt)
 	startResp, startErr := d.startTask(ctx, claimResp.AppID, startReq)
@@ -478,15 +557,25 @@ func (d *Dispatcher) dueSnapshot(taskID string) (trackedTask, bool) {
 	return *task, true
 }
 
-func (d *Dispatcher) beginClaim(taskID string, attempt uint64) trackedTask {
+func (d *Dispatcher) beginClaim(taskID string, attempt uint64, existingKey string) trackedTask {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	tracked, ok := d.tracked[taskID]
 	if !ok {
 		return trackedTask{taskID: taskID}
 	}
-	if !tracked.pending || tracked.leaseKey == "" {
+	if existingKey != "" && existingKey != tracked.leaseKey {
+		// Adopt the key the task still owns durably (for example after a
+		// dispatcher restart) so the registry claim and the task key never drift.
 		tracked.pending = true
+		tracked.leaseKey = existingKey
+		tracked.attempt = attempt
+		tracked.issuedAt = d.clock()
+		return *tracked
+	}
+	if !tracked.pending || tracked.leaseKey == "" || tracked.attempt != attempt {
+		tracked.pending = true
+		tracked.attempt = attempt
 		tracked.leaseKey = fmt.Sprintf("%s|g%d|a%d|c%d", tracked.taskID, tracked.generation, attempt, tracked.claimSeq)
 		tracked.issuedAt = d.clock()
 	}
@@ -508,6 +597,7 @@ func (d *Dispatcher) rotateClaim(taskID string, delay time.Duration) {
 	d.mu.Lock()
 	if tracked, ok := d.tracked[taskID]; ok {
 		tracked.claimSeq++
+		tracked.attempt = 0
 		tracked.pending = false
 		tracked.leaseKey = ""
 		tracked.issuedAt = time.Time{}
