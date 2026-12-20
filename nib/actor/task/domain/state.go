@@ -16,6 +16,7 @@ type TaskRecord struct {
 	Attempt                  uint64                    `json:"attempt"`
 	LeaseID                  string                    `json:"lease_id,omitempty"`
 	LeaseKey                 string                    `json:"lease_key,omitempty"`
+	PendingClaimKey          string                    `json:"pending_claim_key,omitempty"`
 	ProcessID                string                    `json:"process_id,omitempty"`
 	AppID                    string                    `json:"app_id,omitempty"`
 	CheckpointSeq            uint64                    `json:"checkpoint_seq,omitempty"`
@@ -49,13 +50,54 @@ type State struct {
 }
 
 // clearTaskLease drops the active lease identity along with the worker attribution
-// captured when the lease was bound.
+// captured when the lease was bound and any pending registry claim key.
 func clearTaskLease(rec *TaskRecord) {
 	if rec == nil {
 		return
 	}
 	rec.LeaseID, rec.LeaseKey = "", ""
 	rec.ProcessID, rec.AppID = "", ""
+	rec.PendingClaimKey = ""
+}
+
+// enqueueRelease appends one deduplicated durable release obligation.
+func enqueueRelease(st *State, rel tasktypes.PendingRelease) {
+	if st == nil || (rel.LeaseID == "" && rel.LeaseKey == "") {
+		return
+	}
+	for _, existing := range st.PendingReleases {
+		if rel.LeaseKey != "" && existing.LeaseKey == rel.LeaseKey {
+			return
+		}
+		if rel.LeaseID != "" && existing.LeaseID == rel.LeaseID {
+			return
+		}
+	}
+	st.PendingReleases = append(st.PendingReleases, rel)
+}
+
+// releaseActiveClaim queues durable release obligations for the active lease
+// and/or queued pending claim, then clears both from the record. It returns true
+// when at least one release obligation was recorded.
+func releaseActiveClaim(st *State, rec *TaskRecord, now time.Time) bool {
+	if st == nil || rec == nil {
+		return false
+	}
+	released := false
+	if rec.LeaseID != "" || rec.LeaseKey != "" {
+		enqueueRelease(st, tasktypes.PendingRelease{
+			LeaseID: rec.LeaseID, LeaseKey: rec.LeaseKey, RequestedAt: now.UTC(),
+		})
+		released = true
+	}
+	if rec.PendingClaimKey != "" && rec.PendingClaimKey != rec.LeaseKey {
+		enqueueRelease(st, tasktypes.PendingRelease{
+			LeaseKey: rec.PendingClaimKey, RequestedAt: now.UTC(),
+		})
+		released = true
+	}
+	clearTaskLease(rec)
+	return released
 }
 
 // NewState returns an empty domain document.

@@ -104,6 +104,26 @@ func (l *TaskLogic) BindLease(_ TaskCtrl, dom TaskDomain, req *tasktypes.BindLea
 	}
 }
 
+// RecordPendingClaim stores the queued registry claim key before any lease is
+// granted so a pause or cancel can release it.
+func (l *TaskLogic) RecordPendingClaim(_ TaskCtrl, dom TaskDomain, req *tasktypes.RecordPendingClaimReq) (TaskDomain, RecordPendingClaimOutcome, *tasktypes.RecordPendingClaimResp, error) {
+	verdict, resp := taskdomain.RecordPendingClaim(&dom, req, l.clock())
+	if verdict == taskdomain.RecordPendingClaimAccepted {
+		return dom, RecordPendingClaimAccepted, resp, nil
+	}
+	return dom, RecordPendingClaimRejected, resp, nil
+}
+
+// ClearPendingClaim drops a recorded pending claim key that was never admitted
+// to the registry queue.
+func (l *TaskLogic) ClearPendingClaim(_ TaskCtrl, dom TaskDomain, req *tasktypes.ClearPendingClaimReq) (TaskDomain, ClearPendingClaimOutcome, *tasktypes.ClearPendingClaimResp, error) {
+	verdict, resp := taskdomain.ClearPendingClaim(&dom, req, l.clock())
+	if verdict == taskdomain.ClearPendingClaimCleared {
+		return dom, ClearPendingClaimCleared, resp, nil
+	}
+	return dom, ClearPendingClaimRejected, resp, nil
+}
+
 // WorkerDead requeues a task whose active worker lease was declared DEAD.
 func (l *TaskLogic) WorkerDead(_ TaskCtrl, dom TaskDomain, req *tasktypes.WorkerDeadReq) (TaskDomain, WorkerDeadOutcome, *tasktypes.WorkerDeadResp, error) {
 	verdict, resp := taskdomain.WorkerDead(&dom, req, l.clock())

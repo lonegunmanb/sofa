@@ -186,6 +186,30 @@ func (c DaprTaskClient) BindLease(ctx context.Context, req *task.BindLeaseReq) (
 	return &resp, nil
 }
 
+// RecordPendingClaim implements TaskClient.
+func (c DaprTaskClient) RecordPendingClaim(ctx context.Context, req *task.RecordPendingClaimReq) (*task.RecordPendingClaimResp, error) {
+	if req == nil {
+		return nil, errors.New("nib server: RecordPendingClaim request is nil")
+	}
+	var resp task.RecordPendingClaimResp
+	if err := c.invoke(ctx, req.TaskID, "RecordPendingClaim", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// ClearPendingClaim implements TaskClient.
+func (c DaprTaskClient) ClearPendingClaim(ctx context.Context, req *task.ClearPendingClaimReq) (*task.ClearPendingClaimResp, error) {
+	if req == nil {
+		return nil, errors.New("nib server: ClearPendingClaim request is nil")
+	}
+	var resp task.ClearPendingClaimResp
+	if err := c.invoke(ctx, req.TaskID, "ClearPendingClaim", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 // WorkerDead implements TaskClient.
 func (c DaprTaskClient) WorkerDead(ctx context.Context, taskID string, req *task.WorkerDeadReq) (*task.WorkerDeadResp, error) {
 	if strings.TrimSpace(taskID) == "" || req == nil {

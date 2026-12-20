@@ -101,18 +101,22 @@ type fakeTaskClient struct {
 	decisionFn func(context.Context, *task.SubmitDecisionReq) (*task.SubmitDecisionResp, error)
 	waitFn     func(context.Context, *task.WaitHumanReq) (*task.WaitHumanResp, error)
 	bindFn     func(context.Context, *task.BindLeaseReq) (*task.BindLeaseResp, error)
+	pendingFn  func(context.Context, *task.RecordPendingClaimReq) (*task.RecordPendingClaimResp, error)
+	clearFn    func(context.Context, *task.ClearPendingClaimReq) (*task.ClearPendingClaimResp, error)
 	deadFn     func(context.Context, string, *task.WorkerDeadReq) (*task.WorkerDeadResp, error)
 
-	submits   []task.SubmitTaskReq
-	gets      []task.GetTaskReq
-	pauses    []task.PauseTaskReq
-	resumes   []task.ResumeTaskReq
-	cancels   []task.CancelTaskReq
-	acks      []task.AckTaskTerminalReq
-	decisions []task.SubmitDecisionReq
-	waits     []task.WaitHumanReq
-	binds     []task.BindLeaseReq
-	deads     []task.WorkerDeadReq
+	submits       []task.SubmitTaskReq
+	gets          []task.GetTaskReq
+	pauses        []task.PauseTaskReq
+	resumes       []task.ResumeTaskReq
+	cancels       []task.CancelTaskReq
+	acks          []task.AckTaskTerminalReq
+	decisions     []task.SubmitDecisionReq
+	waits         []task.WaitHumanReq
+	binds         []task.BindLeaseReq
+	pendingClaims []task.RecordPendingClaimReq
+	clears        []task.ClearPendingClaimReq
+	deads         []task.WorkerDeadReq
 }
 
 func (f *fakeTaskClient) SubmitTask(ctx context.Context, req *task.SubmitTaskReq) (*task.SubmitTaskResp, error) {
@@ -217,6 +221,28 @@ func (f *fakeTaskClient) BindLease(ctx context.Context, req *task.BindLeaseReq) 
 		return fn(ctx, req)
 	}
 	return &task.BindLeaseResp{Accepted: true, Attempt: req.Attempt}, nil
+}
+
+func (f *fakeTaskClient) RecordPendingClaim(ctx context.Context, req *task.RecordPendingClaimReq) (*task.RecordPendingClaimResp, error) {
+	f.mu.Lock()
+	f.pendingClaims = append(f.pendingClaims, *req)
+	fn := f.pendingFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, req)
+	}
+	return &task.RecordPendingClaimResp{Accepted: true}, nil
+}
+
+func (f *fakeTaskClient) ClearPendingClaim(ctx context.Context, req *task.ClearPendingClaimReq) (*task.ClearPendingClaimResp, error) {
+	f.mu.Lock()
+	f.clears = append(f.clears, *req)
+	fn := f.clearFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, req)
+	}
+	return &task.ClearPendingClaimResp{Accepted: true}, nil
 }
 
 func (f *fakeTaskClient) WorkerDead(ctx context.Context, taskID string, req *task.WorkerDeadReq) (*task.WorkerDeadResp, error) {

@@ -1320,6 +1320,14 @@ func (c *nibTestServerTaskClient) BindLease(context.Context, *task.BindLeaseReq)
 	return &task.BindLeaseResp{}, nil
 }
 
+func (c *nibTestServerTaskClient) RecordPendingClaim(context.Context, *task.RecordPendingClaimReq) (*task.RecordPendingClaimResp, error) {
+	return &task.RecordPendingClaimResp{Accepted: true}, nil
+}
+
+func (c *nibTestServerTaskClient) ClearPendingClaim(context.Context, *task.ClearPendingClaimReq) (*task.ClearPendingClaimResp, error) {
+	return &task.ClearPendingClaimResp{Accepted: true}, nil
+}
+
 func (c *nibTestServerTaskClient) WorkerDead(context.Context, string, *task.WorkerDeadReq) (*task.WorkerDeadResp, error) {
 	return &task.WorkerDeadResp{}, nil
 }

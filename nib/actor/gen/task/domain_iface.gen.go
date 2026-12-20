@@ -11,6 +11,7 @@ type TaskCtrl struct {
 	Status                   string   `tla:"kind=Scalar, values={QUEUED,CLAIMING,LAUNCHING,RUNNING,WAITING_HUMAN,DECISION_ANSWERED,PAUSING,PAUSED,SUCCEEDED,FAILED,CANCELED}, desc=Closed task lifecycle" json:"status,omitempty"`
 	Attempt                  uint64   `tla:"kind=Scalar, desc=Monotonic attempt generation" json:"attempt,omitempty"`
 	LeaseHeld                bool     `tla:"kind=Scalar, desc=Whether the active attempt holds a lease" json:"lease_held,omitempty"`
+	ClaimPending             bool     `tla:"kind=Scalar, desc=Whether a queued registry claim awaits a lease grant" json:"claim_pending,omitempty"`
 	CheckpointSeq            uint64   `tla:"kind=Scalar, desc=Monotonic checkpoint sequence" json:"checkpoint_seq,omitempty"`
 	ControlVersion           uint64   `tla:"kind=Scalar, desc=Applied upper-layer control version" json:"control_version,omitempty"`
 	DecisionID               string   `tla:"kind=Scalar, values={none,d1}, desc=Pending human decision binding" json:"decision_id,omitempty"`
@@ -76,6 +77,22 @@ const (
 	BindAccepted  BindOutcome = "accepted"
 	BindDuplicate BindOutcome = "duplicate"
 	BindRejected  BindOutcome = "rejected"
+)
+
+// RecordPendingClaimOutcome is the generated spec-local outcome enum.
+type RecordPendingClaimOutcome string
+
+const (
+	RecordPendingClaimAccepted RecordPendingClaimOutcome = "accepted"
+	RecordPendingClaimRejected RecordPendingClaimOutcome = "rejected"
+)
+
+// ClearPendingClaimOutcome is the generated spec-local outcome enum.
+type ClearPendingClaimOutcome string
+
+const (
+	ClearPendingClaimCleared  ClearPendingClaimOutcome = "cleared"
+	ClearPendingClaimRejected ClearPendingClaimOutcome = "rejected"
 )
 
 // WorkerDeadOutcome is the generated spec-local outcome enum.
@@ -171,6 +188,8 @@ type TaskDomainLogic interface {
 	Checkpoint(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.CheckpointReq) (TaskDomain, CheckpointOutcome, *tasktypes.CheckpointResp, error)
 	StartExecution(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.StartExecutionReq) (TaskDomain, StartExecutionOutcome, *tasktypes.StartExecutionResp, error)
 	BindLease(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.BindLeaseReq) (TaskDomain, BindOutcome, *tasktypes.BindLeaseResp, error)
+	RecordPendingClaim(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.RecordPendingClaimReq) (TaskDomain, RecordPendingClaimOutcome, *tasktypes.RecordPendingClaimResp, error)
+	ClearPendingClaim(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.ClearPendingClaimReq) (TaskDomain, ClearPendingClaimOutcome, *tasktypes.ClearPendingClaimResp, error)
 	WorkerDead(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.WorkerDeadReq) (TaskDomain, WorkerDeadOutcome, *tasktypes.WorkerDeadResp, error)
 	CompleteTask(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.CompleteTaskReq) (TaskDomain, CompleteOutcome, *tasktypes.CompleteTaskResp, error)
 	SubmitDecision(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.SubmitDecisionReq) (TaskDomain, DecisionOutcome, *tasktypes.SubmitDecisionResp, error)

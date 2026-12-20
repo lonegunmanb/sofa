@@ -2,6 +2,7 @@ package registry
 
 import (
 	"errors"
+	"strings"
 	"time"
 
 	regtypes "github.com/lonegunmanb/sofa/nib/actor/registry"
@@ -161,19 +162,20 @@ func (l *RegistryLogic) Suspect(_ RegistryCtrl, dom RegistryDomain, req *regtype
 }
 
 // ClaimSlot places one slot lease, queueing the claim when it cannot be placed.
-func (l *RegistryLogic) ClaimSlot(_ RegistryCtrl, dom RegistryDomain, req *regtypes.ClaimSlotReq) (RegistryDomain, ClaimOutcome, *regtypes.ClaimSlotResp, error) {
+func (l *RegistryLogic) ClaimSlot(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ClaimSlotReq) (RegistryDomain, ClaimOutcome, *regtypes.ClaimSlotResp, error) {
 	verdict, resp, err := registrydomain.Claim(&dom, l.Policy(), req, l.clock())
 	if err != nil {
 		return dom, ClaimRejected, nil, err
 	}
 	l.stageEvents(&dom)
+	leaseKey := strings.TrimSpace(req.LeaseKey)
 	switch verdict {
 	case registrydomain.ClaimGranted:
-		return dom, ClaimGranted, resp, nil
+		return dom, claimGrantedOutcome(&dom, leaseKey), resp, nil
 	case registrydomain.ClaimIdempotent:
 		return dom, ClaimIdempotent, resp, nil
 	case registrydomain.ClaimQueued:
-		return dom, ClaimQueued, resp, nil
+		return dom, claimQueuedOutcome(&dom, leaseKey), resp, nil
 	case registrydomain.ClaimDrainBlocked:
 		return dom, ClaimDrainBlocked, resp, nil
 	case registrydomain.ClaimNoFit:
@@ -181,8 +183,48 @@ func (l *RegistryLogic) ClaimSlot(_ RegistryCtrl, dom RegistryDomain, req *regty
 		// reserved and nothing was written.
 		return dom, ClaimNoFit, resp, nil
 	default:
-		return dom, ClaimRejected, resp, nil
+		return dom, claimRejectedOutcome(ctrl, &dom, req), resp, nil
 	}
+}
+
+// claimGrantedOutcome reports whether the domain kept another claim's drain
+// reservation alive across this grant.
+func claimGrantedOutcome(dom *RegistryDomain, leaseKey string) ClaimOutcome {
+	if dom.ActiveDrain != nil && dom.ActiveDrain.LeaseKey != leaseKey {
+		return ClaimGrantedDraining
+	}
+	return ClaimGranted
+}
+
+// claimQueuedOutcome reports the actual post-transition drain ownership so the
+// control projection mirrors the domain instead of guessing from the verdict.
+func claimQueuedOutcome(dom *RegistryDomain, leaseKey string) ClaimOutcome {
+	if dom.ActiveDrain == nil {
+		return ClaimQueuedNoDrain
+	}
+	if dom.ActiveDrain.LeaseKey == leaseKey {
+		return ClaimQueuedReserved
+	}
+	return ClaimQueued
+}
+
+// claimRejectedOutcome detects a rejection whose reconcile pass cleared or
+// retargeted the drain reservation. A retargeted holder is handed to the
+// projection through req.LeaseKey because the branch names no other key.
+func claimRejectedOutcome(ctrl RegistryCtrl, dom *RegistryDomain, req *regtypes.ClaimSlotReq) ClaimOutcome {
+	if dom.ActiveDrain == nil {
+		if ctrl.DrainActive {
+			return ClaimRejectedDrainCleared
+		}
+		return ClaimRejected
+	}
+	holder := dom.ActiveDrain.LeaseKey
+	if holder == "" || holder == strings.TrimSpace(req.LeaseKey) ||
+		(ctrl.DrainActive && ctrl.DrainHolder == holder) {
+		return ClaimRejected
+	}
+	req.LeaseKey = holder
+	return ClaimRejectedDrainRetargeted
 }
 
 // ReleaseSlot frees a placement or gives back the drain reservation.
@@ -196,6 +238,10 @@ func (l *RegistryLogic) ReleaseSlot(_ RegistryCtrl, dom RegistryDomain, req *reg
 	case registrydomain.ReleaseFreed:
 		return dom, ReleaseFreed, resp, nil
 	case registrydomain.ReleaseReservation:
+		if dom.ActiveDrain != nil && dom.ActiveDrain.LeaseKey != strings.TrimSpace(req.LeaseKey) {
+			req.LeaseKey = dom.ActiveDrain.LeaseKey
+			return dom, ReleaseReservationRetargeted, resp, nil
+		}
 		return dom, ReleaseReservation, resp, nil
 	case registrydomain.ReleaseClosed:
 		return dom, ReleaseClosed, resp, nil

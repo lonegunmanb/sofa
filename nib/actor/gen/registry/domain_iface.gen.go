@@ -69,22 +69,28 @@ const (
 type ClaimOutcome string
 
 const (
-	ClaimGranted      ClaimOutcome = "granted"
-	ClaimIdempotent   ClaimOutcome = "idempotent"
-	ClaimQueued       ClaimOutcome = "queued"
-	ClaimDrainBlocked ClaimOutcome = "drain_blocked"
-	ClaimRejected     ClaimOutcome = "rejected"
-	ClaimNoFit        ClaimOutcome = "no_fit"
+	ClaimGranted                 ClaimOutcome = "granted"
+	ClaimGrantedDraining         ClaimOutcome = "granted_draining"
+	ClaimIdempotent              ClaimOutcome = "idempotent"
+	ClaimQueued                  ClaimOutcome = "queued"
+	ClaimQueuedReserved          ClaimOutcome = "queued_reserved"
+	ClaimQueuedNoDrain           ClaimOutcome = "queued_no_drain"
+	ClaimDrainBlocked            ClaimOutcome = "drain_blocked"
+	ClaimRejected                ClaimOutcome = "rejected"
+	ClaimRejectedDrainCleared    ClaimOutcome = "rejected_drain_cleared"
+	ClaimRejectedDrainRetargeted ClaimOutcome = "rejected_drain_retargeted"
+	ClaimNoFit                   ClaimOutcome = "no_fit"
 )
 
 // ReleaseOutcome is the generated spec-local outcome enum.
 type ReleaseOutcome string
 
 const (
-	ReleaseFreed        ReleaseOutcome = "freed"
-	ReleaseReservation  ReleaseOutcome = "reservation"
-	ReleaseClosed       ReleaseOutcome = "closed"
-	ReleaseAlreadyEmpty ReleaseOutcome = "already_empty"
+	ReleaseFreed                 ReleaseOutcome = "freed"
+	ReleaseReservation           ReleaseOutcome = "reservation"
+	ReleaseReservationRetargeted ReleaseOutcome = "reservation_retargeted"
+	ReleaseClosed                ReleaseOutcome = "closed"
+	ReleaseAlreadyEmpty          ReleaseOutcome = "already_empty"
 )
 
 // ProbeOutcome is the generated spec-local outcome enum.

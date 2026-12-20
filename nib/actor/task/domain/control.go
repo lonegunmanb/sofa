@@ -76,11 +76,8 @@ func WaitHuman(st *State, req *tasktypes.WaitHumanReq, now time.Time) (WaitHuman
 	if !isActiveTaskStatus(rec.Status) {
 		return WaitHumanRejected, &tasktypes.WaitHumanResp{Status: rec.Status, Reason: "task is not active"}
 	}
-	if rec.LeaseID != "" || rec.LeaseKey != "" {
-		st.PendingReleases = append(st.PendingReleases, tasktypes.PendingRelease{
-			LeaseID: rec.LeaseID, LeaseKey: rec.LeaseKey, RequestedAt: now.UTC(),
-		})
-		clearTaskLease(rec)
+	if rec.LeaseID != "" || rec.LeaseKey != "" || rec.PendingClaimKey != "" {
+		releaseActiveClaim(st, rec, now)
 	}
 	rec.Status = model.TaskStatusWaitingHuman
 	rec.PendingDecisionID = req.DecisionID
@@ -164,10 +161,7 @@ func WaitForHuman(st *State, req *tasktypes.WaitForHumanReq, now time.Time) (Wai
 	if rec.Status.IsTerminal() || rec.Status == model.TaskStatusPausing || rec.Status == model.TaskStatusPaused || isWaiting(rec.Status) {
 		return WaitHumanRejected, &tasktypes.WaitForHumanResp{Status: rec.Status, Reason: "task is not actively executing"}
 	}
-	st.PendingReleases = append(st.PendingReleases, tasktypes.PendingRelease{
-		LeaseID: rec.LeaseID, LeaseKey: rec.LeaseKey, RequestedAt: now.UTC(),
-	})
-	clearTaskLease(rec)
+	releaseActiveClaim(st, rec, now)
 	rec.Status = model.TaskStatusPausing
 	rec.RequeueAfterRelease = false
 	rec.WaitForHumanAfterRelease = true
@@ -223,15 +217,19 @@ func applyPause(rec *TaskRecord, st *State, version uint64, now time.Time) {
 	rec.WaitForHumanAfterRelease = false
 	rec.ManualPaused = true
 	rec.UpdatedAt = now.UTC()
-	if isWaiting(rec.Status) || rec.LeaseID == "" {
+	if isWaiting(rec.Status) {
 		rec.Status = model.TaskStatusPaused
 		return
 	}
-	st.PendingReleases = append(st.PendingReleases, tasktypes.PendingRelease{
-		LeaseID: rec.LeaseID, LeaseKey: rec.LeaseKey, RequestedAt: now.UTC(),
-	})
-	rec.Status = model.TaskStatusPausing
-	clearTaskLease(rec)
+	if rec.LeaseID != "" || rec.LeaseKey != "" || rec.PendingClaimKey != "" {
+		// A queued pending claim is still an outstanding registry obligation:
+		// enqueue its release and converge through PAUSING until ClosedClaims is
+		// confirmed, exactly like an active lease.
+		releaseActiveClaim(st, rec, now)
+		rec.Status = model.TaskStatusPausing
+		return
+	}
+	rec.Status = model.TaskStatusPaused
 }
 
 // Cancel terminates an active task or writes a pre-submit interception record.

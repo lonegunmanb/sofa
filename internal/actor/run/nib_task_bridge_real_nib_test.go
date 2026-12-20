@@ -221,6 +221,24 @@ func (s *domainTaskStore) BindLease(_ context.Context, req *task.BindLeaseReq) (
 	return resp, nil
 }
 
+func (s *domainTaskStore) RecordPendingClaim(_ context.Context, req *task.RecordPendingClaimReq) (*task.RecordPendingClaimResp, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state := s.states[req.TaskID]
+	_, resp := taskdomain.RecordPendingClaim(&state, req, s.now())
+	s.states[req.TaskID] = state
+	return resp, nil
+}
+
+func (s *domainTaskStore) ClearPendingClaim(_ context.Context, req *task.ClearPendingClaimReq) (*task.ClearPendingClaimResp, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state := s.states[req.TaskID]
+	_, resp := taskdomain.ClearPendingClaim(&state, req, s.now())
+	s.states[req.TaskID] = state
+	return resp, nil
+}
+
 func (s *domainTaskStore) WorkerDead(_ context.Context, taskID string, req *task.WorkerDeadReq) (*task.WorkerDeadResp, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

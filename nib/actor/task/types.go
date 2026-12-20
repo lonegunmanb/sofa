@@ -191,6 +191,21 @@ type SubmitDecisionResp struct {
 	Reason   string `json:"reason,omitempty"`
 }
 
+// RecordPendingClaimReq records the claim key a dispatcher queued in
+// ProcessRegistryActor before any lease is granted. It lets Pause/Cancel queue a
+// durable ReleaseSlot obligation for that pending claim.
+type RecordPendingClaimReq struct {
+	TaskID     string `json:"task_id"`
+	Generation uint64 `json:"generation"`
+	LeaseKey   string `json:"lease_key"`
+}
+
+// RecordPendingClaimResp reports whether the pending claim key was recorded.
+type RecordPendingClaimResp struct {
+	Accepted bool   `json:"accepted"`
+	Reason   string `json:"reason,omitempty"`
+}
+
 // WaitHumanReq parks an active task into WAITING_HUMAN bound to DecisionID.
 // Repeating the same DecisionID is idempotent.
 type WaitHumanReq struct {
@@ -328,6 +343,7 @@ type GetTaskResp struct {
 	Attempt           uint64           `json:"attempt,omitempty"`
 	LeaseID           string           `json:"lease_id,omitempty"`
 	LeaseKey          string           `json:"lease_key,omitempty"`
+	PendingClaimKey   string           `json:"pending_claim_key,omitempty"`
 	ProcessID         string           `json:"process_id,omitempty"`
 	AppID             string           `json:"app_id,omitempty"`
 	ManualPaused      bool             `json:"manual_paused,omitempty"`

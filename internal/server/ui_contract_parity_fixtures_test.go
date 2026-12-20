@@ -212,6 +212,14 @@ func (c *uiTaskClient) CompleteTask(_ context.Context, req *task.CompleteTaskReq
 	return &task.CompleteTaskResp{Accepted: true, Terminal: true}, nil
 }
 
+func (c *uiTaskClient) RecordPendingClaim(context.Context, *task.RecordPendingClaimReq) (*task.RecordPendingClaimResp, error) {
+	return &task.RecordPendingClaimResp{Accepted: true}, nil
+}
+
+func (c *uiTaskClient) ClearPendingClaim(context.Context, *task.ClearPendingClaimReq) (*task.ClearPendingClaimResp, error) {
+	return &task.ClearPendingClaimResp{Accepted: true}, nil
+}
+
 func (c *uiTaskClient) WorkerDead(context.Context, string, *task.WorkerDeadReq) (*task.WorkerDeadResp, error) {
 	return &task.WorkerDeadResp{}, nil
 }
