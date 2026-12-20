@@ -317,6 +317,15 @@ func (i DaprWorkerInvoker) AbortTask(ctx context.Context, appID string, req *wor
 	return &resp, nil
 }
 
+// EnqueueDecision implements WorkerInvoker.
+func (i DaprWorkerInvoker) EnqueueDecision(ctx context.Context, appID string, req *worker.EnqueueDecisionReq) (*worker.EnqueueDecisionResp, error) {
+	var resp worker.EnqueueDecisionResp
+	if err := i.invoke(ctx, appID, "enqueue_decision", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 var _ WorkerInvoker = DaprWorkerInvoker{}
 
 // DaprActorInvoker adapts Dapr actor invocation to the relay bridge.

@@ -215,6 +215,10 @@ type Server struct {
 	taskBridgeDone     chan struct{}
 	qcVerdictPersistMu sync.Mutex
 
+	boardDeliveryMu     sync.Mutex
+	boardDeliveryState  *nibBoardDeliveryState
+	boardDeliveryClosed bool
+
 	mu              sync.Mutex
 	started         bool
 	publicStarted   bool
@@ -793,6 +797,7 @@ func (s *Server) Start(ctx context.Context) error {
 		s.started = false
 		s.publicLn = nil
 		s.publicHTTP = nil
+		s.stopNibBoardDeliveryRetries()
 		return err
 	}
 
@@ -828,6 +833,9 @@ func (s *Server) startPublicLocked(ctx context.Context) error {
 	s.publicErr = pubErr
 	s.publicStarted = true
 	s.started = true
+	s.boardDeliveryMu.Lock()
+	s.boardDeliveryClosed = false
+	s.boardDeliveryMu.Unlock()
 	s.startNibTaskEventBridgeLocked()
 	return nil
 }
@@ -898,6 +906,7 @@ func (s *Server) StopPublic(ctx context.Context) error {
 			}
 		}
 	}
+	s.stopNibBoardDeliveryRetries()
 	return errors.Join(errs...)
 }
 
@@ -912,6 +921,7 @@ func (s *Server) Stop(ctx context.Context) error {
 		s.stopNibTaskEventBridge()
 		s.hub.Close()
 		s.closeMCP()
+		s.stopNibBoardDeliveryRetries()
 		return nil
 	}
 	pubHTTP := s.publicHTTP
@@ -947,6 +957,7 @@ func (s *Server) Stop(ctx context.Context) error {
 			}
 		}
 	}
+	s.stopNibBoardDeliveryRetries()
 
 	if hasInternal && internalSvc != nil {
 		if err := internalSvc.Stop(); err != nil {

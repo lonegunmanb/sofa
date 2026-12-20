@@ -89,6 +89,9 @@ type HumanInterjection struct {
 	Target              string       `json:"target,omitempty"`
 	WaitForConfirmation bool         `json:"wait_for_confirmation"`
 	Source              CallerSource `json:"source,omitempty"`
+	// Idempotent marks a replayable message whose delivery must be deduplicated per message ID and
+	// target role. Board retries set it from the worker decision's PreserveID flag.
+	Idempotent bool `json:"idempotent,omitempty"`
 }
 
 // Interjection target roles select which session of a node consumes an operator message. The Worker

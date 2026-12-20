@@ -295,6 +295,14 @@ func (i pauseHandlerWorkerInvoker) AbortTask(ctx context.Context, _ string, req 
 	return &resp, nil
 }
 
+func (i pauseHandlerWorkerInvoker) EnqueueDecision(ctx context.Context, _ string, req *worker.EnqueueDecisionReq) (*worker.EnqueueDecisionResp, error) {
+	var resp worker.EnqueueDecisionResp
+	if err := i.invoke(ctx, "/enqueue_decision", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 func TestPauseTaskFailedWorkerCheckpointKeepsLeaseAcrossRetry(t *testing.T) {
 	now := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
 	spec, state := submittedBoundTask(t, "run-worker-pause", "test.exec", now)

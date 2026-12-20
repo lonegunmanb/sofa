@@ -66,7 +66,7 @@ func TestIssue114_Adversarial(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got := publishedArtifactsFromRefs(tc.refs)
+			got := PublishedArtifactsFromRefs(tc.refs)
 			require.Equal(t, tc.want, got)
 		})
 	}

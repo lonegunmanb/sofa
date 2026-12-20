@@ -39,6 +39,7 @@ type WorkerInvoker interface {
 	StartTask(ctx context.Context, appID string, req *worker.StartTaskReq) (*worker.StartTaskResp, error)
 	PauseTask(ctx context.Context, appID string, req *worker.ControlTaskReq) (*worker.ControlTaskResp, error)
 	AbortTask(ctx context.Context, appID string, req *worker.ControlTaskReq) (*worker.ControlTaskResp, error)
+	EnqueueDecision(ctx context.Context, appID string, req *worker.EnqueueDecisionReq) (*worker.EnqueueDecisionResp, error)
 }
 
 // TaskTracker receives task ids that became claimable so a dispatcher can

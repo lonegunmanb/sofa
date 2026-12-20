@@ -619,6 +619,43 @@ func (w *TaskWorker) EnqueueDecision(taskID string, decision executor.Decision) 
 	return true
 }
 
+// enqueueDecisionForRequest routes one control-plane delivery to the exact
+// active attempt named by the request, rejecting ambiguous or stale targets.
+func (w *TaskWorker) enqueueDecisionForRequest(req EnqueueDecisionReq) bool {
+	if strings.TrimSpace(req.LeaseID) == "" && req.Generation == 0 && req.Attempt == 0 {
+		return w.EnqueueDecision(req.TaskID, req.Decision)
+	}
+	if w == nil || strings.TrimSpace(req.TaskID) == "" {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var match *activeTask
+	for _, act := range w.active {
+		if act == nil || act.assign.TaskID != req.TaskID {
+			continue
+		}
+		if req.Generation != 0 && act.assign.Generation != req.Generation {
+			continue
+		}
+		if req.Attempt != 0 && act.assign.Attempt != req.Attempt {
+			continue
+		}
+		if req.LeaseID != "" && act.assign.LeaseID != req.LeaseID {
+			continue
+		}
+		if match != nil {
+			return false
+		}
+		match = act
+	}
+	if match == nil {
+		return false
+	}
+	match.enqueueDecision(req.Decision)
+	return true
+}
+
 func (r *taskRuntime) Events() executor.EventSink {
 	if r.events == nil {
 		return nil

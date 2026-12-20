@@ -1397,6 +1397,28 @@ type attemptScopedControlPlane struct {
 	completed   uint64
 }
 
+// NewAttemptScopedControlPlane wraps base with attempt-scoped branch references and
+// owned checkpoint mirroring for one assigned task attempt.
+func NewAttemptScopedControlPlane(
+	base NodeControlPlane,
+	runID, nodeAddr, taskID string,
+	generation, attempt uint64,
+	decisions nibworker.DecisionClient,
+	checkpoints nibworker.CheckpointStore,
+	secrets nibworker.SecretAccess,
+) *attemptScopedControlPlane {
+	return &attemptScopedControlPlane{
+		NodeControlPlane: base,
+		scope:            newAttemptScope(generation, attempt).withOwnership(runID, nodeAddr),
+		runID:            runID,
+		nodeAddr:         nodeAddr,
+		taskID:           taskID,
+		decisions:        decisions,
+		checkpoints:      checkpoints,
+		secrets:          secrets,
+	}
+}
+
 func (c *attemptScopedControlPlane) RegisterCheckpointBranch(ctx context.Context, epoch uint64, repoURL, branch, baseSHA string) error {
 	scoped, err := c.scope.scopeOwnedBranchWrite(c.runID, c.nodeAddr, branch)
 	if err != nil {
@@ -1594,8 +1616,8 @@ func scrubDiary(secrets nibworker.SecretAccess, diary session.DiaryInput) sessio
 	}
 }
 
-func enqueueDecisionAnswer(cp NodeControlPlane, raw json.RawMessage, id, target string) error {
-	message := decisionAnswerMessage(raw)
+func enqueueDecisionAnswer(cp NodeControlPlane, decision nibworker.Decision, id, target string) error {
+	message := decisionAnswerMessage(decision.Answer)
 	if message == "" {
 		return nil
 	}
@@ -1608,10 +1630,21 @@ func enqueueDecisionAnswer(cp NodeControlPlane, raw json.RawMessage, id, target 
 	if target == "" {
 		target = session.InterjectionTargetWorker
 	}
+	normalized, err := session.NormalizeInterjectionTarget(target)
+	if err != nil {
+		return err
+	}
+	source := session.CallerSource{
+		Kind:       session.CallerKind(strings.TrimSpace(decision.SourceKind)),
+		ClientName: decision.SourceClientName,
+	}.Normalize()
 	return enqueuer.EnqueueInterjection(session.HumanInterjection{
-		ID:      id,
-		Message: message,
-		Target:  target,
+		ID:                  id,
+		Message:             message,
+		Target:              normalized,
+		WaitForConfirmation: decision.WaitForConfirmation,
+		Source:              source,
+		Idempotent:          decision.PreserveID,
 	})
 }
 
@@ -1648,7 +1681,10 @@ func drainRuntimeDecisions(ctx context.Context, client nibworker.DecisionClient,
 		if decisionTarget == "" {
 			decisionTarget = target
 		}
-		if err := enqueueDecisionAnswer(cp, decision.Answer, "decision-"+id, decisionTarget); err != nil {
+		if !decision.PreserveID {
+			id = "decision-" + id
+		}
+		if err := enqueueDecisionAnswer(cp, decision, id, decisionTarget); err != nil {
 			return err
 		}
 	}
@@ -2081,23 +2117,18 @@ func (e *SofaWorkerExecutor) resolveControlPlane(ctx context.Context, task nibwo
 		return nil, err
 	}
 	if extractArbitrationDirective(task.DecisionAnswer) == nil {
-		if err := enqueueDecisionAnswer(base, task.DecisionAnswer, "decision-"+task.TaskID, session.InterjectionTargetWorker); err != nil {
+		decision := nibworker.Decision{Answer: task.DecisionAnswer}
+		if err := enqueueDecisionAnswer(base, decision, "decision-"+task.TaskID, session.InterjectionTargetWorker); err != nil {
 			return nil, err
 		}
 	}
 	if err := drainRuntimeDecisions(ctx, rt.Decisions(), base, task.TaskID, session.InterjectionTargetWorker); err != nil {
 		return nil, err
 	}
-	return &attemptScopedControlPlane{
-		NodeControlPlane: base,
-		scope:            scope,
-		runID:            payload.RunID,
-		nodeAddr:         payload.NodeAddr,
-		taskID:           task.TaskID,
-		decisions:        rt.Decisions(),
-		checkpoints:      rt.Checkpoints(),
-		secrets:          secrets,
-	}, nil
+	return NewAttemptScopedControlPlane(
+		base, payload.RunID, payload.NodeAddr, task.TaskID,
+		scope.generation, scope.attempt, rt.Decisions(), rt.Checkpoints(), secrets,
+	), nil
 }
 
 func importAssignedCheckpoint(ctx context.Context, task nibworker.AssignedTask, rt nibworker.Runtime, base NodeControlPlane) error {

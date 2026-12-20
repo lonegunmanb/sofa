@@ -294,6 +294,10 @@ func (i *httpWorkerInvoker) AbortTask(context.Context, string, *worker.ControlTa
 	return &worker.ControlTaskResp{Accepted: true}, nil
 }
 
+func (i *httpWorkerInvoker) EnqueueDecision(context.Context, string, *worker.EnqueueDecisionReq) (*worker.EnqueueDecisionResp, error) {
+	return &worker.EnqueueDecisionResp{Accepted: true, Found: true}, nil
+}
+
 func TestHeterogeneousWorkersRouteByHandshakeSupportedExecutors(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

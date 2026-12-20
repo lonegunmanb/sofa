@@ -164,6 +164,59 @@ func (s *Server) handlePauseTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func (s *Server) handleEnqueueTaskDecision(w http.ResponseWriter, r *http.Request) {
+	if !s.requireTaskClient(w) {
+		return
+	}
+	var req worker.EnqueueDecisionReq
+	if !decodeOptionalJSONBody(w, r, &req, maxJSONBodyBytes) {
+		return
+	}
+	req.TaskID = strings.TrimSpace(chi.URLParam(r, "task_id"))
+	if req.TaskID == "" {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_TASK_ID", "task_id is required")
+		return
+	}
+	snap, err := s.controlSnapshot(r.Context(), req.TaskID, req.Generation)
+	if err != nil {
+		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
+		return
+	}
+	if snap == nil {
+		writeAPIError(w, http.StatusNotFound, "TASK_NOT_FOUND", "task not found")
+		return
+	}
+	req.Generation = snap.Generation
+	req.Attempt = snap.Attempt
+	targetReq, appID, err := s.workerControlTarget(r.Context(), req.TaskID, snap)
+	if err != nil {
+		writeAPIError(w, http.StatusBadGateway, "WORKER_DECISION_FAILED", err.Error())
+		return
+	}
+	if targetReq == nil || appID == "" {
+		writeJSON(w, http.StatusOK, worker.EnqueueDecisionResp{
+			Accepted: true, Found: false, Reason: "no active worker lease",
+		})
+		return
+	}
+	req.ProcessID = targetReq.ProcessID
+	if strings.TrimSpace(req.LeaseID) == "" {
+		req.LeaseID = targetReq.LeaseID
+	}
+	callCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+	defer cancel()
+	resp, err := s.cfg.Workers.EnqueueDecision(callCtx, appID, &req)
+	if err != nil {
+		writeAPIError(w, http.StatusBadGateway, "WORKER_DECISION_FAILED", err.Error())
+		return
+	}
+	if resp == nil {
+		writeAPIError(w, http.StatusBadGateway, "WORKER_DECISION_FAILED", "worker returned no response")
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func isPauseReplay(req *task.PauseTaskReq, snap *task.GetTaskResp) bool {
 	if req == nil || snap == nil {
 		return false

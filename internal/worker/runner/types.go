@@ -569,18 +569,30 @@ func (c *LocalNodeControlPlane) EnqueueInterjection(item session.HumanInterjecti
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	queued := slices.IndexFunc(c.interjections, func(existing session.HumanInterjection) bool {
+		return existing.ID == item.ID
+	}) >= 0
+	if item.Idempotent {
+		if queued || session.InterjectionTargetsFullyDelivered(item.Target, c.interjectionDelivered[item.ID]) {
+			return nil
+		}
+	}
 	snap := c.snapshotLocked()
 	next := append(append([]session.HumanInterjection(nil), c.interjections...), item)
 	c.interjections = next
-	// A re-queued identity is a fresh delivery obligation, so a stale ledger entry must not make the
-	// new record look already consumed.
-	delete(c.interjectionDelivered, item.ID)
+	if !item.Idempotent {
+		// A re-queued identity is a fresh delivery obligation, so a stale ledger entry must not make the
+		// new record look already consumed.
+		delete(c.interjectionDelivered, item.ID)
+	}
 	// Mirror the message onto the same timeline the Dapr actor keeps, so a message queued on the
 	// local path is visible to the prompt composition and counts against the unreplied hard gate.
 	// The entry carries the interjection identity and target so a later bootstrap consumes this
 	// record instead of delivering the same words a second time, and so a QC-only message is never
-	// shown to the Worker.
-	c.appendTimelineEntryWithTargetLocked(session.ConversationKindHumanMessage, item.Message, item.ID, target, workerTargeted)
+	// shown to the Worker. An idempotent replay of an already-seen identity keeps its original entry.
+	if !item.Idempotent || (!queued && len(c.interjectionDelivered[item.ID]) == 0) {
+		c.appendTimelineEntryWithTargetLocked(session.ConversationKindHumanMessage, item.Message, item.ID, target, workerTargeted)
+	}
 	return c.commitLocked(snap, "queued interjection")
 }
 
