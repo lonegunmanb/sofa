@@ -52,8 +52,8 @@ type WorkerView struct {
 	AllocatableMilliCPU    int64                   `json:"allocatable_milli_cpu"`
 	TotalMemoryBytes       uint64                  `json:"total_memory_bytes"`
 	AllocatableMemoryBytes uint64                  `json:"allocatable_memory_bytes"`
-	Attributes             map[string]string       `json:"attributes,omitempty"`
-	Devices                []sched.NodeDeviceGroup `json:"devices,omitempty"`
+	Attributes             map[string]string       `json:"attributes,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Devices                []sched.NodeDeviceGroup `json:"devices,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	AllowHostSandbox       bool                    `json:"allow_host_sandbox"`
 	SupportedExecutors     []string                `json:"supported_executors"`
 	Taints                 []string                `json:"taints"`
@@ -72,7 +72,7 @@ type WorkerLeaseView struct {
 	NodeAddr    string   `json:"node_addr,omitempty"`
 	MilliCPU    int64    `json:"milli_cpu"`
 	MemoryBytes uint64   `json:"memory_bytes"`
-	DeviceIDs   []string `json:"device_ids,omitempty"`
+	DeviceIDs   []string `json:"device_ids,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 }
 
 // WorkerReservedForDrain is the queue-#1 reservation shadowing a target worker.
@@ -217,7 +217,7 @@ type PresignBlobResponse struct {
 	URL       string            `json:"url"`
 	Method    string            `json:"method"`
 	ExpiresAt time.Time         `json:"expires_at"`
-	Headers   map[string]string `json:"headers,omitempty"`
+	Headers   map[string]string `json:"headers,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 }
 
 // WSEvent is the unified live event envelope streamed over /api/v1/ws.

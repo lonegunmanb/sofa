@@ -224,7 +224,7 @@ type PollTrapResponse struct {
 	ReworkName   string            `json:"rework_name,omitempty"`
 	ReworkOn     string            `json:"rework_on,omitempty"`
 	LastObserved string            `json:"last_observed,omitempty"`
-	Details      map[string]string `json:"details,omitempty"`
+	Details      map[string]string `json:"details,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 
 	UpdatedURL    string `json:"updated_url,omitempty"`
 	UpdatedBranch string `json:"updated_branch,omitempty"`

@@ -485,6 +485,9 @@ func (s *Server) fetchTaskSnapshot(w http.ResponseWriter, ctx context.Context, t
 const clientTaskStatusDecisionAnswered = "DECISION_ANSWERED"
 
 func (s *Server) handleListWorkers(w http.ResponseWriter, r *http.Request) {
+	if _, ok := parseRequestQuery(w, r); !ok {
+		return
+	}
 	if !s.requireRegistryClient(w) {
 		return
 	}
@@ -733,6 +736,9 @@ func writeRegistryError(w http.ResponseWriter, err error) {
 }
 
 func (s *Server) handleListDecisions(w http.ResponseWriter, r *http.Request) {
+	if _, ok := parseRequestQuery(w, r); !ok {
+		return
+	}
 	store := s.cfg.Decisions
 	if store == nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "DECISION_STORE_UNAVAILABLE", "decision store is not configured")
@@ -1036,7 +1042,11 @@ func decodeOptionalJSONBody(w http.ResponseWriter, r *http.Request, dst any, lim
 }
 
 func parseUintQuery(r *http.Request, name string) (uint64, error) {
-	raw := strings.TrimSpace(r.URL.Query().Get(name))
+	parsedQuery, qErr := queryOrError(r)
+	if qErr != nil {
+		return 0, qErr
+	}
+	raw := strings.TrimSpace(parsedQuery.Get(name))
 	if raw == "" {
 		return 0, nil
 	}
@@ -1044,7 +1054,11 @@ func parseUintQuery(r *http.Request, name string) (uint64, error) {
 }
 
 func parseBoolQuery(r *http.Request, name string) (bool, error) {
-	raw := strings.TrimSpace(r.URL.Query().Get(name))
+	parsedQuery, qErr := queryOrError(r)
+	if qErr != nil {
+		return false, qErr
+	}
+	raw := strings.TrimSpace(parsedQuery.Get(name))
 	if raw == "" {
 		return false, nil
 	}

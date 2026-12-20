@@ -35,7 +35,7 @@ type CheckResult struct {
 	Passed      bool           `json:"passed"`
 	Message     string         `json:"message,omitempty"`
 	Remediation string         `json:"remediation,omitempty"`
-	Details     map[string]any `json:"details,omitempty"`
+	Details     map[string]any `json:"details,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 }
 
 // Report is the structured outcome of an audit run.

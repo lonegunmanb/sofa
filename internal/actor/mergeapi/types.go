@@ -160,8 +160,8 @@ type GetMergeStateResp struct {
 	TargetBranch    string            `json:"target_branch,omitempty"`
 	LatestTargetSHA string            `json:"latest_target_sha,omitempty"`
 	InFlight        *CandidateTicket  `json:"in_flight,omitempty"`
-	Queue           []CandidateTicket `json:"queue,omitempty"`
-	History         []CandidateTicket `json:"history,omitempty"`
+	Queue           []CandidateTicket `json:"queue"`
+	History         []CandidateTicket `json:"history"`
 }
 
 // RecoverReq asks a merge queue actor to reconcile a cold snapshot with its domain state.

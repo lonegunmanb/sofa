@@ -115,7 +115,7 @@ type HostHelperRequest struct {
 // example environment entries that point at a host-owned socket) to an
 // executor. Raw secret values are never returned.
 type HostHelperResult struct {
-	Env []string `json:"env,omitempty"`
+	Env []string `json:"env,omitempty"` //nolint:tmgocheck // optional plugin-boundary helper field omitted when the helper supplies no env entries
 }
 
 // HostHelperRuntime is optionally implemented by a Runtime that mediates

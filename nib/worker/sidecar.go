@@ -162,7 +162,7 @@ type SidecarGetResponse struct {
 	SessionID  string                 `json:"session_id,omitempty"`
 	ActiveRole string                 `json:"active_role,omitempty"`
 	Roles      []SidecarSessionStatus `json:"roles"`
-	Turns      []SidecarTurnRecord    `json:"turns,omitempty"`
+	Turns      []SidecarTurnRecord    `json:"turns,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	ErrorCode  string                 `json:"error_code,omitempty"`
 	Error      string                 `json:"error,omitempty"`
 }

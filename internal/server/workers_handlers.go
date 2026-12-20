@@ -87,7 +87,7 @@ type LeaseView struct {
 	NodeAddr    string   `json:"node_addr,omitempty"`
 	MilliCPU    int64    `json:"milli_cpu"`
 	MemoryBytes uint64   `json:"memory_bytes"`
-	DeviceIDs   []string `json:"device_ids,omitempty"`
+	DeviceIDs   []string `json:"device_ids,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 }
 
 // DeviceView is one expanded device instance. ID is always the registry-reported UUID.
@@ -154,11 +154,15 @@ type ActiveDrainView struct {
 }
 
 func (s *Server) handleListWorkers(w http.ResponseWriter, r *http.Request) {
+	q, ok := parseRequestQuery(w, r)
+	if !ok {
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	resp, apiErr := s.nibProxy().listWorkers(r.Context(), parseIncludeDead(r.URL.Query().Get("include_dead")))
+	resp, apiErr := s.nibProxy().listWorkers(r.Context(), parseIncludeDead(q.Get("include_dead")))
 	if apiErr != nil {
 		writeJSON(w, apiErr.Status, apiErr.Payload)
 		return

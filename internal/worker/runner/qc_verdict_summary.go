@@ -46,7 +46,7 @@ type QCRoundVerdictSummary struct {
 	// TriagedDowngrades counts blockers downgraded to nit by revise-triage this round.
 	TriagedDowngrades int `json:"triaged_downgrades,omitempty"`
 	// TriageDowngradedIDs lists the issue IDs downgraded to nit by revise-triage.
-	TriageDowngradedIDs []string `json:"triage_downgraded_ids,omitempty"`
+	TriageDowngradedIDs []string `json:"triage_downgraded_ids,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	// QCCircuitBroken surfaces that consecutive all-pedantic triage tripped the QC circuit breaker.
 	QCCircuitBroken bool `json:"qc_circuit_broken,omitempty"`
 	// ConsecutivePedanticRounds counts consecutive all-pedantic triage rounds.

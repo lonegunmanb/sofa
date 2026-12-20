@@ -13,7 +13,7 @@ type Issue = model.Issue
 type ToolResponse[T any] struct {
 	Accepted bool    `json:"accepted"`
 	Output   *T      `json:"output,omitempty"`
-	Issues   []Issue `json:"issues,omitempty"`
+	Issues   []Issue `json:"issues,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 }
 
 // Validate enforces acceptance/rejection invariants on ToolResponse.

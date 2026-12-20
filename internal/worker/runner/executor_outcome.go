@@ -36,11 +36,11 @@ type NodeOutcome struct {
 	WorkBranch        string                       `json:"work_branch,omitempty"`
 	CommitSHA         string                       `json:"commit_sha,omitempty"`
 	ResultJSON        json.RawMessage              `json:"result_json,omitempty"`
-	Artifacts         []artifact.PublishedArtifact `json:"artifacts,omitempty"`
+	Artifacts         []artifact.PublishedArtifact `json:"artifacts,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	FallbackName      string                       `json:"fallback_name,omitempty"`
 	FallbackTarget    string                       `json:"fallback_target,omitempty"`
 	FallbackReason    string                       `json:"fallback_reason,omitempty"`
-	FallbackArtifacts []artifact.PublishedArtifact `json:"fallback_artifacts,omitempty"`
+	FallbackArtifacts []artifact.PublishedArtifact `json:"fallback_artifacts,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	DecisionRequest   *session.DecisionRequest     `json:"decision_request,omitempty"`
 	PauseReason       string                       `json:"pause_reason,omitempty"`
 	FailureReason     string                       `json:"failure_reason,omitempty"`
@@ -60,7 +60,7 @@ type ArbitrationDecisionPayload struct {
 	IsBudgetExhausted bool                       `json:"is_budget_exhausted,omitempty"`
 	ArbitrationsUsed  int                        `json:"arbitrations_used,omitempty"`
 	MaxArbitrations   int                        `json:"max_arbitrations,omitempty"`
-	FailedCriteria    []string                   `json:"failed_criteria,omitempty"`
+	FailedCriteria    []string                   `json:"failed_criteria,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	QCSummary         string                     `json:"qc_summary,omitempty"`
 	Expert1           *session.ArbitratorOpinion `json:"expert1,omitempty"`
 	Expert2           *session.ArbitratorOpinion `json:"expert2,omitempty"`

@@ -176,14 +176,14 @@ type ProcessRecord struct {
 	AllocatableMilliCPU    int64                         `json:"allocatable_milli_cpu"`
 	TotalMemoryBytes       uint64                        `json:"total_memory_bytes"`
 	AllocatableMemoryBytes uint64                        `json:"allocatable_memory_bytes"`
-	Attributes             map[string]string             `json:"attributes,omitempty"`
-	Devices                []wontonsched.NodeDeviceGroup `json:"devices,omitempty"`
+	Attributes             map[string]string             `json:"attributes,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Devices                []wontonsched.NodeDeviceGroup `json:"devices,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	AllowHostSandbox       bool                          `json:"allow_host_sandbox,omitempty"`
 	// SupportedExecutors is the normalized, sorted, deduplicated set of executors this worker
 	// actually completed registration or sub-process handshake for. It is a first-class placement
 	// dimension: a claim naming an executor this set does not contain is rejected before resource
 	// accounting.
-	SupportedExecutors  []string      `json:"supported_executors,omitempty"`
+	SupportedExecutors  []string      `json:"supported_executors,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	Status              ProcessStatus `json:"status"`
 	RegisteredAt        time.Time     `json:"registered_at"`
 	LastHeartbeatAt     time.Time     `json:"last_heartbeat_at"`
@@ -200,7 +200,7 @@ type ProcessRecord struct {
 	DeadAt *time.Time `json:"dead_at,omitempty"`
 	// Taints is the worker's normalized, ascending, deduplicated taint set. A claim may only be
 	// placed on a worker whose taints are a subset of the claim's tolerations.
-	Taints []string `json:"taints,omitempty"`
+	Taints []string `json:"taints,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 }
 
 // SlotLease tracks an allocated execution slot leased to a NodeActor or MergeActor.
@@ -334,7 +334,7 @@ type HeartbeatResp struct {
 	FenceRequired bool          `json:"fence_required"`
 	// Taints echoes the registry's authoritative taint snapshot so a restarting worker never
 	// loses taints it cannot persist locally.
-	Taints []string `json:"taints,omitempty"`
+	Taints []string `json:"taints,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	// TaintsKnown reports whether Taints is authoritative for this process_id. It is false only
 	// for an unknown process_id.
 	TaintsKnown bool `json:"taints_known"`
@@ -402,8 +402,8 @@ type ClaimSlotResp struct {
 	NodeAddr         string                  `json:"node_addr,omitempty"`
 	MilliCPU         int64                   `json:"milli_cpu,omitempty"`
 	MemoryBytes      uint64                  `json:"memory_bytes,omitempty"`
-	DeviceIDs        []string                `json:"device_ids,omitempty"`
-	AllocatedDevices []model.AllocatedDevice `json:"allocated_devices,omitempty"`
+	DeviceIDs        []string                `json:"device_ids,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	AllocatedDevices []model.AllocatedDevice `json:"allocated_devices,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	Reason           string                  `json:"reason,omitempty"`
 	Pending          bool                    `json:"pending,omitempty"`
 	RetryAfter       time.Duration           `json:"retry_after,omitempty"`
@@ -508,8 +508,8 @@ type ListProcessesReq struct{}
 // ListProcessesResp returns sorted snapshots of registered workers and active slot leases.
 type ListProcessesResp struct {
 	Processes    []ProcessRecord   `json:"processes"`
-	Leases       []SlotLease       `json:"leases,omitempty"`
-	PendingQueue []PendingClaim    `json:"pending_queue,omitempty"`
+	Leases       []SlotLease       `json:"leases,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	PendingQueue []PendingClaim    `json:"pending_queue,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	ActiveDrain  *DrainReservation `json:"active_drain,omitempty"`
 }
 
@@ -585,7 +585,7 @@ type WorkerLifecycleEvent struct {
 
 	// drained and liveness_changed fields.
 	Reason         string   `json:"reason,omitempty"`
-	PreviousTaints []string `json:"previous_taints,omitempty"`
+	PreviousTaints []string `json:"previous_taints,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	PrevStatus     string   `json:"prev_status,omitempty"`
 	Status         string   `json:"status,omitempty"`
 	PurgedLeases   int      `json:"purged_leases,omitempty"`

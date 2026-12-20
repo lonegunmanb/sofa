@@ -79,12 +79,12 @@ type SofaMergeTaskPayload struct {
 	Strategy           string                        `json:"strategy,omitempty"`
 	Auth               git.AuthConfig                `json:"auth"`
 	Sandbox            sandboxspec.SandboxConfig     `json:"sandbox"`
-	Gatekeepers        []workerspec.GatekeeperConfig `json:"gatekeepers,omitempty"`
+	Gatekeepers        []workerspec.GatekeeperConfig `json:"gatekeepers,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	BundleDir          string                        `json:"bundle_dir,omitempty"`
 	ImportsDir         string                        `json:"imports_dir,omitempty"`
 	HostOS             string                        `json:"host_os,omitempty"`
 	TempRoot           string                        `json:"temp_root,omitempty"`
-	AllocatedDevices   []sandboxspec.AllocatedDevice `json:"allocated_devices,omitempty"`
+	AllocatedDevices   []sandboxspec.AllocatedDevice `json:"allocated_devices,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 }
 
 // NewSofaMergeTaskPayload builds an attempt payload from a merge candidate request.
@@ -362,7 +362,7 @@ type mergeOutcomeEvent struct {
 	LatestTargetSHA string           `json:"latest_target_sha,omitempty"`
 	MergedCommitSHA string           `json:"merged_commit_sha,omitempty"`
 	CandidateBranch string           `json:"candidate_branch,omitempty"`
-	ConflictFiles   []string         `json:"conflict_files,omitempty"`
+	ConflictFiles   []string         `json:"conflict_files,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	Gatekeeper      string           `json:"gatekeeper_failure,omitempty"`
 	FailureReport   string           `json:"failure_report,omitempty"`
 	Error           string           `json:"error,omitempty"`

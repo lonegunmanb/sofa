@@ -40,7 +40,7 @@ type UpsertVarsReq struct {
 
 // UpsertVarsResp reports the sorted variable names written by UpsertVars.
 type UpsertVarsResp struct {
-	Updated []string `json:"updated,omitempty"`
+	Updated []string `json:"updated"`
 }
 
 // DeleteVarReq deletes a single Input Variable from the specified scope.
@@ -80,8 +80,8 @@ type ResolveVarsForPlanReq struct {
 // ResolveVarsForPlanResp reports merged values, the winning scope per name and every sensitive name.
 type ResolveVarsForPlanResp struct {
 	Values         map[string]json.RawMessage `json:"values"`
-	SensitiveNames []string                   `json:"sensitive_names,omitempty"`
-	SourceScopes   map[string]Scope           `json:"source_scopes,omitempty"`
+	SensitiveNames []string                   `json:"sensitive_names"`
+	SourceScopes   map[string]Scope           `json:"source_scopes"`
 }
 
 type storedVar struct {

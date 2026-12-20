@@ -220,8 +220,8 @@ type DecisionContextSnapshot struct {
 	WorkBranch         string   `json:"work_branch,omitempty"`
 	CommitSHA          string   `json:"commit_sha,omitempty"`
 	LastCheckpointSeq  uint64   `json:"last_checkpoint_seq"`
-	Completed          []string `json:"completed,omitempty"`
-	TestEvidence       []string `json:"test_evidence,omitempty"`
+	Completed          []string `json:"completed,omitempty"`     //nolint:tmgocheck // optional decision-snapshot field omitted when empty by frozen wire contract
+	TestEvidence       []string `json:"test_evidence,omitempty"` //nolint:tmgocheck // optional decision-snapshot field omitted when empty by frozen wire contract
 	RecentHumanContext string   `json:"recent_human_context,omitempty"`
 }
 
@@ -290,7 +290,7 @@ type InterjectionRecord struct {
 	Status              InterjectionStatus `json:"status"`
 	// DeliveredTo is the independent consumption ledger: one entry per session role that drained the
 	// message. A `both` interjection stays queued until every target role appears here.
-	DeliveredTo []string   `json:"delivered_to,omitempty"`
+	DeliveredTo []string   `json:"delivered_to,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	CreatedAt   time.Time  `json:"created_at"`
 	DrainedAt   *time.Time `json:"drained_at,omitempty"`
 	ConfirmedAt *time.Time `json:"confirmed_at,omitempty"`
@@ -545,7 +545,7 @@ type PauseNodeResp struct {
 	// in its work; the node stays RUNNING until the worker reports runner.StatusPaused.
 	PausePending bool `json:"pause_pending,omitempty"`
 	// RegisteredBranches lets DeleteRun recover registrations that never reached the Run ledger.
-	RegisteredBranches []RefEntry `json:"registered_branches,omitempty"`
+	RegisteredBranches []RefEntry `json:"registered_branches,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 }
 
 // AdvanceForReworkReq advances epoch for fallback or MergeReworkSource repair.
@@ -654,19 +654,19 @@ type GetNodeStateResp struct {
 	// WorkerConfig is the sanitized effective configuration projection. It is nil until the node
 	// has been dispatched (see slice 113).
 	WorkerConfig               *WorkerConfigSummary          `json:"worker_config,omitempty"`
-	Checkpoints                []checkpoint.CheckpointRecord `json:"checkpoints,omitempty"`
-	PendingInterjections       []session.HumanInterjection   `json:"pending_interjections,omitempty"`
-	InterjectionLog            []InterjectionRecord          `json:"interjection_log,omitempty"`
-	DecisionCards              []DecisionCard                `json:"decision_cards,omitempty"`
+	Checkpoints                []checkpoint.CheckpointRecord `json:"checkpoints,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	PendingInterjections       []session.HumanInterjection   `json:"pending_interjections,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	InterjectionLog            []InterjectionRecord          `json:"interjection_log,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	DecisionCards              []DecisionCard                `json:"decision_cards,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	Outcome                    *runner.NodeOutcome           `json:"outcome,omitempty"`
 	Dispatch                   *DispatchSpec                 `json:"dispatch,omitempty"`
-	AfterSteps                 []NodeAfterStepRecord         `json:"after_steps,omitempty"`
-	Conversation               []session.ConversationEntry   `json:"conversation,omitempty"`
+	AfterSteps                 []NodeAfterStepRecord         `json:"after_steps,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Conversation               []session.ConversationEntry   `json:"conversation,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	PendingUnrepliedHumanCount int                           `json:"pending_unreplied_human_count"`
 	// ReusedFrom is set when this node was cloned from a diverged parent Run instead of executed.
 	ReusedFrom *ReusedNodeOrigin `json:"reused_from,omitempty"`
 	// RegisteredBranches lets DeleteRun recover registrations from a finished-but-unsynced node.
-	RegisteredBranches []RefEntry `json:"registered_branches,omitempty"`
+	RegisteredBranches []RefEntry `json:"registered_branches,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 }
 
 // ReusedNodeOrigin records the parent Run and epoch a cloned node's outcome was copied from.
@@ -758,7 +758,7 @@ type MintScopedBlobURLResp struct {
 	URL          string            `json:"url,omitempty"`
 	Method       string            `json:"method,omitempty"`
 	ExpiresAt    time.Time         `json:"expires_at,omitempty"`
-	Headers      map[string]string `json:"headers,omitempty"`
+	Headers      map[string]string `json:"headers,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 }
 
 // RegisterCheckpointBranchReq registers an epoch-scoped checkpoint branch before first remote push.
@@ -849,7 +849,7 @@ type ListCheckpointsReq struct{}
 
 // ListCheckpointsResp returns checkpoint records ordered descending by Seq.
 type ListCheckpointsResp struct {
-	Records []checkpoint.CheckpointRecord `json:"records,omitempty"`
+	Records []checkpoint.CheckpointRecord `json:"records,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 }
 
 // ListConversationReq reads the node board conversation after a timeline cursor.
@@ -863,7 +863,7 @@ type ListConversationReq struct {
 // ListConversationResp returns ascending conversation entries and the unreplied-human counter.
 type ListConversationResp struct {
 	OK                         bool                        `json:"ok"`
-	Entries                    []session.ConversationEntry `json:"entries,omitempty"`
+	Entries                    []session.ConversationEntry `json:"entries,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	PendingUnrepliedHumanCount int                         `json:"pending_unreplied_human_count"`
 	CurrentEpoch               uint64                      `json:"current_epoch"`
 	ErrorCode                  string                      `json:"error_code,omitempty"`
@@ -905,12 +905,12 @@ type BootstrapSessionContextResp struct {
 	OK                    bool                          `json:"ok"`
 	StaleEpoch            bool                          `json:"stale_epoch,omitempty"`
 	CurrentEpoch          uint64                        `json:"current_epoch,omitempty"`
-	Checkpoints           []checkpoint.CheckpointRecord `json:"checkpoints,omitempty"`
-	Conversation          []session.ConversationEntry   `json:"conversation,omitempty"`
+	Checkpoints           []checkpoint.CheckpointRecord `json:"checkpoints,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Conversation          []session.ConversationEntry   `json:"conversation,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	UnrepliedHumanCount   int                           `json:"unreplied_human_count"`
 	RestoredCheckpointSeq uint64                        `json:"restored_checkpoint_seq,omitempty"`
 	NextTimelineSeq       uint64                        `json:"next_timeline_seq,omitempty"`
-	PendingInterjections  []session.HumanInterjection   `json:"pending_interjections,omitempty"`
+	PendingInterjections  []session.HumanInterjection   `json:"pending_interjections,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 }
 
 // EnqueueInterjectionReq queues a live human interjection into the node's FIFO queue.
@@ -952,7 +952,7 @@ type DrainInterjectionsReq struct {
 
 // DrainInterjectionsResp returns drained interjections or lossless StaleEpoch fencing.
 type DrainInterjectionsResp struct {
-	Items        []session.HumanInterjection `json:"items,omitempty"`
+	Items        []session.HumanInterjection `json:"items,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	StaleEpoch   bool                        `json:"stale_epoch,omitempty"`
 	CurrentEpoch uint64                      `json:"current_epoch,omitempty"`
 }

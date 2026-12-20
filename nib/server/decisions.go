@@ -110,7 +110,7 @@ func newDecisionID() string {
 }
 
 func parseDecisionFilter(r *http.Request) client.DecisionFilter {
-	q := r.URL.Query()
+	q := requestQuery(r)
 	return client.DecisionFilter{
 		OwnerNamespace: strings.TrimSpace(q.Get("owner_namespace")),
 		OwnerKind:      strings.TrimSpace(q.Get("owner_kind")),

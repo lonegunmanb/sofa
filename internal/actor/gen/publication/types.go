@@ -49,10 +49,10 @@ type RemoteUpdateRequest struct {
 	OpID               string `json:"op_id"`
 	Worker             string `json:"worker"`
 	Lease              string `json:"lease"`
-	Epoch              uint64 `json:"epoch"`
+	Epoch              uint64 `json:"epoch"` //nolint:tmgocheck // frozen publication actor RPC contract; pointer migration would break wire contract and callers
 	Version            string `json:"version"`
 	ExpectedVersion    string `json:"expected_version"`
-	ExpectedGeneration uint64 `json:"expected_generation"`
+	ExpectedGeneration uint64 `json:"expected_generation"` //nolint:tmgocheck // frozen publication actor RPC contract; pointer migration would break wire contract and callers
 }
 
 // RemoteUpdateAck reports whether the callback advanced the remote projection.

@@ -92,7 +92,7 @@ type UpsertEntriesReq struct {
 
 // UpsertEntriesResp reports the sorted key names written by UpsertEntries.
 type UpsertEntriesResp struct {
-	Updated []string `json:"updated,omitempty"`
+	Updated []string `json:"updated"`
 }
 
 // DeleteEntryReq deletes a single Env or Secret key from the specified scope.
@@ -146,7 +146,7 @@ type PreflightCheckReq struct {
 // PreflightCheckResp reports missing required keys without exposing any secret values.
 type PreflightCheckResp struct {
 	OK          bool     `json:"ok"`
-	MissingKeys []string `json:"missing_keys,omitempty"`
+	MissingKeys []string `json:"missing_keys"`
 }
 
 // ResolveForNodeReq resolves the minimal requested Keys for internal worker dispatch.
@@ -162,6 +162,6 @@ type ResolveForNodeReq struct {
 // worker can scrub those values from logs and reports without guessing from key names.
 type ResolveForNodeResp struct {
 	Values      map[string]string `json:"values"`
-	MissingKeys []string          `json:"missing_keys,omitempty"`
-	SecretKeys  []string          `json:"secret_keys,omitempty"`
+	MissingKeys []string          `json:"missing_keys"`
+	SecretKeys  []string          `json:"secret_keys"`
 }

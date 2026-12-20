@@ -502,10 +502,10 @@ func (l *MergeLogic) CancelMissing(ctrl MergeCtrl, dom MergeDomain, req CancelTi
 // QueryProjectState projects the merge control state.
 func (l *MergeLogic) QueryProjectState(ctrl MergeCtrl, dom MergeDomain, _ GetStateRequest) (GetStateResponse, error) {
 	return GetStateResponse{
-		QueuedTickets: append([]string(nil), ctrl.Queue...),
+		QueuedTickets: append([]string{}, ctrl.Queue...),
 		InFlight:      ctrl.InFlight,
 		DispatchPhase: ctrl.DispatchPhase,
-		PendingAcks:   append([]string(nil), ctrl.PendingAcks...),
+		PendingAcks:   append([]string{}, ctrl.PendingAcks...),
 		LatestEpoch:   dom.LatestEpoch(ctrl.LatestEpoch),
 	}, nil
 }

@@ -244,10 +244,14 @@ func (s *Server) requireVarsBackend(w http.ResponseWriter) bool {
 }
 
 func (s *Server) handleListVars(w http.ResponseWriter, r *http.Request) {
+	q, ok := parseRequestQuery(w, r)
+	if !ok {
+		return
+	}
 	if !s.requireVarsBackend(w) {
 		return
 	}
-	query := r.URL.Query()
+	query := q
 	scope, err := parseVarsScope(query.Get("scope"))
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -315,10 +319,14 @@ func (s *Server) handleUpsertVars(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteVar(w http.ResponseWriter, r *http.Request) {
+	q, ok := parseRequestQuery(w, r)
+	if !ok {
+		return
+	}
 	if !s.requireVarsBackend(w) {
 		return
 	}
-	query := r.URL.Query()
+	query := q
 	scope, err := parseVarsScope(query.Get("scope"))
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())

@@ -258,6 +258,10 @@ func publicURL(r *http.Request) url.URL {
 }
 
 func (s *Server) handleBlobObject(w http.ResponseWriter, r *http.Request) {
+	q, ok := parseRequestQuery(w, r)
+	if !ok {
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodPut {
 		writeAPIError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
 		return
@@ -271,7 +275,7 @@ func (s *Server) handleBlobObject(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "INVALID_BLOB_KEY", "invalid blob key")
 		return
 	}
-	cap, err := s.blobSigner.verify(r.URL.Query().Get("cap"))
+	cap, err := s.blobSigner.verify(q.Get("cap"))
 	if err != nil || cap.Method != r.Method || cap.Key != key {
 		writeAPIError(w, http.StatusUnauthorized, "UNAUTHORIZED", "invalid or expired blob capability")
 		return

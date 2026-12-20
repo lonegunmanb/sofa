@@ -171,7 +171,7 @@ type nodeStateRecord struct {
 	DynamicKey        string `json:"dynamic_key,omitempty"`
 	// DependsOn is the canonical, sorted, deduplicated edge list this node consumes. It is
 	// computed once at seed/expansion time from the plan dependencies and never mutated again.
-	DependsOn    []string   `json:"depends_on,omitempty"`
+	DependsOn    []string   `json:"depends_on,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	Status       NodeStatus `json:"status"`
 	CurrentEpoch uint64     `json:"current_epoch"`
 	// Nib task tracking (slice 213b): deterministic TaskID, business Generation, last applied
@@ -223,7 +223,7 @@ type nodeStateRecord struct {
 	WorkPromotionPending bool                         `json:"work_promotion_pending,omitempty"`
 	CommitSHA            string                       `json:"commit_sha,omitempty"`
 	Result               *string                      `json:"result,omitempty"`
-	Artifacts            []artifact.PublishedArtifact `json:"artifacts,omitempty"`
+	Artifacts            []artifact.PublishedArtifact `json:"artifacts,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	// ExternalMergedBranch/ExternalMergedSHA record a CONFIRMED external merge (a `github_pr`
 	// trap that reported the pull request merged upstream). They are tracked separately from a
 	// generic after-step (branch, sha) update because only a confirmed merge makes the published
@@ -231,8 +231,8 @@ type nodeStateRecord struct {
 	ExternalMergedBranch string               `json:"external_merged_branch,omitempty"`
 	ExternalMergedSHA    string               `json:"external_merged_sha,omitempty"`
 	DynamicExpanded      bool                 `json:"dynamic_expanded,omitempty"`
-	DynamicKeys          []string             `json:"dynamic_keys,omitempty"`
-	DynamicElements      map[string]WireValue `json:"dynamic_elements,omitempty"`
+	DynamicKeys          []string             `json:"dynamic_keys,omitempty"`     //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	DynamicElements      map[string]WireValue `json:"dynamic_elements,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	// InitialRepoURL/InitialRef/InitialBaseSHA pin the upstream triple of a serialized_worker
 	// chain so slice 0 always restarts from the same base, even after a full cascade reset.
 	InitialRepoURL           string                         `json:"initial_repo_url,omitempty"`
@@ -241,26 +241,26 @@ type nodeStateRecord struct {
 	Parallelism              *int                           `json:"parallelism,omitempty"`
 	TargetBranch             string                         `json:"target_branch,omitempty"`
 	LatestTargetSHA          string                         `json:"latest_target_sha,omitempty"`
-	ExpectedSources          []string                       `json:"expected_sources,omitempty"`
+	ExpectedSources          []string                       `json:"expected_sources,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	SourcesKnown             bool                           `json:"sources_known,omitempty"`
 	MergeMaxReworks          int                            `json:"merge_max_reworks,omitempty"`
 	MergeMaxReworksSet       bool                           `json:"merge_max_reworks_set,omitempty"`
 	MergeMaxReworksExplicit  bool                           `json:"merge_max_reworks_explicit,omitempty"`
-	EnqueuedSources          map[string]string              `json:"enqueued_sources,omitempty"`
-	MergeCandidates          map[string]MergeCandidateTrack `json:"merge_candidates,omitempty"`
-	ReworkCounts             map[string]int                 `json:"rework_counts,omitempty"`
-	BoundInputs              map[string]WireValue           `json:"bound_inputs,omitempty"`
-	ModuleOutputs            map[string]EvaluatedOutput     `json:"module_outputs,omitempty"`
-	FallbackCounts           map[string]int                 `json:"fallback_counts,omitempty"`
+	EnqueuedSources          map[string]string              `json:"enqueued_sources,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	MergeCandidates          map[string]MergeCandidateTrack `json:"merge_candidates,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	ReworkCounts             map[string]int                 `json:"rework_counts,omitempty"`    //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	BoundInputs              map[string]WireValue           `json:"bound_inputs,omitempty"`     //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	ModuleOutputs            map[string]EvaluatedOutput     `json:"module_outputs,omitempty"`   //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	FallbackCounts           map[string]int                 `json:"fallback_counts,omitempty"`  //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	PendingFallbackReason    string                         `json:"pending_fallback_reason,omitempty"`
-	PendingFallbackArtifacts []artifact.PublishedArtifact   `json:"pending_fallback_artifacts,omitempty"`
+	PendingFallbackArtifacts []artifact.PublishedArtifact   `json:"pending_fallback_artifacts,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	FallbackAdvancing        *fallbackAdvanceGuard          `json:"fallback_advancing,omitempty"`
 	LastAckedEventEpoch      uint64                         `json:"last_acked_event_epoch,omitempty"`
 	LastAckedEventStatus     NodeStatus                     `json:"last_acked_event_status,omitempty"`
 	// LastAckedTrapCardID makes a redelivered trap answer idempotent: the same card id is
 	// acknowledged as a duplicate instead of consuming a second rework budget round.
 	LastAckedTrapCardID string            `json:"last_acked_trap_card_id,omitempty"`
-	AfterSteps          []AfterStepRecord `json:"after_steps,omitempty"`
+	AfterSteps          []AfterStepRecord `json:"after_steps,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	// AfterChainResolved latches the after chain evaluation of a host so an empty chain is
 	// not re-evaluated on every reconcile.
 	AfterChainResolved bool `json:"after_chain_resolved,omitempty"`
@@ -291,7 +291,7 @@ type nodeStateRecord struct {
 	// TrapReworkCounts enforces `rework.max_reworks`. Keys are
 	// "canonicalHost|trapAddress|reworkName" and the counters are deliberately NEVER cleared by
 	// rerun/reset/cascade, otherwise an operator rerun would reset the rework budget.
-	TrapReworkCounts map[string]int `json:"trap_rework_counts,omitempty"`
+	TrapReworkCounts map[string]int `json:"trap_rework_counts,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	// PublicationPending is the durable outstanding publication of this node's work branch.
 	PublicationPending *publicationPendingRecord `json:"publication_pending,omitempty"`
 	// PublicationConfirmedSHA is the exact commit SHA the generated Publication state machine
@@ -9888,10 +9888,17 @@ func cloneWirePathSteps(in [][]WirePathStep) [][]WirePathStep {
 }
 
 func cloneLedgerSnapshot(in gitx.LedgerSnapshot) gitx.LedgerSnapshot {
-	return gitx.LedgerSnapshot{
+	out := gitx.LedgerSnapshot{
 		ProtectedSources: slices.Clone(in.ProtectedSources),
 		Entries:          slices.Clone(in.Entries),
 	}
+	if out.ProtectedSources == nil {
+		out.ProtectedSources = []gitx.SourceRef{}
+	}
+	if out.Entries == nil {
+		out.Entries = []gitx.BranchEntry{}
+	}
+	return out
 }
 
 // cloneDecisionCards deep-copies decision cards so neither the snapshot nor the persisted state

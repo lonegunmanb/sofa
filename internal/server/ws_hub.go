@@ -701,6 +701,10 @@ func (s *Server) registerPubSubHandlers(svc common.Service) error {
 }
 
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
+	q, ok := parseRequestQuery(w, r)
+	if !ok {
+		return
+	}
 	var subprotocols []string
 	if s.cfg.APIToken != "" {
 		tok, offerSofaV1, hasToken := extractWebSocketAuth(r)
@@ -729,8 +733,8 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	connCtx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
-	runID := strings.TrimSpace(r.URL.Query().Get("run_id"))
-	topics := parseWSTopics(r.URL.Query().Get("topics"))
+	runID := strings.TrimSpace(q.Get("run_id"))
+	topics := parseWSTopics(q.Get("topics"))
 	client, ch, ok := s.hub.subscribe(runID, topics, cancel)
 	if !ok {
 		_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
