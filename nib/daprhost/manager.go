@@ -856,6 +856,7 @@ func startManagedProcess(name, bin string, args, env []string, nativeLogPath, ra
 		return nil, fmt.Errorf("open %s log: %w", name, err)
 	}
 	nativeLogStart := logFileSize(nativeLogPath)
+	//nolint:gosec // G204: bin is a vetted Dapr runtime binary resolved from configured/installed paths
 	cmd := exec.CommandContext(context.Background(), bin, args...)
 	if env != nil {
 		cmd.Env = env
@@ -896,6 +897,7 @@ func tailLogFile(logPath string, startOffset int64, maxBytes int) string {
 	if maxBytes <= 0 {
 		maxBytes = maxOutputBufferBytes
 	}
+	//nolint:gosec // G304: logPath is an internal managed-process log path resolved by the manager
 	f, err := os.Open(logPath)
 	if err != nil {
 		return ""

@@ -110,6 +110,7 @@ func (a *Attempt) forwardToUpstream(w http.ResponseWriter, r *http.Request, upst
 		writeGatewayError(w, http.StatusBadGateway, CodeUpstreamFailed, "failed to build upstream request")
 		return
 	}
+	//nolint:gosec // G704: host/scheme come from the allowlisted upstream; Transport dialer enforces IP policy and redirects are blocked
 	resp, err := upstream.client.Do(outReq)
 	if err != nil {
 		writeGatewayError(w, http.StatusBadGateway, CodeUpstreamFailed, "upstream request failed")

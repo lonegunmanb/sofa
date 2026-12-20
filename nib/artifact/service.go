@@ -816,6 +816,7 @@ func (s *Service) lockForDigest(digest string) func() {
 }
 
 func sha256File(filePath string) (string, error) {
+	//nolint:gosec // G304: filePath is cacheDir + a validated SHA-256 digest
 	f, err := os.Open(filePath)
 	if err != nil {
 		return "", err

@@ -35,6 +35,7 @@ func (execGPUCommandRunner) LookPath(file string) (string, bool) {
 }
 
 func (execGPUCommandRunner) CombinedOutput(ctx context.Context, name string, args ...string) ([]byte, error) {
+	//nolint:gosec // G204: name is the vetted nvidia-smi probe binary
 	return exec.CommandContext(ctx, name, args...).CombinedOutput()
 }
 

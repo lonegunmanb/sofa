@@ -217,6 +217,7 @@ func (r defaultHostReader) ProbeContainerVM(ctx context.Context) (ContainerVMPro
 	defer cancel()
 
 	var stdoutBuf bytes.Buffer
+	//nolint:gosec // G204: rdctlBin is resolved via LookPath from the vetted "rdctl" binary name
 	cmd := exec.CommandContext(probeCtx, rdctlBin, "shell", "--", "sh", "-c", rdctlProbeScript)
 	cmd.Stdout = &stdoutBuf
 	cmd.WaitDelay = 2 * time.Second
@@ -246,6 +247,7 @@ func (r defaultHostReader) DockerKataRuntimeRegistered(ctx context.Context) (boo
 	defer cancel()
 
 	var stdoutBuf bytes.Buffer
+	//nolint:gosec // G204: dockerBin is resolved via LookPath from the vetted "docker" binary name
 	cmd := exec.CommandContext(probeCtx, dockerBin, "info", "--format", "{{json .Runtimes}}")
 	cmd.Stdout = &stdoutBuf
 	cmd.WaitDelay = 2 * time.Second

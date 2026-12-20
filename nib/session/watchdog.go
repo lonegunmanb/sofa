@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"regexp"
 	"strings"
@@ -822,7 +823,7 @@ func (watch stallWatchdog) triggerPreempt(reason TurnPreemptReason) {
 			return false
 		}
 		stallInFlight := watch.stalled.Load()
-		if watch.preemptReason != nil {
+		if watch.preemptReason != nil && reason >= 0 && int64(reason) <= math.MaxInt32 {
 			watch.preemptReason.Store(int32(reason))
 		}
 		if stallInFlight {
@@ -1195,5 +1196,6 @@ func defaultJitter(d time.Duration) time.Duration {
 	if quarter <= 0 {
 		return 0
 	}
+	//nolint:gosec // G404: non-cryptographic retry jitter
 	return time.Duration(rand.Int64N(int64(quarter)))
 }

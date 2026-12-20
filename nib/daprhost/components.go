@@ -132,6 +132,7 @@ func EnsureMasterKey(stateDir string) (string, error) {
 		if info.IsDir() {
 			return "", fmt.Errorf("master key path %s is a directory", keyPath)
 		}
+		//nolint:gosec // G304: keyPath is the fixed master-key filename under the resolved state dir
 		raw, err := os.ReadFile(keyPath)
 		if err != nil {
 			return "", fmt.Errorf("read existing master key: %w", err)

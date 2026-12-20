@@ -114,6 +114,7 @@ func resolveSpecPath(specPath string) (string, error) {
 			continue
 		}
 		candidate := filepath.Join(abs, name)
+		//nolint:gosec // G304: candidate is a .go entry enumerated from the operator-supplied spec directory
 		src, err := os.ReadFile(candidate)
 		if err != nil {
 			return "", fmt.Errorf("specgen: read %s: %w", candidate, err)

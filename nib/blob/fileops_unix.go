@@ -8,6 +8,7 @@ import "os"
 // entry while existing readers keep streaming the old inode, so no special
 // sharing mode is required.
 func openBlobFile(path string) (*os.File, error) {
+	//nolint:gosec // G304: path is built from a ValidateKey-validated key under the store root
 	return os.Open(path)
 }
 

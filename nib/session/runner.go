@@ -857,7 +857,10 @@ func rotateQCSessionForContextHandoff(
 		return nil, nil, "", fmt.Errorf("open fresh QC session after context handoff: %w", err)
 	}
 	namespace := effectiveHostToolNamespace(effectiveCfg.HostToolNamespace, setup.sessionCfg.HostToolNamespace)
-	bindOpenedSessionGates(ctx, cfg.Opener, setup.gates, fresh, namespace)
+	if err := bindOpenedSessionGates(ctx, cfg.Opener, setup.gates, fresh, namespace); err != nil {
+		closeSessionBounded(fresh, cfg.SessionCloseTimeout, nil, cfg.SessionRole, cfg.Round, cfg.Model)
+		return nil, nil, "", fmt.Errorf("bind fresh QC session after context handoff: %w", err)
+	}
 	opened.holder.set(fresh)
 	notifySessionOpened(ctx, cfg.Opener, cfg.OnSessionOpened, fresh.ID())
 	summary, hasSummary := setup.gates.ConsumeQCHandoffSummary()

@@ -111,6 +111,7 @@ func (l *Lock) Marshal() ([]byte, error) {
 
 // LoadLock reads a ledger from disk.
 func LoadLock(path string) (*Lock, error) {
+	//nolint:gosec // G304: path is the repository proof ledger path supplied by verified callers
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -124,11 +125,11 @@ func SaveLock(path string, lock *Lock) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return err
 	}
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)

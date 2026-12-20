@@ -76,6 +76,7 @@ func (OSRunner) Run(ctx context.Context, dir, name string, args ...string) ([]by
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	//nolint:gosec // G204: name is a vetted TLC runtime binary (podman/docker/java) from runtime resolution
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
 	var stdout, stderr bytes.Buffer
@@ -118,6 +119,7 @@ func FindRepoRootFrom(start string) (string, error) {
 		return "", fmt.Errorf("tlcrunner: resolve %q: %w", dir, err)
 	}
 	for {
+		//nolint:gosec // G703: abs is filepath.Abs of the caller-supplied start dir; intended to walk ancestors for go.mod
 		if _, statErr := os.Stat(filepath.Join(abs, "go.mod")); statErr == nil {
 			return abs, nil
 		}
@@ -355,6 +357,7 @@ func parseDistinctStates(out string) int64 {
 
 // FileSHA256 returns the plain hex SHA-256 of a file's bytes.
 func FileSHA256(path string) (string, error) {
+	//nolint:gosec // G304: path is a repository model/ledger file supplied by verified callers
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return "", err

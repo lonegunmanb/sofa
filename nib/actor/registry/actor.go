@@ -1439,8 +1439,9 @@ func (a *ProcessRegistryActor) publishPendingDeadAcksAsync(ctx context.Context) 
 		CreatedAt:       head.CreatedAt,
 	}
 
+	asyncCtx := context.WithoutCancel(ctx)
 	go func() {
-		pubCtx, cancel := context.WithTimeout(context.Background(), protocol.DefaultRelayPublishTimeout)
+		pubCtx, cancel := context.WithTimeout(asyncCtx, protocol.DefaultRelayPublishTimeout)
 		defer cancel()
 		_ = publisher.PublishOutbox(pubCtx, envelope)
 	}()
@@ -1608,7 +1609,7 @@ type daprDeadNotifier struct {
 	clientProvider func() daprclient.Client
 }
 
-func (n *daprDeadNotifier) NotifyWorkerDead(_ context.Context, ownerActorType, ownerActorID string, notice WorkerDeadNotification) error {
+func (n *daprDeadNotifier) NotifyWorkerDead(ctx context.Context, ownerActorType, ownerActorID string, notice WorkerDeadNotification) error {
 	c := n.clientProvider()
 	if c == nil {
 		return errors.New("registry: dapr client unavailable for OnWorkerDead")
@@ -1620,6 +1621,10 @@ func (n *daprDeadNotifier) NotifyWorkerDead(_ context.Context, ownerActorType, o
 	if err != nil {
 		return err
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	asyncCtx := context.WithoutCancel(ctx)
 	// Dispatch asynchronously so ProcessRegistryActor's Dapr turn lock is released before
 	// OnWorkerDead calls back into ProcessRegistryActor.ClaimSlot (Dapr reentrancy is off).
 	go func(clientProvider func() daprclient.Client, actorType, actorID string, payload []byte) {
@@ -1628,7 +1633,7 @@ func (n *daprDeadNotifier) NotifyWorkerDead(_ context.Context, ownerActorType, o
 			if curClient == nil {
 				return
 			}
-			callCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			callCtx, cancel := context.WithTimeout(asyncCtx, 15*time.Second)
 			_, callErr := curClient.InvokeActor(callCtx, &daprclient.InvokeActorRequest{
 				ActorType: actorType,
 				ActorID:   actorID,
