@@ -118,10 +118,10 @@ type NodeRunSummary struct {
 	ControlVersion uint64                       `json:"control_version,omitempty"`
 	WorkBranch     string                       `json:"work_branch,omitempty"`
 	CommitSHA      string                       `json:"commit_sha,omitempty"`
-	Artifacts      []artifact.PublishedArtifact `json:"artifacts,omitempty"`
-	DynamicKeys    []string                     `json:"dynamic_keys,omitempty"`
+	Artifacts      []artifact.PublishedArtifact `json:"artifacts,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	DynamicKeys    []string                     `json:"dynamic_keys,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	ErrorMessage   string                       `json:"error_message,omitempty"`
-	AfterSteps     []AfterStepRecord            `json:"after_steps,omitempty"`
+	AfterSteps     []AfterStepRecord            `json:"after_steps,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	// InitialRepoURL/InitialRef/InitialBaseSHA expose the pinned upstream triple a
 	// serialized_worker chain always re-derives slice 0 from.
 	InitialRepoURL string `json:"initial_repo_url,omitempty"`
@@ -133,13 +133,13 @@ type NodeRunSummary struct {
 	BaseSHA string `json:"base_sha,omitempty"`
 	// WorkBranches lists the published branch of every serialized_worker slice in
 	// declaration order as far as the rolling chain got.
-	WorkBranches []string `json:"work_branches,omitempty"`
+	WorkBranches []string `json:"work_branches,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	// Slices reports the per-slice rolling state of a serialized_worker chain.
-	Slices []SerializedSliceSummary `json:"slices,omitempty"`
+	Slices []SerializedSliceSummary `json:"slices,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	// DependsOn lists the canonical addresses of the DAG nodes this node consumes, sorted and
 	// deduplicated. Only graph-bearing kinds appear: workers, merge hosts, modules and preserve
 	// anchors. Plan-local resource blocks are never reported as edges.
-	DependsOn []string `json:"depends_on,omitempty"`
+	DependsOn []string `json:"depends_on,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	// ParentDynamicAddr is the canonical address of the dynamic_worker / serialized_worker that
 	// expanded this instance node. It is empty for every node declared directly in the plan.
 	ParentDynamicAddr string `json:"parent_dynamic_addr,omitempty"`
@@ -457,8 +457,8 @@ type RecoverActiveRunsReq struct {
 
 // RecoverActiveRunsResp reports which RunIDs were woken via Reconcile and any per-run failures.
 type RecoverActiveRunsResp struct {
-	RecoveredRunIDs []string          `json:"recovered_run_ids,omitempty"`
-	FailedRuns      map[string]string `json:"failed_runs,omitempty"`
+	RecoveredRunIDs []string          `json:"recovered_run_ids,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	FailedRuns      map[string]string `json:"failed_runs,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 }
 
 // StartRunReq initializes a new RunActor execution from an uploaded .sofaplan BlobStore archive.
@@ -870,7 +870,7 @@ type DeleteRunReq struct {
 // DeleteRunResp reports cleanup results for DeleteRun.
 type DeleteRunResp struct {
 	Deleted         bool                `json:"deleted"`
-	DeletedBranches []gitx.BranchTarget `json:"deleted_branches,omitempty"`
+	DeletedBranches []gitx.BranchTarget `json:"deleted_branches,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	Status          RunStatus           `json:"status"`
 	ErrorCode       string              `json:"error_code,omitempty"`
 	ErrorMessage    string              `json:"error_message,omitempty"`
@@ -892,24 +892,24 @@ type GetRunStateResp struct {
 	PlanBlobKey  string                     `json:"plan_blob_key,omitempty"`
 	PlanSHA256   string                     `json:"plan_sha256,omitempty"`
 	ErrorMessage string                     `json:"error_message,omitempty"`
-	Nodes        []NodeRunSummary           `json:"nodes,omitempty"`
-	Outputs      map[string]EvaluatedOutput `json:"outputs,omitempty"`
-	Sources      []SourceRuntimeState       `json:"sources,omitempty"`
-	Preserves    []gitx.PreserveRef         `json:"preserves,omitempty"`
+	Nodes        []NodeRunSummary           `json:"nodes,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Outputs      map[string]EvaluatedOutput `json:"outputs,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Sources      []SourceRuntimeState       `json:"sources,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Preserves    []gitx.PreserveRef         `json:"preserves,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	Ledger       gitx.LedgerSnapshot        `json:"ledger,omitempty"`
 	CreatedAt    time.Time                  `json:"created_at"`
 	UpdatedAt    time.Time                  `json:"updated_at"`
 	ErrorCode    string                     `json:"error_code,omitempty"`
 	// TrapDecisions exposes the RunActor-owned trap cards parked on hosts without a NodeActor
 	// (merge hosts), so the decision center can list every pending gate from one projection.
-	TrapDecisions []DecisionCard `json:"trap_decisions,omitempty"`
+	TrapDecisions []DecisionCard `json:"trap_decisions,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	// PublishedArtifacts projects the artifacts seeded or published by the Run, keyed by ID.
-	PublishedArtifacts map[string]artifact.PublishedArtifact `json:"published_artifacts,omitempty"`
+	PublishedArtifacts map[string]artifact.PublishedArtifact `json:"published_artifacts,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	// Lineage exposes the parent Run a diverged Run was cloned from.
 	Lineage *DivergeLineage `json:"lineage,omitempty"`
 	// NodeOverrides exposes the persisted HCL overlays of the diverged nodes so an editor can
 	// reopen a node with the operator's overlay already applied.
-	NodeOverrides map[string]PersistedNodeOverride `json:"node_overrides,omitempty"`
+	NodeOverrides map[string]PersistedNodeOverride `json:"node_overrides,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	// CreatedBy/MCPLineageDepth project the Run's trusted creator identity and agent depth.
 	CreatedBy       session.CallerSource `json:"created_by,omitempty"`
 	MCPLineageDepth uint32               `json:"mcp_lineage_depth,omitempty"`
@@ -928,7 +928,7 @@ type ListDecisionsReq struct {
 // ListDecisionsResp returns DecisionCards collected across Run nodes.
 type ListDecisionsResp struct {
 	RunID        string         `json:"run_id"`
-	Decisions    []DecisionCard `json:"decisions,omitempty"`
+	Decisions    []DecisionCard `json:"decisions,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	ErrorCode    string         `json:"error_code,omitempty"`
 	ErrorMessage string         `json:"error_message,omitempty"`
 }

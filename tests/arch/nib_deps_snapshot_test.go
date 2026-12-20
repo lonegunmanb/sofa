@@ -77,7 +77,7 @@ type listedPackage struct {
 // nib packages, the tracked targets reachable through the transitive graph.
 type packageSnapshot struct {
 	Imports []string `json:"imports"`
-	Targets []string `json:"targets,omitempty"`
+	Targets []string `json:"targets,omitempty"` //nolint:tmgocheck // checked-in dependency snapshot fixture omits targets when a package has no tracked reachable targets
 }
 
 // dependencySnapshot is the committed Stage 13 baseline.

@@ -419,10 +419,10 @@ type RunDetailResponse struct {
 	PlanBlobKey  string                   `json:"plan_blob_key,omitempty"`
 	PlanSHA256   string                   `json:"plan_sha256,omitempty"`
 	ErrorMessage string                   `json:"error_message,omitempty"`
-	Nodes        []run.NodeRunSummary     `json:"nodes,omitempty"`
-	Outputs      map[string]RunOutputView `json:"outputs,omitempty"`
-	Sources      []run.SourceRuntimeState `json:"sources,omitempty"`
-	Preserves    []git.PreserveRef        `json:"preserves,omitempty"`
+	Nodes        []run.NodeRunSummary     `json:"nodes,omitempty"`     //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Outputs      map[string]RunOutputView `json:"outputs,omitempty"`   //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Sources      []run.SourceRuntimeState `json:"sources,omitempty"`   //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Preserves    []git.PreserveRef        `json:"preserves,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	Ledger       git.LedgerSnapshot       `json:"ledger,omitempty"`
 	CreatedAt    time.Time                `json:"created_at"`
 	UpdatedAt    time.Time                `json:"updated_at"`
@@ -459,16 +459,16 @@ type NodeDetailResponse struct {
 	// nodes project the actor's DispatchSpec; PENDING nodes fall back to the compiled plan.
 	WorkerConfig         *run.WorkerConfigSummary          `json:"worker_config,omitempty"`
 	ActivePhase          SessionPhase                      `json:"active_phase,omitempty"`
-	Checkpoints          []checkpoint.CheckpointRecord     `json:"checkpoints,omitempty"`
-	PendingInterjections []session.HumanInterjection       `json:"pending_interjections,omitempty"`
-	InterjectionLog      []run.InterjectionRecord          `json:"interjection_log,omitempty"`
-	DecisionCards        []run.DecisionCard                `json:"decision_cards,omitempty"`
-	Artifacts            []artifact.PublishedArtifact      `json:"artifacts,omitempty"`
+	Checkpoints          []checkpoint.CheckpointRecord     `json:"checkpoints,omitempty"`           //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	PendingInterjections []session.HumanInterjection       `json:"pending_interjections,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	InterjectionLog      []run.InterjectionRecord          `json:"interjection_log,omitempty"`      //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	DecisionCards        []run.DecisionCard                `json:"decision_cards,omitempty"`        //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Artifacts            []artifact.PublishedArtifact      `json:"artifacts,omitempty"`             //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	Outcome              *runnerpkg.NodeOutcome            `json:"outcome,omitempty"`
-	AfterSteps           []AfterStepView                   `json:"after_steps,omitempty"`
-	QCVerdicts           []runnerpkg.QCRoundVerdictSummary `json:"qc_verdicts,omitempty"`
+	AfterSteps           []AfterStepView                   `json:"after_steps,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	QCVerdicts           []runnerpkg.QCRoundVerdictSummary `json:"qc_verdicts,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	// Conversation is the cross-epoch board conversation projection (060d).
-	Conversation               []session.ConversationEntry `json:"conversation,omitempty"`
+	Conversation               []session.ConversationEntry `json:"conversation,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	PendingUnrepliedHumanCount int                         `json:"pending_unreplied_human_count"`
 }
 
@@ -535,6 +535,9 @@ func (s *Server) handleVersion(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
+	if _, ok := parseRequestQuery(w, r); !ok {
+		return
+	}
 	if s.cfg.Backend == nil || s.cfg.BlobStore == nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "server backend or blob store unavailable")
 		return
@@ -596,8 +599,8 @@ func parseCreateRunUpload(
 	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
 	if !strings.HasPrefix(ct, "multipart/form-data") {
 		r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
-		namespace = strings.TrimSpace(r.URL.Query().Get("namespace"))
-		runID = strings.TrimSpace(r.URL.Query().Get("run_id"))
+		namespace = strings.TrimSpace(requestQuery(r).Get("namespace"))
+		runID = strings.TrimSpace(requestQuery(r).Get("run_id"))
 		if err := copyBoundedToFile(r.Body, planPath, maxUploadBytes); err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return "", "", nil, nil, false
@@ -901,7 +904,7 @@ func sha256HexFile(filePath string) (string, error) {
 // runStateFreshnessRequested reports whether the caller explicitly demanded a non-cached snapshot:
 // either a `Cache-Control: no-cache` directive or the `?fresh=true` query escape hatch.
 func runStateFreshnessRequested(r *http.Request) bool {
-	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("fresh")), "true") {
+	if strings.EqualFold(strings.TrimSpace(requestQuery(r).Get("fresh")), "true") {
 		return true
 	}
 	// HTTP allows repeated field lines, and net/http keeps them as separate values. `Header.Get`
@@ -918,8 +921,12 @@ func runStateFreshnessRequested(r *http.Request) bool {
 }
 
 func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
-	ns := strings.TrimSpace(r.URL.Query().Get("namespace"))
-	status := run.RunStatus(strings.TrimSpace(r.URL.Query().Get("status")))
+	q, ok := parseRequestQuery(w, r)
+	if !ok {
+		return
+	}
+	ns := strings.TrimSpace(q.Get("namespace"))
+	status := run.RunStatus(strings.TrimSpace(q.Get("status")))
 	resp, err := s.cfg.Backend.ListRuns(r.Context(), &run.ListRunsReq{
 		Namespace: ns,
 		Status:    status,
@@ -936,6 +943,10 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
+	q, ok := parseRequestQuery(w, r)
+	if !ok {
+		return
+	}
 	runID := chi.URLParam(r, "run_id")
 	fresh := runStateFreshnessRequested(r)
 	// An explicit no-cache read must observe state written after the cached snapshot was taken, so
@@ -948,7 +959,7 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		decodeRunBackendError(w, err)
 		return
 	}
-	reveal := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("reveal_sensitive")), "true")
+	reveal := strings.EqualFold(strings.TrimSpace(q.Get("reveal_sensitive")), "true")
 	outputs, err := formatRunOutputs(st.Outputs, reveal)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -1079,9 +1090,13 @@ func renderCtyValue(val cty.Value, reveal bool) (any, error) {
 }
 
 func (s *Server) handlePauseRun(w http.ResponseWriter, r *http.Request) {
+	q, ok := parseRequestQuery(w, r)
+	if !ok {
+		return
+	}
 	runID := chi.URLParam(r, "run_id")
 	const unsupportedMode = "pause mode is no longer supported; use grace_seconds or immediate"
-	query := r.URL.Query()
+	query := q
 	if query.Has("mode") {
 		writeJSONError(w, http.StatusBadRequest, unsupportedMode)
 		return
@@ -1155,9 +1170,13 @@ func (s *Server) handleResumeRun(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteRun(w http.ResponseWriter, r *http.Request) {
+	q, ok := parseRequestQuery(w, r)
+	if !ok {
+		return
+	}
 	runID := chi.URLParam(r, "run_id")
 	noWait := true
-	if raw := strings.TrimSpace(r.URL.Query().Get("no_wait")); raw != "" {
+	if raw := strings.TrimSpace(q.Get("no_wait")); raw != "" {
 		parsed, perr := strconv.ParseBool(raw)
 		if perr != nil {
 			writeJSONError(w, http.StatusBadRequest, "no_wait must be a boolean")
@@ -1292,6 +1311,10 @@ func sanitizeSummaryAfterSteps(steps []run.AfterStepRecord, reveal bool) []run.A
 }
 
 func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
+	q, ok := parseRequestQuery(w, r)
+	if !ok {
+		return
+	}
 	runID := chi.URLParam(r, "run_id")
 	nodeAddr := decodeNodeIDParam(r)
 	fresh := runStateFreshnessRequested(r)
@@ -1315,10 +1338,10 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 	if canonical == "" {
 		canonical = nodeAddr
 	}
-	reveal := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("reveal_sensitive")), "true")
+	reveal := strings.EqualFold(strings.TrimSpace(q.Get("reveal_sensitive")), "true")
 	// `projection=board` is the conversation-refresh view: it carries the actor-owned chat state
 	// only, so it never opens the current epoch's log archive.
-	boardOnly := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("projection")), "board")
+	boardOnly := strings.EqualFold(strings.TrimSpace(q.Get("projection")), "board")
 	summary := *sum
 	if len(summary.AfterSteps) > 0 {
 		summary.AfterSteps = sanitizeSummaryAfterSteps(summary.AfterSteps, reveal)
@@ -1891,6 +1914,10 @@ func writeNodeLogs(w http.ResponseWriter, body []byte, truncated bool) {
 }
 
 func (s *Server) handleGetNodeLogs(w http.ResponseWriter, r *http.Request) {
+	q, ok := parseRequestQuery(w, r)
+	if !ok {
+		return
+	}
 	runID := chi.URLParam(r, "run_id")
 	nodeAddr := decodeNodeIDParam(r)
 
@@ -1917,7 +1944,7 @@ func (s *Server) handleGetNodeLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Explicit ?epoch= keeps single-shard semantics (404 for an unarchived shard).
-	if rawEpoch := strings.TrimSpace(r.URL.Query().Get("epoch")); rawEpoch != "" {
+	if rawEpoch := strings.TrimSpace(q.Get("epoch")); rawEpoch != "" {
 		s.serveNodeLogsEpoch(w, r, runID, canonical, nodeAddr, sum, rawEpoch)
 		return
 	}
@@ -1925,7 +1952,7 @@ func (s *Server) handleGetNodeLogs(w http.ResponseWriter, r *http.Request) {
 	tailLines := 0
 	// A *supplied* tail_lines is validated even when its value is empty: an empty or
 	// whitespace-only window is an invalid request, not an omitted parameter.
-	if q := r.URL.Query(); q.Has("tail_lines") {
+	if q.Has("tail_lines") {
 		rawTail := strings.TrimSpace(q.Get("tail_lines"))
 		parsed, parseErr := strconv.Atoi(rawTail)
 		// tail_lines scopes the response to a strictly positive newest-lines window; zero would
@@ -2378,7 +2405,7 @@ type decisionCardView struct {
 	Namespace     string   `json:"namespace,omitempty"`
 	Priority      string   `json:"priority"`
 	BlockingCount int      `json:"blocking_count"`
-	BlockingNodes []string `json:"blocking_nodes,omitempty"`
+	BlockingNodes []string `json:"blocking_nodes,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 }
 
 // decisionTopology is the forward-adjacency graph of one Run, including the implicit
@@ -2604,7 +2631,10 @@ type decisionQuery struct {
 }
 
 func (s *Server) handleListDecisions(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
+	q, ok := parseRequestQuery(w, r)
+	if !ok {
+		return
+	}
 	countOnly := strings.EqualFold(strings.TrimSpace(q.Get("count_only")), "true")
 	query := decisionQuery{
 		RunID:          queryAlias(q, "run_id", "run"),
@@ -3610,8 +3640,11 @@ func matchDecisionCard(cards []run.DecisionCard, cardID string) (run.DecisionCar
 }
 
 func (s *Server) handleGetDecision(w http.ResponseWriter, r *http.Request) {
+	q, ok := parseRequestQuery(w, r)
+	if !ok {
+		return
+	}
 	cardID := chi.URLParam(r, "id")
-	q := r.URL.Query()
 	runID := queryAlias(q, "run_id", "run")
 	nodeAddr := queryAlias(q, "node_addr", "node")
 	excludeWidgets := strings.EqualFold(strings.TrimSpace(q.Get("exclude_widgets")), "true")
@@ -3646,9 +3679,13 @@ func (s *Server) decisionWidgetCard(ctx context.Context, cardID, runID, nodeAddr
 }
 
 func (s *Server) handleMintDecisionWidgetTicket(w http.ResponseWriter, r *http.Request) {
+	q, ok := parseRequestQuery(w, r)
+	if !ok {
+		return
+	}
 	runID := chi.URLParam(r, "run_id")
 	cardID := chi.URLParam(r, "card_id")
-	nodeAddr := queryAlias(r.URL.Query(), "node_addr", "node")
+	nodeAddr := queryAlias(q, "node_addr", "node")
 
 	view, found, err := s.decisionWidgetCard(r.Context(), cardID, runID, nodeAddr)
 	if err != nil {
@@ -3685,9 +3722,13 @@ func (s *Server) handleMintDecisionWidgetTicket(w http.ResponseWriter, r *http.R
 // handleDecisionWidgetContent serves agent-authored HTML under a hard zero-egress policy. The ticket
 // is the only credential accepted, and it is scoped to exactly (run_id, card_id).
 func (s *Server) handleDecisionWidgetContent(w http.ResponseWriter, r *http.Request) {
+	q, ok := parseRequestQuery(w, r)
+	if !ok {
+		return
+	}
 	runID := chi.URLParam(r, "run_id")
 	cardID := chi.URLParam(r, "card_id")
-	ticket := strings.TrimSpace(r.URL.Query().Get("ticket"))
+	ticket := strings.TrimSpace(q.Get("ticket"))
 	if ticket == "" {
 		writeJSONError(w, http.StatusUnauthorized, "widget ticket required")
 		return
@@ -3787,7 +3828,11 @@ func (s *Server) handleListSecrets(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListConfigKind(w http.ResponseWriter, r *http.Request, isSecret bool) {
-	scope, ns, err := parseConfigScope(r.URL.Query().Get("scope"), r.URL.Query().Get("namespace"))
+	q, ok := parseRequestQuery(w, r)
+	if !ok {
+		return
+	}
+	scope, ns, err := parseConfigScope(q.Get("scope"), q.Get("namespace"))
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -3824,11 +3869,11 @@ func (s *Server) handleListConfigKind(w http.ResponseWriter, r *http.Request, is
 }
 
 type configUpsertPayload struct {
-	Scope     string `json:"scope,omitempty"`
-	Namespace string `json:"namespace,omitempty"`
-	Name      string `json:"name,omitempty"`
-	Value     string `json:"value,omitempty"`
-	Entries   []struct {
+	Scope     string     `json:"scope,omitempty"`
+	Namespace string     `json:"namespace,omitempty"`
+	Name      string     `json:"name,omitempty"`
+	Value     string     `json:"value,omitempty"`
+	Entries   []struct { //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 		Name  string `json:"name"`
 		Value string `json:"value"`
 	} `json:"entries,omitempty"`
@@ -3899,6 +3944,10 @@ func (s *Server) handleDeleteSecrets(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteConfigKind(w http.ResponseWriter, r *http.Request, isSecret bool) {
+	q, ok := parseRequestQuery(w, r)
+	if !ok {
+		return
+	}
 	var body struct {
 		Scope     string `json:"scope,omitempty"`
 		Namespace string `json:"namespace,omitempty"`
@@ -3910,16 +3959,16 @@ func (s *Server) handleDeleteConfigKind(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 	}
-	if qScope := strings.TrimSpace(r.URL.Query().Get("scope")); qScope != "" && body.Scope == "" {
+	if qScope := strings.TrimSpace(q.Get("scope")); qScope != "" && body.Scope == "" {
 		body.Scope = qScope
 	}
-	if qNS := strings.TrimSpace(r.URL.Query().Get("namespace")); qNS != "" && body.Namespace == "" {
+	if qNS := strings.TrimSpace(q.Get("namespace")); qNS != "" && body.Namespace == "" {
 		body.Namespace = qNS
 	}
 	if pathName := strings.TrimSpace(chi.URLParam(r, "name")); pathName != "" && body.Name == "" {
 		body.Name = pathName
 	}
-	if qName := strings.TrimSpace(r.URL.Query().Get("name")); qName != "" && body.Name == "" {
+	if qName := strings.TrimSpace(q.Get("name")); qName != "" && body.Name == "" {
 		body.Name = qName
 	}
 
@@ -4038,6 +4087,10 @@ func (s *Server) handleMintPreviewTicket(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleArtifactContent(w http.ResponseWriter, r *http.Request) {
+	q, ok := parseRequestQuery(w, r)
+	if !ok {
+		return
+	}
 	runID := chi.URLParam(r, "run_id")
 	artifactID := chi.URLParam(r, "artifact_id")
 
@@ -4046,7 +4099,7 @@ func (s *Server) handleArtifactContent(w http.ResponseWriter, r *http.Request) {
 		authorized := false
 		if tok, ok := extractBearerToken(r); ok && constantTimeEqual(tok, s.cfg.APIToken) {
 			authorized = true
-		} else if ticket := strings.TrimSpace(r.URL.Query().Get("ticket")); ticket != "" {
+		} else if ticket := strings.TrimSpace(q.Get("ticket")); ticket != "" {
 			if err := s.VerifyPreviewTicket(ticket, runID, artifactID); err == nil {
 				authorized = true
 			}
@@ -4055,7 +4108,7 @@ func (s *Server) handleArtifactContent(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
-	} else if ticket := strings.TrimSpace(r.URL.Query().Get("ticket")); ticket != "" {
+	} else if ticket := strings.TrimSpace(q.Get("ticket")); ticket != "" {
 		if err := s.VerifyPreviewTicket(ticket, runID, artifactID); err != nil {
 			writeJSONError(w, http.StatusUnauthorized, err.Error())
 			return
@@ -4094,7 +4147,7 @@ func (s *Server) handleArtifactContent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	payload, contentType, err := extractArtifactPreviewContent(art, rawBytes, strings.TrimSpace(r.URL.Query().Get("entry")))
+	payload, contentType, err := extractArtifactPreviewContent(art, rawBytes, strings.TrimSpace(q.Get("entry")))
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, err.Error())
 		return

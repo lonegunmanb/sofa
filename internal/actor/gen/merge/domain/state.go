@@ -69,7 +69,7 @@ type TerminalResult struct {
 	MergedCommitSHA    string           `json:"merged_commit_sha,omitempty"`
 	CandidateBranch    string           `json:"candidate_branch,omitempty"`
 	CandidateCommitSHA string           `json:"candidate_commit_sha,omitempty"`
-	ConflictFiles      []string         `json:"conflict_files,omitempty"`
+	ConflictFiles      []string         `json:"conflict_files,omitempty"` //nolint:tmgocheck // persisted merge domain state field; optional and omitted when no conflict
 	GatekeeperFailure  string           `json:"gatekeeper_failure,omitempty"`
 	FailureReport      string           `json:"failure_report,omitempty"`
 	Error              string           `json:"error,omitempty"`
@@ -304,6 +304,8 @@ func (s State) Project() mergetypes.GetMergeStateResp {
 		RepoURL:         s.RepoURL,
 		TargetBranch:    s.TargetBranch,
 		LatestTargetSHA: s.LatestTargetSHA,
+		Queue:           make([]mergetypes.CandidateTicket, 0, len(s.Queue)),
+		History:         make([]mergetypes.CandidateTicket, 0, len(s.History)),
 	}
 	if inFlight, ok := s.Tickets[s.InFlight]; ok {
 		candidate := cloneCandidate(inFlight.Candidate)

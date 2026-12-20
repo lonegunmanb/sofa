@@ -9,6 +9,7 @@ package gitx
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -111,8 +112,21 @@ type BranchEntry struct {
 
 // LedgerSnapshot is a JSON-serializable snapshot of a Ledger's state.
 type LedgerSnapshot struct {
-	ProtectedSources []SourceRef   `json:"protected_sources,omitempty"`
-	Entries          []BranchEntry `json:"entries,omitempty"`
+	ProtectedSources []SourceRef   `json:"protected_sources"`
+	Entries          []BranchEntry `json:"entries"`
+}
+
+// MarshalJSON serializes empty collections as JSON arrays so legacy persisted snapshots that omit
+// entries or protected_sources still project the required array shape after decode.
+func (s LedgerSnapshot) MarshalJSON() ([]byte, error) {
+	type ledgerSnapshotJSON LedgerSnapshot
+	if s.ProtectedSources == nil {
+		s.ProtectedSources = []SourceRef{}
+	}
+	if s.Entries == nil {
+		s.Entries = []BranchEntry{}
+	}
+	return json.Marshal(ledgerSnapshotJSON(s))
 }
 
 type ledgerKey struct {
@@ -626,7 +640,10 @@ func branchPreserved(entry BranchEntry, protected, sources []SourceRef, preserve
 // Snapshot exports a JSON-serializable snapshot of protected sources and registered entries.
 func (l *Ledger) Snapshot() LedgerSnapshot {
 	if l == nil {
-		return LedgerSnapshot{}
+		return LedgerSnapshot{
+			ProtectedSources: []SourceRef{},
+			Entries:          []BranchEntry{},
+		}
 	}
 	l.mu.RLock()
 	protected := make([]SourceRef, len(l.protectedSources))

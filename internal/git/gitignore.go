@@ -42,7 +42,7 @@ type GitignoreReadResult = nibspec.GitignoreReadResult
 // GitignoreUpdateResult is a real alias onto the generic nib DTO.
 //
 // Deprecated: use nib/spec.GitignoreUpdateResult instead.
-type GitignoreUpdateResult = nibspec.GitignoreUpdateResult
+type GitignoreUpdateResult = nibspec.GitignoreUpdateResult //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 
 // hostGitignoreTrust records the SHA-256 of every .gitignore the host itself wrote. The registry is
 // process memory only: it is never persisted, so a restarted epoch falls back to "not trusted" and

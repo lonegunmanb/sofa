@@ -60,6 +60,10 @@ func (s *Server) ListTaskEvents(taskID string, generation uint64, tail int) (tas
 }
 
 func (s *Server) handleListTaskEvents(w http.ResponseWriter, r *http.Request) {
+	q, ok := parseRequestQuery(w, r)
+	if !ok {
+		return
+	}
 	taskID := strings.TrimSpace(chi.URLParam(r, "task_id"))
 	if taskID == "" {
 		writeAPIError(w, http.StatusBadRequest, "INVALID_TASK_ID", "task_id is required")
@@ -71,7 +75,8 @@ func (s *Server) handleListTaskEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tailLines := 0
-	if query := r.URL.Query(); query.Has("tail_lines") {
+	query := q
+	if query.Has("tail_lines") {
 		rawTail := strings.TrimSpace(query.Get("tail_lines"))
 		parsed, parseErr := strconv.Atoi(rawTail)
 		if parseErr != nil || parsed <= 0 {

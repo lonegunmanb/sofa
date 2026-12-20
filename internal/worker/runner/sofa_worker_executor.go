@@ -356,14 +356,14 @@ type SofaWorkerTaskPayload struct {
 	Prompt       string            `json:"prompt,omitempty"`
 	QCPrompt     string            `json:"qc_prompt,omitempty"`
 
-	Sandboxes      map[string]sandboxspec.SandboxConfig `json:"sandboxes,omitempty"`
-	Harnesses      map[string]harnessspec.HarnessConfig `json:"harnesses,omitempty"`
-	ModelProviders map[string]provider.Config           `json:"model_providers,omitempty"`
-	MCPServers     []mcppkg.Config                      `json:"mcp_servers,omitempty"`
-	MCPResources   []toolruntime.MCPResourceSpec        `json:"mcp_resources,omitempty"`
-	Tools          map[string]plan.ToolSpec             `json:"tools,omitempty"`
-	ToolEnvs       map[string]ExternalToolEnvConfig     `json:"tool_envs,omitempty"`
-	Imports        []artifact.ImportRequest             `json:"imports,omitempty"`
+	Sandboxes      map[string]sandboxspec.SandboxConfig `json:"sandboxes,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Harnesses      map[string]harnessspec.HarnessConfig `json:"harnesses,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	ModelProviders map[string]provider.Config           `json:"model_providers,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	MCPServers     []mcppkg.Config                      `json:"mcp_servers,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	MCPResources   []toolruntime.MCPResourceSpec        `json:"mcp_resources,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Tools          map[string]plan.ToolSpec             `json:"tools,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	ToolEnvs       map[string]ExternalToolEnvConfig     `json:"tool_envs,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Imports        []artifact.ImportRequest             `json:"imports,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 
 	BundleDir             string                        `json:"bundle_dir,omitempty"`
 	TempRoot              string                        `json:"temp_root,omitempty"`
@@ -374,11 +374,11 @@ type SofaWorkerTaskPayload struct {
 	MaxArtifactReworks    int                           `json:"max_artifact_reworks,omitempty"`
 	StallTimeout          time.Duration                 `json:"stall_timeout,omitempty"`
 	WatchdogCheckInterval time.Duration                 `json:"watchdog_check_interval,omitempty"`
-	AllocatedDevices      []sandboxspec.AllocatedDevice `json:"allocated_devices,omitempty"`
+	AllocatedDevices      []sandboxspec.AllocatedDevice `json:"allocated_devices,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 
 	ArbitrationDirective        *ArbitrationResumeDirective   `json:"arbitration_directive,omitempty"`
 	ArbitrationCompleted        bool                          `json:"arbitration_completed,omitempty"`
-	PreviousBaselineCheckpoints []checkpoint.CheckpointRecord `json:"previous_baseline_checkpoints,omitempty"`
+	PreviousBaselineCheckpoints []checkpoint.CheckpointRecord `json:"previous_baseline_checkpoints,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 }
 
 // NewSofaWorkerTaskPayload copies the serializable fields of req into an attempt payload.
@@ -2423,7 +2423,7 @@ type workerOutcomeEvent struct {
 	WorkBranch          string                      `json:"work_branch,omitempty"`
 	CommitSHA           string                      `json:"commit_sha,omitempty"`
 	ResultJSON          json.RawMessage             `json:"result_json,omitempty"`
-	Artifacts           []model.ArtifactRef         `json:"artifacts,omitempty"`
+	Artifacts           []model.ArtifactRef         `json:"artifacts,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	FallbackName        string                      `json:"fallback_name,omitempty"`
 	FallbackTarget      string                      `json:"fallback_target,omitempty"`
 	FallbackReason      string                      `json:"fallback_reason,omitempty"`

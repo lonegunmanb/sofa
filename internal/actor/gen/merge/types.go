@@ -87,9 +87,9 @@ type GetStateRequest struct{}
 // inspect. The rich ticket view is produced by the hand-written facade, which
 // owns the persisted domain state.
 type GetStateResponse struct {
-	QueuedTickets []string `json:"queued_tickets,omitempty"`
+	QueuedTickets []string `json:"queued_tickets"`
 	InFlight      string   `json:"in_flight,omitempty"`
 	DispatchPhase string   `json:"dispatch_phase,omitempty"`
-	PendingAcks   []string `json:"pending_acks,omitempty"`
+	PendingAcks   []string `json:"pending_acks"`
 	LatestEpoch   uint64   `json:"latest_epoch,omitempty"`
 }

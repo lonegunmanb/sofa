@@ -20,7 +20,7 @@ type liveSessionWireRecord struct {
 	Profile             string                         `json:"profile,omitempty"`
 	ReasoningEffort     string                         `json:"reasoning_effort,omitempty"`
 	Provider            *harnessruntime.ProviderConfig `json:"provider,omitempty"`
-	HarnessEnv          map[string]string              `json:"harness_env,omitempty"`
+	HarnessEnv          map[string]string              `json:"harness_env,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	HarnessOptionsJSON  []byte                         `json:"harness_options_json,omitempty"`
 	Sandbox             sandboxspec.SandboxConfig      `json:"sandbox"`
 	ExecRoot            string                         `json:"exec_root,omitempty"`

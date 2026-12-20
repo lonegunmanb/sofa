@@ -33,7 +33,7 @@ type (
 	// Issue describes a structured validation failure returned by a tool invocation.
 	Issue = nibspec.Issue
 	// ToolResponse is the standard typed envelope returned by Go tool invocations.
-	ToolResponse[T any] = nibspec.ToolResponse[T]
+	ToolResponse[T any] = nibspec.ToolResponse[T] //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	// ChangedPath describes one changed entry reported by git status.
 	ChangedPath = nibspec.ChangedPath
 	// FallbackConfig is the resolved form of one worker fallback block.
@@ -43,7 +43,7 @@ type (
 	// GitignoreReadResult is the host-side view of a workspace .gitignore.
 	GitignoreReadResult = nibspec.GitignoreReadResult
 	// GitignoreUpdateResult describes one .gitignore mutation.
-	GitignoreUpdateResult = nibspec.GitignoreUpdateResult
+	GitignoreUpdateResult = nibspec.GitignoreUpdateResult //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 )
 
 // NormalizeTaintSet validates, dedupes, and sorts a taint/toleration set ascending.

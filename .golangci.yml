@@ -12,7 +12,13 @@ linters:
     - gocognit
     - gocritic
     - depguard
+    - tmgocheck
   settings:
+    custom:
+      tmgocheck:
+        type: module
+        description: Project-specific Go lint rules for sofa, r42, and erya.
+        original-url: github.com/lonegunmanb/tmgocheck
     depguard:
       rules:
         no_cgo:

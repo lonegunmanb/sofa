@@ -176,6 +176,10 @@ func (h *WSHub) HandleWorkerLifecycle(topic string, rawData []byte) error {
 }
 
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
+	q, ok := parseRequestQuery(w, r)
+	if !ok {
+		return
+	}
 	subprotocols, ok := s.websocketSubprotocols(r)
 	if !ok {
 		writeAPIError(w, http.StatusUnauthorized, "UNAUTHORIZED", "unauthorized")
@@ -183,7 +187,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	connCtx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	topics := parseWSTopics(r.URL.Query().Get("topics"))
+	topics := parseWSTopics(q.Get("topics"))
 	sub, ch, subscribed := s.hub.subscribe(topics, cancel)
 	if !subscribed {
 		writeAPIError(w, http.StatusServiceUnavailable, "SERVER_SHUTTING_DOWN", "server shutting down")

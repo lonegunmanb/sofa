@@ -32,7 +32,7 @@ var (
 type PersistedEnvelope[TCtrl any, TDom any] struct {
 	Control TCtrl                     `json:"control"`
 	Domain  TDom                      `json:"domain"`
-	Outbox  []protocol.OutboxEnvelope `json:"outbox,omitempty"`
+	Outbox  []protocol.OutboxEnvelope `json:"outbox,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	// NextOutboxSeq is the monotonic per-actor outbox sequence last handed out.
 	// It is committed in the same atomic save as the rows it names, so a MessageID
 	// can never be re-used after the head row is consumed.

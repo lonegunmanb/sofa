@@ -350,7 +350,7 @@ type GetTaskResp struct {
 	CheckpointSeq     uint64           `json:"checkpoint_seq,omitempty"`
 	CheckpointDigest  string           `json:"checkpoint_digest,omitempty"`
 	CheckpointBlobKey string           `json:"checkpoint_blob_key,omitempty"`
-	CheckpointHistory []CheckpointRef  `json:"checkpoint_history,omitempty"`
+	CheckpointHistory []CheckpointRef  `json:"checkpoint_history,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	ControlVersion    uint64           `json:"control_version,omitempty"`
 	PendingDecisionID string           `json:"pending_decision_id,omitempty"`
 	DecisionAnswer    json.RawMessage  `json:"decision_answer,omitempty"`
