@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/blob"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	"github.com/lonegunmanb/sofa/nib/harness/verify"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -37,12 +39,23 @@ func buildAgyLinuxPluginBundle(t *testing.T, arch string) string {
 
 	pluginDir, err := filepath.Abs(filepath.Join("..", "..", "..", "plugins", "sofa-harness-agy"))
 	require.NoError(t, err)
+	sdkDir := filepath.Join(pluginDir, "..", "..", "nib", "sdk", "python")
+
+	wheelDir := t.TempDir()
+	wheelCmd := exec.Command("uv", "build", "--wheel", "--out-dir", wheelDir)
+	wheelCmd.Dir = sdkDir
+	wheelOut, err := wheelCmd.CombinedOutput()
+	require.NoError(t, err, "build nib-harness-sdk wheel: %s", string(wheelOut))
+	wheels, err := filepath.Glob(filepath.Join(wheelDir, "*.whl"))
+	require.NoError(t, err)
+	require.Len(t, wheels, 1, "expected exactly one nib-harness-sdk wheel")
 
 	cmd := exec.Command(
 		"uv", "run", "--python", "3.12",
 		"./scripts/build_linux_bundle.py",
 		"--out", bundleStaging,
 		"--arch", arch,
+		"--nib-sdk-wheel", wheels[0],
 	)
 	cmd.Dir = pluginDir
 	out, err := cmd.CombinedOutput()
@@ -55,6 +68,56 @@ func buildAgyLinuxPluginBundle(t *testing.T, arch string) string {
 	require.NoError(t, os.MkdirAll(filepath.Dir(platformDir), 0o755))
 	require.NoError(t, os.Rename(builtDir, platformDir))
 	return pluginRoot
+}
+
+func requireAgyBundleToolchain(t *testing.T) {
+	t.Helper()
+	uvPath := resolveUv(t)
+	if uvPath == "" {
+		t.Skip("skip: uv is not installed, so the agy bundle cannot be built offline")
+	}
+	uvDir := filepath.Dir(uvPath)
+	pathValue := os.Getenv("PATH")
+	if pathValue == "" {
+		pathValue = uvDir
+	} else {
+		pathValue = uvDir + string(os.PathListSeparator) + pathValue
+	}
+	t.Setenv("PATH", pathValue)
+}
+
+func TestAgyPluginBundlePassesNibHarnessVerify(t *testing.T) {
+	requireAgyBundleToolchain(t)
+	if runtime.GOOS != "linux" {
+		t.Skip("skip: agy linux bundle static verification requires a linux host")
+	}
+	arch := runtime.GOARCH
+	if arch != "amd64" && arch != "arm64" {
+		t.Skipf("skip: unsupported host architecture %q", arch)
+	}
+	pluginRoot := buildAgyLinuxPluginBundle(t, arch)
+
+	prepared, err := harnessinstaller.NewInstaller().Prepare(context.Background(),
+		harnessspec.HarnessConfig{Name: "agy"}.Pure(),
+		harnessinstaller.Platform{OS: "linux", Arch: arch},
+		harnessinstaller.ResolveOptions{PluginDir: pluginRoot})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	result, err := verify.RunVerify(ctx, verify.VerifyOptions{
+		PluginPath:   prepared.HostPath,
+		WorkDir:      t.TempDir(),
+		Env:          os.Environ(),
+		ProviderType: "openai",
+		SkipLLMChaos: true,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, result.Static)
+	require.True(t, result.Passed, "verify failed:\n%s", result.FormatText())
+	require.True(t, result.Static.Passed, "static audit failed:\n%s", result.Static.FormatText())
+	assert.Nil(t, result.Chaos)
+	assert.Equal(t, 0, result.ExitCode())
 }
 
 func TestWorkerRunnerWithExternalAgyPluginPodmanIntegration(t *testing.T) {

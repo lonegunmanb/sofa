@@ -1,17 +1,24 @@
-"""Async 7-RPC AgentHarnessServicer implementation over grpc.aio."""
+"""Async 7-RPC nib.harness.v2 AgentHarnessServicer implementation over grpc.aio."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import json
+import logging
 import os
-import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
 
-from sofa.harness.v1 import harness_pb2, harness_pb2_grpc
+from nib_harness_sdk import (
+    AsyncPipeQueue,
+    AsyncTurnForwarder,
+    BaseHarnessServicer,
+    BuiltinTool,
+    build_capabilities,
+    harness_pb2,
+)
 
 from sofa_harness_agy import __version__
 from sofa_harness_agy.acp_backend import is_isolated_home_env, resolve_window_settings
@@ -24,6 +31,106 @@ from sofa_harness_agy.backend import (
     classify_exception,
 )
 from sofa_harness_agy.utf8_guard import sanitize_proto_strings, sanitize_utf8
+
+logger = logging.getLogger(__name__)
+
+_AGY_PATH_KEYS = ("path", "Path", "AbsolutePath", "file_path", "filePath", "target_file")
+_AGY_MOVE_PATH_KEYS = ("Source", "Destination", "path", "Path", "AbsolutePath")
+
+
+def _builtin_tools() -> tuple[BuiltinTool, ...]:
+    read_names = (
+        "view_file",
+        "read_file",
+        "grep_search",
+        "find_by_name",
+        "list_dir",
+        "list_directory",
+        "search_directory",
+        "find_file",
+        "view_file_outline",
+        "view_code_item",
+        "view_content_chunk",
+        "command_status",
+        "read_terminal",
+        "read_notebook",
+        "read_url_content",
+        "search_web",
+        "list_resources",
+        "read_resource",
+        "tool_search",
+        "skill_lookup",
+    )
+    write_names = (
+        "write_file",
+        "edit_file",
+        "create_file",
+        "delete_file",
+        "write_to_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "client_create_file",
+        "edit_notebook",
+        "notebook_edit",
+        "delete_directory",
+        "move",
+        "generate_image",
+    )
+    exec_names = (
+        "run_command",
+        "bash",
+        "sh",
+        "send_command_input",
+        "shell_exec",
+        "execute_notebook",
+        "notebook_execution",
+        "run_workflow",
+    )
+    meta_names = (
+        "ask_question",
+        "call_mcp_tool",
+        "list_mcp_resources",
+        "read_mcp_resource",
+        "finish",
+        "invoke_subagent",
+        "schedule",
+    )
+    tools: list[BuiltinTool] = []
+    for name in read_names:
+        tools.append(BuiltinTool(name, "READ", path_arg_keys=_AGY_PATH_KEYS))
+    for name in write_names:
+        keys = _AGY_MOVE_PATH_KEYS if name == "move" else _AGY_PATH_KEYS
+        tools.append(BuiltinTool(name, "WRITE", path_arg_keys=keys))
+    for name in exec_names:
+        tools.append(BuiltinTool(name, "EXEC", path_arg_keys=_AGY_PATH_KEYS))
+    for name in meta_names:
+        tools.append(BuiltinTool(name, "META"))
+    return tuple(tools)
+
+
+AGY_BUILTIN_TOOLS: tuple[BuiltinTool, ...] = _builtin_tools()
+
+
+def _build_capabilities(version: str) -> harness_pb2.GetCapabilitiesResponse:
+    isolated = is_isolated_home_env(dict(os.environ))
+    return build_capabilities(
+        harness_name="agy",
+        harness_version=sanitize_utf8(version),
+        builtin_tools=AGY_BUILTIN_TOOLS,
+        supported_provider_types=[],
+        protocol_version=2,
+        supports_session_resume=True,
+        supports_session_fork=False,
+        supports_mcp_servers=True,
+        supports_mcp_resources=False,
+        supports_skills=True,
+        deny_feedback_mode=(
+            harness_pb2.DENY_FEEDBACK_MODE_INLINE
+            if isolated
+            else harness_pb2.DENY_FEEDBACK_MODE_BLIND
+        ),
+        supports_post_tool_context=False,
+    )
 
 
 def _error_detail(
@@ -40,83 +147,121 @@ def _error_detail(
 
 
 @dataclass
-class _ActiveTurn:
-    turn_id: str
-    outbound_queue: asyncio.Queue[harness_pb2.PluginTurnFrame | None] = field(default_factory=asyncio.Queue)
-    pending_hooks: dict[str, asyncio.Future[harness_pb2.HostTurnFrame]] = field(default_factory=dict)
-    pending_tools: dict[str, asyncio.Future[harness_pb2.InvokeHostToolResponse]] = field(default_factory=dict)
-    turn_task: asyncio.Task[None] | None = None
-    aborted: bool = False
-
-
-@dataclass
 class _ManagedSession:
     session_id: str
     backend_session: AgentSession
     host_tool_names: set[str]
+    host_tool_namespace: str = ""
     turn_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    active_turn: _ActiveTurn | None = None
+    abort_event: asyncio.Event | None = None
+    active_turn_id: str = ""
+    pending_abort_turn_id: str = ""
+    aborted: bool = False
 
 
-class _StreamTurnCallbacks:
-    """TurnCallbacks bridging backend events, hooks, and host tools onto RunTurn queue."""
+class _ForwarderTurnCallbacks:
+    """TurnCallbacks bridging backend hooks/tools/events onto AsyncTurnForwarder."""
 
-    def __init__(self, turn: _ActiveTurn, loop: asyncio.AbstractEventLoop) -> None:
-        self._turn = turn
-        self._loop = loop
+    def __init__(self, forwarder: AsyncTurnForwarder) -> None:
+        self._forwarder = forwarder
+        self.stream_queue = AsyncPipeQueue(self._send_stream_item, name="agy-acp-stream")
+        forwarder.register_pipe_queue(self.stream_queue)
+
+    async def _send_stream_item(self, item: Any) -> None:
+        kind = item[0]
+        if kind == "event":
+            event = item[1]
+            sanitize_proto_strings(event)
+            await self._forwarder.emit_event(event)
+            return
+        if kind == "pre":
+            payload, future = item[1], item[2]
+            try:
+                decision = await self._forwarder.observe_pre_tool(
+                    sanitize_utf8(str(payload.get("tool_name", ""))),
+                    tool_call_id=sanitize_utf8(str(payload.get("tool_call_id", ""))),
+                    arguments_json=payload.get("arguments_json", b""),
+                    tool_category=int(
+                        payload.get(
+                            "tool_category", harness_pb2.TOOL_CATEGORY_UNSPECIFIED
+                        )
+                    ),
+                    command_preview=sanitize_utf8(str(payload.get("command_preview", ""))),
+                    channel=int(
+                        payload.get(
+                            "channel", harness_pb2.OBSERVATION_CHANNEL_STREAM
+                        )
+                    ),
+                    subagent_id=sanitize_utf8(str(payload.get("subagent_id", ""))),
+                )
+            except BaseException as exc:  # noqa: BLE001 - propagate to caller future
+                if not future.done():
+                    future.set_exception(exc)
+                raise
+            if not future.done():
+                future.set_result(decision)
+            return
+        if kind == "post":
+            payload, future = item[1], item[2]
+            try:
+                ack = await self._forwarder.observe_post_tool(
+                    sanitize_utf8(str(payload.get("tool_name", ""))),
+                    tool_call_id=sanitize_utf8(str(payload.get("tool_call_id", ""))),
+                    succeeded=bool(payload.get("succeeded", True)),
+                    error_message=sanitize_utf8(str(payload.get("error_message", ""))),
+                    command_preview=sanitize_utf8(str(payload.get("command_preview", ""))),
+                    exit_code=int(payload.get("exit_code", 0)),
+                    has_exit_code=bool(payload.get("has_exit_code", False)),
+                    channel=int(
+                        payload.get(
+                            "channel", harness_pb2.OBSERVATION_CHANNEL_STREAM
+                        )
+                    ),
+                    subagent_id=sanitize_utf8(str(payload.get("subagent_id", ""))),
+                    arguments_json=payload.get("arguments_json", b""),
+                )
+            except BaseException as exc:  # noqa: BLE001 - propagate to caller future
+                if not future.done():
+                    future.set_exception(exc)
+                raise
+            if not future.done():
+                future.set_result(str(getattr(ack, "additional_context", "") or ""))
+            return
+        raise ValueError(f"unknown stream queue item kind {kind!r}")
 
     async def emit_event(self, event: harness_pb2.SessionEvent) -> None:
         sanitize_proto_strings(event)
-        await self._turn.outbound_queue.put(harness_pb2.PluginTurnFrame(event=event))
+        await self._forwarder.emit_event(event)
 
     async def invoke_host_tool(
         self, tool_call_id: str, tool_name: str, arguments_json: bytes
     ) -> harness_pb2.InvokeHostToolResponse:
-        call_id = sanitize_utf8(tool_call_id) or f"tc-{uuid.uuid4().hex[:12]}"
-        fut: asyncio.Future[harness_pb2.InvokeHostToolResponse] = self._loop.create_future()
-        self._turn.pending_tools[call_id] = fut
-        try:
-            await self._turn.outbound_queue.put(
-                harness_pb2.PluginTurnFrame(
-                    invoke_host_tool=harness_pb2.InvokeHostToolRequest(
-                        tool_call_id=call_id,
-                        tool_name=sanitize_utf8(tool_name),
-                        arguments_json=arguments_json,
-                    )
-                )
-            )
-            return await fut
-        finally:
-            self._turn.pending_tools.pop(call_id, None)
+        return await self._forwarder.invoke_host_tool(
+            sanitize_utf8(tool_name),
+            arguments_json,
+            sanitize_utf8(tool_call_id),
+        )
 
     async def pre_tool_use(
         self,
         tool_call_id: str,
         tool_name: str,
         arguments_json: bytes,
+        *,
         tool_category: int = harness_pb2.TOOL_CATEGORY_UNSPECIFIED,
         command_preview: str = "",
+        channel: int = harness_pb2.OBSERVATION_CHANNEL_HOOK,
+        subagent_id: str = "",
     ) -> harness_pb2.PreToolUseDecision:
-        hook_id = f"hk-pre-{uuid.uuid4().hex[:12]}"
-        fut: asyncio.Future[harness_pb2.HostTurnFrame] = self._loop.create_future()
-        self._turn.pending_hooks[hook_id] = fut
-        try:
-            await self._turn.outbound_queue.put(
-                harness_pb2.PluginTurnFrame(
-                    pre_tool_use=harness_pb2.PreToolUseRequest(
-                        hook_call_id=hook_id,
-                        tool_call_id=sanitize_utf8(tool_call_id),
-                        tool_name=sanitize_utf8(tool_name),
-                        arguments_json=arguments_json,
-                        tool_category=tool_category,
-                        command_preview=sanitize_utf8(command_preview),
-                    )
-                )
-            )
-            frame = await fut
-            return frame.pre_tool_use_decision
-        finally:
-            self._turn.pending_hooks.pop(hook_id, None)
+        return await self._forwarder.observe_pre_tool(
+            sanitize_utf8(tool_name),
+            tool_call_id=sanitize_utf8(tool_call_id),
+            arguments_json=arguments_json,
+            tool_category=tool_category,
+            command_preview=sanitize_utf8(command_preview),
+            channel=channel,
+            subagent_id=sanitize_utf8(subagent_id),
+        )
 
     async def post_tool_use(
         self,
@@ -124,39 +269,38 @@ class _StreamTurnCallbacks:
         tool_name: str,
         succeeded: bool,
         error_message: str,
+        *,
+        channel: int = harness_pb2.OBSERVATION_CHANNEL_HOOK,
+        subagent_id: str = "",
+        arguments_json: bytes = b"",
         command_preview: str = "",
-        exit_code: int | None = None,
+        exit_code: int = 0,
+        has_exit_code: bool = False,
     ) -> str:
-        hook_id = f"hk-post-{uuid.uuid4().hex[:12]}"
-        fut: asyncio.Future[harness_pb2.HostTurnFrame] = self._loop.create_future()
-        self._turn.pending_hooks[hook_id] = fut
-        try:
-            await self._turn.outbound_queue.put(
-                harness_pb2.PluginTurnFrame(
-                    post_tool_use=harness_pb2.PostToolUseRequest(
-                        hook_call_id=hook_id,
-                        tool_call_id=sanitize_utf8(tool_call_id),
-                        tool_name=sanitize_utf8(tool_name),
-                        succeeded=succeeded,
-                        error_message=sanitize_utf8(error_message),
-                        command_preview=sanitize_utf8(command_preview),
-                        exit_code=exit_code if exit_code is not None else 0,
-                        has_exit_code=exit_code is not None,
-                    )
-                )
-            )
-            frame = await fut
-            if frame.WhichOneof("payload") != "post_tool_use_ack":
-                return ""
-            return frame.post_tool_use_ack.additional_context
-        finally:
-            self._turn.pending_hooks.pop(hook_id, None)
+        ack = await self._forwarder.observe_post_tool(
+            sanitize_utf8(tool_name),
+            tool_call_id=sanitize_utf8(tool_call_id),
+            succeeded=succeeded,
+            error_message=sanitize_utf8(error_message),
+            command_preview=sanitize_utf8(command_preview),
+            exit_code=exit_code,
+            has_exit_code=has_exit_code,
+            channel=channel,
+            subagent_id=sanitize_utf8(subagent_id),
+            arguments_json=arguments_json,
+        )
+        return str(getattr(ack, "additional_context", "") or "")
 
 
-class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
-    """Implements all 7 RPCs of sofa.harness.v1.AgentHarness."""
+class AgentHarnessServicer(BaseHarnessServicer):
+    """Implements all 7 RPCs of nib.harness.v2.AgentHarness."""
 
-    def __init__(self, backend: AgentBackend | None = None, version: str = __version__) -> None:
+    def __init__(
+        self,
+        backend: AgentBackend | None = None,
+        version: str = __version__,
+    ) -> None:
+        super().__init__(capabilities=_build_capabilities(version))
         self._backend: AgentBackend = backend or HybridBackend()
         self._version = version
         self._sessions: dict[str, _ManagedSession] = {}
@@ -164,30 +308,20 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
     async def GetCapabilities(
         self, request: harness_pb2.GetCapabilitiesRequest, context: Any
     ) -> harness_pb2.GetCapabilitiesResponse:
-        isolated = is_isolated_home_env(dict(os.environ))
-        deny_feedback_mode = (
-            harness_pb2.DENY_FEEDBACK_MODE_INLINE
-            if isolated
-            else harness_pb2.DENY_FEEDBACK_MODE_BLIND
-        )
-        return harness_pb2.GetCapabilitiesResponse(
-            harness_name="agy",
-            harness_version=sanitize_utf8(self._version),
-            protocol_version=1,
-            supported_provider_types=[],
-            supports_session_resume=True,
-            supports_mcp_servers=True,
-            supports_mcp_resources=False,
-            supports_skills=True,
-            supports_session_fork=False,
-            deny_feedback_mode=deny_feedback_mode,
-            supports_post_tool_context=False,
-        )
+        self.capabilities = _build_capabilities(self._version)
+        return self.capabilities
+
+    @staticmethod
+    def _classify(exc: BaseException, *, aborted: bool = False) -> harness_pb2.ErrorDetail:
+        detail = classify_exception(exc, aborted=aborted)
+        detail.message = sanitize_utf8(detail.message)
+        return detail
 
     async def OpenSession(
         self, request: harness_pb2.OpenSessionRequest, context: Any
     ) -> harness_pb2.OpenSessionResponse:
-        if request.fork_from_session_id.strip():
+        fork_from_session_id = (request.fork_from_session_id or "").strip()
+        if fork_from_session_id:
             return harness_pb2.OpenSessionResponse(
                 error=_error_detail(
                     harness_pb2.ERROR_CATEGORY_UNSUPPORTED_CAPABILITY,
@@ -227,6 +361,7 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
         params = SessionOpenParams(
             session_id=request.session_id,
             resume_session_id=request.resume_session_id,
+            fork_from_session_id=fork_from_session_id,
             model=request.model,
             profile=request.profile,
             reasoning_effort=request.reasoning_effort,
@@ -237,22 +372,30 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
             harness_env=dict(request.harness_env),
             harness_options=harness_options,
             host_tools=list(request.host_tools),
-            available_tools_configured=request.HasField("available_tools") and request.available_tools.configured,
-            available_tools=list(request.available_tools.names) if request.HasField("available_tools") else [],
-            excluded_tools_configured=request.HasField("excluded_tools") and request.excluded_tools.configured,
-            excluded_tools=list(request.excluded_tools.names) if request.HasField("excluded_tools") else [],
+            available_tools_configured=request.HasField("available_tools")
+            and request.available_tools.configured,
+            available_tools=list(request.available_tools.names)
+            if request.HasField("available_tools")
+            else [],
+            excluded_tools_configured=request.HasField("excluded_tools")
+            and request.excluded_tools.configured,
+            excluded_tools=list(request.excluded_tools.names)
+            if request.HasField("excluded_tools")
+            else [],
             skill_directories=list(request.skill_directories),
             skills=list(request.skills),
             disabled_skills=list(request.disabled_skills),
             mcp_servers=list(request.mcp_servers),
             context_window_tokens=context_window_tokens,
             auto_compact_token_limit=auto_compact_token_limit,
+            provider=request.provider if request.HasField("provider") else None,
+            host_tool_namespace=request.host_tool_namespace,
         )
 
         try:
             sess_id, resumed, backend_session = await self._backend.open_session(params)
-        except Exception as exc:  # noqa: BLE001 - RPC boundary maps backend faults to ErrorDetail
-            return harness_pb2.OpenSessionResponse(error=classify_exception(exc))
+        except Exception as exc:  # noqa: BLE001 - RPC boundary maps backend faults
+            return harness_pb2.OpenSessionResponse(error=self._classify(exc))
 
         sess_id = sanitize_utf8(sess_id)
 
@@ -265,8 +408,11 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
             session_id=sess_id,
             backend_session=backend_session,
             host_tool_names={spec.name for spec in params.host_tools},
+            host_tool_namespace=params.host_tool_namespace,
         )
-        return harness_pb2.OpenSessionResponse(session_id=sanitize_utf8(sess_id), resumed=resumed)
+        return harness_pb2.OpenSessionResponse(
+            session_id=sanitize_utf8(sess_id), resumed=resumed
+        )
 
     async def RunTurn(
         self,
@@ -274,29 +420,44 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
         context: Any,
     ) -> AsyncIterator[harness_pb2.PluginTurnFrame]:
         req_iter = aiter(request_iterator)
-        try:
-            first_frame = await anext(req_iter)
-        except StopAsyncIteration:
-            yield harness_pb2.PluginTurnFrame(
-                turn_result=harness_pb2.TurnResult(
-                    error=_error_detail(
-                        harness_pb2.ERROR_CATEGORY_INTERNAL,
-                        "RunTurn stream closed before StartTurnRequest",
+        first_frame: harness_pb2.HostTurnFrame | None = None
+        saw_flush = False
+        while first_frame is None:
+            try:
+                frame = await anext(req_iter)
+            except StopAsyncIteration:
+                if saw_flush:
+                    return
+                yield harness_pb2.PluginTurnFrame(
+                    turn_result=harness_pb2.TurnResult(
+                        error=_error_detail(
+                            harness_pb2.ERROR_CATEGORY_INTERNAL,
+                            "RunTurn stream closed before StartTurnRequest",
+                        )
                     )
                 )
-            )
-            return
+                return
 
-        if first_frame.WhichOneof("payload") != "start_turn":
-            yield harness_pb2.PluginTurnFrame(
-                turn_result=harness_pb2.TurnResult(
-                    error=_error_detail(
-                        harness_pb2.ERROR_CATEGORY_INTERNAL,
-                        "first RunTurn frame must be StartTurnRequest",
+            payload_kind = frame.WhichOneof("payload")
+            if payload_kind == "flush_request":
+                saw_flush = True
+                yield harness_pb2.PluginTurnFrame(
+                    flush_ack=harness_pb2.FlushAck(
+                        flush_id=sanitize_utf8(frame.flush_request.flush_id)
                     )
                 )
-            )
-            return
+                continue
+            if payload_kind != "start_turn":
+                yield harness_pb2.PluginTurnFrame(
+                    turn_result=harness_pb2.TurnResult(
+                        error=_error_detail(
+                            harness_pb2.ERROR_CATEGORY_INTERNAL,
+                            "first RunTurn frame must be StartTurnRequest",
+                        )
+                    )
+                )
+                return
+            first_frame = frame
 
         start = first_frame.start_turn
         session = self._sessions.get(start.session_id)
@@ -313,144 +474,179 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
             )
             return
 
-        async with session.turn_lock:
-            loop = asyncio.get_running_loop()
-            turn = _ActiveTurn(turn_id=start.turn_id)
-            session.active_turn = turn
-            callbacks = _StreamTurnCallbacks(turn, loop)
+        async def _first_then_rest() -> AsyncIterator[harness_pb2.HostTurnFrame]:
+            yield first_frame
+            async for frame in req_iter:
+                yield frame
 
-            async def _read_host_frames() -> None:
+        async with session.turn_lock:
+            abort_event = asyncio.Event()
+            if session.pending_abort_turn_id == start.turn_id:
+                abort_event.set()
+                session.pending_abort_turn_id = ""
+            session.abort_event = abort_event
+            session.active_turn_id = start.turn_id
+            session.aborted = abort_event.is_set()
+            forwarder_holder: list[AsyncTurnForwarder] = []
+
+            async def _on_start_turn(start_req: harness_pb2.StartTurnRequest) -> None:
+                forwarder = forwarder_holder[0]
+                if abort_event.is_set():
+                    detail = self._classify(asyncio.CancelledError(), aborted=True)
+                    await forwarder.finish_turn(
+                        turn_id=sanitize_utf8(start_req.turn_id),
+                        error=detail,
+                    )
+                    return
+                callbacks = _ForwarderTurnCallbacks(forwarder)
+                run_task = asyncio.create_task(
+                    session.backend_session.run_turn(
+                        start_req.turn_id, start_req.prompt, callbacks
+                    )
+                )
+                abort_wait = asyncio.create_task(abort_event.wait())
                 try:
-                    async for frame in req_iter:
-                        which = frame.WhichOneof("payload")
-                        if which == "pre_tool_use_decision":
-                            hc_id = frame.pre_tool_use_decision.hook_call_id
-                            fut = turn.pending_hooks.get(hc_id)
-                            if fut is not None and not fut.done():
-                                fut.set_result(frame)
-                        elif which == "post_tool_use_ack":
-                            hc_id = frame.post_tool_use_ack.hook_call_id
-                            fut = turn.pending_hooks.get(hc_id)
-                            if fut is not None and not fut.done():
-                                fut.set_result(frame)
-                        elif which == "invoke_host_tool_response":
-                            resp = frame.invoke_host_tool_response
-                            fut = turn.pending_tools.get(resp.tool_call_id)
-                            if fut is not None and not fut.done():
-                                fut.set_result(resp)
+                    done, _ = await asyncio.wait(
+                        {run_task, abort_wait}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if abort_wait in done and not run_task.done():
+                        await self._interrupt_backend(session.backend_session)
+                        run_task.cancel()
+                        await asyncio.gather(run_task, return_exceptions=True)
+                        await self._reset_backend_after_abort(session.backend_session)
+                        detail = self._classify(
+                            asyncio.CancelledError(), aborted=True
+                        )
+                        await forwarder.finish_turn(
+                            turn_id=sanitize_utf8(start_req.turn_id),
+                            error=detail,
+                        )
+                        return
+                    try:
+                        outcome = run_task.result()
+                    except asyncio.CancelledError:
+                        detail = self._classify(
+                            asyncio.CancelledError(), aborted=True
+                        )
+                        await forwarder.finish_turn(
+                            turn_id=sanitize_utf8(start_req.turn_id),
+                            error=detail,
+                        )
+                        return
+                    except Exception as exc:  # noqa: BLE001 - turn boundary maps backend faults
+                        detail = self._classify(exc, aborted=session.aborted)
+                        await forwarder.finish_turn(
+                            turn_id=sanitize_utf8(start_req.turn_id),
+                            error=detail,
+                        )
+                        return
+                    await self._finish_success(forwarder, start_req.turn_id, outcome)
+                finally:
+                    if not abort_wait.done():
+                        abort_wait.cancel()
+                    with contextlib.suppress(BaseException):
+                        await abort_wait
+                    if not run_task.done():
+                        run_task.cancel()
+                        await asyncio.gather(run_task, return_exceptions=True)
+
+            async def _drain_backend_observations() -> None:
+                drain = getattr(session.backend_session, "drain_observations", None)
+                if not callable(drain):
+                    return
+                result = drain()
+                if asyncio.iscoroutine(result):
+                    await result
+
+            flush_tasks: set[asyncio.Task[None]] = set()
+
+            async def _handle_flush(flush_id: str) -> None:
+                try:
+                    await forwarder.flush_barrier()
+                    await forwarder.send_flush_ack(flush_id)
                 except asyncio.CancelledError:
                     raise
-                except Exception as exc:  # noqa: BLE001 - propagate stream faults to pending calls
-                    for fut in list(turn.pending_hooks.values()):
-                        if not fut.done():
-                            fut.set_exception(exc)
-                    for fut in list(turn.pending_tools.values()):
-                        if not fut.done():
-                            fut.set_exception(exc)
+                except Exception:  # noqa: BLE001 - flush failure must not kill reader
+                    logger.exception("flush request handling failed")
 
-            finalized = False
+            forwarder = AsyncTurnForwarder(
+                host_tool_namespace=session.host_tool_namespace,
+                on_start_turn=_on_start_turn,
+                pre_flush_hook=_drain_backend_observations,
+            )
+            forwarder_holder.append(forwarder)
 
-            def _finish_turn(
-                outcome: TurnOutcome | None,
-                err_detail: harness_pb2.ErrorDetail | None,
-            ) -> None:
-                nonlocal finalized
-                if finalized:
-                    return
-                finalized = True
-
-                with contextlib.suppress(BaseException):
-                    for fut in list(turn.pending_hooks.values()):
-                        if not fut.done():
-                            fut.cancel()
-                    for fut in list(turn.pending_tools.values()):
-                        if not fut.done():
-                            fut.cancel()
-
-                try:
-                    result_msg = harness_pb2.TurnResult(
-                        turn_id=sanitize_utf8(start.turn_id),
-                        assistant_message_id=sanitize_utf8(
-                            outcome.assistant_message_id if outcome else ""
-                        ),
-                        final_content=sanitize_utf8(outcome.final_content if outcome else ""),
-                        error=err_detail,
-                    )
-                    sanitize_proto_strings(result_msg)
-                    turn.outbound_queue.put_nowait(
-                        harness_pb2.PluginTurnFrame(turn_result=result_msg)
-                    )
-                except BaseException:  # noqa: BLE001 - finalizer must never deadlock RunTurn
-                    fallback_result = harness_pb2.TurnResult(
-                        turn_id=sanitize_utf8(start.turn_id),
-                        error=_error_detail(
-                            harness_pb2.ERROR_CATEGORY_INTERNAL,
-                            "turn result finalization failed",
-                        ),
-                    )
-                    with contextlib.suppress(BaseException):
-                        turn.outbound_queue.put_nowait(
-                            harness_pb2.PluginTurnFrame(turn_result=fallback_result)
+            async def _intercept_flushes(
+                frames: AsyncIterator[harness_pb2.HostTurnFrame],
+            ) -> AsyncIterator[harness_pb2.HostTurnFrame]:
+                async for frame in frames:
+                    if frame.WhichOneof("payload") == "flush_request":
+                        task = asyncio.get_running_loop().create_task(
+                            _handle_flush(sanitize_utf8(frame.flush_request.flush_id))
                         )
-                finally:
-                    with contextlib.suppress(BaseException):
-                        turn.outbound_queue.put_nowait(None)
-
-            def _on_turn_task_done(task: asyncio.Task[None]) -> None:
-                if finalized:
-                    return
-                try:
-                    if task.cancelled():
-                        err_detail = classify_exception(asyncio.CancelledError(), aborted=True)
-                    else:
-                        exc = task.exception()
-                        err_detail = (
-                            classify_exception(exc, aborted=turn.aborted)
-                            if exc is not None
-                            else _error_detail(
-                                harness_pb2.ERROR_CATEGORY_INTERNAL,
-                                "turn ended before finalizing",
-                            )
-                        )
-                except BaseException:  # noqa: BLE001 - callback must always publish terminal frames
-                    err_detail = _error_detail(
-                        harness_pb2.ERROR_CATEGORY_INTERNAL,
-                        "turn result finalization failed",
-                    )
-                _finish_turn(None, err_detail)
-
-            async def _execute_turn() -> None:
-                outcome: TurnOutcome | None = None
-                err_detail: harness_pb2.ErrorDetail | None = None
-                try:
-                    outcome = await session.backend_session.run_turn(start.turn_id, start.prompt, callbacks)
-                except asyncio.CancelledError as exc:
-                    err_detail = classify_exception(exc, aborted=True)
-                except Exception as exc:  # noqa: BLE001 - turn boundary maps backend faults
-                    err_detail = classify_exception(exc, aborted=turn.aborted)
-                finally:
-                    _finish_turn(outcome, err_detail)
-
-            reader_task = asyncio.create_task(_read_host_frames())
-            turn_task = asyncio.create_task(_execute_turn())
-            turn.turn_task = turn_task
-            turn_task.add_done_callback(_on_turn_task_done)
+                        flush_tasks.add(task)
+                        task.add_done_callback(flush_tasks.discard)
+                        continue
+                    yield frame
 
             try:
-                while True:
-                    frame = await turn.outbound_queue.get()
-                    if frame is None:
-                        break
+                async for frame in forwarder.run_turn_stream(
+                    _intercept_flushes(_first_then_rest())
+                ):
                     yield frame
             finally:
-                if not turn_task.done():
-                    turn_task.cancel()
-                    await asyncio.gather(turn_task, return_exceptions=True)
-                if not reader_task.done():
-                    reader_task.cancel()
-                    await asyncio.gather(reader_task, return_exceptions=True)
-                if session.active_turn is turn:
-                    session.active_turn = None
+                for task in list(flush_tasks):
+                    if not task.done():
+                        task.cancel()
+                if flush_tasks:
+                    await asyncio.gather(*list(flush_tasks), return_exceptions=True)
+                await forwarder.close()
+                if session.abort_event is abort_event:
+                    session.abort_event = None
+                    session.active_turn_id = ""
+                if session.pending_abort_turn_id == start.turn_id:
+                    session.pending_abort_turn_id = ""
+
+    async def _finish_success(
+        self,
+        forwarder: AsyncTurnForwarder,
+        turn_id: str,
+        outcome: TurnOutcome,
+    ) -> None:
+        result = harness_pb2.TurnResult(
+            turn_id=sanitize_utf8(turn_id),
+            assistant_message_id=sanitize_utf8(outcome.assistant_message_id),
+            final_content=sanitize_utf8(outcome.final_content),
+        )
+        sanitize_proto_strings(result)
+        await forwarder.finish_turn(result)
+
+    @staticmethod
+    async def _interrupt_backend(backend_session: AgentSession) -> None:
+        abort = getattr(backend_session, "abort_turn", None)
+        if callable(abort):
+            with contextlib.suppress(Exception):
+                result = abort()
+                if asyncio.iscoroutine(result):
+                    await result
+            return
+        interrupt = getattr(backend_session, "interrupt", None)
+        if not callable(interrupt):
+            return
+        with contextlib.suppress(Exception):
+            result = interrupt()
+            if asyncio.iscoroutine(result):
+                await result
+
+    @staticmethod
+    async def _reset_backend_after_abort(backend_session: AgentSession) -> None:
+        reset = getattr(backend_session, "reset_after_abort", None)
+        if not callable(reset):
+            return
+        with contextlib.suppress(Exception):
+            result = reset()
+            if asyncio.iscoroutine(result):
+                await result
 
     async def AbortTurn(
         self, request: harness_pb2.AbortTurnRequest, context: Any
@@ -464,11 +660,16 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
                     http_status_code=404,
                 )
             )
-        turn = session.active_turn
-        if turn is not None and (not request.turn_id or turn.turn_id == request.turn_id):
-            turn.aborted = True
-            if turn.turn_task is not None and not turn.turn_task.done():
-                turn.turn_task.cancel()
+        if session.active_turn_id:
+            if not request.turn_id or session.active_turn_id == request.turn_id:
+                session.aborted = True
+                abort_event = session.abort_event
+                if abort_event is not None:
+                    abort_event.set()
+        elif request.turn_id:
+            session.pending_abort_turn_id = request.turn_id
+        else:
+            session.aborted = True
         return harness_pb2.AbortTurnResponse()
 
     async def ResumeSession(
@@ -485,8 +686,8 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
             )
         try:
             await session.backend_session.resume()
-        except Exception as exc:  # noqa: BLE001 - RPC boundary maps backend faults to ErrorDetail
-            return harness_pb2.ResumeSessionResponse(error=classify_exception(exc))
+        except Exception as exc:  # noqa: BLE001 - RPC boundary maps backend faults
+            return harness_pb2.ResumeSessionResponse(error=self._classify(exc))
         return harness_pb2.ResumeSessionResponse()
 
     async def ReadMCPResource(
@@ -502,12 +703,14 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
                 )
             )
         try:
-            contents = await session.backend_session.read_mcp_resource(request.server_name, request.uri)
+            contents = await session.backend_session.read_mcp_resource(
+                request.server_name, request.uri
+            )
             for content in contents:
                 sanitize_proto_strings(content)
             return harness_pb2.ReadMCPResourceResponse(contents=contents)
-        except Exception as exc:  # noqa: BLE001 - RPC boundary maps backend faults to ErrorDetail
-            return harness_pb2.ReadMCPResourceResponse(error=classify_exception(exc))
+        except Exception as exc:  # noqa: BLE001 - RPC boundary maps backend faults
+            return harness_pb2.ReadMCPResourceResponse(error=self._classify(exc))
 
     async def CloseSession(
         self, request: harness_pb2.CloseSessionRequest, context: Any
@@ -517,8 +720,8 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
             return harness_pb2.CloseSessionResponse()
         try:
             await session.backend_session.close()
-        except Exception as exc:  # noqa: BLE001 - RPC boundary maps backend faults to ErrorDetail
-            return harness_pb2.CloseSessionResponse(error=classify_exception(exc))
+        except Exception as exc:  # noqa: BLE001 - RPC boundary maps backend faults
+            return harness_pb2.CloseSessionResponse(error=self._classify(exc))
         return harness_pb2.CloseSessionResponse()
 
     async def close_all(self) -> None:

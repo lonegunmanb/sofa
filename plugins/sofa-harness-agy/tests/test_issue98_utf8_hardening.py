@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from sofa.harness.v1 import harness_pb2
+from nib_harness_sdk import harness_pb2
 
 from sofa_harness_agy.acp_backend import (
     AgyACPBackend,
@@ -77,6 +77,7 @@ class _RecordingCallbacks:
         arguments_json,
         tool_category=harness_pb2.TOOL_CATEGORY_UNSPECIFIED,
         command_preview="",
+        **kwargs,
     ):
         self.pre_calls.append((tool_call_id, tool_name, arguments_json))
         return harness_pb2.PreToolUseDecision(allow=True)
@@ -89,6 +90,7 @@ class _RecordingCallbacks:
         error_message,
         command_preview="",
         exit_code=None,
+        **kwargs,
     ) -> str:
         return ""
 
@@ -181,12 +183,12 @@ def _turn_result(frames: list[harness_pb2.PluginTurnFrame]) -> harness_pb2.TurnR
 def _clean_bridge_env(overrides: dict[str, str]) -> dict[str, str]:
     env = dict(os.environ)
     for key in (
-        "SOFA_MCP_BRIDGE_PORT",
-        "SOFA_HOOK_BRIDGE_PORT",
-        "SOFA_MCP_BRIDGE_TOKEN",
-        "SOFA_HOOK_BRIDGE_TOKEN",
-        "SOFA_HOST_TOOL_NAMES",
-        "SOFA_HOOK_BRIDGE_TIMEOUT",
+        "NIB_AGY_BRIDGE_PORT",
+        "NIB_AGY_HOOK_BRIDGE_PORT",
+        "NIB_AGY_BRIDGE_TOKEN",
+        "NIB_AGY_HOOK_BRIDGE_TOKEN",
+        "NIB_HOST_TOOL_NAMES",
+        "NIB_AGY_BRIDGE_TIMEOUT",
     ):
         env.pop(key, None)
     env.update(overrides)
@@ -308,6 +310,7 @@ async def test_acp_session_update_sanitizes_events_and_arguments():
                 "toolCallId": "tc-\ud83d",
                 "name": "read_file-\ud83d",
                 "kind": "read",
+                "status": "in_progress",
                 "rawInput": {"path": "\ud83d"},
             },
         }
@@ -336,14 +339,15 @@ async def test_acp_pre_tool_encoding_failure_is_fail_closed():
     session = AgyACPSession(AgyACPBackend(), "sess-utf8", _make_params())
     session._callbacks = callbacks
 
-    decision = await session._compute_pre_tool_decision(
+    decision = await session._resolve_pre_tool_use(
         "tc-bad",
         "read_file",
         {"unserializable": object()},
         "read",
+        channel=harness_pb2.OBSERVATION_CHANNEL_STREAM,
     )
     assert decision["allow"] is False
-    assert "sofa pre_tool_use error" in decision["reason"]
+    assert "pre_tool_use failed" in decision["reason"]
 
 
 async def test_acp_stdout_loop_survives_malformed_session_update():
@@ -458,24 +462,22 @@ async def test_run_turn_with_lone_surrogate_final_content_completes():
     assert result.error.category == harness_pb2.ERROR_CATEGORY_UNSPECIFIED
 
 
-async def test_abort_turn_finalizer_uses_synchronous_queue_and_emits_none(monkeypatch):
+async def test_abort_turn_cancels_active_turn_and_emits_turn_result():
     session = _BlockingSession()
     servicer = AgentHarnessServicer(backend=_OneSessionBackend(session))
     await _open_session(servicer, "sess-abort")
 
-    original_put = asyncio.Queue.put
+    async def requests():
+        yield _start_frame("sess-abort", turn_id="turn-abort")
+        await asyncio.sleep(60)
 
-    async def _cancelling_put(queue, item):
-        if (
-            isinstance(item, harness_pb2.PluginTurnFrame)
-            and item.WhichOneof("payload") == "turn_result"
-        ):
-            raise asyncio.CancelledError()
-        return await original_put(queue, item)
+    frames: list[harness_pb2.PluginTurnFrame] = []
 
-    monkeypatch.setattr(asyncio.Queue, "put", _cancelling_put)
+    async def collect() -> None:
+        async for frame in servicer.RunTurn(requests(), None):
+            frames.append(frame)
 
-    collector = asyncio.create_task(_collect_turn(servicer, "sess-abort", "turn-abort"))
+    collector = asyncio.create_task(collect())
     try:
         await asyncio.wait_for(session.started.wait(), timeout=1.0)
         abort = await servicer.AbortTurn(
@@ -483,14 +485,17 @@ async def test_abort_turn_finalizer_uses_synchronous_queue_and_emits_none(monkey
             None,
         )
         assert abort.error.category == harness_pb2.ERROR_CATEGORY_UNSPECIFIED
-        frames = await asyncio.wait_for(collector, timeout=1.0)
+        await asyncio.wait_for(collector, timeout=1.0)
     finally:
         if not collector.done():
             collector.cancel()
             await asyncio.gather(collector, return_exceptions=True)
 
     result = _turn_result(frames)
+    assert result.turn_id == "turn-abort"
+    assert result.final_content == ""
     assert result.error.category == harness_pb2.ERROR_CATEGORY_INTERNAL
+    assert servicer._sessions["sess-abort"].active_turn_id == ""
 
 
 async def test_abort_turn_before_execution_starts_publishes_result_and_none():
@@ -498,37 +503,24 @@ async def test_abort_turn_before_execution_starts_publishes_result_and_none():
     servicer = AgentHarnessServicer(backend=_OneSessionBackend(session))
     await _open_session(servicer, "sess-pre-start")
 
-    collector = asyncio.create_task(
-        _collect_turn(servicer, "sess-pre-start", "turn-pre-start")
+    abort = await servicer.AbortTurn(
+        harness_pb2.AbortTurnRequest(
+            session_id="sess-pre-start", turn_id="turn-pre-start"
+        ),
+        None,
     )
-    try:
-        await asyncio.sleep(0)
-        turn = servicer._sessions["sess-pre-start"].active_turn
-        assert turn is not None
-        assert turn.turn_task is not None
-        assert not turn.turn_task.done()
-        assert not session.started.is_set()
+    assert abort.error.category == harness_pb2.ERROR_CATEGORY_UNSPECIFIED
 
-        abort = await servicer.AbortTurn(
-            harness_pb2.AbortTurnRequest(
-                session_id="sess-pre-start", turn_id="turn-pre-start"
-            ),
-            None,
-        )
-        assert abort.error.category == harness_pb2.ERROR_CATEGORY_UNSPECIFIED
-
-        frames = await asyncio.wait_for(collector, timeout=1.0)
-    finally:
-        if not collector.done():
-            collector.cancel()
-            await asyncio.gather(collector, return_exceptions=True)
-
+    frames = await asyncio.wait_for(
+        _collect_turn(servicer, "sess-pre-start", "turn-pre-start"),
+        timeout=1.0,
+    )
     assert not session.started.is_set()
-    assert turn.turn_task.cancelled()
-    assert turn.outbound_queue.empty()
-    assert servicer._sessions["sess-pre-start"].active_turn is None
+    assert servicer._sessions["sess-pre-start"].active_turn_id == ""
+    assert servicer._sessions["sess-pre-start"].pending_abort_turn_id == ""
     result = _turn_result(frames)
     assert result.turn_id == "turn-pre-start"
+    assert result.final_content == ""
     assert result.error.category == harness_pb2.ERROR_CATEGORY_INTERNAL
 
 
@@ -539,15 +531,15 @@ async def test_hook_bridge_emits_ascii_fail_closed_json_under_non_utf8_stdout():
     try:
         env_variants = (
             {
-                "SOFA_HOOK_BRIDGE_PORT": str(port),
-                "SOFA_MCP_BRIDGE_TOKEN": "tok",
+                "NIB_AGY_HOOK_BRIDGE_PORT": str(port),
+                "NIB_AGY_BRIDGE_TOKEN": "tok",
                 "PYTHONIOENCODING": "cp1252",
                 "LC_ALL": "C",
                 "LANG": "C",
             },
             {
-                "SOFA_HOOK_BRIDGE_PORT": str(port),
-                "SOFA_MCP_BRIDGE_TOKEN": "tok",
+                "NIB_AGY_HOOK_BRIDGE_PORT": str(port),
+                "NIB_AGY_BRIDGE_TOKEN": "tok",
                 "LC_ALL": "C",
                 "LANG": "C",
                 "PYTHONUTF8": "0",
@@ -581,8 +573,8 @@ async def test_hook_bridge_replaces_invalid_utf8_in_bridge_response_and_stdin():
             _pre_payload().encode("utf-8"),
             _clean_bridge_env(
                 {
-                    "SOFA_HOOK_BRIDGE_PORT": str(port),
-                    "SOFA_MCP_BRIDGE_TOKEN": "tok",
+                    "NIB_AGY_HOOK_BRIDGE_PORT": str(port),
+                    "NIB_AGY_BRIDGE_TOKEN": "tok",
                 }
             ),
         )
@@ -598,13 +590,13 @@ async def test_hook_bridge_replaces_invalid_utf8_in_bridge_response_and_stdin():
 
     stdin_payload = (
         b'{"hookEventName":"PreToolUse","toolCall":{'
-        b'"id":"tc-host","name":"mcp_sofa_sofa_checkpoint","args":{"x":"\xff"}}}\n'
+        b'"id":"tc-host","name":"mcp_nib_host_sofa_checkpoint","args":{"x":"\xff"}}}\n'
     )
     rc, out, err = await _run_process(
         _HOOK_BRIDGE_PATH,
         [],
         stdin_payload,
-        _clean_bridge_env({}),
+        _clean_bridge_env({"NIB_HOST_TOOL_NAMES": "sofa_checkpoint"}),
     )
     assert rc == 0, err
     assert json.loads(out.decode("ascii")) == {"decision": "allow"}

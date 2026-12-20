@@ -6,10 +6,11 @@ import asyncio
 import signal
 import sys
 
-from sofa_harness_agy.handshake import (
+from nib_harness_sdk import (
     HandshakeError,
     configure_stderr_logging,
     prepare_handshake,
+    scrub_plugin_env,
     start_grpc_server,
 )
 from sofa_harness_agy.servicer import AgentHarnessServicer
@@ -23,6 +24,9 @@ async def _serve() -> int:
         sys.stderr.write(f"{exc}\n")
         sys.stderr.flush()
         return 1
+    # Only scrub once the handshake values are captured: the go-plugin cookie and
+    # protocol version list arrive in the same environment this drops.
+    scrub_plugin_env()
 
     servicer = AgentHarnessServicer()
     server, _, _ = await start_grpc_server(servicer=servicer, prepared=prepared)
@@ -44,6 +48,7 @@ async def _serve() -> int:
         return_when=asyncio.FIRST_COMPLETED,
     )
     if stop_task in done:
+        await servicer.close_all()
         await server.stop(grace=2.0)
     for task in pending:
         task.cancel()

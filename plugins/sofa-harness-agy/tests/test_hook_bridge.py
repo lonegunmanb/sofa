@@ -17,21 +17,26 @@ _HOOK_BRIDGE_PATH = (
 )
 
 
-async def _run_hook(stdin_text: str, env_overrides: dict[str, str]) -> tuple[int, str, str]:
+async def _run_hook(
+    stdin_text: str, env_overrides: dict[str, str], *extra_args: str
+) -> tuple[int, str, str]:
     env = dict(os.environ)
     for key in (
-        "SOFA_MCP_BRIDGE_PORT",
-        "SOFA_HOOK_BRIDGE_PORT",
-        "SOFA_MCP_BRIDGE_TOKEN",
-        "SOFA_HOOK_BRIDGE_TOKEN",
-        "SOFA_HOST_TOOL_NAMES",
-        "SOFA_HOOK_BRIDGE_TIMEOUT",
+        "NIB_AGY_BRIDGE_PORT",
+        "NIB_AGY_BRIDGE_TOKEN",
+        "NIB_AGY_HOOK_BRIDGE_PORT",
+        "NIB_AGY_HOOK_BRIDGE_TOKEN",
+        "NIB_HOST_TOOL_NAMES",
+        "NIB_HOST_TOOL_NAMESPACE",
+        "NIB_EXTERNAL_MCP_SERVERS",
+        "NIB_AGY_BRIDGE_TIMEOUT",
     ):
         env.pop(key, None)
     env.update(env_overrides)
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
         str(_HOOK_BRIDGE_PATH),
+        *extra_args,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -94,7 +99,7 @@ def _pre_payload(tool_name: str = "read_file", tool_id: str = "tc-1") -> str:
 
 async def test_hook_bridge_always_exits_zero_and_fails_closed_on_socket_error() -> None:
     # 1. Invalid stdin JSON -> exit 0 + fail-closed deny JSON.
-    rc, out, _ = await _run_hook("{not valid json", {"SOFA_HOOK_BRIDGE_PORT": str(_closed_port())})
+    rc, out, _ = await _run_hook("{not valid json", {"NIB_AGY_BRIDGE_PORT": str(_closed_port())})
     assert rc == 0
     data = json.loads(out)
     assert data["decision"] == "deny"
@@ -104,9 +109,9 @@ async def test_hook_bridge_always_exits_zero_and_fails_closed_on_socket_error() 
     rc, out, _ = await _run_hook(
         _pre_payload(),
         {
-            "SOFA_HOOK_BRIDGE_PORT": str(_closed_port()),
-            "SOFA_MCP_BRIDGE_TOKEN": "tok",
-            "SOFA_HOOK_BRIDGE_TIMEOUT": "0.5",
+            "NIB_AGY_BRIDGE_PORT": str(_closed_port()),
+            "NIB_AGY_BRIDGE_TOKEN": "tok",
+            "NIB_AGY_BRIDGE_TIMEOUT": "0.5",
         },
     )
     assert rc == 0
@@ -120,9 +125,9 @@ async def test_hook_bridge_always_exits_zero_and_fails_closed_on_socket_error() 
         rc, out, _ = await _run_hook(
             _pre_payload(),
             {
-                "SOFA_HOOK_BRIDGE_PORT": str(port),
-                "SOFA_MCP_BRIDGE_TOKEN": "tok",
-                "SOFA_HOOK_BRIDGE_TIMEOUT": "2",
+                "NIB_AGY_BRIDGE_PORT": str(port),
+                "NIB_AGY_BRIDGE_TOKEN": "tok",
+                "NIB_AGY_BRIDGE_TIMEOUT": "2",
             },
         )
     finally:
@@ -151,8 +156,8 @@ async def test_hook_bridge_allow_deny_host_tool_bypass_and_strict_post_tool_outp
         rc, out, _ = await _run_hook(
             _pre_payload(),
             {
-                "SOFA_HOOK_BRIDGE_PORT": str(port),
-                "SOFA_MCP_BRIDGE_TOKEN": "tok",
+                "NIB_AGY_BRIDGE_PORT": str(port),
+                "NIB_AGY_BRIDGE_TOKEN": "tok",
             },
         )
     finally:
@@ -162,22 +167,66 @@ async def test_hook_bridge_allow_deny_host_tool_bypass_and_strict_post_tool_outp
     data = json.loads(out)
     assert data == {"decision": "allow"}
 
-    # 2. Host tools bypass the bridge entirely even when the port is closed.
-    for tool_name in ("mcp_sofa_sofa_checkpoint", "sofa_checkpoint"):
-        rc, out, _ = await _run_hook(
-            _pre_payload(tool_name=tool_name),
-            {"SOFA_HOOK_BRIDGE_PORT": str(_closed_port())},
-        )
-        assert rc == 0
-        assert json.loads(out) == {"decision": "allow"}
+    # 2. Qualified advertised host tools bypass the bridge; a bare prefix does not.
+    rc, out, _ = await _run_hook(
+        _pre_payload(tool_name="mcp_nib_host_sofa_checkpoint"),
+        {
+            "NIB_AGY_BRIDGE_PORT": str(_closed_port()),
+            "NIB_HOST_TOOL_NAMES": "sofa_checkpoint",
+        },
+    )
+    assert rc == 0
+    assert json.loads(out) == {"decision": "allow"}
+    rc, out, _ = await _run_hook(
+        _pre_payload(tool_name="nib_host_sofa_checkpoint"),
+        {"NIB_AGY_BRIDGE_PORT": str(_closed_port()), "NIB_AGY_BRIDGE_TIMEOUT": "0.2"},
+    )
+    assert rc == 0
+    assert json.loads(out)["decision"] == "deny"
 
-    # 3. Custom host tool name via SOFA_HOST_TOOL_NAMES also bypasses.
+    # 3. Custom host tool name via NIB_HOST_TOOL_NAMES also bypasses.
     rc, out, _ = await _run_hook(
         _pre_payload(tool_name="custom_host_tool"),
         {
-            "SOFA_HOOK_BRIDGE_PORT": str(_closed_port()),
-            "SOFA_HOST_TOOL_NAMES": "custom_host_tool,another",
+            "NIB_AGY_BRIDGE_PORT": str(_closed_port()),
+            "NIB_HOST_TOOL_NAMES": "custom_host_tool,another",
         },
+    )
+    assert rc == 0
+    assert json.loads(out) == {"decision": "allow"}
+
+    # QC-002: an external MCP server whose name begins with the host namespace
+    # must not be treated as host-owned from the single-underscore prefix alone.
+    audit_collision_env = {
+        "NIB_HOST_TOOL_NAMESPACE": "audit",
+        "NIB_HOST_TOOL_NAMES": "report",
+        "NIB_EXTERNAL_MCP_SERVERS": "audit_docs",
+        "NIB_AGY_BRIDGE_PORT": str(_closed_port()),
+        "NIB_AGY_BRIDGE_TIMEOUT": "0.2",
+    }
+    rc, out, _ = await _run_hook(
+        _pre_payload(tool_name="mcp_audit_docs_list_entries"), audit_collision_env
+    )
+    assert rc == 0
+    assert json.loads(out)["decision"] == "deny"
+    audit_without_external_env = {
+        "NIB_HOST_TOOL_NAMESPACE": "audit",
+        "NIB_HOST_TOOL_NAMES": "report",
+        "NIB_AGY_BRIDGE_PORT": str(_closed_port()),
+        "NIB_AGY_BRIDGE_TIMEOUT": "0.2",
+    }
+    rc, out, _ = await _run_hook(
+        _pre_payload(tool_name="mcp_audit_docs_list_entries"), audit_without_external_env
+    )
+    assert rc == 0
+    assert json.loads(out)["decision"] == "deny"
+    # An advertised host tool under the same namespace still bypasses.
+    audit_host_env = dict(audit_collision_env)
+    rc, out, _ = await _run_hook(_pre_payload(tool_name="mcp_audit_report"), audit_host_env)
+    assert rc == 0
+    assert json.loads(out) == {"decision": "allow"}
+    rc, out, _ = await _run_hook(
+        _pre_payload(tool_name="mcp__audit__report"), audit_host_env
     )
     assert rc == 0
     assert json.loads(out) == {"decision": "allow"}
@@ -200,8 +249,8 @@ async def test_hook_bridge_allow_deny_host_tool_bypass_and_strict_post_tool_outp
         rc, out, _ = await _run_hook(
             payload,
             {
-                "SOFA_HOOK_BRIDGE_PORT": str(port),
-                "SOFA_MCP_BRIDGE_TOKEN": "tok",
+                "NIB_AGY_BRIDGE_PORT": str(port),
+                "NIB_AGY_BRIDGE_TOKEN": "tok",
             },
         )
     finally:
@@ -219,8 +268,8 @@ async def test_hook_bridge_allow_deny_host_tool_bypass_and_strict_post_tool_outp
         rc, out, _ = await _run_hook(
             payload,
             {
-                "SOFA_HOOK_BRIDGE_PORT": str(port),
-                "SOFA_MCP_BRIDGE_TOKEN": "tok",
+                "NIB_AGY_BRIDGE_PORT": str(port),
+                "NIB_AGY_BRIDGE_TOKEN": "tok",
             },
         )
     finally:
@@ -244,9 +293,9 @@ async def test_hook_bridge_post_tool_use_strict_empty_on_all_paths() -> None:
     rc, out, _ = await _run_hook(
         payload,
         {
-            "SOFA_HOOK_BRIDGE_PORT": str(_closed_port()),
-            "SOFA_MCP_BRIDGE_TOKEN": "tok",
-            "SOFA_HOOK_BRIDGE_TIMEOUT": "0.5",
+            "NIB_AGY_BRIDGE_PORT": str(_closed_port()),
+            "NIB_AGY_BRIDGE_TOKEN": "tok",
+            "NIB_AGY_BRIDGE_TIMEOUT": "0.5",
         },
     )
     assert rc == 0
@@ -256,13 +305,16 @@ async def test_hook_bridge_post_tool_use_strict_empty_on_all_paths() -> None:
     host_payload = json.dumps(
         {
             "hookEventName": "PostToolUse",
-            "toolCall": {"id": "tc-host-post", "name": "mcp_sofa_sofa_checkpoint", "args": {}},
+            "toolCall": {"id": "tc-host-post", "name": "mcp_nib_host_sofa_checkpoint", "args": {}},
             "result": "done",
         }
     )
     rc, out, _ = await _run_hook(
         host_payload,
-        {"SOFA_HOOK_BRIDGE_PORT": str(_closed_port())},
+        {
+            "NIB_AGY_BRIDGE_PORT": str(_closed_port()),
+            "NIB_HOST_TOOL_NAMES": "sofa_checkpoint",
+        },
     )
     assert rc == 0
     assert json.loads(out) == {}
@@ -273,8 +325,8 @@ async def test_hook_bridge_post_tool_use_strict_empty_on_all_paths() -> None:
         rc, out, _ = await _run_hook(
             payload,
             {
-                "SOFA_HOOK_BRIDGE_PORT": str(port),
-                "SOFA_MCP_BRIDGE_TOKEN": "tok",
+                "NIB_AGY_BRIDGE_PORT": str(port),
+                "NIB_AGY_BRIDGE_TOKEN": "tok",
             },
         )
     finally:
@@ -298,9 +350,9 @@ async def test_hook_bridge_timeout_exits_zero_and_fails_closed() -> None:
         rc, out, _ = await _run_hook(
             _pre_payload(),
             {
-                "SOFA_HOOK_BRIDGE_PORT": str(port),
-                "SOFA_MCP_BRIDGE_TOKEN": "tok",
-                "SOFA_HOOK_BRIDGE_TIMEOUT": "0.2",
+                "NIB_AGY_BRIDGE_PORT": str(port),
+                "NIB_AGY_BRIDGE_TOKEN": "tok",
+                "NIB_AGY_BRIDGE_TIMEOUT": "0.2",
             },
         )
     finally:
@@ -310,3 +362,66 @@ async def test_hook_bridge_timeout_exits_zero_and_fails_closed() -> None:
     data = json.loads(out)
     assert data["decision"] == "deny"
     assert data["reason"]
+
+async def test_hook_bridge_write_namespace_collision_and_oversize_post_phase() -> None:
+    # QC-003: host_tool_namespace="write" must not swallow builtin write_file.
+    collision_env = {
+        "NIB_HOST_TOOL_NAMESPACE": "write",
+        "NIB_HOST_TOOL_NAMES": "custom_host",
+        "NIB_AGY_BRIDGE_PORT": str(_closed_port()),
+        "NIB_AGY_BRIDGE_TIMEOUT": "0.2",
+    }
+    rc, out, _ = await _run_hook(_pre_payload(tool_name="write_file"), collision_env)
+    assert rc == 0
+    assert json.loads(out)["decision"] == "deny"
+    rc, out, _ = await _run_hook(
+        _pre_payload(tool_name="mcp__write__custom_host"), collision_env
+    )
+    assert rc == 0
+    assert json.loads(out) == {"decision": "allow"}
+
+    # QC-007: >4 MiB valid PostToolUse with explicit post phase returns strict {}.
+    big_post = json.dumps(
+        {
+            "hookEventName": "PostToolUse",
+            "toolCall": {"id": "tc-big", "name": "read_file", "args": {}},
+            "result": "x" * (4 * 1024 * 1024 + 4096),
+            "error": "",
+        }
+    )
+    rc, out, err = await _run_hook(
+        big_post,
+        {
+            "NIB_AGY_BRIDGE_PORT": str(_closed_port()),
+            "NIB_AGY_BRIDGE_TIMEOUT": "0.2",
+        },
+        "post",
+    )
+    assert rc == 0, err
+    assert out.strip() == "{}"
+    assert json.loads(out) == {}
+
+
+async def test_hook_bridge_explicit_post_phase_dispatches_without_event_marker() -> None:
+    """QC-004: explicit managed post phase dispatches even without hookEventName/result."""
+    server, port, received = await _one_shot_bridge({"additional_context": "ok"})
+    try:
+        payload = json.dumps(
+            {
+                "toolCall": {"id": "tc-phase", "name": "read_file", "args": {"Path": "a.go"}},
+                "toolResponse": {"output": "done"},
+            }
+        )
+        rc, out, err = await _run_hook(
+            payload,
+            {"NIB_AGY_BRIDGE_PORT": str(port), "NIB_AGY_BRIDGE_TOKEN": "tok"},
+            "post",
+        )
+    finally:
+        server.close()
+        await server.wait_closed()
+    assert rc == 0, err
+    assert json.loads(out) == {}
+    assert len(received) == 1
+    assert received[0]["op"] == "post_tool_use"
+    assert received[0]["tool_call_id"] == "tc-phase"

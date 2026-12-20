@@ -19,24 +19,26 @@ import (
 // remain owned by TurnGateActor; this record only carries correlation metadata
 // used by the existing read-budget and diagnostic paths.
 type adapterSlot struct {
-	actorKey         string
-	toolName         string
-	category         domain.Category
-	observedCategory domain.Category
-	canonicalFamily  string
-	subjectKeys      []string
-	boundIDs         []string
-	expectsStream    bool
-	streamStarted    bool
-	completed        bool
-	approvedStep     int64
-	quotaReserved    bool
-	exemptScratchpad bool
-	anonymous        bool
-	subagentID       string
-	meta             inFlightReadRecord
-	admissionSeq     uint64
-	observedChannels map[domain.ObservationChannel]struct{}
+	actorKey              string
+	toolName              string
+	category              domain.Category
+	observedCategory      domain.Category
+	canonicalFamily       string
+	subjectKeys           []string
+	argumentHashes        []string
+	operationFingerprints []string
+	boundIDs              []string
+	expectsStream         bool
+	streamStarted         bool
+	completed             bool
+	approvedStep          int64
+	quotaReserved         bool
+	exemptScratchpad      bool
+	anonymous             bool
+	subagentID            string
+	meta                  inFlightReadRecord
+	admissionSeq          uint64
+	observedChannels      map[domain.ObservationChannel]struct{}
 }
 
 func (s *adapterSlot) markChannel(channel domain.ObservationChannel) {
@@ -80,6 +82,7 @@ func (s *adapterSlot) domainSlot(modelStepSeq int64) domain.InFlightSlot {
 		EffectiveCategory:       domain.MergeCategory(s.category, s.observedCategory),
 		CanonicalToolFamily:     family,
 		SubjectKeys:             append([]string(nil), s.subjectKeys...),
+		ArgumentHashes:          append([]string(nil), s.argumentHashes...),
 		BoundIDs:                append([]string(nil), s.boundIDs...),
 		ExpectsStreamStart:      s.expectsStream,
 		Approved:                true,
@@ -500,9 +503,32 @@ func buildPreToolMeta(input runtime.PreToolUseInput, exemptScratchpad bool) inFl
 	}
 }
 
+func mergeUniqueStrings(base, extra []string) []string {
+	out := make([]string, 0, len(base)+len(extra))
+	for _, list := range [][]string{base, extra} {
+		for _, item := range list {
+			if item == "" {
+				continue
+			}
+			found := false
+			for _, existing := range out {
+				if existing == item {
+					found = true
+					break
+				}
+			}
+			if !found {
+				out = append(out, item)
+			}
+		}
+	}
+	return out
+}
+
 func applyDomainSlot(slot *adapterSlot, updated domain.InFlightSlot) {
 	slot.subjectKeys = append([]string(nil), updated.SubjectKeys...)
-	slot.boundIDs = append([]string(nil), updated.BoundIDs...)
+	slot.argumentHashes = mergeUniqueStrings(updated.ArgumentHashes, slot.argumentHashes)
+	slot.boundIDs = mergeUniqueStrings(updated.BoundIDs, slot.boundIDs)
 	slot.streamStarted = updated.StreamStarted
 	slot.completed = updated.Completed
 	if strings.TrimSpace(string(updated.EffectiveCategory)) != "" {
@@ -562,9 +588,176 @@ func (a *turnGateAdapter) preCorrelationSlotsLocked(obs domain.ToolObservation) 
 		if filterChannel && slot.observedChannel(obs.Channel) && !slot.hasBoundID(rawID) {
 			continue
 		}
-		out = append(out, slot.domainSlot(a.modelStepSeq))
+		slotView := slot.domainSlot(a.modelStepSeq)
+		if rawID != "" && !slot.hasBoundID(rawID) && a.acceptsCrossChannelAlias(slot, obs) {
+			slotView.BoundIDs = nil
+		}
+		out = append(out, slotView)
 	}
 	return out
+}
+
+func (s *adapterSlot) addOperationFingerprint(fingerprint string) {
+	if s == nil || fingerprint == "" {
+		return
+	}
+	for _, existing := range s.operationFingerprints {
+		if existing == fingerprint {
+			return
+		}
+	}
+	s.operationFingerprints = append(s.operationFingerprints, fingerprint)
+}
+
+func normalizeOperationPathKey(key string) string {
+	trimmed := strings.ToLower(strings.TrimSpace(key))
+	trimmed = strings.ReplaceAll(trimmed, "_", "")
+	return strings.ReplaceAll(trimmed, "-", "")
+}
+
+func (a *turnGateAdapter) operationPathKeys(obs domain.ToolObservation) map[string]struct{} {
+	keys := map[string]struct{}{
+		"path": {}, "absolutepath": {}, "filepath": {}, "file": {},
+		"filename": {}, "notebookpath": {}, "targetfile": {},
+	}
+	if a != nil {
+		for _, key := range domain.LookupTool(a.manifest, obs.ToolName).PathArgKeys {
+			keys[normalizeOperationPathKey(key)] = struct{}{}
+		}
+	}
+	for _, key := range obs.PathArgKeys {
+		keys[normalizeOperationPathKey(key)] = struct{}{}
+	}
+	delete(keys, "")
+	return keys
+}
+
+func operationPathRole(normalizedKey string) string {
+	switch normalizedKey {
+	case "path", "absolutepath", "filepath", "file", "filename", "notebookpath", "targetfile":
+		return "path"
+	default:
+		return normalizedKey
+	}
+}
+
+func collectOperationPathValues(raw any, pathKeys map[string]struct{}, out *[]string) {
+	switch value := raw.(type) {
+	case string:
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			*out = append(*out, trimmed)
+		}
+	case []any:
+		for _, item := range value {
+			collectOperationPathValues(item, pathKeys, out)
+		}
+	case map[string]any:
+		for key, item := range value {
+			if _, isPath := pathKeys[normalizeOperationPathKey(key)]; isPath {
+				collectOperationPathValues(item, pathKeys, out)
+			}
+		}
+	}
+}
+
+func normalizeOperationPaths(paths []string, workDir string) []string {
+	seen := make(map[string]struct{}, len(paths))
+	unique := make([]string, 0, len(paths))
+	for _, raw := range paths {
+		normalized := domain.NormalizeSubjectPath(raw, workDir)
+		if normalized == "" {
+			continue
+		}
+		if _, ok := seen[normalized]; ok {
+			continue
+		}
+		seen[normalized] = struct{}{}
+		unique = append(unique, normalized)
+	}
+	sort.Strings(unique)
+	return unique
+}
+
+func (a *turnGateAdapter) operationFingerprint(obs domain.ToolObservation) string {
+	raw := strings.TrimSpace(string(obs.ArgumentsJSON))
+	if raw == "" {
+		return ""
+	}
+	fallback := "raw:" + domain.CanonicalArgumentsHash(obs.ArgumentsJSON)
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return fallback
+	}
+	object, ok := value.(map[string]any)
+	if !ok {
+		return fallback
+	}
+	workDir := defaultAdapterWorkDir
+	if a != nil && strings.TrimSpace(a.workDir) != "" {
+		workDir = a.workDir
+	}
+	pathKeys := a.operationPathKeys(obs)
+	normalized := make(map[string]any, len(object))
+	rolePaths := make(map[string][]string)
+	for key, item := range object {
+		normalizedKey := normalizeOperationPathKey(key)
+		if _, isPath := pathKeys[normalizedKey]; isPath {
+			role := operationPathRole(normalizedKey)
+			paths := rolePaths[role]
+			collectOperationPathValues(item, pathKeys, &paths)
+			rolePaths[role] = paths
+			continue
+		}
+		normalized[key] = item
+	}
+	normalizedRoles := make(map[string]any, len(rolePaths))
+	for role, paths := range rolePaths {
+		unique := normalizeOperationPaths(paths, workDir)
+		switch len(unique) {
+		case 0:
+			continue
+		case 1:
+			normalizedRoles[role] = unique[0]
+		default:
+			normalizedRoles[role] = unique
+		}
+	}
+	canonical := map[string]any{"args": normalized}
+	if len(normalizedRoles) > 0 {
+		canonical["path_roles"] = normalizedRoles
+	}
+	encoded, err := json.Marshal(canonical)
+	if err != nil {
+		return fallback
+	}
+	return "norm:" + domain.CanonicalArgumentsHash(encoded)
+}
+
+// acceptsCrossChannelAlias allows distinct nonempty native IDs from different
+// observation channels to share one slot for v2 stateless forwarders when the
+// normalized operation (recognized path values normalized relative to workDir
+// per argument role, true path aliases collapsed, other material arguments
+// retained) matches. Same-channel observations and distinct operations always
+// reserve independently.
+func (a *turnGateAdapter) acceptsCrossChannelAlias(s *adapterSlot, obs domain.ToolObservation) bool {
+	if a == nil || a.protocolVersion < 2 || s == nil || obs.Channel == domain.ObservationChannelUnknown || len(s.observedChannels) == 0 {
+		return false
+	}
+	if s.observedChannel(obs.Channel) {
+		return false
+	}
+	fingerprint := a.operationFingerprint(obs)
+	if fingerprint == "" || len(s.operationFingerprints) == 0 {
+		return false
+	}
+	for _, candidate := range s.operationFingerprints {
+		if candidate == fingerprint {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *adapterSlot) hasDifferentObservedChannel(channel domain.ObservationChannel) bool {
@@ -633,7 +826,7 @@ func (a *turnGateAdapter) escalationExistingSlotLocked(obs domain.ToolObservatio
 		if domain.MergeCategory(slot.category, slot.observedCategory) == requestedCategory {
 			continue
 		}
-		if slotConflictsWithObservation(slot, obs) {
+		if a.slotConflictsWithObservation(slot, obs) {
 			continue
 		}
 		if !slotMatchesSubjectIgnoringCategory(slot, family, fingerprint.PrimarySubject) {
@@ -666,7 +859,7 @@ func (a *turnGateAdapter) completedSubjectSlotLocked(obs domain.ToolObservation)
 	var match *adapterSlot
 	count := 0
 	for _, slot := range a.slots {
-		if !slot.completed || slotConflictsWithObservation(slot, obs) {
+		if !slot.completed || a.slotConflictsWithObservation(slot, obs) {
 			continue
 		}
 		if obs.Channel != domain.ObservationChannelUnknown &&
@@ -707,9 +900,12 @@ func slotMatchesSubject(slot *adapterSlot, category domain.Category, family, key
 	return false
 }
 
-func slotConflictsWithObservation(slot *adapterSlot, obs domain.ToolObservation) bool {
+func (a *turnGateAdapter) slotConflictsWithObservation(slot *adapterSlot, obs domain.ToolObservation) bool {
 	rawID := strings.TrimSpace(obs.ToolCallID)
 	if rawID == "" || len(slot.boundIDs) == 0 || slot.hasBoundID(rawID) {
+		return false
+	}
+	if a.acceptsCrossChannelAlias(slot, obs) {
 		return false
 	}
 	if obs.Kind == domain.ObservationKindStreamStart &&
@@ -737,7 +933,7 @@ func (a *turnGateAdapter) matchSubjectSlotLocked(
 		if slot.completed || (archive != nil && archive(slot)) {
 			continue
 		}
-		if slotConflictsWithObservation(slot, obs) {
+		if a.slotConflictsWithObservation(slot, obs) {
 			continue
 		}
 		if !slotMatchesSubject(slot, category, family, key) {
@@ -797,6 +993,7 @@ func (a *turnGateAdapter) addPreToolSlot(
 		if existing, ok := a.slots[res.SlotID]; ok {
 			applyDomainSlot(existing, res.Slot)
 			existing.markChannel(obs.Channel)
+			existing.addOperationFingerprint(a.operationFingerprint(obs))
 			existing.quotaReserved = existing.quotaReserved || quotaReserved
 			existing.exemptScratchpad = existing.exemptScratchpad || exemptScratchpad
 			if existing.meta.canonicalReadKey == "" {
@@ -812,6 +1009,7 @@ func (a *turnGateAdapter) addPreToolSlot(
 		// Keep the admitted slot's original category so the later PostToolUse
 		// (whose observation uses the registered tool category) still settles it.
 		existing.markChannel(obs.Channel)
+		existing.addOperationFingerprint(a.operationFingerprint(obs))
 		existing.quotaReserved = existing.quotaReserved || quotaReserved
 		existing.exemptScratchpad = existing.exemptScratchpad || exemptScratchpad
 		if existing.meta.canonicalReadKey == "" {
@@ -831,6 +1029,7 @@ func (a *turnGateAdapter) addPreToolSlot(
 		observedCategory: dom.EffectiveCategory,
 		canonicalFamily:  dom.CanonicalToolFamily,
 		subjectKeys:      append([]string(nil), dom.SubjectKeys...),
+		argumentHashes:   append([]string(nil), dom.ArgumentHashes...),
 		boundIDs:         append([]string(nil), dom.BoundIDs...),
 		expectsStream:    dom.ExpectsStreamStart || a.toolExpectsStreamLocked(obs.ToolName),
 		approvedStep:     a.modelStepSeq,
@@ -842,6 +1041,7 @@ func (a *turnGateAdapter) addPreToolSlot(
 		admissionSeq:     a.admissionSeq,
 	}
 	slot.markChannel(obs.Channel)
+	slot.addOperationFingerprint(a.operationFingerprint(obs))
 	if strings.TrimSpace(string(slot.category)) == "" {
 		slot.category = runtimeToDomainCategory(input.Category)
 		slot.observedCategory = slot.category

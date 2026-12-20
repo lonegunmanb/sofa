@@ -1,4 +1,4 @@
-"""Minimal stdlib MCP (2024-11-05) stdio bridge forwarding sofa host tools to AgyACPSession."""
+"""Minimal stdlib MCP (2024-11-05) stdio bridge forwarding host tools to AgyACPSession."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ def _bridge_rpc(port: int, payload: dict[str, Any]) -> dict[str, Any]:
                 break
     line = bytes(buf).split(b"\n", 1)[0]
     if not line:
-        raise RuntimeError("empty response from sofa host-tool bridge")
+        raise RuntimeError("empty response from host-tool bridge")
     return sanitize_json_value(json.loads(line.decode("utf-8", errors="replace")))
 
 
@@ -69,11 +69,11 @@ def _write_mcp_message(stdout: BinaryIO, obj: dict[str, Any], framing: str) -> N
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="sofa MCP stdio host-tool bridge")
+    parser = argparse.ArgumentParser(description="MCP stdio host-tool bridge")
     parser.add_argument("--port", type=int, required=True)
     args = parser.parse_args()
 
-    token = os.environ.get("SOFA_MCP_BRIDGE_TOKEN", "")
+    token = os.environ.get("NIB_AGY_BRIDGE_TOKEN", os.environ.get("NIB_AGY_MCP_BRIDGE_TOKEN", ""))
     stdin = sys.stdin.buffer
     stdout = sys.stdout.buffer
 
@@ -100,10 +100,13 @@ def main() -> int:
         try:
             if method == "initialize":
                 req_ver = str(params.get("protocolVersion") or "2024-11-05")
+                namespace = str(
+                    os.environ.get("NIB_HOST_TOOL_NAMESPACE") or "nib_host"
+                ).strip() or "nib_host"
                 result: dict[str, Any] = {
                     "protocolVersion": req_ver,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "sofa", "version": "0.1.0"},
+                    "serverInfo": {"name": namespace, "version": "0.1.0"},
                 }
             elif method == "ping":
                 result = {}

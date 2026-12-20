@@ -10,7 +10,7 @@ from typing import Any
 
 import grpc
 import pytest
-from sofa.harness.v1 import harness_pb2, harness_pb2_grpc
+from nib_harness_sdk import harness_pb2, harness_pb2_grpc
 
 from sofa_harness_agy.backend import (
     AgentBackend,
@@ -53,7 +53,7 @@ async def test_get_capabilities() -> None:
     servicer = AgentHarnessServicer()
     resp = await servicer.GetCapabilities(harness_pb2.GetCapabilitiesRequest(), _DummyContext())
     assert resp.harness_name == "agy"
-    assert resp.protocol_version == 1
+    assert resp.protocol_version == 2
     assert list(resp.supported_provider_types) == []
     assert resp.supports_session_resume is True
     assert resp.supports_mcp_servers is True
@@ -893,6 +893,7 @@ async def test_get_capabilities_reports_inline_mode_in_isolated_home(
     isolated_home.mkdir()
     monkeypatch.setattr(acp_backend, "_container_markers_present", lambda: True)
     monkeypatch.setenv("HOME", str(isolated_home))
+    monkeypatch.setenv("SOFA_ISOLATED_HOME", "1")
 
     servicer = AgentHarnessServicer()
     resp = await servicer.GetCapabilities(harness_pb2.GetCapabilitiesRequest(), _DummyContext())
@@ -948,8 +949,9 @@ class _HookDetailSession(AgentSession):
             "tc-run-1",
             "run_command",
             b'{"CommandLine":"go test ./..."}',
-            harness_pb2.TOOL_CATEGORY_EXEC,
-            "go test ./...",
+            tool_category=harness_pb2.TOOL_CATEGORY_EXEC,
+            command_preview="go test ./...",
+            channel=harness_pb2.OBSERVATION_CHANNEL_STREAM,
         )
         self.pre_seen.append((dec.allow, dec.deny_reason))
         if dec.allow:
@@ -958,8 +960,10 @@ class _HookDetailSession(AgentSession):
                 "run_command",
                 True,
                 "",
-                "go test ./...",
-                0,
+                channel=harness_pb2.OBSERVATION_CHANNEL_STREAM,
+                command_preview="go test ./...",
+                exit_code=0,
+                has_exit_code=True,
             )
             self.post_returned.append(ctx)
         await callbacks.emit_event(
