@@ -388,7 +388,6 @@ nib/server/server.go Server.RelayBus # nib substrate API/helper retained outside
 nib/server/server.go Server.SetAppAPIToken # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/server/server.go Server.Start # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/server/server.go Server.StopPublic # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
-nib/session/gen/turngate/domain/correlate.go BindModifiedArguments # pure TurnGate domain public API retained for downstream embedders and domain tests
 nib/session/gen/turngate/domain/manifest.go CheckPauseGate # pure TurnGate domain public API retained for downstream embedders and domain tests
 nib/session/gen/turngate/domain/manifest.go EffectiveCategory # pure TurnGate domain compatibility alias retained for downstream embedders and domain tests
 nib/session/gen/turngate/domain/manifest.go EvaluateReadOnlyEscalation # pure TurnGate domain public API retained for downstream embedders and domain tests

@@ -2,12 +2,12 @@ module github.com/lonegunmanb/sofa-harness-copilot
 
 go 1.27.3
 
-replace github.com/lonegunmanb/sofa => ../..
+replace github.com/lonegunmanb/nib/sdk/go => ../../nib/sdk/go
 
 require (
 	github.com/github/copilot-sdk/go v1.0.19
 	github.com/google/uuid v1.6.0
-	github.com/lonegunmanb/sofa v0.0.0-00010101000000-000000000000
+	github.com/lonegunmanb/nib/sdk/go v0.0.0-00010101000000-000000000000
 	github.com/stretchr/testify v1.12.1
 	golang.org/x/net v0.61.0
 	google.golang.org/grpc v1.85.0

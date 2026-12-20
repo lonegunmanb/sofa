@@ -27,6 +27,7 @@ type v2GRPCSession struct {
 	generation             uint64
 	hostToolNamespace      HostToolNamespace
 	preToolUseHook         PreToolUseHook
+	preToolUseRewriteHook  PreToolUseRewriteHook
 	postToolUseHook        PostToolUseHook
 	postToolUseContextHook PostToolUseContextHook
 	toolHandlers           map[string]ToolHandler
@@ -52,6 +53,7 @@ func newV2GRPCSession(sessionID string, client harnessv2.AgentHarnessClient, gen
 		generation:             gen,
 		hostToolNamespace:      cfg.HostToolNamespace,
 		preToolUseHook:         cfg.PreToolUseHook,
+		preToolUseRewriteHook:  cfg.PreToolUseRewriteHook,
 		postToolUseHook:        cfg.PostToolUseHook,
 		postToolUseContextHook: cfg.PostToolUseContextHook,
 		toolHandlers:           handlers,
@@ -143,7 +145,7 @@ func (s *v2GRPCSession) decidePreToolUse(ctx context.Context, req *harnessv2.Pre
 	if s.preToolUseHook == nil {
 		return PreToolUseOutput{Allow: true}
 	}
-	out, err := s.preToolUseHook(ctx, PreToolUseInput{
+	input := PreToolUseInput{
 		HookCallID:     req.GetHookCallId(),
 		ToolCallID:     req.GetToolCallId(),
 		ToolName:       req.GetToolName(),
@@ -152,9 +154,13 @@ func (s *v2GRPCSession) decidePreToolUse(ctx context.Context, req *harnessv2.Pre
 		CommandPreview: req.GetCommandPreview(),
 		Channel:        fromV2ProtoObservationChannel(req.GetChannel()),
 		SubagentID:     req.GetSubagentId(),
-	})
+	}
+	out, err := s.preToolUseHook(ctx, input)
 	if err != nil {
 		return PreToolUseOutput{Allow: false, DenyReason: err.Error()}
+	}
+	if out.Allow && len(out.ModifiedArgumentsJSON) > 0 && s.preToolUseRewriteHook != nil {
+		s.preToolUseRewriteHook(ctx, input, append([]byte(nil), out.ModifiedArgumentsJSON...))
 	}
 	return out
 }

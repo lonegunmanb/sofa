@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	sdk "github.com/github/copilot-sdk/go"
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 )
 
 const qcCopilotDisconnect = "stream disconnected before completion: Upstream request failed"
@@ -21,14 +21,14 @@ func (e qcStatusError) HTTPStatusCode() int { return e.status }
 
 type qcCopilotRoute struct {
 	name     string
-	classify func() *harnessv1.ErrorDetail
+	classify func() *harnessv2.ErrorDetail
 }
 
 func qcCopilotRoutes(message string, status *int32) []qcCopilotRoute {
 	return []qcCopilotRoute{
 		{
 			name: "classifyError/status",
-			classify: func() *harnessv1.ErrorDetail {
+			classify: func() *harnessv2.ErrorDetail {
 				if status != nil {
 					return classifyError(qcStatusError{status: int(*status), msg: message})
 				}
@@ -37,7 +37,7 @@ func qcCopilotRoutes(message string, status *int32) []qcCopilotRoute {
 		},
 		{
 			name: "classifySessionErrorData",
-			classify: func() *harnessv1.ErrorDetail {
+			classify: func() *harnessv2.ErrorDetail {
 				return classifySessionErrorData(&sdk.SessionErrorData{
 					ErrorType:  "query",
 					Message:    message,
@@ -47,7 +47,7 @@ func qcCopilotRoutes(message string, status *int32) []qcCopilotRoute {
 		},
 		{
 			name: "classifyError/modelCall",
-			classify: func() *harnessv1.ErrorDetail {
+			classify: func() *harnessv2.ErrorDetail {
 				return classifyError(&modelCallError{
 					data: sdk.SessionErrorData{
 						ErrorType:  "query",
@@ -61,7 +61,7 @@ func qcCopilotRoutes(message string, status *int32) []qcCopilotRoute {
 	}
 }
 
-func requireQCCopilot(t *testing.T, detail *harnessv1.ErrorDetail, name string, wantCat harnessv1.ErrorCategory, wantStatus int32, wantMessage string) {
+func requireQCCopilot(t *testing.T, detail *harnessv2.ErrorDetail, name string, wantCat harnessv2.ErrorCategory, wantStatus int32, wantMessage string) {
 	t.Helper()
 	if detail == nil {
 		t.Fatalf("%s returned nil detail", name)
@@ -80,7 +80,7 @@ func TestQCCopilotPermanentDisconnectPrecedence(t *testing.T) {
 		t.Run(fmt.Sprintf("typed/%d", status), func(t *testing.T) {
 			for _, route := range qcCopilotRoutes(qcCopilotDisconnect, &code) {
 				detail := route.classify()
-				requireQCCopilot(t, detail, route.name, harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, status, qcCopilotDisconnect)
+				requireQCCopilot(t, detail, route.name, harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, status, qcCopilotDisconnect)
 			}
 		})
 	}
@@ -88,7 +88,7 @@ func TestQCCopilotPermanentDisconnectPrecedence(t *testing.T) {
 	t.Run("text 409", func(t *testing.T) {
 		message := "stream disconnected: HTTP 409"
 		for _, route := range qcCopilotRoutes(message, nil) {
-			requireQCCopilot(t, route.classify(), route.name, harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 0, message)
+			requireQCCopilot(t, route.classify(), route.name, harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, 0, message)
 		}
 	})
 
@@ -97,7 +97,7 @@ func TestQCCopilotPermanentDisconnectPrecedence(t *testing.T) {
 		message := qcCopilotDisconnect + ": invalid value for max_output_tokens"
 		for _, route := range qcCopilotRoutes(message, &status) {
 			detail := route.classify()
-			if detail.GetCategory() == harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT {
+			if detail.GetCategory() == harnessv2.ErrorCategory_ERROR_CATEGORY_TRANSIENT {
 				t.Fatalf("%s suppressed config validation as transient", route.name)
 			}
 			if detail.GetMessage() != message {
@@ -110,12 +110,12 @@ func TestQCCopilotPermanentDisconnectPrecedence(t *testing.T) {
 func TestQCCopilotUnrecognizedDiagnostic(t *testing.T) {
 	message := qcCopilotDisconnect + ": unrecognized chunk type"
 	for _, route := range qcCopilotRoutes(message, nil) {
-		requireQCCopilot(t, route.classify(), route.name, harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT, 503, message)
+		requireQCCopilot(t, route.classify(), route.name, harnessv2.ErrorCategory_ERROR_CATEGORY_TRANSIENT, 503, message)
 	}
 
 	control := "stream disconnected: unrecognized parameter max_output_tokens"
 	detail := classifyError(errors.New(control))
-	if detail.GetCategory() == harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT || detail.GetMessage() != control {
+	if detail.GetCategory() == harnessv2.ErrorCategory_ERROR_CATEGORY_TRANSIENT || detail.GetMessage() != control {
 		t.Fatalf("unrecognized parameter control = %v/%d %q", detail.GetCategory(), detail.GetHttpStatusCode(), detail.GetMessage())
 	}
 }
@@ -123,6 +123,6 @@ func TestQCCopilotUnrecognizedDiagnostic(t *testing.T) {
 func TestQCCopilotReasonValueIsExact(t *testing.T) {
 	message := `context length exceeded: {"finish_reason":"length_limit"}`
 	for _, route := range qcCopilotRoutes(message, nil) {
-		requireQCCopilot(t, route.classify(), route.name, harnessv1.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT, 0, message)
+		requireQCCopilot(t, route.classify(), route.name, harnessv2.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT, 0, message)
 	}
 }

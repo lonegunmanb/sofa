@@ -13,13 +13,14 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	sdk "github.com/github/copilot-sdk/go"
 	"github.com/google/uuid"
+	nibsdk "github.com/lonegunmanb/nib/sdk/go"
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 	"github.com/lonegunmanb/sofa-harness-copilot/internal/thinkingproxy"
-	"github.com/lonegunmanb/sofa/pkg/harnessplugin"
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 )
 
 const (
@@ -91,7 +92,7 @@ func WithEndpointShim(shim thinkingproxy.ProviderEndpointShim) Option {
 
 // Server implements the 7-RPC AgentHarness gRPC service backed by copilot-sdk/go.
 type Server struct {
-	harnessv1.UnimplementedAgentHarnessServer
+	harnessv2.UnimplementedAgentHarnessServer
 
 	version       string
 	clientFactory sdkClientFactory
@@ -131,14 +132,16 @@ type managedSession struct {
 	client   sdkClient
 	// cliPath and childEnv are the metadata required to reconstruct the client after a transient
 	// SDK pipe/subprocess teardown.
-	cliPath       string
-	childEnv      []string
-	sdkMu         sync.RWMutex
-	sdk           sdkSession
-	resumeCfg     *sdk.ResumeSessionConfig
-	hostToolNames map[string]struct{}
-	telemetry     *copilotTelemetry
-	endpoint      *thinkingproxy.WrappedEndpoint
+	cliPath           string
+	childEnv          []string
+	sdkMu             sync.RWMutex
+	sdk               sdkSession
+	resumeCfg         *sdk.ResumeSessionConfig
+	hostToolNames     map[string]struct{}
+	hostToolNamespace nibsdk.HostToolNamespace
+	scrubber          *secretScrubber
+	telemetry         *copilotTelemetry
+	endpoint          *thinkingproxy.WrappedEndpoint
 
 	turnMu   sync.Mutex
 	activeMu sync.RWMutex
@@ -237,9 +240,7 @@ func (m *managedSession) activateTurn(turn *activeTurn) error {
 	m.eventMu.Lock()
 	defer m.eventMu.Unlock()
 	if m.telemetry.consumePendingCompaction() {
-		if err := turn.sendFrame(&harnessv1.PluginTurnFrame{
-			Payload: &harnessv1.PluginTurnFrame_Event{Event: pendingCompactionSessionEvent()},
-		}); err != nil {
+		if err := turn.forwarder.EmitEvent(pendingCompactionSessionEvent()); err != nil {
 			m.telemetry.markPendingCompaction()
 			return err
 		}
@@ -248,410 +249,87 @@ func (m *managedSession) activateTurn(turn *activeTurn) error {
 	return nil
 }
 
-const fallbackHookToolCallIDPrefix = "hook-tc-"
-
-type startedToolCall struct {
-	toolCallID    string
-	toolName      string
-	canonicalArgs string
-}
-
-type inflightToolCall struct {
-	toolCallID    string
-	toolName      string
-	canonicalArgs []string
-}
-
 type activeTurn struct {
-	turnID string
-	ctx    context.Context
-	cancel context.CancelFunc
-	stream harnessv1.AgentHarness_RunTurnServer
-	state  *turnStreamState
+	turnID    string
+	ctx       context.Context
+	cancel    context.CancelFunc
+	stream    harnessv2.AgentHarness_RunTurnServer
+	forwarder *nibsdk.TurnForwarder
+	pipe      *nibsdk.PipeChannel[*harnessv2.PluginTurnFrame]
+	state     *turnStreamState
 
-	sendMu    sync.Mutex
-	completed bool
-
-	pendingMu            sync.Mutex
-	pendingHooks         map[string]chan *harnessv1.HostTurnFrame
-	pendingTools         map[string]chan *harnessv1.InvokeHostToolResponse
-	pendingStarts        []startedToolCall
-	inflightTools        []inflightToolCall
-	skippedSubagentIDs   map[string]struct{}
-	skippedSubagentReads map[string]int
-	toolNames            map[string]string
+	modelStepSeq atomic.Uint64
 }
 
-func newActiveTurn(ctx context.Context, turnID string, stream harnessv1.AgentHarness_RunTurnServer) *activeTurn {
+func newActiveTurn(ctx context.Context, turnID string, stream harnessv2.AgentHarness_RunTurnServer, forwarder *nibsdk.TurnForwarder) (*activeTurn, error) {
 	turnCtx, cancel := context.WithCancel(ctx)
-	return &activeTurn{
-		turnID:               turnID,
-		ctx:                  turnCtx,
-		cancel:               cancel,
-		stream:               stream,
-		pendingHooks:         make(map[string]chan *harnessv1.HostTurnFrame),
-		pendingTools:         make(map[string]chan *harnessv1.InvokeHostToolResponse),
-		skippedSubagentIDs:   make(map[string]struct{}),
-		skippedSubagentReads: make(map[string]int),
-		toolNames:            make(map[string]string),
+	turn := &activeTurn{
+		turnID:    turnID,
+		ctx:       turnCtx,
+		cancel:    cancel,
+		stream:    stream,
+		forwarder: forwarder,
+		pipe:      nibsdk.NewPipeChannel[*harnessv2.PluginTurnFrame](),
+	}
+	if err := forwarder.RegisterFramePipe(turn.pipe); err != nil {
+		cancel()
+		return nil, err
+	}
+	return turn, nil
+}
+
+func (t *activeTurn) close() {
+	t.cancel()
+	if t.pipe != nil {
+		_ = t.pipe.Close()
 	}
 }
 
-func (t *activeTurn) sendFrame(frame *harnessv1.PluginTurnFrame) error {
-	t.sendMu.Lock()
-	defer t.sendMu.Unlock()
-	return t.stream.Send(frame)
-}
-
-func (t *activeTurn) sendEventFrame(frame *harnessv1.PluginTurnFrame) (bool, error) {
-	t.sendMu.Lock()
-	defer t.sendMu.Unlock()
-	if t.completed {
-		return false, nil
+func (t *activeTurn) emitEvent(event *harnessv2.SessionEvent) error {
+	if event == nil {
+		return nil
 	}
-	return true, t.stream.Send(frame)
-}
-
-func (t *activeTurn) finishWithFrame(frame *harnessv1.PluginTurnFrame) error {
-	t.sendMu.Lock()
-	defer t.sendMu.Unlock()
-	t.completed = true
-	return t.stream.Send(frame)
-}
-
-func (t *activeTurn) registerHook(hookCallID string) chan *harnessv1.HostTurnFrame {
-	ch := make(chan *harnessv1.HostTurnFrame, 1)
-	t.pendingMu.Lock()
-	t.pendingHooks[hookCallID] = ch
-	t.pendingMu.Unlock()
-	return ch
-}
-
-func (t *activeTurn) unregisterHook(hookCallID string) {
-	t.pendingMu.Lock()
-	delete(t.pendingHooks, hookCallID)
-	t.pendingMu.Unlock()
-}
-
-func (t *activeTurn) deliverHook(hookCallID string, frame *harnessv1.HostTurnFrame) {
-	t.pendingMu.Lock()
-	ch := t.pendingHooks[hookCallID]
-	delete(t.pendingHooks, hookCallID)
-	t.pendingMu.Unlock()
-	if ch != nil {
-		ch <- frame
-	}
-}
-
-func (t *activeTurn) registerTool(toolCallID string) chan *harnessv1.InvokeHostToolResponse {
-	ch := make(chan *harnessv1.InvokeHostToolResponse, 1)
-	t.pendingMu.Lock()
-	t.pendingTools[toolCallID] = ch
-	t.pendingMu.Unlock()
-	return ch
-}
-
-func (t *activeTurn) unregisterTool(toolCallID string) {
-	t.pendingMu.Lock()
-	delete(t.pendingTools, toolCallID)
-	t.pendingMu.Unlock()
-}
-
-func (t *activeTurn) deliverTool(resp *harnessv1.InvokeHostToolResponse) {
-	if resp == nil {
-		return
-	}
-	t.pendingMu.Lock()
-	ch := t.pendingTools[resp.GetToolCallId()]
-	delete(t.pendingTools, resp.GetToolCallId())
-	t.pendingMu.Unlock()
-	if ch != nil {
-		ch <- resp
-	}
-}
-
-func (t *activeTurn) recordToolName(toolCallID, toolName string) {
-	if toolCallID == "" || toolName == "" {
-		return
-	}
-	t.pendingMu.Lock()
-	t.toolNames[toolCallID] = toolName
-	t.pendingMu.Unlock()
-}
-
-func (t *activeTurn) lookupToolName(toolCallID string) string {
-	if toolCallID == "" {
-		return ""
-	}
-	t.pendingMu.Lock()
-	name := t.toolNames[toolCallID]
-	t.pendingMu.Unlock()
-	return name
-}
-
-func normalizeToolName(toolName string) string {
-	return strings.ToLower(strings.TrimSpace(toolName))
-}
-
-func fallbackHookToolCallID() string {
-	return fallbackHookToolCallIDPrefix + uuid.NewString()
-}
-
-func isFallbackToolCallID(toolCallID string) bool {
-	return strings.HasPrefix(toolCallID, fallbackHookToolCallIDPrefix)
-}
-
-func uniqueCanonicalArgKeys(args, modifiedArgs any) []string {
-	keys := []string{canonicalToolArgs(args)}
-	if modifiedArgs == nil {
-		return keys
-	}
-	modified := canonicalToolArgs(modifiedArgs)
-	if modified != keys[0] {
-		keys = append(keys, modified)
-	}
-	return keys
-}
-
-func (t *activeTurn) registerToolStart(toolCallID, toolName string, args any) {
-	id := strings.TrimSpace(toolCallID)
-	name := normalizeToolName(toolName)
-	if id == "" || name == "" {
-		return
-	}
-	canonicalArgs := canonicalToolArgs(args)
-	t.pendingMu.Lock()
-	defer t.pendingMu.Unlock()
-	for _, start := range t.pendingStarts {
-		if start.toolCallID == id {
-			return
-		}
-	}
-	for _, inflight := range t.inflightTools {
-		if inflight.toolCallID == id {
-			return
-		}
-		if isFallbackToolCallID(inflight.toolCallID) && inflight.toolName == name && slices.Contains(inflight.canonicalArgs, canonicalArgs) {
-			return
-		}
-	}
-	t.pendingStarts = append(t.pendingStarts, startedToolCall{
-		toolCallID:    id,
-		toolName:      name,
-		canonicalArgs: canonicalArgs,
+	return t.pipe.Push(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_Event{Event: event},
 	})
 }
 
-func (t *activeTurn) claimToolCallID(toolName string, args any) string {
-	name := normalizeToolName(toolName)
-	if name == "" {
-		return ""
-	}
-	canonicalArgs := canonicalToolArgs(args)
-	t.pendingMu.Lock()
-	defer t.pendingMu.Unlock()
-	for i, start := range t.pendingStarts {
-		if start.toolName != name || start.canonicalArgs != canonicalArgs {
-			continue
-		}
-		t.pendingStarts = slices.Delete(t.pendingStarts, i, i+1)
-		return start.toolCallID
-	}
-	return ""
-}
-
-func (t *activeTurn) hasPendingStartFor(toolName string, args any) bool {
-	name := normalizeToolName(toolName)
-	if name == "" {
-		return false
-	}
-	canonicalArgs := canonicalToolArgs(args)
-	t.pendingMu.Lock()
-	defer t.pendingMu.Unlock()
-	for _, start := range t.pendingStarts {
-		if start.toolName == name && start.canonicalArgs == canonicalArgs {
-			return true
-		}
-	}
-	return false
-}
-
-func (t *activeTurn) enqueueHookToolCall(toolName, toolCallID string, args, modifiedArgs any) {
-	name := normalizeToolName(toolName)
-	id := strings.TrimSpace(toolCallID)
-	if name == "" || id == "" {
+// drainEvents waits until every frame queued before the barrier has been sent.
+func (t *activeTurn) drainEvents(ctx context.Context) {
+	if t == nil || t.pipe == nil {
 		return
 	}
-	t.pendingMu.Lock()
-	t.inflightTools = append(t.inflightTools, inflightToolCall{
-		toolCallID:    id,
-		toolName:      name,
-		canonicalArgs: uniqueCanonicalArgKeys(args, modifiedArgs),
-	})
-	t.pendingMu.Unlock()
-}
-
-func (t *activeTurn) dequeueHookToolCall(toolName string, args any) string {
-	name := normalizeToolName(toolName)
-	if name == "" {
-		return ""
+	barrier := t.pipe.InjectBarrier()
+	select {
+	case <-barrier:
+	case <-ctx.Done():
 	}
-	canonicalArgs := canonicalToolArgs(args)
-	t.pendingMu.Lock()
-	defer t.pendingMu.Unlock()
-	if canonicalArgs != "" {
-		for i, call := range t.inflightTools {
-			if call.toolName == name && slices.Contains(call.canonicalArgs, canonicalArgs) {
-				return removeInflightTool(&t.inflightTools, i)
-			}
-		}
-		return ""
-	}
-	for i, call := range t.inflightTools {
-		if call.toolName == name {
-			return removeInflightTool(&t.inflightTools, i)
-		}
-	}
-	return ""
-}
-
-func removeInflightTool(calls *[]inflightToolCall, index int) string {
-	id := (*calls)[index].toolCallID
-	*calls = slices.Delete(*calls, index, index+1)
-	return id
-}
-
-func skippedSubagentReadKey(toolName string, args any) string {
-	return normalizeToolName(toolName) + "\x00" + canonicalToolArgs(args)
-}
-
-func (t *activeTurn) markSkippedSubagentRead(toolName string, args any) {
-	if normalizeToolName(toolName) == "" {
-		return
-	}
-	key := skippedSubagentReadKey(toolName, args)
-	t.pendingMu.Lock()
-	t.skippedSubagentReads[key]++
-	t.pendingMu.Unlock()
-}
-
-func (t *activeTurn) consumeSkippedSubagentRead(toolName string, args any) bool {
-	if normalizeToolName(toolName) == "" {
-		return false
-	}
-	key := skippedSubagentReadKey(toolName, args)
-	t.pendingMu.Lock()
-	defer t.pendingMu.Unlock()
-	return decrementSkippedReadLocked(t.skippedSubagentReads, key)
-}
-
-func (t *activeTurn) hasSkippedSubagentRead(toolName string, args any) bool {
-	key := skippedSubagentReadKey(toolName, args)
-	t.pendingMu.Lock()
-	defer t.pendingMu.Unlock()
-	return t.skippedSubagentReads[key] > 0
-}
-
-func (t *activeTurn) hasSkippedSubagentReadForTool(toolName string) bool {
-	name := normalizeToolName(toolName)
-	if name == "" {
-		return false
-	}
-	prefix := name + "\x00"
-	t.pendingMu.Lock()
-	defer t.pendingMu.Unlock()
-	for key, count := range t.skippedSubagentReads {
-		if count > 0 && strings.HasPrefix(key, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-func (t *activeTurn) markSkippedSubagentStart(toolCallID string) {
-	id := strings.TrimSpace(toolCallID)
-	if id == "" {
-		return
-	}
-	t.pendingMu.Lock()
-	t.skippedSubagentIDs[id] = struct{}{}
-	t.pendingMu.Unlock()
-}
-
-func (t *activeTurn) consumeSkippedSubagentCall(toolCallID string, subagent bool, toolName string) bool {
-	id := strings.TrimSpace(toolCallID)
-	t.pendingMu.Lock()
-	defer t.pendingMu.Unlock()
-	if toolName == "" && id != "" {
-		toolName = t.toolNames[id]
-	}
-	if id != "" {
-		if _, ok := t.skippedSubagentIDs[id]; ok {
-			delete(t.skippedSubagentIDs, id)
-			consumeSkippedReadForToolLocked(t.skippedSubagentReads, toolName)
-			return true
-		}
-	}
-	if !subagent {
-		return false
-	}
-	if isUnambiguouslyReadOnlyCopilotTool(toolName) {
-		return true
-	}
-	return consumeSkippedReadForToolLocked(t.skippedSubagentReads, toolName)
-}
-
-func decrementSkippedReadLocked(counts map[string]int, key string) bool {
-	count := counts[key]
-	if count <= 0 {
-		return false
-	}
-	if count == 1 {
-		delete(counts, key)
-	} else {
-		counts[key] = count - 1
-	}
-	return true
-}
-
-func consumeSkippedReadForToolLocked(counts map[string]int, toolName string) bool {
-	name := normalizeToolName(toolName)
-	if name == "" {
-		return false
-	}
-	prefix := name + "\x00"
-	for key, count := range counts {
-		if count > 0 && strings.HasPrefix(key, prefix) {
-			return decrementSkippedReadLocked(counts, key)
-		}
-	}
-	return false
 }
 
 // GetCapabilities returns Copilot harness metadata and supported feature matrix.
-func (s *Server) GetCapabilities(_ context.Context, _ *harnessv1.GetCapabilitiesRequest) (*harnessv1.GetCapabilitiesResponse, error) {
-	return &harnessv1.GetCapabilitiesResponse{
+func (s *Server) GetCapabilities(_ context.Context, _ *harnessv2.GetCapabilitiesRequest) (*harnessv2.GetCapabilitiesResponse, error) {
+	return nibsdk.CapabilitiesBuilder{
 		HarnessName:             "copilot",
 		HarnessVersion:          s.version,
-		ProtocolVersion:         1,
 		SupportedProviderTypes:  []string{"openai", "azure", "anthropic"},
 		SupportsSessionResume:   true,
 		SupportsMcpServers:      true,
 		SupportsMcpResources:    true,
 		SupportsSkills:          true,
 		SupportsSessionFork:     false,
-		DenyFeedbackMode:        harnessv1.DenyFeedbackMode_DENY_FEEDBACK_MODE_INLINE,
+		DenyFeedbackMode:        harnessv2.DenyFeedbackMode_DENY_FEEDBACK_MODE_INLINE,
 		SupportsPostToolContext: true,
-	}, nil
+		BuiltinTools:            copilotBuiltinTools(),
+	}.Build()
 }
 
 // OpenSession creates a new Copilot SDK session or resumes an existing one by ID.
-func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequest) (*harnessv1.OpenSessionResponse, error) {
+func (s *Server) OpenSession(ctx context.Context, req *harnessv2.OpenSessionRequest) (*harnessv2.OpenSessionResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if detail := validateOpenSessionRequest(req); detail != nil {
-		return &harnessv1.OpenSessionResponse{Error: detail}, nil
+		return &harnessv2.OpenSessionResponse{Error: detail}, nil
 	}
 
 	profile := req.GetProfile()
@@ -669,17 +347,17 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 
 	providerCfg, errDetail := buildProviderConfig(req.GetProvider(), profile, req.GetModel())
 	if errDetail != nil {
-		return &harnessv1.OpenSessionResponse{Error: errDetail}, nil
+		return &harnessv2.OpenSessionResponse{Error: errDetail}, nil
 	}
 
 	mcpServers, detail := buildOpenSessionMCPServers(req.GetMcpServers())
 	if detail != nil {
-		return &harnessv1.OpenSessionResponse{Error: detail}, nil
+		return &harnessv2.OpenSessionResponse{Error: detail}, nil
 	}
 
 	cliPath, childEnv, client, endpoint, detail := s.prepareCopilotClient(ctx, req, sessionID)
 	if detail != nil {
-		return &harnessv1.OpenSessionResponse{Error: detail}, nil
+		return &harnessv2.OpenSessionResponse{Error: detail}, nil
 	}
 	if providerCfg != nil {
 		providerCfg.BaseURL = endpoint.BaseURL
@@ -689,7 +367,7 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 	if detail != nil {
 		_ = client.Stop()
 		_ = endpoint.Close()
-		return &harnessv1.OpenSessionResponse{Error: detail}, nil
+		return &harnessv2.OpenSessionResponse{Error: detail}, nil
 	}
 	managed.endpoint = endpoint
 
@@ -697,18 +375,18 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 	return s.startCopilotSession(ctx, req, managed, sdkCfg)
 }
 
-func validateOpenSessionRequest(req *harnessv1.OpenSessionRequest) *harnessv1.ErrorDetail {
+func validateOpenSessionRequest(req *harnessv2.OpenSessionRequest) *harnessv2.ErrorDetail {
 	if req == nil {
-		return &harnessv1.ErrorDetail{
-			Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+		return &harnessv2.ErrorDetail{
+			Category:       harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL,
 			HttpStatusCode: 400,
 			Message:        "open session request is required",
 		}
 	}
 	// Copilot has no native session fork support; reject honestly instead of replaying a transcript.
 	if strings.TrimSpace(req.GetForkFromSessionId()) != "" {
-		return &harnessv1.ErrorDetail{
-			Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY,
+		return &harnessv2.ErrorDetail{
+			Category:       harnessv2.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY,
 			HttpStatusCode: 422,
 			Message:        "copilot harness does not support native session fork",
 		}
@@ -716,11 +394,11 @@ func validateOpenSessionRequest(req *harnessv1.OpenSessionRequest) *harnessv1.Er
 	return nil
 }
 
-func buildOpenSessionMCPServers(servers []*harnessv1.MCPServerConfig) (map[string]sdk.MCPServerConfig, *harnessv1.ErrorDetail) {
+func buildOpenSessionMCPServers(servers []*harnessv2.MCPServerConfig) (map[string]sdk.MCPServerConfig, *harnessv2.ErrorDetail) {
 	mcpServers, err := buildMCPServers(servers)
 	if err != nil {
-		return nil, &harnessv1.ErrorDetail{
-			Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+		return nil, &harnessv2.ErrorDetail{
+			Category:       harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL,
 			HttpStatusCode: 400,
 			Message:        sanitizeUTF8(err.Error()),
 		}
@@ -728,7 +406,7 @@ func buildOpenSessionMCPServers(servers []*harnessv1.MCPServerConfig) (map[strin
 	return mcpServers, nil
 }
 
-func newManagedCopilotSession(req *harnessv1.OpenSessionRequest, client sdkClient, cliPath string, childEnv []string, sessionID string) (*managedSession, []sdk.Tool, *harnessv1.ErrorDetail) {
+func newManagedCopilotSession(req *harnessv2.OpenSessionRequest, client sdkClient, cliPath string, childEnv []string, sessionID string) (*managedSession, []sdk.Tool, *harnessv2.ErrorDetail) {
 	hostToolNames := make(map[string]struct{}, len(req.GetHostTools()))
 	for _, ht := range req.GetHostTools() {
 		if ht != nil && ht.GetName() != "" {
@@ -737,17 +415,19 @@ func newManagedCopilotSession(req *harnessv1.OpenSessionRequest, client sdkClien
 	}
 
 	managed := &managedSession{
-		id:            sessionID,
-		client:        client,
-		cliPath:       cliPath,
-		childEnv:      slices.Clone(childEnv),
-		hostToolNames: hostToolNames,
-		telemetry:     newCopilotTelemetry(req.GetContextWindowTokens(), req.GetAutoCompactTokenLimit()),
+		id:                sessionID,
+		client:            client,
+		cliPath:           cliPath,
+		childEnv:          slices.Clone(childEnv),
+		hostToolNames:     hostToolNames,
+		hostToolNamespace: nibsdk.ResolveHostToolNamespace(req.GetHostToolNamespace()),
+		scrubber:          scrubberForSession(req),
+		telemetry:         newCopilotTelemetry(req.GetContextWindowTokens(), req.GetAutoCompactTokenLimit()),
 	}
 	sdkTools, err := buildHostSDKTools(req.GetHostTools(), managed)
 	if err != nil {
-		return nil, nil, &harnessv1.ErrorDetail{
-			Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+		return nil, nil, &harnessv2.ErrorDetail{
+			Category:       harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL,
 			HttpStatusCode: 400,
 			Message:        sanitizeUTF8(err.Error()),
 		}
@@ -755,7 +435,7 @@ func newManagedCopilotSession(req *harnessv1.OpenSessionRequest, client sdkClien
 	return managed, sdkTools, nil
 }
 
-func buildCopilotSDKConfig(req *harnessv1.OpenSessionRequest, profile string, providerCfg *sdk.ProviderConfig, mcpServers map[string]sdk.MCPServerConfig, managed *managedSession, sdkTools []sdk.Tool) *sdk.SessionConfig {
+func buildCopilotSDKConfig(req *harnessv2.OpenSessionRequest, profile string, providerCfg *sdk.ProviderConfig, mcpServers map[string]sdk.MCPServerConfig, managed *managedSession, sdkTools []sdk.Tool) *sdk.SessionConfig {
 	filteredSkills, normalizedDisabled := filterEnabledSkills(req.GetSkillDirectories(), req.GetSkills(), req.GetDisabledSkills())
 
 	sdkCfg := &sdk.SessionConfig{
@@ -793,7 +473,7 @@ func buildCopilotSDKConfig(req *harnessv1.OpenSessionRequest, profile string, pr
 	return sdkCfg
 }
 
-func (s *Server) startCopilotSession(ctx context.Context, req *harnessv1.OpenSessionRequest, managed *managedSession, sdkCfg *sdk.SessionConfig) (*harnessv1.OpenSessionResponse, error) {
+func (s *Server) startCopilotSession(ctx context.Context, req *harnessv2.OpenSessionRequest, managed *managedSession, sdkCfg *sdk.SessionConfig) (*harnessv2.OpenSessionResponse, error) {
 	resumeCfg := buildResumeSessionConfig(sdkCfg)
 	managed.resumeCfg = resumeCfg
 
@@ -801,11 +481,11 @@ func (s *Server) startCopilotSession(ctx context.Context, req *harnessv1.OpenSes
 		sess, resumeErr := managed.client.ResumeSession(ctx, req.GetResumeSessionId(), cloneResumeSessionConfig(resumeCfg))
 		if resumeErr != nil {
 			_ = cleanupManagedSession(managed, s.sdkStopTimeout())
-			return &harnessv1.OpenSessionResponse{Error: classifyError(resumeErr)}, nil
+			return &harnessv2.OpenSessionResponse{Error: classifyError(resumeErr)}, nil
 		}
 		managed.replaceSDK(sess)
 		s.storeSession(managed)
-		return &harnessv1.OpenSessionResponse{
+		return &harnessv2.OpenSessionResponse{
 			SessionId: req.GetResumeSessionId(),
 			Resumed:   true,
 		}, nil
@@ -814,21 +494,21 @@ func (s *Server) startCopilotSession(ctx context.Context, req *harnessv1.OpenSes
 	sess, createErr := managed.client.CreateSession(ctx, sdkCfg)
 	if createErr != nil {
 		_ = cleanupManagedSession(managed, s.sdkStopTimeout())
-		return &harnessv1.OpenSessionResponse{Error: classifyError(createErr)}, nil
+		return &harnessv2.OpenSessionResponse{Error: classifyError(createErr)}, nil
 	}
 	managed.replaceSDK(sess)
 	s.storeSession(managed)
-	return &harnessv1.OpenSessionResponse{
+	return &harnessv2.OpenSessionResponse{
 		SessionId: managed.id,
 		Resumed:   false,
 	}, nil
 }
 
-func (s *Server) prepareCopilotClient(ctx context.Context, req *harnessv1.OpenSessionRequest, sessionID string) (string, []string, sdkClient, *thinkingproxy.WrappedEndpoint, *harnessv1.ErrorDetail) {
+func (s *Server) prepareCopilotClient(ctx context.Context, req *harnessv2.OpenSessionRequest, sessionID string) (string, []string, sdkClient, *thinkingproxy.WrappedEndpoint, *harnessv2.ErrorDetail) {
 	cliPath, err := s.resolveCLIPath(req.GetHarnessOptionsJson())
 	if err != nil {
-		return "", nil, nil, nil, &harnessv1.ErrorDetail{
-			Category: harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+		return "", nil, nil, nil, &harnessv2.ErrorDetail{
+			Category: harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL,
 			Message:  sanitizeUTF8(err.Error()),
 		}
 	}
@@ -870,16 +550,19 @@ func (s *Server) prepareCopilotClient(ctx context.Context, req *harnessv1.OpenSe
 }
 
 // RunTurn drives a single conversation turn over the bidirectional HostTurnFrame/PluginTurnFrame stream.
-func (s *Server) RunTurn(stream harnessv1.AgentHarness_RunTurnServer) error {
-	startReq, err := readStartTurnRequest(stream)
+func (s *Server) RunTurn(stream harnessv2.AgentHarness_RunTurnServer) error {
+	forwarder := nibsdk.NewTurnForwarder(stream)
+	defer forwarder.Close()
+
+	startReq, err := readStartTurnRequest(stream, forwarder)
 	if err != nil {
 		return err
 	}
 
 	managed, ok := s.getSession(startReq.GetSessionId())
 	if !ok {
-		return stream.Send(turnErrorFrame(startReq.GetTurnId(), &harnessv1.ErrorDetail{
-			Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND,
+		return stream.Send(turnErrorFrame(startReq.GetTurnId(), &harnessv2.ErrorDetail{
+			Category:       harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND,
 			HttpStatusCode: 404,
 			Message:        fmt.Sprintf("session %q not found", startReq.GetSessionId()),
 		}))
@@ -890,100 +573,102 @@ func (s *Server) RunTurn(stream harnessv1.AgentHarness_RunTurnServer) error {
 
 	sdkSess := managed.currentSDK()
 	if sdkSess == nil {
-		return stream.Send(turnErrorFrame(startReq.GetTurnId(), &harnessv1.ErrorDetail{
-			Category: harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT,
+		return stream.Send(turnErrorFrame(startReq.GetTurnId(), &harnessv2.ErrorDetail{
+			Category: harnessv2.ErrorCategory_ERROR_CATEGORY_TRANSIENT,
 			Message:  "session is unavailable",
 		}))
 	}
 
-	turn := newActiveTurn(stream.Context(), startReq.GetTurnId(), stream)
-	turn.state = &turnStreamState{telemetry: managed.telemetry}
+	turn, err := newActiveTurn(stream.Context(), startReq.GetTurnId(), stream, forwarder)
+	if err != nil {
+		return err
+	}
+	turn.state = &turnStreamState{telemetry: managed.telemetry, scrubber: managed.scrubber}
 	defer func() {
-		turn.cancel()
+		turn.close()
 		managed.clearActiveTurn(turn)
 	}()
 	if err := managed.activateTurn(turn); err != nil {
 		return err
 	}
 
-	// Background stream reader routes hook decisions/acks and host tool responses
-	// concurrently while SendAndWait drives the turn.
+	// Background stream reader routes hook decisions/acks, host tool responses and
+	// flush requests concurrently while SendAndWait drives the turn.
 	go readTurnFrames(stream, turn)
 
 	waitCtx, cancelWait := ensureTurnDeadline(turn.ctx)
 	finalEv, sendErr := sdkSess.SendAndWait(waitCtx, sdk.MessageOptions{Prompt: startReq.GetPrompt()})
 	cancelWait()
 
+	var result *harnessv2.TurnResult
 	if sendErr != nil {
-		return turn.finishWithFrame(turnErrorFrame(startReq.GetTurnId(), turn.state.classifyTurnError(sendErr)))
+		result = turnErrorResult(startReq.GetTurnId(), turn.state.classifyTurnError(sendErr))
+	} else {
+		msgID, content := turn.state.finalMessage(finalEv)
+		result = turnSuccessResult(startReq.GetTurnId(), msgID, content)
 	}
-
-	msgID, content := turn.state.finalMessage(finalEv)
-	return turn.finishWithFrame(turnSuccessFrame(startReq.GetTurnId(), msgID, content))
+	turn.drainEvents(turn.ctx)
+	return forwarder.FinishTurn(result)
 }
 
-func readStartTurnRequest(stream harnessv1.AgentHarness_RunTurnServer) (*harnessv1.StartTurnRequest, error) {
-	firstFrame, err := stream.Recv()
-	if err != nil {
-		return nil, err
-	}
-	startReq := firstFrame.GetStartTurn()
-	if startReq == nil {
+func readStartTurnRequest(stream harnessv2.AgentHarness_RunTurnServer, forwarder *nibsdk.TurnForwarder) (*harnessv2.StartTurnRequest, error) {
+	for {
+		frame, err := stream.Recv()
+		if err != nil {
+			return nil, err
+		}
+		if startReq := frame.GetStartTurn(); startReq != nil {
+			return startReq, nil
+		}
+		if flushReq := frame.GetFlushRequest(); flushReq != nil {
+			if err := forwarder.HandleFlushRequest(stream.Context(), flushReq); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		return nil, errors.New("expected StartTurnRequest as first RunTurn frame")
 	}
-	return startReq, nil
 }
 
-func readTurnFrames(stream harnessv1.AgentHarness_RunTurnServer, turn *activeTurn) {
+func readTurnFrames(stream harnessv2.AgentHarness_RunTurnServer, turn *activeTurn) {
 	for {
 		frame, err := stream.Recv()
 		if err != nil {
 			turn.cancel()
 			return
 		}
-		switch p := frame.GetPayload().(type) {
-		case *harnessv1.HostTurnFrame_PreToolUseDecision:
-			if p.PreToolUseDecision != nil {
-				turn.deliverHook(p.PreToolUseDecision.GetHookCallId(), frame)
-			}
-		case *harnessv1.HostTurnFrame_PostToolUseAck:
-			if p.PostToolUseAck != nil {
-				turn.deliverHook(p.PostToolUseAck.GetHookCallId(), frame)
-			}
-		case *harnessv1.HostTurnFrame_InvokeHostToolResponse:
-			if p.InvokeHostToolResponse != nil {
-				turn.deliverTool(p.InvokeHostToolResponse)
-			}
+		if err := turn.forwarder.HandleHostFrame(turn.ctx, frame); err != nil && !errors.Is(err, nibsdk.ErrUnsupportedHostFrame) {
+			turn.cancel()
+			return
 		}
 	}
 }
 
-func turnErrorFrame(turnID string, detail *harnessv1.ErrorDetail) *harnessv1.PluginTurnFrame {
-	return &harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_TurnResult{
-			TurnResult: &harnessv1.TurnResult{
-				TurnId: sanitizeUTF8(turnID),
-				Error:  sanitizeErrorDetail(detail),
-			},
-		},
+func turnErrorFrame(turnID string, detail *harnessv2.ErrorDetail) *harnessv2.PluginTurnFrame {
+	return &harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_TurnResult{TurnResult: turnErrorResult(turnID, detail)},
 	}
 }
 
-func turnSuccessFrame(turnID, messageID, content string) *harnessv1.PluginTurnFrame {
-	return &harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_TurnResult{
-			TurnResult: &harnessv1.TurnResult{
-				TurnId:             sanitizeUTF8(turnID),
-				AssistantMessageId: sanitizeUTF8(messageID),
-				FinalContent:       sanitizeUTF8(content),
-			},
-		},
+func turnErrorResult(turnID string, detail *harnessv2.ErrorDetail) *harnessv2.TurnResult {
+	return &harnessv2.TurnResult{
+		TurnId: sanitizeUTF8(turnID),
+		Error:  sanitizeErrorDetail(detail),
+	}
+}
+
+func turnSuccessResult(turnID, messageID, content string) *harnessv2.TurnResult {
+	return &harnessv2.TurnResult{
+		TurnId:             sanitizeUTF8(turnID),
+		AssistantMessageId: sanitizeUTF8(messageID),
+		FinalContent:       sanitizeUTF8(content),
 	}
 }
 
 type turnStreamState struct {
 	mu               sync.Mutex
 	telemetry        *copilotTelemetry
+	scrubber         *secretScrubber
 	lastMessageID    string
 	lastContent      string
 	lastSessionError *sdk.SessionErrorData
@@ -1012,18 +697,9 @@ func (st *turnStreamState) observe(ev sdk.SessionEvent) {
 
 func (st *turnStreamState) forward(ev sdk.SessionEvent, turn *activeTurn) {
 	st.observe(ev)
-	for _, protoEv := range toProtoSessionEvents(ev, turn, st.telemetry) {
-		isCompaction := protoEv.GetKind() == harnessv1.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED
-		sent, sendErr := turn.sendEventFrame(&harnessv1.PluginTurnFrame{
-			Payload: &harnessv1.PluginTurnFrame_Event{Event: protoEv},
-		})
-		if !sent {
-			if isCompaction {
-				st.telemetry.markPendingCompaction()
-			}
-			continue
-		}
-		if sendErr != nil {
+	for _, protoEv := range toProtoSessionEvents(ev, turn, st.telemetry, st.scrubber) {
+		isCompaction := protoEv.GetKind() == harnessv2.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED
+		if pushErr := turn.emitEvent(protoEv); pushErr != nil {
 			if isCompaction {
 				st.telemetry.markPendingCompaction()
 			}
@@ -1033,7 +709,7 @@ func (st *turnStreamState) forward(ev sdk.SessionEvent, turn *activeTurn) {
 	}
 }
 
-func (st *turnStreamState) classifyTurnError(sendErr error) *harnessv1.ErrorDetail {
+func (st *turnStreamState) classifyTurnError(sendErr error) *harnessv2.ErrorDetail {
 	var modelErr *modelCallError
 	if errors.As(sendErr, &modelErr) {
 		return classifyError(sendErr)
@@ -1064,15 +740,15 @@ func (st *turnStreamState) finalMessage(finalEv *sdk.SessionEvent) (string, stri
 }
 
 // AbortTurn immediately aborts the active turn without acquiring RunTurn's turnMu.
-func (s *Server) AbortTurn(ctx context.Context, req *harnessv1.AbortTurnRequest) (*harnessv1.AbortTurnResponse, error) {
+func (s *Server) AbortTurn(ctx context.Context, req *harnessv2.AbortTurnRequest) (*harnessv2.AbortTurnResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	managed, ok := s.getSession(req.GetSessionId())
 	if !ok {
-		return &harnessv1.AbortTurnResponse{
-			Error: &harnessv1.ErrorDetail{
-				Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND,
+		return &harnessv2.AbortTurnResponse{
+			Error: &harnessv2.ErrorDetail{
+				Category:       harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND,
 				HttpStatusCode: 404,
 				Message:        fmt.Sprintf("session %q not found", req.GetSessionId()),
 			},
@@ -1082,7 +758,7 @@ func (s *Server) AbortTurn(ctx context.Context, req *harnessv1.AbortTurnRequest)
 	turn := managed.currentTurn()
 	if req.GetTurnId() != "" {
 		if turn == nil || turn.turnID != req.GetTurnId() {
-			return &harnessv1.AbortTurnResponse{}, nil
+			return &harnessv2.AbortTurnResponse{}, nil
 		}
 	}
 	if turn != nil {
@@ -1091,12 +767,12 @@ func (s *Server) AbortTurn(ctx context.Context, req *harnessv1.AbortTurnRequest)
 
 	sdkSess := managed.currentSDK()
 	if sdkSess == nil {
-		return &harnessv1.AbortTurnResponse{}, nil
+		return &harnessv2.AbortTurnResponse{}, nil
 	}
 	if err := sdkSess.Abort(ctx); err != nil {
-		return &harnessv1.AbortTurnResponse{Error: classifyError(err)}, nil
+		return &harnessv2.AbortTurnResponse{Error: classifyError(err)}, nil
 	}
-	return &harnessv1.AbortTurnResponse{}, nil
+	return &harnessv2.AbortTurnResponse{}, nil
 }
 
 // ResumeSession reconnects the stored session ID after retiring the current SDK handle. A
@@ -1104,15 +780,15 @@ func (s *Server) AbortTurn(ctx context.Context, req *harnessv1.AbortTurnRequest)
 // pipe behind) rebuilds the SDK client once and retries, so a poisoned handle never wedges the
 // session permanently. The session itself is never silently re-created here: a missing session
 // surfaces as ERROR_CATEGORY_SESSION_NOT_FOUND.
-func (s *Server) ResumeSession(ctx context.Context, req *harnessv1.ResumeSessionRequest) (*harnessv1.ResumeSessionResponse, error) {
+func (s *Server) ResumeSession(ctx context.Context, req *harnessv2.ResumeSessionRequest) (*harnessv2.ResumeSessionResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	managed, ok := s.getSession(req.GetSessionId())
 	if !ok {
-		return &harnessv1.ResumeSessionResponse{
-			Error: &harnessv1.ErrorDetail{
-				Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND,
+		return &harnessv2.ResumeSessionResponse{
+			Error: &harnessv2.ErrorDetail{
+				Category:       harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND,
 				HttpStatusCode: 404,
 				Message:        fmt.Sprintf("session %q not found", req.GetSessionId()),
 			},
@@ -1131,8 +807,8 @@ func (s *Server) ResumeSession(ctx context.Context, req *harnessv1.ResumeSession
 
 	client := managed.currentClient()
 	if client == nil {
-		return &harnessv1.ResumeSessionResponse{Error: &harnessv1.ErrorDetail{
-			Category: harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+		return &harnessv2.ResumeSessionResponse{Error: &harnessv2.ErrorDetail{
+			Category: harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL,
 			Message:  fmt.Sprintf("session %q has no sdk client", managed.id),
 		}}, nil
 	}
@@ -1140,10 +816,10 @@ func (s *Server) ResumeSession(ctx context.Context, req *harnessv1.ResumeSession
 	resumed, err := client.ResumeSession(ctx, managed.id, cloneResumeSessionConfig(managed.resumeCfg))
 	if err == nil {
 		managed.replaceSDK(resumed)
-		return &harnessv1.ResumeSessionResponse{}, nil
+		return &harnessv2.ResumeSessionResponse{}, nil
 	}
 	if !isResumeRebuildable(err) {
-		return &harnessv1.ResumeSessionResponse{Error: classifyError(err)}, nil
+		return &harnessv2.ResumeSessionResponse{Error: classifyError(err)}, nil
 	}
 
 	if stopErr := boundedSDKCall("stop", s.sdkStopTimeout(), client.Stop); stopErr != nil {
@@ -1151,20 +827,20 @@ func (s *Server) ResumeSession(ctx context.Context, req *harnessv1.ResumeSession
 	}
 	fresh, buildErr := s.clientFactory(managed.cliPath, slices.Clone(managed.childEnv))
 	if buildErr != nil {
-		return &harnessv1.ResumeSessionResponse{Error: classifyError(buildErr)}, nil
+		return &harnessv2.ResumeSessionResponse{Error: classifyError(buildErr)}, nil
 	}
 	if startErr := fresh.Start(ctx); startErr != nil {
 		_ = boundedSDKCall("stop", s.sdkStopTimeout(), fresh.Stop)
-		return &harnessv1.ResumeSessionResponse{Error: classifyError(startErr)}, nil
+		return &harnessv2.ResumeSessionResponse{Error: classifyError(startErr)}, nil
 	}
 	managed.replaceClient(fresh)
 
 	resumed, retryErr := fresh.ResumeSession(ctx, managed.id, cloneResumeSessionConfig(managed.resumeCfg))
 	if retryErr != nil {
-		return &harnessv1.ResumeSessionResponse{Error: classifyError(retryErr)}, nil
+		return &harnessv2.ResumeSessionResponse{Error: classifyError(retryErr)}, nil
 	}
 	managed.replaceSDK(resumed)
-	return &harnessv1.ResumeSessionResponse{}, nil
+	return &harnessv2.ResumeSessionResponse{}, nil
 }
 
 // isResumeRebuildable reports whether a failed ResumeSession warrants rebuilding the SDK client.
@@ -1176,12 +852,12 @@ func isResumeRebuildable(err error) bool {
 		return false
 	}
 	switch detail.Category {
-	case harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION,
-		harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION,
-		harnessv1.ErrorCategory_ERROR_CATEGORY_QUOTA,
-		harnessv1.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT,
-		harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY,
-		harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND:
+	case harnessv2.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION,
+		harnessv2.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION,
+		harnessv2.ErrorCategory_ERROR_CATEGORY_QUOTA,
+		harnessv2.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT,
+		harnessv2.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY,
+		harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND:
 		return false
 	default:
 		return true
@@ -1189,15 +865,15 @@ func isResumeRebuildable(err error) bool {
 }
 
 // ReadMCPResource reads a declared resource from an attached MCP server.
-func (s *Server) ReadMCPResource(ctx context.Context, req *harnessv1.ReadMCPResourceRequest) (*harnessv1.ReadMCPResourceResponse, error) {
+func (s *Server) ReadMCPResource(ctx context.Context, req *harnessv2.ReadMCPResourceRequest) (*harnessv2.ReadMCPResourceResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	managed, ok := s.getSession(req.GetSessionId())
 	if !ok {
-		return &harnessv1.ReadMCPResourceResponse{
-			Error: &harnessv1.ErrorDetail{
-				Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND,
+		return &harnessv2.ReadMCPResourceResponse{
+			Error: &harnessv2.ErrorDetail{
+				Category:       harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND,
 				HttpStatusCode: 404,
 				Message:        fmt.Sprintf("session %q not found", req.GetSessionId()),
 			},
@@ -1205,9 +881,9 @@ func (s *Server) ReadMCPResource(ctx context.Context, req *harnessv1.ReadMCPReso
 	}
 	sdkSess := managed.currentSDK()
 	if sdkSess == nil {
-		return &harnessv1.ReadMCPResourceResponse{
-			Error: &harnessv1.ErrorDetail{
-				Category: harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT,
+		return &harnessv2.ReadMCPResourceResponse{
+			Error: &harnessv2.ErrorDetail{
+				Category: harnessv2.ErrorCategory_ERROR_CATEGORY_TRANSIENT,
 				Message:  "session is unavailable",
 			},
 		}, nil
@@ -1215,22 +891,22 @@ func (s *Server) ReadMCPResource(ctx context.Context, req *harnessv1.ReadMCPReso
 
 	contents, err := sdkSess.ReadMCPResource(ctx, req.GetServerName(), req.GetUri())
 	if err != nil {
-		return &harnessv1.ReadMCPResourceResponse{Error: classifyError(err)}, nil
+		return &harnessv2.ReadMCPResourceResponse{Error: classifyError(err)}, nil
 	}
-	return &harnessv1.ReadMCPResourceResponse{Contents: sanitizeMCPResourceContents(contents)}, nil
+	return &harnessv2.ReadMCPResourceResponse{Contents: sanitizeMCPResourceContents(contents)}, nil
 }
 
 // CloseSession disconnects the Copilot SDK session and stops the underlying client process.
-func (s *Server) CloseSession(_ context.Context, req *harnessv1.CloseSessionRequest) (*harnessv1.CloseSessionResponse, error) {
+func (s *Server) CloseSession(_ context.Context, req *harnessv2.CloseSessionRequest) (*harnessv2.CloseSessionResponse, error) {
 	managed, ok := s.deleteSession(req.GetSessionId())
 	if !ok {
-		return &harnessv1.CloseSessionResponse{}, nil
+		return &harnessv2.CloseSessionResponse{}, nil
 	}
 
 	if err := cleanupManagedSession(managed, s.sdkStopTimeout()); err != nil {
-		return &harnessv1.CloseSessionResponse{Error: classifyError(err)}, nil
+		return &harnessv2.CloseSessionResponse{Error: classifyError(err)}, nil
 	}
-	return &harnessv1.CloseSessionResponse{}, nil
+	return &harnessv2.CloseSessionResponse{}, nil
 }
 
 func (s *Server) sdkStopTimeout() time.Duration {
@@ -1381,7 +1057,7 @@ func buildChildEnv(baseEnv []string, harnessEnv map[string]string) []string {
 		if !ok || k == "" {
 			continue
 		}
-		if k == harnessplugin.Handshake.MagicCookieKey || strings.HasPrefix(k, "PLUGIN_") {
+		if k == nibsdk.Handshake.MagicCookieKey || strings.HasPrefix(k, "PLUGIN_") {
 			continue
 		}
 		if _, exists := merged[k]; !exists {
@@ -1413,7 +1089,7 @@ func buildChildEnv(baseEnv []string, harnessEnv map[string]string) []string {
 	return out
 }
 
-func buildProviderConfig(p *harnessv1.ProviderConfig, profile, model string) (*sdk.ProviderConfig, *harnessv1.ErrorDetail) {
+func buildProviderConfig(p *harnessv2.ProviderConfig, profile, model string) (*sdk.ProviderConfig, *harnessv2.ErrorDetail) {
 	if p == nil {
 		return nil, nil
 	}
@@ -1421,8 +1097,8 @@ func buildProviderConfig(p *harnessv1.ProviderConfig, profile, model string) (*s
 	switch providerType {
 	case "openai", "azure", "anthropic":
 	default:
-		return nil, &harnessv1.ErrorDetail{
-			Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY,
+		return nil, &harnessv2.ErrorDetail{
+			Category:       harnessv2.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY,
 			HttpStatusCode: 400,
 			Message:        fmt.Sprintf("unsupported provider type %q", p.GetType()),
 		}
@@ -1604,7 +1280,7 @@ func parseSkillFrontmatterName(content, fallbackDirName string) string {
 	return fallbackDirName
 }
 
-func buildToolFilter(f *harnessv1.ToolFilter) []string {
+func buildToolFilter(f *harnessv2.ToolFilter) []string {
 	if f == nil || !f.GetConfigured() {
 		return nil
 	}
@@ -1614,7 +1290,7 @@ func buildToolFilter(f *harnessv1.ToolFilter) []string {
 	return slices.Clone(f.GetNames())
 }
 
-func buildMCPServers(servers []*harnessv1.MCPServerConfig) (map[string]sdk.MCPServerConfig, error) {
+func buildMCPServers(servers []*harnessv2.MCPServerConfig) (map[string]sdk.MCPServerConfig, error) {
 	if len(servers) == 0 {
 		return nil, nil
 	}
@@ -1633,7 +1309,7 @@ func buildMCPServers(servers []*harnessv1.MCPServerConfig) (map[string]sdk.MCPSe
 		timeout := int(srv.GetTimeoutMs())
 
 		switch t := srv.GetTransport().(type) {
-		case *harnessv1.MCPServerConfig_Http:
+		case *harnessv2.MCPServerConfig_Http:
 			if t.Http == nil {
 				return nil, fmt.Errorf("mcp server %q http transport is nil", srv.GetName())
 			}
@@ -1643,7 +1319,7 @@ func buildMCPServers(servers []*harnessv1.MCPServerConfig) (map[string]sdk.MCPSe
 				Tools:   tools,
 				Timeout: timeout,
 			}
-		case *harnessv1.MCPServerConfig_Stdio:
+		case *harnessv2.MCPServerConfig_Stdio:
 			if t.Stdio == nil {
 				return nil, fmt.Errorf("mcp server %q stdio transport is nil", srv.GetName())
 			}
@@ -1662,7 +1338,7 @@ func buildMCPServers(servers []*harnessv1.MCPServerConfig) (map[string]sdk.MCPSe
 	return result, nil
 }
 
-func buildHostSDKTools(specs []*harnessv1.HostToolSpec, managed *managedSession) ([]sdk.Tool, error) {
+func buildHostSDKTools(specs []*harnessv2.HostToolSpec, managed *managedSession) ([]sdk.Tool, error) {
 	if len(specs) == 0 {
 		return nil, nil
 	}
@@ -1696,10 +1372,6 @@ func (m *managedSession) makeHostToolHandler(toolName string) sdk.ToolHandler {
 		}
 
 		toolCallID := sanitizeUTF8(invocation.ToolCallID)
-		if toolCallID == "" {
-			toolCallID = "host-" + uuid.NewString()
-		}
-
 		var argsBytes []byte
 		if invocation.Arguments != nil {
 			encoded, err := json.Marshal(invocation.Arguments)
@@ -1709,48 +1381,33 @@ func (m *managedSession) makeHostToolHandler(toolName string) sdk.ToolHandler {
 			argsBytes = encoded
 		}
 
-		respCh := turn.registerTool(toolCallID)
-		defer turn.unregisterTool(toolCallID)
-
-		if err := turn.sendFrame(&harnessv1.PluginTurnFrame{
-			Payload: &harnessv1.PluginTurnFrame_InvokeHostTool{
-				InvokeHostTool: &harnessv1.InvokeHostToolRequest{
-					ToolCallId:    toolCallID,
-					ToolName:      sanitizeUTF8(toolName),
-					ArgumentsJson: argsBytes,
-				},
-			},
-		}); err != nil {
-			return sdk.ToolResult{}, err
-		}
-
 		ctx := invocation.TraceContext
 		if ctx == nil {
 			ctx = turn.ctx
 		}
-
-		select {
-		case resp := <-respCh:
-			if resp == nil {
-				return sdk.ToolResult{}, errors.New("received empty host tool response")
-			}
-			resultType := "success"
-			if resp.GetResultType() == harnessv1.HostToolResultType_HOST_TOOL_RESULT_TYPE_FAILURE {
-				resultType = "failure"
-			}
-			out := sdk.ToolResult{
-				TextResultForLLM: resp.GetTextResultForLlm(),
-				ResultType:       resultType,
-			}
-			if resp.GetHandlerError() != "" {
-				out.Error = resp.GetHandlerError()
-			}
-			return out, nil
-		case <-turn.ctx.Done():
-			return sdk.ToolResult{}, turn.ctx.Err()
-		case <-ctx.Done():
-			return sdk.ToolResult{}, ctx.Err()
+		resp, err := turn.forwarder.InvokeHostTool(ctx, &harnessv2.InvokeHostToolRequest{
+			ToolCallId:    toolCallID,
+			ToolName:      sanitizeUTF8(toolName),
+			ArgumentsJson: argsBytes,
+		})
+		if err != nil {
+			return sdk.ToolResult{}, err
 		}
+		if resp == nil {
+			return sdk.ToolResult{}, errors.New("received empty host tool response")
+		}
+		resultType := "success"
+		if resp.GetResultType() == harnessv2.HostToolResultType_HOST_TOOL_RESULT_TYPE_FAILURE {
+			resultType = "failure"
+		}
+		out := sdk.ToolResult{
+			TextResultForLLM: resp.GetTextResultForLlm(),
+			ResultType:       resultType,
+		}
+		if resp.GetHandlerError() != "" {
+			out.Error = resp.GetHandlerError()
+		}
+		return out, nil
 	}
 }
 
@@ -1768,128 +1425,82 @@ func (m *managedSession) buildSessionHooks() *sdk.SessionHooks {
 	}
 }
 
-func (m *managedSession) handlePreToolUse(input sdk.PreToolUseHookInput) (*sdk.PreToolUseHookOutput, error) {
-	if _, isHost := m.hostToolNames[input.ToolName]; isHost {
-		return &sdk.PreToolUseHookOutput{PermissionDecision: "allow"}, nil
+func (m *managedSession) isHostToolName(toolName string) bool {
+	trimmed := strings.TrimSpace(toolName)
+	if trimmed == "" || m == nil {
+		return false
 	}
-	turn := m.currentTurn()
-	if turn == nil {
-		return &sdk.PreToolUseHookOutput{PermissionDecision: "allow"}, nil
+	if _, ok := m.hostToolNames[trimmed]; ok {
+		return true
 	}
-
-	argsBytes, err := marshalHookArgs(input.ToolName, input.ToolArgs)
-	if err != nil {
-		return nil, err
+	stripped, ok := m.hostToolNamespace.StripHostTool(trimmed)
+	if !ok {
+		return false
 	}
-	category, _ := classifyCopilotTool(input.ToolName, argsBytes)
-	if m.isSubagentHook(input.SessionID) && category == harnessv1.ToolCategory_TOOL_CATEGORY_READ {
-		if !turn.hasPendingStartFor(input.ToolName, input.ToolArgs) {
-			turn.markSkippedSubagentRead(input.ToolName, input.ToolArgs)
-		}
-		return &sdk.PreToolUseHookOutput{PermissionDecision: "allow"}, nil
-	}
-
-	hookCallID := "pre-" + uuid.NewString()
-	toolCallID := turn.claimToolCallID(input.ToolName, input.ToolArgs)
-	if toolCallID == "" {
-		toolCallID = fallbackHookToolCallID()
-	}
-
-	respCh := turn.registerHook(hookCallID)
-	defer turn.unregisterHook(hookCallID)
-
-	if err := sendPreToolUseRequest(turn, hookCallID, toolCallID, input.ToolName, argsBytes); err != nil {
-		return nil, err
-	}
-	return awaitPreToolUseDecision(turn, respCh, input.ToolName, toolCallID, input.ToolArgs)
+	_, configured := m.hostToolNames[stripped]
+	return configured
 }
 
-func (m *managedSession) isSubagentHook(sessionID string) bool {
+func (m *managedSession) subagentIDFor(sessionID string) string {
 	trimmed := strings.TrimSpace(sessionID)
-	return trimmed != "" && trimmed != m.id
+	if trimmed == "" || trimmed == m.id {
+		return ""
+	}
+	return sanitizeUTF8(trimmed)
 }
 
-func (m *managedSession) shouldSkipSubagentReadHook(sessionID, toolName string, args any) bool {
-	if !m.isSubagentHook(sessionID) {
-		return false
-	}
-	if argsBytes, err := marshalHookArgs(toolName, args); err == nil {
-		category, _ := classifyCopilotTool(toolName, argsBytes)
-		if category == harnessv1.ToolCategory_TOOL_CATEGORY_READ {
-			return true
-		}
+func (m *managedSession) handlePreToolUse(input sdk.PreToolUseHookInput) (*sdk.PreToolUseHookOutput, error) {
+	if m.isHostToolName(input.ToolName) {
+		return &sdk.PreToolUseHookOutput{PermissionDecision: "allow"}, nil
 	}
 	turn := m.currentTurn()
 	if turn == nil {
-		return false
+		return &sdk.PreToolUseHookOutput{PermissionDecision: "allow"}, nil
 	}
-	if canonicalToolArgs(args) == "" {
-		return turn.hasSkippedSubagentReadForTool(toolName)
-	}
-	return turn.hasSkippedSubagentRead(toolName, args)
-}
 
-func marshalHookArgs(toolName string, args any) ([]byte, error) {
-	if args == nil {
-		return nil, nil
-	}
-	encoded, err := json.Marshal(args)
+	argsBytes, err := m.marshalToolArgs(input.ToolName, input.ToolArgs)
 	if err != nil {
-		return nil, fmt.Errorf("marshal preToolUse args for %q: %w", toolName, err)
+		return nil, err
 	}
-	return encoded, nil
-}
-
-func sendPreToolUseRequest(turn *activeTurn, hookCallID, toolCallID, toolName string, argsBytes []byte) error {
-	category, commandPreview := classifyCopilotTool(toolName, argsBytes)
-	return turn.sendFrame(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_PreToolUse{
-			PreToolUse: &harnessv1.PreToolUseRequest{
-				HookCallId:     sanitizeUTF8(hookCallID),
-				ToolCallId:     sanitizeUTF8(toolCallID),
-				ToolName:       sanitizeUTF8(toolName),
-				ArgumentsJson:  argsBytes,
-				ToolCategory:   category,
-				CommandPreview: sanitizeUTF8(commandPreview),
-			},
-		},
+	category, commandPreview := classifyCopilotTool(input.ToolName, argsBytes)
+	decision, err := turn.forwarder.ObservePreTool(turn.ctx, &harnessv2.PreToolUseRequest{
+		ToolCallId:     "",
+		ToolName:       sanitizeUTF8(input.ToolName),
+		ArgumentsJson:  argsBytes,
+		ToolCategory:   category,
+		CommandPreview: sanitizeUTF8(commandPreview),
+		Channel:        harnessv2.ObservationChannel_OBSERVATION_CHANNEL_HOOK,
+		SubagentId:     m.subagentIDFor(input.SessionID),
 	})
-}
-
-func awaitPreToolUseDecision(turn *activeTurn, respCh chan *harnessv1.HostTurnFrame, toolName, toolCallID string, args any) (*sdk.PreToolUseHookOutput, error) {
-	select {
-	case frame := <-respCh:
-		dec := frame.GetPreToolUseDecision()
-		if dec == nil {
-			return nil, errors.New("expected PreToolUseDecision frame")
-		}
-		if !dec.GetAllow() {
-			return &sdk.PreToolUseHookOutput{
-				PermissionDecision:       "deny",
-				PermissionDecisionReason: denyReasonWithContext(dec),
-			}, nil
-		}
-		var modifiedArgs any
-		if len(dec.GetModifiedArgumentsJson()) > 0 {
-			if err := json.Unmarshal(dec.GetModifiedArgumentsJson(), &modifiedArgs); err != nil {
-				return nil, fmt.Errorf("unmarshal modified_arguments_json: %w", err)
-			}
-		}
-		turn.enqueueHookToolCall(toolName, toolCallID, args, modifiedArgs)
-		out := &sdk.PreToolUseHookOutput{
-			PermissionDecision: "allow",
-			AdditionalContext:  dec.GetAdditionalContext(),
-		}
-		if modifiedArgs != nil {
-			out.ModifiedArgs = modifiedArgs
-		}
-		return out, nil
-	case <-turn.ctx.Done():
-		return nil, turn.ctx.Err()
+	if err != nil {
+		return nil, err
 	}
+	if decision == nil {
+		return nil, errors.New("expected PreToolUseDecision frame")
+	}
+	if !decision.GetAllow() {
+		return &sdk.PreToolUseHookOutput{
+			PermissionDecision:       "deny",
+			PermissionDecisionReason: denyReasonWithContext(decision),
+		}, nil
+	}
+	var modifiedArgs any
+	if len(decision.GetModifiedArgumentsJson()) > 0 {
+		if err := json.Unmarshal(decision.GetModifiedArgumentsJson(), &modifiedArgs); err != nil {
+			return nil, fmt.Errorf("unmarshal modified_arguments_json: %w", err)
+		}
+	}
+	out := &sdk.PreToolUseHookOutput{
+		PermissionDecision: "allow",
+		AdditionalContext:  decision.GetAdditionalContext(),
+	}
+	if modifiedArgs != nil {
+		out.ModifiedArgs = modifiedArgs
+	}
+	return out, nil
 }
 
-func denyReasonWithContext(dec *harnessv1.PreToolUseDecision) string {
+func denyReasonWithContext(dec *harnessv2.PreToolUseDecision) string {
 	reason := dec.GetDenyReason()
 	additional := dec.GetAdditionalContext()
 	if additional == "" || strings.Contains(reason, additional) {
@@ -1902,13 +1513,11 @@ func denyReasonWithContext(dec *harnessv1.PreToolUseDecision) string {
 }
 
 func (m *managedSession) handlePostToolUse(input sdk.PostToolUseHookInput) (*sdk.PostToolUseHookOutput, error) {
-	if _, isHost := m.hostToolNames[input.ToolName]; isHost {
-		return &sdk.PostToolUseHookOutput{}, nil
-	}
-	if m.shouldSkipSubagentReadHook(input.SessionID, input.ToolName, input.ToolArgs) {
+	if m.isHostToolName(input.ToolName) {
 		return &sdk.PostToolUseHookOutput{}, nil
 	}
 	hookInput := postToolUseHookInput{
+		sessionID: input.SessionID,
 		toolName:  input.ToolName,
 		toolArgs:  input.ToolArgs,
 		succeeded: true,
@@ -1926,13 +1535,11 @@ func (m *managedSession) handlePostToolUse(input sdk.PostToolUseHookInput) (*sdk
 }
 
 func (m *managedSession) handlePostToolUseFailure(input sdk.PostToolUseFailureHookInput) (*sdk.PostToolUseFailureHookOutput, error) {
-	if _, isHost := m.hostToolNames[input.ToolName]; isHost {
-		return &sdk.PostToolUseFailureHookOutput{}, nil
-	}
-	if m.shouldSkipSubagentReadHook(input.SessionID, input.ToolName, input.ToolArgs) {
+	if m.isHostToolName(input.ToolName) {
 		return &sdk.PostToolUseFailureHookOutput{}, nil
 	}
 	additionalContext, err := m.sendPostToolUse(postToolUseHookInput{
+		sessionID: input.SessionID,
 		toolName:  input.ToolName,
 		toolArgs:  input.ToolArgs,
 		succeeded: false,
@@ -1945,6 +1552,7 @@ func (m *managedSession) handlePostToolUseFailure(input sdk.PostToolUseFailureHo
 }
 
 type postToolUseHookInput struct {
+	sessionID   string
 	toolName    string
 	toolArgs    any
 	succeeded   bool
@@ -1958,43 +1566,30 @@ func (m *managedSession) sendPostToolUse(input postToolUseHookInput) (string, er
 	if turn == nil {
 		return "", nil
 	}
-	hookCallID := "post-" + uuid.NewString()
-	toolCallID := turn.dequeueHookToolCall(input.toolName, input.toolArgs)
-	argsBytes, err := marshalHookArgs(input.toolName, input.toolArgs)
+	argsBytes, err := m.marshalToolArgs(input.toolName, input.toolArgs)
 	if err != nil {
 		return "", err
 	}
 	_, commandPreview := classifyCopilotTool(input.toolName, argsBytes)
-	respCh := turn.registerHook(hookCallID)
-	defer turn.unregisterHook(hookCallID)
-
-	if err := turn.sendFrame(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_PostToolUse{
-			PostToolUse: &harnessv1.PostToolUseRequest{
-				HookCallId:     sanitizeUTF8(hookCallID),
-				ToolCallId:     sanitizeUTF8(toolCallID),
-				ToolName:       sanitizeUTF8(input.toolName),
-				Succeeded:      input.succeeded,
-				ErrorMessage:   sanitizeUTF8(input.errorMsg),
-				CommandPreview: sanitizeUTF8(commandPreview),
-				ExitCode:       input.exitCode,
-				HasExitCode:    input.hasExitCode,
-			},
-		},
-	}); err != nil {
+	ack, err := turn.forwarder.ObservePostTool(turn.ctx, &harnessv2.PostToolUseRequest{
+		ToolCallId:     "",
+		ToolName:       sanitizeUTF8(input.toolName),
+		Succeeded:      input.succeeded,
+		ErrorMessage:   sanitizeUTF8(input.errorMsg),
+		CommandPreview: sanitizeUTF8(commandPreview),
+		ExitCode:       input.exitCode,
+		HasExitCode:    input.hasExitCode,
+		Channel:        harnessv2.ObservationChannel_OBSERVATION_CHANNEL_HOOK,
+		SubagentId:     m.subagentIDFor(input.sessionID),
+		ArgumentsJson:  argsBytes,
+	})
+	if err != nil {
 		return "", err
 	}
-
-	select {
-	case frame := <-respCh:
-		ack := frame.GetPostToolUseAck()
-		if ack == nil {
-			return "", errors.New("expected PostToolUseAck frame")
-		}
-		return ack.GetAdditionalContext(), nil
-	case <-turn.ctx.Done():
-		return "", turn.ctx.Err()
+	if ack == nil {
+		return "", errors.New("expected PostToolUseAck frame")
 	}
+	return ack.GetAdditionalContext(), nil
 }
 
 func buildResumeSessionConfig(cfg *sdk.SessionConfig) *sdk.ResumeSessionConfig {
@@ -2072,19 +1667,19 @@ func cloneMCPServers(src map[string]sdk.MCPServerConfig) map[string]sdk.MCPServe
 	return out
 }
 
-func toProtoSessionEvents(ev sdk.SessionEvent, turn *activeTurn, tel *copilotTelemetry) []*harnessv1.SessionEvent {
+func toProtoSessionEvents(ev sdk.SessionEvent, turn *activeTurn, tel *copilotTelemetry, scrubber *secretScrubber) []*harnessv2.SessionEvent {
 	if ev.Data == nil {
 		return nil
 	}
 
-	out := &harnessv1.SessionEvent{
+	out := &harnessv2.SessionEvent{
 		EventId:           sanitizeUTF8(ev.ID),
 		TimestampUnixNano: sessionEventTimestamp(ev),
 	}
 	if raw, err := json.Marshal(ev); err == nil {
 		out.RawSdkEventJson = raw
 	}
-	return fillProtoSessionEvent(out, ev, turn, tel)
+	return fillProtoSessionEvent(out, ev, turn, tel, scrubber)
 }
 
 func sessionEventTimestamp(ev sdk.SessionEvent) int64 {
@@ -2095,80 +1690,95 @@ func sessionEventTimestamp(ev sdk.SessionEvent) int64 {
 	return ts
 }
 
-func fillProtoSessionEvent(out *harnessv1.SessionEvent, ev sdk.SessionEvent, turn *activeTurn, tel *copilotTelemetry) []*harnessv1.SessionEvent {
+func fillProtoSessionEvent(out *harnessv2.SessionEvent, ev sdk.SessionEvent, turn *activeTurn, tel *copilotTelemetry, scrubber *secretScrubber) []*harnessv2.SessionEvent {
 	isSubagent := tel.observeEvent(ev, out.GetRawSdkEventJson())
-	if fillCoreSessionEvent(out, ev, turn) {
+	if fillCoreSessionEvent(out, ev, turn, scrubber, isSubagent) {
 		if pressure := tel.assistantUsageContextPressure(ev, isSubagent); pressure != nil {
-			return []*harnessv1.SessionEvent{out, derivedContextPressureEvent(out, pressure)}
+			return []*harnessv2.SessionEvent{out, derivedContextPressureEvent(out, pressure)}
 		}
-		return []*harnessv1.SessionEvent{out}
+		return []*harnessv2.SessionEvent{out}
 	}
 	if pressure := tel.sessionUsageContextPressure(ev, isSubagent); pressure != nil {
-		out.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE
+		out.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE
 		out.ContextPressure = pressure
-		return []*harnessv1.SessionEvent{out}
+		return []*harnessv2.SessionEvent{out}
 	}
 	return nil
 }
 
-func fillCoreSessionEvent(out *harnessv1.SessionEvent, ev sdk.SessionEvent, turn *activeTurn) bool {
+// assistantTurnStartIsSubagent uses event-specific SDK attribution rather than
+// the active-subagent usage heuristic, so a main-session model step is never
+// dropped while a background child is running.
+func assistantTurnStartIsSubagent(ev sdk.SessionEvent, d *sdk.AssistantTurnStartData) bool {
+	if isExplicitSubagentEvent(ev) {
+		return true
+	}
+	return d != nil && d.ParentToolCallID != nil && strings.TrimSpace(*d.ParentToolCallID) != ""
+}
+
+func fillCoreSessionEvent(out *harnessv2.SessionEvent, ev sdk.SessionEvent, turn *activeTurn, scrubber *secretScrubber, isSubagent bool) bool {
 	switch d := ev.Data.(type) {
+	case *sdk.AssistantTurnStartData:
+		if assistantTurnStartIsSubagent(ev, d) {
+			return false
+		}
+		out.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_MODEL_STEP_STARTED
+		if turn != nil {
+			out.EventId = fmt.Sprintf("model-step-%d", turn.modelStepSeq.Add(1))
+		}
 	case *sdk.AssistantMessageDeltaData:
-		fillAssistantText(out, harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_MESSAGE_DELTA, d.MessageID, d.DeltaContent)
+		fillAssistantText(out, harnessv2.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_MESSAGE_DELTA, d.MessageID, d.DeltaContent)
 	case *sdk.AssistantMessageData:
-		fillAssistantText(out, harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_MESSAGE, d.MessageID, d.Content)
+		fillAssistantText(out, harnessv2.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_MESSAGE, d.MessageID, d.Content)
 	case *sdk.AssistantReasoningDeltaData:
-		fillAssistantText(out, harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_REASONING_DELTA, d.ReasoningID, d.DeltaContent)
+		fillAssistantText(out, harnessv2.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_REASONING_DELTA, d.ReasoningID, d.DeltaContent)
 	case *sdk.AssistantReasoningData:
-		fillAssistantText(out, harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_REASONING, d.ReasoningID, d.Content)
+		fillAssistantText(out, harnessv2.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_REASONING, d.ReasoningID, d.Content)
 	case *sdk.AssistantUsageData:
 		fillAssistantUsage(out, d)
 	case *sdk.AssistantToolCallDeltaData:
-		fillAssistantToolCallDelta(out, d, turn)
+		fillAssistantToolCallDelta(out, d)
 	case *sdk.ToolExecutionStartData:
-		fillToolExecutionStart(out, d, turn, isSubagentToolEvent(ev))
+		fillToolExecutionStart(out, d, scrubber)
 	case *sdk.ToolExecutionProgressData:
-		fillToolText(out, harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_PROGRESS, d.ToolCallID, d.ProgressMessage, turn)
+		fillToolText(out, harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_PROGRESS, d.ToolCallID, d.ProgressMessage)
 	case *sdk.ToolShellOutputData:
-		fillToolText(out, harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT, d.ToolCallID, d.Text, turn)
+		fillToolText(out, harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT, d.ToolCallID, d.Text)
 	case *sdk.ToolExecutionPartialResultData:
-		fillToolText(out, harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT, d.ToolCallID, d.PartialOutput, turn)
+		fillToolText(out, harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT, d.ToolCallID, d.PartialOutput)
 	case *sdk.ToolExecutionCompleteData:
-		if turn != nil && turn.consumeSkippedSubagentCall(d.ToolCallID, isSubagentToolEvent(ev), turn.lookupToolName(d.ToolCallID)) {
-			return false
-		}
-		fillToolExecutionComplete(out, d, turn)
+		fillToolExecutionComplete(out, d)
 	case *sdk.SubagentStartedData:
-		fillSubagent(out, harnessv1.SessionEventKind_SESSION_EVENT_KIND_SUBAGENT_STARTED, d.ToolCallID, firstNonEmpty(d.AgentName, d.AgentDisplayName), "")
+		fillSubagent(out, harnessv2.SessionEventKind_SESSION_EVENT_KIND_SUBAGENT_STARTED, d.ToolCallID, firstNonEmpty(d.AgentName, d.AgentDisplayName), "")
 	case *sdk.SubagentCompletedData:
-		fillSubagent(out, harnessv1.SessionEventKind_SESSION_EVENT_KIND_SUBAGENT_COMPLETED, d.ToolCallID, firstNonEmpty(d.AgentName, d.AgentDisplayName), "")
+		fillSubagent(out, harnessv2.SessionEventKind_SESSION_EVENT_KIND_SUBAGENT_COMPLETED, d.ToolCallID, firstNonEmpty(d.AgentName, d.AgentDisplayName), "")
 	case *sdk.SubagentFailedData:
-		fillSubagent(out, harnessv1.SessionEventKind_SESSION_EVENT_KIND_SUBAGENT_FAILED, d.ToolCallID, firstNonEmpty(d.AgentName, d.AgentDisplayName), d.Error)
+		fillSubagent(out, harnessv2.SessionEventKind_SESSION_EVENT_KIND_SUBAGENT_FAILED, d.ToolCallID, firstNonEmpty(d.AgentName, d.AgentDisplayName), d.Error)
 	case *sdk.SessionWarningData:
-		out.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING
+		out.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING
 		out.Text = sanitizeUTF8(d.Message)
 	case *sdk.SessionIdleData:
-		out.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_SESSION_IDLE
+		out.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_SESSION_IDLE
 	case *sdk.SessionCompactionCompleteData:
 		if isExplicitSubagentEvent(ev) {
 			return false
 		}
-		out.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED
+		out.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED
 	default:
 		return false
 	}
 	return true
 }
 
-func fillAssistantText(out *harnessv1.SessionEvent, kind harnessv1.SessionEventKind, messageID, text string) {
+func fillAssistantText(out *harnessv2.SessionEvent, kind harnessv2.SessionEventKind, messageID, text string) {
 	out.Kind = kind
 	out.MessageId = sanitizeUTF8(messageID)
 	out.Text = sanitizeUTF8(text)
 }
 
-func fillAssistantUsage(out *harnessv1.SessionEvent, d *sdk.AssistantUsageData) {
-	out.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_USAGE
-	out.Usage = &harnessv1.TokenUsage{
+func fillAssistantUsage(out *harnessv2.SessionEvent, d *sdk.AssistantUsageData) {
+	out.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_USAGE
+	out.Usage = &harnessv2.TokenUsage{
 		Model:            sanitizeUTF8(d.Model),
 		InputTokens:      int64Val(d.InputTokens),
 		OutputTokens:     int64Val(d.OutputTokens),
@@ -2181,64 +1791,44 @@ func fillAssistantUsage(out *harnessv1.SessionEvent, d *sdk.AssistantUsageData) 
 	}
 }
 
-func fillAssistantToolCallDelta(out *harnessv1.SessionEvent, d *sdk.AssistantToolCallDeltaData, turn *activeTurn) {
-	out.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_TOOL_CALL_DELTA
+func fillAssistantToolCallDelta(out *harnessv2.SessionEvent, d *sdk.AssistantToolCallDeltaData) {
+	out.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_TOOL_CALL_DELTA
 	out.ToolCallId = sanitizeUTF8(d.ToolCallID)
 	out.Text = sanitizeUTF8(d.InputDelta)
 	if d.ToolName != nil {
 		out.ToolName = sanitizeUTF8(*d.ToolName)
-		turn.recordToolName(d.ToolCallID, *d.ToolName)
 	}
 }
 
-func fillToolExecutionStart(out *harnessv1.SessionEvent, d *sdk.ToolExecutionStartData, turn *activeTurn, subagent bool) {
-	out.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
+func fillToolExecutionStart(out *harnessv2.SessionEvent, d *sdk.ToolExecutionStartData, scrubber *secretScrubber) {
+	out.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
 	out.ToolCallId = sanitizeUTF8(d.ToolCallID)
 	out.ToolName = sanitizeUTF8(d.ToolName)
 	if d.Arguments != nil {
 		if argsJSON, err := json.Marshal(d.Arguments); err == nil {
+			argsJSON = scrubber.scrubBytes(argsJSON)
 			out.ArgumentsJson = argsJSON
 			out.Text = sanitizeUTF8(summarizeToolArguments(d.ToolName, argsJSON))
 		}
 	}
-	if turn == nil {
-		return
-	}
-	turn.recordToolName(d.ToolCallID, d.ToolName)
-	category, _ := classifyCopilotTool(d.ToolName, out.ArgumentsJson)
-	if shouldSkipSubagentReadStart(category, subagent, turn, d) {
-		turn.markSkippedSubagentStart(d.ToolCallID)
-		return
-	}
-	turn.registerToolStart(d.ToolCallID, d.ToolName, d.Arguments)
 }
 
-func shouldSkipSubagentReadStart(category harnessv1.ToolCategory, subagent bool, turn *activeTurn, d *sdk.ToolExecutionStartData) bool {
-	if category != harnessv1.ToolCategory_TOOL_CATEGORY_READ {
-		return false
-	}
-	matchedHook := turn.consumeSkippedSubagentRead(d.ToolName, d.Arguments)
-	return subagent || matchedHook
-}
-
-func fillToolText(out *harnessv1.SessionEvent, kind harnessv1.SessionEventKind, toolCallID, text string, turn *activeTurn) {
+func fillToolText(out *harnessv2.SessionEvent, kind harnessv2.SessionEventKind, toolCallID, text string) {
 	out.Kind = kind
 	out.ToolCallId = sanitizeUTF8(toolCallID)
-	out.ToolName = sanitizeUTF8(turn.lookupToolName(toolCallID))
 	out.Text = sanitizeUTF8(text)
 }
 
-func fillToolExecutionComplete(out *harnessv1.SessionEvent, d *sdk.ToolExecutionCompleteData, turn *activeTurn) {
-	out.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE
+func fillToolExecutionComplete(out *harnessv2.SessionEvent, d *sdk.ToolExecutionCompleteData) {
+	out.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE
 	out.ToolCallId = sanitizeUTF8(d.ToolCallID)
-	out.ToolName = sanitizeUTF8(turn.lookupToolName(d.ToolCallID))
 	out.ResultJson, _ = json.Marshal(d)
 	if d.Error != nil {
 		out.ErrorMessage = sanitizeUTF8(d.Error.Message)
 	}
 }
 
-func fillSubagent(out *harnessv1.SessionEvent, kind harnessv1.SessionEventKind, toolCallID, name, errorMessage string) {
+func fillSubagent(out *harnessv2.SessionEvent, kind harnessv2.SessionEventKind, toolCallID, name, errorMessage string) {
 	out.Kind = kind
 	out.ToolCallId = sanitizeUTF8(toolCallID)
 	out.SubagentName = sanitizeUTF8(name)

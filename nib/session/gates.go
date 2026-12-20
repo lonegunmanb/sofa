@@ -1372,6 +1372,19 @@ func (g *GateController) PreToolUse(
 	return runtime.PreToolUseOutput{Allow: true, AdditionalContext: additionalCtx}, nil
 }
 
+// BindModifiedPreToolArguments records a host pre-tool rewrite against the
+// admitted TurnGate slot before the decision carrying A' is sent to the plugin.
+func (g *GateController) BindModifiedPreToolArguments(
+	_ context.Context,
+	input runtime.PreToolUseInput,
+	modifiedArgumentsJSON []byte,
+) {
+	if g == nil || g.turnGate == nil || len(modifiedArgumentsJSON) == 0 {
+		return
+	}
+	g.turnGate.BindModifiedPreToolArguments(input, modifiedArgumentsJSON)
+}
+
 func foldDenyAdditionalContext(reason, additionalCtx string) string {
 	additionalCtx = strings.TrimSpace(additionalCtx)
 	if additionalCtx == "" || strings.Contains(reason, additionalCtx) {

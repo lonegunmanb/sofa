@@ -22,6 +22,7 @@ type GRPCSession struct {
 	client                 harnessv1.AgentHarnessClient
 	generation             uint64
 	preToolUseHook         PreToolUseHook
+	preToolUseRewriteHook  PreToolUseRewriteHook
 	postToolUseHook        PostToolUseHook
 	postToolUseContextHook PostToolUseContextHook
 	toolHandlers           map[string]ToolHandler
@@ -251,16 +252,20 @@ func (s *GRPCSession) decidePreToolUse(ctx context.Context, req *harnessv1.PreTo
 	if s.preToolUseHook == nil {
 		return PreToolUseOutput{Allow: true}
 	}
-	out, err := s.preToolUseHook(ctx, PreToolUseInput{
+	input := PreToolUseInput{
 		HookCallID:     req.GetHookCallId(),
 		ToolCallID:     req.GetToolCallId(),
 		ToolName:       req.GetToolName(),
 		ArgumentsJSON:  append([]byte(nil), req.GetArgumentsJson()...),
 		Category:       fromProtoToolCategory(req.GetToolCategory()),
 		CommandPreview: req.GetCommandPreview(),
-	})
+	}
+	out, err := s.preToolUseHook(ctx, input)
 	if err != nil {
 		return PreToolUseOutput{Allow: false, DenyReason: err.Error()}
+	}
+	if out.Allow && len(out.ModifiedArgumentsJSON) > 0 && s.preToolUseRewriteHook != nil {
+		s.preToolUseRewriteHook(ctx, input, append([]byte(nil), out.ModifiedArgumentsJSON...))
 	}
 	return out
 }

@@ -1655,6 +1655,7 @@ func assembleNegotiationSessionConfig(
 		cfg.ToolHandlers[name] = handler
 	}
 	cfg.PreToolUseHook = gates.PreToolUse
+	cfg.PreToolUseRewriteHook = gates.BindModifiedPreToolArguments
 	cfg.PostToolUseHook = gates.PostToolUse
 	cfg.PostToolUseContextHook = gates.PostToolUseContext
 	return cfg
@@ -2004,6 +2005,7 @@ func assembleSessionConfig(
 	}
 
 	cfg.PreToolUseHook = gates.PreToolUse
+	cfg.PreToolUseRewriteHook = gates.BindModifiedPreToolArguments
 	cfg.PostToolUseHook = gates.PostToolUse
 	cfg.PostToolUseContextHook = gates.PostToolUseContext
 	return cfg

@@ -34,6 +34,10 @@ const (
 // PreToolUseHook gates and optionally rewrites or augments non-host tool calls before execution.
 type PreToolUseHook func(ctx context.Context, input PreToolUseInput) (PreToolUseOutput, error)
 
+// PreToolUseRewriteHook is invoked synchronously after PreToolUseHook admits a
+// call with ModifiedArgumentsJSON and before the decision is sent to the plugin.
+type PreToolUseRewriteHook func(ctx context.Context, input PreToolUseInput, modifiedArgumentsJSON []byte)
+
 // PostToolUseHook observes non-host tool completion or failure for quota rollback and progress tracking.
 type PostToolUseHook func(ctx context.Context, input PostToolUseInput) error
 
@@ -153,6 +157,7 @@ type SessionConfig struct {
 	DisabledSkills         []string
 	MCPServers             []MCPServerConfig
 	PreToolUseHook         PreToolUseHook
+	PreToolUseRewriteHook  PreToolUseRewriteHook
 	PostToolUseHook        PostToolUseHook
 	PostToolUseContextHook PostToolUseContextHook
 	ToolHandlers           map[string]ToolHandler

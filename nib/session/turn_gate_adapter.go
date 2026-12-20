@@ -950,6 +950,37 @@ func (a *turnGateAdapter) matchSubjectSlotLocked(
 	return best
 }
 
+// BindModifiedPreToolArguments dual-binds the original and rewritten argument
+// subjects onto an already-admitted slot so later stream starts and anonymous
+// completions carrying A' settle the same slot as the original admission A.
+func (a *turnGateAdapter) BindModifiedPreToolArguments(
+	input runtime.PreToolUseInput,
+	modifiedArgumentsJSON []byte,
+) {
+	if a == nil || len(modifiedArgumentsJSON) == 0 {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	obs := a.preToolObservationLocked(input, false)
+	slot := a.matchSubjectSlotLocked(obs, nil)
+	if slot == nil {
+		slot = a.escalationExistingSlotLocked(obs)
+	}
+	if slot == nil {
+		return
+	}
+	updated := domain.BindModifiedArguments(
+		a.domainConfigLocked().Manifest,
+		slot.domainSlot(a.modelStepSeq),
+		obs.ArgumentsJSON,
+		modifiedArgumentsJSON,
+		a.workDir,
+	)
+	applyDomainSlot(slot, updated)
+	slot.markChannel(obs.Channel)
+}
+
 func (a *turnGateAdapter) toolPathArgKeysLocked(toolName string) []string {
 	spec := domain.LookupTool(a.manifest, toolName)
 	return append([]string(nil), spec.PathArgKeys...)

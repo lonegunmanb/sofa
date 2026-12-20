@@ -1347,6 +1347,7 @@ func (o *GRPCClientOpener) Open(ctx context.Context, cfg SessionConfig) (Session
 		client:                 rpcClient,
 		generation:             gen,
 		preToolUseHook:         cfg.PreToolUseHook,
+		preToolUseRewriteHook:  cfg.PreToolUseRewriteHook,
 		postToolUseHook:        cfg.PostToolUseHook,
 		postToolUseContextHook: cfg.PostToolUseContextHook,
 		toolHandlers:           handlers,

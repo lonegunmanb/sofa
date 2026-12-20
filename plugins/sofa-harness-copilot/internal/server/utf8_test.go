@@ -8,7 +8,7 @@ import (
 
 	sdk "github.com/github/copilot-sdk/go"
 	"github.com/github/copilot-sdk/go/rpc"
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -18,7 +18,7 @@ func TestClassifyErrorSanitizesInvalidUTF8(t *testing.T) {
 
 	got := classifyError(errors.New("rate limit exceeded: \xff\xfe"))
 	require.NotNil(t, got)
-	assert.Equal(t, harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT, got.GetCategory())
+	assert.Equal(t, harnessv2.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT, got.GetCategory())
 	assert.Equal(t, int32(429), got.GetHttpStatusCode())
 	assert.True(t, utf8.ValidString(got.GetMessage()))
 	assert.Contains(t, got.GetMessage(), "rate limit exceeded:")
@@ -35,14 +35,14 @@ func TestClassifyErrorSanitizesInvalidUTF8(t *testing.T) {
 	}
 	got = classifyError(modelErr)
 	require.NotNil(t, got)
-	assert.Equal(t, harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT, got.GetCategory())
+	assert.Equal(t, harnessv2.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT, got.GetCategory())
 	assert.Equal(t, int32(429), got.GetHttpStatusCode())
 	assert.True(t, utf8.ValidString(got.GetMessage()))
 	assert.Contains(t, got.GetMessage(), "\uFFFD")
 
 	got = classifyError(errors.New("session not found \xff\xfe"))
 	require.NotNil(t, got)
-	assert.Equal(t, harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, got.GetCategory())
+	assert.Equal(t, harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, got.GetCategory())
 	assert.True(t, utf8.ValidString(got.GetMessage()))
 }
 
@@ -54,7 +54,7 @@ func TestClassifySessionErrorDataSanitizesInvalidUTF8(t *testing.T) {
 		Message:   "invalid api key \xff\xfe",
 	})
 	require.NotNil(t, got)
-	assert.Equal(t, harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION, got.GetCategory())
+	assert.Equal(t, harnessv2.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION, got.GetCategory())
 	assert.Equal(t, int32(401), got.GetHttpStatusCode())
 	assert.True(t, utf8.ValidString(got.GetMessage()))
 	assert.Contains(t, got.GetMessage(), "\uFFFD")
@@ -80,14 +80,14 @@ func TestReadMCPResourceSanitizesInvalidUTF8(t *testing.T) {
 	)
 	client := startTestGRPCServer(t, srv)
 
-	openResp, err := client.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{
+	openResp, err := client.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{
 		SessionId: "sess-mcp-utf8",
 		Model:     "gpt-5",
 	})
 	require.NoError(t, err)
 	require.Nil(t, openResp.GetError())
 
-	resp, err := client.ReadMCPResource(t.Context(), &harnessv1.ReadMCPResourceRequest{
+	resp, err := client.ReadMCPResource(t.Context(), &harnessv2.ReadMCPResourceRequest{
 		SessionId:  "sess-mcp-utf8",
 		ServerName: "docs",
 		Uri:        "doc://readme",
@@ -141,7 +141,7 @@ func TestSessionEventsSanitizeInvalidUTF8(t *testing.T) {
 	warning := toProtoSessionEvents(sdk.SessionEvent{
 		ID:   "ev-\xff",
 		Data: &sdk.SessionWarningData{WarningType: "policy", Message: "warn \xff\xfe"},
-	}, nil, tel)
+	}, nil, tel, nil)
 	require.Len(t, warning, 1)
 	assert.True(t, utf8.ValidString(warning[0].GetEventId()))
 	assert.True(t, utf8.ValidString(warning[0].GetText()))
@@ -154,7 +154,7 @@ func TestSessionEventsSanitizeInvalidUTF8(t *testing.T) {
 			AgentName:  "agent-\xfe",
 			Error:      "failed \xff\xfe",
 		},
-	}, nil, tel)
+	}, nil, tel, nil)
 	require.Len(t, subagent, 1)
 	assert.True(t, utf8.ValidString(subagent[0].GetToolCallId()))
 	assert.True(t, utf8.ValidString(subagent[0].GetSubagentName()))
