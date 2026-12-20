@@ -168,9 +168,10 @@ func (s *sofaExecArtifactStore) readBlob(t *testing.T, key string) []byte {
 }
 
 type sofaExecCheckpointStore struct {
-	mu      sync.Mutex
-	saved   []nibworker.Checkpoint
-	nextSeq uint64
+	mu         sync.Mutex
+	saved      []nibworker.Checkpoint
+	nextSeq    uint64
+	failOnSave int
 }
 
 func (s *sofaExecCheckpointStore) Save(ctx context.Context, item nibworker.Checkpoint) (uint64, error) {
@@ -179,6 +180,9 @@ func (s *sofaExecCheckpointStore) Save(ctx context.Context, item nibworker.Check
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.failOnSave > 0 && len(s.saved)+1 == s.failOnSave {
+		return 0, fmt.Errorf("simulated checkpoint publication failure on save %d", s.failOnSave)
+	}
 	s.nextSeq++
 	stored := item
 	stored.Seq = s.nextSeq

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/lonegunmanb/sofa/internal/session"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 )
@@ -28,6 +30,10 @@ type QCRoundVerdictIssueSummary struct {
 
 // QCRoundVerdictSummary is the compact per-round QC verdict summary emitted to the node log.
 type QCRoundVerdictSummary struct {
+	// VerdictID is a stable producer-assigned identity for this emitted verdict. It survives
+	// redelivery through task-event logs and lets consumers distinguish independent verdicts
+	// that happen to share run, node, epoch, round, content, or timestamps.
+	VerdictID    string                       `json:"verdict_id,omitempty"`
 	Round        int                          `json:"round"`
 	Decision     string                       `json:"decision"`
 	Summary      string                       `json:"summary"`
@@ -41,6 +47,10 @@ type QCRoundVerdictSummary struct {
 	TriagedDowngrades int `json:"triaged_downgrades,omitempty"`
 	// TriageDowngradedIDs lists the issue IDs downgraded to nit by revise-triage.
 	TriageDowngradedIDs []string `json:"triage_downgraded_ids,omitempty"`
+	// QCCircuitBroken surfaces that consecutive all-pedantic triage tripped the QC circuit breaker.
+	QCCircuitBroken bool `json:"qc_circuit_broken,omitempty"`
+	// ConsecutivePedanticRounds counts consecutive all-pedantic triage rounds.
+	ConsecutivePedanticRounds int `json:"consecutive_pedantic_rounds,omitempty"`
 }
 
 // BuildQCRoundVerdictSummary projects a QC verdict and its open issues into the compact summary.
@@ -120,16 +130,21 @@ func (s *runState) emitQCVerdictSummary(verdict session.QCVerdict, openIssues []
 		return
 	}
 	now := time.Now().UTC()
+	verdictID := uuid.NewString()
 	summary := BuildQCRoundVerdictSummary(s.qcRound, verdict, openIssues)
+	summary.VerdictID = verdictID
 	summary.Timestamp = now
 	summary.OriginalDecision = s.qcVerdictOriginalDecision
 	summary.TriagedDowngrades = s.qcVerdictTriagedDowngrades
 	summary.TriageDowngradedIDs = slices.Clone(s.qcVerdictTriageDowngradedIDs)
+	summary.QCCircuitBroken = s.qcCircuitBroken
+	summary.ConsecutivePedanticRounds = s.consecutivePedanticQCRounds
 	encoded, err := json.Marshal(summary)
 	if err != nil {
 		return
 	}
 	s.req.OnEvent(harnessruntime.Event{
+		EventID:           verdictID,
 		TimestampUnixNano: now.UnixNano(),
 		Kind:              EventKindQCVerdictSummary,
 		SessionRole:       "qc",

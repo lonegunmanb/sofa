@@ -235,4 +235,80 @@ describe('NodeInspectorDrawer QC verdicts bar', () => {
 
     expect(wrapper.find('[data-testid="qc-verdict-triage"]').exists()).toBe(false)
   })
+
+  it('explains a circuit-breaker trip and streak count on the threshold-reaching verdict', async () => {
+    apiMocks.getNode.mockResolvedValue(
+      baseDetail({
+        qc_verdicts: [
+          verdict({
+            round: 2,
+            decision: 'pass',
+            original_decision: 'revise',
+            triaged_downgrades: 2,
+            qc_circuit_broken: true,
+            consecutive_pedantic_rounds: 2,
+            summary: 'QC circuit breaker tripped after 2 consecutive all-pedantic rounds; skipping further QC rounds',
+            blocker_count: 2,
+            nit_count: 0
+          })
+        ]
+      })
+    )
+
+    const wrapper = mountDrawer()
+    await flushPromises()
+
+    const badge = wrapper.find('[data-testid="qc-verdict-breaker"]')
+    expect(badge.exists()).toBe(true)
+    expect(badge.text()).toContain('breaker tripped')
+    expect(badge.text()).toContain('2 round')
+    expect(wrapper.find('[data-testid="qc-verdicts"]').text()).toContain('QC circuit breaker tripped after 2 consecutive all-pedantic rounds')
+  })
+
+  it('shows an active pedantic streak before the breaker trips', async () => {
+    apiMocks.getNode.mockResolvedValue(
+      baseDetail({
+        qc_verdicts: [
+          verdict({
+            round: 1,
+            decision: 'pass',
+            original_decision: 'revise',
+            triaged_downgrades: 2,
+            qc_circuit_broken: false,
+            consecutive_pedantic_rounds: 1,
+            blocker_count: 2,
+            nit_count: 0
+          })
+        ]
+      })
+    )
+
+    const wrapper = mountDrawer()
+    await flushPromises()
+
+    const badge = wrapper.find('[data-testid="qc-verdict-breaker"]')
+    expect(badge.exists()).toBe(true)
+    expect(badge.text()).toContain('pedantic streak')
+    expect(badge.text()).toContain('1 round')
+  })
+
+  it('omits the breaker badge when no pedantic streak is recorded', async () => {
+    apiMocks.getNode.mockResolvedValue(
+      baseDetail({
+        qc_verdicts: [
+          verdict({
+            round: 1,
+            decision: 'pass',
+            qc_circuit_broken: false,
+            consecutive_pedantic_rounds: 0
+          })
+        ]
+      })
+    )
+
+    const wrapper = mountDrawer()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="qc-verdict-breaker"]').exists()).toBe(false)
+  })
 })

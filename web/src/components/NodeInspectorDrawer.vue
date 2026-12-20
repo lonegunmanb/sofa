@@ -738,6 +738,13 @@ async function handleSendBoardMessage() {
           >
             triaged -{{ latestQCVerdict.triaged_downgrades }}<template v-if="latestQCVerdict.original_decision && latestQCVerdict.original_decision !== latestQCVerdict.decision"> · {{ latestQCVerdict.original_decision }}→{{ latestQCVerdict.decision }}</template>
           </span>
+          <span
+            v-if="latestQCVerdict.qc_circuit_broken || (latestQCVerdict.consecutive_pedantic_rounds ?? 0) > 0"
+            class="badge mono"
+            data-testid="qc-verdict-breaker"
+          >
+            {{ latestQCVerdict.qc_circuit_broken ? 'breaker tripped' : 'pedantic streak' }} · {{ latestQCVerdict.consecutive_pedantic_rounds ?? 0 }} round
+          </span>
           <button
             type="button"
             data-testid="qc-verdict-toggle"

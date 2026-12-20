@@ -124,6 +124,8 @@ func TestRecordQCVerdictProjectsTriageFields(t *testing.T) {
 	input.OriginalDecision = " REVISE "
 	input.TriagedDowngrades = 2
 	input.TriageDowngradedIDs = []string{"qc-1", "qc-2"}
+	input.QCCircuitBroken = true
+	input.ConsecutivePedanticRounds = 2
 	input.BlockerCount = 0
 	input.NitCount = 2
 	require.NoError(t, ing.RecordQCVerdict(ctx, input))
@@ -139,6 +141,8 @@ func TestRecordQCVerdictProjectsTriageFields(t *testing.T) {
 	ids, ok := data["triage_downgraded_ids"].([]any)
 	require.True(t, ok)
 	assert.Equal(t, []any{"qc-1", "qc-2"}, ids)
+	assert.Equal(t, true, data["qc_circuit_broken"])
+	assert.Equal(t, float64(2), data["consecutive_pedantic_rounds"])
 	assert.Empty(t, pollQCVerdicts(t, ing, map[string]any{"decision": "revise"}))
 	assert.Len(t, pollQCVerdicts(t, ing, map[string]any{"run_id": "run-qc", "node_addr": "worker.verify"}), 1)
 
@@ -156,6 +160,8 @@ func TestRecordQCVerdictProjectsTriageFields(t *testing.T) {
 	assert.Contains(t, aggregatePayload, `"original_decision":"revise"`)
 	assert.Contains(t, aggregatePayload, `"triaged_downgrades":2`)
 	assert.Contains(t, aggregatePayload, `"triage_downgraded_ids":["qc-1","qc-2"]`)
+	assert.Contains(t, aggregatePayload, `"qc_circuit_broken":true`)
+	assert.Contains(t, aggregatePayload, `"consecutive_pedantic_rounds":2`)
 }
 
 func TestRecordQCVerdictOmitsTriageFieldsWhenAbsentOrZero(t *testing.T) {
@@ -173,6 +179,8 @@ func TestRecordQCVerdictOmitsTriageFieldsWhenAbsentOrZero(t *testing.T) {
 	assert.NotContains(t, data, "original_decision")
 	assert.NotContains(t, data, "triaged_downgrades")
 	assert.NotContains(t, data, "triage_downgraded_ids")
+	assert.NotContains(t, data, "qc_circuit_broken")
+	assert.NotContains(t, data, "consecutive_pedantic_rounds")
 
 	zeroSummary := qcVerdictInput()
 	zeroSummary.Decision = "pass"
@@ -186,4 +194,57 @@ func TestRecordQCVerdictOmitsTriageFieldsWhenAbsentOrZero(t *testing.T) {
 	assert.NotContains(t, data, "original_decision")
 	assert.NotContains(t, data, "triaged_downgrades")
 	assert.NotContains(t, data, "triage_downgraded_ids")
+	assert.NotContains(t, data, "qc_circuit_broken")
+	assert.NotContains(t, data, "consecutive_pedantic_rounds")
+}
+
+func TestIssue136_QCVerdictSameEpochRoundDistinctAttemptsBothJournaled(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	ing := newIngestorOver(newSwitchableJournal(func() time.Time { return ingestorClock }))
+
+	clean := qcVerdictInput()
+	clean.Decision = "pass"
+	clean.Summary = "clean round-1 pass"
+	clean.BlockerCount = 0
+	clean.NitCount = 1
+	clean.Issues = []QCVerdictIssueInput{
+		{ID: "qc-1", Criterion: "style", Code: "NIT", Severity: "suggestion", Message: "cosmetic"},
+	}
+	require.NoError(t, ing.RecordQCVerdict(ctx, clean))
+	require.NoError(t, ing.RecordQCVerdict(ctx, clean), "identical redelivery must still dedup")
+
+	tripped := qcVerdictInput()
+	tripped.Decision = "pass"
+	tripped.Summary = "circuit breaker tripped on replacement attempt"
+	tripped.OriginalDecision = "revise"
+	tripped.TriagedDowngrades = 2
+	tripped.TriageDowngradedIDs = []string{"qc-1", "qc-2"}
+	tripped.BlockerCount = 0
+	tripped.NitCount = 2
+	tripped.QCCircuitBroken = true
+	tripped.ConsecutivePedanticRounds = 1
+	require.NoError(t, ing.RecordQCVerdict(ctx, tripped), "distinct same-epoch round verdict must not collapse onto the clean pass")
+	require.NoError(t, ing.RecordQCVerdict(ctx, tripped), "identical breaker redelivery must still dedup")
+
+	events := pollQCVerdicts(t, ing, nil)
+	require.Len(t, events, 2)
+	const baseID = "evt_qcverdict_run-qc_worker.verify_e2_r1"
+	assert.Equal(t, baseID, events[0].EventID)
+	assert.NotEqual(t, baseID, events[1].EventID)
+	assert.Equal(t, baseID+"_", events[1].EventID[:len(baseID)+1])
+
+	cleanData := decodeData(events[0].Data)
+	assert.Equal(t, "clean round-1 pass", asString(cleanData["summary"]))
+	assert.NotContains(t, cleanData, "qc_circuit_broken")
+
+	breakerData := decodeData(events[1].Data)
+	assert.Equal(t, "circuit breaker tripped on replacement attempt", asString(breakerData["summary"]))
+	assert.Equal(t, true, breakerData["qc_circuit_broken"])
+	assert.Equal(t, float64(1), breakerData["consecutive_pedantic_rounds"])
+	assert.Equal(t, "revise", asString(breakerData["original_decision"]))
+	assert.Equal(t, float64(2), breakerData["triaged_downgrades"])
+
+	passes := pollQCVerdicts(t, ing, map[string]any{"decision": "pass"})
+	require.Len(t, passes, 2)
 }

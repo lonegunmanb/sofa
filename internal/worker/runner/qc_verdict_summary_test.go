@@ -73,4 +73,28 @@ func TestEmitQCVerdictSummaryUsesSentinelKindAndJSONText(t *testing.T) {
 	assert.Equal(t, 0, parsed.BlockerCount)
 	assert.Equal(t, 1, parsed.NitCount)
 	assert.Equal(t, time.UTC, parsed.Timestamp.Location())
+	assert.NotEmpty(t, parsed.VerdictID)
+	assert.Equal(t, parsed.VerdictID, emitted[0].EventID)
+}
+
+func TestEmitQCVerdictSummaryAssignsDistinctProducerVerdictIDs(t *testing.T) {
+	t.Parallel()
+	var emitted []harnessruntime.Event
+	st := &runState{
+		req:     NodeExecutionRequest{OnEvent: func(ev harnessruntime.Event) { emitted = append(emitted, ev) }},
+		qcRound: 1,
+	}
+	verdict := session.QCVerdict{Decision: "pass", Summary: "identical skip summary"}
+	st.emitQCVerdictSummary(verdict, nil)
+	st.emitQCVerdictSummary(verdict, nil)
+	require.Len(t, emitted, 2)
+	first, ok := ParseQCRoundVerdictSummary(emitted[0].Text)
+	require.True(t, ok)
+	second, ok := ParseQCRoundVerdictSummary(emitted[1].Text)
+	require.True(t, ok)
+	assert.NotEmpty(t, first.VerdictID)
+	assert.NotEmpty(t, second.VerdictID)
+	assert.NotEqual(t, first.VerdictID, second.VerdictID)
+	assert.Equal(t, first.VerdictID, emitted[0].EventID)
+	assert.Equal(t, second.VerdictID, emitted[1].EventID)
 }

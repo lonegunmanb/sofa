@@ -55,6 +55,77 @@ func TestDecodeQCFromPlanValReviseTriage(t *testing.T) {
 	require.Equal(t, 1024, decoded.ReviseTriage.MaxOutputTokens)
 }
 
+func TestIssue136_DecodeQCFromPlanValReviseTriageMaxConsecutivePedanticRounds(t *testing.T) {
+	criteria := cty.MapVal(map[string]cty.Value{"ok": cty.StringVal("yes")})
+	object := func(attrs map[string]cty.Value) cty.Value {
+		rt := map[string]cty.Value{
+			"model_provider":     applyevalProviderRef("fast"),
+			"model_provider_set": cty.BoolVal(true),
+			"model":              cty.StringVal("fast-model"),
+			"reasoning_effort":   cty.StringVal("low"),
+			"timeout":            cty.StringVal("45s"),
+			"max_output_tokens":  cty.NumberIntVal(1024),
+		}
+		for k, v := range attrs {
+			rt[k] = v
+		}
+		return cty.ObjectVal(map[string]cty.Value{
+			"criteria":      criteria,
+			"revise_triage": cty.ObjectVal(rt),
+		})
+	}
+
+	t.Run("legacy missing key defaults effective to 2", func(t *testing.T) {
+		decoded, err := decodeQCFromPlanValMode(object(nil), nil, "worker.w", false)
+		require.NoError(t, err)
+		require.NotNil(t, decoded.ReviseTriage)
+		require.False(t, decoded.ReviseTriage.MaxConsecutivePedanticRoundsSet)
+		require.Equal(t, 2, decoded.ReviseTriage.EffectiveMaxConsecutivePedanticRounds())
+	})
+
+	t.Run("explicit zero preserved", func(t *testing.T) {
+		decoded, err := decodeQCFromPlanValMode(object(map[string]cty.Value{
+			"max_consecutive_pedantic_rounds": cty.NumberIntVal(0),
+		}), nil, "worker.w", false)
+		require.NoError(t, err)
+		require.NotNil(t, decoded.ReviseTriage)
+		require.True(t, decoded.ReviseTriage.MaxConsecutivePedanticRoundsSet)
+		require.Equal(t, 0, decoded.ReviseTriage.MaxConsecutivePedanticRounds)
+		require.Equal(t, 0, decoded.ReviseTriage.EffectiveMaxConsecutivePedanticRounds())
+	})
+
+	t.Run("custom threshold preserved", func(t *testing.T) {
+		decoded, err := decodeQCFromPlanValMode(object(map[string]cty.Value{
+			"max_consecutive_pedantic_rounds": cty.NumberIntVal(3),
+		}), nil, "worker.w", false)
+		require.NoError(t, err)
+		require.NotNil(t, decoded.ReviseTriage)
+		require.True(t, decoded.ReviseTriage.MaxConsecutivePedanticRoundsSet)
+		require.Equal(t, 3, decoded.ReviseTriage.EffectiveMaxConsecutivePedanticRounds())
+	})
+
+	t.Run("negative value rejected", func(t *testing.T) {
+		decoded, err := decodeQCFromPlanValMode(object(map[string]cty.Value{
+			"max_consecutive_pedantic_rounds": cty.NumberIntVal(-1),
+		}), nil, "worker.w", false)
+		if err == nil {
+			cfg := workerspec.Config{
+				ModelProvider: applyevalProviderRef("openai"),
+				QC:            decoded,
+			}
+			err = validateWorkerQC(&cfg, "worker.w")
+		}
+		require.Error(t, err)
+	})
+
+	t.Run("fractional value rejected", func(t *testing.T) {
+		_, err := decodeQCFromPlanValMode(object(map[string]cty.Value{
+			"max_consecutive_pedantic_rounds": cty.NumberFloatVal(1.5),
+		}), nil, "worker.w", false)
+		require.Error(t, err)
+	})
+}
+
 func TestValidateWorkerQCReviseTriageMatrix(t *testing.T) {
 	criteria := cty.MapVal(map[string]cty.Value{"ok": cty.StringVal("yes")})
 	baseWorker := func(qc *workerspec.QCConfig) workerspec.Config {

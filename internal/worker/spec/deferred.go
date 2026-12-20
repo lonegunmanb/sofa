@@ -175,8 +175,9 @@ func writeDeferredQC(builder *strings.Builder, block *golden.HclBlock, triageMet
 
 func writeDeferredReviseTriage(builder *strings.Builder, reviseBlocks []*golden.HclBlock, meta *deferredReviseTriageMeta) {
 	defaults := map[string]string{
-		"timeout":           strconv.Quote(defaultReviseTriageTimeoutText),
-		"max_output_tokens": strconv.Itoa(DefaultReviseTriageMaxOutputTokens),
+		"timeout":                         strconv.Quote(defaultReviseTriageTimeoutText),
+		"max_output_tokens":               strconv.Itoa(DefaultReviseTriageMaxOutputTokens),
+		"max_consecutive_pedantic_rounds": strconv.Itoa(DefaultMaxConsecutivePedanticRounds),
 	}
 	if meta == nil || (meta.known == nil && len(meta.unknown) == 0) {
 		if len(reviseBlocks) > 0 {

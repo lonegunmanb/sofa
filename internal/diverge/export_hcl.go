@@ -709,6 +709,7 @@ func writeShardReviseTriage(body *strings.Builder, rt *workerspec.QCReviseTriage
 		tokens = workerspec.DefaultReviseTriageMaxOutputTokens
 	}
 	fmt.Fprintf(body, "      max_output_tokens = %d\n", tokens)
+	fmt.Fprintf(body, "      max_consecutive_pedantic_rounds = %d\n", rt.EffectiveMaxConsecutivePedanticRounds())
 	body.WriteString("    }\n")
 }
 

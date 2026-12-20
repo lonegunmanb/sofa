@@ -964,13 +964,14 @@ func encodeQCReviseTriage(rt *workerspec.QCReviseTriageSpec) cty.Value {
 		guidance = corespec.MarkSensitive(guidance)
 	}
 	return cty.ObjectVal(map[string]cty.Value{
-		"model_provider":     defaultCtyValue(rt.ModelProvider, cty.NullVal(cty.EmptyObject)),
-		"model_provider_set": cty.BoolVal(rt.ModelProviderSet),
-		"model":              cty.StringVal(rt.Model),
-		"reasoning_effort":   cty.StringVal(rt.ReasoningEffort),
-		"timeout":            cty.StringVal(timeout),
-		"max_output_tokens":  cty.NumberIntVal(int64(maxTokens)),
-		"guidance":           guidance,
+		"model_provider":                  defaultCtyValue(rt.ModelProvider, cty.NullVal(cty.EmptyObject)),
+		"model_provider_set":              cty.BoolVal(rt.ModelProviderSet),
+		"model":                           cty.StringVal(rt.Model),
+		"reasoning_effort":                cty.StringVal(rt.ReasoningEffort),
+		"timeout":                         cty.StringVal(timeout),
+		"max_output_tokens":               cty.NumberIntVal(int64(maxTokens)),
+		"max_consecutive_pedantic_rounds": cty.NumberIntVal(int64(rt.EffectiveMaxConsecutivePedanticRounds())),
+		"guidance":                        guidance,
 	})
 }
 

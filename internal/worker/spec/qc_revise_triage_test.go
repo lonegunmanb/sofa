@@ -441,6 +441,160 @@ func TestQCReviseTriageJSONAndCloneRoundTrip(t *testing.T) {
 	require.Nil(t, legacy.ReviseTriage)
 }
 
+func TestIssue136_QCReviseTriageMaxConsecutivePedanticRounds(t *testing.T) {
+	t.Run("omitted defaults to 2", func(t *testing.T) {
+		w, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model_provider = model_provider.openai
+  model         = "gpt-5"
+  system_prompt = "sys"
+  qc {
+    criteria = { correctness = "ok" }
+    revise_triage {}
+  }
+}`, reviseTriageProviderVariables())
+		require.NoError(t, err)
+		require.NoError(t, w.validatePlannedReviseTriage())
+		rt := w.planned.QC.ReviseTriage
+		require.NotNil(t, rt)
+		require.Equal(t, DefaultMaxConsecutivePedanticRounds, rt.EffectiveMaxConsecutivePedanticRounds())
+		require.Equal(t, 2, rt.EffectiveMaxConsecutivePedanticRounds())
+		require.False(t, rt.MaxConsecutivePedanticRoundsSet)
+		settings, err := EffectiveReviseTriageSettings(w.planned)
+		require.NoError(t, err)
+		require.Equal(t, 2, settings.MaxConsecutivePedanticRounds)
+	})
+
+	t.Run("explicit zero disables", func(t *testing.T) {
+		w, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model_provider = model_provider.openai
+  model         = "gpt-5"
+  system_prompt = "sys"
+  qc {
+    criteria = { correctness = "ok" }
+    revise_triage { max_consecutive_pedantic_rounds = 0 }
+  }
+}`, reviseTriageProviderVariables())
+		require.NoError(t, err)
+		require.NoError(t, w.validatePlannedReviseTriage())
+		rt := w.planned.QC.ReviseTriage
+		require.NotNil(t, rt)
+		require.True(t, rt.MaxConsecutivePedanticRoundsSet)
+		require.Equal(t, 0, rt.MaxConsecutivePedanticRounds)
+		require.Equal(t, 0, rt.EffectiveMaxConsecutivePedanticRounds())
+		settings, err := EffectiveReviseTriageSettings(w.planned)
+		require.NoError(t, err)
+		require.Equal(t, 0, settings.MaxConsecutivePedanticRounds)
+	})
+
+	t.Run("custom threshold", func(t *testing.T) {
+		w, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model_provider = model_provider.openai
+  model         = "gpt-5"
+  system_prompt = "sys"
+  qc {
+    criteria = { correctness = "ok" }
+    revise_triage { max_consecutive_pedantic_rounds = 3 }
+  }
+}`, reviseTriageProviderVariables())
+		require.NoError(t, err)
+		require.NoError(t, w.validatePlannedReviseTriage())
+		rt := w.planned.QC.ReviseTriage
+		require.NotNil(t, rt)
+		require.True(t, rt.MaxConsecutivePedanticRoundsSet)
+		require.Equal(t, 3, rt.MaxConsecutivePedanticRounds)
+		require.Equal(t, 3, rt.EffectiveMaxConsecutivePedanticRounds())
+	})
+
+	t.Run("negative rejected", func(t *testing.T) {
+		_, err := decodeQCWorker(t, `    criteria = { correctness = "ok" }
+    revise_triage { max_consecutive_pedantic_rounds = -1 }`, reviseTriageProviderVariables())
+		require.Error(t, err)
+		require.ErrorContains(t, err, "max_consecutive_pedantic_rounds")
+	})
+
+	t.Run("known negative rejected despite deferred sibling", func(t *testing.T) {
+		_, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = module.front.out
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  qc {
+    criteria = { correctness = "ok" }
+    revise_triage {
+      guidance                        = module.front.out
+      max_consecutive_pedantic_rounds = -1
+    }
+  }
+}`, deferredArbitratorVariables())
+		require.Error(t, err)
+		require.ErrorContains(t, err, "max_consecutive_pedantic_rounds")
+		require.ErrorContains(t, err, "non-negative")
+	})
+
+	t.Run("unknown threshold remains deferred", func(t *testing.T) {
+		w, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = module.front.out
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  qc {
+    criteria = { correctness = "ok" }
+    revise_triage {
+      max_consecutive_pedantic_rounds = module.front.out
+    }
+  }
+}`, deferredArbitratorVariables())
+		require.NoError(t, err)
+		require.Contains(t, w.WorkerConfig().DeferredExpression, "max_consecutive_pedantic_rounds")
+		require.NoError(t, w.validatePlannedReviseTriage())
+	})
+
+	t.Run("fractional rejected", func(t *testing.T) {
+		_, err := decodeQCWorker(t, `    criteria = { correctness = "ok" }
+    revise_triage { max_consecutive_pedantic_rounds = 1.5 }`, reviseTriageProviderVariables())
+		require.Error(t, err)
+	})
+
+	t.Run("json preserves explicit zero and legacy defaults to 2", func(t *testing.T) {
+		spec := &QCReviseTriageSpec{
+			ModelProvider: cty.ObjectVal(map[string]cty.Value{
+				"address": cty.StringVal("model_provider.fast"),
+				"kind":    cty.StringVal("model_provider"),
+				"name":    cty.StringVal("fast"),
+			}),
+			ModelProviderSet:                true,
+			Model:                           "fast-model",
+			ReasoningEffort:                 "high",
+			Timeout:                         "45s",
+			MaxOutputTokens:                 1024,
+			MaxConsecutivePedanticRounds:    0,
+			MaxConsecutivePedanticRoundsSet: true,
+		}
+		data, err := json.Marshal(spec)
+		require.NoError(t, err)
+		var decoded QCReviseTriageSpec
+		require.NoError(t, json.Unmarshal(data, &decoded))
+		require.True(t, decoded.MaxConsecutivePedanticRoundsSet)
+		require.Equal(t, 0, decoded.EffectiveMaxConsecutivePedanticRounds())
+
+		var legacy QCReviseTriageSpec
+		require.NoError(t, json.Unmarshal([]byte(`{"Model":"m","Timeout":"60s","MaxOutputTokens":2048}`), &legacy))
+		require.False(t, legacy.MaxConsecutivePedanticRoundsSet)
+		require.Equal(t, DefaultMaxConsecutivePedanticRounds, legacy.EffectiveMaxConsecutivePedanticRounds())
+	})
+}
+
 func TestDynamicWorkerQCReviseTriageRoundTrip(t *testing.T) {
 	d, err := decodeDynamicWorkerHCL(t, `
 dynamic_worker "verify" {
