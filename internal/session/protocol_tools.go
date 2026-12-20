@@ -14,6 +14,7 @@ const ToolSofaEscalate = nibsession.ToolSofaEscalate
 const ToolSofaPause = nibsession.ToolSofaPause
 const ToolSofaPauseForHuman = nibsession.ToolSofaPauseForHuman
 const ToolSofaPostMessage = nibsession.ToolSofaPostMessage
+const ToolSofaQCHandoff = nibsession.ToolSofaQCHandoff
 const ToolSofaQCOpenIssues = nibsession.ToolSofaQCOpenIssues
 const ToolSofaQCResolveDisputes = nibsession.ToolSofaQCResolveDisputes
 const ToolSofaQCResolveIssues = nibsession.ToolSofaQCResolveIssues

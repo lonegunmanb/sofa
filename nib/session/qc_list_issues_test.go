@@ -473,14 +473,16 @@ func TestQCListIssuesRegistrationRequiresLedger(t *testing.T) {
 	qcSpecs, qcHandlers := QCProtocolTools(gates, nil)
 	assert.False(t, toolSpecPresent(qcSpecs, ToolSofaQCListIssues))
 	assert.NotContains(t, qcHandlers, ToolSofaQCListIssues)
-	assert.Len(t, qcSpecs, 3)
-	assert.Len(t, qcHandlers, 3)
+	assert.True(t, toolSpecPresent(qcSpecs, ToolSofaQCHandoff))
+	require.Contains(t, qcHandlers, ToolSofaQCHandoff)
+	assert.Len(t, qcSpecs, 4)
+	assert.Len(t, qcHandlers, 4)
 
 	qcSpecs, qcHandlers = QCProtocolTools(gates, ledger)
 	assert.True(t, toolSpecPresent(qcSpecs, ToolSofaQCListIssues))
 	require.Contains(t, qcHandlers, ToolSofaQCListIssues)
-	assert.Len(t, qcSpecs, 4)
-	assert.Len(t, qcHandlers, 4)
+	assert.Len(t, qcSpecs, 5)
+	assert.Len(t, qcHandlers, 5)
 }
 
 func TestRunWorkAndQCPhasesMountQCListIssues(t *testing.T) {

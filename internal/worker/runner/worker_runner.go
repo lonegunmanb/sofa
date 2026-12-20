@@ -830,7 +830,11 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 		ResolveOpts: req.PluginResolveOpts,
 		ExecRoot:    p.ExecRoot,
 	}.callback()
-	qcRes, qcErr := session.RunQCPhase(ctx, qcRoundPhaseConfig(r, req, p, qc, settings, handle, qcBindings, toolExec, qcBaseSession, qcPrompt, qcLiveReg))
+	qcCfg := qcRoundPhaseConfig(r, req, p, qc, settings, handle, qcBindings, toolExec, qcBaseSession, qcPrompt, qcLiveReg)
+	if redactor := SecretRedactorFromContext(ctx); redactor != nil {
+		qcCfg.Scrub = redactor.Scrub
+	}
+	qcRes, qcErr := session.RunQCPhase(ctx, qcCfg)
 	closed = true
 	closeErr := handle.Close()
 	_ = qcSink.Close()

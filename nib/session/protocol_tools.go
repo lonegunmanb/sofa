@@ -29,6 +29,7 @@ const (
 	ToolSofaQCListIssues      = "sofa_qc_list_issues"
 	ToolSofaQCResolveIssues   = "sofa_qc_resolve_issues"
 	ToolSofaQCSubmitVerdict   = "sofa_qc_submit_verdict"
+	ToolSofaQCHandoff         = "sofa_qc_handoff"
 	ToolSofaQCRespondReview   = "sofa_qc_respond_review"
 	ToolSofaQCResolveDisputes = "sofa_qc_resolve_disputes"
 )
@@ -298,11 +299,17 @@ func QCProtocolTools(gates *GateController, ledger QCLedger) ([]runtime.HostTool
 			ParametersJSONSchema: qcSubmitVerdictSchemaJSON(),
 			RequiresNonHostDrain: true,
 		},
+		{
+			Name:                 ToolSofaQCHandoff,
+			Description:          "Record a structured QC handoff when context pressure reaches the 80% watermark. The host closes this saturated QC session and opens a fresh read-only QC session in the same QC round with your audited files, verified findings, open issue IDs, overlay test design/status, and remaining checks. Does not mutate the workspace or submit a verdict.",
+			ParametersJSONSchema: qcHandoffSchemaJSON(),
+		},
 	}
 	handlers := map[string]runtime.ToolHandler{
 		ToolSofaQCOpenIssues:    gates.WrapHostTool(ToolSofaQCOpenIssues, HostToolBusiness, "", qcOpenIssuesHandler(ledger)),
 		ToolSofaQCResolveIssues: gates.WrapHostTool(ToolSofaQCResolveIssues, HostToolBusiness, "", qcResolveIssuesHandler(ledger)),
 		ToolSofaQCSubmitVerdict: gates.WrapHostTool(ToolSofaQCSubmitVerdict, HostToolHandoff, "", qcSubmitVerdictHandler(gates, ledger)),
+		ToolSofaQCHandoff:       gates.WrapHostTool(ToolSofaQCHandoff, HostToolCheckpoint, "", qcHandoffHandler(gates)),
 	}
 	if ledger != nil {
 		specs = append(specs, qcListIssuesToolSpec())
@@ -1341,6 +1348,74 @@ func missingNegotiationIDs(expected, seen map[string]struct{}) []string {
 	}
 	slices.Sort(missing)
 	return missing
+}
+
+func qcHandoffHandler(gates *GateController) runtime.ToolHandler {
+	return func(_ context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
+		if gates == nil {
+			return modelProtocolRejection("sofa_qc_handoff is unavailable without a gate controller"), nil
+		}
+		if !gates.HandoffDraining() {
+			return modelProtocolRejection(fmt.Sprintf("%s is only available after QC context pressure reaches the 80%% handoff watermark; keep auditing or call %s when the audit is complete", ToolSofaQCHandoff, ToolSofaQCSubmitVerdict)), nil
+		}
+		var summary QCHandoffSummary
+		if err := decodeStrictJSONObject(call.ArgumentsJSON, &summary); err != nil {
+			return modelProtocolRejection(fmt.Sprintf("invalid %s arguments: %v", ToolSofaQCHandoff, err)), nil
+		}
+		// Scrub the complete user-supplied strings before bounds/truncation so a secret crossing a
+		// presentation limit cannot leave an unmatched fragment for the replacement QC session.
+		summary = gates.SanitizeQCHandoffSummary(summary)
+		if err := summary.NormalizeAndValidate(); err != nil {
+			return modelProtocolRejection(fmt.Sprintf("invalid %s summary: %v", ToolSofaQCHandoff, err)), nil
+		}
+		gates.RecordQCHandoffSummary(summary)
+		gates.OnCheckpointPersisted()
+		return modelAcceptedJSON(map[string]any{
+			"accepted": true,
+			"message":  "QC handoff recorded. Stop calling tools and finish your response; the host will open a fresh read-only QC session in the same QC round with this summary and the retained issue ledger.",
+		}), nil
+	}
+}
+
+func qcHandoffSchemaJSON() []byte {
+	return mustMarshalSchema(map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"audited_files": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "Files already audited in this QC round.",
+			},
+			"verified_findings": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "Verified findings and draft QC issues, including whether each is already in the ledger.",
+			},
+			"open_issue_ids": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "QC issue IDs already opened in the retained ledger.",
+			},
+			"overlay_test_design": map[string]any{
+				"type":        "string",
+				"description": "Design of the overlay test the QC agent planned or is running.",
+			},
+			"overlay_test_status": map[string]any{
+				"type":        "string",
+				"description": "Current status of the overlay test (not started, running, passed, or failed).",
+			},
+			"remaining_checks": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "Remaining checks to complete after the fresh QC session resumes.",
+			},
+		},
+		"required": []string{
+			"audited_files", "verified_findings", "open_issue_ids",
+			"overlay_test_design", "overlay_test_status", "remaining_checks",
+		},
+		"additionalProperties": false,
+	})
 }
 
 func decodeStrictJSONObject(raw []byte, dst any) error {

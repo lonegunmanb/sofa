@@ -111,6 +111,9 @@ type GateControllerConfig struct {
 	// WorkspaceProbe supplies opaque physical workspace fingerprints after each tool call. Nil
 	// disables physical progress detection while keeping the read budget active.
 	WorkspaceProbe WorkspaceProbe
+	// Scrub redacts secrets from recorded QC handoff summaries and continuation prompts. Nil
+	// disables scrubbing.
+	Scrub func(string) string
 	// PermissionMode marks read-only sessions ("read_only") exempt from the read budget cap.
 	PermissionMode string
 	// ReadOnlyCallCap bounds read-only exploration without a workspace change. Values <= 0 use
@@ -209,6 +212,8 @@ type GateController struct {
 	diaries                        []DiaryInput
 	recentDiaries                  []CheckpointDiary
 	recentDiarySeq                 uint64
+	scrub                          func(string) string
+	qcHandoffSummary               *QCHandoffSummary
 
 	turnBusinessTools    int
 	turnCheckpointCalls  int
@@ -270,9 +275,9 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 		cfg.PostCommitStallSoftThreshold,
 		cfg.PostCommitStallHardThreshold,
 	)
-	governor := NewContextGovernor()
-	governor.SetExemptReadOnly(IsExemptSession(cfg.SessionRole, cfg.PermissionMode))
+	governor := newGateContextGovernor(cfg.SessionRole, cfg.PermissionMode)
 	controller := &GateController{
+		scrub:                  cfg.Scrub,
 		hooks:                  hooks,
 		quota:                  cfg.Quota,
 		checkpointEveryRounds:  cfg.CheckpointEveryRounds,
@@ -349,7 +354,13 @@ func (g *GateController) SetSessionRole(role string) {
 	}
 	readOnly := IsExemptSession(role, g.permissionMode)
 	if g.governor != nil {
-		g.governor.SetExemptReadOnly(readOnly)
+		if isQCHandoffRole(role) {
+			g.governor.SetExemptReadOnly(false)
+			g.governor.SetMaxHandoffRotations(DefaultMaxQCHandoffRotations)
+		} else {
+			g.governor.SetExemptReadOnly(readOnly)
+			g.governor.SetMaxHandoffRotations(DefaultMaxHandoffRotations)
+		}
 	}
 	if g.turnGate != nil {
 		g.turnGate.setReadOnly(readOnly)
@@ -358,6 +369,54 @@ func (g *GateController) SetSessionRole(role string) {
 		g.recentDiaries = nil
 	}
 	g.mu.Unlock()
+}
+
+func isQCHandoffRole(role string) bool {
+	return strings.EqualFold(strings.TrimSpace(role), "qc")
+}
+
+func newGateContextGovernor(role, permissionMode string) *ContextGovernor {
+	governor := NewContextGovernor()
+	if isQCHandoffRole(role) {
+		governor.SetExemptReadOnly(false)
+		governor.SetMaxHandoffRotations(DefaultMaxQCHandoffRotations)
+		return governor
+	}
+	governor.SetExemptReadOnly(IsExemptSession(role, permissionMode))
+	return governor
+}
+
+func (g *GateController) handoffDrainingAdvisoryLocked() string {
+	if isQCHandoffRole(g.sessionRole) {
+		return qcHandoffDrainingAdvisory
+	}
+	return handoffDrainingAdvisory
+}
+
+// RecordQCHandoffSummary stores a validated, scrubbed QC handoff summary until the next rotation.
+func (g *GateController) RecordQCHandoffSummary(summary QCHandoffSummary) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	sanitized := sanitizeQCHandoffSummary(summary, g.scrub)
+	g.qcHandoffSummary = &sanitized
+}
+
+// ConsumeQCHandoffSummary returns and clears the pending QC handoff summary.
+func (g *GateController) ConsumeQCHandoffSummary() (QCHandoffSummary, bool) {
+	if g == nil {
+		return QCHandoffSummary{}, false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.qcHandoffSummary == nil {
+		return QCHandoffSummary{}, false
+	}
+	summary := g.qcHandoffSummary.Clone()
+	g.qcHandoffSummary = nil
+	return summary, true
 }
 
 // SetQCListIssuesAvailable records whether sofa_qc_list_issues is mounted so no-change guidance can
@@ -749,7 +808,7 @@ func (g *GateController) ObserveSessionEvent(gen uint64, ev runtime.Event) bool 
 		g.handoffDraining = g.governor.HandoffDraining()
 		g.handoffPreemptSignaled = false
 		g.handoffCheckpointDelayElapsed = false
-		g.removePendingAdvisoryLocked(handoffDrainingAdvisory)
+		g.removePendingHandoffAdvisoryLocked()
 		return should
 	case runtime.EventAssistantUsage:
 		if ev.Usage == nil {
@@ -798,14 +857,14 @@ func (g *GateController) observeContextPressureLocked(
 		g.handoffDraining = true
 		g.handoffPreemptSignaled = false
 		g.handoffCheckpointDelayElapsed = false
-		g.queuePendingAdvisoryLocked(handoffDrainingAdvisory)
+		g.queuePendingAdvisoryLocked(g.handoffDrainingAdvisoryLocked())
 		return false
 	}
 	if inferred {
 		g.handoffDraining = false
 		g.handoffPreemptSignaled = false
 		g.handoffCheckpointDelayElapsed = false
-		g.removePendingAdvisoryLocked(handoffDrainingAdvisory)
+		g.removePendingHandoffAdvisoryLocked()
 		return true
 	}
 	return false
@@ -997,6 +1056,12 @@ func (g *GateController) finishHandoffAfterToolLocked(currentIsHost bool) bool {
 		g.handoffPreemptSignaled = true
 		return true
 	}
+	if isQCHandoffRole(g.sessionRole) {
+		// QC rotation must remain model-initiated: never rotate ledger-only before the model has a
+		// visible opportunity to call sofa_qc_handoff. Grace exhaustion denies ordinary tools with
+		// a model-visible reason and the next QC turn prompt repeats the handoff instruction.
+		return false
+	}
 	if g.governor.ForcedLedgerHandoff() {
 		g.handoffPreemptSignaled = true
 		return true
@@ -1019,8 +1084,9 @@ func (g *GateController) PendingTurnPreempt() TurnPreemptReason {
 	if g.roundComplete || g.hasOutcome {
 		return TurnPreemptNone
 	}
+	forcedLedger := g.governor.ForcedLedgerHandoff() && !isQCHandoffRole(g.sessionRole)
 	if g.governor.HandoffDraining() &&
-		(g.governor.HandoffCheckpointReady() || g.governor.ForcedLedgerHandoff()) {
+		(g.governor.HandoffCheckpointReady() || forcedLedger) {
 		return TurnPreemptContextHandoff
 	}
 	if g.governor.PendingBlindDenyFeedback() {
@@ -1035,6 +1101,24 @@ func (g *GateController) handoffDrainingLocked() bool {
 		draining = true
 	}
 	return draining
+}
+
+// QCHandoffPromptGuidance returns model-visible QC handoff instructions for the next turn prompt.
+// Turn prompts are honored by every harness (including Codex, which discards context attached to
+// allowed tool hooks), so this is the reliable channel to elicit sofa_qc_handoff before rotation.
+func (g *GateController) QCHandoffPromptGuidance() string {
+	if g == nil || g.governor == nil {
+		return ""
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !isQCHandoffRole(g.sessionRole) || !g.handoffDrainingLocked() || g.governor.HandoffCheckpointReady() {
+		return ""
+	}
+	if g.governor.HandoffGraceRemaining() <= 0 {
+		return qcHandoffDrainingAdvisory + "\n" + qcHandoffGraceExhaustedDenyReason
+	}
+	return qcHandoffDrainingAdvisory
 }
 
 func (g *GateController) signalPreempt(reason TurnPreemptReason) {
@@ -1444,7 +1528,17 @@ func (g *GateController) preToolHandoffGateLocked(
 		return nil, additionalCtx, false
 	}
 	if g.governor.HandoffCheckpointReady() {
-		return g.preToolReadDenyLocked(handoffCheckpointReadyDenyReason, additionalCtx), additionalCtx, false
+		reason := handoffCheckpointReadyDenyReason
+		if isQCHandoffRole(g.sessionRole) {
+			reason = qcHandoffCheckpointReadyDenyReason
+		}
+		return g.preToolReadDenyLocked(reason, additionalCtx), additionalCtx, false
+	}
+	if isQCHandoffRole(g.sessionRole) {
+		if g.governor.HandoffGraceRemaining() <= 0 {
+			return g.preToolReadDenyLocked(qcHandoffGraceExhaustedDenyReason, additionalCtx), additionalCtx, false
+		}
+		return nil, additionalCtx, true
 	}
 	if isHandoffReadOnlyInput(input) {
 		return g.preToolReadDenyLocked(handoffReadOnlyDenyReason, additionalCtx), additionalCtx, false
@@ -1991,8 +2085,19 @@ func (g *GateController) hostToolHandoffGateLocked(
 		return nil, interjectionCtx, false
 	}
 	if g.governor.HandoffCheckpointReady() {
-		out := gateDenyFailure(appendContext(handoffCheckpointReadyDenyReason, interjectionCtx))
+		reason := handoffCheckpointReadyDenyReason
+		if isQCHandoffRole(g.sessionRole) {
+			reason = qcHandoffCheckpointReadyDenyReason
+		}
+		out := gateDenyFailure(appendContext(reason, interjectionCtx))
 		return &out, interjectionCtx, false
+	}
+	if isQCHandoffRole(g.sessionRole) {
+		if g.governor.HandoffGraceRemaining() <= 0 {
+			out := gateDenyFailure(appendContext(qcHandoffGraceExhaustedDenyReason, interjectionCtx))
+			return &out, interjectionCtx, false
+		}
+		return nil, interjectionCtx, true
 	}
 	if kind == HostToolReadOnly {
 		out := gateDenyFailure(appendContext(handoffReadOnlyDenyReason, interjectionCtx))
