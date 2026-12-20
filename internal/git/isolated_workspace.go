@@ -241,7 +241,7 @@ func (a *CLIAdapter) SyncWorktreeFiles(ctx context.Context, srcWorktree, dstWork
 	if guardErr := validateMirrorSourceLimits(ctx, srcRoot, dstRoot, ignorer); guardErr != nil {
 		return fmt.Errorf("git worktree mirror: %w", guardErr)
 	}
-	if err := os.MkdirAll(dstAbs, 0o755); err != nil {
+	if err := os.MkdirAll(dstAbs, 0o755); err != nil { //nolint:gosec // G301: mirror worktree stays traversable by non-root sandbox users
 		return fmt.Errorf("git worktree mirror: create destination %q: %w", dstWorktree, err)
 	}
 	if dstRoot == nil {

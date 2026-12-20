@@ -333,7 +333,7 @@ func copyHostStateDir(src, dest string) error {
 
 // copyHostFile copies a regular file preserving its permission bits.
 func copyHostFile(src, dest string, mode os.FileMode) error {
-	in, err := os.Open(src)
+	in, err := os.Open(src) //nolint:gosec // G304: src is walked from a validated state/snapshot root
 	if err != nil {
 		return err
 	}
@@ -341,7 +341,7 @@ func copyHostFile(src, dest string, mode os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
 		return err
 	}
-	out, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	out, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode) //nolint:gosec // G304: dest is derived from a trusted clone destination root
 	if err != nil {
 		return err
 	}
@@ -424,7 +424,7 @@ func digestString(value string) string {
 }
 
 func digestHostFile(path string) (string, error) {
-	f, err := os.Open(path)
+	f, err := os.Open(path) //nolint:gosec // G304: path is walked from the validated host workspace root
 	if err != nil {
 		return "", err
 	}

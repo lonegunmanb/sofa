@@ -281,7 +281,7 @@ func (r *WorkerRunner) prepareExpertNodeRole(ctx context.Context, p nodeContaine
 		}
 	}
 	if strings.TrimSpace(toolIPCDir) != "" {
-		if chmodErr := os.Chmod(toolIPCDir, 0o711); chmodErr != nil {
+		if chmodErr := os.Chmod(toolIPCDir, 0o711); chmodErr != nil { //nolint:gosec // G302: 0711 tool-ipc root lets non-root container users traverse without listing
 			return "", fmt.Errorf("worker runner: prepare %s tool ipc dir %q: %w", role, toolIPCDir, chmodErr)
 		}
 	}

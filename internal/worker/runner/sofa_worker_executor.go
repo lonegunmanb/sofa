@@ -1972,7 +1972,7 @@ func fetchVerifiedPlanArchive(ctx context.Context, store blob.Store, key, digest
 		return fmt.Errorf("sofa executor: fetch plan archive %q: %w", key, err)
 	}
 	defer func() { _ = reader.Close() }()
-	file, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	file, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600) //nolint:gosec // G304: target is an internally derived plan archive temp path
 	if err != nil {
 		return fmt.Errorf("sofa executor: create plan archive file: %w", err)
 	}

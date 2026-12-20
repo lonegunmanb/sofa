@@ -45,7 +45,7 @@ func (a *CLIAdapter) EnsureSofaExclude(ctx context.Context, workspaceDir string)
 	if err := rejectSymlinkPath(infoDir, ".git/info"); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(infoDir, 0o755); err != nil {
+	if err := os.MkdirAll(infoDir, 0o755); err != nil { //nolint:gosec // G301: .git metadata must be traversable by sandbox git processes
 		return fmt.Errorf("sofa exclude: create %q: %w", infoDir, err)
 	}
 	if err := rejectSymlinkPath(infoDir, ".git/info"); err != nil {
@@ -56,7 +56,7 @@ func (a *CLIAdapter) EnsureSofaExclude(ctx context.Context, workspaceDir string)
 		return err
 	}
 
-	existing, err := os.ReadFile(excludePath)
+	existing, err := os.ReadFile(excludePath) //nolint:gosec // G304: excludePath is symlink-checked under the supplied workspace
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("sofa exclude: read %q: %w", excludePath, err)
 	}
@@ -82,7 +82,7 @@ func (a *CLIAdapter) EnsureSofaExclude(ctx context.Context, workspaceDir string)
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("sofa exclude: close %q: %w", tmpName, err)
 	}
-	if err := os.Chmod(tmpName, 0o644); err != nil {
+	if err := os.Chmod(tmpName, 0o644); err != nil { //nolint:gosec // G302: .git/info/exclude is deliberately 0644 git metadata per contract
 		return fmt.Errorf("sofa exclude: chmod %q: %w", tmpName, err)
 	}
 	if err := os.Rename(tmpName, excludePath); err != nil {
@@ -280,7 +280,7 @@ func copySyncedPath(srcAbs string, destRoot *os.Root, raw string) error {
 }
 
 func copyFileIntoRoot(srcPath string, destRoot *os.Root, rel string) error {
-	src, err := os.Open(srcPath)
+	src, err := os.Open(srcPath) //nolint:gosec // G304: srcPath is a vetted worktree source path within the sync root
 	if err != nil {
 		return fmt.Errorf("git worktree sync: open %q: %w", srcPath, err)
 	}

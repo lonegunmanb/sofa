@@ -427,7 +427,7 @@ func createRunRootDirs(roots *runRoots, cfg *runConfig) error {
 		ipcDirs = append(ipcDirs, roots.expert1Paths.ToolIPCDir, roots.expert2Paths.ToolIPCDir)
 	}
 	for _, dir := range ipcDirs {
-		if chmodErr := os.Chmod(dir, 0o711); chmodErr != nil {
+		if chmodErr := os.Chmod(dir, 0o711); chmodErr != nil { //nolint:gosec // G302: 0711 tool-ipc root lets non-root container users traverse without listing
 			return fmt.Errorf("prepare tool ipc dir %q: %w", dir, chmodErr)
 		}
 	}

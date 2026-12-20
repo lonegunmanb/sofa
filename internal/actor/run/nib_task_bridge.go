@@ -631,7 +631,7 @@ func nibResourceRequest(arch string, worker workerspec.Config, sandboxes map[str
 	}
 	demand := sandboxspec.SchedulerDemandFor(sb)
 	res.MilliCPU = demand.MilliCPU
-	res.MemoryBytes = int64(demand.MemoryBytes)
+	res.MemoryBytes = clampUint64ToInt64(demand.MemoryBytes)
 	res.GPUCount = nibGPUCount(demand)
 	res.Affinities = nibResourceAffinities(demand)
 	res.HostOnly = strings.TrimSpace(sb.Runtime) == sandboxspec.HostRuntime

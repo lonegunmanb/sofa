@@ -609,7 +609,7 @@ func parseCreateRunUpload(
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
+	if err := r.ParseMultipartForm(32 << 20); err != nil { //nolint:gosec // G120: request body is bounded by http.MaxBytesReader above
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid multipart payload: %v", err))
 		return "", "", nil, nil, false
 	}
@@ -825,7 +825,7 @@ func (s *Server) upsertPlanRunEntries(ctx context.Context, in planStartRequest) 
 }
 
 func (s *Server) storePlanArchiveBlob(ctx context.Context, planPath, runID, planSHA string) (blob.ObjectMeta, *planStartError) {
-	f, err := os.Open(planPath)
+	f, err := os.Open(planPath) //nolint:gosec // G304: planPath lives in an internally created temp dir
 	if err != nil {
 		return blob.ObjectMeta{}, &planStartError{Status: http.StatusInternalServerError, Payload: errorPayload(err.Error())}
 	}
@@ -870,7 +870,7 @@ func mapStartRunFailure(err error, startResp *run.StartRunResp) (map[string]any,
 }
 
 func copyBoundedToFile(src io.Reader, dstPath string, maxBytes int64) error {
-	f, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	f, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600) //nolint:gosec // G304: dstPath lives in an internally created temp dir
 	if err != nil {
 		return err
 	}
@@ -889,7 +889,7 @@ func copyBoundedToFile(src io.Reader, dstPath string, maxBytes int64) error {
 }
 
 func sha256HexFile(filePath string) (string, error) {
-	f, err := os.Open(filePath)
+	f, err := os.Open(filePath) //nolint:gosec // G304: filePath is an internally derived plan archive path
 	if err != nil {
 		return "", err
 	}
@@ -1909,7 +1909,7 @@ func writeNodeLogs(w http.ResponseWriter, body []byte, truncated bool) {
 	writeNodeLogHeaders(w, truncated)
 	w.WriteHeader(http.StatusOK)
 	if len(body) > 0 {
-		_, _ = w.Write(body)
+		_, _ = w.Write(body) //nolint:gosec // G705: ndjson response sets application/x-ndjson and nosniff
 	}
 }
 
@@ -3770,7 +3770,7 @@ func (s *Server) handleDecisionWidgetContent(w http.ResponseWriter, r *http.Requ
 	h.Set("Cache-Control", "private, no-store")
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(html)
+	_, _ = w.Write(html) //nolint:gosec // G705: sandboxed widget preview served with strict ArtifactPreviewCSP sandbox
 }
 
 // decisionWidgetHTML returns the widget body, distinguishing "missing" (blob.ErrNotFound) from
@@ -4157,7 +4157,7 @@ func (s *Server) handleArtifactContent(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Type", contentType)
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(payload)
+	_, _ = w.Write(payload) //nolint:gosec // G705: preview payload served with ArtifactPreviewCSP sandbox and nosniff
 }
 
 func extractArtifactPreviewContent(art artifact.PublishedArtifact, rawBytes []byte, entryQuery string) ([]byte, string, error) {

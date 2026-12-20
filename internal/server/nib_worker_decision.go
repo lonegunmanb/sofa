@@ -302,7 +302,7 @@ func (s *Server) nibDecisionRunObservation(ctx context.Context, runID string) (m
 			Epoch:        nodeState.CurrentEpoch,
 			WorkBranch:   nodeState.WorkBranch,
 			ErrorMessage: nodeState.ErrorMessage,
-			ReworkCount:  int(nodeState.CurrentEpoch) - 1,
+			ReworkCount:  clampEpochToInt(nodeState.CurrentEpoch) - 1,
 		})
 	}
 	return obs, nil

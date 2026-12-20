@@ -21,11 +21,11 @@ import (
 )
 
 func qcHandoffCaps() harnessruntime.Capabilities {
-	return harnessruntime.Capabilities{
+	return runner.V2TestCapabilitiesForTest(harnessruntime.Capabilities{
 		HarnessName:             "qc-handoff-test",
 		DenyFeedbackMode:        harnessruntime.DenyFeedbackInline,
 		SupportsPostToolContext: true,
-	}
+	})
 }
 
 func decodeQCHandoffAccepted(out harnessruntime.ToolOutput) (bool, string, error) {

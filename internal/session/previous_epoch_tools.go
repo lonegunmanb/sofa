@@ -306,7 +306,7 @@ func runPreviousGit(ctx context.Context, workspaceDir string, args ...string) (s
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // G204: vetted git subprocess with internal arguments
 	cmd.Dir = workspaceDir
 	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0")
 	var stdout, stderr strings.Builder

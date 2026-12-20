@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 
@@ -13,6 +14,20 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	runnerpkg "github.com/lonegunmanb/sofa/internal/worker/runner"
 )
+
+func clampEpochToInt(v uint64) int {
+	if v > math.MaxInt {
+		return math.MaxInt
+	}
+	return int(v)
+}
+
+func clampEpochToInt64(v uint64) int64 {
+	if v > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(v)
+}
 
 // Coded error codes of the read-only sidecar control plane (slice 172). The set is frozen: the CLI
 // (173) and the MCP server (174) branch on these strings, so a new code is a breaking change.
@@ -116,7 +131,7 @@ func (s *Server) resolveSidecarTarget(ctx context.Context, runID, nodeAddr strin
 			runID:       runID,
 			nodeAddr:    canonical,
 			workerAppID: workerAppID,
-			epoch:       int64(nodeState.CurrentEpoch),
+			epoch:       clampEpochToInt64(nodeState.CurrentEpoch),
 		},
 	}
 }
@@ -150,9 +165,9 @@ func (s *Server) resolveNibSidecarTarget(
 	if workerAppID == "" {
 		return sidecarResolution{}
 	}
-	epoch := int64(resp.Generation)
+	epoch := clampEpochToInt64(resp.Generation)
 	if epoch == 0 {
-		epoch = int64(sum.CurrentEpoch)
+		epoch = clampEpochToInt64(sum.CurrentEpoch)
 	}
 	if epoch == 0 {
 		return sidecarResolution{}

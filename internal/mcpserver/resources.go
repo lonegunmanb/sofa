@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"net/url"
@@ -568,9 +569,13 @@ func (h *Handler) readArtifactDirectory(ctx context.Context, uri, runID string, 
 		if f.Mode().IsDir() || strings.HasSuffix(f.Name, "/") {
 			continue
 		}
+		size := f.UncompressedSize64
+		if size > math.MaxInt64 {
+			size = math.MaxInt64
+		}
 		entries = append(entries, artifactEntry{
 			Path:  strings.TrimPrefix(f.Name, "tree/"),
-			Bytes: int64(f.UncompressedSize64),
+			Bytes: int64(size),
 		})
 	}
 	sort.SliceStable(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })

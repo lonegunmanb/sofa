@@ -94,7 +94,7 @@ func runGitReadOnly(ctx context.Context, dir string, args ...string) ([]byte, er
 	timeoutCtx, cancel := context.WithTimeout(ctx, probeGitCommandTimeout)
 	defer cancel()
 	fullArgs := append([]string{"--no-optional-locks"}, args...)
-	cmd := exec.CommandContext(timeoutCtx, "git", fullArgs...)
+	cmd := exec.CommandContext(timeoutCtx, "git", fullArgs...) //nolint:gosec // G204: vetted read-only git subprocess with internal arguments
 	cmd.Dir = dir
 	cmd.Env = withProbeGitEnv(os.Environ())
 	out, err := cmd.Output()

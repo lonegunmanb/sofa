@@ -379,7 +379,7 @@ func readReviseTriageSummaryFile(artifactsDir string) string {
 	if dir == "" {
 		return ""
 	}
-	file, err := os.Open(filepath.Join(dir, "summary.md"))
+	file, err := os.Open(filepath.Join(dir, "summary.md")) //nolint:gosec // G304: dir is the internal run artifacts directory
 	if err != nil {
 		return ""
 	}
@@ -474,7 +474,7 @@ func runReviseTriageGitDiff(ctx context.Context, workspaceDir string, flags []st
 	args = append(args, flags...)
 	args = append(args, baseSHA, headSHA, "--")
 	args = append(args, paths...)
-	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // G204: vetted git diff subprocess with internal arguments
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()
