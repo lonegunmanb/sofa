@@ -599,6 +599,15 @@ output "final_branch" {
 		"W1 must not be an ancestor of the integrated target")
 
 	// ---- Step 4: DeleteRun removes every managed ref ----
+	// Push unregistered per-attempt branches that never reached the run ledger and therefore can
+	// only be found by the DeleteRun run-prefix sweep. The sibling run ID must remain untouched.
+	unregisteredCkpt := "sofa/ckpt/" + runID + "/unregistered/g1-a1/e1"
+	unregisteredCandidate := "sofa/candidate/" + runID + "/unregistered/g1-a1/e1"
+	siblingRunBranch := "sofa/ckpt/" + runID + "0/unregistered/g1-a1/e1"
+	for _, branch := range []string{unregisteredCkpt, unregisteredCandidate, siblingRunBranch} {
+		runGitCLI(t, bareDir, "-c", "safe.bareRepository=all", "push", bareDir, w2+":refs/heads/"+branch)
+	}
+
 	before := track3DManagedRefs(t, bareDir, runID)
 	for _, want := range []string{
 		"refs/heads/" + workRef,
@@ -606,6 +615,8 @@ output "final_branch" {
 		"refs/heads/" + candidateE2,
 		"refs/heads/" + ckptE1,
 		"refs/heads/" + ckptE2,
+		"refs/heads/" + unregisteredCkpt,
+		"refs/heads/" + unregisteredCandidate,
 		"refs/heads/" + mergeTarget,
 		"refs/heads/" + git.BaseBranchName(runID, "worker.impl"),
 		"refs/heads/" + git.BaseBranchName(runID, "merge.integrate"),
@@ -619,6 +630,8 @@ output "final_branch" {
 
 	after := track3DManagedRefs(t, bareDir, runID)
 	assert.Empty(t, after, "DeleteRun must leave zero orphan refs under all four managed prefixes")
+	assert.Equal(t, w2, itBareRevParse(t, bareDir, "refs/heads/"+siblingRunBranch),
+		"DeleteRun must not touch a sibling run ID prefix")
 	assert.Equal(t, baseSHA, itBareRevParse(t, bareDir, "refs/heads/main"),
 		"DeleteRun must preserve the source branch")
 }
