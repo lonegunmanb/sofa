@@ -237,6 +237,15 @@ func isNibTaskNotFound(err error) bool {
 	return errors.As(err, &apiErr) && apiErr.Code == "TASK_NOT_FOUND"
 }
 
+// isNibResumeNotResumable reports nib's authoritative rejection of a resume against a terminal
+// task (for example a FAILED attempt). The caller must abandon the identity and submit a fresh
+// generation instead of propagating a 409 as an RPC failure.
+func isNibResumeNotResumable(err error) bool {
+	var apiErr *nibclient.APIError
+	return errors.As(err, &apiErr) && apiErr.Code == "RESUME_REJECTED" &&
+		strings.Contains(strings.ToLower(apiErr.Message), "not resumable")
+}
+
 // isNibPreSubmitInterception reports nib's authoritative rejection of a submission blocked by a
 // pause/cancel tombstone, meaning no task exists at that generation.
 func isNibPreSubmitInterception(err error) bool {
