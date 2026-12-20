@@ -50,6 +50,42 @@ func TestBuildReviseTriagePrompt_V3RubricAndOptionalSections(t *testing.T) {
 	require.Contains(t, prompt, "<operator_triage_guidance>\nOnly gate production runtime files.")
 }
 
+func TestBuildReviseTriagePrompt_AntiPedanticCalibration(t *testing.T) {
+	t.Parallel()
+	prompt := BuildReviseTriagePrompt(sampleReviseTriageInput())
+
+	// 1. Independent judgment against QC's severity framing, without blind deference.
+	for _, want := range []string{
+		"independent, pragmatic QC revise-triage reviewer",
+		"Think independently: DO NOT trust QC's severity label (`blocker`) or alarming framing at face value.",
+		"actual real-world impact, blast radius, and explicit spec alignment",
+		"do NOT uphold a blocker solely because QC framed it alarmingly",
+		"crashes/panics/deadlocks, data corruption, security/authz flaws, and concrete reproducible regressions",
+	} {
+		require.Contains(t, prompt, want)
+	}
+	require.NotContains(t, prompt, "conservative QC revise-triage reviewer")
+	require.NotContains(t, prompt, "when the issue evidence is insufficient")
+
+	// 2. Production-code observability / non-critical auxiliary event-delivery blast-radius tiering.
+	for _, want := range []string{
+		"Even within production code, pure observability, logging, telemetry, or non-critical auxiliary event-delivery edge cases",
+		"cross-upgrade/ring-buffer redelivery dedup, auxiliary event ordering/counts",
+		"outside <untrusted_task_goal>'s explicit acceptance criteria",
+		"may be downgraded to downgrade_to_nit",
+	} {
+		require.Contains(t, prompt, want)
+	}
+
+	// 3. Round >= 2 out-of-scope goalpost-moving alongside Round >= 3 escalation.
+	for _, want := range []string{
+		"on round >= 2 with passing gatekeepers (<untrusted_gatekeeper_summary> PASS), QC introduces out-of-scope defensive edge cases not required by <untrusted_task_goal> or the blueprint (goalpost-moving)",
+		"on round >= 3 with passing gatekeepers (<untrusted_gatekeeper_summary> PASS), QC is escalating contrived/hypothetical preconditions (goalpost-moving)",
+	} {
+		require.Contains(t, prompt, want)
+	}
+}
+
 func TestBuildReviseTriagePrompt_V3CapsEscapesAndUTF8Safety(t *testing.T) {
 	t.Parallel()
 	input := sampleReviseTriageInput()
