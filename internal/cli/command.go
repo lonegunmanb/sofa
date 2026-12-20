@@ -201,6 +201,7 @@ func NewCommand(opts Options) *cobra.Command {
 		newDecisionsCommand(opts),
 		newWorkersCommand(opts),
 		newMCPCommand(opts),
+		newPluginCommand(opts),
 		newVersionCommand(),
 	)
 	return root

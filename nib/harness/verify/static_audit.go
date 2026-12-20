@@ -639,7 +639,7 @@ func auditCleanExit(report *Report, state auditExitState) {
 		})
 		return
 	}
-	clean := state.Exited && !state.ForcedKill && !state.DescendantsKilled && state.ExitCode == 0 && state.WaitErr == nil
+	clean := cleanPluginExit(state)
 	if clean {
 		report.AddCheck(CheckResult{
 			Name:    "clean_exit",
@@ -697,6 +697,11 @@ type auditExitState struct {
 	DescendantsKilled bool
 	ExitCode          int
 	WaitErr           error
+}
+
+func cleanPluginExit(state auditExitState) bool {
+	return state.Started && state.Exited && !state.ForcedKill && !state.DescendantsKilled &&
+		state.ExitCode == 0 && state.WaitErr == nil
 }
 
 type auditRunner struct {

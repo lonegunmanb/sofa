@@ -431,8 +431,8 @@ func (s *v2TurnState) waitTurn(parentCtx context.Context) (TurnSummary, error) {
 
 func (s *v2TurnState) receiveFailure(parentCtx context.Context, recvErr error) error {
 	s.cancel()
-	s.wg.Wait()
 	<-s.dispatchDone
+	s.wg.Wait()
 	if sendErr := s.takeSendErr(); sendErr != nil && parentCtx.Err() == nil {
 		return sendErr
 	}
