@@ -50,6 +50,39 @@ func TestEncodeWorkerQCReviseTriagePlanShape(t *testing.T) {
 	require.True(t, encodeWorkerQC(nil).IsNull())
 }
 
+func TestIssue136_EncodeWorkerQCReviseTriageMaxConsecutivePedanticRounds(t *testing.T) {
+	criteria := cty.MapVal(map[string]cty.Value{"ok": cty.StringVal("yes")})
+	cases := []struct {
+		name string
+		spec *workerspec.QCReviseTriageSpec
+		want int64
+	}{
+		{name: "default", spec: workerspec.DefaultQCReviseTriageSpec(), want: 2},
+		{name: "explicit zero", spec: func() *workerspec.QCReviseTriageSpec {
+			s := workerspec.DefaultQCReviseTriageSpec()
+			s.MaxConsecutivePedanticRounds = 0
+			s.MaxConsecutivePedanticRoundsSet = true
+			return s
+		}(), want: 0},
+		{name: "custom threshold", spec: func() *workerspec.QCReviseTriageSpec {
+			s := workerspec.DefaultQCReviseTriageSpec()
+			s.MaxConsecutivePedanticRounds = 3
+			s.MaxConsecutivePedanticRoundsSet = true
+			return s
+		}(), want: 3},
+		{name: "legacy zero value", spec: &workerspec.QCReviseTriageSpec{}, want: 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			encoded := encodeWorkerQC(&workerspec.QCConfig{Criteria: criteria, ReviseTriage: tc.spec})
+			rt := encoded.GetAttr("revise_triage")
+			require.True(t, rt.Type().HasAttribute("max_consecutive_pedantic_rounds"))
+			n, _ := rt.GetAttr("max_consecutive_pedantic_rounds").AsBigFloat().Int64()
+			require.Equal(t, tc.want, n)
+		})
+	}
+}
+
 func TestEncodeWorkerQCReviseTriageGuidanceRoundTrip(t *testing.T) {
 	criteria := cty.MapVal(map[string]cty.Value{"ok": cty.StringVal("yes")})
 	for name, guidance := range map[string]string{

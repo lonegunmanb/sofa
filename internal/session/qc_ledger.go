@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -52,12 +53,14 @@ type QCIssue = nibsession.QCIssue
 type QCVerdict = nibsession.QCVerdict
 
 type qcLedgerSnapshot struct {
-	Criteria            map[string]string `json:"criteria"`
-	NextSeq             int               `json:"next_seq"`
-	History             []QCIssue         `json:"history"`
-	ArbitrationExecuted bool              `json:"arbitration_executed,omitempty"`
-	ArbitrationsUsed    int               `json:"arbitrations_used,omitempty"`
-	PendingFreshQC      bool              `json:"pending_fresh_qc,omitempty"`
+	Criteria                  map[string]string `json:"criteria"`
+	NextSeq                   int               `json:"next_seq"`
+	History                   []QCIssue         `json:"history"`
+	ArbitrationExecuted       bool              `json:"arbitration_executed,omitempty"`
+	ArbitrationsUsed          int               `json:"arbitrations_used,omitempty"`
+	PendingFreshQC            bool              `json:"pending_fresh_qc,omitempty"`
+	ConsecutivePedanticRounds int               `json:"consecutive_pedantic_rounds,omitempty"`
+	QCCircuitBroken           bool              `json:"qc_circuit_broken,omitempty"`
 }
 
 // QCLedger is a thread-safe host-owned cross-round QC issue ledger.
@@ -73,6 +76,9 @@ type QCLedger struct {
 	arbitrationExecuted bool
 	arbitrationsUsed    int
 	pendingFreshQC      bool
+
+	consecutivePedanticQCRounds int
+	qcCircuitBroken             bool
 }
 
 // NewQCLedger constructs a QCLedger initialized with valid qc.criteria keys.
@@ -553,12 +559,14 @@ func (l *QCLedger) Snapshot() ([]byte, error) {
 	l.ensureInit()
 
 	snap := qcLedgerSnapshot{
-		Criteria:            maps.Clone(l.criteria),
-		NextSeq:             l.nextSeq,
-		History:             cloneQCIssues(l.history),
-		ArbitrationExecuted: l.arbitrationExecuted,
-		ArbitrationsUsed:    l.arbitrationsUsed,
-		PendingFreshQC:      l.pendingFreshQC,
+		Criteria:                  maps.Clone(l.criteria),
+		NextSeq:                   l.nextSeq,
+		History:                   cloneQCIssues(l.history),
+		ArbitrationExecuted:       l.arbitrationExecuted,
+		ArbitrationsUsed:          l.arbitrationsUsed,
+		PendingFreshQC:            l.pendingFreshQC,
+		ConsecutivePedanticRounds: l.consecutivePedanticQCRounds,
+		QCCircuitBroken:           l.qcCircuitBroken,
 	}
 	return json.Marshal(snap)
 }
@@ -582,6 +590,9 @@ func (l *QCLedger) Restore(data []byte) error {
 	}
 	if snap.ArbitrationsUsed < 0 {
 		return fmt.Errorf("qc ledger snapshot has negative arbitrations_used %d", snap.ArbitrationsUsed)
+	}
+	if snap.ConsecutivePedanticRounds < 0 {
+		return fmt.Errorf("qc ledger snapshot has negative consecutive_pedantic_rounds %d", snap.ConsecutivePedanticRounds)
 	}
 	if snap.ArbitrationsUsed == 0 && snap.ArbitrationExecuted {
 		snap.ArbitrationsUsed = 1
@@ -632,7 +643,49 @@ func (l *QCLedger) Restore(data []byte) error {
 	l.arbitrationExecuted = snap.ArbitrationExecuted
 	l.arbitrationsUsed = snap.ArbitrationsUsed
 	l.pendingFreshQC = snap.PendingFreshQC
+	l.consecutivePedanticQCRounds = snap.ConsecutivePedanticRounds
+	l.qcCircuitBroken = snap.QCCircuitBroken
 	return nil
+}
+
+// PedanticCircuitState returns the persisted consecutive all-pedantic triage round count
+// and whether the QC circuit breaker has tripped for this node execution.
+func (l *QCLedger) PedanticCircuitState() (int, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.consecutivePedanticQCRounds, l.qcCircuitBroken
+}
+
+// SetPedanticCircuitState records the circuit-breaker tracking state so checkpoint resume
+// keeps skipping QC after the threshold was reached.
+func (l *QCLedger) SetPedanticCircuitState(consecutiveRounds int, broken bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if consecutiveRounds < 0 {
+		consecutiveRounds = 0
+	}
+	l.consecutivePedanticQCRounds = consecutiveRounds
+	l.qcCircuitBroken = broken
+}
+
+// PedanticCircuitStateFromSnapshot extracts the consecutive all-pedantic round streak and
+// circuit-breaker flag from a persisted QC ledger snapshot. An empty snapshot yields the zero
+// state; a malformed snapshot or negative streak is reported as an error.
+func PedanticCircuitStateFromSnapshot(data []byte) (int, bool, error) {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return 0, false, nil
+	}
+	var snap struct {
+		ConsecutivePedanticRounds int  `json:"consecutive_pedantic_rounds,omitempty"`
+		QCCircuitBroken           bool `json:"qc_circuit_broken,omitempty"`
+	}
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return 0, false, fmt.Errorf("unmarshal qc ledger snapshot circuit state: %w", err)
+	}
+	if snap.ConsecutivePedanticRounds < 0 {
+		return 0, false, fmt.Errorf("qc ledger snapshot has negative consecutive_pedantic_rounds %d", snap.ConsecutivePedanticRounds)
+	}
+	return snap.ConsecutivePedanticRounds, snap.QCCircuitBroken, nil
 }
 
 // ClearQCLedgerArbitrationState validates a persisted snapshot with Restore and returns the same

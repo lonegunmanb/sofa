@@ -1,0 +1,36 @@
+# Tasks — Issue #136: Circuit-break pedantic QC and auto-pass after 2 consecutive all-pedantic triage rounds
+
+- [x] T001 Add `max_consecutive_pedantic_rounds` config attribute with default `2`, explicit `0` disable, negative rejection, and legacy-plan defaulting in `internal/worker/spec`.
+- [x] T002 Wire HCL export/decode/round-trip across `internal/planner`, `internal/applyeval`, `internal/diverge`, and update `docs/hcl-contract.md`.
+- [x] T003 Persist `consecutive_pedantic_rounds` and `qc_circuit_broken` in `internal/session` QC ledger snapshot/restore with backward-compatible omitempty fields.
+- [x] T004 Implement consecutive all-pedantic round tracking, circuit-breaker trip, reset-on-real-blocker, and QC skip/auto-pass in `internal/worker/runner`.
+- [x] T005 Preserve gatekeeper execution/blocking before QC so circuit breaker can never bypass failed gatekeepers.
+- [x] T006 Emit `qc_circuit_broken` and `consecutive_pedantic_rounds` in `sofa.qc.verdict`/`qc_verdict_summary` and map through server WebSocket and MCP event ingestor.
+- [x] T007 Add adversarial unit tests for runner circuit breaker, reset, thresholds, persistence, QC skip, and gatekeeper failure guardrail.
+- [x] T008 Add HCL/spec/planner/applyeval/diverge round-trip and legacy compatibility tests.
+- [x] T009 Run targeted `go test -race` and `golangci-lint` validation on changed packages.
+- [x] T010 Write change summary at `/.sofa/artifacts/summary.md` with production wiring and rerun tests.
+- [x] T011 [QC-001] Persist optional `consecutive_pedantic_rounds`/`qc_circuit_broken` in accepted checkpoint records via `mirrorCheckpoint` and restore them on same-epoch recovery into fresh control planes with epoch-fenced snapshot persistence.
+- [x] T012 [QC-001] Keep existing control-plane snapshot authoritative, ignore cross-epoch records, fail closed on negative recovered streak, and run gatekeepers before skipping QC.
+- [x] T013 [QC-001] Add executor-level e2e recovery tests covering default threshold streak accumulation, threshold-1 breaker skipping QC/triage, and cross-epoch reset.
+- [x] T014 [QC-002] Give colliding same-epoch/same-round `sofa.qc.verdict` journal entries deterministic content-hash-suffixed identities while preserving idempotent redelivery dedup.
+- [x] T015 Verify race tests, golangci-lint and nibboundary across changed packages.
+- [x] T016 [QC-003] Exclude mutable namespace cache enrichment from the `sofa.qc.verdict` compared payload so identical redelivery before/after `ObserveRun` deduplicates.
+- [x] T017 [QC-004] Assign a stable producer `verdict_id`/harness `EventID` per emitted `QCRoundVerdictSummary` and propagate it through log frames, `WSHub`, and `QCVerdictEventInput.VerdictID`.
+- [x] T018 [QC-005] Derive the journal event id deterministically from the producer verdict identity independent of retained journal entries, retaining idempotent redelivery across base-entry eviction.
+- [x] T019 [QC-003/004/005] Add WSHub-to-ingestor regressions for namespace discovery redelivery, identical-summary same-epoch skips, base-eviction redelivery, and runner distinct producer id emission.
+- [x] T020 Verify race tests, golangci-lint and nibboundary across changed packages, and update summary artifact.
+- [x] T021 [QC-006] Stop promoting transport/task-log `event_id` into producer `VerdictID` in `internal/server/ws_hub.go`, and reconcile pre-upgrade legacy `sofa.qc.verdict` journal entries semantically (ignoring mutable namespace) in `internal/mcpserver/event_ingestor.go` so legacy base verdicts and content-suffixed breaker trips replay without journal sequence growth.
+- [x] T022 [QC-006] Add `internal/server/qc_verdict_legacy_replay_test.go` using the real nib task-log envelope with outer `event_id` and legacy `23a9fd0c` journal entries, verifying replay keeps the journal cursor unchanged; re-run race tests, golangci-lint and nibboundary, and update spec/plan/tasks/summary.
+- [x] T023 [Round 4 QC-001] Reject known negative `max_consecutive_pedantic_rounds` in `decodeMaxConsecutivePedanticRounds` even when a sibling `revise_triage` expression is deferred, and add decode tests for negative-with-deferred-sibling plus unknown-threshold deferred.
+- [x] T024 [Round 4 QC-002] Reset and persist `consecutivePedanticQCRounds` on completed clean/non-all-pedantic QC paths (`runReviseTriageGate`, `runQCRoundPhase`) while preserving all-pedantic increments and latched `qcCircuitBroken`; add unit and executor recovery regressions proving nonconsecutive all-pedantic rounds do not trip default threshold 2.
+- [x] T025 [Round 4 QC-003] Force a durable epoch/attempt-fenced checkpoint on breaker trip transition via `persistCircuitBreakerTrip` before emitting the QC verdict, aborting without emission on save failure; add executor tests for trip checkpoint acceptance, failure ordering, and same-epoch replacement skipping QC/triage.
+- [x] T026 [Round 4 QC-004] Reconcile legacy verdict append responses semantically and cover raced base/suffix insertions between lookup and write, catching the mirror up when the ledger tail advances.
+- [x] T027 [Round 4 QC-005] Restrict legacy verdict matching to exact base id or 16-lowercase-hex legacy content suffix, excluding 32-hex producer-derived ids; add mcpserver race and producer-vs-legacy tests.
+- [x] T028 [Round 4 QC-006] Correct `/.sofa/artifacts/summary.md` stale transport `event_id` fallback wording and update Production Wiring / Rerun & Compat Tests citations; verify gofmt, targeted and race tests, golangci-lint on changed packages.
+- [x] T029 [Scope exception, operator-approved] Retain the MCP session lifecycle fix (`enrichInitializedSession` + `TestLateInitializedNotificationNeverResurrectsDeletedSession`) in this delivery as an accepted QC-003 scope exception per human node-board decision.
+- [x] T030 [Round 5 QC-001] Make every verdict that changes `consecutivePedanticQCRounds` durable before emission: generalize `persistPedanticCircuitCheckpoint` for trip, sub-threshold increment, and clean reset (`resetConsecutivePedanticQCRounds` forces a reset checkpoint); add executor interruption regressions for sub-threshold increment, clean-pass reset, and reset-save failure.
+- [x] T031 [Round 5 QC-002] Expose the breaker reason on the threshold-reaching verdict summary and render breaker tripped / pedantic streak count in `NodeInspectorDrawer.vue` with TypeScript fields and Vitest regressions.
+- [x] T032 [Round 5 QC-003] Project the resolved namespace into the journal payload before computing the legacy content-suffix identity so mixed-version writers dedup by EventID; add post-final-scan race regression asserting two durable entries.
+- [x] T033 [Round 5 QC-004] Project resolved namespace into `data.namespace` for consumers while keeping `qcVerdictPayloadSemanticallyEqual` namespace-insensitive.
+- [x] T034 [Round 5 QC-005] Update `/.sofa/artifacts/summary.md` (dedup test list, current line citations) and re-run gofmt, race tests, golangci-lint, nibboundary, and Vitest.

@@ -40,6 +40,127 @@ func TestDivergeQCSelfValueReviseTriage(t *testing.T) {
 	require.Equal(t, int64(1024), n)
 }
 
+func TestIssue136_DivergeReviseTriageMaxConsecutivePedanticRounds(t *testing.T) {
+	criteria := cty.MapVal(map[string]cty.Value{"ok": cty.StringVal("yes")})
+	t.Run("self value defaults to 2 and preserves explicit zero", func(t *testing.T) {
+		defaulted := qcSelfValue(&workerspec.QCConfig{
+			Criteria:     criteria,
+			ReviseTriage: workerspec.DefaultQCReviseTriageSpec(),
+		}).GetAttr("revise_triage")
+		n, _ := defaulted.GetAttr("max_consecutive_pedantic_rounds").AsBigFloat().Int64()
+		require.Equal(t, int64(2), n)
+
+		disabled := workerspec.DefaultQCReviseTriageSpec()
+		disabled.MaxConsecutivePedanticRounds = 0
+		disabled.MaxConsecutivePedanticRoundsSet = true
+		zero := qcSelfValue(&workerspec.QCConfig{
+			Criteria:     criteria,
+			ReviseTriage: disabled,
+		}).GetAttr("revise_triage")
+		z, _ := zero.GetAttr("max_consecutive_pedantic_rounds").AsBigFloat().Int64()
+		require.Equal(t, int64(0), z)
+
+		legacy := qcSelfValue(&workerspec.QCConfig{
+			Criteria:     criteria,
+			ReviseTriage: &workerspec.QCReviseTriageSpec{},
+		}).GetAttr("revise_triage")
+		l, _ := legacy.GetAttr("max_consecutive_pedantic_rounds").AsBigFloat().Int64()
+		require.Equal(t, int64(2), l)
+	})
+
+	t.Run("export includes attribute and round-trips", func(t *testing.T) {
+		ctx := testEvalContext(t)
+		rtSpec := workerspec.DefaultQCReviseTriageSpec()
+		rtSpec.ModelProvider = divergeProviderObject("openai")
+		rtSpec.ModelProviderSet = true
+		rtSpec.Model = "fast-model"
+		rtSpec.MaxConsecutivePedanticRounds = 4
+		rtSpec.MaxConsecutivePedanticRoundsSet = true
+		item := workerspec.NamedWorkerItem{
+			Name: "shard",
+			Config: workerspec.Config{
+				Sandbox:      sandboxObject("go_env", "container"),
+				Harness:      harnessObject("local"),
+				Model:        "gpt-5",
+				SystemPrompt: cty.StringVal("sys"),
+				Prompt:       cty.StringVal("body"),
+				QC: &workerspec.QCConfig{
+					Criteria:     criteria,
+					ReviseTriage: rtSpec,
+				},
+			},
+			Value: cty.ObjectVal(map[string]cty.Value{
+				"upstream":      ctx.Variables["source"].GetAttr("repo"),
+				"sandbox":       sandboxObject("go_env", "container"),
+				"harness":       harnessObject("local"),
+				"model":         cty.StringVal("gpt-5"),
+				"system_prompt": cty.StringVal("sys"),
+				"prompt":        cty.StringVal("body"),
+				"qc": cty.ObjectVal(map[string]cty.Value{
+					"criteria":      criteria,
+					"revise_triage": reviseTriageSelfValue(rtSpec),
+				}),
+			}),
+		}
+		res := ExportNodeHCL(ExportNodeHCLRequest{
+			NodeAddr:    `dynamic_worker.dynamic["shard"]`,
+			Kind:        "dynamic_worker",
+			ShortName:   "shard",
+			DynamicItem: &item,
+		})
+		require.Empty(t, res.Diagnostics)
+		require.Contains(t, res.HCL, "max_consecutive_pedantic_rounds = 4")
+
+		back := ApplyHCLOverride(ApplyHCLOverrideRequest{
+			NodeAddr:    "worker.shard",
+			Kind:        "worker",
+			ShortName:   "shard",
+			OriginalHCL: res.HCL,
+			Override:    res.HCL,
+			Mode:        OverrideModeReplace,
+			EvalCtx:     ctx,
+			Self:        item.Value,
+		})
+		require.Empty(t, back.Diagnostics, "%#v", back.Diagnostics)
+		require.NotNil(t, back.Worker)
+		require.NotNil(t, back.Worker.QC)
+		require.NotNil(t, back.Worker.QC.ReviseTriage)
+		require.True(t, back.Worker.QC.ReviseTriage.MaxConsecutivePedanticRoundsSet)
+		require.Equal(t, 4, back.Worker.QC.ReviseTriage.EffectiveMaxConsecutivePedanticRounds())
+	})
+
+	t.Run("negative override rejected", func(t *testing.T) {
+		source := func(body string) string {
+			return `
+worker "implement" {
+  upstream       = source.repo
+  sandbox        = sandbox.go_env
+  harness        = harness.local
+  model_provider = model_provider.openai
+  model          = "gpt-5"
+  system_prompt  = "sys"
+  qc {
+    criteria = { correctness = "must pass" }
+` + body + `
+  }
+}
+`
+		}
+		res := ApplyHCLOverride(ApplyHCLOverrideRequest{
+			NodeAddr:    "worker.implement",
+			Kind:        "worker",
+			ShortName:   "implement",
+			OriginalHCL: source(""),
+			Override:    source(`    revise_triage { max_consecutive_pedantic_rounds = -1 }`),
+			Mode:        OverrideModeReplace,
+			EvalCtx:     testEvalContext(t),
+		})
+		require.NotEmpty(t, res.Diagnostics)
+		combined := res.Diagnostics[0].Summary + res.Diagnostics[0].Detail
+		require.Contains(t, combined, "max_consecutive_pedantic_rounds")
+	})
+}
+
 func TestApplyHCLOverrideValidatesReviseTriage(t *testing.T) {
 	source := func(reviseTriageBody string) string {
 		return `
@@ -223,7 +344,8 @@ func TestExportDynamicShardReviseTriageRoundTrip(t *testing.T) {
 	require.Contains(t, res.HCL, "= model_provider.openai")
 	require.Contains(t, res.HCL, `"fast-model"`)
 	require.Contains(t, res.HCL, `"45s"`)
-	require.Contains(t, res.HCL, "max_output_tokens = 1024")
+	require.Contains(t, res.HCL, "max_output_tokens")
+	require.Contains(t, res.HCL, "1024")
 	require.Contains(t, res.HCL, `guidance`)
 	require.Contains(t, res.HCL, `gate only production runtime changes`)
 

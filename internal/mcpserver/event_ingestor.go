@@ -1,7 +1,10 @@
 package mcpserver
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -139,20 +142,26 @@ type QCVerdictIssueInput struct {
 
 // QCVerdictEventInput is one per-round QC verdict summary observed from the node log stream.
 type QCVerdictEventInput struct {
-	RunID               string
-	NodeAddr            string
-	Namespace           string
-	Epoch               uint64
-	Round               int
-	Decision            string
-	Summary             string
-	BlockerCount        int
-	NitCount            int
-	OriginalDecision    string
-	TriagedDowngrades   int
-	TriageDowngradedIDs []string
-	Issues              []QCVerdictIssueInput
-	Timestamp           time.Time
+	RunID     string
+	NodeAddr  string
+	Namespace string
+	// VerdictID is the stable producer-assigned identity carried by the QC verdict summary. When
+	// set, the journal event id derives solely from it so redelivery deduplicates regardless of
+	// journal retention while distinct verdicts stay distinct.
+	VerdictID                 string
+	Epoch                     uint64
+	Round                     int
+	Decision                  string
+	Summary                   string
+	BlockerCount              int
+	NitCount                  int
+	OriginalDecision          string
+	TriagedDowngrades         int
+	TriageDowngradedIDs       []string
+	QCCircuitBroken           bool
+	ConsecutivePedanticRounds int
+	Issues                    []QCVerdictIssueInput
+	Timestamp                 time.Time
 }
 
 // ProcessObservation is one worker process snapshot used for capacity alerts.
@@ -913,9 +922,11 @@ func (i *EventIngestor) ObserveBoardMessage(ctx context.Context, msg BoardMessag
 	}})
 }
 
-// RecordQCVerdict writes one per-round QC verdict summary into the journal. The event id is
-// derived deterministically from (run_id, node_addr, epoch, round), so redelivered or durably
-// replayed observations collapse onto a single journal entry.
+// RecordQCVerdict writes one per-round QC verdict summary into the journal. A producer-assigned
+// verdict identity maps deterministically to a journal id independent of currently retained
+// entries, so distinct same-epoch recovery attempts stay distinct while exact redelivery always
+// deduplicates. Legacy observations without a producer identity fall back to the
+// (run_id, node_addr, epoch, round) base id plus a content-hash suffix on collision.
 func (i *EventIngestor) RecordQCVerdict(ctx context.Context, ev QCVerdictEventInput) error {
 	runID := strings.TrimSpace(ev.RunID)
 	nodeAddr := strings.TrimSpace(ev.NodeAddr)
@@ -934,9 +945,233 @@ func (i *EventIngestor) RecordQCVerdict(ctx context.Context, ev QCVerdictEventIn
 	if issues == nil {
 		issues = []QCVerdictIssueInput{}
 	}
+	// Project the resolved namespace for consumers while keeping semantic replay comparison
+	// independent of mutable cache enrichment; a compatible namespace-enriched payload also keeps
+	// legacy content-suffix identities stable across mixed-version writers.
+	payloadInput := ev
+	payloadInput.Namespace = namespace
+	payload := mustJSON(qcVerdictEventData(runID, nodeAddr, payloadInput, issues))
+	baseID := fmt.Sprintf("evt_qcverdict_%s_%s_e%d_r%d", runID, nodeAddr, ev.Epoch, ev.Round)
+	candidate := mcpjournal.AppendEntry{
+		EventID:   baseID,
+		Name:      EventQCVerdict,
+		Namespace: namespace,
+		RunID:     runID,
+		NodeAddr:  nodeAddr,
+		Timestamp: ts.UTC(),
+		Data:      payload,
+	}
+	if verdictID := strings.TrimSpace(ev.VerdictID); verdictID != "" {
+		return i.appendProducerQCVerdictLocked(ctx, candidate, verdictID)
+	}
+	return i.appendLegacyQCVerdictLocked(ctx, candidate, baseID)
+}
+
+// maxLegacyVerdictScanPages covers the entire retained journal window: legacy entries persisted
+// before producer verdict ids have collision-suffixed ids derived from a namespace-enriched
+// payload, so replay must scan retained records and reconcile semantic equality before appending.
+const maxLegacyVerdictScanPages = (mcpjournal.MaxJournalEntries + mcpjournal.MaxPollEvents - 1) / mcpjournal.MaxPollEvents
+
+func (i *EventIngestor) appendProducerQCVerdictLocked(
+	ctx context.Context,
+	candidate mcpjournal.AppendEntry,
+	verdictID string,
+) error {
+	sum := sha256.Sum256([]byte(verdictID))
+	candidate.EventID += "_" + hex.EncodeToString(sum[:16])
+	resp, err := i.journal.Append(ctx, &mcpjournal.AppendReq{Entries: []mcpjournal.AppendEntry{candidate}})
+	if err != nil {
+		return err
+	}
+	return i.absorbAppendLocked(ctx, resp)
+}
+
+func (i *EventIngestor) appendLegacyQCVerdictLocked(
+	ctx context.Context,
+	candidate mcpjournal.AppendEntry,
+	baseID string,
+) error {
+	matched, epoch, found, err := i.findRetainedLegacyQCVerdictLocked(ctx, candidate, baseID)
+	if err != nil {
+		return err
+	}
+	if found {
+		return i.absorbAppendLocked(ctx, &mcpjournal.AppendResp{
+			Entries:      []mcpjournal.Entry{matched},
+			JournalEpoch: epoch,
+		})
+	}
+	resp, err := i.journal.Append(ctx, &mcpjournal.AppendReq{Entries: []mcpjournal.AppendEntry{candidate}})
+	if err != nil {
+		return err
+	}
+	if matched, ok := legacyQCVerdictMatchedEntry(resp, candidate, baseID); ok {
+		return i.reconcileMatchedLegacyQCVerdictLocked(ctx, resp, matched)
+	}
+	// The base id is occupied by a semantically different payload. A legacy content-suffixed
+	// record may have been inserted after our scan, so reconcile before allocating a new suffix.
+	if matched, epoch, found, err := i.findRetainedLegacyQCVerdictLocked(ctx, candidate, baseID); err != nil {
+		return err
+	} else if found {
+		return i.absorbAppendLocked(ctx, &mcpjournal.AppendResp{
+			Entries:      []mcpjournal.Entry{matched},
+			JournalEpoch: epoch,
+		})
+	}
+	sum := sha256.Sum256(candidate.Data)
+	candidate.EventID = baseID + "_" + hex.EncodeToString(sum[:8])
+	if resp, err = i.journal.Append(ctx, &mcpjournal.AppendReq{Entries: []mcpjournal.AppendEntry{candidate}}); err != nil {
+		return err
+	}
+	if matched, ok := legacyQCVerdictMatchedEntry(resp, candidate, baseID); ok {
+		return i.reconcileMatchedLegacyQCVerdictLocked(ctx, resp, matched)
+	}
+	// Reconcile against a legacy record inserted concurrently with the suffix append.
+	if matched, epoch, found, err := i.findRetainedLegacyQCVerdictLocked(ctx, candidate, baseID); err != nil {
+		return err
+	} else if found {
+		return i.absorbAppendLocked(ctx, &mcpjournal.AppendResp{
+			Entries:      []mcpjournal.Entry{matched},
+			JournalEpoch: epoch,
+		})
+	}
+	return i.absorbAppendLocked(ctx, resp)
+}
+
+func legacyQCVerdictMatchedEntry(
+	resp *mcpjournal.AppendResp,
+	candidate mcpjournal.AppendEntry,
+	baseID string,
+) (mcpjournal.Entry, bool) {
+	if resp == nil || len(resp.Entries) == 0 {
+		return mcpjournal.Entry{}, false
+	}
+	entry := resp.Entries[0]
+	if !legacyQCVerdictEntryMatches(entry, candidate, baseID) {
+		return mcpjournal.Entry{}, false
+	}
+	return entry, true
+}
+
+// reconcileMatchedLegacyQCVerdictLocked absorbs the append response for a semantically matched
+// legacy entry and catches the local mirror up when the ledger tail advanced past it concurrently
+// (for example a racing replica also appended a content-suffixed legacy record).
+func (i *EventIngestor) reconcileMatchedLegacyQCVerdictLocked(
+	ctx context.Context,
+	resp *mcpjournal.AppendResp,
+	entry mcpjournal.Entry,
+) error {
+	if err := i.absorbAppendLocked(ctx, resp); err != nil {
+		return err
+	}
+	if resp == nil || resp.Cursor == "" {
+		return nil
+	}
+	if parts, decodeErr := mcpjournal.DecodeCursor(resp.Cursor); decodeErr == nil && parts.Seq > entry.Seq {
+		return i.refreshLocked(ctx)
+	}
+	return nil
+}
+
+func (i *EventIngestor) findRetainedLegacyQCVerdictLocked(
+	ctx context.Context,
+	candidate mcpjournal.AppendEntry,
+	baseID string,
+) (mcpjournal.Entry, string, bool, error) {
+	head, err := i.journal.Query(ctx, &mcpjournal.QueryReq{})
+	if err != nil {
+		return mcpjournal.Entry{}, "", false, err
+	}
+	if head == nil || head.JournalEpoch == "" {
+		return mcpjournal.Entry{}, "", false, nil
+	}
+	cursor := mcpjournal.EncodeCursor(head.JournalEpoch, 0)
+	for page := 0; page < maxLegacyVerdictScanPages; page++ {
+		resp, err := i.journal.Query(ctx, &mcpjournal.QueryReq{
+			Cursor:    cursor,
+			MaxEvents: mcpjournal.MaxPollEvents,
+		})
+		if err != nil {
+			return mcpjournal.Entry{}, "", false, err
+		}
+		if resp == nil {
+			break
+		}
+		for _, entry := range resp.Entries {
+			if legacyQCVerdictEntryMatches(entry, candidate, baseID) {
+				return entry, resp.JournalEpoch, true, nil
+			}
+		}
+		if !resp.HasMore || resp.Cursor == "" || resp.Cursor == cursor {
+			break
+		}
+		cursor = resp.Cursor
+	}
+	return mcpjournal.Entry{}, "", false, nil
+}
+
+func legacyQCVerdictEntryMatches(entry mcpjournal.Entry, candidate mcpjournal.AppendEntry, baseID string) bool {
+	if entry.Name != EventQCVerdict || entry.RunID != candidate.RunID || entry.NodeAddr != candidate.NodeAddr {
+		return false
+	}
+	if entry.EventID != baseID && !isLegacyQCVerdictSuffixID(entry.EventID, baseID) {
+		return false
+	}
+	return qcVerdictPayloadSemanticallyEqual(entry.Data, candidate.Data)
+}
+
+// isLegacyQCVerdictSuffixID matches only the pre-upgrade collision suffix (16 lowercase hex chars
+// from sha256[:8]) and deliberately excludes producer-derived verdict ids (32 hex chars), which
+// identify distinct attempts and must never absorb a legacy observation.
+func isLegacyQCVerdictSuffixID(eventID, baseID string) bool {
+	suffix, ok := strings.CutPrefix(eventID, baseID+"_")
+	if !ok || len(suffix) != 16 {
+		return false
+	}
+	for _, r := range suffix {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// qcVerdictPayloadSemanticallyEqual compares two verdict payloads after dropping the mutable
+// namespace field: pre-upgrade entries resolved namespace from the observation cache while replay
+// derives it from the source event only.
+func qcVerdictPayloadSemanticallyEqual(left, right []byte) bool {
+	if bytes.Equal(left, right) {
+		return true
+	}
+	var l, r map[string]any
+	if json.Unmarshal(left, &l) != nil || json.Unmarshal(right, &r) != nil {
+		return false
+	}
+	delete(l, "namespace")
+	delete(r, "namespace")
+	ln, err := json.Marshal(l)
+	if err != nil {
+		return false
+	}
+	rn, err := json.Marshal(r)
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(ln, rn)
+}
+
+// qcVerdictEventData builds the journal payload from immutable source-event fields plus the
+// resolved namespace projected for consumers. Replay comparison in qcVerdictPayloadSemanticallyEqual
+// ignores namespace, so mutable cache enrichment between redeliveries cannot turn an exact replay
+// into a distinct event.
+func qcVerdictEventData(
+	runID, nodeAddr string,
+	ev QCVerdictEventInput,
+	issues []QCVerdictIssueInput,
+) map[string]any {
 	data := map[string]any{
 		"run_id":        runID,
-		"namespace":     namespace,
+		"namespace":     strings.TrimSpace(ev.Namespace),
 		"node_addr":     nodeAddr,
 		"epoch":         ev.Epoch,
 		"round":         ev.Round,
@@ -955,15 +1190,13 @@ func (i *EventIngestor) RecordQCVerdict(ctx context.Context, ev QCVerdictEventIn
 	if len(ev.TriageDowngradedIDs) > 0 {
 		data["triage_downgraded_ids"] = append([]string(nil), ev.TriageDowngradedIDs...)
 	}
-	return i.appendLocked(ctx, []mcpjournal.AppendEntry{{
-		EventID:   fmt.Sprintf("evt_qcverdict_%s_%s_e%d_r%d", runID, nodeAddr, ev.Epoch, ev.Round),
-		Name:      EventQCVerdict,
-		Namespace: namespace,
-		RunID:     runID,
-		NodeAddr:  nodeAddr,
-		Timestamp: ts.UTC(),
-		Data:      mustJSON(data),
-	}})
+	if ev.QCCircuitBroken {
+		data["qc_circuit_broken"] = true
+	}
+	if ev.ConsecutivePedanticRounds > 0 {
+		data["consecutive_pedantic_rounds"] = ev.ConsecutivePedanticRounds
+	}
+	return data
 }
 
 // workerEventProjection maps a registry lifecycle kind onto its SEP-3415 event name and the

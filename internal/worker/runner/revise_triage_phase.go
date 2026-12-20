@@ -3,6 +3,7 @@ package runner
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -25,7 +26,8 @@ const (
 )
 
 type reviseTriageGateResult struct {
-	emitted bool
+	emitted     bool
+	allPedantic bool
 }
 
 func isReviseQCDecision(decision string) bool {
@@ -65,17 +67,30 @@ func (r *WorkerRunner) resolveReviseTriageGateConfig(st *runState) (reviseTriage
 
 func (r *WorkerRunner) runReviseTriageGate(ctx context.Context, st *runState, qcRes *session.QCResult) (reviseTriageGateResult, error) {
 	if st == nil || qcRes == nil || !isReviseQCDecision(qcRes.Verdict.Decision) {
+		if st != nil {
+			st.syncPedanticCircuitStateFromLedger()
+			if resetErr := r.resetConsecutivePedanticQCRounds(ctx, st); resetErr != nil {
+				return reviseTriageGateResult{}, resetErr
+			}
+		}
 		return reviseTriageGateResult{}, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return reviseTriageGateResult{}, err
 	}
+	st.syncPedanticCircuitStateFromLedger()
 	blockers := st.qcLedger.OpenBlockerIssuesSnapshot()
 	if len(blockers) == 0 {
+		if resetErr := r.resetConsecutivePedanticQCRounds(ctx, st); resetErr != nil {
+			return reviseTriageGateResult{}, resetErr
+		}
 		return reviseTriageGateResult{}, nil
 	}
 	cfg, ok := r.resolveReviseTriageGateConfig(st)
 	if !ok {
+		if resetErr := r.resetConsecutivePedanticQCRounds(ctx, st); resetErr != nil {
+			return reviseTriageGateResult{}, resetErr
+		}
 		return reviseTriageGateResult{}, nil
 	}
 	triageCtx, cancel := context.WithTimeout(ctx, cfg.timeout)
@@ -94,17 +109,30 @@ func (r *WorkerRunner) runReviseTriageGate(ctx context.Context, st *runState, qc
 			return reviseTriageGateResult{}, parentErr
 		}
 		st.emitReviseTriageWarning("revise triage failed, keeping blockers: " + err.Error())
+		if resetErr := r.resetConsecutivePedanticQCRounds(ctx, st); resetErr != nil {
+			return reviseTriageGateResult{}, resetErr
+		}
 		return reviseTriageGateResult{}, nil
 	}
 	if parentErr := ctx.Err(); parentErr != nil {
 		return reviseTriageGateResult{}, parentErr
 	}
+	return r.applyReviseTriageAssessment(ctx, st, qcRes, cfg, blockers, assessment)
+}
+
+func (r *WorkerRunner) applyReviseTriageAssessment(ctx context.Context, st *runState, qcRes *session.QCResult, cfg reviseTriageGateConfig, blockers []session.QCIssue, assessment ReviseTriageAssessment) (reviseTriageGateResult, error) {
 	downgrades, valid := validateReviseTriageAssessment(assessment, blockers)
 	if !valid {
 		st.emitReviseTriageWarning("revise triage returned an invalid assessment, keeping blockers")
+		if resetErr := r.resetConsecutivePedanticQCRounds(ctx, st); resetErr != nil {
+			return reviseTriageGateResult{}, resetErr
+		}
 		return reviseTriageGateResult{}, nil
 	}
 	if len(downgrades) == 0 {
+		if resetErr := r.resetConsecutivePedanticQCRounds(ctx, st); resetErr != nil {
+			return reviseTriageGateResult{}, resetErr
+		}
 		return reviseTriageGateResult{}, nil
 	}
 	downgradedIDs := make([]string, 0, len(downgrades))
@@ -116,20 +144,91 @@ func (r *WorkerRunner) runReviseTriageGate(ctx context.Context, st *runState, qc
 		downgradedIDs = append(downgradedIDs, decision.IssueID)
 	}
 	if len(downgradedIDs) == 0 {
+		if resetErr := r.resetConsecutivePedanticQCRounds(ctx, st); resetErr != nil {
+			return reviseTriageGateResult{}, resetErr
+		}
 		return reviseTriageGateResult{}, nil
+	}
+	remaining := st.qcLedger.OpenBlockerIssuesSnapshot()
+	allPedantic := len(remaining) == 0
+	previousConsecutive := st.consecutivePedanticQCRounds
+	wasBroken := st.qcCircuitBroken
+	if allPedantic {
+		st.consecutivePedanticQCRounds++
+		if cfg.settings.MaxConsecutivePedanticRounds > 0 &&
+			st.consecutivePedanticQCRounds >= cfg.settings.MaxConsecutivePedanticRounds {
+			st.qcCircuitBroken = true
+		}
+	} else {
+		st.consecutivePedanticQCRounds = 0
+	}
+	if st.qcLedger != nil {
+		st.qcLedger.SetPedanticCircuitState(st.consecutivePedanticQCRounds, st.qcCircuitBroken)
 	}
 	if persistErr := r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger); persistErr != nil {
 		return reviseTriageGateResult{}, persistErr
 	}
+	if st.qcCircuitBroken && !wasBroken {
+		qcRes.Verdict.Summary = fmt.Sprintf(
+			"QC circuit breaker tripped after %d consecutive all-pedantic rounds; skipping further QC rounds",
+			st.consecutivePedanticQCRounds,
+		)
+		if tripErr := r.persistPedanticCircuitCheckpoint(ctx, st, "QC circuit breaker tripped", "skip further QC rounds; run gatekeepers"); tripErr != nil {
+			return reviseTriageGateResult{}, tripErr
+		}
+	} else if st.consecutivePedanticQCRounds != previousConsecutive {
+		completed := fmt.Sprintf("QC pedantic round streak updated to %d", st.consecutivePedanticQCRounds)
+		if streakErr := r.persistPedanticCircuitCheckpoint(ctx, st, completed, "continue QC enforcement"); streakErr != nil {
+			return reviseTriageGateResult{}, streakErr
+		}
+	}
 	st.recordReviseTriageProjection(downgradedIDs)
-	remaining := st.qcLedger.OpenBlockerIssuesSnapshot()
-	if len(remaining) == 0 {
+	if allPedantic {
 		qcRes.Verdict.Decision = "pass"
 	} else {
 		qcRes.OpenIssues = remaining
 	}
 	st.emitQCVerdictSummary(qcRes.Verdict, st.qcLedger.OpenIssuesSnapshot())
-	return reviseTriageGateResult{emitted: true}, nil
+	return reviseTriageGateResult{emitted: true, allPedantic: allPedantic}, nil
+}
+
+func (r *WorkerRunner) persistPedanticCircuitCheckpoint(ctx context.Context, st *runState, completed, nextSteps string) error {
+	if st == nil || st.saveCheckpoint == nil {
+		return nil
+	}
+	diary := effectiveCheckpointDiary(st.lastDiary, completed, nextSteps)
+	if _, err := st.saveCheckpoint(ctx, diary); err != nil {
+		return fmt.Errorf("worker runner: persist QC pedantic circuit checkpoint: %w", err)
+	}
+	return nil
+}
+
+func (r *WorkerRunner) resetConsecutivePedanticQCRounds(ctx context.Context, st *runState) error {
+	if st == nil || st.consecutivePedanticQCRounds == 0 {
+		return nil
+	}
+	st.consecutivePedanticQCRounds = 0
+	if st.qcLedger != nil {
+		st.qcLedger.SetPedanticCircuitState(0, st.qcCircuitBroken)
+	}
+	if err := r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger); err != nil {
+		return err
+	}
+	return r.persistPedanticCircuitCheckpoint(ctx, st, "QC pedantic round streak reset", "continue QC enforcement")
+}
+
+func (s *runState) syncPedanticCircuitStateFromLedger() {
+	if s == nil || s.qcLedger == nil {
+		return
+	}
+	if s.consecutivePedanticQCRounds != 0 || s.qcCircuitBroken {
+		return
+	}
+	consecutive, broken := s.qcLedger.PedanticCircuitState()
+	if consecutive > 0 || broken {
+		s.consecutivePedanticQCRounds = consecutive
+		s.qcCircuitBroken = broken
+	}
 }
 
 func (r *WorkerRunner) buildReviseTriageInput(ctx context.Context, st *runState, cfg reviseTriageGateConfig, blockers []session.QCIssue) ReviseTriagePromptInput {

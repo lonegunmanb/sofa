@@ -353,6 +353,10 @@ func (r *WorkerRunner) runQCRoundPhase(ctx context.Context, st *runState) (NodeO
 	if st.req.Worker.QC == nil || len(st.qcCriteria) == 0 {
 		return NodeOutcome{}, loopNext, nil
 	}
+	st.syncPedanticCircuitStateFromLedger()
+	if st.qcCircuitBroken {
+		return r.skipQCRoundForCircuitBreaker(st), loopNext, nil
+	}
 	st.refreshBoard()
 	st.qcRound++
 	st.qcLedger.SetCurrentRound(st.qcRound)
@@ -399,7 +403,27 @@ func (r *WorkerRunner) runQCRoundPhase(ctx context.Context, st *runState) (NodeO
 	if !isReviseQCDecision(qcRes.Verdict.Decision) {
 		return NodeOutcome{}, loopNext, nil
 	}
+	if !gateResult.allPedantic {
+		if resetErr := r.resetConsecutivePedanticQCRounds(ctx, st); resetErr != nil {
+			outcome, failErr := failedOutcome(resetErr)
+			return outcome, loopReturn, failErr
+		}
+	}
 	return r.handleQCRevise(ctx, st, qcRes)
+}
+
+func (r *WorkerRunner) skipQCRoundForCircuitBreaker(st *runState) NodeOutcome {
+	st.refreshBoard()
+	st.qcRound++
+	st.qcLedger.SetCurrentRound(st.qcRound)
+	st.resetQCVerdictTriageProjection()
+	verdict := session.QCVerdict{
+		Decision: "pass",
+		Summary: fmt.Sprintf("QC circuit breaker active after %d consecutive all-pedantic rounds; skipped QC round",
+			st.consecutivePedanticQCRounds),
+	}
+	st.emitQCVerdictSummary(verdict, st.qcLedger.OpenIssuesSnapshot())
+	return NodeOutcome{}
 }
 
 func (r *WorkerRunner) buildFreshQCOverride(ctx context.Context, st *runState) (string, error) {

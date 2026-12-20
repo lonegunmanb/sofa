@@ -1950,6 +1950,12 @@ func applyQCReviseTriageFields(raw cty.Value, spec *workerspec.QCReviseTriageSpe
 	} else if ok {
 		spec.MaxOutputTokens = tokens
 	}
+	if rounds, ok, err := optionalQCReviseTriageTokens(raw, "max_consecutive_pedantic_rounds", scope); err != nil {
+		return err
+	} else if ok {
+		spec.MaxConsecutivePedanticRounds = rounds
+		spec.MaxConsecutivePedanticRoundsSet = true
+	}
 	if guidance, ok, err := optionalQCReviseTriageString(raw, "guidance", scope); err != nil {
 		return err
 	} else if ok {

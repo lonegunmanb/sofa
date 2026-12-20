@@ -230,3 +230,29 @@ func TestReaperGoroutineEvictsExpiredSessions(t *testing.T) {
 	require.Eventually(t, func() bool { return h.SessionCount() == 0 }, 10*time.Second, 5*time.Millisecond,
 		"the reaper tick must evict a session that expired long before the test started")
 }
+
+// TestLateInitializedNotificationNeverResurrectsDeletedSession pins the race behind a DELETE-terminated
+// session reappearing in the registry: the SDK answers notifications/initialized with 202 before
+// dispatching it asynchronously, so DELETE can drop the record first; the late callback must enrich
+// only an existing record instead of recreating a dead session.
+func TestLateInitializedNotificationNeverResurrectsDeletedSession(t *testing.T) {
+	h, ts := newSessionTestHandler(t)
+	sessionID := initializeOnly(t, ts)
+	require.Equal(t, 1, h.SessionCount())
+
+	h.dropSession(sessionID)
+	require.Equal(t, 0, h.SessionCount())
+
+	closed := h.enrichInitializedSession(sessionID, nil, "principal-late", "late-client")
+	assert.False(t, closed, "the handler is still running")
+	assert.Equal(t, 0, h.SessionCount(), "a late initialized notification must not resurrect a deleted session")
+
+	sessionID = initializeOnly(t, ts)
+	require.Equal(t, 1, h.SessionCount())
+	closed = h.enrichInitializedSession(sessionID, nil, "principal-ok", "client-ok")
+	assert.False(t, closed)
+	info, ok := h.SessionInfo(sessionID)
+	require.True(t, ok)
+	assert.Equal(t, "principal-ok", info.Principal)
+	assert.Equal(t, "client-ok", info.Client)
+}

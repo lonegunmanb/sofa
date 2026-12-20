@@ -166,10 +166,15 @@ type runState struct {
 	directive             *ArbitrationResumeDirective
 	approveE2             bool
 	restoredCheckpointSeq uint64
-	diaryContext          string
-	recoveredQCPrompt     string
-	recentDiaries         []session.TimelineCheckpoint
-	recentDiarySeq        uint64
+	// recoveredPedanticCircuit* carry the QC circuit-breaker state embedded in the restored
+	// checkpoint record so a replacement with a fresh control plane does not lose it.
+	hasRecoveredPedanticCircuit  bool
+	recoveredConsecutivePedantic int
+	recoveredQCCircuitBroken     bool
+	diaryContext                 string
+	recoveredQCPrompt            string
+	recentDiaries                []session.TimelineCheckpoint
+	recentDiarySeq               uint64
 
 	arbitrationExecuted         bool
 	forceFreshNextQC            bool
@@ -223,6 +228,8 @@ type runState struct {
 	qcVerdictOriginalDecision    string
 	qcVerdictTriagedDowngrades   int
 	qcVerdictTriageDowngradedIDs []string
+	consecutivePedanticQCRounds  int
+	qcCircuitBroken              bool
 
 	workLayout            sandboxruntime.SessionMountLayout
 	workContainerToolsDir string
@@ -589,6 +596,7 @@ func (r *WorkerRunner) recoverRunCheckpoint(ctx context.Context, req NodeExecuti
 	switch {
 	case recErr == nil:
 		st.restoredCheckpointSeq = recRes.Record.Seq
+		applyCheckpointPedanticCircuit(st, req.Epoch, recRes.Record)
 		st.diaryContext = recRes.DiaryPromptContext
 		st.seedRecentDiariesFromRecords(recRes.ChronologicalDiaries)
 	case errors.Is(recErr, checkpoint.ErrNoAlignedCheckpoint):
@@ -609,6 +617,18 @@ func (r *WorkerRunner) recoverRunCheckpoint(ctx context.Context, req NodeExecuti
 	return nil
 }
 
+// applyCheckpointPedanticCircuit captures QC breaker state embedded in a restored
+// checkpoint record, but only for same-epoch recovery; cross-epoch records must not
+// carry breaker verdicts into the new epoch.
+func applyCheckpointPedanticCircuit(st *runState, reqEpoch uint64, rec checkpoint.CheckpointRecord) {
+	if rec.Epoch != reqEpoch {
+		return
+	}
+	st.hasRecoveredPedanticCircuit = true
+	st.recoveredConsecutivePedantic = rec.ConsecutivePedanticRounds
+	st.recoveredQCCircuitBroken = rec.QCCircuitBroken
+}
+
 func (r *WorkerRunner) restoreQCLedgerSnapshot(ctx context.Context, st *runState) error {
 	if st.qcLedger == nil {
 		return nil
@@ -618,10 +638,33 @@ func (r *WorkerRunner) restoreQCLedgerSnapshot(ctx context.Context, st *runState
 		return snapErr
 	}
 	if len(snapBytes) == 0 {
-		return nil
+		return r.restoreRecoveredPedanticCircuit(ctx, st)
 	}
 	if restErr := st.qcLedger.Restore(snapBytes); restErr != nil {
 		return restErr
+	}
+	st.consecutivePedanticQCRounds, st.qcCircuitBroken = st.qcLedger.PedanticCircuitState()
+	return nil
+}
+
+// restoreRecoveredPedanticCircuit rehydrates breaker state embedded in the restored checkpoint
+// record when a replacement worker starts with a fresh control plane (no ledger snapshot). The
+// state is persisted immediately so later checkpoint mirrors keep carrying it.
+func (r *WorkerRunner) restoreRecoveredPedanticCircuit(ctx context.Context, st *runState) error {
+	if !st.hasRecoveredPedanticCircuit {
+		return nil
+	}
+	if st.recoveredConsecutivePedantic < 0 {
+		return fmt.Errorf("worker runner: restored checkpoint carries negative consecutive_pedantic_rounds %d", st.recoveredConsecutivePedantic)
+	}
+	if st.recoveredConsecutivePedantic == 0 && !st.recoveredQCCircuitBroken {
+		return nil
+	}
+	st.qcLedger.SetPedanticCircuitState(st.recoveredConsecutivePedantic, st.recoveredQCCircuitBroken)
+	st.consecutivePedanticQCRounds = st.recoveredConsecutivePedantic
+	st.qcCircuitBroken = st.recoveredQCCircuitBroken
+	if err := r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger); err != nil {
+		return err
 	}
 	return nil
 }

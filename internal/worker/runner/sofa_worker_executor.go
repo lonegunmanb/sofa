@@ -1549,6 +1549,16 @@ func (c *attemptScopedControlPlane) mirrorCheckpoint(ctx context.Context, seq ui
 		}
 		record.ArtifactsSnapshot = &snapshot
 	}
+	qcSnap, err := c.LoadQCLedgerSnapshot(ctx)
+	if err != nil {
+		return fmt.Errorf("sofa executor: load qc ledger snapshot for checkpoint %d: %w", seq, err)
+	}
+	consecutive, broken, stateErr := session.PedanticCircuitStateFromSnapshot(qcSnap)
+	if stateErr != nil {
+		return fmt.Errorf("sofa executor: decode qc ledger circuit state for checkpoint %d: %w", seq, stateErr)
+	}
+	record.ConsecutivePedanticRounds = consecutive
+	record.QCCircuitBroken = broken
 	data, err := json.Marshal(record)
 	if err != nil {
 		return fmt.Errorf("sofa executor: encode checkpoint %d: %w", seq, err)

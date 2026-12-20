@@ -91,6 +91,11 @@ type CheckpointRecord struct {
 	ArtifactsSnapshot *blob.ObjectMeta `json:"artifacts_snapshot,omitempty"`
 	Diary             DiaryInput       `json:"diary"`
 	Status            Status           `json:"status"`
+	// ConsecutivePedanticRounds carries the QC circuit-breaker streak earned in this epoch so a
+	// same-epoch replacement worker can resume it without a shared control plane.
+	ConsecutivePedanticRounds int `json:"consecutive_pedantic_rounds,omitempty"`
+	// QCCircuitBroken carries the tripped QC circuit-breaker flag across same-epoch recovery.
+	QCCircuitBroken bool `json:"qc_circuit_broken,omitempty"`
 }
 
 // CheckpointEnvelope is the domain-neutral spelling of CheckpointRecord.

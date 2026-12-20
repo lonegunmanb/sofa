@@ -92,15 +92,16 @@ func applyQCContextWindow(effective *EffectiveSessionSettings, worker Config, qc
 // revise-triage judge. Settings inherit revise_triage -> qc -> worker; they never inherit
 // from qc.arbitrator.
 type ReviseTriageSettings struct {
-	Enabled             bool
-	ModelProvider       string
-	ModelProviderScoped bool
-	Model               string
-	ReasoningEffort     string
-	Timeout             time.Duration
-	MaxOutputTokens     int
-	Guidance            string
-	Configured          bool
+	Enabled                      bool
+	ModelProvider                string
+	ModelProviderScoped          bool
+	Model                        string
+	ReasoningEffort              string
+	Timeout                      time.Duration
+	MaxOutputTokens              int
+	MaxConsecutivePedanticRounds int
+	Guidance                     string
+	Configured                   bool
 }
 
 // EffectiveReviseTriageSettings resolves and validates the effective revise-triage
@@ -110,13 +111,14 @@ type ReviseTriageSettings struct {
 func EffectiveReviseTriageSettings(worker Config) (ReviseTriageSettings, error) {
 	base := EffectiveQCSettings(worker)
 	settings := ReviseTriageSettings{
-		Enabled:             worker.QC != nil && worker.QC.ReviseTriage != nil,
-		ModelProvider:       base.ModelProvider,
-		ModelProviderScoped: base.ModelProviderScoped,
-		Model:               base.Model,
-		ReasoningEffort:     base.ReasoningEffort,
-		Timeout:             DefaultReviseTriageTimeout,
-		MaxOutputTokens:     DefaultReviseTriageMaxOutputTokens,
+		Enabled:                      worker.QC != nil && worker.QC.ReviseTriage != nil,
+		ModelProvider:                base.ModelProvider,
+		ModelProviderScoped:          base.ModelProviderScoped,
+		Model:                        base.Model,
+		ReasoningEffort:              base.ReasoningEffort,
+		Timeout:                      DefaultReviseTriageTimeout,
+		MaxOutputTokens:              DefaultReviseTriageMaxOutputTokens,
+		MaxConsecutivePedanticRounds: DefaultMaxConsecutivePedanticRounds,
 	}
 	if worker.QC == nil || worker.QC.ReviseTriage == nil {
 		return settings, nil
@@ -130,6 +132,7 @@ func EffectiveReviseTriageSettings(worker Config) (ReviseTriageSettings, error) 
 	if rt.MaxOutputTokens > 0 {
 		settings.MaxOutputTokens = rt.MaxOutputTokens
 	}
+	settings.MaxConsecutivePedanticRounds = rt.EffectiveMaxConsecutivePedanticRounds()
 	if strings.TrimSpace(rt.Model) != "" {
 		settings.Model = strings.TrimSpace(rt.Model)
 	}

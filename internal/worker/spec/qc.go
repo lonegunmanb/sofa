@@ -19,13 +19,14 @@ const (
 	DefaultMaxGatekeeperReworks   = 3
 	DefaultMaxQCNegotiationRounds = 10
 
-	DefaultReviseTriageTimeout         = 60 * time.Second
-	MinReviseTriageTimeout             = 5 * time.Second
-	MaxReviseTriageTimeout             = 5 * time.Minute
-	DefaultReviseTriageMaxOutputTokens = 2048
-	MinReviseTriageMaxOutputTokens     = 256
-	MaxReviseTriageMaxOutputTokens     = 16384
-	defaultReviseTriageTimeoutText     = "60s"
+	DefaultReviseTriageTimeout          = 60 * time.Second
+	MinReviseTriageTimeout              = 5 * time.Second
+	MaxReviseTriageTimeout              = 5 * time.Minute
+	DefaultReviseTriageMaxOutputTokens  = 2048
+	MinReviseTriageMaxOutputTokens      = 256
+	MaxReviseTriageMaxOutputTokens      = 16384
+	DefaultMaxConsecutivePedanticRounds = 2
+	defaultReviseTriageTimeoutText      = "60s"
 )
 
 var (
@@ -59,12 +60,13 @@ var (
 )
 
 var reviseTriageAllowedAttrs = map[string]struct{}{
-	"model_provider":    {},
-	"model":             {},
-	"reasoning_effort":  {},
-	"timeout":           {},
-	"max_output_tokens": {},
-	"guidance":          {},
+	"model_provider":                  {},
+	"model":                           {},
+	"reasoning_effort":                {},
+	"timeout":                         {},
+	"max_output_tokens":               {},
+	"guidance":                        {},
+	"max_consecutive_pedantic_rounds": {},
 }
 
 // QCReviseTriageSpec is the decoded `qc { revise_triage { ... } }` block. A nil pointer on
@@ -77,6 +79,11 @@ type QCReviseTriageSpec struct {
 	Timeout          string
 	MaxOutputTokens  int
 	Guidance         string
+	// MaxConsecutivePedanticRounds is the circuit-breaker threshold; 0 disables it.
+	MaxConsecutivePedanticRounds int
+	// MaxConsecutivePedanticRoundsSet distinguishes an explicit 0 from legacy payloads
+	// that omitted the attribute.
+	MaxConsecutivePedanticRoundsSet bool
 	// GuidanceSensitive records that the guidance attribute carried a sensitive mark
 	// so plan display and dynamic shard export never disclose its value.
 	GuidanceSensitive bool
@@ -85,9 +92,10 @@ type QCReviseTriageSpec struct {
 // DefaultQCReviseTriageSpec returns the decoded defaults for a configured `revise_triage {}`.
 func DefaultQCReviseTriageSpec() *QCReviseTriageSpec {
 	return &QCReviseTriageSpec{
-		ModelProvider:   cty.NullVal(cty.EmptyObject),
-		Timeout:         defaultReviseTriageTimeoutText,
-		MaxOutputTokens: DefaultReviseTriageMaxOutputTokens,
+		ModelProvider:                cty.NullVal(cty.EmptyObject),
+		Timeout:                      defaultReviseTriageTimeoutText,
+		MaxOutputTokens:              DefaultReviseTriageMaxOutputTokens,
+		MaxConsecutivePedanticRounds: DefaultMaxConsecutivePedanticRounds,
 	}
 }
 
@@ -142,7 +150,25 @@ func ValidateQCReviseTriageSpec(spec *QCReviseTriageSpec) error {
 	if tokens < MinReviseTriageMaxOutputTokens || tokens > MaxReviseTriageMaxOutputTokens {
 		return fail("qc revise_triage max_output_tokens must be between 256 and 16384")
 	}
+	if spec.MaxConsecutivePedanticRounds < 0 {
+		return fail("qc revise_triage max_consecutive_pedantic_rounds must be non-negative")
+	}
 	return nil
+}
+
+// EffectiveMaxConsecutivePedanticRounds resolves the circuit-breaker threshold, defaulting
+// omitted or legacy payload values to DefaultMaxConsecutivePedanticRounds.
+func (s *QCReviseTriageSpec) EffectiveMaxConsecutivePedanticRounds() int {
+	if s == nil {
+		return DefaultMaxConsecutivePedanticRounds
+	}
+	if s.MaxConsecutivePedanticRoundsSet {
+		return s.MaxConsecutivePedanticRounds
+	}
+	if s.MaxConsecutivePedanticRounds > 0 {
+		return s.MaxConsecutivePedanticRounds
+	}
+	return DefaultMaxConsecutivePedanticRounds
 }
 
 type QCConfig struct {
@@ -543,6 +569,9 @@ func decodeQCReviseTriage(block *golden.HclBlock, ctx *hcl.EvalContext, deferred
 	if err := decoder.decodeMaxTokens(&result.MaxOutputTokens); err != nil {
 		return nil, err
 	}
+	if err := decoder.decodeMaxConsecutivePedanticRounds(&result.MaxConsecutivePedanticRounds, &result.MaxConsecutivePedanticRoundsSet); err != nil {
+		return nil, err
+	}
 	if err := decoder.decodeStringAttr("model", &result.Model, nil); err != nil {
 		return nil, err
 	}
@@ -627,6 +656,24 @@ func (d *reviseTriageDecoder) decodeMaxTokens(dst *int) error {
 		return err
 	}
 	*dst = tokens
+	return nil
+}
+
+func (d *reviseTriageDecoder) decodeMaxConsecutivePedanticRounds(dst *int, set *bool) error {
+	attr, err := d.eval("max_consecutive_pedantic_rounds")
+	if err != nil || !attr.present || attr.unknown || attr.value == cty.NilVal {
+		return err
+	}
+	unmarked, _ := attr.value.UnmarkDeep()
+	rounds, err := ctyToWholeInt(unmarked, "qc revise_triage max_consecutive_pedantic_rounds")
+	if err != nil {
+		return err
+	}
+	if rounds < 0 {
+		return fail("qc revise_triage max_consecutive_pedantic_rounds must be non-negative")
+	}
+	*dst = rounds
+	*set = true
 	return nil
 }
 

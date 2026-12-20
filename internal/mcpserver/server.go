@@ -232,18 +232,29 @@ func (h *Handler) onInitialized(ctx context.Context, req *mcp.InitializedRequest
 		client = session.SanitizeClientName(params.ClientInfo.Name)
 	}
 	principal := PrincipalFromContext(ctx)
+	closed := h.enrichInitializedSession(id, req.Session, principal, client)
+	if closed {
+		_ = req.Session.Close()
+	}
+}
 
+// enrichInitializedSession updates the session that registerSession created at the HTTP boundary.
+// The SDK dispatches notifications/initialized asynchronously, so the notification can arrive after
+// the client already terminated the session with DELETE or the idle reaper evicted it; a missing
+// record must stay missing rather than resurrecting the dead session. It reports whether the handler
+// is shutting down so the caller can close the SDK session.
+func (h *Handler) enrichInitializedSession(id string, sdkSession *mcp.ServerSession, principal, client string) bool {
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	record, ok := h.sessions[id]
 	if !ok {
-		record = &sessionRecord{cancels: make(map[uint64]context.CancelFunc)}
-		h.sessions[id] = record
+		return h.closed
 	}
 	closed := h.closed
 	if closed {
 		delete(h.sessions, id)
 	}
-	record.session = req.Session
+	record.session = sdkSession
 	record.lastSeen = time.Now()
 	if principal != "" {
 		record.principal = principal
@@ -251,11 +262,7 @@ func (h *Handler) onInitialized(ctx context.Context, req *mcp.InitializedRequest
 	if client != "" {
 		record.client = client
 	}
-	h.mu.Unlock()
-
-	if closed {
-		_ = req.Session.Close()
-	}
+	return closed
 }
 
 // ServeHTTP serves the Streamable HTTP transport, tracking session lifetime and refusing traffic

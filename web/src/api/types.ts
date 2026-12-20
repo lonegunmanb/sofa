@@ -665,6 +665,8 @@ export interface QCRoundVerdictSummary {
   original_decision?: string
   triaged_downgrades?: number
   triage_downgraded_ids?: string[]
+  qc_circuit_broken?: boolean
+  consecutive_pedantic_rounds?: number
 }
 
 export type SessionPhase = 'work' | 'gatekeeper' | 'qc'
