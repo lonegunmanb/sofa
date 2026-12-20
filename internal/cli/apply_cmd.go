@@ -141,6 +141,7 @@ func loadApplyPlan(ctx context.Context, args []string, opts Options, bindings []
 	if len(bindings) > 0 {
 		return nil, &usageError{err: errors.New("-var and -var-file cannot be used when applying a prebuilt .sofaplan file")}
 	}
+	//nolint:gosec // G304: resolvedTarget is the operator-selected apply target path
 	planBytes, err := os.ReadFile(resolvedTarget)
 	if err != nil {
 		return nil, fmt.Errorf("read plan file %q: %w", resolvedTarget, err)
@@ -324,6 +325,7 @@ func writeCompiledArchive(
 
 // hashFileSHA256 renders the lowercase hex digest of a file without reading it all into memory.
 func hashFileSHA256(path string) (string, error) {
+	//nolint:gosec // G304: path is the internal temporary archive path created by the apply command
 	f, err := os.Open(path)
 	if err != nil {
 		return "", fmt.Errorf("open %q for hashing: %w", path, err)
@@ -342,7 +344,9 @@ func seedExistingPluginLock(dstStateDir, configDir, workingDir string) {
 		candidates = append(candidates, filepath.Join(workingDir, ".sofa", harness.LockFileName))
 	}
 	for _, cand := range candidates {
+		//nolint:gosec // G304: candidate lock files are resolved under the project configuration/working directories
 		if data, err := os.ReadFile(cand); err == nil && len(data) > 0 {
+			//nolint:gosec // G703: dstStateDir is an internally managed project state directory
 			_ = os.WriteFile(filepath.Join(dstStateDir, harness.LockFileName), data, 0o600)
 			return
 		}

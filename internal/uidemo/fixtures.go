@@ -194,6 +194,7 @@ func makeRichHarnessSummary() *run.ResolvedHarnessSummary {
 }
 
 func makeRichProviderSummary() *run.ResolvedProviderSummary {
+	//nolint:gosec // G101: APIKeyRef is an env/secret reference name, not a credential value
 	return &run.ResolvedProviderSummary{
 		Address:   "model_provider.anthropic",
 		Type:      "anthropic",

@@ -94,6 +94,7 @@ func buildDivergeRequest(command *cobra.Command, fl divergeFlags, opts Options) 
 	}
 	overrideBody := ""
 	if path := strings.TrimSpace(fl.overrideFile); path != "" {
+		//nolint:gosec // G304: path is the operator-selected --override-file input
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			return nil, &usageError{err: fmt.Errorf("read override file %q: %w", path, err)}

@@ -105,6 +105,7 @@ func readConfigSourceFiles(ctx context.Context, absoluteDir string) ([]SourceFil
 		}
 
 		path := filepath.Join(absoluteDir, entry.Name())
+		//nolint:gosec // G304: path is a regular *.sofa.hcl entry discovered inside the configuration directory
 		source, err := os.ReadFile(path)
 		if err != nil {
 			return nil, fmt.Errorf("read configuration file %s: %w", path, err)

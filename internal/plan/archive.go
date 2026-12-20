@@ -529,7 +529,7 @@ func readZipEntryBounded(f *zip.File, maxBytes int64) ([]byte, error) {
 }
 
 func extractBundleEntries(extractDir string, bundleEntries []archiveEntry, lockBytes []byte, hasLock bool) error {
-	if err := os.MkdirAll(extractDir, 0o755); err != nil {
+	if err := os.MkdirAll(extractDir, 0o750); err != nil {
 		return fmt.Errorf("create extract directory: %w", err)
 	}
 	root, err := os.OpenRoot(extractDir)
@@ -646,7 +646,10 @@ func collectBundleEntries(planned *Plan, source ArchiveSource) ([]archiveEntry, 
 		bundleDirs[d] = true
 	}
 
-	activePrefixes := collectDeclaredModuleRelDirs(planned, source.ConfigDir, source.ModulesDir)
+	activePrefixes, err := collectDeclaredModuleRelDirs(planned, source.ConfigDir, source.ModulesDir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("collect declared modules: %w", err)
+	}
 	if len(activePrefixes) > 0 && strings.TrimSpace(source.ModulesDir) != "" {
 		info, statErr := os.Stat(source.ModulesDir)
 		switch {
@@ -714,55 +717,120 @@ func isSofaVarsFile(fileName string) bool {
 // that exists under modulesDir, recursively. This keeps conditionally inactive
 // (e.g. for_each = []) modules available for a later server-side fork while still
 // excluding undeclared orphan cache directories.
-func collectDeclaredModuleRelDirs(planned *Plan, configDir, modulesDir string) map[string]struct{} {
+type pendingModuleScan struct {
+	root       *os.Root
+	dirRel     string
+	staticAddr string
+}
+
+var errSkipDeclaredModule = errors.New("declared module directory is not bundled")
+
+func collectDeclaredModuleRelDirs(planned *Plan, configDir, modulesDir string) (map[string]struct{}, error) {
 	active := collectActiveModuleRelDirs(planned)
 	if strings.TrimSpace(configDir) == "" || strings.TrimSpace(modulesDir) == "" {
-		return active
+		return active, nil
 	}
 	if active == nil {
 		active = make(map[string]struct{})
 	}
 
-	type pendingScan struct {
-		dir        string
-		staticAddr string
+	configRoot, err := os.OpenRoot(configDir)
+	if err != nil {
+		return nil, fmt.Errorf("open config root %q: %w", configDir, err)
 	}
+	defer func() { _ = configRoot.Close() }()
+	modulesRoot, err := os.OpenRoot(modulesDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return active, nil
+		}
+		return nil, fmt.Errorf("open modules root %q: %w", modulesDir, err)
+	}
+	defer func() { _ = modulesRoot.Close() }()
+
 	// scanned tracks which static module addresses have already been traversed. It is kept
 	// separate from active: active also contains runtime-only prefixes that must still be
 	// scanned for nested declarations, and it is the bundle-prefix set consumed by
 	// matchesActiveModuleDir/matchesActiveModuleFile.
 	scanned := make(map[string]struct{})
-	queue := []pendingScan{{dir: configDir}}
+	queue := []pendingModuleScan{{root: configRoot, dirRel: ".", staticAddr: ""}}
 	for len(queue) > 0 {
 		current := queue[0]
 		queue = queue[1:]
-		for _, label := range scanDeclaredModuleLabels(current.dir) {
+		labels, scanErr := scanDeclaredModuleLabels(current.root, current.dirRel)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		for _, label := range labels {
 			staticAddr := staticModuleAddress(current.staticAddr, label)
 			if _, seen := scanned[staticAddr]; seen {
 				continue
 			}
 			scanned[staticAddr] = struct{}{}
-			candDir, err := module.Directory(modulesDir, staticAddr)
-			if err != nil {
+			rel, relErr := declaredModuleRelDir(modulesRoot, modulesDir, staticAddr)
+			if errors.Is(relErr, errSkipDeclaredModule) {
 				continue
 			}
-			info, statErr := os.Stat(candDir)
-			if statErr != nil || !info.IsDir() {
-				continue
-			}
-			relPath, relErr := filepath.Rel(modulesDir, candDir)
 			if relErr != nil {
-				continue
-			}
-			rel := filepath.ToSlash(relPath)
-			if rel == "" || rel == "." {
-				continue
+				return nil, relErr
 			}
 			active[rel] = struct{}{}
-			queue = append(queue, pendingScan{dir: candDir, staticAddr: staticAddr})
+			queue = append(queue, pendingModuleScan{root: modulesRoot, dirRel: filepath.FromSlash(rel), staticAddr: staticAddr})
 		}
 	}
-	return active
+	return active, nil
+}
+
+func declaredModuleRelDir(modulesRoot *os.Root, modulesDir, staticAddr string) (string, error) {
+	candDir, err := module.Directory(modulesDir, staticAddr)
+	if err != nil {
+		return "", errSkipDeclaredModule
+	}
+	relPath, err := filepath.Rel(modulesDir, candDir)
+	if err != nil {
+		return "", errSkipDeclaredModule
+	}
+	rel := filepath.ToSlash(relPath)
+	if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+		return "", errSkipDeclaredModule
+	}
+	info, exists, err := lstatRootNoSymlink(modulesRoot, rel)
+	if err != nil {
+		return "", err
+	}
+	if !exists || !info.IsDir() {
+		return "", errSkipDeclaredModule
+	}
+	return rel, nil
+}
+
+// lstatRootNoSymlink inspects each component of slashRel relative to root, rejecting any symlink
+// before a caller reads through it.
+func lstatRootNoSymlink(root *os.Root, slashRel string) (fs.FileInfo, bool, error) {
+	parts := strings.Split(slashRel, "/")
+	current := "."
+	var info fs.FileInfo
+	for index, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return nil, false, fmt.Errorf("invalid archive-relative path %q", slashRel)
+		}
+		current = filepath.Join(current, part)
+		entry, err := root.Lstat(current)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		if err != nil {
+			return nil, false, fmt.Errorf("inspect %q: %w", slashRel, err)
+		}
+		if entry.Mode()&fs.ModeSymlink != 0 {
+			return nil, false, fmt.Errorf("path %q contains a symlink, which is not allowed in archive bundles", slashRel)
+		}
+		if index < len(parts)-1 && !entry.IsDir() {
+			return nil, false, nil
+		}
+		info = entry
+	}
+	return info, true, nil
 }
 
 // staticModuleAddress builds the canonical module address for a declared label.
@@ -774,23 +842,42 @@ func staticModuleAddress(parentStaticAddr, label string) string {
 }
 
 // scanDeclaredModuleLabels returns the labels of top-level module blocks declared
-// by direct *.sofa.hcl files in dir. Unreadable or unparseable files are skipped.
-func scanDeclaredModuleLabels(dir string) []string {
-	entries, err := os.ReadDir(dir)
+// by direct *.sofa.hcl files in dirRel below root. Symlinked entries are rejected
+// before any read; unreadable or unparseable regular files are skipped.
+func scanDeclaredModuleLabels(root *os.Root, dirRel string) ([]string, error) {
+	dir, err := root.Open(dirRel)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("open module scan directory %q: %w", filepath.ToSlash(dirRel), err)
+	}
+	defer func() { _ = dir.Close() }()
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		return nil, fmt.Errorf("read module scan directory %q: %w", filepath.ToSlash(dirRel), err)
 	}
 	seen := make(map[string]struct{})
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".sofa.hcl") {
+		if entry.IsDir() {
 			continue
 		}
-		fileName := filepath.Join(dir, entry.Name())
-		src, readErr := os.ReadFile(fileName)
+		relPath := filepath.Join(dirRel, entry.Name())
+		info, lstatErr := root.Lstat(relPath)
+		if lstatErr != nil {
+			if errors.Is(lstatErr, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("inspect %q: %w", filepath.ToSlash(relPath), lstatErr)
+		}
+		if info.Mode()&fs.ModeSymlink != 0 {
+			return nil, fmt.Errorf("entry %q is a symlink, which is not allowed in archive bundles", filepath.ToSlash(relPath))
+		}
+		if !strings.HasSuffix(strings.ToLower(entry.Name()), ".sofa.hcl") || !info.Mode().IsRegular() {
+			continue
+		}
+		src, readErr := root.ReadFile(relPath)
 		if readErr != nil {
 			continue
 		}
-		file, diagnostics := hclsyntax.ParseConfig(src, fileName, hcl.Pos{Line: 1, Column: 1})
+		file, diagnostics := hclsyntax.ParseConfig(src, filepath.ToSlash(relPath), hcl.Pos{Line: 1, Column: 1})
 		if diagnostics.HasErrors() || file == nil {
 			continue
 		}
@@ -806,14 +893,14 @@ func scanDeclaredModuleLabels(dir string) []string {
 		}
 	}
 	if len(seen) == 0 {
-		return nil
+		return nil, nil
 	}
 	labels := make([]string, 0, len(seen))
 	for label := range seen {
 		labels = append(labels, label)
 	}
 	sort.Strings(labels)
-	return labels
+	return labels, nil
 }
 
 func validateArchiveHarnessLocks(planned *Plan, pluginLock *harness.PluginLockFile) error {

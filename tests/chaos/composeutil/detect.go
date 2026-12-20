@@ -121,6 +121,7 @@ func systemProbe(ctx context.Context, prefix []string) bool {
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
+	//nolint:gosec // G204: probes fixed compose CLI prefixes discovered from the local environment
 	cmd := exec.CommandContext(probeCtx, prefix[0], append(append([]string{}, prefix[1:]...), "version")...)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard

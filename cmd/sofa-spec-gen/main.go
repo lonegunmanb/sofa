@@ -554,12 +554,12 @@ func writeGoFiles(outputs []goOutput, stdout io.Writer) error {
 		if output.dir == "" {
 			continue
 		}
-		if err := os.MkdirAll(output.dir, 0o755); err != nil {
+		if err := os.MkdirAll(output.dir, 0o750); err != nil {
 			return err
 		}
 		for _, name := range sortedKeys(output.files) {
 			path := filepath.Join(output.dir, name)
-			if err := os.WriteFile(path, output.files[name], 0o644); err != nil {
+			if err := os.WriteFile(path, output.files[name], 0o600); err != nil {
 				return err
 			}
 			_, _ = fmt.Fprintf(stdout, "wrote %s\n", path)
@@ -600,6 +600,7 @@ func checkGeneratedFileDrift(dir string, files map[string][]byte) error {
 func generatedFileDrift(dir string, files map[string][]byte, strict bool) ([]string, error) {
 	var problems []string
 	for _, name := range sortedKeys(files) {
+		//nolint:gosec // G304: dir is the repository package root and name is an internally generated file name
 		got, err := os.ReadFile(filepath.Join(dir, name))
 		if errors.Is(err, fs.ErrNotExist) {
 			if strict {

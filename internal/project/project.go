@@ -203,6 +203,7 @@ func OpenProject(stateDirectory string) (Project, error) {
 		)
 	}
 
+	//nolint:gosec // G304: marker lives in the validated project configuration directory
 	encoded, err := os.ReadFile(filepath.Join(config, markerFileName))
 	if err != nil {
 		return Project{}, notInitializedError(state, err)
@@ -304,6 +305,7 @@ func isWithin(root, path string) bool {
 }
 
 func configurationSourceChanged(state, sourceKey string) (bool, error) {
+	//nolint:gosec // G304: marker lives in the validated project configuration directory
 	encoded, err := os.ReadFile(filepath.Join(state, configDirectoryName, markerFileName))
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil

@@ -111,6 +111,7 @@ func parseHTTPRemoteURL(raw string) (*url.URL, error) {
 }
 
 func approveCredential(ctx context.Context, gitBin, dir, socket string, parsed *url.URL, token string) error {
+	//nolint:gosec // G204: executes the vetted git binary resolved via exec.LookPath with fixed arguments
 	cmd := exec.CommandContext(ctx, gitBin,
 		"-c", "credential.helper=",
 		"-c", "credential.helper=cache --socket="+socket,
@@ -134,6 +135,7 @@ func stopCredentialCache(gitBin, dir, socket string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
+	//nolint:gosec // G204: executes the vetted git binary resolved via exec.LookPath with fixed arguments
 	cmd := exec.CommandContext(ctx, gitBin, "credential-cache", "--socket", socket, "exit")
 	cmd.Dir = dir
 	cmd.Env = isolatedGitEnv(dir)

@@ -216,6 +216,7 @@ func (h *spaHandler) serveFile(w http.ResponseWriter, r *http.Request, name stri
 	if r.Method == http.MethodHead {
 		return
 	}
+	//nolint:gosec // G705: body is the embedded/dist SPA asset served with explicit Content-Type and nosniff
 	_, _ = w.Write(body)
 }
 

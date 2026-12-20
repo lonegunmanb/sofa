@@ -24,7 +24,7 @@ import (
 
 const (
 	envTaskBlobServerAddr = "SOFA_SERVER_ADDR"
-	envTaskBlobAPIToken   = "SOFA_API_TOKEN"
+	envTaskBlobAPIToken   = "SOFA_API_TOKEN" //nolint:gosec // G101: environment variable name, not a credential value
 )
 
 var (

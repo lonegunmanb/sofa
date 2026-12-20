@@ -78,7 +78,7 @@ func (d *workerDaemon) RegisterHandlers(svc common.Service) error {
 	return nil
 }
 
-func (d *workerDaemon) handleStartNode(_ context.Context, in *common.InvocationEvent) (*common.Content, error) {
+func (d *workerDaemon) handleStartNode(ctx context.Context, in *common.InvocationEvent) (*common.Content, error) {
 	if in == nil || len(in.Data) == 0 {
 		return nil, errors.New("minimal domain: start_node payload is required")
 	}
@@ -111,7 +111,7 @@ func (d *workerDaemon) handleStartNode(_ context.Context, in *common.InvocationE
 			Accepted: true, AlreadyRunning: true, ProcessID: pid,
 		})
 	}
-	taskCtx, cancel := context.WithCancel(context.Background())
+	taskCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	task := &miniTask{cancel: cancel}
 	d.tasks[key] = task
 	d.wg.Add(1)
@@ -142,7 +142,7 @@ func (d *workerDaemon) runTask(
 			outcome.FailureReason = errMsg
 		}
 	}
-	reportCtx, reportCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	reportCtx, reportCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer reportCancel()
 	_ = d.reporter.ReportNodeOutcome(reportCtx, runner.NodeOutcomeReport{
 		RunID: req.RunID, NodeAddr: req.NodeAddr, Epoch: req.Epoch,

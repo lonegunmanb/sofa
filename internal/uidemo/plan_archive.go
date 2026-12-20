@@ -97,11 +97,11 @@ func buildDemoPlanArchive(ctx context.Context, store *MemBlobStore, blobKey stri
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	configDir := filepath.Join(tmpDir, "config")
-	if err := os.MkdirAll(configDir, 0o755); err != nil {
+	if err := os.MkdirAll(configDir, 0o750); err != nil {
 		return blob.ObjectMeta{}, err
 	}
 	hclPath := filepath.Join(configDir, "main.sofa.hcl")
-	if err := os.WriteFile(hclPath, []byte(demoInteractiveHCL), 0o644); err != nil {
+	if err := os.WriteFile(hclPath, []byte(demoInteractiveHCL), 0o600); err != nil {
 		return blob.ObjectMeta{}, err
 	}
 
@@ -254,6 +254,7 @@ func saveDemoPlanArchive(ctx context.Context, store *MemBlobStore, blobKey, tmpD
 	}); err != nil {
 		return blob.ObjectMeta{}, fmt.Errorf("save demo plan archive: %w", err)
 	}
+	//nolint:gosec // G304: archivePath is the temporary archive file created by the demo fixture
 	raw, err := os.ReadFile(archivePath)
 	if err != nil {
 		return blob.ObjectMeta{}, err
