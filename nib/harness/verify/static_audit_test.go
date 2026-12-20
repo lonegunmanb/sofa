@@ -544,7 +544,7 @@ func TestRunStaticAudit_DeepTempDirSocketFallback(t *testing.T) {
 	if err := os.MkdirAll(deep, 0o755); err != nil {
 		t.Fatalf("mkdir deep temp dir: %v", err)
 	}
-	if len(deep) <= pluginSocketDirMaxLen {
+	if len(deep) <= 60 {
 		t.Fatalf("deep temp dir %q is not long enough (%d chars)", deep, len(deep))
 	}
 	t.Setenv("TMPDIR", deep)

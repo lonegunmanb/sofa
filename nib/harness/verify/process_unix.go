@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"syscall"
+	"time"
 )
 
 func configureProcessGroup(cmd *exec.Cmd) {
@@ -24,10 +25,27 @@ func killProcessTree(cmd *exec.Cmd) error {
 	if pid <= 0 {
 		return nil
 	}
-	if err := syscall.Kill(-pid, syscall.SIGKILL); err == nil {
-		return nil
-	}
+	killDescendants(pid)
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
 	return fallbackKill(cmd)
+}
+
+func killDescendants(rootPID int) {
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		descendants := descendantPIDs(rootPID)
+		if len(descendants) == 0 {
+			return
+		}
+		for _, child := range descendants {
+			_ = syscall.Kill(-child, syscall.SIGKILL)
+			_ = syscall.Kill(child, syscall.SIGKILL)
+		}
+		if time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func fallbackKill(cmd *exec.Cmd) error {

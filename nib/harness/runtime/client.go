@@ -121,6 +121,7 @@ type GRPCClientOpener struct {
 	sessionGenerations map[string]uint64
 	buildConfig        func() (*plugin.ClientConfig, error)
 	appendSanitizers   bool
+	runnerSocket       bool
 	// OpenTimeout bounds OpenSession when ctx carries no deadline. Values <= 0 use a 45s default.
 	OpenTimeout time.Duration
 
@@ -283,12 +284,30 @@ func NewOpenerFromClientConfig(cfg *plugin.ClientConfig) (*GRPCClientOpener, err
 	return newOpenerFromClientConfig(cfg, true)
 }
 
+// NewRunnerOpener starts and connects a plugin using a caller-supplied runner factory while
+// retaining the runtime's owned short socket directory setup and v1-to-v2 negotiation.
+func NewRunnerOpener(
+	runnerFunc func(hclog.Logger, *exec.Cmd, string) (pluginrunner.Runner, error),
+	opts OpenerOptions,
+) (*GRPCClientOpener, error) {
+	if runnerFunc == nil {
+		return nil, errors.New("plugin runner function is required")
+	}
+	cfg := baseClientConfig(opts)
+	cfg.RunnerFunc = runnerFunc
+	return newOpenerFromClientConfigOptions(cfg, true, true)
+}
+
 func newOpenerFromClientConfig(cfg *plugin.ClientConfig, appendSanitizers bool) (*GRPCClientOpener, error) {
+	return newOpenerFromClientConfigOptions(cfg, appendSanitizers, false)
+}
+
+func newOpenerFromClientConfigOptions(cfg *plugin.ClientConfig, appendSanitizers, ownRunnerSocket bool) (*GRPCClientOpener, error) {
 	if cfg == nil {
 		return nil, errors.New("plugin client config is required")
 	}
 	template := cloneClientConfig(cfg)
-	started, err := startPluginClient(context.Background(), cfg, appendSanitizers)
+	started, err := startPluginClientWithOptions(context.Background(), cfg, appendSanitizers, ownRunnerSocket)
 	if err != nil {
 		return nil, err
 	}
@@ -303,10 +322,17 @@ func newOpenerFromClientConfig(cfg *plugin.ClientConfig, appendSanitizers bool) 
 		procCancel:       started.cancel,
 		forceStop:        started.forceStop,
 		appendSanitizers: appendSanitizers,
+		runnerSocket:     ownRunnerSocket,
 		buildConfig: func() (*plugin.ClientConfig, error) {
 			return cloneClientConfig(template), nil
 		},
 	}, nil
+}
+
+// RPCClientV2 returns the current raw v2 harness client, or nil for v1-only or closed openers.
+func (o *GRPCClientOpener) RPCClientV2() harnessv2.AgentHarnessClient {
+	client, _ := o.snapshotRPCClientV2()
+	return client
 }
 
 type startedPlugin struct {
@@ -460,15 +486,19 @@ func (g *launchCancelGuard) stopWatcher() {
 	<-g.done
 }
 
-func startPluginClient(ctx context.Context, cfg *plugin.ClientConfig, appendSanitizers bool) (startedPlugin, error) {
+func startPluginClientWithOptions(
+	ctx context.Context,
+	cfg *plugin.ClientConfig,
+	appendSanitizers, ownRunnerSocket bool,
+) (startedPlugin, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	started, err := startPluginClientOnce(ctx, cfg, appendSanitizers)
+	started, err := startPluginClientOnce(ctx, cfg, appendSanitizers, ownRunnerSocket)
 	if err == nil || ctx.Err() != nil || !isHarnessV1Config(cfg) {
 		return started, err
 	}
-	v2Started, v2Err := startPluginClientOnce(ctx, v2ClientConfig(cfg), appendSanitizers)
+	v2Started, v2Err := startPluginClientOnce(ctx, v2ClientConfig(cfg), appendSanitizers, ownRunnerSocket)
 	if v2Err == nil {
 		return v2Started, nil
 	}
@@ -478,14 +508,18 @@ func startPluginClient(ctx context.Context, cfg *plugin.ClientConfig, appendSani
 	return startedPlugin{}, err
 }
 
-func startPluginClientOnce(ctx context.Context, cfg *plugin.ClientConfig, appendSanitizers bool) (startedPlugin, error) {
+func startPluginClientOnce(
+	ctx context.Context,
+	cfg *plugin.ClientConfig,
+	appendSanitizers, ownRunnerSocket bool,
+) (startedPlugin, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	procCtx, procCancel := context.WithCancel(context.Background())
 	guard := newLaunchCancelGuard(ctx, procCancel)
 	defer guard.finish()
-	clientCfg, resources, err := prepareClientConfigForLaunch(ctx, procCtx, cfg, appendSanitizers)
+	clientCfg, resources, err := prepareClientConfigForLaunch(ctx, procCtx, cfg, appendSanitizers, ownRunnerSocket)
 	socketDir := resources.socketDir
 	if err != nil {
 		return startedPlugin{}, err
@@ -631,14 +665,18 @@ func prepareClientConfigBase(ctx context.Context, cfg *plugin.ClientConfig, appe
 	return clientCfg, nil
 }
 
-func prepareClientConfigForLaunch(startCtx, procCtx context.Context, cfg *plugin.ClientConfig, appendSanitizers bool) (*plugin.ClientConfig, launchResources, error) {
+func prepareClientConfigForLaunch(
+	startCtx, procCtx context.Context,
+	cfg *plugin.ClientConfig,
+	appendSanitizers, ownRunnerSocket bool,
+) (*plugin.ClientConfig, launchResources, error) {
 	clientCfg, err := prepareClientConfigBase(procCtx, cfg, appendSanitizers)
 	if err != nil {
 		return nil, launchResources{}, err
 	}
 	var resources launchResources
 	if goruntime.GOOS != "windows" && clientCfg.RunnerFunc == nil && clientCfg.Cmd != nil {
-		dir, err := createPluginSocketDir()
+		dir, err := createPluginSocketDirWithBudget(pluginSocketDirMaxLen)
 		if err != nil {
 			return nil, launchResources{}, fmt.Errorf("create plugin socket dir: %w", err)
 		}
@@ -646,6 +684,16 @@ func prepareClientConfigForLaunch(startCtx, procCtx context.Context, cfg *plugin
 		// A private socket directory per owned launch guarantees a crashed plugin's Unix socket
 		// is removed with the directory instead of leaking in a shared TMPDIR.
 		clientCfg.Cmd.Env = setEnvEntry(clientCfg.Cmd.Env, plugin.EnvUnixSocketDir, dir)
+	}
+	if goruntime.GOOS != "windows" && ownRunnerSocket && clientCfg.RunnerFunc != nil {
+		// go-plugin nests plugin-dirXXXX/pluginXXXX under TempDir when a runner factory is used,
+		// so reserve the extra bytes inside the OS Unix socket path limit.
+		dir, err := createPluginSocketDirWithBudget(runnerSocketDirMaxLen)
+		if err != nil {
+			return nil, launchResources{}, fmt.Errorf("create plugin socket dir: %w", err)
+		}
+		resources.socketDir = dir
+		clientCfg.UnixSocketConfig = &plugin.UnixSocketConfig{TempDir: dir}
 	}
 	if clientCfg.RunnerFunc != nil {
 		capture := &runnerCapture{}
@@ -667,10 +715,14 @@ func prepareClientConfigForLaunch(startCtx, procCtx context.Context, cfg *plugin
 	return clientCfg, resources, nil
 }
 
-func createPluginSocketDir() (string, error) {
+const (
+	pluginSocketDirMaxLen = 80 // PLUGIN_UNIX_SOCKET_DIR/<pluginXXXXXXXXXX>
+	runnerSocketDirMaxLen = 60 // TempDir/plugin-dirXXXXXXXXXX/pluginXXXXXXXXXX
+)
+
+func createPluginSocketDirWithBudget(maxSocketDirLen int) (string, error) {
 	// Unix socket paths are capped near 108 bytes; a deeply nested TMPDIR plus go-plugin's
-	// socket filename can exceed that limit, so fall back to the short /tmp path.
-	const maxSocketDirLen = 80
+	// socket path can exceed that limit, so fall back to the short /tmp path.
 	dir, err := os.MkdirTemp("", "s-")
 	if err == nil {
 		if len(dir) <= maxSocketDirLen {
@@ -892,7 +944,7 @@ func (o *GRPCClientOpener) relaunch(ctx context.Context, force bool, failedGen u
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	started, err := launchWithContext(ctx, cfg, o.appendSanitizers)
+	started, err := launchWithContextOptions(ctx, cfg, o.appendSanitizers, o.runnerSocket)
 	if err != nil {
 		return err
 	}
@@ -982,10 +1034,14 @@ type pluginStartResult struct {
 
 // launchWithContext starts the plugin in the background so an attempt's cancellation returns
 // promptly even if go-plugin's handshake blocks. A late success is closed, never published.
-func launchWithContext(ctx context.Context, cfg *plugin.ClientConfig, appendSanitizers bool) (startedPlugin, error) {
+func launchWithContextOptions(
+	ctx context.Context,
+	cfg *plugin.ClientConfig,
+	appendSanitizers, ownRunnerSocket bool,
+) (startedPlugin, error) {
 	results := make(chan pluginStartResult, 1)
 	go func() {
-		started, err := startPluginClient(ctx, cfg, appendSanitizers)
+		started, err := startPluginClientWithOptions(ctx, cfg, appendSanitizers, ownRunnerSocket)
 		results <- pluginStartResult{started: started, err: err}
 	}()
 	select {

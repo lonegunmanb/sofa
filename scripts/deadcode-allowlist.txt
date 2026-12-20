@@ -332,6 +332,7 @@ nib/harness/runtime/client.go NewGRPCClientOpenerV2 # nib substrate API/helper r
 nib/harness/runtime/client.go NewLocalSubprocessOpener # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/client.go NewLocalSubprocessOpenerWithOptions # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/client.go NewOpenerFromClientConfig # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/harness/runtime/client.go NewRunnerOpener # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/client.go hasErrorCategory # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/llm_proxy.go MaterializeProviderConfigForLLMProxy # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/llm_proxy.go NewLLMProxyHTTPClient # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products

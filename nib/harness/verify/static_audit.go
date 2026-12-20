@@ -15,20 +15,16 @@ import (
 	"time"
 
 	"github.com/hashicorp/go-hclog"
-	"github.com/hashicorp/go-plugin"
 	"github.com/hashicorp/go-plugin/runner"
-	"github.com/lonegunmanb/nib/sdk/go"
 	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 	nibruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
-	"google.golang.org/grpc"
 )
 
 const (
 	expectedProtocolVersion uint32 = 2
 	defaultAuditModel       string = "verify-audit-model"
 	fixedFlushTimeoutLimit         = 2 * time.Second
-	pluginSocketDirMaxLen          = 80
 )
 
 // StaticAuditOptions configures the phase-1 protocol and lifecycle auditor.
@@ -162,30 +158,13 @@ func auditBaseEnv(env []string) []string {
 	return sandboxruntime.SanitizeHostBaseEnv(env)
 }
 
-type rawV2Plugin struct {
-	plugin.Plugin
-}
-
-func (p *rawV2Plugin) GRPCServer(_ *plugin.GRPCBroker, _ *grpc.Server) error {
-	return errors.New("raw v2 client plugin does not serve")
-}
-
-func (p *rawV2Plugin) GRPCClient(
-	_ context.Context,
-	_ *plugin.GRPCBroker,
-	conn *grpc.ClientConn,
-) (any, error) {
-	return harnessv2.NewAgentHarnessClient(conn), nil
-}
-
 type auditPlugin struct {
-	client        harnessv2.AgentHarnessClient
-	pluginClient  *plugin.Client
-	ref           *runnerRef
-	socketBaseDir string
-	exitTimeout   time.Duration
-	finalized     bool
-	exitState     auditExitState
+	client      harnessv2.AgentHarnessClient
+	opener      *nibruntime.GRPCClientOpener
+	ref         *runnerRef
+	exitTimeout time.Duration
+	finalized   bool
+	exitState   auditExitState
 }
 
 func launchAuditPlugin(ctx context.Context, opts StaticAuditOptions, exe string) (*auditPlugin, error) {
@@ -195,15 +174,10 @@ func launchAuditPlugin(ctx context.Context, opts StaticAuditOptions, exe string)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	socketBaseDir, err := createOwnedSocketBaseDir()
-	if err != nil {
-		return nil, fmt.Errorf("create audit plugin socket directory: %w", err)
-	}
 	startTimeout := opts.StartTimeout
 	if deadline, ok := ctx.Deadline(); ok {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			_ = os.RemoveAll(socketBaseDir)
 			return nil, ctx.Err()
 		}
 		if remaining < startTimeout {
@@ -211,66 +185,28 @@ func launchAuditPlugin(ctx context.Context, opts StaticAuditOptions, exe string)
 		}
 	}
 	ref := &runnerRef{}
-	cfg := nibruntime.NewClientConfig(nibruntime.OpenerOptions{StartTimeout: startTimeout})
-	cfg.HandshakeConfig = sdk.Handshake
-	cfg.Plugins = plugin.PluginSet{sdk.PluginName: &rawV2Plugin{}}
-	cfg.Cmd = nil
-	cfg.StartTimeout = startTimeout
-	// go-plugin creates its per-launch "plugin-dir" under UnixSocketConfig.TempDir
-	// and passes it to the plugin via PLUGIN_UNIX_SOCKET_DIR. Keeping that base
-	// directory short with a /tmp fallback avoids Unix socket path limits under a
-	// deeply nested TMPDIR, matching nib/harness/runtime's owned socket setup.
-	cfg.UnixSocketConfig = &plugin.UnixSocketConfig{TempDir: socketBaseDir}
-	cfg.RunnerFunc = newAuditRunnerFunc(ctx, exe, opts.Args, opts.WorkDir, auditBaseEnv(opts.Env), ref)
-	pluginClient := plugin.NewClient(cfg)
-	handle := &auditPlugin{
-		pluginClient:  pluginClient,
-		ref:           ref,
-		socketBaseDir: socketBaseDir,
-		exitTimeout:   opts.ExitTimeout,
-	}
-	proto, err := pluginClient.Client()
+	opener, err := nibruntime.NewRunnerOpener(
+		newAuditRunnerFunc(ctx, exe, opts.Args, opts.WorkDir, auditBaseEnv(opts.Env), ref),
+		nibruntime.OpenerOptions{StartTimeout: startTimeout},
+	)
 	if err != nil {
-		handle.finalize()
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
 		return nil, fmt.Errorf("start plugin %q: %w", opts.PluginPath, err)
 	}
-	dispensed, err := proto.Dispense(sdk.PluginName)
-	if err != nil {
-		handle.finalize()
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
-		return nil, fmt.Errorf("dispense v2 harness plugin %q: %w", opts.PluginPath, err)
+	handle := &auditPlugin{
+		opener:      opener,
+		ref:         ref,
+		exitTimeout: opts.ExitTimeout,
 	}
-	client, ok := dispensed.(harnessv2.AgentHarnessClient)
-	if !ok {
+	client := opener.RPCClientV2()
+	if client == nil {
 		handle.finalize()
-		return nil, fmt.Errorf("dispensed plugin %q has type %T, want harnessv2.AgentHarnessClient", opts.PluginPath, dispensed)
+		return nil, fmt.Errorf("dispense v2 harness plugin %q: plugin does not expose a v2 harness client", opts.PluginPath)
 	}
 	handle.client = client
 	return handle, nil
-}
-
-func createOwnedSocketBaseDir() (string, error) {
-	dir, err := os.MkdirTemp("", "nv-")
-	if err == nil {
-		if len(dir) <= pluginSocketDirMaxLen {
-			return dir, nil
-		}
-		_ = os.RemoveAll(dir)
-	}
-	if runtime.GOOS != "windows" && os.TempDir() != "/tmp" {
-		if shortDir, shortErr := os.MkdirTemp("/tmp", "nv-"); shortErr == nil {
-			return shortDir, nil
-		}
-	}
-	if err != nil {
-		return "", err
-	}
-	return "", errors.New("audit plugin socket directory path is too long")
 }
 
 func (p *auditPlugin) finalize() auditExitState {
@@ -281,8 +217,8 @@ func (p *auditPlugin) finalize() auditExitState {
 		return p.exitState
 	}
 	p.finalized = true
-	if p.pluginClient != nil {
-		p.pluginClient.Kill()
+	if p.opener != nil {
+		_ = p.opener.Close()
 	}
 	if r := p.ref.get(); r != nil {
 		if !r.waitExited(p.exitTimeout) {
@@ -290,9 +226,6 @@ func (p *auditPlugin) finalize() auditExitState {
 			_ = r.waitExited(p.exitTimeout)
 		}
 		p.exitState = r.state()
-	}
-	if p.socketBaseDir != "" {
-		_ = os.RemoveAll(p.socketBaseDir)
 	}
 	return p.exitState
 }

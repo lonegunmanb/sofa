@@ -19,11 +19,17 @@
   `FlushTimeout` is clamped to the fixed 2-second protocol ceiling (shorter caller deadlines are
   preserved); `Model` defaults to a non-empty audit model and is populated on both `OpenSession`
   probes along with session identity/working directory.
-- Launch uses `nib/harness/runtime.NewClientConfig` plus an owned short `UnixSocketConfig.TempDir`
-  (80-character rule with `/tmp` fallback) so long `TMPDIR` values cannot exceed POSIX socket path
-  limits; startup honors caller context cancellation. Forced cleanup owns and terminates the
-  launched process tree (POSIX process group; Windows `taskkill /T /F`) with bounded fallback;
-  Windows `.cmd`/`.bat` launchers use `cmd.exe /d /s /c ""script" "args""` quoting.
+- Launch routes through the mandated runtime v2 opener: `nib/harness/runtime.NewRunnerOpener`
+  builds the owner config, performs the v1-to-v2 AutoMTLS negotiation, creates the owned short
+  socket directory (runtime `createPluginSocketDirWithBudget`, 60-character budget for the nested
+  `plugin-dir`/`plugin` socket path with `/tmp` fallback), and runs the custom go-plugin runner
+  that records real child exit status and forced-kill state. Verify consumes
+  `opener.RPCClientV2()` for raw v2 RPC probes and `opener.Close()` for shutdown, with no direct
+  go-plugin client construction or `UnixSocketConfig` shim in verify. Startup honors caller
+  context cancellation. Forced cleanup owns and terminates the launched process tree (Linux
+  `/proc/<pid>/stat` descendant walk killed deepest-first before group/root; other POSIX process
+  group; Windows `taskkill /T /F`) with bounded fallback; Windows `.cmd`/`.bat` launchers use
+  `cmd.exe /d /s /c ""script" "args""` quoting.
 - Executable resolution:
   - Reject empty path.
   - Resolve relative paths with `filepath.Abs` so `exec.CommandContext` never performs a PATH
@@ -32,12 +38,9 @@
     files are launched directly.
   - Preserve caller `PATH` and base environment (sanitized through the runtime host-env
     sanitizer) so wrapper scripts relying on interpreters work.
-- Launch through the real go-plugin v2 AutoMTLS transport configured by
-  `nib/harness/runtime.NewClientConfig` with `nib/sdk/go` `Handshake`/`PluginName` and a raw
-  `harnessv2.AgentHarnessClient` dispense (needed because `GRPCClientOpener` keeps its v2 RPC
-  client unexported), plus a custom go-plugin runner that records the real child exit status and
-  whether a forced kill was required, so clean Shutdown exit code 0 is distinguished from crash or
-  forced termination.
+- Launch through the runtime `GRPCClientOpener` and its raw v2 `harnessv2.AgentHarnessClient`
+  accessor, with the custom runner recording whether clean Shutdown exit code 0 is distinguished
+  from crash or forced termination.
 - Checks:
   1. `GetCapabilities`: `protocol_version == 2`, non-empty `builtin_tools`, non-empty tool names,
      duplicates rejected, only `READ`/`WRITE`/`EXEC`/`META` categories accepted
@@ -81,7 +84,7 @@ All existing runtime/SDK contracts remain untouched:
 
 | Existing Surface | Parity Requirement | Verification |
 | --- | --- | --- |
-| `nib/harness/runtime` opener/config/launch behavior | No modifications; verify uses exported APIs only | existing runtime tests + `go test ./nib/harness/runtime/...` |
+| `nib/harness/runtime` opener/config/launch behavior | Additive only: exported `NewRunnerOpener` and `GRPCClientOpener.RPCClientV2()` preserve all existing opener/relaunch/container behavior and the Cmd-path 80-character socket limit; runner path uses nested-path-safe 60-character budget with `/tmp` fallback | existing runtime tests + `go test ./nib/harness/runtime/...` + `TestRunStaticAudit_DeepTempDirSocketFallback` |
 | `nib/sdk/go` Serve/handshake/manifest behavior | No modifications; test stubs use real SDK | existing SDK tests + new static audit tests |
 | `nib/harness/verify` public API | New package; `RunStaticAudit` returns report + failure codes | `static_audit_test.go` |
 | Mock LLM wire schema | Standard OpenAI Responses/Chat + Anthropic Messages SSE fields preserved | `mock_llm_server_test.go` |
