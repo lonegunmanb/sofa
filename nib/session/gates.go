@@ -567,6 +567,9 @@ func (g *GateController) BeginTurn() {
 	if g.governor != nil {
 		g.governor.ResetTurnBlindDenies()
 	}
+	if g.turnGate != nil {
+		g.turnGate.resetTurnDenials()
+	}
 	g.lastActivityUnixNano = g.now().UnixNano()
 	g.mu.Unlock()
 	g.drainPreemptCh()
@@ -1353,15 +1356,7 @@ func (g *GateController) PreToolUse(
 	}
 	exemptScratchpad, denyOut := g.preToolReadGuardLocked(input, additionalCtx, existingMerge)
 	if denyOut != nil {
-		if quotaReserved && g.quota != nil {
-			g.quota.Rollback(input.ToolName)
-		}
-		if existingMerge {
-			if removed := g.turnGate.removeSlotForPreToolDeny(input, existingSlot); removed != nil && removed.quotaReserved && g.quota != nil {
-				g.quota.Rollback(removed.toolName)
-			}
-		}
-		return *denyOut, nil
+		return g.denyPreToolReadObservationLocked(ctx, input, existingMerge, existingSlot, quotaReserved, denyOut), nil
 	}
 	if handoffGrace && g.governor != nil {
 		g.governor.ConsumeHandoffGrace()
@@ -1369,6 +1364,28 @@ func (g *GateController) PreToolUse(
 	g.recordAllowedPreToolLocked(ctx, input, quotaReserved, exemptScratchpad)
 	additionalCtx = g.consumePendingForAllowLocked(additionalCtx)
 	return runtime.PreToolUseOutput{Allow: true, AdditionalContext: additionalCtx}, nil
+}
+
+func (g *GateController) denyPreToolReadObservationLocked(
+	ctx context.Context,
+	input runtime.PreToolUseInput,
+	existingMerge bool,
+	existingSlot *adapterSlot,
+	quotaReserved bool,
+	denyOut *runtime.PreToolUseOutput,
+) runtime.PreToolUseOutput {
+	if g.turnGate != nil {
+		g.turnGate.observePreDeny(ctx, input, existingSlot)
+	}
+	if quotaReserved && g.quota != nil {
+		g.quota.Rollback(input.ToolName)
+	}
+	if existingMerge && g.turnGate != nil {
+		if removed := g.turnGate.removeSlotForPreToolDeny(input, existingSlot); removed != nil && removed.quotaReserved && g.quota != nil {
+			g.quota.Rollback(removed.toolName)
+		}
+	}
+	return *denyOut
 }
 
 // BindModifiedPreToolArguments records a host pre-tool rewrite against the
@@ -1439,6 +1456,10 @@ func (g *GateController) preToolRemainingGatesLocked(
 	if output := g.duplicatePreToolOutputLocked(input, additionalCtx); output != nil {
 		return output, additionalCtx
 	}
+	if g.turnGate != nil && g.turnGate.isDeniedCall(input.ToolCallID) {
+		g.turnGate.observePreDeny(context.Background(), input, nil)
+		return g.preToolReadDenyLocked("tool call was denied by dual-observer read-only policy", additionalCtx), additionalCtx
+	}
 	return nil, additionalCtx
 }
 
@@ -1496,6 +1517,7 @@ func (g *GateController) duplicatePreToolOutputLocked(
 	}
 	g.turnGate.mergeSlotCategory(key, input.Category)
 	if deny := g.readOnlyPreToolDenyLocked(input, slot.quotaReserved, additionalCtx); deny != nil {
+		g.turnGate.observePreDeny(context.Background(), input, slot)
 		if removed, ok := g.turnGate.removeSlotByKey(key); ok && removed.quotaReserved && g.quota != nil {
 			g.quota.Rollback(removed.toolName)
 		}

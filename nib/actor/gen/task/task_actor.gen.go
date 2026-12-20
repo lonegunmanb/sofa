@@ -303,10 +303,20 @@ func (a *TaskActor) StartExecution(ctx context.Context, req *tasktypes.StartExec
 	outcome := sfOut3
 	switch outcome {
 	case StartExecutionAccepted:
-		nextCtrl.Status = "RUNNING"
-		dirty = true
-		nextCtrl.LeaseHeld = true
-		dirty = true
+		sfBool1 := prevCtrl.TerminalStatus == "none"
+		if sfBool1 {
+			sfBool2 := prevCtrl.Status == "LAUNCHING"
+			if !sfBool2 {
+				sfBool2 = prevCtrl.Status == "RUNNING"
+			}
+			sfBool1 = sfBool2
+		}
+		if sfBool1 {
+			nextCtrl.Status = "RUNNING"
+			dirty = true
+			nextCtrl.LeaseHeld = true
+			dirty = true
+		}
 	case StartExecutionStale:
 	case StartExecutionRejected:
 	}

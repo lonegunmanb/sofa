@@ -947,6 +947,7 @@ func (a *turnGateAdapter) bindSession(
 		trimmedNamespace = runtime.DefaultHostToolNamespace
 	}
 	a.mu.Lock()
+	clear(a.deniedCalls)
 	a.hostToolNamespace = trimmedNamespace
 	if caps.ProtocolVersion == 2 {
 		a.manifest.Builtins = buildBuiltinManifest(turnGateAdapterConfig{

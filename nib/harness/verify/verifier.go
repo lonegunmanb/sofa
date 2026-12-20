@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 )
 
 const (
@@ -25,6 +27,7 @@ type VerifyOptions struct {
 	Env             []string
 	ProviderType    string
 	WireAPI         string
+	Provider        *harnessv2.ProviderConfig
 	SkipLLMChaos    bool
 	Model           string
 	StartTimeout    time.Duration
@@ -114,6 +117,7 @@ func (o VerifyOptions) staticOptions() StaticAuditOptions {
 		WorkDir:      o.WorkDir,
 		Env:          o.Env,
 		Model:        o.Model,
+		Provider:     o.Provider,
 		StartTimeout: o.StartTimeout,
 		RPCTimeout:   o.RPCTimeout,
 		FlushTimeout: o.FlushTimeout,

@@ -18,9 +18,14 @@ go run ./cmd/nibboundary ./nib/...
 go list -deps ./nib/examples/minimal_domain | grep 'sofa/internal' # must print nothing
 ```
 
-The only shared non-`nib` runtime package is the neutral plugin wire contract under `pkg/harnessplugin`.
-A downstream module therefore depends on `nib` exactly as an external consumer would, and `nib/` can
-later be split into its own repository without touching a single import inside it.
+`[NIB002]` additionally forbids HCL/DAG libraries inside `nib/`, and `[NIB003]` locks the physical
+standalone boundary: `nib/**` may import only `github.com/lonegunmanb/sofa/nib/...` from the sofa
+module (never `sofa/internal`, `sofa/cmd`, `sofa/tools`, or `sofa/pkg`). The AgentHarness wire
+contract lives in `nib/proto/nib/harness/v2/harness.proto` (`nib.harness.v2`), with independent
+thin-forwarder SDKs in `nib/sdk/{go,python,typescript}` (`nib/sdk/go` has its own `go.mod`) and the
+black-box verifier in `nib/harness/verify`. A downstream module depends on `nib` exactly as an
+external consumer would, and `nib/` can be split into its own repository without touching a single
+import inside it.
 
 ## Layer map
 
@@ -35,6 +40,27 @@ later be split into its own repository without touching a single import inside i
 
 `nib/examples/minimal_domain` is a complete L0→L3 assembly in one process; see
 [`examples/minimal_domain`](./examples/minimal_domain).
+
+## AgentHarness plugins and TurnGate (Stage 14)
+
+Stage 14 (`docs/stage14/README.md`, slices `232`–`252`) moves harness timing authority into `nib`
+and locks the standalone boundary:
+
+- **Protocol & SDKs:** `nib/proto/nib/harness/v2/harness.proto` is the single `nib.harness.v2`
+  truth; plugins depend only on `nib/sdk/go` (standalone `go.mod`), the `nib-harness-sdk` Python
+  wheel, or `@nib/harness-sdk` TypeScript package. Community guide and three iron laws:
+  [`docs/harness-plugin-contract.md`](../docs/harness-plugin-contract.md).
+- **Verified TurnGate:** pure Go spec `nib/contracts/turngate/turn_gate_spec.go` generates the
+  in-memory state machine (`nib/session/gen/turngate`) and `TurnGate.tla`/`TurnGate.cfg` under
+  `verification/tla/generated/`, machine-checked by TLC and cached in
+  `verification/tla/generated/proofs.lock.json`. Regression coverage lives in
+  `nib/session/turn_gate_regression_test.go` and runs with `-tags with_tla`; never pass `--force`
+  for routine verification.
+- **Five-plugin acceptance:** `nib/harness/verify` provides phase-1 static audit and phase-2
+  mock-LLM chaos verification (`go run ./cmd/nib harness verify <plugin>`), unified in
+  `nib/harness/verify/all_plugins_verify_test.go`.
+- **Boundary gates:** `go run ./cmd/nibboundary ./nib/...` enforces `[NIB001]`–`[NIB003]`;
+  `go run ./cmd/hookspurity ./internal/... ./nib/...` enforces pure domain packages.
 
 ## SPI seams you implement
 
@@ -110,5 +136,8 @@ gofmt -w nib/...
 go test ./nib/... -count=1
 go test ./nib/examples/minimal_domain/... -v -count=1
 go run ./cmd/nibboundary ./nib/...
+go run ./cmd/hookspurity ./internal/... ./nib/...
+go test -tags with_tla -race ./nib/session/... -run TestTurnGateRegression
+bash scripts/verify-tla.sh
 go run ./scripts/check-go-quality.go
 ```

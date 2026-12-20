@@ -129,6 +129,7 @@ type turnGateAdapter struct {
 	lastFlushAck      bool
 	fx                *turnGateEffects
 	slots             map[string]*adapterSlot
+	deniedCalls       map[string]struct{}
 	hostPending       map[string]*pendingHostExecution
 	modelStepSeq      int64
 	seq               uint64
@@ -1016,6 +1017,87 @@ func (a *turnGateAdapter) observePreActor(ctx context.Context, actorKey string) 
 	}
 }
 
+// observePreDeny records a strict read-only denial in the TurnGate actor so the
+// monotonic-deny invariant is observable in the TLA trace, and remembers the
+// call id so a later less-informative observation cannot reopen it.
+func (a *turnGateAdapter) observePreDeny(ctx context.Context, input runtime.PreToolUseInput, slot *adapterSlot) {
+	if a == nil {
+		return
+	}
+	key := correlationKey(input.ToolCallID)
+	a.mu.Lock()
+	if key != "" {
+		if a.deniedCalls == nil {
+			a.deniedCalls = make(map[string]struct{})
+		}
+		a.deniedCalls[key] = struct{}{}
+	}
+	actorKey := ""
+	if slot != nil {
+		actorKey = slot.actorKey
+	} else if key != "" {
+		if found := a.findBoundSlotLocked(adapterRawCallID(key)); found != nil {
+			actorKey = found.actorKey
+		}
+	}
+	if actorKey == "" && key != "" {
+		actorKey = "deny:" + adapterRawCallID(key)
+	}
+	actor := a.ensureActorLocked()
+	a.mu.Unlock()
+	if actor != nil && actorKey != "" {
+		_, _ = actor.OnObservePre(ctx, turngate.ObservePreRequest{
+			ToolCall: actorKey,
+			Decision: "DENY",
+		})
+	}
+}
+
+// isDeniedCall reports whether a dual-observer strict deny was already
+// recorded for this tool call id.
+func (a *turnGateAdapter) isDeniedCall(toolCallID string) bool {
+	if a == nil {
+		return false
+	}
+	key := correlationKey(toolCallID)
+	if key == "" {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, ok := a.deniedCalls[key]
+	return ok
+}
+
+// clearDeniedCallLocked removes one marker while a.mu is already held.
+func (a *turnGateAdapter) clearDeniedCallLocked(rawToolCallID string) {
+	key := correlationKey(rawToolCallID)
+	if key == "" {
+		return
+	}
+	delete(a.deniedCalls, key)
+}
+
+// resetTurnDenials clears per-turn monotonic-deny state at a turn boundary.
+// The actor is rebuilt when no calls are live so a new turn does not inherit
+// the previous turn's DenySeen state.
+func (a *turnGateAdapter) resetTurnDenials() {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	clear(a.deniedCalls)
+	var old *turngate.TurnGateActor
+	if a.actor != nil && len(a.slots) == 0 && len(a.hostPending) == 0 {
+		old = a.actor
+		a.actor = nil
+	}
+	a.mu.Unlock()
+	if old != nil {
+		old.Close()
+	}
+}
+
 func (a *turnGateAdapter) toolExpectsStreamLocked(toolName string) bool {
 	spec := domain.LookupTool(a.manifest, toolName)
 	return spec.ExpectsStreamStart && spec.Registered
@@ -1395,6 +1477,9 @@ func (a *turnGateAdapter) reclaimOrphans(flushAck bool) []*adapterSlot {
 			continue
 		}
 		a.removeSlotLocked(slot)
+		for _, boundID := range slot.boundIDs {
+			a.clearDeniedCallLocked(boundID)
+		}
 		reclaimed = append(reclaimed, slot)
 	}
 	a.mu.Unlock()
@@ -1419,6 +1504,7 @@ func (a *turnGateAdapter) clearSlots() {
 	old := a.actor
 	a.actor = nil
 	clear(a.slots)
+	clear(a.deniedCalls)
 	a.modelStepSeq = 0
 	a.seq = 0
 	a.admissionSeq = 0

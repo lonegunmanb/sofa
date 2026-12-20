@@ -238,8 +238,10 @@ func OnStartExecution(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tas
 	outcome := actorspec.Eval[StartExecutionOutcome](dom.StartExecution(req))
 	switch outcome {
 	case StartExecutionAccepted:
-		ctrl.Status = "RUNNING"
-		ctrl.LeaseHeld = true
+		if ctrl.TerminalStatus == "none" && (ctrl.Status == "LAUNCHING" || ctrl.Status == "RUNNING") {
+			ctrl.Status = "RUNNING"
+			ctrl.LeaseHeld = true
+		}
 	case StartExecutionStale:
 	case StartExecutionRejected:
 	}
