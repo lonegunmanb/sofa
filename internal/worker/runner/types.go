@@ -591,7 +591,7 @@ func (c *LocalNodeControlPlane) EnqueueInterjection(item session.HumanInterjecti
 	// record instead of delivering the same words a second time, and so a QC-only message is never
 	// shown to the Worker. An idempotent replay of an already-seen identity keeps its original entry.
 	if !item.Idempotent || (!queued && len(c.interjectionDelivered[item.ID]) == 0) {
-		c.appendTimelineEntryWithTargetLocked(session.ConversationKindHumanMessage, item.Message, item.ID, target, workerTargeted)
+		c.appendTimelineEntryWithSourceLocked(session.ConversationKindHumanMessage, item.Message, item.ID, target, workerTargeted, item.Source.Normalize())
 	}
 	return c.commitLocked(snap, "queued interjection")
 }
@@ -1175,6 +1175,12 @@ func (c *LocalNodeControlPlane) appendTimelineEntryWithIdentityLocked(kind sessi
 // whether it may arm the unreplied-human gate. A QC-only message is not a Worker board message, so it
 // must never arm that gate.
 func (c *LocalNodeControlPlane) appendTimelineEntryWithTargetLocked(kind session.ConversationKind, text, identity, target string, countsUnreplied bool) uint64 {
+	return c.appendTimelineEntryWithSourceLocked(kind, text, identity, target, countsUnreplied, session.CallerSource{})
+}
+
+// appendTimelineEntryWithSourceLocked mirrors caller provenance onto the timeline so downstream
+// prompt gates can distinguish MCP-authored guidance from binding operator rulings.
+func (c *LocalNodeControlPlane) appendTimelineEntryWithSourceLocked(kind session.ConversationKind, text, identity, target string, countsUnreplied bool, source session.CallerSource) uint64 {
 	seq := c.allocateTimelineSeqLocked()
 	trimmed := strings.TrimSpace(text)
 	c.conversation = append(c.conversation, session.ConversationEntry{
@@ -1184,6 +1190,7 @@ func (c *LocalNodeControlPlane) appendTimelineEntryWithTargetLocked(kind session
 		Kind:        kind,
 		Text:        trimmed,
 		Target:      target,
+		Source:      source,
 		CreatedAt:   time.Now().UTC(),
 	})
 	if kind == session.ConversationKindHumanMessage && countsUnreplied {

@@ -1,7 +1,9 @@
 package runner
 
 import (
+	"context"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/lonegunmanb/sofa/internal/session"
@@ -94,6 +96,118 @@ func formatTriageAntiResurrectionNotice(records []ReviseTriageDowngradedIssue) s
 		b.WriteByte('\n')
 	}
 	return strings.TrimSpace(b.String())
+}
+
+// collectReviseTriageOperatorBoardMessages gathers operator-authored node board messages
+// addressed to the QC session. It fails open: a fetch error logs a warning and yields no
+// context so revise_triage still runs.
+func (r *WorkerRunner) collectReviseTriageOperatorBoardMessages(ctx context.Context, st *runState, redactor *redact.Redactor) string {
+	if st == nil {
+		return ""
+	}
+	entries, err := r.loadReviseTriageBoardConversation(ctx, st)
+	if err != nil {
+		st.emitReviseTriageWarning("revise triage: operator board messages unavailable, continuing without them: " + err.Error())
+		return ""
+	}
+	return formatReviseTriageOperatorBoardMessages(entries, st.req.Epoch, redactor)
+}
+
+func (r *WorkerRunner) loadReviseTriageBoardConversation(ctx context.Context, st *runState) ([]session.ConversationEntry, error) {
+	if st == nil {
+		return nil, nil
+	}
+	if r == nil || r.deps.ControlPlane == nil {
+		return nil, nil
+	}
+	entries, _, err := r.deps.ControlPlane.ListConversation(ctx, 0)
+	if err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+// formatReviseTriageOperatorBoardMessages filters to current-epoch operator messages that
+// reach QC, scrubs secrets from every full message before any truncation, and keeps the
+// newest messages within the byte budget in chronological order.
+func formatReviseTriageOperatorBoardMessages(entries []session.ConversationEntry, epoch uint64, redactor *redact.Redactor) string {
+	filtered := filterReviseTriageOperatorBoardEntries(entries, epoch)
+	if len(filtered) == 0 {
+		return ""
+	}
+	sort.SliceStable(filtered, func(i, j int) bool { return filtered[i].TimelineSeq < filtered[j].TimelineSeq })
+	lines := formatReviseTriageOperatorBoardLines(filtered, redactor)
+	if len(lines) == 0 {
+		return ""
+	}
+	return strings.Join(selectNewestReviseTriageBoardLines(lines), "\n")
+}
+
+func filterReviseTriageOperatorBoardEntries(entries []session.ConversationEntry, epoch uint64) []session.ConversationEntry {
+	filtered := make([]session.ConversationEntry, 0, len(entries))
+	for _, entry := range entries {
+		if entry.Archived || entry.Kind != session.ConversationKindHumanMessage {
+			continue
+		}
+		if epoch > 0 && entry.Epoch != epoch {
+			continue
+		}
+		if entry.Source.EffectiveKind() == session.CallerKindMCP {
+			continue
+		}
+		if !session.InterjectionTargetIncludesRole(entry.Target, session.InterjectionTargetQC) {
+			continue
+		}
+		if strings.TrimSpace(entry.Text) == "" {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered
+}
+
+func formatReviseTriageOperatorBoardLines(entries []session.ConversationEntry, redactor *redact.Redactor) []string {
+	lines := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		text := strings.TrimSpace(entry.Text)
+		if redactor != nil {
+			text = strings.TrimSpace(redactor.Scrub(text))
+		}
+		if text == "" {
+			continue
+		}
+		// Escape closing tags before measuring so the newest-first budget reflects the final
+		// prompt bytes and escaping expansion cannot evict the latest operator ruling later.
+		line := escapeUntrustedContent(fmt.Sprintf("[seq %d, epoch %d] %s", entry.TimelineSeq, entry.Epoch, text), reviseTriageOperatorBoardMessagesMaxBytes)
+		if line != "" {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+func selectNewestReviseTriageBoardLines(lines []string) []string {
+	selected := make([]string, 0, len(lines))
+	total := 0
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := lines[i]
+		add := len(line)
+		if len(selected) > 0 {
+			add++
+		}
+		if total+add > reviseTriageOperatorBoardMessagesMaxBytes {
+			if len(selected) == 0 {
+				selected = append(selected, line)
+			}
+			break
+		}
+		selected = append(selected, line)
+		total += add
+	}
+	for i, j := 0, len(selected)-1; i < j; i, j = i+1, j-1 {
+		selected[i], selected[j] = selected[j], selected[i]
+	}
+	return selected
 }
 
 func formatPriorQCRoundsForTriage(ledger *session.QCLedger, currentRound int, redactor *redact.Redactor) string {

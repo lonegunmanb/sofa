@@ -2122,13 +2122,15 @@ func (*AnswerDecisionResponse) Descriptor() ([]byte, []int) {
 }
 
 type Decision struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
-	Prompt        string                 `protobuf:"bytes,2,opt,name=prompt,proto3" json:"prompt,omitempty"`
-	AnswerJson    []byte                 `protobuf:"bytes,3,opt,name=answer_json,json=answerJson,proto3" json:"answer_json,omitempty"`
-	Target        string                 `protobuf:"bytes,4,opt,name=target,proto3" json:"target,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	Id               string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Prompt           string                 `protobuf:"bytes,2,opt,name=prompt,proto3" json:"prompt,omitempty"`
+	AnswerJson       []byte                 `protobuf:"bytes,3,opt,name=answer_json,json=answerJson,proto3" json:"answer_json,omitempty"`
+	Target           string                 `protobuf:"bytes,4,opt,name=target,proto3" json:"target,omitempty"`
+	SourceKind       string                 `protobuf:"bytes,5,opt,name=source_kind,json=sourceKind,proto3" json:"source_kind,omitempty"`
+	SourceClientName string                 `protobuf:"bytes,6,opt,name=source_client_name,json=sourceClientName,proto3" json:"source_client_name,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *Decision) Reset() {
@@ -2185,6 +2187,20 @@ func (x *Decision) GetAnswerJson() []byte {
 func (x *Decision) GetTarget() string {
 	if x != nil {
 		return x.Target
+	}
+	return ""
+}
+
+func (x *Decision) GetSourceKind() string {
+	if x != nil {
+		return x.SourceKind
+	}
+	return ""
+}
+
+func (x *Decision) GetSourceClientName() string {
+	if x != nil {
+		return x.SourceClientName
 	}
 	return ""
 }
@@ -2488,210 +2504,206 @@ func (x *PrepareHostHelperResponse) GetEnv() []string {
 var File_nib_executor_v1_executor_proto protoreflect.FileDescriptor
 
 const file_nib_executor_v1_executor_proto_rawDesc = "" +
-	"\n" +
-	"\x1enib/executor/v1/executor.proto\x12\x0fnib.executor.v1\"}\n" +
-	"\x10HandshakeRequest\x12)\n" +
-	"\x10protocol_version\x18\x01 \x01(\rR\x0fprotocolVersion\x12\x1b\n" +
-	"\thost_name\x18\x02 \x01(\tR\bhostName\x12!\n" +
-	"\fhost_version\x18\x03 \x01(\tR\vhostVersion\"\xb7\x01\n" +
-	"\x11HandshakeResponse\x12\x1f\n" +
-	"\vplugin_name\x18\x01 \x01(\tR\n" +
-	"pluginName\x12%\n" +
-	"\x0eplugin_version\x18\x02 \x01(\tR\rpluginVersion\x12)\n" +
-	"\x10protocol_version\x18\x03 \x01(\rR\x0fprotocolVersion\x12/\n" +
-	"\x13supported_executors\x18\x04 \x03(\tR\x12supportedExecutors\"\xa2\x03\n" +
-	"\fAssignedTask\x12\x17\n" +
-	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x1b\n" +
-	"\tspec_json\x18\x02 \x01(\fR\bspecJson\x12\x1e\n" +
-	"\n" +
-	"generation\x18\x03 \x01(\x04R\n" +
-	"generation\x12\x18\n" +
-	"\aattempt\x18\x04 \x01(\x04R\aattempt\x12\x19\n" +
-	"\blease_id\x18\x05 \x01(\tR\aleaseId\x12\x1b\n" +
-	"\tlease_key\x18\x06 \x01(\tR\bleaseKey\x12\x1d\n" +
-	"\n" +
-	"process_id\x18\a \x01(\tR\tprocessId\x12\x15\n" +
-	"\x06app_id\x18\b \x01(\tR\x05appId\x12%\n" +
-	"\x0echeckpoint_seq\x18\t \x01(\x04R\rcheckpointSeq\x12+\n" +
-	"\x11checkpoint_digest\x18\n" +
-	" \x01(\tR\x10checkpointDigest\x12.\n" +
-	"\x13checkpoint_blob_key\x18\v \x01(\tR\x11checkpointBlobKey\x120\n" +
-	"\x14decision_answer_json\x18\f \x01(\fR\x12decisionAnswerJson\"n\n" +
-	"\x0eExecuteRequest\x121\n" +
-	"\x04task\x18\x01 \x01(\v2\x1d.nib.executor.v1.AssignedTaskR\x04task\x12)\n" +
-	"\x10runtime_endpoint\x18\x02 \x01(\tR\x0fruntimeEndpoint\"s\n" +
-	"\vArtifactRef\x12\x12\n" +
-	"\x04name\x18\x01 \x01(\tR\x04name\x12\x19\n" +
-	"\bblob_key\x18\x02 \x01(\tR\ablobKey\x12\x16\n" +
-	"\x06digest\x18\x03 \x01(\tR\x06digest\x12\x1d\n" +
-	"\n" +
-	"size_bytes\x18\x04 \x01(\x03R\tsizeBytes\"\xbe\x01\n" +
-	"\aOutcome\x12\x16\n" +
-	"\x06status\x18\x01 \x01(\tR\x06status\x12%\n" +
-	"\x0eoutcome_digest\x18\x02 \x01(\tR\routcomeDigest\x12A\n" +
-	"\rartifact_refs\x18\x03 \x03(\v2\x1c.nib.executor.v1.ArtifactRefR\fartifactRefs\x121\n" +
-	"\x15finished_at_unix_nano\x18\x04 \x01(\x03R\x12finishedAtUnixNano\"x\n" +
-	"\tHeartbeat\x12\x17\n" +
-	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x1e\n" +
-	"\n" +
-	"generation\x18\x02 \x01(\x04R\n" +
-	"generation\x12\x18\n" +
-	"\aattempt\x18\x03 \x01(\x04R\aattempt\x12\x18\n" +
-	"\amessage\x18\x04 \x01(\tR\amessage\"d\n" +
-	"\bProgress\x12\x17\n" +
-	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12%\n" +
-	"\x0echeckpoint_seq\x18\x02 \x01(\x04R\rcheckpointSeq\x12\x18\n" +
-	"\amessage\x18\x03 \x01(\tR\amessage\"\xc1\x01\n" +
-	"\fExecuteEvent\x12:\n" +
-	"\theartbeat\x18\x01 \x01(\v2\x1a.nib.executor.v1.HeartbeatH\x00R\theartbeat\x127\n" +
-	"\bprogress\x18\x02 \x01(\v2\x19.nib.executor.v1.ProgressH\x00R\bprogress\x124\n" +
-	"\aoutcome\x18\x03 \x01(\v2\x18.nib.executor.v1.OutcomeH\x00R\aoutcomeB\x06\n" +
-	"\x04kind\"[\n" +
-	"\rCancelRequest\x12\x17\n" +
-	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x19\n" +
-	"\blease_id\x18\x02 \x01(\tR\aleaseId\x12\x16\n" +
-	"\x06reason\x18\x03 \x01(\tR\x06reason\"D\n" +
-	"\x0eCancelResponse\x12\x1a\n" +
-	"\baccepted\x18\x01 \x01(\bR\baccepted\x12\x16\n" +
-	"\x06reason\x18\x02 \x01(\tR\x06reason\"Z\n" +
-	"\fPauseRequest\x12\x17\n" +
-	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x19\n" +
-	"\blease_id\x18\x02 \x01(\tR\aleaseId\x12\x16\n" +
-	"\x06reason\x18\x03 \x01(\tR\x06reason\"C\n" +
-	"\rPauseResponse\x12\x1a\n" +
-	"\baccepted\x18\x01 \x01(\bR\baccepted\x12\x16\n" +
-	"\x06reason\x18\x02 \x01(\tR\x06reason\"\x18\n" +
-	"\x16DescribeRuntimeRequest\"M\n" +
-	"\x11SandboxCapability\x12\x1c\n" +
-	"\tavailable\x18\x01 \x01(\bR\tavailable\x12\x1a\n" +
-	"\bendpoint\x18\x02 \x01(\tR\bendpoint\"\xf2\x01\n" +
-	"\x12LLMProxyCapability\x12\x1c\n" +
-	"\tavailable\x18\x01 \x01(\bR\tavailable\x12\x1f\n" +
-	"\vsocket_path\x18\x02 \x01(\tR\n" +
-	"socketPath\x122\n" +
-	"\x15container_socket_path\x18\x03 \x01(\tR\x13containerSocketPath\x12#\n" +
-	"\rvirtual_token\x18\x04 \x01(\tR\fvirtualToken\x122\n" +
-	"\x15primary_upstream_host\x18\x05 \x01(\tR\x13primaryUpstreamHost\x12\x10\n" +
-	"\x03env\x18\x06 \x03(\tR\x03env\"M\n" +
-	"\x11SessionCapability\x12\x1c\n" +
-	"\tavailable\x18\x01 \x01(\bR\tavailable\x12\x1a\n" +
-	"\bendpoint\x18\x02 \x01(\tR\bendpoint\"\xba\x01\n" +
-	"\rSessionRecord\x12\x12\n" +
-	"\x04role\x18\x01 \x01(\tR\x04role\x12\x1d\n" +
-	"\n" +
-	"session_id\x18\x02 \x01(\tR\tsessionId\x122\n" +
-	"\x15supports_session_fork\x18\x03 \x01(\bR\x13supportsSessionFork\x12!\n" +
-	"\fharness_name\x18\x04 \x01(\tR\vharnessName\x12\x1f\n" +
-	"\vrecord_json\x18\x05 \x01(\fR\n" +
-	"recordJson\"R\n" +
-	"\x16RegisterSessionRequest\x128\n" +
-	"\asession\x18\x01 \x01(\v2\x1e.nib.executor.v1.SessionRecordR\asession\"M\n" +
-	"\x17RegisterSessionResponse\x12\x1a\n" +
-	"\baccepted\x18\x01 \x01(\bR\baccepted\x12\x16\n" +
-	"\x06reason\x18\x02 \x01(\tR\x06reason\"\x86\x03\n" +
-	"\x13RuntimeCapabilities\x12@\n" +
-	"\tsandboxes\x18\x01 \x01(\v2\".nib.executor.v1.SandboxCapabilityR\tsandboxes\x12@\n" +
-	"\tllm_proxy\x18\x02 \x01(\v2#.nib.executor.v1.LLMProxyCapabilityR\bllmProxy\x12>\n" +
-	"\bsessions\x18\x03 \x01(\v2\".nib.executor.v1.SessionCapabilityR\bsessions\x12\x1c\n" +
-	"\tartifacts\x18\x04 \x01(\bR\tartifacts\x12 \n" +
-	"\vcheckpoints\x18\x05 \x01(\bR\vcheckpoints\x12\x16\n" +
-	"\x06events\x18\x06 \x01(\bR\x06events\x12\x1c\n" +
-	"\tdecisions\x18\a \x01(\bR\tdecisions\x12\x14\n" +
-	"\x05pause\x18\b \x01(\bR\x05pause\x12\x1f\n" +
-	"\vhost_helper\x18\t \x01(\bR\n" +
-	"hostHelper\"\x97\x01\n" +
-	"\x17DescribeRuntimeResponse\x12\x17\n" +
-	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x19\n" +
-	"\blease_id\x18\x02 \x01(\tR\aleaseId\x12H\n" +
-	"\fcapabilities\x18\x03 \x01(\v2$.nib.executor.v1.RuntimeCapabilitiesR\fcapabilities\"\xac\x01\n" +
-	"\x15SaveCheckpointRequest\x12\x10\n" +
-	"\x03seq\x18\x01 \x01(\x04R\x03seq\x12%\n" +
-	"\x0eoutcome_digest\x18\x02 \x01(\tR\routcomeDigest\x12\x19\n" +
-	"\bblob_key\x18\x03 \x01(\tR\ablobKey\x12\x12\n" +
-	"\x04data\x18\x04 \x01(\fR\x04data\x12+\n" +
-	"\x12saved_at_unix_nano\x18\x05 \x01(\x03R\x0fsavedAtUnixNano\"*\n" +
-	"\x16SaveCheckpointResponse\x12\x10\n" +
-	"\x03seq\x18\x01 \x01(\x04R\x03seq\"q\n" +
-	"\x10EmitEventRequest\x12\x12\n" +
-	"\x04type\x18\x01 \x01(\tR\x04type\x12\x18\n" +
-	"\apayload\x18\x02 \x01(\fR\apayload\x12/\n" +
-	"\x14created_at_unix_nano\x18\x03 \x01(\x03R\x11createdAtUnixNano\"\x13\n" +
-	"\x11EmitEventResponse\"\x84\x01\n" +
-	"\x12PutArtifactRequest\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12'\n" +
-	"\x0fexpected_sha256\x18\x02 \x01(\tR\x0eexpectedSha256\x12\x1d\n" +
-	"\n" +
-	"size_bytes\x18\x03 \x01(\x03R\tsizeBytes\x12\x14\n" +
-	"\x05chunk\x18\x04 \x01(\fR\x05chunk\"^\n" +
-	"\x13PutArtifactResponse\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12\x16\n" +
-	"\x06sha256\x18\x02 \x01(\tR\x06sha256\x12\x1d\n" +
-	"\n" +
-	"size_bytes\x18\x03 \x01(\x03R\tsizeBytes\"O\n" +
-	"\x12GetArtifactRequest\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12'\n" +
-	"\x0fexpected_sha256\x18\x02 \x01(\tR\x0eexpectedSha256\"W\n" +
-	"\fArtifactMeta\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12\x16\n" +
-	"\x06sha256\x18\x02 \x01(\tR\x06sha256\x12\x1d\n" +
-	"\n" +
-	"size_bytes\x18\x03 \x01(\x03R\tsizeBytes\"j\n" +
-	"\x13GetArtifactResponse\x123\n" +
-	"\x04meta\x18\x01 \x01(\v2\x1d.nib.executor.v1.ArtifactMetaH\x00R\x04meta\x12\x16\n" +
-	"\x05chunk\x18\x02 \x01(\fH\x00R\x05chunkB\x06\n" +
-	"\x04kind\"`\n" +
-	"\x15AnswerDecisionRequest\x12\x0e\n" +
-	"\x02id\x18\x01 \x01(\tR\x02id\x12\x16\n" +
-	"\x06prompt\x18\x02 \x01(\tR\x06prompt\x12\x1f\n" +
-	"\vanswer_json\x18\x03 \x01(\fR\n" +
-	"answerJson\"\x18\n" +
-	"\x16AnswerDecisionResponse\"k\n" +
-	"\bDecision\x12\x0e\n" +
-	"\x02id\x18\x01 \x01(\tR\x02id\x12\x16\n" +
-	"\x06prompt\x18\x02 \x01(\tR\x06prompt\x12\x1f\n" +
-	"\vanswer_json\x18\x03 \x01(\fR\n" +
-	"answerJson\x12\x16\n" +
-	"\x06target\x18\x04 \x01(\tR\x06target\"\x17\n" +
-	"\x15DrainDecisionsRequest\"Q\n" +
-	"\x16DrainDecisionsResponse\x127\n" +
-	"\tdecisions\x18\x01 \x03(\v2\x19.nib.executor.v1.DecisionR\tdecisions\"G\n" +
-	"\x11WatchPauseRequest\x12\x17\n" +
-	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x19\n" +
-	"\blease_id\x18\x02 \x01(\tR\aleaseId\"<\n" +
-	"\n" +
-	"PauseEvent\x12\x16\n" +
-	"\x06paused\x18\x01 \x01(\bR\x06paused\x12\x16\n" +
-	"\x06reason\x18\x02 \x01(\tR\x06reason\"\x90\x02\n" +
-	"\x18PrepareHostHelperRequest\x12\x16\n" +
-	"\x06helper\x18\x01 \x01(\tR\x06helper\x12\x1f\n" +
-	"\vsecret_name\x18\x02 \x01(\tR\n" +
-	"secretName\x12!\n" +
-	"\fsecret_scope\x18\x03 \x01(\tR\vsecretScope\x12Y\n" +
-	"\n" +
-	"parameters\x18\x04 \x03(\v29.nib.executor.v1.PrepareHostHelperRequest.ParametersEntryR\n" +
-	"parameters\x1a=\n" +
-	"\x0fParametersEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"-\n" +
-	"\x19PrepareHostHelperResponse\x12\x10\n" +
-	"\x03env\x18\x01 \x03(\tR\x03env2\xc4\x02\n" +
-	"\x0eExecutorPlugin\x12R\n" +
-	"\tHandshake\x12!.nib.executor.v1.HandshakeRequest\x1a\".nib.executor.v1.HandshakeResponse\x12K\n" +
-	"\aExecute\x12\x1f.nib.executor.v1.ExecuteRequest\x1a\x1d.nib.executor.v1.ExecuteEvent0\x01\x12I\n" +
-	"\x06Cancel\x12\x1e.nib.executor.v1.CancelRequest\x1a\x1f.nib.executor.v1.CancelResponse\x12F\n" +
-	"\x05Pause\x12\x1d.nib.executor.v1.PauseRequest\x1a\x1e.nib.executor.v1.PauseResponse2\xc7\a\n" +
-	"\x0eRuntimeService\x12]\n" +
-	"\bDescribe\x12'.nib.executor.v1.DescribeRuntimeRequest\x1a(.nib.executor.v1.DescribeRuntimeResponse\x12a\n" +
-	"\x0eSaveCheckpoint\x12&.nib.executor.v1.SaveCheckpointRequest\x1a'.nib.executor.v1.SaveCheckpointResponse\x12R\n" +
-	"\tEmitEvent\x12!.nib.executor.v1.EmitEventRequest\x1a\".nib.executor.v1.EmitEventResponse\x12Z\n" +
-	"\vPutArtifact\x12#.nib.executor.v1.PutArtifactRequest\x1a$.nib.executor.v1.PutArtifactResponse(\x01\x12Z\n" +
-	"\vGetArtifact\x12#.nib.executor.v1.GetArtifactRequest\x1a$.nib.executor.v1.GetArtifactResponse0\x01\x12a\n" +
-	"\x0eAnswerDecision\x12&.nib.executor.v1.AnswerDecisionRequest\x1a'.nib.executor.v1.AnswerDecisionResponse\x12a\n" +
-	"\x0eDrainDecisions\x12&.nib.executor.v1.DrainDecisionsRequest\x1a'.nib.executor.v1.DrainDecisionsResponse\x12d\n" +
-	"\x0fRegisterSession\x12'.nib.executor.v1.RegisterSessionRequest\x1a(.nib.executor.v1.RegisterSessionResponse\x12j\n" +
-	"\x11PrepareHostHelper\x12).nib.executor.v1.PrepareHostHelperRequest\x1a*.nib.executor.v1.PrepareHostHelperResponse\x12O\n" +
-	"\n" +
-	"WatchPause\x12\".nib.executor.v1.WatchPauseRequest\x1a\x1b.nib.executor.v1.PauseEvent0\x01B>Z<github.com/lonegunmanb/sofa/pkg/nibexecutor/v1;nibexecutorv1b\x06proto3"
+	"\n\x1enib/executor/v1/executor.proto" +
+	"\x12\x0fnib.executor.v1\"}\n\x10HandshakeRe" +
+	"quest\x12)\n\x10protocol_version\x18\x01 \x01(\rR" +
+	"\x0fprotocolVersion\x12\x1b\n\thost_name\x18\x02 " +
+	"\x01(\tR\bhostName\x12!\n\fhost_version\x18\x03 " +
+	"\x01(\tR\vhostVersion\"\xb7\x01\n\x11HandshakeRe" +
+	"sponse\x12\x1f\n\vplugin_name\x18\x01 \x01(\tR\nplu" +
+	"ginName\x12%\n\x0eplugin_version\x18\x02 \x01(\tR" +
+	"\rpluginVersion\x12)\n\x10protocol_versi" +
+	"on\x18\x03 \x01(\rR\x0fprotocolVersion\x12/\n\x13sup" +
+	"ported_executors\x18\x04 \x03(\tR\x12supporte" +
+	"dExecutors\"\xa2\x03\n\fAssignedTask\x12\x17\n\at" +
+	"ask_id\x18\x01 \x01(\tR\x06taskId\x12\x1b\n\tspec_jso" +
+	"n\x18\x02 \x01(\fR\bspecJson\x12\x1e\n\ngeneration\x18" +
+	"\x03 \x01(\x04R\ngeneration\x12\x18\n\aattempt\x18\x04 \x01" +
+	"(\x04R\aattempt\x12\x19\n\blease_id\x18\x05 \x01(\tR\al" +
+	"easeId\x12\x1b\n\tlease_key\x18\x06 \x01(\tR\blease" +
+	"Key\x12\x1d\n\nprocess_id\x18\a \x01(\tR\tprocess" +
+	"Id\x12\x15\n\x06app_id\x18\b \x01(\tR\x05appId\x12%\n\x0eche" +
+	"ckpoint_seq\x18\t \x01(\x04R\rcheckpointSeq" +
+	"\x12+\n\x11checkpoint_digest\x18\n \x01(\tR\x10che" +
+	"ckpointDigest\x12.\n\x13checkpoint_blob" +
+	"_key\x18\v \x01(\tR\x11checkpointBlobKey\x120\n" +
+	"\x14decision_answer_json\x18\f \x01(\fR\x12dec" +
+	"isionAnswerJson\"n\n\x0eExecuteReques" +
+	"t\x121\n\x04task\x18\x01 \x01(\v2\x1d.nib.executor.v" +
+	"1.AssignedTaskR\x04task\x12)\n\x10runtime_" +
+	"endpoint\x18\x02 \x01(\tR\x0fruntimeEndpoint\"" +
+	"s\n\vArtifactRef\x12\x12\n\x04name\x18\x01 \x01(\tR\x04na" +
+	"me\x12\x19\n\bblob_key\x18\x02 \x01(\tR\ablobKey\x12\x16\n" +
+	"\x06digest\x18\x03 \x01(\tR\x06digest\x12\x1d\n\nsize_by" +
+	"tes\x18\x04 \x01(\x03R\tsizeBytes\"\xbe\x01\n\aOutcome" +
+	"\x12\x16\n\x06status\x18\x01 \x01(\tR\x06status\x12%\n\x0eoutc" +
+	"ome_digest\x18\x02 \x01(\tR\routcomeDigest\x12" +
+	"A\n\rartifact_refs\x18\x03 \x03(\v2\x1c.nib.exe" +
+	"cutor.v1.ArtifactRefR\fartifactRe" +
+	"fs\x121\n\x15finished_at_unix_nano\x18\x04 \x01(" +
+	"\x03R\x12finishedAtUnixNano\"x\n\tHeartbe" +
+	"at\x12\x17\n\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x1e\n\ng" +
+	"eneration\x18\x02 \x01(\x04R\ngeneration\x12\x18\n\aa" +
+	"ttempt\x18\x03 \x01(\x04R\aattempt\x12\x18\n\amessage" +
+	"\x18\x04 \x01(\tR\amessage\"d\n\bProgress\x12\x17\n\at" +
+	"ask_id\x18\x01 \x01(\tR\x06taskId\x12%\n\x0echeckpoi" +
+	"nt_seq\x18\x02 \x01(\x04R\rcheckpointSeq\x12\x18\n\am" +
+	"essage\x18\x03 \x01(\tR\amessage\"\xc1\x01\n\fExecut" +
+	"eEvent\x12:\n\theartbeat\x18\x01 \x01(\v2\x1a.nib." +
+	"executor.v1.HeartbeatH\x00R\theartbe" +
+	"at\x127\n\bprogress\x18\x02 \x01(\v2\x19.nib.execu" +
+	"tor.v1.ProgressH\x00R\bprogress\x124\n\ao" +
+	"utcome\x18\x03 \x01(\v2\x18.nib.executor.v1.O" +
+	"utcomeH\x00R\aoutcomeB\x06\n\x04kind\"[\n\rCan" +
+	"celRequest\x12\x17\n\atask_id\x18\x01 \x01(\tR\x06tas" +
+	"kId\x12\x19\n\blease_id\x18\x02 \x01(\tR\aleaseId\x12\x16" +
+	"\n\x06reason\x18\x03 \x01(\tR\x06reason\"D\n\x0eCancel" +
+	"Response\x12\x1a\n\baccepted\x18\x01 \x01(\bR\bacce" +
+	"pted\x12\x16\n\x06reason\x18\x02 \x01(\tR\x06reason\"Z\n\f" +
+	"PauseRequest\x12\x17\n\atask_id\x18\x01 \x01(\tR\x06t" +
+	"askId\x12\x19\n\blease_id\x18\x02 \x01(\tR\aleaseId" +
+	"\x12\x16\n\x06reason\x18\x03 \x01(\tR\x06reason\"C\n\rPaus" +
+	"eResponse\x12\x1a\n\baccepted\x18\x01 \x01(\bR\bacc" +
+	"epted\x12\x16\n\x06reason\x18\x02 \x01(\tR\x06reason\"\x18\n" +
+	"\x16DescribeRuntimeRequest\"M\n\x11Sandb" +
+	"oxCapability\x12\x1c\n\tavailable\x18\x01 \x01(\bR" +
+	"\tavailable\x12\x1a\n\bendpoint\x18\x02 \x01(\tR\ben" +
+	"dpoint\"\xf2\x01\n\x12LLMProxyCapability\x12\x1c\n" +
+	"\tavailable\x18\x01 \x01(\bR\tavailable\x12\x1f\n\vs" +
+	"ocket_path\x18\x02 \x01(\tR\nsocketPath\x122\n\x15" +
+	"container_socket_path\x18\x03 \x01(\tR\x13con" +
+	"tainerSocketPath\x12#\n\rvirtual_toke" +
+	"n\x18\x04 \x01(\tR\fvirtualToken\x122\n\x15primary" +
+	"_upstream_host\x18\x05 \x01(\tR\x13primaryUps" +
+	"treamHost\x12\x10\n\x03env\x18\x06 \x03(\tR\x03env\"M\n\x11S" +
+	"essionCapability\x12\x1c\n\tavailable\x18\x01 " +
+	"\x01(\bR\tavailable\x12\x1a\n\bendpoint\x18\x02 \x01(\t" +
+	"R\bendpoint\"\xba\x01\n\rSessionRecord\x12\x12\n\x04" +
+	"role\x18\x01 \x01(\tR\x04role\x12\x1d\n\nsession_id\x18\x02" +
+	" \x01(\tR\tsessionId\x122\n\x15supports_sess" +
+	"ion_fork\x18\x03 \x01(\bR\x13supportsSessionF" +
+	"ork\x12!\n\fharness_name\x18\x04 \x01(\tR\vharne" +
+	"ssName\x12\x1f\n\vrecord_json\x18\x05 \x01(\fR\nrec" +
+	"ordJson\"R\n\x16RegisterSessionReques" +
+	"t\x128\n\asession\x18\x01 \x01(\v2\x1e.nib.executo" +
+	"r.v1.SessionRecordR\asession\"M\n\x17R" +
+	"egisterSessionResponse\x12\x1a\n\baccept" +
+	"ed\x18\x01 \x01(\bR\baccepted\x12\x16\n\x06reason\x18\x02 \x01" +
+	"(\tR\x06reason\"\x86\x03\n\x13RuntimeCapabiliti" +
+	"es\x12@\n\tsandboxes\x18\x01 \x01(\v2\".nib.exec" +
+	"utor.v1.SandboxCapabilityR\tsandb" +
+	"oxes\x12@\n\tllm_proxy\x18\x02 \x01(\v2#.nib.ex" +
+	"ecutor.v1.LLMProxyCapabilityR\bll" +
+	"mProxy\x12>\n\bsessions\x18\x03 \x01(\v2\".nib.e" +
+	"xecutor.v1.SessionCapabilityR\bse" +
+	"ssions\x12\x1c\n\tartifacts\x18\x04 \x01(\bR\tartif" +
+	"acts\x12 \n\vcheckpoints\x18\x05 \x01(\bR\vcheck" +
+	"points\x12\x16\n\x06events\x18\x06 \x01(\bR\x06events\x12\x1c" +
+	"\n\tdecisions\x18\a \x01(\bR\tdecisions\x12\x14\n\x05" +
+	"pause\x18\b \x01(\bR\x05pause\x12\x1f\n\vhost_helpe" +
+	"r\x18\t \x01(\bR\nhostHelper\"\x97\x01\n\x17Describe" +
+	"RuntimeResponse\x12\x17\n\atask_id\x18\x01 \x01(\t" +
+	"R\x06taskId\x12\x19\n\blease_id\x18\x02 \x01(\tR\aleas" +
+	"eId\x12H\n\fcapabilities\x18\x03 \x01(\v2$.nib." +
+	"executor.v1.RuntimeCapabilitiesR" +
+	"\fcapabilities\"\xac\x01\n\x15SaveCheckpoint" +
+	"Request\x12\x10\n\x03seq\x18\x01 \x01(\x04R\x03seq\x12%\n\x0eout" +
+	"come_digest\x18\x02 \x01(\tR\routcomeDigest" +
+	"\x12\x19\n\bblob_key\x18\x03 \x01(\tR\ablobKey\x12\x12\n\x04d" +
+	"ata\x18\x04 \x01(\fR\x04data\x12+\n\x12saved_at_unix" +
+	"_nano\x18\x05 \x01(\x03R\x0fsavedAtUnixNano\"*\n\x16" +
+	"SaveCheckpointResponse\x12\x10\n\x03seq\x18\x01 " +
+	"\x01(\x04R\x03seq\"q\n\x10EmitEventRequest\x12\x12\n\x04" +
+	"type\x18\x01 \x01(\tR\x04type\x12\x18\n\apayload\x18\x02 \x01(" +
+	"\fR\apayload\x12/\n\x14created_at_unix_na" +
+	"no\x18\x03 \x01(\x03R\x11createdAtUnixNano\"\x13\n\x11E" +
+	"mitEventResponse\"\x84\x01\n\x12PutArtifact" +
+	"Request\x12\x10\n\x03key\x18\x01 \x01(\tR\x03key\x12'\n\x0fexp" +
+	"ected_sha256\x18\x02 \x01(\tR\x0eexpectedSha2" +
+	"56\x12\x1d\n\nsize_bytes\x18\x03 \x01(\x03R\tsizeByte" +
+	"s\x12\x14\n\x05chunk\x18\x04 \x01(\fR\x05chunk\"^\n\x13PutAr" +
+	"tifactResponse\x12\x10\n\x03key\x18\x01 \x01(\tR\x03key" +
+	"\x12\x16\n\x06sha256\x18\x02 \x01(\tR\x06sha256\x12\x1d\n\nsize" +
+	"_bytes\x18\x03 \x01(\x03R\tsizeBytes\"O\n\x12GetAr" +
+	"tifactRequest\x12\x10\n\x03key\x18\x01 \x01(\tR\x03key\x12" +
+	"'\n\x0fexpected_sha256\x18\x02 \x01(\tR\x0eexpect" +
+	"edSha256\"W\n\fArtifactMeta\x12\x10\n\x03key\x18" +
+	"\x01 \x01(\tR\x03key\x12\x16\n\x06sha256\x18\x02 \x01(\tR\x06sha2" +
+	"56\x12\x1d\n\nsize_bytes\x18\x03 \x01(\x03R\tsizeByte" +
+	"s\"j\n\x13GetArtifactResponse\x123\n\x04meta" +
+	"\x18\x01 \x01(\v2\x1d.nib.executor.v1.Artifac" +
+	"tMetaH\x00R\x04meta\x12\x16\n\x05chunk\x18\x02 \x01(\fH\x00R\x05" +
+	"chunkB\x06\n\x04kind\"`\n\x15AnswerDecisionR" +
+	"equest\x12\x0e\n\x02id\x18\x01 \x01(\tR\x02id\x12\x16\n\x06prompt" +
+	"\x18\x02 \x01(\tR\x06prompt\x12\x1f\n\vanswer_json\x18\x03 " +
+	"\x01(\fR\nanswerJson\"\x18\n\x16AnswerDecisio" +
+	"nResponse\"\xba\x01\n\bDecision\x12\x0e\n\x02id\x18\x01 \x01" +
+	"(\tR\x02id\x12\x16\n\x06prompt\x18\x02 \x01(\tR\x06prompt\x12\x1f" +
+	"\n\vanswer_json\x18\x03 \x01(\fR\nanswerJson\x12" +
+	"\x16\n\x06target\x18\x04 \x01(\tR\x06target\x12\x1f\n\vsourc" +
+	"e_kind\x18\x05 \x01(\tR\nsourceKind\x12,\n\x12sour" +
+	"ce_client_name\x18\x06 \x01(\tR\x10sourceClie" +
+	"ntName\"\x17\n\x15DrainDecisionsRequest\"" +
+	"Q\n\x16DrainDecisionsResponse\x127\n\tdec" +
+	"isions\x18\x01 \x03(\v2\x19.nib.executor.v1.D" +
+	"ecisionR\tdecisions\"G\n\x11WatchPause" +
+	"Request\x12\x17\n\atask_id\x18\x01 \x01(\tR\x06taskId" +
+	"\x12\x19\n\blease_id\x18\x02 \x01(\tR\aleaseId\"<\n\nP" +
+	"auseEvent\x12\x16\n\x06paused\x18\x01 \x01(\bR\x06pause" +
+	"d\x12\x16\n\x06reason\x18\x02 \x01(\tR\x06reason\"\x90\x02\n\x18Pr" +
+	"epareHostHelperRequest\x12\x16\n\x06helper" +
+	"\x18\x01 \x01(\tR\x06helper\x12\x1f\n\vsecret_name\x18\x02 " +
+	"\x01(\tR\nsecretName\x12!\n\fsecret_scope\x18" +
+	"\x03 \x01(\tR\vsecretScope\x12Y\n\nparameters" +
+	"\x18\x04 \x03(\v29.nib.executor.v1.Prepare" +
+	"HostHelperRequest.ParametersEntr" +
+	"yR\nparameters\x1a=\n\x0fParametersEntry" +
+	"\x12\x10\n\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n\x05value\x18\x02 \x01(" +
+	"\tR\x05value:\x028\x01\"-\n\x19PrepareHostHelpe" +
+	"rResponse\x12\x10\n\x03env\x18\x01 \x03(\tR\x03env2\xc4\x02\n\x0e" +
+	"ExecutorPlugin\x12R\n\tHandshake\x12!.ni" +
+	"b.executor.v1.HandshakeRequest\x1a\"" +
+	".nib.executor.v1.HandshakeRespon" +
+	"se\x12K\n\aExecute\x12\x1f.nib.executor.v1." +
+	"ExecuteRequest\x1a\x1d.nib.executor.v1" +
+	".ExecuteEvent0\x01\x12I\n\x06Cancel\x12\x1e.nib." +
+	"executor.v1.CancelRequest\x1a\x1f.nib." +
+	"executor.v1.CancelResponse\x12F\n\x05Pa" +
+	"use\x12\x1d.nib.executor.v1.PauseReque" +
+	"st\x1a\x1e.nib.executor.v1.PauseRespon" +
+	"se2\xc7\a\n\x0eRuntimeService\x12]\n\bDescrib" +
+	"e\x12'.nib.executor.v1.DescribeRunt" +
+	"imeRequest\x1a(.nib.executor.v1.Des" +
+	"cribeRuntimeResponse\x12a\n\x0eSaveChec" +
+	"kpoint\x12&.nib.executor.v1.SaveChe" +
+	"ckpointRequest\x1a'.nib.executor.v1" +
+	".SaveCheckpointResponse\x12R\n\tEmitE" +
+	"vent\x12!.nib.executor.v1.EmitEvent" +
+	"Request\x1a\".nib.executor.v1.EmitEv" +
+	"entResponse\x12Z\n\vPutArtifact\x12#.nib" +
+	".executor.v1.PutArtifactRequest\x1a" +
+	"$.nib.executor.v1.PutArtifactRes" +
+	"ponse(\x01\x12Z\n\vGetArtifact\x12#.nib.exe" +
+	"cutor.v1.GetArtifactRequest\x1a$.ni" +
+	"b.executor.v1.GetArtifactRespons" +
+	"e0\x01\x12a\n\x0eAnswerDecision\x12&.nib.exec" +
+	"utor.v1.AnswerDecisionRequest\x1a'." +
+	"nib.executor.v1.AnswerDecisionRe" +
+	"sponse\x12a\n\x0eDrainDecisions\x12&.nib.e" +
+	"xecutor.v1.DrainDecisionsRequest" +
+	"\x1a'.nib.executor.v1.DrainDecision" +
+	"sResponse\x12d\n\x0fRegisterSession\x12'.n" +
+	"ib.executor.v1.RegisterSessionRe" +
+	"quest\x1a(.nib.executor.v1.Register" +
+	"SessionResponse\x12j\n\x11PrepareHostHe" +
+	"lper\x12).nib.executor.v1.PrepareHo" +
+	"stHelperRequest\x1a*.nib.executor.v" +
+	"1.PrepareHostHelperResponse\x12O\n\nW" +
+	"atchPause\x12\".nib.executor.v1.Watc" +
+	"hPauseRequest\x1a\x1b.nib.executor.v1." +
+	"PauseEvent0\x01B>Z<github.com/loneg" +
+	"unmanb/sofa/pkg/nibexecutor/v1;n" +
+	"ibexecutorv1b\x06proto3"
 
 var (
 	file_nib_executor_v1_executor_proto_rawDescOnce sync.Once

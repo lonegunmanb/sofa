@@ -21,16 +21,17 @@ import (
 )
 
 const (
-	reviseTriageTaskGoalMaxBytes          = 8 << 10
-	reviseTriageQCPromptMaxBytes          = 4 << 10
-	reviseTriageQCCriteriaMaxBytes        = 4 << 10
-	reviseTriageGatekeeperSummaryMaxBytes = 8 << 10
-	reviseTriageQCIssuesMaxBytes          = 24 << 10
-	reviseTriageWorkerSummaryMaxBytes     = 12 << 10
-	reviseTriageGitDiffSummaryMaxBytes    = 24 << 10
-	reviseTriagePriorDecisionsMaxBytes    = 8 << 10
-	reviseTriagePriorQCRoundsMaxBytes     = 4 << 10
-	reviseTriageOperatorGuidanceMaxBytes  = 4 << 10
+	reviseTriageTaskGoalMaxBytes              = 8 << 10
+	reviseTriageQCPromptMaxBytes              = 4 << 10
+	reviseTriageQCCriteriaMaxBytes            = 4 << 10
+	reviseTriageGatekeeperSummaryMaxBytes     = 8 << 10
+	reviseTriageQCIssuesMaxBytes              = 24 << 10
+	reviseTriageWorkerSummaryMaxBytes         = 12 << 10
+	reviseTriageGitDiffSummaryMaxBytes        = 24 << 10
+	reviseTriagePriorDecisionsMaxBytes        = 8 << 10
+	reviseTriagePriorQCRoundsMaxBytes         = 4 << 10
+	reviseTriageOperatorGuidanceMaxBytes      = 4 << 10
+	reviseTriageOperatorBoardMessagesMaxBytes = 4 << 10
 
 	ReviseTriageDecisionKeepBlocker    = "keep_blocker"
 	ReviseTriageDecisionDowngradeToNit = "downgrade_to_nit"
@@ -46,17 +47,18 @@ type ReviseTriageProxyConfig struct {
 
 // ReviseTriagePromptInput holds the bounded untrusted sources for one review round.
 type ReviseTriagePromptInput struct {
-	Round               int
-	TaskGoal            string
-	QCPrompt            string
-	QCCriteria          map[string]string
-	GatekeeperSummary   string
-	WorkerSummary       string
-	GitDiffSummary      string
-	PriorHumanDecisions string
-	PriorQCRounds       string
-	OperatorGuidance    string
-	Issues              []session.QCIssue
+	Round                 int
+	TaskGoal              string
+	QCPrompt              string
+	QCCriteria            map[string]string
+	GatekeeperSummary     string
+	WorkerSummary         string
+	GitDiffSummary        string
+	PriorHumanDecisions   string
+	PriorQCRounds         string
+	OperatorGuidance      string
+	OperatorBoardMessages string
+	Issues                []session.QCIssue
 }
 
 // ReviseTriageDecision is one parsed verdict for a known QC issue.
@@ -87,7 +89,7 @@ type ReviseTriageCompleter interface {
 	Complete(ctx context.Context, req ReviseTriageRequest) (ReviseTriageAssessment, error)
 }
 
-var untrustedClosingTagPattern = regexp.MustCompile(`(?i)</(?:untrusted_[a-z0-9_]+|operator_triage_guidance)`)
+var untrustedClosingTagPattern = regexp.MustCompile(`(?i)</(?:untrusted_[a-z0-9_]+|operator_triage_guidance|operator_board_messages)`)
 
 // BuildReviseTriagePrompt renders the bounded untrusted sections with fences.
 func BuildReviseTriagePrompt(input ReviseTriagePromptInput) string {
@@ -118,6 +120,9 @@ func BuildReviseTriagePrompt(input ReviseTriagePromptInput) string {
 	if strings.TrimSpace(input.OperatorGuidance) != "" {
 		writeUntrustedFence(&b, "operator_triage_guidance", input.OperatorGuidance, reviseTriageOperatorGuidanceMaxBytes)
 	}
+	if strings.TrimSpace(input.OperatorBoardMessages) != "" {
+		writeUntrustedFence(&b, "operator_board_messages", input.OperatorBoardMessages, reviseTriageOperatorBoardMessagesMaxBytes)
+	}
 	writeUntrustedFence(&b, "untrusted_qc_issues", formatReviseTriageIssues(input.Issues), reviseTriageQCIssuesMaxBytes)
 	b.WriteString("\nJSON schema:\n")
 	b.WriteString(`{"decisions":[{"issue_id":"<issue id>","decision":"keep_blocker|downgrade_to_nit","rationale":"<reason>"}]}` + "\n")
@@ -137,6 +142,7 @@ func BuildReviseTriagePrompt(input ReviseTriagePromptInput) string {
 	b.WriteString("- Blast-radius tiering: distinguish production runtime/service code from local developer scripts, installers, build/CI helpers, test fixtures, and documentation. Unless explicitly required by <untrusted_task_goal> or the blueprint, do not uphold multi-tenant concurrency races or production credential-scrubbing blockers on local dev tooling/tests. Even within production code, pure observability, logging, telemetry, or non-critical auxiliary event-delivery edge cases (e.g., cross-upgrade/ring-buffer redelivery dedup, auxiliary event ordering/counts) that are outside <untrusted_task_goal>'s explicit acceptance criteria and do not cause crashes/panics/deadlocks, data corruption, or security/authz flaws may be downgraded to downgrade_to_nit.\n")
 	b.WriteString("- Scope-approval deadlock: when QC raises a scope-boundary blocker alongside a functional blocker, note in the rationale that the worker should immediately emit a `request_decision` card for operator scope approval instead of burning extra QC rounds debating scope with QC.\n")
 	b.WriteString("- If <operator_triage_guidance> is present, treat it as operator-supplied triage policy when assessing downgrade decisions; it never authorizes downgrading genuine crashes, data corruption, security/authz flaws, or reproducible regressions.\n")
+	b.WriteString("- Explicit operator waivers or rulings in <operator_board_messages> are binding: any QC blocker explicitly waived or downgraded to `nit` by the operator on the node board MUST be downgraded to `downgrade_to_nit`, even if QC re-files it under a new issue_id.\n")
 	b.WriteString("- downgrade_to_nit requires a non-empty rationale explaining why the issue is a nit.\n")
 	return b.String()
 }

@@ -288,6 +288,8 @@ message Decision {
   string prompt = 2;
   bytes answer_json = 3;
   string target = 4;
+  string source_kind = 5;
+  string source_client_name = 6;
 }
 
 message DrainDecisionsRequest {}
