@@ -174,6 +174,7 @@ func (s *Server) mountAuthedRoutes(api chi.Router) {
 		authed.Post("/tasks/{task_id}/resume", s.handleResumeTask)
 		authed.Post("/tasks/{task_id}/cancel", s.handleCancelTask)
 		authed.Post("/tasks/{task_id}/ack", s.handleAckTask)
+		authed.Post("/tasks/{task_id}/decisions", s.handleEnqueueTaskDecision)
 		authed.Get("/workers", s.handleListWorkers)
 		authed.Put("/workers/{process_id}/taints", s.handleUpdateWorkerTaints)
 		authed.Patch("/workers/{process_id}/taints", s.handleUpdateWorkerTaints)

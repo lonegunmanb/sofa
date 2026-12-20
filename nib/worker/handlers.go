@@ -62,6 +62,7 @@ func (w *TaskWorker) MuxWithAppToken(appToken string) *chi.Mux {
 	mux.Post("/start_task", w.handleStartTask)
 	mux.Post("/abort_task", w.handleAbortTask)
 	mux.Post("/pause_task", w.handlePauseTask)
+	mux.Post("/enqueue_decision", w.handleEnqueueDecision)
 	mux.Post("/sidecar_ask", w.handleSidecarAsk)
 	mux.Post("/sidecar_get", w.handleSidecarGet)
 	mux.Post("/sidecar_reset", w.handleSidecarReset)
@@ -87,6 +88,30 @@ func workerAppTokenMiddleware(expected string) func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+func (w *TaskWorker) handleEnqueueDecision(wr http.ResponseWriter, r *http.Request) {
+	var req EnqueueDecisionReq
+	if !decodeJSON(wr, r, &req) {
+		return
+	}
+	req.TaskID = strings.TrimSpace(req.TaskID)
+	if req.TaskID == "" {
+		writeError(wr, http.StatusBadRequest, "INVALID_TASK_ID", "task_id is required")
+		return
+	}
+	pid := w.ProcessID()
+	if req.ProcessID != "" && req.ProcessID != pid {
+		writeError(wr, http.StatusConflict, "STALE_PROCESS", "process_id does not match")
+		return
+	}
+	if !w.enqueueDecisionForRequest(req) {
+		writeJSON(wr, http.StatusOK, EnqueueDecisionResp{
+			Accepted: false, Found: false, ProcessID: pid, Reason: "no matching active attempt",
+		})
+		return
+	}
+	writeJSON(wr, http.StatusOK, EnqueueDecisionResp{Accepted: true, Found: true, ProcessID: pid})
 }
 
 func (w *TaskWorker) handlePing(wr http.ResponseWriter, r *http.Request) {

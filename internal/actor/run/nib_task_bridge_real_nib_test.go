@@ -321,6 +321,10 @@ func (testNibWorkerInvoker) AbortTask(context.Context, string, *worker.ControlTa
 	return &worker.ControlTaskResp{Accepted: true, Found: true}, nil
 }
 
+func (testNibWorkerInvoker) EnqueueDecision(context.Context, string, *worker.EnqueueDecisionReq) (*worker.EnqueueDecisionResp, error) {
+	return &worker.EnqueueDecisionResp{Accepted: true, Found: true}, nil
+}
+
 func (s *domainTaskStore) confirmAllReleases(taskID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

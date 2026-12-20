@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -139,6 +140,27 @@ type StartTaskResp struct {
 	Reason    string `json:"reason,omitempty"`
 }
 
+// EnqueueDecisionReq delivers one runtime decision or operator interjection to
+// an active task attempt. Empty Generation/Attempt/LeaseID fields fall back to
+// the unique active attempt for TaskID.
+type EnqueueDecisionReq struct {
+	TaskID     string            `json:"task_id"`
+	Generation uint64            `json:"generation,omitempty"`
+	Attempt    uint64            `json:"attempt,omitempty"`
+	LeaseID    string            `json:"lease_id,omitempty"`
+	ProcessID  string            `json:"process_id,omitempty"`
+	Decision   executor.Decision `json:"decision"`
+}
+
+// EnqueueDecisionResp reports whether a matching active attempt was found and
+// queued the decision/interjection.
+type EnqueueDecisionResp struct {
+	Accepted  bool   `json:"accepted"`
+	Found     bool   `json:"found"`
+	ProcessID string `json:"process_id,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+}
+
 // ControlTaskReq addresses one running task for abort or pause.
 type ControlTaskReq struct {
 	TaskID     string `json:"task_id"`
@@ -179,15 +201,31 @@ type activeTask struct {
 	decisions   []executor.Decision
 }
 
+func normalizeDecisionTarget(raw string) string {
+	if target := strings.ToLower(strings.TrimSpace(raw)); target != "" {
+		return target
+	}
+	return "worker"
+}
+
 func (a *activeTask) enqueueDecision(decision executor.Decision) {
 	if a == nil {
 		return
 	}
 	stored := decision
 	stored.Answer = append(json.RawMessage(nil), decision.Answer...)
+	id := strings.TrimSpace(stored.ID)
+	target := normalizeDecisionTarget(stored.Target)
 	a.decisionsMu.Lock()
+	defer a.decisionsMu.Unlock()
+	if id != "" {
+		for _, existing := range a.decisions {
+			if strings.TrimSpace(existing.ID) == id && normalizeDecisionTarget(existing.Target) == target {
+				return
+			}
+		}
+	}
 	a.decisions = append(a.decisions, stored)
-	a.decisionsMu.Unlock()
 }
 
 func (a *activeTask) drainDecisions() []executor.Decision {

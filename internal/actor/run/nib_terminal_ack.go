@@ -468,7 +468,7 @@ func applyNibTerminalAdoptionLocked(cur *persistedRunState, rec *nodeStateRecord
 	rec.WorkPromotionPending = false
 	if len(ad.ArtifactRefs) > 0 {
 		rec.TerminalArtifactPin = nibRunTerminalPinHolder(cur.RunID, ad.NodeAddr, ad.TaskID, ad.Generation)
-		published := publishedArtifactsFromRefs(ad.ArtifactRefs)
+		published := PublishedArtifactsFromRefs(ad.ArtifactRefs)
 		if len(published) > 0 {
 			if len(rec.Artifacts) == 0 {
 				rec.Artifacts = published
@@ -521,9 +521,9 @@ func shouldGateNibWorkPromotion(rec *nodeStateRecord, ad nibTerminalAdoption) bo
 	return strings.TrimSpace(rec.RepoURL) != "" && strings.TrimSpace(rec.CanonicalAddress) != ""
 }
 
-// publishedArtifactsFromRefs maps terminal receipt artifact references onto sofa's
+// PublishedArtifactsFromRefs maps terminal receipt artifact references onto sofa's
 // persisted published-artifact projection.
-func publishedArtifactsFromRefs(refs []model.ArtifactRef) []nibartifact.PublishedArtifact {
+func PublishedArtifactsFromRefs(refs []model.ArtifactRef) []nibartifact.PublishedArtifact {
 	out := make([]nibartifact.PublishedArtifact, 0, len(refs))
 	for _, ref := range refs {
 		name := strings.TrimSpace(ref.Name)
@@ -667,4 +667,41 @@ func applyNibReworkSourceResetLocked(rec *nodeStateRecord, advance mergeReworkAd
 	rec.CandidateBranch = ""
 	rec.ErrorMessage = ""
 	advanceNibTaskGenerationForRework(rec)
+}
+
+// ReconcileNibTerminalReceipts runs the production nib terminal receipt observation and
+// adoption pass (GetTask -> pin artifacts -> persist upper state -> AckTaskTerminal) for every
+// active task correlation in the Run's durable state, and latches SUCCEEDED once every DAG node
+// has completed.
+func (a *RunActor) ReconcileNibTerminalReceipts(ctx context.Context) error {
+	a.mu.Lock()
+	cur, ok, err := a.loadStateLocked(ctx)
+	var checks []nibTerminalCheck
+	if err == nil && ok {
+		var res reconcilePlanResult
+		a.planNibTerminalChecksLocked(&cur, &res)
+		checks = res.nibTerminalChecks
+	}
+	a.mu.Unlock()
+	if err != nil || !ok {
+		return err
+	}
+	if len(checks) == 0 {
+		return nil
+	}
+	if err := a.applyNibTerminalChecks(ctx, checks); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	cur, ok, err = a.loadStateLocked(ctx)
+	if err != nil || !ok {
+		return err
+	}
+	if cur.Status == RunStatusRunning && !cur.ManualPaused && allDAGNodesSucceeded(&cur) {
+		cur.Status = RunStatusSucceeded
+		cur.ErrorMessage = ""
+		return a.saveStateLocked(ctx, cur)
+	}
+	return nil
 }

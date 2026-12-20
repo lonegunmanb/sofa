@@ -139,10 +139,14 @@ type EventSink interface {
 
 // Decision describes one human decision request or response.
 type Decision struct {
-	ID     string          `json:"id"`
-	Prompt string          `json:"prompt,omitempty"`
-	Answer json.RawMessage `json:"answer,omitempty"`
-	Target string          `json:"target,omitempty"`
+	ID                  string          `json:"id"`
+	Prompt              string          `json:"prompt,omitempty"`
+	Answer              json.RawMessage `json:"answer,omitempty"`
+	Target              string          `json:"target,omitempty"`
+	WaitForConfirmation bool            `json:"wait_for_confirmation,omitempty"`
+	SourceKind          string          `json:"source_kind,omitempty"`
+	SourceClientName    string          `json:"source_client_name,omitempty"`
+	PreserveID          bool            `json:"preserve_id,omitempty"`
 }
 
 // DecisionClient is the executor-facing decision boundary.

@@ -240,3 +240,19 @@ func awaitDecisionAttempt(
 		return decisionAttemptProbe{}
 	}
 }
+
+func TestActiveTaskEnqueueDecisionDeduplicatesByIDAndTarget(t *testing.T) {
+	act := &activeTask{}
+	act.enqueueDecision(executor.Decision{ID: "msg-1", Answer: json.RawMessage(`"retry me"`)})
+	act.enqueueDecision(executor.Decision{ID: " msg-1 ", Answer: json.RawMessage(`"retry me"`), Target: "worker"})
+	act.enqueueDecision(executor.Decision{ID: "msg-1", Answer: json.RawMessage(`"other"`), Target: "qc"})
+	act.enqueueDecision(executor.Decision{ID: "", Answer: json.RawMessage(`"no id"`)})
+	act.enqueueDecision(executor.Decision{ID: "", Answer: json.RawMessage(`"no id"`)})
+	decisions := act.drainDecisions()
+	require.Len(t, decisions, 4, "duplicate id+target skipped, distinct targets and empty ids retained")
+	assert.Equal(t, "msg-1", decisions[0].ID)
+	assert.Empty(t, decisions[0].Target)
+	assert.Equal(t, "msg-1", decisions[1].ID)
+	assert.Equal(t, "qc", decisions[1].Target)
+	assert.Empty(t, act.drainDecisions())
+}

@@ -356,6 +356,10 @@ func (f *fakeWorkerInvoker) AbortTask(ctx context.Context, appID string, req *wo
 	return &worker.ControlTaskResp{Accepted: true, ProcessID: req.ProcessID}, nil
 }
 
+func (f *fakeWorkerInvoker) EnqueueDecision(_ context.Context, _ string, _ *worker.EnqueueDecisionReq) (*worker.EnqueueDecisionResp, error) {
+	return &worker.EnqueueDecisionResp{Accepted: true, Found: true}, nil
+}
+
 type presignGetCall struct {
 	key string
 	ttl time.Duration

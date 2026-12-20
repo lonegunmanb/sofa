@@ -2324,6 +2324,14 @@ func (s *Server) postNibBoardMessage(
 		Now:     s.cfg.Clock().UTC(),
 		Source:  req.Source,
 	})
+	if taskResp != nil {
+		// The durable board row is already persisted. A transient delivery failure is retried
+		// server-side for this original message ID, while a browser or API replay with the same ID
+		// is deduplicated downstream.
+		if err := s.deliverNibBoardInterjection(r.Context(), sum.TaskID, taskResp, entry); err != nil {
+			s.scheduleNibBoardDeliveryRetry(runID, canonical, sum.TaskID, taskResp, entry)
+		}
+	}
 	writeJSON(w, http.StatusOK, run.EnqueueInterjectionResp{
 		ID:                  entry.ID,
 		Target:              entry.Target,
