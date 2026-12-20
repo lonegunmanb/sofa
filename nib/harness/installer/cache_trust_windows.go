@@ -68,6 +68,14 @@ const pluginWindowsFileWriteMask windows.ACCESS_MASK = windows.DELETE | windows.
 	windows.GENERIC_ALL | windows.GENERIC_WRITE |
 	0x00000002 | 0x00000004 | 0x00000010 | 0x00000040 | 0x00000100
 
+// pluginWindowsAncestorReplaceMask covers permissions that can delete, rename,
+// or alter ACLs/ownership of an existing child entry. It excludes pure append
+// bits (FILE_ADD_FILE=0x02, FILE_ADD_SUBDIRECTORY=0x04) so standard Windows
+// volume roots like C:\ (which grant Authenticated Users:(AD)) remain trusted.
+const pluginWindowsAncestorReplaceMask windows.ACCESS_MASK = windows.DELETE | windows.WRITE_DAC | windows.WRITE_OWNER |
+	windows.GENERIC_ALL | windows.GENERIC_WRITE |
+	0x00000010 | 0x00000040 | 0x00000100
+
 func pluginSecurityDescriptorTrusted(sd *windows.SECURITY_DESCRIPTOR, requireOwnerCurrent, requireCurrentWrite bool) bool {
 	sid, err := currentPluginCacheUserSID()
 	if err != nil {
@@ -92,7 +100,9 @@ func pluginSecurityDescriptorTrustedForSID(
 	if err != nil || owner == nil {
 		return false
 	}
+	writeMask := pluginWindowsAncestorReplaceMask
 	if requireOwnerCurrent {
+		writeMask = pluginWindowsFileWriteMask
 		if !owner.Equals(sid) {
 			return false
 		}
@@ -103,14 +113,14 @@ func pluginSecurityDescriptorTrustedForSID(
 	if err != nil || dacl == nil {
 		return false
 	}
-	currentWritable, ok := pluginTrustedWindowsDACL(dacl, sid)
+	currentWritable, ok := pluginTrustedWindowsDACL(dacl, sid, writeMask)
 	if !ok {
 		return false
 	}
 	return !requireCurrentWrite || currentWritable
 }
 
-func pluginTrustedWindowsDACL(dacl *windows.ACL, current *windows.SID) (bool, bool) {
+func pluginTrustedWindowsDACL(dacl *windows.ACL, current *windows.SID, writeMask windows.ACCESS_MASK) (bool, bool) {
 	if dacl == nil || current == nil || dacl.AceCount == 0 {
 		return false, false
 	}
@@ -124,7 +134,7 @@ func pluginTrustedWindowsDACL(dacl *windows.ACL, current *windows.SID) (bool, bo
 		if sid == nil || !sid.IsValid() {
 			return false, false
 		}
-		writes := ace.Mask&pluginWindowsFileWriteMask != 0
+		writes := ace.Mask&writeMask != 0
 		inheritOnly := ace.Header.AceFlags&windows.INHERIT_ONLY_ACE != 0
 		switch ace.Header.AceType {
 		case windows.ACCESS_DENIED_ACE_TYPE:
@@ -136,13 +146,11 @@ func pluginTrustedWindowsDACL(dacl *windows.ACL, current *windows.SID) (bool, bo
 		default:
 			return false, false
 		}
-		if !writes {
+		if !writes || inheritOnly {
 			continue
 		}
 		if sid.Equals(current) {
-			if !inheritOnly {
-				currentWritable = true
-			}
+			currentWritable = true
 			continue
 		}
 		if !pluginTrustedWindowsWriterSID(sid) {
