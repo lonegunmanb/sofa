@@ -190,7 +190,7 @@ func writeTempSSHKey(val string) (string, func(), error) {
 		return "", noop, fmt.Errorf("create temp ssh key directory: %w", err)
 	}
 	keyFilePath := filepath.Join(tmpDir, "id_key")
-	f, err := os.OpenFile(keyFilePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	f, err := os.OpenFile(keyFilePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600) //nolint:gosec // G304: keyFilePath lives in a freshly created 0700 temp dir
 	if err != nil {
 		_ = os.RemoveAll(tmpDir)
 		return "", noop, fmt.Errorf("create temp ssh key file: %w", err)
@@ -330,7 +330,7 @@ func (a *CLIAdapter) runGit(ctx context.Context, workDir string, env []string, s
 	if env == nil {
 		env = append(sanitizedGitBaseEnv(os.Environ()), "GIT_TERMINAL_PROMPT=0")
 	}
-	cmd := exec.CommandContext(ctx, a.gitBin(), args...)
+	cmd := exec.CommandContext(ctx, a.gitBin(), args...) //nolint:gosec // G204: vetted git subprocess with internal arguments
 	configureGitCommand(cmd)
 	cmd.Dir = workDir
 	cmd.Env = env
@@ -397,7 +397,7 @@ func isolatedBareRepoInitCommands(objectFormat string) [][]string {
 }
 
 func (a *CLIAdapter) initIsolatedBareRepo(ctx context.Context, dir, objectFormat string, env []string, secrets []string) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // G301: isolated git worktree must stay traversable by non-root sandbox users
 		return fmt.Errorf("create bare git directory %q: %w", dir, err)
 	}
 	for _, args := range isolatedBareRepoInitCommands(objectFormat) {
@@ -409,7 +409,7 @@ func (a *CLIAdapter) initIsolatedBareRepo(ctx context.Context, dir, objectFormat
 }
 
 func (a *CLIAdapter) initIsolatedRepo(ctx context.Context, dir, objectFormat string, env []string, secrets []string) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // G301: isolated git worktree must stay traversable by non-root sandbox users
 		return fmt.Errorf("create git directory %q: %w", dir, err)
 	}
 	for _, args := range isolatedRepoInitCommands(objectFormat) {

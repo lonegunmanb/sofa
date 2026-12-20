@@ -147,7 +147,7 @@ func (s *Server) extractPlanVars(ctx context.Context, blobKey, planSHA, cacheKey
 		return nil, nil, func() {}, err
 	}
 	planPath := filepath.Join(tmpDir, "plan.sofaplan")
-	f, err := os.OpenFile(planPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	f, err := os.OpenFile(planPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600) //nolint:gosec // G304: planPath lives in an internally created temp dir
 	if err != nil {
 		_ = rc.Close()
 		cleanup()
@@ -774,7 +774,7 @@ func (s *Server) storeForkPlan(
 	if err != nil {
 		return blob.ObjectMeta{}, &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(redactText(err.Error(), sensitiveValues))}
 	}
-	f, err := os.Open(archivePath)
+	f, err := os.Open(archivePath) //nolint:gosec // G304: archivePath lives in an internally created fork work dir
 	if err != nil {
 		return blob.ObjectMeta{}, &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(redactText(err.Error(), sensitiveValues))}
 	}
@@ -1027,15 +1027,33 @@ func (s *Server) compileFork(ctx context.Context, loaded *plan.LoadedArchive, me
 	}
 
 	// Copy the archive out before the work directory is removed.
-	finalPath := filepath.Join(os.TempDir(), fmt.Sprintf("sofa-fork-%s.sofaplan", uuid.NewString()))
-	raw, err := os.ReadFile(archivePath)
+	finalPath, err := writeForkPlanTemp(archivePath)
 	if err != nil {
 		return nil, "", err
 	}
-	if err := os.WriteFile(finalPath, raw, 0o600); err != nil {
-		return nil, "", err
-	}
 	return newPlanned, finalPath, nil
+}
+
+func writeForkPlanTemp(archivePath string) (string, error) {
+	raw, err := os.ReadFile(archivePath) //nolint:gosec // G304: archivePath lives in an internally created fork work dir
+	if err != nil {
+		return "", err
+	}
+	tmp, err := os.CreateTemp(os.TempDir(), "sofa-fork-*.sofaplan")
+	if err != nil {
+		return "", err
+	}
+	finalPath := tmp.Name()
+	if _, writeErr := tmp.Write(raw); writeErr != nil {
+		_ = tmp.Close()
+		_ = os.Remove(finalPath)
+		return "", writeErr
+	}
+	if closeErr := tmp.Close(); closeErr != nil {
+		_ = os.Remove(finalPath)
+		return "", closeErr
+	}
+	return finalPath, nil
 }
 
 // usableModulesDir accepts the extracted modules directory only when it actually holds modules.

@@ -122,7 +122,7 @@ func (s *Server) loadPlanArchive(ctx context.Context, state *run.GetRunStateResp
 		return nil, err
 	}
 	planPath := filepath.Join(tmpDir, "plan.sofaplan")
-	f, err := os.OpenFile(planPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	f, err := os.OpenFile(planPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600) //nolint:gosec // G304: planPath lives in an internally created temp dir
 	if err != nil {
 		_ = rc.Close()
 		return nil, err

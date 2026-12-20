@@ -610,7 +610,7 @@ func (s *Server) runObservation(ctx context.Context, rawData []byte) (mcpserver.
 			ErrorMessage: nodeState.ErrorMessage,
 			// The Run snapshot carries the execution epoch, and every rework bumps it by one, so the
 			// rework count is derived instead of paying a per-node Actor read just to observe it.
-			ReworkCount: int(nodeState.CurrentEpoch) - 1,
+			ReworkCount: clampEpochToInt(nodeState.CurrentEpoch) - 1,
 		})
 	}
 	// A run with no cards yet answers an empty page. A failed read is not an empty page: treating it

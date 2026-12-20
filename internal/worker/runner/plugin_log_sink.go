@@ -77,7 +77,7 @@ func newPluginLogSink(logPath string, onWarn func(line string)) (*pluginLogSink,
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create plugin log dir %q: %w", dir, err)
 	}
-	file, err := os.OpenFile(trimmed, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	file, err := os.OpenFile(trimmed, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) //nolint:gosec // G304: log path is resolved from an internal worker temp root
 	if err != nil {
 		return nil, fmt.Errorf("open plugin log %q: %w", trimmed, err)
 	}

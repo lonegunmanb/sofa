@@ -222,7 +222,7 @@ func scanSkillEntries(
 		if mdErr != nil || mdInfo.Mode()&os.ModeSymlink != 0 || !mdInfo.Mode().IsRegular() {
 			continue
 		}
-		mdBytes, readErr := os.ReadFile(skillMDPath)
+		mdBytes, readErr := os.ReadFile(skillMDPath) //nolint:gosec // G304: skillMDPath verified non-symlink under hostDir above
 		if readErr != nil {
 			return nil, false, fmt.Errorf("read skill manifest %q: %w", skillMDPath, readErr)
 		}
@@ -255,7 +255,7 @@ func stageEnabledSkills(index int, hostDir string, enabledSubdirs []string, in s
 	if err := os.RemoveAll(destRoot); err != nil {
 		return "", fmt.Errorf("reset skill stage dir %q: %w", destRoot, err)
 	}
-	if err := os.MkdirAll(destRoot, 0o755); err != nil {
+	if err := os.MkdirAll(destRoot, 0o755); err != nil { //nolint:gosec // G301: staged skills are mounted read-only for non-root container users
 		return "", fmt.Errorf("create skill stage dir %q: %w", destRoot, err)
 	}
 	for _, sub := range enabledSubdirs {
@@ -606,7 +606,7 @@ func copyCleanSkillTree(srcDir, dstDir string) error {
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return nil
 	}
-	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+	if err := os.MkdirAll(dstDir, 0o755); err != nil { //nolint:gosec // G301: staged skills are mounted read-only for non-root container users
 		return err
 	}
 	entries, err := os.ReadDir(srcDir)
@@ -635,7 +635,7 @@ func copyCleanSkillTree(srcDir, dstDir string) error {
 		if !entryInfo.Mode().IsRegular() {
 			continue
 		}
-		data, err := os.ReadFile(srcPath)
+		data, err := os.ReadFile(srcPath) //nolint:gosec // G304: srcPath is walked from a non-symlink skill tree under srcDir
 		if err != nil {
 			return err
 		}
@@ -643,7 +643,7 @@ func copyCleanSkillTree(srcDir, dstDir string) error {
 		if entryInfo.Mode().Perm()&0o111 != 0 || bytes.HasPrefix(data, []byte("#!")) {
 			mode = 0o755
 		}
-		if err := os.WriteFile(dstPath, data, mode); err != nil {
+		if err := os.WriteFile(dstPath, data, mode); err != nil { //nolint:gosec // G703: dstPath joins a vetted ReadDir entry name under destDir; symlinks rejected
 			return err
 		}
 		if err := os.Chmod(dstPath, mode); err != nil {

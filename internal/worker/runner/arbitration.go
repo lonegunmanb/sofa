@@ -728,7 +728,7 @@ var workspaceGitDiffRunner = runWorkspaceGitDiff
 func runWorkspaceGitDiff(ctx context.Context, workspaceDir, baseSHA, headSHA string, limit int) (string, bool, error) {
 	diffCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := exec.CommandContext(diffCtx, "git", "-C", workspaceDir, "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", baseSHA, headSHA, "--")
+	cmd := exec.CommandContext(diffCtx, "git", "-C", workspaceDir, "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", baseSHA, headSHA, "--") //nolint:gosec // G204: vetted git subprocess with validated SHA arguments
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return "", false, err

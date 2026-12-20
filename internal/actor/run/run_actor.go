@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"math"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -810,6 +811,20 @@ func (a *RunActor) runIDFallback(reqRunID string) string {
 	return strings.TrimSpace(reqRunID)
 }
 
+func clampUint64ToInt(v uint64) int {
+	if v > math.MaxInt {
+		return math.MaxInt
+	}
+	return int(v)
+}
+
+func clampUint64ToInt64(v uint64) int64 {
+	if v > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(v)
+}
+
 func (a *RunActor) syncOperatorAndEvents(ctx context.Context, st persistedRunState) {
 	if a.opts.OperatorIndex != nil && st.Status != RunStatusDeleted {
 		opCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
@@ -947,7 +962,7 @@ func (a *RunActor) publishNodeStateEvent(ctx context.Context, runID string, rec 
 		"status":       string(status),
 		"prior_status": string(priorStatus),
 		// The epoch is always present so the WebUI can render `e0` instead of hiding the badge.
-		"epoch": int(rec.CurrentEpoch),
+		"epoch": clampUint64ToInt(rec.CurrentEpoch),
 		"ts":    runEventTimestamp(a.opts.Clock()),
 	}
 	if nodeID := strings.TrimSpace(rec.CanonicalAddress); nodeID != "" && nodeID != addr {
@@ -988,7 +1003,7 @@ func (a *RunActor) publishTopologyChangedEvent(ctx context.Context, runID string
 		"run_id": runID,
 		"reason": snapshot.Reason,
 		"added":  added,
-		"epoch":  int(snapshot.Epoch),
+		"epoch":  clampUint64ToInt(snapshot.Epoch),
 		"ts":     runEventTimestamp(a.opts.Clock()),
 	}
 	pubCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultRelayPublishTimeout)
@@ -2951,7 +2966,7 @@ func (a *RunActor) publishReconcileProjections(ctx context.Context, req *Reconci
 	if plan.statusChanged || st.Status != prevStatus {
 		if req != nil && req.Reason == "operator-recovery" {
 			snapshot := st
-			go a.syncOperatorAndEvents(context.Background(), snapshot)
+			go a.syncOperatorAndEvents(context.WithoutCancel(ctx), snapshot)
 		} else {
 			a.syncOperatorAndEvents(ctx, st)
 		}
@@ -2963,7 +2978,7 @@ func (a *RunActor) publishReconcileProjections(ctx context.Context, req *Reconci
 	// node list can reload the run instead of showing a stale DAG.
 	for _, snapshot := range plan.topology {
 		if req != nil && req.Reason == "operator-recovery" {
-			go a.publishTopologyChangedEvent(context.Background(), st.RunID, snapshot)
+			go a.publishTopologyChangedEvent(context.WithoutCancel(ctx), st.RunID, snapshot)
 			continue
 		}
 		a.publishTopologyChangedEvent(ctx, st.RunID, snapshot)

@@ -154,7 +154,7 @@ func defaultRemoteRetryJitter(delay time.Duration) time.Duration {
 	if half <= 0 {
 		return delay
 	}
-	return half + time.Duration(rand.Int64N(int64(half)+1))
+	return half + time.Duration(rand.Int64N(int64(half)+1)) //nolint:gosec // G404: non-cryptographic retry jitter
 }
 
 func remoteRetryBackoff(opts RemoteRetryOptions, attempt int) time.Duration {
