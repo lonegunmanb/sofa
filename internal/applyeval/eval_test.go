@@ -3,6 +3,7 @@ package applyeval_test
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -333,6 +334,7 @@ output "propagated_secret" {
 	require.NoError(t, err)
 	assert.False(t, streamingMerge.SourcesKnown)
 	assert.Nil(t, streamingMerge.Sources)
+	assert.False(t, streamingMerge.MaxReworksSet)
 	assert.Equal(t, "sofa/run-1/worker.design", streamingMerge.Upstream.Ref)
 	assert.Equal(t, "https://github.com/example/sofa.git", streamingMerge.SourceURL)
 
@@ -358,6 +360,8 @@ output "propagated_secret" {
 	assert.Equal(t, "sofa/run-1/worker.design", merged.Upstream.Ref)
 	assert.Equal(t, "https://github.com/example/sofa.git", merged.SourceURL)
 	assert.Equal(t, []string{"sofa/run-1/worker.implement", "sofa/run-1/dyn.api", "sofa/run-1/dyn.ui"}, merged.Sources)
+	assert.False(t, merged.MaxReworksSet)
+	assert.Equal(t, 3, merged.MaxReworks, "omitted max_reworks defaults to the resolved branch count at apply time")
 	require.Len(t, merged.Gatekeepers, 1)
 	assert.Equal(t, "unit", merged.Gatekeepers[0].Name)
 
@@ -2888,6 +2892,306 @@ merge "default_merge" {
 	mat, err := applyeval.EvalMergeBase(evalCtx, legacy)
 	require.NoError(t, err)
 	assert.Equal(t, "rebase", mat.Strategy, "a legacy plan without strategy must default to rebase during apply")
+}
+
+func TestEvalMergeBaseDefaultMaxReworksFromPlannedBranches(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	writeHCLFile(t, filepath.Join(rootDir, "main.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "local" {}
+
+worker "a" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "A"
+}
+worker "b" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "B"
+}
+worker "c" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "C"
+}
+worker "d" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "D"
+}
+worker "e" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "E"
+}
+
+merge "m2" {
+  upstream = worker.a
+  sources  = [worker.a, worker.b]
+}
+merge "m3" {
+  upstream = worker.a
+  sources  = [worker.a, worker.b, worker.c]
+}
+merge "m5" {
+  upstream = worker.a
+  sources  = [worker.a, worker.b, worker.c, worker.d, worker.e]
+}
+merge "m0" {
+  upstream    = worker.a
+  sources     = [worker.a, worker.b, worker.c]
+  max_reworks = 0
+}
+merge "m1" {
+  upstream    = worker.a
+  sources     = [worker.a, worker.b, worker.c]
+  max_reworks = 1
+}
+`)
+
+	planned := compileTestPlan(t, rootDir)
+	workers := map[string]applyeval.WorkerRuntimeResult{}
+	for _, name := range []string{"a", "b", "c", "d", "e"} {
+		workers["worker."+name] = applyeval.WorkerRuntimeResult{
+			WorkBranch: "sofa/run-defaults/worker." + name,
+			CommitSHA:  strings.Repeat(name, 40),
+		}
+	}
+	evalCtx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{Workers: workers})
+	require.NoError(t, err)
+
+	expectations := []struct {
+		addr    string
+		want    int
+		wantSet bool
+	}{
+		{"merge.m2", 2, false},
+		{"merge.m3", 3, false},
+		{"merge.m5", 5, false},
+		{"merge.m0", 0, true},
+		{"merge.m1", 1, true},
+	}
+	for _, want := range expectations {
+		node := nodeByAddress(t, planned, want.addr)
+		// Plan export preserves the omitted marker alongside the plan-time default.
+		setAttr := node.Config.GetAttr("max_reworks_set")
+		require.True(t, setAttr.IsKnown())
+		assert.Equal(t, want.wantSet, setAttr.True())
+		exportedMax := node.Config.GetAttr("max_reworks")
+		exportedInt, _ := exportedMax.AsBigFloat().Int64()
+		assert.Equal(t, want.want, int(exportedInt))
+
+		mat, err := applyeval.EvalMergeBase(evalCtx, node)
+		require.NoError(t, err)
+		assert.Equal(t, want.want, mat.MaxReworks, want.addr)
+		assert.Equal(t, want.wantSet, mat.MaxReworksSet, want.addr)
+	}
+}
+
+func TestEvalMergeBaseStreamingCardinalityAndLegacyBudgets(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	writeHCLFile(t, filepath.Join(rootDir, "main.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "local" {}
+
+worker "a" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "A"
+}
+worker "b" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "B"
+}
+worker "c" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "C"
+}
+
+dynamic_worker "fan" {
+  parallelism = 3
+  workers = [
+    { name = "x", upstream = worker.a, model = "gpt-5", system_prompt = "X" },
+    { name = "y", upstream = worker.a, model = "gpt-5", system_prompt = "Y" },
+    { name = "z", upstream = worker.a, model = "gpt-5", system_prompt = "Z" },
+  ]
+}
+
+merge "static" {
+  upstream = worker.a
+  sources  = [worker.a, worker.b, worker.c]
+}
+
+merge "dynamic" {
+  upstream = worker.a
+  sources  = [dynamic_worker.fan]
+}
+
+merge "dynamic_values" {
+  upstream = worker.a
+  sources  = values(dynamic_worker.fan.workers)
+}
+
+merge "dynamic_for" {
+  upstream = worker.a
+  sources  = [for _, instance in dynamic_worker.fan.workers : instance]
+}
+
+merge "dynamic_set" {
+  upstream = worker.a
+  sources  = toset(concat(values(dynamic_worker.fan.workers), [dynamic_worker.fan.workers["x"]]))
+}
+
+merge "static_set" {
+  upstream = worker.a
+  sources  = toset([worker.a, worker.b, worker.c])
+}
+
+merge "static_set_overlap" {
+  upstream = worker.a
+  sources  = toset([worker.a, worker.b, worker.a, worker.c])
+}
+`)
+
+	planned := compileTestPlan(t, rootDir)
+	state := applyeval.RuntimeState{
+		Workers: map[string]applyeval.WorkerRuntimeResult{
+			"worker.a": {WorkBranch: "sofa/run/worker.a", CommitSHA: strings.Repeat("a", 40)},
+		},
+		DynamicWorkers: map[string]applyeval.DynamicWorkerRuntimeResult{
+			"dynamic_worker.fan": {
+				Keys:    []string{"x", "y", "z"},
+				Partial: true,
+				Instances: map[string]applyeval.WorkerRuntimeResult{
+					"x": {WorkBranch: "sofa/run/fan.x", CommitSHA: strings.Repeat("x", 40)},
+					"y": {},
+					"z": {},
+				},
+			},
+		},
+	}
+	evalCtx, err := applyeval.BuildEvalContext(planned, state)
+	require.NoError(t, err)
+
+	staticMat, err := applyeval.EvalMergeBase(evalCtx, nodeByAddress(t, planned, "merge.static"))
+	require.NoError(t, err)
+	assert.False(t, staticMat.SourcesKnown)
+	assert.True(t, staticMat.BranchCountKnown)
+	assert.Equal(t, 3, staticMat.MaxReworks, "streaming static merge honors known planned branch cardinality")
+	assert.False(t, staticMat.MaxReworksSet)
+
+	dynamicMat, err := applyeval.EvalMergeBase(evalCtx, nodeByAddress(t, planned, "merge.dynamic"))
+	require.NoError(t, err)
+	assert.False(t, dynamicMat.SourcesKnown)
+	assert.True(t, dynamicMat.BranchCountKnown)
+	assert.Equal(t, 3, dynamicMat.MaxReworks, "streaming expanded dynamic_worker merge honors cardinality before all instances publish")
+	assert.False(t, dynamicMat.MaxReworksSet)
+
+	for _, addr := range []string{"merge.dynamic_values", "merge.dynamic_for"} {
+		mat, err := applyeval.EvalMergeBase(evalCtx, nodeByAddress(t, planned, addr))
+		require.NoError(t, err)
+		assert.False(t, mat.SourcesKnown, addr)
+		assert.True(t, mat.BranchCountKnown, addr)
+		assert.Equal(t, 3, mat.MaxReworks, addr+" honors expanded dynamic_worker item cardinality while unknown")
+		assert.False(t, mat.MaxReworksSet, addr)
+	}
+
+	for _, addr := range []string{"merge.static_set", "merge.static_set_overlap"} {
+		mat, err := applyeval.EvalMergeBase(evalCtx, nodeByAddress(t, planned, addr))
+		require.NoError(t, err)
+		assert.False(t, mat.SourcesKnown, addr)
+		assert.True(t, mat.BranchCountKnown, addr)
+		assert.Equal(t, 3, mat.MaxReworks, addr+" counts distinct static block identities while streaming")
+		assert.False(t, mat.MaxReworksSet, addr)
+	}
+
+	setMat, err := applyeval.EvalMergeBase(evalCtx, nodeByAddress(t, planned, "merge.dynamic_set"))
+	require.NoError(t, err)
+	assert.False(t, setMat.SourcesKnown)
+	assert.False(t, setMat.BranchCountKnown, "partially known set cardinality cannot be determined while unknowns may coalesce")
+	assert.Equal(t, 2, setMat.MaxReworks, "unresolved set cardinality uses the fallback budget")
+	assert.False(t, setMat.MaxReworksSet)
+
+	fullState := state
+	fullInstances := maps.Clone(state.DynamicWorkers["dynamic_worker.fan"].Instances)
+	for _, key := range []string{"y", "z"} {
+		fullInstances[key] = applyeval.WorkerRuntimeResult{
+			WorkBranch: "sofa/run/fan." + key,
+			CommitSHA:  strings.Repeat(key, 40),
+		}
+	}
+	fullState.DynamicWorkers = maps.Clone(state.DynamicWorkers)
+	fullState.DynamicWorkers["dynamic_worker.fan"] = applyeval.DynamicWorkerRuntimeResult{
+		Keys:      []string{"x", "y", "z"},
+		Instances: fullInstances,
+	}
+	fullEvalCtx, err := applyeval.BuildEvalContext(planned, fullState)
+	require.NoError(t, err)
+	resolvedSetMat, err := applyeval.EvalMergeBase(fullEvalCtx, nodeByAddress(t, planned, "merge.dynamic_set"))
+	require.NoError(t, err)
+	assert.True(t, resolvedSetMat.SourcesKnown)
+	assert.True(t, resolvedSetMat.BranchCountKnown)
+	assert.Equal(t, 3, resolvedSetMat.MaxReworks, "published overlapping set coalesces duplicates to three branches")
+	assert.False(t, resolvedSetMat.MaxReworksSet)
+
+	archived := nodeByAddress(t, planned, "merge.static")
+	attrs := archived.Config.AsValueMap()
+	delete(attrs, "max_reworks")
+	delete(attrs, "max_reworks_set")
+	delete(attrs, "sources_expr")
+	archived.Config = cty.ObjectVal(attrs)
+	archivedMat, err := applyeval.EvalMergeBase(evalCtx, archived)
+	require.NoError(t, err)
+	assert.Equal(t, 3, archivedMat.MaxReworks, "archived merge with both budget fields absent derives planned branch cardinality while streaming")
+	assert.False(t, archivedMat.MaxReworksSet)
+
+	archivedStaticSet := nodeByAddress(t, planned, "merge.static_set")
+	attrs = archivedStaticSet.Config.AsValueMap()
+	delete(attrs, "max_reworks")
+	delete(attrs, "max_reworks_set")
+	delete(attrs, "sources_expr")
+	archivedStaticSet.Config = cty.ObjectVal(attrs)
+	archivedStaticSetMat, err := applyeval.EvalMergeBase(evalCtx, archivedStaticSet)
+	require.NoError(t, err)
+	assert.Equal(t, 3, archivedStaticSetMat.MaxReworks, "legacy archived static set derives distinct block identities while streaming")
+	assert.False(t, archivedStaticSetMat.MaxReworksSet)
+
+	for _, explicit := range []int{0, 1, 2} {
+		legacy := nodeByAddress(t, planned, "merge.static")
+		attrs := legacy.Config.AsValueMap()
+		delete(attrs, "max_reworks_set")
+		attrs["max_reworks"] = cty.NumberIntVal(int64(explicit))
+		legacy.Config = cty.ObjectVal(attrs)
+		mat, err := applyeval.EvalMergeBase(evalCtx, legacy)
+		require.NoError(t, err)
+		assert.True(t, mat.MaxReworksSet, "legacy serialized max_reworks %d must remain authoritative", explicit)
+		assert.Equal(t, explicit, mat.MaxReworks)
+	}
 }
 
 func TestEvalReadyWorkerTolerationsStaticAndDeferred(t *testing.T) {

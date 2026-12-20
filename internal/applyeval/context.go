@@ -51,12 +51,15 @@ type WorkerRuntimeResult struct {
 	Artifacts  map[string]ArtifactRuntimeState
 }
 
-// DynamicWorkerRuntimeResult captures the completed runtime outputs of a dynamic_worker node.
+// DynamicWorkerRuntimeResult captures the runtime outputs of a dynamic_worker node.
+// Partial is true when the fan-out keys are known during streaming but one or more
+// instance branch names are still unpublished.
 type DynamicWorkerRuntimeResult struct {
 	Address   string
 	Name      string
 	Keys      []string
 	Instances map[string]WorkerRuntimeResult
+	Partial   bool
 }
 
 // SerializedWorkerRuntimeResult captures the rolling chain state of a serialized_worker node.
@@ -257,7 +260,8 @@ func nodeRuntimeValue(node plan.NodeSpec, state RuntimeState) (cty.Value, bool, 
 		return buildWorkerValue(node, wRes, ok), ok, true
 	case "dynamic_worker":
 		dRes, ok := state.DynamicWorkers[node.Address]
-		return buildDynamicWorkerValue(node, dRes, ok), ok, true
+		completed := ok && !dRes.Partial
+		return buildDynamicWorkerValue(node, dRes, completed), completed, true
 	case "serialized_worker":
 		sRes, sOk := state.SerializedWorkers[node.Address]
 		completed := sOk && sRes.Completed
@@ -797,6 +801,9 @@ func buildDynamicWorkerValue(node plan.NodeSpec, res DynamicWorkerRuntimeResult,
 	itemType, hasResult := dynamicWorkerItemType(dynamicWorkerElementAt(node, 0))
 
 	if !completed {
+		if res.Partial && len(res.Keys) > 0 {
+			return buildPartialDynamicWorkerValue(addr, name, res, itemType)
+		}
 		return cty.ObjectVal(map[string]cty.Value{
 			"address":       cty.StringVal(addr),
 			"kind":          cty.StringVal("dynamic_worker"),
@@ -848,6 +855,26 @@ func buildDynamicWorkerValue(node plan.NodeSpec, res DynamicWorkerRuntimeResult,
 		workersMap[k] = cty.ObjectVal(itemAttrs)
 	}
 
+	return cty.ObjectVal(map[string]cty.Value{
+		"address":       cty.StringVal(addr),
+		"kind":          cty.StringVal("dynamic_worker"),
+		"name":          cty.StringVal(name),
+		"workers":       cty.MapVal(workersMap),
+		"work_branches": cty.ListVal(branches),
+	})
+}
+
+func buildPartialDynamicWorkerValue(addr, name string, res DynamicWorkerRuntimeResult, itemType cty.Type) cty.Value {
+	workersMap := make(map[string]cty.Value, len(res.Keys))
+	branches := make([]cty.Value, 0, len(res.Keys))
+	for _, k := range res.Keys {
+		if res.Instances[k].WorkBranch != "" {
+			branches = append(branches, cty.StringVal(res.Instances[k].WorkBranch))
+		} else {
+			branches = append(branches, cty.UnknownVal(cty.String))
+		}
+		workersMap[k] = cty.UnknownVal(itemType)
+	}
 	return cty.ObjectVal(map[string]cty.Value{
 		"address":       cty.StringVal(addr),
 		"kind":          cty.StringVal("dynamic_worker"),

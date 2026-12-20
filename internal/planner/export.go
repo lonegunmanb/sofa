@@ -1188,6 +1188,7 @@ func encodeMergeConfig(cfg mergespec.Config, eachVal cty.Value) cty.Value {
 		"tolerations_expr":    cty.StringVal(cfg.TolerationsExpr),
 		"strategy":            cty.StringVal(cfg.Strategy),
 		"max_reworks":         cty.NumberIntVal(int64(cfg.MaxReworks)),
+		"max_reworks_set":     cty.BoolVal(cfg.MaxReworksSet),
 		"sandbox":             sandboxVal,
 		"gatekeepers":         encodeGatekeepers(cfg.Gatekeepers),
 		"after":               afterVal,
