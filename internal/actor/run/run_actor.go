@@ -8053,9 +8053,7 @@ func (a *RunActor) ResumeRun(ctx context.Context, _ *ResumeRunReq) (*ResumeRunRe
 	}
 	a.mu.Unlock()
 
-	if wErr := a.wakeAnsweredWaitingWorkers(ctx, st.RunID, waitingWorkers); wErr != nil {
-		return nil, wErr
-	}
+	wakeErr := a.wakeAnsweredWaitingWorkers(ctx, st.RunID, waitingWorkers)
 	a.mu.Lock()
 	if cur, ok, lErr := a.loadStateLocked(ctx); lErr == nil && ok {
 		st = cur
@@ -8066,9 +8064,19 @@ func (a *RunActor) ResumeRun(ctx context.Context, _ *ResumeRunReq) (*ResumeRunRe
 	if a.opts.ReminderScheduler != nil && a.ID() != "" {
 		_ = a.opts.ReminderScheduler.EnsureReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder, a.opts.ReconcileInterval, a.opts.ReconcileInterval)
 	}
-	recResp, err := a.Reconcile(ctx, &ReconcileReq{Reason: "resume"})
-	if err != nil {
-		return nil, err
+	// Reconcile is the idempotent convergence point: it re-attempts any parked resume and
+	// dispatches freshly bumped FAILED workers, so a transient wake RPC failure does not
+	// strand a FAILED worker. The wake error is still surfaced for the existing lost-reply
+	// contract; retrying resume is idempotent and converges.
+	recResp, recErr := a.Reconcile(ctx, &ReconcileReq{Reason: "resume"})
+	if recErr != nil {
+		if wakeErr != nil {
+			return nil, errors.Join(wakeErr, recErr)
+		}
+		return nil, recErr
+	}
+	if wakeErr != nil {
+		return nil, wakeErr
 	}
 	return &ResumeRunResp{
 		Resumed: true,
@@ -8172,7 +8180,14 @@ func (a *RunActor) rewindAfterStepForResume(st *persistedRunState, canon string,
 // resumeNodeRecord rewinds one node record and reports whether it is a WAITING_HUMAN worker.
 func resumeNodeRecord(st *persistedRunState, canon string, rec *nodeStateRecord) bool {
 	switch {
-	case rec.Status == StatusPaused || rec.Status == StatusFailed:
+	case rec.Status == StatusFailed:
+		// A FAILED node's nib task is terminal and cannot be resumed in place. Bump the
+		// deterministic generation so Reconcile submits a fresh attempt while preserving
+		// the node's checkpoints and work-branch state.
+		bumpNibTaskGenerationIfOwned(rec)
+		rec.Status = StatusPending
+		rec.ErrorMessage = ""
+	case rec.Status == StatusPaused:
 		rec.Status = StatusPending
 		rec.ErrorMessage = ""
 	case rec.Kind == "worker" && rec.Status == StatusWaitingHuman:
@@ -8230,7 +8245,7 @@ func (a *RunActor) resumeOneNibTask(ctx context.Context, bridge *NibTaskBridge, 
 	switch {
 	case errors.Is(rErr, ErrNibResumeFenceInvalid):
 		return a.releaseNibResumeReservation(ctx, target.canon, target.req)
-	case isNibTaskNotFound(rErr):
+	case isNibTaskNotFound(rErr) || isNibResumeNotResumable(rErr):
 		return a.invalidateMissingNibTask(ctx, target.canon, target.req)
 	case rErr != nil:
 		if pErr := a.reconcileSupersededResumeAfterError(ctx, target.canon, target.req); pErr != nil {
