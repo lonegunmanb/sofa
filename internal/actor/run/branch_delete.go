@@ -4,6 +4,7 @@ import (
 	"context"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"sort"
+	"strings"
 	"time"
 
 	gitx "github.com/lonegunmanb/sofa/internal/git/substrate"
@@ -15,6 +16,15 @@ const DefaultDeleteBatchTimeout = 60 * time.Second
 type remoteBranchBatchDeleter interface {
 	DeleteRemoteBranches(
 		ctx context.Context, repoURL string, branches []string, auth git.AuthConfig,
+	) ([]string, error)
+}
+
+// remoteBranchPrefixLister is optional so existing fake and mock GitAdapter implementations stay
+// backward compatible. Adapters that support remote prefix discovery let DeleteRun sweep leftover
+// per-attempt checkpoint and candidate branches that were never exhaustively recorded in the ledger.
+type remoteBranchPrefixLister interface {
+	ListRemoteBranchesWithPrefix(
+		ctx context.Context, repoURL string, prefixes []string, auth git.AuthConfig,
 	) ([]string, error)
 }
 
@@ -39,6 +49,148 @@ func groupDeleteBranchTargets(targets []gitx.BranchTarget) []deleteBranchGroup {
 		return gitx.NormalizeRepoURL(groups[i].repoURL) < gitx.NormalizeRepoURL(groups[j].repoURL)
 	})
 	return groups
+}
+
+func groupDeleteBranchTargetsForRun(targets []gitx.BranchTarget, inputs *deleteCleanupInputs) []deleteBranchGroup {
+	groups := groupDeleteBranchTargets(targets)
+	indexByRepo := make(map[string]int, len(groups))
+	for idx, group := range groups {
+		indexByRepo[gitx.NormalizeRepoURL(group.repoURL)] = idx
+	}
+	rawURLByNormalized := make(map[string]string, len(inputs.sources))
+	for _, source := range inputs.sources {
+		norm := gitx.NormalizeRepoURL(source.URL)
+		if norm == "" {
+			continue
+		}
+		if _, exists := rawURLByNormalized[norm]; !exists {
+			rawURLByNormalized[norm] = source.URL
+		}
+	}
+	for normRepo := range inputs.sourceAuthByRepo {
+		if normRepo == "" {
+			continue
+		}
+		if _, exists := indexByRepo[normRepo]; exists {
+			continue
+		}
+		repoURL := rawURLByNormalized[normRepo]
+		if repoURL == "" {
+			repoURL = normRepo
+		}
+		indexByRepo[normRepo] = len(groups)
+		groups = append(groups, deleteBranchGroup{repoURL: repoURL})
+	}
+	sort.SliceStable(groups, func(i, j int) bool {
+		return gitx.NormalizeRepoURL(groups[i].repoURL) < gitx.NormalizeRepoURL(groups[j].repoURL)
+	})
+	return groups
+}
+
+func remotePrefixSweepRunID(runID string) (string, bool) {
+	if runID == "" || strings.TrimSpace(runID) != runID || strings.Contains(runID, "/") {
+		return "", false
+	}
+	if strings.HasPrefix(runID, "-") || strings.ContainsAny(runID, "*?[]\\") {
+		return "", false
+	}
+	if err := gitx.ValidateBranchName("sofa/ckpt/" + runID); err != nil {
+		return "", false
+	}
+	return runID, true
+}
+
+func remotePrefixSweepPrefixes(runID string) []string {
+	return []string{"sofa/ckpt/" + runID + "/", "sofa/candidate/" + runID + "/"}
+}
+
+func branchMatchesRef(repoURL, branch, refURL, refBranch string) bool {
+	cleanBranch, err := gitx.NormalizeBranchName(branch)
+	if err != nil {
+		return false
+	}
+	cleanRefBranch, err := gitx.NormalizeBranchName(refBranch)
+	if err != nil {
+		cleanRefBranch = strings.TrimPrefix(strings.TrimSpace(refBranch), "refs/heads/")
+	}
+	if cleanBranch != cleanRefBranch {
+		return false
+	}
+	if strings.TrimSpace(refURL) == "" {
+		return true
+	}
+	return gitx.NormalizeRepoURL(refURL) == gitx.NormalizeRepoURL(repoURL)
+}
+
+func deleteBranchProtectedOrPreserved(inputs *deleteCleanupInputs, repoURL, branch string) bool {
+	if inputs == nil {
+		return false
+	}
+	for _, source := range inputs.sources {
+		if branchMatchesRef(repoURL, branch, source.URL, source.Branch) {
+			return true
+		}
+	}
+	for _, source := range inputs.protectedSources {
+		if branchMatchesRef(repoURL, branch, source.URL, source.Branch) {
+			return true
+		}
+	}
+	for _, preserve := range inputs.preserves {
+		if branchMatchesRef(repoURL, branch, preserve.URL, preserve.Branch) {
+			return true
+		}
+	}
+	return false
+}
+
+func branchMatchesAnyPrefix(branch string, prefixes []string) bool {
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(branch, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeDeleteGroupTargets(
+	group deleteBranchGroup, listed []string, inputs *deleteCleanupInputs,
+) []gitx.BranchTarget {
+	merged := make([]gitx.BranchTarget, 0, len(group.targets)+len(listed))
+	seen := make(map[string]struct{}, len(group.targets)+len(listed))
+	for _, target := range group.targets {
+		if _, ok := seen[target.Branch]; ok {
+			continue
+		}
+		seen[target.Branch] = struct{}{}
+		merged = append(merged, target)
+	}
+	if len(listed) == 0 {
+		return merged
+	}
+	runID, ok := remotePrefixSweepRunID(inputs.runID)
+	if !ok {
+		return merged
+	}
+	prefixes := remotePrefixSweepPrefixes(runID)
+	for _, rawBranch := range listed {
+		branch, err := gitx.NormalizeBranchName(rawBranch)
+		if err != nil {
+			continue
+		}
+		if !branchMatchesAnyPrefix(branch, prefixes) {
+			continue
+		}
+		if deleteBranchProtectedOrPreserved(inputs, group.repoURL, branch) {
+			continue
+		}
+		if _, exists := seen[branch]; exists {
+			continue
+		}
+		seen[branch] = struct{}{}
+		merged = append(merged, gitx.BranchTarget{RepoURL: group.repoURL, Branch: branch})
+	}
+	return merged
 }
 
 func branchNamesFromTargets(targets []gitx.BranchTarget) []string {
