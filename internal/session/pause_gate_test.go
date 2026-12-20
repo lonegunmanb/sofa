@@ -29,7 +29,7 @@ func newPauseWorkGates(t *testing.T, cfg session.GateControllerConfig) (*session
 	if cfg.CheckpointInterval == 0 {
 		cfg.CheckpointInterval = time.Hour
 	}
-	gates := session.NewGateController(cfg)
+	gates := newTestGateController(cfg)
 	_, handlers := session.WorkProtocolTools(gates, session.WorkProtocolOptions{
 		WritablePaths:           []string{"internal/**"},
 		AgentEscalatedFallbacks: []string{"replan"},

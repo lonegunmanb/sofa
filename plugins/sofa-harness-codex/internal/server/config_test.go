@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 )
 
 func TestSanitizeChildEnvScrubsProviderAndHarnessSecrets(t *testing.T) {
@@ -22,7 +22,7 @@ func TestSanitizeChildEnvScrubsProviderAndHarnessSecrets(t *testing.T) {
 		"AZURE_OPENAI_API_KEY=azure-secret",
 		"CODEX_HOME=/root/.codex",
 		"CODEX_API_KEY=codex-secret",
-		"SOFA_CODEX_PROVIDER_API_KEY=provider-secret",
+		"CODEX_BRIDGE_PROVIDER_API_KEY=provider-secret",
 		"SOFA_HARNESS_PLUGIN=sofa-harness-v1",
 		"SOFA_MCP_SESSION_TOKEN=tok",
 		"SOFA_API_TOKEN=api-token",
@@ -34,7 +34,7 @@ func TestSanitizeChildEnvScrubsProviderAndHarnessSecrets(t *testing.T) {
 	joined := strings.Join(got, "\n")
 	for _, leaked := range []string{
 		"OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
-		"AZURE_OPENAI_API_KEY", "CODEX_HOME", "CODEX_API_KEY", "SOFA_CODEX_PROVIDER_API_KEY",
+		"AZURE_OPENAI_API_KEY", "CODEX_HOME", "CODEX_API_KEY", "CODEX_BRIDGE_PROVIDER_API_KEY",
 		"SOFA_HARNESS_PLUGIN", "SOFA_MCP_SESSION_TOKEN", "SOFA_API_TOKEN", "PLUGIN_CLIENT_CERT",
 		"sk-live-openai", "codex-secret", "provider-secret", "MALFORMED",
 	} {
@@ -51,7 +51,7 @@ func TestSanitizeChildEnvScrubsProviderAndHarnessSecrets(t *testing.T) {
 
 func TestIsScrubbedEnvKeyIsCaseInsensitive(t *testing.T) {
 	t.Parallel()
-	for _, key := range []string{"openai_api_key", "OpenAI_Api_Key", " ANTHROPIC_AUTH_TOKEN ", "sofa_codex_provider_authorization"} {
+	for _, key := range []string{"openai_api_key", "OpenAI_Api_Key", " ANTHROPIC_AUTH_TOKEN ", "codex_bridge_provider_authorization"} {
 		if !isScrubbedEnvKey(key) {
 			t.Fatalf("isScrubbedEnvKey(%q) = false, want true", key)
 		}
@@ -66,25 +66,25 @@ func TestIsScrubbedEnvKeyIsCaseInsensitive(t *testing.T) {
 
 func TestMergeEnvOverridesWithoutDuplicatingKeys(t *testing.T) {
 	t.Parallel()
-	base := []string{"PATH=/bin", "SOFA_CODEX_PROVIDER_API_KEY=old", "HOME=/root"}
-	merged := mergeEnv(base, map[string]string{"SOFA_CODEX_PROVIDER_API_KEY": "new", "EXTRA": "1"})
+	base := []string{"PATH=/bin", "CODEX_BRIDGE_PROVIDER_API_KEY=old", "HOME=/root"}
+	merged := mergeEnv(base, map[string]string{"CODEX_BRIDGE_PROVIDER_API_KEY": "new", "EXTRA": "1"})
 	var pathCount, keyCount int
 	joined := strings.Join(merged, "\n")
 	for _, entry := range merged {
 		if strings.HasPrefix(entry, "PATH=") {
 			pathCount++
 		}
-		if strings.HasPrefix(entry, "SOFA_CODEX_PROVIDER_API_KEY=") {
+		if strings.HasPrefix(entry, "CODEX_BRIDGE_PROVIDER_API_KEY=") {
 			keyCount++
 		}
 	}
 	if pathCount != 1 || keyCount != 1 {
 		t.Fatalf("duplicate env keys: %s", joined)
 	}
-	if !strings.Contains(joined, "SOFA_CODEX_PROVIDER_API_KEY=new") {
+	if !strings.Contains(joined, "CODEX_BRIDGE_PROVIDER_API_KEY=new") {
 		t.Fatalf("override lost: %s", joined)
 	}
-	if strings.Contains(joined, "SOFA_CODEX_PROVIDER_API_KEY=old") {
+	if strings.Contains(joined, "CODEX_BRIDGE_PROVIDER_API_KEY=old") {
 		t.Fatalf("stale value kept: %s", joined)
 	}
 	if !strings.Contains(joined, "EXTRA=1") {
@@ -130,10 +130,10 @@ func TestRenderConfigWiresBridgesHooksAndTrust(t *testing.T) {
 		Model:          "gpt-5-codex",
 		SandboxMode:    "danger-full-access",
 		TrustedProject: "/workspace",
-		MCPServers: []*harnessv1.MCPServerConfig{{
+		MCPServers: []*harnessv2.MCPServerConfig{{
 			Name: "ext",
-			Transport: &harnessv1.MCPServerConfig_Http{
-				Http: &harnessv1.MCPHTTPTransport{Url: "https://mcp.example.test/mcp", Headers: map[string]string{"x-api-key": "materialized"}},
+			Transport: &harnessv2.MCPServerConfig_Http{
+				Http: &harnessv2.MCPHTTPTransport{Url: "https://mcp.example.test/mcp", Headers: map[string]string{"x-api-key": "materialized"}},
 			},
 		}},
 	}
@@ -147,7 +147,7 @@ func TestRenderConfigWiresBridgesHooksAndTrust(t *testing.T) {
 		"[features]\nhooks = true",
 		"[model_providers.custom]",
 		`base_url = "https://api.example.test/v1"`,
-		"[mcp_servers.sofa]",
+		"[mcp_servers.nib_host]",
 		`command = "/opt/sofa/harness-codex/sofa-harness-codex"`,
 		`--mcp-stdio-bridge`,
 		`/run/sessions/abc/run/control.sock`,
@@ -170,6 +170,46 @@ func TestRenderConfigWiresBridgesHooksAndTrust(t *testing.T) {
 	}
 }
 
+const userSofaServerName = "so" + "fa"
+
+func TestRenderConfigHonorsHostToolNamespaceAndPreservesUserServerNamedSofa(t *testing.T) {
+	t.Parallel()
+	cfg := codexConfig{
+		Executable:        "/opt/plugin",
+		SocketPath:        "/run/c.sock",
+		HostToolNamespace: "custom_host_ns",
+		MCPServers: []*harnessv2.MCPServerConfig{{
+			Name: userSofaServerName,
+			Transport: &harnessv2.MCPServerConfig_Stdio{
+				Stdio: &harnessv2.MCPStdioTransport{Command: "user-sofa-server", Args: []string{"--serve"}},
+			},
+		}},
+	}
+	body := cfg.render()
+	for _, want := range []string{
+		"[mcp_servers.custom_host_ns]",
+		`--mcp-stdio-bridge`,
+		`--namespace", "custom_host_ns"`,
+		`--hook-bridge --socket \"/run/c.sock\" --namespace \"custom_host_ns\"`,
+		"[mcp_servers." + userSofaServerName + "]",
+		`command = "user-sofa-server"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("namespace config missing %q:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "[mcp_servers.nib_host]") {
+		t.Fatalf("custom namespace config still hardcodes nib_host:\n%s", body)
+	}
+	override := strings.Join(cfg.overrideArgs([]string{"custom_host_ns", userSofaServerName}), "\n")
+	if !strings.Contains(override, `mcp_servers.custom_host_ns.command="/opt/plugin"`) {
+		t.Fatalf("override args missing dynamic bridge namespace:\n%s", override)
+	}
+	if !strings.Contains(override, "mcp_servers."+userSofaServerName+`.command="user-sofa-server"`) {
+		t.Fatalf("override args dropped user server named sofa:\n%s", override)
+	}
+}
+
 func TestRenderConfigOmitsProviderTableForHostLogin(t *testing.T) {
 	t.Parallel()
 	cfg := codexConfig{Executable: "/opt/plugin", SocketPath: "/run/c.sock", Model: "gpt-5-codex"}
@@ -177,7 +217,7 @@ func TestRenderConfigOmitsProviderTableForHostLogin(t *testing.T) {
 	if strings.Contains(body, "[model_providers.") {
 		t.Fatalf("host login must not render a provider table:\n%s", body)
 	}
-	if !strings.Contains(body, "[mcp_servers.sofa]") || !strings.Contains(body, "[[hooks.PreToolUse]]") {
+	if !strings.Contains(body, "[mcp_servers.nib_host]") || !strings.Contains(body, "[[hooks.PreToolUse]]") {
 		t.Fatalf("bridges must always be wired:\n%s", body)
 	}
 }
@@ -199,8 +239,8 @@ func TestTrustedHookConfigMatchesCodex0174DeclarationHashes(t *testing.T) {
 	}
 	configPath := filepath.Join(absHome, "config.toml")
 	want := map[string]string{
-		configPath + ":pre_tool_use:0:0":  "sha256:2886104a72bfbace86de208c86830c900edcbd772062e0ebb4ba7d1bca0802d1",
-		configPath + ":post_tool_use:0:0": "sha256:557d12b2256890ad688cf158c17db222922ff17ab2db4ff1aabecbee9ed412d2",
+		configPath + ":pre_tool_use:0:0":  "sha256:b8c16cad49f6862474f4b5b85fd4a43b43d63dc6b883fb47fb9fad1f47d8ef2a",
+		configPath + ":post_tool_use:0:0": "sha256:acc765c8984f6b6149989a55e2cfd2e5507ef444582e347cf122f91b1fcb3eb8",
 	}
 	if len(states) != len(want) {
 		t.Fatalf("states = %+v", states)
@@ -274,7 +314,7 @@ func TestWriteConfigIsPrivate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read config: %v", err)
 	}
-	if !strings.Contains(string(body), "[mcp_servers.sofa]") {
+	if !strings.Contains(string(body), "[mcp_servers.nib_host]") {
 		t.Fatalf("config body = %s", body)
 	}
 }
@@ -397,14 +437,14 @@ func TestResolveContextWindowOptionsPriority(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		name       string
-		req        *harnessv1.OpenSessionRequest
+		req        *harnessv2.OpenSessionRequest
 		wantWindow int64
 		wantAuto   int64
 		wantErr    bool
 	}{
 		{
 			name: "request fields take precedence over harness options",
-			req: &harnessv1.OpenSessionRequest{
+			req: &harnessv2.OpenSessionRequest{
 				ContextWindowTokens:   128000,
 				AutoCompactTokenLimit: 115200,
 				HarnessOptionsJson:    []byte(`{"model_context_window":64000,"model_auto_compact_token_limit":50000}`),
@@ -414,7 +454,7 @@ func TestResolveContextWindowOptionsPriority(t *testing.T) {
 		},
 		{
 			name: "harness option integers",
-			req: &harnessv1.OpenSessionRequest{
+			req: &harnessv2.OpenSessionRequest{
 				HarnessOptionsJson: []byte(`{"model_context_window":128000,"model_auto_compact_token_limit":115200}`),
 			},
 			wantWindow: 128000,
@@ -422,7 +462,7 @@ func TestResolveContextWindowOptionsPriority(t *testing.T) {
 		},
 		{
 			name: "harness option numeric strings",
-			req: &harnessv1.OpenSessionRequest{
+			req: &harnessv2.OpenSessionRequest{
 				HarnessOptionsJson: []byte(`{"model_context_window":"128000","model_auto_compact_token_limit":"115200"}`),
 			},
 			wantWindow: 128000,
@@ -430,14 +470,14 @@ func TestResolveContextWindowOptionsPriority(t *testing.T) {
 		},
 		{
 			name: "non-numeric string is rejected",
-			req: &harnessv1.OpenSessionRequest{
+			req: &harnessv2.OpenSessionRequest{
 				HarnessOptionsJson: []byte(`{"model_context_window":"not-a-number"}`),
 			},
 			wantErr: true,
 		},
 		{
 			name: "negative value is rejected",
-			req: &harnessv1.OpenSessionRequest{
+			req: &harnessv2.OpenSessionRequest{
 				HarnessOptionsJson: []byte(`{"model_auto_compact_token_limit":-1}`),
 			},
 			wantErr: true,

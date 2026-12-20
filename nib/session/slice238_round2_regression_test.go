@@ -29,7 +29,7 @@ func TestSlice238Round2CorrelationRegression(t *testing.T) {
 		wantBefore, wantAfter      int
 		wantAccepted               bool
 		factContains, factExcludes string
-		legacy, quota              bool
+		quota                      bool
 		wantQuota                  int
 	}{
 		{
@@ -106,12 +106,6 @@ func TestSlice238Round2CorrelationRegression(t *testing.T) {
 			wantBefore: 1, wantAfter: 1,
 		},
 		{
-			name:       "legacy_empty_subject_posts_settle_in_admission_order",
-			ops:        slice238R2LegacyCalls(),
-			wantBefore: 8, wantAfter: 8, factContains: "file02.txt", factExcludes: "file10.txt",
-			legacy: true,
-		},
-		{
 			name: "unmatched_subject_post_cannot_take_anonymous_slot",
 			ops: []slice238R2Op{
 				{kind: "pre", tool: "Read", args: a, channel: hook},
@@ -132,10 +126,6 @@ func TestSlice238Round2CorrelationRegression(t *testing.T) {
 				},
 				FlushHook: func(context.Context) error { return nil },
 			}
-			if tc.legacy {
-				cfg.ProtocolVersion = 1
-				cfg.BuiltinTools = nil
-			}
 			if tc.quota {
 				var err error
 				cfg.Quota, err = NewQuotaTracker(map[string]int{"Read": 2})
@@ -143,7 +133,7 @@ func TestSlice238Round2CorrelationRegression(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			g := NewGateController(cfg)
+			g := newTestGateController(cfg)
 			t.Cleanup(func() {
 				if g.turnGate != nil && g.turnGate.actor != nil {
 					g.turnGate.actor.Close()
@@ -186,16 +176,6 @@ func TestSlice238Round2CorrelationRegression(t *testing.T) {
 			}
 		})
 	}
-}
-
-func slice238R2LegacyCalls() []slice238R2Op {
-	calls := make([]slice238R2Op, 0, 12)
-	for i := 1; i <= 10; i++ {
-		calls = append(calls, slice238R2Op{
-			kind: "pre", tool: "Read", args: fmt.Sprintf(`{"file_path":"file%02d.txt"}`, i),
-		})
-	}
-	return append(calls, slice238R2Op{kind: "post", tool: "Read"}, slice238R2Op{kind: "post", tool: "Read"})
 }
 
 func applySlice238R2Op(ctx context.Context, g *GateController, i int, op slice238R2Op) error {

@@ -388,7 +388,6 @@ nib/server/server.go Server.RelayBus # nib substrate API/helper retained outside
 nib/server/server.go Server.SetAppAPIToken # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/server/server.go Server.Start # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/server/server.go Server.StopPublic # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
-nib/session/gen/turngate/domain/correlate.go BindModifiedArguments # pure TurnGate domain public API retained for downstream embedders and domain tests
 nib/session/gen/turngate/domain/manifest.go CheckPauseGate # pure TurnGate domain public API retained for downstream embedders and domain tests
 nib/session/gen/turngate/domain/manifest.go EffectiveCategory # pure TurnGate domain compatibility alias retained for downstream embedders and domain tests
 nib/session/gen/turngate/domain/manifest.go EvaluateReadOnlyEscalation # pure TurnGate domain public API retained for downstream embedders and domain tests
@@ -415,10 +414,3 @@ nib/tool/runtime/stream.go newRedactingLineStreamer # nib substrate API/helper r
 nib/worker/daemon/logarchive.go FinalizeNodeOutcome # public nib daemon archive-finalization helper used by daemon archive tests
 nib/worker/daemon/logarchive.go NodeLogArchive.Finalize # public nib daemon archive-finalization helper used by daemon archive tests
 nib/worker/sidecar.go SidecarErrorCode # exported sidecar wire error-code helper used by worker sidecar tests
-pkg/harnessplugin/plugin.go ScrubPluginEnv # public plugin SDK entrypoint consumed by external harness plugin modules
-pkg/harnessplugin/plugin.go Serve # public plugin SDK entrypoint consumed by external harness plugin modules
-pkg/harnessplugin/plugin.go containerTCPPortFromEnv # public plugin SDK entrypoint consumed by external harness plugin modules
-pkg/harnessplugin/plugin.go generateServerCert # public plugin SDK entrypoint consumed by external harness plugin modules
-pkg/harnessplugin/plugin.go negotiateProtocolVersion # public plugin SDK entrypoint consumed by external harness plugin modules
-pkg/harnessplugin/plugin.go prepareContainerTCPConfig # public plugin SDK entrypoint consumed by external harness plugin modules
-pkg/harnessplugin/plugin.go serveContainerTCP # public plugin SDK entrypoint consumed by external harness plugin modules

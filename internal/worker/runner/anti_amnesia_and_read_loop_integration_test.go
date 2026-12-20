@@ -22,6 +22,7 @@ import (
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/lonegunmanb/sofa/nib/redact"
 	nibsession "github.com/lonegunmanb/sofa/nib/session"
+	turngatedomain "github.com/lonegunmanb/sofa/nib/session/gen/turngate/domain"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
@@ -193,6 +194,7 @@ func (s *matrixSession) Abort(context.Context) error {
 }
 
 func (s *matrixSession) Resume(context.Context) error { return nil }
+func (s *matrixSession) Flush(context.Context) error  { return nil }
 
 func (s *matrixSession) ReadMCPResource(context.Context, string, string) ([]harnessruntime.MCPResourceContent, error) {
 	return nil, nil
@@ -305,6 +307,10 @@ func matrixNewGates(
 		WorkspaceProbe:          probe,
 		SupportsPostToolContext: supportsPostToolContext,
 		SessionRole:             "worker",
+		ProtocolVersion:         2,
+		BuiltinTools:            runner.V2TestCapabilitiesForTest(harnessruntime.Capabilities{}).BuiltinTools,
+		ReadOnlyExecMode:        turngatedomain.ReadOnlyExecAllow,
+		FlushHook:               func(context.Context) error { return nil },
 	})
 	gates.SeedWorkspaceBaseline(ctx)
 	return gates
@@ -672,11 +678,11 @@ func TestAntiAmnesiaScenario01RotatingReadCircuitBreakerAppendOnly(t *testing.T)
 		return matrixScenario1Turn(tctx, s, cfg, prompt, onEvent, capture)
 	})
 	opener := &matrixOpener{
-		caps: harnessruntime.Capabilities{
+		caps: runner.V2TestCapabilitiesForTest(harnessruntime.Capabilities{
 			HarnessName:             "matrix-s1",
 			SupportsPostToolContext: true,
 			SupportsSessionResume:   true,
-		},
+		}),
 		sessions: []*matrixSession{sess},
 	}
 	r, _ := matrixNewHostRunner(t, opener, map[string]string{"internal/app.go": "package internal\n"}, []string{shaCkpt1})
@@ -961,7 +967,7 @@ func matrixRunCompactionScenario(t *testing.T, ctx context.Context, explicitFirs
 		return harnessruntime.TurnSummary{TurnID: "s4-turn", FinalContent: "done"}, nil
 	})
 	opener := &matrixOpener{
-		caps:     harnessruntime.Capabilities{HarnessName: "matrix-s4", SupportsPostToolContext: true, SupportsSessionResume: true},
+		caps:     runner.V2TestCapabilitiesForTest(harnessruntime.Capabilities{HarnessName: "matrix-s4", SupportsPostToolContext: true, SupportsSessionResume: true}),
 		sessions: []*matrixSession{sess},
 	}
 	res, err := session.RunWorkPhase(ctx, session.WorkSessionConfig{
@@ -1107,7 +1113,7 @@ func TestAntiAmnesiaScenario05WatermarkHandoffLiveSessionRegistry(t *testing.T) 
 		return harnessruntime.TurnSummary{TurnID: "handoff-turn-2", FinalContent: "done"}, nil
 	})
 	opener := &matrixOpener{
-		caps:     harnessruntime.Capabilities{HarnessName: "handoff-test", SupportsPostToolContext: true, SupportsSessionResume: true, DenyFeedbackMode: harnessruntime.DenyFeedbackInline},
+		caps:     runner.V2TestCapabilitiesForTest(harnessruntime.Capabilities{HarnessName: "handoff-test", SupportsPostToolContext: true, SupportsSessionResume: true, DenyFeedbackMode: harnessruntime.DenyFeedbackInline}),
 		sessions: []*matrixSession{sess1, sess2},
 	}
 	r, _ := matrixNewHostRunner(t, opener, map[string]string{"internal/app.go": "package internal\n\nfunc Main() {}\n"}, []string{shaCkpt1})
@@ -1202,7 +1208,7 @@ func TestAntiAmnesiaScenario06ReasoningFloodLogArchive(t *testing.T) {
 	require.NoError(t, err)
 	sess := newMatrixSession("log-flood", matrixScenario6Turn)
 	opener := &matrixOpener{
-		caps:     harnessruntime.Capabilities{HarnessName: "matrix-log", SupportsPostToolContext: true, SupportsSessionResume: true},
+		caps:     runner.V2TestCapabilitiesForTest(harnessruntime.Capabilities{HarnessName: "matrix-log", SupportsPostToolContext: true, SupportsSessionResume: true}),
 		sessions: []*matrixSession{sess},
 	}
 	req := matrixScenario6Request(t, baseSHA)
@@ -1365,7 +1371,7 @@ func matrixAssertEmptyWorktreeHandoffRotates(t *testing.T, ctx context.Context) 
 		}
 		return harnessruntime.TurnSummary{TurnID: "empty-turn-2", FinalContent: "done"}, nil
 	})
-	opener := &matrixOpener{caps: harnessruntime.Capabilities{SupportsPostToolContext: true, SupportsSessionResume: true}, sessions: []*matrixSession{sess1, sess2}}
+	opener := &matrixOpener{caps: runner.V2TestCapabilitiesForTest(harnessruntime.Capabilities{SupportsPostToolContext: true, SupportsSessionResume: true}), sessions: []*matrixSession{sess1, sess2}}
 	res, err := session.RunWorkPhase(ctx, session.WorkSessionConfig{
 		Opener: opener, Prompt: "empty worktree handoff", Hooks: hooks,
 		WorkspaceProbe: &matrixProbe{snap: nibsession.WorkspaceSnapshot{Digest: "clean-worktree"}},
@@ -1400,7 +1406,7 @@ func matrixAssertDrainingCompleteWork(t *testing.T, ctx context.Context) {
 		return harnessruntime.TurnSummary{TurnID: "drain-complete-turn", FinalContent: "finished"}, nil
 	})
 	opener := &matrixOpener{
-		caps:     harnessruntime.Capabilities{HarnessName: "matrix-s7b", SupportsPostToolContext: true, SupportsSessionResume: true},
+		caps:     runner.V2TestCapabilitiesForTest(harnessruntime.Capabilities{HarnessName: "matrix-s7b", SupportsPostToolContext: true, SupportsSessionResume: true}),
 		sessions: []*matrixSession{sess},
 	}
 	engine := &mockSandboxEngine{}
@@ -1554,10 +1560,10 @@ func TestAntiAmnesiaScenario10BlindDenyTwoStrikePreemption(t *testing.T) {
 	ctx := context.Background()
 	sess := newMatrixSession("blind-1", matrixScenario10Turn)
 	opener := &matrixOpener{
-		caps: harnessruntime.Capabilities{
+		caps: runner.V2TestCapabilitiesForTest(harnessruntime.Capabilities{
 			HarnessName:      "blind-test",
 			DenyFeedbackMode: harnessruntime.DenyFeedbackBlind,
-		},
+		}),
 		sessions: []*matrixSession{sess},
 	}
 	res, err := session.RunWorkPhase(ctx, session.WorkSessionConfig{

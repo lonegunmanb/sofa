@@ -14,10 +14,10 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/lonegunmanb/sofa/nib/grpcutf8"
+	nibexecutorv1 "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/lonegunmanb/sofa/nib/worker/executor/grpccontrol"
-	"github.com/lonegunmanb/sofa/pkg/grpcutf8"
-	nibexecutorv1 "github.com/lonegunmanb/sofa/pkg/nibexecutor/v1"
 )
 
 const artifactDownloadChunkBytes = 32 * 1024

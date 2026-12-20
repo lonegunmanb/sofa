@@ -30,7 +30,6 @@ SENSITIVE_ENV_KEYS = {
     "CLAUDE_CODE_USE_VERTEX",
     "CLAUDE_CODE_USE_FOUNDRY",
     "CLAUDE_CODE_OAUTH_TOKEN",
-    "SOFA_HARNESS_PLUGIN",
 }
 SENSITIVE_ENV_PREFIXES = ("PLUGIN_",)
 PROVIDER_CREDENTIAL_ENV_KEYS = (
@@ -223,10 +222,14 @@ def resolve_auth(
     child_env["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"
     # Tool search defers MCP tool schemas behind a synthetic `ToolSearch`
     # helper, which models occasionally imitate by printing raw <tool_use>
-    # XML instead of calling the native API. sofa exposes its host tools
-    # eagerly, so pin the standard (non-deferred) tool mode; harness_env can
-    # still override this below.
+    # XML instead of calling the native API. Host tools are exposed eagerly,
+    # so pin the standard (non-deferred) tool mode; harness_env can still
+    # override this below.
     child_env["ENABLE_TOOL_SEARCH"] = "false"
+    # Execute same-batch builtin tools one at a time so their start/complete
+    # observations reach the host turn gate in deterministic call order even
+    # when the model emits multiple tool_use blocks in one response.
+    child_env["CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY"] = "1"
 
     # Non-sensitive harness_env entries are inherited by the child; credential
     # keys never are, in any mode. CLAUDE_CONFIG_DIR is re-honoured below for the

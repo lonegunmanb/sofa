@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	nibsdk "github.com/lonegunmanb/nib/sdk/go"
 	"io"
 	"strings"
 )
@@ -27,13 +28,17 @@ type rpcError struct {
 
 // RunMCPStdio serves the sofa host tools as an MCP stdio server for codex.
 func RunMCPStdio(socket string, in io.Reader, out io.Writer) error {
+	return RunMCPStdioWithNamespace(socket, "", in, out)
+}
+
+func RunMCPStdioWithNamespace(socket, namespace string, in io.Reader, out io.Writer) error {
 	reader := bufio.NewReaderSize(in, 1<<20)
 	writer := bufio.NewWriter(out)
 	for {
 		line, err := reader.ReadBytes('\n')
 		trimmed := strings.TrimSpace(string(line))
 		if trimmed != "" {
-			if handleErr := handleMCPLine(socket, []byte(trimmed), writer); handleErr != nil {
+			if handleErr := handleMCPLine(socket, namespace, []byte(trimmed), writer); handleErr != nil {
 				return handleErr
 			}
 			if flushErr := writer.Flush(); flushErr != nil {
@@ -49,7 +54,7 @@ func RunMCPStdio(socket string, in io.Reader, out io.Writer) error {
 	}
 }
 
-func handleMCPLine(socket string, line []byte, out *bufio.Writer) error {
+func handleMCPLine(socket, namespace string, line []byte, out *bufio.Writer) error {
 	var req rpcRequest
 	if err := json.Unmarshal(line, &req); err != nil {
 		return writeRPCError(out, nil, -32700, "parse error: "+err.Error())
@@ -63,7 +68,7 @@ func handleMCPLine(socket string, line []byte, out *bufio.Writer) error {
 		return writeRPCResult(out, req.ID, map[string]any{
 			"protocolVersion": mcpProtocolVersion,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
-			"serverInfo":      map[string]any{"name": "sofa", "version": "1.0.0"},
+			"serverInfo":      map[string]any{"name": nibsdk.ResolveHostToolNamespace(namespace).Name(), "version": "1.0.0"},
 		})
 	case "ping":
 		return writeRPCResult(out, req.ID, map[string]any{})

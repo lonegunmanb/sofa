@@ -125,6 +125,8 @@ func (s *scriptedSession) Resume(_ context.Context) error {
 	return nil
 }
 
+func (s *scriptedSession) Flush(context.Context) error { return nil }
+
 func (s *scriptedSession) ReadMCPResource(_ context.Context, serverName, uri string) ([]runtime.MCPResourceContent, error) {
 	return []runtime.MCPResourceContent{{
 		URI:      uri,
@@ -147,7 +149,20 @@ type scriptedOpener struct {
 }
 
 func (o *scriptedOpener) Capabilities(_ context.Context) (runtime.Capabilities, error) {
-	return runtime.Capabilities{HarnessName: "scripted", SupportsSessionResume: true, SupportsMCPResources: true}, nil
+	return runtime.Capabilities{
+		HarnessName:           "scripted",
+		ProtocolVersion:       2,
+		SupportsSessionResume: true,
+		SupportsMCPResources:  true,
+		BuiltinTools: []runtime.BuiltinToolSpec{
+			{Name: "bash", Category: runtime.ToolCategoryExec, ExpectsStreamStart: true},
+			{Name: "view", Category: runtime.ToolCategoryRead},
+			{Name: "read_file", Category: runtime.ToolCategoryRead},
+			{Name: "write_file", Category: runtime.ToolCategoryWrite, ExpectsStreamStart: true},
+			{Name: "apply_patch", Category: runtime.ToolCategoryWrite, ExpectsStreamStart: true},
+			{Name: "shell", Category: runtime.ToolCategoryExec, ExpectsStreamStart: true},
+		},
+	}, nil
 }
 
 func (o *scriptedOpener) Open(ctx context.Context, cfg runtime.SessionConfig) (runtime.Session, error) {
@@ -625,7 +640,7 @@ func TestGate4_QuotaTrackerAndAutomaticRollback(t *testing.T) {
 	t.Run("tool_call_quota bash=2 reserves, rolls back on PostToolUse failure, and rejects 4th", func(t *testing.T) {
 		qt, err := session.NewQuotaTracker(map[string]int{"bash": 2, "zero_tool": 0})
 		require.NoError(t, err)
-		gates := session.NewGateController(session.GateControllerConfig{Quota: qt})
+		gates := newTestGateController(session.GateControllerConfig{Quota: qt})
 
 		// Zero limit rejects immediately
 		zeroOut, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{HookCallID: "z1", ToolCallID: "z1", ToolName: "zero_tool"})
@@ -684,7 +699,7 @@ func TestGate4_QuotaTrackerAndAutomaticRollback(t *testing.T) {
 	t.Run("host tool HandlerError rolls back quota while Accepted=false consumes quota", func(t *testing.T) {
 		qt, err := session.NewQuotaTracker(map[string]int{"custom_go": 2})
 		require.NoError(t, err)
-		gates := session.NewGateController(session.GateControllerConfig{Quota: qt})
+		gates := newTestGateController(session.GateControllerConfig{Quota: qt})
 
 		callNo := 0
 		wrapped := gates.WrapHostTool("custom_go", session.HostToolBusiness, "custom_go", func(_ context.Context, _ runtime.ToolInvocation) (runtime.ToolOutput, error) {
@@ -965,7 +980,7 @@ func TestRetryExecutor_And_StallWatchdog(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		gates := session.NewGateController(session.GateControllerConfig{})
+		gates := newTestGateController(session.GateControllerConfig{})
 		toolFinished := make(chan struct{})
 		resumeOrderOK := atomic.Bool{}
 
@@ -1088,7 +1103,7 @@ func TestAdditionalEdgeCases_RequestDecision_RunawayCheckpoint_And_QCErrors(t *t
 	})
 
 	t.Run("single-turn runaway threshold checkpointEveryRounds*4 triggers checkpointPending mid-turn", func(t *testing.T) {
-		gates := session.NewGateController(session.GateControllerConfig{CheckpointEveryRounds: 1})
+		gates := newTestGateController(session.GateControllerConfig{CheckpointEveryRounds: 1})
 		for i := 1; i <= 5; i++ {
 			id := fmt.Sprintf("c%d", i)
 			out, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{HookCallID: id, ToolCallID: id, ToolName: "bash"})

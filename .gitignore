@@ -51,3 +51,11 @@ verification/tla/generated/states/
 # Release staging directories (populated by CI before GoReleaser runs)
 release-dapr/
 release-plugins/
+
+# Python SDK/plugin generated build and metadata output
+nib/sdk/python/build/
+nib/sdk/python/src/*.egg-info/
+plugins/sofa-harness-claude/build/
+plugins/sofa-harness-claude/src/*.egg-info/
+**/__pycache__/
+.pytest_cache/

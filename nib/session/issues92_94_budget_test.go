@@ -276,7 +276,7 @@ func TestIsReadOnlyBuiltInToolStage11Boundary(t *testing.T) {
 
 func TestQCPhase_ReadOnlyExecAllowAllowsGoTestDeniesWriteAndUnknown(t *testing.T) {
 	ctx := context.Background()
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		SessionRole:      "qc",
 		PermissionMode:   readOnlyPermissionMode,
 		ReadOnlyExecMode: turngatedomain.ReadOnlyExecAllow,

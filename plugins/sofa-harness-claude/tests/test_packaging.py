@@ -1,9 +1,8 @@
 """Packaging tests for the self-contained bundle layout.
 
 The installed bundle only puts a single directory on ``sys.path``
-(``lib/site-packages``); it never injects ``src/sofa_harness_claude/proto`` the
-way pytest's ``pythonpath`` does. Importing the package must therefore make
-``sofa.harness.v1`` importable on its own.
+(``lib/site-packages``); the v2 protocol bindings now come from the standalone
+``nib-harness-sdk`` wheel rather than a plugin-local proto tree.
 """
 
 from __future__ import annotations
@@ -18,7 +17,6 @@ import pytest
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 
-from sofa_harness_claude.handshake import _generate_rsa4096_cert_pair
 
 
 def _build_bundle_module():
@@ -62,7 +60,7 @@ def test_importing_the_package_exposes_the_generated_proto_modules() -> None:
             "-c",
             (
                 "import sofa_harness_claude; "
-                "from sofa.harness.v1 import harness_pb2, harness_pb2_grpc; "
+                "from nib_harness_sdk import harness_pb2, harness_pb2_grpc; "
                 "print(harness_pb2.DESCRIPTOR.package, harness_pb2_grpc.AgentHarnessStub.__name__)"
             ),
         ],
@@ -73,14 +71,14 @@ def test_importing_the_package_exposes_the_generated_proto_modules() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    assert proc.stdout.strip() == "sofa.harness.v1 AgentHarnessStub"
+    assert proc.stdout.strip() == "nib.harness.v2 AgentHarnessStub"
 
 
 def test_handshake_survives_the_ambient_env_scrub() -> None:
-    # The plugin launches itself with the go-plugin magic cookie and protocol
-    # version list in the environment, then scrubs every ANTHROPIC_/CLAUDE_/
-    # PLUGIN_ variable so the SDK child cannot inherit host state. The scrub must
-    # happen after the handshake values are read, never before.
+    # The plugin launches itself with the nib magic cookie and v2 protocol list in
+    # the environment, then scrubs every ANTHROPIC_/CLAUDE_/PLUGIN_ variable so
+    # the SDK child cannot inherit host state. The scrub must happen after the
+    # handshake values are read, never before.
     import socket
     import threading
 
@@ -88,13 +86,15 @@ def test_handshake_survives_the_ambient_env_scrub() -> None:
         probe.bind(("127.0.0.1", 0))
         free_port = probe.getsockname()[1]
 
+    from nib_harness_sdk.handshake import _generate_rsa4096_cert_pair
+
     client_cert_pem = _generate_rsa4096_cert_pair("client")[0].decode("utf-8")
     proc = subprocess.Popen(
         [sys.executable, "-m", "sofa_harness_claude"],
         cwd=str(SRC),
         env=_bundle_subprocess_env(
-            SOFA_HARNESS_PLUGIN="sofa-harness-v1",
-            PLUGIN_PROTOCOL_VERSIONS="1",
+            NIB_HARNESS_PLUGIN="nib-harness-v2",
+            PLUGIN_PROTOCOL_VERSIONS="2",
             PLUGIN_CLIENT_CERT=client_cert_pem,
             PLUGIN_MIN_PORT=str(free_port),
             PLUGIN_MAX_PORT=str(free_port),
@@ -118,7 +118,7 @@ def test_handshake_survives_the_ambient_env_scrub() -> None:
         fields = [field.strip() for field in line[0].strip().split("|")]
         assert len(fields) >= 6, line[0]
         protocol, app_protocol, net_type, bound_addr, transport = fields[:5]
-        assert (protocol, app_protocol, net_type) == ("1", "1", "tcp"), line[0]
+        assert (protocol, app_protocol, net_type) == ("1", "2", "tcp"), line[0]
         assert transport == "grpc", line[0]
         assert bound_addr, line[0]
         assert fields[5], f"handshake line is missing the server certificate: {line[0]}"

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from conftest import open_params
-from sofa.harness.v1 import harness_pb2
+from nib_harness_sdk import harness_pb2
 
 from sofa_harness_claude.backend import TurnOutcome, classify_exception
 from sofa_harness_claude.scrub import Scrubber
@@ -194,22 +194,10 @@ async def test_run_turn_with_lone_surrogate_final_content_completes():
     assert result.error.category == harness_pb2.ERROR_CATEGORY_UNSPECIFIED
 
 
-async def test_abort_turn_finalizer_uses_synchronous_queue_and_emits_none(monkeypatch):
+async def test_abort_turn_interrupts_blocked_turn_and_publishes_aborted_result():
     session = _BlockingSession()
     servicer = AgentHarnessServicer(backend=_OneSessionBackend(session))
     await _open_session(servicer, "sess-abort")
-
-    original_put = asyncio.Queue.put
-
-    async def _cancelling_put(queue, item):
-        if (
-            isinstance(item, harness_pb2.PluginTurnFrame)
-            and item.WhichOneof("payload") == "turn_result"
-        ):
-            raise asyncio.CancelledError()
-        return await original_put(queue, item)
-
-    monkeypatch.setattr(asyncio.Queue, "put", _cancelling_put)
 
     collector = asyncio.create_task(_collect_turn(servicer, "sess-abort", "turn-abort"))
     try:
@@ -226,43 +214,30 @@ async def test_abort_turn_finalizer_uses_synchronous_queue_and_emits_none(monkey
             await asyncio.gather(collector, return_exceptions=True)
 
     result = _turn_result(frames)
+    assert result.turn_id == "turn-abort"
     assert result.error.category == harness_pb2.ERROR_CATEGORY_INTERNAL
+    assert servicer._sessions["sess-abort"].active_turn_id == ""
 
 
-async def test_abort_turn_before_execution_starts_publishes_result_and_none():
+async def test_abort_turn_before_execution_starts_skips_backend_and_publishes_result():
     session = _BlockingSession()
     servicer = AgentHarnessServicer(backend=_OneSessionBackend(session))
     await _open_session(servicer, "sess-pre-start")
 
-    collector = asyncio.create_task(
-        _collect_turn(servicer, "sess-pre-start", "turn-pre-start")
+    abort = await servicer.AbortTurn(
+        harness_pb2.AbortTurnRequest(
+            session_id="sess-pre-start", turn_id="turn-pre-start"
+        ),
+        None,
     )
-    try:
-        await asyncio.sleep(0)
-        turn = servicer._sessions["sess-pre-start"].active_turn
-        assert turn is not None
-        assert turn.turn_task is not None
-        assert not turn.turn_task.done()
-        assert not session.started.is_set()
+    assert abort.error.category == harness_pb2.ERROR_CATEGORY_UNSPECIFIED
 
-        abort = await servicer.AbortTurn(
-            harness_pb2.AbortTurnRequest(
-                session_id="sess-pre-start", turn_id="turn-pre-start"
-            ),
-            None,
-        )
-        assert abort.error.category == harness_pb2.ERROR_CATEGORY_UNSPECIFIED
-
-        frames = await asyncio.wait_for(collector, timeout=1.0)
-    finally:
-        if not collector.done():
-            collector.cancel()
-            await asyncio.gather(collector, return_exceptions=True)
+    frames = await asyncio.wait_for(
+        _collect_turn(servicer, "sess-pre-start", "turn-pre-start"), timeout=1.0
+    )
 
     assert not session.started.is_set()
-    assert turn.turn_task.cancelled()
-    assert turn.outbound_queue.empty()
-    assert servicer._sessions["sess-pre-start"].active_turn is None
+    assert servicer._sessions["sess-pre-start"].active_turn_id == ""
     result = _turn_result(frames)
     assert result.turn_id == "turn-pre-start"
     assert result.error.category == harness_pb2.ERROR_CATEGORY_INTERNAL

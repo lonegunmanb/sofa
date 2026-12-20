@@ -115,7 +115,7 @@ type issue129Opener struct {
 }
 
 func (o *issue129Opener) Capabilities(context.Context) (runtime.Capabilities, error) {
-	return runtime.Capabilities{}, nil
+	return withV2TestCapabilities(runtime.Capabilities{}), nil
 }
 
 func (o *issue129Opener) Open(_ context.Context, cfg runtime.SessionConfig) (runtime.Session, error) {

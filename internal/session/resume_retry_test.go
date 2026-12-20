@@ -69,6 +69,8 @@ func (s *stallResumeSession) Resume(context.Context) error {
 	return nil
 }
 
+func (s *stallResumeSession) Flush(context.Context) error { return nil }
+
 func (s *stallResumeSession) ReadMCPResource(context.Context, string, string) ([]runtime.MCPResourceContent, error) {
 	return nil, nil
 }

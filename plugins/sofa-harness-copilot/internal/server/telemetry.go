@@ -3,8 +3,11 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"math"
 	"path"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,7 +17,7 @@ import (
 
 	sdk "github.com/github/copilot-sdk/go"
 	"github.com/google/uuid"
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 )
 
 const maxCommandPreviewBytes = 4096
@@ -38,26 +41,91 @@ func newCopilotTelemetry(contextWindowTokens, autoCompactTokenLimit int64) *copi
 	}
 }
 
-func classifyCopilotTool(toolName string, argsBytes []byte) (harnessv1.ToolCategory, string) {
-	name := strings.ToLower(strings.TrimSpace(toolName))
+var copilotPathArgKeys = []string{"path", "file_path", "filePath", "AbsolutePath", "Path", "target_file"}
+
+func normalizeCopilotToolName(toolName string) string {
+	return strings.ToLower(strings.TrimSpace(toolName))
+}
+
+func classifyCopilotTool(toolName string, argsBytes []byte) (harnessv2.ToolCategory, string) {
+	name := normalizeCopilotToolName(toolName)
 	switch name {
 	case "view", "read", "read_file", "glob", "grep", "ls", "list_dir",
 		"view_image", "view_file_chunked", "web_fetch", "fetch", "web_search",
-		"read_agent", "list_agents", "list_bash", "list_powershell":
-		return harnessv1.ToolCategory_TOOL_CATEGORY_READ, ""
+		"read_agent", "list_agents", "list_bash", "list_powershell",
+		"read_bash", "read_powershell":
+		return harnessv2.ToolCategory_TOOL_CATEGORY_READ, ""
 	case "str_replace_editor":
 		if args, ok := decodedToolArgs(argsBytes); ok {
 			if command, ok := args["command"].(string); ok && command == "view" {
-				return harnessv1.ToolCategory_TOOL_CATEGORY_READ, ""
+				return harnessv2.ToolCategory_TOOL_CATEGORY_READ, ""
 			}
 		}
-		return harnessv1.ToolCategory_TOOL_CATEGORY_WRITE, ""
+		return harnessv2.ToolCategory_TOOL_CATEGORY_WRITE, ""
 	case "edit", "create", "write", "write_file", "multi_edit", "apply_patch", "patch", "insert", "str_replace":
-		return harnessv1.ToolCategory_TOOL_CATEGORY_WRITE, ""
+		return harnessv2.ToolCategory_TOOL_CATEGORY_WRITE, ""
 	case "bash", "sh", "shell", "powershell", "pwsh", "cmd", "run_command", "local_shell":
-		return harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, extractCommandPreview(argsBytes)
+		return harnessv2.ToolCategory_TOOL_CATEGORY_EXEC, extractCommandPreview(argsBytes)
+	case "report_progress", "update_todo", "manage_todo_list", "todo_write", "think", "ask_user", "exit_plan_mode",
+		"task", "task_complete", "write_agent", "send_inbox", "context_board", "skill", "tool_search_tool",
+		"report_intent", "update_steps", "task_boundary", "sql", "store_memory",
+		"stop_bash", "stop_powershell":
+		return harnessv2.ToolCategory_TOOL_CATEGORY_META, ""
 	default:
-		return harnessv1.ToolCategory_TOOL_CATEGORY_UNSPECIFIED, ""
+		return harnessv2.ToolCategory_TOOL_CATEGORY_UNSPECIFIED, ""
+	}
+}
+
+// copilotBuiltinTools returns the complete Copilot SDK built-in tool manifest
+// used by the host TurnGate for subject extraction and read-only accounting.
+func copilotBuiltinTools() []*harnessv2.BuiltinToolSpec {
+	readTools := []string{
+		"view", "read", "read_file", "glob", "grep", "ls", "list_dir",
+		"view_image", "view_file_chunked", "web_fetch", "fetch", "web_search",
+		"read_agent", "list_agents", "list_bash", "list_powershell",
+		"read_bash", "read_powershell",
+	}
+	writeTools := []string{
+		"str_replace_editor", "edit", "create", "write", "write_file",
+		"multi_edit", "apply_patch", "patch", "insert", "str_replace",
+	}
+	execTools := []string{"bash", "sh", "shell", "powershell", "pwsh", "cmd", "run_command", "local_shell"}
+	// Native Copilot tools that emit a model-visible tool call and stream
+	// execution start even though they are session-scoped orchestration.
+	streamMetaTools := []string{"task", "tool_search_tool", "stop_bash", "stop_powershell"}
+	metaTools := []string{
+		"report_progress", "update_todo", "manage_todo_list", "todo_write", "think",
+		"ask_user", "exit_plan_mode", "task_complete", "write_agent", "send_inbox",
+		"context_board", "skill", "report_intent", "update_steps", "task_boundary",
+		"sql", "store_memory",
+	}
+
+	tools := make([]*harnessv2.BuiltinToolSpec, 0,
+		len(readTools)+len(writeTools)+len(execTools)+len(streamMetaTools)+len(metaTools))
+	for _, name := range readTools {
+		tools = append(tools, copilotBuiltinTool(name, harnessv2.ToolCategory_TOOL_CATEGORY_READ, copilotPathArgKeys, true))
+	}
+	for _, name := range writeTools {
+		tools = append(tools, copilotBuiltinTool(name, harnessv2.ToolCategory_TOOL_CATEGORY_WRITE, copilotPathArgKeys, true))
+	}
+	for _, name := range execTools {
+		tools = append(tools, copilotBuiltinTool(name, harnessv2.ToolCategory_TOOL_CATEGORY_EXEC, nil, true))
+	}
+	for _, name := range streamMetaTools {
+		tools = append(tools, copilotBuiltinTool(name, harnessv2.ToolCategory_TOOL_CATEGORY_META, nil, true))
+	}
+	for _, name := range metaTools {
+		tools = append(tools, copilotBuiltinTool(name, harnessv2.ToolCategory_TOOL_CATEGORY_META, nil, false))
+	}
+	return tools
+}
+
+func copilotBuiltinTool(name string, category harnessv2.ToolCategory, pathArgKeys []string, expectsStreamStart bool) *harnessv2.BuiltinToolSpec {
+	return &harnessv2.BuiltinToolSpec{
+		Name:               name,
+		Category:           category,
+		PathArgKeys:        append([]string(nil), pathArgKeys...),
+		ExpectsStreamStart: expectsStreamStart,
 	}
 }
 
@@ -192,37 +260,6 @@ func truncateCommandPreview(preview string) string {
 		cut--
 	}
 	return clean[:cut]
-}
-
-func canonicalToolArgs(args any) string {
-	if args == nil {
-		return ""
-	}
-	raw, err := json.Marshal(args)
-	if err != nil {
-		return ""
-	}
-	return canonicalJSONString(raw)
-}
-
-func canonicalJSONString(raw []byte) string {
-	value, ok := decodeJSONValue(raw)
-	if !ok || value == nil {
-		return ""
-	}
-	encoded, err := json.Marshal(value)
-	if err != nil {
-		return ""
-	}
-	if string(encoded) == "null" {
-		return ""
-	}
-	return string(encoded)
-}
-
-func isUnambiguouslyReadOnlyCopilotTool(toolName string) bool {
-	category, _ := classifyCopilotTool(toolName, nil)
-	return category == harnessv1.ToolCategory_TOOL_CATEGORY_READ
 }
 
 func extractToolExitCode(result any) (int32, bool) {
@@ -433,7 +470,7 @@ func rawSDKEventHasSubagentMarker(raw []byte) bool {
 	return strings.EqualFold(strings.TrimSpace(meta.Data.InteractionType), "conversation-subagent")
 }
 
-func (t *copilotTelemetry) sessionUsageContextPressure(ev sdk.SessionEvent, isSubagent bool) *harnessv1.ContextPressure {
+func (t *copilotTelemetry) sessionUsageContextPressure(ev sdk.SessionEvent, isSubagent bool) *harnessv2.ContextPressure {
 	if t == nil {
 		return nil
 	}
@@ -455,7 +492,7 @@ func (t *copilotTelemetry) sessionUsageContextPressure(ev sdk.SessionEvent, isSu
 	return buildContextPressure(d.CurrentTokens, reportedWindow, effectiveLimit)
 }
 
-func (t *copilotTelemetry) assistantUsageContextPressure(ev sdk.SessionEvent, isSubagent bool) *harnessv1.ContextPressure {
+func (t *copilotTelemetry) assistantUsageContextPressure(ev sdk.SessionEvent, isSubagent bool) *harnessv2.ContextPressure {
 	if t == nil {
 		return nil
 	}
@@ -478,8 +515,8 @@ func (t *copilotTelemetry) assistantUsageContextPressure(ev sdk.SessionEvent, is
 	return buildContextPressure(currentTokens, reportedWindow, effectiveLimit)
 }
 
-func buildContextPressure(currentTokens, reportedWindow, effectiveLimit int64) *harnessv1.ContextPressure {
-	pressure := &harnessv1.ContextPressure{
+func buildContextPressure(currentTokens, reportedWindow, effectiveLimit int64) *harnessv2.ContextPressure {
+	pressure := &harnessv2.ContextPressure{
 		CurrentContextTokens: currentTokens,
 		ReportedWindowTokens: reportedWindow,
 	}
@@ -491,16 +528,16 @@ func buildContextPressure(currentTokens, reportedWindow, effectiveLimit int64) *
 	return pressure
 }
 
-func derivedContextPressureEvent(primary *harnessv1.SessionEvent, pressure *harnessv1.ContextPressure) *harnessv1.SessionEvent {
+func derivedContextPressureEvent(primary *harnessv2.SessionEvent, pressure *harnessv2.ContextPressure) *harnessv2.SessionEvent {
 	eventID := primary.GetEventId()
 	if eventID != "" {
 		eventID += ":context_pressure"
 	}
-	return &harnessv1.SessionEvent{
+	return &harnessv2.SessionEvent{
 		EventId:           eventID,
 		TimestampUnixNano: primary.GetTimestampUnixNano(),
 		RawSdkEventJson:   primary.GetRawSdkEventJson(),
-		Kind:              harnessv1.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE,
+		Kind:              harnessv2.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE,
 		ContextPressure:   pressure,
 	}
 }
@@ -519,11 +556,11 @@ func (t *copilotTelemetry) consumePendingCompaction() bool {
 	return t.pendingCompactionCompleted.Swap(false)
 }
 
-func pendingCompactionSessionEvent() *harnessv1.SessionEvent {
-	return &harnessv1.SessionEvent{
+func pendingCompactionSessionEvent() *harnessv2.SessionEvent {
+	return &harnessv2.SessionEvent{
 		EventId:           "compaction-pending-" + uuid.NewString(),
 		TimestampUnixNano: time.Now().UnixNano(),
-		Kind:              harnessv1.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED,
+		Kind:              harnessv2.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED,
 	}
 }
 
@@ -571,20 +608,132 @@ func isExplicitSubagentEvent(ev sdk.SessionEvent) bool {
 	return ev.AgentID != nil && strings.TrimSpace(*ev.AgentID) != ""
 }
 
-func isSubagentToolEvent(ev sdk.SessionEvent) bool {
-	if isExplicitSubagentEvent(ev) {
-		return true
-	}
-	switch d := ev.Data.(type) {
-	case *sdk.ToolExecutionStartData:
-		return d != nil && hasNonEmptyStringPointer(d.ParentToolCallID)
-	case *sdk.ToolExecutionCompleteData:
-		return d != nil && hasNonEmptyStringPointer(d.ParentToolCallID)
-	default:
-		return false
-	}
+const redactedValue = "[REDACTED]"
+
+var credentialShapePatterns = []*regexp.Regexp{
+	regexp.MustCompile(`sk-ant-[A-Za-z0-9_\-]{8,}`),
+	regexp.MustCompile(`sk-[A-Za-z0-9_\-]{16,}`),
+	regexp.MustCompile(`ghp_[A-Za-z0-9]{16,}`),
+	regexp.MustCompile(`github_pat_[A-Za-z0-9_]{16,}`),
+	regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]{8,}`),
 }
 
-func hasNonEmptyStringPointer(value *string) bool {
-	return value != nil && strings.TrimSpace(*value) != ""
+// secretScrubber removes registered provider and harness secrets plus
+// credential-shaped tokens from tool observations before they cross the host
+// boundary. A nil scrubber is a harmless pass-through.
+type secretScrubber struct {
+	literals []string
+}
+
+func newSecretScrubber(secrets []string) *secretScrubber {
+	seen := map[string]struct{}{}
+	for _, secret := range secrets {
+		for _, candidate := range scrubLiteralCandidates(secret) {
+			if len(candidate) < 8 {
+				continue
+			}
+			seen[candidate] = struct{}{}
+		}
+	}
+	literals := make([]string, 0, len(seen))
+	for literal := range seen {
+		literals = append(literals, literal)
+	}
+	sort.Slice(literals, func(i, j int) bool {
+		if len(literals[i]) != len(literals[j]) {
+			return len(literals[i]) > len(literals[j])
+		}
+		return literals[i] < literals[j]
+	})
+	return &secretScrubber{literals: literals}
+}
+
+func scrubLiteralCandidates(secret string) []string {
+	trimmed := strings.TrimSpace(secret)
+	if trimmed == "" {
+		return nil
+	}
+	base := []string{trimmed}
+	if len(trimmed) > len("Bearer ") && strings.EqualFold(trimmed[:len("Bearer ")], "Bearer ") {
+		if token := strings.TrimSpace(trimmed[len("Bearer "):]); token != "" {
+			base = append(base, token)
+		}
+	}
+	out := make([]string, 0, len(base)*2)
+	for _, candidate := range base {
+		out = append(out, candidate)
+		if encoded, err := json.Marshal(candidate); err == nil && len(encoded) >= 2 {
+			escaped := string(encoded[1 : len(encoded)-1])
+			if escaped != candidate {
+				out = append(out, escaped)
+			}
+		}
+	}
+	return out
+}
+
+func (s *secretScrubber) Scrub(text string) string {
+	if s == nil || text == "" {
+		return text
+	}
+	out := text
+	for _, literal := range s.literals {
+		if strings.Contains(out, literal) {
+			out = strings.ReplaceAll(out, literal, redactedValue)
+		}
+	}
+	for _, pattern := range credentialShapePatterns {
+		out = pattern.ReplaceAllString(out, redactedValue)
+	}
+	return out
+}
+
+func (s *secretScrubber) scrubBytes(raw []byte) []byte {
+	if s == nil || len(raw) == 0 {
+		return raw
+	}
+	return []byte(s.Scrub(string(raw)))
+}
+
+func scrubberForSession(req *harnessv2.OpenSessionRequest) *secretScrubber {
+	if req == nil {
+		return newSecretScrubber(nil)
+	}
+	secrets := make([]string, 0, len(req.GetHarnessEnv())+6)
+	if provider := req.GetProvider(); provider != nil {
+		secrets = append(secrets, provider.GetApiKey(), provider.GetBearerToken())
+		for _, value := range provider.GetHeaders() {
+			secrets = append(secrets, value)
+		}
+	}
+	for key, value := range req.GetHarnessEnv() {
+		if isSensitiveHarnessEnvKey(key) {
+			secrets = append(secrets, value)
+		}
+	}
+	return newSecretScrubber(secrets)
+}
+
+func isSensitiveHarnessEnvKey(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	if upper == "" {
+		return false
+	}
+	for _, marker := range []string{"TOKEN", "SECRET", "KEY", "PASSWORD", "PASSWD", "AUTH", "CREDENTIAL", "COOKIE", "PRIVATE"} {
+		if strings.Contains(upper, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *managedSession) marshalToolArgs(toolName string, args any) ([]byte, error) {
+	if args == nil {
+		return nil, nil
+	}
+	encoded, err := json.Marshal(args)
+	if err != nil {
+		return nil, fmt.Errorf("marshal tool args for %q: %w", toolName, err)
+	}
+	return m.scrubber.scrubBytes(encoded), nil
 }

@@ -9,13 +9,13 @@ import (
 	"testing"
 	"time"
 
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 	"github.com/lonegunmanb/sofa-harness-codex/internal/appserver"
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 )
 
-func issue82StartFrame(sessionID, turnID, prompt string) *harnessv1.HostTurnFrame {
-	return &harnessv1.HostTurnFrame{Payload: &harnessv1.HostTurnFrame_StartTurn{
-		StartTurn: &harnessv1.StartTurnRequest{
+func issue82StartFrame(sessionID, turnID, prompt string) *harnessv2.HostTurnFrame {
+	return &harnessv2.HostTurnFrame{Payload: &harnessv2.HostTurnFrame_StartTurn{
+		StartTurn: &harnessv2.StartTurnRequest{
 			SessionId: sessionID,
 			TurnId:    turnID,
 			Prompt:    prompt,
@@ -27,7 +27,7 @@ func issue82RunTurn(
 	t *testing.T,
 	srv *Server,
 	sessionID, turnID, prompt string,
-) ([]*harnessv1.PluginTurnFrame, *harnessv1.TurnResult) {
+) ([]*harnessv2.PluginTurnFrame, *harnessv2.TurnResult) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -42,16 +42,16 @@ func issue82RunTurn(
 	return frames, result
 }
 
-func issue82InterruptInFlightTurn(t *testing.T, srv *Server, sessionID, turnID, prompt string) *harnessv1.TurnResult {
+func issue82InterruptInFlightTurn(t *testing.T, srv *Server, sessionID, turnID, prompt string) *harnessv2.TurnResult {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	stream := newFakeStream(ctx)
 	stream.in <- issue82StartFrame(sessionID, turnID, prompt)
 	done := make(chan error, 1)
 	go func() { done <- srv.RunTurn(stream) }()
-	stream.waitFrame(t, func(frame *harnessv1.PluginTurnFrame) bool {
+	stream.waitFrame(t, func(frame *harnessv2.PluginTurnFrame) bool {
 		event := frame.GetEvent()
-		return event != nil && event.GetKind() == harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
+		return event != nil && event.GetKind() == harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
 	})
 	cancel()
 	_, result := stream.collect(t)
@@ -88,8 +88,8 @@ func issue82HasEventPrefix(events []string, prefix string) bool {
 	return false
 }
 
-func issue82FreshRequest(base *harnessv1.OpenSessionRequest) *harnessv1.OpenSessionRequest {
-	return &harnessv1.OpenSessionRequest{
+func issue82FreshRequest(base *harnessv2.OpenSessionRequest) *harnessv2.OpenSessionRequest {
+	return &harnessv2.OpenSessionRequest{
 		Model:                 base.GetModel(),
 		SystemPrompt:          base.GetSystemPrompt(),
 		WorkingDirectory:      base.GetWorkingDirectory(),
@@ -99,12 +99,12 @@ func issue82FreshRequest(base *harnessv1.OpenSessionRequest) *harnessv1.OpenSess
 	}
 }
 
-func issue82RequireOrphanDetail(t *testing.T, detail *harnessv1.ErrorDetail) {
+func issue82RequireOrphanDetail(t *testing.T, detail *harnessv2.ErrorDetail) {
 	t.Helper()
 	if detail == nil {
 		t.Fatal("expected an orphaned-tool-call error detail")
 	}
-	if detail.GetCategory() != harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL {
+	if detail.GetCategory() != harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL {
 		t.Fatalf("category = %v, want INTERNAL", detail.GetCategory())
 	}
 	if detail.GetHttpStatusCode() != 400 {
@@ -130,7 +130,7 @@ func TestIssue82ClassifyOrphanedToolOutput(t *testing.T) {
 				if detail == nil {
 					t.Fatalf("classifyMessage(%q, %d) returned nil", message, code)
 				}
-				if detail.GetCategory() != harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL {
+				if detail.GetCategory() != harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL {
 					t.Fatalf("code=%d category = %v, want INTERNAL", code, detail.GetCategory())
 				}
 				if detail.GetHttpStatusCode() != 400 {
@@ -142,7 +142,7 @@ func TestIssue82ClassifyOrphanedToolOutput(t *testing.T) {
 			}
 			rpcDetail := classifyCodexError(&appserver.RPCError{Code: -32600, Message: message})
 			if rpcDetail == nil || rpcDetail.GetHttpStatusCode() != 400 ||
-				rpcDetail.GetCategory() != harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL {
+				rpcDetail.GetCategory() != harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL {
 				t.Fatalf("RPC error classified as %+v, want INTERNAL/400", rpcDetail)
 			}
 		})
@@ -151,16 +151,16 @@ func TestIssue82ClassifyOrphanedToolOutput(t *testing.T) {
 	permanent := []struct {
 		name     string
 		message  string
-		category harnessv1.ErrorCategory
+		category harnessv2.ErrorCategory
 		status   int32
 	}{
-		{name: "authentication", message: "401 Unauthorized: invalid api key", category: harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION, status: 401},
-		{name: "authorization", message: "403 Forbidden", category: harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION, status: 403},
-		{name: "rate limit", message: "429 too many requests", category: harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT, status: 429},
-		{name: "quota", message: "402 insufficient_quota", category: harnessv1.ErrorCategory_ERROR_CATEGORY_QUOTA, status: 402},
-		{name: "context limit", message: "400 context window exceeded", category: harnessv1.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT, status: 400},
-		{name: "session not found", message: "thread not found: thread-x", category: harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, status: 404},
-		{name: "configuration", message: "invalid model: gpt-unknown", category: harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, status: 500},
+		{name: "authentication", message: "401 Unauthorized: invalid api key", category: harnessv2.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION, status: 401},
+		{name: "authorization", message: "403 Forbidden", category: harnessv2.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION, status: 403},
+		{name: "rate limit", message: "429 too many requests", category: harnessv2.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT, status: 429},
+		{name: "quota", message: "402 insufficient_quota", category: harnessv2.ErrorCategory_ERROR_CATEGORY_QUOTA, status: 402},
+		{name: "context limit", message: "400 context window exceeded", category: harnessv2.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT, status: 400},
+		{name: "session not found", message: "thread not found: thread-x", category: harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, status: 404},
+		{name: "configuration", message: "invalid model: gpt-unknown", category: harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, status: 500},
 	}
 	for _, tc := range permanent {
 		t.Run("permanent/"+tc.name, func(t *testing.T) {
@@ -263,7 +263,7 @@ func TestIssue82StaleTurnCompletionCannotFinishActiveTurn(t *testing.T) {
 	for _, frame := range frames {
 		event := frame.GetEvent()
 		if event != nil &&
-			event.GetKind() == harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_MESSAGE_DELTA &&
+			event.GetKind() == harnessv2.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_MESSAGE_DELTA &&
 			event.GetText() == " world" {
 			sawDelta = true
 		}
@@ -295,7 +295,7 @@ func TestIssue82InterruptedToolThenOrphanRecoverySucceeds(t *testing.T) {
 	_, poisoned := issue82RunTurn(t, srv, initial.GetSessionId(), "host-turn-2", "continue the epoch")
 	issue82RequireOrphanDetail(t, poisoned.GetError())
 
-	if _, err := srv.CloseSession(context.Background(), &harnessv1.CloseSessionRequest{SessionId: initial.GetSessionId()}); err != nil {
+	if _, err := srv.CloseSession(context.Background(), &harnessv2.CloseSessionRequest{SessionId: initial.GetSessionId()}); err != nil {
 		t.Fatalf("CloseSession(initial): %v", err)
 	}
 	fresh := openTestSession(t, srv, issue82FreshRequest(baseReq))
@@ -313,7 +313,7 @@ func TestIssue82InterruptedToolThenOrphanRecoverySucceeds(t *testing.T) {
 	if recovered.GetFinalContent() != "Hello world" {
 		t.Fatalf("fresh-session retry content = %q, want Hello world", recovered.GetFinalContent())
 	}
-	if _, err := srv.CloseSession(context.Background(), &harnessv1.CloseSessionRequest{SessionId: fresh.GetSessionId()}); err != nil {
+	if _, err := srv.CloseSession(context.Background(), &harnessv2.CloseSessionRequest{SessionId: fresh.GetSessionId()}); err != nil {
 		t.Fatalf("CloseSession(fresh): %v", err)
 	}
 
@@ -354,7 +354,7 @@ func TestIssue82PersistentOrphanStopsAtResetBound(t *testing.T) {
 	resets := 0
 	lastDetail := poisoned.GetError()
 	for resets < maxResets {
-		if _, err := srv.CloseSession(context.Background(), &harnessv1.CloseSessionRequest{SessionId: current.GetSessionId()}); err != nil {
+		if _, err := srv.CloseSession(context.Background(), &harnessv2.CloseSessionRequest{SessionId: current.GetSessionId()}); err != nil {
 			t.Fatalf("CloseSession(reset %d): %v", resets+1, err)
 		}
 		fresh := openTestSession(t, srv, issue82FreshRequest(baseReq))
@@ -383,7 +383,7 @@ func TestIssue82PersistentOrphanStopsAtResetBound(t *testing.T) {
 		t.Fatalf("reset count = %d, want %d", resets, maxResets)
 	}
 	issue82RequireOrphanDetail(t, lastDetail)
-	if _, err := srv.CloseSession(context.Background(), &harnessv1.CloseSessionRequest{SessionId: current.GetSessionId()}); err != nil {
+	if _, err := srv.CloseSession(context.Background(), &harnessv2.CloseSessionRequest{SessionId: current.GetSessionId()}); err != nil {
 		t.Fatalf("CloseSession(final): %v", err)
 	}
 }

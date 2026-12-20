@@ -13,6 +13,7 @@ dependencies = [
   "protobuf>=7.36.2",
   "cryptography>=44.0.0",
   "google-antigravity>=0.1.24",
+  "nib-harness-sdk>=0.1.0",
 ]
 
 [project.optional-dependencies]
@@ -20,6 +21,9 @@ dev = [
   "pytest>=8.3.0",
   "pytest-asyncio>=0.25.0",
 ]
+
+[tool.uv.sources]
+nib-harness-sdk = { path = "../../nib/sdk/python" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -34,4 +38,4 @@ ignore = ["EXE002"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
-pythonpath = ["src", "src/sofa_harness_agy/proto"]
+pythonpath = ["src"]

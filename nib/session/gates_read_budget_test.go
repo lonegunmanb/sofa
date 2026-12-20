@@ -153,7 +153,7 @@ func TestGateController_PostCommitStall93ShellCallsBlockedAndWarned(t *testing.T
 	ctx := context.Background()
 	probe := &stubWorkspaceProbe{digest: "sha1"}
 	hooks := &watchdogResultHooks{results: []CheckpointResult{{NoChanges: false, CommitSHA: "sha2"}}}
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		Hooks:                   hooks,
 		WorkspaceProbe:          probe,
 		ReadOnlyCallCap:         DefaultReadOnlyCallCap,
@@ -229,7 +229,7 @@ func TestGateController_PostCommitStall93ShellCallsBlockedAndWarned(t *testing.T
 func TestGateController_PendingAdvisorySingleShotAcrossConcurrentPreToolUse(t *testing.T) {
 	ctx := context.Background()
 	probe := &stubWorkspaceProbe{digest: "snap-1"}
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		WorkspaceProbe:          probe,
 		SupportsPostToolContext: false,
 	})
@@ -281,7 +281,7 @@ func TestGateController_PendingAdvisorySingleShotAcrossConcurrentPreToolUse(t *t
 	assert.Contains(t, gates.pendingAdvisoryContext, "[HARNESS BUDGET]",
 		"allowed PreToolUse calls must not swallow the pending advisory")
 
-	gates2 := NewGateController(GateControllerConfig{
+	gates2 := newTestGateController(GateControllerConfig{
 		WorkspaceProbe:          &stubWorkspaceProbe{digest: "snap-2"},
 		ReadOnlyCallCap:         11,
 		SupportsPostToolContext: false,
@@ -307,7 +307,7 @@ func TestGateController_PendingAdvisorySingleShotAcrossConcurrentPreToolUse(t *t
 func TestGateController_HostReadOnlyToolConsumesReadBucket(t *testing.T) {
 	ctx := context.Background()
 	probe := &stubWorkspaceProbe{digest: "host-snap"}
-	gates := NewGateController(GateControllerConfig{WorkspaceProbe: probe})
+	gates := newTestGateController(GateControllerConfig{WorkspaceProbe: probe})
 	gates.SeedWorkspaceBaseline(ctx)
 
 	handler := func(_ context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
@@ -366,7 +366,7 @@ func TestGateController_WorkspaceProbeErrorDegradesToWarning(t *testing.T) {
 	ctx := context.Background()
 	probe := &stubWorkspaceProbe{err: fmt.Errorf("probe temporarily unavailable")}
 	var events []runtime.Event
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		WorkspaceProbe:          probe,
 		SupportsPostToolContext: true,
 		OnEvent: func(ev runtime.Event) {
@@ -451,7 +451,7 @@ func TestWorkSessionAssembledConfigBindsPostToolUseContextHook(t *testing.T) {
 
 func TestGateController_EventFallbackAndDefinitivePostSettleOnce(t *testing.T) {
 	ctx := context.Background()
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		WorkspaceProbe:          &stubWorkspaceProbe{digest: "snap"},
 		ReadOnlyCallCap:         2,
 		SupportsPostToolContext: true,
@@ -526,7 +526,7 @@ func TestGateController_EventFallbackAdvisoryReachesNextPreToolDecision(t *testi
 	ctx := context.Background()
 	eventOnly := func(t *testing.T, callID string) (*GateController, runtime.PostToolUseOutput) {
 		t.Helper()
-		gates := NewGateController(GateControllerConfig{
+		gates := newTestGateController(GateControllerConfig{
 			WorkspaceProbe:          &stubWorkspaceProbe{digest: "snap"},
 			ReadOnlyCallCap:         2,
 			SupportsPostToolContext: true,
@@ -608,7 +608,7 @@ func TestGateController_EventFallbackAdvisoryReachesNextPreToolDecision(t *testi
 func TestGateController_EventOnlyAdvisorySurvivesTurnCleanup(t *testing.T) {
 	ctx := context.Background()
 	newController := func() *GateController {
-		gates := NewGateController(GateControllerConfig{
+		gates := newTestGateController(GateControllerConfig{
 			WorkspaceProbe:          &stubWorkspaceProbe{digest: "snap"},
 			ReadOnlyCallCap:         2,
 			SupportsPostToolContext: true,
@@ -753,7 +753,7 @@ func TestGateController_EventFirstFailedVerifierUpgradesStallWarning(t *testing.
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			gates := NewGateController(GateControllerConfig{
+			gates := newTestGateController(GateControllerConfig{
 				WorkspaceProbe:          &stubWorkspaceProbe{digest: "snap"},
 				ReadOnlyCallCap:         100,
 				SupportsPostToolContext: tc.supportsContext,
@@ -828,7 +828,7 @@ func TestGateController_EventFirstFailedVerifierUpgradesStallWarning(t *testing.
 func TestGateController_EventFirstVerifierFailureReversesProvisionalRefill(t *testing.T) {
 	ctx := context.Background()
 	probe := &stubWorkspaceProbe{digest: "snap"}
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		WorkspaceProbe:          probe,
 		ReadOnlyCallCap:         1,
 		SupportsPostToolContext: true,
@@ -894,7 +894,7 @@ func TestGateController_EventFirstVerifierFailureReversesProvisionalRefill(t *te
 func TestGateController_EventFirstVerifierFailurePreservesLaterProgress(t *testing.T) {
 	ctx := context.Background()
 	probe := &stubWorkspaceProbe{digest: "snap-1"}
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		WorkspaceProbe:          probe,
 		ReadOnlyCallCap:         1,
 		SupportsPostToolContext: true,
@@ -940,7 +940,7 @@ func TestGateController_EventFirstDefinitiveFailureRollsBackQuotaOnce(t *testing
 	ctx := context.Background()
 	quota, err := NewQuotaTracker(map[string]int{"shell": 1})
 	require.NoError(t, err)
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		Quota:                   quota,
 		ReadOnlyCallCap:         2,
 		SupportsPostToolContext: true,
@@ -982,7 +982,7 @@ func TestGateController_EventFirstDefinitiveFailureRollsBackQuotaOnce(t *testing
 
 func TestGateController_AliasAndCanonicalReportsSettleOnce(t *testing.T) {
 	ctx := context.Background()
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		ReadOnlyCallCap:         2,
 		SupportsPostToolContext: true,
 	})
@@ -1107,6 +1107,11 @@ func TestQCNegotiationAssembledHooksExemptReadCapButKeepDedup(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			setup, err := prepareQCNegotiation(tc.cfg)
 			require.NoError(t, err)
+			setup.gates.BindSession(
+				newCloseTestSession("qc-negotiation"),
+				withV2TestCapabilities(runtime.Capabilities{HarnessName: "qc-negotiation"}),
+				runtime.DefaultHostToolNamespace,
+			)
 			require.NotNil(t, setup.sessionCfg.PreToolUseHook)
 			require.NotNil(t, setup.sessionCfg.PostToolUseContextHook)
 
@@ -1165,7 +1170,7 @@ func TestGateController_PendingAdvisoryConsumedOnEarlyPreToolReturns(t *testing.
 	ctx := context.Background()
 	const warning = "[HARNESS BUDGET] queued early-return advisory"
 
-	drainErr := NewGateController(GateControllerConfig{
+	drainErr := newTestGateController(GateControllerConfig{
 		Hooks: failingDrainHooks{err: fmt.Errorf("drain offline")},
 	})
 	drainErr.mu.Lock()
@@ -1182,7 +1187,7 @@ func TestGateController_PendingAdvisoryConsumedOnEarlyPreToolReturns(t *testing.
 	assert.Contains(t, denied.DenyReason, warning)
 	assert.Empty(t, drainErr.pendingAdvisoryContext)
 
-	retry := NewGateController(GateControllerConfig{SupportsPostToolContext: true})
+	retry := newTestGateController(GateControllerConfig{SupportsPostToolContext: true})
 	first, err := retry.PreToolUse(ctx, runtime.PreToolUseInput{
 		ToolCallID:     "same-id",
 		ToolName:       "shell",
@@ -1219,7 +1224,7 @@ func TestGateController_AnonymousReadDedup(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			gates := NewGateController(GateControllerConfig{
+			gates := newTestGateController(GateControllerConfig{
 				SessionRole:             tc.role,
 				PermissionMode:          tc.mode,
 				ReadOnlyCallCap:         10,
@@ -1253,7 +1258,7 @@ func TestGateController_AnonymousReadDedup(t *testing.T) {
 
 func TestGateController_AnonymousPostDoesNotBorrowNamedMetadata(t *testing.T) {
 	ctx := context.Background()
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		ReadOnlyCallCap:         5,
 		SupportsPostToolContext: true,
 	})
@@ -1299,7 +1304,7 @@ func TestGateController_TurnCleanupClearsReadMetadata(t *testing.T) {
 	ctx := context.Background()
 	quota, err := NewQuotaTracker(map[string]int{"shell": 1})
 	require.NoError(t, err)
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		Quota:                   quota,
 		SupportsPostToolContext: true,
 	})
@@ -1356,7 +1361,7 @@ func TestGateController_StaleProbeDoesNotResetBudget(t *testing.T) {
 			captured: make(chan string, 1),
 			release:  make(chan struct{}),
 		}
-		gates := NewGateController(GateControllerConfig{
+		gates := newTestGateController(GateControllerConfig{
 			WorkspaceProbe:          probe,
 			ReadOnlyCallCap:         2,
 			SupportsPostToolContext: true,
@@ -1506,7 +1511,7 @@ func TestGateController_StaleCompletionAccountingScopedToSnapshot(t *testing.T) 
 			captured: make(chan string, 1),
 			release:  make(chan struct{}),
 		}
-		gates := NewGateController(GateControllerConfig{
+		gates := newTestGateController(GateControllerConfig{
 			WorkspaceProbe:          probe,
 			ReadOnlyCallCap:         callCap,
 			SupportsPostToolContext: true,
@@ -1715,7 +1720,7 @@ func TestGateController_QuotaDenialDoesNotSpendProbation(t *testing.T) {
 	ctx := context.Background()
 	quota, err := NewQuotaTracker(map[string]int{"mystery": 0, "business_x": 0})
 	require.NoError(t, err)
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		Quota:                   quota,
 		ReadOnlyCallCap:         1,
 		SupportsPostToolContext: true,
@@ -1788,7 +1793,7 @@ type workTestOpener struct {
 }
 
 func (o *workTestOpener) Capabilities(context.Context) (runtime.Capabilities, error) {
-	return runtime.Capabilities{HarnessName: "work-test"}, nil
+	return withV2TestCapabilities(runtime.Capabilities{HarnessName: "work-test"}), nil
 }
 
 func (o *workTestOpener) Open(_ context.Context, cfg runtime.SessionConfig) (runtime.Session, error) {
@@ -1826,7 +1831,7 @@ func TestGateController_UnsettledGraceCompletionBlocksForcedHandoff(t *testing.T
 		captured: make(chan string, 1),
 		release:  make(chan struct{}),
 	}
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		WorkspaceProbe:          probe,
 		ReadOnlyCallCap:         10,
 		SupportsPostToolContext: true,
@@ -2011,7 +2016,7 @@ func newLedgerTestGates(t *testing.T) (*GateController, *stubWorkspaceProbe, uin
 	t.Helper()
 	ctx := context.Background()
 	probe := &stubWorkspaceProbe{digest: "snap-1"}
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		WorkspaceProbe:          probe,
 		ReadOnlyCallCap:         10,
 		SupportsPostToolContext: true,
@@ -2081,7 +2086,7 @@ func collectCompactionFactAdvisory(t *testing.T, gates *GateController, gen uint
 
 func TestGateController_PendingAdvisoryPreservedWithoutPostToolContext(t *testing.T) {
 	ctx := context.Background()
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		WorkspaceProbe:          &stubWorkspaceProbe{digest: "advisory-snap"},
 		ReadOnlyCallCap:         11,
 		SupportsPostToolContext: false,

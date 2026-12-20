@@ -13,7 +13,7 @@ import (
 
 func TestIssue74StaleReservationRejectionExplainsTurnReset(t *testing.T) {
 	ctx := context.Background()
-	gates := session.NewGateController(session.GateControllerConfig{})
+	gates := newTestGateController(session.GateControllerConfig{})
 	pre, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
 		ToolCallID: "stale-call",
 		ToolName:   "bash",
@@ -41,7 +41,7 @@ func TestIssue74DuplicatePreToolUseDoesNotReserveQuotaTwice(t *testing.T) {
 	ctx := context.Background()
 	quota, err := session.NewQuotaTracker(map[string]int{"bash": 2})
 	require.NoError(t, err)
-	gates := session.NewGateController(session.GateControllerConfig{Quota: quota})
+	gates := newTestGateController(session.GateControllerConfig{Quota: quota})
 	input := runtime.PreToolUseInput{ToolCallID: "duplicate-call", ToolName: "bash"}
 
 	first, err := gates.PreToolUse(ctx, input)
@@ -74,7 +74,7 @@ func TestIssue74EventFallbackThenFailedPostRollsBackQuota(t *testing.T) {
 	ctx := context.Background()
 	quota, err := session.NewQuotaTracker(map[string]int{"bash": 1})
 	require.NoError(t, err)
-	gates := session.NewGateController(session.GateControllerConfig{Quota: quota})
+	gates := newTestGateController(session.GateControllerConfig{Quota: quota})
 
 	pre, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{ToolCallID: "call-x", ToolName: "bash"})
 	require.NoError(t, err)
@@ -119,7 +119,7 @@ func TestIssue74DuplicateFailedPostToolUseDoesNotOverRollbackQuota(t *testing.T)
 	ctx := context.Background()
 	quota, err := session.NewQuotaTracker(map[string]int{"bash": 2})
 	require.NoError(t, err)
-	gates := session.NewGateController(session.GateControllerConfig{Quota: quota})
+	gates := newTestGateController(session.GateControllerConfig{Quota: quota})
 
 	// Call 1 succeeds and consumes 1 quota (remaining: 2 -> 1).
 	pre1, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{ToolCallID: "call-1", ToolName: "bash"})

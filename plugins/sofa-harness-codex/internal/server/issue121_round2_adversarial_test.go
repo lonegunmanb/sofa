@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 )
 
 // TestIssue121Round2Adversarial consolidates the Round-2 QC regression matrix:
@@ -66,7 +66,7 @@ func issue121CloseWithDeadline(t *testing.T, srv *Server, sessionID string) {
 	defer cancel()
 	closed := make(chan struct{})
 	go func() {
-		_, _ = srv.CloseSession(ctx, &harnessv1.CloseSessionRequest{SessionId: sessionID})
+		_, _ = srv.CloseSession(ctx, &harnessv2.CloseSessionRequest{SessionId: sessionID})
 		close(closed)
 	}()
 	select {
@@ -76,9 +76,9 @@ func issue121CloseWithDeadline(t *testing.T, srv *Server, sessionID string) {
 	}
 }
 
-func issue121ReadUntil(t *testing.T, stream *fakeStream, match func(*harnessv1.PluginTurnFrame) bool) ([]*harnessv1.PluginTurnFrame, *harnessv1.PluginTurnFrame) {
+func issue121ReadUntil(t *testing.T, stream *fakeStream, match func(*harnessv2.PluginTurnFrame) bool) ([]*harnessv2.PluginTurnFrame, *harnessv2.PluginTurnFrame) {
 	t.Helper()
-	var frames []*harnessv1.PluginTurnFrame
+	var frames []*harnessv2.PluginTurnFrame
 	deadline := time.After(30 * time.Second)
 	for {
 		select {
@@ -96,17 +96,17 @@ func issue121ReadUntil(t *testing.T, stream *fakeStream, match func(*harnessv1.P
 	}
 }
 
-func issue121EventText(frame *harnessv1.PluginTurnFrame) (harnessv1.SessionEventKind, string) {
+func issue121EventText(frame *harnessv2.PluginTurnFrame) (harnessv2.SessionEventKind, string) {
 	event := frame.GetEvent()
 	if event == nil {
-		return harnessv1.SessionEventKind_SESSION_EVENT_KIND_UNSPECIFIED, ""
+		return harnessv2.SessionEventKind_SESSION_EVENT_KIND_UNSPECIFIED, ""
 	}
 	return event.GetKind(), event.GetText()
 }
 
-func issue121IsDelta(frame *harnessv1.PluginTurnFrame, text string) bool {
+func issue121IsDelta(frame *harnessv2.PluginTurnFrame, text string) bool {
 	kind, got := issue121EventText(frame)
-	return kind == harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_MESSAGE_DELTA && got == text
+	return kind == harnessv2.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_MESSAGE_DELTA && got == text
 }
 
 func testIssue121ClosePreackActiveTurn(t *testing.T) {
@@ -169,7 +169,7 @@ func testIssue121ClosePostackActiveTurn(t *testing.T) {
 	stream.in <- issue82StartFrame(sessionID, "host-turn-A", "hold completion")
 	done := make(chan error, 1)
 	go func() { done <- srv.RunTurn(stream) }()
-	stream.waitFrame(t, func(frame *harnessv1.PluginTurnFrame) bool {
+	stream.waitFrame(t, func(frame *harnessv2.PluginTurnFrame) bool {
 		return issue121IsDelta(frame, "ready-delta")
 	})
 
@@ -216,7 +216,7 @@ func testIssue121ExpiredPreackAbort(t *testing.T) {
 
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
-	abortResp, err := srv.AbortTurn(canceled, &harnessv1.AbortTurnRequest{
+	abortResp, err := srv.AbortTurn(canceled, &harnessv2.AbortTurnRequest{
 		SessionId: sessionID,
 		TurnId:    "host-a",
 	})
@@ -251,7 +251,7 @@ func testIssue121ExpiredPreackAbort(t *testing.T) {
 	go func() { doneB <- srv.RunTurn(streamB) }()
 	issue121WaitEventPrefixCount(t, eventLog, "turn/start-held:", 2)
 
-	liveResp, err := srv.AbortTurn(context.Background(), &harnessv1.AbortTurnRequest{
+	liveResp, err := srv.AbortTurn(context.Background(), &harnessv2.AbortTurnRequest{
 		SessionId: sessionID,
 		TurnId:    "host-b",
 	})
@@ -314,17 +314,17 @@ func testIssue121LateAbortError(t *testing.T) {
 	streamA.in <- issue82StartFrame(sessionID, "host-old", "old turn")
 	doneA := make(chan error, 1)
 	go func() { doneA <- srv.RunTurn(streamA) }()
-	streamA.waitFrame(t, func(frame *harnessv1.PluginTurnFrame) bool {
+	streamA.waitFrame(t, func(frame *harnessv2.PluginTurnFrame) bool {
 		return issue121IsDelta(frame, "old-ready")
 	})
 
 	type abortOutcome struct {
-		resp *harnessv1.AbortTurnResponse
+		resp *harnessv2.AbortTurnResponse
 		err  error
 	}
 	abortA := make(chan abortOutcome, 1)
 	go func() {
-		resp, err := srv.AbortTurn(context.Background(), &harnessv1.AbortTurnRequest{
+		resp, err := srv.AbortTurn(context.Background(), &harnessv2.AbortTurnRequest{
 			SessionId: sessionID,
 			TurnId:    "host-old",
 		})
@@ -348,7 +348,7 @@ func testIssue121LateAbortError(t *testing.T) {
 	streamB.in <- issue82StartFrame(sessionID, "host-current", "current turn")
 	doneB := make(chan error, 1)
 	go func() { doneB <- srv.RunTurn(streamB) }()
-	streamB.waitFrame(t, func(frame *harnessv1.PluginTurnFrame) bool {
+	streamB.waitFrame(t, func(frame *harnessv2.PluginTurnFrame) bool {
 		return issue121IsDelta(frame, "b-ready")
 	})
 
@@ -371,7 +371,7 @@ func testIssue121LateAbortError(t *testing.T) {
 		t.Fatal("late interrupt error for a completed turn poisoned the healthy child")
 	}
 
-	abortB, err := srv.AbortTurn(context.Background(), &harnessv1.AbortTurnRequest{
+	abortB, err := srv.AbortTurn(context.Background(), &harnessv2.AbortTurnRequest{
 		SessionId: sessionID,
 		TurnId:    "host-current",
 	})
@@ -438,10 +438,10 @@ func testIssue121StaleNotificationMatrix(t *testing.T) {
 	streamA.in <- issue82StartFrame(sessionID, "host-old", "old stale turn")
 	doneA := make(chan error, 1)
 	go func() { doneA <- srv.RunTurn(streamA) }()
-	streamA.waitFrame(t, func(frame *harnessv1.PluginTurnFrame) bool {
+	streamA.waitFrame(t, func(frame *harnessv2.PluginTurnFrame) bool {
 		event := frame.GetEvent()
 		return event != nil &&
-			event.GetKind() == harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
+			event.GetKind() == harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
 	})
 	cancelA()
 	_, resultA := streamA.collect(t)
@@ -468,7 +468,7 @@ func testIssue121StaleNotificationMatrix(t *testing.T) {
 	if err := os.WriteFile(releasePath, []byte("go"), 0o600); err != nil {
 		t.Fatalf("release successor start: %v", err)
 	}
-	framesB, _ := issue121ReadUntil(t, streamB, func(frame *harnessv1.PluginTurnFrame) bool {
+	framesB, _ := issue121ReadUntil(t, streamB, func(frame *harnessv2.PluginTurnFrame) bool {
 		return issue121IsDelta(frame, "successor-ready")
 	})
 
@@ -490,7 +490,7 @@ func testIssue121StaleNotificationMatrix(t *testing.T) {
 			}
 			framesB = append(framesB, frame)
 			kind, text := issue121EventText(frame)
-			if kind == harnessv1.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING && text == "current-warning" {
+			if kind == harnessv2.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING && text == "current-warning" {
 				sawWarning = true
 			}
 			if issue121IsDelta(frame, "successor-text") {
@@ -525,7 +525,7 @@ func testIssue121StaleNotificationMatrix(t *testing.T) {
 		if strings.Contains(text, "stale-") {
 			t.Fatalf("successor stream emitted stale predecessor artifact %q (kind %v)", text, kind)
 		}
-		if kind == harnessv1.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING {
+		if kind == harnessv2.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING {
 			warnings = append(warnings, text)
 		}
 	}
@@ -552,7 +552,7 @@ func newBlockingFirstEventStream(ctx context.Context) *blockingFirstEventStream 
 	}
 }
 
-func (b *blockingFirstEventStream) Send(frame *harnessv1.PluginTurnFrame) error {
+func (b *blockingFirstEventStream) Send(frame *harnessv2.PluginTurnFrame) error {
 	if frame.GetEvent() != nil {
 		b.once.Do(func() {
 			close(b.blocked)
@@ -598,7 +598,7 @@ func testIssue121CloseBlockedStreamSend(t *testing.T) {
 	closed := make(chan struct{})
 	started := time.Now()
 	go func() {
-		_, _ = srv.CloseSession(closeCtx, &harnessv1.CloseSessionRequest{SessionId: sessionID})
+		_, _ = srv.CloseSession(closeCtx, &harnessv2.CloseSessionRequest{SessionId: sessionID})
 		close(closed)
 	}()
 	select {

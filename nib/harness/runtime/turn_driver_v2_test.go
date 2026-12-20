@@ -31,7 +31,11 @@ func (s *v2TestHarnessServer) GetCapabilities(context.Context, *harnessv2.GetCap
 	if s.capabilities != nil {
 		return s.capabilities, nil
 	}
-	return &harnessv2.GetCapabilitiesResponse{HarnessName: "v2-loopback", ProtocolVersion: 2}, nil
+	return &harnessv2.GetCapabilitiesResponse{
+		HarnessName:     "v2-loopback",
+		ProtocolVersion: 2,
+		BuiltinTools:    []*harnessv2.BuiltinToolSpec{{Name: "bash"}},
+	}, nil
 }
 
 func (s *v2TestHarnessServer) OpenSession(_ context.Context, req *harnessv2.OpenSessionRequest) (*harnessv2.OpenSessionResponse, error) {

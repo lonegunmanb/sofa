@@ -692,7 +692,7 @@ type scriptedOpener struct {
 }
 
 func (o *scriptedOpener) Capabilities(_ context.Context) (harnessruntime.Capabilities, error) {
-	return harnessruntime.Capabilities{HarnessName: "mock", SupportsSessionResume: true}, nil
+	return runner.V2TestCapabilitiesForTest(harnessruntime.Capabilities{HarnessName: "mock", SupportsSessionResume: true}), nil
 }
 
 func (o *scriptedOpener) Open(_ context.Context, cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
@@ -711,6 +711,7 @@ func (s *scriptedSession) RunTurn(_ context.Context, prompt string, _ func(harne
 }
 func (s *scriptedSession) Abort(_ context.Context) error  { return nil }
 func (s *scriptedSession) Resume(_ context.Context) error { return nil }
+func (s *scriptedSession) Flush(_ context.Context) error  { return nil }
 func (s *scriptedSession) ReadMCPResource(_ context.Context, _, _ string) ([]harnessruntime.MCPResourceContent, error) {
 	return nil, nil
 }

@@ -19,8 +19,8 @@ import (
 
 	sdk "github.com/github/copilot-sdk/go"
 	"github.com/github/copilot-sdk/go/rpc"
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 	"github.com/lonegunmanb/sofa-harness-copilot/internal/thinkingproxy"
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -28,11 +28,11 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 )
 
-func startTestGRPCServer(t *testing.T, srv *Server) harnessv1.AgentHarnessClient {
+func startTestGRPCServer(t *testing.T, srv *Server) harnessv2.AgentHarnessClient {
 	t.Helper()
 	lis := bufconn.Listen(1024 * 1024)
 	grpcSrv := grpc.NewServer()
-	harnessv1.RegisterAgentHarnessServer(grpcSrv, srv)
+	harnessv2.RegisterAgentHarnessServer(grpcSrv, srv)
 	go func() {
 		_ = grpcSrv.Serve(lis)
 	}()
@@ -50,25 +50,77 @@ func startTestGRPCServer(t *testing.T, srv *Server) harnessv1.AgentHarnessClient
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
-	return harnessv1.NewAgentHarnessClient(conn)
+	return harnessv2.NewAgentHarnessClient(conn)
 }
 
 func TestGetCapabilities(t *testing.T) {
 	t.Parallel()
 	srv := New(WithVersion("0.19.0"))
-	caps, err := srv.GetCapabilities(t.Context(), &harnessv1.GetCapabilitiesRequest{})
+	caps, err := srv.GetCapabilities(t.Context(), &harnessv2.GetCapabilitiesRequest{})
 	require.NoError(t, err)
 	assert.Equal(t, "copilot", caps.GetHarnessName())
 	assert.Equal(t, "0.19.0", caps.GetHarnessVersion())
-	assert.Equal(t, uint32(1), caps.GetProtocolVersion())
+	assert.Equal(t, uint32(2), caps.GetProtocolVersion())
 	assert.Equal(t, []string{"openai", "azure", "anthropic"}, caps.GetSupportedProviderTypes())
 	assert.True(t, caps.GetSupportsSessionResume())
 	assert.True(t, caps.GetSupportsMcpServers())
 	assert.True(t, caps.GetSupportsMcpResources())
 	assert.True(t, caps.GetSupportsSkills())
-	assert.Equal(t, harnessv1.DenyFeedbackMode_DENY_FEEDBACK_MODE_INLINE, caps.GetDenyFeedbackMode())
+	assert.Equal(t, harnessv2.DenyFeedbackMode_DENY_FEEDBACK_MODE_INLINE, caps.GetDenyFeedbackMode())
 	assert.True(t, caps.GetSupportsPostToolContext())
 	assert.False(t, caps.GetSupportsSessionFork())
+	require.NotEmpty(t, caps.GetBuiltinTools())
+	byTool := make(map[string]*harnessv2.BuiltinToolSpec, len(caps.GetBuiltinTools()))
+	for _, tl := range caps.GetBuiltinTools() {
+		require.NotNil(t, tl)
+		assert.NotEqual(t, harnessv2.ToolCategory_TOOL_CATEGORY_UNSPECIFIED, tl.GetCategory(), tl.GetName())
+		assert.NotContains(t, byTool, tl.GetName(), "duplicate builtin tool %q", tl.GetName())
+		byTool[tl.GetName()] = tl
+	}
+	require.Contains(t, byTool, "bash")
+	assert.Equal(t, harnessv2.ToolCategory_TOOL_CATEGORY_EXEC, byTool["bash"].GetCategory())
+	assert.True(t, byTool["bash"].GetExpectsStreamStart())
+	assert.Empty(t, byTool["bash"].GetPathArgKeys())
+	require.Contains(t, byTool, "view")
+	assert.Equal(t, harnessv2.ToolCategory_TOOL_CATEGORY_READ, byTool["view"].GetCategory())
+	assert.True(t, byTool["view"].GetExpectsStreamStart())
+	assert.Contains(t, byTool["view"].GetPathArgKeys(), "path")
+	require.Contains(t, byTool, "edit")
+	assert.Equal(t, harnessv2.ToolCategory_TOOL_CATEGORY_WRITE, byTool["edit"].GetCategory())
+	assert.True(t, byTool["edit"].GetExpectsStreamStart())
+	assert.Contains(t, byTool["edit"].GetPathArgKeys(), "path")
+	require.Contains(t, byTool, "think")
+	assert.Equal(t, harnessv2.ToolCategory_TOOL_CATEGORY_META, byTool["think"].GetCategory())
+	assert.False(t, byTool["think"].GetExpectsStreamStart())
+	require.Contains(t, byTool, "ask_user")
+	assert.Equal(t, harnessv2.ToolCategory_TOOL_CATEGORY_META, byTool["ask_user"].GetCategory())
+	for _, tc := range []struct {
+		name       string
+		category   harnessv2.ToolCategory
+		stream     bool
+		pathArgKey bool
+	}{
+		{name: "task", category: harnessv2.ToolCategory_TOOL_CATEGORY_META, stream: true},
+		{name: "tool_search_tool", category: harnessv2.ToolCategory_TOOL_CATEGORY_META, stream: true},
+		{name: "read_bash", category: harnessv2.ToolCategory_TOOL_CATEGORY_READ, stream: true, pathArgKey: true},
+		{name: "read_powershell", category: harnessv2.ToolCategory_TOOL_CATEGORY_READ, stream: true, pathArgKey: true},
+		{name: "list_bash", category: harnessv2.ToolCategory_TOOL_CATEGORY_READ, stream: true, pathArgKey: true},
+		{name: "list_powershell", category: harnessv2.ToolCategory_TOOL_CATEGORY_READ, stream: true, pathArgKey: true},
+		{name: "stop_bash", category: harnessv2.ToolCategory_TOOL_CATEGORY_META, stream: true},
+		{name: "stop_powershell", category: harnessv2.ToolCategory_TOOL_CATEGORY_META, stream: true},
+		{name: "task_complete", category: harnessv2.ToolCategory_TOOL_CATEGORY_META},
+		{name: "write_agent", category: harnessv2.ToolCategory_TOOL_CATEGORY_META},
+		{name: "send_inbox", category: harnessv2.ToolCategory_TOOL_CATEGORY_META},
+		{name: "context_board", category: harnessv2.ToolCategory_TOOL_CATEGORY_META},
+		{name: "skill", category: harnessv2.ToolCategory_TOOL_CATEGORY_META},
+	} {
+		require.Contains(t, byTool, tc.name)
+		assert.Equal(t, tc.category, byTool[tc.name].GetCategory(), tc.name)
+		assert.Equal(t, tc.stream, byTool[tc.name].GetExpectsStreamStart(), tc.name)
+		if tc.pathArgKey {
+			assert.Contains(t, byTool[tc.name].GetPathArgKeys(), "path", tc.name)
+		}
+	}
 }
 
 func TestCLIPathDiscoveryPrecedenceAndHarnessEnvIsolation(t *testing.T) {
@@ -107,7 +159,7 @@ func TestCLIPathDiscoveryPrecedenceAndHarnessEnvIsolation(t *testing.T) {
 			}),
 		)
 
-		resp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{
+		resp, err := srv.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{
 			SessionId:  "s-cli-default",
 			Model:      "gpt-5",
 			HarnessEnv: map[string]string{sentinelKey: "secret-gh-token"},
@@ -147,7 +199,7 @@ func TestCLIPathDiscoveryPrecedenceAndHarnessEnvIsolation(t *testing.T) {
 			}),
 		)
 
-		resp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{
+		resp, err := srv.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{
 			SessionId:          "s-cli-1",
 			Model:              "gpt-5",
 			HarnessOptionsJson: []byte(`{"cli_path":"  /opt/override/copilot  "}`),
@@ -176,7 +228,7 @@ func TestCLIPathDiscoveryPrecedenceAndHarnessEnvIsolation(t *testing.T) {
 			}),
 		)
 
-		resp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{
+		resp, err := srv.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{
 			SessionId:          "s-cli-bundled",
 			Model:              "gpt-5",
 			HarnessOptionsJson: []byte(`{"cli_path":"   "}`),
@@ -201,7 +253,7 @@ func TestCLIPathDiscoveryPrecedenceAndHarnessEnvIsolation(t *testing.T) {
 			}),
 		)
 
-		resp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{
+		resp, err := srv.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{
 			SessionId:          "s-cli-path",
 			Model:              "gpt-5",
 			HarnessOptionsJson: []byte(`{"use_path_cli":true}`),
@@ -215,7 +267,7 @@ func TestCLIPathDiscoveryPrecedenceAndHarnessEnvIsolation(t *testing.T) {
 			WithLookPath(func(string) (string, error) { return "", errors.New("not found") }),
 			WithClientFactory(func(string, []string) (sdkClient, error) { return fc, nil }),
 		)
-		respMissing, err := srvMissing.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{
+		respMissing, err := srvMissing.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{
 			SessionId:          "s-cli-path-missing",
 			Model:              "gpt-5",
 			HarnessOptionsJson: []byte(`{"use_path_cli":true}`),
@@ -238,7 +290,7 @@ func TestCLIPathDiscoveryPrecedenceAndHarnessEnvIsolation(t *testing.T) {
 			}),
 		)
 
-		resp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{
+		resp, err := srv.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{
 			SessionId:             "s-store-dir",
 			Model:                 "gpt-5",
 			SessionStoreDirectory: "/.sofa/session-store",
@@ -261,7 +313,7 @@ func TestOpenSessionProviderAndConfigMapping(t *testing.T) {
 			WithClientFactory(func(string, []string) (sdkClient, error) { return fc, nil }),
 		)
 
-		resp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{
+		resp, err := srv.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{
 			SessionId:             "sess-map-1",
 			Model:                 "gpt-5.4",
 			Profile:               "coder-profile",
@@ -269,7 +321,7 @@ func TestOpenSessionProviderAndConfigMapping(t *testing.T) {
 			SystemPrompt:          "follow sofa protocol",
 			WorkingDirectory:      "/workspace",
 			SessionStoreDirectory: "/.sofa/session-store",
-			Provider: &harnessv1.ProviderConfig{
+			Provider: &harnessv2.ProviderConfig{
 				Type:      "openai",
 				BaseUrl:   "https://models.example.test/v1",
 				WireApi:   "responses",
@@ -277,22 +329,22 @@ func TestOpenSessionProviderAndConfigMapping(t *testing.T) {
 				Headers:   map[string]string{"X-Test": "1"},
 				ModelId:   "coder-profile",
 				WireModel: "gpt-5.4",
-				Auth:      &harnessv1.ProviderConfig_ApiKey{ApiKey: "sk-123"},
+				Auth:      &harnessv2.ProviderConfig_ApiKey{ApiKey: "sk-123"},
 			},
-			AvailableTools: &harnessv1.ToolFilter{Configured: true, Names: []string{"bash", "sofa_checkpoint"}},
-			ExcludedTools:  &harnessv1.ToolFilter{Configured: true, Names: nil},
+			AvailableTools: &harnessv2.ToolFilter{Configured: true, Names: []string{"bash", "sofa_checkpoint"}},
+			ExcludedTools:  &harnessv2.ToolFilter{Configured: true, Names: nil},
 			SkillDirectories: []string{
 				"/.sofa/bundle/skills",
 			},
 			Skills:         []string{"go-tdd"},
 			DisabledSkills: []string{"deprecated"},
-			McpServers: []*harnessv1.MCPServerConfig{
+			McpServers: []*harnessv2.MCPServerConfig{
 				{
 					Name:      "docs",
 					Tools:     []string{"search"},
 					TimeoutMs: 15000,
-					Transport: &harnessv1.MCPServerConfig_Http{
-						Http: &harnessv1.MCPHTTPTransport{
+					Transport: &harnessv2.MCPServerConfig_Http{
+						Http: &harnessv2.MCPHTTPTransport{
 							Url:     "https://mcp.example.test",
 							Headers: map[string]string{"Authorization": "Bearer abc"},
 						},
@@ -302,8 +354,8 @@ func TestOpenSessionProviderAndConfigMapping(t *testing.T) {
 					Name:      "local",
 					Tools:     []string{},
 					TimeoutMs: 5000,
-					Transport: &harnessv1.MCPServerConfig_Stdio{
-						Stdio: &harnessv1.MCPStdioTransport{
+					Transport: &harnessv2.MCPServerConfig_Stdio{
+						Stdio: &harnessv2.MCPStdioTransport{
 							Command:          "uvx",
 							Args:             []string{"mcp-tool"},
 							Env:              map[string]string{"TOKEN": "xyz"},
@@ -374,7 +426,7 @@ func TestOpenSessionProviderAndConfigMapping(t *testing.T) {
 			WithClientFactory(func(string, []string) (sdkClient, error) { return fc, nil }),
 		)
 
-		resp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{
+		resp, err := srv.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{
 			SessionId: "sess-native",
 			Model:     "claude-sonnet-4",
 		})
@@ -396,7 +448,7 @@ func TestOpenSessionProviderAndConfigMapping(t *testing.T) {
 			WithClientFactory(func(string, []string) (sdkClient, error) { return fc, nil }),
 		)
 
-		resp1, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{
+		resp1, err := srv.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{
 			SessionId:      "sess-disabled-partial",
 			Model:          "gpt-5.4",
 			Skills:         []string{"go-tdd", "deprecated", " go-tdd "},
@@ -405,7 +457,7 @@ func TestOpenSessionProviderAndConfigMapping(t *testing.T) {
 		require.NoError(t, err)
 		require.Nil(t, resp1.GetError())
 
-		resp2, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{
+		resp2, err := srv.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{
 			SessionId:      "sess-disabled-all",
 			Model:          "gpt-5.4",
 			Skills:         []string{"deprecated"},
@@ -440,7 +492,7 @@ func TestOpenSessionProviderAndConfigMapping(t *testing.T) {
 			WithClientFactory(func(string, []string) (sdkClient, error) { return fc, nil }),
 		)
 
-		resp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{
+		resp, err := srv.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{
 			SessionId:        "sess-lenient-disk",
 			Model:            "gpt-5.4",
 			SkillDirectories: []string{skillsDir},
@@ -464,17 +516,17 @@ func TestOpenSessionProviderAndConfigMapping(t *testing.T) {
 			WithClientFactory(func(string, []string) (sdkClient, error) { return fc, nil }),
 		)
 
-		resp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{
+		resp, err := srv.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{
 			SessionId: "sess-bad-provider",
 			Model:     "gemini-2.5-pro",
-			Provider: &harnessv1.ProviderConfig{
+			Provider: &harnessv2.ProviderConfig{
 				Type:    "vertex",
 				BaseUrl: "https://example.invalid",
 			},
 		})
 		require.NoError(t, err)
 		require.NotNil(t, resp.GetError())
-		assert.Equal(t, harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY, resp.GetError().GetCategory())
+		assert.Equal(t, harnessv2.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY, resp.GetError().GetCategory())
 		assert.Empty(t, fc.createConfigs)
 	})
 
@@ -488,14 +540,14 @@ func TestOpenSessionProviderAndConfigMapping(t *testing.T) {
 			WithClientFactory(func(string, []string) (sdkClient, error) { return fc, nil }),
 		)
 
-		resp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{
+		resp, err := srv.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{
 			SessionId:       "new-id",
 			ResumeSessionId: "stale-id",
 			Model:           "gpt-5",
 		})
 		require.NoError(t, err)
 		require.NotNil(t, resp.GetError())
-		assert.Equal(t, harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, resp.GetError().GetCategory())
+		assert.Equal(t, harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, resp.GetError().GetCategory())
 		assert.Equal(t, []string{"stale-id"}, fc.resumeIDs)
 		assert.Empty(t, fc.createConfigs, "must not silently fall back to CreateSession inside plugin")
 		assert.Equal(t, 1, fc.stopCalls)
@@ -621,10 +673,10 @@ func TestRunTurnHooksAntiDoubleInterceptionAndStreaming(t *testing.T) {
 	)
 	client := startTestGRPCServer(t, srv)
 
-	openResp, err := client.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{
+	openResp, err := client.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{
 		SessionId: "sess-turn-1",
 		Model:     "gpt-5",
-		HostTools: []*harnessv1.HostToolSpec{
+		HostTools: []*harnessv2.HostToolSpec{
 			{
 				Name:                 "sofa_checkpoint",
 				Description:          "checkpoint",
@@ -637,9 +689,9 @@ func TestRunTurnHooksAntiDoubleInterceptionAndStreaming(t *testing.T) {
 
 	stream, err := client.RunTurn(t.Context())
 	require.NoError(t, err)
-	require.NoError(t, stream.Send(&harnessv1.HostTurnFrame{
-		Payload: &harnessv1.HostTurnFrame_StartTurn{
-			StartTurn: &harnessv1.StartTurnRequest{
+	require.NoError(t, stream.Send(&harnessv2.HostTurnFrame{
+		Payload: &harnessv2.HostTurnFrame_StartTurn{
+			StartTurn: &harnessv2.StartTurnRequest{
 				SessionId: "sess-turn-1",
 				TurnId:    "turn-1",
 				Prompt:    "run task",
@@ -648,11 +700,11 @@ func TestRunTurnHooksAntiDoubleInterceptionAndStreaming(t *testing.T) {
 	}))
 
 	var (
-		events     []*harnessv1.SessionEvent
-		preReqs    []*harnessv1.PreToolUseRequest
-		postReqs   []*harnessv1.PostToolUseRequest
+		events     []*harnessv2.SessionEvent
+		preReqs    []*harnessv2.PreToolUseRequest
+		postReqs   []*harnessv2.PostToolUseRequest
 		hostTools  []string
-		turnResult *harnessv1.TurnResult
+		turnResult *harnessv2.TurnResult
 	)
 	for {
 		frame, recvErr := stream.Recv()
@@ -662,13 +714,13 @@ func TestRunTurnHooksAntiDoubleInterceptionAndStreaming(t *testing.T) {
 		require.NoError(t, recvErr)
 
 		switch p := frame.GetPayload().(type) {
-		case *harnessv1.PluginTurnFrame_Event:
+		case *harnessv2.PluginTurnFrame_Event:
 			events = append(events, p.Event)
-		case *harnessv1.PluginTurnFrame_PreToolUse:
+		case *harnessv2.PluginTurnFrame_PreToolUse:
 			preReqs = append(preReqs, p.PreToolUse)
-			require.NoError(t, stream.Send(&harnessv1.HostTurnFrame{
-				Payload: &harnessv1.HostTurnFrame_PreToolUseDecision{
-					PreToolUseDecision: &harnessv1.PreToolUseDecision{
+			require.NoError(t, stream.Send(&harnessv2.HostTurnFrame{
+				Payload: &harnessv2.HostTurnFrame_PreToolUseDecision{
+					PreToolUseDecision: &harnessv2.PreToolUseDecision{
 						HookCallId:            p.PreToolUse.GetHookCallId(),
 						Allow:                 true,
 						ModifiedArgumentsJson: []byte(`{"command":"ls -la"}`),
@@ -676,27 +728,27 @@ func TestRunTurnHooksAntiDoubleInterceptionAndStreaming(t *testing.T) {
 					},
 				},
 			}))
-		case *harnessv1.PluginTurnFrame_PostToolUse:
+		case *harnessv2.PluginTurnFrame_PostToolUse:
 			postReqs = append(postReqs, p.PostToolUse)
-			require.NoError(t, stream.Send(&harnessv1.HostTurnFrame{
-				Payload: &harnessv1.HostTurnFrame_PostToolUseAck{
-					PostToolUseAck: &harnessv1.PostToolUseAck{
+			require.NoError(t, stream.Send(&harnessv2.HostTurnFrame{
+				Payload: &harnessv2.HostTurnFrame_PostToolUseAck{
+					PostToolUseAck: &harnessv2.PostToolUseAck{
 						HookCallId: p.PostToolUse.GetHookCallId(),
 					},
 				},
 			}))
-		case *harnessv1.PluginTurnFrame_InvokeHostTool:
+		case *harnessv2.PluginTurnFrame_InvokeHostTool:
 			hostTools = append(hostTools, p.InvokeHostTool.GetToolName())
-			require.NoError(t, stream.Send(&harnessv1.HostTurnFrame{
-				Payload: &harnessv1.HostTurnFrame_InvokeHostToolResponse{
-					InvokeHostToolResponse: &harnessv1.InvokeHostToolResponse{
+			require.NoError(t, stream.Send(&harnessv2.HostTurnFrame{
+				Payload: &harnessv2.HostTurnFrame_InvokeHostToolResponse{
+					InvokeHostToolResponse: &harnessv2.InvokeHostToolResponse{
 						ToolCallId:       p.InvokeHostTool.GetToolCallId(),
-						ResultType:       harnessv1.HostToolResultType_HOST_TOOL_RESULT_TYPE_SUCCESS,
+						ResultType:       harnessv2.HostToolResultType_HOST_TOOL_RESULT_TYPE_SUCCESS,
 						TextResultForLlm: `{"accepted":true}`,
 					},
 				},
 			}))
-		case *harnessv1.PluginTurnFrame_TurnResult:
+		case *harnessv2.PluginTurnFrame_TurnResult:
 			turnResult = p.TurnResult
 		}
 	}
@@ -708,10 +760,12 @@ func TestRunTurnHooksAntiDoubleInterceptionAndStreaming(t *testing.T) {
 
 	require.Len(t, preReqs, 1, "host tool sofa_checkpoint MUST NEVER trigger PreToolUse")
 	assert.Equal(t, "bash", preReqs[0].GetToolName())
-	assert.NotEmpty(t, preReqs[0].GetToolCallId())
+	assert.Empty(t, preReqs[0].GetToolCallId())
+	assert.Equal(t, harnessv2.ObservationChannel_OBSERVATION_CHANNEL_HOOK, preReqs[0].GetChannel())
 	require.Len(t, postReqs, 1, "host tool sofa_checkpoint MUST NEVER trigger PostToolUse")
 	assert.Equal(t, "bash", postReqs[0].GetToolName())
-	assert.Equal(t, preReqs[0].GetToolCallId(), postReqs[0].GetToolCallId())
+	assert.Empty(t, postReqs[0].GetToolCallId())
+	assert.Equal(t, harnessv2.ObservationChannel_OBSERVATION_CHANNEL_HOOK, postReqs[0].GetChannel())
 	assert.False(t, postReqs[0].GetSucceeded())
 	assert.Equal(t, "command exited 1", postReqs[0].GetErrorMessage())
 	assert.Equal(t, []string{"sofa_checkpoint"}, hostTools)
@@ -725,9 +779,9 @@ func TestRunTurnHooksAntiDoubleInterceptionAndStreaming(t *testing.T) {
 	mu.Unlock()
 
 	require.Len(t, events, 11)
-	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_REASONING_DELTA, events[0].GetKind())
-	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_MESSAGE_DELTA, events[1].GetKind())
-	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_USAGE, events[2].GetKind())
+	assert.Equal(t, harnessv2.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_REASONING_DELTA, events[0].GetKind())
+	assert.Equal(t, harnessv2.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_MESSAGE_DELTA, events[1].GetKind())
+	assert.Equal(t, harnessv2.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_USAGE, events[2].GetKind())
 	assert.Equal(t, int64(100), events[2].GetUsage().GetInputTokens())
 	assert.Equal(t, int64(25), events[2].GetUsage().GetOutputTokens())
 	assert.Equal(t, int64(10), events[2].GetUsage().GetReasoningTokens())
@@ -735,16 +789,16 @@ func TestRunTurnHooksAntiDoubleInterceptionAndStreaming(t *testing.T) {
 	assert.Equal(t, int64(5), events[2].GetUsage().GetCacheWriteTokens())
 	assert.Equal(t, "call-api-1", events[2].GetUsage().GetApiCallId())
 	assert.NotEmpty(t, events[2].GetRawSdkEventJson())
-	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE, events[3].GetKind())
+	assert.Equal(t, harnessv2.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE, events[3].GetKind())
 	assert.False(t, events[3].GetContextPressure().GetKnown())
 	assert.Equal(t, int64(145), events[3].GetContextPressure().GetCurrentContextTokens())
-	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START, events[4].GetKind())
-	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT, events[5].GetKind())
-	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE, events[6].GetKind())
-	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_SUBAGENT_STARTED, events[7].GetKind())
-	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_SUBAGENT_COMPLETED, events[8].GetKind())
-	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING, events[9].GetKind())
-	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_SESSION_IDLE, events[10].GetKind())
+	assert.Equal(t, harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START, events[4].GetKind())
+	assert.Equal(t, harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT, events[5].GetKind())
+	assert.Equal(t, harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE, events[6].GetKind())
+	assert.Equal(t, harnessv2.SessionEventKind_SESSION_EVENT_KIND_SUBAGENT_STARTED, events[7].GetKind())
+	assert.Equal(t, harnessv2.SessionEventKind_SESSION_EVENT_KIND_SUBAGENT_COMPLETED, events[8].GetKind())
+	assert.Equal(t, harnessv2.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING, events[9].GetKind())
+	assert.Equal(t, harnessv2.SessionEventKind_SESSION_EVENT_KIND_SESSION_IDLE, events[10].GetKind())
 }
 
 func TestAbortTurnCancelsBlockedSendAndWaitConcurrently(t *testing.T) {
@@ -775,14 +829,14 @@ func TestAbortTurnCancelsBlockedSendAndWaitConcurrently(t *testing.T) {
 	)
 	client := startTestGRPCServer(t, srv)
 
-	_, err := client.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{SessionId: "sess-abort-1", Model: "gpt-5"})
+	_, err := client.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{SessionId: "sess-abort-1", Model: "gpt-5"})
 	require.NoError(t, err)
 
 	stream, err := client.RunTurn(t.Context())
 	require.NoError(t, err)
-	require.NoError(t, stream.Send(&harnessv1.HostTurnFrame{
-		Payload: &harnessv1.HostTurnFrame_StartTurn{
-			StartTurn: &harnessv1.StartTurnRequest{SessionId: "sess-abort-1", TurnId: "turn-abort", Prompt: "hang"},
+	require.NoError(t, stream.Send(&harnessv2.HostTurnFrame{
+		Payload: &harnessv2.HostTurnFrame_StartTurn{
+			StartTurn: &harnessv2.StartTurnRequest{SessionId: "sess-abort-1", TurnId: "turn-abort", Prompt: "hang"},
 		},
 	}))
 
@@ -793,7 +847,7 @@ func TestAbortTurnCancelsBlockedSendAndWaitConcurrently(t *testing.T) {
 	}
 
 	// Stale TurnId must NOT cancel or abort the active turn.
-	staleResp, err := client.AbortTurn(t.Context(), &harnessv1.AbortTurnRequest{SessionId: "sess-abort-1", TurnId: "stale-turn-id"})
+	staleResp, err := client.AbortTurn(t.Context(), &harnessv2.AbortTurnRequest{SessionId: "sess-abort-1", TurnId: "stale-turn-id"})
 	require.NoError(t, err)
 	require.Nil(t, staleResp.GetError())
 	select {
@@ -802,24 +856,24 @@ func TestAbortTurnCancelsBlockedSendAndWaitConcurrently(t *testing.T) {
 	case <-time.After(30 * time.Millisecond):
 	}
 
-	abortResp, err := client.AbortTurn(t.Context(), &harnessv1.AbortTurnRequest{SessionId: "sess-abort-1", TurnId: "turn-abort"})
+	abortResp, err := client.AbortTurn(t.Context(), &harnessv2.AbortTurnRequest{SessionId: "sess-abort-1", TurnId: "turn-abort"})
 	require.NoError(t, err)
 	require.Nil(t, abortResp.GetError())
 
-	var tr *harnessv1.TurnResult
+	var tr *harnessv2.TurnResult
 	for {
 		frame, recvErr := stream.Recv()
 		if errors.Is(recvErr, io.EOF) {
 			break
 		}
 		require.NoError(t, recvErr)
-		if p, ok := frame.GetPayload().(*harnessv1.PluginTurnFrame_TurnResult); ok {
+		if p, ok := frame.GetPayload().(*harnessv2.PluginTurnFrame_TurnResult); ok {
 			tr = p.TurnResult
 		}
 	}
 	require.NotNil(t, tr)
 	require.NotNil(t, tr.GetError())
-	assert.Equal(t, harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, tr.GetError().GetCategory())
+	assert.Equal(t, harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, tr.GetError().GetCategory())
 }
 
 func TestResumeSessionReadMCPResourceAndCloseSession(t *testing.T) {
@@ -846,17 +900,17 @@ func TestResumeSessionReadMCPResourceAndCloseSession(t *testing.T) {
 	)
 	client := startTestGRPCServer(t, srv)
 
-	openResp, err := client.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{SessionId: "sess-res-1", Model: "gpt-5"})
+	openResp, err := client.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{SessionId: "sess-res-1", Model: "gpt-5"})
 	require.NoError(t, err)
 	require.Nil(t, openResp.GetError())
 
-	resResp, err := client.ResumeSession(t.Context(), &harnessv1.ResumeSessionRequest{SessionId: "sess-res-1"})
+	resResp, err := client.ResumeSession(t.Context(), &harnessv2.ResumeSessionRequest{SessionId: "sess-res-1"})
 	require.NoError(t, err)
 	require.Nil(t, resResp.GetError())
 	assert.Equal(t, 1, initialSess.disconnectCalls)
 	assert.Equal(t, []string{"sess-res-1"}, fc.resumeIDs)
 
-	readResp, err := client.ReadMCPResource(t.Context(), &harnessv1.ReadMCPResourceRequest{
+	readResp, err := client.ReadMCPResource(t.Context(), &harnessv2.ReadMCPResourceRequest{
 		SessionId:  "sess-res-1",
 		ServerName: "docs",
 		Uri:        "doc://readme",
@@ -869,7 +923,7 @@ func TestResumeSessionReadMCPResourceAndCloseSession(t *testing.T) {
 	assert.Equal(t, "hello resource", readResp.GetContents()[0].GetText())
 	assert.Equal(t, map[string]string{"source": "docs"}, readResp.GetContents()[0].GetMeta())
 
-	closeResp, err := client.CloseSession(t.Context(), &harnessv1.CloseSessionRequest{SessionId: "sess-res-1"})
+	closeResp, err := client.CloseSession(t.Context(), &harnessv2.CloseSessionRequest{SessionId: "sess-res-1"})
 	require.NoError(t, err)
 	require.Nil(t, closeResp.GetError())
 	assert.Equal(t, 1, resumedSess.disconnectCalls)
@@ -886,16 +940,16 @@ func TestOpenSessionOverGRPCSerializesEmptyMCPToolsAsNonNilSlice(t *testing.T) {
 	)
 	client := startTestGRPCServer(t, srv)
 
-	resp, err := client.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{
+	resp, err := client.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{
 		SessionId: "sess-mcp-empty-tools",
 		Model:     "gpt-5",
-		McpServers: []*harnessv1.MCPServerConfig{
+		McpServers: []*harnessv2.MCPServerConfig{
 			{
 				Name:      "local",
 				Tools:     []string{},
 				TimeoutMs: 5000,
-				Transport: &harnessv1.MCPServerConfig_Stdio{
-					Stdio: &harnessv1.MCPStdioTransport{Command: "uvx"},
+				Transport: &harnessv2.MCPServerConfig_Stdio{
+					Stdio: &harnessv2.MCPStdioTransport{Command: "uvx"},
 				},
 			},
 		},
@@ -925,11 +979,11 @@ func TestResumeSessionTransientErrorRetriesOnceAfterRebuild(t *testing.T) {
 	)
 	client := startTestGRPCServer(t, srv)
 
-	openResp, err := client.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{SessionId: "sess-retry-1", Model: "gpt-5"})
+	openResp, err := client.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{SessionId: "sess-retry-1", Model: "gpt-5"})
 	require.NoError(t, err)
 	require.Nil(t, openResp.GetError())
 
-	res, err := client.ResumeSession(t.Context(), &harnessv1.ResumeSessionRequest{SessionId: "sess-retry-1"})
+	res, err := client.ResumeSession(t.Context(), &harnessv2.ResumeSessionRequest{SessionId: "sess-retry-1"})
 	require.NoError(t, err)
 	require.Nil(t, res.GetError(), "a transient ResumeSession failure must be retried once and recovered")
 	assert.Equal(t, 1, initialSess.disconnectCalls, "retry after a transient ResumeSession error must not disconnect the initial session twice")
@@ -949,17 +1003,17 @@ func TestResumeSessionDisconnectErrorStillClearsRetiredSDK(t *testing.T) {
 		WithClientFactory(func(string, []string) (sdkClient, error) { return fc, nil }),
 	)
 
-	openResp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{SessionId: "sess-disc-err", Model: "gpt-5"})
+	openResp, err := srv.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{SessionId: "sess-disc-err", Model: "gpt-5"})
 	require.NoError(t, err)
 	require.Nil(t, openResp.GetError())
 
-	res, err := srv.ResumeSession(t.Context(), &harnessv1.ResumeSessionRequest{SessionId: "sess-disc-err"})
+	res, err := srv.ResumeSession(t.Context(), &harnessv2.ResumeSessionRequest{SessionId: "sess-disc-err"})
 	require.NoError(t, err)
 	require.Nil(t, res.GetError(), "a failed Disconnect must be logged and ignored, not abort the resume")
 	assert.Equal(t, 1, initialSess.disconnectCalls)
 
 	// The retired handle was cleared, so a later resume must never touch it again.
-	res, err = srv.ResumeSession(t.Context(), &harnessv1.ResumeSessionRequest{SessionId: "sess-disc-err"})
+	res, err = srv.ResumeSession(t.Context(), &harnessv2.ResumeSessionRequest{SessionId: "sess-disc-err"})
 	require.NoError(t, err)
 	require.Nil(t, res.GetError())
 	assert.Equal(t, 1, initialSess.disconnectCalls, "the retired SDK handle must never be disconnected twice")
@@ -981,12 +1035,12 @@ func TestResumeSessionDisconnectTimeoutStillClearsRetiredSDK(t *testing.T) {
 		WithStopTimeout(50*time.Millisecond),
 	)
 
-	openResp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{SessionId: "sess-disc-timeout", Model: "gpt-5"})
+	openResp, err := srv.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{SessionId: "sess-disc-timeout", Model: "gpt-5"})
 	require.NoError(t, err)
 	require.Nil(t, openResp.GetError())
 
 	start := time.Now()
-	res, err := srv.ResumeSession(t.Context(), &harnessv1.ResumeSessionRequest{SessionId: "sess-disc-timeout"})
+	res, err := srv.ResumeSession(t.Context(), &harnessv2.ResumeSessionRequest{SessionId: "sess-disc-timeout"})
 	require.NoError(t, err)
 	require.Nil(t, res.GetError(), "a timed-out Disconnect must be logged and ignored, not deadlock resume")
 	assert.Less(t, time.Since(start), 500*time.Millisecond)
@@ -994,7 +1048,7 @@ func TestResumeSessionDisconnectTimeoutStillClearsRetiredSDK(t *testing.T) {
 	// The hung handle must have been dropped: a second resume neither blocks on it nor
 	// re-disconnects it.
 	start = time.Now()
-	res, err = srv.ResumeSession(t.Context(), &harnessv1.ResumeSessionRequest{SessionId: "sess-disc-timeout"})
+	res, err = srv.ResumeSession(t.Context(), &harnessv2.ResumeSessionRequest{SessionId: "sess-disc-timeout"})
 	require.NoError(t, err)
 	require.Nil(t, res.GetError())
 	assert.Less(t, time.Since(start), 500*time.Millisecond)
@@ -1008,13 +1062,13 @@ func TestResumeSessionPermanentErrorDoesNotRebuildClient(t *testing.T) {
 	tests := []struct {
 		name string
 		err  error
-		cat  harnessv1.ErrorCategory
+		cat  harnessv2.ErrorCategory
 	}{
-		{name: "authentication", err: errors.New("authentication failed"), cat: harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION},
-		{name: "authorization", err: errors.New("forbidden"), cat: harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION},
-		{name: "quota", err: errors.New("insufficient quota"), cat: harnessv1.ErrorCategory_ERROR_CATEGORY_QUOTA},
-		{name: "context limit", err: errors.New("context window exceeded"), cat: harnessv1.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT},
-		{name: "unsupported", err: errors.New("unsupported capability"), cat: harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY},
+		{name: "authentication", err: errors.New("authentication failed"), cat: harnessv2.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION},
+		{name: "authorization", err: errors.New("forbidden"), cat: harnessv2.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION},
+		{name: "quota", err: errors.New("insufficient quota"), cat: harnessv2.ErrorCategory_ERROR_CATEGORY_QUOTA},
+		{name: "context limit", err: errors.New("context window exceeded"), cat: harnessv2.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT},
+		{name: "unsupported", err: errors.New("unsupported capability"), cat: harnessv2.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY},
 	}
 
 	for _, tt := range tests {
@@ -1031,11 +1085,11 @@ func TestResumeSessionPermanentErrorDoesNotRebuildClient(t *testing.T) {
 				}),
 			)
 
-			openResp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{SessionId: "sess-perm", Model: "gpt-5"})
+			openResp, err := srv.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{SessionId: "sess-perm", Model: "gpt-5"})
 			require.NoError(t, err)
 			require.Nil(t, openResp.GetError())
 
-			res, err := srv.ResumeSession(t.Context(), &harnessv1.ResumeSessionRequest{SessionId: "sess-perm"})
+			res, err := srv.ResumeSession(t.Context(), &harnessv2.ResumeSessionRequest{SessionId: "sess-perm"})
 			require.NoError(t, err)
 			require.NotNil(t, res.GetError())
 			assert.Equal(t, tt.cat, res.GetError().GetCategory())
@@ -1062,14 +1116,14 @@ func TestResumeSessionNotFoundIsNotRetriedOrRecreated(t *testing.T) {
 		}),
 	)
 
-	openResp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{SessionId: "sess-gone", Model: "gpt-5"})
+	openResp, err := srv.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{SessionId: "sess-gone", Model: "gpt-5"})
 	require.NoError(t, err)
 	require.Nil(t, openResp.GetError())
 
-	res, err := srv.ResumeSession(t.Context(), &harnessv1.ResumeSessionRequest{SessionId: "sess-gone"})
+	res, err := srv.ResumeSession(t.Context(), &harnessv2.ResumeSessionRequest{SessionId: "sess-gone"})
 	require.NoError(t, err)
 	require.NotNil(t, res.GetError())
-	assert.Equal(t, harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, res.GetError().GetCategory())
+	assert.Equal(t, harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, res.GetError().GetCategory())
 	assert.Equal(t, 1, factoryCalls, "SESSION_NOT_FOUND must not rebuild the client")
 	assert.Len(t, fc.resumeIDs, 1, "SESSION_NOT_FOUND must not be retried")
 	assert.Len(t, fc.createConfigs, 1, "ResumeSession must never silently create a fresh session")
@@ -1098,14 +1152,14 @@ func TestResumeSessionRetryFailurePropagatesError(t *testing.T) {
 		}),
 	)
 
-	openResp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{SessionId: "sess-still-broken", Model: "gpt-5"})
+	openResp, err := srv.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{SessionId: "sess-still-broken", Model: "gpt-5"})
 	require.NoError(t, err)
 	require.Nil(t, openResp.GetError())
 
-	res, err := srv.ResumeSession(t.Context(), &harnessv1.ResumeSessionRequest{SessionId: "sess-still-broken"})
+	res, err := srv.ResumeSession(t.Context(), &harnessv2.ResumeSessionRequest{SessionId: "sess-still-broken"})
 	require.NoError(t, err)
 	require.NotNil(t, res.GetError())
-	assert.Equal(t, harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT, res.GetError().GetCategory())
+	assert.Equal(t, harnessv2.ErrorCategory_ERROR_CATEGORY_TRANSIENT, res.GetError().GetCategory())
 	assert.Contains(t, res.GetError().GetMessage(), "closed pipe")
 	assert.Equal(t, 2, factoryCalls, "the client is rebuilt exactly once")
 	assert.Equal(t, 1, stale.stopCalls)
@@ -1126,7 +1180,7 @@ func TestClassifyErrorTreatsSDKPipeTeardownAsTransient(t *testing.T) {
 	} {
 		detail := classifyError(errors.New(msg))
 		require.NotNil(t, detail)
-		assert.Equal(t, harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT, detail.GetCategory(), msg)
+		assert.Equal(t, harnessv2.ErrorCategory_ERROR_CATEGORY_TRANSIENT, detail.GetCategory(), msg)
 		assert.True(t, isResumeRebuildable(errors.New(msg)), msg)
 	}
 }
@@ -1151,11 +1205,11 @@ func TestOpenSessionDuplicateSessionIDCleansUpDisplacedSession(t *testing.T) {
 		}),
 	)
 
-	resp1, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{SessionId: "dup-sess", Model: "gpt-5"})
+	resp1, err := srv.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{SessionId: "dup-sess", Model: "gpt-5"})
 	require.NoError(t, err)
 	require.Nil(t, resp1.GetError())
 
-	resp2, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{SessionId: "dup-sess", Model: "gpt-5"})
+	resp2, err := srv.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{SessionId: "dup-sess", Model: "gpt-5"})
 	require.NoError(t, err)
 	require.Nil(t, resp2.GetError())
 
@@ -1176,58 +1230,58 @@ func TestClassifyErrorAllCategories(t *testing.T) {
 	tests := []struct {
 		name     string
 		err      error
-		wantCat  harnessv1.ErrorCategory
+		wantCat  harnessv2.ErrorCategory
 		wantCode int32
 	}{
 		{
 			name:     "session error rate_limit 429",
 			err:      &modelCallError{data: sdk.SessionErrorData{ErrorType: "rate_limit", StatusCode: &code429, Message: "too many requests"}, err: errors.New("rate limit")},
-			wantCat:  harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT,
+			wantCat:  harnessv2.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT,
 			wantCode: 429,
 		},
 		{
 			name:     "session error authentication 401",
 			err:      &modelCallError{data: sdk.SessionErrorData{ErrorType: "authentication", StatusCode: &code401, Message: "bad token"}, err: errors.New("auth")},
-			wantCat:  harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION,
+			wantCat:  harnessv2.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION,
 			wantCode: 401,
 		},
 		{
 			name:     "session error authorization 403",
 			err:      &modelCallError{data: sdk.SessionErrorData{ErrorType: "authorization", StatusCode: &code403, Message: "forbidden"}, err: errors.New("forbidden")},
-			wantCat:  harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION,
+			wantCat:  harnessv2.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION,
 			wantCode: 403,
 		},
 		{
 			name:    "session error quota",
 			err:     &modelCallError{data: sdk.SessionErrorData{ErrorType: "quota", Message: "quota exceeded"}, err: errors.New("quota")},
-			wantCat: harnessv1.ErrorCategory_ERROR_CATEGORY_QUOTA,
+			wantCat: harnessv2.ErrorCategory_ERROR_CATEGORY_QUOTA,
 		},
 		{
 			name:    "session error context_limit",
 			err:     &modelCallError{data: sdk.SessionErrorData{ErrorType: "context_limit", Message: "prompt too long"}, err: errors.New("context limit")},
-			wantCat: harnessv1.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT,
+			wantCat: harnessv2.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT,
 		},
 		{
 			name:     "http 503 transient",
 			err:      &modelCallError{data: sdk.SessionErrorData{ErrorType: "query", StatusCode: &code503, Message: "upstream unavailable"}, err: errors.New("503")},
-			wantCat:  harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT,
+			wantCat:  harnessv2.ErrorCategory_ERROR_CATEGORY_TRANSIENT,
 			wantCode: 503,
 		},
 		{
 			name:    "network timeout transient",
 			err:     errors.New("dial tcp: connection reset by peer"),
-			wantCat: harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT,
+			wantCat: harnessv2.ErrorCategory_ERROR_CATEGORY_TRANSIENT,
 		},
 		{
 			name:     "session not found",
 			err:      errors.New("JSON-RPC Error -32603: Session not found: abc"),
-			wantCat:  harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND,
+			wantCat:  harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND,
 			wantCode: 404,
 		},
 		{
 			name:    "unknown falls back to internal",
 			err:     errors.New("unexpected json parse failure"),
-			wantCat: harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+			wantCat: harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL,
 		},
 	}
 
@@ -1267,7 +1321,7 @@ func TestRunTurnSuppliesFarFutureDeadlineToBypassSDK60sDefault(t *testing.T) {
 		srv := New(WithClientFactory(func(string, []string) (sdkClient, error) { return fc, nil }))
 		cli := startTestGRPCServer(t, srv)
 
-		openResp, err := cli.OpenSession(context.Background(), &harnessv1.OpenSessionRequest{
+		openResp, err := cli.OpenSession(context.Background(), &harnessv2.OpenSessionRequest{
 			SessionId: "s-deadline-unbounded",
 			Model:     "gpt-5",
 		})
@@ -1276,9 +1330,9 @@ func TestRunTurnSuppliesFarFutureDeadlineToBypassSDK60sDefault(t *testing.T) {
 
 		stream, err := cli.RunTurn(context.Background())
 		require.NoError(t, err)
-		require.NoError(t, stream.Send(&harnessv1.HostTurnFrame{
-			Payload: &harnessv1.HostTurnFrame_StartTurn{
-				StartTurn: &harnessv1.StartTurnRequest{
+		require.NoError(t, stream.Send(&harnessv2.HostTurnFrame{
+			Payload: &harnessv2.HostTurnFrame_StartTurn{
+				StartTurn: &harnessv2.StartTurnRequest{
 					SessionId: "s-deadline-unbounded",
 					TurnId:    "turn-1",
 					Prompt:    "long slice task",
@@ -1286,7 +1340,7 @@ func TestRunTurnSuppliesFarFutureDeadlineToBypassSDK60sDefault(t *testing.T) {
 			},
 		}))
 
-		var gotResult *harnessv1.TurnResult
+		var gotResult *harnessv2.TurnResult
 		for {
 			frame, recvErr := stream.Recv()
 			if errors.Is(recvErr, io.EOF) {
@@ -1463,10 +1517,10 @@ func (s *fakeSDKSession) Disconnect() error {
 	return err
 }
 
-func (s *fakeSDKSession) ReadMCPResource(_ context.Context, _ string, _ string) ([]*harnessv1.MCPResourceContent, error) {
-	out := make([]*harnessv1.MCPResourceContent, 0, len(s.mcpContents))
+func (s *fakeSDKSession) ReadMCPResource(_ context.Context, _ string, _ string) ([]*harnessv2.MCPResourceContent, error) {
+	out := make([]*harnessv2.MCPResourceContent, 0, len(s.mcpContents))
 	for _, c := range s.mcpContents {
-		item := &harnessv1.MCPResourceContent{Uri: c.URI}
+		item := &harnessv2.MCPResourceContent{Uri: c.URI}
 		if c.MIMEType != nil {
 			item.MimeType = *c.MIMEType
 		}
@@ -1499,12 +1553,12 @@ func TestCloseSessionTimesOutOnBlockedSDKStop(t *testing.T) {
 		WithStopTimeout(50*time.Millisecond),
 	)
 
-	openResp, err := srv.OpenSession(context.Background(), &harnessv1.OpenSessionRequest{SessionId: "s-stop", Model: "gpt-5"})
+	openResp, err := srv.OpenSession(context.Background(), &harnessv2.OpenSessionRequest{SessionId: "s-stop", Model: "gpt-5"})
 	require.NoError(t, err)
 	require.Nil(t, openResp.GetError())
 
 	start := time.Now()
-	resp, err := srv.CloseSession(context.Background(), &harnessv1.CloseSessionRequest{SessionId: "s-stop"})
+	resp, err := srv.CloseSession(context.Background(), &harnessv2.CloseSessionRequest{SessionId: "s-stop"})
 	elapsed := time.Since(start)
 
 	require.NoError(t, err)
@@ -1527,12 +1581,12 @@ func TestCloseSessionTimesOutOnBlockedDisconnect(t *testing.T) {
 		WithStopTimeout(50*time.Millisecond),
 	)
 
-	openResp, err := srv.OpenSession(context.Background(), &harnessv1.OpenSessionRequest{SessionId: "s-disconnect", Model: "gpt-5"})
+	openResp, err := srv.OpenSession(context.Background(), &harnessv2.OpenSessionRequest{SessionId: "s-disconnect", Model: "gpt-5"})
 	require.NoError(t, err)
 	require.Nil(t, openResp.GetError())
 
 	start := time.Now()
-	resp, err := srv.CloseSession(context.Background(), &harnessv1.CloseSessionRequest{SessionId: "s-disconnect"})
+	resp, err := srv.CloseSession(context.Background(), &harnessv2.CloseSessionRequest{SessionId: "s-disconnect"})
 	elapsed := time.Since(start)
 
 	require.NoError(t, err)
@@ -1618,7 +1672,7 @@ func TestCleanupManagedSessionTimeoutErrorIsClassified(t *testing.T) {
 	detail := classifyError(err)
 	require.NotNil(t, detail)
 	assert.Contains(t, detail.GetMessage(), "timed out")
-	assert.Equal(t, harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT, detail.GetCategory())
+	assert.Equal(t, harnessv2.ErrorCategory_ERROR_CATEGORY_TRANSIENT, detail.GetCategory())
 }
 
 func TestCleanupManagedSessionNonPositiveTimeoutUsesDefault(t *testing.T) {
@@ -1672,7 +1726,7 @@ func TestCloseSessionDisconnectErrorStillStopsClient(t *testing.T) {
 	)
 	sdkSess := &fakeSDKSession{id: "s-cleanup", disconnectErr: errors.New("disconnect boom")}
 
-	openResp, err := srv.OpenSession(context.Background(), &harnessv1.OpenSessionRequest{SessionId: "s-cleanup", Model: "gpt-5"})
+	openResp, err := srv.OpenSession(context.Background(), &harnessv2.OpenSessionRequest{SessionId: "s-cleanup", Model: "gpt-5"})
 	require.NoError(t, err)
 	require.Nil(t, openResp.GetError())
 	// Swap in a session whose Disconnect fails so CloseSession exercises the error path.
@@ -1680,7 +1734,7 @@ func TestCloseSessionDisconnectErrorStillStopsClient(t *testing.T) {
 		managed.replaceSDK(sdkSess)
 	}
 
-	resp, err := srv.CloseSession(context.Background(), &harnessv1.CloseSessionRequest{SessionId: "s-cleanup"})
+	resp, err := srv.CloseSession(context.Background(), &harnessv2.CloseSessionRequest{SessionId: "s-cleanup"})
 	require.NoError(t, err)
 	require.NotNil(t, resp.GetError(), "a disconnect error must surface to the caller")
 	assert.Contains(t, resp.GetError().GetMessage(), "disconnect boom")
@@ -1690,7 +1744,7 @@ func TestCloseSessionDisconnectErrorStillStopsClient(t *testing.T) {
 func TestGetCapabilitiesReportsNoSessionFork(t *testing.T) {
 	t.Parallel()
 	srv := New()
-	caps, err := srv.GetCapabilities(t.Context(), &harnessv1.GetCapabilitiesRequest{})
+	caps, err := srv.GetCapabilities(t.Context(), &harnessv2.GetCapabilitiesRequest{})
 	require.NoError(t, err)
 	assert.False(t, caps.GetSupportsSessionFork(), "copilot has no native session fork support")
 }
@@ -1699,14 +1753,14 @@ func TestOpenSessionRejectsForkWhenUnsupported(t *testing.T) {
 	t.Parallel()
 	srv := New()
 
-	resp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{
+	resp, err := srv.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{
 		SessionId:         "sidecar-session",
 		Model:             "gpt-5",
 		ForkFromSessionId: "source-session",
 	})
 	require.NoError(t, err)
 	require.NotNil(t, resp.GetError())
-	assert.Equal(t, harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY, resp.GetError().GetCategory())
+	assert.Equal(t, harnessv2.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY, resp.GetError().GetCategory())
 	assert.Equal(t, int32(422), resp.GetError().GetHttpStatusCode())
 	assert.Contains(t, resp.GetError().GetMessage(), "copilot harness does not support native session fork")
 	assert.Empty(t, resp.GetSessionId())
@@ -1717,7 +1771,7 @@ func TestOpenSessionRejectsForkWhenUnsupported(t *testing.T) {
 	assert.Zero(t, sessionCount, "unsupported fork must not create a session")
 }
 
-func newCopilotTestClient(t *testing.T, session sdkSession) harnessv1.AgentHarnessClient {
+func newCopilotTestClient(t *testing.T, session sdkSession) harnessv2.AgentHarnessClient {
 	t.Helper()
 	fc := &fakeSDKClient{session: session}
 	srv := New(
@@ -1727,29 +1781,29 @@ func newCopilotTestClient(t *testing.T, session sdkSession) harnessv1.AgentHarne
 	return startTestGRPCServer(t, srv)
 }
 
-func openCopilotTestSession(t *testing.T, client harnessv1.AgentHarnessClient, req *harnessv1.OpenSessionRequest) {
+func openCopilotTestSession(t *testing.T, client harnessv2.AgentHarnessClient, req *harnessv2.OpenSessionRequest) {
 	t.Helper()
 	resp, err := client.OpenSession(t.Context(), req)
 	require.NoError(t, err)
 	require.Nil(t, resp.GetError())
 }
 
-func startTestTurn(t *testing.T, client harnessv1.AgentHarnessClient, sessionID, turnID, prompt string) harnessv1.AgentHarness_RunTurnClient {
+func startTestTurn(t *testing.T, client harnessv2.AgentHarnessClient, sessionID, turnID, prompt string) harnessv2.AgentHarness_RunTurnClient {
 	t.Helper()
 	stream, err := client.RunTurn(t.Context())
 	require.NoError(t, err)
-	require.NoError(t, stream.Send(&harnessv1.HostTurnFrame{
-		Payload: &harnessv1.HostTurnFrame_StartTurn{
-			StartTurn: &harnessv1.StartTurnRequest{SessionId: sessionID, TurnId: turnID, Prompt: prompt},
+	require.NoError(t, stream.Send(&harnessv2.HostTurnFrame{
+		Payload: &harnessv2.HostTurnFrame_StartTurn{
+			StartTurn: &harnessv2.StartTurnRequest{SessionId: sessionID, TurnId: turnID, Prompt: prompt},
 		},
 	}))
 	return stream
 }
 
-func collectPluginFrames(t *testing.T, stream harnessv1.AgentHarness_RunTurnClient, onFrame func(*harnessv1.PluginTurnFrame) error) ([]*harnessv1.PluginTurnFrame, *harnessv1.TurnResult) {
+func collectPluginFrames(t *testing.T, stream harnessv2.AgentHarness_RunTurnClient, onFrame func(*harnessv2.PluginTurnFrame) error) ([]*harnessv2.PluginTurnFrame, *harnessv2.TurnResult) {
 	t.Helper()
-	var frames []*harnessv1.PluginTurnFrame
-	var result *harnessv1.TurnResult
+	var frames []*harnessv2.PluginTurnFrame
+	var result *harnessv2.TurnResult
 	for {
 		frame, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
@@ -1760,15 +1814,15 @@ func collectPluginFrames(t *testing.T, stream harnessv1.AgentHarness_RunTurnClie
 		if onFrame != nil {
 			require.NoError(t, onFrame(frame))
 		}
-		if p, ok := frame.GetPayload().(*harnessv1.PluginTurnFrame_TurnResult); ok {
+		if p, ok := frame.GetPayload().(*harnessv2.PluginTurnFrame_TurnResult); ok {
 			result = p.TurnResult
 		}
 	}
 	return frames, result
 }
 
-func sessionEventsByKind(frames []*harnessv1.PluginTurnFrame, kind harnessv1.SessionEventKind) []*harnessv1.SessionEvent {
-	var events []*harnessv1.SessionEvent
+func sessionEventsByKind(frames []*harnessv2.PluginTurnFrame, kind harnessv2.SessionEventKind) []*harnessv2.SessionEvent {
+	var events []*harnessv2.SessionEvent
 	for _, frame := range frames {
 		ev := frame.GetEvent()
 		if ev != nil && ev.GetKind() == kind {
@@ -1796,13 +1850,13 @@ func TestCopilotServer_ContextPressureFiltersSubagentUsage(t *testing.T) {
 			},
 		}
 		client := newCopilotTestClient(t, fs)
-		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: "sess-cp-main", Model: "gpt-5"})
+		openCopilotTestSession(t, client, &harnessv2.OpenSessionRequest{SessionId: "sess-cp-main", Model: "gpt-5"})
 
 		frames, result := collectPluginFrames(t, startTestTurn(t, client, "sess-cp-main", "turn-1", "work"), nil)
 		require.NotNil(t, result)
 		assert.Nil(t, result.GetError())
 
-		pressures := sessionEventsByKind(frames, harnessv1.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE)
+		pressures := sessionEventsByKind(frames, harnessv2.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE)
 		require.Len(t, pressures, 1)
 		pressure := pressures[0].GetContextPressure()
 		require.NotNil(t, pressure)
@@ -1812,7 +1866,7 @@ func TestCopilotServer_ContextPressureFiltersSubagentUsage(t *testing.T) {
 		assert.Equal(t, int64(200000), pressure.GetEffectiveAutoCompactLimit())
 		assert.InDelta(t, 0.80, pressure.GetFillRatio(), 1e-9)
 
-		usages := sessionEventsByKind(frames, harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_USAGE)
+		usages := sessionEventsByKind(frames, harnessv2.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_USAGE)
 		require.Len(t, usages, 1)
 		assert.Equal(t, int64(10000), usages[0].GetUsage().GetInputTokens())
 		for _, ev := range pressures {
@@ -1832,7 +1886,7 @@ func TestCopilotServer_ContextPressureFiltersSubagentUsage(t *testing.T) {
 			},
 		}
 		client := newCopilotTestClient(t, fs)
-		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{
+		openCopilotTestSession(t, client, &harnessv2.OpenSessionRequest{
 			SessionId:             "sess-cp-override",
 			Model:                 "gpt-5",
 			ContextWindowTokens:   128000,
@@ -1841,7 +1895,7 @@ func TestCopilotServer_ContextPressureFiltersSubagentUsage(t *testing.T) {
 
 		frames, result := collectPluginFrames(t, startTestTurn(t, client, "sess-cp-override", "turn-1", "work"), nil)
 		require.NotNil(t, result)
-		pressures := sessionEventsByKind(frames, harnessv1.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE)
+		pressures := sessionEventsByKind(frames, harnessv2.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE)
 		require.Len(t, pressures, 1)
 		pressure := pressures[0].GetContextPressure()
 		assert.Equal(t, int64(128000), pressure.GetReportedWindowTokens())
@@ -1863,7 +1917,7 @@ func TestCopilotServer_ContextPressureFiltersSubagentUsage(t *testing.T) {
 			},
 		}
 		client := newCopilotTestClient(t, fs)
-		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{
+		openCopilotTestSession(t, client, &harnessv2.OpenSessionRequest{
 			SessionId:             "sess-cp-fallback",
 			Model:                 "gpt-5",
 			ContextWindowTokens:   200000,
@@ -1871,7 +1925,7 @@ func TestCopilotServer_ContextPressureFiltersSubagentUsage(t *testing.T) {
 		})
 
 		frames, _ := collectPluginFrames(t, startTestTurn(t, client, "sess-cp-fallback", "turn-1", "work"), nil)
-		pressures := sessionEventsByKind(frames, harnessv1.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE)
+		pressures := sessionEventsByKind(frames, harnessv2.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE)
 		require.Len(t, pressures, 1)
 		pressure := pressures[0].GetContextPressure()
 		assert.True(t, pressure.GetKnown())
@@ -1895,10 +1949,10 @@ func TestCopilotServer_ContextPressureFiltersSubagentUsage(t *testing.T) {
 			},
 		}
 		client := newCopilotTestClient(t, fs)
-		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: "sess-cp-unknown", Model: "gpt-5"})
+		openCopilotTestSession(t, client, &harnessv2.OpenSessionRequest{SessionId: "sess-cp-unknown", Model: "gpt-5"})
 
 		frames, _ := collectPluginFrames(t, startTestTurn(t, client, "sess-cp-unknown", "turn-1", "work"), nil)
-		pressures := sessionEventsByKind(frames, harnessv1.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE)
+		pressures := sessionEventsByKind(frames, harnessv2.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE)
 		require.Len(t, pressures, 1)
 		pressure := pressures[0].GetContextPressure()
 		assert.False(t, pressure.GetKnown())
@@ -1921,11 +1975,11 @@ func TestCopilotServer_ContextPressureFiltersSubagentUsage(t *testing.T) {
 			},
 		}
 		client := newCopilotTestClient(t, fs)
-		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: "sess-cp-parent", Model: "gpt-5"})
+		openCopilotTestSession(t, client, &harnessv2.OpenSessionRequest{SessionId: "sess-cp-parent", Model: "gpt-5"})
 
 		frames, _ := collectPluginFrames(t, startTestTurn(t, client, "sess-cp-parent", "turn-1", "work"), nil)
-		assert.Empty(t, sessionEventsByKind(frames, harnessv1.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE))
-		assert.Len(t, sessionEventsByKind(frames, harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_USAGE), 1)
+		assert.Empty(t, sessionEventsByKind(frames, harnessv2.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE))
+		assert.Len(t, sessionEventsByKind(frames, harnessv2.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_USAGE), 1)
 	})
 
 	t.Run("session usage info suppresses assistant usage fallback", func(t *testing.T) {
@@ -1941,10 +1995,10 @@ func TestCopilotServer_ContextPressureFiltersSubagentUsage(t *testing.T) {
 			},
 		}
 		client := newCopilotTestClient(t, fs)
-		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: "sess-cp-precedence", Model: "gpt-5"})
+		openCopilotTestSession(t, client, &harnessv2.OpenSessionRequest{SessionId: "sess-cp-precedence", Model: "gpt-5"})
 
 		frames, _ := collectPluginFrames(t, startTestTurn(t, client, "sess-cp-precedence", "turn-1", "work"), nil)
-		pressures := sessionEventsByKind(frames, harnessv1.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE)
+		pressures := sessionEventsByKind(frames, harnessv2.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE)
 		require.Len(t, pressures, 1)
 		assert.Equal(t, int64(160000), pressures[0].GetContextPressure().GetCurrentContextTokens())
 	})
@@ -1972,12 +2026,12 @@ func TestCopilotServer_CompactionCompleteArrivingAfterSessionIdleNotLost(t *test
 			},
 		}
 		client := newCopilotTestClient(t, fs)
-		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: "sess-compaction-late", Model: "gpt-5"})
+		openCopilotTestSession(t, client, &harnessv2.OpenSessionRequest{SessionId: "sess-compaction-late", Model: "gpt-5"})
 
 		firstFrames, firstResult := collectPluginFrames(t, startTestTurn(t, client, "sess-compaction-late", "turn-1", "first"), nil)
 		require.NotNil(t, firstResult)
 		assert.Equal(t, "first", firstResult.GetFinalContent())
-		assert.Empty(t, sessionEventsByKind(firstFrames, harnessv1.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED))
+		assert.Empty(t, sessionEventsByKind(firstFrames, harnessv2.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED))
 
 		emitted := make(chan struct{})
 		go func() {
@@ -1997,7 +2051,7 @@ func TestCopilotServer_CompactionCompleteArrivingAfterSessionIdleNotLost(t *test
 		require.NotEmpty(t, secondFrames)
 		firstEvent := secondFrames[0].GetEvent()
 		require.NotNil(t, firstEvent, "first frame of turn 2 must be an event frame")
-		assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED, firstEvent.GetKind(),
+		assert.Equal(t, harnessv2.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED, firstEvent.GetKind(),
 			"pending compaction completion must be replayed as the first event of the next turn")
 	})
 
@@ -2012,12 +2066,12 @@ func TestCopilotServer_CompactionCompleteArrivingAfterSessionIdleNotLost(t *test
 			},
 		}
 		client := newCopilotTestClient(t, fs)
-		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: "sess-compaction-same-batch", Model: "gpt-5"})
+		openCopilotTestSession(t, client, &harnessv2.OpenSessionRequest{SessionId: "sess-compaction-same-batch", Model: "gpt-5"})
 
 		frames, result := collectPluginFrames(t, startTestTurn(t, client, "sess-compaction-same-batch", "turn-1", "work"), nil)
 		require.NotNil(t, result)
 		assert.Nil(t, result.GetError())
-		compactions := sessionEventsByKind(frames, harnessv1.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED)
+		compactions := sessionEventsByKind(frames, harnessv2.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED)
 		require.Len(t, compactions, 1)
 	})
 }
@@ -2047,7 +2101,7 @@ func TestCopilotServer_CompactionCompleteOverlappingNextTurnStart(t *testing.T) 
 		WithClientFactory(func(string, []string) (sdkClient, error) { return fc, nil }),
 	)
 	client := startTestGRPCServer(t, srv)
-	openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: "sess-compaction-overlap", Model: "gpt-5"})
+	openCopilotTestSession(t, client, &harnessv2.OpenSessionRequest{SessionId: "sess-compaction-overlap", Model: "gpt-5"})
 
 	_, firstResult := collectPluginFrames(t, startTestTurn(t, client, "sess-compaction-overlap", "turn-1", "first"), nil)
 	require.NotNil(t, firstResult)
@@ -2089,7 +2143,7 @@ func TestCopilotServer_CompactionCompleteOverlappingNextTurnStart(t *testing.T) 
 	require.NotEmpty(t, secondFrames)
 	firstEvent := secondFrames[0].GetEvent()
 	require.NotNil(t, firstEvent, "first frame of turn 2 must be an event frame")
-	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED, firstEvent.GetKind(),
+	assert.Equal(t, harnessv2.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED, firstEvent.GetKind(),
 		"compaction callback overlapping turn 2 startup must replay before any turn-2 event")
 }
 
@@ -2112,11 +2166,11 @@ func TestCopilotServer_ChildCompactionAttribution(t *testing.T) {
 			},
 		}
 		client := newCopilotTestClient(t, fs)
-		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: "sess-child-compact-turn", Model: "gpt-5"})
+		openCopilotTestSession(t, client, &harnessv2.OpenSessionRequest{SessionId: "sess-child-compact-turn", Model: "gpt-5"})
 
 		frames, result := collectPluginFrames(t, startTestTurn(t, client, "sess-child-compact-turn", "turn-1", "work"), nil)
 		require.NotNil(t, result)
-		compactions := sessionEventsByKind(frames, harnessv1.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED)
+		compactions := sessionEventsByKind(frames, harnessv2.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED)
 		require.Len(t, compactions, 1)
 		assert.Equal(t, "root-compact-active-child", compactions[0].GetEventId())
 	})
@@ -2141,7 +2195,7 @@ func TestCopilotServer_ChildCompactionAttribution(t *testing.T) {
 			},
 		}
 		client := newCopilotTestClient(t, fs)
-		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: "sess-child-compact-between", Model: "gpt-5"})
+		openCopilotTestSession(t, client, &harnessv2.OpenSessionRequest{SessionId: "sess-child-compact-between", Model: "gpt-5"})
 
 		_, firstResult := collectPluginFrames(t, startTestTurn(t, client, "sess-child-compact-between", "turn-1", "first"), nil)
 		require.NotNil(t, firstResult)
@@ -2149,7 +2203,7 @@ func TestCopilotServer_ChildCompactionAttribution(t *testing.T) {
 
 		secondFrames, secondResult := collectPluginFrames(t, startTestTurn(t, client, "sess-child-compact-between", "turn-2", "second"), nil)
 		require.NotNil(t, secondResult)
-		assert.Empty(t, sessionEventsByKind(secondFrames, harnessv1.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED))
+		assert.Empty(t, sessionEventsByKind(secondFrames, harnessv2.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED))
 	})
 
 	t.Run("root compaction between turns is preserved while child is active", func(t *testing.T) {
@@ -2171,7 +2225,7 @@ func TestCopilotServer_ChildCompactionAttribution(t *testing.T) {
 			},
 		}
 		client := newCopilotTestClient(t, fs)
-		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: "sess-root-compact-between", Model: "gpt-5"})
+		openCopilotTestSession(t, client, &harnessv2.OpenSessionRequest{SessionId: "sess-root-compact-between", Model: "gpt-5"})
 
 		_, firstResult := collectPluginFrames(t, startTestTurn(t, client, "sess-root-compact-between", "turn-1", "first"), nil)
 		require.NotNil(t, firstResult)
@@ -2183,7 +2237,7 @@ func TestCopilotServer_ChildCompactionAttribution(t *testing.T) {
 		require.NotEmpty(t, secondFrames)
 		firstEvent := secondFrames[0].GetEvent()
 		require.NotNil(t, firstEvent, "first frame of turn 2 must be an event frame")
-		assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED, firstEvent.GetKind(),
+		assert.Equal(t, harnessv2.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED, firstEvent.GetKind(),
 			"root compaction must be preserved while a sub-agent is active")
 	})
 }
@@ -2231,28 +2285,28 @@ func TestCopilotServer_PostToolUseAdditionalContextAndToolCategory(t *testing.T)
 		},
 	}
 	client := newCopilotTestClient(t, fs)
-	openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: "sess-hooks-cat", Model: "gpt-5"})
+	openCopilotTestSession(t, client, &harnessv2.OpenSessionRequest{SessionId: "sess-hooks-cat", Model: "gpt-5"})
 
-	var preReqs []*harnessv1.PreToolUseRequest
-	var postReqs []*harnessv1.PostToolUseRequest
+	var preReqs []*harnessv2.PreToolUseRequest
+	var postReqs []*harnessv2.PostToolUseRequest
 	stream := startTestTurn(t, client, "sess-hooks-cat", "turn-1", "work")
-	frames, result := collectPluginFrames(t, stream, func(frame *harnessv1.PluginTurnFrame) error {
+	frames, result := collectPluginFrames(t, stream, func(frame *harnessv2.PluginTurnFrame) error {
 		switch p := frame.GetPayload().(type) {
-		case *harnessv1.PluginTurnFrame_PreToolUse:
+		case *harnessv2.PluginTurnFrame_PreToolUse:
 			preReqs = append(preReqs, p.PreToolUse)
-			return stream.Send(&harnessv1.HostTurnFrame{
-				Payload: &harnessv1.HostTurnFrame_PreToolUseDecision{
-					PreToolUseDecision: &harnessv1.PreToolUseDecision{
+			return stream.Send(&harnessv2.HostTurnFrame{
+				Payload: &harnessv2.HostTurnFrame_PreToolUseDecision{
+					PreToolUseDecision: &harnessv2.PreToolUseDecision{
 						HookCallId: p.PreToolUse.GetHookCallId(),
 						Allow:      true,
 					},
 				},
 			})
-		case *harnessv1.PluginTurnFrame_PostToolUse:
+		case *harnessv2.PluginTurnFrame_PostToolUse:
 			postReqs = append(postReqs, p.PostToolUse)
-			return stream.Send(&harnessv1.HostTurnFrame{
-				Payload: &harnessv1.HostTurnFrame_PostToolUseAck{
-					PostToolUseAck: &harnessv1.PostToolUseAck{
+			return stream.Send(&harnessv2.HostTurnFrame{
+				Payload: &harnessv2.HostTurnFrame_PostToolUseAck{
+					PostToolUseAck: &harnessv2.PostToolUseAck{
 						HookCallId:        p.PostToolUse.GetHookCallId(),
 						AdditionalContext: fmt.Sprintf("tail-%t", p.PostToolUse.GetSucceeded()),
 					},
@@ -2267,7 +2321,7 @@ func TestCopilotServer_PostToolUseAdditionalContextAndToolCategory(t *testing.T)
 
 	require.Len(t, preReqs, 1)
 	assert.Equal(t, "bash", preReqs[0].GetToolName())
-	assert.Equal(t, harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, preReqs[0].GetToolCategory())
+	assert.Equal(t, harnessv2.ToolCategory_TOOL_CATEGORY_EXEC, preReqs[0].GetToolCategory())
 	assert.Equal(t, "go test ./...", preReqs[0].GetCommandPreview())
 
 	require.Len(t, postReqs, 2)
@@ -2291,18 +2345,18 @@ func TestClassifyCopilotTool(t *testing.T) {
 		name        string
 		toolName    string
 		argsJSON    string
-		wantCat     harnessv1.ToolCategory
+		wantCat     harnessv2.ToolCategory
 		wantPreview string
 	}{
-		{name: "view is read", toolName: " View ", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_READ},
-		{name: "glob is read", toolName: "glob", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_READ},
-		{name: "edit is write", toolName: "Edit", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_WRITE},
-		{name: "apply patch is write", toolName: "apply_patch", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_WRITE},
-		{name: "bash extracts command", toolName: "bash", argsJSON: `{"command":"go test ./..."}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "go test ./..."},
-		{name: "shell cmd fallback", toolName: "shell", argsJSON: `{"cmd":"go vet ./..."}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "go vet ./..."},
-		{name: "powershell script fallback", toolName: "powershell", argsJSON: `{"command":"","script":"Get-ChildItem"}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "Get-ChildItem"},
-		{name: "unknown is unspecified", toolName: "mcp__foo__bar", argsJSON: `{"command":"x"}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_UNSPECIFIED},
-		{name: "invalid json exec preview empty", toolName: "bash", argsJSON: `{invalid`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_EXEC},
+		{name: "view is read", toolName: " View ", argsJSON: `{}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_READ},
+		{name: "glob is read", toolName: "glob", argsJSON: `{}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_READ},
+		{name: "edit is write", toolName: "Edit", argsJSON: `{}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_WRITE},
+		{name: "apply patch is write", toolName: "apply_patch", argsJSON: `{}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_WRITE},
+		{name: "bash extracts command", toolName: "bash", argsJSON: `{"command":"go test ./..."}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "go test ./..."},
+		{name: "shell cmd fallback", toolName: "shell", argsJSON: `{"cmd":"go vet ./..."}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "go vet ./..."},
+		{name: "powershell script fallback", toolName: "powershell", argsJSON: `{"command":"","script":"Get-ChildItem"}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "Get-ChildItem"},
+		{name: "unknown is unspecified", toolName: "mcp__foo__bar", argsJSON: `{"command":"x"}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_UNSPECIFIED},
+		{name: "invalid json exec preview empty", toolName: "bash", argsJSON: `{invalid`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_EXEC},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2317,7 +2371,7 @@ func TestClassifyCopilotTool(t *testing.T) {
 	args, err := json.Marshal(map[string]string{"command": longCommand})
 	require.NoError(t, err)
 	category, preview := classifyCopilotTool("bash", args)
-	assert.Equal(t, harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, category)
+	assert.Equal(t, harnessv2.ToolCategory_TOOL_CATEGORY_EXEC, category)
 	assert.Len(t, preview, 4096)
 	assert.Equal(t, longCommand[:4096], preview)
 
@@ -2325,12 +2379,12 @@ func TestClassifyCopilotTool(t *testing.T) {
 	multiByteArgs, err := json.Marshal(map[string]string{"command": multiByteCommand})
 	require.NoError(t, err)
 	category, preview = classifyCopilotTool("bash", multiByteArgs)
-	assert.Equal(t, harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, category)
+	assert.Equal(t, harnessv2.ToolCategory_TOOL_CATEGORY_EXEC, category)
 	assert.LessOrEqual(t, len(preview), 4096)
 	assert.True(t, utf8.ValidString(preview))
 }
 
-func TestAwaitPreToolUseDecisionAppendsAdditionalContextOnDeny(t *testing.T) {
+func TestDenyReasonWithContextAppendsAdditionalContextOnDeny(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
@@ -2346,37 +2400,23 @@ func TestAwaitPreToolUseDecisionAppendsAdditionalContextOnDeny(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			turn := newActiveTurn(t.Context(), "turn-deny", nil)
-			t.Cleanup(turn.cancel)
-			respCh := make(chan *harnessv1.HostTurnFrame, 1)
-			respCh <- &harnessv1.HostTurnFrame{
-				Payload: &harnessv1.HostTurnFrame_PreToolUseDecision{
-					PreToolUseDecision: &harnessv1.PreToolUseDecision{
-						Allow:             false,
-						DenyReason:        tc.reason,
-						AdditionalContext: tc.extra,
-					},
-				},
-			}
-			out, err := awaitPreToolUseDecision(turn, respCh, "bash", "tc-1", nil)
-			require.NoError(t, err)
-			assert.Equal(t, "deny", out.PermissionDecision)
-			assert.Equal(t, tc.want, out.PermissionDecisionReason)
+			got := denyReasonWithContext(&harnessv2.PreToolUseDecision{DenyReason: tc.reason, AdditionalContext: tc.extra})
+			assert.Equal(t, tc.want, got)
 		})
 	}
 }
 
 type capturedToolHooks struct {
 	mu        sync.Mutex
-	preReqs   []*harnessv1.PreToolUseRequest
-	postReqs  []*harnessv1.PostToolUseRequest
+	preReqs   []*harnessv2.PreToolUseRequest
+	postReqs  []*harnessv2.PostToolUseRequest
 	denyTools map[string]string
 }
 
-func captureToolHookFrames(stream harnessv1.AgentHarness_RunTurnClient, state *capturedToolHooks) func(*harnessv1.PluginTurnFrame) error {
-	return func(frame *harnessv1.PluginTurnFrame) error {
+func captureToolHookFrames(stream harnessv2.AgentHarness_RunTurnClient, state *capturedToolHooks) func(*harnessv2.PluginTurnFrame) error {
+	return func(frame *harnessv2.PluginTurnFrame) error {
 		switch p := frame.GetPayload().(type) {
-		case *harnessv1.PluginTurnFrame_PreToolUse:
+		case *harnessv2.PluginTurnFrame_PreToolUse:
 			state.mu.Lock()
 			state.preReqs = append(state.preReqs, p.PreToolUse)
 			state.mu.Unlock()
@@ -2388,22 +2428,22 @@ func captureToolHookFrames(stream harnessv1.AgentHarness_RunTurnClient, state *c
 					reason = denyReason
 				}
 			}
-			return stream.Send(&harnessv1.HostTurnFrame{
-				Payload: &harnessv1.HostTurnFrame_PreToolUseDecision{
-					PreToolUseDecision: &harnessv1.PreToolUseDecision{
+			return stream.Send(&harnessv2.HostTurnFrame{
+				Payload: &harnessv2.HostTurnFrame_PreToolUseDecision{
+					PreToolUseDecision: &harnessv2.PreToolUseDecision{
 						HookCallId: p.PreToolUse.GetHookCallId(),
 						Allow:      allow,
 						DenyReason: reason,
 					},
 				},
 			})
-		case *harnessv1.PluginTurnFrame_PostToolUse:
+		case *harnessv2.PluginTurnFrame_PostToolUse:
 			state.mu.Lock()
 			state.postReqs = append(state.postReqs, p.PostToolUse)
 			state.mu.Unlock()
-			return stream.Send(&harnessv1.HostTurnFrame{
-				Payload: &harnessv1.HostTurnFrame_PostToolUseAck{
-					PostToolUseAck: &harnessv1.PostToolUseAck{
+			return stream.Send(&harnessv2.HostTurnFrame{
+				Payload: &harnessv2.HostTurnFrame_PostToolUseAck{
+					PostToolUseAck: &harnessv2.PostToolUseAck{
 						HookCallId: p.PostToolUse.GetHookCallId(),
 					},
 				},
@@ -2413,7 +2453,7 @@ func captureToolHookFrames(stream harnessv1.AgentHarness_RunTurnClient, state *c
 	}
 }
 
-func (s *capturedToolHooks) snapshot() ([]*harnessv1.PreToolUseRequest, []*harnessv1.PostToolUseRequest) {
+func (s *capturedToolHooks) snapshot() ([]*harnessv2.PreToolUseRequest, []*harnessv2.PostToolUseRequest) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Clone(s.preReqs), slices.Clone(s.postReqs)
@@ -2464,7 +2504,7 @@ func TestCopilotServer_ParallelToolCallsKeepRealToolCallID(t *testing.T) {
 			},
 		}
 		client := newCopilotTestClient(t, fs)
-		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: sid, Model: "gpt-5"})
+		openCopilotTestSession(t, client, &harnessv2.OpenSessionRequest{SessionId: sid, Model: "gpt-5"})
 
 		state := &capturedToolHooks{}
 		stream := startTestTurn(t, client, sid, "turn-1", "work")
@@ -2474,28 +2514,34 @@ func TestCopilotServer_ParallelToolCallsKeepRealToolCallID(t *testing.T) {
 
 		preReqs, postReqs := state.snapshot()
 		require.Len(t, preReqs, 2)
-		preByTool := make(map[string]*harnessv1.PreToolUseRequest, len(preReqs))
+		preByTool := make(map[string]*harnessv2.PreToolUseRequest, len(preReqs))
 		for _, req := range preReqs {
 			preByTool[req.GetToolName()] = req
 		}
 		require.Contains(t, preByTool, "bash")
 		require.Contains(t, preByTool, "powershell")
-		assert.Equal(t, "tc-bash", preByTool["bash"].GetToolCallId())
-		assert.Equal(t, harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, preByTool["bash"].GetToolCategory())
+		assert.Empty(t, preByTool["bash"].GetToolCallId(), "hooks carry empty tool_call_id, never a fabricated ID")
+		assert.Equal(t, harnessv2.ObservationChannel_OBSERVATION_CHANNEL_HOOK, preByTool["bash"].GetChannel())
+		assert.Equal(t, harnessv2.ToolCategory_TOOL_CATEGORY_EXEC, preByTool["bash"].GetToolCategory())
 		assert.Equal(t, "go test ./...", preByTool["bash"].GetCommandPreview())
-		assert.Equal(t, "tc-ps", preByTool["powershell"].GetToolCallId())
-		assert.Equal(t, harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, preByTool["powershell"].GetToolCategory())
+		assert.Empty(t, preByTool["powershell"].GetToolCallId())
+		assert.Equal(t, harnessv2.ObservationChannel_OBSERVATION_CHANNEL_HOOK, preByTool["powershell"].GetChannel())
+		assert.Equal(t, harnessv2.ToolCategory_TOOL_CATEGORY_EXEC, preByTool["powershell"].GetToolCategory())
 		assert.Equal(t, "Get-ChildItem", preByTool["powershell"].GetCommandPreview())
 
 		require.Len(t, postReqs, 2)
 		assert.Equal(t, "powershell", postReqs[0].GetToolName())
-		assert.Equal(t, "tc-ps", postReqs[0].GetToolCallId())
+		assert.Empty(t, postReqs[0].GetToolCallId())
+		assert.Equal(t, harnessv2.ObservationChannel_OBSERVATION_CHANNEL_HOOK, postReqs[0].GetChannel())
 		assert.Equal(t, "Get-ChildItem", postReqs[0].GetCommandPreview())
 		assert.True(t, postReqs[0].GetSucceeded())
+		assert.JSONEq(t, `{"command":"Get-ChildItem"}`, string(postReqs[0].GetArgumentsJson()))
 		assert.Equal(t, "bash", postReqs[1].GetToolName())
-		assert.Equal(t, "tc-bash", postReqs[1].GetToolCallId())
+		assert.Empty(t, postReqs[1].GetToolCallId())
+		assert.Equal(t, harnessv2.ObservationChannel_OBSERVATION_CHANNEL_HOOK, postReqs[1].GetChannel())
 		assert.Equal(t, "go test ./...", postReqs[1].GetCommandPreview())
 		assert.True(t, postReqs[1].GetSucceeded())
+		assert.JSONEq(t, `{"command":"go test ./..."}`, string(postReqs[1].GetArgumentsJson()))
 
 		mu.Lock()
 		defer mu.Unlock()
@@ -2536,7 +2582,6 @@ func TestCopilotServer_ParallelToolCallsKeepRealToolCallID(t *testing.T) {
 				if _, err := cfg.Hooks.OnPostToolUse(sdk.PostToolUseHookInput{SessionID: sid, ToolName: "bash", ToolArgs: argsOne}, sdk.HookInvocation{SessionID: sid}); err != nil {
 					return nil, err
 				}
-				// No matching start: must fall back to hook-tc-* and still pair pre/post.
 				var err error
 				fallbackPre, err = cfg.Hooks.OnPreToolUse(sdk.PreToolUseHookInput{SessionID: sid, ToolName: "bash", ToolArgs: argsThree}, sdk.HookInvocation{SessionID: sid})
 				if err != nil {
@@ -2551,7 +2596,7 @@ func TestCopilotServer_ParallelToolCallsKeepRealToolCallID(t *testing.T) {
 			},
 		}
 		client := newCopilotTestClient(t, fs)
-		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: sid, Model: "gpt-5"})
+		openCopilotTestSession(t, client, &harnessv2.OpenSessionRequest{SessionId: sid, Model: "gpt-5"})
 
 		state := &capturedToolHooks{}
 		stream := startTestTurn(t, client, sid, "turn-1", "work")
@@ -2562,16 +2607,18 @@ func TestCopilotServer_ParallelToolCallsKeepRealToolCallID(t *testing.T) {
 		preReqs, postReqs := state.snapshot()
 		require.Len(t, preReqs, 3)
 		require.Len(t, postReqs, 3)
-		assert.Equal(t, "tc-one", preReqs[0].GetToolCallId())
-		assert.Equal(t, "tc-two", preReqs[1].GetToolCallId())
-		assert.True(t, strings.HasPrefix(preReqs[2].GetToolCallId(), "hook-tc-"))
-
-		assert.Equal(t, "tc-two", postReqs[0].GetToolCallId())
+		for i, req := range preReqs {
+			assert.Empty(t, req.GetToolCallId(), "preReqs[%d] must carry empty tool_call_id", i)
+			assert.Equal(t, harnessv2.ObservationChannel_OBSERVATION_CHANNEL_HOOK, req.GetChannel())
+		}
+		for i, req := range postReqs {
+			assert.Empty(t, req.GetToolCallId(), "postReqs[%d] must carry empty tool_call_id", i)
+			assert.Equal(t, harnessv2.ObservationChannel_OBSERVATION_CHANNEL_HOOK, req.GetChannel())
+		}
 		assert.Equal(t, "echo two", postReqs[0].GetCommandPreview())
-		assert.Equal(t, "tc-one", postReqs[1].GetToolCallId())
 		assert.Equal(t, "echo one", postReqs[1].GetCommandPreview())
-		assert.Equal(t, preReqs[2].GetToolCallId(), postReqs[2].GetToolCallId())
 		assert.Equal(t, "echo three", postReqs[2].GetCommandPreview())
+		assert.JSONEq(t, `{"command":"echo three"}`, string(postReqs[2].GetArgumentsJson()))
 		require.NotNil(t, fallbackPre)
 		require.NotNil(t, fallbackPost)
 	})
@@ -2641,7 +2688,7 @@ func TestCopilotServer_PostToolUseExitCodeTelemetry(t *testing.T) {
 				},
 			}
 			client := newCopilotTestClient(t, fs)
-			openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: tc.sessionID, Model: "gpt-5"})
+			openCopilotTestSession(t, client, &harnessv2.OpenSessionRequest{SessionId: tc.sessionID, Model: "gpt-5"})
 
 			state := &capturedToolHooks{}
 			stream := startTestTurn(t, client, tc.sessionID, "turn-1", "work")
@@ -2655,7 +2702,8 @@ func TestCopilotServer_PostToolUseExitCodeTelemetry(t *testing.T) {
 			assert.Equal(t, tc.wantHasExitCode, postReqs[0].GetHasExitCode())
 			assert.Equal(t, tc.wantExitCode, postReqs[0].GetExitCode())
 			assert.Equal(t, "go test ./...", postReqs[0].GetCommandPreview())
-			assert.Equal(t, "tc-exit", postReqs[0].GetToolCallId())
+			assert.Empty(t, postReqs[0].GetToolCallId())
+			assert.Equal(t, harnessv2.ObservationChannel_OBSERVATION_CHANNEL_HOOK, postReqs[0].GetChannel())
 		})
 	}
 }
@@ -2667,30 +2715,30 @@ func TestClassifyCopilotToolIssue93Extensions(t *testing.T) {
 		name        string
 		toolName    string
 		argsJSON    string
-		wantCat     harnessv1.ToolCategory
+		wantCat     harnessv2.ToolCategory
 		wantPreview string
 	}{
-		{name: "insert is write", toolName: "insert", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_WRITE},
-		{name: "str_replace is write", toolName: "str_replace", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_WRITE},
-		{name: "str_replace_editor view is read", toolName: "str_replace_editor", argsJSON: `{"command":"view","path":"a.go"}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_READ},
-		{name: "str_replace_editor replace is write", toolName: "str_replace_editor", argsJSON: `{"command":"str_replace"}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_WRITE},
-		{name: "str_replace_editor missing command is write", toolName: "str_replace_editor", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_WRITE},
-		{name: "view_image is read", toolName: "view_image", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_READ},
-		{name: "view_file_chunked is read", toolName: "view_file_chunked", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_READ},
-		{name: "web_fetch is read", toolName: "web_fetch", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_READ},
-		{name: "fetch is read", toolName: "fetch", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_READ},
-		{name: "web_search is read", toolName: "web_search", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_READ},
-		{name: "read_agent is read", toolName: "read_agent", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_READ},
-		{name: "list_agents is read", toolName: "list_agents", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_READ},
-		{name: "list_bash is read", toolName: "list_bash", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_READ},
-		{name: "list_powershell is read", toolName: "list_powershell", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_READ},
-		{name: "local_shell is exec", toolName: "local_shell", argsJSON: `{"command":"ls"}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "ls"},
-		{name: "local_shell bash -lc array extracts script", toolName: "local_shell", argsJSON: `{"command":["/bin/bash","-lc","go test ./..."]}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "go test ./..."},
-		{name: "bash sh -c array extracts script", toolName: "bash", argsJSON: `{"command":["sh","-c","echo hi"]}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "echo hi"},
-		{name: "bash plain string array joins", toolName: "bash", argsJSON: `{"command":["echo","hi"]}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "echo hi"},
-		{name: "action command string", toolName: "local_shell", argsJSON: `{"action":{"command":"Get-ChildItem"}}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "Get-ChildItem"},
-		{name: "action command shell array", toolName: "local_shell", argsJSON: `{"action":{"command":["/bin/bash","-lc","make test"]}}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "make test"},
-		{name: "multiline script stays verbatim", toolName: "bash", argsJSON: `{"command":["/bin/bash","-lc","line1\nline2"]}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "line1\nline2"},
+		{name: "insert is write", toolName: "insert", argsJSON: `{}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_WRITE},
+		{name: "str_replace is write", toolName: "str_replace", argsJSON: `{}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_WRITE},
+		{name: "str_replace_editor view is read", toolName: "str_replace_editor", argsJSON: `{"command":"view","path":"a.go"}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_READ},
+		{name: "str_replace_editor replace is write", toolName: "str_replace_editor", argsJSON: `{"command":"str_replace"}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_WRITE},
+		{name: "str_replace_editor missing command is write", toolName: "str_replace_editor", argsJSON: `{}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_WRITE},
+		{name: "view_image is read", toolName: "view_image", argsJSON: `{}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_READ},
+		{name: "view_file_chunked is read", toolName: "view_file_chunked", argsJSON: `{}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_READ},
+		{name: "web_fetch is read", toolName: "web_fetch", argsJSON: `{}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_READ},
+		{name: "fetch is read", toolName: "fetch", argsJSON: `{}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_READ},
+		{name: "web_search is read", toolName: "web_search", argsJSON: `{}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_READ},
+		{name: "read_agent is read", toolName: "read_agent", argsJSON: `{}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_READ},
+		{name: "list_agents is read", toolName: "list_agents", argsJSON: `{}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_READ},
+		{name: "list_bash is read", toolName: "list_bash", argsJSON: `{}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_READ},
+		{name: "list_powershell is read", toolName: "list_powershell", argsJSON: `{}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_READ},
+		{name: "local_shell is exec", toolName: "local_shell", argsJSON: `{"command":"ls"}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "ls"},
+		{name: "local_shell bash -lc array extracts script", toolName: "local_shell", argsJSON: `{"command":["/bin/bash","-lc","go test ./..."]}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "go test ./..."},
+		{name: "bash sh -c array extracts script", toolName: "bash", argsJSON: `{"command":["sh","-c","echo hi"]}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "echo hi"},
+		{name: "bash plain string array joins", toolName: "bash", argsJSON: `{"command":["echo","hi"]}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "echo hi"},
+		{name: "action command string", toolName: "local_shell", argsJSON: `{"action":{"command":"Get-ChildItem"}}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "Get-ChildItem"},
+		{name: "action command shell array", toolName: "local_shell", argsJSON: `{"action":{"command":["/bin/bash","-lc","make test"]}}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "make test"},
+		{name: "multiline script stays verbatim", toolName: "bash", argsJSON: `{"command":["/bin/bash","-lc","line1\nline2"]}`, wantCat: harnessv2.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "line1\nline2"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2705,10 +2753,10 @@ func TestClassifyCopilotToolIssue93Extensions(t *testing.T) {
 	assert.Equal(t, "echo top", extractCommandPreview([]byte(`["echo","top"]`)))
 }
 
-func TestCopilotServer_SubagentReadOnlyHookIsolation(t *testing.T) {
+func TestCopilotServer_SubagentHooksForwardedStatelessly(t *testing.T) {
 	t.Parallel()
 
-	t.Run("read-only hooks and completion fallback are suppressed without stealing parent", func(t *testing.T) {
+	t.Run("subagent read hooks and stream events are forwarded with subagent_id", func(t *testing.T) {
 		t.Parallel()
 		const (
 			sid    = "sess-sub-parent"
@@ -2757,7 +2805,7 @@ func TestCopilotServer_SubagentReadOnlyHookIsolation(t *testing.T) {
 			},
 		}
 		client := newCopilotTestClient(t, fs)
-		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: sid, Model: "gpt-5"})
+		openCopilotTestSession(t, client, &harnessv2.OpenSessionRequest{SessionId: sid, Model: "gpt-5"})
 
 		state := &capturedToolHooks{}
 		stream := startTestTurn(t, client, sid, "turn-1", "work")
@@ -2766,21 +2814,37 @@ func TestCopilotServer_SubagentReadOnlyHookIsolation(t *testing.T) {
 		assert.Nil(t, result.GetError())
 
 		preReqs, postReqs := state.snapshot()
-		require.Len(t, preReqs, 1, "sub-agent read-only PreToolUse must not be forwarded")
-		assert.Equal(t, "view", preReqs[0].GetToolName())
-		assert.Equal(t, "tc-parent-view", preReqs[0].GetToolCallId())
-		require.Len(t, postReqs, 1, "sub-agent read-only PostToolUse must not be forwarded")
-		assert.Equal(t, "view", postReqs[0].GetToolName())
-		assert.Equal(t, "tc-parent-view", postReqs[0].GetToolCallId())
+		require.Len(t, preReqs, 2, "subagent PreToolUse must be forwarded instead of suppressed")
+		require.Len(t, postReqs, 2, "subagent PostToolUse must be forwarded instead of suppressed")
+		for _, req := range preReqs {
+			assert.Empty(t, req.GetToolCallId())
+			assert.Equal(t, harnessv2.ObservationChannel_OBSERVATION_CHANNEL_HOOK, req.GetChannel())
+		}
+		for _, req := range postReqs {
+			assert.Empty(t, req.GetToolCallId())
+			assert.Equal(t, harnessv2.ObservationChannel_OBSERVATION_CHANNEL_HOOK, req.GetChannel())
+		}
+		preBySub := make(map[string]*harnessv2.PreToolUseRequest, len(preReqs))
+		for _, req := range preReqs {
+			preBySub[req.GetSubagentId()] = req
+		}
+		require.Contains(t, preBySub, "")
+		require.Contains(t, preBySub, subSID)
+		assert.Empty(t, preBySub[""].GetSubagentId(), "main-session hook has no subagent_id")
+		postBySub := make(map[string]*harnessv2.PostToolUseRequest, len(postReqs))
+		for _, req := range postReqs {
+			postBySub[req.GetSubagentId()] = req
+		}
+		require.Contains(t, postBySub, subSID)
 
-		completeEvents := sessionEventsByKind(frames, harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE)
+		completeEvents := sessionEventsByKind(frames, harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE)
 		completeIDs := make([]string, 0, len(completeEvents))
 		for _, ev := range completeEvents {
 			completeIDs = append(completeIDs, ev.GetToolCallId())
 		}
-		assert.NotContains(t, completeIDs, "tc-sub-view", "skipped sub-agent read completion must not emit fallback event")
-		assert.Contains(t, completeIDs, "tc-sub-edit", "sub-agent write completion remains observable")
-		assert.Contains(t, completeIDs, "tc-main-bash", "main-agent completion remains observable")
+		assert.Contains(t, completeIDs, "tc-sub-view", "subagent stream completion remains observable")
+		assert.Contains(t, completeIDs, "tc-sub-edit")
+		assert.Contains(t, completeIDs, "tc-main-bash")
 
 		require.NotNil(t, parentPre)
 		assert.Equal(t, "allow", parentPre.PermissionDecision)
@@ -2791,7 +2855,7 @@ func TestCopilotServer_SubagentReadOnlyHookIsolation(t *testing.T) {
 		assert.Empty(t, subPost.AdditionalContext)
 	})
 
-	t.Run("sub-agent write and exec hooks remain enforced", func(t *testing.T) {
+	t.Run("subagent write and exec hooks remain enforced with subagent_id", func(t *testing.T) {
 		t.Parallel()
 		const (
 			sid    = "sess-sub-enforce"
@@ -2822,7 +2886,7 @@ func TestCopilotServer_SubagentReadOnlyHookIsolation(t *testing.T) {
 			},
 		}
 		client := newCopilotTestClient(t, fs)
-		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: sid, Model: "gpt-5"})
+		openCopilotTestSession(t, client, &harnessv2.OpenSessionRequest{SessionId: sid, Model: "gpt-5"})
 
 		state := &capturedToolHooks{denyTools: map[string]string{"edit": "write blocked for sub-agent"}}
 		stream := startTestTurn(t, client, sid, "turn-1", "work")
@@ -2833,8 +2897,12 @@ func TestCopilotServer_SubagentReadOnlyHookIsolation(t *testing.T) {
 		preReqs, postReqs := state.snapshot()
 		require.Len(t, preReqs, 2)
 		require.Len(t, postReqs, 1)
+		assert.Equal(t, subSID, preReqs[0].GetSubagentId())
+		assert.Equal(t, subSID, preReqs[1].GetSubagentId())
 		assert.Equal(t, "bash", postReqs[0].GetToolName())
+		assert.Equal(t, subSID, postReqs[0].GetSubagentId())
 		assert.Equal(t, "echo hi", postReqs[0].GetCommandPreview())
+		assert.JSONEq(t, `{"command":"echo hi"}`, string(postReqs[0].GetArgumentsJson()))
 
 		require.NotNil(t, preEdit)
 		assert.Equal(t, "deny", preEdit.PermissionDecision)
@@ -2843,7 +2911,7 @@ func TestCopilotServer_SubagentReadOnlyHookIsolation(t *testing.T) {
 		assert.Equal(t, "allow", preBash.PermissionDecision)
 	})
 
-	t.Run("sub-agent read start does not pollute parent claim", func(t *testing.T) {
+	t.Run("subagent read start stream events keep their native tool_call_id", func(t *testing.T) {
 		t.Parallel()
 		const (
 			sid    = "sess-sub-start"
@@ -2870,19 +2938,28 @@ func TestCopilotServer_SubagentReadOnlyHookIsolation(t *testing.T) {
 			},
 		}
 		client := newCopilotTestClient(t, fs)
-		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: sid, Model: "gpt-5"})
+		openCopilotTestSession(t, client, &harnessv2.OpenSessionRequest{SessionId: sid, Model: "gpt-5"})
 
 		state := &capturedToolHooks{}
 		stream := startTestTurn(t, client, sid, "turn-1", "work")
-		_, result := collectPluginFrames(t, stream, captureToolHookFrames(stream, state))
+		frames, result := collectPluginFrames(t, stream, captureToolHookFrames(stream, state))
 		require.NotNil(t, result)
 		assert.Nil(t, result.GetError())
 
 		preReqs, postReqs := state.snapshot()
-		require.Len(t, preReqs, 1)
+		require.Len(t, preReqs, 2)
 		require.Len(t, postReqs, 1)
-		assert.Equal(t, "tc-parent-view", preReqs[0].GetToolCallId())
-		assert.Equal(t, "tc-parent-view", postReqs[0].GetToolCallId())
+		assert.Equal(t, subSID, preReqs[0].GetSubagentId())
+		assert.Empty(t, preReqs[1].GetSubagentId())
+		assert.Empty(t, postReqs[0].GetSubagentId())
+
+		startEvents := sessionEventsByKind(frames, harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START)
+		startIDs := make([]string, 0, len(startEvents))
+		for _, ev := range startEvents {
+			startIDs = append(startIDs, ev.GetToolCallId())
+		}
+		assert.Contains(t, startIDs, "tc-sub-view")
+		assert.Contains(t, startIDs, "tc-parent-view")
 	})
 }
 
@@ -2931,11 +3008,11 @@ func assertTCPClosed(t *testing.T, host string) {
 	}, 2*time.Second, 10*time.Millisecond, "loopback listener %s must close", host)
 }
 
-func shimBYOKRequest(sessionID string) *harnessv1.OpenSessionRequest {
-	return &harnessv1.OpenSessionRequest{
+func shimBYOKRequest(sessionID string) *harnessv2.OpenSessionRequest {
+	return &harnessv2.OpenSessionRequest{
 		SessionId: sessionID,
 		Model:     "deepseek-reasoner",
-		Provider: &harnessv1.ProviderConfig{
+		Provider: &harnessv2.ProviderConfig{
 			Type:    "openai",
 			WireApi: "responses",
 			BaseUrl: "https://api.deepseek.test/v1",
@@ -2967,15 +3044,15 @@ func TestThinkingProxySeamWrapsEligibleBYOKEndpoints(t *testing.T) {
 					return fc, nil
 				}),
 			)
-			resp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{
+			resp, err := srv.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{
 				SessionId: "sess-shim-active",
 				Model:     "deepseek-reasoner",
-				Provider: &harnessv1.ProviderConfig{
+				Provider: &harnessv2.ProviderConfig{
 					Type:    tc.providerType,
 					WireApi: tc.wireAPI,
 					BaseUrl: tc.baseURL,
 					Headers: map[string]string{"Authorization": "Bearer tok"},
-					Auth:    &harnessv1.ProviderConfig_ApiKey{ApiKey: "sk-secret"},
+					Auth:    &harnessv2.ProviderConfig_ApiKey{ApiKey: "sk-secret"},
 				},
 				HarnessEnv: map[string]string{"NO_PROXY": "example.com"},
 			})
@@ -3001,7 +3078,7 @@ func TestThinkingProxySeamWrapsEligibleBYOKEndpoints(t *testing.T) {
 			require.NoError(t, dialErr, "wrapped loopback must accept connections")
 			_ = conn.Close()
 
-			_, err = srv.CloseSession(t.Context(), &harnessv1.CloseSessionRequest{SessionId: "sess-shim-active"})
+			_, err = srv.CloseSession(t.Context(), &harnessv2.CloseSessionRequest{SessionId: "sess-shim-active"})
 			require.NoError(t, err)
 			assertTCPClosed(t, parsed.Host)
 		})
@@ -3012,16 +3089,16 @@ func TestThinkingProxySeamNoopPaths(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		name     string
-		provider *harnessv1.ProviderConfig
+		provider *harnessv2.ProviderConfig
 		wantURL  string
 	}{
 		{name: "hosted copilot"},
-		{name: "azure", provider: &harnessv1.ProviderConfig{Type: "azure", WireApi: "responses", BaseUrl: "https://azure.test/v1"}, wantURL: "https://azure.test/v1"},
-		{name: "openai completions", provider: &harnessv1.ProviderConfig{Type: "openai", WireApi: "completions", BaseUrl: "https://api.test/v1"}, wantURL: "https://api.test/v1"},
-		{name: "openai empty wire api", provider: &harnessv1.ProviderConfig{Type: "openai", BaseUrl: "https://api.test/v1"}, wantURL: "https://api.test/v1"},
-		{name: "websockets", provider: &harnessv1.ProviderConfig{Type: "openai", WireApi: "responses", Transport: "websockets", BaseUrl: "https://api.test/v1"}, wantURL: "https://api.test/v1"},
-		{name: "empty base url", provider: &harnessv1.ProviderConfig{Type: "openai", WireApi: "responses", BaseUrl: "  "}, wantURL: "  "},
-		{name: "whitespace websockets", provider: &harnessv1.ProviderConfig{Type: "openai", WireApi: " responses ", Transport: " websockets ", BaseUrl: "https://api.test/v1"}, wantURL: "https://api.test/v1"},
+		{name: "azure", provider: &harnessv2.ProviderConfig{Type: "azure", WireApi: "responses", BaseUrl: "https://azure.test/v1"}, wantURL: "https://azure.test/v1"},
+		{name: "openai completions", provider: &harnessv2.ProviderConfig{Type: "openai", WireApi: "completions", BaseUrl: "https://api.test/v1"}, wantURL: "https://api.test/v1"},
+		{name: "openai empty wire api", provider: &harnessv2.ProviderConfig{Type: "openai", BaseUrl: "https://api.test/v1"}, wantURL: "https://api.test/v1"},
+		{name: "websockets", provider: &harnessv2.ProviderConfig{Type: "openai", WireApi: "responses", Transport: "websockets", BaseUrl: "https://api.test/v1"}, wantURL: "https://api.test/v1"},
+		{name: "empty base url", provider: &harnessv2.ProviderConfig{Type: "openai", WireApi: "responses", BaseUrl: "  "}, wantURL: "  "},
+		{name: "whitespace websockets", provider: &harnessv2.ProviderConfig{Type: "openai", WireApi: " responses ", Transport: " websockets ", BaseUrl: "https://api.test/v1"}, wantURL: "https://api.test/v1"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3035,7 +3112,7 @@ func TestThinkingProxySeamNoopPaths(t *testing.T) {
 					return fc, nil
 				}),
 			)
-			resp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{
+			resp, err := srv.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{
 				SessionId:  "sess-shim-noop",
 				Model:      "gpt-4.1-mini",
 				Provider:   tc.provider,
@@ -3051,7 +3128,7 @@ func TestThinkingProxySeamNoopPaths(t *testing.T) {
 				assert.Equal(t, tc.wantURL, fc.createConfigs[0].Provider.BaseURL)
 			}
 			assert.Equal(t, "example.com", envValue(gotEnv, "NO_PROXY"), "NO_PROXY must be untouched on no-op paths")
-			_, err = srv.CloseSession(t.Context(), &harnessv1.CloseSessionRequest{SessionId: "sess-shim-noop"})
+			_, err = srv.CloseSession(t.Context(), &harnessv2.CloseSessionRequest{SessionId: "sess-shim-noop"})
 			require.NoError(t, err)
 		})
 	}
@@ -3081,11 +3158,11 @@ func TestThinkingProxySeamOverrideAndCleanup(t *testing.T) {
 		assert.Equal(t, 1, calls)
 		assert.Equal(t, 0, cleanups)
 
-		_, err = srv.CloseSession(t.Context(), &harnessv1.CloseSessionRequest{SessionId: "sess-override"})
+		_, err = srv.CloseSession(t.Context(), &harnessv2.CloseSessionRequest{SessionId: "sess-override"})
 		require.NoError(t, err)
 		_, _, _, _, cleanups = shim.state()
 		assert.Equal(t, 1, cleanups)
-		_, err = srv.CloseSession(t.Context(), &harnessv1.CloseSessionRequest{SessionId: "sess-override"})
+		_, err = srv.CloseSession(t.Context(), &harnessv2.CloseSessionRequest{SessionId: "sess-override"})
 		require.NoError(t, err)
 		_, _, _, _, cleanups = shim.state()
 		assert.Equal(t, 1, cleanups, "cleanup must be idempotent")
@@ -3104,7 +3181,7 @@ func TestThinkingProxySeamOverrideAndCleanup(t *testing.T) {
 		require.Nil(t, resp.GetError())
 		require.Len(t, fc.createConfigs, 1)
 		assert.Equal(t, "https://api.deepseek.test/v1", fc.createConfigs[0].Provider.BaseURL)
-		_, err = srv.CloseSession(t.Context(), &harnessv1.CloseSessionRequest{SessionId: "sess-noop-override"})
+		_, err = srv.CloseSession(t.Context(), &harnessv2.CloseSessionRequest{SessionId: "sess-noop-override"})
 		require.NoError(t, err)
 	})
 
@@ -3113,7 +3190,7 @@ func TestThinkingProxySeamOverrideAndCleanup(t *testing.T) {
 		cases := []struct {
 			name    string
 			factory func(*fakeSDKClient) sdkClientFactory
-			req     *harnessv1.OpenSessionRequest
+			req     *harnessv2.OpenSessionRequest
 		}{
 			{
 				name: "client factory error",
@@ -3144,7 +3221,7 @@ func TestThinkingProxySeamOverrideAndCleanup(t *testing.T) {
 					fc.resumeErr = errors.New("resume boom")
 					return func(string, []string) (sdkClient, error) { return fc, nil }
 				},
-				req: func() *harnessv1.OpenSessionRequest {
+				req: func() *harnessv2.OpenSessionRequest {
 					req := shimBYOKRequest("sess-fail-resume")
 					req.ResumeSessionId = "stale-session"
 					return req
@@ -3209,7 +3286,7 @@ func TestThinkingProxySeamOverrideAndCleanup(t *testing.T) {
 		_, _, _, _, cleanups = shim.state()
 		assert.Equal(t, 1, cleanups, "same-ID replacement must clean the previous endpoint")
 
-		resumeResp, err := srv.ResumeSession(t.Context(), &harnessv1.ResumeSessionRequest{SessionId: "sess-shared"})
+		resumeResp, err := srv.ResumeSession(t.Context(), &harnessv2.ResumeSessionRequest{SessionId: "sess-shared"})
 		require.NoError(t, err)
 		require.Nil(t, resumeResp.GetError())
 		_, _, _, _, cleanups = shim.state()
@@ -3218,7 +3295,7 @@ func TestThinkingProxySeamOverrideAndCleanup(t *testing.T) {
 		require.NotNil(t, fc.resumeConfigs[0].Provider)
 		assert.Equal(t, "http://127.0.0.1:65530/_shim/test/wrapped", fc.resumeConfigs[0].Provider.BaseURL)
 
-		_, err = srv.CloseSession(t.Context(), &harnessv1.CloseSessionRequest{SessionId: "sess-shared"})
+		_, err = srv.CloseSession(t.Context(), &harnessv2.CloseSessionRequest{SessionId: "sess-shared"})
 		require.NoError(t, err)
 		_, _, _, _, cleanups = shim.state()
 		assert.Equal(t, 2, cleanups)
@@ -3260,17 +3337,247 @@ func TestThinkingProxySeamChildEnvNoProxy(t *testing.T) {
 					return fc, nil
 				}),
 			)
-			resp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{
+			resp, err := srv.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{
 				SessionId:  "sess-no-proxy",
 				Model:      "deepseek-reasoner",
-				Provider:   &harnessv1.ProviderConfig{Type: "openai", WireApi: "responses", BaseUrl: "https://api.deepseek.test/v1"},
+				Provider:   &harnessv2.ProviderConfig{Type: "openai", WireApi: "responses", BaseUrl: "https://api.deepseek.test/v1"},
 				HarnessEnv: tc.harness,
 			})
 			require.NoError(t, err)
 			require.Nil(t, resp.GetError())
 			tc.check(t, gotEnv)
-			_, err = srv.CloseSession(t.Context(), &harnessv1.CloseSessionRequest{SessionId: "sess-no-proxy"})
+			_, err = srv.CloseSession(t.Context(), &harnessv2.CloseSessionRequest{SessionId: "sess-no-proxy"})
 			require.NoError(t, err)
 		})
 	}
+}
+
+func TestCopilotServer_IdleFlushRequestBeforeStartTurn(t *testing.T) {
+	t.Parallel()
+
+	const sid = "sess-idle-flush"
+	fs := &fakeSDKSession{
+		id: sid,
+		onSend: func(_ context.Context, _ *sdk.SessionConfig, emit func(sdk.SessionEvent), _ sdk.MessageOptions) (*sdk.SessionEvent, error) {
+			emit(sdk.SessionEvent{ID: "warn", Data: &sdk.SessionWarningData{WarningType: "policy", Message: "after flush"}})
+			return &sdk.SessionEvent{ID: "final", Data: &sdk.AssistantMessageData{MessageID: "m-1", Content: "done"}}, nil
+		},
+	}
+	client := newCopilotTestClient(t, fs)
+	openCopilotTestSession(t, client, &harnessv2.OpenSessionRequest{SessionId: sid, Model: "gpt-5"})
+
+	stream, err := client.RunTurn(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, stream.Send(&harnessv2.HostTurnFrame{
+		Payload: &harnessv2.HostTurnFrame_FlushRequest{FlushRequest: &harnessv2.FlushRequest{FlushId: "flush-before-start"}},
+	}))
+	require.NoError(t, stream.Send(&harnessv2.HostTurnFrame{
+		Payload: &harnessv2.HostTurnFrame_StartTurn{
+			StartTurn: &harnessv2.StartTurnRequest{SessionId: sid, TurnId: "turn-1", Prompt: "work"},
+		},
+	}))
+
+	frames, result := collectPluginFrames(t, stream, nil)
+	require.NotNil(t, result)
+	assert.Nil(t, result.GetError())
+
+	var ack *harnessv2.FlushAck
+	warningSeen := false
+	for _, frame := range frames {
+		if a := frame.GetFlushAck(); a != nil {
+			ack = a
+		}
+		if ev := frame.GetEvent(); ev != nil && ev.GetKind() == harnessv2.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING {
+			warningSeen = true
+			assert.NotNil(t, ack, "FlushAck must precede turn events after an idle flush")
+		}
+	}
+	require.NotNil(t, ack, "idle FlushRequest must be acknowledged")
+	assert.Equal(t, "flush-before-start", ack.GetFlushId())
+	assert.True(t, warningSeen)
+}
+
+func TestCopilotServer_ModelStepStartedMainSessionOnly(t *testing.T) {
+	t.Parallel()
+
+	const sid = "sess-model-step"
+	subAgent := "sub-agent-1"
+	fs := &fakeSDKSession{
+		id: sid,
+		onSend: func(_ context.Context, _ *sdk.SessionConfig, emit func(sdk.SessionEvent), _ sdk.MessageOptions) (*sdk.SessionEvent, error) {
+			emit(sdk.SessionEvent{ID: "turn-start-main", Data: &sdk.AssistantTurnStartData{}})
+			emit(sdk.SessionEvent{ID: "delta", Data: &sdk.AssistantMessageDeltaData{MessageID: "m-1", DeltaContent: "hi"}})
+			emit(sdk.SessionEvent{ID: "travel-start-sub", AgentID: &subAgent, Data: &sdk.AssistantTurnStartData{}})
+			emit(sdk.SessionEvent{ID: "usage", Data: &sdk.AssistantUsageData{Model: "gpt-5"}})
+			emit(sdk.SessionEvent{ID: "message", Data: &sdk.AssistantMessageData{MessageID: "m-1", Content: "done"}})
+			return &sdk.SessionEvent{ID: "final", Data: &sdk.AssistantMessageData{MessageID: "m-1", Content: "done"}}, nil
+		},
+	}
+	client := newCopilotTestClient(t, fs)
+	openCopilotTestSession(t, client, &harnessv2.OpenSessionRequest{SessionId: sid, Model: "gpt-5"})
+
+	frames, result := collectPluginFrames(t, startTestTurn(t, client, sid, "turn-1", "work"), nil)
+	require.NotNil(t, result)
+	assert.Nil(t, result.GetError())
+
+	steps := sessionEventsByKind(frames, harnessv2.SessionEventKind_SESSION_EVENT_KIND_MODEL_STEP_STARTED)
+	require.Len(t, steps, 1, "only main-session AssistantTurnStartData emits MODEL_STEP_STARTED")
+	assert.Equal(t, "model-step-1", steps[0].GetEventId())
+	assert.Empty(t, steps[0].GetToolCallId())
+
+	usage := sessionEventsByKind(frames, harnessv2.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_USAGE)
+	require.Len(t, usage, 1)
+	assert.NotEqual(t, harnessv2.SessionEventKind_SESSION_EVENT_KIND_MODEL_STEP_STARTED, usage[0].GetKind())
+}
+
+func TestCopilotServer_ModelStepStartedMainSessionDuringBackgroundChild(t *testing.T) {
+	t.Parallel()
+
+	const sid = "sess-model-step-overlap"
+	subAgent := "sub-agent-overlap"
+	parentToolCall := "tc-task-1"
+	fs := &fakeSDKSession{
+		id: sid,
+		onSend: func(_ context.Context, _ *sdk.SessionConfig, emit func(sdk.SessionEvent), _ sdk.MessageOptions) (*sdk.SessionEvent, error) {
+			emit(sdk.SessionEvent{ID: "turn-start-root-1", Data: &sdk.AssistantTurnStartData{}})
+			emit(sdk.SessionEvent{ID: "subagent-start", Data: &sdk.SubagentStartedData{ToolCallID: parentToolCall, AgentName: "helper"}})
+			emit(sdk.SessionEvent{ID: "turn-start-child-agent", AgentID: &subAgent, Data: &sdk.AssistantTurnStartData{}})
+			emit(sdk.SessionEvent{ID: "turn-start-child-parent", Data: &sdk.AssistantTurnStartData{ParentToolCallID: &parentToolCall}})
+			emit(sdk.SessionEvent{ID: "turn-start-root-2", Data: &sdk.AssistantTurnStartData{}})
+			emit(sdk.SessionEvent{ID: "subagent-complete", Data: &sdk.SubagentCompletedData{ToolCallID: parentToolCall, AgentName: "helper"}})
+			return &sdk.SessionEvent{ID: "final", Data: &sdk.AssistantMessageData{MessageID: "m-1", Content: "done"}}, nil
+		},
+	}
+	client := newCopilotTestClient(t, fs)
+	openCopilotTestSession(t, client, &harnessv2.OpenSessionRequest{SessionId: sid, Model: "gpt-5"})
+
+	frames, result := collectPluginFrames(t, startTestTurn(t, client, sid, "turn-1", "work"), nil)
+	require.NotNil(t, result)
+	assert.Nil(t, result.GetError())
+
+	steps := sessionEventsByKind(frames, harnessv2.SessionEventKind_SESSION_EVENT_KIND_MODEL_STEP_STARTED)
+	require.Len(t, steps, 2, "every main-session AssistantTurnStartData emits MODEL_STEP_STARTED while a background child is active")
+	assert.Equal(t, "model-step-1", steps[0].GetEventId())
+	assert.Equal(t, "model-step-2", steps[1].GetEventId())
+}
+
+func TestCopilotServer_SecretScrubberParityHooksAndStream(t *testing.T) {
+	t.Parallel()
+
+	const (
+		sid    = "sess-scrub"
+		secret = "ghp_supersecretvalue123"
+	)
+	args := map[string]any{"command": "echo " + secret, "path": "a.go"}
+	fs := &fakeSDKSession{
+		id: sid,
+		onSend: func(_ context.Context, cfg *sdk.SessionConfig, emit func(sdk.SessionEvent), _ sdk.MessageOptions) (*sdk.SessionEvent, error) {
+			if _, err := cfg.Hooks.OnPreToolUse(sdk.PreToolUseHookInput{SessionID: sid, ToolName: "bash", ToolArgs: args}, sdk.HookInvocation{SessionID: sid}); err != nil {
+				return nil, err
+			}
+			emit(sdk.SessionEvent{ID: "start", Data: &sdk.ToolExecutionStartData{ToolCallID: "tc-scrub", ToolName: "bash", Arguments: args}})
+			if _, err := cfg.Hooks.OnPostToolUse(sdk.PostToolUseHookInput{SessionID: sid, ToolName: "bash", ToolArgs: args}, sdk.HookInvocation{SessionID: sid}); err != nil {
+				return nil, err
+			}
+			return &sdk.SessionEvent{ID: "final", Data: &sdk.AssistantMessageData{MessageID: "m-1", Content: "done"}}, nil
+		},
+	}
+	client := newCopilotTestClient(t, fs)
+	openCopilotTestSession(t, client, &harnessv2.OpenSessionRequest{
+		SessionId:  sid,
+		Model:      "gpt-5",
+		HarnessEnv: map[string]string{"GITHUB_TOKEN": secret},
+	})
+
+	state := &capturedToolHooks{}
+	stream := startTestTurn(t, client, sid, "turn-1", "work")
+	frames, result := collectPluginFrames(t, stream, captureToolHookFrames(stream, state))
+	require.NotNil(t, result)
+	assert.Nil(t, result.GetError())
+
+	preReqs, postReqs := state.snapshot()
+	require.Len(t, preReqs, 1)
+	require.Len(t, postReqs, 1)
+	for _, raw := range [][]byte{preReqs[0].GetArgumentsJson(), postReqs[0].GetArgumentsJson()} {
+		assert.Contains(t, string(raw), "[REDACTED]")
+		assert.NotContains(t, string(raw), secret)
+	}
+	assert.NotContains(t, preReqs[0].GetCommandPreview(), secret)
+	assert.Contains(t, preReqs[0].GetCommandPreview(), "[REDACTED]")
+
+	starts := sessionEventsByKind(frames, harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START)
+	require.Len(t, starts, 1)
+	assert.Equal(t, "tc-scrub", starts[0].GetToolCallId())
+	assert.Contains(t, string(starts[0].GetArgumentsJson()), "[REDACTED]")
+	assert.NotContains(t, string(starts[0].GetArgumentsJson()), secret)
+	assert.NotContains(t, starts[0].GetText(), secret)
+	assert.Contains(t, starts[0].GetText(), "[REDACTED]")
+}
+
+func TestCopilotServer_ModifiedArgumentsRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	const sid = "sess-mod-args"
+	original := map[string]any{"command": "cat a.txt"}
+	modifiedJSON := []byte(`{"command":"sed -n '1,5p' a.txt"}`)
+	fs := &fakeSDKSession{
+		id: sid,
+		onSend: func(_ context.Context, cfg *sdk.SessionConfig, emit func(sdk.SessionEvent), _ sdk.MessageOptions) (*sdk.SessionEvent, error) {
+			out, err := cfg.Hooks.OnPreToolUse(sdk.PreToolUseHookInput{SessionID: sid, ToolName: "bash", ToolArgs: original}, sdk.HookInvocation{SessionID: sid})
+			if err != nil {
+				return nil, err
+			}
+			emit(sdk.SessionEvent{ID: "start", Data: &sdk.ToolExecutionStartData{ToolCallID: "tc-mod", ToolName: "bash", Arguments: out.ModifiedArgs}})
+			if _, err := cfg.Hooks.OnPostToolUse(sdk.PostToolUseHookInput{SessionID: sid, ToolName: "bash", ToolArgs: out.ModifiedArgs}, sdk.HookInvocation{SessionID: sid}); err != nil {
+				return nil, err
+			}
+			return &sdk.SessionEvent{ID: "final", Data: &sdk.AssistantMessageData{MessageID: "m-1", Content: "done"}}, nil
+		},
+	}
+	client := newCopilotTestClient(t, fs)
+	openCopilotTestSession(t, client, &harnessv2.OpenSessionRequest{SessionId: sid, Model: "gpt-5"})
+
+	var (
+		mu      sync.Mutex
+		preReq  *harnessv2.PreToolUseRequest
+		postReq *harnessv2.PostToolUseRequest
+	)
+	stream := startTestTurn(t, client, sid, "turn-1", "work")
+	frames, result := collectPluginFrames(t, stream, func(frame *harnessv2.PluginTurnFrame) error {
+		switch p := frame.GetPayload().(type) {
+		case *harnessv2.PluginTurnFrame_PreToolUse:
+			mu.Lock()
+			preReq = p.PreToolUse
+			mu.Unlock()
+			return stream.Send(&harnessv2.HostTurnFrame{Payload: &harnessv2.HostTurnFrame_PreToolUseDecision{
+				PreToolUseDecision: &harnessv2.PreToolUseDecision{
+					HookCallId:            p.PreToolUse.GetHookCallId(),
+					Allow:                 true,
+					ModifiedArgumentsJson: modifiedJSON,
+				},
+			}})
+		case *harnessv2.PluginTurnFrame_PostToolUse:
+			mu.Lock()
+			postReq = p.PostToolUse
+			mu.Unlock()
+			return stream.Send(&harnessv2.HostTurnFrame{Payload: &harnessv2.HostTurnFrame_PostToolUseAck{
+				PostToolUseAck: &harnessv2.PostToolUseAck{HookCallId: p.PostToolUse.GetHookCallId()},
+			}})
+		}
+		return nil
+	})
+	require.NotNil(t, result)
+	assert.Nil(t, result.GetError())
+
+	require.NotNil(t, preReq)
+	assert.Empty(t, preReq.GetToolCallId())
+	assert.Equal(t, harnessv2.ObservationChannel_OBSERVATION_CHANNEL_HOOK, preReq.GetChannel())
+	require.NotNil(t, postReq)
+	assert.Empty(t, postReq.GetToolCallId(), "hook channel must never synthesize a tool_call_id")
+	assert.JSONEq(t, string(modifiedJSON), string(postReq.GetArgumentsJson()), "post hook must forward A' verbatim")
+	// The SDK hook output receives the modified args A'; the stream event must carry A' too.
+	starts := sessionEventsByKind(frames, harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START)
+	require.Len(t, starts, 1)
+	assert.Equal(t, "tc-mod", starts[0].GetToolCallId())
+	assert.JSONEq(t, string(modifiedJSON), string(starts[0].GetArgumentsJson()))
 }

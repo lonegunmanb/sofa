@@ -14,10 +14,10 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/lonegunmanb/nib/sdk/go/harnessv2"
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/lonegunmanb/sofa/nib/provider"
 	"github.com/lonegunmanb/sofa/nib/redact"
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -58,11 +58,11 @@ func qcHandoffTestLedger(open []QCIssue, all []QCIssue) *qcListIssuesFakeLedger 
 }
 
 func qcHandoffTestCaps() runtime.Capabilities {
-	return runtime.Capabilities{
+	return withV2TestCapabilities(runtime.Capabilities{
 		HarnessName:             "qc-handoff-test",
 		DenyFeedbackMode:        runtime.DenyFeedbackInline,
 		SupportsPostToolContext: true,
-	}
+	})
 }
 
 func qcSubmitVerdictTurn(
@@ -911,7 +911,7 @@ func TestQCHandoff_MultilingualSummaryStaysValidUTF8ThroughProtoPrompt(t *testin
 	prompt := sess2.promptAt(0)
 	assert.True(t, utf8.ValidString(prompt), "formatted QC handoff prompt must stay valid UTF-8")
 	assert.Contains(t, prompt, "…[truncated]")
-	raw, err := proto.Marshal(&harnessv1.StartTurnRequest{
+	raw, err := proto.Marshal(&harnessv2.StartTurnRequest{
 		SessionId: "qc-utf8-2",
 		TurnId:    "qc-utf8-turn-1",
 		Prompt:    prompt,

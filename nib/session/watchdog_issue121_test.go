@@ -90,7 +90,7 @@ type issue121RelaunchOpener struct {
 }
 
 func (o *issue121RelaunchOpener) Capabilities(context.Context) (runtime.Capabilities, error) {
-	return runtime.Capabilities{}, nil
+	return withV2TestCapabilities(runtime.Capabilities{}), nil
 }
 
 func (o *issue121RelaunchOpener) Open(_ context.Context, cfg runtime.SessionConfig) (runtime.Session, error) {

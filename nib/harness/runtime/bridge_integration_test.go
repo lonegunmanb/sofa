@@ -84,7 +84,7 @@ func TestPodmanContainerRunnerAutoMTLSAndZeroSecretEnv(t *testing.T) {
 	caps, err := opener.Capabilities(t.Context())
 	require.NoError(t, err)
 	assert.Equal(t, "loopback", caps.HarnessName)
-	assert.Equal(t, uint32(1), caps.ProtocolVersion)
+	assert.Equal(t, uint32(2), caps.ProtocolVersion)
 
 	// 2. OpenSession delivering business secrets purely in-memory over AutoMTLS.
 	const providerSecret = "sk-live-container-secret"

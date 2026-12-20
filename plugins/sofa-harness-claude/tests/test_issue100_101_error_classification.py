@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from sofa.harness.v1 import harness_pb2
+from nib_harness_sdk import harness_pb2
 
 from sofa_harness_claude.backend import UnsupportedCapabilityError, classify_exception
 

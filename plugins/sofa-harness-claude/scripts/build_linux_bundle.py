@@ -29,6 +29,8 @@ from pathlib import Path
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 PACKAGE_NAME = "sofa_harness_claude"
+NIB_SDK_DISTRIBUTION = "nib-harness-sdk"
+NIB_SDK_VERSION = "0.1.0"
 LAUNCHER_BASENAME = "sofa-harness-claude"
 PYTHON_VERSION = "3.12"
 EXECUTABLE_MODE = 0o100755
@@ -305,13 +307,54 @@ def ensure_python3_entry(python_dir: Path, target_os: str = "linux") -> Path | N
     return python3
 
 
-def install_site_packages(out: Path, target_os: str, target_arch: str, include_sdk: bool) -> Path:
+def nib_sdk_requirement(nib_sdk_wheel: Path | None) -> str:
+    """Resolve the nib-harness-sdk install target: local wheel or versioned index package."""
+    if nib_sdk_wheel is None:
+        return f"{NIB_SDK_DISTRIBUTION}=={NIB_SDK_VERSION}"
+    wheel = Path(nib_sdk_wheel)
+    if wheel.is_symlink():
+        raise BundleError(f"--nib-sdk-wheel {wheel} must be a real wheel file, not a symlink")
+    if not wheel.is_file() or wheel.stat().st_size == 0:
+        raise BundleError(f"--nib-sdk-wheel {wheel} must be a non-empty regular file")
+    if wheel.suffix != ".whl":
+        raise BundleError(f"--nib-sdk-wheel {wheel} must be a .whl file")
+    return str(wheel.resolve())
+
+
+def copy_package_tree(source: Path, destination: Path) -> None:
+    """Copy a pure-Python package into site-packages without symlinks or bytecode."""
+    if destination.exists():
+        shutil.rmtree(destination)
+    for path in sorted(source.rglob("*")):
+        relative = path.relative_to(source)
+        if "__pycache__" in relative.parts or path.suffix in {".pyc", ".pyo"}:
+            continue
+        if path.is_symlink():
+            raise BundleError(f"bundle source must not contain symlinks: {path}")
+        target = destination / relative
+        if path.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
+
+
+def install_site_packages(
+    out: Path,
+    target_os: str,
+    target_arch: str,
+    include_sdk: bool,
+    nib_sdk_wheel: Path | None = None,
+) -> Path:
     site_packages = out / "lib" / "site-packages"
     if site_packages.exists():
         shutil.rmtree(site_packages)
     site_packages.mkdir(parents=True)
+    requirement = nib_sdk_requirement(nib_sdk_wheel)
     if not include_sdk:
-        # --skip-sdk keeps the wheel out of the bundle (the host provides it).
+        # --skip-sdk keeps claude-agent-sdk out of the bundle (the host provides it),
+        # but nib-harness-sdk is always vendored so the bundle imports offline.
+        copy_package_tree(PLUGIN_ROOT / "src" / PACKAGE_NAME, site_packages / PACKAGE_NAME)
         _run(
             [
                 _uv(),
@@ -323,8 +366,7 @@ def install_site_packages(out: Path, target_os: str, target_arch: str, include_s
                 PYTHON_VERSION,
                 "--python-platform",
                 python_platform(target_os, target_arch),
-                "--no-deps",
-                str(PLUGIN_ROOT),
+                requirement,
             ]
         )
         return site_packages
@@ -343,7 +385,9 @@ def install_site_packages(out: Path, target_os: str, target_arch: str, include_s
             ":all:",
             "--no-binary",
             PACKAGE_NAME,
+            "--no-sources",
             str(PLUGIN_ROOT),
+            requirement,
         ]
     )
     return site_packages
@@ -399,6 +443,7 @@ def build_bundle(
     target_arch: str = "amd64",
     python_root: Path | None = None,
     include_sdk: bool = True,
+    nib_sdk_wheel: Path | None = None,
     zip_path: Path | None = None,
 ) -> Path:
     out_parent = Path(out_parent)
@@ -411,7 +456,7 @@ def build_bundle(
     copy_interpreter(interpreter, out / "python")
     ensure_python3_entry(out / "python", target_os)
 
-    site_packages = install_site_packages(out, target_os, target_arch, include_sdk)
+    site_packages = install_site_packages(out, target_os, target_arch, include_sdk, nib_sdk_wheel)
     if include_sdk:
         enforce_bundled_claude(site_packages, target_os, require=True)
     else:
@@ -441,6 +486,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="do not vendor claude-agent-sdk (used when the host provides the SDK)",
     )
+    parser.add_argument(
+        "--nib-sdk-wheel",
+        dest="nib_sdk_wheel",
+        default=None,
+        help="path to a prebuilt nib-harness-sdk .whl (defaults to installing the versioned index package)",
+    )
     return parser
 
 
@@ -453,6 +504,7 @@ def main(argv: list[str] | None = None) -> int:
             target_arch=args.target_arch,
             python_root=Path(args.python_root) if args.python_root else None,
             include_sdk=not args.skip_sdk,
+            nib_sdk_wheel=Path(args.nib_sdk_wheel) if args.nib_sdk_wheel else None,
             zip_path=Path(args.zip_path) if args.zip_path else None,
         )
     except (BundleError, subprocess.CalledProcessError) as exc:

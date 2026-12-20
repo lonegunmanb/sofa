@@ -16,8 +16,6 @@ import (
 
 	sdk "github.com/lonegunmanb/nib/sdk/go"
 	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
-	"github.com/lonegunmanb/sofa/pkg/harnessplugin"
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -26,10 +24,6 @@ type auditStubHarness struct {
 	harnessv2.UnimplementedAgentHarnessServer
 	mode          string
 	expectedModel string
-}
-
-type auditV1StubHarness struct {
-	harnessv1.UnimplementedAgentHarnessServer
 }
 
 func TestVerifyHelperPlugin(t *testing.T) {
@@ -45,17 +39,6 @@ func TestVerifyHelperPlugin(t *testing.T) {
 			fmt.Fprintf(os.Stderr, "start provider: %v\n", err)
 			os.Exit(5)
 		}
-	}
-	if mode == "dual_protocol" {
-		if os.Getenv(harnessplugin.Handshake.MagicCookieKey) == harnessplugin.Handshake.MagicCookieValue {
-			harnessplugin.Serve(&auditV1StubHarness{})
-			return
-		}
-		sdk.Serve(&auditStubHarness{
-			mode:          "compliant",
-			expectedModel: os.Getenv("NIB_VERIFY_EXPECTED_MODEL"),
-		})
-		os.Exit(0)
 	}
 	sdk.Serve(&auditStubHarness{mode: mode, expectedModel: os.Getenv("NIB_VERIFY_EXPECTED_MODEL")})
 	os.Exit(0)
@@ -624,28 +607,6 @@ func TestRunStaticAudit_DeepTempDirSocketFallback(t *testing.T) {
 	}
 	if !report.Passed {
 		t.Fatalf("deep TMPDIR report failed: %s", report.FormatText())
-	}
-}
-
-func TestRunStaticAudit_DualProtocolExecutableSelectsV2(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		deep := filepath.Join(t.TempDir(), strings.Repeat("nested-directory-", 10))
-		if err := os.MkdirAll(deep, 0o755); err != nil {
-			t.Fatalf("mkdir deep temp dir: %v", err)
-		}
-		if len(deep) <= 60 {
-			t.Fatalf("deep temp dir %q is not long enough (%d chars)", deep, len(deep))
-		}
-		t.Setenv("TMPDIR", deep)
-	}
-	runCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	report, err := RunStaticAudit(runCtx, testPluginAuditOptions(t, "dual_protocol"))
-	if err != nil {
-		t.Fatalf("RunStaticAudit: %v", err)
-	}
-	if !report.Passed {
-		t.Fatalf("dual-protocol report failed: %s", report.FormatText())
 	}
 }
 

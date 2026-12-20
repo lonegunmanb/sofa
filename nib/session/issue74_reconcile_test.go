@@ -30,7 +30,7 @@ func invokeIssue74Tool(t *testing.T, handler runtime.ToolHandler, name string, a
 // same turn.
 func TestIssue74MismatchedPostToolUseIDReleasesUniqueReservation(t *testing.T) {
 	ctx := context.Background()
-	gates := NewGateController(GateControllerConfig{})
+	gates := newTestGateController(GateControllerConfig{})
 
 	pre, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
 		ToolCallID: "hook-pre-1",
@@ -60,7 +60,7 @@ func TestIssue74MismatchedPostToolUseIDReleasesUniqueReservation(t *testing.T) {
 // a terminal notification with an unknown id must not guess which one finished.
 func TestIssue74AmbiguousMismatchedPostToolUseDoesNotReleaseConcurrentTool(t *testing.T) {
 	ctx := context.Background()
-	gates := NewGateController(GateControllerConfig{})
+	gates := newTestGateController(GateControllerConfig{})
 
 	for _, id := range []string{"call-a", "call-b"} {
 		pre, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{ToolCallID: id, ToolName: "Bash"})
@@ -88,7 +88,7 @@ func TestIssue74MismatchedFailedPostRollsBackQuotaOnce(t *testing.T) {
 	ctx := context.Background()
 	quota, err := NewQuotaTracker(map[string]int{"bash": 1})
 	require.NoError(t, err)
-	gates := NewGateController(GateControllerConfig{Quota: quota})
+	gates := newTestGateController(GateControllerConfig{Quota: quota})
 
 	pre, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{ToolCallID: "hook-pre-2", ToolName: "bash"})
 	require.NoError(t, err)

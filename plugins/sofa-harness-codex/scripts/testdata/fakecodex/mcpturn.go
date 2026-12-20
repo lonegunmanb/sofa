@@ -14,7 +14,7 @@ import (
 // runMCPTurn drives the sofa MCP bridge the plugin advertises through
 // CODEX_HOME/config.toml, then reports the tool result as the turn text. This
 // keeps the deterministic harness honest: the sofa host tools must arrive over
-// the documented [mcp_servers.sofa] stdio command, not a test-only shortcut.
+// the documented namespaced MCP stdio command, not a test-only shortcut.
 func (c *conn) runMCPTurn() string {
 	// Surface the -c payload so tests can assert host-mode overrides (rogue MCP
 	// disabling, hook bridge) reached the CLI without rewriting config.toml.
@@ -90,7 +90,8 @@ func (c *conn) mcpCall() (string, string) {
 	return "sofa_complete_work", `{"summary":"scripted work complete"}`
 }
 
-// bundledMCPCommand reads [mcp_servers.sofa] from the active CODEX_HOME config.
+// bundledMCPCommand reads the plugin's MCP bridge server section from the
+// active CODEX_HOME config without assuming a particular namespace name.
 func bundledMCPCommand() (string, []string, error) {
 	home := strings.TrimSpace(os.Getenv("CODEX_HOME"))
 	if home == "" {
@@ -100,16 +101,24 @@ func bundledMCPCommand() (string, []string, error) {
 	if err != nil {
 		return "", nil, fmt.Errorf("read config.toml: %w", err)
 	}
-	inSection := false
-	var command string
-	var args []string
+	type serverSection struct {
+		command string
+		args    []string
+	}
+	sections := map[string]*serverSection{}
+	var current *serverSection
 	for _, line := range strings.Split(string(raw), "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "[") {
-			inSection = line == "[mcp_servers.sofa]"
+			current = nil
+			if strings.HasPrefix(line, "[mcp_servers.") && strings.HasSuffix(line, "]") && !strings.HasPrefix(line, "[[") {
+				key := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(line, "[mcp_servers."), "]"))
+				current = &serverSection{}
+				sections[key] = current
+			}
 			continue
 		}
-		if !inSection || line == "" || strings.HasPrefix(line, "#") {
+		if current == nil || line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		key, value, ok := strings.Cut(line, "=")
@@ -118,15 +127,17 @@ func bundledMCPCommand() (string, []string, error) {
 		}
 		switch strings.TrimSpace(key) {
 		case "command":
-			command = unquote(strings.TrimSpace(value))
+			current.command = unquote(strings.TrimSpace(value))
 		case "args":
-			args = parseStringArray(strings.TrimSpace(value))
+			current.args = parseStringArray(strings.TrimSpace(value))
 		}
 	}
-	if command == "" {
-		return "", nil, fmt.Errorf("config.toml has no [mcp_servers.sofa] command")
+	for _, section := range sections {
+		if section.command != "" && containsString(section.args, "--mcp-stdio-bridge") {
+			return section.command, section.args, nil
+		}
 	}
-	return command, args, nil
+	return "", nil, fmt.Errorf("config.toml has no MCP bridge server command")
 }
 
 func unquote(value string) string {

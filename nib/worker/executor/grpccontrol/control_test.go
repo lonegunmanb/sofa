@@ -10,8 +10,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/lonegunmanb/sofa/pkg/grpcutf8"
-	nibexecutorv1 "github.com/lonegunmanb/sofa/pkg/nibexecutor/v1"
+	"github.com/lonegunmanb/sofa/nib/grpcutf8"
+	nibexecutorv1 "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"

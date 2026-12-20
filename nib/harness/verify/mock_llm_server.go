@@ -203,34 +203,64 @@ func cloneJSONValue(value any) any {
 	}
 }
 
-func (s *MockLLMServer) prepareStep(
+func readMockRequestBody(
 	w http.ResponseWriter,
 	r *http.Request,
-	protocol string,
-) (MockLLMStep, map[string]any, bool) {
+) ([]byte, map[string]any, bool) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return MockLLMStep{}, nil, false
+		return nil, nil, false
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxMockLLMRequestBody+1))
 	if err != nil {
 		http.Error(w, "read request body failed", http.StatusBadRequest)
-		return MockLLMStep{}, nil, false
+		return nil, nil, false
 	}
 	if len(body) > maxMockLLMRequestBody {
 		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
-		return MockLLMStep{}, nil, false
+		return nil, nil, false
 	}
 	bodyJSON := make(map[string]any)
 	if len(bytes.TrimSpace(body)) > 0 {
 		if err := json.Unmarshal(body, &bodyJSON); err != nil {
 			http.Error(w, "invalid JSON request body", http.StatusBadRequest)
-			return MockLLMStep{}, nil, false
+			return nil, nil, false
 		}
+	}
+	return body, bodyJSON, true
+}
+
+func (s *MockLLMServer) prepareStep(
+	w http.ResponseWriter,
+	r *http.Request,
+	protocol string,
+) (MockLLMStep, map[string]any, bool) {
+	body, bodyJSON, ok := readMockRequestBody(w, r)
+	if !ok {
+		return MockLLMStep{}, nil, false
 	}
 	step := s.recordRequest(protocol, r, body, bodyJSON)
 	return step, bodyJSON, true
+}
+
+func anthropicAuxiliaryTitleRequest(bodyJSON map[string]any) bool {
+	system, ok := bodyJSON["system"].(string)
+	if ok && strings.Contains(system, "You are naming a coding session") {
+		return true
+	}
+	if raw, ok := bodyJSON["system"].([]any); ok {
+		for _, block := range raw {
+			entry, ok := block.(map[string]any)
+			if !ok {
+				continue
+			}
+			if text, ok := entry["text"].(string); ok && strings.Contains(text, "You are naming a coding session") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *MockLLMServer) recordRequest(
@@ -355,12 +385,18 @@ func chatStreamIncludeUsage(body map[string]any) bool {
 }
 
 func (s *MockLLMServer) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
-	step, body, ok := s.prepareStep(w, r, "anthropic_messages")
+	body, bodyJSON, ok := readMockRequestBody(w, r)
 	if !ok {
 		return
 	}
+	if anthropicAuxiliaryTitleRequest(bodyJSON) {
+		sse := newSSEWriter(w)
+		streamAnthropicMessages(sse, requestModel(bodyJSON), MockLLMStep{Text: `{"title":"Verify chaos session"}`})
+		return
+	}
+	step := s.recordRequest("anthropic_messages", r, body, bodyJSON)
 	sse := newSSEWriter(w)
-	streamAnthropicMessages(sse, requestModel(body), step)
+	streamAnthropicMessages(sse, requestModel(bodyJSON), step)
 }
 
 type responsesMeta struct {

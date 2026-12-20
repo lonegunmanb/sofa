@@ -949,14 +949,13 @@ func (a *turnGateAdapter) bindSession(
 		trimmedNamespace = runtime.DefaultHostToolNamespace
 	}
 	a.mu.Lock()
+	clear(a.deniedCalls)
 	a.hostToolNamespace = trimmedNamespace
-	if len(caps.BuiltinTools) > 0 || caps.ProtocolVersion >= 2 {
+	if caps.ProtocolVersion == 2 {
 		a.manifest.Builtins = buildBuiltinManifest(turnGateAdapterConfig{
 			BuiltinTools:    caps.BuiltinTools,
 			ProtocolVersion: caps.ProtocolVersion,
 		})
-	}
-	if caps.ProtocolVersion > a.protocolVersion {
 		a.protocolVersion = caps.ProtocolVersion
 	}
 	if flusher, ok := sess.(runtime.Flusher); ok && flusher != nil {

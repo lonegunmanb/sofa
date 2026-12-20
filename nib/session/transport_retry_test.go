@@ -491,7 +491,7 @@ func TestSessionReopenerUsesLatestIDAndNotifiesOnlyOnChange(t *testing.T) {
 			t.Parallel()
 			exec, _ := newTransportRetryExecutor(t, 2, 2)
 			fresh := &transportTestSession{id: tc.freshID}
-			opener := &transportTestOpener{next: fresh, caps: runtime.Capabilities{HarnessName: "test"}}
+			opener := &transportTestOpener{next: fresh, caps: withV2TestCapabilities(runtime.Capabilities{HarnessName: "test"})}
 			var active runtime.Session
 			var opened string
 			reopen := newSessionReopener(
@@ -500,7 +500,7 @@ func TestSessionReopenerUsesLatestIDAndNotifiesOnlyOnChange(t *testing.T) {
 				runtime.SessionConfig{SessionID: "stale", ResumeSessionID: "stale-resume"},
 				"",
 				func(sessionID string, _ runtime.Capabilities) { opened = sessionID },
-				func(s runtime.Session) { active = s },
+				func(s runtime.Session) error { active = s; return nil },
 			)
 			got, err := reopen(context.Background(), "sess-1")
 			if err != nil {

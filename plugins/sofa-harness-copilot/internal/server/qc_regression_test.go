@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -40,10 +40,10 @@ func TestQCRegressionOpenSessionShimSurvivesUnaryRPC(t *testing.T) {
 	openCtxDone := make(chan struct{})
 	client := startQCInterceptingGRPCServer(t, srv, openCtxDone)
 
-	resp, err := client.OpenSession(context.Background(), &harnessv1.OpenSessionRequest{
+	resp, err := client.OpenSession(context.Background(), &harnessv2.OpenSessionRequest{
 		SessionId: "unary-qc",
 		Model:     "m",
-		Provider: &harnessv1.ProviderConfig{
+		Provider: &harnessv2.ProviderConfig{
 			Type:    "openai",
 			WireApi: "responses",
 			BaseUrl: upstream.URL + "/v1",
@@ -63,12 +63,12 @@ func TestQCRegressionOpenSessionShimSurvivesUnaryRPC(t *testing.T) {
 	modelsURL := strings.TrimRight(managed.endpoint.BaseURL, "/") + "/models"
 	assert.Equal(t, "alive", getQCResponseBody(t, modelsURL))
 
-	resumeResp, err := client.ResumeSession(context.Background(), &harnessv1.ResumeSessionRequest{SessionId: "unary-qc"})
+	resumeResp, err := client.ResumeSession(context.Background(), &harnessv2.ResumeSessionRequest{SessionId: "unary-qc"})
 	require.NoError(t, err)
 	require.Nil(t, resumeResp.GetError())
 	assert.Equal(t, "alive", getQCResponseBody(t, modelsURL))
 
-	_, err = client.CloseSession(context.Background(), &harnessv1.CloseSessionRequest{SessionId: "unary-qc"})
+	_, err = client.CloseSession(context.Background(), &harnessv2.CloseSessionRequest{SessionId: "unary-qc"})
 	require.NoError(t, err)
 	closedClient := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
 	closedResp, err := closedClient.Get(modelsURL)
@@ -85,10 +85,10 @@ func TestQCRegressionTrimmedActivationAtProductionSeam(t *testing.T) {
 		WithLookPath(func(string) (string, error) { return "/bin/copilot", nil }),
 		WithClientFactory(func(string, []string) (sdkClient, error) { return fakeClient, nil }),
 	)
-	resp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{
+	resp, err := srv.OpenSession(t.Context(), &harnessv2.OpenSessionRequest{
 		SessionId: "trimmed-qc",
 		Model:     "m",
-		Provider: &harnessv1.ProviderConfig{
+		Provider: &harnessv2.ProviderConfig{
 			Type:      " OpenAI ",
 			WireApi:   " ReSpOnSeS ",
 			Transport: " http ",
@@ -114,11 +114,11 @@ func TestQCRegressionTrimmedActivationAtProductionSeam(t *testing.T) {
 	assert.Equal(t, "responses", configs[0].Provider.WireAPI)
 	assert.Equal(t, "http", configs[0].Provider.Transport)
 
-	_, err = srv.CloseSession(t.Context(), &harnessv1.CloseSessionRequest{SessionId: "trimmed-qc"})
+	_, err = srv.CloseSession(t.Context(), &harnessv2.CloseSessionRequest{SessionId: "trimmed-qc"})
 	require.NoError(t, err)
 }
 
-func startQCInterceptingGRPCServer(t *testing.T, srv *Server, openCtxDone chan<- struct{}) harnessv1.AgentHarnessClient {
+func startQCInterceptingGRPCServer(t *testing.T, srv *Server, openCtxDone chan<- struct{}) harnessv2.AgentHarnessClient {
 	t.Helper()
 	listener := bufconn.Listen(1024 * 1024)
 	var closeOnce sync.Once
@@ -136,7 +136,7 @@ func startQCInterceptingGRPCServer(t *testing.T, srv *Server, openCtxDone chan<-
 		}
 		return handler(ctx, req)
 	}))
-	harnessv1.RegisterAgentHarnessServer(grpcServer, srv)
+	harnessv2.RegisterAgentHarnessServer(grpcServer, srv)
 	go func() { _ = grpcServer.Serve(listener) }()
 	t.Cleanup(func() {
 		grpcServer.Stop()
@@ -152,7 +152,7 @@ func startQCInterceptingGRPCServer(t *testing.T, srv *Server, openCtxDone chan<-
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
-	return harnessv1.NewAgentHarnessClient(conn)
+	return harnessv2.NewAgentHarnessClient(conn)
 }
 
 func getQCResponseBody(t *testing.T, target string) string {

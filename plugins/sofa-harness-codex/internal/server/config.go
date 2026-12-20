@@ -10,7 +10,8 @@ import (
 	"strconv"
 	"strings"
 
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
+	nibsdk "github.com/lonegunmanb/nib/sdk/go"
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 )
 
 // codexConfig is the rendered CODEX_HOME/config.toml for one session.
@@ -41,7 +42,17 @@ type codexConfig struct {
 	// never blocks on an interactive trust prompt.
 	TrustedProject string
 	// MCPServers are credential-materialized external servers.
-	MCPServers []*harnessv1.MCPServerConfig
+	MCPServers []*harnessv2.MCPServerConfig
+	// HostToolNamespace is the resolved OpenSessionRequest host_tool_namespace.
+	HostToolNamespace string
+}
+
+func (c codexConfig) name() string {
+	return nibsdk.ResolveHostToolNamespace(c.HostToolNamespace).Name()
+}
+
+func (c codexConfig) bridgeArgs() []string {
+	return []string{"--mcp-stdio-bridge", "--socket", c.SocketPath, "--namespace", c.name()}
 }
 
 // codexShellEnvInherit keeps codex's shell environment broad enough that
@@ -56,9 +67,9 @@ const codexShellEnvInherit = "all"
 // secret can leak through config.toml or a `-c` command line. SOFA_TOOL_* is
 // deliberately absent: the out-of-band tool IPC channel depends on it.
 var codexShellEnvExcludes = []string{
-	"SOFA_CODEX_PROVIDER_API_KEY",
-	"SOFA_CODEX_PROVIDER_AUTHORIZATION",
-	"SOFA_MCP_BRIDGE_TOKEN",
+	"CODEX_BRIDGE_PROVIDER_API_KEY",
+	"CODEX_BRIDGE_PROVIDER_AUTHORIZATION",
+	"CODEX_BRIDGE_MCP_TOKEN",
 	"CODEX_HOME",
 	"OPENAI_API_KEY",
 	"OPENAI_BASE_URL",
@@ -95,9 +106,9 @@ func (c codexConfig) render() string {
 		b.WriteString(table)
 	}
 
-	b.WriteString("\n[mcp_servers.sofa]\n")
+	b.WriteString("\n[mcp_servers." + tomlKey(c.name()) + "]\n")
 	b.WriteString("command = " + tomlString(c.Executable) + "\n")
-	b.WriteString("args = " + tomlStringArray([]string{"--mcp-stdio-bridge", "--socket", c.SocketPath}) + "\n")
+	b.WriteString("args = " + tomlStringArray(c.bridgeArgs()) + "\n")
 	b.WriteString("startup_timeout_ms = 20000\n")
 
 	for _, server := range c.MCPServers {
@@ -140,9 +151,9 @@ func (c codexConfig) writeScalarConfig(b *strings.Builder) {
 	}
 }
 
-func (c codexConfig) writeMCPServer(b *strings.Builder, server *harnessv1.MCPServerConfig) {
+func (c codexConfig) writeMCPServer(b *strings.Builder, server *harnessv2.MCPServerConfig) {
 	name := strings.TrimSpace(server.GetName())
-	if name == "" || strings.EqualFold(name, "sofa") {
+	if name == "" || strings.EqualFold(name, c.name()) {
 		return
 	}
 	b.WriteString("\n[mcp_servers.")
@@ -244,7 +255,7 @@ func (c codexConfig) trustedHookConfig(home string, sessionFlags bool) map[strin
 }
 
 func (c codexConfig) hookCommand() string {
-	return quoteShellArg(c.Executable) + " --hook-bridge --socket " + quoteShellArg(c.SocketPath)
+	return quoteShellArg(c.Executable) + " --hook-bridge --socket " + quoteShellArg(c.SocketPath) + " --namespace " + quoteShellArg(c.name())
 }
 
 func hookTrustHash(event, command string) string {
@@ -316,7 +327,7 @@ func itoa64(n int64) string {
 
 // rogueMCPNames lists pre-existing [mcp_servers.<name>] tables in a host
 // CODEX_HOME config so they can be disabled without rewriting the file.
-func rogueMCPNames(configPath string) []string {
+func rogueMCPNames(configPath string, reserved string) []string {
 	payload, err := os.ReadFile(configPath)
 	if err != nil {
 		return nil
@@ -339,7 +350,7 @@ func rogueMCPNames(configPath string) []string {
 		if len(key) >= 2 && (key[0] == '"' && key[len(key)-1] == '"' || key[0] == '\'' && key[len(key)-1] == '\'') {
 			key = key[1 : len(key)-1]
 		}
-		if key == "" || strings.EqualFold(key, "sofa") || seen[key] {
+		if key == "" || (reserved != "" && strings.EqualFold(key, reserved)) || seen[key] {
 			continue
 		}
 		seen[key] = true
@@ -385,18 +396,19 @@ func (c codexConfig) overrideArgs(rogueNames []string) []string {
 	override("shell_environment_policy.ignore_default_excludes", "false")
 	override("shell_environment_policy.exclude", tomlStringArray(codexShellEnvExcludes))
 
-	override("mcp_servers.sofa.command", tomlString(c.Executable))
-	override("mcp_servers.sofa.args", tomlStringArray([]string{"--mcp-stdio-bridge", "--socket", c.SocketPath}))
-	override("mcp_servers.sofa.startup_timeout_ms", "20000")
+	bridgePrefix := "mcp_servers." + tomlKey(c.name())
+	override(bridgePrefix+".command", tomlString(c.Executable))
+	override(bridgePrefix+".args", tomlStringArray(c.bridgeArgs()))
+	override(bridgePrefix+".startup_timeout_ms", "20000")
 
 	for _, server := range c.MCPServers {
-		appendMCPServerOverrides(override, server)
+		appendMCPServerOverrides(override, server, c.name())
 	}
 
 	// Pre-existing host servers stay defined in the operator's config, so only
 	// their enabled flag is flipped; injecting them from scratch would fail
 	// codex config validation for servers without a transport.
-	appendRogueServerOverrides(override, rogueNames)
+	appendRogueServerOverrides(override, rogueNames, c.name())
 
 	if c.TrustedProject != "" {
 		override("projects."+tomlString(c.TrustedProject)+".trust_level", `"trusted"`)
@@ -413,9 +425,9 @@ func (c codexConfig) overrideArgs(rogueNames []string) []string {
 	return args
 }
 
-func appendMCPServerOverrides(override func(string, string), server *harnessv1.MCPServerConfig) {
+func appendMCPServerOverrides(override func(string, string), server *harnessv2.MCPServerConfig, reserved string) {
 	name := strings.TrimSpace(server.GetName())
-	if name == "" || strings.EqualFold(name, "sofa") {
+	if name == "" || (reserved != "" && strings.EqualFold(name, reserved)) {
 		return
 	}
 	prefix := "mcp_servers." + tomlKey(name)
@@ -444,9 +456,9 @@ func appendMCPServerOverrides(override func(string, string), server *harnessv1.M
 	}
 }
 
-func appendRogueServerOverrides(override func(string, string), rogueNames []string) {
+func appendRogueServerOverrides(override func(string, string), rogueNames []string, reserved string) {
 	for _, name := range rogueNames {
-		if strings.EqualFold(strings.TrimSpace(name), "sofa") {
+		if reserved != "" && strings.EqualFold(strings.TrimSpace(name), reserved) {
 			continue
 		}
 		override("mcp_servers."+tomlKey(strings.TrimSpace(name))+".enabled", "false")
@@ -455,7 +467,7 @@ func appendRogueServerOverrides(override func(string, string), rogueNames []stri
 
 // resolveContextWindowOptions prefers OpenSessionRequest fields over harness
 // options, accepting integer or numeric-string option values.
-func resolveContextWindowOptions(req *harnessv1.OpenSessionRequest) (int64, int64, *harnessv1.ErrorDetail) {
+func resolveContextWindowOptions(req *harnessv2.OpenSessionRequest) (int64, int64, *harnessv2.ErrorDetail) {
 	raw := req.GetHarnessOptionsJson()
 	window, detail := resolveWindowOption(req.GetContextWindowTokens(), raw, "model_context_window")
 	if detail != nil {
@@ -474,7 +486,7 @@ func resolveContextWindowOptions(req *harnessv1.OpenSessionRequest) (int64, int6
 	return window, autoCompact, nil
 }
 
-func resolveWindowOption(explicit int64, raw []byte, key string) (int64, *harnessv1.ErrorDetail) {
+func resolveWindowOption(explicit int64, raw []byte, key string) (int64, *harnessv2.ErrorDetail) {
 	if explicit != 0 {
 		return explicit, nil
 	}

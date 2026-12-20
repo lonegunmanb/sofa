@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from sofa.harness.v1 import harness_pb2
+from nib_harness_sdk import harness_pb2
 
 from sofa_harness_agy.utf8_guard import dumps_utf8_bytes, sanitize_json_value, sanitize_utf8
 
@@ -46,6 +46,9 @@ class SessionOpenParams:
     mcp_servers: list[harness_pb2.MCPServerConfig]
     context_window_tokens: int = 0
     auto_compact_token_limit: int = 0
+    provider: harness_pb2.ProviderConfig | None = None
+    fork_from_session_id: str = ""
+    host_tool_namespace: str = ""
 
 
 @dataclass(slots=True)
@@ -70,8 +73,11 @@ class TurnCallbacks(Protocol):
         tool_call_id: str,
         tool_name: str,
         arguments_json: bytes,
+        *,
         tool_category: int = harness_pb2.TOOL_CATEGORY_UNSPECIFIED,
         command_preview: str = "",
+        channel: int = harness_pb2.OBSERVATION_CHANNEL_HOOK,
+        subagent_id: str = "",
     ) -> harness_pb2.PreToolUseDecision: ...
 
     async def post_tool_use(
@@ -80,8 +86,13 @@ class TurnCallbacks(Protocol):
         tool_name: str,
         succeeded: bool,
         error_message: str,
+        *,
+        channel: int = harness_pb2.OBSERVATION_CHANNEL_HOOK,
+        subagent_id: str = "",
+        arguments_json: bytes = b"",
         command_preview: str = "",
-        exit_code: int | None = None,
+        exit_code: int = 0,
+        has_exit_code: bool = False,
     ) -> str: ...
 
 
@@ -650,11 +661,6 @@ class GoogleAntigravitySession:
         self._callbacks: TurnCallbacks | None = None
         self._agent: Any = None
         self._entered = False
-        self._tool_call_names: dict[str, str] = {}
-        self._tool_command_previews: dict[str, str] = {}
-        self._active_tool_calls: list[tuple[str, str, bool]] = []
-        self._last_tool_call_id = ""
-        self._last_command_preview = ""
         self._temp_stage_root: str | None = None
 
     async def start(self) -> None:
@@ -692,9 +698,9 @@ class GoogleAntigravitySession:
             cb = self._callbacks
             if cb is None:
                 raise ToolExecutionError(f"no active TurnCallbacks for host tool {tool_name}")
-            call_id = f"tc-{uuid.uuid4().hex[:12]}"
             args_bytes = dumps_utf8_bytes(kwargs)
-            resp = await cb.invoke_host_tool(call_id, tool_name, args_bytes)
+            transport_id = f"host-invoke-{uuid.uuid4().hex}"
+            resp = await cb.invoke_host_tool(transport_id, tool_name, args_bytes)
             if resp.result_type == harness_pb2.HOST_TOOL_RESULT_TYPE_FAILURE:
                 err_text = sanitize_utf8(
                     resp.handler_error or resp.text_result_for_llm or f"host tool {tool_name} failed"
@@ -724,23 +730,22 @@ class GoogleAntigravitySession:
             cb = self._callbacks
             if cb is None:
                 return ag_types.HookResult(allow=True)
-            explicit_call_id = sanitize_utf8(call.id or "")
-            call_id = explicit_call_id or f"tc-{uuid.uuid4().hex[:12]}"
-            self._tool_call_names[call_id] = name
+            call_id = sanitize_utf8(call.id or "")
             args_bytes = dumps_utf8_bytes(call.args or {})
             tool_category, command_preview = classify_agy_tool(name, call.args)
             command_preview = sanitize_utf8(command_preview)
-            self._tool_command_previews[call_id] = command_preview
-            self._active_tool_calls.append((call_id, name, bool(explicit_call_id)))
-            self._last_tool_call_id = call_id
-            self._last_command_preview = command_preview
             decision = await cb.pre_tool_use(
-                call_id, name, args_bytes, tool_category, command_preview
+                call_id,
+                name,
+                args_bytes,
+                tool_category=tool_category,
+                command_preview=command_preview,
+                channel=harness_pb2.OBSERVATION_CHANNEL_HOOK,
             )
             if not decision.allow:
                 return ag_types.HookResult(
                     allow=False,
-                    message=sanitize_utf8(decision.deny_reason or "denied by sofa host gate"),
+                    message=sanitize_utf8(decision.deny_reason or "denied by host gate"),
                 )
             modified_args = None
             if decision.modified_arguments_json:
@@ -770,37 +775,23 @@ class GoogleAntigravitySession:
             cb = self._callbacks
             if cb is None:
                 return
-            result_call_id = sanitize_utf8(result.id or "")
-            call_id = result_call_id
-            active_index = next(
-                (
-                    idx
-                    for idx, (active_id, active_name, _) in enumerate(self._active_tool_calls)
-                    if (result_call_id and active_id == result_call_id)
-                    or active_name == name
-                ),
-                None,
-            )
-            active_id = ""
-            if active_index is not None:
-                active_id, _, had_explicit_id = self._active_tool_calls.pop(active_index)
-                if not had_explicit_id or not result_call_id:
-                    call_id = active_id
-            if not call_id:
-                call_id = self._last_tool_call_id or f"tc-{uuid.uuid4().hex[:12]}"
-            command_preview = self._tool_command_previews.pop(call_id, "")
-            if not command_preview and active_id and active_id != call_id:
-                command_preview = self._tool_command_previews.pop(active_id, "")
-            if not command_preview:
-                command_preview = self._last_command_preview
-            if call_id == self._last_tool_call_id:
-                self._last_tool_call_id = ""
-                self._last_command_preview = ""
+            call_id = sanitize_utf8(result.id or "")
+            _, command_preview = classify_agy_tool(name, {})
             err_msg = sanitize_utf8(
                 result.error or (str(result.exception) if result.exception else "")
             )
             succeeded = result.error is None and result.exception is None
-            await cb.post_tool_use(call_id, name, succeeded, err_msg, sanitize_utf8(command_preview))
+            await cb.post_tool_use(
+                call_id,
+                name,
+                succeeded,
+                err_msg,
+                channel=harness_pb2.OBSERVATION_CHANNEL_HOOK,
+                arguments_json=b"",
+                command_preview=sanitize_utf8(command_preview),
+                exit_code=0,
+                has_exit_code=False,
+            )
 
         @ag_hooks.on_tool_error
         async def _on_tool_error(exc: Exception) -> str | None:
@@ -815,10 +806,6 @@ class GoogleAntigravitySession:
             await self.start()
 
         self._callbacks = callbacks
-        self._active_tool_calls.clear()
-        self._tool_command_previews.clear()
-        self._last_tool_call_id = ""
-        self._last_command_preview = ""
         prompt = sanitize_utf8(prompt)
         message_id = sanitize_utf8(f"msg-{turn_id}")
         text_parts: list[str] = []

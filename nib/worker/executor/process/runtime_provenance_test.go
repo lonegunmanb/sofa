@@ -9,8 +9,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	nibexecutorv1 "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
-	nibexecutorv1 "github.com/lonegunmanb/sofa/pkg/nibexecutor/v1"
 )
 
 func TestRuntimeDrainDecisionsPreservesSourceProvenanceAcrossGRPC(t *testing.T) {

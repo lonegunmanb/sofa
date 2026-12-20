@@ -8,12 +8,13 @@ import (
 	"testing"
 	"time"
 
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 )
 
 // TestRogueMCPNamesReadsHostConfigReadOnly covers the anti-pollution scan: only
 // pre-existing [mcp_servers.<name>] tables are reported, the harness-owned
-// "sofa" server is never disabled, and the file is not rewritten.
+// namespace server is never disabled, a user server named "sofa" is preserved,
+// and the file is not rewritten.
 func TestRogueMCPNamesReadsHostConfigReadOnly(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.toml")
@@ -27,8 +28,11 @@ func TestRogueMCPNamesReadsHostConfigReadOnly(t *testing.T) {
 		`[mcp_servers."personal db"]`,
 		`command = "db-exporter"`,
 		"",
-		"[mcp_servers.sofa]",
+		"[mcp_servers.nib_host]",
 		`command = "/usr/local/bin/sofa-harness-codex"`,
+		"",
+		"[mcp_servers." + userSofaServerName + "]",
+		`command = "/usr/local/bin/user-sofa"`,
 		"",
 		"[projects.\"/workspace\"]",
 		`trust_level = "trusted"`,
@@ -38,13 +42,16 @@ func TestRogueMCPNamesReadsHostConfigReadOnly(t *testing.T) {
 		t.Fatalf("write host config: %v", err)
 	}
 
-	names := rogueMCPNames(path)
-	if len(names) != 2 {
-		t.Fatalf("rogueMCPNames = %v, want 2 entries", names)
+	names := rogueMCPNames(path, "nib_host")
+	if len(names) != 3 {
+		t.Fatalf("rogueMCPNames = %v, want 3 entries", names)
 	}
-	got := map[string]bool{names[0]: true, names[1]: true}
-	if !got["rogue"] || !got["personal db"] {
-		t.Fatalf("rogueMCPNames = %v, want rogue and \"personal db\"", names)
+	got := map[string]bool{}
+	for _, name := range names {
+		got[name] = true
+	}
+	if !got["rogue"] || !got["personal db"] || !got["sofa"] {
+		t.Fatalf("rogueMCPNames = %v, want rogue, \"personal db\", and user sofa", names)
 	}
 
 	after, err := os.ReadFile(path)
@@ -55,7 +62,7 @@ func TestRogueMCPNamesReadsHostConfigReadOnly(t *testing.T) {
 		t.Fatalf("host config.toml was modified by the scan:\n%s", after)
 	}
 
-	if names := rogueMCPNames(filepath.Join(dir, "missing.toml")); len(names) != 0 {
+	if names := rogueMCPNames(filepath.Join(dir, "missing.toml"), "nib_host"); len(names) != 0 {
 		t.Fatalf("rogueMCPNames(missing) = %v, want empty", names)
 	}
 }
@@ -78,8 +85,8 @@ func TestOverrideArgsDisableRogueMCPAndCarrySessionSettings(t *testing.T) {
 	for _, want := range []string{
 		`mcp_servers.rogue.enabled=false`,
 		`mcp_servers."personal db".enabled=false`,
-		`mcp_servers.sofa.command="/opt/plugins/sofa-harness-codex/linux_amd64/sofa-harness-codex"`,
-		`mcp_servers.sofa.args=["--mcp-stdio-bridge", "--socket", "/run/sofa/session.sock"]`,
+		`mcp_servers.nib_host.command="/opt/plugins/sofa-harness-codex/linux_amd64/sofa-harness-codex"`,
+		`mcp_servers.nib_host.args=["--mcp-stdio-bridge", "--socket", "/run/sofa/session.sock", "--namespace", "nib_host"]`,
 		`sandbox_mode="workspace-write"`,
 		`approval_policy="never"`,
 		`features.hooks=true`,
@@ -135,7 +142,7 @@ func TestHostModeSessionKeepsHostConfigByteIdentical(t *testing.T) {
 
 	srv := newHostModeTestServer(t)
 	store := t.TempDir()
-	req := &harnessv1.OpenSessionRequest{
+	req := &harnessv2.OpenSessionRequest{
 		SessionId:             "sess-host-login",
 		Model:                 "gpt-5.6",
 		WorkingDirectory:      store,
@@ -147,7 +154,7 @@ func TestHostModeSessionKeepsHostConfigByteIdentical(t *testing.T) {
 		t.Fatalf("OpenSession error: %s (%d)", resp.GetError().GetMessage(), resp.GetError().GetHttpStatusCode())
 	}
 	t.Cleanup(func() {
-		_, _ = srv.CloseSession(context.Background(), &harnessv1.CloseSessionRequest{SessionId: resp.GetSessionId()})
+		_, _ = srv.CloseSession(context.Background(), &harnessv2.CloseSessionRequest{SessionId: resp.GetSessionId()})
 	})
 
 	after, err := os.ReadFile(configPath)
@@ -165,7 +172,7 @@ func TestHostModeSessionKeepsHostConfigByteIdentical(t *testing.T) {
 	if !strings.Contains(string(argv), "mcp_servers.rogue.enabled=false") {
 		t.Fatalf("codex was not told to disable the rogue server; argv:\n%s", argv)
 	}
-	if !strings.Contains(string(argv), "mcp_servers.sofa.command") {
+	if !strings.Contains(string(argv), "mcp_servers.nib_host.command") {
 		t.Fatalf("host-mode session lost the sofa MCP bridge; argv:\n%s", argv)
 	}
 	if strings.Contains(string(argv), "host-login-token") {
@@ -196,13 +203,13 @@ func newHostModeTestServer(t *testing.T) *Server {
 // CODEX_HOME/config.toml. The values must come from the structured provider
 // resolution, never from re-parsing the rendered TOML table.
 func TestOverrideArgsRenderStructuredProviderFields(t *testing.T) {
-	req := &harnessv1.OpenSessionRequest{
-		Provider: &harnessv1.ProviderConfig{
+	req := &harnessv2.OpenSessionRequest{
+		Provider: &harnessv2.ProviderConfig{
 			Type:    "openai",
 			BaseUrl: "https://api.example.test/v1",
 			WireApi: "responses",
 			Headers: map[string]string{"x-extra": "1"},
-			Auth:    &harnessv1.ProviderConfig_ApiKey{ApiKey: "sk-test-only-not-a-real-key"},
+			Auth:    &harnessv2.ProviderConfig_ApiKey{ApiKey: "sk-test-only-not-a-real-key"},
 		},
 	}
 	auth, detail := resolveAuth(req, sessionOptions{ModelCatalog: "https://catalog.example.test/models.json"}, true)

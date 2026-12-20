@@ -5,7 +5,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 )
 
 func TestTruncatePreservesValidUTF8(t *testing.T) {
@@ -29,7 +29,7 @@ func TestTruncatePreservesValidUTF8(t *testing.T) {
 }
 
 func TestErrorDetailSanitizesInvalidUTF8(t *testing.T) {
-	detail := errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "open %s", "/home/\xff\xfe/codex")
+	detail := errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "open %s", "/home/\xff\xfe/codex")
 	if detail == nil {
 		t.Fatal("errorDetail returned nil")
 	}
@@ -39,7 +39,7 @@ func TestErrorDetailSanitizesInvalidUTF8(t *testing.T) {
 	if !strings.Contains(detail.GetMessage(), "open ") || !strings.Contains(detail.GetMessage(), "\uFFFD") {
 		t.Fatalf("errorDetail message = %q, want sanitized open path", detail.GetMessage())
 	}
-	if detail.GetCategory() != harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL {
+	if detail.GetCategory() != harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL {
 		t.Fatalf("errorDetail category = %v", detail.GetCategory())
 	}
 	if detail.GetHttpStatusCode() != 500 {

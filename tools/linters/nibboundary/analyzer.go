@@ -5,6 +5,10 @@
 //     nib/internal/..., and external _test packages) MUST NOT import
 //     sofa-private packages under internal/, cmd/, or tools/.
 //
+//   - Any package under github.com/lonegunmanb/sofa/nib MUST NOT import any
+//     package in the sofa module outside nib/ (including sofa/pkg/...) so the
+//     substrate is physically extractable as a standalone module.
+//
 //   - Any package under github.com/lonegunmanb/sofa/nib MUST NOT import the
 //     HCL/DAG toolchain (golden, hashicorp/hcl, zclconf/go-cty) so the
 //     substrate stays a pure Go worker runtime.
@@ -24,16 +28,18 @@ import (
 )
 
 const (
+	modulePath   = "github.com/lonegunmanb/sofa"
 	modulePrefix = "github.com/lonegunmanb/sofa/"
 	msgNIB001    = "[NIB001] nib package must not import sofa-private package %q | FIX: move shared types/helpers into nib/ or inject sofa-specific behavior via an interface."
 	msgNIB002    = "[NIB002] nib package must remain HCL/DAG-agnostic and must not import %q | FIX: move HCL/cty schema or evaluation logic to sofa/internal/ and pass pure Go DTOs or json.RawMessage into nib/."
+	msgNIB003    = "[NIB003] nib package must be standalone and must not import non-nib sofa package %q | FIX: move shared types/helpers into nib/ (including nib/pkg/...); nib/ may only import packages under github.com/lonegunmanb/sofa/nib/."
 )
 
 // Analyzer reports NIB001 violations when any nib/... package imports a
 // sofa-private package (internal/..., cmd/..., or tools/...).
 var Analyzer = &analysis.Analyzer{
 	Name: "nibboundary",
-	Doc:  "checks that nib/... packages never import sofa/internal/..., sofa/cmd/..., sofa/tools/... (NIB001), or HCL/DAG packages (NIB002)",
+	Doc:  "checks that nib/... packages never import sofa/internal/..., sofa/cmd/..., sofa/tools/... (NIB001), outer sofa non-nib packages such as sofa/pkg/... (NIB003), or HCL/DAG packages (NIB002)",
 	Run:  run,
 }
 
@@ -58,6 +64,10 @@ func run(pass *analysis.Pass) (any, error) {
 func reportImport(pass *analysis.Pass, spec *ast.ImportSpec, importPath string) {
 	if isForbiddenImport(importPath) {
 		pass.Reportf(spec.Pos(), msgNIB001, importPath)
+		return
+	}
+	if isOuterSofaImport(importPath) {
+		pass.Reportf(spec.Pos(), msgNIB003, importPath)
 		return
 	}
 	if isHCLDAGImport(importPath) {
@@ -95,7 +105,8 @@ var forbiddenRoots = []string{
 
 // isForbiddenImport reports whether importPath points to a sofa-private root
 // (internal/..., cmd/..., or tools/...). Imports under nib/ (including
-// nib/internal/...) and pkg/... are explicitly allowed.
+// nib/internal/...) are allowed here and evaluated by the outer-sofa and
+// HCL/DAG rules separately.
 func isForbiddenImport(importPath string) bool {
 	p := filepath.ToSlash(importPath)
 	rel, ok := strings.CutPrefix(p, modulePrefix)
@@ -112,6 +123,28 @@ func isForbiddenImport(importPath string) bool {
 		}
 	}
 	return false
+}
+
+// isOuterSofaImport reports whether importPath resolves to a package in the
+// sofa module that is NOT under nib/. This locks the [NIB003] standalone
+// extraction boundary: nib/... may only import github.com/lonegunmanb/sofa/nib/...
+// within its own module, never sofa/pkg/... or the bare module root. External
+// modules such as github.com/lonegunmanb/nib/sdk/go are not part of sofa and
+// remain allowed.
+func isOuterSofaImport(importPath string) bool {
+	p := filepath.ToSlash(importPath)
+	if p == modulePath || p == "sofa" {
+		return true
+	}
+	rel, ok := strings.CutPrefix(p, modulePrefix)
+	if !ok {
+		trimmed, hasSofa := strings.CutPrefix(p, "sofa/")
+		if !hasSofa {
+			return false
+		}
+		rel = trimmed
+	}
+	return rel != "nib" && !strings.HasPrefix(rel, "nib/")
 }
 
 // hclDAGRoots are the HCL/DAG toolchain roots that must never appear inside

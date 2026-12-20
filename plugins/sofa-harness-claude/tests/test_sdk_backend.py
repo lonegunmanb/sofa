@@ -9,16 +9,14 @@ import uuid
 
 import pytest
 from conftest import RecordingCallbacks, open_params, provider_config
-from sofa.harness.v1 import harness_pb2
+from nib_harness_sdk import HostToolNamespace, harness_pb2
 
 from sofa_harness_claude.auth import resolve_auth
-from sofa_harness_claude.backend import SessionNotFoundError
+from sofa_harness_claude.backend import AuthenticationError, SessionNotFoundError
 from sofa_harness_claude.sdk_backend import (
     BUILTIN_TOOL_NAMES,
-    HOST_MCP_SERVER_NAME,
-    HOST_TOOL_PREFIX,
-    READ_ONLY_DENIED_TOOLS,
     READ_TOOL_NAMES,
+    ClaudeAgentBackend,
     ClaudeAgentSession,
     _schema_from_spec,
     build_claude_runtime,
@@ -84,21 +82,51 @@ def test_model_priority_prefers_provider_wire_model():
 
 
 def test_host_tools_are_exposed_as_a_json_serializable_mcp_server():
-    _, runtime = _runtime(host_tools=[_host_tool()])
+    params, runtime = _runtime(host_tools=[_host_tool()])
+    namespace = HostToolNamespace(params.host_tool_namespace)
     servers = runtime.options.mcp_servers
-    assert HOST_MCP_SERVER_NAME in servers
+    assert namespace.namespace in servers
     # The CLI transport JSON-serializes every mcp_servers entry after stripping
     # the `instance` key, so the config must be the raw McpSdkServerConfig dict
     # and never a wrapper object around it.
-    config = servers[HOST_MCP_SERVER_NAME]
+    config = servers[namespace.namespace]
     assert config["type"] == "sdk"
-    assert config["name"] == HOST_MCP_SERVER_NAME
+    assert config["name"] == namespace.namespace
     # The SDK strips the live server object before writing --mcp-config.
     assert json.dumps({k: v for k, v in config.items() if k != "instance"})
     assert "instance" in config
-    assert runtime.host_tool_names == {f"{HOST_TOOL_PREFIX}sofa_complete_work": "sofa_complete_work"}
+    assert runtime.host_tool_names == {
+        namespace.qualify("sofa_complete_work"): "sofa_complete_work"
+    }
     assert runtime.bridge is not None
-    assert runtime.options.allowed_tools == [f"{HOST_TOOL_PREFIX}sofa_complete_work"]
+    assert runtime.options.allowed_tools == [namespace.qualify("sofa_complete_work")]
+
+
+def test_host_tool_namespace_is_dynamic_and_does_not_swallow_user_sofamcp():
+    user_sofa = harness_pb2.MCPServerConfig(
+        name="sofa",
+        http=harness_pb2.MCPHTTPTransport(url="https://example.invalid/mcp"),
+    )
+    params, runtime = _runtime(
+        host_tools=[_host_tool()],
+        host_tool_namespace="acme_ops",
+        mcp_servers=[user_sofa],
+    )
+    namespace = HostToolNamespace("acme_ops")
+    servers = runtime.options.mcp_servers
+    assert "acme_ops" in servers
+    assert "sofa" in servers
+    assert servers["sofa"]["url"] == "https://example.invalid/mcp"
+    assert runtime.host_tool_names == {
+        "mcp__acme_ops__sofa_complete_work": "sofa_complete_work"
+    }
+    assert "mcp__nib_host__sofa_complete_work" not in runtime.host_tool_names
+    assert namespace.qualify("sofa_complete_work") == "mcp__acme_ops__sofa_complete_work"
+    assert remember_default_namespace() == "nib_host"
+
+
+def remember_default_namespace() -> str:
+    return HostToolNamespace("").namespace
 
 
 def test_host_tool_schema_keeps_optional_fields_and_metadata():
@@ -132,10 +160,11 @@ def test_host_tool_schema_without_schema_stays_empty():
     assert _schema_from_spec(spec) == {"type": "object", "properties": {}}
 
 
-def test_read_only_session_denies_write_and_subagent_tools():
+def test_read_only_mode_adds_no_local_tool_denylist():
     denied = select_disallowed_tools(open_params(permission_mode="read_only"))
     for tool in ("Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "Agent", "Task"):
-        assert tool in denied, f"{tool} must be denied in QC"
+        assert tool not in denied, f"{tool} must be gated by the host, not blocked locally"
+    assert denied == ["ToolSearch"]
     assert select_disallowed_tools(open_params(permission_mode="default")) == ["ToolSearch"]
 
 
@@ -225,83 +254,75 @@ def test_powershell_classifies_as_exec_with_bounded_command_preview():
     ],
 )
 @pytest.mark.asyncio
-async def test_read_only_qc_denies_claude_2_1_mutating_tools_before_the_host(tool_name):
-    assert tool_name in READ_ONLY_DENIED_TOOLS
-    assert tool_name in select_disallowed_tools(open_params(permission_mode="read_only"))
-
+async def test_read_only_qc_forwards_mutating_tools_to_host_decision(tool_name):
     params, runtime = _runtime(permission_mode="read_only")
     session = ClaudeAgentSession("sess-qc-21", params, runtime)
-    assert session._blocks_read_only(tool_name) is True
-    callbacks = RecordingCallbacks()
+    callbacks = RecordingCallbacks(allow=False)
     session._callbacks = callbacks
 
     hook = await session._on_pre_tool_use(
         {"tool_name": tool_name, "tool_input": {"command": "mutate"}}, f"qc-{tool_name}", None
     )
     assert hook["hookSpecificOutput"]["permissionDecision"] == "deny"
-    assert callbacks.pre_calls == []
+    assert callbacks.pre_calls == [(tool_name, {"command": "mutate"})]
+    assert callbacks.pre_observations[0]["channel"] == harness_pb2.OBSERVATION_CHANNEL_HOOK
+    assert callbacks.pre_observations[0]["tool_call_id"] == f"qc-{tool_name}"
 
 
 @pytest.mark.asyncio
-async def test_read_only_session_blocks_write_tools_before_the_host():
+async def test_read_only_session_forwards_permission_channel_to_host():
     params, runtime = _runtime(permission_mode="read_only")
     session = ClaudeAgentSession("sess-1", params, runtime)
-    assert session._blocks_read_only("Write") is True
-    assert session._blocks_read_only("Bash") is True
-    # Host tools are sofa-side gated, so they are never blocked here.
-    assert session._blocks_read_only("mcp__sofa__sofa_complete_work") is False
-
-    from conftest import RecordingCallbacks
-
-    callbacks = RecordingCallbacks()
+    callbacks = RecordingCallbacks(allow=False)
     session._callbacks = callbacks
+
     hook = await session._on_pre_tool_use({"tool_name": "Write", "tool_input": {}}, "call-1", None)
     assert hook["hookSpecificOutput"]["permissionDecision"] == "deny"
-    assert callbacks.pre_calls == [], "read-only denial must not reach the sofa host"
+    assert callbacks.pre_observations[0]["channel"] == harness_pb2.OBSERVATION_CHANNEL_HOOK
 
     permission = await session._allow_after_pre_hook("Write", {"file_path": "/x"}, None)
     assert permission.behavior == "deny"
+    assert len(callbacks.pre_calls) == 2
+    assert callbacks.pre_observations[-1]["channel"] == harness_pb2.OBSERVATION_CHANNEL_PERMISSION
 
 
 @pytest.mark.asyncio
-async def test_read_only_pre_hook_never_registers_a_doomed_write_tool():
-    """A read-only deny must happen before callbacks.pre_tool_use so inFlightNonHost never grows."""
+async def test_stateless_pre_hook_does_not_deduplicate_repeated_observations():
     params, runtime = _runtime(permission_mode="read_only")
     session = ClaudeAgentSession("sess-read-only", params, runtime)
-    from conftest import RecordingCallbacks
-
     callbacks = RecordingCallbacks()
     session._callbacks = callbacks
-    for tool_name in ("Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "Agent", "Task"):
-        hook = await session._on_pre_tool_use(
-            {"tool_name": tool_name, "tool_input": {"path": "/x"}}, f"call-{tool_name}", None
+    for _ in range(2):
+        await session._on_pre_tool_use(
+            {"tool_name": "Bash", "tool_input": {"command": "ls"}}, "call-same", None
         )
-        assert hook["hookSpecificOutput"]["permissionDecision"] == "deny"
 
-    assert callbacks.pre_calls == [], "read-only denials must never reach the host pre-tool gate"
-    assert callbacks.post_calls == [], "a call that never registered has nothing to release"
+    assert callbacks.pre_calls == [("Bash", {"command": "ls"}), ("Bash", {"command": "ls"})]
+    assert len(callbacks.pre_observations) == 2
+    assert callbacks.post_calls == []
 
 
 @pytest.mark.asyncio
-async def test_subagent_mutating_tool_is_still_denied_in_read_only_mode():
+async def test_subagent_mutating_tool_is_forwarded_with_subagent_id():
     params, runtime = _runtime(permission_mode="read_only")
     session = ClaudeAgentSession("sess-subagent-qc", params, runtime)
     callbacks = RecordingCallbacks()
     session._callbacks = callbacks
 
-    hook = await session._on_pre_tool_use(
+    await session._on_pre_tool_use(
         {"tool_name": "Write", "tool_input": {"file_path": "/x"}, "agent_id": "sub-1"},
         "sub-write",
         None,
     )
 
-    assert hook["hookSpecificOutput"]["permissionDecision"] == "deny"
-    assert callbacks.pre_calls == []
+    assert callbacks.pre_calls == [("Write", {"file_path": "/x"})]
+    assert callbacks.pre_observations[0]["subagent_id"] == "sub-1"
+    assert callbacks.pre_observations[0]["channel"] == harness_pb2.OBSERVATION_CHANNEL_HOOK
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("permission_mode", ["default", "read_only"])
-async def test_subagent_read_tools_bypass_host_callbacks_and_completion(permission_mode):
+async def test_subagent_read_tools_are_forwarded_to_host_with_subagent_id(permission_mode):
     session = _tool_session(permission_mode=permission_mode)
     callbacks = RecordingCallbacks(post_context="host context must not leak")
     session._callbacks = callbacks
@@ -323,10 +344,13 @@ async def test_subagent_read_tools_bypass_host_callbacks_and_completion(permissi
     )
 
     assert pre_hook["hookSpecificOutput"]["permissionDecision"] == "allow"
-    assert post_hook == {}
-    assert failure_hook == {}
-    assert callbacks.pre_calls == []
-    assert callbacks.post_calls == []
+    assert post_hook["hookSpecificOutput"]["additionalContext"] == "host context must not leak"
+    assert failure_hook["hookSpecificOutput"]["additionalContext"] == "host context must not leak"
+    assert callbacks.pre_calls == [("Read", {"file_path": "/x"})]
+    assert callbacks.post_observations[0]["subagent_id"] == "sub-1"
+    assert callbacks.post_observations[0]["tool_call_id"] == "sub-read"
+    assert callbacks.post_observations[1]["subagent_id"] == "sub-1"
+    assert callbacks.post_observations[1]["succeeded"] is False
     assert callbacks.events == []
 
 
@@ -404,26 +428,26 @@ async def test_subagent_read_completion_is_not_emitted_in_event_stream():
     )
 
     completes = _events(callbacks, KIND_TOOL_COMPLETE)
-    assert [event.tool_call_id for event in completes] == [
+    assert {event.tool_call_id for event in completes} == {
         "toolu_parent_read",
+        "toolu_sub_read",
         "toolu_sub_write",
-    ]
+    }
     starts = _events(callbacks, KIND_TOOL_START)
     assert {event.tool_call_id for event in starts} == {
         "toolu_parent_read",
         "toolu_sub_read",
         "toolu_sub_write",
     }
+    model_steps = _events(callbacks, KIND_MODEL_STEP_STARTED)
+    assert len(model_steps) == 1
 
 
 @pytest.mark.asyncio
-async def test_can_use_tool_denial_releases_a_call_registered_by_pre_tool_use():
-    """When PreToolUse registered a host reservation, a later can_use_tool deny must release it."""
+async def test_can_use_tool_permission_channel_honors_host_denial_without_local_release():
     params, runtime = _runtime()
     session = ClaudeAgentSession("sess-release", params, runtime)
-    from conftest import RecordingCallbacks
-
-    callbacks = RecordingCallbacks()
+    callbacks = RecordingCallbacks(allow=True)
     session._callbacks = callbacks
     hook = await session._on_pre_tool_use(
         {"tool_name": "Bash", "tool_input": {"command": "ls"}}, "tool-1", None
@@ -431,10 +455,13 @@ async def test_can_use_tool_denial_releases_a_call_registered_by_pre_tool_use():
     assert hook["hookSpecificOutput"]["permissionDecision"] == "allow"
     assert callbacks.pre_calls == [("Bash", {"command": "ls"})]
 
-    session._params.permission_mode = "read_only"
-    permission = await session._allow_after_pre_hook("Bash", {"command": "ls"}, None)
+    callbacks._allow = False
+    context = type("Ctx", (), {"tool_use_id": "tool-1"})()
+    permission = await session._allow_after_pre_hook("Bash", {"command": "ls"}, context)
     assert permission.behavior == "deny"
-    assert callbacks.post_calls == [("Bash", False, "read-only QC session blocks write tools")]
+    assert callbacks.post_calls == []
+    assert callbacks.pre_observations[-1]["channel"] == harness_pb2.OBSERVATION_CHANNEL_PERMISSION
+    assert callbacks.pre_observations[-1]["tool_call_id"] == "tool-1"
 
 
 @pytest.mark.asyncio
@@ -454,18 +481,26 @@ async def test_pre_tool_use_forwards_host_decision_with_deny_reason():
 
 @pytest.mark.asyncio
 async def test_host_tool_names_skip_hooks_to_avoid_double_interception():
-    _, runtime = _runtime(host_tools=[_host_tool()])
-    params = open_params(provider=provider_config(bearer="sk-ant-secret"), host_tools=[_host_tool()])
+    host = _host_tool()
+    _, runtime = _runtime(host_tools=[host], host_tool_namespace="acme_ops")
+    params = open_params(
+        provider=provider_config(bearer="sk-ant-secret"),
+        host_tools=[host],
+        host_tool_namespace="acme_ops",
+    )
     session = ClaudeAgentSession("sess-3", params, runtime)
     from conftest import RecordingCallbacks
 
     callbacks = RecordingCallbacks()
     session._callbacks = callbacks
-    assert session._should_skip_hook("mcp__sofa__sofa_complete_work") is True
-    await session._on_pre_tool_use({"tool_name": "mcp__sofa__sofa_complete_work", "tool_input": {}}, "c", None)
-    await session._on_post_tool_use({"tool_name": "mcp__sofa__sofa_complete_work"}, "c", None)
+    qualified = HostToolNamespace("acme_ops").qualify("sofa_complete_work")
+    assert session._should_skip_hook(qualified) is True
+    assert session._should_skip_hook("mcp__nib_host__sofa_complete_work") is False
+    await session._on_pre_tool_use({"tool_name": qualified, "tool_input": {}}, "c", None)
+    await session._on_post_tool_use({"tool_name": qualified}, "c", None)
     assert callbacks.pre_calls == []
     assert callbacks.post_calls == []
+    assert callbacks.events == []
 
 
 @pytest.mark.asyncio
@@ -482,6 +517,10 @@ async def test_host_tool_bridge_routes_to_active_turn_callbacks():
     assert result["is_error"] is False
     assert "step" in result["content"][0]["text"]
     assert callbacks.host_calls == [("sofa_checkpoint", {"completed": ["a"]})]
+    assert callbacks.host_call_ids == [""]
+    assert callbacks.pre_calls == []
+    assert callbacks.post_calls == []
+    assert callbacks.events == []
 
     session._bridge.bind(None)
     unbound = await handler({})
@@ -489,22 +528,27 @@ async def test_host_tool_bridge_routes_to_active_turn_callbacks():
 
 
 @pytest.mark.asyncio
-async def test_post_tool_use_failure_reports_error_to_host():
+async def test_post_tool_use_failure_reports_error_to_host_without_emitting_events():
     params = open_params(provider=provider_config(bearer="sk-ant-secret"))
     _, runtime = _runtime()
     session = ClaudeAgentSession("sess-5", params, runtime)
-    from conftest import RecordingCallbacks
-
     callbacks = RecordingCallbacks()
     session._callbacks = callbacks
     await session._on_post_tool_use_failure(
-        {"tool_name": "Bash", "error": "boom sk-ant-api03-REALSECRETVALUE00"}, "c9", None
+        {"tool_name": "Bash", "tool_input": {"command": "x"}, "error": "boom sk-ant-api03-REALSECRETVALUE00"},
+        "c9",
+        None,
     )
     assert callbacks.post_calls == [("Bash", False, "boom [REDACTED]")]
+    assert callbacks.post_observations[0]["channel"] == harness_pb2.OBSERVATION_CHANNEL_HOOK
+    assert callbacks.post_observations[0]["arguments_json"]
+    assert callbacks.events == []
 
 
-def test_restore_host_tool_name_strips_the_sdk_prefix():
-    assert restore_host_tool_name("mcp__sofa__sofa_request_decision") == "sofa_request_decision"
+def test_restore_host_tool_name_uses_the_dynamic_namespace():
+    assert restore_host_tool_name("mcp__nib_host__sofa_request_decision") == "sofa_request_decision"
+    assert restore_host_tool_name("mcp__acme__sofa_request_decision", "acme") == "sofa_request_decision"
+    assert restore_host_tool_name("mcp__legacy__sofa_request_decision", "acme") == "mcp__legacy__sofa_request_decision"
     assert restore_host_tool_name("Bash") == "Bash"
 
 
@@ -590,6 +634,7 @@ KIND_TOOL_COMPLETE = harness_pb2.SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE
 KIND_SHELL_OUTPUT = harness_pb2.SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT
 KIND_CONTEXT_PRESSURE = harness_pb2.SESSION_EVENT_KIND_CONTEXT_PRESSURE
 KIND_COMPACTION_COMPLETED = harness_pb2.SESSION_EVENT_KIND_COMPACTION_COMPLETED
+KIND_MODEL_STEP_STARTED = harness_pb2.SESSION_EVENT_KIND_MODEL_STEP_STARTED
 
 
 def _assistant_with_usage(*, usage, parent_tool_use_id=None):
@@ -1015,9 +1060,20 @@ class _HostReconcileCallbacks(RecordingCallbacks):
         self._completed: set[str] = set()
         self._advisories = dict(advisories or {})
 
-    async def post_tool_use(self, tool_call_id, tool_name, succeeded, error_message):
+    async def post_tool_use(
+        self, tool_call_id, tool_name, succeeded, error_message, **kwargs
+    ):
         self.order.append(("post_ack", tool_call_id))
         self.post_calls.append((tool_name, succeeded, error_message))
+        self.post_observations.append(
+            {
+                "tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+                "succeeded": succeeded,
+                "error_message": error_message,
+                **kwargs,
+            }
+        )
         self._completed.add(tool_call_id)
         return self._advisories.pop(tool_call_id, "")
 
@@ -1048,8 +1104,18 @@ async def test_post_tool_ack_precedes_complete_event_and_preserves_one_time_advi
             "additionalContext": "budget tail",
         }
     }
-    assert callbacks.order == [("post_ack", "toolu_read"), ("complete", "toolu_read")]
+    assert callbacks.order == [("post_ack", "toolu_read")]
     assert callbacks.post_calls == [("Read", True, "")]
+    assert callbacks.post_observations[0]["channel"] == harness_pb2.OBSERVATION_CHANNEL_HOOK
+    await session._consume(
+        _StreamClient(_user_message(_tool_result("toolu_read", "contents"))), callbacks
+    )
+    assert callbacks.order == [
+        ("post_ack", "toolu_read"),
+        ("post_ack", "toolu_read"),
+        ("complete", "toolu_read"),
+    ]
+    assert callbacks.post_observations[-1]["channel"] == harness_pb2.OBSERVATION_CHANNEL_STREAM
 
 
 @pytest.mark.asyncio
@@ -1070,8 +1136,20 @@ async def test_failed_post_tool_ack_precedes_complete_event_and_returns_context(
             "additionalContext": "read quota low [REDACTED]",
         }
     }
-    assert callbacks.order == [("post_ack", "toolu_fail"), ("complete", "toolu_fail")]
+    assert callbacks.order == [("post_ack", "toolu_fail")]
     assert callbacks.post_calls == [("Bash", False, "exit status 1")]
+    assert callbacks.post_observations[0]["channel"] == harness_pb2.OBSERVATION_CHANNEL_HOOK
+    await session._consume(
+        _StreamClient(
+            _user_message(_tool_result("toolu_fail", "exit status 1", is_error=True))
+        ),
+        callbacks,
+    )
+    assert callbacks.order == [
+        ("post_ack", "toolu_fail"),
+        ("post_ack", "toolu_fail"),
+        ("complete", "toolu_fail"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -1090,7 +1168,6 @@ async def test_bash_tool_emits_start_complete_and_shell_output():
 
     starts = _events(callbacks, KIND_TOOL_START)
     completes = _events(callbacks, KIND_TOOL_COMPLETE)
-    shells = _events(callbacks, KIND_SHELL_OUTPUT)
     assert len(starts) == 1
     assert starts[0].tool_call_id == "toolu_bash"
     assert starts[0].tool_name == "Bash"
@@ -1098,9 +1175,20 @@ async def test_bash_tool_emits_start_complete_and_shell_output():
     assert json.loads(starts[0].arguments_json) == {"command": "ls -la"}
     assert len(completes) == 1
     assert completes[0].tool_call_id == "toolu_bash"
-    assert completes[0].tool_name == "Bash"
+    assert completes[0].tool_name == ""
     assert "file.txt" in completes[0].text
     assert completes[0].error_message == ""
+    assert _events(callbacks, KIND_SHELL_OUTPUT) == []
+    await session._on_post_tool_use(
+        {
+            "tool_name": "Bash",
+            "tool_input": {"command": "ls -la"},
+            "tool_response": {"stdout": "total 0\nfile.txt\n"},
+        },
+        "toolu_bash",
+        None,
+    )
+    shells = _events(callbacks, KIND_SHELL_OUTPUT)
     assert len(shells) == 1
     assert shells[0].tool_call_id == "toolu_bash"
     assert shells[0].tool_name == "Bash"
@@ -1139,41 +1227,66 @@ async def test_read_tool_start_summarizes_the_file_path_and_truncates_results():
 
 
 @pytest.mark.asyncio
-async def test_bash_shell_output_is_not_duplicated_when_the_hook_already_completed():
+async def test_stateless_hooks_and_stream_forward_observations_without_local_dedupe():
     session = _tool_session()
     callbacks = RecordingCallbacks()
     session._callbacks = callbacks
-    await session._consume(_StreamClient(_assistant(_tool_use("toolu_hook", "Bash", {"command": "echo hi"}))), callbacks)
-    # Hook path observes the same tool_use_id (start and complete) ...
-    await session._on_pre_tool_use({"tool_name": "Bash", "tool_input": {"command": "echo hi"}}, "toolu_hook", None)
+    await session._consume(
+        _StreamClient(_assistant(_tool_use("toolu_hook", "Bash", {"command": "echo hi"}))),
+        callbacks,
+    )
+    # Hook and stream channels both forward their observations to the host;
+    # local dedupe is deliberately absent (TurnGate owns reconciliation).
+    await session._on_pre_tool_use(
+        {"tool_name": "Bash", "tool_input": {"command": "echo hi"}}, "toolu_hook", None
+    )
     await session._on_post_tool_use(
-        {"tool_name": "Bash", "tool_input": {"command": "echo hi"}, "tool_response": {"stdout": "hi\n"}},
+        {
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo hi"},
+            "tool_response": {"stdout": "hi\n"},
+        },
         "toolu_hook",
         None,
     )
-    # ... and the later message-stream ToolResultBlock must be deduped.
     await session._consume(_StreamClient(_user_message(_tool_result("toolu_hook", "hi\n"))), callbacks)
 
     assert len(_events(callbacks, KIND_TOOL_START)) == 1
     assert len(_events(callbacks, KIND_TOOL_COMPLETE)) == 1
     assert len(_events(callbacks, KIND_SHELL_OUTPUT)) == 1
+    assert [obs["channel"] for obs in callbacks.pre_observations] == [
+        harness_pb2.OBSERVATION_CHANNEL_STREAM,
+        harness_pb2.OBSERVATION_CHANNEL_HOOK,
+    ]
+    assert [obs["channel"] for obs in callbacks.post_observations] == [
+        harness_pb2.OBSERVATION_CHANNEL_HOOK,
+        harness_pb2.OBSERVATION_CHANNEL_STREAM,
+    ]
 
 
 @pytest.mark.asyncio
-async def test_post_tool_use_failure_emits_complete_with_error_message():
+async def test_stream_tool_result_error_emits_complete_with_error_message():
     session = _tool_session()
     callbacks = RecordingCallbacks()
     session._callbacks = callbacks
-    await session._on_pre_tool_use({"tool_name": "Read", "tool_input": {"file_path": "/tmp/x"}}, "toolu_fail", None)
-    await session._on_post_tool_use_failure(
-        {"tool_name": "Read", "error": "cannot read sk-ant-api03-REALSECRETVALUE00"}, "toolu_fail", None
+    await session._consume(
+        _StreamClient(
+            _assistant(_tool_use("toolu_fail", "Read", {"file_path": "/tmp/x"})),
+            _user_message(
+                _tool_result("toolu_fail", "cannot read sk-ant-api03-REALSECRETVALUE00", is_error=True)
+            ),
+        ),
+        callbacks,
     )
 
     completes = _events(callbacks, KIND_TOOL_COMPLETE)
     assert len(completes) == 1
-    assert completes[0].tool_name == "Read"
+    assert completes[0].tool_call_id == "toolu_fail"
+    assert completes[0].tool_name == ""
     assert completes[0].error_message == "cannot read [REDACTED]"
     assert completes[0].text == ""
+    assert callbacks.post_observations[-1]["channel"] == harness_pb2.OBSERVATION_CHANNEL_STREAM
+    assert callbacks.post_observations[-1]["succeeded"] is False
     assert _events(callbacks, KIND_SHELL_OUTPUT) == []
 
 
@@ -1184,17 +1297,19 @@ async def test_host_mcp_tool_emits_restored_start_and_complete_once():
     callbacks = RecordingCallbacks(host_result='{"ok":true}')
     session._callbacks = callbacks
     session._bridge.bind(callbacks)
-    # The CLI first streams the assistant ToolUseBlock ...
-    await session._consume(
-        _StreamClient(_assistant(_tool_use("toolu_host", "mcp__sofa__sofa_checkpoint", {"completed": ["a"]}))),
-        callbacks,
-    )
-    # ... then invokes the in-process MCP handler, which has no tool_use_id of its own.
+    # The CLI first streams the assistant ToolUseBlock, then invokes the
+    # in-process MCP handler (which has no tool_use_id of its own), and the
+    # tool result block arrives in the same response stream.
     handler = session._bridge.make_handler("sofa_checkpoint")
     result = await handler({"completed": ["a"]})
     assert result["is_error"] is False
-    # ... and the tool result block arrives afterwards.
-    await session._consume(_StreamClient(_user_message(_tool_result("toolu_host", '{"ok":true}'))), callbacks)
+    await session._consume(
+        _StreamClient(
+            _assistant(_tool_use("toolu_host", "mcp__nib_host__sofa_checkpoint", {"completed": ["a"]})),
+            _user_message(_tool_result("toolu_host", '{"ok":true}')),
+        ),
+        callbacks,
+    )
 
     starts = _events(callbacks, KIND_TOOL_START)
     completes = _events(callbacks, KIND_TOOL_COMPLETE)
@@ -1204,8 +1319,14 @@ async def test_host_mcp_tool_emits_restored_start_and_complete_once():
     assert "completed" in starts[0].text
     assert len(completes) == 1
     assert completes[0].tool_call_id == "toolu_host"
-    assert completes[0].tool_name == "sofa_checkpoint"
+    assert completes[0].tool_name == ""
     assert completes[0].error_message == ""
+    # v2 forbids PreToolUse/PostToolUse RPCs for registered host tools.
+    assert [
+        obs
+        for obs in callbacks.post_observations
+        if obs["channel"] == harness_pb2.OBSERVATION_CHANNEL_STREAM
+    ] == []
     assert _events(callbacks, KIND_SHELL_OUTPUT) == []
 
 
@@ -1226,7 +1347,10 @@ async def test_host_mcp_tool_failure_carries_handler_error():
     session._callbacks = callbacks
     session._bridge.bind(callbacks)
     await session._consume(
-        _StreamClient(_assistant(_tool_use("toolu_host_fail", "mcp__sofa__sofa_complete_work", {"summary": "s"}))),
+        _StreamClient(
+            _assistant(_tool_use("toolu_host_fail", "mcp__nib_host__sofa_complete_work", {"summary": "s"})),
+            _user_message(_tool_result("toolu_host_fail", "handler exploded", is_error=True)),
+        ),
         callbacks,
     )
     handler = session._bridge.make_handler("sofa_complete_work")
@@ -1260,12 +1384,22 @@ async def test_tool_events_scrub_commands_arguments_and_output():
 
     start = _events(callbacks, KIND_TOOL_START)[0]
     complete = _events(callbacks, KIND_TOOL_COMPLETE)[0]
-    shell = _events(callbacks, KIND_SHELL_OUTPUT)[0]
     assert "sup3rsecretvalue" not in start.text
     assert "[REDACTED]" in start.text
     assert "sup3rsecretvalue" not in start.arguments_json.decode()
     assert "sup3rsecretvalue" not in complete.text
+    await session._on_post_tool_use(
+        {
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo sup3rsecretvalue"},
+            "tool_response": {"stdout": "sup3rsecretvalue\n"},
+        },
+        "toolu_secret",
+        None,
+    )
+    shell = _events(callbacks, KIND_SHELL_OUTPUT)[0]
     assert "sup3rsecretvalue" not in shell.text
+    assert "[REDACTED]" in shell.text
 
 
 @pytest.mark.asyncio
@@ -1283,19 +1417,32 @@ async def test_bash_shell_output_is_truncated():
         ),
         callbacks,
     )
+    assert _events(callbacks, KIND_SHELL_OUTPUT) == []
+    await session._on_post_tool_use(
+        {
+            "tool_name": "Bash",
+            "tool_input": {"command": "cat big"},
+            "tool_response": {"stdout": output},
+        },
+        "toolu_long",
+        None,
+    )
     shell = _events(callbacks, KIND_SHELL_OUTPUT)[0]
     assert len(shell.text) <= TOOL_SHELL_OUTPUT_MAX_CHARS
 
 
 @pytest.mark.asyncio
-async def test_host_mcp_retry_reuses_the_announced_tool_use_id():
+async def test_host_mcp_retry_never_forges_tool_ids_or_local_events():
     host = _host_tool("sofa_checkpoint")
     session = _tool_session(host_tools=[host])
     callbacks = RecordingCallbacks()
     session._callbacks = callbacks
     session._bridge.bind(callbacks)
     await session._consume(
-        _StreamClient(_assistant(_tool_use("toolu_retry", "mcp__sofa__sofa_checkpoint", {"completed": ["a"]}))),
+        _StreamClient(
+            _assistant(_tool_use("toolu_retry", "mcp__nib_host__sofa_checkpoint", {"completed": ["a"]})),
+            _user_message(_tool_result("toolu_retry", '{"ok":true}')),
+        ),
         callbacks,
     )
     handler = session._bridge.make_handler("sofa_checkpoint")
@@ -1307,6 +1454,7 @@ async def test_host_mcp_retry_reuses_the_announced_tool_use_id():
     assert len(starts) == 1 and len(completes) == 1
     assert starts[0].tool_call_id == "toolu_retry"
     assert completes[0].tool_call_id == "toolu_retry"
+    assert callbacks.host_call_ids == ["", ""]
 
 
 # ------------------------------------------------------------------------- bundler
@@ -1661,3 +1809,149 @@ async def test_fork_handshake_failure_is_session_not_found_and_closes_the_proxy(
 
 def proxy_closed(proxies: list[_FakeProxy]) -> bool:
     return bool(proxies) and all(proxy.closed for proxy in proxies)
+
+
+@pytest.mark.asyncio
+async def test_credentialless_auto_open_defers_401_until_first_turn():
+    backend = ClaudeAgentBackend(is_container_fn=ALWAYS_CONTAINER)
+    params = open_params()
+
+    session_id, resumed, session = await backend.open_session(params)
+
+    assert session_id
+    assert resumed is False
+    with pytest.raises(AuthenticationError, match="credentials"):
+        await session.run_turn("turn-1", "hello", RecordingCallbacks())
+
+
+@pytest.mark.asyncio
+async def test_explicit_provider_mode_never_defers_missing_credentials():
+    backend = ClaudeAgentBackend(is_container_fn=ALWAYS_CONTAINER)
+    params = open_params(harness_options={"auth_mode": "provider"})
+
+    with pytest.raises(AuthenticationError, match="credentials"):
+        await backend.open_session(params)
+
+
+@pytest.mark.asyncio
+async def test_permission_observation_forwards_sdk_agent_id():
+    import claude_agent_sdk as sdk
+
+    session = _tool_session()
+    callbacks = RecordingCallbacks(allow=True)
+    session._callbacks = callbacks
+    context = sdk.ToolPermissionContext(tool_use_id="toolu_perm", agent_id="agent-sub-1")
+    await session._allow_after_pre_hook("Bash", {"command": "ls"}, context)
+    observation = callbacks.pre_observations[-1]
+    assert observation["tool_call_id"] == "toolu_perm"
+    assert observation["channel"] == harness_pb2.OBSERVATION_CHANNEL_PERMISSION
+    assert observation["subagent_id"] == "agent-sub-1"
+
+
+@pytest.mark.asyncio
+async def test_host_mcp_tool_result_emits_zero_non_host_post_frames():
+    session = _tool_session(host_tools=[_host_tool()])
+    callbacks = RecordingCallbacks()
+    session._callbacks = callbacks
+    await session._consume(
+        _StreamClient(
+            _assistant(_tool_use("toolu_host_2", "mcp__nib_host__sofa_complete_work", {"summary": "done"})),
+            _user_message(_tool_result("toolu_host_2", '{"ok":true}')),
+        ),
+        callbacks,
+    )
+    stream_posts = [
+        obs
+        for obs in callbacks.post_observations
+        if obs["channel"] == harness_pb2.OBSERVATION_CHANNEL_STREAM
+    ]
+    assert stream_posts == []
+    assert [obs for obs in callbacks.pre_observations if obs["tool_call_id"] == "toolu_host_2"] == []
+
+
+@pytest.mark.asyncio
+async def test_concurrent_host_tool_invocations_are_serialized_and_paired():
+    session = _tool_session(host_tools=[_host_tool("one"), _host_tool("two")])
+    active = 0
+    max_active = 0
+
+    class _SlowCallbacks(RecordingCallbacks):
+        async def invoke_host_tool(self, tool_call_id, tool_name, arguments_json):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            try:
+                await __import__("asyncio").sleep(0.02)
+                return harness_pb2.InvokeHostToolResponse(
+                    text_result_for_llm=f"result-for-{tool_name}"
+                )
+            finally:
+                active -= 1
+
+    callbacks = _SlowCallbacks()
+    session._callbacks = callbacks
+    session._bridge.callbacks = callbacks
+    import asyncio
+    handler_one = session._bridge.make_handler("one")
+    handler_two = session._bridge.make_handler("two")
+    result_one, result_two = await asyncio.gather(
+        handler_one({"x": 1}),
+        handler_two({"x": 2}),
+    )
+    assert max_active == 1
+    assert "result-for-one" in json.dumps(result_one)
+    assert "result-for-two" in json.dumps(result_two)
+
+
+def test_external_mcp_server_cannot_shadow_host_tool_namespace():
+    def _mcp(name: str):
+        config = harness_pb2.MCPServerConfig()
+        config.name = name
+        config.http.url = "https://example.test/mcp"
+        return config
+
+    with pytest.raises(ValueError, match="nib_host"):
+        _runtime(host_tools=[_host_tool()], mcp_servers=[_mcp("nib_host")])
+
+    with pytest.raises(ValueError, match="acme_ops"):
+        _runtime(
+            host_tools=[_host_tool()],
+            host_tool_namespace="acme_ops",
+            mcp_servers=[_mcp("acme_ops")],
+        )
+
+    params, runtime = _runtime(host_tools=[_host_tool()], mcp_servers=[_mcp("other_server")])
+    assert "nib_host" in runtime.options.mcp_servers
+    assert "other_server" in runtime.options.mcp_servers
+
+
+@pytest.mark.asyncio
+async def test_observation_argument_redaction_handles_json_escaped_registered_values():
+    from sofa_harness_claude.scrub import REDACTED, Scrubber
+
+    secret = 'se"cr\\etvalue'
+    scrubber = Scrubber()
+    scrubber.register(secret)
+    session = _tool_session(scrubber=scrubber)
+    callbacks = RecordingCallbacks()
+    session._callbacks = callbacks
+
+    import claude_agent_sdk as sdk
+
+    context = sdk.ToolPermissionContext(tool_use_id="toolu_esc", agent_id="")
+    await session._allow_after_pre_hook("Bash", {"command": f"echo {secret}"}, context)
+    permission_args = callbacks.pre_calls[-1][1]
+    assert secret not in json.dumps(permission_args)
+    assert REDACTED in permission_args["command"]
+
+    await session._consume(
+        _StreamClient(
+            _assistant(_tool_use("toolu_esc2", "Bash", {"command": f"echo {secret}"})),
+            _user_message(_tool_result("toolu_esc2", "ok")),
+        ),
+        callbacks,
+    )
+    assert callbacks.pre_observations[-1]["channel"] == harness_pb2.OBSERVATION_CHANNEL_STREAM
+    stream_args = callbacks.pre_calls[-1][1]
+    assert secret not in json.dumps(stream_args)
+    assert REDACTED in stream_args["command"]

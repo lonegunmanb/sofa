@@ -8,28 +8,26 @@ import (
 	"time"
 	"unicode/utf8"
 
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 	"github.com/lonegunmanb/sofa-harness-codex/internal/appserver"
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 )
 
 func newObservabilitySession(t *testing.T, secrets ...string) (*session, *fakeStream) {
 	t.Helper()
 	stream := newFakeStream(context.Background())
-	return &session{
+	sess := &session{
 		server:             New(WithClock(func() time.Time { return time.Unix(1700000000, 0) })),
 		id:                 "thread-observability",
 		stream:             stream,
 		scrubber:           newSecretScrubber(secrets),
 		toolNames:          map[string]string{},
 		toolOutputStreamed: map[string]bool{},
-		hookSeen:           map[string]bool{},
-		hookMissingWarned:  map[string]bool{},
-		hookPosted:         map[string]bool{},
-		hookDeclined:       map[string]bool{},
-	}, stream
+	}
+	startTestTurn(t, sess, stream, "turn-observability")
+	return sess, stream
 }
 
-func nextSessionEvent(t *testing.T, stream *fakeStream) *harnessv1.SessionEvent {
+func nextSessionEvent(t *testing.T, stream *fakeStream) *harnessv2.SessionEvent {
 	t.Helper()
 	deadline := time.After(2 * time.Second)
 	for {
@@ -112,7 +110,6 @@ func TestCommandExecutionStartedRendersReadableCommandAndArguments(t *testing.T)
 		t.Run(tt.name, func(t *testing.T) {
 			sess, stream := newObservabilitySession(t)
 			id := "call-command"
-			sess.hookSeen[id] = true
 			sess.handleItem(true, appserver.ThreadItem{
 				ID:      id,
 				Type:    "commandExecution",
@@ -122,7 +119,7 @@ func TestCommandExecutionStartedRendersReadableCommandAndArguments(t *testing.T)
 			})
 
 			event := nextSessionEvent(t, stream)
-			if event.GetKind() != harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START {
+			if event.GetKind() != harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START {
 				t.Fatalf("kind = %v, want TOOL_EXECUTION_START", event.GetKind())
 			}
 			if event.GetToolName() != "shell" || event.GetToolCallId() != id {
@@ -148,14 +145,13 @@ func TestCommandOutputDeltaBecomesScrubbedShellOutput(t *testing.T) {
 	const secret = "sk-live-command-secret-1234567890"
 	sess, stream := newObservabilitySession(t, secret)
 	id := "call-output"
-	sess.hookSeen[id] = true
 	sess.handleItem(true, appserver.ThreadItem{
 		ID:      id,
 		Type:    "commandExecution",
 		Command: json.RawMessage(`["echo","hi"]`),
 		Status:  "inProgress",
 	})
-	if event := nextSessionEvent(t, stream); event.GetKind() != harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START {
+	if event := nextSessionEvent(t, stream); event.GetKind() != harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START {
 		t.Fatalf("first event = %v, want start", event.GetKind())
 	}
 
@@ -166,7 +162,7 @@ func TestCommandOutputDeltaBecomesScrubbedShellOutput(t *testing.T) {
 	sess.handleNotification(appserver.Notification{Method: "item/commandExecution/outputDelta", Params: params})
 
 	event := nextSessionEvent(t, stream)
-	if event.GetKind() != harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT {
+	if event.GetKind() != harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT {
 		t.Fatalf("kind = %v, want TOOL_SHELL_OUTPUT", event.GetKind())
 	}
 	if event.GetToolCallId() != id || event.GetToolName() != "shell" {
@@ -189,7 +185,7 @@ func TestFileChangeOutputDeltaUsesApplyPatchToolWhenStartWasMissed(t *testing.T)
 	sess.handleNotification(appserver.Notification{Method: "item/fileChange/outputDelta", Params: params})
 
 	event := nextSessionEvent(t, stream)
-	if event.GetKind() != harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT {
+	if event.GetKind() != harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT {
 		t.Fatalf("kind = %v, want TOOL_SHELL_OUTPUT", event.GetKind())
 	}
 	if event.GetToolCallId() != "file-call" || event.GetToolName() != "apply_patch" {
@@ -203,17 +199,16 @@ func TestFileChangeOutputDeltaUsesApplyPatchToolWhenStartWasMissed(t *testing.T)
 func TestCommandCompletionReportsExitCodeWithoutDuplicateAggregatedOutput(t *testing.T) {
 	sess, stream := newObservabilitySession(t)
 	id := "call-exit"
-	sess.hookSeen[id] = true
 	sess.handleItem(true, appserver.ThreadItem{
 		ID: id, Type: "commandExecution", Command: json.RawMessage(`["false"]`), Status: "inProgress",
 	})
-	if event := nextSessionEvent(t, stream); event.GetKind() != harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START {
+	if event := nextSessionEvent(t, stream); event.GetKind() != harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START {
 		t.Fatalf("first event = %v", event.GetKind())
 	}
 
 	delta, _ := json.Marshal(map[string]any{"itemId": id, "delta": "already streamed\n"})
 	sess.handleNotification(appserver.Notification{Method: "item/commandExecution/outputDelta", Params: delta})
-	if event := nextSessionEvent(t, stream); event.GetKind() != harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT {
+	if event := nextSessionEvent(t, stream); event.GetKind() != harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT {
 		t.Fatalf("delta event = %v", event.GetKind())
 	}
 
@@ -226,7 +221,7 @@ func TestCommandCompletionReportsExitCodeWithoutDuplicateAggregatedOutput(t *tes
 	})
 
 	complete := nextSessionEvent(t, stream)
-	if complete.GetKind() != harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE {
+	if complete.GetKind() != harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE {
 		t.Fatalf("completion kind = %v (aggregated output was duplicated?)", complete.GetKind())
 	}
 	if !strings.Contains(complete.GetErrorMessage(), "exit code 1") {
@@ -241,11 +236,10 @@ func TestCommandCompletionReportsExitCodeWithoutDuplicateAggregatedOutput(t *tes
 func TestCommandCompletionFallsBackToAggregatedOutputOnlyWhenNoDeltaWasStreamed(t *testing.T) {
 	sess, stream := newObservabilitySession(t)
 	id := "call-fallback"
-	sess.hookSeen[id] = true
 	sess.handleItem(true, appserver.ThreadItem{
 		ID: id, Type: "commandExecution", Command: json.RawMessage(`["make"]`), Status: "inProgress",
 	})
-	if event := nextSessionEvent(t, stream); event.GetKind() != harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START {
+	if event := nextSessionEvent(t, stream); event.GetKind() != harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START {
 		t.Fatalf("first event = %v", event.GetKind())
 	}
 
@@ -256,14 +250,14 @@ func TestCommandCompletionFallsBackToAggregatedOutputOnlyWhenNoDeltaWasStreamed(
 	})
 
 	output := nextSessionEvent(t, stream)
-	if output.GetKind() != harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT {
+	if output.GetKind() != harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT {
 		t.Fatalf("fallback event = %v, want TOOL_SHELL_OUTPUT", output.GetKind())
 	}
 	if output.GetText() != aggregate {
 		t.Fatalf("fallback text = %q, want %q", output.GetText(), aggregate)
 	}
 	complete := nextSessionEvent(t, stream)
-	if complete.GetKind() != harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE {
+	if complete.GetKind() != harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE {
 		t.Fatalf("completion kind = %v", complete.GetKind())
 	}
 	if complete.GetErrorMessage() != "" {
@@ -275,11 +269,10 @@ func TestCommandCompletionFallsBackToAggregatedOutputOnlyWhenNoDeltaWasStreamed(
 func TestCommandCompletionParsesLegacyOutputExitCodeAndAggregate(t *testing.T) {
 	sess, stream := newObservabilitySession(t)
 	id := "call-legacy"
-	sess.hookSeen[id] = true
 	sess.handleItem(true, appserver.ThreadItem{
 		ID: id, Type: "commandExecution", Command: json.RawMessage(`["false"]`), Status: "inProgress",
 	})
-	if event := nextSessionEvent(t, stream); event.GetKind() != harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START {
+	if event := nextSessionEvent(t, stream); event.GetKind() != harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START {
 		t.Fatalf("first event = %v", event.GetKind())
 	}
 
@@ -288,7 +281,7 @@ func TestCommandCompletionParsesLegacyOutputExitCodeAndAggregate(t *testing.T) {
 		Output: json.RawMessage(`{"exitCode":2,"aggregatedOutput":"boom"}`),
 	})
 	output := nextSessionEvent(t, stream)
-	if output.GetKind() != harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT || output.GetText() != "boom" {
+	if output.GetKind() != harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT || output.GetText() != "boom" {
 		t.Fatalf("legacy aggregate = %v/%q", output.GetKind(), output.GetText())
 	}
 	complete := nextSessionEvent(t, stream)
@@ -300,7 +293,6 @@ func TestCommandCompletionParsesLegacyOutputExitCodeAndAggregate(t *testing.T) {
 func TestFileChangeStartAndCompleteSummarizePathsAndKinds(t *testing.T) {
 	sess, stream := newObservabilitySession(t)
 	id := "file-call"
-	sess.hookSeen[id] = true
 	changes := json.RawMessage(`[
 		{"path":"internal/a.go","kind":"update"},
 		{"path":"docs/b.md","kind":{"type":"add"}},
@@ -308,7 +300,7 @@ func TestFileChangeStartAndCompleteSummarizePathsAndKinds(t *testing.T) {
 	]`)
 	sess.handleItem(true, appserver.ThreadItem{ID: id, Type: "fileChange", Changes: changes, Status: "inProgress"})
 	start := nextSessionEvent(t, stream)
-	if start.GetKind() != harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START || start.GetToolName() != "apply_patch" {
+	if start.GetKind() != harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START || start.GetToolName() != "apply_patch" {
 		t.Fatalf("start = %v/%q", start.GetKind(), start.GetToolName())
 	}
 	for _, want := range []string{"internal/a.go", "docs/b.md", "old/c.txt", "update", "add", "delete"} {
@@ -319,7 +311,7 @@ func TestFileChangeStartAndCompleteSummarizePathsAndKinds(t *testing.T) {
 
 	sess.handleItem(false, appserver.ThreadItem{ID: id, Type: "fileChange", Changes: changes, Status: "completed"})
 	complete := nextSessionEvent(t, stream)
-	if complete.GetKind() != harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE {
+	if complete.GetKind() != harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE {
 		t.Fatalf("completion = %v", complete.GetKind())
 	}
 	for _, want := range []string{"internal/a.go", "docs/b.md", "old/c.txt"} {
@@ -335,14 +327,14 @@ func TestMCPToolCallStartSummarizesScrubbedArguments(t *testing.T) {
 	sess, stream := newObservabilitySession(t, secret)
 	id := "mcp-call"
 	sess.handleItem(true, appserver.ThreadItem{
-		ID: id, Type: "mcpToolCall", Server: "sofa", Tool: "sofa_query", Status: "inProgress",
+		ID: id, Type: "mcpToolCall", Server: "nib_host", Tool: "sofa_query", Status: "inProgress",
 		Arguments: json.RawMessage(`{"query":"select * from t where key='` + secret + `'","limit":5}`),
 	})
 	event := nextSessionEvent(t, stream)
-	if event.GetKind() != harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START {
+	if event.GetKind() != harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START {
 		t.Fatalf("kind = %v", event.GetKind())
 	}
-	if event.GetToolName() != "mcp__sofa__sofa_query" || event.GetToolCallId() != id {
+	if event.GetToolName() != "mcp__nib_host__sofa_query" || event.GetToolCallId() != id {
 		t.Fatalf("tool identity = %q/%q", event.GetToolName(), event.GetToolCallId())
 	}
 	for _, want := range []string{"arguments:", "query", "limit", "5", "[REDACTED]"} {
@@ -383,11 +375,11 @@ func TestScrubberForSessionRegistersProviderAndHarnessSecrets(t *testing.T) {
 		bearerToken = "bearer-literal-secret-value"
 		envToken    = "env-literal-secret-value"
 	)
-	req := &harnessv1.OpenSessionRequest{
-		Provider: &harnessv1.ProviderConfig{
+	req := &harnessv2.OpenSessionRequest{
+		Provider: &harnessv2.ProviderConfig{
 			Type:    "openai",
 			BaseUrl: "https://api.example.test/v1",
-			Auth:    &harnessv1.ProviderConfig_ApiKey{ApiKey: providerKey},
+			Auth:    &harnessv2.ProviderConfig_ApiKey{ApiKey: providerKey},
 		},
 		HarnessEnv: map[string]string{"SERVICE_TOKEN": envToken},
 	}

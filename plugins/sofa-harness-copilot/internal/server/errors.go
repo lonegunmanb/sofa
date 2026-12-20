@@ -7,14 +7,14 @@ import (
 	"strings"
 
 	sdk "github.com/github/copilot-sdk/go"
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 )
 
 func sanitizeUTF8(value string) string {
 	return strings.ToValidUTF8(value, "\uFFFD")
 }
 
-func sanitizeErrorDetail(detail *harnessv1.ErrorDetail) *harnessv1.ErrorDetail {
+func sanitizeErrorDetail(detail *harnessv2.ErrorDetail) *harnessv2.ErrorDetail {
 	if detail == nil {
 		return nil
 	}
@@ -22,7 +22,7 @@ func sanitizeErrorDetail(detail *harnessv1.ErrorDetail) *harnessv1.ErrorDetail {
 	return detail
 }
 
-func classifyError(err error) *harnessv1.ErrorDetail {
+func classifyError(err error) *harnessv2.ErrorDetail {
 	if err == nil {
 		return nil
 	}
@@ -40,8 +40,8 @@ func classifyError(err error) *harnessv1.ErrorDetail {
 	msg := sanitizeUTF8(rawMsg)
 
 	if isOutputTruncatedMessage(lower) {
-		return &harnessv1.ErrorDetail{
-			Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+		return &harnessv2.ErrorDetail{
+			Category:       harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL,
 			HttpStatusCode: 0,
 			Message:        msg,
 		}
@@ -51,8 +51,8 @@ func classifyError(err error) *harnessv1.ErrorDetail {
 		if statusCode == 0 {
 			statusCode = 404
 		}
-		return &harnessv1.ErrorDetail{
-			Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND,
+		return &harnessv2.ErrorDetail{
+			Category:       harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND,
 			HttpStatusCode: statusCode,
 			Message:        msg,
 		}
@@ -64,7 +64,7 @@ func classifyError(err error) *harnessv1.ErrorDetail {
 		if statusCode == 0 {
 			statusCode = defaultStatusForCategory(cat)
 		}
-		return &harnessv1.ErrorDetail{
+		return &harnessv2.ErrorDetail{
 			Category:       cat,
 			HttpStatusCode: statusCode,
 			Message:        msg,
@@ -73,8 +73,8 @@ func classifyError(err error) *harnessv1.ErrorDetail {
 
 	var rpcErr *sdk.RPCError
 	if errors.As(err, &rpcErr) && strings.Contains(strings.ToLower(rpcErr.Message), "session not found") {
-		return &harnessv1.ErrorDetail{
-			Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND,
+		return &harnessv2.ErrorDetail{
+			Category:       harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND,
 			HttpStatusCode: 404,
 			Message:        msg,
 		}
@@ -84,14 +84,14 @@ func classifyError(err error) *harnessv1.ErrorDetail {
 	if statusCode == 0 {
 		statusCode = defaultStatusForCategory(cat)
 	}
-	return &harnessv1.ErrorDetail{
+	return &harnessv2.ErrorDetail{
 		Category:       cat,
 		HttpStatusCode: statusCode,
 		Message:        msg,
 	}
 }
 
-func classifySessionErrorData(data *sdk.SessionErrorData) *harnessv1.ErrorDetail {
+func classifySessionErrorData(data *sdk.SessionErrorData) *harnessv2.ErrorDetail {
 	if data == nil {
 		return nil
 	}
@@ -101,8 +101,8 @@ func classifySessionErrorData(data *sdk.SessionErrorData) *harnessv1.ErrorDetail
 	}
 	lowerMsg := strings.ToLower(data.Message)
 	if isOutputTruncatedMessage(lowerMsg) {
-		return &harnessv1.ErrorDetail{
-			Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+		return &harnessv2.ErrorDetail{
+			Category:       harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL,
 			HttpStatusCode: 0,
 			Message:        sanitizeUTF8(data.Message),
 		}
@@ -111,76 +111,76 @@ func classifySessionErrorData(data *sdk.SessionErrorData) *harnessv1.ErrorDetail
 	if statusCode == 0 {
 		statusCode = defaultStatusForCategory(cat)
 	}
-	return &harnessv1.ErrorDetail{
+	return &harnessv2.ErrorDetail{
 		Category:       cat,
 		HttpStatusCode: statusCode,
 		Message:        sanitizeUTF8(data.Message),
 	}
 }
 
-func categoryFromSessionErrorType(errType string, statusCode int32, lowerMsg string) harnessv1.ErrorCategory {
+func categoryFromSessionErrorType(errType string, statusCode int32, lowerMsg string) harnessv2.ErrorCategory {
 	switch strings.ToLower(strings.TrimSpace(errType)) {
 	case "rate_limit":
-		return harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT
+		return harnessv2.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT
 	case "authentication":
-		return harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION
+		return harnessv2.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION
 	case "authorization":
-		return harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION
+		return harnessv2.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION
 	case "quota":
-		return harnessv1.ErrorCategory_ERROR_CATEGORY_QUOTA
+		return harnessv2.ErrorCategory_ERROR_CATEGORY_QUOTA
 	case "context_limit":
-		return harnessv1.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT
+		return harnessv2.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT
 	case "unsupported_capability":
-		return harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY
+		return harnessv2.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY
 	default:
 		return categoryFromStatusAndMessage(statusCode, lowerMsg)
 	}
 }
 
-func categoryFromStatusAndMessage(statusCode int32, lowerMsg string) harnessv1.ErrorCategory {
+func categoryFromStatusAndMessage(statusCode int32, lowerMsg string) harnessv2.ErrorCategory {
 	switch {
 	case statusCode == 429:
-		return harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT
+		return harnessv2.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT
 	case statusCode == 401:
-		return harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION
+		return harnessv2.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION
 	case statusCode == 403:
-		return harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION
+		return harnessv2.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION
 	case (statusCode == 408 || statusCode >= 500) && !isConfigValidationMessage(lowerMsg):
-		return harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT
+		return harnessv2.ErrorCategory_ERROR_CATEGORY_TRANSIENT
 	}
 
 	switch {
 	case strings.Contains(lowerMsg, "session not found"):
-		return harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND
+		return harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND
 	case strings.Contains(lowerMsg, "rate_limit") ||
 		strings.Contains(lowerMsg, "rate limit") ||
 		strings.Contains(lowerMsg, "too many requests") ||
 		strings.Contains(lowerMsg, "http 429") ||
 		strings.Contains(lowerMsg, "status 429"):
-		return harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT
+		return harnessv2.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT
 	case strings.Contains(lowerMsg, "context_limit") ||
 		strings.Contains(lowerMsg, "context length") ||
 		strings.Contains(lowerMsg, "context window") ||
 		strings.Contains(lowerMsg, "maximum context"):
-		return harnessv1.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT
+		return harnessv2.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT
 	case strings.Contains(lowerMsg, "quota") ||
 		strings.Contains(lowerMsg, "insufficient_quota"):
-		return harnessv1.ErrorCategory_ERROR_CATEGORY_QUOTA
+		return harnessv2.ErrorCategory_ERROR_CATEGORY_QUOTA
 	case strings.Contains(lowerMsg, "authentication") ||
 		strings.Contains(lowerMsg, "unauthorized") ||
 		strings.Contains(lowerMsg, "invalid api key") ||
 		strings.Contains(lowerMsg, "401"):
-		return harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION
+		return harnessv2.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION
 	case strings.Contains(lowerMsg, "authorization") ||
 		strings.Contains(lowerMsg, "forbidden") ||
 		strings.Contains(lowerMsg, "403"):
-		return harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION
+		return harnessv2.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION
 	case strings.Contains(lowerMsg, "unsupported"):
-		return harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY
+		return harnessv2.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY
 	case isTransientMessage(lowerMsg) && !isPermanentClientErrorMessage(lowerMsg) && !isPermanentHTTPStatus(statusCode):
-		return harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT
+		return harnessv2.ErrorCategory_ERROR_CATEGORY_TRANSIENT
 	default:
-		return harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL
+		return harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL
 	}
 }
 
@@ -359,19 +359,19 @@ func isTransientMessage(lowerMsg string) bool {
 	return false
 }
 
-func defaultStatusForCategory(cat harnessv1.ErrorCategory) int32 {
+func defaultStatusForCategory(cat harnessv2.ErrorCategory) int32 {
 	switch cat {
-	case harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT:
+	case harnessv2.ErrorCategory_ERROR_CATEGORY_TRANSIENT:
 		return 503
-	case harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT:
+	case harnessv2.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT:
 		return 429
-	case harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION:
+	case harnessv2.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION:
 		return 401
-	case harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION:
+	case harnessv2.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION:
 		return 403
-	case harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND:
+	case harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND:
 		return 404
-	case harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY:
+	case harnessv2.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY:
 		return 400
 	default:
 		return 0

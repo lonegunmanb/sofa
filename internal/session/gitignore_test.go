@@ -36,7 +36,7 @@ func (f *fakeGitignoreHost) UpdateGitignore(_ context.Context, workspaceDir, act
 }
 
 func newGitignoreWorkTools(host session.GitignoreHost, workspaceDir, role string) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
-	gates := session.NewGateController(session.GateControllerConfig{})
+	gates := newTestGateController(session.GateControllerConfig{})
 	return session.WorkProtocolTools(gates, session.WorkProtocolOptions{
 		WritablePaths:         []string{"internal/**"},
 		SessionRole:           role,

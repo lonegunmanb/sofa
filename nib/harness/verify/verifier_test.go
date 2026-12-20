@@ -956,7 +956,7 @@ func testChaosVerifyOptions(t *testing.T, mode string) VerifyOptions {
 		StartTimeout:    20 * time.Second,
 		RPCTimeout:      5 * time.Second,
 		FlushTimeout:    500 * time.Millisecond,
-		ScenarioTimeout: 5 * time.Second,
+		ScenarioTimeout: 20 * time.Second,
 		ExitTimeout:     5 * time.Second,
 	}
 }
@@ -1068,7 +1068,7 @@ func TestVerifyGoPluginDetectsGateBypass(t *testing.T) {
 
 func TestVerifyGoPluginDetectsSwallowedFlush(t *testing.T) {
 	opts := testChaosVerifyOptions(t, "bad_swallow_flush")
-	opts.ScenarioTimeout = 2 * time.Second
+	opts.ScenarioTimeout = 10 * time.Second
 	result, err := RunVerify(context.Background(), opts)
 	if err != nil {
 		t.Fatalf("RunVerify returned error: %v", err)

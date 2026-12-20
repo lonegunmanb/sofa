@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 )
 
 // readChildEnvDump parses the flat KEY=VALUE environment a fake codex child
@@ -43,7 +43,7 @@ func readChildEnvDump(t *testing.T, path string) map[string]string {
 
 // dumpedChildEnv opens one session against the fake app server and returns the
 // environment the codex child process actually received.
-func dumpedChildEnv(t *testing.T, mutate func(*harnessv1.OpenSessionRequest)) map[string]string {
+func dumpedChildEnv(t *testing.T, mutate func(*harnessv2.OpenSessionRequest)) map[string]string {
 	t.Helper()
 	dump := filepath.Join(t.TempDir(), "child-env.txt")
 	t.Setenv(fakeEnvDumpEnv, dump)
@@ -64,22 +64,22 @@ func dumpedChildEnv(t *testing.T, mutate func(*harnessv1.OpenSessionRequest)) ma
 func TestForwardHarnessEnvKeepsOnlyNonCredentialEntries(t *testing.T) {
 	t.Parallel()
 	got := forwardHarnessEnv(map[string]string{
-		"HTTP_PROXY":                  "http://proxy.example.test:3128",
-		"HTTPS_PROXY":                 "http://proxy.example.test:3129",
-		"NO_PROXY":                    "127.0.0.1,localhost",
-		"http_proxy":                  "http://proxy.example.test:3128",
-		"https_proxy":                 "http://proxy.example.test:3129",
-		"no_proxy":                    "127.0.0.1,localhost",
-		"CUSTOM_TOOLCHAIN_MIRROR":     "https://mirror.example.test/goproxy",
-		"OPENAI_API_KEY":              "sk-harness-leak",
-		"AZURE_OPENAI_API_KEY":        "azure-harness-leak",
-		"CODEX_API_KEY":               "codex-harness-leak",
-		"CODEX_HOME":                  "/host/codex-home",
-		"SOFA_CODEX_PROVIDER_API_KEY": "provider-harness-leak",
-		"SOFA_API_TOKEN":              "sofa-harness-leak",
-		"PLUGIN_CLIENT_CERT":          "plugin-harness-leak",
-		"":                            "empty-key",
-		"NUL_VALUE":                   "bad\x00value",
+		"HTTP_PROXY":                    "http://proxy.example.test:3128",
+		"HTTPS_PROXY":                   "http://proxy.example.test:3129",
+		"NO_PROXY":                      "127.0.0.1,localhost",
+		"http_proxy":                    "http://proxy.example.test:3128",
+		"https_proxy":                   "http://proxy.example.test:3129",
+		"no_proxy":                      "127.0.0.1,localhost",
+		"CUSTOM_TOOLCHAIN_MIRROR":       "https://mirror.example.test/goproxy",
+		"OPENAI_API_KEY":                "sk-harness-leak",
+		"AZURE_OPENAI_API_KEY":          "azure-harness-leak",
+		"CODEX_API_KEY":                 "codex-harness-leak",
+		"CODEX_HOME":                    "/host/codex-home",
+		"CODEX_BRIDGE_PROVIDER_API_KEY": "provider-harness-leak",
+		"SOFA_API_TOKEN":                "sofa-harness-leak",
+		"PLUGIN_CLIENT_CERT":            "plugin-harness-leak",
+		"":                              "empty-key",
+		"NUL_VALUE":                     "bad\x00value",
 	})
 	for key, want := range map[string]string{
 		"HTTP_PROXY":              "http://proxy.example.test:3128",
@@ -96,7 +96,7 @@ func TestForwardHarnessEnvKeepsOnlyNonCredentialEntries(t *testing.T) {
 	}
 	for _, blocked := range []string{
 		"OPENAI_API_KEY", "AZURE_OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME",
-		"SOFA_CODEX_PROVIDER_API_KEY", "SOFA_API_TOKEN", "PLUGIN_CLIENT_CERT",
+		"CODEX_BRIDGE_PROVIDER_API_KEY", "SOFA_API_TOKEN", "PLUGIN_CLIENT_CERT",
 		"", "NUL_VALUE",
 	} {
 		if value, ok := got[blocked]; ok {
@@ -119,13 +119,13 @@ func TestRenderConfigDeclaresCredentialSafeShellEnvironmentPolicy(t *testing.T) 
 		"[shell_environment_policy]",
 		`inherit = "all"`,
 		`ignore_default_excludes = false`,
-		`"SOFA_CODEX_PROVIDER_API_KEY"`,
-		`"SOFA_CODEX_PROVIDER_AUTHORIZATION"`,
+		`"CODEX_BRIDGE_PROVIDER_API_KEY"`,
+		`"CODEX_BRIDGE_PROVIDER_AUTHORIZATION"`,
 		`"OPENAI_API_KEY"`,
 		`"AZURE_OPENAI_API_KEY"`,
 		`"CODEX_API_KEY"`,
 		`"CODEX_HOME"`,
-		`"SOFA_MCP_BRIDGE_TOKEN"`,
+		`"CODEX_BRIDGE_MCP_TOKEN"`,
 		`"*_KEY"`,
 		`"*_TOKEN"`,
 		`"*_SECRET"`,
@@ -151,7 +151,7 @@ func TestOverrideArgsDeclareCredentialSafeShellEnvironmentPolicy(t *testing.T) {
 		`shell_environment_policy.inherit="all"`,
 		`shell_environment_policy.ignore_default_excludes=false`,
 		`shell_environment_policy.exclude=[`,
-		`"SOFA_CODEX_PROVIDER_API_KEY"`,
+		`"CODEX_BRIDGE_PROVIDER_API_KEY"`,
 		`"CODEX_HOME"`,
 		`"*_TOKEN"`,
 	} {
@@ -165,22 +165,22 @@ func TestOverrideArgsDeclareCredentialSafeShellEnvironmentPolicy(t *testing.T) {
 // Issue #66: proxy entries and custom non-sensitive variables reach the real
 // codex child process, while credentials stay governed by resolveAuth.
 func TestOpenSessionForwardsProxyHarnessEnvToCodexChild(t *testing.T) {
-	env := dumpedChildEnv(t, func(req *harnessv1.OpenSessionRequest) {
+	env := dumpedChildEnv(t, func(req *harnessv2.OpenSessionRequest) {
 		req.HarnessEnv = map[string]string{
-			"HTTP_PROXY":                  "http://proxy.example.test:3128",
-			"HTTPS_PROXY":                 "http://proxy.example.test:3129",
-			"NO_PROXY":                    "127.0.0.1,localhost",
-			"http_proxy":                  "http://proxy.example.test:3128",
-			"https_proxy":                 "http://proxy.example.test:3129",
-			"no_proxy":                    "127.0.0.1,localhost",
-			"CUSTOM_TOOLCHAIN_MIRROR":     "https://mirror.example.test/goproxy",
-			"OPENAI_API_KEY":              "sk-harness-leak",
-			"AZURE_OPENAI_API_KEY":        "azure-harness-leak",
-			"CODEX_API_KEY":               "codex-harness-leak",
-			"SOFA_CODEX_PROVIDER_API_KEY": "provider-harness-leak",
-			"SOFA_API_TOKEN":              "sofa-harness-leak",
-			"PLUGIN_CLIENT_CERT":          "plugin-harness-leak",
-			"CODEX_HOME":                  "/host/codex-home-must-not-win",
+			"HTTP_PROXY":                    "http://proxy.example.test:3128",
+			"HTTPS_PROXY":                   "http://proxy.example.test:3129",
+			"NO_PROXY":                      "127.0.0.1,localhost",
+			"http_proxy":                    "http://proxy.example.test:3128",
+			"https_proxy":                   "http://proxy.example.test:3129",
+			"no_proxy":                      "127.0.0.1,localhost",
+			"CUSTOM_TOOLCHAIN_MIRROR":       "https://mirror.example.test/goproxy",
+			"OPENAI_API_KEY":                "sk-harness-leak",
+			"AZURE_OPENAI_API_KEY":          "azure-harness-leak",
+			"CODEX_API_KEY":                 "codex-harness-leak",
+			"CODEX_BRIDGE_PROVIDER_API_KEY": "provider-harness-leak",
+			"SOFA_API_TOKEN":                "sofa-harness-leak",
+			"PLUGIN_CLIENT_CERT":            "plugin-harness-leak",
+			"CODEX_HOME":                    "/host/codex-home-must-not-win",
 		}
 	})
 	for key, want := range map[string]string{

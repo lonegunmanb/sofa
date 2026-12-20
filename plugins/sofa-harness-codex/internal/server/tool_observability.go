@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"strings"
 
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 	"github.com/lonegunmanb/sofa-harness-codex/internal/appserver"
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 )
 
 const (
@@ -31,7 +31,7 @@ type fileChangeEntry struct {
 
 // scrubberForSession registers the provider and harness credentials the plugin
 // already owns so they can never reappear in command arguments or output.
-func scrubberForSession(req *harnessv1.OpenSessionRequest, auth authResolution) *secretScrubber {
+func scrubberForSession(req *harnessv2.OpenSessionRequest, auth authResolution) *secretScrubber {
 	secrets := make([]string, 0, len(auth.ExtraEnv)+4)
 	for _, value := range auth.ExtraEnv {
 		secrets = append(secrets, value)

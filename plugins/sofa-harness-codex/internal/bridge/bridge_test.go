@@ -141,7 +141,7 @@ func TestMCPStdioInitializesAndListsHostTools(t *testing.T) {
 		t.Fatalf("protocolVersion = %v", initResult["protocolVersion"])
 	}
 	info, _ := initResult["serverInfo"].(map[string]any)
-	if info["name"] != "sofa" {
+	if info["name"] != "nib_host" {
 		t.Fatalf("serverInfo = %+v", info)
 	}
 	listResult, _ := frames[1]["result"].(map[string]any)
@@ -278,6 +278,12 @@ func TestHookBridgePreToolUseAllowsWithHostVerdict(t *testing.T) {
 		if string(req.Args) != `{"command":"ls"}` {
 			t.Errorf("args = %s", req.Args)
 		}
+		if req.CallID != "call-1" || req.HookID != "" {
+			t.Errorf("call_id=%q hook_id=%q, want native call-1 and empty hook id", req.CallID, req.HookID)
+		}
+		if req.SessionID != "sess-pre" {
+			t.Errorf("session_id = %q, want sess-pre", req.SessionID)
+		}
 		return serverproto.Response{
 			Allow:       true,
 			Reason:      "gate 1 allows read-only commands",
@@ -286,7 +292,7 @@ func TestHookBridgePreToolUseAllowsWithHostVerdict(t *testing.T) {
 		}
 	})
 
-	frame := runHook(t, socket, `{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"call-1","tool_input":{"command":"ls"}}`)
+	frame := runHook(t, socket, `{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"call-1","tool_input":{"command":"ls"},"session_id":"sess-pre"}`)
 	specific, _ := frame["hookSpecificOutput"].(map[string]any)
 	if specific["permissionDecision"] != "allow" {
 		t.Fatalf("permissionDecision = %v", specific["permissionDecision"])
@@ -371,15 +377,38 @@ func TestHookBridgePostToolUseReportsOutcome(t *testing.T) {
 		if req.Succeeded == nil || !*req.Succeeded {
 			t.Errorf("succeeded = %v, want true", req.Succeeded)
 		}
+		if req.CallID != "call-3" || req.HookID != "" {
+			t.Errorf("call_id=%q hook_id=%q, want native call-3 and empty hook id", req.CallID, req.HookID)
+		}
+		if string(req.Args) != `{"command":"ls"}` {
+			t.Errorf("post args = %s, want native tool_input", req.Args)
+		}
+		if req.SessionID != "sess-post" {
+			t.Errorf("session_id = %q, want sess-post", req.SessionID)
+		}
 		return serverproto.Response{OK: true}
 	})
 
-	frame := runHook(t, socket, `{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"call-3","tool_input":{"command":"ls"},"tool_response":{"exit_code":0}}`)
+	frame := runHook(t, socket, `{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"call-3","tool_input":{"command":"ls"},"tool_response":{"exit_code":0},"session_id":"sess-post"}`)
 	if len(frame) != 0 {
 		t.Fatalf("post-tool frame = %+v, want empty object", frame)
 	}
 	if len(*recorded) != 1 {
 		t.Fatalf("control requests = %d, want 1", len(*recorded))
+	}
+}
+
+func TestHookBridgeEmptyToolUseIDNeverForged(t *testing.T) {
+	t.Parallel()
+	socket, recorded := startControlServer(t, func(req serverproto.Request) serverproto.Response {
+		if req.CallID != "" || req.HookID != "" {
+			t.Errorf("call_id=%q hook_id=%q, want both empty", req.CallID, req.HookID)
+		}
+		return serverproto.Response{Allow: true, OK: true}
+	})
+	_ = runHook(t, socket, `{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}`)
+	if len(*recorded) != 1 || (*recorded)[0].CallID != "" || (*recorded)[0].HookID != "" {
+		t.Fatalf("recorded = %+v", *recorded)
 	}
 }
 
@@ -470,7 +499,7 @@ func TestHookBridgeSkipsHostTools(t *testing.T) {
 	t.Parallel()
 	// A nonexistent socket proves no control round trip happens for host tools.
 	frame := runHook(t, filepath.Join(t.TempDir(), "missing.sock"),
-		`{"hook_event_name":"PreToolUse","tool_name":"mcp__sofa__sofa_complete_work","tool_use_id":"call-4","tool_input":{}}`)
+		`{"hook_event_name":"PreToolUse","tool_name":"mcp__nib_host__sofa_complete_work","tool_use_id":"call-4","tool_input":{}}`)
 	if len(frame) != 0 {
 		t.Fatalf("frame = %+v, want empty object (anti-double-interception)", frame)
 	}

@@ -476,11 +476,11 @@ func TestWatermarkHandoff_80PercentDrainsToCheckpointAndOpensFreshSession(t *tes
 	})
 
 	opener := &handoffTestOpener{
-		caps: runtime.Capabilities{
+		caps: withV2TestCapabilities(runtime.Capabilities{
 			HarnessName:             "handoff-test",
 			DenyFeedbackMode:        runtime.DenyFeedbackInline,
 			SupportsPostToolContext: true,
-		},
+		}),
 		sessions: []*handoffTestSession{sess1, sess2},
 	}
 	res, err := RunWorkPhase(ctx, WorkSessionConfig{
@@ -578,7 +578,7 @@ func TestWatermarkHandoff_CleanWorktreeCheckpointSucceedsWithoutNoChangePenalty(
 
 	result, gates, err := runWorkPhaseWithGates(ctx, WorkSessionConfig{
 		Opener: &handoffTestOpener{
-			caps:     runtime.Capabilities{SupportsPostToolContext: true},
+			caps:     withV2TestCapabilities(runtime.Capabilities{SupportsPostToolContext: true}),
 			sessions: sessions,
 		},
 		Prompt:              "Rotate to the four-rotation cap",
@@ -617,7 +617,7 @@ func TestWatermarkHandoff_CompleteWorkDuringDrainingExitsWithoutExtraSession(t *
 		return runtime.TurnSummary{TurnID: "complete-turn", FinalContent: "finished"}, nil
 	})
 	opener := &handoffTestOpener{
-		caps:     runtime.Capabilities{SupportsPostToolContext: true},
+		caps:     withV2TestCapabilities(runtime.Capabilities{SupportsPostToolContext: true}),
 		sessions: []*handoffTestSession{sess},
 	}
 	result, err := RunWorkPhase(ctx, WorkSessionConfig{
@@ -689,7 +689,7 @@ func TestWatermarkHandoff_StaleGenerationHighWatermarkIgnoredAfterRotation(t *te
 		return runtime.TurnSummary{TurnID: "stale-turn-2", FinalContent: "done"}, nil
 	})
 	opener := &handoffTestOpener{
-		caps:     runtime.Capabilities{SupportsPostToolContext: true},
+		caps:     withV2TestCapabilities(runtime.Capabilities{SupportsPostToolContext: true}),
 		sessions: []*handoffTestSession{sess1, sess2},
 	}
 	result, gates, err := runWorkPhaseWithGates(ctx, WorkSessionConfig{
@@ -710,7 +710,7 @@ func TestWatermarkHandoff_StaleGenerationHighWatermarkIgnoredAfterRotation(t *te
 
 func TestPassiveCompaction_ExplicitAndTokenDropIdempotentDedupAndSubagentFilter(t *testing.T) {
 	t.Run("explicit compaction then sample drop does not double reinject", func(t *testing.T) {
-		gates := NewGateController(GateControllerConfig{SessionRole: "worker"})
+		gates := newTestGateController(GateControllerConfig{SessionRole: "worker"})
 		gen := gates.SessionGeneration()
 		require.False(t, gates.ObserveSessionEvent(gen, handoffPressureEvent(180000, 240000, 0.75)))
 		assert.Equal(t, int64(180000), gates.governor.highWaterTokens)
@@ -727,7 +727,7 @@ func TestPassiveCompaction_ExplicitAndTokenDropIdempotentDedupAndSubagentFilter(
 	})
 
 	t.Run("token drop infers compaction and late explicit event is ignored", func(t *testing.T) {
-		gates := NewGateController(GateControllerConfig{SessionRole: "worker"})
+		gates := newTestGateController(GateControllerConfig{SessionRole: "worker"})
 		gen := gates.SessionGeneration()
 		require.False(t, gates.ObserveSessionEvent(gen, handoffPressureEvent(180000, 240000, 0.75)))
 		require.True(t, gates.ObserveSessionEvent(gen, handoffPressureEvent(35000, 240000, 0.15)))
@@ -739,7 +739,7 @@ func TestPassiveCompaction_ExplicitAndTokenDropIdempotentDedupAndSubagentFilter(
 	})
 
 	t.Run("small fluctuation and subagent events do not trigger", func(t *testing.T) {
-		gates := NewGateController(GateControllerConfig{SessionRole: "worker"})
+		gates := newTestGateController(GateControllerConfig{SessionRole: "worker"})
 		gen := gates.SessionGeneration()
 		require.False(t, gates.ObserveSessionEvent(gen, handoffPressureEvent(6000, 240000, 0.025)))
 		require.False(t, gates.ObserveSessionEvent(gen, handoffPressureEvent(2000, 240000, 0.008)))
@@ -756,7 +756,7 @@ func TestPassiveCompaction_ExplicitAndTokenDropIdempotentDedupAndSubagentFilter(
 	})
 
 	t.Run("assistant usage L1 fallback detects silent compaction", func(t *testing.T) {
-		gates := NewGateController(GateControllerConfig{SessionRole: "worker"})
+		gates := newTestGateController(GateControllerConfig{SessionRole: "worker"})
 		gen := gates.SessionGeneration()
 		require.False(t, gates.ObserveSessionEvent(gen, runtime.Event{
 			Kind:  runtime.EventAssistantUsage,
@@ -793,10 +793,10 @@ func TestBlindDenyFeedback_TwoStrikesPreemptsTurnAndDeliversDeduplicatedPrompt(t
 		return runtime.TurnSummary{TurnID: "blind-turn-2", FinalContent: "done"}, nil
 	})
 	opener := &handoffTestOpener{
-		caps: runtime.Capabilities{
+		caps: withV2TestCapabilities(runtime.Capabilities{
 			HarnessName:      "blind-test",
 			DenyFeedbackMode: runtime.DenyFeedbackBlind,
-		},
+		}),
 		sessions: []*handoffTestSession{sess},
 	}
 	result, err := RunWorkPhase(ctx, WorkSessionConfig{
@@ -893,10 +893,10 @@ func TestContextHandoff_ForcedGracePrefersCurrentLedgerOverOlderDiary(t *testing
 		return runtime.TurnSummary{TurnID: "forced-turn-2", FinalContent: "done"}, nil
 	})
 	opener := &handoffTestOpener{
-		caps: runtime.Capabilities{
+		caps: withV2TestCapabilities(runtime.Capabilities{
 			DenyFeedbackMode:        runtime.DenyFeedbackInline,
 			SupportsPostToolContext: true,
-		},
+		}),
 		sessions: []*handoffTestSession{sess1, sess2},
 	}
 	result, err := RunWorkPhase(ctx, WorkSessionConfig{
@@ -972,10 +972,10 @@ func TestContextHandoff_FastCheckpointRotatesBeforeNextOldTurn(t *testing.T) {
 		return runtime.TurnSummary{TurnID: "fast-turn-2", FinalContent: "done"}, nil
 	})
 	opener := &handoffTestOpener{
-		caps: runtime.Capabilities{
+		caps: withV2TestCapabilities(runtime.Capabilities{
 			DenyFeedbackMode:        runtime.DenyFeedbackInline,
 			SupportsPostToolContext: true,
-		},
+		}),
 		sessions: []*handoffTestSession{sess1, sess2},
 	}
 	result, err := RunWorkPhase(ctx, WorkSessionConfig{
@@ -1047,7 +1047,7 @@ func TestContextHandoff_Issue97IncidentAFlushReclaimImmediatePreempt(t *testing.
 		return runtime.TurnSummary{TurnID: "issue97-turn-2", FinalContent: "done"}, nil
 	})
 	opener := &handoffTestOpener{
-		caps: runtime.Capabilities{
+		caps: withV2TestCapabilities(runtime.Capabilities{
 			ProtocolVersion:         2,
 			DenyFeedbackMode:        runtime.DenyFeedbackInline,
 			SupportsPostToolContext: true,
@@ -1056,7 +1056,7 @@ func TestContextHandoff_Issue97IncidentAFlushReclaimImmediatePreempt(t *testing.
 				{Name: "shell", Category: runtime.ToolCategoryExec, ExpectsStreamStart: true},
 				{Name: "read_file", Category: runtime.ToolCategoryRead},
 			},
-		},
+		}),
 		sessions: []*handoffTestSession{sess1, sess2},
 	}
 	result, gates, err := runWorkPhaseWithGates(ctx, WorkSessionConfig{
@@ -1130,10 +1130,10 @@ func TestContextHandoff_BlindDenyAfterCheckpointPrefersReadyHandoff(t *testing.T
 	})
 
 	opener := &handoffTestOpener{
-		caps: runtime.Capabilities{
+		caps: withV2TestCapabilities(runtime.Capabilities{
 			DenyFeedbackMode:        runtime.DenyFeedbackBlind,
 			SupportsPostToolContext: true,
-		},
+		}),
 		sessions: []*handoffTestSession{sess1, sess2},
 	}
 	result, err := RunWorkPhase(ctx, WorkSessionConfig{
@@ -1174,7 +1174,7 @@ func assertBlindBurstCoalesced(
 
 func TestBlindDenyFeedback_CoalescesBurstAndFencesFeedbackTurn(t *testing.T) {
 	t.Run("draining burst", func(t *testing.T) {
-		gates := NewGateController(GateControllerConfig{
+		gates := newTestGateController(GateControllerConfig{
 			SessionRole:      "worker",
 			DenyFeedbackMode: runtime.DenyFeedbackBlind,
 			ReadOnlyCallCap:  1,
@@ -1186,7 +1186,7 @@ func TestBlindDenyFeedback_CoalescesBurstAndFencesFeedbackTurn(t *testing.T) {
 	})
 
 	t.Run("zero token burst", func(t *testing.T) {
-		gates := NewGateController(GateControllerConfig{
+		gates := newTestGateController(GateControllerConfig{
 			SessionRole:      "worker",
 			DenyFeedbackMode: runtime.DenyFeedbackBlind,
 			ReadOnlyCallCap:  1,
@@ -1208,7 +1208,7 @@ func assertCompactionRemovedHandoffAdvisory(
 	trigger func(*GateController, uint64) bool,
 ) {
 	t.Helper()
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		SessionRole:             "worker",
 		DenyFeedbackMode:        runtime.DenyFeedbackInline,
 		SupportsPostToolContext: true,
@@ -1247,7 +1247,7 @@ func TestPassiveCompaction_RemovesStaleHandoffAdvisory(t *testing.T) {
 
 func TestContextHandoff_ForcedBlindRotationDropsStaleHandoffAdvisory(t *testing.T) {
 	ctx := context.Background()
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		SessionRole:             "worker",
 		DenyFeedbackMode:        runtime.DenyFeedbackBlind,
 		SupportsPostToolContext: true,
@@ -1294,7 +1294,7 @@ func TestContextHandoff_ForcedBlindRotationDropsStaleHandoffAdvisory(t *testing.
 func assertNonHostWritesDrainBeforeForcedHandoff(t *testing.T) {
 	t.Helper()
 	ctx := context.Background()
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		SessionRole:             "worker",
 		DenyFeedbackMode:        runtime.DenyFeedbackInline,
 		SupportsPostToolContext: true,
@@ -1333,7 +1333,7 @@ func waitHostWriteDone(t *testing.T, done <-chan string, want string) {
 func assertHostWritesDrainBeforeForcedHandoff(t *testing.T) {
 	t.Helper()
 	ctx := context.Background()
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		SessionRole:             "worker",
 		DenyFeedbackMode:        runtime.DenyFeedbackInline,
 		SupportsPostToolContext: true,
@@ -1419,7 +1419,7 @@ func assertDeniedHostCallDrainsBeforeForcedHandoff(t *testing.T) {
 		entered: make(chan struct{}),
 		release: make(chan struct{}),
 	}
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		Hooks:                   hooks,
 		SessionRole:             "worker",
 		DenyFeedbackMode:        runtime.DenyFeedbackInline,
@@ -1474,7 +1474,7 @@ func TestPassiveCompaction_NativePressureWinsOverUsageFallback(t *testing.T) {
 			Usage: &runtime.TokenUsage{InputTokens: tokens},
 		}
 	}
-	gates := NewGateController(GateControllerConfig{SessionRole: "worker"})
+	gates := newTestGateController(GateControllerConfig{SessionRole: "worker"})
 	gen := gates.SessionGeneration()
 
 	require.False(t, gates.ObserveSessionEvent(gen, usage(180000)))
@@ -1488,7 +1488,7 @@ func TestPassiveCompaction_NativePressureWinsOverUsageFallback(t *testing.T) {
 
 func TestBlindDenyFeedback_EarlyPreToolDenialIsAccounted(t *testing.T) {
 	t.Run("interjection drain failure", func(t *testing.T) {
-		gates := NewGateController(GateControllerConfig{
+		gates := newTestGateController(GateControllerConfig{
 			Hooks:            &handoffTestHooks{drainErr: errors.New("hook unavailable")},
 			SessionRole:      "worker",
 			DenyFeedbackMode: runtime.DenyFeedbackBlind,
@@ -1508,7 +1508,7 @@ func TestBlindDenyFeedback_EarlyPreToolDenialIsAccounted(t *testing.T) {
 	})
 
 	t.Run("negotiation lock", func(t *testing.T) {
-		gates := NewGateController(GateControllerConfig{
+		gates := newTestGateController(GateControllerConfig{
 			SessionRole:      "worker",
 			DenyFeedbackMode: runtime.DenyFeedbackBlind,
 		})
@@ -1529,7 +1529,7 @@ func TestBlindDenyFeedback_EarlyPreToolDenialIsAccounted(t *testing.T) {
 func TestPassiveCompaction_QueuedRecoveryRefreshesAtDelivery(t *testing.T) {
 	t.Run("compaction before edit settlement delivers updated modified warning", func(t *testing.T) {
 		probe := &handoffWorkspaceProbe{snapshot: WorkspaceSnapshot{Digest: "snap-1"}}
-		gates := NewGateController(GateControllerConfig{
+		gates := newTestGateController(GateControllerConfig{
 			SessionRole:             "worker",
 			WorkspaceProbe:          probe,
 			SupportsPostToolContext: true,
@@ -1616,7 +1616,7 @@ func TestPassiveCompaction_QueuedRecoveryRefreshesAtDelivery(t *testing.T) {
 	})
 
 	t.Run("compaction between event success and hook verifier failure delivers failed result", func(t *testing.T) {
-		gates := NewGateController(GateControllerConfig{
+		gates := newTestGateController(GateControllerConfig{
 			SessionRole:             "worker",
 			WorkspaceProbe:          &handoffWorkspaceProbe{snapshot: WorkspaceSnapshot{Digest: "snap-1"}},
 			SupportsPostToolContext: true,

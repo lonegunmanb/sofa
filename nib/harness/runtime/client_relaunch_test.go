@@ -40,7 +40,7 @@ func TestGRPCClientOpenerEnsureAliveRelaunchesExitedPlugin_Issue121(t *testing.T
 	require.NoError(t, opener.EnsureAlive(context.Background()))
 	require.False(t, opener.Exited())
 	require.NotSame(t, oldClient, opener.pluginClient)
-	require.NotNil(t, opener.rpcClient)
+	require.NotNil(t, opener.rpcClientV2)
 
 	caps, err := opener.Capabilities(context.Background())
 	require.NoError(t, err)

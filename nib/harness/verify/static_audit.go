@@ -35,7 +35,12 @@ type StaticAuditOptions struct {
 	// Model is sent in both OpenSession audit probes. When empty a deterministic
 	// non-empty default is used so compliant plugins that require a model can open
 	// sessions during the audit.
-	Model        string
+	Model string
+	// Provider is an optional explicit provider configuration sent in both
+	// OpenSession audit probes. Callers verifying plugins that reject implicit
+	// host-auth reuse in containers can supply an offline provider fixture so
+	// the static audit exercises session open honestly.
+	Provider     *harnessv2.ProviderConfig
 	StartTimeout time.Duration
 	RPCTimeout   time.Duration
 	FlushTimeout time.Duration
@@ -69,6 +74,7 @@ func openSessionRequest(opts StaticAuditOptions, sessionID, forkFrom string) *ha
 		Model:             opts.Model,
 		WorkingDirectory:  opts.WorkDir,
 		ForkFromSessionId: forkFrom,
+		Provider:          opts.Provider,
 	}
 }
 
@@ -194,7 +200,7 @@ func launchAuditPlugin(ctx context.Context, opts StaticAuditOptions, exe string)
 	}()
 	opener, err := nibruntime.NewRunnerOpener(
 		newAuditRunnerFunc(ctx, exe, opts.Args, opts.WorkDir, auditBaseEnv(opts.Env), ref, ownership),
-		nibruntime.OpenerOptions{StartTimeout: startTimeout, V2Only: true},
+		nibruntime.OpenerOptions{StartTimeout: startTimeout},
 	)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {

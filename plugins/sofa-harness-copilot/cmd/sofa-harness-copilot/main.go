@@ -1,11 +1,11 @@
 package main
 
 import (
+	sdk "github.com/lonegunmanb/nib/sdk/go"
 	"github.com/lonegunmanb/sofa-harness-copilot/internal/server"
-	"github.com/lonegunmanb/sofa/pkg/harnessplugin"
 )
 
 func main() {
 	server.EnsureCopilotHome()
-	harnessplugin.Serve(server.New())
+	sdk.Serve(server.New())
 }

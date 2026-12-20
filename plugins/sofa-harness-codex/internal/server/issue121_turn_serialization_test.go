@@ -8,7 +8,8 @@ import (
 	"testing"
 	"time"
 
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
+	nibsdk "github.com/lonegunmanb/nib/sdk/go"
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 )
 
 func TestOverlappingCancelledTurnDoesNotClobberNextTurnStream(t *testing.T) {
@@ -26,10 +27,10 @@ func TestOverlappingCancelledTurnDoesNotClobberNextTurnStream(t *testing.T) {
 	stream1.in <- issue82StartFrame(sessionID, "host-turn-1", "run a long tool")
 	done1 := make(chan error, 1)
 	go func() { done1 <- srv.RunTurn(stream1) }()
-	stream1.waitFrame(t, func(frame *harnessv1.PluginTurnFrame) bool {
+	stream1.waitFrame(t, func(frame *harnessv2.PluginTurnFrame) bool {
 		event := frame.GetEvent()
 		return event != nil &&
-			event.GetKind() == harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
+			event.GetKind() == harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
 	})
 
 	cancel1()
@@ -65,7 +66,7 @@ func TestOverlappingCancelledTurnDoesNotClobberNextTurnStream(t *testing.T) {
 	for _, frame := range frames2 {
 		event := frame.GetEvent()
 		if event != nil &&
-			event.GetKind() == harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_MESSAGE_DELTA &&
+			event.GetKind() == harnessv2.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_MESSAGE_DELTA &&
 			event.GetText() == "Hello" {
 			sawDelta = true
 		}
@@ -79,13 +80,23 @@ func TestEndTurnForStaleGenerationDoesNotClobberActiveTurn(t *testing.T) {
 	sess := &session{}
 	stream1 := newFakeStream(context.Background())
 	stream2 := newFakeStream(context.Background())
-	router1 := newTurnRouter()
-	defer router1.close()
-	router2 := newTurnRouter()
-	defer router2.close()
+	forwarder1 := nibsdk.NewTurnForwarder(stream1)
+	defer forwarder1.Close()
+	forwarder2 := nibsdk.NewTurnForwarder(stream2)
+	defer forwarder2.Close()
+	pipe1 := nibsdk.NewPipeChannel[*harnessv2.PluginTurnFrame]()
+	defer func() { _ = pipe1.Close() }()
+	pipe2 := nibsdk.NewPipeChannel[*harnessv2.PluginTurnFrame]()
+	defer func() { _ = pipe2.Close() }()
+	if err := forwarder1.RegisterFramePipe(pipe1); err != nil {
+		t.Fatalf("RegisterFramePipe(1): %v", err)
+	}
+	if err := forwarder2.RegisterFramePipe(pipe2); err != nil {
+		t.Fatalf("RegisterFramePipe(2): %v", err)
+	}
 
-	gen1 := sess.beginTurn(stream1, router1, "turn-1")
-	gen2 := sess.beginTurn(stream2, router2, "turn-2")
+	gen1 := sess.beginTurn(stream1, forwarder1, pipe1, "turn-1")
+	gen2 := sess.beginTurn(stream2, forwarder2, pipe2, "turn-2")
 	if gen1 == gen2 {
 		t.Fatalf("turn generations must be distinct, both were %d", gen1)
 	}
@@ -94,8 +105,11 @@ func TestEndTurnForStaleGenerationDoesNotClobberActiveTurn(t *testing.T) {
 	if sess.stream != stream2 {
 		t.Fatal("stale endTurnFor cleared the active turn stream")
 	}
-	if sess.currentRouter() != router2 {
-		t.Fatal("stale endTurnFor cleared the active turn router")
+	if sess.currentForwarder() != forwarder2 {
+		t.Fatal("stale endTurnFor cleared the active turn forwarder")
+	}
+	if sess.currentPipe() != pipe2 {
+		t.Fatal("stale endTurnFor cleared the active turn pipe")
 	}
 	if sess.turnID != "turn-2" {
 		t.Fatalf("stale endTurnFor cleared active turn id, got %q", sess.turnID)
@@ -105,8 +119,11 @@ func TestEndTurnForStaleGenerationDoesNotClobberActiveTurn(t *testing.T) {
 	if sess.stream != nil {
 		t.Fatal("matching endTurnFor did not clear the turn stream")
 	}
-	if sess.currentRouter() != nil {
-		t.Fatal("matching endTurnFor did not clear the turn router")
+	if sess.currentForwarder() != nil {
+		t.Fatal("matching endTurnFor did not clear the turn forwarder")
+	}
+	if sess.currentPipe() != nil {
+		t.Fatal("matching endTurnFor did not clear the turn pipe")
 	}
 	if sess.turnID != "" {
 		t.Fatalf("matching endTurnFor left turn id %q", sess.turnID)
@@ -143,7 +160,7 @@ func TestResumeSessionRestartsDeadClient(t *testing.T) {
 		t.Fatal("closed app-server client is still reported alive")
 	}
 
-	resumed, err := srv.ResumeSession(context.Background(), &harnessv1.ResumeSessionRequest{SessionId: sessionID})
+	resumed, err := srv.ResumeSession(context.Background(), &harnessv2.ResumeSessionRequest{SessionId: sessionID})
 	if err != nil {
 		t.Fatalf("ResumeSession transport error: %v", err)
 	}
@@ -198,21 +215,21 @@ func TestResumeSessionRecoversWedgedClientAfterCancelledTurn(t *testing.T) {
 	stream1.in <- issue82StartFrame(sessionID, "host-turn-1", "wedge forever")
 	done1 := make(chan error, 1)
 	go func() { done1 <- srv.RunTurn(stream1) }()
-	stream1.waitFrame(t, func(frame *harnessv1.PluginTurnFrame) bool {
+	stream1.waitFrame(t, func(frame *harnessv2.PluginTurnFrame) bool {
 		event := frame.GetEvent()
 		return event != nil &&
-			event.GetKind() == harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
+			event.GetKind() == harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
 	})
 
 	// ResumeSession must wait for the cancelled turn to settle, then detect the
 	// failed interrupt and restart the wedged app-server process.
 	type resumeOutcome struct {
-		resp *harnessv1.ResumeSessionResponse
+		resp *harnessv2.ResumeSessionResponse
 		err  error
 	}
 	resumeCh := make(chan resumeOutcome, 1)
 	go func() {
-		resp, err := srv.ResumeSession(context.Background(), &harnessv1.ResumeSessionRequest{SessionId: sessionID})
+		resp, err := srv.ResumeSession(context.Background(), &harnessv2.ResumeSessionRequest{SessionId: sessionID})
 		resumeCh <- resumeOutcome{resp: resp, err: err}
 	}()
 	cancel1()
@@ -327,7 +344,7 @@ func TestIssue121CancelBeforeStartAckThenResume(t *testing.T) {
 		t.Fatal("cancel after turn/start reached the child must mark the child wedged")
 	}
 
-	resumed, err := srv.ResumeSession(context.Background(), &harnessv1.ResumeSessionRequest{SessionId: sessionID})
+	resumed, err := srv.ResumeSession(context.Background(), &harnessv2.ResumeSessionRequest{SessionId: sessionID})
 	if err != nil {
 		t.Fatalf("ResumeSession transport error: %v", err)
 	}
@@ -377,10 +394,10 @@ func TestIssue121QueuedRunAndResumeHonorDeadlines(t *testing.T) {
 	streamA.in <- issue82StartFrame(sessionID, "host-turn-held", "held A")
 	doneA := make(chan error, 1)
 	go func() { doneA <- srv.RunTurn(streamA) }()
-	streamA.waitFrame(t, func(frame *harnessv1.PluginTurnFrame) bool {
+	streamA.waitFrame(t, func(frame *harnessv2.PluginTurnFrame) bool {
 		event := frame.GetEvent()
 		return event != nil &&
-			event.GetKind() == harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
+			event.GetKind() == harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
 	})
 
 	ctxB, cancelB := context.WithTimeout(context.Background(), 60*time.Millisecond)
@@ -391,14 +408,14 @@ func TestIssue121QueuedRunAndResumeHonorDeadlines(t *testing.T) {
 	go func() { doneB <- srv.RunTurn(streamB) }()
 
 	type resumeOutcome struct {
-		resp *harnessv1.ResumeSessionResponse
+		resp *harnessv2.ResumeSessionResponse
 		err  error
 	}
 	ctxResume, cancelResume := context.WithTimeout(context.Background(), 60*time.Millisecond)
 	defer cancelResume()
 	doneResume := make(chan resumeOutcome, 1)
 	go func() {
-		resp, err := srv.ResumeSession(ctxResume, &harnessv1.ResumeSessionRequest{SessionId: sessionID})
+		resp, err := srv.ResumeSession(ctxResume, &harnessv2.ResumeSessionRequest{SessionId: sessionID})
 		doneResume <- resumeOutcome{resp: resp, err: err}
 	}()
 
@@ -472,19 +489,19 @@ func TestIssue121CloseWhileReplacementInitializesLeavesNoOrphan(t *testing.T) {
 	}
 
 	type resumeOutcome struct {
-		resp *harnessv1.ResumeSessionResponse
+		resp *harnessv2.ResumeSessionResponse
 		err  error
 	}
 	doneResume := make(chan resumeOutcome, 1)
 	go func() {
-		resp, err := srv.ResumeSession(context.Background(), &harnessv1.ResumeSessionRequest{SessionId: sessionID})
+		resp, err := srv.ResumeSession(context.Background(), &harnessv2.ResumeSessionRequest{SessionId: sessionID})
 		doneResume <- resumeOutcome{resp: resp, err: err}
 	}()
 	issue121WaitEventPrefix(t, eventLog, "initialize-held")
 
 	closed := make(chan struct{})
 	go func() {
-		_, _ = srv.CloseSession(context.Background(), &harnessv1.CloseSessionRequest{SessionId: sessionID})
+		_, _ = srv.CloseSession(context.Background(), &harnessv2.CloseSessionRequest{SessionId: sessionID})
 		close(closed)
 	}()
 	select {
@@ -548,10 +565,10 @@ func TestIssue121QueuedSuccessorDoesNotEnterWedgedChild(t *testing.T) {
 	streamA.in <- issue82StartFrame(sessionID, "host-turn-wedge", "wedge forever")
 	doneA := make(chan error, 1)
 	go func() { doneA <- srv.RunTurn(streamA) }()
-	streamA.waitFrame(t, func(frame *harnessv1.PluginTurnFrame) bool {
+	streamA.waitFrame(t, func(frame *harnessv2.PluginTurnFrame) bool {
 		event := frame.GetEvent()
 		return event != nil &&
-			event.GetKind() == harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
+			event.GetKind() == harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
 	})
 
 	ctxB, cancelB := context.WithTimeout(context.Background(), 10*time.Second)
@@ -589,7 +606,7 @@ func TestIssue121QueuedSuccessorDoesNotEnterWedgedChild(t *testing.T) {
 		t.Fatalf("fake interrupt failure was not observed; events:\n%s", strings.Join(events, "\n"))
 	}
 
-	resumed, err := srv.ResumeSession(context.Background(), &harnessv1.ResumeSessionRequest{SessionId: sessionID})
+	resumed, err := srv.ResumeSession(context.Background(), &harnessv2.ResumeSessionRequest{SessionId: sessionID})
 	if err != nil {
 		t.Fatalf("ResumeSession transport error: %v", err)
 	}
@@ -636,13 +653,13 @@ func TestIssue121AbortTurnUsesAcknowledgedCodexTurnID(t *testing.T) {
 	stream.in <- issue82StartFrame(sessionID, "host-turn-A", "interrupt me")
 	done := make(chan error, 1)
 	go func() { done <- srv.RunTurn(stream) }()
-	stream.waitFrame(t, func(frame *harnessv1.PluginTurnFrame) bool {
+	stream.waitFrame(t, func(frame *harnessv2.PluginTurnFrame) bool {
 		event := frame.GetEvent()
 		return event != nil &&
-			event.GetKind() == harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
+			event.GetKind() == harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
 	})
 
-	abortResp, err := srv.AbortTurn(context.Background(), &harnessv1.AbortTurnRequest{
+	abortResp, err := srv.AbortTurn(context.Background(), &harnessv2.AbortTurnRequest{
 		SessionId: sessionID,
 		TurnId:    "host-turn-A",
 	})
@@ -694,13 +711,13 @@ func TestIssue121DelayedAbortDoesNotTargetSuccessor(t *testing.T) {
 	streamB.in <- issue82StartFrame(sessionID, "host-turn-B", "second held")
 	doneB := make(chan error, 1)
 	go func() { doneB <- srv.RunTurn(streamB) }()
-	streamB.waitFrame(t, func(frame *harnessv1.PluginTurnFrame) bool {
+	streamB.waitFrame(t, func(frame *harnessv2.PluginTurnFrame) bool {
 		event := frame.GetEvent()
 		return event != nil &&
-			event.GetKind() == harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
+			event.GetKind() == harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
 	})
 
-	abortResp, err := srv.AbortTurn(context.Background(), &harnessv1.AbortTurnRequest{
+	abortResp, err := srv.AbortTurn(context.Background(), &harnessv2.AbortTurnRequest{
 		SessionId: sessionID,
 		TurnId:    "host-turn-A",
 	})
@@ -765,10 +782,10 @@ func TestIssue121SuccessorNotificationsSurviveBarrierRace(t *testing.T) {
 	streamA.in <- issue82StartFrame(sessionID, "host-turn-A", "race A")
 	doneA := make(chan error, 1)
 	go func() { doneA <- srv.RunTurn(streamA) }()
-	streamA.waitFrame(t, func(frame *harnessv1.PluginTurnFrame) bool {
+	streamA.waitFrame(t, func(frame *harnessv2.PluginTurnFrame) bool {
 		event := frame.GetEvent()
 		return event != nil &&
-			event.GetKind() == harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
+			event.GetKind() == harnessv2.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
 	})
 
 	ctxB, cancelB := context.WithTimeout(context.Background(), 60*time.Millisecond)

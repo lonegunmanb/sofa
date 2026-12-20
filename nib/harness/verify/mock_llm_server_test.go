@@ -767,3 +767,53 @@ func TestMockLLMServer_ResponsesDistinctIDsAndPreviousResponseID(t *testing.T) {
 		t.Fatalf("created response identity mismatch: %+v", createdResp)
 	}
 }
+
+func TestMockLLMServer_AnthropicDoesNotSkipOrdinaryStructuredTitleRequest(t *testing.T) {
+	server, err := NewMockLLMServer([]MockLLMStep{{Text: "scripted-primary"}, {Text: "scripted-second"}})
+	if err != nil {
+		t.Fatalf("NewMockLLMServer: %v", err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+
+	body := map[string]any{
+		"model":      "claude-test",
+		"max_tokens": 512,
+		"messages":   []any{map[string]any{"role": "user", "content": "produce a structured report"}},
+		"output_config": map[string]any{
+			"format": map[string]any{
+				"type": "json_schema",
+				"schema": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"title":   map[string]any{"type": "string"},
+						"summary": map[string]any{"type": "string"},
+					},
+				},
+			},
+		},
+	}
+	events := postMockRequest(t, server.BaseURL()+"/v1/messages", body)
+	text := ""
+	for _, event := range events {
+		if event.Event == "content_block_delta" {
+			text += event.Data
+		}
+	}
+	if !strings.Contains(text, "scripted-primary") {
+		t.Fatalf("ordinary structured request was skipped; response=%s", text)
+	}
+	if got := server.RequestCount(); got != 1 {
+		t.Fatalf("RequestCount = %d, want 1", got)
+	}
+
+	titleBody := map[string]any{
+		"model":      "claude-test",
+		"max_tokens": 20,
+		"system":     []any{map[string]any{"type": "text", "text": "You are naming a coding session"}},
+		"messages":   []any{map[string]any{"role": "user", "content": "title this session"}},
+	}
+	_ = postMockRequest(t, server.BaseURL()+"/v1/messages", titleBody)
+	if got := server.RequestCount(); got != 1 {
+		t.Fatalf("genuine Claude title request was not ignored; RequestCount=%d", got)
+	}
+}

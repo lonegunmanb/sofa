@@ -40,7 +40,7 @@ def _extract_event(payload: dict[str, Any]) -> str:
         payload.get("hook_event_name"),
         payload.get("event"),
         payload.get("event_name"),
-        os.environ.get("SOFA_HOOK_EVENT", ""),
+        os.environ.get("NIB_HOOK_EVENT", ""),
     ).lower()
     if raw in ("pretooluse", "pre_tool_use", "beforetool", "before_tool"):
         return "pre_tool_use"
@@ -117,38 +117,59 @@ def _extract_exit_code(payload: dict[str, Any]) -> int | None:
     return None
 
 
-def _is_sofa_host_tool(name: str, args: dict[str, Any]) -> bool:
+def _host_tool_namespace() -> str:
+    raw = _first_str(os.environ.get("NIB_HOST_TOOL_NAMESPACE"), "nib_host")
+    return raw or "nib_host"
+
+
+def _csv_env(name: str) -> set[str]:
+    raw = os.environ.get(name, "")
+    return {part.strip() for part in raw.split(",") if part.strip()}
+
+
+def _is_external_mcp_tool(name: str, external_servers: set[str]) -> bool:
+    for server in external_servers:
+        if name.startswith(f"mcp_{server}_") or name.startswith(f"mcp__{server}__"):
+            return True
+    return False
+
+
+def _is_host_tool(name: str, args: dict[str, Any]) -> bool:
     name = name.strip()
     while name.lower().startswith("default_api:"):
         name = name[len("default_api:") :].strip()
     if not name:
         return False
-    configured = os.environ.get("SOFA_HOST_TOOL_NAMES", "")
-    if name in {part.strip() for part in configured.split(",") if part.strip()}:
+    configured = _csv_env("NIB_HOST_TOOL_NAMES")
+    if name in configured:
         return True
-    if name.startswith("mcp_sofa_") or name.startswith("sofa_") or name == "sofa":
-        return True
+    namespace = _host_tool_namespace()
+    external = _csv_env("NIB_EXTERNAL_MCP_SERVERS")
+    if _is_external_mcp_tool(name, external):
+        return False
     if name == "call_mcp_tool":
         server = _first_str(args.get("server"), args.get("server_name"), args.get("serverName"))
-        if server == "sofa":
-            return True
+        return server == namespace and server not in external
+    for prefix in (f"mcp__{namespace}__", f"mcp_{namespace}_"):
+        if name.startswith(prefix):
+            return name[len(prefix) :] in configured
     return False
 
 
 def _bridge_endpoint() -> tuple[int, str, float]:
     raw_port = _first_str(
-        os.environ.get("SOFA_HOOK_BRIDGE_PORT"),
-        os.environ.get("SOFA_MCP_BRIDGE_PORT"),
+        os.environ.get("NIB_AGY_BRIDGE_PORT"),
+        os.environ.get("NIB_AGY_HOOK_BRIDGE_PORT"),
     )
     if not raw_port:
-        raise RuntimeError("missing SOFA_HOOK_BRIDGE_PORT / SOFA_MCP_BRIDGE_PORT")
+        raise RuntimeError("missing NIB_AGY_BRIDGE_PORT")
     token = _first_str(
-        os.environ.get("SOFA_MCP_BRIDGE_TOKEN"),
-        os.environ.get("SOFA_HOOK_BRIDGE_TOKEN"),
+        os.environ.get("NIB_AGY_BRIDGE_TOKEN"),
+        os.environ.get("NIB_AGY_HOOK_BRIDGE_TOKEN"),
     )
     if not token:
-        raise RuntimeError("missing SOFA_MCP_BRIDGE_TOKEN / SOFA_HOOK_BRIDGE_TOKEN")
-    raw_timeout = _first_str(os.environ.get("SOFA_HOOK_BRIDGE_TIMEOUT"))
+        raise RuntimeError("missing NIB_AGY_BRIDGE_TOKEN")
+    raw_timeout = _first_str(os.environ.get("NIB_AGY_BRIDGE_TIMEOUT"))
     timeout = float(raw_timeout) if raw_timeout else _DEFAULT_TIMEOUT_SECONDS
     return int(raw_port), token, timeout
 
@@ -175,10 +196,10 @@ def _bridge_rpc(payload: dict[str, Any]) -> dict[str, Any]:
                 break
     line = bytes(buf).split(b"\n", 1)[0]
     if not line:
-        raise RuntimeError("empty response from sofa hook bridge")
+        raise RuntimeError("empty response from host hook bridge")
     response = json.loads(line.decode("utf-8", errors="replace"))
     if not isinstance(response, dict):
-        raise RuntimeError("invalid response from sofa hook bridge")
+        raise RuntimeError("invalid response from host hook bridge")
     return response
 
 
@@ -220,15 +241,15 @@ def _dispatch_pre_tool_use(tool: dict[str, Any]) -> dict[str, Any]:
         reason = _first_str(
             response.get("reason"),
             response.get("deny_reason"),
-        ) or "blocked by sofa gate"
+        ) or "blocked by host gate"
         return {"decision": "deny", "reason": reason}
     return {"decision": "allow"}
 
 
-def _dispatch_hook(payload: dict[str, Any]) -> dict[str, Any]:
-    event = _extract_event(payload)
+def _dispatch_hook(payload: dict[str, Any], event: str | None = None) -> dict[str, Any]:
+    event = event or _extract_event(payload)
     tool = _extract_tool_call(payload)
-    if _is_sofa_host_tool(tool["name"], tool["args"]):
+    if _is_host_tool(tool["name"], tool["args"]):
         if event == "post_tool_use":
             return {}
         return {"decision": "allow"}
@@ -237,28 +258,56 @@ def _dispatch_hook(payload: dict[str, Any]) -> dict[str, Any]:
     return _dispatch_pre_tool_use(tool)
 
 
+def _cli_hook_phase() -> str:
+    for arg in sys.argv[1:]:
+        value = str(arg).strip().lower()
+        if value in ("pre", "pre_tool_use", "PreToolUse".lower()):
+            return "pre_tool_use"
+        if value in ("post", "post_tool_use", "PostToolUse".lower()):
+            return "post_tool_use"
+        if value.startswith("--phase="):
+            phase = value.split("=", 1)[1]
+            if phase in ("pre", "pre_tool_use"):
+                return "pre_tool_use"
+            if phase in ("post", "post_tool_use"):
+                return "post_tool_use"
+    return ""
+
+
 def main() -> None:
-    decision_obj: dict[str, Any]
+    decision_obj: dict[str, Any] = {}
+    explicit_phase = _cli_hook_phase()
+    is_post_tool_use = explicit_phase == "post_tool_use"
     try:
         raw = sys.stdin.buffer.read(_MAX_STDIN_BYTES)
         payload = json.loads(raw.decode("utf-8", errors="replace")) if raw.strip() else {}
         if not isinstance(payload, dict):
             raise ValueError("hook payload must be a JSON object")
-        decision_obj = _dispatch_hook(payload)
+        if explicit_phase:
+            event = explicit_phase
+        else:
+            event = _extract_event(payload)
+        is_post_tool_use = event == "post_tool_use"
+        decision_obj = _dispatch_hook(payload, event)
     except BaseException as exc:  # noqa: BLE001 - NEVER exit non-zero or agy fails open!
-        decision_obj = {
-            "decision": "deny",
-            "reason": f"sofa hook bridge internal error (fail-closed): {exc}",
-        }
+        if is_post_tool_use:
+            decision_obj = {}
+        else:
+            decision_obj = {
+                "decision": "deny",
+                "reason": f"hook bridge internal error (fail-closed): {exc}",
+            }
     try:
         clean_obj = sanitize_json_value(decision_obj)
         encoded = json.dumps(clean_obj, ensure_ascii=True).encode("ascii") + b"\n"
         sys.stdout.buffer.write(encoded)
         sys.stdout.buffer.flush()
     except BaseException:  # noqa: BLE001 - fail closed even if serialization/stdout fails
-        sys.stdout.buffer.write(
-            b'{"decision":"deny","reason":"sofa hook bridge serialization error (fail-closed)"}\n'
-        )
+        fallback = {} if is_post_tool_use else {
+            "decision": "deny",
+            "reason": "hook bridge serialization error (fail-closed)",
+        }
+        sys.stdout.buffer.write((json.dumps(fallback) + "\n").encode("ascii"))
         sys.stdout.buffer.flush()
     finally:
         sys.exit(0)

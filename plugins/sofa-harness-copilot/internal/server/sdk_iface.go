@@ -9,7 +9,7 @@ import (
 
 	sdk "github.com/github/copilot-sdk/go"
 	"github.com/github/copilot-sdk/go/rpc"
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 )
 
 const unboundedTurnDeadline = 365 * 24 * time.Hour
@@ -44,7 +44,7 @@ type sdkSession interface {
 	On(sdk.SessionEventHandler) func()
 	Abort(context.Context) error
 	Disconnect() error
-	ReadMCPResource(ctx context.Context, serverName, uri string) ([]*harnessv1.MCPResourceContent, error)
+	ReadMCPResource(ctx context.Context, serverName, uri string) ([]*harnessv2.MCPResourceContent, error)
 }
 
 func defaultClientFactory(cliPath string, env []string) (sdkClient, error) {
@@ -146,7 +146,7 @@ func (s *officialSession) Disconnect() error {
 	return s.sdk.Disconnect()
 }
 
-func (s *officialSession) ReadMCPResource(ctx context.Context, serverName, uri string) ([]*harnessv1.MCPResourceContent, error) {
+func (s *officialSession) ReadMCPResource(ctx context.Context, serverName, uri string) ([]*harnessv2.MCPResourceContent, error) {
 	result, err := s.sdk.RPC.MCP.Resources().Read(ctx, &rpc.MCPResourcesReadRequest{
 		ServerName: serverName,
 		URI:        uri,
@@ -154,9 +154,9 @@ func (s *officialSession) ReadMCPResource(ctx context.Context, serverName, uri s
 	if err != nil {
 		return nil, fmt.Errorf("read MCP resource %q from server %q: %w", uri, serverName, err)
 	}
-	contents := make([]*harnessv1.MCPResourceContent, 0, len(result.Contents))
+	contents := make([]*harnessv2.MCPResourceContent, 0, len(result.Contents))
 	for _, item := range result.Contents {
-		out := &harnessv1.MCPResourceContent{
+		out := &harnessv2.MCPResourceContent{
 			Uri: item.URI,
 		}
 		if item.MIMEType != nil {
@@ -183,7 +183,7 @@ func (s *officialSession) ReadMCPResource(ctx context.Context, serverName, uri s
 	return sanitizeMCPResourceContents(contents), nil
 }
 
-func sanitizeMCPResourceContents(contents []*harnessv1.MCPResourceContent) []*harnessv1.MCPResourceContent {
+func sanitizeMCPResourceContents(contents []*harnessv2.MCPResourceContent) []*harnessv2.MCPResourceContent {
 	for _, content := range contents {
 		if content == nil {
 			continue

@@ -86,6 +86,7 @@ func (s *issue82Session) RunTurn(ctx context.Context, prompt string, _ func(runt
 
 func (s *issue82Session) Abort(context.Context) error  { return nil }
 func (s *issue82Session) Resume(context.Context) error { return nil }
+func (s *issue82Session) Flush(context.Context) error  { return nil }
 
 func (s *issue82Session) ReadMCPResource(context.Context, string, string) ([]runtime.MCPResourceContent, error) {
 	return nil, nil
@@ -127,7 +128,7 @@ type issue82Opener struct {
 }
 
 func (o *issue82Opener) Capabilities(context.Context) (runtime.Capabilities, error) {
-	return runtime.Capabilities{HarnessName: "issue82"}, nil
+	return withV2TestCapabilities(runtime.Capabilities{HarnessName: "issue82"}), nil
 }
 
 func (o *issue82Opener) Open(_ context.Context, cfg runtime.SessionConfig) (runtime.Session, error) {
@@ -456,7 +457,7 @@ func TestIssue82_PreToolUseDefersInterjectionWhileNonHostToolInFlight(t *testing
 	ctx := context.Background()
 	hooks := &issue82Hooks{}
 	var events []runtime.Event
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		Hooks: hooks,
 		OnEvent: func(ev runtime.Event) {
 			events = append(events, ev)
@@ -497,7 +498,7 @@ func TestIssue82_PreToolUseDefersInterjectionWhileNonHostToolInFlight(t *testing
 func TestIssue82_HostToolWrapperKeepsInterjectionInResult(t *testing.T) {
 	ctx := context.Background()
 	hooks := &issue82Hooks{}
-	gates := NewGateController(GateControllerConfig{Hooks: hooks})
+	gates := newTestGateController(GateControllerConfig{Hooks: hooks})
 
 	_, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{ToolCallID: "tc-busy", ToolName: "view"})
 	require.NoError(t, err)
@@ -516,7 +517,7 @@ func TestIssue82_HostToolWrapperKeepsInterjectionInResult(t *testing.T) {
 func TestIssue82_DuplicatePreToolUseExcludesCurrentCallFromDeferral(t *testing.T) {
 	ctx := context.Background()
 	hooks := &issue82Hooks{}
-	gates := NewGateController(GateControllerConfig{Hooks: hooks})
+	gates := newTestGateController(GateControllerConfig{Hooks: hooks})
 
 	first, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{ToolCallID: "tc-same", ToolName: "view"})
 	require.NoError(t, err)
@@ -538,7 +539,7 @@ func TestIssue82_DeniedToolPreservesDeferredInterjection(t *testing.T) {
 	ctx := context.Background()
 	hooks := &issue82Hooks{}
 	var events []runtime.Event
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		Hooks: hooks,
 		OnEvent: func(ev runtime.Event) {
 			events = append(events, ev)

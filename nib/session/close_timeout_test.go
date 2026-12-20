@@ -41,6 +41,7 @@ func (s *closeTestSession) RunTurn(ctx context.Context, _ string, _ func(runtime
 
 func (s *closeTestSession) Abort(context.Context) error  { return nil }
 func (s *closeTestSession) Resume(context.Context) error { return nil }
+func (s *closeTestSession) Flush(context.Context) error  { return nil }
 
 func (s *closeTestSession) ReadMCPResource(context.Context, string, string) ([]runtime.MCPResourceContent, error) {
 	return nil, nil
@@ -59,7 +60,7 @@ func (s *closeTestSession) Close(ctx context.Context) error {
 type closeTestOpener struct{ sess runtime.Session }
 
 func (o *closeTestOpener) Capabilities(context.Context) (runtime.Capabilities, error) {
-	return runtime.Capabilities{HarnessName: "close-test"}, nil
+	return withV2TestCapabilities(runtime.Capabilities{HarnessName: "close-test"}), nil
 }
 
 func (o *closeTestOpener) Open(_ context.Context, cfg runtime.SessionConfig) (runtime.Session, error) {

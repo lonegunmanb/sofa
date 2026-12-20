@@ -14,7 +14,7 @@ import (
 
 func TestNegotiationOnlyGateLocksWorkspaceShellAndNonNegotiationHostTools(t *testing.T) {
 	ctx := context.Background()
-	gates := session.NewGateController(session.GateControllerConfig{NegotiationOnly: true})
+	gates := newTestGateController(session.GateControllerConfig{NegotiationOnly: true})
 
 	for _, toolName := range []string{"bash", "powershell", "edit", "create", "view", "grep", "glob", "mcp__repo__search"} {
 		out, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
@@ -81,7 +81,7 @@ func TestNegotiationOnlyGateLocksWorkspaceShellAndNonNegotiationHostTools(t *tes
 
 func TestWorkNegotiationProtocolRequiresExactPendingBlockerSetAndCompletes(t *testing.T) {
 	ledger := newNegotiationLedger(t, 2)
-	gates := session.NewGateController(session.GateControllerConfig{NegotiationOnly: true})
+	gates := newTestGateController(session.GateControllerConfig{NegotiationOnly: true})
 	specs, handlers, state := session.WorkNegotiationProtocolTools(
 		gates,
 		ledger,
@@ -163,7 +163,7 @@ func TestQCDisputeNegotiationProtocolRequiresExactSetAndAppliesEveryRuling(t *te
 		}))
 	}
 
-	gates := session.NewGateController(session.GateControllerConfig{})
+	gates := newTestGateController(session.GateControllerConfig{})
 	specs, handlers, state := session.QCNegotiationProtocolTools(
 		gates,
 		ledger,

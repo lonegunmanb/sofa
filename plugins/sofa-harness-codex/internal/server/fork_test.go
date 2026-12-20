@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 )
 
 // TestGetCapabilitiesAdvertisesNativeSessionFork pins the slice-168 capability
@@ -18,7 +18,7 @@ import (
 // that it can fork a live session natively.
 func TestGetCapabilitiesAdvertisesNativeSessionFork(t *testing.T) {
 	srv := newTestServer(t)
-	caps, err := srv.GetCapabilities(context.Background(), &harnessv1.GetCapabilitiesRequest{})
+	caps, err := srv.GetCapabilities(context.Background(), &harnessv2.GetCapabilitiesRequest{})
 	if err != nil {
 		t.Fatalf("GetCapabilities: %v", err)
 	}
@@ -39,7 +39,7 @@ func TestOpenSessionRejectsResumeAndForkTogether(t *testing.T) {
 	if detail == nil {
 		t.Fatal("expected resume+fork to be rejected")
 	}
-	if detail.GetCategory() != harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL || detail.GetHttpStatusCode() != 400 {
+	if detail.GetCategory() != harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL || detail.GetHttpStatusCode() != 400 {
 		t.Fatalf("resume+fork must be 400 INTERNAL, got %+v", detail)
 	}
 }
@@ -52,7 +52,7 @@ func TestOpenSessionForkUnknownThread(t *testing.T) {
 	req.ForkFromSessionId = "thread-missing"
 	resp := openTestSession(t, srv, req)
 	detail := resp.GetError()
-	if detail == nil || detail.GetCategory() != harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND {
+	if detail == nil || detail.GetCategory() != harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND {
 		t.Fatalf("expected SESSION_NOT_FOUND, got %+v", detail)
 	}
 	if detail.GetHttpStatusCode() != 404 {
@@ -73,7 +73,7 @@ func TestOpenSessionForkCreatesIndependentSessionState(t *testing.T) {
 		t.Fatalf("create source session: %v", opened.GetError())
 	}
 	t.Cleanup(func() {
-		_, _ = srv.CloseSession(context.Background(), &harnessv1.CloseSessionRequest{SessionId: opened.GetSessionId()})
+		_, _ = srv.CloseSession(context.Background(), &harnessv2.CloseSessionRequest{SessionId: opened.GetSessionId()})
 	})
 
 	sessionsDir := filepath.Join(sessionStoreRoot(source.GetSessionStoreDirectory()), "sessions")
@@ -119,7 +119,7 @@ func TestOpenSessionForkCreatesIndependentSessionState(t *testing.T) {
 		t.Fatalf("fork reused the source session dir %q", sourceDir)
 	}
 
-	if _, err := srv.CloseSession(context.Background(), &harnessv1.CloseSessionRequest{SessionId: forked.GetSessionId()}); err != nil {
+	if _, err := srv.CloseSession(context.Background(), &harnessv2.CloseSessionRequest{SessionId: forked.GetSessionId()}); err != nil {
 		t.Fatalf("close fork: %v", err)
 	}
 	if _, err := os.Stat(sourceDir); err != nil {
@@ -145,7 +145,7 @@ func TestOpenSessionForkPrefixesSystemInstructionsOnFirstTurn(t *testing.T) {
 		t.Fatalf("create source session: %v", opened.GetError())
 	}
 	t.Cleanup(func() {
-		_, _ = srv.CloseSession(context.Background(), &harnessv1.CloseSessionRequest{SessionId: opened.GetSessionId()})
+		_, _ = srv.CloseSession(context.Background(), &harnessv2.CloseSessionRequest{SessionId: opened.GetSessionId()})
 	})
 
 	forkReq := testProviderRequest(t)
@@ -157,15 +157,15 @@ func TestOpenSessionForkPrefixesSystemInstructionsOnFirstTurn(t *testing.T) {
 		t.Fatalf("fork session: %v", forked.GetError())
 	}
 	t.Cleanup(func() {
-		_, _ = srv.CloseSession(context.Background(), &harnessv1.CloseSessionRequest{SessionId: forked.GetSessionId()})
+		_, _ = srv.CloseSession(context.Background(), &harnessv2.CloseSessionRequest{SessionId: forked.GetSessionId()})
 	})
 
 	runTurn := func(turnID, prompt string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		stream := newFakeStream(ctx)
-		stream.in <- &harnessv1.HostTurnFrame{Payload: &harnessv1.HostTurnFrame_StartTurn{
-			StartTurn: &harnessv1.StartTurnRequest{
+		stream.in <- &harnessv2.HostTurnFrame{Payload: &harnessv2.HostTurnFrame_StartTurn{
+			StartTurn: &harnessv2.StartTurnRequest{
 				SessionId: forked.GetSessionId(),
 				TurnId:    turnID,
 				Prompt:    prompt,
@@ -233,7 +233,7 @@ func TestOpenSessionForkMapsAppServerFailureToSessionNotFound(t *testing.T) {
 		t.Fatalf("create source session: %v", opened.GetError())
 	}
 	t.Cleanup(func() {
-		_, _ = srv.CloseSession(context.Background(), &harnessv1.CloseSessionRequest{SessionId: opened.GetSessionId()})
+		_, _ = srv.CloseSession(context.Background(), &harnessv2.CloseSessionRequest{SessionId: opened.GetSessionId()})
 	})
 
 	forkReq := testProviderRequest(t)
@@ -241,7 +241,7 @@ func TestOpenSessionForkMapsAppServerFailureToSessionNotFound(t *testing.T) {
 	forkReq.ForkFromSessionId = opened.GetSessionId()
 	forked := openTestSession(t, srv, forkReq)
 	detail := forked.GetError()
-	if detail == nil || detail.GetCategory() != harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND {
+	if detail == nil || detail.GetCategory() != harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND {
 		t.Fatalf("expected SESSION_NOT_FOUND for a rejected fork, got %+v", detail)
 	}
 	if detail.GetHttpStatusCode() != 404 {

@@ -19,9 +19,9 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/lonegunmanb/sofa/nib/provider"
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 )
 
 func buildIssue121LoopbackPlugin(t *testing.T) string {
@@ -79,12 +79,24 @@ func TestReopenDeadSessionAfterCrashRelaunchesAndCleansSocket_Issue121(t *testin
 }
 
 type issue121InjectedHarnessServer struct {
-	harnessv1.UnimplementedAgentHarnessServer
+	harnessv2.UnimplementedAgentHarnessServer
 	mu     sync.Mutex
-	opened []*harnessv1.OpenSessionRequest
+	opened []*harnessv2.OpenSessionRequest
 }
 
-func (s *issue121InjectedHarnessServer) OpenSession(_ context.Context, req *harnessv1.OpenSessionRequest) (*harnessv1.OpenSessionResponse, error) {
+func (s *issue121InjectedHarnessServer) GetCapabilities(context.Context, *harnessv2.GetCapabilitiesRequest) (*harnessv2.GetCapabilitiesResponse, error) {
+	return &harnessv2.GetCapabilitiesResponse{
+		HarnessName:     "issue121-injected",
+		ProtocolVersion: 2,
+		BuiltinTools: []*harnessv2.BuiltinToolSpec{{
+			Name:               "bash",
+			Category:           harnessv2.ToolCategory_TOOL_CATEGORY_EXEC,
+			ExpectsStreamStart: true,
+		}},
+	}, nil
+}
+
+func (s *issue121InjectedHarnessServer) OpenSession(_ context.Context, req *harnessv2.OpenSessionRequest) (*harnessv2.OpenSessionResponse, error) {
 	s.mu.Lock()
 	s.opened = append(s.opened, req)
 	s.mu.Unlock()
@@ -92,21 +104,21 @@ func (s *issue121InjectedHarnessServer) OpenSession(_ context.Context, req *harn
 	if id == "" {
 		id = req.GetResumeSessionId()
 	}
-	return &harnessv1.OpenSessionResponse{SessionId: id, Resumed: req.GetResumeSessionId() != ""}, nil
+	return &harnessv2.OpenSessionResponse{SessionId: id, Resumed: req.GetResumeSessionId() != ""}, nil
 }
 
-func (s *issue121InjectedHarnessServer) ResumeSession(context.Context, *harnessv1.ResumeSessionRequest) (*harnessv1.ResumeSessionResponse, error) {
-	return &harnessv1.ResumeSessionResponse{}, nil
+func (s *issue121InjectedHarnessServer) ResumeSession(context.Context, *harnessv2.ResumeSessionRequest) (*harnessv2.ResumeSessionResponse, error) {
+	return &harnessv2.ResumeSessionResponse{}, nil
 }
 
-func (s *issue121InjectedHarnessServer) CloseSession(context.Context, *harnessv1.CloseSessionRequest) (*harnessv1.CloseSessionResponse, error) {
-	return &harnessv1.CloseSessionResponse{}, nil
+func (s *issue121InjectedHarnessServer) CloseSession(context.Context, *harnessv2.CloseSessionRequest) (*harnessv2.CloseSessionResponse, error) {
+	return &harnessv2.CloseSessionResponse{}, nil
 }
 
 func TestReopenDeadSessionInjectedConnectedClientKeepsOpenFallback_Issue121(t *testing.T) {
 	fake := &issue121InjectedHarnessServer{}
 	server := grpc.NewServer()
-	harnessv1.RegisterAgentHarnessServer(server, fake)
+	harnessv2.RegisterAgentHarnessServer(server, fake)
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	go func() { _ = server.Serve(lis) }()
@@ -115,7 +127,7 @@ func TestReopenDeadSessionInjectedConnectedClientKeepsOpenFallback_Issue121(t *t
 	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
-	opener := runtime.NewGRPCClientOpener(harnessv1.NewAgentHarnessClient(conn))
+	opener := runtime.NewGRPCClientOpener(harnessv2.NewAgentHarnessClient(conn))
 
 	exec, err := NewRetryExecutor(provider.RetryPolicy{LifecycleRetries: 2, Interval: time.Millisecond})
 	require.NoError(t, err)

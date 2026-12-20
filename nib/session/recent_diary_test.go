@@ -179,7 +179,7 @@ func TestAppendRecentDiarySummaryIfMissingDeduplicatesCoveredEntries(t *testing.
 }
 
 func TestGateControllerTracksLatestTwoWorkDiariesAndExemptsReadOnlyRoles(t *testing.T) {
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		SessionRole: "worker",
 		InitialRecentDiaries: []TimelineCheckpoint{
 			{Seq: 1, Diary: DiaryInput{Completed: []string{"SEED_OLD"}}},
@@ -205,7 +205,7 @@ func TestGateControllerTracksLatestTwoWorkDiariesAndExemptsReadOnlyRoles(t *test
 
 	for _, role := range []string{"qc", " QC ", "expert1", "EXPERT2"} {
 		t.Run(role, func(t *testing.T) {
-			readOnly := NewGateController(GateControllerConfig{
+			readOnly := newTestGateController(GateControllerConfig{
 				SessionRole: role,
 				InitialRecentDiaries: []TimelineCheckpoint{
 					{Seq: 1, Diary: DiaryInput{Completed: []string{"ROLE_SEEDED_SECRET"}}},
@@ -221,7 +221,7 @@ func TestGateControllerTracksLatestTwoWorkDiariesAndExemptsReadOnlyRoles(t *test
 		})
 	}
 
-	switched := NewGateController(GateControllerConfig{
+	switched := newTestGateController(GateControllerConfig{
 		InitialRecentDiaries: []TimelineCheckpoint{{Seq: 1, Diary: DiaryInput{Completed: []string{"SWITCH_SECRET"}}}},
 	})
 	require.NotEmpty(t, switched.RecentDiarySummary())
@@ -230,7 +230,7 @@ func TestGateControllerTracksLatestTwoWorkDiariesAndExemptsReadOnlyRoles(t *test
 }
 
 func TestCheckpointWatchdogGuidanceIncludesBoundedRecentDiaries(t *testing.T) {
-	gates := NewGateController(GateControllerConfig{
+	gates := newTestGateController(GateControllerConfig{
 		SessionRole:                     "worker",
 		NoChangeCheckpointSoftThreshold: 2,
 		NoChangeCheckpointHardThreshold: 3,
@@ -265,7 +265,7 @@ func TestCheckpointWatchdogGuidanceIncludesBoundedRecentDiaries(t *testing.T) {
 	assert.Contains(t, hard.Guidance, "WATCHDOG_THREE")
 	assert.NotContains(t, hard.Guidance, "WATCHDOG_ONE")
 
-	readOnly := NewGateController(GateControllerConfig{
+	readOnly := newTestGateController(GateControllerConfig{
 		SessionRole:                     "expert1",
 		NoChangeCheckpointSoftThreshold: 1,
 		NoChangeCheckpointHardThreshold: 1,
@@ -379,7 +379,7 @@ type recentDiaryFallbackOpener struct {
 }
 
 func (o *recentDiaryFallbackOpener) Capabilities(context.Context) (runtime.Capabilities, error) {
-	return runtime.Capabilities{HarnessName: "recent-diary-fallback"}, nil
+	return withV2TestCapabilities(runtime.Capabilities{HarnessName: "recent-diary-fallback"}), nil
 }
 
 func (o *recentDiaryFallbackOpener) Open(_ context.Context, cfg runtime.SessionConfig) (runtime.Session, error) {
@@ -432,7 +432,7 @@ func TestWorkSessionNotFoundFallbackInjectsRecentDiarySummary(t *testing.T) {
 
 func TestStallAndTransportContinuationIncludeRecentDiarySummary(t *testing.T) {
 	t.Run("stall", func(t *testing.T) {
-		gates := NewGateController(GateControllerConfig{
+		gates := newTestGateController(GateControllerConfig{
 			SessionRole: "worker",
 			InitialRecentDiaries: []TimelineCheckpoint{{
 				Seq: 1,
@@ -463,7 +463,7 @@ func TestStallAndTransportContinuationIncludeRecentDiarySummary(t *testing.T) {
 	})
 
 	t.Run("transport reopen", func(t *testing.T) {
-		gates := NewGateController(GateControllerConfig{
+		gates := newTestGateController(GateControllerConfig{
 			SessionRole: "worker",
 			InitialRecentDiaries: []TimelineCheckpoint{{
 				Seq: 1,
@@ -497,7 +497,7 @@ func TestStallAndTransportContinuationIncludeRecentDiarySummary(t *testing.T) {
 func TestReadOnlyRolesNeverReceiveRecentDiarySummaries(t *testing.T) {
 	for _, role := range []string{"qc", "expert1", "expert2", " EXPERT1 "} {
 		t.Run(role, func(t *testing.T) {
-			gates := NewGateController(GateControllerConfig{
+			gates := newTestGateController(GateControllerConfig{
 				SessionRole: role,
 				InitialRecentDiaries: []TimelineCheckpoint{{
 					Seq: 1,

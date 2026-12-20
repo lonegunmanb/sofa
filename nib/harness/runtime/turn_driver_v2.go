@@ -27,6 +27,7 @@ type v2GRPCSession struct {
 	generation             uint64
 	hostToolNamespace      HostToolNamespace
 	preToolUseHook         PreToolUseHook
+	preToolUseRewriteHook  PreToolUseRewriteHook
 	postToolUseHook        PostToolUseHook
 	postToolUseContextHook PostToolUseContextHook
 	toolHandlers           map[string]ToolHandler
@@ -52,6 +53,7 @@ func newV2GRPCSession(sessionID string, client harnessv2.AgentHarnessClient, gen
 		generation:             gen,
 		hostToolNamespace:      cfg.HostToolNamespace,
 		preToolUseHook:         cfg.PreToolUseHook,
+		preToolUseRewriteHook:  cfg.PreToolUseRewriteHook,
 		postToolUseHook:        cfg.PostToolUseHook,
 		postToolUseContextHook: cfg.PostToolUseContextHook,
 		toolHandlers:           handlers,
@@ -143,7 +145,7 @@ func (s *v2GRPCSession) decidePreToolUse(ctx context.Context, req *harnessv2.Pre
 	if s.preToolUseHook == nil {
 		return PreToolUseOutput{Allow: true}
 	}
-	out, err := s.preToolUseHook(ctx, PreToolUseInput{
+	input := PreToolUseInput{
 		HookCallID:     req.GetHookCallId(),
 		ToolCallID:     req.GetToolCallId(),
 		ToolName:       req.GetToolName(),
@@ -152,9 +154,13 @@ func (s *v2GRPCSession) decidePreToolUse(ctx context.Context, req *harnessv2.Pre
 		CommandPreview: req.GetCommandPreview(),
 		Channel:        fromV2ProtoObservationChannel(req.GetChannel()),
 		SubagentID:     req.GetSubagentId(),
-	})
+	}
+	out, err := s.preToolUseHook(ctx, input)
 	if err != nil {
 		return PreToolUseOutput{Allow: false, DenyReason: err.Error()}
+	}
+	if out.Allow && len(out.ModifiedArgumentsJSON) > 0 && s.preToolUseRewriteHook != nil {
+		s.preToolUseRewriteHook(ctx, input, append([]byte(nil), out.ModifiedArgumentsJSON...))
 	}
 	return out
 }
@@ -381,7 +387,7 @@ func newV2TurnState(
 }
 
 func (s *v2TurnState) send(frame *harnessv2.HostTurnFrame) error {
-	sanitizeV2HostTurnFrame(frame)
+	sanitizeHostTurnFrame(frame)
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
 	return s.stream.Send(frame)
@@ -692,41 +698,6 @@ func (s *v2TurnState) removeFlushWaiter(flushID string) {
 	s.flushMu.Lock()
 	delete(s.flushWaiters, flushID)
 	s.flushMu.Unlock()
-}
-
-func sanitizeV2HostTurnFrame(frame *harnessv2.HostTurnFrame) {
-	if frame == nil {
-		return
-	}
-	switch payload := frame.GetPayload().(type) {
-	case *harnessv2.HostTurnFrame_StartTurn:
-		if req := payload.StartTurn; req != nil {
-			req.SessionId = sandboxruntime.SanitizeProcessOutput(req.GetSessionId())
-			req.TurnId = sandboxruntime.SanitizeProcessOutput(req.GetTurnId())
-			req.Prompt = sandboxruntime.SanitizeProcessOutput(req.GetPrompt())
-		}
-	case *harnessv2.HostTurnFrame_FlushRequest:
-		if req := payload.FlushRequest; req != nil {
-			req.FlushId = sandboxruntime.SanitizeProcessOutput(req.GetFlushId())
-		}
-	case *harnessv2.HostTurnFrame_PreToolUseDecision:
-		if decision := payload.PreToolUseDecision; decision != nil {
-			decision.HookCallId = sandboxruntime.SanitizeProcessOutput(decision.GetHookCallId())
-			decision.DenyReason = sandboxruntime.SanitizeProcessOutput(decision.GetDenyReason())
-			decision.AdditionalContext = sandboxruntime.SanitizeProcessOutput(decision.GetAdditionalContext())
-		}
-	case *harnessv2.HostTurnFrame_PostToolUseAck:
-		if ack := payload.PostToolUseAck; ack != nil {
-			ack.HookCallId = sandboxruntime.SanitizeProcessOutput(ack.GetHookCallId())
-			ack.AdditionalContext = sandboxruntime.SanitizeProcessOutput(ack.GetAdditionalContext())
-		}
-	case *harnessv2.HostTurnFrame_InvokeHostToolResponse:
-		if resp := payload.InvokeHostToolResponse; resp != nil {
-			resp.ToolCallId = sandboxruntime.SanitizeProcessOutput(resp.GetToolCallId())
-			resp.TextResultForLlm = sandboxruntime.SanitizeProcessOutput(resp.GetTextResultForLlm())
-			resp.HandlerError = sandboxruntime.SanitizeProcessOutput(resp.GetHandlerError())
-		}
-	}
 }
 
 func fromV2GetCapabilitiesResponse(resp *harnessv2.GetCapabilitiesResponse) Capabilities {

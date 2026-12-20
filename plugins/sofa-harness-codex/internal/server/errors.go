@@ -10,15 +10,15 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
 	"github.com/lonegunmanb/sofa-harness-codex/internal/appserver"
-	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 )
 
 // errorDetail builds a classified ErrorDetail. An explicit zero status is
 // preserved so callers can represent "no HTTP status" classifications.
-func errorDetail(cat harnessv1.ErrorCategory, status int32, format string, args ...any) *harnessv1.ErrorDetail {
+func errorDetail(cat harnessv2.ErrorCategory, status int32, format string, args ...any) *harnessv2.ErrorDetail {
 	message := strings.ToValidUTF8(fmt.Sprintf(format, args...), "\uFFFD")
-	return &harnessv1.ErrorDetail{
+	return &harnessv2.ErrorDetail{
 		Category:       cat,
 		HttpStatusCode: status,
 		Message:        message,
@@ -26,32 +26,32 @@ func errorDetail(cat harnessv1.ErrorCategory, status int32, format string, args 
 }
 
 // invalidArgument reports a malformed OpenSession/RunTurn request.
-func invalidArgument(format string, args ...any) *harnessv1.ErrorDetail {
-	return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 400, format, args...)
+func invalidArgument(format string, args ...any) *harnessv2.ErrorDetail {
+	return errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, 400, format, args...)
 }
 
 // authFailure reports a rejected credential or a refused host-login reuse.
-func authFailure(status int32, format string, args ...any) *harnessv1.ErrorDetail {
-	return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION, status, format, args...)
+func authFailure(status int32, format string, args ...any) *harnessv2.ErrorDetail {
+	return errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION, status, format, args...)
 }
 
-func defaultStatusForCategory(cat harnessv1.ErrorCategory) int32 {
+func defaultStatusForCategory(cat harnessv2.ErrorCategory) int32 {
 	switch cat {
-	case harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT:
+	case harnessv2.ErrorCategory_ERROR_CATEGORY_TRANSIENT:
 		return 503
-	case harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT:
+	case harnessv2.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT:
 		return 429
-	case harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION:
+	case harnessv2.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION:
 		return 401
-	case harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION:
+	case harnessv2.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION:
 		return 403
-	case harnessv1.ErrorCategory_ERROR_CATEGORY_QUOTA:
+	case harnessv2.ErrorCategory_ERROR_CATEGORY_QUOTA:
 		return 402
-	case harnessv1.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT:
+	case harnessv2.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT:
 		return 400
-	case harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND:
+	case harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND:
 		return 404
-	case harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY:
+	case harnessv2.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY:
 		return 400
 	default:
 		return 500
@@ -60,7 +60,7 @@ func defaultStatusForCategory(cat harnessv1.ErrorCategory) int32 {
 
 // classifyCodexError maps a codex app-server error to a sofa ErrorDetail so the
 // host can apply its RetryPolicy, quota rollback, and fallback decisions.
-func classifyCodexError(err error) *harnessv1.ErrorDetail {
+func classifyCodexError(err error) *harnessv2.ErrorDetail {
 	if err == nil {
 		return nil
 	}
@@ -72,22 +72,22 @@ func classifyCodexError(err error) *harnessv1.ErrorDetail {
 }
 
 // classifyMessage inspects a provider error message and HTTP status.
-func classifyMessage(message string, code int64) *harnessv1.ErrorDetail {
+func classifyMessage(message string, code int64) *harnessv2.ErrorDetail {
 	lower := strings.ToLower(message)
 	if isOrphanedToolOutputMessage(lower) {
-		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 400, "%s", truncate(message, 2000))
+		return errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, 400, "%s", truncate(message, 2000))
 	}
 	if isOutputTruncatedMessage(lower) {
-		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 0, "%s", truncate(message, 2000))
+		return errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, 0, "%s", truncate(message, 2000))
 	}
 	if isHTTPStatusCode(code) {
 		switch int32(code) {
 		case 401:
 			return authFailure(401, "%s", truncate(message, 2000))
 		case 403:
-			return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION, 403, "%s", truncate(message, 2000))
+			return errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION, 403, "%s", truncate(message, 2000))
 		case 429:
-			return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT, 429, "%s", truncate(message, 2000))
+			return errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT, 429, "%s", truncate(message, 2000))
 		}
 	}
 	status := int32(0)
@@ -96,27 +96,27 @@ func classifyMessage(message string, code int64) *harnessv1.ErrorDetail {
 		strings.Contains(lower, "incorrect api key"), strings.Contains(lower, "authentication"):
 		return authFailure(401, "%s", truncate(message, 2000))
 	case strings.Contains(lower, "403"), strings.Contains(lower, "forbidden"):
-		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION, 403, "%s", truncate(message, 2000))
+		return errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION, 403, "%s", truncate(message, 2000))
 	case strings.Contains(lower, "429"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "too many requests"):
-		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT, 429, "%s", truncate(message, 2000))
+		return errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT, 429, "%s", truncate(message, 2000))
 	case strings.Contains(lower, "insufficient_quota"), strings.Contains(lower, "quota"), strings.Contains(lower, "credit balance"):
-		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_QUOTA, 402, "%s", truncate(message, 2000))
+		return errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_QUOTA, 402, "%s", truncate(message, 2000))
 	case strings.Contains(lower, "context window"), strings.Contains(lower, "context length"),
 		strings.Contains(lower, "too many tokens"), strings.Contains(lower, "max_tokens"):
-		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT, 400, "%s", truncate(message, 2000))
+		return errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT, 400, "%s", truncate(message, 2000))
 	case strings.Contains(lower, "thread not found"), strings.Contains(lower, "session not found"),
 		strings.Contains(lower, "no such thread"), strings.Contains(lower, "unknown thread"):
-		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404, "%s", truncate(message, 2000))
+		return errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404, "%s", truncate(message, 2000))
 	case isTransientMessage(lower) && !isPermanentClientErrorMessage(lower) && !isPermanentHTTPStatus(int32(code)):
-		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT, 503, "%s", truncate(message, 2000))
+		return errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_TRANSIENT, 503, "%s", truncate(message, 2000))
 	}
 	if code != 0 {
 		status = int32(code)
 	}
 	if status == 0 {
-		status = defaultStatusForCategory(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL)
+		status = defaultStatusForCategory(harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL)
 	}
-	return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, status, "%s", truncate(message, 2000))
+	return errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, status, "%s", truncate(message, 2000))
 }
 
 var (
@@ -295,7 +295,7 @@ func isTransientMessage(lower string) bool {
 // classifyTurnError classifies the structured error carried by turn/completed.
 // Nonempty primary messages stay authoritative unless dedicated truncation
 // evidence is present; echoed request data and IDs never alter classification.
-func classifyTurnError(turnErr *appserver.TurnError) *harnessv1.ErrorDetail {
+func classifyTurnError(turnErr *appserver.TurnError) *harnessv2.ErrorDetail {
 	if turnErr == nil {
 		return nil
 	}
@@ -307,7 +307,7 @@ func classifyTurnError(turnErr *appserver.TurnError) *harnessv1.ErrorDetail {
 		if primary != "" {
 			message = primary + " " + evidence
 		}
-		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 0, "%s", truncate(message, 2000))
+		return errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, 0, "%s", truncate(message, 2000))
 	}
 	if primary != "" {
 		return classifyMessage(primary, 0)

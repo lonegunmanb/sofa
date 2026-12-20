@@ -211,6 +211,25 @@ def test_child_env_pins_eager_tool_loading():
     assert overridden.child_env["ENABLE_TOOL_SEARCH"] == "auto:5"
 
 
+def test_child_env_pins_serial_tool_use_and_honors_override():
+    resolution = resolve_auth(
+        open_params(provider=provider_config(bearer="sk-x")),
+        is_container_fn=ALWAYS_CONTAINER,
+        environ={},
+    )
+    assert resolution.child_env["CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY"] == "1"
+
+    overridden = resolve_auth(
+        open_params(
+            provider=provider_config(bearer="sk-x"),
+            harness_env={"CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY": "4"},
+        ),
+        is_container_fn=ALWAYS_CONTAINER,
+        environ={},
+    )
+    assert overridden.child_env["CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY"] == "4"
+
+
 @pytest.mark.parametrize("raw", ["", "auto", "host", "provider", "AUTO", " Host ", " PROVIDER "])
 def test_parse_auth_mode_accepts_known_values(raw):
     assert parse_auth_mode({"auth_mode": raw}) in {"", "auto", "host", "provider"}

@@ -478,7 +478,7 @@ type pluginSinkOpener struct {
 }
 
 func (o *pluginSinkOpener) Capabilities(context.Context) (harnessruntime.Capabilities, error) {
-	return harnessruntime.Capabilities{HarnessName: "fake"}, nil
+	return V2TestCapabilitiesForTest(harnessruntime.Capabilities{HarnessName: "fake"}), nil
 }
 
 func (o *pluginSinkOpener) Open(context.Context, harnessruntime.SessionConfig) (harnessruntime.Session, error) {

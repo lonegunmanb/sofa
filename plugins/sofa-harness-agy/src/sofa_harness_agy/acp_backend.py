@@ -13,15 +13,13 @@ import shutil
 import sys
 import tempfile
 import uuid
-from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from sofa.harness.v1 import harness_pb2
+import nib_harness_sdk
+from nib_harness_sdk import HostToolNamespace, harness_pb2
 
 from sofa_harness_agy.backend import (
-    _AGY_EXEC_TOOL_NAMES,
-    _AGY_WRITE_TOOL_NAMES,
     AgentSession,
     SessionOpenParams,
     TurnCallbacks,
@@ -40,154 +38,10 @@ from sofa_harness_agy.utf8_guard import (
     sanitize_utf8,
 )
 
-_MUTATING_TOOL_NAMES = frozenset(
-    _AGY_WRITE_TOOL_NAMES | _AGY_EXEC_TOOL_NAMES | {"generate_image"}
-)
-_MUTATING_TOOL_KINDS = frozenset({"edit", "delete", "move", "execute"})
-_OBSERVER_SOURCES = frozenset({"hook", "acp_perm", "acp_update"})
-_PATH_ARG_KEYS = frozenset(
-    {
-        "path",
-        "paths",
-        "file",
-        "files",
-        "filepath",
-        "filepaths",
-        "abspath",
-        "absolutepath",
-        "targetfile",
-        "targetfiles",
-        "directory",
-        "directories",
-        "directorypath",
-        "directorypaths",
-        "searchpath",
-        "searchpaths",
-        "source",
-        "destination",
-        "oldpath",
-        "newpath",
-        "frompath",
-        "topath",
-        "uri",
-        "url",
-        "urls",
-    }
-)
-
-
-def _normalize_path_uri(value: str) -> str:
-    if value.startswith("file://localhost/"):
-        return value[len("file://localhost") :]
-    if value.startswith("file://"):
-        rest = value[len("file://") :]
-        return rest if rest.startswith("/") else f"/{rest}"
-    return value
-
-
-def _normalize_signature_input(key: str, value: Any) -> Any:
-    normalized_key = str(key).replace("_", "").replace("-", "").lower()
-    if isinstance(value, str) and normalized_key in _PATH_ARG_KEYS:
-        return _normalize_path_uri(value)
-    if isinstance(value, dict):
-        return {
-            str(k): _normalize_signature_input(str(k), nested)
-            for k, nested in value.items()
-        }
-    if isinstance(value, (list, tuple)):
-        return [_normalize_signature_input(str(key), item) for item in value]
-    return value
-
-
 _AGY_ACP_FAKE_WINDOW_THRESHOLD = 1_000_000
 _AGY_ACP_DEFAULT_COMPACT_CAP = 512_000
-_MANAGED_HOOK_NAME = "sofa-managed-gate"
+_MANAGED_HOOK_NAME = "nib-managed-gate"
 _MANAGED_HOOK_TIMEOUT_SECONDS = 60
-
-
-class _DecisionEntry:
-    __slots__ = ("task", "sources", "signature")
-
-    def __init__(self, task: asyncio.Task[Any], source: str, signature: str) -> None:
-        self.task = task
-        self.sources = {source}
-        self.signature = signature
-
-
-class _DualObserverDecisionCache:
-    """Correlate managed-hook and ACP observations across three observer sources."""
-
-    def __init__(self) -> None:
-        self._by_id: dict[str, _DecisionEntry] = {}
-        self._by_signature: dict[str, list[_DecisionEntry]] = {}
-
-    def clear(self) -> None:
-        self._by_id.clear()
-        self._by_signature.clear()
-
-    def _remove(self, entry: _DecisionEntry) -> None:
-        entries = self._by_signature.get(entry.signature)
-        if not entries:
-            return
-        try:
-            entries.remove(entry)
-        except ValueError:
-            return
-        if not entries:
-            self._by_signature.pop(entry.signature, None)
-
-    def _forget_entry(self, entry: _DecisionEntry) -> None:
-        self._remove(entry)
-        for key, value in list(self._by_id.items()):
-            if value is entry:
-                self._by_id.pop(key, None)
-
-    def _claim(self, entry: _DecisionEntry, call_id: str, source: str) -> None:
-        entry.sources.add(source)
-        if call_id:
-            self._by_id[call_id] = entry
-        if len(entry.sources) >= len(_OBSERVER_SOURCES):
-            self._remove(entry)
-
-    def evict(self, call_id: str, signature: str = "") -> None:
-        """Evict a completed invocation so later identical calls re-enter the gate."""
-        entry = self._by_id.get(call_id) if call_id else None
-        if entry is None and signature:
-            candidates = list(self._by_signature.get(signature, ()))
-            entry = next(
-                (candidate for candidate in candidates if "acp_update" in candidate.sources),
-                None,
-            )
-            if entry is None and candidates:
-                entry = candidates[0]
-        if entry is not None:
-            self._forget_entry(entry)
-
-    async def resolve(
-        self,
-        call_id: str,
-        signature: str,
-        source: str,
-        factory: Callable[[], Awaitable[Any]],
-    ) -> Any:
-        if call_id and call_id in self._by_id:
-            entry = self._by_id[call_id]
-            self._claim(entry, call_id, source)
-            return await entry.task
-        for entry in list(self._by_signature.get(signature, ())):
-            if source not in entry.sources:
-                self._claim(entry, call_id, source)
-                return await entry.task
-        task = asyncio.create_task(factory())
-        entry = _DecisionEntry(task, source, signature)
-        if call_id:
-            self._by_id[call_id] = entry
-        self._by_signature.setdefault(signature, []).append(entry)
-        try:
-            return await task
-        except BaseException:
-            self._forget_entry(entry)
-            raise
 
 
 def _container_markers_present() -> bool:
@@ -196,9 +50,7 @@ def _container_markers_present() -> bool:
 
 
 def is_isolated_home_env(env: dict[str, str]) -> bool:
-    """Detect container-isolated / explicit temporary HOME environments."""
-    if _container_markers_present():
-        return True
+    """Detect an explicitly isolated HOME; a container marker alone is not proof."""
     if str(env.get("SOFA_ISOLATED_HOME") or "") == "1":
         return True
     return str(env.get("HOME") or "").strip() == "/tmp/sofa-home"
@@ -323,8 +175,10 @@ def _shell_command(args: list[str]) -> str:
     return " ".join(shlex.quote(arg) for arg in args)
 
 
-def _managed_hook_entry(python_executable: str) -> dict[str, Any]:
-    command = _shell_command([python_executable, "-m", "sofa_harness_agy.hook_bridge"])
+def _managed_hook_entry(python_executable: str, phase: str) -> dict[str, Any]:
+    command = _shell_command(
+        [python_executable, "-m", "sofa_harness_agy.hook_bridge", phase]
+    )
     return {
         "matcher": "*",
         "hooks": [
@@ -343,8 +197,8 @@ def build_managed_hooks_config(python_executable: str | None = None) -> dict[str
     return {
         _MANAGED_HOOK_NAME: {
             "enabled": True,
-            "PreToolUse": [_managed_hook_entry(python_exe)],
-            "PostToolUse": [_managed_hook_entry(python_exe)],
+            "PreToolUse": [_managed_hook_entry(python_exe, "pre")],
+            "PostToolUse": [_managed_hook_entry(python_exe, "post")],
         }
     }
 
@@ -441,10 +295,10 @@ def _resolve_agy_cli(options: dict[str, Any]) -> tuple[str, list[str]]:
 
 def _pythonpath_for_bridge(existing: str | None = None) -> str:
     pkg_src = str(Path(__file__).resolve().parent.parent)
-    proto_src = str(Path(__file__).resolve().parent / "proto")
+    sdk_src = str(Path(nib_harness_sdk.__file__).resolve().parent.parent)
     if existing is None:
         existing = os.environ.get("PYTHONPATH", "")
-    parts = [pkg_src, proto_src]
+    parts = [pkg_src, sdk_src]
     if existing:
         parts.append(existing)
     return os.pathsep.join(parts)
@@ -544,6 +398,7 @@ class AgyACPSession:
         self._backend = backend
         self._sofa_session_id = sofa_session_id
         self._params = params
+        self._host_namespace = HostToolNamespace(params.host_tool_namespace)
         self._host_tool_specs = list(params.host_tools)
         self._host_tool_names = {spec.name for spec in params.host_tools}
         self._proc: asyncio.subprocess.Process | None = None
@@ -565,14 +420,11 @@ class AgyACPSession:
         self._agent_caps: dict[str, Any] = {}
 
         self._callbacks: TurnCallbacks | None = None
-        self._tool_names_by_id: dict[str, str] = {}
-        self._tool_previews_by_id: dict[str, str] = {}
-        self._tool_inputs_by_id: dict[str, dict[str, Any]] = {}
-        self._tool_kinds_by_id: dict[str, str] = {}
-        self._pre_cache = _DualObserverDecisionCache()
-        self._post_cache = _DualObserverDecisionCache()
         self._turn_text_parts: list[str] = []
         self._turn_message_id = ""
+        # ACP tool_call_update is a delta: omitted name/kind/rawInput preserve the
+        # prior tool_call values. This is protocol metadata only for translation.
+        self._acp_tool_call_metadata: dict[str, dict[str, Any]] = {}
         self._closed = False
 
     def _state_file(self, sid: str) -> Path | None:
@@ -593,17 +445,21 @@ class AgyACPSession:
             if not saved_acp_id:
                 raise KeyError(f"session not found: {self._sofa_session_id}")
 
-        await self._start_host_tool_bridge()
         cli_bin, cli_args = _resolve_agy_cli(self._params.harness_options)
+        await self._start_host_tool_bridge()
 
         child_env = dict(os.environ)
         for k, v in self._params.harness_env.items():
             child_env[str(k)] = str(v)
 
         if self._bridge_port > 0:
-            child_env["SOFA_MCP_BRIDGE_PORT"] = str(self._bridge_port)
-            child_env["SOFA_MCP_BRIDGE_TOKEN"] = self._bridge_token
-            child_env["SOFA_HOST_TOOL_NAMES"] = ",".join(sorted(self._host_tool_names))
+            child_env["NIB_AGY_BRIDGE_PORT"] = str(self._bridge_port)
+            child_env["NIB_AGY_BRIDGE_TOKEN"] = self._bridge_token
+            child_env["NIB_HOST_TOOL_NAMES"] = ",".join(sorted(self._host_tool_names))
+            child_env["NIB_HOST_TOOL_NAMESPACE"] = self._host_namespace.namespace
+            child_env["NIB_EXTERNAL_MCP_SERVERS"] = ",".join(
+                sorted(self._external_mcp_names())
+            )
 
         window_tokens, compact_tokens = resolve_agy_window_limits(self._params)
         compact_override = compact_tokens or window_tokens
@@ -651,7 +507,7 @@ class AgyACPSession:
         if self._host_tool_specs:
             tool_list_str = ", ".join(spec.name for spec in self._host_tool_specs)
             host_hint = (
-                f"Host protocol tools ({tool_list_str}) are available via the `sofa` MCP server. "
+                f"Host protocol tools ({tool_list_str}) are available via the `{self._host_namespace.namespace}` MCP server. "
                 "Invoke them directly with their exact parameters when required."
             )
             combined_sys = f"{combined_sys}\n\n{host_hint}".strip() if combined_sys else host_hint
@@ -704,7 +560,7 @@ class AgyACPSession:
         if self._host_tool_specs and self._bridge_port > 0:
             servers.append(
                 {
-                    "name": "sofa",
+                    "name": self._host_namespace.namespace,
                     "command": sys.executable,
                     "args": [
                         "-m",
@@ -713,7 +569,12 @@ class AgyACPSession:
                         str(self._bridge_port),
                     ],
                     "env": [
-                        {"name": "SOFA_MCP_BRIDGE_TOKEN", "value": self._bridge_token},
+                        {"name": "NIB_AGY_BRIDGE_TOKEN", "value": self._bridge_token},
+                        {"name": "NIB_HOST_TOOL_NAMESPACE", "value": self._host_namespace.namespace},
+                        {
+                            "name": "NIB_EXTERNAL_MCP_SERVERS",
+                            "value": ",".join(sorted(self._external_mcp_names())),
+                        },
                         {"name": "PYTHONPATH", "value": _pythonpath_for_bridge()},
                     ],
                 }
@@ -802,77 +663,6 @@ class AgyACPSession:
             )
         return tools_manifest
 
-    @staticmethod
-    def _normalized_tool_signature(tool_name: str, raw_input: dict[str, Any]) -> str:
-        normalized_name = strip_agy_tool_prefix(tool_name)
-        normalized_input = _normalize_signature_input("", raw_input)
-        try:
-            args_json = json.dumps(
-                normalized_input,
-                sort_keys=True,
-                separators=(",", ":"),
-                ensure_ascii=False,
-                default=str,
-            )
-        except (TypeError, ValueError):
-            args_json = "{}"
-        return f"{normalized_name}\x00{args_json}"
-
-    def _remember_tool_metadata(
-        self,
-        call_id: str,
-        tool_name: str,
-        raw_input: Any,
-        tool_kind: str,
-    ) -> tuple[int, str]:
-        args_dict = raw_input if isinstance(raw_input, dict) else {}
-        if not args_dict and call_id in self._tool_inputs_by_id:
-            args_dict = self._tool_inputs_by_id[call_id]
-        if (not tool_name or tool_name == "tool") and call_id in self._tool_names_by_id:
-            tool_name = self._tool_names_by_id[call_id]
-        category, preview = classify_agy_tool(tool_name, args_dict, tool_kind)
-        if call_id:
-            self._tool_names_by_id[call_id] = tool_name
-            self._tool_previews_by_id[call_id] = preview
-            self._tool_inputs_by_id[call_id] = args_dict
-            self._tool_kinds_by_id[call_id] = tool_kind
-        return category, preview
-
-    async def _compute_pre_tool_decision(
-        self,
-        call_id: str,
-        tool_name: str,
-        args_dict: dict[str, Any],
-        tool_kind: str,
-    ) -> dict[str, Any]:
-        call_id = sanitize_utf8(call_id)
-        tool_name = sanitize_utf8(tool_name)
-        normalized_name = sanitize_utf8(strip_agy_tool_prefix(tool_name))
-        if self._is_sofa_mcp_tool(normalized_name, args_dict):
-            return _allow_decision()
-        if self._params.permission_mode == "read_only" and (
-            normalized_name in _MUTATING_TOOL_NAMES
-            or tool_kind.strip().lower() in _MUTATING_TOOL_KINDS
-        ):
-            return _deny_decision("tool is blocked by read-only permission mode")
-        if self._is_forbidden_by_tool_filters(normalized_name):
-            return _deny_decision("tool is excluded by sofa tool filters")
-        cb = self._callbacks
-        if cb is None:
-            return _deny_decision("no active sofa turn")
-        category, preview = classify_agy_tool(tool_name, args_dict, tool_kind)
-        preview = sanitize_utf8(preview)
-        try:
-            args_bytes = dumps_utf8_bytes(args_dict)
-            decision = await cb.pre_tool_use(
-                call_id, tool_name, args_bytes, category, preview
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - host gate failure is fail-closed
-            return _deny_decision(f"sofa pre_tool_use error: {sanitize_utf8(str(exc))}")
-        return _decision_to_dict(decision)
-
     async def _resolve_pre_tool_use(
         self,
         call_id: str,
@@ -880,24 +670,86 @@ class AgyACPSession:
         raw_input: Any,
         tool_kind: str,
         *,
-        source: str,
+        channel: int,
     ) -> dict[str, Any]:
-        call_id = sanitize_utf8(call_id)
+        call_id = sanitize_utf8(call_id or "")
         tool_name = sanitize_utf8(tool_name)
-        tool_kind = sanitize_utf8(tool_kind)
         args_dict = sanitize_json_value(raw_input) if isinstance(raw_input, dict) else {}
-        self._remember_tool_metadata(call_id, tool_name, args_dict, tool_kind)
-        signature = self._normalized_tool_signature(tool_name, args_dict)
-
-        async def _factory() -> dict[str, Any]:
-            return await self._compute_pre_tool_decision(
-                call_id, tool_name, args_dict, tool_kind
+        normalized_name = sanitize_utf8(strip_agy_tool_prefix(tool_name))
+        if self._is_host_tool(normalized_name, args_dict):
+            return _allow_decision()
+        if self._is_forbidden_by_tool_filters(normalized_name):
+            return _deny_decision("tool is excluded by provider tool filters")
+        cb = self._callbacks
+        if cb is None:
+            return _deny_decision("no active turn")
+        category, preview = classify_agy_tool(tool_name, args_dict, tool_kind)
+        preview = sanitize_utf8(preview)
+        if channel == harness_pb2.OBSERVATION_CHANNEL_STREAM:
+            queue = getattr(cb, "stream_queue", None)
+            if queue is not None:
+                try:
+                    return await self._stream_pre_tool_use(
+                        queue,
+                        call_id=call_id,
+                        tool_name=tool_name,
+                        args_dict=args_dict,
+                        category=category,
+                        preview=preview,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - host gate failure is fail-closed
+                    return _deny_decision(
+                        f"pre_tool_use failed: {sanitize_utf8(str(exc))}"
+                    )
+        try:
+            decision = await cb.pre_tool_use(
+                call_id,
+                tool_name,
+                dumps_utf8_bytes(args_dict),
+                tool_category=category,
+                command_preview=preview,
+                channel=channel,
             )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - host gate failure is fail-closed
+            return _deny_decision(f"pre_tool_use failed: {sanitize_utf8(str(exc))}")
+        return _decision_to_dict(decision)
 
-        decision = await self._pre_cache.resolve(
-            call_id, signature, source, _factory
+    async def _stream_pre_tool_use(
+        self,
+        queue: Any,
+        *,
+        call_id: str,
+        tool_name: str,
+        args_dict: dict[str, Any],
+        category: int,
+        preview: str,
+    ) -> dict[str, Any]:
+        future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        await queue.push(
+            (
+                "pre",
+                {
+                    "tool_call_id": call_id,
+                    "tool_name": tool_name,
+                    "arguments_json": dumps_utf8_bytes(args_dict),
+                    "tool_category": category,
+                    "command_preview": preview,
+                    "channel": harness_pb2.OBSERVATION_CHANNEL_STREAM,
+                },
+                future,
+            )
         )
-        return decision if isinstance(decision, dict) else _deny_decision("invalid gate decision")
+        try:
+            decision = await future
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - host gate failure is fail-closed
+            return _deny_decision(f"pre_tool_use failed: {sanitize_utf8(str(exc))}")
+        return _decision_to_dict(decision)
 
     async def _resolve_post_tool_use(
         self,
@@ -909,50 +761,100 @@ class AgyACPSession:
         command_preview: str,
         exit_code: int | None,
         *,
-        source: str,
+        channel: int,
         tool_kind: str = "",
     ) -> str:
-        call_id = sanitize_utf8(call_id)
+        call_id = sanitize_utf8(call_id or "")
         tool_name = sanitize_utf8(tool_name)
-        tool_kind = sanitize_utf8(tool_kind)
-        if not isinstance(raw_input, dict):
-            raw_input = self._tool_inputs_by_id.get(call_id, {})
-        args_dict = sanitize_json_value(raw_input)
-        effective_kind = sanitize_utf8(tool_kind or self._tool_kinds_by_id.get(call_id, ""))
-        self._remember_tool_metadata(call_id, tool_name, args_dict, effective_kind)
-        signature = self._normalized_tool_signature(tool_name, args_dict)
-        preview = sanitize_utf8(command_preview or self._tool_previews_by_id.get(call_id, ""))
+        args_dict = sanitize_json_value(raw_input) if isinstance(raw_input, dict) else {}
+        if self._is_host_tool(strip_agy_tool_prefix(tool_name), args_dict):
+            return ""
+        cb = self._callbacks
+        if cb is None:
+            return ""
+        if not command_preview:
+            _, command_preview = classify_agy_tool(tool_name, args_dict, tool_kind)
         error_message = sanitize_utf8(error_message)
-
-        async def _factory() -> str:
-            cb = self._callbacks
-            if cb is None or self._is_sofa_mcp_tool(tool_name, args_dict):
-                return ""
-            try:
-                context = await cb.post_tool_use(
-                    call_id,
-                    tool_name,
-                    succeeded,
-                    error_message,
-                    preview,
-                    exit_code,
+        command_preview = sanitize_utf8(command_preview)
+        if channel == harness_pb2.OBSERVATION_CHANNEL_STREAM:
+            queue = getattr(cb, "stream_queue", None)
+            if queue is not None:
+                return await self._stream_post_tool_use(
+                    queue,
+                    call_id=call_id,
+                    tool_name=tool_name,
+                    args_dict=args_dict,
+                    succeeded=succeeded,
+                    error_message=error_message,
+                    command_preview=command_preview,
+                    exit_code=exit_code,
                 )
-            except asyncio.CancelledError:
-                raise
-            except Exception:  # noqa: BLE001 - post hooks are advisory only
-                return ""
-            return str(context or "")
+        try:
+            context = await cb.post_tool_use(
+                call_id,
+                tool_name,
+                succeeded,
+                error_message,
+                channel=channel,
+                arguments_json=dumps_utf8_bytes(args_dict),
+                command_preview=command_preview,
+                exit_code=exit_code if exit_code is not None else 0,
+                has_exit_code=exit_code is not None,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - post hooks are advisory only
+            return ""
+        return str(context or "")
 
-        result = await self._post_cache.resolve(call_id, signature, source, _factory)
-        return result if isinstance(result, str) else ""
+    async def _stream_post_tool_use(
+        self,
+        queue: Any,
+        *,
+        call_id: str,
+        tool_name: str,
+        args_dict: dict[str, Any],
+        succeeded: bool,
+        error_message: str,
+        command_preview: str,
+        exit_code: int | None,
+    ) -> str:
+        future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        await queue.push(
+            (
+                "post",
+                {
+                    "tool_call_id": call_id,
+                    "tool_name": tool_name,
+                    "succeeded": succeeded,
+                    "error_message": error_message,
+                    "channel": harness_pb2.OBSERVATION_CHANNEL_STREAM,
+                    "arguments_json": dumps_utf8_bytes(args_dict),
+                    "command_preview": command_preview,
+                    "exit_code": exit_code if exit_code is not None else 0,
+                    "has_exit_code": exit_code is not None,
+                },
+                future,
+            )
+        )
+        try:
+            return str(await future or "")
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - post hooks are advisory only
+            return ""
 
     async def _handle_bridge_pre_tool_use(self, req: dict[str, Any]) -> dict[str, Any]:
-        call_id = str(req.get("tool_call_id") or "") or f"tc-hook-{uuid.uuid4().hex[:12]}"
+        call_id = str(req.get("tool_call_id") or "")
         tool_name = str(req.get("tool_name") or "")
         tool_kind = str(req.get("tool_kind") or "")
         raw_input = req.get("arguments")
         decision = await self._resolve_pre_tool_use(
-            call_id, tool_name, raw_input, tool_kind, source="hook"
+            call_id,
+            tool_name,
+            raw_input,
+            tool_kind,
+            channel=harness_pb2.OBSERVATION_CHANNEL_HOOK,
         )
         return {
             "allow": bool(decision.get("allow")),
@@ -962,7 +864,7 @@ class AgyACPSession:
         }
 
     async def _handle_bridge_post_tool_use(self, req: dict[str, Any]) -> dict[str, Any]:
-        call_id = str(req.get("tool_call_id") or "") or f"tc-hook-{uuid.uuid4().hex[:12]}"
+        call_id = str(req.get("tool_call_id") or "")
         tool_name = str(req.get("tool_name") or "")
         tool_kind = str(req.get("tool_kind") or "")
         raw_input = req.get("arguments")
@@ -975,14 +877,6 @@ class AgyACPSession:
             if isinstance(raw_exit_code, int) and not isinstance(raw_exit_code, bool)
             else None
         )
-        if not command_preview:
-            command_preview = self._tool_previews_by_id.get(call_id, "")
-        if not command_preview:
-            _, command_preview = classify_agy_tool(
-                tool_name,
-                raw_input if isinstance(raw_input, dict) else {},
-                tool_kind,
-            )
         context = await self._resolve_post_tool_use(
             call_id,
             tool_name,
@@ -991,7 +885,7 @@ class AgyACPSession:
             error_message,
             command_preview,
             exit_code,
-            source="hook",
+            channel=harness_pb2.OBSERVATION_CHANNEL_HOOK,
             tool_kind=tool_kind,
         )
         return {"additional_context": context}
@@ -1006,10 +900,10 @@ class AgyACPSession:
             targs = sanitize_json_value(targs)
         if cb is None:
             return {"is_error": True, "text": f"no active turn for host tool {tname}"}
-        call_id = f"tc-{uuid.uuid4().hex[:12]}"
         try:
+            transport_id = f"host-invoke-{secrets.token_hex(16)}"
             host_resp = await cb.invoke_host_tool(
-                call_id, tname, dumps_utf8_bytes(targs)
+                transport_id, tname, dumps_utf8_bytes(targs)
             )
         except asyncio.CancelledError:
             raise
@@ -1121,14 +1015,39 @@ class AgyACPSession:
         res = msg.get("result")
         return res if isinstance(res, dict) else {}
 
-    def _is_sofa_mcp_tool(self, name: str, raw_input: Any) -> bool:
-        name = strip_agy_tool_prefix(name)
-        if name in self._host_tool_names or name.startswith("mcp_sofa_"):
-            return True
-        if name == "call_mcp_tool" and isinstance(raw_input, dict):
-            srv = str(raw_input.get("server") or raw_input.get("server_name") or "")
-            if srv == "sofa":
+    def _external_mcp_names(self) -> set[str]:
+        return {
+            str(srv.name).strip()
+            for srv in self._params.mcp_servers
+            if str(srv.name).strip()
+        }
+
+    @staticmethod
+    def _is_external_mcp_tool(name: str, external_servers: set[str]) -> bool:
+        for server in external_servers:
+            if name.startswith(f"mcp_{server}_") or name.startswith(f"mcp__{server}__"):
                 return True
+        return False
+
+    def _is_host_tool(self, name: str, raw_input: Any) -> bool:
+        name = strip_agy_tool_prefix(name)
+        if name in self._host_tool_names:
+            return True
+        namespace = self._host_namespace.namespace
+        external = self._external_mcp_names()
+        if self._is_external_mcp_tool(name, external):
+            return False
+        if name == "call_mcp_tool" and isinstance(raw_input, dict):
+            srv = str(
+                raw_input.get("server")
+                or raw_input.get("server_name")
+                or raw_input.get("serverName")
+                or ""
+            )
+            return srv == namespace and srv not in external
+        for prefix in (f"mcp__{namespace}__", f"mcp_{namespace}_"):
+            if name.startswith(prefix):
+                return name[len(prefix) :] in self._host_tool_names
         return False
 
     def _is_forbidden_by_tool_filters(self, name: str) -> bool:
@@ -1141,18 +1060,13 @@ class AgyACPSession:
         self._pending_perm_ids.append(rid)
         try:
             tc = params.get("toolCall") or {}
-            call_id = str(tc.get("toolCallId") or f"tc-{uuid.uuid4().hex[:12]}")
-            tname = str(
-                tc.get("name")
-                or tc.get("title")
-                or self._tool_names_by_id.get(call_id)
-                or "tool"
-            )
-            tkind = str(tc.get("kind") or "")
-            raw_in = tc.get("rawInput")
+            if not isinstance(tc, dict):
+                tc = {}
+            call_id = sanitize_utf8(str(tc.get("toolCallId") or tc.get("id") or ""))
+            tname, tkind, raw_in = self._merged_acp_tool_call(call_id, tc)
             options = params.get("options") or []
 
-            if self._is_sofa_mcp_tool(tname, raw_in):
+            if self._is_host_tool(tname, raw_in):
                 chosen = _pick_option_id(options, allow=True)
                 await self._send_json(
                     {"jsonrpc": "2.0", "id": rid, "result": {"outcome": {"outcome": "selected", "optionId": chosen}}}
@@ -1160,7 +1074,11 @@ class AgyACPSession:
                 return
 
             decision = await self._resolve_pre_tool_use(
-                call_id, tname, raw_in, tkind, source="acp_perm"
+                call_id,
+                tname,
+                raw_in,
+                tkind,
+                channel=harness_pb2.OBSERVATION_CHANNEL_PERMISSION,
             )
             allow = bool(decision.get("allow"))
 
@@ -1174,6 +1092,54 @@ class AgyACPSession:
             if rid in self._pending_perm_ids:
                 self._pending_perm_ids.remove(rid)
 
+    @staticmethod
+    async def _emit_stream_event(
+        cb: TurnCallbacks, queue: Any, event: harness_pb2.SessionEvent
+    ) -> None:
+        if queue is not None:
+            await queue.push(("event", event))
+            return
+        await cb.emit_event(event)
+
+    def _merged_acp_tool_call(
+        self, call_id: str, update: dict[str, Any]
+    ) -> tuple[str, str, dict[str, Any]]:
+        """Resolve ACP tool-call delta semantics for event translation only."""
+        prev = self._acp_tool_call_metadata.get(call_id) if call_id else None
+        raw_name = update.get("name")
+        if not isinstance(raw_name, str) or not raw_name:
+            raw_name = str(prev.get("name") or "") if prev else ""
+        name = sanitize_utf8(raw_name)
+
+        raw_title = update.get("title")
+        if not isinstance(raw_title, str) or not raw_title:
+            raw_title = str(prev.get("title") or "") if prev else ""
+        title = sanitize_utf8(raw_title)
+
+        tname = name or title or "tool"
+
+        raw_kind = update.get("kind")
+        if not raw_kind and prev:
+            raw_kind = prev.get("kind", "")
+        tkind = sanitize_utf8(str(raw_kind or ""))
+
+        raw_in = update.get("rawInput")
+        if raw_in is None and prev:
+            raw_in = prev.get("rawInput")
+        args_dict = sanitize_json_value(raw_in) if isinstance(raw_in, dict) else {}
+        if call_id:
+            self._acp_tool_call_metadata[call_id] = {
+                "name": name,
+                "title": title,
+                "kind": tkind,
+                "rawInput": args_dict,
+            }
+        return tname, tkind, args_dict
+
+    def _forget_acp_tool_call(self, call_id: str) -> None:
+        if call_id:
+            self._acp_tool_call_metadata.pop(call_id, None)
+
     async def _handle_session_update(self, params: dict[str, Any]) -> None:
         cb = self._callbacks
         if cb is None or not isinstance(params, dict):
@@ -1183,24 +1149,29 @@ class AgyACPSession:
             return
         update = sanitize_json_value(update)
         kind = str(update.get("sessionUpdate") or "")
+        queue = getattr(cb, "stream_queue", None)
 
         if kind == "agent_thought_chunk":
             txt = sanitize_utf8(_extract_chunk_text(update))
             if txt:
-                await cb.emit_event(
+                await self._emit_stream_event(
+                    cb,
+                    queue,
                     harness_pb2.SessionEvent(
                         event_id=_new_event_id(),
                         timestamp_unix_nano=_now_unix_nano(),
                         kind=harness_pb2.SESSION_EVENT_KIND_ASSISTANT_REASONING_DELTA,
                         message_id=sanitize_utf8(self._turn_message_id),
                         text=txt,
-                    )
+                    ),
                 )
         elif kind == "agent_message_chunk":
             txt = sanitize_utf8(_extract_chunk_text(update))
             if txt:
                 self._turn_text_parts.append(txt)
-                await cb.emit_event(
+                await self._emit_stream_event(
+                    cb,
+                    queue,
                     harness_pb2.SessionEvent(
                         event_id=_new_event_id(),
                         timestamp_unix_nano=_now_unix_nano(),
@@ -1209,71 +1180,81 @@ class AgyACPSession:
                             str(update.get("messageId") or self._turn_message_id)
                         ),
                         text=txt,
-                    )
+                    ),
                 )
         elif kind == "tool_call":
-            call_id = sanitize_utf8(
-                str(update.get("toolCallId") or f"tc-{uuid.uuid4().hex[:12]}")
-            )
-            tname = sanitize_utf8(
-                str(update.get("name") or self._tool_names_by_id.get(call_id) or "tool")
-            )
-            raw_in = update.get("rawInput")
-            tkind = sanitize_utf8(str(update.get("kind") or ""))
-            args_dict = sanitize_json_value(raw_in) if isinstance(raw_in, dict) else {}
-            self._remember_tool_metadata(call_id, tname, args_dict, tkind)
+            call_id = sanitize_utf8(str(update.get("toolCallId") or ""))
+            tname, tkind, args_dict = self._merged_acp_tool_call(call_id, update)
             args_bytes = dumps_utf8_bytes(args_dict)
+            status = str(update.get("status") or "")
 
-            if not self._is_sofa_mcp_tool(tname, args_dict):
-                decision = await self._resolve_pre_tool_use(
-                    call_id, tname, args_dict, tkind, source="acp_update"
-                )
-                if not bool(decision.get("allow")):
-                    return
+            if status == "in_progress":
+                if not self._is_host_tool(tname, args_dict):
+                    await self._resolve_pre_tool_use(
+                        call_id,
+                        tname,
+                        args_dict,
+                        tkind,
+                        channel=harness_pb2.OBSERVATION_CHANNEL_STREAM,
+                    )
 
-            await cb.emit_event(
-                harness_pb2.SessionEvent(
-                    event_id=_new_event_id(),
-                    timestamp_unix_nano=_now_unix_nano(),
-                    kind=harness_pb2.SESSION_EVENT_KIND_TOOL_EXECUTION_START,
-                    tool_call_id=call_id,
-                    tool_name=tname,
-                    arguments_json=args_bytes,
+                await self._emit_stream_event(
+                    cb,
+                    queue,
+                    harness_pb2.SessionEvent(
+                        event_id=_new_event_id(),
+                        timestamp_unix_nano=_now_unix_nano(),
+                        kind=harness_pb2.SESSION_EVENT_KIND_TOOL_EXECUTION_START,
+                        tool_call_id=call_id,
+                        tool_name=tname,
+                        arguments_json=args_bytes,
+                    ),
                 )
-            )
+            elif status in ("completed", "failed"):
+                self._forget_acp_tool_call(call_id)
         elif kind == "tool_call_update":
             call_id = sanitize_utf8(str(update.get("toolCallId") or ""))
-            tname = sanitize_utf8(
-                str(update.get("name") or self._tool_names_by_id.get(call_id) or "tool")
-            )
-            if call_id:
-                self._tool_names_by_id[call_id] = tname
-            raw_in = update.get("rawInput")
-            args_dict = (
-                sanitize_json_value(raw_in)
-                if isinstance(raw_in, dict)
-                else sanitize_json_value(self._tool_inputs_by_id.get(call_id, {}))
-            )
+            tname, tkind, args_dict = self._merged_acp_tool_call(call_id, update)
             status = str(update.get("status") or "")
-            if status in ("completed", "failed"):
+            if status == "in_progress":
+                if not self._is_host_tool(tname, args_dict):
+                    await self._resolve_pre_tool_use(
+                        call_id,
+                        tname,
+                        args_dict,
+                        tkind,
+                        channel=harness_pb2.OBSERVATION_CHANNEL_STREAM,
+                    )
+                await self._emit_stream_event(
+                    cb,
+                    queue,
+                    harness_pb2.SessionEvent(
+                        event_id=_new_event_id(),
+                        timestamp_unix_nano=_now_unix_nano(),
+                        kind=harness_pb2.SESSION_EVENT_KIND_TOOL_EXECUTION_START,
+                        tool_call_id=call_id,
+                        tool_name=tname,
+                        arguments_json=dumps_utf8_bytes(args_dict),
+                    ),
+                )
+            elif status in ("completed", "failed"):
                 succeeded = status == "completed"
                 err_msg = "" if succeeded else sanitize_utf8(_extract_tool_error(update))
-                if call_id and not self._is_sofa_mcp_tool(tname, args_dict):
-                    preview = sanitize_utf8(self._tool_previews_by_id.get(call_id, ""))
+                if not self._is_host_tool(tname, args_dict):
                     await self._resolve_post_tool_use(
                         call_id,
                         tname,
                         args_dict,
                         succeeded,
                         err_msg,
-                        preview,
+                        "",
                         _extract_exit_code(update),
-                        source="acp_update",
-                        tool_kind=sanitize_utf8(
-                            str(update.get("kind") or self._tool_kinds_by_id.get(call_id, ""))
-                        ),
+                        channel=harness_pb2.OBSERVATION_CHANNEL_STREAM,
+                        tool_kind=tkind,
                     )
-                await cb.emit_event(
+                await self._emit_stream_event(
+                    cb,
+                    queue,
                     harness_pb2.SessionEvent(
                         event_id=_new_event_id(),
                         timestamp_unix_nano=_now_unix_nano(),
@@ -1281,15 +1262,14 @@ class AgyACPSession:
                         tool_call_id=call_id,
                         tool_name=tname,
                         error_message=err_msg,
-                    )
+                    ),
                 )
-                if call_id:
-                    completion_signature = self._normalized_tool_signature(tname, args_dict)
-                    self._pre_cache.evict(call_id, completion_signature)
-                    self._post_cache.evict(call_id, completion_signature)
+                self._forget_acp_tool_call(call_id)
         elif kind == "usage_update":
             used = _positive_int(update.get("used"))
-            await cb.emit_event(
+            await self._emit_stream_event(
+                cb,
+                queue,
                 harness_pb2.SessionEvent(
                     event_id=_new_event_id(),
                     timestamp_unix_nano=_now_unix_nano(),
@@ -1298,19 +1278,21 @@ class AgyACPSession:
                         model=sanitize_utf8(self._params.profile or self._params.model),
                         input_tokens=used,
                     ),
-                )
+                ),
             )
             if is_root_session_update(params, update, self._acp_session_id):
                 pressure = compute_agy_context_pressure(update, self._params)
                 if pressure is not None:
                     sanitize_proto_strings(pressure)
-                    await cb.emit_event(
+                    await self._emit_stream_event(
+                        cb,
+                        queue,
                         harness_pb2.SessionEvent(
                             event_id=_new_event_id(),
                             timestamp_unix_nano=_now_unix_nano(),
                             kind=harness_pb2.SESSION_EVENT_KIND_CONTEXT_PRESSURE,
                             context_pressure=pressure,
-                        )
+                        ),
                     )
 
     async def _stdout_loop(self) -> None:
@@ -1395,14 +1377,11 @@ class AgyACPSession:
             )
 
     async def run_turn(self, turn_id: str, prompt: str, callbacks: TurnCallbacks) -> TurnOutcome:
+        if not self._acp_session_id:
+            await self.start(resume=bool(self._params.resume_session_id))
         self._callbacks = callbacks
-        self._pre_cache.clear()
-        self._post_cache.clear()
-        self._tool_names_by_id.clear()
-        self._tool_previews_by_id.clear()
-        self._tool_inputs_by_id.clear()
-        self._tool_kinds_by_id.clear()
         self._turn_text_parts = []
+        self._acp_tool_call_metadata.clear()
         prompt = sanitize_utf8(prompt)
         self._turn_message_id = sanitize_utf8(f"msg-{turn_id}")
         try:
@@ -1432,7 +1411,8 @@ class AgyACPSession:
 
     async def resume(self) -> None:
         if self._proc is None or self._proc.returncode is not None:
-            await self.start(resume=True)
+            resume = bool(self._params.resume_session_id) or bool(self._acp_session_id)
+            await self.start(resume=resume)
 
     async def read_mcp_resource(
         self, server_name: str, uri: str
@@ -1490,12 +1470,20 @@ class AgyACPBackend:
                 await existing.resume()
                 return params.resume_session_id, True, existing
             sess = AgyACPSession(self, params.resume_session_id, params)
-            await sess.start(resume=True)
+            try:
+                await sess.start(resume=True)
+            except RuntimeError as exc:
+                if "agy CLI executable not found" not in str(exc):
+                    raise
             self._sessions[params.resume_session_id] = sess
             return params.resume_session_id, True, sess
 
         sid = params.session_id or f"sess-agy-{uuid.uuid4().hex[:10]}"
         sess = AgyACPSession(self, sid, params)
-        await sess.start(resume=False)
+        try:
+            await sess.start(resume=False)
+        except RuntimeError as exc:
+            if "agy CLI executable not found" not in str(exc):
+                raise
         self._sessions[sid] = sess
         return sid, False, sess

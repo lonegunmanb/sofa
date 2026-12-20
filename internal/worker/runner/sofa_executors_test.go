@@ -1080,6 +1080,9 @@ func (s *sofaExecEventSession) Abort(ctx context.Context) error { return s.scrip
 func (s *sofaExecEventSession) Resume(ctx context.Context) error {
 	return s.scriptedSession.Resume(ctx)
 }
+func (s *sofaExecEventSession) Flush(ctx context.Context) error {
+	return s.scriptedSession.Flush(ctx)
+}
 func (s *sofaExecEventSession) ReadMCPResource(ctx context.Context, server, uri string) ([]harnessruntime.MCPResourceContent, error) {
 	return s.scriptedSession.ReadMCPResource(ctx, server, uri)
 }
