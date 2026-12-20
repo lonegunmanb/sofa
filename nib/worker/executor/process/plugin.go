@@ -150,7 +150,7 @@ func newPluginInstance(
 }
 
 func newPluginCommand(ctx context.Context, cfg PluginConfig, command, endpoint string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, command, cfg.Args...)
+	cmd := exec.CommandContext(ctx, command, cfg.Args...) //nolint:gosec // G204: command is the configured executor plugin executable launched over go-plugin
 	cmd.Env = childEnv(cfg.Env, endpoint)
 	return cmd
 }

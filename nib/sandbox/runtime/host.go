@@ -217,7 +217,7 @@ func (e *HostEngine) ExecStream(ctx context.Context, containerName, workDir stri
 		}
 	}
 
-	cmd := exec.CommandContext(runCtx, command[0], command[1:]...)
+	cmd := exec.CommandContext(runCtx, command[0], command[1:]...) //nolint:gosec // G204: host runtime intentionally executes the workflow-declared command argv
 	cmd.Dir = dir
 	cmd.Env = mergeHostEnv(mergeHostEnv(SanitizeHostBaseEnv(e.baseEnv()), env), e.deviceEnv())
 	cmd.WaitDelay = 2 * time.Second
@@ -516,7 +516,7 @@ func hostGatekeeperOutcome(
 }
 
 func runHostCommand(ctx context.Context, workDir string, command []string, env []string) (string, string, int, error) {
-	cmd := exec.CommandContext(ctx, command[0], command[1:]...)
+	cmd := exec.CommandContext(ctx, command[0], command[1:]...) //nolint:gosec // G204: host runtime intentionally executes the workflow-declared command argv
 	cmd.Dir = workDir
 	cmd.Env = env
 	cmd.WaitDelay = 2 * time.Second

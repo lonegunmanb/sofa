@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -575,10 +576,14 @@ func (w *TaskWorker) registerSidecarNode(act *activeTask) {
 	if strings.TrimSpace(runID) == "" || strings.TrimSpace(nodeAddr) == "" {
 		return
 	}
+	epochValue, ok := sidecarEpochFromGeneration(epoch)
+	if !ok {
+		return
+	}
 	w.sidecar.RegisterNode(SidecarNodeRegistration{
 		RunID:    runID,
 		NodeAddr: nodeAddr,
-		Epoch:    int64(epoch),
+		Epoch:    epochValue,
 		Context:  act.ctx,
 		Sessions: act.sessions,
 		Redactor: redact.New(nil),
@@ -594,7 +599,11 @@ func (w *TaskWorker) cleanupSidecarNode(act *activeTask) {
 	if strings.TrimSpace(runID) == "" || strings.TrimSpace(nodeAddr) == "" {
 		return
 	}
-	w.sidecar.CleanupNode(runID, nodeAddr, int64(epoch))
+	epochValue, ok := sidecarEpochFromGeneration(epoch)
+	if !ok {
+		return
+	}
+	w.sidecar.CleanupNode(runID, nodeAddr, epochValue)
 }
 
 // Reset tears the node's live sidecar session down.
@@ -615,4 +624,11 @@ func (m *SidecarManager) Reset(_ context.Context, req SidecarResetRequest) (Side
 	closed := m.preemptSlot(slot)
 	slot.releaseOp()
 	return SidecarResetResponse{Closed: closed}, nil
+}
+
+func sidecarEpochFromGeneration(generation uint64) (int64, bool) {
+	if generation > math.MaxInt64 {
+		return 0, false
+	}
+	return int64(generation), true
 }

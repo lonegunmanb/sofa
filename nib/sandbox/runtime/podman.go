@@ -45,7 +45,7 @@ func (execCommandRunner) Run(ctx context.Context, bin string, args []string, std
 	if err := ctx.Err(); err != nil {
 		return "", "", -1, err
 	}
-	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd := exec.CommandContext(ctx, bin, args...) //nolint:gosec // G204: bin is the vetted container runtime CLI configured for the engine
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Stdin = stdin
 	var stdoutBuf, stderrBuf bytes.Buffer
@@ -74,7 +74,7 @@ func (execCommandRunner) RunStream(ctx context.Context, bin string, args []strin
 	if err := ctx.Err(); err != nil {
 		return -1, err
 	}
-	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd := exec.CommandContext(ctx, bin, args...) //nolint:gosec // G204: bin is the vetted container runtime CLI configured for the engine
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
@@ -1341,7 +1341,7 @@ func isTransientPortFailure(err error, stderr string, exitCode int) bool {
 			return true
 		}
 	}
-	return exitCode == -1 || uint32(exitCode) == 0xffffffff
+	return exitCode == -1 || int64(exitCode) == 0xffffffff
 }
 
 func portAttemptError(containerPort int, target, stderr string, exitCode int, err error) error {

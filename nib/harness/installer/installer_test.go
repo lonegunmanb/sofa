@@ -873,6 +873,86 @@ func TestRemotePluginConcurrentInstallsSerializeCleanly(t *testing.T) {
 	}
 }
 
+func TestRemotePluginHandoffStaysBoundToResolvedCacheDirectory(t *testing.T) {
+	t.Parallel()
+
+	const (
+		exeName = "sofa-harness-copilot"
+		relDir  = "github.com/org/sofa-harness-copilot/1.2.3/linux_amd64"
+	)
+	platform := installer.Platform{OS: "linux", Arch: "amd64"}
+	cfg := newRemotePluginConfig("copilot", "1.2.3")
+	inst := installer.NewInstaller()
+
+	assertHandoff := func(t *testing.T, prep installer.PreparedPlugin, realRoot, aliasRoot string) {
+		t.Helper()
+		resolvedRealRoot, err := filepath.EvalSymlinks(realRoot)
+		require.NoError(t, err)
+		resolvedCacheDir := filepath.Join(resolvedRealRoot, filepath.FromSlash(relDir))
+		require.Equal(t, resolvedCacheDir, prep.HostDir)
+		require.Equal(t, filepath.Join(resolvedCacheDir, exeName), prep.HostPath)
+
+		before, err := os.Stat(prep.HostPath)
+		require.NoError(t, err)
+		replacement := filepath.Join(t.TempDir(), "replacement")
+		require.NoError(t, os.MkdirAll(replacement, 0o755))
+		require.NoError(t, os.Remove(aliasRoot))
+		require.NoError(t, os.Symlink(replacement, aliasRoot))
+
+		after, err := os.Stat(prep.HostPath)
+		require.NoError(t, err)
+		assert.True(t, os.SameFile(before, after), "handoff must not follow a redirected ancestor alias")
+		assert.Equal(t, resolvedCacheDir, prep.HostDir)
+	}
+
+	t.Run("verified cache hit", func(t *testing.T) {
+		t.Parallel()
+		realRoot := filepath.Join(t.TempDir(), "real")
+		cacheDir := filepath.Join(realRoot, filepath.FromSlash(relDir))
+		require.NoError(t, os.MkdirAll(cacheDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(cacheDir, ".verified.sha256"), []byte(fixtureDigest+"\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(cacheDir, exeName), []byte("#!/bin/sh\nexit 0\n"), 0o755))
+
+		aliasRoot := filepath.Join(t.TempDir(), "plugins")
+		if err := os.Symlink(realRoot, aliasRoot); err != nil {
+			t.Skipf("symlink creation not permitted on this host: %v", err)
+		}
+		lock := newRemotePluginLock(cfg, platform.Key(), "sofa-harness-copilot_linux_amd64.zip", fixtureDigest)
+		prep, err := inst.Prepare(t.Context(), cfg, platform, installer.ResolveOptions{
+			CacheRoot:      aliasRoot,
+			LockFile:       lock,
+			ReleaseFetcher: &fakeReleaseFetcher{err: errors.New("cache hit must not fetch")},
+		})
+		require.NoError(t, err)
+		assertHandoff(t, prep, realRoot, aliasRoot)
+	})
+
+	t.Run("fresh install", func(t *testing.T) {
+		t.Parallel()
+		zipBytes := buildTestZip(t, []zipEntrySpec{
+			{name: exeName, data: []byte("#!/bin/sh\nexit 0\n"), mode: 0o755},
+		})
+		sum := sha256.Sum256(zipBytes)
+		digest := hex.EncodeToString(sum[:])
+		realRoot := filepath.Join(t.TempDir(), "real")
+		require.NoError(t, os.MkdirAll(realRoot, 0o755))
+		aliasRoot := filepath.Join(t.TempDir(), "plugins")
+		if err := os.Symlink(realRoot, aliasRoot); err != nil {
+			t.Skipf("symlink creation not permitted on this host: %v", err)
+		}
+		lock := newRemotePluginLock(cfg, platform.Key(), "sofa-harness-copilot_linux_amd64.zip", digest)
+		prep, err := inst.Prepare(t.Context(), cfg, platform, installer.ResolveOptions{
+			CacheRoot: aliasRoot,
+			LockFile:  lock,
+			ReleaseFetcher: &fakeReleaseFetcher{assets: map[string][]byte{
+				"github.com/org/sofa-harness-copilot@v1.2.3/sofa-harness-copilot_linux_amd64.zip": zipBytes,
+			}},
+		})
+		require.NoError(t, err)
+		assertHandoff(t, prep, realRoot, aliasRoot)
+	})
+}
+
 type countingFetcher struct {
 	data  []byte
 	count *atomic.Int32

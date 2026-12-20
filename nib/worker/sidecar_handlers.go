@@ -97,8 +97,11 @@ func (w *TaskWorker) sidecarRegistryFor(runID, nodeAddr string, epoch int64) (*e
 		if !sidecarOwnerMatchesNode(owner.SubID, nodeAddr) {
 			continue
 		}
-		if epoch > 0 && int64(act.assign.Generation) != epoch {
-			continue
+		if epoch > 0 {
+			genEpoch, ok := sidecarEpochFromGeneration(act.assign.Generation)
+			if !ok || genEpoch != epoch {
+				continue
+			}
 		}
 		return act.sessions, true
 	}

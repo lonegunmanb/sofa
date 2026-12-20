@@ -167,7 +167,7 @@ func NewLocalSubprocessOpenerWithOptions(binPath string, args []string, opts Ope
 		return nil, errors.New("plugin executable path is required")
 	}
 	cfg := baseClientConfig(opts)
-	cfg.Cmd = exec.CommandContext(context.Background(), binPath, args...)
+	cfg.Cmd = exec.CommandContext(context.Background(), binPath, args...) //nolint:gosec // G204: binPath is the local harness plugin executable explicitly selected by the operator or API caller
 	return newOpenerFromClientConfig(cfg, false)
 }
 
@@ -588,7 +588,7 @@ func cloneExecCommandContext(ctx context.Context, cmd *exec.Cmd) *exec.Cmd {
 	if len(cmd.Args) > 1 {
 		args = append(args, cmd.Args[1:]...)
 	}
-	cloned := exec.CommandContext(ctx, cmd.Path, args...)
+	cloned := exec.CommandContext(ctx, cmd.Path, args...) //nolint:gosec // G204: clones a plugin command already selected by the operator or API caller
 	if len(cmd.Args) > 0 {
 		cloned.Args[0] = cmd.Args[0]
 	}

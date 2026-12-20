@@ -20,7 +20,7 @@ const (
 	// EnvLLMProxySocket, EnvLLMProxyToken, and EnvLLMProxyUpstream are the only
 	// proxy-related container environment variables injected by the runtime.
 	EnvLLMProxySocket   = "SOFA_LLM_PROXY_SOCKET"
-	EnvLLMProxyToken    = "SOFA_LLM_PROXY_TOKEN"
+	EnvLLMProxyToken    = "SOFA_LLM_PROXY_TOKEN" //nolint:gosec // G101: environment variable name constant, not a credential
 	EnvLLMProxyUpstream = "SOFA_LLM_PROXY_UPSTREAM"
 )
 

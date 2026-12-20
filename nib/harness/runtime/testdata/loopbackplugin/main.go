@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -692,7 +693,7 @@ func maybeWithholdHandshake() {
 		if marker := os.Getenv("SOFA_LOOPBACK_PID_MARKER"); marker != "" {
 			_ = os.WriteFile(marker, []byte(fmt.Sprintf("%d", os.Getpid())), 0o600)
 		}
-		select {}
+		time.Sleep(time.Hour)
 	}
 	_ = os.WriteFile(countFile, []byte(fmt.Sprintf("%d", os.Getpid())), 0o600)
 }
