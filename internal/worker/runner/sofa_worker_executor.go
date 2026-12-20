@@ -1465,6 +1465,18 @@ func (c *attemptScopedControlPlane) DrainInterjectionsForRole(ctx context.Contex
 	return c.NodeControlPlane.DrainInterjectionsForRole(ctx, role)
 }
 
+// ListConversation synchronizes pending runtime board deliveries into the attempt-local mirror
+// before taking the snapshot. Draining transfers each item into the base interjection queue with
+// its per-role delivery ledger intact, so visibility never consumes another role's obligation.
+func (c *attemptScopedControlPlane) ListConversation(ctx context.Context, afterSeq uint64) ([]session.ConversationEntry, int, error) {
+	if c.decisions != nil {
+		if err := drainRuntimeDecisions(ctx, c.decisions, c.NodeControlPlane, c.taskID, session.InterjectionTargetWorker); err != nil {
+			return nil, 0, err
+		}
+	}
+	return c.NodeControlPlane.ListConversation(ctx, afterSeq)
+}
+
 func (c *attemptScopedControlPlane) ListCheckpoints(ctx context.Context) ([]checkpoint.CheckpointRecord, error) {
 	records, err := c.NodeControlPlane.ListCheckpoints(ctx)
 	if err != nil {

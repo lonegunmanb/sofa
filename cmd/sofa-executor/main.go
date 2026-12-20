@@ -809,10 +809,12 @@ func (c grpcDecisionClient) DrainDecisions(ctx context.Context) ([]sofaexecutor.
 			continue
 		}
 		out = append(out, sofaexecutor.Decision{
-			ID:     item.GetId(),
-			Prompt: strings.ToValidUTF8(item.GetPrompt(), "\uFFFD"),
-			Answer: append(json.RawMessage(nil), item.GetAnswerJson()...),
-			Target: item.GetTarget(),
+			ID:               item.GetId(),
+			Prompt:           strings.ToValidUTF8(item.GetPrompt(), "\uFFFD"),
+			Answer:           append(json.RawMessage(nil), item.GetAnswerJson()...),
+			Target:           item.GetTarget(),
+			SourceKind:       item.GetSourceKind(),
+			SourceClientName: item.GetSourceClientName(),
 		})
 	}
 	return out, nil

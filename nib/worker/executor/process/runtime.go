@@ -349,10 +349,12 @@ func (h *runtimeHandler) DrainDecisions(ctx context.Context, _ *nibexecutorv1.Dr
 	out := make([]*nibexecutorv1.Decision, 0, len(decisions))
 	for _, decision := range decisions {
 		out = append(out, &nibexecutorv1.Decision{
-			Id:         decision.ID,
-			Prompt:     strings.ToValidUTF8(decision.Prompt, "\uFFFD"),
-			AnswerJson: append([]byte(nil), decision.Answer...),
-			Target:     decision.Target,
+			Id:               decision.ID,
+			Prompt:           strings.ToValidUTF8(decision.Prompt, "\uFFFD"),
+			AnswerJson:       append([]byte(nil), decision.Answer...),
+			Target:           decision.Target,
+			SourceKind:       decision.SourceKind,
+			SourceClientName: decision.SourceClientName,
 		})
 	}
 	return &nibexecutorv1.DrainDecisionsResponse{Decisions: out}, nil

@@ -242,17 +242,18 @@ func (r *WorkerRunner) buildReviseTriageInput(ctx context.Context, st *runState,
 		issues = append(issues, scrubIssueForTriage(blocker, redactor))
 	}
 	return ReviseTriagePromptInput{
-		Round:               st.qcRound,
-		TaskGoal:            st.cfg.initialPrompt,
-		QCPrompt:            st.req.QCPrompt,
-		QCCriteria:          cloneReviseTriageCriteria(st.qcCriteria),
-		GatekeeperSummary:   formatGatekeeperPassSummary(st.gatekeeperResults),
-		WorkerSummary:       scrubReviseTriageField(redactor, collectReviseTriageWorkerSummary(st)),
-		GitDiffSummary:      scrubReviseTriageField(redactor, r.collectReviseTriageGitDiff(ctx, st, blockers)),
-		PriorHumanDecisions: scrubReviseTriageField(redactor, collectReviseTriagePriorHumanDecisions(st)),
-		PriorQCRounds:       priorQCRounds,
-		OperatorGuidance:    capReviseTriageField(redactor, cfg.settings.Guidance, reviseTriageOperatorGuidanceMaxBytes),
-		Issues:              issues,
+		Round:                 st.qcRound,
+		TaskGoal:              st.cfg.initialPrompt,
+		QCPrompt:              st.req.QCPrompt,
+		QCCriteria:            cloneReviseTriageCriteria(st.qcCriteria),
+		GatekeeperSummary:     formatGatekeeperPassSummary(st.gatekeeperResults),
+		WorkerSummary:         scrubReviseTriageField(redactor, collectReviseTriageWorkerSummary(st)),
+		GitDiffSummary:        scrubReviseTriageField(redactor, r.collectReviseTriageGitDiff(ctx, st, blockers)),
+		PriorHumanDecisions:   scrubReviseTriageField(redactor, collectReviseTriagePriorHumanDecisions(st)),
+		PriorQCRounds:         priorQCRounds,
+		OperatorGuidance:      capReviseTriageField(redactor, cfg.settings.Guidance, reviseTriageOperatorGuidanceMaxBytes),
+		OperatorBoardMessages: r.collectReviseTriageOperatorBoardMessages(ctx, st, redactor),
+		Issues:                issues,
 	}
 }
 

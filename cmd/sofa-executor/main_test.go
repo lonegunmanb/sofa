@@ -632,10 +632,12 @@ func TestGRPCDecisionClientDrainDecisions(t *testing.T) {
 	listener := bufconn.Listen(1024 * 1024)
 	server := grpc.NewServer()
 	fakeServer := &fakeRuntimeDecisionServer{decisions: []*nibexecutorv1.Decision{{
-		Id:         "decision-1",
-		Prompt:     "continue?",
-		AnswerJson: []byte(`"yes"`),
-		Target:     "qc",
+		Id:               "decision-1",
+		Prompt:           "continue?",
+		AnswerJson:       []byte(`"yes"`),
+		Target:           "qc",
+		SourceKind:       "mcp",
+		SourceClientName: "mcp-client",
 	}}}
 	nibexecutorv1.RegisterRuntimeServiceServer(server, fakeServer)
 	go func() { _ = server.Serve(listener) }()
@@ -656,6 +658,8 @@ func TestGRPCDecisionClientDrainDecisions(t *testing.T) {
 	assert.Equal(t, "decision-1", decisions[0].ID)
 	assert.Equal(t, "continue?", decisions[0].Prompt)
 	assert.Equal(t, "qc", decisions[0].Target)
+	assert.Equal(t, "mcp", decisions[0].SourceKind)
+	assert.Equal(t, "mcp-client", decisions[0].SourceClientName)
 	assert.JSONEq(t, `"yes"`, string(decisions[0].Answer))
 
 	sessionClient := grpcSessionManager{client: nibexecutorv1.NewRuntimeServiceClient(conn)}
