@@ -281,7 +281,7 @@ func (c *Client) fail(err error) {
 // stream as turn notifications so every earlier item event has crossed the
 // pipe before the caller acknowledges a host FlushRequest.
 func (c *Client) FlushStdoutFence(ctx context.Context) error {
-	return c.Call(ctx, "thread/loaded/list", nil, nil)
+	return c.Call(ctx, "thread/loaded/list", map[string]any{}, nil)
 }
 
 // Call performs a request and decodes the result into out when non-nil.
