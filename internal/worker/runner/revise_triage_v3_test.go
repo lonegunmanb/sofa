@@ -84,6 +84,15 @@ func TestBuildReviseTriagePrompt_AntiPedanticCalibration(t *testing.T) {
 	} {
 		require.Contains(t, prompt, want)
 	}
+
+	// 4. Strictly gatekeeper-required pre-existing bug/race/flake scope waiver only.
+	for _, want := range []string{
+		"minimal, isolated fix for a pre-existing bug/race/flaky test that is STRICTLY required to pass the mandatory gatekeeper",
+		"ONLY changes strictly necessary to keep the mandatory gatekeeper green may be downgraded under this rule",
+		"never optional refactors or unrelated feature/contract expansions",
+	} {
+		require.Contains(t, prompt, want)
+	}
 }
 
 func TestBuildReviseTriagePrompt_V3CapsEscapesAndUTF8Safety(t *testing.T) {
