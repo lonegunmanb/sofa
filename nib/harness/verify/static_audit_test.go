@@ -40,6 +40,12 @@ func TestVerifyHelperPlugin(t *testing.T) {
 	if pidFile := os.Getenv("NIB_VERIFY_PID_FILE"); pidFile != "" {
 		_ = os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0o600)
 	}
+	if mode == "leak_provider" || mode == "leak_provider_detached" {
+		if err := startHelperProvider(mode == "leak_provider_detached"); err != nil {
+			fmt.Fprintf(os.Stderr, "start provider: %v\n", err)
+			os.Exit(5)
+		}
+	}
 	if mode == "dual_protocol" {
 		if os.Getenv(harnessplugin.Handshake.MagicCookieKey) == harnessplugin.Handshake.MagicCookieValue {
 			harnessplugin.Serve(&auditV1StubHarness{})
@@ -53,6 +59,34 @@ func TestVerifyHelperPlugin(t *testing.T) {
 	}
 	sdk.Serve(&auditStubHarness{mode: mode, expectedModel: os.Getenv("NIB_VERIFY_EXPECTED_MODEL")})
 	os.Exit(0)
+}
+
+func startHelperProvider(detached bool) error {
+	if detached && !helperDetachedSupported() {
+		return errors.New("detached provider is unsupported on this platform")
+	}
+	sleepPath, err := exec.LookPath("sleep")
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(sleepPath, "30")
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+	if detached {
+		configureHelperDetached(cmd)
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	pidFile := os.Getenv("NIB_VERIFY_PROVIDER_PID_FILE")
+	if pidFile == "" {
+		_ = cmd.Process.Kill()
+		return errors.New("NIB_VERIFY_PROVIDER_PID_FILE is required")
+	}
+	if err := os.WriteFile(pidFile, []byte(strconv.Itoa(cmd.Process.Pid)), 0o600); err != nil {
+		_ = cmd.Process.Kill()
+		return err
+	}
+	return nil
 }
 
 func (s *auditStubHarness) GetCapabilities(_ context.Context, _ *harnessv2.GetCapabilitiesRequest) (*harnessv2.GetCapabilitiesResponse, error) {
@@ -747,6 +781,103 @@ func TestRunStaticAudit_DetachedWaitingWrapperTimeoutReapsWorker(t *testing.T) {
 	runWrapperTimeoutAudit(t, wrapper, 500*time.Millisecond)
 	pid := readWorkerPID(t, pidFile)
 	assertWorkerGoneImmediately(t, pid)
+}
+
+func TestRunStaticAudit_AllowlistedOrphanSameGroupReapedOnTimeout(t *testing.T) {
+	requireLinuxForOwnershipTest(t)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	root := t.TempDir()
+	pidFile := filepath.Join(root, "worker.pid")
+	logFile := filepath.Join(root, "worker.log")
+	wrapper := filepath.Join(root, "audit-wrapper")
+	writeAllowlistedPluginWrapper(t, wrapper, exe, pidFile, logFile, false)
+	runWrapperTimeoutAudit(t, wrapper, 800*time.Millisecond)
+	pid := readWorkerPID(t, pidFile)
+	assertWorkerGoneImmediately(t, pid)
+}
+
+func TestRunStaticAudit_AllowlistedOrphanDetachedReapedOnTimeout(t *testing.T) {
+	requireLinuxForOwnershipTest(t)
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid is not available")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	root := t.TempDir()
+	pidFile := filepath.Join(root, "worker.pid")
+	logFile := filepath.Join(root, "worker.log")
+	wrapper := filepath.Join(root, "audit-wrapper")
+	writeAllowlistedPluginWrapper(t, wrapper, exe, pidFile, logFile, true)
+	runWrapperTimeoutAudit(t, wrapper, 800*time.Millisecond)
+	pid := readWorkerPID(t, pidFile)
+	assertWorkerGoneImmediately(t, pid)
+}
+
+func TestRunStaticAudit_GracefulShutdownLiveProviderFailsAndReaps(t *testing.T) {
+	requireLinuxForOwnershipTest(t)
+	for _, detached := range []bool{false, true} {
+		name := "same_group"
+		if detached {
+			name = "detached"
+		}
+		if detached {
+			if _, err := exec.LookPath("setsid"); err != nil {
+				t.Skip("setsid is not available")
+			}
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			pidFile := filepath.Join(root, "provider.pid")
+			mode := "leak_provider"
+			if detached {
+				mode = "leak_provider_detached"
+			}
+			runCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			report, err := RunStaticAudit(runCtx, testPluginAuditOptions(t, mode, "NIB_VERIFY_PROVIDER_PID_FILE="+pidFile))
+			if err != nil {
+				t.Fatalf("RunStaticAudit: %v", err)
+			}
+			if report.Passed {
+				t.Fatalf("report passed despite live provider child: %s", report.FormatText())
+			}
+			if !report.HasFailureCode(CodeCleanExitFailed) {
+				t.Fatalf("want %s, got %v", CodeCleanExitFailed, report.FailureCodes())
+			}
+			clean := findCheck(report, "clean_exit")
+			if clean == nil || clean.Passed {
+				t.Fatalf("clean_exit should fail when cleanup reaps surviving descendants: %+v", clean)
+			}
+			assertWorkerGoneImmediately(t, readWorkerPID(t, pidFile))
+		})
+	}
+}
+
+func requireLinuxForOwnershipTest(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux /proc and subreaper process ownership test")
+	}
+}
+
+func writeAllowlistedPluginWrapper(t *testing.T, wrapper, exe, pidFile, logFile string, detached bool) {
+	t.Helper()
+	handshakeEnv := `PATH="$PATH" NIB_HARNESS_PLUGIN="$NIB_HARNESS_PLUGIN" PLUGIN_CLIENT_CERT="$PLUGIN_CLIENT_CERT" PLUGIN_PROTOCOL_VERSIONS="$PLUGIN_PROTOCOL_VERSIONS" PLUGIN_UNIX_SOCKET_DIR="$PLUGIN_UNIX_SOCKET_DIR" PLUGIN_MIN_PORT="$PLUGIN_MIN_PORT" PLUGIN_MAX_PORT="$PLUGIN_MAX_PORT" NIB_VERIFY_PLUGIN_MODE=compliant`
+	var body string
+	if detached {
+		body = fmt.Sprintf(
+			"setsid sh -c 'echo $$ > \"$1\"; shift; exec \"$@\"' sh %q env -i %s %q -test.run='^TestVerifyHelperPlugin$' > %q 2>&1 &\ni=0; while [ ! -s %q ] && [ $i -lt 100 ]; do i=$((i+1)); sleep 0.01; done\nexit 0\n",
+			pidFile, handshakeEnv, exe, logFile, pidFile)
+	} else {
+		body = fmt.Sprintf("env -i %s %q -test.run='^TestVerifyHelperPlugin$' > %q 2>&1 &\necho $! > %q\nexit 0\n",
+			handshakeEnv, exe, logFile, pidFile)
+	}
+	writeExecutableScript(t, wrapper, "#!/bin/sh\n"+body)
 }
 
 func linuxProcessRunning(pid int) bool {

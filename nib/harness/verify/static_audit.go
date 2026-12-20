@@ -162,6 +162,7 @@ type auditPlugin struct {
 	client      harnessv2.AgentHarnessClient
 	opener      *nibruntime.GRPCClientOpener
 	ref         *runnerRef
+	ownership   *processOwnership
 	exitTimeout time.Duration
 	finalized   bool
 	exitState   auditExitState
@@ -185,8 +186,15 @@ func launchAuditPlugin(ctx context.Context, opts StaticAuditOptions, exe string)
 		}
 	}
 	ref := &runnerRef{}
+	ownership := acquireProcessOwnership()
+	launched := false
+	defer func() {
+		if !launched {
+			ownership.release()
+		}
+	}()
 	opener, err := nibruntime.NewRunnerOpener(
-		newAuditRunnerFunc(ctx, exe, opts.Args, opts.WorkDir, auditBaseEnv(opts.Env), ref),
+		newAuditRunnerFunc(ctx, exe, opts.Args, opts.WorkDir, auditBaseEnv(opts.Env), ref, ownership),
 		nibruntime.OpenerOptions{StartTimeout: startTimeout, V2Only: true},
 	)
 	if err != nil {
@@ -198,6 +206,7 @@ func launchAuditPlugin(ctx context.Context, opts StaticAuditOptions, exe string)
 	handle := &auditPlugin{
 		opener:      opener,
 		ref:         ref,
+		ownership:   ownership,
 		exitTimeout: opts.ExitTimeout,
 	}
 	client := opener.RPCClientV2()
@@ -206,6 +215,7 @@ func launchAuditPlugin(ctx context.Context, opts StaticAuditOptions, exe string)
 		return nil, fmt.Errorf("dispense v2 harness plugin %q: plugin does not expose a v2 harness client", opts.PluginPath)
 	}
 	handle.client = client
+	launched = true
 	return handle, nil
 }
 
@@ -225,7 +235,12 @@ func (p *auditPlugin) finalize() auditExitState {
 			_ = r.Kill(context.Background())
 			_ = r.waitExited(p.exitTimeout)
 		}
+		_ = r.ForceStop(context.Background())
 		p.exitState = r.state()
+	}
+	if p.ownership != nil {
+		p.ownership.release()
+		p.ownership = nil
 	}
 	return p.exitState
 }
@@ -624,25 +639,27 @@ func auditCleanExit(report *Report, state auditExitState) {
 		})
 		return
 	}
-	clean := state.Exited && !state.ForcedKill && state.ExitCode == 0 && state.WaitErr == nil
+	clean := state.Exited && !state.ForcedKill && !state.DescendantsKilled && state.ExitCode == 0 && state.WaitErr == nil
 	if clean {
 		report.AddCheck(CheckResult{
 			Name:    "clean_exit",
 			Passed:  true,
 			Message: "plugin exited cleanly with code 0 after Shutdown",
 			Details: map[string]any{
-				"exited":      true,
-				"exit_code":   0,
-				"forced_kill": false,
+				"exited":             true,
+				"exit_code":          0,
+				"forced_kill":        false,
+				"descendants_killed": false,
 			},
 		})
 		return
 	}
 	details := map[string]any{
-		"started":     state.Started,
-		"exited":      state.Exited,
-		"exit_code":   state.ExitCode,
-		"forced_kill": state.ForcedKill,
+		"started":            state.Started,
+		"exited":             state.Exited,
+		"exit_code":          state.ExitCode,
+		"forced_kill":        state.ForcedKill,
+		"descendants_killed": state.DescendantsKilled,
 	}
 	if state.WaitErr != nil {
 		details["wait_error"] = state.WaitErr.Error()
@@ -674,25 +691,28 @@ func (r *runnerRef) get() *auditRunner {
 }
 
 type auditExitState struct {
-	Started    bool
-	Exited     bool
-	ForcedKill bool
-	ExitCode   int
-	WaitErr    error
+	Started           bool
+	Exited            bool
+	ForcedKill        bool
+	DescendantsKilled bool
+	ExitCode          int
+	WaitErr           error
 }
 
 type auditRunner struct {
-	cmd        *exec.Cmd
-	path       string
-	stdout     io.ReadCloser
-	stderr     io.ReadCloser
-	mu         sync.Mutex
-	started    bool
-	exited     bool
-	forcedKill bool
-	exitCode   int
-	waitErr    error
-	waitDone   chan struct{}
+	cmd               *exec.Cmd
+	path              string
+	stdout            io.ReadCloser
+	stderr            io.ReadCloser
+	ownership         *processOwnership
+	mu                sync.Mutex
+	started           bool
+	exited            bool
+	forcedKill        bool
+	descendantsKilled bool
+	exitCode          int
+	waitErr           error
+	waitDone          chan struct{}
 }
 
 func newAuditRunnerFunc(
@@ -702,6 +722,7 @@ func newAuditRunnerFunc(
 	workDir string,
 	baseEnv []string,
 	ref *runnerRef,
+	ownership *processOwnership,
 ) func(hclog.Logger, *exec.Cmd, string) (runner.Runner, error) {
 	return func(_ hclog.Logger, spec *exec.Cmd, _ string) (runner.Runner, error) {
 		cmd := buildPluginCommand(ctx, exe, args, workDir)
@@ -711,10 +732,11 @@ func newAuditRunnerFunc(
 			cmd.Stdin = spec.Stdin
 		}
 		cmd.Env = withProcessMarkerEnv(mergeEnv(baseEnv, pluginEnv))
-		r, err := newAuditRunner(cmd, exe)
+		r, err := newAuditRunner(cmd, exe, ownership)
 		if err != nil {
 			return nil, err
 		}
+		cmd.Cancel = func() error { return r.terminateProcessTree() }
 		ref.set(r)
 		return r, nil
 	}
@@ -735,7 +757,6 @@ func buildPluginCommand(ctx context.Context, exe string, args []string, workDir 
 		cmd = exec.CommandContext(ctx, exe, args...)
 	}
 	configureProcessGroup(cmd)
-	cmd.Cancel = func() error { return killProcessTree(cmd) }
 	cmd.WaitDelay = 2 * time.Second
 	if trimmed := strings.TrimSpace(workDir); trimmed != "" {
 		cmd.Dir = trimmed
@@ -778,7 +799,7 @@ func mergeEnv(base, overlay []string) []string {
 	return merged
 }
 
-func newAuditRunner(cmd *exec.Cmd, path string) (*auditRunner, error) {
+func newAuditRunner(cmd *exec.Cmd, path string, ownership *processOwnership) (*auditRunner, error) {
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, fmt.Errorf("create plugin stdout pipe: %w", err)
@@ -788,11 +809,12 @@ func newAuditRunner(cmd *exec.Cmd, path string) (*auditRunner, error) {
 		return nil, fmt.Errorf("create plugin stderr pipe: %w", err)
 	}
 	return &auditRunner{
-		cmd:      cmd,
-		path:     path,
-		stdout:   stdout,
-		stderr:   stderr,
-		waitDone: make(chan struct{}),
+		cmd:       cmd,
+		path:      path,
+		stdout:    stdout,
+		stderr:    stderr,
+		ownership: ownership,
+		waitDone:  make(chan struct{}),
 	}, nil
 }
 
@@ -803,6 +825,7 @@ func (r *auditRunner) Start(ctx context.Context) error {
 	if err := r.cmd.Start(); err != nil {
 		return err
 	}
+	r.ownership.attachRoot(r.cmd)
 	r.mu.Lock()
 	r.started = true
 	r.mu.Unlock()
@@ -841,21 +864,26 @@ func (r *auditRunner) terminateProcessTree() error {
 		return nil
 	}
 	cmd := r.cmd
-	wasExited := r.exited
+	ownership := r.ownership
 	r.mu.Unlock()
-	err := killProcessTree(cmd)
-	if err == nil {
+	if ownership == nil {
+		return nil
+	}
+	killedRoot, killedDescendants, err := ownership.terminate(cmd)
+	if killedRoot || killedDescendants {
 		r.mu.Lock()
-		if !wasExited && !r.exited {
+		if killedRoot {
 			r.forcedKill = true
 		}
+		if killedDescendants {
+			r.descendantsKilled = true
+		}
 		r.mu.Unlock()
-		return nil
 	}
-	if errors.Is(err, os.ErrProcessDone) {
-		return nil
+	if err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return err
 	}
-	return err
+	return nil
 }
 
 func (r *auditRunner) waitExited(timeout time.Duration) bool {
@@ -879,11 +907,12 @@ func (r *auditRunner) state() auditExitState {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return auditExitState{
-		Started:    r.started,
-		Exited:     r.exited,
-		ForcedKill: r.forcedKill,
-		ExitCode:   r.exitCode,
-		WaitErr:    r.waitErr,
+		Started:           r.started,
+		Exited:            r.exited,
+		ForcedKill:        r.forcedKill,
+		DescendantsKilled: r.descendantsKilled,
+		ExitCode:          r.exitCode,
+		WaitErr:           r.waitErr,
 	}
 }
 
