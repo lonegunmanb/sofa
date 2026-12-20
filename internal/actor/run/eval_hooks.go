@@ -66,16 +66,19 @@ type ResolvedUpstream struct {
 
 // MergePolicy is the host materialization of one merge declaration.
 type MergePolicy struct {
-	Name         string
-	Upstream     ResolvedUpstream
-	SourceURL    string
-	Sources      []string
-	SourcesKnown bool
-	Strategy     string
-	MaxReworks   int
-	Sandbox      cty.Value
-	Gatekeepers  []nibspec.GatekeeperConfig
-	Tolerations  []string
+	Name             string
+	Upstream         ResolvedUpstream
+	SourceURL        string
+	Sources          []string
+	SourcesKnown     bool
+	BranchCount      int
+	BranchCountKnown bool
+	Strategy         string
+	MaxReworks       int
+	MaxReworksSet    bool
+	Sandbox          cty.Value
+	Gatekeepers      []nibspec.GatekeeperConfig
+	Tolerations      []string
 }
 
 // DynamicWorkerItem is one expanded dynamic worker instance.
@@ -133,12 +136,13 @@ type WorkerRuntimeResult struct {
 	Artifacts  map[string]ArtifactRuntimeState
 }
 
-// DynamicWorkerRuntimeResult captures the completed runtime outputs of a dynamic_worker node.
+// DynamicWorkerRuntimeResult captures the runtime outputs of a dynamic_worker node.
 type DynamicWorkerRuntimeResult struct {
 	Address   string
 	Name      string
 	Keys      []string
 	Instances map[string]WorkerRuntimeResult
+	Partial   bool
 }
 
 // SerializedWorkerRuntimeResult captures the rolling chain state of a serialized_worker node.

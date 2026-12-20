@@ -32,6 +32,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/mergeapi"
 	"github.com/lonegunmanb/sofa/internal/git/substrate"
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
+	mergespec "github.com/lonegunmanb/sofa/internal/merge/spec"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/provider"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
@@ -242,6 +243,9 @@ type nodeStateRecord struct {
 	LatestTargetSHA          string                         `json:"latest_target_sha,omitempty"`
 	ExpectedSources          []string                       `json:"expected_sources,omitempty"`
 	SourcesKnown             bool                           `json:"sources_known,omitempty"`
+	MergeMaxReworks          int                            `json:"merge_max_reworks,omitempty"`
+	MergeMaxReworksSet       bool                           `json:"merge_max_reworks_set,omitempty"`
+	MergeMaxReworksExplicit  bool                           `json:"merge_max_reworks_explicit,omitempty"`
 	EnqueuedSources          map[string]string              `json:"enqueued_sources,omitempty"`
 	MergeCandidates          map[string]MergeCandidateTrack `json:"merge_candidates,omitempty"`
 	ReworkCounts             map[string]int                 `json:"rework_counts,omitempty"`
@@ -3306,7 +3310,7 @@ func (a *RunActor) applyMergeEnqueueTicketLocked(cur *persistedRunState, mRec *n
 			nonEmptyString(ticket.LatestTargetSHA, latestTip),
 			nonEmptyString(ticket.TargetBranch, enq.targetBranch),
 			nonEmptyString(ticket.ErrorMessage, "merge source requires rework"),
-			lookupMergeMaxReworks(loaded.Plan, enq.mergeCanonAddr),
+			effectiveMergeMaxReworks(loaded.Plan, enq.mergeCanonAddr, mRec),
 			sameEpoch,
 		)
 		if action != nil {
@@ -4606,6 +4610,7 @@ func (a *RunActor) reconcileMergeNodeLocked(
 		return nil
 	}
 	recordMergeSourcesKnown(rec, mat, res)
+	syncMergeMaxReworks(rec, mat, res)
 	ensureMergeEpoch(rec)
 
 	// Anchor the pinned merge base before anything can consume it - and specifically before the
@@ -4703,6 +4708,16 @@ func recordMergeSourcesKnown(rec *nodeStateRecord, mat MergePolicy, res *reconci
 	res.mutated = true
 }
 
+func syncMergeMaxReworks(rec *nodeStateRecord, mat MergePolicy, res *reconcilePlanResult) {
+	if rec.MergeMaxReworksSet && rec.MergeMaxReworks == mat.MaxReworks && rec.MergeMaxReworksExplicit == mat.MaxReworksSet {
+		return
+	}
+	rec.MergeMaxReworks = mat.MaxReworks
+	rec.MergeMaxReworksSet = true
+	rec.MergeMaxReworksExplicit = mat.MaxReworksSet
+	res.mutated = true
+}
+
 // ensureMergeAnchorLocked publishes the pinned merge base and reports whether dispatch may proceed.
 func (a *RunActor) ensureMergeAnchorLocked(ctx context.Context, st *persistedRunState, rec *nodeStateRecord, repoURL string, res *reconcilePlanResult) (*string, *string, bool, error) {
 	tokenRef, sshKeyRef := findSourceCredentialRefs(st, repoURL)
@@ -4755,12 +4770,34 @@ func (a *RunActor) applyMergeNodeOverride(st *persistedRunState, n plan.NodeSpec
 	if !ok {
 		return mat, fmt.Errorf("node override for %s produced an unsupported merge configuration %T", rec.CanonicalAddress, derived.Merge)
 	}
-	mat.Strategy = overridden.Strategy
-	mat.MaxReworks = overridden.MaxReworks
-	mat.Sandbox = overridden.Sandbox
-	mat.Gatekeepers = overridden.Gatekeepers
-	mat.Tolerations = slices.Clone(overridden.Tolerations)
-	return mat, nil
+	return materializeMergeConfig(mat, overridden), nil
+}
+
+// materializeMergeConfig layers the override's editable policy onto the plan-derived policy while
+// preserving omitted max_reworks semantics: an explicit override value wins, while an omitted one
+// keeps deriving from the resolved upstream branch count.
+func materializeMergeConfig(base, override MergePolicy) MergePolicy {
+	base.Strategy = override.Strategy
+	if override.MaxReworksSet {
+		base.MaxReworks = override.MaxReworks
+		base.MaxReworksSet = true
+	} else {
+		base.MaxReworksSet = false
+		switch {
+		case base.SourcesKnown:
+			base.MaxReworks = len(base.Sources)
+		case override.BranchCountKnown:
+			base.MaxReworks = override.BranchCount
+		case base.BranchCountKnown:
+			base.MaxReworks = base.BranchCount
+		default:
+			base.MaxReworks = override.MaxReworks
+		}
+	}
+	base.Sandbox = override.Sandbox
+	base.Gatekeepers = override.Gatekeepers
+	base.Tolerations = slices.Clone(override.Tolerations)
+	return base
 }
 
 // prepareMergeIdentityLocked normalizes the merge target/ref and resolves its base commit.
@@ -7323,7 +7360,7 @@ func applyMergeReworkNotice(
 	if targetSource == "" {
 		targetSource = strings.TrimSpace(mRec.TargetBranch)
 	}
-	maxReworks := lookupMergeMaxReworks(loaded.Plan, notice.MergeNodeAddr)
+	maxReworks := effectiveMergeMaxReworks(loaded.Plan, notice.MergeNodeAddr, mRec)
 	prospective := protocol.LookupMergeTransition(view.track.State, protocol.MergeEvTicketReworkRequired, view.sameEpoch)
 	duplicate := prospective.Verdict == protocol.AckDuplicateNoOp
 	reworkCount := 0
@@ -10355,7 +10392,11 @@ func addEvalRuntimeNode(rt *RuntimeState, st *persistedRunState, n plan.NodeSpec
 
 func addDynamicRuntimeResult(rt *RuntimeState, st *persistedRunState, n plan.NodeSpec, canon string) {
 	rec := st.Nodes[canon]
-	if rec == nil || rec.Status != StatusSucceeded {
+	if rec == nil {
+		return
+	}
+	partial := rec.Status != StatusSucceeded
+	if partial && (!rec.DynamicExpanded || len(rec.DynamicKeys) == 0) {
 		return
 	}
 	instances := make(map[string]WorkerRuntimeResult, len(rec.DynamicKeys))
@@ -10370,6 +10411,7 @@ func addDynamicRuntimeResult(rt *RuntimeState, st *persistedRunState, n plan.Nod
 		Name:      nodeSimpleName(n),
 		Keys:      slices.Clone(rec.DynamicKeys),
 		Instances: instances,
+		Partial:   partial,
 	}
 }
 
@@ -11604,11 +11646,82 @@ func lookupMergeMaxReworks(root *plan.Plan, mergeCanon string) int {
 	if found == nil {
 		return 2
 	}
-	if maxVal := getCtyAttr(found.Config, "max_reworks"); maxVal != cty.NilVal && !maxVal.IsNull() && maxVal.IsKnown() && maxVal.Type().Equals(cty.Number) {
+	setVal := getCtyAttr(found.Config, "max_reworks_set")
+	if setVal != cty.NilVal && !setVal.IsNull() && setVal.IsKnown() && setVal.Type().Equals(cty.Bool) {
+		if setVal.True() {
+			return readMergeMaxReworksNumber(found.Config, 2)
+		}
+		if count, ok := plannedMergeBranchCount(found); ok {
+			return count
+		}
+		return 2
+	}
+	maxVal := getCtyAttr(found.Config, "max_reworks")
+	if maxVal != cty.NilVal && !maxVal.IsNull() && maxVal.IsKnown() && maxVal.Type().Equals(cty.Number) {
 		i64, _ := maxVal.AsBigFloat().Int64()
 		return int(i64)
 	}
+	if count, ok := plannedMergeBranchCount(found); ok {
+		return count
+	}
 	return 2
+}
+
+func readMergeMaxReworksNumber(config cty.Value, fallback int) int {
+	maxVal := getCtyAttr(config, "max_reworks")
+	if maxVal == cty.NilVal || maxVal.IsNull() || !maxVal.IsKnown() || !maxVal.Type().Equals(cty.Number) {
+		return fallback
+	}
+	i64, _ := maxVal.AsBigFloat().Int64()
+	return int(i64)
+}
+
+func plannedMergeBranchCount(found *plan.NodeSpec) (int, bool) {
+	sourcesVal := getCtyAttr(found.Config, "sources")
+	if sourcesVal == cty.NilVal {
+		return 0, false
+	}
+	return mergespec.SourceBranchCount(sourcesVal)
+}
+
+func plannedMergeBranchCountForCanon(root *plan.Plan, mergeCanon string) (int, bool) {
+	found := findPlanNodeCanon(root, mergeCanon, false)
+	if found == nil {
+		return 0, false
+	}
+	return plannedMergeBranchCount(found)
+}
+
+func effectiveMergeMaxReworks(root *plan.Plan, mergeCanon string, rec *nodeStateRecord) int {
+	if rec != nil {
+		if rec.MergeMaxReworksSet {
+			if rec.MergeMaxReworksExplicit {
+				return rec.MergeMaxReworks
+			}
+			if rec.SourcesKnown {
+				return len(rec.ExpectedSources)
+			}
+			if count, ok := plannedMergeBranchCountForCanon(root, mergeCanon); ok {
+				return count
+			}
+			return rec.MergeMaxReworks
+		}
+		if rec.SourcesKnown {
+			if found := findPlanNodeCanon(root, mergeCanon, false); found == nil || !mergeMaxReworksExplicit(found) {
+				return len(rec.ExpectedSources)
+			}
+		}
+	}
+	return lookupMergeMaxReworks(root, mergeCanon)
+}
+
+func mergeMaxReworksExplicit(found *plan.NodeSpec) bool {
+	setVal := getCtyAttr(found.Config, "max_reworks_set")
+	if setVal != cty.NilVal && !setVal.IsNull() && setVal.IsKnown() && setVal.Type().Equals(cty.Bool) {
+		return setVal.True()
+	}
+	maxVal := getCtyAttr(found.Config, "max_reworks")
+	return maxVal != cty.NilVal && !maxVal.IsNull() && maxVal.IsKnown() && maxVal.Type().Equals(cty.Number)
 }
 
 func resolveModuleScopedTarget(modulePath, target string) string {

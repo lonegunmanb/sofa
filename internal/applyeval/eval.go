@@ -16,6 +16,7 @@ import (
 	"github.com/lonegunmanb/golden"
 	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
 	"github.com/lonegunmanb/sofa/internal/config"
+	mergespec "github.com/lonegunmanb/sofa/internal/merge/spec"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
@@ -25,16 +26,19 @@ import (
 
 // MaterializedMerge holds a resolved merge node configuration ready for MergeActor execution.
 type MaterializedMerge struct {
-	Name         string
-	Upstream     corespec.ResolvedUpstream
-	SourceURL    string
-	Sources      []string
-	SourcesKnown bool
-	Strategy     string
-	MaxReworks   int
-	Sandbox      cty.Value
-	Gatekeepers  []workerspec.GatekeeperConfig
-	Tolerations  []string
+	Name             string
+	Upstream         corespec.ResolvedUpstream
+	SourceURL        string
+	Sources          []string
+	SourcesKnown     bool
+	BranchCount      int
+	BranchCountKnown bool
+	Strategy         string
+	MaxReworks       int
+	MaxReworksSet    bool
+	Sandbox          cty.Value
+	Gatekeepers      []workerspec.GatekeeperConfig
+	Tolerations      []string
 }
 
 // BoundModule captures a validated child module with runtime inputs materialized into its Plan.
@@ -429,9 +433,10 @@ func EvalMergeBase(ctx *hcl.EvalContext, node plan.NodeSpec, opts ...EvalOption)
 	if strategy == "" {
 		strategy = "rebase"
 	}
-	maxReworks := 2
-	if n, ok := readOptionalIntAttr(node.Config, "max_reworks"); ok {
-		maxReworks = n
+	branchCount, branchCountKnown := mergeBranchCount(sourcesVal, node.Config, sources, sourcesKnown)
+	maxReworks, maxReworksSet, maxErr := resolveMergeMaxReworks(node.Config, branchCount, branchCountKnown, node.Address)
+	if maxErr != nil {
+		return MaterializedMerge{}, maxErr
 	}
 	sandboxVal := attrOrNil(node.Config, "sandbox")
 	if sandboxVal == cty.NilVal {
@@ -461,17 +466,70 @@ func EvalMergeBase(ctx *hcl.EvalContext, node plan.NodeSpec, opts ...EvalOption)
 	}
 
 	return MaterializedMerge{
-		Name:         name,
-		Upstream:     upstream,
-		SourceURL:    sourceURL,
-		Sources:      sources,
-		SourcesKnown: sourcesKnown,
-		Strategy:     strategy,
-		MaxReworks:   maxReworks,
-		Sandbox:      sandboxVal,
-		Gatekeepers:  gatekeepers,
-		Tolerations:  tolerations,
+		Name:             name,
+		Upstream:         upstream,
+		SourceURL:        sourceURL,
+		Sources:          sources,
+		SourcesKnown:     sourcesKnown,
+		BranchCount:      branchCount,
+		BranchCountKnown: branchCountKnown,
+		Strategy:         strategy,
+		MaxReworks:       maxReworks,
+		MaxReworksSet:    maxReworksSet,
+		Sandbox:          sandboxVal,
+		Gatekeepers:      gatekeepers,
+		Tolerations:      tolerations,
 	}, nil
+}
+
+// resolveMergeMaxReworks resolves the effective merge rework budget. Explicit values
+// (including 0 and 1) always win. When max_reworks was omitted, the budget defaults to
+// the known upstream branch cardinality even while branch names are still streaming;
+// it falls back to 2 only when cardinality cannot be determined yet. Legacy archived
+// plans without max_reworks_set keep their serialized numeric value as authoritative.
+func resolveMergeMaxReworks(config cty.Value, branchCount int, branchCountKnown bool, scope string) (int, bool, error) {
+	if hasAttr(config, "max_reworks_set") {
+		set := readBoolAttr(config, "max_reworks_set", false)
+		if set {
+			n, ok := readOptionalIntAttr(config, "max_reworks")
+			if !ok {
+				return 0, false, fmt.Errorf("%s max_reworks_set is true but max_reworks is missing", scope)
+			}
+			if n < 0 {
+				return 0, false, fmt.Errorf("%s max_reworks must be non-negative", scope)
+			}
+			return n, true, nil
+		}
+		if branchCountKnown {
+			return branchCount, false, nil
+		}
+		return 2, false, nil
+	}
+	if n, ok := readOptionalIntAttr(config, "max_reworks"); ok {
+		if n < 0 {
+			return 0, false, fmt.Errorf("%s max_reworks must be non-negative", scope)
+		}
+		return n, true, nil
+	}
+	if branchCountKnown {
+		return branchCount, false, nil
+	}
+	return 2, false, nil
+}
+
+func mergeBranchCount(sourcesVal, config cty.Value, sources []string, sourcesKnown bool) (int, bool) {
+	if sourcesKnown {
+		return len(sources), true
+	}
+	if count, ok := mergespec.SourceBranchCount(sourcesVal); ok {
+		return count, true
+	}
+	if staticSources := attrOrNil(config, "sources"); staticSources != cty.NilVal {
+		if count, ok := mergespec.SourceBranchCount(staticSources); ok {
+			return count, true
+		}
+	}
+	return 0, false
 }
 
 func extractMergeSourcesSlice(val cty.Value, scope string) ([]string, bool, error) {
@@ -515,6 +573,7 @@ func collectMergeSourceBranches(out []string, val cty.Value, scope string) ([]st
 		if !unmarked.IsKnown() {
 			return out, false, nil
 		}
+		start := len(out)
 		for it := unmarked.ElementIterator(); it.Next(); {
 			_, elem := it.Element()
 			var (
@@ -526,6 +585,9 @@ func collectMergeSourceBranches(out []string, val cty.Value, scope string) ([]st
 				return out, known, err
 			}
 		}
+		if vt.IsSetType() {
+			out = dedupeBranches(out, start)
+		}
 		return out, true, nil
 	default:
 		return out, false, fmt.Errorf(
@@ -534,6 +596,22 @@ func collectMergeSourceBranches(out []string, val cty.Value, scope string) ([]st
 			vt.FriendlyName(),
 		)
 	}
+}
+
+func dedupeBranches(branches []string, start int) []string {
+	if start >= len(branches) {
+		return branches
+	}
+	seen := make(map[string]struct{}, len(branches)-start)
+	deduped := branches[:start]
+	for _, branch := range branches[start:] {
+		if _, dup := seen[branch]; dup {
+			continue
+		}
+		seen[branch] = struct{}{}
+		deduped = append(deduped, branch)
+	}
+	return deduped
 }
 
 func collectMergeSourceElement(out []string, val cty.Value, scope string) ([]string, bool, error) {

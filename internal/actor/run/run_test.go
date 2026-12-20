@@ -1339,6 +1339,18 @@ func buildAndStoreSofaPlan(
 	files map[string]string,
 ) (blob.ObjectMeta, *plan.Plan) {
 	t.Helper()
+	return buildAndStoreMutatedSofaPlan(t, ctx, store, runID, files, nil)
+}
+
+func buildAndStoreMutatedSofaPlan(
+	t *testing.T,
+	ctx context.Context,
+	store blob.Store,
+	runID string,
+	files map[string]string,
+	mutate func([]plan.NodeSpec),
+) (blob.ObjectMeta, *plan.Plan) {
+	t.Helper()
 	configDir := t.TempDir()
 	for rel, content := range files {
 		full := filepath.Join(configDir, filepath.FromSlash(rel))
@@ -1360,6 +1372,22 @@ func buildAndStoreSofaPlan(
 
 	planned, err := cfg.ExportPlan(planner.ExportOptions{})
 	require.NoError(t, err)
+	if mutate != nil {
+		nodes := planned.Nodes()
+		mutate(nodes)
+		planned, err = plan.New(plan.Args{
+			Directory:           planned.Directory(),
+			BundlePath:          planned.BundlePath(),
+			Nodes:               nodes,
+			Outputs:             planned.Outputs(),
+			Context:             planned.Context(),
+			LocalExpressions:    planned.LocalExpressions(),
+			DeferredValidations: planned.DeferredValidations(),
+			Tools:               planned.Tools(),
+			PluginLock:          planned.PluginLock(),
+		})
+		require.NoError(t, err)
+	}
 
 	archivePath := filepath.Join(t.TempDir(), "plan.sofaplan")
 	require.NoError(t, plan.SaveArchive(archivePath, planned, plan.ArchiveSource{
@@ -2510,6 +2538,716 @@ merge "integrate" {
 	assert.Equal(t, run.RunStatusSucceeded, st.Status)
 }
 
+func TestRunActor_MergeReworkLimitDefaultsToResolvedBranchCount(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-rework-default-001")
+
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+worker "a" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "A"
+}
+
+worker "b" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "B"
+}
+
+worker "c" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "C"
+}
+
+merge "integrate" {
+  upstream = source.project
+  sources  = [worker.a, worker.b, worker.c]
+}
+`,
+	})
+
+	_, err := h.runActor.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+
+	aBranch := git.WorkBranchName(h.runID, "worker.a")
+	h.completeNode(t, "worker.a", aBranch, shaW1, nil)
+	h.completeNode(t, "worker.b", git.WorkBranchName(h.runID, "worker.b"), shaW2, nil)
+	h.completeNode(t, "worker.c", git.WorkBranchName(h.runID, "worker.c"), shaRew, nil)
+	h.pumpReconcile(t)
+
+	mergeBranch := git.WorkBranchName(h.runID, "merge.integrate")
+	for epoch := uint64(1); epoch <= 3; epoch++ {
+		_, err = h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+			RunID:          h.runID,
+			MergeNodeAddr:  "merge.integrate",
+			MergeEpoch:     1,
+			SourceNodeAddr: "worker.a",
+			SourceEpoch:    epoch,
+			TargetBranch:   mergeBranch,
+			Result: runner.MergeCandidateResult{
+				Status:          runner.MergeStatusReworkSource,
+				TargetBranch:    mergeBranch,
+				LatestTargetSHA: shaMerge,
+				FailureReport:   "rebase conflict",
+			},
+		})
+		require.NoError(t, err)
+		h.pumpReconcile(t)
+		if epoch < 3 {
+			h.completeNode(t, "worker.a", aBranch, shaRew, nil)
+			h.pumpReconcile(t)
+		}
+	}
+	stBefore := h.nodeCtrl.snapshot(h.runID, "worker.a")
+	assert.Equal(t, uint64(4), stBefore.epoch, "three reworks must be allowed for a 3-branch merge default")
+
+	h.completeNode(t, "worker.a", aBranch, shaRew, nil)
+	h.pumpReconcile(t)
+	_, err = h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+		RunID:          h.runID,
+		MergeNodeAddr:  "merge.integrate",
+		MergeEpoch:     1,
+		SourceNodeAddr: "worker.a",
+		SourceEpoch:    4,
+		TargetBranch:   mergeBranch,
+		Result: runner.MergeCandidateResult{
+			Status:          runner.MergeStatusReworkSource,
+			TargetBranch:    mergeBranch,
+			LatestTargetSHA: shaMerge,
+			FailureReport:   "rebase conflict",
+		},
+	})
+	require.NoError(t, err)
+	st, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
+	require.NoError(t, err)
+	assert.Equal(t, run.RunStatusFailed, st.Status)
+	assert.Contains(t, st.ErrorMessage, "max_reworks (3)")
+}
+
+func TestRunActor_MergeReworkLimitDefaultsStreamingStaticCardinality(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-rework-streaming-static")
+
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+worker "a" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "A"
+}
+
+worker "b" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "B"
+}
+
+worker "c" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "C"
+}
+
+merge "integrate" {
+  upstream = source.project
+  sources  = [worker.a, worker.b, worker.c]
+}
+`,
+	})
+
+	_, err := h.runActor.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+
+	aBranch := git.WorkBranchName(h.runID, "worker.a")
+	h.completeNode(t, "worker.a", aBranch, shaW1, nil)
+	h.pumpReconcile(t)
+
+	mergeBranch := git.WorkBranchName(h.runID, "merge.integrate")
+	deliverNotice := func(epoch uint64) {
+		_, err := h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+			RunID:          h.runID,
+			MergeNodeAddr:  "merge.integrate",
+			MergeEpoch:     1,
+			SourceNodeAddr: "worker.a",
+			SourceEpoch:    epoch,
+			TargetBranch:   mergeBranch,
+			Result: runner.MergeCandidateResult{
+				Status:          runner.MergeStatusReworkSource,
+				TargetBranch:    mergeBranch,
+				LatestTargetSHA: shaMerge,
+				FailureReport:   "rebase conflict",
+			},
+		})
+		require.NoError(t, err)
+		h.pumpReconcile(t)
+	}
+	for epoch := uint64(1); epoch <= 3; epoch++ {
+		deliverNotice(epoch)
+		assert.Equal(t, epoch+1, h.nodeCtrl.snapshot(h.runID, "worker.a").epoch, "streaming 3-branch merge must allow rework %d before siblings publish", epoch)
+		if epoch < 3 {
+			h.completeNode(t, "worker.a", aBranch, shaRew, nil)
+			h.pumpReconcile(t)
+		}
+	}
+	h.completeNode(t, "worker.a", aBranch, shaRew, nil)
+	h.pumpReconcile(t)
+	deliverNotice(4)
+	st, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
+	require.NoError(t, err)
+	assert.Equal(t, run.RunStatusFailed, st.Status)
+	assert.Contains(t, st.ErrorMessage, "max_reworks (3)")
+}
+
+func TestRunActor_MergeReworkLimitDefaultsStreamingStaticSet(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, sourcesExpr string
+		legacy            bool
+	}{
+		{name: "distinct_set", sourcesExpr: "toset([worker.a, worker.b, worker.c])"},
+		{name: "overlapping_set", sourcesExpr: "toset([worker.a, worker.b, worker.a, worker.c])"},
+		{name: "legacy_distinct_set", sourcesExpr: "toset([worker.a, worker.b, worker.c])", legacy: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newRunHarness(t, "run-merge-rework-streaming-static-set")
+			hclText := strings.Replace(mergeReworkStaticTripleHCL(""), "sources  = [worker.a, worker.b, worker.c]", "sources  = "+tc.sourcesExpr, 1)
+			var mutate func([]plan.NodeSpec)
+			if tc.legacy {
+				mutate = func(nodes []plan.NodeSpec) {
+					for i := range nodes {
+						if nodes[i].Address != "merge.integrate" {
+							continue
+						}
+						cfg := nodes[i].Config.AsValueMap()
+						delete(cfg, "max_reworks")
+						delete(cfg, "max_reworks_set")
+						nodes[i].Config = cty.ObjectVal(cfg)
+					}
+				}
+			}
+			meta, _ := buildAndStoreMutatedSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{"main.sofa.hcl": hclText}, mutate)
+			_, err := h.runActor.StartRun(h.ctx, &run.StartRunReq{
+				RunID:       h.runID,
+				Namespace:   "default",
+				PlanBlobKey: meta.Key,
+				PlanSHA256:  meta.SHA256,
+			})
+			require.NoError(t, err)
+
+			aBranch := git.WorkBranchName(h.runID, "worker.a")
+			h.completeNode(t, "worker.a", aBranch, shaW1, nil)
+			h.pumpReconcile(t)
+			mergeBranch := git.WorkBranchName(h.runID, "merge.integrate")
+			deliverNotice := func(epoch uint64) {
+				_, err := h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+					RunID:          h.runID,
+					MergeNodeAddr:  "merge.integrate",
+					MergeEpoch:     1,
+					SourceNodeAddr: "worker.a",
+					SourceEpoch:    epoch,
+					TargetBranch:   mergeBranch,
+					Result: runner.MergeCandidateResult{
+						Status:          runner.MergeStatusReworkSource,
+						TargetBranch:    mergeBranch,
+						LatestTargetSHA: shaMerge,
+						FailureReport:   "rebase conflict",
+					},
+				})
+				require.NoError(t, err)
+				h.pumpReconcile(t)
+			}
+			for epoch := uint64(1); epoch <= 3; epoch++ {
+				deliverNotice(epoch)
+				assert.Equal(t, epoch+1, h.nodeCtrl.snapshot(h.runID, "worker.a").epoch, "streaming static set must allow rework %d before siblings publish", epoch)
+				if epoch < 3 {
+					h.completeNode(t, "worker.a", aBranch, shaRew, nil)
+					h.pumpReconcile(t)
+				}
+			}
+			h.completeNode(t, "worker.a", aBranch, shaRew, nil)
+			h.pumpReconcile(t)
+			deliverNotice(4)
+			st, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
+			require.NoError(t, err)
+			assert.Equal(t, run.RunStatusFailed, st.Status)
+			assert.Contains(t, st.ErrorMessage, "max_reworks (3)")
+		})
+	}
+}
+
+func TestRunActor_MergeReworkLimitDefaultsStreamingDynamicCardinality(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-rework-streaming-dynamic")
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": mergeReworkBasepairHCLWithMaxReworks("", "d1", "d2", "d3"),
+	})
+	_, err := h.runActor.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		Namespace:   "default",
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+
+	planBranch := git.WorkBranchName(h.runID, "worker.plan_slices")
+	h.completeNode(t, "worker.plan_slices", planBranch, shaBase, nil)
+	d1Addr := implementInstanceAddr("d1")
+	d1Branch := git.WorkBranchName(h.runID, d1Addr)
+	h.completeNode(t, d1Addr, d1Branch, shaW1, nil)
+	h.pumpReconcile(t)
+
+	mergeBranch := git.WorkBranchName(h.runID, "merge.integrate")
+	deliverNotice := func(epoch uint64) {
+		_, err := h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+			RunID:          h.runID,
+			MergeNodeAddr:  "merge.integrate",
+			MergeEpoch:     1,
+			SourceNodeAddr: d1Addr,
+			SourceEpoch:    epoch,
+			TargetBranch:   mergeBranch,
+			Result: runner.MergeCandidateResult{
+				Status:          runner.MergeStatusReworkSource,
+				TargetBranch:    mergeBranch,
+				LatestTargetSHA: shaMerge,
+				FailureReport:   "rebase conflict",
+			},
+		})
+		require.NoError(t, err)
+		h.pumpReconcile(t)
+	}
+	for epoch := uint64(1); epoch <= 3; epoch++ {
+		deliverNotice(epoch)
+		assert.Equal(t, epoch+1, h.nodeCtrl.snapshot(h.runID, d1Addr).epoch, "streaming expanded dynamic_worker must allow rework %d before sibling instances publish", epoch)
+		if epoch < 3 {
+			h.completeNode(t, d1Addr, d1Branch, shaRew, nil)
+			h.pumpReconcile(t)
+		}
+	}
+	h.completeNode(t, d1Addr, d1Branch, shaRew, nil)
+	h.pumpReconcile(t)
+	deliverNotice(4)
+	st, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
+	require.NoError(t, err)
+	assert.Equal(t, run.RunStatusFailed, st.Status)
+	assert.Contains(t, st.ErrorMessage, "max_reworks (3)")
+}
+
+func TestRunActor_MergeReworkLimitDefaultsStreamingExpandedValues(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, sourcesExpr string
+		budget            uint64
+	}{
+		{name: "values_map", sourcesExpr: "values(dynamic_worker.implement_slices.workers)", budget: 3},
+		{name: "for_comprehension", sourcesExpr: "[for _, instance in dynamic_worker.implement_slices.workers : instance]", budget: 3},
+		{name: "set_duplicate_unresolved", sourcesExpr: `toset(concat(values(dynamic_worker.implement_slices.workers), [dynamic_worker.implement_slices.workers["d1"]]))`, budget: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newRunHarness(t, "run-merge-rework-streaming-values")
+			hclText := strings.Replace(
+				mergeReworkBasepairHCLWithMaxReworks("", "d1", "d2", "d3"),
+				"sources     = dynamic_worker.implement_slices",
+				"sources     = "+tc.sourcesExpr,
+				1,
+			)
+			meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{"main.sofa.hcl": hclText})
+			_, err := h.runActor.StartRun(h.ctx, &run.StartRunReq{
+				RunID:       h.runID,
+				Namespace:   "default",
+				PlanBlobKey: meta.Key,
+				PlanSHA256:  meta.SHA256,
+			})
+			require.NoError(t, err)
+			planBranch := git.WorkBranchName(h.runID, "worker.plan_slices")
+			h.completeNode(t, "worker.plan_slices", planBranch, shaBase, nil)
+			d1Addr := implementInstanceAddr("d1")
+			d1Branch := git.WorkBranchName(h.runID, d1Addr)
+			h.completeNode(t, d1Addr, d1Branch, shaW1, nil)
+			h.pumpReconcile(t)
+
+			mergeBranch := git.WorkBranchName(h.runID, "merge.integrate")
+			deliverNotice := func(epoch uint64) {
+				_, err := h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+					RunID:          h.runID,
+					MergeNodeAddr:  "merge.integrate",
+					MergeEpoch:     1,
+					SourceNodeAddr: d1Addr,
+					SourceEpoch:    epoch,
+					TargetBranch:   mergeBranch,
+					Result: runner.MergeCandidateResult{
+						Status:          runner.MergeStatusReworkSource,
+						TargetBranch:    mergeBranch,
+						LatestTargetSHA: shaMerge,
+						FailureReport:   "rebase conflict",
+					},
+				})
+				require.NoError(t, err)
+				h.pumpReconcile(t)
+			}
+			for epoch := uint64(1); epoch <= tc.budget; epoch++ {
+				deliverNotice(epoch)
+				assert.Equal(t, epoch+1, h.nodeCtrl.snapshot(h.runID, d1Addr).epoch, "must accept rework %d while sibling items remain unknown", epoch)
+				if epoch < tc.budget {
+					h.completeNode(t, d1Addr, d1Branch, shaRew, nil)
+					h.pumpReconcile(t)
+				}
+			}
+			h.completeNode(t, d1Addr, d1Branch, shaRew, nil)
+			h.pumpReconcile(t)
+			deliverNotice(tc.budget + 1)
+			st, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
+			require.NoError(t, err)
+			assert.Equal(t, run.RunStatusFailed, st.Status)
+			assert.Contains(t, st.ErrorMessage, fmt.Sprintf("max_reworks (%d)", tc.budget))
+		})
+	}
+}
+
+func TestRunActor_MergeReworkLimitDefaultsToDynamicResolvedBranchCount(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-rework-dynamic-default")
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": mergeReworkBasepairHCLWithMaxReworks("", "d1", "d2"),
+	})
+	_, err := h.runActor.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		Namespace:   "default",
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+
+	planBranch := git.WorkBranchName(h.runID, "worker.plan_slices")
+	h.completeNode(t, "worker.plan_slices", planBranch, shaBase, nil)
+	d1Addr := implementInstanceAddr("d1")
+	d2Addr := implementInstanceAddr("d2")
+	d1Branch := git.WorkBranchName(h.runID, d1Addr)
+	h.completeNode(t, d1Addr, d1Branch, shaW1, nil)
+	h.completeNode(t, d2Addr, git.WorkBranchName(h.runID, d2Addr), shaW2, nil)
+	h.pumpReconcile(t)
+
+	mergeBranch := git.WorkBranchName(h.runID, "merge.integrate")
+	deliverNotice := func(epoch uint64) {
+		_, err := h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+			RunID:          h.runID,
+			MergeNodeAddr:  "merge.integrate",
+			MergeEpoch:     1,
+			SourceNodeAddr: d1Addr,
+			SourceEpoch:    epoch,
+			TargetBranch:   mergeBranch,
+			Result: runner.MergeCandidateResult{
+				Status:          runner.MergeStatusReworkSource,
+				TargetBranch:    mergeBranch,
+				LatestTargetSHA: shaMerge,
+				FailureReport:   "rebase conflict",
+			},
+		})
+		require.NoError(t, err)
+		h.pumpReconcile(t)
+	}
+	for epoch := uint64(1); epoch <= 2; epoch++ {
+		deliverNotice(epoch)
+		h.completeNode(t, d1Addr, d1Branch, shaRew, nil)
+		h.pumpReconcile(t)
+	}
+	assert.Equal(t, uint64(3), h.nodeCtrl.snapshot(h.runID, d1Addr).epoch, "two dynamic branches must default to two reworks")
+	deliverNotice(3)
+	st, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
+	require.NoError(t, err)
+	assert.Equal(t, run.RunStatusFailed, st.Status)
+	assert.Contains(t, st.ErrorMessage, "max_reworks (2)")
+}
+
+func TestRunActor_MergeReworkLimitLegacyArchiveExplicitBudget(t *testing.T) {
+	t.Parallel()
+	for _, explicit := range []int{0, 1, 2} {
+		t.Run(fmt.Sprintf("explicit_%d", explicit), func(t *testing.T) {
+			t.Parallel()
+			h := newRunHarness(t, fmt.Sprintf("run-merge-rework-legacy-%d", explicit))
+			meta, _ := buildAndStoreMutatedSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+				"main.sofa.hcl": mergeReworkStaticTripleHCL(fmt.Sprintf("  max_reworks = %d\n", explicit)),
+			}, func(nodes []plan.NodeSpec) {
+				for i := range nodes {
+					if nodes[i].Address != "merge.integrate" {
+						continue
+					}
+					cfg := nodes[i].Config.AsValueMap()
+					delete(cfg, "max_reworks_set")
+					nodes[i].Config = cty.ObjectVal(cfg)
+				}
+			})
+			_, err := h.runActor.StartRun(h.ctx, &run.StartRunReq{
+				RunID:       h.runID,
+				Namespace:   "default",
+				PlanBlobKey: meta.Key,
+				PlanSHA256:  meta.SHA256,
+			})
+			require.NoError(t, err)
+
+			aBranch := git.WorkBranchName(h.runID, "worker.a")
+			h.completeNode(t, "worker.a", aBranch, shaW1, nil)
+			h.completeNode(t, "worker.b", git.WorkBranchName(h.runID, "worker.b"), shaW2, nil)
+			h.completeNode(t, "worker.c", git.WorkBranchName(h.runID, "worker.c"), shaW3, nil)
+			h.pumpReconcile(t)
+
+			mergeBranch := git.WorkBranchName(h.runID, "merge.integrate")
+			deliverNotice := func(epoch uint64) {
+				_, err := h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+					RunID:          h.runID,
+					MergeNodeAddr:  "merge.integrate",
+					MergeEpoch:     1,
+					SourceNodeAddr: "worker.a",
+					SourceEpoch:    epoch,
+					TargetBranch:   mergeBranch,
+					Result: runner.MergeCandidateResult{
+						Status:          runner.MergeStatusReworkSource,
+						TargetBranch:    mergeBranch,
+						LatestTargetSHA: shaMerge,
+						FailureReport:   "rebase conflict",
+					},
+				})
+				require.NoError(t, err)
+				h.pumpReconcile(t)
+			}
+			for epoch := uint64(1); epoch <= uint64(explicit); epoch++ {
+				deliverNotice(epoch)
+				h.completeNode(t, "worker.a", aBranch, shaRew, nil)
+				h.pumpReconcile(t)
+			}
+			assert.Equal(t, uint64(explicit+1), h.nodeCtrl.snapshot(h.runID, "worker.a").epoch,
+				"an explicit legacy archived budget must not be replaced by the branch count")
+			deliverNotice(uint64(explicit + 1))
+			st, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
+			require.NoError(t, err)
+			assert.Equal(t, run.RunStatusFailed, st.Status)
+			assert.Contains(t, st.ErrorMessage, fmt.Sprintf("max_reworks (%d)", explicit))
+		})
+	}
+}
+
+func TestRunActor_MergeReworkNullOverrideStreaming(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-rework-null-override")
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": mergeReworkStaticTripleHCL("  max_reworks = 0\n"),
+	})
+	_, err := h.runActor.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		Namespace:   "default",
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+		NodeOverrides: map[string]run.PersistedNodeOverride{
+			"merge.integrate": {OverlayHCL: "max_reworks = null\n", Mode: diverge.OverrideModeMerge},
+		},
+	})
+	require.NoError(t, err)
+
+	aBranch := git.WorkBranchName(h.runID, "worker.a")
+	h.completeNode(t, "worker.a", aBranch, shaW1, nil)
+	h.pumpReconcile(t)
+
+	mergeBranch := git.WorkBranchName(h.runID, "merge.integrate")
+	deliverNotice := func(epoch uint64) {
+		_, err := h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+			RunID:          h.runID,
+			MergeNodeAddr:  "merge.integrate",
+			MergeEpoch:     1,
+			SourceNodeAddr: "worker.a",
+			SourceEpoch:    epoch,
+			TargetBranch:   mergeBranch,
+			Result: runner.MergeCandidateResult{
+				Status:          runner.MergeStatusReworkSource,
+				TargetBranch:    mergeBranch,
+				LatestTargetSHA: shaMerge,
+				FailureReport:   "rebase conflict",
+			},
+		})
+		require.NoError(t, err)
+		h.pumpReconcile(t)
+	}
+	for epoch := uint64(1); epoch <= 3; epoch++ {
+		deliverNotice(epoch)
+		h.completeNode(t, "worker.a", aBranch, shaRew, nil)
+		h.pumpReconcile(t)
+	}
+	assert.Equal(t, uint64(4), h.nodeCtrl.snapshot(h.runID, "worker.a").epoch,
+		"clearing max_reworks with null must default to the branch count while streaming")
+	deliverNotice(4)
+	st, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
+	require.NoError(t, err)
+	assert.Equal(t, run.RunStatusFailed, st.Status)
+	assert.Contains(t, st.ErrorMessage, "max_reworks (3)")
+}
+
+func mergeReworkStaticTripleHCL(maxReworksClause string) string {
+	return fmt.Sprintf(`
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+worker "a" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "A"
+}
+
+worker "b" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "B"
+}
+
+worker "c" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "C"
+}
+
+merge "integrate" {
+  upstream = source.project
+  sources  = [worker.a, worker.b, worker.c]
+  %s}
+`, maxReworksClause)
+}
+
+func TestRunActor_MergeExplicitMaxReworksOverridesBranchCount(t *testing.T) {
+	t.Parallel()
+	for _, explicit := range []int{0, 1} {
+		t.Run(fmt.Sprintf("max_reworks_%d", explicit), func(t *testing.T) {
+			t.Parallel()
+			h := newRunHarness(t, fmt.Sprintf("run-merge-rework-explicit-%d", explicit))
+			meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+				"main.sofa.hcl": fmt.Sprintf(`
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+worker "a" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "A"
+}
+
+worker "b" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "B"
+}
+
+worker "c" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "C"
+}
+
+merge "integrate" {
+  upstream    = source.project
+  sources     = [worker.a, worker.b, worker.c]
+  max_reworks = %d
+}
+`, explicit),
+			})
+
+			_, err := h.runActor.StartRun(h.ctx, &run.StartRunReq{
+				RunID:       h.runID,
+				PlanBlobKey: meta.Key,
+				PlanSHA256:  meta.SHA256,
+			})
+			require.NoError(t, err)
+
+			aBranch := git.WorkBranchName(h.runID, "worker.a")
+			h.completeNode(t, "worker.a", aBranch, shaW1, nil)
+			h.completeNode(t, "worker.b", git.WorkBranchName(h.runID, "worker.b"), shaW2, nil)
+			h.completeNode(t, "worker.c", git.WorkBranchName(h.runID, "worker.c"), shaRew, nil)
+			h.pumpReconcile(t)
+
+			mergeBranch := git.WorkBranchName(h.runID, "merge.integrate")
+			deliverNotice := func(epoch uint64) {
+				_, err := h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+					RunID:          h.runID,
+					MergeNodeAddr:  "merge.integrate",
+					MergeEpoch:     1,
+					SourceNodeAddr: "worker.a",
+					SourceEpoch:    epoch,
+					TargetBranch:   mergeBranch,
+					Result: runner.MergeCandidateResult{
+						Status:          runner.MergeStatusReworkSource,
+						TargetBranch:    mergeBranch,
+						LatestTargetSHA: shaMerge,
+						FailureReport:   "rebase conflict",
+					},
+				})
+				require.NoError(t, err)
+				h.pumpReconcile(t)
+			}
+			deliverNotice(1)
+			if explicit == 1 {
+				assert.Equal(t, uint64(2), h.nodeCtrl.snapshot(h.runID, "worker.a").epoch, "explicit max_reworks=1 must allow exactly one rework")
+				h.completeNode(t, "worker.a", aBranch, shaRew, nil)
+				h.pumpReconcile(t)
+				deliverNotice(2)
+			}
+			st, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
+			require.NoError(t, err)
+			assert.Equal(t, run.RunStatusFailed, st.Status)
+			assert.Contains(t, st.ErrorMessage, fmt.Sprintf("max_reworks (%d)", explicit))
+		})
+	}
+}
+
 func TestRunActor_RerunExclusiveMergeCascade(t *testing.T) {
 	t.Parallel()
 
@@ -3544,6 +4282,10 @@ output "integrated" {
 // docs/stage5/bugfix-merge-conflict-retry-ref-alignment.md §4.1: a planning worker feeding both a
 // dynamic_worker fan-out and the incremental merge that consumes that fan-out.
 func mergeReworkBasepairHCL(keys ...string) string {
+	return mergeReworkBasepairHCLWithMaxReworks("max_reworks = 3\n", keys...)
+}
+
+func mergeReworkBasepairHCLWithMaxReworks(maxReworksClause string, keys ...string) string {
 	quoted := make([]string, len(keys))
 	for i, k := range keys {
 		quoted[i] = fmt.Sprintf("%q", k)
@@ -3581,9 +4323,8 @@ dynamic_worker "implement_slices" {
 merge "integrate" {
   upstream    = worker.plan_slices
   sources     = dynamic_worker.implement_slices
-  max_reworks = 3
-}
-`, strings.Join(quoted, ", "))
+  %s}
+`, strings.Join(quoted, ", "), maxReworksClause)
 }
 
 func loadPersistedRunStateMap(t *testing.T, sm *memoryStateManager) map[string]any {

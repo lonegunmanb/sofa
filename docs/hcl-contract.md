@@ -640,6 +640,7 @@ serialized_worker "slices" {
 - Plan 期拒绝：`null`、空列表 `[]`、裸字符串、字符串列表（`dynamic_worker.x.work_branches`、`[worker.a.work_branch]`）→ `merge %q sources must reference worker, dynamic_worker, or merge blocks directly, not branch strings`。
 - 仓库一致性：`upstream` 与任一已知 `sources` 元素的 `.url` 不同 → `merge %q references multiple distinct source repositories`；`upstream` 内部冲突仍沿用既有 `merge %q upstream references multiple distinct source repositories`。
 - 独占集成分支契约（自 Stage 6 分片 `056b` 起）：`merge` 固定产出本 Run 独占的受管集成分支 `sofa/work/<run_id>/<merge_key>`（通过 `.work_branch` 暴露），**不接受 `target_branch` 属性**（声明时报 `unsupported argument "target_branch" in merge block`）；向外部共享主干交付统一通过 `after = [action.github_pr...]` 或 `preserve` 保护分支完成。
+- `max_reworks`（可选非负整数）：单个上游源允许因冲突/门禁失败被退回重做的最大次数。省略时默认等于实际参与合并的上游分支数 `len(branches)`：静态 `sources` 在 Plan 期已知，直接取元素数量（如 2 个源 → `2`、5 个源 → `5`）；含 `dynamic_worker`、`concat(...)` 或 Apply 期才可求值的未知表达式时，保留「未显式设置」标记，待 Apply 期 `sources` 解析完成后按实际分支数计算。流式合并期间即使上游分支名尚未全部发布，只要静态计划基数或已展开 `dynamic_worker` 的 fan-out 基数已知，就立即按该基数执行默认预算，仅在基数仍无法确定时回退为 `2`。显式配置的值（包括 `max_reworks = 0` 和 `max_reworks = 1`）始终优先，绝不会被分支数覆盖。旧版已归档计划若已序列化数值 `max_reworks` 但缺少 `max_reworks_set`，该数值视为权威显式上限并保持不变；仅当旧计划同时缺少两者时才按已计划/已解析的上游分支数推导，无法取得分支数时回退为 `2`。`diverge` / HCL override 将 `max_reworks` 覆盖为 `null` 或省略时清除原显式标记，并在流式阶段仍按已知分支基数重新选择默认值。
 - `strategy` 集成策略（自 Stage 6 分片 `060f` 起）：可选，取值 `"rebase"` | `"merge"` | `"squash"`，默认 `"rebase"`；其它值在 Plan 期直接拒绝：`merge %q strategy must be one of "rebase", "merge", or "squash"`。
   - `"rebase"`：线性重放候选分支到集成分支最新 SHA，集成分支始终线性（单父提交）。
   - `"merge"`：`git merge --no-ff`，一次集成产生一个两父合并提交，保留候选分支原有提交历史；候选提交已经是集成分支祖先（无净差异）时 Git 不产生任何提交，此为与 `"squash"` 一致的显式 no-op 例外：`.work_branch` 停留在当前集成分支 SHA，不伪造空合并提交。
@@ -653,6 +654,7 @@ merge "integrate" {
   sources        = dynamic_worker.verify_notifications # 单个 dynamic_worker 块引用
   # sources      = [worker.a, worker.b, merge.pre]     # 混合块引用列表（按声明顺序展开）
   strategy       = "rebase" # "rebase"（默认）| "merge"（--no-ff 两父合并提交）| "squash"（压成单个提交）
+  # max_reworks 省略时默认等于实际合并分支数；显式值（含 0/1）始终优先
   max_reworks    = 2
 
   gatekeeper "regression" {

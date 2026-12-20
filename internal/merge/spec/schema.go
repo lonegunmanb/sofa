@@ -66,6 +66,7 @@ type Config struct {
 	TolerationsExpr string
 	Strategy        string
 	MaxReworks      int
+	MaxReworksSet   bool
 	Sandbox         cty.Value
 	Gatekeepers     []workerspec.GatekeeperConfig
 	After           cty.Value
@@ -250,8 +251,197 @@ func decodeMergeMaxReworks(cfg *Config, block *golden.HclBlock, ctx *hcl.EvalCon
 	if maxReworks < 0 {
 		return fmt.Errorf("%s max_reworks must be non-negative", scope)
 	}
-	cfg.MaxReworks = maxReworks
+	set := false
+	if attr, ok := block.Attributes()["max_reworks"]; ok {
+		val, diags := attr.Expr.Value(ctx)
+		if diags.HasErrors() {
+			return diags
+		}
+		unmarked, _ := val.UnmarkDeep()
+		set = !unmarked.IsNull()
+	}
+	cfg.MaxReworksSet = set
+	if set {
+		cfg.MaxReworks = maxReworks
+		return nil
+	}
+	if count, ok := StaticSourceBranchCount(cfg.Sources); ok {
+		cfg.MaxReworks = count
+		return nil
+	}
+	// Dynamic/apply-time sources keep the omitted marker; apply-time materialization
+	// derives the default from the resolved branch count.
+	cfg.MaxReworks = 2
 	return nil
+}
+
+// StaticSourceBranchCount returns the number of upstream branches referenced by a
+// plan-time known merge sources value. It reports ok=false when the value is unknown,
+// contains a dynamic_worker expansion, or otherwise cannot be counted statically.
+func StaticSourceBranchCount(val cty.Value) (int, bool) {
+	return sourceBranchCount(val, false)
+}
+
+// SourceBranchCount returns the upstream branch cardinality of a merge sources value.
+// Unlike StaticSourceBranchCount it also accepts an already-expanded dynamic_worker
+// value whose workers map or work_branches list is known even while individual branch
+// names are still unpublished.
+func SourceBranchCount(val cty.Value) (int, bool) {
+	return sourceBranchCount(val, true)
+}
+
+func sourceBranchCount(val cty.Value, expandedDynamic bool) (int, bool) {
+	if val == cty.NilVal {
+		return 0, false
+	}
+	unmarked, _ := val.UnmarkDeep()
+	if unmarked.IsNull() || !unmarked.IsKnown() {
+		return 0, false
+	}
+	vt := unmarked.Type()
+	switch {
+	case vt.IsObjectType() || vt.IsMapType():
+		return sourceElementBranchCount(unmarked, expandedDynamic)
+	case vt.IsTupleType(), vt.IsListType(), vt.IsSetType():
+		if vt.IsSetType() && !unmarked.Length().IsKnown() {
+			// A set containing unknown elements may still coalesce with known
+			// duplicates. Static block-reference elements still have known
+			// stable identities, so count distinct identities; anything else
+			// keeps unknown cardinality until publication resolves it.
+			return staticSetSourceBranchCount(unmarked)
+		}
+		total := 0
+		for it := unmarked.ElementIterator(); it.Next(); {
+			_, elem := it.Element()
+			n, ok := sourceElementBranchCount(elem, expandedDynamic)
+			if !ok {
+				return 0, false
+			}
+			total += n
+		}
+		return total, true
+	default:
+		return 0, false
+	}
+}
+
+func staticSetSourceBranchCount(val cty.Value) (int, bool) {
+	identities := make(map[string]struct{})
+	for it := val.ElementIterator(); it.Next(); {
+		_, elem := it.Element()
+		identity, ok := canonicalSingletonSourceIdentity(elem)
+		if !ok {
+			return 0, false
+		}
+		identities[identity] = struct{}{}
+	}
+	return len(identities), true
+}
+
+func canonicalSingletonSourceIdentity(elem cty.Value) (string, bool) {
+	if elem == cty.NilVal {
+		return "", false
+	}
+	unmarked, _ := elem.UnmarkDeep()
+	if unmarked.IsNull() || !unmarked.IsKnown() || !unmarked.Type().IsObjectType() {
+		return "", false
+	}
+	kind := mergeSourceKind(unmarked)
+	switch kind {
+	case "worker", "merge", "serialized_worker":
+	default:
+		return "", false
+	}
+	if identity, ok := knownIdentityAttr(unmarked, "address"); ok {
+		return kind + "|address:" + identity, true
+	}
+	if identity, ok := knownIdentityAttr(unmarked, "name"); ok {
+		return kind + "|name:" + identity, true
+	}
+	return "", false
+}
+
+func knownIdentityAttr(val cty.Value, name string) (string, bool) {
+	if !val.Type().HasAttribute(name) {
+		return "", false
+	}
+	attr := val.GetAttr(name)
+	unmarked, _ := attr.UnmarkDeep()
+	if unmarked.IsNull() || !unmarked.IsKnown() || !unmarked.Type().Equals(cty.String) {
+		return "", false
+	}
+	identity := strings.TrimSpace(unmarked.AsString())
+	return identity, identity != ""
+}
+
+func sourceElementBranchCount(elem cty.Value, expandedDynamic bool) (int, bool) {
+	if elem == cty.NilVal {
+		return 0, false
+	}
+	unmarked, _ := elem.UnmarkDeep()
+	if unmarked.IsNull() || unmarked.Type() == cty.DynamicPseudoType {
+		return 0, false
+	}
+	if !unmarked.Type().IsObjectType() {
+		return 0, false
+	}
+	if !unmarked.IsKnown() {
+		// An already-expanded dynamic_worker item keeps its concrete item object
+		// type while the element value itself stays unknown until publication.
+		// The branch-item shape (work_branch/commit_sha without a source kind)
+		// identifies exactly one upstream branch.
+		if unmarked.Type().HasAttribute("work_branch") && unmarked.Type().HasAttribute("commit_sha") &&
+			!unmarked.Type().HasAttribute("kind") {
+			return 1, true
+		}
+		return 0, false
+	}
+	switch mergeSourceKind(unmarked) {
+	case "worker", "merge", "serialized_worker":
+		return 1, true
+	case "dynamic_worker":
+		if !expandedDynamic {
+			return 0, false
+		}
+		return expandedDynamicWorkerBranchCount(unmarked)
+	case "":
+		if unmarked.Type().HasAttribute("work_branch") && unmarked.Type().HasAttribute("commit_sha") {
+			return 1, true
+		}
+	}
+	return 0, false
+}
+
+func expandedDynamicWorkerBranchCount(val cty.Value) (int, bool) {
+	if val.Type().HasAttribute("work_branches") {
+		branches := val.GetAttr("work_branches")
+		unmarked, _ := branches.UnmarkDeep()
+		if !unmarked.IsNull() && unmarked.IsKnown() &&
+			(unmarked.Type().IsListType() || unmarked.Type().IsSetType() || unmarked.Type().IsTupleType()) {
+			if unmarked.Type().IsSetType() && !unmarked.Length().IsKnown() {
+				return 0, false
+			}
+			return collectionLength(unmarked), true
+		}
+	}
+	if val.Type().HasAttribute("workers") {
+		workers := val.GetAttr("workers")
+		unmarked, _ := workers.UnmarkDeep()
+		if !unmarked.IsNull() && unmarked.IsKnown() &&
+			(unmarked.Type().IsMapType() || unmarked.Type().IsObjectType()) {
+			return collectionLength(unmarked), true
+		}
+	}
+	return 0, false
+}
+
+func collectionLength(val cty.Value) int {
+	it := val.ElementIterator()
+	count := 0
+	for it.Next() {
+		count++
+	}
+	return count
 }
 
 func decodeMergeGatekeepers(cfg *Config, block *golden.HclBlock, ctx *hcl.EvalContext, scope string) error {

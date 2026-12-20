@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/hcl/v2"
 	mergespec "github.com/lonegunmanb/sofa/internal/merge/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/stretchr/testify/require"
@@ -705,4 +706,91 @@ auto_compact_token_limit = 130000
 	require.NotContains(t, exportedZero.HCL, "context_window")
 	require.NotContains(t, exportedZero.HCL, "auto_compact_token_limit")
 	require.NotContains(t, exportedZero.HCL, "read_only_call_cap")
+}
+
+func mergeEvalContextForTest(t *testing.T) *hcl.EvalContext {
+	t.Helper()
+	ctx := testEvalContext(t)
+	workerValue := func(name string) cty.Value {
+		return cty.ObjectVal(map[string]cty.Value{
+			"address":     cty.StringVal("worker." + name),
+			"kind":        cty.StringVal("worker"),
+			"name":        cty.StringVal(name),
+			"url":         cty.StringVal("https://example.com/acme/repo.git"),
+			"work_branch": cty.UnknownVal(cty.String),
+			"commit_sha":  cty.UnknownVal(cty.String),
+			"artifact":    cty.UnknownVal(cty.String),
+		})
+	}
+	ctx.Variables["worker"] = cty.ObjectVal(map[string]cty.Value{
+		"a": workerValue("a"),
+		"b": workerValue("b"),
+		"c": workerValue("c"),
+	})
+	return ctx
+}
+
+func applyMergeOverrideForTest(t *testing.T, original, override string) ApplyHCLOverrideResult {
+	t.Helper()
+	return ApplyHCLOverride(ApplyHCLOverrideRequest{
+		NodeAddr:    "merge.integrate",
+		Kind:        "merge",
+		ShortName:   "integrate",
+		OriginalHCL: original,
+		Override:    override,
+		Mode:        OverrideModeMerge,
+		EvalCtx:     mergeEvalContextForTest(t),
+	})
+}
+
+func TestApplyMergeMaxReworksOmittedAndExplicitPreservation(t *testing.T) {
+	omitted := `
+merge "integrate" {
+  upstream = source.repo
+  sources  = [worker.a, worker.b, worker.c]
+}
+`
+	explicit := `
+merge "integrate" {
+  upstream    = source.repo
+  sources     = [worker.a, worker.b, worker.c]
+  max_reworks = 1
+}
+`
+	out := applyMergeOverrideForTest(t, omitted, `strategy = "merge"`)
+	require.Empty(t, out.Diagnostics, "%#v", out.Diagnostics)
+	cfg := out.Merge
+	require.NotNil(t, cfg)
+	require.False(t, cfg.MaxReworksSet)
+	require.Equal(t, 3, cfg.MaxReworks)
+	require.NotContains(t, out.MergedHCL, "max_reworks")
+
+	out = applyMergeOverrideForTest(t, omitted, `max_reworks = 0`)
+	require.Empty(t, out.Diagnostics, "%#v", out.Diagnostics)
+	cfg = out.Merge
+	require.NotNil(t, cfg)
+	require.True(t, cfg.MaxReworksSet)
+	require.Equal(t, 0, cfg.MaxReworks)
+
+	out = applyMergeOverrideForTest(t, explicit, `strategy = "squash"`)
+	require.Empty(t, out.Diagnostics, "%#v", out.Diagnostics)
+	cfg = out.Merge
+	require.NotNil(t, cfg)
+	require.True(t, cfg.MaxReworksSet)
+	require.Equal(t, 1, cfg.MaxReworks)
+	require.Contains(t, out.MergedHCL, "max_reworks = 1")
+
+	out = applyMergeOverrideForTest(t, omitted, `max_reworks = 1`)
+	require.Empty(t, out.Diagnostics, "%#v", out.Diagnostics)
+	cfg = out.Merge
+	require.NotNil(t, cfg)
+	require.True(t, cfg.MaxReworksSet)
+	require.Equal(t, 1, cfg.MaxReworks)
+
+	out = applyMergeOverrideForTest(t, explicit, `max_reworks = null`)
+	require.Empty(t, out.Diagnostics, "%#v", out.Diagnostics)
+	cfg = out.Merge
+	require.NotNil(t, cfg)
+	require.False(t, cfg.MaxReworksSet, "null override must clear the explicit marker")
+	require.Equal(t, 3, cfg.MaxReworks, "null override restores the omitted branch-count default")
 }

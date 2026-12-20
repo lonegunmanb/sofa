@@ -144,6 +144,9 @@ func decodeMergeHCL(t *testing.T, source string, variables map[string]cty.Value,
 		"discover": workerValue("discover", repoURL),
 		"a":        workerValue("a", repoURL),
 		"b":        workerValue("b", repoURL),
+		"c":        workerValue("c", repoURL),
+		"d":        workerValue("d", repoURL),
+		"e":        workerValue("e", repoURL),
 		"review":   workerValue("review", otherURL),
 	})
 	ctx.Variables["dynamic_worker"] = cty.ObjectVal(map[string]cty.Value{
@@ -206,6 +209,7 @@ merge "integrate" {
 	require.Equal(t, "integrate", cfg.Name)
 	require.Equal(t, "rebase", cfg.Strategy)
 	require.Equal(t, 2, cfg.MaxReworks)
+	require.False(t, cfg.MaxReworksSet, "dynamic_worker source keeps max_reworks omitted for apply-time resolution")
 	require.True(t, cfg.Sandbox.IsNull())
 
 	val := m.Value()
@@ -240,6 +244,7 @@ merge "integrate" {
 			require.NoError(t, m2.ExecuteDuringPlan())
 			c2 := m2.MergeConfig()
 			require.Equal(t, 0, c2.MaxReworks)
+			require.True(t, c2.MaxReworksSet, "explicit max_reworks = 0 must be recorded as explicit")
 			require.Len(t, c2.Gatekeepers, 1)
 
 			// Deep copy isolation.
@@ -248,6 +253,121 @@ merge "integrate" {
 			require.Equal(t, "go", c3.Gatekeepers[0].Command[0])
 		})
 	}
+}
+
+func TestMergeMaxReworksDefaultsToStaticSourceBranchCount(t *testing.T) {
+	cases := []struct {
+		name     string
+		sources  string
+		want     int
+		explicit bool
+	}{
+		{name: "two_branches_omitted", sources: "[worker.a, worker.b]", want: 2, explicit: false},
+		{name: "three_branches_omitted", sources: "[worker.a, worker.b, worker.c]", want: 3, explicit: false},
+		{name: "five_branches_omitted", sources: "[worker.a, worker.b, worker.c, worker.d, worker.e]", want: 5, explicit: false},
+		{name: "explicit_zero", sources: "[worker.a, worker.b, worker.c]", want: 0, explicit: true},
+		{name: "explicit_one", sources: "[worker.a, worker.b, worker.c]", want: 1, explicit: true},
+		{name: "dynamic_worker_omitted", sources: "dynamic_worker.verify", want: 2, explicit: false},
+		{name: "concat_with_dynamic_worker_omitted", sources: "concat([worker.a], [dynamic_worker.verify])", want: 2, explicit: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			maxAttr := ""
+			if tc.explicit {
+				maxAttr = fmt.Sprintf("\n  max_reworks = %d", tc.want)
+			}
+			src := fmt.Sprintf(`
+merge "integrate" {
+  upstream = source.repo
+  sources  = %s%s
+}
+`, tc.sources, maxAttr)
+			m, err := decodeMergeHCL(t, src, nil, nil)
+			require.NoError(t, err)
+			require.NoError(t, m.ExecuteDuringPlan())
+			cfg := m.MergeConfig()
+			require.Equal(t, tc.want, cfg.MaxReworks)
+			require.Equal(t, tc.explicit, cfg.MaxReworksSet)
+		})
+	}
+}
+
+func TestSourceBranchCountUnknownExpandedDynamicItems(t *testing.T) {
+	itemType := cty.Object(map[string]cty.Type{
+		"work_branch": cty.String,
+		"commit_sha":  cty.String,
+		"url":         cty.String,
+		"artifact":    cty.EmptyObject,
+	})
+	items := cty.ListVal([]cty.Value{
+		cty.UnknownVal(itemType),
+		cty.UnknownVal(itemType),
+		cty.UnknownVal(itemType),
+	})
+	count, ok := SourceBranchCount(items)
+	require.True(t, ok, "unknown expanded dynamic_worker items must still report cardinality")
+	require.Equal(t, 3, count)
+
+	workerType := cty.Object(map[string]cty.Type{
+		"kind":        cty.String,
+		"work_branch": cty.String,
+		"commit_sha":  cty.String,
+	})
+	_, ok = SourceBranchCount(cty.ListVal([]cty.Value{cty.UnknownVal(workerType)}))
+	require.False(t, ok, "unknown whole source objects must not be guessed as one item")
+
+	// A set holding unknown items has unknown length because unknowns may
+	// coalesce with known duplicates; provisional entries must not be counted.
+	provisionalSet := cty.SetVal([]cty.Value{
+		cty.UnknownVal(itemType),
+		cty.UnknownVal(itemType),
+		cty.UnknownVal(itemType),
+		cty.UnknownVal(itemType),
+	})
+	_, ok = SourceBranchCount(provisionalSet)
+	require.False(t, ok, "partially known sets must report unknown cardinality")
+
+	// Once duplicates coalesce the set is wholly known and can be counted.
+	known := cty.ObjectVal(map[string]cty.Value{
+		"work_branch": cty.StringVal("sofa/run/fan.x"),
+		"commit_sha":  cty.StringVal("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+		"url":         cty.StringVal("https://github.com/example/sofa.git"),
+		"artifact":    cty.EmptyObjectVal,
+	})
+	deduped := cty.SetVal([]cty.Value{known, known})
+	count, ok = SourceBranchCount(deduped)
+	require.True(t, ok)
+	require.Equal(t, 1, count, "known set duplicates must coalesce before counting")
+}
+
+func TestSourceBranchCountStaticSetBlockReferences(t *testing.T) {
+	ref := func(name string) cty.Value {
+		return cty.ObjectVal(map[string]cty.Value{
+			"address":     cty.StringVal("worker." + name),
+			"kind":        cty.StringVal("worker"),
+			"name":        cty.StringVal(name),
+			"work_branch": cty.UnknownVal(cty.String),
+			"commit_sha":  cty.UnknownVal(cty.String),
+		})
+	}
+
+	distinct := cty.SetVal([]cty.Value{ref("a"), ref("b"), ref("c")})
+	require.False(t, distinct.Length().IsKnown())
+	count, ok := SourceBranchCount(distinct)
+	require.True(t, ok, "static block-reference sets have known distinct identities")
+	require.Equal(t, 3, count)
+
+	overlap := cty.SetVal([]cty.Value{ref("a"), ref("b"), ref("a"), ref("c")})
+	count, ok = SourceBranchCount(overlap)
+	require.True(t, ok)
+	require.Equal(t, 3, count, "duplicate block references must count once")
+
+	mixed := cty.SetVal([]cty.Value{
+		ref("a"),
+		cty.UnknownVal(ref("a").Type()),
+	})
+	_, ok = SourceBranchCount(mixed)
+	require.False(t, ok, "sets containing unresolved expanded items keep unknown cardinality")
 }
 
 func TestMergeRejectsInvalidSourcesAndUnsupportedLLMFields(t *testing.T) {

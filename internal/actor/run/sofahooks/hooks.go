@@ -176,16 +176,19 @@ func (SofaRunHooks) EvalMergeBase(_ context.Context, req run.EvalMergeRequest) (
 		return run.MergePolicy{}, err
 	}
 	return run.MergePolicy{
-		Name:         mat.Name,
-		Upstream:     run.ResolvedUpstream{URL: mat.Upstream.URL, Ref: mat.Upstream.Ref, CommitSHA: mat.Upstream.CommitSHA, SourceAddr: mat.Upstream.SourceAddr},
-		SourceURL:    mat.SourceURL,
-		Sources:      mat.Sources,
-		SourcesKnown: mat.SourcesKnown,
-		Strategy:     mat.Strategy,
-		MaxReworks:   mat.MaxReworks,
-		Sandbox:      mat.Sandbox,
-		Gatekeepers:  mat.Gatekeepers,
-		Tolerations:  mat.Tolerations,
+		Name:             mat.Name,
+		Upstream:         run.ResolvedUpstream{URL: mat.Upstream.URL, Ref: mat.Upstream.Ref, CommitSHA: mat.Upstream.CommitSHA, SourceAddr: mat.Upstream.SourceAddr},
+		SourceURL:        mat.SourceURL,
+		Sources:          mat.Sources,
+		SourcesKnown:     mat.SourcesKnown,
+		BranchCount:      mat.BranchCount,
+		BranchCountKnown: mat.BranchCountKnown,
+		Strategy:         mat.Strategy,
+		MaxReworks:       mat.MaxReworks,
+		MaxReworksSet:    mat.MaxReworksSet,
+		Sandbox:          mat.Sandbox,
+		Gatekeepers:      mat.Gatekeepers,
+		Tolerations:      mat.Tolerations,
 	}, nil
 }
 
@@ -352,14 +355,18 @@ func workerConfigFromSpec(c workerspec.Config) run.WorkerConfig {
 }
 
 func mergePolicyFromConfig(c mergespec.Config) run.MergePolicy {
+	branchCount, branchCountKnown := mergespec.SourceBranchCount(c.Sources)
 	return run.MergePolicy{
-		Name:        c.Name,
-		SourceURL:   c.SourceURL,
-		Strategy:    c.Strategy,
-		MaxReworks:  c.MaxReworks,
-		Sandbox:     c.Sandbox,
-		Gatekeepers: c.Gatekeepers,
-		Tolerations: append([]string(nil), c.Tolerations...),
+		Name:             c.Name,
+		SourceURL:        c.SourceURL,
+		BranchCount:      branchCount,
+		BranchCountKnown: branchCountKnown,
+		Strategy:         c.Strategy,
+		MaxReworks:       c.MaxReworks,
+		MaxReworksSet:    c.MaxReworksSet,
+		Sandbox:          c.Sandbox,
+		Gatekeepers:      c.Gatekeepers,
+		Tolerations:      append([]string(nil), c.Tolerations...),
 	}
 }
 
@@ -383,7 +390,7 @@ func runtimeStateToApplyeval(state run.RuntimeState) applyeval.RuntimeState {
 		for ik, iv := range v.Instances {
 			instances[ik] = workerResultToApplyeval(iv)
 		}
-		out.DynamicWorkers[k] = applyeval.DynamicWorkerRuntimeResult{Address: v.Address, Name: v.Name, Keys: append([]string(nil), v.Keys...), Instances: instances}
+		out.DynamicWorkers[k] = applyeval.DynamicWorkerRuntimeResult{Address: v.Address, Name: v.Name, Keys: append([]string(nil), v.Keys...), Instances: instances, Partial: v.Partial}
 	}
 	for k, v := range state.SerializedWorkers {
 		workers := make(map[string]applyeval.WorkerRuntimeResult, len(v.Workers))
