@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -118,7 +120,10 @@ func newLocalAuthoringTools(root, baseURL string, opts Options, stderr io.Writer
 	if err != nil {
 		return nil, fmt.Errorf("resolve workspace root %q: %w", root, err)
 	}
-	resolved := realPath(abs)
+	resolved, err := realPath(abs)
+	if err != nil {
+		return nil, fmt.Errorf("resolve workspace root %q: %w", root, err)
+	}
 	info, err := os.Stat(resolved)
 	if err != nil {
 		return nil, fmt.Errorf("inspect workspace root %q: %w", resolved, err)
@@ -314,7 +319,7 @@ func (l *localAuthoringTools) plan(ctx context.Context, args localAuthoringArgs)
 		}, nil
 	}
 	defer archive.Close()
-	if err := copyFile(archive.Path, outPath); err != nil {
+	if err := l.publishArchive(archive.Path, outPath); err != nil {
 		return mcpserver.LocalToolResult{}, err
 	}
 	return mcpserver.LocalToolResult{Payload: map[string]any{
@@ -410,6 +415,7 @@ type localApplyResult struct {
 // no Authorization header is sent: the ticket alone is the authority.
 func (l *localAuthoringTools) uploadPlan(ctx context.Context, uploadURL, planPath string) (localApplyResult, error) {
 	var result localApplyResult
+	//nolint:gosec // G304: planPath is either a prebuilt workspace-fenced archive or the private temporary archive from compileDirToSofaplanArchive
 	f, err := os.Open(planPath)
 	if err != nil {
 		return result, fmt.Errorf("open plan archive %q: %w", planPath, err)
@@ -543,7 +549,7 @@ func (l *localAuthoringTools) fenceDir(raw string) (string, error) {
 func (l *localAuthoringTools) fenceOutPath(raw, dir string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return filepath.Join(dir, defaultLocalPlanFile), nil
+		return l.fencePath(filepath.Join(dir, defaultLocalPlanFile))
 	}
 	return l.fencePath(trimmed)
 }
@@ -560,7 +566,10 @@ func (l *localAuthoringTools) fencePath(raw string) (string, error) {
 	if !filepath.IsAbs(candidate) {
 		candidate = filepath.Join(l.root, candidate)
 	}
-	resolved := realPath(candidate)
+	resolved, err := realPath(candidate)
+	if err != nil {
+		return "", mcpserver.NewInvalidParamsError("path %q cannot be resolved within the workspace root %q: %v", raw, l.root, err)
+	}
 	rel, err := filepath.Rel(l.root, resolved)
 	if err != nil {
 		return "", mcpserver.NewInvalidParamsError("path %q is outside the workspace root %q", raw, l.root)
@@ -572,39 +581,119 @@ func (l *localAuthoringTools) fencePath(raw string) (string, error) {
 }
 
 // realPath resolves symlinks on the deepest existing ancestor and re-appends the missing remainder.
-func realPath(path string) string {
+// A dangling symlink is rejected instead of being mistaken for a missing path, so a later write can
+// never follow it outside the workspace.
+func realPath(path string) (string, error) {
 	clean := filepath.Clean(path)
-	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
-		return resolved
+	resolved, err := filepath.EvalSymlinks(clean)
+	if err == nil {
+		return resolved, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", err
 	}
 	parent := filepath.Dir(clean)
 	if parent == clean {
-		return clean
+		return clean, nil
 	}
-	return filepath.Join(realPath(parent), filepath.Base(clean))
+	resolvedParent, parentErr := realPath(parent)
+	if parentErr != nil {
+		return "", parentErr
+	}
+	target := filepath.Join(resolvedParent, filepath.Base(clean))
+	info, lstatErr := os.Lstat(target)
+	switch {
+	case lstatErr == nil:
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("dangling symlink at %q", target)
+		}
+		return "", err
+	case errors.Is(lstatErr, os.ErrNotExist):
+		return target, nil
+	default:
+		return "", lstatErr
+	}
 }
 
-func copyFile(src, dst string) error {
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+// publishArchive copies the private temporary archive into the workspace through a fresh owner-only
+// temporary file and atomically renames it into place. All filesystem operations are root-relative
+// so an escaping parent symlink is rejected, and an existing final symlink (including a dangling
+// link) is refused instead of being followed or silently replaced.
+func (l *localAuthoringTools) publishArchive(src, dst string) error {
+	rel, err := filepath.Rel(l.root, dst)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return mcpserver.NewInvalidParamsError("out_path %q escapes the workspace root %q", dst, l.root)
+	}
+	root, err := os.OpenRoot(l.root)
+	if err != nil {
+		return fmt.Errorf("open workspace root %q: %w", l.root, err)
+	}
+	defer func() { _ = root.Close() }()
+
+	if info, lstatErr := root.Lstat(rel); lstatErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return mcpserver.NewInvalidParamsError("out_path %q is a symlink, which is not allowed inside the workspace root %q", dst, l.root)
+		}
+	} else if !errors.Is(lstatErr, os.ErrNotExist) {
+		return fmt.Errorf("inspect plan destination %q: %w", dst, lstatErr)
+	}
+
+	dirRel := filepath.Dir(rel)
+	if err := root.MkdirAll(dirRel, 0o750); err != nil {
 		return fmt.Errorf("create %q: %w", filepath.Dir(dst), err)
 	}
+	//nolint:gosec // G304: src is the private temporary archive produced by writeCompiledArchive
 	in, err := os.Open(src)
 	if err != nil {
 		return fmt.Errorf("open %q: %w", src, err)
 	}
 	defer func() { _ = in.Close() }()
-	out, err := os.Create(dst)
+
+	tmpRel, out, err := createOwnerOnlyTemp(root, dirRel, filepath.Base(rel))
 	if err != nil {
-		return fmt.Errorf("create %q: %w", dst, err)
+		return fmt.Errorf("create temporary archive beside %q: %w", dst, err)
 	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = root.Remove(tmpRel)
+		}
+	}()
 	if _, err := io.Copy(out, in); err != nil {
 		_ = out.Close()
 		return fmt.Errorf("write %q: %w", dst, err)
 	}
 	if err := out.Close(); err != nil {
-		return fmt.Errorf("close %q: %w", dst, err)
+		return fmt.Errorf("close temporary archive beside %q: %w", dst, err)
 	}
+	if err := root.Rename(tmpRel, rel); err != nil {
+		return fmt.Errorf("publish %q: %w", dst, err)
+	}
+	cleanup = false
 	return nil
+}
+
+func createOwnerOnlyTemp(root *os.Root, dirRel, base string) (string, *os.File, error) {
+	for range 100 {
+		var suffix [8]byte
+		if _, err := rand.Read(suffix[:]); err != nil {
+			return "", nil, err
+		}
+		tmpRel := filepath.Join(dirRel, "."+base+".tmp-"+hex.EncodeToString(suffix[:]))
+		file, err := root.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			if chmodErr := file.Chmod(0o600); chmodErr != nil {
+				_ = file.Close()
+				_ = root.Remove(tmpRel)
+				return "", nil, chmodErr
+			}
+			return tmpRel, file, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return "", nil, err
+		}
+	}
+	return "", nil, fmt.Errorf("unable to allocate a unique temporary file name")
 }
 
 // localDiagnostic mirrors an hcl.Diagnostic so an IDE can render positions.

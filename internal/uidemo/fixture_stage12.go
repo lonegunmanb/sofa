@@ -958,7 +958,7 @@ func buildStage12PlanArchive(ctx context.Context, store *MemBlobStore, blobKey s
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	configDir := filepath.Join(tmpDir, "config")
-	if err := os.MkdirAll(configDir, 0o755); err != nil {
+	if err := os.MkdirAll(configDir, 0o750); err != nil {
 		return blob.ObjectMeta{}, err
 	}
 
@@ -968,7 +968,7 @@ func buildStage12PlanArchive(ctx context.Context, store *MemBlobStore, blobKey s
 	nodes = append(nodes, buildStage12MergeSpecs(lineCursor, &hclBuf)...)
 
 	hclPath := filepath.Join(configDir, "main.sofa.hcl")
-	if err := os.WriteFile(hclPath, []byte(hclBuf.String()), 0o644); err != nil {
+	if err := os.WriteFile(hclPath, []byte(hclBuf.String()), 0o600); err != nil {
 		return blob.ObjectMeta{}, err
 	}
 
@@ -1133,6 +1133,7 @@ func saveStage12PlanArchive(ctx context.Context, store *MemBlobStore, blobKey, t
 	}); err != nil {
 		return blob.ObjectMeta{}, fmt.Errorf("save stage12 demo plan archive: %w", err)
 	}
+	//nolint:gosec // G304: archivePath is the temporary archive file created by the demo fixture
 	raw, err := os.ReadFile(archivePath)
 	if err != nil {
 		return blob.ObjectMeta{}, err

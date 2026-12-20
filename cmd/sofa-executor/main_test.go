@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -593,6 +594,29 @@ func TestListenEndpointValidation(t *testing.T) {
 	require.Error(t, err)
 	_, err = listenEndpoint(ctx, "unix://relative/path.sock")
 	require.Error(t, err)
+}
+
+func TestListenEndpointPreservesUnixSocketPathThroughSymlinkedReleaseParent(t *testing.T) {
+	root, err := os.MkdirTemp("", "execsock")
+	require.NoError(t, err)
+	defer func() { _ = os.RemoveAll(root) }()
+	releases := filepath.Join(root, "releases")
+	current := filepath.Join(releases, "current")
+	require.NoError(t, os.MkdirAll(current, 0o750))
+	link := filepath.Join(root, "current")
+	require.NoError(t, os.Symlink(current, link))
+
+	configured := link + string(filepath.Separator) + ".." + string(filepath.Separator) + "executor.sock"
+	listener, err := listenEndpoint(context.Background(), "unix://"+configured)
+	require.NoError(t, err)
+	defer listener.close()
+
+	assert.Equal(t, "unix://"+configured, listener.endpoint)
+	info, statErr := os.Lstat(filepath.Join(releases, "executor.sock"))
+	require.NoError(t, statErr, "the socket must bind where the OS resolves the configured path")
+	assert.NotZero(t, info.Mode()&os.ModeSocket)
+	_, wrongErr := os.Lstat(filepath.Join(root, "executor.sock"))
+	assert.ErrorIs(t, wrongErr, os.ErrNotExist, "lexically cleaning the endpoint must not relocate the socket")
 }
 
 type fakeRuntimeDecisionServer struct {

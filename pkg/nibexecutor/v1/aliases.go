@@ -27,7 +27,7 @@ const (
 
 type (
 	HandshakeRequest                  = nib.HandshakeRequest
-	HandshakeResponse                 = nib.HandshakeResponse
+	HandshakeResponse                 = nib.HandshakeResponse //nolint:tmgocheck // alias of nib DTO whose field is defined outside pkg
 	AssignedTask                      = nib.AssignedTask
 	ExecuteRequest                    = nib.ExecuteRequest
 	ArtifactRef                       = nib.ArtifactRef
@@ -66,11 +66,11 @@ type (
 	AnswerDecisionResponse            = nib.AnswerDecisionResponse
 	Decision                          = nib.Decision
 	DrainDecisionsRequest             = nib.DrainDecisionsRequest
-	DrainDecisionsResponse            = nib.DrainDecisionsResponse
+	DrainDecisionsResponse            = nib.DrainDecisionsResponse //nolint:tmgocheck // alias of nib DTO whose field is defined outside pkg
 	WatchPauseRequest                 = nib.WatchPauseRequest
 	PauseEvent                        = nib.PauseEvent
 	PrepareHostHelperRequest          = nib.PrepareHostHelperRequest
-	PrepareHostHelperResponse         = nib.PrepareHostHelperResponse
+	PrepareHostHelperResponse         = nib.PrepareHostHelperResponse //nolint:tmgocheck // alias of nib DTO whose field is defined outside pkg
 	ExecutorPluginClient              = nib.ExecutorPluginClient
 	ExecutorPluginServer              = nib.ExecutorPluginServer
 	UnimplementedExecutorPluginServer = nib.UnimplementedExecutorPluginServer

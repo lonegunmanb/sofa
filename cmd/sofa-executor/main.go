@@ -247,10 +247,17 @@ func listenEndpoint(ctx context.Context, raw string) (*endpointListener, error) 
 }
 
 func listenUnixEndpoint(ctx context.Context, path string) (*endpointListener, error) {
-	if !filepath.IsAbs(path) {
-		return nil, fmt.Errorf("unix listen endpoint %q must be an absolute path", path)
+	if !filepath.IsAbs(path) || path == string(filepath.Separator) {
+		return nil, fmt.Errorf("unix listen endpoint %q must be an absolute file path", path)
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	parent := rawUnixSocketParent(path)
+	if parent == "" || parent == path {
+		return nil, fmt.Errorf("unix listen endpoint %q must name a socket file", path)
+	}
+	// Preserve the configured path verbatim so OS symlink resolution (including a symlink followed
+	// by "..") binds the same effective socket location the operator and client resolve.
+	//nolint:gosec // G703: path is an operator-supplied absolute UNIX socket endpoint, not untrusted input
+	if err := os.MkdirAll(parent, 0o700); err != nil {
 		return nil, fmt.Errorf("create unix socket dir: %w", err)
 	}
 	if err := removeStaleSocket(path); err != nil {
@@ -261,19 +268,41 @@ func listenUnixEndpoint(ctx context.Context, path string) (*endpointListener, er
 	if err != nil {
 		return nil, fmt.Errorf("listen unix %q: %w", path, err)
 	}
+	//nolint:gosec // G703: path is a validated absolute UNIX socket endpoint supplied by the operator
 	if err := os.Chmod(path, 0o600); err != nil {
 		_ = listener.Close()
-		_ = os.Remove(path)
+		_ = os.Remove(path) //nolint:gosec // G703: cleanup of the validated absolute UNIX socket endpoint
 		return nil, fmt.Errorf("chmod unix socket %q: %w", path, err)
 	}
 	return &endpointListener{
 		listener: listener,
 		endpoint: "unix://" + path,
-		cleanup:  func() { _ = os.Remove(path) },
+		//nolint:gosec // G703: cleanup of the validated absolute UNIX socket endpoint
+		cleanup: func() { _ = os.Remove(path) },
 	}, nil
 }
 
+// rawUnixSocketParent returns path without its final element, preserving the original path syntax
+// instead of lexically cleaning it before the OS resolves symlinks.
+func rawUnixSocketParent(socketPath string) string {
+	index := -1
+	for i := len(socketPath) - 1; i >= 0; i-- {
+		if os.IsPathSeparator(socketPath[i]) {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		return ""
+	}
+	if index == 0 {
+		return socketPath[:1]
+	}
+	return socketPath[:index]
+}
+
 func removeStaleSocket(path string) error {
+	//nolint:gosec // G703: path is a validated absolute UNIX socket endpoint supplied by the operator
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -284,6 +313,7 @@ func removeStaleSocket(path string) error {
 	if info.Mode()&os.ModeSocket == 0 {
 		return fmt.Errorf("refusing to remove non-socket path %q", path)
 	}
+	//nolint:gosec // G703: path is a validated absolute UNIX socket endpoint supplied by the operator
 	if err := os.Remove(path); err != nil {
 		return fmt.Errorf("remove stale unix socket %q: %w", path, err)
 	}

@@ -496,6 +496,7 @@ func (h *toolActionHandler) toolActionToolIPCDir(hostMode bool) (string, func(),
 		return "", nil, Permanent(fmt.Errorf("create tool out-of-band result root: %w", err))
 	}
 	cleanup := func() { _ = os.RemoveAll(outerDir) }
+	//nolint:gosec // G302: owner-only directory permissions are required for the per-call tool IPC root
 	if err := os.Chmod(outerDir, 0o700); err != nil {
 		cleanup()
 		return "", nil, Permanent(fmt.Errorf("restrict tool out-of-band result root: %w", err))
@@ -512,6 +513,7 @@ func (h *toolActionHandler) toolActionToolIPCDir(hostMode bool) (string, func(),
 		}
 		return ipcDir, cleanup, nil
 	}
+	//nolint:gosec // G302: non-root container tools must traverse the isolated IPC directory
 	if err := os.Chmod(ipcDir, 0o711); err != nil {
 		cleanup()
 		return "", nil, Permanent(fmt.Errorf("open tool out-of-band result channel: %w", err))

@@ -124,6 +124,7 @@ func defaultActionContainerExec(
 	env []string,
 	stdin []byte,
 ) (string, string, int, error) {
+	//nolint:gosec // G204: runtimeBin is the configured vetted container runtime binary
 	cmd := exec.CommandContext(ctx, runtimeBin, args...)
 	if len(env) > 0 {
 		cmd.Env = env

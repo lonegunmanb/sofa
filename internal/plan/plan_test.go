@@ -1328,6 +1328,68 @@ module "nested" {
 	assert.Equal(t, "# nested\n", string(nestedBytes))
 }
 
+func TestSaveArchiveRejectsSymlinkedModulesDuringDiscovery(t *testing.T) {
+	t.Parallel()
+
+	newPlan := func(t *testing.T, configDir string) *plan.Plan {
+		t.Helper()
+		planned, err := plan.New(plan.Args{
+			Directory:  configDir,
+			BundlePath: "config",
+			Nodes: []plan.NodeSpec{
+				{Address: "source.repo", Kind: "source", Config: cty.EmptyObjectVal},
+			},
+		})
+		require.NoError(t, err)
+		return planned
+	}
+
+	t.Run("symlinked module directory", func(t *testing.T) {
+		configDir := t.TempDir()
+		modulesDir := t.TempDir()
+		outsideModule := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(configDir, "main.sofa.hcl"), []byte(`
+module "inactive_feature" {
+  source   = "./modules/inactive_feature"
+  for_each = toset([])
+}
+`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(outsideModule, "main.sofa.hcl"), []byte("# outside workspace\n"), 0o600))
+		require.NoError(t, os.Symlink(outsideModule, filepath.Join(modulesDir, "inactive_feature")))
+
+		err := plan.SaveArchive(filepath.Join(t.TempDir(), "workflow.sofaplan"), newPlan(t, configDir), plan.ArchiveSource{
+			ConfigDir:  configDir,
+			ModulesDir: modulesDir,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "symlink")
+	})
+
+	t.Run("symlinked module declaration file", func(t *testing.T) {
+		configDir := t.TempDir()
+		modulesDir := t.TempDir()
+		outside := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(configDir, "main.sofa.hcl"), []byte(`
+module "inactive_file" {
+  source   = "./modules/inactive_file"
+  for_each = toset([])
+}
+`), 0o600))
+		moduleDir := filepath.Join(modulesDir, "inactive_file")
+		require.NoError(t, os.MkdirAll(moduleDir, 0o700))
+		outsideFile := filepath.Join(outside, "outside.sofa.hcl")
+		require.NoError(t, os.WriteFile(outsideFile, []byte("# outside workspace\n"), 0o600))
+		require.NoError(t, os.Symlink(outsideFile, filepath.Join(moduleDir, "main.sofa.hcl")))
+
+		err := plan.SaveArchive(filepath.Join(t.TempDir(), "workflow.sofaplan"), newPlan(t, configDir), plan.ArchiveSource{
+			ConfigDir:  configDir,
+			ModulesDir: modulesDir,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "symlink")
+	})
+}
+
 func isSofaVarsName(name string) bool {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	return strings.HasSuffix(lower, ".sofavars") || strings.HasSuffix(lower, ".sofavars.json")

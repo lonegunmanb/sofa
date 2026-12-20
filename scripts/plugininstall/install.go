@@ -126,6 +126,7 @@ func ResolveCodexSrc(moduleDir, src string, lookPath func(string) (string, error
 	if _, err := lookPath("go"); err != nil {
 		return "", fmt.Errorf("-codex-src %q is not a directory and go is unavailable to resolve it: %w", src, err)
 	}
+	//nolint:gosec // G204: invokes the vetted go toolchain to resolve an operator-supplied package pattern
 	cmd := exec.CommandContext(context.Background(), "go", "list", "-f", "{{.Dir}}", trimmed)
 	cmd.Dir = moduleDir
 	out, err := cmd.Output()

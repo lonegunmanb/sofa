@@ -100,6 +100,7 @@ func newState(
 
 func readState(stateDirectory string) (State, string, error) {
 	statePath := filepath.Join(stateDirectory, StateFileName)
+	//nolint:gosec // G304: statePath is the project state file inside the validated state directory
 	encoded, err := os.ReadFile(statePath)
 	if err != nil {
 		return State{}, statePath, fmt.Errorf("read project state %q: %w", statePath, err)

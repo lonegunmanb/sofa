@@ -69,14 +69,14 @@ func writeTLABackend(units []specUnit, composes []*specgen.ComposeUnit, goOutput
 			return false, err
 		}
 	}
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
+	if err := os.MkdirAll(outDir, 0o750); err != nil {
 		return false, err
 	}
 	for _, model := range models {
-		if err := os.WriteFile(filepath.Join(outDir, model.Name+".tla"), model.TLA, 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(outDir, model.Name+".tla"), model.TLA, 0o600); err != nil {
 			return false, err
 		}
-		if err := os.WriteFile(filepath.Join(outDir, model.Name+".cfg"), model.CFG, 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(outDir, model.Name+".cfg"), model.CFG, 0o600); err != nil {
 			return false, err
 		}
 		_, _ = fmt.Fprintf(stdout, "wrote %s\n", filepath.Join(outDir, model.Name+".tla"))
@@ -295,6 +295,7 @@ func gitShow(root, baseRef, path string) ([]byte, error) {
 }
 
 func gitOutput(root string, args ...string) (string, error) {
+	//nolint:gosec // G204: invokes fixed vetted git subcommands without a shell; --base-ref is a trusted operator/CI option
 	cmd := exec.CommandContext(context.Background(), "git", args...)
 	cmd.Dir = root
 	var stderr strings.Builder

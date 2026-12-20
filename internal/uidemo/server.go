@@ -101,7 +101,7 @@ func (d *DemoServer) Start(ctx context.Context) error {
 		stopCh := d.stopCh
 		d.tickerWG.Add(1)
 		d.mu.Unlock()
-		go d.runLiveLogLoop(stopCh)
+		go d.runLiveLogLoop(ctx, stopCh)
 	}
 	return nil
 }
@@ -137,7 +137,7 @@ var liveLogSamples = []struct {
 	{kind: "assistant_delta", text: "Checkpoint telemetry healthy; token redacted [REDACTED], zero console warnings."},
 }
 
-func (d *DemoServer) runLiveLogLoop(stopCh <-chan struct{}) {
+func (d *DemoServer) runLiveLogLoop(ctx context.Context, stopCh <-chan struct{}) {
 	defer d.tickerWG.Done()
 	ticker := time.NewTicker(d.opts.LogInterval)
 	defer ticker.Stop()
@@ -146,6 +146,8 @@ func (d *DemoServer) runLiveLogLoop(stopCh <-chan struct{}) {
 	for {
 		select {
 		case <-stopCh:
+			return
+		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			targets := d.backend.ActiveRunningTargets()
@@ -176,7 +178,7 @@ func (d *DemoServer) runLiveLogLoop(stopCh <-chan struct{}) {
 					continue
 				}
 				_ = d.blobs.AppendBytes(runner.NodeLogBlobKey(tgt.RunID, tgt.NodeAddr, tgt.Epoch), append(raw, '\n'))
-				_ = d.srv.HandlePubSubEvent(context.Background(), runner.EventsTopic, raw)
+				_ = d.srv.HandlePubSubEvent(ctx, runner.EventsTopic, raw)
 			}
 		}
 	}

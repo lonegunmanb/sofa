@@ -140,7 +140,7 @@ func packagePlugin(repoRoot, outDir, plugin string, target releaseTarget) (strin
 		return "", fmt.Errorf("bundler output %q is not a directory", bundleDir)
 	}
 
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
+	if err := os.MkdirAll(outDir, 0o750); err != nil {
 		return "", fmt.Errorf("create output directory %q: %w", outDir, err)
 	}
 	archivePath := filepath.Join(outDir, pluginArchiveName(plugin, target.OS, target.Arch))
@@ -155,6 +155,7 @@ func runBundler(repoRoot, plugin string, target releaseTarget, staging string) e
 	var cmd *exec.Cmd
 	switch plugin {
 	case "copilot", "codex":
+		//nolint:gosec // G204: release packaging invokes the repository's own Go build-bundle script
 		cmd = exec.CommandContext(context.Background(), "go", "run", "./scripts/build-bundle.go",
 			"-out", staging, "-os", target.OS, "-arch", target.Arch)
 	case "claude":
@@ -165,6 +166,7 @@ func runBundler(repoRoot, plugin string, target releaseTarget, staging string) e
 				python = "python"
 			}
 		}
+		//nolint:gosec // G204: release packaging invokes the repository's own Python build-bundle script
 		cmd = exec.CommandContext(context.Background(), python, "scripts/build_linux_bundle.py",
 			"--out", staging, "--os", target.OS, "--arch", target.Arch)
 	default:
@@ -208,10 +210,11 @@ func writeBundleZip(bundleRoot, zipPath, targetOS string) error {
 	if err != nil {
 		return fmt.Errorf("resolve bundle root %q: %w", bundleRoot, err)
 	}
-	if err := os.MkdirAll(filepath.Dir(zipPath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(zipPath), 0o750); err != nil {
 		return fmt.Errorf("create archive parent: %w", err)
 	}
-	out, err := os.Create(zipPath)
+	//nolint:gosec // G304: zipPath is the release archive path built from validated OS/arch flags
+	out, err := os.OpenFile(zipPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return fmt.Errorf("create archive %q: %w", zipPath, err)
 	}
@@ -249,6 +252,7 @@ func writeBundleZip(bundleRoot, zipPath, targetOS string) error {
 		if err != nil {
 			return fmt.Errorf("create archive entry %q: %w", rel, err)
 		}
+		//nolint:gosec // G304: filePath is a regular file walked under the resolved bundleRoot
 		src, err := os.Open(filePath)
 		if err != nil {
 			return fmt.Errorf("open %q: %w", filePath, err)

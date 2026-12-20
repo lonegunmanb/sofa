@@ -20,6 +20,7 @@ func SystemRunner() Runner {
 		if len(argv) == 0 {
 			return nil, fmt.Errorf("composeutil: empty compose argv")
 		}
+		//nolint:gosec // G204: test helper executes caller-supplied compose CLI argv
 		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 		cmd.Dir = dir
 		return cmd.CombinedOutput()
