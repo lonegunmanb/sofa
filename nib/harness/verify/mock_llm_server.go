@@ -702,25 +702,29 @@ func streamChatCompletions(sse *sseWriter, model string, step MockLLMStep, inclu
 	}
 	writeChunk(map[string]any{}, finishReason)
 	if includeUsage {
-		outputTokens := 8 + len(step.ToolCalls)
-		if outputTokens < 8 {
-			outputTokens = 8
-		}
-		sse.write("", map[string]any{
-			"id":                 chunkID,
-			"object":             "chat.completion.chunk",
-			"created":            created,
-			"model":              model,
-			"system_fingerprint": "fp_mock",
-			"choices":            []any{},
-			"usage": map[string]any{
-				"prompt_tokens":     12,
-				"completion_tokens": outputTokens,
-				"total_tokens":      12 + outputTokens,
-			},
-		})
+		writeChatUsageChunk(sse, chunkID, created, model, step)
 	}
 	sse.writeFrame("", "[DONE]")
+}
+
+func writeChatUsageChunk(sse *sseWriter, chunkID string, created int64, model string, step MockLLMStep) {
+	outputTokens := 8 + len(step.ToolCalls)
+	if outputTokens < 8 {
+		outputTokens = 8
+	}
+	sse.write("", map[string]any{
+		"id":                 chunkID,
+		"object":             "chat.completion.chunk",
+		"created":            created,
+		"model":              model,
+		"system_fingerprint": "fp_mock",
+		"choices":            []any{},
+		"usage": map[string]any{
+			"prompt_tokens":     12,
+			"completion_tokens": outputTokens,
+			"total_tokens":      12 + outputTokens,
+		},
+	})
 }
 
 func (s *sseWriter) writeAnthropicEvent(event string, payload map[string]any) {

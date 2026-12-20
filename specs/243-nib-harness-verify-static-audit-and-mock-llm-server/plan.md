@@ -9,12 +9,21 @@
   - `AddCheck`, `Failures`, `FormatText`, `FormatJSON`.
 - Stable failure codes:
   - `launch_failed`, `protocol_version_mismatch`, `builtin_tools_empty`,
-    `builtin_tools_duplicate`, `builtin_tools_unspecified`, `fork_unsupported_not_rejected`,
-    `flush_ack_timeout`, `flush_ack_id_mismatch`, `clean_exit_failed`.
+    `builtin_tools_duplicate`, `builtin_tools_unspecified`, `builtin_tools_invalid_name`,
+    `fork_unsupported_not_rejected`, `flush_ack_timeout`, `flush_ack_id_mismatch`,
+    `close_session_failed`, `clean_exit_failed`.
 
 ### `static_audit.go`
 
-- `StaticAuditOptions` (plugin path, args, workdir, env, start/RPC/flush/exit timeouts).
+- `StaticAuditOptions` (plugin path, args, workdir, model, env, start/RPC/flush/exit timeouts).
+  `FlushTimeout` is clamped to the fixed 2-second protocol ceiling (shorter caller deadlines are
+  preserved); `Model` defaults to a non-empty audit model and is populated on both `OpenSession`
+  probes along with session identity/working directory.
+- Launch uses `nib/harness/runtime.NewClientConfig` plus an owned short `UnixSocketConfig.TempDir`
+  (80-character rule with `/tmp` fallback) so long `TMPDIR` values cannot exceed POSIX socket path
+  limits; startup honors caller context cancellation. Forced cleanup owns and terminates the
+  launched process tree (POSIX process group; Windows `taskkill /T /F`) with bounded fallback;
+  Windows `.cmd`/`.bat` launchers use `cmd.exe /d /s /c ""script" "args""` quoting.
 - Executable resolution:
   - Reject empty path.
   - Resolve relative paths with `filepath.Abs` so `exec.CommandContext` never performs a PATH
@@ -30,13 +39,16 @@
   whether a forced kill was required, so clean Shutdown exit code 0 is distinguished from crash or
   forced termination.
 - Checks:
-  1. `GetCapabilities`: `protocol_version == 2`, non-empty `builtin_tools`, duplicate tool names
-     rejected, `TOOL_CATEGORY_UNSPECIFIED` rejected.
+  1. `GetCapabilities`: `protocol_version == 2`, non-empty `builtin_tools`, non-empty tool names,
+     duplicates rejected, only `READ`/`WRITE`/`EXEC`/`META` categories accepted
+     (`UNSPECIFIED`/unknown rejected).
   2. Fork contract: when `supports_session_fork == false`, opening with non-empty
      `fork_from_session_id` must fail with `ERROR_CATEGORY_UNSUPPORTED_CAPABILITY`.
-  3. Idle session `Flush` returns a `FlushAck` with the same `flush_id` within 2 seconds.
-  4. `CloseSession` + `Close` exits child cleanly (exit code 0, no forced kill), with forced
-     cleanup on any failure/timeout.
+  3. Idle session `Flush` returns a `FlushAck` with the same `flush_id` within 2 seconds, and
+     `CloseSession` reports both transport and structured response errors while process cleanup and
+     clean-exit verification stay independent.
+  4. `CloseSession` + `Close` exits child cleanly (exit code 0, no forced kill), with process-tree
+     forced cleanup on any failure/timeout.
 
 ### `mock_llm_server.go`
 
@@ -47,12 +59,17 @@
     `response.output_item.done`, `response.function_call_arguments.delta`,
     `response.function_call_arguments.done`, `response.completed` with complete schema fields
     (`sequence_number`, `response.created_at`, `parallel_tool_calls`, `tool_choice`, `tools`,
-    `logprobs`, `function_call_arguments.done` `name`).
+    `logprobs`, `function_call_arguments.done` `name`). Reasoning summaries emit
+    `response.reasoning_summary_part.added` / `.done` around summary text events; consecutive
+    responses get distinct `resp_mock_<n>` IDs and echo `previous_response_id`.
   - `POST /v1/chat/completions` (OpenAI Chat Completions SSE): role delta, reasoning/content
-    deltas, concurrent tool_calls deltas with `index`, `finish_reason: "tool_calls"`, `[DONE]`.
+    deltas, concurrent tool_calls deltas with `index`, `finish_reason: "tool_calls"`; honors
+    `stream_options.include_usage` with `usage: null` on chunks and a terminal usage chunk with
+    empty `choices` before `[DONE]`.
   - `POST /v1/messages` (Anthropic Messages SSE): `message_start`, `content_block_start`
-    (thinking/text/tool_use), `content_block_delta`, `content_block_stop`, `message_delta`
-    (`stop_reason: "tool_use"`), `message_stop`.
+    (thinking/text/tool_use), `content_block_delta` (thinking blocks emit a deterministic
+    `signature_delta` immediately before `content_block_stop`), `content_block_stop`,
+    `message_delta` (`stop_reason: "tool_use"`), `message_stop`.
 - Thread-safe capture of every request (`protocol`, `path`, method, headers, raw body, parsed `BodyJSON`)
   and step advancement per protocol/conversation.
 - Helper to construct base URL and to apply deterministic step scripts.

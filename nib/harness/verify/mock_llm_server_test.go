@@ -501,3 +501,269 @@ func TestMockLLMServer_Adversarial(t *testing.T) {
 		}
 	}
 }
+
+func findMockEvent(events []mockSSEEvent, name string) (int, mockSSEEvent, bool) {
+	for i, ev := range events {
+		if ev.Event == name {
+			return i, ev, true
+		}
+	}
+	return -1, mockSSEEvent{}, false
+}
+
+func TestMockLLMServer_AnthropicThinkingBlockSignature(t *testing.T) {
+	server, err := NewMockLLMServer([]MockLLMStep{{
+		Reasoning: "consider the tool call",
+		ToolCalls: []MockToolCall{{ID: "call_1", Name: "read_file", ArgumentsJSON: `{"path":"a.txt"}`}},
+	}})
+	if err != nil {
+		t.Fatalf("NewMockLLMServer: %v", err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+
+	events := postMockRequest(t, server.BaseURL()+"/v1/messages", map[string]any{
+		"model":    "claude-mock",
+		"stream":   true,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	thinkingIdx := -1
+	signatureIdx := -1
+	stopIdx := -1
+	thinkingText := ""
+	signature := ""
+	for i, ev := range events {
+		block, ok := ev.JSON["content_block"].(map[string]any)
+		if ev.Event == "content_block_start" && ok && block["type"] == "thinking" {
+			thinkingIdx = i
+		}
+		if ev.Event == "content_block_delta" {
+			delta, _ := ev.JSON["delta"].(map[string]any)
+			switch delta["type"] {
+			case "thinking_delta":
+				thinkingText += delta["thinking"].(string)
+			case "signature_delta":
+				signature, _ = delta["signature"].(string)
+				signatureIdx = i
+			}
+		}
+		if ev.Event == "content_block_stop" && ev.JSON["index"] == float64(0) {
+			stopIdx = i
+		}
+	}
+	if thinkingIdx < 0 {
+		t.Fatalf("thinking block start missing: %+v", events)
+	}
+	if thinkingText != "consider the tool call" {
+		t.Fatalf("thinking text = %q", thinkingText)
+	}
+	if signature == "" {
+		t.Fatalf("signature_delta missing or empty: %+v", events)
+	}
+	if stopIdx < 0 || signatureIdx < 0 || signatureIdx != stopIdx-1 {
+		t.Fatalf("signature_delta index %d must immediately precede content_block_stop index %d", signatureIdx, stopIdx)
+	}
+	if thinkingIdx >= signatureIdx {
+		t.Fatalf("thinking block start %d must precede signature_delta %d", thinkingIdx, signatureIdx)
+	}
+}
+
+func TestMockLLMServer_ResponsesReasoningSummaryPartLifecycle(t *testing.T) {
+	server, err := NewMockLLMServer([]MockLLMStep{{
+		Reasoning: "deliberating",
+		Text:      "final answer",
+	}})
+	if err != nil {
+		t.Fatalf("NewMockLLMServer: %v", err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+
+	events := postMockRequest(t, server.BaseURL()+"/v1/responses", map[string]any{
+		"model": "gpt-mock",
+		"input": "question",
+	})
+	addedIdx, added, ok := findMockEvent(events, "response.reasoning_summary_part.added")
+	if !ok {
+		t.Fatalf("reasoning_summary_part.added missing: %+v", events)
+	}
+	deltaIdx, delta, ok := findMockEvent(events, "response.reasoning_summary_text.delta")
+	if !ok {
+		t.Fatalf("reasoning_summary_text.delta missing: %+v", events)
+	}
+	textDoneIdx, textDone, ok := findMockEvent(events, "response.reasoning_summary_text.done")
+	if !ok {
+		t.Fatalf("reasoning_summary_text.done missing: %+v", events)
+	}
+	partDoneIdx, partDone, ok := findMockEvent(events, "response.reasoning_summary_part.done")
+	if !ok {
+		t.Fatalf("reasoning_summary_part.done missing: %+v", events)
+	}
+	if addedIdx >= deltaIdx || deltaIdx >= textDoneIdx || textDoneIdx >= partDoneIdx {
+		t.Fatalf("summary lifecycle out of order: added=%d delta=%d text.done=%d part.done=%d",
+			addedIdx, deltaIdx, textDoneIdx, partDoneIdx)
+	}
+	addedPart, _ := added.JSON["part"].(map[string]any)
+	if addedPart["type"] != "summary_text" {
+		t.Fatalf("added part = %+v", addedPart)
+	}
+	partDonePart, _ := partDone.JSON["part"].(map[string]any)
+	if partDonePart["type"] != "summary_text" || partDonePart["text"] != "deliberating" {
+		t.Fatalf("part.done part = %+v", partDonePart)
+	}
+	if delta.JSON["delta"] != "deliberating" || textDone.JSON["text"] != "deliberating" {
+		t.Fatalf("summary text mismatch: delta=%+v text.done=%+v", delta.JSON, textDone.JSON)
+	}
+	itemID := added.JSON["item_id"]
+	if itemID == "" || itemID == nil {
+		t.Fatalf("added item_id missing: %+v", added.JSON)
+	}
+	for name, ev := range map[string]mockSSEEvent{
+		"delta": delta, "text.done": textDone, "part.done": partDone,
+	} {
+		if ev.JSON["item_id"] != itemID ||
+			ev.JSON["output_index"] != float64(0) ||
+			ev.JSON["summary_index"] != float64(0) {
+			t.Fatalf("%s does not match summary indexes/item id: %+v", name, ev.JSON)
+		}
+	}
+}
+
+func TestMockLLMServer_ChatCompletionsIncludeUsage(t *testing.T) {
+	server, err := NewMockLLMServer([]MockLLMStep{{Text: "hello"}})
+	if err != nil {
+		t.Fatalf("NewMockLLMServer: %v", err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+
+	events := postMockRequest(t, server.BaseURL()+"/v1/chat/completions", map[string]any{
+		"model":          "gpt-mock",
+		"stream":         true,
+		"stream_options": map[string]any{"include_usage": true},
+		"messages":       []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if len(events) < 3 {
+		t.Fatalf("too few events: %+v", events)
+	}
+	last := events[len(events)-1]
+	if !last.Done {
+		t.Fatalf("stream did not end with [DONE]: %+v", last)
+	}
+	usageChunk := events[len(events)-2]
+	if usageChunk.Done || usageChunk.JSON == nil {
+		t.Fatalf("expected JSON terminal chunk before [DONE], got %+v", usageChunk)
+	}
+	choices, ok := usageChunk.JSON["choices"].([]any)
+	if !ok || len(choices) != 0 {
+		t.Fatalf("terminal usage chunk choices = %+v, want empty array", usageChunk.JSON["choices"])
+	}
+	usage, ok := usageChunk.JSON["usage"].(map[string]any)
+	if !ok {
+		t.Fatalf("terminal usage chunk usage = %+v", usageChunk.JSON["usage"])
+	}
+	if usage["prompt_tokens"] != float64(12) {
+		t.Fatalf("prompt_tokens = %v", usage["prompt_tokens"])
+	}
+	completion, _ := usage["completion_tokens"].(float64)
+	if completion < 8 {
+		t.Fatalf("completion_tokens = %v, want >= 8", usage["completion_tokens"])
+	}
+	if usage["total_tokens"] != float64(12)+completion {
+		t.Fatalf("total_tokens = %v, want %v", usage["total_tokens"], float64(12)+completion)
+	}
+	finishSeen := false
+	for _, ev := range events[:len(events)-2] {
+		if ev.JSON == nil {
+			continue
+		}
+		val, present := ev.JSON["usage"]
+		if !present || val != nil {
+			t.Fatalf("earlier chunk must include usage:null: %+v", ev.JSON)
+		}
+		evChoices, _ := ev.JSON["choices"].([]any)
+		if len(evChoices) > 0 {
+			choice, _ := evChoices[0].(map[string]any)
+			if choice["finish_reason"] == "stop" {
+				finishSeen = true
+			}
+		}
+	}
+	if !finishSeen {
+		t.Fatalf("finish_reason chunk missing before terminal usage chunk: %+v", events)
+	}
+}
+
+func TestMockLLMServer_ChatCompletionsWithoutIncludeUsageOmitsUsageChunk(t *testing.T) {
+	server, err := NewMockLLMServer([]MockLLMStep{{Text: "hello"}})
+	if err != nil {
+		t.Fatalf("NewMockLLMServer: %v", err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+
+	events := postMockRequest(t, server.BaseURL()+"/v1/chat/completions", map[string]any{
+		"model":    "gpt-mock",
+		"stream":   true,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if len(events) == 0 || !events[len(events)-1].Done {
+		t.Fatalf("stream did not end with [DONE]: %+v", events)
+	}
+	for _, ev := range events[:len(events)-1] {
+		if _, present := ev.JSON["usage"]; present {
+			t.Fatalf("usage field appeared without include_usage: %+v", ev.JSON)
+		}
+		choices, _ := ev.JSON["choices"].([]any)
+		if len(choices) == 0 {
+			t.Fatalf("unexpected empty-choices chunk without include_usage: %+v", ev.JSON)
+		}
+	}
+}
+
+func TestMockLLMServer_ResponsesDistinctIDsAndPreviousResponseID(t *testing.T) {
+	server, err := NewMockLLMServer([]MockLLMStep{{Text: "first"}, {Text: "second"}})
+	if err != nil {
+		t.Fatalf("NewMockLLMServer: %v", err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+
+	firstEvents := postMockRequest(t, server.BaseURL()+"/v1/responses", map[string]any{
+		"model": "gpt-mock",
+		"input": "one",
+	})
+	_, firstDone, ok := findMockEvent(firstEvents, "response.completed")
+	if !ok {
+		t.Fatalf("first response.completed missing: %+v", firstEvents)
+	}
+	firstResp, _ := firstDone.JSON["response"].(map[string]any)
+	firstID, _ := firstResp["id"].(string)
+	if firstID == "" {
+		t.Fatalf("first response id missing: %+v", firstResp)
+	}
+	if firstResp["previous_response_id"] != nil {
+		t.Fatalf("first previous_response_id = %v, want nil", firstResp["previous_response_id"])
+	}
+
+	secondEvents := postMockRequest(t, server.BaseURL()+"/v1/responses", map[string]any{
+		"model":                "gpt-mock",
+		"input":                "two",
+		"previous_response_id": firstID,
+	})
+	_, secondDone, ok := findMockEvent(secondEvents, "response.completed")
+	if !ok {
+		t.Fatalf("second response.completed missing: %+v", secondEvents)
+	}
+	secondResp, _ := secondDone.JSON["response"].(map[string]any)
+	secondID, _ := secondResp["id"].(string)
+	if secondID == "" || secondID == firstID {
+		t.Fatalf("second response id = %q, want distinct from %q", secondID, firstID)
+	}
+	if secondResp["previous_response_id"] != firstID {
+		t.Fatalf("second previous_response_id = %v, want %q", secondResp["previous_response_id"], firstID)
+	}
+	_, secondCreated, ok := findMockEvent(secondEvents, "response.created")
+	if !ok {
+		t.Fatalf("second response.created missing: %+v", secondEvents)
+	}
+	createdResp, _ := secondCreated.JSON["response"].(map[string]any)
+	if createdResp["id"] != secondID || createdResp["previous_response_id"] != firstID {
+		t.Fatalf("created response identity mismatch: %+v", createdResp)
+	}
+}

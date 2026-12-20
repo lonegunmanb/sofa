@@ -24,12 +24,8 @@ func killProcessTree(cmd *exec.Cmd) error {
 	if pid <= 0 {
 		return nil
 	}
-	groupErr := syscall.Kill(-pid, syscall.SIGKILL)
-	if groupErr == nil {
+	if err := syscall.Kill(-pid, syscall.SIGKILL); err == nil {
 		return nil
-	}
-	if !errors.Is(groupErr, syscall.ESRCH) {
-		return fallbackKill(cmd)
 	}
 	return fallbackKill(cmd)
 }

@@ -3,6 +3,7 @@ package verify
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,11 +15,14 @@ import (
 
 	sdk "github.com/lonegunmanb/nib/sdk/go"
 	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type auditStubHarness struct {
 	harnessv2.UnimplementedAgentHarnessServer
-	mode string
+	mode          string
+	expectedModel string
 }
 
 func TestVerifyHelperPlugin(t *testing.T) {
@@ -29,7 +33,7 @@ func TestVerifyHelperPlugin(t *testing.T) {
 	if pidFile := os.Getenv("NIB_VERIFY_PID_FILE"); pidFile != "" {
 		_ = os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0o600)
 	}
-	sdk.Serve(&auditStubHarness{mode: mode})
+	sdk.Serve(&auditStubHarness{mode: mode, expectedModel: os.Getenv("NIB_VERIFY_EXPECTED_MODEL")})
 	os.Exit(0)
 }
 
@@ -56,6 +60,14 @@ func (s *auditStubHarness) GetCapabilities(_ context.Context, _ *harnessv2.GetCa
 		resp.BuiltinTools = append(resp.BuiltinTools, &harnessv2.BuiltinToolSpec{
 			Name: "read_file", Category: harnessv2.ToolCategory_TOOL_CATEGORY_READ,
 		})
+	case "missing_tool_name":
+		resp.BuiltinTools = append(resp.BuiltinTools, &harnessv2.BuiltinToolSpec{
+			Name: "", Category: harnessv2.ToolCategory_TOOL_CATEGORY_READ,
+		})
+	case "undeclared_tool_category":
+		resp.BuiltinTools = append(resp.BuiltinTools, &harnessv2.BuiltinToolSpec{
+			Name: "mystery", Category: harnessv2.ToolCategory(99),
+		})
 	case "fork_supported":
 		resp.SupportsSessionFork = true
 	}
@@ -63,6 +75,20 @@ func (s *auditStubHarness) GetCapabilities(_ context.Context, _ *harnessv2.GetCa
 }
 
 func (s *auditStubHarness) OpenSession(_ context.Context, req *harnessv2.OpenSessionRequest) (*harnessv2.OpenSessionResponse, error) {
+	if s.mode == "require_model" && strings.TrimSpace(req.GetModel()) == "" {
+		return &harnessv2.OpenSessionResponse{Error: &harnessv2.ErrorDetail{
+			Category:       harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+			HttpStatusCode: 400,
+			Message:        "model is required",
+		}}, nil
+	}
+	if s.expectedModel != "" && req.GetModel() != s.expectedModel {
+		return &harnessv2.OpenSessionResponse{Error: &harnessv2.ErrorDetail{
+			Category:       harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+			HttpStatusCode: 400,
+			Message:        fmt.Sprintf("model %q, want %q", req.GetModel(), s.expectedModel),
+		}}, nil
+	}
 	if req.GetForkFromSessionId() != "" {
 		switch s.mode {
 		case "fork_accepts":
@@ -87,8 +113,17 @@ func (s *auditStubHarness) OpenSession(_ context.Context, req *harnessv2.OpenSes
 }
 
 func (s *auditStubHarness) CloseSession(_ context.Context, _ *harnessv2.CloseSessionRequest) (*harnessv2.CloseSessionResponse, error) {
-	if s.mode == "crash_on_close" {
+	switch s.mode {
+	case "crash_on_close":
 		os.Exit(2)
+	case "close_structured_error":
+		return &harnessv2.CloseSessionResponse{Error: &harnessv2.ErrorDetail{
+			Category:       harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+			HttpStatusCode: 500,
+			Message:        "provider session cleanup failed",
+		}}, nil
+	case "close_rpc_error":
+		return nil, status.Error(codes.Unimplemented, "CloseSession is not implemented")
 	}
 	return &harnessv2.CloseSessionResponse{}, nil
 }
@@ -106,6 +141,11 @@ func (s *auditStubHarness) RunTurn(stream harnessv2.AgentHarness_RunTurnServer) 
 		switch s.mode {
 		case "no_flush_ack":
 			continue
+		case "slow_flush_ack":
+			time.Sleep(2200 * time.Millisecond)
+			_ = stream.Send(&harnessv2.PluginTurnFrame{Payload: &harnessv2.PluginTurnFrame_FlushAck{
+				FlushAck: &harnessv2.FlushAck{FlushId: req.GetFlushId()},
+			}})
 		case "wrong_flush_id":
 			_ = stream.Send(&harnessv2.PluginTurnFrame{Payload: &harnessv2.PluginTurnFrame_FlushAck{
 				FlushAck: &harnessv2.FlushAck{FlushId: "wrong-id"},
@@ -184,6 +224,9 @@ func TestRunStaticAudit_FailureModes(t *testing.T) {
 		{mode: "empty_tools", wantCode: CodeBuiltinToolsEmpty},
 		{mode: "unspecified_tool", wantCode: CodeBuiltinToolsUnspecified},
 		{mode: "duplicate_tools", wantCode: CodeBuiltinToolsDuplicate},
+		{mode: "missing_tool_name", wantCode: CodeBuiltinToolsInvalidName},
+		{mode: "undeclared_tool_category", wantCode: CodeBuiltinToolsUnspecified},
+		{mode: "close_rpc_error", wantCode: CodeCloseSessionFailed},
 		{mode: "fork_accepts", wantCode: CodeForkUnsupportedNotRejected},
 		{mode: "fork_wrong_error", wantCode: CodeForkWrongErrorCategory},
 		{mode: "no_flush_ack", wantCode: CodeFlushAckTimeout},
@@ -405,4 +448,218 @@ func findFailedCheck(report *Report, code string) *CheckResult {
 		}
 	}
 	return nil
+}
+
+func TestStaticAuditOptions_WithDefaultsFlushLimit(t *testing.T) {
+	tests := []struct {
+		name string
+		in   time.Duration
+		want time.Duration
+	}{
+		{name: "zero_uses_fixed_ceiling", in: 0, want: fixedFlushTimeoutLimit},
+		{name: "over_ceiling_clamped", in: 4 * time.Second, want: fixedFlushTimeoutLimit},
+		{name: "shorter_timeout_preserved", in: 300 * time.Millisecond, want: 300 * time.Millisecond},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := StaticAuditOptions{FlushTimeout: tc.in}.withDefaults()
+			if got.FlushTimeout != tc.want {
+				t.Fatalf("FlushTimeout = %s, want %s", got.FlushTimeout, tc.want)
+			}
+			if got.Model == "" {
+				t.Fatal("withDefaults left Model empty")
+			}
+		})
+	}
+}
+
+func TestRunStaticAudit_FlushLimitCannotBeRaisedByCaller(t *testing.T) {
+	runCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	opts := testPluginAuditOptions(t, "slow_flush_ack")
+	opts.FlushTimeout = 4 * time.Second
+	report, err := RunStaticAudit(runCtx, opts)
+	if err != nil {
+		t.Fatalf("RunStaticAudit: %v", err)
+	}
+	if report.Passed {
+		t.Fatalf("report passed with a 2.2s flush despite the fixed 2s limit: %s", report.FormatText())
+	}
+	if !report.HasFailureCode(CodeFlushAckTimeout) {
+		t.Fatalf("want %s, got %v", CodeFlushAckTimeout, report.FailureCodes())
+	}
+}
+
+func TestRunStaticAudit_OpenSessionProbesSendModel(t *testing.T) {
+	runCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	opts := testPluginAuditOptions(t, "require_model")
+	report, err := RunStaticAudit(runCtx, opts)
+	if err != nil {
+		t.Fatalf("RunStaticAudit: %v", err)
+	}
+	if !report.Passed {
+		t.Fatalf("require_model report failed: %s", report.FormatText())
+	}
+
+	opts = testPluginAuditOptions(t, "require_model", "NIB_VERIFY_EXPECTED_MODEL=custom-audit-model")
+	opts.Model = "custom-audit-model"
+	report, err = RunStaticAudit(runCtx, opts)
+	if err != nil {
+		t.Fatalf("RunStaticAudit custom model: %v", err)
+	}
+	if !report.Passed {
+		t.Fatalf("custom model report failed: %s", report.FormatText())
+	}
+}
+
+func TestRunStaticAudit_CloseSessionFailureReported(t *testing.T) {
+	for _, mode := range []string{"close_structured_error", "close_rpc_error"} {
+		t.Run(mode, func(t *testing.T) {
+			runCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			report, err := RunStaticAudit(runCtx, testPluginAuditOptions(t, mode))
+			if err != nil {
+				t.Fatalf("RunStaticAudit: %v", err)
+			}
+			if report.Passed {
+				t.Fatalf("report passed despite CloseSession failure: %s", report.FormatText())
+			}
+			if !report.HasFailureCode(CodeCloseSessionFailed) {
+				t.Fatalf("want %s, got %v", CodeCloseSessionFailed, report.FailureCodes())
+			}
+			clean := findCheck(report, "clean_exit")
+			if clean == nil || !clean.Passed {
+				t.Fatalf("clean_exit should remain independent and pass: %+v", clean)
+			}
+		})
+	}
+}
+
+func TestRunStaticAudit_DeepTempDirSocketFallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket path limit is POSIX-specific")
+	}
+	deep := filepath.Join(t.TempDir(), strings.Repeat("nested-directory-", 10))
+	if err := os.MkdirAll(deep, 0o755); err != nil {
+		t.Fatalf("mkdir deep temp dir: %v", err)
+	}
+	if len(deep) <= pluginSocketDirMaxLen {
+		t.Fatalf("deep temp dir %q is not long enough (%d chars)", deep, len(deep))
+	}
+	t.Setenv("TMPDIR", deep)
+	runCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	report, err := RunStaticAudit(runCtx, testPluginAuditOptions(t, "compliant"))
+	if err != nil {
+		t.Fatalf("RunStaticAudit: %v", err)
+	}
+	if !report.Passed {
+		t.Fatalf("deep TMPDIR report failed: %s", report.FormatText())
+	}
+}
+
+func TestRunStaticAudit_WrapperTimeoutReapsLaunchedChild(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("posix process group wrapper test")
+	}
+	root := t.TempDir()
+	pidFile := filepath.Join(root, "worker.pid")
+	wrapper := filepath.Join(root, "audit-wrapper")
+	script := fmt.Sprintf("#!/bin/sh\nsleep 30 &\necho $! > '%s'\nwait\n", pidFile)
+	writeExecutableScript(t, wrapper, script)
+	runCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	report, err := RunStaticAudit(runCtx, StaticAuditOptions{
+		PluginPath:   wrapper,
+		StartTimeout: 800 * time.Millisecond,
+		RPCTimeout:   2 * time.Second,
+		FlushTimeout: 200 * time.Millisecond,
+		ExitTimeout:  2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("RunStaticAudit: %v", err)
+	}
+	if report.Passed || !report.HasFailureCode(CodeLaunchFailed) {
+		t.Fatalf("wrapper timeout report = %+v, want launch_failed", report)
+	}
+	var pid int
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		raw, readErr := os.ReadFile(pidFile)
+		if readErr == nil {
+			if parsed, convErr := strconv.Atoi(strings.TrimSpace(string(raw))); convErr == nil && parsed > 0 {
+				pid = parsed
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if pid <= 0 {
+		t.Fatal("worker pid file was not written")
+	}
+	defer func() {
+		if proc, findErr := os.FindProcess(pid); findErr == nil {
+			_ = proc.Kill()
+		}
+	}()
+	if runtime.GOOS == "linux" {
+		deadline = time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) && linuxProcessRunning(pid) {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if linuxProcessRunning(pid) {
+			t.Fatalf("wrapper-spawned worker %d still running after RunStaticAudit returned", pid)
+		}
+	}
+}
+
+func linuxProcessRunning(pid int) bool {
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return false
+	}
+	text := string(raw)
+	end := strings.LastIndex(text, ")")
+	if end < 0 || end+2 >= len(text) {
+		return true
+	}
+	state := text[end+2]
+	return state != 'Z' && state != 'X'
+}
+
+func TestRunStaticAudit_StartupContextDeadline(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("posix shell wrapper test")
+	}
+	root := t.TempDir()
+	wrapper := filepath.Join(root, "slow-start")
+	writeExecutableScript(t, wrapper, "#!/bin/sh\nsleep 30\n")
+	runCtx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	report, err := RunStaticAudit(runCtx, StaticAuditOptions{
+		PluginPath:   wrapper,
+		StartTimeout: 20 * time.Second,
+		RPCTimeout:   2 * time.Second,
+		FlushTimeout: 200 * time.Millisecond,
+		ExitTimeout:  2 * time.Second,
+	})
+	if err == nil {
+		t.Fatalf("RunStaticAudit returned nil error for expired startup context (report=%+v)", report)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("RunStaticAudit error = %v, want context.DeadlineExceeded", err)
+	}
+}
+
+func TestFormatWindowsBatchCommandLine(t *testing.T) {
+	got := formatWindowsBatchCommandLine(
+		`C:\Program Files\cmd.exe`,
+		`C:\dir with space\sdk.cmd`,
+		[]string{`arg with space`, `plain`},
+	)
+	want := `"C:\Program Files\cmd.exe" /d /s /c ""C:\dir with space\sdk.cmd" "arg with space" "plain""`
+	if got != want {
+		t.Fatalf("command line = %q, want %q", got, want)
+	}
 }
