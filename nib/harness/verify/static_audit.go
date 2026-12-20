@@ -24,14 +24,23 @@ import (
 	"google.golang.org/grpc"
 )
 
-const expectedProtocolVersion uint32 = 2
+const (
+	expectedProtocolVersion uint32 = 2
+	defaultAuditModel       string = "verify-audit-model"
+	fixedFlushTimeoutLimit         = 2 * time.Second
+	pluginSocketDirMaxLen          = 80
+)
 
 // StaticAuditOptions configures the phase-1 protocol and lifecycle auditor.
 type StaticAuditOptions struct {
-	PluginPath   string
-	Args         []string
-	WorkDir      string
-	Env          []string
+	PluginPath string
+	Args       []string
+	WorkDir    string
+	Env        []string
+	// Model is sent in both OpenSession audit probes. When empty a deterministic
+	// non-empty default is used so compliant plugins that require a model can open
+	// sessions during the audit.
+	Model        string
 	StartTimeout time.Duration
 	RPCTimeout   time.Duration
 	FlushTimeout time.Duration
@@ -39,19 +48,33 @@ type StaticAuditOptions struct {
 }
 
 func (o StaticAuditOptions) withDefaults() StaticAuditOptions {
+	if strings.TrimSpace(o.Model) == "" {
+		o.Model = defaultAuditModel
+	}
 	if o.StartTimeout <= 0 {
 		o.StartTimeout = 30 * time.Second
 	}
 	if o.RPCTimeout <= 0 {
 		o.RPCTimeout = 15 * time.Second
 	}
-	if o.FlushTimeout <= 0 {
-		o.FlushTimeout = 2 * time.Second
+	// The protocol blueprint fixes the idle-flush acceptance ceiling at two
+	// seconds. Callers may request a stricter deadline but can never raise it.
+	if o.FlushTimeout <= 0 || o.FlushTimeout > fixedFlushTimeoutLimit {
+		o.FlushTimeout = fixedFlushTimeoutLimit
 	}
 	if o.ExitTimeout <= 0 {
 		o.ExitTimeout = 5 * time.Second
 	}
 	return o
+}
+
+func openSessionRequest(opts StaticAuditOptions, sessionID, forkFrom string) *harnessv2.OpenSessionRequest {
+	return &harnessv2.OpenSessionRequest{
+		SessionId:         sessionID,
+		Model:             opts.Model,
+		WorkingDirectory:  opts.WorkDir,
+		ForkFromSessionId: forkFrom,
+	}
 }
 
 // RunStaticAudit launches a nib.harness.v2 plugin over real AutoMTLS go-plugin
@@ -70,9 +93,12 @@ func RunStaticAudit(ctx context.Context, opts StaticAuditOptions) (*Report, erro
 		addLaunchFailure(report, err)
 		return report, nil
 	}
-	handle, err := launchAuditPlugin(opts, exe)
+	handle, err := launchAuditPlugin(ctx, opts, exe)
 	if err != nil {
 		addLaunchFailure(report, err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return report, ctxErr
+		}
 		return report, nil
 	}
 	defer func() { handle.finalize() }()
@@ -153,35 +179,70 @@ func (p *rawV2Plugin) GRPCClient(
 }
 
 type auditPlugin struct {
-	client       harnessv2.AgentHarnessClient
-	pluginClient *plugin.Client
-	ref          *runnerRef
-	exitTimeout  time.Duration
-	finalized    bool
-	exitState    auditExitState
+	client        harnessv2.AgentHarnessClient
+	pluginClient  *plugin.Client
+	ref           *runnerRef
+	socketBaseDir string
+	exitTimeout   time.Duration
+	finalized     bool
+	exitState     auditExitState
 }
 
-func launchAuditPlugin(opts StaticAuditOptions, exe string) (*auditPlugin, error) {
+func launchAuditPlugin(ctx context.Context, opts StaticAuditOptions, exe string) (*auditPlugin, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	socketBaseDir, err := createOwnedSocketBaseDir()
+	if err != nil {
+		return nil, fmt.Errorf("create audit plugin socket directory: %w", err)
+	}
+	startTimeout := opts.StartTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			_ = os.RemoveAll(socketBaseDir)
+			return nil, ctx.Err()
+		}
+		if remaining < startTimeout {
+			startTimeout = remaining
+		}
+	}
 	ref := &runnerRef{}
-	cfg := nibruntime.NewClientConfig(nibruntime.OpenerOptions{StartTimeout: opts.StartTimeout})
+	cfg := nibruntime.NewClientConfig(nibruntime.OpenerOptions{StartTimeout: startTimeout})
 	cfg.HandshakeConfig = sdk.Handshake
 	cfg.Plugins = plugin.PluginSet{sdk.PluginName: &rawV2Plugin{}}
 	cfg.Cmd = nil
-	cfg.RunnerFunc = newAuditRunnerFunc(exe, opts.Args, opts.WorkDir, auditBaseEnv(opts.Env), ref)
+	cfg.StartTimeout = startTimeout
+	// go-plugin creates its per-launch "plugin-dir" under UnixSocketConfig.TempDir
+	// and passes it to the plugin via PLUGIN_UNIX_SOCKET_DIR. Keeping that base
+	// directory short with a /tmp fallback avoids Unix socket path limits under a
+	// deeply nested TMPDIR, matching nib/harness/runtime's owned socket setup.
+	cfg.UnixSocketConfig = &plugin.UnixSocketConfig{TempDir: socketBaseDir}
+	cfg.RunnerFunc = newAuditRunnerFunc(ctx, exe, opts.Args, opts.WorkDir, auditBaseEnv(opts.Env), ref)
 	pluginClient := plugin.NewClient(cfg)
 	handle := &auditPlugin{
-		pluginClient: pluginClient,
-		ref:          ref,
-		exitTimeout:  opts.ExitTimeout,
+		pluginClient:  pluginClient,
+		ref:           ref,
+		socketBaseDir: socketBaseDir,
+		exitTimeout:   opts.ExitTimeout,
 	}
 	proto, err := pluginClient.Client()
 	if err != nil {
 		handle.finalize()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, fmt.Errorf("start plugin %q: %w", opts.PluginPath, err)
 	}
 	dispensed, err := proto.Dispense(sdk.PluginName)
 	if err != nil {
 		handle.finalize()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, fmt.Errorf("dispense v2 harness plugin %q: %w", opts.PluginPath, err)
 	}
 	client, ok := dispensed.(harnessv2.AgentHarnessClient)
@@ -191,6 +252,25 @@ func launchAuditPlugin(opts StaticAuditOptions, exe string) (*auditPlugin, error
 	}
 	handle.client = client
 	return handle, nil
+}
+
+func createOwnedSocketBaseDir() (string, error) {
+	dir, err := os.MkdirTemp("", "nv-")
+	if err == nil {
+		if len(dir) <= pluginSocketDirMaxLen {
+			return dir, nil
+		}
+		_ = os.RemoveAll(dir)
+	}
+	if runtime.GOOS != "windows" && os.TempDir() != "/tmp" {
+		if shortDir, shortErr := os.MkdirTemp("/tmp", "nv-"); shortErr == nil {
+			return shortDir, nil
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	return "", errors.New("audit plugin socket directory path is too long")
 }
 
 func (p *auditPlugin) finalize() auditExitState {
@@ -210,6 +290,9 @@ func (p *auditPlugin) finalize() auditExitState {
 			_ = r.waitExited(p.exitTimeout)
 		}
 		p.exitState = r.state()
+	}
+	if p.socketBaseDir != "" {
+		_ = os.RemoveAll(p.socketBaseDir)
 	}
 	return p.exitState
 }
@@ -281,18 +364,52 @@ func auditBuiltinTools(report *Report, tools []*harnessv2.BuiltinToolSpec) {
 	counts := make(map[string]int, len(tools))
 	duplicates := make([]string, 0)
 	unspecified := make([]string, 0)
-	for _, tool := range tools {
-		name := tool.GetName()
-		counts[name]++
-		if counts[name] == 2 {
-			duplicates = append(duplicates, name)
+	invalidNames := make([]string, 0)
+	for i, tool := range tools {
+		name := strings.TrimSpace(tool.GetName())
+		label := name
+		if label == "" {
+			label = fmt.Sprintf("builtin_tools[%d]", i)
+			invalidNames = append(invalidNames, label)
+		} else {
+			counts[name]++
+			if counts[name] == 2 {
+				duplicates = append(duplicates, name)
+			}
 		}
-		if tool.GetCategory() == harnessv2.ToolCategory_TOOL_CATEGORY_UNSPECIFIED {
-			unspecified = append(unspecified, name)
+		if !isAllowedToolCategory(tool.GetCategory()) {
+			unspecified = append(unspecified, label)
 		}
 	}
+	auditToolNames(report, invalidNames)
 	auditToolUniqueness(report, duplicates)
 	auditToolCategories(report, unspecified)
+}
+
+func isAllowedToolCategory(category harnessv2.ToolCategory) bool {
+	switch category {
+	case harnessv2.ToolCategory_TOOL_CATEGORY_READ,
+		harnessv2.ToolCategory_TOOL_CATEGORY_WRITE,
+		harnessv2.ToolCategory_TOOL_CATEGORY_EXEC,
+		harnessv2.ToolCategory_TOOL_CATEGORY_META:
+		return true
+	default:
+		return false
+	}
+}
+
+func auditToolNames(report *Report, invalid []string) {
+	if len(invalid) == 0 {
+		report.AddCheck(CheckResult{Name: "builtin_tools_valid_names", Passed: true, Message: "all builtin tools have non-empty names"})
+		return
+	}
+	report.AddCheck(CheckResult{
+		Name:        "builtin_tools_valid_names",
+		Code:        CodeBuiltinToolsInvalidName,
+		Message:     fmt.Sprintf("builtin tools have empty names: %s", strings.Join(invalid, ", ")),
+		Remediation: "Give every BuiltinToolSpec a usable non-empty name.",
+		Details:     map[string]any{"entries": invalid},
+	})
 }
 
 func auditToolUniqueness(report *Report, duplicates []string) {
@@ -317,7 +434,7 @@ func auditToolCategories(report *Report, unspecified []string) {
 	report.AddCheck(CheckResult{
 		Name:        "builtin_tools_categorized",
 		Code:        CodeBuiltinToolsUnspecified,
-		Message:     fmt.Sprintf("builtin tools use TOOL_CATEGORY_UNSPECIFIED: %s", strings.Join(unspecified, ", ")),
+		Message:     fmt.Sprintf("builtin tools use TOOL_CATEGORY_UNSPECIFIED or an unknown category: %s", strings.Join(unspecified, ", ")),
 		Remediation: "Assign every BuiltinToolSpec an explicit category (READ, WRITE, EXEC, or META).",
 		Details:     map[string]any{"tools": unspecified},
 	})
@@ -340,11 +457,7 @@ func auditForkRejection(
 	}
 	callCtx, cancel := context.WithTimeout(ctx, opts.RPCTimeout)
 	defer cancel()
-	resp, err := client.OpenSession(callCtx, &harnessv2.OpenSessionRequest{
-		SessionId:         "verify-fork-session",
-		ForkFromSessionId: "verify-fork-source",
-		WorkingDirectory:  opts.WorkDir,
-	})
+	resp, err := client.OpenSession(callCtx, openSessionRequest(opts, "verify-fork-session", "verify-fork-source"))
 	if err != nil {
 		report.AddCheck(CheckResult{
 			Name:        "fork_unsupported_rejected",
@@ -357,7 +470,7 @@ func auditForkRejection(
 	detail := resp.GetError()
 	if detail == nil {
 		if resp.GetSessionId() != "" {
-			closeAuditSession(client, resp.GetSessionId(), opts.RPCTimeout)
+			recordCloseSession(report, "fork_probe_close_session", closeAuditSession(client, resp.GetSessionId(), opts.RPCTimeout))
 		}
 		report.AddCheck(CheckResult{
 			Name:        "fork_unsupported_rejected",
@@ -400,8 +513,8 @@ func auditIdleFlush(
 	if !ok {
 		return
 	}
-	defer closeAuditSession(client, sessionID, opts.RPCTimeout)
 	probeFlushAck(ctx, client, report, opts, sessionID)
+	recordCloseSession(report, "close_session", closeAuditSession(client, sessionID, opts.RPCTimeout))
 }
 
 func openFlushSession(
@@ -413,10 +526,7 @@ func openFlushSession(
 	callCtx, cancel := context.WithTimeout(ctx, opts.RPCTimeout)
 	defer cancel()
 	const defaultSessionID = "verify-flush-session"
-	resp, err := client.OpenSession(callCtx, &harnessv2.OpenSessionRequest{
-		SessionId:        defaultSessionID,
-		WorkingDirectory: opts.WorkDir,
-	})
+	resp, err := client.OpenSession(callCtx, openSessionRequest(opts, defaultSessionID, ""))
 	if err != nil {
 		report.AddCheck(CheckResult{
 			Name:        "idle_flush_session",
@@ -541,10 +651,34 @@ func closeStream(stream harnessv2.AgentHarness_RunTurnClient, cancel context.Can
 	cancel()
 }
 
-func closeAuditSession(client harnessv2.AgentHarnessClient, sessionID string, timeout time.Duration) {
+func closeAuditSession(client harnessv2.AgentHarnessClient, sessionID string, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	_, _ = client.CloseSession(ctx, &harnessv2.CloseSessionRequest{SessionId: sessionID})
+	resp, err := client.CloseSession(ctx, &harnessv2.CloseSessionRequest{SessionId: sessionID})
+	if err != nil {
+		return fmt.Errorf("CloseSession RPC failed: %w", err)
+	}
+	if detail := resp.GetError(); detail != nil {
+		return fmt.Errorf("CloseSession returned %s: %s", detail.GetCategory(), detail.GetMessage())
+	}
+	return nil
+}
+
+func recordCloseSession(report *Report, name string, err error) {
+	if err == nil {
+		report.AddCheck(CheckResult{
+			Name:    name,
+			Passed:  true,
+			Message: "CloseSession completed without transport or structured errors",
+		})
+		return
+	}
+	report.AddCheck(CheckResult{
+		Name:        name,
+		Code:        CodeCloseSessionFailed,
+		Message:     err.Error(),
+		Remediation: "Return a nil gRPC error and a CloseSessionResponse without ErrorDetail; release the provider session during CloseSession.",
+	})
 }
 
 func auditCleanExit(report *Report, state auditExitState) {
@@ -629,6 +763,7 @@ type auditRunner struct {
 }
 
 func newAuditRunnerFunc(
+	ctx context.Context,
 	exe string,
 	args []string,
 	workDir string,
@@ -636,7 +771,7 @@ func newAuditRunnerFunc(
 	ref *runnerRef,
 ) func(hclog.Logger, *exec.Cmd, string) (runner.Runner, error) {
 	return func(_ hclog.Logger, spec *exec.Cmd, _ string) (runner.Runner, error) {
-		cmd := buildPluginCommand(exe, args, workDir)
+		cmd := buildPluginCommand(ctx, exe, args, workDir)
 		var pluginEnv []string
 		if spec != nil {
 			pluginEnv = spec.Env
@@ -652,18 +787,23 @@ func newAuditRunnerFunc(
 	}
 }
 
-func buildPluginCommand(exe string, args []string, workDir string) *exec.Cmd {
+func buildPluginCommand(ctx context.Context, exe string, args []string, workDir string) *exec.Cmd {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var cmd *exec.Cmd
 	if runtime.GOOS == "windows" && isWindowsScript(exe) {
 		shell := strings.TrimSpace(os.Getenv("ComSpec"))
 		if shell == "" {
 			shell = "cmd.exe"
 		}
-		shellArgs := append([]string{"/c", exe}, args...)
-		cmd = exec.CommandContext(context.Background(), shell, shellArgs...)
+		cmd = newWindowsBatchCommand(ctx, shell, exe, args)
 	} else {
-		cmd = exec.CommandContext(context.Background(), exe, args...)
+		cmd = exec.CommandContext(ctx, exe, args...)
 	}
+	configureProcessGroup(cmd)
+	cmd.Cancel = func() error { return killProcessTree(cmd) }
+	cmd.WaitDelay = 2 * time.Second
 	if trimmed := strings.TrimSpace(workDir); trimmed != "" {
 		cmd.Dir = trimmed
 	}
@@ -757,9 +897,8 @@ func (r *auditRunner) Kill(_ context.Context) error {
 		r.mu.Unlock()
 		return nil
 	}
-	process := r.cmd.Process
 	r.mu.Unlock()
-	err := process.Kill()
+	err := killProcessTree(r.cmd)
 	if err == nil {
 		r.mu.Lock()
 		if !r.exited {

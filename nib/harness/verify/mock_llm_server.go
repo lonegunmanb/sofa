@@ -14,7 +14,10 @@ import (
 	"time"
 )
 
-const maxMockLLMRequestBody = 8 << 20
+const (
+	maxMockLLMRequestBody          = 8 << 20
+	mockAnthropicThinkingSignature = "sig_mock_deterministic_thinking_block"
+)
 
 // MockToolCall is one deterministic tool invocation emitted by a mock step.
 type MockToolCall struct {
@@ -45,13 +48,14 @@ type MockLLMRequest struct {
 // MockLLMServer is a loopback dual-protocol mock LLM streaming server serving
 // OpenAI Responses, OpenAI Chat Completions, and Anthropic Messages SSE.
 type MockLLMServer struct {
-	httpServer *http.Server
-	listener   net.Listener
-	baseURL    string
-	mu         sync.Mutex
-	steps      []MockLLMStep
-	nextStep   map[string]int
-	requests   []MockLLMRequest
+	httpServer   *http.Server
+	listener     net.Listener
+	baseURL      string
+	mu           sync.Mutex
+	steps        []MockLLMStep
+	nextStep     map[string]int
+	requests     []MockLLMRequest
+	responsesSeq int
 }
 
 // NewMockLLMServer starts a loopback mock LLM server bound to 127.0.0.1:0.
@@ -117,6 +121,7 @@ func (s *MockLLMServer) Reset() {
 	s.mu.Lock()
 	s.nextStep = make(map[string]int)
 	s.requests = nil
+	s.responsesSeq = 0
 	s.mu.Unlock()
 }
 
@@ -314,12 +319,19 @@ func requestModel(body map[string]any) string {
 	return "mock-model"
 }
 
+func (s *MockLLMServer) nextResponsesID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.responsesSeq++
+	return fmt.Sprintf("resp_mock_%d", s.responsesSeq)
+}
+
 func (s *MockLLMServer) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
 	step, body, ok := s.prepareStep(w, r, "openai_responses")
 	if !ok {
 		return
 	}
-	meta := newResponsesMeta(body)
+	meta := newResponsesMeta(body, s.nextResponsesID())
 	sse := newSSEWriter(w)
 	streamResponses(sse, meta, step)
 }
@@ -330,7 +342,16 @@ func (s *MockLLMServer) handleOpenAIChatCompletions(w http.ResponseWriter, r *ht
 		return
 	}
 	sse := newSSEWriter(w)
-	streamChatCompletions(sse, requestModel(body), step)
+	streamChatCompletions(sse, requestModel(body), step, chatStreamIncludeUsage(body))
+}
+
+func chatStreamIncludeUsage(body map[string]any) bool {
+	options, ok := body["stream_options"].(map[string]any)
+	if !ok {
+		return false
+	}
+	include, ok := options["include_usage"].(bool)
+	return ok && include
 }
 
 func (s *MockLLMServer) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
@@ -343,14 +364,16 @@ func (s *MockLLMServer) handleAnthropicMessages(w http.ResponseWriter, r *http.R
 }
 
 type responsesMeta struct {
-	model      string
-	createdAt  int64
-	parallel   bool
-	toolChoice any
-	tools      []any
+	model              string
+	createdAt          int64
+	parallel           bool
+	toolChoice         any
+	tools              []any
+	responseID         string
+	previousResponseID any
 }
 
-func newResponsesMeta(body map[string]any) responsesMeta {
+func newResponsesMeta(body map[string]any, responseID string) responsesMeta {
 	parallel := true
 	if value, ok := body["parallel_tool_calls"].(bool); ok {
 		parallel = value
@@ -363,18 +386,24 @@ func newResponsesMeta(body map[string]any) responsesMeta {
 	if raw, ok := body["tools"].([]any); ok {
 		tools = raw
 	}
+	var previousResponseID any
+	if raw, ok := body["previous_response_id"].(string); ok && strings.TrimSpace(raw) != "" {
+		previousResponseID = raw
+	}
 	return responsesMeta{
-		model:      requestModel(body),
-		createdAt:  time.Now().Unix(),
-		parallel:   parallel,
-		toolChoice: toolChoice,
-		tools:      tools,
+		model:              requestModel(body),
+		createdAt:          time.Now().Unix(),
+		parallel:           parallel,
+		toolChoice:         toolChoice,
+		tools:              tools,
+		responseID:         responseID,
+		previousResponseID: previousResponseID,
 	}
 }
 
 func (m responsesMeta) object(status string, output []any, usage any) map[string]any {
 	return map[string]any{
-		"id":                   "resp_mock",
+		"id":                   m.responseID,
 		"object":               "response",
 		"created_at":           m.createdAt,
 		"status":               status,
@@ -388,7 +417,7 @@ func (m responsesMeta) object(status string, output []any, usage any) map[string
 		"model":                m.model,
 		"output":               output,
 		"parallel_tool_calls":  m.parallel,
-		"previous_response_id": nil,
+		"previous_response_id": m.previousResponseID,
 		"prompt_cache_key":     nil,
 		"reasoning": map[string]any{
 			"effort":  nil,
@@ -444,6 +473,15 @@ func streamResponsesReasoning(sse *sseWriter, outputIndex int, reasoning string)
 			"status":  "in_progress",
 		},
 	})
+	sse.writeResponsesEvent("response.reasoning_summary_part.added", map[string]any{
+		"item_id":       itemID,
+		"output_index":  outputIndex,
+		"summary_index": 0,
+		"part": map[string]any{
+			"type": "summary_text",
+			"text": "",
+		},
+	})
 	sse.writeResponsesEvent("response.reasoning_summary_text.delta", map[string]any{
 		"item_id":       itemID,
 		"output_index":  outputIndex,
@@ -455,6 +493,15 @@ func streamResponsesReasoning(sse *sseWriter, outputIndex int, reasoning string)
 		"output_index":  outputIndex,
 		"summary_index": 0,
 		"text":          reasoning,
+	})
+	sse.writeResponsesEvent("response.reasoning_summary_part.done", map[string]any{
+		"item_id":       itemID,
+		"output_index":  outputIndex,
+		"summary_index": 0,
+		"part": map[string]any{
+			"type": "summary_text",
+			"text": reasoning,
+		},
 	})
 	item := map[string]any{
 		"id":   itemID,
@@ -592,11 +639,11 @@ func responsesUsage(step MockLLMStep) map[string]any {
 	}
 }
 
-func streamChatCompletions(sse *sseWriter, model string, step MockLLMStep) {
+func streamChatCompletions(sse *sseWriter, model string, step MockLLMStep, includeUsage bool) {
 	const chunkID = "chatcmpl_mock"
 	created := time.Now().Unix()
 	writeChunk := func(delta map[string]any, finishReason any) {
-		sse.write("", map[string]any{
+		chunk := map[string]any{
 			"id":                 chunkID,
 			"object":             "chat.completion.chunk",
 			"created":            created,
@@ -610,7 +657,11 @@ func streamChatCompletions(sse *sseWriter, model string, step MockLLMStep) {
 					"finish_reason": finishReason,
 				},
 			},
-		})
+		}
+		if includeUsage {
+			chunk["usage"] = nil
+		}
+		sse.write("", chunk)
 	}
 	writeChunk(map[string]any{"role": "assistant", "content": ""}, nil)
 	if step.Reasoning != "" {
@@ -650,6 +701,25 @@ func streamChatCompletions(sse *sseWriter, model string, step MockLLMStep) {
 		finishReason = step.StopReason
 	}
 	writeChunk(map[string]any{}, finishReason)
+	if includeUsage {
+		outputTokens := 8 + len(step.ToolCalls)
+		if outputTokens < 8 {
+			outputTokens = 8
+		}
+		sse.write("", map[string]any{
+			"id":                 chunkID,
+			"object":             "chat.completion.chunk",
+			"created":            created,
+			"model":              model,
+			"system_fingerprint": "fp_mock",
+			"choices":            []any{},
+			"usage": map[string]any{
+				"prompt_tokens":     12,
+				"completion_tokens": outputTokens,
+				"total_tokens":      12 + outputTokens,
+			},
+		})
+	}
 	sse.writeFrame("", "[DONE]")
 }
 
@@ -721,6 +791,13 @@ func (s *sseWriter) writeAnthropicThinkingBlock(index int, reasoning string) {
 		"delta": map[string]any{
 			"type":     "thinking_delta",
 			"thinking": reasoning,
+		},
+	})
+	s.writeAnthropicEvent("content_block_delta", map[string]any{
+		"index": index,
+		"delta": map[string]any{
+			"type":      "signature_delta",
+			"signature": mockAnthropicThinkingSignature,
 		},
 	})
 	s.writeAnthropicEvent("content_block_stop", map[string]any{"index": index})
