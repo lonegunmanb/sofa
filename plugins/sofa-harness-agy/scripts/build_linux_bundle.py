@@ -20,6 +20,9 @@ _ARCH_MAP = {
     "arm64": ("cpython-3.12.14-linux-aarch64-gnu", "aarch64-manylinux_2_28"),
 }
 
+_NIB_SDK_DISTRIBUTION = "nib-harness-sdk"
+_NIB_SDK_VERSION = "0.1.0"
+
 _LAUNCHER_BODY = """#!/bin/sh
 set -eu
 SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
@@ -77,9 +80,29 @@ def _strip_symlinks_and_copy(src: Path, dst: Path) -> None:
                 shutil.copy2(_fs_path(fpath), _fs_path(target_root / f))
 
 
-def build_bundle(out_dir: Path, arch: str, include_sdk: bool = True) -> Path:
+def _nib_sdk_requirement(nib_sdk_wheel: Path | None) -> str:
+    """Resolve the nib-harness-sdk install target: local wheel or versioned index package."""
+    if nib_sdk_wheel is None:
+        return f"{_NIB_SDK_DISTRIBUTION}=={_NIB_SDK_VERSION}"
+    wheel = Path(nib_sdk_wheel)
+    if wheel.is_symlink():
+        raise ValueError(f"--nib-sdk-wheel {wheel} must be a real wheel file, not a symlink")
+    if not wheel.is_file() or wheel.stat().st_size == 0:
+        raise ValueError(f"--nib-sdk-wheel {wheel} must be a non-empty regular file")
+    if wheel.suffix != ".whl":
+        raise ValueError(f"--nib-sdk-wheel {wheel} must be a .whl file")
+    return str(wheel.resolve())
+
+
+def build_bundle(
+    out_dir: Path,
+    arch: str,
+    include_sdk: bool = True,
+    nib_sdk_wheel: Path | None = None,
+) -> Path:
     if arch not in _ARCH_MAP:
         raise ValueError(f"unsupported arch {arch!r}; expected amd64 or arm64")
+    nib_sdk_requirement = _nib_sdk_requirement(nib_sdk_wheel)
 
     uv_py_name, uv_platform = _ARCH_MAP[arch]
     plugin_root = Path(__file__).resolve().parent.parent
@@ -132,6 +155,7 @@ def build_bundle(out_dir: Path, arch: str, include_sdk: bool = True) -> Path:
             "grpcio-health-checking>=1.70.0",
             "protobuf>=7.36.2",
             "cryptography>=44.0.0",
+            nib_sdk_requirement,
         ]
         if include_sdk:
             deps.append("google-antigravity>=0.1.24")
@@ -172,9 +196,20 @@ def main() -> None:
         action="store_true",
         help="Skip bundling google-antigravity SDK (useful for lightweight fake_scripted integration tests)",
     )
+    parser.add_argument(
+        "--nib-sdk-wheel",
+        dest="nib_sdk_wheel",
+        default=None,
+        help="Path to a prebuilt nib-harness-sdk .whl (defaults to installing the versioned index package)",
+    )
     args = parser.parse_args()
 
-    bundle_root = build_bundle(Path(args.out).resolve(), args.arch, include_sdk=not args.skip_sdk)
+    bundle_root = build_bundle(
+        Path(args.out).resolve(),
+        args.arch,
+        include_sdk=not args.skip_sdk,
+        nib_sdk_wheel=Path(args.nib_sdk_wheel) if args.nib_sdk_wheel else None,
+    )
     print(f"Built self-contained Linux bundle at {bundle_root}")
 
 

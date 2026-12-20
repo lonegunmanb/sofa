@@ -12,6 +12,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -21,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -35,89 +38,368 @@ func main() {
 	}
 }
 
-func run() error {
+type installerConfig struct {
+	pluginDir     string
+	targetOS      string
+	arch          string
+	runtimeBin    string
+	copilotBin    string
+	copilotSrc    string
+	cacheDir      string
+	codexBin      string
+	codexSrc      string
+	skipAgySDK    bool
+	skipClaudeSDK bool
+	nibSDKWheel   string
+	host          bool
+	printTarget   bool
+	only          plugininstall.NamesFlag
+}
+
+func parseInstallerFlags() (installerConfig, error) {
 	defaultPluginDir := filepath.Join(".sofa", "plugins")
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
 		defaultPluginDir = filepath.Join(home, ".sofa", "plugins")
 	}
 
-	pluginDirFlag := flag.String("plugin-dir", defaultPluginDir, "destination plugin root directory")
-	hostFlag := flag.Bool("host", false, "install for the current host OS/arch (equivalent to -os runtime.GOOS -arch runtime.GOARCH)")
-	targetOSFlag := flag.String("os", "", "target operating system (linux, darwin or windows; defaults to linux)")
-	archFlag := flag.String("arch", "", "target architecture (amd64 or arm64; auto-detected when empty)")
-	runtimeBinFlag := flag.String("runtime-bin", "podman", "container runtime binary for platform detection")
-	copilotBinFlag := flag.String("copilot-linux-bin", "", "path to a pre-downloaded Linux copilot binary (overrides copilot-sdk bundler)")
-	copilotSrcFlag := flag.String("copilot-src", "", "Go package or local stub path to cross-compile as bin/copilot (overrides copilot-sdk bundler)")
-	cacheDirFlag := flag.String("cache-dir", filepath.Join(".sofa", "cache"), "cache directory for plugin bundler artifacts")
-	skipAgySDKFlag := flag.Bool("skip-agy-sdk", false, "pass --skip-sdk to the sofa-harness-agy bundler")
-	codexBinFlag := flag.String("codex-linux-bin", "", "path to a pre-downloaded codex binary (overrides the pinned release download)")
-	codexSrcFlag := flag.String("codex-src", "", "Go package or local stub directory cross-compiled as bin/codex (overrides the pinned release download)")
-	skipClaudeSDKFlag := flag.Bool("skip-claude-sdk", false, "pass --skip-sdk to the sofa-harness-claude bundler")
-	onlyFlag := &plugininstall.NamesFlag{}
-	flag.Var(onlyFlag, "only", "optional filter: copilot, agy, codex, claude (repeatable or comma separated; empty installs all four)")
-	printTargetFlag := flag.Bool("print-target", false, "print the resolved <os>/<arch> target and exit without building")
+	var cfg installerConfig
+	flag.StringVar(&cfg.pluginDir, "plugin-dir", defaultPluginDir, "destination plugin root directory")
+	flag.BoolVar(&cfg.host, "host", false, "install for the current host OS/arch (equivalent to -os runtime.GOOS -arch runtime.GOARCH)")
+	flag.StringVar(&cfg.targetOS, "os", "", "target operating system (linux, darwin or windows; defaults to linux)")
+	flag.StringVar(&cfg.arch, "arch", "", "target architecture (amd64 or arm64; auto-detected when empty)")
+	flag.StringVar(&cfg.runtimeBin, "runtime-bin", "podman", "container runtime binary for platform detection")
+	flag.StringVar(&cfg.copilotBin, "copilot-linux-bin", "", "path to a pre-downloaded Linux copilot binary (overrides copilot-sdk bundler)")
+	flag.StringVar(&cfg.copilotSrc, "copilot-src", "", "Go package or local stub path to cross-compile as bin/copilot (overrides copilot-sdk bundler)")
+	flag.StringVar(&cfg.cacheDir, "cache-dir", filepath.Join(".sofa", "cache"), "cache directory for plugin bundler artifacts")
+	flag.BoolVar(&cfg.skipAgySDK, "skip-agy-sdk", false, "pass --skip-sdk to the sofa-harness-agy bundler")
+	flag.StringVar(&cfg.codexBin, "codex-linux-bin", "", "path to a pre-downloaded codex binary (overrides the pinned release download)")
+	flag.StringVar(&cfg.codexSrc, "codex-src", "", "Go package or local stub directory cross-compiled as bin/codex (overrides the pinned release download)")
+	flag.BoolVar(&cfg.skipClaudeSDK, "skip-claude-sdk", false, "pass --skip-sdk to the sofa-harness-claude bundler")
+	flag.StringVar(&cfg.nibSDKWheel, "nib-sdk-wheel", "", "path to a prebuilt nib-harness-sdk .whl (defaults to building/caching nib/sdk/python)")
+	flag.Var(&cfg.only, "only", "optional filter: copilot, agy, codex, claude (repeatable or comma separated; empty installs all four)")
+	flag.BoolVar(&cfg.printTarget, "print-target", false, "print the resolved <os>/<arch> target and exit without building")
 	flag.Parse()
 
-	if strings.TrimSpace(*copilotBinFlag) != "" && strings.TrimSpace(*copilotSrcFlag) != "" {
-		return errors.New("-copilot-linux-bin and -copilot-src are mutually exclusive")
+	if strings.TrimSpace(cfg.copilotBin) != "" && strings.TrimSpace(cfg.copilotSrc) != "" {
+		return cfg, errors.New("-copilot-linux-bin and -copilot-src are mutually exclusive")
 	}
-
-	if strings.TrimSpace(*codexBinFlag) != "" && strings.TrimSpace(*codexSrcFlag) != "" {
-		return errors.New("-codex-linux-bin and -codex-src are mutually exclusive")
+	if strings.TrimSpace(cfg.codexBin) != "" && strings.TrimSpace(cfg.codexSrc) != "" {
+		return cfg, errors.New("-codex-linux-bin and -codex-src are mutually exclusive")
 	}
+	return cfg, nil
+}
 
-	selected, err := plugininstall.ResolveSelection(*onlyFlag)
+func run() error {
+	cfg, err := parseInstallerFlags()
 	if err != nil {
 		return err
 	}
-
-	targetOS, arch, hostMode, err := resolveTargetPlatform(*hostFlag, strings.TrimSpace(*targetOSFlag), strings.TrimSpace(*archFlag), strings.TrimSpace(*runtimeBinFlag))
+	selected, err := plugininstall.ResolveSelection(cfg.only)
 	if err != nil {
 		return err
 	}
-	if *printTargetFlag {
+	targetOS, arch, hostMode, err := resolveTargetPlatform(cfg.host, strings.TrimSpace(cfg.targetOS), strings.TrimSpace(cfg.arch), strings.TrimSpace(cfg.runtimeBin))
+	if err != nil {
+		return err
+	}
+	if cfg.printTarget {
 		fmt.Printf("%s/%s (host mode: %t)\n", targetOS, arch, hostMode)
 		return nil
 	}
-
 	repoRoot, err := findRepoRoot()
 	if err != nil {
 		return err
 	}
-
-	pluginDir, err := filepath.Abs(strings.TrimSpace(*pluginDirFlag))
+	pluginDir, err := filepath.Abs(strings.TrimSpace(cfg.pluginDir))
 	if err != nil {
 		return fmt.Errorf("resolve -plugin-dir: %w", err)
 	}
 	pluginDir = filepath.Clean(pluginDir)
-
-	cacheDir := strings.TrimSpace(*cacheDirFlag)
+	cacheDir := strings.TrimSpace(cfg.cacheDir)
 	if !filepath.IsAbs(cacheDir) {
 		cacheDir = filepath.Join(repoRoot, cacheDir)
 	}
 	cacheDir = filepath.Clean(cacheDir)
-
 	fmt.Printf("Target platform: %s/%s (host mode: %t)\nPlugin dir: %s\n", targetOS, arch, hostMode, pluginDir)
+	nibSDKWheel, cleanupNibSDKWheel, err := prepareNibSDKWheel(repoRoot, cacheDir, selected, strings.TrimSpace(cfg.nibSDKWheel))
+	if err != nil {
+		return fmt.Errorf("prepare nib-harness-sdk wheel: %w", err)
+	}
+	defer cleanupNibSDKWheel()
+	return installSelectedPlugins(cfg, selected, repoRoot, pluginDir, cacheDir, targetOS, arch, hostMode, nibSDKWheel)
+}
 
+func installSelectedPlugins(cfg installerConfig, selected map[string]bool, repoRoot, pluginDir, cacheDir, targetOS, arch string, hostMode bool, nibSDKWheel string) error {
 	if selected["copilot"] {
-		if err := buildAndInstallCopilot(repoRoot, pluginDir, cacheDir, targetOS, arch, strings.TrimSpace(*copilotBinFlag), strings.TrimSpace(*copilotSrcFlag)); err != nil {
+		if err := buildAndInstallCopilot(repoRoot, pluginDir, cacheDir, targetOS, arch, strings.TrimSpace(cfg.copilotBin), strings.TrimSpace(cfg.copilotSrc)); err != nil {
 			return fmt.Errorf("install sofa-harness-copilot: %w", err)
 		}
 	}
 	if selected["agy"] {
-		if err := buildAndInstallAgy(repoRoot, pluginDir, targetOS, arch, hostMode, *skipAgySDKFlag); err != nil {
+		if err := buildAndInstallAgy(repoRoot, pluginDir, targetOS, arch, hostMode, cfg.skipAgySDK, nibSDKWheel); err != nil {
 			return fmt.Errorf("install sofa-harness-agy: %w", err)
 		}
 	}
 	if selected["codex"] {
-		if err := buildAndInstallCodex(repoRoot, pluginDir, targetOS, arch, strings.TrimSpace(*codexBinFlag), strings.TrimSpace(*codexSrcFlag)); err != nil {
+		if err := buildAndInstallCodex(repoRoot, pluginDir, targetOS, arch, strings.TrimSpace(cfg.codexBin), strings.TrimSpace(cfg.codexSrc)); err != nil {
 			return fmt.Errorf("install sofa-harness-codex: %w", err)
 		}
 	}
 	if selected["claude"] {
-		if err := buildAndInstallClaude(repoRoot, pluginDir, targetOS, arch, *skipClaudeSDKFlag); err != nil {
+		if err := buildAndInstallClaude(repoRoot, pluginDir, targetOS, arch, cfg.skipClaudeSDK, nibSDKWheel); err != nil {
 			return fmt.Errorf("install sofa-harness-claude: %w", err)
 		}
+	}
+	return nil
+}
+
+const nibSDKDistribution = "nib-harness-sdk"
+
+func prepareNibSDKWheel(repoRoot, cacheDir string, selected map[string]bool, explicitWheel string) (string, func(), error) {
+	if !selected["claude"] && !selected["agy"] {
+		return "", func() {}, nil
+	}
+	cachePath, err := ensureNibSDKWheel(repoRoot, cacheDir, explicitWheel)
+	if err != nil || explicitWheel != "" || cachePath == "" {
+		return cachePath, func() {}, err
+	}
+	privateDir, err := os.MkdirTemp("", "sofa-nib-sdk-wheel-*")
+	if err != nil {
+		return "", func() {}, fmt.Errorf("create private nib-sdk wheel dir: %w", err)
+	}
+	privatePath := filepath.Join(privateDir, filepath.Base(cachePath))
+	if err := copyRegularFile(cachePath, privatePath); err != nil {
+		_ = removeAllSafe(privateDir)
+		return "", func() {}, fmt.Errorf("stage private nib-harness-sdk wheel copy: %w", err)
+	}
+	return privatePath, func() { _ = removeAllSafe(privateDir) }, nil
+}
+
+// ensureNibSDKWheel returns a standard PEP 517 nib-harness-sdk wheel keyed by
+// a manifest of the current SDK source paths and contents.
+func ensureNibSDKWheel(repoRoot, cacheDir, explicitWheel string) (string, error) {
+	if explicitWheel != "" {
+		return validateNibSDKWheel(explicitWheel)
+	}
+	sdkDir := filepath.Join(repoRoot, "nib", "sdk", "python")
+	manifest, err := nibSDKSourceManifest(sdkDir)
+	if err != nil {
+		return "", fmt.Errorf("hash nib-harness-sdk sources: %w", err)
+	}
+	wheelDir := filepath.Join(cacheDir, "nib-harness-sdk")
+	entryDir := filepath.Join(wheelDir, manifest)
+	if cached, ok := findCachedNibSDKWheel(entryDir); ok {
+		fmt.Printf("Using cached nib-harness-sdk wheel: %s\n", cached)
+		return cached, nil
+	}
+	return buildAndCacheNibSDKWheel(sdkDir, wheelDir, manifest)
+}
+
+func validateNibSDKWheel(explicit string) (string, error) {
+	abs, err := filepath.Abs(explicit)
+	if err != nil {
+		return "", fmt.Errorf("resolve -nib-sdk-wheel %q: %w", explicit, err)
+	}
+	info, err := os.Lstat(abs)
+	if err != nil {
+		return "", fmt.Errorf("inspect -nib-sdk-wheel %q: %w", abs, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() == 0 {
+		return "", fmt.Errorf("-nib-sdk-wheel %q must be a non-empty regular file", abs)
+	}
+	if strings.ToLower(filepath.Ext(abs)) != ".whl" {
+		return "", fmt.Errorf("-nib-sdk-wheel %q must be a .whl file", abs)
+	}
+	return abs, nil
+}
+
+func ignoredNibSDKSourceDir(name string) bool {
+	switch name {
+	case "__pycache__", ".venv", "build", "dist", ".pytest_cache", ".ruff_cache", ".mypy_cache", ".git":
+		return true
+	}
+	return strings.HasSuffix(name, ".egg-info")
+}
+
+func nibSDKSourcePaths(sdkDir string) ([]string, error) {
+	var rels []string
+	err := filepath.WalkDir(sdkDir, func(filePath string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			if filePath != sdkDir && ignoredNibSDKSourceDir(entry.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("symlink %q is not allowed in nib/sdk/python", filePath)
+		}
+		if strings.HasSuffix(entry.Name(), ".pyc") || strings.HasSuffix(entry.Name(), ".pyo") {
+			return nil
+		}
+		rel, err := filepath.Rel(sdkDir, filePath)
+		if err != nil {
+			return err
+		}
+		rels = append(rels, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(rels)
+	return rels, nil
+}
+
+func nibSDKSourceManifest(sdkDir string) (string, error) {
+	rels, err := nibSDKSourcePaths(sdkDir)
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.New()
+	for _, rel := range rels {
+		data, err := os.ReadFile(filepath.Join(sdkDir, filepath.FromSlash(rel)))
+		if err != nil {
+			return "", err
+		}
+		digest.Write([]byte(rel))
+		digest.Write([]byte{0})
+		digest.Write(data)
+		digest.Write([]byte{0})
+	}
+	return hex.EncodeToString(digest.Sum(nil)), nil
+}
+
+func copyNibSDKCleanSource(sdkDir, dstDir string) error {
+	rels, err := nibSDKSourcePaths(sdkDir)
+	if err != nil {
+		return err
+	}
+	for _, rel := range rels {
+		data, err := os.ReadFile(filepath.Join(sdkDir, filepath.FromSlash(rel)))
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dstDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(target, data, 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func findCachedNibSDKWheel(wheelDir string) (string, bool) {
+	entries, err := os.ReadDir(wheelDir)
+	if err != nil {
+		return "", false
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, strings.ReplaceAll(nibSDKDistribution, "-", "_")+"-") || !strings.HasSuffix(name, ".whl") {
+			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			continue
+		}
+		return filepath.Join(wheelDir, name), true
+	}
+	return "", false
+}
+
+func buildAndCacheNibSDKWheel(sdkDir, wheelDir, manifest string) (string, error) {
+	if err := os.MkdirAll(wheelDir, 0o755); err != nil {
+		return "", fmt.Errorf("create nib-sdk wheel cache dir %q: %w", wheelDir, err)
+	}
+	stageRoot, err := os.MkdirTemp("", "sofa-nib-sdk-build-*")
+	if err != nil {
+		return "", fmt.Errorf("create wheel staging dir: %w", err)
+	}
+	defer func() { _ = removeAllSafe(stageRoot) }()
+
+	stagedSrc := filepath.Join(stageRoot, "src")
+	if err := copyNibSDKCleanSource(sdkDir, stagedSrc); err != nil {
+		return "", fmt.Errorf("stage clean nib-harness-sdk sources: %w", err)
+	}
+	outDir := filepath.Join(stageRoot, "dist")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return "", fmt.Errorf("create wheel output dir: %w", err)
+	}
+	if err := runNibSDKWheelBuild(stagedSrc, outDir); err != nil {
+		return "", err
+	}
+	built, ok := findCachedNibSDKWheel(outDir)
+	if !ok {
+		return "", fmt.Errorf("nib-harness-sdk wheel build produced no .whl in %q", outDir)
+	}
+	finalPath, err := publishNibSDKWheel(wheelDir, manifest, built)
+	if err != nil {
+		return "", err
+	}
+	fmt.Printf("Built nib-harness-sdk wheel: %s\n", finalPath)
+	return finalPath, nil
+}
+
+func publishNibSDKWheel(wheelDir, manifest, built string) (string, error) {
+	finalDir := filepath.Join(wheelDir, manifest)
+	if cached, ok := findCachedNibSDKWheel(finalDir); ok {
+		return cached, nil
+	}
+	publishDir, err := os.MkdirTemp(wheelDir, ".publish-*")
+	if err != nil {
+		return "", fmt.Errorf("create wheel publish dir: %w", err)
+	}
+	defer func() { _ = removeAllSafe(publishDir) }()
+	published := filepath.Join(publishDir, filepath.Base(built))
+	if err := copyRegularFile(built, published); err != nil {
+		return "", fmt.Errorf("stage nib-harness-sdk wheel for publish: %w", err)
+	}
+	if err := os.Rename(publishDir, finalDir); err != nil {
+		if cached, ok := findCachedNibSDKWheel(finalDir); ok {
+			return cached, nil
+		}
+		return "", fmt.Errorf("publish nib-harness-sdk wheel cache entry %q: %w", finalDir, err)
+	}
+	return filepath.Join(finalDir, filepath.Base(built)), nil
+}
+
+func copyRegularFile(src, dst string) error {
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(dst, data, 0o644)
+}
+
+func nibSDKWheelUVArgs(sdkDir, outDir string) []string {
+	return []string{"build", "--wheel", "--out-dir", outDir, sdkDir}
+}
+
+func nibSDKWheelPipArgs(sdkDir, outDir string) []string {
+	return []string{"-m", "pip", "wheel", "--no-deps", "--wheel-dir", outDir, sdkDir}
+}
+
+func runNibSDKWheelBuild(sdkDir, outDir string) error {
+	var cmd *exec.Cmd
+	if _, err := exec.LookPath("uv"); err == nil {
+		cmd = exec.CommandContext(context.Background(), "uv", nibSDKWheelUVArgs(sdkDir, outDir)...)
+	} else if _, err := exec.LookPath("python3"); err == nil {
+		cmd = exec.CommandContext(context.Background(), "python3", nibSDKWheelPipArgs(sdkDir, outDir)...)
+	} else if _, err := exec.LookPath("python"); err == nil {
+		cmd = exec.CommandContext(context.Background(), "python", nibSDKWheelPipArgs(sdkDir, outDir)...)
+	} else {
+		return errors.New("neither uv, python3, nor python was found on PATH to build nib-harness-sdk wheel")
+	}
+	cmd.Dir = sdkDir
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("build nib-harness-sdk wheel: %w", err)
 	}
 	return nil
 }
@@ -376,7 +658,7 @@ func validateExplicitCopilotBin(explicitBin string) (string, error) {
 	return abs, nil
 }
 
-func buildAndInstallAgy(repoRoot, pluginDir, targetOS, arch string, hostMode, skipSDK bool) error {
+func buildAndInstallAgy(repoRoot, pluginDir, targetOS, arch string, hostMode, skipSDK bool, nibWheel string) error {
 	const exeName = "sofa-harness-agy"
 	pluginBase := filepath.Join(pluginDir, exeName)
 	if err := os.MkdirAll(pluginBase, 0o755); err != nil {
@@ -390,32 +672,14 @@ func buildAndInstallAgy(repoRoot, pluginDir, targetOS, arch string, hostMode, sk
 	defer func() { _ = removeAllSafe(stageParent) }()
 
 	agDir := filepath.Join(repoRoot, "plugins", exeName)
-	if hostMode {
-		return installHostAgyEntrypoint(agDir, pluginBase, stageParent, targetOS, arch, exeName)
+	if hostMode && targetOS != "linux" {
+		return installHostAgyEntrypoint(agDir, pluginBase, stageParent, targetOS, arch, exeName, nibWheel)
 	}
 	if targetOS != "linux" {
 		return fmt.Errorf("container bundles for sofa-harness-agy support linux only (requested %s/%s); use -host for a native entrypoint", targetOS, arch)
 	}
-	scriptArgs := []string{"scripts/build_linux_bundle.py", "--out", stageParent, "--arch", arch}
-	if skipSDK {
-		scriptArgs = append(scriptArgs, "--skip-sdk")
-	}
-
-	var cmd *exec.Cmd
-	if _, err := exec.LookPath("uv"); err == nil {
-		uvArgs := append([]string{"run", "python"}, scriptArgs...)
-		cmd = exec.Command("uv", uvArgs...)
-	} else if _, err := exec.LookPath("python3"); err == nil {
-		cmd = exec.Command("python3", scriptArgs...)
-	} else if _, err := exec.LookPath("python"); err == nil {
-		cmd = exec.Command("python", scriptArgs...)
-	} else {
-		return errors.New("neither uv, python3, nor python was found on PATH")
-	}
-	cmd.Dir = agDir
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
+	scriptArgs := agyBundleArgs(stageParent, arch, skipSDK, nibWheel)
+	if err := runPythonBundler(agDir, scriptArgs); err != nil {
 		return fmt.Errorf("build_linux_bundle.py failed: %w", err)
 	}
 
@@ -433,7 +697,7 @@ func buildAndInstallAgy(repoRoot, pluginDir, targetOS, arch string, hostMode, sk
 
 // installHostAgyEntrypoint stages a symlink-free launcher that runs the agy plugin
 // from the local uv project (or its .venv) instead of a self-contained Linux python bundle.
-func installHostAgyEntrypoint(agDir, pluginBase, stageParent, targetOS, arch, exeName string) error {
+func installHostAgyEntrypoint(agDir, pluginBase, stageParent, targetOS, arch, exeName, nibWheel string) error {
 	if _, err := os.Stat(filepath.Join(agDir, "pyproject.toml")); err != nil {
 		return fmt.Errorf("agy plugin source %q is missing pyproject.toml: %w", agDir, err)
 	}
@@ -446,8 +710,14 @@ func installHostAgyEntrypoint(agDir, pluginBase, stageParent, targetOS, arch, ex
 	if err := os.MkdirAll(stagedBundle, 0o755); err != nil {
 		return fmt.Errorf("create staged host entrypoint dir %q: %w", stagedBundle, err)
 	}
+	python := resolveHostAgyPython(agDir)
+	if nibWheel != "" {
+		if err := stageNibSDKWheel(nibWheel, stagedBundle, python); err != nil {
+			return fmt.Errorf("stage nib-harness-sdk wheel for host install: %w", err)
+		}
+	}
 	entryPath := filepath.Join(stagedBundle, entryName)
-	body := hostAgyLauncher(targetOS, agDir)
+	body := hostAgyLauncher(targetOS, agDir, python)
 	if err := os.WriteFile(entryPath, []byte(body), 0o755); err != nil {
 		return fmt.Errorf("write host entrypoint %q: %w", entryPath, err)
 	}
@@ -468,43 +738,262 @@ func installHostAgyEntrypoint(agDir, pluginBase, stageParent, targetOS, arch, ex
 	return nil
 }
 
+func stageNibSDKWheel(wheelPath, stagedBundle, python string) error {
+	sitePackages := filepath.Join(stagedBundle, "site-packages")
+	if err := os.MkdirAll(sitePackages, 0o755); err != nil {
+		return fmt.Errorf("create staged host site-packages %q: %w", sitePackages, err)
+	}
+	if err := installNibSDKHostEnvironment(wheelPath, sitePackages, python); err != nil {
+		return err
+	}
+	wheelsDir := filepath.Join(stagedBundle, "wheels")
+	if err := os.MkdirAll(wheelsDir, 0o755); err != nil {
+		return err
+	}
+	return copyRegularFile(wheelPath, filepath.Join(wheelsDir, filepath.Base(wheelPath)))
+}
+
+func installNibSDKHostEnvironment(wheelPath, targetDir, python string) error {
+	if python == "" {
+		return errors.New("no Python interpreter found to install the nib-harness-sdk host environment")
+	}
+	var uvErr error
+	if _, err := exec.LookPath("uv"); err == nil {
+		args := []string{"pip", "install", "--target", targetDir, "--python", python, wheelPath}
+		if uvErr = runHostWheelInstall("uv pip install", "uv", args, true); uvErr == nil {
+			return nil
+		}
+	}
+	args := []string{"-m", "pip", "install", "--target", targetDir, wheelPath}
+	if err := runHostWheelInstall("pip install", python, args, false); err != nil {
+		if uvErr != nil {
+			return fmt.Errorf("install nib-harness-sdk host environment: %w", errors.Join(uvErr, err))
+		}
+		return fmt.Errorf("install nib-harness-sdk host environment: %w", err)
+	}
+	return nil
+}
+
+func runHostWheelInstall(label, binary string, args []string, useUV bool) error {
+	env, extraArgs := hostWheelInstallEnv(useUV)
+	cmd := exec.CommandContext(context.Background(), binary, append(args, extraArgs...)...)
+	cmd.Env = env
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("%s failed: %w", label, err)
+	}
+	return nil
+}
+
+func wheelInstallEnv() []string {
+	var env []string
+	for _, item := range os.Environ() {
+		key, value, ok := strings.Cut(item, "=")
+		if ok && (strings.HasPrefix(key, "UV_") || strings.HasPrefix(key, "PIP_")) && strings.TrimSpace(value) == "" {
+			continue
+		}
+		env = append(env, item)
+	}
+	return env
+}
+
+func hostWheelInstallEnv(useUV bool) ([]string, []string) {
+	env := wheelInstallEnv()
+	findLinksPIP := envValue(env, "PIP_FIND_LINKS")
+	findLinksUV := envValue(env, "UV_FIND_LINKS")
+	indexPIP := strings.TrimSpace(envValue(env, "PIP_INDEX_URL"))
+	indexUV := strings.TrimSpace(envValue(env, "UV_INDEX_URL"))
+	noIndexPIP := strings.TrimSpace(envValue(env, "PIP_NO_INDEX"))
+	noIndexUV := strings.TrimSpace(envValue(env, "UV_NO_INDEX"))
+	if useUV {
+		if strings.TrimSpace(findLinksUV) == "" && strings.TrimSpace(findLinksPIP) != "" {
+			env = setEnvValue(env, "UV_FIND_LINKS", findLinksPIP)
+		}
+		if indexUV == "" && indexPIP != "" {
+			env = setEnvValue(env, "UV_INDEX_URL", indexPIP)
+		}
+		noIndex := envTruthy(noIndexPIP)
+		if noIndexUV != "" {
+			noIndex = envTruthy(noIndexUV)
+		}
+		if noIndex {
+			return env, []string{"--no-index"}
+		}
+		return env, nil
+	}
+	if strings.TrimSpace(findLinksPIP) == "" && strings.TrimSpace(findLinksUV) != "" {
+		env = setEnvValue(env, "PIP_FIND_LINKS", findLinksUV)
+	}
+	if indexPIP == "" && indexUV != "" {
+		env = setEnvValue(env, "PIP_INDEX_URL", indexUV)
+	}
+	if noIndexPIP == "" && (envTruthy(noIndexUV) || envTruthy(envValue(env, "UV_OFFLINE"))) {
+		env = setEnvValue(env, "PIP_NO_INDEX", "1")
+	}
+	return env, nil
+}
+
+func envValue(env []string, key string) string {
+	prefix := key + "="
+	for i := len(env) - 1; i >= 0; i-- {
+		if value, ok := strings.CutPrefix(env[i], prefix); ok {
+			return value
+		}
+	}
+	return ""
+}
+
+func setEnvValue(env []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	for _, item := range env {
+		if !strings.HasPrefix(item, prefix) {
+			out = append(out, item)
+		}
+	}
+	return append(out, prefix+value)
+}
+
+func resolveHostAgyPython(pluginDir string) string {
+	if candidate := checkoutAgyVenvPython(pluginDir); candidate != "" {
+		return candidate
+	}
+	if candidate := uvProjectPython(pluginDir); candidate != "" {
+		return candidate
+	}
+	for _, name := range hostPythonPathCandidates() {
+		if resolved, err := exec.LookPath(name); err == nil {
+			if abs, absErr := filepath.Abs(resolved); absErr == nil {
+				return abs
+			}
+			return resolved
+		}
+	}
+	return ""
+}
+
+func checkoutAgyVenvPython(pluginDir string) string {
+	candidates := []string{
+		filepath.Join(pluginDir, ".venv", "bin", "python3"),
+		filepath.Join(pluginDir, ".venv", "bin", "python"),
+	}
+	if runtime.GOOS == "windows" {
+		candidates = []string{filepath.Join(pluginDir, ".venv", "Scripts", "python.exe")}
+	}
+	for _, candidate := range candidates {
+		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func uvProjectPython(pluginDir string) string {
+	uvPath, err := exec.LookPath("uv")
+	if err != nil {
+		return ""
+	}
+	cmd := exec.CommandContext(context.Background(), uvPath, "python", "find")
+	cmd.Dir = pluginDir
+	cmd.Env = wheelInstallEnv()
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	candidate := strings.TrimSpace(string(out))
+	if candidate == "" {
+		return ""
+	}
+	info, statErr := os.Stat(candidate)
+	if statErr != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	if abs, absErr := filepath.Abs(candidate); absErr == nil {
+		return abs
+	}
+	return candidate
+}
+
+func hostPythonPathCandidates() []string {
+	if runtime.GOOS == "windows" {
+		return []string{"python", "python3"}
+	}
+	return []string{"python3", "python"}
+}
+
+func envTruthy(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 // hostAgyLauncher renders the platform launcher body for the host agy entrypoint.
-func hostAgyLauncher(targetOS, pluginDir string) string {
+func hostAgyLauncher(targetOS, pluginDir, python string) string {
+	uvPythonArg := ""
+	if python != "" && !isWithin(filepath.Join(pluginDir, ".venv"), python) {
+		uvPythonArg = " --python " + python
+	}
 	if targetOS == "windows" {
+		uvPythonArg = strings.ReplaceAll(uvPythonArg, ` --python `, ` --python "`)
+		if uvPythonArg != "" {
+			uvPythonArg += `"`
+		}
+		fallback := python
+		if fallback == "" {
+			fallback = "python"
+		}
 		return strings.Join([]string{
 			"@echo off",
 			"setlocal",
+			`set "BUNDLE_DIR=%~dp0"`,
 			`set "PLUGIN_DIR=` + pluginDir + `"`,
-			`set "PYTHONPATH=%PLUGIN_DIR%\src;%PLUGIN_DIR%\src\sofa_harness_agy\proto;%PYTHONPATH%"`,
+			`set "PYTHONPATH=%BUNDLE_DIR%site-packages;%PLUGIN_DIR%\src;%PLUGIN_DIR%\src\sofa_harness_agy\proto;%PYTHONPATH%"`,
 			`if exist "%PLUGIN_DIR%\.venv\Scripts\python.exe" (`,
 			`  "%PLUGIN_DIR%\.venv\Scripts\python.exe" -m sofa_harness_agy %*`,
 			"  exit /b %ERRORLEVEL%",
 			")",
 			"where uv >nul 2>nul",
 			"if %ERRORLEVEL%==0 (",
-			`  uv run --project "%PLUGIN_DIR%" python -m sofa_harness_agy %*`,
+			`  uv run --project "%PLUGIN_DIR%"` + uvPythonArg + ` python -m sofa_harness_agy %*`,
 			"  exit /b %ERRORLEVEL%",
 			")",
-			"python -m sofa_harness_agy %*",
+			`"` + fallback + `" -m sofa_harness_agy %*`,
 			"exit /b %ERRORLEVEL%",
 			"",
 		}, "\r\n")
 	}
+	quotedPython := shellQuote(python)
+	fallback := "python3"
+	if python != "" {
+		fallback = quotedPython
+	}
+	if uvPythonArg != "" {
+		uvPythonArg = " --python " + quotedPython
+	}
 	return strings.Join([]string{
 		"#!/bin/sh",
 		"set -eu",
-		`PLUGIN_DIR="` + pluginDir + `"`,
-		`PYTHONPATH="$PLUGIN_DIR/src:$PLUGIN_DIR/src/sofa_harness_agy/proto${PYTHONPATH:+:$PYTHONPATH}"`,
+		`BUNDLE_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"`,
+		`PLUGIN_DIR=` + shellQuote(pluginDir),
+		`PYTHONPATH="$BUNDLE_DIR/site-packages:$PLUGIN_DIR/src:$PLUGIN_DIR/src/sofa_harness_agy/proto${PYTHONPATH:+:$PYTHONPATH}"`,
 		"export PYTHONPATH",
 		`if [ -x "$PLUGIN_DIR/.venv/bin/python3" ]; then`,
 		`  exec "$PLUGIN_DIR/.venv/bin/python3" -m sofa_harness_agy "$@"`,
 		"fi",
 		"if command -v uv >/dev/null 2>&1; then",
-		`  exec uv run --project "$PLUGIN_DIR" python -m sofa_harness_agy "$@"`,
+		`  exec uv run --project "$PLUGIN_DIR"` + uvPythonArg + ` python -m sofa_harness_agy "$@"`,
 		"fi",
-		`exec python3 -m sofa_harness_agy "$@"`,
+		`exec ` + fallback + ` -m sofa_harness_agy "$@"`,
 		"",
 	}, "\n")
+}
+
+func shellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
 }
 
 // buildAndInstallCodex stages the self-contained codex bundle: the plugin
@@ -576,7 +1065,7 @@ func buildAndInstallCodex(repoRoot, pluginDir, targetOS, arch, codexBin, codexSr
 // buildAndInstallClaude stages the self-contained claude bundle: standalone
 // CPython 3.12 plus the claude-agent-sdk wheel with its vendored Claude Code
 // binary, so no global claude CLI or Python is required.
-func buildAndInstallClaude(repoRoot, pluginDir, targetOS, arch string, skipSDK bool) error {
+func buildAndInstallClaude(repoRoot, pluginDir, targetOS, arch string, skipSDK bool, nibWheel string) error {
 	const exeName = "sofa-harness-claude"
 	entryName := plugininstall.ClaudeEntryName(targetOS)
 	pluginBase := filepath.Join(pluginDir, exeName)
@@ -591,7 +1080,7 @@ func buildAndInstallClaude(repoRoot, pluginDir, targetOS, arch string, skipSDK b
 	defer func() { _ = removeAllSafe(stageParent) }()
 
 	claudeDir := filepath.Join(repoRoot, "plugins", exeName)
-	if err := runPythonBundler(claudeDir, plugininstall.ClaudeBundleArgs(stageParent, targetOS, arch, skipSDK)); err != nil {
+	if err := runPythonBundler(claudeDir, claudeBundleArgs(stageParent, targetOS, arch, skipSDK, nibWheel)); err != nil {
 		return err
 	}
 
@@ -611,14 +1100,33 @@ func buildAndInstallClaude(repoRoot, pluginDir, targetOS, arch string, skipSDK b
 
 // runPythonBundler executes a plugin bundler script with uv when available and
 // a plain python interpreter otherwise.
+func claudeBundleArgs(stageParent, targetOS, arch string, skipSDK bool, nibWheel string) []string {
+	args := plugininstall.ClaudeBundleArgs(stageParent, targetOS, arch, skipSDK)
+	if strings.TrimSpace(nibWheel) != "" {
+		args = append(args, "--nib-sdk-wheel", nibWheel)
+	}
+	return args
+}
+
+func agyBundleArgs(stageParent, arch string, skipSDK bool, nibWheel string) []string {
+	args := []string{"scripts/build_linux_bundle.py", "--out", stageParent, "--arch", arch}
+	if skipSDK {
+		args = append(args, "--skip-sdk")
+	}
+	if strings.TrimSpace(nibWheel) != "" {
+		args = append(args, "--nib-sdk-wheel", nibWheel)
+	}
+	return args
+}
+
 func runPythonBundler(scriptDir string, args []string) error {
 	var cmd *exec.Cmd
 	if _, err := exec.LookPath("uv"); err == nil {
-		cmd = exec.Command("uv", append([]string{"run", "python"}, args...)...)
+		cmd = exec.CommandContext(context.Background(), "uv", append([]string{"run", "--no-project", "python"}, args...)...)
 	} else if _, err := exec.LookPath("python3"); err == nil {
-		cmd = exec.Command("python3", args...)
+		cmd = exec.CommandContext(context.Background(), "python3", args...)
 	} else if _, err := exec.LookPath("python"); err == nil {
-		cmd = exec.Command("python", args...)
+		cmd = exec.CommandContext(context.Background(), "python", args...)
 	} else {
 		return errors.New("neither uv, python3, nor python was found on PATH")
 	}
