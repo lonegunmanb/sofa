@@ -385,6 +385,7 @@ def install_site_packages(
             ":all:",
             "--no-binary",
             PACKAGE_NAME,
+            "--no-sources",
             str(PLUGIN_ROOT),
             requirement,
         ]

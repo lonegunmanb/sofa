@@ -26,6 +26,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/blob"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	"github.com/lonegunmanb/sofa/nib/harness/verify"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -163,7 +164,10 @@ func TestClaudePluginBundleLayoutAndCredentialGate(t *testing.T) {
 
 	// The options object carries a forged host-mode hint: inside a container the
 	// plugin must still refuse, proving the credential matrix is not client-tunable.
-	_, err = opener.Open(ctx, harnessruntime.SessionConfig{
+	// v2 opens credentialless sessions lazily so the static audit can probe
+	// OpenSession/Flush before any provider call, so the 401 must surface on the
+	// first turn instead of at open time.
+	sess, err := opener.Open(ctx, harnessruntime.SessionConfig{
 		SessionID:             "sess-claude-401",
 		Model:                 "claude-haiku-4-5",
 		WorkingDirectory:      workDir,
@@ -171,8 +175,39 @@ func TestClaudePluginBundleLayoutAndCredentialGate(t *testing.T) {
 		PermissionMode:        "default",
 		HarnessOptionsJSON:    []byte(`{"_test_runtime_mode":"host"}`),
 	})
+	require.NoError(t, err)
+	_, err = sess.RunTurn(ctx, "ping", nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "401")
+}
+
+// TestClaudePluginBundlePassesNibHarnessVerify runs the two-phase black-box
+// verifier (static audit + Anthropic SSE chaos scenarios) against the installed
+// host bundle, pinning Slice 248's verify acceptance gate.
+func TestClaudePluginBundlePassesNibHarnessVerify(t *testing.T) {
+	requireClaudeBundleToolchain(t)
+	pluginRoot := installClaudeBundle(t, true)
+
+	prepared, err := harnessinstaller.NewInstaller().Prepare(context.Background(),
+		harnessspec.HarnessConfig{Name: "claude"}.Pure(), harnessinstaller.Platform{OS: "linux", Arch: "amd64"},
+		harnessinstaller.ResolveOptions{PluginDir: pluginRoot})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	result, err := verify.RunVerify(ctx, verify.VerifyOptions{
+		PluginPath:   prepared.HostPath,
+		WorkDir:      t.TempDir(),
+		Env:          os.Environ(),
+		ProviderType: "anthropic",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, result.Static)
+	require.NotNil(t, result.Chaos)
+	require.True(t, result.Passed, "verify failed:\n%s", result.FormatText())
+	require.True(t, result.Static.Passed, "static audit failed:\n%s", result.Static.FormatText())
+	require.True(t, result.Chaos.Passed, "chaos scenarios failed:\n%s", result.Chaos.FormatText())
+	assert.Equal(t, 0, result.ExitCode())
 }
 
 // TestClaudePluginHostBundleWorkGatekeeperQC drives the installed bundle through
@@ -266,7 +301,7 @@ func TestClaudePluginHostBundleWorkGatekeeperQC(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, runner.StatusSucceeded, outcome.Status, "failure_reason=%s", outcome.FailureReason)
-	require.Equal(t, git.WorkBranchName("run-int-claude", "worker.claude"), outcome.WorkBranch)
+	require.Equal(t, git.CandidateBranchName("run-int-claude", "worker.claude", 1), outcome.WorkBranch)
 	require.NotEqual(t, baseSHA, outcome.CommitSHA)
 	require.Len(t, outcome.Artifacts, 1)
 
@@ -523,10 +558,10 @@ func requestToolNames(body map[string]any) []string {
 // stubToolCall decides which tool the scripted assistant asks for and with which
 // arguments. The Work turn writes the two files the runner requires (the writable
 // feature plus the declared artifact) through the CLI's real tool pipeline and
-// then asks for the sofa completion tool; the QC turn asks for the verdict tool
-// immediately because QC is read-only. Because the bundled CLI defers MCP
-// schemas behind ToolSearch, a tool whose schema is not advertised yet is
-// requested through ToolSearch by name and becomes callable on the next request.
+// then asks for the advertised completion tool; the QC turn asks for the
+// advertised verdict tool immediately because QC is read-only. The v2 plugin
+// disables deferred MCP schemas so host tools are advertised eagerly, and the
+// stub resolves them by marker rather than assuming any hardcoded namespace.
 func stubToolCall(body map[string]any) (string, string) {
 	if promptMentionsVerdict(body) {
 		if terminalToolAccepted(body, "qc_submit_verdict") {
@@ -535,7 +570,7 @@ func stubToolCall(body map[string]any) (string, string) {
 		if name := advertisedTool(body, "qc_submit_verdict"); name != "" {
 			return name, `{"decision":"pass","summary":"stub qc"}`
 		}
-		return "ToolSearch", `{"query":"select:mcp__sofa__sofa_qc_submit_verdict"}`
+		return "", ""
 	}
 	created := createdFiles(body)
 	switch {
@@ -547,7 +582,7 @@ func stubToolCall(body map[string]any) (string, string) {
 		if name := advertisedTool(body, "sofa_checkpoint"); name != "" {
 			return name, `{"completed":["wrote feature"],"next_steps":["write artifact"]}`
 		}
-		return "ToolSearch", `{"query":"select:mcp__sofa__sofa_checkpoint"}`
+		return "", ""
 	case !created[claudeReportPath]:
 		return "Write", `{"file_path":".sofa/artifacts/report.json","content":"{\"harness\":\"claude\"}\n"}`
 	}
@@ -557,7 +592,7 @@ func stubToolCall(body map[string]any) (string, string) {
 	if name := advertisedTool(body, "complete_work"); name != "" {
 		return name, `{"summary":"stub work"}`
 	}
-	return "ToolSearch", `{"query":"select:mcp__sofa__sofa_complete_work"}`
+	return "", ""
 }
 
 // advertisedTool returns the advertised tool whose name contains marker.

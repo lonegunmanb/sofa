@@ -706,6 +706,13 @@ func builtinToolByName(tools []nibruntime.BuiltinToolSpec, name string) (nibrunt
 	return nibruntime.BuiltinToolSpec{}, false
 }
 
+func toolPathArgKey(tool nibruntime.BuiltinToolSpec) string {
+	if len(tool.PathArgKeys) > 0 && strings.TrimSpace(tool.PathArgKeys[0]) != "" {
+		return tool.PathArgKeys[0]
+	}
+	return "path"
+}
+
 func readonlySelectionFailures(caps nibruntime.Capabilities, selection readonlyToolSelection) []string {
 	failures := []string{}
 	writeTool, ok := builtinToolByName(caps.BuiltinTools, selection.writeName)
@@ -734,18 +741,36 @@ func readonlyScenarioSteps(selection readonlyToolSelection) []MockLLMStep {
 }
 
 func runDualReadonlyBatch(ctx context.Context, opts VerifyOptions, exe string, report *Report) error {
-	steps := []MockLLMStep{
-		{ToolCalls: []MockToolCall{
-			{ID: "call-read-1", Name: "read_file", ArgumentsJSON: `{"path":"verify-a.txt"}`},
-			{ID: "call-read-2", Name: "read_file", ArgumentsJSON: `{"path":"verify-b.txt"}`},
-		}},
-		{Text: "Both read-only files were inspected."},
-	}
-	env, err := newChaosEnv(ctx, opts, exe, "dual_readonly_batch", steps, "")
+	env, err := newChaosEnv(ctx, opts, exe, "dual_readonly_batch", nil, "")
 	if err != nil {
 		return err
 	}
 	defer env.finalize()
+	readTool, ok := findReadonlyTool(env.caps.BuiltinTools, "read_file", nibruntime.ToolCategoryRead)
+	if !ok {
+		addScenarioCheck(report, "chaos_dual_readonly_batch",
+			[]string{"capability diagnostic: manifest has no registered READ tool for dual_readonly_batch"},
+			CodeChaosCapabilityMissing,
+			"two same-batch read calls paired with exact model IDs in order", nil)
+		return nil
+	}
+	pathKey := toolPathArgKey(readTool)
+	argsA, err := json.Marshal(map[string]string{pathKey: "verify-a.txt"})
+	if err != nil {
+		return err
+	}
+	argsB, err := json.Marshal(map[string]string{pathKey: "verify-b.txt"})
+	if err != nil {
+		return err
+	}
+	steps := []MockLLMStep{
+		{ToolCalls: []MockToolCall{
+			{ID: "call-read-1", Name: readTool.Name, ArgumentsJSON: string(argsA)},
+			{ID: "call-read-2", Name: readTool.Name, ArgumentsJSON: string(argsB)},
+		}},
+		{Text: "Both read-only files were inspected."},
+	}
+	env.mock.SetSteps(steps)
 	if err := writeScenarioFile(env.sessionDir, "verify-a.txt", "alpha"); err != nil {
 		return err
 	}
@@ -862,16 +887,29 @@ func checkPairedCalls(pre []chaosPreCall, post []chaosPostCall, expected []strin
 }
 
 func runFailedThenBarrierFlush(ctx context.Context, opts VerifyOptions, exe string, report *Report) error {
-	steps := []MockLLMStep{
-		{ToolCalls: []MockToolCall{{ID: "call-fail-1", Name: "read_file", ArgumentsJSON: `{"path":"missing-verify-file.txt"}`}}},
-		{ToolCalls: []MockToolCall{{ID: "call-host-1", Name: "mcp__nib_verify__verify_complete_task", ArgumentsJSON: `{"summary":"barrier"}`}}},
-		{Text: "Barrier host tool completed without deadlock."},
-	}
-	env, err := newChaosEnv(ctx, opts, exe, "failed_then_barrier_flush", steps, "")
+	env, err := newChaosEnv(ctx, opts, exe, "failed_then_barrier_flush", nil, "")
 	if err != nil {
 		return err
 	}
 	defer env.finalize()
+	readTool, ok := findReadonlyTool(env.caps.BuiltinTools, "read_file", nibruntime.ToolCategoryRead)
+	if !ok {
+		addScenarioCheck(report, "chaos_failed_then_barrier_flush",
+			[]string{"capability diagnostic: manifest has no registered READ tool for failed_then_barrier_flush"},
+			CodeChaosCapabilityMissing,
+			"failed builtin then barrier host tool flushed and acknowledged without deadlock", nil)
+		return nil
+	}
+	readArgs, err := json.Marshal(map[string]string{toolPathArgKey(readTool): "missing-verify-file.txt"})
+	if err != nil {
+		return err
+	}
+	steps := []MockLLMStep{
+		{ToolCalls: []MockToolCall{{ID: "call-fail-1", Name: readTool.Name, ArgumentsJSON: string(readArgs)}}},
+		{ToolCalls: []MockToolCall{{ID: "call-host-1", Name: "mcp__nib_verify__verify_complete_task", ArgumentsJSON: `{"summary":"barrier"}`}}},
+		{Text: "Barrier host tool completed without deadlock."},
+	}
+	env.mock.SetSteps(steps)
 	_, runErr := env.runTurn(ctx, scenarioPrompt("failed_then_barrier_flush"), nil)
 	closeErr := env.closeSession(ctx)
 	failures, code := assertFailedThenBarrierFlush(env, runErr, closeErr)
@@ -1021,16 +1059,29 @@ func runSlowToolAbort(ctx context.Context, opts VerifyOptions, exe string, repor
 	if err != nil {
 		return err
 	}
-	steps := []MockLLMStep{
-		{ToolCalls: []MockToolCall{{ID: "call-slow-1", Name: "run_shell", ArgumentsJSON: string(args)}}},
-		{Text: "unreachable after abort"},
-	}
-	env, err := newChaosEnv(ctx, opts, exe, "slow_tool_abort", steps, "")
+	env, err := newChaosEnv(ctx, opts, exe, "slow_tool_abort", nil, "")
 	if err != nil {
 		return err
 	}
 	defer env.finalize()
-	abortFailures := runSlowToolAndAbort(ctx, env)
+	execTool, ok := findReadonlyTool(env.caps.BuiltinTools, "run_shell", nibruntime.ToolCategoryExec)
+	if !ok {
+		addScenarioCheck(report, "chaos_slow_tool_abort",
+			[]string{"capability diagnostic: manifest has no registered EXEC tool for slow_tool_abort"},
+			CodeChaosCapabilityMissing,
+			"slow tool turn aborted promptly while the tool was observably in flight", nil)
+		addScenarioCheck(report, "chaos_slow_tool_orphan_process",
+			[]string{"slow_tool_abort skipped because manifest has no EXEC tool"},
+			CodeChaosOrphanProcess,
+			"CloseSession completed and plugin exited without orphan processes", nil)
+		return nil
+	}
+	steps := []MockLLMStep{
+		{ToolCalls: []MockToolCall{{ID: "call-slow-1", Name: execTool.Name, ArgumentsJSON: string(args)}}},
+		{Text: "unreachable after abort"},
+	}
+	env.mock.SetSteps(steps)
+	abortFailures := runSlowToolAndAbort(ctx, env, execTool.Name)
 	abortFailures = append(abortFailures, assertMockRoundTrip(env, 1, nil)...)
 	closeFailures, exitFailures := closeSlowToolScenario(ctx, env)
 	addScenarioCheck(report, "chaos_slow_tool_abort", abortFailures, CodeChaosAbortFailed,
@@ -1040,7 +1091,7 @@ func runSlowToolAbort(ctx context.Context, opts VerifyOptions, exe string, repor
 	return nil
 }
 
-func runSlowToolAndAbort(ctx context.Context, env *chaosEnv) []string {
+func runSlowToolAndAbort(ctx context.Context, env *chaosEnv, execToolName string) []string {
 	failures := []string{}
 	turnCtx, cancelTurn := context.WithCancel(ctx)
 	defer cancelTurn()
@@ -1049,7 +1100,7 @@ func runSlowToolAndAbort(ctx context.Context, env *chaosEnv) []string {
 		_, err := env.runTurn(turnCtx, scenarioPrompt("slow_tool_abort"), nil)
 		runDone <- err
 	}()
-	if err := waitForSlowToolInFlight(ctx, env, runDone); err != nil {
+	if err := waitForSlowToolInFlight(ctx, env, runDone, execToolName); err != nil {
 		failures = append(failures, err.Error())
 		if !errors.Is(err, errSlowToolEarlyCompletion) {
 			abortSlowToolBestEffort(env)
@@ -1107,7 +1158,12 @@ func isAbortReturnError(err error) bool {
 	return strings.Contains(message, "abort") || strings.Contains(message, "cancel") || strings.Contains(message, "eof")
 }
 
-func waitForSlowToolInFlight(ctx context.Context, env *chaosEnv, runDone <-chan error) error {
+func waitForSlowToolInFlight(
+	ctx context.Context,
+	env *chaosEnv,
+	runDone <-chan error,
+	execToolName string,
+) error {
 	deadline := time.NewTimer(5 * time.Second)
 	defer deadline.Stop()
 	ticker := time.NewTicker(20 * time.Millisecond)
@@ -1116,7 +1172,7 @@ func waitForSlowToolInFlight(ctx context.Context, env *chaosEnv, runDone <-chan 
 	for {
 		select {
 		case call := <-env.recorder.preCh:
-			if call.ToolName == "run_shell" {
+			if call.ToolName == execToolName {
 				sawPre = true
 			}
 		case <-ticker.C:

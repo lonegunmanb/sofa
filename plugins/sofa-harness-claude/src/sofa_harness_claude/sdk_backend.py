@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import json
 import os
 import re
@@ -13,16 +14,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from sofa.harness.v1 import harness_pb2
+from nib_harness_sdk import HostToolNamespace, harness_pb2
 
 from sofa_harness_claude.auth import (
+    PROVIDER_CREDENTIAL_ENV_KEYS,
     AuthResolution,
     child_env_with_proxy,
     default_is_container,
+    parse_auth_mode,
     resolve_auth,
 )
 from sofa_harness_claude.backend import (
     AgentSession,
+    AuthenticationError,
     SessionNotFoundError,
     SessionOpenParams,
     TurnCallbacks,
@@ -34,8 +38,6 @@ from sofa_harness_claude.proxy import AuthProxy
 from sofa_harness_claude.scrub import Scrubber, default_scrubber
 from sofa_harness_claude.utf8_guard import sanitize_proto_strings, sanitize_utf8
 
-HOST_TOOL_PREFIX = "mcp__sofa__"
-HOST_MCP_SERVER_NAME = "sofa"
 PERMISSION_MODE_DEFAULT = "default"
 PERMISSION_MODE_READ_ONLY = "read_only"
 
@@ -83,26 +85,6 @@ BUILTIN_TOOL_NAMES = (
     "AskUserQuestion",
     "ListMcpResourcesTool",
     "ReadMcpResourceTool",
-)
-# Tools force-denied for read-only (QC) sessions; Agent/Task are included so a
-# sub-agent can never regain write access behind the parent's back.
-READ_ONLY_DENIED_TOOLS = (
-    "Write",
-    "Edit",
-    "MultiEdit",
-    "NotebookEdit",
-    "NotebookWrite",
-    "Bash",
-    "PowerShell",
-    "Agent",
-    "Task",
-    "EnterWorktree",
-    "ExitWorktree",
-    "Workflow",
-    "CronCreate",
-    "CronDelete",
-    "ScheduleWakeup",
-    "Monitor",
 )
 # Host tools are always eagerly loaded, so the CLI's synthetic tool-discovery
 # helper must never be offered: models that see it sometimes answer with raw
@@ -159,21 +141,24 @@ def select_tools(params: SessionOpenParams) -> list[str] | None:
 def select_disallowed_tools(params: SessionOpenParams) -> list[str]:
     denied = set(params.excluded_tools)
     denied.update(ALWAYS_DENIED_TOOLS)
-    if params.is_read_only:
-        denied.update(READ_ONLY_DENIED_TOOLS)
     return sorted(denied)
 
 
-def is_host_tool(tool_name: str, host_tool_names: dict[str, str] | set[str]) -> bool:
-    if tool_name.startswith(HOST_TOOL_PREFIX):
+def is_host_tool(
+    tool_name: str,
+    host_tool_names: dict[str, str] | set[str],
+    namespace: str = "",
+) -> bool:
+    ns = HostToolNamespace(namespace)
+    if ns.is_host_tool(tool_name):
         return True
-    return tool_name in host_tool_names
+    if tool_name in host_tool_names:
+        return True
+    return ns.strip(tool_name) in host_tool_names
 
 
-def restore_host_tool_name(tool_name: str) -> str:
-    if tool_name.startswith(HOST_TOOL_PREFIX):
-        return tool_name[len(HOST_TOOL_PREFIX) :]
-    return tool_name
+def restore_host_tool_name(tool_name: str, namespace: str = "") -> str:
+    return HostToolNamespace(namespace).strip(tool_name or "")
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -210,7 +195,7 @@ def tool_argument_summary(tool_name: str, arguments: Any) -> str:
     if not isinstance(arguments, dict):
         return _truncate(_one_line(_compact_json(arguments)), TOOL_ARGUMENT_SUMMARY_MAX_CHARS)
 
-    display = restore_host_tool_name(tool_name or "")
+    display = tool_name or ""
     summary = ""
     if display in {"Bash", "BashOutput", "KillBash"}:
         summary = _first_string(arguments, ("command", "shell_id"))
@@ -266,7 +251,7 @@ def bash_shell_output(value: Any) -> str:
 
 
 def tool_result_summary(tool_name: str, value: Any) -> str:
-    display = restore_host_tool_name(tool_name or "")
+    display = tool_name or ""
     text = bash_shell_output(value) if display == "Bash" else tool_result_content_text(value)
     # Bound before whitespace normalization so a huge payload is never re-scanned.
     limit = TOOL_RESULT_SUMMARY_MAX_CHARS * 4
@@ -487,17 +472,25 @@ def build_claude_runtime(
     reported_window, effective_limit, compact_env = resolve_claude_compact_limits(params)
     env.update(compact_env)
 
+    namespace = HostToolNamespace(params.host_tool_namespace)
     host_tools = list(params.host_tools)
-    host_tool_map = {f"{HOST_TOOL_PREFIX}{spec.name}": spec.name for spec in host_tools}
+    host_tool_map = {namespace.qualify(spec.name): spec.name for spec in host_tools}
 
     mcp_servers: dict[str, Any] = {}
     allowed_tools: list[str] = []
     bridge: HostToolBridge | None = None
+    external_servers = _external_mcp_servers(params)
     if host_tools:
-        server, bridge = _build_host_mcp_server(sdk, host_tools)
-        mcp_servers[HOST_MCP_SERVER_NAME] = server
+        if namespace.namespace in external_servers:
+            raise ValueError(
+                f"external MCP server '{namespace.namespace}' collides with the in-process "
+                "host tool server namespace; choose a distinct host_tool_namespace or rename "
+                "the external MCP server"
+            )
+        server, bridge = _build_host_mcp_server(sdk, host_tools, namespace)
+        mcp_servers[namespace.namespace] = server
         allowed_tools.extend(host_tool_map.keys())
-    mcp_servers.update(_external_mcp_servers(params))
+    mcp_servers.update(external_servers)
 
     selected = select_tools(params)
     resume_id = resolve_source_session_id(params)
@@ -540,9 +533,9 @@ def build_claude_runtime(
 
 
 def _build_host_mcp_server(
-    sdk: Any, host_tools: list[harness_pb2.HostToolSpec]
+    sdk: Any, host_tools: list[harness_pb2.HostToolSpec], namespace: HostToolNamespace
 ) -> tuple[Any, HostToolBridge]:
-    """Expose sofa host tools as an in-process SDK MCP server named `sofa`.
+    """Expose host tools as an in-process SDK MCP server under the dynamic namespace.
 
     The raw McpSdkServerConfig must reach `options.mcp_servers` unwrapped: the CLI
     transport JSON-serializes every entry, so any wrapper object is rejected.
@@ -552,12 +545,12 @@ def _build_host_mcp_server(
     for spec in host_tools:
         schema = _schema_from_spec(spec)
         sdk_tools.append(
-            sdk.tool(spec.name, spec.description or f"sofa host tool {spec.name}", schema)(
+            sdk.tool(spec.name, spec.description or f"host tool {spec.name}", schema)(
                 bridge.make_handler(spec.name)
             )
         )
     server = sdk.create_sdk_mcp_server(
-        name=HOST_MCP_SERVER_NAME, version="1.0.0", tools=sdk_tools
+        name=namespace.namespace, version="1.0.0", tools=sdk_tools
     )
     return server, bridge
 
@@ -609,47 +602,71 @@ class HostToolBridge:
 
     def __init__(self) -> None:
         self.callbacks: TurnCallbacks | None = None
-        self.calls: list[tuple[str, dict[str, Any]]] = []
-        # The session observes in-process MCP calls so host tools show up in the
-        # same tool-observability stream as built-in tools.
-        self.observer: Any | None = None
+        self._invoke_lock: asyncio.Lock | None = None
 
     def bind(self, callbacks: TurnCallbacks | None) -> None:
         self.callbacks = callbacks
+
+    def _lock(self) -> asyncio.Lock:
+        if self._invoke_lock is None:
+            self._invoke_lock = asyncio.Lock()
+        return self._invoke_lock
 
     def make_handler(self, tool_name: str) -> Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]:
         async def handler(args: dict[str, Any]) -> dict[str, Any]:
             callbacks = self.callbacks
             if callbacks is None:
-                return {"content": [{"type": "text", "text": "no active sofa turn"}], "is_error": True}
-            observer = self.observer
+                return {"content": [{"type": "text", "text": "no active turn"}], "is_error": True}
             payload = dict(args or {})
-            # MCP handlers receive no tool_use_id; claim the id the CLI already
-            # announced for this tool so start/complete share one correlation key.
-            call_id = observer._claim_pending_tool_use(tool_name) if observer is not None else ""
-            if observer is not None:
-                await observer._emit_tool_start(call_id, tool_name, payload)
-            self.calls.append((tool_name, payload))
-            response = await callbacks.invoke_host_tool(
-                call_id,
-                tool_name,
-            sanitize_utf8(json.dumps(args or {}, ensure_ascii=False)).encode("utf-8"),
-            )
+            # The SDK's anonymous RPC correlation (empty tool_call_id) is FIFO,
+            # so only one host invocation may be outstanding per turn.
+            async with self._lock():
+                response = await callbacks.invoke_host_tool(
+                    "",
+                    tool_name,
+                    sanitize_utf8(json.dumps(payload, ensure_ascii=False)).encode("utf-8"),
+                )
             text = response.text_result_for_llm or ""
             if response.handler_error:
-                if observer is not None:
-                    await observer._emit_tool_complete(
-                        call_id, tool_name, None, succeeded=False, error_message=response.handler_error
-                    )
                 return {"content": [{"type": "text", "text": response.handler_error}], "is_error": True}
-            if observer is not None:
-                await observer._emit_tool_complete(call_id, tool_name, text, succeeded=True)
             return {"content": [{"type": "text", "text": text}], "is_error": False}
 
         return handler
 
 
 ClientFactory = Callable[[Any], Any]
+
+
+def _credentialless_auto_open(params: SessionOpenParams) -> bool:
+    """Allow audit/idle OpenSession without credentials, failing on first turn."""
+    if params.provider is not None and bool((params.provider.type or "").strip()):
+        return False
+    if any(params.harness_env.get(key, "").strip() for key in PROVIDER_CREDENTIAL_ENV_KEYS):
+        return False
+    return parse_auth_mode(params.harness_options) in {"", "auto"}
+
+
+class _DeferredAuthSession:
+    """Session that opens without credentials and reports auth errors on use."""
+
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    async def run_turn(
+        self, turn_id: str, prompt: str, callbacks: TurnCallbacks
+    ) -> TurnOutcome:
+        raise self._error
+
+    async def resume(self) -> None:
+        raise self._error
+
+    async def read_mcp_resource(
+        self, server_name: str, uri: str
+    ) -> list[harness_pb2.MCPResourceContent]:
+        raise self._error
+
+    async def close(self) -> None:
+        return None
 
 
 class ClaudeAgentBackend:
@@ -668,10 +685,6 @@ class ClaudeAgentBackend:
         self._scrubber = scrubber or default_scrubber
 
     async def open_session(self, params: SessionOpenParams) -> tuple[str, bool, AgentSession]:
-        resolution = resolve_auth(params, is_container_fn=self._is_container_fn)
-        for secret in resolution.secrets:
-            self._scrubber.register(secret)
-
         fork_from = (params.fork_from_session_id or "").strip()
         resume_from = (params.resume_session_id or "").strip()
         host_session_id = canonical_session_id(params.session_id)
@@ -691,6 +704,15 @@ class ClaudeAgentBackend:
             session_id = resume_source or host_session_id
         else:
             session_id = host_session_id or str(uuid.uuid4())
+
+        try:
+            resolution = resolve_auth(params, is_container_fn=self._is_container_fn)
+        except AuthenticationError as exc:
+            if _credentialless_auto_open(params) and not fork_from and not resume_from:
+                return session_id, bool(params.resume_session_id), _DeferredAuthSession(exc)
+            raise
+        for secret in resolution.secrets:
+            self._scrubber.register(secret)
 
         proxy: AuthProxy | None = None
         base_url = ""
@@ -760,58 +782,47 @@ class ClaudeAgentSession:
         self._scrubber = scrubber or default_scrubber
         self._client: Any | None = None
         self._callbacks: TurnCallbacks | None = None
-        self._registered_tool_calls: dict[str, list[str]] = {}
+        self._namespace = HostToolNamespace(params.host_tool_namespace)
         self._turn_lock = asyncio.Lock()
         self._closed = False
         self._bridge = runtime.bridge
-        if self._bridge is not None:
-            self._bridge.observer = self
-        # Per-turn tool-observability bookkeeping, reset in run_turn.
-        self._emitted_tool_starts: set[str] = set()
-        self._emitted_tool_completes: set[str] = set()
-        self._emitted_shell_outputs: set[str] = set()
-        self._tool_names_by_id: dict[str, str] = {}
-        self._pending_tool_use_ids: list[tuple[str, str]] = []
-        self._last_tool_use_id_by_name: dict[str, str] = {}
-        self._skipped_subagent_read_tool_ids: set[str] = set()
         self._compaction_emitted = False
         self._context_usage_probed = False
         self._context_usage: Any = None
+        self._pending_resume_id: str | None = None
+        self._has_started_session = False
+        self._observation_queue: asyncio.Queue[Any] | None = None
 
     # ---- hooks -----------------------------------------------------------
+    def _display_name(self, tool_name: str) -> str:
+        return self._namespace.strip(tool_name or "")
+
+    def _hook_arguments_json(self, tool_name: str, tool_input: Any) -> bytes:
+        summary = tool_argument_summary(self._display_name(tool_name), tool_input)
+        return self._arguments_json(tool_input, summary)
+
     async def _on_pre_tool_use(self, input_data: dict[str, Any], tool_use_id: str | None, _context: Any) -> dict[str, Any]:
         tool_name = str(input_data.get("tool_name") or "")
         if self._should_skip_hook(tool_name):
             return {}
-
-        if self._params.is_read_only and self._blocks_read_only(tool_name):
-            return _deny_hook(tool_name, "read-only QC session blocks write and sub-agent tools")
-
-        if bool(input_data.get("agent_id")) and tool_name in READ_TOOL_NAMES:
-            if tool_use_id:
-                self._skipped_subagent_read_tool_ids.add(tool_use_id)
-            return _allow_hook()
-
         callbacks = self._callbacks
         if callbacks is None:
             return {}
-
         tool_input = input_data.get("tool_input") or {}
-        tool_category, command_preview = classify_claude_tool(tool_name, tool_input)
-        arguments = self._scrubber.scrub(json.dumps(tool_input, ensure_ascii=False)).encode("utf-8")
+        display = self._display_name(tool_name)
+        tool_category, command_preview = classify_claude_tool(display, tool_input)
         decision = await callbacks.pre_tool_use(
-            tool_use_id or "",
-            restore_host_tool_name(tool_name),
-            arguments,
+            str(tool_use_id or ""),
+            display,
+            self._hook_arguments_json(tool_name, tool_input),
             tool_category=tool_category,
             command_preview=command_preview,
+            channel=harness_pb2.OBSERVATION_CHANNEL_HOOK,
+            subagent_id=str(input_data.get("agent_id") or ""),
         )
-        if decision.allow:
-            self._remember_registered_tool_call(tool_name, tool_use_id or "")
-            await self._emit_tool_start(tool_use_id or "", tool_name, tool_input)
         specific: dict[str, Any] = {
             "hookEventName": "PreToolUse",
-            "permissionDecision": "deny" if not decision.allow else "allow",
+            "permissionDecision": "allow" if decision.allow else "deny",
         }
         if decision.deny_reason:
             specific["permissionDecisionReason"] = self._scrubber.scrub(decision.deny_reason)
@@ -828,33 +839,55 @@ class ClaudeAgentSession:
         tool_name = str(input_data.get("tool_name") or "")
         if self._should_skip_hook(tool_name):
             return {}
-        if bool(input_data.get("agent_id")) and tool_name in READ_TOOL_NAMES:
+        callbacks = self._callbacks
+        if callbacks is None:
             return {}
-        self._forget_registered_tool_call(tool_name, tool_use_id or "")
-        additional_context = await self._report_tool_use(
-            tool_name, tool_use_id, succeeded=True, error_message=""
+        tool_input = input_data.get("tool_input") or {}
+        display = self._display_name(tool_name)
+        additional_context = await callbacks.post_tool_use(
+            str(tool_use_id or ""),
+            display,
+            True,
+            "",
+            channel=harness_pb2.OBSERVATION_CHANNEL_HOOK,
+            subagent_id=str(input_data.get("agent_id") or ""),
+            arguments_json=self._hook_arguments_json(tool_name, tool_input),
         )
-        await self._emit_tool_complete(
-            tool_use_id or "", tool_name, input_data.get("tool_response"), succeeded=True
-        )
-        return _post_tool_context_hook(self._scrubber.scrub(additional_context))
+        if display == "Bash":
+            output = bash_shell_output(input_data.get("tool_response"))
+            if output:
+                await callbacks.emit_event(
+                    _tool_event(
+                        harness_pb2.SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT,
+                        tool_call_id=str(tool_use_id or ""),
+                        tool_name=display,
+                        # Scrub first, then bound: redaction may lengthen the payload.
+                        text=_truncate(self._scrubber.scrub(output), TOOL_SHELL_OUTPUT_MAX_CHARS),
+                    )
+                )
+        return _post_tool_context_hook(self._scrubber.scrub(str(additional_context or "")))
 
     async def _on_post_tool_use_failure(self, input_data: dict[str, Any], tool_use_id: str | None, _context: Any) -> dict[str, Any]:
         tool_name = str(input_data.get("tool_name") or "")
         if self._should_skip_hook(tool_name):
             return {}
-        if bool(input_data.get("agent_id")) and tool_name in READ_TOOL_NAMES:
+        callbacks = self._callbacks
+        if callbacks is None:
             return {}
-        self._forget_registered_tool_call(tool_name, tool_use_id or "")
+        tool_input = input_data.get("tool_input") or {}
         error = str(input_data.get("error") or input_data.get("tool_response") or "tool failed")
-        additional_context = await self._report_tool_use(
-            tool_name, tool_use_id, succeeded=False, error_message=error
-        )
-        await self._emit_tool_complete(
-            tool_use_id or "", tool_name, None, succeeded=False, error_message=error
+        additional_context = await callbacks.post_tool_use(
+            str(tool_use_id or ""),
+            self._display_name(tool_name),
+            False,
+            self._scrubber.scrub(error),
+            channel=harness_pb2.OBSERVATION_CHANNEL_HOOK,
+            subagent_id=str(input_data.get("agent_id") or ""),
+            arguments_json=self._hook_arguments_json(tool_name, tool_input),
         )
         return _post_tool_context_hook(
-            self._scrubber.scrub(additional_context), hook_event_name="PostToolUseFailure"
+            self._scrubber.scrub(str(additional_context or "")),
+            hook_event_name="PostToolUseFailure",
         )
 
     async def _on_post_compact(
@@ -877,94 +910,25 @@ class ClaudeAgentSession:
             )
         )
 
-    def _remember_registered_tool_call(self, tool_name: str, tool_use_id: str) -> None:
-        self._registered_tool_calls.setdefault(tool_name, []).append(tool_use_id)
-
-    def _pop_registered_tool_call(self, tool_name: str) -> str | None:
-        tool_use_ids = self._registered_tool_calls.get(tool_name)
-        if not tool_use_ids:
-            return None
-        tool_use_id = tool_use_ids.pop()
-        if not tool_use_ids:
-            del self._registered_tool_calls[tool_name]
-        return tool_use_id
-
-    def _forget_registered_tool_call(self, tool_name: str, tool_use_id: str) -> None:
-        tool_use_ids = self._registered_tool_calls.get(tool_name)
-        if not tool_use_ids:
-            return
-        try:
-            tool_use_ids.remove(tool_use_id)
-        except ValueError:
-            return
-        if not tool_use_ids:
-            del self._registered_tool_calls[tool_name]
-
-    async def _release_registered_tool_call(self, tool_name: str, reason: str) -> None:
-        tool_use_id = self._pop_registered_tool_call(tool_name)
-        if tool_use_id is None:
-            return
-        await self._report_tool_use(tool_name, tool_use_id, succeeded=False, error_message=reason)
-
-    async def _report_tool_use(
-        self, tool_name: str, tool_use_id: str | None, *, succeeded: bool, error_message: str
-    ) -> str:
-        callbacks = self._callbacks
-        if callbacks is None:
-            return ""
-        result = await callbacks.post_tool_use(
-            tool_use_id or "", restore_host_tool_name(tool_name), succeeded, self._scrubber.scrub(error_message)
-        )
-        return str(result or "")
-
     # ---- tool observability ------------------------------------------------
-    def _reset_tool_observability(self) -> None:
-        self._emitted_tool_starts.clear()
-        self._emitted_tool_completes.clear()
-        self._emitted_shell_outputs.clear()
-        self._tool_names_by_id.clear()
-        self._pending_tool_use_ids.clear()
-        self._last_tool_use_id_by_name.clear()
-        self._skipped_subagent_read_tool_ids.clear()
-        self._compaction_emitted = False
-
-    def _remember_pending_tool_use(self, tool_use_id: str, tool_name: str) -> None:
-        if tool_use_id and tool_name:
-            self._pending_tool_use_ids.append((tool_use_id, tool_name))
-            self._last_tool_use_id_by_name[tool_name] = tool_use_id
-
-    def _claim_pending_tool_use(self, tool_name: str) -> str:
-        """Return the id the CLI announced for `tool_name`, consuming the pending entry."""
-        wanted = restore_host_tool_name(tool_name or "")
-        if not wanted:
-            return ""
-        for index, (tool_use_id, name) in enumerate(self._pending_tool_use_ids):
-            if restore_host_tool_name(name) == wanted:
-                del self._pending_tool_use_ids[index]
-                return tool_use_id
-        # The CLI may re-invoke a tool for the same announced id after the first
-        # invocation completed; fall back so the retry still dedupes.
-        return self._last_tool_use_id_by_name.get(wanted, "")
-
-    def _drop_pending_tool_use(self, tool_use_id: str) -> None:
-        if not tool_use_id:
-            return
-        self._pending_tool_use_ids = [
-            (candidate, name)
-            for candidate, name in self._pending_tool_use_ids
-            if candidate != tool_use_id
-        ]
-
-    def _display_tool_name(self, tool_name: str, tool_use_id: str) -> str:
-        base = restore_host_tool_name(tool_name or "")
-        if base:
-            return base
-        return self._tool_names_by_id.get(tool_use_id, "")
+    def _scrub_json_value(self, value: Any) -> Any:
+        if isinstance(value, str):
+            return self._scrubber.scrub(value)
+        if isinstance(value, dict):
+            return {
+                (self._scrubber.scrub(str(key)) if isinstance(key, str) else key): self._scrub_json_value(entry)
+                for key, entry in value.items()
+            }
+        if isinstance(value, (list, tuple)):
+            return [self._scrub_json_value(entry) for entry in value]
+        return value
 
     def _arguments_json(self, arguments: Any, summary: str) -> bytes:
         payload = arguments if arguments is not None else {}
         try:
-            raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            raw = json.dumps(
+                self._scrub_json_value(payload), ensure_ascii=False, separators=(",", ":")
+            )
         except (TypeError, ValueError):
             raw = json.dumps({"summary": summary}, ensure_ascii=False)
         scrubbed = self._scrubber.scrub(raw).encode("utf-8")
@@ -979,14 +943,7 @@ class ClaudeAgentSession:
         if callbacks is None:
             return
         call_id = str(tool_use_id or "")
-        if call_id and call_id in self._emitted_tool_starts:
-            return
-        name = self._display_tool_name(tool_name, call_id)
-        if call_id:
-            self._emitted_tool_starts.add(call_id)
-            if name:
-                self._tool_names_by_id[call_id] = name
-                self._last_tool_use_id_by_name[name] = call_id
+        name = self._display_name(tool_name)
         summary = tool_argument_summary(name, arguments)
         await callbacks.emit_event(
             _tool_event(
@@ -1011,12 +968,7 @@ class ClaudeAgentSession:
         if callbacks is None:
             return
         call_id = str(tool_use_id or "")
-        if call_id and call_id in self._emitted_tool_completes:
-            return
-        name = self._display_tool_name(tool_name, call_id)
-        if call_id:
-            self._emitted_tool_completes.add(call_id)
-        self._drop_pending_tool_use(call_id)
+        name = self._display_name(tool_name)
         summary = tool_result_summary(name, result) if succeeded else ""
         await callbacks.emit_event(
             _tool_event(
@@ -1032,10 +984,6 @@ class ClaudeAgentSession:
         output = bash_shell_output(result)
         if not output:
             return
-        shell_key = call_id or "bash"
-        if shell_key in self._emitted_shell_outputs:
-            return
-        self._emitted_shell_outputs.add(shell_key)
         await callbacks.emit_event(
             _tool_event(
                 harness_pb2.SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT,
@@ -1046,38 +994,56 @@ class ClaudeAgentSession:
             )
         )
 
-    async def _allow_after_pre_hook(self, tool_name: str, input_data: dict[str, Any], _context: Any) -> Any:
-        """can_use_tool gate; the PreToolUse hook already asked the sofa host."""
+    async def _allow_after_pre_hook(self, tool_name: str, input_data: dict[str, Any], context: Any) -> Any:
+        """can_use_tool gate forwarded on the PERMISSION observation channel."""
         sdk = _load_sdk()
-        if self._params.is_read_only and self._blocks_read_only(tool_name):
-            await self._release_registered_tool_call(tool_name, "read-only QC session blocks write tools")
-            return sdk.PermissionResultDeny(message="read-only QC session blocks write tools", interrupt=False)
-        return sdk.PermissionResultAllow(updated_input=input_data)
-
-    def _blocks_read_only(self, tool_name: str) -> bool:
-        base = restore_host_tool_name(tool_name)
-        # Host tools are sofa-side gated, so they are never blocked here.
-        if tool_name.startswith(HOST_TOOL_PREFIX) or base in self.runtime.host_tool_names:
-            return False
-        if base in WRITE_TOOL_NAMES or base in READ_ONLY_DENIED_TOOLS:
-            return True
-        if base.startswith("mcp__"):
-            allowed = {
-                str(name)
-                for name in self._params.harness_options.get("readonly_mcp_tools", []) or []
-            }
-            return base not in allowed
-        return False
+        if self._should_skip_hook(tool_name):
+            return sdk.PermissionResultAllow(updated_input=input_data)
+        callbacks = self._callbacks
+        if callbacks is None:
+            return sdk.PermissionResultAllow(updated_input=input_data)
+        display = self._display_name(tool_name)
+        tool_category, command_preview = classify_claude_tool(display, input_data)
+        tool_call_id = str(getattr(context, "tool_use_id", "") or "")
+        subagent_id = str(getattr(context, "agent_id", "") or "")
+        decision = await callbacks.pre_tool_use(
+            tool_call_id,
+            display,
+            self._hook_arguments_json(tool_name, input_data),
+            tool_category=tool_category,
+            command_preview=command_preview,
+            channel=harness_pb2.OBSERVATION_CHANNEL_PERMISSION,
+            subagent_id=subagent_id,
+        )
+        if not decision.allow:
+            return sdk.PermissionResultDeny(
+                message=self._scrubber.scrub(decision.deny_reason or "denied"),
+                interrupt=False,
+            )
+        updated: dict[str, Any] = input_data
+        if decision.modified_arguments_json:
+            try:
+                decoded = json.loads(decision.modified_arguments_json.decode("utf-8"))
+                if isinstance(decoded, dict):
+                    updated = decoded
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                pass
+        return sdk.PermissionResultAllow(updated_input=updated)
 
     def _should_skip_hook(self, tool_name: str) -> bool:
-        # Anti-double-interception: host tools are already sofa-side.
-        if tool_name.startswith(HOST_TOOL_PREFIX):
+        # Anti-double-interception: host tools are already routed to the host.
+        if self._namespace.is_host_tool(tool_name):
             return True
         return tool_name in self.runtime.host_tool_names
 
     # ---- client lifecycle ------------------------------------------------
     def _client_options(self) -> Any:
         options = self.runtime.options
+        if self._pending_resume_id:
+            options = copy.copy(options)
+            options.resume = self._pending_resume_id
+            options.session_id = None
+            options.fork_session = False
         sdk = _load_sdk()
         if self._client_factory is not None:
             return self._client_factory(options)
@@ -1096,12 +1062,23 @@ class ClaudeAgentSession:
             return self._client
         client = self._client_options()
         self._client = client
-        connect = getattr(client, "connect", None)
-        if connect is not None:
-            await connect()
-        elif hasattr(client, "__aenter__"):
-            await client.__aenter__()
+        try:
+            connect = getattr(client, "connect", None)
+            if connect is not None:
+                await connect()
+            elif hasattr(client, "__aenter__"):
+                await client.__aenter__()
+        except BaseException:
+            self._client = None
+            raise
+        self._pending_resume_id = None
         return client
+
+    async def drain_observations(self) -> None:
+        """Wait until every observation already read from the SDK is forwarded."""
+        queue = self._observation_queue
+        if queue is not None:
+            await queue.join()
 
     async def _probe_context_usage_once(self, client: Any) -> None:
         if self._context_usage_probed:
@@ -1157,18 +1134,21 @@ class ClaudeAgentSession:
             raise RuntimeError("session is closed")
         async with self._turn_lock:
             self._callbacks = callbacks
-            self._reset_tool_observability()
+            self._compaction_emitted = False
             if self._bridge is not None:
                 self._bridge.bind(callbacks)
             try:
                 client = await self._ensure_client()
                 await self._probe_context_usage_once(client)
                 await client.query(prompt)
+                self._has_started_session = True
                 return await self._consume(client, callbacks)
+            except asyncio.CancelledError:
+                await self.reset_after_abort()
+                raise
             finally:
                 self._callbacks = None
-                self._registered_tool_calls.clear()
-                self._reset_tool_observability()
+                self._compaction_emitted = False
                 if self._bridge is not None:
                     self._bridge.bind(None)
 
@@ -1177,13 +1157,44 @@ class ClaudeAgentSession:
         text_parts: list[str] = []
         message_id = ""
         usage: Any | None = None
-        async for message in client.receive_response():
+        # Host tool call IDs come from the SDK's own AssistantMessage ToolUseBlocks;
+        # Claude's ToolResultBlock carries no tool name, so origin is classified
+        # once per response stream instead of heuristically per result block.
+        host_tool_call_ids: set[str] = set()
+        observation_queue: asyncio.Queue[Callable[[], Awaitable[None]] | None] = asyncio.Queue()
+        observation_error: list[BaseException] = []
+
+        async def _observation_worker() -> None:
+            while True:
+                work = await observation_queue.get()
+                try:
+                    if work is None:
+                        return
+                    await work()
+                except asyncio.CancelledError:
+                    raise
+                except BaseException as exc:  # noqa: BLE001 - re-raised after drain
+                    if not observation_error:
+                        observation_error.append(exc)
+                finally:
+                    observation_queue.task_done()
+
+        async def _process(message: Any) -> None:
+            nonlocal message_id, usage, text_parts
             name = type(message).__name__
             if isinstance(message, sdk.StreamEvent):
                 await self._emit_stream_event(message, callbacks)
             elif isinstance(message, sdk.AssistantMessage):
                 message_id = message_id or f"msg-{uuid.uuid4().hex[:12]}"
-                is_subagent = getattr(message, "parent_tool_use_id", None) is not None
+                parent_tool_use_id = getattr(message, "parent_tool_use_id", None)
+                is_subagent = parent_tool_use_id is not None
+                if not is_subagent:
+                    await callbacks.emit_event(
+                        _event(
+                            harness_pb2.SESSION_EVENT_KIND_MODEL_STEP_STARTED,
+                            message_id=message_id,
+                        )
+                    )
                 for block in message.content:
                     if isinstance(block, sdk.TextBlock):
                         text_parts.append(block.text)
@@ -1198,18 +1209,29 @@ class ClaudeAgentSession:
                     elif _is_sdk_instance(block, sdk, "ToolUseBlock"):
                         block_id = str(getattr(block, "id", "") or "")
                         block_name = str(getattr(block, "name", "") or "")
-                        if is_subagent and block_name in READ_TOOL_NAMES and block_id:
-                            self._skipped_subagent_read_tool_ids.add(block_id)
-                        self._remember_pending_tool_use(block_id, restore_host_tool_name(block_name))
-                        await self._emit_tool_start(
-                            block_id, block_name, getattr(block, "input", {}) or {}
-                        )
+                        block_input = getattr(block, "input", {}) or {}
+                        display = self._display_name(block_name)
+                        if self._should_skip_hook(block_name):
+                            if block_id:
+                                host_tool_call_ids.add(block_id)
+                        else:
+                            tool_category, command_preview = classify_claude_tool(display, block_input)
+                            await callbacks.pre_tool_use(
+                                block_id,
+                                display,
+                                self._hook_arguments_json(block_name, block_input),
+                                tool_category=tool_category,
+                                command_preview=command_preview,
+                                channel=harness_pb2.OBSERVATION_CHANNEL_STREAM,
+                                subagent_id=str(parent_tool_use_id or ""),
+                            )
+                        await self._emit_tool_start(block_id, block_name, block_input)
                 if getattr(message, "usage", None):
                     usage = message.usage
-                if getattr(message, "parent_tool_use_id", None) is None:
+                if not is_subagent:
                     await self._maybe_emit_context_pressure(message, message_id, callbacks)
             elif _is_sdk_instance(message, sdk, "UserMessage"):
-                await self._consume_user_message(message)
+                await self._consume_user_message(message, callbacks, host_tool_call_ids)
             elif isinstance(message, sdk.ResultMessage):
                 if getattr(message, "usage", None):
                     usage = message.usage
@@ -1218,10 +1240,41 @@ class ClaudeAgentSession:
             elif _is_sdk_instance(message, sdk, "SystemMessage") or name == "SystemMessage":
                 if getattr(message, "subtype", "") == "compact_boundary":
                     await self._emit_compaction_completed()
-        if usage is not None:
-            await callbacks.emit_event(_usage_event(self._scrubber, usage))
-        final = self._scrubber.scrub("".join(text_parts))
-        return TurnOutcome(assistant_message_id=message_id, final_content=final)
+
+        worker_task = asyncio.get_running_loop().create_task(_observation_worker())
+        self._observation_queue = observation_queue
+        cancelled = False
+        try:
+            async for message in client.receive_response():
+                observation_queue.put_nowait(lambda item=message: _process(item))
+            await self.drain_observations()
+            if observation_error:
+                raise observation_error[0]
+            if usage is not None:
+                observation_queue.put_nowait(
+                    lambda: callbacks.emit_event(_usage_event(self._scrubber, usage))
+                )
+                await self.drain_observations()
+                if observation_error:
+                    raise observation_error[0]
+            final = self._scrubber.scrub("".join(text_parts))
+            return TurnOutcome(assistant_message_id=message_id, final_content=final)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            self._observation_queue = None
+            if cancelled:
+                worker_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await worker_task
+            else:
+                observation_queue.put_nowait(None)
+                with contextlib.suppress(BaseException):
+                    await observation_queue.join()
+                worker_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await worker_task
 
     async def _maybe_emit_context_pressure(
         self, message: Any, message_id: str, callbacks: TurnCallbacks
@@ -1247,37 +1300,49 @@ class ClaudeAgentSession:
             )
         )
 
-    async def _consume_user_message(self, message: Any) -> None:
+    async def _consume_user_message(
+        self,
+        message: Any,
+        callbacks: TurnCallbacks,
+        host_tool_call_ids: set[str] | None = None,
+    ) -> None:
         sdk = _load_sdk()
         tool_result_cls = getattr(sdk, "ToolResultBlock", None)
         content = getattr(message, "content", None)
         if tool_result_cls is None or not isinstance(content, (list, tuple)):
             return
-        is_subagent = getattr(message, "parent_tool_use_id", None) is not None
+        parent = getattr(message, "parent_tool_use_id", None)
+        host_ids = host_tool_call_ids if host_tool_call_ids is not None else set()
         for block in content:
             if not isinstance(block, tool_result_cls):
                 continue
             tool_use_id = str(getattr(block, "tool_use_id", "") or "")
-            tool_name = self._tool_names_by_id.get(tool_use_id, "")
-            if tool_use_id in self._skipped_subagent_read_tool_ids or (
-                is_subagent and tool_name in READ_TOOL_NAMES
-            ):
-                self._skipped_subagent_read_tool_ids.discard(tool_use_id)
-                self._drop_pending_tool_use(tool_use_id)
-                continue
+            tool_name = str(getattr(block, "tool_name", "") or "")
             value = getattr(block, "content", None)
-            if getattr(block, "is_error", False):
+            is_error = bool(getattr(block, "is_error", False))
+            error_text = tool_result_content_text(value) or "tool failed"
+            if tool_use_id not in host_ids:
+                # v2 forbids PreToolUse/PostToolUse for registered host tools.
+                await callbacks.post_tool_use(
+                    tool_use_id,
+                    self._display_name(tool_name),
+                    not is_error,
+                    self._scrubber.scrub(error_text) if is_error else "",
+                    channel=harness_pb2.OBSERVATION_CHANNEL_STREAM,
+                    subagent_id=str(parent or ""),
+                )
+            if is_error:
                 await self._emit_tool_complete(
                     tool_use_id,
-                    self._tool_names_by_id.get(tool_use_id, ""),
+                    tool_name,
                     None,
                     succeeded=False,
-                    error_message=tool_result_content_text(value) or "tool failed",
+                    error_message=error_text,
                 )
             else:
                 await self._emit_tool_complete(
                     tool_use_id,
-                    self._tool_names_by_id.get(tool_use_id, ""),
+                    tool_name,
                     value,
                     succeeded=True,
                 )
@@ -1311,6 +1376,17 @@ class ClaudeAgentSession:
             with contextlib.suppress(Exception):
                 await client.interrupt()
 
+    async def reset_after_abort(self) -> None:
+        """Discard the interrupted SDK client so the next turn starts fresh."""
+        client = self._client
+        self._client = None
+        if client is not None:
+            await _disconnect_client(client)
+        if self._has_started_session:
+            # Reestablish on the same persisted transcript so history survives
+            # the abort while the stale terminal message cannot satisfy a turn.
+            self._pending_resume_id = self.session_id
+
     async def resume(self) -> None:
         # The SDK resumes through options.resume; a live client keeps its thread.
         return None
@@ -1323,40 +1399,25 @@ class ClaudeAgentSession:
         client = self._client
         self._client = None
         if client is not None:
-            for method_name in ("disconnect", "close", "__aexit__"):
-                method = getattr(client, method_name, None)
-                if method is None:
-                    continue
-                closed = False
-                with contextlib.suppress(Exception):
-                    result = method(None, None, None) if method_name == "__aexit__" else method()
-                    if asyncio.iscoroutine(result):
-                        await result
-                    closed = True
-                if closed:
-                    break
+            await _disconnect_client(client)
         if self._proxy is not None:
             await self._proxy.aclose()
             self._proxy = None
 
 
-def _deny_hook(tool_name: str, reason: str) -> dict[str, Any]:
-    return {
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "deny",
-            "permissionDecisionReason": reason,
-        }
-    }
-
-
-def _allow_hook() -> dict[str, Any]:
-    return {
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "allow",
-        }
-    }
+async def _disconnect_client(client: Any) -> None:
+    for method_name in ("disconnect", "close", "__aexit__"):
+        method = getattr(client, method_name, None)
+        if method is None:
+            continue
+        closed = False
+        with contextlib.suppress(Exception):
+            result = method(None, None, None) if method_name == "__aexit__" else method()
+            if asyncio.iscoroutine(result):
+                await result
+            closed = True
+        if closed:
+            break
 
 
 def _event(

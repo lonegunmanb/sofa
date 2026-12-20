@@ -8,12 +8,14 @@ import os
 import signal
 import sys
 
-from sofa_harness_claude.handshake import (
+from nib_harness_sdk import (
     HandshakeError,
     configure_stderr_logging,
     prepare_handshake,
+    scrub_plugin_env,
     start_grpc_server,
 )
+
 from sofa_harness_claude.sdk_backend import ClaudeAgentBackend
 from sofa_harness_claude.servicer import AgentHarnessServicer
 
@@ -36,11 +38,10 @@ def harden_process() -> None:
 
 def scrub_ambient_env() -> None:
     """Drop ambient Anthropic/Claude state so the host process cannot leak in."""
-    prefixes = ("ANTHROPIC_", "CLAUDE_", "PLUGIN_")
-    exact = {"SOFA_HARNESS_PLUGIN"}
+    prefixes = ("ANTHROPIC_", "CLAUDE_")
     for key in list(os.environ.keys()):
         upper = key.upper()
-        if upper in exact or any(upper.startswith(prefix) for prefix in prefixes):
+        if any(upper.startswith(prefix) for prefix in prefixes):
             os.environ.pop(key, None)
 
 
@@ -54,6 +55,7 @@ async def _serve() -> int:
         return 1
     # Only scrub once the handshake values are captured: the go-plugin cookie and
     # protocol version list arrive in the same environment this drops.
+    scrub_plugin_env()
     scrub_ambient_env()
 
     servicer = AgentHarnessServicer(backend=ClaudeAgentBackend())

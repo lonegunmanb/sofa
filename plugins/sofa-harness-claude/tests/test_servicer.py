@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from sofa.harness.v1 import harness_pb2
+from nib_harness_sdk import harness_pb2
 
 from sofa_harness_claude.backend import (
     AuthenticationError,
@@ -103,7 +103,7 @@ async def test_capabilities_declare_anthropic_and_no_mcp_resources():
 
     assert caps.harness_name == "claude"
     assert caps.harness_version == "9.9.9"
-    assert caps.protocol_version == 1
+    assert caps.protocol_version == 2
     assert list(caps.supported_provider_types) == ["anthropic"]
     assert caps.supports_session_resume is True
     assert caps.supports_session_fork is True
@@ -112,6 +112,21 @@ async def test_capabilities_declare_anthropic_and_no_mcp_resources():
     assert caps.supports_skills is True
     assert caps.deny_feedback_mode == harness_pb2.DENY_FEEDBACK_MODE_INLINE
     assert caps.supports_post_tool_context is True
+
+
+@pytest.mark.asyncio
+async def test_capabilities_publish_the_full_claude_builtin_manifest():
+    servicer = AgentHarnessServicer(backend=ScriptedFakeBackend())
+    caps = await servicer.GetCapabilities(harness_pb2.GetCapabilitiesRequest(), None)
+    tools = {tool.name: tool for tool in caps.builtin_tools}
+
+    assert len(tools) >= 33
+    assert "Read" in tools and tools["Read"].category == harness_pb2.TOOL_CATEGORY_READ
+    assert tools["Read"].path_arg_keys == ["file_path"]
+    assert "Bash" in tools and tools["Bash"].category == harness_pb2.TOOL_CATEGORY_EXEC
+    assert "Write" in tools and tools["Write"].category == harness_pb2.TOOL_CATEGORY_WRITE
+    assert "Task" in tools and tools["Task"].category == harness_pb2.TOOL_CATEGORY_META
+    assert all(tool.expects_stream_start is False for tool in tools.values())
 
 
 @pytest.mark.asyncio
@@ -354,7 +369,7 @@ class _ClaudePostToolHookSession:
 
 
 @pytest.mark.asyncio
-async def test_run_turn_awaits_post_tool_ack_before_publishing_completion_event():
+async def test_run_turn_awaits_post_tool_ack_before_finishing_turn():
     session = _ClaudePostToolHookSession()
     servicer = _servicer_with(session)
 
@@ -366,13 +381,8 @@ async def test_run_turn_awaits_post_tool_ack_before_publishing_completion_event(
 
     payloads = [frame.WhichOneof("payload") for frame in frames]
     ack_index = payloads.index("post_tool_use")
-    complete_index = next(
-        index
-        for index, frame in enumerate(frames)
-        if frame.WhichOneof("payload") == "event"
-        and frame.event.kind == harness_pb2.SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE
-    )
-    assert ack_index < complete_index
+    result_index = payloads.index("turn_result")
+    assert ack_index < result_index
     assert session.hook_output == {
         "hookSpecificOutput": {
             "hookEventName": "PostToolUse",
@@ -633,3 +643,247 @@ async def test_open_session_maps_a_session_not_found_fork_to_404():
 
     assert response.error.category == harness_pb2.ERROR_CATEGORY_SESSION_NOT_FOUND
     assert response.error.http_status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_run_turn_answers_leading_idle_flush_and_closes_cleanly():
+    servicer = AgentHarnessServicer(backend=ScriptedFakeBackend())
+    flush = harness_pb2.HostTurnFrame(
+        flush_request=harness_pb2.FlushRequest(flush_id="flush-idle-1")
+    )
+
+    frames = [frame async for frame in servicer.RunTurn(_single_frame_requests(flush), None)]
+
+    assert len(frames) == 1
+    assert frames[0].WhichOneof("payload") == "flush_ack"
+    assert frames[0].flush_ack.flush_id == "flush-idle-1"
+
+
+@pytest.mark.asyncio
+async def test_run_turn_accepts_a_leading_flush_before_start_turn():
+    servicer = AgentHarnessServicer(backend=ScriptedFakeBackend())
+    response = await servicer.OpenSession(harness_pb2.OpenSessionRequest(), None)
+
+    flush = harness_pb2.HostTurnFrame(
+        flush_request=harness_pb2.FlushRequest(flush_id="flush-lead-1")
+    )
+    frames = [
+        frame
+        async for frame in servicer.RunTurn(
+            _single_frame_requests(flush, _start_frame(response.session_id)), None
+        )
+    ]
+
+    assert frames[0].WhichOneof("payload") == "flush_ack"
+    assert frames[0].flush_ack.flush_id == "flush-lead-1"
+    result = _result_of(frames)
+    assert result.error.category == harness_pb2.ERROR_CATEGORY_UNSPECIFIED
+    assert result.final_content == "fake:hello"
+
+
+@pytest.mark.asyncio
+async def test_abort_then_new_turn_on_same_session_uses_fresh_sdk_client():
+    import claude_agent_sdk as sdk
+
+    from conftest import open_params
+    from sofa_harness_claude.scrub import Scrubber
+    from sofa_harness_claude.sdk_backend import ClaudeAgentSession
+
+    first_started = asyncio.Event()
+    clients = []
+    options_seen = []
+
+    class _BlockedClient:
+        def __init__(self):
+            self.queries = []
+            self.interrupted = False
+            self.disconnected = False
+
+        async def query(self, prompt):
+            self.queries.append(prompt)
+
+        async def receive_response(self):
+            first_started.set()
+            await asyncio.sleep(3600)
+            yield None
+
+        async def interrupt(self):
+            self.interrupted = True
+
+        async def disconnect(self):
+            self.disconnected = True
+
+    class _FreshClient:
+        def __init__(self):
+            self.queries = []
+
+        async def query(self, prompt):
+            self.queries.append(prompt)
+
+        async def receive_response(self):
+            yield sdk.AssistantMessage(
+                content=[sdk.TextBlock(text="fresh-second-turn")], model="claude-test"
+            )
+
+        async def interrupt(self):
+            pass
+
+        async def disconnect(self):
+            pass
+
+    def factory(options):
+        options_seen.append(options)
+        client = _BlockedClient() if not clients else _FreshClient()
+        clients.append(client)
+        return client
+
+    runtime = type(
+        "Runtime",
+        (),
+        {
+            "options": sdk.ClaudeAgentOptions(model="claude-test"),
+            "host_tool_names": {},
+            "bridge": None,
+            "reported_window_tokens": 0,
+            "effective_auto_compact_limit": 0,
+        },
+    )()
+    session = ClaudeAgentSession(
+        "sess-abort",
+        open_params(session_id="sess-abort"),
+        runtime,
+        client_factory=factory,
+        scrubber=Scrubber(),
+    )
+    servicer = AgentHarnessServicer(backend=ScriptedFakeBackend())
+    servicer._sessions["sess-abort"] = _managed(session)
+
+    async def requests():
+        yield _start_frame("sess-abort", "turn-1", "first")
+        await asyncio.sleep(3600)
+
+    frames = []
+    stream = servicer.RunTurn(requests(), None)
+    pump = asyncio.create_task(_collect(stream, frames))
+    await asyncio.wait_for(first_started.wait(), timeout=5)
+    abort = await servicer.AbortTurn(
+        harness_pb2.AbortTurnRequest(session_id="sess-abort", turn_id="turn-1"), None
+    )
+    assert abort.error.category == harness_pb2.ERROR_CATEGORY_UNSPECIFIED
+    await asyncio.wait_for(pump, timeout=5)
+    first_result = _result_of(frames)
+    assert first_result.turn_id == "turn-1"
+    assert first_result.final_content == ""
+    assert clients[0].interrupted is True
+    assert clients[0].disconnected is True
+
+    frames_two = await _drive_turn(servicer, _start_frame("sess-abort", "turn-2", "second"))
+    second_result = _result_of(frames_two)
+    assert second_result.final_content == "fresh-second-turn"
+    assert len(clients) == 2
+    assert clients[1].queries == ["second"]
+    assert options_seen[1].resume == "sess-abort"
+    assert options_seen[1].session_id is None
+
+
+@pytest.mark.asyncio
+async def test_flush_request_waits_for_second_tool_observation_before_ack():
+    import claude_agent_sdk as sdk
+
+    from conftest import open_params
+    from sofa_harness_claude.scrub import Scrubber
+    from sofa_harness_claude.sdk_backend import ClaudeAgentSession
+
+    class _TwoToolClient:
+        async def query(self, prompt):
+            pass
+
+        async def receive_response(self):
+            yield sdk.AssistantMessage(
+                content=[
+                    sdk.ToolUseBlock(id="toolu_one", name="Bash", input={"command": "one"}),
+                    sdk.ToolUseBlock(id="toolu_two", name="Bash", input={"command": "two"}),
+                ],
+                model="claude-test",
+            )
+
+        async def interrupt(self):
+            pass
+
+        async def disconnect(self):
+            pass
+
+    runtime = type(
+        "Runtime",
+        (),
+        {
+            "options": sdk.ClaudeAgentOptions(model="claude-test"),
+            "host_tool_names": {},
+            "bridge": None,
+            "reported_window_tokens": 0,
+            "effective_auto_compact_limit": 0,
+        },
+    )()
+    session = ClaudeAgentSession(
+        "sess-flush",
+        open_params(session_id="sess-flush"),
+        runtime,
+        client_factory=lambda _options: _TwoToolClient(),
+        scrubber=Scrubber(),
+    )
+    servicer = AgentHarnessServicer(backend=ScriptedFakeBackend())
+    servicer._sessions["sess-flush"] = _managed(session)
+
+    outbound: asyncio.Queue = asyncio.Queue()
+    frames: list[harness_pb2.PluginTurnFrame] = []
+
+    async def requests():
+        yield _start_frame("sess-flush", "turn-1", "run")
+        sent_flush = False
+        pre_seen = 0
+        while True:
+            frame = await outbound.get()
+            if frame is None:
+                return
+            which = frame.WhichOneof("payload")
+            if which == "pre_tool_use":
+                request = frame.pre_tool_use
+                pre_seen += 1
+                yield harness_pb2.HostTurnFrame(
+                    pre_tool_use_decision=harness_pb2.PreToolUseDecision(
+                        hook_call_id=request.hook_call_id, allow=True
+                    )
+                )
+                if pre_seen == 1 and not sent_flush:
+                    sent_flush = True
+                    yield harness_pb2.HostTurnFrame(
+                        flush_request=harness_pb2.FlushRequest(flush_id="flush-during-tools")
+                    )
+            elif which == "post_tool_use":
+                yield harness_pb2.HostTurnFrame(
+                    post_tool_use_ack=harness_pb2.PostToolUseAck(
+                        hook_call_id=frame.post_tool_use.hook_call_id
+                    )
+                )
+            elif which == "turn_result":
+                return
+
+    async for frame in servicer.RunTurn(requests(), None):
+        frames.append(frame)
+        await outbound.put(frame)
+    await outbound.put(None)
+
+    pre_frames = [
+        (index, frame.pre_tool_use)
+        for index, frame in enumerate(frames)
+        if frame.WhichOneof("payload") == "pre_tool_use"
+    ]
+    assert [request.tool_call_id for _, request in pre_frames[:2]] == [
+        "toolu_one",
+        "toolu_two",
+    ]
+    ack_indices = [
+        index for index, frame in enumerate(frames) if frame.WhichOneof("payload") == "flush_ack"
+    ]
+    assert len(ack_indices) == 1
+    assert pre_frames[1][0] < ack_indices[0]

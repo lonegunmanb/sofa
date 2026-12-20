@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from sofa.harness.v1 import harness_pb2
+from nib_harness_sdk import harness_pb2
 
 from sofa_harness_claude.utf8_guard import sanitize_utf8
 
@@ -40,6 +40,7 @@ class SessionOpenParams:
     fork_from_session_id: str = ""
     context_window_tokens: int = 0
     auto_compact_token_limit: int = 0
+    host_tool_namespace: str = ""
 
     @property
     def is_read_only(self) -> bool:
@@ -71,10 +72,23 @@ class TurnCallbacks(Protocol):
         *,
         tool_category: int = harness_pb2.TOOL_CATEGORY_UNSPECIFIED,
         command_preview: str = "",
+        channel: int = harness_pb2.OBSERVATION_CHANNEL_HOOK,
+        subagent_id: str = "",
     ) -> harness_pb2.PreToolUseDecision: ...
 
     async def post_tool_use(
-        self, tool_call_id: str, tool_name: str, succeeded: bool, error_message: str
+        self,
+        tool_call_id: str,
+        tool_name: str,
+        succeeded: bool,
+        error_message: str,
+        *,
+        channel: int = harness_pb2.OBSERVATION_CHANNEL_HOOK,
+        subagent_id: str = "",
+        arguments_json: bytes = b"",
+        command_preview: str = "",
+        exit_code: int = 0,
+        has_exit_code: bool = False,
     ) -> str: ...
 
 
