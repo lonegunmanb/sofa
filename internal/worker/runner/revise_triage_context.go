@@ -1,0 +1,252 @@
+package runner
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/lonegunmanb/sofa/internal/session"
+	"github.com/lonegunmanb/sofa/nib/redact"
+)
+
+const (
+	reviseTriageDowngradeAction = "downgrade_to_nit"
+	reviseTriageSummaryLineMax  = 160
+	reviseTriageReasonMax       = 512
+	reviseTriageOpenedLimit     = 4
+)
+
+// ReviseTriageDowngradedIssue records a blocker adjudicated as a non-blocking nit by
+// revise_triage so later QC rounds cannot resurrect it under an old or new ID.
+type ReviseTriageDowngradedIssue struct {
+	ID     string
+	Code   string
+	Path   string
+	Reason string
+}
+
+func isTriageDowngradeEntry(entry session.QCNegotiationEntry) bool {
+	return strings.EqualFold(strings.TrimSpace(entry.Actor), reviseTriageAuditActor) &&
+		strings.EqualFold(strings.TrimSpace(entry.Action), reviseTriageDowngradeAction)
+}
+
+func triageRoundInScope(entryRound, currentRound int) bool {
+	if entryRound <= 0 || currentRound <= 0 {
+		return true
+	}
+	return entryRound < currentRound
+}
+
+func issueOpenedRound(issue session.QCIssue) int {
+	if issue.OpenedRound > 0 {
+		return issue.OpenedRound
+	}
+	return 1
+}
+
+func triageDowngradedIssuesFromLedger(ledger *session.QCLedger, currentRound int, redactor *redact.Redactor) []ReviseTriageDowngradedIssue {
+	if ledger == nil {
+		return nil
+	}
+	issues := ledger.AllIssues()
+	records := make([]ReviseTriageDowngradedIssue, 0)
+	indices := make(map[string]int)
+	for _, rawIssue := range issues {
+		issue := scrubIssueForTriage(rawIssue, redactor)
+		for _, entry := range issue.NegotiationHistory {
+			if !isTriageDowngradeEntry(entry) || !triageRoundInScope(entry.Round, currentRound) {
+				continue
+			}
+			record := ReviseTriageDowngradedIssue{
+				ID:     strings.TrimSpace(issue.ID),
+				Code:   strings.TrimSpace(issue.Code),
+				Path:   strings.TrimSpace(issue.Path),
+				Reason: sanitizeTriageNoticeField(entry.Rationale, reviseTriageReasonMax),
+			}
+			if idx, ok := indices[record.ID]; ok {
+				records[idx] = record
+				continue
+			}
+			indices[record.ID] = len(records)
+			records = append(records, record)
+		}
+	}
+	return records
+}
+
+func formatTriageAntiResurrectionNotice(records []ReviseTriageDowngradedIssue) string {
+	if len(records) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("## Binding Anti-Resurrection Notice\n\n")
+	b.WriteString("The following issues were adjudicated as non-blocking `nit` by `revise_triage`. They MUST NOT be re-escalated to `blocker`, neither under the same ID nor re-filed under a new ID:\n")
+	for _, record := range records {
+		fmt.Fprintf(&b, "- %s", record.ID)
+		if record.Code != "" {
+			fmt.Fprintf(&b, " [%s]", record.Code)
+		}
+		if record.Path != "" {
+			fmt.Fprintf(&b, " (path: %s)", record.Path)
+		}
+		if record.Reason != "" {
+			fmt.Fprintf(&b, " — reason: %s", record.Reason)
+		}
+		b.WriteByte('\n')
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func formatPriorQCRoundsForTriage(ledger *session.QCLedger, currentRound int, redactor *redact.Redactor) string {
+	if ledger == nil || currentRound <= 1 {
+		return ""
+	}
+	issues := ledger.AllIssues()
+	if len(issues) == 0 {
+		return ""
+	}
+	lines := make([]string, 0, currentRound-1)
+	for round := 1; round < currentRound; round++ {
+		if line, ok := formatPriorQCRoundLine(issues, round, redactor); ok {
+			lines = append(lines, line)
+		}
+	}
+	return joinPriorRoundLinesWithinBudget(lines, reviseTriagePriorQCRoundsMaxBytes)
+}
+
+// scrubIssueForTriage redacts every free-text field before whitespace normalization,
+// per-issue clipping, or round selection so a credential spanning a clip boundary can
+// never survive as an unmatched fragment.
+func scrubIssueForTriage(issue session.QCIssue, redactor *redact.Redactor) session.QCIssue {
+	if redactor == nil {
+		return issue
+	}
+	issue.Code = redactor.Scrub(issue.Code)
+	issue.Message = redactor.Scrub(issue.Message)
+	issue.Path = redactor.Scrub(issue.Path)
+	issue.Evidence = redactor.Scrub(issue.Evidence)
+	issue.RepairHint = redactor.Scrub(issue.RepairHint)
+	issue.RealisticTrigger = redactor.Scrub(issue.RealisticTrigger)
+	issue.ResolutionEvidence = redactor.Scrub(issue.ResolutionEvidence)
+	if len(issue.NegotiationHistory) > 0 {
+		history := make([]session.QCNegotiationEntry, len(issue.NegotiationHistory))
+		copy(history, issue.NegotiationHistory)
+		for i := range history {
+			history[i].Rationale = redactor.Scrub(history[i].Rationale)
+		}
+		issue.NegotiationHistory = history
+	}
+	return issue
+}
+
+// issueResolvedByRound reconstructs whether an issue was closed as of the given round.
+// Legacy snapshots persisted before ResolvedRound existed carry Resolved=true with
+// ResolvedRound==0; those are treated explicitly as resolved for every round.
+func issueResolvedByRound(issue session.QCIssue, round int) bool {
+	if issue.ResolvedRound > 0 {
+		return issue.ResolvedRound <= round
+	}
+	return issue.Resolved
+}
+
+func formatPriorQCRoundLine(issues []session.QCIssue, round int, redactor *redact.Redactor) (string, bool) {
+	openIDs, closedIDs, downgradedIDs := make([]string, 0), make([]string, 0), make([]string, 0)
+	openedSummaries := make([]string, 0)
+	for _, rawIssue := range issues {
+		issue := scrubIssueForTriage(rawIssue, redactor)
+		opened := issueOpenedRound(issue)
+		if opened > round {
+			continue
+		}
+		downgraded := issueTriageDowngradedBy(issue, round)
+		switch {
+		case issueResolvedByRound(issue, round):
+			closedIDs = append(closedIDs, issue.ID)
+		case downgraded:
+			downgradedIDs = append(downgradedIDs, issue.ID)
+		default:
+			openIDs = append(openIDs, issue.ID)
+		}
+		if opened == round {
+			openedSummaries = append(openedSummaries, summarizeTriageIssue(issue))
+		}
+	}
+	if len(openIDs) == 0 && len(closedIDs) == 0 && len(downgradedIDs) == 0 && len(openedSummaries) == 0 {
+		return "", false
+	}
+	summary := "no new issues opened"
+	if len(openedSummaries) > 0 {
+		summary = compactOpenedSummaries(openedSummaries)
+	}
+	line := fmt.Sprintf("Round %d: open=[%s] closed=[%s] triage_downgraded=[%s] summary=%s",
+		round, strings.Join(openIDs, ","), strings.Join(closedIDs, ","), strings.Join(downgradedIDs, ","), summary)
+	return line, true
+}
+
+func compactOpenedSummaries(summaries []string) string {
+	if len(summaries) <= reviseTriageOpenedLimit {
+		return strings.Join(summaries, "; ")
+	}
+	kept := strings.Join(summaries[:reviseTriageOpenedLimit], "; ")
+	return fmt.Sprintf("%s (+%d more)", kept, len(summaries)-reviseTriageOpenedLimit)
+}
+
+// joinPriorRoundLinesWithinBudget keeps the newest prior rounds when the full
+// ledger exceeds the triage context budget, preserving chronological order.
+func joinPriorRoundLinesWithinBudget(lines []string, maxBytes int) string {
+	if len(lines) == 0 {
+		return ""
+	}
+	selected := make([]string, 0, len(lines))
+	total := 0
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := lines[i]
+		if len(selected) == 0 && len(line) > maxBytes {
+			line = truncateUTF8Bytes(line, maxBytes)
+		}
+		add := len(line)
+		if len(selected) > 0 {
+			add++
+		}
+		if total+add > maxBytes {
+			break
+		}
+		selected = append(selected, line)
+		total += add
+	}
+	for i, j := 0, len(selected)-1; i < j; i, j = i+1, j-1 {
+		selected[i], selected[j] = selected[j], selected[i]
+	}
+	return strings.Join(selected, "\n")
+}
+
+func issueTriageDowngradedBy(issue session.QCIssue, round int) bool {
+	for _, entry := range issue.NegotiationHistory {
+		if !isTriageDowngradeEntry(entry) {
+			continue
+		}
+		if entry.Round <= 0 || entry.Round <= round {
+			return true
+		}
+	}
+	return false
+}
+
+func summarizeTriageIssue(issue session.QCIssue) string {
+	summary := strings.TrimSpace(issue.Code)
+	message := sanitizeTriageNoticeField(issue.Message, reviseTriageSummaryLineMax)
+	switch {
+	case summary != "" && message != "":
+		summary = summary + ": " + message
+	case message != "":
+		summary = message
+	}
+	if issue.Path != "" {
+		summary = summary + " (" + strings.TrimSpace(issue.Path) + ")"
+	}
+	return truncateUTF8Bytes(summary, reviseTriageSummaryLineMax)
+}
+
+func sanitizeTriageNoticeField(value string, maxBytes int) string {
+	cleaned := strings.Join(strings.Fields(value), " ")
+	return truncateUTF8Bytes(cleaned, maxBytes)
+}

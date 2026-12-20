@@ -505,6 +505,15 @@ func nonEmptyStringExpression(value string) (string, bool) {
 	return strconv.Quote(value), true
 }
 
+// literalStringExpression renders value as an HCL quoted string literal, escaping
+// template interpolation and directive markers so literal text round-trips.
+func literalStringExpression(value string) (string, bool) {
+	if strings.TrimSpace(value) == "" {
+		return "", false
+	}
+	return string(hclwrite.TokensForValue(cty.StringVal(value)).Bytes()), true
+}
+
 func stringListExpression(values []string, declared bool) (string, bool) {
 	if len(values) == 0 {
 		if !declared {
@@ -682,6 +691,13 @@ func writeShardReviseTriage(body *strings.Builder, rt *workerspec.QCReviseTriage
 	}
 	if expression, ok := nonEmptyStringExpression(rt.ReasoningEffort); ok {
 		fmt.Fprintf(body, "      reasoning_effort = %s\n", expression)
+	}
+	if rt.GuidanceSensitive {
+		// Never disclose a sensitive guidance value in exported HCL; reference the
+		// self snapshot which carries the marked value.
+		body.WriteString("      guidance = self.qc.revise_triage.guidance # sensitive\n")
+	} else if expression, ok := literalStringExpression(rt.Guidance); ok {
+		fmt.Fprintf(body, "      guidance = %s\n", expression)
 	}
 	timeout := strings.TrimSpace(rt.Timeout)
 	if timeout == "" {

@@ -1884,7 +1884,7 @@ func decodeQCReviseTriageValue(raw cty.Value, scope string, allowUnknown bool) (
 		if count > 1 {
 			return nil, fmt.Errorf("%s qc supports at most one revise_triage block", scope)
 		}
-		return decodeQCReviseTriageValue(unmarked.Index(cty.NumberIntVal(0)), scope, allowUnknown)
+		return decodeQCReviseTriageValue(raw.Index(cty.NumberIntVal(0)), scope, allowUnknown)
 	case unmarked.Type().IsObjectType() || unmarked.Type().IsMapType():
 		return decodeQCReviseTriageObject(unmarked, raw, scope, allowUnknown)
 	default:
@@ -1898,10 +1898,9 @@ func decodeQCReviseTriageValue(raw cty.Value, scope string, allowUnknown bool) (
 func decodeQCReviseTriageObject(unmarked, raw cty.Value, scope string, allowUnknown bool) (*workerspec.QCReviseTriageSpec, error) {
 	spec := workerspec.DefaultQCReviseTriageSpec()
 	if unmarked.IsKnown() {
-		unmarkedRaw, _ := raw.UnmarkDeep()
 		spec.ModelProvider = defaultNullObject(attrOrNil(raw, "model_provider"))
 		spec.ModelProviderSet = readBoolAttr(raw, "model_provider_set", hasAttr(raw, "model_provider"))
-		if err := applyQCReviseTriageFields(unmarkedRaw, spec, scope); err != nil {
+		if err := applyQCReviseTriageFields(raw, spec, scope); err != nil {
 			return nil, err
 		}
 	}
@@ -1950,6 +1949,12 @@ func applyQCReviseTriageFields(raw cty.Value, spec *workerspec.QCReviseTriageSpe
 		return err
 	} else if ok {
 		spec.MaxOutputTokens = tokens
+	}
+	if guidance, ok, err := optionalQCReviseTriageString(raw, "guidance", scope); err != nil {
+		return err
+	} else if ok {
+		spec.Guidance = guidance
+		spec.GuidanceSensitive = raw.GetAttr("guidance").HasMarkDeep(golden.SensitiveMark)
 	}
 	return nil
 }

@@ -1292,12 +1292,17 @@ func reviseTriageSelfValue(rt *workerspec.QCReviseTriageSpec) cty.Value {
 	if tokens == 0 {
 		tokens = workerspec.DefaultReviseTriageMaxOutputTokens
 	}
+	guidance := cty.StringVal(rt.Guidance)
+	if rt.GuidanceSensitive {
+		guidance = guidance.Mark(golden.SensitiveMark)
+	}
 	return cty.ObjectVal(map[string]cty.Value{
 		"model_provider":    selfValueOrNull(rt.ModelProvider),
 		"model":             cty.StringVal(rt.Model),
 		"reasoning_effort":  cty.StringVal(rt.ReasoningEffort),
 		"timeout":           cty.StringVal(timeout),
 		"max_output_tokens": cty.NumberIntVal(int64(tokens)),
+		"guidance":          guidance,
 	})
 }
 

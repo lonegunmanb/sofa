@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/lonegunmanb/golden"
 	"github.com/lonegunmanb/sofa/internal/config"
+	coreplan "github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/stretchr/testify/require"
 )
 
@@ -208,4 +210,45 @@ func TestPlanQCReviseTriageDisabledAndOwnProviderExport(t *testing.T) {
 		}
 		t.Fatal("worker.w missing")
 	})
+}
+
+func TestPlanQCReviseTriageSensitiveGuidanceRedactedInDisplay(t *testing.T) {
+	t.Parallel()
+	const secret = "SYNTH_GUIDANCE_SECRET_XYZ"
+	provider := `model_provider "openai" {
+  type     = "openai"
+  endpoint = "https://api.openai.com/v1"
+}`
+	hcl := `variable "triage_policy" {
+  type      = string
+  default   = "` + secret + `"
+  sensitive = true
+}
+` + reviseTriageFixture(provider, "", `criteria = { ok = "yes" }
+    revise_triage {
+      model_provider = model_provider.openai
+      guidance       = var.triage_policy
+    }`)
+	cfg, err := runReviseTriagePlanFixture(t, hcl)
+	require.NoError(t, err)
+	exported, err := cfg.ExportPlan(ExportOptions{})
+	require.NoError(t, err)
+
+	found := false
+	for _, node := range exported.Nodes() {
+		if node.Address != "worker.w" {
+			continue
+		}
+		found = true
+		guidance := node.Config.GetAttr("qc").GetAttr("revise_triage").GetAttr("guidance")
+		require.True(t, guidance.HasMarkDeep(golden.SensitiveMark))
+		unmarked, _ := guidance.UnmarkDeep()
+		require.Equal(t, secret, unmarked.AsString())
+	}
+	require.True(t, found, "worker.w missing")
+
+	display, err := coreplan.Display(exported)
+	require.NoError(t, err)
+	require.NotContains(t, display, secret)
+	require.Contains(t, display, "<sensitive>")
 }

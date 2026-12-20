@@ -80,7 +80,6 @@ func (r *WorkerRunner) runReviseTriageGate(ctx context.Context, st *runState, qc
 	}
 	triageCtx, cancel := context.WithTimeout(ctx, cfg.timeout)
 	defer cancel()
-	redactor := SecretRedactorFromContext(ctx)
 	assessment, err := r.deps.ReviseTriage.Complete(triageCtx, ReviseTriageRequest{
 		Provider:        cfg.provider,
 		Model:           cfg.settings.Model,
@@ -88,16 +87,7 @@ func (r *WorkerRunner) runReviseTriageGate(ctx context.Context, st *runState, qc
 		MaxOutputTokens: cfg.settings.MaxOutputTokens,
 		Timeout:         cfg.timeout,
 		LookupEnv:       st.cfg.lookupEnv,
-		Input: ReviseTriagePromptInput{
-			TaskGoal:            st.cfg.initialPrompt,
-			QCPrompt:            st.req.QCPrompt,
-			QCCriteria:          cloneReviseTriageCriteria(st.qcCriteria),
-			GatekeeperSummary:   formatGatekeeperPassSummary(st.gatekeeperResults),
-			WorkerSummary:       scrubReviseTriageField(redactor, collectReviseTriageWorkerSummary(st)),
-			GitDiffSummary:      scrubReviseTriageField(redactor, r.collectReviseTriageGitDiff(ctx, st, blockers)),
-			PriorHumanDecisions: scrubReviseTriageField(redactor, collectReviseTriagePriorHumanDecisions(st)),
-			Issues:              blockers,
-		},
+		Input:           r.buildReviseTriageInput(ctx, st, cfg, blockers),
 	})
 	if err != nil {
 		if parentErr := ctx.Err(); parentErr != nil {
@@ -140,6 +130,31 @@ func (r *WorkerRunner) runReviseTriageGate(ctx context.Context, st *runState, qc
 	}
 	st.emitQCVerdictSummary(qcRes.Verdict, st.qcLedger.OpenIssuesSnapshot())
 	return reviseTriageGateResult{emitted: true}, nil
+}
+
+func (r *WorkerRunner) buildReviseTriageInput(ctx context.Context, st *runState, cfg reviseTriageGateConfig, blockers []session.QCIssue) ReviseTriagePromptInput {
+	redactor := SecretRedactorFromContext(ctx)
+	priorQCRounds := ""
+	if st.qcRound >= 2 {
+		priorQCRounds = capReviseTriageField(redactor, formatPriorQCRoundsForTriage(st.qcLedger, st.qcRound, redactor), reviseTriagePriorQCRoundsMaxBytes)
+	}
+	issues := make([]session.QCIssue, 0, len(blockers))
+	for _, blocker := range blockers {
+		issues = append(issues, scrubIssueForTriage(blocker, redactor))
+	}
+	return ReviseTriagePromptInput{
+		Round:               st.qcRound,
+		TaskGoal:            st.cfg.initialPrompt,
+		QCPrompt:            st.req.QCPrompt,
+		QCCriteria:          cloneReviseTriageCriteria(st.qcCriteria),
+		GatekeeperSummary:   formatGatekeeperPassSummary(st.gatekeeperResults),
+		WorkerSummary:       scrubReviseTriageField(redactor, collectReviseTriageWorkerSummary(st)),
+		GitDiffSummary:      scrubReviseTriageField(redactor, r.collectReviseTriageGitDiff(ctx, st, blockers)),
+		PriorHumanDecisions: scrubReviseTriageField(redactor, collectReviseTriagePriorHumanDecisions(st)),
+		PriorQCRounds:       priorQCRounds,
+		OperatorGuidance:    capReviseTriageField(redactor, cfg.settings.Guidance, reviseTriageOperatorGuidanceMaxBytes),
+		Issues:              issues,
+	}
 }
 
 func validateReviseTriageAssessment(assessment ReviseTriageAssessment, blockers []session.QCIssue) ([]ReviseTriageDecision, bool) {
@@ -233,6 +248,14 @@ func scrubReviseTriageField(redactor *redact.Redactor, value string) string {
 		return value
 	}
 	return redactor.Scrub(value)
+}
+
+func capReviseTriageField(redactor *redact.Redactor, value string, maxBytes int) string {
+	scrubbed := scrubReviseTriageField(redactor, value)
+	if strings.TrimSpace(scrubbed) == "" {
+		return ""
+	}
+	return truncateUTF8Bytes(scrubbed, maxBytes)
 }
 
 func collectReviseTriageWorkerSummary(st *runState) string {

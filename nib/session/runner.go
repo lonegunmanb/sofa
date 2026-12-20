@@ -1078,6 +1078,9 @@ func RunWorkNegotiationTurn(ctx context.Context, cfg WorkNegotiationConfig) (Neg
 	if err != nil {
 		return result, err
 	}
+	if outcome.Status == OutcomeWaitingHuman {
+		return result, nil
+	}
 	if !setup.state.TurnDone() {
 		return result, errors.New("work negotiation ended without an accepted sofa_qc_respond_review turn")
 	}

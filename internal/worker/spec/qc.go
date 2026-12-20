@@ -64,6 +64,7 @@ var reviseTriageAllowedAttrs = map[string]struct{}{
 	"reasoning_effort":  {},
 	"timeout":           {},
 	"max_output_tokens": {},
+	"guidance":          {},
 }
 
 // QCReviseTriageSpec is the decoded `qc { revise_triage { ... } }` block. A nil pointer on
@@ -75,6 +76,10 @@ type QCReviseTriageSpec struct {
 	ReasoningEffort  string
 	Timeout          string
 	MaxOutputTokens  int
+	Guidance         string
+	// GuidanceSensitive records that the guidance attribute carried a sensitive mark
+	// so plan display and dynamic shard export never disclose its value.
+	GuidanceSensitive bool
 }
 
 // DefaultQCReviseTriageSpec returns the decoded defaults for a configured `revise_triage {}`.
@@ -538,10 +543,13 @@ func decodeQCReviseTriage(block *golden.HclBlock, ctx *hcl.EvalContext, deferred
 	if err := decoder.decodeMaxTokens(&result.MaxOutputTokens); err != nil {
 		return nil, err
 	}
-	if err := decoder.decodeStringAttr("model", &result.Model); err != nil {
+	if err := decoder.decodeStringAttr("model", &result.Model, nil); err != nil {
 		return nil, err
 	}
-	if err := decoder.decodeStringAttr("reasoning_effort", &result.ReasoningEffort); err != nil {
+	if err := decoder.decodeStringAttr("reasoning_effort", &result.ReasoningEffort, nil); err != nil {
+		return nil, err
+	}
+	if err := decoder.decodeStringAttr("guidance", &result.Guidance, &result.GuidanceSensitive); err != nil {
 		return nil, err
 	}
 	if err := decoder.decodeProvider(&result.ModelProvider, &result.ModelProviderSet); err != nil {
@@ -589,7 +597,7 @@ func (d *reviseTriageDecoder) eval(name string) (reviseTriageAttr, error) {
 		}
 		return reviseTriageAttr{present: true, unknown: true, raw: value}, nil
 	}
-	return reviseTriageAttr{present: true, value: value}, nil
+	return reviseTriageAttr{present: true, value: value, raw: value}, nil
 }
 
 func (d *reviseTriageDecoder) decodeTimeout(dst *string) error {
@@ -622,7 +630,7 @@ func (d *reviseTriageDecoder) decodeMaxTokens(dst *int) error {
 	return nil
 }
 
-func (d *reviseTriageDecoder) decodeStringAttr(name string, dst *string) error {
+func (d *reviseTriageDecoder) decodeStringAttr(name string, dst *string, sensitive *bool) error {
 	attr, err := d.eval(name)
 	if err != nil || !attr.present || attr.unknown || attr.value == cty.NilVal {
 		return err
@@ -632,6 +640,9 @@ func (d *reviseTriageDecoder) decodeStringAttr(name string, dst *string) error {
 		return fail("qc revise_triage %s must be a string", name)
 	}
 	*dst = strings.TrimSpace(unmarked.AsString())
+	if sensitive != nil {
+		*sensitive = attr.raw != cty.NilVal && attr.raw.HasMarkDeep(golden.SensitiveMark)
+	}
 	return nil
 }
 

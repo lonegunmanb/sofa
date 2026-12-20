@@ -1,8 +1,10 @@
 package diverge
 
 import (
+	"strings"
 	"testing"
 
+	"github.com/hashicorp/hcl/v2"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
@@ -181,6 +183,7 @@ func TestExportDynamicShardReviseTriageRoundTrip(t *testing.T) {
 		ReasoningEffort:  "low",
 		Timeout:          "45s",
 		MaxOutputTokens:  1024,
+		Guidance:         "gate only production runtime changes",
 	}
 	item := workerspec.NamedWorkerItem{
 		Name: "shard",
@@ -221,6 +224,8 @@ func TestExportDynamicShardReviseTriageRoundTrip(t *testing.T) {
 	require.Contains(t, res.HCL, `"fast-model"`)
 	require.Contains(t, res.HCL, `"45s"`)
 	require.Contains(t, res.HCL, "max_output_tokens = 1024")
+	require.Contains(t, res.HCL, `guidance`)
+	require.Contains(t, res.HCL, `gate only production runtime changes`)
 
 	back := ApplyHCLOverride(ApplyHCLOverrideRequest{
 		NodeAddr:    "worker.shard",
@@ -239,6 +244,7 @@ func TestExportDynamicShardReviseTriageRoundTrip(t *testing.T) {
 	require.Equal(t, "model_provider.openai", workerspec.BlockAddress(back.Worker.QC.ReviseTriage.ModelProvider))
 	require.Equal(t, "fast-model", back.Worker.QC.ReviseTriage.Model)
 	require.Equal(t, 1024, back.Worker.QC.ReviseTriage.MaxOutputTokens)
+	require.Equal(t, "gate only production runtime changes", back.Worker.QC.ReviseTriage.Guidance)
 
 	absent := item
 	absent.Config.QC = nil
@@ -259,4 +265,125 @@ func TestExportDynamicShardReviseTriageRoundTrip(t *testing.T) {
 	require.Empty(t, absentRes.Diagnostics)
 	require.NotContains(t, absentRes.HCL, "revise_triage")
 	require.NotContains(t, absentRes.HCL, "qc {")
+}
+
+func TestDivergeReviseTriageGuidanceLiteralAndSensitiveRoundTrip(t *testing.T) {
+	criteria := cty.MapVal(map[string]cty.Value{"ok": cty.StringVal("yes")})
+	newItem := func(ctx *hcl.EvalContext, rt *workerspec.QCReviseTriageSpec) workerspec.NamedWorkerItem {
+		qc := &workerspec.QCConfig{Criteria: criteria, ReviseTriage: rt}
+		return workerspec.NamedWorkerItem{
+			Name: "shard",
+			Config: workerspec.Config{
+				Sandbox:      sandboxObject("go_env", "container"),
+				Harness:      harnessObject("local"),
+				Model:        "gpt-5",
+				SystemPrompt: cty.StringVal("sys"),
+				Prompt:       cty.StringVal("body"),
+				QC:           qc,
+			},
+			Value: cty.ObjectVal(map[string]cty.Value{
+				"upstream":      ctx.Variables["source"].GetAttr("repo"),
+				"sandbox":       sandboxObject("go_env", "container"),
+				"harness":       harnessObject("local"),
+				"model":         cty.StringVal("gpt-5"),
+				"system_prompt": cty.StringVal("sys"),
+				"prompt":        cty.StringVal("body"),
+				"qc": cty.ObjectVal(map[string]cty.Value{
+					"criteria":      criteria,
+					"revise_triage": reviseTriageSelfValue(rt),
+				}),
+			}),
+		}
+	}
+
+	t.Run("literal template markers round-trip", func(t *testing.T) {
+		const literal = "Keep ${HOME} literal %{if true}yes%{endif}"
+		rt := &workerspec.QCReviseTriageSpec{
+			ModelProvider: divergeProviderObject("openai"), ModelProviderSet: true,
+			Model: "fast-model", ReasoningEffort: "low", Timeout: "45s", MaxOutputTokens: 1024,
+			Guidance: literal,
+		}
+		ctx := testEvalContext(t)
+		item := newItem(ctx, rt)
+		res := ExportNodeHCL(ExportNodeHCLRequest{
+			NodeAddr: `dynamic_worker.dynamic["shard"]`, Kind: "dynamic_worker", ShortName: "shard", DynamicItem: &item,
+		})
+		require.Empty(t, res.Diagnostics)
+		require.Contains(t, res.HCL, `$${HOME}`)
+		require.Contains(t, res.HCL, `%%{if true}yes%%{endif}`)
+
+		back := ApplyHCLOverride(ApplyHCLOverrideRequest{
+			NodeAddr: "worker.shard", Kind: "worker", ShortName: "shard",
+			OriginalHCL: res.HCL, Override: res.HCL, Mode: OverrideModeReplace,
+			EvalCtx: ctx, Self: item.Value,
+		})
+		require.Empty(t, back.Diagnostics, "%#v", back.Diagnostics)
+		require.NotNil(t, back.Worker)
+		require.NotNil(t, back.Worker.QC)
+		require.NotNil(t, back.Worker.QC.ReviseTriage)
+		require.Equal(t, literal, back.Worker.QC.ReviseTriage.Guidance)
+		require.False(t, back.Worker.QC.ReviseTriage.GuidanceSensitive)
+	})
+
+	t.Run("sensitive guidance never exported literally", func(t *testing.T) {
+		const secret = "SYNTH_GUIDANCE_SECRET_XYZ"
+		rt := &workerspec.QCReviseTriageSpec{
+			ModelProvider: divergeProviderObject("openai"), ModelProviderSet: true,
+			Model: "fast-model", ReasoningEffort: "low", Timeout: "45s", MaxOutputTokens: 1024,
+			Guidance: secret, GuidanceSensitive: true,
+		}
+		ctx := testEvalContext(t)
+		item := newItem(ctx, rt)
+		res := ExportNodeHCL(ExportNodeHCLRequest{
+			NodeAddr: `dynamic_worker.dynamic["shard"]`, Kind: "dynamic_worker", ShortName: "shard", DynamicItem: &item,
+		})
+		require.Empty(t, res.Diagnostics)
+		require.NotContains(t, res.HCL, secret)
+		require.Contains(t, res.HCL, "self.qc.revise_triage.guidance")
+		require.Contains(t, res.HCL, "# sensitive")
+
+		back := ApplyHCLOverride(ApplyHCLOverrideRequest{
+			NodeAddr: "worker.shard", Kind: "worker", ShortName: "shard",
+			OriginalHCL: res.HCL, Override: res.HCL, Mode: OverrideModeReplace,
+			EvalCtx: ctx, Self: item.Value,
+		})
+		require.Empty(t, back.Diagnostics, "%#v", back.Diagnostics)
+		require.NotNil(t, back.Worker)
+		require.NotNil(t, back.Worker.QC)
+		require.NotNil(t, back.Worker.QC.ReviseTriage)
+		require.Equal(t, secret, back.Worker.QC.ReviseTriage.Guidance)
+		require.True(t, back.Worker.QC.ReviseTriage.GuidanceSensitive)
+	})
+}
+
+func TestDivergeReviseTriageGuidanceOmittedAndSet(t *testing.T) {
+	criteria := cty.MapVal(map[string]cty.Value{"ok": cty.StringVal("yes")})
+	withoutGuidance := &workerspec.QCReviseTriageSpec{
+		ModelProvider: divergeProviderObject("openai"), ModelProviderSet: true,
+		Timeout: "60s", MaxOutputTokens: 2048,
+	}
+	withGuidance := withoutGuidance.Clone()
+	withGuidance.Guidance = "focus on production runtime code"
+
+	for name, tc := range map[string]struct {
+		spec     *workerspec.QCReviseTriageSpec
+		wantSelf string
+		wantHCL  string
+	}{
+		"omitted": {spec: withoutGuidance, wantSelf: "", wantHCL: ""},
+		"set":     {spec: withGuidance, wantSelf: withGuidance.Guidance, wantHCL: `guidance = "focus on production runtime code"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			self := qcSelfValue(&workerspec.QCConfig{Criteria: criteria, ReviseTriage: tc.spec})
+			require.Equal(t, tc.wantSelf, self.GetAttr("revise_triage").GetAttr("guidance").AsString())
+
+			var body strings.Builder
+			writeShardReviseTriage(&body, tc.spec)
+			if tc.wantHCL == "" {
+				require.NotContains(t, body.String(), "guidance")
+			} else {
+				require.Contains(t, body.String(), tc.wantHCL)
+			}
+		})
+	}
 }

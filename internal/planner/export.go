@@ -959,6 +959,10 @@ func encodeQCReviseTriage(rt *workerspec.QCReviseTriageSpec) cty.Value {
 	if maxTokens == 0 {
 		maxTokens = workerspec.DefaultReviseTriageMaxOutputTokens
 	}
+	guidance := cty.StringVal(rt.Guidance)
+	if rt.GuidanceSensitive {
+		guidance = corespec.MarkSensitive(guidance)
+	}
 	return cty.ObjectVal(map[string]cty.Value{
 		"model_provider":     defaultCtyValue(rt.ModelProvider, cty.NullVal(cty.EmptyObject)),
 		"model_provider_set": cty.BoolVal(rt.ModelProviderSet),
@@ -966,6 +970,7 @@ func encodeQCReviseTriage(rt *workerspec.QCReviseTriageSpec) cty.Value {
 		"reasoning_effort":   cty.StringVal(rt.ReasoningEffort),
 		"timeout":            cty.StringVal(timeout),
 		"max_output_tokens":  cty.NumberIntVal(int64(maxTokens)),
+		"guidance":           guidance,
 	})
 }
 

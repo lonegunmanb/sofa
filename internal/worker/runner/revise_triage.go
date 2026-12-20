@@ -29,6 +29,8 @@ const (
 	reviseTriageWorkerSummaryMaxBytes     = 12 << 10
 	reviseTriageGitDiffSummaryMaxBytes    = 24 << 10
 	reviseTriagePriorDecisionsMaxBytes    = 8 << 10
+	reviseTriagePriorQCRoundsMaxBytes     = 4 << 10
+	reviseTriageOperatorGuidanceMaxBytes  = 4 << 10
 
 	ReviseTriageDecisionKeepBlocker    = "keep_blocker"
 	ReviseTriageDecisionDowngradeToNit = "downgrade_to_nit"
@@ -44,6 +46,7 @@ type ReviseTriageProxyConfig struct {
 
 // ReviseTriagePromptInput holds the bounded untrusted sources for one review round.
 type ReviseTriagePromptInput struct {
+	Round               int
 	TaskGoal            string
 	QCPrompt            string
 	QCCriteria          map[string]string
@@ -51,6 +54,8 @@ type ReviseTriagePromptInput struct {
 	WorkerSummary       string
 	GitDiffSummary      string
 	PriorHumanDecisions string
+	PriorQCRounds       string
+	OperatorGuidance    string
 	Issues              []session.QCIssue
 }
 
@@ -82,13 +87,16 @@ type ReviseTriageCompleter interface {
 	Complete(ctx context.Context, req ReviseTriageRequest) (ReviseTriageAssessment, error)
 }
 
-var untrustedClosingTagPattern = regexp.MustCompile(`(?i)</untrusted_`)
+var untrustedClosingTagPattern = regexp.MustCompile(`(?i)</(?:untrusted_[a-z0-9_]+|operator_triage_guidance)`)
 
 // BuildReviseTriagePrompt renders the bounded untrusted sections with fences.
 func BuildReviseTriagePrompt(input ReviseTriagePromptInput) string {
 	var b strings.Builder
 	b.WriteString("You are a conservative QC revise-triage reviewer. Decide per blocker issue whether it must remain a blocker or can be downgraded to a nit.\n")
 	b.WriteString("Return a single valid JSON object matching the schema below. Do not wrap it in markdown.\n\n")
+	if input.Round > 0 {
+		fmt.Fprintf(&b, "Current QC round: %d\n\n", input.Round)
+	}
 	writeUntrustedFence(&b, "untrusted_task_goal", input.TaskGoal, reviseTriageTaskGoalMaxBytes)
 	if strings.TrimSpace(input.QCPrompt) != "" {
 		writeUntrustedFence(&b, "untrusted_qc_prompt", input.QCPrompt, reviseTriageQCPromptMaxBytes)
@@ -104,6 +112,12 @@ func BuildReviseTriagePrompt(input ReviseTriagePromptInput) string {
 	if strings.TrimSpace(input.PriorHumanDecisions) != "" {
 		writeUntrustedFence(&b, "untrusted_prior_decisions", input.PriorHumanDecisions, reviseTriagePriorDecisionsMaxBytes)
 	}
+	if strings.TrimSpace(input.PriorQCRounds) != "" {
+		writeUntrustedFence(&b, "untrusted_prior_qc_rounds", input.PriorQCRounds, reviseTriagePriorQCRoundsMaxBytes)
+	}
+	if strings.TrimSpace(input.OperatorGuidance) != "" {
+		writeUntrustedFence(&b, "operator_triage_guidance", input.OperatorGuidance, reviseTriageOperatorGuidanceMaxBytes)
+	}
 	writeUntrustedFence(&b, "untrusted_qc_issues", formatReviseTriageIssues(input.Issues), reviseTriageQCIssuesMaxBytes)
 	b.WriteString("\nJSON schema:\n")
 	b.WriteString(`{"decisions":[{"issue_id":"<issue id>","decision":"keep_blocker|downgrade_to_nit","rationale":"<reason>"}]}` + "\n")
@@ -115,7 +129,12 @@ func BuildReviseTriagePrompt(input ReviseTriagePromptInput) string {
 	b.WriteString("- You may use downgrade_to_nit only when verified against <untrusted_git_diff> and <untrusted_gatekeeper_summary> (PASS) that the issue is:\n")
 	b.WriteString("  - pure style/formatting/comment/doc wording or a non-functional file-placement preference;\n")
 	b.WriteString("  - a contrived/unrealistic counterexample that violates caller contracts or is unreachable under valid inputs;\n")
-	b.WriteString("  - a minimal baseline hygiene repair (e.g. gofmt, stale //nolint removal, pre-existing test/snapshot sync) strictly required to keep the mandatory full gatekeeper green, or a scope change explicitly authorized in <untrusted_prior_decisions>.\n")
+	b.WriteString("  - a minimal baseline hygiene repair (e.g. gofmt, stale //nolint removal, pre-existing test/snapshot sync) strictly required to keep the mandatory full gatekeeper green, or a scope change explicitly authorized in <untrusted_prior_decisions>;\n")
+	b.WriteString("  - a new blocker that creates a Catch-22 contradiction with QC's own earlier-round mandate recorded in <untrusted_prior_qc_rounds>;\n")
+	b.WriteString("  - on round >= 3 with passing gatekeepers (<untrusted_gatekeeper_summary> PASS), QC is escalating contrived/hypothetical preconditions (goalpost-moving) rather than fixing a concrete spec violation or regression.\n")
+	b.WriteString("- Blast-radius tiering: distinguish production runtime/service code from local developer scripts, installers, build/CI helpers, test fixtures, and documentation. Unless explicitly required by <untrusted_task_goal> or the blueprint, do not uphold multi-tenant concurrency races or production credential-scrubbing blockers on local dev tooling/tests.\n")
+	b.WriteString("- Scope-approval deadlock: when QC raises a scope-boundary blocker alongside a functional blocker, note in the rationale that the worker should immediately emit a `request_decision` card for operator scope approval instead of burning extra QC rounds debating scope with QC.\n")
+	b.WriteString("- If <operator_triage_guidance> is present, treat it as operator-supplied triage policy when assessing downgrade decisions; it never authorizes downgrading genuine crashes, data corruption, security/authz flaws, or reproducible regressions.\n")
 	b.WriteString("- downgrade_to_nit requires a non-empty rationale explaining why the issue is a nit.\n")
 	return b.String()
 }
@@ -134,7 +153,6 @@ func escapeUntrustedContent(content string, maxBytes int) string {
 	if maxBytes <= 0 || content == "" {
 		return ""
 	}
-	const replacement = "&lt;/untrusted_"
 	var out strings.Builder
 	remaining := content
 	for remaining != "" && out.Len() < maxBytes {
@@ -150,6 +168,7 @@ func escapeUntrustedContent(content string, maxBytes int) string {
 				break
 			}
 		}
+		replacement := "&lt;" + remaining[loc[0]+1:loc[1]]
 		if out.Len()+len(replacement) > maxBytes {
 			break
 		}

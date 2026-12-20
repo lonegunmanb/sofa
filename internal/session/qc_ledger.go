@@ -205,6 +205,7 @@ func (l *QCLedger) ResolveIssues(ids []string, resolutionEvidence string) ([]QCI
 	resolved := make([]QCIssue, 0, len(indices))
 	for _, idx := range indices {
 		l.history[idx].Resolved = true
+		l.history[idx].ResolvedRound = l.currentRound
 		l.history[idx].ResolutionEvidence = evidence
 		resolved = append(resolved, cloneQCIssue(l.history[idx]))
 	}
@@ -288,6 +289,9 @@ func (l *QCLedger) SupersedeAllOpenIssues(reason string, round int) int {
 			continue
 		}
 		l.history[idx].Resolved = true
+		if round > 0 {
+			l.history[idx].ResolvedRound = round
+		}
 		l.history[idx].ResolutionEvidence = reason
 		if round > 0 {
 			l.history[idx].NegotiationHistory = append(l.history[idx].NegotiationHistory, QCNegotiationEntry{
@@ -601,6 +605,15 @@ func (l *QCLedger) Restore(data []byte) error {
 			return fmt.Errorf("qc ledger snapshot history[%d]: %w", i, err)
 		}
 		issue.Severity = severity
+		if issue.ResolvedRound < 0 {
+			return fmt.Errorf("qc ledger snapshot history[%d] has negative resolved_round %d", i, issue.ResolvedRound)
+		}
+		// Legacy snapshots persisted before resolved_round existed carry Resolved=true with
+		// ResolvedRound==0; they are left intact and interpreted explicitly by round-aware
+		// prompt reconstruction as resolved for every round.
+		if issue.ResolvedRound > 0 && !issue.Resolved {
+			issue.Resolved = true
+		}
 		issue.NegotiationHistory = slices.Clone(issue.NegotiationHistory)
 		normalizedHistory[i] = issue
 		byID[issue.ID] = i

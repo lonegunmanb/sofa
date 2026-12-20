@@ -3,6 +3,7 @@ package planner
 import (
 	"testing"
 
+	"github.com/lonegunmanb/golden"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
@@ -47,4 +48,46 @@ func TestEncodeWorkerQCReviseTriagePlanShape(t *testing.T) {
 	require.Equal(t, "45s", defaults.GetAttr("timeout").AsString())
 	require.True(t, encoded.Type().IsObjectType())
 	require.True(t, encodeWorkerQC(nil).IsNull())
+}
+
+func TestEncodeWorkerQCReviseTriageGuidanceRoundTrip(t *testing.T) {
+	criteria := cty.MapVal(map[string]cty.Value{"ok": cty.StringVal("yes")})
+	for name, guidance := range map[string]string{
+		"omitted": "",
+		"set":     "gate only production runtime changes",
+	} {
+		t.Run(name, func(t *testing.T) {
+			spec := workerspec.DefaultQCReviseTriageSpec()
+			spec.Guidance = guidance
+			encoded := encodeWorkerQC(&workerspec.QCConfig{Criteria: criteria, ReviseTriage: spec})
+			rt := encoded.GetAttr("revise_triage")
+			require.True(t, rt.Type().HasAttribute("guidance"))
+			require.Equal(t, guidance, rt.GetAttr("guidance").AsString())
+		})
+	}
+}
+
+func TestEncodeWorkerQCReviseTriageGuidanceSensitive(t *testing.T) {
+	criteria := cty.MapVal(map[string]cty.Value{"ok": cty.StringVal("yes")})
+
+	sensitive := workerspec.DefaultQCReviseTriageSpec()
+	sensitive.Guidance = "SYNTH_GUIDANCE_SECRET"
+	sensitive.GuidanceSensitive = true
+	marked := encodeWorkerQC(&workerspec.QCConfig{Criteria: criteria, ReviseTriage: sensitive}).
+		GetAttr("revise_triage").GetAttr("guidance")
+	require.True(t, marked.HasMarkDeep(golden.SensitiveMark))
+	unmarked, _ := marked.UnmarkDeep()
+	require.Equal(t, "SYNTH_GUIDANCE_SECRET", unmarked.AsString())
+
+	plain := workerspec.DefaultQCReviseTriageSpec()
+	plain.Guidance = "SYNTH_GUIDANCE_SECRET"
+	plainValue := encodeWorkerQC(&workerspec.QCConfig{Criteria: criteria, ReviseTriage: plain}).
+		GetAttr("revise_triage").GetAttr("guidance")
+	require.False(t, plainValue.HasMarkDeep(golden.SensitiveMark))
+
+	omittedSpec := workerspec.DefaultQCReviseTriageSpec()
+	omitted := encodeWorkerQC(&workerspec.QCConfig{Criteria: criteria, ReviseTriage: omittedSpec}).
+		GetAttr("revise_triage").GetAttr("guidance")
+	require.False(t, omitted.HasMarkDeep(golden.SensitiveMark))
+	require.Equal(t, "", omitted.AsString())
 }

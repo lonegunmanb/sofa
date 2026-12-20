@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lonegunmanb/golden"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
 )
@@ -531,4 +532,107 @@ serialized_worker "implement" {
 	require.Equal(t, "fast-model", rt.Model)
 	require.NotNil(t, d.planned.Items[0].block)
 	require.NoError(t, d.planned.Items[0].block.validatePlannedReviseTriage())
+}
+
+func TestQCReviseTriageGuidanceSchemaSettingsAndLegacyCompat(t *testing.T) {
+	omitted, err := decodeQCWorker(t, `    criteria = { correctness = "ok" }
+    revise_triage {}`, reviseTriageProviderVariables())
+	require.NoError(t, err)
+	require.NotNil(t, omitted.planned.QC.ReviseTriage)
+	require.Empty(t, omitted.planned.QC.ReviseTriage.Guidance)
+
+	explicit, err := decodeQCWorker(t, `    criteria = { correctness = "ok" }
+    revise_triage {
+      guidance = "focus on production runtime code"
+    }`, reviseTriageProviderVariables())
+	require.NoError(t, err)
+	require.Equal(t, "focus on production runtime code", explicit.planned.QC.ReviseTriage.Guidance)
+
+	_, err = decodeQCWorker(t, `    criteria = { correctness = "ok" }
+    revise_triage {
+      guidance = 42
+    }`, reviseTriageProviderVariables())
+	require.Error(t, err)
+
+	spec := DefaultQCReviseTriageSpec()
+	spec.Guidance = "  runtime only  "
+	cfg := Config{
+		ModelProvider: reviseTriageProviderVariables()["model_provider"].GetAttr("fast"),
+		QC:            &QCConfig{Criteria: cty.MapVal(map[string]cty.Value{"ok": cty.StringVal("yes")}), ReviseTriage: spec},
+	}
+	settings, err := EffectiveReviseTriageSettings(cfg)
+	require.NoError(t, err)
+	require.Equal(t, "runtime only", settings.Guidance)
+
+	data, err := json.Marshal(spec)
+	require.NoError(t, err)
+	var roundTripped QCReviseTriageSpec
+	require.NoError(t, json.Unmarshal(data, &roundTripped))
+	require.Equal(t, "  runtime only  ", roundTripped.Guidance)
+
+	var legacy QCReviseTriageSpec
+	require.NoError(t, json.Unmarshal([]byte(`{"Model":"legacy-model","Timeout":"45s","MaxOutputTokens":1024}`), &legacy))
+	require.Equal(t, "legacy-model", legacy.Model)
+	require.Empty(t, legacy.Guidance)
+	require.False(t, legacy.GuidanceSensitive)
+}
+
+func TestQCReviseTriageGuidanceSensitivityDecodedFromMarkedValue(t *testing.T) {
+	const secret = "SYNTH_GUIDANCE_SECRET"
+	variables := reviseTriageProviderVariables()
+	variables["triage_policy"] = cty.StringVal(secret).Mark(golden.SensitiveMark)
+	sensitive, err := decodeQCWorker(t, `    criteria = { correctness = "ok" }
+    revise_triage {
+      guidance = triage_policy
+    }`, variables)
+	require.NoError(t, err)
+	rt := sensitive.planned.QC.ReviseTriage
+	require.NotNil(t, rt)
+	require.Equal(t, secret, rt.Guidance)
+	require.True(t, rt.GuidanceSensitive)
+
+	plainVars := reviseTriageProviderVariables()
+	plainVars["triage_policy"] = cty.StringVal(secret)
+	plain, err := decodeQCWorker(t, `    criteria = { correctness = "ok" }
+    revise_triage {
+      guidance = triage_policy
+    }`, plainVars)
+	require.NoError(t, err)
+	require.Equal(t, secret, plain.planned.QC.ReviseTriage.Guidance)
+	require.False(t, plain.planned.QC.ReviseTriage.GuidanceSensitive)
+
+	omitted, err := decodeQCWorker(t, `    criteria = { correctness = "ok" }
+    revise_triage {}`, reviseTriageProviderVariables())
+	require.NoError(t, err)
+	require.False(t, omitted.planned.QC.ReviseTriage.GuidanceSensitive)
+
+	dynVars := reviseTriageProviderVariables()
+	dynVars["triage_policy"] = cty.StringVal(secret).Mark(golden.SensitiveMark)
+	dynamic, err := decodeDynamicWorkerHCL(t, `
+dynamic_worker "verify" {
+  workers = [{
+    name           = "sensitive"
+    upstream       = source.repo
+    sandbox        = sandbox.go_env
+    harness        = harness.local
+    model_provider = model_provider.fast
+    model          = "gpt-5"
+    system_prompt  = "sys"
+    qc = {
+      criteria = { ok = "yes" }
+      revise_triage = {
+        model_provider = model_provider.fast
+        guidance       = triage_policy
+      }
+    }
+  }]
+}
+`, dynVars)
+	require.NoError(t, err)
+	dynCfg := dynamic.DynamicWorkerConfig()
+	require.Len(t, dynCfg.Items, 1)
+	dynRT := dynCfg.Items[0].Config.QC.ReviseTriage
+	require.NotNil(t, dynRT)
+	require.Equal(t, secret, dynRT.Guidance)
+	require.True(t, dynRT.GuidanceSensitive)
 }

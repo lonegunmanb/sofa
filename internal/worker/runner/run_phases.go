@@ -417,7 +417,7 @@ func (r *WorkerRunner) buildFreshQCOverride(ctx context.Context, st *runState) (
 	if diffErr != nil {
 		return "", diffErr
 	}
-	return session.FormatFreshQCArbitrationNotice(session.FreshQCArbitrationInput{
+	override := strings.TrimSpace(session.FormatFreshQCArbitrationNotice(session.FreshQCArbitrationInput{
 		SpecPrompt:        st.req.QCPrompt,
 		Criteria:          st.qcCriteria,
 		GatekeeperSummary: formatGatekeeperPassSummary(st.gatekeeperResults),
@@ -427,7 +427,14 @@ func (r *WorkerRunner) buildFreshQCOverride(ctx context.Context, st *runState) (
 		MaxDiffBytes:      arbitrationDiffLimitBytes,
 		HumanDecision:     st.freshQCHumanDecision,
 		HumanPlan:         st.freshQCHumanPlan,
-	}), nil
+	}))
+	if notice := formatTriageAntiResurrectionNotice(triageDowngradedIssuesFromLedger(st.qcLedger, st.qcRound, SecretRedactorFromContext(ctx))); notice != "" {
+		if override != "" {
+			override += "\n\n"
+		}
+		override += notice
+	}
+	return override, nil
 }
 
 func (s *runState) qcRoundParams(containerQC *containerQCWorkspace, promptOverride string) qcRoundParams {
@@ -605,12 +612,13 @@ func (r *WorkerRunner) pauseForArbitrationDecision(ctx context.Context, st *runS
 
 func (r *WorkerRunner) runNegotiationRework(ctx context.Context, st *runState) (NodeOutcome, loopAction, error) {
 	st.refreshBoard()
+	var waitingHuman *session.PhaseOutcome
 	directPass, negotiatedRework, negErr := runQCNegotiationLoop(ctx, qcNegotiationLoopConfig{
 		Ledger:       st.qcLedger,
 		Conversation: st.boardConversation,
 		MaxRounds:    st.req.Worker.QC.MaxQCNegotiationRounds,
 		WorkTurn: func(turnCtx context.Context, pendingIDs []string, round int, prompt string) (session.NegotiationResult, error) {
-			return r.runWorkNegotiationAttempt(turnCtx, workNegotiationParams{
+			res, turnErr := r.runWorkNegotiationAttempt(turnCtx, workNegotiationParams{
 				Req:              st.req,
 				Sandbox:          st.cfg.workSandbox,
 				Harness:          st.cfg.workHarness,
@@ -624,6 +632,11 @@ func (r *WorkerRunner) runNegotiationRework(ctx context.Context, st *runState) (
 				NegotiationRound: round,
 				RetryPolicy:      st.cfg.workRetry,
 			})
+			if turnErr == nil && res.Outcome.Status == session.OutcomeWaitingHuman {
+				waiting := res.Outcome
+				waitingHuman = &waiting
+			}
+			return res, turnErr
 		},
 		QCTurn: func(turnCtx context.Context, disputedIDs []string, round int, prompt string) (session.NegotiationResult, error) {
 			return r.runQCNegotiationAttempt(turnCtx, qcNegotiationParams{
@@ -660,12 +673,32 @@ func (r *WorkerRunner) runNegotiationRework(ctx context.Context, st *runState) (
 		}
 		return outcome, loopReturn, failErr
 	}
+	if waitingHuman != nil {
+		return r.pauseNegotiationForHuman(ctx, st, waitingHuman)
+	}
 	if directPass {
 		return NodeOutcome{}, loopNext, nil
 	}
 	st.stripRepairHints = false
 	st.reworkPrompt = negotiatedRework
 	return NodeOutcome{}, loopContinue, nil
+}
+
+func (r *WorkerRunner) pauseNegotiationForHuman(ctx context.Context, st *runState, waiting *session.PhaseOutcome) (NodeOutcome, loopAction, error) {
+	pauseDiary := pauseCheckpointDiary(st.lastDiary, waiting.DecisionRequest, waiting.PauseReason)
+	if _, ckptErr := st.saveCheckpoint(ctx, pauseDiary); ckptErr != nil {
+		outcome, failErr := failedOutcome(ckptErr)
+		return outcome, loopReturn, failErr
+	}
+	if err := r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger); err != nil {
+		outcome, failErr := failedOutcome(err)
+		return outcome, loopReturn, failErr
+	}
+	return NodeOutcome{
+		Status:          StatusWaitingHuman,
+		DecisionRequest: waiting.DecisionRequest,
+		PauseReason:     waiting.PauseReason,
+	}, loopReturn, nil
 }
 
 func (r *WorkerRunner) exhaustQC(ctx context.Context, st *runState, qcRes session.QCResult) (NodeOutcome, loopAction, error) {

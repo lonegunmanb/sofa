@@ -3,6 +3,7 @@ package applyeval
 import (
 	"testing"
 
+	"github.com/lonegunmanb/golden"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
@@ -107,4 +108,82 @@ func TestValidateWorkerQCReviseTriageMatrix(t *testing.T) {
 			require.Error(t, err, name)
 		}
 	})
+}
+
+func TestDecodeQCFromPlanValReviseTriageGuidanceRoundTrip(t *testing.T) {
+	criteria := cty.MapVal(map[string]cty.Value{"ok": cty.StringVal("yes")})
+	object := func(guidance *string, badGuidance bool) cty.Value {
+		attrs := map[string]cty.Value{
+			"model_provider":     applyevalProviderRef("fast"),
+			"model_provider_set": cty.BoolVal(true),
+			"model":              cty.StringVal("fast-model"),
+			"reasoning_effort":   cty.StringVal("low"),
+			"timeout":            cty.StringVal("45s"),
+			"max_output_tokens":  cty.NumberIntVal(1024),
+		}
+		if guidance != nil {
+			attrs["guidance"] = cty.StringVal(*guidance)
+		}
+		if badGuidance {
+			attrs["guidance"] = cty.NumberIntVal(7)
+		}
+		return cty.ObjectVal(map[string]cty.Value{
+			"criteria":      criteria,
+			"revise_triage": cty.ObjectVal(attrs),
+		})
+	}
+
+	set := "focus on production runtime code"
+	decoded, err := decodeQCFromPlanValMode(object(&set, false), nil, "worker.w", false)
+	require.NoError(t, err)
+	require.NotNil(t, decoded.ReviseTriage)
+	require.Equal(t, set, decoded.ReviseTriage.Guidance)
+
+	legacy, err := decodeQCFromPlanValMode(object(nil, false), nil, "worker.w", false)
+	require.NoError(t, err)
+	require.NotNil(t, legacy.ReviseTriage)
+	require.Empty(t, legacy.ReviseTriage.Guidance)
+
+	_, err = decodeQCFromPlanValMode(object(nil, true), nil, "worker.w", false)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "guidance must be a string")
+}
+
+func TestDecodeQCFromPlanValReviseTriageGuidanceSensitivity(t *testing.T) {
+	criteria := cty.MapVal(map[string]cty.Value{"ok": cty.StringVal("yes")})
+	object := func(guidance cty.Value) cty.Value {
+		rtAttrs := map[string]cty.Value{
+			"model_provider":     applyevalProviderRef("fast"),
+			"model_provider_set": cty.BoolVal(true),
+			"model":              cty.StringVal("fast-model"),
+			"reasoning_effort":   cty.StringVal("low"),
+			"timeout":            cty.StringVal("45s"),
+			"max_output_tokens":  cty.NumberIntVal(1024),
+		}
+		if guidance != cty.NilVal {
+			rtAttrs["guidance"] = guidance
+		}
+		return cty.ObjectVal(map[string]cty.Value{
+			"criteria":      criteria,
+			"revise_triage": cty.ObjectVal(rtAttrs),
+		})
+	}
+
+	const secret = "SYNTH_GUIDANCE_SECRET"
+	marked, err := decodeQCFromPlanValMode(object(cty.StringVal(secret).Mark(golden.SensitiveMark)), nil, "worker.w", false)
+	require.NoError(t, err)
+	require.NotNil(t, marked.ReviseTriage)
+	require.Equal(t, secret, marked.ReviseTriage.Guidance)
+	require.True(t, marked.ReviseTriage.GuidanceSensitive)
+
+	plain, err := decodeQCFromPlanValMode(object(cty.StringVal(secret)), nil, "worker.w", false)
+	require.NoError(t, err)
+	require.Equal(t, secret, plain.ReviseTriage.Guidance)
+	require.False(t, plain.ReviseTriage.GuidanceSensitive)
+
+	legacy, err := decodeQCFromPlanValMode(object(cty.NilVal), nil, "worker.w", false)
+	require.NoError(t, err)
+	require.NotNil(t, legacy.ReviseTriage)
+	require.Empty(t, legacy.ReviseTriage.Guidance)
+	require.False(t, legacy.ReviseTriage.GuidanceSensitive)
 }
