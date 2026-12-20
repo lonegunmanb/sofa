@@ -543,22 +543,56 @@ func leaseKeySupersedes(incoming, existing string) bool {
 	return in.claimSeq > ex.claimSeq
 }
 
+// hasNewerActiveLease reports whether any non-DEAD active lease in state.Leases
+// for the same non-empty (RunID, NodeAddr) pair strictly supersedes key.
+func hasNewerActiveLease(state *State, runID, nodeAddr, key string) bool {
+	if state == nil || strings.TrimSpace(runID) == "" || strings.TrimSpace(nodeAddr) == "" || strings.TrimSpace(key) == "" {
+		return false
+	}
+	for _, lease := range state.Leases {
+		if lease.RunID != runID || lease.NodeAddr != nodeAddr {
+			continue
+		}
+		if proc, ok := state.Processes[lease.ProcessID]; ok && proc.Status == regtypes.StatusDead {
+			continue
+		}
+		if leaseKeySupersedes(lease.LeaseKey, key) {
+			return true
+		}
+	}
+	return false
+}
+
 // supersedePendingClaims removes older queued claims for the same non-empty
 // (RunID, NodeAddr) pair, clears any drain reservation they owned and tombstones
 // them so a replay cannot resurrect the orphan. It returns true when the
-// incoming key is itself stale relative to an already-queued newer claim.
+// incoming key is itself stale relative to an already-queued newer claim or an
+// active lease for the same (RunID, NodeAddr).
 func supersedePendingClaims(state *State, pol Policy, req *regtypes.ClaimSlotReq, incomingKey string, now time.Time) bool {
 	if req == nil || strings.TrimSpace(req.RunID) == "" || strings.TrimSpace(req.NodeAddr) == "" {
 		return false
 	}
-	for i := range state.PendingQueue {
-		claim := state.PendingQueue[i]
-		if claim.RunID == req.RunID && claim.NodeAddr == req.NodeAddr &&
-			leaseKeySupersedes(claim.LeaseKey, incomingKey) {
-			// A newer claim already owns this (run, node). Refuse the stale replay
-			// before it can queue a zombie claim or mutate queue state.
-			return true
+	stale := hasNewerActiveLease(state, req.RunID, req.NodeAddr, incomingKey)
+	if !stale {
+		for i := range state.PendingQueue {
+			claim := state.PendingQueue[i]
+			if claim.RunID == req.RunID && claim.NodeAddr == req.NodeAddr &&
+				leaseKeySupersedes(claim.LeaseKey, incomingKey) {
+				stale = true
+				break
+			}
 		}
+	}
+	if stale {
+		// A newer claim or active lease already owns this (run, node). Evict any
+		// stale queue entry or drain reservation for incomingKey, tombstone it so
+		// future replays are rejected immediately, and refuse admission.
+		removePendingClaim(state, incomingKey)
+		if clearDrainFor(state, incomingKey, "") {
+			ensureDrainReservation(state, drainEligibleClaim(state, pol.SchedulerAlg), now, pol.SchedulerAlg)
+		}
+		closeClaim(state, pol, incomingKey, now)
+		return true
 	}
 	removedDrain := false
 	kept := state.PendingQueue[:0]
@@ -606,13 +640,34 @@ func removePendingClaim(state *State, leaseKey string) {
 	}
 }
 
-// prunePendingClaims revalidates the head-of-line reservation without dropping
-// queued claims by age. Once a claim legally entered PendingQueue, waiting for GPU
-// capacity is not an RPC-in-flight failure: only an explicit Release(ClaimKey) or a
-// successful grant removes it. The 30s retry cadence still renews the reservation,
-// but a slow caller no longer forfeits its FIFO position.
-func prunePendingClaims(state *State, now time.Time, alg wontonsched.ScoringStrategy) {
-	reconcileDrain(state, now, alg)
+// prunePendingClaims evicts any queued claim already superseded by a newer
+// active lease for the same (RunID, NodeAddr) and revalidates the head-of-line
+// reservation without dropping live queued claims by age. Once a claim legally
+// entered PendingQueue, waiting for GPU capacity is not an RPC-in-flight
+// failure: only an explicit Release(ClaimKey), supersession by a newer
+// generation, or a successful grant removes it. The 30s retry cadence still
+// renews the reservation, but a slow caller no longer forfeits its FIFO position.
+func prunePendingClaims(state *State, pol Policy, now time.Time) {
+	if len(state.PendingQueue) > 0 && len(state.Leases) > 0 {
+		removedDrain := false
+		kept := state.PendingQueue[:0]
+		for i := range state.PendingQueue {
+			claim := state.PendingQueue[i]
+			if hasNewerActiveLease(state, claim.RunID, claim.NodeAddr, claim.LeaseKey) {
+				if clearDrainFor(state, claim.LeaseKey, "") {
+					removedDrain = true
+				}
+				closeClaim(state, pol, claim.LeaseKey, now)
+				continue
+			}
+			kept = append(kept, claim)
+		}
+		state.PendingQueue = kept
+		if removedDrain {
+			ensureDrainReservation(state, drainEligibleClaim(state, pol.SchedulerAlg), now, pol.SchedulerAlg)
+		}
+	}
+	reconcileDrain(state, now, pol.SchedulerAlg)
 }
 
 // reconcileDrain keeps a reservation valid or retargets it atomically.

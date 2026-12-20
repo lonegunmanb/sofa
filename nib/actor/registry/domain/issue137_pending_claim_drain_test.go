@@ -351,6 +351,102 @@ func TestIssue137ExpiredDrainIsNotRecreatedByUnrelatedTraffic(t *testing.T) {
 	}
 }
 
+func TestIssue137StaleClaimRejectedWhenNewerGenerationAlreadyActive(t *testing.T) {
+	t.Parallel()
+	now := testClock()
+	pol := Policy{}.Normalized()
+	st := NewState()
+	registerTestWorker(t, &st, now, "w1", 2, "sofa")
+
+	// Newer generation g6 for (run-137, node.s025) is already granted and active.
+	g6 := issue137Claim("taskB|g6|a0|c1", "run-137", "node.s025", "sofa", now)
+	verdict, resp, err := Claim(&st, pol, g6, now)
+	require.NoError(t, err)
+	require.Equal(t, ClaimGranted, verdict, "%+v", resp)
+
+	// Fill the remaining slot so a naive stale g3 retry would otherwise queue
+	// and grab ActiveDrain.
+	warm := issue137Claim("warm|g1|a0|c1", "run-warm", "node.warm", "sofa", now)
+	verdict, warmResp, err := Claim(&st, pol, warm, now)
+	require.NoError(t, err)
+	require.Equal(t, ClaimGranted, verdict, "%+v", warmResp)
+
+	// Delayed retry of older generation g3 for the same (RunID, NodeAddr) must
+	// be rejected as stale, tombstoned, never queued, and never granted ActiveDrain.
+	g3 := issue137Claim("taskA|g3|a0|c1", "run-137", "node.s025", "sofa", now.Add(time.Second))
+	verdict, resp, err = Claim(&st, pol, g3, now.Add(time.Second))
+	require.NoError(t, err)
+	assert.Equal(t, ClaimRejected, verdict, "%+v", resp)
+	assert.False(t, resp.Granted)
+	assert.False(t, resp.Pending)
+	assert.Empty(t, st.PendingQueue)
+	assert.Nil(t, st.ActiveDrain)
+	assert.Contains(t, st.ClosedClaims, g3.LeaseKey)
+
+	// Releasing the warmup slot frees capacity; an unrelated task (#138) must
+	// immediately receive the free slot without any drain starvation.
+	releaseByLeaseID(t, &st, pol, warmResp.LeaseID, now.Add(2*time.Second))
+	issue138 := issue137Claim("issue138|g1|a0|c1", "run-138", "node.138", "sofa", now.Add(2*time.Second))
+	verdict, resp, err = Claim(&st, pol, issue138, now.Add(2*time.Second))
+	require.NoError(t, err)
+	assert.Equal(t, ClaimGranted, verdict, "%+v", resp)
+	assert.True(t, resp.Granted)
+	assert.Nil(t, st.ActiveDrain)
+	assert.Equal(t, 2, st.Processes["w1"].ActiveSlots)
+}
+
+func TestIssue137PersistedZombiePendingClaimSelfHealedOnUnrelatedClaim(t *testing.T) {
+	t.Parallel()
+	now := testClock()
+	pol := Policy{}.Normalized()
+	st := NewState()
+	registerTestWorker(t, &st, now, "w1", 2, "sofa")
+
+	// Newer generation g6 for (run-137, node.s025) holds 1 of 2 worker slots.
+	g6 := issue137Claim("taskB|g6|a0|c1", "run-137", "node.s025", "sofa", now)
+	verdict, resp, err := Claim(&st, pol, g6, now)
+	require.NoError(t, err)
+	require.Equal(t, ClaimGranted, verdict, "%+v", resp)
+
+	// Simulate pre-fix persisted state containing both active g6 AND a fresh
+	// zombie g3 in PendingQueue owning ActiveDrain on w1.
+	zombieKey := "taskA|g3|a0|c1"
+	st.PendingQueue = append(st.PendingQueue, regtypes.PendingClaim{
+		LeaseKey:      zombieKey,
+		RunID:         "run-137",
+		NodeAddr:      "node.s025",
+		Executor:      "sofa",
+		MilliCPU:      1000,
+		MemoryBytes:   512 * 1024 * 1024,
+		RequestedAt:   now,
+		IssuedAt:      now,
+		Deadline:      now.Add(pol.MaxClaimLifetime),
+		LastAttemptAt: now,
+		Attempts:      1,
+	})
+	st.ActiveDrain = &regtypes.DrainReservation{
+		LeaseKey:        zombieKey,
+		RunID:           "run-137",
+		NodeAddr:        "node.s025",
+		TargetProcessID: "w1",
+		MilliCPU:        1000,
+		MemoryBytes:     512 * 1024 * 1024,
+		ReservedAt:      now,
+	}
+
+	// An unrelated task calling ClaimSlot must self-heal the zombie g3, clear
+	// its ActiveDrain, tombstone g3, and take the free slot on w1.
+	issue138 := issue137Claim("issue138|g1|a0|c1", "run-138", "node.138", "sofa", now.Add(time.Second))
+	verdict, resp, err = Claim(&st, pol, issue138, now.Add(time.Second))
+	require.NoError(t, err)
+	assert.Equal(t, ClaimGranted, verdict, "unrelated task must get the free slot after self-healing zombie g3: %+v", resp)
+	assert.True(t, resp.Granted)
+	assert.Empty(t, st.PendingQueue)
+	assert.Nil(t, st.ActiveDrain)
+	assert.Contains(t, st.ClosedClaims, zombieKey)
+	assert.Equal(t, 2, st.Processes["w1"].ActiveSlots)
+}
+
 func mustClaimVerdict(t *testing.T, st *State, pol Policy, req *regtypes.ClaimSlotReq, now time.Time) Verdict {
 	t.Helper()
 	verdict, resp, err := Claim(st, pol, req, now)

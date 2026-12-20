@@ -462,7 +462,7 @@ func Claim(st *State, pol Policy, req *regtypes.ClaimSlotReq, now time.Time) (Ve
 	}
 
 	pruneDeadRecords(st, now)
-	prunePendingClaims(st, now, pol.SchedulerAlg)
+	prunePendingClaims(st, pol, now)
 	pruneClosedClaims(st, now, pol.ClosedClaimTTL)
 	if supersedePendingClaims(st, pol, req, leaseKey, now) {
 		return ClaimRejected, &regtypes.ClaimSlotResp{
@@ -1026,7 +1026,7 @@ func Sweep(st *State, pol Policy, epoch uint64, now time.Time) (Verdict, bool) {
 	// ClosedClaims tombstones. Queued claims themselves never expire by time: a claim
 	// that legally entered PendingQueue waits as long as GPU capacity takes.
 	drainBefore := st.ActiveDrain != nil
-	prunePendingClaims(st, now, pol.SchedulerAlg)
+	prunePendingClaims(st, pol, now)
 	pruneClosedClaims(st, now, pol.ClosedClaimTTL)
 	if pruneClaimIssuances(st, now) {
 		return SweepApplied, len(targets) > 0
@@ -1049,7 +1049,7 @@ func Reconcile(st *State, pol Policy, now time.Time) bool {
 	ensureMaps(st)
 	dead := pruneDeadRecords(st, now)
 	before := len(st.PendingQueue)
-	prunePendingClaims(st, now, pol.SchedulerAlg)
+	prunePendingClaims(st, pol, now)
 	closed := pruneClosedClaims(st, now, pol.ClosedClaimTTL)
 	evidenced := pruneClaimIssuances(st, now)
 	return dead || closed || evidenced || len(st.PendingQueue) != before
@@ -1061,7 +1061,7 @@ func Project(st *State, pol Policy, now time.Time) *regtypes.ListProcessesResp {
 	working := st.Clone()
 	ensureMaps(&working)
 	pruneDeadRecords(&working, now)
-	prunePendingClaims(&working, now, pol.SchedulerAlg)
+	prunePendingClaims(&working, pol, now)
 	pruneClosedClaims(&working, now, pol.ClosedClaimTTL)
 	pruneClaimIssuances(&working, now)
 
