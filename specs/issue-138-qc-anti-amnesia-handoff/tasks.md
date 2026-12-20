@@ -1,0 +1,23 @@
+# Issue 138 — Tasks
+
+- [x] Add QC-aware context governor rotation cap (`DefaultMaxQCHandoffRotations = 2`) and use `MaxHandoffRotations()` in draining decision.
+- [x] Enable context-pressure monitoring for `qc` in `GateController` while preserving read-only exemptions for other roles and read-only tool policy.
+- [x] Implement QC draining advisory, bounded grace, post-grace handoff deny reason, and protocol/handoff tool exemptions.
+- [x] Add `QCHandoffSummary` validation, normalization, redaction, compact prompt formatting, and ledger snapshot formatting in `nib/session/qc_handoff.go`.
+- [x] Add `sofa_qc_handoff` tool schema/handler mounted in `QCProtocolTools` as `HostToolCheckpoint` without workspace mutation or verdict submission.
+- [x] Store/consume QC handoff summary on `GateController`.
+- [x] Wire `RunQCPhase` `RotateForContextHandoff` to fresh-session rotation preserving same round, ledger, frozen setup, and read-only mode; clear `SessionID`/`ResumeSessionID`; seed redacted handoff prompt + ledger snapshot.
+- [x] Wire production secret redactor into `QCSessionConfig.Scrub` in `internal/worker/runner/worker_runner.go`.
+- [x] Add transitional `session.ToolSofaQCHandoff` alias in `internal/session/protocol_tools.go`.
+- [x] Add unit tests in `nib/session/qc_handoff_test.go` for rotation, grace/deny, cap, redaction, invalid/premature handoff.
+- [x] Update existing QC list-issues registration test for always-mounted `sofa_qc_handoff`.
+- [x] Add production-wired integration tests in `internal/worker/runner/qc_anti_amnesia_handoff_integration_test.go` for same-round rotation/read-only/ledger and rotation cap.
+- [x] QC-001 rework: append model-visible QC handoff guidance to turn prompts (including turn-boundary pressure and Codex allowed-hook suppression), stop QC ledger-only auto-rotation at grace settlement, and add `TestQCHandoff_CodexSuppressionStillGetsVisibleGuidanceBeforeRotation`.
+- [x] QC-002 rework: exempt mounted QC ledger protocol tools (`sofa_qc_list_issues`, `sofa_qc_open_issues`, `sofa_qc_resolve_issues`) from handoff grace/locks and add `TestQCHandoff_MountedLedgerToolsStayExemptAtGraceBoundary`.
+- [x] QC-003 rework: branch continuation overlay guidance on completed/running/not-run status (negated not-started phrases win over design words, terminal completed/finished/passed/failed/no-longer-running outcomes win over `started`/`running` substrings, and unknown statuses get neutral conditional guidance rather than an unconditional rerun directive) and add `TestQCHandoff_ContinuationGuidanceHonorsOverlayStatus`.
+- [x] QC-004 rework: retain/replay the full QC handoff seed prompt on first-fresh-turn transport retry and add `TestQCHandoff_SeedReplayedAfterTransportBreakBeforeDelivery`.
+- [x] QC-005 rework: scrub complete summary and ledger strings before truncation with final prompt scrub defense-in-depth and add `TestQCHandoff_RedactsBeforeTruncation`.
+- [x] QC-006 rework: make handoff truncation UTF-8 rune-safe and verify multilingual prompt through proto3 `StartTurnRequest` marshaling in `TestQCHandoff_MultilingualSummaryStaysValidUTF8ThroughProtoPrompt`.
+- [x] QC-007 rework: point the summary Production Wiring consumer entry at the actual `ConsumeQCHandoffSummary` call in `nib/session/runner.go:842`.
+- [x] Run targeted race tests, lint, and `nibboundary` boundary verification.
+- [x] Write spec artifacts and `/.sofa/artifacts/summary.md` with required Production Wiring and Rerun & Compat Tests sections.

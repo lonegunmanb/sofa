@@ -122,7 +122,10 @@ type QCSessionConfig struct {
 	ToolBindings []toolruntime.ToolBinding
 	MCPResources []toolruntime.MCPResourceSpec
 	// WorkspaceProbe supplies an optional read-only physical fingerprint for snapshot dedup.
-	WorkspaceProbe        WorkspaceProbe
+	WorkspaceProbe WorkspaceProbe
+	// Scrub redacts secrets from recorded QC handoff summaries and continuation prompts. Nil
+	// disables scrubbing.
+	Scrub                 func(string) string
 	MaxProtocolAttempts   int
 	MaxTurns              int
 	ToolCallQuota         map[string]int
@@ -678,6 +681,7 @@ func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
 		return QCResult{}, err
 	}
 	defer func() { opened.closeCurrent(holder.current()) }()
+	initialPrompt := cfg.Prompt + qcSeverityAndRealisticTriggerPrompt
 	outcome, err := driveTurnLoop(ctx, turnLoopParams{
 		Session:             opened.session,
 		RecoverSession:      opened.recover,
@@ -685,7 +689,7 @@ func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
 		CloseSession:        opened.closeCurrent,
 		Gates:               setup.gates,
 		RetryExec:           setup.retryExec,
-		InitialPrompt:       cfg.Prompt + qcSeverityAndRealisticTriggerPrompt,
+		InitialPrompt:       initialPrompt,
 		MaxProtocolAttempts: opened.maxProtocol,
 		MaxTurns:            opened.maxTurns,
 		StallTimeout:        cfg.StallTimeout,
@@ -694,6 +698,9 @@ func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
 		AllowHumanPause:     false,
 		IsQC:                true,
 		NativeTerminalTool:  ToolSofaQCSubmitVerdict,
+		RotateForContextHandoff: func(rctx context.Context) (runtime.Session, func(runtime.Event), string, error) {
+			return rotateQCSessionForContextHandoff(rctx, cfg, setup, opened, initialPrompt)
+		},
 	})
 	return qcPhaseResult(holder, setup, outcome, err)
 }
@@ -733,6 +740,7 @@ func prepareQCPhase(cfg QCSessionConfig, holder *sessionHolder) (*qcPhaseSetup, 
 		SuppressHumanBoardGate: true,
 		SessionRole:            gateRole,
 		WorkspaceProbe:         cfg.WorkspaceProbe,
+		Scrub:                  cfg.Scrub,
 		PermissionMode:         readOnlyPermissionMode,
 		ReadOnlyExecMode:       turngatedomain.ReadOnlyExecAllow,
 	})
@@ -773,12 +781,13 @@ func openQCPhaseSession(
 		cfg.SessionRole, cfg.Round, holder, cfg.Model,
 	)
 	setup.relay.set(emit)
+	relayEmit := setup.relay.forward
 	closeCurrent := func(current runtime.Session) {
-		closeSessionBounded(current, cfg.SessionCloseTimeout, emit, cfg.SessionRole, cfg.Round, cfg.Model)
+		closeSessionBounded(current, cfg.SessionCloseTimeout, relayEmit, cfg.SessionRole, cfg.Round, cfg.Model)
 	}
 	recovery := newSessionRecovery(
 		cfg.Opener, setup.sessionCfg, "", setup.retryExec, setup.gates,
-		strings.TrimSpace(cfg.BaseSession.ResumeSessionID) != "", emit, cfg.OnSessionOpened,
+		strings.TrimSpace(cfg.BaseSession.ResumeSessionID) != "", relayEmit, cfg.OnSessionOpened,
 	)
 	recovery.sessionRole = "qc"
 	recoverSession := func(rctx context.Context, current runtime.Session, cause error, completedTurns int) (runtime.Session, bool, error) {
@@ -797,8 +806,47 @@ func openQCPhaseSession(
 	maxProto, maxTurns := resolvePhaseTurnLimits(cfg.MaxProtocolAttempts, cfg.MaxTurns)
 	return &openedPhaseSession{
 		session: sess, emit: emit, closeCurrent: closeCurrent, recover: recoverSession,
-		reopen: reopenSession, maxProtocol: maxProto, maxTurns: maxTurns,
+		reopen: reopenSession, holder: holder, maxProtocol: maxProto, maxTurns: maxTurns,
 	}, nil
+}
+
+func rotateQCSessionForContextHandoff(
+	ctx context.Context,
+	cfg QCSessionConfig,
+	setup *qcPhaseSetup,
+	opened *openedPhaseSession,
+	initialPrompt string,
+) (runtime.Session, func(runtime.Event), string, error) {
+	if opened.holder == nil || opened.holder.current() == nil {
+		return nil, nil, "", errors.New("qc context handoff rotation requires an active session holder")
+	}
+	forcedLedgerHandoff := setup.gates.ForcedLedgerHandoff()
+	opened.closeCurrent(opened.holder.current())
+	setup.gates.AdvanceGeneration()
+	nextEmit := newPhaseSessionEmitter(
+		cfg.OnEvent, setup.gates, setup.gates.SessionGeneration(),
+		cfg.SessionRole, cfg.Round, opened.holder, cfg.Model,
+	)
+	setup.relay.set(nextEmit)
+	freshCfg := setup.sessionCfg
+	freshCfg.SessionID = ""
+	freshCfg.ResumeSessionID = ""
+	fresh, effectiveCfg, err := setup.retryExec.OpenWithRetry(ctx, cfg.Opener, freshCfg, "")
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("open fresh QC session after context handoff: %w", err)
+	}
+	namespace := effectiveHostToolNamespace(effectiveCfg.HostToolNamespace, setup.sessionCfg.HostToolNamespace)
+	bindOpenedSessionGates(ctx, cfg.Opener, setup.gates, fresh, namespace)
+	opened.holder.set(fresh)
+	notifySessionOpened(ctx, cfg.Opener, cfg.OnSessionOpened, fresh.ID())
+	summary, hasSummary := setup.gates.ConsumeQCHandoffSummary()
+	prompt := buildQCHandoffPrompt(initialPrompt, summary, hasSummary, forcedLedgerHandoff, setup.ledger.AllIssues(), setup.gates.scrubQCHandoffText)
+	if scrub := setup.gates.scrub; scrub != nil {
+		prompt = scrub(prompt)
+	}
+	opened.session = fresh
+	opened.emit = nextEmit
+	return fresh, nextEmit, prompt, nil
 }
 
 func qcPhaseResult(
@@ -1250,6 +1298,9 @@ type turnLoopParams struct {
 	// RotateForContextHandoff is set by Work phases to perform the serialized
 	// CloseSession -> AdvanceGeneration -> WorkspaceProbe -> OpenFreshSession handoff.
 	RotateForContextHandoff func(ctx context.Context) (runtime.Session, func(runtime.Event), string, error)
+	// seedPrompt retains the first fresh QC handoff prompt so a transport retry before delivery
+	// replays the full handoff seed rather than the generic stall continuation prompt.
+	seedPrompt string
 }
 
 func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) {
@@ -1283,7 +1334,8 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 		}
 		turnText.Reset()
 		observer := turnEventObserver(&turnText, p.OnEvent)
-		summary, preemptReason, err := runOneTurn(ctx, &p, nextPrompt, observer)
+		turnPrompt := qcTurnPrompt(&p, nextPrompt)
+		summary, preemptReason, err := runOneTurn(ctx, &p, turnPrompt, observer)
 		if out, ok := p.Gates.Outcome(); ok {
 			return out, nil
 		}
@@ -1298,6 +1350,7 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 			scheduledSent = true
 			continue
 		}
+		p.seedPrompt = ""
 		turns++
 		truncation.consecutive = 0
 		handled, prompt, preemptErr := maybeHandleTurnPreemption(ctx, &p, preemptReason)
@@ -1382,6 +1435,7 @@ func handleTurnExecutionError(
 	}
 	action := turnErrorAction{retry: true, session: next}
 	if turns == 0 && state.atTurnZero {
+		p.seedPrompt = ""
 		action.nextPrompt = rebuildPromptAfterTurnZeroTruncation(*p, initialTaskPrompt)
 		action.promptSet = true
 		state.atTurnZero = false
@@ -1413,6 +1467,7 @@ func handleOutputTruncatedError(
 	if turns == 0 {
 		state.atTurnZero = true
 	}
+	p.seedPrompt = ""
 	return turnErrorAction{
 		retry:      true,
 		nextPrompt: outputTruncationContinuationPrompt(*p, state.consecutive, turnErr),
@@ -1540,6 +1595,9 @@ func handleTurnPreemption(
 		}
 		p.Session = fresh
 		p.OnEvent = freshEmit
+		if p.IsQC {
+			p.seedPrompt = prompt
+		}
 		return true, prompt, nil
 	case TurnPreemptBlindGateDeny:
 		reasons := p.Gates.DrainBlindDenyReasons()
@@ -1816,14 +1874,33 @@ func runOneTurn(
 		}
 	}
 	return p.RetryExec.RunTurnWithPreemption(ctx, p.Session, prompt, WatchdogTurnOptions{
-		Gates:         p.Gates,
-		StallTimeout:  p.StallTimeout,
-		CheckInterval: p.CheckInterval,
-		OnEvent:       onEvent,
-		Reopen:        reopen,
-		CloseSession:  p.CloseSession,
-		PreemptCh:     preemptCh,
+		Gates:              p.Gates,
+		StallTimeout:       p.StallTimeout,
+		CheckInterval:      p.CheckInterval,
+		OnEvent:            onEvent,
+		Reopen:             reopen,
+		CloseSession:       p.CloseSession,
+		PreemptCh:          preemptCh,
+		ContinuationPrompt: p.seedPrompt,
 	})
+}
+
+func qcTurnPrompt(p *turnLoopParams, nextPrompt string) string {
+	if p.seedPrompt != "" {
+		return p.seedPrompt
+	}
+	if !p.IsQC {
+		return nextPrompt
+	}
+	return appendQCHandoffPromptGuidance(nextPrompt, p.Gates)
+}
+
+func appendQCHandoffPromptGuidance(prompt string, gates *GateController) string {
+	guidance := gates.QCHandoffPromptGuidance()
+	if guidance == "" {
+		return prompt
+	}
+	return appendPromptSection(prompt, guidance)
 }
 
 func turnEventObserver(turnText *strings.Builder, emitter func(runtime.Event)) func(runtime.Event) {

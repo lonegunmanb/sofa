@@ -13,6 +13,9 @@ const (
 	DefaultHandoffGraceToolCalls = 5
 	// DefaultMaxHandoffRotations caps active watermark rotations per Work attempt.
 	DefaultMaxHandoffRotations = 4
+	// DefaultMaxQCHandoffRotations caps active watermark rotations per QC round so a
+	// misbehaving QC session cannot spin through fresh sessions forever.
+	DefaultMaxQCHandoffRotations = 2
 
 	minTokenDropBaselineFloor       = 32000
 	minTokenDropLimitFraction       = 0.35
@@ -21,6 +24,8 @@ const (
 )
 
 const handoffDrainingAdvisory = "[HARNESS HANDOFF 80%] Context window reached 80% of auto-compaction threshold. Read-only exploration is now locked. Within 5 tool calls, save any pending edits and call sofa_checkpoint with exact (1) file:line:function coordinates, (2) verified/ruled-out hypotheses & latest test result, and (3) exact next edit command. A fresh 0%-load session will immediately continue from your checkpoint."
+
+const qcHandoffDrainingAdvisory = "[QC HANDOFF 80%] QC context window reached 80% of auto-compaction threshold. Within 5 tool calls, call sofa_qc_handoff with audited_files, verified_findings, open_issue_ids, overlay_test_design, overlay_test_status, and remaining_checks. Do not submit a verdict unless the audit is complete. A fresh 0%-load QC session will immediately continue in the same QC round from your handoff summary and the retained QC ledger."
 
 type blindDenyReason struct {
 	key    string
@@ -35,6 +40,7 @@ type ContextGovernor struct {
 	handoffDraining        bool
 	handoffGraceRemaining  int
 	handoffRotations       int
+	maxHandoffRotations    int
 	handoffCheckpointReady bool
 	forcedLedgerHandoff    bool
 	nativePressure         bool
@@ -51,7 +57,25 @@ type ContextGovernor struct {
 
 // NewContextGovernor creates a governor at session generation 1.
 func NewContextGovernor() *ContextGovernor {
-	return &ContextGovernor{generation: 1}
+	return &ContextGovernor{generation: 1, maxHandoffRotations: DefaultMaxHandoffRotations}
+}
+
+// SetMaxHandoffRotations overrides the per-attempt active handoff rotation cap.
+// Values <= 0 restore the package default.
+func (g *ContextGovernor) SetMaxHandoffRotations(limit int) {
+	if limit <= 0 {
+		g.maxHandoffRotations = DefaultMaxHandoffRotations
+		return
+	}
+	g.maxHandoffRotations = limit
+}
+
+// MaxHandoffRotations reports the configured active handoff rotation cap.
+func (g *ContextGovernor) MaxHandoffRotations() int {
+	if g.maxHandoffRotations <= 0 {
+		return DefaultMaxHandoffRotations
+	}
+	return g.maxHandoffRotations
 }
 
 // Generation reports the current session generation.
@@ -277,7 +301,7 @@ func (g *ContextGovernor) shouldEnterDraining(p runtime.ContextPressure) bool {
 		p.EffectiveAutoCompactLimit > 0 &&
 		p.FillRatio >= DefaultHandoffWatermarkRatio &&
 		!g.handoffDraining &&
-		g.handoffRotations < DefaultMaxHandoffRotations
+		g.handoffRotations < g.MaxHandoffRotations()
 }
 
 func (g *ContextGovernor) tokenDropFloor(known bool, limit int64) int64 {

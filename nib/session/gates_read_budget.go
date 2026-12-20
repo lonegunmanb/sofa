@@ -764,12 +764,14 @@ func (g *GateController) removePendingAdvisoryLocked(advisory string) {
 }
 
 func (g *GateController) removePendingHandoffAdvisoryLocked() {
-	g.removePendingAdvisoryLocked(handoffDrainingAdvisory)
-	for _, entry := range g.pendingPostCompletions {
-		if entry == nil || entry.advisory == "" {
-			continue
+	for _, advisory := range []string{handoffDrainingAdvisory, qcHandoffDrainingAdvisory} {
+		g.removePendingAdvisoryLocked(advisory)
+		for _, entry := range g.pendingPostCompletions {
+			if entry == nil || entry.advisory == "" {
+				continue
+			}
+			entry.advisory = removeAdvisoryPart(entry.advisory, advisory)
 		}
-		entry.advisory = removeAdvisoryPart(entry.advisory, handoffDrainingAdvisory)
 	}
 }
 
