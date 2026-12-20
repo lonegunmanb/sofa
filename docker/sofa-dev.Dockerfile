@@ -128,6 +128,7 @@ RUN set -eux; \
     gopls version
 
 COPY go.mod go.sum /tmp/go-warmup/
+COPY nib/sdk/go/go.mod nib/sdk/go/go.sum /tmp/go-warmup/nib/sdk/go/
 RUN set -eux; \
     cd /tmp/go-warmup; \
     go build std; \
@@ -161,3 +162,21 @@ RUN set -eux; \
     ln -sf /go/bin/deadcode /usr/local/bin/deadcode; \
     rm -rf /root/.cache/go-build /go/pkg/mod; \
     command -v deadcode
+
+# 10. Build custom golangci-lint with github.com/lonegunmanb/tmgocheck module plugin baked in
+#     so `golangci-lint run` executes tmgocheck rules directly without runtime plugin compilation.
+ARG TMGOCHECK_VERSION=a6c21190170f7ec7c7d067a0d803beb555a26592d9c8a0388bb5874dddbc0478
+RUN set -eux; \
+    gcl_ver="v$(golangci-lint --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)"; \
+    mkdir -p /tmp/gcl-custom; \
+    git clone https://github.com/lonegunmanb/tmgocheck.git /tmp/tmgocheck; \
+    git -C /tmp/tmgocheck checkout "${TMGOCHECK_VERSION}"; \
+    printf 'version: %s\ndestination: /tmp/gcl-custom/bin\nname: golangci-lint\nplugins:\n  - module: github.com/lonegunmanb/tmgocheck\n    path: /tmp/tmgocheck\n' "${gcl_ver}" > /tmp/gcl-custom/.custom-gcl.yml; \
+    cd /tmp/gcl-custom; \
+    golangci-lint custom; \
+    cd /; \
+    mv -f /tmp/gcl-custom/bin/golangci-lint /go/bin/golangci-lint; \
+    chmod 0755 /go/bin/golangci-lint; \
+    ln -sf /go/bin/golangci-lint /usr/local/bin/golangci-lint; \
+    rm -rf /tmp/gcl-custom /tmp/tmgocheck /root/.cache/go-build /go/pkg/mod; \
+    golangci-lint --version

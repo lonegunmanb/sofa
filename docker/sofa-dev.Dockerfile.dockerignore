@@ -3,3 +3,5 @@
 !web/package-lock.json
 !go.mod
 !go.sum
+!nib/sdk/go/go.mod
+!nib/sdk/go/go.sum
