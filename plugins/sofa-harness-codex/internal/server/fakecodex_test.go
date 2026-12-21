@@ -120,6 +120,10 @@ const fakeRetryWarningGateEnv = "SOFA_FAKE_RETRY_WARNING_GATE"
 // fakeRetryErrorMessageEnv overrides the scripted error notification message.
 const fakeRetryErrorMessageEnv = "SOFA_FAKE_RETRY_ERROR_MESSAGE"
 
+// fakeBoundaryToolSecretEnv supplies the opaque credential embedded at the
+// truncation boundaries of the scripted mcpToolCall turn.
+const fakeBoundaryToolSecretEnv = "SOFA_FAKE_BOUNDARY_TOOL_SECRET"
+
 // issue82OrphanMessage is the exact provider error payload from GitHub Issue #82.
 const issue82OrphanMessage = `{"error":{"message":"No tool output found for tool call call_00_sMYpX45p2RgeiLpuxv4t1049.","type":"invalid_request_error","code":"invalid_request_error"}}`
 
@@ -961,6 +965,9 @@ func scriptClassicTurn(notify func(string, any), state *fakeAppState, turn *fake
 	case "compaction":
 		scriptCompactionTurn(notify, state, turn)
 		return
+	case "mcp-boundary-secret-tool":
+		scriptMCPBoundarySecretToolTurn(notify, turn)
+		return
 	}
 	notify("item/started", map[string]any{
 		"threadId": turn.threadID, "turnId": turn.turnID,
@@ -987,6 +994,38 @@ func scriptClassicTurn(notify func(string, any), state *fakeAppState, turn *fake
 		"item": map[string]any{"id": "item-1", "type": "commandExecution",
 			"command": json.RawMessage(`["ls","-la"]`), "status": "completed",
 			"output": json.RawMessage(`{"exitCode":0}`)},
+	})
+	notify("turn/completed", map[string]any{
+		"threadId": turn.threadID,
+		"turn":     map[string]any{"id": turn.turnID, "status": "completed"},
+	})
+}
+
+func scriptMCPBoundarySecretToolTurn(notify func(string, any), turn *fakeTurn) {
+	secret := strings.TrimSpace(os.Getenv(fakeBoundaryToolSecretEnv))
+	if secret == "" {
+		secret = "q7z2v-issue146-boundary-secret"
+	}
+	// Place the secret so a pre-scrub summary cut retains its first five bytes.
+	argumentPad := strings.Repeat("a", maxArgumentTextBytes-len(`token="`)-5)
+	errorPad := strings.Repeat("b", maxToolTextBytes-5)
+	notify("item/started", map[string]any{
+		"threadId": turn.threadID, "turnId": turn.turnID,
+		"item": map[string]any{
+			"id": "item-issue146", "type": "mcpToolCall", "server": "nib_host",
+			"tool": "sofa_boundary", "status": "inProgress",
+			"arguments": json.RawMessage(`{"token":"` + argumentPad + secret + ` tail"}`),
+		},
+	})
+	notify("item/completed", map[string]any{
+		"threadId": turn.threadID, "turnId": turn.turnID,
+		"item": map[string]any{
+			"id": "item-issue146", "type": "mcpToolCall", "server": "nib_host",
+			"tool": "sofa_boundary", "status": "failed",
+			"errMsg":    errorPad + secret + " tail",
+			"arguments": json.RawMessage(`{"token":"` + secret + `"}`),
+			"output":    json.RawMessage(`{"value":"` + secret + `"}`),
+		},
 	})
 	notify("turn/completed", map[string]any{
 		"threadId": turn.threadID,
