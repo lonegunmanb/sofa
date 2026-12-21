@@ -9425,6 +9425,7 @@ type deleteCleanupInputs struct {
 	toCancelNib      []string
 	toCancel         []cancelMergeAction
 	sources          []gitx.SourceRef
+	protectedSources []gitx.SourceRef
 	preserves        []gitx.PreserveRef
 	sourceAuthByRepo map[string]git.AuthConfig
 	runID            string
@@ -9479,6 +9480,7 @@ func (a *RunActor) collectDeletePhaseInputs(st *persistedRunState, loaded *plan.
 	for _, s := range st.Sources {
 		inputs.sources = append(inputs.sources, gitx.SourceRef{URL: s.URL, Branch: s.Branch})
 	}
+	inputs.protectedSources = append([]gitx.SourceRef(nil), st.Ledger.ProtectedSources...)
 	inputs.preserves = make([]gitx.PreserveRef, 0, len(st.EvaluatedPreserves))
 	for _, p := range st.EvaluatedPreserves {
 		inputs.preserves = append(inputs.preserves, p)
@@ -9546,11 +9548,22 @@ func (a *RunActor) foldDeleteBranchesLocked(ctx context.Context, st *persistedRu
 	return status, cleanupTargets, nil
 }
 
-// deleteCleanupBranches deletes every planned remote branch.
+// deleteCleanupBranches deletes every planned remote branch and sweeps leftover per-attempt
+// checkpoint/candidate branches for the run prefix when the GitAdapter supports prefix listing.
 func (a *RunActor) deleteCleanupBranches(ctx context.Context, inputs *deleteCleanupInputs, cleanupTargets []gitx.BranchTarget, status RunStatus) ([]gitx.BranchTarget, *DeleteRunResp, error) {
-	groups := groupDeleteBranchTargets(cleanupTargets)
+	groups := groupDeleteBranchTargetsForRun(cleanupTargets, inputs)
 	deletedBranches := make([]gitx.BranchTarget, 0, len(cleanupTargets))
+	var lister remoteBranchPrefixLister
+	canSweep := false
+	sweepRunID, sweepOK := remotePrefixSweepRunID(inputs.runID)
+	if a.opts.GitAdapter != nil && sweepOK {
+		lister, canSweep = a.opts.GitAdapter.(remoteBranchPrefixLister)
+	}
 	for _, group := range groups {
+		needsDelete := len(group.targets) > 0
+		if !needsDelete && !canSweep {
+			continue
+		}
 		auth, keys := authRefsForRepo(inputs.sourceAuthByRepo, group.repoURL)
 		resolvedAuth, err := a.resolveGitAuth(ctx, inputs.runID, inputs.namespace, inputs.runOverrides, auth, keys)
 		if err != nil {
@@ -9562,9 +9575,29 @@ func (a *RunActor) deleteCleanupBranches(ctx context.Context, inputs *deleteClea
 				DeletedBranches: deletedBranches,
 			}, nil
 		}
-		deletedNames, deleteErr := a.deleteRemoteBranchGroup(ctx, group.repoURL, branchNamesFromTargets(group.targets), resolvedAuth)
+		mergedTargets := group.targets
+		if canSweep {
+			prefixes := remotePrefixSweepPrefixes(sweepRunID)
+			sweepCtx, cancel := context.WithTimeout(ctx, a.deleteBatchTimeout())
+			listed, listErr := lister.ListRemoteBranchesWithPrefix(sweepCtx, group.repoURL, prefixes, resolvedAuth)
+			cancel()
+			if listErr != nil {
+				return deletedBranches, &DeleteRunResp{ //nolint:nilerr // Retryable prefix sweep failure must keep the run DELETING
+					Deleted:         false,
+					Status:          status,
+					ErrorCode:       ErrCodeConflict,
+					ErrorMessage:    fmt.Sprintf("list remote branches in %s: %v", group.repoURL, listErr),
+					DeletedBranches: deletedBranches,
+				}, nil
+			}
+			mergedTargets = mergeDeleteGroupTargets(group, listed, inputs)
+		}
+		if len(mergedTargets) == 0 {
+			continue
+		}
+		deletedNames, deleteErr := a.deleteRemoteBranchGroup(ctx, group.repoURL, branchNamesFromTargets(mergedTargets), resolvedAuth)
 		pruneErr := a.pruneDeletedLedgerBranches(ctx, group.repoURL, deletedNames)
-		deletedBranches = append(deletedBranches, branchTargetsForNames(group.targets, deletedNames)...)
+		deletedBranches = append(deletedBranches, branchTargetsForNames(mergedTargets, deletedNames)...)
 		if pruneErr != nil {
 			return deletedBranches, &DeleteRunResp{
 				Deleted:         false,

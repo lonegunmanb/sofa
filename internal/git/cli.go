@@ -313,6 +313,112 @@ func validateBranchForCLI(branch string) (string, error) {
 	return NormalizeBranchName(branch)
 }
 
+func validateRemoteBranchPrefix(prefix string) (string, error) {
+	if prefix == "" {
+		return "", errors.New("branch prefix is required")
+	}
+	if !strings.HasSuffix(prefix, "/") {
+		return "", fmt.Errorf("branch prefix %q must end with '/'", prefix)
+	}
+	if strings.HasPrefix(prefix, "-") {
+		return "", fmt.Errorf("branch prefix %q must not start with '-'", prefix)
+	}
+	if strings.ContainsAny(prefix, "*?[]\\") {
+		return "", fmt.Errorf("branch prefix %q contains prohibited glob characters", prefix)
+	}
+	if strings.TrimSpace(prefix) != prefix || strings.IndexFunc(prefix, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}) >= 0 {
+		return "", fmt.Errorf("branch prefix %q must not contain whitespace or control characters", prefix)
+	}
+	base := strings.TrimSuffix(prefix, "/")
+	if _, err := NormalizeBranchName(base); err != nil {
+		return "", fmt.Errorf("invalid branch prefix %q: %w", prefix, err)
+	}
+	return prefix, nil
+}
+
+func validateRemoteBranchPrefixes(prefixes []string) ([]string, error) {
+	clean := make([]string, 0, len(prefixes))
+	seen := make(map[string]struct{}, len(prefixes))
+	for _, prefix := range prefixes {
+		valid, err := validateRemoteBranchPrefix(prefix)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := seen[valid]; ok {
+			continue
+		}
+		seen[valid] = struct{}{}
+		clean = append(clean, valid)
+	}
+	return clean, nil
+}
+
+func parseRemoteBranchesWithPrefixes(stdout string, prefixes []string) []string {
+	seen := make(map[string]struct{})
+	for _, rawLine := range strings.Split(stdout, "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		branch, ok := strings.CutPrefix(fields[1], "refs/heads/")
+		if !ok || branch == "" {
+			continue
+		}
+		for _, prefix := range prefixes {
+			if strings.HasPrefix(branch, prefix) {
+				seen[branch] = struct{}{}
+				break
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for branch := range seen {
+		out = append(out, branch)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ListRemoteBranchesWithPrefix lists remote branches whose names start with one of the exact
+// trailing-slash branch prefixes. Prefixes are validated before use and matched strictly so a
+// prefix such as "sofa/ckpt/run-1/" never matches "sofa/ckpt/run-10/".
+func (a *CLIAdapter) ListRemoteBranchesWithPrefix(
+	ctx context.Context, repoURL string, prefixes []string, auth AuthConfig,
+) ([]string, error) {
+	cleanURL, err := validateRepoURLForCLI(repoURL)
+	if err != nil {
+		return nil, err
+	}
+	cleanPrefixes, err := validateRemoteBranchPrefixes(prefixes)
+	if err != nil {
+		return nil, err
+	}
+	if len(cleanPrefixes) == 0 {
+		return []string{}, nil
+	}
+	env, secrets, cleanup, err := a.buildAuthEnvCtx(ctx, cleanURL, auth)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	callCtx, cancel := a.withRemoteBranchDeleteTimeout(ctx)
+	defer cancel()
+	args := make([]string, 0, 4+len(cleanPrefixes))
+	args = append(args, "ls-remote", "--heads", "--", cleanURL)
+	for _, prefix := range cleanPrefixes {
+		args = append(args, fullBranchRef(prefix)+"*")
+	}
+	stdout, _, _, err := a.runRemoteGit(callCtx, "", env, secrets, args...)
+	if err != nil {
+		return nil, err
+	}
+	return parseRemoteBranchesWithPrefixes(stdout, cleanPrefixes), nil
+}
+
 func fullBranchRef(branch string) string {
 	return "refs/heads/" + branch
 }
