@@ -14,9 +14,10 @@ import (
 )
 
 type issue129ScriptedStep struct {
-	stall  bool
-	events []runtime.Event
-	result string
+	stall           bool
+	warningInterval time.Duration
+	events          []runtime.Event
+	result          string
 }
 
 type issue129Session struct {
@@ -61,11 +62,26 @@ func (s *issue129Session) RunTurn(
 		}
 	}
 	if step.stall {
-		select {
-		case <-ctx.Done():
-			return runtime.TurnSummary{}, ctx.Err()
-		case <-s.abortCh:
-			return runtime.TurnSummary{FinalContent: "aborted"}, nil
+		var ticks <-chan time.Time
+		if step.warningInterval > 0 {
+			ticker := time.NewTicker(step.warningInterval)
+			defer ticker.Stop()
+			ticks = ticker.C
+		}
+		for {
+			select {
+			case <-ctx.Done():
+				return runtime.TurnSummary{}, ctx.Err()
+			case <-s.abortCh:
+				return runtime.TurnSummary{FinalContent: "aborted"}, nil
+			case <-ticks:
+				if onEvent != nil {
+					onEvent(runtime.Event{
+						Kind: runtime.EventSessionWarning,
+						Text: "retrying after error: Connection failed: error sending request",
+					})
+				}
+			}
 		}
 	}
 	return runtime.TurnSummary{FinalContent: step.result}, nil

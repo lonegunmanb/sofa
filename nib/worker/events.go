@@ -88,11 +88,33 @@ func isFiniteHarnessSnapshotEvent(originalType string) bool {
 	}
 }
 
+// streamingEventTypes is the allowlist of event types carrying incremental
+// text deltas across consecutive Emit calls. Every other event is discrete and
+// must be scrubbed in one shot so its trailing characters are never held back
+// across unrelated events.
+var streamingEventTypes = map[string]struct{}{
+	"assistant_message_delta":   {},
+	"assistant_reasoning_delta": {},
+	"assistant_tool_call_delta": {},
+	"tool_shell_output":         {},
+	"tool_output":               {},
+	"log":                       {},
+}
+
+func isStreamingEventType(eventType string) bool {
+	name := strings.ToLower(strings.TrimSpace(eventType))
+	name = strings.TrimPrefix(name, "harness.")
+	_, ok := streamingEventTypes[name]
+	return ok
+}
+
 // scrubbingEventSink is a task-scoped EventSink wrapper. It keeps one
 // StreamScrubber per logical streaming text stream (event type + payload field
 // path) so a secret split across consecutive Emit payloads is redacted before
 // either fragment is forwarded, while JSON payloads stay valid JSON. Discrete
-// metadata/enum/identifier fields are scrubbed statelessly with ScrubStrict.
+// events interleaved into a live stream are scrubbed independently with
+// ScrubStrict and never flush or clear an open stream's ambiguous holdback;
+// stream tails are emitted only when Finalize closes the sink.
 type scrubbingEventSink struct {
 	mu      sync.Mutex
 	sink    executor.EventSink
@@ -133,6 +155,15 @@ func (s *scrubbingEventSink) finishStreams() []flushedEvent {
 		return nil
 	}
 	s.closed = true
+	return s.flushStreamsLocked()
+}
+
+// flushStreamsLocked drains every buffered stream scrubber into its final
+// tail at sink finalization. Callers must hold s.mu.
+func (s *scrubbingEventSink) flushStreamsLocked() []flushedEvent {
+	if len(s.streams) == 0 {
+		return nil
+	}
 	keys := make([]string, 0, len(s.streams))
 	for key := range s.streams {
 		keys = append(keys, key)
@@ -231,17 +262,18 @@ func (s *scrubbingEventSink) scrubPayload(originalType, eventType string, raw js
 	if len(raw) == 0 {
 		return raw
 	}
+	streaming := isStreamingEventType(originalType) && !isFiniteHarnessSnapshotEvent(originalType)
 	if !json.Valid(raw) {
-		return s.scrubRawText(eventType, raw)
+		return s.scrubRawText(eventType, raw, streaming)
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	var value any
 	if err := decoder.Decode(&value); err != nil {
-		return s.scrubRawText(eventType, raw)
+		return s.scrubRawText(eventType, raw, streaming)
 	}
 	if text, ok := value.(string); ok {
-		return s.scrubJSONTextPayload(eventType, raw, text)
+		return s.scrubJSONTextPayload(eventType, raw, text, streaming)
 	}
 	if isQCVerdictSummaryPayload(originalType, value) {
 		return s.scrubQCVerdictSummaryPayload(eventType, raw, value)
@@ -249,12 +281,11 @@ func (s *scrubbingEventSink) scrubPayload(originalType, eventType string, raw js
 	if isSuccessfulOutcomePayload(originalType, value) {
 		return s.scrubFiniteJSONPayload(eventType, raw, value)
 	}
-	finiteSnapshot := isFiniteHarnessSnapshotEvent(originalType)
-	scrubbed, changed := s.scrubJSONValue(eventType, nil, value, true, finiteSnapshot)
+	scrubbed, changed := s.scrubJSONValue(eventType, nil, value, true, !streaming)
 	if !changed {
 		return raw
 	}
-	return s.marshalScrubbedPayload(eventType, raw, scrubbed)
+	return s.marshalScrubbedPayload(eventType, raw, scrubbed, streaming)
 }
 
 const (
@@ -370,13 +401,13 @@ func (s *scrubbingEventSink) scrubFiniteJSONPayload(eventType string, raw json.R
 	if !changed {
 		return raw
 	}
-	return s.marshalScrubbedPayload(eventType, raw, scrubbed)
+	return s.marshalScrubbedPayload(eventType, raw, scrubbed, false)
 }
 
-func (s *scrubbingEventSink) marshalScrubbedPayload(eventType string, raw json.RawMessage, value any) json.RawMessage {
+func (s *scrubbingEventSink) marshalScrubbedPayload(eventType string, raw json.RawMessage, value any, streaming bool) json.RawMessage {
 	encoded, err := json.Marshal(value)
 	if err != nil {
-		return s.scrubRawText(eventType, raw)
+		return s.scrubRawText(eventType, raw, streaming)
 	}
 	return encoded
 }
@@ -424,19 +455,29 @@ func (s *scrubbingEventSink) scrubFiniteJSONMap(input map[string]any) (any, bool
 	return output, true
 }
 
-func (s *scrubbingEventSink) scrubJSONTextPayload(eventType string, raw json.RawMessage, text string) json.RawMessage {
-	scrubbed, changed := s.scrubJSONString(eventType, payloadJSONString, nil, text, false)
+func (s *scrubbingEventSink) scrubJSONTextPayload(eventType string, raw json.RawMessage, text string, streaming bool) json.RawMessage {
+	scrubbed, changed := s.scrubJSONString(eventType, payloadJSONString, nil, text, !streaming)
 	if !changed {
 		return raw
 	}
 	encoded, err := json.Marshal(scrubbed)
 	if err != nil {
-		return s.scrubRawText(eventType, raw)
+		return s.scrubRawText(eventType, raw, streaming)
 	}
 	return encoded
 }
 
-func (s *scrubbingEventSink) scrubRawText(eventType string, raw json.RawMessage) json.RawMessage {
+func (s *scrubbingEventSink) scrubRawText(eventType string, raw json.RawMessage, streaming bool) json.RawMessage {
+	if !streaming {
+		scrubbed := s.secrets.ScrubStrict(string(raw))
+		if scrubbed == string(raw) {
+			return raw
+		}
+		if scrubbed == "" {
+			return nil
+		}
+		return json.RawMessage(scrubbed)
+	}
 	emitted := s.stream(eventType, payloadRawText, nil).Write(raw)
 	if emitted == string(raw) {
 		return raw

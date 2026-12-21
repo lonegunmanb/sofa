@@ -112,6 +112,14 @@ const fakeHangInterruptEnv = "SOFA_FAKE_HANG_INTERRUPT"
 // simulate a wedged codex app-server subprocess during ResumeSession.
 const fakeHangResumeEnv = "SOFA_FAKE_HANG_RESUME"
 
+// fakeRetryWarningGateEnv, when set, gates the scripted error-notification
+// turned turn after the error notification until the named file exists so
+// tests can observe the warning before turn/completed is delivered.
+const fakeRetryWarningGateEnv = "SOFA_FAKE_RETRY_WARNING_GATE"
+
+// fakeRetryErrorMessageEnv overrides the scripted error notification message.
+const fakeRetryErrorMessageEnv = "SOFA_FAKE_RETRY_ERROR_MESSAGE"
+
 // issue82OrphanMessage is the exact provider error payload from GitHub Issue #82.
 const issue82OrphanMessage = `{"error":{"message":"No tool output found for tool call call_00_sMYpX45p2RgeiLpuxv4t1049.","type":"invalid_request_error","code":"invalid_request_error"}}`
 
@@ -594,9 +602,43 @@ func scriptTurn(notify func(string, any), state *fakeAppState, turn *fakeTurn) {
 	case "round2-stale":
 		scriptRound2StaleTurn(notify, state, turn)
 		return
+	case "retry-warning":
+		scriptRetryWarningTurn(notify, state, turn, false, true, false)
+		return
+	case "retry-warning-stale":
+		scriptRetryWarningTurn(notify, state, turn, true, true, false)
+		return
+	case "retry-warning-nil-error":
+		scriptRetryWarningTurn(notify, state, turn, false, true, true)
+		return
+	case "error-notice":
+		scriptRetryWarningTurn(notify, state, turn, false, false, false)
+		return
 	default:
 		scriptClassicTurn(notify, state, turn)
 	}
+}
+
+func scriptRetryWarningTurn(notify func(string, any), state *fakeAppState, turn *fakeTurn, staleTurn, willRetry, nilError bool) {
+	message := strings.TrimSpace(os.Getenv(fakeRetryErrorMessageEnv))
+	if message == "" {
+		message = "Connection failed: error sending request"
+	}
+	turnID := turn.turnID
+	if staleTurn {
+		turnID = "stale-turn-id"
+	}
+	params := map[string]any{
+		"threadId":  turn.threadID,
+		"turnId":    turnID,
+		"willRetry": willRetry,
+	}
+	if !nilError {
+		params["error"] = map[string]any{"message": message}
+	}
+	notify("error", params)
+	waitForFakeGate(os.Getenv(fakeRetryWarningGateEnv))
+	scriptNormalTurn(notify, state, turn)
 }
 
 func scriptHoldCompletionTurn(notify func(string, any), state *fakeAppState, turn *fakeTurn) {

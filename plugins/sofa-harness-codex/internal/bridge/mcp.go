@@ -77,17 +77,20 @@ func handleMCPLine(socket, namespace string, line []byte, out *bufio.Writer) err
 		if err != nil {
 			return writeRPCError(out, req.ID, -32603, err.Error())
 		}
-		tools := make([]map[string]any, 0, len(resp.Tools))
-		for _, tool := range resp.Tools {
-			schema := tool.InputSchema
-			if len(schema) == 0 {
-				schema = json.RawMessage(`{"type":"object","properties":{}}`)
+		tools := make([]map[string]any, 0)
+		if resp.Tools != nil {
+			tools = make([]map[string]any, 0, len(*resp.Tools))
+			for _, tool := range *resp.Tools {
+				schema := tool.InputSchema
+				if len(schema) == 0 {
+					schema = json.RawMessage(`{"type":"object","properties":{}}`)
+				}
+				tools = append(tools, map[string]any{
+					"name":        tool.Name,
+					"description": tool.Description,
+					"inputSchema": schema,
+				})
 			}
-			tools = append(tools, map[string]any{
-				"name":        tool.Name,
-				"description": tool.Description,
-				"inputSchema": schema,
-			})
 		}
 		return writeRPCResult(out, req.ID, map[string]any{"tools": tools})
 	case "tools/call":

@@ -36,7 +36,7 @@ type Tool struct {
 
 // Response is a plugin-to-bridge control reply.
 type Response struct {
-	Tools          []Tool          `json:"tools,omitempty"`
+	Tools          *[]Tool         `json:"tools,omitempty"`
 	ResultType     int32           `json:"result_type,omitempty"`
 	Text           string          `json:"text,omitempty"`
 	HandlerErr     string          `json:"handler_error,omitempty"`

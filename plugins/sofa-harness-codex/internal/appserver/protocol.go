@@ -189,8 +189,8 @@ type ThreadItem struct {
 	ID               string          `json:"id"`
 	Type             string          `json:"type"`
 	Text             string          `json:"text,omitempty"`
-	Summary          []string        `json:"summary,omitempty"`
-	Content          []string        `json:"content,omitempty"`
+	Summary          *[]string       `json:"summary,omitempty"`
+	Content          *[]string       `json:"content,omitempty"`
 	Command          json.RawMessage `json:"command,omitempty"`
 	Cwd              string          `json:"cwd,omitempty"`
 	Changes          json.RawMessage `json:"changes,omitempty"`
@@ -212,10 +212,15 @@ func (i ThreadItem) ReasoningText() string {
 	if text := strings.TrimSpace(i.Text); text != "" {
 		return text
 	}
-	if text := joinNonEmptyStrings(i.Content); text != "" {
-		return text
+	if i.Content != nil {
+		if text := joinNonEmptyStrings(*i.Content); text != "" {
+			return text
+		}
 	}
-	return joinNonEmptyStrings(i.Summary)
+	if i.Summary != nil {
+		return joinNonEmptyStrings(*i.Summary)
+	}
+	return ""
 }
 
 func joinNonEmptyStrings(parts []string) string {

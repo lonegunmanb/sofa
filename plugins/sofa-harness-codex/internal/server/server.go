@@ -1411,12 +1411,20 @@ func (s *session) awaitTurn(ctx context.Context, hostTurnID, codexTurnID string,
 			if !turnCompletionMatches(codexTurnID, failure.TurnID) {
 				continue
 			}
-			if !failure.WillRetry && failure.Error != nil {
-				_ = s.emitEvent(func(e *harnessv2.SessionEvent) {
-					e.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING
-					e.Text = truncate(failure.Error.Message, 2000)
-				})
+			if failure.Error == nil {
+				continue
 			}
+			message := truncate(s.scrubText(failure.Error.Message), 2000)
+			if failure.WillRetry {
+				if strings.TrimSpace(message) == "" {
+					continue
+				}
+				message = "retrying after error: " + message
+			}
+			_ = s.emitEvent(func(e *harnessv2.SessionEvent) {
+				e.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING
+				e.Text = message
+			})
 		case <-noteLoopDone:
 			return result
 		}
