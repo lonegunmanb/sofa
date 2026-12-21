@@ -8,6 +8,23 @@ from sofa_harness_claude.utf8_guard import sanitize_utf8
 
 REDACTED = "[REDACTED]"
 
+# Credential-bearing headers must never survive into logs or warnings, even
+# when the value does not match a provider token shape (opaque gateway keys).
+_HEADER_PATTERNS = (
+    re.compile(
+        r"(?i)\b(authorization|proxy-authorization|x-api-key)([\"']?\s*[:=]\s*)"
+        r"(\"[^\"]*\"|'[^']*'|[A-Za-z][A-Za-z0-9_-]*\s+[^\s,;}\"']+|[^\s,;}\"']+)"
+    ),
+)
+
+
+def _scrub_header_match(match: re.Match[str]) -> str:
+    prefix = f"{match.group(1)}{match.group(2)}"
+    value = match.group(3)
+    quote = value[:1] if value[:1] in {'"', "'"} else ""
+    replacement = f"{quote}{REDACTED}{quote}" if quote else REDACTED
+    return f"{prefix}{replacement}"
+
 # Provider token shapes: Anthropic keys, generic sk-* keys and bearer headers.
 _TOKEN_PATTERNS = (
     re.compile(r"sk-ant-[A-Za-z0-9_\-]{8,}"),
@@ -48,6 +65,8 @@ class Scrubber:
         for literal in sorted(self._literals, key=len, reverse=True):
             if literal in out:
                 out = out.replace(literal, REDACTED)
+        for pattern in _HEADER_PATTERNS:
+            out = pattern.sub(_scrub_header_match, out)
         for pattern in _TOKEN_PATTERNS:
             out = pattern.sub(REDACTED, out)
         return sanitize_utf8(out)

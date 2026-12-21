@@ -370,7 +370,7 @@ def classify_exception(exc: BaseException, *, aborted: bool = False) -> harness_
             http_status_code=status_code,
             message=msg,
         )
-    except BaseException:
+    except BaseException:  # noqa: BLE001 - exception classification must never escape
         return harness_pb2.ErrorDetail(
             category=harness_pb2.ERROR_CATEGORY_INTERNAL,
             http_status_code=0,

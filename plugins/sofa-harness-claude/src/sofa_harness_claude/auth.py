@@ -123,6 +123,10 @@ class ProxyConfig:
     def secret_env_key(self) -> str:
         return "ANTHROPIC_AUTH_TOKEN" if self.header_name == "authorization" else "ANTHROPIC_API_KEY"
 
+    @property
+    def secrets(self) -> tuple[str, ...]:
+        return (self.secret, *self.extra_headers.values())
+
 
 @dataclass(slots=True)
 class AuthResolution:
@@ -264,7 +268,7 @@ def resolve_auth(
             claude_config_dir=config_dir,
             child_env=child_env,
             proxy=proxy,
-            secrets=(proxy.secret,),
+            secrets=proxy.secrets,
         )
 
     if auth_mode == "host":
@@ -284,12 +288,12 @@ def resolve_auth(
     if provider_set:
         proxy = _require_provider(params)
         config_dir = _session_config_dir(params, child_env)
-        return AuthResolution(mode="provider", claude_config_dir=config_dir, child_env=child_env, proxy=proxy, secrets=(proxy.secret,))
+        return AuthResolution(mode="provider", claude_config_dir=config_dir, child_env=child_env, proxy=proxy, secrets=proxy.secrets)
 
     if env_provider_credentials:
         proxy = _require_env_credentials(params)
         config_dir = _session_config_dir(params, child_env)
-        return AuthResolution(mode="env", claude_config_dir=config_dir, child_env=child_env, proxy=proxy, secrets=(proxy.secret,))
+        return AuthResolution(mode="env", claude_config_dir=config_dir, child_env=child_env, proxy=proxy, secrets=proxy.secrets)
 
     if is_container:
         raise AuthenticationError(

@@ -43,6 +43,16 @@ def _bundle_subprocess_env(**overrides: str) -> dict[str, str]:
     """
     env = os.environ.copy()
     dependency_roots = [*site.getsitepackages(), site.getusersitepackages()]
+    # Gatekeepers and source checkouts may provide editable dependencies (such as
+    # nib-harness-sdk) through PYTHONPATH instead of site-packages. Preserve those
+    # roots as absolute paths, but never let an alternate path to this plugin's
+    # own src tree mask a broken package bootstrap.
+    for entry in env.get("PYTHONPATH", "").split(os.pathsep):
+        if not entry:
+            continue
+        resolved = Path(entry).resolve()
+        if resolved != SRC.resolve():
+            dependency_roots.append(str(resolved))
     python_path = [str(SRC), *(root for root in dependency_roots if root and Path(root).is_dir())]
     env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(python_path))
     env.setdefault("PATH", "/usr/bin:/bin")

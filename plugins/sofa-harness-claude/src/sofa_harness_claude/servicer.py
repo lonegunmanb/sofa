@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -22,12 +23,14 @@ from sofa_harness_claude.backend import (
     AgentBackend,
     AgentSession,
     SessionOpenParams,
-    TurnCallbacks,
     TurnOutcome,
     classify_exception,
 )
 from sofa_harness_claude.scrub import Scrubber, default_scrubber
 from sofa_harness_claude.utf8_guard import sanitize_utf8
+
+logger = logging.getLogger(__name__)
+
 
 CLAUDE_BUILTIN_TOOLS: tuple[BuiltinTool, ...] = (
     BuiltinTool("Read", "READ", path_arg_keys=("file_path",)),
@@ -89,22 +92,27 @@ def _error_detail(
 
 
 def _sanitize_proto_strings(message: Any) -> Any:
-    for field, value in message.ListFields():
-        repeated_attr = getattr(field, "is_repeated", None)
+    for proto_field, value in message.ListFields():
+        repeated_attr = getattr(proto_field, "is_repeated", None)
         is_repeated = (
-            bool(repeated_attr) if repeated_attr is not None else field.label == field.LABEL_REPEATED
+            bool(repeated_attr)
+            if repeated_attr is not None
+            else proto_field.label == proto_field.LABEL_REPEATED
         )
-        if field.type == field.TYPE_STRING:
+        if proto_field.type == proto_field.TYPE_STRING:
             if is_repeated:
                 cleaned = [sanitize_utf8(item) for item in value]
                 value[:] = cleaned
             else:
                 cleaned = sanitize_utf8(value)
                 if cleaned != value:
-                    setattr(message, field.name, cleaned)
-        elif field.type == field.TYPE_MESSAGE:
+                    setattr(message, proto_field.name, cleaned)
+        elif proto_field.type == proto_field.TYPE_MESSAGE:
             if is_repeated:
-                if field.message_type is not None and field.message_type.GetOptions().map_entry:
+                if (
+                    proto_field.message_type is not None
+                    and proto_field.message_type.GetOptions().map_entry
+                ):
                     continue
                 for item in value:
                     _sanitize_proto_strings(item)
@@ -468,7 +476,7 @@ class AgentHarnessServicer(BaseHarnessServicer):
                     await forwarder.send_flush_ack(flush_id)
                 except asyncio.CancelledError:
                     raise
-                except Exception:  # noqa: BLE001 - flush failure must not kill the reader
+                except Exception:
                     logger.exception("flush request handling failed")
 
             forwarder = AsyncTurnForwarder(

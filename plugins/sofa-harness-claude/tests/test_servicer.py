@@ -684,8 +684,8 @@ async def test_run_turn_accepts_a_leading_flush_before_start_turn():
 @pytest.mark.asyncio
 async def test_abort_then_new_turn_on_same_session_uses_fresh_sdk_client():
     import claude_agent_sdk as sdk
-
     from conftest import open_params
+
     from sofa_harness_claude.scrub import Scrubber
     from sofa_harness_claude.sdk_backend import ClaudeAgentSession
 
@@ -789,8 +789,8 @@ async def test_abort_then_new_turn_on_same_session_uses_fresh_sdk_client():
 @pytest.mark.asyncio
 async def test_flush_request_waits_for_second_tool_observation_before_ack():
     import claude_agent_sdk as sdk
-
     from conftest import open_params
+
     from sofa_harness_claude.scrub import Scrubber
     from sofa_harness_claude.sdk_backend import ClaudeAgentSession
 
