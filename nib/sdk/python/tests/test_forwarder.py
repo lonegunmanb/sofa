@@ -845,7 +845,7 @@ async def test_async_start_turn_failure_reaches_live_grpc_host():
         await asyncio.sleep(0)
         raise RuntimeError("provider startup failed")
 
-    servicer, server, port = await _start_managed_server(failing_callback)
+    _servicer, server, port = await _start_managed_server(failing_callback)
     channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
     hold_open = asyncio.Event()
 

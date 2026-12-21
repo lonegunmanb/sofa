@@ -77,15 +77,33 @@ type TurnForwarder struct {
 	hooksMu       sync.Mutex
 	preFlushHooks []PreFlushHook
 
+	scrubberMu         sync.RWMutex
+	scrubber           Scrubber
+	maxEventFieldBytes int
+
 	flushMu    sync.Mutex
 	flushQueue chan string
 	workerDone chan struct{}
 }
 
+// TurnForwarderOption configures a TurnForwarder at construction time.
+type TurnForwarderOption func(*TurnForwarder)
+
+// WithEventScrubber installs a Scrubber applied to every outgoing SessionEvent
+// frame, including events emitted through TurnForwarder.EmitEvent and events
+// sent from registered pipes. maxFieldBytes bounds plain-text fields; a
+// non-positive value disables truncation. A nil scrubber disables scrubbing.
+func WithEventScrubber(scrubber Scrubber, maxFieldBytes int) TurnForwarderOption {
+	return func(f *TurnForwarder) {
+		f.scrubber = scrubber
+		f.maxEventFieldBytes = maxFieldBytes
+	}
+}
+
 // NewTurnForwarder wraps stream. The forwarder derives its lifetime context
 // from stream.Context() (Background for a nil stream); callers should Close it
 // when the turn ends.
-func NewTurnForwarder(stream TurnStream) *TurnForwarder {
+func NewTurnForwarder(stream TurnStream, opts ...TurnForwarderOption) *TurnForwarder {
 	parent := context.Background()
 	if stream != nil && stream.Context() != nil {
 		parent = stream.Context()
@@ -103,8 +121,29 @@ func NewTurnForwarder(stream TurnStream) *TurnForwarder {
 		flushQueue:  make(chan string, 16),
 		workerDone:  make(chan struct{}),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(f)
+		}
+	}
 	go f.flushLoop()
 	return f
+}
+
+// SetEventScrubber updates the scrubber and truncation bound used for
+// subsequent outgoing SessionEvent frames. Passing a nil scrubber disables
+// scrubbing.
+func (f *TurnForwarder) SetEventScrubber(scrubber Scrubber, maxFieldBytes int) {
+	f.scrubberMu.Lock()
+	f.scrubber = scrubber
+	f.maxEventFieldBytes = maxFieldBytes
+	f.scrubberMu.Unlock()
+}
+
+func (f *TurnForwarder) currentEventScrubber() (Scrubber, int) {
+	f.scrubberMu.RLock()
+	defer f.scrubberMu.RUnlock()
+	return f.scrubber, f.maxEventFieldBytes
 }
 
 // Close cancels the forwarder, stops pipe pumps and the flush worker, and
@@ -235,8 +274,9 @@ func (f *TurnForwarder) sendHostToolRequest(ctx context.Context, req *harnessv2.
 	return waiter, nil
 }
 
-// EmitEvent forwards a SessionEvent frame unchanged, preserving an empty
-// tool_call_id.
+// EmitEvent forwards a SessionEvent frame, preserving an empty tool_call_id.
+// sendFrame applies any configured event scrubber before the frame reaches the
+// stream; when no scrubber is configured the event is forwarded unchanged.
 func (f *TurnForwarder) EmitEvent(event *harnessv2.SessionEvent) error {
 	if event == nil {
 		return ErrNilSessionEvent
@@ -416,6 +456,11 @@ func (f *TurnForwarder) runPreFlushHooks(ctx context.Context) error {
 func (f *TurnForwarder) sendFrame(frame *harnessv2.PluginTurnFrame) error {
 	if frame == nil {
 		return ErrNilPluginFrame
+	}
+	if event := frame.GetEvent(); event != nil {
+		if scrubber, maxFieldBytes := f.currentEventScrubber(); scrubber != nil {
+			ScrubSessionEvent(scrubber, event, maxFieldBytes)
+		}
 	}
 	f.sendMu.Lock()
 	defer f.sendMu.Unlock()

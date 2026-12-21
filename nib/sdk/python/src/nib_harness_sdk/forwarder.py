@@ -16,6 +16,8 @@ from typing import Any
 
 from nib.harness.v2 import harness_pb2
 
+from nib_harness_sdk.scrub import scrub_session_event
+
 logger = logging.getLogger(__name__)
 
 _ACTIVE_CALLBACK_FORWARDERS: ContextVar[frozenset[int]] = ContextVar(
@@ -108,7 +110,7 @@ class AsyncPipeQueue:
                 result = self._send(item)
                 if inspect.isawaitable(result):
                     await result
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - propagate all failures (incl. cancellation) to callers
                 self._fail(exc)
                 return
 
@@ -185,6 +187,8 @@ class AsyncTurnForwarder:
         pre_flush_hook: Callable[[], Awaitable[None] | None] | None = None,
         host_tool_namespace: str = "",
         on_start_turn: Callable[[harness_pb2.StartTurnRequest], Awaitable[None] | None] | None = None,
+        scrubber: Any | None = None,
+        max_field_bytes: int = 0,
     ) -> None:
         writer = write_frame if write_frame is not None else send
         if writer is not None and not callable(writer) and hasattr(writer, "write"):
@@ -195,6 +199,8 @@ class AsyncTurnForwarder:
         self.pre_flush_hook = pre_flush_hook
         self.host_tool_namespace = host_tool_namespace
         self.on_start_turn = on_start_turn
+        self._scrubber = scrubber
+        self._max_field_bytes = int(max_field_bytes)
         self._write_lock = asyncio.Lock()
         self._flush_lock = asyncio.Lock()
         self._hook_call_seq = 0
@@ -217,6 +223,13 @@ class AsyncTurnForwarder:
             write_frame = write_frame.write
         self._write_frame = write_frame
 
+    def set_scrubber(
+        self, scrubber: Any | None, max_field_bytes: int | None = None
+    ) -> None:
+        self._scrubber = scrubber
+        if max_field_bytes is not None:
+            self._max_field_bytes = int(max_field_bytes)
+
     def _next_hook_call_id(self) -> str:
         self._hook_call_seq += 1
         return f"hook-{self._hook_call_seq}-{uuid.uuid4().hex[:12]}"
@@ -228,6 +241,10 @@ class AsyncTurnForwarder:
     async def send_frame(self, frame: harness_pb2.PluginTurnFrame) -> None:
         if not isinstance(frame, harness_pb2.PluginTurnFrame):
             frame = harness_pb2.PluginTurnFrame(event=frame)
+        if self._scrubber is not None and frame.WhichOneof("payload") == "event":
+            scrub_session_event(
+                self._scrubber, frame.event, max_field_bytes=self._max_field_bytes
+            )
         async with self._write_lock:
             if self._write_frame is None:
                 raise RuntimeError("AsyncTurnForwarder has no write_frame callback")
@@ -250,7 +267,9 @@ class AsyncTurnForwarder:
             event = make_session_event(**kwargs)
         elif not isinstance(event, harness_pb2.SessionEvent):
             event = make_session_event(**(event or {}))
-        await self.send_frame(harness_pb2.PluginTurnFrame(event=event))
+        frame = harness_pb2.PluginTurnFrame(event=event)
+        await self.send_frame(frame)
+        event.CopyFrom(frame.event)
         return event
 
     async def emit_model_step_started(self, **kwargs: Any) -> harness_pb2.SessionEvent:

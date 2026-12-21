@@ -11,13 +11,14 @@ if _PROTO_ROOT not in sys.path:
 
 PROTOCOL_VERSION = 2
 
-from nib.harness.v2 import harness_pb2, harness_pb2_grpc  # noqa: E402
-from nib_harness_sdk.forwarder import (  # noqa: E402
+from nib.harness.v2 import harness_pb2, harness_pb2_grpc
+
+from nib_harness_sdk.forwarder import (
     AsyncPipeQueue,
     AsyncTurnForwarder,
     make_session_event,
 )
-from nib_harness_sdk.handshake import (  # noqa: E402
+from nib_harness_sdk.handshake import (
     APP_PROTOCOL_VERSION,
     CORE_PROTOCOL_VERSION,
     MAGIC_COOKIE_KEY,
@@ -31,28 +32,40 @@ from nib_harness_sdk.handshake import (  # noqa: E402
     start_grpc_server,
     write_handshake_line,
 )
-from nib_harness_sdk.manifest import (  # noqa: E402
+from nib_harness_sdk.manifest import (
     DEFAULT_HOST_TOOL_NAMESPACE,
     BuiltinTool,
     HostToolNamespace,
     build_capabilities,
 )
-from nib_harness_sdk.servicer import BaseHarnessServicer  # noqa: E402
+from nib_harness_sdk.scrub import (
+    JSON_PAYLOAD_FIELDS,
+    PLAIN_TEXT_FIELDS,
+    SAFE_METADATA_FIELDS,
+    scrub_json_value_only,
+    scrub_session_event,
+    truncate_utf8,
+    unclassified_session_event_fields,
+)
+from nib_harness_sdk.servicer import BaseHarnessServicer
 
 __all__ = [
     "APP_PROTOCOL_VERSION",
+    "CORE_PROTOCOL_VERSION",
+    "DEFAULT_HOST_TOOL_NAMESPACE",
+    "JSON_PAYLOAD_FIELDS",
+    "MAGIC_COOKIE_KEY",
+    "MAGIC_COOKIE_VALUE",
+    "PLAIN_TEXT_FIELDS",
+    "PROTOCOL_VERSION",
+    "SAFE_METADATA_FIELDS",
     "AsyncPipeQueue",
     "AsyncTurnForwarder",
     "BaseHarnessServicer",
     "BuiltinTool",
-    "CORE_PROTOCOL_VERSION",
-    "DEFAULT_HOST_TOOL_NAMESPACE",
     "HandshakeError",
     "HostToolNamespace",
-    "MAGIC_COOKIE_KEY",
-    "MAGIC_COOKIE_VALUE",
     "ManagedGRPCServer",
-    "PROTOCOL_VERSION",
     "PreparedHandshake",
     "build_capabilities",
     "configure_stderr_logging",
@@ -60,7 +73,11 @@ __all__ = [
     "harness_pb2_grpc",
     "make_session_event",
     "prepare_handshake",
+    "scrub_json_value_only",
     "scrub_plugin_env",
+    "scrub_session_event",
     "start_grpc_server",
+    "truncate_utf8",
+    "unclassified_session_event_fields",
     "write_handshake_line",
 ]

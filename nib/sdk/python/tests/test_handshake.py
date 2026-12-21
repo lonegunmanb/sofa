@@ -5,7 +5,6 @@ import base64
 import contextlib
 import datetime
 import io
-import ipaddress
 import os
 import ssl
 import sys
@@ -31,7 +30,6 @@ from nib_harness_sdk import (
     prepare_handshake,
     start_grpc_server,
 )
-from nib_harness_sdk.handshake import ManagedGRPCServer
 
 
 @pytest.fixture
