@@ -57,6 +57,20 @@
 | Create | `nib/actor/task/domain/stage15_fencing_audit_test.go` | 8 条四维纯域单元测试（覆盖 `Pause` 版本围栏与重放收敛、`Complete` 状态/`Attempt==0`/`TaskID` 围栏、`WorkerDead` `ProcessID` 围栏与 `Project` 世代暴露） |
 | Create | `nib/server/stage15_boundary_hardening_test.go` | 6 条四维边界加固测试（覆盖 `Dispatcher` `handleClaim`+`dispatchGranted` 权威 `ClearPendingClaim` 拒止旋转、真实 `Project` 与代理双路径世代自退订、`handlePauseTask` 终态短路与非手动 `PAUSING` 防绕过） |
 
+> **范围增补记录（QC-003 / QC-004 已批准修复范围）**：为给 `Dispatcher` 提供权威的 owner 级“严格更新任务世代”信号（同世代 `attempt`/`claimSeq` 重试不得误退订），并修复“g6 租约已释放但 `ClaimIssuances` 世代围栏仍留存时，延迟到达的 g3 首次 `ClaimSlot` 仍可获租”的缺口，本片范围增补：
+> - `nib/actor/registry/types.go`：`ClaimSlotResp` 新增可选 `Superseded bool`（`json:"superseded,omitempty"`）权威判定字段；
+> - `nib/actor/registry/domain/{logic,scheduler}.go`：`ownerSuperseded` 仅按严格更高世代比较（活动租约、待处理队列、含已释放的 `ClaimIssuances` 围栏），`Claim` 在首次准入/授租前及回放路径写入 `Superseded`；`supersedePendingClaims` 的队列淘汰仍保留完整 `(generation, attempt, claimSeq)` 排序；
+> - `nib/server/dispatcher.go`：`handleClaim` 在 `Superseded` 判定下先完成 durable `ClearPendingClaim` 再退订过期世代跟踪，传输错误保留原键重试；
+> - 新增回归：`nib/actor/registry/domain/stage15_generation_supersession_test.go`、`nib/actor/gen/registry/stage15_registry_ctrl_test.go` 与 `nib/server/stage15_boundary_hardening_test.go` 覆盖真实生成 Registry Actor + Dispatcher 在 g6 获租并释放后拒绝 g3 首次准入并退订。
+> - 不涉及任何形式化契约或 `*.gen.go` / TLA 生成物修改。
+>
+> **范围增补记录（QC-005 / QC-006 已批准修复范围）**：为补齐 owner 级超域隔离与取消-完成竞态防护，本片范围进一步增补：
+> - `nib/actor/registry/types.go` 与 `nib/actor/registry/domain/{logic,scheduler}.go`：`SlotLease`、`ClaimSlotReq/Resp`、`PendingClaim`、`DrainReservation`、`ClaimIssuanceFence` 新增可选 `OwnerNamespace` / `OwnerKind`；owner scope 全量比较 `(Namespace, Kind, ID, SubID)`，保留空 namespace/kind 的旧 `OwnerScopeKey` 兼容格式；
+> - `nib/actor/gen/registry/logic.go`：控制投影 `OwnerScopeKeyFor` / `OwnerGenerationSnapshotFor` 与 `locateReleaseOwner` 使用完整 owner scope；
+> - `nib/server/dispatcher.go`：`buildClaimRequest` 透传 `spec.Owner.Namespace/Kind`，`handleClaim` 仅在响应完整 owner 身份与本任务 Claim 请求一致时执行 `Superseded` 退订；
+> - `nib/actor/task/domain/{state,control,terminal}.go`：`TaskRecord` 新增可选持久化标记 `terminal_from_cancel`，`Cancel` 写入的终态收据不被迟到 worker 完成误判为 `CompleteDuplicate` 而重写 `TaskCtrl`；
+> - 新增回归：`TestRegistryDomain_ReleasedFenceDoesNotSupersedeSiblingOwnerScope`、`TestRegistryCtrl_ReleasedFenceDoesNotSupersedeSiblingOwnerScope`、`TestClaimVerdictMatchesOwnerFullIdentity`、`TestStage15Server_DispatcherMismatchedSupersededVerdictDoesNotRetireTask`、`TestCanceledActiveAttemptLateCompletionDoesNotRewriteTaskControl`、`TestCompletedTaskDuplicateWorkerCompletionRemainsIdempotent` 与 `TestStage15Domain_StaleAttemptZeroAttemptAndWrongTaskIDCompleteNotDuplicate/canceled_active_attempt_late_completion_not_duplicate`。
+
 ---
 
 ## 3. 保姆级实施步骤与精确契约

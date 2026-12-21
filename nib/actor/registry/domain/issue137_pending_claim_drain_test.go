@@ -135,6 +135,7 @@ func TestIssue137NewGenerationSupersedesQueuedPendingClaimAndClearsDrain(t *test
 	verdict, resp, err = Claim(&st, pol, g3, now.Add(2*time.Second))
 	require.NoError(t, err)
 	assert.Equal(t, ClaimRejected, verdict, "%+v", resp)
+	assert.True(t, resp.Superseded, "a late replay of a superseded generation must carry the authoritative owner-level verdict")
 	assert.Nil(t, st.ActiveDrain)
 
 	assertAllFourSlotsUsable(t, &st, pol, now.Add(3*time.Second), warmup[1:])

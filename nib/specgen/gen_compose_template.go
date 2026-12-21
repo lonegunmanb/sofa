@@ -416,6 +416,16 @@ BusyWorkers ==
     { r.worker : r \in reserved } \cup { l.worker : l \in lease_pool }
 FreeWorkers == { w \in Workers : w \notin BusyWorkers }
 
+HasNewerActiveOrQueued(c) ==
+    \E newer \in Claims :
+        Supersedes(newer, c) /\ (Leased(newer) \/ HasReservation(newer) \/ newer \in queued)
+
+SupersededQueuedBy(c) ==
+    { old \in queued : Supersedes(c, old) }
+
+NextDrainHolder(Q) ==
+    IF Q = {} THEN NONE ELSE CHOOSE x \in Q : TRUE
+
 Packet(op, c, phase, res) == [op |-> op, claim |-> c, phase |-> phase, res |-> res]
 ClaimRequest(c) == Packet("ClaimSlot", c, "REQ", NONE)
 ClaimReply(c, w, r) ==
@@ -482,9 +492,10 @@ TaskCancel(c) ==
     /\ c \notin canceled
     /\ (c \in pending \/ HasReservation(c) \/ Leased(c) \/ c \in queued)
     /\ canceled' = canceled \cup {c}
+    /\ paused' = paused \ {c}
     /\ UNCHANGED <<superseded, pending, closed, close_reason, reserved,
                    lease_pool, rpc_inflight, issued, release_acked,
-                   queued, paused, drain_holder>>
+                   queued, drain_holder>>
 
 TaskPause(c) ==
     /\ c \in queued
@@ -518,8 +529,9 @@ TaskAcceptGrant(c, w) ==
     /\ reserved' = reserved \ {[claim |-> c, worker |-> w]}
     /\ pending' = pending \ {c}
     /\ lease_pool' = lease_pool \cup {[claim |-> c, worker |-> w]}
+    /\ paused' = paused \ {c}
     /\ UNCHANGED <<superseded, canceled, closed, close_reason, issued, release_acked,
-                   queued, paused, drain_holder>>
+                   queued, drain_holder>>
 
 TaskRequestRelease(c) ==
     /\ ((c \in canceled \/ Leased(c)) \/ c \in paused)
@@ -572,6 +584,22 @@ NetworkDuplicateClaim(c) ==
                    lease_pool, issued, release_acked, queued, paused,
                    drain_holder>>
 
+\* Network / stale Dapr reminder replay of an older same-owner generation (e.g.
+\* c1 = g3) AFTER a newer generation (c2 = g4) already holds an active lease or
+\* reservation. Deliberately omits the issued guard (which would make this edge
+\* inductively unreachable whenever c2 already evicted queued c1).
+NetworkReplayStaleGenClaim(c) ==
+    /\ c \notin closed
+    /\ c \notin queued
+    /\ ~Leased(c)
+    /\ ~HasReservation(c)
+    /\ \E newer \in Claims : Supersedes(newer, c) /\ (Leased(newer) \/ HasReservation(newer))
+    /\ ClaimRequest(c) \notin rpc_inflight
+    /\ rpc_inflight' = rpc_inflight \cup {ClaimRequest(c)}
+    /\ UNCHANGED <<superseded, pending, canceled, closed, close_reason, reserved,
+                   lease_pool, issued, release_acked, queued, paused,
+                   drain_holder>>
+
 \* ---------------------------------------------------------------------------
 \* ProcessRegistryActor: admits a reservation when capacity is free, queues a
 \* PendingClaim with an ActiveDrain reservation when saturated, evicts and
@@ -584,12 +612,24 @@ RegistryReserveClaim(c, w) ==
     /\ ClaimRequest(c) \in rpc_inflight
     /\ c \notin closed
     /\ c \notin queued
+    /\ w \in FreeWorkers
+    /\ ~HasNewerActiveOrQueued(c)
+    /\ (drain_holder = NONE \/ drain_holder = c \/ Supersedes(c, drain_holder))
     /\ [claim |-> c, worker |-> w] \notin reserved
     /\ LeaseOf(c) = {}
-    /\ rpc_inflight' = (rpc_inflight \ {ClaimRequest(c)}) \cup {ClaimReply(c, w, "Granted")}
-    /\ reserved' = reserved \cup {[claim |-> c, worker |-> w]}
-    /\ UNCHANGED <<superseded, pending, canceled, closed, close_reason, lease_pool, issued,
-                   release_acked, queued, paused, drain_holder>>
+    /\ LET evicted == SupersededQueuedBy(c)
+           nextQueued == queued \ evicted
+       IN
+       /\ rpc_inflight' = (rpc_inflight \ {ClaimRequest(c)}) \cup {ClaimReply(c, w, "Granted")}
+       /\ reserved' = reserved \cup {[claim |-> c, worker |-> w]}
+       /\ queued' = nextQueued
+       /\ drain_holder' = IF drain_holder \in evicted THEN NextDrainHolder(nextQueued) ELSE drain_holder
+       /\ pending' = pending \ evicted
+       /\ closed' = closed \cup evicted
+       /\ close_reason' = [x \in Claims |-> IF x \in evicted THEN "Superseded" ELSE close_reason[x]]
+       /\ superseded' = superseded \cup evicted
+       /\ paused' = paused \ evicted
+    /\ UNCHANGED <<canceled, lease_pool, issued, release_acked>>
 
 RegistryRejectClosed(c) ==
     /\ ClaimRequest(c) \in rpc_inflight
@@ -599,6 +639,24 @@ RegistryRejectClosed(c) ==
                    lease_pool, issued, release_acked, queued, paused,
                    drain_holder>>
 
+RegistryRejectSuperseded(c) ==
+    /\ ClaimRequest(c) \in rpc_inflight
+    /\ c \notin closed
+    /\ ~Leased(c)
+    /\ ~HasReservation(c)
+    /\ HasNewerActiveOrQueued(c)
+    /\ LET nextQueued == queued \ {c}
+       IN
+       /\ rpc_inflight' = rpc_inflight \ {ClaimRequest(c)}
+       /\ pending' = pending \ {c}
+       /\ queued' = nextQueued
+       /\ drain_holder' = IF drain_holder = c THEN NextDrainHolder(nextQueued) ELSE drain_holder
+       /\ closed' = closed \cup {c}
+       /\ close_reason' = [close_reason EXCEPT ![c] = "Superseded"]
+       /\ superseded' = superseded \cup {c}
+    /\ paused' = paused \ {c}
+    /\ UNCHANGED <<canceled, reserved, lease_pool, issued, release_acked>>
+
 RegistryQueueClaim(c) ==
     /\ ClaimRequest(c) \in rpc_inflight
     /\ c \notin closed
@@ -606,30 +664,37 @@ RegistryQueueClaim(c) ==
     /\ ~HasReservation(c)
     /\ LeaseOf(c) = {}
     /\ c \notin queued
-    /\ FreeWorkers = {}
-    /\ (drain_holder = NONE \/ Supersedes(c, drain_holder))
-    /\ rpc_inflight' = rpc_inflight \ {ClaimRequest(c)}
-    /\ queued' = (queued \ {drain_holder}) \cup {c}
-    /\ drain_holder' = c
-    /\ pending' = IF drain_holder = NONE THEN pending ELSE pending \ {drain_holder}
-    /\ closed' = IF drain_holder = NONE THEN closed ELSE closed \cup {drain_holder}
-    /\ close_reason' = IF drain_holder = NONE THEN close_reason
-                        ELSE [close_reason EXCEPT ![drain_holder] = "Superseded"]
-    /\ superseded' = IF drain_holder = NONE THEN superseded
-                     ELSE superseded \cup {drain_holder}
-    /\ UNCHANGED <<canceled, reserved, lease_pool, issued, release_acked, paused>>
+    /\ ~HasNewerActiveOrQueued(c)
+    /\ (FreeWorkers = {} \/ (drain_holder /= NONE /\ drain_holder # c /\ ~Supersedes(c, drain_holder)))
+    /\ LET evicted == SupersededQueuedBy(c)
+           nextQueued == (queued \ evicted) \cup {c}
+       IN
+       /\ rpc_inflight' = rpc_inflight \ {ClaimRequest(c)}
+       /\ queued' = nextQueued
+       /\ drain_holder' = IF drain_holder = NONE \/ drain_holder \in evicted
+                          THEN c
+                          ELSE drain_holder
+       /\ pending' = pending \ evicted
+       /\ closed' = closed \cup evicted
+       /\ close_reason' = [x \in Claims |-> IF x \in evicted THEN "Superseded" ELSE close_reason[x]]
+       /\ superseded' = superseded \cup evicted
+       /\ paused' = paused \ evicted
+    /\ UNCHANGED <<canceled, reserved, lease_pool, issued, release_acked>>
 
 RegistryPromoteQueued(c, w) ==
     /\ c \in queued
     /\ drain_holder = c
     /\ w \in FreeWorkers
     /\ c \notin closed
+    /\ ~HasNewerActiveOrQueued(c)
     /\ [claim |-> c, worker |-> w] \notin reserved
     /\ LeaseOf(c) = {}
-    /\ rpc_inflight' = rpc_inflight \cup {ClaimReply(c, w, "Granted")}
-    /\ reserved' = reserved \cup {[claim |-> c, worker |-> w]}
-    /\ queued' = queued \ {c}
-    /\ drain_holder' = NONE
+    /\ LET nextQueued == queued \ {c}
+       IN
+       /\ rpc_inflight' = rpc_inflight \cup {ClaimReply(c, w, "Granted")}
+       /\ reserved' = reserved \cup {[claim |-> c, worker |-> w]}
+       /\ queued' = nextQueued
+       /\ drain_holder' = NextDrainHolder(nextQueued)
     /\ UNCHANGED <<superseded, pending, canceled, closed, close_reason, lease_pool, issued,
                    release_acked, paused>>
 
@@ -642,7 +707,8 @@ RegistryCloseFreed(c) ==
     /\ pending' = pending \ {c}
     /\ closed' = closed \cup {c}
     /\ close_reason' = [close_reason EXCEPT ![c] = "Freed"]
-    /\ UNCHANGED <<superseded, canceled, issued, release_acked, queued, paused, drain_holder>>
+    /\ paused' = paused \ {c}
+    /\ UNCHANGED <<superseded, canceled, issued, release_acked, queued, drain_holder>>
 
 RegistryCloseReservation(c) ==
     /\ ReleaseRequest(c) \in rpc_inflight
@@ -653,7 +719,8 @@ RegistryCloseReservation(c) ==
     /\ pending' = pending \ {c}
     /\ closed' = closed \cup {c}
     /\ close_reason' = [close_reason EXCEPT ![c] = "Reservation"]
-    /\ UNCHANGED <<superseded, canceled, lease_pool, issued, release_acked, queued, paused,
+    /\ paused' = paused \ {c}
+    /\ UNCHANGED <<superseded, canceled, lease_pool, issued, release_acked, queued,
                    drain_holder>>
 
 RegistryCloseQueued(c) ==
@@ -661,13 +728,16 @@ RegistryCloseQueued(c) ==
     /\ c \in queued
     /\ ~HasReservation(c)
     /\ ~Leased(c)
-    /\ rpc_inflight' = (rpc_inflight \ {ReleaseRequest(c)}) \cup {ReleaseReply(c, "Freed")}
-    /\ queued' = queued \ {c}
-    /\ drain_holder' = IF drain_holder = c THEN NONE ELSE drain_holder
-    /\ pending' = pending \ {c}
-    /\ closed' = closed \cup {c}
-    /\ close_reason' = [close_reason EXCEPT ![c] = "Closed"]
-    /\ UNCHANGED <<superseded, canceled, reserved, lease_pool, issued, release_acked, paused>>
+    /\ LET nextQueued == queued \ {c}
+       IN
+       /\ rpc_inflight' = (rpc_inflight \ {ReleaseRequest(c)}) \cup {ReleaseReply(c, "Freed")}
+       /\ queued' = nextQueued
+       /\ drain_holder' = IF drain_holder = c THEN NextDrainHolder(nextQueued) ELSE drain_holder
+       /\ pending' = pending \ {c}
+       /\ closed' = closed \cup {c}
+       /\ close_reason' = [close_reason EXCEPT ![c] = "Closed"]
+    /\ paused' = paused \ {c}
+    /\ UNCHANGED <<superseded, canceled, reserved, lease_pool, issued, release_acked>>
 
 RegistryCloseUnreached(c) ==
     /\ ReleaseRequest(c) \in rpc_inflight
@@ -679,8 +749,9 @@ RegistryCloseUnreached(c) ==
     /\ pending' = pending \ {c}
     /\ closed' = closed \cup {c}
     /\ close_reason' = [close_reason EXCEPT ![c] = "Closed"]
+    /\ paused' = paused \ {c}
     /\ UNCHANGED <<superseded, canceled, reserved, lease_pool, issued, release_acked,
-                   queued, paused, drain_holder>>
+                   queued, drain_holder>>
 
 Next ==
     \/ \E c \in Claims : TaskEnqueue(c)
@@ -689,6 +760,7 @@ Next ==
     \/ \E c \in Claims : TaskRequestClaim(c)
     \/ \E c \in Claims, w \in Workers : RegistryReserveClaim(c, w)
     \/ \E c \in Claims : RegistryRejectClosed(c)
+    \/ \E c \in Claims : RegistryRejectSuperseded(c)
     \/ \E c \in Claims : RegistryQueueClaim(c)
     \/ \E c \in Claims, w \in Workers : RegistryPromoteQueued(c, w)
     \/ \E c \in Claims, w \in Workers : TaskAcceptGrant(c, w)
@@ -700,24 +772,17 @@ Next ==
     \/ \E c \in Claims : TaskAcceptFreed(c)
     \/ \E c \in Claims : NetworkReplayClaim(c)
     \/ \E c \in Claims : NetworkDuplicateClaim(c)
+    \/ \E c \in Claims : NetworkReplayStaleGenClaim(c)
 
 Spec == Init
     /\ [][Next]_vars
-    /\ WF_vars(\E c \in Claims : TaskEnqueue(c))
-    /\ WF_vars(\E c \in Claims : TaskCancel(c))
-    /\ WF_vars(\E c \in Claims : TaskPause(c))
-    /\ WF_vars(\E c \in Claims : TaskRequestClaim(c))
-    /\ WF_vars(\E c \in Claims, w \in Workers : RegistryReserveClaim(c, w))
-    /\ WF_vars(\E c \in Claims : RegistryRejectClosed(c))
-    /\ WF_vars(\E c \in Claims : RegistryQueueClaim(c))
-    /\ WF_vars(\E c \in Claims, w \in Workers : RegistryPromoteQueued(c, w))
-    /\ WF_vars(\E c \in Claims, w \in Workers : TaskAcceptGrant(c, w))
-    /\ WF_vars(\E c \in Claims : TaskRequestRelease(c))
-    /\ WF_vars(\E c \in Claims : RegistryCloseFreed(c))
-    /\ WF_vars(\E c \in Claims : RegistryCloseReservation(c))
-    /\ WF_vars(\E c \in Claims : RegistryCloseQueued(c))
-    /\ WF_vars(\E c \in Claims : RegistryCloseUnreached(c))
-    /\ WF_vars(\E c \in Claims : TaskAcceptFreed(c))
+    /\ (\A c \in Claims : WF_vars(\E w \in Workers : RegistryPromoteQueued(c, w)))
+    /\ (\A c \in Claims : WF_vars(\E w \in Workers : TaskAcceptGrant(c, w)))
+    /\ (\A c \in Claims : WF_vars(TaskRequestRelease(c)))
+    /\ (\A c \in Claims : WF_vars(RegistryCloseFreed(c)))
+    /\ (\A c \in Claims : WF_vars(RegistryCloseReservation(c)))
+    /\ (\A c \in Claims : WF_vars(RegistryCloseQueued(c)))
+    /\ (\A c \in Claims : WF_vars(RegistryCloseUnreached(c)))
 
 \* Negative control: FaultyTaskAcceptGrant is the positive grant without the
 \* single-live-lease guard. It is reachable only under ClusterFaultySpec, where
@@ -799,6 +864,22 @@ ClusterLive_NoLeaseAfterCancel ==
 \*    capacity exists the queued claim is promoted, or a release clears it.
 ClusterLive_DrainEventuallyClears ==
     (drain_holder /= NONE) ~> (drain_holder = NONE)
+
+\* 8. Neither PendingQueue nor ActiveDrain may ever hold a generation superseded
+\*    by a newer same-owner claim in lease_pool, reserved, or queued.
+ClusterInv_NoSupersededPendingOrDrain ==
+    \A c \in Claims :
+        (c \in queued \/ drain_holder = c) => ~HasNewerActiveOrQueued(c)
+
+\* 9. Anti-ghost-drain starvation: any non-superseded, non-canceled, non-paused
+\*    queued claim (such as unrelated task c3 = #138) is never permanently
+\*    blocked in QUEUED_SLOT when capacity becomes free. Because TaskCancel and
+\*    TaskPause have NO WF_vars, a ghost drain holding ActiveDrain will genuinely
+\*    violate this liveness obligation instead of vacuously cancelling c3.
+ClusterLive_NoGhostDrainStarvation ==
+    \A c \in Claims :
+        (c \in queued /\ c \notin canceled /\ c \notin paused /\ ~HasNewerActiveOrQueued(c))
+            ~> (HasReservation(c) \/ Leased(c) \/ c \in canceled \/ c \in paused \/ c \in closed)
 
 ====
 `

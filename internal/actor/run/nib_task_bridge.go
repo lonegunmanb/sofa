@@ -246,6 +246,35 @@ func isNibResumeNotResumable(err error) bool {
 		strings.Contains(strings.ToLower(apiErr.Message), "not resumable")
 }
 
+// isNibControlVersionStale reports nib's authoritative 409 rejection when a
+// newer control action (such as a manual pause) already advanced the task's
+// ControlVersion past an in-flight ResumeTask request.
+func isNibControlVersionStale(err error) bool {
+	var apiErr *nibclient.APIError
+	return errors.As(err, &apiErr) && apiErr.Code == "CONTROL_VERSION_STALE"
+}
+
+func (a *RunActor) releaseSupersededNibResume(ctx context.Context, canon string, req NibResumeRequest, rErr error) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	cur, ok, lErr := a.loadStateLocked(ctx)
+	if lErr != nil || !ok {
+		return lErr
+	}
+	rec := cur.Nodes[canon]
+	if rec == nil || rec.TaskID != req.TaskID || nibNodeGeneration(rec) != req.Generation {
+		return nil
+	}
+	if !cur.ManualPaused && rec.ControlVersion <= req.ControlVersion {
+		return rErr
+	}
+	if !rec.ResumeInFlight {
+		return nil
+	}
+	rec.ResumeInFlight = false
+	return a.saveStateLocked(ctx, cur)
+}
+
 // isNibPreSubmitInterception reports nib's authoritative rejection of a submission blocked by a
 // pause/cancel tombstone, meaning no task exists at that generation.
 func isNibPreSubmitInterception(err error) bool {

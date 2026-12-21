@@ -444,9 +444,13 @@ func Claim(st *State, pol Policy, req *regtypes.ClaimSlotReq, now time.Time) (Ve
 	}
 
 	ensureMaps(st)
+	incoming := ownerIdentityFromClaim(req)
 	if closedAt, closed := st.ClosedClaims[leaseKey]; closed {
 		if now.Sub(closedAt) <= pol.ClosedClaimTTL {
-			return ClaimRejected, closedClaimResponse(leaseKey, closedAt), nil
+			resp := closedClaimResponse(leaseKey, closedAt)
+			applyOwnerScopeToResp(resp, req)
+			resp.Superseded = ownerSuperseded(st, incoming, leaseKey)
+			return ClaimRejected, resp, nil
 		}
 		pruneClosedClaims(st, now, pol.ClosedClaimTTL)
 	}
@@ -458,24 +462,30 @@ func Claim(st *State, pol Policy, req *regtypes.ClaimSlotReq, now time.Time) (Ve
 	issuedAt, deadline, legacy, reason := firstAdmissionTiming(st, req, leaseKey, now, pol)
 	if reason != "" {
 		// A stale first admission is a pure rejection: nothing is pruned, queued or saved.
-		return ClaimRejected, &regtypes.ClaimSlotResp{Granted: false, LeaseKey: leaseKey, Reason: reason}, nil
+		resp := &regtypes.ClaimSlotResp{Granted: false, LeaseKey: leaseKey, Reason: reason}
+		applyOwnerScopeToResp(resp, req)
+		resp.Superseded = ownerSuperseded(st, incoming, leaseKey)
+		return ClaimRejected, resp, nil
 	}
 
 	pruneDeadRecords(st, now)
 	prunePendingClaims(st, pol, now)
 	pruneClosedClaims(st, now, pol.ClosedClaimTTL)
 	if supersedePendingClaims(st, pol, req, leaseKey, now) {
-		return ClaimRejected, &regtypes.ClaimSlotResp{
-			Granted:  false,
-			LeaseKey: leaseKey,
-			Reason:   "stale claim superseded by a newer claim for the same run/node",
-		}, nil
+		resp := &regtypes.ClaimSlotResp{
+			Granted:    false,
+			LeaseKey:   leaseKey,
+			Reason:     "stale claim superseded by a newer claim for the same owner",
+			Superseded: ownerSuperseded(st, incoming, leaseKey),
+		}
+		applyOwnerScopeToResp(resp, req)
+		return ClaimRejected, resp, nil
 	}
 
 	milliCPU, memoryBytes := resolveDemand(req.MilliCPU, req.MemoryBytes)
 	outcome := rankCandidates(st, pol.SchedulerAlg, req, milliCPU, memoryBytes, requiredArch)
 	if outcome.found {
-		if !rememberClaimIssuance(st, leaseKey, req.RunID, req.NodeAddr, issuedAt, deadline, legacy, now) {
+		if !rememberClaimIssuance(st, leaseKey, req.OwnerNamespace, req.OwnerKind, req.RunID, req.NodeAddr, issuedAt, deadline, legacy, now) {
 			// The bounded evidence cache is full of still-relevant entries. Evicting one
 			// could resurrect a retired acquisition after its tombstone is collected, so a
 			// new first admission is refused with a retryable reason instead.
@@ -491,13 +501,15 @@ func Claim(st *State, pol Policy, req *regtypes.ClaimSlotReq, now time.Time) (Ve
 		return ClaimNoFit, domainNoQueueResponse(req, leaseKey, milliCPU, memoryBytes, outcome), nil
 	}
 
-	if !rememberClaimIssuance(st, leaseKey, req.RunID, req.NodeAddr, issuedAt, deadline, legacy, now) {
+	if !rememberClaimIssuance(st, leaseKey, req.OwnerNamespace, req.OwnerKind, req.RunID, req.NodeAddr, issuedAt, deadline, legacy, now) {
 		return ClaimRejected, claimEvidenceSaturatedResponse(leaseKey), nil
 	}
 	_, reason = queueDomainClaim(st, pol, req, leaseKey, milliCPU, memoryBytes, issuedAt, deadline, now, outcome)
 	return ClaimQueued, &regtypes.ClaimSlotResp{
 		Granted:         false,
 		LeaseKey:        leaseKey,
+		OwnerNamespace:  req.OwnerNamespace,
+		OwnerKind:       req.OwnerKind,
 		RunID:           req.RunID,
 		NodeAddr:        req.NodeAddr,
 		MilliCPU:        milliCPU,
@@ -520,6 +532,18 @@ func claimEvidenceSaturatedResponse(leaseKey string) *regtypes.ClaimSlotResp {
 		LeaseKey: leaseKey,
 		Reason:   "registry: claim issuance evidence cache is saturated with live closures; retry after the GC sweep",
 	}
+}
+
+// applyOwnerScopeToResp echoes the complete owner identity on a ClaimSlotResp so
+// callers can verify an authoritative supersession verdict belongs to them.
+func applyOwnerScopeToResp(resp *regtypes.ClaimSlotResp, req *regtypes.ClaimSlotReq) {
+	if resp == nil || req == nil {
+		return
+	}
+	resp.OwnerNamespace = req.OwnerNamespace
+	resp.OwnerKind = req.OwnerKind
+	resp.RunID = req.RunID
+	resp.NodeAddr = req.NodeAddr
 }
 
 // closedClaimResponse rejects a replay of a ClaimKey that was already closed.
@@ -589,12 +613,19 @@ func firstAdmissionTiming(st *State, req *regtypes.ClaimSlotReq, leaseKey string
 // ClosedClaims tombstone is collected, so forgetting evidence is unsafe. When the cache is
 // full the caller refuses the new first admission instead and the sweep later collects
 // evidence that has outlived its retention window.
-func rememberClaimIssuance(st *State, leaseKey, runID, nodeAddr string, issuedAt, deadline time.Time, legacy bool, now time.Time) bool {
+func rememberClaimIssuance(st *State, leaseKey, namespace, kind, runID, nodeAddr string, issuedAt, deadline time.Time, legacy bool, now time.Time) bool {
 	if leaseKey == "" || issuedAt.IsZero() || deadline.IsZero() {
 		return true
 	}
 	if fence, exists := st.ClaimIssuances[leaseKey]; exists {
-		if (fence.RunID == "" && runID != "") || (fence.NodeAddr == "" && nodeAddr != "") {
+		if (fence.OwnerNamespace == "" && namespace != "") || (fence.OwnerKind == "" && kind != "") ||
+			(fence.RunID == "" && runID != "") || (fence.NodeAddr == "" && nodeAddr != "") {
+			if fence.OwnerNamespace == "" {
+				fence.OwnerNamespace = namespace
+			}
+			if fence.OwnerKind == "" {
+				fence.OwnerKind = kind
+			}
 			if fence.RunID == "" {
 				fence.RunID = runID
 			}
@@ -610,7 +641,7 @@ func rememberClaimIssuance(st *State, leaseKey, runID, nodeAddr string, issuedAt
 	}
 	st.ClaimIssuances[leaseKey] = regtypes.ClaimIssuanceFence{
 		IssuedAt: issuedAt, Deadline: deadline, LegacyIssuedAt: legacy,
-		RunID: runID, NodeAddr: nodeAddr,
+		OwnerNamespace: namespace, OwnerKind: kind, RunID: runID, NodeAddr: nodeAddr,
 	}
 	st.ClaimIssuanceOrder = append(st.ClaimIssuanceOrder, leaseKey)
 	return true
@@ -736,7 +767,8 @@ func reuseDomainLease(st *State, leaseKey string, req *regtypes.ClaimSlotReq, no
 		// keeps running, but a replay that now demands a different executor is refused.
 		return ClaimRejected, &regtypes.ClaimSlotResp{Granted: false, Reason: "worker no longer advertises the requested executor"}, true
 	}
-	_ = rememberClaimIssuance(st, leaseKey, existingLease.RunID, existingLease.NodeAddr,
+	_ = rememberClaimIssuance(st, leaseKey, existingLease.OwnerNamespace, existingLease.OwnerKind,
+		existingLease.RunID, existingLease.NodeAddr,
 		existingLease.ClaimIssuedAt, existingLease.ClaimDeadline,
 		claimIssuanceLegacy(st, leaseKey), now)
 	clearDrainFor(st, existingLease.LeaseKey, "")
@@ -752,6 +784,8 @@ func grantDomainClaim(st *State, req *regtypes.ClaimSlotReq, leaseKey, ownerType
 		AppID:            outcome.process.AppID,
 		OwnerActorType:   ownerType,
 		OwnerActorID:     ownerID,
+		OwnerNamespace:   req.OwnerNamespace,
+		OwnerKind:        req.OwnerKind,
 		RunID:            req.RunID,
 		NodeAddr:         req.NodeAddr,
 		MilliCPU:         milliCPU,
@@ -779,6 +813,8 @@ func domainNoQueueResponse(req *regtypes.ClaimSlotReq, leaseKey string, milliCPU
 	return &regtypes.ClaimSlotResp{
 		Granted:         false,
 		LeaseKey:        leaseKey,
+		OwnerNamespace:  req.OwnerNamespace,
+		OwnerKind:       req.OwnerKind,
 		RunID:           req.RunID,
 		NodeAddr:        req.NodeAddr,
 		MilliCPU:        milliCPU,
@@ -1183,6 +1219,8 @@ func leaseResponse(lease regtypes.SlotLease) *regtypes.ClaimSlotResp {
 		LeaseKey:         lease.LeaseKey,
 		ProcessID:        lease.ProcessID,
 		AppID:            lease.AppID,
+		OwnerNamespace:   lease.OwnerNamespace,
+		OwnerKind:        lease.OwnerKind,
 		RunID:            lease.RunID,
 		NodeAddr:         lease.NodeAddr,
 		MilliCPU:         lease.MilliCPU,
@@ -1242,7 +1280,7 @@ func removeLease(st *State, leaseID string) {
 
 // purgeProcessLeases drops every lease of one DEAD process and records the
 // durable dead-owner notices for the affected owners.
-func purgeProcessLeases(st *State, processID, reason string, now time.Time) []regtypes.SlotLease {
+func takeProcessLeases(st *State, processID string) []regtypes.SlotLease {
 	purged := make([]regtypes.SlotLease, 0)
 	for leaseID, lease := range st.Leases {
 		if lease.ProcessID != processID {
@@ -1255,6 +1293,38 @@ func purgeProcessLeases(st *State, processID, reason string, now time.Time) []re
 		}
 	}
 	sort.Slice(purged, func(i, j int) bool { return purged[i].LeaseID < purged[j].LeaseID })
+	return purged
+}
+
+func mergeLeaseFence(fence *regtypes.ClaimIssuanceFence, lease regtypes.SlotLease) {
+	if fence.OwnerNamespace == "" {
+		fence.OwnerNamespace = lease.OwnerNamespace
+	}
+	if fence.OwnerKind == "" {
+		fence.OwnerKind = lease.OwnerKind
+	}
+	if fence.RunID == "" {
+		fence.RunID = lease.RunID
+	}
+	if fence.NodeAddr == "" {
+		fence.NodeAddr = lease.NodeAddr
+	}
+	// A missing or collected original fence was timestamped first admission: carry the
+	// purged lease's immutable timing into the retirement witness so it cannot be
+	// mistaken for a legacy zero-IssuedAt request and refreshed into a fresh deadline.
+	if fence.LegacyIssuedAt {
+		return
+	}
+	if fence.IssuedAt.IsZero() {
+		fence.IssuedAt = lease.ClaimIssuedAt
+	}
+	if fence.Deadline.IsZero() {
+		fence.Deadline = lease.ClaimDeadline
+	}
+}
+
+func purgeProcessLeases(st *State, processID, reason string, now time.Time) []regtypes.SlotLease {
+	purged := takeProcessLeases(st, processID)
 	for _, lease := range purged {
 		// Retain the owner identity on the fence for a bounded retirement window so the
 		// later ReleaseClosed can still locate and clean the control projection, without
@@ -1264,23 +1334,7 @@ func purgeProcessLeases(st *State, processID, reason string, now time.Time) []re
 		if !ok && lease.LeaseKey != "" {
 			st.ClaimIssuanceOrder = append(st.ClaimIssuanceOrder, lease.LeaseKey)
 		}
-		if fence.RunID == "" && lease.RunID != "" {
-			fence.RunID = lease.RunID
-		}
-		if fence.NodeAddr == "" && lease.NodeAddr != "" {
-			fence.NodeAddr = lease.NodeAddr
-		}
-		// A missing or collected original fence was timestamped first admission: carry the
-		// purged lease's immutable timing into the retirement witness so it cannot be
-		// mistaken for a legacy zero-IssuedAt request and refreshed into a fresh deadline.
-		if !fence.LegacyIssuedAt {
-			if fence.IssuedAt.IsZero() {
-				fence.IssuedAt = lease.ClaimIssuedAt
-			}
-			if fence.Deadline.IsZero() {
-				fence.Deadline = lease.ClaimDeadline
-			}
-		}
+		mergeLeaseFence(&fence, lease)
 		fence.RetiredAt = now
 		if lease.LeaseKey != "" {
 			st.ClaimIssuances[lease.LeaseKey] = fence

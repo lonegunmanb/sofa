@@ -25,7 +25,22 @@ const (
 var (
 	errDispatcherNoTasks    = errors.New("nib server: dispatcher task client is nil")
 	errDispatcherNoRegistry = errors.New("nib server: dispatcher registry client is nil")
+	errPendingClaimRejected = errors.New("nib server: dispatcher ClearPendingClaim rejected")
 )
+
+// pendingClaimRejectedError keeps the operator-facing ClearPendingClaim
+// diagnostic text while still matching the authoritative-rejection sentinel.
+type pendingClaimRejectedError struct {
+	reason string
+}
+
+func (e pendingClaimRejectedError) Error() string {
+	return "nib server: dispatcher ClearPendingClaim " + e.reason
+}
+
+func (e pendingClaimRejectedError) Unwrap() error {
+	return errPendingClaimRejected
+}
 
 // Dispatcher drives placement for queued tasks: it claims a worker slot,
 // binds the lease to the task attempt, starts execution, and compensates a
@@ -182,6 +197,9 @@ func (d *Dispatcher) stepTask(ctx context.Context, taskID string) error {
 		return fmt.Errorf("nib server: dispatcher GetTask %q: %w", taskID, err)
 	}
 	if !d.isDispatchable(taskID, snap.generation, taskResp) {
+		if taskResp != nil && taskResp.Generation != 0 && snap.generation != 0 && taskResp.Generation != snap.generation {
+			return nil
+		}
 		return d.maybeRecoverStuckLaunch(ctx, taskID, taskResp)
 	}
 	d.clearLaunching(taskID)
@@ -203,6 +221,10 @@ func (d *Dispatcher) stepTask(ctx context.Context, taskID string) error {
 }
 
 func (d *Dispatcher) isDispatchable(taskID string, generation uint64, resp *task.GetTaskResp) bool {
+	if resp != nil && resp.Generation != 0 && generation != 0 && resp.Generation != generation {
+		d.dropTask(taskID, generation)
+		return false
+	}
 	if resp == nil || !resp.Found {
 		d.deferTask(taskID, d.interval())
 		return false
@@ -228,6 +250,8 @@ func buildClaimRequest(snap trackedTask, resp *task.GetTaskResp) *registry.Claim
 		RequireHostSandbox: spec.Resources.HostOnly,
 		Executor:           spec.Executor,
 		IssuedAt:           snap.issuedAt,
+		OwnerNamespace:     spec.Owner.Namespace,
+		OwnerKind:          spec.Owner.Kind,
 		RunID:              spec.Owner.ID,
 		NodeAddr:           spec.Owner.SubID,
 		MilliCPU:           spec.Resources.MilliCPU,
@@ -292,11 +316,40 @@ func (d *Dispatcher) handleClaim(
 		d.deferTask(snap.taskID, delay)
 		return nil
 	}
-	if err := d.clearPendingClaim(ctx, snap, claimReq.LeaseKey); err != nil {
+	if claimResp.Superseded && claimVerdictMatchesOwner(claimReq, claimResp) {
+		return d.retireSupersededTask(ctx, snap, claimReq.LeaseKey)
+	}
+	return d.finishPendingClaimClear(ctx, snap, claimReq.LeaseKey)
+}
+
+// claimVerdictMatchesOwner verifies an authoritative supersession verdict belongs
+// to the complete owner identity (Namespace, Kind, ID, SubID) this task claimed
+// on behalf of. A verdict for any sibling scope must never retire this task.
+func claimVerdictMatchesOwner(req *registry.ClaimSlotReq, resp *registry.ClaimSlotResp) bool {
+	if req == nil || resp == nil {
+		return false
+	}
+	return resp.OwnerNamespace == req.OwnerNamespace &&
+		resp.OwnerKind == req.OwnerKind &&
+		resp.RunID == req.RunID &&
+		resp.NodeAddr == req.NodeAddr
+}
+
+// retireSupersededTask drops a tracked task that the registry authoritatively
+// superseded with a newer generation for the same owner. The task-owned durable
+// pending key is cleared first; a transport error keeps the same key tracked so
+// cleanup is retried, while an authoritative clear rejection means another
+// lease/pause already owns the key and tracking can be dropped immediately.
+func (d *Dispatcher) retireSupersededTask(ctx context.Context, snap trackedTask, leaseKey string) error {
+	if err := d.clearPendingClaim(ctx, snap, leaseKey); err != nil {
+		if errors.Is(err, errPendingClaimRejected) {
+			d.dropTask(snap.taskID, snap.generation)
+			return err
+		}
 		d.deferTask(snap.taskID, d.interval())
 		return err
 	}
-	d.rotateClaim(snap.taskID, d.interval())
+	d.dropTask(snap.taskID, snap.generation)
 	return nil
 }
 
@@ -340,8 +393,21 @@ func (d *Dispatcher) clearPendingClaim(ctx context.Context, snap trackedTask, le
 		if resp != nil && resp.Reason != "" {
 			reason = resp.Reason
 		}
-		return errors.New("nib server: dispatcher ClearPendingClaim " + reason)
+		return pendingClaimRejectedError{reason: reason}
 	}
+	return nil
+}
+
+func (d *Dispatcher) finishPendingClaimClear(ctx context.Context, snap trackedTask, leaseKey string) error {
+	if err := d.clearPendingClaim(ctx, snap, leaseKey); err != nil {
+		if errors.Is(err, errPendingClaimRejected) {
+			d.rotateClaim(snap.taskID, d.interval())
+			return err
+		}
+		d.deferTask(snap.taskID, d.interval())
+		return err
+	}
+	d.rotateClaim(snap.taskID, d.interval())
 	return nil
 }
 
@@ -377,11 +443,9 @@ func (d *Dispatcher) dispatchGranted(
 			d.deferTask(snap.taskID, d.interval())
 			return errors.Join(describeBindFailure(nil, bindResp), releaseErr)
 		}
-		if clearErr := d.clearPendingClaim(ctx, snap, claimReq.LeaseKey); clearErr != nil {
-			d.deferTask(snap.taskID, d.interval())
+		if clearErr := d.finishPendingClaimClear(ctx, snap, claimReq.LeaseKey); clearErr != nil {
 			return errors.Join(describeBindFailure(nil, bindResp), clearErr)
 		}
-		d.rotateClaim(snap.taskID, d.interval())
 		return describeBindFailure(nil, bindResp)
 	}
 	startReq := buildStartTaskReq(snap, taskResp, claimReq, claimResp, bindResp.Attempt)

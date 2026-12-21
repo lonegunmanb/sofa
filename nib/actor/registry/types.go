@@ -211,6 +211,8 @@ type SlotLease struct {
 	AppID            string                  `json:"app_id"`
 	OwnerActorType   string                  `json:"owner_actor_type"`
 	OwnerActorID     string                  `json:"owner_actor_id"`
+	OwnerNamespace   string                  `json:"owner_namespace,omitempty"`
+	OwnerKind        string                  `json:"owner_kind,omitempty"`
 	RunID            string                  `json:"run_id,omitempty"`
 	NodeAddr         string                  `json:"node_addr,omitempty"`
 	MilliCPU         int64                   `json:"milli_cpu,omitempty"`
@@ -356,6 +358,11 @@ type ClaimSlotReq struct {
 	LeaseKey       string `json:"lease_key"`
 	OwnerActorType string `json:"owner_actor_type"`
 	OwnerActorID   string `json:"owner_actor_id"`
+	// OwnerNamespace and OwnerKind complete the stable owner identity together with
+	// RunID (Owner.ID) and NodeAddr (Owner.SubID). Supersession only applies within
+	// this full identity so independent namespaced or typed owners never collide.
+	OwnerNamespace string `json:"owner_namespace,omitempty"`
+	OwnerKind      string `json:"owner_kind,omitempty"`
 	RequiredArch   string `json:"required_arch,omitempty"`
 	// RequireHostSandbox restricts the claim to workers that opted into host sandbox execution.
 	// It never falls back to a container-only worker: an ineligible pool yields Granted=false so
@@ -406,6 +413,8 @@ type ClaimSlotResp struct {
 	LeaseKey         string                  `json:"lease_key,omitempty"`
 	ProcessID        string                  `json:"process_id,omitempty"`
 	AppID            string                  `json:"app_id,omitempty"`
+	OwnerNamespace   string                  `json:"owner_namespace,omitempty"`
+	OwnerKind        string                  `json:"owner_kind,omitempty"`
 	RunID            string                  `json:"run_id,omitempty"`
 	NodeAddr         string                  `json:"node_addr,omitempty"`
 	MilliCPU         int64                   `json:"milli_cpu,omitempty"`
@@ -413,10 +422,14 @@ type ClaimSlotResp struct {
 	DeviceIDs        []string                `json:"device_ids,omitempty"`        //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	AllocatedDevices []model.AllocatedDevice `json:"allocated_devices,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	Reason           string                  `json:"reason,omitempty"`
-	Pending          bool                    `json:"pending,omitempty"`
-	RetryAfter       time.Duration           `json:"retry_after,omitempty"`
-	Rejections       PlacementRejections     `json:"rejections,omitempty"`
-	PendingQueueLen  int                     `json:"pending_queue_len,omitempty"`
+	// Superseded is the authoritative owner-level verdict that a newer claim or
+	// active lease already supersedes this (RunID, NodeAddr) generation, so the
+	// owning dispatcher must retire the stale tracked identity.
+	Superseded      bool                `json:"superseded,omitempty"`
+	Pending         bool                `json:"pending,omitempty"`
+	RetryAfter      time.Duration       `json:"retry_after,omitempty"`
+	Rejections      PlacementRejections `json:"rejections,omitempty"`
+	PendingQueueLen int                 `json:"pending_queue_len,omitempty"`
 }
 
 // PlacementRejections counts, per candidate worker, the FIRST failing placement dimension.
@@ -445,6 +458,8 @@ type PendingClaim struct {
 	LeaseKey           string                        `json:"lease_key"`
 	OwnerActorType     string                        `json:"owner_actor_type"`
 	OwnerActorID       string                        `json:"owner_actor_id"`
+	OwnerNamespace     string                        `json:"owner_namespace,omitempty"`
+	OwnerKind          string                        `json:"owner_kind,omitempty"`
 	RunID              string                        `json:"run_id,omitempty"`
 	NodeAddr           string                        `json:"node_addr,omitempty"`
 	MilliCPU           int64                         `json:"milli_cpu"`
@@ -471,6 +486,8 @@ type PendingClaim struct {
 // admitting conflicting leases until the queued head claim can be honoured.
 type DrainReservation struct {
 	LeaseKey         string                        `json:"lease_key"`
+	OwnerNamespace   string                        `json:"owner_namespace,omitempty"`
+	OwnerKind        string                        `json:"owner_kind,omitempty"`
 	RunID            string                        `json:"run_id,omitempty"`
 	NodeAddr         string                        `json:"node_addr,omitempty"`
 	TargetProcessID  string                        `json:"target_process_id"`
@@ -498,9 +515,11 @@ type ClaimIssuanceFence struct {
 	// RetiredAt marks a fence whose lease was purged after its worker died. It keeps the
 	// owner identity recoverable for a bounded window so the later ReleaseClosed can clean
 	// the control projection, without tombstoning the key against a fresh admission.
-	RetiredAt time.Time `json:"retired_at,omitempty"`
-	RunID     string    `json:"run_id,omitempty"`
-	NodeAddr  string    `json:"node_addr,omitempty"`
+	RetiredAt      time.Time `json:"retired_at,omitempty"`
+	OwnerNamespace string    `json:"owner_namespace,omitempty"`
+	OwnerKind      string    `json:"owner_kind,omitempty"`
+	RunID          string    `json:"run_id,omitempty"`
+	NodeAddr       string    `json:"node_addr,omitempty"`
 }
 
 // ReleaseSlotReq idempotently releases a previously claimed slot by LeaseID or LeaseKey.

@@ -132,6 +132,10 @@ func (s *Server) handlePauseTask(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusConflict, "CONTROL_REJECTED", "answered task cannot pause; resume or cancel instead")
 		return
 	}
+	if snap != nil && snap.Status.IsTerminal() {
+		writeAPIError(w, http.StatusConflict, "CONTROL_REJECTED", "terminal task cannot pause")
+		return
+	}
 	replay := isPauseReplay(&req, snap)
 	if snap != nil && !replay && req.ControlVersion <= snap.ControlVersion {
 		writeAPIError(w, http.StatusConflict, "CONTROL_VERSION_STALE", "control_version must strictly increase")
@@ -219,6 +223,9 @@ func (s *Server) handleEnqueueTaskDecision(w http.ResponseWriter, r *http.Reques
 
 func isPauseReplay(req *task.PauseTaskReq, snap *task.GetTaskResp) bool {
 	if req == nil || snap == nil {
+		return false
+	}
+	if !snap.ManualPaused {
 		return false
 	}
 	if req.Generation != snap.Generation || req.ControlVersion != snap.ControlVersion {

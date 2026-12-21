@@ -8328,6 +8328,8 @@ func (a *RunActor) resumeOneNibTask(ctx context.Context, bridge *NibTaskBridge, 
 		return a.releaseNibResumeReservation(ctx, target.canon, target.req)
 	case isNibTaskNotFound(rErr) || isNibResumeNotResumable(rErr):
 		return a.invalidateMissingNibTask(ctx, target.canon, target.req)
+	case isNibControlVersionStale(rErr):
+		return a.releaseSupersededNibResume(ctx, target.canon, target.req, rErr)
 	case rErr != nil:
 		if pErr := a.reconcileSupersededResumeAfterError(ctx, target.canon, target.req); pErr != nil {
 			return errors.Join(rErr, pErr)

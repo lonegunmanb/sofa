@@ -12,7 +12,7 @@ func Project(st State, req tasktypes.GetTaskReq) *tasktypes.GetTaskResp {
 		return &tasktypes.GetTaskResp{Found: false, Reason: "NOT_FOUND"}
 	}
 	if req.Generation != 0 && rec.Generation != req.Generation {
-		return &tasktypes.GetTaskResp{Found: false, Reason: "NOT_FOUND"}
+		return &tasktypes.GetTaskResp{Found: false, Generation: rec.Generation, Reason: "NOT_FOUND"}
 	}
 	resp := &tasktypes.GetTaskResp{
 		Found: true, Status: rec.Status, Generation: rec.Generation,

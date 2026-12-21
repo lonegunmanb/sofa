@@ -127,7 +127,7 @@ func TestFormalProcessRegistry_GeneratedArtifactsMatchSpec(t *testing.T) {
 }
 
 func TestFormalProcessRegistry_PositiveAndStateBudget(t *testing.T) {
-	root := requireTurnGateFormalPrereqs(t)
+	root := requireSpecgenFormalPrereqs(t)
 	tla, cfg := renderProcessRegistryFormalModel(t, root)
 	result := runProcessRegistryFormalModel(t, root, tla, cfg)
 	if result.ExitCode != 0 {
@@ -157,7 +157,7 @@ func requireProcessRegistryNegativeControl(t *testing.T, mutated []byte, cfg []b
 }
 
 func TestFormalProcessRegistry_NegControl_StaleGenEntersDrainAfterActiveLease(t *testing.T) {
-	root := requireTurnGateFormalPrereqs(t)
+	root := requireSpecgenFormalPrereqs(t)
 	tla, cfg := renderProcessRegistryFormalModel(t, root)
 	mutated := replaceProcessRegistryText(t,
 		string(tla),
@@ -169,7 +169,7 @@ func TestFormalProcessRegistry_NegControl_StaleGenEntersDrainAfterActiveLease(t 
 }
 
 func TestFormalProcessRegistry_NegControl_GrantForgetsToEvictPendingGen(t *testing.T) {
-	root := requireTurnGateFormalPrereqs(t)
+	root := requireSpecgenFormalPrereqs(t)
 	tla, cfg := renderProcessRegistryFormalModel(t, root)
 	mutated := replaceInClaimGrantedRegion(t,
 		string(tla),
@@ -181,7 +181,7 @@ func TestFormalProcessRegistry_NegControl_GrantForgetsToEvictPendingGen(t *testi
 }
 
 func TestFormalProcessRegistry_NegControl_LegacyZeroGenWritesDrainOwner(t *testing.T) {
-	root := requireTurnGateFormalPrereqs(t)
+	root := requireSpecgenFormalPrereqs(t)
 	tla, cfg := renderProcessRegistryFormalModel(t, root)
 	mutated := replaceProcessRegistryText(t,
 		string(tla),
