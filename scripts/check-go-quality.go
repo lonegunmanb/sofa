@@ -676,7 +676,7 @@ func buildStaticChecks(env []string, scope qualityScope) ([]func() error, error)
 
 	checks = append(checks, func() error {
 		buildCmd := exec.Command("go", "build", "./...")
-		buildCmd.Env = setEnvVar(env, "CGO_ENABLED", "0")
+		buildCmd.Env = env
 		buildCmd.Stdout = os.Stdout
 		buildCmd.Stderr = os.Stderr
 		if err := buildCmd.Run(); err != nil {
@@ -685,26 +685,33 @@ func buildStaticChecks(env []string, scope qualityScope) ([]func() error, error)
 		return nil
 	})
 
-	if scope.full || scope.runNibBoundary {
-		hasNib, err := hasGoFiles("nib")
-		if err != nil {
-			return nil, fmt.Errorf("inspect nib directory: %w", err)
-		}
-		if hasNib {
-			checks = append(checks, func() error {
-				nibCmd := exec.Command("go", "run", "./cmd/nibboundary", "./nib/...")
-				nibCmd.Env = env
-				nibCmd.Stdout = os.Stdout
-				nibCmd.Stderr = os.Stderr
-				if err := nibCmd.Run(); err != nil {
-					return fmt.Errorf("nibboundary ./nib/...: %w", err)
-				}
-				return nil
-			})
-		}
-	}
+	return checks, nil
+}
 
-	checks = append(checks, func() error { return runDeadcodeCheck(env) })
+// buildTestOverlapChecks returns the slower whole-program reachability checks
+// that do not need to gate lint/vet/build and can run concurrently with go test.
+func buildTestOverlapChecks(env, boundaryEnv []string, scope qualityScope) ([]func() error, error) {
+	hasNib, err := hasGoFiles("nib")
+	if err != nil {
+		return nil, fmt.Errorf("inspect nib directory: %w", err)
+	}
+	plan := qualityscope.PlanOverlapChecks(scope.full, scope.runNibBoundary, hasNib)
+	var checks []func() error
+	if plan.NibBoundary {
+		checks = append(checks, func() error {
+			nibCmd := exec.Command("go", "run", "./cmd/nibboundary", "./nib/...")
+			nibCmd.Env = boundaryEnv
+			nibCmd.Stdout = os.Stdout
+			nibCmd.Stderr = os.Stderr
+			if err := nibCmd.Run(); err != nil {
+				return fmt.Errorf("nibboundary ./nib/...: %w", err)
+			}
+			return nil
+		})
+	}
+	if plan.Deadcode {
+		checks = append(checks, func() error { return runDeadcodeCheck(env) })
+	}
 	return checks, nil
 }
 
@@ -760,12 +767,14 @@ func runGoTests(env []string, scope qualityScope) error {
 }
 
 func run() error {
-	baseEnv := sanitizedEnv()
+	hostEnv := sanitizedEnv()
+	baseEnv := qualityscope.PureGoEnv(hostEnv)
 	scope := computeScope(baseEnv)
 	env := baseEnv
 	if scope.full {
 		env = resolveModuleEnv(baseEnv)
 	}
+	boundaryEnv := qualityscope.BoundaryEnv(env, hostEnv)
 
 	var (
 		unformatted []string
@@ -791,5 +800,10 @@ func run() error {
 	if err := runParallelChecks(checks); err != nil {
 		return err
 	}
-	return runGoTests(env, scope)
+	overlapChecks, err := buildTestOverlapChecks(env, boundaryEnv, scope)
+	if err != nil {
+		return err
+	}
+	overlapChecks = append(overlapChecks, func() error { return runGoTests(env, scope) })
+	return runParallelChecks(overlapChecks)
 }
