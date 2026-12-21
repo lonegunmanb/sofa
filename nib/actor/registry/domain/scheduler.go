@@ -8,6 +8,7 @@ import (
 	"time"
 
 	regtypes "github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/model"
 	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 	corespec "github.com/lonegunmanb/sofa/nib/spec"
 )
@@ -416,8 +417,8 @@ func upsertPendingClaim(state *State, req *regtypes.ClaimSlotReq, milliCPU int64
 	}
 	claim.OwnerActorType = strings.TrimSpace(req.OwnerActorType)
 	claim.OwnerActorID = strings.TrimSpace(req.OwnerActorID)
-	claim.OwnerNamespace = strings.TrimSpace(req.OwnerNamespace)
-	claim.OwnerKind = strings.TrimSpace(req.OwnerKind)
+	claim.OwnerNamespace = req.OwnerNamespace
+	claim.OwnerKind = req.OwnerKind
 	claim.RunID = req.RunID
 	claim.NodeAddr = req.NodeAddr
 	claim.MilliCPU = milliCPU
@@ -566,6 +567,8 @@ func leaseKeyGenerationSupersedes(incoming, existing string) bool {
 
 // ownerScope is the complete nib owner identity used for supersession and
 // owner-keyed control projections: Namespace, Kind, ID (RunID) and SubID (NodeAddr).
+// Values are preserved exactly as submitted because model.TaskID derives its
+// deterministic identity from the untrimmed fields.
 type ownerScope struct {
 	namespace string
 	kind      string
@@ -573,37 +576,151 @@ type ownerScope struct {
 	nodeAddr  string
 }
 
-func ownerScopeFromClaim(req *regtypes.ClaimSlotReq) ownerScope {
+// typed reports a complete typed OwnerRef identity. SubID (nodeAddr) is
+// optional and may be empty for supported standalone owners.
+func (s ownerScope) typed() bool {
+	return strings.TrimSpace(s.namespace) != "" &&
+		strings.TrimSpace(s.kind) != "" &&
+		strings.TrimSpace(s.runID) != ""
+}
+
+// legacy reports the pre-typed (Namespace/Kind empty) RunID+NodeAddr scope.
+func (s ownerScope) legacy() bool {
+	return s.namespace == "" && s.kind == "" &&
+		strings.TrimSpace(s.runID) != "" && strings.TrimSpace(s.nodeAddr) != ""
+}
+
+func (s ownerScope) valid() bool { return s.typed() || s.legacy() }
+
+// ownerIdentity carries an owner scope together with the authoritative task
+// identity evidence persisted on leases, queued claims, and issuance fences.
+type ownerIdentity struct {
+	scope        ownerScope
+	ownerActorID string
+	leaseKey     string
+}
+
+func ownerIdentityFromScope(scope ownerScope) ownerIdentity {
+	return ownerIdentity{scope: scope}
+}
+
+func ownerIdentityFromClaim(req *regtypes.ClaimSlotReq) ownerIdentity {
 	if req == nil {
-		return ownerScope{}
+		return ownerIdentity{}
 	}
-	return ownerScope{
-		namespace: strings.TrimSpace(req.OwnerNamespace),
-		kind:      strings.TrimSpace(req.OwnerKind),
-		runID:     strings.TrimSpace(req.RunID),
-		nodeAddr:  strings.TrimSpace(req.NodeAddr),
+	return ownerIdentity{
+		scope: ownerScope{
+			namespace: req.OwnerNamespace,
+			kind:      req.OwnerKind,
+			runID:     req.RunID,
+			nodeAddr:  req.NodeAddr,
+		},
+		ownerActorID: strings.TrimSpace(req.OwnerActorID),
+		leaseKey:     strings.TrimSpace(req.LeaseKey),
 	}
 }
 
-func (s ownerScope) key() string {
-	return OwnerScopeKeyFor(s.namespace, s.kind, s.runID, s.nodeAddr)
+func ownerIdentityFromLease(lease regtypes.SlotLease) ownerIdentity {
+	return ownerIdentity{
+		scope: ownerScope{
+			namespace: lease.OwnerNamespace,
+			kind:      lease.OwnerKind,
+			runID:     lease.RunID,
+			nodeAddr:  lease.NodeAddr,
+		},
+		ownerActorID: strings.TrimSpace(lease.OwnerActorID),
+		leaseKey:     strings.TrimSpace(lease.LeaseKey),
+	}
 }
 
-func (s ownerScope) matches(namespace, kind, runID, nodeAddr string) bool {
-	return s.namespace == strings.TrimSpace(namespace) &&
-		s.kind == strings.TrimSpace(kind) &&
-		s.runID == strings.TrimSpace(runID) &&
-		s.nodeAddr == strings.TrimSpace(nodeAddr)
+func ownerIdentityFromPending(claim regtypes.PendingClaim) ownerIdentity {
+	return ownerIdentity{
+		scope: ownerScope{
+			namespace: claim.OwnerNamespace,
+			kind:      claim.OwnerKind,
+			runID:     claim.RunID,
+			nodeAddr:  claim.NodeAddr,
+		},
+		ownerActorID: strings.TrimSpace(claim.OwnerActorID),
+		leaseKey:     strings.TrimSpace(claim.LeaseKey),
+	}
+}
+
+func ownerIdentityFromFence(key string, fence regtypes.ClaimIssuanceFence) ownerIdentity {
+	return ownerIdentity{
+		scope: ownerScope{
+			namespace: fence.OwnerNamespace,
+			kind:      fence.OwnerKind,
+			runID:     fence.RunID,
+			nodeAddr:  fence.NodeAddr,
+		},
+		leaseKey: strings.TrimSpace(key),
+	}
+}
+
+// identitiesShareOwner decides whether two owner records describe the same
+// submitted OwnerRef. Typed identities compare the exact four submitted fields;
+// legacy identities compare the exact legacy RunID+NodeAddr pair; and a legacy
+// record persisted before OwnerNamespace/OwnerKind existed is bound to a typed
+// owner only when recomputing model.TaskID from the typed owner and the legacy
+// record's own generation reproduces its authoritative task identity. That
+// recovery never falls back to unsafe RunID/NodeAddr-only matching.
+func identitiesShareOwner(a, b ownerIdentity) bool {
+	aTyped, bTyped := a.scope.typed(), b.scope.typed()
+	aValid, bValid := a.scope.valid(), b.scope.valid()
+	if !aValid || !bValid {
+		aValid = a.scope.typed() || a.scope.legacy()
+		bValid = b.scope.typed() || b.scope.legacy()
+	}
+	switch {
+	case aTyped && bTyped:
+		return a.scope == b.scope
+	case a.scope.legacy() && b.scope.legacy():
+		return a.scope == b.scope
+	case aTyped && b.scope.legacy():
+		return legacyRecordMatchesTypedScope(a.scope, b)
+	case bTyped && a.scope.legacy():
+		return legacyRecordMatchesTypedScope(b.scope, a)
+	default:
+		return false
+	}
+}
+
+func legacyRecordMatchesTypedScope(scope ownerScope, legacy ownerIdentity) bool {
+	if !scope.typed() || !legacy.scope.legacy() {
+		return false
+	}
+	if legacy.scope.runID != scope.runID || legacy.scope.nodeAddr != scope.nodeAddr {
+		return false
+	}
+	order, ok := parseLeaseKeyOrder(legacy.leaseKey)
+	if !ok {
+		return false
+	}
+	parts := strings.Split(strings.TrimSpace(legacy.leaseKey), "|")
+	if len(parts) != 4 || parts[0] == "" {
+		return false
+	}
+	expected := model.TaskID(model.OwnerRef{
+		Namespace: scope.namespace,
+		Kind:      scope.kind,
+		ID:        scope.runID,
+		SubID:     scope.nodeAddr,
+	}, order.generation)
+	if parts[0] != expected {
+		return false
+	}
+	return legacy.ownerActorID == "" || legacy.ownerActorID == expected
 }
 
 // hasNewerActiveLease reports whether any non-DEAD active lease in state.Leases
-// for the same non-empty owner scope strictly supersedes key.
-func hasNewerActiveLease(state *State, scope ownerScope, key string) bool {
-	if state == nil || scope.runID == "" || scope.nodeAddr == "" || strings.TrimSpace(key) == "" {
+// for the same owner strictly supersedes key.
+func hasNewerActiveLease(state *State, incoming ownerIdentity, key string) bool {
+	if state == nil || !incoming.scope.valid() || strings.TrimSpace(key) == "" {
 		return false
 	}
 	for _, lease := range state.Leases {
-		if !scope.matches(lease.OwnerNamespace, lease.OwnerKind, lease.RunID, lease.NodeAddr) {
+		if !identitiesShareOwner(incoming, ownerIdentityFromLease(lease)) {
 			continue
 		}
 		if proc, ok := state.Processes[lease.ProcessID]; ok && proc.Status == regtypes.StatusDead {
@@ -624,24 +741,22 @@ func OwnerScopeKey(runID, nodeAddr string) string {
 }
 
 // OwnerScopeKeyFor returns a collision-free, length-prefixed identity for the
-// complete (Namespace, Kind, RunID, NodeAddr) owner identity. Namespace and Kind
-// are included so independent namespaced or typed nib owners never share a
-// supersession or control-projection scope. Empty Namespace and Kind preserve
-// the legacy (RunID, NodeAddr) key format.
+// complete (Namespace, Kind, RunID, NodeAddr) owner identity. Namespace, Kind,
+// RunID and optional SubID are preserved exactly as submitted. Empty Namespace
+// and Kind preserve the legacy (RunID, NodeAddr) key format.
 func OwnerScopeKeyFor(namespace, kind, runID, nodeAddr string) string {
-	namespace = strings.TrimSpace(namespace)
-	kind = strings.TrimSpace(kind)
-	runID = strings.TrimSpace(runID)
-	nodeAddr = strings.TrimSpace(nodeAddr)
-	if runID == "" || nodeAddr == "" {
+	scope := ownerScope{namespace: namespace, kind: kind, runID: runID, nodeAddr: nodeAddr}
+	switch {
+	case scope.typed():
+		return strconv.Itoa(len(namespace)) + ":" + namespace + ":" +
+			strconv.Itoa(len(kind)) + ":" + kind + ":" +
+			strconv.Itoa(len(runID)) + ":" + runID + ":" +
+			strconv.Itoa(len(nodeAddr)) + ":" + nodeAddr
+	case scope.legacy():
+		return strconv.Itoa(len(runID)) + ":" + runID + ":" + nodeAddr
+	default:
 		return ""
 	}
-	if namespace == "" && kind == "" {
-		return strconv.Itoa(len(runID)) + ":" + runID + ":" + nodeAddr
-	}
-	return strconv.Itoa(len(namespace)) + ":" + namespace + ":" +
-		strconv.Itoa(len(kind)) + ":" + kind + ":" +
-		strconv.Itoa(len(runID)) + ":" + runID + ":" + nodeAddr
 }
 
 // IsCanonicalLeaseKey reports whether key follows the dispatcher's
