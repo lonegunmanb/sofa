@@ -294,25 +294,21 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Publish the session as soon as the transport stamps its id on the response. The transport
 		// sets Mcp-Session-Id before writing the header, so this happens-before the client can read
 		// the id: no client ever observes a session it cannot address, and a follow-up request can
-		// never slip in before the session is tracked. The post-response registration below stays as
-		// a no-op fallback for responses that never expose the header.
+		// never slip in before the session is tracked. Registration must not be repeated after the
+		// transport returns: a fast client can DELETE the session as soon as it reads the response,
+		// and a post-response write would resurrect the deleted record.
 		capture.onSession = func(id string) { h.registerSession(id, PrincipalFromContext(ctx)) }
 	}
 	h.httpHandler.ServeHTTP(capture, r.WithContext(ctx))
 
-	newID, status := capture.result()
+	_, status := capture.result()
 	// The transport answers DELETE with 204 and no session header, so the terminated id only exists
 	// on the request.
 	if r.Method == http.MethodDelete {
 		if reqSessionID != "" && status >= 200 && status < 300 {
 			h.dropSession(reqSessionID)
 		}
-		return
 	}
-	if newID == "" {
-		return
-	}
-	h.registerSession(newID, PrincipalFromContext(ctx))
 }
 
 // trackRequest registers an in-flight request against a session. It reports false when the

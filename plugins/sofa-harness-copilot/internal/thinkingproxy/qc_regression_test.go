@@ -466,7 +466,7 @@ func assertTerminalFlushCommits(t *testing.T, cache *sessionCache, capture respo
 	}}
 	done := make(chan error, 1)
 	go func() {
-		(&proxyServer{}).streamSSE(flusher, flusher, reader, capture)
+		_ = (&proxyServer{}).streamSSE(flusher, flusher, reader, capture)
 		done <- nil
 	}()
 	_, err := io.WriteString(writer, prefix)
@@ -928,7 +928,7 @@ func TestTerminalSSEVisibleOnlyAfterCacheCommit(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			flusher.Flush()
 			capture := newResponsesCapture(cache, "m")
-			(&proxyServer{}).streamSSE(w, flusher, bytes.NewReader(terminalFrame), capture)
+			_ = (&proxyServer{}).streamSSE(w, flusher, bytes.NewReader(terminalFrame), capture)
 		}))
 		t.Cleanup(server.Close)
 
@@ -990,7 +990,7 @@ func TestTerminalSSEVisibleOnlyAfterCacheCommit(t *testing.T) {
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
 			flusher.Flush()
-			(&proxyServer{}).streamSSE(w, flusher, reader, capture)
+			_ = (&proxyServer{}).streamSSE(w, flusher, reader, capture)
 		}))
 		t.Cleanup(server.Close)
 		t.Cleanup(func() { _ = writer.Close() })

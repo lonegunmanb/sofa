@@ -29,7 +29,7 @@ type controlRequest = serverproto.Request
 
 type controlTool = serverproto.Tool
 
-type controlResponse = serverproto.Response //nolint:tmgocheck // re-exported codex control DTO field omission matches serverproto
+type controlResponse = serverproto.Response
 
 // broker serves bridge requests over a unix domain socket.
 type broker struct {

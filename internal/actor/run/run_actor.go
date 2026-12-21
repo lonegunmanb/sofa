@@ -413,6 +413,9 @@ type RunActor struct {
 	// deleteInFlight fences the async DeleteRun goroutine against a concurrently firing delete
 	// reminder so the destructive cleanup can never run twice at the same time.
 	deleteInFlight atomic.Bool
+	// fallbackAdvanceInFlight fences concurrent replay of one persisted fallback guard while its
+	// AdvanceForRework RPC is already on the wire, so a same-guard reconcile cannot advance twice.
+	fallbackAdvanceInFlight sync.Map
 }
 
 var _ actor.ReminderCallee = (*RunActor)(nil)
@@ -3472,25 +3475,15 @@ func (a *RunActor) advanceFallbackTarget(ctx context.Context, advance fallbackAd
 	if loadErr != nil || runID == "" {
 		return
 	}
-	stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-	resp, advanceErr := a.opts.NodeController.AdvanceForRework(stepCtx, runID, advance.targetNodeAddr, &AdvanceForReworkReq{
+	req := &AdvanceForReworkReq{
 		BaseSHA:       baseSHA,
 		BasedSource:   basedSource,
 		Reason:        advance.reason,
 		ExpectedEpoch: advance.expectedEpoch,
-	})
-	cancelStep()
-	if advanceErr != nil || resp == nil {
+	}
+	if !a.runFallbackAdvanceRPC(ctx, runID, advance.triggerNodeAddr, advance.sourceEpoch, advance.targetNodeAddr, req) {
 		return
 	}
-	a.completeFallbackAdvance(
-		ctx,
-		advance.triggerNodeAddr,
-		advance.sourceEpoch,
-		advance.targetNodeAddr,
-		advance.expectedEpoch,
-		resp.Epoch,
-	)
 	a.mu.Lock()
 	a.reconcileWake = true
 	a.mu.Unlock()
@@ -3736,7 +3729,7 @@ func (a *RunActor) planReconcileActionsLocked(
 	} else if seeded {
 		res.mutated = true
 	}
-	res.fallbackAdvances = collectFallbackAdvanceActions(st)
+	res.fallbackAdvances = a.collectReplayableFallbackAdvances(st)
 	if len(res.fallbackAdvances) > 0 {
 		res.mutated = true
 	}
@@ -6808,12 +6801,7 @@ func (a *RunActor) executeNodeEventActions(ctx context.Context, st persistedRunS
 		a.clearFallbackCascadeActions(ctx, notice.NodeAddr, notice.Epoch, effects.advance.canonAddr)
 	}
 	if resetFailures == 0 && effects.advance != nil {
-		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-		resp, aErr := a.opts.NodeController.AdvanceForRework(stepCtx, st.RunID, effects.advance.canonAddr, effects.advance.req)
-		cancelStep()
-		if aErr == nil && resp != nil {
-			a.completeFallbackAdvance(ctx, notice.NodeAddr, notice.Epoch, effects.advance.canonAddr, effects.advance.req.ExpectedEpoch, resp.Epoch)
-		}
+		a.runFallbackAdvanceRPC(ctx, st.RunID, notice.NodeAddr, notice.Epoch, effects.advance.canonAddr, effects.advance.req)
 	}
 }
 
@@ -7000,15 +6988,56 @@ func (a *RunActor) retryFallbackAdvance(ctx context.Context, guard *fallbackAdva
 	runID := st.RunID
 	a.mu.Unlock()
 
-	stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-	resp, advanceErr := a.opts.NodeController.AdvanceForRework(stepCtx, runID, guard.TargetNodeAddr, req)
-	cancelStep()
-	if advanceErr != nil || resp == nil {
+	if !a.runFallbackAdvanceRPC(ctx, runID, guard.TriggerNodeAddr, guard.SourceEpoch, guard.TargetNodeAddr, req) {
 		return
 	}
-	a.completeFallbackAdvance(ctx, guard.TriggerNodeAddr, guard.SourceEpoch, guard.TargetNodeAddr, guard.ExpectedEpoch, resp.Epoch)
 
 	_, _ = a.Reconcile(ctx, &ReconcileReq{Reason: "duplicate_fallback_advance"})
+}
+
+// fallbackAdvanceFenceKey identifies one persisted fallback advance guard.
+func fallbackAdvanceFenceKey(triggerAddr string, sourceEpoch uint64, targetAddr string, expectedEpoch uint64) string {
+	return fmt.Sprintf("%s|%d|%s|%d", triggerAddr, sourceEpoch, targetAddr, expectedEpoch)
+}
+
+// runFallbackAdvanceRPC performs one fenced AdvanceForRework call and completes the persisted
+// guard on success. A conflicting in-flight replay of the same guard is skipped.
+func (a *RunActor) runFallbackAdvanceRPC(
+	ctx context.Context,
+	runID, triggerAddr string,
+	sourceEpoch uint64,
+	targetAddr string,
+	req *AdvanceForReworkReq,
+) bool {
+	if req == nil || a.opts.NodeController == nil {
+		return false
+	}
+	key := fallbackAdvanceFenceKey(triggerAddr, sourceEpoch, targetAddr, req.ExpectedEpoch)
+	if _, loaded := a.fallbackAdvanceInFlight.LoadOrStore(key, struct{}{}); loaded {
+		return false
+	}
+	defer a.fallbackAdvanceInFlight.Delete(key)
+	stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+	resp, advanceErr := a.opts.NodeController.AdvanceForRework(stepCtx, runID, targetAddr, req)
+	cancelStep()
+	if advanceErr != nil || resp == nil {
+		return false
+	}
+	a.completeFallbackAdvance(ctx, triggerAddr, sourceEpoch, targetAddr, req.ExpectedEpoch, resp.Epoch)
+	return true
+}
+
+// collectReplayableFallbackAdvances drops guards whose AdvanceForRework RPC is already in flight.
+func (a *RunActor) collectReplayableFallbackAdvances(st *persistedRunState) []fallbackAdvanceAction {
+	actions := collectFallbackAdvanceActions(st)
+	if len(actions) == 0 {
+		return nil
+	}
+	return slices.DeleteFunc(actions, func(adv fallbackAdvanceAction) bool {
+		key := fallbackAdvanceFenceKey(adv.triggerNodeAddr, adv.sourceEpoch, adv.targetNodeAddr, adv.expectedEpoch)
+		_, inFlight := a.fallbackAdvanceInFlight.Load(key)
+		return inFlight
+	})
 }
 
 func (a *RunActor) completeFallbackAdvance(
@@ -9582,7 +9611,7 @@ func (a *RunActor) deleteCleanupBranches(ctx context.Context, inputs *deleteClea
 			listed, listErr := lister.ListRemoteBranchesWithPrefix(sweepCtx, group.repoURL, prefixes, resolvedAuth)
 			cancel()
 			if listErr != nil {
-				return deletedBranches, &DeleteRunResp{ //nolint:nilerr // Retryable prefix sweep failure must keep the run DELETING
+				return deletedBranches, &DeleteRunResp{
 					Deleted:         false,
 					Status:          status,
 					ErrorCode:       ErrCodeConflict,
@@ -13486,12 +13515,7 @@ func (a *RunActor) executeTrapAnswerActions(
 		cancel()
 	}
 	if act.advance != nil && resetFailures == 0 && a.opts.NodeController != nil {
-		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-		resp, aErr := a.opts.NodeController.AdvanceForRework(stepCtx, runID, act.advance.canonAddr, act.advance.req)
-		cancel()
-		if aErr == nil && resp != nil {
-			a.completeFallbackAdvance(ctx, hostAddr, act.sourceEpoch, act.advance.canonAddr, act.advance.req.ExpectedEpoch, resp.Epoch)
-		}
+		a.runFallbackAdvanceRPC(ctx, runID, hostAddr, act.sourceEpoch, act.advance.canonAddr, act.advance.req)
 	}
 	if act.terminalPublish {
 		a.publishTerminalRun(ctx, true)

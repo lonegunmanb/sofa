@@ -513,7 +513,7 @@ func computeScope(env []string) qualityScope {
 		case strings.HasPrefix(f, "plugins/") || strings.HasPrefix(f, "scripts/"):
 			addDir("examples")
 			addDir("scripts")
-		case strings.HasPrefix(f, "contracts/"):
+		case strings.HasPrefix(f, "contracts/") || strings.HasPrefix(f, "nib/contracts/"):
 			addDir("internal/specgen")
 			addDir("cmd/sofa-spec-gen")
 			addDir("nib/specgen")

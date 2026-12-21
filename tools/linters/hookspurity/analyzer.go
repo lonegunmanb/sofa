@@ -1,7 +1,8 @@
 // Package hookspurity implements a golang.org/x/tools/go/analysis analyzer that
-// enforces the HP001-HP005 purity rules on actor, turn, and harness domain
-// packages: legacy internal/actor/*/domain plus the extracted nib/actor/*/domain,
-// nib/session/*/domain, and nib/harness/*/domain trees.
+// enforces the HP001-HP005 purity rules on actor, turn, harness, and worker
+// domain packages: legacy internal/actor/*/domain plus the extracted
+// nib/actor/*/domain, nib/session/*/domain, nib/harness/*/domain, and
+// nib/worker/*/domain trees.
 //
 // Actor domain packages are compiled twice: into production Go actor code and
 // into a TLA+ model. Any concurrency, wall-clock, random or mutable-service-state
@@ -32,7 +33,7 @@ const (
 // Analyzer reports HP001-HP005 violations in actor domain packages.
 var Analyzer = &analysis.Analyzer{
 	Name: "hookspurity",
-	Doc:  "checks that actor, turn, and harness domain packages (internal/actor/*/domain, nib/actor/*/domain, nib/session/*/domain, and nib/harness/*/domain) stay deterministic and free of concurrency, external I/O and mutable service state (HP001-HP005)",
+	Doc:  "checks that actor, turn, harness, and worker domain packages (internal/actor/*/domain, nib/actor/*/domain, nib/session/*/domain, nib/harness/*/domain, and nib/worker/*/domain) stay deterministic and free of concurrency, external I/O and mutable service state (HP001-HP005)",
 	Run:  run,
 }
 
@@ -77,6 +78,7 @@ var targetDomainScopes = []string{
 	"/nib/actor/",
 	"/nib/session/",
 	"/nib/harness/",
+	"/nib/worker/",
 }
 
 // HP001: concurrency primitives.
@@ -155,6 +157,7 @@ var forbiddenImportPrefixes = []string{
 	"github.com/lonegunmanb/sofa/nib/actorrt",
 	"github.com/lonegunmanb/sofa/nib/daprhost",
 	"github.com/lonegunmanb/sofa/nib/actor/relay",
+	"github.com/lonegunmanb/sofa/nib/turnrt",
 }
 
 // pureImportExceptions are pure value/algorithm packages that must stay
