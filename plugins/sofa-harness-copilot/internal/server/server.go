@@ -531,6 +531,11 @@ func (s *Server) prepareCopilotClient(ctx context.Context, req *harnessv2.OpenSe
 	endpoint, err := s.endpointShim.WrapSession(ctx, thinkingproxy.WrapOptions{
 		ProviderType: provider.GetType(), WireAPI: provider.GetWireApi(), BaseURL: provider.GetBaseUrl(), Transport: provider.GetTransport(),
 		HarnessEnv: req.GetHarnessEnv(), ChildEnv: childEnv, SessionID: sessionID, SessionStoreDirectory: req.GetSessionStoreDirectory(),
+		OnUpstreamError: func(msg string) {
+			if managed, ok := s.getSession(sessionID); ok {
+				managed.emitSessionWarning(msg)
+			}
+		},
 	})
 	if err != nil {
 		return "", nil, nil, nil, classifyError(err)
@@ -1676,10 +1681,24 @@ func toProtoSessionEvents(ev sdk.SessionEvent, turn *activeTurn, tel *copilotTel
 		EventId:           sanitizeUTF8(ev.ID),
 		TimestampUnixNano: sessionEventTimestamp(ev),
 	}
-	if raw, err := json.Marshal(ev); err == nil {
-		out.RawSdkEventJson = raw
+	// Warning events may contain provider diagnostics (message, retry reason,
+	// headers) in their SDK data. The text is scrubbed below, so omit the raw
+	// SDK payload rather than forwarding the unscrubbed original to the host.
+	if !isScrubbedWarningData(ev.Data) {
+		if raw, err := json.Marshal(ev); err == nil {
+			out.RawSdkEventJson = raw
+		}
 	}
 	return fillProtoSessionEvent(out, ev, turn, tel, scrubber)
+}
+
+func isScrubbedWarningData(data sdk.SessionEventData) bool {
+	switch data.(type) {
+	case *sdk.SessionWarningData, *sdk.AssistantTurnRetryData, *sdk.SessionErrorData:
+		return true
+	default:
+		return false
+	}
 }
 
 func sessionEventTimestamp(ev sdk.SessionEvent) int64 {
@@ -1755,8 +1774,23 @@ func fillCoreSessionEvent(out *harnessv2.SessionEvent, ev sdk.SessionEvent, turn
 	case *sdk.SubagentFailedData:
 		fillSubagent(out, harnessv2.SessionEventKind_SESSION_EVENT_KIND_SUBAGENT_FAILED, d.ToolCallID, firstNonEmpty(d.AgentName, d.AgentDisplayName), d.Error)
 	case *sdk.SessionWarningData:
+		if d == nil {
+			return false
+		}
 		out.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING
-		out.Text = sanitizeUTF8(d.Message)
+		out.Text = sanitizeUTF8(scrubber.ScrubWarning(d.Message))
+	case *sdk.AssistantTurnRetryData:
+		if d == nil {
+			return false
+		}
+		out.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING
+		out.Text = sanitizeUTF8(scrubber.ScrubWarning(formatAssistantTurnRetryWarning(d)))
+	case *sdk.SessionErrorData:
+		if d == nil {
+			return false
+		}
+		out.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING
+		out.Text = sanitizeUTF8(scrubber.ScrubWarning(formatSessionErrorWarning(d)))
 	case *sdk.SessionIdleData:
 		out.Kind = harnessv2.SessionEventKind_SESSION_EVENT_KIND_SESSION_IDLE
 	case *sdk.SessionCompactionCompleteData:
@@ -1768,6 +1802,38 @@ func fillCoreSessionEvent(out *harnessv2.SessionEvent, ev sdk.SessionEvent, turn
 		return false
 	}
 	return true
+}
+
+func formatAssistantTurnRetryWarning(d *sdk.AssistantTurnRetryData) string {
+	parts := []string{"assistant turn retry"}
+	if d.Reason != nil {
+		if reason := strings.TrimSpace(*d.Reason); reason != "" {
+			parts = append(parts, "reason="+reason)
+		}
+	}
+	if d.Model != nil {
+		if model := strings.TrimSpace(*d.Model); model != "" {
+			parts = append(parts, "model="+model)
+		}
+	}
+	if turnID := strings.TrimSpace(d.TurnID); turnID != "" {
+		parts = append(parts, "turn="+turnID)
+	}
+	return strings.Join(parts, " ")
+}
+
+func formatSessionErrorWarning(d *sdk.SessionErrorData) string {
+	parts := []string{"session error"}
+	if errType := strings.TrimSpace(d.ErrorType); errType != "" {
+		parts = append(parts, "type="+errType)
+	}
+	if d.StatusCode != nil {
+		parts = append(parts, fmt.Sprintf("status=%d", *d.StatusCode))
+	}
+	if msg := strings.TrimSpace(d.Message); msg != "" {
+		parts = append(parts, msg)
+	}
+	return strings.Join(parts, " ")
 }
 
 func fillAssistantText(out *harnessv2.SessionEvent, kind harnessv2.SessionEventKind, messageID, text string) {

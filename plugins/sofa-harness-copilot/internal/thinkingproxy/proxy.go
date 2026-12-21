@@ -2,17 +2,22 @@ package thinkingproxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
-	maxInspectBodyBytes     = 64 << 20
-	maxResponseCaptureBytes = 64 << 20
-	proxyStreamBufferSize   = 32 << 10
+	maxInspectBodyBytes         = 64 << 20
+	maxResponseCaptureBytes     = 64 << 20
+	proxyStreamBufferSize       = 32 << 10
+	maxUpstreamErrorMessageSize = 512
 )
 
 var hopByHopHeaders = map[string]struct{}{
@@ -36,6 +41,7 @@ type proxyServer struct {
 	cache               *sessionCache
 	transport           *http.Transport
 	client              *http.Client
+	onUpstreamError     func(msg string)
 }
 
 type requestPlan struct {
@@ -72,11 +78,53 @@ func (s *proxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := s.client.Do(outReq) //nolint:gosec // G704: target URL is built from the configured upstream base URL and validated route path
 	if err != nil {
+		if r.Context().Err() == nil {
+			s.reportUpstreamError(upstreamTransportErrorMessage(err))
+		}
 		http.Error(w, "bad gateway", http.StatusBadGateway)
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError {
+		s.reportUpstreamError(fmt.Sprintf("upstream returned HTTP %d", resp.StatusCode))
+	}
 	s.writeResponse(w, resp, plan)
+}
+
+func (s *proxyServer) reportUpstreamError(msg string) {
+	if s == nil || s.onUpstreamError == nil {
+		return
+	}
+	msg = truncateUpstreamErrorMessage(strings.TrimSpace(msg))
+	if msg == "" {
+		msg = "upstream request failed"
+	}
+	s.onUpstreamError(msg)
+}
+
+func upstreamTransportErrorMessage(err error) string {
+	if err == nil {
+		return "upstream request failed"
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		if urlErr.Timeout() {
+			return "upstream request timed out: " + urlErr.Err.Error()
+		}
+		return "upstream request failed: " + urlErr.Err.Error()
+	}
+	return "upstream request failed: " + err.Error()
+}
+
+func truncateUpstreamErrorMessage(msg string) string {
+	if len(msg) <= maxUpstreamErrorMessageSize {
+		return msg
+	}
+	cut := maxUpstreamErrorMessageSize - len("…")
+	for cut > 0 && !utf8.RuneStart(msg[cut]) {
+		cut--
+	}
+	return msg[:cut] + "…"
 }
 
 func (s *proxyServer) stripPath(u *url.URL) (string, bool) {
@@ -370,15 +418,42 @@ func (s *proxyServer) writeResponse(w http.ResponseWriter, resp *http.Response, 
 	}
 	w.WriteHeader(resp.StatusCode)
 	flusher, _ := w.(http.Flusher)
-	if sink == nil {
-		_ = copyFlush(w, flusher, resp.Body)
+	var err error
+	switch {
+	case sink == nil:
+		err = copyFlush(w, flusher, resp.Body)
+	case isEventStream(resp.Header.Get("Content-Type")):
+		err = s.streamSSE(w, flusher, resp.Body, sink)
+	default:
+		err = s.streamJSON(w, flusher, resp.Body, sink)
+	}
+	s.reportResponseBodyError(resp, err)
+}
+
+func (s *proxyServer) reportResponseBodyError(resp *http.Response, err error) {
+	if err == nil {
 		return
 	}
-	if isEventStream(resp.Header.Get("Content-Type")) {
-		s.streamSSE(w, flusher, resp.Body, sink)
+	var readErr *upstreamResponseReadError
+	if !errors.As(err, &readErr) {
 		return
 	}
-	s.streamJSON(w, flusher, resp.Body, sink)
+	if resp != nil && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError) {
+		return
+	}
+	if resp != nil && resp.Request != nil && resp.Request.Context().Err() != nil {
+		return
+	}
+	if errors.Is(err, context.Canceled) {
+		return
+	}
+	detail := "upstream response failed"
+	if readErr.err != nil {
+		if msg := strings.TrimSpace(readErr.err.Error()); msg != "" {
+			detail += ": " + msg
+		}
+	}
+	s.reportUpstreamError(detail)
 }
 
 func newResponseCapture(protocol string, cache *sessionCache, model string) responseCapture {
@@ -401,17 +476,18 @@ func isEventStream(contentType string) bool {
 	return strings.Contains(strings.ToLower(contentType), "text/event-stream")
 }
 
-func (s *proxyServer) streamSSE(w http.ResponseWriter, flusher http.Flusher, body io.Reader, sink responseCapture) {
+func (s *proxyServer) streamSSE(w http.ResponseWriter, flusher http.Flusher, body io.Reader, sink responseCapture) error {
 	parser := &sseParser{onEvent: sink.onEvent}
 	err := copyFlushFeed(w, flusher, body, parser.feed)
 	if err != nil {
-		return
+		return err
 	}
 	parser.finish()
 	sink.finish()
+	return nil
 }
 
-func (s *proxyServer) streamJSON(w http.ResponseWriter, flusher http.Flusher, body io.Reader, sink responseCapture) {
+func (s *proxyServer) streamJSON(w http.ResponseWriter, flusher http.Flusher, body io.Reader, sink responseCapture) error {
 	var capture bytes.Buffer
 	truncated := false
 	err := copyFlushFeed(w, flusher, body, func(chunk []byte) {
@@ -424,10 +500,50 @@ func (s *proxyServer) streamJSON(w http.ResponseWriter, flusher http.Flusher, bo
 		}
 		_, _ = capture.Write(chunk)
 	})
-	if err != nil || truncated {
-		return
+	if err != nil {
+		return err
+	}
+	if truncated {
+		return nil
 	}
 	sink.onJSON(capture.Bytes())
+	return nil
+}
+
+type upstreamResponseReadError struct {
+	err error
+}
+
+func (e *upstreamResponseReadError) Error() string {
+	if e == nil || e.err == nil {
+		return "upstream response read failed"
+	}
+	return e.err.Error()
+}
+
+func (e *upstreamResponseReadError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+type downstreamResponseWriteError struct {
+	err error
+}
+
+func (e *downstreamResponseWriteError) Error() string {
+	if e == nil || e.err == nil {
+		return "downstream response write failed"
+	}
+	return e.err.Error()
+}
+
+func (e *downstreamResponseWriteError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
 }
 
 func copyFlush(w http.ResponseWriter, flusher http.Flusher, body io.Reader) error {
@@ -443,7 +559,7 @@ func copyFlushFeed(w http.ResponseWriter, flusher http.Flusher, body io.Reader, 
 				onChunk(buf[:n])
 			}
 			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
-				return writeErr
+				return &downstreamResponseWriteError{err: writeErr}
 			}
 			if flusher != nil {
 				flusher.Flush()
@@ -453,7 +569,7 @@ func copyFlushFeed(w http.ResponseWriter, flusher http.Flusher, body io.Reader, 
 			if readErr == io.EOF {
 				return nil
 			}
-			return readErr
+			return &upstreamResponseReadError{err: readErr}
 		}
 	}
 }

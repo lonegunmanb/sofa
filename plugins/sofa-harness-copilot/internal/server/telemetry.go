@@ -577,6 +577,31 @@ func (m *managedSession) handleSDKEvent(ev sdk.SessionEvent) {
 	m.observeInterTurnEvent(ev)
 }
 
+// emitSessionWarning forwards a host-side detection (for example a failed BYOK
+// upstream request through the thinking proxy) to the active turn stream as a
+// scrubbed SESSION_WARNING event. When no turn is active it is a no-op.
+func (m *managedSession) emitSessionWarning(message string) {
+	if m == nil {
+		return
+	}
+	text := sanitizeUTF8(m.scrubber.ScrubWarning(strings.TrimSpace(message)))
+	if text == "" {
+		return
+	}
+	m.eventMu.Lock()
+	defer m.eventMu.Unlock()
+	turn := m.currentTurn()
+	if turn == nil {
+		return
+	}
+	_ = turn.emitEvent(&harnessv2.SessionEvent{
+		EventId:           "proxy-warning-" + uuid.NewString(),
+		TimestampUnixNano: time.Now().UnixNano(),
+		Kind:              harnessv2.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING,
+		Text:              text,
+	})
+}
+
 func (m *managedSession) observeInterTurnEvent(ev sdk.SessionEvent) {
 	if m.telemetry == nil {
 		return
@@ -623,18 +648,31 @@ var credentialShapePatterns = []*regexp.Regexp{
 // boundary. A nil scrubber is a harmless pass-through.
 type secretScrubber struct {
 	literals []string
+	// warningLiterals includes short explicitly configured credentials. They
+	// are restricted to warning diagnostics so ordinary tool envelopes avoid
+	// over-redacting short values while secrets never leak through warnings.
+	warningLiterals []string
 }
 
 func newSecretScrubber(secrets []string) *secretScrubber {
 	seen := map[string]struct{}{}
+	warningSeen := map[string]struct{}{}
 	for _, secret := range secrets {
 		for _, candidate := range scrubLiteralCandidates(secret) {
+			warningSeen[candidate] = struct{}{}
 			if len(candidate) < 8 {
 				continue
 			}
 			seen[candidate] = struct{}{}
 		}
 	}
+	return &secretScrubber{
+		literals:        sortScrubLiterals(seen),
+		warningLiterals: sortScrubLiterals(warningSeen),
+	}
+}
+
+func sortScrubLiterals(seen map[string]struct{}) []string {
 	literals := make([]string, 0, len(seen))
 	for literal := range seen {
 		literals = append(literals, literal)
@@ -645,7 +683,7 @@ func newSecretScrubber(secrets []string) *secretScrubber {
 		}
 		return literals[i] < literals[j]
 	})
-	return &secretScrubber{literals: literals}
+	return literals
 }
 
 func scrubLiteralCandidates(secret string) []string {
@@ -681,6 +719,26 @@ func (s *secretScrubber) Scrub(text string) string {
 		if strings.Contains(out, literal) {
 			out = strings.ReplaceAll(out, literal, redactedValue)
 		}
+	}
+	for _, pattern := range credentialShapePatterns {
+		out = pattern.ReplaceAllString(out, redactedValue)
+	}
+	return out
+}
+
+// ScrubWarning redacts every explicitly configured credential regardless of
+// length plus credential-shaped tokens from warning diagnostics.
+func (s *secretScrubber) ScrubWarning(text string) string {
+	if s == nil || text == "" {
+		return text
+	}
+	out := text
+	if len(s.warningLiterals) > 0 {
+		oldnew := make([]string, 0, len(s.warningLiterals)*2)
+		for _, literal := range s.warningLiterals {
+			oldnew = append(oldnew, literal, redactedValue)
+		}
+		out = strings.NewReplacer(oldnew...).Replace(out)
 	}
 	for _, pattern := range credentialShapePatterns {
 		out = pattern.ReplaceAllString(out, redactedValue)
