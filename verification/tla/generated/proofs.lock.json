@@ -83,8 +83,8 @@
       ],
       "tla_file": "verification/tla/generated/ProcessRegistry.tla",
       "cfg_file": "verification/tla/generated/ProcessRegistry.cfg",
-      "artifact_sha256": "8b0c5b42618fcfe4c72b37506657c53a0841919f244c6b36fafa2016a634b9dd",
-      "distinct_states": 54864
+      "artifact_sha256": "050690eaeb1ef223c9239bad7f7c7e3432e2cb75118a522ce69101459e42f7bd",
+      "distinct_states": 391608
     },
     "Publication": {
       "kind": "single",

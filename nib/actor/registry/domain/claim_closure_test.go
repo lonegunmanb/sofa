@@ -680,3 +680,99 @@ func TestPruneClaimIssuancesReclaimsOnlyExpiredEvidence(t *testing.T) {
 	assert.NotContains(t, st.ClaimIssuances, "live")
 	assert.Empty(t, st.ClaimIssuanceOrder)
 }
+
+func TestDisjointQueuedBacklogDoesNotStarveIndependentPoolAfterEvidenceWindow(t *testing.T) {
+	t.Parallel()
+
+	now := testClock()
+	st := NewState()
+	registerTestWorker(t, &st, now, "w1", 1, "amd64")
+	pol := Policy{}.Normalized()
+	for i := 0; i < regtypes.MaxClaimIssuanceFences; i++ {
+		req := testClaim(fmt.Sprintf("arm64-backlog-%d", i), "arm64", now)
+		req.RunID = fmt.Sprintf("run-arm64-%d", i)
+		verdict, resp, err := Claim(&st, pol, req, now)
+		require.NoError(t, err)
+		require.Equal(t, ClaimQueued, verdict)
+		require.NotNil(t, resp)
+		require.True(t, resp.Pending)
+	}
+	require.Len(t, st.ClaimIssuances, regtypes.MaxClaimIssuanceFences)
+	require.Len(t, st.PendingQueue, regtypes.MaxClaimIssuanceFences)
+
+	aged := now.Add(pol.MaxClaimLifetime + pol.MaxClockSkew + regtypes.ClosedClaimSafetyMargin + time.Minute)
+	require.True(t, pruneClaimIssuances(&st, aged))
+	assert.Empty(t, st.ClaimIssuances,
+		"expired first-admission evidence for queued claims must be collectible")
+	assert.Len(t, st.PendingQueue, regtypes.MaxClaimIssuanceFences,
+		"the disjoint backlog itself must remain queued")
+
+	verdict, granted, err := Claim(&st, pol, testClaim("amd64-independent", "amd64", aged), aged)
+	require.NoError(t, err)
+	assert.Equal(t, ClaimGranted, verdict)
+	require.NotNil(t, granted)
+	assert.True(t, granted.Granted)
+}
+
+func TestDeadLeaseRetirementWitnessPreservesExpiredTimestampedRetryRejection(t *testing.T) {
+	t.Parallel()
+
+	now := testClock()
+	st := NewState()
+	registerTestWorker(t, &st, now, "w1", 1, "sofa")
+	registerTestWorker(t, &st, now, "w2", 1, "sofa")
+	pol := Policy{DeadThreshold: 1}.Normalized()
+
+	req := testClaim("expired-retry", "sofa", now)
+	req.NodeAddr = "nodeA"
+	verdict, granted, err := Claim(&st, pol, req, now)
+	require.NoError(t, err)
+	require.Equal(t, ClaimGranted, verdict)
+	require.True(t, granted.Granted)
+	lease := st.Leases[granted.LeaseID]
+	require.Equal(t, now, lease.ClaimIssuedAt)
+	require.Equal(t, now.Add(pol.MaxClaimLifetime), lease.ClaimDeadline)
+
+	// Age the original first-admission evidence out of the bounded cache while the
+	// lease is still live, keeping w2 healthy so a refreshed retry would be granted.
+	aged := now.Add(4 * time.Minute)
+	_, _, err = Heartbeat(&st, &regtypes.HeartbeatReq{ProcessID: "w2"}, aged)
+	require.NoError(t, err)
+	_, _ = Sweep(&st, pol, 0, aged)
+	require.Len(t, st.ProbeTargets, 1)
+	target := st.ProbeTargets[0]
+	require.Equal(t, "w1", target.ProcessID)
+	_, fenceAlive := st.ClaimIssuances[req.LeaseKey]
+	assert.False(t, fenceAlive, "the live lease's expired timing evidence must be collectible")
+	_, leaseStillLive := st.Leases[granted.LeaseID]
+	require.True(t, leaseStillLive)
+
+	verdict, probeResp, err := AdjudicateProbe(&st, pol, &regtypes.ReportProbeResultsReq{
+		Results: []regtypes.ProbeResultItem{{
+			ProcessID:           target.ProcessID,
+			ProbeNonce:          target.ProbeNonce,
+			SnapshotHeartbeated: target.SnapshotHeartbeated,
+			Healthy:             false,
+			ErrorMessage:        "worker died after a long lease",
+		}},
+	}, aged)
+	require.NoError(t, err)
+	require.Equal(t, ProbeFailed, verdict)
+	require.Equal(t, 1, probeResp.DeadProcesses)
+	witness, witnessed := st.ClaimIssuances[req.LeaseKey]
+	require.True(t, witnessed)
+	assert.Equal(t, now, witness.IssuedAt, "retirement must preserve the purged lease IssuedAt")
+	assert.Equal(t, lease.ClaimDeadline, witness.Deadline, "retirement must preserve the purged lease deadline")
+	assert.False(t, witness.LegacyIssuedAt)
+
+	// The unchanged expired timestamped request arrives between the failed probe and
+	// the delayed release. It must be rejected; the retirement witness must not
+	// launder its zero timing into a fresh admission deadline.
+	verdict, replay, err := Claim(&st, pol, req, aged)
+	require.NoError(t, err)
+	assert.Equal(t, ClaimRejected, verdict)
+	require.NotNil(t, replay)
+	assert.False(t, replay.Granted)
+	assert.Contains(t, replay.Reason, "deadline")
+	assert.Empty(t, st.Leases, "an expired retry must not allocate a slot on the healthy worker")
+}
