@@ -718,3 +718,185 @@ func TestScanGeneratedPackagesIncludesNibSessionGen(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{dir}, candidates)
 }
+
+func memoryValidSpecPath() string {
+	return filepath.Join("..", "..", "nib", "specgen", "testdata", "memoryvalid", "spec.go")
+}
+
+func writeMemoryValidGenerated(t *testing.T, root, dir string, units []specUnit) map[string][]byte {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	files, err := specgen.GenerateGo(units[0].ir, specgen.GoGenOptions{
+		Package:       units[0].ir.Package,
+		ModuleImports: nibModuleImports(root, dir),
+	})
+	require.NoError(t, err)
+	writeGeneratedFiles(t, dir, files)
+	return files
+}
+
+func TestDiscoverContracts_FindsMultipleNibContractSubdirsDeterministically(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/test\n"), 0o644))
+	for _, rel := range []string{
+		filepath.Join("contracts", "actors", "a_spec.go"),
+		filepath.Join("nib", "contracts", "turngate", "turn_gate_spec.go"),
+		filepath.Join("nib", "contracts", "workerstate", "worker_state_spec.go"),
+		filepath.Join("nib", "contracts", "workerstate", "pair_compose.go"),
+	} {
+		path := filepath.Join(root, rel)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, nil, 0o644))
+	}
+	t.Chdir(root)
+
+	var specs, composes stringList
+	require.NoError(t, discoverContracts(&specs, &composes))
+	assert.Equal(t, []string{
+		filepath.Join(root, "contracts", "actors", "a_spec.go"),
+		filepath.Join(root, "nib", "contracts", "turngate", "turn_gate_spec.go"),
+		filepath.Join(root, "nib", "contracts", "workerstate", "worker_state_spec.go"),
+	}, specs.values)
+	assert.Equal(t, []string{
+		filepath.Join(root, "nib", "contracts", "workerstate", "pair_compose.go"),
+	}, composes.values)
+}
+
+func TestScanGeneratedPackages_FindsNibWorkerGen(t *testing.T) {
+	root := t.TempDir()
+	units := parseUnits(t, memoryValidSpecPath())
+	target := filepath.Join(root, "nib", "worker", "gen", "memoryvalid")
+	files := writeMemoryValidGenerated(t, root, target, units)
+
+	dir, err := resolveActorGoPackage(root, units[0].ir, files)
+	require.NoError(t, err)
+	assert.Equal(t, target, dir)
+
+	outputs, err := buildGoBackends(root, units, "", false, true)
+	require.NoError(t, err)
+	require.Len(t, outputs, 1)
+	assert.Equal(t, target, outputs[0].dir)
+	assert.Contains(t, outputs[0].rel, "nib/worker/gen/memoryvalid/turn_gate_machine.gen.go")
+
+	overrides := nibModuleImports(root, target)
+	require.NotNil(t, overrides)
+	assert.Equal(t, "github.com/lonegunmanb/sofa/nib/turnrt", overrides["turnrt"])
+}
+
+func TestDiscoverContracts_MissingNibContractsDirAndAllEmptyError(t *testing.T) {
+	t.Run("only contracts_actors", func(t *testing.T) {
+		root := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/test\n"), 0o644))
+		spec := filepath.Join(root, "contracts", "actors", "a_spec.go")
+		require.NoError(t, os.MkdirAll(filepath.Dir(spec), 0o755))
+		require.NoError(t, os.WriteFile(spec, nil, 0o644))
+		t.Chdir(root)
+
+		var specs, composes stringList
+		require.NoError(t, discoverContracts(&specs, &composes))
+		assert.Equal(t, []string{spec}, specs.values)
+		assert.Empty(t, composes.values)
+	})
+
+	t.Run("both_roots_missing", func(t *testing.T) {
+		root := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/test\n"), 0o644))
+		t.Chdir(root)
+
+		var specs, composes stringList
+		err := discoverContracts(&specs, &composes)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no actor spec or compose declaration found")
+	})
+}
+
+func TestScanGeneratedPackages_RejectsPartialMissingGeneratedFile(t *testing.T) {
+	root := t.TempDir()
+	units := parseUnits(t, memoryValidSpecPath())
+	target := filepath.Join(root, "nib", "worker", "gen", "memoryvalid")
+	require.NoError(t, os.MkdirAll(target, 0o755))
+	files, err := specgen.GenerateGo(units[0].ir, specgen.GoGenOptions{
+		Package:       units[0].ir.Package,
+		ModuleImports: nibModuleImports(root, target),
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(target, specgen.GoIfaceFileName), files[specgen.GoIfaceFileName], 0o644))
+
+	_, err = buildGoBackends(root, units, "", false, true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "(missing)")
+}
+
+func TestDiscoverContracts_IgnoresTestdataHiddenAndUnderscoreDirs(t *testing.T) {
+	newRepo := func(t *testing.T) string {
+		t.Helper()
+		root := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/test\n"), 0o644))
+		for _, rel := range []string{
+			filepath.Join("nib", "contracts", "testdata", "bad_spec.go"),
+			filepath.Join("nib", "contracts", ".hidden", "x_spec.go"),
+			filepath.Join("nib", "contracts", "_draft", "y_spec.go"),
+			filepath.Join("nib", "contracts", "doc.go"),
+		} {
+			path := filepath.Join(root, rel)
+			require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+			require.NoError(t, os.WriteFile(path, nil, 0o644))
+		}
+		return root
+	}
+
+	t.Run("no_valid_specs", func(t *testing.T) {
+		root := newRepo(t)
+		t.Chdir(root)
+
+		var specs, composes stringList
+		err := discoverContracts(&specs, &composes)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no actor spec or compose declaration found")
+	})
+
+	t.Run("only_valid_nib_specs", func(t *testing.T) {
+		root := newRepo(t)
+		ok := filepath.Join(root, "nib", "contracts", "alpha", "ok_spec.go")
+		require.NoError(t, os.MkdirAll(filepath.Dir(ok), 0o755))
+		require.NoError(t, os.WriteFile(ok, nil, 0o644))
+		t.Chdir(root)
+
+		var specs, composes stringList
+		require.NoError(t, discoverContracts(&specs, &composes))
+		assert.Equal(t, []string{ok}, specs.values)
+		assert.Empty(t, composes.values)
+	})
+}
+
+func TestScanGeneratedPackages_RejectsCrossTreeDuplicateAmbiguity(t *testing.T) {
+	root := t.TempDir()
+	units := parseUnits(t, memoryValidSpecPath())
+	files := mustGenerate(t, units[0])
+	iface := filepath.Join(root, "nib", "actor", "gen", "memoryvalid")
+	worker := filepath.Join(root, "nib", "worker", "gen", "memoryvalid")
+	require.NoError(t, os.MkdirAll(iface, 0o755))
+	require.NoError(t, os.MkdirAll(worker, 0o755))
+	writeGeneratedFiles(t, iface, files)
+	writeGeneratedFiles(t, worker, files)
+
+	_, err := resolveActorGoPackage(root, units[0].ir, files)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "more than one package")
+}
+
+func TestBuildGoBackends_DetectsHandEditedNibWorkerGenFile(t *testing.T) {
+	root := t.TempDir()
+	units := parseUnits(t, memoryValidSpecPath())
+	target := filepath.Join(root, "nib", "worker", "gen", "memoryvalid")
+	writeMemoryValidGenerated(t, root, target, units)
+
+	edited := filepath.Join(target, "turn_gate_machine.gen.go")
+	body, err := os.ReadFile(edited)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(edited, append(body, []byte("\n// hand edit\n")...), 0o644))
+
+	_, err = buildGoBackends(root, units, "", false, true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "generated Go drifted from the spec")
+}

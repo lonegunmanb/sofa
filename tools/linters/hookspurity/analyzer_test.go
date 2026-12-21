@@ -201,6 +201,9 @@ import (
 	_ "github.com/lonegunmanb/sofa/nib/actorrt"
 	_ "github.com/lonegunmanb/sofa/nib/daprhost"
 	_ "github.com/lonegunmanb/sofa/nib/sched"
+	_ "github.com/lonegunmanb/sofa/nib/turnrt"
+	_ "github.com/lonegunmanb/sofa/nib/turnrt/sub"
+	_ "github.com/lonegunmanb/sofa/nib/turnrtx"
 	_ "golang.org/x/sync"
 	_ "golang.org/x/sync/errgroup"
 	_ "golang.org/x/syncplus"
@@ -247,6 +250,8 @@ import (
 		"github.com/lonegunmanb/sofa/nib/actor/relay":      forbidden,
 		"github.com/lonegunmanb/sofa/nib/actorrt":          forbidden,
 		"github.com/lonegunmanb/sofa/nib/daprhost":         forbidden,
+		"github.com/lonegunmanb/sofa/nib/turnrt":           forbidden,
+		"github.com/lonegunmanb/sofa/nib/turnrt/sub":       forbidden,
 		"hash/maphash":  forbidden,
 		"io/fs":         forbidden,
 		"io/ioutil":     forbidden,
@@ -268,6 +273,7 @@ import (
 		"github.com/lonegunmanb/sofa/internal/third_party/wontonsched",
 		"github.com/lonegunmanb/sofa/nib/actorrelay",
 		"github.com/lonegunmanb/sofa/nib/sched",
+		"github.com/lonegunmanb/sofa/nib/turnrtx",
 		"golang.org/x/syncplus",
 		"log/slog",
 		"net/netip",
@@ -940,5 +946,200 @@ func Eval() {
 	}, src("impl"))
 	if len(got) != 0 {
 		t.Fatalf("diagnostics = %v, want none for non-domain package name", got)
+	}
+}
+
+// TestHooksPurity_NibWorkerDomainPurePasses proves the Stage 15 purity scope
+// accepts a deterministic nib/worker/gen/workerstate/domain package.
+func TestHooksPurity_NibWorkerDomainPurePasses(t *testing.T) {
+	const src = `package domain
+
+import (
+	"slices"
+	"strings"
+	"time"
+)
+
+type Entry struct {
+	ID string
+	At time.Time
+}
+
+func Normalize(entries []Entry, now time.Time) []Entry {
+	for i := range entries {
+		entries[i].ID = strings.TrimSpace(entries[i].ID)
+		entries[i].At = now
+	}
+	return slices.Clone(entries)
+}
+`
+	got := runScratchAt(t, scratchOptions{
+		pkgPath: "github.com/lonegunmanb/sofa/nib/worker/gen/workerstate/domain",
+		imp:     importer.Default(),
+	}, src)
+	if len(got) != 0 {
+		t.Fatalf("diagnostics = %v, want none", got)
+	}
+}
+
+// TestHooksPurity_NibWorkerDomainRejectsHP001ToHP005 pins HP001-HP005 coverage
+// for nib/worker/*/domain packages, including the nib/turnrt import ban.
+func TestHooksPurity_NibWorkerDomainRejectsHP001ToHP005(t *testing.T) {
+	const pkgPath = "github.com/lonegunmanb/sofa/nib/worker/gen/bad/domain"
+	cases := []struct {
+		name   string
+		imp    types.Importer
+		src    string
+		prefix string
+	}{
+		{
+			name:   "HP001 sync import",
+			imp:    importer.Default(),
+			src:    "package domain\n\nimport \"sync\"\n\nvar _ sync.Mutex\n",
+			prefix: "[HP001]",
+		},
+		{
+			name:   "HP001 goroutine",
+			imp:    importer.Default(),
+			src:    "package domain\n\nfunc run() { go func() {}() }\n",
+			prefix: "[HP001]",
+		},
+		{
+			name:   "HP002 os import",
+			imp:    importer.Default(),
+			src:    "package domain\n\nimport _ \"os\"\n",
+			prefix: "[HP002]",
+		},
+		{
+			name:   "HP003 package var",
+			imp:    importer.Default(),
+			src:    "package domain\n\nvar cache = 1\n",
+			prefix: "[HP003]",
+		},
+		{
+			name:   "HP004 time.Now",
+			imp:    importer.Default(),
+			src:    "package domain\n\nimport \"time\"\n\nfunc f() time.Time { return time.Now() }\n",
+			prefix: "[HP004]",
+		},
+		{
+			name:   "HP004 crypto rand Reader",
+			imp:    importer.Default(),
+			src:    "package domain\n\nimport \"crypto/rand\"\n\nfunc f(b []byte) (int, error) { return rand.Reader.Read(b) }\n",
+			prefix: "[HP004]",
+		},
+		{
+			name:   "HP005 mutable service field",
+			imp:    importer.Default(),
+			src:    "package domain\n\ntype State struct {\n\tM map[string]int\n}\n\nfunc (s *State) F() {}\n",
+			prefix: "[HP005]",
+		},
+		{
+			name:   "HP002 turnrt import",
+			imp:    fakeImporter{},
+			src:    "package domain\n\nimport _ \"github.com/lonegunmanb/sofa/nib/turnrt\"\n",
+			prefix: "[HP002]",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runScratchAt(t, scratchOptions{pkgPath: pkgPath, imp: tc.imp}, tc.src)
+			if len(got) != 1 {
+				t.Fatalf("diagnostics = %v, want exactly one %s violation", got, tc.prefix)
+			}
+			if !strings.HasPrefix(got[0].msg, tc.prefix) {
+				t.Fatalf("diagnostic = %q, want prefix %s", got[0].msg, tc.prefix)
+			}
+		})
+	}
+}
+
+// TestHooksPurity_NonDomainNibWorkerPackagesIgnored proves non-domain packages,
+// near-miss paths, and non-domain package names stay outside the worker scope.
+func TestHooksPurity_NonDomainNibWorkerPackagesIgnored(t *testing.T) {
+	syncSrc := func(name string) string {
+		return "package " + name + "\n\nimport \"sync\"\n\nvar _ sync.Mutex\n"
+	}
+	const turnrtSrc = "package workerstate\n\nimport _ \"github.com/lonegunmanb/sofa/nib/turnrt\"\n"
+	cases := []struct {
+		name    string
+		pkgPath string
+		imp     types.Importer
+		src     string
+	}{
+		{
+			name:    "nib/worker root",
+			pkgPath: "github.com/lonegunmanb/sofa/nib/worker",
+			imp:     importer.Default(),
+			src:     syncSrc("worker"),
+		},
+		{
+			name:    "nib/worker/gen/workerstate not domain",
+			pkgPath: "github.com/lonegunmanb/sofa/nib/worker/gen/workerstate",
+			imp:     fakeImporter{},
+			src:     turnrtSrc,
+		},
+		{
+			name:    "near path workerx",
+			pkgPath: "github.com/lonegunmanb/sofa/nib/workerx/domain",
+			imp:     importer.Default(),
+			src:     syncSrc("domain"),
+		},
+		{
+			name:    "near suffix domainish",
+			pkgPath: "github.com/lonegunmanb/sofa/nib/worker/gen/workerstate/domainish",
+			imp:     importer.Default(),
+			src:     syncSrc("domainish"),
+		},
+		{
+			name:    "matching path package impl",
+			pkgPath: "github.com/lonegunmanb/sofa/nib/worker/gen/workerstate/domain",
+			imp:     importer.Default(),
+			src:     syncSrc("impl"),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runScratchAt(t, scratchOptions{pkgPath: tc.pkgPath, imp: tc.imp}, tc.src)
+			if len(got) != 0 {
+				t.Fatalf("diagnostics = %v, want none for %s", got, tc.pkgPath)
+			}
+		})
+	}
+}
+
+// TestHooksPurity_NibWorkerNestedDomainAndTurnrtSubpkg proves deeply nested
+// worker domain packages stay in scope and turnrt subpackages stay blocked.
+func TestHooksPurity_NibWorkerNestedDomainAndTurnrtSubpkg(t *testing.T) {
+	const deep = "github.com/lonegunmanb/sofa/nib/worker/sub/deep/domain"
+	got := runScratchAt(t, scratchOptions{pkgPath: deep, imp: importer.Default()},
+		"package domain\n\nimport \"sync\"\n\nvar _ sync.Mutex\n")
+	if len(got) != 1 || !strings.HasPrefix(got[0].msg, "[HP001]") {
+		t.Fatalf("diagnostics = %v, want one HP001 for nested domain", got)
+	}
+
+	got = runScratchAt(t, scratchOptions{pkgPath: deep, imp: fakeImporter{}},
+		"package domain\n\nimport _ \"github.com/lonegunmanb/sofa/nib/turnrt/sub\"\n")
+	if len(got) != 1 || !strings.HasPrefix(got[0].msg, "[HP002]") {
+		t.Fatalf("diagnostics = %v, want one HP002 for turnrt subpackage", got)
+	}
+}
+
+// TestHooksPurity_NibWorkerDomainBlocksUnsafeReflectAndNet proves escape-hatch
+// imports are blocked in worker domain packages.
+func TestHooksPurity_NibWorkerDomainBlocksUnsafeReflectAndNet(t *testing.T) {
+	const pkgPath = "github.com/lonegunmanb/sofa/nib/worker/gen/sec/domain"
+	for _, imp := range []string{"unsafe", "reflect", "net/http", "os/exec"} {
+		t.Run(imp, func(t *testing.T) {
+			src := "package domain\n\nimport _ \"" + imp + "\"\n"
+			got := runScratchAt(t, scratchOptions{pkgPath: pkgPath, imp: importer.Default()}, src)
+			if len(got) != 1 {
+				t.Fatalf("diagnostics = %v, want one HP002 for %s", got, imp)
+			}
+			want := fmt.Sprintf("[HP002] forbidden I/O or runtime SDK import %q", imp)
+			if !strings.HasPrefix(got[0].msg, want) {
+				t.Fatalf("diagnostic = %q, want prefix %q", got[0].msg, want)
+			}
+		})
 	}
 }

@@ -7,13 +7,14 @@
 # the gate works even when the checkout does not preserve file modes.
 #
 #   1. regenerates every <Module>.tla/.cfg from contracts/actors and
-#      nib/contracts/turngate — every *_spec.go single-actor model *and* every
+#      nib/contracts/* — every *_spec.go single-actor model *and* every
 #      *_compose.go cross-actor cluster —
 #      and, in the default (CI) mode, refuses to run when a workspace artifact
 #      drifted from the committed proofs.lock.json (a hand-edited generated file
 #      must not escape TLC);
 #   1b. compares each actor's generated *.gen.go with its production package in
-#      internal/actor/<name>/, internal/actor/gen/<name>/ or nib/actor/gen/<name>/
+#      internal/actor/<name>/, internal/actor/gen/<name>/ or
+#      nib/actor/gen/<name>/, nib/session/gen/<name>/ or nib/worker/gen/<name>/
 #      as well, and records those paths in the ledger so a Go-only change still
 #      selects the affected model;
 #   2. verifies only the models whose fingerprint changed since the base ref
@@ -99,10 +100,30 @@ if [ -n "${base_ref}" ]; then
 fi
 
 shopt -s nullglob
-specs=(contracts/actors/*_spec.go nib/contracts/turngate/*_spec.go)
-composes=(contracts/actors/*_compose.go nib/contracts/turngate/*_compose.go)
+specs=()
+composes=()
+while IFS= read -r f; do
+  [ -n "${f}" ] && specs+=("${f}")
+done < <(
+  for f in contracts/actors/*_spec.go nib/contracts/*/*_spec.go; do
+    case "${f}" in
+      nib/contracts/testdata/*|nib/contracts/.*/*|nib/contracts/_*/*) continue ;;
+    esac
+    printf '%s\n' "${f}"
+  done | LC_ALL=C sort
+)
+while IFS= read -r f; do
+  [ -n "${f}" ] && composes+=("${f}")
+done < <(
+  for f in contracts/actors/*_compose.go nib/contracts/*/*_compose.go; do
+    case "${f}" in
+      nib/contracts/testdata/*|nib/contracts/.*/*|nib/contracts/_*/*) continue ;;
+    esac
+    printf '%s\n' "${f}"
+  done | LC_ALL=C sort
+)
 if [ ${#specs[@]} -eq 0 ] && [ ${#composes[@]} -eq 0 ]; then
-  echo "No actor specs under contracts/actors or nib/contracts/turngate yet; skipping model generation" >&2
+  echo "No actor specs under contracts/actors or nib/contracts/* yet; skipping model generation" >&2
 else
   # One invocation carries every actor and every cluster: proofs.lock.json is a
   # single shared ledger, so a per-file loop would report every other record as
@@ -127,3 +148,4 @@ if [ "${force}" = "1" ]; then
 fi
 go test -tags formal ./internal/specgen/... -run TestFormal -count=1 -v -timeout 180m
 go test -tags formal ./nib/specgen/... -run TestFormal -count=1 -v -timeout 180m
+go test -tags formal ./verification/tla/... -run TestFormal -count=1 -v -timeout 180m
