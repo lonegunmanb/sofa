@@ -563,6 +563,60 @@ func hasNewerActiveLease(state *State, runID, nodeAddr, key string) bool {
 	return false
 }
 
+// OwnerScopeKey returns a collision-free, length-prefixed identity for a
+// (RunID, NodeAddr) ownership scope. Any empty component yields "" so legacy
+// claims without ownership never pollute owner maps.
+func OwnerScopeKey(runID, nodeAddr string) string {
+	runID = strings.TrimSpace(runID)
+	nodeAddr = strings.TrimSpace(nodeAddr)
+	if runID == "" || nodeAddr == "" {
+		return ""
+	}
+	return strconv.Itoa(len(runID)) + ":" + runID + ":" + nodeAddr
+}
+
+// IsCanonicalLeaseKey reports whether key follows the dispatcher's
+// "<task>|g<gen>|a<attempt>|c<seq>" format.
+func IsCanonicalLeaseKey(key string) bool {
+	_, ok := parseLeaseKeyOrder(key)
+	return ok
+}
+
+// LeaseKeySupersedes reports whether incoming strictly supersedes existing
+// within the same (RunID, NodeAddr) ownership scope.
+func LeaseKeySupersedes(incoming, existing string) bool {
+	return leaseKeySupersedes(incoming, existing)
+}
+
+// OwnerGenerationSnapshot returns the highest canonical active-lease and
+// pending-queue keys for one (RunID, NodeAddr) owner, skipping DEAD workers.
+func OwnerGenerationSnapshot(st *State, runID, nodeAddr string) (hasActive bool, maxActiveKey string, hasPending bool, maxPendingKey string) {
+	if st == nil || OwnerScopeKey(runID, nodeAddr) == "" {
+		return false, "", false, ""
+	}
+	for _, lease := range st.Leases {
+		if lease.RunID != runID || lease.NodeAddr != nodeAddr || !IsCanonicalLeaseKey(lease.LeaseKey) {
+			continue
+		}
+		if proc, ok := st.Processes[lease.ProcessID]; ok && proc.Status == regtypes.StatusDead {
+			continue
+		}
+		if !hasActive || leaseKeySupersedes(lease.LeaseKey, maxActiveKey) {
+			hasActive, maxActiveKey = true, lease.LeaseKey
+		}
+	}
+	for i := range st.PendingQueue {
+		claim := st.PendingQueue[i]
+		if claim.RunID != runID || claim.NodeAddr != nodeAddr || !IsCanonicalLeaseKey(claim.LeaseKey) {
+			continue
+		}
+		if !hasPending || leaseKeySupersedes(claim.LeaseKey, maxPendingKey) {
+			hasPending, maxPendingKey = true, claim.LeaseKey
+		}
+	}
+	return hasActive, maxActiveKey, hasPending, maxPendingKey
+}
+
 // supersedePendingClaims removes older queued claims for the same non-empty
 // (RunID, NodeAddr) pair, clears any drain reservation they owned and tombstones
 // them so a replay cannot resurrect the orphan. It returns true when the

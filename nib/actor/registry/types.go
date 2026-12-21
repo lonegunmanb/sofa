@@ -388,6 +388,14 @@ type ClaimSlotReq struct {
 	// NoQueue turns the claim into a short probe: a miss never queues and never opens a drain
 	// reservation, so a polling trap cannot amplify StateStore writes.
 	NoQueue bool `json:"no_queue,omitempty"`
+
+	// Process-local control-projection hints populated by RegistryLogic after
+	// domain evaluation; never serialized on the wire.
+	OwnerKey         string `json:"-"`
+	LeaseGen         uint64 `json:"-"`
+	DrainHolderKey   string `json:"-"`
+	DrainHolderOwner string `json:"-"`
+	DrainHolderGen   uint64 `json:"-"`
 }
 
 // ClaimSlotResp describes whether a slot was granted and which worker owns it. When no
@@ -487,6 +495,12 @@ type ClaimIssuanceFence struct {
 	// never evicted while it is still inside its retention window, and is only collected well
 	// after the ClosedClaims tombstone it outlives.
 	ReleasedAt time.Time `json:"released_at,omitempty"`
+	// RetiredAt marks a fence whose lease was purged after its worker died. It keeps the
+	// owner identity recoverable for a bounded window so the later ReleaseClosed can clean
+	// the control projection, without tombstoning the key against a fresh admission.
+	RetiredAt time.Time `json:"retired_at,omitempty"`
+	RunID     string    `json:"run_id,omitempty"`
+	NodeAddr  string    `json:"node_addr,omitempty"`
 }
 
 // ReleaseSlotReq idempotently releases a previously claimed slot by LeaseID or LeaseKey.
@@ -495,6 +509,15 @@ type ClaimIssuanceFence struct {
 type ReleaseSlotReq struct {
 	LeaseID  string `json:"lease_id,omitempty"`
 	LeaseKey string `json:"lease_key,omitempty"`
+
+	// Process-local control-projection hints populated by RegistryLogic after
+	// domain evaluation; never serialized on the wire.
+	OwnerKey            string `json:"-"`
+	RemainingActiveGen  uint64 `json:"-"`
+	RemainingPendingGen uint64 `json:"-"`
+	DrainHolderKey      string `json:"-"`
+	DrainHolderOwner    string `json:"-"`
+	DrainHolderGen      uint64 `json:"-"`
 }
 
 // ReleaseSlotResp reports whether a matching active lease was found and released.

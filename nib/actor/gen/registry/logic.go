@@ -161,57 +161,144 @@ func (l *RegistryLogic) Suspect(_ RegistryCtrl, dom RegistryDomain, req *regtype
 	return dom, SuspectIgnored, resp, nil
 }
 
+func resetClaimProjection(req *regtypes.ClaimSlotReq) {
+	req.OwnerKey = ""
+	req.LeaseGen = 0
+	req.DrainHolderKey = ""
+	req.DrainHolderOwner = ""
+	req.DrainHolderGen = 0
+}
+
+func resetReleaseProjection(req *regtypes.ReleaseSlotReq) {
+	req.OwnerKey = ""
+	req.RemainingActiveGen = 0
+	req.RemainingPendingGen = 0
+	req.DrainHolderKey = ""
+	req.DrainHolderOwner = ""
+	req.DrainHolderGen = 0
+}
+
 // ClaimSlot places one slot lease, queueing the claim when it cannot be placed.
 func (l *RegistryLogic) ClaimSlot(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ClaimSlotReq) (RegistryDomain, ClaimOutcome, *regtypes.ClaimSlotResp, error) {
+	var beforeHasActive, beforeHasPending bool
+	var beforeMaxActive, beforeMaxPending string
+	if req != nil {
+		resetClaimProjection(req)
+		beforeHasActive, beforeMaxActive, beforeHasPending, beforeMaxPending =
+			registrydomain.OwnerGenerationSnapshot(&dom, req.RunID, req.NodeAddr)
+	}
 	verdict, resp, err := registrydomain.Claim(&dom, l.Policy(), req, l.clock())
 	if err != nil {
 		return dom, ClaimRejected, nil, err
 	}
 	l.stageEvents(&dom)
 	leaseKey := strings.TrimSpace(req.LeaseKey)
+	req.OwnerKey = registrydomain.OwnerScopeKey(req.RunID, req.NodeAddr)
+	req.LeaseGen = claimLeaseGen(&dom, ctrl, req, verdict, leaseKey,
+		beforeHasActive, beforeMaxActive, beforeHasPending, beforeMaxPending)
+	return dom, claimOutcomeAfter(ctrl, &dom, req, verdict, leaseKey), resp, nil
+}
+
+func claimLeaseGen(dom *RegistryDomain, ctrl RegistryCtrl, req *regtypes.ClaimSlotReq,
+	verdict registrydomain.Verdict, leaseKey string,
+	beforeHasActive bool, beforeMaxActive string, beforeHasPending bool, beforeMaxPending string) uint64 {
+	owner := req.OwnerKey
+	if owner == "" || !registrydomain.IsCanonicalLeaseKey(leaseKey) {
+		return 0
+	}
+	prevActive := ctrl.OwnerActiveGen[owner]
+	prevPending := ctrl.OwnerPendingGen[owner]
+	nextOrd := max(prevActive, prevPending) + 1
 	switch verdict {
 	case registrydomain.ClaimGranted:
-		return dom, claimGrantedOutcome(&dom, leaseKey), resp, nil
+		if beforeHasActive && prevActive > 0 && prevPending == 0 &&
+			!registrydomain.LeaseKeySupersedes(leaseKey, beforeMaxActive) {
+			return prevActive
+		}
+		return nextOrd
 	case registrydomain.ClaimIdempotent:
-		return dom, ClaimIdempotent, resp, nil
+		return idempotentLeaseGen(dom, req, prevActive, prevPending, nextOrd, leaseKey)
 	case registrydomain.ClaimQueued:
-		return dom, claimQueuedOutcome(&dom, leaseKey), resp, nil
+		if beforeHasPending && leaseKey == beforeMaxPending && prevPending > prevActive {
+			return prevPending
+		}
+		return nextOrd
+	default:
+		return prevActive
+	}
+}
+
+func idempotentLeaseGen(dom *RegistryDomain, req *regtypes.ClaimSlotReq,
+	prevActive, prevPending, nextOrd uint64, leaseKey string) uint64 {
+	_, _, afterHasPending, afterMaxPending :=
+		registrydomain.OwnerGenerationSnapshot(dom, req.RunID, req.NodeAddr)
+	if afterHasPending && registrydomain.LeaseKeySupersedes(afterMaxPending, leaseKey) {
+		return prevActive
+	}
+	if prevActive > 0 && prevPending == 0 {
+		return prevActive
+	}
+	return nextOrd
+}
+
+func claimOutcomeAfter(ctrl RegistryCtrl, dom *RegistryDomain, req *regtypes.ClaimSlotReq,
+	verdict registrydomain.Verdict, leaseKey string) ClaimOutcome {
+	switch verdict {
+	case registrydomain.ClaimGranted:
+		return claimGrantedOutcome(ctrl, dom, req, leaseKey)
+	case registrydomain.ClaimIdempotent:
+		return ClaimIdempotent
+	case registrydomain.ClaimQueued:
+		return claimQueuedOutcome(ctrl, dom, req, leaseKey)
 	case registrydomain.ClaimDrainBlocked:
-		return dom, ClaimDrainBlocked, resp, nil
+		return ClaimDrainBlocked
 	case registrydomain.ClaimNoFit:
 		// A NoQueue short probe that fit nowhere: nothing was queued, nothing was
 		// reserved and nothing was written.
-		return dom, ClaimNoFit, resp, nil
+		return ClaimNoFit
 	default:
-		return dom, claimRejectedOutcome(ctrl, &dom, req), resp, nil
+		return claimRejectedOutcome(ctrl, dom, req, leaseKey)
 	}
 }
 
 // claimGrantedOutcome reports whether the domain kept another claim's drain
-// reservation alive across this grant.
-func claimGrantedOutcome(dom *RegistryDomain, leaseKey string) ClaimOutcome {
-	if dom.ActiveDrain != nil && dom.ActiveDrain.LeaseKey != leaseKey {
+// reservation alive across this grant. When the surviving reservation no longer
+// matches the control projection (a superseded head retargeted it during the
+// grant), the new holder and generation are handed to the projection through the
+// private DrainHolder* fields so it can be persisted and reminded in the same turn.
+func claimGrantedOutcome(ctrl RegistryCtrl, dom *RegistryDomain, req *regtypes.ClaimSlotReq, leaseKey string) ClaimOutcome {
+	if dom.ActiveDrain == nil || dom.ActiveDrain.LeaseKey == leaseKey {
+		return ClaimGranted
+	}
+	key, owner, gen := "", "", uint64(0)
+	populateDrainProjection(ctrl, dom, &key, &owner, &gen)
+	if ctrl.DrainActive && ctrl.DrainHolder == key && ctrl.DrainOwner == owner && ctrl.DrainGen == gen {
 		return ClaimGrantedDraining
 	}
-	return ClaimGranted
+	req.DrainHolderKey, req.DrainHolderOwner, req.DrainHolderGen = key, owner, gen
+	return ClaimGrantedDraining
 }
 
 // claimQueuedOutcome reports the actual post-transition drain ownership so the
 // control projection mirrors the domain instead of guessing from the verdict.
-func claimQueuedOutcome(dom *RegistryDomain, leaseKey string) ClaimOutcome {
+func claimQueuedOutcome(ctrl RegistryCtrl, dom *RegistryDomain, req *regtypes.ClaimSlotReq, leaseKey string) ClaimOutcome {
 	if dom.ActiveDrain == nil {
 		return ClaimQueuedNoDrain
 	}
 	if dom.ActiveDrain.LeaseKey == leaseKey {
 		return ClaimQueuedReserved
 	}
+	if !ctrl.DrainActive || ctrl.DrainHolder != dom.ActiveDrain.LeaseKey {
+		populateDrainProjection(ctrl, dom, &req.DrainHolderKey, &req.DrainHolderOwner, &req.DrainHolderGen)
+		return ClaimQueuedDrainRetargeted
+	}
 	return ClaimQueued
 }
 
 // claimRejectedOutcome detects a rejection whose reconcile pass cleared or
-// retargeted the drain reservation. A retargeted holder is handed to the
-// projection through req.LeaseKey because the branch names no other key.
-func claimRejectedOutcome(ctrl RegistryCtrl, dom *RegistryDomain, req *regtypes.ClaimSlotReq) ClaimOutcome {
+// retargeted the drain reservation, handing the new holder to the projection
+// through the private DrainHolder* fields without touching the caller's LeaseKey.
+func claimRejectedOutcome(ctrl RegistryCtrl, dom *RegistryDomain, req *regtypes.ClaimSlotReq, leaseKey string) ClaimOutcome {
 	if dom.ActiveDrain == nil {
 		if ctrl.DrainActive {
 			return ClaimRejectedDrainCleared
@@ -219,27 +306,89 @@ func claimRejectedOutcome(ctrl RegistryCtrl, dom *RegistryDomain, req *regtypes.
 		return ClaimRejected
 	}
 	holder := dom.ActiveDrain.LeaseKey
-	if holder == "" || holder == strings.TrimSpace(req.LeaseKey) ||
-		(ctrl.DrainActive && ctrl.DrainHolder == holder) {
+	if holder == "" || holder == leaseKey || (ctrl.DrainActive && ctrl.DrainHolder == holder) {
 		return ClaimRejected
 	}
-	req.LeaseKey = holder
+	populateDrainProjection(ctrl, dom, &req.DrainHolderKey, &req.DrainHolderOwner, &req.DrainHolderGen)
 	return ClaimRejectedDrainRetargeted
 }
 
+func populateDrainProjection(ctrl RegistryCtrl, dom *RegistryDomain, keyOut *string, ownerOut *string, genOut *uint64) {
+	if dom == nil || dom.ActiveDrain == nil {
+		*keyOut, *ownerOut, *genOut = "", "", 0
+		return
+	}
+	holder := dom.ActiveDrain
+	*keyOut = holder.LeaseKey
+	dOwner := registrydomain.OwnerScopeKey(holder.RunID, holder.NodeAddr)
+	if dOwner == "" || !registrydomain.IsCanonicalLeaseKey(holder.LeaseKey) {
+		*ownerOut = ""
+		*genOut = 0
+		return
+	}
+	*ownerOut = dOwner
+	active := ctrl.OwnerActiveGen[dOwner]
+	pending := ctrl.OwnerPendingGen[dOwner]
+	if pending > active {
+		*genOut = pending
+		return
+	}
+	*genOut = max(active, pending) + 1
+}
+
+func locateReleaseOwner(dom *RegistryDomain, req *regtypes.ReleaseSlotReq) (string, string) {
+	leaseID := strings.TrimSpace(req.LeaseID)
+	leaseKey := strings.TrimSpace(req.LeaseKey)
+	if leaseID != "" {
+		if lease, ok := dom.Leases[leaseID]; ok {
+			return lease.RunID, lease.NodeAddr
+		}
+	}
+	if leaseKey != "" {
+		for _, lease := range dom.Leases {
+			if lease.LeaseKey == leaseKey {
+				return lease.RunID, lease.NodeAddr
+			}
+		}
+		for _, claim := range dom.PendingQueue {
+			if claim.LeaseKey == leaseKey {
+				return claim.RunID, claim.NodeAddr
+			}
+		}
+		if fence, ok := dom.ClaimIssuances[leaseKey]; ok {
+			return fence.RunID, fence.NodeAddr
+		}
+	}
+	return "", ""
+}
+
 // ReleaseSlot frees a placement or gives back the drain reservation.
-func (l *RegistryLogic) ReleaseSlot(_ RegistryCtrl, dom RegistryDomain, req *regtypes.ReleaseSlotReq) (RegistryDomain, ReleaseOutcome, *regtypes.ReleaseSlotResp, error) {
+func (l *RegistryLogic) ReleaseSlot(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ReleaseSlotReq) (RegistryDomain, ReleaseOutcome, *regtypes.ReleaseSlotResp, error) {
+	var relRunID, relNodeAddr string
+	if req != nil {
+		resetReleaseProjection(req)
+		relRunID, relNodeAddr = locateReleaseOwner(&dom, req)
+	}
 	verdict, resp, err := registrydomain.Release(&dom, l.Policy(), req, l.clock())
 	if err != nil {
 		return dom, ReleaseAlreadyEmpty, nil, err
 	}
 	l.stageEvents(&dom)
+	owner := registrydomain.OwnerScopeKey(relRunID, relNodeAddr)
+	req.OwnerKey = owner
+	hasActive, _, hasPending, _ := registrydomain.OwnerGenerationSnapshot(&dom, relRunID, relNodeAddr)
+	if hasActive {
+		req.RemainingActiveGen = ctrl.OwnerActiveGen[owner]
+	}
+	if hasPending {
+		req.RemainingPendingGen = ctrl.OwnerPendingGen[owner]
+	}
 	switch verdict {
 	case registrydomain.ReleaseFreed:
 		return dom, ReleaseFreed, resp, nil
 	case registrydomain.ReleaseReservation:
 		if dom.ActiveDrain != nil && dom.ActiveDrain.LeaseKey != strings.TrimSpace(req.LeaseKey) {
-			req.LeaseKey = dom.ActiveDrain.LeaseKey
+			populateDrainProjection(ctrl, &dom, &req.DrainHolderKey, &req.DrainHolderOwner, &req.DrainHolderGen)
 			return dom, ReleaseReservationRetargeted, resp, nil
 		}
 		return dom, ReleaseReservation, resp, nil
