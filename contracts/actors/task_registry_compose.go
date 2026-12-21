@@ -5,8 +5,13 @@ import "github.com/lonegunmanb/sofa/nib/actorspec"
 // Compose declaration for the deterministic TaskActor x ProcessRegistryActor
 // cluster. The model has no logical clock and no consuming outbox: it verifies
 // that all three ClosedClaims close paths agree, that a closed ClaimKey never
-// reopens, that at most one lease exists per ClaimKey, and that cancelled
-// claims converge to zero leases even under duplicate and replayed claims.
+// reopens, that at most one lease exists per ClaimKey, that cancelled claims
+// converge to zero leases even under duplicate and replayed claims, that a
+// higher same-owner generation holding a lease or reservation lets a network or
+// stale Dapr reminder replay of its older generation be rejected or tombstoned
+// without ever entering PendingQueue or ActiveDrain
+// (ClusterInv_NoSupersededPendingOrDrain), and that an unrelated queued task is
+// never starved by a ghost ActiveDrain (ClusterLive_NoGhostDrainStarvation).
 //
 //sofa:compose name=TaskRegistryCluster pattern=task_registry specs=task_spec.go,registry_spec.go
 //tla:model_set Workers = {w1, w2}

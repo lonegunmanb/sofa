@@ -204,8 +204,13 @@ var composePatternSpecs = map[ComposePattern]composePatternSpec{
 			"ClusterInv_ReleaseConsistent",
 			"ClusterInv_DrainOwnership",
 			"ClusterInv_SupersededStaysClosed",
+			"ClusterInv_NoSupersededPendingOrDrain",
 		},
-		properties: []string{"ClusterLive_NoLeaseAfterCancel", "ClusterLive_DrainEventuallyClears"},
+		properties: []string{
+			"ClusterLive_NoLeaseAfterCancel",
+			"ClusterLive_DrainEventuallyClears",
+			"ClusterLive_NoGhostDrainStarvation",
+		},
 	},
 	ComposePatternControllerTask: {
 		template:    controllerTaskModuleTemplate,

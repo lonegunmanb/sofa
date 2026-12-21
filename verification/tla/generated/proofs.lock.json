@@ -125,8 +125,8 @@
       ],
       "tla_file": "verification/tla/generated/TaskRegistryCluster.tla",
       "cfg_file": "verification/tla/generated/TaskRegistryCluster.cfg",
-      "artifact_sha256": "d512c07a60e1861644df9dc34486bd65e7b9d10718c0e5233e3d7fa2c792d96e",
-      "distinct_states": 1336435
+      "artifact_sha256": "731ab0047f4488aaf86ca3e1a1f63e25a4d3634f06ce6deb5287b6f4a9247314",
+      "distinct_states": 637150
     },
     "TaskWorker": {
       "kind": "single",

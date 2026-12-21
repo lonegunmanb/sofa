@@ -237,12 +237,12 @@ func TestGenerateCompose_TaskRegistrySupersededTombstone(t *testing.T) {
 
 	queue := actionBody(t, text, "RegistryQueueClaim")
 	for _, want := range []string{
-		`queued' = (queued \ {drain_holder}) \cup {c}`,
-		`closed' = IF drain_holder = NONE THEN closed ELSE closed \cup {drain_holder}`,
-		`close_reason' = IF drain_holder = NONE THEN close_reason`,
-		`[close_reason EXCEPT ![drain_holder] = "Superseded"]`,
-		`superseded' = IF drain_holder = NONE THEN superseded`,
-		`ELSE superseded \cup {drain_holder}`,
+		`evicted == SupersededQueuedBy(c)`,
+		`nextQueued == (queued \ evicted) \cup {c}`,
+		`queued' = nextQueued`,
+		`closed' = closed \cup evicted`,
+		`close_reason' = [x \in Claims |-> IF x \in evicted THEN "Superseded" ELSE close_reason[x]]`,
+		`superseded' = superseded \cup evicted`,
 	} {
 		if !strings.Contains(queue, want) {
 			t.Fatalf("RegistryQueueClaim is missing tombstone clause %q:\n%s", want, queue)
@@ -275,6 +275,344 @@ func TestGenerateCompose_TaskRegistrySupersededTombstone(t *testing.T) {
 	}
 	if !strings.Contains(string(cfg), "  ClusterInv_SupersededStaysClosed") {
 		t.Fatalf("config must enable ClusterInv_SupersededStaysClosed:\n%s", string(cfg))
+	}
+}
+
+// setModelSetValues overrides one declared model set on a parsed fixture.
+func setModelSetValues(t *testing.T, unit *specgen.ComposeUnit, name string, values ...string) {
+	t.Helper()
+	for i := range unit.ModelSets {
+		if unit.ModelSets[i].Name == name {
+			unit.ModelSets[i].Values = values
+			return
+		}
+	}
+	t.Fatalf("fixture declares no %s model set", name)
+}
+
+// TestGenerateCompose_TaskRegistryStaleGenReplayAndAntiStarvation proves the
+// cluster models the #137 stale-generation replay edge and the #138 ghost-drain
+// anti-starvation obligations.
+func TestGenerateCompose_TaskRegistryStaleGenReplayAndAntiStarvation(t *testing.T) {
+	t.Parallel()
+
+	unit := parseFixtureCompose(t, taskRegistryFixtureDir, taskRegistryCompose)
+	setModelSetValues(t, unit, "Claims", "c1", "c2", "c3")
+	tla, cfg, err := specgen.GenerateCompose(unit)
+	if err != nil {
+		t.Fatalf("GenerateCompose: %v", err)
+	}
+	text := string(tla)
+	for _, want := range []string{
+		"HasNewerActiveOrQueued(c) ==",
+		"SupersededQueuedBy(c) ==",
+		"NextDrainHolder(Q) ==",
+		"NetworkReplayStaleGenClaim(c) ==",
+		"RegistryRejectSuperseded(c) ==",
+		"ClusterInv_NoSupersededPendingOrDrain ==",
+		"ClusterLive_NoGhostDrainStarvation ==",
+		`\E c \in Claims : NetworkReplayStaleGenClaim(c)`,
+		`\E c \in Claims : RegistryRejectSuperseded(c)`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("task-registry module is missing %q", want)
+		}
+	}
+	config := string(cfg)
+	for _, want := range []string{
+		"  ClusterInv_NoSupersededPendingOrDrain",
+		"  ClusterLive_NoGhostDrainStarvation",
+	} {
+		if !strings.Contains(config, want) {
+			t.Fatalf("task-registry config is missing %q:\n%s", want, config)
+		}
+	}
+}
+
+// TestGenerateCompose_TaskRegistryMultiQueueNextDrainHolder proves every edge
+// that removes the drain holder migrates it to the next queued claim instead of
+// hard-coding NONE, and that RegistryRejectSuperseded fences live claims.
+func TestGenerateCompose_TaskRegistryMultiQueueNextDrainHolder(t *testing.T) {
+	t.Parallel()
+
+	unit := parseFixtureCompose(t, taskRegistryFixtureDir, taskRegistryCompose)
+	setModelSetValues(t, unit, "Claims", "c1", "c2", "c3")
+	tla, _, err := specgen.GenerateCompose(unit)
+	if err != nil {
+		t.Fatalf("GenerateCompose: %v", err)
+	}
+	text := string(tla)
+	for _, action := range []string{
+		"RegistryPromoteQueued",
+		"RegistryCloseQueued",
+		"RegistryReserveClaim",
+		"RegistryRejectSuperseded",
+	} {
+		body := actionBody(t, text, action)
+		if !strings.Contains(body, "NextDrainHolder(") {
+			t.Fatalf("%s must migrate the drain holder to the next queued claim:\n%s", action, body)
+		}
+		if strings.Contains(body, "drain_holder' = NONE") {
+			t.Fatalf("%s must not hard-code drain_holder' = NONE:\n%s", action, body)
+		}
+	}
+	reject := actionBody(t, text, "RegistryRejectSuperseded")
+	for _, want := range []string{
+		`~Leased(c)`,
+		`~HasReservation(c)`,
+		`c \notin closed`,
+		`HasNewerActiveOrQueued(c)`,
+		`close_reason' = [close_reason EXCEPT ![c] = "Superseded"]`,
+		`superseded' = superseded \cup {c}`,
+	} {
+		if !strings.Contains(reject, want) {
+			t.Fatalf("RegistryRejectSuperseded is missing %q:\n%s", want, reject)
+		}
+	}
+}
+
+// TestGenerateCompose_TaskRegistryPausedObligationThroughPromotion keeps the
+// paused release obligation alive across queued-to-reserved promotion so a
+// pause accepted while queued can still drive TaskRequestRelease and close the
+// pending grant before TaskAcceptGrant consumes its ClaimReply. paused is
+// reclaimed only once it can no longer influence a future transition.
+func TestGenerateCompose_TaskRegistryPausedObligationThroughPromotion(t *testing.T) {
+	t.Parallel()
+
+	unit := parseFixtureCompose(t, taskRegistryFixtureDir, taskRegistryCompose)
+	setModelSetValues(t, unit, "Claims", "c1", "c2", "c3")
+	tla, _, err := specgen.GenerateCompose(unit)
+	if err != nil {
+		t.Fatalf("GenerateCompose: %v", err)
+	}
+	text := string(tla)
+	for _, tc := range []struct {
+		action string
+		want   string
+	}{
+		{action: "RegistryReserveClaim", want: `paused' = paused \ evicted`},
+		{action: "RegistryQueueClaim", want: `paused' = paused \ evicted`},
+		{action: "RegistryRejectSuperseded", want: `paused' = paused \ {c}`},
+		{action: "RegistryCloseQueued", want: `paused' = paused \ {c}`},
+		{action: "RegistryCloseFreed", want: `paused' = paused \ {c}`},
+		{action: "RegistryCloseReservation", want: `paused' = paused \ {c}`},
+		{action: "RegistryCloseUnreached", want: `paused' = paused \ {c}`},
+		{action: "TaskAcceptGrant", want: `paused' = paused \ {c}`},
+		{action: "TaskCancel", want: `paused' = paused \ {c}`},
+	} {
+		body := actionBody(t, text, tc.action)
+		if !strings.Contains(body, tc.want) {
+			t.Fatalf("%s must reclaim paused only with %q:\n%s", tc.action, tc.want, body)
+		}
+		if strings.Contains(body, "paused>>") {
+			t.Fatalf("%s must not leave paused stale in UNCHANGED:\n%s", tc.action, body)
+		}
+	}
+	promote := actionBody(t, text, "RegistryPromoteQueued")
+	if strings.Contains(promote, `paused' =`) {
+		t.Fatalf("RegistryPromoteQueued must preserve paused through promotion:\n%s", promote)
+	}
+	if !strings.Contains(promote, "paused>>") {
+		t.Fatalf("RegistryPromoteQueued must leave paused unchanged:\n%s", promote)
+	}
+	if pause := actionBody(t, text, "TaskPause"); !strings.Contains(pause, `paused' = paused \cup {c}`) {
+		t.Fatalf("TaskPause must still enqueue paused state:\n%s", pause)
+	}
+}
+
+// TestGenerateCompose_TaskRegistryRejectsBadObligationsAndDirection proves the
+// generator fails closed for unknown invariants, liveness labelled as an
+// invariant, and a reversed ClaimSlot edge direction.
+func TestGenerateCompose_TaskRegistryRejectsBadObligationsAndDirection(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		old  string
+		new  string
+		want string
+	}{
+		{
+			name: "unknown custom invariant",
+			old:  "//tla:wire_reply ClaimSlot = {Granted}",
+			new:  "//tla:invariant MissingClusterInvariant\n//tla:wire_reply ClaimSlot = {Granted}",
+			want: "not defined by the emitted module",
+		},
+		{
+			name: "liveness labelled as invariant",
+			old:  "//tla:wire_reply ClaimSlot = {Granted}",
+			new:  "//tla:invariant ClusterLive_NoGhostDrainStarvation\n//tla:wire_reply ClaimSlot = {Granted}",
+			want: "temporal formula",
+		},
+		{
+			name: "reversed ClaimSlot direction",
+			old:  "actorspec.WireRPC(c, task.ClaimSlot, reg.OnClaimSlot)",
+			new:  "actorspec.WireRPC(c, reg.OnClaimSlot, task.ClaimSlot)",
+			want: "must run TaskActor -> ProcessRegistryActor",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := mutateFixture(t, taskRegistryFixtureDir, taskRegistryCompose, tc.old, tc.new)
+			_, err := specgen.ParseComposeFile(path)
+			if err == nil {
+				t.Fatal("ParseComposeFile accepted a drifted declaration")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want it to mention %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// TestGenerateCompose_TaskRegistryNoVacuousExternalFairness proves the Spec
+// never applies weak fairness to external environment or fault actions that
+// would let liveness obligations pass vacuously on a defective model.
+func TestGenerateCompose_TaskRegistryNoVacuousExternalFairness(t *testing.T) {
+	t.Parallel()
+
+	unit := parseFixtureCompose(t, taskRegistryFixtureDir, taskRegistryCompose)
+	setModelSetValues(t, unit, "Claims", "c1", "c2", "c3")
+	tla, _, err := specgen.GenerateCompose(unit)
+	if err != nil {
+		t.Fatalf("GenerateCompose: %v", err)
+	}
+	spec := actionBody(t, string(tla), "Spec")
+	var clauses []string
+	for _, line := range strings.Split(spec, "\n") {
+		if strings.Contains(line, "WF_vars(") {
+			clauses = append(clauses, strings.TrimSpace(line))
+		}
+	}
+	fairness := strings.Join(clauses, "\n")
+	for _, forbidden := range []string{
+		"TaskCancel",
+		"TaskPause",
+		"TaskEnqueue",
+		"TaskRequestClaim",
+		"Network",
+		"RegistryReserveClaim",
+		"RegistryQueueClaim",
+		"RegistryRejectSuperseded",
+		"FaultyTaskAcceptGrant",
+	} {
+		if strings.Contains(fairness, forbidden) {
+			t.Fatalf("Spec must not apply weak fairness to external/fault action %q:\n%s", forbidden, fairness)
+		}
+	}
+	if len(clauses) != 7 {
+		t.Fatalf("Spec has %d fairness clauses, want exactly 7:\n%s", len(clauses), fairness)
+	}
+	for _, want := range []string{
+		`\A c \in Claims : WF_vars(\E w \in Workers : RegistryPromoteQueued(c, w))`,
+		`\A c \in Claims : WF_vars(\E w \in Workers : TaskAcceptGrant(c, w))`,
+		`\A c \in Claims : WF_vars(TaskRequestRelease(c))`,
+		`\A c \in Claims : WF_vars(RegistryCloseFreed(c))`,
+		`\A c \in Claims : WF_vars(RegistryCloseReservation(c))`,
+		`\A c \in Claims : WF_vars(RegistryCloseQueued(c))`,
+		`\A c \in Claims : WF_vars(RegistryCloseUnreached(c))`,
+	} {
+		if strings.Count(fairness, want) != 1 {
+			t.Fatalf("Spec must contain core fairness obligation %q exactly once:\n%s", want, fairness)
+		}
+	}
+}
+
+// TestGenerateCompose_TaskRegistryStage13AnchorsPreserved proves the Stage 13
+// negative-control mutation anchors stay intact and the stale-generation replay
+// edge does not require c \in issued.
+func TestGenerateCompose_TaskRegistryStage13AnchorsPreserved(t *testing.T) {
+	t.Parallel()
+
+	unit := parseFixtureCompose(t, taskRegistryFixtureDir, taskRegistryCompose)
+	setModelSetValues(t, unit, "Claims", "c1", "c2", "c3")
+	tla, _, err := specgen.GenerateCompose(unit)
+	if err != nil {
+		t.Fatalf("GenerateCompose: %v", err)
+	}
+	text := string(tla)
+	for _, want := range []string{
+		`RegistryCloseFreed(c) ==`,
+		`TaskEnqueue(c) ==`,
+		`NetworkDuplicateClaim(c) ==`,
+		`FaultyTaskAcceptGrant(c, w) ==`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("Stage 13 anchor %q is missing", want)
+		}
+	}
+	freed := actionBody(t, text, "RegistryCloseFreed")
+	for _, want := range []string{
+		`Leased(c)`,
+		`ReleaseRequest(c) \in rpc_inflight`,
+		`[close_reason EXCEPT ![c] = "Freed"]`,
+	} {
+		if !strings.Contains(freed, want) {
+			t.Fatalf("RegistryCloseFreed anchor is missing %q:\n%s", want, freed)
+		}
+	}
+	enqueue := actionBody(t, text, "TaskEnqueue")
+	if !strings.Contains(enqueue, `pending' = pending \cup {c}`) {
+		t.Fatalf("TaskEnqueue anchor drifted:\n%s", enqueue)
+	}
+	duplicate := actionBody(t, text, "NetworkDuplicateClaim")
+	for _, want := range []string{
+		`ReservedWorkers(c) # Workers`,
+		`rpc_inflight' = rpc_inflight \cup {ClaimRequest(c)}`,
+	} {
+		if !strings.Contains(duplicate, want) {
+			t.Fatalf("NetworkDuplicateClaim anchor is missing %q:\n%s", want, duplicate)
+		}
+	}
+	faulty := actionBody(t, text, "FaultyTaskAcceptGrant")
+	if strings.Contains(faulty, "LeaseOf(c) = {}") {
+		t.Fatalf("FaultyTaskAcceptGrant must bypass the single-lease guard:\n%s", faulty)
+	}
+	if !strings.Contains(faulty, `lease_pool' = lease_pool \cup {[claim |-> c, worker |-> w]}`) {
+		t.Fatalf("FaultyTaskAcceptGrant anchor drifted:\n%s", faulty)
+	}
+	stale := actionBody(t, text, "NetworkReplayStaleGenClaim")
+	if strings.Contains(stale, `c \in issued`) {
+		t.Fatalf("NetworkReplayStaleGenClaim must not require c \\in issued or it is inductively unreachable:\n%s", stale)
+	}
+}
+
+// TestGenerateCompose_TaskRegistryCrossOwnerDrainIsolation proves superseding
+// is confined to same-owner generations so an unrelated tenant can never be
+// evicted by, or steal, another owner's ActiveDrain.
+func TestGenerateCompose_TaskRegistryCrossOwnerDrainIsolation(t *testing.T) {
+	t.Parallel()
+
+	unit := parseFixtureCompose(t, taskRegistryFixtureDir, taskRegistryCompose)
+	setModelSetValues(t, unit, "Claims", "c1", "c2", "c3")
+	tla, _, err := specgen.GenerateCompose(unit)
+	if err != nil {
+		t.Fatalf("GenerateCompose: %v", err)
+	}
+	text := string(tla)
+	for _, want := range []string{
+		`Claims == {"c1", "c2", "c3"}`,
+		`ClaimOwner(c) == CASE c = "c1" -> "s025" [] c = "c2" -> "s025" [] OTHER -> "s026"`,
+		`ClaimGen(c) == CASE c = "c1" -> 3 [] c = "c2" -> 4 [] OTHER -> 1`,
+		`SameOwner(a, b) == (ClaimOwner(a) = ClaimOwner(b))`,
+		`Supersedes(newer, older) == SameOwner(newer, older) /\ (ClaimGen(newer) > ClaimGen(older))`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("cross-owner isolation predicate %q is missing", want)
+		}
+	}
+	queue := actionBody(t, text, "RegistryQueueClaim")
+	for _, want := range []string{
+		`FreeWorkers = {} \/ (drain_holder /= NONE /\ drain_holder # c /\ ~Supersedes(c, drain_holder))`,
+		`ELSE drain_holder`,
+	} {
+		if !strings.Contains(queue, want) {
+			t.Fatalf("RegistryQueueClaim must not steal a non-superseded drain holder: missing %q:\n%s", want, queue)
+		}
+	}
+	drain := actionBody(t, text, "ClusterInv_DrainOwnership")
+	if !strings.Contains(drain, `\A a, b \in queued : (a # b) => ~SameOwner(a, b)`) {
+		t.Fatalf("ClusterInv_DrainOwnership must forbid two same-owner queued claims:\n%s", drain)
 	}
 }
 
