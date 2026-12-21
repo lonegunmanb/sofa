@@ -413,10 +413,14 @@ type ClaimSlotResp struct {
 	DeviceIDs        []string                `json:"device_ids,omitempty"`        //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	AllocatedDevices []model.AllocatedDevice `json:"allocated_devices,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	Reason           string                  `json:"reason,omitempty"`
-	Pending          bool                    `json:"pending,omitempty"`
-	RetryAfter       time.Duration           `json:"retry_after,omitempty"`
-	Rejections       PlacementRejections     `json:"rejections,omitempty"`
-	PendingQueueLen  int                     `json:"pending_queue_len,omitempty"`
+	// Superseded is the authoritative owner-level verdict that a newer claim or
+	// active lease already supersedes this (RunID, NodeAddr) generation, so the
+	// owning dispatcher must retire the stale tracked identity.
+	Superseded      bool                `json:"superseded,omitempty"`
+	Pending         bool                `json:"pending,omitempty"`
+	RetryAfter      time.Duration       `json:"retry_after,omitempty"`
+	Rejections      PlacementRejections `json:"rejections,omitempty"`
+	PendingQueueLen int                 `json:"pending_queue_len,omitempty"`
 }
 
 // PlacementRejections counts, per candidate worker, the FIRST failing placement dimension.

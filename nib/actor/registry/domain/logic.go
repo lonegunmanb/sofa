@@ -446,7 +446,9 @@ func Claim(st *State, pol Policy, req *regtypes.ClaimSlotReq, now time.Time) (Ve
 	ensureMaps(st)
 	if closedAt, closed := st.ClosedClaims[leaseKey]; closed {
 		if now.Sub(closedAt) <= pol.ClosedClaimTTL {
-			return ClaimRejected, closedClaimResponse(leaseKey, closedAt), nil
+			resp := closedClaimResponse(leaseKey, closedAt)
+			resp.Superseded = ownerSuperseded(st, req.RunID, req.NodeAddr, leaseKey)
+			return ClaimRejected, resp, nil
 		}
 		pruneClosedClaims(st, now, pol.ClosedClaimTTL)
 	}
@@ -458,7 +460,9 @@ func Claim(st *State, pol Policy, req *regtypes.ClaimSlotReq, now time.Time) (Ve
 	issuedAt, deadline, legacy, reason := firstAdmissionTiming(st, req, leaseKey, now, pol)
 	if reason != "" {
 		// A stale first admission is a pure rejection: nothing is pruned, queued or saved.
-		return ClaimRejected, &regtypes.ClaimSlotResp{Granted: false, LeaseKey: leaseKey, Reason: reason}, nil
+		resp := &regtypes.ClaimSlotResp{Granted: false, LeaseKey: leaseKey, Reason: reason}
+		resp.Superseded = ownerSuperseded(st, req.RunID, req.NodeAddr, leaseKey)
+		return ClaimRejected, resp, nil
 	}
 
 	pruneDeadRecords(st, now)
@@ -466,9 +470,10 @@ func Claim(st *State, pol Policy, req *regtypes.ClaimSlotReq, now time.Time) (Ve
 	pruneClosedClaims(st, now, pol.ClosedClaimTTL)
 	if supersedePendingClaims(st, pol, req, leaseKey, now) {
 		return ClaimRejected, &regtypes.ClaimSlotResp{
-			Granted:  false,
-			LeaseKey: leaseKey,
-			Reason:   "stale claim superseded by a newer claim for the same run/node",
+			Granted:    false,
+			LeaseKey:   leaseKey,
+			Reason:     "stale claim superseded by a newer claim for the same run/node",
+			Superseded: true,
 		}, nil
 	}
 

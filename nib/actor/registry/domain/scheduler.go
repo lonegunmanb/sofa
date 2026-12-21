@@ -617,6 +617,34 @@ func OwnerGenerationSnapshot(st *State, runID, nodeAddr string) (hasActive bool,
 	return hasActive, maxActiveKey, hasPending, maxPendingKey
 }
 
+// ownerSuperseded reports whether state already holds a newer active lease,
+// pending claim, or first-admission fence for the same non-empty (RunID,
+// NodeAddr) owner that strictly supersedes incomingKey. It is the authoritative
+// owner-level signal that lets a dispatcher retire a stale generation even when
+// the newer generation's lease has already been released.
+func ownerSuperseded(state *State, runID, nodeAddr, incomingKey string) bool {
+	if state == nil || strings.TrimSpace(runID) == "" || strings.TrimSpace(nodeAddr) == "" || strings.TrimSpace(incomingKey) == "" {
+		return false
+	}
+	if hasNewerActiveLease(state, runID, nodeAddr, incomingKey) {
+		return true
+	}
+	for i := range state.PendingQueue {
+		claim := state.PendingQueue[i]
+		if claim.RunID == runID && claim.NodeAddr == nodeAddr &&
+			leaseKeySupersedes(claim.LeaseKey, incomingKey) {
+			return true
+		}
+	}
+	for key, fence := range state.ClaimIssuances {
+		if fence.RunID == runID && fence.NodeAddr == nodeAddr &&
+			leaseKeySupersedes(key, incomingKey) {
+			return true
+		}
+	}
+	return false
+}
+
 // supersedePendingClaims removes older queued claims for the same non-empty
 // (RunID, NodeAddr) pair, clears any drain reservation they owned and tombstones
 // them so a replay cannot resurrect the orphan. It returns true when the

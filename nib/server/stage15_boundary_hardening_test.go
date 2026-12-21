@@ -112,6 +112,75 @@ func TestStage15Server_DispatcherRejectedClearRotatesKeyOnClaimAndBindPaths(t *t
 			"an authoritative ClearPendingClaim rejection must rotate the dead key")
 	})
 
+	t.Run("handle_claim_superseded_retires_after_durable_clear", func(t *testing.T) {
+		now := time.Date(2026, 6, 21, 0, 30, 0, 0, time.UTC)
+		tasks := &fakeTaskClient{}
+		tasks.getFn = func(_ context.Context, req *task.GetTaskReq) (*task.GetTaskResp, error) {
+			return queuedTaskResponse(req.Generation), nil
+		}
+		clearCalls := 0
+		tasks.clearFn = func(context.Context, *task.ClearPendingClaimReq) (*task.ClearPendingClaimResp, error) {
+			clearCalls++
+			if clearCalls == 1 {
+				return nil, context.DeadlineExceeded
+			}
+			return &task.ClearPendingClaimResp{Accepted: true}, nil
+		}
+		registryClient := &fakeRegistryClient{}
+		registryClient.claimFn = func(_ context.Context, req *registry.ClaimSlotReq) (*registry.ClaimSlotResp, error) {
+			return &registry.ClaimSlotResp{
+				Granted:    false,
+				LeaseKey:   req.LeaseKey,
+				Superseded: true,
+				Reason:     "stale claim superseded by a newer claim for the same run/node",
+			}, nil
+		}
+		dispatcher := newPendingClaimDispatcher(t, &now, registryClient, tasks)
+
+		err := dispatcher.Step(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "ClearPendingClaim")
+		require.Len(t, registryClient.claims, 1)
+		assert.Equal(t, "t1|g1|a0|c1", registryClient.claims[0].LeaseKey)
+
+		now = now.Add(time.Second)
+		require.NoError(t, dispatcher.Step(context.Background()))
+		require.Len(t, registryClient.claims, 2)
+		assert.Equal(t, "t1|g1|a0|c1", registryClient.claims[1].LeaseKey,
+			"a transport error must retain the same pending key until durable cleanup succeeds")
+		require.Len(t, tasks.clears, 2)
+
+		now = now.Add(time.Second)
+		require.NoError(t, dispatcher.Step(context.Background()))
+		assert.Len(t, registryClient.claims, 2, "a superseded generation must be retired from tracking")
+		assert.Len(t, tasks.gets, 2, "a retired superseded generation must stop polling GetTask")
+	})
+
+	t.Run("handle_claim_superseded_drops_after_authoritative_clear_rejection", func(t *testing.T) {
+		now := time.Date(2026, 6, 21, 0, 45, 0, 0, time.UTC)
+		tasks := &fakeTaskClient{}
+		tasks.getFn = func(_ context.Context, req *task.GetTaskReq) (*task.GetTaskResp, error) {
+			return queuedTaskResponse(req.Generation), nil
+		}
+		tasks.clearFn = func(context.Context, *task.ClearPendingClaimReq) (*task.ClearPendingClaimResp, error) {
+			return &task.ClearPendingClaimResp{Accepted: false, Reason: "claim key already owned elsewhere"}, nil
+		}
+		registryClient := &fakeRegistryClient{}
+		registryClient.claimFn = func(_ context.Context, req *registry.ClaimSlotReq) (*registry.ClaimSlotResp, error) {
+			return &registry.ClaimSlotResp{Granted: false, LeaseKey: req.LeaseKey, Superseded: true}, nil
+		}
+		dispatcher := newPendingClaimDispatcher(t, &now, registryClient, tasks)
+
+		err := dispatcher.Step(context.Background())
+		require.Error(t, err)
+		require.Len(t, tasks.clears, 1)
+
+		now = now.Add(time.Second)
+		require.NoError(t, dispatcher.Step(context.Background()))
+		assert.Len(t, registryClient.claims, 1, "an authoritative clear rejection still retires the superseded task")
+		assert.Len(t, tasks.gets, 1)
+	})
+
 	t.Run("dispatch_granted_rejected_clear", func(t *testing.T) {
 		now := time.Date(2026, 6, 21, 1, 0, 0, 0, time.UTC)
 		tasks := &fakeTaskClient{}
@@ -226,6 +295,146 @@ func TestStage15Server_DispatcherDropsStaleGenerationOnBothRealProjectAndProxyRe
 		assert.Empty(t, registryClient.releases)
 		assert.Empty(t, registryClient.claims)
 	})
+
+	t.Run("proxy_mismatch_concurrent_retracking_preserves_launch_recovery_state", func(t *testing.T) {
+		now := time.Date(2026, 6, 22, 1, 30, 0, 0, time.UTC)
+		var dispatcher *server.Dispatcher
+		retracked := false
+		tasks := &fakeTaskClient{}
+		tasks.getFn = func(_ context.Context, req *task.GetTaskReq) (*task.GetTaskResp, error) {
+			if req.Generation == 3 && !retracked {
+				retracked = true
+				dispatcher.TrackTask("t1", 6)
+			}
+			return &task.GetTaskResp{
+				Found:      true,
+				Generation: 6,
+				Status:     model.TaskStatusLaunching,
+				LeaseID:    "lease-1",
+				LeaseKey:   "key-1",
+				ProcessID:  "proc-1",
+				AppID:      "app-1",
+				Spec:       model.TaskSpec{TaskID: "t1", Generation: 6, Executor: "demo.exec"},
+			}, nil
+		}
+		registryClient := &fakeRegistryClient{}
+		dispatcher = &server.Dispatcher{
+			Tasks:         tasks,
+			Registry:      registryClient,
+			Workers:       &fakeWorkerInvoker{},
+			Clock:         func() time.Time { return now },
+			Interval:      5 * time.Millisecond,
+			LaunchTimeout: time.Nanosecond,
+		}
+		dispatcher.TrackTask("t1", 3)
+
+		require.NoError(t, dispatcher.Step(context.Background()))
+		require.Len(t, tasks.gets, 1)
+		assert.Empty(t, tasks.deads, "a stale-generation mismatch must not recover the newly tracked generation")
+
+		now = now.Add(time.Second)
+		require.NoError(t, dispatcher.Step(context.Background()))
+		require.Len(t, tasks.gets, 2)
+		assert.Equal(t, uint64(6), tasks.gets[1].Generation)
+		assert.Empty(t, tasks.deads,
+			"the newly tracked generation must start its own launch timeout window on first observation")
+		assert.Empty(t, registryClient.releases)
+
+		now = now.Add(time.Second)
+		require.NoError(t, dispatcher.Step(context.Background()))
+		assert.Len(t, tasks.deads, 1, "the newly tracked generation must recover only after its own full timeout")
+	})
+
+	t.Run("production_generation_specific_task_ids_retire_superseded_claim", func(t *testing.T) {
+		now := time.Date(2026, 6, 22, 2, 0, 0, 0, time.UTC)
+		owner := model.OwnerRef{Namespace: "sofa", Kind: "sofa.node", ID: "run-stage15-routing", SubID: "node.a"}
+		g3ID := model.TaskID(owner, 3)
+		g6ID := model.TaskID(owner, 6)
+		require.NotEqual(t, g3ID, g6ID)
+
+		g3State := taskdomain.NewState()
+		v3, r3 := taskdomain.Submit(&g3State, &task.SubmitTaskReq{
+			Spec:           model.TaskSpec{TaskID: g3ID, Owner: owner, Executor: "demo.exec", Generation: 3},
+			IssuedAt:       now.Add(-time.Minute),
+			SubmitDeadline: now.Add(10 * time.Minute),
+		}, now)
+		require.Equal(t, taskdomain.SubmitAccepted, v3, "%+v", r3)
+
+		g6State := taskdomain.NewState()
+		v6, r6 := taskdomain.Submit(&g6State, &task.SubmitTaskReq{
+			Spec:           model.TaskSpec{TaskID: g6ID, Owner: owner, Executor: "demo.exec", Generation: 6},
+			IssuedAt:       now.Add(-time.Minute),
+			SubmitDeadline: now.Add(10 * time.Minute),
+		}, now)
+		require.Equal(t, taskdomain.SubmitAccepted, v6, "%+v", r6)
+
+		actors := map[string]*taskdomain.State{g3ID: &g3State, g6ID: &g6State}
+		tasks := &fakeTaskClient{}
+		tasks.getFn = func(_ context.Context, req *task.GetTaskReq) (*task.GetTaskResp, error) {
+			state, ok := actors[req.TaskID]
+			if !ok {
+				return &task.GetTaskResp{Found: false}, nil
+			}
+			return taskdomain.Project(*state, *req), nil
+		}
+		registryClient := &fakeRegistryClient{}
+		g6LeaseActive := true
+		registryClient.claimFn = func(_ context.Context, req *registry.ClaimSlotReq) (*registry.ClaimSlotResp, error) {
+			switch req.OwnerActorID {
+			case g6ID:
+				if g6LeaseActive {
+					return &registry.ClaimSlotResp{
+						Granted:   true,
+						LeaseID:   "lease-g6",
+						LeaseKey:  req.LeaseKey,
+						ProcessID: "proc-g6",
+						AppID:     "app-g6",
+					}, nil
+				}
+			case g3ID:
+				return &registry.ClaimSlotResp{
+					Granted:    false,
+					LeaseKey:   req.LeaseKey,
+					Superseded: true,
+					Reason:     "stale claim superseded by a newer claim for the same run/node",
+				}, nil
+			}
+			return &registry.ClaimSlotResp{}, nil
+		}
+		dispatcher := &server.Dispatcher{
+			Tasks:    tasks,
+			Registry: registryClient,
+			Workers:  &fakeWorkerInvoker{},
+			Clock:    func() time.Time { return now },
+			Interval: 5 * time.Millisecond,
+		}
+		dispatcher.TrackTask(g3ID, 3)
+		dispatcher.TrackTask(g6ID, 6)
+
+		require.NoError(t, dispatcher.Step(context.Background()))
+		require.Len(t, registryClient.claims, 2)
+		claimed := map[string]bool{}
+		for _, claim := range registryClient.claims {
+			claimed[claim.OwnerActorID] = true
+		}
+		assert.True(t, claimed[g3ID], "the stale generation must be attempted once before retirement")
+		assert.True(t, claimed[g6ID], "the newer generation must claim its slot")
+		require.Len(t, tasks.clears, 1, "retiring the superseded generation must durably clear its pending key")
+		assert.Equal(t, g3ID, tasks.clears[0].TaskID)
+
+		g6LeaseActive = false
+		now = now.Add(time.Second)
+		require.NoError(t, dispatcher.Step(context.Background()))
+		require.Len(t, tasks.gets, 3)
+		for _, get := range tasks.gets[2:] {
+			assert.Equal(t, g6ID, get.TaskID, "the retired generation must never poll again even after the newer lease ends")
+		}
+		for _, claim := range registryClient.claims[2:] {
+			assert.Equal(t, g6ID, claim.OwnerActorID,
+				"the retired generation must not compete for capacity after the newer lease ends")
+		}
+	})
+
 }
 
 func TestStage15Server_DispatcherClearPendingClaimTransportErrorStillRetainsKey(t *testing.T) {

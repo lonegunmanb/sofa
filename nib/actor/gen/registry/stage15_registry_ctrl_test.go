@@ -75,6 +75,7 @@ func TestRegistryCtrl_SupersededG3RejectedAfterG6ActiveLease(t *testing.T) {
 	g3 := stage15Claim(t, rig, "taskA|g3|a1|c1", "run1", "nodeA")
 	assert.False(t, g3.Granted)
 	assert.False(t, g3.Pending)
+	assert.True(t, g3.Superseded, "the registry must deliver the authoritative owner-level supersession verdict")
 
 	list := rig.list(t)
 	assert.Empty(t, list.PendingQueue)

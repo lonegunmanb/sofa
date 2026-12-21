@@ -300,7 +300,28 @@ func (d *Dispatcher) handleClaim(
 		d.deferTask(snap.taskID, delay)
 		return nil
 	}
+	if claimResp.Superseded {
+		return d.retireSupersededTask(ctx, snap, claimReq.LeaseKey)
+	}
 	return d.finishPendingClaimClear(ctx, snap, claimReq.LeaseKey)
+}
+
+// retireSupersededTask drops a tracked task that the registry authoritatively
+// superseded with a newer generation for the same owner. The task-owned durable
+// pending key is cleared first; a transport error keeps the same key tracked so
+// cleanup is retried, while an authoritative clear rejection means another
+// lease/pause already owns the key and tracking can be dropped immediately.
+func (d *Dispatcher) retireSupersededTask(ctx context.Context, snap trackedTask, leaseKey string) error {
+	if err := d.clearPendingClaim(ctx, snap, leaseKey); err != nil {
+		if errors.Is(err, errPendingClaimRejected) {
+			d.dropTask(snap.taskID, snap.generation)
+			return err
+		}
+		d.deferTask(snap.taskID, d.interval())
+		return err
+	}
+	d.dropTask(snap.taskID, snap.generation)
+	return nil
 }
 
 // ensurePendingClaimRecorded stores the claim key on TaskActor before any
