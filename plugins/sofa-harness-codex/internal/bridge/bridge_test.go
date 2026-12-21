@@ -120,7 +120,7 @@ func TestMCPStdioInitializesAndListsHostTools(t *testing.T) {
 		if req.Op != "list_tools" {
 			t.Errorf("op = %q, want list_tools", req.Op)
 		}
-		return serverproto.Response{Tools: []serverproto.Tool{
+		return serverproto.Response{Tools: &[]serverproto.Tool{
 			{Name: "sofa_complete_work", Description: "finish the node", InputSchema: json.RawMessage(`{"type":"object"}`)},
 			{Name: "sofa_post_message", Description: "talk to the operator"},
 		}}

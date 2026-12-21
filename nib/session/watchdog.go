@@ -572,12 +572,16 @@ type turnResult struct {
 
 func buildActivityEventWrapper(lastActivity *atomic.Int64, madeProgress *atomic.Bool, opts WatchdogTurnOptions) func(runtime.Event) {
 	return func(ev runtime.Event) {
-		lastActivity.Store(time.Now().UnixNano())
+		// Warnings such as Codex "retrying after error" notices are not progress
+		// and must not keep a stalled turn alive indefinitely.
+		if ev.Kind != runtime.EventSessionWarning {
+			lastActivity.Store(time.Now().UnixNano())
+			if opts.Gates != nil {
+				opts.Gates.TouchActivity()
+			}
+		}
 		if madeProgress != nil && isTurnProgressEvent(ev.Kind) {
 			madeProgress.Store(true)
-		}
-		if opts.Gates != nil {
-			opts.Gates.TouchActivity()
 		}
 		if opts.OnEvent != nil {
 			opts.OnEvent(ev)

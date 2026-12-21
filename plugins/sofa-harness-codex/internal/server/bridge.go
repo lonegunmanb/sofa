@@ -147,7 +147,8 @@ func (b *broker) dispatch(raw []byte) controlResponse {
 	}
 	switch req.Op {
 	case opListTools:
-		return controlResponse{Tools: b.sess.hostToolList()}
+		tools := b.sess.hostToolList()
+		return controlResponse{Tools: &tools}
 	case opCallTool:
 		return b.sess.callHostTool(req)
 	case opPreToolUse:
