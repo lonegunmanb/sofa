@@ -189,8 +189,8 @@ type ThreadItem struct {
 	ID               string          `json:"id"`
 	Type             string          `json:"type"`
 	Text             string          `json:"text,omitempty"`
-	Summary          []string        `json:"summary,omitempty"`
-	Content          []string        `json:"content,omitempty"`
+	Summary          []string        `json:"summary,omitempty"` //nolint:tmgocheck // optional codex thread item array omitted when empty by wire contract
+	Content          []string        `json:"content,omitempty"` //nolint:tmgocheck // optional codex thread item array omitted when empty by wire contract
 	Command          json.RawMessage `json:"command,omitempty"`
 	Cwd              string          `json:"cwd,omitempty"`
 	Changes          json.RawMessage `json:"changes,omitempty"`

@@ -53,7 +53,7 @@ type WorkerView struct {
 	TotalMemoryBytes       uint64                  `json:"total_memory_bytes"`
 	AllocatableMemoryBytes uint64                  `json:"allocatable_memory_bytes"`
 	Attributes             map[string]string       `json:"attributes,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	Devices                []sched.NodeDeviceGroup `json:"devices,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Devices                []sched.NodeDeviceGroup `json:"devices,omitempty"`    //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	AllowHostSandbox       bool                    `json:"allow_host_sandbox"`
 	SupportedExecutors     []string                `json:"supported_executors"`
 	Taints                 []string                `json:"taints"`

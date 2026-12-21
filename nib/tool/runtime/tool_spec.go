@@ -21,12 +21,12 @@ type ToolSpecDTO struct {
 	Description    string             `json:"description,omitempty"`
 	Source         string             `json:"source,omitempty"`
 	Dependencies   []string           `json:"dependencies,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	Program        []string           `json:"program,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Program        []string           `json:"program,omitempty"`      //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	WorkingDir     string             `json:"working_dir,omitempty"`
 	InputSchema    json.RawMessage    `json:"input_schema,omitempty"`
 	InputType      json.RawMessage    `json:"input_type,omitempty"`
 	OutputType     json.RawMessage    `json:"output_type,omitempty"`
-	QuotePaths     [][]string         `json:"quote_paths,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	QuotePaths     [][]string         `json:"quote_paths,omitempty"`    //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	Postconditions []PostconditionDTO `json:"postconditions,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 }
 

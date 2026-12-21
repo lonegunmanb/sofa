@@ -654,13 +654,13 @@ type GetNodeStateResp struct {
 	// WorkerConfig is the sanitized effective configuration projection. It is nil until the node
 	// has been dispatched (see slice 113).
 	WorkerConfig               *WorkerConfigSummary          `json:"worker_config,omitempty"`
-	Checkpoints                []checkpoint.CheckpointRecord `json:"checkpoints,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Checkpoints                []checkpoint.CheckpointRecord `json:"checkpoints,omitempty"`           //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	PendingInterjections       []session.HumanInterjection   `json:"pending_interjections,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	InterjectionLog            []InterjectionRecord          `json:"interjection_log,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	DecisionCards              []DecisionCard                `json:"decision_cards,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	InterjectionLog            []InterjectionRecord          `json:"interjection_log,omitempty"`      //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	DecisionCards              []DecisionCard                `json:"decision_cards,omitempty"`        //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	Outcome                    *runner.NodeOutcome           `json:"outcome,omitempty"`
 	Dispatch                   *DispatchSpec                 `json:"dispatch,omitempty"`
-	AfterSteps                 []NodeAfterStepRecord         `json:"after_steps,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	AfterSteps                 []NodeAfterStepRecord         `json:"after_steps,omitempty"`  //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	Conversation               []session.ConversationEntry   `json:"conversation,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	PendingUnrepliedHumanCount int                           `json:"pending_unreplied_human_count"`
 	// ReusedFrom is set when this node was cloned from a diverged parent Run instead of executed.
@@ -905,7 +905,7 @@ type BootstrapSessionContextResp struct {
 	OK                    bool                          `json:"ok"`
 	StaleEpoch            bool                          `json:"stale_epoch,omitempty"`
 	CurrentEpoch          uint64                        `json:"current_epoch,omitempty"`
-	Checkpoints           []checkpoint.CheckpointRecord `json:"checkpoints,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Checkpoints           []checkpoint.CheckpointRecord `json:"checkpoints,omitempty"`  //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	Conversation          []session.ConversationEntry   `json:"conversation,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	UnrepliedHumanCount   int                           `json:"unreplied_human_count"`
 	RestoredCheckpointSeq uint64                        `json:"restored_checkpoint_seq,omitempty"`

@@ -328,7 +328,7 @@ func itoa64(n int64) string {
 // rogueMCPNames lists pre-existing [mcp_servers.<name>] tables in a host
 // CODEX_HOME config so they can be disabled without rewriting the file.
 func rogueMCPNames(configPath string, reserved string) []string {
-	payload, err := os.ReadFile(configPath)
+	payload, err := os.ReadFile(configPath) //nolint:gosec // G304: configPath is the host CODEX_HOME config path
 	if err != nil {
 		return nil
 	}

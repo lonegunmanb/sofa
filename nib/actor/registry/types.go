@@ -177,7 +177,7 @@ type ProcessRecord struct {
 	TotalMemoryBytes       uint64                        `json:"total_memory_bytes"`
 	AllocatableMemoryBytes uint64                        `json:"allocatable_memory_bytes"`
 	Attributes             map[string]string             `json:"attributes,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	Devices                []wontonsched.NodeDeviceGroup `json:"devices,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Devices                []wontonsched.NodeDeviceGroup `json:"devices,omitempty"`    //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	AllowHostSandbox       bool                          `json:"allow_host_sandbox,omitempty"`
 	// SupportedExecutors is the normalized, sorted, deduplicated set of executors this worker
 	// actually completed registration or sub-process handshake for. It is a first-class placement
@@ -402,7 +402,7 @@ type ClaimSlotResp struct {
 	NodeAddr         string                  `json:"node_addr,omitempty"`
 	MilliCPU         int64                   `json:"milli_cpu,omitempty"`
 	MemoryBytes      uint64                  `json:"memory_bytes,omitempty"`
-	DeviceIDs        []string                `json:"device_ids,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	DeviceIDs        []string                `json:"device_ids,omitempty"`        //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	AllocatedDevices []model.AllocatedDevice `json:"allocated_devices,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	Reason           string                  `json:"reason,omitempty"`
 	Pending          bool                    `json:"pending,omitempty"`
@@ -508,7 +508,7 @@ type ListProcessesReq struct{}
 // ListProcessesResp returns sorted snapshots of registered workers and active slot leases.
 type ListProcessesResp struct {
 	Processes    []ProcessRecord   `json:"processes"`
-	Leases       []SlotLease       `json:"leases,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Leases       []SlotLease       `json:"leases,omitempty"`        //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	PendingQueue []PendingClaim    `json:"pending_queue,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	ActiveDrain  *DrainReservation `json:"active_drain,omitempty"`
 }

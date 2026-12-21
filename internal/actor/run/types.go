@@ -118,7 +118,7 @@ type NodeRunSummary struct {
 	ControlVersion uint64                       `json:"control_version,omitempty"`
 	WorkBranch     string                       `json:"work_branch,omitempty"`
 	CommitSHA      string                       `json:"commit_sha,omitempty"`
-	Artifacts      []artifact.PublishedArtifact `json:"artifacts,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Artifacts      []artifact.PublishedArtifact `json:"artifacts,omitempty"`    //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	DynamicKeys    []string                     `json:"dynamic_keys,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	ErrorMessage   string                       `json:"error_message,omitempty"`
 	AfterSteps     []AfterStepRecord            `json:"after_steps,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
@@ -458,7 +458,7 @@ type RecoverActiveRunsReq struct {
 // RecoverActiveRunsResp reports which RunIDs were woken via Reconcile and any per-run failures.
 type RecoverActiveRunsResp struct {
 	RecoveredRunIDs []string          `json:"recovered_run_ids,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	FailedRuns      map[string]string `json:"failed_runs,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	FailedRuns      map[string]string `json:"failed_runs,omitempty"`       //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 }
 
 // StartRunReq initializes a new RunActor execution from an uploaded .sofaplan BlobStore archive.
@@ -892,9 +892,9 @@ type GetRunStateResp struct {
 	PlanBlobKey  string                     `json:"plan_blob_key,omitempty"`
 	PlanSHA256   string                     `json:"plan_sha256,omitempty"`
 	ErrorMessage string                     `json:"error_message,omitempty"`
-	Nodes        []NodeRunSummary           `json:"nodes,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	Outputs      map[string]EvaluatedOutput `json:"outputs,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	Sources      []SourceRuntimeState       `json:"sources,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Nodes        []NodeRunSummary           `json:"nodes,omitempty"`     //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Outputs      map[string]EvaluatedOutput `json:"outputs,omitempty"`   //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Sources      []SourceRuntimeState       `json:"sources,omitempty"`   //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	Preserves    []gitx.PreserveRef         `json:"preserves,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	Ledger       gitx.LedgerSnapshot        `json:"ledger,omitempty"`
 	CreatedAt    time.Time                  `json:"created_at"`

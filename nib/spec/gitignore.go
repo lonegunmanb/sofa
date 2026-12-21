@@ -23,7 +23,7 @@ type GitignoreReadResult struct {
 type GitignoreUpdateResult struct {
 	Path     string   `json:"path"`
 	Action   string   `json:"action"`
-	Added    []string `json:"added,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Added    []string `json:"added,omitempty"`   //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	Removed  []string `json:"removed,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	Skipped  []string `json:"skipped,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	Patterns []string `json:"patterns"`

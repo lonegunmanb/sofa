@@ -356,14 +356,14 @@ type SofaWorkerTaskPayload struct {
 	Prompt       string            `json:"prompt,omitempty"`
 	QCPrompt     string            `json:"qc_prompt,omitempty"`
 
-	Sandboxes      map[string]sandboxspec.SandboxConfig `json:"sandboxes,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	Harnesses      map[string]harnessspec.HarnessConfig `json:"harnesses,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Sandboxes      map[string]sandboxspec.SandboxConfig `json:"sandboxes,omitempty"`       //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Harnesses      map[string]harnessspec.HarnessConfig `json:"harnesses,omitempty"`       //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	ModelProviders map[string]provider.Config           `json:"model_providers,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	MCPServers     []mcppkg.Config                      `json:"mcp_servers,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	MCPResources   []toolruntime.MCPResourceSpec        `json:"mcp_resources,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	Tools          map[string]plan.ToolSpec             `json:"tools,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	ToolEnvs       map[string]ExternalToolEnvConfig     `json:"tool_envs,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	Imports        []artifact.ImportRequest             `json:"imports,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	MCPServers     []mcppkg.Config                      `json:"mcp_servers,omitempty"`     //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	MCPResources   []toolruntime.MCPResourceSpec        `json:"mcp_resources,omitempty"`   //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Tools          map[string]plan.ToolSpec             `json:"tools,omitempty"`           //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	ToolEnvs       map[string]ExternalToolEnvConfig     `json:"tool_envs,omitempty"`       //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Imports        []artifact.ImportRequest             `json:"imports,omitempty"`         //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 
 	BundleDir             string                        `json:"bundle_dir,omitempty"`
 	TempRoot              string                        `json:"temp_root,omitempty"`

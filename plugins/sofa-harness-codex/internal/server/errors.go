@@ -81,7 +81,7 @@ func classifyMessage(message string, code int64) *harnessv2.ErrorDetail {
 		return errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL, 0, "%s", truncate(message, 2000))
 	}
 	if isHTTPStatusCode(code) {
-		switch int32(code) {
+		switch int32(code) { //nolint:gosec // G115: code was validated by isHTTPStatusCode to [100,599]
 		case 401:
 			return authFailure(401, "%s", truncate(message, 2000))
 		case 403:
@@ -107,11 +107,11 @@ func classifyMessage(message string, code int64) *harnessv2.ErrorDetail {
 	case strings.Contains(lower, "thread not found"), strings.Contains(lower, "session not found"),
 		strings.Contains(lower, "no such thread"), strings.Contains(lower, "unknown thread"):
 		return errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404, "%s", truncate(message, 2000))
-	case isTransientMessage(lower) && !isPermanentClientErrorMessage(lower) && !isPermanentHTTPStatus(int32(code)):
+	case isTransientMessage(lower) && !isPermanentClientErrorMessage(lower) && !isPermanentHTTPStatus(int32(code)): //nolint:gosec // G115: provider RPC codes are small integers
 		return errorDetail(harnessv2.ErrorCategory_ERROR_CATEGORY_TRANSIENT, 503, "%s", truncate(message, 2000))
 	}
 	if code != 0 {
-		status = int32(code)
+		status = int32(code) //nolint:gosec // G115: provider RPC codes are small integers
 	}
 	if status == 0 {
 		status = defaultStatusForCategory(harnessv2.ErrorCategory_ERROR_CATEGORY_INTERNAL)
@@ -192,7 +192,7 @@ func isPermanentHTTPStatus(status int32) bool {
 func hasPermanentLabeledHTTPStatus(lower string) bool {
 	for _, match := range labeledHTTPStatusPattern.FindAllStringSubmatch(lower, -1) {
 		status, err := strconv.Atoi(match[1])
-		if err == nil && isPermanentHTTPStatus(int32(status)) {
+		if err == nil && isPermanentHTTPStatus(int32(status)) { //nolint:gosec // G109: status comes from the 3-digit HTTP status regex
 			return true
 		}
 	}

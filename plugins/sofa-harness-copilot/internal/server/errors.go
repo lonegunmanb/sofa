@@ -31,7 +31,7 @@ func classifyError(err error) *harnessv2.ErrorDetail {
 	var statusProvider interface{ HTTPStatusCode() int }
 	if errors.As(err, &statusProvider) {
 		if code := statusProvider.HTTPStatusCode(); code > 0 {
-			statusCode = int32(code)
+			statusCode = int32(code) //nolint:gosec // G115: HTTPStatusCode is an HTTP status code bounded to int32 by the SDK
 		}
 	}
 
@@ -253,7 +253,7 @@ func isPermanentHTTPStatus(status int32) bool {
 func hasPermanentLabeledHTTPStatus(lower string) bool {
 	for _, match := range labeledHTTPStatusPattern.FindAllStringSubmatch(lower, -1) {
 		status, err := strconv.Atoi(match[1])
-		if err == nil && isPermanentHTTPStatus(int32(status)) {
+		if err == nil && isPermanentHTTPStatus(int32(status)) { //nolint:gosec // G109: status comes from the 3-digit HTTP status regex
 			return true
 		}
 	}

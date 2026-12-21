@@ -317,7 +317,7 @@ func numericExitCode(value any) (int32, bool) {
 	switch v := value.(type) {
 	case json.Number:
 		if code, err := v.Int64(); err == nil {
-			return int32(code), true
+			return int32(code), true //nolint:gosec // G115: process exit codes are small integers
 		}
 		if f, err := v.Float64(); err == nil && f == math.Trunc(f) {
 			return int32(f), true
@@ -331,11 +331,11 @@ func numericExitCode(value any) (int32, bool) {
 			return int32(v), true
 		}
 	case int:
-		return int32(v), true
+		return int32(v), true //nolint:gosec // G115: process exit codes are small integers
 	case int32:
 		return v, true
 	case int64:
-		return int32(v), true
+		return int32(v), true //nolint:gosec // G115: process exit codes are small integers
 	case string:
 		if code, err := strconv.ParseInt(strings.TrimSpace(v), 10, 32); err == nil {
 			return int32(code), true
