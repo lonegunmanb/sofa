@@ -29,6 +29,33 @@ func TestGolangCITmgocheckConfig(t *testing.T) {
 	}
 }
 
+func TestGolangCISecurityLintersConfig(t *testing.T) {
+	doc := loadYAML(t, ".golangci.yml")
+	linters := object(t, doc["linters"], "linters")
+	enabled := stringsOf(t, linters["enable"], "linters.enable")
+	for _, want := range []string{"gosec", "rowserrcheck", "sqlclosecheck"} {
+		if !containsString(enabled, want) {
+			t.Fatalf("linters.enable = %v, want %s enabled", enabled, want)
+		}
+	}
+
+	exclusions := object(t, linters["exclusions"], "linters.exclusions")
+	rules := list(t, exclusions["rules"], "linters.exclusions.rules")
+	foundTestRule := false
+	for _, raw := range rules {
+		rule := object(t, raw, "linters.exclusions.rules[]")
+		if path, ok := rule["path"].(string); ok && path == `_test\.go$` {
+			foundTestRule = true
+			if ruleLinters := stringsOf(t, rule["linters"], "rule.linters"); !containsString(ruleLinters, "gosec") {
+				t.Fatalf("test exclusion rule linters = %v, want gosec excluded on _test.go", ruleLinters)
+			}
+		}
+	}
+	if !foundTestRule {
+		t.Fatal("missing _test\\.go$ exclusion rule")
+	}
+}
+
 func TestCheckGoQualityInvokesRootGolangCILint(t *testing.T) {
 	sourcePath := filepath.Join(repoRoot(t), "scripts", "check-go-quality.go")
 	raw, err := os.ReadFile(sourcePath)

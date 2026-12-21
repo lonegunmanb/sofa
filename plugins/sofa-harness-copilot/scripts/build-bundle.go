@@ -76,7 +76,7 @@ func embeddedCLIName(targetOS string) string {
 
 func buildOverrideBundle(bundleRoot, targetOS, arch, copilotBin, copilotSrc string) error {
 	binDir := filepath.Join(bundleRoot, "bin")
-	if err := os.MkdirAll(binDir, 0o755); err != nil {
+	if err := os.MkdirAll(binDir, 0o755); err != nil { //nolint:gosec // G301: release bundle bin dir must be traversable by sandbox users
 		return fmt.Errorf("create bundle directory %q: %w", binDir, err)
 	}
 
@@ -143,7 +143,7 @@ func prepareBundleRoot(bundleRoot string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve output bundle dir %q: %w", bundleRoot, err)
 	}
-	if err := os.MkdirAll(absBundleRoot, 0o755); err != nil {
+	if err := os.MkdirAll(absBundleRoot, 0o755); err != nil { //nolint:gosec // G301: release bundle root must be traversable by sandbox users
 		return "", fmt.Errorf("create bundle directory %q: %w", absBundleRoot, err)
 	}
 	return absBundleRoot, nil
@@ -194,7 +194,7 @@ func runCopilotBundler(stageDir, stagedCmdDir, targetOS, arch, cliVersion string
 	}
 	// One-shot bundler: no caller context exists, so the background context
 	// is the best available cancellation scope.
-	cmd := exec.CommandContext(context.Background(), "go", args...)
+	cmd := exec.CommandContext(context.Background(), "go", args...) //nolint:gosec // G204: build script intentionally invokes the go toolchain for the bundler
 	cmd.Dir = stageDir
 	cmd.Env = childEnv
 	out, err := cmd.CombinedOutput()
@@ -208,7 +208,7 @@ func saveBundlerCache(stagedCmdDir, bundlerCacheDir string) error {
 	if bundlerCacheDir == "" {
 		return nil
 	}
-	if err := os.MkdirAll(bundlerCacheDir, 0o755); err != nil {
+	if err := os.MkdirAll(bundlerCacheDir, 0o755); err != nil { //nolint:gosec // G301: bundler cache dir must be traversable by sandbox users
 		return fmt.Errorf("create bundler cache dir %q: %w", bundlerCacheDir, err)
 	}
 	if err := copyMatchingFiles(stagedCmdDir, bundlerCacheDir, "zcopilot"); err != nil {
@@ -236,12 +236,12 @@ func findRepoRootFromPlugin(pluginDir string) (string, error) {
 }
 
 func stageIsolatedPluginModule(pluginDir, repoRoot, stageDir string) error {
-	modBytes, err := os.ReadFile(filepath.Join(pluginDir, "go.mod"))
+	modBytes, err := os.ReadFile(filepath.Join(pluginDir, "go.mod")) //nolint:gosec // G304: pluginDir is the resolved plugin module directory
 	if err != nil {
 		return err
 	}
 	replaced := strings.ReplaceAll(string(modBytes), "=> ../..", "=> "+filepath.ToSlash(repoRoot))
-	if err := os.WriteFile(filepath.Join(stageDir, "go.mod"), []byte(replaced), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(stageDir, "go.mod"), []byte(replaced), 0o644); err != nil { //nolint:gosec // G306: staged module file is a non-secret build input
 		return err
 	}
 
@@ -251,7 +251,7 @@ func stageIsolatedPluginModule(pluginDir, repoRoot, stageDir string) error {
 		filepath.Join(pluginDir, "go.sum"),
 		filepath.Join(repoRoot, "go.sum"),
 	} {
-		data, readErr := os.ReadFile(sumPath)
+		data, readErr := os.ReadFile(sumPath) //nolint:gosec // G304: sumPath is a go.sum under the plugin or repository root
 		if readErr != nil {
 			if errors.Is(readErr, os.ErrNotExist) {
 				continue
@@ -271,7 +271,7 @@ func stageIsolatedPluginModule(pluginDir, repoRoot, stageDir string) error {
 			merged.WriteByte('\n')
 		}
 	}
-	if err := os.WriteFile(filepath.Join(stageDir, "go.sum"), []byte(merged.String()), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(stageDir, "go.sum"), []byte(merged.String()), 0o644); err != nil { //nolint:gosec // G306: staged module checksum file is a non-secret build input
 		return err
 	}
 
@@ -299,7 +299,7 @@ func copySourceTree(srcRoot, dstRoot string) error {
 			dstPath = filepath.Join(dstRoot, rel)
 		}
 		if d.IsDir() {
-			return os.MkdirAll(dstPath, 0o755)
+			return os.MkdirAll(dstPath, 0o755) //nolint:gosec // G301: staged bundler cache dirs must be traversable by sandbox users
 		}
 		if strings.HasPrefix(d.Name(), "zcopilot") {
 			return nil
@@ -316,7 +316,7 @@ func isBundlerCacheValid(cachedZGo, cliVersion string) bool {
 	if cliVersion == "" {
 		return true
 	}
-	data, err := os.ReadFile(cachedZGo)
+	data, err := os.ReadFile(cachedZGo) //nolint:gosec // G304: cachedZGo is a managed bundler cache file
 	if err != nil {
 		return false
 	}
@@ -387,7 +387,7 @@ func stripGoModFlags(baseEnv []string) []string {
 func buildTargetBinary(workDir, pkgPath, outPath, targetOS, arch string, baseEnv []string) error {
 	// One-shot bundler: no caller context exists, so the background context is
 	// the best available cancellation scope.
-	cmd := exec.CommandContext(context.Background(), "go", "build", "-trimpath", "-o", outPath, pkgPath)
+	cmd := exec.CommandContext(context.Background(), "go", "build", "-trimpath", "-o", outPath, pkgPath) //nolint:gosec // G204: build script intentionally invokes the go toolchain with generated paths
 	cmd.Dir = workDir
 	cmd.Env = append(append([]string{}, baseEnv...),
 		"CGO_ENABLED=0",
@@ -398,17 +398,17 @@ func buildTargetBinary(workDir, pkgPath, outPath, targetOS, arch string, baseEnv
 	if err != nil {
 		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
 	}
-	return os.Chmod(outPath, 0o755)
+	return os.Chmod(outPath, 0o755) //nolint:gosec // G302: built plugin binary must remain executable
 }
 
 func copyFile(src, dst string, mode os.FileMode) error {
-	in, err := os.Open(src)
+	in, err := os.Open(src) //nolint:gosec // G304: src is a file under the managed bundler staging directory
 	if err != nil {
 		return err
 	}
 	defer func() { _ = in.Close() }()
 
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode) //nolint:gosec // G304: dst is a file under the managed bundler staging directory
 	if err != nil {
 		return err
 	}

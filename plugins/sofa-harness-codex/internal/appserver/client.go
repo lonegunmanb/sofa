@@ -74,7 +74,7 @@ func Start(ctx context.Context, opts Options) (*Client, error) {
 	// context of OpenSession, which the runtime cancels as soon as that RPC
 	// returns. Binding the child to it would SIGKILL codex before the first
 	// turn, so the process is detached here and reaped by Close instead.
-	cmd := exec.CommandContext(context.WithoutCancel(ctx), opts.Command, opts.Args...)
+	cmd := exec.CommandContext(context.WithoutCancel(ctx), opts.Command, opts.Args...) //nolint:gosec // G204: opts.Command is the operator-configured codex executable path
 	cmd.Env = opts.Env
 	cmd.Dir = opts.Dir
 	stdin, err := cmd.StdinPipe()

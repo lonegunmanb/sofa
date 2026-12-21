@@ -1001,7 +1001,7 @@ func EnsureCopilotHome() string {
 		home = filepath.Join(os.TempDir(), "sofa-copilot")
 		_ = os.Setenv("COPILOT_HOME", home)
 	}
-	_ = os.MkdirAll(home, 0o700)
+	_ = os.MkdirAll(home, 0o700) //nolint:gosec // G703: home is operator-configured COPILOT_HOME or the managed temp dir
 	return home
 }
 
@@ -1188,7 +1188,7 @@ func recordEnabledSkill(dir, entryName string, disabledSet map[string]struct{}, 
 	if mdErr != nil || mdInfo.Mode()&os.ModeSymlink != 0 || !mdInfo.Mode().IsRegular() {
 		return
 	}
-	mdBytes, readErr := os.ReadFile(skillMDPath)
+	mdBytes, readErr := os.ReadFile(skillMDPath) //nolint:gosec // G304: skillMDPath is a regular non-symlink file under the managed skills dir
 	if readErr != nil {
 		return
 	}

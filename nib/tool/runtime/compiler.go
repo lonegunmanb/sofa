@@ -848,7 +848,7 @@ func installFileFromHandle(src *os.File, dstRoot *os.Root, dstDirResolved, dstNa
 	}
 	tmpPath := filepath.Join(dstDirResolved, tmpName)
 	_, copyErr := io.Copy(tmpFile, src)
-	chmodErr := tmpFile.Chmod(mode) //nolint:gosec // G302: executable tool and cached binaries require execute bits for sandbox users
+	chmodErr := tmpFile.Chmod(mode) // G302: executable tool and cached binaries require execute bits for sandbox users
 	closeErr := tmpFile.Close()
 	if err := errors.Join(copyErr, chmodErr, closeErr); err != nil {
 		_ = dstRoot.Remove(tmpName)
@@ -997,7 +997,7 @@ func cachedBinaryReady(cacheDir, cacheKey, binName string) (bool, error) {
 	if info.Size() == 0 {
 		return false, nil
 	}
-	if err := secureCachePath(filepath.Join(keyResolved, binName), 0o755, false); err != nil { //nolint:gosec // G302: cached compiled tool binary must stay executable
+	if err := secureCachePath(filepath.Join(keyResolved, binName), 0o755, false); err != nil { // G302: cached compiled tool binary must stay executable
 		return false, fmt.Errorf("secure cached binary %q: %w", filepath.Join(cacheDir, cacheKey, binName), err)
 	}
 	return true, nil

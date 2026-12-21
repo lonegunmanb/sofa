@@ -70,7 +70,7 @@ func (s *proxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad gateway", http.StatusBadGateway)
 		return
 	}
-	resp, err := s.client.Do(outReq)
+	resp, err := s.client.Do(outReq) //nolint:gosec // G704: target URL is built from the configured upstream base URL and validated route path
 	if err != nil {
 		http.Error(w, "bad gateway", http.StatusBadGateway)
 		return
@@ -314,7 +314,7 @@ func isCountTokensPath(rawPath string) bool {
 }
 
 func newUpstreamRequest(in *http.Request, target *url.URL, plan requestPlan) (*http.Request, error) {
-	outReq, err := http.NewRequestWithContext(in.Context(), in.Method, target.String(), plan.reader)
+	outReq, err := http.NewRequestWithContext(in.Context(), in.Method, target.String(), plan.reader) //nolint:gosec // G704: target URL is built from the configured upstream base URL and validated route path
 	if err != nil {
 		return nil, err
 	}

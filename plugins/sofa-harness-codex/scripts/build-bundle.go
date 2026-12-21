@@ -135,7 +135,7 @@ func embeddedCodeModeHostName(targetOS string) string {
 
 func buildOverrideBundle(bundleRoot, targetOS, arch, codexBin, codexSrc string) error {
 	binDir := filepath.Join(bundleRoot, "bin")
-	if err := os.MkdirAll(binDir, 0o755); err != nil {
+	if err := os.MkdirAll(binDir, 0o755); err != nil { //nolint:gosec // G301: release bundle bin dir must be traversable by sandbox users
 		return fmt.Errorf("create bundle directory %q: %w", binDir, err)
 	}
 
@@ -174,7 +174,7 @@ func buildPinnedBundle(bundleRoot, targetOS, arch, version, expectedSHA, expecte
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	binDir := filepath.Join(bundleRoot, "bin")
-	if err := os.MkdirAll(binDir, 0o755); err != nil {
+	if err := os.MkdirAll(binDir, 0o755); err != nil { //nolint:gosec // G301: release bundle bin dir must be traversable by sandbox users
 		return fmt.Errorf("create bundle directory %q: %w", binDir, err)
 	}
 
@@ -248,7 +248,7 @@ func downloadVerified(url, dest, expectedSHA string) error {
 		return fmt.Errorf("download %s: unexpected status %s", url, resp.Status)
 	}
 
-	out, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	out, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644) //nolint:gosec // G304: dest is the validated extraction target under the staging dir
 	if err != nil {
 		return fmt.Errorf("create %q: %w", dest, err)
 	}
@@ -294,7 +294,7 @@ func isCodexMember(name string) bool {
 }
 
 func extractFromTarGz(archivePath, dest string) error {
-	file, err := os.Open(archivePath)
+	file, err := os.Open(archivePath) //nolint:gosec // G304: archivePath is a downloaded release archive in the staging dir
 	if err != nil {
 		return err
 	}
@@ -346,7 +346,7 @@ func extractFromZip(archivePath, dest string) error {
 }
 
 func writeBounded(src io.Reader, limit int64, dest string) error {
-	out, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	out, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755) //nolint:gosec // G304: dest is the validated extraction target under the staging dir
 	if err != nil {
 		return fmt.Errorf("create %q: %w", dest, err)
 	}
@@ -365,13 +365,13 @@ func writeBounded(src io.Reader, limit int64, dest string) error {
 		_ = os.Remove(dest)
 		return fmt.Errorf("extracted %q exceeds max size %d bytes", dest, limit)
 	}
-	return os.Chmod(dest, 0o755)
+	return os.Chmod(dest, 0o755) //nolint:gosec // G302: bundled codex CLI must remain executable
 }
 
 func buildTargetBinary(workDir, pkgPath, outPath, targetOS, arch string, baseEnv []string) error {
 	// One-shot bundler: no caller context exists, and the compiler is not
 	// cancellable from the CLI, so the background context is sufficient.
-	cmd := exec.CommandContext(context.Background(), "go", "build", "-trimpath", "-o", outPath, pkgPath)
+	cmd := exec.CommandContext(context.Background(), "go", "build", "-trimpath", "-o", outPath, pkgPath) //nolint:gosec // G204: build script intentionally invokes the go toolchain with generated paths
 	cmd.Dir = workDir
 	cmd.Env = append(append([]string{}, baseEnv...),
 		"CGO_ENABLED=0",
@@ -382,17 +382,17 @@ func buildTargetBinary(workDir, pkgPath, outPath, targetOS, arch string, baseEnv
 	if err != nil {
 		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
 	}
-	return os.Chmod(outPath, 0o755)
+	return os.Chmod(outPath, 0o755) //nolint:gosec // G302: built plugin binary must remain executable
 }
 
 func copyFile(src, dst string, mode os.FileMode) error {
-	in, err := os.Open(src)
+	in, err := os.Open(src) //nolint:gosec // G304: src is a file under the managed bundler staging directory
 	if err != nil {
 		return err
 	}
 	defer func() { _ = in.Close() }()
 
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode) //nolint:gosec // G304: dst is a file under the managed bundler staging directory
 	if err != nil {
 		return err
 	}

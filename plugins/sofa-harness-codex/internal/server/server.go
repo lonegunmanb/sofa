@@ -2378,7 +2378,7 @@ func findThreadDir(sessionsDir, threadID string) (string, bool) {
 	sort.Strings(names)
 	for _, name := range names {
 		dir := filepath.Join(sessionsDir, name)
-		payload, readErr := os.ReadFile(filepath.Join(dir, "thread.json"))
+		payload, readErr := os.ReadFile(filepath.Join(dir, "thread.json")) //nolint:gosec // G304: path is within the managed sessions directory
 		if readErr != nil {
 			continue
 		}
