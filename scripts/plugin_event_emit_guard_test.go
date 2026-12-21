@@ -282,6 +282,56 @@ func run(stream interface{ Send(*harnessv2.PluginTurnFrame) error }) error {
 			violations: false,
 		},
 		{
+			name: "package-level callback initializer event send is rejected",
+			source: `package sample
+
+var handler = func(stream harnessv2.AgentHarness_RunTurnServer) error {
+	return stream.Send(&harnessv2.PluginTurnFrame{Payload: &harnessv2.PluginTurnFrame_Event{Event: nil}})
+}
+`,
+			violations: true,
+		},
+		{
+			name: "package-level callback table event send is rejected",
+			source: `package sample
+
+var handlers = map[string]func(harnessv2.AgentHarness_RunTurnServer) error{
+	"diagnostic": func(stream harnessv2.AgentHarness_RunTurnServer) error {
+		return stream.Send(&harnessv2.PluginTurnFrame{Payload: &harnessv2.PluginTurnFrame_Event{Event: nil}})
+	},
+}
+`,
+			violations: true,
+		},
+		{
+			name: "nested function literal event send is rejected",
+			source: `package sample
+
+func run(stream harnessv2.AgentHarness_RunTurnServer) error {
+	emit := func() error {
+		return stream.Send(&harnessv2.PluginTurnFrame{Payload: &harnessv2.PluginTurnFrame_Event{Event: nil}})
+	}
+	return emit()
+}
+`,
+			violations: true,
+		},
+		{
+			name: "package-level callback terminal send is allowed",
+			source: `package sample
+
+func turnErrorFrame() *harnessv2.PluginTurnFrame {
+	return &harnessv2.PluginTurnFrame{Payload: &harnessv2.PluginTurnFrame_TurnResult{TurnResult: nil}}
+}
+
+var handler = func(stream harnessv2.AgentHarness_RunTurnServer) error {
+	frame := turnErrorFrame()
+	return stream.Send(frame)
+}
+`,
+			violations: false,
+		},
+		{
 			name: "bound RunTurn stream Send method event send is rejected",
 			source: `package sample
 
@@ -436,6 +486,7 @@ func safeFrameHelpers(funcs map[string]*ast.FuncDecl) map[string]bool {
 func scanPluginStreamSends(pf parsedPluginFile, safeHelpers map[string]bool) []string {
 	var violations []string
 	directSendSelectors := make(map[token.Pos]bool)
+	directSendCalls := make(map[token.Pos]*ast.CallExpr)
 	ast.Inspect(pf.file, func(node ast.Node) bool {
 		call, ok := node.(*ast.CallExpr)
 		if !ok {
@@ -443,6 +494,7 @@ func scanPluginStreamSends(pf parsedPluginFile, safeHelpers map[string]bool) []s
 		}
 		if sel, selOK := call.Fun.(*ast.SelectorExpr); selOK && isSendMethod(sel.Sel.Name) {
 			directSendSelectors[sel.Pos()] = true
+			directSendCalls[call.Pos()] = call
 		}
 		return true
 	})
@@ -459,24 +511,49 @@ func scanPluginStreamSends(pf parsedPluginFile, safeHelpers map[string]bool) []s
 		violations = append(violations, pos.String()+": stream.Send/SendMsg referenced outside a direct send call (bypasses TurnForwarder.EmitEvent)")
 		return true
 	})
+	checkedCalls := make(map[token.Pos]bool)
+	validateScope := func(body *ast.BlockStmt) {
+		locals := functionLocalSafety(body, safeHelpers)
+		ast.Inspect(body, func(node ast.Node) bool {
+			if _, isLit := node.(*ast.FuncLit); isLit {
+				return false
+			}
+			call, ok := node.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if _, isDirect := directSendCalls[call.Pos()]; !isDirect {
+				return true
+			}
+			checkedCalls[call.Pos()] = true
+			if len(call.Args) == 0 || !safeNonEventExpr(call.Args[0], locals, safeHelpers) {
+				pos := pf.fset.Position(call.Pos())
+				violations = append(violations, pos.String()+": stream.Send sends PluginTurnFrame event directly (bypasses TurnForwarder.EmitEvent)")
+			}
+			return true
+		})
+	}
 	for _, decl := range pf.file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
 		if !ok || fn.Body == nil {
 			continue
 		}
-		locals := functionLocalSafety(fn.Body, safeHelpers)
-		ast.Inspect(fn.Body, func(node ast.Node) bool {
-			call, ok := node.(*ast.CallExpr)
-			if ok && len(call.Args) > 0 {
-				if sel, selOK := call.Fun.(*ast.SelectorExpr); selOK && isSendMethod(sel.Sel.Name) {
-					if !safeNonEventExpr(call.Args[0], locals, safeHelpers) {
-						pos := pf.fset.Position(call.Pos())
-						violations = append(violations, pos.String()+": stream.Send sends PluginTurnFrame event directly (bypasses TurnForwarder.EmitEvent)")
-					}
-				}
-			}
+		validateScope(fn.Body)
+	}
+	ast.Inspect(pf.file, func(node ast.Node) bool {
+		lit, ok := node.(*ast.FuncLit)
+		if !ok || lit.Body == nil {
 			return true
-		})
+		}
+		validateScope(lit.Body)
+		return true
+	})
+	for pos, call := range directSendCalls {
+		if checkedCalls[pos] {
+			continue
+		}
+		p := pf.fset.Position(call.Pos())
+		violations = append(violations, p.String()+": stream.Send/SendMsg direct call outside a validated function scope (bypasses TurnForwarder.EmitEvent)")
 	}
 	return violations
 }

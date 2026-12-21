@@ -171,3 +171,57 @@ async def test_issue146_claude_sdk_tool_producers_scrub_before_summary_cut():
     assert complete.text.endswith("...")
     assert "[REDACTED]" in shell.text
     assert "tail" in shell.text
+
+
+@pytest.mark.asyncio
+async def test_issue146_claude_generic_json_summary_scrubs_escaped_value_before_cap():
+    escaped = "leftpart\\middlepart\\rightpart999"
+    scrubber = Scrubber()
+    scrubber.register(escaped)
+    params = open_params(
+        provider=provider_config(bearer="sk-ant-secret"),
+        host_tools=[],
+        harness_options={},
+    )
+    resolution = resolve_auth(params, is_container_fn=lambda _store: True, environ={})
+    runtime = build_claude_runtime(params, resolution, "http://127.0.0.1:1/s/cap", scrubber=scrubber)
+    session = ClaudeAgentSession("sess-escaped-producer", params, runtime, scrubber=scrubber)
+    writer = _RecordingFrameWriter()
+    forwarder = AsyncTurnForwarder(
+        writer, scrubber=scrubber, max_field_bytes=MAX_EVENT_FIELD_BYTES
+    )
+    session._callbacks = _ForwarderTurnCallbacks(forwarder, scrubber)
+
+    padding = "x" * 370
+    payload = padding + escaped + " tail"
+    await session._emit_tool_start(
+        "tc-escaped", "mcp__custom__gateway_probe", {"payload": payload}
+    )
+    await session._emit_tool_complete(
+        "tc-escaped",
+        "mcp__custom__gateway_probe",
+        {"payload": payload},
+        succeeded=True,
+    )
+
+    events = [frame.event for frame in writer.frames if frame.WhichOneof("payload") == "event"]
+    start = next(
+        event
+        for event in events
+        if event.kind == harness_pb2.SESSION_EVENT_KIND_TOOL_EXECUTION_START
+    )
+    complete = next(
+        event
+        for event in events
+        if event.kind == harness_pb2.SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE
+    )
+
+    for text, limit in (
+        (start.text, TOOL_ARGUMENT_SUMMARY_MAX_CHARS),
+        (complete.text, TOOL_RESULT_SUMMARY_MAX_CHARS),
+    ):
+        assert len(text) <= limit
+        assert "[REDACTED]" in text
+        for fragment in ("leftpart", "middlepart", "rightpart"):
+            assert fragment not in text
+

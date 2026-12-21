@@ -416,11 +416,34 @@ def _one_line(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def _compact_json(value: Any) -> str:
+def _scrub_structured_value(value: Any, scrubber: Scrubber | None) -> Any:
+    if scrubber is None:
+        return value
+    if isinstance(value, str):
+        return scrubber.scrub(value)
+    if isinstance(value, Mapping):
+        return {
+            (scrubber.scrub(key) if isinstance(key, str) else key): _scrub_structured_value(
+                entry, scrubber
+            )
+            for key, entry in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_scrub_structured_value(entry, scrubber) for entry in value]
+    return value
+
+
+def _compact_json(value: Any, scrubber: Scrubber | None = None) -> str:
+    # Scrub string leaves before JSON escaping doubles backslashes, otherwise a
+    # registered literal containing an escaped character no longer matches.
+    safe_value = _scrub_structured_value(value, scrubber)
     try:
-        return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        encoded = json.dumps(
+            safe_value, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+        )
     except (TypeError, ValueError):
-        return str(value)
+        encoded = str(safe_value)
+    return scrubber.scrub(encoded) if scrubber is not None else encoded
 
 
 def _first_string(arguments: dict[str, Any], keys: tuple[str, ...]) -> str:
@@ -444,7 +467,7 @@ def tool_argument_summary(
         arguments = {}
     if not isinstance(arguments, dict):
         return _bounded_summary(
-            _compact_json(arguments), TOOL_ARGUMENT_SUMMARY_MAX_CHARS, scrubber
+            _compact_json(arguments, scrubber), TOOL_ARGUMENT_SUMMARY_MAX_CHARS, scrubber
         )
 
     display = tool_name or ""
@@ -465,48 +488,55 @@ def tool_argument_summary(
         summary = _first_string(arguments, ("description", "subagent_type", "prompt"))
 
     if not summary:
-        summary = _compact_json(arguments)
+        summary = _compact_json(arguments, scrubber)
     return _bounded_summary(summary, TOOL_ARGUMENT_SUMMARY_MAX_CHARS, scrubber)
 
 
-def tool_result_content_text(value: Any) -> str:
+def tool_result_content_text(value: Any, scrubber: Scrubber | None = None) -> str:
     """Flatten a tool result payload (str, dict, or content-block list) into plain text."""
     if value is None:
         return ""
     if isinstance(value, str):
-        return value
+        return scrubber.scrub(value) if scrubber is not None else value
     if isinstance(value, (bytes, bytearray)):
-        return bytes(value).decode("utf-8", errors="replace")
-    if isinstance(value, dict):
+        decoded = bytes(value).decode("utf-8", errors="replace")
+        return scrubber.scrub(decoded) if scrubber is not None else decoded
+    if isinstance(value, Mapping):
         for key in ("text", "stdout", "stderr", "content"):
             item = value.get(key)
             if isinstance(item, str):
-                return item
-        return _compact_json(value)
+                return scrubber.scrub(item) if scrubber is not None else item
+        return _compact_json(value, scrubber)
     if isinstance(value, (list, tuple)):
-        parts = [tool_result_content_text(item) for item in value]
+        parts = [tool_result_content_text(item, scrubber) for item in value]
         return "\n".join(part for part in parts if part)
-    return str(value)
+    rendered = str(value)
+    return scrubber.scrub(rendered) if scrubber is not None else rendered
 
 
-def bash_shell_output(value: Any) -> str:
+def bash_shell_output(value: Any, scrubber: Scrubber | None = None) -> str:
     """Extract combined stdout/stderr text from a Bash tool result payload."""
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         chunks = [
             value[key]
             for key in ("stdout", "stderr")
             if isinstance(value.get(key), str) and value.get(key)
         ]
         if chunks:
-            return "\n".join(chunks)
-    return tool_result_content_text(value)
+            joined = "\n".join(chunks)
+            return scrubber.scrub(joined) if scrubber is not None else joined
+    return tool_result_content_text(value, scrubber)
 
 
 def tool_result_summary(
     tool_name: str, value: Any, scrubber: Scrubber | None = None
 ) -> str:
     display = tool_name or ""
-    text = bash_shell_output(value) if display == "Bash" else tool_result_content_text(value)
+    text = (
+        bash_shell_output(value, scrubber)
+        if display == "Bash"
+        else tool_result_content_text(value, scrubber)
+    )
     if scrubber is not None:
         # Scrub the unbounded payload first so a credential crossing either the
         # raw bound or the preview cut cannot be truncated into a fragment.
@@ -1201,7 +1231,7 @@ class ClaudeAgentSession:
             arguments_json=self._hook_arguments_json(tool_name, tool_input),
         )
         if display == "Bash":
-            output = bash_shell_output(input_data.get("tool_response"))
+            output = bash_shell_output(input_data.get("tool_response"), self._scrubber)
             if output:
                 await callbacks.emit_event(
                     _tool_event(
@@ -1338,7 +1368,7 @@ class ClaudeAgentSession:
         )
         if name != "Bash" or not succeeded:
             return
-        output = bash_shell_output(result)
+        output = bash_shell_output(result, self._scrubber)
         if not output:
             return
         await callbacks.emit_event(
@@ -1694,7 +1724,7 @@ class ClaudeAgentSession:
             tool_name = str(getattr(block, "tool_name", "") or "")
             value = getattr(block, "content", None)
             is_error = bool(getattr(block, "is_error", False))
-            error_text = tool_result_content_text(value) or "tool failed"
+            error_text = tool_result_content_text(value, self._scrubber) or "tool failed"
             if tool_use_id not in host_ids:
                 # v2 forbids PreToolUse/PostToolUse for registered host tools.
                 await callbacks.post_tool_use(
