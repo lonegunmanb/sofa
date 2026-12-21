@@ -16,7 +16,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/tlcrunner"
 )
 
-const turnGateFormalTimeout = 10 * time.Minute
+const specgenFormalTimeout = 10 * time.Minute
 
 type turnGateReplacement struct {
 	old   string
@@ -99,7 +99,7 @@ var turnGateMutations = []turnGateMutation{
 	},
 }
 
-func requireTurnGateFormalPrereqs(t *testing.T) string {
+func requireSpecgenFormalPrereqs(t *testing.T) string {
 	t.Helper()
 	root, err := tlcrunner.FindRepoRoot()
 	if err != nil {
@@ -147,7 +147,7 @@ func mutateTurnGateFormalModel(t *testing.T, tla []byte, mutation turnGateMutati
 	return []byte(text)
 }
 
-func runTurnGateFormalModel(t *testing.T, root, modelName string, tla, cfg []byte) tlcrunner.Result {
+func runSpecgenFormalModel(t *testing.T, root, modelName string, tla, cfg []byte) tlcrunner.Result {
 	t.Helper()
 	dir := t.TempDir()
 	tlaPath := filepath.Join(dir, modelName+".tla")
@@ -158,7 +158,7 @@ func runTurnGateFormalModel(t *testing.T, root, modelName string, tla, cfg []byt
 	if err := os.WriteFile(cfgPath, cfg, 0o644); err != nil {
 		t.Fatalf("write %s.cfg: %v", modelName, err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), turnGateFormalTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), specgenFormalTimeout)
 	defer cancel()
 	runner := &tlcrunner.Runner{RepoRoot: root}
 	result, err := runner.Verify(ctx, tlcrunner.ModelArtifact{
@@ -203,9 +203,9 @@ func TestFormalTurnGate_GeneratedArtifactsMatchSpec(t *testing.T) {
 }
 
 func TestFormalTurnGate_Positive(t *testing.T) {
-	root := requireTurnGateFormalPrereqs(t)
+	root := requireSpecgenFormalPrereqs(t)
 	tla, cfg := renderTurnGateFormalModel(t, root)
-	result := runTurnGateFormalModel(t, root, "TurnGate", tla, cfg)
+	result := runSpecgenFormalModel(t, root, "TurnGate", tla, cfg)
 	if result.ExitCode != 0 {
 		t.Fatalf("TLC rejected the positive TurnGate model with exit code %d:\n%s%s",
 			result.ExitCode, result.Stdout, result.Stderr)
@@ -216,12 +216,12 @@ func TestFormalTurnGate_Positive(t *testing.T) {
 }
 
 func TestFormalTurnGate_NegativeControls(t *testing.T) {
-	root := requireTurnGateFormalPrereqs(t)
+	root := requireSpecgenFormalPrereqs(t)
 	tla, cfg := renderTurnGateFormalModel(t, root)
 	for _, mutation := range turnGateMutations {
 		t.Run(mutation.name, func(t *testing.T) {
 			mutated := mutateTurnGateFormalModel(t, tla, mutation)
-			result := runTurnGateFormalModel(t, root, "TurnGate", mutated, cfg)
+			result := runSpecgenFormalModel(t, root, "TurnGate", mutated, cfg)
 			if result.ExitCode == 0 {
 				t.Fatalf("TLC accepted mutation %q without a counterexample:\n%s",
 					mutation.name, result.Stdout)
