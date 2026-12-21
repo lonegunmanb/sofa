@@ -48,6 +48,30 @@ func validRecordIndex(records []CompletedRecord, idx int) bool {
 	return idx >= 0 && idx < len(records)
 }
 
+// RetainedKeys returns the retained completion keys in retention order,
+// oldest first. Each key matches the ActiveKey identity used for active slots.
+func (l CompletedLedger) RetainedKeys() []string {
+	if len(l.Records) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(l.Records))
+	if l.Limit > 0 && len(l.Records) >= l.Limit {
+		start := l.Next
+		if start < 0 || start >= len(l.Records) {
+			start = 0
+		}
+		for i := 0; i < len(l.Records); i++ {
+			rec := l.Records[(start+i)%len(l.Records)]
+			out = append(out, ActiveKey(rec.LeaseID, rec.Attempt))
+		}
+		return out
+	}
+	for _, rec := range l.Records {
+		out = append(out, ActiveKey(rec.LeaseID, rec.Attempt))
+	}
+	return out
+}
+
 // Clone returns a deep copy of the ledger.
 func (l CompletedLedger) Clone() CompletedLedger {
 	out := l

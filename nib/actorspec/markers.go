@@ -198,6 +198,12 @@ func MapDelete[K cmp.Ordered, V any](m *map[K]V, key K, absent V) {}
 // of clobbering each other.
 func MapSet[K cmp.Ordered, V any](m *map[K]V, key K, val V) {}
 
+// MapReset declares a whole-map reset. The generator lowers it to one
+// actorrt.MapReset in Go and one total zero-function assignment in TLA+ so a
+// rotation clears a large epoch history in linear time instead of one
+// persistent map clone per deleted key.
+func MapReset[K cmp.Ordered, V any](m *map[K]V) {}
+
 // Implies is the TLA+ `=>` operator used by Inv_* and Live_* predicates.
 func Implies(lhs, rhs bool) bool { return !lhs || rhs }
 

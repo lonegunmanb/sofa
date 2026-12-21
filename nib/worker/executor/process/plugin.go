@@ -268,6 +268,9 @@ func (p *pluginInstance) handshake(ctx context.Context, timeout time.Duration) (
 }
 
 func (p *pluginInstance) classifyHandshakeError(err error) error {
+	if p.exited.Load() {
+		return p.exitError()
+	}
 	if status.Code(err) != codes.Unavailable {
 		return err
 	}
