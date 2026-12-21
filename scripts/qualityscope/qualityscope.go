@@ -4,6 +4,79 @@ package qualityscope
 
 import "strings"
 
+// PureGoEnv returns env with CGO_ENABLED=0 so go list, lint, vet, build,
+// deadcode, and test invocations share a single Go build cache.
+func PureGoEnv(env []string) []string {
+	out := make([]string, 0, len(env)+1)
+	replaced := false
+	for _, kv := range env {
+		k, _, ok := strings.Cut(kv, "=")
+		if ok && strings.EqualFold(k, "CGO_ENABLED") {
+			if !replaced {
+				out = append(out, "CGO_ENABLED=0")
+				replaced = true
+			}
+			continue
+		}
+		out = append(out, kv)
+	}
+	if !replaced {
+		out = append(out, "CGO_ENABLED=0")
+	}
+	return out
+}
+
+// BoundaryEnv returns env with CGO_ENABLED restored to the caller's host
+// value so boundary analysis still sees cgo-tagged files while lint, vet,
+// build, deadcode, and tests share a CGO_ENABLED=0 build cache. When the host
+// did not set CGO_ENABLED, the variable is removed so Go's native default
+// applies.
+func BoundaryEnv(env, hostEnv []string) []string {
+	hostValue, hostSet := lookupEnv(hostEnv, "CGO_ENABLED")
+	out := make([]string, 0, len(env)+1)
+	replaced := false
+	for _, kv := range env {
+		k, _, ok := strings.Cut(kv, "=")
+		if ok && strings.EqualFold(k, "CGO_ENABLED") {
+			if hostSet && !replaced {
+				out = append(out, "CGO_ENABLED="+hostValue)
+				replaced = true
+			}
+			continue
+		}
+		out = append(out, kv)
+	}
+	if hostSet && !replaced {
+		out = append(out, "CGO_ENABLED="+hostValue)
+	}
+	return out
+}
+
+func lookupEnv(env []string, key string) (string, bool) {
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok && strings.EqualFold(k, key) {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+// OverlapChecks describes whole-program checks that can run concurrently with
+// go test instead of blocking the lint/vet/build stage.
+type OverlapChecks struct {
+	NibBoundary bool
+	Deadcode    bool
+}
+
+// PlanOverlapChecks selects which whole-program checks overlap go test.
+func PlanOverlapChecks(full, nibTriggered, hasNib bool) OverlapChecks {
+	return OverlapChecks{
+		NibBoundary: hasNib && (full || nibTriggered),
+		Deadcode:    true,
+	}
+}
+
 // Selection describes the checks and candidate root directories implied by
 // changed workspace files before existence checks and reverse-dependency
 // expansion.
