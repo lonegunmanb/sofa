@@ -121,6 +121,11 @@ def _sanitize_proto_strings(message: Any) -> Any:
     return message
 
 
+# Bound plain-text SessionEvent fields at the TurnForwarder choke point after
+# secrets are scrubbed (matches the backend's tool output budget).
+MAX_EVENT_FIELD_BYTES = 16384
+
+
 @dataclass
 class _ManagedSession:
     session_id: str
@@ -132,6 +137,15 @@ class _ManagedSession:
     active_turn_id: str = ""
     pending_abort_turn_id: str = ""
     aborted: bool = False
+    scrubber: Scrubber | None = None
+
+
+def _session_scrubber(backend_session: Any, fallback: Scrubber) -> Scrubber:
+    for attr in ("_scrubber", "scrubber"):
+        candidate = getattr(backend_session, attr, None)
+        if candidate is not None:
+            return candidate
+    return fallback
 
 
 class _ForwarderTurnCallbacks:
@@ -327,6 +341,7 @@ class AgentHarnessServicer(BaseHarnessServicer):
             backend_session=backend_session,
             host_tool_names={spec.name for spec in params.host_tools},
             host_tool_namespace=params.host_tool_namespace,
+            scrubber=_session_scrubber(backend_session, self._scrubber),
         )
         return harness_pb2.OpenSessionResponse(session_id=sanitize_utf8(sess_id), resumed=resumed)
 
@@ -414,7 +429,9 @@ class AgentHarnessServicer(BaseHarnessServicer):
                         error=detail,
                     )
                     return
-                callbacks = _ForwarderTurnCallbacks(forwarder, self._scrubber)
+                callbacks = _ForwarderTurnCallbacks(
+                    forwarder, session.scrubber or self._scrubber
+                )
                 run_task = asyncio.create_task(
                     session.backend_session.run_turn(start_req.turn_id, start_req.prompt, callbacks)
                 )
@@ -483,6 +500,8 @@ class AgentHarnessServicer(BaseHarnessServicer):
                 host_tool_namespace=session.host_tool_namespace,
                 on_start_turn=_on_start_turn,
                 pre_flush_hook=_drain_backend_observations,
+                scrubber=session.scrubber or self._scrubber,
+                max_field_bytes=MAX_EVENT_FIELD_BYTES,
             )
             forwarder_holder.append(forwarder)
 

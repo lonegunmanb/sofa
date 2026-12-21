@@ -10,6 +10,10 @@ import (
 // observability text before it crosses the harness boundary.
 const redactedValue = "[REDACTED]"
 
+// maxEventFieldBytes bounds plain-text outbound SessionEvent fields at the
+// TurnForwarder choke point after secrets have been scrubbed.
+const maxEventFieldBytes = 8192
+
 // credentialShapePatterns mirror the official harness plugins' token shapes.
 // They are deliberately credential-shaped, never generic word matching, so
 // ordinary command output stays readable.

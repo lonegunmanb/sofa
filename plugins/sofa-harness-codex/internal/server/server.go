@@ -510,6 +510,9 @@ func (s *Server) RunTurn(stream harnessv2.AgentHarness_RunTurnServer) error {
 			harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404, "unknown session %q", start.GetSessionId()))
 		return nil
 	}
+	if sess.scrubber != nil {
+		forwarder.SetEventScrubber(sess.scrubber, maxEventFieldBytes)
+	}
 
 	if err := sess.acquireTurn(stream.Context()); err != nil {
 		finishTurnWithError(forwarder, start.GetTurnId(), contextErrorDetail(err))

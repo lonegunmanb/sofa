@@ -572,6 +572,9 @@ func (s *Server) RunTurn(stream harnessv2.AgentHarness_RunTurnServer) error {
 			Message:        fmt.Sprintf("session %q not found", startReq.GetSessionId()),
 		}))
 	}
+	if managed.scrubber != nil {
+		forwarder.SetEventScrubber(managed.scrubber, maxEventFieldBytes)
+	}
 
 	managed.turnMu.Lock()
 	defer managed.turnMu.Unlock()
