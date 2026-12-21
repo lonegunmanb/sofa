@@ -141,6 +141,22 @@
       "artifact_sha256": "4e073bb52bc38c8383dbc0e95dfe0605dd3db08696f00c638c55bf44657d1778",
       "distinct_states": 237
     },
+    "TaskWorkerCluster": {
+      "kind": "compose",
+      "actors": [
+        "TaskActor",
+        "TaskWorkerActor"
+      ],
+      "source_specs": [
+        "contracts/actors/task_spec.go",
+        "contracts/actors/task_worker_compose.go",
+        "nib/contracts/workerstate/worker_state_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/TaskWorkerCluster.tla",
+      "cfg_file": "verification/tla/generated/TaskWorkerCluster.cfg",
+      "artifact_sha256": "a3c5b85c2faac35e846a9159eeb84386761042656917d9281fe4710f6f64bcea",
+      "distinct_states": 196952
+    },
     "TurnGate": {
       "kind": "single",
       "actors": [

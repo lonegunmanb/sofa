@@ -19,6 +19,7 @@ const (
 	ComposePatternMergeRegistry  ComposePattern = "merge_registry"
 	ComposePatternTaskRegistry   ComposePattern = "task_registry"
 	ComposePatternControllerTask ComposePattern = "controller_task"
+	ComposePatternTaskWorker     ComposePattern = "task_worker"
 )
 
 // ComposeClock is the optional discrete logical clock a cluster model advances.
@@ -89,6 +90,7 @@ type composePatternSpec struct {
 	transientPolicy    map[string]bool
 	requiredReplies    map[string][]string
 	requiredSets       []string
+	exactSets          map[string][]string
 	requiredBounds     []string
 	requiresTickets    bool
 	requiresTicketSet  bool
@@ -113,6 +115,7 @@ var composePatternNames = map[string]ComposePattern{
 	"MergeRegistryCluster": ComposePatternMergeRegistry,
 	"TaskRegistryCluster":  ComposePatternTaskRegistry,
 	"ControllerTask":       ComposePatternControllerTask,
+	"TaskWorkerCluster":    ComposePatternTaskWorker,
 }
 
 var (
@@ -226,6 +229,43 @@ var composePatternSpecs = map[ComposePattern]composePatternSpec{
 		clockPolicy:    composeClockRequired,
 		invariants:     []string{"TypeOK", "ClusterInv_NoResurrectionAfterCancel", "ClusterInv_NoDuplicateExecutionOnReauthorization"},
 	},
+	ComposePatternTaskWorker: {
+		template:    taskWorkerModuleTemplate,
+		requiredOps: []string{"StartTask", "PauseTask", "AbortTask", "StartExecution", "Checkpoint", "CompleteTask", "WaitForHuman"},
+		allowedOps:  []string{"StartTask", "PauseTask", "AbortTask", "StartExecution", "Checkpoint", "CompleteTask", "WaitForHuman"},
+		requiredDirections: map[string]composeEdge{
+			"StartTask":      {From: "TaskActor", To: "TaskWorkerActor"},
+			"PauseTask":      {From: "TaskActor", To: "TaskWorkerActor"},
+			"AbortTask":      {From: "TaskActor", To: "TaskWorkerActor"},
+			"StartExecution": {From: "TaskWorkerActor", To: "TaskActor"},
+			"Checkpoint":     {From: "TaskWorkerActor", To: "TaskActor"},
+			"CompleteTask":   {From: "TaskWorkerActor", To: "TaskActor"},
+			"WaitForHuman":   {From: "TaskWorkerActor", To: "TaskActor"},
+		},
+		transientPolicy: map[string]bool{
+			"StartTask": false, "PauseTask": false, "AbortTask": false,
+			"StartExecution": false, "Checkpoint": false, "CompleteTask": false, "WaitForHuman": false,
+		},
+		requiredReplies: map[string][]string{
+			"StartTask": {"Accepted", "Duplicate", "Stale"},
+		},
+		requiredSets: []string{"Attempts", "Processes"},
+		exactSets: map[string][]string{
+			"Attempts":  {"a1", "a2"},
+			"Processes": {"p1", "p2"},
+		},
+		clockPolicy: composeClockForbidden,
+		invariants: []string{
+			"TypeOK",
+			"ClusterInv_AtMostOneLiveAttempt",
+			"ClusterInv_TerminalImmutable",
+			"ClusterInv_WaitingAndPausedProtected",
+			"ClusterInv_ReleaseObligationPreserved",
+		},
+		properties: []string{
+			"ClusterLive_PauseAndTerminalConverge",
+		},
+	},
 }
 
 // GenerateCompose renders one cross-actor cluster module from the generic
@@ -301,13 +341,13 @@ func (u *ComposeUnit) resolveComposePattern() (ComposePattern, error) {
 	if raw := strings.TrimSpace(u.Pattern); raw != "" {
 		pattern := ComposePattern(raw)
 		if _, ok := composePatternSpecs[pattern]; !ok {
-			return "", fmt.Errorf("//sofa:compose pattern=%q is not supported (want merge_registry, task_registry, controller_task)", raw)
+			return "", fmt.Errorf("//sofa:compose pattern=%q is not supported (want merge_registry, task_registry, controller_task, task_worker)", raw)
 		}
 		return pattern, nil
 	}
 	pattern, ok := composePatternNames[u.Name]
 	if !ok {
-		return "", fmt.Errorf("//sofa:compose name=%q does not map to a supported composition pattern (want MergeRegistryCluster, TaskRegistryCluster, ControllerTask or an explicit pattern=)", u.Name)
+		return "", fmt.Errorf("//sofa:compose name=%q does not map to a supported composition pattern (want MergeRegistryCluster, TaskRegistryCluster, ControllerTask, TaskWorkerCluster or an explicit pattern=)", u.Name)
 	}
 	return pattern, nil
 }
@@ -361,6 +401,9 @@ func (t *ComposeTopology) validateProjection(spec composePatternSpec) error {
 			return err
 		}
 	}
+	if err := t.validateExactSets(spec); err != nil {
+		return err
+	}
 	for _, name := range spec.requiredBounds {
 		if _, err := t.modelBound(name); err != nil {
 			return err
@@ -381,6 +424,46 @@ func (t *ComposeTopology) validateProjection(spec composePatternSpec) error {
 		return fmt.Errorf("MaxQueue = %d cannot hold the %d declared tickets", maxQueue, len(tickets.Values))
 	}
 	return nil
+}
+
+// validateExactSets pins patterns whose template hardcodes canonical elements
+// to the exact declared finite-set values, order-insensitively. Other patterns
+// leave their set projections free within the template's symbolic ranges.
+func (t *ComposeTopology) validateExactSets(spec composePatternSpec) error {
+	names := make([]string, 0, len(spec.exactSets))
+	for name := range spec.exactSets {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		set, err := t.modelSet(name)
+		if err != nil {
+			return err
+		}
+		want := spec.exactSets[name]
+		if !sameStringMembers(set.Values, want) {
+			return fmt.Errorf("//tla:model_set %s for pattern %s must declare exactly {%s}, got {%s}",
+				name, t.Pattern, strings.Join(want, ", "), strings.Join(set.Values, ", "))
+		}
+	}
+	return nil
+}
+
+func sameStringMembers(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	counts := make(map[string]int, len(want))
+	for _, value := range want {
+		counts[value]++
+	}
+	for _, value := range got {
+		if counts[value] == 0 {
+			return false
+		}
+		counts[value]--
+	}
+	return true
 }
 
 // validateProjectionSymbols rejects a finite-projection declaration whose name
