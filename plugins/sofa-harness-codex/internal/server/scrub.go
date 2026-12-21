@@ -1,9 +1,13 @@
 package server
 
 import (
+	"encoding/json"
 	"regexp"
 	"sort"
 	"strings"
+
+	nibsdk "github.com/lonegunmanb/nib/sdk/go"
+	"github.com/lonegunmanb/sofa-harness-codex/internal/appserver"
 )
 
 // redactedValue is the placeholder substituted for credentials in tool
@@ -106,4 +110,47 @@ func (s *session) scrubBytes(raw []byte) []byte {
 		return raw
 	}
 	return []byte(s.scrubber.Scrub(string(raw)))
+}
+
+// scrubThreadItem scrubs every observable field on a thread item BEFORE any
+// helper truncates it, so a credential that straddles a truncation boundary
+// cannot leave a partial secret behind. JSON payload fields use value-only
+// scrubbing so their wire shape stays valid JSON.
+func (s *session) scrubThreadItem(item *appserver.ThreadItem) {
+	if s == nil || s.scrubber == nil || item == nil {
+		return
+	}
+	item.Text = s.scrubText(item.Text)
+	item.Cwd = s.scrubText(item.Cwd)
+	item.ErrMsg = s.scrubText(item.ErrMsg)
+	if item.Summary != nil {
+		summary := make([]string, len(*item.Summary))
+		for i, part := range *item.Summary {
+			summary[i] = s.scrubText(part)
+		}
+		item.Summary = &summary
+	}
+	if item.Content != nil {
+		content := make([]string, len(*item.Content))
+		for i, part := range *item.Content {
+			content[i] = s.scrubText(part)
+		}
+		item.Content = &content
+	}
+	item.Command = scrubRawJSONField(s.scrubber, item.Command)
+	item.Changes = scrubRawJSONField(s.scrubber, item.Changes)
+	item.Arguments = scrubRawJSONField(s.scrubber, item.Arguments)
+	item.Output = scrubRawJSONField(s.scrubber, item.Output)
+	item.Error = scrubRawJSONField(s.scrubber, item.Error)
+	if item.AggregatedOutput != nil {
+		aggregate := s.scrubText(*item.AggregatedOutput)
+		item.AggregatedOutput = &aggregate
+	}
+}
+
+func scrubRawJSONField(scrubber *secretScrubber, raw json.RawMessage) json.RawMessage {
+	if scrubber == nil || len(raw) == 0 {
+		return raw
+	}
+	return json.RawMessage(nibsdk.ScrubJSONValueOnly(scrubber, string(raw)))
 }
