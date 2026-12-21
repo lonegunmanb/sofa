@@ -161,6 +161,102 @@ func run(stream interface{ Send(*harnessv2.PluginTurnFrame) error }) error {
 			violations: false,
 		},
 		{
+			name: "alias-mutated event payload send of original frame is rejected",
+			source: `package sample
+
+func run(stream interface{ Send(*harnessv2.PluginTurnFrame) error }) error {
+	frame := &harnessv2.PluginTurnFrame{}
+	alias := frame
+	alias.Payload = &harnessv2.PluginTurnFrame_Event{Event: nil}
+	return stream.Send(frame)
+}
+`,
+			violations: true,
+		},
+		{
+			name: "alias-mutated event payload send of alias is rejected",
+			source: `package sample
+
+func run(stream interface{ Send(*harnessv2.PluginTurnFrame) error }) error {
+	frame := &harnessv2.PluginTurnFrame{}
+	alias := frame
+	alias.Payload = &harnessv2.PluginTurnFrame_Event{Event: nil}
+	return stream.Send(alias)
+}
+`,
+			violations: true,
+		},
+		{
+			name: "conditionally alias-mutated event payload is rejected",
+			source: `package sample
+
+func run(stream interface{ Send(*harnessv2.PluginTurnFrame) error }, cond bool) error {
+	frame := &harnessv2.PluginTurnFrame{}
+	alias := frame
+	if cond {
+		alias.Payload = &harnessv2.PluginTurnFrame_Event{Event: nil}
+	}
+	return stream.Send(frame)
+}
+`,
+			violations: true,
+		},
+		{
+			name: "frame mutated through pointer alias is rejected",
+			source: `package sample
+
+func run(stream interface{ Send(*harnessv2.PluginTurnFrame) error }) error {
+	frame := &harnessv2.PluginTurnFrame{}
+	ptr := &frame
+	(*ptr).Payload = &harnessv2.PluginTurnFrame_Event{Event: nil}
+	return stream.Send(frame)
+}
+`,
+			violations: true,
+		},
+		{
+			name: "frame mutated through helper call is rejected",
+			source: `package sample
+
+func mutate(frame *harnessv2.PluginTurnFrame) {
+	frame.Payload = &harnessv2.PluginTurnFrame_Event{Event: nil}
+}
+
+func run(stream interface{ Send(*harnessv2.PluginTurnFrame) error }) error {
+	frame := &harnessv2.PluginTurnFrame{}
+	mutate(frame)
+	return stream.Send(frame)
+}
+`,
+			violations: true,
+		},
+		{
+			name: "frame stored in slice is rejected",
+			source: `package sample
+
+func run(stream interface{ Send(*harnessv2.PluginTurnFrame) error }) error {
+	frame := &harnessv2.PluginTurnFrame{}
+	frames := []*harnessv2.PluginTurnFrame{frame}
+	frames[0].Payload = &harnessv2.PluginTurnFrame_Event{Event: nil}
+	return stream.Send(frame)
+}
+`,
+			violations: true,
+		},
+		{
+			name: "aliased turn result payload is allowed",
+			source: `package sample
+
+func run(stream interface{ Send(*harnessv2.PluginTurnFrame) error }) error {
+	frame := &harnessv2.PluginTurnFrame{}
+	alias := frame
+	alias.Payload = &harnessv2.PluginTurnFrame_TurnResult{TurnResult: nil}
+	return stream.Send(frame)
+}
+`,
+			violations: false,
+		},
+		{
 			name: "safe terminal response helper is allowed",
 			source: `package sample
 
@@ -385,7 +481,29 @@ func functionLocalSafety(body *ast.BlockStmt, safeHelpers map[string]bool) map[s
 	sort.SliceStable(assignments, func(i, j int) bool {
 		return assignments[i].pos < assignments[j].pos
 	})
+	groups := collectLocalAliasGroups(assignments)
 	locals := make(map[string]bool)
+	updateGroup := func(name string, safe bool) {
+		members := groups[name]
+		if len(members) == 0 {
+			members = []string{name}
+		}
+		for _, member := range members {
+			if previous, seen := locals[member]; seen {
+				locals[member] = previous && safe
+			} else {
+				locals[member] = safe
+			}
+		}
+	}
+	localNames := make(map[string]bool)
+	for _, assignment := range assignments {
+		for _, name := range assignment.names {
+			if name != "" && name != "_" {
+				localNames[name] = true
+			}
+		}
+	}
 	for _, assignment := range assignments {
 		for i, name := range assignment.names {
 			if name == "_" || name == "" {
@@ -406,14 +524,169 @@ func functionLocalSafety(body *ast.BlockStmt, safeHelpers map[string]bool) map[s
 					safe = safeNonEventExpr(assignment.values[0], locals, safeHelpers)
 				}
 			}
-			if previous, seen := locals[name]; seen {
-				locals[name] = previous && safe
-			} else {
-				locals[name] = safe
+			updateGroup(name, safe)
+		}
+	}
+	// Fail closed when a local frame can be mutated through another reference:
+	// aliases, address-of, escaping calls, or container stores.
+	for name := range collectEscapedLocals(body, localNames) {
+		updateGroup(name, false)
+	}
+	return locals
+}
+
+func collectLocalAliasGroups(assignments []localAssignment) map[string][]string {
+	parent := make(map[string]string)
+	var find func(string) string
+	find = func(name string) string {
+		p, ok := parent[name]
+		if !ok || p == name {
+			parent[name] = name
+			return name
+		}
+		root := find(p)
+		parent[name] = root
+		return root
+	}
+	union := func(a, b string) {
+		rootA, rootB := find(a), find(b)
+		if rootA != rootB {
+			parent[rootB] = rootA
+		}
+	}
+	for _, assignment := range assignments {
+		for i, name := range assignment.names {
+			if name == "" || name == "_" {
+				continue
+			}
+			find(name)
+			if i < len(assignment.fields) && assignment.fields[i] != "" {
+				continue
+			}
+			var value ast.Expr
+			switch {
+			case i < len(assignment.values):
+				value = assignment.values[i]
+			case len(assignment.values) == 1:
+				value = assignment.values[0]
+			}
+			if source := aliasSourceIdent(value); source != nil && source.Name != "_" && source.Name != "nil" {
+				union(name, source.Name)
 			}
 		}
 	}
-	return locals
+	byRoot := make(map[string][]string)
+	for name := range parent {
+		root := find(name)
+		byRoot[root] = append(byRoot[root], name)
+	}
+	groups := make(map[string][]string, len(parent))
+	for _, members := range byRoot {
+		for _, name := range members {
+			groups[name] = members
+		}
+	}
+	return groups
+}
+
+func aliasSourceIdent(expr ast.Expr) *ast.Ident {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return e
+	case *ast.ParenExpr:
+		return aliasSourceIdent(e.X)
+	case *ast.UnaryExpr:
+		if e.Op == token.AND || e.Op == token.MUL {
+			return aliasSourceIdent(e.X)
+		}
+	}
+	return nil
+}
+
+func collectEscapedLocals(body *ast.BlockStmt, localNames map[string]bool) map[string]bool {
+	escaped := make(map[string]bool)
+	mark := func(expr ast.Expr) {
+		if expr == nil {
+			return
+		}
+		ast.Inspect(expr, func(node ast.Node) bool {
+			if ident, ok := node.(*ast.Ident); ok && localNames[ident.Name] {
+				escaped[ident.Name] = true
+			}
+			return true
+		})
+	}
+	ast.Inspect(body, func(node ast.Node) bool {
+		switch n := node.(type) {
+		case *ast.CallExpr:
+			if isAllowedSendCall(n) {
+				return false
+			}
+			if sel, ok := n.Fun.(*ast.SelectorExpr); ok {
+				mark(sel.X)
+			}
+			for _, arg := range n.Args {
+				mark(arg)
+			}
+		case *ast.UnaryExpr:
+			if n.Op == token.AND {
+				mark(n.X)
+			}
+		case *ast.CompositeLit:
+			for _, elt := range n.Elts {
+				mark(elt)
+			}
+		case *ast.AssignStmt:
+			if len(n.Rhs) == len(n.Lhs) {
+				for i, value := range n.Rhs {
+					if _, ok := n.Lhs[i].(*ast.Ident); ok && isPlainAliasExpr(value) {
+						continue
+					}
+					mark(value)
+				}
+			} else {
+				for _, value := range n.Rhs {
+					mark(value)
+				}
+			}
+		case *ast.ValueSpec:
+			if len(n.Values) == len(n.Names) {
+				for _, value := range n.Values {
+					if isPlainAliasExpr(value) {
+						continue
+					}
+					mark(value)
+				}
+			} else {
+				for _, value := range n.Values {
+					mark(value)
+				}
+			}
+		}
+		return true
+	})
+	return escaped
+}
+
+func isAllowedSendCall(call *ast.CallExpr) bool {
+	if len(call.Args) != 1 {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || !isSendMethod(sel.Sel.Name) {
+		return false
+	}
+	return isPlainAliasExpr(call.Args[0])
+}
+
+func isPlainAliasExpr(expr ast.Expr) bool {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return true
+	case *ast.ParenExpr:
+		return isPlainAliasExpr(e.X)
+	}
+	return false
 }
 
 func collectLocalAssignments(body *ast.BlockStmt) []localAssignment {
