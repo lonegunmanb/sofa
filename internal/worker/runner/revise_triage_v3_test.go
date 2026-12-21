@@ -93,6 +93,19 @@ func TestBuildReviseTriagePrompt_AntiPedanticCalibration(t *testing.T) {
 	} {
 		require.Contains(t, prompt, want)
 	}
+
+	// 5. Independent trigger-realism evaluation even for QC security/leak/bypass labels.
+	for _, want := range []string{
+		`even when QC labels a finding as "security", "credential leak", or "bypass", you MUST NOT reflexively accept it as a blocker`,
+		"independently evaluate whether the trigger precondition is realistic in production",
+		"GODEBUG=http2debug=2",
+		"stdlib internal diagnostic loggers on malformed wire frames",
+		"unrelated non-secret configuration fields (e.g. timeout/duration env vars)",
+		"tricking internal unit-test AST/static guard helpers (e.g. relying on `os.ReadDir` filename sort order or intentional name shadowing)",
+		"Keep keep_blocker for genuine production security, authz/ACL bypass, real credential leaks in normal logging/error/proxy paths, or real redact-before-truncate violations",
+	} {
+		require.Contains(t, prompt, want)
+	}
 }
 
 func TestBuildReviseTriagePrompt_V3CapsEscapesAndUTF8Safety(t *testing.T) {
