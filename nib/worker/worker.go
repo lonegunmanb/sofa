@@ -13,6 +13,8 @@ import (
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
+	"github.com/lonegunmanb/sofa/nib/worker/gen/workerstate"
+	domain "github.com/lonegunmanb/sofa/nib/worker/gen/workerstate/domain"
 	"github.com/lonegunmanb/sofa/nib/worker/secrets"
 )
 
@@ -30,6 +32,52 @@ func NewTaskWorker(opts Options) (*TaskWorker, error) {
 	if opts.Tasks == nil {
 		return nil, ErrNoTaskClient
 	}
+	taints, processID, appID, err := normalizeWorkerOptions(&opts)
+	if err != nil {
+		return nil, err
+	}
+	llmProxy, err := newLLMProxyManager(opts.SecretResolver, opts.LLMProxy)
+	if err != nil {
+		return nil, err
+	}
+	sidecar := opts.SidecarManager
+	if sidecar == nil {
+		sidecar = NewSidecarManager(SidecarManagerOptions{
+			Opener:    opts.SidecarOpener,
+			EventSink: opts.SidecarEventSink,
+		})
+	}
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	epochCtx, epochCancel := context.WithCancel(runCtx)
+	sm, err := workerstate.NewMachine(processID, opts.Capacity.MaxConcurrency, opts.LedgerLimit)
+	if err != nil {
+		epochCancel()
+		cancelRun()
+		return nil, err
+	}
+	return &TaskWorker{
+		opts:          opts,
+		processID:     processID,
+		appID:         appID,
+		taints:        taints,
+		executors:     opts.Executors,
+		active:        make(map[string]*activeTask),
+		stateMachine:  sm,
+		epochCtx:      epochCtx,
+		epochCancel:   epochCancel,
+		pauseHandoffs: newPauseHandoffLedger(defaultPauseHandoffLedgerLimit),
+		heartbeat:     opts.HeartbeatInterval,
+		runCtx:        runCtx,
+		cancelRun:     cancelRun,
+		stopCh:        make(chan struct{}),
+		llmProxy:      llmProxy,
+		devices:       devicehealth.Clone(opts.Capacity.Devices),
+		registered:    make(chan struct{}),
+		sidecar:       sidecar,
+	}, nil
+}
+
+func normalizeWorkerOptions(opts *Options) ([]string, string, string, error) {
 	if opts.TaskEventSink == nil {
 		if sink, ok := opts.Tasks.(TaskEventSink); ok {
 			opts.TaskEventSink = sink
@@ -43,7 +91,7 @@ func NewTaskWorker(opts Options) (*TaskWorker, error) {
 	}
 	taints, err := model.NormalizeTaints(opts.Taints)
 	if err != nil {
-		return nil, err
+		return nil, "", "", err
 	}
 	processID := strings.TrimSpace(opts.ProcessID)
 	if processID == "" {
@@ -64,39 +112,20 @@ func NewTaskWorker(opts Options) (*TaskWorker, error) {
 	if opts.Clock == nil {
 		opts.Clock = func() time.Time { return time.Now().UTC() }
 	}
-	llmProxy, err := newLLMProxyManager(opts.SecretResolver, opts.LLMProxy)
-	if err != nil {
-		return nil, err
-	}
 	if opts.DeviceHealthInterval <= 0 {
 		opts.DeviceHealthInterval = DefaultDeviceHealthInterval
 	}
-	sidecar := opts.SidecarManager
-	if sidecar == nil {
-		sidecar = NewSidecarManager(SidecarManagerOptions{
-			Opener:    opts.SidecarOpener,
-			EventSink: opts.SidecarEventSink,
-		})
-	}
-	runCtx, cancelRun := context.WithCancel(context.Background())
-	return &TaskWorker{
-		opts:          opts,
-		processID:     processID,
-		appID:         appID,
-		taints:        taints,
-		executors:     opts.Executors,
-		active:        make(map[string]*activeTask),
-		completed:     newAssignmentLedger(defaultAssignmentLedgerLimit),
-		pauseHandoffs: newPauseHandoffLedger(defaultPauseHandoffLedgerLimit),
-		heartbeat:     opts.HeartbeatInterval,
-		runCtx:        runCtx,
-		cancelRun:     cancelRun,
-		stopCh:        make(chan struct{}),
-		llmProxy:      llmProxy,
-		devices:       devicehealth.Clone(opts.Capacity.Devices),
-		registered:    make(chan struct{}),
-		sidecar:       sidecar,
-	}, nil
+	return taints, processID, appID, nil
+}
+
+// closeStateMachine releases the in-memory state machine. It MUST be called
+// strictly outside w.mu because Machine.Close waits for in-flight turns.
+func (w *TaskWorker) closeStateMachine() {
+	w.closeSMOnce.Do(func() {
+		if w.stateMachine != nil {
+			w.stateMachine.Close()
+		}
+	})
 }
 
 const (
@@ -210,7 +239,9 @@ func (w *TaskWorker) registerRequestLocked() *registry.RegisterProcessReq {
 // Start registers the worker and runs its heartbeat loop until ctx is cancelled.
 func (w *TaskWorker) Start(ctx context.Context) error {
 	if _, err := w.RegisterOnce(ctx); err != nil {
+		w.markStopping()
 		w.closeExecutors()
+		w.closeStateMachine()
 		return err
 	}
 	loopCtx, loopCancel := context.WithCancel(ctx)
@@ -236,12 +267,14 @@ func (w *TaskWorker) Start(ctx context.Context) error {
 			w.stopActive(false)
 			w.closeLLMProxy()
 			w.closeExecutors()
+			w.closeStateMachine()
 			return nil
 		case <-w.stopCh:
 			timer.Stop()
 			w.stopActive(false)
 			w.closeLLMProxy()
 			w.closeExecutors()
+			w.closeStateMachine()
 			return nil
 		case <-timer.C:
 			if err := w.heartbeatOnce(ctx); err != nil {
@@ -254,6 +287,7 @@ func (w *TaskWorker) Start(ctx context.Context) error {
 // Stop cancels the worker and aborts all in-flight tasks without completing them.
 func (w *TaskWorker) Stop() {
 	w.stopOnce.Do(func() {
+		w.markStopping()
 		w.cancelRun()
 		close(w.stopCh)
 		w.stopActive(true)
@@ -262,6 +296,7 @@ func (w *TaskWorker) Stop() {
 		}
 		w.closeLLMProxy()
 		w.closeExecutors()
+		w.closeStateMachine()
 	})
 }
 
@@ -319,44 +354,85 @@ func (w *TaskWorker) closeExecutors() {
 }
 
 func (w *TaskWorker) selfFence(ctx context.Context, authoritativeTaints []string, known bool) error {
+	newID := uuid.NewString()
 	w.mu.Lock()
+	resp, err := w.stateMachine.OnSelfFenceRotate(context.Background(), &domain.SelfFenceRotateReq{NewProcessID: newID})
+	if err != nil || resp == nil || resp.Outcome != domain.RotateApplied {
+		w.mu.Unlock()
+		return err
+	}
 	oldID := w.processID
-	w.fenceActiveLocked()
-	w.completed.reset()
+	w.processID = newID
+	oldEpochCancel := w.epochCancel
+	w.epochCtx, w.epochCancel = context.WithCancel(w.runCtx)
+	snaps := make([]handleStopSnapshot, 0, len(w.active))
+	for _, act := range w.active {
+		act.fenced = true
+		snaps = append(snaps, handleStopSnapshot{
+			act:       act,
+			proxy:     act.proxy,
+			reserving: act.phase == domain.PhaseReserving,
+		})
+	}
+	clear(w.active)
 	w.pauseHandoffs.reset()
-	w.processID = uuid.NewString()
-	newID := w.processID
 	if known {
 		w.taints = append([]string(nil), authoritativeTaints...)
 	}
 	w.mu.Unlock()
+
+	// Everything below runs strictly outside w.mu using local snapshots only.
+	if oldEpochCancel != nil {
+		oldEpochCancel()
+	}
+	for _, snap := range snaps {
+		if snap.proxy != nil {
+			_ = snap.proxy.Revoke()
+		}
+		snap.act.cancel()
+		if snap.reserving {
+			snap.act.closeDone()
+		}
+	}
 	if w.sidecar != nil {
 		w.sidecar.CleanupAll()
 	}
 	if w.opts.OnProcessIDChanged != nil {
 		w.opts.OnProcessIDChanged(oldID, newID)
 	}
-	_, err := w.RegisterOnce(ctx)
+	_, err = w.RegisterOnce(ctx)
 	return err
 }
 
-func (w *TaskWorker) fenceActiveLocked() {
-	for _, act := range w.active {
-		act.fenced = true
-		act.revokeProxy()
-		act.cancel()
-	}
+func (w *TaskWorker) markStopping() {
+	w.mu.Lock()
+	w.stopping = true
+	w.mu.Unlock()
 }
 
 func (w *TaskWorker) stopActive(markAborted bool) {
 	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.stopping = true
+	snaps := make([]handleStopSnapshot, 0, len(w.active))
 	for _, act := range w.active {
 		if markAborted {
 			act.aborted = true
 		}
-		act.revokeProxy()
-		act.cancel()
+		snaps = append(snaps, handleStopSnapshot{
+			act:       act,
+			proxy:     act.proxy,
+			reserving: act.phase == domain.PhaseReserving,
+		})
+	}
+	w.mu.Unlock()
+	for _, snap := range snaps {
+		if snap.proxy != nil {
+			_ = snap.proxy.Revoke()
+		}
+		snap.act.cancel()
+		if markAborted && snap.reserving {
+			snap.act.closeDone()
+		}
 	}
 }
 

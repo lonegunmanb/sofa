@@ -131,8 +131,10 @@ func normalizeSocketRoot(root string) (string, error) {
 	return filepath.Clean(absolute), nil
 }
 
-// StartAttempt starts one isolated UDS gateway for the supplied request.
-func (m *Manager) StartAttempt(ctx context.Context, req AttemptRequest) (*Attempt, error) {
+// PrepareAttempt validates the request and starts an isolated UDS listener
+// without publishing it into the manager's task-key ownership index. Callers
+// publish only after confirming the owning reservation is still current.
+func (m *Manager) PrepareAttempt(ctx context.Context, req AttemptRequest) (*Attempt, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -159,9 +161,47 @@ func (m *Manager) StartAttempt(ctx context.Context, req AttemptRequest) (*Attemp
 	}
 	attempt := newAttempt(req, m.resolver, upstreams, byHost, dir, socketPath, listener, tokenBytes, virtualToken, digest)
 	go attempt.serve()
-	if err := m.registerAttempt(attempt, req.TaskKey); err != nil {
+	return attempt, nil
+}
+
+// PublishAttempt publishes a prepared attempt under its task key. It performs
+// only in-memory bookkeeping and returns any replaced gateway so the caller can
+// revoke it outside its own locks.
+func (m *Manager) PublishAttempt(attempt *Attempt) (*Attempt, error) {
+	if attempt == nil {
+		return nil, errors.New("llmproxy: attempt is required")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil, errors.New("llmproxy: manager is closed")
+	}
+	var previous *Attempt
+	if attempt.taskKey != "" {
+		if existing := m.byTask[attempt.taskKey]; existing != nil && existing != attempt {
+			previous = existing
+		}
+		m.byTask[attempt.taskKey] = attempt
+	}
+	m.attempts[attempt] = struct{}{}
+	attempt.onClose = m.removeAttempt
+	return previous, nil
+}
+
+// StartAttempt starts and immediately publishes one isolated UDS gateway for
+// the supplied request.
+func (m *Manager) StartAttempt(ctx context.Context, req AttemptRequest) (*Attempt, error) {
+	attempt, err := m.PrepareAttempt(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	previous, err := m.PublishAttempt(attempt)
+	if err != nil {
 		_ = attempt.Close()
 		return nil, err
+	}
+	if previous != nil {
+		_ = previous.Revoke()
 	}
 	return attempt, nil
 }
@@ -313,23 +353,6 @@ func newAttempt(
 		ReadHeaderTimeout: defaultReadHeaderWindow,
 	}
 	return attempt
-}
-
-func (m *Manager) registerAttempt(attempt *Attempt, taskKey string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return errors.New("llmproxy: manager is closed")
-	}
-	if taskKey != "" {
-		if previous := m.byTask[taskKey]; previous != nil && previous != attempt {
-			_ = previous.Revoke()
-		}
-		m.byTask[taskKey] = attempt
-	}
-	m.attempts[attempt] = struct{}{}
-	attempt.onClose = m.removeAttempt
-	return nil
 }
 
 func (m *Manager) removeAttempt(attempt *Attempt) {

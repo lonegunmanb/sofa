@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
+	domain "github.com/lonegunmanb/sofa/nib/worker/gen/workerstate/domain"
 )
 
 // Business error codes of the read-only sidecar control plane. They travel inside the successful
@@ -87,7 +88,7 @@ func (w *TaskWorker) sidecarRegistryFor(runID, nodeAddr string, epoch int64) (*e
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for _, act := range w.active {
-		if act == nil {
+		if act == nil || act.phase != domain.PhaseRunning || act.fenced {
 			continue
 		}
 		owner := act.assign.Spec.Owner

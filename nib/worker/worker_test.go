@@ -22,6 +22,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
+	domain "github.com/lonegunmanb/sofa/nib/worker/gen/workerstate/domain"
 )
 
 type fakeRegistry struct {
@@ -161,11 +162,16 @@ func noopExec() executor.TaskExecutor {
 
 func newTestWorker(t *testing.T, reg RegistryClient, tasks TaskClient, exec executor.TaskExecutor) *TaskWorker {
 	t.Helper()
+	return newTestWorkerWithOptions(t, reg, tasks, exec, nil)
+}
+
+func newTestWorkerWithOptions(t *testing.T, reg RegistryClient, tasks TaskClient, exec executor.TaskExecutor, mutate func(*Options)) *TaskWorker {
+	t.Helper()
 	builtin := executor.NewBuiltinExecutor()
 	if exec != nil {
 		require.NoError(t, builtin.Register("test.exec", exec))
 	}
-	w, err := NewTaskWorker(Options{
+	opts := Options{
 		ProcessID: "proc-1",
 		AppID:     "worker-app",
 		Executors: builtin,
@@ -181,8 +187,13 @@ func newTestWorker(t *testing.T, reg RegistryClient, tasks TaskClient, exec exec
 		Taints:   []string{"gpu:none"},
 		Registry: reg,
 		Tasks:    tasks,
-	})
+	}
+	if mutate != nil {
+		mutate(&opts)
+	}
+	w, err := NewTaskWorker(opts)
 	require.NoError(t, err)
+	t.Cleanup(w.Stop)
 	return w
 }
 
@@ -427,8 +438,9 @@ func TestWorkerDeduplicatesCompletedAttemptAndRunsNextAttempt(t *testing.T) {
 
 func TestWorkerCompletedAssignmentLedgerIsBoundedAndFenced(t *testing.T) {
 	tasks := &fakeTasks{}
-	w := newTestWorker(t, &fakeRegistry{}, tasks, noopExec())
-	w.completed = newAssignmentLedger(2)
+	w := newTestWorkerWithOptions(t, &fakeRegistry{}, tasks, noopExec(), func(opts *Options) {
+		opts.LedgerLimit = 2
+	})
 	h := w.Handler()
 
 	for i := 1; i <= 3; i++ {
@@ -439,16 +451,14 @@ func TestWorkerCompletedAssignmentLedgerIsBoundedAndFenced(t *testing.T) {
 			return w.ActiveTasks() == 0 && tasks.completeCount() == i
 		}, time.Second, 10*time.Millisecond)
 	}
-	w.mu.Lock()
-	records := len(w.completed.records)
-	w.mu.Unlock()
-	assert.Equal(t, 2, records, "completed assignment ledger must stay bounded")
+	ctrl, dom := w.stateMachine.Snapshot()
+	assert.Len(t, dom.Completed.Records, 2, "completed assignment ledger must stay bounded")
+	assert.Len(t, ctrl.CompletedOrder, 2)
 
 	require.NoError(t, w.selfFence(context.Background(), nil, false))
-	w.mu.Lock()
-	records = len(w.completed.records)
-	w.mu.Unlock()
-	assert.Zero(t, records, "self-fence must clear the completed assignment ledger")
+	ctrl, dom = w.stateMachine.Snapshot()
+	assert.Empty(t, dom.Completed.Records, "self-fence must clear the completed assignment ledger")
+	assert.Empty(t, ctrl.CompletedOrder)
 
 	stale := postJSON(t, h, "/start_task", startTaskRequest("proc-1", "task-4", "lease-task-4"))
 	assert.Equal(t, http.StatusConflict, stale.Code)
@@ -798,11 +808,10 @@ func TestWorkerPauseWithoutCheckpointIsNotAcknowledged(t *testing.T) {
 	assert.True(t, retryResp.Found)
 	assert.Zero(t, tasks.completeCount())
 
-	w.mu.Lock()
-	recorded := w.completed.matches(w.processID, "lease-pause-none", attemptIdentity{
-		taskID: "task-pause-none", generation: 1, attempt: 1,
+	_, dom := w.stateMachine.Snapshot()
+	recorded := dom.Completed.Matches(w.ProcessID(), "lease-pause-none", domain.AttemptIdentity{
+		TaskID: "task-pause-none", Generation: 1, Attempt: 1,
 	})
-	w.mu.Unlock()
 	assert.False(t, recorded, "an unconfirmed pause handoff must stay recoverable")
 }
 

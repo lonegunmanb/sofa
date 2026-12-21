@@ -18,6 +18,8 @@ import (
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
+	"github.com/lonegunmanb/sofa/nib/worker/gen/workerstate"
+	domain "github.com/lonegunmanb/sofa/nib/worker/gen/workerstate/domain"
 	"github.com/lonegunmanb/sofa/nib/worker/secrets"
 )
 
@@ -110,6 +112,9 @@ type Options struct {
 	SidecarOpener SidecarOpener
 	// SidecarEventSink publishes sidecar streaming events to sofa.node.sidecar.
 	SidecarEventSink SidecarEventSink
+	// LedgerLimit overrides the completion dedup ledger retention limit.
+	// Zero falls back to the pure-domain default.
+	LedgerLimit int
 }
 
 // TaskEventSink accepts fenced work-plane task events for one assignment.
@@ -180,10 +185,13 @@ type ControlTaskResp struct {
 }
 
 type activeTask struct {
+	key                string
+	phase              domain.EntryPhase
 	ctx                context.Context
 	assign             executor.AssignedTask
 	cancel             context.CancelFunc
 	done               chan struct{}
+	doneOnce           sync.Once
 	pauseCh            chan struct{}
 	pauseOnce          sync.Once
 	paused             bool
@@ -245,6 +253,20 @@ func (a *activeTask) clearSecrets() {
 	}
 }
 
+func (a *activeTask) closeDone() {
+	if a != nil && a.done != nil {
+		a.doneOnce.Do(func() { close(a.done) })
+	}
+}
+
+// handleStopSnapshot captures protected activeTask fields under w.mu so
+// later I/O and cancellation run strictly outside the control lock.
+type handleStopSnapshot struct {
+	act       *activeTask
+	proxy     *llmproxy.Attempt
+	reserving bool
+}
+
 // TaskWorker is the standalone work executor process.
 type TaskWorker struct {
 	mu                  sync.Mutex
@@ -255,12 +277,16 @@ type TaskWorker struct {
 	executors           executor.ExecutorRegistry
 	advertisedExecutors []string
 	active              map[string]*activeTask
-	completed           *assignmentLedger
+	stateMachine        *workerstate.TaskWorkerActor
+	closeSMOnce         sync.Once
+	epochCtx            context.Context
+	epochCancel         context.CancelFunc
 	pauseHandoffs       *pauseHandoffLedger
 	heartbeat           time.Duration
 	runCtx              context.Context
 	cancelRun           context.CancelFunc
 	stopCh              chan struct{}
+	stopping            bool
 	stopOnce            sync.Once
 	closeExecOnce       sync.Once
 	llmProxy            *llmproxy.Manager

@@ -15,6 +15,7 @@ import (
 	taskdomain "github.com/lonegunmanb/sofa/nib/actor/task/domain"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
+	domain "github.com/lonegunmanb/sofa/nib/worker/gen/workerstate/domain"
 )
 
 func TestWorkerRetriesHumanHandoffAndPreservesActorFence(t *testing.T) {
@@ -135,10 +136,9 @@ func TestWorkerUnacknowledgedHumanHandoffDoesNotRecordCompletion(t *testing.T) {
 	assert.Zero(t, tasks.completeCount())
 	assert.GreaterOrEqual(t, waitCalls.Load(), int32(1))
 
-	w.mu.Lock()
-	recorded := w.completed.matches(w.processID, "lease-human-cancel", attemptIdentity{
-		taskID: "task-human-cancel", generation: 1, attempt: 1,
+	_, dom := w.stateMachine.Snapshot()
+	recorded := dom.Completed.Matches(w.ProcessID(), "lease-human-cancel", domain.AttemptIdentity{
+		TaskID: "task-human-cancel", Generation: 1, Attempt: 1,
 	})
-	w.mu.Unlock()
 	assert.False(t, recorded, "an unacknowledged human handoff must stay recoverable, not completed")
 }
