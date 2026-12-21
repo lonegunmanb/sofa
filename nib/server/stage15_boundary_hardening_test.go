@@ -13,9 +13,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	genregistry "github.com/lonegunmanb/sofa/nib/actor/gen/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	taskdomain "github.com/lonegunmanb/sofa/nib/actor/task/domain"
+	"github.com/lonegunmanb/sofa/nib/actorrt"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/server"
 )
@@ -570,4 +572,177 @@ func TestStage15Server_CrossGenerationAndStaleControlVersionCannotHijackActiveTa
 	assert.True(t, state.Task.ManualPaused)
 	assert.Equal(t, model.TaskStatusPausing, state.Task.Status)
 	mu.Unlock()
+}
+
+type failFirstClaimRegistryClient struct {
+	*genregistry.ProcessRegistryActor
+	failOwnerID string
+	failOnce    bool
+	attempts    int
+	delegated   int
+	lastResp    *registry.ClaimSlotResp
+}
+
+func (c *failFirstClaimRegistryClient) ClaimSlot(
+	ctx context.Context, req *registry.ClaimSlotReq,
+) (*registry.ClaimSlotResp, error) {
+	c.attempts++
+	if c.failOnce && req.OwnerActorID == c.failOwnerID {
+		c.failOnce = false
+		return nil, context.DeadlineExceeded
+	}
+	c.delegated++
+	resp, err := c.ProcessRegistryActor.ClaimSlot(ctx, req)
+	c.lastResp = resp
+	return resp, err
+}
+
+func TestStage15Server_DispatcherRealRegistryRejectsDelayedFirstClaimAfterSuccessorRelease(t *testing.T) {
+	now := time.Date(2026, 6, 23, 4, 0, 0, 0, time.UTC)
+	ctx := context.Background()
+	clock := func() time.Time { return now }
+	sm := actorrt.NewMemStateManager()
+	reg := genregistry.NewProcessRegistryActor(genregistry.Options{
+		Clock: clock,
+		Now:   clock,
+	})
+	reg.SetID(registry.GlobalActorID)
+	reg.SetStateManager(sm)
+	_, err := reg.RegisterProcess(ctx, &registry.RegisterProcessReq{
+		ProcessID:              "w1",
+		AppID:                  "app-w1",
+		MaxConcurrency:         1,
+		Arch:                   "linux/amd64",
+		AllocatableMilliCPU:    8000,
+		AllocatableMemoryBytes: 16 << 30,
+		SupportedExecutors:     []string{"demo.exec"},
+	})
+	require.NoError(t, err)
+
+	owner := model.OwnerRef{
+		Namespace: "sofa",
+		Kind:      "sofa.node",
+		ID:        "run-stage15-first-admission",
+		SubID:     "node.a",
+	}
+	g3ID := model.TaskID(owner, 3)
+	g6ID := model.TaskID(owner, 6)
+	require.NotEqual(t, g3ID, g6ID)
+
+	submitQueued := func(taskID string, generation uint64) *taskdomain.State {
+		t.Helper()
+		state := taskdomain.NewState()
+		verdict, resp := taskdomain.Submit(&state, &task.SubmitTaskReq{
+			Spec: model.TaskSpec{
+				TaskID:     taskID,
+				Owner:      owner,
+				Executor:   "demo.exec",
+				Generation: generation,
+			},
+			IssuedAt:       now.Add(-time.Minute),
+			SubmitDeadline: now.Add(10 * time.Minute),
+		}, now)
+		require.Equal(t, taskdomain.SubmitAccepted, verdict, "%+v", resp)
+		return &state
+	}
+	g6State := submitQueued(g6ID, 6)
+	g3State := submitQueued(g3ID, 3)
+
+	g6Actors := map[string]*taskdomain.State{g6ID: g6State}
+	g6Tasks := &fakeTaskClient{}
+	g6Tasks.getFn = func(_ context.Context, req *task.GetTaskReq) (*task.GetTaskResp, error) {
+		state, ok := g6Actors[req.TaskID]
+		if !ok {
+			return &task.GetTaskResp{Found: false}, nil
+		}
+		return taskdomain.Project(*state, *req), nil
+	}
+	g6Workers := &fakeWorkerInvoker{}
+	g6Dispatcher := &server.Dispatcher{
+		Tasks:    g6Tasks,
+		Registry: reg,
+		Workers:  g6Workers,
+		Clock:    clock,
+		Interval: 5 * time.Millisecond,
+	}
+	g6Dispatcher.TrackTask(g6ID, 6)
+	require.NoError(t, g6Dispatcher.Step(ctx))
+	require.Len(t, g6Workers.starts, 1, "the generation-6 task must launch through the real registry")
+
+	list, err := reg.ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	require.Len(t, list.Leases, 1)
+	g6LeaseID := list.Leases[0].LeaseID
+	require.NotEmpty(t, g6LeaseID)
+	_, err = reg.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: g6LeaseID})
+	require.NoError(t, err)
+
+	list, err = reg.ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	require.Empty(t, list.Leases, "generation-6 must finish and release before generation-3 first reaches the registry")
+	require.Equal(t, 0, list.Processes[0].ActiveSlots)
+
+	registryClient := &failFirstClaimRegistryClient{
+		ProcessRegistryActor: reg,
+		failOwnerID:          g3ID,
+		failOnce:             true,
+	}
+	g3Actors := map[string]*taskdomain.State{g3ID: g3State}
+	g3Tasks := &fakeTaskClient{}
+	g3Tasks.getFn = func(_ context.Context, req *task.GetTaskReq) (*task.GetTaskResp, error) {
+		state, ok := g3Actors[req.TaskID]
+		if !ok {
+			return &task.GetTaskResp{Found: false}, nil
+		}
+		return taskdomain.Project(*state, *req), nil
+	}
+	g3Workers := &fakeWorkerInvoker{}
+	g3Dispatcher := &server.Dispatcher{
+		Tasks:    g3Tasks,
+		Registry: registryClient,
+		Workers:  g3Workers,
+		Clock:    clock,
+		Interval: 5 * time.Millisecond,
+	}
+	g3Dispatcher.TrackTask(g3ID, 3)
+
+	require.ErrorIs(t, g3Dispatcher.Step(ctx), context.DeadlineExceeded)
+	assert.Equal(t, 1, registryClient.attempts)
+	assert.Equal(t, 0, registryClient.delegated, "the first generation-3 claim must not reach the registry")
+	assert.Empty(t, g3Tasks.clears)
+	assert.Empty(t, g3Workers.starts)
+
+	now = now.Add(time.Second)
+	require.NoError(t, g3Dispatcher.Step(ctx))
+	assert.Equal(t, 2, registryClient.attempts)
+	assert.Equal(t, 1, registryClient.delegated, "the delayed retry reaches the real registry after generation-6 released")
+	require.NotNil(t, registryClient.lastResp)
+	assert.False(t, registryClient.lastResp.Granted)
+	assert.False(t, registryClient.lastResp.Pending)
+	assert.True(t, registryClient.lastResp.Superseded,
+		"the real registry must reject the delayed generation-3 first admission using the retained generation-6 fence")
+	require.Len(t, g3Tasks.clears, 1, "retiring generation-3 must durably clear its pending key")
+	assert.Equal(t, g3ID, g3Tasks.clears[0].TaskID)
+	assert.Equal(t, g3ID+"|g3|a0|c1", g3Tasks.clears[0].LeaseKey)
+	assert.Empty(t, g3Workers.starts, "the superseded generation must never launch")
+
+	g3Key := g3ID + "|g3|a0|c1"
+	g6Key := g6ID + "|g6|a0|c1"
+	var env actorrt.PersistedEnvelope[genregistry.RegistryCtrl, genregistry.RegistryDomain]
+	require.NoError(t, sm.Get(ctx, actorrt.KeyActorEnvelope, &env))
+	assert.Contains(t, env.Domain.ClosedClaims, g3Key)
+	assert.Contains(t, env.Domain.ClaimIssuances, g6Key, "the released generation-6 issuance fence must remain authoritative")
+	assert.NotContains(t, env.Domain.Leases, g3Key)
+	assert.Empty(t, env.Domain.PendingQueue)
+	assert.Nil(t, env.Domain.ActiveDrain)
+	assert.Empty(t, g3Tasks.deads)
+
+	getsBefore := len(g3Tasks.gets)
+	now = now.Add(time.Second)
+	require.NoError(t, g3Dispatcher.Step(ctx))
+	assert.Equal(t, getsBefore, len(g3Tasks.gets),
+		"the retired generation must never poll again even with the worker free")
+	assert.Equal(t, 2, registryClient.attempts,
+		"the retired generation must never compete for capacity again")
+	assert.Empty(t, g3Workers.starts)
 }

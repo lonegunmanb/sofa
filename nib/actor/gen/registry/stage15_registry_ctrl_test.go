@@ -368,6 +368,8 @@ func TestRegistryCtrl_Uint64HashGenerationAndSameGenHigherAttempt(t *testing.T) 
 		replay := stage15Claim(t, rig, "t|g6|a1|c1", "run1", "nodeA")
 		require.False(t, replay.Granted)
 		assert.False(t, replay.Pending)
+		assert.False(t, replay.Superseded,
+			"a same-generation lower-attempt retry must not carry the owner-level supersession verdict")
 
 		after := controlSnapshot(t, rig.sm)
 		assert.Equal(t, before.OwnerActiveGen, after.OwnerActiveGen)
@@ -400,6 +402,7 @@ func TestRegistryCtrl_UpgradeIdempotentG3DoesNotEvictQueuedG4(t *testing.T) {
 
 	retry := stage15Claim(t, rig, "taskA|g3|a1|c1", "run1", "nodeA")
 	require.True(t, retry.Granted)
+	assert.False(t, retry.Superseded)
 
 	after := controlSnapshot(t, rig.sm)
 	assert.Equal(t, before.OwnerPendingGen[owner], after.OwnerPendingGen[owner])
@@ -733,4 +736,42 @@ func TestRegistryCtrl_SpoofedWireJSONAndMalformedLeaseKeyCannotForgeSupersession
 			assert.False(t, hasPending)
 		}
 	})
+}
+
+func TestRegistryCtrl_ReleasedG6FenceRejectsG3FirstAdmission(t *testing.T) {
+	t.Parallel()
+	rig := newStage15CtrlRig(t, 1)
+	g6 := stage15Claim(t, rig, "taskA|g6|a0|c1", "run1", "nodeA")
+	require.True(t, g6.Granted)
+	rig.release(t, g6.LeaseID)
+
+	list := rig.list(t)
+	require.Empty(t, list.Leases)
+	require.Equal(t, 0, rig.process(t, "w1").ActiveSlots)
+
+	rig.clock.Advance(time.Second)
+	g3 := stage15Claim(t, rig, "taskB|g3|a0|c1", "run1", "nodeA")
+	assert.False(t, g3.Granted)
+	assert.False(t, g3.Pending)
+	assert.True(t, g3.Superseded,
+		"the retained g6 issuance fence must reject an unseen g3 first admission after g6 released")
+
+	list = rig.list(t)
+	assert.Empty(t, list.Leases)
+	assert.Empty(t, list.PendingQueue)
+	assert.Nil(t, list.ActiveDrain)
+	assert.Equal(t, 0, rig.process(t, "w1").ActiveSlots)
+
+	env := loadStage15Envelope(t, rig.sm)
+	assert.Contains(t, env.Domain.ClosedClaims, g3.LeaseKey)
+	assert.Contains(t, env.Domain.ClaimIssuances, g6.LeaseKey)
+	assert.Empty(t, env.Domain.PendingQueue)
+
+	rig.clock.Advance(time.Second)
+	replay := stage15Claim(t, rig, "taskB|g3|a0|c1", "run1", "nodeA")
+	assert.False(t, replay.Granted)
+	assert.True(t, replay.Superseded)
+
+	other := stage15Claim(t, rig, "taskC|g1|a0|c1", "run-other", "nodeB")
+	assert.True(t, other.Granted, "the freed worker must remain usable by unrelated work")
 }

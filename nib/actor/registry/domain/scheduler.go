@@ -543,6 +543,25 @@ func leaseKeySupersedes(incoming, existing string) bool {
 	return in.claimSeq > ex.claimSeq
 }
 
+// leaseKeyGenerationSupersedes reports whether incoming names a strictly newer
+// task generation than existing for the same run/node ownership. Attempt and
+// claim-sequence retries of the same generation never retire an owner's task.
+func leaseKeyGenerationSupersedes(incoming, existing string) bool {
+	incoming, existing = strings.TrimSpace(incoming), strings.TrimSpace(existing)
+	if incoming == "" || existing == "" || incoming == existing {
+		return false
+	}
+	in, ok := parseLeaseKeyOrder(incoming)
+	if !ok {
+		return false
+	}
+	ex, ok := parseLeaseKeyOrder(existing)
+	if !ok {
+		return false
+	}
+	return in.generation > ex.generation
+}
+
 // hasNewerActiveLease reports whether any non-DEAD active lease in state.Leases
 // for the same non-empty (RunID, NodeAddr) pair strictly supersedes key.
 func hasNewerActiveLease(state *State, runID, nodeAddr, key string) bool {
@@ -617,28 +636,37 @@ func OwnerGenerationSnapshot(st *State, runID, nodeAddr string) (hasActive bool,
 	return hasActive, maxActiveKey, hasPending, maxPendingKey
 }
 
-// ownerSuperseded reports whether state already holds a newer active lease,
-// pending claim, or first-admission fence for the same non-empty (RunID,
-// NodeAddr) owner that strictly supersedes incomingKey. It is the authoritative
-// owner-level signal that lets a dispatcher retire a stale generation even when
-// the newer generation's lease has already been released.
+// ownerSuperseded reports whether state already holds a strictly newer task
+// generation as an active lease, pending claim, or issuance fence for the same
+// non-empty (RunID, NodeAddr) owner. Attempt/claim retries within the same
+// generation do not qualify. It is the authoritative owner-level signal that
+// lets a dispatcher retire a stale generation even when the newer generation's
+// lease has already been released.
 func ownerSuperseded(state *State, runID, nodeAddr, incomingKey string) bool {
 	if state == nil || strings.TrimSpace(runID) == "" || strings.TrimSpace(nodeAddr) == "" || strings.TrimSpace(incomingKey) == "" {
 		return false
 	}
-	if hasNewerActiveLease(state, runID, nodeAddr, incomingKey) {
-		return true
+	for _, lease := range state.Leases {
+		if lease.RunID != runID || lease.NodeAddr != nodeAddr {
+			continue
+		}
+		if proc, ok := state.Processes[lease.ProcessID]; ok && proc.Status == regtypes.StatusDead {
+			continue
+		}
+		if leaseKeyGenerationSupersedes(lease.LeaseKey, incomingKey) {
+			return true
+		}
 	}
 	for i := range state.PendingQueue {
 		claim := state.PendingQueue[i]
 		if claim.RunID == runID && claim.NodeAddr == nodeAddr &&
-			leaseKeySupersedes(claim.LeaseKey, incomingKey) {
+			leaseKeyGenerationSupersedes(claim.LeaseKey, incomingKey) {
 			return true
 		}
 	}
 	for key, fence := range state.ClaimIssuances {
 		if fence.RunID == runID && fence.NodeAddr == nodeAddr &&
-			leaseKeySupersedes(key, incomingKey) {
+			leaseKeyGenerationSupersedes(key, incomingKey) {
 			return true
 		}
 	}
@@ -648,8 +676,9 @@ func ownerSuperseded(state *State, runID, nodeAddr, incomingKey string) bool {
 // supersedePendingClaims removes older queued claims for the same non-empty
 // (RunID, NodeAddr) pair, clears any drain reservation they owned and tombstones
 // them so a replay cannot resurrect the orphan. It returns true when the
-// incoming key is itself stale relative to an already-queued newer claim or an
-// active lease for the same (RunID, NodeAddr).
+// incoming key is itself stale relative to an already-queued newer claim, an
+// active lease, or a retained newer-generation issuance fence for the same
+// (RunID, NodeAddr).
 func supersedePendingClaims(state *State, pol Policy, req *regtypes.ClaimSlotReq, incomingKey string, now time.Time) bool {
 	if req == nil || strings.TrimSpace(req.RunID) == "" || strings.TrimSpace(req.NodeAddr) == "" {
 		return false
@@ -664,6 +693,9 @@ func supersedePendingClaims(state *State, pol Policy, req *regtypes.ClaimSlotReq
 				break
 			}
 		}
+	}
+	if !stale {
+		stale = ownerSuperseded(state, req.RunID, req.NodeAddr, incomingKey)
 	}
 	if stale {
 		// A newer claim or active lease already owns this (run, node). Evict any

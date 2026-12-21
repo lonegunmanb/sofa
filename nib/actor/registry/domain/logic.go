@@ -473,7 +473,7 @@ func Claim(st *State, pol Policy, req *regtypes.ClaimSlotReq, now time.Time) (Ve
 			Granted:    false,
 			LeaseKey:   leaseKey,
 			Reason:     "stale claim superseded by a newer claim for the same run/node",
-			Superseded: true,
+			Superseded: ownerSuperseded(st, req.RunID, req.NodeAddr, leaseKey),
 		}, nil
 	}
 
