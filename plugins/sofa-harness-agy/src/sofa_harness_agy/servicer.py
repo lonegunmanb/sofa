@@ -30,9 +30,14 @@ from sofa_harness_agy.backend import (
     TurnOutcome,
     classify_exception,
 )
+from sofa_harness_agy.scrub import Scrubber, default_scrubber
 from sofa_harness_agy.utf8_guard import sanitize_proto_strings, sanitize_utf8
 
 logger = logging.getLogger(__name__)
+
+# Bound plain-text SessionEvent fields at the TurnForwarder choke point after
+# secrets are scrubbed.
+MAX_EVENT_FIELD_BYTES = 16384
 
 _AGY_PATH_KEYS = ("path", "Path", "AbsolutePath", "file_path", "filePath", "target_file")
 _AGY_MOVE_PATH_KEYS = ("Source", "Destination", "path", "Path", "AbsolutePath")
@@ -157,6 +162,15 @@ class _ManagedSession:
     active_turn_id: str = ""
     pending_abort_turn_id: str = ""
     aborted: bool = False
+    scrubber: Scrubber | None = None
+
+
+def _session_scrubber(backend_session: Any) -> Scrubber:
+    for attr in ("_scrubber", "scrubber"):
+        candidate = getattr(backend_session, attr, None)
+        if candidate is not None:
+            return candidate
+    return default_scrubber()
 
 
 class _ForwarderTurnCallbacks:
@@ -409,6 +423,7 @@ class AgentHarnessServicer(BaseHarnessServicer):
             backend_session=backend_session,
             host_tool_names={spec.name for spec in params.host_tools},
             host_tool_namespace=params.host_tool_namespace,
+            scrubber=_session_scrubber(backend_session),
         )
         return harness_pb2.OpenSessionResponse(
             session_id=sanitize_utf8(sess_id), resumed=resumed
@@ -573,6 +588,8 @@ class AgentHarnessServicer(BaseHarnessServicer):
                 host_tool_namespace=session.host_tool_namespace,
                 on_start_turn=_on_start_turn,
                 pre_flush_hook=_drain_backend_observations,
+                scrubber=session.scrubber or default_scrubber(),
+                max_field_bytes=MAX_EVENT_FIELD_BYTES,
             )
             forwarder_holder.append(forwarder)
 

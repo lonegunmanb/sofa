@@ -22,6 +22,10 @@ import (
 
 const maxCommandPreviewBytes = 4096
 
+// maxEventFieldBytes bounds plain-text outbound SessionEvent fields at the
+// TurnForwarder choke point after secrets have been scrubbed.
+const maxEventFieldBytes = 8192
+
 type copilotTelemetry struct {
 	configuredContextWindow    int64
 	configuredAutoCompactLimit int64

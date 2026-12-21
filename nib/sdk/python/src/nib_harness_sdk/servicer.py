@@ -5,8 +5,8 @@ from __future__ import annotations
 from typing import Any
 
 import grpc
-
 from nib.harness.v2 import harness_pb2, harness_pb2_grpc
+
 from nib_harness_sdk.manifest import HostToolNamespace
 
 
@@ -67,4 +67,4 @@ class BaseHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
 
     async def close_all(self) -> None:
         """Hook invoked before graceful Shutdown; subclasses may clean up sessions."""
-        return None
+        return

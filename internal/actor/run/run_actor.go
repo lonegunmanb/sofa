@@ -9582,7 +9582,7 @@ func (a *RunActor) deleteCleanupBranches(ctx context.Context, inputs *deleteClea
 			listed, listErr := lister.ListRemoteBranchesWithPrefix(sweepCtx, group.repoURL, prefixes, resolvedAuth)
 			cancel()
 			if listErr != nil {
-				return deletedBranches, &DeleteRunResp{ //nolint:nilerr // Retryable prefix sweep failure must keep the run DELETING
+				return deletedBranches, &DeleteRunResp{
 					Deleted:         false,
 					Status:          status,
 					ErrorCode:       ErrCodeConflict,

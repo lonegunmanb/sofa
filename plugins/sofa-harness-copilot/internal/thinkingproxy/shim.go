@@ -36,6 +36,9 @@ type WrapOptions struct {
 	SessionID             string
 	SessionStoreDirectory string
 	OnUpstreamError       func(msg string)
+	// ScrubWarning redacts registered credentials from a complete upstream
+	// diagnostic before it is truncated and handed to OnUpstreamError.
+	ScrubWarning func(text string) string
 }
 
 // ProviderEndpointShim is the minimal pluggable seam for wrapping a BYOK provider endpoint.
@@ -206,6 +209,7 @@ func (s *Shim) WrapSession(ctx context.Context, opts WrapOptions) (*WrappedEndpo
 		cache:               cache,
 		transport:           transport,
 		onUpstreamError:     opts.OnUpstreamError,
+		scrubWarning:        opts.ScrubWarning,
 		client: &http.Client{
 			Transport: transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error {

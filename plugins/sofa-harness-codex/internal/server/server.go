@@ -510,6 +510,9 @@ func (s *Server) RunTurn(stream harnessv2.AgentHarness_RunTurnServer) error {
 			harnessv2.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404, "unknown session %q", start.GetSessionId()))
 		return nil
 	}
+	if sess.scrubber != nil {
+		forwarder.SetEventScrubber(sess.scrubber, maxEventFieldBytes)
+	}
 
 	if err := sess.acquireTurn(stream.Context()); err != nil {
 		finishTurnWithError(forwarder, start.GetTurnId(), contextErrorDetail(err))
@@ -1801,6 +1804,7 @@ func (s *session) handleAssistantMessage(started bool, item appserver.ThreadItem
 }
 
 func (s *session) handleItemStarted(item appserver.ThreadItem, toolName string) {
+	s.scrubThreadItem(&item)
 	s.stateMu.Lock()
 	s.toolNames[item.ID] = toolName
 	s.stateMu.Unlock()
@@ -1828,6 +1832,7 @@ func (s *session) handleItemStarted(item appserver.ThreadItem, toolName string) 
 }
 
 func (s *session) handleItemCompleted(item appserver.ThreadItem, toolName string) {
+	s.scrubThreadItem(&item)
 	if (item.Type == "commandExecution" || item.Type == "fileChange") && !s.toolOutputWasStreamed(item.ID) {
 		if aggregate := aggregatedToolOutput(item); aggregate != "" {
 			s.markToolOutputStreamed(item.ID)

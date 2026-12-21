@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/gatequality"
+	"github.com/lonegunmanb/sofa/scripts/qualityscope"
 )
 
 // moduleWarmupTimeout bounds one module-download attempt. A reachable mirror
@@ -91,6 +92,7 @@ func runDeadcodeCheck(env []string) error {
 
 type qualityScope struct {
 	full           bool
+	lintAll        bool
 	changedFiles   []string
 	directDirs     []string
 	testPkgs       []string
@@ -472,10 +474,6 @@ func isLintedRootDir(dir string) bool {
 	return false
 }
 
-func isDocOnlyFile(f string) bool {
-	return strings.HasSuffix(f, ".md") || strings.HasPrefix(f, "docs/") || strings.HasPrefix(f, "specs/")
-}
-
 func computeScope(env []string) qualityScope {
 	if isTruthyEnv("SOFA_FULL_QUALITY") || isTruthyEnv("SOFA_NO_TEST_CACHE") {
 		return qualityScope{full: true}
@@ -485,42 +483,28 @@ func computeScope(env []string) qualityScope {
 		return qualityScope{full: true}
 	}
 
-	scope := qualityScope{changedFiles: changed}
+	sel := qualityscope.Select(changed)
+	if sel.Full {
+		return qualityScope{full: true}
+	}
+	scope := qualityScope{
+		lintAll:        sel.LintAll,
+		changedFiles:   changed,
+		lintCodex:      sel.LintCodex,
+		lintCopilot:    sel.LintCopilot,
+		lintHarnessSDK: sel.LintHarnessSDK,
+		runNibBoundary: sel.RunNibBoundary,
+	}
 	directSet := make(map[string]struct{})
 	addDir := func(dir string) {
 		if info, err := os.Stat(filepath.FromSlash(dir)); err == nil && info.IsDir() {
 			directSet[dir] = struct{}{}
 		}
 	}
-
-	nonDocChanged := false
+	for _, dir := range sel.AddDirs {
+		addDir(dir)
+	}
 	for _, f := range changed {
-		if f == "go.mod" || f == "go.sum" || f == ".golangci.yml" || f == "scripts/check-go-quality.go" {
-			return qualityScope{full: true}
-		}
-		if !isDocOnlyFile(f) {
-			nonDocChanged = true
-		}
-		switch {
-		case strings.HasPrefix(f, "plugins/sofa-harness-codex/"):
-			scope.lintCodex = true
-			addDir("examples")
-		case strings.HasPrefix(f, "plugins/sofa-harness-copilot/"):
-			scope.lintCopilot = true
-			addDir("examples")
-		case strings.HasPrefix(f, "nib/sdk/go/"):
-			scope.lintHarnessSDK = true
-		case strings.HasPrefix(f, "plugins/") || strings.HasPrefix(f, "scripts/"):
-			addDir("examples")
-			addDir("scripts")
-		case strings.HasPrefix(f, "contracts/"):
-			addDir("internal/specgen")
-			addDir("cmd/sofa-spec-gen")
-			addDir("nib/specgen")
-		}
-		if strings.HasPrefix(f, "nib/") || strings.HasPrefix(f, "cmd/nibboundary/") || strings.HasPrefix(f, "tools/linters/nibboundary/") {
-			scope.runNibBoundary = true
-		}
 		if dir, found := nearestGoPackageDir(f); found {
 			directSet[dir] = struct{}{}
 		}
@@ -539,7 +523,7 @@ func computeScope(env []string) qualityScope {
 	sort.Strings(scope.vetExtraPkgs)
 
 	if len(scope.directDirs) == 0 {
-		if nonDocChanged && !scope.lintCodex && !scope.lintCopilot && !scope.lintHarnessSDK {
+		if sel.NonDocChanged && !scope.lintCodex && !scope.lintCopilot && !scope.lintHarnessSDK {
 			return qualityScope{full: true}
 		}
 		return scope
@@ -635,7 +619,7 @@ func buildStaticChecks(env []string, scope qualityScope) ([]func() error, error)
 	var checks []func() error
 	lintBin, hasLint := findGolangCILint()
 
-	if scope.full {
+	if scope.full || scope.lintAll {
 		if hasLint {
 			rootArgs := []string{"run", "--allow-parallel-runners", "./nib/...", "./cmd/...", "./internal/...", "./pkg/...", "./scripts/...", "./tools/...", "./verification/..."}
 			checks = append(checks, makeLintCheck(lintBin, ".", rootArgs, env))
@@ -680,7 +664,7 @@ func buildStaticChecks(env []string, scope qualityScope) ([]func() error, error)
 		}
 	}
 
-	if scope.full || scope.lintHarnessSDK {
+	if scope.full || scope.lintAll || scope.lintHarnessSDK {
 		if _, err := os.Stat(filepath.FromSlash("nib/sdk/go/go.mod")); err == nil {
 			if hasLint {
 				sub := filepath.Join("nib", "sdk", "go")

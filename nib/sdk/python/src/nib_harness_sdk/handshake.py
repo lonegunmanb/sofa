@@ -18,9 +18,8 @@ import shutil
 import ssl
 import sys
 import tempfile
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any, TextIO
+from typing import TextIO
 
 import grpc
 from cryptography import x509
@@ -28,7 +27,6 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
-
 from nib.harness.v2 import harness_pb2_grpc
 
 CORE_PROTOCOL_VERSION = 1

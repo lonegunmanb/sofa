@@ -416,11 +416,34 @@ def _one_line(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def _compact_json(value: Any) -> str:
+def _scrub_structured_value(value: Any, scrubber: Scrubber | None) -> Any:
+    if scrubber is None:
+        return value
+    if isinstance(value, str):
+        return scrubber.scrub(value)
+    if isinstance(value, Mapping):
+        return {
+            (scrubber.scrub(key) if isinstance(key, str) else key): _scrub_structured_value(
+                entry, scrubber
+            )
+            for key, entry in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_scrub_structured_value(entry, scrubber) for entry in value]
+    return value
+
+
+def _compact_json(value: Any, scrubber: Scrubber | None = None) -> str:
+    # Scrub string leaves before JSON escaping doubles backslashes, otherwise a
+    # registered literal containing an escaped character no longer matches.
+    safe_value = _scrub_structured_value(value, scrubber)
     try:
-        return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        encoded = json.dumps(
+            safe_value, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+        )
     except (TypeError, ValueError):
-        return str(value)
+        encoded = str(safe_value)
+    return scrubber.scrub(encoded) if scrubber is not None else encoded
 
 
 def _first_string(arguments: dict[str, Any], keys: tuple[str, ...]) -> str:
@@ -431,12 +454,21 @@ def _first_string(arguments: dict[str, Any], keys: tuple[str, ...]) -> str:
     return ""
 
 
-def tool_argument_summary(tool_name: str, arguments: Any) -> str:
+def _bounded_summary(text: str, limit: int, scrubber: Scrubber | None) -> str:
+    value = scrubber.scrub(text) if scrubber is not None else text
+    return _truncate(_one_line(value), limit)
+
+
+def tool_argument_summary(
+    tool_name: str, arguments: Any, scrubber: Scrubber | None = None
+) -> str:
     """Render a one-line, human-readable summary of a tool call's arguments."""
     if arguments is None:
         arguments = {}
     if not isinstance(arguments, dict):
-        return _truncate(_one_line(_compact_json(arguments)), TOOL_ARGUMENT_SUMMARY_MAX_CHARS)
+        return _bounded_summary(
+            _compact_json(arguments, scrubber), TOOL_ARGUMENT_SUMMARY_MAX_CHARS, scrubber
+        )
 
     display = tool_name or ""
     summary = ""
@@ -456,46 +488,59 @@ def tool_argument_summary(tool_name: str, arguments: Any) -> str:
         summary = _first_string(arguments, ("description", "subagent_type", "prompt"))
 
     if not summary:
-        summary = _compact_json(arguments)
-    return _truncate(_one_line(summary), TOOL_ARGUMENT_SUMMARY_MAX_CHARS)
+        summary = _compact_json(arguments, scrubber)
+    return _bounded_summary(summary, TOOL_ARGUMENT_SUMMARY_MAX_CHARS, scrubber)
 
 
-def tool_result_content_text(value: Any) -> str:
+def tool_result_content_text(value: Any, scrubber: Scrubber | None = None) -> str:
     """Flatten a tool result payload (str, dict, or content-block list) into plain text."""
     if value is None:
         return ""
     if isinstance(value, str):
-        return value
+        return scrubber.scrub(value) if scrubber is not None else value
     if isinstance(value, (bytes, bytearray)):
-        return bytes(value).decode("utf-8", errors="replace")
-    if isinstance(value, dict):
+        decoded = bytes(value).decode("utf-8", errors="replace")
+        return scrubber.scrub(decoded) if scrubber is not None else decoded
+    if isinstance(value, Mapping):
         for key in ("text", "stdout", "stderr", "content"):
             item = value.get(key)
             if isinstance(item, str):
-                return item
-        return _compact_json(value)
+                return scrubber.scrub(item) if scrubber is not None else item
+        return _compact_json(value, scrubber)
     if isinstance(value, (list, tuple)):
-        parts = [tool_result_content_text(item) for item in value]
+        parts = [tool_result_content_text(item, scrubber) for item in value]
         return "\n".join(part for part in parts if part)
-    return str(value)
+    rendered = str(value)
+    return scrubber.scrub(rendered) if scrubber is not None else rendered
 
 
-def bash_shell_output(value: Any) -> str:
+def bash_shell_output(value: Any, scrubber: Scrubber | None = None) -> str:
     """Extract combined stdout/stderr text from a Bash tool result payload."""
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         chunks = [
             value[key]
             for key in ("stdout", "stderr")
             if isinstance(value.get(key), str) and value.get(key)
         ]
         if chunks:
-            return "\n".join(chunks)
-    return tool_result_content_text(value)
+            joined = "\n".join(chunks)
+            return scrubber.scrub(joined) if scrubber is not None else joined
+    return tool_result_content_text(value, scrubber)
 
 
-def tool_result_summary(tool_name: str, value: Any) -> str:
+def tool_result_summary(
+    tool_name: str, value: Any, scrubber: Scrubber | None = None
+) -> str:
     display = tool_name or ""
-    text = bash_shell_output(value) if display == "Bash" else tool_result_content_text(value)
+    text = (
+        bash_shell_output(value, scrubber)
+        if display == "Bash"
+        else tool_result_content_text(value, scrubber)
+    )
+    if scrubber is not None:
+        # Scrub the unbounded payload first so a credential crossing either the
+        # raw bound or the preview cut cannot be truncated into a fragment.
+        text = scrubber.scrub(text)
     # Bound before whitespace normalization so a huge payload is never re-scanned.
     limit = TOOL_RESULT_SUMMARY_MAX_CHARS * 4
     if len(text) > limit:
@@ -668,7 +713,9 @@ def _context_usage_field(usage: Any, key: str) -> Any:
     return getattr(usage, key, None)
 
 
-def classify_claude_tool(tool_name: str, tool_input: Any) -> tuple[int, str]:
+def classify_claude_tool(
+    tool_name: str, tool_input: Any, scrubber: Scrubber | None = None
+) -> tuple[int, str]:
     """Map Claude built-in tool names to host ToolCategory plus Bash command preview."""
     if tool_name in READ_TOOL_NAMES:
         return harness_pb2.TOOL_CATEGORY_READ, ""
@@ -678,6 +725,8 @@ def classify_claude_tool(tool_name: str, tool_input: Any) -> tuple[int, str]:
         command = ""
         if isinstance(tool_input, dict):
             command = str(tool_input.get("command") or "")
+        if scrubber is not None:
+            command = scrubber.scrub(command)
         return harness_pb2.TOOL_CATEGORY_EXEC, command[:COMMAND_PREVIEW_MAX_CHARS]
     return harness_pb2.TOOL_CATEGORY_UNSPECIFIED, ""
 
@@ -1122,7 +1171,9 @@ class ClaudeAgentSession:
         return self._namespace.strip(tool_name or "")
 
     def _hook_arguments_json(self, tool_name: str, tool_input: Any) -> bytes:
-        summary = tool_argument_summary(self._display_name(tool_name), tool_input)
+        summary = tool_argument_summary(
+            self._display_name(tool_name), tool_input, self._scrubber
+        )
         return self._arguments_json(tool_input, summary)
 
     async def _on_pre_tool_use(self, input_data: dict[str, Any], tool_use_id: str | None, _context: Any) -> dict[str, Any]:
@@ -1134,7 +1185,9 @@ class ClaudeAgentSession:
             return {}
         tool_input = input_data.get("tool_input") or {}
         display = self._display_name(tool_name)
-        tool_category, command_preview = classify_claude_tool(display, tool_input)
+        tool_category, command_preview = classify_claude_tool(
+            display, tool_input, self._scrubber
+        )
         decision = await callbacks.pre_tool_use(
             str(tool_use_id or ""),
             display,
@@ -1178,7 +1231,7 @@ class ClaudeAgentSession:
             arguments_json=self._hook_arguments_json(tool_name, tool_input),
         )
         if display == "Bash":
-            output = bash_shell_output(input_data.get("tool_response"))
+            output = bash_shell_output(input_data.get("tool_response"), self._scrubber)
             if output:
                 await callbacks.emit_event(
                     _tool_event(
@@ -1278,13 +1331,13 @@ class ClaudeAgentSession:
             return
         call_id = str(tool_use_id or "")
         name = self._display_name(tool_name)
-        summary = tool_argument_summary(name, arguments)
+        summary = tool_argument_summary(name, arguments, self._scrubber)
         await callbacks.emit_event(
             _tool_event(
                 harness_pb2.SESSION_EVENT_KIND_TOOL_EXECUTION_START,
                 tool_call_id=call_id,
                 tool_name=name,
-                text=self._scrubber.scrub(summary),
+                text=summary,
                 arguments_json=self._arguments_json(arguments, summary),
             )
         )
@@ -1303,19 +1356,19 @@ class ClaudeAgentSession:
             return
         call_id = str(tool_use_id or "")
         name = self._display_name(tool_name)
-        summary = tool_result_summary(name, result) if succeeded else ""
+        summary = tool_result_summary(name, result, self._scrubber) if succeeded else ""
         await callbacks.emit_event(
             _tool_event(
                 harness_pb2.SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE,
                 tool_call_id=call_id,
                 tool_name=name,
-                text=_truncate(self._scrubber.scrub(summary), TOOL_RESULT_SUMMARY_MAX_CHARS),
+                text=summary,
                 error_message=self._scrubber.scrub(str(error_message or "")),
             )
         )
         if name != "Bash" or not succeeded:
             return
-        output = bash_shell_output(result)
+        output = bash_shell_output(result, self._scrubber)
         if not output:
             return
         await callbacks.emit_event(
@@ -1337,7 +1390,9 @@ class ClaudeAgentSession:
         if callbacks is None:
             return sdk.PermissionResultAllow(updated_input=input_data)
         display = self._display_name(tool_name)
-        tool_category, command_preview = classify_claude_tool(display, input_data)
+        tool_category, command_preview = classify_claude_tool(
+            display, input_data, self._scrubber
+        )
         tool_call_id = str(getattr(context, "tool_use_id", "") or "")
         subagent_id = str(getattr(context, "agent_id", "") or "")
         decision = await callbacks.pre_tool_use(
@@ -1556,7 +1611,9 @@ class ClaudeAgentSession:
                             if block_id:
                                 host_tool_call_ids.add(block_id)
                         else:
-                            tool_category, command_preview = classify_claude_tool(display, block_input)
+                            tool_category, command_preview = classify_claude_tool(
+                                display, block_input, self._scrubber
+                            )
                             await callbacks.pre_tool_use(
                                 block_id,
                                 display,
@@ -1667,7 +1724,7 @@ class ClaudeAgentSession:
             tool_name = str(getattr(block, "tool_name", "") or "")
             value = getattr(block, "content", None)
             is_error = bool(getattr(block, "is_error", False))
-            error_text = tool_result_content_text(value) or "tool failed"
+            error_text = tool_result_content_text(value, self._scrubber) or "tool failed"
             if tool_use_id not in host_ids:
                 # v2 forbids PreToolUse/PostToolUse for registered host tools.
                 await callbacks.post_tool_use(
