@@ -63,6 +63,13 @@
 > - `nib/server/dispatcher.go`：`handleClaim` 在 `Superseded` 判定下先完成 durable `ClearPendingClaim` 再退订过期世代跟踪，传输错误保留原键重试；
 > - 新增回归：`nib/actor/registry/domain/stage15_generation_supersession_test.go`、`nib/actor/gen/registry/stage15_registry_ctrl_test.go` 与 `nib/server/stage15_boundary_hardening_test.go` 覆盖真实生成 Registry Actor + Dispatcher 在 g6 获租并释放后拒绝 g3 首次准入并退订。
 > - 不涉及任何形式化契约或 `*.gen.go` / TLA 生成物修改。
+>
+> **范围增补记录（QC-005 / QC-006 已批准修复范围）**：为补齐 owner 级超域隔离与取消-完成竞态防护，本片范围进一步增补：
+> - `nib/actor/registry/types.go` 与 `nib/actor/registry/domain/{logic,scheduler}.go`：`SlotLease`、`ClaimSlotReq/Resp`、`PendingClaim`、`DrainReservation`、`ClaimIssuanceFence` 新增可选 `OwnerNamespace` / `OwnerKind`；owner scope 全量比较 `(Namespace, Kind, ID, SubID)`，保留空 namespace/kind 的旧 `OwnerScopeKey` 兼容格式；
+> - `nib/actor/gen/registry/logic.go`：控制投影 `OwnerScopeKeyFor` / `OwnerGenerationSnapshotFor` 与 `locateReleaseOwner` 使用完整 owner scope；
+> - `nib/server/dispatcher.go`：`buildClaimRequest` 透传 `spec.Owner.Namespace/Kind`，`handleClaim` 仅在响应完整 owner 身份与本任务 Claim 请求一致时执行 `Superseded` 退订；
+> - `nib/actor/task/domain/{state,control,terminal}.go`：`TaskRecord` 新增可选持久化标记 `terminal_from_cancel`，`Cancel` 写入的终态收据不被迟到 worker 完成误判为 `CompleteDuplicate` 而重写 `TaskCtrl`；
+> - 新增回归：`TestRegistryDomain_ReleasedFenceDoesNotSupersedeSiblingOwnerScope`、`TestRegistryCtrl_ReleasedFenceDoesNotSupersedeSiblingOwnerScope`、`TestClaimVerdictMatchesOwnerFullIdentity`、`TestStage15Server_DispatcherMismatchedSupersededVerdictDoesNotRetireTask`、`TestCanceledActiveAttemptLateCompletionDoesNotRewriteTaskControl`、`TestCompletedTaskDuplicateWorkerCompletionRemainsIdempotent` 与 `TestStage15Domain_StaleAttemptZeroAttemptAndWrongTaskIDCompleteNotDuplicate/canceled_active_attempt_late_completion_not_duplicate`。
 
 ---
 

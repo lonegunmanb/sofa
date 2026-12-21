@@ -775,3 +775,32 @@ func TestRegistryCtrl_ReleasedG6FenceRejectsG3FirstAdmission(t *testing.T) {
 	other := stage15Claim(t, rig, "taskC|g1|a0|c1", "run-other", "nodeB")
 	assert.True(t, other.Granted, "the freed worker must remain usable by unrelated work")
 }
+
+func TestRegistryCtrl_ReleasedFenceDoesNotSupersedeSiblingOwnerScope(t *testing.T) {
+	t.Parallel()
+	rig := newStage15CtrlRig(t, 1)
+
+	ownerA := stage15ClaimReq("taskA|g6|a1|c1", "run-shared", "node.shared")
+	ownerA.OwnerNamespace = "team-a"
+	ownerA.OwnerKind = "sofa.node"
+	g6 := rig.claim(t, ownerA)
+	require.True(t, g6.Granted)
+	require.Equal(t, "team-a", g6.OwnerNamespace)
+	require.Equal(t, "sofa.node", g6.OwnerKind)
+	rig.release(t, g6.LeaseID)
+
+	ownerB := stage15ClaimReq("taskB|g3|a1|c1", "run-shared", "node.shared")
+	ownerB.OwnerNamespace = "team-b"
+	ownerB.OwnerKind = "sofa.node"
+	g3 := rig.claim(t, ownerB)
+	assert.True(t, g3.Granted, "a sibling owner's shared run/node must still be granted")
+	assert.False(t, g3.Superseded)
+	assert.Equal(t, "team-b", g3.OwnerNamespace)
+	assert.Equal(t, "sofa.node", g3.OwnerKind)
+
+	env := loadStage15Envelope(t, rig.sm)
+	assert.Contains(t, env.Domain.ClaimIssuances, ownerA.LeaseKey)
+	assert.NotContains(t, env.Domain.ClosedClaims, ownerB.LeaseKey)
+	otherKey := registrydomain.OwnerScopeKeyFor("team-b", "sofa.node", "run-shared", "node.shared")
+	assert.Greater(t, env.Control.OwnerActiveGen[otherKey], uint64(0))
+}

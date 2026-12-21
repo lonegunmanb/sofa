@@ -131,10 +131,14 @@ func TestStage15Server_DispatcherRejectedClearRotatesKeyOnClaimAndBindPaths(t *t
 		registryClient := &fakeRegistryClient{}
 		registryClient.claimFn = func(_ context.Context, req *registry.ClaimSlotReq) (*registry.ClaimSlotResp, error) {
 			return &registry.ClaimSlotResp{
-				Granted:    false,
-				LeaseKey:   req.LeaseKey,
-				Superseded: true,
-				Reason:     "stale claim superseded by a newer claim for the same run/node",
+				Granted:        false,
+				LeaseKey:       req.LeaseKey,
+				OwnerNamespace: req.OwnerNamespace,
+				OwnerKind:      req.OwnerKind,
+				RunID:          req.RunID,
+				NodeAddr:       req.NodeAddr,
+				Superseded:     true,
+				Reason:         "stale claim superseded by a newer claim for the same owner",
 			}, nil
 		}
 		dispatcher := newPendingClaimDispatcher(t, &now, registryClient, tasks)
@@ -169,7 +173,11 @@ func TestStage15Server_DispatcherRejectedClearRotatesKeyOnClaimAndBindPaths(t *t
 		}
 		registryClient := &fakeRegistryClient{}
 		registryClient.claimFn = func(_ context.Context, req *registry.ClaimSlotReq) (*registry.ClaimSlotResp, error) {
-			return &registry.ClaimSlotResp{Granted: false, LeaseKey: req.LeaseKey, Superseded: true}, nil
+			return &registry.ClaimSlotResp{
+				Granted: false, LeaseKey: req.LeaseKey,
+				OwnerNamespace: req.OwnerNamespace, OwnerKind: req.OwnerKind,
+				RunID: req.RunID, NodeAddr: req.NodeAddr, Superseded: true,
+			}, nil
 		}
 		dispatcher := newPendingClaimDispatcher(t, &now, registryClient, tasks)
 
@@ -395,10 +403,14 @@ func TestStage15Server_DispatcherDropsStaleGenerationOnBothRealProjectAndProxyRe
 				}
 			case g3ID:
 				return &registry.ClaimSlotResp{
-					Granted:    false,
-					LeaseKey:   req.LeaseKey,
-					Superseded: true,
-					Reason:     "stale claim superseded by a newer claim for the same run/node",
+					Granted:        false,
+					LeaseKey:       req.LeaseKey,
+					OwnerNamespace: req.OwnerNamespace,
+					OwnerKind:      req.OwnerKind,
+					RunID:          req.RunID,
+					NodeAddr:       req.NodeAddr,
+					Superseded:     true,
+					Reason:         "stale claim superseded by a newer claim for the same owner",
 				}, nil
 			}
 			return &registry.ClaimSlotResp{}, nil
@@ -732,7 +744,8 @@ func TestStage15Server_DispatcherRealRegistryRejectsDelayedFirstClaimAfterSucces
 	require.NoError(t, sm.Get(ctx, actorrt.KeyActorEnvelope, &env))
 	assert.Contains(t, env.Domain.ClosedClaims, g3Key)
 	assert.Contains(t, env.Domain.ClaimIssuances, g6Key, "the released generation-6 issuance fence must remain authoritative")
-	assert.NotContains(t, env.Domain.Leases, g3Key)
+	assert.NotContains(t, env.Domain.LeaseKeys, g3Key)
+	assert.Empty(t, env.Domain.Leases)
 	assert.Empty(t, env.Domain.PendingQueue)
 	assert.Nil(t, env.Domain.ActiveDrain)
 	assert.Empty(t, g3Tasks.deads)
@@ -745,4 +758,42 @@ func TestStage15Server_DispatcherRealRegistryRejectsDelayedFirstClaimAfterSucces
 	assert.Equal(t, 2, registryClient.attempts,
 		"the retired generation must never compete for capacity again")
 	assert.Empty(t, g3Workers.starts)
+}
+
+func TestStage15Server_DispatcherMismatchedSupersededVerdictDoesNotRetireTask(t *testing.T) {
+	now := time.Date(2026, 6, 23, 4, 0, 0, 0, time.UTC)
+	tasks := &fakeTaskClient{}
+	tasks.getFn = func(_ context.Context, req *task.GetTaskReq) (*task.GetTaskResp, error) {
+		resp := queuedTaskResponse(req.Generation)
+		resp.Spec.Owner = model.OwnerRef{
+			Namespace: "team-a", Kind: "sofa.node", ID: "run-shared", SubID: "node.shared",
+		}
+		return resp, nil
+	}
+	registryClient := &fakeRegistryClient{}
+	registryClient.claimFn = func(_ context.Context, req *registry.ClaimSlotReq) (*registry.ClaimSlotResp, error) {
+		return &registry.ClaimSlotResp{
+			Granted:        false,
+			LeaseKey:       req.LeaseKey,
+			OwnerNamespace: "team-b",
+			OwnerKind:      req.OwnerKind,
+			RunID:          req.RunID,
+			NodeAddr:       req.NodeAddr,
+			Superseded:     true,
+			Reason:         "sibling owner superseded verdict",
+		}, nil
+	}
+	dispatcher := newPendingClaimDispatcher(t, &now, registryClient, tasks)
+
+	require.NoError(t, dispatcher.Step(context.Background()))
+	require.Len(t, registryClient.claims, 1)
+	require.Len(t, tasks.clears, 1)
+	require.Equal(t, "t1|g1|a0|c1", tasks.clears[0].LeaseKey)
+
+	now = now.Add(time.Second)
+	require.NoError(t, dispatcher.Step(context.Background()))
+	assert.Len(t, registryClient.claims, 2,
+		"a Superseded verdict from a sibling owner must not retire this tracked task")
+	assert.Equal(t, "t1|g1|a0|c2", registryClient.claims[1].LeaseKey)
+	assert.Len(t, tasks.gets, 2, "the tracked task must keep polling after a mismatched verdict")
 }

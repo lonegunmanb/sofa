@@ -251,6 +251,32 @@ func TestStage15Domain_StaleAttemptZeroAttemptAndWrongTaskIDCompleteNotDuplicate
 		assert.Equal(t, model.TaskStatusCanceled, st.Terminal.Status)
 	})
 
+	t.Run("canceled_active_attempt_late_completion_not_duplicate", func(t *testing.T) {
+		st := NewState()
+		rec := seedActiveTask(t, &st, 1)
+		require.Equal(t, uint64(2), st.Task.Attempt)
+		cancelVerdict, cancelResp, err := Cancel(&st, &tasktypes.CancelTaskReq{
+			TaskID: rec.TaskID, Generation: 1, ControlVersion: 1,
+		}, now)
+		require.NoError(t, err)
+		require.Equal(t, CancelAccepted, cancelVerdict, "%+v", cancelResp)
+		require.Equal(t, uint64(2), st.Task.Attempt, "cancellation keeps the active attempt number")
+		require.True(t, st.Task.TerminalFromCancel)
+
+		completeVerdict, completeResp, err := Complete(&st, &tasktypes.CompleteTaskReq{
+			TaskID: rec.TaskID, Generation: 1, Attempt: 2, LeaseID: "lease-1",
+			Status: model.TaskStatusCanceled, OutcomeDigest: "", FinishedAt: now,
+		}, now)
+		require.NoError(t, err)
+		assert.Equal(t, CompleteStale, completeVerdict, "%+v", completeResp)
+		assert.False(t, completeResp.Accepted)
+		assert.False(t, completeResp.Pinned)
+		assert.Equal(t, model.TaskStatusCanceled, st.Task.Status)
+		assert.Equal(t, model.TaskStatusCanceled, st.Task.TerminalStatus)
+		require.NotNil(t, st.Terminal)
+		assert.Equal(t, model.TaskStatusCanceled, st.Terminal.Status)
+	})
+
 	t.Run("wrong_task_id_not_duplicate", func(t *testing.T) {
 		st := NewState()
 		rec := seedActiveTask(t, &st, 1)

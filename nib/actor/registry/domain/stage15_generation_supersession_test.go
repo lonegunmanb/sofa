@@ -101,3 +101,48 @@ func TestRegistryDomain_SameGenerationLowerAttemptFirstAdmissionIsNotSuperseded(
 	assert.Contains(t, st.ClosedClaims, lower.LeaseKey)
 	assert.Len(t, st.Leases, 1, "the active same-generation lease must be preserved")
 }
+
+func TestRegistryDomain_ReleasedFenceDoesNotSupersedeSiblingOwnerScope(t *testing.T) {
+	t.Parallel()
+	now := testClock()
+	pol := Policy{}.Normalized()
+
+	for _, tc := range []struct {
+		name      string
+		namespace string
+		kind      string
+	}{
+		{name: "different_namespace", namespace: "team-b", kind: "sofa.node"},
+		{name: "different_kind", namespace: "team-a", kind: "custom.node"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := NewState()
+			registerTestWorker(t, &st, now, "w1", 1, "sofa")
+
+			ownerA := issue137Claim("taskA|g6|a0|c1", "run-shared", "node.shared", "sofa", now)
+			ownerA.OwnerNamespace = "team-a"
+			ownerA.OwnerKind = "sofa.node"
+			verdict, resp, err := Claim(&st, pol, ownerA, now)
+			require.NoError(t, err)
+			require.Equal(t, ClaimGranted, verdict, "%+v", resp)
+			require.Equal(t, "team-a", resp.OwnerNamespace)
+			require.Equal(t, "sofa.node", resp.OwnerKind)
+			releaseByLeaseID(t, &st, pol, resp.LeaseID, now.Add(time.Second))
+			assert.Empty(t, st.Leases)
+
+			ownerB := issue137Claim("taskB|g3|a0|c1", "run-shared", "node.shared", "sofa", now.Add(2*time.Second))
+			ownerB.OwnerNamespace = tc.namespace
+			ownerB.OwnerKind = tc.kind
+			verdict, resp, err = Claim(&st, pol, ownerB, now.Add(2*time.Second))
+			require.NoError(t, err)
+			assert.Equal(t, ClaimGranted, verdict, "%+v", resp)
+			assert.True(t, resp.Granted,
+				"a retained released fence from a different owner identity must not retire this owner")
+			assert.False(t, resp.Superseded)
+			assert.Equal(t, tc.namespace, resp.OwnerNamespace)
+			assert.Equal(t, tc.kind, resp.OwnerKind)
+			assert.NotContains(t, st.ClosedClaims, ownerB.LeaseKey)
+			assert.Contains(t, st.ClaimIssuances, ownerA.LeaseKey)
+		})
+	}
+}

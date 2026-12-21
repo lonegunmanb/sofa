@@ -1280,7 +1280,7 @@ func removeLease(st *State, leaseID string) {
 
 // purgeProcessLeases drops every lease of one DEAD process and records the
 // durable dead-owner notices for the affected owners.
-func purgeProcessLeases(st *State, processID, reason string, now time.Time) []regtypes.SlotLease {
+func takeProcessLeases(st *State, processID string) []regtypes.SlotLease {
 	purged := make([]regtypes.SlotLease, 0)
 	for leaseID, lease := range st.Leases {
 		if lease.ProcessID != processID {
@@ -1293,6 +1293,38 @@ func purgeProcessLeases(st *State, processID, reason string, now time.Time) []re
 		}
 	}
 	sort.Slice(purged, func(i, j int) bool { return purged[i].LeaseID < purged[j].LeaseID })
+	return purged
+}
+
+func mergeLeaseFence(fence *regtypes.ClaimIssuanceFence, lease regtypes.SlotLease) {
+	if fence.OwnerNamespace == "" {
+		fence.OwnerNamespace = lease.OwnerNamespace
+	}
+	if fence.OwnerKind == "" {
+		fence.OwnerKind = lease.OwnerKind
+	}
+	if fence.RunID == "" {
+		fence.RunID = lease.RunID
+	}
+	if fence.NodeAddr == "" {
+		fence.NodeAddr = lease.NodeAddr
+	}
+	// A missing or collected original fence was timestamped first admission: carry the
+	// purged lease's immutable timing into the retirement witness so it cannot be
+	// mistaken for a legacy zero-IssuedAt request and refreshed into a fresh deadline.
+	if fence.LegacyIssuedAt {
+		return
+	}
+	if fence.IssuedAt.IsZero() {
+		fence.IssuedAt = lease.ClaimIssuedAt
+	}
+	if fence.Deadline.IsZero() {
+		fence.Deadline = lease.ClaimDeadline
+	}
+}
+
+func purgeProcessLeases(st *State, processID, reason string, now time.Time) []regtypes.SlotLease {
+	purged := takeProcessLeases(st, processID)
 	for _, lease := range purged {
 		// Retain the owner identity on the fence for a bounded retirement window so the
 		// later ReleaseClosed can still locate and clean the control projection, without
@@ -1302,29 +1334,7 @@ func purgeProcessLeases(st *State, processID, reason string, now time.Time) []re
 		if !ok && lease.LeaseKey != "" {
 			st.ClaimIssuanceOrder = append(st.ClaimIssuanceOrder, lease.LeaseKey)
 		}
-		if fence.OwnerNamespace == "" && lease.OwnerNamespace != "" {
-			fence.OwnerNamespace = lease.OwnerNamespace
-		}
-		if fence.OwnerKind == "" && lease.OwnerKind != "" {
-			fence.OwnerKind = lease.OwnerKind
-		}
-		if fence.RunID == "" && lease.RunID != "" {
-			fence.RunID = lease.RunID
-		}
-		if fence.NodeAddr == "" && lease.NodeAddr != "" {
-			fence.NodeAddr = lease.NodeAddr
-		}
-		// A missing or collected original fence was timestamped first admission: carry the
-		// purged lease's immutable timing into the retirement witness so it cannot be
-		// mistaken for a legacy zero-IssuedAt request and refreshed into a fresh deadline.
-		if !fence.LegacyIssuedAt {
-			if fence.IssuedAt.IsZero() {
-				fence.IssuedAt = lease.ClaimIssuedAt
-			}
-			if fence.Deadline.IsZero() {
-				fence.Deadline = lease.ClaimDeadline
-			}
-		}
+		mergeLeaseFence(&fence, lease)
 		fence.RetiredAt = now
 		if lease.LeaseKey != "" {
 			st.ClaimIssuances[lease.LeaseKey] = fence
