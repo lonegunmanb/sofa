@@ -194,7 +194,7 @@ class _ForwarderTurnCallbacks:
                     ),
                     subagent_id=sanitize_utf8(str(payload.get("subagent_id", ""))),
                 )
-            except BaseException as exc:  # noqa: BLE001 - propagate to caller future
+            except BaseException as exc:
                 if not future.done():
                     future.set_exception(exc)
                 raise
@@ -220,7 +220,7 @@ class _ForwarderTurnCallbacks:
                     subagent_id=sanitize_utf8(str(payload.get("subagent_id", ""))),
                     arguments_json=payload.get("arguments_json", b""),
                 )
-            except BaseException as exc:  # noqa: BLE001 - propagate to caller future
+            except BaseException as exc:
                 if not future.done():
                     future.set_exception(exc)
                 raise
@@ -566,7 +566,7 @@ class AgentHarnessServicer(BaseHarnessServicer):
                     await forwarder.send_flush_ack(flush_id)
                 except asyncio.CancelledError:
                     raise
-                except Exception:  # noqa: BLE001 - flush failure must not kill reader
+                except Exception:
                     logger.exception("flush request handling failed")
 
             forwarder = AsyncTurnForwarder(

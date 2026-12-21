@@ -1202,8 +1202,10 @@ async def _case_standalone_bridge_and_packaging() -> None:
         [
             sys.executable,
             "-c",
-            "import sofa_harness_agy.servicer, sofa_harness_agy.acp_backend, "
-            "sofa_harness_agy.hook_bridge, sofa_harness_agy.mcp_stdio_bridge; print('ok')",
+            (
+                "import sofa_harness_agy.servicer, sofa_harness_agy.acp_backend, "
+                "sofa_harness_agy.hook_bridge, sofa_harness_agy.mcp_stdio_bridge; print('ok')"
+            ),
         ],
         "",
         packaging_env,
