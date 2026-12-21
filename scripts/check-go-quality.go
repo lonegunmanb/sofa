@@ -92,6 +92,7 @@ func runDeadcodeCheck(env []string) error {
 
 type qualityScope struct {
 	full           bool
+	lintAll        bool
 	changedFiles   []string
 	directDirs     []string
 	testPkgs       []string
@@ -487,6 +488,7 @@ func computeScope(env []string) qualityScope {
 		return qualityScope{full: true}
 	}
 	scope := qualityScope{
+		lintAll:        sel.LintAll,
 		changedFiles:   changed,
 		lintCodex:      sel.LintCodex,
 		lintCopilot:    sel.LintCopilot,
@@ -617,7 +619,7 @@ func buildStaticChecks(env []string, scope qualityScope) ([]func() error, error)
 	var checks []func() error
 	lintBin, hasLint := findGolangCILint()
 
-	if scope.full {
+	if scope.full || scope.lintAll {
 		if hasLint {
 			rootArgs := []string{"run", "--allow-parallel-runners", "./nib/...", "./cmd/...", "./internal/...", "./pkg/...", "./scripts/...", "./tools/...", "./verification/..."}
 			checks = append(checks, makeLintCheck(lintBin, ".", rootArgs, env))
@@ -662,7 +664,7 @@ func buildStaticChecks(env []string, scope qualityScope) ([]func() error, error)
 		}
 	}
 
-	if scope.full || scope.lintHarnessSDK {
+	if scope.full || scope.lintAll || scope.lintHarnessSDK {
 		if _, err := os.Stat(filepath.FromSlash("nib/sdk/go/go.mod")); err == nil {
 			if hasLint {
 				sub := filepath.Join("nib", "sdk", "go")

@@ -9,6 +9,7 @@ import "strings"
 // expansion.
 type Selection struct {
 	Full           bool
+	LintAll        bool
 	NonDocChanged  bool
 	LintCodex      bool
 	LintCopilot    bool
@@ -36,9 +37,18 @@ func Select(changed []string) Selection {
 		sel.AddDirs = append(sel.AddDirs, dir)
 	}
 	for _, f := range changed {
-		if isFullTrigger(f) {
+		if isFullTestTrigger(f) {
 			sel.Full = true
 			return sel
+		}
+		if isFullLintTrigger(f) {
+			// Lint-config and gate-script changes affect every module's lint
+			// verdict, so force a full lint pass without forcing tests on
+			// unrelated packages whose behavior did not change.
+			sel.LintAll = true
+			sel.LintCodex = true
+			sel.LintCopilot = true
+			sel.LintHarnessSDK = true
 		}
 		if !IsDocOnly(f) {
 			sel.NonDocChanged = true
@@ -73,9 +83,18 @@ func Select(changed []string) Selection {
 	return sel
 }
 
-func isFullTrigger(path string) bool {
+func isFullTestTrigger(path string) bool {
 	switch path {
-	case "go.mod", "go.sum", ".golangci.yml", "scripts/check-go-quality.go":
+	case "go.mod", "go.sum":
+		return true
+	default:
+		return false
+	}
+}
+
+func isFullLintTrigger(path string) bool {
+	switch path {
+	case ".golangci.yml", "scripts/check-go-quality.go":
 		return true
 	default:
 		return false
