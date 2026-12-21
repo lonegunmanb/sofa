@@ -281,6 +281,61 @@ func run(stream interface{ Send(*harnessv2.PluginTurnFrame) error }) error {
 `,
 			violations: false,
 		},
+		{
+			name: "bound RunTurn stream Send method event send is rejected",
+			source: `package sample
+
+func run(stream harnessv2.AgentHarness_RunTurnServer) error {
+	send := stream.Send
+	return send(&harnessv2.PluginTurnFrame{Payload: &harnessv2.PluginTurnFrame_Event{Event: nil}})
+}
+`,
+			violations: true,
+		},
+		{
+			name: "bound RunTurn stream SendMsg callback is rejected",
+			source: `package sample
+
+func register(sender func(*harnessv2.PluginTurnFrame) error) {}
+
+func run(stream harnessv2.AgentHarness_RunTurnServer) error {
+	register(stream.SendMsg)
+	return nil
+}
+`,
+			violations: true,
+		},
+		{
+			name: "bound Send method reference is rejected even for terminal frame",
+			source: `package sample
+
+func run(stream harnessv2.AgentHarness_RunTurnServer) error {
+	send := stream.Send
+	return send(&harnessv2.PluginTurnFrame{Payload: &harnessv2.PluginTurnFrame_TurnResult{TurnResult: nil}})
+}
+`,
+			violations: true,
+		},
+		{
+			name: "parenthesized bound Send call is rejected",
+			source: `package sample
+
+func run(stream harnessv2.AgentHarness_RunTurnServer) error {
+	return (stream.Send)(&harnessv2.PluginTurnFrame{Payload: &harnessv2.PluginTurnFrame_Event{Event: nil}})
+}
+`,
+			violations: true,
+		},
+		{
+			name: "direct terminal send on generated RunTurn stream is allowed",
+			source: `package sample
+
+func run(stream harnessv2.AgentHarness_RunTurnServer) error {
+	return stream.Send(&harnessv2.PluginTurnFrame{Payload: &harnessv2.PluginTurnFrame_TurnResult{TurnResult: nil}})
+}
+`,
+			violations: false,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -306,7 +361,9 @@ func run(stream interface{ Send(*harnessv2.PluginTurnFrame) error }) error {
 // only a safe non-event PluginTurnFrame response. Package-level helpers and
 // local variable assignments are resolved, so inline constructors, local
 // event frames, and frame-builder helpers returning PluginTurnFrame_Event are
-// all rejected.
+// all rejected. Any Send/SendMsg method reference outside a direct send call
+// (bound method value, callback argument, return, package-level binding, or
+// parenthesized call) is also rejected.
 func directPluginEventSends(path string) ([]string, error) {
 	parsed, err := parsePluginPackage(path)
 	if err != nil {
@@ -378,6 +435,30 @@ func safeFrameHelpers(funcs map[string]*ast.FuncDecl) map[string]bool {
 
 func scanPluginStreamSends(pf parsedPluginFile, safeHelpers map[string]bool) []string {
 	var violations []string
+	directSendSelectors := make(map[token.Pos]bool)
+	ast.Inspect(pf.file, func(node ast.Node) bool {
+		call, ok := node.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		if sel, selOK := call.Fun.(*ast.SelectorExpr); selOK && isSendMethod(sel.Sel.Name) {
+			directSendSelectors[sel.Pos()] = true
+		}
+		return true
+	})
+	// Fail closed on any Send/SendMsg method value reference outside a direct
+	// call: a bound method value, passed callback, returned method, or
+	// package-level binding would otherwise hide the frame argument from this
+	// guard.
+	ast.Inspect(pf.file, func(node ast.Node) bool {
+		sel, ok := node.(*ast.SelectorExpr)
+		if !ok || !isSendMethod(sel.Sel.Name) || directSendSelectors[sel.Pos()] {
+			return true
+		}
+		pos := pf.fset.Position(sel.Pos())
+		violations = append(violations, pos.String()+": stream.Send/SendMsg referenced outside a direct send call (bypasses TurnForwarder.EmitEvent)")
+		return true
+	})
 	for _, decl := range pf.file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
 		if !ok || fn.Body == nil {
