@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -32,10 +31,9 @@ const (
 
 func (w *TaskWorker) runTask(act *activeTask) {
 	defer act.closeDone()
-	defer w.removeActive(act)
+	defer w.settleActive(act)
 	defer act.clearSecrets()
 	defer act.closeProxy()
-	defer w.finalizePauseHandoff(act)
 	defer w.cleanupSidecarNode(act)
 	rt := newTaskRuntime(w, act)
 	defer rt.closeHostHelper()
@@ -390,7 +388,7 @@ func isOpaqueDigest(value string) bool {
 	return true
 }
 
-func (w *TaskWorker) removeActive(act *activeTask) {
+func (w *TaskWorker) settleActive(act *activeTask) {
 	if act == nil {
 		return
 	}
@@ -428,48 +426,28 @@ func (w *TaskWorker) recordPauseCheckpoint(act *activeTask, epoch uint64, err er
 	if act == nil || epoch == 0 {
 		return
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if act.pauseEpoch != epoch || !act.paused || act.fenced || act.aborted {
-		return
-	}
-	if err == nil {
-		act.pauseAccepted = true
-		act.pauseErr = nil
-		return
-	}
-	if !act.pauseAccepted {
-		act.pauseErr = err
-	}
-}
-
-func (w *TaskWorker) finalizePauseHandoff(act *activeTask) {
-	if act == nil {
-		return
+	accepted := err == nil
+	timedOut := errors.Is(err, context.DeadlineExceeded)
+	errReason := ""
+	if err != nil {
+		errReason = err.Error()
+		if act.secrets != nil {
+			errReason = act.secrets.ScrubStrict(errReason)
+		}
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if act.pauseEpoch == 0 || act.fenced {
+	if w.stateMachine == nil {
 		return
 	}
-	key := pauseHandoffKeyForAssign(act.assign, w.processID)
-	if act.aborted {
-		w.pauseHandoffs.record(key, pauseHandoffResult{
-			status: http.StatusConflict,
-			reason: "pause checkpoint handoff was interrupted by abort",
-		})
-		return
-	}
-	if act.pauseAccepted {
-		w.pauseHandoffs.record(key, pauseHandoffResult{accepted: true, status: http.StatusOK})
-		return
-	}
-	result := pauseHandoffFailure(act.pauseErr)
-	if act.secrets != nil {
-		result.reason = act.secrets.ScrubStrict(result.reason)
-	}
-	act.suppressCompletion = true
-	w.pauseHandoffs.record(key, result)
+	_, _ = w.stateMachine.OnRecordPauseCheckpoint(context.Background(), &domain.RecordPauseCheckpointReq{
+		ProcessID:  act.assign.ProcessID,
+		Key:        act.key,
+		PauseEpoch: epoch,
+		Accepted:   accepted,
+		ErrReason:  errReason,
+		TimedOut:   timedOut,
+	})
 }
 
 type taskRuntime struct {

@@ -196,8 +196,6 @@ type activeTask struct {
 	pauseOnce          sync.Once
 	paused             bool
 	pauseEpoch         uint64
-	pauseAccepted      bool
-	pauseErr           error
 	aborted            bool
 	fenced             bool
 	suppressCompletion bool
@@ -281,7 +279,6 @@ type TaskWorker struct {
 	closeSMOnce         sync.Once
 	epochCtx            context.Context
 	epochCancel         context.CancelFunc
-	pauseHandoffs       *pauseHandoffLedger
 	heartbeat           time.Duration
 	runCtx              context.Context
 	cancelRun           context.CancelFunc

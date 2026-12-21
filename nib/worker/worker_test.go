@@ -738,38 +738,63 @@ func TestWorkerPauseCheckpointFailureIsRetainedAndNotAcknowledged(t *testing.T) 
 }
 
 func TestPauseHandoffLedgerMatchesExactFenceAndRemovesStaleResult(t *testing.T) {
-	ledger := newPauseHandoffLedger(2)
-	key := pauseHandoffKey{
-		processID: "proc-1", leaseID: "lease-1", taskID: "task-1", generation: 1, attempt: 1,
-	}
-	ledger.record(key, pauseHandoffResult{status: http.StatusGatewayTimeout, reason: "denied"})
+	var st domain.State
+	outcome, _ := domain.Init(&st, domain.InitReq{ProcessID: "proc-1", MaxConcurrency: 2, LedgerLimit: 2})
+	require.Equal(t, domain.InitApplied, outcome)
 
-	result, ok := ledger.lookup(key)
+	req := domain.BeginReserveReq{
+		ProcessID: "proc-1", LeaseID: "lease-1", TaskID: "task-1",
+		Generation: 1, Attempt: 1, ExecutorSupported: true,
+	}
+	reserveOutcome, reserved := domain.BeginReserve(&st, req)
+	require.Equal(t, domain.ReserveAccepted, reserveOutcome)
+	commitOutcome, _ := domain.CommitLaunch(&st, domain.CommitLaunchReq{ProcessID: "proc-1", Key: reserved.Key})
+	require.Equal(t, domain.CommitAccepted, commitOutcome)
+
+	pauseOutcome, pauseResp := domain.RequestPause(&st, domain.ControlReq{
+		ProcessID: "proc-1", LeaseID: "lease-1", TaskID: "task-1", Generation: 1, Attempt: 1,
+	})
+	require.Equal(t, domain.ControlMatched, pauseOutcome)
+	_, _ = domain.RecordPauseCheckpoint(&st, domain.RecordPauseCheckpointReq{
+		ProcessID: "proc-1", Key: reserved.Key, PauseEpoch: pauseResp.PauseEpoch,
+		Accepted: false, ErrReason: "denied", TimedOut: true,
+	})
+	settleOutcome, _ := domain.SettleActive(&st, domain.SettleActiveReq{ProcessID: "proc-1", Key: reserved.Key})
+	require.Equal(t, domain.SettleSuppressed, settleOutcome)
+
+	key := domain.PauseHandoffKey{
+		ProcessID: "proc-1", LeaseID: "lease-1", TaskID: "task-1", Generation: 1, Attempt: 1,
+	}
+	result, ok := st.PauseHandoffs.Lookup(key)
 	require.True(t, ok)
-	assert.Equal(t, http.StatusGatewayTimeout, result.status)
+	assert.Equal(t, http.StatusGatewayTimeout, result.NormalizedStatus())
+	assert.Equal(t, "denied", result.NormalizedReason())
 
 	withoutAttempt := key
-	withoutAttempt.attempt = 0
-	_, ok = ledger.lookup(withoutAttempt)
+	withoutAttempt.Attempt = 0
+	_, ok = st.PauseHandoffs.Lookup(withoutAttempt)
 	assert.True(t, ok, "lease-scoped retry without attempt must retain the handoff result")
 
 	withoutLease := key
-	withoutLease.leaseID = ""
-	_, ok = ledger.lookup(withoutLease)
+	withoutLease.LeaseID = ""
+	_, ok = st.PauseHandoffs.Lookup(withoutLease)
 	assert.True(t, ok, "attempt-scoped retry without lease must retain the handoff result")
 
 	otherLease := key
-	otherLease.leaseID = "lease-2"
-	_, ok = ledger.lookup(otherLease)
+	otherLease.LeaseID = "lease-2"
+	_, ok = st.PauseHandoffs.Lookup(otherLease)
 	assert.False(t, ok, "a different lease must not inherit another assignment's result")
 
 	otherAttempt := key
-	otherAttempt.attempt = 2
-	_, ok = ledger.lookup(otherAttempt)
+	otherAttempt.Attempt = 2
+	_, ok = st.PauseHandoffs.Lookup(otherAttempt)
 	assert.False(t, ok, "a different attempt must not inherit another assignment's result")
 
-	ledger.remove(key)
-	_, ok = ledger.lookup(key)
+	replayOutcome, replayed := domain.BeginReserve(&st, req)
+	require.Equal(t, domain.ReserveAccepted, replayOutcome)
+	recommitOutcome, _ := domain.CommitLaunch(&st, domain.CommitLaunchReq{ProcessID: "proc-1", Key: replayed.Key})
+	require.Equal(t, domain.CommitAccepted, recommitOutcome)
+	_, ok = st.PauseHandoffs.Lookup(key)
 	assert.False(t, ok)
 }
 

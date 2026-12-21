@@ -56,24 +56,23 @@ func NewTaskWorker(opts Options) (*TaskWorker, error) {
 		return nil, err
 	}
 	return &TaskWorker{
-		opts:          opts,
-		processID:     processID,
-		appID:         appID,
-		taints:        taints,
-		executors:     opts.Executors,
-		active:        make(map[string]*activeTask),
-		stateMachine:  sm,
-		epochCtx:      epochCtx,
-		epochCancel:   epochCancel,
-		pauseHandoffs: newPauseHandoffLedger(defaultPauseHandoffLedgerLimit),
-		heartbeat:     opts.HeartbeatInterval,
-		runCtx:        runCtx,
-		cancelRun:     cancelRun,
-		stopCh:        make(chan struct{}),
-		llmProxy:      llmProxy,
-		devices:       devicehealth.Clone(opts.Capacity.Devices),
-		registered:    make(chan struct{}),
-		sidecar:       sidecar,
+		opts:         opts,
+		processID:    processID,
+		appID:        appID,
+		taints:       taints,
+		executors:    opts.Executors,
+		active:       make(map[string]*activeTask),
+		stateMachine: sm,
+		epochCtx:     epochCtx,
+		epochCancel:  epochCancel,
+		heartbeat:    opts.HeartbeatInterval,
+		runCtx:       runCtx,
+		cancelRun:    cancelRun,
+		stopCh:       make(chan struct{}),
+		llmProxy:     llmProxy,
+		devices:      devicehealth.Clone(opts.Capacity.Devices),
+		registered:   make(chan struct{}),
+		sidecar:      sidecar,
 	}, nil
 }
 
@@ -264,14 +263,14 @@ func (w *TaskWorker) Start(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			w.stopActive(false)
+			w.stopActive()
 			w.closeLLMProxy()
 			w.closeExecutors()
 			w.closeStateMachine()
 			return nil
 		case <-w.stopCh:
 			timer.Stop()
-			w.stopActive(false)
+			w.stopActive()
 			w.closeLLMProxy()
 			w.closeExecutors()
 			w.closeStateMachine()
@@ -290,7 +289,7 @@ func (w *TaskWorker) Stop() {
 		w.markStopping()
 		w.cancelRun()
 		close(w.stopCh)
-		w.stopActive(true)
+		w.stopActive()
 		if w.sidecar != nil {
 			w.sidecar.CleanupAll()
 		}
@@ -375,7 +374,6 @@ func (w *TaskWorker) selfFence(ctx context.Context, authoritativeTaints []string
 		})
 	}
 	clear(w.active)
-	w.pauseHandoffs.reset()
 	if known {
 		w.taints = append([]string(nil), authoritativeTaints...)
 	}
@@ -410,13 +408,35 @@ func (w *TaskWorker) markStopping() {
 	w.mu.Unlock()
 }
 
-func (w *TaskWorker) stopActive(markAborted bool) {
+// stopActive marks every in-flight task aborted before settling its running
+// workerstate entry, so both Start and Stop shutdown paths retain the
+// interrupted 409 pause handoff rather than letting an accepted checkpoint
+// settle as successful.
+func (w *TaskWorker) stopActive() {
 	w.mu.Lock()
 	w.stopping = true
 	snaps := make([]handleStopSnapshot, 0, len(w.active))
 	for _, act := range w.active {
-		if markAborted {
-			act.aborted = true
+		act.aborted = true
+		if w.stateMachine != nil {
+			_, _ = w.stateMachine.OnRequestAbort(context.Background(), &domain.ControlReq{
+				ProcessID:  act.assign.ProcessID,
+				LeaseID:    act.assign.LeaseID,
+				TaskID:     act.assign.TaskID,
+				Generation: act.assign.Generation,
+				Attempt:    act.assign.Attempt,
+			})
+		}
+		// RESERVING entries are released through OnRollbackReserve by their
+		// launch path; only RUNNING entries are settled here (generated
+		// OnSettleActive adjusts the slot/ActiveCount maps for phase 2 only).
+		if w.stateMachine != nil && act.phase == domain.PhaseRunning {
+			_, _ = w.stateMachine.OnSettleActive(context.Background(), &domain.SettleActiveReq{
+				ProcessID:          act.assign.ProcessID,
+				Key:                act.key,
+				MarkFenced:         act.fenced,
+				SuppressCompletion: true,
+			})
 		}
 		snaps = append(snaps, handleStopSnapshot{
 			act:       act,
@@ -430,7 +450,7 @@ func (w *TaskWorker) stopActive(markAborted bool) {
 			_ = snap.proxy.Revoke()
 		}
 		snap.act.cancel()
-		if markAborted && snap.reserving {
+		if snap.reserving {
 			snap.act.closeDone()
 		}
 	}

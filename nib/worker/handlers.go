@@ -370,12 +370,6 @@ func (w *TaskWorker) commitStartLaunch(pid string, handle *activeTask, resolved 
 		if w.active[handle.key] == handle {
 			delete(w.active, handle.key)
 		}
-		if handle.pauseEpoch > 0 {
-			w.pauseHandoffs.record(pauseHandoffKeyForAssign(handle.assign, processID), pauseHandoffResult{
-				status: http.StatusConflict,
-				reason: "pause checkpoint handoff was interrupted by abort",
-			})
-		}
 		w.mu.Unlock()
 		cleanupReservedHandle(handle, resolved, proxyAttempt)
 		return StartTaskResp{Accepted: true, ProcessID: processID}, http.StatusOK, nil
@@ -399,7 +393,6 @@ func (w *TaskWorker) commitStartLaunch(pid string, handle *activeTask, resolved 
 	handle.secrets = resolved
 	handle.proxy = proxyAttempt
 	handle.phase = domain.PhaseRunning
-	w.pauseHandoffs.remove(pauseHandoffKeyForAssign(handle.assign, processID))
 	w.mu.Unlock()
 	if previousProxy != nil {
 		_ = previousProxy.Revoke()
@@ -458,77 +451,135 @@ func (w *TaskWorker) handleAbortTask(wr http.ResponseWriter, r *http.Request) {
 	writeJSON(wr, http.StatusOK, ControlTaskResp{Accepted: true, Found: true, ProcessID: processID})
 }
 
+type pauseRequestState struct {
+	outcome   domain.ControlOutcome
+	processID string
+	target    *activeTask
+	assign    executor.AssignedTask
+	retained  domain.PauseHandoffResult
+}
+
+func (w *TaskWorker) requestPauseState(req ControlTaskReq) (pauseRequestState, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopping || w.stateMachine == nil {
+		return pauseRequestState{}, turnrt.ErrClosed
+	}
+	resp, err := w.stateMachine.OnRequestPause(context.Background(), &domain.ControlReq{
+		ProcessID:  req.ProcessID,
+		LeaseID:    req.LeaseID,
+		TaskID:     req.TaskID,
+		Generation: req.Generation,
+		Attempt:    req.Attempt,
+	})
+	if err != nil {
+		return pauseRequestState{}, err
+	}
+	if resp == nil {
+		return pauseRequestState{}, turnrt.ErrClosed
+	}
+	state := pauseRequestState{outcome: resp.Outcome, processID: resp.ProcessID}
+	if resp.Outcome == domain.ControlRetained && resp.Retained != nil {
+		state.retained = *resp.Retained
+	}
+	if resp.Outcome == domain.ControlMatched {
+		if act := w.active[resp.MatchedKey]; act != nil {
+			act.paused = true
+			act.pauseEpoch = resp.PauseEpoch
+			act.pauseOnce.Do(func() { close(act.pauseCh) })
+			state.target = act
+			state.assign = act.assign
+		}
+	}
+	return state, nil
+}
+
 func (w *TaskWorker) handlePauseTask(wr http.ResponseWriter, r *http.Request) {
 	var req ControlTaskReq
 	if !decodeJSON(wr, r, &req) {
 		return
 	}
-	if req.ProcessID != "" && req.ProcessID != w.ProcessID() {
+	state, err := w.requestPauseState(req)
+	if err != nil {
+		writeStateMachineError(wr, err)
+		return
+	}
+	switch state.outcome {
+	case domain.ControlStaleProcess:
 		writeError(wr, http.StatusConflict, "STALE_PROCESS", "process_id does not match")
+	case domain.ControlRetained:
+		writePauseHandoffResponse(wr, state.retained, state.processID)
+	case domain.ControlMatched:
+		w.awaitPauseHandoff(wr, r, state)
+	default:
+		writeJSON(wr, http.StatusOK, ControlTaskResp{Accepted: true, Found: false, ProcessID: state.processID})
+	}
+}
+
+func (w *TaskWorker) awaitPauseHandoff(wr http.ResponseWriter, r *http.Request, state pauseRequestState) {
+	if state.target == nil {
+		writeJSON(wr, http.StatusOK, ControlTaskResp{Accepted: true, Found: false, ProcessID: state.processID})
 		return
 	}
-	if result, ok := w.retainedPauseHandoff(req); ok {
-		writePauseHandoffResponse(wr, result, w.ProcessID())
-		return
-	}
-	var target *activeTask
-	found := w.controlActive(req, func(act *activeTask) {
-		w.markPauseRequestedLocked(act)
-		target = act
-	})
-	if !found || target == nil {
-		writeJSON(wr, http.StatusOK, ControlTaskResp{Accepted: true, Found: false, ProcessID: w.ProcessID()})
-		return
-	}
-	if !waitForActiveDone(r.Context(), target) {
+	if !waitForActiveDone(r.Context(), state.target) {
 		writeJSON(wr, http.StatusGatewayTimeout, ControlTaskResp{
 			Accepted:  false,
 			Found:     true,
-			ProcessID: w.ProcessID(),
+			ProcessID: state.processID,
 			Reason:    "pause checkpoint handoff did not complete before the request deadline",
 		})
 		return
 	}
-	result, ok := w.pauseHandoffForAssign(target.assign)
+	result, resultPID, ok := w.lookupPauseHandoff(state.assign)
 	if !ok {
 		writeJSON(wr, http.StatusGatewayTimeout, ControlTaskResp{
 			Accepted:  false,
 			Found:     true,
-			ProcessID: w.ProcessID(),
+			ProcessID: resultPID,
 			Reason:    "pause checkpoint handoff was not confirmed",
 		})
 		return
 	}
-	writePauseHandoffResponse(wr, result, w.ProcessID())
+	writePauseHandoffResponse(wr, result, resultPID)
 }
 
-func (w *TaskWorker) markPauseRequestedLocked(act *activeTask) {
-	if act == nil || act.paused {
+func (w *TaskWorker) lookupPauseHandoff(assign executor.AssignedTask) (domain.PauseHandoffResult, string, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stateMachine == nil {
+		return domain.PauseHandoffResult{}, w.processID, false
+	}
+	_, dom := w.stateMachine.Snapshot()
+	key := domain.PauseHandoffKey{
+		ProcessID:  assign.ProcessID,
+		LeaseID:    assign.LeaseID,
+		TaskID:     assign.TaskID,
+		Generation: assign.Generation,
+		Attempt:    assign.Attempt,
+	}
+	result, ok := dom.PauseHandoffs.Lookup(key)
+	return result, dom.ProcessID, ok
+}
+
+func writePauseHandoffResponse(wr http.ResponseWriter, result domain.PauseHandoffResult, processID string) {
+	writeJSON(wr, result.NormalizedStatus(), ControlTaskResp{
+		Accepted:  result.Accepted,
+		Found:     true,
+		ProcessID: processID,
+		Reason:    result.NormalizedReason(),
+	})
+}
+
+func writeStateMachineError(wr http.ResponseWriter, err error) {
+	if errors.Is(err, turnrt.ErrClosed) {
+		writeError(wr, http.StatusServiceUnavailable, "WORKER_STOPPING", "worker is stopping")
 		return
 	}
-	act.paused = true
-	act.pauseEpoch++
-	act.pauseAccepted = false
-	act.pauseErr = nil
-	act.pauseOnce.Do(func() { close(act.pauseCh) })
-}
-
-func (w *TaskWorker) retainedPauseHandoff(req ControlTaskReq) (pauseHandoffResult, bool) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	key := pauseHandoffKeyForControl(req, w.processID)
-	return w.pauseHandoffs.lookup(key)
-}
-
-func (w *TaskWorker) pauseHandoffForAssign(assign executor.AssignedTask) (pauseHandoffResult, bool) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	key := pauseHandoffKeyForAssign(assign, w.processID)
-	return w.pauseHandoffs.lookup(key)
-}
-
-func writePauseHandoffResponse(wr http.ResponseWriter, result pauseHandoffResult, processID string) {
-	writeJSON(wr, result.httpStatus(), result.response(processID))
+	msg := "worker state machine unavailable"
+	if err != nil {
+		msg = err.Error()
+	}
+	writeError(wr, http.StatusInternalServerError, "INTERNAL", msg)
 }
 
 func waitForActiveDone(ctx context.Context, act *activeTask) bool {
@@ -578,27 +629,6 @@ func assignedTaskFromReq(req StartTaskReq, processID, appID string) executor.Ass
 		CheckpointBlobKey: req.CheckpointBlobKey,
 		DecisionAnswer:    append(json.RawMessage(nil), req.DecisionAnswer...),
 	}
-}
-
-func (w *TaskWorker) controlActive(req ControlTaskReq, apply func(*activeTask)) bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	for key, act := range w.active {
-		if req.LeaseID != "" && act.assign.LeaseID != req.LeaseID {
-			continue
-		}
-		if act.assign.TaskID != req.TaskID || act.assign.Generation != req.Generation {
-			continue
-		}
-		if req.Attempt != 0 && act.assign.Attempt != req.Attempt {
-			continue
-		}
-		apply(act)
-		if w.active[key] == act {
-			return true
-		}
-	}
-	return false
 }
 
 func writeReserveError(wr http.ResponseWriter, err error) {
