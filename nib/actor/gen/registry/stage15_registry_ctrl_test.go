@@ -3,6 +3,7 @@ package registry_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	registrydomain "github.com/lonegunmanb/sofa/nib/actor/registry/domain"
 	"github.com/lonegunmanb/sofa/nib/actorrt"
+	"github.com/lonegunmanb/sofa/nib/model"
 	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -803,4 +805,180 @@ func TestRegistryCtrl_ReleasedFenceDoesNotSupersedeSiblingOwnerScope(t *testing.
 	assert.NotContains(t, env.Domain.ClosedClaims, ownerB.LeaseKey)
 	otherKey := registrydomain.OwnerScopeKeyFor("team-b", "sofa.node", "run-shared", "node.shared")
 	assert.Greater(t, env.Control.OwnerActiveGen[otherKey], uint64(0))
+}
+
+func stage15TypedOwnerReq(owner model.OwnerRef, generation uint64) registry.ClaimSlotReq {
+	taskID := model.TaskID(owner, generation)
+	req := stage15ClaimReq(fmt.Sprintf("%s|g%d|a1|c1", taskID, generation), owner.ID, owner.SubID)
+	req.OwnerNamespace = owner.Namespace
+	req.OwnerKind = owner.Kind
+	req.OwnerActorID = taskID
+	return req
+}
+
+func TestRegistryCtrl_TypedOwnerWithoutSubIDRetainsGenerationFence(t *testing.T) {
+	t.Parallel()
+	owner := model.OwnerRef{Namespace: "nib", Kind: "demo", ID: "obj-1"}
+	require.NoError(t, owner.Validate())
+	ownerKey := registrydomain.OwnerScopeKeyFor(owner.Namespace, owner.Kind, owner.ID, owner.SubID)
+	require.NotEqual(t, "", ownerKey)
+	require.NotEqual(t, ownerKey,
+		registrydomain.OwnerScopeKeyFor(owner.Namespace, owner.Kind, owner.ID, "node.a"))
+
+	t.Run("released successor rejects delayed first admission", func(t *testing.T) {
+		t.Parallel()
+		rig := newStage15CtrlRig(t, 1)
+
+		g6Req := stage15TypedOwnerReq(owner, 6)
+		g6 := rig.claim(t, g6Req)
+		require.True(t, g6.Granted, "%+v", g6)
+		require.Greater(t, controlSnapshot(t, rig.sm).OwnerActiveGen[ownerKey], uint64(0))
+		rig.release(t, g6.LeaseID)
+		require.Empty(t, controlSnapshot(t, rig.sm).OwnerActiveGen)
+
+		g3Req := stage15TypedOwnerReq(owner, 3)
+		g3 := rig.claim(t, g3Req)
+		assert.False(t, g3.Granted)
+		assert.False(t, g3.Pending)
+		assert.True(t, g3.Superseded,
+			"the generated registry must preserve the retired fence for an owner without SubID")
+
+		env := loadStage15Envelope(t, rig.sm)
+		_, closed := env.Domain.ClosedClaims[g3Req.LeaseKey]
+		assert.True(t, closed)
+		assert.Empty(t, env.Domain.Leases)
+		assert.Empty(t, env.Domain.PendingQueue)
+		ctrl := controlSnapshot(t, rig.sm)
+		assert.Empty(t, ctrl.OwnerActiveGen)
+		assert.Empty(t, ctrl.OwnerPendingGen)
+		assert.False(t, ctrl.DrainActive)
+
+		other := model.OwnerRef{Namespace: owner.Namespace, Kind: owner.Kind, ID: "obj-2"}
+		otherResp := rig.claim(t, stage15TypedOwnerReq(other, 3))
+		assert.True(t, otherResp.Granted, "%+v", otherResp)
+	})
+
+	t.Run("active successor rejects lower generation with spare capacity", func(t *testing.T) {
+		t.Parallel()
+		rig := newStage15CtrlRig(t, 2)
+		g6 := rig.claim(t, stage15TypedOwnerReq(owner, 6))
+		require.True(t, g6.Granted, "%+v", g6)
+
+		g3Req := stage15TypedOwnerReq(owner, 3)
+		g3 := rig.claim(t, g3Req)
+		assert.False(t, g3.Granted)
+		assert.True(t, g3.Superseded)
+
+		env := loadStage15Envelope(t, rig.sm)
+		_, closed := env.Domain.ClosedClaims[g3Req.LeaseKey]
+		assert.True(t, closed)
+		assert.Len(t, env.Domain.Leases, 1)
+		assert.Equal(t, 1, rig.process(t, "w1").ActiveSlots)
+		assert.Greater(t, controlSnapshot(t, rig.sm).OwnerActiveGen[ownerKey], uint64(0))
+	})
+}
+
+func TestRegistryCtrl_DistinctWhitespaceOwnerIdentitiesDoNotCollide(t *testing.T) {
+	t.Parallel()
+	base := model.OwnerRef{Namespace: "team-a", Kind: "sofa.node", ID: "obj-1", SubID: "node.a"}
+	variants := []struct {
+		name      string
+		successor model.OwnerRef
+		delayed   model.OwnerRef
+	}{
+		{
+			name:      "padded successor versus plain delayed owner",
+			successor: model.OwnerRef{Namespace: base.Namespace, Kind: base.Kind, ID: " obj-1 ", SubID: base.SubID},
+			delayed:   base,
+		},
+		{
+			name:      "plain successor versus padded delayed owner",
+			successor: base,
+			delayed:   model.OwnerRef{Namespace: base.Namespace, Kind: base.Kind, ID: " obj-1 ", SubID: base.SubID},
+		},
+	}
+	for _, tc := range variants {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.NoError(t, tc.successor.Validate())
+			require.NoError(t, tc.delayed.Validate())
+			successorKey := registrydomain.OwnerScopeKeyFor(tc.successor.Namespace, tc.successor.Kind, tc.successor.ID, tc.successor.SubID)
+			delayedKey := registrydomain.OwnerScopeKeyFor(tc.delayed.Namespace, tc.delayed.Kind, tc.delayed.ID, tc.delayed.SubID)
+			require.NotEqual(t, successorKey, delayedKey)
+
+			rig := newStage15CtrlRig(t, 1)
+			g6 := rig.claim(t, stage15TypedOwnerReq(tc.successor, 6))
+			require.True(t, g6.Granted, "%+v", g6)
+			rig.release(t, g6.LeaseID)
+
+			g3Req := stage15TypedOwnerReq(tc.delayed, 3)
+			g3 := rig.claim(t, g3Req)
+			assert.True(t, g3.Granted,
+				"the registry must not trim distinct accepted OwnerRefs into one supersession scope")
+			assert.False(t, g3.Superseded)
+
+			env := loadStage15Envelope(t, rig.sm)
+			_, closed := env.Domain.ClosedClaims[g3Req.LeaseKey]
+			assert.False(t, closed)
+			assert.Len(t, env.Domain.Leases, 1)
+			ctrl := controlSnapshot(t, rig.sm)
+			assert.Greater(t, ctrl.OwnerActiveGen[delayedKey], uint64(0))
+			assert.Equal(t, uint64(0), ctrl.OwnerActiveGen[successorKey])
+		})
+	}
+}
+
+func TestRegistryCtrl_LegacyPersistedActiveLeaseBlocksScopedLowerGeneration(t *testing.T) {
+	t.Parallel()
+	owner := model.OwnerRef{Namespace: "sofa", Kind: "sofa.node", ID: "run-legacy", SubID: "node.a"}
+
+	t.Run("legacy lease with NodeAddr", func(t *testing.T) {
+		t.Parallel()
+		rig := newStage15CtrlRig(t, 2)
+		legacyG6 := stage15TypedOwnerReq(owner, 6)
+		legacyG6.OwnerNamespace = ""
+		legacyG6.OwnerKind = ""
+		require.True(t, rig.claim(t, legacyG6).Granted)
+
+		env := loadStage15Envelope(t, rig.sm)
+		require.Len(t, env.Domain.Leases, 1)
+		for _, lease := range env.Domain.Leases {
+			require.Empty(t, lease.OwnerNamespace)
+			require.Empty(t, lease.OwnerKind)
+		}
+
+		scopedG3Req := stage15TypedOwnerReq(owner, 3)
+		scopedG3 := rig.claim(t, scopedG3Req)
+		assert.False(t, scopedG3.Granted)
+		assert.True(t, scopedG3.Superseded,
+			"a pre-upgrade active lease must still supersede the scoped lower generation")
+
+		env = loadStage15Envelope(t, rig.sm)
+		_, closed := env.Domain.ClosedClaims[scopedG3Req.LeaseKey]
+		assert.True(t, closed)
+		assert.Len(t, env.Domain.Leases, 1)
+		assert.Equal(t, 1, rig.process(t, "w1").ActiveSlots)
+
+		sibling := model.OwnerRef{Namespace: "tenant-b", Kind: "sofa.node", ID: owner.ID, SubID: owner.SubID}
+		siblingResp := rig.claim(t, stage15TypedOwnerReq(sibling, 3))
+		assert.True(t, siblingResp.Granted, "%+v", siblingResp)
+	})
+
+	t.Run("legacy lease without SubID", func(t *testing.T) {
+		t.Parallel()
+		rig := newStage15CtrlRig(t, 2)
+		noSub := model.OwnerRef{Namespace: "nib", Kind: "demo", ID: "obj-1"}
+		legacyG6 := stage15TypedOwnerReq(noSub, 6)
+		legacyG6.OwnerNamespace = ""
+		legacyG6.OwnerKind = ""
+		require.Empty(t, legacyG6.NodeAddr)
+		require.True(t, rig.claim(t, legacyG6).Granted)
+
+		scopedG3 := stage15TypedOwnerReq(noSub, 3)
+		resp := rig.claim(t, scopedG3)
+		assert.False(t, resp.Granted)
+		assert.True(t, resp.Superseded,
+			"legacy recovery must still bind when the optional SubID is empty")
+		assert.Equal(t, 1, rig.process(t, "w1").ActiveSlots)
+	})
 }

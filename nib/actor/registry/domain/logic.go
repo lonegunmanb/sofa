@@ -444,12 +444,12 @@ func Claim(st *State, pol Policy, req *regtypes.ClaimSlotReq, now time.Time) (Ve
 	}
 
 	ensureMaps(st)
-	scope := ownerScopeFromClaim(req)
+	incoming := ownerIdentityFromClaim(req)
 	if closedAt, closed := st.ClosedClaims[leaseKey]; closed {
 		if now.Sub(closedAt) <= pol.ClosedClaimTTL {
 			resp := closedClaimResponse(leaseKey, closedAt)
 			applyOwnerScopeToResp(resp, req)
-			resp.Superseded = ownerSuperseded(st, scope, leaseKey)
+			resp.Superseded = ownerSuperseded(st, incoming, leaseKey)
 			return ClaimRejected, resp, nil
 		}
 		pruneClosedClaims(st, now, pol.ClosedClaimTTL)
@@ -464,7 +464,7 @@ func Claim(st *State, pol Policy, req *regtypes.ClaimSlotReq, now time.Time) (Ve
 		// A stale first admission is a pure rejection: nothing is pruned, queued or saved.
 		resp := &regtypes.ClaimSlotResp{Granted: false, LeaseKey: leaseKey, Reason: reason}
 		applyOwnerScopeToResp(resp, req)
-		resp.Superseded = ownerSuperseded(st, scope, leaseKey)
+		resp.Superseded = ownerSuperseded(st, incoming, leaseKey)
 		return ClaimRejected, resp, nil
 	}
 
@@ -476,7 +476,7 @@ func Claim(st *State, pol Policy, req *regtypes.ClaimSlotReq, now time.Time) (Ve
 			Granted:    false,
 			LeaseKey:   leaseKey,
 			Reason:     "stale claim superseded by a newer claim for the same owner",
-			Superseded: ownerSuperseded(st, scope, leaseKey),
+			Superseded: ownerSuperseded(st, incoming, leaseKey),
 		}
 		applyOwnerScopeToResp(resp, req)
 		return ClaimRejected, resp, nil
@@ -784,8 +784,8 @@ func grantDomainClaim(st *State, req *regtypes.ClaimSlotReq, leaseKey, ownerType
 		AppID:            outcome.process.AppID,
 		OwnerActorType:   ownerType,
 		OwnerActorID:     ownerID,
-		OwnerNamespace:   strings.TrimSpace(req.OwnerNamespace),
-		OwnerKind:        strings.TrimSpace(req.OwnerKind),
+		OwnerNamespace:   req.OwnerNamespace,
+		OwnerKind:        req.OwnerKind,
 		RunID:            req.RunID,
 		NodeAddr:         req.NodeAddr,
 		MilliCPU:         milliCPU,

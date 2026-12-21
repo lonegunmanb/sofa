@@ -28,6 +28,20 @@ var (
 	errPendingClaimRejected = errors.New("nib server: dispatcher ClearPendingClaim rejected")
 )
 
+// pendingClaimRejectedError keeps the operator-facing ClearPendingClaim
+// diagnostic text while still matching the authoritative-rejection sentinel.
+type pendingClaimRejectedError struct {
+	reason string
+}
+
+func (e pendingClaimRejectedError) Error() string {
+	return "nib server: dispatcher ClearPendingClaim " + e.reason
+}
+
+func (e pendingClaimRejectedError) Unwrap() error {
+	return errPendingClaimRejected
+}
+
 // Dispatcher drives placement for queued tasks: it claims a worker slot,
 // binds the lease to the task attempt, starts execution, and compensates a
 // rejected bind or failed dispatch by releasing the claim.
@@ -315,10 +329,10 @@ func claimVerdictMatchesOwner(req *registry.ClaimSlotReq, resp *registry.ClaimSl
 	if req == nil || resp == nil {
 		return false
 	}
-	return strings.TrimSpace(resp.OwnerNamespace) == strings.TrimSpace(req.OwnerNamespace) &&
-		strings.TrimSpace(resp.OwnerKind) == strings.TrimSpace(req.OwnerKind) &&
-		strings.TrimSpace(resp.RunID) == strings.TrimSpace(req.RunID) &&
-		strings.TrimSpace(resp.NodeAddr) == strings.TrimSpace(req.NodeAddr)
+	return resp.OwnerNamespace == req.OwnerNamespace &&
+		resp.OwnerKind == req.OwnerKind &&
+		resp.RunID == req.RunID &&
+		resp.NodeAddr == req.NodeAddr
 }
 
 // retireSupersededTask drops a tracked task that the registry authoritatively
@@ -379,7 +393,7 @@ func (d *Dispatcher) clearPendingClaim(ctx context.Context, snap trackedTask, le
 		if resp != nil && resp.Reason != "" {
 			reason = resp.Reason
 		}
-		return fmt.Errorf("%w: %s", errPendingClaimRejected, reason)
+		return pendingClaimRejectedError{reason: reason}
 	}
 	return nil
 }
