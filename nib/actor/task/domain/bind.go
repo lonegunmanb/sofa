@@ -100,5 +100,8 @@ func deadNoticeMatches(rec *TaskRecord, req *tasktypes.WorkerDeadReq) bool {
 	if req.LeaseKey != "" && rec.LeaseKey != req.LeaseKey {
 		return false
 	}
+	if req.ProcessID != "" && rec.ProcessID != "" && rec.ProcessID != req.ProcessID {
+		return false
+	}
 	return true
 }

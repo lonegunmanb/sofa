@@ -52,6 +52,7 @@ func snapshotFromState(state *taskdomain.State) *task.GetTaskResp {
 		Attempt:        state.Task.Attempt,
 		LeaseID:        state.Task.LeaseID,
 		LeaseKey:       state.Task.LeaseKey,
+		ManualPaused:   state.Task.ManualPaused,
 	}
 }
 

@@ -25,6 +25,7 @@ const (
 var (
 	errDispatcherNoTasks    = errors.New("nib server: dispatcher task client is nil")
 	errDispatcherNoRegistry = errors.New("nib server: dispatcher registry client is nil")
+	errPendingClaimRejected = errors.New("nib server: dispatcher ClearPendingClaim rejected")
 )
 
 // Dispatcher drives placement for queued tasks: it claims a worker slot,
@@ -182,6 +183,9 @@ func (d *Dispatcher) stepTask(ctx context.Context, taskID string) error {
 		return fmt.Errorf("nib server: dispatcher GetTask %q: %w", taskID, err)
 	}
 	if !d.isDispatchable(taskID, snap.generation, taskResp) {
+		if taskResp != nil && taskResp.Generation != 0 && snap.generation != 0 && taskResp.Generation != snap.generation {
+			return nil
+		}
 		return d.maybeRecoverStuckLaunch(ctx, taskID, taskResp)
 	}
 	d.clearLaunching(taskID)
@@ -203,6 +207,10 @@ func (d *Dispatcher) stepTask(ctx context.Context, taskID string) error {
 }
 
 func (d *Dispatcher) isDispatchable(taskID string, generation uint64, resp *task.GetTaskResp) bool {
+	if resp != nil && resp.Generation != 0 && generation != 0 && resp.Generation != generation {
+		d.dropTask(taskID, generation)
+		return false
+	}
 	if resp == nil || !resp.Found {
 		d.deferTask(taskID, d.interval())
 		return false
@@ -292,12 +300,7 @@ func (d *Dispatcher) handleClaim(
 		d.deferTask(snap.taskID, delay)
 		return nil
 	}
-	if err := d.clearPendingClaim(ctx, snap, claimReq.LeaseKey); err != nil {
-		d.deferTask(snap.taskID, d.interval())
-		return err
-	}
-	d.rotateClaim(snap.taskID, d.interval())
-	return nil
+	return d.finishPendingClaimClear(ctx, snap, claimReq.LeaseKey)
 }
 
 // ensurePendingClaimRecorded stores the claim key on TaskActor before any
@@ -340,8 +343,21 @@ func (d *Dispatcher) clearPendingClaim(ctx context.Context, snap trackedTask, le
 		if resp != nil && resp.Reason != "" {
 			reason = resp.Reason
 		}
-		return errors.New("nib server: dispatcher ClearPendingClaim " + reason)
+		return fmt.Errorf("%w: %s", errPendingClaimRejected, reason)
 	}
+	return nil
+}
+
+func (d *Dispatcher) finishPendingClaimClear(ctx context.Context, snap trackedTask, leaseKey string) error {
+	if err := d.clearPendingClaim(ctx, snap, leaseKey); err != nil {
+		if errors.Is(err, errPendingClaimRejected) {
+			d.rotateClaim(snap.taskID, d.interval())
+			return err
+		}
+		d.deferTask(snap.taskID, d.interval())
+		return err
+	}
+	d.rotateClaim(snap.taskID, d.interval())
 	return nil
 }
 
@@ -377,11 +393,9 @@ func (d *Dispatcher) dispatchGranted(
 			d.deferTask(snap.taskID, d.interval())
 			return errors.Join(describeBindFailure(nil, bindResp), releaseErr)
 		}
-		if clearErr := d.clearPendingClaim(ctx, snap, claimReq.LeaseKey); clearErr != nil {
-			d.deferTask(snap.taskID, d.interval())
+		if clearErr := d.finishPendingClaimClear(ctx, snap, claimReq.LeaseKey); clearErr != nil {
 			return errors.Join(describeBindFailure(nil, bindResp), clearErr)
 		}
-		d.rotateClaim(snap.taskID, d.interval())
 		return describeBindFailure(nil, bindResp)
 	}
 	startReq := buildStartTaskReq(snap, taskResp, claimReq, claimResp, bindResp.Attempt)

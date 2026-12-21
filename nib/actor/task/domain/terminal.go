@@ -23,7 +23,9 @@ func Complete(st *State, req *tasktypes.CompleteTaskReq, now time.Time) (Complet
 	if verdict, reason := requireActiveFence(st.Task, req.Generation, req.Attempt, req.LeaseID); verdict != "" {
 		return CompleteStale, &tasktypes.CompleteTaskResp{Reason: reason}, nil
 	}
-	if st.Task.Status.IsTerminal() || st.Task.Status == model.TaskStatusPausing || st.Task.Status == model.TaskStatusPaused {
+	if st.Task.Status.IsTerminal() || st.Task.Status == model.TaskStatusPausing ||
+		st.Task.Status == model.TaskStatusPaused || isWaiting(st.Task.Status) ||
+		st.Task.Status == model.TaskStatusQueued || st.Task.Status == model.TaskStatusClaiming {
 		return CompleteRejected, &tasktypes.CompleteTaskResp{Reason: "task cannot settle from its current status"}, nil
 	}
 	return settleTerminal(st, req, now)
@@ -38,7 +40,10 @@ func completeDuplicate(st *State, req *tasktypes.CompleteTaskReq) (CompleteVerdi
 	if rec == nil || receipt == nil || !rec.Status.IsTerminal() {
 		return "", nil
 	}
-	if rec.Generation != req.Generation || receipt.Status != req.Status || receipt.OutcomeDigest != req.OutcomeDigest {
+	if (req.TaskID != "" && rec.TaskID != req.TaskID) ||
+		rec.Generation != req.Generation ||
+		req.Attempt == 0 || rec.Attempt != req.Attempt ||
+		receipt.Status != req.Status || receipt.OutcomeDigest != req.OutcomeDigest {
 		return CompleteStale, &tasktypes.CompleteTaskResp{Reason: "terminal receipt belongs to a different settlement"}
 	}
 	return CompleteDuplicate, &tasktypes.CompleteTaskResp{

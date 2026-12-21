@@ -184,19 +184,8 @@ func Pause(st *State, req *tasktypes.PauseTaskReq, now time.Time) (PauseVerdict,
 	if rec.Generation != req.Generation {
 		return PauseRejected, &tasktypes.PauseTaskResp{Reason: "generation mismatch"}
 	}
-	if rec.Status == model.TaskStatusPausing {
-		rec.RequeueAfterRelease = false
-		rec.WaitForHumanAfterRelease = false
-		rec.ManualPaused = true
-		if len(st.PendingReleases) == 0 {
-			rec.Status = model.TaskStatusPaused
-			rec.UpdatedAt = now.UTC()
-		}
-		return PausePaused, &tasktypes.PauseTaskResp{Accepted: true, Status: rec.Status}
-	}
-	if rec.Status == model.TaskStatusPaused {
-		rec.ManualPaused = true
-		return PausePaused, &tasktypes.PauseTaskResp{Accepted: true, Status: rec.Status}
+	if rec.Status == model.TaskStatusPausing || rec.Status == model.TaskStatusPaused {
+		return pauseAlreadyPausingOrPaused(rec, st, req, now)
 	}
 	if rec.Status.IsTerminal() {
 		return PauseRejected, &tasktypes.PauseTaskResp{Status: rec.Status, Reason: "terminal task cannot pause"}
@@ -209,6 +198,36 @@ func Pause(st *State, req *tasktypes.PauseTaskReq, now time.Time) (PauseVerdict,
 	}
 	applyPause(rec, st, req.ControlVersion, now)
 	return PauseAccepted, &tasktypes.PauseTaskResp{Accepted: true, Status: rec.Status}
+}
+
+func pauseAlreadyPausingOrPaused(
+	rec *TaskRecord,
+	st *State,
+	req *tasktypes.PauseTaskReq,
+	now time.Time,
+) (PauseVerdict, *tasktypes.PauseTaskResp) {
+	if rec.ManualPaused && req.ControlVersion == rec.AppliedControlVersion {
+		if rec.Status == model.TaskStatusPausing && len(st.PendingReleases) == 0 {
+			rec.Status = model.TaskStatusPaused
+			rec.UpdatedAt = now.UTC()
+		}
+		return PausePaused, &tasktypes.PauseTaskResp{Accepted: true, Status: rec.Status}
+	}
+	if req.ControlVersion <= rec.AppliedControlVersion {
+		return PauseRejected, &tasktypes.PauseTaskResp{
+			Status: rec.Status,
+			Reason: "control_version must strictly increase",
+		}
+	}
+	rec.AppliedControlVersion = req.ControlVersion
+	rec.RequeueAfterRelease = false
+	rec.WaitForHumanAfterRelease = false
+	rec.ManualPaused = true
+	rec.UpdatedAt = now.UTC()
+	if rec.Status == model.TaskStatusPausing && len(st.PendingReleases) == 0 {
+		rec.Status = model.TaskStatusPaused
+	}
+	return PausePaused, &tasktypes.PauseTaskResp{Accepted: true, Status: rec.Status}
 }
 
 func applyPause(rec *TaskRecord, st *State, version uint64, now time.Time) {
