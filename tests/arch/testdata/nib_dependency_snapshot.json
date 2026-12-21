@@ -120,6 +120,12 @@
         "github.com/lonegunmanb/sofa/nib/actorspec"
       ]
     },
+    "github.com/lonegunmanb/sofa/nib/contracts/workerstate": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/actorspec",
+        "github.com/lonegunmanb/sofa/nib/worker/gen/workerstate/domain"
+      ]
+    },
     "github.com/lonegunmanb/sofa/nib/daprhost": {
       "imports": []
     },
@@ -329,6 +335,13 @@
         "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1",
         "github.com/lonegunmanb/sofa/nib/worker/executor",
         "github.com/lonegunmanb/sofa/nib/worker/executor/grpccontrol"
+      ]
+    },
+    "github.com/lonegunmanb/sofa/nib/worker/gen/workerstate": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/actorrt",
+        "github.com/lonegunmanb/sofa/nib/turnrt",
+        "github.com/lonegunmanb/sofa/nib/worker/gen/workerstate/domain"
       ]
     },
     "github.com/lonegunmanb/sofa/nib/worker/gen/workerstate/domain": {

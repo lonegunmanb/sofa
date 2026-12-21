@@ -6,9 +6,22 @@ import (
 	"strings"
 )
 
-// Init initializes the process identity and bounded ledgers. Invalid input
-// leaves the existing state untouched.
+// Init initializes the process identity and bounded ledgers exactly once.
+// ProcessID is canonicalized by trimming surrounding whitespace; a
+// whitespace-only ID is rejected. Initialization is one-shot per process
+// incarnation: once st carries a
+// non-empty process identity, repeated calls leave st untouched and return
+// InitRejected (process rotation is modeled by SelfFenceRotate, not Init).
+// Invalid input also leaves the existing state untouched.
 func Init(st *State, req InitReq) (InitOutcome, InitResp) {
+	if st != nil && st.ProcessID != "" {
+		return InitRejected, InitResp{
+			Outcome:        InitRejected,
+			ProcessID:      st.ProcessID,
+			MaxConcurrency: st.MaxConcurrency,
+			ProcessEpoch:   st.ProcessEpoch,
+		}
+	}
 	pid := strings.TrimSpace(req.ProcessID)
 	if pid == "" || req.MaxConcurrency <= 0 {
 		resp := InitResp{Outcome: InitRejected}
@@ -40,7 +53,7 @@ func BeginReserve(st *State, req BeginReserveReq) (ReserveOutcome, BeginReserveR
 	}
 	attempt := AttemptIdentity{TaskID: req.TaskID, Generation: req.Generation, Attempt: req.Attempt}
 	key := ActiveKey(req.LeaseID, attempt)
-	if st.Completed.Matches(st.ProcessID, req.LeaseID, attempt) || hasActiveDuplicate(st.Active, req) {
+	if st.Completed.Matches(st.ProcessID, req.LeaseID, attempt) || st.ExecCount[key] > 0 || hasActiveDuplicate(st.Active, req) {
 		return ReserveDuplicate, BeginReserveResp{
 			Outcome:   ReserveDuplicate,
 			Key:       key,
@@ -115,6 +128,10 @@ func CommitLaunch(st *State, req CommitLaunchReq) (CommitOutcome, CommitLaunchRe
 	}
 	entry.Phase = PhaseRunning
 	st.Active[req.Key] = entry
+	if st.ExecCount == nil {
+		st.ExecCount = make(map[string]int)
+	}
+	st.ExecCount[req.Key]++
 	removePauseHandoff(&st.PauseHandoffs, pauseKeyForEntry(entry))
 	return CommitAccepted, CommitLaunchResp{
 		Outcome:       CommitAccepted,
@@ -140,6 +157,7 @@ func RollbackReserve(st *State, req RollbackReserveReq) (RollbackOutcome, Rollba
 
 // SelfFenceRotate rotates to a new process identity, clears all active
 // entries, and resets both ledgers so old-process state can never leak.
+// NewProcessID is canonicalized by trimming surrounding whitespace.
 func SelfFenceRotate(st *State, req SelfFenceRotateReq) (RotateOutcome, SelfFenceRotateResp) {
 	newID := strings.TrimSpace(req.NewProcessID)
 	oldID := st.ProcessID
@@ -156,6 +174,7 @@ func SelfFenceRotate(st *State, req SelfFenceRotateReq) (RotateOutcome, SelfFenc
 		clear(st.Active)
 	}
 	resetCompleted(&st.Completed)
+	clear(st.ExecCount)
 	resetPauseHandoff(&st.PauseHandoffs)
 	st.ProcessID = newID
 	st.ProcessEpoch++

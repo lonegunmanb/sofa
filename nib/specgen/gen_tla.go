@@ -1520,6 +1520,10 @@ func (g *tlaGen) assignStage(st StageIR, sc *tlaScope, p *tlaPath) error {
 	if st.ContainerOp != "" {
 		return g.applyContainerOp(c, st.ContainerOp, containerOpArgs(st), sc, p)
 	}
+	if c.Kind == "Seq" && st.Values[0].Kind == ExprIdent && st.Values[0].Name == "nil" {
+		p.pending[field] = "<<>>"
+		return nil
+	}
 	val, err := g.translate(&st.Values[0], sc, p)
 	if err != nil {
 		return err
@@ -1544,6 +1548,8 @@ func (g *tlaGen) applyContainerOp(c *tlaCtrl, op string, args []ExprIR, sc *tlaS
 	switch op {
 	case OpMapSet, OpMapDelete:
 		return g.applyMapSet(c, cur, args, sc, p)
+	case OpMapReset:
+		return g.applyMapReset(c, args, p)
 	case OpSeqAppend, OpSeqPrepend:
 		return g.applySeqInsert(c, op, cur, args, sc, p)
 	case OpSeqRemove:
@@ -1554,6 +1560,17 @@ func (g *tlaGen) applyContainerOp(c *tlaCtrl, op string, args []ExprIR, sc *tlaS
 		return g.applySetOp(c, op, cur, args, sc, p)
 	}
 	return fmt.Errorf("unsupported container operation %q on %s", op, c.GoName)
+}
+
+func (g *tlaGen) applyMapReset(c *tlaCtrl, args []ExprIR, p *tlaPath) error {
+	if c.Kind != "Map" {
+		return fmt.Errorf("MapReset on non-map field %s", c.GoName)
+	}
+	if len(args) != 0 {
+		return fmt.Errorf("MapReset on %s expects 0 arguments, got %d", c.GoName, len(args))
+	}
+	p.pending[c.GoName] = g.emptyMapValue(c)
+	return nil
 }
 
 func (g *tlaGen) applyMapSet(c *tlaCtrl, cur string, args []ExprIR, sc *tlaScope, p *tlaPath) error {
@@ -1852,8 +1869,8 @@ func (g *tlaGen) collectMapIf(st *StageIR, c *tlaCtrl, keyVar string, sc *tlaSco
 }
 
 func (g *tlaGen) collectMapSet(st *StageIR, c *tlaCtrl, keyVar string, sc *tlaScope, p *tlaPath, guard string, out *[]mapWrite) error {
-	if st.ContainerOp != OpMapSet {
-		return fmt.Errorf("map range body may only call actorspec.MapSet (found %q)", st.ContainerOp)
+	if st.ContainerOp != OpMapSet && st.ContainerOp != OpMapDelete {
+		return fmt.Errorf("map range body may only call actorspec.MapSet or actorspec.MapDelete (found %q)", st.ContainerOp)
 	}
 	if st.Field != c.GoName {
 		return fmt.Errorf("map range over %s cannot write %s: the loop key indexes %s", c.GoName, st.Field, c.GoName)
@@ -3072,7 +3089,7 @@ func (g *tlaGen) renderInit() string {
 		case "Map":
 			// StateSet types a map as the function set [Keys -> Vals]; the
 			// initial value is the constructor of the constant zero function.
-			fields = append(fields, c.Snake+" |-> [k \\in "+c.KeySet+" |-> "+g.zeroValue(c)+"]")
+			fields = append(fields, c.Snake+" |-> "+g.emptyMapValue(c))
 		default:
 			fields = append(fields, c.Snake+" |-> "+g.zeroValue(c))
 		}
@@ -3095,6 +3112,12 @@ func (g *tlaGen) renderInit() string {
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+// emptyMapValue renders the total zero function that represents an empty map
+// in TLA+, where maps are functions over the declared KeySet.
+func (g *tlaGen) emptyMapValue(c *tlaCtrl) string {
+	return "[k \\in " + c.KeySet + " |-> " + g.zeroValue(c) + "]"
 }
 
 func (g *tlaGen) zeroValue(c *tlaCtrl) string {

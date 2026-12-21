@@ -273,5 +273,12 @@ func TestContainerPrimitives_ArePureAndDeterministic(t *testing.T) {
 	extended["sneaky"] = 4
 	delete(extended, "k")
 	assert.Equal(t, map[string]int{"k": 1, "j": 2}, m, "MapSet must not share the input map")
+	empty := actorrt.MapReset(m)
+	assert.NotNil(t, empty, "MapReset must return a usable empty map")
+	assert.Empty(t, empty)
+	assert.Equal(t, map[string]int{"k": 1, "j": 2}, m, "MapReset must not mutate its input")
+	empty["fresh"] = 7
+	assert.Equal(t, map[string]int{"k": 1, "j": 2}, m, "MapReset must not share the input map")
+	assert.NotNil(t, actorrt.MapReset[string, int](nil), "MapReset must keep empty maps non-nil")
 	assert.Equal(t, []string{"j", "k"}, actorrt.SortedKeys(m))
 }

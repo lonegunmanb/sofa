@@ -42,6 +42,7 @@ var (
 	_ func([]string, string) []string    = actorspec.SeqRemove[string]
 	_ func(map[string]int, string) int   = actorspec.MapGet[string, int]
 	_ func(*map[string]int, string, int) = actorspec.MapSet[string, int]
+	_ func(*map[string]int)              = actorspec.MapReset[string, int]
 	_ func(bool, bool) bool              = actorspec.Implies
 	_ func() bool                        = actorspec.OutboxEmpty
 )
@@ -60,6 +61,12 @@ func TestMapSet_MarkerTakesMapPointer(t *testing.T) {
 	ctrl := map[string]string{}
 	actorspec.MapSet(&ctrl, "w", "HEALTHY")
 	assert.Empty(t, ctrl, "the marker must stay behaviour-free")
+}
+
+func TestMapReset_MarkerTakesMapPointer(t *testing.T) {
+	ctrl := map[string]string{"w": "HEALTHY"}
+	actorspec.MapReset(&ctrl)
+	assert.Equal(t, map[string]string{"w": "HEALTHY"}, ctrl, "the marker must stay behaviour-free")
 }
 
 func TestSetPrimitives_PointerFormMutatesInPlace(t *testing.T) {

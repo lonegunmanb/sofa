@@ -14,6 +14,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
@@ -492,6 +494,19 @@ func waitForEvent(t *testing.T, notify <-chan string, eventType string) {
 			t.Fatalf("timed out waiting for event %q", eventType)
 		}
 	}
+}
+
+func TestPluginInstanceClassifyHandshakeErrorWhenExited(t *testing.T) {
+	t.Parallel()
+
+	exited := &pluginInstance{cfg: PluginConfig{Name: "early-crash"}}
+	exited.exited.Store(true)
+	canceled := status.Error(codes.Canceled, "grpc: the client connection is closing")
+	require.ErrorIs(t, exited.classifyHandshakeError(canceled), ErrPluginExited)
+
+	alive := &pluginInstance{cfg: PluginConfig{Name: "alive"}}
+	failed := status.Error(codes.FailedPrecondition, "handshake rejected")
+	require.Equal(t, failed, alive.classifyHandshakeError(failed))
 }
 
 func containsEventType(events []executor.Event, eventType string) bool {

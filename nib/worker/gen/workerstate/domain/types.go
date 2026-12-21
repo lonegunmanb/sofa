@@ -140,6 +140,7 @@ type State struct {
 	MaxConcurrency int                    `json:"max_concurrency"`
 	Active         map[string]ActiveEntry `json:"active,omitempty"`
 	Completed      CompletedLedger        `json:"completed"`
+	ExecCount      map[string]int         `json:"exec_count,omitempty"`
 	PauseHandoffs  PauseHandoffLedger     `json:"pause_handoffs"`
 }
 
@@ -156,6 +157,7 @@ func NewState(processID string, maxConcurrency, ledgerLimit int) State {
 		MaxConcurrency: maxConcurrency,
 		Active:         make(map[string]ActiveEntry),
 		Completed:      newCompletedLedger(ledgerLimit),
+		ExecCount:      make(map[string]int),
 		PauseHandoffs:  newPauseHandoffLedger(ledgerLimit),
 	}
 }
@@ -167,11 +169,19 @@ func (s State) Clone() State {
 		out.Active = maps.Clone(s.Active)
 	}
 	out.Completed = s.Completed.Clone()
+	if s.ExecCount != nil {
+		out.ExecCount = maps.Clone(s.ExecCount)
+	}
 	out.PauseHandoffs = s.PauseHandoffs.Clone()
 	return out
 }
 
-// InitReq initializes (or re-initializes) the worker process identity.
+// InitReq initializes the worker process identity. ProcessID is canonicalized
+// by trimming surrounding whitespace before both the domain state and control
+// projection consume it; a whitespace-only ID is rejected. Initialization is
+// one-shot per process incarnation: after the first successful Init, repeated
+// calls are rejected and leave State unchanged. Process rotation is modeled by
+// SelfFenceRotate, not Init.
 type InitReq struct {
 	ProcessID      string `json:"process_id"`
 	MaxConcurrency int    `json:"max_concurrency"`
@@ -233,6 +243,8 @@ type RollbackReserveResp struct {
 }
 
 // SelfFenceRotateReq rotates the process identity and fences old entries.
+// NewProcessID is canonicalized by trimming surrounding whitespace before both
+// the domain state and control projection consume it.
 type SelfFenceRotateReq struct {
 	NewProcessID string `json:"new_process_id"`
 }

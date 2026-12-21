@@ -389,6 +389,56 @@ func TestDomain_PauseWithoutAcceptedCheckpointSuppressesCompletionAndRetainsFail
 	})
 }
 
+func TestDomain_RepeatedInitIsOneShotAfterCommit(t *testing.T) {
+	st := newInitializedWorker(t, "p1", 2, 8)
+	key := reserveAndCommit(t, &st, "p1", "l1", "t1", 1, 1)
+	before := st.Clone()
+
+	outcome, resp := Init(&st, InitReq{ProcessID: "p2", MaxConcurrency: 5, LedgerLimit: 1})
+	require.Equal(t, InitRejected, outcome)
+	require.Equal(t, InitRejected, resp.Outcome)
+	require.Equal(t, "p1", resp.ProcessID)
+	require.Equal(t, 2, resp.MaxConcurrency)
+	require.EqualValues(t, 1, resp.ProcessEpoch)
+	require.Equal(t, before, st)
+
+	reserveOutcome, reserveResp := BeginReserve(&st, BeginReserveReq{
+		ProcessID:         "p1",
+		LeaseID:           "l1",
+		TaskID:            "t1",
+		Generation:        1,
+		Attempt:           1,
+		ExecutorSupported: true,
+	})
+	require.Equal(t, ReserveDuplicate, reserveOutcome)
+	require.Equal(t, key, reserveResp.Key)
+}
+
+func TestDomain_InitAndRotateNormalizeSurroundingWhitespace(t *testing.T) {
+	var st State
+	initOutcome, initResp := Init(&st, InitReq{ProcessID: " p1 ", MaxConcurrency: 2})
+	require.Equal(t, InitApplied, initOutcome)
+	require.Equal(t, "p1", initResp.ProcessID)
+	require.Equal(t, "p1", st.ProcessID)
+
+	key := reserveAndCommit(t, &st, "p1", "l1", "t1", 1, 1)
+	require.Equal(t, 1, st.ExecCount[key])
+
+	rotOutcome, rotResp := SelfFenceRotate(&st, SelfFenceRotateReq{NewProcessID: " p2 "})
+	require.Equal(t, RotateApplied, rotOutcome)
+	require.Equal(t, "p1", rotResp.OldProcessID)
+	require.Equal(t, "p2", rotResp.NewProcessID)
+	require.Equal(t, "p2", st.ProcessID)
+	require.Empty(t, st.Active)
+	require.Empty(t, st.ExecCount)
+
+	before := st.Clone()
+	rotOutcome, rotResp = SelfFenceRotate(&st, SelfFenceRotateReq{NewProcessID: " p2 "})
+	require.Equal(t, RotateRejected, rotOutcome)
+	require.Equal(t, "p2", rotResp.NewProcessID)
+	require.Equal(t, before, st)
+}
+
 func TestDomain_InitAndRotateRejectEmptyOrSameProcessID(t *testing.T) {
 	var st State
 	outcome, resp := Init(&st, InitReq{ProcessID: "  ", MaxConcurrency: 2})
@@ -405,7 +455,7 @@ func TestDomain_InitAndRotateRejectEmptyOrSameProcessID(t *testing.T) {
 	reserveAndCommit(t, &st, "p1", "l1", "t1", 1, 1)
 	before := st.Clone()
 
-	for _, badID := range []string{"", "   ", "p1"} {
+	for _, badID := range []string{"", "   ", "p1", " p1 "} {
 		rotOutcome, _ := SelfFenceRotate(&st, SelfFenceRotateReq{NewProcessID: badID})
 		require.Equal(t, RotateRejected, rotOutcome)
 		require.Equal(t, before.ProcessID, st.ProcessID)
@@ -595,6 +645,31 @@ func TestDomain_LateP1SettleCannotDeleteP2SameActiveKey(t *testing.T) {
 	require.True(t, st.Completed.Matches("p2", "l1", AttemptIdentity{TaskID: "t1", Generation: 1, Attempt: 1}))
 }
 
+func TestDomain_CompletedLedgerRetainedKeysOrderAndWrap(t *testing.T) {
+	var zero CompletedLedger
+	require.Nil(t, zero.RetainedKeys())
+
+	ledger := newCompletedLedger(2)
+	for i := 1; i <= 2; i++ {
+		recordCompleted(&ledger, "p1", fmt.Sprintf("l%d", i), AttemptIdentity{
+			TaskID: "t1", Generation: 1, Attempt: uint64(i),
+		})
+	}
+	require.Equal(t, []string{"lease:l1", "lease:l2"}, ledger.RetainedKeys())
+	recordCompleted(&ledger, "p1", "l1", AttemptIdentity{TaskID: "t1", Generation: 1, Attempt: 1})
+	require.Equal(t, []string{"lease:l1", "lease:l2"}, ledger.RetainedKeys())
+	recordCompleted(&ledger, "p1", "l3", AttemptIdentity{TaskID: "t1", Generation: 1, Attempt: 3})
+	require.Equal(t, []string{"lease:l2", "lease:l3"}, ledger.RetainedKeys())
+	recordCompleted(&ledger, "p1", "l4", AttemptIdentity{TaskID: "t1", Generation: 1, Attempt: 4})
+	require.Equal(t, []string{"lease:l3", "lease:l4"}, ledger.RetainedKeys())
+
+	attemptOnly := newCompletedLedger(3)
+	attempt := AttemptIdentity{TaskID: "t9", Generation: 2, Attempt: 3}
+	recordCompleted(&attemptOnly, "p1", "", attempt)
+	require.Equal(t, []string{"attempt:t9|g2|a3"}, attemptOnly.RetainedKeys())
+	require.True(t, attemptOnly.Matches("p1", "", attempt))
+}
+
 func TestDomain_CompletedLedgerRingBufferEvictionAndPauseLedgerStrictFIFOAfterRemove(t *testing.T) {
 	t.Run("completed ring buffer evicts oldest slot", func(t *testing.T) {
 		st := newInitializedWorker(t, "p1", 10, 2)
@@ -623,12 +698,12 @@ func TestDomain_CompletedLedgerRingBufferEvictionAndPauseLedgerStrictFIFOAfterRe
 			})
 		}
 
-		key1 := reserveAndCommit(t, &st, "p1", "l1", "t1", 1, 1)
-		settleOutcome, _ := SettleActive(&st, SettleActiveReq{ProcessID: "p1", Key: key1})
+		key6 := reserveAndCommit(t, &st, "p1", "l6", "t1", 1, 6)
+		settleOutcome, _ := SettleActive(&st, SettleActiveReq{ProcessID: "p1", Key: key6})
 		require.Equal(t, SettleCompleted, settleOutcome)
 		require.Len(t, st.Completed.Records, 2)
 		require.Equal(t, 0, st.Completed.Next)
-		requireCompletedIndexed(t, &st, "l1", AttemptIdentity{TaskID: "t1", Generation: 1, Attempt: 1})
+		requireCompletedIndexed(t, &st, "l6", AttemptIdentity{TaskID: "t1", Generation: 1, Attempt: 6})
 		requireCompletedIndexed(t, &st, "l5", AttemptIdentity{TaskID: "t1", Generation: 1, Attempt: 5})
 		requireCompletedEvicted(t, &st, "l4", AttemptIdentity{TaskID: "t1", Generation: 1, Attempt: 4})
 
@@ -636,6 +711,12 @@ func TestDomain_CompletedLedgerRingBufferEvictionAndPauseLedgerStrictFIFOAfterRe
 			ProcessID: "p1", LeaseID: "l5", TaskID: "t1", Generation: 1, Attempt: 5, ExecutorSupported: true,
 		})
 		require.Equal(t, ReserveDuplicate, dupOutcome)
+		evictedReplay, evictedReplayResp := BeginReserve(&st, BeginReserveReq{
+			ProcessID: "p1", LeaseID: "l1", TaskID: "t1", Generation: 1, Attempt: 1, ExecutorSupported: true,
+		})
+		require.Equal(t, ReserveDuplicate, evictedReplay)
+		require.True(t, evictedReplayResp.Duplicate)
+		require.Equal(t, "lease:l1", evictedReplayResp.Key)
 	})
 
 	t.Run("pause ledger keeps strict FIFO after remove", func(t *testing.T) {

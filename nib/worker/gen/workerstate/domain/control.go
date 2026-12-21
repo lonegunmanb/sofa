@@ -192,6 +192,7 @@ func SettleActive(st *State, req SettleActiveReq) (SettleOutcome, SettleActiveRe
 	}
 	delete(st.Active, req.Key)
 	if req.MarkFenced {
+		delete(st.ExecCount, req.Key)
 		return SettleFenced, SettleActiveResp{Outcome: SettleFenced, Removed: true}
 	}
 	suppress := req.SuppressCompletion
@@ -208,6 +209,7 @@ func SettleActive(st *State, req SettleActiveReq) (SettleOutcome, SettleActiveRe
 		handoff = &handoffCopy
 	}
 	if suppress {
+		delete(st.ExecCount, req.Key)
 		return SettleSuppressed, SettleActiveResp{Outcome: SettleSuppressed, Removed: true, Handoff: handoff}
 	}
 	recordCompleted(&st.Completed, st.ProcessID, entry.LeaseID, AttemptIdentity{
