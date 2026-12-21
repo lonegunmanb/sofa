@@ -123,6 +123,44 @@ func run(stream interface{ SendMsg(*harnessv2.PluginTurnFrame) error }) error {
 			violations: true,
 		},
 		{
+			name: "separately assigned event payload is rejected",
+			source: `package sample
+
+func run(stream interface{ Send(*harnessv2.PluginTurnFrame) error }) error {
+	frame := &harnessv2.PluginTurnFrame{}
+	frame.Payload = &harnessv2.PluginTurnFrame_Event{Event: nil}
+	return stream.Send(frame)
+}
+`,
+			violations: true,
+		},
+		{
+			name: "conditionally assigned event payload is rejected",
+			source: `package sample
+
+func run(stream interface{ Send(*harnessv2.PluginTurnFrame) error }, cond bool) error {
+	frame := &harnessv2.PluginTurnFrame{}
+	if cond {
+		frame.Payload = &harnessv2.PluginTurnFrame_Event{Event: nil}
+	}
+	return stream.Send(frame)
+}
+`,
+			violations: true,
+		},
+		{
+			name: "separately assigned turn result payload is allowed",
+			source: `package sample
+
+func run(stream interface{ Send(*harnessv2.PluginTurnFrame) error }) error {
+	frame := &harnessv2.PluginTurnFrame{}
+	frame.Payload = &harnessv2.PluginTurnFrame_TurnResult{TurnResult: nil}
+	return stream.Send(frame)
+}
+`,
+			violations: false,
+		},
+		{
 			name: "safe terminal response helper is allowed",
 			source: `package sample
 
@@ -338,6 +376,7 @@ func functionReturnsSafeFrame(fn *ast.FuncDecl, safeHelpers map[string]bool) boo
 type localAssignment struct {
 	pos    token.Pos
 	names  []string
+	fields []string
 	values []ast.Expr
 }
 
@@ -353,11 +392,19 @@ func functionLocalSafety(body *ast.BlockStmt, safeHelpers map[string]bool) map[s
 				continue
 			}
 			safe := false
-			switch {
-			case i < len(assignment.values):
-				safe = safeNonEventExpr(assignment.values[i], locals, safeHelpers)
-			case len(assignment.values) == 1:
-				safe = safeNonEventExpr(assignment.values[0], locals, safeHelpers)
+			if i < len(assignment.fields) && assignment.fields[i] != "" {
+				// A field write mutates the variable in place; only a Payload
+				// assignment proven non-event keeps the frame safe.
+				if assignment.fields[i] == "Payload" && i < len(assignment.values) {
+					safe = safePayloadExpr(assignment.values[i], locals, safeHelpers)
+				}
+			} else {
+				switch {
+				case i < len(assignment.values):
+					safe = safeNonEventExpr(assignment.values[i], locals, safeHelpers)
+				case len(assignment.values) == 1:
+					safe = safeNonEventExpr(assignment.values[0], locals, safeHelpers)
+				}
 			}
 			if previous, seen := locals[name]; seen {
 				locals[name] = previous && safe
@@ -376,22 +423,47 @@ func collectLocalAssignments(body *ast.BlockStmt) []localAssignment {
 		case *ast.AssignStmt:
 			values := stmt.Rhs
 			names := make([]string, len(stmt.Lhs))
+			fields := make([]string, len(stmt.Lhs))
 			for i, lhs := range stmt.Lhs {
-				if ident, ok := lhs.(*ast.Ident); ok {
-					names[i] = ident.Name
+				switch target := lhs.(type) {
+				case *ast.Ident:
+					names[i] = target.Name
+				case *ast.SelectorExpr:
+					if base := selectorRootIdent(target); base != nil {
+						names[i] = base.Name
+						fields[i] = target.Sel.Name
+					}
 				}
 			}
-			assignments = append(assignments, localAssignment{pos: stmt.Pos(), names: names, values: values})
+			assignments = append(assignments, localAssignment{pos: stmt.Pos(), names: names, fields: fields, values: values})
 		case *ast.ValueSpec:
 			names := make([]string, len(stmt.Names))
 			for i, ident := range stmt.Names {
 				names[i] = ident.Name
 			}
-			assignments = append(assignments, localAssignment{pos: stmt.Pos(), names: names, values: stmt.Values})
+			assignments = append(assignments, localAssignment{pos: stmt.Pos(), names: names, fields: make([]string, len(stmt.Names)), values: stmt.Values})
 		}
 		return true
 	})
 	return assignments
+}
+
+func selectorRootIdent(expr ast.Expr) *ast.Ident {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return e
+	case *ast.ParenExpr:
+		return selectorRootIdent(e.X)
+	case *ast.SelectorExpr:
+		return selectorRootIdent(e.X)
+	case *ast.StarExpr:
+		return selectorRootIdent(e.X)
+	case *ast.UnaryExpr:
+		if e.Op == token.AND || e.Op == token.MUL {
+			return selectorRootIdent(e.X)
+		}
+	}
+	return nil
 }
 
 func safeNonEventExpr(expr ast.Expr, locals map[string]bool, safeHelpers map[string]bool) bool {

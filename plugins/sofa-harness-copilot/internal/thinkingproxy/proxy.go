@@ -42,6 +42,7 @@ type proxyServer struct {
 	transport           *http.Transport
 	client              *http.Client
 	onUpstreamError     func(msg string)
+	scrubWarning        func(text string) string
 }
 
 type requestPlan struct {
@@ -95,7 +96,14 @@ func (s *proxyServer) reportUpstreamError(msg string) {
 	if s == nil || s.onUpstreamError == nil {
 		return
 	}
-	msg = truncateUpstreamErrorMessage(strings.TrimSpace(msg))
+	msg = strings.TrimSpace(msg)
+	// Scrub the complete diagnostic before truncating: a credential spanning
+	// the truncation boundary would otherwise survive as an unscrubbable
+	// fragment downstream.
+	if s.scrubWarning != nil {
+		msg = strings.TrimSpace(s.scrubWarning(msg))
+	}
+	msg = truncateUpstreamErrorMessage(msg)
 	if msg == "" {
 		msg = "upstream request failed"
 	}

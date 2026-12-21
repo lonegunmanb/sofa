@@ -528,9 +528,11 @@ func (s *Server) prepareCopilotClient(ctx context.Context, req *harnessv2.OpenSe
 
 	childEnv := buildChildEnv(os.Environ(), harnessEnv)
 	provider := req.GetProvider()
+	proxyScrubber := scrubberForSession(req)
 	endpoint, err := s.endpointShim.WrapSession(ctx, thinkingproxy.WrapOptions{
 		ProviderType: provider.GetType(), WireAPI: provider.GetWireApi(), BaseURL: provider.GetBaseUrl(), Transport: provider.GetTransport(),
 		HarnessEnv: req.GetHarnessEnv(), ChildEnv: childEnv, SessionID: sessionID, SessionStoreDirectory: req.GetSessionStoreDirectory(),
+		ScrubWarning: proxyScrubber.ScrubWarning,
 		OnUpstreamError: func(msg string) {
 			if managed, ok := s.getSession(sessionID); ok {
 				managed.emitSessionWarning(msg)
