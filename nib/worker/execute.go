@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +19,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/protocol"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
+	domain "github.com/lonegunmanb/sofa/nib/worker/gen/workerstate/domain"
 	"github.com/lonegunmanb/sofa/nib/worker/secrets"
 )
 
@@ -30,11 +30,10 @@ const (
 )
 
 func (w *TaskWorker) runTask(act *activeTask) {
-	defer close(act.done)
-	defer w.removeActive(act)
+	defer act.closeDone()
+	defer w.settleActive(act)
 	defer act.clearSecrets()
 	defer act.closeProxy()
-	defer w.finalizePauseHandoff(act)
 	defer w.cleanupSidecarNode(act)
 	rt := newTaskRuntime(w, act)
 	defer rt.closeHostHelper()
@@ -210,6 +209,9 @@ func (w *TaskWorker) SessionsForTask(taskID string) *executor.SessionRegistry {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for _, act := range w.active {
+		if act == nil || act.phase != domain.PhaseRunning || act.fenced {
+			continue
+		}
 		if act.assign.TaskID == taskID {
 			return act.sessions
 		}
@@ -386,21 +388,26 @@ func isOpaqueDigest(value string) bool {
 	return true
 }
 
-func (w *TaskWorker) removeActive(act *activeTask) {
-	w.mu.Lock()
-	removed := false
-	for key, candidate := range w.active {
-		if candidate == act {
-			delete(w.active, key)
-			removed = true
-			break
-		}
+func (w *TaskWorker) settleActive(act *activeTask) {
+	if act == nil {
+		return
 	}
-	if removed && !act.fenced && !act.suppressCompletion {
-		w.completed.record(w.processID, act.assign)
+	w.mu.Lock()
+	if w.stateMachine != nil {
+		_, _ = w.stateMachine.OnSettleActive(context.Background(), &domain.SettleActiveReq{
+			ProcessID:          act.assign.ProcessID,
+			Key:                act.key,
+			MarkFenced:         act.fenced,
+			SuppressCompletion: act.suppressCompletion,
+		})
+	}
+	if w.active[act.key] == act {
+		delete(w.active, act.key)
 	}
 	w.mu.Unlock()
-	act.cancel()
+	if act.cancel != nil {
+		act.cancel()
+	}
 }
 
 func (w *TaskWorker) pauseEpochFor(act *activeTask) uint64 {
@@ -419,48 +426,28 @@ func (w *TaskWorker) recordPauseCheckpoint(act *activeTask, epoch uint64, err er
 	if act == nil || epoch == 0 {
 		return
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if act.pauseEpoch != epoch || !act.paused || act.fenced || act.aborted {
-		return
-	}
-	if err == nil {
-		act.pauseAccepted = true
-		act.pauseErr = nil
-		return
-	}
-	if !act.pauseAccepted {
-		act.pauseErr = err
-	}
-}
-
-func (w *TaskWorker) finalizePauseHandoff(act *activeTask) {
-	if act == nil {
-		return
+	accepted := err == nil
+	timedOut := errors.Is(err, context.DeadlineExceeded)
+	errReason := ""
+	if err != nil {
+		errReason = err.Error()
+		if act.secrets != nil {
+			errReason = act.secrets.ScrubStrict(errReason)
+		}
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if act.pauseEpoch == 0 || act.fenced {
+	if w.stateMachine == nil {
 		return
 	}
-	key := pauseHandoffKeyForAssign(act.assign, w.processID)
-	if act.aborted {
-		w.pauseHandoffs.record(key, pauseHandoffResult{
-			status: http.StatusConflict,
-			reason: "pause checkpoint handoff was interrupted by abort",
-		})
-		return
-	}
-	if act.pauseAccepted {
-		w.pauseHandoffs.record(key, pauseHandoffResult{accepted: true, status: http.StatusOK})
-		return
-	}
-	result := pauseHandoffFailure(act.pauseErr)
-	if act.secrets != nil {
-		result.reason = act.secrets.ScrubStrict(result.reason)
-	}
-	act.suppressCompletion = true
-	w.pauseHandoffs.record(key, result)
+	_, _ = w.stateMachine.OnRecordPauseCheckpoint(context.Background(), &domain.RecordPauseCheckpointReq{
+		ProcessID:  act.assign.ProcessID,
+		Key:        act.key,
+		PauseEpoch: epoch,
+		Accepted:   accepted,
+		ErrReason:  errReason,
+		TimedOut:   timedOut,
+	})
 }
 
 type taskRuntime struct {
@@ -497,7 +484,7 @@ func newTaskRuntime(w *TaskWorker, act *activeTask) *taskRuntime {
 	}
 	sofaAdapter := w.opts.SofaTaskAdapter
 	if sofaAdapter && runID != "" && nodeAddr != "" {
-		archive = newNodeLogArchiveSink(store, w.opts.Clock, w.processID, runID, nodeAddr, epoch)
+		archive = newNodeLogArchiveSink(store, w.opts.Clock, act.assign.ProcessID, runID, nodeAddr, epoch)
 	}
 	rt := &taskRuntime{
 		worker:     w,
@@ -603,56 +590,20 @@ func (w *TaskWorker) EnqueueDecision(taskID string, decision executor.Decision) 
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	var match *activeTask
-	for _, act := range w.active {
-		if act != nil && act.assign.TaskID == taskID {
-			if match != nil {
-				return false
-			}
-			match = act
-		}
-	}
-	if match == nil {
+	if w.stateMachine == nil {
 		return false
 	}
-	match.enqueueDecision(decision)
-	return true
-}
-
-// enqueueDecisionForRequest routes one control-plane delivery to the exact
-// active attempt named by the request, rejecting ambiguous or stale targets.
-func (w *TaskWorker) enqueueDecisionForRequest(req EnqueueDecisionReq) bool {
-	if strings.TrimSpace(req.LeaseID) == "" && req.Generation == 0 && req.Attempt == 0 {
-		return w.EnqueueDecision(req.TaskID, req.Decision)
-	}
-	if w == nil || strings.TrimSpace(req.TaskID) == "" {
+	resp, err := w.stateMachine.OnCheckDecisionTarget(context.Background(), &domain.DecisionTargetReq{
+		TaskID: strings.TrimSpace(taskID),
+	})
+	if err != nil || resp == nil || resp.Outcome != domain.ControlMatched {
 		return false
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	var match *activeTask
-	for _, act := range w.active {
-		if act == nil || act.assign.TaskID != req.TaskID {
-			continue
-		}
-		if req.Generation != 0 && act.assign.Generation != req.Generation {
-			continue
-		}
-		if req.Attempt != 0 && act.assign.Attempt != req.Attempt {
-			continue
-		}
-		if req.LeaseID != "" && act.assign.LeaseID != req.LeaseID {
-			continue
-		}
-		if match != nil {
-			return false
-		}
-		match = act
-	}
-	if match == nil {
+	act := w.active[resp.MatchedKey]
+	if act == nil {
 		return false
 	}
-	match.enqueueDecision(req.Decision)
+	act.enqueueDecision(decision)
 	return true
 }
 

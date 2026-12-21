@@ -120,6 +120,12 @@
         "github.com/lonegunmanb/sofa/nib/actorspec"
       ]
     },
+    "github.com/lonegunmanb/sofa/nib/contracts/workerstate": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/actorspec",
+        "github.com/lonegunmanb/sofa/nib/worker/gen/workerstate/domain"
+      ]
+    },
     "github.com/lonegunmanb/sofa/nib/daprhost": {
       "imports": []
     },
@@ -303,8 +309,11 @@
         "github.com/lonegunmanb/sofa/nib/protocol",
         "github.com/lonegunmanb/sofa/nib/redact",
         "github.com/lonegunmanb/sofa/nib/sched",
+        "github.com/lonegunmanb/sofa/nib/turnrt",
         "github.com/lonegunmanb/sofa/nib/worker/daemon",
         "github.com/lonegunmanb/sofa/nib/worker/executor",
+        "github.com/lonegunmanb/sofa/nib/worker/gen/workerstate",
+        "github.com/lonegunmanb/sofa/nib/worker/gen/workerstate/domain",
         "github.com/lonegunmanb/sofa/nib/worker/secrets"
       ]
     },
@@ -330,6 +339,16 @@
         "github.com/lonegunmanb/sofa/nib/worker/executor",
         "github.com/lonegunmanb/sofa/nib/worker/executor/grpccontrol"
       ]
+    },
+    "github.com/lonegunmanb/sofa/nib/worker/gen/workerstate": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/actorrt",
+        "github.com/lonegunmanb/sofa/nib/turnrt",
+        "github.com/lonegunmanb/sofa/nib/worker/gen/workerstate/domain"
+      ]
+    },
+    "github.com/lonegunmanb/sofa/nib/worker/gen/workerstate/domain": {
+      "imports": []
     },
     "github.com/lonegunmanb/sofa/nib/worker/secrets": {
       "imports": [

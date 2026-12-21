@@ -37,7 +37,7 @@ func (w *TaskWorker) startLLMProxy(ctx context.Context, req StartTaskReq) (*llmp
 	if w.llmProxy == nil {
 		return nil, nil
 	}
-	attempt, err := w.llmProxy.StartAttempt(ctx, llmproxy.AttemptRequest{
+	attempt, err := w.llmProxy.PrepareAttempt(ctx, llmproxy.AttemptRequest{
 		AttemptID:  llmProxyAttemptID(req),
 		TaskKey:    llmProxyTaskKey(req),
 		Owner:      req.Spec.Owner,
@@ -47,42 +47,6 @@ func (w *TaskWorker) startLLMProxy(ctx context.Context, req StartTaskReq) (*llmp
 		return nil, fmt.Errorf("nib worker: start llm proxy: %w", err)
 	}
 	return attempt, nil
-}
-
-func (w *TaskWorker) attachLLMProxy(ctx context.Context, key string, req StartTaskReq) error {
-	attempt, err := w.startLLMProxy(ctx, req)
-	if err != nil {
-		w.rollbackReservation(key)
-		return err
-	}
-	if attempt == nil {
-		return nil
-	}
-	w.mu.Lock()
-	act := w.active[key]
-	usable := act != nil && !act.aborted && !act.paused && !act.fenced && act.ctx.Err() == nil
-	if usable {
-		act.proxy = attempt
-	}
-	w.mu.Unlock()
-	if !usable {
-		_ = attempt.Close()
-	}
-	return nil
-}
-
-func (w *TaskWorker) rollbackReservation(key string) {
-	w.mu.Lock()
-	act := w.active[key]
-	if act != nil {
-		delete(w.active, key)
-	}
-	w.mu.Unlock()
-	if act != nil {
-		act.closeProxy()
-		act.cancel()
-		act.clearSecrets()
-	}
 }
 
 func (w *TaskWorker) closeLLMProxy() {
@@ -119,12 +83,6 @@ func llmProxySecretRefs(refs []model.SecretRef) []model.SecretRef {
 		}
 	}
 	return filtered
-}
-
-func (a *activeTask) revokeProxy() {
-	if a != nil && a.proxy != nil {
-		_ = a.proxy.Revoke()
-	}
 }
 
 func (a *activeTask) closeProxy() {

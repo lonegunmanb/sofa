@@ -22,6 +22,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
+	domain "github.com/lonegunmanb/sofa/nib/worker/gen/workerstate/domain"
 )
 
 type fakeRegistry struct {
@@ -161,11 +162,16 @@ func noopExec() executor.TaskExecutor {
 
 func newTestWorker(t *testing.T, reg RegistryClient, tasks TaskClient, exec executor.TaskExecutor) *TaskWorker {
 	t.Helper()
+	return newTestWorkerWithOptions(t, reg, tasks, exec, nil)
+}
+
+func newTestWorkerWithOptions(t *testing.T, reg RegistryClient, tasks TaskClient, exec executor.TaskExecutor, mutate func(*Options)) *TaskWorker {
+	t.Helper()
 	builtin := executor.NewBuiltinExecutor()
 	if exec != nil {
 		require.NoError(t, builtin.Register("test.exec", exec))
 	}
-	w, err := NewTaskWorker(Options{
+	opts := Options{
 		ProcessID: "proc-1",
 		AppID:     "worker-app",
 		Executors: builtin,
@@ -181,8 +187,13 @@ func newTestWorker(t *testing.T, reg RegistryClient, tasks TaskClient, exec exec
 		Taints:   []string{"gpu:none"},
 		Registry: reg,
 		Tasks:    tasks,
-	})
+	}
+	if mutate != nil {
+		mutate(&opts)
+	}
+	w, err := NewTaskWorker(opts)
 	require.NoError(t, err)
+	t.Cleanup(w.Stop)
 	return w
 }
 
@@ -427,8 +438,9 @@ func TestWorkerDeduplicatesCompletedAttemptAndRunsNextAttempt(t *testing.T) {
 
 func TestWorkerCompletedAssignmentLedgerIsBoundedAndFenced(t *testing.T) {
 	tasks := &fakeTasks{}
-	w := newTestWorker(t, &fakeRegistry{}, tasks, noopExec())
-	w.completed = newAssignmentLedger(2)
+	w := newTestWorkerWithOptions(t, &fakeRegistry{}, tasks, noopExec(), func(opts *Options) {
+		opts.LedgerLimit = 2
+	})
 	h := w.Handler()
 
 	for i := 1; i <= 3; i++ {
@@ -439,16 +451,14 @@ func TestWorkerCompletedAssignmentLedgerIsBoundedAndFenced(t *testing.T) {
 			return w.ActiveTasks() == 0 && tasks.completeCount() == i
 		}, time.Second, 10*time.Millisecond)
 	}
-	w.mu.Lock()
-	records := len(w.completed.records)
-	w.mu.Unlock()
-	assert.Equal(t, 2, records, "completed assignment ledger must stay bounded")
+	ctrl, dom := w.stateMachine.Snapshot()
+	assert.Len(t, dom.Completed.Records, 2, "completed assignment ledger must stay bounded")
+	assert.Len(t, ctrl.CompletedOrder, 2)
 
 	require.NoError(t, w.selfFence(context.Background(), nil, false))
-	w.mu.Lock()
-	records = len(w.completed.records)
-	w.mu.Unlock()
-	assert.Zero(t, records, "self-fence must clear the completed assignment ledger")
+	ctrl, dom = w.stateMachine.Snapshot()
+	assert.Empty(t, dom.Completed.Records, "self-fence must clear the completed assignment ledger")
+	assert.Empty(t, ctrl.CompletedOrder)
 
 	stale := postJSON(t, h, "/start_task", startTaskRequest("proc-1", "task-4", "lease-task-4"))
 	assert.Equal(t, http.StatusConflict, stale.Code)
@@ -728,38 +738,63 @@ func TestWorkerPauseCheckpointFailureIsRetainedAndNotAcknowledged(t *testing.T) 
 }
 
 func TestPauseHandoffLedgerMatchesExactFenceAndRemovesStaleResult(t *testing.T) {
-	ledger := newPauseHandoffLedger(2)
-	key := pauseHandoffKey{
-		processID: "proc-1", leaseID: "lease-1", taskID: "task-1", generation: 1, attempt: 1,
-	}
-	ledger.record(key, pauseHandoffResult{status: http.StatusGatewayTimeout, reason: "denied"})
+	var st domain.State
+	outcome, _ := domain.Init(&st, domain.InitReq{ProcessID: "proc-1", MaxConcurrency: 2, LedgerLimit: 2})
+	require.Equal(t, domain.InitApplied, outcome)
 
-	result, ok := ledger.lookup(key)
+	req := domain.BeginReserveReq{
+		ProcessID: "proc-1", LeaseID: "lease-1", TaskID: "task-1",
+		Generation: 1, Attempt: 1, ExecutorSupported: true,
+	}
+	reserveOutcome, reserved := domain.BeginReserve(&st, req)
+	require.Equal(t, domain.ReserveAccepted, reserveOutcome)
+	commitOutcome, _ := domain.CommitLaunch(&st, domain.CommitLaunchReq{ProcessID: "proc-1", Key: reserved.Key})
+	require.Equal(t, domain.CommitAccepted, commitOutcome)
+
+	pauseOutcome, pauseResp := domain.RequestPause(&st, domain.ControlReq{
+		ProcessID: "proc-1", LeaseID: "lease-1", TaskID: "task-1", Generation: 1, Attempt: 1,
+	})
+	require.Equal(t, domain.ControlMatched, pauseOutcome)
+	_, _ = domain.RecordPauseCheckpoint(&st, domain.RecordPauseCheckpointReq{
+		ProcessID: "proc-1", Key: reserved.Key, PauseEpoch: pauseResp.PauseEpoch,
+		Accepted: false, ErrReason: "denied", TimedOut: true,
+	})
+	settleOutcome, _ := domain.SettleActive(&st, domain.SettleActiveReq{ProcessID: "proc-1", Key: reserved.Key})
+	require.Equal(t, domain.SettleSuppressed, settleOutcome)
+
+	key := domain.PauseHandoffKey{
+		ProcessID: "proc-1", LeaseID: "lease-1", TaskID: "task-1", Generation: 1, Attempt: 1,
+	}
+	result, ok := st.PauseHandoffs.Lookup(key)
 	require.True(t, ok)
-	assert.Equal(t, http.StatusGatewayTimeout, result.status)
+	assert.Equal(t, http.StatusGatewayTimeout, result.NormalizedStatus())
+	assert.Equal(t, "denied", result.NormalizedReason())
 
 	withoutAttempt := key
-	withoutAttempt.attempt = 0
-	_, ok = ledger.lookup(withoutAttempt)
+	withoutAttempt.Attempt = 0
+	_, ok = st.PauseHandoffs.Lookup(withoutAttempt)
 	assert.True(t, ok, "lease-scoped retry without attempt must retain the handoff result")
 
 	withoutLease := key
-	withoutLease.leaseID = ""
-	_, ok = ledger.lookup(withoutLease)
+	withoutLease.LeaseID = ""
+	_, ok = st.PauseHandoffs.Lookup(withoutLease)
 	assert.True(t, ok, "attempt-scoped retry without lease must retain the handoff result")
 
 	otherLease := key
-	otherLease.leaseID = "lease-2"
-	_, ok = ledger.lookup(otherLease)
+	otherLease.LeaseID = "lease-2"
+	_, ok = st.PauseHandoffs.Lookup(otherLease)
 	assert.False(t, ok, "a different lease must not inherit another assignment's result")
 
 	otherAttempt := key
-	otherAttempt.attempt = 2
-	_, ok = ledger.lookup(otherAttempt)
+	otherAttempt.Attempt = 2
+	_, ok = st.PauseHandoffs.Lookup(otherAttempt)
 	assert.False(t, ok, "a different attempt must not inherit another assignment's result")
 
-	ledger.remove(key)
-	_, ok = ledger.lookup(key)
+	replayOutcome, replayed := domain.BeginReserve(&st, req)
+	require.Equal(t, domain.ReserveAccepted, replayOutcome)
+	recommitOutcome, _ := domain.CommitLaunch(&st, domain.CommitLaunchReq{ProcessID: "proc-1", Key: replayed.Key})
+	require.Equal(t, domain.CommitAccepted, recommitOutcome)
+	_, ok = st.PauseHandoffs.Lookup(key)
 	assert.False(t, ok)
 }
 
@@ -798,11 +833,10 @@ func TestWorkerPauseWithoutCheckpointIsNotAcknowledged(t *testing.T) {
 	assert.True(t, retryResp.Found)
 	assert.Zero(t, tasks.completeCount())
 
-	w.mu.Lock()
-	recorded := w.completed.matches(w.processID, "lease-pause-none", attemptIdentity{
-		taskID: "task-pause-none", generation: 1, attempt: 1,
+	_, dom := w.stateMachine.Snapshot()
+	recorded := dom.Completed.Matches(w.ProcessID(), "lease-pause-none", domain.AttemptIdentity{
+		TaskID: "task-pause-none", Generation: 1, Attempt: 1,
 	})
-	w.mu.Unlock()
 	assert.False(t, recorded, "an unconfirmed pause handoff must stay recoverable")
 }
 

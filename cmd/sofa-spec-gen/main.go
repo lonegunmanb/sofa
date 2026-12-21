@@ -300,26 +300,56 @@ func (l *stringList) Set(value string) error {
 }
 
 // discoverContracts lists every actor spec and cluster declaration under
-// contracts/actors and nib/contracts/turngate. It backs the bare `--verify`
-// invocation the CI gate and scripts/verify-tla.* run. A missing turngate
-// directory is skipped so the standalone actor specs stay discoverable until
-// the turngate contract lands.
+// contracts/actors and every first-level nib/contracts/* directory. It backs
+// the bare `--verify` invocation the CI gate and scripts/verify-tla.* run. Missing
+// contract directories are skipped so standalone specs stay discoverable.
 func discoverContracts(specs, composes *stringList) error {
 	root, err := tlcrunner.FindRepoRoot()
 	if err != nil {
 		return err
 	}
-	for _, rel := range []string{filepath.Join("contracts", "actors"), filepath.Join("nib", "contracts", "turngate")} {
-		if err := discoverContractsInDir(filepath.Join(root, rel), specs, composes); err != nil {
+	if err := discoverContractsInDir(filepath.Join(root, "contracts", "actors"), specs, composes); err != nil {
+		return err
+	}
+	nibDirs, err := discoverNibContractDirs(root)
+	if err != nil {
+		return err
+	}
+	for _, dir := range nibDirs {
+		if err := discoverContractsInDir(dir, specs, composes); err != nil {
 			return err
 		}
 	}
 	if len(specs.values) == 0 && len(composes.values) == 0 {
 		return fmt.Errorf("no actor spec or compose declaration found under %s or %s",
 			filepath.ToSlash(filepath.Join(root, "contracts", "actors")),
-			filepath.ToSlash(filepath.Join(root, "nib", "contracts", "turngate")))
+			filepath.ToSlash(filepath.Join(root, "nib", "contracts", "*")))
 	}
 	return nil
+}
+
+// discoverNibContractDirs lists the first-level nib/contracts/<name> directories
+// in deterministic byte order, skipping hidden, underscored, and testdata
+// directories that never hold production specs.
+func discoverNibContractDirs(root string) ([]string, error) {
+	base := filepath.Join(root, "nib", "contracts")
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("discover nib contracts: %w", err)
+	}
+	dirs := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") || name == "testdata" {
+			continue
+		}
+		dirs = append(dirs, filepath.Join(base, name))
+	}
+	sort.Strings(dirs)
+	return dirs, nil
 }
 
 func discoverContractsInDir(dir string, specs, composes *stringList) error {
@@ -499,6 +529,7 @@ func scanGeneratedPackages(root string, names []string, anchor, pkg string) ([]s
 		filepath.Join(root, "nib", "actor"),
 		filepath.Join(root, "nib", "actor", "gen"),
 		filepath.Join(root, "nib", "session", "gen"),
+		filepath.Join(root, "nib", "worker", "gen"),
 	}
 	var candidates []string
 	for _, actorRoot := range roots {

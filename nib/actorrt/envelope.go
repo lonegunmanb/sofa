@@ -209,3 +209,11 @@ func MapSet[K cmp.Ordered, V any](m map[K]V, key K, val V) map[K]V {
 	out[key] = val
 	return out
 }
+
+// MapReset returns an empty map without cloning m. Whole-map resets therefore
+// stay linear in the number of entries cleared, and the returned map never
+// aliases the input snapshot.
+func MapReset[K cmp.Ordered, V any](m map[K]V) map[K]V {
+	_ = m
+	return make(map[K]V)
+}

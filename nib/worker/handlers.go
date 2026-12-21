@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -13,11 +14,16 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/llmproxy"
+	"github.com/lonegunmanb/sofa/nib/turnrt"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
+	domain "github.com/lonegunmanb/sofa/nib/worker/gen/workerstate/domain"
 	"github.com/lonegunmanb/sofa/nib/worker/secrets"
 )
 
 const maxControlBodyBytes = 4 << 20
+
+var errInvalidTaskID = errors.New("task_id is required")
 
 // Handler returns the Dapr service-invocation mux for this worker.
 func (w *TaskWorker) Handler() http.Handler {
@@ -100,18 +106,43 @@ func (w *TaskWorker) handleEnqueueDecision(wr http.ResponseWriter, r *http.Reque
 		writeError(wr, http.StatusBadRequest, "INVALID_TASK_ID", "task_id is required")
 		return
 	}
-	pid := w.ProcessID()
-	if req.ProcessID != "" && req.ProcessID != pid {
+	w.mu.Lock()
+	if w.stopping || w.stateMachine == nil {
+		w.mu.Unlock()
+		writeError(wr, http.StatusServiceUnavailable, "WORKER_STOPPING", "worker is stopping")
+		return
+	}
+	resp, err := w.stateMachine.OnCheckDecisionTarget(context.Background(), &domain.DecisionTargetReq{
+		ProcessID:  req.ProcessID,
+		LeaseID:    req.LeaseID,
+		TaskID:     req.TaskID,
+		Generation: req.Generation,
+		Attempt:    req.Attempt,
+	})
+	if err != nil || resp == nil {
+		w.mu.Unlock()
+		writeError(wr, http.StatusServiceUnavailable, "WORKER_STOPPING", "worker is stopping")
+		return
+	}
+	if resp.Outcome == domain.ControlStaleProcess {
+		w.mu.Unlock()
 		writeError(wr, http.StatusConflict, "STALE_PROCESS", "process_id does not match")
 		return
 	}
-	if !w.enqueueDecisionForRequest(req) {
-		writeJSON(wr, http.StatusOK, EnqueueDecisionResp{
-			Accepted: false, Found: false, ProcessID: pid, Reason: "no matching active attempt",
-		})
+	if resp.Outcome == domain.ControlMatched {
+		if act := w.active[resp.MatchedKey]; act != nil {
+			act.enqueueDecision(req.Decision)
+		}
+		pid := resp.ProcessID
+		w.mu.Unlock()
+		writeJSON(wr, http.StatusOK, EnqueueDecisionResp{Accepted: true, Found: true, ProcessID: pid})
 		return
 	}
-	writeJSON(wr, http.StatusOK, EnqueueDecisionResp{Accepted: true, Found: true, ProcessID: pid})
+	pid := resp.ProcessID
+	w.mu.Unlock()
+	writeJSON(wr, http.StatusOK, EnqueueDecisionResp{
+		Accepted: false, Found: false, ProcessID: pid, Reason: "no matching active attempt",
+	})
 }
 
 func (w *TaskWorker) handlePing(wr http.ResponseWriter, r *http.Request) {
@@ -119,13 +150,28 @@ func (w *TaskWorker) handlePing(wr http.ResponseWriter, r *http.Request) {
 	if !decodeOptionalJSON(wr, r, &req) {
 		return
 	}
-	pid := w.ProcessID()
-	if req.ProcessID != "" && req.ProcessID != pid {
+	w.mu.Lock()
+	if w.stopping || w.stateMachine == nil {
+		w.mu.Unlock()
+		writeError(wr, http.StatusServiceUnavailable, "WORKER_STOPPING", "worker is stopping")
+		return
+	}
+	resp, err := w.stateMachine.OnCheckPing(context.Background(), &domain.CheckPingReq{ProcessID: req.ProcessID})
+	if err != nil || resp == nil {
+		w.mu.Unlock()
+		writeError(wr, http.StatusServiceUnavailable, "WORKER_STOPPING", "worker is stopping")
+		return
+	}
+	pid := resp.ProcessID
+	active := resp.ActiveCount
+	outcome := resp.Outcome
+	w.mu.Unlock()
+	if outcome == domain.ControlStaleProcess {
 		writeError(wr, http.StatusConflict, "STALE_PROCESS", "process_id does not match")
 		return
 	}
 	writeJSON(wr, http.StatusOK, registry.PingResponse{
-		OK: true, ProcessID: pid, AppID: w.AppID(), ActiveTasks: w.ActiveTasks(),
+		OK: true, ProcessID: pid, AppID: w.AppID(), ActiveTasks: active,
 	})
 }
 
@@ -134,25 +180,225 @@ func (w *TaskWorker) handleStartTask(wr http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(wr, r, &req) {
 		return
 	}
+	req.TaskID = strings.TrimSpace(req.TaskID)
 	if req.TaskID == "" {
-		req.TaskID = req.Spec.TaskID
+		req.TaskID = strings.TrimSpace(req.Spec.TaskID)
 	}
-	key, duplicate, err := w.reserveTask(r.Context(), req)
+	handle, duplicate, err := w.beginStartReserve(req)
 	if err != nil {
 		writeReserveError(wr, err)
 		return
 	}
-	if duplicate {
-		writeJSON(wr, http.StatusOK, StartTaskResp{Accepted: true, Duplicate: true, ProcessID: w.ProcessID()})
+	if duplicate != nil {
+		writeJSON(wr, http.StatusOK, *duplicate)
 		return
 	}
-	act := w.lookupActive(key)
-	if act == nil {
-		writeError(wr, http.StatusConflict, "TASK_NOT_ACTIVE", "task reservation disappeared")
+	resolved, err := w.resolveSecrets(r.Context(), req)
+	if err != nil {
+		w.rollbackStartReserve(req.ProcessID, handle.key, handle, nil, nil)
+		writeReserveError(wr, err)
 		return
 	}
-	go w.runTask(act)
-	writeJSON(wr, http.StatusOK, StartTaskResp{Accepted: true, ProcessID: w.ProcessID()})
+	if admitErr := w.checkReservationAdmitting(handle); admitErr != nil {
+		w.rollbackStartReserve(req.ProcessID, handle.key, handle, resolved, nil)
+		writeReserveError(wr, admitErr)
+		return
+	}
+	proxyAttempt, err := w.startLLMProxy(r.Context(), req)
+	if err != nil {
+		if admitErr := w.checkReservationAdmitting(handle); admitErr != nil {
+			err = admitErr
+		}
+		w.rollbackStartReserve(req.ProcessID, handle.key, handle, resolved, nil)
+		writeReserveError(wr, err)
+		return
+	}
+	resp, status, err := w.commitStartLaunch(req.ProcessID, handle, resolved, proxyAttempt)
+	if err != nil {
+		writeReserveError(wr, err)
+		return
+	}
+	writeJSON(wr, status, resp)
+}
+
+func (w *TaskWorker) beginStartReserve(req StartTaskReq) (*activeTask, *StartTaskResp, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopping || w.stateMachine == nil || (w.runCtx != nil && w.runCtx.Err() != nil) {
+		return nil, nil, turnrt.ErrClosed
+	}
+	_, execOK := w.executors.Lookup(req.Spec.Executor)
+	resp, err := w.stateMachine.OnBeginReserve(context.Background(), &domain.BeginReserveReq{
+		ProcessID:         req.ProcessID,
+		LeaseID:           req.LeaseID,
+		TaskID:            req.TaskID,
+		Generation:        req.Generation,
+		Attempt:           req.Attempt,
+		ExecutorSupported: execOK,
+	})
+	if err != nil || resp == nil {
+		if err == nil {
+			err = turnrt.ErrClosed
+		}
+		return nil, nil, err
+	}
+	switch resp.Outcome {
+	case domain.ReserveAccepted:
+		ctx, cancel := context.WithCancel(w.epochCtx)
+		handle := &activeTask{
+			key:      resp.Key,
+			phase:    domain.PhaseReserving,
+			ctx:      ctx,
+			assign:   assignedTaskFromReq(req, resp.ProcessID, w.appID),
+			cancel:   cancel,
+			done:     make(chan struct{}),
+			pauseCh:  make(chan struct{}),
+			sessions: executor.NewSessionRegistry(),
+		}
+		w.active[resp.Key] = handle
+		return handle, nil, nil
+	case domain.ReserveDuplicate:
+		return nil, &StartTaskResp{Accepted: true, Duplicate: true, ProcessID: resp.ProcessID}, nil
+	case domain.ReserveStaleProcess:
+		return nil, nil, ErrStaleProcess
+	case domain.ReserveCapacityFull:
+		return nil, nil, ErrWorkerCapacity
+	case domain.ReserveUnsupportedExecutor:
+		return nil, nil, ErrUnsupportedExecutor
+	case domain.ReserveInvalidInput:
+		return nil, nil, errInvalidTaskID
+	default:
+		return nil, nil, errors.New("nib worker: unexpected begin reserve outcome")
+	}
+}
+
+func (w *TaskWorker) checkReservationAdmitting(handle *activeTask) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopping || w.stateMachine == nil || (w.runCtx != nil && w.runCtx.Err() != nil) {
+		return turnrt.ErrClosed
+	}
+	if handle == nil || w.active[handle.key] != handle || handle.phase != domain.PhaseReserving {
+		return ErrStaleProcess
+	}
+	return nil
+}
+
+func (w *TaskWorker) rollbackStartReserve(pid, key string, handle *activeTask, resolved *secrets.ResolvedSecrets, proxyAttempt *llmproxy.Attempt) {
+	w.mu.Lock()
+	if handle != nil && w.active[key] == handle && handle.phase == domain.PhaseReserving && w.stateMachine != nil {
+		_, _ = w.stateMachine.OnRollbackReserve(context.Background(), &domain.RollbackReserveReq{ProcessID: pid, Key: key})
+	}
+	if handle != nil && w.active[key] == handle {
+		delete(w.active, key)
+	}
+	w.mu.Unlock()
+	cleanupReservedHandle(handle, resolved, proxyAttempt)
+}
+
+func cleanupReservedHandle(handle *activeTask, resolved *secrets.ResolvedSecrets, proxyAttempt *llmproxy.Attempt) {
+	if handle != nil {
+		handle.closeDone()
+		if handle.cancel != nil {
+			handle.cancel()
+		}
+	}
+	if resolved != nil {
+		resolved.Clear()
+	}
+	if proxyAttempt != nil {
+		_ = proxyAttempt.Close()
+	}
+}
+
+func (w *TaskWorker) rollbackStoppingLaunchLocked(pid string, handle *activeTask) {
+	if handle == nil {
+		return
+	}
+	if w.active[handle.key] == handle && handle.phase == domain.PhaseReserving && w.stateMachine != nil {
+		_, _ = w.stateMachine.OnRollbackReserve(context.Background(), &domain.RollbackReserveReq{ProcessID: pid, Key: handle.key})
+	}
+	if w.active[handle.key] == handle {
+		delete(w.active, handle.key)
+	}
+}
+
+func (w *TaskWorker) fenceCommittedLaunchLocked(pid string, handle *activeTask) {
+	if handle == nil || w.active[handle.key] != handle {
+		return
+	}
+	if w.stateMachine != nil {
+		_, _ = w.stateMachine.OnSettleActive(context.Background(), &domain.SettleActiveReq{
+			ProcessID: pid, Key: handle.key, MarkFenced: true,
+		})
+	}
+	delete(w.active, handle.key)
+}
+
+func (w *TaskWorker) commitStartLaunch(pid string, handle *activeTask, resolved *secrets.ResolvedSecrets, proxyAttempt *llmproxy.Attempt) (StartTaskResp, int, error) {
+	w.mu.Lock()
+	if w.stopping || w.stateMachine == nil || (w.runCtx != nil && w.runCtx.Err() != nil) {
+		w.rollbackStoppingLaunchLocked(pid, handle)
+		w.mu.Unlock()
+		cleanupReservedHandle(handle, resolved, proxyAttempt)
+		return StartTaskResp{}, http.StatusServiceUnavailable, turnrt.ErrClosed
+	}
+	if handle == nil || w.active[handle.key] != handle || handle.phase != domain.PhaseReserving {
+		if handle != nil && w.active[handle.key] == handle {
+			delete(w.active, handle.key)
+		}
+		w.mu.Unlock()
+		cleanupReservedHandle(handle, resolved, proxyAttempt)
+		return StartTaskResp{}, http.StatusConflict, ErrStaleProcess
+	}
+	resp, err := w.stateMachine.OnCommitLaunch(context.Background(), &domain.CommitLaunchReq{
+		ProcessID: pid, Key: handle.key,
+	})
+	if err != nil || resp == nil || resp.Outcome == domain.CommitFenced || resp.Outcome == domain.CommitMissing {
+		if w.active[handle.key] == handle {
+			delete(w.active, handle.key)
+		}
+		w.mu.Unlock()
+		cleanupReservedHandle(handle, resolved, proxyAttempt)
+		if errors.Is(err, turnrt.ErrClosed) {
+			return StartTaskResp{}, http.StatusServiceUnavailable, err
+		}
+		return StartTaskResp{}, http.StatusConflict, ErrStaleProcess
+	}
+	processID := resp.ProcessID
+	if resp.Outcome == domain.CommitAborted {
+		if w.active[handle.key] == handle {
+			delete(w.active, handle.key)
+		}
+		w.mu.Unlock()
+		cleanupReservedHandle(handle, resolved, proxyAttempt)
+		return StartTaskResp{Accepted: true, ProcessID: processID}, http.StatusOK, nil
+	}
+	if w.active[handle.key] != handle || handle.phase != domain.PhaseReserving {
+		w.fenceCommittedLaunchLocked(pid, handle)
+		w.mu.Unlock()
+		cleanupReservedHandle(handle, resolved, proxyAttempt)
+		return StartTaskResp{}, http.StatusConflict, ErrStaleProcess
+	}
+	var previousProxy *llmproxy.Attempt
+	if proxyAttempt != nil && w.llmProxy != nil {
+		previousProxy, err = w.llmProxy.PublishAttempt(proxyAttempt)
+		if err != nil {
+			w.fenceCommittedLaunchLocked(pid, handle)
+			w.mu.Unlock()
+			cleanupReservedHandle(handle, resolved, proxyAttempt)
+			return StartTaskResp{}, http.StatusInternalServerError, fmt.Errorf("nib worker: start llm proxy: %w", err)
+		}
+	}
+	handle.secrets = resolved
+	handle.proxy = proxyAttempt
+	handle.phase = domain.PhaseRunning
+	w.mu.Unlock()
+	if previousProxy != nil {
+		_ = previousProxy.Revoke()
+	}
+	go w.runTask(handle)
+	return StartTaskResp{Accepted: true, ProcessID: processID}, http.StatusOK, nil
 }
 
 func (w *TaskWorker) handleAbortTask(wr http.ResponseWriter, r *http.Request) {
@@ -160,16 +406,92 @@ func (w *TaskWorker) handleAbortTask(wr http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(wr, r, &req) {
 		return
 	}
-	if req.ProcessID != "" && req.ProcessID != w.ProcessID() {
+	w.mu.Lock()
+	if w.stopping || w.stateMachine == nil {
+		w.mu.Unlock()
+		writeError(wr, http.StatusServiceUnavailable, "WORKER_STOPPING", "worker is stopping")
+		return
+	}
+	resp, err := w.stateMachine.OnRequestAbort(context.Background(), &domain.ControlReq{
+		ProcessID:  req.ProcessID,
+		LeaseID:    req.LeaseID,
+		TaskID:     req.TaskID,
+		Generation: req.Generation,
+		Attempt:    req.Attempt,
+	})
+	if err != nil || resp == nil {
+		w.mu.Unlock()
+		writeError(wr, http.StatusServiceUnavailable, "WORKER_STOPPING", "worker is stopping")
+		return
+	}
+	if resp.Outcome == domain.ControlStaleProcess {
+		w.mu.Unlock()
 		writeError(wr, http.StatusConflict, "STALE_PROCESS", "process_id does not match")
 		return
 	}
-	found := w.controlActive(req, func(act *activeTask) {
+	processID := resp.ProcessID
+	if resp.Outcome != domain.ControlMatched {
+		w.mu.Unlock()
+		writeJSON(wr, http.StatusOK, ControlTaskResp{Accepted: true, Found: false, ProcessID: processID})
+		return
+	}
+	act := w.active[resp.MatchedKey]
+	var proxy *llmproxy.Attempt
+	if act != nil {
 		act.aborted = true
-		act.revokeProxy()
+		proxy = act.proxy
+	}
+	w.mu.Unlock()
+	if proxy != nil {
+		_ = proxy.Revoke()
+	}
+	if act != nil && act.cancel != nil {
 		act.cancel()
+	}
+	writeJSON(wr, http.StatusOK, ControlTaskResp{Accepted: true, Found: true, ProcessID: processID})
+}
+
+type pauseRequestState struct {
+	outcome   domain.ControlOutcome
+	processID string
+	target    *activeTask
+	assign    executor.AssignedTask
+	retained  domain.PauseHandoffResult
+}
+
+func (w *TaskWorker) requestPauseState(req ControlTaskReq) (pauseRequestState, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopping || w.stateMachine == nil {
+		return pauseRequestState{}, turnrt.ErrClosed
+	}
+	resp, err := w.stateMachine.OnRequestPause(context.Background(), &domain.ControlReq{
+		ProcessID:  req.ProcessID,
+		LeaseID:    req.LeaseID,
+		TaskID:     req.TaskID,
+		Generation: req.Generation,
+		Attempt:    req.Attempt,
 	})
-	writeJSON(wr, http.StatusOK, ControlTaskResp{Accepted: true, Found: found, ProcessID: w.ProcessID()})
+	if err != nil {
+		return pauseRequestState{}, err
+	}
+	if resp == nil {
+		return pauseRequestState{}, turnrt.ErrClosed
+	}
+	state := pauseRequestState{outcome: resp.Outcome, processID: resp.ProcessID}
+	if resp.Outcome == domain.ControlRetained && resp.Retained != nil {
+		state.retained = *resp.Retained
+	}
+	if resp.Outcome == domain.ControlMatched {
+		if act := w.active[resp.MatchedKey]; act != nil {
+			act.paused = true
+			act.pauseEpoch = resp.PauseEpoch
+			act.pauseOnce.Do(func() { close(act.pauseCh) })
+			state.target = act
+			state.assign = act.assign
+		}
+	}
+	return state, nil
 }
 
 func (w *TaskWorker) handlePauseTask(wr http.ResponseWriter, r *http.Request) {
@@ -177,72 +499,87 @@ func (w *TaskWorker) handlePauseTask(wr http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(wr, r, &req) {
 		return
 	}
-	if req.ProcessID != "" && req.ProcessID != w.ProcessID() {
+	state, err := w.requestPauseState(req)
+	if err != nil {
+		writeStateMachineError(wr, err)
+		return
+	}
+	switch state.outcome {
+	case domain.ControlStaleProcess:
 		writeError(wr, http.StatusConflict, "STALE_PROCESS", "process_id does not match")
+	case domain.ControlRetained:
+		writePauseHandoffResponse(wr, state.retained, state.processID)
+	case domain.ControlMatched:
+		w.awaitPauseHandoff(wr, r, state)
+	default:
+		writeJSON(wr, http.StatusOK, ControlTaskResp{Accepted: true, Found: false, ProcessID: state.processID})
+	}
+}
+
+func (w *TaskWorker) awaitPauseHandoff(wr http.ResponseWriter, r *http.Request, state pauseRequestState) {
+	if state.target == nil {
+		writeJSON(wr, http.StatusOK, ControlTaskResp{Accepted: true, Found: false, ProcessID: state.processID})
 		return
 	}
-	if result, ok := w.retainedPauseHandoff(req); ok {
-		writePauseHandoffResponse(wr, result, w.ProcessID())
-		return
-	}
-	var target *activeTask
-	found := w.controlActive(req, func(act *activeTask) {
-		w.markPauseRequestedLocked(act)
-		target = act
-	})
-	if !found || target == nil {
-		writeJSON(wr, http.StatusOK, ControlTaskResp{Accepted: true, Found: false, ProcessID: w.ProcessID()})
-		return
-	}
-	if !waitForActiveDone(r.Context(), target) {
+	if !waitForActiveDone(r.Context(), state.target) {
 		writeJSON(wr, http.StatusGatewayTimeout, ControlTaskResp{
 			Accepted:  false,
 			Found:     true,
-			ProcessID: w.ProcessID(),
+			ProcessID: state.processID,
 			Reason:    "pause checkpoint handoff did not complete before the request deadline",
 		})
 		return
 	}
-	result, ok := w.pauseHandoffForAssign(target.assign)
+	result, resultPID, ok := w.lookupPauseHandoff(state.assign)
 	if !ok {
 		writeJSON(wr, http.StatusGatewayTimeout, ControlTaskResp{
 			Accepted:  false,
 			Found:     true,
-			ProcessID: w.ProcessID(),
+			ProcessID: resultPID,
 			Reason:    "pause checkpoint handoff was not confirmed",
 		})
 		return
 	}
-	writePauseHandoffResponse(wr, result, w.ProcessID())
+	writePauseHandoffResponse(wr, result, resultPID)
 }
 
-func (w *TaskWorker) markPauseRequestedLocked(act *activeTask) {
-	if act == nil || act.paused {
+func (w *TaskWorker) lookupPauseHandoff(assign executor.AssignedTask) (domain.PauseHandoffResult, string, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stateMachine == nil {
+		return domain.PauseHandoffResult{}, w.processID, false
+	}
+	_, dom := w.stateMachine.Snapshot()
+	key := domain.PauseHandoffKey{
+		ProcessID:  assign.ProcessID,
+		LeaseID:    assign.LeaseID,
+		TaskID:     assign.TaskID,
+		Generation: assign.Generation,
+		Attempt:    assign.Attempt,
+	}
+	result, ok := dom.PauseHandoffs.Lookup(key)
+	return result, dom.ProcessID, ok
+}
+
+func writePauseHandoffResponse(wr http.ResponseWriter, result domain.PauseHandoffResult, processID string) {
+	writeJSON(wr, result.NormalizedStatus(), ControlTaskResp{
+		Accepted:  result.Accepted,
+		Found:     true,
+		ProcessID: processID,
+		Reason:    result.NormalizedReason(),
+	})
+}
+
+func writeStateMachineError(wr http.ResponseWriter, err error) {
+	if errors.Is(err, turnrt.ErrClosed) {
+		writeError(wr, http.StatusServiceUnavailable, "WORKER_STOPPING", "worker is stopping")
 		return
 	}
-	act.paused = true
-	act.pauseEpoch++
-	act.pauseAccepted = false
-	act.pauseErr = nil
-	act.pauseOnce.Do(func() { close(act.pauseCh) })
-}
-
-func (w *TaskWorker) retainedPauseHandoff(req ControlTaskReq) (pauseHandoffResult, bool) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	key := pauseHandoffKeyForControl(req, w.processID)
-	return w.pauseHandoffs.lookup(key)
-}
-
-func (w *TaskWorker) pauseHandoffForAssign(assign executor.AssignedTask) (pauseHandoffResult, bool) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	key := pauseHandoffKeyForAssign(assign, w.processID)
-	return w.pauseHandoffs.lookup(key)
-}
-
-func writePauseHandoffResponse(wr http.ResponseWriter, result pauseHandoffResult, processID string) {
-	writeJSON(wr, result.httpStatus(), result.response(processID))
+	msg := "worker state machine unavailable"
+	if err != nil {
+		msg = err.Error()
+	}
+	writeError(wr, http.StatusInternalServerError, "INTERNAL", msg)
 }
 
 func waitForActiveDone(ctx context.Context, act *activeTask) bool {
@@ -262,43 +599,6 @@ func waitForActiveDone(ctx context.Context, act *activeTask) bool {
 	}
 }
 
-func (w *TaskWorker) reserveTask(ctx context.Context, req StartTaskReq) (string, bool, error) {
-	key, duplicate, err := w.precheckReservation(req)
-	if err != nil || duplicate {
-		return key, duplicate, err
-	}
-	resolved, err := w.resolveSecrets(ctx, req)
-	if err != nil {
-		return "", false, err
-	}
-	key, duplicate, err = w.commitReservation(req, key, resolved)
-	if err != nil || duplicate {
-		return key, duplicate, err
-	}
-	if err := w.attachLLMProxy(ctx, key, req); err != nil {
-		return "", false, err
-	}
-	return key, false, nil
-}
-
-func (w *TaskWorker) precheckReservation(req StartTaskReq) (string, bool, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if req.ProcessID != w.processID {
-		return "", false, ErrStaleProcess
-	}
-	if w.findDuplicateLocked(req) {
-		return activeKey(req.LeaseID, req.TaskID), true, nil
-	}
-	if len(w.active) >= w.opts.Capacity.MaxConcurrency {
-		return "", false, ErrWorkerCapacity
-	}
-	if _, ok := w.executors.Lookup(req.Spec.Executor); !ok {
-		return "", false, ErrUnsupportedExecutor
-	}
-	return activeKey(req.LeaseID, req.TaskID), false, nil
-}
-
 func (w *TaskWorker) resolveSecrets(ctx context.Context, req StartTaskReq) (*secrets.ResolvedSecrets, error) {
 	resolved, err := w.opts.SecretResolver.Resolve(ctx, req.Spec.Owner, req.Spec.SecretRefs)
 	if err == nil {
@@ -312,60 +612,6 @@ func (w *TaskWorker) resolveSecrets(ctx context.Context, req StartTaskReq) (*sec
 		return nil, resolveErr
 	}
 	return nil, &secrets.ResolveError{Code: secrets.CodeResolutionFailed, Reason: "secret resolution failed"}
-}
-
-func (w *TaskWorker) commitReservation(req StartTaskReq, key string, resolved *secrets.ResolvedSecrets) (string, bool, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if req.ProcessID != w.processID {
-		resolved.Clear()
-		return "", false, ErrStaleProcess
-	}
-	if w.findDuplicateLocked(req) {
-		resolved.Clear()
-		return key, true, nil
-	}
-	if len(w.active) >= w.opts.Capacity.MaxConcurrency {
-		resolved.Clear()
-		return "", false, ErrWorkerCapacity
-	}
-	if _, ok := w.executors.Lookup(req.Spec.Executor); !ok {
-		resolved.Clear()
-		return "", false, ErrUnsupportedExecutor
-	}
-	ctx, cancel := context.WithCancel(w.runCtx)
-	assign := assignedTaskFromReq(req, w.processID, w.appID)
-	w.pauseHandoffs.remove(pauseHandoffKeyForAssign(assign, w.processID))
-	w.active[key] = &activeTask{
-		ctx:      ctx,
-		assign:   assign,
-		cancel:   cancel,
-		done:     make(chan struct{}),
-		pauseCh:  make(chan struct{}),
-		secrets:  resolved,
-		sessions: executor.NewSessionRegistry(),
-	}
-	return key, false, nil
-}
-
-func (w *TaskWorker) findDuplicateLocked(req StartTaskReq) bool {
-	if w.completed.matches(w.processID, req.LeaseID, attemptIdentityForStart(req)) {
-		return true
-	}
-	for _, act := range w.active {
-		if assignmentMatches(act.assign, req) {
-			return true
-		}
-	}
-	return false
-}
-
-func assignmentMatches(assign executor.AssignedTask, req StartTaskReq) bool {
-	if req.LeaseID != "" && assign.LeaseID == req.LeaseID {
-		return true
-	}
-	return assign.TaskID == req.TaskID && assign.Generation == req.Generation &&
-		assign.Attempt == req.Attempt
 }
 
 func assignedTaskFromReq(req StartTaskReq, processID, appID string) executor.AssignedTask {
@@ -385,40 +631,6 @@ func assignedTaskFromReq(req StartTaskReq, processID, appID string) executor.Ass
 	}
 }
 
-func activeKey(leaseID, taskID string) string {
-	if leaseID != "" {
-		return leaseID
-	}
-	return taskID
-}
-
-func (w *TaskWorker) lookupActive(key string) *activeTask {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.active[key]
-}
-
-func (w *TaskWorker) controlActive(req ControlTaskReq, apply func(*activeTask)) bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	for key, act := range w.active {
-		if req.LeaseID != "" && act.assign.LeaseID != req.LeaseID {
-			continue
-		}
-		if act.assign.TaskID != req.TaskID || act.assign.Generation != req.Generation {
-			continue
-		}
-		if req.Attempt != 0 && act.assign.Attempt != req.Attempt {
-			continue
-		}
-		apply(act)
-		if w.active[key] == act {
-			return true
-		}
-	}
-	return false
-}
-
 func writeReserveError(wr http.ResponseWriter, err error) {
 	var resolveErr *secrets.ResolveError
 	if errors.As(err, &resolveErr) {
@@ -426,6 +638,10 @@ func writeReserveError(wr http.ResponseWriter, err error) {
 		return
 	}
 	switch {
+	case errors.Is(err, turnrt.ErrClosed):
+		writeError(wr, http.StatusServiceUnavailable, "WORKER_STOPPING", "worker is stopping")
+	case errors.Is(err, errInvalidTaskID):
+		writeError(wr, http.StatusBadRequest, "INVALID_INPUT", "task_id is required")
 	case errors.Is(err, ErrStaleProcess):
 		writeError(wr, http.StatusConflict, "STALE_PROCESS", "process_id does not match")
 	case errors.Is(err, ErrWorkerCapacity):

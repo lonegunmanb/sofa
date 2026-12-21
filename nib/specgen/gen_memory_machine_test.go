@@ -762,3 +762,128 @@ func OnDrain(s *actorspec.Ctx, ctrl *TurnGateCtrl, dom TurnGateDomain, fx TurnGa
 	}
 	runGeneratedGoTest(t, dir)
 }
+
+func TestGenerateGo_MemoryMapDeleteInRange(t *testing.T) {
+	base, err := os.ReadFile(filepath.Join("testdata", "memoryvalid", "spec.go"))
+	if err != nil {
+		t.Fatalf("read memoryvalid fixture: %v", err)
+	}
+	injection := `type ResetStepsRequest struct {
+	WorkerID string
+}
+
+type ResetStepsResponse struct {
+	Cleared bool
+}
+
+//sofa:rpc method=ResetSteps req=ResetStepsRequest resp=ResetStepsResponse
+func OnResetSteps(s *actorspec.Ctx, ctrl *TurnGateCtrl, dom TurnGateDomain, fx TurnGateEffects, req ResetStepsRequest) ResetStepsResponse {
+	for k := range ctrl.SlotStep {
+		actorspec.MapDelete(&ctrl.SlotStep, k, 0)
+	}
+	return ResetStepsResponse{Cleared: true}
+}
+
+`
+	body := strings.Replace(string(base), "//sofa:rpc method=GetGateState", injection+"//sofa:rpc method=GetGateState", 1)
+	if body == string(base) || strings.Count(body, "OnResetSteps") != 1 {
+		t.Fatal("failed to construct MapDelete-in-range fixture")
+	}
+	dir, err := os.MkdirTemp("testdata", "memdel-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	if err := os.WriteFile(filepath.Join(dir, "spec.go"), []byte(body), 0o600); err != nil {
+		t.Fatalf("write fixture spec: %v", err)
+	}
+	ir, issues, err := specgen.Check(dir)
+	if err != nil {
+		t.Fatalf("specgen.Check: %v", err)
+	}
+	for _, issue := range issues {
+		t.Fatalf("unexpected spec issue: %s", issue.String())
+	}
+	files, err := specgen.GenerateGo(ir, specgen.GoGenOptions{Package: ir.Package})
+	if err != nil {
+		t.Fatalf("specgen.GenerateGo: %v", err)
+	}
+	machine := string(files["turn_gate_machine.gen.go"])
+	if !strings.Contains(machine, "for _, k := range actorrt.SortedKeys(prevCtrl.SlotStep) {") {
+		t.Fatalf("Go generator must iterate sorted map keys for range delete:\n%s", machine)
+	}
+	if !strings.Contains(machine, "nextCtrl.SlotStep = actorrt.MapDelete(nextCtrl.SlotStep, k, 0)") {
+		t.Fatalf("Go generator must lower actorspec.MapDelete:\n%s", machine)
+	}
+	tla, _, err := specgen.GenerateTLA(ir)
+	if err != nil {
+		t.Fatalf("specgen.GenerateTLA: %v", err)
+	}
+	tlaText := string(tla)
+	if !strings.Contains(tlaText, `[k \in Workers |-> IF TRUE THEN `) {
+		t.Fatalf("TLA+ generator must emit map comprehension for range delete:\n%s", tlaText)
+	}
+	if !strings.Contains(tlaText, `ClampMaxSlotStep(0) ELSE state.slot_step[k]`) {
+		t.Fatalf("TLA+ generator must reset deleted map entries to the bounded absent value:\n%s", tlaText)
+	}
+}
+
+func TestGenerateGo_MemoryMapReset(t *testing.T) {
+	base, err := os.ReadFile(filepath.Join("testdata", "memoryvalid", "spec.go"))
+	if err != nil {
+		t.Fatalf("read memoryvalid fixture: %v", err)
+	}
+	injection := `type ResetMapRequest struct {
+	WorkerID string
+}
+
+type ResetMapResponse struct {
+	Cleared bool
+}
+
+//sofa:rpc method=ResetMap req=ResetMapRequest resp=ResetMapResponse
+func OnResetMap(s *actorspec.Ctx, ctrl *TurnGateCtrl, dom TurnGateDomain, fx TurnGateEffects, req ResetMapRequest) ResetMapResponse {
+	actorspec.MapReset(&ctrl.SlotStep)
+	return ResetMapResponse{Cleared: true}
+}
+
+`
+	body := strings.Replace(string(base), "//sofa:rpc method=GetGateState", injection+"//sofa:rpc method=GetGateState", 1)
+	if body == string(base) || strings.Count(body, "OnResetMap") != 1 {
+		t.Fatal("failed to construct MapReset fixture")
+	}
+	dir, err := os.MkdirTemp("testdata", "memreset-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	if err := os.WriteFile(filepath.Join(dir, "spec.go"), []byte(body), 0o600); err != nil {
+		t.Fatalf("write fixture spec: %v", err)
+	}
+	ir, issues, err := specgen.Check(dir)
+	if err != nil {
+		t.Fatalf("specgen.Check: %v", err)
+	}
+	for _, issue := range issues {
+		t.Fatalf("unexpected spec issue: %s", issue.String())
+	}
+	files, err := specgen.GenerateGo(ir, specgen.GoGenOptions{Package: ir.Package})
+	if err != nil {
+		t.Fatalf("specgen.GenerateGo: %v", err)
+	}
+	machine := string(files["turn_gate_machine.gen.go"])
+	if !strings.Contains(machine, "nextCtrl.SlotStep = actorrt.MapReset(nextCtrl.SlotStep)") {
+		t.Fatalf("Go generator must lower actorspec.MapReset to one map reset:\n%s", machine)
+	}
+	if strings.Contains(machine, "for _, k := range actorrt.SortedKeys(prevCtrl.SlotStep)") {
+		t.Fatalf("MapReset must not lower to a ranged MapDelete loop:\n%s", machine)
+	}
+	tla, _, err := specgen.GenerateTLA(ir)
+	if err != nil {
+		t.Fatalf("specgen.GenerateTLA: %v", err)
+	}
+	tlaText := string(tla)
+	if !strings.Contains(tlaText, `!.slot_step = [k \in Workers |-> 0]`) {
+		t.Fatalf("TLA+ generator must lower MapReset to the empty total map:\n%s", tlaText)
+	}
+}

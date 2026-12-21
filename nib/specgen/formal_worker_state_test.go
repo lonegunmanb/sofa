@@ -1,0 +1,199 @@
+//go:build formal
+
+package specgen_test
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/lonegunmanb/sofa/nib/specgen"
+	"github.com/lonegunmanb/sofa/nib/tlcrunner"
+)
+
+const workerStateFormalTimeout = 10 * time.Minute
+
+func requireWorkerStateFormalPrereqs(t *testing.T) string {
+	t.Helper()
+	root, err := tlcrunner.FindRepoRoot()
+	if err != nil {
+		t.Fatalf("FindRepoRoot: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(tlcrunner.JarRelPath))); err != nil {
+		t.Skipf("pinned TLC jar is missing; run scripts/fetch-tla2tools first: %v", err)
+	}
+	if _, err := tlcrunner.DetectRuntime(nil); err != nil {
+		t.Skipf("no container runtime available for the formal TLC check: %v", err)
+	}
+	return root
+}
+
+func renderWorkerStateFormalModel(t *testing.T, root string) ([]byte, []byte) {
+	t.Helper()
+	specDir := filepath.Join(root, "nib", "contracts", "workerstate")
+	ir, issues, err := specgen.Check(specDir)
+	if err != nil {
+		t.Fatalf("specgen.Check(%q): %v", specDir, err)
+	}
+	for _, issue := range issues {
+		t.Fatalf("unexpected TaskWorker spec issue: %s", issue.String())
+	}
+	tla, cfg, err := specgen.GenerateTLA(ir)
+	if err != nil {
+		t.Fatalf("specgen.GenerateTLA(TaskWorker): %v", err)
+	}
+	if len(ir.Invariants) != 7 {
+		t.Fatalf("TaskWorker spec emitted %d invariants, want 7", len(ir.Invariants))
+	}
+	return tla, cfg
+}
+
+func runWorkerStateFormalModel(t *testing.T, root, modelName string, tla, cfg []byte) tlcrunner.Result {
+	t.Helper()
+	dir := t.TempDir()
+	tlaPath := filepath.Join(dir, modelName+".tla")
+	cfgPath := filepath.Join(dir, modelName+".cfg")
+	if err := os.WriteFile(tlaPath, tla, 0o644); err != nil {
+		t.Fatalf("write %s.tla: %v", modelName, err)
+	}
+	if err := os.WriteFile(cfgPath, cfg, 0o644); err != nil {
+		t.Fatalf("write %s.cfg: %v", modelName, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), workerStateFormalTimeout)
+	defer cancel()
+	runner := &tlcrunner.Runner{RepoRoot: root}
+	result, err := runner.Verify(ctx, tlcrunner.ModelArtifact{
+		Name:    modelName,
+		Dir:     dir,
+		TLAFile: tlaPath,
+		CFGFile: cfgPath,
+		TLA:     tla,
+		CFG:     cfg,
+	})
+	if err != nil {
+		t.Fatalf("TLC runner for %q: %v", modelName, err)
+	}
+	t.Logf("%s: exit=%d distinct_states=%d in %s",
+		modelName, result.ExitCode, result.DistinctStates, result.Duration)
+	return result
+}
+
+func runWorkerStateNegativeControl(t *testing.T, name, oldText, newText string, expectedCount int, invariant string) {
+	t.Helper()
+	root := requireWorkerStateFormalPrereqs(t)
+	tla, cfg := renderWorkerStateFormalModel(t, root)
+	if n := strings.Count(string(tla), oldText); n != expectedCount {
+		t.Fatalf("%s: expected %d occurrence(s) of %q, found %d", name, expectedCount, oldText, n)
+	}
+	mutated := []byte(strings.ReplaceAll(string(tla), oldText, newText))
+	result := runWorkerStateFormalModel(t, root, "TaskWorker", mutated, cfg)
+	if result.ExitCode == 0 {
+		t.Fatalf("TLC accepted mutation %q without a counterexample:\n%s", name, result.Stdout)
+	}
+	combined := result.Stdout + result.Stderr
+	want := "Invariant " + invariant + " is violated"
+	if !strings.Contains(combined, want) {
+		t.Fatalf("TLC did not report %q for mutation %q:\n%s", want, name, combined)
+	}
+}
+
+func TestFormalWorkerState_GeneratedArtifactsMatchSpec(t *testing.T) {
+	root, err := tlcrunner.FindRepoRoot()
+	if err != nil {
+		t.Fatalf("FindRepoRoot: %v", err)
+	}
+	generatedTLA, generatedCFG := renderWorkerStateFormalModel(t, root)
+	generatedDir := filepath.Join(root, filepath.FromSlash(tlcrunner.GeneratedRelDir))
+	for _, item := range []struct {
+		name      string
+		generated []byte
+	}{
+		{name: "TaskWorker.tla", generated: generatedTLA},
+		{name: "TaskWorker.cfg", generated: generatedCFG},
+	} {
+		committedPath := filepath.Join(generatedDir, item.name)
+		committed, readErr := os.ReadFile(committedPath)
+		if readErr != nil {
+			t.Fatalf("read committed generated artifact %s: %v", item.name, readErr)
+		}
+		if !bytes.Equal(committed, item.generated) {
+			t.Fatalf("committed %s drifted from generator output; run scripts/verify-tla.sh --update-lock", item.name)
+		}
+	}
+}
+
+func TestFormalWorkerState_PositiveAndStateBudget(t *testing.T) {
+	root := requireWorkerStateFormalPrereqs(t)
+	tla, cfg := renderWorkerStateFormalModel(t, root)
+	result := runWorkerStateFormalModel(t, root, "TaskWorker", tla, cfg)
+	if result.ExitCode != 0 {
+		t.Fatalf("TLC rejected the positive TaskWorker model with exit code %d:\n%s%s",
+			result.ExitCode, result.Stdout, result.Stderr)
+	}
+	if result.DistinctStates <= 0 || result.DistinctStates > 100000 {
+		t.Fatalf("TaskWorker distinct states = %d, want 0 < states <= 100000", result.DistinctStates)
+	}
+}
+
+func TestFormalWorkerState_NegControl_StaleProcessAdmittedOnReserve(t *testing.T) {
+	runWorkerStateNegativeControl(t,
+		"stale_process_admitted_on_reserve",
+		`((state.initialized /\ (req_process_id = state.current_process)) /\ (req_key # ""))`,
+		`(state.initialized /\ (req_key # ""))`,
+		2,
+		"Inv_StaleProcessNeverAdmitted",
+	)
+}
+
+// TestFormalWorkerState_NegControl_EpochExecutionFenceRemovedAllowsPostEvictionReexec
+// is the delivered F4 negative control. Slice 257 blueprint line 249 named
+// suppressing the SettleCompleted completion-ledger write instead, but under
+// the revised model OnBeginReserve carries an independent epoch execution
+// fence (state.exec_count[req_key] = 0) that CommitLaunch increments, so
+// omitting the completion write alone still blocks reexecution of the same
+// process attempt and cannot independently witness Inv_AtMostOncePerProcessAttempt.
+// Removing the epoch execution fence itself is therefore the mutation that
+// directly exercises the at-most-once invariant in real TLC.
+func TestFormalWorkerState_NegControl_EpochExecutionFenceRemovedAllowsPostEvictionReexec(t *testing.T) {
+	runWorkerStateNegativeControl(t,
+		"epoch_execution_fence_removed_allows_post_eviction_reexec",
+		`(state.exec_count[req_key] = 0)`,
+		`(TRUE)`,
+		2,
+		"Inv_AtMostOncePerProcessAttempt",
+	)
+}
+
+func TestFormalWorkerState_NegControl_SkipCapacityCheckOnReserve(t *testing.T) {
+	runWorkerStateNegativeControl(t,
+		"skip_capacity_check_on_reserve",
+		`state.active_count < state.max_concurrency`,
+		`state.active_count < MaxActiveCount`,
+		2,
+		"Inv_CapacityNeverExceeded",
+	)
+}
+
+func TestFormalWorkerState_NegControl_RotationForgetsToClearCompleted(t *testing.T) {
+	runWorkerStateNegativeControl(t,
+		"rotation_forgets_to_clear_completed",
+		`!.completed = [k \in Keys |-> FALSE], !.completed_order = <<>>, !.completed_owner = [k \in Keys |-> "none"], `,
+		`!.completed_order = <<>>, `,
+		1,
+		"Inv_RotatedProcessIsolated",
+	)
+}
+
+func TestFormalWorkerState_NegControl_UnboundedCompletedRetentionDrift(t *testing.T) {
+	runWorkerStateNegativeControl(t,
+		"unbounded_completed_retention_drift",
+		`Len(state.completed_order) >= state.ledger_limit`,
+		`FALSE`,
+		4,
+		"Inv_CompletedRetentionBounded",
+	)
+}
