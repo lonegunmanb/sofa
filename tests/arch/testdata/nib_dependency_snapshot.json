@@ -331,6 +331,9 @@
         "github.com/lonegunmanb/sofa/nib/worker/executor/grpccontrol"
       ]
     },
+    "github.com/lonegunmanb/sofa/nib/worker/gen/workerstate/domain": {
+      "imports": []
+    },
     "github.com/lonegunmanb/sofa/nib/worker/secrets": {
       "imports": [
         "github.com/lonegunmanb/sofa/nib/model",
