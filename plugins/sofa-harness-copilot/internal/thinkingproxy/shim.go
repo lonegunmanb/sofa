@@ -35,6 +35,7 @@ type WrapOptions struct {
 	ChildEnv              []string
 	SessionID             string
 	SessionStoreDirectory string
+	OnUpstreamError       func(msg string)
 }
 
 // ProviderEndpointShim is the minimal pluggable seam for wrapping a BYOK provider endpoint.
@@ -204,6 +205,7 @@ func (s *Shim) WrapSession(ctx context.Context, opts WrapOptions) (*WrappedEndpo
 		proxyEnv:            proxyEnv,
 		cache:               cache,
 		transport:           transport,
+		onUpstreamError:     opts.OnUpstreamError,
 		client: &http.Client{
 			Transport: transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
