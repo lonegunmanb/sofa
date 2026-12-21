@@ -106,6 +106,21 @@ func TestBuildReviseTriagePrompt_AntiPedanticCalibration(t *testing.T) {
 	} {
 		require.Contains(t, prompt, want)
 	}
+
+	// 6. Late-round goalpost-moving & stacked rare preconditions calibration.
+	for _, want := range []string{
+		"Late-round goalpost-moving & stacked rare preconditions",
+		"`Current QC round` (`Round >= 3`)",
+		"newly introduced secondary corner case stacked on top of a previous round's fix",
+		"Even when QC demonstrates a reproducible failure or exit-1 behavior",
+		"stacking multiple rare/uncommon preconditions",
+		"`file:` SQLite URI traversing a deployment symlink AND containing `..`",
+		"chaining 2+ unusual environment/input edge conditions together",
+		"strongly prefer downgrade_to_nit to stop late-round goalpost-moving",
+		"Keep keep_blocker for real regressions introduced by the worker's fix, core acceptance/contract failures, or genuine high-probability production bugs regardless of round",
+	} {
+		require.Contains(t, prompt, want)
+	}
 }
 
 func TestBuildReviseTriagePrompt_V3CapsEscapesAndUTF8Safety(t *testing.T) {
