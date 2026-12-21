@@ -18,7 +18,7 @@ import (
 type controlRequest = serverproto.Request
 
 // controlResponse is re-exported for the bridge processes.
-type controlResponse = serverproto.Response //nolint:tmgocheck // re-exported codex control DTO field omission matches serverproto
+type controlResponse = serverproto.Response
 
 // call sends one control frame to the plugin and reads the reply.
 func call(socket string, req controlRequest) (controlResponse, error) {
