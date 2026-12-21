@@ -40,6 +40,11 @@ func completeDuplicate(st *State, req *tasktypes.CompleteTaskReq) (CompleteVerdi
 	if rec == nil || receipt == nil || !rec.Status.IsTerminal() {
 		return "", nil
 	}
+	if rec.TerminalFromCancel {
+		return CompleteStale, &tasktypes.CompleteTaskResp{
+			Reason: "terminal state was written by controller cancellation; a worker completion cannot rewrite it",
+		}
+	}
 	if (req.TaskID != "" && rec.TaskID != req.TaskID) ||
 		rec.Generation != req.Generation ||
 		req.Attempt == 0 || rec.Attempt != req.Attempt ||
@@ -84,6 +89,7 @@ func finalizeTerminal(st *State, status model.TaskStatus, digest string, refs []
 	rec.RequeueAfterRelease = false
 	rec.WaitForHumanAfterRelease = false
 	rec.ManualPaused = false
+	rec.TerminalFromCancel = false
 	if err := AppendEvent(st, TerminalEvent(rec, receipt), tasktypes.MaxPendingOutboxEvents); err != nil {
 		return nil, err
 	}

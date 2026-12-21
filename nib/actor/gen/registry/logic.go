@@ -185,7 +185,7 @@ func (l *RegistryLogic) ClaimSlot(ctrl RegistryCtrl, dom RegistryDomain, req *re
 	if req != nil {
 		resetClaimProjection(req)
 		beforeHasActive, beforeMaxActive, beforeHasPending, beforeMaxPending =
-			registrydomain.OwnerGenerationSnapshot(&dom, req.RunID, req.NodeAddr)
+			registrydomain.OwnerGenerationSnapshotFor(&dom, req.OwnerNamespace, req.OwnerKind, req.RunID, req.NodeAddr)
 	}
 	verdict, resp, err := registrydomain.Claim(&dom, l.Policy(), req, l.clock())
 	if err != nil {
@@ -193,7 +193,7 @@ func (l *RegistryLogic) ClaimSlot(ctrl RegistryCtrl, dom RegistryDomain, req *re
 	}
 	l.stageEvents(&dom)
 	leaseKey := strings.TrimSpace(req.LeaseKey)
-	req.OwnerKey = registrydomain.OwnerScopeKey(req.RunID, req.NodeAddr)
+	req.OwnerKey = registrydomain.OwnerScopeKeyFor(req.OwnerNamespace, req.OwnerKind, req.RunID, req.NodeAddr)
 	req.LeaseGen = claimLeaseGen(&dom, ctrl, req, verdict, leaseKey,
 		beforeHasActive, beforeMaxActive, beforeHasPending, beforeMaxPending)
 	return dom, claimOutcomeAfter(ctrl, &dom, req, verdict, leaseKey), resp, nil
@@ -231,7 +231,7 @@ func claimLeaseGen(dom *RegistryDomain, ctrl RegistryCtrl, req *regtypes.ClaimSl
 func idempotentLeaseGen(dom *RegistryDomain, req *regtypes.ClaimSlotReq,
 	prevActive, prevPending, nextOrd uint64, leaseKey string) uint64 {
 	_, _, afterHasPending, afterMaxPending :=
-		registrydomain.OwnerGenerationSnapshot(dom, req.RunID, req.NodeAddr)
+		registrydomain.OwnerGenerationSnapshotFor(dom, req.OwnerNamespace, req.OwnerKind, req.RunID, req.NodeAddr)
 	if afterHasPending && registrydomain.LeaseKeySupersedes(afterMaxPending, leaseKey) {
 		return prevActive
 	}
@@ -320,7 +320,7 @@ func populateDrainProjection(ctrl RegistryCtrl, dom *RegistryDomain, keyOut *str
 	}
 	holder := dom.ActiveDrain
 	*keyOut = holder.LeaseKey
-	dOwner := registrydomain.OwnerScopeKey(holder.RunID, holder.NodeAddr)
+	dOwner := registrydomain.OwnerScopeKeyFor(holder.OwnerNamespace, holder.OwnerKind, holder.RunID, holder.NodeAddr)
 	if dOwner == "" || !registrydomain.IsCanonicalLeaseKey(holder.LeaseKey) {
 		*ownerOut = ""
 		*genOut = 0
@@ -336,47 +336,47 @@ func populateDrainProjection(ctrl RegistryCtrl, dom *RegistryDomain, keyOut *str
 	*genOut = max(active, pending) + 1
 }
 
-func locateReleaseOwner(dom *RegistryDomain, req *regtypes.ReleaseSlotReq) (string, string) {
+func locateReleaseOwner(dom *RegistryDomain, req *regtypes.ReleaseSlotReq) (string, string, string, string) {
 	leaseID := strings.TrimSpace(req.LeaseID)
 	leaseKey := strings.TrimSpace(req.LeaseKey)
 	if leaseID != "" {
 		if lease, ok := dom.Leases[leaseID]; ok {
-			return lease.RunID, lease.NodeAddr
+			return lease.OwnerNamespace, lease.OwnerKind, lease.RunID, lease.NodeAddr
 		}
 	}
 	if leaseKey != "" {
 		for _, lease := range dom.Leases {
 			if lease.LeaseKey == leaseKey {
-				return lease.RunID, lease.NodeAddr
+				return lease.OwnerNamespace, lease.OwnerKind, lease.RunID, lease.NodeAddr
 			}
 		}
 		for _, claim := range dom.PendingQueue {
 			if claim.LeaseKey == leaseKey {
-				return claim.RunID, claim.NodeAddr
+				return claim.OwnerNamespace, claim.OwnerKind, claim.RunID, claim.NodeAddr
 			}
 		}
 		if fence, ok := dom.ClaimIssuances[leaseKey]; ok {
-			return fence.RunID, fence.NodeAddr
+			return fence.OwnerNamespace, fence.OwnerKind, fence.RunID, fence.NodeAddr
 		}
 	}
-	return "", ""
+	return "", "", "", ""
 }
 
 // ReleaseSlot frees a placement or gives back the drain reservation.
 func (l *RegistryLogic) ReleaseSlot(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ReleaseSlotReq) (RegistryDomain, ReleaseOutcome, *regtypes.ReleaseSlotResp, error) {
-	var relRunID, relNodeAddr string
+	var relNamespace, relKind, relRunID, relNodeAddr string
 	if req != nil {
 		resetReleaseProjection(req)
-		relRunID, relNodeAddr = locateReleaseOwner(&dom, req)
+		relNamespace, relKind, relRunID, relNodeAddr = locateReleaseOwner(&dom, req)
 	}
 	verdict, resp, err := registrydomain.Release(&dom, l.Policy(), req, l.clock())
 	if err != nil {
 		return dom, ReleaseAlreadyEmpty, nil, err
 	}
 	l.stageEvents(&dom)
-	owner := registrydomain.OwnerScopeKey(relRunID, relNodeAddr)
+	owner := registrydomain.OwnerScopeKeyFor(relNamespace, relKind, relRunID, relNodeAddr)
 	req.OwnerKey = owner
-	hasActive, _, hasPending, _ := registrydomain.OwnerGenerationSnapshot(&dom, relRunID, relNodeAddr)
+	hasActive, _, hasPending, _ := registrydomain.OwnerGenerationSnapshotFor(&dom, relNamespace, relKind, relRunID, relNodeAddr)
 	if hasActive {
 		req.RemainingActiveGen = ctrl.OwnerActiveGen[owner]
 	}

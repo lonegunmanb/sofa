@@ -236,6 +236,8 @@ func buildClaimRequest(snap trackedTask, resp *task.GetTaskResp) *registry.Claim
 		RequireHostSandbox: spec.Resources.HostOnly,
 		Executor:           spec.Executor,
 		IssuedAt:           snap.issuedAt,
+		OwnerNamespace:     spec.Owner.Namespace,
+		OwnerKind:          spec.Owner.Kind,
 		RunID:              spec.Owner.ID,
 		NodeAddr:           spec.Owner.SubID,
 		MilliCPU:           spec.Resources.MilliCPU,
@@ -300,10 +302,23 @@ func (d *Dispatcher) handleClaim(
 		d.deferTask(snap.taskID, delay)
 		return nil
 	}
-	if claimResp.Superseded {
+	if claimResp.Superseded && claimVerdictMatchesOwner(claimReq, claimResp) {
 		return d.retireSupersededTask(ctx, snap, claimReq.LeaseKey)
 	}
 	return d.finishPendingClaimClear(ctx, snap, claimReq.LeaseKey)
+}
+
+// claimVerdictMatchesOwner verifies an authoritative supersession verdict belongs
+// to the complete owner identity (Namespace, Kind, ID, SubID) this task claimed
+// on behalf of. A verdict for any sibling scope must never retire this task.
+func claimVerdictMatchesOwner(req *registry.ClaimSlotReq, resp *registry.ClaimSlotResp) bool {
+	if req == nil || resp == nil {
+		return false
+	}
+	return strings.TrimSpace(resp.OwnerNamespace) == strings.TrimSpace(req.OwnerNamespace) &&
+		strings.TrimSpace(resp.OwnerKind) == strings.TrimSpace(req.OwnerKind) &&
+		strings.TrimSpace(resp.RunID) == strings.TrimSpace(req.RunID) &&
+		strings.TrimSpace(resp.NodeAddr) == strings.TrimSpace(req.NodeAddr)
 }
 
 // retireSupersededTask drops a tracked task that the registry authoritatively

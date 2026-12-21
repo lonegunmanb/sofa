@@ -416,6 +416,8 @@ func upsertPendingClaim(state *State, req *regtypes.ClaimSlotReq, milliCPU int64
 	}
 	claim.OwnerActorType = strings.TrimSpace(req.OwnerActorType)
 	claim.OwnerActorID = strings.TrimSpace(req.OwnerActorID)
+	claim.OwnerNamespace = strings.TrimSpace(req.OwnerNamespace)
+	claim.OwnerKind = strings.TrimSpace(req.OwnerKind)
 	claim.RunID = req.RunID
 	claim.NodeAddr = req.NodeAddr
 	claim.MilliCPU = milliCPU
@@ -562,14 +564,46 @@ func leaseKeyGenerationSupersedes(incoming, existing string) bool {
 	return in.generation > ex.generation
 }
 
+// ownerScope is the complete nib owner identity used for supersession and
+// owner-keyed control projections: Namespace, Kind, ID (RunID) and SubID (NodeAddr).
+type ownerScope struct {
+	namespace string
+	kind      string
+	runID     string
+	nodeAddr  string
+}
+
+func ownerScopeFromClaim(req *regtypes.ClaimSlotReq) ownerScope {
+	if req == nil {
+		return ownerScope{}
+	}
+	return ownerScope{
+		namespace: strings.TrimSpace(req.OwnerNamespace),
+		kind:      strings.TrimSpace(req.OwnerKind),
+		runID:     strings.TrimSpace(req.RunID),
+		nodeAddr:  strings.TrimSpace(req.NodeAddr),
+	}
+}
+
+func (s ownerScope) key() string {
+	return OwnerScopeKeyFor(s.namespace, s.kind, s.runID, s.nodeAddr)
+}
+
+func (s ownerScope) matches(namespace, kind, runID, nodeAddr string) bool {
+	return s.namespace == strings.TrimSpace(namespace) &&
+		s.kind == strings.TrimSpace(kind) &&
+		s.runID == strings.TrimSpace(runID) &&
+		s.nodeAddr == strings.TrimSpace(nodeAddr)
+}
+
 // hasNewerActiveLease reports whether any non-DEAD active lease in state.Leases
-// for the same non-empty (RunID, NodeAddr) pair strictly supersedes key.
-func hasNewerActiveLease(state *State, runID, nodeAddr, key string) bool {
-	if state == nil || strings.TrimSpace(runID) == "" || strings.TrimSpace(nodeAddr) == "" || strings.TrimSpace(key) == "" {
+// for the same non-empty owner scope strictly supersedes key.
+func hasNewerActiveLease(state *State, scope ownerScope, key string) bool {
+	if state == nil || scope.runID == "" || scope.nodeAddr == "" || strings.TrimSpace(key) == "" {
 		return false
 	}
 	for _, lease := range state.Leases {
-		if lease.RunID != runID || lease.NodeAddr != nodeAddr {
+		if !scope.matches(lease.OwnerNamespace, lease.OwnerKind, lease.RunID, lease.NodeAddr) {
 			continue
 		}
 		if proc, ok := state.Processes[lease.ProcessID]; ok && proc.Status == regtypes.StatusDead {
@@ -583,15 +617,31 @@ func hasNewerActiveLease(state *State, runID, nodeAddr, key string) bool {
 }
 
 // OwnerScopeKey returns a collision-free, length-prefixed identity for a
-// (RunID, NodeAddr) ownership scope. Any empty component yields "" so legacy
-// claims without ownership never pollute owner maps.
+// legacy (RunID, NodeAddr) ownership scope. Any empty component yields "" so
+// legacy claims without ownership never pollute owner maps.
 func OwnerScopeKey(runID, nodeAddr string) string {
+	return OwnerScopeKeyFor("", "", runID, nodeAddr)
+}
+
+// OwnerScopeKeyFor returns a collision-free, length-prefixed identity for the
+// complete (Namespace, Kind, RunID, NodeAddr) owner identity. Namespace and Kind
+// are included so independent namespaced or typed nib owners never share a
+// supersession or control-projection scope. Empty Namespace and Kind preserve
+// the legacy (RunID, NodeAddr) key format.
+func OwnerScopeKeyFor(namespace, kind, runID, nodeAddr string) string {
+	namespace = strings.TrimSpace(namespace)
+	kind = strings.TrimSpace(kind)
 	runID = strings.TrimSpace(runID)
 	nodeAddr = strings.TrimSpace(nodeAddr)
 	if runID == "" || nodeAddr == "" {
 		return ""
 	}
-	return strconv.Itoa(len(runID)) + ":" + runID + ":" + nodeAddr
+	if namespace == "" && kind == "" {
+		return strconv.Itoa(len(runID)) + ":" + runID + ":" + nodeAddr
+	}
+	return strconv.Itoa(len(namespace)) + ":" + namespace + ":" +
+		strconv.Itoa(len(kind)) + ":" + kind + ":" +
+		strconv.Itoa(len(runID)) + ":" + runID + ":" + nodeAddr
 }
 
 // IsCanonicalLeaseKey reports whether key follows the dispatcher's
@@ -608,13 +658,26 @@ func LeaseKeySupersedes(incoming, existing string) bool {
 }
 
 // OwnerGenerationSnapshot returns the highest canonical active-lease and
-// pending-queue keys for one (RunID, NodeAddr) owner, skipping DEAD workers.
+// pending-queue keys for one legacy (RunID, NodeAddr) owner, skipping DEAD workers.
 func OwnerGenerationSnapshot(st *State, runID, nodeAddr string) (hasActive bool, maxActiveKey string, hasPending bool, maxPendingKey string) {
-	if st == nil || OwnerScopeKey(runID, nodeAddr) == "" {
+	return OwnerGenerationSnapshotFor(st, "", "", runID, nodeAddr)
+}
+
+// OwnerGenerationSnapshotFor returns the highest canonical active-lease and
+// pending-queue keys for one complete owner identity, skipping DEAD workers.
+func OwnerGenerationSnapshotFor(st *State, namespace, kind, runID, nodeAddr string) (hasActive bool, maxActiveKey string, hasPending bool, maxPendingKey string) {
+	scope := ownerScope{
+		namespace: strings.TrimSpace(namespace),
+		kind:      strings.TrimSpace(kind),
+		runID:     strings.TrimSpace(runID),
+		nodeAddr:  strings.TrimSpace(nodeAddr),
+	}
+	if st == nil || scope.key() == "" {
 		return false, "", false, ""
 	}
 	for _, lease := range st.Leases {
-		if lease.RunID != runID || lease.NodeAddr != nodeAddr || !IsCanonicalLeaseKey(lease.LeaseKey) {
+		if !scope.matches(lease.OwnerNamespace, lease.OwnerKind, lease.RunID, lease.NodeAddr) ||
+			!IsCanonicalLeaseKey(lease.LeaseKey) {
 			continue
 		}
 		if proc, ok := st.Processes[lease.ProcessID]; ok && proc.Status == regtypes.StatusDead {
@@ -626,7 +689,8 @@ func OwnerGenerationSnapshot(st *State, runID, nodeAddr string) (hasActive bool,
 	}
 	for i := range st.PendingQueue {
 		claim := st.PendingQueue[i]
-		if claim.RunID != runID || claim.NodeAddr != nodeAddr || !IsCanonicalLeaseKey(claim.LeaseKey) {
+		if !scope.matches(claim.OwnerNamespace, claim.OwnerKind, claim.RunID, claim.NodeAddr) ||
+			!IsCanonicalLeaseKey(claim.LeaseKey) {
 			continue
 		}
 		if !hasPending || leaseKeySupersedes(claim.LeaseKey, maxPendingKey) {
@@ -638,16 +702,16 @@ func OwnerGenerationSnapshot(st *State, runID, nodeAddr string) (hasActive bool,
 
 // ownerSuperseded reports whether state already holds a strictly newer task
 // generation as an active lease, pending claim, or issuance fence for the same
-// non-empty (RunID, NodeAddr) owner. Attempt/claim retries within the same
-// generation do not qualify. It is the authoritative owner-level signal that
-// lets a dispatcher retire a stale generation even when the newer generation's
-// lease has already been released.
-func ownerSuperseded(state *State, runID, nodeAddr, incomingKey string) bool {
-	if state == nil || strings.TrimSpace(runID) == "" || strings.TrimSpace(nodeAddr) == "" || strings.TrimSpace(incomingKey) == "" {
+// complete owner identity (Namespace, Kind, ID, SubID). Attempt/claim retries
+// within the same generation do not qualify. It is the authoritative owner-level
+// signal that lets a dispatcher retire a stale generation even when the newer
+// generation's lease has already been released.
+func ownerSuperseded(state *State, scope ownerScope, incomingKey string) bool {
+	if state == nil || scope.runID == "" || scope.nodeAddr == "" || strings.TrimSpace(incomingKey) == "" {
 		return false
 	}
 	for _, lease := range state.Leases {
-		if lease.RunID != runID || lease.NodeAddr != nodeAddr {
+		if !scope.matches(lease.OwnerNamespace, lease.OwnerKind, lease.RunID, lease.NodeAddr) {
 			continue
 		}
 		if proc, ok := state.Processes[lease.ProcessID]; ok && proc.Status == regtypes.StatusDead {
@@ -659,13 +723,13 @@ func ownerSuperseded(state *State, runID, nodeAddr, incomingKey string) bool {
 	}
 	for i := range state.PendingQueue {
 		claim := state.PendingQueue[i]
-		if claim.RunID == runID && claim.NodeAddr == nodeAddr &&
+		if scope.matches(claim.OwnerNamespace, claim.OwnerKind, claim.RunID, claim.NodeAddr) &&
 			leaseKeyGenerationSupersedes(claim.LeaseKey, incomingKey) {
 			return true
 		}
 	}
 	for key, fence := range state.ClaimIssuances {
-		if fence.RunID == runID && fence.NodeAddr == nodeAddr &&
+		if scope.matches(fence.OwnerNamespace, fence.OwnerKind, fence.RunID, fence.NodeAddr) &&
 			leaseKeyGenerationSupersedes(key, incomingKey) {
 			return true
 		}
@@ -680,14 +744,15 @@ func ownerSuperseded(state *State, runID, nodeAddr, incomingKey string) bool {
 // active lease, or a retained newer-generation issuance fence for the same
 // (RunID, NodeAddr).
 func supersedePendingClaims(state *State, pol Policy, req *regtypes.ClaimSlotReq, incomingKey string, now time.Time) bool {
-	if req == nil || strings.TrimSpace(req.RunID) == "" || strings.TrimSpace(req.NodeAddr) == "" {
+	scope := ownerScopeFromClaim(req)
+	if scope.runID == "" || scope.nodeAddr == "" {
 		return false
 	}
-	stale := hasNewerActiveLease(state, req.RunID, req.NodeAddr, incomingKey)
+	stale := hasNewerActiveLease(state, scope, incomingKey)
 	if !stale {
 		for i := range state.PendingQueue {
 			claim := state.PendingQueue[i]
-			if claim.RunID == req.RunID && claim.NodeAddr == req.NodeAddr &&
+			if scope.matches(claim.OwnerNamespace, claim.OwnerKind, claim.RunID, claim.NodeAddr) &&
 				leaseKeySupersedes(claim.LeaseKey, incomingKey) {
 				stale = true
 				break
@@ -695,10 +760,10 @@ func supersedePendingClaims(state *State, pol Policy, req *regtypes.ClaimSlotReq
 		}
 	}
 	if !stale {
-		stale = ownerSuperseded(state, req.RunID, req.NodeAddr, incomingKey)
+		stale = ownerSuperseded(state, scope, incomingKey)
 	}
 	if stale {
-		// A newer claim or active lease already owns this (run, node). Evict any
+		// A newer claim or active lease already owns this owner identity. Evict any
 		// stale queue entry or drain reservation for incomingKey, tombstone it so
 		// future replays are rejected immediately, and refuse admission.
 		removePendingClaim(state, incomingKey)
@@ -712,7 +777,7 @@ func supersedePendingClaims(state *State, pol Policy, req *regtypes.ClaimSlotReq
 	kept := state.PendingQueue[:0]
 	for i := range state.PendingQueue {
 		claim := state.PendingQueue[i]
-		if claim.RunID != req.RunID || claim.NodeAddr != req.NodeAddr ||
+		if !scope.matches(claim.OwnerNamespace, claim.OwnerKind, claim.RunID, claim.NodeAddr) ||
 			!leaseKeySupersedes(incomingKey, claim.LeaseKey) {
 			kept = append(kept, claim)
 			continue
@@ -767,7 +832,13 @@ func prunePendingClaims(state *State, pol Policy, now time.Time) {
 		kept := state.PendingQueue[:0]
 		for i := range state.PendingQueue {
 			claim := state.PendingQueue[i]
-			if hasNewerActiveLease(state, claim.RunID, claim.NodeAddr, claim.LeaseKey) {
+			scope := ownerScope{
+				namespace: strings.TrimSpace(claim.OwnerNamespace),
+				kind:      strings.TrimSpace(claim.OwnerKind),
+				runID:     strings.TrimSpace(claim.RunID),
+				nodeAddr:  strings.TrimSpace(claim.NodeAddr),
+			}
+			if hasNewerActiveLease(state, scope, claim.LeaseKey) {
 				if clearDrainFor(state, claim.LeaseKey, "") {
 					removedDrain = true
 				}
@@ -856,6 +927,8 @@ func ensureDrainReservation(state *State, claim *regtypes.PendingClaim, now time
 		current = &regtypes.DrainReservation{LeaseKey: claim.LeaseKey}
 		state.ActiveDrain = current
 	}
+	current.OwnerNamespace = claim.OwnerNamespace
+	current.OwnerKind = claim.OwnerKind
 	current.RunID = claim.RunID
 	current.NodeAddr = claim.NodeAddr
 	current.TargetProcessID = target.ProcessID

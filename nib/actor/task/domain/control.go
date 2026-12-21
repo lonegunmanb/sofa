@@ -274,6 +274,7 @@ func Cancel(st *State, req *tasktypes.CancelTaskReq, now time.Time) (CancelVerdi
 	if _, err := finalizeTerminal(st, model.TaskStatusCanceled, "", nil, "", now, now); err != nil {
 		return CancelRejected, &tasktypes.CancelTaskResp{Reason: err.Error()}, err
 	}
+	rec.TerminalFromCancel = true
 	return CancelAccepted, &tasktypes.CancelTaskResp{Accepted: true, Status: model.TaskStatusCanceled}, nil
 }
 
