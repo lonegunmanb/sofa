@@ -17,7 +17,12 @@ from typing import Any, Protocol
 
 from nib_harness_sdk import harness_pb2
 
-from sofa_harness_agy.utf8_guard import dumps_utf8_bytes, sanitize_json_value, sanitize_utf8
+from sofa_harness_agy.scrub import Scrubber, default_scrubber
+from sofa_harness_agy.utf8_guard import (
+    dumps_utf8_bytes,
+    sanitize_json_value,
+    sanitize_utf8,
+)
 
 
 @dataclass(slots=True)
@@ -474,7 +479,7 @@ def classify_exception(exc: BaseException, *, aborted: bool = False) -> harness_
             http_status_code=status_code,
             message=msg,
         )
-    except BaseException:
+    except BaseException:  # noqa: BLE001 - exception classification must never raise
         return harness_pb2.ErrorDetail(
             category=harness_pb2.ERROR_CATEGORY_INTERNAL,
             http_status_code=0,
@@ -488,6 +493,267 @@ def _now_unix_nano() -> int:
 
 def _new_event_id() -> str:
     return f"ev-{uuid.uuid4().hex[:12]}"
+
+
+WARNING_TEXT_MAX_CHARS = 2000
+STDERR_TAIL_MAX_LINES = 32
+STDERR_WARNING_MIN_INTERVAL_SECONDS = 5.0
+
+_WARNING_KIND_MARKERS = (
+    "error",
+    "warning",
+    "warn",
+    "retry",
+    "rate_limit",
+    "ratelimit",
+    "overload",
+    "timeout",
+    "unavailable",
+    "disconnect",
+)
+
+_STDERR_UPSTREAM_ERROR_PATTERN = re.compile(
+    r"(?i)(?:"
+    r"connection\s+(?:error|refused|reset|closed|failed|aborted|timed?\s*out)|"
+    r"connect\s+error|econn(?:refused|reset|aborted)|"
+    r"(?:connect|connection|proxy|network|socket|ssl|tls)\w{0,64}(?:error|exception)|"
+    r"failed\s+to\s+(?:connect|reach|resolve)|could\s+not\s+connect|unable\s+to\s+connect|"
+    r"retry(?:ing|ied)?|backoff|"
+    r"rate[\s_-]?limit|too\s+many\s+requests|\b429\b|quota\s+exceeded|resource[_\s]+exhausted|"
+    r"http\s*(?:/[0-9.]+\s*)?(?:error\s*)?[45][0-9]{2}|"
+    r"status\s*(?:code)?\s*[:=]?\s*[45][0-9]{2}|"
+    r"\b(?:500|502|503|504)\b|"
+    r"proxy\s+(?:error|failed|failure|unavailable|timeout|connection)|"
+    r"upstream\s+(?:error|failure|unavailable|timeout)|"
+    r"timed?\s*out|timeout|network\s+(?:error|unreachable)|unreachable|"
+    r"temporarily\s+unavailable|overloaded|service\s+unavailable|ssl\s+error|tls\s+error|"
+    r"lookup\s+\S+[^\r\n]{0,120}no\s+such\s+host|no\s+such\s+host|"
+    r"name\s+or\s+service\s+not\s+known|temporary\s+failure\s+in\s+name\s+resolution|"
+    r"getaddrinfo\s*(?:\(\))?\s*(?:failed|error)|"
+    r"dns\s+(?:lookup\s+)?(?:error|failure|failed)|"
+    r"(?:ssl|tls)(?::|\s+)(?:handshake\s+)?(?:failed|failure)\b|"
+    r"(?:ssl|tls)\s+failed\s+to\s+verify\s+certificate|failed\s+to\s+verify\s+certificate|"
+    r"certificate\s+(?:verify|verification)\s+failed|"
+    r"certificate\s+signed\s+by\s+unknown\s+authority|"
+    r"x509:\s*certificate\s+(?:signed\s+by\s+unknown\s+authority|has\s+expired|"
+    r"is\s+not\s+valid\s+yet)|"
+    r"unable\s+to\s+get\s+local\s+issuer\s+certificate|self[- ]signed\s+certificate"
+    r")"
+)
+
+
+def _looks_like_secret_name(name: str) -> bool:
+    upper = name.upper()
+    return any(
+        marker in upper
+        for marker in (
+            "API_KEY",
+            "APIKEY",
+            "API-KEY",
+            "TOKEN",
+            "SECRET",
+            "PASSWORD",
+            "PASSWD",
+            "CREDENTIAL",
+            "AUTH",
+            "COOKIE",
+            "PRIVATE_KEY",
+            "_KEY",
+        )
+    )
+
+
+_SENSITIVE_WARNING_CONTAINER_KEYS = frozenset(
+    {
+        "header",
+        "headers",
+        "requestheader",
+        "requestheaders",
+        "responseheader",
+        "responseheaders",
+        "httpheader",
+        "httpheaders",
+        "extraheader",
+        "extraheaders",
+        "proxyheader",
+        "proxyheaders",
+        "cookie",
+        "cookies",
+        "setcookie",
+        "setcookies",
+        "env",
+        "environment",
+        "credentials",
+        "credential",
+    }
+)
+
+
+def _is_sensitive_warning_key(name: object) -> bool:
+    text = str(name).strip()
+    if not text:
+        return False
+    if _looks_like_secret_name(text):
+        return True
+    normalized = text.lower().replace("-", "").replace("_", "")
+    return normalized in _SENSITIVE_WARNING_CONTAINER_KEYS
+
+
+def _register_secret(scrubber: Scrubber, value: Any) -> None:
+    if not isinstance(value, str):
+        return
+    scrubber.register(value)
+    stripped = value.strip()
+    if stripped.lower().startswith("bearer "):
+        scrubber.register(stripped[7:].strip())
+
+
+def build_session_scrubber(params: SessionOpenParams) -> Scrubber:
+    scrubber = default_scrubber()
+    for source in (os.environ, getattr(params, "harness_env", None) or {}):
+        for key, value in source.items():
+            if _looks_like_secret_name(str(key)):
+                _register_secret(scrubber, value)
+    provider = getattr(params, "provider", None)
+    if provider is not None:
+        for field in (
+            "api_key",
+            "bearer_token",
+            "access_token",
+            "refresh_token",
+            "password",
+        ):
+            with contextlib.suppress(Exception):
+                _register_secret(scrubber, getattr(provider, field, None))
+        with contextlib.suppress(Exception):
+            headers = getattr(provider, "headers", None)
+            if headers:
+                for value in dict(headers).values():
+                    _register_secret(scrubber, value)
+    options = getattr(params, "harness_options", None)
+    if isinstance(options, dict):
+        for key, value in options.items():
+            key_text = str(key)
+            if _looks_like_secret_name(key_text):
+                _register_secret(scrubber, value)
+            elif isinstance(value, dict) and key_text.lower() in (
+                "headers",
+                "env",
+                "extra_headers",
+            ):
+                for sub_key, sub_value in value.items():
+                    if key_text.lower() != "headers" and not _looks_like_secret_name(
+                        str(sub_key)
+                    ):
+                        continue
+                    _register_secret(scrubber, sub_value)
+    return scrubber
+
+
+def bound_warning(
+    scrubber: Scrubber | None,
+    text: Any,
+    limit: int = WARNING_TEXT_MAX_CHARS,
+) -> str:
+    active_scrubber = scrubber if scrubber is not None else default_scrubber()
+    raw = text if isinstance(text, str) else str(text or "")
+    scrubbed = active_scrubber.scrub(sanitize_utf8(raw)).strip()
+    if limit > 0 and len(scrubbed) > limit:
+        suffix = "..."
+        scrubbed = scrubbed[: max(0, limit - len(suffix))].rstrip() + suffix
+    return scrubbed
+
+
+def _collect_warning_fragments(
+    value: Any,
+    fragments: list[str],
+    *,
+    depth: int = 0,
+) -> None:
+    if depth > 6 or len(fragments) >= 64:
+        return
+    if sum(len(item) for item in fragments) > 6000:
+        return
+    if value is None or isinstance(value, bool):
+        return
+    if isinstance(value, str):
+        text = sanitize_utf8(value).strip()
+        if text:
+            fragments.append(text)
+        return
+    if isinstance(value, bytes):
+        text = value.decode("utf-8", errors="replace").strip()
+        if text:
+            _collect_warning_fragments(text, fragments, depth=depth + 1)
+        return
+    if isinstance(value, (int, float)):
+        fragments.append(str(value))
+        return
+    if isinstance(value, dict):
+        preferred = (
+            "message",
+            "detail",
+            "details",
+            "text",
+            "error",
+            "warning",
+            "reason",
+            "status",
+            "code",
+        )
+        keys = [key for key in preferred if key in value]
+        keys.extend(key for key in value if key not in preferred)
+        for key in keys:
+            key_text = str(key)
+            if key_text in ("sessionUpdate", "session_update"):
+                continue
+            if _is_sensitive_warning_key(key_text):
+                continue
+            _collect_warning_fragments(value[key], fragments, depth=depth + 1)
+        return
+    if isinstance(value, (list, tuple, set)):
+        for item in value:
+            _collect_warning_fragments(item, fragments, depth=depth + 1)
+        return
+    try:
+        serialized = sanitize_utf8(str(value)).strip()
+    except Exception:  # noqa: BLE001 - defensive string conversion
+        return
+    if serialized:
+        fragments.append(serialized)
+
+
+def build_warning_text(
+    prefix: str,
+    *values: Any,
+    scrubber: Scrubber | None = None,
+    limit: int = WARNING_TEXT_MAX_CHARS,
+) -> str:
+    fragments: list[str] = []
+    if prefix.strip():
+        fragments.append(prefix.strip())
+    for value in values:
+        _collect_warning_fragments(value, fragments)
+    seen: set[str] = set()
+    parts: list[str] = []
+    for fragment in fragments:
+        item = fragment.strip()
+        if not item or item in seen:
+            continue
+        seen.add(item)
+        parts.append(item)
+    return bound_warning(scrubber, " ".join(parts), limit=limit)
+
+
+def _text_indicates_warning_kind(text: str) -> bool:
+    lowered = text.strip().lower()
+    return bool(lowered) and any(marker in lowered for marker in _WARNING_KIND_MARKERS)
+
+
+def stderr_indicates_upstream_error(line: str) -> bool:
+    if not isinstance(line, str) or not line.strip():
+        return False
+    return _STDERR_UPSTREAM_ERROR_PATTERN.search(line) is not None
 
 
 async def _iter_response_chunks(chunks: Any) -> Any:
@@ -659,9 +925,12 @@ class GoogleAntigravitySession:
         self._params = params
         self._host_tool_names = {spec.name for spec in params.host_tools}
         self._callbacks: TurnCallbacks | None = None
+        self._turn_message_id = ""
         self._agent: Any = None
         self._entered = False
+        self._step_observer_installed = False
         self._temp_stage_root: str | None = None
+        self._scrubber = build_session_scrubber(params)
 
     async def start(self) -> None:
         from google.antigravity import Agent
@@ -675,6 +944,7 @@ class GoogleAntigravitySession:
         self._agent = Agent(config)
         await self._agent.__aenter__()
         self._entered = True
+        self._ensure_step_observer_installed()
 
     def _make_host_tool_callable(self, spec: harness_pb2.HostToolSpec) -> Any:
         from google.antigravity import ToolExecutionError
@@ -799,6 +1069,181 @@ class GoogleAntigravitySession:
 
         return [_pre_tool_decide, _post_tool, _on_tool_error]
 
+    @staticmethod
+    def _chunk_field(chunk: Any, name: str) -> Any:
+        if isinstance(chunk, dict):
+            return chunk.get(name)
+        try:
+            return getattr(chunk, name, None)
+        except Exception:  # noqa: BLE001 - defensive field access on SDK chunks
+            return None
+
+    @staticmethod
+    def _step_field_text(value: Any) -> str:
+        raw = getattr(value, "value", value)
+        return str(raw).strip() if raw is not None else ""
+
+    def _ensure_step_observer_installed(self) -> None:
+        if self._step_observer_installed or self._agent is None:
+            return
+        try:
+            conversation = self._agent.conversation
+        except Exception:  # noqa: BLE001 - fake/pre-start agents may lack conversation
+            return
+        original = getattr(conversation, "receive_steps", None)
+        if not callable(original):
+            return
+        if getattr(conversation, "_sofa_warning_observer", False):
+            self._step_observer_installed = True
+            return
+
+        async def _observed_receive_steps() -> Any:
+            async for step in original():
+                with contextlib.suppress(Exception):
+                    await self._observe_sdk_step(step)
+                yield step
+
+        with contextlib.suppress(Exception):
+            conversation.receive_steps = _observed_receive_steps
+            conversation._sofa_warning_observer = True
+            self._step_observer_installed = True
+
+    async def _observe_sdk_step(self, step: Any) -> None:
+        callbacks = self._callbacks
+        if callbacks is None:
+            return
+        status_text = self._step_field_text(self._chunk_field(step, "status"))
+        error_value = self._chunk_field(step, "error")
+        error_text = (
+            sanitize_utf8(str(error_value)).strip() if error_value is not None else ""
+        )
+        if status_text.upper() != "ERROR" and not error_text:
+            return
+        fields: list[Any] = []
+        if error_value not in (None, ""):
+            fields.append(error_value)
+        for name in ("content", "message", "detail", "details", "reason"):
+            value = self._chunk_field(step, name)
+            if value not in (None, "", [], {}):
+                fields.append(value)
+        http_code = (
+            self._chunk_field(step, "http_code")
+            or self._chunk_field(step, "httpCode")
+            or self._chunk_field(step, "status_code")
+        )
+        if http_code not in (None, 0, ""):
+            fields.append(f"http_status={http_code}")
+        step_type = self._step_field_text(self._chunk_field(step, "type"))
+        source = self._step_field_text(self._chunk_field(step, "source"))
+        if step_type:
+            fields.append(step_type)
+        if source:
+            fields.append(source)
+        if status_text:
+            fields.append(status_text)
+        warning_text = build_warning_text(
+            "agy sdk error step", *fields, scrubber=self._scrubber
+        )
+        if not warning_text:
+            return
+        event = harness_pb2.SessionEvent(
+            event_id=_new_event_id(),
+            timestamp_unix_nano=_now_unix_nano(),
+            kind=harness_pb2.SESSION_EVENT_KIND_SESSION_WARNING,
+            message_id=sanitize_utf8(self._turn_message_id),
+            text=warning_text,
+        )
+        with contextlib.suppress(Exception):
+            await callbacks.emit_event(event)
+
+    def _warning_text_from_chunk(self, chunk: Any) -> str:
+        type_name = type(chunk).__name__
+        declared_type = self._chunk_field(chunk, "type") or self._chunk_field(chunk, "kind")
+        declared_text = str(declared_type) if declared_type is not None else ""
+        status_value = self._chunk_field(chunk, "status")
+        status_text = str(status_value).strip() if isinstance(status_value, str) else ""
+        error_value = self._chunk_field(chunk, "error")
+        warning_value = self._chunk_field(chunk, "warning")
+        error_message = self._chunk_field(chunk, "error_message") or self._chunk_field(
+            chunk, "errorMessage"
+        )
+
+        def has_value(value: Any) -> bool:
+            if value is None or value is False:
+                return False
+            if isinstance(value, str):
+                return bool(value.strip())
+            if isinstance(value, (dict, list, tuple, set)):
+                return bool(value)
+            return True
+
+        has_error_payload = any(
+            has_value(value) for value in (error_value, warning_value, error_message)
+        )
+        type_lower = type_name.lower()
+        declared_lower = declared_text.lower()
+        type_marker = (
+            _text_indicates_warning_kind(type_lower)
+            or _text_indicates_warning_kind(declared_text)
+            or "status" in type_lower
+            or "status" in declared_lower
+        )
+        status_lower = status_text.lower()
+        status_marker = status_lower not in (
+            "",
+            "ok",
+            "success",
+            "succeeded",
+            "completed",
+            "done",
+            "ready",
+        ) and (
+            _text_indicates_warning_kind(status_lower)
+            or status_lower in ("fail", "failed", "failure", "degraded", "unhealthy")
+        )
+        if not (has_error_payload or type_marker or status_marker):
+            return ""
+
+        fields = (
+            "error",
+            "warning",
+            "error_message",
+            "errorMessage",
+            "status",
+            "message",
+            "text",
+            "content",
+            "detail",
+            "details",
+            "reason",
+            "code",
+            "type",
+            "kind",
+            "payload",
+            "data",
+        )
+        fragments: list[Any] = []
+        for field in fields:
+            value = self._chunk_field(chunk, field)
+            if value is not None and value != "":
+                fragments.append(value)
+        if isinstance(chunk, dict):
+            for key, value in chunk.items():
+                if (
+                    str(key) not in fields
+                    and not _is_sensitive_warning_key(key)
+                    and value is not None
+                    and value != ""
+                ):
+                    fragments.append(value)
+        elif not fragments:
+            fragments.append(str(chunk))
+        return build_warning_text(
+            f"agy {type_name or 'chunk'}",
+            *fragments,
+            scrubber=self._scrubber,
+        )
+
     async def run_turn(self, turn_id: str, prompt: str, callbacks: TurnCallbacks) -> TurnOutcome:
         from google.antigravity import types as ag_types
 
@@ -808,6 +1253,8 @@ class GoogleAntigravitySession:
         self._callbacks = callbacks
         prompt = sanitize_utf8(prompt)
         message_id = sanitize_utf8(f"msg-{turn_id}")
+        self._turn_message_id = message_id
+        self._ensure_step_observer_installed()
         text_parts: list[str] = []
         response = None
         try:
@@ -866,6 +1313,19 @@ class GoogleAntigravitySession:
                             error_message=sanitize_utf8(chunk.error or ""),
                         )
                     )
+                else:
+                    warning_text = self._warning_text_from_chunk(chunk)
+                    if warning_text:
+                        with contextlib.suppress(Exception):
+                            await callbacks.emit_event(
+                                harness_pb2.SessionEvent(
+                                    event_id=_new_event_id(),
+                                    timestamp_unix_nano=_now_unix_nano(),
+                                    kind=harness_pb2.SESSION_EVENT_KIND_SESSION_WARNING,
+                                    message_id=message_id,
+                                    text=warning_text,
+                                )
+                            )
 
             usage = response.usage_metadata
             if usage is not None:
@@ -902,6 +1362,7 @@ class GoogleAntigravitySession:
             raise
         finally:
             self._callbacks = None
+            self._turn_message_id = ""
 
     async def resume(self) -> None:
         if self._agent is None:

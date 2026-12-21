@@ -12,6 +12,7 @@ import shlex
 import shutil
 import sys
 import tempfile
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -20,15 +21,23 @@ import nib_harness_sdk
 from nib_harness_sdk import HostToolNamespace, harness_pb2
 
 from sofa_harness_agy.backend import (
+    STDERR_TAIL_MAX_LINES,
+    STDERR_WARNING_MIN_INTERVAL_SECONDS,
     AgentSession,
     SessionOpenParams,
     TurnCallbacks,
     TurnOutcome,
     _build_system_instructions_with_skills,
+    _is_sensitive_warning_key,
     _new_event_id,
     _now_unix_nano,
     _prepare_skills,
+    _text_indicates_warning_kind,
+    bound_warning,
+    build_session_scrubber,
+    build_warning_text,
     classify_agy_tool,
+    stderr_indicates_upstream_error,
     strip_agy_tool_prefix,
 )
 from sofa_harness_agy.utf8_guard import (
@@ -63,7 +72,7 @@ def _positive_int(value: Any) -> int:
         parsed = int(value)
     except (TypeError, ValueError):
         return 0
-    return parsed if parsed > 0 else 0
+    return max(0, parsed)
 
 
 def resolve_window_settings(
@@ -319,6 +328,40 @@ def _pick_option_id(options: list[dict[str, Any]], *, allow: bool) -> str:
     return "allow-once" if allow else "reject-once"
 
 
+def _sanitize_structured_stderr_value(value: Any, *, depth: int = 0) -> Any:
+    if depth > 8:
+        return "[TRUNCATED]"
+    if isinstance(value, dict):
+        sanitized: dict[str, Any] = {}
+        for key, item in value.items():
+            key_text = str(key)
+            if _is_sensitive_warning_key(key_text):
+                continue
+            sanitized[sanitize_utf8(key_text)] = _sanitize_structured_stderr_value(
+                item, depth=depth + 1
+            )
+        return sanitized
+    if isinstance(value, list):
+        return [
+            _sanitize_structured_stderr_value(item, depth=depth + 1) for item in value
+        ]
+    if isinstance(value, str):
+        return sanitize_utf8(value)
+    return value
+
+
+def _sanitize_stderr_line(scrubber: Any, text: str) -> str:
+    cleaned = text
+    if text.lstrip().startswith(("{", "[")):
+        try:
+            parsed = json.loads(text)
+            sanitized = _sanitize_structured_stderr_value(parsed)
+            cleaned = json.dumps(sanitized, ensure_ascii=False, separators=(",", ":"))
+        except (ValueError, TypeError, RecursionError):
+            cleaned = text
+    return scrubber.scrub(cleaned)
+
+
 def _extract_chunk_text(update: dict[str, Any]) -> str:
     content = update.get("content")
     if isinstance(content, dict) and content.get("type") == "text":
@@ -326,6 +369,33 @@ def _extract_chunk_text(update: dict[str, Any]) -> str:
     if isinstance(update.get("text"), str):
         return update["text"]
     return ""
+
+
+def _warning_update_fragments(update: dict[str, Any], kind: str) -> tuple[bool, list[Any]]:
+    keys = (
+        "error",
+        "warning",
+        "warnings",
+        "errorMessage",
+        "error_message",
+        "errorDetail",
+        "error_detail",
+    )
+    fragments: list[Any] = []
+    for key in keys:
+        value = update.get(key)
+        if value is None or value == "" or value == [] or value == {}:
+            continue
+        fragments.append(value)
+    kind_warning = _text_indicates_warning_kind(kind)
+    if kind_warning and not fragments:
+        for key, value in update.items():
+            if key == "sessionUpdate" or value in (None, "", [], {}):
+                continue
+            if _is_sensitive_warning_key(key):
+                continue
+            fragments.append(value)
+    return kind_warning, fragments
 
 
 def _extract_tool_error(update: dict[str, Any]) -> str:
@@ -404,7 +474,11 @@ class AgyACPSession:
         self._proc: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
-        self._stderr_tail: collections.deque[str] = collections.deque(maxlen=32)
+        self._stderr_tail: collections.deque[str] = collections.deque(
+            maxlen=STDERR_TAIL_MAX_LINES
+        )
+        self._scrubber = build_session_scrubber(params)
+        self._last_stderr_warning_at: float | None = None
         self._bridge_server: asyncio.AbstractServer | None = None
         self._bridge_port = 0
         self._bridge_token = secrets.token_hex(16)
@@ -956,7 +1030,7 @@ class AgyACPSession:
                 try:
                     req = sanitize_json_value(json.loads(line.decode("utf-8", errors="replace")))
                     if not isinstance(req, dict):
-                        raise ValueError("bridge request must be a JSON object")
+                        raise TypeError("bridge request must be a JSON object")
                     resp = await self._dispatch_bridge_request(req)
                 except Exception as exc:  # noqa: BLE001 - isolate per-connection faults
                     error_text = sanitize_utf8(str(exc))
@@ -969,7 +1043,7 @@ class AgyACPSession:
                 writer.write(dumps_utf8_bytes(resp, separators=(",", ":")) + b"\n")
                 await writer.drain()
             except Exception:  # noqa: BLE001 - isolate per-connection bridge faults
-                pass
+                return
             finally:
                 try:
                     writer.close()
@@ -1025,7 +1099,7 @@ class AgyACPSession:
     @staticmethod
     def _is_external_mcp_tool(name: str, external_servers: set[str]) -> bool:
         for server in external_servers:
-            if name.startswith(f"mcp_{server}_") or name.startswith(f"mcp__{server}__"):
+            if name.startswith((f"mcp_{server}_", f"mcp__{server}__")):
                 return True
         return False
 
@@ -1140,6 +1214,79 @@ class AgyACPSession:
         if call_id:
             self._acp_tool_call_metadata.pop(call_id, None)
 
+    async def _emit_warning(
+        self,
+        cb: TurnCallbacks | None,
+        queue: Any,
+        text: str,
+    ) -> None:
+        if cb is None:
+            return
+        warning_text = bound_warning(self._scrubber, text)
+        if not warning_text:
+            return
+        event = harness_pb2.SessionEvent(
+            event_id=_new_event_id(),
+            timestamp_unix_nano=_now_unix_nano(),
+            kind=harness_pb2.SESSION_EVENT_KIND_SESSION_WARNING,
+            message_id=sanitize_utf8(self._turn_message_id),
+            text=warning_text,
+        )
+        try:
+            await self._emit_stream_event(cb, queue, event)
+        except Exception:  # noqa: BLE001 - warning delivery must never break a turn
+            return
+
+    async def _handle_server_notification(self, method: str, params: Any) -> None:
+        cb = self._callbacks
+        if cb is None or not isinstance(method, str) or not method.strip():
+            return
+        method_warning = _text_indicates_warning_kind(method)
+        payload_warning = False
+        fragments: list[Any] = []
+        if isinstance(params, dict):
+            for key in (
+                "error",
+                "warning",
+                "warnings",
+                "error_message",
+                "errorMessage",
+                "detail",
+                "details",
+                "message",
+                "reason",
+            ):
+                value = params.get(key)
+                if value in (None, "", [], {}):
+                    continue
+                if key in (
+                    "error",
+                    "warning",
+                    "warnings",
+                    "error_message",
+                    "errorMessage",
+                ):
+                    payload_warning = True
+                fragments.append(value)
+            if not fragments:
+                for key, value in params.items():
+                    if str(key) == "sessionUpdate" or value in (None, "", [], {}):
+                        continue
+                    if _is_sensitive_warning_key(key):
+                        continue
+                    fragments.append(value)
+        elif params not in (None, "", [], {}):
+            fragments.append(params)
+        if not method_warning and not payload_warning:
+            return
+        queue = getattr(cb, "stream_queue", None)
+        warning_text = build_warning_text(
+            f"agy acp notification {method.strip()}",
+            *fragments,
+            scrubber=self._scrubber,
+        )
+        await self._emit_warning(cb, queue, warning_text)
+
     async def _handle_session_update(self, params: dict[str, Any]) -> None:
         cb = self._callbacks
         if cb is None or not isinstance(params, dict):
@@ -1150,6 +1297,15 @@ class AgyACPSession:
         update = sanitize_json_value(update)
         kind = str(update.get("sessionUpdate") or "")
         queue = getattr(cb, "stream_queue", None)
+
+        kind_warning, warning_fragments = _warning_update_fragments(update, kind)
+        if kind_warning or warning_fragments:
+            warning_text = build_warning_text(
+                f"agy acp {kind or 'warning'}",
+                *warning_fragments,
+                scrubber=self._scrubber,
+            )
+            await self._emit_warning(cb, queue, warning_text)
 
         if kind == "agent_thought_chunk":
             txt = sanitize_utf8(_extract_chunk_text(update))
@@ -1328,11 +1484,19 @@ class AgyACPSession:
                             )
                         )
                 elif "method" in msg:
-                    if msg.get("method") == "session/update":
+                    method = str(msg.get("method") or "")
+                    if method == "session/update":
                         try:
                             await self._handle_session_update(msg.get("params") or {})
-                        except Exception:  # noqa: BLE001 - malformed update must not kill stdout loop
-                            pass
+                        except Exception:  # noqa: BLE001, S112 - malformed update must not kill stdout loop
+                            continue
+                    else:
+                        try:
+                            await self._handle_server_notification(
+                                method, msg.get("params")
+                            )
+                        except Exception:  # noqa: BLE001, S112 - malformed notification must not kill stdout loop
+                            continue
                 elif "id" in msg and msg["id"] is not None:
                     fut = self._pending_rpcs.get(int(msg["id"]))
                     if fut is not None and not fut.done():
@@ -1356,9 +1520,25 @@ class AgyACPSession:
                 line = await self._proc.stderr.readline()
                 if not line:
                     break
-                text = line.decode("utf-8", errors="replace").rstrip()
-                if text:
-                    self._stderr_tail.append(text)
+                text = sanitize_utf8(line.decode("utf-8", errors="replace").rstrip())
+                if not text:
+                    continue
+                scrubbed_line = _sanitize_stderr_line(self._scrubber, text)
+                self._stderr_tail.append(scrubbed_line)
+                cb = self._callbacks
+                if cb is None or not stderr_indicates_upstream_error(scrubbed_line):
+                    continue
+                now = time.monotonic()
+                last = self._last_stderr_warning_at
+                if (
+                    last is not None
+                    and now - last < STDERR_WARNING_MIN_INTERVAL_SECONDS
+                ):
+                    continue
+                self._last_stderr_warning_at = now
+                queue = getattr(cb, "stream_queue", None)
+                warning_text = f"agy acp stderr: {scrubbed_line}"
+                await self._emit_warning(cb, queue, warning_text)
         except OSError:
             return
 
@@ -1380,6 +1560,7 @@ class AgyACPSession:
         if not self._acp_session_id:
             await self.start(resume=bool(self._params.resume_session_id))
         self._callbacks = callbacks
+        self._last_stderr_warning_at = None
         self._turn_text_parts = []
         self._acp_tool_call_metadata.clear()
         prompt = sanitize_utf8(prompt)

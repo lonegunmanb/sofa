@@ -10,8 +10,6 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import pytest
-
 _HOOK_BRIDGE_PATH = (
     Path(__file__).resolve().parents[1] / "src" / "sofa_harness_agy" / "hook_bridge.py"
 )

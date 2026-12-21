@@ -10,7 +10,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import pytest
 from nib_harness_sdk import harness_pb2
 
 from sofa_harness_agy.acp_backend import (

@@ -129,7 +129,7 @@ def _csv_env(name: str) -> set[str]:
 
 def _is_external_mcp_tool(name: str, external_servers: set[str]) -> bool:
     for server in external_servers:
-        if name.startswith(f"mcp_{server}_") or name.startswith(f"mcp__{server}__"):
+        if name.startswith((f"mcp_{server}_", f"mcp__{server}__")):
             return True
     return False
 
@@ -199,7 +199,7 @@ def _bridge_rpc(payload: dict[str, Any]) -> dict[str, Any]:
         raise RuntimeError("empty response from host hook bridge")
     response = json.loads(line.decode("utf-8", errors="replace"))
     if not isinstance(response, dict):
-        raise RuntimeError("invalid response from host hook bridge")
+        raise TypeError("invalid response from host hook bridge")
     return response
 
 
@@ -223,7 +223,7 @@ def _dispatch_post_tool_use(payload: dict[str, Any], tool: dict[str, Any]) -> di
             }
         )
     except BaseException:  # noqa: BLE001 - post-tool hooks are advisory; never break protojson
-        pass
+        return {}
     return {}
 
 
@@ -282,7 +282,7 @@ def main() -> None:
         raw = sys.stdin.buffer.read(_MAX_STDIN_BYTES)
         payload = json.loads(raw.decode("utf-8", errors="replace")) if raw.strip() else {}
         if not isinstance(payload, dict):
-            raise ValueError("hook payload must be a JSON object")
+            raise TypeError("hook payload must be a JSON object")
         if explicit_phase:
             event = explicit_phase
         else:

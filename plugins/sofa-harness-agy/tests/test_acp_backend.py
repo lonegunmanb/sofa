@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -19,7 +18,6 @@ from sofa_harness_agy.acp_backend import (
 )
 from sofa_harness_agy.backend import (
     GoogleAntigravityBackend,
-    GoogleAntigravitySession,
     HybridBackend,
     SessionOpenParams,
     classify_agy_tool,
