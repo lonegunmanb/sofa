@@ -316,7 +316,12 @@ func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusConflict, "CONTROL_REJECTED", reasonOrDefault(resp.Reason, "cancel rejected"))
 		return
 	}
-	s.forwardWorkerAbort(r.Context(), req.TaskID, snap)
+	abortReq, abortAppID := cancelAbortTargetFromResp(req.TaskID, resp)
+	if abortReq == nil || strings.TrimSpace(abortAppID) == "" {
+		fallbackReq, fallbackAppID := s.bestEffortWorkerControlTarget(r.Context(), req.TaskID, snap)
+		abortReq, abortAppID = mergeCancelTarget(req.TaskID, resp, fallbackReq, fallbackAppID)
+	}
+	s.forwardWorkerAbortTarget(r.Context(), abortAppID, abortReq)
 	s.publishTaskEvent("task_canceled", map[string]any{"task_id": req.TaskID, "generation": req.Generation, "status": resp.Status})
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -447,9 +452,116 @@ func (s *Server) forwardWorkerPause(ctx context.Context, taskID string, snap *ta
 	return nil
 }
 
-func (s *Server) forwardWorkerAbort(ctx context.Context, taskID string, snap *task.GetTaskResp) {
-	req, appID, err := s.workerControlTarget(ctx, taskID, snap)
+// cancelAbortTargetFromResp builds the abort target from the authoritative
+// assignment reported by the cancel transition. The cancel commit path never
+// consults the registry for a production actor that reports this assignment.
+func cancelAbortTargetFromResp(taskID string, resp *task.CancelTaskResp) (*worker.ControlTaskReq, string) {
+	if resp == nil || strings.TrimSpace(resp.CanceledLeaseID) == "" {
+		return nil, ""
+	}
+	req := &worker.ControlTaskReq{
+		TaskID:     taskID,
+		Generation: resp.CanceledGeneration,
+		Attempt:    resp.CanceledAttempt,
+		LeaseID:    resp.CanceledLeaseID,
+		ProcessID:  resp.CanceledProcessID,
+	}
+	return req, strings.TrimSpace(resp.CanceledAppID)
+}
+
+// cancelSnapshotTarget builds a fenced abort target from the pre-cancel GetTask
+// snapshot. The production actor releases the registry lease before returning,
+// so this snapshot is the only durable source for a legacy client reply.
+func cancelSnapshotTarget(taskID string, snap *task.GetTaskResp) (*worker.ControlTaskReq, string) {
+	if snap == nil {
+		return nil, ""
+	}
+	leaseID := strings.TrimSpace(snap.LeaseID)
+	appID := strings.TrimSpace(snap.AppID)
+	if leaseID == "" || appID == "" {
+		return nil, ""
+	}
+	req := &worker.ControlTaskReq{
+		TaskID:     taskID,
+		Generation: snap.Generation,
+		Attempt:    snap.Attempt,
+		LeaseID:    leaseID,
+		ProcessID:  strings.TrimSpace(snap.ProcessID),
+	}
+	return req, appID
+}
+
+// bestEffortWorkerControlTarget resolves a legacy worker target after the
+// cancel has already committed. It uses a detached bounded context so a slow
+// registry read or an expiring request deadline cannot undo the cancellation.
+func (s *Server) bestEffortWorkerControlTarget(
+	ctx context.Context,
+	taskID string,
+	snap *task.GetTaskResp,
+) (*worker.ControlTaskReq, string) {
+	snapReq, snapAppID := cancelSnapshotTarget(taskID, snap)
+	if snapReq != nil && strings.TrimSpace(snapReq.ProcessID) != "" {
+		return snapReq, snapAppID
+	}
+	lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	req, appID, err := s.workerControlTarget(lookupCtx, taskID, snap)
 	if err != nil || req == nil {
+		return snapReq, snapAppID
+	}
+	if snapReq != nil && req.LeaseID == snapReq.LeaseID {
+		if req.ProcessID == "" {
+			req.ProcessID = snapReq.ProcessID
+		}
+		if req.Generation == 0 {
+			req.Generation = snapReq.Generation
+		}
+		if req.Attempt == 0 {
+			req.Attempt = snapReq.Attempt
+		}
+		if appID == "" {
+			appID = snapAppID
+		}
+	}
+	return req, appID
+}
+
+// mergeCancelTarget prefers the fenced assignment observed by the authoritative
+// cancel transition over the pre-cancel snapshot, which can predate BindLease
+// and worker StartExecution. The snapshot target remains a fallback for task
+// clients that do not report the canceled assignment.
+func mergeCancelTarget(
+	taskID string,
+	resp *task.CancelTaskResp,
+	snapReq *worker.ControlTaskReq,
+	snapAppID string,
+) (*worker.ControlTaskReq, string) {
+	if resp == nil || strings.TrimSpace(resp.CanceledLeaseID) == "" {
+		return snapReq, snapAppID
+	}
+	req := &worker.ControlTaskReq{
+		TaskID:     taskID,
+		Generation: resp.CanceledGeneration,
+		Attempt:    resp.CanceledAttempt,
+		LeaseID:    resp.CanceledLeaseID,
+		ProcessID:  resp.CanceledProcessID,
+	}
+	appID := resp.CanceledAppID
+	if snapReq != nil && snapReq.LeaseID == req.LeaseID {
+		if req.ProcessID == "" {
+			req.ProcessID = snapReq.ProcessID
+		}
+		if appID == "" {
+			appID = snapAppID
+		}
+	}
+	return req, appID
+}
+
+func (s *Server) forwardWorkerAbortTarget(
+	ctx context.Context, appID string, req *worker.ControlTaskReq,
+) {
+	if req == nil || strings.TrimSpace(appID) == "" || s.cfg.Workers == nil {
 		return
 	}
 	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)

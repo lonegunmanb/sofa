@@ -1875,6 +1875,9 @@ func TestProcessRegistryActor_AsyncProbeDispatcherDoesNotBlockAllocateSlotAndHon
 
 	captured := make(chan []registry.ProbeTargetSnapshot, 1)
 	blocked := make(chan struct{})
+	var releaseBlocked sync.Once
+	releaseProbe := func() { releaseBlocked.Do(func() { close(blocked) }) }
+	t.Cleanup(releaseProbe)
 	dispatcher := func(targets []registry.ProbeTargetSnapshot) {
 		captured <- targets
 		<-blocked
@@ -1911,25 +1914,56 @@ func TestProcessRegistryActor_AsyncProbeDispatcherDoesNotBlockAllocateSlotAndHon
 	require.Len(t, targets, 1)
 
 	// Register a healthy peer AFTER the sweep so allocation has a valid candidate.
-	_, err = a.RegisterProcess(ctx, &registry.RegisterProcessReq{
-		ProcessID:      "p2",
-		AppID:          "sofa-worker-p2",
-		MaxConcurrency: 4,
-	})
+	registerDone := make(chan error, 1)
+	go func() {
+		_, regErr := a.RegisterProcess(ctx, &registry.RegisterProcessReq{
+			ProcessID:      "p2",
+			AppID:          "sofa-worker-p2",
+			MaxConcurrency: 4,
+		})
+		registerDone <- regErr
+	}()
+	select {
+	case err = <-registerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RegisterProcess blocked while the network probe was in flight")
+	}
 	require.NoError(t, err)
 
 	// While the network probe is still in flight, slot allocation must not wait on it.
-	start := time.Now()
-	claim, err := a.ClaimSlot(ctx, &registry.ClaimSlotReq{
-		LeaseKey:       "run-2/worker.fast/e1",
-		OwnerActorType: "NodeActor",
-		OwnerActorID:   "run-2__fast",
-	})
-	elapsed := time.Since(start)
+	select {
+	case <-reminderDone:
+		t.Fatal("ReminderCall returned before the probe was released")
+	default:
+	}
+	type claimResult struct {
+		claim *registry.ClaimSlotResp
+		err   error
+	}
+	claimDone := make(chan claimResult, 1)
+	go func() {
+		claim, claimErr := a.ClaimSlot(ctx, &registry.ClaimSlotReq{
+			LeaseKey:       "run-2/worker.fast/e1",
+			OwnerActorType: "NodeActor",
+			OwnerActorID:   "run-2__fast",
+		})
+		claimDone <- claimResult{claim: claim, err: claimErr}
+	}()
+	var result claimResult
+	select {
+	case result = <-claimDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ClaimSlot blocked while the network probe was in flight")
+	}
+	claim, err := result.claim, result.err
 	require.NoError(t, err)
 	require.True(t, claim.Granted)
 	assert.Equal(t, "p2", claim.ProcessID)
-	assert.Less(t, elapsed, 5*time.Millisecond, "ClaimSlot must not block on an in-flight probe")
+	select {
+	case <-reminderDone:
+		t.Fatal("ClaimSlot waited for the in-flight probe instead of completing while it was held")
+	default:
+	}
 
 	// A fresh heartbeat during the probe invalidates it.
 	hb, err := a.Heartbeat(ctx, &registry.HeartbeatReq{ProcessID: "p1"})
@@ -1948,7 +1982,7 @@ func TestProcessRegistryActor_AsyncProbeDispatcherDoesNotBlockAllocateSlotAndHon
 	require.NoError(t, err)
 	assert.Equal(t, 0, late.DeadProcesses, "a stale failing report must be fenced by the fresh heartbeat")
 
-	close(blocked)
+	releaseProbe()
 	select {
 	case <-reminderDone:
 	case <-time.After(2 * time.Second):

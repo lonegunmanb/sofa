@@ -41,6 +41,15 @@ type TaskRecord struct {
 	// control plane's Cancel rather than by a worker completion. A late in-flight
 	// worker outcome must never be mistaken for a duplicate of that cancellation.
 	TerminalFromCancel bool `json:"terminal_from_cancel,omitempty"`
+	// CancelAbort* retain the fenced assignment that was active when Cancel
+	// committed. clearTaskLease drops the live lease identity, but a retried
+	// CancelTask must still replay the idempotent abort if the first actor
+	// reply was lost after commit.
+	CancelAbortLeaseID    string `json:"cancel_abort_lease_id,omitempty"`
+	CancelAbortGeneration uint64 `json:"cancel_abort_generation,omitempty"`
+	CancelAbortAttempt    uint64 `json:"cancel_abort_attempt,omitempty"`
+	CancelAbortProcessID  string `json:"cancel_abort_process_id,omitempty"`
+	CancelAbortAppID      string `json:"cancel_abort_app_id,omitempty"`
 }
 
 // State is the persisted TaskActor domain document.

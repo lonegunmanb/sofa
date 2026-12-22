@@ -572,3 +572,54 @@ func TestResumePausedTaskAndMissingTask(t *testing.T) {
 	require.Equal(t, http.StatusNotFound, rec.Code)
 	assert.Equal(t, "TASK_NOT_FOUND", decodeResponse[map[string]string](t, rec)["code"])
 }
+
+func TestCancelTaskCommitsBeforeDelayedLegacyRegistryLookup(t *testing.T) {
+	now := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	var order []string
+	tasks := &fakeTaskClient{}
+	tasks.getFn = func(_ context.Context, req *task.GetTaskReq) (*task.GetTaskResp, error) {
+		return &task.GetTaskResp{
+			Found: true, Generation: 1, ControlVersion: 1,
+			Status: model.TaskStatusRunning, Attempt: 1,
+			LeaseID: "lease-1", LeaseKey: "key-1",
+		}, nil
+	}
+	tasks.cancelFn = func(ctx context.Context, req *task.CancelTaskReq) (*task.CancelTaskResp, error) {
+		order = append(order, "cancel")
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return &task.CancelTaskResp{Accepted: true, Status: model.TaskStatusCanceled}, nil
+	}
+	registryClient := &fakeRegistryClient{
+		listFn: func(ctx context.Context, req *registry.ListProcessesReq) (*registry.ListProcessesResp, error) {
+			order = append(order, "list")
+			timer := time.NewTimer(200 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				order = append(order, "list-ctx-done")
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+			return &registry.ListProcessesResp{Leases: []registry.SlotLease{{
+				LeaseID: "lease-1", LeaseKey: "key-1", ProcessID: "proc-1", AppID: "app-1",
+			}}}, nil
+		},
+	}
+	workers := &fakeWorkerInvoker{}
+	srv := newTestServer(t, server.Config{
+		Tasks: tasks, Registry: registryClient, Workers: workers, Clock: fixedClock(now),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tasks/t1/cancel", nil).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer "+testAPIToken)
+	rec := httptest.NewRecorder()
+	srv.PublicHandler().ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Equal(t, []string{"cancel", "list"}, order,
+		"cancel must commit before the legacy fallback registry lookup")
+	require.Len(t, workers.aborts, 1)
+	assert.Equal(t, "app-1", workers.aborts[0].appID)
+}

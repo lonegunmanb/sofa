@@ -282,11 +282,19 @@ type CancelTaskReq struct {
 	Reason         string `json:"reason,omitempty"`
 }
 
-// CancelTaskResp reports the cancellation verdict.
+// CancelTaskResp reports the cancellation verdict. Canceled* fields carry the
+// authoritative assignment observed by the cancel transition so the server can
+// abort the exact worker that held the lease even when its external snapshot
+// predates lease binding.
 type CancelTaskResp struct {
-	Accepted bool             `json:"accepted"`
-	Status   model.TaskStatus `json:"status"`
-	Reason   string           `json:"reason,omitempty"`
+	Accepted           bool             `json:"accepted"`
+	Status             model.TaskStatus `json:"status"`
+	Reason             string           `json:"reason,omitempty"`
+	CanceledLeaseID    string           `json:"canceled_lease_id,omitempty"`
+	CanceledGeneration uint64           `json:"canceled_generation,omitempty"`
+	CanceledAttempt    uint64           `json:"canceled_attempt,omitempty"`
+	CanceledProcessID  string           `json:"canceled_process_id,omitempty"`
+	CanceledAppID      string           `json:"canceled_app_id,omitempty"`
 }
 
 // AckTaskTerminalReq acknowledges one adopted terminal receipt.
