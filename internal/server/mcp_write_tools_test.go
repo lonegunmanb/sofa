@@ -233,6 +233,13 @@ func TestMCPWriteTools_FullLifecycleDivergeAndAllFourDecisionKinds(t *testing.T)
 	t.Run("board message is refused while a card is unanswered", func(t *testing.T) {
 		seedLifecycleNodes(backend, mintedRunID)
 		backend.mu.Lock()
+		for i := range backend.runs[mintedRunID].Nodes {
+			if backend.runs[mintedRunID].Nodes[i].CanonicalAddress == "worker.impl" {
+				backend.runs[mintedRunID].Nodes[i].Status = run.StatusWaitingHuman
+				backend.runs[mintedRunID].Nodes[i].PendingDecisionID = "card-gate"
+			}
+		}
+		backend.nodes[mintedRunID+"\x00worker.impl"].Status = run.StatusWaitingHuman
 		backend.nodes[mintedRunID+"\x00worker.impl"].DecisionCards = []run.DecisionCard{{
 			CardID:   "card-gate",
 			RunID:    mintedRunID,

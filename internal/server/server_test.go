@@ -4437,9 +4437,9 @@ func TestDecisionListBlastRadiusHandlesParentDynamicAddrAndFilters(t *testing.T)
 				ParentDynamicAddr: parentAddr, Status: run.StatusSucceeded},
 			{Address: "merge.main", CanonicalAddress: "merge.main", Kind: "merge",
 				DependsOn: []string{parentAddr}, Status: run.StatusRunning},
-			{Address: "sec.worker", CanonicalAddress: "sec.worker", Kind: "worker", Status: run.StatusRunning},
-			{Address: "arch.worker", CanonicalAddress: "arch.worker", Kind: "worker", Status: run.StatusRunning},
-			{Address: "ux.worker", CanonicalAddress: "ux.worker", Kind: "worker", Status: run.StatusRunning},
+			{Address: "sec.worker", CanonicalAddress: "sec.worker", Kind: "worker", Status: run.StatusWaitingHuman},
+			{Address: "arch.worker", CanonicalAddress: "arch.worker", Kind: "worker", Status: run.StatusWaitingHuman},
+			{Address: "ux.worker", CanonicalAddress: "ux.worker", Kind: "worker", Status: run.StatusWaitingHuman},
 		},
 	}
 	backend.runSummaries["run-blast"] = run.RunSummary{RunID: "run-blast", Namespace: "team-x", Status: run.RunStatusWaitingHuman}

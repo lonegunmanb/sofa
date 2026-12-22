@@ -386,6 +386,15 @@ func (b *uiParityBackend) SidecarReset(_ context.Context, workerAppID string, re
 	return runner.SidecarResetResponse{Closed: closed}, nil
 }
 
+// uiMarkNodeWaitingHuman models the owning worker parked on an unanswered decision card.
+func uiMarkNodeWaitingHuman(h *uiContractHarness) {
+	h.backend.mu.Lock()
+	defer h.backend.mu.Unlock()
+	if len(h.backend.runState.Nodes) > 0 {
+		h.backend.runState.Nodes[0].Status = run.StatusWaitingHuman
+	}
+}
+
 func (b *uiParityBackend) setRunNode(gen, attempt uint64, summaryStatus run.NodeStatus, runStatus run.RunStatus, errMsg string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
