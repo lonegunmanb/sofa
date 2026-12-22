@@ -1265,6 +1265,8 @@ type nibTestServerTaskClient struct {
 	tasks         map[string]task.GetTaskResp
 	decisionCalls []task.SubmitDecisionReq
 	resumeCalls   int
+	resumeStatus  model.TaskStatus
+	resumeReject  bool
 }
 
 func (c *nibTestServerTaskClient) SubmitTask(context.Context, *task.SubmitTaskReq) (*task.SubmitTaskResp, error) {
@@ -1288,8 +1290,13 @@ func (c *nibTestServerTaskClient) PauseTask(context.Context, *task.PauseTaskReq)
 func (c *nibTestServerTaskClient) ResumeTask(context.Context, *task.ResumeTaskReq) (*task.ResumeTaskResp, error) {
 	c.mu.Lock()
 	c.resumeCalls++
+	status := c.resumeStatus
+	reject := c.resumeReject
 	c.mu.Unlock()
-	return &task.ResumeTaskResp{Accepted: true}, nil
+	if reject {
+		return &task.ResumeTaskResp{Accepted: false}, nil
+	}
+	return &task.ResumeTaskResp{Accepted: true, Status: status}, nil
 }
 
 func (c *nibTestServerTaskClient) CancelTask(context.Context, *task.CancelTaskReq) (*task.CancelTaskResp, error) {

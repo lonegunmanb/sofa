@@ -753,6 +753,20 @@ export interface RespondDecisionPayload {
   answers?: Record<string, DecisionAnswer>
 }
 
+/**
+ * Typed result of `POST /api/v1/decisions/{card_id}/respond`. Node cards return
+ * `{accepted, epoch, status, auto_resumed}`; trap cards carry `run_status` instead.
+ */
+export interface RespondDecisionResponse {
+  accepted?: boolean
+  auto_resumed?: boolean
+  status?: NodeStatus | string
+  epoch?: number
+  run_status?: RunStatus | string
+  error_code?: string
+  error_message?: string
+}
+
 /** UI-facing shape of a top-level HCL `variable` (`planner.VariableUIKind`). */
 export type VariableUIKind = 'string' | 'number' | 'bool' | 'complex'
 

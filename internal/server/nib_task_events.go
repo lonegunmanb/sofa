@@ -222,6 +222,21 @@ func (s *Server) publishNibTaskRunningStatus(event task.TaskEvent) {
 	s.publishNibTaskStatus(event, run.StatusRunning)
 }
 
+// publishNodeStatus broadcasts a node_status frame on sofa.run.events for decision-driven
+// transitions (for example WAITING_HUMAN -> QUEUED_SLOT after an auto-resume) that do not pass
+// through the nib task event log.
+func (s *Server) publishNodeStatus(runID, nodeAddr string, status run.NodeStatus, epoch uint64) {
+	if s == nil || strings.TrimSpace(runID) == "" || strings.TrimSpace(nodeAddr) == "" {
+		return
+	}
+	s.publishNibTaskStatus(task.TaskEvent{
+		RunID:     runID,
+		NodeAddr:  nodeAddr,
+		Epoch:     epoch,
+		CreatedAt: s.nibTaskEventClock(),
+	}, status)
+}
+
 func (s *Server) publishNibTaskStatus(event task.TaskEvent, status run.NodeStatus) {
 	if s == nil || s.hub == nil || strings.TrimSpace(event.RunID) == "" || strings.TrimSpace(event.NodeAddr) == "" {
 		return

@@ -30,6 +30,9 @@ const isNarrow = ref(false)
 
 let wsHandle: WSConnectionHandle | null = null
 let countTimer: ReturnType<typeof setTimeout> | null = null
+// Set when a frame arrives inside an open coalesce window: the timer guarantees a trailing
+// refresh, so a delete transition inside the window can never be dropped forever.
+let countTrailing = false
 let narrowQuery: MediaQueryList | null = null
 // Only the newest pending-count request may publish its result, so a slow
 // response can never resurrect an obsolete badge count.
@@ -67,21 +70,50 @@ async function loadPendingDecisionCount() {
 }
 
 /**
- * Leading-edge coalescer: the first frame refreshes immediately and every frame inside the window
- * folds into that refresh, so a 10-event burst costs exactly one request instead of ten.
+ * Trailing-guaranteed coalescer: the first frame refreshes immediately and every frame inside the
+ * window folds into a trailing refresh, so a 10-event burst costs two requests at most and the
+ * latest transition (for example DELETING -> DELETED) is never dropped.
  */
 function schedulePendingDecisionCount() {
-  if (countTimer !== null) return
+  if (countTimer !== null) {
+    countTrailing = true
+    return
+  }
   countTimer = setTimeout(() => {
     countTimer = null
+    if (countTrailing) {
+      countTrailing = false
+      schedulePendingDecisionCount()
+    }
   }, PENDING_COUNT_COALESCE_MS)
   void loadPendingDecisionCount()
 }
 
+/** A direct UI mutation (delete) refreshes now and preserves an open window's trailing pass. */
+function refreshPendingDecisionCountAfterDelete() {
+  if (countTimer !== null) {
+    countTrailing = true
+  }
+  void loadPendingDecisionCount()
+}
+
 function clearCountTimer() {
+  countTrailing = false
   if (countTimer === null) return
   clearTimeout(countTimer)
   countTimer = null
+}
+
+function handleRunDeleted() {
+  refreshPendingDecisionCountAfterDelete()
+}
+
+function handleRunDetailDeleteAccepted() {
+  refreshPendingDecisionCountAfterDelete()
+}
+
+function handleRunDetailDeleted() {
+  navigateTo('/runs')
 }
 
 function startDecisionFeed() {
@@ -230,12 +262,13 @@ function removeToken() {
         v-if="currentRoute.name === 'run-detail' && currentRoute.runId"
         :run-id="currentRoute.runId"
         @back="navigateTo('/runs')"
-        @deleted="navigateTo('/runs')"
+        @delete-accepted="handleRunDetailDeleteAccepted"
+        @deleted="handleRunDetailDeleted"
       />
       <DecisionsView v-else-if="currentRoute.name === 'decisions'" />
       <WorkersView v-else-if="currentRoute.name === 'workers'" />
       <SettingsView v-else-if="currentRoute.name === 'settings'" />
-      <RunsView v-else />
+      <RunsView v-else @deleted="handleRunDeleted" />
     </main>
   </div>
 </template>

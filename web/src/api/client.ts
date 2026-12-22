@@ -16,6 +16,7 @@ import type {
   NodeDetailResponse,
   NodeHCLResponse,
   RespondDecisionPayload,
+  RespondDecisionResponse,
   RunDetailResponse,
   RunStatus,
   RunSummary,
@@ -508,11 +509,14 @@ export async function getPendingDecisionCount(): Promise<number> {
 export async function respondDecision(
   cardId: string,
   payload: RespondDecisionPayload
-): Promise<void> {
-  await apiJSON(`/api/v1/decisions/${encodeURIComponent(cardId)}/respond`, {
-    method: 'POST',
-    body: JSON.stringify(payload)
-  })
+): Promise<RespondDecisionResponse> {
+  return apiJSON<RespondDecisionResponse>(
+    `/api/v1/decisions/${encodeURIComponent(cardId)}/respond`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }
+  )
 }
 
 function buildScopeQuery(scope: ConfigScope, namespace?: string): string {
