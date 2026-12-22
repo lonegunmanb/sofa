@@ -63,9 +63,11 @@ func (b *miniBackend) GetSystemPauseStatus(ctx context.Context) (*run.SystemPaus
 	}
 	resp := &run.SystemPauseResp{}
 	if st != nil && st.ManualPaused {
-		if st.PauseSource == run.PauseSourceGlobal {
+		if st.PauseSource == run.PauseSourceGlobal || st.PauseSource == run.PauseSourceEstop {
 			resp.Paused = true
 			resp.GlobalPausedCount = 1
+			resp.EStop = st.PauseSource == run.PauseSourceEstop
+			resp.PauseSource = st.PauseSource
 		} else {
 			resp.ManualPausedCount = 1
 		}
@@ -99,12 +101,46 @@ func (b *miniBackend) SystemPause(ctx context.Context, req *run.SystemPauseReq) 
 	return resp, nil
 }
 
+func (b *miniBackend) SystemEmergencyStop(ctx context.Context, req *run.SystemEmergencyStopReq) (*run.SystemPauseResp, error) {
+	if req == nil {
+		req = &run.SystemEmergencyStopReq{}
+	}
+	paused, err := b.runActor.PauseRun(ctx, &run.PauseRunReq{
+		Reason:      req.Reason,
+		Immediate:   true,
+		PauseSource: run.PauseSourceEstop,
+	})
+	if err != nil {
+		return nil, err
+	}
+	resp := &run.SystemPauseResp{
+		Paused:      true,
+		EStop:       true,
+		PauseSource: run.PauseSourceEstop,
+		Reason:      req.Reason,
+		Immediate:   true,
+	}
+	if paused != nil && !paused.Skipped {
+		resp.GlobalPausedCount = 1
+		resp.AffectedRunIDs = []string{paused.RunID}
+		return resp, nil
+	}
+	if st, _ := b.GetRunState(ctx, ""); st != nil && st.ManualPaused &&
+		st.PauseSource != run.PauseSourceGlobal && st.PauseSource != run.PauseSourceEstop {
+		resp.ManualPausedCount = 1
+	}
+	return resp, nil
+}
+
 func (b *miniBackend) SystemResume(ctx context.Context, _ *run.SystemResumeReq) (*run.SystemPauseResp, error) {
 	resumed, err := b.runActor.ResumeRun(ctx, &run.ResumeRunReq{Source: run.PauseSourceGlobal})
 	if err != nil {
 		return nil, err
 	}
 	resp := &run.SystemPauseResp{}
+	if resumed != nil && !resumed.Skipped && resumed.PauseSource == run.PauseSourceEstop {
+		resp.PauseSource = run.PauseSourceEstop
+	}
 	if resumed != nil && !resumed.Skipped {
 		resp.ResumedRunIDs = []string{resumed.RunID}
 		resp.AffectedRunIDs = []string{resumed.RunID}

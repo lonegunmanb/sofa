@@ -30,12 +30,17 @@ const pendingDecisionCount = ref(0)
 const isNarrow = ref(false)
 const EMPTY_SYSTEM_PAUSE: SystemPauseState = {
   paused: false,
+  estop: false,
   global_paused_count: 0,
-  manual_paused_count: 0
+  manual_paused_count: 0,
+  worker_acks: [],
+  unreachable_workers: []
 }
 const systemPause = ref<SystemPauseState>({ ...EMPTY_SYSTEM_PAUSE })
 const systemPauseBusy = ref(false)
 const systemPauseError = ref('')
+const estopModalOpen = ref(false)
+const estopReason = ref('')
 const systemPauseFailedEntries = computed<Array<[string, string]>>(() => {
   const raw = systemPause.value.failed_runs as unknown
   if (Array.isArray(raw)) {
@@ -166,6 +171,14 @@ function applySystemPauseState(resp: Partial<SystemPauseState> | null | undefine
   if (isStaleSystemPauseState(resp, systemPause.value)) return
   systemPause.value = {
     paused: resp.paused === true,
+    estop: resp.estop === true,
+    pause_source: resp.pause_source,
+    killed_leases: resp.killed_leases,
+    worker_acks: resp.worker_acks,
+    unreachable_workers: resp.unreachable_workers,
+    worker_estop_status: resp.worker_estop_status,
+    worker_discovery_error: resp.worker_discovery_error,
+    registry_latch_error: resp.registry_latch_error,
     reason: resp.reason,
     grace_seconds: resp.grace_seconds,
     immediate: resp.immediate,
@@ -249,6 +262,30 @@ async function toggleSystemPause() {
     applySystemPauseState(resp)
   } catch (err) {
     systemPauseError.value = err instanceof Error ? err.message : 'System pause request failed'
+  } finally {
+    systemPauseBusy.value = false
+  }
+}
+
+function openEstopModal() {
+  estopReason.value = ''
+  estopModalOpen.value = true
+}
+
+function closeEstopModal() {
+  estopModalOpen.value = false
+}
+
+async function confirmEmergencyStop() {
+  if (systemPauseBusy.value) return
+  systemPauseBusy.value = true
+  systemPauseError.value = ''
+  try {
+    const resp = await api.systemEmergencyStop(estopReason.value)
+    estopModalOpen.value = false
+    applySystemPauseState(resp)
+  } catch (err) {
+    systemPauseError.value = err instanceof Error ? err.message : 'Emergency stop request failed'
   } finally {
     systemPauseBusy.value = false
   }
@@ -376,6 +413,16 @@ function removeToken() {
       <div class="row topbar-auth">
         <button
           type="button"
+          class="system-estop-toggle"
+          data-testid="system-estop-button"
+          :disabled="systemPauseBusy || systemPause.estop === true"
+          title="Emergency Stop: immediately hard-kill all worker workloads harness-first without checkpointing"
+          @click="openEstopModal"
+        >
+          Emergency Stop
+        </button>
+        <button
+          type="button"
           class="system-pause-toggle"
           :class="{ danger: systemPause.paused }"
           data-testid="system-pause-button"
@@ -406,7 +453,65 @@ function removeToken() {
     </header>
 
     <div
-      v-if="systemPause.paused"
+      v-if="systemPause.estop === true"
+      class="system-estop-banner"
+      role="alert"
+      data-testid="system-estop-banner"
+    >
+      <div class="row system-estop-banner-text">
+        <strong>EMERGENCY STOP ACTIVE</strong>
+        <span class="muted">All worker workloads were hard-killed harness-first (no checkpoint).</span>
+        <span v-if="systemPause.reason" class="muted">— {{ systemPause.reason }}</span>
+        <span class="badge" data-testid="system-estop-killed-leases"
+          >Killed leases: {{ systemPause.killed_leases ?? 0 }}</span
+        >
+        <span
+          v-for="ack in systemPause.worker_acks ?? []"
+          :key="ack.worker_app_id"
+          class="badge"
+          >{{ ack.worker_app_id }}: {{ ack.error ? ack.error : `${ack.killed_leases} killed` }}</span
+        >
+        <span
+          v-if="systemPause.worker_estop_status === 'discovery_failed'"
+          class="badge"
+          data-testid="system-estop-discovery-failed"
+          >Worker slots UNCONFIRMED — discovery failed{{
+            systemPause.worker_discovery_error ? `: ${systemPause.worker_discovery_error}` : ''
+          }}</span
+        >
+        <span
+          v-else-if="systemPause.worker_estop_status === 'pending'"
+          class="badge"
+          data-testid="system-estop-pending"
+          >Worker slot state unconfirmed (fan-out pending)</span
+        >
+        <span
+          v-for="worker in systemPause.unreachable_workers ?? []"
+          :key="worker"
+          class="badge"
+          data-testid="system-estop-unreachable"
+          >Unreachable: {{ worker }}</span
+        >
+        <span
+          v-if="systemPause.registry_latch_error"
+          class="badge"
+          data-testid="system-estop-registry-latch-error"
+          >Registry latch pending: {{ systemPause.registry_latch_error }}</span
+        >
+      </div>
+      <button
+        type="button"
+        class="primary"
+        data-testid="system-estop-resume-button"
+        :disabled="systemPauseBusy"
+        @click="toggleSystemPause"
+      >
+        Resume All
+      </button>
+    </div>
+
+    <div
+      v-else-if="systemPause.paused"
       class="system-pause-banner"
       role="status"
       data-testid="system-pause-banner"
@@ -454,6 +559,42 @@ function removeToken() {
 
     <div v-if="systemPauseError" class="card system-pause-error" role="alert">
       {{ systemPauseError }}
+    </div>
+
+    <div
+      v-if="estopModalOpen"
+      class="modal-backdrop"
+      data-testid="system-estop-modal"
+      role="dialog"
+      aria-modal="true"
+    >
+      <div class="card estop-modal">
+        <strong>Confirm Emergency Stop</strong>
+        <p class="muted">
+          This immediately force-kills every active worker harness and sandbox container
+          <strong>without checkpointing</strong>. Scheduling stays locked until Resume All.
+        </p>
+        <input
+          v-model="estopReason"
+          type="text"
+          placeholder="Optional reason"
+          data-testid="system-estop-reason"
+        />
+        <div class="row" style="justify-content: flex-end">
+          <button type="button" data-testid="system-estop-cancel" @click="closeEstopModal">
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="danger"
+            data-testid="system-estop-confirm"
+            :disabled="systemPauseBusy"
+            @click="confirmEmergencyStop"
+          >
+            Confirm Emergency Stop
+          </button>
+        </div>
+      </div>
     </div>
 
     <div v-if="showTokenDialog" class="card token-dialog">
@@ -520,6 +661,57 @@ function removeToken() {
 .token-dialog {
   margin: 1rem 1.25rem 0;
   border-color: var(--accent);
+}
+
+.system-estop-toggle {
+  background: #b91c1c;
+  border-color: #ef4444;
+  color: #fef2f2;
+  font-weight: 700;
+}
+
+.system-estop-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+  padding: 0.75rem 1.25rem;
+  background: #991b1b;
+  color: #fef2f2;
+  border-bottom: 2px solid #ef4444;
+}
+
+.system-estop-banner-text {
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.system-estop-banner .badge {
+  background: rgba(0, 0, 0, 0.4);
+  color: #fef2f2;
+}
+
+.system-estop-banner .muted {
+  color: #fecaca;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 50;
+}
+
+.estop-modal {
+  max-width: 480px;
+  width: 90%;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
 }
 
 .system-pause-banner {

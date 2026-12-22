@@ -61,6 +61,7 @@ type Service interface {
 	MCPResumeRun(ctx context.Context, q RunLifecycleQuery) (*RunLifecycleResult, error)
 	MCPSystemPauseStatus(ctx context.Context) (*run.SystemPauseResp, error)
 	MCPSystemPause(ctx context.Context, q SystemPauseQuery) (*run.SystemPauseResp, error)
+	MCPSystemEmergencyStop(ctx context.Context, q SystemEmergencyStopQuery) (*run.SystemPauseResp, error)
 	MCPSystemResume(ctx context.Context) (*run.SystemPauseResp, error)
 	MCPDeleteRun(ctx context.Context, q RunLifecycleQuery) (*RunLifecycleResult, error)
 	MCPRerunNode(ctx context.Context, q RerunNodeQuery) (*RerunNodeResult, error)
@@ -119,6 +120,13 @@ type SystemPauseQuery struct {
 	GraceSeconds *int           `json:"grace_seconds,omitempty"`
 	Immediate    bool           `json:"immediate,omitempty"`
 	Caller       CallerIdentity `json:"caller,omitempty"`
+}
+
+// SystemEmergencyStopQuery requests a global emergency stop. E-Stop immediately commits the durable
+// lock and hard-kills every worker workload without cooperative pause or checkpoints.
+type SystemEmergencyStopQuery struct {
+	Reason string         `json:"reason,omitempty"`
+	Caller CallerIdentity `json:"caller,omitempty"`
 }
 
 // RunLifecycleQuery addresses one pause/resume/delete operation. GraceSeconds and Immediate are only

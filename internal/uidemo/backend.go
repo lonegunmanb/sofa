@@ -236,7 +236,8 @@ func demoCanGlobalPause(st *run.GetRunStateResp) bool {
 	if st.ManualPaused && st.PauseSource != run.PauseSourceGlobal {
 		return false
 	}
-	if st.PauseSource == run.PauseSourceGlobal && (st.Status == run.RunStatusPaused || st.Status == run.RunStatusPausing) {
+	if (st.PauseSource == run.PauseSourceGlobal || st.PauseSource == run.PauseSourceEstop) &&
+		(st.Status == run.RunStatusPaused || st.Status == run.RunStatusPausing) {
 		return false
 	}
 	return true
@@ -246,10 +247,10 @@ func demoCanGlobalResume(st *run.GetRunStateResp) bool {
 	if st == nil || demoIsTerminalStatus(st.Status) {
 		return false
 	}
-	if st.ManualPaused && st.PauseSource != run.PauseSourceGlobal {
+	if st.ManualPaused && st.PauseSource != run.PauseSourceGlobal && st.PauseSource != run.PauseSourceEstop {
 		return false
 	}
-	return st.PauseSource == run.PauseSourceGlobal
+	return st.PauseSource == run.PauseSourceGlobal || st.PauseSource == run.PauseSourceEstop
 }
 
 func (b *DemoBackend) PauseRun(ctx context.Context, runID string, req *run.PauseRunReq) (*run.PauseRunResp, error) {
@@ -357,6 +358,44 @@ func (b *DemoBackend) SystemPause(_ context.Context, req *run.SystemPauseReq) (*
 	return b.buildSystemPauseRespLocked(affected, nil), nil
 }
 
+func (b *DemoBackend) SystemEmergencyStop(_ context.Context, req *run.SystemEmergencyStopReq) (*run.SystemPauseResp, error) {
+	if req == nil {
+		req = &run.SystemEmergencyStopReq{}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := b.now()
+	lock := &run.SystemPauseState{
+		Paused:    true,
+		EStop:     true,
+		Reason:    strings.TrimSpace(req.Reason),
+		Immediate: true,
+		PausedAt:  now,
+		UpdatedAt: now,
+	}
+	if prev := b.systemPause; prev != nil && prev.Paused && !prev.PausedAt.IsZero() {
+		lock.PausedAt = prev.PausedAt
+	}
+	b.systemPause = lock
+	affected := make([]string, 0)
+	for _, id := range b.runOrder {
+		st, ok := b.runs[id]
+		if !ok || demoIsTerminalStatus(st.Status) {
+			continue
+		}
+		if st.ManualPaused && st.PauseSource != run.PauseSourceGlobal && st.PauseSource != run.PauseSourceEstop {
+			continue
+		}
+		st.ManualPaused = true
+		st.PauseSource = run.PauseSourceEstop
+		st.Status = run.RunStatusPaused
+		st.UpdatedAt = now
+		affected = append(affected, id)
+	}
+	sort.Strings(affected)
+	return b.buildSystemPauseRespLocked(affected, nil), nil
+}
+
 func (b *DemoBackend) SystemResume(_ context.Context, _ *run.SystemResumeReq) (*run.SystemPauseResp, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -382,6 +421,10 @@ func (b *DemoBackend) buildSystemPauseRespLocked(affected, resumed []string) *ru
 	resp := &run.SystemPauseResp{AffectedRunIDs: affected, ResumedRunIDs: resumed}
 	if sp := b.systemPause; sp != nil && sp.Paused {
 		resp.Paused = true
+		resp.EStop = sp.EStop
+		if sp.EStop {
+			resp.PauseSource = run.PauseSourceEstop
+		}
 		resp.Reason = sp.Reason
 		resp.GraceSeconds = cloneDemoIntPtr(sp.GraceSeconds)
 		resp.Immediate = sp.Immediate
@@ -397,7 +440,7 @@ func (b *DemoBackend) buildSystemPauseRespLocked(affected, resumed []string) *ru
 		}
 		parked := st.ManualPaused || st.Status == run.RunStatusPaused || st.Status == run.RunStatusPausing
 		switch demoEffectivePauseSource(st) {
-		case run.PauseSourceGlobal:
+		case run.PauseSourceGlobal, run.PauseSourceEstop:
 			if parked {
 				resp.GlobalPausedCount++
 			}

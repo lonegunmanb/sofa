@@ -915,6 +915,22 @@ func (b *NibTaskBridge) Pause(ctx context.Context, taskID string, generation, co
 	})
 }
 
+// PauseForEstop requests an E-Stop pause that durably fences the active attempt against late
+// checkpoint/completion writes while still retiring the registry lease through the normal
+// PendingRelease path so a later resume can recover from the last checkpoint.
+func (b *NibTaskBridge) PauseForEstop(ctx context.Context, taskID string, generation, controlVersion, estopGeneration uint64, reason string) (*task.PauseTaskResp, error) {
+	if b == nil || b.client == nil {
+		return nil, ErrNibTaskClientMissing
+	}
+	return b.client.PauseTask(ctx, task.PauseTaskReq{
+		TaskID:          taskID,
+		Generation:      generation,
+		ControlVersion:  controlVersion,
+		Reason:          reason,
+		EstopGeneration: estopGeneration,
+	})
+}
+
 // Cancel cancels an active task generation or intercepts an unsubmitted one.
 func (b *NibTaskBridge) Cancel(ctx context.Context, taskID string, generation, controlVersion uint64, reason string) (*task.CancelTaskResp, error) {
 	if b == nil || b.client == nil {

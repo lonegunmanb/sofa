@@ -117,6 +117,20 @@ func (f *writeFakeService) MCPSystemPause(_ context.Context, q mcpserver.SystemP
 	}, nil
 }
 
+func (f *writeFakeService) MCPSystemEmergencyStop(_ context.Context, q mcpserver.SystemEmergencyStopQuery) (*run.SystemPauseResp, error) {
+	f.record(q)
+	return &run.SystemPauseResp{
+		Paused:             true,
+		EStop:              true,
+		PauseSource:        run.PauseSourceEstop,
+		Reason:             q.Reason,
+		KilledLeases:       2,
+		AffectedRunIDs:     []string{"run-b"},
+		WorkerAcks:         []run.WorkerEstopAck{{WorkerAppID: "worker-1", KilledLeases: 2}},
+		UnreachableWorkers: []string{},
+	}, nil
+}
+
 func (f *writeFakeService) MCPSystemResume(context.Context) (*run.SystemPauseResp, error) {
 	return &run.SystemPauseResp{ResumedRunIDs: []string{"run-b"}, AffectedRunIDs: []string{"run-b"}}, nil
 }
@@ -415,6 +429,7 @@ func TestMCPWriteTools_ProtocolSurface(t *testing.T) {
 		"sofa_upsert_vars",
 		"sofa_delete_var",
 		"sofa_update_worker_taints",
+		"sofa_system_emergency_stop",
 	}
 	for _, name := range wantWrite {
 		tool, ok := byName[name]

@@ -164,7 +164,13 @@ func Heartbeat(st *State, req *regtypes.HeartbeatReq, now time.Time) (Verdict, *
 	ensureMaps(st)
 	proc, exists := st.Processes[processID]
 	if !exists || proc.Status == regtypes.StatusDead {
-		resp := &regtypes.HeartbeatResp{Status: regtypes.StatusDead, FenceRequired: true}
+		resp := &regtypes.HeartbeatResp{
+			Status:                  regtypes.StatusDead,
+			FenceRequired:           true,
+			EmergencyStop:           st.EmergencyStop,
+			EmergencyStopReason:     st.EmergencyStopReason,
+			EmergencyStopGeneration: st.EmergencyStopGeneration,
+		}
 		// A retained DEAD record still owns an authoritative taint set: a worker
 		// that re-registers after a rotated restart must not lose the fence an
 		// operator put on it. Only a completely unknown id reports TaintsKnown=false.
@@ -188,10 +194,13 @@ func Heartbeat(st *State, req *regtypes.HeartbeatReq, now time.Time) (Verdict, *
 	st.Processes[processID] = proc
 	emitLivenessChanged(st, prevStatus, proc, 0, now)
 	return HeartbeatAccepted, &regtypes.HeartbeatResp{
-		Status:        regtypes.StatusHealthy,
-		FenceRequired: false,
-		Taints:        cloneStrings(proc.Taints),
-		TaintsKnown:   true,
+		Status:                  regtypes.StatusHealthy,
+		FenceRequired:           false,
+		Taints:                  cloneStrings(proc.Taints),
+		TaintsKnown:             true,
+		EmergencyStop:           st.EmergencyStop,
+		EmergencyStopReason:     st.EmergencyStopReason,
+		EmergencyStopGeneration: st.EmergencyStopGeneration,
 	}, nil
 }
 
@@ -444,6 +453,18 @@ func Claim(st *State, pol Policy, req *regtypes.ClaimSlotReq, now time.Time) (Ve
 	}
 
 	ensureMaps(st)
+	// The durable E-Stop latch fences every new claim at the authoritative boundary, including
+	// queued work, replayed claims, and claims from newly registered workers. The dispatcher still
+	// owns the retry: a rejection never queues or allocates a slot.
+	if st.EmergencyStop {
+		resp := &regtypes.ClaimSlotResp{
+			Granted:  false,
+			LeaseKey: leaseKey,
+			Reason:   "global emergency stop active",
+		}
+		applyOwnerScopeToResp(resp, req)
+		return ClaimRejected, resp, nil
+	}
 	incoming := ownerIdentityFromClaim(req)
 	if closedAt, closed := st.ClosedClaims[leaseKey]; closed {
 		if now.Sub(closedAt) <= pol.ClosedClaimTTL {

@@ -322,10 +322,10 @@ func TestNibTaskBridgeRunActorDispatchAndControl(t *testing.T) {
 	assert.Equal(t, wantTaskID, out.taskID)
 	require.NoError(t, a.foldAndSave(t, ctx, act, out))
 
-	require.NoError(t, a.pauseNibTasks(ctx, a.nibBridge(), []string{"worker.w1"}, false, "manual"))
+	require.NoError(t, a.pauseNibTasks(ctx, a.nibBridge(), []string{"worker.w1"}, false, 0, "manual"))
 	assert.True(t, strings.HasSuffix(srv.last().path, "/pause"))
 	require.NoError(t, a.resumeNibTasks(ctx, a.nibBridge()))
-	require.NoError(t, a.pauseNibTasks(ctx, a.nibBridge(), []string{"worker.w1"}, true, "pause_immediate"))
+	require.NoError(t, a.pauseNibTasks(ctx, a.nibBridge(), []string{"worker.w1"}, true, 0, "pause_immediate"))
 	assert.True(t, strings.HasSuffix(srv.last().path, "/cancel"))
 
 	require.NoError(t, a.mutateNode(ctx, "worker.w1", func(rec *nodeStateRecord) {

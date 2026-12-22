@@ -67,6 +67,7 @@ func (w *TaskWorker) MuxWithAppToken(appToken string) *chi.Mux {
 	mux.Post("/ping", w.handlePing)
 	mux.Post("/start_task", w.handleStartTask)
 	mux.Post("/abort_task", w.handleAbortTask)
+	mux.Post("/emergency_stop", w.handleEmergencyStop)
 	mux.Post("/pause_task", w.handlePauseTask)
 	mux.Post("/enqueue_decision", w.handleEnqueueDecision)
 	mux.Post("/sidecar_ask", w.handleSidecarAsk)
@@ -226,6 +227,9 @@ func (w *TaskWorker) beginStartReserve(req StartTaskReq) (*activeTask, *StartTas
 	defer w.mu.Unlock()
 	if w.stopping || w.stateMachine == nil || (w.runCtx != nil && w.runCtx.Err() != nil) {
 		return nil, nil, turnrt.ErrClosed
+	}
+	if w.estopActive {
+		return nil, nil, ErrEmergencyStop
 	}
 	_, execOK := w.executors.Lookup(req.Spec.Executor)
 	resp, err := w.stateMachine.OnBeginReserve(context.Background(), &domain.BeginReserveReq{
@@ -399,6 +403,14 @@ func (w *TaskWorker) commitStartLaunch(pid string, handle *activeTask, resolved 
 	}
 	go w.runTask(handle)
 	return StartTaskResp{Accepted: true, ProcessID: processID}, http.StatusOK, nil
+}
+
+func (w *TaskWorker) handleEmergencyStop(wr http.ResponseWriter, r *http.Request) {
+	var req EmergencyStopReq
+	if !decodeOptionalJSON(wr, r, &req) {
+		return
+	}
+	writeJSON(wr, http.StatusOK, w.EmergencyStop(r.Context(), req))
 }
 
 func (w *TaskWorker) handleAbortTask(wr http.ResponseWriter, r *http.Request) {
@@ -648,6 +660,8 @@ func writeReserveError(wr http.ResponseWriter, err error) {
 		writeError(wr, http.StatusConflict, "CAPACITY_EXHAUSTED", err.Error())
 	case errors.Is(err, ErrUnsupportedExecutor):
 		writeError(wr, http.StatusUnprocessableEntity, "UNSUPPORTED_EXECUTOR", err.Error())
+	case errors.Is(err, ErrEmergencyStop):
+		writeError(wr, http.StatusConflict, "EMERGENCY_STOP", err.Error())
 	default:
 		writeError(wr, http.StatusInternalServerError, "INTERNAL", err.Error())
 	}

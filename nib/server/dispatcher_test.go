@@ -496,3 +496,33 @@ func TestDispatcherRecoversStuckLaunchingTaskAfterLaunchTimeout(t *testing.T) {
 	require.Len(t, registryClient.releases, 1)
 	assert.Equal(t, "lease-stuck", registryClient.releases[0].LeaseID)
 }
+
+func TestDispatcherDoesNotLaunchQueuedTaskWhileGlobalEstopLatchActive(t *testing.T) {
+	now := time.Date(2026, 6, 10, 0, 0, 0, 0, time.UTC)
+	tasks := &fakeTaskClient{}
+	tasks.getFn = func(_ context.Context, req *task.GetTaskReq) (*task.GetTaskResp, error) {
+		return queuedTaskResponse(req.Generation), nil
+	}
+	tasks.clearFn = func(_ context.Context, req *task.ClearPendingClaimReq) (*task.ClearPendingClaimResp, error) {
+		return &task.ClearPendingClaimResp{Accepted: true}, nil
+	}
+	registryClient := &fakeRegistryClient{}
+	registryClient.claimFn = func(context.Context, *registry.ClaimSlotReq) (*registry.ClaimSlotResp, error) {
+		return &registry.ClaimSlotResp{Granted: false, Reason: "global emergency stop active"}, nil
+	}
+	workers := &fakeWorkerInvoker{}
+	dispatcher := &server.Dispatcher{
+		Tasks:    tasks,
+		Registry: registryClient,
+		Workers:  workers,
+		Clock:    func() time.Time { return now },
+		Interval: 5 * time.Millisecond,
+	}
+	dispatcher.TrackTask("t1", 1)
+
+	require.NoError(t, dispatcher.Step(context.Background()))
+	require.Len(t, registryClient.claims, 1)
+	assert.Empty(t, workers.starts, "a queued task must not launch after the registry E-Stop latch rejects its claim")
+	require.Len(t, tasks.clears, 1, "the rejected claim's pending key must be cleared so no lease stays owned")
+	assert.Equal(t, "t1|g1|a0|c1", tasks.clears[0].LeaseKey)
+}

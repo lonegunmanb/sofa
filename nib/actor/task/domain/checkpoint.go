@@ -18,6 +18,9 @@ func Checkpoint(st *State, req *tasktypes.CheckpointReq, now time.Time) (Checkpo
 	if verdict, resp := requireActiveFence(rec, req.Generation, req.Attempt, req.LeaseID); verdict != "" {
 		return CheckpointStale, &tasktypes.CheckpointResp{Reason: resp}
 	}
+	if rec.EstopGeneration > 0 {
+		return CheckpointStale, &tasktypes.CheckpointResp{Reason: "attempt fenced by global emergency stop"}
+	}
 	if !rec.Status.Valid() || rec.Status.IsTerminal() || rec.Status == model.TaskStatusPausing ||
 		rec.Status == model.TaskStatusPaused || isWaiting(rec.Status) {
 		return CheckpointRejected, &tasktypes.CheckpointResp{Reason: "task is not actively executing"}

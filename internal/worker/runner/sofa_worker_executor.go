@@ -1792,6 +1792,19 @@ type workerRunBundle struct {
 	cleanup      func()
 }
 
+// EmergencyCleanup force-removes containers owned by the executor's sandbox engine during E-Stop.
+func (e *SofaWorkerExecutor) EmergencyCleanup(ctx context.Context) int {
+	if e == nil || e.SandboxEngine == nil {
+		return 0
+	}
+	if cleaner, ok := e.SandboxEngine.(interface {
+		ForceCleanupContainers(context.Context) int
+	}); ok {
+		return cleaner.ForceCleanupContainers(ctx)
+	}
+	return 0
+}
+
 // Execute runs one sofa.worker.v1 assignment.
 func (e *SofaWorkerExecutor) Execute(ctx context.Context, task nibworker.AssignedTask, rt nibworker.Runtime) (nibworker.Outcome, error) {
 	if ctx == nil {

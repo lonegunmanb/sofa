@@ -17,21 +17,22 @@ import (
 
 // Tool names of the eleven control-plane write tools.
 const (
-	ToolMintPlanUpload     = "sofa_mint_plan_upload"
-	ToolForkRun            = "sofa_fork_run"
-	ToolPauseRun           = "sofa_pause_run"
-	ToolResumeRun          = "sofa_resume_run"
-	ToolSystemPause        = "sofa_system_pause"
-	ToolSystemResume       = "sofa_system_resume"
-	ToolDeleteRun          = "sofa_delete_run"
-	ToolRerunNode          = "sofa_rerun_node"
-	ToolDivergeNode        = "sofa_diverge_node"
-	ToolPostBoardMessage   = "sofa_post_board_message"
-	ToolRespondDecision    = "sofa_respond_decision"
-	ToolUpsertVars         = "sofa_upsert_vars"
-	ToolDeleteVar          = "sofa_delete_var"
-	ToolSystemPauseStatus  = "sofa_system_pause_status"
-	ToolUpdateWorkerTaints = "sofa_update_worker_taints"
+	ToolMintPlanUpload      = "sofa_mint_plan_upload"
+	ToolForkRun             = "sofa_fork_run"
+	ToolPauseRun            = "sofa_pause_run"
+	ToolResumeRun           = "sofa_resume_run"
+	ToolSystemPause         = "sofa_system_pause"
+	ToolSystemEmergencyStop = "sofa_system_emergency_stop"
+	ToolSystemResume        = "sofa_system_resume"
+	ToolDeleteRun           = "sofa_delete_run"
+	ToolRerunNode           = "sofa_rerun_node"
+	ToolDivergeNode         = "sofa_diverge_node"
+	ToolPostBoardMessage    = "sofa_post_board_message"
+	ToolRespondDecision     = "sofa_respond_decision"
+	ToolUpsertVars          = "sofa_upsert_vars"
+	ToolDeleteVar           = "sofa_delete_var"
+	ToolSystemPauseStatus   = "sofa_system_pause_status"
+	ToolUpdateWorkerTaints  = "sofa_update_worker_taints"
 )
 
 // registerWriteTools installs the eleven control-plane write tools. Every handler delegates to the
@@ -83,6 +84,16 @@ func registerRunWriteTools(server *mcp.Server, h *Handler) {
 			"control how aggressively sessions are terminated; the two are mutually exclusive.",
 		Annotations: idempotentAnnotations("Pause system"),
 	}, h.systemPauseTool)
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:  ToolSystemEmergencyStop,
+		Title: "Emergency stop system",
+		Description: "HIGH-RISK DESTRUCTIVE: immediately force-kill every worker workload and Agent Harness " +
+			"process tree without checkpointing or cooperative sofa_pause, close LLM proxy sessions, and " +
+			"latch a durable global E-Stop lock that blocks all scheduling until an explicit system resume. " +
+			"Manually paused and terminal runs are untouched; unreachable workers self-clean on reconnect.",
+		Annotations: destructiveAnnotations("Emergency stop system"),
+	}, h.systemEmergencyStopTool)
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:  ToolSystemResume,
@@ -348,6 +359,27 @@ func (h *Handler) systemPauseTool(ctx context.Context, request *mcp.CallToolRequ
 		GraceSeconds: in.GraceSeconds,
 		Immediate:    in.Immediate,
 		Caller:       callerIdentity(request),
+	})
+	if err != nil {
+		return nil, run.SystemPauseResp{}, toJSONRPCError(err)
+	}
+	if resp == nil {
+		return nil, run.SystemPauseResp{}, nil
+	}
+	return nil, *resp, nil
+}
+
+type systemEmergencyStopIn struct {
+	Reason string `json:"reason,omitempty" jsonschema:"optional human-readable reason for the emergency stop"`
+}
+
+func (h *Handler) systemEmergencyStopTool(ctx context.Context, request *mcp.CallToolRequest, in systemEmergencyStopIn) (*mcp.CallToolResult, run.SystemPauseResp, error) {
+	if err := h.requireService(); err != nil {
+		return nil, run.SystemPauseResp{}, err
+	}
+	resp, err := h.svc.MCPSystemEmergencyStop(ctx, SystemEmergencyStopQuery{
+		Reason: in.Reason,
+		Caller: callerIdentity(request),
 	})
 	if err != nil {
 		return nil, run.SystemPauseResp{}, toJSONRPCError(err)

@@ -24,6 +24,12 @@ type ExecutorCloser interface {
 	Close(ctx context.Context) error
 }
 
+// EmergencyCleaner is optionally implemented by executors that can force-kill
+// lingering workload containers/process groups during Priority #2 E-Stop cleanup.
+type EmergencyCleaner interface {
+	EmergencyCleanup(ctx context.Context) int
+}
+
 // CompositeExecutor aggregates multiple executor sources in priority order.
 type CompositeExecutor struct {
 	mu      sync.RWMutex
@@ -102,6 +108,19 @@ func (c *CompositeExecutor) Execute(ctx context.Context, task AssignedTask, rt R
 }
 
 // Close closes every source that owns external resources.
+// EmergencyCleanup forwards E-Stop workload cleanup to every source that supports it.
+func (c *CompositeExecutor) EmergencyCleanup(ctx context.Context) int {
+	killed := 0
+	for _, source := range c.snapshot() {
+		cleaner, ok := source.(EmergencyCleaner)
+		if !ok {
+			continue
+		}
+		killed += cleaner.EmergencyCleanup(ctx)
+	}
+	return killed
+}
+
 func (c *CompositeExecutor) Close(ctx context.Context) error {
 	var errs []error
 	for _, source := range c.snapshot() {

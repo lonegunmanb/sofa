@@ -1347,6 +1347,7 @@ func TestMCPReadTools_LogTailCapSensitiveMaskAndDecisionDeeplink(t *testing.T) {
 			"sofa_respond_decision",
 			"sofa_resume_run",
 			"sofa_sidecar_reset",
+			"sofa_system_emergency_stop",
 			"sofa_system_pause",
 			"sofa_system_resume",
 			"sofa_update_worker_taints",

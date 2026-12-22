@@ -267,6 +267,24 @@ func (r *ContainerRunner) Kill(ctx context.Context) error {
 	return nil
 }
 
+// ForceStop immediately stops the harness container so the agent process tree dies without
+// waiting for log draining or container removal. Kill handles rm -f asynchronously afterwards.
+func (r *ContainerRunner) ForceStop(ctx context.Context) error {
+	if r == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if r.runtimeBin != "" && r.containerName != "" {
+		_ = exec.CommandContext(ctx, r.runtimeBin, "kill", r.containerName).Run() //nolint:gosec // G204: runtimeBin is the operator-configured sandbox runtime CLI
+	}
+	if r.cmd != nil && r.cmd.Process != nil {
+		_ = r.cmd.Process.Kill()
+	}
+	return nil
+}
+
 // ID returns the unique container name, usable directly by PodmanEngine.Exec.
 func (r *ContainerRunner) ID() string {
 	return r.containerName

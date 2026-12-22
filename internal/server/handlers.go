@@ -62,6 +62,7 @@ type Backend interface {
 	ResumeRun(ctx context.Context, runID string) (*run.ResumeRunResp, error)
 	GetSystemPauseStatus(ctx context.Context) (*run.SystemPauseResp, error)
 	SystemPause(ctx context.Context, req *run.SystemPauseReq) (*run.SystemPauseResp, error)
+	SystemEmergencyStop(ctx context.Context, req *run.SystemEmergencyStopReq) (*run.SystemPauseResp, error)
 	SystemResume(ctx context.Context, req *run.SystemResumeReq) (*run.SystemPauseResp, error)
 	DeleteRun(ctx context.Context, runID string, noWait bool) (*run.DeleteRunResp, error)
 	RerunNode(ctx context.Context, runID string, req *run.RerunNodeReq) (*run.RerunNodeResp, error)

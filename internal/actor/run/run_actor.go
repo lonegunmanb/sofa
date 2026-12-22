@@ -7918,8 +7918,8 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 	if resp := validatePauseRequest(req); resp != nil {
 		return resp, nil
 	}
-	force := req.Immediate
 	source := normalizePauseSource(req.PauseSource)
+	force := req.Immediate || source == PauseSourceEstop
 
 	a.mu.Lock()
 	st, badResp, err := a.loadPauseStateLocked(ctx)
@@ -7941,13 +7941,20 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 		return skipResp, nil
 	}
 	toPause, toCancel := a.applyPauseIntentLocked(&st, req, force, source, freshGen)
+	estopGen := uint64(0)
+	if source == PauseSourceEstop {
+		estopGen = st.AppliedSystemGeneration
+		if estopGen == 0 {
+			estopGen = 1
+		}
+	}
 	if err := a.saveStateLocked(ctx, st); err != nil {
 		a.mu.Unlock()
 		return nil, err
 	}
 	a.mu.Unlock()
 
-	pauseErr := a.pauseWorkers(ctx, st.RunID, toPause, force, req.Reason)
+	pauseErr := a.pauseWorkers(ctx, st.RunID, toPause, force, estopGen, req.Reason)
 	if force {
 		a.forcePauseMerges(ctx, toCancel)
 	}
@@ -7999,7 +8006,7 @@ func (a *RunActor) prepareGlobalPauseLocked(
 	source string,
 	gen uint64,
 ) (*PauseRunResp, bool, error) {
-	if source != PauseSourceGlobal {
+	if source != PauseSourceGlobal && source != PauseSourceEstop {
 		return nil, true, nil
 	}
 	advanced := false
@@ -8047,10 +8054,14 @@ func (a *RunActor) systemPauseGate(ctx context.Context) (*SystemPauseResp, error
 
 // normalizePauseSource maps an empty or unknown source to a manual pause.
 func normalizePauseSource(source string) string {
-	if strings.EqualFold(strings.TrimSpace(source), PauseSourceGlobal) {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case PauseSourceGlobal:
 		return PauseSourceGlobal
+	case PauseSourceEstop:
+		return PauseSourceEstop
+	default:
+		return PauseSourceManual
 	}
-	return PauseSourceManual
 }
 
 // effectivePauseSource returns the persisted provenance, deriving manual for legacy paused runs
@@ -8071,7 +8082,7 @@ func canGlobalPause(st persistedRunState) bool {
 	if isTerminalRunStatus(st.Status) || st.Status == RunStatusDeleting {
 		return false
 	}
-	if st.ManualPaused && st.PauseSource != PauseSourceGlobal {
+	if st.ManualPaused && st.PauseSource != PauseSourceGlobal && st.PauseSource != PauseSourceEstop {
 		return false
 	}
 	if st.PauseSource == PauseSourceManual {
@@ -8138,13 +8149,18 @@ func (a *RunActor) applyPauseIntentLocked(st *persistedRunState, req *PauseRunRe
 	// deadline, a re-entrant pause keeps it unless the caller supplies a new value, and the forced
 	// path never leaves a deadline behind.
 	applyPauseGraceDeadline(a, st, req, force, prev, freshGen)
-	if force {
+	estop := source == PauseSourceEstop
+	if force && !estop {
 		st.ForcePause = true
 	}
 	if prev != RunStatusPausing && prev != RunStatusPaused {
 		st.PausedAt = a.opts.Clock()
 	}
 
+	// An emergency stop is noncooperative: it never waits for a graceful hand-in and never
+	// cancels attempts (which would make them terminal and unrecoverable). It fences the active
+	// attempt through PauseTask with EstopGeneration, letting the normal PendingRelease path
+	// retire the registry lease and a later SystemResume recover from the last checkpoint.
 	var toPause []string
 	var toCancel []cancelMergeAction
 	for canon, rec := range st.Nodes {
@@ -8172,7 +8188,7 @@ func (a *RunActor) applyPauseIntentLocked(st *persistedRunState, req *PauseRunRe
 		return toPause, toCancel
 	}
 	st.Status = RunStatusPaused
-	if force {
+	if force && !estop {
 		st.ForcePause = false
 	}
 	return toPause, toCancel
@@ -8289,7 +8305,7 @@ func pauseForceMergeActions(st *persistedRunState, reason string) []cancelMergeA
 // publish a PAUSED run whose node records still look alive.
 func (a *RunActor) executePausingTickActions(ctx context.Context, st persistedRunState, tick pausingTickActions) (persistedRunState, error) {
 	if tick.force {
-		pauseErr := a.pauseWorkers(ctx, st.RunID, tick.forceNodes, true, "pause_grace_expired")
+		pauseErr := a.pauseWorkers(ctx, st.RunID, tick.forceNodes, true, 0, "pause_grace_expired")
 		if len(tick.forceMerges) > 0 && a.opts.MergeController != nil {
 			a.forcePauseMerges(ctx, tick.forceMerges)
 		}
@@ -8308,12 +8324,20 @@ func (a *RunActor) executePausingTickActions(ctx context.Context, st persistedRu
 		a.syncOperatorAndEvents(ctx, cur)
 		return cur, pauseErr
 	}
-	return st, a.pauseWorkers(ctx, st.RunID, tick.resendNodes, false, "pause_resend")
+	estopGen := uint64(0)
+	if st.PauseSource == PauseSourceEstop {
+		estopGen = st.AppliedSystemGeneration
+		if estopGen == 0 {
+			estopGen = 1
+		}
+	}
+	return st, a.pauseWorkers(ctx, st.RunID, tick.resendNodes, false, estopGen, "pause_resend")
 }
 
 // pauseWorkers asks every collected worker host to hand in its work. The RPC is idempotent, so a
-// repeated pause re-sends it, and a forced pause aborts the container instead.
-func (a *RunActor) pauseWorkers(ctx context.Context, runID string, toPause []string, force bool, reason string) error {
+// repeated pause re-sends it, and a forced pause aborts the container instead. A non-zero
+// estopGen issues a fenced E-Stop pause (never a cancel) so the attempt stays recoverable.
+func (a *RunActor) pauseWorkers(ctx context.Context, runID string, toPause []string, force bool, estopGen uint64, reason string) error {
 	_ = runID
 	bridge := a.nibBridge()
 	if bridge == nil {
@@ -8322,12 +8346,12 @@ func (a *RunActor) pauseWorkers(ctx context.Context, runID string, toPause []str
 		}
 		return nil
 	}
-	return a.pauseNibTasks(ctx, bridge, toPause, force, reason)
+	return a.pauseNibTasks(ctx, bridge, toPause, force, estopGen, reason)
 }
 
 // pauseNibTasks advances each task's ControlVersion and issues PauseTask/CancelTask through nib,
 // folding every accepted outcome into the matching node record.
-func (a *RunActor) pauseNibTasks(ctx context.Context, bridge *NibTaskBridge, toPause []string, force bool, reason string) error {
+func (a *RunActor) pauseNibTasks(ctx context.Context, bridge *NibTaskBridge, toPause []string, force bool, estopGen uint64, reason string) error {
 	targets, err := a.advanceNibControlTargets(ctx, toPause)
 	if err != nil {
 		return err
@@ -8338,13 +8362,20 @@ func (a *RunActor) pauseNibTasks(ctx context.Context, bridge *NibTaskBridge, toP
 		var status model.TaskStatus
 		var accepted bool
 		var callErr error
-		if force {
+		switch {
+		case estopGen > 0:
+			resp, pErr := bridge.PauseForEstop(stepCtx, target.taskID, target.generation, target.controlVersion, estopGen, reason)
+			callErr = pErr
+			if resp != nil {
+				status, accepted = resp.Status, resp.Accepted
+			}
+		case force:
 			resp, cErr := bridge.Cancel(stepCtx, target.taskID, target.generation, target.controlVersion, reason)
 			callErr = cErr
 			if resp != nil {
 				status, accepted = resp.Status, resp.Accepted
 			}
-		} else {
+		default:
 			resp, pErr := bridge.Pause(stepCtx, target.taskID, target.generation, target.controlVersion, reason)
 			callErr = pErr
 			if resp != nil {
@@ -8361,7 +8392,7 @@ func (a *RunActor) pauseNibTasks(ctx context.Context, bridge *NibTaskBridge, toP
 		if !accepted {
 			continue
 		}
-		if fErr := a.foldNibPauseOutcome(ctx, target, status, force); fErr != nil && firstErr == nil {
+		if fErr := a.foldNibPauseOutcome(ctx, target, status, force && estopGen == 0); fErr != nil && firstErr == nil {
 			firstErr = fErr
 		}
 	}
@@ -8402,7 +8433,7 @@ func (a *RunActor) pauseSupersededResume(ctx context.Context, canon string) erro
 	}
 	if getErr == nil && snapshot != nil && snapshot.Found &&
 		snapshot.Status != model.TaskStatusPaused && !snapshot.Status.IsTerminal() {
-		return a.pauseNibTasks(ctx, bridge, []string{canon}, force, "superseded_resume")
+		return a.pauseNibTasks(ctx, bridge, []string{canon}, force, 0, "superseded_resume")
 	}
 	return a.foldSupersededResumePaused(ctx, canon, taskID, generation)
 }
@@ -8593,7 +8624,7 @@ func (a *RunActor) ResumeRun(ctx context.Context, req *ResumeRunReq) (*ResumeRun
 		return queuedResp, nil
 	}
 
-	waitingWorkers := a.applyResumeReducerLockedWithMode(&st, source == PauseSourceGlobal)
+	waitingWorkers := a.applyResumeReducerLockedWithMode(&st, source == PauseSourceGlobal || source == PauseSourceEstop)
 	if err := a.saveStateLocked(ctx, st); err != nil {
 		a.mu.Unlock()
 		return nil, err
@@ -8639,7 +8670,7 @@ func (a *RunActor) ResumeRun(ctx context.Context, req *ResumeRunReq) (*ResumeRun
 // rejectManualResumeWhilePaused returns a system-paused response when a manual resume runs while
 // the durable global pause lock is active. Global resumes bypass the gate.
 func (a *RunActor) rejectManualResumeWhilePaused(ctx context.Context, source string) (*ResumeRunResp, error) {
-	if source == PauseSourceGlobal {
+	if source == PauseSourceGlobal || source == PauseSourceEstop {
 		return nil, nil
 	}
 	gateResp, gateErr := a.systemPauseGate(ctx)
@@ -8664,7 +8695,7 @@ func (a *RunActor) prepareGlobalResumeLocked(
 	source string,
 	gen uint64,
 ) (*ResumeRunResp, bool, error) {
-	if source != PauseSourceGlobal {
+	if source != PauseSourceGlobal && source != PauseSourceEstop {
 		return nil, false, nil
 	}
 	globalGen := gen > 0
@@ -8739,7 +8770,7 @@ func canGlobalResume(st persistedRunState) bool {
 	if !st.ManualPaused {
 		return false
 	}
-	return st.PauseSource == PauseSourceGlobal
+	return st.PauseSource == PauseSourceGlobal || st.PauseSource == PauseSourceEstop
 }
 
 // loadResumeStateLocked loads the Run and rejects states that can never be resumed.

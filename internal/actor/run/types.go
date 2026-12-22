@@ -817,6 +817,9 @@ type WebhookTrapObservationResp struct {
 const (
 	PauseSourceManual = "manual"
 	PauseSourceGlobal = "global"
+	// PauseSourceEstop marks runs force-killed by a global emergency stop. A global resume clears
+	// estop-paused runs too, while manual pauses always stay untouched.
+	PauseSourceEstop = "estop"
 )
 
 // PauseRunReq transitions a Run into PAUSING (running sessions are asked to hand in their work)
@@ -928,6 +931,7 @@ type SystemPauseTransition struct {
 // SystemPauseState is the durable global pause lock persisted in OperatorActor state.
 type SystemPauseState struct {
 	Paused       bool      `json:"paused"`
+	EStop        bool      `json:"estop,omitempty"`
 	Reason       string    `json:"reason,omitempty"`
 	GraceSeconds *int      `json:"grace_seconds,omitempty"`
 	Immediate    bool      `json:"immediate,omitempty"`
@@ -941,6 +945,44 @@ type SystemPauseState struct {
 	Revision uint64 `json:"revision,omitempty"`
 	// Transition carries the latest transition progress and survives restarts.
 	Transition *SystemPauseTransition `json:"transition,omitempty"`
+	// WorkerEstop carries the durable generation-scoped worker fan-out outcome so a dashboard
+	// reload or CLI status read still sees unreachable workers and killed leases.
+	WorkerEstop *WorkerEstopOutcomes `json:"worker_estop,omitempty"`
+}
+
+// Worker E-Stop status values surfaced by SystemPauseResp.WorkerEstopStatus.
+const (
+	WorkerEstopStatusPending         = "pending"
+	WorkerEstopStatusConfirmed       = "confirmed"
+	WorkerEstopStatusUnreachable     = "unreachable"
+	WorkerEstopStatusDiscoveryFailed = "discovery_failed"
+)
+
+// WorkerEstopOutcomes is the durable, generation-scoped result of the E-Stop worker fan-out.
+type WorkerEstopOutcomes struct {
+	Generation         uint64           `json:"generation,omitempty"`
+	DiscoveryFailed    bool             `json:"discovery_failed,omitempty"`
+	DiscoveryError     string           `json:"discovery_error,omitempty"`
+	WorkerAcks         []WorkerEstopAck `json:"worker_acks,omitempty"`
+	UnreachableWorkers []string         `json:"unreachable_workers,omitempty"`
+	KilledLeases       int              `json:"killed_leases,omitempty"`
+	ReportedAt         time.Time        `json:"reported_at,omitempty"`
+}
+
+// RecordWorkerEstopOutcomesReq reports the generation-scoped worker fan-out outcome to the
+// authoritative OperatorActor state. A stale generation is ignored.
+type RecordWorkerEstopOutcomesReq struct {
+	Generation         uint64           `json:"generation"`
+	DiscoveryFailed    bool             `json:"discovery_failed,omitempty"`
+	DiscoveryError     string           `json:"discovery_error,omitempty"`
+	WorkerAcks         []WorkerEstopAck `json:"worker_acks,omitempty"`
+	UnreachableWorkers []string         `json:"unreachable_workers,omitempty"`
+	KilledLeases       int              `json:"killed_leases,omitempty"`
+}
+
+// RecordWorkerEstopOutcomesResp reports the resulting global pause summary.
+type RecordWorkerEstopOutcomesResp struct {
+	Summary *SystemPauseResp `json:"summary,omitempty"`
 }
 
 // RecordSystemTransitionResultReq reports the outcome of applying one global transition target.
@@ -1029,18 +1071,46 @@ type SystemPauseReq struct {
 // globally paused Runs.
 type SystemResumeReq struct{}
 
+// SystemEmergencyStopReq requests the global emergency stop. E-Stop immediately commits the
+// durable global lock with estop provenance, fences all scheduling admission leases, and asks the
+// control plane to hard-kill every worker workload without cooperative pause or checkpoints.
+type SystemEmergencyStopReq struct {
+	Reason string `json:"reason,omitempty"`
+}
+
+// WorkerEstopAck is one worker's acknowledgement of an emergency-stop hard-kill request.
+type WorkerEstopAck struct {
+	WorkerAppID   string   `json:"worker_app_id"`
+	ProcessID     string   `json:"process_id,omitempty"`
+	KilledLeases  int      `json:"killed_leases"`
+	KilledTaskIDs []string `json:"killed_task_ids,omitempty"`
+	Error         string   `json:"error,omitempty"`
+}
+
 // SystemPauseResp reports the durable global pause status plus the derived per-provenance counts.
 type SystemPauseResp struct {
-	Paused            bool              `json:"paused"`
-	Reason            string            `json:"reason,omitempty"`
-	GraceSeconds      *int              `json:"grace_seconds,omitempty"`
-	Immediate         bool              `json:"immediate,omitempty"`
-	PausedAt          *time.Time        `json:"paused_at,omitempty"`
-	UpdatedAt         time.Time         `json:"updated_at,omitempty"`
-	GlobalPausedCount int               `json:"global_paused_count"`
-	ManualPausedCount int               `json:"manual_paused_count"`
-	AffectedRunIDs    []string          `json:"affected_run_ids"`
-	FailedRuns        map[string]string `json:"failed_runs"`
+	Paused             bool              `json:"paused"`
+	EStop              bool              `json:"estop"`
+	PauseSource        string            `json:"pause_source,omitempty"`
+	KilledLeases       int               `json:"killed_leases,omitempty"`
+	WorkerAcks         []WorkerEstopAck  `json:"worker_acks"`
+	UnreachableWorkers []string          `json:"unreachable_workers"`
+	// WorkerEstopStatus distinguishes a confirmed zero fan-out from an unreachable worker or a
+	// failed worker enumeration. WorkerDiscoveryError carries the enumeration failure detail.
+	WorkerEstopStatus    string `json:"worker_estop_status,omitempty"`
+	WorkerDiscoveryError string `json:"worker_discovery_error,omitempty"`
+	// RegistryLatchError is set when the durable registry reconnect latch could not yet be
+	// reconciled to the authoritative generation.
+	RegistryLatchError string `json:"registry_latch_error,omitempty"`
+	Reason             string            `json:"reason,omitempty"`
+	GraceSeconds       *int              `json:"grace_seconds,omitempty"`
+	Immediate          bool              `json:"immediate,omitempty"`
+	PausedAt           *time.Time        `json:"paused_at,omitempty"`
+	UpdatedAt          time.Time         `json:"updated_at,omitempty"`
+	GlobalPausedCount  int               `json:"global_paused_count"`
+	ManualPausedCount  int               `json:"manual_paused_count"`
+	AffectedRunIDs     []string          `json:"affected_run_ids"`
+	FailedRuns         map[string]string `json:"failed_runs"`
 	// Generation is the monotonic system intent generation used by clients to reject stale
 	// status snapshots that arrive after a newer WebSocket event.
 	Generation uint64 `json:"generation,omitempty"`
@@ -1086,6 +1156,12 @@ func (r SystemPauseResp) MarshalJSON() ([]byte, error) {
 	}
 	if r.QueuedRunIDs == nil {
 		r.QueuedRunIDs = []string{}
+	}
+	if r.WorkerAcks == nil {
+		r.WorkerAcks = []WorkerEstopAck{}
+	}
+	if r.UnreachableWorkers == nil {
+		r.UnreachableWorkers = []string{}
 	}
 	return json.Marshal(alias(r))
 }
@@ -1485,7 +1561,9 @@ type OperatorClientStub struct {
 	GetSystemPause               func(context.Context, *GetSystemPauseReq) (*SystemPauseResp, error)
 	SystemPause                  func(context.Context, *SystemPauseReq) (*SystemPauseResp, error)
 	SystemResume                 func(context.Context, *SystemResumeReq) (*SystemPauseResp, error)
+	SystemEmergencyStop          func(context.Context, *SystemEmergencyStopReq) (*SystemPauseResp, error)
 	RecordSystemTransitionResult func(context.Context, *RecordSystemTransitionResultReq) (*RecordSystemTransitionResultResp, error)
+	RecordWorkerEstopOutcomes    func(context.Context, *RecordWorkerEstopOutcomesReq) (*RecordWorkerEstopOutcomesResp, error)
 	BeginSchedulingAdmission     func(context.Context, *BeginSchedulingAdmissionReq) (*BeginSchedulingAdmissionResp, error)
 	EndSchedulingAdmission       func(context.Context, *EndSchedulingAdmissionReq) (*EndSchedulingAdmissionResp, error)
 }

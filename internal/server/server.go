@@ -201,6 +201,24 @@ type Server struct {
 	internalSvc         common.Service
 	appTokenValue       atomic.Value
 
+	// registryLatch* cache the last (generation, enabled) successfully reconciled to the durable
+	// ProcessRegistry E-Stop latch so ordinary status polls do not rewrite it; a failed reconcile
+	// clears the flag so the next status read retries from the authoritative Operator generation.
+	registryLatchMu         sync.Mutex
+	registryLatchGen        uint64
+	registryLatchEnabled    bool
+	registryLatchReconciled bool
+
+	// registryLatchLoop* own the background reconciler and durable retry lifecycle so a registry
+	// latch write that failed during an outage is retried until it succeeds or is superseded, and
+	// server shutdown never leaks retry goroutines.
+	registryLatchLoopMu     sync.Mutex
+	registryLatchLoopCtx    context.Context
+	registryLatchLoopCancel context.CancelFunc
+	registryLatchRetryMu    sync.Mutex
+	registryLatchRetryGen   uint64
+	registryLatchRetryStop  context.CancelFunc
+
 	// mcpQuotaMu serializes the fuse check *and* the slot reservation so two concurrent MCP tool
 	// calls cannot both slip under the same active-run limit.
 	//
@@ -417,6 +435,7 @@ func (s *Server) mountAuthedRunRoutes(authed chi.Router) {
 	authed.Post("/runs/{run_id}/resume", s.handleResumeRun)
 	authed.Get("/system/pause", s.handleGetSystemPause)
 	authed.Post("/system/pause", s.handleSystemPause)
+	authed.Post("/system/emergency-stop", s.handleSystemEmergencyStop)
 	authed.Post("/system/resume", s.handleSystemResume)
 	authed.Delete("/runs/{run_id}", s.handleDeleteRun)
 	authed.Post("/runs/{run_id}/artifacts/{artifact_id}/preview-ticket", s.handleMintPreviewTicket)
@@ -840,6 +859,7 @@ func (s *Server) startPublicLocked(ctx context.Context) error {
 	s.boardDeliveryClosed = false
 	s.boardDeliveryMu.Unlock()
 	s.startNibTaskEventBridgeLocked()
+	s.startRegistryLatchReconciler()
 	return nil
 }
 
@@ -910,6 +930,7 @@ func (s *Server) StopPublic(ctx context.Context) error {
 		}
 	}
 	s.stopNibBoardDeliveryRetries()
+	s.stopRegistryLatchReconciler()
 	return errors.Join(errs...)
 }
 
@@ -925,6 +946,7 @@ func (s *Server) Stop(ctx context.Context) error {
 		s.hub.Close()
 		s.closeMCP()
 		s.stopNibBoardDeliveryRetries()
+		s.stopRegistryLatchReconciler()
 		return nil
 	}
 	pubHTTP := s.publicHTTP
@@ -961,6 +983,7 @@ func (s *Server) Stop(ctx context.Context) error {
 		}
 	}
 	s.stopNibBoardDeliveryRetries()
+	s.stopRegistryLatchReconciler()
 
 	if hasInternal && internalSvc != nil {
 		if err := internalSvc.Stop(); err != nil {

@@ -416,6 +416,37 @@ func (m *SidecarManager) CleanupAll() {
 	}
 }
 
+// SnapshotCleanup captures the exact sidecar slots that exist at E-Stop time and returns a
+// cleanup closure that shuts down only those slots. Slots created after Resume are never
+// touched, even if an older E-Stop's phase-two cleanup was blocked on teardown.
+func (m *SidecarManager) SnapshotCleanup() func() {
+	if m == nil {
+		return nil
+	}
+	type slotRef struct {
+		key  string
+		slot *sidecarSlot
+	}
+	m.mu.Lock()
+	refs := make([]slotRef, 0, len(m.nodes))
+	for key, slot := range m.nodes {
+		refs = append(refs, slotRef{key: key, slot: slot})
+	}
+	m.mu.Unlock()
+	return func() {
+		for _, ref := range refs {
+			m.mu.Lock()
+			if m.nodes[ref.key] != ref.slot {
+				m.mu.Unlock()
+				continue
+			}
+			delete(m.nodes, ref.key)
+			m.mu.Unlock()
+			m.shutdownSlot(ref.slot)
+		}
+	}
+}
+
 func normalizeSidecarRequestRole(role string) (string, error) {
 	role = strings.ToLower(strings.TrimSpace(role))
 	if role != "" && role != "work" && role != "qc" {

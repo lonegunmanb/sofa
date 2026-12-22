@@ -23,6 +23,9 @@ func Complete(st *State, req *tasktypes.CompleteTaskReq, now time.Time) (Complet
 	if verdict, reason := requireActiveFence(st.Task, req.Generation, req.Attempt, req.LeaseID); verdict != "" {
 		return CompleteStale, &tasktypes.CompleteTaskResp{Reason: reason}, nil
 	}
+	if st.Task.EstopGeneration > 0 {
+		return CompleteStale, &tasktypes.CompleteTaskResp{Reason: "attempt fenced by global emergency stop"}, nil
+	}
 	if st.Task.Status.IsTerminal() || st.Task.Status == model.TaskStatusPausing ||
 		st.Task.Status == model.TaskStatusPaused || isWaiting(st.Task.Status) ||
 		st.Task.Status == model.TaskStatusQueued || st.Task.Status == model.TaskStatusClaiming {

@@ -293,7 +293,7 @@ func newOpenerFromClientConfigOptions(cfg *plugin.ClientConfig, appendSanitizers
 	if err != nil {
 		return nil, err
 	}
-	return &GRPCClientOpener{
+	opener := &GRPCClientOpener{
 		pluginClient:     started.client,
 		addr:             started.addr,
 		rpcClientV2:      started.rpcClientV2,
@@ -307,7 +307,9 @@ func newOpenerFromClientConfigOptions(cfg *plugin.ClientConfig, appendSanitizers
 		buildConfig: func() (*plugin.ClientConfig, error) {
 			return cloneClientConfig(template), nil
 		},
-	}, nil
+	}
+	registerOwnedOpener(opener)
+	return opener, nil
 }
 
 // RPCClientV2 returns the current raw v2 harness client, or nil for closed openers.
@@ -348,6 +350,29 @@ func stopOwnedPlugin(
 	}
 	if client != nil {
 		client.Kill()
+	}
+	removeOwnedSocket(socketDir, socketPath)
+}
+
+// closeOwnedPluginGracefully gives an already-running plugin a chance to shut down through
+// go-plugin before force-stopping it. Emergency stop uses emergencyKillProcessTree instead and
+// never waits for this path.
+func closeOwnedPluginGracefully(
+	client *plugin.Client,
+	socketDir, socketPath string,
+	procCancel context.CancelFunc,
+	forceStop func(context.Context) error,
+) {
+	if client != nil {
+		client.Kill()
+	}
+	if procCancel != nil {
+		procCancel()
+	}
+	if forceStop != nil {
+		stopCtx, cancel := context.WithTimeout(context.Background(), forceStopTimeout)
+		_ = forceStop(stopCtx)
+		cancel()
 	}
 	removeOwnedSocket(socketDir, socketPath)
 }
@@ -628,15 +653,34 @@ func prepareClientConfigForLaunch(
 		return nil, launchResources{}, err
 	}
 	var resources launchResources
-	if goruntime.GOOS != "windows" && clientCfg.RunnerFunc == nil && clientCfg.Cmd != nil {
-		dir, err := createPluginSocketDirWithBudget(pluginSocketDirMaxLen)
-		if err != nil {
-			return nil, launchResources{}, fmt.Errorf("create plugin socket dir: %w", err)
+	if clientCfg.RunnerFunc == nil && clientCfg.Cmd != nil {
+		if goruntime.GOOS != "windows" {
+			// go-plugin creates plugin-dirXXXX under UnixSocketConfig.TempDir when a RunnerFunc is
+			// used, so budget the extra path bytes.
+			dir, err := createPluginSocketDirWithBudget(runnerSocketDirMaxLen)
+			if err != nil {
+				return nil, launchResources{}, fmt.Errorf("create plugin socket dir: %w", err)
+			}
+			resources.socketDir = dir
+			// A private socket directory per owned launch guarantees a crashed plugin's Unix socket
+			// is removed with the directory instead of leaking in a shared TMPDIR.
+			clientCfg.UnixSocketConfig = &plugin.UnixSocketConfig{TempDir: dir}
 		}
-		resources.socketDir = dir
-		// A private socket directory per owned launch guarantees a crashed plugin's Unix socket
-		// is removed with the directory instead of leaking in a shared TMPDIR.
-		clientCfg.Cmd.Env = setEnvEntry(clientCfg.Cmd.Env, plugin.EnvUnixSocketDir, dir)
+		// Install a process-group-aware host runner so emergency stop can SIGKILL the harness
+		// process tree immediately instead of go-plugin's single-process default cmdrunner.
+		// go-plugin forbids Cmd and RunnerFunc together, so capture the prepared host command
+		// and merge the env/stdio go-plugin populates on the placeholder command.
+		hostCmd := clientCfg.Cmd
+		clientCfg.Cmd = nil
+		clientCfg.RunnerFunc = func(l hclog.Logger, cmd *exec.Cmd, _ string) (pluginrunner.Runner, error) {
+			if cmd != nil {
+				hostCmd.Env = append(hostCmd.Env, cmd.Env...)
+				if cmd.Stdin != nil {
+					hostCmd.Stdin = cmd.Stdin
+				}
+			}
+			return NewHostSubprocessRunner(l, hostCmd)
+		}
 	}
 	if goruntime.GOOS != "windows" && ownRunnerSocket && clientCfg.RunnerFunc != nil {
 		// go-plugin nests plugin-dirXXXX/pluginXXXX under TempDir when a runner factory is used,
@@ -692,18 +736,6 @@ func createPluginSocketDirWithBudget(maxSocketDirLen int) (string, error) {
 		return "", err
 	}
 	return "", errors.New("plugin socket directory path is too long")
-}
-
-func setEnvEntry(env []string, key, value string) []string {
-	prefix := key + "="
-	out := make([]string, 0, len(env)+1)
-	for _, entry := range env {
-		if strings.HasPrefix(entry, prefix) {
-			continue
-		}
-		out = append(out, entry)
-	}
-	return append(out, prefix+value)
 }
 
 func clampStartTimeout(ctx context.Context, cfg *plugin.ClientConfig) {
@@ -1102,32 +1134,31 @@ func (o *GRPCClientOpener) Close() error {
 	gate <- struct{}{}
 	defer func() { <-gate }()
 	o.mu.Lock()
+	if o.closed {
+		o.mu.Unlock()
+		return nil
+	}
 	client := o.pluginClient
 	socketDir := o.socketDir
 	socketPath := o.socketPath
 	procCancel := o.procCancel
 	forceStop := o.forceStop
-	o.pluginClient = nil
 	o.addr = nil
 	o.rpcClientV2 = nil
 	o.socketDir = ""
 	o.socketPath = ""
-	o.procCancel = nil
-	o.forceStop = nil
 	o.closed = true
 	o.mu.Unlock()
-	if client != nil {
-		client.Kill()
-	}
-	if procCancel != nil {
-		procCancel()
-	}
-	if forceStop != nil {
-		stopCtx, cancel := context.WithTimeout(context.Background(), forceStopTimeout)
-		_ = forceStop(stopCtx)
-		cancel()
-	}
-	removeOwnedSocket(socketDir, socketPath)
+	// Keep the opener registered, and keep pluginClient/procCancel/forceStop discoverable,
+	// until graceful teardown finishes. Otherwise an E-Stop arriving during task cancellation
+	// could snapshot an empty registry and miss a still-running harness process tree.
+	closeOwnedPluginGracefully(client, socketDir, socketPath, procCancel, forceStop)
+	o.mu.Lock()
+	o.pluginClient = nil
+	o.procCancel = nil
+	o.forceStop = nil
+	o.mu.Unlock()
+	unregisterOwnedOpener(o)
 	return nil
 }
 

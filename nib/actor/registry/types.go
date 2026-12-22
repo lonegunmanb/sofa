@@ -340,6 +340,31 @@ type HeartbeatResp struct {
 	// TaintsKnown reports whether Taints is authoritative for this process_id. It is false only
 	// for an unknown process_id.
 	TaintsKnown bool `json:"taints_known"`
+	// EmergencyStop tells every worker that answered a heartbeat that the control plane's
+	// global E-Stop latch is active and residual local workloads must be self-cleaned.
+	EmergencyStop       bool   `json:"emergency_stop,omitempty"`
+	EmergencyStopReason string `json:"emergency_stop_reason,omitempty"`
+	// EmergencyStopGeneration is the authoritative Operator epoch of the latch so a worker can
+	// distinguish a fresh E-Stop from a stale/duplicate heartbeat and re-clean after a resume.
+	EmergencyStopGeneration uint64 `json:"emergency_stop_generation,omitempty"`
+}
+
+// SetEmergencyStopReq toggles the registry's global E-Stop latch propagated via heartbeats.
+// Generation fences stale writes: an older Operator transition must never overwrite a newer one.
+type SetEmergencyStopReq struct {
+	Enabled    bool   `json:"enabled"`
+	Reason     string `json:"reason,omitempty"`
+	Generation uint64 `json:"generation,omitempty"`
+}
+
+// SetEmergencyStopResp confirms the persisted E-Stop latch.
+type SetEmergencyStopResp struct {
+	Enabled    bool   `json:"enabled"`
+	Reason     string `json:"reason,omitempty"`
+	Generation uint64 `json:"generation,omitempty"`
+	// Stale reports that the request generation was older than the persisted latch and was
+	// ignored; Enabled/Reason/Generation reflect the retained authoritative latch.
+	Stale bool `json:"stale,omitempty"`
 }
 
 // ReportSuspectReq marks a healthy worker as SUSPECT immediately after a dispatch failure.

@@ -331,6 +331,80 @@ func printSystemPauseSummary(w io.Writer, resp *run.SystemPauseResp) {
 	}
 }
 
+func newEstopCommand(opts Options) *cobra.Command {
+	var (
+		cf     clientFlags
+		reason string
+	)
+	cmd := &cobra.Command{
+		Use:   "estop",
+		Short: "Emergency stop: immediately hard-kill all worker workloads without checkpointing",
+		Args:  usageArgs(cobra.NoArgs),
+		RunE: func(command *cobra.Command, _ []string) error {
+			client, err := newAPIClient(cf, opts)
+			if err != nil {
+				return err
+			}
+			return runSystemEmergencyStop(command, client, reason)
+		},
+	}
+	bindClientFlags(cmd, &cf)
+	cmd.Flags().StringVar(&reason, "reason", "", "optional human-readable reason for the emergency stop")
+	return cmd
+}
+
+func runSystemEmergencyStop(command *cobra.Command, client *apiClient, reason string) error {
+	body := map[string]any{}
+	if strings.TrimSpace(reason) != "" {
+		body["reason"] = strings.TrimSpace(reason)
+	}
+	var resp run.SystemPauseResp
+	if err := client.doJSON(command.Context(), http.MethodPost, "/api/v1/system/emergency-stop", body, &resp); err != nil {
+		return err
+	}
+	printEmergencyStopSummary(command.OutOrStdout(), &resp)
+	return nil
+}
+
+func printEmergencyStopSummary(w io.Writer, resp *run.SystemPauseResp) {
+	_, _ = fmt.Fprintf(w, "System E-Stop estop=%v paused=%v killed_leases=%d\n",
+		resp.EStop, resp.Paused, resp.KilledLeases)
+	if strings.TrimSpace(resp.Reason) != "" {
+		_, _ = fmt.Fprintf(w, "Reason: %s\n", resp.Reason)
+	}
+	if len(resp.AffectedRunIDs) > 0 {
+		_, _ = fmt.Fprintf(w, "Affected runs: %s\n", strings.Join(resp.AffectedRunIDs, ", "))
+	}
+	if len(resp.WorkerAcks) > 0 {
+		_, _ = fmt.Fprintln(w, "Worker acks:")
+		for _, ack := range resp.WorkerAcks {
+			_, _ = fmt.Fprintf(w, "  %s: killed_leases=%d\n", ack.WorkerAppID, ack.KilledLeases)
+		}
+	}
+	if strings.TrimSpace(resp.RegistryLatchError) != "" {
+		_, _ = fmt.Fprintf(w, "Registry reconnect latch pending: %s\n", resp.RegistryLatchError)
+	}
+	if resp.WorkerEstopStatus == run.WorkerEstopStatusDiscoveryFailed {
+		detail := strings.TrimSpace(resp.WorkerDiscoveryError)
+		if detail == "" {
+			detail = "worker discovery unavailable"
+		}
+		_, _ = fmt.Fprintf(w, "Worker slots UNCONFIRMED (discovery failed): %s\n", detail)
+		return
+	}
+	if len(resp.UnreachableWorkers) > 0 {
+		_, _ = fmt.Fprintf(w, "Unreachable workers (%d): %s\n",
+			len(resp.UnreachableWorkers), strings.Join(resp.UnreachableWorkers, ", "))
+		_, _ = fmt.Fprintln(w, "Slot-zero not confirmed for unreachable workers; they will self-clean on reconnect")
+		return
+	}
+	if resp.WorkerEstopStatus == run.WorkerEstopStatusConfirmed {
+		_, _ = fmt.Fprintln(w, "All worker slots confirmed zero")
+		return
+	}
+	_, _ = fmt.Fprintln(w, "Worker slot state unconfirmed (worker outcomes pending)")
+}
+
 func newResumeCommand(opts Options) *cobra.Command {
 	var (
 		cf  clientFlags

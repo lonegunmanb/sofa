@@ -24,6 +24,7 @@ func Project(st State, req tasktypes.GetTaskReq) *tasktypes.GetTaskResp {
 		ProcessID:         rec.ProcessID,
 		AppID:             rec.AppID,
 		ManualPaused:      rec.ManualPaused,
+		EstopGeneration:   rec.EstopGeneration,
 		CheckpointDigest:  rec.CheckpointDigest,
 		CheckpointBlobKey: rec.CheckpointBlobKey,
 		ControlVersion:    rec.AppliedControlVersion,

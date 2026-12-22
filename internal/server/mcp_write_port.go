@@ -309,6 +309,34 @@ func (s *Server) MCPSystemResume(ctx context.Context) (*run.SystemPauseResp, err
 	if err != nil {
 		return nil, mcpBackendError(err)
 	}
+	var generation uint64
+	if resp != nil {
+		generation = resp.Generation
+	}
+	s.reconcileRegistryEmergencyStop(ctx, false, "", generation, resp)
+	s.publishSystemPauseChanged(resp)
+	return resp, nil
+}
+
+// MCPSystemEmergencyStop commits the durable global E-Stop lock and fans out the harness-first
+// hard kill to every registered worker.
+func (s *Server) MCPSystemEmergencyStop(ctx context.Context, q mcpserver.SystemEmergencyStopQuery) (*run.SystemPauseResp, error) {
+	if s.cfg.Backend == nil {
+		return nil, errors.New("server backend unavailable")
+	}
+	reason := strings.TrimSpace(q.Reason)
+	resp, err := s.cfg.Backend.SystemEmergencyStop(ctx, &run.SystemEmergencyStopReq{Reason: reason})
+	if err != nil {
+		return nil, mcpBackendError(err)
+	}
+	if resp != nil && resp.ErrorCode != "" {
+		return nil, errors.New(resp.ErrorMessage)
+	}
+	if resp == nil {
+		resp = &run.SystemPauseResp{}
+	}
+	s.reconcileRegistryEmergencyStop(ctx, true, reason, resp.Generation, resp)
+	s.fanOutEmergencyStop(ctx, reason, resp.Generation, resp)
 	s.publishSystemPauseChanged(resp)
 	return resp, nil
 }

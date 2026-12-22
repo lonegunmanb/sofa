@@ -123,6 +123,11 @@ func (s *Server) handleGetSystemPause(w http.ResponseWriter, r *http.Request) {
 		decodeRunBackendError(w, err)
 		return
 	}
+	// Reconcile the durable registry latch from the authoritative Operator generation so a latch
+	// write that failed during an outage is repaired on the next status read or dashboard reload.
+	if resp != nil && resp.Generation > 0 {
+		s.reconcileRegistryEmergencyStop(r.Context(), resp.EStop && resp.Paused, resp.Reason, resp.Generation, resp)
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -168,6 +173,11 @@ func (s *Server) handleSystemResume(w http.ResponseWriter, r *http.Request) {
 		decodeRunBackendError(w, err)
 		return
 	}
+	var generation uint64
+	if resp != nil {
+		generation = resp.Generation
+	}
+	s.reconcileRegistryEmergencyStop(r.Context(), false, "", generation, resp)
 	s.publishSystemPauseChanged(resp)
 	writeJSON(w, http.StatusOK, resp)
 }

@@ -179,6 +179,21 @@ export async function systemResume(): Promise<SystemPauseState> {
   return apiJSON<SystemPauseState>('/api/v1/system/resume', { method: 'POST' })
 }
 
+/**
+ * Emergency Stop: immediately force-kills all worker workloads harness-first without checkpointing
+ * and latches a durable global E-Stop lock until explicit `systemResume()`.
+ */
+export async function systemEmergencyStop(reason?: string): Promise<SystemPauseState> {
+  const body: Record<string, string> = {}
+  if (reason?.trim()) {
+    body.reason = reason.trim()
+  }
+  return apiJSON<SystemPauseState>('/api/v1/system/emergency-stop', {
+    method: 'POST',
+    body: JSON.stringify(body)
+  })
+}
+
 /** `queued` means the run is still `PAUSING` and will resume once it settles. */
 export async function resumeRun(runId: string): Promise<{ queued: boolean }> {
   const resp = await apiJSON<{ queued?: boolean }>(

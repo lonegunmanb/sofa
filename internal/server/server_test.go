@@ -41,6 +41,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
+	nibworker "github.com/lonegunmanb/sofa/nib/worker"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
@@ -66,11 +67,28 @@ type memBackend struct {
 	resumeCalls    []string
 	resumeQueued   bool
 	// resumeErr / resumeResp inject a late RunActor refusal after the resume preflight passed.
-	resumeErr     error
-	resumeResp    *run.ResumeRunResp
-	systemPause   *run.SystemPauseState
-	systemPauses  []run.SystemPauseReq
-	systemResumes int
+	resumeErr        error
+	resumeResp       *run.ResumeRunResp
+	systemPause      *run.SystemPauseState
+	systemPauses     []run.SystemPauseReq
+	systemResumes    int
+	systemGeneration uint64
+	// E-Stop worker fan-out and registry latch test hooks.
+	estopWorkerAcks          map[string]*nibworker.EmergencyStopResp
+	estopWorkerErrs          map[string]error
+	estopWorkerHook          func(ctx context.Context, appID string)
+	estopWorkerCalls         []string
+	estopWorkerGenerations   []uint64
+	registryEstopCalls       []bool
+	registryEstopGenerations []uint64
+	registryEstopReason      string
+	registryEstopErr         error
+	registryEstopFailures    int
+	registryEstopHook        func(enabled bool, generation uint64)
+	registryEstopApplied     bool
+	registryEstopAppliedGen  uint64
+	registryEstopAppliedOn   bool
+	recordedEstopOutcomes    []run.RecordWorkerEstopOutcomesReq
 	// systemPauseStatusCalls/systemPauseStatusHook/systemPauseStatusErr model a durable pause
 	// committed (or becoming unreadable) between an admission preflight and its late re-check.
 	systemPauseStatusCalls int
@@ -411,17 +429,143 @@ func (b *memBackend) SystemPause(_ context.Context, req *run.SystemPauseReq) (*r
 	return b.buildSystemPauseRespLocked(affected, nil), nil
 }
 
+func (b *memBackend) SystemEmergencyStop(_ context.Context, req *run.SystemEmergencyStopReq) (*run.SystemPauseResp, error) {
+	if req == nil {
+		req = &run.SystemEmergencyStopReq{}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := time.Now().UTC()
+	b.systemGeneration++
+	lock := &run.SystemPauseState{
+		Paused:     true,
+		EStop:      true,
+		Generation: b.systemGeneration,
+		Reason:     req.Reason,
+		Immediate:  true,
+		PausedAt:   now,
+		UpdatedAt:  now,
+	}
+	if b.systemPause != nil && b.systemPause.Paused && !b.systemPause.PausedAt.IsZero() {
+		lock.PausedAt = b.systemPause.PausedAt
+	}
+	b.systemPause = lock
+	affected := make([]string, 0)
+	for id, st := range b.runs {
+		if memIsTerminal(st.Status) {
+			continue
+		}
+		if st.ManualPaused && st.PauseSource != run.PauseSourceGlobal && st.PauseSource != run.PauseSourceEstop {
+			continue
+		}
+		st.ManualPaused = true
+		st.PauseSource = run.PauseSourceEstop
+		st.Status = run.RunStatusPaused
+		if sum, exists := b.runSummaries[id]; exists {
+			sum.Status = st.Status
+			sum.PauseSource = run.PauseSourceEstop
+			b.runSummaries[id] = sum
+		}
+		affected = append(affected, id)
+	}
+	sort.Strings(affected)
+	return b.buildSystemPauseRespLocked(affected, nil), nil
+}
+
+func (b *memBackend) DispatchWorkerEmergencyStop(ctx context.Context, appID string, req *nibworker.EmergencyStopReq) (*nibworker.EmergencyStopResp, error) {
+	b.mu.Lock()
+	b.estopWorkerCalls = append(b.estopWorkerCalls, appID)
+	var generation uint64
+	if req != nil {
+		generation = req.Generation
+	}
+	b.estopWorkerGenerations = append(b.estopWorkerGenerations, generation)
+	hook := b.estopWorkerHook
+	ack := b.estopWorkerAcks[appID]
+	err := b.estopWorkerErrs[appID]
+	b.mu.Unlock()
+	if hook != nil {
+		hook(ctx, appID)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err != nil {
+		return nil, err
+	}
+	if ack != nil {
+		cp := *ack
+		return &cp, nil
+	}
+	return &nibworker.EmergencyStopResp{Accepted: true, ProcessID: "proc-" + appID}, nil
+}
+
+func (b *memBackend) SetRegistryEmergencyStop(_ context.Context, enabled bool, reason string, generation uint64) error {
+	b.mu.Lock()
+	b.registryEstopCalls = append(b.registryEstopCalls, enabled)
+	b.registryEstopGenerations = append(b.registryEstopGenerations, generation)
+	hook := b.registryEstopHook
+	b.mu.Unlock()
+	if hook != nil {
+		hook(enabled, generation)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.registryEstopFailures > 0 {
+		b.registryEstopFailures--
+		return errors.New("registry actor unavailable")
+	}
+	if b.registryEstopErr != nil {
+		return b.registryEstopErr
+	}
+	if b.registryEstopApplied && generation != 0 {
+		if generation < b.registryEstopAppliedGen || (generation == b.registryEstopAppliedGen && enabled != b.registryEstopAppliedOn) {
+			return fmt.Errorf("%w: generation %d (applied %d)", server.ErrRegistryEmergencyStopStale, generation, b.registryEstopAppliedGen)
+		}
+	}
+	if generation != 0 {
+		b.registryEstopApplied = true
+		b.registryEstopAppliedGen = generation
+		b.registryEstopAppliedOn = enabled
+	}
+	b.registryEstopReason = reason
+	return nil
+}
+
+func (b *memBackend) RecordWorkerEstopOutcomes(_ context.Context, req *run.RecordWorkerEstopOutcomesReq) (*run.RecordWorkerEstopOutcomesResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if req == nil {
+		return &run.RecordWorkerEstopOutcomesResp{Summary: b.buildSystemPauseRespLocked(nil, nil)}, nil
+	}
+	b.recordedEstopOutcomes = append(b.recordedEstopOutcomes, *req)
+	sp := b.systemPause
+	if sp != nil && sp.Paused && sp.EStop && req.Generation != 0 && req.Generation == sp.Generation {
+		sp.WorkerEstop = &run.WorkerEstopOutcomes{
+			Generation:         req.Generation,
+			DiscoveryFailed:    req.DiscoveryFailed,
+			DiscoveryError:     req.DiscoveryError,
+			WorkerAcks:         append([]run.WorkerEstopAck(nil), req.WorkerAcks...),
+			UnreachableWorkers: append([]string(nil), req.UnreachableWorkers...),
+			KilledLeases:       req.KilledLeases,
+			ReportedAt:         time.Now().UTC(),
+		}
+	}
+	return &run.RecordWorkerEstopOutcomesResp{Summary: b.buildSystemPauseRespLocked(nil, nil)}, nil
+}
+
 func (b *memBackend) SystemResume(_ context.Context, _ *run.SystemResumeReq) (*run.SystemPauseResp, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.systemResumes++
+	b.systemGeneration++
 	b.systemPause = nil
 	resumed := make([]string, 0)
 	for id, st := range b.runs {
-		if st.PauseSource != run.PauseSourceGlobal || memIsTerminal(st.Status) {
+		if (st.PauseSource != run.PauseSourceGlobal && st.PauseSource != run.PauseSourceEstop) || memIsTerminal(st.Status) {
 			continue
 		}
-		if st.ManualPaused && st.PauseSource != run.PauseSourceGlobal {
+		if st.ManualPaused && st.PauseSource != run.PauseSourceGlobal && st.PauseSource != run.PauseSourceEstop {
 			continue
 		}
 		st.ManualPaused = false
@@ -439,9 +583,14 @@ func (b *memBackend) SystemResume(_ context.Context, _ *run.SystemResumeReq) (*r
 }
 
 func (b *memBackend) buildSystemPauseRespLocked(affected, resumed []string) *run.SystemPauseResp {
-	resp := &run.SystemPauseResp{AffectedRunIDs: affected, ResumedRunIDs: resumed}
+	resp := &run.SystemPauseResp{AffectedRunIDs: affected, ResumedRunIDs: resumed, Generation: b.systemGeneration}
 	if sp := b.systemPause; sp != nil && sp.Paused {
 		resp.Paused = true
+		resp.EStop = sp.EStop
+		resp.Generation = sp.Generation
+		if sp.EStop {
+			resp.PauseSource = run.PauseSourceEstop
+		}
 		resp.Reason = sp.Reason
 		resp.GraceSeconds = sp.GraceSeconds
 		resp.Immediate = sp.Immediate
@@ -450,12 +599,30 @@ func (b *memBackend) buildSystemPauseRespLocked(affected, resumed []string) *run
 			at := sp.PausedAt
 			resp.PausedAt = &at
 		}
+		if sp.EStop {
+			if sp.WorkerEstop == nil || sp.WorkerEstop.Generation != sp.Generation {
+				resp.WorkerEstopStatus = run.WorkerEstopStatusPending
+			} else {
+				resp.KilledLeases = sp.WorkerEstop.KilledLeases
+				resp.WorkerAcks = append([]run.WorkerEstopAck(nil), sp.WorkerEstop.WorkerAcks...)
+				resp.UnreachableWorkers = append([]string(nil), sp.WorkerEstop.UnreachableWorkers...)
+				resp.WorkerDiscoveryError = sp.WorkerEstop.DiscoveryError
+				switch {
+				case sp.WorkerEstop.DiscoveryFailed:
+					resp.WorkerEstopStatus = run.WorkerEstopStatusDiscoveryFailed
+				case len(sp.WorkerEstop.UnreachableWorkers) > 0:
+					resp.WorkerEstopStatus = run.WorkerEstopStatusUnreachable
+				default:
+					resp.WorkerEstopStatus = run.WorkerEstopStatusConfirmed
+				}
+			}
+		}
 	}
 	for _, st := range b.runs {
 		if memIsTerminal(st.Status) || !st.ManualPaused {
 			continue
 		}
-		if st.PauseSource == run.PauseSourceGlobal {
+		if st.PauseSource == run.PauseSourceGlobal || st.PauseSource == run.PauseSourceEstop {
 			resp.GlobalPausedCount++
 		} else {
 			resp.ManualPausedCount++

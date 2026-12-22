@@ -241,11 +241,15 @@ type ResumeTaskResp struct {
 }
 
 // PauseTaskReq requests a cooperative pause of an active task.
+// EstopGeneration is non-zero for a global E-Stop pause: the task records a
+// durable fence that rejects late checkpoint/completion writes from the attempt
+// that was active when the stop committed.
 type PauseTaskReq struct {
-	TaskID         string `json:"task_id"`
-	Generation     uint64 `json:"generation"`
-	ControlVersion uint64 `json:"control_version"`
-	Reason         string `json:"reason,omitempty"`
+	TaskID          string `json:"task_id"`
+	Generation      uint64 `json:"generation"`
+	ControlVersion  uint64 `json:"control_version"`
+	Reason          string `json:"reason,omitempty"`
+	EstopGeneration uint64 `json:"estop_generation,omitempty"`
 }
 
 // PauseTaskResp reports the pause convergence verdict.
@@ -347,6 +351,7 @@ type GetTaskResp struct {
 	ProcessID         string           `json:"process_id,omitempty"`
 	AppID             string           `json:"app_id,omitempty"`
 	ManualPaused      bool             `json:"manual_paused,omitempty"`
+	EstopGeneration   uint64           `json:"estop_generation,omitempty"`
 	CheckpointSeq     uint64           `json:"checkpoint_seq,omitempty"`
 	CheckpointDigest  string           `json:"checkpoint_digest,omitempty"`
 	CheckpointBlobKey string           `json:"checkpoint_blob_key,omitempty"`

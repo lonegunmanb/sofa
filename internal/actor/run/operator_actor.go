@@ -189,6 +189,17 @@ func (a *OperatorActor) UpsertRun(ctx context.Context, req *UpsertRunReq) (*Upse
 		}
 		summary = merged
 	}
+	// An active RunActor that has not yet observed the emergency stop may still project a
+	// running/paused summary. Preserve the durable estop fence until an explicit SystemResume.
+	if existing, ok := st.Runs[runID]; ok && existing.PauseSource == PauseSourceEstop &&
+		existing.ManualPaused && st.SystemPause != nil && st.SystemPause.Paused && st.SystemPause.EStop &&
+		!isTerminalSummaryStatus(summary.Status) {
+		summary.ManualPaused = true
+		summary.PauseSource = PauseSourceEstop
+		summary.Status = RunStatusPaused
+		summary.ResumeQueued = false
+		summary.ResumeQueuedSource = ""
+	}
 	if summary.CreatedAt.IsZero() {
 		summary.CreatedAt = now
 	}

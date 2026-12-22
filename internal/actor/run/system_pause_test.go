@@ -154,7 +154,8 @@ func (f *fakeSystemRunController) ResumeRun(ctx context.Context, runID string, r
 		source = run.PauseSourceManual
 	}
 	if source == run.PauseSourceGlobal {
-		if item.status == run.RunStatusFailed || !item.manualPaused || item.pauseSource != run.PauseSourceGlobal {
+		estopPaused := item.pauseSource == run.PauseSourceEstop
+		if item.status == run.RunStatusFailed || !item.manualPaused || (item.pauseSource != run.PauseSourceGlobal && !estopPaused) {
 			return &run.ResumeRunResp{
 				RunID:       runID,
 				Status:      item.status,
@@ -362,6 +363,68 @@ func TestOperatorActor_SystemPauseResume_ManualIsolationAndRestart(t *testing.T)
 	assert.Equal(t, 1, again.ManualPausedCount)
 }
 
+func TestOperatorActor_SystemEmergencyStop_NoCooperativePauseAndRestart(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+	sm := newMemoryStateManager()
+	ctrl := &fakeSystemRunController{runs: map[string]*fakeSystemRun{
+		"run-a": {status: run.RunStatusPaused, manualPaused: true, pauseSource: run.PauseSourceManual},
+		"run-b": {status: run.RunStatusRunning},
+		"run-c": {status: run.RunStatusFailed},
+		"run-d": {status: run.RunStatusSucceeded},
+	}}
+	op := newSystemPauseOperator(sm, ctrl, now)
+	upsertSystemSummary(t, op, run.RunSummary{RunID: "run-a", Status: run.RunStatusPaused, ManualPaused: true, PauseSource: run.PauseSourceManual})
+	upsertSystemSummary(t, op, run.RunSummary{RunID: "run-b", Status: run.RunStatusRunning})
+	upsertSystemSummary(t, op, run.RunSummary{RunID: "run-c", Status: run.RunStatusFailed})
+	upsertSystemSummary(t, op, run.RunSummary{RunID: "run-d", Status: run.RunStatusSucceeded})
+
+	resp, err := op.SystemEmergencyStop(ctx, &run.SystemEmergencyStopReq{Reason: "runaway tokens"})
+	require.NoError(t, err)
+	assert.True(t, resp.EStop)
+	assert.Equal(t, run.PauseSourceEstop, resp.PauseSource)
+	assert.True(t, resp.Immediate)
+	assert.Equal(t, []string{"run-b"}, resp.AffectedRunIDs)
+	// E-Stop is noncooperative (no waiting for a graceful hand-in), but it MUST still park the
+	// authoritative RunActor through the durable pending transition so worker leases retire and
+	// resume can recover from the last checkpoint.
+	require.Eventually(t, func() bool {
+		calls := ctrl.pauseCallsSnapshot()
+		snapshot := ctrl.stateOf("run-b")
+		return len(calls) == 1 && calls[0] == "run-b" &&
+			snapshot.status == run.RunStatusPaused &&
+			snapshot.pauseSource == run.PauseSourceEstop &&
+			snapshot.manualPaused
+	}, 2*time.Second, 5*time.Millisecond)
+	assert.Equal(t, 1, resp.GlobalPausedCount)
+	assert.Equal(t, 1, resp.ManualPausedCount)
+
+	restarted := newSystemPauseOperator(sm, ctrl, now.Add(time.Minute))
+	status, err := restarted.GetSystemPause(ctx, &run.GetSystemPauseReq{})
+	require.NoError(t, err)
+	assert.True(t, status.Paused)
+	assert.True(t, status.EStop, "E-Stop latch must survive server restart")
+	assert.Equal(t, run.PauseSourceEstop, status.PauseSource)
+	assert.Equal(t, 1, status.GlobalPausedCount)
+	assert.Equal(t, 1, status.ManualPausedCount)
+
+	resumeResp, err := restarted.SystemResume(ctx, &run.SystemResumeReq{})
+	require.NoError(t, err)
+	assert.False(t, resumeResp.Paused)
+	assert.False(t, resumeResp.EStop)
+	require.Eventually(t, func() bool {
+		return len(ctrl.resumeCallsSnapshot()) > 0
+	}, 2*time.Second, 5*time.Millisecond)
+	assert.True(t, ctrl.stateOf("run-a").manualPaused, "manual pause must be preserved across E-Stop resume")
+	assert.Equal(t, run.PauseSourceManual, ctrl.stateOf("run-a").pauseSource)
+	require.Eventually(t, func() bool {
+		snapshot := ctrl.stateOf("run-b")
+		return snapshot.status == run.RunStatusRunning && snapshot.pauseSource == "" && !snapshot.manualPaused
+	}, 2*time.Second, 5*time.Millisecond)
+	assert.Equal(t, run.RunStatusFailed, ctrl.stateOf("run-c").status)
+	assert.Equal(t, run.RunStatusSucceeded, ctrl.stateOf("run-d").status)
+}
+
 func TestOperatorActor_SystemPause_RejectsInvalidGrace(t *testing.T) {
 	ctx := context.Background()
 	sm := newMemoryStateManager()
@@ -373,4 +436,143 @@ func TestOperatorActor_SystemPause_RejectsInvalidGrace(t *testing.T) {
 	status, err := op.GetSystemPause(ctx, &run.GetSystemPauseReq{})
 	require.NoError(t, err)
 	assert.False(t, status.Paused)
+}
+
+func TestOperatorActor_RecordWorkerEstopOutcomes_PersistsAndIgnoresStaleGeneration(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	sm := newMemoryStateManager()
+	ctrl := &fakeSystemRunController{runs: map[string]*fakeSystemRun{
+		"run-a": {status: run.RunStatusRunning},
+	}}
+	op := newSystemPauseOperator(sm, ctrl, now)
+	upsertSystemSummary(t, op, run.RunSummary{RunID: "run-a", Status: run.RunStatusRunning})
+
+	estop, err := op.SystemEmergencyStop(ctx, &run.SystemEmergencyStopReq{Reason: "estop"})
+	require.NoError(t, err)
+	require.NotZero(t, estop.Generation)
+	assert.Equal(t, run.WorkerEstopStatusPending, estop.WorkerEstopStatus)
+
+	stale, err := op.RecordWorkerEstopOutcomes(ctx, &run.RecordWorkerEstopOutcomesReq{
+		Generation:         estop.Generation + 10,
+		UnreachableWorkers: []string{"stale-worker"},
+		KilledLeases:       99,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, run.WorkerEstopStatusPending, stale.Summary.WorkerEstopStatus,
+		"outcomes from a different generation must not be applied")
+
+	recorded, err := op.RecordWorkerEstopOutcomes(ctx, &run.RecordWorkerEstopOutcomesReq{
+		Generation: estop.Generation,
+		WorkerAcks: []run.WorkerEstopAck{
+			{WorkerAppID: "worker-b", KilledLeases: 1},
+			{WorkerAppID: "worker-a", KilledLeases: 2},
+		},
+		UnreachableWorkers: []string{"worker-c"},
+		KilledLeases:       3,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, run.WorkerEstopStatusUnreachable, recorded.Summary.WorkerEstopStatus)
+	assert.Equal(t, 3, recorded.Summary.KilledLeases)
+	require.Len(t, recorded.Summary.WorkerAcks, 2)
+	assert.Equal(t, "worker-a", recorded.Summary.WorkerAcks[0].WorkerAppID)
+	assert.Equal(t, []string{"worker-c"}, recorded.Summary.UnreachableWorkers)
+
+	restarted := newSystemPauseOperator(sm, ctrl, now.Add(time.Minute))
+	status, err := restarted.GetSystemPause(ctx, &run.GetSystemPauseReq{})
+	require.NoError(t, err)
+	assert.Equal(t, estop.Generation, status.Generation)
+	assert.Equal(t, run.WorkerEstopStatusUnreachable, status.WorkerEstopStatus,
+		"generation-scoped worker outcomes must survive actor restart/reload")
+	assert.Equal(t, 3, status.KilledLeases)
+	assert.Equal(t, []string{"worker-c"}, status.UnreachableWorkers)
+
+	staleAfter, err := restarted.RecordWorkerEstopOutcomes(ctx, &run.RecordWorkerEstopOutcomesReq{
+		Generation:         estop.Generation - 1,
+		DiscoveryFailed:    true,
+		DiscoveryError:     "stale",
+		UnreachableWorkers: []string{"stale-worker"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, run.WorkerEstopStatusUnreachable, staleAfter.Summary.WorkerEstopStatus)
+	assert.Equal(t, 3, staleAfter.Summary.KilledLeases)
+}
+
+func TestOperatorActor_RecordWorkerEstopOutcomes_MergesDuplicatesAndPreservesConfirmedKills(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 23, 1, 0, 0, 0, time.UTC)
+	sm := newMemoryStateManager()
+	op := newSystemPauseOperator(sm, &fakeSystemRunController{runs: map[string]*fakeSystemRun{}}, now)
+
+	estop, err := op.SystemEmergencyStop(ctx, &run.SystemEmergencyStopReq{Reason: "duplicate merge"})
+	require.NoError(t, err)
+	require.NotZero(t, estop.Generation)
+
+	first, err := op.RecordWorkerEstopOutcomes(ctx, &run.RecordWorkerEstopOutcomesReq{
+		Generation: estop.Generation,
+		WorkerAcks: []run.WorkerEstopAck{
+			{WorkerAppID: "worker-a", ProcessID: "p-a", KilledLeases: 2, KilledTaskIDs: []string{"task-1", "task-2"}},
+		},
+		UnreachableWorkers: []string{"worker-c"},
+		KilledLeases:       2,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, run.WorkerEstopStatusUnreachable, first.Summary.WorkerEstopStatus)
+	assert.Equal(t, 2, first.Summary.KilledLeases)
+	require.Len(t, first.Summary.WorkerAcks, 1)
+	assert.Equal(t, 2, first.Summary.WorkerAcks[0].KilledLeases)
+
+	duplicate, err := op.RecordWorkerEstopOutcomes(ctx, &run.RecordWorkerEstopOutcomesReq{
+		Generation: estop.Generation,
+		WorkerAcks: []run.WorkerEstopAck{
+			{WorkerAppID: "worker-a", ProcessID: "p-a", KilledLeases: 0},
+		},
+		UnreachableWorkers: []string{},
+		KilledLeases:       0,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 2, duplicate.Summary.KilledLeases, "a duplicate zero-kill acknowledgement must not erase the confirmed kill count")
+	require.Len(t, duplicate.Summary.WorkerAcks, 1)
+	assert.Equal(t, 2, duplicate.Summary.WorkerAcks[0].KilledLeases)
+	assert.Equal(t, []string{"task-1", "task-2"}, duplicate.Summary.WorkerAcks[0].KilledTaskIDs)
+	assert.Equal(t, []string{"worker-c"}, duplicate.Summary.UnreachableWorkers)
+	assert.Equal(t, run.WorkerEstopStatusUnreachable, duplicate.Summary.WorkerEstopStatus)
+
+	discoveryFailure, err := op.RecordWorkerEstopOutcomes(ctx, &run.RecordWorkerEstopOutcomesReq{
+		Generation:      estop.Generation,
+		DiscoveryFailed: true,
+		DiscoveryError:  "registry unavailable on retry",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 2, discoveryFailure.Summary.KilledLeases, "a transient discovery failure on retry must preserve confirmed outcomes")
+	require.Len(t, discoveryFailure.Summary.WorkerAcks, 1)
+	assert.Equal(t, "worker-a", discoveryFailure.Summary.WorkerAcks[0].WorkerAppID)
+	assert.Equal(t, 2, discoveryFailure.Summary.WorkerAcks[0].KilledLeases)
+	assert.Equal(t, []string{"worker-c"}, discoveryFailure.Summary.UnreachableWorkers)
+	assert.Equal(t, run.WorkerEstopStatusUnreachable, discoveryFailure.Summary.WorkerEstopStatus)
+
+	merged, err := op.RecordWorkerEstopOutcomes(ctx, &run.RecordWorkerEstopOutcomesReq{
+		Generation: estop.Generation,
+		WorkerAcks: []run.WorkerEstopAck{
+			{WorkerAppID: "worker-a", KilledLeases: 1, KilledTaskIDs: []string{"task-3"}},
+			{WorkerAppID: "worker-b", ProcessID: "p-b", KilledLeases: 4},
+		},
+		KilledLeases: 5,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 6, merged.Summary.KilledLeases, "merged acknowledgements must keep the maximum per-worker kills")
+	require.Len(t, merged.Summary.WorkerAcks, 2)
+	assert.Equal(t, "worker-a", merged.Summary.WorkerAcks[0].WorkerAppID)
+	assert.Equal(t, 2, merged.Summary.WorkerAcks[0].KilledLeases)
+	assert.Equal(t, []string{"task-1", "task-2", "task-3"}, merged.Summary.WorkerAcks[0].KilledTaskIDs)
+	assert.Equal(t, "worker-b", merged.Summary.WorkerAcks[1].WorkerAppID)
+	assert.Equal(t, 4, merged.Summary.WorkerAcks[1].KilledLeases)
+	assert.Equal(t, []string{"worker-c"}, merged.Summary.UnreachableWorkers)
+
+	restarted := newSystemPauseOperator(sm, &fakeSystemRunController{runs: map[string]*fakeSystemRun{}}, now.Add(time.Minute))
+	status, err := restarted.GetSystemPause(ctx, &run.GetSystemPauseReq{})
+	require.NoError(t, err)
+	assert.Equal(t, 6, status.KilledLeases)
+	require.Len(t, status.WorkerAcks, 2)
+	assert.Equal(t, []string{"worker-c"}, status.UnreachableWorkers)
 }
