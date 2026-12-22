@@ -529,6 +529,7 @@ func TestPauseAnsweredTaskRejectedAndPausedDecisionFenceEnforced(t *testing.T) {
 			ControlVersion:    5,
 			Status:            model.TaskStatusPaused,
 			PendingDecisionID: "dec-7",
+			DecisionAnswer:    json.RawMessage(`"approve"`),
 		}, nil
 	}
 	rec = doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks/t1/resume", testAPIToken,
@@ -542,6 +543,28 @@ func TestPauseAnsweredTaskRejectedAndPausedDecisionFenceEnforced(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Len(t, tasks.resumes, 1)
 	assert.Equal(t, "dec-7", tasks.resumes[0].DecisionID)
+}
+
+func TestIssue162ResumePausedTaskWithUnansweredPendingDecision(t *testing.T) {
+	tasks := &fakeTaskClient{}
+	tasks.getFn = func(context.Context, *task.GetTaskReq) (*task.GetTaskResp, error) {
+		return &task.GetTaskResp{
+			Found:             true,
+			Generation:        2,
+			ControlVersion:    5,
+			Status:            model.TaskStatusPaused,
+			PendingDecisionID: "dec-stale-unanswered",
+		}, nil
+	}
+	srv := newTestServer(t, server.Config{Tasks: tasks})
+	h := srv.PublicHandler()
+
+	rec := doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks/t1/resume", testAPIToken,
+		map[string]any{"decision_id": "", "control_version": 6}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Len(t, tasks.resumes, 1)
+	assert.Equal(t, "", tasks.resumes[0].DecisionID)
+	assert.Equal(t, uint64(6), tasks.resumes[0].ControlVersion)
 }
 
 func TestResumePausedTaskAndMissingTask(t *testing.T) {

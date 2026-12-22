@@ -270,8 +270,9 @@ func (s *Server) handleResumeTask(w http.ResponseWriter, r *http.Request) {
 	if req.Generation == 0 {
 		req.Generation = snap.Generation
 	}
-	if (snap.Status == clientTaskStatusDecisionAnswered || snap.PendingDecisionID != "") &&
-		(req.DecisionID == "" || req.DecisionID != snap.PendingDecisionID) {
+	needsDecision := snap.Status == clientTaskStatusDecisionAnswered ||
+		(snap.PendingDecisionID != "" && len(snap.DecisionAnswer) > 0)
+	if needsDecision && (req.DecisionID == "" || req.DecisionID != snap.PendingDecisionID) {
 		writeAPIError(w, http.StatusConflict, "DECISION_ID_MISMATCH", "decision_id must match the pending decision answer")
 		return
 	}

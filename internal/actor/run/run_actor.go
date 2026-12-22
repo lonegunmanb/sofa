@@ -8997,6 +8997,9 @@ func (a *RunActor) foldNibPauseOutcome(ctx context.Context, target nibControlTar
 		rec.ResumeInFlight = false
 		rec.NibPaused = true
 		rec.ControlVersion = target.controlVersion
+		if !rec.DecisionAnswered {
+			rec.PendingDecisionID = ""
+		}
 		if cur.ManualPaused {
 			a.settlePausedRunLocked(&cur)
 		}
@@ -9362,6 +9365,9 @@ func resumeNodeRecordWithMode(st *persistedRunState, canon string, rec *nodeStat
 	case rec.Status == StatusPaused:
 		rec.Status = StatusPending
 		rec.ErrorMessage = ""
+		if !rec.DecisionAnswered {
+			rec.PendingDecisionID = ""
+		}
 	case rec.Kind == "worker" && rec.Status == StatusWaitingHuman:
 		return true
 	}
@@ -9546,13 +9552,13 @@ func nibResumeRequestForNode(rec *nodeStateRecord) (NibResumeRequest, bool) {
 	case StatusPending:
 		// A paused node that already had its card answered stays PENDING after the resume
 		// rewind; its exact key must still fence the ResumeTask that leaves PAUSED/DECISION_ANSWERED.
+		// An unanswered stale PendingDecisionID on a PENDING node (e.g. from pausing WAITING_HUMAN
+		// before Issue #162) must not deadlock resume.
 		if rec.DecisionAnswered {
 			if strings.TrimSpace(rec.PendingDecisionID) == "" {
 				return NibResumeRequest{}, false
 			}
 			requireDecision = true
-		} else if strings.TrimSpace(rec.PendingDecisionID) != "" {
-			return NibResumeRequest{}, false
 		}
 	case StatusWaitingHuman:
 		if !rec.DecisionAnswered || strings.TrimSpace(rec.PendingDecisionID) == "" {
@@ -9629,8 +9635,7 @@ func nibResumeReplyStillApplies(rec *nodeStateRecord, req NibResumeRequest) bool
 		}
 		return rec.Status == StatusWaitingHuman || rec.Status == StatusPending
 	}
-	return rec.Status == StatusPending && !rec.DecisionAnswered &&
-		strings.TrimSpace(rec.PendingDecisionID) == ""
+	return rec.Status == StatusPending && !rec.DecisionAnswered
 }
 
 // releaseNibResumeReservation clears the in-flight marker after nib rejects a resume, without

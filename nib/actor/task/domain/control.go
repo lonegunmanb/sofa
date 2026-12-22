@@ -120,7 +120,8 @@ func resumeStatus(rec *TaskRecord, req *tasktypes.ResumeTaskReq, now time.Time) 
 	default:
 		return ResumeRejected, &tasktypes.ResumeTaskResp{Status: rec.Status, Reason: "task is not resumable"}
 	}
-	needsDecision := rec.Status == model.TaskStatusDecisionAnswered || rec.PendingDecisionID != ""
+	needsDecision := rec.Status == model.TaskStatusDecisionAnswered ||
+		(rec.PendingDecisionID != "" && len(rec.DecisionAnswer) > 0)
 	if needsDecision && (req.DecisionID == "" || req.DecisionID != rec.PendingDecisionID) {
 		return ResumeRejected, &tasktypes.ResumeTaskResp{Status: rec.Status, Reason: "decision_id does not match the pending answer"}
 	}
@@ -212,6 +213,10 @@ func pauseAlreadyPausingOrPaused(
 	now time.Time,
 ) (PauseVerdict, *tasktypes.PauseTaskResp) {
 	if rec.ManualPaused && req.ControlVersion == rec.AppliedControlVersion {
+		if len(rec.DecisionAnswer) == 0 {
+			rec.PendingDecisionID = ""
+			rec.DecisionAnswer = nil
+		}
 		if rec.Status == model.TaskStatusPausing && len(st.PendingReleases) == 0 {
 			rec.Status = model.TaskStatusPaused
 			rec.UpdatedAt = now.UTC()
@@ -228,6 +233,10 @@ func pauseAlreadyPausingOrPaused(
 	rec.RequeueAfterRelease = false
 	rec.WaitForHumanAfterRelease = false
 	rec.ManualPaused = true
+	if len(rec.DecisionAnswer) == 0 {
+		rec.PendingDecisionID = ""
+		rec.DecisionAnswer = nil
+	}
 	rec.UpdatedAt = now.UTC()
 	if rec.Status == model.TaskStatusPausing && len(st.PendingReleases) == 0 {
 		rec.Status = model.TaskStatusPaused
@@ -240,6 +249,10 @@ func applyPause(rec *TaskRecord, st *State, version uint64, now time.Time) {
 	rec.RequeueAfterRelease = false
 	rec.WaitForHumanAfterRelease = false
 	rec.ManualPaused = true
+	if len(rec.DecisionAnswer) == 0 {
+		rec.PendingDecisionID = ""
+		rec.DecisionAnswer = nil
+	}
 	rec.UpdatedAt = now.UTC()
 	if isWaiting(rec.Status) {
 		rec.Status = model.TaskStatusPaused
