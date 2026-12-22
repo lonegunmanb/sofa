@@ -606,3 +606,36 @@ func TestBuildQCRuntimeContractPromptContainerNestingIsolatedKernel(t *testing.T
 		})
 	}
 }
+
+func TestBuildQCPromptAuditDisciplineByRound(t *testing.T) {
+	t.Parallel()
+	criteria := map[string]string{
+		"correctness": "Code compiles and passes unit tests.",
+	}
+
+	t.Run("round 1 uses exhaustive single-pass audit directive", func(t *testing.T) {
+		for _, round := range []int{0, 1} {
+			prompt := buildQCPrompt(nil, "", round, criteria, nil)
+			assert.Contains(t, prompt, "Round 1 Audit Discipline (Exhaustive Single-Pass Scan):")
+			assert.Contains(t, prompt, "exhaustive single-pass audit")
+			assert.Contains(t, prompt, "never stop scanning early")
+			assert.NotContains(t, prompt, "Round 2+ Audit Discipline (Convergence & Regression Verification):")
+			assert.NotContains(t, prompt, "Do NOT open new blockers on untouched code")
+		}
+	})
+
+	t.Run("round 2+ uses convergence and regression verification directive", func(t *testing.T) {
+		for _, round := range []int{2, 3, 5} {
+			prompt := buildQCPrompt(nil, "", round, criteria, nil)
+			assert.Contains(t, prompt, "Round 2+ Audit Discipline (Convergence & Regression Verification):")
+			assert.Contains(t, prompt, "convergence & regression verification round")
+			assert.Contains(t, prompt, "verifying whether previously opened blockers are fixed")
+			assert.Contains(t, prompt, "genuine regressions")
+			assert.Contains(t, prompt, "Do NOT open new blockers on untouched code")
+			assert.Contains(t, prompt, "security vulnerability, data corruption/loss, panic/crash, or deadlock/fencing bypass")
+			assert.Contains(t, prompt, "`nit`/`suggestion`")
+			assert.NotContains(t, prompt, "Round 1 Audit Discipline (Exhaustive Single-Pass Scan):")
+			assert.NotContains(t, prompt, "never stop scanning early")
+		}
+	})
+}

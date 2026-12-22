@@ -1550,6 +1550,9 @@ func buildQCPrompt(redactor *redact.Redactor, explicit string, round int, criter
 	for _, k := range keys {
 		fmt.Fprintf(&b, "- %s: %s\n", k, criteria[k])
 	}
+	b.WriteString("\n")
+	b.WriteString(formatQCRoundAuditDiscipline(round))
+	b.WriteString("\n")
 	if ledger != nil {
 		open := ledger.OpenIssuesSnapshot()
 		var blockers, informational []session.QCIssue
@@ -1581,4 +1584,16 @@ func buildQCPrompt(redactor *redact.Redactor, explicit string, round int, criter
 	fmt.Fprintf(&b, "\nInspect frozen /workspace and /.sofa/artifacts, use %s to inspect the ledger, %s / %s as needed, and finish with %s.",
 		toolSofaQCListIssues, session.ToolSofaQCOpenIssues, session.ToolSofaQCResolveIssues, session.ToolSofaQCSubmitVerdict)
 	return strings.TrimSpace(b.String())
+}
+
+func formatQCRoundAuditDiscipline(round int) string {
+	if round <= 1 {
+		return "Round 1 Audit Discipline (Exhaustive Single-Pass Scan):\n" +
+			"- Conduct a thorough, exhaustive single-pass audit of all delivered changes and artifacts against every declared criterion.\n" +
+			"- Report ALL genuine blockers in Round 1 — never stop scanning early after finding the first 1-2 blockers so rework can resolve everything in one pass."
+	}
+	return "Round 2+ Audit Discipline (Convergence & Regression Verification):\n" +
+		"- This is a convergence & regression verification round. Focus strictly on: (1) verifying whether previously opened blockers are fixed, and (2) checking whether the latest rework changes introduced genuine regressions.\n" +
+		"- Do NOT open new blockers on untouched code from earlier rounds unless it is a severe production defect (security vulnerability, data corruption/loss, panic/crash, or deadlock/fencing bypass).\n" +
+		"- Newly noticed minor or esoteric edge cases on untouched code MUST be recorded as `nit`/`suggestion` (non-blocking) or omitted so rounds converge cleanly."
 }
