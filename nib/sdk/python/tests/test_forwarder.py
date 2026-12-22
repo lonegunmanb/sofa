@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import unittest
 from pathlib import Path
 
-import grpc
-import pytest
+try:
+    import grpc
+    import pytest
+except ModuleNotFoundError as exc:
+    raise unittest.SkipTest(f"optional test dependencies unavailable: {exc}") from exc
 
 from nib_harness_sdk import (
     BaseHarnessServicer,

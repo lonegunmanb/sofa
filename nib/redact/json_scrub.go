@@ -14,6 +14,7 @@ import (
 // method decodes first, scrubs decoded strings, and re-encodes valid JSON. Empty
 // or non-JSON input falls back to Scrub.
 func (r *Redactor) ScrubJSONValueOnly(raw string) string {
+	raw = strings.ToValidUTF8(raw, "\uFFFD")
 	if strings.TrimSpace(raw) == "" {
 		return r.Scrub(raw)
 	}

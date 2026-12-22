@@ -9,16 +9,20 @@ import os
 import ssl
 import sys
 import tempfile
+import unittest
 from functools import lru_cache
 from pathlib import Path
 
-import grpc
-import pytest
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, rsa
-from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
-from grpc_health.v1 import health_pb2, health_pb2_grpc
+try:
+    import grpc
+    import pytest
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec, rsa
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+    from grpc_health.v1 import health_pb2, health_pb2_grpc
+except ModuleNotFoundError as exc:
+    raise unittest.SkipTest(f"optional test dependencies unavailable: {exc}") from exc
 
 from nib_harness_sdk import (
     APP_PROTOCOL_VERSION,

@@ -4,6 +4,8 @@ import {
   qualifyHostToolName,
   ToolCategory,
 } from "./manifest";
+import { scrubSessionEvent } from "./scrub";
+import type { SecretScrubber, SessionEventRecord } from "./scrub";
 
 export class PipeChannel<T> {
   private items: T[] = [];
@@ -77,6 +79,8 @@ export interface TurnForwarderOptions {
   generateHookCallId?: () => string;
   onStartTurn?: (request: Record<string, unknown>) => void | Promise<void>;
   onError?: (err: unknown) => void;
+  scrubber?: SecretScrubber;
+  maxFieldBytes?: number;
 }
 
 export interface PreToolObservationInput {
@@ -166,6 +170,8 @@ export class TurnForwarder {
   private onStartTurn?: (request: Record<string, unknown>) => void | Promise<void>;
   private readonly onError?: (err: unknown) => void;
   private hostToolNamespace: string;
+  private scrubber?: SecretScrubber;
+  private maxFieldBytes = 0;
   private pendingCount = 0;
   private drainWaiters: Array<() => void> = [];
   private closed = false;
@@ -183,11 +189,18 @@ export class TurnForwarder {
       options.generateHookCallId ?? (() => `hook-${randomUUID()}`);
     this.onStartTurn = options.onStartTurn;
     this.onError = options.onError;
+    this.scrubber = options.scrubber;
+    this.maxFieldBytes = options.maxFieldBytes ?? 0;
     this.pump = this.runPump();
   }
 
   setHostToolNamespace(namespace?: string): void {
     this.hostToolNamespace = namespace ?? DefaultHostToolNamespace;
+  }
+
+  setEventScrubber(scrubber?: SecretScrubber, maxFieldBytes = 0): void {
+    this.scrubber = scrubber;
+    this.maxFieldBytes = maxFieldBytes;
   }
 
   setStartTurnHandler(handler: (request: Record<string, unknown>) => void | Promise<void>): void {
@@ -225,6 +238,13 @@ export class TurnForwarder {
   private enqueue(frame: ForwarderFrame): Promise<void> {
     if (this.closed) {
       return Promise.reject(new Error("TurnForwarder is closed"));
+    }
+    if (this.scrubber && frame.event) {
+      scrubSessionEvent(
+        this.scrubber,
+        frame.event as SessionEventRecord,
+        this.maxFieldBytes,
+      );
     }
     this.pendingCount += 1;
     return new Promise<void>((resolve, reject) => {

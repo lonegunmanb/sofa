@@ -70,7 +70,7 @@ func ScrubSessionEvent(scrubber Scrubber, ev *harnessv2.SessionEvent, maxFieldBy
 		name := string(field.Name())
 		switch {
 		case hasField(plainTextFields, name):
-			value := scrubber.Scrub(message.Get(field).String())
+			value := strings.ToValidUTF8(scrubber.Scrub(message.Get(field).String()), "\uFFFD")
 			if maxFieldBytes > 0 && (name != "text" || !streaming) {
 				value = truncateUTF8(value, maxFieldBytes)
 			}
@@ -126,6 +126,7 @@ func truncateUTF8(s string, maxBytes int) string {
 	if maxBytes <= 0 {
 		return ""
 	}
+	s = strings.ToValidUTF8(s, "\uFFFD")
 	if len(s) <= maxBytes {
 		return s
 	}
@@ -162,6 +163,7 @@ func ScrubJSONValueOnly(scrubber Scrubber, raw string) string {
 	if scrubber == nil {
 		return raw
 	}
+	raw = strings.ToValidUTF8(raw, "\uFFFD")
 	if strings.TrimSpace(raw) == "" {
 		return scrubber.Scrub(raw)
 	}

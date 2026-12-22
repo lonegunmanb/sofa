@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import json
+import unittest
 from types import SimpleNamespace
 
-import pytest
-from google.protobuf import descriptor as _descriptor
+try:
+    import pytest
+    from google.protobuf import descriptor as _descriptor
+except ModuleNotFoundError as exc:
+    raise unittest.SkipTest(f"optional test dependencies unavailable: {exc}") from exc
 
 from nib_harness_sdk import (
     JSON_PAYLOAD_FIELDS,
