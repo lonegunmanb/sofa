@@ -1570,6 +1570,13 @@ describe('NodeInlinePanel waiting-human default tab (issue #19)', () => {
         decision_cards: [decisionCard({ status: 'ANSWERED', selected_option: 'approve' })]
       })
     )
+    const response = {
+      accepted: true,
+      auto_resumed: true,
+      status: 'QUEUED_SLOT',
+      epoch: 2
+    }
+    apiMocks.respondDecision.mockResolvedValue(response)
 
     const wrapper = mountPanel()
     await flushPromises()
@@ -1584,6 +1591,9 @@ describe('NodeInlinePanel waiting-human default tab (issue #19)', () => {
     expect(apiMocks.respondDecision).toHaveBeenCalledWith('dec-1', {
       selected_option: 'approve'
     })
+    expect(wrapper.emitted('decision-answered')).toEqual([
+      [{ nodeAddr: 'worker.a', response }]
+    ])
     // Answering is an operator interaction with the board: the resumed node must not yank Logs
     // into view underneath the click that just answered the question.
     expect(wrapper.find('[data-testid="inline-tab-actions"]').attributes('aria-selected')).toBe(

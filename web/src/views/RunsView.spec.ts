@@ -112,6 +112,23 @@ describe('RunsView delete run', () => {
 
     expect(wrapper.text()).not.toContain('run-1')
     expect(wrapper.text()).toContain('No workflow runs found')
+    expect(wrapper.emitted('deleted')).toEqual([['run-1']])
+  })
+
+  it('does not emit deleted when the acknowledgement carries a rejection error payload', async () => {
+    apiMocks.deleteRun.mockResolvedValue({
+      deleted: false,
+      status: 'DELETING',
+      error_code: 'RUN_NOT_FOUND',
+      error_message: 'run run-1 not found'
+    })
+
+    const wrapper = await mountView([runSummary()])
+    await rowButton(wrapper, 'Delete').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('.error-banner').text()).toContain('run run-1 not found')
+    expect(wrapper.emitted('deleted')).toBeUndefined()
   })
 
   it('surfaces a failure and restores the buttons', async () => {

@@ -15,7 +15,8 @@ import type {
   LogEvent,
   NodeDetailResponse,
   PublishedArtifact,
-  RespondDecisionPayload
+  RespondDecisionPayload,
+  RespondDecisionResponse
 } from '../api/types'
 import { isHtmlArtifact, isTextPreviewableArtifact } from '../lib/artifactKind'
 import {
@@ -54,6 +55,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   (e: 'diverge', nodeAddr: string): void
   (e: 'open-reused-node', payload: { runId: string; nodeAddr: string }): void
+  (e: 'decision-answered', payload: { nodeAddr: string; response?: RespondDecisionResponse }): void
 }>()
 
 /** Diverge provenance of the current node, taken from the node detail summary. */
@@ -605,7 +607,9 @@ function bubbleTarget(entry: ConversationEntry): string {
 
 
 async function onRespond(cardId: string, payload: RespondDecisionPayload) {
-  await respondDecision(cardId, payload)
+  const response = await respondDecision(cardId, payload)
+  // Forward the typed server result so the run workspace only applies an API-confirmed status.
+  emit('decision-answered', { nodeAddr: props.nodeAddr, response })
   // Answering the question pins the board: the node may resume on this same refresh.
   tabChosenByOperator = true
   await loadDetail()

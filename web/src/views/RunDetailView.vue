@@ -17,7 +17,15 @@ import {
   resumeRun,
   type WSConnectionHandle
 } from '../api/client'
-import type { LogEvent, NodeRunSummary, NodeStatus, RunDetailResponse, RunStatus, WSEvent } from '../api/types'
+import type {
+  LogEvent,
+  NodeRunSummary,
+  NodeStatus,
+  RespondDecisionResponse,
+  RunDetailResponse,
+  RunStatus,
+  WSEvent
+} from '../api/types'
 import { logEventFromWSEvent } from '../lib/liveLog'
 import { buildRunNodeShareUrl, currentRoute, navigateTo, replaceRunNodeQuery } from '../router'
 import DagCanvas from '../components/DagCanvas.vue'
@@ -31,6 +39,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'deleted'): void
+  /** The server accepted the delete request (including the normal async DELETING reply). */
+  (e: 'delete-accepted'): void
   (e: 'back'): void
 }>()
 
@@ -300,6 +310,95 @@ function bumpExpandedNodeRefresh(nodeAddr: string) {
   if (hit) nodeRefreshSeqByAddr.value = next
 }
 
+/**
+ * Same-epoch lifecycle ordering used to keep a delayed HTTP answer response from regressing a
+ * node status that already advanced (e.g. a WebSocket `RUNNING` frame landing before the reply).
+ */
+const NODE_STATUS_RANK: Record<NodeStatus, number> = {
+  PENDING: 0,
+  QUEUED_SLOT: 1,
+  RUNNING: 2,
+  WAITING_HUMAN: 3,
+  ARMED: 3,
+  PAUSED: 3,
+  SUCCEEDED: 4,
+  FAILED: 4,
+  FALLBACK_TRIGGERED: 4
+}
+
+function nodeStatusRank(status: string | undefined): number | null {
+  if (!status) return null
+  const rank = (NODE_STATUS_RANK as Record<string, number>)[status]
+  return typeof rank === 'number' ? rank : null
+}
+
+/**
+ * The answer POST reply describes the transition observed when the server handled the request; a
+ * live WebSocket status may already be newer by the time the HTTP response reaches the browser.
+ * Treat the reply as a fallback: only apply it when the displayed node is still at the same epoch
+ * (or older) and has not moved past the status the reply describes.
+ */
+function shouldApplyDecisionResponse(
+  node: NodeRunSummary,
+  confirmedStatus: NodeStatus,
+  confirmedEpoch: number | null
+): boolean {
+  const currentEpoch =
+    typeof node.current_epoch === 'number' && Number.isFinite(node.current_epoch)
+      ? node.current_epoch
+      : null
+  if (confirmedEpoch !== null && currentEpoch !== null) {
+    if (currentEpoch > confirmedEpoch) return false
+    if (currentEpoch < confirmedEpoch) return true
+  }
+  if (node.status === confirmedStatus) return true
+  // Answering the pending card is the one same-epoch backwards rank move the panel can cause.
+  if (node.status === 'WAITING_HUMAN' && confirmedStatus === 'QUEUED_SLOT') return true
+  const currentRank = nodeStatusRank(node.status)
+  const confirmedRank = nodeStatusRank(confirmedStatus)
+  if (currentRank !== null && confirmedRank !== null && currentRank > confirmedRank) {
+    return false
+  }
+  return true
+}
+
+/**
+ * An inline panel answered a decision card. Apply the server-confirmed status/epoch when the
+ * response carries one and the displayed node has not already moved on; an accepted-without-resume
+ * reply leaves the node untouched and only refreshes the panel and run snapshot.
+ */
+function handleDecisionAnswered(
+  payload: { nodeAddr?: string; response?: RespondDecisionResponse } | string
+) {
+  const nodeAddr = typeof payload === 'string' ? payload : payload?.nodeAddr
+  if (!nodeAddr) return
+  const response = typeof payload === 'string' ? undefined : payload?.response
+  if (run.value) {
+    const confirmedStatus =
+      response?.accepted === true && typeof response.status === 'string' && response.status.trim()
+        ? (response.status as NodeStatus)
+        : null
+    if (confirmedStatus) {
+      const confirmedEpoch =
+        typeof response?.epoch === 'number' && Number.isFinite(response.epoch)
+          ? response.epoch
+          : null
+      const nodes = (run.value.nodes ?? []).map((n) => {
+        if (nodeId(n) !== nodeAddr && n.address !== nodeAddr) return n
+        if (!shouldApplyDecisionResponse(n, confirmedStatus, confirmedEpoch)) return n
+        return {
+          ...n,
+          status: confirmedStatus,
+          current_epoch: confirmedEpoch !== null ? confirmedEpoch : n.current_epoch
+        }
+      })
+      run.value = { ...run.value, nodes }
+    }
+  }
+  bumpExpandedNodeRefresh(nodeAddr)
+  scheduleRunRefresh()
+}
+
 function clearRunRefreshTimer() {
   if (runRefreshTimer === null) return
   clearTimeout(runRefreshTimer)
@@ -421,7 +520,9 @@ function handleWSEvent(ev: WSEvent) {
     return
   }
   if (changed) bumpExpandedNodeRefresh(nodeAddr)
-  if (fanOut || TERMINAL_NODE_STATUSES.has(nextStatus)) scheduleRunRefresh()
+  if (fanOut || TERMINAL_NODE_STATUSES.has(nextStatus) || nextStatus === 'QUEUED_SLOT') {
+    scheduleRunRefresh()
+  }
 }
 
 function reconnectWS() {
@@ -744,6 +845,7 @@ async function handleDelete() {
     const ack = await deleteRun(props.runId)
     if (!ack || typeof ack !== 'object') {
       // Pre-`no_wait` server answered with an empty body: cleanup already finished.
+      emit('delete-accepted')
       emit('deleted')
       return
     }
@@ -754,6 +856,9 @@ async function handleDelete() {
     if (ack.warning) {
       errorMessage.value = `Warning: ${ack.warning}`
     }
+    // The normal async reply reports `{deleted:false,status:"DELETING"}`: the run already left
+    // the pending-decision population, so refresh the shell badge without waiting for a WS frame.
+    emit('delete-accepted')
     if (ack.deleted === true) {
       emit('deleted')
       return
@@ -981,6 +1086,7 @@ const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
               :active="true"
               @diverge="openDivergeModal"
               @open-reused-node="openReusedNode"
+              @decision-answered="handleDecisionAnswered"
             />
           </template>
         </DagCanvas>
@@ -1041,6 +1147,7 @@ const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
               :active="true"
               @diverge="openDivergeModal"
               @open-reused-node="openReusedNode"
+              @decision-answered="handleDecisionAnswered"
             />
           </div>
         </section>

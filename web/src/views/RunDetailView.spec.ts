@@ -487,6 +487,253 @@ describe('RunDetailView run header and live run events (issue #17)', () => {
     wrapper.unmount()
   })
 
+  it('transitions WAITING_HUMAN -> QUEUED_SLOT immediately on a node_status event', async () => {
+    const wrapper = await mountWithRun({
+      nodes: [node('worker.a', { status: 'WAITING_HUMAN', current_epoch: 1 })]
+    })
+    const onEvent = eventHandler()
+
+    vi.useFakeTimers()
+    try {
+      onEvent({
+        topic: 'sofa.run.events',
+        node_addr: 'worker.a',
+        payload: {
+          kind: 'node_status',
+          node_addr: 'worker.a',
+          status: 'QUEUED_SLOT',
+          prior_status: 'WAITING_HUMAN',
+          epoch: 2
+        }
+      })
+      await flushPromises()
+
+      const card = wrapper.find('[data-node-addr="worker.a"]')
+      expect(card.text()).toContain('QUEUED_SLOT')
+      expect(card.text()).toContain('e2')
+
+      await vi.advanceTimersByTimeAsync(400)
+      await flushPromises()
+    } finally {
+      vi.useRealTimers()
+    }
+    // A queued slot means the run left WAITING_HUMAN, so the snapshot refreshes too.
+    expect(apiMocks.getRun).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('applies QUEUED_SLOT when an inline decision response confirms auto-resume', async () => {
+    apiMocks.getRun.mockResolvedValue(
+      runDetail({
+        run_id: RUN_ID,
+        nodes: [node('worker.a', { status: 'WAITING_HUMAN', current_epoch: 1 })]
+      })
+    )
+    const InlinePanelStub = {
+      name: 'NodeInlinePanel',
+      emits: ['decision-answered', 'diverge', 'open-reused-node'],
+      render: () => null
+    }
+    const wrapper = mount(RunDetailView, {
+      props: { runId: RUN_ID },
+      global: { stubs: { NodeInlinePanel: InlinePanelStub } }
+    })
+    await flushPromises()
+
+    const canvas = wrapper.findComponent({ name: 'DagCanvas' })
+    canvas.vm.$emit('toggle-expand', 'worker.a')
+    await flushPromises()
+
+    const panel = wrapper.findComponent({ name: 'NodeInlinePanel' })
+    expect(panel.exists()).toBe(true)
+    panel.vm.$emit('decision-answered', {
+      nodeAddr: 'worker.a',
+      response: { accepted: true, auto_resumed: true, status: 'QUEUED_SLOT', epoch: 2 }
+    })
+    await flushPromises()
+
+    const card = wrapper.find('[data-node-addr="worker.a"]')
+    expect(card.text()).toContain('QUEUED_SLOT')
+    expect(card.text()).toContain('e2')
+    wrapper.unmount()
+  })
+
+  it('preserves a newer live RUNNING status when the answer response arrives late', async () => {
+    apiMocks.getRun.mockResolvedValue(
+      runDetail({
+        run_id: RUN_ID,
+        nodes: [node('worker.a', { status: 'WAITING_HUMAN', current_epoch: 1 })]
+      })
+    )
+    const InlinePanelStub = {
+      name: 'NodeInlinePanel',
+      emits: ['decision-answered', 'diverge', 'open-reused-node'],
+      render: () => null
+    }
+    const wrapper = mount(RunDetailView, {
+      props: { runId: RUN_ID },
+      global: { stubs: { NodeInlinePanel: InlinePanelStub } }
+    })
+    await flushPromises()
+    const onEvent = eventHandler()
+
+    const canvas = wrapper.findComponent({ name: 'DagCanvas' })
+    canvas.vm.$emit('toggle-expand', 'worker.a')
+    await flushPromises()
+
+    vi.useFakeTimers()
+    try {
+      onEvent({
+        topic: 'sofa.run.events',
+        node_addr: 'worker.a',
+        payload: {
+          kind: 'node_status',
+          node_addr: 'worker.a',
+          status: 'QUEUED_SLOT',
+          prior_status: 'WAITING_HUMAN',
+          epoch: 2
+        }
+      })
+      await flushPromises()
+      onEvent({
+        topic: 'sofa.run.events',
+        node_addr: 'worker.a',
+        payload: {
+          kind: 'node_status',
+          node_addr: 'worker.a',
+          status: 'RUNNING',
+          prior_status: 'QUEUED_SLOT',
+          epoch: 2
+        }
+      })
+      await flushPromises()
+      expect(wrapper.find('[data-node-addr="worker.a"]').text()).toContain('RUNNING')
+
+      const panel = wrapper.findComponent({ name: 'NodeInlinePanel' })
+      panel.vm.$emit('decision-answered', {
+        nodeAddr: 'worker.a',
+        response: { accepted: true, auto_resumed: true, status: 'QUEUED_SLOT', epoch: 2 }
+      })
+      await flushPromises()
+
+      const card = wrapper.find('[data-node-addr="worker.a"]')
+      expect(card.text()).toContain('RUNNING')
+      expect(card.text()).not.toContain('QUEUED_SLOT')
+      expect(card.text()).toContain('e2')
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('preserves a newer WebSocket status and rejects a stale epoch after the answer response', async () => {
+    apiMocks.getRun.mockResolvedValue(
+      runDetail({
+        run_id: RUN_ID,
+        nodes: [node('worker.a', { status: 'WAITING_HUMAN', current_epoch: 1 })]
+      })
+    )
+    const InlinePanelStub = {
+      name: 'NodeInlinePanel',
+      emits: ['decision-answered', 'diverge', 'open-reused-node'],
+      render: () => null
+    }
+    const wrapper = mount(RunDetailView, {
+      props: { runId: RUN_ID },
+      global: { stubs: { NodeInlinePanel: InlinePanelStub } }
+    })
+    await flushPromises()
+    const onEvent = eventHandler()
+
+    const canvas = wrapper.findComponent({ name: 'DagCanvas' })
+    canvas.vm.$emit('toggle-expand', 'worker.a')
+    await flushPromises()
+
+    const panel = wrapper.findComponent({ name: 'NodeInlinePanel' })
+    vi.useFakeTimers()
+    try {
+      panel.vm.$emit('decision-answered', {
+        nodeAddr: 'worker.a',
+        response: { accepted: true, auto_resumed: true, status: 'QUEUED_SLOT', epoch: 2 }
+      })
+      await flushPromises()
+      expect(wrapper.find('[data-node-addr="worker.a"]').text()).toContain('QUEUED_SLOT')
+
+      onEvent({
+        topic: 'sofa.run.events',
+        node_addr: 'worker.a',
+        payload: {
+          kind: 'node_status',
+          node_addr: 'worker.a',
+          status: 'RUNNING',
+          prior_status: 'QUEUED_SLOT',
+          epoch: 2
+        }
+      })
+      await flushPromises()
+
+      // A second, older answer response must not roll the card back either.
+      panel.vm.$emit('decision-answered', {
+        nodeAddr: 'worker.a',
+        response: { accepted: true, auto_resumed: true, status: 'QUEUED_SLOT', epoch: 1 }
+      })
+      await flushPromises()
+
+      const card = wrapper.find('[data-node-addr="worker.a"]')
+      expect(card.text()).toContain('RUNNING')
+      expect(card.text()).not.toContain('QUEUED_SLOT')
+      expect(card.text()).toContain('e2')
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps WAITING_HUMAN and refreshes the snapshot when the answer did not auto-resume', async () => {
+    apiMocks.getRun.mockResolvedValue(
+      runDetail({
+        run_id: RUN_ID,
+        nodes: [node('worker.a', { status: 'WAITING_HUMAN', current_epoch: 1 })]
+      })
+    )
+    const InlinePanelStub = {
+      name: 'NodeInlinePanel',
+      emits: ['decision-answered', 'diverge', 'open-reused-node'],
+      render: () => null
+    }
+    const wrapper = mount(RunDetailView, {
+      props: { runId: RUN_ID },
+      global: { stubs: { NodeInlinePanel: InlinePanelStub } }
+    })
+    await flushPromises()
+
+    const canvas = wrapper.findComponent({ name: 'DagCanvas' })
+    canvas.vm.$emit('toggle-expand', 'worker.a')
+    await flushPromises()
+
+    const panel = wrapper.findComponent({ name: 'NodeInlinePanel' })
+    expect(panel.exists()).toBe(true)
+    vi.useFakeTimers()
+    try {
+      panel.vm.$emit('decision-answered', {
+        nodeAddr: 'worker.a',
+        response: { accepted: true, auto_resumed: false, status: 'WAITING_HUMAN', epoch: 1 }
+      })
+      await flushPromises()
+
+      const card = wrapper.find('[data-node-addr="worker.a"]')
+      expect(card.text()).toContain('WAITING_HUMAN')
+      expect(card.text()).not.toContain('QUEUED_SLOT')
+
+      await vi.advanceTimersByTimeAsync(400)
+      await flushPromises()
+    } finally {
+      vi.useRealTimers()
+    }
+    expect(apiMocks.getRun).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
   it('refreshes when a status event names an unknown dynamic slice', async () => {
     const wrapper = await mountWithRun({ nodes: [node('worker.a')] })
     const onEvent = eventHandler()

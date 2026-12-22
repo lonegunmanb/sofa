@@ -3026,6 +3026,7 @@ func (s *Server) RespondDecision(ctx context.Context, req RespondDecisionRequest
 		if err != nil {
 			return nil, err
 		}
+		s.invalidateRunCache(runID)
 		return &DecisionResolution{RunID: runID, NodeAddr: nodeAddr, Target: DecisionTargetRunTrap, Payload: resp}, nil
 	}
 
@@ -3043,6 +3044,10 @@ func (s *Server) RespondDecision(ctx context.Context, req RespondDecisionRequest
 	})
 	if err != nil {
 		return nil, err
+	}
+	s.invalidateRunCache(runID)
+	if resp != nil && resp.Accepted && resp.AutoResumed {
+		s.publishNodeStatus(runID, nodeAddr, resp.Status, resp.Epoch)
 	}
 	return &DecisionResolution{RunID: runID, NodeAddr: nodeAddr, Target: DecisionTargetNode, Payload: resp}, nil
 }
@@ -3122,7 +3127,44 @@ func (s *Server) answerNibDecision(ctx context.Context, req RespondDecisionReque
 		}
 		proxy.invalidateTask(taskID)
 	}
-	return buildNibDecisionResolution(ctx, proxy, resolved, answered, req, st, resp.Accepted, autoResumed, resumedStatus), true, nil
+	resolution := buildNibDecisionResolution(ctx, proxy, resolved, answered, req, st, resp.Accepted, autoResumed, resumedStatus)
+	s.publishNibDecisionTransition(resolution, req, *decision, autoResumed)
+	return resolution, true, nil
+}
+
+// publishNibDecisionTransition invalidates the cached run projection and, when a task decision
+// auto-resumed the node, broadcasts the resulting node_status on sofa.run.events.
+func (s *Server) publishNibDecisionTransition(
+	resolution *DecisionResolution,
+	req RespondDecisionRequest,
+	decision nibclient.Decision,
+	autoResumed bool,
+) {
+	if resolution == nil {
+		return
+	}
+	runID := strings.TrimSpace(resolution.RunID)
+	if runID == "" {
+		runID = strings.TrimSpace(req.RunID)
+	}
+	if runID == "" {
+		runID = strings.TrimSpace(decision.OwnerRef.ID)
+	}
+	if runID != "" {
+		s.invalidateRunCache(runID)
+	}
+	if !autoResumed || runID == "" {
+		return
+	}
+	payload, ok := resolution.Payload.(*run.SubmitDecisionResp)
+	if !ok || payload == nil {
+		return
+	}
+	nodeAddr := strings.TrimSpace(resolution.NodeAddr)
+	if nodeAddr == "" {
+		nodeAddr = strings.TrimSpace(req.NodeAddr)
+	}
+	s.publishNodeStatus(runID, nodeAddr, payload.Status, payload.Epoch)
 }
 
 func validateNibDecisionPreconditions(decision nibclient.Decision, st *run.GetRunStateResp) error {

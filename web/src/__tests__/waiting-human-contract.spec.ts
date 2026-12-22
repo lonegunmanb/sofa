@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import App from '../App.vue'
+import RunDetailView from '../views/RunDetailView.vue'
 import NodeInspectorDrawer from '../components/NodeInspectorDrawer.vue'
 import DecisionCardItem from '../components/DecisionCardItem.vue'
 import ArtifactTextPreview from '../components/ArtifactTextPreview.vue'
@@ -156,6 +157,43 @@ function nodeDetail(nodeAddr: string, extra: Record<string, unknown> = {}) {
     artifacts: [],
     ...extra
   }
+}
+
+function runDetail(nodes: Array<Record<string, unknown>> = []) {
+  return {
+    run_id: 'run-1',
+    namespace: 'default',
+    status: 'WAITING_HUMAN',
+    manual_paused: false,
+    created_at: '2026-11-27T10:00:00Z',
+    updated_at: '2026-11-27T10:00:00Z',
+    nodes
+  }
+}
+
+function runNode(overrides: Record<string, unknown> = {}) {
+  return {
+    address: 'worker.a',
+    canonical_address: 'worker.a',
+    kind: 'worker',
+    status: 'WAITING_HUMAN',
+    current_epoch: 1,
+    ...overrides
+  }
+}
+
+function decisionConversation() {
+  return [
+    {
+      id: 'conv-dec-1',
+      timeline_seq: 1,
+      kind: 'decision_request',
+      card_id: 'dec-1',
+      question: 'Approve the generated artifacts?',
+      epoch: 1,
+      created_at: '2026-11-27T10:00:00Z'
+    }
+  ]
 }
 
 describe('pending WAITING_HUMAN contract (real client, HTTP-boundary)', () => {
@@ -827,6 +865,353 @@ describe('pending WAITING_HUMAN contract (real client, HTTP-boundary)', () => {
     older.resolve(json({ error: 'unavailable' }, 500))
     await flushPromises()
     expect(wrapper.find('[data-testid="pending-decisions-badge"]').text()).toBe('2')
+  })
+
+  it('Issue #152: coalesces a burst of run events with a trailing refresh that settles after DELETED', async () => {
+    installDeferredFetch()
+    navigateTo('/settings')
+    const wrapper = mountTracked(App)
+    await flushPromises()
+
+    take('/api/v1/decisions').resolve(json({ decisions: [card({ card_id: 'dec-1' })] }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="pending-decisions-badge"]').text()).toBe('1')
+
+    vi.useFakeTimers()
+    try {
+      const ws = MockWebSocket.instances[0]
+      ws.emitMessage({
+        topic: 'sofa.run.events',
+        type: 'run.status',
+        run_id: 'run-1',
+        timestamp: '2026-11-27T10:00:00Z',
+        payload: { kind: 'node_status', status: 'DELETING' }
+      })
+      await flushPromises()
+      const leading = take('/api/v1/decisions')
+
+      // The DELETED frame lands inside the leading request's 300ms throttle window.
+      vi.advanceTimersByTime(50)
+      ws.emitMessage({
+        topic: 'sofa.run.events',
+        type: 'run.status',
+        run_id: 'run-1',
+        timestamp: '2026-11-27T10:00:00Z',
+        payload: { kind: 'node_status', status: 'DELETED' }
+      })
+      await flushPromises()
+      expect(inflight.filter((r) => r.url.startsWith('/api/v1/decisions'))).toHaveLength(0)
+
+      leading.resolve(json({ decisions: [card({ card_id: 'dec-1' })] }))
+      await flushPromises()
+      expect(wrapper.find('[data-testid="pending-decisions-badge"]').text()).toBe('1')
+
+      // The guaranteed trailing refresh settles on the authoritative server count.
+      await vi.advanceTimersByTimeAsync(300)
+      await flushPromises()
+      const trailing = take('/api/v1/decisions')
+      trailing.resolve(json({ decisions: [] }))
+      await flushPromises()
+      expect(wrapper.find('[data-testid="pending-decisions-badge"]').exists()).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('Issue #152: a UI delete refreshes the pending decision badge', async () => {
+    installDeferredFetch()
+    navigateTo('/runs')
+    const wrapper = mountTracked(App)
+    await flushPromises()
+
+    take('/api/v1/runs').resolve(
+      json({
+        runs: [
+          {
+            run_id: 'run-1',
+            namespace: 'default',
+            status: 'WAITING_HUMAN',
+            created_at: '2026-11-27T10:00:00Z',
+            updated_at: '2026-11-27T10:00:00Z'
+          }
+        ]
+      })
+    )
+    take('/api/v1/decisions').resolve(json({ decisions: [card({ card_id: 'dec-1' })] }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="pending-decisions-badge"]').text()).toBe('1')
+
+    const deleteButton = wrapper.findAll('button').find((btn) => btn.text() === 'Delete')
+    expect(deleteButton).toBeTruthy()
+    await deleteButton!.trigger('click')
+    await flushPromises()
+
+    const deleteRequest = inflight.find((r) => r.method === 'DELETE')
+    expect(deleteRequest).toBeTruthy()
+    deleteRequest!.resolve(json({ deleted: true, status: 'DELETED' }))
+    await flushPromises()
+
+    take('/api/v1/decisions').resolve(json({ decisions: [] }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="pending-decisions-badge"]').exists()).toBe(false)
+  })
+
+  it('QC-001: an async DELETING acknowledgment from RunDetailView refreshes the pending badge without a WS frame', async () => {
+    let countGets = 0
+    installFetch((url, init) => {
+      const method = init?.method ?? 'GET'
+      if (url === '/api/v1/runs/run-1' && method === 'GET') {
+        return json(runDetail([]))
+      }
+      if (url === '/api/v1/decisions?status=PENDING&count_only=true') {
+        countGets += 1
+        return json({ count: countGets === 1 ? 1 : 0 })
+      }
+      if (url === '/api/v1/runs/run-1?no_wait=true' && method === 'DELETE') {
+        return json({ deleted: false, status: 'DELETING' })
+      }
+      throw new Error(`unexpected request ${method} ${url}`)
+    })
+
+    navigateTo('/runs/run-1')
+    const wrapper = mountTracked(App)
+    // RunDetailView is a lazily loaded chunk in the shell, so wait for the workspace to paint.
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-testid="run-delete"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="pending-decisions-badge"]').text()).toBe('1')
+    })
+    expect(countGets).toBe(1)
+
+    const deleteButton = wrapper.find('[data-testid="run-delete"]')
+    expect(deleteButton.exists()).toBe(true)
+    await deleteButton.trigger('click')
+    await flushPromises()
+
+    // No WebSocket frame is emitted: the normal async DELETING ack alone refreshes the badge.
+    expect(countGets).toBe(2)
+    expect(wrapper.find('[data-testid="pending-decisions-badge"]').exists()).toBe(false)
+    // Async cleanup keeps the operator on the detail page (no completed-deletion navigation).
+    expect(window.location.pathname).toBe('/runs/run-1')
+  })
+
+  it('QC-002: an accepted-without-resume answer keeps WAITING_HUMAN through the real inline wiring', async () => {
+    let runGets = 0
+    let answered = false
+    installFetch((url, init) => {
+      const method = init?.method ?? 'GET'
+      if (url === '/api/v1/runs/run-1' && method === 'GET') {
+        runGets += 1
+        return json(runDetail([runNode()]))
+      }
+      if (url.startsWith('/api/v1/runs/run-1/nodes/worker.a/logs')) {
+        return rawText('')
+      }
+      if (url.startsWith('/api/v1/runs/run-1/nodes/worker.a')) {
+        return json(
+          nodeDetail('worker.a', {
+            status: 'WAITING_HUMAN',
+            current_epoch: 1,
+            summary: { address: 'worker.a', canonical_address: 'worker.a' },
+            decision_cards: [
+              answered ? card({ status: 'ANSWERED', selected_option: 'approve' }) : card()
+            ],
+            conversation: decisionConversation()
+          })
+        )
+      }
+      if (url.startsWith('/api/v1/decisions?')) {
+        return json({ count: answered ? 0 : 1 })
+      }
+      if (url === '/api/v1/decisions/dec-1/respond' && method === 'POST') {
+        answered = true
+        return json({ accepted: true, auto_resumed: false, status: 'WAITING_HUMAN', epoch: 1 })
+      }
+      throw new Error(`unexpected request ${method} ${url}`)
+    })
+
+    const wrapper = mountTracked(RunDetailView, { props: { runId: 'run-1' } })
+    await flushPromises()
+    expect(wrapper.find('[data-node-addr="worker.a"]').text()).toContain('WAITING_HUMAN')
+
+    wrapper.findComponent({ name: 'DagCanvas' }).vm.$emit('toggle-expand', 'worker.a')
+    await flushPromises()
+
+    const item = wrapper.findAllComponents(DecisionCardItem)[0]
+    expect(item.exists()).toBe(true)
+
+    vi.useFakeTimers()
+    try {
+      item.vm.$emit('respond', 'dec-1', { selected_option: 'approve' })
+      await flushPromises()
+
+      const nodeCard = wrapper.find('[data-node-addr="worker.a"]')
+      expect(nodeCard.text()).toContain('WAITING_HUMAN')
+      expect(nodeCard.text()).not.toContain('QUEUED_SLOT')
+
+      await vi.advanceTimersByTimeAsync(400)
+      await flushPromises()
+    } finally {
+      vi.useRealTimers()
+    }
+    expect(runGets).toBeGreaterThanOrEqual(2)
+  })
+
+  it('QC-002: an auto-resumed answer transitions WAITING_HUMAN -> QUEUED_SLOT with the confirmed epoch', async () => {
+    let runStatus = 'WAITING_HUMAN'
+    let runEpoch = 1
+    let answered = false
+    installFetch((url, init) => {
+      const method = init?.method ?? 'GET'
+      if (url === '/api/v1/runs/run-1' && method === 'GET') {
+        return json(runDetail([runNode({ status: runStatus, current_epoch: runEpoch })]))
+      }
+      if (url.startsWith('/api/v1/runs/run-1/nodes/worker.a/logs')) {
+        return rawText('')
+      }
+      if (url.startsWith('/api/v1/runs/run-1/nodes/worker.a')) {
+        return json(
+          nodeDetail('worker.a', {
+            status: answered ? 'QUEUED_SLOT' : 'WAITING_HUMAN',
+            current_epoch: answered ? 2 : 1,
+            summary: { address: 'worker.a', canonical_address: 'worker.a' },
+            decision_cards: [
+              answered ? card({ status: 'ANSWERED', selected_option: 'approve' }) : card()
+            ],
+            conversation: decisionConversation()
+          })
+        )
+      }
+      if (url.startsWith('/api/v1/decisions?')) {
+        return json({ count: answered ? 0 : 1 })
+      }
+      if (url === '/api/v1/decisions/dec-1/respond' && method === 'POST') {
+        answered = true
+        runStatus = 'QUEUED_SLOT'
+        runEpoch = 2
+        return json({ accepted: true, auto_resumed: true, status: 'QUEUED_SLOT', epoch: 2 })
+      }
+      throw new Error(`unexpected request ${method} ${url}`)
+    })
+
+    const wrapper = mountTracked(RunDetailView, { props: { runId: 'run-1' } })
+    await flushPromises()
+
+    wrapper.findComponent({ name: 'DagCanvas' }).vm.$emit('toggle-expand', 'worker.a')
+    await flushPromises()
+
+    const item = wrapper.findAllComponents(DecisionCardItem)[0]
+    expect(item.exists()).toBe(true)
+
+    vi.useFakeTimers()
+    try {
+      item.vm.$emit('respond', 'dec-1', { selected_option: 'approve' })
+      await flushPromises()
+
+      const nodeCard = wrapper.find('[data-node-addr="worker.a"]')
+      expect(nodeCard.text()).toContain('QUEUED_SLOT')
+      expect(nodeCard.text()).toContain('e2')
+
+      await vi.advanceTimersByTimeAsync(400)
+      await flushPromises()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('QC-001: a delayed answer response cannot overwrite a newer live RUNNING status', async () => {
+    let answered = false
+    let resolveRespond!: (resp: Response) => void
+    const respondPromise = new Promise<Response>((resolve) => {
+      resolveRespond = resolve
+    })
+    globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      if (url === '/api/v1/runs/run-1' && method === 'GET') {
+        return Promise.resolve(json(runDetail([runNode()])))
+      }
+      if (url.startsWith('/api/v1/runs/run-1/nodes/worker.a/logs')) {
+        return Promise.resolve(rawText(''))
+      }
+      if (url.startsWith('/api/v1/runs/run-1/nodes/worker.a')) {
+        return Promise.resolve(
+          json(
+            nodeDetail('worker.a', {
+              status: answered ? 'QUEUED_SLOT' : 'WAITING_HUMAN',
+              current_epoch: answered ? 2 : 1,
+              summary: { address: 'worker.a', canonical_address: 'worker.a' },
+              decision_cards: [
+                answered ? card({ status: 'ANSWERED', selected_option: 'approve' }) : card()
+              ],
+              conversation: decisionConversation()
+            })
+          )
+        )
+      }
+      if (url.startsWith('/api/v1/decisions?')) {
+        return Promise.resolve(json({ count: answered ? 0 : 1 }))
+      }
+      if (url === '/api/v1/decisions/dec-1/respond' && method === 'POST') {
+        return respondPromise
+      }
+      throw new Error(`unexpected request ${method} ${url}`)
+    }) as unknown as typeof fetch
+
+    const wrapper = mountTracked(RunDetailView, { props: { runId: 'run-1' } })
+    await flushPromises()
+    expect(wrapper.find('[data-node-addr="worker.a"]').text()).toContain('WAITING_HUMAN')
+
+    wrapper.findComponent({ name: 'DagCanvas' }).vm.$emit('toggle-expand', 'worker.a')
+    await flushPromises()
+
+    const item = wrapper.findAllComponents(DecisionCardItem)[0]
+    expect(item.exists()).toBe(true)
+
+    vi.useFakeTimers()
+    try {
+      item.vm.$emit('respond', 'dec-1', { selected_option: 'approve' })
+      await flushPromises()
+
+      // The answer POST is still pending while the WebSocket feed advances the node.
+      const ws = MockWebSocket.instances[MockWebSocket.instances.length - 1]
+      ws.emitMessage({
+        topic: 'sofa.run.events',
+        node_addr: 'worker.a',
+        payload: {
+          kind: 'node_status',
+          node_addr: 'worker.a',
+          status: 'QUEUED_SLOT',
+          prior_status: 'WAITING_HUMAN',
+          epoch: 2
+        }
+      })
+      await flushPromises()
+      ws.emitMessage({
+        topic: 'sofa.run.events',
+        node_addr: 'worker.a',
+        payload: {
+          kind: 'node_status',
+          node_addr: 'worker.a',
+          status: 'RUNNING',
+          prior_status: 'QUEUED_SLOT',
+          epoch: 2
+        }
+      })
+      await flushPromises()
+      expect(wrapper.find('[data-node-addr="worker.a"]').text()).toContain('RUNNING')
+
+      // The valid but older QUEUED_SLOT reply now arrives over HTTP and must be a fallback only.
+      answered = true
+      resolveRespond(json({ accepted: true, auto_resumed: true, status: 'QUEUED_SLOT', epoch: 2 }))
+      await flushPromises()
+
+      const nodeCard = wrapper.find('[data-node-addr="worker.a"]')
+      expect(nodeCard.text()).toContain('RUNNING')
+      expect(nodeCard.text()).not.toContain('QUEUED_SLOT')
+      expect(nodeCard.text()).toContain('e2')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('QC-007: a failed pending-count request never blocks navigation, and unmount closes the feed', async () => {

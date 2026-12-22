@@ -16,6 +16,10 @@ const RUN_EVENT_TOPICS = ['sofa.run.events']
 // without issuing an HTTP request per frame.
 const REFRESH_DEBOUNCE_MS = 300
 
+const emit = defineEmits<{
+  (e: 'deleted', runId: string): void
+}>()
+
 const runs = ref<RunSummary[]>([])
 const loading = ref(false)
 const errorMessage = ref('')
@@ -166,6 +170,12 @@ async function deleteRunRow(runId: string) {
   try {
     const ack = await deleteRun(runId)
     applyDeleteAck(runId, ack)
+    // A 200 rejection payload (e.g. the run was already gone) must not count as a delete.
+    const rejected = Boolean(ack && (ack.error_code || ack.error_message))
+    if (!rejected) {
+      // Notify the shell so the Decisions badge refreshes even when no WS frame lands in time.
+      emit('deleted', runId)
+    }
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : 'Delete failed'
   } finally {
