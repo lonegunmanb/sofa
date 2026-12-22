@@ -337,7 +337,7 @@ func goDomainProdSigs(ir *ActorSpecIR) (map[string]domainProdSig, error) {
 		if domName == "" {
 			continue
 		}
-		query := strings.HasPrefix(action.FuncName, "Query_")
+		query := isReadOnlyAction(action)
 		if err := goWalkDomainCalls(ir, action, domName, func(method, outcome string, line int) error {
 			return record(action, method, outcome, query, line)
 		}); err != nil {
@@ -345,6 +345,39 @@ func goDomainProdSigs(ir *ActorSpecIR) (map[string]domainProdSig, error) {
 		}
 	}
 	return sigs, nil
+}
+
+// isReadOnlyAction reports whether an action runs on the zero-copy read-only
+// fast path: either explicitly marked readonly or named Query_*.
+func isReadOnlyAction(action *ActionIR) bool {
+	return action.ReadOnly || strings.HasPrefix(action.FuncName, "Query_")
+}
+
+// isPureReadOnlyStages reports whether a stage tree contains only pure
+// projection control flow (returns, if/else guards, and blocks).
+func isPureReadOnlyStages(stages []StageIR) bool {
+	if len(stages) == 0 {
+		return false
+	}
+	for i := range stages {
+		switch stages[i].Kind {
+		case StageReturn:
+		case StageBlock:
+			if !isPureReadOnlyStages(stages[i].Body) {
+				return false
+			}
+		case StageIf:
+			if len(stages[i].Init) != 0 || !isPureReadOnlyStages(stages[i].Body) {
+				return false
+			}
+			if len(stages[i].Else) != 0 && !isPureReadOnlyStages(stages[i].Else) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // goWalkDomainCalls reports every spec domain method call of one action.
@@ -488,8 +521,11 @@ func genGoIfaceFile(ir *ActorSpecIR, pkg string, opts GoGenOptions, domSigs map[
 		if emitted == 0 {
 			src.WriteString("\n// " + logicName + " is the production decision boundary " + ir.ActorType + " calls at a\n")
 			src.WriteString("// single-stack-frame cut point. A mutation receives the read-only control\n")
-			src.WriteString("// snapshot, a deep copy of the persisted domain and the decoded request, and\n")
-			src.WriteString("// returns the next domain, the optional outcome, the response and an error. A\n")
+			src.WriteString("// snapshot, an isolated deep copy of the persisted domain and the decoded\n")
+			src.WriteString("// request, and returns the next domain, the optional outcome, the response\n")
+			src.WriteString("// and an error. Direct edits to the supplied copy are NOT journaled and are\n")
+			src.WriteString("// discarded unless returned as the next domain; implementations that need\n")
+			src.WriteString("// journaled in-place edits must opt into Transactional" + logicName + " below. A\n")
 			src.WriteString("// query is read-only and returns only its response. Neither can reach\n")
 			src.WriteString("// persistence, transport or the runtime.\n")
 			src.WriteString("type " + logicName + " interface {\n")
@@ -500,6 +536,7 @@ func genGoIfaceFile(ir *ActorSpecIR, pkg string, opts GoGenOptions, domSigs map[
 	}
 	if emitted > 0 {
 		src.WriteString("}\n")
+		writeTransactionalLogicIface(&src, logicName)
 	}
 
 	if ir.EffectsType != "" && len(ir.EffectsMethods) > 0 {
@@ -514,6 +551,23 @@ func genGoIfaceFile(ir *ActorSpecIR, pkg string, opts GoGenOptions, domSigs map[
 	}
 
 	return goFormat(GoIfaceFileName, goComposeFile(pkg, opts, src.String()))
+}
+
+func writeTransactionalLogicIface(src *strings.Builder, logicName string) {
+	txLogicName := "Transactional" + logicName
+	src.WriteString("\n// " + txLogicName + " is an optional opt-in contract for " + logicName + "\n")
+	src.WriteString("// implementations that mutate the supplied domain in place through the\n")
+	src.WriteString("// domain's DomainTx undo journal instead of returning a new value. On the\n")
+	src.WriteString("// in-memory runtime the generated actor passes its live transactional domain\n")
+	src.WriteString("// only to an implementation that satisfies this interface; every other\n")
+	src.WriteString("// implementation receives an isolated deep copy as documented above, and\n")
+	src.WriteString("// direct edits to that copy are discarded unless returned. An opt-in\n")
+	src.WriteString("// implementation must journal every in-place domain mutation so failed or\n")
+	src.WriteString("// panicking turns roll back atomically.\n")
+	src.WriteString("type " + txLogicName + " interface {\n")
+	src.WriteString("\t" + logicName + "\n")
+	src.WriteString("\tIsTransactionalDomainLogic()\n")
+	src.WriteString("}\n")
 }
 
 // goStructTag re-emits the control field tags declared in the spec.
@@ -808,6 +862,11 @@ type goActorGen struct {
 
 	// memory selects the nib/turnrt backend instead of the Dapr actor backend.
 	memory bool
+	// readOnlyTurn marks read-only lowering so return stages never emit a commit.
+	readOnlyTurn bool
+	// readOnlyDetachHelper is the generated detach function for the current
+	// read-only projection, or empty when the response has no live references.
+	readOnlyDetachHelper string
 }
 
 func (g *goActorGen) linef(format string, args ...any) {
@@ -902,6 +961,7 @@ func (g *goActorGen) renderMemory() error {
 	g.linef("rt *turnrt.Machine[%s, %s]", ir.CtrlType, ir.DomainType)
 	if len(ir.DomainMethods) > 0 {
 		g.linef("logic %s", g.logicName())
+		g.linef("transactionalLogic bool")
 	}
 	if g.fxEnabled() {
 		g.linef("fx %s", ir.EffectsType)
@@ -912,6 +972,7 @@ func (g *goActorGen) renderMemory() error {
 	g.linef("")
 	g.renderCloneHelper(ir)
 	g.renderMemoryCloneDomainHelper(ir)
+	g.renderReadOnlyResponseHelpers(ir)
 	g.renderMemoryConstructor()
 	g.renderCoalescedHelpers()
 	for _, action := range ir.Actions {
@@ -925,16 +986,122 @@ func (g *goActorGen) renderMemory() error {
 func (g *goActorGen) renderMemoryCloneDomainHelper(ir *ActorSpecIR) {
 	dom := ir.DomainType
 	name := "clone" + ir.ActorType + "Domain"
-	g.linef("// %s deep-copies the %s domain state for one turn.", name, dom)
+	checked := name + "Checked"
+	g.linef("// %s fail-closed clones the %s domain state for one turn.", checked, dom)
+	g.linef("func %s(in %s) (%s, error) {", checked, dom, dom)
+	g.depth++
+	g.linef("return actorrt.CloneDomain(in)")
+	g.depth--
+	g.linef("}")
+	g.linef("")
+	g.linef("// %s deep-copies the %s domain state, returning the zero value on error.", name, dom)
 	g.linef("func %s(in %s) %s {", name, dom, dom)
 	g.depth++
-	g.linef("out, err := actorrt.CloneDomain(in)")
+	g.linef("out, err := %s(in)", checked)
 	g.linef("if err != nil {")
 	g.depth++
-	g.linef("return in")
+	g.linef("var zero %s", dom)
+	g.linef("return zero")
 	g.depth--
 	g.linef("}")
 	g.linef("return out")
+	g.depth--
+	g.linef("}")
+	g.linef("")
+}
+
+// readOnlyDetachHelperName names the per-action response detach function.
+func readOnlyDetachHelperName(ir *ActorSpecIR, action *ActionIR) string {
+	return "detachReadOnly" + ir.ActorType + action.Method + "Resp"
+}
+
+// readOnlyResponseStruct resolves the StructIR describing an action response,
+// accepting both value and pointer spellings.
+func readOnlyResponseStruct(ir *ActorSpecIR, resp string) (*StructIR, bool) {
+	resp = strings.TrimSpace(resp)
+	if st, ok := ir.Struct(resp); ok {
+		return st, true
+	}
+	if strings.HasPrefix(resp, "*") {
+		if st, ok := ir.Struct(strings.TrimSpace(strings.TrimPrefix(resp, "*"))); ok {
+			return st, true
+		}
+	}
+	return nil, false
+}
+
+// readOnlyResponseNeedsDetach reports whether a read-only projection can expose
+// a reference-bearing field that would alias live actor state after unlock.
+func readOnlyResponseNeedsDetach(ir *ActorSpecIR, resp string) bool {
+	resp = strings.TrimSpace(resp)
+	if st, ok := readOnlyResponseStruct(ir, resp); ok {
+		for i := range st.Fields {
+			if st.Fields[i].Ref {
+				return true
+			}
+		}
+		return false
+	}
+	base := strings.TrimSpace(strings.TrimPrefix(resp, "*"))
+	for _, prefix := range []string{"map[", "[]", "interface", "func", "chan "} {
+		if strings.HasPrefix(base, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// renderReadOnlyResponseHelpers emits one detach helper per read-only action
+// whose response carries reference-bearing fields. Scalar projections emit no
+// helper and stay on the zero-copy path.
+func (g *goActorGen) renderReadOnlyResponseHelpers(ir *ActorSpecIR) {
+	for i := range ir.Actions {
+		action := &ir.Actions[i]
+		if !isReadOnlyAction(action) || !readOnlyResponseNeedsDetach(ir, action.Resp) {
+			continue
+		}
+		g.renderReadOnlyResponseHelper(ir, action)
+	}
+}
+
+func (g *goActorGen) renderReadOnlyResponseHelper(ir *ActorSpecIR, action *ActionIR) {
+	resp := strings.TrimSpace(action.Resp)
+	helper := readOnlyDetachHelperName(ir, action)
+	g.linef("// %s detaches reference-bearing fields of the read-only %s projection.", helper, action.Method)
+	g.linef("func %s(in %s) %s {", helper, resp, resp)
+	g.depth++
+	if st, ok := readOnlyResponseStruct(ir, resp); ok && strings.HasPrefix(resp, "*") {
+		g.linef("if in == nil {")
+		g.depth++
+		g.linef("return nil")
+		g.depth--
+		g.linef("}")
+		g.linef("out := *in")
+		for _, field := range st.Fields {
+			if field.Ref {
+				g.linef("out.%s = actorrt.CloneValue(in.%s)", field.Name, field.Name)
+			}
+		}
+		g.linef("return &out")
+	} else if st, ok := readOnlyResponseStruct(ir, resp); ok {
+		g.linef("out := in")
+		for _, field := range st.Fields {
+			if field.Ref {
+				g.linef("out.%s = actorrt.CloneValue(in.%s)", field.Name, field.Name)
+			}
+		}
+		g.linef("return out")
+	} else if strings.HasPrefix(resp, "*") {
+		g.linef("if in == nil {")
+		g.depth++
+		g.linef("return nil")
+		g.depth--
+		g.linef("}")
+		g.linef("out := actorrt.CloneValue(*in)")
+		g.linef("return &out")
+	} else {
+		g.linef("return actorrt.CloneValue(in)")
+	}
 	g.depth--
 	g.linef("}")
 	g.linef("")
@@ -960,18 +1127,28 @@ func (g *goActorGen) renderMemoryConstructor() {
 	g.linef("if cfg.CloneDomain == nil {")
 	g.depth++
 	g.linef("cfg.CloneDomain = clone%sDomain", ir.ActorType)
+	g.linef("if cfg.CloneDomainChecked == nil {")
+	g.depth++
+	g.linef("cfg.CloneDomainChecked = clone%sDomainChecked", ir.ActorType)
+	g.depth--
+	g.linef("}")
 	g.depth--
 	g.linef("}")
 	g.linef("a := &%s{}", ir.ActorType)
 	if len(ir.DomainMethods) > 0 {
 		g.linef("a.logic = logic")
+		g.linef("_, a.transactionalLogic = logic.(Transactional%s)", g.logicName())
 	}
 	if g.fxEnabled() {
 		g.linef("a.fx = fx")
 	}
 	g.linef("a.rt = turnrt.NewMachine(cfg, default%s(), *new(%s))", ir.CtrlType, ir.DomainType)
 	for _, action := range ir.Actions {
-		g.linef("if err := a.rt.RegisterAction(%q, a.handle%s); err != nil {", action.Method, action.Method)
+		registerFn := "RegisterAction"
+		if isReadOnlyAction(&action) {
+			registerFn = "RegisterReadOnlyAction"
+		}
+		g.linef("if err := a.rt.%s(%q, a.handle%s); err != nil {", registerFn, action.Method, action.Method)
 		g.depth++
 		g.linef("a.rt.Close()")
 		g.linef("return nil, err")
@@ -1483,7 +1660,11 @@ func (g *goActorGen) renderMemoryAction(action ActionIR) error {
 	g.linef("func (a *%s) %s(%s) (%s, error) {", g.ir.ActorType, method, sig, action.Resp)
 	g.depth++
 	g.linef("var resp %s", action.Resp)
-	g.linef("if err := a.rt.Run(%s); err != nil {", strings.Join(callArgs, ", "))
+	runFn := "Run"
+	if isReadOnlyAction(&action) {
+		runFn = "RunReadOnly"
+	}
+	g.linef("if err := a.rt.%s(%s); err != nil {", runFn, strings.Join(callArgs, ", "))
 	g.depth++
 	g.linef("return %s, err", g.zeroResp())
 	g.depth--
@@ -1722,6 +1903,13 @@ func (g *goActorGen) renderTurn(action *ActionIR) error {
 	if g.memory {
 		return g.renderMemoryTurn(action)
 	}
+	if action.ReadOnly {
+		sig, ok := g.readOnlyQuerySig(action)
+		if !ok {
+			return fmt.Errorf("specgen: read-only action %s requires runtime=memory or a single delegating domain query", action.Method)
+		}
+		return g.renderDomainQueryTurn(sig)
+	}
 	if sig, ok := g.queryDomainTail(action); ok {
 		return g.renderDomainQueryTurn(sig)
 	}
@@ -1797,6 +1985,9 @@ func (g *goActorGen) renderMemoryTurn(action *ActionIR) error {
 	if sig, ok := g.queryDomainTail(action); ok {
 		return g.renderDomainQueryTurn(sig)
 	}
+	if isReadOnlyAction(action) {
+		return g.renderMemoryReadOnlyTurn(action)
+	}
 	var stages strings.Builder
 	savedOut, savedDepth := g.out, g.depth
 	g.out, g.depth = &stages, 1
@@ -1819,13 +2010,13 @@ func (g *goActorGen) renderMemoryTurn(action *ActionIR) error {
 		g.linef("}")
 	}
 	if needPrev {
-		g.linef("prevCtrl := turn.Control()")
+		g.linef("prevCtrl := turn.WorkControl()")
 	}
 	if needNext {
-		g.linef("nextCtrl := clone%s(prevCtrl)", g.ir.CtrlType)
+		g.linef("nextCtrl := prevCtrl")
 	}
 	if needDom {
-		g.linef("nextDom := turn.Domain()")
+		g.linef("nextDom := turn.WorkDomain()")
 	}
 	if needDirty {
 		g.linef("dirty := false")
@@ -1839,12 +2030,89 @@ func (g *goActorGen) renderMemoryTurn(action *ActionIR) error {
 	return nil
 }
 
+// renderMemoryReadOnlyTurn emits the zero-copy read-only fast path: the
+// handler delegates to a pure domain query against the live locked state with
+// no control/domain clone and no commit.
+func (g *goActorGen) renderMemoryReadOnlyTurn(action *ActionIR) error {
+	helper := ""
+	if readOnlyResponseNeedsDetach(g.ir, action.Resp) {
+		helper = readOnlyDetachHelperName(g.ir, action)
+	}
+	if sig, ok := g.readOnlyQuerySig(action); ok {
+		g.depth = 1
+		if g.needsNilReqGuard(action) {
+			g.linef("if req == nil {")
+			g.depth++
+			g.linef("return %s, errors.New(%q)", g.zeroResp(), g.ir.ActorType+": "+action.Method+" request is nil")
+			g.depth--
+			g.linef("}")
+		}
+		g.linef("ctrl := turn.ReadControl()")
+		g.linef("dom := turn.ReadDomain()")
+		args := []string{"ctrl", "dom"}
+		if sig.req != "" {
+			args = append(args, "req")
+		}
+		if helper == "" {
+			g.linef("return a.logic.%s(%s)", goQueryMethodName(sig.method), strings.Join(args, ", "))
+			return nil
+		}
+		g.linef("resp, err := a.logic.%s(%s)", goQueryMethodName(sig.method), strings.Join(args, ", "))
+		g.linef("if err != nil {")
+		g.depth++
+		g.linef("return %s, err", g.zeroResp())
+		g.depth--
+		g.linef("}")
+		g.linef("return %s(resp), nil", helper)
+		return nil
+	}
+	if !isPureReadOnlyStages(action.Stages) {
+		return fmt.Errorf("specgen: read-only action %s contains a mutating or unsupported stage", action.Method)
+	}
+	var stages strings.Builder
+	savedOut, savedDepth, savedReadOnly := g.out, g.depth, g.readOnlyTurn
+	savedHelper := g.readOnlyDetachHelper
+	g.out, g.depth, g.readOnlyTurn, g.readOnlyDetachHelper = &stages, 1, true, helper
+	err := g.renderStages(action.Stages)
+	g.out, g.depth, g.readOnlyTurn, g.readOnlyDetachHelper = savedOut, savedDepth, savedReadOnly, savedHelper
+	if err != nil {
+		return err
+	}
+	if g.useDirty || g.useOutbox || g.useSM {
+		return fmt.Errorf("specgen: read-only action %s lowered to a mutating turn", action.Method)
+	}
+	g.depth = 1
+	if g.needsNilReqGuard(action) {
+		g.linef("if req == nil {")
+		g.depth++
+		g.linef("return %s, errors.New(%q)", g.zeroResp(), g.ir.ActorType+": "+action.Method+" request is nil")
+		g.depth--
+		g.linef("}")
+	}
+	needPrev := g.usePrev || g.useNext
+	if needPrev {
+		g.linef("prevCtrl := turn.ReadControl()")
+	}
+	if g.useNext {
+		g.linef("nextCtrl := prevCtrl")
+	}
+	if g.useDom {
+		g.linef("nextDom := turn.ReadDomain()")
+	}
+	g.out.WriteString(stages.String())
+	if !terminates(action.Stages) {
+		g.linef("return %s, nil", g.zeroResp())
+	}
+	g.depth = savedDepth
+	return nil
+}
+
 func (g *goActorGen) emitMemoryCommit() {
 	g.usePrev, g.useNext, g.useDom, g.useDirty = true, true, true, true
 	g.linef("if dirty {")
 	g.depth++
-	g.linef("turn.SetControl(nextCtrl)")
-	g.linef("turn.SetDomain(nextDom)")
+	g.linef("turn.SetWorkControl(nextCtrl)")
+	g.linef("turn.SetWorkDomain(nextDom)")
 	g.linef("dirty = false")
 	g.depth--
 	g.linef("}")
@@ -1854,8 +2122,8 @@ func (g *goActorGen) emitMemoryCutBegin() {
 	g.usePrev, g.useNext, g.useDom, g.useDirty = true, true, true, true
 	g.linef("if dirty {")
 	g.depth++
-	g.linef("turn.SetControl(nextCtrl)")
-	g.linef("turn.SetDomain(nextDom)")
+	g.linef("turn.SetWorkControl(nextCtrl)")
+	g.linef("turn.SetWorkDomain(nextDom)")
 	g.linef("dirty = false")
 	g.depth--
 	g.linef("}")
@@ -1863,9 +2131,9 @@ func (g *goActorGen) emitMemoryCutBegin() {
 
 func (g *goActorGen) emitMemoryReload() {
 	g.usePrev, g.useNext, g.useDom, g.useDirty = true, true, true, true
-	g.linef("prevCtrl = turn.Control()")
-	g.linef("nextCtrl = clone%s(prevCtrl)", g.ir.CtrlType)
-	g.linef("nextDom = turn.Domain()")
+	g.linef("prevCtrl = turn.WorkControl()")
+	g.linef("nextCtrl = prevCtrl")
+	g.linef("nextDom = turn.WorkDomain()")
 	g.linef("dirty = false")
 	g.nextWritten = map[string]bool{}
 }
@@ -2713,8 +2981,12 @@ func (g *goActorGen) renderDomainMutation(sig domainProdSig, wantOutcome bool) (
 	g.usePrev, g.useDom, g.useDirty = true, true, true
 	g.domCalls++
 	n := g.domCalls
-	domIn := fmt.Sprintf("sfDomIn%d", n)
+	domIn := "nextDom"
 	args := []string{"prevCtrl", domIn}
+	if !g.memory {
+		domIn = fmt.Sprintf("sfDomIn%d", n)
+		args[1] = domIn
+	}
 	if sig.req != "" {
 		args = append(args, "req")
 	}
@@ -2741,19 +3013,37 @@ func (g *goActorGen) renderDomainMutation(sig domainProdSig, wantOutcome bool) (
 	// silently overwrite every domain write a concurrent turn committed in that
 	// window (the lost-ticket hazard D10 of specs/129c documents). Effects still
 	// cut around their own boundary; the domain decision never runs unlocked.
-	// actorrt.CloneDomain is the shipped deep copy: a Clone() method wins,
-	// otherwise the domain is JSON round-tripped, so a rejected branch can never
-	// observe a half-applied transition through an aliased map or slice.
-	cloneErr := fmt.Sprintf("sfCloneErr%d", n)
-	g.linef("%s, %s := actorrt.CloneDomain(nextDom)", domIn, cloneErr)
-	g.linef("if %s != nil {", cloneErr)
-	g.depth++
+	// On the in-memory runtime a transactional domain applies its mutation
+	// under an undo journal (DomainTx), so an opted-in transactional logic
+	// receives the live domain and a failure or panic rolls the journal back.
+	// Any other logic receives an isolated deep copy, preserving the documented
+	// deep-copy contract. The Dapr runtime keeps the defensive clone:
+	// actorrt.CloneDomain uses a Clone() method when present and otherwise
+	// JSON round-trips the domain.
 	if !g.memory {
+		cloneErr := fmt.Sprintf("sfCloneErr%d", n)
+		g.linef("%s, %s := actorrt.CloneDomain(nextDom)", domIn, cloneErr)
+		g.linef("if %s != nil {", cloneErr)
+		g.depth++
 		g.linef("a.turnMu.Unlock()")
+		g.linef("return %s, %s", g.zeroResp(), cloneErr)
+		g.depth--
+		g.linef("}")
+	} else {
+		cloneVar := fmt.Sprintf("sfDomIn%d", n)
+		cloneErr := fmt.Sprintf("sfCloneErr%d", n)
+		g.linef("if !a.transactionalLogic && turn.DomainTransactional() {")
+		g.depth++
+		g.linef("%s, %s := actorrt.CloneDomain(nextDom)", cloneVar, cloneErr)
+		g.linef("if %s != nil {", cloneErr)
+		g.depth++
+		g.linef("return %s, %s", g.zeroResp(), cloneErr)
+		g.depth--
+		g.linef("}")
+		g.linef("nextDom = %s", cloneVar)
+		g.depth--
+		g.linef("}")
 	}
-	g.linef("return %s, %s", g.zeroResp(), cloneErr)
-	g.depth--
-	g.linef("}")
 	g.linef("%s := a.logic.%s(%s)", strings.Join(binds, ", "), sig.method, strings.Join(args, ", "))
 	g.linef("if %s != nil {", errVar)
 	g.depth++
@@ -2772,16 +3062,10 @@ func (g *goActorGen) renderDomainMutation(sig domainProdSig, wantOutcome bool) (
 // query form, which never mutates and never persists anything.
 func (g *goActorGen) renderDomainQueryTurn(sig domainProdSig) error {
 	if g.memory {
-		args := []string{"turn.Control()", "domIn"}
+		args := []string{"turn.ReadControl()", "turn.ReadDomain()"}
 		if sig.req != "" {
 			args = append(args, "req")
 		}
-		g.linef("domIn, cloneErr := actorrt.CloneDomain(turn.Domain())")
-		g.linef("if cloneErr != nil {")
-		g.depth++
-		g.linef("return %s, cloneErr", g.zeroResp())
-		g.depth--
-		g.linef("}")
 		g.linef("return a.logic.%s(%s)", goQueryMethodName(sig.method), strings.Join(args, ", "))
 		return nil
 	}
@@ -2820,6 +3104,44 @@ func (g *goActorGen) queryDomainTail(action *ActionIR) (domainProdSig, bool) {
 	}
 	method, outcome, ok := goDomainValueCall(g.domName, ret.Values[0])
 	if !ok || outcome != "" {
+		return domainProdSig{}, false
+	}
+	sig, known := g.domSigs[method]
+	if !known {
+		return domainProdSig{}, false
+	}
+	return sig, true
+}
+
+// readOnlyQuerySig resolves the single pure domain query an explicitly
+// read-only action delegates to, accepting either a single Query_ return or a
+// domain call followed by an actorspec.DomainResp return.
+func (g *goActorGen) readOnlyQuerySig(action *ActionIR) (domainProdSig, bool) {
+	if !isReadOnlyAction(action) {
+		return domainProdSig{}, false
+	}
+	method := ""
+	switch len(action.Stages) {
+	case 1:
+		ret := action.Stages[0]
+		if ret.Kind != StageReturn || len(ret.Values) != 1 {
+			return domainProdSig{}, false
+		}
+		m, outcome, ok := goDomainValueCall(g.domName, ret.Values[0])
+		if !ok || outcome != "" {
+			return domainProdSig{}, false
+		}
+		method = m
+	case 2:
+		call, ret := action.Stages[0], action.Stages[1]
+		if call.Kind != StageDomainCall || call.Call == nil || ret.Kind != StageReturn {
+			return domainProdSig{}, false
+		}
+		method = call.Call.Method
+	default:
+		return domainProdSig{}, false
+	}
+	if method == "" {
 		return domainProdSig{}, false
 	}
 	sig, known := g.domSigs[method]
@@ -2992,67 +3314,85 @@ func (g *goActorGen) renderContainerWrite(field, op string, args []ExprIR, line 
 		}
 		texts[i] = text
 	}
-	render := func(i int) string { return texts[i] }
-	arity := func(n int) error {
-		if len(args) != n {
-			return fmt.Errorf("specgen: container op %q expects %d arguments, got %d at %s line %d",
-				op, n, len(args), g.methodName(), line)
-		}
-		return nil
-	}
-	var call string
-	switch op {
-	case OpMapSet:
-		if err := arity(2); err != nil {
-			return err
-		}
-		call = fmt.Sprintf("actorrt.MapSet(nextCtrl.%s, %s, %s)", field, render(0), render(1))
-	case OpMapDelete:
-		if err := arity(2); err != nil {
-			return err
-		}
-		call = fmt.Sprintf("actorrt.MapDelete(nextCtrl.%s, %s, %s)", field, render(0), render(1))
-	case OpMapReset:
-		if err := arity(0); err != nil {
-			return err
-		}
-		call = fmt.Sprintf("actorrt.MapReset(nextCtrl.%s)", field)
-	case OpSeqAppend:
-		if err := arity(1); err != nil {
-			return err
-		}
-		call = fmt.Sprintf("actorrt.SeqAppend(nextCtrl.%s, %s)", field, render(0))
-	case OpSeqPrepend:
-		if err := arity(1); err != nil {
-			return err
-		}
-		call = fmt.Sprintf("actorrt.SeqPrepend(%s, nextCtrl.%s)", render(0), field)
-	case OpSeqRemove:
-		if err := arity(1); err != nil {
-			return err
-		}
-		call = fmt.Sprintf("actorrt.SeqRemove(nextCtrl.%s, %s)", field, render(0))
-	case OpSeqTail:
-		if err := arity(0); err != nil {
-			return err
-		}
-		call = fmt.Sprintf("actorrt.SeqTail(nextCtrl.%s)", field)
-	case OpSetAdd:
-		if err := arity(1); err != nil {
-			return err
-		}
-		call = fmt.Sprintf("actorrt.SetInsert(nextCtrl.%s, %s)", field, render(0))
-	case OpSetDel:
-		if err := arity(1); err != nil {
-			return err
-		}
-		call = fmt.Sprintf("actorrt.SetRemove(nextCtrl.%s, %s)", field, render(0))
-	default:
+	want, known := containerOpArity(op)
+	if !known {
 		return fmt.Errorf("specgen: unsupported container op %q at %s line %d", op, g.methodName(), line)
 	}
-	g.linef("nextCtrl.%s = %s", field, call)
+	if len(args) != want {
+		return fmt.Errorf("specgen: container op %q expects %d arguments, got %d at %s line %d",
+			op, want, len(args), g.methodName(), line)
+	}
+	render := func(i int) string { return texts[i] }
+	if g.memory {
+		g.linef("%s", containerMemoryCall(field, op, render))
+	} else {
+		g.linef("nextCtrl.%s = %s", field, containerActorCall(field, op, render))
+	}
 	g.linef("dirty = true")
 	return nil
+}
+
+func containerOpArity(op string) (int, bool) {
+	switch op {
+	case OpMapReset, OpSeqTail:
+		return 0, true
+	case OpMapSet, OpMapDelete:
+		return 2, true
+	case OpSeqAppend, OpSeqPrepend, OpSeqRemove, OpSetAdd, OpSetDel:
+		return 1, true
+	default:
+		return 0, false
+	}
+}
+
+func containerMemoryCall(field, op string, render func(int) string) string {
+	switch op {
+	case OpMapSet:
+		return fmt.Sprintf("turnrt.TxMapSet(turn, &nextCtrl.%s, %s, %s)", field, render(0), render(1))
+	case OpMapDelete:
+		return fmt.Sprintf("turnrt.TxMapDelete(turn, &nextCtrl.%s, %s, %s)", field, render(0), render(1))
+	case OpMapReset:
+		return fmt.Sprintf("turnrt.TxMapReset(turn, &nextCtrl.%s)", field)
+	case OpSeqAppend:
+		return fmt.Sprintf("turnrt.TxSeqAppend(turn, &nextCtrl.%s, %s)", field, render(0))
+	case OpSeqPrepend:
+		return fmt.Sprintf("turnrt.TxSeqPrepend(turn, &nextCtrl.%s, %s)", field, render(0))
+	case OpSeqRemove:
+		return fmt.Sprintf("turnrt.TxSeqRemove(turn, &nextCtrl.%s, %s)", field, render(0))
+	case OpSeqTail:
+		return fmt.Sprintf("turnrt.TxSeqTail(turn, &nextCtrl.%s)", field)
+	case OpSetAdd:
+		return fmt.Sprintf("turnrt.TxSetInsert(turn, &nextCtrl.%s, %s)", field, render(0))
+	case OpSetDel:
+		return fmt.Sprintf("turnrt.TxSetRemove(turn, &nextCtrl.%s, %s)", field, render(0))
+	default:
+		return ""
+	}
+}
+
+func containerActorCall(field, op string, render func(int) string) string {
+	switch op {
+	case OpMapSet:
+		return fmt.Sprintf("actorrt.MapSet(nextCtrl.%s, %s, %s)", field, render(0), render(1))
+	case OpMapDelete:
+		return fmt.Sprintf("actorrt.MapDelete(nextCtrl.%s, %s, %s)", field, render(0), render(1))
+	case OpMapReset:
+		return fmt.Sprintf("actorrt.MapReset(nextCtrl.%s)", field)
+	case OpSeqAppend:
+		return fmt.Sprintf("actorrt.SeqAppend(nextCtrl.%s, %s)", field, render(0))
+	case OpSeqPrepend:
+		return fmt.Sprintf("actorrt.SeqPrepend(%s, nextCtrl.%s)", render(0), field)
+	case OpSeqRemove:
+		return fmt.Sprintf("actorrt.SeqRemove(nextCtrl.%s, %s)", field, render(0))
+	case OpSeqTail:
+		return fmt.Sprintf("actorrt.SeqTail(nextCtrl.%s)", field)
+	case OpSetAdd:
+		return fmt.Sprintf("actorrt.SetInsert(nextCtrl.%s, %s)", field, render(0))
+	case OpSetDel:
+		return fmt.Sprintf("actorrt.SetRemove(nextCtrl.%s, %s)", field, render(0))
+	default:
+		return ""
+	}
 }
 
 func (g *goActorGen) renderIf(stage *StageIR) error {
@@ -3202,9 +3542,15 @@ func (g *goActorGen) renderReturn(stage *StageIR) error {
 		return g.unsupported(*stage)
 	}
 	if g.memory {
-		g.emitMemoryCommit()
+		if !g.readOnlyTurn {
+			g.emitMemoryCommit()
+		}
 		if len(values) == 1 {
-			g.linef("return %s, nil", values[0])
+			value := values[0]
+			if g.readOnlyTurn && g.readOnlyDetachHelper != "" {
+				value = g.readOnlyDetachHelper + "(" + value + ")"
+			}
+			g.linef("return %s, nil", value)
 		} else {
 			g.linef("return %s, nil", g.zeroResp())
 		}

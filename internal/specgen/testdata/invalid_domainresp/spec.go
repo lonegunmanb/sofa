@@ -36,10 +36,7 @@ func OnClaim(s *actorspec.Ctx, ctrl *ClaimCtrl, dom ClaimDomain, req ClaimReques
 
 //sofa:rpc method=Peek req=ClaimRequest resp=*ClaimResponse
 func Query_Peek(s *actorspec.Ctx, ctrl *ClaimCtrl, dom ClaimDomain, req ClaimRequest) *ClaimResponse {
-	// A Query_ action is read-only by contract, so even a Domain call cannot make
-	// it a mutation that produces a rich response.
-	if dom.Pending() > 0 {
-		ctrl.Epoch = ctrl.Epoch + 1
-	}
+	// A Query_ action is read-only by contract, so it can never forward a
+	// Domain mutation response.
 	return actorspec.DomainResp[*ClaimResponse]()
 }

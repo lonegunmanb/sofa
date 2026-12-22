@@ -549,7 +549,6 @@ func (w *TaskWorker) lookupPauseHandoff(assign executor.AssignedTask) (domain.Pa
 	if w.stateMachine == nil {
 		return domain.PauseHandoffResult{}, w.processID, false
 	}
-	_, dom := w.stateMachine.Snapshot()
 	key := domain.PauseHandoffKey{
 		ProcessID:  assign.ProcessID,
 		LeaseID:    assign.LeaseID,
@@ -557,8 +556,7 @@ func (w *TaskWorker) lookupPauseHandoff(assign executor.AssignedTask) (domain.Pa
 		Generation: assign.Generation,
 		Attempt:    assign.Attempt,
 	}
-	result, ok := dom.PauseHandoffs.Lookup(key)
-	return result, dom.ProcessID, ok
+	return w.stateMachine.LookupPauseHandoff(key)
 }
 
 func writePauseHandoffResponse(wr http.ResponseWriter, result domain.PauseHandoffResult, processID string) {

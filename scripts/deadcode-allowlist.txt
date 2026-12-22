@@ -269,6 +269,7 @@ nib/actor/relay/bus.go turnLockedInvoker.InvokeActor # nib substrate API/helper 
 nib/actor/relay/bus.go turnLockedInvoker.acquireTurn # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actor/relay/bus.go turnLockedInvoker.releaseTurn # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actor/task/domain/state.go NewState # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/envelope.go MapReset # codegen target for actorspec.MapReset non-memory lowering retained for tests and downstream specs
 nib/actorrt/envelope.go SeqPrepend # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actorrt/envelope.go SeqTail # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actorrt/mem_harness.go MemHarness.Fallback # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
@@ -411,8 +412,14 @@ nib/spec/taints.go NormalizeTaints # nib substrate API/helper retained outside c
 nib/sysinfo/cdi.go CDIOptions.ReportDevices # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/tool/runtime/ipc.go perCallResultChannel.HostDir # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/tool/runtime/stream.go newRedactingLineStreamer # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/turnrt/tx.go TxSeqPrepend # codegen target for memory-machine transactional sequence ops retained for tests and downstream specs
+nib/turnrt/tx.go TxSeqTail # codegen target for memory-machine transactional sequence ops retained for tests and downstream specs
+nib/turnrt/tx.go TxSetInsert # codegen target for memory-machine transactional set ops retained for tests and downstream specs
+nib/turnrt/tx.go TxSetRemove # codegen target for memory-machine transactional set ops retained for tests and downstream specs
 nib/worker/daemon/logarchive.go FinalizeNodeOutcome # public nib daemon archive-finalization helper used by daemon archive tests
 nib/worker/daemon/logarchive.go NodeLogArchive.Finalize # public nib daemon archive-finalization helper used by daemon archive tests
 nib/worker/sidecar.go SidecarErrorCode # exported sidecar wire error-code helper used by worker sidecar tests
 nib/actor/registry/domain/scheduler.go OwnerScopeKey # legacy owner scope key kept for generated-registry tests and full-scope compatibility
 nib/actor/registry/domain/scheduler.go OwnerGenerationSnapshot # legacy owner snapshot helper kept for generated-registry tests and full-scope compatibility
+nib/actorrt/envelope.go CloneValue # codegen target for generated read-only memory-machine response detach retained for tests and downstream specs
+nib/actorrt/envelope.go cloneReflectValue # helper for CloneValue used by generated read-only response detach

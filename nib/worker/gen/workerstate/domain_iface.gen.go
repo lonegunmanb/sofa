@@ -107,8 +107,11 @@ const (
 
 // WorkerStateDomainLogic is the production decision boundary TaskWorkerActor calls at a
 // single-stack-frame cut point. A mutation receives the read-only control
-// snapshot, a deep copy of the persisted domain and the decoded request, and
-// returns the next domain, the optional outcome, the response and an error. A
+// snapshot, an isolated deep copy of the persisted domain and the decoded
+// request, and returns the next domain, the optional outcome, the response
+// and an error. Direct edits to the supplied copy are NOT journaled and are
+// discarded unless returned as the next domain; implementations that need
+// journaled in-place edits must opt into TransactionalWorkerStateDomainLogic below. A
 // query is read-only and returns only its response. Neither can reach
 // persistence, transport or the runtime.
 type WorkerStateDomainLogic interface {
@@ -121,7 +124,21 @@ type WorkerStateDomainLogic interface {
 	RequestPause(ctrl WorkerStateCtrl, dom WorkerStateDomain, req *domtypes.ControlReq) (WorkerStateDomain, ControlOutcome, *domtypes.ControlResp, error)
 	SettleActive(ctrl WorkerStateCtrl, dom WorkerStateDomain, req *domtypes.SettleActiveReq) (WorkerStateDomain, SettleOutcome, *domtypes.SettleActiveResp, error)
 	SelfFenceRotate(ctrl WorkerStateCtrl, dom WorkerStateDomain, req *domtypes.SelfFenceRotateReq) (WorkerStateDomain, RotateOutcome, *domtypes.SelfFenceRotateResp, error)
-	CheckPing(ctrl WorkerStateCtrl, dom WorkerStateDomain, req *domtypes.CheckPingReq) (WorkerStateDomain, *domtypes.CheckPingResp, error)
+	QueryCheckPing(ctrl WorkerStateCtrl, dom WorkerStateDomain, req *domtypes.CheckPingReq) (*domtypes.CheckPingResp, error)
 	RecordPauseCheckpoint(ctrl WorkerStateCtrl, dom WorkerStateDomain, req *domtypes.RecordPauseCheckpointReq) (WorkerStateDomain, *domtypes.RecordPauseCheckpointResp, error)
-	CheckDecisionTarget(ctrl WorkerStateCtrl, dom WorkerStateDomain, req *domtypes.DecisionTargetReq) (WorkerStateDomain, *domtypes.DecisionTargetResp, error)
+	QueryCheckDecisionTarget(ctrl WorkerStateCtrl, dom WorkerStateDomain, req *domtypes.DecisionTargetReq) (*domtypes.DecisionTargetResp, error)
+}
+
+// TransactionalWorkerStateDomainLogic is an optional opt-in contract for WorkerStateDomainLogic
+// implementations that mutate the supplied domain in place through the
+// domain's DomainTx undo journal instead of returning a new value. On the
+// in-memory runtime the generated actor passes its live transactional domain
+// only to an implementation that satisfies this interface; every other
+// implementation receives an isolated deep copy as documented above, and
+// direct edits to that copy are discarded unless returned. An opt-in
+// implementation must journal every in-place domain mutation so failed or
+// panicking turns roll back atomically.
+type TransactionalWorkerStateDomainLogic interface {
+	WorkerStateDomainLogic
+	IsTransactionalDomainLogic()
 }

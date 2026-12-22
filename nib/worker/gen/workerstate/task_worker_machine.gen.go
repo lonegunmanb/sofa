@@ -20,8 +20,9 @@ import (
 // run at turn.Cut points, and WakeSelf publishes an asynchronous wake with
 // no synchronous drain loop.
 type TaskWorkerActor struct {
-	rt    *turnrt.Machine[WorkerStateCtrl, WorkerStateDomain]
-	logic WorkerStateDomainLogic
+	rt                 *turnrt.Machine[WorkerStateCtrl, WorkerStateDomain]
+	logic              WorkerStateDomainLogic
+	transactionalLogic bool
 }
 
 // cloneWorkerStateCtrl copies the container fields of WorkerStateCtrl so a chained write can never
@@ -39,11 +40,17 @@ func cloneWorkerStateCtrl(in WorkerStateCtrl) WorkerStateCtrl {
 	return out
 }
 
-// cloneTaskWorkerActorDomain deep-copies the WorkerStateDomain domain state for one turn.
+// cloneTaskWorkerActorDomainChecked fail-closed clones the WorkerStateDomain domain state for one turn.
+func cloneTaskWorkerActorDomainChecked(in WorkerStateDomain) (WorkerStateDomain, error) {
+	return actorrt.CloneDomain(in)
+}
+
+// cloneTaskWorkerActorDomain deep-copies the WorkerStateDomain domain state, returning the zero value on error.
 func cloneTaskWorkerActorDomain(in WorkerStateDomain) WorkerStateDomain {
-	out, err := actorrt.CloneDomain(in)
+	out, err := cloneTaskWorkerActorDomainChecked(in)
 	if err != nil {
-		return in
+		var zero WorkerStateDomain
+		return zero
 	}
 	return out
 }
@@ -55,9 +62,13 @@ func NewTaskWorkerActor(cfg turnrt.Config[WorkerStateCtrl, WorkerStateDomain], l
 	}
 	if cfg.CloneDomain == nil {
 		cfg.CloneDomain = cloneTaskWorkerActorDomain
+		if cfg.CloneDomainChecked == nil {
+			cfg.CloneDomainChecked = cloneTaskWorkerActorDomainChecked
+		}
 	}
 	a := &TaskWorkerActor{}
 	a.logic = logic
+	_, a.transactionalLogic = logic.(TransactionalWorkerStateDomainLogic)
 	a.rt = turnrt.NewMachine(cfg, defaultWorkerStateCtrl(), *new(WorkerStateDomain))
 	if err := a.rt.RegisterAction("OnInit", a.handleOnInit); err != nil {
 		a.rt.Close()
@@ -91,7 +102,7 @@ func NewTaskWorkerActor(cfg turnrt.Config[WorkerStateCtrl, WorkerStateDomain], l
 		a.rt.Close()
 		return nil, err
 	}
-	if err := a.rt.RegisterAction("OnCheckPing", a.handleOnCheckPing); err != nil {
+	if err := a.rt.RegisterReadOnlyAction("OnCheckPing", a.handleOnCheckPing); err != nil {
 		a.rt.Close()
 		return nil, err
 	}
@@ -99,7 +110,7 @@ func NewTaskWorkerActor(cfg turnrt.Config[WorkerStateCtrl, WorkerStateDomain], l
 		a.rt.Close()
 		return nil, err
 	}
-	if err := a.rt.RegisterAction("OnCheckDecisionTarget", a.handleOnCheckDecisionTarget); err != nil {
+	if err := a.rt.RegisterReadOnlyAction("OnCheckDecisionTarget", a.handleOnCheckDecisionTarget); err != nil {
 		a.rt.Close()
 		return nil, err
 	}
@@ -148,15 +159,18 @@ func (a *TaskWorkerActor) runOnInit(ctx context.Context, turn *turnrt.Turn[Worke
 	if req == nil {
 		return nil, errors.New("TaskWorkerActor: OnInit request is nil")
 	}
-	prevCtrl := turn.Control()
-	nextCtrl := cloneWorkerStateCtrl(prevCtrl)
-	nextDom := turn.Domain()
+	prevCtrl := turn.WorkControl()
+	nextCtrl := prevCtrl
+	nextDom := turn.WorkDomain()
 	dirty := false
-	sfDomIn1, sfCloneErr1 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr1 != nil {
-		return nil, sfCloneErr1
+	if !a.transactionalLogic && turn.DomainTransactional() {
+		sfDomIn1, sfCloneErr1 := actorrt.CloneDomain(nextDom)
+		if sfCloneErr1 != nil {
+			return nil, sfCloneErr1
+		}
+		nextDom = sfDomIn1
 	}
-	sfDom1, sfOut1, sfResp1, sfErr1 := a.logic.Init(prevCtrl, sfDomIn1, req)
+	sfDom1, sfOut1, sfResp1, sfErr1 := a.logic.Init(prevCtrl, nextDom, req)
 	if sfErr1 != nil {
 		return nil, sfErr1
 	}
@@ -195,8 +209,8 @@ func (a *TaskWorkerActor) runOnInit(ctx context.Context, turn *turnrt.Turn[Worke
 	case InitRejected:
 	}
 	if dirty {
-		turn.SetControl(nextCtrl)
-		turn.SetDomain(nextDom)
+		turn.SetWorkControl(nextCtrl)
+		turn.SetWorkDomain(nextDom)
 		dirty = false
 	}
 	return sfResp1, nil
@@ -234,15 +248,18 @@ func (a *TaskWorkerActor) runOnBeginReserve(ctx context.Context, turn *turnrt.Tu
 	if req == nil {
 		return nil, errors.New("TaskWorkerActor: OnBeginReserve request is nil")
 	}
-	prevCtrl := turn.Control()
-	nextCtrl := cloneWorkerStateCtrl(prevCtrl)
-	nextDom := turn.Domain()
+	prevCtrl := turn.WorkControl()
+	nextCtrl := prevCtrl
+	nextDom := turn.WorkDomain()
 	dirty := false
-	sfDomIn2, sfCloneErr2 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr2 != nil {
-		return nil, sfCloneErr2
+	if !a.transactionalLogic && turn.DomainTransactional() {
+		sfDomIn2, sfCloneErr2 := actorrt.CloneDomain(nextDom)
+		if sfCloneErr2 != nil {
+			return nil, sfCloneErr2
+		}
+		nextDom = sfDomIn2
 	}
-	sfDom2, sfOut2, sfResp2, sfErr2 := a.logic.BeginReserve(prevCtrl, sfDomIn2, req)
+	sfDom2, sfOut2, sfResp2, sfErr2 := a.logic.BeginReserve(prevCtrl, nextDom, req)
 	if sfErr2 != nil {
 		return nil, sfErr2
 	}
@@ -276,13 +293,13 @@ func (a *TaskWorkerActor) runOnBeginReserve(ctx context.Context, turn *turnrt.Tu
 			sfBool6 = prevCtrl.ActiveCount < prevCtrl.MaxConcurrency
 		}
 		if sfBool6 {
-			nextCtrl.SlotPhase = actorrt.MapSet(nextCtrl.SlotPhase, req.Key, 1)
+			turnrt.TxMapSet(turn, &nextCtrl.SlotPhase, req.Key, 1)
 			dirty = true
-			nextCtrl.SlotOwner = actorrt.MapSet(nextCtrl.SlotOwner, req.Key, req.ProcessID)
+			turnrt.TxMapSet(turn, &nextCtrl.SlotOwner, req.Key, req.ProcessID)
 			dirty = true
-			nextCtrl.SlotAborted = actorrt.MapSet(nextCtrl.SlotAborted, req.Key, false)
+			turnrt.TxMapSet(turn, &nextCtrl.SlotAborted, req.Key, false)
 			dirty = true
-			nextCtrl.SlotPaused = actorrt.MapSet(nextCtrl.SlotPaused, req.Key, false)
+			turnrt.TxMapSet(turn, &nextCtrl.SlotPaused, req.Key, false)
 			dirty = true
 			nextCtrl.ActiveCount = prevCtrl.ActiveCount + 1
 			dirty = true
@@ -290,8 +307,8 @@ func (a *TaskWorkerActor) runOnBeginReserve(ctx context.Context, turn *turnrt.Tu
 	case ReserveDuplicate, ReserveStaleProcess, ReserveCapacityFull, ReserveUnsupportedExecutor, ReserveInvalidInput:
 	}
 	if dirty {
-		turn.SetControl(nextCtrl)
-		turn.SetDomain(nextDom)
+		turn.SetWorkControl(nextCtrl)
+		turn.SetWorkDomain(nextDom)
 		dirty = false
 	}
 	return sfResp2, nil
@@ -329,15 +346,18 @@ func (a *TaskWorkerActor) runOnCommitLaunch(ctx context.Context, turn *turnrt.Tu
 	if req == nil {
 		return nil, errors.New("TaskWorkerActor: OnCommitLaunch request is nil")
 	}
-	prevCtrl := turn.Control()
-	nextCtrl := cloneWorkerStateCtrl(prevCtrl)
-	nextDom := turn.Domain()
+	prevCtrl := turn.WorkControl()
+	nextCtrl := prevCtrl
+	nextDom := turn.WorkDomain()
 	dirty := false
-	sfDomIn3, sfCloneErr3 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr3 != nil {
-		return nil, sfCloneErr3
+	if !a.transactionalLogic && turn.DomainTransactional() {
+		sfDomIn3, sfCloneErr3 := actorrt.CloneDomain(nextDom)
+		if sfCloneErr3 != nil {
+			return nil, sfCloneErr3
+		}
+		nextDom = sfDomIn3
 	}
-	sfDom3, sfOut3, sfResp3, sfErr3 := a.logic.CommitLaunch(prevCtrl, sfDomIn3, req)
+	sfDom3, sfOut3, sfResp3, sfErr3 := a.logic.CommitLaunch(prevCtrl, nextDom, req)
 	if sfErr3 != nil {
 		return nil, sfErr3
 	}
@@ -367,9 +387,9 @@ func (a *TaskWorkerActor) runOnCommitLaunch(ctx context.Context, turn *turnrt.Tu
 			sfBool5 = !(actorrt.MapGet(nextCtrl.Completed, req.Key))
 		}
 		if sfBool5 {
-			nextCtrl.SlotPhase = actorrt.MapSet(nextCtrl.SlotPhase, req.Key, 2)
+			turnrt.TxMapSet(turn, &nextCtrl.SlotPhase, req.Key, 2)
 			dirty = true
-			nextCtrl.ExecCount = actorrt.MapSet(nextCtrl.ExecCount, req.Key, actorrt.MapGet(nextCtrl.ExecCount, req.Key)+1)
+			turnrt.TxMapSet(turn, &nextCtrl.ExecCount, req.Key, actorrt.MapGet(nextCtrl.ExecCount, req.Key)+1)
 			dirty = true
 		}
 	case CommitAborted:
@@ -394,13 +414,13 @@ func (a *TaskWorkerActor) runOnCommitLaunch(ctx context.Context, turn *turnrt.Tu
 			sfBool10 = prevCtrl.ActiveCount > 0
 		}
 		if sfBool10 {
-			nextCtrl.SlotPhase = actorrt.MapDelete(nextCtrl.SlotPhase, req.Key, 0)
+			turnrt.TxMapDelete(turn, &nextCtrl.SlotPhase, req.Key, 0)
 			dirty = true
-			nextCtrl.SlotOwner = actorrt.MapDelete(nextCtrl.SlotOwner, req.Key, "none")
+			turnrt.TxMapDelete(turn, &nextCtrl.SlotOwner, req.Key, "none")
 			dirty = true
-			nextCtrl.SlotAborted = actorrt.MapDelete(nextCtrl.SlotAborted, req.Key, false)
+			turnrt.TxMapDelete(turn, &nextCtrl.SlotAborted, req.Key, false)
 			dirty = true
-			nextCtrl.SlotPaused = actorrt.MapDelete(nextCtrl.SlotPaused, req.Key, false)
+			turnrt.TxMapDelete(turn, &nextCtrl.SlotPaused, req.Key, false)
 			dirty = true
 			nextCtrl.ActiveCount = prevCtrl.ActiveCount - 1
 			dirty = true
@@ -411,26 +431,26 @@ func (a *TaskWorkerActor) runOnCommitLaunch(ctx context.Context, turn *turnrt.Tu
 				}
 				if sfBool11 {
 					evicted := actorrt.SeqHead(nextCtrl.CompletedOrder)
-					nextCtrl.Completed = actorrt.MapDelete(nextCtrl.Completed, evicted, false)
+					turnrt.TxMapDelete(turn, &nextCtrl.Completed, evicted, false)
 					dirty = true
-					nextCtrl.CompletedOwner = actorrt.MapDelete(nextCtrl.CompletedOwner, evicted, "none")
+					turnrt.TxMapDelete(turn, &nextCtrl.CompletedOwner, evicted, "none")
 					dirty = true
-					nextCtrl.CompletedOrder = actorrt.SeqRemove(nextCtrl.CompletedOrder, evicted)
+					turnrt.TxSeqRemove(turn, &nextCtrl.CompletedOrder, evicted)
 					dirty = true
 				}
-				nextCtrl.CompletedOrder = actorrt.SeqAppend(nextCtrl.CompletedOrder, req.Key)
+				turnrt.TxSeqAppend(turn, &nextCtrl.CompletedOrder, req.Key)
 				dirty = true
 			}
-			nextCtrl.Completed = actorrt.MapSet(nextCtrl.Completed, req.Key, true)
+			turnrt.TxMapSet(turn, &nextCtrl.Completed, req.Key, true)
 			dirty = true
-			nextCtrl.CompletedOwner = actorrt.MapSet(nextCtrl.CompletedOwner, req.Key, req.ProcessID)
+			turnrt.TxMapSet(turn, &nextCtrl.CompletedOwner, req.Key, req.ProcessID)
 			dirty = true
 		}
 	case CommitFenced, CommitMissing:
 	}
 	if dirty {
-		turn.SetControl(nextCtrl)
-		turn.SetDomain(nextDom)
+		turn.SetWorkControl(nextCtrl)
+		turn.SetWorkDomain(nextDom)
 		dirty = false
 	}
 	return sfResp3, nil
@@ -468,15 +488,18 @@ func (a *TaskWorkerActor) runOnRollbackReserve(ctx context.Context, turn *turnrt
 	if req == nil {
 		return nil, errors.New("TaskWorkerActor: OnRollbackReserve request is nil")
 	}
-	prevCtrl := turn.Control()
-	nextCtrl := cloneWorkerStateCtrl(prevCtrl)
-	nextDom := turn.Domain()
+	prevCtrl := turn.WorkControl()
+	nextCtrl := prevCtrl
+	nextDom := turn.WorkDomain()
 	dirty := false
-	sfDomIn4, sfCloneErr4 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr4 != nil {
-		return nil, sfCloneErr4
+	if !a.transactionalLogic && turn.DomainTransactional() {
+		sfDomIn4, sfCloneErr4 := actorrt.CloneDomain(nextDom)
+		if sfCloneErr4 != nil {
+			return nil, sfCloneErr4
+		}
+		nextDom = sfDomIn4
 	}
-	sfDom4, sfOut4, sfResp4, sfErr4 := a.logic.RollbackReserve(prevCtrl, sfDomIn4, req)
+	sfDom4, sfOut4, sfResp4, sfErr4 := a.logic.RollbackReserve(prevCtrl, nextDom, req)
 	if sfErr4 != nil {
 		return nil, sfErr4
 	}
@@ -502,13 +525,13 @@ func (a *TaskWorkerActor) runOnRollbackReserve(ctx context.Context, turn *turnrt
 			sfBool4 = prevCtrl.ActiveCount > 0
 		}
 		if sfBool4 {
-			nextCtrl.SlotPhase = actorrt.MapDelete(nextCtrl.SlotPhase, req.Key, 0)
+			turnrt.TxMapDelete(turn, &nextCtrl.SlotPhase, req.Key, 0)
 			dirty = true
-			nextCtrl.SlotOwner = actorrt.MapDelete(nextCtrl.SlotOwner, req.Key, "none")
+			turnrt.TxMapDelete(turn, &nextCtrl.SlotOwner, req.Key, "none")
 			dirty = true
-			nextCtrl.SlotAborted = actorrt.MapDelete(nextCtrl.SlotAborted, req.Key, false)
+			turnrt.TxMapDelete(turn, &nextCtrl.SlotAborted, req.Key, false)
 			dirty = true
-			nextCtrl.SlotPaused = actorrt.MapDelete(nextCtrl.SlotPaused, req.Key, false)
+			turnrt.TxMapDelete(turn, &nextCtrl.SlotPaused, req.Key, false)
 			dirty = true
 			nextCtrl.ActiveCount = prevCtrl.ActiveCount - 1
 			dirty = true
@@ -516,8 +539,8 @@ func (a *TaskWorkerActor) runOnRollbackReserve(ctx context.Context, turn *turnrt
 	case RollbackIgnored:
 	}
 	if dirty {
-		turn.SetControl(nextCtrl)
-		turn.SetDomain(nextDom)
+		turn.SetWorkControl(nextCtrl)
+		turn.SetWorkDomain(nextDom)
 		dirty = false
 	}
 	return sfResp4, nil
@@ -555,15 +578,18 @@ func (a *TaskWorkerActor) runOnRequestAbort(ctx context.Context, turn *turnrt.Tu
 	if req == nil {
 		return nil, errors.New("TaskWorkerActor: OnRequestAbort request is nil")
 	}
-	prevCtrl := turn.Control()
-	nextCtrl := cloneWorkerStateCtrl(prevCtrl)
-	nextDom := turn.Domain()
+	prevCtrl := turn.WorkControl()
+	nextCtrl := prevCtrl
+	nextDom := turn.WorkDomain()
 	dirty := false
-	sfDomIn5, sfCloneErr5 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr5 != nil {
-		return nil, sfCloneErr5
+	if !a.transactionalLogic && turn.DomainTransactional() {
+		sfDomIn5, sfCloneErr5 := actorrt.CloneDomain(nextDom)
+		if sfCloneErr5 != nil {
+			return nil, sfCloneErr5
+		}
+		nextDom = sfDomIn5
 	}
-	sfDom5, sfOut5, sfResp5, sfErr5 := a.logic.RequestAbort(prevCtrl, sfDomIn5, req)
+	sfDom5, sfOut5, sfResp5, sfErr5 := a.logic.RequestAbort(prevCtrl, nextDom, req)
 	if sfErr5 != nil {
 		return nil, sfErr5
 	}
@@ -593,14 +619,14 @@ func (a *TaskWorkerActor) runOnRequestAbort(ctx context.Context, turn *turnrt.Tu
 			sfBool5 = actorrt.MapGet(nextCtrl.SlotOwner, req.Key) == prevCtrl.CurrentProcess
 		}
 		if sfBool5 {
-			nextCtrl.SlotAborted = actorrt.MapSet(nextCtrl.SlotAborted, req.Key, true)
+			turnrt.TxMapSet(turn, &nextCtrl.SlotAborted, req.Key, true)
 			dirty = true
 		}
 	case ControlNotFound, ControlStaleProcess, ControlRetained, ControlAmbiguous:
 	}
 	if dirty {
-		turn.SetControl(nextCtrl)
-		turn.SetDomain(nextDom)
+		turn.SetWorkControl(nextCtrl)
+		turn.SetWorkDomain(nextDom)
 		dirty = false
 	}
 	return sfResp5, nil
@@ -638,15 +664,18 @@ func (a *TaskWorkerActor) runOnRequestPause(ctx context.Context, turn *turnrt.Tu
 	if req == nil {
 		return nil, errors.New("TaskWorkerActor: OnRequestPause request is nil")
 	}
-	prevCtrl := turn.Control()
-	nextCtrl := cloneWorkerStateCtrl(prevCtrl)
-	nextDom := turn.Domain()
+	prevCtrl := turn.WorkControl()
+	nextCtrl := prevCtrl
+	nextDom := turn.WorkDomain()
 	dirty := false
-	sfDomIn6, sfCloneErr6 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr6 != nil {
-		return nil, sfCloneErr6
+	if !a.transactionalLogic && turn.DomainTransactional() {
+		sfDomIn6, sfCloneErr6 := actorrt.CloneDomain(nextDom)
+		if sfCloneErr6 != nil {
+			return nil, sfCloneErr6
+		}
+		nextDom = sfDomIn6
 	}
-	sfDom6, sfOut6, sfResp6, sfErr6 := a.logic.RequestPause(prevCtrl, sfDomIn6, req)
+	sfDom6, sfOut6, sfResp6, sfErr6 := a.logic.RequestPause(prevCtrl, nextDom, req)
 	if sfErr6 != nil {
 		return nil, sfErr6
 	}
@@ -676,14 +705,14 @@ func (a *TaskWorkerActor) runOnRequestPause(ctx context.Context, turn *turnrt.Tu
 			sfBool5 = actorrt.MapGet(nextCtrl.SlotOwner, req.Key) == prevCtrl.CurrentProcess
 		}
 		if sfBool5 {
-			nextCtrl.SlotPaused = actorrt.MapSet(nextCtrl.SlotPaused, req.Key, true)
+			turnrt.TxMapSet(turn, &nextCtrl.SlotPaused, req.Key, true)
 			dirty = true
 		}
 	case ControlNotFound, ControlStaleProcess, ControlRetained, ControlAmbiguous:
 	}
 	if dirty {
-		turn.SetControl(nextCtrl)
-		turn.SetDomain(nextDom)
+		turn.SetWorkControl(nextCtrl)
+		turn.SetWorkDomain(nextDom)
 		dirty = false
 	}
 	return sfResp6, nil
@@ -721,15 +750,18 @@ func (a *TaskWorkerActor) runOnSettleActive(ctx context.Context, turn *turnrt.Tu
 	if req == nil {
 		return nil, errors.New("TaskWorkerActor: OnSettleActive request is nil")
 	}
-	prevCtrl := turn.Control()
-	nextCtrl := cloneWorkerStateCtrl(prevCtrl)
-	nextDom := turn.Domain()
+	prevCtrl := turn.WorkControl()
+	nextCtrl := prevCtrl
+	nextDom := turn.WorkDomain()
 	dirty := false
-	sfDomIn7, sfCloneErr7 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr7 != nil {
-		return nil, sfCloneErr7
+	if !a.transactionalLogic && turn.DomainTransactional() {
+		sfDomIn7, sfCloneErr7 := actorrt.CloneDomain(nextDom)
+		if sfCloneErr7 != nil {
+			return nil, sfCloneErr7
+		}
+		nextDom = sfDomIn7
 	}
-	sfDom7, sfOut7, sfResp7, sfErr7 := a.logic.SettleActive(prevCtrl, sfDomIn7, req)
+	sfDom7, sfOut7, sfResp7, sfErr7 := a.logic.SettleActive(prevCtrl, nextDom, req)
 	if sfErr7 != nil {
 		return nil, sfErr7
 	}
@@ -755,13 +787,13 @@ func (a *TaskWorkerActor) runOnSettleActive(ctx context.Context, turn *turnrt.Tu
 			sfBool4 = prevCtrl.ActiveCount > 0
 		}
 		if sfBool4 {
-			nextCtrl.SlotPhase = actorrt.MapDelete(nextCtrl.SlotPhase, req.Key, 0)
+			turnrt.TxMapDelete(turn, &nextCtrl.SlotPhase, req.Key, 0)
 			dirty = true
-			nextCtrl.SlotOwner = actorrt.MapDelete(nextCtrl.SlotOwner, req.Key, "none")
+			turnrt.TxMapDelete(turn, &nextCtrl.SlotOwner, req.Key, "none")
 			dirty = true
-			nextCtrl.SlotAborted = actorrt.MapDelete(nextCtrl.SlotAborted, req.Key, false)
+			turnrt.TxMapDelete(turn, &nextCtrl.SlotAborted, req.Key, false)
 			dirty = true
-			nextCtrl.SlotPaused = actorrt.MapDelete(nextCtrl.SlotPaused, req.Key, false)
+			turnrt.TxMapDelete(turn, &nextCtrl.SlotPaused, req.Key, false)
 			dirty = true
 			nextCtrl.ActiveCount = prevCtrl.ActiveCount - 1
 			dirty = true
@@ -772,19 +804,19 @@ func (a *TaskWorkerActor) runOnSettleActive(ctx context.Context, turn *turnrt.Tu
 				}
 				if sfBool5 {
 					evicted := actorrt.SeqHead(nextCtrl.CompletedOrder)
-					nextCtrl.Completed = actorrt.MapDelete(nextCtrl.Completed, evicted, false)
+					turnrt.TxMapDelete(turn, &nextCtrl.Completed, evicted, false)
 					dirty = true
-					nextCtrl.CompletedOwner = actorrt.MapDelete(nextCtrl.CompletedOwner, evicted, "none")
+					turnrt.TxMapDelete(turn, &nextCtrl.CompletedOwner, evicted, "none")
 					dirty = true
-					nextCtrl.CompletedOrder = actorrt.SeqRemove(nextCtrl.CompletedOrder, evicted)
+					turnrt.TxSeqRemove(turn, &nextCtrl.CompletedOrder, evicted)
 					dirty = true
 				}
-				nextCtrl.CompletedOrder = actorrt.SeqAppend(nextCtrl.CompletedOrder, req.Key)
+				turnrt.TxSeqAppend(turn, &nextCtrl.CompletedOrder, req.Key)
 				dirty = true
 			}
-			nextCtrl.Completed = actorrt.MapSet(nextCtrl.Completed, req.Key, true)
+			turnrt.TxMapSet(turn, &nextCtrl.Completed, req.Key, true)
 			dirty = true
-			nextCtrl.CompletedOwner = actorrt.MapSet(nextCtrl.CompletedOwner, req.Key, req.ProcessID)
+			turnrt.TxMapSet(turn, &nextCtrl.CompletedOwner, req.Key, req.ProcessID)
 			dirty = true
 		}
 	case SettleSuppressed:
@@ -805,15 +837,15 @@ func (a *TaskWorkerActor) runOnSettleActive(ctx context.Context, turn *turnrt.Tu
 			sfBool9 = nextCtrl.ActiveCount > 0
 		}
 		if sfBool9 {
-			nextCtrl.SlotPhase = actorrt.MapDelete(nextCtrl.SlotPhase, req.Key, 0)
+			turnrt.TxMapDelete(turn, &nextCtrl.SlotPhase, req.Key, 0)
 			dirty = true
-			nextCtrl.SlotOwner = actorrt.MapDelete(nextCtrl.SlotOwner, req.Key, "none")
+			turnrt.TxMapDelete(turn, &nextCtrl.SlotOwner, req.Key, "none")
 			dirty = true
-			nextCtrl.SlotAborted = actorrt.MapDelete(nextCtrl.SlotAborted, req.Key, false)
+			turnrt.TxMapDelete(turn, &nextCtrl.SlotAborted, req.Key, false)
 			dirty = true
-			nextCtrl.SlotPaused = actorrt.MapDelete(nextCtrl.SlotPaused, req.Key, false)
+			turnrt.TxMapDelete(turn, &nextCtrl.SlotPaused, req.Key, false)
 			dirty = true
-			nextCtrl.ExecCount = actorrt.MapDelete(nextCtrl.ExecCount, req.Key, 0)
+			turnrt.TxMapDelete(turn, &nextCtrl.ExecCount, req.Key, 0)
 			dirty = true
 			nextCtrl.ActiveCount = nextCtrl.ActiveCount - 1
 			dirty = true
@@ -836,15 +868,15 @@ func (a *TaskWorkerActor) runOnSettleActive(ctx context.Context, turn *turnrt.Tu
 			sfBool13 = nextCtrl.ActiveCount > 0
 		}
 		if sfBool13 {
-			nextCtrl.SlotPhase = actorrt.MapDelete(nextCtrl.SlotPhase, req.Key, 0)
+			turnrt.TxMapDelete(turn, &nextCtrl.SlotPhase, req.Key, 0)
 			dirty = true
-			nextCtrl.SlotOwner = actorrt.MapDelete(nextCtrl.SlotOwner, req.Key, "none")
+			turnrt.TxMapDelete(turn, &nextCtrl.SlotOwner, req.Key, "none")
 			dirty = true
-			nextCtrl.SlotAborted = actorrt.MapDelete(nextCtrl.SlotAborted, req.Key, false)
+			turnrt.TxMapDelete(turn, &nextCtrl.SlotAborted, req.Key, false)
 			dirty = true
-			nextCtrl.SlotPaused = actorrt.MapDelete(nextCtrl.SlotPaused, req.Key, false)
+			turnrt.TxMapDelete(turn, &nextCtrl.SlotPaused, req.Key, false)
 			dirty = true
-			nextCtrl.ExecCount = actorrt.MapDelete(nextCtrl.ExecCount, req.Key, 0)
+			turnrt.TxMapDelete(turn, &nextCtrl.ExecCount, req.Key, 0)
 			dirty = true
 			nextCtrl.ActiveCount = nextCtrl.ActiveCount - 1
 			dirty = true
@@ -852,8 +884,8 @@ func (a *TaskWorkerActor) runOnSettleActive(ctx context.Context, turn *turnrt.Tu
 	case SettleNotFound:
 	}
 	if dirty {
-		turn.SetControl(nextCtrl)
-		turn.SetDomain(nextDom)
+		turn.SetWorkControl(nextCtrl)
+		turn.SetWorkDomain(nextDom)
 		dirty = false
 	}
 	return sfResp7, nil
@@ -891,15 +923,18 @@ func (a *TaskWorkerActor) runOnSelfFenceRotate(ctx context.Context, turn *turnrt
 	if req == nil {
 		return nil, errors.New("TaskWorkerActor: OnSelfFenceRotate request is nil")
 	}
-	prevCtrl := turn.Control()
-	nextCtrl := cloneWorkerStateCtrl(prevCtrl)
-	nextDom := turn.Domain()
+	prevCtrl := turn.WorkControl()
+	nextCtrl := prevCtrl
+	nextDom := turn.WorkDomain()
 	dirty := false
-	sfDomIn8, sfCloneErr8 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr8 != nil {
-		return nil, sfCloneErr8
+	if !a.transactionalLogic && turn.DomainTransactional() {
+		sfDomIn8, sfCloneErr8 := actorrt.CloneDomain(nextDom)
+		if sfCloneErr8 != nil {
+			return nil, sfCloneErr8
+		}
+		nextDom = sfDomIn8
 	}
-	sfDom8, sfOut8, sfResp8, sfErr8 := a.logic.SelfFenceRotate(prevCtrl, sfDomIn8, req)
+	sfDom8, sfOut8, sfResp8, sfErr8 := a.logic.SelfFenceRotate(prevCtrl, nextDom, req)
 	if sfErr8 != nil {
 		return nil, sfErr8
 	}
@@ -917,19 +952,19 @@ func (a *TaskWorkerActor) runOnSelfFenceRotate(ctx context.Context, turn *turnrt
 			sfBool2 = req.NewProcessID != prevCtrl.CurrentProcess
 		}
 		if sfBool2 {
-			nextCtrl.SlotPhase = actorrt.MapReset(nextCtrl.SlotPhase)
+			turnrt.TxMapReset(turn, &nextCtrl.SlotPhase)
 			dirty = true
-			nextCtrl.SlotOwner = actorrt.MapReset(nextCtrl.SlotOwner)
+			turnrt.TxMapReset(turn, &nextCtrl.SlotOwner)
 			dirty = true
-			nextCtrl.SlotAborted = actorrt.MapReset(nextCtrl.SlotAborted)
+			turnrt.TxMapReset(turn, &nextCtrl.SlotAborted)
 			dirty = true
-			nextCtrl.SlotPaused = actorrt.MapReset(nextCtrl.SlotPaused)
+			turnrt.TxMapReset(turn, &nextCtrl.SlotPaused)
 			dirty = true
-			nextCtrl.Completed = actorrt.MapReset(nextCtrl.Completed)
+			turnrt.TxMapReset(turn, &nextCtrl.Completed)
 			dirty = true
-			nextCtrl.CompletedOwner = actorrt.MapReset(nextCtrl.CompletedOwner)
+			turnrt.TxMapReset(turn, &nextCtrl.CompletedOwner)
 			dirty = true
-			nextCtrl.ExecCount = actorrt.MapReset(nextCtrl.ExecCount)
+			turnrt.TxMapReset(turn, &nextCtrl.ExecCount)
 			dirty = true
 			nextCtrl.CompletedOrder = nil
 			dirty = true
@@ -941,8 +976,8 @@ func (a *TaskWorkerActor) runOnSelfFenceRotate(ctx context.Context, turn *turnrt
 	case RotateRejected:
 	}
 	if dirty {
-		turn.SetControl(nextCtrl)
-		turn.SetDomain(nextDom)
+		turn.SetWorkControl(nextCtrl)
+		turn.SetWorkDomain(nextDom)
 		dirty = false
 	}
 	return sfResp8, nil
@@ -951,7 +986,7 @@ func (a *TaskWorkerActor) runOnSelfFenceRotate(ctx context.Context, turn *turnrt
 // OnCheckPing runs one OnCheckPing turn on the in-memory machine.
 func (a *TaskWorkerActor) OnCheckPing(ctx context.Context, req *domtypes.CheckPingReq) (*domtypes.CheckPingResp, error) {
 	var resp *domtypes.CheckPingResp
-	if err := a.rt.Run(ctx, "OnCheckPing", req, &resp); err != nil {
+	if err := a.rt.RunReadOnly(ctx, "OnCheckPing", req, &resp); err != nil {
 		return nil, err
 	}
 	return resp, nil
@@ -980,26 +1015,9 @@ func (a *TaskWorkerActor) runOnCheckPing(ctx context.Context, turn *turnrt.Turn[
 	if req == nil {
 		return nil, errors.New("TaskWorkerActor: OnCheckPing request is nil")
 	}
-	prevCtrl := turn.Control()
-	nextCtrl := cloneWorkerStateCtrl(prevCtrl)
-	nextDom := turn.Domain()
-	dirty := false
-	sfDomIn9, sfCloneErr9 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr9 != nil {
-		return nil, sfCloneErr9
-	}
-	sfDom9, sfResp9, sfErr9 := a.logic.CheckPing(prevCtrl, sfDomIn9, req)
-	if sfErr9 != nil {
-		return nil, sfErr9
-	}
-	nextDom = sfDom9
-	dirty = true
-	if dirty {
-		turn.SetControl(nextCtrl)
-		turn.SetDomain(nextDom)
-		dirty = false
-	}
-	return sfResp9, nil
+	ctrl := turn.ReadControl()
+	dom := turn.ReadDomain()
+	return a.logic.QueryCheckPing(ctrl, dom, req)
 }
 
 // OnRecordPauseCheckpoint runs one OnRecordPauseCheckpoint turn on the in-memory machine.
@@ -1034,32 +1052,35 @@ func (a *TaskWorkerActor) runOnRecordPauseCheckpoint(ctx context.Context, turn *
 	if req == nil {
 		return nil, errors.New("TaskWorkerActor: OnRecordPauseCheckpoint request is nil")
 	}
-	prevCtrl := turn.Control()
-	nextCtrl := cloneWorkerStateCtrl(prevCtrl)
-	nextDom := turn.Domain()
+	prevCtrl := turn.WorkControl()
+	nextCtrl := prevCtrl
+	nextDom := turn.WorkDomain()
 	dirty := false
-	sfDomIn10, sfCloneErr10 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr10 != nil {
-		return nil, sfCloneErr10
+	if !a.transactionalLogic && turn.DomainTransactional() {
+		sfDomIn9, sfCloneErr9 := actorrt.CloneDomain(nextDom)
+		if sfCloneErr9 != nil {
+			return nil, sfCloneErr9
+		}
+		nextDom = sfDomIn9
 	}
-	sfDom10, sfResp10, sfErr10 := a.logic.RecordPauseCheckpoint(prevCtrl, sfDomIn10, req)
-	if sfErr10 != nil {
-		return nil, sfErr10
+	sfDom9, sfResp9, sfErr9 := a.logic.RecordPauseCheckpoint(prevCtrl, nextDom, req)
+	if sfErr9 != nil {
+		return nil, sfErr9
 	}
-	nextDom = sfDom10
+	nextDom = sfDom9
 	dirty = true
 	if dirty {
-		turn.SetControl(nextCtrl)
-		turn.SetDomain(nextDom)
+		turn.SetWorkControl(nextCtrl)
+		turn.SetWorkDomain(nextDom)
 		dirty = false
 	}
-	return sfResp10, nil
+	return sfResp9, nil
 }
 
 // OnCheckDecisionTarget runs one OnCheckDecisionTarget turn on the in-memory machine.
 func (a *TaskWorkerActor) OnCheckDecisionTarget(ctx context.Context, req *domtypes.DecisionTargetReq) (*domtypes.DecisionTargetResp, error) {
 	var resp *domtypes.DecisionTargetResp
-	if err := a.rt.Run(ctx, "OnCheckDecisionTarget", req, &resp); err != nil {
+	if err := a.rt.RunReadOnly(ctx, "OnCheckDecisionTarget", req, &resp); err != nil {
 		return nil, err
 	}
 	return resp, nil
@@ -1088,24 +1109,7 @@ func (a *TaskWorkerActor) runOnCheckDecisionTarget(ctx context.Context, turn *tu
 	if req == nil {
 		return nil, errors.New("TaskWorkerActor: OnCheckDecisionTarget request is nil")
 	}
-	prevCtrl := turn.Control()
-	nextCtrl := cloneWorkerStateCtrl(prevCtrl)
-	nextDom := turn.Domain()
-	dirty := false
-	sfDomIn11, sfCloneErr11 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr11 != nil {
-		return nil, sfCloneErr11
-	}
-	sfDom11, sfResp11, sfErr11 := a.logic.CheckDecisionTarget(prevCtrl, sfDomIn11, req)
-	if sfErr11 != nil {
-		return nil, sfErr11
-	}
-	nextDom = sfDom11
-	dirty = true
-	if dirty {
-		turn.SetControl(nextCtrl)
-		turn.SetDomain(nextDom)
-		dirty = false
-	}
-	return sfResp11, nil
+	ctrl := turn.ReadControl()
+	dom := turn.ReadDomain()
+	return a.logic.QueryCheckDecisionTarget(ctrl, dom, req)
 }
