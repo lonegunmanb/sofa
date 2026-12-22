@@ -71,7 +71,10 @@ func (s *Server) handleSubmitTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.cfg.Dispatcher != nil {
-		s.cfg.Dispatcher.TrackTask(resp.TaskID, resp.Generation)
+		if err := s.cfg.Dispatcher.EnsureQueuedDurable(r.Context(), resp.TaskID, resp.Generation); err != nil {
+			writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
+			return
+		}
 	}
 	s.publishTaskEvent("task_submitted", map[string]any{
 		"task_id":    resp.TaskID,
@@ -107,6 +110,10 @@ func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 	if err := validateTaskSecretRefs(resp.Spec.SecretRefs); err != nil {
 		writeAPIError(w, http.StatusBadGateway, "TASK_STATE_INVALID", "task state contains invalid secret_refs")
 		return
+	}
+	if s.cfg.Dispatcher != nil &&
+		(resp.Status == model.TaskStatusQueued || resp.Status == model.TaskStatusClaiming) {
+		s.cfg.Dispatcher.TrackTask(taskID, resp.Generation)
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -164,8 +171,17 @@ func (s *Server) handlePauseTask(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusConflict, "CONTROL_REJECTED", reasonOrDefault(resp.Reason, "pause rejected"))
 		return
 	}
+	s.wakeDispatcher()
 	s.publishTaskEvent("task_paused", map[string]any{"task_id": req.TaskID, "generation": req.Generation, "status": resp.Status})
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// wakeDispatcher nudges the dispatcher after a task control action that may
+// have released a worker slot.
+func (s *Server) wakeDispatcher() {
+	if s != nil && s.cfg.Dispatcher != nil {
+		s.cfg.Dispatcher.Wake()
+	}
 }
 
 func (s *Server) handleEnqueueTaskDecision(w http.ResponseWriter, r *http.Request) {
@@ -262,6 +278,13 @@ func (s *Server) handleResumeTask(w http.ResponseWriter, r *http.Request) {
 	if req.ControlVersion == 0 {
 		req.ControlVersion = snap.ControlVersion + 1
 	}
+	if s.isResumeReplay(&req, snap) {
+		// The original fenced request already committed with this control
+		// version. Repair/confirm durable dispatch registration when it is
+		// still queued, but never replay an attempt that already advanced.
+		s.completeResumeAcceptance(w, r, &req, snap.Status)
+		return
+	}
 	if req.ControlVersion <= snap.ControlVersion {
 		writeAPIError(w, http.StatusConflict, "CONTROL_VERSION_STALE", "control_version must strictly increase")
 		return
@@ -279,11 +302,26 @@ func (s *Server) handleResumeTask(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusConflict, "RESUME_REJECTED", reasonOrDefault(resp.Reason, "resume rejected"))
 		return
 	}
-	if resp.Status == "QUEUED" && s.cfg.Dispatcher != nil {
-		s.cfg.Dispatcher.TrackTask(req.TaskID, req.Generation)
+	s.recordResumeCommit(&req)
+	s.completeResumeAcceptance(w, r, &req, resp.Status)
+}
+
+func (s *Server) completeResumeAcceptance(
+	w http.ResponseWriter,
+	r *http.Request,
+	req *task.ResumeTaskReq,
+	status model.TaskStatus,
+) {
+	if status == model.TaskStatusQueued || status == model.TaskStatusClaiming {
+		if s.cfg.Dispatcher != nil {
+			if err := s.cfg.Dispatcher.EnsureQueuedDurable(r.Context(), req.TaskID, req.Generation); err != nil {
+				writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
+				return
+			}
+		}
+		s.publishTaskEvent("task_resumed", map[string]any{"task_id": req.TaskID, "generation": req.Generation, "status": status})
 	}
-	s.publishTaskEvent("task_resumed", map[string]any{"task_id": req.TaskID, "generation": req.Generation, "status": resp.Status})
-	writeJSON(w, http.StatusOK, resp)
+	writeJSON(w, http.StatusOK, &task.ResumeTaskResp{Accepted: true, Status: status})
 }
 
 func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
@@ -322,6 +360,7 @@ func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 		abortReq, abortAppID = mergeCancelTarget(req.TaskID, resp, fallbackReq, fallbackAppID)
 	}
 	s.forwardWorkerAbortTarget(r.Context(), abortAppID, abortReq)
+	s.wakeDispatcher()
 	s.publishTaskEvent("task_canceled", map[string]any{"task_id": req.TaskID, "generation": req.Generation, "status": resp.Status})
 	writeJSON(w, http.StatusOK, resp)
 }

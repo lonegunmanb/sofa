@@ -20,6 +20,7 @@ import (
 const (
 	defaultDispatcherInterval = 200 * time.Millisecond
 	defaultLaunchTimeout      = 60 * time.Second
+	maxPendingRetryDelay      = time.Second
 )
 
 var (
@@ -57,11 +58,21 @@ type Dispatcher struct {
 	mu      sync.Mutex
 	tracked map[string]*trackedTask
 	stepMu  sync.Mutex
+	wake    chan struct{}
+	nextSeq uint64
+
+	signalSeq        uint64
+	rehydratePending bool
+	rehydrateAttempt int
+	rehydrateRetryAt time.Time
 }
 
 type trackedTask struct {
 	taskID           string
 	generation       uint64
+	seq              uint64
+	holdsLease       bool
+	promoteSeq       uint64
 	claimSeq         uint64
 	attempt          uint64
 	leaseKey         string
@@ -104,29 +115,390 @@ func (d *Dispatcher) TrackTask(taskID string, generation uint64) {
 		return
 	}
 	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.trackLocked(taskID, generation)
+	d.mu.Unlock()
+	d.Wake()
+}
+
+func (d *Dispatcher) trackLocked(taskID string, generation uint64) bool {
 	if d.tracked == nil {
 		d.tracked = make(map[string]*trackedTask)
 	}
 	existing, ok := d.tracked[taskID]
+	if ok {
+		if existing.generation == generation {
+			return false
+		}
+		existing.generation = generation
+		existing.claimSeq = 1
+		existing.attempt = 0
+		existing.leaseKey = ""
+		existing.issuedAt = time.Time{}
+		existing.pending = false
+		existing.nextEligible = time.Time{}
+		existing.holdsLease = false
+		existing.promoteSeq = 0
+		existing.launchingLeaseID = ""
+		existing.launchingSince = time.Time{}
+		return true
+	}
+	d.nextSeq++
+	seq := d.nextSeq
+	d.tracked[taskID] = &trackedTask{taskID: taskID, generation: generation, claimSeq: 1, seq: seq}
+	d.signalSeq++
+	d.promoteOlderPendingLocked(seq)
+	return true
+}
+
+// promoteOlderPendingLocked clears retry deferrals and records a reconsideration
+// signal on older queued claims so a newly submitted task can never jump ahead
+// of a waiting task and an in-flight Pending reply cannot re-defer the older task.
+func (d *Dispatcher) promoteOlderPendingLocked(seq uint64) {
+	for _, tracked := range d.tracked {
+		if tracked.seq < seq && tracked.pending {
+			tracked.promoteSeq++
+			tracked.nextEligible = time.Time{}
+		}
+	}
+}
+
+// noteLeaseReleaseLocked records that capacity was returned to the registry.
+// Every pending task (including one whose ClaimSlot reply is still in flight)
+// becomes immediately eligible and older tasks are retried first.
+func (d *Dispatcher) noteLeaseReleaseLocked() {
+	d.signalSeq++
+	for _, tracked := range d.tracked {
+		if tracked.pending {
+			tracked.promoteSeq++
+			tracked.nextEligible = time.Time{}
+		}
+	}
+}
+
+func (d *Dispatcher) claimPromotedSince(taskID string, captured uint64) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	tracked, ok := d.tracked[taskID]
+	return ok && tracked.promoteSeq != captured
+}
+
+func (d *Dispatcher) clearEligibility(taskID string) {
+	d.mu.Lock()
+	if tracked, ok := d.tracked[taskID]; ok {
+		tracked.nextEligible = time.Time{}
+	}
+	d.mu.Unlock()
+}
+
+// EnsureQueuedDurable records an accepted queued task in the durable registry
+// discovery source before the server acknowledges submission. It records the
+// task's pending claim key and performs one ClaimSlot call so a restart before
+// the first dispatcher pass still discovers the task via the registry's
+// PendingQueue or Leases. It never binds or starts the task; the regular
+// dispatcher pass performs that step.
+func (d *Dispatcher) EnsureQueuedDurable(ctx context.Context, taskID string, generation uint64) error {
+	if d == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return nil
+	}
+	d.stepMu.Lock()
+	defer d.stepMu.Unlock()
+	d.TrackTask(taskID, generation)
+	if d.Tasks == nil || d.Registry == nil {
+		return nil
+	}
+	resp, err := d.Tasks.GetTask(ctx, &task.GetTaskReq{TaskID: taskID, Generation: generation})
+	if err != nil {
+		return fmt.Errorf("nib server: dispatcher preclaim GetTask %q: %w", taskID, err)
+	}
+	if resp == nil || !resp.Found {
+		return nil
+	}
+	if resp.Status != model.TaskStatusQueued && resp.Status != model.TaskStatusClaiming {
+		return nil
+	}
+	if strings.TrimSpace(resp.Spec.Executor) == "" {
+		return nil
+	}
+	if err := d.preclaimOlderQueuedTasks(ctx, taskID); err != nil {
+		return err
+	}
+	return d.preclaimAcceptedTask(ctx, taskID, resp)
+}
+
+// preclaimOlderQueuedTasks gives already accepted older tasks their registry
+// admission attempt before a newly submitted task can take the same free slot.
+func (d *Dispatcher) preclaimOlderQueuedTasks(ctx context.Context, newerTaskID string) error {
+	newerSeq, ok := d.taskSeq(newerTaskID)
 	if !ok {
+		return nil
+	}
+	for _, olderID := range d.trackedIDs() {
+		seq, ok := d.taskSeq(olderID)
+		if !ok || seq >= newerSeq {
+			break
+		}
+		if d.holdsLease(olderID) {
+			continue
+		}
+		snap, due := d.dueSnapshot(olderID)
+		if !due {
+			continue
+		}
+		resp, err := d.Tasks.GetTask(ctx, &task.GetTaskReq{TaskID: olderID, Generation: snap.generation})
+		if err != nil {
+			d.deferTask(newerTaskID, d.interval())
+			return fmt.Errorf("nib server: dispatcher older preclaim GetTask %q: %w", olderID, err)
+		}
+		if resp == nil || !resp.Found {
+			continue
+		}
+		if resp.Status != model.TaskStatusQueued && resp.Status != model.TaskStatusClaiming {
+			continue
+		}
+		if strings.TrimSpace(resp.Spec.Executor) == "" {
+			continue
+		}
+		if err := d.preclaimAcceptedTask(ctx, olderID, resp); err != nil {
+			d.deferTask(newerTaskID, d.interval())
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *Dispatcher) taskSeq(taskID string) (uint64, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	tracked, ok := d.tracked[taskID]
+	if !ok {
+		return 0, false
+	}
+	return tracked.seq, true
+}
+
+// preclaimAcceptedTask records the pending claim and performs one ClaimSlot
+// call so a restart before the first dispatcher pass can discover the task.
+// It never binds or starts the task; the regular pass performs that step.
+func (d *Dispatcher) preclaimAcceptedTask(ctx context.Context, taskID string, resp *task.GetTaskResp) error {
+	if d.holdsLease(taskID) {
+		probe := &leaseProbe{d: d, ctx: ctx}
+		confirmed, releaseErr := d.confirmLeaseRelease(probe, taskID)
+		if releaseErr != nil {
+			d.deferTask(taskID, d.interval())
+			return fmt.Errorf("nib server: dispatcher preclaim lease check %q: %w", taskID, releaseErr)
+		}
+		if !confirmed {
+			// The previous attempt still owns a live registry lease; the regular
+			// dispatcher pass waits for that lease to be released first.
+			d.deferTask(taskID, d.interval())
+			return nil
+		}
+	}
+	snap := d.beginClaim(taskID, resp.Attempt, resp.PendingClaimKey)
+	claimReq := buildClaimRequest(snap, resp)
+	if err := d.ensurePendingClaimRecorded(ctx, snap, claimReq); err != nil {
+		d.deferTask(taskID, d.interval())
+		return err
+	}
+	claimResp, err := d.Registry.ClaimSlot(ctx, claimReq)
+	if err != nil {
+		d.deferTask(taskID, d.interval())
+		return fmt.Errorf("nib server: dispatcher preclaim ClaimSlot %q: %w", taskID, err)
+	}
+	if claimResp == nil {
+		d.deferTask(taskID, d.interval())
+		return errors.New("nib server: dispatcher preclaim returned no ClaimSlot response")
+	}
+	switch {
+	case claimResp.Granted:
+		// The grant is a durable unbound claim discovered via the registry
+		// Lease scan after restart; the regular pass replays ClaimSlot and
+		// binds/starts it, so it is not yet an observed active lease.
+		return nil
+	case claimResp.Pending:
+		delay := claimResp.RetryAfter
+		if delay <= 0 {
+			delay = d.interval()
+		}
+		if delay > maxPendingRetryDelay {
+			delay = maxPendingRetryDelay
+		}
+		d.deferTask(taskID, delay)
+		return nil
+	case claimResp.Superseded && claimVerdictMatchesOwner(claimReq, claimResp):
+		return d.retireSupersededTask(ctx, snap, claimReq.LeaseKey)
+	default:
+		retained, clearErr := d.handleRejectedClaim(ctx, snap, claimReq.LeaseKey)
+		if retained {
+			// A preclaimed registry lease is still live. Keep the task's pending
+			// key so the next pass can bind it once the policy rejection clears.
+			return nil
+		}
+		reason := claimResp.Reason
+		if reason == "" {
+			reason = "claim rejected"
+		}
+		return errors.Join(errors.New("nib server: dispatcher preclaim rejected: "+reason), clearErr)
+	}
+}
+
+// Wake nudges the dispatcher run loop to evaluate tracked tasks immediately.
+func (d *Dispatcher) Wake() {
+	if d == nil {
+		return
+	}
+	ch := d.wakeChannel()
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (d *Dispatcher) wakeChannel() chan struct{} {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.wake == nil {
+		d.wake = make(chan struct{}, 1)
+	}
+	return d.wake
+}
+
+// Rehydrate re-tracks persisted queued tasks and active lease owners discovered
+// in the registry. A failed read schedules a bounded-backoff retry instead of
+// permanently orphaning persisted work for this dispatcher incarnation.
+func (d *Dispatcher) Rehydrate(ctx context.Context) {
+	if d == nil || d.Tasks == nil || d.Registry == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	resp, err := d.Registry.ListProcesses(ctx, &registry.ListProcessesReq{})
+	if err != nil || resp == nil {
+		d.noteRehydrateFailure()
+		return
+	}
+	failed := false
+	seen := make(map[string]struct{}, len(resp.PendingQueue)+len(resp.Leases))
+	for _, claim := range resp.PendingQueue {
+		taskID := strings.TrimSpace(claim.OwnerActorID)
+		if taskID == "" || (claim.OwnerActorType != "" && claim.OwnerActorType != task.ActorType) {
+			continue
+		}
+		if _, dup := seen[taskID]; dup {
+			continue
+		}
+		seen[taskID] = struct{}{}
+		if err := d.rehydrateTask(ctx, taskID, false); err != nil {
+			failed = true
+		}
+	}
+	// Tracking active lease owners lets a restarted dispatcher observe slot
+	// releases (completion, pause, cancel, or expiry) and wake waiting queued
+	// tasks immediately instead of only waiting for the retry deadline.
+	for _, lease := range resp.Leases {
+		taskID := strings.TrimSpace(lease.OwnerActorID)
+		if taskID == "" || (lease.OwnerActorType != "" && lease.OwnerActorType != task.ActorType) {
+			continue
+		}
+		if _, dup := seen[taskID]; dup {
+			continue
+		}
+		seen[taskID] = struct{}{}
+		if err := d.rehydrateTask(ctx, taskID, true); err != nil {
+			failed = true
+		}
+	}
+	if failed {
+		d.noteRehydrateFailure()
+		return
+	}
+	d.mu.Lock()
+	d.rehydratePending = false
+	d.rehydrateAttempt = 0
+	d.rehydrateRetryAt = time.Time{}
+	d.mu.Unlock()
+}
+
+func (d *Dispatcher) noteRehydrateFailure() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.rehydratePending = true
+	d.rehydrateAttempt++
+	delay := d.interval()
+	if delay <= 0 {
+		delay = time.Millisecond
+	}
+	for i := 1; i < d.rehydrateAttempt && delay < maxPendingRetryDelay; i++ {
+		delay *= 2
+	}
+	if delay > maxPendingRetryDelay {
+		delay = maxPendingRetryDelay
+	}
+	d.rehydrateRetryAt = d.clock().Add(delay)
+}
+
+func (d *Dispatcher) retryRehydrateIfDue(ctx context.Context) {
+	d.mu.Lock()
+	due := d.rehydratePending && !d.clock().Before(d.rehydrateRetryAt)
+	d.mu.Unlock()
+	if due {
+		d.Rehydrate(ctx)
+	}
+}
+
+func (d *Dispatcher) rehydrateTask(ctx context.Context, taskID string, fromLease bool) error {
+	resp, err := d.Tasks.GetTask(ctx, &task.GetTaskReq{TaskID: taskID})
+	if err != nil {
+		return fmt.Errorf("nib server: rehydrate GetTask %q: %w", taskID, err)
+	}
+	if resp == nil || !resp.Found {
+		return nil
+	}
+	switch resp.Status {
+	case model.TaskStatusQueued, model.TaskStatusClaiming:
+		// A QUEUED task found in the lease list holds an unbound pending grant:
+		// the dispatcher must replay ClaimSlot and bind/start it, not wait for
+		// the lease to be released.
+		d.TrackTask(taskID, resp.Generation)
+	case model.TaskStatusLaunching, model.TaskStatusRunning:
+		d.ensureTrackedHeld(taskID, resp.Generation)
+	default:
+		if fromLease {
+			d.ensureTrackedHeld(taskID, resp.Generation)
+		}
+	}
+	return nil
+}
+
+func (d *Dispatcher) ensureTrackedHeld(taskID string, generation uint64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.tracked == nil {
+		d.tracked = make(map[string]*trackedTask)
+	}
+	tracked, ok := d.tracked[taskID]
+	if !ok {
+		d.nextSeq++
 		d.tracked[taskID] = &trackedTask{
 			taskID:     taskID,
 			generation: generation,
-			claimSeq:   1,
+			seq:        d.nextSeq,
+			holdsLease: true,
 		}
 		return
 	}
-	if existing.generation == generation {
-		return
+	if tracked.generation != generation && generation != 0 {
+		tracked.generation = generation
 	}
-	existing.generation = generation
-	existing.claimSeq = 1
-	existing.attempt = 0
-	existing.leaseKey = ""
-	existing.issuedAt = time.Time{}
-	existing.pending = false
-	existing.nextEligible = time.Time{}
+	tracked.holdsLease = true
 }
 
 // Run polls tracked tasks until ctx is cancelled.
@@ -137,6 +509,8 @@ func (d *Dispatcher) Run(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	wake := d.wakeChannel()
+	d.Rehydrate(ctx)
 	ticker := time.NewTicker(d.interval())
 	defer ticker.Stop()
 	_ = d.Step(ctx)
@@ -146,11 +520,14 @@ func (d *Dispatcher) Run(ctx context.Context) {
 			return
 		case <-ticker.C:
 			_ = d.Step(ctx)
+		case <-wake:
+			_ = d.Step(ctx)
 		}
 	}
 }
 
-// Step runs one placement pass over all tracked tasks.
+// Step runs one placement pass over all tracked tasks and, while intake or
+// release signals keep arriving, reconsiders pending tasks oldest-first.
 func (d *Dispatcher) Step(ctx context.Context) error {
 	if d == nil {
 		return nil
@@ -166,41 +543,181 @@ func (d *Dispatcher) Step(ctx context.Context) error {
 	}
 	d.stepMu.Lock()
 	defer d.stepMu.Unlock()
+	d.retryRehydrateIfDue(ctx)
 	var errs []error
-	for _, taskID := range d.trackedIDs() {
-		if err := d.stepTask(ctx, taskID); err != nil {
-			errs = append(errs, err)
+	const maxDispatchRounds = 3
+	for round := 0; round < maxDispatchRounds; round++ {
+		probe := &leaseProbe{d: d, ctx: ctx}
+		released, passErrs := d.stepPass(ctx, probe, d.trackedIDs())
+		errs = append(errs, passErrs...)
+		if !released {
+			break
 		}
 	}
 	return errors.Join(errs...)
 }
 
+func (d *Dispatcher) stepPass(ctx context.Context, probe *leaseProbe, ids []string) (bool, []error) {
+	var errs []error
+	released := false
+	for _, taskID := range ids {
+		signalBefore := d.signalSnapshot()
+		taskReleased, err := d.stepTask(ctx, probe, taskID)
+		if taskReleased {
+			released = true
+		}
+		if err != nil {
+			errs = append(errs, err)
+		}
+		if d.signalSnapshot() != signalBefore {
+			// Intake or a confirmed release arrived while this task's claim was
+			// in flight. Restart from the oldest task before letting newer work
+			// consume the newly available capacity.
+			released = true
+			break
+		}
+	}
+	return released, errs
+}
+
+func (d *Dispatcher) signalSnapshot() uint64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.signalSeq
+}
+
 func (d *Dispatcher) trackedIDs() []string {
 	d.mu.Lock()
-	ids := make([]string, 0, len(d.tracked))
-	for id := range d.tracked {
-		ids = append(ids, id)
+	type entry struct {
+		id  string
+		seq uint64
+	}
+	entries := make([]entry, 0, len(d.tracked))
+	for id, tracked := range d.tracked {
+		entries = append(entries, entry{id: id, seq: tracked.seq})
 	}
 	d.mu.Unlock()
-	sort.Strings(ids)
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].seq != entries[j].seq {
+			return entries[i].seq < entries[j].seq
+		}
+		return entries[i].id < entries[j].id
+	})
+	ids := make([]string, len(entries))
+	for i, item := range entries {
+		ids[i] = item.id
+	}
 	return ids
 }
 
-func (d *Dispatcher) stepTask(ctx context.Context, taskID string) error {
+// leaseProbe lazily snapshots the registry's live leases once per dispatcher
+// pass so release wakeups are driven by observed lease removal rather than by
+// an early terminal/PAUSING status transition.
+type leaseProbe struct {
+	d      *Dispatcher
+	ctx    context.Context
+	loaded bool
+	err    error
+	held   map[string]struct{}
+}
+
+func (p *leaseProbe) isHeld(taskID string) (bool, error) {
+	if !p.loaded {
+		p.loaded = true
+		resp, err := p.d.Registry.ListProcesses(p.ctx, &registry.ListProcessesReq{})
+		if err != nil {
+			p.err = fmt.Errorf("nib server: observe leases: %w", err)
+			return false, p.err
+		}
+		if resp == nil {
+			p.err = errors.New("nib server: observe leases: nil ListProcesses response")
+			return false, p.err
+		}
+		p.held = make(map[string]struct{}, len(resp.Leases))
+		for _, lease := range resp.Leases {
+			id := strings.TrimSpace(lease.OwnerActorID)
+			if id == "" || (lease.OwnerActorType != "" && lease.OwnerActorType != task.ActorType) {
+				continue
+			}
+			p.held[id] = struct{}{}
+		}
+	}
+	if p.err != nil {
+		return false, p.err
+	}
+	_, ok := p.held[taskID]
+	return ok, nil
+}
+
+func (d *Dispatcher) holdsLease(taskID string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	tracked, ok := d.tracked[taskID]
+	return ok && tracked.holdsLease
+}
+
+// confirmLeaseRelease clears the held-lease marker only after the registry
+// confirms the lease is gone, and records the release wake signal.
+func (d *Dispatcher) confirmLeaseRelease(probe *leaseProbe, taskID string) (bool, error) {
+	if !d.holdsLease(taskID) {
+		return false, nil
+	}
+	held, err := probe.isHeld(taskID)
+	if err != nil {
+		return false, err
+	}
+	if held {
+		return false, nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	tracked, ok := d.tracked[taskID]
+	if !ok || !tracked.holdsLease {
+		return false, nil
+	}
+	tracked.holdsLease = false
+	d.noteLeaseReleaseLocked()
+	return true, nil
+}
+
+func (d *Dispatcher) markLeaseHeld(taskID string, held bool) {
+	d.mu.Lock()
+	if tracked, ok := d.tracked[taskID]; ok {
+		tracked.holdsLease = held
+	}
+	d.mu.Unlock()
+}
+
+func (d *Dispatcher) releaseConfirmed(taskID string) {
+	d.mu.Lock()
+	if tracked, ok := d.tracked[taskID]; ok {
+		tracked.holdsLease = false
+	}
+	d.noteLeaseReleaseLocked()
+	d.mu.Unlock()
+}
+
+func (d *Dispatcher) stepTask(ctx context.Context, probe *leaseProbe, taskID string) (bool, error) {
 	snap, ok := d.dueSnapshot(taskID)
 	if !ok {
-		return nil
+		return false, nil
 	}
 	taskResp, err := d.Tasks.GetTask(ctx, &task.GetTaskReq{TaskID: taskID, Generation: snap.generation})
 	if err != nil {
 		d.deferTask(taskID, d.interval())
-		return fmt.Errorf("nib server: dispatcher GetTask %q: %w", taskID, err)
+		return false, fmt.Errorf("nib server: dispatcher GetTask %q: %w", taskID, err)
 	}
-	if !d.isDispatchable(taskID, snap.generation, taskResp) {
+	dispatchable, released, dispatchErr := d.isDispatchable(ctx, probe, taskID, snap.generation, taskResp)
+	if dispatchErr != nil {
+		d.deferTask(taskID, d.interval())
+		return released, dispatchErr
+	}
+	if !dispatchable {
 		if taskResp != nil && taskResp.Generation != 0 && snap.generation != 0 && taskResp.Generation != snap.generation {
-			return nil
+			return released, nil
 		}
-		return d.maybeRecoverStuckLaunch(ctx, taskID, taskResp)
+		recovered, recoverErr := d.maybeRecoverStuckLaunch(ctx, taskID, taskResp)
+		return released || recovered, recoverErr
 	}
 	d.clearLaunching(taskID)
 	snap = d.beginClaim(taskID, taskResp.Attempt, taskResp.PendingClaimKey)
@@ -210,34 +727,87 @@ func (d *Dispatcher) stepTask(ctx context.Context, taskID string) error {
 	// lost ClaimSlot reply or a pause/cancel racing the admission.
 	if err := d.ensurePendingClaimRecorded(ctx, snap, claimReq); err != nil {
 		d.deferTask(taskID, d.interval())
-		return err
+		return released, err
 	}
 	claimResp, err := d.Registry.ClaimSlot(ctx, claimReq)
 	if err != nil {
 		d.deferTask(taskID, d.interval())
-		return fmt.Errorf("nib server: dispatcher ClaimSlot %q: %w", taskID, err)
+		return released, fmt.Errorf("nib server: dispatcher ClaimSlot %q: %w", taskID, err)
 	}
-	return d.handleClaim(ctx, snap, taskResp, claimReq, claimResp)
+	releasedByClaim, claimErr := d.handleClaim(ctx, snap, taskResp, claimReq, claimResp)
+	return released || releasedByClaim, claimErr
 }
 
-func (d *Dispatcher) isDispatchable(taskID string, generation uint64, resp *task.GetTaskResp) bool {
+func (d *Dispatcher) isDispatchable(ctx context.Context, probe *leaseProbe, taskID string, generation uint64, resp *task.GetTaskResp) (bool, bool, error) {
 	if resp != nil && resp.Generation != 0 && generation != 0 && resp.Generation != generation {
 		d.dropTask(taskID, generation)
-		return false
+		return false, false, nil
 	}
 	if resp == nil || !resp.Found {
 		d.deferTask(taskID, d.interval())
-		return false
+		return false, false, nil
 	}
 	if resp.Status.IsTerminal() {
-		d.dropTask(taskID, generation)
-		return false
+		return d.finishHeldTask(probe, taskID, generation, resp)
 	}
-	if resp.Status != model.TaskStatusQueued || strings.TrimSpace(resp.Spec.Executor) == "" {
+	if resp.Status == model.TaskStatusLaunching || resp.Status == model.TaskStatusRunning {
 		d.deferTask(taskID, d.interval())
-		return false
+		return false, false, nil
 	}
-	return true
+	if resp.Status != model.TaskStatusQueued && resp.Status != model.TaskStatusClaiming {
+		if !d.holdsLease(taskID) {
+			d.deferTask(taskID, d.interval())
+			return false, false, nil
+		}
+		confirmed, err := d.confirmLeaseRelease(probe, taskID)
+		if err != nil {
+			d.deferTask(taskID, d.interval())
+			return false, false, err
+		}
+		d.deferTask(taskID, d.interval())
+		return false, confirmed, nil
+	}
+	released := false
+	if d.holdsLease(taskID) {
+		confirmed, err := d.confirmLeaseRelease(probe, taskID)
+		if err != nil {
+			d.deferTask(taskID, d.interval())
+			return false, false, err
+		}
+		if !confirmed {
+			// The attempt still owns its registry lease while a release retry
+			// is pending; do not admit a second lease for the same task.
+			d.deferTask(taskID, d.interval())
+			return false, false, nil
+		}
+		released = true
+	}
+	if strings.TrimSpace(resp.Spec.Executor) == "" {
+		d.deferTask(taskID, d.interval())
+		return false, released, nil
+	}
+	return true, released, nil
+}
+
+func (d *Dispatcher) finishHeldTask(probe *leaseProbe, taskID string, generation uint64, resp *task.GetTaskResp) (bool, bool, error) {
+	if d.holdsLease(taskID) {
+		confirmed, err := d.confirmLeaseRelease(probe, taskID)
+		if err != nil {
+			d.deferTask(taskID, d.interval())
+			return false, false, err
+		}
+		if !confirmed {
+			// Terminal status can be published before TaskActor's durable
+			// post-commit ReleaseSlot succeeds; retain observation state so the
+			// later registry lease removal still wakes deferred tasks.
+			d.deferTask(taskID, d.interval())
+			return false, false, nil
+		}
+		d.dropTask(taskID, generation)
+		return false, true, nil
+	}
+	d.dropTask(taskID, generation)
+	return false, false, nil
 }
 
 func buildClaimRequest(snap trackedTask, resp *task.GetTaskResp) *registry.ClaimSlotReq {
@@ -297,11 +867,11 @@ func (d *Dispatcher) handleClaim(
 	taskResp *task.GetTaskResp,
 	claimReq *registry.ClaimSlotReq,
 	claimResp *registry.ClaimSlotResp,
-) error {
+) (bool, error) {
 	if claimResp == nil {
 		// Ambiguous reply: keep the task-owned durable pending key and retry.
 		d.deferTask(snap.taskID, d.interval())
-		return nil
+		return false, nil
 	}
 	if claimResp.Granted {
 		return d.dispatchGranted(ctx, snap, taskResp, claimReq, claimResp)
@@ -313,13 +883,61 @@ func (d *Dispatcher) handleClaim(
 		if delay <= 0 {
 			delay = d.interval()
 		}
+		if delay > maxPendingRetryDelay {
+			delay = maxPendingRetryDelay
+		}
+		if d.claimPromotedSince(snap.taskID, snap.promoteSeq) {
+			// A new submission or confirmed slot release arrived while this
+			// ClaimSlot reply was in flight. The Pending verdict can predate
+			// that signal, so keep the older task immediately eligible instead
+			// of burying it behind the newer work.
+			d.clearEligibility(snap.taskID)
+			return false, nil
+		}
 		d.deferTask(snap.taskID, delay)
-		return nil
+		return false, nil
 	}
 	if claimResp.Superseded && claimVerdictMatchesOwner(claimReq, claimResp) {
-		return d.retireSupersededTask(ctx, snap, claimReq.LeaseKey)
+		return false, d.retireSupersededTask(ctx, snap, claimReq.LeaseKey)
 	}
-	return d.finishPendingClaimClear(ctx, snap, claimReq.LeaseKey)
+	_, err := d.handleRejectedClaim(ctx, snap, claimReq.LeaseKey)
+	return false, err
+}
+
+// handleRejectedClaim retains the task's pending claim key when a temporary
+// policy rejection arrives while its previously granted registry lease still
+// exists. Clearing the key would permanently strand that unbound slot.
+func (d *Dispatcher) handleRejectedClaim(ctx context.Context, snap trackedTask, leaseKey string) (bool, error) {
+	registered, err := d.taskLeaseRegistered(ctx, snap.taskID)
+	if err != nil {
+		d.deferTask(snap.taskID, d.interval())
+		return false, err
+	}
+	if registered {
+		d.deferTask(snap.taskID, d.interval())
+		return true, nil
+	}
+	return false, d.finishPendingClaimClear(ctx, snap, leaseKey)
+}
+
+func (d *Dispatcher) taskLeaseRegistered(ctx context.Context, taskID string) (bool, error) {
+	resp, err := d.Registry.ListProcesses(ctx, &registry.ListProcessesReq{})
+	if err != nil {
+		return false, fmt.Errorf("nib server: dispatcher claim rejection lease check %q: %w", taskID, err)
+	}
+	if resp == nil {
+		return false, errors.New("nib server: dispatcher claim rejection lease check returned nil")
+	}
+	for _, lease := range resp.Leases {
+		if strings.TrimSpace(lease.OwnerActorID) != taskID {
+			continue
+		}
+		if lease.OwnerActorType != "" && lease.OwnerActorType != task.ActorType {
+			continue
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 // claimVerdictMatchesOwner verifies an authoritative supersession verdict belongs
@@ -417,7 +1035,7 @@ func (d *Dispatcher) dispatchGranted(
 	taskResp *task.GetTaskResp,
 	claimReq *registry.ClaimSlotReq,
 	claimResp *registry.ClaimSlotResp,
-) error {
+) (bool, error) {
 	bindResp, bindErr := d.Tasks.BindLease(ctx, &task.BindLeaseReq{
 		TaskID:     snap.taskID,
 		Generation: snap.generation,
@@ -432,56 +1050,156 @@ func (d *Dispatcher) dispatchGranted(
 		// lease or still hold the durable pending key. Keep the same key so the
 		// next tick observes the task and never orphans the registry claim.
 		d.deferTask(snap.taskID, d.interval())
-		return describeBindFailure(bindErr, nil)
+		return false, describeBindFailure(bindErr, nil)
 	}
 	if bindResp == nil || !bindResp.Accepted {
-		// Release the registry lease BEFORE clearing the task-owned pending key:
-		// if the release fails, the task keeps its durable release obligation so
-		// a pause/cancel racing this failure still converges.
-		releaseErr := d.releaseLease(ctx, claimResp.LeaseID, claimReq.LeaseKey)
-		if releaseErr != nil {
-			d.deferTask(snap.taskID, d.interval())
-			return errors.Join(describeBindFailure(nil, bindResp), releaseErr)
-		}
-		if clearErr := d.finishPendingClaimClear(ctx, snap, claimReq.LeaseKey); clearErr != nil {
-			return errors.Join(describeBindFailure(nil, bindResp), clearErr)
-		}
-		return describeBindFailure(nil, bindResp)
+		return d.handleBindRejection(ctx, snap, claimReq, claimResp, bindResp)
 	}
 	startReq := buildStartTaskReq(snap, taskResp, claimReq, claimResp, bindResp.Attempt)
 	startResp, startErr := d.startTask(ctx, claimResp.AppID, startReq)
 	if startErr != nil || startResp == nil || !startResp.Accepted {
-		failure := describeStartFailure(startErr, startResp)
-		suspectErr := d.reportSuspect(ctx, claimResp.ProcessID, failure)
-		rollbackErr := d.rollbackLaunch(ctx, snap.taskID, claimResp.LeaseID, claimReq.LeaseKey, claimResp.ProcessID, claimResp.AppID, "start_task failed: "+failure)
-		releaseErr := d.releaseLease(ctx, claimResp.LeaseID, claimReq.LeaseKey)
-		d.rotateClaim(snap.taskID, d.interval())
-		return errors.Join(describeStartError(startErr, failure), suspectErr, rollbackErr, releaseErr)
+		return d.handleStartFailure(ctx, snap, claimReq, claimResp, startErr, startResp)
 	}
 	d.rotateClaim(snap.taskID, 0)
+	d.markLeaseHeld(snap.taskID, true)
 	d.publishDispatched(snap, taskResp, claimResp, claimReq.LeaseKey, bindResp.Attempt)
-	return nil
+	return false, nil
 }
 
-func (d *Dispatcher) maybeRecoverStuckLaunch(ctx context.Context, taskID string, resp *task.GetTaskResp) error {
+// handleBindRejection distinguishes a duplicate dispatcher replaying an
+// already-adopted RUNNING/LAUNCHING lease from a genuinely unowned grant. A
+// losing dispatcher must never release a lease that another dispatcher already
+// bound and started.
+func (d *Dispatcher) handleBindRejection(
+	ctx context.Context,
+	snap trackedTask,
+	claimReq *registry.ClaimSlotReq,
+	claimResp *registry.ClaimSlotResp,
+	bindResp *task.BindLeaseResp,
+) (bool, error) {
+	disposition, err := d.classifyBindRejection(ctx, snap, claimReq, claimResp)
+	if err != nil {
+		d.deferTask(snap.taskID, d.interval())
+		return false, errors.Join(describeBindFailure(nil, bindResp), err)
+	}
+	if disposition == bindRejectedAdopted {
+		d.adoptExistingLease(snap.taskID)
+		return false, nil
+	}
+	// Release the registry lease BEFORE clearing the task-owned pending key:
+	// if the release fails, the task keeps its durable release obligation so a
+	// pause/cancel racing this failure still converges.
+	if disposition == bindRejectedUnknown {
+		d.deferTask(snap.taskID, d.interval())
+		return false, describeBindFailure(nil, bindResp)
+	}
+	releaseErr := d.releaseLease(ctx, claimResp.LeaseID, claimReq.LeaseKey)
+	if releaseErr != nil {
+		d.markLeaseHeld(snap.taskID, true)
+		d.deferTask(snap.taskID, d.interval())
+		return false, errors.Join(describeBindFailure(nil, bindResp), releaseErr)
+	}
+	d.releaseConfirmed(snap.taskID)
+	if clearErr := d.finishPendingClaimClear(ctx, snap, claimReq.LeaseKey); clearErr != nil {
+		return true, errors.Join(describeBindFailure(nil, bindResp), clearErr)
+	}
+	return true, describeBindFailure(nil, bindResp)
+}
+
+type bindRejectionDisposition int
+
+const (
+	bindRejectedUnknown bindRejectionDisposition = iota
+	bindRejectedUnowned
+	bindRejectedAdopted
+)
+
+func (d *Dispatcher) classifyBindRejection(
+	ctx context.Context,
+	snap trackedTask,
+	claimReq *registry.ClaimSlotReq,
+	claimResp *registry.ClaimSlotResp,
+) (bindRejectionDisposition, error) {
+	resp, err := d.Tasks.GetTask(ctx, &task.GetTaskReq{TaskID: snap.taskID, Generation: snap.generation})
+	if err != nil {
+		return bindRejectedUnknown, fmt.Errorf("nib server: dispatcher bind ownership GetTask: %w", err)
+	}
+	if claimReq == nil || strings.TrimSpace(claimReq.LeaseKey) == "" {
+		return bindRejectedUnknown, errors.New("nib server: dispatcher bind ownership has no claim key")
+	}
+	if resp == nil || !resp.Found {
+		return bindRejectedUnowned, nil
+	}
+	sameLease := resp.LeaseKey == claimReq.LeaseKey &&
+		(resp.LeaseID == "" || claimResp.LeaseID == "" || resp.LeaseID == claimResp.LeaseID)
+	if sameLease && (resp.Status == model.TaskStatusLaunching || resp.Status == model.TaskStatusRunning) {
+		return bindRejectedAdopted, nil
+	}
+	return bindRejectedUnowned, nil
+}
+
+func (d *Dispatcher) adoptExistingLease(taskID string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	tracked, ok := d.tracked[taskID]
+	if !ok {
+		return
+	}
+	tracked.pending = false
+	tracked.holdsLease = true
+	tracked.launchingLeaseID = ""
+	tracked.launchingSince = time.Time{}
+	tracked.nextEligible = d.clock().Add(d.interval())
+}
+
+func (d *Dispatcher) handleStartFailure(
+	ctx context.Context,
+	snap trackedTask,
+	claimReq *registry.ClaimSlotReq,
+	claimResp *registry.ClaimSlotResp,
+	startErr error,
+	startResp *worker.StartTaskResp,
+) (bool, error) {
+	failure := describeStartFailure(startErr, startResp)
+	suspectErr := d.reportSuspect(ctx, claimResp.ProcessID, failure)
+	rollbackErr := d.rollbackLaunch(ctx, snap.taskID, claimResp.LeaseID, claimReq.LeaseKey, claimResp.ProcessID, claimResp.AppID, "start_task failed: "+failure)
+	releaseErr := d.releaseLease(ctx, claimResp.LeaseID, claimReq.LeaseKey)
+	d.rotateClaim(snap.taskID, d.interval())
+	if releaseErr != nil {
+		// TaskActor retains a durable PendingRelease and retries it; retain the
+		// lease observation so the later registry lease removal still wakes
+		// deferred queued tasks.
+		d.markLeaseHeld(snap.taskID, true)
+		return false, errors.Join(describeStartError(startErr, failure), suspectErr, rollbackErr, releaseErr)
+	}
+	d.releaseConfirmed(snap.taskID)
+	return true, errors.Join(describeStartError(startErr, failure), suspectErr, rollbackErr)
+}
+
+func (d *Dispatcher) maybeRecoverStuckLaunch(ctx context.Context, taskID string, resp *task.GetTaskResp) (bool, error) {
 	if resp == nil || !resp.Found || resp.Status != model.TaskStatusLaunching {
 		d.clearLaunching(taskID)
-		return nil
+		return false, nil
 	}
 	leaseID := strings.TrimSpace(resp.LeaseID)
 	leaseKey := strings.TrimSpace(resp.LeaseKey)
 	if leaseID == "" && leaseKey == "" {
-		return nil
+		return false, nil
 	}
 	if !d.launchTimedOut(taskID, leaseID) {
-		return nil
+		return false, nil
 	}
 	reason := fmt.Sprintf("launch timeout exceeded (%s) without StartExecution", d.launchTimeout())
 	rollbackErr := d.rollbackLaunch(ctx, taskID, leaseID, leaseKey, resp.ProcessID, resp.AppID, reason)
 	releaseErr := d.releaseLease(ctx, leaseID, leaseKey)
 	d.clearLaunching(taskID)
 	d.rotateClaim(taskID, d.interval())
-	return errors.Join(rollbackErr, releaseErr)
+	if releaseErr != nil {
+		d.markLeaseHeld(taskID, true)
+		return false, errors.Join(rollbackErr, releaseErr)
+	}
+	d.releaseConfirmed(taskID)
+	return true, rollbackErr
 }
 
 func (d *Dispatcher) rollbackLaunch(
@@ -614,6 +1332,13 @@ func (d *Dispatcher) dueSnapshot(taskID string) (trackedTask, bool) {
 	task, ok := d.tracked[taskID]
 	if !ok {
 		return trackedTask{}, false
+	}
+	if task.holdsLease {
+		// Lease-holding tasks stay observable so a release that lands between
+		// passes (including after an interim PAUSING/terminal status) wakes
+		// deferred queued tasks on the very next pass instead of waiting for a
+		// retry deadline.
+		return *task, true
 	}
 	if !task.nextEligible.IsZero() && d.clock().Before(task.nextEligible) {
 		return trackedTask{}, false
