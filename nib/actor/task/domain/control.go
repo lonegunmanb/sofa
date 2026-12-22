@@ -265,17 +265,47 @@ func Cancel(st *State, req *tasktypes.CancelTaskReq, now time.Time) (CancelVerdi
 		return CancelRejected, &tasktypes.CancelTaskResp{Reason: "generation mismatch"}, nil
 	}
 	if rec.Status.IsTerminal() {
-		return CancelTerminal, &tasktypes.CancelTaskResp{Accepted: true, Status: rec.Status}, nil
+		resp := &tasktypes.CancelTaskResp{Accepted: true, Status: rec.Status}
+		copyCancelAbortTargetToResp(resp, rec)
+		return CancelTerminal, resp, nil
 	}
 	if req.ControlVersion <= rec.AppliedControlVersion && rec.AppliedControlVersion != 0 {
 		return CancelRejected, &tasktypes.CancelTaskResp{Status: rec.Status, Reason: "control_version must strictly increase"}, nil
 	}
 	rec.AppliedControlVersion = req.ControlVersion
+	resp := &tasktypes.CancelTaskResp{Accepted: true, Status: model.TaskStatusCanceled}
+	captureCancelAbortTarget(rec)
+	copyCancelAbortTargetToResp(resp, rec)
 	if _, err := finalizeTerminal(st, model.TaskStatusCanceled, "", nil, "", now, now); err != nil {
 		return CancelRejected, &tasktypes.CancelTaskResp{Reason: err.Error()}, err
 	}
 	rec.TerminalFromCancel = true
-	return CancelAccepted, &tasktypes.CancelTaskResp{Accepted: true, Status: model.TaskStatusCanceled}, nil
+	return CancelAccepted, resp, nil
+}
+
+// captureCancelAbortTarget persists the active assignment before terminal
+// finalization clears the live lease fields, so a retried CancelTask after a
+// lost actor reply can replay the fenced worker abort.
+func captureCancelAbortTarget(rec *TaskRecord) {
+	if rec == nil || (rec.LeaseID == "" && rec.LeaseKey == "") {
+		return
+	}
+	rec.CancelAbortLeaseID = rec.LeaseID
+	rec.CancelAbortGeneration = rec.Generation
+	rec.CancelAbortAttempt = rec.Attempt
+	rec.CancelAbortProcessID = rec.ProcessID
+	rec.CancelAbortAppID = rec.AppID
+}
+
+func copyCancelAbortTargetToResp(resp *tasktypes.CancelTaskResp, rec *TaskRecord) {
+	if resp == nil || rec == nil || rec.CancelAbortLeaseID == "" {
+		return
+	}
+	resp.CanceledLeaseID = rec.CancelAbortLeaseID
+	resp.CanceledGeneration = rec.CancelAbortGeneration
+	resp.CanceledAttempt = rec.CancelAbortAttempt
+	resp.CanceledProcessID = rec.CancelAbortProcessID
+	resp.CanceledAppID = rec.CancelAbortAppID
 }
 
 // ConfirmRelease clears one PendingRelease obligation only after the registry
