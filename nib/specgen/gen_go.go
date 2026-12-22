@@ -1284,14 +1284,18 @@ func exprHasLiteralMapKey(e *ExprIR) bool {
 }
 
 // renderInvariantHookWiring installs the generated CheckInvariants check and
-// optional actor-registered VerifyDomainParity on cfg.InvariantHook.
+// optional actor-registered VerifyDomainParity on cfg.InvariantHook. The hook
+// stays opt-in: callers enable it (tests/CI/MemHarness) by supplying a
+// non-nil cfg.InvariantHook, so model-bounded invariants never reject arbitrary
+// production inputs when the caller did not ask for checks.
 func (g *goActorGen) renderInvariantHookWiring() {
 	if g.hasModelLiteralMapInvariants() {
 		return
 	}
 	ir := g.ir
 	ctrl, dom := ir.CtrlType, ir.DomainType
-	g.linef("invariantHook := cfg.InvariantHook")
+	g.linef("if invariantHook := cfg.InvariantHook; invariantHook != nil {")
+	g.depth++
 	g.linef("cfg.InvariantHook = func(ctrl %s, dom %s) error {", ctrl, dom)
 	g.depth++
 	g.linef("if err := CheckInvariants(ctrl); err != nil {")
@@ -1314,12 +1318,9 @@ func (g *goActorGen) renderInvariantHookWiring() {
 		g.depth--
 		g.linef("}")
 	}
-	g.linef("if invariantHook != nil {")
-	g.depth++
 	g.linef("return invariantHook(ctrl, dom)")
 	g.depth--
 	g.linef("}")
-	g.linef("return nil")
 	g.depth--
 	g.linef("}")
 }
