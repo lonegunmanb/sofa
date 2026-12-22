@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -415,6 +416,41 @@ import "testing"
 func TestGeneratedCompiles(t *testing.T) {}
 `
 
+func fixtureRepoRoot(t *testing.T) string {
+	t.Helper()
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("resolve test source path")
+	}
+	return filepath.Dir(filepath.Dir(filepath.Dir(file)))
+}
+
+func writeStandaloneFixtureModule(t *testing.T, dir string) {
+	t.Helper()
+	root := fixtureRepoRoot(t)
+	rootGoMod, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		t.Fatalf("read repository go.mod: %v", err)
+	}
+	goMod := strings.Replace(string(rootGoMod), "module github.com/lonegunmanb/sofa", "module memoryvalid", 1)
+	goMod = strings.Replace(goMod,
+		"replace github.com/lonegunmanb/nib/sdk/go => ./nib/sdk/go",
+		"replace github.com/lonegunmanb/nib/sdk/go => "+filepath.Join(root, "nib", "sdk", "go"),
+		1,
+	)
+	goMod += "\nrequire github.com/lonegunmanb/sofa v0.0.0\n\nreplace github.com/lonegunmanb/sofa => " + root + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	goSum, err := os.ReadFile(filepath.Join(root, "go.sum"))
+	if err != nil {
+		t.Fatalf("read repository go.sum: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.sum"), goSum, 0o600); err != nil {
+		t.Fatalf("write go.sum: %v", err)
+	}
+}
+
 func writeMemoryFixturePackage(t *testing.T, specBody, harness string) (string, map[string][]byte) {
 	t.Helper()
 	dir := newTempGoModule(t)
@@ -788,8 +824,8 @@ func OnResetSteps(s *actorspec.Ctx, ctrl *TurnGateCtrl, dom TurnGateDomain, fx T
 	if !strings.Contains(machine, "for _, k := range actorrt.SortedKeys(prevCtrl.SlotStep) {") {
 		t.Fatalf("Go generator must iterate sorted map keys for range delete:\n%s", machine)
 	}
-	if !strings.Contains(machine, "nextCtrl.SlotStep = actorrt.MapDelete(nextCtrl.SlotStep, k, 0)") {
-		t.Fatalf("Go generator must lower actorspec.MapDelete:\n%s", machine)
+	if !strings.Contains(machine, "turnrt.TxMapDelete(turn, &nextCtrl.SlotStep, k, 0)") {
+		t.Fatalf("Go generator must lower actorspec.MapDelete transactionally:\n%s", machine)
 	}
 	tla, _, err := specgen.GenerateTLA(ir)
 	if err != nil {
@@ -844,8 +880,8 @@ func OnResetMap(s *actorspec.Ctx, ctrl *TurnGateCtrl, dom TurnGateDomain, fx Tur
 		t.Fatalf("specgen.GenerateGo: %v", err)
 	}
 	machine := string(files["turn_gate_machine.gen.go"])
-	if !strings.Contains(machine, "nextCtrl.SlotStep = actorrt.MapReset(nextCtrl.SlotStep)") {
-		t.Fatalf("Go generator must lower actorspec.MapReset to one map reset:\n%s", machine)
+	if !strings.Contains(machine, "turnrt.TxMapReset(turn, &nextCtrl.SlotStep)") {
+		t.Fatalf("Go generator must lower actorspec.MapReset to one transactional map reset:\n%s", machine)
 	}
 	if strings.Contains(machine, "for _, k := range actorrt.SortedKeys(prevCtrl.SlotStep)") {
 		t.Fatalf("MapReset must not lower to a ranged MapDelete loop:\n%s", machine)
@@ -858,4 +894,376 @@ func OnResetMap(s *actorspec.Ctx, ctrl *TurnGateCtrl, dom TurnGateDomain, fx Tur
 	if !strings.Contains(tlaText, `!.slot_step = [k \in Workers |-> 0]`) {
 		t.Fatalf("TLA+ generator must lower MapReset to the empty total map:\n%s", tlaText)
 	}
+}
+
+const memoryReadOnlyHarness = `package memoryvalid
+
+import (
+	"context"
+	"testing"
+
+	"github.com/lonegunmanb/sofa/nib/turnrt"
+)
+
+type readOnlyDomain struct{}
+
+func (readOnlyDomain) IsActorDomain() {}
+
+func (readOnlyDomain) Clone() TurnGateDomain { return readOnlyDomain{} }
+
+type readOnlyLogic struct{}
+
+func (readOnlyLogic) IsActorDomainLogic() {}
+
+func (readOnlyLogic) Classify(ctrl TurnGateCtrl, dom TurnGateDomain, req AdvanceRequest) (TurnGateDomain, TurnGateOutcome, AdvanceResponse, error) {
+	if dom == nil {
+		dom = readOnlyDomain{}
+	}
+	return dom, TurnGateAdvanced, AdvanceResponse{}, nil
+}
+
+func (readOnlyLogic) RecordAdvance(ctrl TurnGateCtrl, dom TurnGateDomain, req AdvanceRequest) (TurnGateDomain, AdvanceResponse, error) {
+	if dom == nil {
+		dom = readOnlyDomain{}
+	}
+	return dom, AdvanceResponse{}, nil
+}
+
+type readOnlyEffects struct{}
+
+func (readOnlyEffects) IsActorEffects() {}
+
+func (readOnlyEffects) Acquire(workerID string) bool { return false }
+
+func TestGetGateStateSeesCommittedControl(t *testing.T) {
+	actor, err := NewTurnGateActor(turnrt.Config[TurnGateCtrl, TurnGateDomain]{
+		MachineType: "TurnGateActor",
+		MachineID:   "w1",
+	}, readOnlyLogic{}, readOnlyEffects{})
+	if err != nil {
+		t.Fatalf("NewTurnGateActor: %v", err)
+	}
+	t.Cleanup(actor.Close)
+	ctx := context.Background()
+	adv, err := actor.Advance(ctx, AdvanceRequest{WorkerID: "w1"})
+	if err != nil {
+		t.Fatalf("Advance: %v", err)
+	}
+	if !adv.Advanced {
+		t.Fatal("Advance did not advance")
+	}
+	state, err := actor.GetGateState(ctx, GateStateRequest{WorkerID: "w1"})
+	if err != nil {
+		t.Fatalf("GetGateState: %v", err)
+	}
+	if state.Step != 1 {
+		t.Fatalf("GetGateState Step = %d, want 1 (committed control was not read)", state.Step)
+	}
+}
+`
+
+// TestGenerateGo_ImplicitQueryReadsCommittedControl proves an implicit Query_*
+// action registered as read-only lowers to committed ReadControl/ReadDomain
+// projections instead of a zero-valued working copy, and observes a nonzero
+// value committed by a preceding write turn.
+func TestGenerateGo_ImplicitQueryReadsCommittedControl(t *testing.T) {
+	base, err := os.ReadFile(filepath.Join("testdata", "memoryvalid", "spec.go"))
+	if err != nil {
+		t.Fatalf("read memoryvalid fixture: %v", err)
+	}
+	dir, files := writeMemoryFixturePackage(t, string(base), memoryReadOnlyHarness)
+	machine := string(files["turn_gate_machine.gen.go"])
+	start := strings.Index(machine, "func (a *TurnGateActor) runGetGateState(")
+	if start < 0 {
+		t.Fatalf("generated machine missing runGetGateState:\n%s", machine)
+	}
+	end := strings.Index(machine[start:], "\nfunc ")
+	if end < 0 {
+		end = len(machine) - start
+	}
+	handler := machine[start : start+end]
+	if !strings.Contains(handler, "turn.ReadControl()") {
+		t.Fatalf("implicit Query_ handler must read committed control:\n%s", handler)
+	}
+	for _, forbidden := range []string{"turn.WorkControl()", "emitMemoryCommit", "turn.Commit("} {
+		if strings.Contains(handler, forbidden) {
+			t.Fatalf("implicit Query_ handler must not contain %q:\n%s", forbidden, handler)
+		}
+	}
+	runGeneratedGoTest(t, dir)
+}
+
+const memoryConcreteDomainTypes = `package memoryvalid
+
+type AdvanceRequest struct {
+	WorkerID string
+}
+
+type AdvanceResponse struct {
+	Advanced bool
+}
+
+type GateStateRequest struct {
+	WorkerID string
+}
+
+type GateStateResponse struct {
+	Step   int
+	Closed bool
+}
+
+type DrainRequest struct{}
+
+type DrainResponse struct {
+	Drained bool
+}
+
+// TurnGateDomain is a concrete non-transactional domain with no Clone method,
+// so the generated actor's default clone uses the JSON round-trip.
+type TurnGateDomain struct {
+	Approved    bool
+	Diagnostics map[string]float64
+}
+`
+
+const memoryCloneErrorHarness = `package memoryvalid
+
+import (
+	"context"
+	"math"
+	"testing"
+
+	"github.com/lonegunmanb/sofa/nib/turnrt"
+)
+
+type cloneErrLogic struct {
+	classifyCalls int
+	recordCalls   int
+}
+
+func (l *cloneErrLogic) IsActorDomainLogic() {}
+
+func (l *cloneErrLogic) Classify(ctrl TurnGateCtrl, dom TurnGateDomain, req AdvanceRequest) (TurnGateDomain, TurnGateOutcome, AdvanceResponse, error) {
+	l.classifyCalls++
+	dom.Approved = true
+	if dom.Diagnostics == nil {
+		dom.Diagnostics = map[string]float64{}
+	}
+	dom.Diagnostics["score"] = math.NaN()
+	return dom, TurnGatePending, AdvanceResponse{}, nil
+}
+
+func (l *cloneErrLogic) RecordAdvance(ctrl TurnGateCtrl, dom TurnGateDomain, req AdvanceRequest) (TurnGateDomain, AdvanceResponse, error) {
+	l.recordCalls++
+	return dom, AdvanceResponse{}, nil
+}
+
+type cloneErrEffects struct{}
+
+func (cloneErrEffects) IsActorEffects() {}
+
+func (cloneErrEffects) Acquire(workerID string) bool { return false }
+
+func TestCloneErrorFailsClosedAndRollsBack(t *testing.T) {
+	logic := &cloneErrLogic{}
+	actor, err := NewTurnGateActor(turnrt.Config[TurnGateCtrl, TurnGateDomain]{
+		MachineType: "TurnGateActor",
+		MachineID:   "w1",
+	}, logic, cloneErrEffects{})
+	if err != nil {
+		t.Fatalf("NewTurnGateActor: %v", err)
+	}
+	t.Cleanup(actor.Close)
+	ctx := context.Background()
+	adv, err := actor.Advance(ctx, AdvanceRequest{WorkerID: "w1"})
+	if err != nil {
+		t.Fatalf("first Advance: %v", err)
+	}
+	if adv.Advanced {
+		t.Fatal("first Advance unexpectedly advanced")
+	}
+	if logic.classifyCalls != 1 || logic.recordCalls != 0 {
+		t.Fatalf("first turn calls classify=%d record=%d, want 1/0", logic.classifyCalls, logic.recordCalls)
+	}
+	assertCommitted := func() {
+		t.Helper()
+		if err := actor.rt.ReadOnlyView(func(turn *turnrt.Turn[TurnGateCtrl, TurnGateDomain]) error {
+			dom := turn.ReadDomain()
+			if !dom.Approved {
+				t.Fatalf("committed Approved = false, want true")
+			}
+			if !math.IsNaN(dom.Diagnostics["score"]) {
+				t.Fatalf("committed Diagnostics[score] = %v, want NaN", dom.Diagnostics["score"])
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("ReadOnlyView: %v", err)
+		}
+	}
+	assertCommitted()
+	if _, err := actor.Advance(ctx, AdvanceRequest{WorkerID: "w1"}); err == nil {
+		t.Fatal("second Advance succeeded despite clone failure")
+	}
+	if logic.classifyCalls != 1 || logic.recordCalls != 0 {
+		t.Fatalf("failed clone must not invoke logic: classify=%d record=%d, want 1/0", logic.classifyCalls, logic.recordCalls)
+	}
+	assertCommitted()
+}
+`
+
+// TestGenerateGo_DomainCloneErrorFailsClosed proves the generated memory actor
+// wires a fail-closed CloneDomainChecked and aborts before invoking non-opt-in
+// logic when the defensive JSON clone fails, leaving committed state untouched.
+func TestGenerateGo_DomainCloneErrorFailsClosed(t *testing.T) {
+	base, err := os.ReadFile(filepath.Join("testdata", "memoryvalid", "spec.go"))
+	if err != nil {
+		t.Fatalf("read memoryvalid fixture: %v", err)
+	}
+	dir, files := writeMemoryFixturePackage(t, string(base), memoryCloneErrorHarness)
+	if err := os.WriteFile(filepath.Join(dir, "types.go"), []byte(memoryConcreteDomainTypes), 0o600); err != nil {
+		t.Fatalf("write concrete domain types: %v", err)
+	}
+	machine := string(files["turn_gate_machine.gen.go"])
+	if !strings.Contains(machine, "cfg.CloneDomainChecked = cloneTurnGateActorDomainChecked") {
+		t.Fatalf("generated constructor must wire fail-closed CloneDomainChecked:\n%s", machine)
+	}
+	runGeneratedGoTest(t, dir)
+}
+
+const memoryReadOnlyAliasHarness = `package memoryvalid
+
+import (
+	"context"
+	"testing"
+
+	"github.com/lonegunmanb/sofa/nib/turnrt"
+)
+
+type readOnlyAliasDomain struct{}
+
+func (readOnlyAliasDomain) IsActorDomain() {}
+
+func (readOnlyAliasDomain) Clone() TurnGateDomain { return readOnlyAliasDomain{} }
+
+type readOnlyAliasLogic struct{}
+
+func (readOnlyAliasLogic) IsActorDomainLogic() {}
+
+func (readOnlyAliasLogic) Classify(ctrl TurnGateCtrl, dom TurnGateDomain, req AdvanceRequest) (TurnGateDomain, TurnGateOutcome, AdvanceResponse, error) {
+	if dom == nil {
+		dom = readOnlyAliasDomain{}
+	}
+	return dom, TurnGateAdvanced, AdvanceResponse{}, nil
+}
+
+func (readOnlyAliasLogic) RecordAdvance(ctrl TurnGateCtrl, dom TurnGateDomain, req AdvanceRequest) (TurnGateDomain, AdvanceResponse, error) {
+	if dom == nil {
+		dom = readOnlyAliasDomain{}
+	}
+	return dom, AdvanceResponse{}, nil
+}
+
+type readOnlyAliasEffects struct{}
+
+func (readOnlyAliasEffects) IsActorEffects() {}
+
+func (readOnlyAliasEffects) Acquire(workerID string) bool { return false }
+
+func TestGetGateStateResponseDetachedFromCommittedControl(t *testing.T) {
+	actor, err := NewTurnGateActor(turnrt.Config[TurnGateCtrl, TurnGateDomain]{
+		MachineType: "TurnGateActor",
+		MachineID:   "w1",
+	}, readOnlyAliasLogic{}, readOnlyAliasEffects{})
+	if err != nil {
+		t.Fatalf("NewTurnGateActor: %v", err)
+	}
+	t.Cleanup(actor.Close)
+	ctx := context.Background()
+	if _, err := actor.Advance(ctx, AdvanceRequest{WorkerID: "w1"}); err != nil {
+		t.Fatalf("Advance: %v", err)
+	}
+	state, err := actor.GetGateState(ctx, GateStateRequest{WorkerID: "w1"})
+	if err != nil {
+		t.Fatalf("GetGateState: %v", err)
+	}
+	if state.Step != 1 || state.Counters["w1"] != 1 {
+		t.Fatalf("GetGateState = %+v, want committed step/counter 1", state)
+	}
+	delete(state.Counters, "w1")
+	after, err := actor.GetGateState(ctx, GateStateRequest{WorkerID: "w1"})
+	if err != nil {
+		t.Fatalf("GetGateState after mutation: %v", err)
+	}
+	if after.Step != 1 || after.Counters["w1"] != 1 {
+		t.Fatalf("response map mutation altered committed control: %+v", after)
+	}
+	adv, err := actor.Advance(ctx, AdvanceRequest{WorkerID: "w2"})
+	if err != nil {
+		t.Fatalf("Advance w2: %v", err)
+	}
+	if !adv.Advanced {
+		t.Fatal("Advance w2 did not advance")
+	}
+	w2, err := actor.GetGateState(ctx, GateStateRequest{WorkerID: "w2"})
+	if err != nil {
+		t.Fatalf("GetGateState w2: %v", err)
+	}
+	if w2.Counters["w2"] != 1 || w2.Counters["w1"] != 1 {
+		t.Fatalf("committed counters = %v, want w1=1,w2=1", w2.Counters)
+	}
+}
+`
+
+// TestGenerateGo_ReadOnlyQueryResponseDetached proves an implicit read-only
+// Query_* projection whose response carries a reference field (a committed
+// control map) hands callers a detached copy, so mutating or filtering the
+// response cannot change actor state outside the turn lock. A scalar-only
+// response keeps the zero-copy path and emits no detach helper.
+func TestGenerateGo_ReadOnlyQueryResponseDetached(t *testing.T) {
+	base, err := os.ReadFile(filepath.Join("testdata", "memoryvalid", "spec.go"))
+	if err != nil {
+		t.Fatalf("read memoryvalid fixture: %v", err)
+	}
+	scalarDir, scalarFiles := writeMemoryFixturePackage(t, string(base), memoryReadOnlyHarness)
+	scalarMachine := string(scalarFiles["turn_gate_machine.gen.go"])
+	if strings.Contains(scalarMachine, "detachReadOnlyTurnGateActorGetGateStateResp") {
+		t.Fatalf("scalar read-only projection must stay zero-copy without a detach helper:\n%s", scalarMachine)
+	}
+	runGeneratedGoTest(t, scalarDir)
+
+	spec := string(base)
+	oldResp := "type GateStateResponse struct {\n\tStep   int\n\tClosed bool\n}"
+	newResp := "type GateStateResponse struct {\n\tStep     int\n\tClosed   bool\n\tCounters map[string]int\n}"
+	if !strings.Contains(spec, oldResp) {
+		t.Fatalf("memoryvalid fixture response shape changed:\n%s", spec)
+	}
+	spec = strings.Replace(spec, oldResp, newResp, 1)
+	oldQuery := "return GateStateResponse{Step: ctrl.SlotStep[req.WorkerID], Closed: ctrl.Closed}"
+	newQuery := "return GateStateResponse{Step: ctrl.SlotStep[req.WorkerID], Closed: ctrl.Closed, Counters: ctrl.SlotStep}"
+	if !strings.Contains(spec, oldQuery) {
+		t.Fatalf("memoryvalid fixture query shape changed:\n%s", spec)
+	}
+	spec = strings.Replace(spec, oldQuery, newQuery, 1)
+
+	dir, files := writeMemoryFixturePackage(t, spec, memoryReadOnlyAliasHarness)
+	typesPath := filepath.Join(dir, "types.go")
+	typesRaw, err := os.ReadFile(typesPath)
+	if err != nil {
+		t.Fatalf("read companion types: %v", err)
+	}
+	if !strings.Contains(string(typesRaw), oldResp) {
+		t.Fatalf("companion types response shape changed:\n%s", typesRaw)
+	}
+	typesPatched := strings.Replace(string(typesRaw), oldResp, newResp, 1)
+	if err := os.WriteFile(typesPath, []byte(typesPatched), 0o600); err != nil {
+		t.Fatalf("patch companion types: %v", err)
+	}
+	machine := string(files["turn_gate_machine.gen.go"])
+	if !strings.Contains(machine, "detachReadOnlyTurnGateActorGetGateStateResp") {
+		t.Fatalf("reference-bearing read-only projection must emit a detach helper:\n%s", machine)
+	}
+	if !strings.Contains(machine, "actorrt.CloneValue(in.Counters)") {
+		t.Fatalf("detach helper must clone the reference-bearing response field:\n%s", machine)
+	}
+	runGeneratedGoTest(t, dir)
 }

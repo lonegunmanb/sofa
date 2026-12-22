@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // TLA+ backend constants. MaxOutbox bounds the in-flight outbox so the reachable
@@ -408,10 +409,10 @@ func tlaSnake(name string) string {
 	for i, r := range name {
 		if r >= 'A' && r <= 'Z' {
 			if i > 0 {
-				prev := rune(name[i-1])
+				prev, _ := utf8.DecodeRuneInString(name[i-1:])
 				next := rune(0)
 				if i+1 < len(name) {
-					next = rune(name[i+1])
+					next, _ = utf8.DecodeRuneInString(name[i+1:])
 				}
 				if (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9') ||
 					((prev >= 'A' && prev <= 'Z') && next >= 'a' && next <= 'z') {

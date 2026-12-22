@@ -142,6 +142,24 @@ type State struct {
 	Completed      CompletedLedger        `json:"completed"`
 	ExecCount      map[string]int         `json:"exec_count,omitempty"`
 	PauseHandoffs  PauseHandoffLedger     `json:"pause_handoffs"`
+	tx             *txLog
+}
+
+// BeginTx resets the undo journal for the current turn. The receiver stays a
+// value so hookspurity treats State as persisted data state; tx is a shared
+// journal pointer created by NewState/Clone.
+func (s State) BeginTx() {
+	txReset(s.tx)
+}
+
+// CommitTx discards the undo journal after a successful turn.
+func (s State) CommitTx() {
+	txCommit(s.tx)
+}
+
+// RollbackTx restores all in-place mutations recorded during the turn.
+func (s State) RollbackTx() {
+	txRollback(s.tx)
 }
 
 // NewState constructs an initialized state with sane defaults.
@@ -152,7 +170,7 @@ func NewState(processID string, maxConcurrency, ledgerLimit int) State {
 	if ledgerLimit <= 0 {
 		ledgerLimit = DefaultLedgerLimit
 	}
-	return State{
+	st := State{
 		ProcessID:      processID,
 		MaxConcurrency: maxConcurrency,
 		Active:         make(map[string]ActiveEntry),
@@ -160,19 +178,18 @@ func NewState(processID string, maxConcurrency, ledgerLimit int) State {
 		ExecCount:      make(map[string]int),
 		PauseHandoffs:  newPauseHandoffLedger(ledgerLimit),
 	}
+	stateAttachTx(&st, newTxLog())
+	return st
 }
 
 // Clone returns a deep copy, tolerating the zero State value.
 func (s State) Clone() State {
 	out := s
-	if s.Active != nil {
-		out.Active = maps.Clone(s.Active)
-	}
+	out.Active = maps.Clone(s.Active)
 	out.Completed = s.Completed.Clone()
-	if s.ExecCount != nil {
-		out.ExecCount = maps.Clone(s.ExecCount)
-	}
+	out.ExecCount = maps.Clone(s.ExecCount)
 	out.PauseHandoffs = s.PauseHandoffs.Clone()
+	stateAttachTx(&out, newTxLog())
 	return out
 }
 

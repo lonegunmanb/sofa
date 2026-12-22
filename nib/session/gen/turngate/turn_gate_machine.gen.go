@@ -21,6 +21,7 @@ import (
 type TurnGateActor struct {
 	rt                          *turnrt.Machine[TurnGateCtrl, TurnGateDomain]
 	logic                       TurnGateDomainLogic
+	transactionalLogic          bool
 	fx                          TurnGateEffects
 	sfMu                        sync.Mutex
 	sfActive_OnFlushHostBarrier bool
@@ -43,11 +44,17 @@ func cloneTurnGateCtrl(in TurnGateCtrl) TurnGateCtrl {
 	return out
 }
 
-// cloneTurnGateActorDomain deep-copies the TurnGateDomain domain state for one turn.
+// cloneTurnGateActorDomainChecked fail-closed clones the TurnGateDomain domain state for one turn.
+func cloneTurnGateActorDomainChecked(in TurnGateDomain) (TurnGateDomain, error) {
+	return actorrt.CloneDomain(in)
+}
+
+// cloneTurnGateActorDomain deep-copies the TurnGateDomain domain state, returning the zero value on error.
 func cloneTurnGateActorDomain(in TurnGateDomain) TurnGateDomain {
-	out, err := actorrt.CloneDomain(in)
+	out, err := cloneTurnGateActorDomainChecked(in)
 	if err != nil {
-		return in
+		var zero TurnGateDomain
+		return zero
 	}
 	return out
 }
@@ -59,9 +66,13 @@ func NewTurnGateActor(cfg turnrt.Config[TurnGateCtrl, TurnGateDomain], logic Tur
 	}
 	if cfg.CloneDomain == nil {
 		cfg.CloneDomain = cloneTurnGateActorDomain
+		if cfg.CloneDomainChecked == nil {
+			cfg.CloneDomainChecked = cloneTurnGateActorDomainChecked
+		}
 	}
 	a := &TurnGateActor{}
 	a.logic = logic
+	_, a.transactionalLogic = logic.(TransactionalTurnGateDomainLogic)
 	a.fx = fx
 	a.rt = turnrt.NewMachine(cfg, defaultTurnGateCtrl(), *new(TurnGateDomain))
 	if err := a.rt.RegisterAction("OnObservePre", a.handleOnObservePre); err != nil {
@@ -142,15 +153,18 @@ func (a *TurnGateActor) handleOnObservePre(ctx context.Context, turn *turnrt.Tur
 }
 
 func (a *TurnGateActor) runOnObservePre(ctx context.Context, turn *turnrt.Turn[TurnGateCtrl, TurnGateDomain], req ObservePreRequest) (ObservePreResponse, error) {
-	prevCtrl := turn.Control()
-	nextCtrl := cloneTurnGateCtrl(prevCtrl)
-	nextDom := turn.Domain()
+	prevCtrl := turn.WorkControl()
+	nextCtrl := prevCtrl
+	nextDom := turn.WorkDomain()
 	dirty := false
-	sfDomIn1, sfCloneErr1 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr1 != nil {
-		return ObservePreResponse{}, sfCloneErr1
+	if !a.transactionalLogic && turn.DomainTransactional() {
+		sfDomIn1, sfCloneErr1 := actorrt.CloneDomain(nextDom)
+		if sfCloneErr1 != nil {
+			return ObservePreResponse{}, sfCloneErr1
+		}
+		nextDom = sfDomIn1
 	}
-	sfDom1, sfOut1, _, sfErr1 := a.logic.ObservePre(prevCtrl, sfDomIn1, req)
+	sfDom1, sfOut1, _, sfErr1 := a.logic.ObservePre(prevCtrl, nextDom, req)
 	if sfErr1 != nil {
 		return ObservePreResponse{}, sfErr1
 	}
@@ -161,9 +175,9 @@ func (a *TurnGateActor) runOnObservePre(ctx context.Context, turn *turnrt.Turn[T
 	case ObservePreAllow:
 		slot := actorrt.MapGet(nextCtrl.Slots, req.ToolCall)
 		if slot == 0 {
-			nextCtrl.Slots = actorrt.MapSet(nextCtrl.Slots, req.ToolCall, 1)
+			turnrt.TxMapSet(turn, &nextCtrl.Slots, req.ToolCall, 1)
 			dirty = true
-			nextCtrl.Accounted = actorrt.MapSet(nextCtrl.Accounted, req.ToolCall, true)
+			turnrt.TxMapSet(turn, &nextCtrl.Accounted, req.ToolCall, true)
 			dirty = true
 			nextCtrl.InFlightNonHost = prevCtrl.InFlightNonHost + 1
 			dirty = true
@@ -177,11 +191,11 @@ func (a *TurnGateActor) runOnObservePre(ctx context.Context, turn *turnrt.Turn[T
 			sfBool1 = nextCtrl.Decision == "ALLOW"
 		}
 		if sfBool1 {
-			nextCtrl.Slots = actorrt.MapSet(nextCtrl.Slots, req.ToolCall, 2)
+			turnrt.TxMapSet(turn, &nextCtrl.Slots, req.ToolCall, 2)
 			dirty = true
-			nextCtrl.ApprovedSteps = actorrt.MapSet(nextCtrl.ApprovedSteps, req.ToolCall, nextCtrl.ModelStepSeq)
+			turnrt.TxMapSet(turn, &nextCtrl.ApprovedSteps, req.ToolCall, nextCtrl.ModelStepSeq)
 			dirty = true
-			nextCtrl.ExpectsStream = actorrt.MapSet(nextCtrl.ExpectsStream, req.ToolCall, true)
+			turnrt.TxMapSet(turn, &nextCtrl.ExpectsStream, req.ToolCall, true)
 			dirty = true
 			if prevCtrl.ActiveReservations == 0 {
 				nextCtrl.ActiveReservations = prevCtrl.ActiveReservations + 1
@@ -193,8 +207,8 @@ func (a *TurnGateActor) runOnObservePre(ctx context.Context, turn *turnrt.Turn[T
 			}
 		}
 		if dirty {
-			turn.SetControl(nextCtrl)
-			turn.SetDomain(nextDom)
+			turn.SetWorkControl(nextCtrl)
+			turn.SetWorkDomain(nextDom)
 			dirty = false
 		}
 		return ObservePreResponse{Decision: nextCtrl.Decision}, nil
@@ -207,10 +221,10 @@ func (a *TurnGateActor) runOnObservePre(ctx context.Context, turn *turnrt.Turn[T
 		dirty = true
 		nextCtrl.QuotaCharges = 0
 		dirty = true
-		nextCtrl.Slots = actorrt.MapSet(nextCtrl.Slots, req.ToolCall, 4)
+		turnrt.TxMapSet(turn, &nextCtrl.Slots, req.ToolCall, 4)
 		dirty = true
 		if actorrt.MapGet(nextCtrl.Accounted, req.ToolCall) {
-			nextCtrl.Accounted = actorrt.MapSet(nextCtrl.Accounted, req.ToolCall, false)
+			turnrt.TxMapSet(turn, &nextCtrl.Accounted, req.ToolCall, false)
 			dirty = true
 			if nextCtrl.InFlightNonHost > 0 {
 				nextCtrl.InFlightNonHost = nextCtrl.InFlightNonHost - 1
@@ -218,15 +232,15 @@ func (a *TurnGateActor) runOnObservePre(ctx context.Context, turn *turnrt.Turn[T
 			}
 		}
 		if dirty {
-			turn.SetControl(nextCtrl)
-			turn.SetDomain(nextDom)
+			turn.SetWorkControl(nextCtrl)
+			turn.SetWorkDomain(nextDom)
 			dirty = false
 		}
 		return ObservePreResponse{Decision: "DENY"}, nil
 	}
 	if dirty {
-		turn.SetControl(nextCtrl)
-		turn.SetDomain(nextDom)
+		turn.SetWorkControl(nextCtrl)
+		turn.SetWorkDomain(nextDom)
 		dirty = false
 	}
 	return ObservePreResponse{Decision: "DENY"}, nil
@@ -261,15 +275,18 @@ func (a *TurnGateActor) handleOnObserveStreamStart(ctx context.Context, turn *tu
 }
 
 func (a *TurnGateActor) runOnObserveStreamStart(ctx context.Context, turn *turnrt.Turn[TurnGateCtrl, TurnGateDomain], req ObserveStreamStartRequest) (ObserveStreamStartResponse, error) {
-	prevCtrl := turn.Control()
-	nextCtrl := cloneTurnGateCtrl(prevCtrl)
-	nextDom := turn.Domain()
+	prevCtrl := turn.WorkControl()
+	nextCtrl := prevCtrl
+	nextDom := turn.WorkDomain()
 	dirty := false
-	sfDomIn2, sfCloneErr2 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr2 != nil {
-		return ObserveStreamStartResponse{}, sfCloneErr2
+	if !a.transactionalLogic && turn.DomainTransactional() {
+		sfDomIn2, sfCloneErr2 := actorrt.CloneDomain(nextDom)
+		if sfCloneErr2 != nil {
+			return ObserveStreamStartResponse{}, sfCloneErr2
+		}
+		nextDom = sfDomIn2
 	}
-	sfDom2, _, sfErr2 := a.logic.ObserveStreamStart(prevCtrl, sfDomIn2, req)
+	sfDom2, _, sfErr2 := a.logic.ObserveStreamStart(prevCtrl, nextDom, req)
 	if sfErr2 != nil {
 		return ObserveStreamStartResponse{}, sfErr2
 	}
@@ -277,20 +294,20 @@ func (a *TurnGateActor) runOnObserveStreamStart(ctx context.Context, turn *turnr
 	dirty = true
 	slot := actorrt.MapGet(nextCtrl.Slots, req.ToolCall)
 	if slot == 2 {
-		nextCtrl.Slots = actorrt.MapSet(nextCtrl.Slots, req.ToolCall, 3)
+		turnrt.TxMapSet(turn, &nextCtrl.Slots, req.ToolCall, 3)
 		dirty = true
-		nextCtrl.StreamStarted = actorrt.MapSet(nextCtrl.StreamStarted, req.ToolCall, true)
+		turnrt.TxMapSet(turn, &nextCtrl.StreamStarted, req.ToolCall, true)
 		dirty = true
 		if dirty {
-			turn.SetControl(nextCtrl)
-			turn.SetDomain(nextDom)
+			turn.SetWorkControl(nextCtrl)
+			turn.SetWorkDomain(nextDom)
 			dirty = false
 		}
 		return ObserveStreamStartResponse{Accepted: true}, nil
 	}
 	if dirty {
-		turn.SetControl(nextCtrl)
-		turn.SetDomain(nextDom)
+		turn.SetWorkControl(nextCtrl)
+		turn.SetWorkDomain(nextDom)
 		dirty = false
 	}
 	return ObserveStreamStartResponse{Accepted: false}, nil
@@ -325,15 +342,18 @@ func (a *TurnGateActor) handleOnObserveStreamComplete(ctx context.Context, turn 
 }
 
 func (a *TurnGateActor) runOnObserveStreamComplete(ctx context.Context, turn *turnrt.Turn[TurnGateCtrl, TurnGateDomain], req ObserveStreamCompleteRequest) (ObserveStreamCompleteResponse, error) {
-	prevCtrl := turn.Control()
-	nextCtrl := cloneTurnGateCtrl(prevCtrl)
-	nextDom := turn.Domain()
+	prevCtrl := turn.WorkControl()
+	nextCtrl := prevCtrl
+	nextDom := turn.WorkDomain()
 	dirty := false
-	sfDomIn3, sfCloneErr3 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr3 != nil {
-		return ObserveStreamCompleteResponse{}, sfCloneErr3
+	if !a.transactionalLogic && turn.DomainTransactional() {
+		sfDomIn3, sfCloneErr3 := actorrt.CloneDomain(nextDom)
+		if sfCloneErr3 != nil {
+			return ObserveStreamCompleteResponse{}, sfCloneErr3
+		}
+		nextDom = sfDomIn3
 	}
-	sfDom3, _, sfErr3 := a.logic.ObserveStreamComplete(prevCtrl, sfDomIn3, req)
+	sfDom3, _, sfErr3 := a.logic.ObserveStreamComplete(prevCtrl, nextDom, req)
 	if sfErr3 != nil {
 		return ObserveStreamCompleteResponse{}, sfErr3
 	}
@@ -341,18 +361,18 @@ func (a *TurnGateActor) runOnObserveStreamComplete(ctx context.Context, turn *tu
 	dirty = true
 	slot := actorrt.MapGet(nextCtrl.Slots, req.ToolCall)
 	if slot == 3 {
-		nextCtrl.Slots = actorrt.MapSet(nextCtrl.Slots, req.ToolCall, 4)
+		turnrt.TxMapSet(turn, &nextCtrl.Slots, req.ToolCall, 4)
 		dirty = true
 		if dirty {
-			turn.SetControl(nextCtrl)
-			turn.SetDomain(nextDom)
+			turn.SetWorkControl(nextCtrl)
+			turn.SetWorkDomain(nextDom)
 			dirty = false
 		}
 		return ObserveStreamCompleteResponse{Completed: true}, nil
 	}
 	if dirty {
-		turn.SetControl(nextCtrl)
-		turn.SetDomain(nextDom)
+		turn.SetWorkControl(nextCtrl)
+		turn.SetWorkDomain(nextDom)
 		dirty = false
 	}
 	return ObserveStreamCompleteResponse{Completed: false}, nil
@@ -387,15 +407,18 @@ func (a *TurnGateActor) handleOnObservePost(ctx context.Context, turn *turnrt.Tu
 }
 
 func (a *TurnGateActor) runOnObservePost(ctx context.Context, turn *turnrt.Turn[TurnGateCtrl, TurnGateDomain], req ObservePostRequest) (ObservePostResponse, error) {
-	prevCtrl := turn.Control()
-	nextCtrl := cloneTurnGateCtrl(prevCtrl)
-	nextDom := turn.Domain()
+	prevCtrl := turn.WorkControl()
+	nextCtrl := prevCtrl
+	nextDom := turn.WorkDomain()
 	dirty := false
-	sfDomIn4, sfCloneErr4 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr4 != nil {
-		return ObservePostResponse{}, sfCloneErr4
+	if !a.transactionalLogic && turn.DomainTransactional() {
+		sfDomIn4, sfCloneErr4 := actorrt.CloneDomain(nextDom)
+		if sfCloneErr4 != nil {
+			return ObservePostResponse{}, sfCloneErr4
+		}
+		nextDom = sfDomIn4
 	}
-	sfDom4, _, sfErr4 := a.logic.ObservePost(prevCtrl, sfDomIn4, req)
+	sfDom4, _, sfErr4 := a.logic.ObservePost(prevCtrl, nextDom, req)
 	if sfErr4 != nil {
 		return ObservePostResponse{}, sfErr4
 	}
@@ -403,11 +426,11 @@ func (a *TurnGateActor) runOnObservePost(ctx context.Context, turn *turnrt.Turn[
 	dirty = true
 	slot := actorrt.MapGet(nextCtrl.Slots, req.ToolCall)
 	if slot == 3 {
-		nextCtrl.Slots = actorrt.MapSet(nextCtrl.Slots, req.ToolCall, 4)
+		turnrt.TxMapSet(turn, &nextCtrl.Slots, req.ToolCall, 4)
 		dirty = true
 	}
 	if actorrt.MapGet(nextCtrl.Accounted, req.ToolCall) {
-		nextCtrl.Accounted = actorrt.MapSet(nextCtrl.Accounted, req.ToolCall, false)
+		turnrt.TxMapSet(turn, &nextCtrl.Accounted, req.ToolCall, false)
 		dirty = true
 		if prevCtrl.InFlightNonHost > 0 {
 			nextCtrl.InFlightNonHost = prevCtrl.InFlightNonHost - 1
@@ -415,8 +438,8 @@ func (a *TurnGateActor) runOnObservePost(ctx context.Context, turn *turnrt.Turn[
 		}
 	}
 	if dirty {
-		turn.SetControl(nextCtrl)
-		turn.SetDomain(nextDom)
+		turn.SetWorkControl(nextCtrl)
+		turn.SetWorkDomain(nextDom)
 		dirty = false
 	}
 	return ObservePostResponse{Recorded: slot != 0}, nil
@@ -451,18 +474,21 @@ func (a *TurnGateActor) handleOnObserveModelStep(ctx context.Context, turn *turn
 }
 
 func (a *TurnGateActor) runOnObserveModelStep(ctx context.Context, turn *turnrt.Turn[TurnGateCtrl, TurnGateDomain], req ObserveModelStepRequest) (ObserveModelStepResponse, error) {
-	prevCtrl := turn.Control()
-	nextCtrl := cloneTurnGateCtrl(prevCtrl)
-	nextDom := turn.Domain()
+	prevCtrl := turn.WorkControl()
+	nextCtrl := prevCtrl
+	nextDom := turn.WorkDomain()
 	dirty := false
 	if !(prevCtrl.ModelStepSeq < 2) {
 		return ObserveModelStepResponse{}, actorrt.ErrGuardRejected
 	}
-	sfDomIn5, sfCloneErr5 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr5 != nil {
-		return ObserveModelStepResponse{}, sfCloneErr5
+	if !a.transactionalLogic && turn.DomainTransactional() {
+		sfDomIn5, sfCloneErr5 := actorrt.CloneDomain(nextDom)
+		if sfCloneErr5 != nil {
+			return ObserveModelStepResponse{}, sfCloneErr5
+		}
+		nextDom = sfDomIn5
 	}
-	sfDom5, _, sfErr5 := a.logic.ObserveModelStep(prevCtrl, sfDomIn5, req)
+	sfDom5, _, sfErr5 := a.logic.ObserveModelStep(prevCtrl, nextDom, req)
 	if sfErr5 != nil {
 		return ObserveModelStepResponse{}, sfErr5
 	}
@@ -475,8 +501,8 @@ func (a *TurnGateActor) runOnObserveModelStep(ctx context.Context, turn *turnrt.
 		dirty = true
 	}
 	if dirty {
-		turn.SetControl(nextCtrl)
-		turn.SetDomain(nextDom)
+		turn.SetWorkControl(nextCtrl)
+		turn.SetWorkDomain(nextDom)
 		dirty = false
 	}
 	return ObserveModelStepResponse{ModelStepSeq: nextCtrl.ModelStepSeq}, nil
@@ -511,18 +537,21 @@ func (a *TurnGateActor) handleOnTurnResult(ctx context.Context, turn *turnrt.Tur
 }
 
 func (a *TurnGateActor) runOnTurnResult(ctx context.Context, turn *turnrt.Turn[TurnGateCtrl, TurnGateDomain], req TurnResultRequest) (TurnResultResponse, error) {
-	prevCtrl := turn.Control()
-	nextCtrl := cloneTurnGateCtrl(prevCtrl)
-	nextDom := turn.Domain()
+	prevCtrl := turn.WorkControl()
+	nextCtrl := prevCtrl
+	nextDom := turn.WorkDomain()
 	dirty := false
 	if !(len(nextCtrl.PendingHostTools) == 0) {
 		return TurnResultResponse{}, actorrt.ErrGuardRejected
 	}
-	sfDomIn6, sfCloneErr6 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr6 != nil {
-		return TurnResultResponse{}, sfCloneErr6
+	if !a.transactionalLogic && turn.DomainTransactional() {
+		sfDomIn6, sfCloneErr6 := actorrt.CloneDomain(nextDom)
+		if sfCloneErr6 != nil {
+			return TurnResultResponse{}, sfCloneErr6
+		}
+		nextDom = sfDomIn6
 	}
-	sfDom6, _, sfErr6 := a.logic.TurnResult(prevCtrl, sfDomIn6, req)
+	sfDom6, _, sfErr6 := a.logic.TurnResult(prevCtrl, nextDom, req)
 	if sfErr6 != nil {
 		return TurnResultResponse{}, sfErr6
 	}
@@ -530,13 +559,13 @@ func (a *TurnGateActor) runOnTurnResult(ctx context.Context, turn *turnrt.Turn[T
 	dirty = true
 	for _, call := range actorrt.SortedKeys(prevCtrl.Slots) {
 		if actorrt.MapGet(nextCtrl.Slots, call) != 0 {
-			nextCtrl.Slots = actorrt.MapSet(nextCtrl.Slots, call, 4)
+			turnrt.TxMapSet(turn, &nextCtrl.Slots, call, 4)
 			dirty = true
 		}
 	}
 	for _, call := range actorrt.SortedKeys(prevCtrl.Accounted) {
 		if actorrt.MapGet(nextCtrl.Accounted, call) {
-			nextCtrl.Accounted = actorrt.MapSet(nextCtrl.Accounted, call, false)
+			turnrt.TxMapSet(turn, &nextCtrl.Accounted, call, false)
 			dirty = true
 		}
 	}
@@ -547,8 +576,8 @@ func (a *TurnGateActor) runOnTurnResult(ctx context.Context, turn *turnrt.Turn[T
 	nextCtrl.InFlightNonHost = 0
 	dirty = true
 	if dirty {
-		turn.SetControl(nextCtrl)
-		turn.SetDomain(nextDom)
+		turn.SetWorkControl(nextCtrl)
+		turn.SetWorkDomain(nextDom)
 		dirty = false
 	}
 	return TurnResultResponse{Completed: true}, nil
@@ -583,9 +612,9 @@ func (a *TurnGateActor) handleOnAdmitHostTool(ctx context.Context, turn *turnrt.
 }
 
 func (a *TurnGateActor) runOnAdmitHostTool(ctx context.Context, turn *turnrt.Turn[TurnGateCtrl, TurnGateDomain], req AdmitHostToolRequest) (AdmitHostToolResponse, error) {
-	prevCtrl := turn.Control()
-	nextCtrl := cloneTurnGateCtrl(prevCtrl)
-	nextDom := turn.Domain()
+	prevCtrl := turn.WorkControl()
+	nextCtrl := prevCtrl
+	nextDom := turn.WorkDomain()
 	dirty := false
 	if !(len(nextCtrl.PendingHostTools) < 2) {
 		return AdmitHostToolResponse{}, actorrt.ErrGuardRejected
@@ -593,21 +622,24 @@ func (a *TurnGateActor) runOnAdmitHostTool(ctx context.Context, turn *turnrt.Tur
 	if !(actorrt.MapGet(nextCtrl.Slots, req.ToolCall) == 0) {
 		return AdmitHostToolResponse{}, actorrt.ErrGuardRejected
 	}
-	sfDomIn7, sfCloneErr7 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr7 != nil {
-		return AdmitHostToolResponse{}, sfCloneErr7
+	if !a.transactionalLogic && turn.DomainTransactional() {
+		sfDomIn7, sfCloneErr7 := actorrt.CloneDomain(nextDom)
+		if sfCloneErr7 != nil {
+			return AdmitHostToolResponse{}, sfCloneErr7
+		}
+		nextDom = sfDomIn7
 	}
-	sfDom7, _, sfErr7 := a.logic.AdmitHostTool(prevCtrl, sfDomIn7, req)
+	sfDom7, _, sfErr7 := a.logic.AdmitHostTool(prevCtrl, nextDom, req)
 	if sfErr7 != nil {
 		return AdmitHostToolResponse{}, sfErr7
 	}
 	nextDom = sfDom7
 	dirty = true
-	nextCtrl.PendingHostTools = actorrt.SeqAppend(nextCtrl.PendingHostTools, req.ToolCall)
+	turnrt.TxSeqAppend(turn, &nextCtrl.PendingHostTools, req.ToolCall)
 	dirty = true
-	nextCtrl.DrainRequired = actorrt.MapSet(nextCtrl.DrainRequired, req.ToolCall, req.RequiresDrain)
+	turnrt.TxMapSet(turn, &nextCtrl.DrainRequired, req.ToolCall, req.RequiresDrain)
 	dirty = true
-	nextCtrl.Slots = actorrt.MapSet(nextCtrl.Slots, req.ToolCall, 1)
+	turnrt.TxMapSet(turn, &nextCtrl.Slots, req.ToolCall, 1)
 	dirty = true
 	if len(nextCtrl.PendingHostTools) == 1 {
 		if req.RequiresDrain {
@@ -625,8 +657,8 @@ func (a *TurnGateActor) runOnAdmitHostTool(ctx context.Context, turn *turnrt.Tur
 		}
 	}
 	if dirty {
-		turn.SetControl(nextCtrl)
-		turn.SetDomain(nextDom)
+		turn.SetWorkControl(nextCtrl)
+		turn.SetWorkDomain(nextDom)
 		dirty = false
 	}
 	return AdmitHostToolResponse{Queued: true}, nil
@@ -694,9 +726,9 @@ func (a *TurnGateActor) handleOnFlushHostBarrier(ctx context.Context, turn *turn
 }
 
 func (a *TurnGateActor) runOnFlushHostBarrier(ctx context.Context, turn *turnrt.Turn[TurnGateCtrl, TurnGateDomain], req FlushHostBarrierRequest) (FlushHostBarrierResponse, error) {
-	prevCtrl := turn.Control()
-	nextCtrl := cloneTurnGateCtrl(prevCtrl)
-	nextDom := turn.Domain()
+	prevCtrl := turn.WorkControl()
+	nextCtrl := prevCtrl
+	nextDom := turn.WorkDomain()
 	dirty := false
 	if !(prevCtrl.HostPhase == "NEED_FLUSH") {
 		return FlushHostBarrierResponse{}, actorrt.ErrGuardRejected
@@ -705,8 +737,8 @@ func (a *TurnGateActor) runOnFlushHostBarrier(ctx context.Context, turn *turnrt.
 		return FlushHostBarrierResponse{}, actorrt.ErrGuardRejected
 	}
 	if dirty {
-		turn.SetControl(nextCtrl)
-		turn.SetDomain(nextDom)
+		turn.SetWorkControl(nextCtrl)
+		turn.SetWorkDomain(nextDom)
 		dirty = false
 	}
 	if err := turn.Cut(func() error {
@@ -715,9 +747,9 @@ func (a *TurnGateActor) runOnFlushHostBarrier(ctx context.Context, turn *turnrt.
 	}); err != nil {
 		return FlushHostBarrierResponse{}, err
 	}
-	prevCtrl = turn.Control()
-	nextCtrl = cloneTurnGateCtrl(prevCtrl)
-	nextDom = turn.Domain()
+	prevCtrl = turn.WorkControl()
+	nextCtrl = prevCtrl
+	nextDom = turn.WorkDomain()
 	dirty = false
 	nextCtrl.Flushed = true
 	dirty = true
@@ -740,7 +772,7 @@ func (a *TurnGateActor) runOnFlushHostBarrier(ctx context.Context, turn *turnrt.
 			sfBool4 = actorrt.MapGet(nextCtrl.ApprovedSteps, call) < prevCtrl.ModelStepSeq
 		}
 		if sfBool4 {
-			nextCtrl.Accounted = actorrt.MapSet(nextCtrl.Accounted, call, false)
+			turnrt.TxMapSet(turn, &nextCtrl.Accounted, call, false)
 			dirty = true
 		}
 	}
@@ -762,14 +794,14 @@ func (a *TurnGateActor) runOnFlushHostBarrier(ctx context.Context, turn *turnrt.
 			sfBool8 = head != call
 		}
 		if sfBool8 {
-			nextCtrl.Slots = actorrt.MapSet(nextCtrl.Slots, call, 0)
+			turnrt.TxMapSet(turn, &nextCtrl.Slots, call, 0)
 			dirty = true
 		}
 	}
 	nextCtrl.InFlightNonHost = actorrt.MapTrueCount(nextCtrl.Accounted)
 	dirty = true
 	if nextCtrl.InFlightNonHost > 0 {
-		nextCtrl.PendingHostTools = actorrt.SeqRemove(nextCtrl.PendingHostTools, head)
+		turnrt.TxSeqRemove(turn, &nextCtrl.PendingHostTools, head)
 		dirty = true
 		if len(nextCtrl.PendingHostTools) > 0 {
 			next := actorrt.SeqHead(nextCtrl.PendingHostTools)
@@ -791,8 +823,8 @@ func (a *TurnGateActor) runOnFlushHostBarrier(ctx context.Context, turn *turnrt.
 			dirty = true
 		}
 		if dirty {
-			turn.SetControl(nextCtrl)
-			turn.SetDomain(nextDom)
+			turn.SetWorkControl(nextCtrl)
+			turn.SetWorkDomain(nextDom)
 			dirty = false
 		}
 		return FlushHostBarrierResponse{Ready: false, Reason: "other tool calls are still in flight"}, nil
@@ -802,8 +834,8 @@ func (a *TurnGateActor) runOnFlushHostBarrier(ctx context.Context, turn *turnrt.
 		_ = "host barrier ready"
 		_ = turn.PublishWake("OnRunHostTool", *new(RunHostToolRequest))
 		if dirty {
-			turn.SetControl(nextCtrl)
-			turn.SetDomain(nextDom)
+			turn.SetWorkControl(nextCtrl)
+			turn.SetWorkDomain(nextDom)
 			dirty = false
 		}
 		return FlushHostBarrierResponse{Ready: true}, nil
@@ -872,9 +904,9 @@ func (a *TurnGateActor) handleOnRunHostTool(ctx context.Context, turn *turnrt.Tu
 }
 
 func (a *TurnGateActor) runOnRunHostTool(ctx context.Context, turn *turnrt.Turn[TurnGateCtrl, TurnGateDomain], req RunHostToolRequest) (RunHostToolResponse, error) {
-	prevCtrl := turn.Control()
-	nextCtrl := cloneTurnGateCtrl(prevCtrl)
-	nextDom := turn.Domain()
+	prevCtrl := turn.WorkControl()
+	nextCtrl := prevCtrl
+	nextDom := turn.WorkDomain()
 	dirty := false
 	if !(prevCtrl.HostPhase == "READY_TO_EXEC") {
 		return RunHostToolResponse{}, actorrt.ErrGuardRejected
@@ -883,8 +915,8 @@ func (a *TurnGateActor) runOnRunHostTool(ctx context.Context, turn *turnrt.Turn[
 		return RunHostToolResponse{}, actorrt.ErrGuardRejected
 	}
 	if dirty {
-		turn.SetControl(nextCtrl)
-		turn.SetDomain(nextDom)
+		turn.SetWorkControl(nextCtrl)
+		turn.SetWorkDomain(nextDom)
 		dirty = false
 	}
 	if err := turn.Cut(func() error {
@@ -893,9 +925,9 @@ func (a *TurnGateActor) runOnRunHostTool(ctx context.Context, turn *turnrt.Turn[
 	}); err != nil {
 		return RunHostToolResponse{}, err
 	}
-	prevCtrl = turn.Control()
-	nextCtrl = cloneTurnGateCtrl(prevCtrl)
-	nextDom = turn.Domain()
+	prevCtrl = turn.WorkControl()
+	nextCtrl = prevCtrl
+	nextDom = turn.WorkDomain()
 	dirty = false
 	nextCtrl.HostExecuted = true
 	dirty = true
@@ -908,9 +940,9 @@ func (a *TurnGateActor) runOnRunHostTool(ctx context.Context, turn *turnrt.Turn[
 		dirty = true
 	}
 	head := actorrt.SeqHead(nextCtrl.PendingHostTools)
-	nextCtrl.Slots = actorrt.MapSet(nextCtrl.Slots, head, 4)
+	turnrt.TxMapSet(turn, &nextCtrl.Slots, head, 4)
 	dirty = true
-	nextCtrl.PendingHostTools = actorrt.SeqRemove(nextCtrl.PendingHostTools, head)
+	turnrt.TxSeqRemove(turn, &nextCtrl.PendingHostTools, head)
 	dirty = true
 	if len(nextCtrl.PendingHostTools) > 0 {
 		next := actorrt.SeqHead(nextCtrl.PendingHostTools)
@@ -932,8 +964,8 @@ func (a *TurnGateActor) runOnRunHostTool(ctx context.Context, turn *turnrt.Turn[
 		dirty = true
 	}
 	if dirty {
-		turn.SetControl(nextCtrl)
-		turn.SetDomain(nextDom)
+		turn.SetWorkControl(nextCtrl)
+		turn.SetWorkDomain(nextDom)
 		dirty = false
 	}
 	return RunHostToolResponse{Executed: true}, nil

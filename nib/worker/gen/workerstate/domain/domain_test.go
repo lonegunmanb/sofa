@@ -167,7 +167,7 @@ func TestDomain_SelfFenceRotateIsolatesOldAndNewProcess(t *testing.T) {
 	require.Equal(t, []string{"lease:l1", "lease:l2"}, resp.FencedKeys)
 	require.Empty(t, st.Active)
 	require.Empty(t, st.Completed.Records)
-	require.Empty(t, st.PauseHandoffs.Entries)
+	require.Empty(t, st.PauseHandoffs.snapshotEntries())
 	require.Equal(t, "p2", st.ProcessID)
 
 	pingOutcome, _ := CheckPing(&st, CheckPingReq{ProcessID: "p1"})
@@ -217,7 +217,7 @@ func TestDomain_CommitLaunchClearsStalePauseHandoffForSameKey(t *testing.T) {
 	require.Equal(t, SettleSuppressed, settleOutcome)
 	require.NotNil(t, settleResp.Handoff)
 	require.Equal(t, HTTPStatusBadGateway, settleResp.Handoff.HTTPStatus)
-	require.Len(t, st.PauseHandoffs.Entries, 1)
+	require.Len(t, st.PauseHandoffs.snapshotEntries(), 1)
 
 	outcome, retResp := RequestPause(&st, req)
 	require.Equal(t, ControlRetained, outcome)
@@ -232,7 +232,7 @@ func TestDomain_CommitLaunchClearsStalePauseHandoffForSameKey(t *testing.T) {
 	require.Equal(t, CommitAccepted, commitOutcome)
 	require.False(t, commitResp.AlreadyPaused)
 	require.Zero(t, commitResp.PauseEpoch)
-	require.Empty(t, st.PauseHandoffs.Entries)
+	require.Empty(t, st.PauseHandoffs.snapshotEntries())
 	_, ok := st.PauseHandoffs.Lookup(pauseKeyForControl(req, "p1"))
 	require.False(t, ok)
 }
@@ -314,7 +314,7 @@ func TestDomain_BeginReserveErrors_StaleCapacityUnsupportedInvalid(t *testing.T)
 			require.Equal(t, tc.want == ReserveDuplicate, resp.Duplicate)
 			require.Equal(t, before.Active, st.Active)
 			require.Equal(t, before.Completed.Records, st.Completed.Records)
-			require.Equal(t, before.PauseHandoffs.Entries, st.PauseHandoffs.Entries)
+			require.Equal(t, before.PauseHandoffs.snapshotEntries(), st.PauseHandoffs.snapshotEntries())
 		})
 	}
 }
@@ -545,7 +545,7 @@ func TestDomain_AbortDuringReservingRecordsCompletedAndRetains409ForPaused(t *te
 		require.Equal(t, CommitAborted, commitOutcome)
 		require.Empty(t, st.Active)
 		require.True(t, st.Completed.Matches("p1", "l1", AttemptIdentity{TaskID: "t1", Generation: 1, Attempt: 1}))
-		require.Empty(t, st.PauseHandoffs.Entries)
+		require.Empty(t, st.PauseHandoffs.snapshotEntries())
 	})
 
 	t.Run("paused abort retains 409 handoff", func(t *testing.T) {
@@ -593,7 +593,7 @@ func TestDomain_PauseDuringReservingPrioritizedOverStaleHandoffAndSurvivesCommit
 	require.Equal(t, ControlMatched, outcome)
 	settleOutcome, _ := SettleActive(&st, SettleActiveReq{ProcessID: "p1", Key: key})
 	require.Equal(t, SettleSuppressed, settleOutcome)
-	require.Len(t, st.PauseHandoffs.Entries, 1)
+	require.Len(t, st.PauseHandoffs.snapshotEntries(), 1)
 
 	reserveOutcome, reserveResp := BeginReserve(&st, BeginReserveReq{
 		ProcessID: "p1", LeaseID: "l1", TaskID: "t1", Generation: 1, Attempt: 1, ExecutorSupported: true,
@@ -611,7 +611,7 @@ func TestDomain_PauseDuringReservingPrioritizedOverStaleHandoffAndSurvivesCommit
 	require.Equal(t, CommitAccepted, commitOutcome)
 	require.True(t, commitResp.AlreadyPaused)
 	require.EqualValues(t, 1, commitResp.PauseEpoch)
-	require.Empty(t, st.PauseHandoffs.Entries)
+	require.Empty(t, st.PauseHandoffs.snapshotEntries())
 
 	cpOutcome, _ := RecordPauseCheckpoint(&st, RecordPauseCheckpointReq{
 		ProcessID: "p1", Key: key, PauseEpoch: 1, Accepted: true,
@@ -731,12 +731,12 @@ func TestDomain_CompletedLedgerRingBufferEvictionAndPauseLedgerStrictFIFOAfterRe
 		for i := 1; i <= 4; i++ {
 			recordPauseHandoff(&l, keys[i], PauseHandoffResult{Accepted: false, HTTPStatus: 502, Reason: fmt.Sprintf("r%d", i)})
 		}
-		require.Equal(t, []PauseHandoffKey{keys[2], keys[3], keys[4]}, entryKeys(l.Entries))
+		require.Equal(t, []PauseHandoffKey{keys[2], keys[3], keys[4]}, entryKeys(l.snapshotEntries()))
 		_, ok := l.Lookup(keys[1])
 		require.False(t, ok)
 
 		removePauseHandoff(&l, keys[3])
-		require.Equal(t, []PauseHandoffKey{keys[2], keys[4]}, entryKeys(l.Entries))
+		require.Equal(t, []PauseHandoffKey{keys[2], keys[4]}, entryKeys(l.snapshotEntries()))
 		_, ok = l.Lookup(keys[3])
 		require.False(t, ok)
 		res, ok := l.Lookup(keys[2])
@@ -748,12 +748,12 @@ func TestDomain_CompletedLedgerRingBufferEvictionAndPauseLedgerStrictFIFOAfterRe
 
 		recordPauseHandoff(&l, keys[5], PauseHandoffResult{Accepted: false, HTTPStatus: 502, Reason: "r5"})
 		recordPauseHandoff(&l, keys[6], PauseHandoffResult{Accepted: false, HTTPStatus: 502, Reason: "r6"})
-		require.Equal(t, []PauseHandoffKey{keys[4], keys[5], keys[6]}, entryKeys(l.Entries))
+		require.Equal(t, []PauseHandoffKey{keys[4], keys[5], keys[6]}, entryKeys(l.snapshotEntries()))
 		_, ok = l.Lookup(keys[2])
 		require.False(t, ok)
 
 		recordPauseHandoff(&l, keys[5], PauseHandoffResult{Accepted: true, HTTPStatus: 200})
-		require.Equal(t, []PauseHandoffKey{keys[4], keys[5], keys[6]}, entryKeys(l.Entries))
+		require.Equal(t, []PauseHandoffKey{keys[4], keys[5], keys[6]}, entryKeys(l.snapshotEntries()))
 		res, ok = l.Lookup(keys[5])
 		require.True(t, ok)
 		require.True(t, res.Accepted)
@@ -947,7 +947,7 @@ func TestDomain_StateCloneDeepCopyAndJSONMarshalWithTLACompat(t *testing.T) {
 	require.Equal(t, SettleSuppressed, settleOutcome)
 	require.Len(t, st.Active, 1)
 	require.Len(t, st.Completed.Records, 1)
-	require.Len(t, st.PauseHandoffs.Entries, 1)
+	require.Len(t, st.PauseHandoffs.snapshotEntries(), 1)
 
 	snapshot := st.Clone()
 	require.Equal(t, st.ProcessID, snapshot.ProcessID)
@@ -955,7 +955,7 @@ func TestDomain_StateCloneDeepCopyAndJSONMarshalWithTLACompat(t *testing.T) {
 	require.Equal(t, st.MaxConcurrency, snapshot.MaxConcurrency)
 	require.Equal(t, st.Active, snapshot.Active)
 	require.Equal(t, st.Completed.Records, snapshot.Completed.Records)
-	require.Equal(t, st.PauseHandoffs.Entries, snapshot.PauseHandoffs.Entries)
+	require.Equal(t, st.PauseHandoffs.snapshotEntries(), snapshot.PauseHandoffs.Entries)
 
 	// Rotating the isolated snapshot clears both of its ledgers, including
 	// their internal indexes, without disturbing the retained original state.
@@ -967,6 +967,7 @@ func TestDomain_StateCloneDeepCopyAndJSONMarshalWithTLACompat(t *testing.T) {
 	require.Empty(t, snapshot.Completed.byAttempt)
 	require.Empty(t, snapshot.PauseHandoffs.Entries)
 	require.Empty(t, snapshot.PauseHandoffs.byKey)
+	require.Empty(t, snapshot.PauseHandoffs.snapshotEntries())
 
 	leaseOutcome := st.Completed.Matches("p1", "l0", AttemptIdentity{TaskID: "other", Generation: 99, Attempt: 99})
 	require.True(t, leaseOutcome)
@@ -979,10 +980,10 @@ func TestDomain_StateCloneDeepCopyAndJSONMarshalWithTLACompat(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, AttemptIdentity{TaskID: "t0", Generation: 1, Attempt: 1}, st.Completed.Records[attemptSlot].Attempt)
 
-	retainedKey := st.PauseHandoffs.Entries[0].Key
-	pauseSlot, ok := st.PauseHandoffs.byKey[retainedKey]
+	retainedKey := st.PauseHandoffs.snapshotEntries()[0].Key
+	pauseSlot, ok := st.PauseHandoffs.exactSlot(retainedKey)
 	require.True(t, ok)
-	require.Equal(t, retainedKey, st.PauseHandoffs.Entries[pauseSlot].Key)
+	require.Equal(t, retainedKey, st.PauseHandoffs.nodes[pauseSlot].entry.Key)
 	retained, ok := st.PauseHandoffs.Lookup(retainedKey)
 	require.True(t, ok)
 	require.Equal(t, "bad", retained.Reason)
@@ -991,13 +992,14 @@ func TestDomain_StateCloneDeepCopyAndJSONMarshalWithTLACompat(t *testing.T) {
 	st.Active[activeKey] = ActiveEntry{Key: activeKey, ProcessID: "p1", TaskID: "mutated"}
 	st.Active["lease:extra"] = ActiveEntry{Key: "lease:extra", ProcessID: "p1"}
 	st.Completed.Records[0].LeaseID = "mutated"
-	st.PauseHandoffs.Entries[0].Result.Reason = "mutated"
+	st.PauseHandoffs.nodes[pauseSlot].entry.Result.Reason = "mutated"
 	delete(st.Active, activeKey)
 
 	require.Len(t, clone.Active, 1)
 	require.Equal(t, "t1", clone.Active[activeKey].TaskID)
 	require.Equal(t, "l0", clone.Completed.Records[0].LeaseID)
 	require.Equal(t, "bad", clone.PauseHandoffs.Entries[0].Result.Reason)
+	require.Equal(t, "mutated", st.PauseHandoffs.snapshotEntries()[0].Result.Reason)
 
 	raw, err := json.Marshal(clone)
 	require.NoError(t, err)
@@ -1174,7 +1176,7 @@ func TestDomain_CrossProcessSameLeaseIDCannotCrossPolluteCompletedOrPauseHandoff
 	settleOutcome, _ := SettleActive(&st, SettleActiveReq{ProcessID: "p1", Key: key1})
 	require.Equal(t, SettleCompleted, settleOutcome)
 	require.True(t, st.Completed.Matches("p1", "l1", attempt))
-	require.Len(t, st.PauseHandoffs.Entries, 1)
+	require.Len(t, st.PauseHandoffs.snapshotEntries(), 1)
 
 	rotOutcome, _ := SelfFenceRotate(&st, SelfFenceRotateReq{NewProcessID: "p2"})
 	require.Equal(t, RotateApplied, rotOutcome)
@@ -1229,4 +1231,199 @@ func TestDomain_CrossProcessSameLeaseIDCannotCrossPolluteCompletedOrPauseHandoff
 		ProcessID: "p2", LeaseID: "l1", TaskID: "t1", Generation: 1, Attempt: 1, ExecutorSupported: true,
 	})
 	require.Equal(t, ReserveDuplicate, dupOutcome)
+}
+
+// TestDomain_PauseHandoffLedgerJSONRestoreIntoInitializedState proves JSON
+// restoration into a NewState-initialized ledger rebuilds the decoded handoffs
+// instead of silently serving the stale empty arena, and that re-encoding and
+// subsequent mutation operate on the restored entries.
+func TestDomain_PauseHandoffLedgerJSONRestoreIntoInitializedState(t *testing.T) {
+	src := newInitializedWorker(t, "p1", 1, 4)
+	key := reserveAndCommit(t, &src, "p1", "l1", "t1", 1, 1)
+	pauseOutcome, pauseResp := RequestPause(&src, controlReq("p1", "l1", "t1", 1, 1))
+	require.Equal(t, ControlMatched, pauseOutcome)
+	cpOutcome, _ := RecordPauseCheckpoint(&src, RecordPauseCheckpointReq{
+		ProcessID: "p1", Key: key, PauseEpoch: pauseResp.PauseEpoch, Accepted: true,
+	})
+	require.Equal(t, CheckpointRecorded, cpOutcome)
+	settleOutcome, settleResp := SettleActive(&src, SettleActiveReq{ProcessID: "p1", Key: key})
+	require.Equal(t, SettleCompleted, settleOutcome)
+	require.NotNil(t, settleResp.Handoff)
+	require.True(t, settleResp.Handoff.Accepted)
+	require.Len(t, src.PauseHandoffs.snapshotEntries(), 1)
+
+	raw, err := json.Marshal(src)
+	require.NoError(t, err)
+
+	dst := newInitializedWorker(t, "other", 1, 4)
+	require.True(t, dst.PauseHandoffs.hydrated)
+	require.NoError(t, json.Unmarshal(raw, &dst))
+	require.True(t, dst.PauseHandoffs.hydrated)
+	require.Len(t, dst.PauseHandoffs.Entries, 1)
+
+	handoffKey := PauseHandoffKey{ProcessID: "p1", LeaseID: "l1", TaskID: "t1", Generation: 1, Attempt: 1}
+	restored, ok := dst.PauseHandoffs.Lookup(handoffKey)
+	require.True(t, ok)
+	require.True(t, restored.Accepted)
+	require.Equal(t, HTTPStatusOK, restored.HTTPStatus)
+
+	reencoded, err := json.Marshal(dst)
+	require.NoError(t, err)
+	var decoded struct {
+		PauseHandoffs struct {
+			Limit   int                 `json:"limit"`
+			Entries []PauseHandoffEntry `json:"entries"`
+		} `json:"pause_handoffs"`
+	}
+	require.NoError(t, json.Unmarshal(reencoded, &decoded))
+	require.Equal(t, 4, decoded.PauseHandoffs.Limit)
+	require.Len(t, decoded.PauseHandoffs.Entries, 1)
+	require.Equal(t, "l1", decoded.PauseHandoffs.Entries[0].Key.LeaseID)
+
+	// Subsequent mutation rehydrates the decoded entries into the arena and
+	// preserves them alongside new retained handoffs in oldest-first order.
+	retryOutcome, retryResp := RequestPause(&dst, controlReq("p1", "l1", "t1", 1, 1))
+	require.Equal(t, ControlRetained, retryOutcome)
+	require.NotNil(t, retryResp.Retained)
+	require.True(t, retryResp.Retained.Accepted)
+
+	key2 := reserveAndCommit(t, &dst, "p1", "l2", "t2", 1, 1)
+	pauseOutcome2, pauseResp2 := RequestPause(&dst, controlReq("p1", "l2", "t2", 1, 1))
+	require.Equal(t, ControlMatched, pauseOutcome2)
+	cpOutcome2, _ := RecordPauseCheckpoint(&dst, RecordPauseCheckpointReq{
+		ProcessID: "p1", Key: key2, PauseEpoch: pauseResp2.PauseEpoch, Accepted: true,
+	})
+	require.Equal(t, CheckpointRecorded, cpOutcome2)
+	settleOutcome2, settleResp2 := SettleActive(&dst, SettleActiveReq{ProcessID: "p1", Key: key2})
+	require.Equal(t, SettleCompleted, settleOutcome2)
+	require.NotNil(t, settleResp2.Handoff)
+	require.True(t, settleResp2.Handoff.Accepted)
+
+	entries := dst.PauseHandoffs.snapshotEntries()
+	require.Len(t, entries, 2)
+	require.Equal(t, "l1", entries[0].Key.LeaseID)
+	require.Equal(t, "l2", entries[1].Key.LeaseID)
+}
+
+// TestDomain_PauseHandoffLedgerJSONEmptyRestoreClearsInitializedState proves an
+// empty JSON snapshot decoded into a destination that was initialized with
+// retained handoffs clears the stale entries (including the explicit "entries"
+// sentinel) and leaves subsequent mutation operating on an empty ledger.
+func TestDomain_PauseHandoffLedgerJSONEmptyRestoreClearsInitializedState(t *testing.T) {
+	src := newInitializedWorker(t, "p1", 1, 4)
+	raw, err := json.Marshal(src)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `"entries":[]`)
+
+	dst := newInitializedWorker(t, "p1", 1, 4)
+	key := reserveAndCommit(t, &dst, "p1", "l1", "t1", 1, 1)
+	pauseOutcome, pauseResp := RequestPause(&dst, controlReq("p1", "l1", "t1", 1, 1))
+	require.Equal(t, ControlMatched, pauseOutcome)
+	cpOutcome, _ := RecordPauseCheckpoint(&dst, RecordPauseCheckpointReq{
+		ProcessID: "p1", Key: key, PauseEpoch: pauseResp.PauseEpoch, Accepted: true,
+	})
+	require.Equal(t, CheckpointRecorded, cpOutcome)
+	settleOutcome, settleResp := SettleActive(&dst, SettleActiveReq{ProcessID: "p1", Key: key})
+	require.Equal(t, SettleCompleted, settleOutcome)
+	require.NotNil(t, settleResp.Handoff)
+	require.True(t, settleResp.Handoff.Accepted)
+	require.Len(t, dst.PauseHandoffs.snapshotEntries(), 1)
+
+	require.NoError(t, json.Unmarshal(raw, &dst))
+	require.NotNil(t, dst.PauseHandoffs.Entries)
+	require.Empty(t, dst.PauseHandoffs.Entries)
+
+	oldKey := PauseHandoffKey{ProcessID: "p1", LeaseID: "l1", TaskID: "t1", Generation: 1, Attempt: 1}
+	_, ok := dst.PauseHandoffs.Lookup(oldKey)
+	require.False(t, ok)
+	require.Empty(t, dst.PauseHandoffs.snapshotEntries())
+
+	reencoded, err := json.Marshal(dst)
+	require.NoError(t, err)
+	require.Contains(t, string(reencoded), `"entries":[]`)
+
+	key2 := reserveAndCommit(t, &dst, "p1", "l2", "t2", 1, 1)
+	pauseOutcome2, pauseResp2 := RequestPause(&dst, controlReq("p1", "l2", "t2", 1, 1))
+	require.Equal(t, ControlMatched, pauseOutcome2)
+	cpOutcome2, _ := RecordPauseCheckpoint(&dst, RecordPauseCheckpointReq{
+		ProcessID: "p1", Key: key2, PauseEpoch: pauseResp2.PauseEpoch, Accepted: true,
+	})
+	require.Equal(t, CheckpointRecorded, cpOutcome2)
+	settleOutcome2, settleResp2 := SettleActive(&dst, SettleActiveReq{ProcessID: "p1", Key: key2})
+	require.Equal(t, SettleCompleted, settleOutcome2)
+	require.NotNil(t, settleResp2.Handoff)
+	require.True(t, settleResp2.Handoff.Accepted)
+
+	entries := dst.PauseHandoffs.snapshotEntries()
+	require.Len(t, entries, 1)
+	require.Equal(t, "l2", entries[0].Key.LeaseID)
+	_, ok = dst.PauseHandoffs.Lookup(oldKey)
+	require.False(t, ok)
+}
+
+// TestDomain_PauseHandoffLedgerLegacyEmptyRestoreClearsInitializedState proves a
+// legacy snapshot whose pause ledger omits the "entries" key (the pre-explicit
+// `{"limit":4}` encoding) clears any previous accepted handoff when decoded into
+// a reused initialized State, re-encodes with an explicit empty array, and does
+// not resurrect the stale acceptance during subsequent mutation.
+func TestDomain_PauseHandoffLedgerLegacyEmptyRestoreClearsInitializedState(t *testing.T) {
+	src := newInitializedWorker(t, "p1", 1, 4)
+	raw, err := json.Marshal(src)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `"entries":[]`)
+
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal(raw, &payload))
+	ledgerPayload, ok := payload["pause_handoffs"].(map[string]any)
+	require.True(t, ok)
+	delete(ledgerPayload, "entries")
+	legacy, err := json.Marshal(payload)
+	require.NoError(t, err)
+	require.NotContains(t, string(legacy), `"entries"`)
+
+	dst := newInitializedWorker(t, "p1", 1, 4)
+	key := reserveAndCommit(t, &dst, "p1", "l1", "t1", 1, 1)
+	pauseOutcome, pauseResp := RequestPause(&dst, controlReq("p1", "l1", "t1", 1, 1))
+	require.Equal(t, ControlMatched, pauseOutcome)
+	cpOutcome, _ := RecordPauseCheckpoint(&dst, RecordPauseCheckpointReq{
+		ProcessID: "p1", Key: key, PauseEpoch: pauseResp.PauseEpoch, Accepted: true,
+	})
+	require.Equal(t, CheckpointRecorded, cpOutcome)
+	settleOutcome, settleResp := SettleActive(&dst, SettleActiveReq{ProcessID: "p1", Key: key})
+	require.Equal(t, SettleCompleted, settleOutcome)
+	require.NotNil(t, settleResp.Handoff)
+	require.True(t, settleResp.Handoff.Accepted)
+	require.Len(t, dst.PauseHandoffs.snapshotEntries(), 1)
+
+	require.NoError(t, json.Unmarshal(legacy, &dst))
+	require.NotNil(t, dst.PauseHandoffs.Entries)
+	require.Empty(t, dst.PauseHandoffs.Entries)
+
+	oldKey := PauseHandoffKey{ProcessID: "p1", LeaseID: "l1", TaskID: "t1", Generation: 1, Attempt: 1}
+	_, ok = dst.PauseHandoffs.Lookup(oldKey)
+	require.False(t, ok)
+	require.Empty(t, dst.PauseHandoffs.snapshotEntries())
+
+	reencoded, err := json.Marshal(dst)
+	require.NoError(t, err)
+	require.Contains(t, string(reencoded), `"entries":[]`)
+	require.Contains(t, string(reencoded), `"pause_handoffs":{"limit":4,"entries":[]}`)
+
+	key2 := reserveAndCommit(t, &dst, "p1", "l2", "t2", 1, 1)
+	pauseOutcome2, pauseResp2 := RequestPause(&dst, controlReq("p1", "l2", "t2", 1, 1))
+	require.Equal(t, ControlMatched, pauseOutcome2)
+	cpOutcome2, _ := RecordPauseCheckpoint(&dst, RecordPauseCheckpointReq{
+		ProcessID: "p1", Key: key2, PauseEpoch: pauseResp2.PauseEpoch, Accepted: true,
+	})
+	require.Equal(t, CheckpointRecorded, cpOutcome2)
+	settleOutcome2, settleResp2 := SettleActive(&dst, SettleActiveReq{ProcessID: "p1", Key: key2})
+	require.Equal(t, SettleCompleted, settleOutcome2)
+	require.NotNil(t, settleResp2.Handoff)
+	require.True(t, settleResp2.Handoff.Accepted)
+
+	entries := dst.PauseHandoffs.snapshotEntries()
+	require.Len(t, entries, 1)
+	require.Equal(t, "l2", entries[0].Key.LeaseID)
+	_, ok = dst.PauseHandoffs.Lookup(oldKey)
+	require.False(t, ok)
 }

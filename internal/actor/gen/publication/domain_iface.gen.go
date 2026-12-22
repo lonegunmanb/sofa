@@ -130,8 +130,11 @@ const (
 
 // PublicationDomainLogic is the production decision boundary PublicationActor calls at a
 // single-stack-frame cut point. A mutation receives the read-only control
-// snapshot, a deep copy of the persisted domain and the decoded request, and
-// returns the next domain, the optional outcome, the response and an error. A
+// snapshot, an isolated deep copy of the persisted domain and the decoded
+// request, and returns the next domain, the optional outcome, the response
+// and an error. Direct edits to the supplied copy are NOT journaled and are
+// discarded unless returned as the next domain; implementations that need
+// journaled in-place edits must opt into TransactionalPublicationDomainLogic below. A
 // query is read-only and returns only its response. Neither can reach
 // persistence, transport or the runtime.
 type PublicationDomainLogic interface {
@@ -146,6 +149,20 @@ type PublicationDomainLogic interface {
 	ReleaseMerge(ctrl PublicationCtrl, dom PublicationDomain, req ReleaseRequest) (PublicationDomain, PublicationReleaseOutcome, *ReleaseAck, error)
 	ReleaseDownstream(ctrl PublicationCtrl, dom PublicationDomain, req ReleaseRequest) (PublicationDomain, PublicationReleaseOutcome, *ReleaseAck, error)
 	QueryProject(ctrl PublicationCtrl, dom PublicationDomain, req PublicationGetStateRequest) (*PublicationStateResponse, error)
+}
+
+// TransactionalPublicationDomainLogic is an optional opt-in contract for PublicationDomainLogic
+// implementations that mutate the supplied domain in place through the
+// domain's DomainTx undo journal instead of returning a new value. On the
+// in-memory runtime the generated actor passes its live transactional domain
+// only to an implementation that satisfies this interface; every other
+// implementation receives an isolated deep copy as documented above, and
+// direct edits to that copy are discarded unless returned. An opt-in
+// implementation must journal every in-place domain mutation so failed or
+// panicking turns roll back atomically.
+type TransactionalPublicationDomainLogic interface {
+	PublicationDomainLogic
+	IsTransactionalDomainLogic()
 }
 
 // PublicationEffects is the slow external adapter boundary. The generated actor

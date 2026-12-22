@@ -21,9 +21,15 @@ type WorkerStateDomain = domain.State
 type WorkerStateLogic struct{}
 
 var _ WorkerStateDomainLogic = (*WorkerStateLogic)(nil)
+var _ TransactionalWorkerStateDomainLogic = (*WorkerStateLogic)(nil)
 
 // IsActorDomainLogic marks WorkerStateLogic as an actor domain logic provider.
 func (*WorkerStateLogic) IsActorDomainLogic() {}
+
+// IsTransactionalDomainLogic opts WorkerStateLogic into the live journaled
+// domain contract because it mutates the domain only through transaction-aware
+// domain helpers.
+func (*WorkerStateLogic) IsTransactionalDomainLogic() {}
 
 // Init canonicalizes the requested process ID on the shared request before
 // applying the one-shot transition so the domain state and the generated
@@ -89,10 +95,10 @@ func (*WorkerStateLogic) SelfFenceRotate(_ WorkerStateCtrl, dom WorkerStateDomai
 	return dom, RotateOutcome(outcome), &resp, nil
 }
 
-// CheckPing is a read-through passthrough to the pure domain check.
-func (*WorkerStateLogic) CheckPing(_ WorkerStateCtrl, dom WorkerStateDomain, req *domain.CheckPingReq) (WorkerStateDomain, *domain.CheckPingResp, error) {
+// QueryCheckPing is a read-only passthrough to the pure domain check.
+func (*WorkerStateLogic) QueryCheckPing(_ WorkerStateCtrl, dom WorkerStateDomain, req *domain.CheckPingReq) (*domain.CheckPingResp, error) {
 	_, resp := domain.CheckPing(&dom, *req)
-	return dom, &resp, nil
+	return &resp, nil
 }
 
 // RecordPauseCheckpoint is a passthrough to the pure domain checkpoint recorder.
@@ -101,10 +107,31 @@ func (*WorkerStateLogic) RecordPauseCheckpoint(_ WorkerStateCtrl, dom WorkerStat
 	return dom, &resp, nil
 }
 
-// CheckDecisionTarget is a passthrough to the pure domain decision-target check.
-func (*WorkerStateLogic) CheckDecisionTarget(_ WorkerStateCtrl, dom WorkerStateDomain, req *domain.DecisionTargetReq) (WorkerStateDomain, *domain.DecisionTargetResp, error) {
+// QueryCheckDecisionTarget is a read-only passthrough to the pure domain
+// decision-target check.
+func (*WorkerStateLogic) QueryCheckDecisionTarget(_ WorkerStateCtrl, dom WorkerStateDomain, req *domain.DecisionTargetReq) (*domain.DecisionTargetResp, error) {
 	_, resp := domain.CheckDecisionTarget(&dom, *req)
-	return dom, &resp, nil
+	return &resp, nil
+}
+
+// LookupPauseHandoff is a narrow read-only live query that returns one retained
+// pause handoff outcome and the current process ID without cloning state.
+func (a *TaskWorkerActor) LookupPauseHandoff(key domain.PauseHandoffKey) (domain.PauseHandoffResult, string, bool) {
+	var (
+		result    domain.PauseHandoffResult
+		processID string
+		found     bool
+	)
+	err := a.rt.ReadOnlyView(func(turn *turnrt.Turn[WorkerStateCtrl, WorkerStateDomain]) error {
+		dom := turn.ReadDomain()
+		result, found = dom.PauseHandoffs.Lookup(key)
+		processID = dom.ProcessID
+		return nil
+	})
+	if err != nil {
+		return domain.PauseHandoffResult{}, "", false
+	}
+	return result, processID, found
 }
 
 // NewMachine builds a TaskWorkerActor and runs OnInit with the configured

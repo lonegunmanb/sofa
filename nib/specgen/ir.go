@@ -146,8 +146,11 @@ type RPCBindingIR struct {
 	// binds the request from the `reminders` channel and consumes it, so a
 	// stale-epoch delivery is modelled as a real interleaving.
 	Reminder string `json:"reminder,omitempty"`
-	Line     int    `json:"line"`
-	Col      int    `json:"col"`
+	// ReadOnly marks a pure read-only RPC whose turn runs against live state
+	// with zero cloning and no commit.
+	ReadOnly bool `json:"read_only,omitempty"`
+	Line     int  `json:"line"`
+	Col      int  `json:"col"`
 }
 
 // CtrlFieldIR is one field of the *Ctrl control-state struct.
@@ -185,6 +188,11 @@ type EnumIR struct {
 type StructFieldIR struct {
 	Name   string `json:"name"`
 	GoType string `json:"go_type"`
+	// Ref reports whether the field can transitively contain a map, slice,
+	// pointer, interface or other reference-bearing value. Generated read-only
+	// projections detach only Ref-bearing fields so scalar responses stay on
+	// the zero-copy path.
+	Ref bool `json:"ref,omitempty"`
 }
 
 // StructIR is one spec-declared struct type. Only structs whose fields are all
@@ -378,6 +386,8 @@ type ActionIR struct {
 	RetryReminder string `json:"retry_reminder,omitempty"`
 	Reminder      string `json:"reminder,omitempty"`
 	SingleFlight  bool   `json:"single_flight"`
+	// ReadOnly marks an action whose turn may only read live state.
+	ReadOnly bool `json:"read_only,omitempty"`
 	// DomainResp marks an action whose return statement forwards the rich
 	// response of a Domain mutation via actorspec.DomainResp[TResp]().
 	DomainResp bool `json:"domain_resp,omitempty"`

@@ -32,8 +32,12 @@ func Init(st *State, req InitReq) (InitOutcome, InitResp) {
 		}
 		return InitRejected, resp
 	}
+	tx := st.tx
 	*st = NewState(pid, req.MaxConcurrency, req.LedgerLimit)
 	st.ProcessEpoch = 1
+	if tx != nil {
+		stateAttachTx(st, tx)
+	}
 	return InitApplied, InitResp{
 		Outcome:        InitApplied,
 		ProcessID:      st.ProcessID,
@@ -67,10 +71,7 @@ func BeginReserve(st *State, req BeginReserveReq) (ReserveOutcome, BeginReserveR
 	if !req.ExecutorSupported {
 		return ReserveUnsupportedExecutor, BeginReserveResp{Outcome: ReserveUnsupportedExecutor, ProcessID: st.ProcessID}
 	}
-	if st.Active == nil {
-		st.Active = make(map[string]ActiveEntry)
-	}
-	st.Active[key] = ActiveEntry{
+	stateSetActive(st, key, ActiveEntry{
 		Key:        key,
 		ProcessID:  st.ProcessID,
 		LeaseID:    req.LeaseID,
@@ -78,7 +79,7 @@ func BeginReserve(st *State, req BeginReserveReq) (ReserveOutcome, BeginReserveR
 		Generation: req.Generation,
 		Attempt:    req.Attempt,
 		Phase:      PhaseReserving,
-	}
+	})
 	return ReserveAccepted, BeginReserveResp{Outcome: ReserveAccepted, Key: key, ProcessID: st.ProcessID}
 }
 
@@ -111,7 +112,7 @@ func CommitLaunch(st *State, req CommitLaunchReq) (CommitOutcome, CommitLaunchRe
 		return CommitMissing, CommitLaunchResp{Outcome: CommitMissing, Key: req.Key, ProcessID: st.ProcessID}
 	}
 	if entry.Aborted {
-		delete(st.Active, req.Key)
+		stateDeleteActive(st, req.Key)
 		recordCompleted(&st.Completed, st.ProcessID, entry.LeaseID, AttemptIdentity{
 			TaskID:     entry.TaskID,
 			Generation: entry.Generation,
@@ -127,11 +128,8 @@ func CommitLaunch(st *State, req CommitLaunchReq) (CommitOutcome, CommitLaunchRe
 		return CommitAborted, CommitLaunchResp{Outcome: CommitAborted, Key: req.Key, ProcessID: st.ProcessID}
 	}
 	entry.Phase = PhaseRunning
-	st.Active[req.Key] = entry
-	if st.ExecCount == nil {
-		st.ExecCount = make(map[string]int)
-	}
-	st.ExecCount[req.Key]++
+	stateSetActive(st, req.Key, entry)
+	stateIncExecCount(st, req.Key)
 	removePauseHandoff(&st.PauseHandoffs, pauseKeyForEntry(entry))
 	return CommitAccepted, CommitLaunchResp{
 		Outcome:       CommitAccepted,
@@ -151,7 +149,7 @@ func RollbackReserve(st *State, req RollbackReserveReq) (RollbackOutcome, Rollba
 	if !ok || entry.ProcessID != st.ProcessID || entry.Phase != PhaseReserving {
 		return RollbackIgnored, RollbackReserveResp{Outcome: RollbackIgnored}
 	}
-	delete(st.Active, req.Key)
+	stateDeleteActive(st, req.Key)
 	return RollbackReleased, RollbackReserveResp{Outcome: RollbackReleased, Released: true}
 }
 
@@ -170,11 +168,9 @@ func SelfFenceRotate(st *State, req SelfFenceRotateReq) (RotateOutcome, SelfFenc
 		}
 	}
 	fencedKeys := slices.Sorted(maps.Keys(st.Active))
-	if st.Active != nil {
-		clear(st.Active)
-	}
+	st.Active = make(map[string]ActiveEntry)
 	resetCompleted(&st.Completed)
-	clear(st.ExecCount)
+	st.ExecCount = make(map[string]int)
 	resetPauseHandoff(&st.PauseHandoffs)
 	st.ProcessID = newID
 	st.ProcessEpoch++

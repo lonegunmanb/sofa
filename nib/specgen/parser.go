@@ -695,6 +695,21 @@ func (p *parsedSpec) appendEnumConsts(enum *EnumIR, valueSpec *ast.ValueSpec) {
 // spec-declared type is re-emitted verbatim by collectEnums/anonymous handling.
 func (p *parsedSpec) collectStructs(ir *ActorSpecIR) {
 	index := map[string]int{}
+	for _, typeSpec := range p.typeSpecs() {
+		structType, ok := typeSpec.Type.(*ast.StructType)
+		if !ok {
+			continue
+		}
+		if _, dup := index[typeSpec.Name.Name]; dup {
+			continue
+		}
+		index[typeSpec.Name.Name] = len(ir.Structs)
+		ir.Structs = append(ir.Structs, StructIR{Name: typeSpec.Name.Name, Fields: p.structFields(structType)})
+	}
+}
+
+func (p *parsedSpec) typeSpecs() []*ast.TypeSpec {
+	var out []*ast.TypeSpec
 	for _, decl := range p.file.Decls {
 		gen, ok := decl.(*ast.GenDecl)
 		if !ok || gen.Tok != token.TYPE {
@@ -705,24 +720,33 @@ func (p *parsedSpec) collectStructs(ir *ActorSpecIR) {
 			if !ok {
 				continue
 			}
-			structType, ok := typeSpec.Type.(*ast.StructType)
-			if !ok {
-				continue
-			}
-			if _, dup := index[typeSpec.Name.Name]; dup {
-				continue
-			}
-			fields := make([]StructFieldIR, 0, len(structType.Fields.List))
-			for _, field := range structType.Fields.List {
-				typeName := p.renderNode(field.Type)
-				for _, name := range field.Names {
-					fields = append(fields, StructFieldIR{Name: name.Name, GoType: typeName})
-				}
-			}
-			index[typeSpec.Name.Name] = len(ir.Structs)
-			ir.Structs = append(ir.Structs, StructIR{Name: typeSpec.Name.Name, Fields: fields})
+			out = append(out, typeSpec)
 		}
 	}
+	return out
+}
+
+func (p *parsedSpec) structFields(structType *ast.StructType) []StructFieldIR {
+	fields := make([]StructFieldIR, 0, len(structType.Fields.List))
+	for _, field := range structType.Fields.List {
+		typeName := p.renderNode(field.Type)
+		ref := p.fieldHasReference(field.Type)
+		for _, name := range field.Names {
+			fields = append(fields, StructFieldIR{Name: name.Name, GoType: typeName, Ref: ref})
+		}
+	}
+	return fields
+}
+
+func (p *parsedSpec) fieldHasReference(expr ast.Expr) bool {
+	if p.info == nil {
+		return true
+	}
+	typ := p.info.TypeOf(expr)
+	if typ == nil {
+		return true
+	}
+	return goTypeHasReference(typ, map[types.Type]bool{})
 }
 
 // collectQualifiedStructs records the field shape of every request and response
@@ -829,9 +853,41 @@ func qualifiedStructFields(ir *ActorSpecIR, imported map[string]*types.Package, 
 		fields = append(fields, StructFieldIR{
 			Name:   field.Name(),
 			GoType: types.TypeString(field.Type(), func(*types.Package) string { return "" }),
+			Ref:    goTypeHasReference(field.Type(), map[types.Type]bool{}),
 		})
 	}
 	return fields, true
+}
+
+// goTypeHasReference reports whether t can carry a reference-bearing value
+// (map, slice, pointer, interface, channel or func) either directly or through
+// nested struct fields. Plain scalars, named scalar enums and value-only
+// structs stay false so scalar read-only projections remain zero-copy.
+func goTypeHasReference(t types.Type, visiting map[types.Type]bool) bool {
+	if t == nil {
+		return true
+	}
+	t = types.Unalias(t)
+	if visiting[t] {
+		return false
+	}
+	visiting[t] = true
+	defer delete(visiting, t)
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		return false
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if goTypeHasReference(u.Field(i).Type(), visiting) {
+				return true
+			}
+		}
+		return false
+	case *types.Array:
+		return goTypeHasReference(u.Elem(), visiting)
+	default:
+		return true
+	}
 }
 
 // findTypeSpec locates a type declaration in the file, then anywhere in the
@@ -1057,6 +1113,17 @@ func (p *parsedSpec) actionBinding(fn *ast.FuncDecl) (RPCBindingIR, error) {
 		RetryReminder: kv["retry_reminder"],
 		Reminder:      kv["reminder"],
 	}
+	rawReadOnly := kv["readonly"]
+	if rawReadOnly == "" {
+		rawReadOnly = kv["read_only"]
+	}
+	if rawReadOnly != "" {
+		readOnly, parseErr := strconv.ParseBool(rawReadOnly)
+		if parseErr != nil {
+			return RPCBindingIR{}, p.errorf(fn, "specgen: //sofa:rpc readonly=%q on %s is not a boolean", rawReadOnly, fn.Name.Name)
+		}
+		binding.ReadOnly = readOnly
+	}
 	binding.Line, binding.Col = p.lineCol(fn.Pos())
 	for _, required := range []string{"method", "req", "resp"} {
 		if bindingField(&binding, required) == "" {
@@ -1100,6 +1167,7 @@ func (p *parsedSpec) buildAction(fn *ast.FuncDecl, binding RPCBindingIR) (Action
 		CoalescedResp: binding.CoalescedResp,
 		RetryReminder: binding.RetryReminder,
 		Reminder:      binding.Reminder,
+		ReadOnly:      binding.ReadOnly,
 		Line:          line,
 		Col:           col,
 	}
@@ -1123,7 +1191,48 @@ func (p *parsedSpec) buildAction(fn *ast.FuncDecl, binding RPCBindingIR) (Action
 			break
 		}
 	}
+	if action.ReadOnly || strings.HasPrefix(fn.Name.Name, "Query_") {
+		if err := p.validateReadOnlyAction(fn, &action); err != nil {
+			return ActionIR{}, err
+		}
+	}
 	return action, nil
+}
+
+// validateReadOnlyAction rejects a readonly action that mutates state or calls
+// effects. A read-only action may only delegate to one pure domain query,
+// either as a single Query_ return or as one domain call followed by an
+// actorspec.DomainResp return.
+func (p *parsedSpec) validateReadOnlyAction(fn *ast.FuncDecl, action *ActionIR) error {
+	if len(action.Assignments) > 0 || len(action.Ranges) > 0 || len(action.Switches) > 0 ||
+		len(action.ContainerOps) > 0 || len(action.Emits) > 0 || len(action.WakeSelfs) > 0 ||
+		len(action.Reminders) > 0 || len(action.EffectsCalls) > 0 || action.SingleFlight {
+		return p.errorf(fn, "specgen: read-only action %s may not mutate state, emit, wake, schedule or call effects", fn.Name.Name)
+	}
+	if action.DomainResp && len(action.Stages) == 2 {
+		call, ret := action.Stages[0], action.Stages[1]
+		if call.Kind == StageDomainCall && call.Call != nil && ret.Kind == StageReturn && len(ret.Values) == 1 {
+			return nil
+		}
+	}
+	if len(action.Stages) == 1 {
+		ret := action.Stages[0]
+		if ret.Kind == StageReturn && len(ret.Values) == 1 {
+			domName := ""
+			for _, param := range action.Params {
+				if param.Role == RoleDomain {
+					domName = param.Name
+				}
+			}
+			if method, outcome, ok := goDomainValueCall(domName, ret.Values[0]); ok && method != "" && outcome == "" {
+				return nil
+			}
+		}
+	}
+	if isPureReadOnlyStages(action.Stages) {
+		return nil
+	}
+	return p.errorf(fn, "specgen: read-only action %s must delegate to exactly one domain query", fn.Name.Name)
 }
 
 func (p *parsedSpec) parseBlock(stmts []ast.Stmt, ctx *lowerCtx) ([]StageIR, error) {

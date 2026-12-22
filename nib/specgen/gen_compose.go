@@ -773,7 +773,7 @@ func findTLADefinition(module, name string) (tlaOperatorDef, bool) {
 			continue
 		}
 		rest := trimmed[len(name):]
-		if rest != "" && !strings.ContainsRune(" \t(=", rune(rest[0])) {
+		if rest != "" && strings.IndexByte(" \t(=", rest[0]) < 0 {
 			continue
 		}
 		rest = strings.TrimLeft(rest, " \t")

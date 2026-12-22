@@ -325,7 +325,7 @@ func OnSelfFenceRotate(s *actorspec.Ctx, ctrl *WorkerStateCtrl, dom WorkerStateD
 	return actorspec.DomainResp[*domtypes.SelfFenceRotateResp]()
 }
 
-//sofa:rpc method=OnCheckPing req=*domtypes.CheckPingReq resp=*domtypes.CheckPingResp
+//sofa:rpc method=OnCheckPing req=*domtypes.CheckPingReq resp=*domtypes.CheckPingResp readonly=true
 func OnCheckPing(s *actorspec.Ctx, ctrl *WorkerStateCtrl, dom WorkerStateDomain, req *domtypes.CheckPingReq) *domtypes.CheckPingResp {
 	dom.CheckPing(req)
 	return actorspec.DomainResp[*domtypes.CheckPingResp]()
@@ -337,7 +337,7 @@ func OnRecordPauseCheckpoint(s *actorspec.Ctx, ctrl *WorkerStateCtrl, dom Worker
 	return actorspec.DomainResp[*domtypes.RecordPauseCheckpointResp]()
 }
 
-//sofa:rpc method=OnCheckDecisionTarget req=*domtypes.DecisionTargetReq resp=*domtypes.DecisionTargetResp
+//sofa:rpc method=OnCheckDecisionTarget req=*domtypes.DecisionTargetReq resp=*domtypes.DecisionTargetResp readonly=true
 func OnCheckDecisionTarget(s *actorspec.Ctx, ctrl *WorkerStateCtrl, dom WorkerStateDomain, req *domtypes.DecisionTargetReq) *domtypes.DecisionTargetResp {
 	dom.CheckDecisionTarget(req)
 	return actorspec.DomainResp[*domtypes.DecisionTargetResp]()

@@ -653,3 +653,58 @@ func TestMachine_TransitionTraceNDJSON(t *testing.T) {
 		t.Fatalf("traced domain = %+v, want Flag=true", tracedDom)
 	}
 }
+
+func TestMachine_ReadOnlyTransitionTraceNDJSON(t *testing.T) {
+	tracePath := filepath.Join(t.TempDir(), "readonly-trace.ndjson")
+	t.Setenv("SOFA_TLA_TRACE_FILE", tracePath)
+
+	m := NewMachine(testConfig(), testCtrl{Value: 1, Log: []string{"seed"}}, testDomain{Flag: true})
+	if err := m.RegisterReadOnlyAction("ping", func(_ context.Context, turn *Turn[testCtrl, testDomain], _ ...any) error {
+		if turn.ReadControl().Value != 1 || !turn.ReadDomain().Flag {
+			return errors.New("unexpected live state")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("register ping: %v", err)
+	}
+	if err := m.RunReadOnly(context.Background(), "ping"); err != nil {
+		t.Fatalf("RunReadOnly: %v", err)
+	}
+	m.Close()
+
+	raw, err := os.ReadFile(tracePath)
+	if !traceEnabled {
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("trace disabled read error: %v", err)
+		}
+		if len(raw) != 0 {
+			t.Fatalf("trace disabled but wrote %q", raw)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("read trace: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("trace lines = %d (%q), want 1", len(lines), raw)
+	}
+	var record struct {
+		MachineType string                     `json:"machine_type"`
+		MachineID   string                     `json:"machine_id"`
+		Action      string                     `json:"action"`
+		Fields      map[string]json.RawMessage `json:"fields"`
+	}
+	if err := json.Unmarshal([]byte(lines[0]), &record); err != nil {
+		t.Fatalf("decode trace: %v", err)
+	}
+	if record.MachineType != "test-machine" || record.MachineID != "m-1" || record.Action != "ping" {
+		t.Fatalf("trace header = %+v", record)
+	}
+	if _, ok := record.Fields["ctrl"]; !ok {
+		t.Fatalf("read-only trace omitted ctrl: %s", lines[0])
+	}
+	if _, ok := record.Fields["domain"]; !ok {
+		t.Fatalf("read-only trace omitted domain: %s", lines[0])
+	}
+}

@@ -62,7 +62,7 @@ func RequestAbort(st *State, req ControlReq) (ControlOutcome, ControlResp) {
 		return ControlNotFound, ControlResp{Outcome: ControlNotFound, ProcessID: st.ProcessID}
 	}
 	entry.Aborted = true
-	st.Active[entry.Key] = entry
+	stateSetActive(st, entry.Key, entry)
 	return ControlMatched, ControlResp{
 		Outcome:    ControlMatched,
 		ProcessID:  st.ProcessID,
@@ -90,7 +90,7 @@ func RequestPause(st *State, req ControlReq) (ControlOutcome, ControlResp) {
 			entry.PauseErrReason = ""
 			entry.PauseErrTimedOut = false
 		}
-		st.Active[entry.Key] = entry
+		stateSetActive(st, entry.Key, entry)
 		return ControlMatched, ControlResp{
 			Outcome:    ControlMatched,
 			ProcessID:  st.ProcessID,
@@ -132,7 +132,7 @@ func RecordPauseCheckpoint(st *State, req RecordPauseCheckpointReq) (CheckpointO
 		entry.PauseErrReason = req.ErrReason
 		entry.PauseErrTimedOut = req.TimedOut
 	}
-	st.Active[req.Key] = entry
+	stateSetActive(st, req.Key, entry)
 	return CheckpointRecorded, RecordPauseCheckpointResp{Outcome: CheckpointRecorded, Recorded: true}
 }
 
@@ -190,9 +190,9 @@ func SettleActive(st *State, req SettleActiveReq) (SettleOutcome, SettleActiveRe
 	if !ok || entry.ProcessID != st.ProcessID {
 		return SettleNotFound, SettleActiveResp{Outcome: SettleNotFound}
 	}
-	delete(st.Active, req.Key)
+	stateDeleteActive(st, req.Key)
 	if req.MarkFenced {
-		delete(st.ExecCount, req.Key)
+		stateDeleteExecCount(st, req.Key)
 		return SettleFenced, SettleActiveResp{Outcome: SettleFenced, Removed: true}
 	}
 	suppress := req.SuppressCompletion
@@ -209,7 +209,7 @@ func SettleActive(st *State, req SettleActiveReq) (SettleOutcome, SettleActiveRe
 		handoff = &handoffCopy
 	}
 	if suppress {
-		delete(st.ExecCount, req.Key)
+		stateDeleteExecCount(st, req.Key)
 		return SettleSuppressed, SettleActiveResp{Outcome: SettleSuppressed, Removed: true, Handoff: handoff}
 	}
 	recordCompleted(&st.Completed, st.ProcessID, entry.LeaseID, AttemptIdentity{
