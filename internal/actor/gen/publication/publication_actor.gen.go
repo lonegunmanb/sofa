@@ -41,6 +41,32 @@ type PublicationActor struct {
 
 var _ actor.ServerContext = (*PublicationActor)(nil)
 
+// CheckInvariants checks every TLA+ safety invariant declared in the spec.
+func CheckInvariants(ctrl PublicationCtrl) error {
+	if !(!(((ctrl.Phase == "ISSUED") || (ctrl.Phase == "REMOTE")) || (ctrl.Phase == "CONFIRMED")) || (((ctrl.OpID != "none") && (ctrl.TargetVersion != "none")) && (ctrl.ExpectedOldVersion != "none"))) {
+		return errors.New("PublicationActor: invariant Inv_OpPersistedBeforeWrite violated")
+	}
+	if !(!(ctrl.Phase == "REMOTE") || ((ctrl.RemoteTip == ctrl.TargetVersion) && (ctrl.RemoteGeneration == (ctrl.ExpectedGeneration + 1)))) {
+		return errors.New("PublicationActor: invariant Inv_StaleWriteIsolated violated")
+	}
+	if !(!((ctrl.Phase == "CONFIRMED") && ctrl.RemoteStable) || ((ctrl.RemoteTip == ctrl.ConfirmedVersion) && (ctrl.ConfirmedVersion != "none"))) {
+		return errors.New("PublicationActor: invariant Inv_ConfirmedMatchesTip violated")
+	}
+	if !(!(ctrl.MergeReleased || ctrl.DownstreamReleased) || ((ctrl.ConfirmedVersion != "none") && (ctrl.ReleaseVersion == ctrl.ConfirmedVersion))) {
+		return errors.New("PublicationActor: invariant Inv_NoReleaseBeforeConfirmation violated")
+	}
+	if !((((ctrl.MergeReleaseCount <= 1) && (ctrl.DownstreamReleaseCount <= 1)) && (!(ctrl.MergeReleased) || (ctrl.MergeReleaseCount == 1))) && (!(ctrl.DownstreamReleased) || (ctrl.DownstreamReleaseCount == 1))) {
+		return errors.New("PublicationActor: invariant Inv_NoDuplicateRelease violated")
+	}
+	if !(!((ctrl.Phase == "UNKNOWN") || ctrl.NeedReconcile) || (ctrl.NeedReconcile && (ctrl.Phase == "UNKNOWN"))) {
+		return errors.New("PublicationActor: invariant Inv_UnknownRequiresReconcile violated")
+	}
+	if !((!(ctrl.CandidateVersion == "v1") || (((ctrl.Epoch == 1) && (ctrl.Worker == "w1")) && (ctrl.Lease == "l1"))) && (!(ctrl.CandidateVersion == "v2") || (((ctrl.Epoch == 2) && (ctrl.Worker == "w2")) && (ctrl.Lease == "l2")))) {
+		return errors.New("PublicationActor: invariant Inv_WorkerEpochBinding violated")
+	}
+	return nil
+}
+
 // clonePublicationCtrl copies the container fields of PublicationCtrl so a chained write can never
 // alias the snapshot an earlier stage read.
 func clonePublicationCtrl(in PublicationCtrl) PublicationCtrl {

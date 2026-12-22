@@ -58,6 +58,9 @@ func NewPublicationActor(opts Options) *PublicationActor {
 		RelayPublisher:    opts.RelayPublisher,
 		ReminderScheduler: opts.ReminderScheduler,
 		Fallback:          opts.Fallback,
+		InvariantHook: func(ctrl PublicationCtrl, _ PublicationDomain) error {
+			return CheckInvariants(ctrl)
+		},
 	}
 	a.rt = actorrt.NewRuntime[PublicationCtrl, PublicationDomain]("", cfg)
 	return a

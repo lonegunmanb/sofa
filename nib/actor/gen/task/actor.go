@@ -109,6 +109,9 @@ func NewTaskActor(opts Options) *TaskActor {
 		AfterSaveError:    deps.afterSaveError,
 		KeepReminder:      deps.keepReminder,
 		AfterCommit:       deps.afterCommit,
+		InvariantHook: func(ctrl TaskCtrl, _ TaskDomain) error {
+			return CheckInvariants(ctrl)
+		},
 	})
 	return a
 }

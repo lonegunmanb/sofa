@@ -25,6 +25,32 @@ type TaskWorkerActor struct {
 	transactionalLogic bool
 }
 
+// CheckInvariants checks every TLA+ safety invariant declared in the spec.
+func CheckInvariants(ctrl WorkerStateCtrl) error {
+	if !((!(ctrl.SlotPhase["a1"] != 0) || (ctrl.Initialized && (ctrl.SlotOwner["a1"] == ctrl.CurrentProcess))) && (!(ctrl.SlotPhase["a2"] != 0) || (ctrl.Initialized && (ctrl.SlotOwner["a2"] == ctrl.CurrentProcess)))) {
+		return errors.New("TaskWorkerActor: invariant Inv_StaleProcessNeverAdmitted violated")
+	}
+	if !((ctrl.ExecCount["a1"] <= 1) && (ctrl.ExecCount["a2"] <= 1)) {
+		return errors.New("TaskWorkerActor: invariant Inv_AtMostOncePerProcessAttempt violated")
+	}
+	if !(((((ctrl.ActiveCount <= ctrl.MaxConcurrency) && (!((ctrl.SlotPhase["a1"] != 0) && (ctrl.SlotPhase["a2"] != 0)) || (ctrl.ActiveCount == 2))) && (!((ctrl.SlotPhase["a1"] != 0) && (ctrl.SlotPhase["a2"] == 0)) || (ctrl.ActiveCount == 1))) && (!((ctrl.SlotPhase["a1"] == 0) && (ctrl.SlotPhase["a2"] != 0)) || (ctrl.ActiveCount == 1))) && (!((ctrl.SlotPhase["a1"] == 0) && (ctrl.SlotPhase["a2"] == 0)) || (ctrl.ActiveCount == 0))) {
+		return errors.New("TaskWorkerActor: invariant Inv_CapacityNeverExceeded violated")
+	}
+	if !(((!(!(ctrl.Initialized)) || (((((((ctrl.ActiveCount == 0) && (!(ctrl.Completed["a1"]))) && (!(ctrl.Completed["a2"]))) && (ctrl.CompletedOwner["a1"] == "none")) && (ctrl.CompletedOwner["a2"] == "none")) && (ctrl.ExecCount["a1"] == 0)) && (ctrl.ExecCount["a2"] == 0))) && (!(ctrl.SlotPhase["a1"] == 1) || (!(ctrl.Completed["a1"])))) && (!(ctrl.SlotPhase["a2"] == 1) || (!(ctrl.Completed["a2"])))) {
+		return errors.New("TaskWorkerActor: invariant Inv_FencedOrRolledBackNeverCompletes violated")
+	}
+	if !((!(ctrl.SlotPhase["a1"] != 0) || (!(ctrl.Completed["a1"]))) && (!(ctrl.SlotPhase["a2"] != 0) || (!(ctrl.Completed["a2"])))) {
+		return errors.New("TaskWorkerActor: invariant Inv_ActiveDisjointFromCompleted violated")
+	}
+	if !((((((!(ctrl.SlotPhase["a1"] == 0) || (((ctrl.SlotOwner["a1"] == "none") && (!(ctrl.SlotAborted["a1"]))) && (!(ctrl.SlotPaused["a1"])))) && (!(ctrl.SlotPhase["a2"] == 0) || (((ctrl.SlotOwner["a2"] == "none") && (!(ctrl.SlotAborted["a2"]))) && (!(ctrl.SlotPaused["a2"]))))) && (!(ctrl.Completed["a1"]) || (ctrl.Initialized && (ctrl.CompletedOwner["a1"] == ctrl.CurrentProcess)))) && (!(!(ctrl.Completed["a1"])) || (ctrl.CompletedOwner["a1"] == "none"))) && (!(ctrl.Completed["a2"]) || (ctrl.Initialized && (ctrl.CompletedOwner["a2"] == ctrl.CurrentProcess)))) && (!(!(ctrl.Completed["a2"])) || (ctrl.CompletedOwner["a2"] == "none"))) {
+		return errors.New("TaskWorkerActor: invariant Inv_RotatedProcessIsolated violated")
+	}
+	if !(((((len(ctrl.CompletedOrder) <= ctrl.LedgerLimit) && (!(ctrl.Completed["a1"]) || (actorrt.SeqHas(ctrl.CompletedOrder, "a1")))) && (!(ctrl.Completed["a2"]) || (actorrt.SeqHas(ctrl.CompletedOrder, "a2")))) && (!(actorrt.SeqHas(ctrl.CompletedOrder, "a1")) || (ctrl.Completed["a1"]))) && (!(actorrt.SeqHas(ctrl.CompletedOrder, "a2")) || (ctrl.Completed["a2"]))) {
+		return errors.New("TaskWorkerActor: invariant Inv_CompletedRetentionBounded violated")
+	}
+	return nil
+}
+
 // cloneWorkerStateCtrl copies the container fields of WorkerStateCtrl so a chained write can never
 // alias the snapshot an earlier stage read.
 func cloneWorkerStateCtrl(in WorkerStateCtrl) WorkerStateCtrl {
@@ -67,6 +93,23 @@ func NewTaskWorkerActor(cfg turnrt.Config[WorkerStateCtrl, WorkerStateDomain], l
 		}
 	}
 	a := &TaskWorkerActor{}
+	invariantHook := cfg.InvariantHook
+	cfg.InvariantHook = func(ctrl WorkerStateCtrl, dom WorkerStateDomain) error {
+		if err := CheckInvariants(ctrl); err != nil {
+			return err
+		}
+		if verifier, ok := any(logic).(interface {
+			VerifyDomainParity(WorkerStateCtrl, WorkerStateDomain) error
+		}); ok {
+			if err := verifier.VerifyDomainParity(ctrl, dom); err != nil {
+				return err
+			}
+		}
+		if invariantHook != nil {
+			return invariantHook(ctrl, dom)
+		}
+		return nil
+	}
 	a.logic = logic
 	_, a.transactionalLogic = logic.(TransactionalWorkerStateDomainLogic)
 	a.rt = turnrt.NewMachine(cfg, defaultWorkerStateCtrl(), *new(WorkerStateDomain))

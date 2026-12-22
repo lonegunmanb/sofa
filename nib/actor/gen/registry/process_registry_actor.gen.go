@@ -34,6 +34,26 @@ type ProcessRegistryActor struct {
 
 var _ actor.ServerContext = (*ProcessRegistryActor)(nil)
 
+// CheckInvariants checks every TLA+ safety invariant declared in the spec.
+func CheckInvariants(ctrl RegistryCtrl) error {
+	if !((!(actorrt.SetHas(ctrl.ReadyWorkers, "w1")) || (ctrl.WorkerMaxSlots["w1"] > 0)) && (!(actorrt.SetHas(ctrl.ReadyWorkers, "w2")) || (ctrl.WorkerMaxSlots["w2"] > 0))) {
+		return errors.New("ProcessRegistryActor: invariant Inv_NoOversubscription violated")
+	}
+	if !((!(ctrl.WorkerStatus["w1"] == "DEAD") || ((ctrl.WorkerSlots["w1"] == 0) && (!(actorrt.SetHas(ctrl.ReadyWorkers, "w1"))))) && (!(ctrl.WorkerStatus["w2"] == "DEAD") || ((ctrl.WorkerSlots["w2"] == 0) && (!(actorrt.SetHas(ctrl.ReadyWorkers, "w2")))))) {
+		return errors.New("ProcessRegistryActor: invariant Inv_DeadWorkerZeroLoad violated")
+	}
+	if !((!(ctrl.DrainPhase == "RESERVED") || (ctrl.DrainActive)) && (!(ctrl.DrainActive) || (ctrl.DrainPhase == "RESERVED"))) {
+		return errors.New("ProcessRegistryActor: invariant Inv_ConsistentDrainState violated")
+	}
+	if !((!(ctrl.DrainHolder == "c1") || (!(ctrl.ClaimHeld["c1"]))) && (!(ctrl.DrainHolder == "c2") || (!(ctrl.ClaimHeld["c2"])))) {
+		return errors.New("ProcessRegistryActor: invariant Inv_DrainHolderNotLeased violated")
+	}
+	if !((((((!((ctrl.OwnerPendingGen["o1"] > 0) && (ctrl.OwnerActiveGen["o1"] > 0)) || (ctrl.OwnerPendingGen["o1"] > ctrl.OwnerActiveGen["o1"])) && (!((ctrl.DrainActive && (ctrl.DrainOwner == "o1")) && (ctrl.OwnerActiveGen["o1"] > 0)) || (ctrl.DrainGen > ctrl.OwnerActiveGen["o1"]))) && (!((ctrl.DrainActive && (ctrl.DrainOwner == "o1")) && (ctrl.OwnerPendingGen["o1"] > 0)) || (ctrl.DrainGen >= ctrl.OwnerPendingGen["o1"]))) && (!(!(ctrl.DrainActive)) || ((ctrl.DrainOwner == "none") && (ctrl.DrainGen == 0)))) && (!(ctrl.DrainOwner == "none") || (ctrl.DrainGen == 0))) && (!(ctrl.DrainGen == 0) || (ctrl.DrainOwner == "none"))) {
+		return errors.New("ProcessRegistryActor: invariant Inv_NoSupersededPendingOrDrain violated")
+	}
+	return nil
+}
+
 // cloneRegistryCtrl copies the container fields of RegistryCtrl so a chained write can never
 // alias the snapshot an earlier stage read.
 func cloneRegistryCtrl(in RegistryCtrl) RegistryCtrl {

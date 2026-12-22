@@ -2,6 +2,7 @@ package registry
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"time"
 
@@ -257,4 +258,111 @@ func (l *RegistryLogic) Sweep(_ RegistryCtrl, dom RegistryDomain, req LivenessSw
 // QueryProjectProcesses renders the operator projection of the registry.
 func (l *RegistryLogic) QueryProjectProcesses(_ RegistryCtrl, dom RegistryDomain, req *regtypes.ListProcessesReq) (*regtypes.ListProcessesResp, error) {
 	return registrydomain.Project(&dom, l.Policy(), l.clock()), nil
+}
+
+// VerifyDomainParity confirms the generated control projection is in lockstep
+// with the pure domain state that produced it. It runs after every transition
+// alongside CheckInvariants so projection drift is caught at the transition
+// that introduced it instead of surfacing as scheduler misbehaviour later.
+func (l *RegistryLogic) VerifyDomainParity(ctrl RegistryCtrl, dom RegistryDomain) error {
+	if err := verifyDrainParity(ctrl, dom); err != nil {
+		return err
+	}
+	if err := verifyOwnerActiveParity(ctrl, dom); err != nil {
+		return err
+	}
+	return verifyOwnerPendingParity(ctrl, dom)
+}
+
+func verifyDrainParity(ctrl RegistryCtrl, dom RegistryDomain) error {
+	drain := dom.ActiveDrain
+	if drain == nil {
+		if ctrl.DrainActive || ctrl.DrainPhase != "IDLE" || ctrl.DrainHolder != "none" ||
+			ctrl.DrainOwner != "none" || ctrl.DrainGen != 0 {
+			return fmt.Errorf("ProcessRegistryActor: domain parity: control drain state %+v disagrees with nil domain ActiveDrain",
+				drainControlView(ctrl))
+		}
+		return nil
+	}
+	if !ctrl.DrainActive || ctrl.DrainPhase != "RESERVED" || ctrl.DrainHolder != drain.LeaseKey {
+		return fmt.Errorf("ProcessRegistryActor: domain parity: control drain %+v disagrees with domain ActiveDrain lease %q",
+			drainControlView(ctrl), drain.LeaseKey)
+	}
+	expectedOwner := registrydomain.OwnerScopeKeyFor(drain.OwnerNamespace, drain.OwnerKind, drain.RunID, drain.NodeAddr)
+	if expectedOwner == "" {
+		if ctrl.DrainOwner != "none" || ctrl.DrainGen != 0 {
+			return fmt.Errorf("ProcessRegistryActor: domain parity: control drain owner/gen (%q,%d) must be (none,0) for unscoped ActiveDrain",
+				ctrl.DrainOwner, ctrl.DrainGen)
+		}
+		return nil
+	}
+	if ctrl.DrainOwner != expectedOwner {
+		return fmt.Errorf("ProcessRegistryActor: domain parity: control DrainOwner %q disagrees with domain ActiveDrain owner %q",
+			ctrl.DrainOwner, expectedOwner)
+	}
+	if ctrl.DrainGen == 0 || ctrl.DrainGen <= ctrl.OwnerActiveGen[expectedOwner] ||
+		ctrl.DrainGen < ctrl.OwnerPendingGen[expectedOwner] {
+		return fmt.Errorf("ProcessRegistryActor: domain parity: DrainGen %d is not ahead of owner %q generations (active=%d pending=%d)",
+			ctrl.DrainGen, expectedOwner, ctrl.OwnerActiveGen[expectedOwner], ctrl.OwnerPendingGen[expectedOwner])
+	}
+	return nil
+}
+
+type drainView struct {
+	DrainPhase  string
+	DrainActive bool
+	DrainHolder string
+	DrainOwner  string
+	DrainGen    uint64
+}
+
+func drainControlView(ctrl RegistryCtrl) drainView {
+	return drainView{
+		DrainPhase:  ctrl.DrainPhase,
+		DrainActive: ctrl.DrainActive,
+		DrainHolder: ctrl.DrainHolder,
+		DrainOwner:  ctrl.DrainOwner,
+		DrainGen:    ctrl.DrainGen,
+	}
+}
+
+func verifyOwnerActiveParity(ctrl RegistryCtrl, dom RegistryDomain) error {
+	expected := make(map[string]struct{})
+	for _, lease := range dom.Leases {
+		owner := registrydomain.OwnerScopeKeyFor(lease.OwnerNamespace, lease.OwnerKind, lease.RunID, lease.NodeAddr)
+		if owner == "" || !registrydomain.IsCanonicalLeaseKey(lease.LeaseKey) {
+			continue
+		}
+		expected[owner] = struct{}{}
+	}
+	return verifyOwnerGenMap("OwnerActiveGen", ctrl.OwnerActiveGen, expected)
+}
+
+func verifyOwnerPendingParity(ctrl RegistryCtrl, dom RegistryDomain) error {
+	expected := make(map[string]struct{})
+	for _, claim := range dom.PendingQueue {
+		owner := registrydomain.OwnerScopeKeyFor(claim.OwnerNamespace, claim.OwnerKind, claim.RunID, claim.NodeAddr)
+		if owner == "" || !registrydomain.IsCanonicalLeaseKey(claim.LeaseKey) {
+			continue
+		}
+		expected[owner] = struct{}{}
+	}
+	return verifyOwnerGenMap("OwnerPendingGen", ctrl.OwnerPendingGen, expected)
+}
+
+func verifyOwnerGenMap(name string, got map[string]uint64, expected map[string]struct{}) error {
+	for owner, gen := range got {
+		if owner == "" || gen == 0 {
+			return fmt.Errorf("ProcessRegistryActor: domain parity: %s has invalid entry %q=%d", name, owner, gen)
+		}
+		if _, ok := expected[owner]; !ok {
+			return fmt.Errorf("ProcessRegistryActor: domain parity: %s leaked owner %q with no matching domain record", name, owner)
+		}
+	}
+	for owner := range expected {
+		if got[owner] == 0 {
+			return fmt.Errorf("ProcessRegistryActor: domain parity: %s is missing active owner %q", name, owner)
+		}
+	}
+	return nil
 }
