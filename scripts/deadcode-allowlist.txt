@@ -273,7 +273,10 @@ nib/actor/relay/bus.go turnLockedInvoker.InvokeActor # nib substrate API/helper 
 nib/actor/relay/bus.go turnLockedInvoker.acquireTurn # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actor/relay/bus.go turnLockedInvoker.releaseTurn # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actor/task/domain/state.go NewState # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/envelope.go MapGetDefault # codegen target for generated CheckInvariants total-map lookup retained for tests and downstream specs
+nib/actorrt/envelope.go MapNonZeroCount # codegen target for actorspec.MapNonZeroCount invariants retained for tests and downstream specs
 nib/actorrt/envelope.go MapReset # codegen target for actorspec.MapReset non-memory lowering retained for tests and downstream specs
+nib/actorrt/envelope.go SeqForAll # codegen target for actorspec.SeqForAll invariants retained for tests and downstream specs
 nib/actorrt/envelope.go SeqPrepend # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actorrt/envelope.go SeqTail # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actorrt/mem_harness.go MemHarness.Fallback # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
