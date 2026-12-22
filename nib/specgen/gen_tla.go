@@ -1238,73 +1238,85 @@ func (g *tlaGen) translateActorspecCall(e *ExprIR, sc *tlaScope, p *tlaPath) (st
 func (g *tlaGen) translateInvariantFold(e *ExprIR, sc *tlaScope, p *tlaPath) (string, error) {
 	switch e.X.Name {
 	case "MapNonZeroCount":
-		if len(e.Args) != 1 {
-			return "", fmt.Errorf("MapNonZeroCount expects 1 argument")
-		}
-		c := g.ctrlFieldOfExpr(&e.Args[0], sc)
-		if c == nil || c.Kind != "Map" || !c.Numeric {
-			return "", fmt.Errorf("MapNonZeroCount requires a numeric map ctrl field")
-		}
-		value, err := g.currentValue(c, sc, p)
-		if err != nil {
-			return "", err
-		}
-		g.quantSeq++
-		keyVar := fmt.Sprintf("qKey%d", g.quantSeq)
-		return "Cardinality({" + keyVar + " \\in " + c.KeySet + " : " + value + "[" + keyVar + "] # 0})", nil
+		return g.translateMapNonZeroCount(e, sc, p)
 	case "MapForAll":
-		if len(e.Args) != 2 {
-			return "", fmt.Errorf("MapForAll expects 2 arguments")
-		}
-		c := g.ctrlFieldOfExpr(&e.Args[0], sc)
-		if c == nil || c.Kind != "Map" {
-			return "", fmt.Errorf("MapForAll requires a map ctrl field")
-		}
-		fn := &e.Args[1]
-		if fn.Kind != ExprFuncLit || fn.X == nil || len(fn.FuncParams) != 2 {
-			return "", fmt.Errorf("MapForAll requires a two-parameter function literal")
-		}
-		value, err := g.currentValue(c, sc, p)
-		if err != nil {
-			return "", err
-		}
-		g.quantSeq++
-		keyVar := fmt.Sprintf("qKey%d", g.quantSeq)
-		inner := sc.clone()
-		inner.locals[fn.FuncParams[0].Name] = keyVar
-		inner.locals[fn.FuncParams[1].Name] = value + "[" + keyVar + "]"
-		body, err := g.translate(fn.X, inner, p)
-		if err != nil {
-			return "", err
-		}
-		return "(\\A " + keyVar + " \\in " + c.KeySet + " : (" + body + "))", nil
+		return g.translateMapForAll(e, sc, p)
 	case "SeqForAll":
-		if len(e.Args) != 2 {
-			return "", fmt.Errorf("SeqForAll expects 2 arguments")
-		}
-		c := g.ctrlFieldOfExpr(&e.Args[0], sc)
-		if c == nil || c.Kind != "Seq" {
-			return "", fmt.Errorf("SeqForAll requires a sequence ctrl field")
-		}
-		fn := &e.Args[1]
-		if fn.Kind != ExprFuncLit || fn.X == nil || len(fn.FuncParams) != 1 {
-			return "", fmt.Errorf("SeqForAll requires a one-parameter function literal")
-		}
-		value, err := g.currentValue(c, sc, p)
-		if err != nil {
-			return "", err
-		}
-		g.quantSeq++
-		idxVar := fmt.Sprintf("qIdx%d", g.quantSeq)
-		inner := sc.clone()
-		inner.locals[fn.FuncParams[0].Name] = value + "[" + idxVar + "]"
-		body, err := g.translate(fn.X, inner, p)
-		if err != nil {
-			return "", err
-		}
-		return "(\\A " + idxVar + " \\in DOMAIN " + value + " : (" + body + "))", nil
+		return g.translateSeqForAll(e, sc, p)
 	}
 	return "", fmt.Errorf("unsupported invariant fold %q", e.X.Name)
+}
+
+func (g *tlaGen) translateMapNonZeroCount(e *ExprIR, sc *tlaScope, p *tlaPath) (string, error) {
+	if len(e.Args) != 1 {
+		return "", fmt.Errorf("MapNonZeroCount expects 1 argument")
+	}
+	c := g.ctrlFieldOfExpr(&e.Args[0], sc)
+	if c == nil || c.Kind != "Map" || !c.Numeric {
+		return "", fmt.Errorf("MapNonZeroCount requires a numeric map ctrl field")
+	}
+	value, err := g.currentValue(c, sc, p)
+	if err != nil {
+		return "", err
+	}
+	g.quantSeq++
+	keyVar := fmt.Sprintf("qKey%d", g.quantSeq)
+	return "Cardinality({" + keyVar + " \\in " + c.KeySet + " : " + value + "[" + keyVar + "] # 0})", nil
+}
+
+func (g *tlaGen) translateMapForAll(e *ExprIR, sc *tlaScope, p *tlaPath) (string, error) {
+	if len(e.Args) != 2 {
+		return "", fmt.Errorf("MapForAll expects 2 arguments")
+	}
+	c := g.ctrlFieldOfExpr(&e.Args[0], sc)
+	if c == nil || c.Kind != "Map" {
+		return "", fmt.Errorf("MapForAll requires a map ctrl field")
+	}
+	fn := &e.Args[1]
+	if fn.Kind != ExprFuncLit || fn.X == nil || len(fn.FuncParams) != 2 {
+		return "", fmt.Errorf("MapForAll requires a two-parameter function literal")
+	}
+	value, err := g.currentValue(c, sc, p)
+	if err != nil {
+		return "", err
+	}
+	g.quantSeq++
+	keyVar := fmt.Sprintf("qKey%d", g.quantSeq)
+	inner := sc.clone()
+	inner.locals[fn.FuncParams[0].Name] = keyVar
+	inner.locals[fn.FuncParams[1].Name] = value + "[" + keyVar + "]"
+	body, err := g.translate(fn.X, inner, p)
+	if err != nil {
+		return "", err
+	}
+	return "(\\A " + keyVar + " \\in " + c.KeySet + " : (" + body + "))", nil
+}
+
+func (g *tlaGen) translateSeqForAll(e *ExprIR, sc *tlaScope, p *tlaPath) (string, error) {
+	if len(e.Args) != 2 {
+		return "", fmt.Errorf("SeqForAll expects 2 arguments")
+	}
+	c := g.ctrlFieldOfExpr(&e.Args[0], sc)
+	if c == nil || c.Kind != "Seq" {
+		return "", fmt.Errorf("SeqForAll requires a sequence ctrl field")
+	}
+	fn := &e.Args[1]
+	if fn.Kind != ExprFuncLit || fn.X == nil || len(fn.FuncParams) != 1 {
+		return "", fmt.Errorf("SeqForAll requires a one-parameter function literal")
+	}
+	value, err := g.currentValue(c, sc, p)
+	if err != nil {
+		return "", err
+	}
+	g.quantSeq++
+	idxVar := fmt.Sprintf("qIdx%d", g.quantSeq)
+	inner := sc.clone()
+	inner.locals[fn.FuncParams[0].Name] = value + "[" + idxVar + "]"
+	body, err := g.translate(fn.X, inner, p)
+	if err != nil {
+		return "", err
+	}
+	return "(\\A " + idxVar + " \\in DOMAIN " + value + " : (" + body + "))", nil
 }
 
 func (g *tlaGen) translateOpArgs(e *ExprIR, sc *tlaScope, p *tlaPath, name string, arity int, render func([]string) string, parenthesize bool) (string, error) {

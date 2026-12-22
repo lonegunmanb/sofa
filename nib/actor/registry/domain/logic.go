@@ -440,6 +440,34 @@ func applyTaintUpdate(st *State, pol Policy, processID string, proc regtypes.Pro
 	return verdict, proc
 }
 
+func rejectEmergencyStopClaim(st *State, req *regtypes.ClaimSlotReq, leaseKey string) (Verdict, *regtypes.ClaimSlotResp, bool) {
+	if !st.EmergencyStop {
+		return "", nil, false
+	}
+	resp := &regtypes.ClaimSlotResp{
+		Granted:  false,
+		LeaseKey: leaseKey,
+		Reason:   "global emergency stop active",
+	}
+	applyOwnerScopeToResp(resp, req)
+	return ClaimRejected, resp, true
+}
+
+func rejectClosedClaim(st *State, pol Policy, req *regtypes.ClaimSlotReq, leaseKey string, incoming ownerIdentity, now time.Time) (Verdict, *regtypes.ClaimSlotResp, bool) {
+	closedAt, closed := st.ClosedClaims[leaseKey]
+	if !closed {
+		return "", nil, false
+	}
+	if now.Sub(closedAt) <= pol.ClosedClaimTTL {
+		resp := closedClaimResponse(leaseKey, closedAt)
+		applyOwnerScopeToResp(resp, req)
+		resp.Superseded = ownerSuperseded(st, incoming, leaseKey)
+		return ClaimRejected, resp, true
+	}
+	pruneClosedClaims(st, now, pol.ClosedClaimTTL)
+	return "", nil, false
+}
+
 // Claim idempotently returns an existing valid lease for LeaseKey or places the
 // claim on the best-scoring worker across the eight-dimension funnel.
 func Claim(st *State, pol Policy, req *regtypes.ClaimSlotReq, now time.Time) (Verdict, *regtypes.ClaimSlotResp, error) {
@@ -456,24 +484,12 @@ func Claim(st *State, pol Policy, req *regtypes.ClaimSlotReq, now time.Time) (Ve
 	// The durable E-Stop latch fences every new claim at the authoritative boundary, including
 	// queued work, replayed claims, and claims from newly registered workers. The dispatcher still
 	// owns the retry: a rejection never queues or allocates a slot.
-	if st.EmergencyStop {
-		resp := &regtypes.ClaimSlotResp{
-			Granted:  false,
-			LeaseKey: leaseKey,
-			Reason:   "global emergency stop active",
-		}
-		applyOwnerScopeToResp(resp, req)
-		return ClaimRejected, resp, nil
+	if verdict, resp, rejected := rejectEmergencyStopClaim(st, req, leaseKey); rejected {
+		return verdict, resp, nil
 	}
 	incoming := ownerIdentityFromClaim(req)
-	if closedAt, closed := st.ClosedClaims[leaseKey]; closed {
-		if now.Sub(closedAt) <= pol.ClosedClaimTTL {
-			resp := closedClaimResponse(leaseKey, closedAt)
-			applyOwnerScopeToResp(resp, req)
-			resp.Superseded = ownerSuperseded(st, incoming, leaseKey)
-			return ClaimRejected, resp, nil
-		}
-		pruneClosedClaims(st, now, pol.ClosedClaimTTL)
+	if verdict, resp, rejected := rejectClosedClaim(st, pol, req, leaseKey, incoming, now); rejected {
+		return verdict, resp, nil
 	}
 
 	if verdict, resp, handled := reuseDomainLease(st, leaseKey, req, now); handled {

@@ -774,6 +774,11 @@ func (p *parsedSpec) collectQualifiedStructs(ir *ActorSpecIR) {
 			imported[pkg.Path()] = pkg
 		}
 	}
+	p.collectActionStructs(ir, index, imported)
+	p.collectProjectionStructs(ir, index, imported)
+}
+
+func (p *parsedSpec) collectActionStructs(ir *ActorSpecIR, index map[string]bool, imported map[string]*types.Package) {
 	for _, action := range ir.Actions {
 		for _, binding := range []string{action.Req, action.Resp, action.CoalescedResp} {
 			// The backend looks the struct up under the exact directive text, so
@@ -782,16 +787,7 @@ func (p *parsedSpec) collectQualifiedStructs(ir *ActorSpecIR) {
 			if binding == "" || index[binding] {
 				continue
 			}
-			var fields []StructFieldIR
-			var found bool
-			for _, name := range qualifiedStructCandidates(binding) {
-				if index[name] {
-					continue
-				}
-				if fields, found = qualifiedStructFields(ir, imported, name); found {
-					break
-				}
-			}
+			fields, found := resolveQualifiedStruct(ir, index, imported, binding)
 			if !found {
 				continue
 			}
@@ -799,6 +795,21 @@ func (p *parsedSpec) collectQualifiedStructs(ir *ActorSpecIR) {
 			ir.Structs = append(ir.Structs, StructIR{Name: binding, Fields: fields})
 		}
 	}
+}
+
+func resolveQualifiedStruct(ir *ActorSpecIR, index map[string]bool, imported map[string]*types.Package, binding string) ([]StructFieldIR, bool) {
+	for _, name := range qualifiedStructCandidates(binding) {
+		if index[name] {
+			continue
+		}
+		if fields, found := qualifiedStructFields(ir, imported, name); found {
+			return fields, true
+		}
+	}
+	return nil, false
+}
+
+func (p *parsedSpec) collectProjectionStructs(ir *ActorSpecIR, index map[string]bool, imported map[string]*types.Package) {
 	projectionNames := make([]string, 0, len(p.projectionTypes))
 	for name := range p.projectionTypes {
 		projectionNames = append(projectionNames, name)
@@ -1809,29 +1820,33 @@ func (p *parsedSpec) expr(node ast.Expr) ExprIR {
 		}
 		return out
 	case *ast.FuncLit:
-		if e.Body == nil || len(e.Body.List) != 1 {
-			break
-		}
-		ret, ok := e.Body.List[0].(*ast.ReturnStmt)
-		if !ok || len(ret.Results) != 1 {
-			break
-		}
-		body := p.expr(ret.Results[0])
-		out := ExprIR{Kind: ExprFuncLit, X: &body, Line: line, Col: col}
-		if e.Type != nil && e.Type.Params != nil {
-			for _, field := range e.Type.Params.List {
-				paramType := p.typeString(field.Type)
-				if paramType == "" {
-					paramType = p.renderNode(field.Type)
-				}
-				for _, name := range field.Names {
-					out.FuncParams = append(out.FuncParams, FuncParamIR{Name: name.Name, Type: paramType})
-				}
-			}
-		}
-		return out
+		return p.funcLitExpr(e, line, col)
 	}
 	return ExprIR{Kind: ExprOther, Value: p.renderNode(node), Line: line, Col: col}
+}
+
+func (p *parsedSpec) funcLitExpr(e *ast.FuncLit, line, col int) ExprIR {
+	if e.Body == nil || len(e.Body.List) != 1 {
+		return ExprIR{Kind: ExprOther, Value: p.renderNode(e), Line: line, Col: col}
+	}
+	ret, ok := e.Body.List[0].(*ast.ReturnStmt)
+	if !ok || len(ret.Results) != 1 {
+		return ExprIR{Kind: ExprOther, Value: p.renderNode(e), Line: line, Col: col}
+	}
+	body := p.expr(ret.Results[0])
+	out := ExprIR{Kind: ExprFuncLit, X: &body, Line: line, Col: col}
+	if e.Type != nil && e.Type.Params != nil {
+		for _, field := range e.Type.Params.List {
+			paramType := p.typeString(field.Type)
+			if paramType == "" {
+				paramType = p.renderNode(field.Type)
+			}
+			for _, name := range field.Names {
+				out.FuncParams = append(out.FuncParams, FuncParamIR{Name: name.Name, Type: paramType})
+			}
+		}
+	}
+	return out
 }
 
 func (p *parsedSpec) renderNode(node ast.Node) string {
