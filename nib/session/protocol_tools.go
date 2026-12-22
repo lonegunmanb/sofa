@@ -285,7 +285,7 @@ func QCProtocolTools(gates *GateController, ledger QCLedger) ([]runtime.HostTool
 	specs := []runtime.HostToolSpec{
 		{
 			Name:                 ToolSofaQCOpenIssues,
-			Description:          "Open one or more concrete QC issues tied to declared criteria. Use blocker only for real engineering defects with a realistic production trigger; documentation, style, or minor non-blocking observations must use nit or suggestion. The host assigns sequential QC-xxx IDs.",
+			Description:          "Open one or more concrete QC issues tied to declared criteria. Use blocker only for real engineering defects with a realistic production trigger; every blocker REQUIRES a non-empty repro_snippet (minimal repro code/input, or a 1-line factual evidence string for non-code blockers). Documentation, style, or minor non-blocking observations must use nit or suggestion. The host assigns sequential QC-xxx IDs.",
 			ParametersJSONSchema: qcOpenIssuesSchemaJSON(),
 		},
 		{
@@ -955,6 +955,8 @@ func projectQCListIssue(issue QCIssue, stripRepairHints bool) qcListIssuesEntry 
 	if issue.Resolved {
 		status = "resolved"
 	}
+	// Repro snippets stay out of model-facing list responses; they are only
+	// forwarded to revise_triage after redaction and closing-tag escaping.
 	entry := qcListIssuesEntry{
 		ID:               issue.ID,
 		Criterion:        issue.Criterion,
@@ -1616,11 +1618,16 @@ func qcOpenIssuesSchemaJSON() []byte {
 						"severity": map[string]any{
 							"type":        "string",
 							"enum":        []string{QCSeverityBlocker, QCSeverityNit, QCSeveritySuggestion},
-							"description": "Use blocker only for real engineering defects (logic or contract bugs, security/isolation invariant violations, missing tests, gate failures, or out-of-scope edits) that are reachable through a realistic production/caller/protocol contract; blocker REQUIRES a non-empty realistic_trigger. Record non-blocking minor observations (e.g. minor shutdown latency, ephemeral temp files, style/wording) as nit or suggestion; open nits and suggestions do not block pass.",
+							"description": "Use blocker only for real engineering defects (logic or contract bugs, security/isolation invariant violations, missing tests, gate failures, or out-of-scope edits) that are reachable through a realistic production/caller/protocol contract; blocker REQUIRES a non-empty realistic_trigger and repro_snippet. Record non-blocking minor observations (e.g. minor shutdown latency, ephemeral temp files, style/wording) as nit or suggestion; open nits and suggestions do not block pass.",
 						},
 						"realistic_trigger": map[string]any{
 							"type":        "string",
 							"description": "Required when severity is blocker (including the default when severity is omitted): describe how a realistic production caller or protocol contract triggers the defect. Artificially contrived extreme mocks that violate upstream contract guarantees (for example permanently blocking an RPC stream while concurrently queueing/closing, or forcing random temp socket reuse) are invalid triggers; record such observations as nit or suggestion instead.",
+						},
+						"repro_snippet": map[string]any{
+							"type":        "string",
+							"maxLength":   800,
+							"description": "Required when severity is blocker (including the default when severity is omitted): include the minimal reproducible code/input snippet (at most 800 bytes and 15 lines), or a 1-line factual evidence string for non-code blockers (for example \"missing POST /api/v1/... handler\"). Optional for nit/suggestion. Placeholder-only values such as TODO, TBD, N/A, or ... are rejected; oversized snippets are rejected.",
 						},
 					},
 					"required":             []string{"criterion", "code", "message"},

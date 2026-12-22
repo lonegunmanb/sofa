@@ -401,6 +401,14 @@ func qcOpenReviseOpener(t *testing.T, id string, issues []session.QCIssueInput) 
 							trigger = "A production caller hits the reported path."
 						}
 						item["realistic_trigger"] = trigger
+						snippet := issue.ReproSnippet
+						if snippet == "" {
+							snippet = issue.Evidence
+						}
+						if snippet == "" {
+							snippet = "trigger: " + trigger
+						}
+						item["repro_snippet"] = snippet
 						payload = append(payload, item)
 					}
 					invokeToolMustOK(t, cfg, session.ToolSofaQCOpenIssues, map[string]any{"issues": payload})

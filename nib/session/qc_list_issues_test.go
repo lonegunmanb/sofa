@@ -451,6 +451,15 @@ func TestQCProtocolToolsNitSeverityAndRealisticTriggerSchema(t *testing.T) {
 	assert.Contains(t, triggerDesc, "Required when severity is blocker")
 	assert.Contains(t, triggerDesc, "Artificially contrived")
 	assert.Contains(t, triggerDesc, "nit or suggestion")
+
+	repro := properties["repro_snippet"].(map[string]any)
+	assert.Equal(t, "string", repro["type"])
+	assert.Equal(t, float64(800), repro["maxLength"])
+	reproDesc := repro["description"].(string)
+	assert.Contains(t, reproDesc, "Required when severity is blocker")
+	assert.Contains(t, reproDesc, "Optional for nit/suggestion")
+	assert.Contains(t, reproDesc, "Placeholder-only")
+	assert.Contains(t, reproDesc, "oversized snippets are rejected")
 }
 
 func TestQCListIssuesRegistrationRequiresLedger(t *testing.T) {
@@ -567,4 +576,41 @@ func TestCheckpointWatchdogMentionsQCListIssuesOnlyWhenMounted(t *testing.T) {
 		warning, guidance := watchdogGuidance(payload)
 		assert.NotContains(t, warning+" "+guidance, ToolSofaQCListIssues)
 	})
+}
+
+func TestQCListIssuesOmitsReproSnippetSecret(t *testing.T) {
+	const secret = "repro-list-secret-6a9c2f"
+	issue := QCIssue{
+		ID:               "QC-001",
+		Criterion:        "quality",
+		Code:             "CREDENTIAL_LEAK",
+		Severity:         QCSeverityBlocker,
+		Path:             "internal/x.go",
+		Message:          "credential appears in logs",
+		Evidence:         "log line contains the configured credential",
+		RealisticTrigger: "A production request logs the configured credential.",
+		ReproSnippet:     `print("` + secret + `")`,
+		OpenedRound:      2,
+	}
+	ledger := &qcListIssuesFakeLedger{
+		criteria: map[string]string{"quality": "must be correct"},
+		open:     []QCIssue{issue},
+		all:      []QCIssue{issue},
+	}
+	workHandler := qcListIssuesWorkHandler(t, ledger, false)
+	for _, raw := range []string{`{}`, `{"status":"all"}`} {
+		out := invokeQCListIssuesRaw(t, workHandler, []byte(raw))
+		assert.NotContains(t, out.TextResultForLLM, secret)
+		assert.NotContains(t, out.TextResultForLLM, "repro_snippet")
+		resp := decodeQCListIssues(t, out)
+		require.Len(t, resp.Issues, 1)
+		assert.Equal(t, "QC-001", resp.Issues[0].ID)
+		assert.Equal(t, "credential appears in logs", resp.Issues[0].Message)
+	}
+
+	gates := newTestGateController(GateControllerConfig{})
+	_, qcHandlers := QCProtocolTools(gates, ledger)
+	qcOut := invokeQCListIssuesRaw(t, qcHandlers[ToolSofaQCListIssues], []byte(`{"status":"all"}`))
+	assert.NotContains(t, qcOut.TextResultForLLM, secret)
+	assert.NotContains(t, qcOut.TextResultForLLM, "repro_snippet")
 }

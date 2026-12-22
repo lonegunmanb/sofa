@@ -82,6 +82,7 @@ func qcListProbeQCScript(prompts *[]string, listOutputs *[]string, resolveOnPass
 								"message":           "needs a guard",
 								"repair_hint":       repairHintText,
 								"realistic_trigger": "A production request exercises the unguarded path.",
+								"repro_snippet":     "Handle(Request{Payload: nil})",
 							}},
 						}); err != nil {
 							return harnessruntime.TurnSummary{}, err
@@ -396,6 +397,7 @@ func TestWorkerRunnerRestoredArbitrationLedgerKeepsRepairHintsStripped(t *testin
 					RepairHint:       newQCHint,
 					Severity:         session.QCSeverityBlocker,
 					RealisticTrigger: "A production caller hits the new post-arbitration path.",
+					ReproSnippet:     "invokePostArbitrationPath()",
 				}})
 				require.NoError(t, err)
 			},
@@ -508,6 +510,7 @@ func TestWorkerRunnerFreshQCListAllSuppressesSupersededRepairHints(t *testing.T)
 						"message":           "new fresh finding",
 						"repair_hint":       freshQCHint,
 						"realistic_trigger": "A production request triggers the fresh finding path.",
+						"repro_snippet":     "triggerFreshFindingPath()",
 					}},
 				}); err != nil {
 					return harnessruntime.TurnSummary{}, err
@@ -556,4 +559,42 @@ func TestWorkerRunnerFreshQCListAllSuppressesSupersededRepairHints(t *testing.T)
 	assert.Contains(t, freshAllAfter, `"id":"QC-002"`)
 	assert.Contains(t, freshAllAfter, `"repair_hint":"`+freshQCHint+`"`)
 	assert.NotContains(t, freshAllAfter, repairHintText)
+}
+
+func TestWorkQCListIssuesToolOmitsSnippetOnlySecret(t *testing.T) {
+	const secret = "repro-work-list-secret-4b8d"
+	ledger, err := session.NewQCLedger(map[string]string{"quality": "must be correct"})
+	require.NoError(t, err)
+	ledger.SetCurrentRound(2)
+	opened, err := ledger.OpenIssues([]session.QCIssueInput{{
+		Criterion:        "quality",
+		Code:             "CREDENTIAL_LEAK",
+		Severity:         session.QCSeverityBlocker,
+		Path:             "internal/x.go",
+		Message:          "credential appears in logs",
+		RepairHint:       "redact the configured credential",
+		RealisticTrigger: "A production request logs the configured credential.",
+		ReproSnippet:     `print("` + secret + `")`,
+	}})
+	require.NoError(t, err)
+	require.Len(t, opened, 1)
+
+	gates := nibsession.NewGateController(nibsession.GateControllerConfig{})
+	_, handlers := nibsession.WorkProtocolTools(gates, nibsession.WorkProtocolOptions{
+		HasCustomTerminate: true,
+		Ledger:             ledger,
+	})
+	handler := handlers[nibsession.ToolSofaQCListIssues]
+	require.NotNil(t, handler)
+	out, err := handler(context.Background(), harnessruntime.ToolInvocation{
+		ToolCallID:    "tc-work-list",
+		ToolName:      nibsession.ToolSofaQCListIssues,
+		ArgumentsJSON: []byte(`{"status":"all"}`),
+	})
+	require.NoError(t, err)
+	require.Equal(t, harnessruntime.HostToolResultSuccess, out.ResultType)
+	assert.NotContains(t, out.TextResultForLLM, secret)
+	assert.NotContains(t, out.TextResultForLLM, "repro_snippet")
+	assert.Contains(t, out.TextResultForLLM, `"id":"QC-001"`)
+	assert.Contains(t, out.TextResultForLLM, "credential appears in logs")
 }

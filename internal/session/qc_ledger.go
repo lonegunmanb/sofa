@@ -147,6 +147,9 @@ func (l *QCLedger) OpenIssues(inputs []QCIssueInput) ([]QCIssue, error) {
 		if severity == QCSeverityBlocker && strings.TrimSpace(in.RealisticTrigger) == "" {
 			return nil, fmt.Errorf("issues[%d]: realistic_trigger is required when severity is %q: describe the realistic production/caller path that triggers the defect, or use severity %q or %q for a non-blocking observation", i, QCSeverityBlocker, QCSeverityNit, QCSeveritySuggestion)
 		}
+		if err := validateQCIssueReproSnippet(i, severity, in.ReproSnippet); err != nil {
+			return nil, err
+		}
 		if strings.TrimSpace(in.Code) == "" {
 			return nil, fmt.Errorf("issues[%d]: code is required", i)
 		}
@@ -170,6 +173,7 @@ func (l *QCLedger) OpenIssues(inputs []QCIssueInput) ([]QCIssue, error) {
 			RepairHint:       strings.TrimSpace(in.RepairHint),
 			Severity:         severity,
 			RealisticTrigger: strings.TrimSpace(in.RealisticTrigger),
+			ReproSnippet:     strings.TrimSpace(in.ReproSnippet),
 			OpenedRound:      l.currentRound,
 		}
 		l.byID[id] = len(l.history)
@@ -767,6 +771,45 @@ func (l *QCLedger) openBlockerIDsLocked() []string {
 		}
 	}
 	return out
+}
+
+const (
+	qcReproSnippetMaxBytes = 800
+	qcReproSnippetMaxLines = 15
+)
+
+func validateQCIssueReproSnippet(index int, severity, raw string) error {
+	snippet := strings.TrimSpace(raw)
+	if snippet != "" {
+		lines := qcReproSnippetLineCount(snippet)
+		if len(snippet) > qcReproSnippetMaxBytes || lines > qcReproSnippetMaxLines {
+			return fmt.Errorf("issues[%d]: repro_snippet must be at most %d bytes and %d lines (got %d bytes, %d lines): include only the minimal reproducible code/input snippet", index, qcReproSnippetMaxBytes, qcReproSnippetMaxLines, len(snippet), lines)
+		}
+	}
+	if severity != QCSeverityBlocker {
+		return nil
+	}
+	if snippet == "" || isPlaceholderReproSnippet(snippet) {
+		return fmt.Errorf("issues[%d]: repro_snippet is required when severity is %q and must not be a placeholder: include the minimal reproducible code/input snippet, or a 1-line factual evidence string for non-code blockers (for example \"missing POST /api/v1/... handler\"), or use severity %q or %q for a non-blocking observation", index, QCSeverityBlocker, QCSeverityNit, QCSeveritySuggestion)
+	}
+	return nil
+}
+
+func qcReproSnippetLineCount(snippet string) int {
+	normalized := strings.ReplaceAll(snippet, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	return strings.Count(normalized, "\n") + 1
+}
+
+func isPlaceholderReproSnippet(snippet string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(snippet))
+	normalized = strings.Trim(normalized, " \t\r\n`\"'.,;:-_*<>()")
+	switch normalized {
+	case "", "n/a", "na", "none", "todo", "tbd", "placeholder", "xxx", "fixme", "unknown", "sample", "example", "missing":
+		return true
+	default:
+		return false
+	}
 }
 
 func normalizeQCSeverity(severity string) (string, error) {

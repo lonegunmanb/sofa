@@ -123,6 +123,7 @@ func TestQCLedgerBlockerRequiresRealisticTriggerAtomically(t *testing.T) {
 				Code:             "after_rejection",
 				Message:          "Sequence must not advance on rejection.",
 				RealisticTrigger: "A production caller reaches the unguarded branch.",
+				ReproSnippet:     "callUnguarded()",
 			}})
 			require.NoError(t, err)
 			require.Len(t, opened, 1)
@@ -142,6 +143,7 @@ func TestQCLedgerRealisticTriggerPersistsRendersAndRestores(t *testing.T) {
 		Message:          "The empty-input path is unguarded.",
 		Severity:         session.QCSeverityBlocker,
 		RealisticTrigger: "  A production request with an empty payload reaches the handler and panics.  ",
+		ReproSnippet:     "  handle(Request{Payload: nil})  ",
 	}})
 	require.NoError(t, err)
 	require.Equal(t, "A production request with an empty payload reaches the handler and panics.", opened[0].RealisticTrigger)
@@ -207,6 +209,7 @@ func newDowngradeToNitLedger(t *testing.T) *session.QCLedger {
 			Message:          "missing guard",
 			Severity:         session.QCSeverityBlocker,
 			RealisticTrigger: "a production request reaches the handler without the guard",
+			ReproSnippet:     "handle(Request{})",
 		},
 		{Criterion: "quality", Code: "NIT", Message: "rename variable", Severity: session.QCSeverityNit},
 		{Criterion: "quality", Code: "STYLE", Message: "tidy comment", Severity: session.QCSeveritySuggestion},

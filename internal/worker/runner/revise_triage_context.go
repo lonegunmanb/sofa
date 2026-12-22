@@ -240,6 +240,7 @@ func scrubIssueForTriage(issue session.QCIssue, redactor *redact.Redactor) sessi
 	issue.Evidence = redactor.Scrub(issue.Evidence)
 	issue.RepairHint = redactor.Scrub(issue.RepairHint)
 	issue.RealisticTrigger = redactor.Scrub(issue.RealisticTrigger)
+	issue.ReproSnippet = redactor.Scrub(issue.ReproSnippet)
 	issue.ResolutionEvidence = redactor.Scrub(issue.ResolutionEvidence)
 	if len(issue.NegotiationHistory) > 0 {
 		history := make([]session.QCNegotiationEntry, len(issue.NegotiationHistory))

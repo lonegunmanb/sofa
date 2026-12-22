@@ -548,6 +548,7 @@ func TestWorkerRunnerContainerQCNegotiationWorkspaceWritesAreRestored(t *testing
 						"code":              "blocker",
 						"message":           "real blocker",
 						"realistic_trigger": "A production caller hits the blocked path.",
+						"repro_snippet":     "Handle(Request{Payload: nil})",
 					}},
 				})
 				invokeToolMustOK(t, cfg, session.ToolSofaQCSubmitVerdict, map[string]any{

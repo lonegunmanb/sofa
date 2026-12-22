@@ -96,6 +96,7 @@ func seededDuoResumeCheckpointWithLedger(
 		RepairHint:       repairHintText,
 		Severity:         session.QCSeverityBlocker,
 		RealisticTrigger: "A caller passes an empty request payload into the handler.",
+		ReproSnippet:     "Handle(Request{Payload: nil})",
 	}})
 	require.NoError(t, err)
 	if configureLedger != nil {

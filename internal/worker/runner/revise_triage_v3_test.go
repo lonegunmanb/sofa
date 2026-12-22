@@ -175,6 +175,7 @@ func newV3PriorRoundsLedger(t *testing.T, secret string, extraRound1 int) (*sess
 		Severity:         session.QCSeverityBlocker,
 		Path:             "docs/triage.md",
 		RealisticTrigger: "operator reads documentation",
+		ReproSnippet:     "sofa triage --help # wording is unclear",
 	})
 	for i := 0; i < extraRound1; i++ {
 		inputs = append(inputs, session.QCIssueInput{
@@ -184,6 +185,7 @@ func newV3PriorRoundsLedger(t *testing.T, secret string, extraRound1 int) (*sess
 			Severity:         session.QCSeverityBlocker,
 			Path:             fmt.Sprintf("scripts/doc_%02d.md", i),
 			RealisticTrigger: "developer runs local helper",
+			ReproSnippet:     fmt.Sprintf("bash scripts/doc_%02d.sh", i),
 		})
 	}
 	inputs = append(inputs, session.QCIssueInput{
@@ -193,6 +195,7 @@ func newV3PriorRoundsLedger(t *testing.T, secret string, extraRound1 int) (*sess
 		Severity:         session.QCSeverityBlocker,
 		Path:             "internal/runtime/handler.go",
 		RealisticTrigger: "production request hits a nil payload",
+		ReproSnippet:     "Handle(Request{Payload: nil})",
 	})
 	opened, err := ledger.OpenIssues(inputs)
 	require.NoError(t, err)
@@ -210,6 +213,7 @@ func newV3PriorRoundsLedger(t *testing.T, secret string, extraRound1 int) (*sess
 		Severity:         session.QCSeverityBlocker,
 		Path:             "scripts/install.sh",
 		RealisticTrigger: "installer runs with an unexpected path",
+		ReproSnippet:     "bash scripts/install.sh /unexpected/path",
 	}})
 	require.NoError(t, err)
 	require.Len(t, round2, 1)
@@ -436,6 +440,7 @@ func TestReviseTriagePhase_PriorRoundsHistoryAsOfRoundAndLegacySnapshot(t *testi
 			Severity:         session.QCSeverityBlocker,
 			Path:             "docs/a.md",
 			RealisticTrigger: "reader opens the documentation",
+			ReproSnippet:     "cat docs/a.md # doc wording is wordy",
 		},
 		{
 			Criterion:        "quality",
@@ -444,6 +449,7 @@ func TestReviseTriagePhase_PriorRoundsHistoryAsOfRoundAndLegacySnapshot(t *testi
 			Severity:         session.QCSeverityBlocker,
 			Path:             "internal/a.go",
 			RealisticTrigger: "caller passes a nil payload",
+			ReproSnippet:     "Call(Input{Payload: nil})",
 		},
 	})
 	require.NoError(t, err)
@@ -460,6 +466,7 @@ func TestReviseTriagePhase_PriorRoundsHistoryAsOfRoundAndLegacySnapshot(t *testi
 		Severity:         session.QCSeverityBlocker,
 		Path:             "internal/b.go",
 		RealisticTrigger: "caller passes an empty payload",
+		ReproSnippet:     "Call(Input{Payload: []byte{}})",
 	}})
 	require.NoError(t, err)
 	require.Len(t, round2, 1)
@@ -515,6 +522,7 @@ func TestReviseTriagePhase_PriorRoundsScrubsCredentialSpanningSummaryBoundary(t 
 		Severity:         session.QCSeverityBlocker,
 		Path:             "internal/handler.go",
 		RealisticTrigger: "A production request hits the handler.",
+		ReproSnippet:     "Handle(Request{Payload: nil})",
 	}})
 	require.NoError(t, err)
 	require.Len(t, opened, 1)

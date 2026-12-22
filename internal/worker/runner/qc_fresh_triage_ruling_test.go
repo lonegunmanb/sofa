@@ -23,6 +23,7 @@ func TestWorkerRunnerFreshQCCarriesBindingTriageRulings(t *testing.T) {
 			Path:             "internal/style.go",
 			Severity:         session.QCSeverityBlocker,
 			RealisticTrigger: "A reviewer opens an unused style helper.",
+			ReproSnippet:     "func unusedStyleHelper() {}",
 		}})
 		require.NoError(t, err)
 		require.Len(t, opened, 1)

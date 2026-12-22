@@ -60,6 +60,7 @@ func openNewBlockerRound(t *testing.T, ledger *session.QCLedger, st *runState, r
 			Message:          "new pedantic claim " + code,
 			Severity:         session.QCSeverityBlocker,
 			RealisticTrigger: "reviewer nitpicks",
+			ReproSnippet:     "repro: pedantic counterexample for " + code,
 		})
 	}
 	_, err := ledger.OpenIssues(inputs)

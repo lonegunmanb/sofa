@@ -344,6 +344,7 @@ func TestIssue157ScrubQCLedgerSnapshotRedactsNestedSecrets(t *testing.T) {
 		Evidence:         "output contained " + secret,
 		Severity:         "blocker",
 		RealisticTrigger: "runner leaked " + secret,
+		ReproSnippet:     "fmt.Println(\"" + secret + "\")",
 	}})
 	require.NoError(t, err)
 	snapshot, err := ledger.Snapshot()
@@ -403,6 +404,7 @@ func TestIssue157MirrorCheckpointScrubsQCLedgerSnapshotBeforeStorage(t *testing.
 		Evidence:         "output contained " + secret,
 		Severity:         "blocker",
 		RealisticTrigger: "checkpoint mirror leaked " + secret,
+		ReproSnippet:     "fmt.Println(\"" + secret + "\")",
 	}})
 	require.NoError(t, err)
 	snapshot, err := ledger.Snapshot()
