@@ -14,21 +14,137 @@ import (
 func ClaimSlotWithProjection(st *State, snap regtypes.ControlSnapshot, pol Policy, req *regtypes.ClaimSlotReq, now time.Time) (regtypes.ClaimProjection, *regtypes.ClaimSlotResp, error) {
 	if req == nil {
 		_, resp, err := Claim(st, pol, nil, now)
-		return regtypes.ClaimProjection{Outcome: regtypes.ClaimRejected}, resp, err
+		return regtypes.NewClaimRejectedProjection(), resp, err
 	}
 	beforeHasActive, beforeMaxActive, beforeHasPending, beforeMaxPending :=
 		OwnerGenerationSnapshotFor(st, req.OwnerNamespace, req.OwnerKind, req.RunID, req.NodeAddr)
+	drainBefore := drainFingerprint(st.ActiveDrain)
+	drainGenBefore := uint64(0)
+	if st.ActiveDrain != nil {
+		drainGenBefore = st.ActiveDrain.Generation
+	}
 	verdict, resp, err := Claim(st, pol, req, now)
 	if err != nil {
-		return regtypes.ClaimProjection{Outcome: regtypes.ClaimRejected}, nil, err
+		return regtypes.NewClaimRejectedProjection(), nil, err
 	}
 	leaseKey := strings.TrimSpace(req.LeaseKey)
 	owner := OwnerScopeKeyFor(req.OwnerNamespace, req.OwnerKind, req.RunID, req.NodeAddr)
 	gen := claimLeaseGen(st, snap, req, owner, verdict, leaseKey,
 		beforeHasActive, beforeMaxActive, beforeHasPending, beforeMaxPending)
 	proj := regtypes.ClaimProjection{OwnerKey: owner, LeaseGen: gen}
-	proj.Outcome = claimOutcomeAfter(snap, st, req, leaseKey, verdict, &proj)
-	return proj, resp, nil
+	if afterActive, _, _, _ := OwnerGenerationSnapshotFor(st, req.OwnerNamespace, req.OwnerKind, req.RunID, req.NodeAddr); afterActive && owner != "" {
+		proj.OwnerActiveGen = max(snap.OwnerActiveGen[owner], 1)
+	}
+	outcome := claimOutcomeAfter(snap, st, req, leaseKey, verdict, &proj)
+	assignDrainGeneration(st, snap, &proj.DrainHolderKey, &proj.DrainHolderGen, proj.LeaseGen, leaseKey)
+	syncDrainEpoch(st, snap, drainBefore)
+	stabilizeSameOwnerDrainGeneration(st, snap, &proj, outcome, owner, proj.LeaseGen, drainGenBefore)
+	return claimProjectionFor(outcome, proj), resp, nil
+}
+
+// stabilizeSameOwnerDrainGeneration keeps a surviving drain reservation on the
+// same owner ahead of the active and pending generations this transition
+// projects. Without it, a fresh claim for an owner that already holds a drain
+// could write a higher active generation than the reservation's generation and
+// violate Inv_NoSupersededPendingOrDrain.
+func stabilizeSameOwnerDrainGeneration(st *State, snap regtypes.ControlSnapshot, proj *regtypes.ClaimProjection,
+	outcome regtypes.ClaimOutcome, owner string, leaseGen uint64, oldGen uint64) {
+	if st == nil || st.ActiveDrain == nil || owner == "" || proj == nil {
+		return
+	}
+	switch outcome {
+	case regtypes.ClaimGrantedDraining, regtypes.ClaimQueuedDrainRetargeted:
+	default:
+		return
+	}
+	drainOwner := OwnerScopeKeyFor(st.ActiveDrain.OwnerNamespace, st.ActiveDrain.OwnerKind, st.ActiveDrain.RunID, st.ActiveDrain.NodeAddr)
+	if drainOwner != owner || !IsCanonicalLeaseKey(st.ActiveDrain.LeaseKey) {
+		return
+	}
+	need := max(st.ActiveDrain.Generation, leaseGen, proj.OwnerActiveGen,
+		snap.OwnerActiveGen[owner], snap.OwnerPendingGen[owner])
+	if st.ActiveDrain.Generation <= need {
+		st.ActiveDrain.Generation = need + 1
+	}
+	proj.DrainHolderKey = st.ActiveDrain.LeaseKey
+	proj.DrainHolderOwner = drainOwner
+	proj.DrainHolderGen = st.ActiveDrain.Generation
+	if st.ActiveDrain.Generation != oldGen {
+		st.DrainEpoch = snap.DrainEpoch + 1
+	}
+}
+
+func claimProjectionFor(outcome regtypes.ClaimOutcome, p regtypes.ClaimProjection) regtypes.ClaimProjection {
+	switch outcome {
+	case regtypes.ClaimGranted:
+		return regtypes.NewClaimGrantedProjection(p.OwnerKey, p.LeaseGen, p.OwnerActiveGen)
+	case regtypes.ClaimGrantedDraining:
+		return regtypes.NewClaimGrantedDrainingProjection(p.OwnerKey, p.LeaseGen, p.OwnerActiveGen, p.DrainHolderKey, p.DrainHolderOwner, p.DrainHolderGen)
+	case regtypes.ClaimIdempotent:
+		return regtypes.NewClaimIdempotentProjection(p.OwnerKey, p.LeaseGen, p.OwnerActiveGen)
+	case regtypes.ClaimQueued:
+		return regtypes.NewClaimQueuedProjection(p.OwnerKey, p.LeaseGen, p.OwnerActiveGen)
+	case regtypes.ClaimQueuedReserved:
+		return regtypes.NewClaimQueuedReservedProjection(p.OwnerKey, p.LeaseGen, p.OwnerActiveGen)
+	case regtypes.ClaimQueuedNoDrain:
+		return regtypes.NewClaimQueuedNoDrainProjection(p.OwnerKey, p.LeaseGen, p.OwnerActiveGen)
+	case regtypes.ClaimQueuedDrainRetargeted:
+		return regtypes.NewClaimQueuedDrainRetargetedProjection(p.OwnerKey, p.LeaseGen, p.OwnerActiveGen, p.DrainHolderKey, p.DrainHolderOwner, p.DrainHolderGen)
+	case regtypes.ClaimDrainBlocked:
+		return regtypes.NewClaimDrainBlockedProjection()
+	case regtypes.ClaimRejectedDrainCleared:
+		return regtypes.NewClaimRejectedDrainClearedProjection()
+	case regtypes.ClaimRejectedDrainRetargeted:
+		return regtypes.NewClaimRejectedDrainRetargetedProjection(p.OwnerKey, p.LeaseGen, p.OwnerActiveGen, p.DrainHolderKey, p.DrainHolderOwner, p.DrainHolderGen)
+	case regtypes.ClaimNoFit:
+		return regtypes.NewClaimNoFitProjection()
+	default:
+		return regtypes.NewClaimRejectedProjection()
+	}
+}
+
+func drainFingerprint(drain *regtypes.DrainReservation) string {
+	if drain == nil {
+		return ""
+	}
+	return strings.Join([]string{
+		drain.LeaseKey, drain.OwnerNamespace, drain.OwnerKind, drain.RunID, drain.NodeAddr,
+		drain.TargetProcessID,
+	}, "|")
+}
+
+// syncDrainEpoch mirrors the generated control-state fence: the epoch advances
+// exactly when this transition actually changed the drain reservation.
+func syncDrainEpoch(st *State, snap regtypes.ControlSnapshot, before string) {
+	if st == nil {
+		return
+	}
+	st.DrainEpoch = snap.DrainEpoch
+	if drainFingerprint(st.ActiveDrain) != before {
+		st.DrainEpoch = snap.DrainEpoch + 1
+	}
+}
+
+// assignDrainGeneration persists the generation the generated control update
+// will expose so strict parity can compare DrainGen exactly.
+func assignDrainGeneration(st *State, snap regtypes.ControlSnapshot, holderKey *string, holderGen *uint64, leaseGen uint64, leaseKey string) {
+	if st == nil || st.ActiveDrain == nil {
+		return
+	}
+	if holderKey != nil && holderGen != nil && *holderGen > 0 && *holderKey == st.ActiveDrain.LeaseKey {
+		st.ActiveDrain.Generation = *holderGen
+		return
+	}
+	if st.ActiveDrain.LeaseKey == leaseKey && leaseGen > 0 {
+		st.ActiveDrain.Generation = leaseGen
+		return
+	}
+	if st.ActiveDrain.Generation == 0 {
+		var key, owner string
+		var gen uint64
+		populateDrainProjection(snap, st, &key, &owner, &gen)
+		st.ActiveDrain.Generation = gen
+	}
 }
 
 func claimLeaseGen(st *State, snap regtypes.ControlSnapshot, req *regtypes.ClaimSlotReq,
@@ -189,6 +305,7 @@ func ReleaseSlotWithProjection(st *State, snap regtypes.ControlSnapshot, pol Pol
 		return regtypes.ReleaseProjection{Outcome: regtypes.ReleaseAlreadyEmpty}, resp, err
 	}
 	relNamespace, relKind, relRunID, relNodeAddr := locateReleaseOwner(st, req)
+	drainBefore := drainFingerprint(st.ActiveDrain)
 	verdict, resp, err := Release(st, pol, req, now)
 	if err != nil {
 		return regtypes.ReleaseProjection{Outcome: regtypes.ReleaseAlreadyEmpty}, nil, err
@@ -217,5 +334,7 @@ func ReleaseSlotWithProjection(st *State, snap regtypes.ControlSnapshot, pol Pol
 	default:
 		proj.Outcome = regtypes.ReleaseAlreadyEmpty
 	}
+	assignDrainGeneration(st, snap, &proj.DrainHolderKey, &proj.DrainHolderGen, 0, strings.TrimSpace(req.LeaseKey))
+	syncDrainEpoch(st, snap, drainBefore)
 	return proj, resp, nil
 }

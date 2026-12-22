@@ -150,16 +150,13 @@ func (l *RegistryLogic) Heartbeat(_ RegistryCtrl, dom RegistryDomain, req *regty
 }
 
 // Suspect marks a worker as awaiting a probe verdict.
-func (l *RegistryLogic) Suspect(_ RegistryCtrl, dom RegistryDomain, req *regtypes.ReportSuspectReq) (RegistryDomain, SuspectOutcome, *regtypes.ReportSuspectResp, error) {
-	verdict, resp, err := registrydomain.Suspect(&dom, req, l.clock())
+func (l *RegistryLogic) Suspect(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ReportSuspectReq) (RegistryDomain, regtypes.SuspectProjection, *regtypes.ReportSuspectResp, error) {
+	proj, resp, err := registrydomain.SuspectWithProjection(&dom, controlSnapshot(ctrl), req, l.clock())
 	if err != nil {
-		return dom, SuspectIgnored, nil, err
+		return dom, regtypes.SuspectProjection{Outcome: regtypes.SuspectIgnored}, nil, err
 	}
 	l.stageEvents(&dom)
-	if verdict == registrydomain.SuspectMarked {
-		return dom, SuspectMarked, resp, nil
-	}
-	return dom, SuspectIgnored, resp, nil
+	return dom, proj, resp, nil
 }
 
 // controlSnapshot captures the pre-transition control projection the pure
@@ -172,6 +169,7 @@ func controlSnapshot(ctrl RegistryCtrl) regtypes.ControlSnapshot {
 		DrainHolder:     ctrl.DrainHolder,
 		DrainOwner:      ctrl.DrainOwner,
 		DrainGen:        ctrl.DrainGen,
+		DrainEpoch:      ctrl.DrainEpoch,
 	}
 }
 
@@ -181,7 +179,7 @@ func controlSnapshot(ctrl RegistryCtrl) regtypes.ControlSnapshot {
 func (l *RegistryLogic) ClaimSlot(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ClaimSlotReq) (RegistryDomain, regtypes.ClaimProjection, *regtypes.ClaimSlotResp, error) {
 	proj, resp, err := registrydomain.ClaimSlotWithProjection(&dom, controlSnapshot(ctrl), l.Policy(), req, l.clock())
 	if err != nil {
-		return dom, regtypes.ClaimProjection{Outcome: regtypes.ClaimRejected}, nil, err
+		return dom, regtypes.NewClaimRejectedProjection(), nil, err
 	}
 	l.stageEvents(&dom)
 	return dom, proj, resp, nil
@@ -198,39 +196,25 @@ func (l *RegistryLogic) ReleaseSlot(ctrl RegistryCtrl, dom RegistryDomain, req *
 }
 
 // AdjudicateProbe applies out-of-turn probe verdicts under the nonce fence.
-func (l *RegistryLogic) AdjudicateProbe(_ RegistryCtrl, dom RegistryDomain, req *regtypes.ReportProbeResultsReq) (RegistryDomain, ProbeOutcome, *regtypes.ReportProbeResultsResp, error) {
-	verdict, resp, err := registrydomain.AdjudicateProbe(&dom, l.Policy(), req, l.clock())
+func (l *RegistryLogic) AdjudicateProbe(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ReportProbeResultsReq) (RegistryDomain, regtypes.ProbeProjection, *regtypes.ReportProbeResultsResp, error) {
+	proj, resp, err := registrydomain.AdjudicateProbeWithProjection(&dom, controlSnapshot(ctrl), l.Policy(), req, l.clock())
 	if err != nil {
-		return dom, ProbeStale, nil, err
+		return dom, regtypes.ProbeProjection{Outcome: regtypes.ProbeStale}, nil, err
 	}
 	l.stageEvents(&dom)
-	switch verdict {
-	case registrydomain.ProbeHealed:
-		return dom, ProbeHealed, resp, nil
-	case registrydomain.ProbeFailed:
-		return dom, ProbeFailed, resp, nil
-	default:
-		return dom, ProbeStale, resp, nil
-	}
+	return dom, proj, resp, nil
 }
 
 // UpdateTaints replaces, unions or subtracts one live worker's taint set.
-func (l *RegistryLogic) UpdateTaints(_ RegistryCtrl, dom RegistryDomain, req *regtypes.UpdateTaintsReq) (RegistryDomain, UpdateTaintsOutcome, *regtypes.UpdateTaintsResp, error) {
-	verdict, resp, err := registrydomain.UpdateTaints(&dom, l.Policy(), req, l.clock())
+func (l *RegistryLogic) UpdateTaints(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.UpdateTaintsReq) (RegistryDomain, regtypes.UpdateTaintsProjection, *regtypes.UpdateTaintsResp, error) {
+	proj, resp, err := registrydomain.UpdateTaintsWithProjection(&dom, controlSnapshot(ctrl), l.Policy(), req, l.clock())
 	if err != nil {
 		// The not-found, DEAD and invalid-input sentinels are domain errors: they
 		// surface to the operator unchanged and never advance the projection.
-		return dom, TaintsUnchanged, nil, err
+		return dom, regtypes.UpdateTaintsProjection{Outcome: regtypes.TaintsUnchanged}, nil, err
 	}
 	l.stageEvents(&dom)
-	switch verdict {
-	case registrydomain.TaintsApplied:
-		return dom, TaintsApplied, resp, nil
-	case registrydomain.TaintsCleared:
-		return dom, TaintsCleared, resp, nil
-	default:
-		return dom, TaintsUnchanged, resp, nil
-	}
+	return dom, proj, resp, nil
 }
 
 // stageEvents hands the lifecycle events the domain staged during this turn to
@@ -246,13 +230,13 @@ func (l *RegistryLogic) stageEvents(dom *RegistryDomain) {
 // Sweep is the periodic liveness tick: it ages healthy workers into suspicion,
 // collects the probe targets the actor dispatches out of turn and expires the
 // queue and drain bookkeeping.
-func (l *RegistryLogic) Sweep(_ RegistryCtrl, dom RegistryDomain, req LivenessSweepRequest) (RegistryDomain, SweepOutcome, *LivenessSweepAck, error) {
-	verdict, hasTargets := registrydomain.Sweep(&dom, l.Policy(), req.Epoch, l.clock())
+func (l *RegistryLogic) Sweep(ctrl RegistryCtrl, dom RegistryDomain, req LivenessSweepRequest) (RegistryDomain, regtypes.SweepProjection, *LivenessSweepAck, error) {
+	proj, hasTargets := registrydomain.SweepWithProjection(&dom, controlSnapshot(ctrl), l.Policy(), req.Epoch, l.clock())
 	l.stageEvents(&dom)
-	if verdict == registrydomain.SweepApplied {
-		return dom, SweepApplied, &LivenessSweepAck{Swept: true}, nil
+	if proj.Outcome == regtypes.SweepSkipped {
+		return dom, proj, &LivenessSweepAck{Swept: hasTargets}, nil
 	}
-	return dom, SweepSkipped, &LivenessSweepAck{Swept: hasTargets}, nil
+	return dom, proj, &LivenessSweepAck{Swept: true}, nil
 }
 
 // QueryProjectProcesses renders the operator projection of the registry.
@@ -265,25 +249,115 @@ func (l *RegistryLogic) QueryProjectProcesses(_ RegistryCtrl, dom RegistryDomain
 // alongside CheckInvariants so projection drift is caught at the transition
 // that introduced it instead of surfacing as scheduler misbehaviour later.
 func (l *RegistryLogic) VerifyDomainParity(ctrl RegistryCtrl, dom RegistryDomain) error {
-	if err := verifyDrainParity(ctrl, dom); err != nil {
-		return err
-	}
-	if err := verifyOwnerActiveParity(ctrl, dom); err != nil {
-		return err
-	}
-	return verifyOwnerPendingParity(ctrl, dom)
+	return verifyDomainParity(ctrl, dom, false)
 }
 
-func verifyDrainParity(ctrl RegistryCtrl, dom RegistryDomain) error {
+// VerifyDomainParityLegacyUpgrade is the explicit one-shot migration boundary
+// for persisted actor envelopes written before owner-generation and drain-epoch
+// metadata existed. Normal transitions always use strict VerifyDomainParity.
+func VerifyDomainParityLegacyUpgrade(ctrl RegistryCtrl, dom RegistryDomain) error {
+	return verifyDomainParity(ctrl, dom, true)
+}
+
+// UpgradeLegacyRegistryControl normalizes a persisted legacy envelope once on
+// load. It is a no-op for current-format state; if strict parity already passes
+// it returns nil. When only legacy tolerance accepts the state, the missing
+// owner-generation entries are reconstructed from the domain records so every
+// subsequent save is held to strict parity.
+func (l *RegistryLogic) UpgradeLegacyRegistryControl(ctrl *RegistryCtrl, dom *RegistryDomain) error {
+	if ctrl == nil || dom == nil {
+		return nil
+	}
+	if err := l.VerifyDomainParity(*ctrl, *dom); err == nil {
+		return nil
+	}
+	if !legacyParityCompatible(*ctrl, *dom) {
+		return nil
+	}
+	if ctrl.OwnerActiveGen == nil {
+		ctrl.OwnerActiveGen = make(map[string]uint64)
+	}
+	if ctrl.OwnerPendingGen == nil {
+		ctrl.OwnerPendingGen = make(map[string]uint64)
+	}
+	ensureOwnerGeneration(ctrl, *dom, true)
+	ensureOwnerGeneration(ctrl, *dom, false)
+	return nil
+}
+
+func legacyParityCompatible(ctrl RegistryCtrl, dom RegistryDomain) bool {
+	return VerifyDomainParityLegacyUpgrade(ctrl, dom) == nil
+}
+
+func ensureOwnerGeneration(ctrl *RegistryCtrl, dom RegistryDomain, active bool) {
+	expected := make(map[string]struct{})
+	if active {
+		for _, lease := range dom.Leases {
+			owner := registrydomain.OwnerScopeKeyFor(lease.OwnerNamespace, lease.OwnerKind, lease.RunID, lease.NodeAddr)
+			if owner != "" && registrydomain.IsCanonicalLeaseKey(lease.LeaseKey) {
+				expected[owner] = struct{}{}
+			}
+		}
+		for _, fence := range dom.ClaimIssuances {
+			if fence.RetiredAt.IsZero() || !fence.ReleasedAt.IsZero() {
+				continue
+			}
+			owner := registrydomain.OwnerScopeKeyFor(fence.OwnerNamespace, fence.OwnerKind, fence.RunID, fence.NodeAddr)
+			if owner != "" {
+				expected[owner] = struct{}{}
+			}
+		}
+		for owner := range expected {
+			if ctrl.OwnerActiveGen[owner] == 0 {
+				ctrl.OwnerActiveGen[owner] = 1
+			}
+		}
+		return
+	}
+	for _, claim := range dom.PendingQueue {
+		owner := registrydomain.OwnerScopeKeyFor(claim.OwnerNamespace, claim.OwnerKind, claim.RunID, claim.NodeAddr)
+		if owner != "" && registrydomain.IsCanonicalLeaseKey(claim.LeaseKey) {
+			expected[owner] = struct{}{}
+		}
+	}
+	for owner := range expected {
+		if ctrl.OwnerPendingGen[owner] == 0 {
+			ctrl.OwnerPendingGen[owner] = ctrl.OwnerActiveGen[owner] + 1
+		}
+	}
+}
+
+func verifyDomainParity(ctrl RegistryCtrl, dom RegistryDomain, legacy bool) error {
+	if err := verifyDrainParity(ctrl, dom, legacy); err != nil {
+		return err
+	}
+	if err := verifyOwnerActiveParity(ctrl, dom, legacy); err != nil {
+		return err
+	}
+	return verifyOwnerPendingParity(ctrl, dom, legacy)
+}
+
+func verifyDrainParity(ctrl RegistryCtrl, dom RegistryDomain, legacy bool) error {
 	drain := dom.ActiveDrain
 	if drain == nil {
-		// A nil domain drain is authoritative: the control projection may still
-		// carry a stale reservation until the next drain-bearing transition syncs it.
+		if ctrl.DrainActive || ctrl.DrainPhase != "IDLE" || ctrl.DrainHolder != "none" ||
+			ctrl.DrainOwner != "none" || ctrl.DrainGen != 0 {
+			return fmt.Errorf("ProcessRegistryActor: domain parity: control drain %+v is stale for nil domain ActiveDrain",
+				drainControlView(ctrl))
+		}
+		if !legacy && ctrl.DrainEpoch != dom.DrainEpoch {
+			return fmt.Errorf("ProcessRegistryActor: domain parity: control DrainEpoch %d disagrees with domain DrainEpoch %d",
+				ctrl.DrainEpoch, dom.DrainEpoch)
+		}
 		return nil
 	}
 	if !ctrl.DrainActive || ctrl.DrainPhase != "RESERVED" || ctrl.DrainHolder != drain.LeaseKey {
 		return fmt.Errorf("ProcessRegistryActor: domain parity: control drain %+v disagrees with domain ActiveDrain lease %q",
 			drainControlView(ctrl), drain.LeaseKey)
+	}
+	if !legacy && ctrl.DrainEpoch != dom.DrainEpoch {
+		return fmt.Errorf("ProcessRegistryActor: domain parity: control DrainEpoch %d disagrees with domain DrainEpoch %d",
+			ctrl.DrainEpoch, dom.DrainEpoch)
 	}
 	expectedOwner := registrydomain.OwnerScopeKeyFor(drain.OwnerNamespace, drain.OwnerKind, drain.RunID, drain.NodeAddr)
 	if !registrydomain.IsCanonicalLeaseKey(drain.LeaseKey) || expectedOwner == "" {
@@ -297,10 +371,17 @@ func verifyDrainParity(ctrl RegistryCtrl, dom RegistryDomain) error {
 		return fmt.Errorf("ProcessRegistryActor: domain parity: control DrainOwner %q disagrees with domain ActiveDrain owner %q",
 			ctrl.DrainOwner, expectedOwner)
 	}
-	if ctrl.DrainGen == 0 || ctrl.DrainGen <= ctrl.OwnerActiveGen[expectedOwner] ||
-		ctrl.DrainGen < ctrl.OwnerPendingGen[expectedOwner] {
-		return fmt.Errorf("ProcessRegistryActor: domain parity: DrainGen %d is not ahead of owner %q generations (active=%d pending=%d)",
-			ctrl.DrainGen, expectedOwner, ctrl.OwnerActiveGen[expectedOwner], ctrl.OwnerPendingGen[expectedOwner])
+	if legacy && drain.Generation == 0 {
+		if ctrl.DrainGen == 0 || ctrl.DrainGen <= ctrl.OwnerActiveGen[expectedOwner] ||
+			ctrl.DrainGen < ctrl.OwnerPendingGen[expectedOwner] {
+			return fmt.Errorf("ProcessRegistryActor: domain parity: DrainGen %d is not ahead of owner %q generations (active=%d pending=%d)",
+				ctrl.DrainGen, expectedOwner, ctrl.OwnerActiveGen[expectedOwner], ctrl.OwnerPendingGen[expectedOwner])
+		}
+		return nil
+	}
+	if ctrl.DrainGen != drain.Generation {
+		return fmt.Errorf("ProcessRegistryActor: domain parity: control DrainGen %d disagrees with domain ActiveDrain Generation %d",
+			ctrl.DrainGen, drain.Generation)
 	}
 	return nil
 }
@@ -323,7 +404,7 @@ func drainControlView(ctrl RegistryCtrl) drainView {
 	}
 }
 
-func verifyOwnerActiveParity(ctrl RegistryCtrl, dom RegistryDomain) error {
+func verifyOwnerActiveParity(ctrl RegistryCtrl, dom RegistryDomain, legacy bool) error {
 	expected := make(map[string]struct{})
 	for _, lease := range dom.Leases {
 		owner := registrydomain.OwnerScopeKeyFor(lease.OwnerNamespace, lease.OwnerKind, lease.RunID, lease.NodeAddr)
@@ -336,7 +417,7 @@ func verifyOwnerActiveParity(ctrl RegistryCtrl, dom RegistryDomain) error {
 	// releases it, so the control projection legitimately retains OwnerActiveGen
 	// for the retiring owner in the meantime.
 	for _, fence := range dom.ClaimIssuances {
-		if fence.RetiredAt.IsZero() {
+		if fence.RetiredAt.IsZero() || !fence.ReleasedAt.IsZero() {
 			continue
 		}
 		owner := registrydomain.OwnerScopeKeyFor(fence.OwnerNamespace, fence.OwnerKind, fence.RunID, fence.NodeAddr)
@@ -345,10 +426,10 @@ func verifyOwnerActiveParity(ctrl RegistryCtrl, dom RegistryDomain) error {
 		}
 		expected[owner] = struct{}{}
 	}
-	return verifyOwnerGenMap("OwnerActiveGen", ctrl.OwnerActiveGen, expected)
+	return verifyOwnerGenMap("OwnerActiveGen", ctrl.OwnerActiveGen, expected, legacy)
 }
 
-func verifyOwnerPendingParity(ctrl RegistryCtrl, dom RegistryDomain) error {
+func verifyOwnerPendingParity(ctrl RegistryCtrl, dom RegistryDomain, legacy bool) error {
 	expected := make(map[string]struct{})
 	for _, claim := range dom.PendingQueue {
 		owner := registrydomain.OwnerScopeKeyFor(claim.OwnerNamespace, claim.OwnerKind, claim.RunID, claim.NodeAddr)
@@ -357,10 +438,10 @@ func verifyOwnerPendingParity(ctrl RegistryCtrl, dom RegistryDomain) error {
 		}
 		expected[owner] = struct{}{}
 	}
-	return verifyOwnerGenMap("OwnerPendingGen", ctrl.OwnerPendingGen, expected)
+	return verifyOwnerGenMap("OwnerPendingGen", ctrl.OwnerPendingGen, expected, legacy)
 }
 
-func verifyOwnerGenMap(name string, got map[string]uint64, expected map[string]struct{}) error {
+func verifyOwnerGenMap(name string, got map[string]uint64, expected map[string]struct{}, legacy bool) error {
 	for owner, gen := range got {
 		if owner == "" || gen == 0 {
 			return fmt.Errorf("ProcessRegistryActor: domain parity: %s has invalid entry %q=%d", name, owner, gen)
@@ -369,7 +450,17 @@ func verifyOwnerGenMap(name string, got map[string]uint64, expected map[string]s
 			return fmt.Errorf("ProcessRegistryActor: domain parity: %s leaked owner %q with no matching domain record", name, owner)
 		}
 	}
-	// Missing entries are tolerated for legacy-upgrade state where a projection
-	// was written before the owner-generation map existed.
+	for owner := range expected {
+		gen, ok := got[owner]
+		if !ok {
+			if legacy {
+				continue
+			}
+			return fmt.Errorf("ProcessRegistryActor: domain parity: %s is missing owner %q with matching domain record", name, owner)
+		}
+		if gen == 0 {
+			return fmt.Errorf("ProcessRegistryActor: domain parity: %s has zero generation for owner %q", name, owner)
+		}
+	}
 	return nil
 }

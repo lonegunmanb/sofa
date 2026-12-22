@@ -118,6 +118,7 @@ type State struct {
 	ClaimIssuances     map[string]regtypes.ClaimIssuanceFence `json:"claim_issuances,omitempty"`
 	ClaimIssuanceOrder []string                               `json:"claim_issuance_order,omitempty"`
 	ActiveDrain        *regtypes.DrainReservation             `json:"active_drain,omitempty"`
+	DrainEpoch         uint64                                 `json:"drain_epoch,omitempty"`
 	PendingDeadAcks    []regtypes.PendingDeadNotice           `json:"pending_dead_acks,omitempty"`
 	// PublishedDeadAcks records the notice ids already handed to the durable
 	// outbox, so the periodic liveness reminder never re-publishes a notice whose
@@ -163,6 +164,7 @@ func (s State) Clone() State {
 		ClaimIssuanceOrder:      slices.Clone(s.ClaimIssuanceOrder),
 		PendingQueue:            clonePendingQueue(s.PendingQueue),
 		ActiveDrain:             cloneDrainReservation(s.ActiveDrain),
+		DrainEpoch:              s.DrainEpoch,
 		PendingDeadAcks:         slices.Clone(s.PendingDeadAcks),
 		PublishedDeadAcks:       slices.Clone(s.PublishedDeadAcks),
 		ProbeTargets:            slices.Clone(s.ProbeTargets),

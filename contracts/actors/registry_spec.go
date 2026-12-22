@@ -150,12 +150,12 @@ type RegistryDomain interface {
 	actorspec.Domain
 	RegisterProcess(req *regtypes.RegisterProcessReq) RegisterOutcome
 	Heartbeat(req *regtypes.HeartbeatReq) HeartbeatOutcome
-	Suspect(req *regtypes.ReportSuspectReq) SuspectOutcome
+	Suspect(req *regtypes.ReportSuspectReq) regtypes.SuspectProjection
 	ClaimSlot(req *regtypes.ClaimSlotReq) regtypes.ClaimProjection
 	ReleaseSlot(req *regtypes.ReleaseSlotReq) regtypes.ReleaseProjection
-	AdjudicateProbe(req *regtypes.ReportProbeResultsReq) ProbeOutcome
-	UpdateTaints(req *regtypes.UpdateTaintsReq) UpdateTaintsOutcome
-	Sweep(epoch uint64) SweepOutcome
+	AdjudicateProbe(req *regtypes.ReportProbeResultsReq) regtypes.ProbeProjection
+	UpdateTaints(req *regtypes.UpdateTaintsReq) regtypes.UpdateTaintsProjection
+	Sweep(epoch uint64) regtypes.SweepProjection
 	ProjectProcesses(req *regtypes.ListProcessesReq) *regtypes.ListProcessesResp
 }
 
@@ -242,19 +242,27 @@ func OnHeartbeat(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 //
 //sofa:rpc method=ReportSuspect req=*regtypes.ReportSuspectReq resp=*regtypes.ReportSuspectResp
 func OnReportSuspect(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *regtypes.ReportSuspectReq) *regtypes.ReportSuspectResp {
-	outcome := actorspec.Eval[SuspectOutcome](dom.Suspect(req))
-	switch outcome {
-	case SuspectMarked:
+	proj := actorspec.Eval[regtypes.SuspectProjection](dom.Suspect(req))
+	switch proj.Outcome {
+	case regtypes.SuspectMarked:
 		// Only a registered identity can be demoted: an unknown process_id is Ignored, so
 		// suspect_workers never accepts a worker the registry cannot probe.
-		if 0 < ctrl.WorkerMaxSlots[req.ProcessID] {
-			actorspec.MapSet(&ctrl.WorkerStatus, req.ProcessID, "SUSPECT")
-			actorspec.MapSet(&ctrl.ProbeNonce, req.ProcessID, ctrl.ProbeNonce[req.ProcessID]+1)
-			actorspec.SetDel(&ctrl.ReadyWorkers, req.ProcessID)
-			actorspec.SetAdd(&ctrl.SuspectWorkers, req.ProcessID)
+		if 0 < ctrl.WorkerMaxSlots[proj.WorkerID] {
+			actorspec.MapSet(&ctrl.WorkerStatus, proj.WorkerID, "SUSPECT")
+			actorspec.MapSet(&ctrl.ProbeNonce, proj.WorkerID, ctrl.ProbeNonce[proj.WorkerID]+1)
+			actorspec.SetDel(&ctrl.ReadyWorkers, proj.WorkerID)
+			actorspec.SetAdd(&ctrl.SuspectWorkers, proj.WorkerID)
 		}
-	case SuspectIgnored:
-		actorspec.SetDel(&ctrl.ReadyWorkers, req.ProcessID)
+	case regtypes.SuspectIgnored:
+		actorspec.SetDel(&ctrl.ReadyWorkers, proj.WorkerID)
+	}
+	if proj.DrainCleared && ctrl.DrainActive {
+		ctrl.DrainPhase = "IDLE"
+		ctrl.DrainActive = false
+		ctrl.DrainHolder = "none"
+		ctrl.DrainOwner = "none"
+		ctrl.DrainGen = 0
+		ctrl.DrainEpoch = ctrl.DrainEpoch + 1
 	}
 	return actorspec.DomainResp[*regtypes.ReportSuspectResp]()
 }
@@ -272,7 +280,7 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 	// (nil, nil) and silently drop its LeaseKey, and the TLA+ model would leave
 	// the stage permanently unreachable.
 	proj := actorspec.Eval[regtypes.ClaimProjection](dom.ClaimSlot(req))
-	switch proj.Outcome {
+	switch proj.Outcome() {
 	case regtypes.ClaimGranted:
 		if actorspec.SetLen(ctrl.ReadyWorkers) > 0 {
 			workerID := actorspec.SetPeek(ctrl.ReadyWorkers)
@@ -304,22 +312,6 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 			actorspec.MapSet(&ctrl.ClaimHeld, req.LeaseKey, true)
 			actorspec.MapSet(&ctrl.ClaimWorker, req.LeaseKey, workerID)
 		}
-		if proj.OwnerKey != "" && proj.LeaseGen > 0 && proj.LeaseGen > ctrl.OwnerActiveGen[proj.OwnerKey] {
-			actorspec.MapSet(&ctrl.OwnerActiveGen, proj.OwnerKey, proj.LeaseGen)
-		}
-		if proj.OwnerKey != "" && proj.LeaseGen > 0 &&
-			ctrl.OwnerPendingGen[proj.OwnerKey] > 0 && ctrl.OwnerPendingGen[proj.OwnerKey] <= proj.LeaseGen {
-			actorspec.MapDelete(&ctrl.OwnerPendingGen, proj.OwnerKey, 0)
-		}
-		if proj.OwnerKey != "" && proj.LeaseGen > 0 &&
-			ctrl.DrainActive && ctrl.DrainOwner == proj.OwnerKey && ctrl.DrainGen <= proj.LeaseGen {
-			ctrl.DrainPhase = "IDLE"
-			ctrl.DrainActive = false
-			ctrl.DrainHolder = "none"
-			ctrl.DrainOwner = "none"
-			ctrl.DrainGen = 0
-			ctrl.DrainEpoch = ctrl.DrainEpoch + 1
-		}
 		// The domain may have retargeted the surviving reservation during this
 		// grant (for example when the outgoing queue head was superseded), so
 		// project the actual post-domain holder and arm its reminder in the same
@@ -336,7 +328,6 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 						ctrl.DrainOwner = proj.DrainHolderOwner
 						ctrl.DrainGen = proj.DrainHolderGen
 						ctrl.DrainEpoch = ctrl.DrainEpoch + 1
-						s.ScheduleReminder("process-liveness-probe", time.Minute, ctrl.DrainEpoch)
 					}
 				}
 			} else if !ctrl.DrainActive || ctrl.DrainHolder != proj.DrainHolderKey || ctrl.DrainOwner != "none" || ctrl.DrainGen != 0 {
@@ -346,8 +337,18 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 				ctrl.DrainOwner = "none"
 				ctrl.DrainGen = 0
 				ctrl.DrainEpoch = ctrl.DrainEpoch + 1
-				s.ScheduleReminder("process-liveness-probe", time.Minute, ctrl.DrainEpoch)
 			}
+		}
+		if proj.OwnerKey != "" && proj.LeaseGen > 0 && proj.LeaseGen > ctrl.OwnerActiveGen[proj.OwnerKey] &&
+			(!(ctrl.DrainActive && ctrl.DrainOwner == proj.OwnerKey) || proj.LeaseGen < ctrl.DrainGen) {
+			actorspec.MapSet(&ctrl.OwnerActiveGen, proj.OwnerKey, proj.LeaseGen)
+		}
+		if proj.OwnerKey != "" && proj.LeaseGen > 0 &&
+			ctrl.OwnerPendingGen[proj.OwnerKey] > 0 && ctrl.OwnerPendingGen[proj.OwnerKey] <= proj.LeaseGen {
+			actorspec.MapDelete(&ctrl.OwnerPendingGen, proj.OwnerKey, 0)
+		}
+		if ctrl.DrainActive && !ctrl.ClaimHeld[ctrl.DrainHolder] {
+			s.ScheduleReminder("process-liveness-probe", time.Minute, ctrl.DrainEpoch)
 		}
 	case regtypes.ClaimIdempotent:
 		if proj.OwnerKey != "" && proj.LeaseGen > 0 && proj.LeaseGen > ctrl.OwnerActiveGen[proj.OwnerKey] {
@@ -395,12 +396,22 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 			!(ctrl.DrainActive && ctrl.DrainOwner == proj.OwnerKey && ctrl.DrainGen < proj.LeaseGen) {
 			actorspec.MapSet(&ctrl.OwnerPendingGen, proj.OwnerKey, proj.LeaseGen)
 		}
+		if proj.OwnerKey != "" && proj.OwnerActiveGen > 0 && proj.OwnerActiveGen > ctrl.OwnerActiveGen[proj.OwnerKey] &&
+			(ctrl.OwnerPendingGen[proj.OwnerKey] == 0 || proj.OwnerActiveGen < ctrl.OwnerPendingGen[proj.OwnerKey]) &&
+			(!(ctrl.DrainActive && ctrl.DrainOwner == proj.OwnerKey) || proj.OwnerActiveGen < ctrl.DrainGen) {
+			actorspec.MapSet(&ctrl.OwnerActiveGen, proj.OwnerKey, proj.OwnerActiveGen)
+		}
 	case regtypes.ClaimQueuedDrainRetargeted:
 		if proj.DrainHolderKey != "" && !ctrl.ClaimHeld[proj.DrainHolderKey] {
 			if proj.DrainHolderOwner != "" && proj.DrainHolderGen > 0 {
 				if proj.DrainHolderGen > ctrl.OwnerActiveGen[proj.DrainHolderOwner] &&
 					proj.DrainHolderGen >= ctrl.OwnerPendingGen[proj.DrainHolderOwner] {
 					actorspec.MapSet(&ctrl.OwnerPendingGen, proj.DrainHolderOwner, proj.DrainHolderGen)
+					if proj.OwnerKey != "" && proj.OwnerActiveGen > 0 && proj.OwnerActiveGen > ctrl.OwnerActiveGen[proj.OwnerKey] &&
+						(ctrl.OwnerPendingGen[proj.OwnerKey] == 0 || proj.OwnerActiveGen < ctrl.OwnerPendingGen[proj.OwnerKey]) &&
+						(!(ctrl.DrainActive && ctrl.DrainOwner == proj.OwnerKey) || proj.OwnerActiveGen < ctrl.DrainGen) {
+						actorspec.MapSet(&ctrl.OwnerActiveGen, proj.OwnerKey, proj.OwnerActiveGen)
+					}
 					if !ctrl.DrainActive || ctrl.DrainHolder != proj.DrainHolderKey || ctrl.DrainOwner != proj.DrainHolderOwner || ctrl.DrainGen != proj.DrainHolderGen {
 						ctrl.DrainPhase = "RESERVED"
 						ctrl.DrainActive = true
@@ -408,7 +419,6 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 						ctrl.DrainOwner = proj.DrainHolderOwner
 						ctrl.DrainGen = proj.DrainHolderGen
 						ctrl.DrainEpoch = ctrl.DrainEpoch + 1
-						s.ScheduleReminder("process-liveness-probe", time.Minute, ctrl.DrainEpoch)
 					}
 				}
 			} else if !ctrl.DrainActive || ctrl.DrainHolder != proj.DrainHolderKey || ctrl.DrainOwner != "none" || ctrl.DrainGen != 0 {
@@ -418,7 +428,6 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 				ctrl.DrainOwner = "none"
 				ctrl.DrainGen = 0
 				ctrl.DrainEpoch = ctrl.DrainEpoch + 1
-				s.ScheduleReminder("process-liveness-probe", time.Minute, ctrl.DrainEpoch)
 			}
 		}
 		if proj.OwnerKey != "" && proj.LeaseGen > 0 &&
@@ -427,10 +436,22 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 			!(ctrl.DrainActive && ctrl.DrainOwner == proj.OwnerKey && ctrl.DrainGen < proj.LeaseGen) {
 			actorspec.MapSet(&ctrl.OwnerPendingGen, proj.OwnerKey, proj.LeaseGen)
 		}
+		if proj.OwnerKey != "" && proj.OwnerActiveGen > 0 && proj.OwnerActiveGen > ctrl.OwnerActiveGen[proj.OwnerKey] &&
+			(ctrl.OwnerPendingGen[proj.OwnerKey] == 0 || proj.OwnerActiveGen < ctrl.OwnerPendingGen[proj.OwnerKey]) &&
+			(!(ctrl.DrainActive && ctrl.DrainOwner == proj.OwnerKey) || proj.OwnerActiveGen < ctrl.DrainGen) {
+			actorspec.MapSet(&ctrl.OwnerActiveGen, proj.OwnerKey, proj.OwnerActiveGen)
+		}
+		if ctrl.DrainActive && !ctrl.ClaimHeld[ctrl.DrainHolder] {
+			s.ScheduleReminder("process-liveness-probe", time.Minute, ctrl.DrainEpoch)
+		}
 	case regtypes.ClaimQueuedReserved:
 		if proj.OwnerKey != "" && proj.LeaseGen > 0 {
 			if !ctrl.ClaimHeld[req.LeaseKey] && proj.LeaseGen > ctrl.OwnerActiveGen[proj.OwnerKey] && proj.LeaseGen >= ctrl.OwnerPendingGen[proj.OwnerKey] {
 				actorspec.MapSet(&ctrl.OwnerPendingGen, proj.OwnerKey, proj.LeaseGen)
+				if proj.OwnerKey != "" && proj.OwnerActiveGen > 0 && proj.OwnerActiveGen > ctrl.OwnerActiveGen[proj.OwnerKey] &&
+					(ctrl.OwnerPendingGen[proj.OwnerKey] == 0 || proj.OwnerActiveGen < ctrl.OwnerPendingGen[proj.OwnerKey]) {
+					actorspec.MapSet(&ctrl.OwnerActiveGen, proj.OwnerKey, proj.OwnerActiveGen)
+				}
 				if !ctrl.ClaimHeld[req.LeaseKey] && (!ctrl.DrainActive || ctrl.DrainHolder != req.LeaseKey || ctrl.DrainOwner != proj.OwnerKey || ctrl.DrainGen != proj.LeaseGen) {
 					ctrl.DrainPhase = "RESERVED"
 					ctrl.DrainActive = true
@@ -438,7 +459,6 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 					ctrl.DrainOwner = proj.OwnerKey
 					ctrl.DrainGen = proj.LeaseGen
 					ctrl.DrainEpoch = ctrl.DrainEpoch + 1
-					s.ScheduleReminder("process-liveness-probe", time.Minute, ctrl.DrainEpoch)
 				}
 			}
 		} else if !ctrl.ClaimHeld[req.LeaseKey] && (!ctrl.DrainActive || ctrl.DrainHolder != req.LeaseKey || ctrl.DrainOwner != "none" || ctrl.DrainGen != 0) {
@@ -448,6 +468,13 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 			ctrl.DrainOwner = "none"
 			ctrl.DrainGen = 0
 			ctrl.DrainEpoch = ctrl.DrainEpoch + 1
+		}
+		if proj.OwnerKey != "" && proj.OwnerActiveGen > 0 && proj.OwnerActiveGen > ctrl.OwnerActiveGen[proj.OwnerKey] &&
+			(ctrl.OwnerPendingGen[proj.OwnerKey] == 0 || proj.OwnerActiveGen < ctrl.OwnerPendingGen[proj.OwnerKey]) &&
+			(!(ctrl.DrainActive && ctrl.DrainOwner == proj.OwnerKey) || proj.OwnerActiveGen < ctrl.DrainGen) {
+			actorspec.MapSet(&ctrl.OwnerActiveGen, proj.OwnerKey, proj.OwnerActiveGen)
+		}
+		if ctrl.DrainActive && !ctrl.ClaimHeld[ctrl.DrainHolder] {
 			s.ScheduleReminder("process-liveness-probe", time.Minute, ctrl.DrainEpoch)
 		}
 	case regtypes.ClaimQueuedNoDrain:
@@ -464,6 +491,11 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 			proj.LeaseGen >= ctrl.OwnerPendingGen[proj.OwnerKey] {
 			actorspec.MapSet(&ctrl.OwnerPendingGen, proj.OwnerKey, proj.LeaseGen)
 		}
+		if proj.OwnerKey != "" && proj.OwnerActiveGen > 0 && proj.OwnerActiveGen > ctrl.OwnerActiveGen[proj.OwnerKey] &&
+			(ctrl.OwnerPendingGen[proj.OwnerKey] == 0 || proj.OwnerActiveGen < ctrl.OwnerPendingGen[proj.OwnerKey]) &&
+			(!(ctrl.DrainActive && ctrl.DrainOwner == proj.OwnerKey) || proj.OwnerActiveGen < ctrl.DrainGen) {
+			actorspec.MapSet(&ctrl.OwnerActiveGen, proj.OwnerKey, proj.OwnerActiveGen)
+		}
 	case regtypes.ClaimRejectedDrainRetargeted:
 		if proj.DrainHolderKey != "" && !ctrl.ClaimHeld[proj.DrainHolderKey] {
 			if proj.DrainHolderOwner != "" && proj.DrainHolderGen > 0 {
@@ -477,7 +509,6 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 						ctrl.DrainOwner = proj.DrainHolderOwner
 						ctrl.DrainGen = proj.DrainHolderGen
 						ctrl.DrainEpoch = ctrl.DrainEpoch + 1
-						s.ScheduleReminder("process-liveness-probe", time.Minute, ctrl.DrainEpoch)
 					}
 				}
 			} else if !ctrl.DrainActive || ctrl.DrainHolder != proj.DrainHolderKey || ctrl.DrainOwner != "none" || ctrl.DrainGen != 0 {
@@ -487,8 +518,10 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 				ctrl.DrainOwner = "none"
 				ctrl.DrainGen = 0
 				ctrl.DrainEpoch = ctrl.DrainEpoch + 1
-				s.ScheduleReminder("process-liveness-probe", time.Minute, ctrl.DrainEpoch)
 			}
+		}
+		if ctrl.DrainActive && !ctrl.ClaimHeld[ctrl.DrainHolder] {
+			s.ScheduleReminder("process-liveness-probe", time.Minute, ctrl.DrainEpoch)
 		}
 	case regtypes.ClaimRejectedDrainCleared:
 		if ctrl.DrainActive {
@@ -574,14 +607,6 @@ func OnReleaseSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req
 			} else {
 				actorspec.MapSet(&ctrl.OwnerPendingGen, proj.OwnerKey, proj.RemainingPendingGen)
 			}
-			if ctrl.DrainActive && ctrl.DrainOwner == proj.OwnerKey && ctrl.DrainGen > proj.RemainingPendingGen {
-				ctrl.DrainPhase = "IDLE"
-				ctrl.DrainActive = false
-				ctrl.DrainHolder = "none"
-				ctrl.DrainOwner = "none"
-				ctrl.DrainGen = 0
-				ctrl.DrainEpoch = ctrl.DrainEpoch + 1
-			}
 		}
 		// The domain handed the reservation to the next eligible queued claim
 		// carried in req.DrainHolderKey, so the projection follows that new holder.
@@ -640,13 +665,44 @@ func OnReleaseSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req
 //
 //sofa:rpc method=UpdateTaints req=*regtypes.UpdateTaintsReq resp=*regtypes.UpdateTaintsResp
 func OnUpdateTaints(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *regtypes.UpdateTaintsReq) *regtypes.UpdateTaintsResp {
-	outcome := actorspec.Eval[UpdateTaintsOutcome](dom.UpdateTaints(req))
-	switch outcome {
-	case TaintsApplied:
+	proj := actorspec.Eval[regtypes.UpdateTaintsProjection](dom.UpdateTaints(req))
+	switch proj.Outcome {
+	case regtypes.TaintsApplied:
 		actorspec.MapSet(&ctrl.WorkerTainted, req.ProcessID, true)
-	case TaintsCleared:
+	case regtypes.TaintsCleared:
 		actorspec.MapSet(&ctrl.WorkerTainted, req.ProcessID, false)
-	case TaintsUnchanged:
+	case regtypes.TaintsUnchanged:
+	}
+	if proj.DrainCleared && ctrl.DrainActive {
+		ctrl.DrainPhase = "IDLE"
+		ctrl.DrainActive = false
+		ctrl.DrainHolder = "none"
+		ctrl.DrainOwner = "none"
+		ctrl.DrainGen = 0
+		ctrl.DrainEpoch = ctrl.DrainEpoch + 1
+	} else if proj.DrainHolderKey != "" && !ctrl.ClaimHeld[proj.DrainHolderKey] {
+		if proj.DrainHolderOwner != "" && proj.DrainHolderGen > 0 {
+			if proj.DrainHolderGen > ctrl.OwnerActiveGen[proj.DrainHolderOwner] &&
+				proj.DrainHolderGen >= ctrl.OwnerPendingGen[proj.DrainHolderOwner] {
+				actorspec.MapSet(&ctrl.OwnerPendingGen, proj.DrainHolderOwner, proj.DrainHolderGen)
+				ctrl.DrainPhase = "RESERVED"
+				ctrl.DrainActive = true
+				ctrl.DrainHolder = proj.DrainHolderKey
+				ctrl.DrainOwner = proj.DrainHolderOwner
+				ctrl.DrainGen = proj.DrainHolderGen
+				ctrl.DrainEpoch = ctrl.DrainEpoch + 1
+			}
+		} else {
+			ctrl.DrainPhase = "RESERVED"
+			ctrl.DrainActive = true
+			ctrl.DrainHolder = proj.DrainHolderKey
+			ctrl.DrainOwner = "none"
+			ctrl.DrainGen = 0
+			ctrl.DrainEpoch = ctrl.DrainEpoch + 1
+		}
+		if ctrl.DrainActive && !ctrl.ClaimHeld[ctrl.DrainHolder] {
+			s.ScheduleReminder("process-liveness-probe", time.Minute, ctrl.DrainEpoch)
+		}
 	}
 	return actorspec.DomainResp[*regtypes.UpdateTaintsResp]()
 }
@@ -659,36 +715,36 @@ func OnUpdateTaints(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, re
 func OnReportProbeResults(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *regtypes.ReportProbeResultsReq) *regtypes.ReportProbeResultsResp {
 	// Like ClaimSlot, this is an out-of-turn fenced inbound RPC, not a
 	// WakeSelf-driven background loop: no SingleFlight gate may wrap it.
-	outcome := actorspec.Eval[ProbeOutcome](dom.AdjudicateProbe(req))
-	switch outcome {
-	case ProbeHealed:
-		if actorspec.SetLen(ctrl.SuspectWorkers) > 0 {
-			workerID := actorspec.SetPeek(ctrl.SuspectWorkers)
-			// A worker that lost every slot must not re-enter the selectable set,
-			// which is exactly what Inv_NoOversubscription forbids.
-			if 0 < ctrl.WorkerMaxSlots[workerID] {
-				actorspec.MapSet(&ctrl.WorkerStatus, workerID, "HEALTHY")
-				actorspec.SetDel(&ctrl.SuspectWorkers, workerID)
-				actorspec.SetAdd(&ctrl.ReadyWorkers, workerID)
-			}
+	proj := actorspec.Eval[regtypes.ProbeProjection](dom.AdjudicateProbe(req))
+	switch proj.Outcome {
+	case regtypes.ProbeHealed:
+		// The projection names the affected worker; only that worker may leave
+		// the suspect set. A worker that lost every slot must not re-enter the
+		// selectable set, which is exactly what Inv_NoOversubscription forbids.
+		if actorspec.SetHas(ctrl.SuspectWorkers, proj.WorkerID) && 0 < ctrl.WorkerMaxSlots[proj.WorkerID] {
+			actorspec.MapSet(&ctrl.WorkerStatus, proj.WorkerID, "HEALTHY")
+			actorspec.SetDel(&ctrl.SuspectWorkers, proj.WorkerID)
+			actorspec.SetAdd(&ctrl.ReadyWorkers, proj.WorkerID)
 		}
-	case ProbeFailed:
-		if actorspec.SetLen(ctrl.SuspectWorkers) > 0 {
-			workerID := actorspec.SetPeek(ctrl.SuspectWorkers)
-			actorspec.MapSet(&ctrl.WorkerStatus, workerID, "DEAD")
-			actorspec.MapSet(&ctrl.WorkerSlots, workerID, 0)
-			actorspec.SetDel(&ctrl.SuspectWorkers, workerID)
-			actorspec.SetDel(&ctrl.ReadyWorkers, workerID)
-			if ctrl.DrainActive {
-				ctrl.DrainPhase = "IDLE"
-				ctrl.DrainActive = false
-				ctrl.DrainHolder = "none"
-				ctrl.DrainOwner = "none"
-				ctrl.DrainGen = 0
-				ctrl.DrainEpoch = ctrl.DrainEpoch + 1
-			}
+	case regtypes.ProbeFailed:
+		if actorspec.SetHas(ctrl.SuspectWorkers, proj.WorkerID) {
+			actorspec.MapSet(&ctrl.WorkerStatus, proj.WorkerID, "DEAD")
+			actorspec.MapSet(&ctrl.WorkerSlots, proj.WorkerID, 0)
+			actorspec.SetDel(&ctrl.SuspectWorkers, proj.WorkerID)
+			actorspec.SetDel(&ctrl.ReadyWorkers, proj.WorkerID)
 		}
-	case ProbeStale:
+		// Only clear the control drain when the domain actually cleared the
+		// reservation targeted by the dead process; a worker dying while another
+		// worker holds the reservation must preserve it.
+		if proj.DrainCleared && ctrl.DrainActive {
+			ctrl.DrainPhase = "IDLE"
+			ctrl.DrainActive = false
+			ctrl.DrainHolder = "none"
+			ctrl.DrainOwner = "none"
+			ctrl.DrainGen = 0
+			ctrl.DrainEpoch = ctrl.DrainEpoch + 1
+		}
+	case regtypes.ProbeStale:
 		// A stale nonce must not mutate the projection. Deleting the (possibly
 		// still-probing) worker, or writing a WorkerID into the LeaseKey-keyed
 		// ClaimWorker map, corrupts the function domain in TLA+ and the
@@ -703,21 +759,30 @@ func OnReportProbeResults(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDoma
 //
 //sofa:rpc method=LivenessSweep req=LivenessSweepRequest resp=*LivenessSweepAck reminder=process-liveness-probe
 func OnLivenessSweep(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req LivenessSweepRequest) *LivenessSweepAck {
-	outcome := actorspec.Eval[SweepOutcome](dom.Sweep(req.Epoch))
-	switch outcome {
-	case SweepApplied:
+	proj := actorspec.Eval[regtypes.SweepProjection](dom.Sweep(req.Epoch))
+	switch proj.Outcome {
+	case regtypes.SweepApplied:
 		ctrl.DrainPhase = "IDLE"
 		ctrl.DrainActive = false
 		ctrl.DrainHolder = "none"
 		ctrl.DrainOwner = "none"
 		ctrl.DrainGen = 0
 		ctrl.DrainEpoch = ctrl.DrainEpoch + 1
-	case SweepSkipped:
+		if proj.OwnerKey != "" {
+			actorspec.MapDelete(&ctrl.OwnerActiveGen, proj.OwnerKey, 0)
+		}
+	case regtypes.SweepPruned:
+		// Issuance-only cleanup must not mutate the live drain reservation; only
+		// the retired owner whose last fence was collected leaves OwnerActiveGen.
+		if proj.OwnerKey != "" {
+			actorspec.MapDelete(&ctrl.OwnerActiveGen, proj.OwnerKey, 0)
+		}
+	case regtypes.SweepSkipped:
 		// An unexpired sweep owns nothing. Resetting DrainPhase here would create
 		// DrainActive && DrainPhase == "IDLE", violating Inv_ConsistentDrainState
 		// and wiping the in-flight reservation state in production.
 	}
-	return &LivenessSweepAck{Swept: outcome == SweepApplied}
+	return &LivenessSweepAck{Swept: proj.Outcome == regtypes.SweepApplied || proj.Outcome == regtypes.SweepPruned}
 }
 
 // Query_ListProcesses projects the registry through the pure domain. A nil
@@ -733,8 +798,11 @@ func Query_ListProcesses(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomai
 // max_concurrency must stay out of the selectable set, so placement can never
 // hand it a slot it has no capacity for.
 func Inv_NoOversubscription(ctrl *RegistryCtrl) bool {
-	return actorspec.MapForAll(ctrl.WorkerMaxSlots, func(worker string, maxSlots int) bool {
-		return actorspec.Implies(actorspec.SetHas(ctrl.ReadyWorkers, worker), maxSlots > 0)
+	// Quantify over the selectable set so a ready worker whose capacity entry was
+	// never written (zero default) can never slip past the check. The TLA model
+	// totalises WorkerMaxSlots over every WorkerID with the same zero default.
+	return actorspec.SetForAll(ctrl.ReadyWorkers, func(worker string) bool {
+		return ctrl.WorkerMaxSlots[worker] > 0
 	})
 }
 

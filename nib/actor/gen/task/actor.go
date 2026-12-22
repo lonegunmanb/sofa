@@ -481,9 +481,14 @@ func (a *TaskActor) applyClosedRelease(ctx context.Context, work pendingReleaseW
 	ctrl.PendingReleases = actorrt.SetRemove(ctrl.PendingReleases, "l1")
 	switch verdict {
 	case taskdomain.ReleaseCleared:
-		if ctrl.Status == "PAUSING" && ctrl.WaitForHumanAfterRelease &&
-			dom.Task != nil && string(dom.Task.Status) == "WAITING_HUMAN" {
-			ctrl.Status = "WAITING_HUMAN"
+		// A human decision can resume the task (domain QUEUED) while the
+		// control projection still waits for the previous release to close.
+		// The confirmed release removes the last obligation, so project the
+		// authoritative domain status instead of leaving a stale PAUSING
+		// control that violates Inv_PausingRequiresPendingRelease.
+		if ctrl.Status == "PAUSING" && dom.Task != nil && string(dom.Task.Status) != "PAUSING" {
+			ctrl.Status = string(dom.Task.Status)
+			ctrl.RequeueAfterRelease = false
 			ctrl.WaitForHumanAfterRelease = false
 		}
 	case taskdomain.ReleaseWaitingHuman:

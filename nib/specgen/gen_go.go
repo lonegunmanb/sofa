@@ -1228,7 +1228,7 @@ func (g *goActorGen) renderCheckInvariants() {
 	defaults := invariantMapDefaults(ir.CtrlFields)
 	for i := range ir.Invariants {
 		inv := &ir.Invariants[i]
-		expr, err := renderInvariantExpr(inv.Expr, defaults)
+		expr, err := renderInvariantCheckExpr(inv.Expr, ir.CtrlFields, defaults)
 		if err != nil {
 			// Validation catches unsupported forms before codegen; fall back to a
 			// fail-closed check instead of silently omitting the invariant.
@@ -1247,78 +1247,45 @@ func (g *goActorGen) renderCheckInvariants() {
 	g.linef("")
 }
 
-// hasModelLiteralMapInvariants reports whether any safety invariant indexes a
-// control map with a concrete string literal (e.g. ctrl.Accounted["call-par-a"]).
-// Those invariants describe finite TLA+ model instances rather than arbitrary
-// runtime keys, so their generated check must not be auto-installed on every
-// production transition.
-func (g *goActorGen) hasModelLiteralMapInvariants() bool {
-	for _, inv := range g.ir.Invariants {
-		if exprHasLiteralMapKey(inv.Expr) {
-			return true
-		}
-	}
-	return false
-}
-
-func exprHasLiteralMapKey(e *ExprIR) bool {
-	if e == nil {
-		return false
-	}
-	if e.Kind == ExprIndex && e.X != nil && e.X.Kind == ExprSelector &&
-		e.X.X != nil && e.X.X.Kind == ExprIdent && e.X.X.Name == "ctrl" &&
-		e.Y != nil && e.Y.Kind == ExprLiteral && strings.HasPrefix(e.Y.Value, `"`) {
-		return true
-	}
-	for _, child := range []*ExprIR{e.X, e.Y, e.Low, e.High, e.Max} {
-		if exprHasLiteralMapKey(child) {
-			return true
-		}
-	}
-	for i := range e.Args {
-		if exprHasLiteralMapKey(&e.Args[i]) {
-			return true
-		}
-	}
-	return false
-}
-
 // renderInvariantHookWiring installs the generated CheckInvariants check and
 // optional actor-registered VerifyDomainParity on cfg.InvariantHook. The hook
-// stays opt-in: callers enable it (tests/CI/MemHarness) by supplying a
-// non-nil cfg.InvariantHook, so model-bounded invariants never reject arbitrary
-// production inputs when the caller did not ask for checks.
+// stays opt-in: tests/CI/MemHarness enable it by supplying a non-nil
+// cfg.InvariantHook, which keeps finite-model fixture actors working while
+// production constructors can enable it unconditionally.
 func (g *goActorGen) renderInvariantHookWiring() {
-	if g.hasModelLiteralMapInvariants() {
-		return
-	}
 	ir := g.ir
-	ctrl, dom := ir.CtrlType, ir.DomainType
 	g.linef("if invariantHook := cfg.InvariantHook; invariantHook != nil {")
 	g.depth++
-	g.linef("cfg.InvariantHook = func(ctrl %s, dom %s) error {", ctrl, dom)
+	g.linef("cfg.InvariantHook = func(ctrl %s, dom %s) error {", ir.CtrlType, ir.DomainType)
 	g.depth++
+	g.renderInvariantHookBody()
+	g.linef("return invariantHook(ctrl, dom)")
+	g.depth--
+	g.linef("}")
+	g.depth--
+	g.linef("}")
+}
+
+func (g *goActorGen) renderInvariantHookBody() {
+	ir := g.ir
+	ctrl, dom := ir.CtrlType, ir.DomainType
 	g.linef("if err := CheckInvariants(ctrl); err != nil {")
 	g.depth++
 	g.linef("return err")
 	g.depth--
 	g.linef("}")
-	if len(ir.DomainMethods) > 0 {
-		g.linef("if verifier, ok := any(logic).(interface {")
-		g.depth++
-		g.linef("VerifyDomainParity(%s, %s) error", ctrl, dom)
-		g.depth--
-		g.linef("}); ok {")
-		g.depth++
-		g.linef("if err := verifier.VerifyDomainParity(ctrl, dom); err != nil {")
-		g.depth++
-		g.linef("return err")
-		g.depth--
-		g.linef("}")
-		g.depth--
-		g.linef("}")
+	if len(ir.DomainMethods) == 0 {
+		return
 	}
-	g.linef("return invariantHook(ctrl, dom)")
+	g.linef("if verifier, ok := any(logic).(interface {")
+	g.depth++
+	g.linef("VerifyDomainParity(%s, %s) error", ctrl, dom)
+	g.depth--
+	g.linef("}); ok {")
+	g.depth++
+	g.linef("if err := verifier.VerifyDomainParity(ctrl, dom); err != nil {")
+	g.depth++
+	g.linef("return err")
 	g.depth--
 	g.linef("}")
 	g.depth--
@@ -1468,7 +1435,7 @@ func renderInvariantMarkerCall(name string, args []ExprIR, defaults map[string]s
 			return "", err
 		}
 		return "(!(" + lhs + ") || (" + rhs + "))", nil
-	case "SetHas", "SetLen", "SetPeek", "SeqHas", "SeqLen", "SeqHead", "SeqTail", "SeqForAll", "MapGet", "MapTrueCount", "MapForAll", "MapNonZeroCount":
+	case "SetHas", "SetLen", "SetPeek", "SeqHas", "SeqLen", "SeqHead", "SeqTail", "SeqForAll", "SetForAll", "MapGet", "MapTrueCount", "MapForAll", "MapNonZeroCount":
 		parts := make([]string, 0, len(args))
 		for i := range args {
 			arg, err := renderInvariantExpr(&args[i], defaults)

@@ -88,6 +88,11 @@ type Config[TCtrl any, TDom any] struct {
 	// InvariantHook runs on every state transition before persistence. Returning
 	// an error aborts the save and leaves the prior committed state intact.
 	InvariantHook func(ctrl TCtrl, dom TDom) error
+	// OnLoad runs once after an envelope is loaded from the state store, before
+	// the turn reads it. It is the explicit migration boundary for persisted
+	// legacy envelopes whose control projection predates a required field; a
+	// no-op on current-format envelopes. Returning an error aborts the turn.
+	OnLoad func(ctrl *TCtrl, dom *TDom) error
 }
 
 // Runtime is the generated Actor's persistence, outbox and reminder adapter.
@@ -251,6 +256,11 @@ func (r *Runtime[TCtrl, TDom]) LoadEnvelopeSeeded(
 	env, err := LoadEnvelopeSeeded[TCtrl, TDom](ctx, sm, initCtrl, initDom)
 	if err != nil {
 		return env, err
+	}
+	if r.cfg.OnLoad != nil {
+		if err := r.cfg.OnLoad(&env.Control, &env.Domain); err != nil {
+			return env, err
+		}
 	}
 	if encoded, marshalErr := json.Marshal(env); marshalErr == nil {
 		r.saveMu.Lock()

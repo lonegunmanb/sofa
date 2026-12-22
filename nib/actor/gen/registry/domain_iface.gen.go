@@ -111,12 +111,12 @@ type RegistryDomainLogic interface {
 	IsActorDomainLogic()
 	RegisterProcess(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.RegisterProcessReq) (RegistryDomain, RegisterOutcome, *regtypes.RegisterProcessResp, error)
 	Heartbeat(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.HeartbeatReq) (RegistryDomain, HeartbeatOutcome, *regtypes.HeartbeatResp, error)
-	Suspect(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ReportSuspectReq) (RegistryDomain, SuspectOutcome, *regtypes.ReportSuspectResp, error)
+	Suspect(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ReportSuspectReq) (RegistryDomain, regtypes.SuspectProjection, *regtypes.ReportSuspectResp, error)
 	ClaimSlot(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ClaimSlotReq) (RegistryDomain, regtypes.ClaimProjection, *regtypes.ClaimSlotResp, error)
 	ReleaseSlot(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ReleaseSlotReq) (RegistryDomain, regtypes.ReleaseProjection, *regtypes.ReleaseSlotResp, error)
-	AdjudicateProbe(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ReportProbeResultsReq) (RegistryDomain, ProbeOutcome, *regtypes.ReportProbeResultsResp, error)
-	UpdateTaints(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.UpdateTaintsReq) (RegistryDomain, UpdateTaintsOutcome, *regtypes.UpdateTaintsResp, error)
-	Sweep(ctrl RegistryCtrl, dom RegistryDomain, req LivenessSweepRequest) (RegistryDomain, SweepOutcome, *LivenessSweepAck, error)
+	AdjudicateProbe(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ReportProbeResultsReq) (RegistryDomain, regtypes.ProbeProjection, *regtypes.ReportProbeResultsResp, error)
+	UpdateTaints(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.UpdateTaintsReq) (RegistryDomain, regtypes.UpdateTaintsProjection, *regtypes.UpdateTaintsResp, error)
+	Sweep(ctrl RegistryCtrl, dom RegistryDomain, req LivenessSweepRequest) (RegistryDomain, regtypes.SweepProjection, *LivenessSweepAck, error)
 	QueryProjectProcesses(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ListProcessesReq) (*regtypes.ListProcessesResp, error)
 }
 

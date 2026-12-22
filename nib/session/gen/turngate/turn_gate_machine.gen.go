@@ -36,7 +36,7 @@ func CheckInvariants(ctrl TurnGateCtrl) error {
 	if !(ctrl.ActiveReservations <= 1) {
 		return errors.New("TurnGateActor: invariant Inv_NoReservationStealing violated")
 	}
-	if !((((!(ctrl.Accounted["call-par-a"] && ctrl.Accounted["call-par-b"]) || (ctrl.InFlightNonHost == 2)) && (!(ctrl.Accounted["call-par-a"] && (!(ctrl.Accounted["call-par-b"]))) || (ctrl.InFlightNonHost == 1))) && (!((!(ctrl.Accounted["call-par-a"])) && ctrl.Accounted["call-par-b"]) || (ctrl.InFlightNonHost == 1))) && (!((!(ctrl.Accounted["call-par-a"])) && (!(ctrl.Accounted["call-par-b"]))) || (ctrl.InFlightNonHost == 0))) {
+	if !(ctrl.InFlightNonHost == actorrt.MapTrueCount(ctrl.Accounted)) {
 		return errors.New("TurnGateActor: invariant Inv_InFlightAccounting violated")
 	}
 	if !(!(ctrl.DenySeen) || (ctrl.Decision == "DENY")) {
@@ -92,6 +92,21 @@ func NewTurnGateActor(cfg turnrt.Config[TurnGateCtrl, TurnGateDomain], logic Tur
 		}
 	}
 	a := &TurnGateActor{}
+	if invariantHook := cfg.InvariantHook; invariantHook != nil {
+		cfg.InvariantHook = func(ctrl TurnGateCtrl, dom TurnGateDomain) error {
+			if err := CheckInvariants(ctrl); err != nil {
+				return err
+			}
+			if verifier, ok := any(logic).(interface {
+				VerifyDomainParity(TurnGateCtrl, TurnGateDomain) error
+			}); ok {
+				if err := verifier.VerifyDomainParity(ctrl, dom); err != nil {
+					return err
+				}
+			}
+			return invariantHook(ctrl, dom)
+		}
+	}
 	a.logic = logic
 	_, a.transactionalLogic = logic.(TransactionalTurnGateDomainLogic)
 	a.fx = fx

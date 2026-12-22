@@ -273,8 +273,6 @@ nib/actor/relay/bus.go turnLockedInvoker.InvokeActor # nib substrate API/helper 
 nib/actor/relay/bus.go turnLockedInvoker.acquireTurn # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actor/relay/bus.go turnLockedInvoker.releaseTurn # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actor/task/domain/state.go NewState # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
-nib/actorrt/envelope.go MapGetDefault # codegen target for generated CheckInvariants total-map lookup retained for tests and downstream specs
-nib/actorrt/envelope.go MapNonZeroCount # codegen target for actorspec.MapNonZeroCount invariants retained for tests and downstream specs
 nib/actorrt/envelope.go MapReset # codegen target for actorspec.MapReset non-memory lowering retained for tests and downstream specs
 nib/actorrt/envelope.go SeqForAll # codegen target for actorspec.SeqForAll invariants retained for tests and downstream specs
 nib/actorrt/envelope.go SeqPrepend # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
@@ -428,5 +426,9 @@ nib/worker/daemon/logarchive.go NodeLogArchive.Finalize # public nib daemon arch
 nib/worker/sidecar.go SidecarErrorCode # exported sidecar wire error-code helper used by worker sidecar tests
 nib/actor/registry/domain/scheduler.go OwnerScopeKey # legacy owner scope key kept for generated-registry tests and full-scope compatibility
 nib/actor/registry/domain/scheduler.go OwnerGenerationSnapshot # legacy owner snapshot helper kept for generated-registry tests and full-scope compatibility
+nib/actor/registry/domain/logic.go Suspect # legacy outcome-only domain API retained for domain tests and downstream callers; production uses SuspectWithProjection
+nib/actor/registry/domain/logic.go UpdateTaints # legacy outcome-only domain API retained for domain tests and downstream callers; production uses UpdateTaintsWithProjection
+nib/actor/registry/domain/logic.go AdjudicateProbe # legacy outcome-only domain API retained for domain tests and downstream callers; production uses AdjudicateProbeWithProjection
+nib/actor/registry/domain/logic.go Sweep # legacy outcome-only domain API retained for domain tests and downstream callers; production uses SweepWithProjection
 nib/actorrt/envelope.go CloneValue # codegen target for generated read-only memory-machine response detach retained for tests and downstream specs
 nib/actorrt/envelope.go cloneReflectValue # helper for CloneValue used by generated read-only response detach

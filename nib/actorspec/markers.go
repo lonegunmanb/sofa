@@ -99,6 +99,18 @@ func SetHas[T cmp.Ordered](set []T, item T) bool { return slices.Contains(set, i
 // SetLen reports the ordered set cardinality.
 func SetLen[T cmp.Ordered](set []T) int { return len(set) }
 
+// SetForAll reports whether pred holds for every element in set. The TLA+
+// backend lowers it to a bounded universal quantifier over the control set, and
+// the Go backend lowers it to actorrt.SetForAll.
+func SetForAll[T cmp.Ordered](set []T, pred func(T) bool) bool {
+	for _, item := range set {
+		if !pred(item) {
+			return false
+		}
+	}
+	return true
+}
+
 // SetAdd inserts item keeping the slice sorted and deduplicated.
 func SetAdd[T cmp.Ordered](set *[]T, item T) {
 	if set == nil || slices.Contains(*set, item) {

@@ -879,15 +879,53 @@ func qualifiedStructFields(ir *ActorSpecIR, imported map[string]*types.Package, 
 		return nil, false
 	}
 	fields := make([]StructFieldIR, 0, st.NumFields())
+	seen := make(map[string]bool, st.NumFields())
 	for i := 0; i < st.NumFields(); i++ {
 		field := st.Field(i)
+		seen[field.Name()] = true
 		fields = append(fields, StructFieldIR{
 			Name:   field.Name(),
 			GoType: types.TypeString(field.Type(), func(*types.Package) string { return "" }),
 			Ref:    goTypeHasReference(field.Type(), map[types.Type]bool{}),
 		})
 	}
+	for i := 0; i < named.NumMethods(); i++ {
+		method := named.Method(i)
+		if !method.Exported() || seen[method.Name()] {
+			continue
+		}
+		sig, ok := method.Type().(*types.Signature)
+		if !ok || sig.Params().Len() != 0 || sig.Results().Len() != 1 {
+			continue
+		}
+		result := sig.Results().At(0).Type()
+		fields = append(fields, StructFieldIR{
+			Name:   method.Name(),
+			GoType: types.TypeString(result, func(*types.Package) string { return "" }),
+			Ref:    goTypeHasReference(result, map[types.Type]bool{}),
+		})
+	}
 	return fields, true
+}
+
+// outcomeMethodEnum resolves a projection's Outcome() accessor result enum.
+func outcomeMethodEnum(named *types.Named) (*types.Named, bool) {
+	for i := 0; i < named.NumMethods(); i++ {
+		method := named.Method(i)
+		if method.Name() != "Outcome" {
+			continue
+		}
+		sig, ok := method.Type().(*types.Signature)
+		if !ok || sig.Params().Len() != 0 || sig.Results().Len() != 1 {
+			continue
+		}
+		enum, ok := types.Unalias(sig.Results().At(0).Type()).(*types.Named)
+		if !ok {
+			return nil, true
+		}
+		return enum, true
+	}
+	return nil, false
 }
 
 // goTypeHasReference reports whether t can carry a reference-bearing value
@@ -1911,6 +1949,16 @@ func (p *parsedSpec) outcomeFor(fn *ast.FuncDecl, sw *ast.SwitchStmt) (*types.Na
 	}
 	switch tag := sw.Tag.(type) {
 	case *ast.CallExpr:
+		if method, ok := tag.Fun.(*ast.SelectorExpr); ok && method.Sel.Name == "Outcome" && len(tag.Args) == 0 {
+			if base, ok := method.X.(*ast.Ident); ok {
+				if call := p.evalBindingFor(fn, sw, base); call != nil {
+					if _, isProj := p.projectionResult(call); isProj {
+						named, ok := p.evalOutcome(call)
+						return named, call, ok
+					}
+				}
+			}
+		}
 		named, ok := p.evalOutcome(tag)
 		return named, tag, ok
 	case *ast.Ident:
@@ -2021,6 +2069,9 @@ func (p *parsedSpec) evalOutcome(call *ast.CallExpr) (*types.Named, bool) {
 			if !ok {
 				return nil, true
 			}
+			return enum, true
+		}
+		if enum, ok := outcomeMethodEnum(named); ok {
 			return enum, true
 		}
 		return nil, true

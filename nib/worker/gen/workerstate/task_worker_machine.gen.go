@@ -27,25 +27,53 @@ type TaskWorkerActor struct {
 
 // CheckInvariants checks every TLA+ safety invariant declared in the spec.
 func CheckInvariants(ctrl WorkerStateCtrl) error {
-	if !((!(ctrl.SlotPhase["a1"] != 0) || (ctrl.Initialized && (actorrt.MapGetDefault(ctrl.SlotOwner, "a1", "none") == ctrl.CurrentProcess))) && (!(ctrl.SlotPhase["a2"] != 0) || (ctrl.Initialized && (actorrt.MapGetDefault(ctrl.SlotOwner, "a2", "none") == ctrl.CurrentProcess)))) {
+	if !(actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.SlotPhase)), func(rtKey string) bool { return (!(ctrl.SlotPhase[rtKey] != 0) || (ctrl.Initialized)) }) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.SlotOwner), actorrt.MapKeys(ctrl.SlotPhase)), func(rtKey string) bool {
+		return (!(ctrl.SlotPhase[rtKey] != 0) || (actorrt.MapGetDefault(ctrl.SlotOwner, rtKey, "none") == ctrl.CurrentProcess))
+	}) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.SlotPhase)), func(rtKey string) bool { return (!(ctrl.SlotPhase[rtKey] != 0) || (ctrl.Initialized)) }) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.SlotOwner), actorrt.MapKeys(ctrl.SlotPhase)), func(rtKey string) bool {
+		return (!(ctrl.SlotPhase[rtKey] != 0) || (actorrt.MapGetDefault(ctrl.SlotOwner, rtKey, "none") == ctrl.CurrentProcess))
+	})) {
 		return errors.New("TaskWorkerActor: invariant Inv_StaleProcessNeverAdmitted violated")
 	}
-	if !((ctrl.ExecCount["a1"] <= 1) && (ctrl.ExecCount["a2"] <= 1)) {
+	if !(actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.ExecCount)), func(rtKey string) bool { return (ctrl.ExecCount[rtKey] <= 1) }) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.ExecCount)), func(rtKey string) bool { return (ctrl.ExecCount[rtKey] <= 1) })) {
 		return errors.New("TaskWorkerActor: invariant Inv_AtMostOncePerProcessAttempt violated")
 	}
-	if !(((((ctrl.ActiveCount <= ctrl.MaxConcurrency) && (!((ctrl.SlotPhase["a1"] != 0) && (ctrl.SlotPhase["a2"] != 0)) || (ctrl.ActiveCount == 2))) && (!((ctrl.SlotPhase["a1"] != 0) && (ctrl.SlotPhase["a2"] == 0)) || (ctrl.ActiveCount == 1))) && (!((ctrl.SlotPhase["a1"] == 0) && (ctrl.SlotPhase["a2"] != 0)) || (ctrl.ActiveCount == 1))) && (!((ctrl.SlotPhase["a1"] == 0) && (ctrl.SlotPhase["a2"] == 0)) || (ctrl.ActiveCount == 0))) {
+	if !((ctrl.ActiveCount == actorrt.MapNonZeroCount(ctrl.SlotPhase)) && (ctrl.ActiveCount <= ctrl.MaxConcurrency)) {
 		return errors.New("TaskWorkerActor: invariant Inv_CapacityNeverExceeded violated")
 	}
-	if !(((!(!(ctrl.Initialized)) || (((((((ctrl.ActiveCount == 0) && (!(ctrl.Completed["a1"]))) && (!(ctrl.Completed["a2"]))) && (actorrt.MapGetDefault(ctrl.CompletedOwner, "a1", "none") == "none")) && (actorrt.MapGetDefault(ctrl.CompletedOwner, "a2", "none") == "none")) && (ctrl.ExecCount["a1"] == 0)) && (ctrl.ExecCount["a2"] == 0))) && (!(ctrl.SlotPhase["a1"] == 1) || (!(ctrl.Completed["a1"])))) && (!(ctrl.SlotPhase["a2"] == 1) || (!(ctrl.Completed["a2"])))) {
+	if !((!(!(ctrl.Initialized)) || (ctrl.ActiveCount == 0)) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.Completed)), func(rtKey string) bool { return (!(!(ctrl.Initialized)) || (!(ctrl.Completed[rtKey]))) }) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.Completed)), func(rtKey string) bool { return (!(!(ctrl.Initialized)) || (!(ctrl.Completed[rtKey]))) }) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.CompletedOwner)), func(rtKey string) bool {
+		return (!(!(ctrl.Initialized)) || (actorrt.MapGetDefault(ctrl.CompletedOwner, rtKey, "none") == "none"))
+	}) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.CompletedOwner)), func(rtKey string) bool {
+		return (!(!(ctrl.Initialized)) || (actorrt.MapGetDefault(ctrl.CompletedOwner, rtKey, "none") == "none"))
+	}) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.ExecCount)), func(rtKey string) bool { return (!(!(ctrl.Initialized)) || (ctrl.ExecCount[rtKey] == 0)) }) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.ExecCount)), func(rtKey string) bool { return (!(!(ctrl.Initialized)) || (ctrl.ExecCount[rtKey] == 0)) }) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.Completed), actorrt.MapKeys(ctrl.SlotPhase)), func(rtKey string) bool { return (!(ctrl.SlotPhase[rtKey] == 1) || (!(ctrl.Completed[rtKey]))) }) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.Completed), actorrt.MapKeys(ctrl.SlotPhase)), func(rtKey string) bool { return (!(ctrl.SlotPhase[rtKey] == 1) || (!(ctrl.Completed[rtKey]))) })) {
 		return errors.New("TaskWorkerActor: invariant Inv_FencedOrRolledBackNeverCompletes violated")
 	}
-	if !((!(ctrl.SlotPhase["a1"] != 0) || (!(ctrl.Completed["a1"]))) && (!(ctrl.SlotPhase["a2"] != 0) || (!(ctrl.Completed["a2"])))) {
+	if !(actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.Completed), actorrt.MapKeys(ctrl.SlotPhase)), func(rtKey string) bool { return (!(ctrl.SlotPhase[rtKey] != 0) || (!(ctrl.Completed[rtKey]))) }) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.Completed), actorrt.MapKeys(ctrl.SlotPhase)), func(rtKey string) bool { return (!(ctrl.SlotPhase[rtKey] != 0) || (!(ctrl.Completed[rtKey]))) })) {
 		return errors.New("TaskWorkerActor: invariant Inv_ActiveDisjointFromCompleted violated")
 	}
-	if !((((((!(ctrl.SlotPhase["a1"] == 0) || (((actorrt.MapGetDefault(ctrl.SlotOwner, "a1", "none") == "none") && (!(ctrl.SlotAborted["a1"]))) && (!(ctrl.SlotPaused["a1"])))) && (!(ctrl.SlotPhase["a2"] == 0) || (((actorrt.MapGetDefault(ctrl.SlotOwner, "a2", "none") == "none") && (!(ctrl.SlotAborted["a2"]))) && (!(ctrl.SlotPaused["a2"]))))) && (!(ctrl.Completed["a1"]) || (ctrl.Initialized && (actorrt.MapGetDefault(ctrl.CompletedOwner, "a1", "none") == ctrl.CurrentProcess)))) && (!(!(ctrl.Completed["a1"])) || (actorrt.MapGetDefault(ctrl.CompletedOwner, "a1", "none") == "none"))) && (!(ctrl.Completed["a2"]) || (ctrl.Initialized && (actorrt.MapGetDefault(ctrl.CompletedOwner, "a2", "none") == ctrl.CurrentProcess)))) && (!(!(ctrl.Completed["a2"])) || (actorrt.MapGetDefault(ctrl.CompletedOwner, "a2", "none") == "none"))) {
+	if !(actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.SlotOwner), actorrt.MapKeys(ctrl.SlotPhase)), func(rtKey string) bool {
+		return (!(ctrl.SlotPhase[rtKey] == 0) || (actorrt.MapGetDefault(ctrl.SlotOwner, rtKey, "none") == "none"))
+	}) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.SlotAborted), actorrt.MapKeys(ctrl.SlotPhase)), func(rtKey string) bool { return (!(ctrl.SlotPhase[rtKey] == 0) || (!(ctrl.SlotAborted[rtKey]))) }) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.SlotPaused), actorrt.MapKeys(ctrl.SlotPhase)), func(rtKey string) bool { return (!(ctrl.SlotPhase[rtKey] == 0) || (!(ctrl.SlotPaused[rtKey]))) }) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.SlotOwner), actorrt.MapKeys(ctrl.SlotPhase)), func(rtKey string) bool {
+		return (!(ctrl.SlotPhase[rtKey] == 0) || (actorrt.MapGetDefault(ctrl.SlotOwner, rtKey, "none") == "none"))
+	}) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.SlotAborted), actorrt.MapKeys(ctrl.SlotPhase)), func(rtKey string) bool { return (!(ctrl.SlotPhase[rtKey] == 0) || (!(ctrl.SlotAborted[rtKey]))) }) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.SlotPaused), actorrt.MapKeys(ctrl.SlotPhase)), func(rtKey string) bool { return (!(ctrl.SlotPhase[rtKey] == 0) || (!(ctrl.SlotPaused[rtKey]))) }) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.Completed)), func(rtKey string) bool { return (!(ctrl.Completed[rtKey]) || (ctrl.Initialized)) }) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.Completed), actorrt.MapKeys(ctrl.CompletedOwner)), func(rtKey string) bool {
+		return (!(ctrl.Completed[rtKey]) || (actorrt.MapGetDefault(ctrl.CompletedOwner, rtKey, "none") == ctrl.CurrentProcess))
+	}) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.Completed), actorrt.MapKeys(ctrl.CompletedOwner)), func(rtKey string) bool {
+		return (!(!(ctrl.Completed[rtKey])) || (actorrt.MapGetDefault(ctrl.CompletedOwner, rtKey, "none") == "none"))
+	}) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.Completed)), func(rtKey string) bool { return (!(ctrl.Completed[rtKey]) || (ctrl.Initialized)) }) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.Completed), actorrt.MapKeys(ctrl.CompletedOwner)), func(rtKey string) bool {
+		return (!(ctrl.Completed[rtKey]) || (actorrt.MapGetDefault(ctrl.CompletedOwner, rtKey, "none") == ctrl.CurrentProcess))
+	}) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.Completed), actorrt.MapKeys(ctrl.CompletedOwner)), func(rtKey string) bool {
+		return (!(!(ctrl.Completed[rtKey])) || (actorrt.MapGetDefault(ctrl.CompletedOwner, rtKey, "none") == "none"))
+	})) {
 		return errors.New("TaskWorkerActor: invariant Inv_RotatedProcessIsolated violated")
 	}
-	if !(((((len(ctrl.CompletedOrder) <= ctrl.LedgerLimit) && (!(ctrl.Completed["a1"]) || (actorrt.SeqHas(ctrl.CompletedOrder, "a1")))) && (!(ctrl.Completed["a2"]) || (actorrt.SeqHas(ctrl.CompletedOrder, "a2")))) && (!(actorrt.SeqHas(ctrl.CompletedOrder, "a1")) || (ctrl.Completed["a1"]))) && (!(actorrt.SeqHas(ctrl.CompletedOrder, "a2")) || (ctrl.Completed["a2"]))) {
+	if !((len(ctrl.CompletedOrder) <= ctrl.LedgerLimit) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.Completed), ctrl.CompletedOrder), func(rtKey string) bool {
+		return (!(ctrl.Completed[rtKey]) || (actorrt.SeqHas(ctrl.CompletedOrder, rtKey)))
+	}) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.Completed), ctrl.CompletedOrder), func(rtKey string) bool {
+		return (!(ctrl.Completed[rtKey]) || (actorrt.SeqHas(ctrl.CompletedOrder, rtKey)))
+	}) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.Completed), ctrl.CompletedOrder), func(rtKey string) bool {
+		return (!(actorrt.SeqHas(ctrl.CompletedOrder, rtKey)) || (ctrl.Completed[rtKey]))
+	}) && actorrt.SetForAll(actorrt.SetUnion(actorrt.MapKeys(ctrl.Completed), ctrl.CompletedOrder), func(rtKey string) bool {
+		return (!(actorrt.SeqHas(ctrl.CompletedOrder, rtKey)) || (ctrl.Completed[rtKey]))
+	})) {
 		return errors.New("TaskWorkerActor: invariant Inv_CompletedRetentionBounded violated")
 	}
 	return nil
@@ -93,6 +121,21 @@ func NewTaskWorkerActor(cfg turnrt.Config[WorkerStateCtrl, WorkerStateDomain], l
 		}
 	}
 	a := &TaskWorkerActor{}
+	if invariantHook := cfg.InvariantHook; invariantHook != nil {
+		cfg.InvariantHook = func(ctrl WorkerStateCtrl, dom WorkerStateDomain) error {
+			if err := CheckInvariants(ctrl); err != nil {
+				return err
+			}
+			if verifier, ok := any(logic).(interface {
+				VerifyDomainParity(WorkerStateCtrl, WorkerStateDomain) error
+			}); ok {
+				if err := verifier.VerifyDomainParity(ctrl, dom); err != nil {
+					return err
+				}
+			}
+			return invariantHook(ctrl, dom)
+		}
+	}
 	a.logic = logic
 	_, a.transactionalLogic = logic.(TransactionalWorkerStateDomainLogic)
 	a.rt = turnrt.NewMachine(cfg, defaultWorkerStateCtrl(), *new(WorkerStateDomain))

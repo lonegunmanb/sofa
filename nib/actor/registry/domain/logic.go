@@ -206,6 +206,43 @@ func Heartbeat(st *State, req *regtypes.HeartbeatReq, now time.Time) (Verdict, *
 
 // Suspect downgrades a HEALTHY worker to SUSPECT without purging its leases.
 func Suspect(st *State, req *regtypes.ReportSuspectReq, now time.Time) (Verdict, *regtypes.ReportSuspectResp, error) {
+	var snap regtypes.ControlSnapshot
+	if st != nil {
+		snap.DrainEpoch = st.DrainEpoch
+	}
+	proj, resp, err := SuspectWithProjection(st, snap, req, now)
+	if proj.Outcome == regtypes.SuspectMarked {
+		return SuspectMarked, resp, err
+	}
+	return SuspectIgnored, resp, err
+}
+
+// SuspectWithProjection evaluates Suspect and returns the typed projection the
+// generated actor uses to clear a control drain only when the reservation
+// actually targeted the suspect worker.
+func SuspectWithProjection(st *State, snap regtypes.ControlSnapshot, req *regtypes.ReportSuspectReq, now time.Time) (regtypes.SuspectProjection, *regtypes.ReportSuspectResp, error) {
+	if req == nil {
+		return regtypes.SuspectProjection{Outcome: regtypes.SuspectIgnored}, nil, errors.New("registry: report suspect request is nil")
+	}
+	if st == nil {
+		return regtypes.SuspectProjection{Outcome: regtypes.SuspectIgnored}, nil, errors.New("registry: nil state")
+	}
+	processID := strings.TrimSpace(req.ProcessID)
+	before := drainFingerprint(st.ActiveDrain)
+	verdict, resp, err := suspectCore(st, req, now)
+	st.DrainEpoch = snap.DrainEpoch
+	cleared := before != "" && drainFingerprint(st.ActiveDrain) == ""
+	if cleared {
+		st.DrainEpoch = snap.DrainEpoch + 1
+	}
+	proj := regtypes.SuspectProjection{Outcome: regtypes.SuspectIgnored, WorkerID: processID, DrainCleared: cleared}
+	if verdict == SuspectMarked {
+		proj.Outcome = regtypes.SuspectMarked
+	}
+	return proj, resp, err
+}
+
+func suspectCore(st *State, req *regtypes.ReportSuspectReq, now time.Time) (Verdict, *regtypes.ReportSuspectResp, error) {
 	if req == nil {
 		return SuspectIgnored, nil, errors.New("registry: report suspect request is nil")
 	}
@@ -308,6 +345,52 @@ func normalizeTaintRequest(tokens []string) ([]string, error) {
 // Validation happens strictly before any mutation so a rejected request can
 // never leave a half-applied taint set behind.
 func UpdateTaints(st *State, pol Policy, req *regtypes.UpdateTaintsReq, now time.Time) (Verdict, *regtypes.UpdateTaintsResp, error) {
+	var snap regtypes.ControlSnapshot
+	if st != nil {
+		snap.DrainEpoch = st.DrainEpoch
+	}
+	proj, resp, err := UpdateTaintsWithProjection(st, snap, pol, req, now)
+	switch proj.Outcome {
+	case regtypes.TaintsApplied:
+		return TaintsApplied, resp, err
+	case regtypes.TaintsCleared:
+		return TaintsCleared, resp, err
+	default:
+		return TaintsUnchanged, resp, err
+	}
+}
+
+// UpdateTaintsWithProjection evaluates a taint update and returns the typed
+// projection carrying the reconciled drain reservation so the generated actor
+// keeps its control projection in lockstep.
+func UpdateTaintsWithProjection(st *State, snap regtypes.ControlSnapshot, pol Policy, req *regtypes.UpdateTaintsReq, now time.Time) (regtypes.UpdateTaintsProjection, *regtypes.UpdateTaintsResp, error) {
+	before := drainFingerprint(st.ActiveDrain)
+	verdict, resp, err := updateTaintsCore(st, pol, req, now)
+	if st != nil {
+		st.DrainEpoch = snap.DrainEpoch
+		if drainFingerprint(st.ActiveDrain) != before {
+			st.DrainEpoch = snap.DrainEpoch + 1
+		}
+	}
+	proj := regtypes.UpdateTaintsProjection{Outcome: regtypes.TaintsUnchanged}
+	switch verdict {
+	case TaintsApplied:
+		proj.Outcome = regtypes.TaintsApplied
+	case TaintsCleared:
+		proj.Outcome = regtypes.TaintsCleared
+	}
+	if st != nil {
+		if before != "" && st.ActiveDrain == nil {
+			proj.DrainCleared = true
+		} else if st.ActiveDrain != nil && drainFingerprint(st.ActiveDrain) != before {
+			populateDrainProjection(snap, st, &proj.DrainHolderKey, &proj.DrainHolderOwner, &proj.DrainHolderGen)
+			assignDrainGeneration(st, snap, &proj.DrainHolderKey, &proj.DrainHolderGen, 0, "")
+		}
+	}
+	return proj, resp, err
+}
+
+func updateTaintsCore(st *State, pol Policy, req *regtypes.UpdateTaintsReq, now time.Time) (Verdict, *regtypes.UpdateTaintsResp, error) {
 	processID, mode, err := validateTaintUpdateRequest(req)
 	if err != nil {
 		return TaintsUnchanged, nil, err
@@ -992,25 +1075,60 @@ func closeClaim(st *State, pol Policy, leaseKey string, now time.Time) {
 // AdjudicateProbe applies out-of-turn probe outcomes behind the freshness and
 // nonce fences.
 func AdjudicateProbe(st *State, pol Policy, req *regtypes.ReportProbeResultsReq, now time.Time) (Verdict, *regtypes.ReportProbeResultsResp, error) {
+	proj, resp, err := adjudicateProbeCore(st, pol, req, now)
+	switch proj.Outcome {
+	case regtypes.ProbeFailed:
+		return ProbeFailed, resp, err
+	case regtypes.ProbeHealed:
+		return ProbeHealed, resp, err
+	default:
+		return ProbeStale, resp, err
+	}
+}
+
+// AdjudicateProbeWithProjection returns the typed probe projection carrying the
+// affected worker and whether the drain was actually cleared by this probe.
+func AdjudicateProbeWithProjection(st *State, snap regtypes.ControlSnapshot, pol Policy, req *regtypes.ReportProbeResultsReq, now time.Time) (regtypes.ProbeProjection, *regtypes.ReportProbeResultsResp, error) {
+	proj, resp, err := adjudicateProbeCore(st, pol, req, now)
+	if st != nil {
+		st.DrainEpoch = snap.DrainEpoch
+		if proj.DrainCleared {
+			st.DrainEpoch = snap.DrainEpoch + 1
+		}
+	}
+	return proj, resp, err
+}
+
+func adjudicateProbeCore(st *State, pol Policy, req *regtypes.ReportProbeResultsReq, now time.Time) (regtypes.ProbeProjection, *regtypes.ReportProbeResultsResp, error) {
 	if req == nil {
-		return ProbeStale, nil, errors.New("registry: report probe results request is nil")
+		return regtypes.ProbeProjection{Outcome: regtypes.ProbeStale}, nil, errors.New("registry: report probe results request is nil")
 	}
 	pol = pol.Normalized()
 	ensureMaps(st)
-	verdict := ProbeStale
+	drainBefore := drainFingerprint(st.ActiveDrain)
+	verdict := regtypes.ProbeStale
+	workerID := ""
 	deadProcesses := 0
 	for _, item := range req.Results {
 		mutated, becameDead := applyProbeOutcome(st, pol, item, true, now)
 		if becameDead {
 			deadProcesses++
-			verdict = ProbeFailed
+			verdict = regtypes.ProbeFailed
+			if workerID == "" {
+				workerID = strings.TrimSpace(item.ProcessID)
+			}
 			continue
 		}
-		if mutated && verdict != ProbeFailed {
-			verdict = ProbeHealed
+		if mutated && verdict != regtypes.ProbeFailed {
+			verdict = regtypes.ProbeHealed
+			if workerID == "" {
+				workerID = strings.TrimSpace(item.ProcessID)
+			}
 		}
 	}
-	return verdict, &regtypes.ReportProbeResultsResp{DeadProcesses: deadProcesses}, nil
+	proj := regtypes.ProbeProjection{Outcome: verdict, WorkerID: workerID}
+	proj.DrainCleared = drainBefore != "" && drainFingerprint(st.ActiveDrain) == ""
+	return proj, &regtypes.ReportProbeResultsResp{DeadProcesses: deadProcesses}, nil
 }
 
 // applyProbeOutcome applies one probe outcome to a SUSPECT record, enforcing the
@@ -1071,8 +1189,30 @@ func applyProbeOutcome(st *State, pol Policy, item regtypes.ProbeResultItem, req
 // actor must probe out of turn and reports SweepApplied when the reservation was
 // closed by this sweep.
 func Sweep(st *State, pol Policy, epoch uint64, now time.Time) (Verdict, bool) {
+	proj, hasTargets := sweepCore(st, pol, epoch, now)
+	if proj.Outcome == regtypes.SweepApplied || proj.Outcome == regtypes.SweepPruned {
+		return SweepApplied, hasTargets
+	}
+	return SweepSkipped, hasTargets
+}
+
+// SweepWithProjection returns the typed post-sweep projection separating
+// issuance/retired-owner cleanup from an actual drain mutation.
+func SweepWithProjection(st *State, snap regtypes.ControlSnapshot, pol Policy, epoch uint64, now time.Time) (regtypes.SweepProjection, bool) {
+	proj, hasTargets := sweepCore(st, pol, epoch, now)
+	if st != nil {
+		st.DrainEpoch = snap.DrainEpoch
+		if proj.Outcome == regtypes.SweepApplied {
+			st.DrainEpoch = snap.DrainEpoch + 1
+		}
+	}
+	return proj, hasTargets
+}
+
+func sweepCore(st *State, pol Policy, epoch uint64, now time.Time) (regtypes.SweepProjection, bool) {
 	pol = pol.Normalized()
 	ensureMaps(st)
+	drainBefore := drainFingerprint(st.ActiveDrain)
 	// Prune BEFORE status marking so a record that becomes DEAD in this same
 	// sweep can never be evicted by the retention pass it just triggered.
 	pruneDeadRecords(st, now)
@@ -1113,20 +1253,121 @@ func Sweep(st *State, pol Policy, epoch uint64, now time.Time) (Verdict, bool) {
 	// The sweep is the authoritative expiry tick for the drain reservation and the
 	// ClosedClaims tombstones. Queued claims themselves never expire by time: a claim
 	// that legally entered PendingQueue waits as long as GPU capacity takes.
-	drainBefore := st.ActiveDrain != nil
 	prunePendingClaims(st, pol, now)
 	pruneClosedClaims(st, now, pol.ClosedClaimTTL)
-	if pruneClaimIssuances(st, now) {
-		return SweepApplied, len(targets) > 0
-	}
+	pruned, collectOwner := pruneClaimIssuancesForSweep(st, now)
 	if epoch != 0 && st.ActiveDrain != nil && st.ActiveDrain.ReservedAt.IsZero() {
 		// A reminder generation cannot outlive the reservation it was armed for.
 		clearDrainFor(st, st.ActiveDrain.LeaseKey, "")
 	}
-	if drainBefore && st.ActiveDrain == nil {
-		return SweepApplied, len(targets) > 0
+	drainCleared := drainBefore != "" && drainFingerprint(st.ActiveDrain) == ""
+	proj := regtypes.SweepProjection{Outcome: regtypes.SweepSkipped, OwnerKey: collectOwner}
+	switch {
+	case drainCleared:
+		proj.Outcome = regtypes.SweepApplied
+	case pruned || collectOwner != "":
+		proj.Outcome = regtypes.SweepPruned
 	}
-	return SweepSkipped, len(targets) > 0
+	return proj, len(targets) > 0
+}
+
+// pruneClaimIssuancesForSweep prunes expired issuance evidence and, when a
+// retired fence was its owner's last evidence, reports that owner so control
+// can delete the matching OwnerActiveGen entry in the same transition.
+func pruneClaimIssuancesForSweep(st *State, now time.Time) (bool, string) {
+	if len(st.ClaimIssuances) == 0 {
+		return false, ""
+	}
+	expiredRetired := expiredRetiredIssuances(st, now)
+	collectOwner, deferOwners := sweepOwnerCollectionTargets(st, expiredRetired, now)
+	pruned := pruneExpiredIssuanceFences(st, now, deferOwners)
+	if !pruned {
+		return false, ""
+	}
+	compactClaimIssuanceOrder(st)
+	return true, collectOwner
+}
+
+func expiredRetiredIssuances(st *State, now time.Time) map[string][]string {
+	expiredRetired := make(map[string][]string)
+	for key, fence := range st.ClaimIssuances {
+		if claimIssuanceRelevant(fence, now) || fence.RetiredAt.IsZero() {
+			continue
+		}
+		if owner := OwnerScopeKeyFor(fence.OwnerNamespace, fence.OwnerKind, fence.RunID, fence.NodeAddr); owner != "" {
+			expiredRetired[owner] = append(expiredRetired[owner], key)
+		}
+	}
+	return expiredRetired
+}
+
+func sweepOwnerCollectionTargets(st *State, expiredRetired map[string][]string, now time.Time) (string, map[string]struct{}) {
+	collectOwner := ""
+	owners := make([]string, 0, len(expiredRetired))
+	for owner := range expiredRetired {
+		if ownerHasOtherEvidence(st, owner, now) {
+			continue
+		}
+		owners = append(owners, owner)
+	}
+	sort.Strings(owners)
+	if len(owners) > 0 {
+		collectOwner = owners[0]
+	}
+	deferOwners := make(map[string]struct{})
+	for owner := range expiredRetired {
+		if owner != collectOwner && !ownerHasOtherEvidence(st, owner, now) {
+			deferOwners[owner] = struct{}{}
+		}
+	}
+	return collectOwner, deferOwners
+}
+
+func pruneExpiredIssuanceFences(st *State, now time.Time, deferOwners map[string]struct{}) bool {
+	pruned := false
+	for key, fence := range st.ClaimIssuances {
+		if claimIssuanceRelevant(fence, now) {
+			continue
+		}
+		if owner := OwnerScopeKeyFor(fence.OwnerNamespace, fence.OwnerKind, fence.RunID, fence.NodeAddr); owner != "" {
+			if _, deferIt := deferOwners[owner]; deferIt {
+				continue
+			}
+		}
+		delete(st.ClaimIssuances, key)
+		pruned = true
+	}
+	return pruned
+}
+
+func compactClaimIssuanceOrder(st *State) {
+	kept := st.ClaimIssuanceOrder[:0]
+	for _, key := range st.ClaimIssuanceOrder {
+		if _, ok := st.ClaimIssuances[key]; ok {
+			kept = append(kept, key)
+		}
+	}
+	st.ClaimIssuanceOrder = kept
+}
+
+func ownerHasOtherEvidence(st *State, owner string, now time.Time) bool {
+	for _, lease := range st.Leases {
+		if OwnerScopeKeyFor(lease.OwnerNamespace, lease.OwnerKind, lease.RunID, lease.NodeAddr) == owner {
+			return true
+		}
+	}
+	for _, fence := range st.ClaimIssuances {
+		if fence.RetiredAt.IsZero() {
+			continue
+		}
+		if !claimIssuanceRelevant(fence, now) {
+			continue
+		}
+		if OwnerScopeKeyFor(fence.OwnerNamespace, fence.OwnerKind, fence.RunID, fence.NodeAddr) == owner {
+			return true
+		}
+	}
+	return false
 }
 
 // Reconcile applies the load-time repairs the legacy actor performed on every

@@ -399,7 +399,10 @@ func TestRegistryCtrl_UpgradeIdempotentG3DoesNotEvictQueuedG4(t *testing.T) {
 	g4 := stage15Claim(t, rig, "taskA|g4|a1|c1", "run1", "nodeA")
 	require.True(t, g4.Pending)
 	before := controlSnapshot(t, rig.sm)
-	require.Equal(t, uint64(1), before.OwnerPendingGen[owner])
+	// The load-time legacy upgrade repairs g3's missing active generation to 1,
+	// so g4's pending generation must be strictly newer (2).
+	require.Equal(t, uint64(1), before.OwnerActiveGen[owner])
+	require.Equal(t, uint64(2), before.OwnerPendingGen[owner])
 	require.Equal(t, "taskA|g4|a1|c1", before.DrainHolder)
 
 	retry := stage15Claim(t, rig, "taskA|g3|a1|c1", "run1", "nodeA")

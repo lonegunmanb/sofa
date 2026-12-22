@@ -114,6 +114,9 @@ func NewProcessRegistryActor(opts Options) *ProcessRegistryActor {
 			}
 			return logic.VerifyDomainParity(ctrl, dom)
 		},
+		OnLoad: func(ctrl *RegistryCtrl, dom *RegistryDomain) error {
+			return logic.UpgradeLegacyRegistryControl(ctrl, dom)
+		},
 	}
 	a.rt = actorrt.NewRuntime[RegistryCtrl, RegistryDomain]("", cfg)
 	return a
