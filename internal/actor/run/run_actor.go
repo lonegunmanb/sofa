@@ -26,6 +26,7 @@ import (
 
 	"github.com/dapr/go-sdk/actor"
 	daprclient "github.com/dapr/go-sdk/client"
+	"github.com/google/uuid"
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/lonegunmanb/golden"
@@ -37,11 +38,14 @@ import (
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/provider"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	coresession "github.com/lonegunmanb/sofa/internal/session"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/relay"
+	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/checkpoint"
 	"github.com/lonegunmanb/sofa/nib/daprhost"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	mcppkg "github.com/lonegunmanb/sofa/nib/mcp"
@@ -311,6 +315,36 @@ type nodeStateRecord struct {
 	// halves the generated actor emits after confirmation. Both are idempotent.
 	PublicationMergeReleased      bool `json:"publication_merge_released,omitempty"`
 	PublicationDownstreamReleased bool `json:"publication_downstream_released,omitempty"`
+	// WorkerMaxQCRounds caches the configured QC round budget from the last dispatch so a
+	// checkpoint-preserving resume can reset to the full configured budget.
+	WorkerMaxQCRounds int `json:"worker_max_qc_rounds,omitempty"`
+	// Resume* fields carry the transient checkpoint + QC-reset context of a FAILED-node resume
+	// bound to ResumeGeneration until that generation's nib dispatch accepts it.
+	ResumeGeneration        uint64                      `json:"resume_generation,omitempty"`
+	ResumeCheckpointSeq     uint64                      `json:"resume_checkpoint_seq,omitempty"`
+	ResumeCheckpointDigest  string                      `json:"resume_checkpoint_digest,omitempty"`
+	ResumeCheckpointBlobKey string                      `json:"resume_checkpoint_blob_key,omitempty"`
+	ResumeResetQCRounds     bool                        `json:"resume_reset_qc_rounds,omitempty"`
+	ResumeQCRoundBudget     int                         `json:"resume_qc_round_budget,omitempty"`
+	ResumeGuidance          string                      `json:"resume_guidance,omitempty"`
+	ResumeGuidanceID        string                      `json:"resume_guidance_id,omitempty"`
+	ResumeGuidanceSource    session.CallerSource        `json:"resume_guidance_source,omitempty"`
+	ResumeConversation      []session.ConversationEntry `json:"resume_conversation,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	ResumeNextTimelineSeq   uint64                      `json:"resume_next_timeline_seq,omitempty"`
+	ResumeConsumedQCRound   int                         `json:"resume_consumed_qc_round,omitempty"`
+	// InheritedCheckpoint retains the last validated checkpoint across resumes until a newer
+	// completed checkpoint supersedes it, and is cleared only by a deliberate full rerun.
+	InheritedCheckpointSeq     uint64 `json:"inherited_checkpoint_seq,omitempty"`
+	InheritedCheckpointDigest  string `json:"inherited_checkpoint_digest,omitempty"`
+	InheritedCheckpointBlobKey string `json:"inherited_checkpoint_blob_key,omitempty"`
+	// LastResume* is the durable accepted resume projection used for idempotent retries and the
+	// control-plane board reconciliation.
+	LastResumeGeneration      uint64               `json:"last_resume_generation,omitempty"`
+	LastResumeQCRoundBudget   int                  `json:"last_resume_qc_round_budget,omitempty"`
+	LastResumeCheckpointRef   string               `json:"last_resume_checkpoint_ref,omitempty"`
+	LastResumeGuidanceID      string               `json:"last_resume_guidance_id,omitempty"`
+	LastResumeGuidanceSource  session.CallerSource `json:"last_resume_guidance_source,omitempty"`
+	LastResumeGuidanceMessage string               `json:"last_resume_guidance_message,omitempty"`
 }
 
 type persistedRunState struct {
@@ -3314,6 +3348,35 @@ func foldDispatchAcceptedLocked(rec *nodeStateRecord, act dispatchNodeAction, ou
 	// while the RPC was in flight must never regress.
 	applyDispatchStatusLocked(rec, out.resp)
 	rec.ErrorMessage = ""
+	clearTransientResumeFields(rec)
+}
+
+func clearTransientResumeFields(rec *nodeStateRecord) {
+	rec.ResumeGeneration = 0
+	rec.ResumeCheckpointSeq = 0
+	rec.ResumeCheckpointDigest = ""
+	rec.ResumeCheckpointBlobKey = ""
+	rec.ResumeResetQCRounds = false
+	rec.ResumeQCRoundBudget = 0
+	rec.ResumeGuidance = ""
+	rec.ResumeGuidanceID = ""
+	rec.ResumeGuidanceSource = session.CallerSource{}
+	rec.ResumeConversation = nil
+	rec.ResumeNextTimelineSeq = 0
+	rec.ResumeConsumedQCRound = 0
+}
+
+func clearResumeLineageFields(rec *nodeStateRecord) {
+	clearTransientResumeFields(rec)
+	rec.InheritedCheckpointSeq = 0
+	rec.InheritedCheckpointDigest = ""
+	rec.InheritedCheckpointBlobKey = ""
+	rec.LastResumeGeneration = 0
+	rec.LastResumeQCRoundBudget = 0
+	rec.LastResumeCheckpointRef = ""
+	rec.LastResumeGuidanceID = ""
+	rec.LastResumeGuidanceSource = session.CallerSource{}
+	rec.LastResumeGuidanceMessage = ""
 }
 
 // invalidateNibTaskIdentityLocked abandons a nib identity nib confirmed was never created.
@@ -6067,6 +6130,7 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 	if err != nil {
 		return false, err
 	}
+	rec.WorkerMaxQCRounds = workerMaxQCRoundsFromRaw(mat.Raw)
 	if a.opts.TaskDispatcher != nil && !rec.BaseAnchorPublished {
 		// Async anchor publication is outstanding: cloning from an unpublished `sofa/base` ref
 		// would let a forced source rewrite break the very retry the anchor defends.
@@ -6283,11 +6347,31 @@ func (a *RunActor) newWorkerDispatchAction(
 			WatchdogCheckInterval: st.WatchdogCheckInterval,
 		},
 	}
+	applyResumeDispatchFields(action.req, rec, generation)
 	if prepareNibWorkerResume(rec, &action) {
 		return action
 	}
 	rec.SubmitUnconfirmed = true
 	return action
+}
+
+// applyResumeDispatchFields copies transient checkpoint-resume context only into the generation
+// that accepted it, so a full rerun or a later generation can never inherit stale overrides.
+func applyResumeDispatchFields(req *StartOrResumeReq, rec *nodeStateRecord, generation uint64) {
+	if req == nil || rec == nil || rec.ResumeGeneration == 0 || rec.ResumeGeneration != generation {
+		return
+	}
+	req.ResumeCheckpointSeq = rec.ResumeCheckpointSeq
+	req.ResumeCheckpointDigest = rec.ResumeCheckpointDigest
+	req.ResumeCheckpointBlobKey = rec.ResumeCheckpointBlobKey
+	req.ResetQCRounds = rec.ResumeResetQCRounds
+	req.QCRoundBudget = rec.ResumeQCRoundBudget
+	req.ResumeGuidance = rec.ResumeGuidance
+	req.ResumeGuidanceID = rec.ResumeGuidanceID
+	req.ResumeGuidanceSource = rec.ResumeGuidanceSource
+	req.ResumeConversation = append([]session.ConversationEntry(nil), rec.ResumeConversation...)
+	req.ResumeNextTimelineSeq = rec.ResumeNextTimelineSeq
+	req.ResumeConsumedQCRound = rec.ResumeConsumedQCRound
 }
 
 // prepareNibWorkerIdentity persists the deterministic dispatch identity before the turn unlocks
@@ -8832,6 +8916,490 @@ func (a *RunActor) invalidateMissingNibTask(ctx context.Context, canon string, r
 	return a.saveStateLocked(ctx, cur)
 }
 
+// ResumeFailedNode resumes one FAILED worker node from its latest persisted checkpoint without
+// rewriting its epoch lineage back to upstream. It allocates a new nib task generation, resets
+// the QC round budget, and optionally carries an operator guidance message to the first turn.
+func (a *RunActor) ResumeFailedNode(ctx context.Context, req *ResumeFailedNodeReq) (*ResumeFailedNodeResp, error) {
+	addr, resetQCRounds, badResp := parseResumeFailedNodeReq(req)
+	if badResp != nil {
+		return badResp, nil
+	}
+	prior, badResp, err := a.loadResumeFailedNodePrior(ctx, addr, req)
+	if err != nil || badResp != nil {
+		return badResp, err
+	}
+	if prior.acceptedResp != nil {
+		return prior.acceptedResp, nil
+	}
+	guidance := buildResumeGuidanceInput(req)
+	checkpoint, badResp, err := a.validateResumeCheckpoint(ctx, prior, addr)
+	if err != nil || badResp != nil {
+		return badResp, err
+	}
+	cur, rec, badResp, err := a.prepareResumeFailedNode(ctx, addr, prior, checkpoint, resetQCRounds, req.ExtraQCRounds, guidance)
+	if err != nil || badResp != nil {
+		return badResp, err
+	}
+	a.syncOperatorAndEvents(ctx, cur)
+	a.publishNodeStateEvent(ctx, cur.RunID, rec, StatusQueuedSlot, prior.status, prior.errMessage, "")
+	return a.finishResumeFailedNode(ctx, cur, addr, checkpoint, nibNodeGeneration(rec), rec.ResumeQCRoundBudget, rec.ResumeGuidanceID)
+}
+
+type resumeGuidanceInput struct {
+	id              string
+	source          session.CallerSource
+	message         string
+	conversation    []session.ConversationEntry
+	nextTimelineSeq uint64
+}
+
+func buildResumeGuidanceInput(req *ResumeFailedNodeReq) resumeGuidanceInput {
+	message := strings.TrimSpace(req.Message)
+	id := strings.TrimSpace(req.GuidanceID)
+	if message != "" && id == "" {
+		id = uuid.NewString()
+	}
+	source := req.Source.Normalize()
+	if source.Kind == "" {
+		source = session.CallerSource{Kind: session.CallerKindHuman}
+	}
+	return resumeGuidanceInput{
+		id:              id,
+		source:          source,
+		message:         message,
+		conversation:    append([]session.ConversationEntry(nil), req.BoardConversation...),
+		nextTimelineSeq: req.BoardNextTimelineSeq,
+	}
+}
+
+type resumeFailedNodePrior struct {
+	taskID            string
+	generation        uint64
+	status            NodeStatus
+	errMessage        string
+	workerMaxQCRounds int
+	inheritedSeq      uint64
+	inheritedDigest   string
+	inheritedBlobKey  string
+	acceptedResp      *ResumeFailedNodeResp
+}
+
+func parseResumeFailedNodeReq(req *ResumeFailedNodeReq) (string, bool, *ResumeFailedNodeResp) {
+	if req == nil || strings.TrimSpace(req.NodeAddr) == "" {
+		return "", false, &ResumeFailedNodeResp{Accepted: false, ErrorCode: ErrCodeInvalidInput, ErrorMessage: "node_addr is required"}
+	}
+	if req.ExtraQCRounds < 0 {
+		return "", false, &ResumeFailedNodeResp{Accepted: false, ErrorCode: ErrCodeInvalidInput, ErrorMessage: "extra_qc_rounds must be >= 0"}
+	}
+	resetQCRounds := true
+	if req.ResetQCRounds != nil {
+		resetQCRounds = *req.ResetQCRounds
+	}
+	return strings.TrimSpace(req.NodeAddr), resetQCRounds, nil
+}
+
+func (a *RunActor) loadResumeFailedNodePrior(ctx context.Context, addr string, req *ResumeFailedNodeReq) (resumeFailedNodePrior, *ResumeFailedNodeResp, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return resumeFailedNodePrior{}, nil, err
+	}
+	if !exists {
+		return resumeFailedNodePrior{}, &ResumeFailedNodeResp{Accepted: false, RunStatus: RunStatusFailed, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+	}
+	if badResp := resumeFailedStateConflictResp(st.Status); badResp != nil {
+		return resumeFailedNodePrior{}, badResp, nil
+	}
+	rec, ok := st.Nodes[addr]
+	if !ok {
+		return resumeFailedNodePrior{}, &ResumeFailedNodeResp{Accepted: false, RunStatus: st.Status, ErrorCode: ErrCodeNotFound, ErrorMessage: fmt.Sprintf("node %q not found", addr)}, nil
+	}
+	if accepted := acceptedResumeRetryResp(addr, rec, st, req); accepted != nil {
+		return resumeFailedNodePrior{acceptedResp: accepted}, nil, nil
+	}
+	if badResp := resumeFailedNodeGuardResp(addr, rec, st.Status, st.ManualPaused); badResp != nil {
+		return resumeFailedNodePrior{}, badResp, nil
+	}
+	return resumeFailedNodePrior{
+		taskID:            rec.TaskID,
+		generation:        nibNodeGeneration(rec),
+		status:            rec.Status,
+		errMessage:        rec.ErrorMessage,
+		workerMaxQCRounds: rec.WorkerMaxQCRounds,
+		inheritedSeq:      rec.InheritedCheckpointSeq,
+		inheritedDigest:   rec.InheritedCheckpointDigest,
+		inheritedBlobKey:  rec.InheritedCheckpointBlobKey,
+	}, nil, nil
+}
+
+func acceptedResumeRetryResp(addr string, rec *nodeStateRecord, st persistedRunState, req *ResumeFailedNodeReq) *ResumeFailedNodeResp {
+	if rec == nil || rec.Status == StatusFailed || st.ManualPaused {
+		return nil
+	}
+	message := strings.TrimSpace(req.Message)
+	if message == "" || rec.LastResumeGuidanceID == "" ||
+		rec.LastResumeGeneration != nibNodeGeneration(rec) ||
+		message != strings.TrimSpace(rec.LastResumeGuidanceMessage) {
+		return nil
+	}
+	return &ResumeFailedNodeResp{
+		Accepted:      true,
+		RunID:         st.RunID,
+		NodeAddr:      addr,
+		Status:        StatusQueuedSlot,
+		Generation:    nibNodeGeneration(rec),
+		QCRoundBudget: rec.LastResumeQCRoundBudget,
+		GuidanceID:    rec.LastResumeGuidanceID,
+		CheckpointRef: rec.LastResumeCheckpointRef,
+		RunStatus:     st.Status,
+	}
+}
+
+func (a *RunActor) prepareResumeFailedNode(ctx context.Context, addr string, prior resumeFailedNodePrior, checkpoint resumeCheckpointRef, resetQCRounds bool, extraQCRounds int, guidance resumeGuidanceInput) (persistedRunState, *nodeStateRecord, *ResumeFailedNodeResp, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	cur, exists, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return persistedRunState{}, nil, nil, err
+	}
+	if !exists {
+		return persistedRunState{}, nil, &ResumeFailedNodeResp{Accepted: false, RunStatus: RunStatusFailed, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+	}
+	if badResp := resumeFailedStateConflictResp(cur.Status); badResp != nil {
+		return persistedRunState{}, nil, badResp, nil
+	}
+	rec, ok := cur.Nodes[addr]
+	if !ok {
+		return persistedRunState{}, nil, &ResumeFailedNodeResp{Accepted: false, RunStatus: cur.Status, ErrorCode: ErrCodeNotFound, ErrorMessage: fmt.Sprintf("node %q not found", addr)}, nil
+	}
+	if badResp := resumeFailedNodeGuardResp(addr, rec, cur.Status, cur.ManualPaused); badResp != nil {
+		return persistedRunState{}, nil, badResp, nil
+	}
+	if rec.TaskID != prior.taskID || nibNodeGeneration(rec) != prior.generation {
+		return persistedRunState{}, nil, &ResumeFailedNodeResp{Accepted: false, RunStatus: cur.Status, Status: rec.Status, ErrorCode: ErrCodeConflict, ErrorMessage: "node state changed while preparing resume"}, nil
+	}
+	baseBudget := checkpoint.BaseQCRoundBudget
+	if baseBudget <= 0 {
+		baseBudget = rec.WorkerMaxQCRounds
+	}
+	if baseBudget <= 0 {
+		baseBudget = workerMaxQCRoundsFromRaw(nil)
+	}
+	qcRoundBudget := 0
+	if resetQCRounds || extraQCRounds > 0 {
+		qcRoundBudget = baseBudget + extraQCRounds
+	}
+	consumedRound := 0
+	if !resetQCRounds {
+		consumedRound = checkpoint.ConsumedQCRound
+	}
+	bumpNibTaskGenerationIfOwned(rec)
+	// Reconcile only dispatches PENDING workers; it transitions this node to QUEUED_SLOT when
+	// the fresh generation is submitted. The run event below still announces QUEUED_SLOT so the
+	// dashboard updates immediately.
+	rec.Status = StatusPending
+	rec.CurrentEpoch++
+	rec.ErrorMessage = ""
+	rec.ResumeGeneration = nibNodeGeneration(rec)
+	rec.ResumeCheckpointSeq = checkpoint.Seq
+	rec.ResumeCheckpointDigest = checkpoint.Digest
+	rec.ResumeCheckpointBlobKey = checkpoint.BlobKey
+	rec.ResumeResetQCRounds = resetQCRounds
+	rec.ResumeQCRoundBudget = qcRoundBudget
+	rec.ResumeGuidance = guidance.message
+	rec.ResumeGuidanceID = guidance.id
+	rec.ResumeGuidanceSource = guidance.source
+	rec.ResumeConversation = append([]session.ConversationEntry(nil), guidance.conversation...)
+	rec.ResumeNextTimelineSeq = guidance.nextTimelineSeq
+	rec.ResumeConsumedQCRound = consumedRound
+	rec.InheritedCheckpointSeq = checkpoint.Seq
+	rec.InheritedCheckpointDigest = checkpoint.Digest
+	rec.InheritedCheckpointBlobKey = checkpoint.BlobKey
+	rec.LastResumeGeneration = nibNodeGeneration(rec)
+	rec.LastResumeQCRoundBudget = qcRoundBudget
+	rec.LastResumeCheckpointRef = checkpoint.BlobKey
+	rec.LastResumeGuidanceID = guidance.id
+	rec.LastResumeGuidanceSource = guidance.source
+	rec.LastResumeGuidanceMessage = guidance.message
+	cur.Status = RunStatusRunning
+	cur.ErrorMessage = ""
+	if err := a.saveStateLocked(ctx, cur); err != nil {
+		return persistedRunState{}, nil, nil, err
+	}
+	return cur, rec, nil, nil
+}
+
+func resumeFailedStateConflictResp(status RunStatus) *ResumeFailedNodeResp {
+	if status != RunStatusDeleting && status != RunStatusDeleted {
+		return nil
+	}
+	return &ResumeFailedNodeResp{
+		Accepted:     false,
+		RunStatus:    status,
+		ErrorCode:    ErrCodeConflict,
+		ErrorMessage: fmt.Sprintf("cannot resume a node of a run in state %s", status),
+	}
+}
+
+func resumeFailedNodeGuardResp(addr string, rec *nodeStateRecord, runStatus RunStatus, manualPaused bool) *ResumeFailedNodeResp {
+	if rec == nil {
+		return &ResumeFailedNodeResp{Accepted: false, RunStatus: runStatus, ErrorCode: ErrCodeNotFound, ErrorMessage: fmt.Sprintf("node %q not found", addr)}
+	}
+	if manualPaused {
+		return &ResumeFailedNodeResp{
+			Accepted:     false,
+			RunStatus:    runStatus,
+			Status:       rec.Status,
+			ErrorCode:    ErrCodeConflict,
+			ErrorMessage: "run is manually paused; resume it before resuming a failed node",
+		}
+	}
+	if rec.Status != StatusFailed {
+		return &ResumeFailedNodeResp{
+			Accepted:     false,
+			RunStatus:    runStatus,
+			Status:       rec.Status,
+			ErrorCode:    ErrCodeConflict,
+			ErrorMessage: fmt.Sprintf("node %s is %s, only FAILED nodes can be resumed", addr, rec.Status),
+		}
+	}
+	if !isResumableWorkerKind(rec.Kind) {
+		return &ResumeFailedNodeResp{
+			Accepted:     false,
+			RunStatus:    runStatus,
+			Status:       rec.Status,
+			ErrorCode:    ErrCodeConflict,
+			ErrorMessage: fmt.Sprintf("node %s of kind %s is not a worker node", addr, rec.Kind),
+		}
+	}
+	return nil
+}
+
+func isResumableWorkerKind(kind string) bool {
+	switch strings.TrimSpace(kind) {
+	case "", "worker", "dynamic_worker", "serialized_worker":
+		return true
+	default:
+		return false
+	}
+}
+
+type resumeCheckpointRef struct {
+	Seq               uint64
+	Digest            string
+	BlobKey           string
+	ConsumedQCRound   int
+	BaseQCRoundBudget int
+}
+
+type resumeCheckpointCandidate struct {
+	Seq     uint64
+	Digest  string
+	BlobKey string
+}
+
+const maxResumeCheckpointBlobBytes = 4 << 20
+
+func (a *RunActor) validateResumeCheckpoint(ctx context.Context, prior resumeFailedNodePrior, addr string) (resumeCheckpointRef, *ResumeFailedNodeResp, error) {
+	noCheckpoint := func(cause string) *ResumeFailedNodeResp {
+		msg := fmt.Sprintf("node %s has no valid checkpoint to resume from; use full rerun instead", addr)
+		if cause != "" {
+			msg = msg + ": " + cause
+		}
+		return &ResumeFailedNodeResp{
+			Accepted:     false,
+			RunStatus:    RunStatusFailed,
+			Status:       prior.status,
+			ErrorCode:    ErrCodeNoCheckpoint,
+			ErrorMessage: msg,
+		}
+	}
+	bridge := a.nibBridge()
+	if bridge == nil || strings.TrimSpace(prior.taskID) == "" {
+		return resumeCheckpointRef{}, noCheckpoint("node has no persisted nib task"), nil
+	}
+	snapshot, err := bridge.GetTask(ctx, prior.taskID, prior.generation)
+	if err != nil {
+		return resumeCheckpointRef{}, nil, fmt.Errorf("%w: task lookup failed: %w", ErrResumeLookupTransient, err)
+	}
+	if snapshot == nil || !snapshot.Found {
+		return resumeCheckpointRef{}, noCheckpoint("node has no persisted nib task"), nil
+	}
+	candidates := resumeCheckpointCandidates(snapshot, prior)
+	if len(candidates) == 0 {
+		return resumeCheckpointRef{}, noCheckpoint("no checkpoint reference recorded"), nil
+	}
+	lastCause := ""
+	for _, candidate := range candidates {
+		ref, valid, cause, readErr := validateResumeCheckpointCandidate(ctx, a.opts.BlobStore, candidate)
+		if readErr != nil {
+			return resumeCheckpointRef{}, nil, readErr
+		}
+		if valid {
+			ref.BaseQCRoundBudget = resumeConfiguredQCRoundBudget(prior.workerMaxQCRounds, snapshot)
+			return ref, nil, nil
+		}
+		lastCause = cause
+	}
+	return resumeCheckpointRef{}, noCheckpoint(lastCause), nil
+}
+
+func resumeCheckpointCandidates(snapshot *task.GetTaskResp, prior resumeFailedNodePrior) []resumeCheckpointCandidate {
+	out := make([]resumeCheckpointCandidate, 0, len(snapshot.CheckpointHistory)+2)
+	seen := make(map[string]struct{}, len(snapshot.CheckpointHistory)+2)
+	add := func(seq uint64, digest, blobKey string) {
+		digest = strings.TrimSpace(digest)
+		blobKey = strings.TrimSpace(blobKey)
+		if blobKey == "" || digest == "" {
+			return
+		}
+		key := blobKey + "|" + digest
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, resumeCheckpointCandidate{Seq: seq, Digest: digest, BlobKey: blobKey})
+	}
+	add(snapshot.CheckpointSeq, snapshot.CheckpointDigest, snapshot.CheckpointBlobKey)
+	history := append([]task.CheckpointRef(nil), snapshot.CheckpointHistory...)
+	sort.SliceStable(history, func(i, j int) bool { return history[i].Seq > history[j].Seq })
+	for _, ref := range history {
+		add(ref.Seq, ref.OutcomeDigest, ref.BlobKey)
+	}
+	add(prior.inheritedSeq, prior.inheritedDigest, prior.inheritedBlobKey)
+	return out
+}
+
+func validateResumeCheckpointCandidate(ctx context.Context, store blob.Store, candidate resumeCheckpointCandidate) (resumeCheckpointRef, bool, string, error) {
+	key := strings.TrimSpace(candidate.BlobKey)
+	digest := strings.TrimSpace(candidate.Digest)
+	if key == "" || digest == "" {
+		return resumeCheckpointRef{}, false, "checkpoint blob reference is incomplete", nil
+	}
+	ref := resumeCheckpointRef{Seq: candidate.Seq, Digest: digest, BlobKey: key}
+	if store == nil {
+		return ref, true, "", nil
+	}
+	reader, _, err := store.Get(ctx, key, digest)
+	if err != nil {
+		if errors.Is(err, blob.ErrNotFound) || errors.Is(err, blob.ErrDigestMismatch) {
+			return resumeCheckpointRef{}, false, "checkpoint blob is missing or corrupt", nil
+		}
+		return resumeCheckpointRef{}, false, "", fmt.Errorf("%w: checkpoint blob lookup failed: %w", ErrResumeLookupTransient, err)
+	}
+	data, readErr := io.ReadAll(io.LimitReader(reader, maxResumeCheckpointBlobBytes+1))
+	_ = reader.Close()
+	if readErr != nil {
+		if errors.Is(readErr, blob.ErrNotFound) || errors.Is(readErr, blob.ErrDigestMismatch) {
+			return resumeCheckpointRef{}, false, "checkpoint blob is missing or corrupt", nil
+		}
+		return resumeCheckpointRef{}, false, "", fmt.Errorf("%w: checkpoint blob read failed: %w", ErrResumeLookupTransient, readErr)
+	}
+	if len(data) > maxResumeCheckpointBlobBytes {
+		return resumeCheckpointRef{}, false, "checkpoint blob exceeds size limit", nil
+	}
+	var marker struct {
+		Kind string `json:"kind"`
+	}
+	if err := json.Unmarshal(data, &marker); err == nil && strings.TrimSpace(marker.Kind) != "" {
+		return resumeCheckpointRef{}, false, "latest checkpoint reference is a worker lifecycle marker", nil
+	}
+	var record checkpoint.CheckpointRecord
+	if parseErr := json.Unmarshal(data, &record); parseErr == nil {
+		if record.Seq == 0 || record.Status != checkpoint.StatusComplete {
+			return resumeCheckpointRef{}, false, "checkpoint record is not a completed checkpoint", nil
+		}
+		// The task watermark is the worker's per-generation nib checkpoint sequence, which resets
+		// when a new generation starts. The decoded record's ordinal is authoritative across resumes.
+		ref.Seq = record.Seq
+		if consumed, ok := coresession.QCLedgerSnapshotCurrentRound(record.QCLedgerSnapshot); ok {
+			ref.ConsumedQCRound = consumed
+		}
+		return ref, true, "", nil
+	}
+	return resumeCheckpointRef{}, false, "checkpoint blob is unreadable", nil
+}
+
+func resumeConfiguredQCRoundBudget(cached int, snapshot *task.GetTaskResp) int {
+	if cached > 0 {
+		return cached
+	}
+	if snapshot != nil {
+		if payload, err := runner.DecodeSofaWorkerTaskPayload(snapshot.Spec.Payload); err == nil &&
+			payload.Worker.QC != nil && payload.Worker.QC.MaxQCRounds > 0 {
+			return payload.Worker.QC.MaxQCRounds
+		}
+	}
+	return workerMaxQCRoundsFromRaw(nil)
+}
+
+func (a *RunActor) finishResumeFailedNode(
+	ctx context.Context,
+	st persistedRunState,
+	addr string,
+	checkpoint resumeCheckpointRef,
+	generation uint64,
+	qcRoundBudget int,
+	guidanceID string,
+) (*ResumeFailedNodeResp, error) {
+	if a.isAsyncMode() {
+		a.scheduleAsyncResume(ctx, addr)
+		return &ResumeFailedNodeResp{
+			Accepted:      true,
+			RunID:         st.RunID,
+			NodeAddr:      addr,
+			Status:        StatusQueuedSlot,
+			Generation:    generation,
+			QCRoundBudget: qcRoundBudget,
+			GuidanceID:    guidanceID,
+			CheckpointRef: checkpoint.BlobKey,
+			RunStatus:     st.Status,
+		}, nil
+	}
+	if a.opts.ReminderScheduler != nil && a.ID() != "" {
+		_ = a.opts.ReminderScheduler.EnsureReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder, a.opts.ReconcileInterval, a.opts.ReconcileInterval)
+	}
+	recResp, err := a.Reconcile(ctx, &ReconcileReq{Reason: "resume-failed:" + addr})
+	if err != nil {
+		return nil, err
+	}
+	runStatus := st.Status
+	if recResp != nil {
+		runStatus = recResp.Status
+	}
+	return &ResumeFailedNodeResp{
+		Accepted:      true,
+		RunID:         st.RunID,
+		NodeAddr:      addr,
+		Status:        StatusQueuedSlot,
+		Generation:    generation,
+		QCRoundBudget: qcRoundBudget,
+		GuidanceID:    guidanceID,
+		CheckpointRef: checkpoint.BlobKey,
+		RunStatus:     runStatus,
+	}, nil
+}
+
+func (a *RunActor) scheduleAsyncResume(ctx context.Context, addr string) {
+	if a.opts.ReminderScheduler != nil && a.ID() != "" {
+		reminderCtx, cancelReminder := protocol.NewStepContext(
+			context.WithoutCancel(ctx),
+			protocol.DefaultFastActorRPCTimeout,
+		)
+		_ = a.opts.ReminderScheduler.EnsureReconcileReminder(
+			reminderCtx,
+			RunActorType,
+			a.ID(),
+			a.opts.ReconcileReminder,
+			protocol.DefaultRelayWakeDelay,
+			a.opts.ReconcileInterval,
+		)
+		cancelReminder()
+	}
+	a.wakeReconcileAsync(context.WithoutCancel(ctx), "resume-failed:"+addr)
+}
+
 // RerunNode cascades epoch++ resets across NodeAddr and its transitive downstream subgraph.
 // A rerun is refused with ErrCodeConflict (ErrRunConflict, HTTP 409) only when the target or one
 // of its transitive downstream nodes was CONFIRMED merged into an external branch (a `github_pr`
@@ -10024,37 +10592,7 @@ func (a *RunActor) GetRunState(ctx context.Context, _ *GetRunStateReq) (*GetRunS
 // GetRunStateResp. Every exported map and slice is copied, so the published snapshot never aliases
 // the actor state and no caller can observe (or cause) a mutation of it.
 func buildRunStateRespLocked(st *persistedRunState) *GetRunStateResp {
-	nodes := make([]NodeRunSummary, 0, len(st.Nodes))
-	for _, rec := range st.Nodes {
-		nodes = append(nodes, NodeRunSummary{
-			Address:           rec.Address,
-			CanonicalAddress:  rec.CanonicalAddress,
-			Kind:              rec.Kind,
-			ModulePath:        rec.ModulePath,
-			Status:            rec.Status,
-			CurrentEpoch:      rec.CurrentEpoch,
-			TaskID:            rec.TaskID,
-			Generation:        rec.Generation,
-			ControlVersion:    rec.ControlVersion,
-			WorkBranch:        rec.WorkBranch,
-			CommitSHA:         rec.CommitSHA,
-			Artifacts:         slices.Clone(rec.Artifacts),
-			DynamicKeys:       slices.Clone(rec.DynamicKeys),
-			AfterSteps:        slices.Clone(rec.AfterSteps),
-			ErrorMessage:      rec.ErrorMessage,
-			InitialRepoURL:    rec.InitialRepoURL,
-			InitialRef:        rec.InitialRef,
-			InitialBaseSHA:    rec.InitialBaseSHA,
-			RepoURL:           rec.RepoURL,
-			BaseSHA:           rec.BaseSHA,
-			DependsOn:         slices.Clone(rec.DependsOn),
-			ParentDynamicAddr: rec.ParentDynamicAddr,
-		})
-	}
-	attachSerializedSlices(st, nodes)
-	sort.Slice(nodes, func(i, j int) bool {
-		return nodes[i].CanonicalAddress < nodes[j].CanonicalAddress
-	})
+	nodes := buildNodeRunSummaries(st)
 
 	sources := make([]SourceRuntimeState, 0, len(st.Sources))
 	for _, s := range st.Sources {
@@ -10104,6 +10642,48 @@ func buildRunStateRespLocked(st *persistedRunState) *GetRunStateResp {
 		CreatedBy:          st.CreatedBy,
 		MCPLineageDepth:    st.MCPLineageDepth,
 	}
+}
+
+func buildNodeRunSummaries(st *persistedRunState) []NodeRunSummary {
+	nodes := make([]NodeRunSummary, 0, len(st.Nodes))
+	for _, rec := range st.Nodes {
+		nodes = append(nodes, NodeRunSummary{
+			Address:                  rec.Address,
+			CanonicalAddress:         rec.CanonicalAddress,
+			Kind:                     rec.Kind,
+			ModulePath:               rec.ModulePath,
+			Status:                   rec.Status,
+			CurrentEpoch:             rec.CurrentEpoch,
+			TaskID:                   rec.TaskID,
+			Generation:               rec.Generation,
+			ControlVersion:           rec.ControlVersion,
+			WorkBranch:               rec.WorkBranch,
+			CommitSHA:                rec.CommitSHA,
+			Artifacts:                slices.Clone(rec.Artifacts),
+			DynamicKeys:              slices.Clone(rec.DynamicKeys),
+			AfterSteps:               slices.Clone(rec.AfterSteps),
+			ErrorMessage:             rec.ErrorMessage,
+			InitialRepoURL:           rec.InitialRepoURL,
+			InitialRef:               rec.InitialRef,
+			InitialBaseSHA:           rec.InitialBaseSHA,
+			RepoURL:                  rec.RepoURL,
+			BaseSHA:                  rec.BaseSHA,
+			DependsOn:                slices.Clone(rec.DependsOn),
+			ParentDynamicAddr:        rec.ParentDynamicAddr,
+			ResumeGuidanceID:           rec.LastResumeGuidanceID,
+			ResumeGuidanceSource:       rec.LastResumeGuidanceSource,
+			ResumeGuidanceMessage:      rec.LastResumeGuidanceMessage,
+			ResumeGuidanceGeneration:   rec.LastResumeGeneration,
+			InheritedCheckpointSeq:     rec.InheritedCheckpointSeq,
+			InheritedCheckpointDigest:  rec.InheritedCheckpointDigest,
+			InheritedCheckpointBlobKey: rec.InheritedCheckpointBlobKey,
+		})
+	}
+	attachSerializedSlices(st, nodes)
+	sort.Slice(nodes, func(i, j int) bool {
+		return nodes[i].CanonicalAddress < nodes[j].CanonicalAddress
+	})
+	return nodes
 }
 
 // cloneNodeOverrides deep-copies the persisted node override map so a published projection never
@@ -11790,6 +12370,7 @@ func resetModuleRecordForCascade(rec *nodeStateRecord) {
 
 func resetWorkerRecordForCascade(rec *nodeStateRecord, clearBase bool) {
 	bumpNibTaskGenerationIfOwned(rec)
+	clearResumeLineageFields(rec)
 	rec.Status = StatusPending
 	rec.AfterSteps = nil
 	rec.AfterChainResolved = false

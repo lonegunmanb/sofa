@@ -368,6 +368,29 @@ type NodeExecutionRequest struct {
 	// RequiredCheckpointSeq pins the sequence nib assigned for resume. When non-zero, recovery
 	// must restore that exact verified checkpoint instead of falling back to a fresh workspace.
 	RequiredCheckpointSeq uint64
+	// ResumeCheckpointSeq/Digest/BlobKey carry a failed node's latest persisted checkpoint when
+	// the resumed nib task generation has no checkpoint of its own yet.
+	ResumeCheckpointSeq     uint64
+	ResumeCheckpointDigest  string
+	ResumeCheckpointBlobKey string
+	// ResumeInheritedCheckpoint is true only when this attempt restores the pre-resume checkpoint
+	// inherited from the previous generation. Replacement workers restoring a checkpoint produced
+	// natively in the current generation must preserve its QC accounting.
+	ResumeInheritedCheckpoint bool
+	// ResetQCRounds resets the QC round counter and ledger on a resumed failed node.
+	ResetQCRounds bool
+	// QCRoundBudget, when > 0, overrides the configured max QC rounds for this attempt.
+	QCRoundBudget int
+	// ResumeGuidance is an operator message queued for the resumed worker's first turn.
+	ResumeGuidance string
+	// ResumeGuidanceID/Source preserve the stable identity and provenance shared with the board row.
+	ResumeGuidanceID     string
+	ResumeGuidanceSource session.CallerSource
+	// ResumeConversation/NextTimelineSeq carry prior board context into the resumed generation.
+	ResumeConversation    []session.ConversationEntry
+	ResumeNextTimelineSeq uint64
+	// ResumeConsumedQCRound preserves the consumed round count when reset_qc_rounds=false.
+	ResumeConsumedQCRound int
 
 	// PauseRequested is the pull-based cooperative-pause signal handed to the Work session. It is nil
 	// when the controller has no pause channel, and it is never serialized because functions cannot be.
@@ -463,6 +486,13 @@ type persistedControlPlaneState struct {
 	// restarted standalone control plane reads the same immutable R1 the original bind produced.
 	MigrationStartSHA   string `json:"migration_start_sha,omitempty"`
 	MigrationStartEpoch uint64 `json:"migration_start_epoch,omitempty"`
+}
+
+// ResumeBoardState carries the prior node board conversation and timeline watermark into a
+// freshly bootstrapped resumed worker generation.
+type ResumeBoardState struct {
+	Conversation    []session.ConversationEntry
+	NextTimelineSeq uint64
 }
 
 // LocalNodeControlPlane is a thread-safe in-memory and optional JSON-backed Stage 2 NodeControlPlane
@@ -785,6 +815,78 @@ func (c *LocalNodeControlPlane) LoadQCLedgerSnapshot(ctx context.Context) ([]byt
 		return nil, nil
 	}
 	return append([]byte(nil), c.qcLedgerSnapshot...), nil
+}
+
+// ImportCheckpoint seeds the wrapped store with a verified prior-generation checkpoint and
+// restores the QC ledger snapshot carried by its record for reset_qc_rounds=false resumes.
+func (c *LocalNodeControlPlane) ImportCheckpoint(ctx context.Context, rec checkpoint.CheckpointRecord) error {
+	if err := c.LocalNodeStateStore.ImportCheckpoint(ctx, rec); err != nil {
+		return err
+	}
+	if len(rec.QCLedgerSnapshot) == 0 {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	snap := c.snapshotLocked()
+	c.qcLedgerSnapshot = append([]byte(nil), rec.QCLedgerSnapshot...)
+	return c.commitLocked(snap, "imported checkpoint QC ledger snapshot")
+}
+
+// RestoreResumeBoardState seeds prior board conversation and timeline identity into a fresh
+// resumed control plane. Pending interjections are intentionally not restored because prior board
+// rows were already delivered to the failed generation; their IDs and provenance remain visible
+// as conversation history.
+func (c *LocalNodeControlPlane) RestoreResumeBoardState(ctx context.Context, state ResumeBoardState) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	snap := c.snapshotLocked()
+	entries := append([]session.ConversationEntry(nil), state.Conversation...)
+	sort.SliceStable(entries, func(i, j int) bool {
+		return entries[i].TimelineSeq < entries[j].TimelineSeq
+	})
+	next := state.NextTimelineSeq
+	for _, entry := range entries {
+		if entry.TimelineSeq >= next {
+			next = entry.TimelineSeq + 1
+		}
+	}
+	if next == 0 {
+		next = 1
+	}
+	c.conversation = mergeResumeConversation(c.conversation, entries)
+	if next > c.nextTimelineSeq {
+		c.nextTimelineSeq = next
+	}
+	if err := c.commitLocked(snap, "resumed board history"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func mergeResumeConversation(current, restored []session.ConversationEntry) []session.ConversationEntry {
+	seen := make(map[string]struct{}, len(current)+len(restored))
+	out := make([]session.ConversationEntry, 0, len(current)+len(restored))
+	for _, entry := range current {
+		if entry.ID != "" {
+			seen[entry.ID] = struct{}{}
+		}
+		out = append(out, entry)
+	}
+	for _, entry := range restored {
+		if entry.ID != "" {
+			if _, ok := seen[entry.ID]; ok {
+				continue
+			}
+			seen[entry.ID] = struct{}{}
+		}
+		out = append(out, entry)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].TimelineSeq < out[j].TimelineSeq })
+	return out
 }
 
 // RegisterWorkBranch enforces epoch fencing and registers the node's work_branch in git.Ledger.

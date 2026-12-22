@@ -210,7 +210,7 @@ func TestWSHubPublishesQCVerdictToEventIngestor(t *testing.T) {
 		_ = ing.RecordQCVerdict(ctx, ev)
 	})
 
-	ev := verdictLogEvent(2, 3, "revise", time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC))
+	ev := verdictLogEvent(2, 3, "revise", time.Now().UTC().Add(-time.Minute))
 	payload, err := json.Marshal(ev)
 	require.NoError(t, err)
 	frame := WSEvent{
@@ -246,7 +246,7 @@ func TestWSHubHandlePubSubEventIngestsQCVerdictIdempotently(t *testing.T) {
 		_ = ing.RecordQCVerdict(ctx, ev)
 	})
 
-	ev := verdictLogEvent(2, 3, "revise", time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC))
+	ev := verdictLogEvent(2, 3, "revise", time.Now().UTC().Add(-time.Minute))
 	raw, err := json.Marshal(ev)
 	require.NoError(t, err)
 	for i := 0; i < 2; i++ {

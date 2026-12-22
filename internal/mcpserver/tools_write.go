@@ -23,6 +23,7 @@ const (
 	ToolResumeRun          = "sofa_resume_run"
 	ToolDeleteRun          = "sofa_delete_run"
 	ToolRerunNode          = "sofa_rerun_node"
+	ToolResumeFailedNode   = "sofa_resume_failed_node"
 	ToolDivergeNode        = "sofa_diverge_node"
 	ToolPostBoardMessage   = "sofa_post_board_message"
 	ToolRespondDecision    = "sofa_respond_decision"
@@ -86,6 +87,15 @@ func registerNodeWriteTools(server *mcp.Server, h *Handler) {
 		Description: "Re-execute one node in a new epoch.",
 		Annotations: writeAnnotations("Rerun node"),
 	}, h.rerunNodeTool)
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:  ToolResumeFailedNode,
+		Title: "Resume failed node",
+		Description: "Resume one FAILED worker node from its latest persisted checkpoint without resetting its " +
+			"epoch lineage. Resets the QC round budget (optional reset_qc_rounds=false keeps it; extra_qc_rounds " +
+			"grants additional rounds) and optionally posts an operator guidance message on the node board.",
+		Annotations: writeAnnotations("Resume failed node"),
+	}, h.resumeFailedNodeTool)
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:  ToolDivergeNode,
@@ -337,6 +347,42 @@ func (h *Handler) rerunNodeTool(ctx context.Context, request *mcp.CallToolReques
 	result, err := h.svc.MCPRerunNode(ctx, RerunNodeQuery{RunID: runID, NodeAddr: nodeAddr, Caller: callerIdentity(request)})
 	if err != nil {
 		return nil, RerunNodeResult{}, toJSONRPCError(err)
+	}
+	return nil, *result, nil
+}
+
+// --------------------------------------------------------------------------- sofa_resume_failed_node
+
+type resumeFailedNodeIn struct {
+	RunID         string `json:"run_id" jsonschema:"run id"`
+	NodeAddr      string `json:"node_addr" jsonschema:"canonical node address of a FAILED worker node"`
+	ResetQCRounds *bool  `json:"reset_qc_rounds,omitempty" jsonschema:"reset the QC round budget (default true)"`
+	ExtraQCRounds int    `json:"extra_qc_rounds,omitempty" jsonschema:"additional QC rounds to grant (must be >= 0)"`
+	Message       string `json:"message,omitempty" jsonschema:"optional operator guidance message queued on the node board"`
+}
+
+func (h *Handler) resumeFailedNodeTool(ctx context.Context, request *mcp.CallToolRequest, in resumeFailedNodeIn) (*mcp.CallToolResult, ResumeFailedNodeResult, error) {
+	runID, err := requiredID(in.RunID, "run_id")
+	if err != nil {
+		return nil, ResumeFailedNodeResult{}, err
+	}
+	nodeAddr, err := requiredID(in.NodeAddr, "node_addr")
+	if err != nil {
+		return nil, ResumeFailedNodeResult{}, err
+	}
+	if in.ExtraQCRounds < 0 {
+		return nil, ResumeFailedNodeResult{}, invalidParams("extra_qc_rounds must be >= 0")
+	}
+	result, err := h.svc.MCPResumeFailedNode(ctx, ResumeFailedNodeQuery{
+		RunID:         runID,
+		NodeAddr:      nodeAddr,
+		ResetQCRounds: in.ResetQCRounds,
+		ExtraQCRounds: in.ExtraQCRounds,
+		Message:       in.Message,
+		Caller:        callerIdentity(request),
+	})
+	if err != nil {
+		return nil, ResumeFailedNodeResult{}, toJSONRPCError(err)
 	}
 	return nil, *result, nil
 }

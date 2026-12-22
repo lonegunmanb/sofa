@@ -31,19 +31,20 @@ type writeFakeService struct {
 	mu      sync.Mutex
 	queries []any
 
-	forbidden     *mcpserver.ProtocolError
-	fuse          *mcpserver.ProtocolError
-	boardErr      error
-	decideErr     error
-	lastBoard     mcpserver.BoardMessageQuery
-	lastRespond   mcpserver.RespondDecisionQuery
-	lastFork      mcpserver.ForkRunQuery
-	lastDiverge   mcpserver.DivergeNodeQuery
-	lastUpsert    mcpserver.UpsertVarsQuery
-	lastDelete    mcpserver.DeleteVarQuery
-	lastRunDelete mcpserver.RunLifecycleQuery
-	lastTaints    mcpserver.UpdateWorkerTaintsQuery
-	workerTaints  map[string][]string
+	forbidden        *mcpserver.ProtocolError
+	fuse             *mcpserver.ProtocolError
+	boardErr         error
+	decideErr        error
+	lastBoard        mcpserver.BoardMessageQuery
+	lastRespond      mcpserver.RespondDecisionQuery
+	lastFork         mcpserver.ForkRunQuery
+	lastDiverge      mcpserver.DivergeNodeQuery
+	lastResumeFailed mcpserver.ResumeFailedNodeQuery
+	lastUpsert       mcpserver.UpsertVarsQuery
+	lastDelete       mcpserver.DeleteVarQuery
+	lastRunDelete    mcpserver.RunLifecycleQuery
+	lastTaints       mcpserver.UpdateWorkerTaintsQuery
+	workerTaints     map[string][]string
 }
 
 // writeFakeReadService satisfies the ten read methods slice 116 needs. The write tests never read.
@@ -152,6 +153,18 @@ func (f *writeFakeService) MCPDeleteRun(_ context.Context, q mcpserver.RunLifecy
 func (f *writeFakeService) MCPRerunNode(_ context.Context, q mcpserver.RerunNodeQuery) (*mcpserver.RerunNodeResult, error) {
 	f.record(q)
 	return &mcpserver.RerunNodeResult{RunID: q.RunID, NodeAddr: q.NodeAddr, Status: "PENDING"}, nil
+}
+
+func (f *writeFakeService) MCPResumeFailedNode(_ context.Context, q mcpserver.ResumeFailedNodeQuery) (*mcpserver.ResumeFailedNodeResult, error) {
+	f.record(q)
+	f.mu.Lock()
+	f.lastResumeFailed = q
+	f.mu.Unlock()
+	return &mcpserver.ResumeFailedNodeResult{
+		Resumed: true, RunID: q.RunID, NodeAddr: q.NodeAddr, Status: string(run.StatusQueuedSlot),
+		Generation: 2, QCRoundBudget: 6,
+		CheckpointRef: "runs/" + q.RunID + "/checkpoints/" + q.NodeAddr + "/seq-000006.json",
+	}, nil
 }
 
 func (f *writeFakeService) MCPDivergeNode(_ context.Context, q mcpserver.DivergeNodeQuery) (*mcpserver.DivergeNodeResult, error) {
@@ -392,6 +405,7 @@ func TestMCPWriteTools_ProtocolSurface(t *testing.T) {
 		"sofa_diverge_node",
 		"sofa_post_board_message",
 		"sofa_respond_decision",
+		"sofa_resume_failed_node",
 		"sofa_upsert_vars",
 		"sofa_delete_var",
 		"sofa_update_worker_taints",
@@ -518,6 +532,63 @@ func TestMCPWriteTools_LifecycleToolsDelegateAllEleven(t *testing.T) {
 
 	// Every tool reached its port method; sofa_delete_run is called twice to cover no_wait.
 	assert.Equal(t, 12, svc.callCount())
+}
+
+// TestMCPWriteTools_ResumeFailedNode drives the checkpoint resume tool through full and default
+// options and proves negative extra rounds are rejected as JSON-RPC invalid params.
+func TestMCPWriteTools_ResumeFailedNode(t *testing.T) {
+	svc := &writeFakeService{}
+	session := newWriteMCPFixture(t, svc)
+
+	resumed := callTool(t, session, "sofa_resume_failed_node", map[string]any{
+		"run_id":          "run-1",
+		"node_addr":       "worker.impl",
+		"reset_qc_rounds": false,
+		"extra_qc_rounds": 2,
+		"message":         "continue from checkpoint",
+	})
+	assert.Equal(t, true, resumed["resumed"])
+	assert.Equal(t, "run-1", resumed["run_id"])
+	assert.Equal(t, "worker.impl", resumed["node_addr"])
+	assert.Equal(t, string(run.StatusQueuedSlot), resumed["status"])
+	assert.EqualValues(t, 2, resumed["generation"])
+	assert.EqualValues(t, 6, resumed["qc_round_budget"])
+	assert.Equal(t, "runs/run-1/checkpoints/worker.impl/seq-000006.json", resumed["checkpoint_ref"])
+
+	q := svc.lastResumeFailed
+	assert.Equal(t, "run-1", q.RunID)
+	assert.Equal(t, "worker.impl", q.NodeAddr)
+	require.NotNil(t, q.ResetQCRounds)
+	assert.False(t, *q.ResetQCRounds)
+	assert.Equal(t, 2, q.ExtraQCRounds)
+	assert.Equal(t, "continue from checkpoint", q.Message)
+	assert.Equal(t, "sofa-write-test", q.Caller.ClientName)
+
+	svc.mu.Lock()
+	svc.lastResumeFailed = mcpserver.ResumeFailedNodeQuery{}
+	svc.mu.Unlock()
+	callTool(t, session, "sofa_resume_failed_node", map[string]any{
+		"run_id":    "run-1",
+		"node_addr": "worker.impl",
+	})
+	q = svc.lastResumeFailed
+	assert.Nil(t, q.ResetQCRounds, "omitted reset_qc_rounds must stay nil for backend default true")
+	assert.Equal(t, 0, q.ExtraQCRounds)
+	assert.Empty(t, q.Message)
+
+	_, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "sofa_resume_failed_node",
+		Arguments: map[string]any{
+			"run_id":          "run-1",
+			"node_addr":       "worker.impl",
+			"extra_qc_rounds": -1,
+		},
+	})
+	require.Error(t, err)
+	var rpcErr *jsonrpc.Error
+	require.True(t, errors.As(err, &rpcErr), "expected a *jsonrpc.Error, got %T: %v", err, err)
+	assert.EqualValues(t, jsonrpc.CodeInvalidParams, rpcErr.Code)
+	assert.Contains(t, strings.ToLower(rpcErr.Message), "extra_qc_rounds")
 }
 
 // TestMCPWriteTools_UpdateWorkerTaints drives the twelfth write tool through every mode and proves

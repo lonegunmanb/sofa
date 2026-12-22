@@ -275,6 +275,52 @@ func (s *Server) MCPRerunNode(ctx context.Context, q mcpserver.RerunNodeQuery) (
 
 // --------------------------------------------------------------------------- sofa_diverge_node
 
+// MCPResumeFailedNode resumes a FAILED worker node from its latest persisted checkpoint.
+func (s *Server) MCPResumeFailedNode(ctx context.Context, q mcpserver.ResumeFailedNodeQuery) (*mcpserver.ResumeFailedNodeResult, error) {
+	runID, err := mcpRunID(q.RunID)
+	if err != nil {
+		return nil, err
+	}
+	nodeAddr := strings.TrimSpace(q.NodeAddr)
+	if nodeAddr == "" {
+		return nil, invalidParamsError("node_addr is required")
+	}
+	if q.ExtraQCRounds < 0 {
+		return nil, invalidParamsError("extra_qc_rounds must be >= 0")
+	}
+	resp, err := s.resumeFailedNodeAndRecordBoard(ctx, runID, &run.ResumeFailedNodeReq{
+		NodeAddr:      nodeAddr,
+		ResetQCRounds: q.ResetQCRounds,
+		ExtraQCRounds: q.ExtraQCRounds,
+		Message:       q.Message,
+	}, callerSourceFromIdentity(q.Caller))
+	if err != nil {
+		return nil, mcpBackendError(err)
+	}
+	result := &mcpserver.ResumeFailedNodeResult{
+		Resumed:  true,
+		RunID:    runID,
+		NodeAddr: nodeAddr,
+		Status:   string(run.StatusQueuedSlot),
+	}
+	if resp != nil {
+		if resp.RunID != "" {
+			result.RunID = resp.RunID
+		}
+		if resp.NodeAddr != "" {
+			result.NodeAddr = resp.NodeAddr
+		}
+		if resp.Status != "" {
+			result.Status = string(resp.Status)
+		}
+		result.Generation = resp.Generation
+		result.QCRoundBudget = resp.QCRoundBudget
+		result.CheckpointRef = resp.CheckpointRef
+		result.GuidanceID = resp.GuidanceID
+	}
+	return result, nil
+}
+
 // MCPDivergeNode branches one node into a self-contained clone, enforcing the lineage fuse before any
 // expensive overlay work happens.
 func (s *Server) MCPDivergeNode(ctx context.Context, q mcpserver.DivergeNodeQuery) (*mcpserver.DivergeNodeResult, error) {

@@ -17,6 +17,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
 	"github.com/lonegunmanb/sofa/nib/model"
+	"github.com/lonegunmanb/sofa/nib/session"
 	nibworker "github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/zclconf/go-cty/cty"
 )
@@ -606,31 +607,42 @@ func nibNodeExecutionRequest(req *StartOrResumeReq, epoch uint64) (runner.NodeEx
 		return runner.NodeExecutionRequest{}, err
 	}
 	return runner.NodeExecutionRequest{
-		RunID:                 req.RunID,
-		NodeAddr:              req.NodeAddr,
-		Epoch:                 epoch,
-		RepoURL:               req.RepoURL,
-		BasedSource:           req.BasedSource,
-		BaseSHA:               req.BaseSHA,
-		Auth:                  req.Auth,
-		Worker:                workerCfg,
-		SystemPrompt:          req.SystemPrompt,
-		Prompt:                req.Prompt,
-		QCPrompt:              req.QCPrompt,
-		Sandboxes:             req.Sandboxes,
-		Harnesses:             req.Harnesses,
-		ModelProviders:        req.ModelProviders,
-		MCPServers:            req.MCPServers,
-		MCPResources:          req.MCPResources,
-		Tools:                 req.Tools,
-		ToolEnvs:              req.ToolEnvs,
-		Imports:               req.Imports,
-		BundleDir:             req.BundlePath,
-		TargetPlatform:        req.TargetPlatform,
-		MaxGatekeeperReworks:  req.MaxGatekeeperReworks,
-		MaxArtifactReworks:    req.MaxArtifactReworks,
-		StallTimeout:          req.StallTimeout,
-		WatchdogCheckInterval: req.WatchdogCheckInterval,
+		RunID:                   req.RunID,
+		NodeAddr:                req.NodeAddr,
+		Epoch:                   epoch,
+		RepoURL:                 req.RepoURL,
+		BasedSource:             req.BasedSource,
+		BaseSHA:                 req.BaseSHA,
+		Auth:                    req.Auth,
+		Worker:                  workerCfg,
+		SystemPrompt:            req.SystemPrompt,
+		Prompt:                  req.Prompt,
+		QCPrompt:                req.QCPrompt,
+		Sandboxes:               req.Sandboxes,
+		Harnesses:               req.Harnesses,
+		ModelProviders:          req.ModelProviders,
+		MCPServers:              req.MCPServers,
+		MCPResources:            req.MCPResources,
+		Tools:                   req.Tools,
+		ToolEnvs:                req.ToolEnvs,
+		Imports:                 req.Imports,
+		BundleDir:               req.BundlePath,
+		TargetPlatform:          req.TargetPlatform,
+		MaxGatekeeperReworks:    req.MaxGatekeeperReworks,
+		MaxArtifactReworks:      req.MaxArtifactReworks,
+		StallTimeout:            req.StallTimeout,
+		WatchdogCheckInterval:   req.WatchdogCheckInterval,
+		ResumeCheckpointSeq:     req.ResumeCheckpointSeq,
+		ResumeCheckpointDigest:  req.ResumeCheckpointDigest,
+		ResumeCheckpointBlobKey: req.ResumeCheckpointBlobKey,
+		ResetQCRounds:           req.ResetQCRounds,
+		QCRoundBudget:           req.QCRoundBudget,
+		ResumeGuidance:          req.ResumeGuidance,
+		ResumeGuidanceID:        req.ResumeGuidanceID,
+		ResumeGuidanceSource:    req.ResumeGuidanceSource,
+		ResumeConversation:      append([]session.ConversationEntry(nil), req.ResumeConversation...),
+		ResumeNextTimelineSeq:   req.ResumeNextTimelineSeq,
+		ResumeConsumedQCRound:   req.ResumeConsumedQCRound,
 	}, nil
 }
 
@@ -643,6 +655,16 @@ func decodeNibWorkerConfig(raw json.RawMessage) (workerspec.Config, error) {
 		return workerspec.Config{}, fmt.Errorf("run: decode worker config for nib task: %w", err)
 	}
 	return cfg, nil
+}
+
+// workerMaxQCRoundsFromRaw extracts the configured max_qc_rounds from an encoded worker config,
+// falling back to the default budget when absent or malformed.
+func workerMaxQCRoundsFromRaw(raw json.RawMessage) int {
+	cfg, err := decodeNibWorkerConfig(raw)
+	if err != nil || cfg.QC == nil || cfg.QC.MaxQCRounds <= 0 {
+		return workerspec.DefaultMaxQCRounds
+	}
+	return cfg.QC.MaxQCRounds
 }
 
 func nibResourceRequest(arch string, worker workerspec.Config, sandboxes map[string]sandboxspec.SandboxConfig) model.ResourceRequest {

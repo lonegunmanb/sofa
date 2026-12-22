@@ -508,6 +508,22 @@ type StartOrResumeReq struct {
 	StallTimeout          time.Duration              `json:"stall_timeout,omitempty"`
 	WatchdogCheckInterval time.Duration              `json:"watchdog_check_interval,omitempty"`
 	ForceResume           bool                       `json:"force_resume,omitempty"`
+	// ResumeCheckpointSeq/Digest/BlobKey carry the latest persisted checkpoint of a FAILED
+	// node being resumed from a new nib task generation so the worker can import it.
+	ResumeCheckpointSeq     uint64 `json:"resume_checkpoint_seq,omitempty"`
+	ResumeCheckpointDigest  string `json:"resume_checkpoint_digest,omitempty"`
+	ResumeCheckpointBlobKey string `json:"resume_checkpoint_blob_key,omitempty"`
+	// ResetQCRounds resets the worker's QC round counter and budget on resume.
+	ResetQCRounds bool `json:"reset_qc_rounds,omitempty"`
+	// QCRoundBudget, when > 0, overrides the effective max QC rounds for the resumed attempt.
+	QCRoundBudget  int    `json:"qc_round_budget,omitempty"`
+	ResumeGuidance string `json:"resume_guidance,omitempty"`
+	// ResumeGuidanceID/Source preserve the durable guidance identity and caller provenance.
+	ResumeGuidanceID      string                      `json:"resume_guidance_id,omitempty"`
+	ResumeGuidanceSource  session.CallerSource        `json:"resume_guidance_source,omitempty"`
+	ResumeConversation    []session.ConversationEntry `json:"resume_conversation,omitempty"`
+	ResumeNextTimelineSeq uint64                      `json:"resume_next_timeline_seq,omitempty"`
+	ResumeConsumedQCRound int                         `json:"resume_consumed_qc_round,omitempty"`
 }
 
 // StartOrResumeResp describes the resulting epoch, status, and optional worker lease.

@@ -290,6 +290,82 @@ func (b *DemoBackend) RerunNode(ctx context.Context, runID string, req *run.Reru
 	}, nil
 }
 
+func (b *DemoBackend) ResumeFailedNode(ctx context.Context, runID string, req *run.ResumeFailedNodeReq) (*run.ResumeFailedNodeResp, error) {
+	if req == nil || strings.TrimSpace(req.NodeAddr) == "" {
+		return nil, fmt.Errorf("%w: node_addr is required", run.ErrNodeNotFound)
+	}
+	if req.ExtraQCRounds < 0 {
+		return nil, fmt.Errorf("%w: extra_qc_rounds must be >= 0", run.ErrInvalidInput)
+	}
+	b.mu.Lock()
+	st, ok := b.runs[runID]
+	if !ok {
+		b.mu.Unlock()
+		return nil, fmt.Errorf("%w: %s", run.ErrRunNotFound, runID)
+	}
+	idx, canonical := rerunNodeIndex(st, req.NodeAddr)
+	if idx < 0 {
+		b.mu.Unlock()
+		return nil, fmt.Errorf("%w: %s", run.ErrNodeNotFound, req.NodeAddr)
+	}
+	ns, hasNode := b.nodes[nodeKey(runID, canonical)]
+	if st.Nodes[idx].Status != run.StatusFailed {
+		status := st.Nodes[idx].Status
+		b.mu.Unlock()
+		return &run.ResumeFailedNodeResp{
+			Accepted: false, RunStatus: st.Status, Status: status,
+			ErrorCode:    run.ErrCodeConflict,
+			ErrorMessage: fmt.Sprintf("node %s is %s, only FAILED nodes can be resumed", canonical, status),
+		}, nil
+	}
+	if !hasNode || len(ns.Checkpoints) == 0 {
+		status := st.Nodes[idx].Status
+		b.mu.Unlock()
+		return &run.ResumeFailedNodeResp{
+			Accepted: false, RunStatus: st.Status, Status: status,
+			ErrorCode:    run.ErrCodeNoCheckpoint,
+			ErrorMessage: fmt.Sprintf("node %s has no valid checkpoint to resume from; use full rerun instead", canonical),
+		}, nil
+	}
+	now := b.now()
+	newEpoch := st.Nodes[idx].CurrentEpoch + 1
+	st.Nodes[idx].CurrentEpoch = newEpoch
+	st.Nodes[idx].Status = run.StatusQueuedSlot
+	st.Nodes[idx].ErrorMessage = ""
+	st.Status = run.RunStatusRunning
+	st.UpdatedAt = now
+	ns.CurrentEpoch = newEpoch
+	ns.Status = run.StatusQueuedSlot
+	ns.LastError = ""
+	msg := strings.TrimSpace(req.Message)
+	if msg != "" {
+		b.nextMsgSeq++
+		ns.Conversation = append(ns.Conversation, session.ConversationEntry{
+			ID:          fmt.Sprintf("resume-%d", b.nextMsgSeq),
+			TimelineSeq: nextTimelineSeq(ns.Conversation),
+			Epoch:       newEpoch,
+			Kind:        session.ConversationKindHumanMessage,
+			Text:        msg,
+			CreatedAt:   now,
+			Source:      session.CallerSource{Kind: session.CallerKindHuman},
+		})
+	}
+	cp := ns.Checkpoints[len(ns.Checkpoints)-1]
+	b.mu.Unlock()
+
+	b.emitRunEvent(ctx, "node.status", runID, canonical, newEpoch, map[string]any{"status": run.StatusQueuedSlot})
+	return &run.ResumeFailedNodeResp{
+		Accepted:      true,
+		RunID:         runID,
+		NodeAddr:      canonical,
+		Status:        run.StatusQueuedSlot,
+		Generation:    newEpoch,
+		QCRoundBudget: 8 + req.ExtraQCRounds,
+		CheckpointRef: cp.Branch,
+		RunStatus:     run.RunStatusRunning,
+	}, nil
+}
+
 // rerunNodeIndex locates nodeAddr in st.Nodes and returns its index plus canonical address
 // (empty canonical addresses fall back to the requested address).
 func rerunNodeIndex(st *run.GetRunStateResp, nodeAddr string) (int, string) {

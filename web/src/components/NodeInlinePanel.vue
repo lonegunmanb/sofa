@@ -6,6 +6,7 @@ import {
   parseNDJSON,
   postBoardMessage,
   rerunNode,
+  resumeNode,
   respondDecision
 } from '../api/client'
 import type {
@@ -130,6 +131,13 @@ const rerunReason = ref('')
 const clearConversation = ref(false)
 const rerunning = ref(false)
 const rerunError = ref('')
+
+const resumeModalOpen = ref(false)
+const resumeMessage = ref('')
+const resumeExtraQCRounds = ref(0)
+const resumeResetQCRounds = ref(true)
+const resuming = ref(false)
+const resumeError = ref('')
 
 const fullscreen = ref(false)
 const copiedBranch = ref(false)
@@ -509,6 +517,9 @@ const workBranch = computed(
   () => detail.value?.outcome?.work_branch ?? detail.value?.summary?.work_branch ?? ''
 )
 const nodeStatus = computed(() => detail.value?.status ?? '')
+const canResumeFromCheckpoint = computed(
+  () => nodeStatus.value === 'FAILED' && detail.value?.resume_eligible === true
+)
 const pendingArbitrationCard = computed(() =>
   (detail.value?.decision_cards ?? []).find(
     (card) => card.kind === 'arbitration' && card.status === 'PENDING'
@@ -635,6 +646,44 @@ async function submitInterject() {
     sendError.value = err instanceof Error ? err.message : 'Failed to post board message'
   } finally {
     sending.value = false
+  }
+}
+
+function openResumeModal() {
+  resumeMessage.value = ''
+  resumeExtraQCRounds.value = 0
+  resumeResetQCRounds.value = true
+  resumeError.value = ''
+  resumeModalOpen.value = true
+}
+
+function closeResumeModal() {
+  if (resuming.value) return
+  resumeModalOpen.value = false
+}
+
+function normalizeExtraRounds(raw: number | string): number {
+  const parsed = typeof raw === 'number' ? raw : Number.parseInt(raw, 10)
+  return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : 0
+}
+
+async function submitResume() {
+  if (resuming.value) return
+  const extraRounds = normalizeExtraRounds(resumeExtraQCRounds.value)
+  resuming.value = true
+  resumeError.value = ''
+  try {
+    await resumeNode(props.runId, props.nodeAddr, {
+      resetQcRounds: resumeResetQCRounds.value,
+      extraQcRounds: extraRounds,
+      message: resumeMessage.value
+    })
+    resumeModalOpen.value = false
+    await loadDetail()
+  } catch (err) {
+    resumeError.value = err instanceof Error ? err.message : 'Failed to resume node'
+  } finally {
+    resuming.value = false
   }
 }
 
@@ -1066,6 +1115,16 @@ async function copyWorkBranch() {
       <p v-if="sendError" class="error-text">{{ sendError }}</p>
     </form>
 
+      <div v-if="canResumeFromCheckpoint" class="resume-entry">
+        <button
+          type="button"
+          data-testid="inline-resume-open"
+          @click="openResumeModal"
+        >
+          Resume from Checkpoint
+        </button>
+      </div>
+
       <form class="rerun-form" @submit.prevent="submitRerun">
         <label class="field">
           <span>Rerun reason (required)</span>
@@ -1081,6 +1140,55 @@ async function copyWorkBranch() {
         <p v-if="rerunError" class="error-text">{{ rerunError }}</p>
       </form>
     </section>
+
+    <Teleport to="body">
+      <div
+        v-if="resumeModalOpen"
+        class="resume-modal"
+        data-testid="resume-node-modal"
+        role="dialog"
+        aria-modal="true"
+      >
+        <header class="modal-header">
+          <span>Resume {{ nodeAddr }} from checkpoint</span>
+          <button type="button" data-testid="resume-modal-close" @click="closeResumeModal">
+            Close
+          </button>
+        </header>
+        <form class="resume-form" @submit.prevent="submitResume">
+          <label class="field">
+            <span>Guidance message (optional)</span>
+            <textarea
+              v-model="resumeMessage"
+              rows="3"
+              data-testid="resume-message-input"
+              placeholder="Optional guidance queued on the node board…"
+            />
+          </label>
+          <label class="field">
+            <span>Additional QC rounds</span>
+            <input
+              v-model.number="resumeExtraQCRounds"
+              type="number"
+              min="0"
+              data-testid="resume-extra-qc-rounds"
+            />
+          </label>
+          <label class="checkbox">
+            <input
+              v-model="resumeResetQCRounds"
+              type="checkbox"
+              data-testid="resume-reset-qc-rounds"
+            />
+            <span>Reset QC round budget</span>
+          </label>
+          <button type="submit" data-testid="resume-submit" :disabled="resuming">
+            {{ resuming ? 'Resuming…' : 'Resume from Checkpoint' }}
+          </button>
+          <p v-if="resumeError" class="error-text" data-testid="resume-error">{{ resumeError }}</p>
+        </form>
+      </div>
+    </Teleport>
 
     <Teleport to="body">
       <div
@@ -1489,6 +1597,31 @@ async function copyWorkBranch() {
   color: #fca5a5;
   margin: 0;
   font-size: 0.78rem;
+}
+
+.resume-modal {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 70;
+  width: min(32rem, 92vw);
+  max-height: 86vh;
+  overflow: auto;
+  background: var(--panel, #0b1220);
+  border: 1px solid var(--border, #1f2937);
+  border-radius: 12px;
+  box-shadow: 0 24px 60px rgba(2, 6, 23, 0.6);
+  padding: 0.9rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.resume-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
 }
 
 .inline-terminal-modal,

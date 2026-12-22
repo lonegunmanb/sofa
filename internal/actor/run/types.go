@@ -60,6 +60,8 @@ const (
 	ErrCodeInvalidBaseSHA          = "INVALID_BASE_SHA"
 	ErrCodeInvalidState            = "INVALID_STATE"
 	ErrCodeStaleEpoch              = "STALE_EPOCH"
+	ErrCodeNoCheckpoint            = "NO_CHECKPOINT"
+	ErrCodeResumeTransient         = "RESUME_LOOKUP_TRANSIENT"
 )
 
 var (
@@ -69,6 +71,10 @@ var (
 	ErrNodeNotFound = errors.New("run: node not found")
 	// ErrRunConflict indicates an operation conflicts with the current Run lifecycle state.
 	ErrRunConflict = errors.New("run: state conflict")
+	// ErrNoCheckpoint indicates a FAILED node has no persisted resumable checkpoint.
+	ErrNoCheckpoint = errors.New("run: failed node has no resumable checkpoint")
+	// ErrResumeLookupTransient indicates checkpoint lookup failed transiently and may be retried.
+	ErrResumeLookupTransient = errors.New("run: checkpoint lookup temporarily unavailable")
 )
 
 // RunStatus identifies the authoritative lifecycle state of a RunActor.
@@ -143,6 +149,17 @@ type NodeRunSummary struct {
 	// ParentDynamicAddr is the canonical address of the dynamic_worker / serialized_worker that
 	// expanded this instance node. It is empty for every node declared directly in the plan.
 	ParentDynamicAddr string `json:"parent_dynamic_addr,omitempty"`
+	// ResumeGuidance* expose the durable guidance accepted by the latest checkpoint resume so the
+	// control plane can idempotently reconcile a missing board projection after a crash.
+	ResumeGuidanceID         string               `json:"resume_guidance_id,omitempty"`
+	ResumeGuidanceSource     session.CallerSource `json:"resume_guidance_source,omitempty"`
+	ResumeGuidanceMessage    string               `json:"resume_guidance_message,omitempty"`
+	ResumeGuidanceGeneration uint64               `json:"resume_guidance_generation,omitempty"`
+	// InheritedCheckpoint* expose the permitted pre-resume checkpoint reference so the control
+	// plane can project server-computed resume eligibility scoped to the current lineage.
+	InheritedCheckpointSeq     uint64 `json:"inherited_checkpoint_seq,omitempty"`      //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	InheritedCheckpointDigest  string `json:"inherited_checkpoint_digest,omitempty"`   //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	InheritedCheckpointBlobKey string `json:"inherited_checkpoint_blob_key,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 }
 
 // SerializedSliceSummary is the observability view of one serialized_worker slice.
@@ -834,6 +851,40 @@ type RerunNodeResp struct {
 	ErrorMessage string    `json:"error_message,omitempty"`
 }
 
+// ResumeFailedNodeReq resumes one FAILED worker node from its latest persisted checkpoint
+// while resetting the QC round budget. Message, when non-empty, is appended as an operator
+// board message delivered on the resumed worker's first turn.
+type ResumeFailedNodeReq struct {
+	NodeAddr      string `json:"node_addr"`
+	ResetQCRounds *bool  `json:"reset_qc_rounds,omitempty"`
+	ExtraQCRounds int    `json:"extra_qc_rounds,omitempty"`
+	Message       string `json:"message,omitempty"`
+	// GuidanceID is the durable identity of Message; retries reuse it so the board entry and
+	// worker guidance are idempotent and share one identity.
+	GuidanceID string `json:"guidance_id,omitempty"`
+	// Source records the trusted caller origin of Message so the worker keeps MCP provenance.
+	Source session.CallerSource `json:"source,omitempty"`
+	// BoardConversation/BoardNextTimelineSeq carry the prior node board conversation into the
+	// resumed worker so it restores conversation context and timeline identity.
+	BoardConversation    []session.ConversationEntry `json:"board_conversation,omitempty"`
+	BoardNextTimelineSeq uint64                      `json:"board_next_timeline_seq,omitempty"`
+}
+
+// ResumeFailedNodeResp reports the accepted resume decision or a structured 409/404 domain error.
+type ResumeFailedNodeResp struct {
+	Accepted      bool       `json:"accepted"`
+	RunID         string     `json:"run_id,omitempty"`
+	NodeAddr      string     `json:"node_addr,omitempty"`
+	Status        NodeStatus `json:"status,omitempty"`
+	Generation    uint64     `json:"generation,omitempty"`
+	QCRoundBudget int        `json:"qc_round_budget,omitempty"`
+	GuidanceID    string     `json:"guidance_id,omitempty"`
+	CheckpointRef string     `json:"checkpoint_ref,omitempty"`
+	RunStatus     RunStatus  `json:"run_status,omitempty"`
+	ErrorCode     string     `json:"error_code,omitempty"`
+	ErrorMessage  string     `json:"error_message,omitempty"`
+}
+
 // WakeFailedNodeReq wakes a single FAILED node without resurrecting its failed siblings.
 type WakeFailedNodeReq struct {
 	NodeAddr string `json:"node_addr"`
@@ -954,6 +1005,23 @@ type SubmitTrapDecisionResp struct {
 	ErrorMessage string       `json:"error_message,omitempty"`
 }
 
+// DecodeResumeFailedNodeError translates ResumeFailedNodeResp domain codes back into Go sentinel errors.
+func DecodeResumeFailedNodeError(resp *ResumeFailedNodeResp, err error) error {
+	if err != nil {
+		return err
+	}
+	if resp == nil {
+		return errors.New("run: nil ResumeFailedNode response")
+	}
+	if resp.ErrorCode != "" {
+		return mapRunErrorCode(resp.ErrorCode, resp.ErrorMessage)
+	}
+	if !resp.Accepted {
+		return ErrRunConflict
+	}
+	return nil
+}
+
 // DecodeRerunNodeError translates RerunNodeResp domain codes back into Go sentinel errors.
 func DecodeRerunNodeError(resp *RerunNodeResp, err error) error {
 	if err != nil {
@@ -1070,6 +1138,10 @@ func mapRunErrorCode(code, msg string) error {
 		return wrap(gitx.ErrBranchOwnershipConflict)
 	case ErrCodeInvalidBaseSHA:
 		return wrap(gitx.ErrInvalidBaseSHA)
+	case ErrCodeNoCheckpoint:
+		return wrap(ErrNoCheckpoint)
+	case ErrCodeResumeTransient:
+		return wrap(ErrResumeLookupTransient)
 	default:
 		if msg != "" {
 			return errors.New(msg)
@@ -1177,6 +1249,7 @@ type RunClient interface {
 	PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunResp, error)
 	ResumeRun(ctx context.Context, req *ResumeRunReq) (*ResumeRunResp, error)
 	RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNodeResp, error)
+	ResumeFailedNode(ctx context.Context, req *ResumeFailedNodeReq) (*ResumeFailedNodeResp, error)
 	DeleteRun(ctx context.Context, req *DeleteRunReq) (*DeleteRunResp, error)
 	GetRunState(ctx context.Context, req *GetRunStateReq) (*GetRunStateResp, error)
 	ListDecisions(ctx context.Context, req *ListDecisionsReq) (*ListDecisionsResp, error)
@@ -1216,6 +1289,7 @@ type RunClientStub struct {
 	PauseRun               func(context.Context, *PauseRunReq) (*PauseRunResp, error)
 	ResumeRun              func(context.Context, *ResumeRunReq) (*ResumeRunResp, error)
 	RerunNode              func(context.Context, *RerunNodeReq) (*RerunNodeResp, error)
+	ResumeFailedNode       func(context.Context, *ResumeFailedNodeReq) (*ResumeFailedNodeResp, error)
 	DeleteRun              func(context.Context, *DeleteRunReq) (*DeleteRunResp, error)
 	GetRunState            func(context.Context, *GetRunStateReq) (*GetRunStateResp, error)
 	ListDecisions          func(context.Context, *ListDecisionsReq) (*ListDecisionsResp, error)
@@ -1276,6 +1350,14 @@ func (c *directRunClient) ResumeRun(ctx context.Context, req *ResumeRunReq) (*Re
 func (c *directRunClient) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNodeResp, error) {
 	resp, err := c.actor.RerunNode(ctx, req)
 	if decErr := DecodeRerunNodeError(resp, err); decErr != nil {
+		return resp, decErr
+	}
+	return resp, nil
+}
+
+func (c *directRunClient) ResumeFailedNode(ctx context.Context, req *ResumeFailedNodeReq) (*ResumeFailedNodeResp, error) {
+	resp, err := c.actor.ResumeFailedNode(ctx, req)
+	if decErr := DecodeResumeFailedNodeError(resp, err); decErr != nil {
 		return resp, decErr
 	}
 	return resp, nil
@@ -1361,6 +1443,14 @@ func (c *daprRunClient) ResumeRun(ctx context.Context, req *ResumeRunReq) (*Resu
 func (c *daprRunClient) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNodeResp, error) {
 	resp, err := c.stub.RerunNode(ctx, req)
 	if decErr := DecodeRerunNodeError(resp, err); decErr != nil {
+		return resp, decErr
+	}
+	return resp, nil
+}
+
+func (c *daprRunClient) ResumeFailedNode(ctx context.Context, req *ResumeFailedNodeReq) (*ResumeFailedNodeResp, error) {
+	resp, err := c.stub.ResumeFailedNode(ctx, req)
+	if decErr := DecodeResumeFailedNodeError(resp, err); decErr != nil {
 		return resp, decErr
 	}
 	return resp, nil

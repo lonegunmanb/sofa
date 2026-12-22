@@ -61,6 +61,7 @@ type Service interface {
 	MCPResumeRun(ctx context.Context, q RunLifecycleQuery) (*RunLifecycleResult, error)
 	MCPDeleteRun(ctx context.Context, q RunLifecycleQuery) (*RunLifecycleResult, error)
 	MCPRerunNode(ctx context.Context, q RerunNodeQuery) (*RerunNodeResult, error)
+	MCPResumeFailedNode(ctx context.Context, q ResumeFailedNodeQuery) (*ResumeFailedNodeResult, error)
 	MCPDivergeNode(ctx context.Context, q DivergeNodeQuery) (*DivergeNodeResult, error)
 	MCPPostBoardMessage(ctx context.Context, q BoardMessageQuery) (*BoardMessageResult, error)
 	MCPRespondDecision(ctx context.Context, q RespondDecisionQuery) (*DecisionResolutionView, error)
@@ -139,6 +140,28 @@ type RerunNodeResult struct {
 	RunID    string `json:"run_id"`
 	NodeAddr string `json:"node_addr"`
 	Status   string `json:"status,omitempty"`
+}
+
+// ResumeFailedNodeQuery resumes a FAILED worker node from its latest checkpoint with a reset QC budget.
+type ResumeFailedNodeQuery struct {
+	RunID         string         `json:"run_id"`
+	NodeAddr      string         `json:"node_addr"`
+	ResetQCRounds *bool          `json:"reset_qc_rounds,omitempty"`
+	ExtraQCRounds int            `json:"extra_qc_rounds,omitempty"`
+	Message       string         `json:"message,omitempty"`
+	Caller        CallerIdentity `json:"caller,omitempty"`
+}
+
+// ResumeFailedNodeResult reports the accepted checkpoint resume.
+type ResumeFailedNodeResult struct {
+	Resumed       bool   `json:"resumed"`
+	RunID         string `json:"run_id"`
+	NodeAddr      string `json:"node_addr"`
+	Status        string `json:"status,omitempty"`
+	Generation    uint64 `json:"generation,omitempty"`
+	QCRoundBudget int    `json:"qc_round_budget,omitempty"`
+	CheckpointRef string `json:"checkpoint_ref,omitempty"`
+	GuidanceID    string `json:"guidance_id,omitempty"`
 }
 
 // DivergeNodeQuery selects one node to branch into a self-contained clone.

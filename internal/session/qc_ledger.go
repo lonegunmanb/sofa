@@ -54,6 +54,7 @@ type QCVerdict = nibsession.QCVerdict
 
 type qcLedgerSnapshot struct {
 	Criteria                  map[string]string `json:"criteria"`
+	CurrentRound              int               `json:"current_round,omitempty"`
 	NextSeq                   int               `json:"next_seq"`
 	History                   []QCIssue         `json:"history"`
 	ArbitrationExecuted       bool              `json:"arbitration_executed,omitempty"`
@@ -112,6 +113,13 @@ func (l *QCLedger) SetCurrentRound(round int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.currentRound = round
+}
+
+// CurrentRound returns the QC round most recently assigned to newly opened issues.
+func (l *QCLedger) CurrentRound() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.currentRound
 }
 
 // OpenIssues validates all inputs atomically, assigns sequential QC-001.. IDs, and records them.
@@ -560,6 +568,7 @@ func (l *QCLedger) Snapshot() ([]byte, error) {
 
 	snap := qcLedgerSnapshot{
 		Criteria:                  maps.Clone(l.criteria),
+		CurrentRound:              l.currentRound,
 		NextSeq:                   l.nextSeq,
 		History:                   cloneQCIssues(l.history),
 		ArbitrationExecuted:       l.arbitrationExecuted,
@@ -636,6 +645,7 @@ func (l *QCLedger) Restore(data []byte) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.criteria = maps.Clone(snap.Criteria)
+	l.currentRound = snap.CurrentRound
 	l.nextSeq = snap.NextSeq
 	l.history = normalizedHistory
 	l.byID = byID
@@ -712,6 +722,22 @@ func ClearQCLedgerArbitrationState(raw []byte) ([]byte, error) {
 		return nil, fmt.Errorf("marshal qc ledger snapshot: %w", err)
 	}
 	return cleared, nil
+}
+
+// QCLedgerSnapshotCurrentRound extracts the persisted current QC round from a checkpoint's
+// QC ledger snapshot. It returns (0, false) for an empty or malformed snapshot.
+func QCLedgerSnapshotCurrentRound(data []byte) (int, bool) {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return 0, false
+	}
+	var snap qcLedgerSnapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return 0, false
+	}
+	if snap.CurrentRound < 0 {
+		return 0, false
+	}
+	return snap.CurrentRound, true
 }
 
 func (l *QCLedger) ensureInit() {

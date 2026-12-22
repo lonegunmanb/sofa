@@ -297,6 +297,23 @@ export interface DiaryInput {
   next_steps: string[]
 }
 
+export interface ResumeNodeOptions {
+  resetQcRounds?: boolean
+  extraQcRounds?: number
+  message?: string
+}
+
+export interface ResumeNodeResponse {
+  resumed: boolean
+  run_id: string
+  node_addr: string
+  status: NodeStatus
+  generation: number
+  qc_round_budget: number
+  checkpoint_ref: string
+  guidance_id?: string
+}
+
 export interface CheckpointRecord {
   seq: number
   epoch: number
@@ -629,6 +646,7 @@ export interface NodeDetailResponse {
   worker_process_id?: string
   worker_app_id?: string
   last_error?: string
+  resume_eligible?: boolean
   checkpoints?: CheckpointRecord[]
   pending_interjections?: HumanInterjection[]
   interjection_log?: InterjectionRecord[]
