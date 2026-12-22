@@ -76,6 +76,7 @@ type Server struct {
 	publicErr       chan error
 	taskEvents      *task.TaskEventBuffer
 	taskEventsOnce  sync.Once
+	resumeReplays   map[resumeReplayKey]resumeReplayEntry
 }
 
 // New validates security invariants and builds the dual-listener server without binding sockets.
