@@ -420,14 +420,75 @@ type ClaimSlotReq struct {
 	// NoQueue turns the claim into a short probe: a miss never queues and never opens a drain
 	// reservation, so a polling trap cannot amplify StateStore writes.
 	NoQueue bool `json:"no_queue,omitempty"`
+}
 
-	// Process-local control-projection hints populated by RegistryLogic after
-	// domain evaluation; never serialized on the wire.
-	OwnerKey         string `json:"-"`
-	LeaseGen         uint64 `json:"-"`
-	DrainHolderKey   string `json:"-"`
-	DrainHolderOwner string `json:"-"`
-	DrainHolderGen   uint64 `json:"-"`
+// ClaimOutcome is the total claim verdict enum consumed by the generated
+// control-projection switch.
+type ClaimOutcome string
+
+// ClaimOutcome values.
+const (
+	ClaimGranted                 ClaimOutcome = "granted"
+	ClaimGrantedDraining         ClaimOutcome = "granted_draining"
+	ClaimIdempotent              ClaimOutcome = "idempotent"
+	ClaimQueued                  ClaimOutcome = "queued"
+	ClaimQueuedReserved          ClaimOutcome = "queued_reserved"
+	ClaimQueuedNoDrain           ClaimOutcome = "queued_no_drain"
+	ClaimQueuedDrainRetargeted   ClaimOutcome = "queued_drain_retargeted"
+	ClaimDrainBlocked            ClaimOutcome = "drain_blocked"
+	ClaimRejected                ClaimOutcome = "rejected"
+	ClaimRejectedDrainCleared    ClaimOutcome = "rejected_drain_cleared"
+	ClaimRejectedDrainRetargeted ClaimOutcome = "rejected_drain_retargeted"
+	ClaimNoFit                   ClaimOutcome = "no_fit"
+)
+
+// ReleaseOutcome is the total release verdict enum consumed by the generated
+// control-projection switch.
+type ReleaseOutcome string
+
+// ReleaseOutcome values.
+const (
+	ReleaseFreed                 ReleaseOutcome = "freed"
+	ReleaseReservation           ReleaseOutcome = "reservation"
+	ReleaseReservationRetargeted ReleaseOutcome = "reservation_retargeted"
+	ReleaseClosed                ReleaseOutcome = "closed"
+	ReleaseAlreadyEmpty          ReleaseOutcome = "already_empty"
+)
+
+// ControlSnapshot captures the prior control projection inputs the domain needs
+// to derive the typed owner-generation and drain projection of one transition.
+type ControlSnapshot struct {
+	OwnerActiveGen  map[string]uint64
+	OwnerPendingGen map[string]uint64
+	DrainActive     bool
+	DrainHolder     string
+	DrainOwner      string
+	DrainGen        uint64
+}
+
+// ClaimProjection is the strongly typed transition projection a ClaimSlot
+// domain evaluation returns to the generated actor. The generated switch reads
+// Outcome and the projection fields directly, so no hidden request field or
+// in-place request mutation is needed.
+type ClaimProjection struct {
+	Outcome          ClaimOutcome
+	OwnerKey         string
+	LeaseGen         uint64
+	DrainHolderKey   string
+	DrainHolderOwner string
+	DrainHolderGen   uint64
+}
+
+// ReleaseProjection is the strongly typed transition projection a ReleaseSlot
+// domain evaluation returns to the generated actor.
+type ReleaseProjection struct {
+	Outcome             ReleaseOutcome
+	OwnerKey            string
+	RemainingActiveGen  uint64
+	RemainingPendingGen uint64
+	DrainHolderKey      string
+	DrainHolderOwner    string
+	DrainHolderGen      uint64
 }
 
 // ClaimSlotResp describes whether a slot was granted and which worker owns it. When no
@@ -553,15 +614,6 @@ type ClaimIssuanceFence struct {
 type ReleaseSlotReq struct {
 	LeaseID  string `json:"lease_id,omitempty"`
 	LeaseKey string `json:"lease_key,omitempty"`
-
-	// Process-local control-projection hints populated by RegistryLogic after
-	// domain evaluation; never serialized on the wire.
-	OwnerKey            string `json:"-"`
-	RemainingActiveGen  uint64 `json:"-"`
-	RemainingPendingGen uint64 `json:"-"`
-	DrainHolderKey      string `json:"-"`
-	DrainHolderOwner    string `json:"-"`
-	DrainHolderGen      uint64 `json:"-"`
 }
 
 // ReleaseSlotResp reports whether a matching active lease was found and released.

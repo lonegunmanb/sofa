@@ -449,12 +449,20 @@ func goDomainValueCall(domName string, e ExprIR) (method, outcome string, ok boo
 	return "", "", false
 }
 
-// goEvalOutcome splits actorspec.Eval[T](x) into x and T.
+// goEvalOutcome splits actorspec.Eval[T](x) into x and T. T may be a local
+// identifier or a package-qualified projection type such as regtypes.ClaimProjection.
 func goEvalOutcome(e ExprIR) (ExprIR, string, bool) {
-	if e.X == nil || e.X.Y == nil || e.X.Y.Kind != ExprIdent || e.X.Y.Name == "" {
+	if e.X == nil || e.X.Y == nil || e.X.Y.Name == "" {
 		return ExprIR{}, "", false
 	}
-	return e.Args[0], e.X.Y.Name, true
+	switch e.X.Y.Kind {
+	case ExprIdent:
+		return e.Args[0], e.X.Y.Name, true
+	case ExprSelector:
+		return e.Args[0], e.X.Y.GoString(), true
+	default:
+		return ExprIR{}, "", false
+	}
 }
 
 // goDomCallOf reports the callee name when e is exactly one call on the spec
@@ -936,6 +944,7 @@ func (g *goActorGen) render() error {
 	g.linef("")
 	g.linef("var _ actor.ServerContext = (*%s)(nil)", ir.ActorType)
 	g.linef("")
+	g.renderCheckInvariants()
 	g.renderHelpers()
 	g.renderConstructor()
 	g.renderCoalescedHelpers()
@@ -970,6 +979,7 @@ func (g *goActorGen) renderMemory() error {
 	g.depth--
 	g.linef("}")
 	g.linef("")
+	g.renderCheckInvariants()
 	g.renderCloneHelper(ir)
 	g.renderMemoryCloneDomainHelper(ir)
 	g.renderReadOnlyResponseHelpers(ir)
@@ -1135,6 +1145,7 @@ func (g *goActorGen) renderMemoryConstructor() {
 	g.depth--
 	g.linef("}")
 	g.linef("a := &%s{}", ir.ActorType)
+	g.renderInvariantHookWiring()
 	if len(ir.DomainMethods) > 0 {
 		g.linef("a.logic = logic")
 		g.linef("_, a.transactionalLogic = logic.(Transactional%s)", g.logicName())
@@ -1197,6 +1208,198 @@ func reminderRoutes(ir *ActorSpecIR) []reminderRoute {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
 	return out
+}
+
+// renderCheckInvariants emits CheckInvariants(ctrl Ctrl) error from every
+// safety Inv_* predicate declared in the spec.
+func (g *goActorGen) renderCheckInvariants() {
+	ir := g.ir
+	g.linef("// CheckInvariants checks every TLA+ safety invariant declared in the spec.")
+	g.linef("func CheckInvariants(ctrl %s) error {", ir.CtrlType)
+	g.depth++
+	if len(ir.Invariants) == 0 {
+		g.linef("_ = ctrl")
+		g.linef("return nil")
+		g.depth--
+		g.linef("}")
+		g.linef("")
+		return
+	}
+	for i := range ir.Invariants {
+		inv := &ir.Invariants[i]
+		expr, err := renderInvariantExpr(inv.Expr)
+		if err != nil {
+			// Validation catches unsupported forms before codegen; fall back to a
+			// fail-closed check instead of silently omitting the invariant.
+			g.linef("return errors.New(%q)", ir.ActorType+": invariant "+inv.Name+" is not renderable")
+			break
+		}
+		g.linef("if !(%s) {", expr)
+		g.depth++
+		g.linef("return errors.New(%q)", ir.ActorType+": invariant "+inv.Name+" violated")
+		g.depth--
+		g.linef("}")
+	}
+	g.linef("return nil")
+	g.depth--
+	g.linef("}")
+	g.linef("")
+}
+
+// renderInvariantHookWiring installs the generated CheckInvariants check and
+// optional actor-registered VerifyDomainParity on cfg.InvariantHook.
+func (g *goActorGen) renderInvariantHookWiring() {
+	ir := g.ir
+	ctrl, dom := ir.CtrlType, ir.DomainType
+	g.linef("invariantHook := cfg.InvariantHook")
+	g.linef("cfg.InvariantHook = func(ctrl %s, dom %s) error {", ctrl, dom)
+	g.depth++
+	g.linef("if err := CheckInvariants(ctrl); err != nil {")
+	g.depth++
+	g.linef("return err")
+	g.depth--
+	g.linef("}")
+	if len(ir.DomainMethods) > 0 {
+		g.linef("if verifier, ok := any(logic).(interface {")
+		g.depth++
+		g.linef("VerifyDomainParity(%s, %s) error", ctrl, dom)
+		g.depth--
+		g.linef("}); ok {")
+		g.depth++
+		g.linef("if err := verifier.VerifyDomainParity(ctrl, dom); err != nil {")
+		g.depth++
+		g.linef("return err")
+		g.depth--
+		g.linef("}")
+		g.depth--
+		g.linef("}")
+	}
+	g.linef("if invariantHook != nil {")
+	g.depth++
+	g.linef("return invariantHook(ctrl, dom)")
+	g.depth--
+	g.linef("}")
+	g.linef("return nil")
+	g.depth--
+	g.linef("}")
+}
+
+// renderInvariantExpr lowers a pure safety predicate ExprIR to native Go.
+func renderInvariantExpr(e *ExprIR) (string, error) {
+	if e == nil {
+		return "", errors.New("specgen: invariant predicate has no expression")
+	}
+	switch e.Kind {
+	case ExprIdent:
+		return e.Name, nil
+	case ExprLiteral, ExprOther:
+		return e.Value, nil
+	case ExprSelector:
+		if e.X == nil {
+			return e.Name, nil
+		}
+		base, err := renderInvariantExpr(e.X)
+		if err != nil {
+			return "", err
+		}
+		return base + "." + e.Name, nil
+	case ExprIndex:
+		x, err := renderInvariantExpr(e.X)
+		if err != nil {
+			return "", err
+		}
+		y, err := renderInvariantExpr(e.Y)
+		if err != nil {
+			return "", err
+		}
+		return x + "[" + y + "]", nil
+	case ExprParen:
+		x, err := renderInvariantExpr(e.X)
+		if err != nil {
+			return "", err
+		}
+		return "(" + x + ")", nil
+	case ExprStar:
+		x, err := renderInvariantExpr(e.X)
+		if err != nil {
+			return "", err
+		}
+		return "*" + x, nil
+	case ExprUnary:
+		x, err := renderInvariantExpr(e.X)
+		if err != nil {
+			return "", err
+		}
+		return "(" + e.Op + "(" + x + "))", nil
+	case ExprBinary:
+		x, err := renderInvariantExpr(e.X)
+		if err != nil {
+			return "", err
+		}
+		y, err := renderInvariantExpr(e.Y)
+		if err != nil {
+			return "", err
+		}
+		return "(" + x + " " + e.Op + " " + y + ")", nil
+	case ExprCall:
+		return renderInvariantCall(e)
+	}
+	return "", fmt.Errorf("specgen: unsupported invariant expression kind %q", e.Kind)
+}
+
+func renderInvariantCall(e *ExprIR) (string, error) {
+	if name, ok := actorspecCallName(e.X); ok {
+		return renderInvariantMarkerCall(name, e.Args)
+	}
+	args := make([]string, 0, len(e.Args))
+	for i := range e.Args {
+		arg, err := renderInvariantExpr(&e.Args[i])
+		if err != nil {
+			return "", err
+		}
+		args = append(args, arg)
+	}
+	joined := strings.Join(args, ", ")
+	if e.X == nil {
+		return "(" + joined + ")", nil
+	}
+	if e.X.Kind == ExprIdent && e.X.Name == "len" {
+		return "len(" + joined + ")", nil
+	}
+	base, err := renderInvariantExpr(e.X)
+	if err != nil {
+		return "", err
+	}
+	return base + "(" + joined + ")", nil
+}
+
+func renderInvariantMarkerCall(name string, args []ExprIR) (string, error) {
+	switch name {
+	case "Implies":
+		if len(args) != 2 {
+			return "", fmt.Errorf("specgen: Implies expects 2 arguments, got %d", len(args))
+		}
+		lhs, err := renderInvariantExpr(&args[0])
+		if err != nil {
+			return "", err
+		}
+		rhs, err := renderInvariantExpr(&args[1])
+		if err != nil {
+			return "", err
+		}
+		return "(!(" + lhs + ") || (" + rhs + "))", nil
+	case "SetHas", "SetLen", "SetPeek", "SeqHas", "SeqLen", "SeqHead", "SeqTail", "MapGet", "MapTrueCount":
+		parts := make([]string, 0, len(args))
+		for i := range args {
+			arg, err := renderInvariantExpr(&args[i])
+			if err != nil {
+				return "", err
+			}
+			parts = append(parts, arg)
+		}
+		return "actorrt." + name + "(" + strings.Join(parts, ", ") + ")", nil
+	}
+	return "", fmt.Errorf("specgen: unsupported invariant helper %q", name)
 }
 
 // renderHelpers emits the persistence, transport and reminder adapters.
@@ -1409,6 +1612,7 @@ func (g *goActorGen) renderConstructor() {
 	g.linef("func New%s(%s) *%s {", ir.ActorType, strings.Join(params, ", "), ir.ActorType)
 	g.depth++
 	g.linef("a := &%s{}", ir.ActorType)
+	g.renderInvariantHookWiring()
 	// Dapr assigns a multi-instance actor id after construction, so the runtime
 	// resolves the id lazily from the embedded actor instead of the constructor
 	// argument.

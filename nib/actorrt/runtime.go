@@ -85,6 +85,9 @@ type Config[TCtrl any, TDom any] struct {
 	// lets an actor roll back external side effects that were staged for a save
 	// that never became durable.
 	AfterSaveError func(ctx context.Context, env *PersistedEnvelope[TCtrl, TDom], err error)
+	// InvariantHook runs on every state transition before persistence. Returning
+	// an error aborts the save and leaves the prior committed state intact.
+	InvariantHook func(ctrl TCtrl, dom TDom) error
 }
 
 // Runtime is the generated Actor's persistence, outbox and reminder adapter.
@@ -268,6 +271,12 @@ func (r *Runtime[TCtrl, TDom]) SaveAtomic(ctx context.Context, sm actor.StateMan
 	}
 	if r.cfg.BeforeSave != nil {
 		if err := r.cfg.BeforeSave(ctx, &env); err != nil {
+			r.afterSaveError(ctx, &env, err)
+			return err
+		}
+	}
+	if r.cfg.InvariantHook != nil {
+		if err := r.cfg.InvariantHook(env.Control, env.Domain); err != nil {
 			r.afterSaveError(ctx, &env, err)
 			return err
 		}

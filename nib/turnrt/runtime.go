@@ -50,6 +50,9 @@ type Config[TCtrl any, TDom any] struct {
 	// committed state.
 	CloneCtrlChecked   func(TCtrl) (TCtrl, error)
 	CloneDomainChecked func(TDom) (TDom, error)
+	// InvariantHook runs on every dirty transition before state is committed.
+	// Returning an error rolls the transition back and fails the action turn.
+	InvariantHook func(ctrl TCtrl, dom TDom) error
 }
 
 // ActionFunc is one action handler executed under the machine turn lock.
@@ -221,7 +224,10 @@ func (m *Machine[TCtrl, TDom]) execute(ctx context.Context, action string, handl
 		turn.rollbackLocked()
 		return turn.violation
 	}
-	m.commitLocked(turn)
+	if err := m.commitLocked(turn); err != nil {
+		turn.rollbackLocked()
+		return err
+	}
 	m.traceSuccessLocked(action)
 	return nil
 }
@@ -454,14 +460,20 @@ func (m *Machine[TCtrl, TDom]) runWake(req wakeRequest) {
 	_ = m.Run(context.Background(), req.action, req.args...)
 }
 
-func (m *Machine[TCtrl, TDom]) commitLocked(turn *Turn[TCtrl, TDom]) {
+func (m *Machine[TCtrl, TDom]) commitLocked(turn *Turn[TCtrl, TDom]) error {
+	if turn.dirty && m.cfg.InvariantHook != nil {
+		if err := m.cfg.InvariantHook(turn.ctrl, turn.dom); err != nil {
+			return err
+		}
+	}
 	turn.commitTxLocked()
 	if !turn.dirty {
-		return
+		return nil
 	}
 	m.ctrl = turn.ctrl
 	m.dom = turn.dom
 	turn.dirty = false
+	return nil
 }
 
 func (m *Machine[TCtrl, TDom]) traceSuccessLocked(action string) {
@@ -697,7 +709,10 @@ func CutValue[T any, TCtrl any, TDom any](t *Turn[TCtrl, TDom], effect func() (T
 	if effect == nil {
 		return zero, ErrNilEffect
 	}
-	t.m.commitLocked(t)
+	if err := t.m.commitLocked(t); err != nil {
+		t.violation = err
+		return zero, err
+	}
 	t.m.turnMu.Unlock()
 	t.locked = false
 

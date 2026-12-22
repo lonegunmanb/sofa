@@ -907,6 +907,10 @@ type tlaScope struct {
 	localDom  map[string]string
 	valVars   map[string]string
 	binders   *tlaBinders
+	// projLocals maps a local bound to an actorspec.Eval[Proj](...) projection
+	// to the projection struct type, so proj.<Field> translates to the same
+	// nondeterministic environment variable as req_<field>.
+	projLocals map[string]string
 }
 
 func (s *tlaScope) clone() *tlaScope {
@@ -922,6 +926,10 @@ func (s *tlaScope) clone() *tlaScope {
 	cp.valVars = map[string]string{}
 	for k, v := range s.valVars {
 		cp.valVars[k] = v
+	}
+	cp.projLocals = map[string]string{}
+	for k, v := range s.projLocals {
+		cp.projLocals[k] = v
 	}
 	return &cp
 }
@@ -1040,6 +1048,8 @@ func (g *tlaGen) translateSelector(e *ExprIR, sc *tlaScope, p *tlaPath) (string,
 		return sc.binders.reminderVar + "." + tlaSnake(e.Name), nil
 	case sc.binders != nil && base == sc.binders.reqParam:
 		return g.requestField(base, e.Name, sc)
+	case sc.binders != nil && sc.projLocals[base] != "":
+		return g.requestFieldTyped(sc.binders.reqParam, e.Name, sc.projLocals[base], sc)
 	}
 	if accessor, ok := sc.valVars[base]; ok {
 		return accessor + "." + tlaSnake(e.Name), nil
@@ -1050,8 +1060,12 @@ func (g *tlaGen) translateSelector(e *ExprIR, sc *tlaScope, p *tlaPath) (string,
 // requestField binds a request struct field as a nondeterministic environment
 // value and returns its TLA+ name.
 func (g *tlaGen) requestField(param, field string, sc *tlaScope) (string, error) {
+	return g.requestFieldTyped(param, field, sc.binders.reqType, sc)
+}
+
+func (g *tlaGen) requestFieldTyped(param, field, typName string, sc *tlaScope) (string, error) {
 	name := param + "_" + tlaSnake(field)
-	dom, err := g.requestFieldDomain(sc.binders.reqType, field)
+	dom, err := g.requestFieldDomain(typName, field)
 	if err != nil {
 		return "", err
 	}
@@ -1495,6 +1509,14 @@ func (g *tlaGen) cancelReminderStage(call *CallIR, p *tlaPath) error {
 func (g *tlaGen) assignStage(st StageIR, sc *tlaScope, p *tlaPath) error {
 	if len(st.Targets) == 0 || len(st.Values) == 0 {
 		return fmt.Errorf("malformed assignment")
+	}
+	// Typed projection assignment: remember the struct type so proj.<Field>
+	// reads bind the same nondeterministic environment variables as req.<Field>.
+	if st.ProjectionType != "" && st.Targets[0].Kind == ExprIdent {
+		if name := st.Targets[0].Name; name != "_" {
+			sc.projLocals[name] = st.ProjectionType
+		}
+		return nil
 	}
 	// Local variable declaration: hoist as a pre-state expression.
 	if st.Targets[0].Kind == ExprIdent {
@@ -2083,8 +2105,13 @@ func (g *tlaGen) domainOf(e *ExprIR, sc *tlaScope, p *tlaPath) (string, error) {
 		}
 		return "", fmt.Errorf("cannot infer the domain of %q", e.GoString())
 	case ExprSelector:
-		if e.X != nil && e.X.Kind == ExprIdent && sc.binders != nil && e.X.Name == sc.binders.reqParam {
-			return g.requestFieldDomain(sc.binders.reqType, e.Name)
+		if e.X != nil && e.X.Kind == ExprIdent {
+			if projType := sc.projLocals[e.X.Name]; projType != "" {
+				return g.requestFieldDomain(projType, e.Name)
+			}
+			if sc.binders != nil && e.X.Name == sc.binders.reqParam {
+				return g.requestFieldDomain(sc.binders.reqType, e.Name)
+			}
 		}
 		return "", fmt.Errorf("cannot infer the domain of %q", e.GoString())
 	case ExprCall:
@@ -2131,12 +2158,13 @@ func (g *tlaGen) newScope(a *ActionIR) *tlaScope {
 		ctrlParam = "ctrl"
 	}
 	sc := &tlaScope{
-		gen:       g,
-		ctrlParam: ctrlParam,
-		stateVar:  "state",
-		locals:    map[string]string{},
-		localDom:  map[string]string{},
-		valVars:   map[string]string{},
+		gen:        g,
+		ctrlParam:  ctrlParam,
+		stateVar:   "state",
+		locals:     map[string]string{},
+		localDom:   map[string]string{},
+		valVars:    map[string]string{},
+		projLocals: map[string]string{},
 		binders: &tlaBinders{
 			dom:      map[string]string{},
 			reqParam: paramByRole(a, RoleRequest),

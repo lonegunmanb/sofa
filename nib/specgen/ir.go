@@ -371,8 +371,11 @@ type StageIR struct {
 	// Field/ContainerOp describe a ctrl container write.
 	Field       string `json:"field,omitempty"`
 	ContainerOp string `json:"container_op,omitempty"`
-	Line        int    `json:"line"`
-	Col         int    `json:"col"`
+	// ProjectionType is the typed projection struct returned by an
+	// actorspec.Eval[Proj](...) assignment.
+	ProjectionType string `json:"projection_type,omitempty"`
+	Line           int    `json:"line"`
+	Col            int    `json:"col"`
 }
 
 // ActionIR is one spec action function lowered into stages plus flat indexes

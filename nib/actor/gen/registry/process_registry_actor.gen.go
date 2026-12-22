@@ -379,9 +379,9 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 	}
 	nextDom = sfDom4
 	dirty = true
-	outcome := sfOut4
-	switch outcome {
-	case ClaimGranted:
+	proj := sfOut4
+	switch proj.Outcome {
+	case regtypes.ClaimGranted:
 		if actorrt.SetLen(nextCtrl.ReadyWorkers) > 0 {
 			workerID := actorrt.SetPeek(nextCtrl.ReadyWorkers)
 			nextCtrl.ClaimHeld = actorrt.MapSet(nextCtrl.ClaimHeld, req.LeaseKey, true)
@@ -389,32 +389,32 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 			nextCtrl.ClaimWorker = actorrt.MapSet(nextCtrl.ClaimWorker, req.LeaseKey, workerID)
 			dirty = true
 		}
-		sfBool1 := req.OwnerKey != ""
+		sfBool1 := proj.OwnerKey != ""
 		if sfBool1 {
-			sfBool1 = req.LeaseGen > 0
+			sfBool1 = proj.LeaseGen > 0
 		}
 		sfBool2 := sfBool1
 		if sfBool2 {
-			sfBool2 = req.LeaseGen > nextCtrl.OwnerActiveGen[req.OwnerKey]
+			sfBool2 = proj.LeaseGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
 		}
 		if sfBool2 {
-			nextCtrl.OwnerActiveGen = actorrt.MapSet(nextCtrl.OwnerActiveGen, req.OwnerKey, req.LeaseGen)
+			nextCtrl.OwnerActiveGen = actorrt.MapSet(nextCtrl.OwnerActiveGen, proj.OwnerKey, proj.LeaseGen)
 			dirty = true
 		}
-		sfBool3 := req.OwnerKey != ""
+		sfBool3 := proj.OwnerKey != ""
 		if sfBool3 {
-			sfBool3 = req.LeaseGen > 0
+			sfBool3 = proj.LeaseGen > 0
 		}
 		sfBool4 := sfBool3
 		if sfBool4 {
-			sfBool4 = nextCtrl.OwnerPendingGen[req.OwnerKey] > 0
+			sfBool4 = nextCtrl.OwnerPendingGen[proj.OwnerKey] > 0
 		}
 		sfBool5 := sfBool4
 		if sfBool5 {
-			sfBool5 = nextCtrl.OwnerPendingGen[req.OwnerKey] <= req.LeaseGen
+			sfBool5 = nextCtrl.OwnerPendingGen[proj.OwnerKey] <= proj.LeaseGen
 		}
 		if sfBool5 {
-			nextCtrl.OwnerPendingGen = actorrt.MapDelete(nextCtrl.OwnerPendingGen, req.OwnerKey, 0)
+			nextCtrl.OwnerPendingGen = actorrt.MapDelete(nextCtrl.OwnerPendingGen, proj.OwnerKey, 0)
 			dirty = true
 		}
 		if prevCtrl.DrainActive {
@@ -431,7 +431,7 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 			nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
 			dirty = true
 		}
-	case ClaimGrantedDraining:
+	case regtypes.ClaimGrantedDraining:
 		sfBool6 := !(nextCtrl.ClaimHeld[req.LeaseKey])
 		if sfBool6 {
 			sfBool6 = nextCtrl.DrainHolder != req.LeaseKey
@@ -447,37 +447,37 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 			nextCtrl.ClaimWorker = actorrt.MapSet(nextCtrl.ClaimWorker, req.LeaseKey, workerID)
 			dirty = true
 		}
-		sfBool8 := req.OwnerKey != ""
+		sfBool8 := proj.OwnerKey != ""
 		if sfBool8 {
-			sfBool8 = req.LeaseGen > 0
+			sfBool8 = proj.LeaseGen > 0
 		}
 		sfBool9 := sfBool8
 		if sfBool9 {
-			sfBool9 = req.LeaseGen > nextCtrl.OwnerActiveGen[req.OwnerKey]
+			sfBool9 = proj.LeaseGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
 		}
 		if sfBool9 {
-			nextCtrl.OwnerActiveGen = actorrt.MapSet(nextCtrl.OwnerActiveGen, req.OwnerKey, req.LeaseGen)
+			nextCtrl.OwnerActiveGen = actorrt.MapSet(nextCtrl.OwnerActiveGen, proj.OwnerKey, proj.LeaseGen)
 			dirty = true
 		}
-		sfBool10 := req.OwnerKey != ""
+		sfBool10 := proj.OwnerKey != ""
 		if sfBool10 {
-			sfBool10 = req.LeaseGen > 0
+			sfBool10 = proj.LeaseGen > 0
 		}
 		sfBool11 := sfBool10
 		if sfBool11 {
-			sfBool11 = nextCtrl.OwnerPendingGen[req.OwnerKey] > 0
+			sfBool11 = nextCtrl.OwnerPendingGen[proj.OwnerKey] > 0
 		}
 		sfBool12 := sfBool11
 		if sfBool12 {
-			sfBool12 = nextCtrl.OwnerPendingGen[req.OwnerKey] <= req.LeaseGen
+			sfBool12 = nextCtrl.OwnerPendingGen[proj.OwnerKey] <= proj.LeaseGen
 		}
 		if sfBool12 {
-			nextCtrl.OwnerPendingGen = actorrt.MapDelete(nextCtrl.OwnerPendingGen, req.OwnerKey, 0)
+			nextCtrl.OwnerPendingGen = actorrt.MapDelete(nextCtrl.OwnerPendingGen, proj.OwnerKey, 0)
 			dirty = true
 		}
-		sfBool13 := req.OwnerKey != ""
+		sfBool13 := proj.OwnerKey != ""
 		if sfBool13 {
-			sfBool13 = req.LeaseGen > 0
+			sfBool13 = proj.LeaseGen > 0
 		}
 		sfBool14 := sfBool13
 		if sfBool14 {
@@ -485,11 +485,11 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 		}
 		sfBool15 := sfBool14
 		if sfBool15 {
-			sfBool15 = nextCtrl.DrainOwner == req.OwnerKey
+			sfBool15 = nextCtrl.DrainOwner == proj.OwnerKey
 		}
 		sfBool16 := sfBool15
 		if sfBool16 {
-			sfBool16 = nextCtrl.DrainGen <= req.LeaseGen
+			sfBool16 = nextCtrl.DrainGen <= proj.LeaseGen
 		}
 		if sfBool16 {
 			nextCtrl.DrainPhase = "IDLE"
@@ -505,45 +505,45 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 			nextCtrl.DrainEpoch = nextCtrl.DrainEpoch + 1
 			dirty = true
 		}
-		sfBool17 := req.DrainHolderKey != ""
+		sfBool17 := proj.DrainHolderKey != ""
 		if sfBool17 {
-			sfBool17 = !(nextCtrl.ClaimHeld[req.DrainHolderKey])
+			sfBool17 = !(nextCtrl.ClaimHeld[proj.DrainHolderKey])
 		}
 		if sfBool17 {
-			sfBool18 := req.DrainHolderOwner != ""
+			sfBool18 := proj.DrainHolderOwner != ""
 			if sfBool18 {
-				sfBool18 = req.DrainHolderGen > 0
+				sfBool18 = proj.DrainHolderGen > 0
 			}
 			if sfBool18 {
-				sfBool19 := req.DrainHolderGen > nextCtrl.OwnerActiveGen[req.DrainHolderOwner]
+				sfBool19 := proj.DrainHolderGen > nextCtrl.OwnerActiveGen[proj.DrainHolderOwner]
 				if sfBool19 {
-					sfBool19 = req.DrainHolderGen >= nextCtrl.OwnerPendingGen[req.DrainHolderOwner]
+					sfBool19 = proj.DrainHolderGen >= nextCtrl.OwnerPendingGen[proj.DrainHolderOwner]
 				}
 				if sfBool19 {
-					nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, req.DrainHolderOwner, req.DrainHolderGen)
+					nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, proj.DrainHolderOwner, proj.DrainHolderGen)
 					dirty = true
 					sfBool20 := !(nextCtrl.DrainActive)
 					if !sfBool20 {
-						sfBool20 = nextCtrl.DrainHolder != req.DrainHolderKey
+						sfBool20 = nextCtrl.DrainHolder != proj.DrainHolderKey
 					}
 					sfBool21 := sfBool20
 					if !sfBool21 {
-						sfBool21 = nextCtrl.DrainOwner != req.DrainHolderOwner
+						sfBool21 = nextCtrl.DrainOwner != proj.DrainHolderOwner
 					}
 					sfBool22 := sfBool21
 					if !sfBool22 {
-						sfBool22 = nextCtrl.DrainGen != req.DrainHolderGen
+						sfBool22 = nextCtrl.DrainGen != proj.DrainHolderGen
 					}
 					if sfBool22 {
 						nextCtrl.DrainPhase = "RESERVED"
 						dirty = true
 						nextCtrl.DrainActive = true
 						dirty = true
-						nextCtrl.DrainHolder = req.DrainHolderKey
+						nextCtrl.DrainHolder = proj.DrainHolderKey
 						dirty = true
-						nextCtrl.DrainOwner = req.DrainHolderOwner
+						nextCtrl.DrainOwner = proj.DrainHolderOwner
 						dirty = true
-						nextCtrl.DrainGen = req.DrainHolderGen
+						nextCtrl.DrainGen = proj.DrainHolderGen
 						dirty = true
 						nextCtrl.DrainEpoch = nextCtrl.DrainEpoch + 1
 						dirty = true
@@ -575,7 +575,7 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 			} else {
 				sfBool24 := !(prevCtrl.DrainActive)
 				if !sfBool24 {
-					sfBool24 = prevCtrl.DrainHolder != req.DrainHolderKey
+					sfBool24 = prevCtrl.DrainHolder != proj.DrainHolderKey
 				}
 				sfBool25 := sfBool24
 				if !sfBool25 {
@@ -590,7 +590,7 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 					dirty = true
 					nextCtrl.DrainActive = true
 					dirty = true
-					nextCtrl.DrainHolder = req.DrainHolderKey
+					nextCtrl.DrainHolder = proj.DrainHolderKey
 					dirty = true
 					nextCtrl.DrainOwner = "none"
 					dirty = true
@@ -624,38 +624,38 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 				}
 			}
 		}
-	case ClaimIdempotent:
-		sfBool28 := req.OwnerKey != ""
+	case regtypes.ClaimIdempotent:
+		sfBool28 := proj.OwnerKey != ""
 		if sfBool28 {
-			sfBool28 = req.LeaseGen > 0
+			sfBool28 = proj.LeaseGen > 0
 		}
 		sfBool29 := sfBool28
 		if sfBool29 {
-			sfBool29 = req.LeaseGen > nextCtrl.OwnerActiveGen[req.OwnerKey]
+			sfBool29 = proj.LeaseGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
 		}
 		if sfBool29 {
-			nextCtrl.OwnerActiveGen = actorrt.MapSet(nextCtrl.OwnerActiveGen, req.OwnerKey, req.LeaseGen)
+			nextCtrl.OwnerActiveGen = actorrt.MapSet(nextCtrl.OwnerActiveGen, proj.OwnerKey, proj.LeaseGen)
 			dirty = true
 		}
-		sfBool30 := req.OwnerKey != ""
+		sfBool30 := proj.OwnerKey != ""
 		if sfBool30 {
-			sfBool30 = req.LeaseGen > 0
+			sfBool30 = proj.LeaseGen > 0
 		}
 		sfBool31 := sfBool30
 		if sfBool31 {
-			sfBool31 = nextCtrl.OwnerPendingGen[req.OwnerKey] > 0
+			sfBool31 = nextCtrl.OwnerPendingGen[proj.OwnerKey] > 0
 		}
 		sfBool32 := sfBool31
 		if sfBool32 {
-			sfBool32 = nextCtrl.OwnerPendingGen[req.OwnerKey] <= req.LeaseGen
+			sfBool32 = nextCtrl.OwnerPendingGen[proj.OwnerKey] <= proj.LeaseGen
 		}
 		if sfBool32 {
-			nextCtrl.OwnerPendingGen = actorrt.MapDelete(nextCtrl.OwnerPendingGen, req.OwnerKey, 0)
+			nextCtrl.OwnerPendingGen = actorrt.MapDelete(nextCtrl.OwnerPendingGen, proj.OwnerKey, 0)
 			dirty = true
 		}
-		sfBool33 := req.OwnerKey != ""
+		sfBool33 := proj.OwnerKey != ""
 		if sfBool33 {
-			sfBool33 = req.LeaseGen > 0
+			sfBool33 = proj.LeaseGen > 0
 		}
 		sfBool34 := sfBool33
 		if sfBool34 {
@@ -663,11 +663,11 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 		}
 		sfBool35 := sfBool34
 		if sfBool35 {
-			sfBool35 = prevCtrl.DrainOwner == req.OwnerKey
+			sfBool35 = prevCtrl.DrainOwner == proj.OwnerKey
 		}
 		sfBool36 := sfBool35
 		if sfBool36 {
-			sfBool36 = prevCtrl.DrainGen <= req.LeaseGen
+			sfBool36 = prevCtrl.DrainGen <= proj.LeaseGen
 		}
 		if sfBool36 {
 			nextCtrl.DrainPhase = "IDLE"
@@ -729,75 +729,75 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 				}
 			}
 		}
-	case ClaimQueued:
-		sfBool39 := req.OwnerKey != ""
+	case regtypes.ClaimQueued:
+		sfBool39 := proj.OwnerKey != ""
 		if sfBool39 {
-			sfBool39 = req.LeaseGen > 0
+			sfBool39 = proj.LeaseGen > 0
 		}
 		sfBool40 := sfBool39
 		if sfBool40 {
-			sfBool40 = req.LeaseGen > nextCtrl.OwnerActiveGen[req.OwnerKey]
+			sfBool40 = proj.LeaseGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
 		}
 		sfBool41 := sfBool40
 		if sfBool41 {
-			sfBool41 = req.LeaseGen >= nextCtrl.OwnerPendingGen[req.OwnerKey]
+			sfBool41 = proj.LeaseGen >= nextCtrl.OwnerPendingGen[proj.OwnerKey]
 		}
 		sfBool42 := sfBool41
 		if sfBool42 {
 			sfBool43 := nextCtrl.DrainActive
 			if sfBool43 {
-				sfBool43 = nextCtrl.DrainOwner == req.OwnerKey
+				sfBool43 = nextCtrl.DrainOwner == proj.OwnerKey
 			}
 			sfBool44 := sfBool43
 			if sfBool44 {
-				sfBool44 = nextCtrl.DrainGen < req.LeaseGen
+				sfBool44 = nextCtrl.DrainGen < proj.LeaseGen
 			}
 			sfBool42 = !(sfBool44)
 		}
 		if sfBool42 {
-			nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, req.OwnerKey, req.LeaseGen)
+			nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, proj.OwnerKey, proj.LeaseGen)
 			dirty = true
 		}
-	case ClaimQueuedDrainRetargeted:
-		sfBool45 := req.DrainHolderKey != ""
+	case regtypes.ClaimQueuedDrainRetargeted:
+		sfBool45 := proj.DrainHolderKey != ""
 		if sfBool45 {
-			sfBool45 = !(nextCtrl.ClaimHeld[req.DrainHolderKey])
+			sfBool45 = !(nextCtrl.ClaimHeld[proj.DrainHolderKey])
 		}
 		if sfBool45 {
-			sfBool46 := req.DrainHolderOwner != ""
+			sfBool46 := proj.DrainHolderOwner != ""
 			if sfBool46 {
-				sfBool46 = req.DrainHolderGen > 0
+				sfBool46 = proj.DrainHolderGen > 0
 			}
 			if sfBool46 {
-				sfBool47 := req.DrainHolderGen > nextCtrl.OwnerActiveGen[req.DrainHolderOwner]
+				sfBool47 := proj.DrainHolderGen > nextCtrl.OwnerActiveGen[proj.DrainHolderOwner]
 				if sfBool47 {
-					sfBool47 = req.DrainHolderGen >= nextCtrl.OwnerPendingGen[req.DrainHolderOwner]
+					sfBool47 = proj.DrainHolderGen >= nextCtrl.OwnerPendingGen[proj.DrainHolderOwner]
 				}
 				if sfBool47 {
-					nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, req.DrainHolderOwner, req.DrainHolderGen)
+					nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, proj.DrainHolderOwner, proj.DrainHolderGen)
 					dirty = true
 					sfBool48 := !(nextCtrl.DrainActive)
 					if !sfBool48 {
-						sfBool48 = nextCtrl.DrainHolder != req.DrainHolderKey
+						sfBool48 = nextCtrl.DrainHolder != proj.DrainHolderKey
 					}
 					sfBool49 := sfBool48
 					if !sfBool49 {
-						sfBool49 = nextCtrl.DrainOwner != req.DrainHolderOwner
+						sfBool49 = nextCtrl.DrainOwner != proj.DrainHolderOwner
 					}
 					sfBool50 := sfBool49
 					if !sfBool50 {
-						sfBool50 = nextCtrl.DrainGen != req.DrainHolderGen
+						sfBool50 = nextCtrl.DrainGen != proj.DrainHolderGen
 					}
 					if sfBool50 {
 						nextCtrl.DrainPhase = "RESERVED"
 						dirty = true
 						nextCtrl.DrainActive = true
 						dirty = true
-						nextCtrl.DrainHolder = req.DrainHolderKey
+						nextCtrl.DrainHolder = proj.DrainHolderKey
 						dirty = true
-						nextCtrl.DrainOwner = req.DrainHolderOwner
+						nextCtrl.DrainOwner = proj.DrainHolderOwner
 						dirty = true
-						nextCtrl.DrainGen = req.DrainHolderGen
+						nextCtrl.DrainGen = proj.DrainHolderGen
 						dirty = true
 						nextCtrl.DrainEpoch = nextCtrl.DrainEpoch + 1
 						dirty = true
@@ -829,7 +829,7 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 			} else {
 				sfBool52 := !(prevCtrl.DrainActive)
 				if !sfBool52 {
-					sfBool52 = prevCtrl.DrainHolder != req.DrainHolderKey
+					sfBool52 = prevCtrl.DrainHolder != proj.DrainHolderKey
 				}
 				sfBool53 := sfBool52
 				if !sfBool53 {
@@ -844,7 +844,7 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 					dirty = true
 					nextCtrl.DrainActive = true
 					dirty = true
-					nextCtrl.DrainHolder = req.DrainHolderKey
+					nextCtrl.DrainHolder = proj.DrainHolderKey
 					dirty = true
 					nextCtrl.DrainOwner = "none"
 					dirty = true
@@ -878,50 +878,50 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 				}
 			}
 		}
-		sfBool56 := req.OwnerKey != ""
+		sfBool56 := proj.OwnerKey != ""
 		if sfBool56 {
-			sfBool56 = req.LeaseGen > 0
+			sfBool56 = proj.LeaseGen > 0
 		}
 		sfBool57 := sfBool56
 		if sfBool57 {
-			sfBool57 = req.LeaseGen > nextCtrl.OwnerActiveGen[req.OwnerKey]
+			sfBool57 = proj.LeaseGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
 		}
 		sfBool58 := sfBool57
 		if sfBool58 {
-			sfBool58 = req.LeaseGen >= nextCtrl.OwnerPendingGen[req.OwnerKey]
+			sfBool58 = proj.LeaseGen >= nextCtrl.OwnerPendingGen[proj.OwnerKey]
 		}
 		sfBool59 := sfBool58
 		if sfBool59 {
 			sfBool60 := prevCtrl.DrainActive
 			if sfBool60 {
-				sfBool60 = prevCtrl.DrainOwner == req.OwnerKey
+				sfBool60 = prevCtrl.DrainOwner == proj.OwnerKey
 			}
 			sfBool61 := sfBool60
 			if sfBool61 {
-				sfBool61 = prevCtrl.DrainGen < req.LeaseGen
+				sfBool61 = prevCtrl.DrainGen < proj.LeaseGen
 			}
 			sfBool59 = !(sfBool61)
 		}
 		if sfBool59 {
-			nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, req.OwnerKey, req.LeaseGen)
+			nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, proj.OwnerKey, proj.LeaseGen)
 			dirty = true
 		}
-	case ClaimQueuedReserved:
-		sfBool62 := req.OwnerKey != ""
+	case regtypes.ClaimQueuedReserved:
+		sfBool62 := proj.OwnerKey != ""
 		if sfBool62 {
-			sfBool62 = req.LeaseGen > 0
+			sfBool62 = proj.LeaseGen > 0
 		}
 		if sfBool62 {
 			sfBool63 := !(nextCtrl.ClaimHeld[req.LeaseKey])
 			if sfBool63 {
-				sfBool63 = req.LeaseGen > nextCtrl.OwnerActiveGen[req.OwnerKey]
+				sfBool63 = proj.LeaseGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
 			}
 			sfBool64 := sfBool63
 			if sfBool64 {
-				sfBool64 = req.LeaseGen >= nextCtrl.OwnerPendingGen[req.OwnerKey]
+				sfBool64 = proj.LeaseGen >= nextCtrl.OwnerPendingGen[proj.OwnerKey]
 			}
 			if sfBool64 {
-				nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, req.OwnerKey, req.LeaseGen)
+				nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, proj.OwnerKey, proj.LeaseGen)
 				dirty = true
 				sfBool65 := !(nextCtrl.ClaimHeld[req.LeaseKey])
 				if sfBool65 {
@@ -931,11 +931,11 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 					}
 					sfBool67 := sfBool66
 					if !sfBool67 {
-						sfBool67 = prevCtrl.DrainOwner != req.OwnerKey
+						sfBool67 = prevCtrl.DrainOwner != proj.OwnerKey
 					}
 					sfBool68 := sfBool67
 					if !sfBool68 {
-						sfBool68 = prevCtrl.DrainGen != req.LeaseGen
+						sfBool68 = prevCtrl.DrainGen != proj.LeaseGen
 					}
 					sfBool65 = sfBool68
 				}
@@ -946,9 +946,9 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 					dirty = true
 					nextCtrl.DrainHolder = req.LeaseKey
 					dirty = true
-					nextCtrl.DrainOwner = req.OwnerKey
+					nextCtrl.DrainOwner = proj.OwnerKey
 					dirty = true
-					nextCtrl.DrainGen = req.LeaseGen
+					nextCtrl.DrainGen = proj.LeaseGen
 					dirty = true
 					nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
 					dirty = true
@@ -1032,7 +1032,7 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 				dirty = false
 			}
 		}
-	case ClaimQueuedNoDrain:
+	case regtypes.ClaimQueuedNoDrain:
 		if prevCtrl.DrainActive {
 			nextCtrl.DrainPhase = "IDLE"
 			dirty = true
@@ -1047,62 +1047,62 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 			nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
 			dirty = true
 		}
-		sfBool75 := req.OwnerKey != ""
+		sfBool75 := proj.OwnerKey != ""
 		if sfBool75 {
-			sfBool75 = req.LeaseGen > 0
+			sfBool75 = proj.LeaseGen > 0
 		}
 		sfBool76 := sfBool75
 		if sfBool76 {
-			sfBool76 = req.LeaseGen > nextCtrl.OwnerActiveGen[req.OwnerKey]
+			sfBool76 = proj.LeaseGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
 		}
 		sfBool77 := sfBool76
 		if sfBool77 {
-			sfBool77 = req.LeaseGen >= nextCtrl.OwnerPendingGen[req.OwnerKey]
+			sfBool77 = proj.LeaseGen >= nextCtrl.OwnerPendingGen[proj.OwnerKey]
 		}
 		if sfBool77 {
-			nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, req.OwnerKey, req.LeaseGen)
+			nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, proj.OwnerKey, proj.LeaseGen)
 			dirty = true
 		}
-	case ClaimRejectedDrainRetargeted:
-		sfBool78 := req.DrainHolderKey != ""
+	case regtypes.ClaimRejectedDrainRetargeted:
+		sfBool78 := proj.DrainHolderKey != ""
 		if sfBool78 {
-			sfBool78 = !(nextCtrl.ClaimHeld[req.DrainHolderKey])
+			sfBool78 = !(nextCtrl.ClaimHeld[proj.DrainHolderKey])
 		}
 		if sfBool78 {
-			sfBool79 := req.DrainHolderOwner != ""
+			sfBool79 := proj.DrainHolderOwner != ""
 			if sfBool79 {
-				sfBool79 = req.DrainHolderGen > 0
+				sfBool79 = proj.DrainHolderGen > 0
 			}
 			if sfBool79 {
-				sfBool80 := req.DrainHolderGen > nextCtrl.OwnerActiveGen[req.DrainHolderOwner]
+				sfBool80 := proj.DrainHolderGen > nextCtrl.OwnerActiveGen[proj.DrainHolderOwner]
 				if sfBool80 {
-					sfBool80 = req.DrainHolderGen >= nextCtrl.OwnerPendingGen[req.DrainHolderOwner]
+					sfBool80 = proj.DrainHolderGen >= nextCtrl.OwnerPendingGen[proj.DrainHolderOwner]
 				}
 				if sfBool80 {
-					nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, req.DrainHolderOwner, req.DrainHolderGen)
+					nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, proj.DrainHolderOwner, proj.DrainHolderGen)
 					dirty = true
 					sfBool81 := !(nextCtrl.DrainActive)
 					if !sfBool81 {
-						sfBool81 = nextCtrl.DrainHolder != req.DrainHolderKey
+						sfBool81 = nextCtrl.DrainHolder != proj.DrainHolderKey
 					}
 					sfBool82 := sfBool81
 					if !sfBool82 {
-						sfBool82 = nextCtrl.DrainOwner != req.DrainHolderOwner
+						sfBool82 = nextCtrl.DrainOwner != proj.DrainHolderOwner
 					}
 					sfBool83 := sfBool82
 					if !sfBool83 {
-						sfBool83 = nextCtrl.DrainGen != req.DrainHolderGen
+						sfBool83 = nextCtrl.DrainGen != proj.DrainHolderGen
 					}
 					if sfBool83 {
 						nextCtrl.DrainPhase = "RESERVED"
 						dirty = true
 						nextCtrl.DrainActive = true
 						dirty = true
-						nextCtrl.DrainHolder = req.DrainHolderKey
+						nextCtrl.DrainHolder = proj.DrainHolderKey
 						dirty = true
-						nextCtrl.DrainOwner = req.DrainHolderOwner
+						nextCtrl.DrainOwner = proj.DrainHolderOwner
 						dirty = true
-						nextCtrl.DrainGen = req.DrainHolderGen
+						nextCtrl.DrainGen = proj.DrainHolderGen
 						dirty = true
 						nextCtrl.DrainEpoch = nextCtrl.DrainEpoch + 1
 						dirty = true
@@ -1134,7 +1134,7 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 			} else {
 				sfBool85 := !(prevCtrl.DrainActive)
 				if !sfBool85 {
-					sfBool85 = prevCtrl.DrainHolder != req.DrainHolderKey
+					sfBool85 = prevCtrl.DrainHolder != proj.DrainHolderKey
 				}
 				sfBool86 := sfBool85
 				if !sfBool86 {
@@ -1149,7 +1149,7 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 					dirty = true
 					nextCtrl.DrainActive = true
 					dirty = true
-					nextCtrl.DrainHolder = req.DrainHolderKey
+					nextCtrl.DrainHolder = proj.DrainHolderKey
 					dirty = true
 					nextCtrl.DrainOwner = "none"
 					dirty = true
@@ -1183,7 +1183,7 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 				}
 			}
 		}
-	case ClaimRejectedDrainCleared:
+	case regtypes.ClaimRejectedDrainCleared:
 		if prevCtrl.DrainActive {
 			nextCtrl.DrainPhase = "IDLE"
 			dirty = true
@@ -1198,7 +1198,7 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 			nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
 			dirty = true
 		}
-	case ClaimDrainBlocked:
+	case regtypes.ClaimDrainBlocked:
 		sfBool89 := nextCtrl.DrainActive
 		if sfBool89 {
 			sfBool89 = nextCtrl.DrainHolder == req.LeaseKey
@@ -1217,8 +1217,8 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 			nextCtrl.DrainEpoch = nextCtrl.DrainEpoch + 1
 			dirty = true
 		}
-	case ClaimRejected:
-	case ClaimNoFit:
+	case regtypes.ClaimRejected:
+	case regtypes.ClaimNoFit:
 	}
 	if dirty {
 		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
@@ -1264,27 +1264,27 @@ func (a *ProcessRegistryActor) ReleaseSlot(ctx context.Context, req *regtypes.Re
 	}
 	nextDom = sfDom5
 	dirty = true
-	outcome := sfOut5
-	switch outcome {
-	case ReleaseFreed:
+	proj := sfOut5
+	switch proj.Outcome {
+	case regtypes.ReleaseFreed:
 		nextCtrl.ClaimHeld = actorrt.MapDelete(nextCtrl.ClaimHeld, req.LeaseKey, false)
 		dirty = true
 		nextCtrl.ClaimWorker = actorrt.MapDelete(nextCtrl.ClaimWorker, req.LeaseKey, "none")
 		dirty = true
-		sfBool1 := req.OwnerKey != ""
+		sfBool1 := proj.OwnerKey != ""
 		if sfBool1 {
-			sfBool1 = req.RemainingActiveGen < nextCtrl.OwnerActiveGen[req.OwnerKey]
+			sfBool1 = proj.RemainingActiveGen < nextCtrl.OwnerActiveGen[proj.OwnerKey]
 		}
 		if sfBool1 {
-			if req.RemainingActiveGen == 0 {
-				nextCtrl.OwnerActiveGen = actorrt.MapDelete(nextCtrl.OwnerActiveGen, req.OwnerKey, 0)
+			if proj.RemainingActiveGen == 0 {
+				nextCtrl.OwnerActiveGen = actorrt.MapDelete(nextCtrl.OwnerActiveGen, proj.OwnerKey, 0)
 				dirty = true
 			} else {
-				nextCtrl.OwnerActiveGen = actorrt.MapSet(nextCtrl.OwnerActiveGen, req.OwnerKey, req.RemainingActiveGen)
+				nextCtrl.OwnerActiveGen = actorrt.MapSet(nextCtrl.OwnerActiveGen, proj.OwnerKey, proj.RemainingActiveGen)
 				dirty = true
 			}
 		}
-	case ReleaseReservation:
+	case regtypes.ReleaseReservation:
 		sfBool2 := prevCtrl.DrainActive
 		if sfBool2 {
 			sfBool2 = prevCtrl.DrainHolder == req.LeaseKey
@@ -1305,33 +1305,33 @@ func (a *ProcessRegistryActor) ReleaseSlot(ctx context.Context, req *regtypes.Re
 		}
 		nextCtrl.ClaimHeld = actorrt.MapDelete(nextCtrl.ClaimHeld, req.LeaseKey, false)
 		dirty = true
-		sfBool3 := req.OwnerKey != ""
+		sfBool3 := proj.OwnerKey != ""
 		if sfBool3 {
-			sfBool3 = req.RemainingPendingGen < nextCtrl.OwnerPendingGen[req.OwnerKey]
+			sfBool3 = proj.RemainingPendingGen < nextCtrl.OwnerPendingGen[proj.OwnerKey]
 		}
 		sfBool4 := sfBool3
 		if sfBool4 {
-			sfBool5 := req.RemainingPendingGen == 0
+			sfBool5 := proj.RemainingPendingGen == 0
 			if !sfBool5 {
-				sfBool5 = req.RemainingPendingGen > nextCtrl.OwnerActiveGen[req.OwnerKey]
+				sfBool5 = proj.RemainingPendingGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
 			}
 			sfBool4 = sfBool5
 		}
 		if sfBool4 {
-			if req.RemainingPendingGen == 0 {
-				nextCtrl.OwnerPendingGen = actorrt.MapDelete(nextCtrl.OwnerPendingGen, req.OwnerKey, 0)
+			if proj.RemainingPendingGen == 0 {
+				nextCtrl.OwnerPendingGen = actorrt.MapDelete(nextCtrl.OwnerPendingGen, proj.OwnerKey, 0)
 				dirty = true
 			} else {
-				nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, req.OwnerKey, req.RemainingPendingGen)
+				nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, proj.OwnerKey, proj.RemainingPendingGen)
 				dirty = true
 			}
 			sfBool6 := nextCtrl.DrainActive
 			if sfBool6 {
-				sfBool6 = nextCtrl.DrainOwner == req.OwnerKey
+				sfBool6 = nextCtrl.DrainOwner == proj.OwnerKey
 			}
 			sfBool7 := sfBool6
 			if sfBool7 {
-				sfBool7 = nextCtrl.DrainGen > req.RemainingPendingGen
+				sfBool7 = nextCtrl.DrainGen > proj.RemainingPendingGen
 			}
 			if sfBool7 {
 				nextCtrl.DrainPhase = "IDLE"
@@ -1348,34 +1348,34 @@ func (a *ProcessRegistryActor) ReleaseSlot(ctx context.Context, req *regtypes.Re
 				dirty = true
 			}
 		}
-	case ReleaseReservationRetargeted:
-		sfBool8 := req.OwnerKey != ""
+	case regtypes.ReleaseReservationRetargeted:
+		sfBool8 := proj.OwnerKey != ""
 		if sfBool8 {
-			sfBool8 = req.RemainingPendingGen < nextCtrl.OwnerPendingGen[req.OwnerKey]
+			sfBool8 = proj.RemainingPendingGen < nextCtrl.OwnerPendingGen[proj.OwnerKey]
 		}
 		sfBool9 := sfBool8
 		if sfBool9 {
-			sfBool10 := req.RemainingPendingGen == 0
+			sfBool10 := proj.RemainingPendingGen == 0
 			if !sfBool10 {
-				sfBool10 = req.RemainingPendingGen > nextCtrl.OwnerActiveGen[req.OwnerKey]
+				sfBool10 = proj.RemainingPendingGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
 			}
 			sfBool9 = sfBool10
 		}
 		if sfBool9 {
-			if req.RemainingPendingGen == 0 {
-				nextCtrl.OwnerPendingGen = actorrt.MapDelete(nextCtrl.OwnerPendingGen, req.OwnerKey, 0)
+			if proj.RemainingPendingGen == 0 {
+				nextCtrl.OwnerPendingGen = actorrt.MapDelete(nextCtrl.OwnerPendingGen, proj.OwnerKey, 0)
 				dirty = true
 			} else {
-				nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, req.OwnerKey, req.RemainingPendingGen)
+				nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, proj.OwnerKey, proj.RemainingPendingGen)
 				dirty = true
 			}
 			sfBool11 := nextCtrl.DrainActive
 			if sfBool11 {
-				sfBool11 = nextCtrl.DrainOwner == req.OwnerKey
+				sfBool11 = nextCtrl.DrainOwner == proj.OwnerKey
 			}
 			sfBool12 := sfBool11
 			if sfBool12 {
-				sfBool12 = nextCtrl.DrainGen > req.RemainingPendingGen
+				sfBool12 = nextCtrl.DrainGen > proj.RemainingPendingGen
 			}
 			if sfBool12 {
 				nextCtrl.DrainPhase = "IDLE"
@@ -1392,45 +1392,45 @@ func (a *ProcessRegistryActor) ReleaseSlot(ctx context.Context, req *regtypes.Re
 				dirty = true
 			}
 		}
-		sfBool13 := req.DrainHolderKey != ""
+		sfBool13 := proj.DrainHolderKey != ""
 		if sfBool13 {
-			sfBool13 = !(nextCtrl.ClaimHeld[req.DrainHolderKey])
+			sfBool13 = !(nextCtrl.ClaimHeld[proj.DrainHolderKey])
 		}
 		if sfBool13 {
-			sfBool14 := req.DrainHolderOwner != ""
+			sfBool14 := proj.DrainHolderOwner != ""
 			if sfBool14 {
-				sfBool14 = req.DrainHolderGen > 0
+				sfBool14 = proj.DrainHolderGen > 0
 			}
 			if sfBool14 {
-				sfBool15 := req.DrainHolderGen > nextCtrl.OwnerActiveGen[req.DrainHolderOwner]
+				sfBool15 := proj.DrainHolderGen > nextCtrl.OwnerActiveGen[proj.DrainHolderOwner]
 				if sfBool15 {
-					sfBool15 = req.DrainHolderGen >= nextCtrl.OwnerPendingGen[req.DrainHolderOwner]
+					sfBool15 = proj.DrainHolderGen >= nextCtrl.OwnerPendingGen[proj.DrainHolderOwner]
 				}
 				if sfBool15 {
-					nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, req.DrainHolderOwner, req.DrainHolderGen)
+					nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, proj.DrainHolderOwner, proj.DrainHolderGen)
 					dirty = true
 					sfBool16 := !(nextCtrl.DrainActive)
 					if !sfBool16 {
-						sfBool16 = nextCtrl.DrainHolder != req.DrainHolderKey
+						sfBool16 = nextCtrl.DrainHolder != proj.DrainHolderKey
 					}
 					sfBool17 := sfBool16
 					if !sfBool17 {
-						sfBool17 = nextCtrl.DrainOwner != req.DrainHolderOwner
+						sfBool17 = nextCtrl.DrainOwner != proj.DrainHolderOwner
 					}
 					sfBool18 := sfBool17
 					if !sfBool18 {
-						sfBool18 = nextCtrl.DrainGen != req.DrainHolderGen
+						sfBool18 = nextCtrl.DrainGen != proj.DrainHolderGen
 					}
 					if sfBool18 {
 						nextCtrl.DrainPhase = "RESERVED"
 						dirty = true
 						nextCtrl.DrainActive = true
 						dirty = true
-						nextCtrl.DrainHolder = req.DrainHolderKey
+						nextCtrl.DrainHolder = proj.DrainHolderKey
 						dirty = true
-						nextCtrl.DrainOwner = req.DrainHolderOwner
+						nextCtrl.DrainOwner = proj.DrainHolderOwner
 						dirty = true
-						nextCtrl.DrainGen = req.DrainHolderGen
+						nextCtrl.DrainGen = proj.DrainHolderGen
 						dirty = true
 						nextCtrl.DrainEpoch = nextCtrl.DrainEpoch + 1
 						dirty = true
@@ -1462,7 +1462,7 @@ func (a *ProcessRegistryActor) ReleaseSlot(ctx context.Context, req *regtypes.Re
 			} else {
 				sfBool20 := !(prevCtrl.DrainActive)
 				if !sfBool20 {
-					sfBool20 = prevCtrl.DrainHolder != req.DrainHolderKey
+					sfBool20 = prevCtrl.DrainHolder != proj.DrainHolderKey
 				}
 				sfBool21 := sfBool20
 				if !sfBool21 {
@@ -1477,7 +1477,7 @@ func (a *ProcessRegistryActor) ReleaseSlot(ctx context.Context, req *regtypes.Re
 					dirty = true
 					nextCtrl.DrainActive = true
 					dirty = true
-					nextCtrl.DrainHolder = req.DrainHolderKey
+					nextCtrl.DrainHolder = proj.DrainHolderKey
 					dirty = true
 					nextCtrl.DrainOwner = "none"
 					dirty = true
@@ -1511,25 +1511,25 @@ func (a *ProcessRegistryActor) ReleaseSlot(ctx context.Context, req *regtypes.Re
 				}
 			}
 		}
-	case ReleaseClosed:
+	case regtypes.ReleaseClosed:
 		nextCtrl.ClaimHeld = actorrt.MapDelete(nextCtrl.ClaimHeld, req.LeaseKey, false)
 		dirty = true
 		nextCtrl.ClaimWorker = actorrt.MapDelete(nextCtrl.ClaimWorker, req.LeaseKey, "none")
 		dirty = true
-		sfBool24 := req.OwnerKey != ""
+		sfBool24 := proj.OwnerKey != ""
 		if sfBool24 {
-			sfBool24 = req.RemainingActiveGen < nextCtrl.OwnerActiveGen[req.OwnerKey]
+			sfBool24 = proj.RemainingActiveGen < nextCtrl.OwnerActiveGen[proj.OwnerKey]
 		}
 		if sfBool24 {
-			if req.RemainingActiveGen == 0 {
-				nextCtrl.OwnerActiveGen = actorrt.MapDelete(nextCtrl.OwnerActiveGen, req.OwnerKey, 0)
+			if proj.RemainingActiveGen == 0 {
+				nextCtrl.OwnerActiveGen = actorrt.MapDelete(nextCtrl.OwnerActiveGen, proj.OwnerKey, 0)
 				dirty = true
 			} else {
-				nextCtrl.OwnerActiveGen = actorrt.MapSet(nextCtrl.OwnerActiveGen, req.OwnerKey, req.RemainingActiveGen)
+				nextCtrl.OwnerActiveGen = actorrt.MapSet(nextCtrl.OwnerActiveGen, proj.OwnerKey, proj.RemainingActiveGen)
 				dirty = true
 			}
 		}
-	case ReleaseAlreadyEmpty:
+	case regtypes.ReleaseAlreadyEmpty:
 		if req.LeaseKey != "" {
 			nextCtrl.ClaimHeld = actorrt.MapDelete(nextCtrl.ClaimHeld, req.LeaseKey, false)
 			dirty = true

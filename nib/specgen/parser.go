@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -61,6 +62,9 @@ type parsedSpec struct {
 	effectsIface   string
 	effectsTargets map[*types.Func]MethodSignatureIR
 	actionDecls    []*ast.FuncDecl
+	// projectionTypes records typed projection structs returned by
+	// actorspec.Eval[Proj](...) so their field shapes enter the IR.
+	projectionTypes map[string]bool
 }
 
 // ParseFile loads the spec file at specPath (or the single `//sofa:actor` file
@@ -795,6 +799,22 @@ func (p *parsedSpec) collectQualifiedStructs(ir *ActorSpecIR) {
 			ir.Structs = append(ir.Structs, StructIR{Name: binding, Fields: fields})
 		}
 	}
+	projectionNames := make([]string, 0, len(p.projectionTypes))
+	for name := range p.projectionTypes {
+		projectionNames = append(projectionNames, name)
+	}
+	sort.Strings(projectionNames)
+	for _, binding := range projectionNames {
+		if binding == "" || index[binding] {
+			continue
+		}
+		fields, found := qualifiedStructFields(ir, imported, binding)
+		if !found {
+			continue
+		}
+		index[binding] = true
+		ir.Structs = append(ir.Structs, StructIR{Name: binding, Fields: fields})
+	}
 }
 
 // qualifiedStructCandidates lists the spellings a binding may be looked up under:
@@ -1385,6 +1405,13 @@ func (p *parsedSpec) parseAssignParts(targets, values []ast.Expr, operator strin
 		Col:      col,
 	})
 	if len(values) == 1 {
+		if projType, ok := p.projectionTypeOfExpr(values[0]); ok {
+			stage.ProjectionType = projType
+			if p.projectionTypes == nil {
+				p.projectionTypes = map[string]bool{}
+			}
+			p.projectionTypes[projType] = true
+		}
 		if call, ok := values[0].(*ast.CallExpr); ok {
 			if op, field, ok := p.containerOp(call, ctx.roles); ok {
 				stage.ContainerOp = op
@@ -1396,6 +1423,45 @@ func (p *parsedSpec) parseAssignParts(targets, values []ast.Expr, operator strin
 		}
 	}
 	return stage, nil
+}
+
+// projectionTypeOfExpr reports the rendered projection struct type when node is
+// an actorspec.Eval[Proj](...) call whose result is a named struct carrying an
+// Outcome field.
+func (p *parsedSpec) projectionTypeOfExpr(node ast.Expr) (string, bool) {
+	call, ok := node.(*ast.CallExpr)
+	if !ok {
+		return "", false
+	}
+	named, ok := p.projectionResult(call)
+	if !ok {
+		return "", false
+	}
+	return p.typeStringOf(named), true
+}
+
+// projectionResult resolves an actorspec.Eval[Proj](...) call whose result is a
+// named struct type.
+func (p *parsedSpec) projectionResult(call *ast.CallExpr) (*types.Named, bool) {
+	if call == nil {
+		return nil, false
+	}
+	ref, ok := p.resolveCall(call)
+	if !ok || ref.recv != nil || !p.isActorspecFunc(ref, "Eval") {
+		return nil, false
+	}
+	t := p.info.Types[call].Type
+	if t == nil {
+		return nil, false
+	}
+	named, ok := types.Unalias(t).(*types.Named)
+	if !ok {
+		return nil, false
+	}
+	if _, ok := named.Underlying().(*types.Struct); !ok {
+		return nil, false
+	}
+	return named, true
 }
 
 func (p *parsedSpec) parseSwitch(stmt *ast.SwitchStmt, ctx *lowerCtx, line, col int) (StageIR, error) {
@@ -1778,6 +1844,13 @@ func (p *parsedSpec) typeString(node ast.Expr) string {
 	if typ == nil {
 		return p.renderNode(node)
 	}
+	return p.typeStringOf(typ)
+}
+
+func (p *parsedSpec) typeStringOf(typ types.Type) string {
+	if typ == nil {
+		return ""
+	}
 	return types.TypeString(typ, func(pkg *types.Package) string {
 		if pkg == nil || (p.pkg.Types != nil && pkg.Path() == p.pkg.Types.Path()) {
 			return ""
@@ -1806,6 +1879,23 @@ func (p *parsedSpec) outcomeFor(fn *ast.FuncDecl, sw *ast.SwitchStmt) (*types.Na
 	case *ast.Ident:
 		call := p.evalBindingFor(fn, sw, tag)
 		if call == nil {
+			return nil, nil, false
+		}
+		named, ok := p.evalOutcome(call)
+		return named, call, ok
+	case *ast.SelectorExpr:
+		if tag.Sel.Name != "Outcome" {
+			return nil, nil, false
+		}
+		base, ok := tag.X.(*ast.Ident)
+		if !ok {
+			return nil, nil, false
+		}
+		call := p.evalBindingFor(fn, sw, base)
+		if call == nil {
+			return nil, nil, false
+		}
+		if _, ok := p.projectionResult(call); !ok {
 			return nil, nil, false
 		}
 		named, ok := p.evalOutcome(call)
@@ -1868,8 +1958,9 @@ func (p *parsedSpec) bindingCall(assign *ast.AssignStmt, obj types.Object) *ast.
 	return nil
 }
 
-// evalOutcome resolves an actorspec.Eval[TOut](...) call and returns its
-// instantiated result type.
+// evalOutcome resolves an actorspec.Eval[TOut](...) call and returns the
+// outcome enum named type it switches over: either TOut itself when TOut is a
+// named enum, or TOut.Outcome when TOut is a typed projection struct.
 func (p *parsedSpec) evalOutcome(call *ast.CallExpr) (*types.Named, bool) {
 	ref, ok := p.resolveCall(call)
 	if !ok || ref.recv != nil || !p.isActorspecFunc(ref, "Eval") {
@@ -1879,11 +1970,22 @@ func (p *parsedSpec) evalOutcome(call *ast.CallExpr) (*types.Named, bool) {
 	if t == nil {
 		return nil, false
 	}
-	named, ok := t.(*types.Named)
+	named, ok := types.Unalias(t).(*types.Named)
 	if !ok {
 		return nil, false
 	}
-	if p.pkg.Types != nil && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() != p.pkg.Types.Path() {
+	if st, isStruct := named.Underlying().(*types.Struct); isStruct {
+		for i := 0; i < st.NumFields(); i++ {
+			field := st.Field(i)
+			if field.Name() != "Outcome" {
+				continue
+			}
+			enum, ok := types.Unalias(field.Type()).(*types.Named)
+			if !ok {
+				return nil, true
+			}
+			return enum, true
+		}
 		return nil, true
 	}
 	return named, true
@@ -1894,19 +1996,14 @@ func (p *parsedSpec) outcomeTypeName(call *ast.CallExpr) string {
 	if call == nil {
 		return ""
 	}
+	if enum, ok := p.evalOutcome(call); ok && enum != nil {
+		return p.typeStringOf(enum)
+	}
 	t := p.info.Types[call].Type
 	if t == nil {
 		return ""
 	}
-	if named, ok := t.(*types.Named); ok {
-		return named.Obj().Name()
-	}
-	return types.TypeString(t, func(pkg *types.Package) string {
-		if pkg == nil {
-			return ""
-		}
-		return pkg.Name()
-	})
+	return p.typeStringOf(t)
 }
 
 // domainRespType reports the TResp of an `actorspec.DomainResp[TResp]()` return
