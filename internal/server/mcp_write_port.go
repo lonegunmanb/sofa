@@ -638,16 +638,27 @@ func boardBlockedByDecision(nodeAddr, kind, cardID string) error {
 		nodeAddr, kind, cardID, mcpserver.ToolRespondDecision)
 }
 
-// pendingNodeDecision reports whether a NodeActor still owns a pending decision card for the node.
+// pendingNodeDecision reports whether a NodeActor still owns a live pending decision card for the
+// node, ignoring already-persisted ghost PENDING cards whose owning node left WAITING_HUMAN.
 func (s *Server) pendingNodeDecision(ctx context.Context, runID, nodeAddr string) (run.DecisionCard, bool) {
 	st, err := s.cfg.Backend.GetNodeState(ctx, runID, nodeAddr)
 	if err != nil || st == nil {
 		return run.DecisionCard{}, false
 	}
-	for _, card := range st.DecisionCards {
-		if card.Status == run.DecisionStatusPending {
-			return card, true
+	var runState *run.GetRunStateResp
+	if s.cfg.Backend != nil {
+		if rs, rErr := s.cfg.Backend.GetRunState(ctx, runID); rErr == nil {
+			runState = rs
 		}
+	}
+	for _, card := range st.DecisionCards {
+		if card.Status != run.DecisionStatusPending {
+			continue
+		}
+		if decisionCardIsGhostPendingWithNodeStatus(runState, card, st.Status) {
+			continue
+		}
+		return card, true
 	}
 	return run.DecisionCard{}, false
 }

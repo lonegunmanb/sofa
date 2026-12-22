@@ -156,8 +156,20 @@ type pendingRerunCancel struct {
 }
 
 type pendingRerunReset struct {
-	NodeAddr string           `json:"node_addr"`
-	Request  ResetForRerunReq `json:"request"`
+	NodeAddr          string           `json:"node_addr"`
+	Request           ResetForRerunReq `json:"request"`
+	NibTaskID         string           `json:"nib_task_id,omitempty"`
+	NibGeneration     uint64           `json:"nib_generation,omitempty"`
+	NibControlVersion uint64           `json:"nib_control_version,omitempty"`
+}
+
+// rerunResetTarget is one worker address reset by a rerun cascade plus the superseded nib
+// task identity captured before the cascade advances that worker's generation and clears it.
+type rerunResetTarget struct {
+	Addr              string
+	NibTaskID         string
+	NibGeneration     uint64
+	NibControlVersion uint64
 }
 
 type pendingRerunCascade struct {
@@ -247,6 +259,9 @@ type nodeStateRecord struct {
 	DynamicExpanded      bool                 `json:"dynamic_expanded,omitempty"`
 	DynamicKeys          []string             `json:"dynamic_keys,omitempty"`     //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	DynamicElements      map[string]WireValue `json:"dynamic_elements,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	// ChildGenerationFloor records the next nib generation for children removed by a parent
+	// rerun cascade so re-expansion never reuses a canceled deterministic task identity.
+	ChildGenerationFloor map[string]uint64 `json:"child_generation_floor,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	// InitialRepoURL/InitialRef/InitialBaseSHA pin the upstream triple of a serialized_worker
 	// chain so slice 0 always restarts from the same base, even after a full cascade reset.
 	InitialRepoURL           string                         `json:"initial_repo_url,omitempty"`
@@ -2905,19 +2920,28 @@ func (a *RunActor) finishPendingRerunWork(ctx context.Context, work *pendingReru
 
 func (a *RunActor) resetPendingRerunNode(ctx context.Context, work *pendingRerunWork) (*pendingRerunStep, error) {
 	action := work.cascade.ResetNodes[0]
-	stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-	resp, resetErr := a.opts.NodeController.ResetForRerun(
-		stepCtx,
-		work.runID,
-		action.NodeAddr,
-		&action.Request,
-	)
-	cancelStep()
-	if resetErr != nil || resp == nil {
-		if resetErr == nil {
-			resetErr = errors.New("rerun node reset returned no response")
+	var resp *ResetForRerunResp
+	switch {
+	case a.opts.NodeController != nil:
+		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		var resetErr error
+		resp, resetErr = a.opts.NodeController.ResetForRerun(
+			stepCtx,
+			work.runID,
+			action.NodeAddr,
+			&action.Request,
+		)
+		cancelStep()
+		if resetErr != nil || resp == nil {
+			if resetErr == nil {
+				resetErr = errors.New("rerun node reset returned no response")
+			}
+			return a.pendingRerunRetryStep(ctx, work.cascade.TargetAddr, resetErr)
 		}
-		return a.pendingRerunRetryStep(ctx, work.cascade.TargetAddr, resetErr)
+	case strings.TrimSpace(action.NibTaskID) != "":
+		if cancelErr := a.cancelSupersededNibTask(ctx, work.cascade.TargetAddr, action); cancelErr != nil {
+			return a.pendingRerunRetryStep(ctx, work.cascade.TargetAddr, cancelErr)
+		}
 	}
 	state, err := a.consumePendingRerunReset(ctx, work.cascade.Sequence, action, resp)
 	if err != nil {
@@ -2925,6 +2949,37 @@ func (a *RunActor) resetPendingRerunNode(ctx context.Context, work *pendingRerun
 	}
 	a.clearAfterStepsMirror(ctx, state, action.NodeAddr)
 	return nil, nil
+}
+
+// cancelSupersededNibTask cancels the old nib task identity captured before the rerun reset
+// advanced the worker generation. A missing bridge has nothing to cancel; nib treats a missing
+// task as an idempotent tombstone, so retrying after a lost reply is safe.
+func (a *RunActor) cancelSupersededNibTask(ctx context.Context, targetAddr string, action pendingRerunReset) error {
+	bridge := a.nibBridge()
+	if bridge == nil || strings.TrimSpace(action.NibTaskID) == "" {
+		return nil
+	}
+	stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+	defer cancelStep()
+	controlVersion := action.NibControlVersion
+	current, getErr := bridge.GetTask(stepCtx, action.NibTaskID, action.NibGeneration)
+	if getErr != nil && !isNibTaskNotFound(getErr) {
+		return fmt.Errorf("run: inspect superseded nib task %s: %w", action.NibTaskID, getErr)
+	}
+	if getErr == nil && current != nil && current.Found {
+		controlVersion = current.ControlVersion + 1
+	}
+	_, err := bridge.Cancel(
+		stepCtx,
+		action.NibTaskID,
+		action.NibGeneration,
+		controlVersion,
+		"rerun:"+targetAddr,
+	)
+	if err != nil && !isNibTaskNotFound(err) {
+		return fmt.Errorf("run: cancel superseded nib task %s: %w", action.NibTaskID, err)
+	}
+	return nil
 }
 
 func (a *RunActor) pendingRerunRetryStep(ctx context.Context, targetAddr string, cause error) (*pendingRerunStep, error) {
@@ -2972,13 +3027,13 @@ func (a *RunActor) consumePendingRerunReset(
 		return st, nil
 	}
 	if rec := st.Nodes[action.NodeAddr]; rec != nil {
-		if resp.Epoch > rec.CurrentEpoch {
+		if resp != nil && resp.Epoch > rec.CurrentEpoch {
 			rec.CurrentEpoch = resp.Epoch
 		}
 		if rec.CurrentEpoch > rec.RerunEventFloor {
 			rec.RerunEventFloor = rec.CurrentEpoch
 		}
-		if resp.Status != "" {
+		if resp != nil && resp.Status != "" {
 			rec.Status = resp.Status
 		} else {
 			rec.Status = StatusPending
@@ -4891,6 +4946,7 @@ func (a *RunActor) expandDynamicWorkerLocked(scope *reconcileScope, n plan.NodeS
 				DependsOn:         []string{canon},
 				Status:            StatusPending,
 				CurrentEpoch:      1,
+				Generation:        rec.ChildGenerationFloor[instCanon],
 			}
 			scope.res.addTopologyNode(topologyReasonDynamicWorkerExpanded, scope.st.Nodes[instCanon])
 		}
@@ -5099,6 +5155,7 @@ func (a *RunActor) expandSerializedWorkerLocked(scope *reconcileScope, n plan.No
 				Status:            StatusPending,
 				CurrentEpoch:      1,
 				MergeEpoch:        1,
+				Generation:        rec.ChildGenerationFloor[instCanon],
 			}
 			scope.res.addTopologyNode(topologyReasonSerializedWorkerExpanded, scope.st.Nodes[instCanon])
 		}
@@ -7091,6 +7148,11 @@ func applyNodeDecisionCardLocked(rec *nodeStateRecord, card *DecisionCard) {
 			rec.PendingDecisionID = cardID
 			rec.DecisionAnswered = true
 		}
+	case DecisionStatusInvalidated:
+		if rec.PendingDecisionID == cardID {
+			rec.PendingDecisionID = ""
+			rec.DecisionAnswered = false
+		}
 	}
 }
 
@@ -7255,6 +7317,8 @@ func (a *RunActor) applyNodeStatusEventLocked(st *persistedRunState, loaded *pla
 	effects := nodeEventEffects{resetReason: "upstream fallback cascade"}
 	switch notice.Status {
 	case StatusQueuedSlot, StatusRunning:
+		// Keep an already-answered PendingDecisionID until ResumeTask consumes it (issue #162).
+		convergeNodeLeftWaitingHumanLocked(st, rec, a.opts.Clock(), true)
 		rec.Status = notice.Status
 		rec.NibPaused = false
 		if notice.Status == StatusRunning {
@@ -7275,6 +7339,7 @@ func (a *RunActor) applyNodeStatusEventLocked(st *persistedRunState, loaded *pla
 		rec.NibPaused = false
 		applyNodeWaitingHumanEventLocked(st, rec)
 	case StatusPaused:
+		convergeNodeLeftWaitingHumanLocked(st, rec, a.opts.Clock(), true)
 		rec.Status = StatusPaused
 		rec.NibPaused = true
 		if (st.ManualPaused || st.Status == RunStatusPausing) && !hasInFlightExecution(st) {
@@ -7287,10 +7352,12 @@ func (a *RunActor) applyNodeStatusEventLocked(st *persistedRunState, loaded *pla
 		// PAUSED state and apply the resume instead of leaving the run parked.
 		effects.shouldReconcile = !st.ManualPaused || (st.Status == RunStatusPaused && st.ResumeQueued)
 	case StatusSucceeded:
+		convergeNodeLeftWaitingHumanLocked(st, rec, a.opts.Clock(), false)
 		rec.NibPaused = false
 		a.applyNodeSucceededEventLocked(st, loaded, rec, notice)
 		effects.shouldReconcile = true
 	case StatusFailed:
+		convergeNodeLeftWaitingHumanLocked(st, rec, a.opts.Clock(), false)
 		rec.Status = StatusFailed
 		rec.NibPaused = false
 		rec.ErrorMessage = notice.ErrorMessage
@@ -7304,6 +7371,7 @@ func (a *RunActor) applyNodeStatusEventLocked(st *persistedRunState, loaded *pla
 		st.Status = RunStatusFailed
 		st.ErrorMessage = fmt.Sprintf("node %s failed: %s", notice.NodeAddr, rec.ErrorMessage)
 	case StatusFallbackTriggered:
+		convergeNodeLeftWaitingHumanLocked(st, rec, a.opts.Clock(), false)
 		effects = a.applyNodeFallbackEventLocked(st, loaded, rec, notice)
 	}
 	return effects
@@ -8949,6 +9017,7 @@ func (a *RunActor) foldSupersededResumePaused(ctx context.Context, canon, taskID
 	if rec == nil || rec.TaskID != taskID || nibNodeGeneration(rec) != generation {
 		return nil
 	}
+	convergeNodeLeftWaitingHumanLocked(&cur, rec, a.opts.Clock(), true)
 	rec.Status = StatusPaused
 	rec.ResumeInFlight = false
 	rec.SubmitUnconfirmed = false
@@ -8984,6 +9053,7 @@ func (a *RunActor) foldNibPauseOutcome(ctx context.Context, target nibControlTar
 		// Nib has accepted the stop but still holds an execution lease. Keep the node active
 		// even when the pre-pause status was PENDING (an unconfirmed submit or resume), so the
 		// run stays PAUSING and reconcile continues until nib confirms PAUSED.
+		convergeNodeLeftWaitingHumanLocked(&cur, rec, a.opts.Clock(), true)
 		rec.Status = StatusRunning
 		if cur.ManualPaused && cur.Status == RunStatusPaused {
 			cur.Status = RunStatusPausing
@@ -8991,20 +9061,19 @@ func (a *RunActor) foldNibPauseOutcome(ctx context.Context, target nibControlTar
 		rec.NibPaused = false
 		rec.ControlVersion = target.controlVersion
 	case status == model.TaskStatusPaused && !force:
+		convergeNodeLeftWaitingHumanLocked(&cur, rec, a.opts.Clock(), true)
 		rec.Status = StatusPaused
 		rec.ErrorMessage = ""
 		rec.SubmitUnconfirmed = false
 		rec.ResumeInFlight = false
 		rec.NibPaused = true
 		rec.ControlVersion = target.controlVersion
-		if !rec.DecisionAnswered {
-			rec.PendingDecisionID = ""
-		}
 		if cur.ManualPaused {
 			a.settlePausedRunLocked(&cur)
 		}
 	case status == model.TaskStatusCanceled && force:
 		// CANCELED is terminal in nib: the next resume must submit a fresh generation.
+		convergeNodeLeftWaitingHumanLocked(&cur, rec, a.opts.Clock(), false)
 		rec.Status = StatusPaused
 		advanceNibTaskGenerationForRework(rec)
 		rec.CurrentEpoch++
@@ -9358,16 +9427,15 @@ func resumeNodeRecordWithMode(st *persistedRunState, canon string, rec *nodeStat
 		// the node's checkpoints and work-branch state. A global resume never revives
 		// failed work.
 		if !preserveFailed {
+			convergeNodeLeftWaitingHumanLocked(st, rec, time.Now().UTC(), false)
 			bumpNibTaskGenerationIfOwned(rec)
 			rec.Status = StatusPending
 			rec.ErrorMessage = ""
 		}
 	case rec.Status == StatusPaused:
+		convergeNodeLeftWaitingHumanLocked(st, rec, time.Now().UTC(), true)
 		rec.Status = StatusPending
 		rec.ErrorMessage = ""
-		if !rec.DecisionAnswered {
-			rec.PendingDecisionID = ""
-		}
 	case rec.Kind == "worker" && rec.Status == StatusWaitingHuman:
 		return true
 	}
@@ -9861,6 +9929,7 @@ func (a *RunActor) prepareResumeFailedNode(ctx context.Context, addr string, pri
 	if !resetQCRounds {
 		consumedRound = checkpoint.ConsumedQCRound
 	}
+	convergeNodeLeftWaitingHumanLocked(&cur, rec, a.opts.Clock(), false)
 	bumpNibTaskGenerationIfOwned(rec)
 	// Reconcile only dispatches PENDING workers; it transitions this node to QUEUED_SLOT when
 	// the fresh generation is submitted. The run event below still announces QUEUED_SLOT so the
@@ -10313,7 +10382,7 @@ func (a *RunActor) prepareRerunStateLocked(
 	targetAddr string,
 	req *RerunNodeReq,
 	forceClearBase map[string]bool,
-	resetNodes []string,
+	resetNodes []rerunResetTarget,
 	cancelMerges []cancelMergeAction,
 ) {
 	st.Status = RunStatusRunning
@@ -10348,7 +10417,7 @@ func (a *RunActor) finishRerunNode(
 	targetAddr string,
 	req *RerunNodeReq,
 	forceClearBase map[string]bool,
-	resetNodes []string,
+	resetNodes []rerunResetTarget,
 	cancelMerges []cancelMergeAction,
 ) (*RerunNodeResp, error) {
 	if a.isAsyncMode() {
@@ -10399,7 +10468,7 @@ func buildPendingRerunCascade(
 	targetAddr string,
 	req *RerunNodeReq,
 	forceClearBase map[string]bool,
-	resetNodes []string,
+	resetNodes []rerunResetTarget,
 	cancelMerges []cancelMergeAction,
 ) *pendingRerunCascade {
 	pending := &pendingRerunCascade{
@@ -10416,7 +10485,8 @@ func buildPendingRerunCascade(
 			Request:      *cm.req,
 		})
 	}
-	for _, addr := range resetNodes {
+	for _, target := range resetNodes {
+		addr := target.Addr
 		reason := ""
 		clearConversation := false
 		if addr == targetAddr {
@@ -10424,7 +10494,10 @@ func buildPendingRerunCascade(
 			clearConversation = req.ClearConversation
 		}
 		pending.ResetNodes = append(pending.ResetNodes, pendingRerunReset{
-			NodeAddr: addr,
+			NodeAddr:          addr,
+			NibTaskID:         target.NibTaskID,
+			NibGeneration:     target.NibGeneration,
+			NibControlVersion: target.NibControlVersion,
 			Request: ResetForRerunReq{
 				ClearBaseSHA:       addr != targetAddr || forceClearBase[addr],
 				ClearInterjections: true,
@@ -10482,7 +10555,7 @@ func (a *RunActor) loadArchiveForRerunLocked(ctx context.Context, st *persistedR
 }
 
 // planRerunCascadeLocked rewinds the target, its downstream nodes and a serialized slice suffix.
-func (a *RunActor) planRerunCascadeLocked(st *persistedRunState, loaded *plan.LoadedArchive, targetAddr string) ([]cancelMergeAction, []string, map[string]bool, *RerunNodeResp) {
+func (a *RunActor) planRerunCascadeLocked(st *persistedRunState, loaded *plan.LoadedArchive, targetAddr string) ([]cancelMergeAction, []rerunResetTarget, map[string]bool, *RerunNodeResp) {
 	// A serialized_worker slice rerun keeps every earlier slice EXACTLY as published and resets
 	// every later slice, so the strict rolling chain re-serializes from the new output.
 	sliceParent, _, isSlice := serializedSliceTarget(st, targetAddr)
@@ -10505,19 +10578,50 @@ func (a *RunActor) planRerunCascadeLocked(st *persistedRunState, loaded *plan.Lo
 	}
 
 	var cancelMerges []cancelMergeAction
-	var resetNodes []string
+	var resetNodes []rerunResetTarget
 	for _, addr := range affected {
 		cancel, reset := a.resetRerunCascadeRecordLocked(st, addr, targetAddr, forceClearBase)
 		cancelMerges = append(cancelMerges, cancel...)
 		resetNodes = append(resetNodes, reset...)
 	}
+	invalidateRerunPendingTrapCardsLocked(st, affected, resetNodes, a.opts.Clock())
 	if isSlice && sliceParent != nil {
 		updateDynamicAggregateStatus(st, sliceParent)
 	}
 	return cancelMerges, resetNodes, forceClearBase, nil
 }
 
-func (a *RunActor) resetRerunCascadeRecordLocked(st *persistedRunState, addr, targetAddr string, forceClearBase map[string]bool) ([]cancelMergeAction, []string) {
+// invalidateRerunPendingTrapCardsLocked durably supersedes trap cards owned by every worker and
+// merge host reset by the rerun cascade, inside the same locked save transaction that bumps their
+// epochs. Without this, an old closed-PR or human-trap card could survive the reset and bind to a
+// later epoch's step at the same address.
+func invalidateRerunPendingTrapCardsLocked(st *persistedRunState, affected []string, resetNodes []rerunResetTarget, now time.Time) {
+	if st == nil {
+		return
+	}
+	resetAddrs := make([]string, 0, len(resetNodes))
+	for _, target := range resetNodes {
+		resetAddrs = append(resetAddrs, target.Addr)
+	}
+	seen := make(map[string]struct{}, len(affected)+len(resetAddrs))
+	for _, addr := range slices.Concat(affected, resetAddrs) {
+		addr = strings.TrimSpace(addr)
+		if addr == "" {
+			continue
+		}
+		if _, ok := seen[addr]; ok {
+			continue
+		}
+		seen[addr] = struct{}{}
+		target := addr
+		if rec := findNodeRecord(st, addr); rec != nil && strings.TrimSpace(rec.CanonicalAddress) != "" {
+			target = strings.TrimSpace(rec.CanonicalAddress)
+		}
+		invalidatePendingTrapCardsForNodeLocked(st, target, decisionSupersededNodeLeftWaitingHuman, now)
+	}
+}
+
+func (a *RunActor) resetRerunCascadeRecordLocked(st *persistedRunState, addr, targetAddr string, forceClearBase map[string]bool) ([]cancelMergeAction, []rerunResetTarget) {
 	if strings.HasSuffix(addr, "::outputs") {
 		modAddr := strings.TrimSuffix(addr, "::outputs")
 		if modRec := st.Nodes[modAddr]; modRec != nil && modRec.Kind == "module" {
@@ -10535,12 +10639,12 @@ func (a *RunActor) resetRerunCascadeRecordLocked(st *persistedRunState, addr, ta
 	case "merge":
 		return cancelMergeForRerun(st, rec, addr, targetAddr), nil
 	case "dynamic_worker":
-		var reset []string
-		resetDynamicParentForCascade(st, rec, &reset)
+		var reset []rerunResetTarget
+		resetDynamicParentForRerunCascade(st, rec, &reset)
 		return nil, reset
 	case "serialized_worker":
-		var reset []string
-		resetSerializedParentForCascade(st, rec, &reset)
+		var reset []rerunResetTarget
+		resetSerializedParentForRerunCascade(st, rec, &reset)
 		return nil, reset
 	case "module":
 		resetModuleRecordForCascade(rec)
@@ -10572,7 +10676,8 @@ func cancelMergeForRerun(st *persistedRunState, rec *nodeStateRecord, addr, targ
 	return out
 }
 
-func resetWorkerForRerun(st *persistedRunState, rec *nodeStateRecord, addr, targetAddr string, forceClearBase map[string]bool) []string {
+func resetWorkerForRerun(st *persistedRunState, rec *nodeStateRecord, addr, targetAddr string, forceClearBase map[string]bool) []rerunResetTarget {
+	target := captureNibRerunResetTarget(st.RunID, addr, rec)
 	clearBase := addr != targetAddr || forceClearBase[addr]
 	resetWorkerRecordForCascade(rec, clearBase)
 	if addr != targetAddr {
@@ -10585,7 +10690,76 @@ func resetWorkerForRerun(st *persistedRunState, rec *nodeStateRecord, addr, targ
 			updateDynamicAggregateStatus(st, dyn)
 		}
 	}
-	return []string{addr}
+	return []rerunResetTarget{target}
+}
+
+func resetDynamicParentForRerunCascade(st *persistedRunState, dynRec *nodeStateRecord, resetTargets *[]rerunResetTarget) {
+	recordParentChildGenerationFloors(st, dynRec)
+	*resetTargets = append(*resetTargets, captureCascadeNibResetTargets(st, dynRec)...)
+	var addresses []string
+	resetDynamicParentForCascade(st, dynRec, &addresses)
+}
+
+func resetSerializedParentForRerunCascade(st *persistedRunState, rec *nodeStateRecord, resetTargets *[]rerunResetTarget) {
+	recordParentChildGenerationFloors(st, rec)
+	*resetTargets = append(*resetTargets, captureCascadeNibResetTargets(st, rec)...)
+	var addresses []string
+	resetSerializedParentForCascade(st, rec, &addresses)
+}
+
+// recordParentChildGenerationFloors persists the generation floor for every nib-owned child
+// removed by a parent rerun cascade, so re-expansion advances past the canceled identity.
+func recordParentChildGenerationFloors(st *persistedRunState, rec *nodeStateRecord) {
+	for _, k := range rec.DynamicKeys {
+		instAddr := dynamicInstanceCanon(rec.CanonicalAddress, k)
+		inst := st.Nodes[instAddr]
+		if inst == nil || (inst.TaskID == "" && inst.Generation == 0 && inst.IssuedAt.IsZero()) {
+			continue
+		}
+		nextGeneration := nibNodeGeneration(inst) + 1
+		if rec.ChildGenerationFloor == nil {
+			rec.ChildGenerationFloor = make(map[string]uint64)
+		}
+		if nextGeneration > rec.ChildGenerationFloor[instAddr] {
+			rec.ChildGenerationFloor[instAddr] = nextGeneration
+		}
+	}
+}
+
+func captureCascadeNibResetTargets(st *persistedRunState, rec *nodeStateRecord) []rerunResetTarget {
+	targets := make([]rerunResetTarget, 0, len(rec.DynamicKeys))
+	for _, k := range rec.DynamicKeys {
+		instAddr := dynamicInstanceCanon(rec.CanonicalAddress, k)
+		if inst := st.Nodes[instAddr]; inst != nil {
+			targets = append(targets, captureNibRerunResetTarget(st.RunID, instAddr, inst))
+		}
+	}
+	return targets
+}
+
+// captureNibRerunResetTarget snapshots the superseded nib task identity before a rerun reset
+// advances the worker generation and clears its current task fields.
+func captureNibRerunResetTarget(runID, addr string, rec *nodeStateRecord) rerunResetTarget {
+	target := rerunResetTarget{Addr: addr}
+	if rec == nil {
+		return target
+	}
+	if rec.TaskID == "" && rec.Generation == 0 && rec.IssuedAt.IsZero() {
+		return target
+	}
+	generation := nibNodeGeneration(rec)
+	taskID := strings.TrimSpace(rec.TaskID)
+	if taskID == "" {
+		canon := strings.TrimSpace(rec.CanonicalAddress)
+		if canon == "" {
+			canon = addr
+		}
+		taskID = nibTaskID(runID, canon, NibTaskRoleWorker, generation)
+	}
+	target.NibTaskID = taskID
+	target.NibGeneration = generation
+	target.NibControlVersion = rec.ControlVersion + 1
+	return target
 }
 
 // applyRerunNodeResets runs the outside-the-lock cancel/reset RPCs and mirror cleanup.
@@ -10595,13 +10769,14 @@ func (a *RunActor) applyRerunNodeResets(
 	targetAddr string,
 	req *RerunNodeReq,
 	forceClearBase map[string]bool,
-	resetNodes []string,
+	resetNodes []rerunResetTarget,
 	cancelMerges []cancelMergeAction,
 ) {
 	for _, cm := range cancelMerges {
 		_, _ = a.opts.MergeController.CancelByRun(ctx, cm.repoURL, cm.targetBranch, cm.req)
 	}
-	for _, addr := range resetNodes {
+	for _, target := range resetNodes {
+		addr := target.Addr
 		// Reason and ClearConversation are operator intents aimed at the requested node only; a
 		// cascaded sibling must never inherit them or the same divider would be recorded N times.
 		reason := ""
@@ -10620,6 +10795,13 @@ func (a *RunActor) applyRerunNodeResets(
 			if rErr == nil && resp != nil {
 				a.updateNodeEpochFromRPC(ctx, addr, resp.Epoch, StatusPending)
 			}
+		} else if strings.TrimSpace(target.NibTaskID) != "" {
+			_ = a.cancelSupersededNibTask(ctx, targetAddr, pendingRerunReset{
+				NodeAddr:          addr,
+				NibTaskID:         target.NibTaskID,
+				NibGeneration:     target.NibGeneration,
+				NibControlVersion: target.NibControlVersion,
+			})
 		}
 		a.clearAfterStepsMirror(ctx, st, addr)
 	}
@@ -11457,6 +11639,7 @@ func buildNodeRunSummaries(st *persistedRunState) []NodeRunSummary {
 			TaskID:                        rec.TaskID,
 			Generation:                    rec.Generation,
 			ControlVersion:                rec.ControlVersion,
+			PendingDecisionID:             rec.PendingDecisionID,
 			WorkBranch:                    rec.WorkBranch,
 			CommitSHA:                     rec.CommitSHA,
 			Artifacts:                     slices.Clone(rec.Artifacts),
@@ -11646,6 +11829,7 @@ func (a *RunActor) ListDecisions(ctx context.Context, req *ListDecisionsReq) (*L
 	}
 
 	runID := st.RunID
+	prunePending := req != nil && req.Status == DecisionStatusPending
 	// Merge hosts own no NodeActor, so their trap human cards live in the Run state. Clone them
 	// before releasing the lock: the fan-out below must never touch actor state.
 	trapCards := cloneDecisionCards(st.TrapDecisions)
@@ -11654,6 +11838,7 @@ func (a *RunActor) ListDecisions(ctx context.Context, req *ListDecisionsReq) (*L
 		return nil, err
 	}
 	trapCards = append(trapCards, nibCards...)
+	trapCards = normalizeTrapDecisionCards(trapCards, &st, prunePending)
 
 	if req != nil && req.NodeAddr != "" {
 		return &ListDecisionsResp{RunID: runID, Decisions: scopedDecisionCards(trapCards, req.NodeAddr)}, nil
@@ -11661,7 +11846,6 @@ func (a *RunActor) ListDecisions(ctx context.Context, req *ListDecisionsReq) (*L
 
 	// A PENDING listing only cares about the hosts that can still own an undecided card, so the
 	// fan-out is bounded by the number of parked gates instead of the number of run nodes.
-	prunePending := req != nil && req.Status == DecisionStatusPending
 	workerAddrs := a.decisionWorkerAddrs(&st, prunePending)
 
 	// Read every candidate NodeActor state with a bounded fan-out into an index-addressed slice,
@@ -11676,8 +11860,9 @@ func (a *RunActor) ListDecisions(ctx context.Context, req *ListDecisionsReq) (*L
 	}
 
 	cards := make([]DecisionCard, 0, len(trapCards))
-	for _, nodeCards := range perNode {
-		cards = append(cards, nodeCards...)
+	for i, nodeCards := range perNode {
+		rec := st.Nodes[workerAddrs[i]]
+		cards = append(cards, normalizeDecisionCardsForNode(nodeCards, rec, prunePending)...)
 	}
 	cards = append(cards, trapCards...)
 	sortDecisionCards(cards)
@@ -11685,6 +11870,25 @@ func (a *RunActor) ListDecisions(ctx context.Context, req *ListDecisionsReq) (*L
 		RunID:     runID,
 		Decisions: cards,
 	}, nil
+}
+
+// normalizeTrapDecisionCards reconciles RunActor-owned trap cards with their host node status so
+// a card left PENDING after its host stopped waiting is never reported as answerable.
+func normalizeTrapDecisionCards(cards []DecisionCard, st *persistedRunState, onlyPending bool) []DecisionCard {
+	out := make([]DecisionCard, 0, len(cards))
+	byNode := make(map[string][]DecisionCard)
+	order := make([]string, 0, len(cards))
+	for _, card := range cards {
+		if _, seen := byNode[card.NodeAddr]; !seen {
+			order = append(order, card.NodeAddr)
+		}
+		byNode[card.NodeAddr] = append(byNode[card.NodeAddr], card)
+	}
+	for _, nodeAddr := range order {
+		rec := findNodeRecord(st, nodeAddr)
+		out = append(out, normalizeDecisionCardsForNode(byNode[nodeAddr], rec, onlyPending)...)
+	}
+	return out
 }
 
 func scopedDecisionCards(cards []DecisionCard, nodeAddr string) []DecisionCard {
@@ -11763,9 +11967,9 @@ func decisionHostKind(kind string) bool {
 }
 
 // workerCanOwnPendingDecision reports whether a worker in this status can still own an undecided
-// card. Every other status leaves the worker with nothing to answer for the current epoch.
+// card. Only WAITING_HUMAN can: PAUSED, RUNNING and terminal states have nothing to answer.
 func workerCanOwnPendingDecision(status NodeStatus) bool {
-	return status == StatusWaitingHuman || status == StatusPaused
+	return status == StatusWaitingHuman
 }
 
 func (a *RunActor) ensureArchiveLoadedNoLockHint(_ *persistedRunState) (*plan.LoadedArchive, error) {
@@ -11787,6 +11991,9 @@ func (a *RunActor) updateNodeEpochFromRPC(ctx context.Context, canonAddr string,
 			rec.CurrentEpoch = epoch
 		}
 		if status != "" {
+			if status != StatusWaitingHuman {
+				convergeNodeLeftWaitingHumanLocked(&cur, rec, a.opts.Clock(), false)
+			}
 			// The RunActor owns host completion: a NodeActor echo must never promote a host
 			// whose `after` chain still has outstanding steps.
 			if status != StatusSucceeded || !hasIncompleteAfterChain(rec) {
@@ -14765,13 +14972,29 @@ func readCtyStringListAttr(val cty.Value, attr string) []string {
 
 // SubmitTrapDecision resolves a Run-owned `trap_human` card of a merge host. It shares the exact
 // resolution path of the NodeActor answer event; server/UI wiring is deferred to slice 053.
-func (a *RunActor) SubmitTrapDecision(ctx context.Context, req *SubmitTrapDecisionReq) (*SubmitTrapDecisionResp, error) {
+func validateSubmitTrapDecisionReq(req *SubmitTrapDecisionReq) (string, *SubmitTrapDecisionResp) {
 	if req == nil {
-		return &SubmitTrapDecisionResp{ErrorCode: ErrCodeInvalidInput, ErrorMessage: "request is nil"}, nil
+		return "", &SubmitTrapDecisionResp{ErrorCode: ErrCodeInvalidInput, ErrorMessage: "request is nil"}
 	}
 	cardID := strings.TrimSpace(req.CardID)
 	if cardID == "" {
-		return &SubmitTrapDecisionResp{ErrorCode: ErrCodeInvalidInput, ErrorMessage: "card_id is required"}, nil
+		return "", &SubmitTrapDecisionResp{ErrorCode: ErrCodeInvalidInput, ErrorMessage: "card_id is required"}
+	}
+	return cardID, nil
+}
+
+func submitTrapDecisionDeletingResp(status RunStatus) *SubmitTrapDecisionResp {
+	return &SubmitTrapDecisionResp{
+		RunStatus:    status,
+		ErrorCode:    ErrCodeConflict,
+		ErrorMessage: fmt.Sprintf("cannot answer a trap decision of a run in state %s", status),
+	}
+}
+
+func (a *RunActor) SubmitTrapDecision(ctx context.Context, req *SubmitTrapDecisionReq) (*SubmitTrapDecisionResp, error) {
+	cardID, badReq := validateSubmitTrapDecisionReq(req)
+	if badReq != nil {
+		return badReq, nil
 	}
 
 	a.mu.Lock()
@@ -14787,11 +15010,7 @@ func (a *RunActor) SubmitTrapDecision(ctx context.Context, req *SubmitTrapDecisi
 	if st.Status == RunStatusDeleting || st.Status == RunStatusDeleted {
 		status := st.Status
 		a.mu.Unlock()
-		return &SubmitTrapDecisionResp{
-			RunStatus:    status,
-			ErrorCode:    ErrCodeConflict,
-			ErrorMessage: fmt.Sprintf("cannot answer a trap decision of a run in state %s", status),
-		}, nil
+		return submitTrapDecisionDeletingResp(status), nil
 	}
 	cardIdx, hostAddr, badResp := findPendingTrapDecision(st, cardID)
 	if badResp != nil {
@@ -14814,6 +15033,15 @@ func (a *RunActor) SubmitTrapDecision(ctx context.Context, req *SubmitTrapDecisi
 	}
 	card := &st.TrapDecisions[cardIdx]
 	rec := st.Nodes[hostAddr]
+	if !pendingTrapCardAnswerable(rec, card) {
+		status := st.Status
+		a.mu.Unlock()
+		return &SubmitTrapDecisionResp{
+			RunStatus:    status,
+			ErrorCode:    ErrCodeConflict,
+			ErrorMessage: "trap decision has been superseded by a newer rerun epoch",
+		}, nil
+	}
 	answer := TrapAnswer{
 		CardID:         cardID,
 		TrapType:       card.TrapType,
@@ -14947,6 +15175,12 @@ func applyTrapPRClosedAnswerLocked(
 
 // findPRClosedTrapStep finds the still-parked github_pr trap step a PR-closed card refers to.
 func findPRClosedTrapStep(rec *nodeStateRecord, card *DecisionCard) (*AfterStepRecord, error) {
+	if trapCardEpochSuperseded(rec, *card) {
+		return nil, fmt.Errorf(
+			"%w: PR closed card %q belongs to a superseded epoch",
+			ErrInvalidDecision, card.CardID,
+		)
+	}
 	for i := len(rec.AfterSteps) - 1; i >= 0; i-- {
 		candidate := rec.AfterSteps[i]
 		if candidate.Kind != AfterKindTrap || candidate.TrapType != TrapTypeGitHubPR {

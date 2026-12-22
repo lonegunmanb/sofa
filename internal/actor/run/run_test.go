@@ -6357,16 +6357,16 @@ func TestListDecisionsPrunesByWorkerStatus(t *testing.T) {
 
 	calls := counting.recorded()
 	slices.Sort(calls)
-	assert.Equal(t, []string{"worker.w16", "worker.w17"}, calls,
-		"a PENDING listing must only fan out to workers that can own an undecided card")
+	assert.Equal(t, []string{"worker.w16"}, calls,
+		"a PENDING listing must only fan out to WAITING_HUMAN nodes that can own an undecided card")
 
 	gotAddrs := make([]string, 0, len(pending.Decisions))
 	for _, c := range pending.Decisions {
 		gotAddrs = append(gotAddrs, c.NodeAddr)
 	}
 	slices.Sort(gotAddrs)
-	assert.Equal(t, []string{"worker.w16", "worker.w17"}, gotAddrs,
-		"WAITING_HUMAN and PAUSED hosts must both keep their parked gate visible")
+	assert.Equal(t, []string{"worker.w16"}, gotAddrs,
+		"a PAUSED node must not keep a stale PENDING card visible")
 
 	counting.reset()
 	all, err := h.runClient.ListDecisions(h.ctx, &run.ListDecisionsReq{})
@@ -6506,7 +6506,7 @@ func TestListDecisionsIncludesCoordinatorHosts(t *testing.T) {
 	}{
 		"worker.seed":             {run.StatusSucceeded, run.DecisionStatusAnswered},
 		"dynamic_worker.fan":      {run.StatusWaitingHuman, run.DecisionStatusPending},
-		"serialized_worker.chain": {run.StatusPaused, run.DecisionStatusPending},
+		"serialized_worker.chain": {run.StatusWaitingHuman, run.DecisionStatusPending},
 	}
 	h.nodeCtrl.mu.Lock()
 	for addr, host := range hosts {

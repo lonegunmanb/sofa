@@ -248,7 +248,6 @@ func nibDecisionToCard(runID string, decision client.Decision, meta *DecisionCar
 	if card.Epoch == 0 {
 		card.Epoch = nibDecisionEpoch(decision.OwnerRef.CorrelationID)
 	}
-	card.Status = DecisionStatusPending
 	if strings.EqualFold(strings.TrimSpace(decision.Status), nibDecisionStatusAnswered) {
 		selected, feedback, _ := decodeNibDecisionAnswer(decision.Answer)
 		card.Status = DecisionStatusAnswered
@@ -257,6 +256,12 @@ func nibDecisionToCard(runID string, decision client.Decision, meta *DecisionCar
 		card.ResultJSON = decision.Answer
 		card.AnsweredAt = &decision.AnsweredAt
 		card.UpdatedAt = decision.AnsweredAt
+		return card
+	}
+	// The Decision Center has no update API, so a RunActor-invalidated metadata card must win
+	// over the immutable PENDING record there; otherwise ghost cards resurrect on projection.
+	if card.Status == "" {
+		card.Status = DecisionStatusPending
 	}
 	return card
 }

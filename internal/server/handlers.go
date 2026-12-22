@@ -3294,9 +3294,18 @@ func (s *Server) decisionsForRun(ctx context.Context, rid string, query decision
 	if viaNib {
 		cards = s.enrichNibDecisionCardsFromRaw(ctx, rid, rawNib, st)
 	}
+	rawByID := make(map[string]nibclient.Decision, len(rawNib))
+	for _, raw := range rawNib {
+		rawByID[raw.ID] = raw
+	}
 	top := buildDecisionTopology(st)
+	nodeStatusCache := make(map[string]run.NodeStatus)
 	views := make([]decisionCardView, 0, len(cards))
 	for _, card := range cards {
+		card, skip := s.prepareDecisionCardForRun(ctx, rid, st, card, rawByID, query.Status, nodeStatusCache)
+		if skip {
+			continue
+		}
 		if query.Status != "" && card.Status != query.Status {
 			continue
 		}
@@ -3307,6 +3316,43 @@ func (s *Server) decisionsForRun(ctx context.Context, rid string, query decision
 		views = append(views, view)
 	}
 	return views, nil
+}
+
+func (s *Server) prepareDecisionCardForRun(
+	ctx context.Context,
+	rid string,
+	st *run.GetRunStateResp,
+	card run.DecisionCard,
+	rawByID map[string]nibclient.Decision,
+	status run.DecisionCardStatus,
+	nodeStatusCache map[string]run.NodeStatus,
+) (run.DecisionCard, bool) {
+	taskWaiting := false
+	if raw, ok := rawByID[card.CardID]; ok && card.Status == run.DecisionStatusPending {
+		switch s.nibTaskDecisionStateForCard(ctx, raw, card.CardID) {
+		case nibTaskDecisionWaiting:
+			if nibTaskOwnershipSuperseded(raw, st, card) {
+				card = markDecisionCardInvalidated(card)
+			} else {
+				taskWaiting = true
+			}
+		case nibTaskDecisionStale:
+			card = markDecisionCardInvalidated(card)
+		}
+	}
+	var nodeStatus run.NodeStatus
+	if !taskWaiting && decisionCardIsGhostPending(st, card) {
+		nodeStatus = s.decisionCardNodeStateStatus(ctx, rid, st, card, nodeStatusCache)
+	}
+	if status == run.DecisionStatusPending {
+		return card, !taskWaiting && decisionCardIsGhostPendingWithNodeStatus(st, card, nodeStatus)
+	}
+	if !taskWaiting {
+		if normalized, ghost := normalizeDecisionCardForRunWithNodeStatus(st, card, nodeStatus); ghost {
+			card = normalized
+		}
+	}
+	return card, false
 }
 
 // decisionRunVisibleForNib applies the legacy deleted/inactive run visibility rules to unscoped
@@ -3576,10 +3622,17 @@ func (s *Server) answerNibDecision(ctx context.Context, req RespondDecisionReque
 	if err := validateNibDecisionPreconditions(*decision, st); err != nil {
 		return nil, true, err
 	}
+	proxy.invalidateTask(decision.TaskID)
 	cache := newNibCardMetadataCache()
 	card, err := s.enrichNibDecisionCardFromRawStrict(ctx, decision.OwnerRef.ID, *decision, st, cache)
 	if err != nil {
 		return nil, true, err
+	}
+	if card.Status != run.DecisionStatusPending {
+		return nil, true, fmt.Errorf(
+			"%w: decision card %q has status %s, expected PENDING",
+			run.ErrInvalidDecision, card.CardID, card.Status,
+		)
 	}
 	if err := validateNibDecisionResponse(card, req); err != nil {
 		return nil, true, wrapNibProxyError(badRequestAPIError(err.Error()))
@@ -3595,18 +3648,7 @@ func (s *Server) answerNibDecision(ctx context.Context, req RespondDecisionReque
 		})
 	}
 	resolved := resp.Decision
-	if strings.TrimSpace(resolved.ID) == "" {
-		resolved = *decision
-	}
-	if strings.TrimSpace(resolved.TaskID) == "" {
-		resolved.TaskID = decision.TaskID
-	}
-	if resolved.Generation == 0 {
-		resolved.Generation = decision.Generation
-	}
-	if resolved.OwnerRef == (nibmodel.OwnerRef{}) {
-		resolved.OwnerRef = decision.OwnerRef
-	}
+	fillNibDecisionDefaults(&resolved, *decision)
 	answered := s.enrichNibDecisionCardFromRaw(ctx, resolved.OwnerRef.ID, resolved, st, cache)
 	if answered.RunID == "" {
 		answered.RunID = card.RunID
@@ -3625,6 +3667,21 @@ func (s *Server) answerNibDecision(ctx context.Context, req RespondDecisionReque
 	resolution := buildNibDecisionResolution(ctx, proxy, resolved, answered, req, st, resp.Accepted, autoResumed, resumedStatus)
 	s.publishNibDecisionTransition(resolution, req, *decision, autoResumed)
 	return resolution, true, nil
+}
+
+func fillNibDecisionDefaults(resolved *nibclient.Decision, decision nibclient.Decision) {
+	if strings.TrimSpace(resolved.ID) == "" {
+		*resolved = decision
+	}
+	if strings.TrimSpace(resolved.TaskID) == "" {
+		resolved.TaskID = decision.TaskID
+	}
+	if resolved.Generation == 0 {
+		resolved.Generation = decision.Generation
+	}
+	if resolved.OwnerRef == (nibmodel.OwnerRef{}) {
+		resolved.OwnerRef = decision.OwnerRef
+	}
 }
 
 // admitAndResumeNibDecisionTask resumes an answered nib task through the serialized Operator
@@ -3900,19 +3957,20 @@ func (s *Server) enrichNibDecisionCardFromRawStrict(
 		card.RunID = runID
 	}
 	if s.cfg.Backend == nil || runID == "" {
-		return card, nil
+		return s.normalizeNibDecisionCard(ctx, decision, card, st), nil
 	}
 	if cache == nil {
 		cache = newNibCardMetadataCache()
 	}
 	return s.enrichNibDecisionCardCached(
-		ctx, runID, card, st, cache, nibDecisionNeedsRunTrapMetadata(decision),
+		ctx, runID, decision, card, st, cache, nibDecisionNeedsRunTrapMetadata(decision),
 	)
 }
 
 func (s *Server) enrichNibDecisionCardCached(
 	ctx context.Context,
 	runID string,
+	decision nibclient.Decision,
 	card run.DecisionCard,
 	st *run.GetRunStateResp,
 	cache *nibCardMetadataCache,
@@ -3920,12 +3978,14 @@ func (s *Server) enrichNibDecisionCardCached(
 ) (run.DecisionCard, error) {
 	if st != nil {
 		if meta, ok := matchDecisionCard(st.TrapDecisions, card.CardID); ok {
-			return mergeDecisionCardMetadata(card, meta), nil
+			return s.normalizeNibDecisionCard(
+				ctx, decision, mergeDecisionCardMetadata(card, meta), st,
+			), nil
 		}
 	}
 	nodeAddr := strings.TrimSpace(card.NodeAddr)
 	if nodeAddr == "" {
-		return card, nil
+		return s.normalizeNibDecisionCard(ctx, decision, card, st), nil
 	}
 	metas, cached := cache.nodeCards[nodeAddr]
 	if !cached {
@@ -3935,10 +3995,12 @@ func (s *Server) enrichNibDecisionCardCached(
 		cache.nodeCards[nodeAddr] = metas
 	}
 	if meta, ok := matchDecisionCard(metas, card.CardID); ok {
-		return mergeDecisionCardMetadata(card, meta), nil
+		return s.normalizeNibDecisionCard(
+			ctx, decision, mergeDecisionCardMetadata(card, meta), st,
+		), nil
 	}
 	if !allowRunTrapMetadata {
-		return card, nil
+		return s.normalizeNibDecisionCard(ctx, decision, card, st), nil
 	}
 	trapMetas, cached := cache.trapCards[nodeAddr]
 	if !cached {
@@ -3952,9 +4014,11 @@ func (s *Server) enrichNibDecisionCardCached(
 		cache.trapCards[nodeAddr] = trapMetas
 	}
 	if meta, ok := matchDecisionCard(trapMetas, card.CardID); ok {
-		return mergeDecisionCardMetadata(card, meta), nil
+		return s.normalizeNibDecisionCard(
+			ctx, decision, mergeDecisionCardMetadata(card, meta), st,
+		), nil
 	}
-	return card, nil
+	return s.normalizeNibDecisionCard(ctx, decision, card, st), nil
 }
 
 // runTrapOwnsCard reports whether cardID is one of the RunActor-owned trap cards parked for host.
@@ -4114,6 +4178,7 @@ func (s *Server) lookupDecisionCardInRun(ctx context.Context, cardID, runID, nod
 	top := buildDecisionTopology(st)
 	if st != nil {
 		if card, ok := matchDecisionCard(st.TrapDecisions, cardID); ok {
+			card, _ = normalizeDecisionCardForRun(st, card)
 			view := top.view(card, st, false)
 			return &view, true, nil
 		}
@@ -4166,6 +4231,7 @@ func (s *Server) lookupNodeDecision(
 	if !ok {
 		return nil, false, false, nil
 	}
+	card, _ = normalizeDecisionCardForRun(st, card)
 	view := top.view(card, st, false)
 	return &view, true, true, nil
 }
@@ -4190,6 +4256,7 @@ func (s *Server) lookupListedDecision(
 	if !ok {
 		return nil, false, nil
 	}
+	card, _ = normalizeDecisionCardForRun(st, card)
 	view := top.view(card, st, false)
 	return &view, true, nil
 }

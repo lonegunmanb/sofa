@@ -148,15 +148,17 @@ type NodeRunSummary struct {
 	Status           NodeStatus `json:"status"`
 	CurrentEpoch     uint64     `json:"current_epoch"`
 	// TaskID/Generation/ControlVersion expose the nib task correlation owned by this node.
-	TaskID         string                       `json:"task_id,omitempty"`
-	Generation     uint64                       `json:"generation,omitempty"`
-	ControlVersion uint64                       `json:"control_version,omitempty"`
-	WorkBranch     string                       `json:"work_branch,omitempty"`
-	CommitSHA      string                       `json:"commit_sha,omitempty"`
-	Artifacts      []artifact.PublishedArtifact `json:"artifacts,omitempty"`    //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	DynamicKeys    []string                     `json:"dynamic_keys,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	ErrorMessage   string                       `json:"error_message,omitempty"`
-	AfterSteps     []AfterStepRecord            `json:"after_steps,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	TaskID         string `json:"task_id,omitempty"`
+	Generation     uint64 `json:"generation,omitempty"`
+	ControlVersion uint64 `json:"control_version,omitempty"`
+	// PendingDecisionID names the single decision card the node currently awaits, if any.
+	PendingDecisionID string                       `json:"pending_decision_id,omitempty"`
+	WorkBranch        string                       `json:"work_branch,omitempty"`
+	CommitSHA         string                       `json:"commit_sha,omitempty"`
+	Artifacts         []artifact.PublishedArtifact `json:"artifacts,omitempty"`    //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	DynamicKeys       []string                     `json:"dynamic_keys,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	ErrorMessage      string                       `json:"error_message,omitempty"`
+	AfterSteps        []AfterStepRecord            `json:"after_steps,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	// InitialRepoURL/InitialRef/InitialBaseSHA expose the pinned upstream triple a
 	// serialized_worker chain always re-derives slice 0 from.
 	InitialRepoURL string `json:"initial_repo_url,omitempty"`

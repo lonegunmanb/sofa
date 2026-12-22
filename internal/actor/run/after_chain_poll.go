@@ -1114,6 +1114,9 @@ func hasParkedTrapPRClosedCard(st *persistedRunState, rec *nodeStateRecord, inde
 		if card.Kind != DecisionKindTrapPRClosed || card.Status != DecisionStatusPending {
 			continue
 		}
+		if trapCardEpochSuperseded(rec, card) {
+			continue
+		}
 		if card.NodeAddr == rec.CanonicalAddress && card.TrapName == address {
 			return true
 		}

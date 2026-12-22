@@ -514,7 +514,7 @@ func (p *nibProxy) decisionRunIDs(ctx context.Context, status runpkg.DecisionCar
 		return nil, nil
 	}
 	filter := nibclient.DecisionFilter{}
-	if status != "" {
+	if status != "" && status != runpkg.DecisionStatusInvalidated {
 		filter.Status = strings.ToUpper(string(status))
 	}
 	resp, apiErr := p.listScopedDecisions(ctx, filter)
@@ -586,7 +586,9 @@ func (p *nibProxy) decisionCards(
 		return nil, false, nil
 	}
 	filter := nibclient.DecisionFilter{}
-	if status != "" {
+	// INVALIDATED is a server projection of stale raw PENDING cards, so upstream filtering must
+	// not drop those candidates before the projection can run.
+	if status != "" && status != runpkg.DecisionStatusInvalidated {
 		filter.Status = strings.ToUpper(string(status))
 	}
 	if trimmed := strings.TrimSpace(runID); trimmed != "" {
@@ -858,8 +860,20 @@ func mergeDecisionCardContext(card, meta runpkg.DecisionCard) runpkg.DecisionCar
 	if card.NodeAddr == "" {
 		card.NodeAddr = meta.NodeAddr
 	}
+	if card.Epoch == 0 && meta.Epoch != 0 {
+		card.Epoch = meta.Epoch
+	}
 	if meta.Kind != "" {
 		card.Kind = meta.Kind
+	}
+	if meta.Status == runpkg.DecisionStatusInvalidated {
+		card.Status = meta.Status
+		if meta.InvalidatedReason != "" {
+			card.InvalidatedReason = meta.InvalidatedReason
+		}
+		if !meta.UpdatedAt.IsZero() {
+			card.UpdatedAt = meta.UpdatedAt
+		}
 	}
 	if card.Question == "" {
 		card.Question = meta.Question

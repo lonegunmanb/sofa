@@ -555,6 +555,7 @@ func (a *RunActor) prepareForceSucceedNode(
 	priorStatus := rec.Status
 	priorErr := rec.ErrorMessage
 	shared := gitx.WorkBranchName(runBranchNamespaces, cur.RunID, rec.CanonicalAddress)
+	convergeNodeLeftWaitingHumanLocked(&cur, rec, a.opts.Clock(), false)
 	applyForceSucceedRecordLocked(rec, cp, reason, source, shared, a.opts.Clock().UTC().Format(time.RFC3339))
 	rec.ForceAcceptPending = true
 	rec.ForceAcceptArtifactsSnapshot = checkpoint.CloneObjectMeta(cp.Record.ArtifactsSnapshot)

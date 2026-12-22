@@ -32,6 +32,7 @@ func TestUIContractParity_DecisionCenterArbitrationLifecycle(t *testing.T) {
 	uiWaitHubClients(t, h, 1)
 	stream := uiStreamWS(t, conn)
 	uiWaitNibBridgeReady(t, h, stream)
+	uiMarkNodeWaitingHuman(h)
 
 	cardID := uiEmitDecisionOutcome(t, h, uiArbitrationOutcomeEvent(t, h))
 	uiWaitDecisionRequested(t, stream, cardID)
@@ -55,6 +56,7 @@ func TestUIContractParity_DecisionCenterRequestAndBlastRadius(t *testing.T) {
 	uiWaitHubClients(t, h, 1)
 	stream := uiStreamWS(t, conn)
 	uiWaitNibBridgeReady(t, h, stream)
+	uiMarkNodeWaitingHuman(h)
 
 	h.backend.appendDependents(uiNodeAddr, "worker.b", "worker.c", "worker.d")
 	h.tasks.setForTask(uiDecisionTask2, task.GetTaskResp{

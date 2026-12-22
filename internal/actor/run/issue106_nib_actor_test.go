@@ -37,6 +37,7 @@ type issue106TerminalMark struct {
 type issue106NibClient struct {
 	mu       sync.Mutex
 	specs    []model.TaskSpec
+	cancels  []task.CancelTaskReq
 	terminal map[string]issue106TerminalMark
 	acks     []string
 	onSubmit func(spec model.TaskSpec, ordinal int)
@@ -94,8 +95,23 @@ func (c *issue106NibClient) ResumeTask(context.Context, task.ResumeTaskReq) (*ta
 	return &task.ResumeTaskResp{Accepted: true, Status: model.TaskStatusQueued}, nil
 }
 
-func (c *issue106NibClient) CancelTask(context.Context, task.CancelTaskReq) (*task.CancelTaskResp, error) {
+func (c *issue106NibClient) CancelTask(_ context.Context, req task.CancelTaskReq) (*task.CancelTaskResp, error) {
+	c.mu.Lock()
+	c.cancels = append(c.cancels, req)
+	c.mu.Unlock()
 	return &task.CancelTaskResp{Accepted: true, Status: model.TaskStatusCanceled}, nil
+}
+
+func (c *issue106NibClient) specSnapshot() []model.TaskSpec {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]model.TaskSpec(nil), c.specs...)
+}
+
+func (c *issue106NibClient) cancelSnapshot() []task.CancelTaskReq {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]task.CancelTaskReq(nil), c.cancels...)
 }
 
 func (c *issue106NibClient) AckTaskTerminal(

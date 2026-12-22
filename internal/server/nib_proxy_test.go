@@ -1066,7 +1066,8 @@ func TestNibProxyRunStateAggregatesTaskStatusFromNibClient(t *testing.T) {
 	assert.Equal(t, run.StatusWaitingHuman, detail.Nodes[0].Status)
 	assert.Equal(t, "approval required", detail.Nodes[0].ErrorMessage)
 	assert.Equal(t, uint64(8), detail.Nodes[0].ControlVersion)
-	assert.Equal(t, 2, state.taskCallCount(), "decision answer must invalidate task cache")
+	assert.Equal(t, 3, state.taskCallCount(),
+		"decision answer must invalidate stale task cache and re-verify task state")
 
 	rec = doNibProxyRequest(t, srv, http.MethodGet, "/api/v1/runs/"+runID+"/nodes/"+nodeAddr, "")
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
@@ -1076,7 +1077,7 @@ func TestNibProxyRunStateAggregatesTaskStatusFromNibClient(t *testing.T) {
 	assert.Equal(t, "approval required", nodeDetail.LastError)
 	require.NotNil(t, nodeDetail.Summary)
 	assert.Equal(t, run.StatusWaitingHuman, nodeDetail.Summary.Status)
-	assert.Equal(t, 2, state.taskCallCount(), "node read must reuse the cached task snapshot")
+	assert.Equal(t, 3, state.taskCallCount(), "node read must reuse the fresh cached task snapshot")
 }
 
 func TestNibProxyRunStateSurfacesTaskErrorsAndToleratesMissingTasks(t *testing.T) {
@@ -1153,12 +1154,12 @@ func TestNibProxyDecisionRestNeverFallsBackToLegacyBackend(t *testing.T) {
 			"run-1": {
 				RunID:     "run-1",
 				Namespace: "team-a",
-				Status:    run.RunStatusRunning,
+				Status:    run.RunStatusWaitingHuman,
 				Nodes: []run.NodeRunSummary{{
 					Address:          "worker.one",
 					CanonicalAddress: "worker.one",
 					Kind:             "worker",
-					Status:           run.StatusRunning,
+					Status:           run.StatusWaitingHuman,
 				}},
 			},
 		},
@@ -1166,7 +1167,7 @@ func TestNibProxyDecisionRestNeverFallsBackToLegacyBackend(t *testing.T) {
 			"run-1|worker.one": {
 				RunID:    "run-1",
 				NodeAddr: "worker.one",
-				Status:   run.StatusRunning,
+				Status:   run.StatusWaitingHuman,
 				DecisionCards: []run.DecisionCard{{
 					CardID:   "dec-nib",
 					RunID:    "run-1",
@@ -1742,7 +1743,7 @@ func TestNibProxyUnscopedDecisionListAppliesRunStatusVisibility(t *testing.T) {
 		})
 	}
 	real := startRealNibTestServer(t, seed)
-	nodes := []run.NodeRunSummary{{Address: "worker.one", CanonicalAddress: "worker.one", Kind: "worker", Status: run.StatusRunning}}
+	nodes := []run.NodeRunSummary{{Address: "worker.one", CanonicalAddress: "worker.one", Kind: "worker", Status: run.StatusWaitingHuman}}
 	backend := &nibTestStateBackend{
 		runStates: map[string]*run.GetRunStateResp{
 			"run-running":   {RunID: "run-running", Status: run.RunStatusRunning, Nodes: nodes},
