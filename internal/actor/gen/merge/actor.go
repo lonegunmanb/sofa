@@ -100,6 +100,9 @@ func NewMergeActor(opts Options) *MergeActor {
 		TransformOutgoing: deps.transformOutgoing,
 		Fallback:          actorrt.FallbackHandler{DeliverOutbox: deps.deliverOutbox},
 		BeforeSave:        deps.beforeSave,
+		InvariantHook: func(ctrl MergeCtrl, _ MergeDomain) error {
+			return CheckInvariants(ctrl)
+		},
 	}
 	if deps.reminderScheduler != nil {
 		cfg.ReminderScheduler = &reminderAdapter{deps: deps, inner: deps.reminderScheduler}

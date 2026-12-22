@@ -4,6 +4,7 @@ package turngate
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"slices"
 	"sync"
@@ -28,6 +29,26 @@ type TurnGateActor struct {
 	sfWake_OnFlushHostBarrier   bool
 	sfActive_OnRunHostTool      bool
 	sfWake_OnRunHostTool        bool
+}
+
+// CheckInvariants checks every TLA+ safety invariant declared in the spec.
+func CheckInvariants(ctrl TurnGateCtrl) error {
+	if !(ctrl.ActiveReservations <= 1) {
+		return errors.New("TurnGateActor: invariant Inv_NoReservationStealing violated")
+	}
+	if !(ctrl.InFlightNonHost == actorrt.MapTrueCount(ctrl.Accounted)) {
+		return errors.New("TurnGateActor: invariant Inv_InFlightAccounting violated")
+	}
+	if !(!(ctrl.DenySeen) || (ctrl.Decision == "DENY")) {
+		return errors.New("TurnGateActor: invariant Inv_DualObserverMonotonicDeny violated")
+	}
+	if !(ctrl.QuotaCharges <= 1) {
+		return errors.New("TurnGateActor: invariant Inv_AtMostOnceQuotaCharge violated")
+	}
+	if !(!(ctrl.HostExecuted) || (ctrl.Flushed)) {
+		return errors.New("TurnGateActor: invariant Inv_HostToolCausalBarrier violated")
+	}
+	return nil
 }
 
 // cloneTurnGateCtrl copies the container fields of TurnGateCtrl so a chained write can never
@@ -71,6 +92,21 @@ func NewTurnGateActor(cfg turnrt.Config[TurnGateCtrl, TurnGateDomain], logic Tur
 		}
 	}
 	a := &TurnGateActor{}
+	if invariantHook := cfg.InvariantHook; invariantHook != nil {
+		cfg.InvariantHook = func(ctrl TurnGateCtrl, dom TurnGateDomain) error {
+			if err := CheckInvariants(ctrl); err != nil {
+				return err
+			}
+			if verifier, ok := any(logic).(interface {
+				VerifyDomainParity(TurnGateCtrl, TurnGateDomain) error
+			}); ok {
+				if err := verifier.VerifyDomainParity(ctrl, dom); err != nil {
+					return err
+				}
+			}
+			return invariantHook(ctrl, dom)
+		}
+	}
 	a.logic = logic
 	_, a.transactionalLogic = logic.(TransactionalTurnGateDomainLogic)
 	a.fx = fx

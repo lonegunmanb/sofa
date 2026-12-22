@@ -420,14 +420,236 @@ type ClaimSlotReq struct {
 	// NoQueue turns the claim into a short probe: a miss never queues and never opens a drain
 	// reservation, so a polling trap cannot amplify StateStore writes.
 	NoQueue bool `json:"no_queue,omitempty"`
+}
 
-	// Process-local control-projection hints populated by RegistryLogic after
-	// domain evaluation; never serialized on the wire.
-	OwnerKey         string `json:"-"`
-	LeaseGen         uint64 `json:"-"`
-	DrainHolderKey   string `json:"-"`
-	DrainHolderOwner string `json:"-"`
-	DrainHolderGen   uint64 `json:"-"`
+// ClaimOutcome is the total claim verdict enum consumed by the generated
+// control-projection switch.
+type ClaimOutcome string
+
+// ClaimOutcome values.
+const (
+	ClaimGranted                 ClaimOutcome = "granted"
+	ClaimGrantedDraining         ClaimOutcome = "granted_draining"
+	ClaimIdempotent              ClaimOutcome = "idempotent"
+	ClaimQueued                  ClaimOutcome = "queued"
+	ClaimQueuedReserved          ClaimOutcome = "queued_reserved"
+	ClaimQueuedNoDrain           ClaimOutcome = "queued_no_drain"
+	ClaimQueuedDrainRetargeted   ClaimOutcome = "queued_drain_retargeted"
+	ClaimDrainBlocked            ClaimOutcome = "drain_blocked"
+	ClaimRejected                ClaimOutcome = "rejected"
+	ClaimRejectedDrainCleared    ClaimOutcome = "rejected_drain_cleared"
+	ClaimRejectedDrainRetargeted ClaimOutcome = "rejected_drain_retargeted"
+	ClaimNoFit                   ClaimOutcome = "no_fit"
+)
+
+// ReleaseOutcome is the total release verdict enum consumed by the generated
+// control-projection switch.
+type ReleaseOutcome string
+
+// ReleaseOutcome values.
+const (
+	ReleaseFreed                 ReleaseOutcome = "freed"
+	ReleaseReservation           ReleaseOutcome = "reservation"
+	ReleaseReservationRetargeted ReleaseOutcome = "reservation_retargeted"
+	ReleaseClosed                ReleaseOutcome = "closed"
+	ReleaseAlreadyEmpty          ReleaseOutcome = "already_empty"
+)
+
+// ControlSnapshot captures the prior control projection inputs the domain needs
+// to derive the typed owner-generation and drain projection of one transition.
+type ControlSnapshot struct {
+	OwnerActiveGen  map[string]uint64
+	OwnerPendingGen map[string]uint64
+	DrainActive     bool
+	DrainHolder     string
+	DrainOwner      string
+	DrainGen        uint64
+	DrainEpoch      uint64
+}
+
+// SweepOutcome is the typed post-sweep projection verdict separating an actual
+// drain change from issuance-only evidence cleanup.
+type SweepOutcome string
+
+// SweepOutcome values.
+const (
+	SweepApplied SweepOutcome = "applied"
+	SweepPruned  SweepOutcome = "pruned"
+	SweepSkipped SweepOutcome = "skipped"
+)
+
+// SweepProjection is the typed liveness-sweep projection the generated actor
+// applies to control state. OwnerKey names the retired owner whose remaining
+// fence was collected and whose OwnerActiveGen entry must be deleted.
+type SweepProjection struct {
+	Outcome  SweepOutcome
+	OwnerKey string
+}
+
+// ProbeOutcome is the typed probe projection outcome.
+type ProbeOutcome string
+
+// ProbeOutcome values.
+const (
+	ProbeHealed ProbeOutcome = "healed"
+	ProbeFailed ProbeOutcome = "failed"
+	ProbeStale  ProbeOutcome = "stale"
+)
+
+// ProbeProjection is the typed probe-adjudication projection carrying the
+// affected worker and whether this transition actually cleared the drain.
+type ProbeProjection struct {
+	Outcome      ProbeOutcome
+	WorkerID     string
+	DrainCleared bool
+}
+
+// UpdateTaintsOutcome is the typed taint-update projection outcome.
+type UpdateTaintsOutcome string
+
+// UpdateTaintsOutcome values.
+const (
+	TaintsApplied   UpdateTaintsOutcome = "applied"
+	TaintsCleared   UpdateTaintsOutcome = "cleared"
+	TaintsUnchanged UpdateTaintsOutcome = "unchanged"
+)
+
+// UpdateTaintsProjection carries the outcome plus any drain mutation the taint
+// change caused so the generated actor can mirror it into control state.
+type UpdateTaintsProjection struct {
+	Outcome          UpdateTaintsOutcome
+	DrainCleared     bool
+	DrainHolderKey   string
+	DrainHolderOwner string
+	DrainHolderGen   uint64
+}
+
+// SuspectOutcome is the typed suspect-marking projection outcome.
+type SuspectOutcome string
+
+// SuspectOutcome values.
+const (
+	SuspectMarked  SuspectOutcome = "marked"
+	SuspectIgnored SuspectOutcome = "ignored"
+)
+
+// SuspectProjection is the typed suspect-adjudication projection carrying the
+// affected worker and whether this transition actually cleared the drain.
+type SuspectProjection struct {
+	Outcome      SuspectOutcome
+	WorkerID     string
+	DrainCleared bool
+}
+
+// ClaimProjection is the strongly typed transition projection a ClaimSlot
+// domain evaluation returns to the generated actor. Outcome is intentionally
+// constructor-owned so a successful claim projection cannot be assembled as a
+// keyed literal that omits the required owner-generation mapping.
+type ClaimProjection struct {
+	outcome          ClaimOutcome
+	OwnerKey         string
+	LeaseGen         uint64
+	OwnerActiveGen   uint64
+	DrainHolderKey   string
+	DrainHolderOwner string
+	DrainHolderGen   uint64
+}
+
+// Outcome returns the claim verdict carried by the projection.
+func (p ClaimProjection) Outcome() ClaimOutcome { return p.outcome }
+
+func newClaimProjection(outcome ClaimOutcome, ownerKey string, leaseGen, ownerActiveGen uint64,
+	drainHolderKey, drainHolderOwner string, drainHolderGen uint64) ClaimProjection {
+	return ClaimProjection{
+		outcome:          outcome,
+		OwnerKey:         ownerKey,
+		LeaseGen:         leaseGen,
+		OwnerActiveGen:   ownerActiveGen,
+		DrainHolderKey:   drainHolderKey,
+		DrainHolderOwner: drainHolderOwner,
+		DrainHolderGen:   drainHolderGen,
+	}
+}
+
+// NewClaimGrantedProjection constructs a granted claim projection with the
+// required owner-generation mapping.
+func NewClaimGrantedProjection(ownerKey string, leaseGen, ownerActiveGen uint64) ClaimProjection {
+	return newClaimProjection(ClaimGranted, ownerKey, leaseGen, ownerActiveGen, "", "", 0)
+}
+
+// NewClaimGrantedDrainingProjection constructs a granted projection whose
+// surviving drain reservation was retargeted.
+func NewClaimGrantedDrainingProjection(ownerKey string, leaseGen, ownerActiveGen uint64,
+	drainHolderKey, drainHolderOwner string, drainHolderGen uint64) ClaimProjection {
+	return newClaimProjection(ClaimGrantedDraining, ownerKey, leaseGen, ownerActiveGen, drainHolderKey, drainHolderOwner, drainHolderGen)
+}
+
+// NewClaimIdempotentProjection constructs an idempotent claim projection.
+func NewClaimIdempotentProjection(ownerKey string, leaseGen, ownerActiveGen uint64) ClaimProjection {
+	return newClaimProjection(ClaimIdempotent, ownerKey, leaseGen, ownerActiveGen, "", "", 0)
+}
+
+// NewClaimQueuedProjection constructs a queued claim projection.
+func NewClaimQueuedProjection(ownerKey string, leaseGen, ownerActiveGen uint64) ClaimProjection {
+	return newClaimProjection(ClaimQueued, ownerKey, leaseGen, ownerActiveGen, "", "", 0)
+}
+
+// NewClaimQueuedReservedProjection constructs a queued projection that owns
+// the drain reservation.
+func NewClaimQueuedReservedProjection(ownerKey string, leaseGen, ownerActiveGen uint64) ClaimProjection {
+	return newClaimProjection(ClaimQueuedReserved, ownerKey, leaseGen, ownerActiveGen, "", "", 0)
+}
+
+// NewClaimQueuedNoDrainProjection constructs a queued projection with no drain.
+func NewClaimQueuedNoDrainProjection(ownerKey string, leaseGen, ownerActiveGen uint64) ClaimProjection {
+	return newClaimProjection(ClaimQueuedNoDrain, ownerKey, leaseGen, ownerActiveGen, "", "", 0)
+}
+
+// NewClaimQueuedDrainRetargetedProjection constructs a queued projection whose
+// drain reservation moved to another holder.
+func NewClaimQueuedDrainRetargetedProjection(ownerKey string, leaseGen, ownerActiveGen uint64,
+	drainHolderKey, drainHolderOwner string, drainHolderGen uint64) ClaimProjection {
+	return newClaimProjection(ClaimQueuedDrainRetargeted, ownerKey, leaseGen, ownerActiveGen, drainHolderKey, drainHolderOwner, drainHolderGen)
+}
+
+// NewClaimDrainBlockedProjection constructs a drain-blocked rejection.
+func NewClaimDrainBlockedProjection() ClaimProjection {
+	return newClaimProjection(ClaimDrainBlocked, "", 0, 0, "", "", 0)
+}
+
+// NewClaimRejectedProjection constructs a plain rejection projection.
+func NewClaimRejectedProjection() ClaimProjection {
+	return newClaimProjection(ClaimRejected, "", 0, 0, "", "", 0)
+}
+
+// NewClaimRejectedDrainClearedProjection constructs a rejection that cleared a
+// stale drain reservation.
+func NewClaimRejectedDrainClearedProjection() ClaimProjection {
+	return newClaimProjection(ClaimRejectedDrainCleared, "", 0, 0, "", "", 0)
+}
+
+// NewClaimRejectedDrainRetargetedProjection constructs a rejection whose drain
+// reservation was retargeted.
+func NewClaimRejectedDrainRetargetedProjection(ownerKey string, leaseGen, ownerActiveGen uint64,
+	drainHolderKey, drainHolderOwner string, drainHolderGen uint64) ClaimProjection {
+	return newClaimProjection(ClaimRejectedDrainRetargeted, ownerKey, leaseGen, ownerActiveGen, drainHolderKey, drainHolderOwner, drainHolderGen)
+}
+
+// NewClaimNoFitProjection constructs a no-fit rejection projection.
+func NewClaimNoFitProjection() ClaimProjection {
+	return newClaimProjection(ClaimNoFit, "", 0, 0, "", "", 0)
+}
+
+// ReleaseProjection is the strongly typed transition projection a ReleaseSlot
+// domain evaluation returns to the generated actor.
+type ReleaseProjection struct {
+	Outcome             ReleaseOutcome
+	OwnerKey            string
+	RemainingActiveGen  uint64
+	RemainingPendingGen uint64
+	DrainHolderKey      string
+	DrainHolderOwner    string
+	DrainHolderGen      uint64
 }
 
 // ClaimSlotResp describes whether a slot was granted and which worker owns it. When no
@@ -520,6 +742,10 @@ type DrainReservation struct {
 	MemoryBytes      uint64                        `json:"memory_bytes"`
 	RequestedDevices []wontonsched.RequestedDevice `json:"requested_devices,omitempty"`
 	ReservedAt       time.Time                     `json:"reserved_at"`
+	// Generation is the independently tracked drain generation the control
+	// projection must expose. It is persisted with the domain so parity can
+	// compare the control fence exactly instead of checking loose bounds.
+	Generation uint64 `json:"generation,omitempty"`
 }
 
 // ClaimIssuanceFence is the immutable first-admission timing of one ClaimKey plus the
@@ -553,15 +779,6 @@ type ClaimIssuanceFence struct {
 type ReleaseSlotReq struct {
 	LeaseID  string `json:"lease_id,omitempty"`
 	LeaseKey string `json:"lease_key,omitempty"`
-
-	// Process-local control-projection hints populated by RegistryLogic after
-	// domain evaluation; never serialized on the wire.
-	OwnerKey            string `json:"-"`
-	RemainingActiveGen  uint64 `json:"-"`
-	RemainingPendingGen uint64 `json:"-"`
-	DrainHolderKey      string `json:"-"`
-	DrainHolderOwner    string `json:"-"`
-	DrainHolderGen      uint64 `json:"-"`
 }
 
 // ReleaseSlotResp reports whether a matching active lease was found and released.

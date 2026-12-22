@@ -943,3 +943,57 @@ func TestSuppressNonDaprOutboxSkipsDottedOwnerKindAndPreservesDaprActorTarget(t 
 		assert.Equal(t, "RunActor", env.Outbox[0].TargetActorType)
 	})
 }
+
+func TestTaskActor_HumanResumeBeforeClosedReleaseRetryClearsPausing(t *testing.T) {
+	ctx := context.Background()
+	sink := &logSink{}
+	sm := actorrt.NewMemStateManager()
+	releaser := &closedClaimsReleaser{unavailable: 1}
+	a := newTaskActorWithReleaser(t, sm, recordingScheduler{sink: sink}, releaser)
+	_, err := a.SubmitTask(ctx, submitReq(1))
+	require.NoError(t, err)
+	seedActive(t, sm, 1)
+	taskID := submitSpec(1).TaskID
+
+	waitResp, err := a.WaitHuman(ctx, &tasktypes.WaitHumanReq{TaskID: taskID, Generation: 1, DecisionID: "dec-retry"})
+	require.NoError(t, err)
+	require.True(t, waitResp.Accepted)
+	require.Len(t, releaser.snapshot(), 1, "registry outage leaves the release obligation pending")
+
+	env, err := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, sm)
+	require.NoError(t, err)
+	require.Len(t, env.Domain.PendingReleases, 1)
+	require.Equal(t, string(model.TaskStatusPausing), env.Control.Status)
+
+	decisionResp, err := a.SubmitDecision(ctx, &tasktypes.SubmitDecisionReq{
+		TaskID: taskID, Generation: 1, DecisionID: "dec-retry", Answer: []byte(`true`),
+	})
+	require.NoError(t, err)
+	require.True(t, decisionResp.Accepted)
+
+	resumed, err := a.ResumeTask(ctx, &tasktypes.ResumeTaskReq{
+		TaskID: taskID, Generation: 1, ControlVersion: 1, DecisionID: "dec-retry",
+	})
+	require.NoError(t, err)
+	require.True(t, resumed.Accepted)
+	require.Equal(t, model.TaskStatusQueued, resumed.Status)
+
+	env, err = actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, sm)
+	require.NoError(t, err)
+	require.Len(t, releaser.snapshot(), 2, "post-commit retry confirms the delayed release")
+	require.True(t, releaser.closedKeys()["run-1/node.a/g1/a2"])
+	assert.Empty(t, env.Domain.PendingReleases)
+	assert.Empty(t, env.Control.PendingReleases)
+	assert.Equal(t, model.TaskStatusQueued, env.Domain.Task.Status)
+	assert.Equal(t, string(model.TaskStatusQueued), env.Control.Status,
+		"confirmed delayed release must durably clear stale PAUSING control")
+	assert.False(t, env.Control.RequeueAfterRelease)
+	assert.False(t, env.Control.WaitForHumanAfterRelease)
+
+	claimResp, err := a.RecordPendingClaim(ctx, &tasktypes.RecordPendingClaimReq{
+		TaskID: taskID, Generation: 1, LeaseKey: "run-1/node.a/g1/a3",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, claimResp)
+	assert.True(t, claimResp.Accepted, "normal dispatch must resume once the release marker clears")
+}

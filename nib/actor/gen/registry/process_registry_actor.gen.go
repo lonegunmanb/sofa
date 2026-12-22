@@ -34,6 +34,30 @@ type ProcessRegistryActor struct {
 
 var _ actor.ServerContext = (*ProcessRegistryActor)(nil)
 
+// CheckInvariants checks every TLA+ safety invariant declared in the spec.
+func CheckInvariants(ctrl RegistryCtrl) error {
+	if !(actorrt.SetForAll(ctrl.ReadyWorkers, func(worker string) bool { return (ctrl.WorkerMaxSlots[worker] > 0) })) {
+		return errors.New("ProcessRegistryActor: invariant Inv_NoOversubscription violated")
+	}
+	if !(actorrt.MapForAll(ctrl.WorkerStatus, func(worker string, status string) bool {
+		return (!(status == "DEAD") || ((ctrl.WorkerSlots[worker] == 0) && (!(actorrt.SetHas(ctrl.ReadyWorkers, worker)))))
+	})) {
+		return errors.New("ProcessRegistryActor: invariant Inv_DeadWorkerZeroLoad violated")
+	}
+	if !((!(ctrl.DrainPhase == "RESERVED") || (ctrl.DrainActive)) && (!(ctrl.DrainActive) || (ctrl.DrainPhase == "RESERVED"))) {
+		return errors.New("ProcessRegistryActor: invariant Inv_ConsistentDrainState violated")
+	}
+	if !(!(ctrl.DrainHolder != "none") || (!(ctrl.ClaimHeld[ctrl.DrainHolder]))) {
+		return errors.New("ProcessRegistryActor: invariant Inv_DrainHolderNotLeased violated")
+	}
+	if !(((((actorrt.MapForAll(ctrl.OwnerPendingGen, func(owner string, pending uint64) bool {
+		return (!((pending > 0) && (ctrl.OwnerActiveGen[owner] > 0)) || (pending > ctrl.OwnerActiveGen[owner]))
+	}) && (!((ctrl.DrainActive && (ctrl.DrainOwner != "none")) && (ctrl.OwnerActiveGen[ctrl.DrainOwner] > 0)) || (ctrl.DrainGen > ctrl.OwnerActiveGen[ctrl.DrainOwner]))) && (!((ctrl.DrainActive && (ctrl.DrainOwner != "none")) && (ctrl.OwnerPendingGen[ctrl.DrainOwner] > 0)) || (ctrl.DrainGen >= ctrl.OwnerPendingGen[ctrl.DrainOwner]))) && (!(!(ctrl.DrainActive)) || ((ctrl.DrainOwner == "none") && (ctrl.DrainGen == 0)))) && (!(ctrl.DrainOwner == "none") || (ctrl.DrainGen == 0))) && (!(ctrl.DrainGen == 0) || (ctrl.DrainOwner == "none"))) {
+		return errors.New("ProcessRegistryActor: invariant Inv_NoSupersededPendingOrDrain violated")
+	}
+	return nil
+}
+
 // cloneRegistryCtrl copies the container fields of RegistryCtrl so a chained write can never
 // alias the snapshot an earlier stage read.
 func cloneRegistryCtrl(in RegistryCtrl) RegistryCtrl {
@@ -318,21 +342,39 @@ func (a *ProcessRegistryActor) ReportSuspect(ctx context.Context, req *regtypes.
 	}
 	nextDom = sfDom3
 	dirty = true
-	outcome := sfOut3
-	switch outcome {
-	case SuspectMarked:
-		if 0 < nextCtrl.WorkerMaxSlots[req.ProcessID] {
-			nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, req.ProcessID, "SUSPECT")
+	proj := sfOut3
+	switch proj.Outcome {
+	case regtypes.SuspectMarked:
+		if 0 < nextCtrl.WorkerMaxSlots[proj.WorkerID] {
+			nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, proj.WorkerID, "SUSPECT")
 			dirty = true
-			nextCtrl.ProbeNonce = actorrt.MapSet(nextCtrl.ProbeNonce, req.ProcessID, nextCtrl.ProbeNonce[req.ProcessID]+1)
+			nextCtrl.ProbeNonce = actorrt.MapSet(nextCtrl.ProbeNonce, proj.WorkerID, nextCtrl.ProbeNonce[proj.WorkerID]+1)
 			dirty = true
-			nextCtrl.ReadyWorkers = actorrt.SetRemove(nextCtrl.ReadyWorkers, req.ProcessID)
+			nextCtrl.ReadyWorkers = actorrt.SetRemove(nextCtrl.ReadyWorkers, proj.WorkerID)
 			dirty = true
-			nextCtrl.SuspectWorkers = actorrt.SetInsert(nextCtrl.SuspectWorkers, req.ProcessID)
+			nextCtrl.SuspectWorkers = actorrt.SetInsert(nextCtrl.SuspectWorkers, proj.WorkerID)
 			dirty = true
 		}
-	case SuspectIgnored:
-		nextCtrl.ReadyWorkers = actorrt.SetRemove(nextCtrl.ReadyWorkers, req.ProcessID)
+	case regtypes.SuspectIgnored:
+		nextCtrl.ReadyWorkers = actorrt.SetRemove(nextCtrl.ReadyWorkers, proj.WorkerID)
+		dirty = true
+	}
+	sfBool1 := proj.DrainCleared
+	if sfBool1 {
+		sfBool1 = prevCtrl.DrainActive
+	}
+	if sfBool1 {
+		nextCtrl.DrainPhase = "IDLE"
+		dirty = true
+		nextCtrl.DrainActive = false
+		dirty = true
+		nextCtrl.DrainHolder = "none"
+		dirty = true
+		nextCtrl.DrainOwner = "none"
+		dirty = true
+		nextCtrl.DrainGen = 0
+		dirty = true
+		nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
 		dirty = true
 	}
 	if dirty {
@@ -379,9 +421,9 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 	}
 	nextDom = sfDom4
 	dirty = true
-	outcome := sfOut4
-	switch outcome {
-	case ClaimGranted:
+	proj := sfOut4
+	switch proj.Outcome() {
+	case regtypes.ClaimGranted:
 		if actorrt.SetLen(nextCtrl.ReadyWorkers) > 0 {
 			workerID := actorrt.SetPeek(nextCtrl.ReadyWorkers)
 			nextCtrl.ClaimHeld = actorrt.MapSet(nextCtrl.ClaimHeld, req.LeaseKey, true)
@@ -389,32 +431,32 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 			nextCtrl.ClaimWorker = actorrt.MapSet(nextCtrl.ClaimWorker, req.LeaseKey, workerID)
 			dirty = true
 		}
-		sfBool1 := req.OwnerKey != ""
+		sfBool1 := proj.OwnerKey != ""
 		if sfBool1 {
-			sfBool1 = req.LeaseGen > 0
+			sfBool1 = proj.LeaseGen > 0
 		}
 		sfBool2 := sfBool1
 		if sfBool2 {
-			sfBool2 = req.LeaseGen > nextCtrl.OwnerActiveGen[req.OwnerKey]
+			sfBool2 = proj.LeaseGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
 		}
 		if sfBool2 {
-			nextCtrl.OwnerActiveGen = actorrt.MapSet(nextCtrl.OwnerActiveGen, req.OwnerKey, req.LeaseGen)
+			nextCtrl.OwnerActiveGen = actorrt.MapSet(nextCtrl.OwnerActiveGen, proj.OwnerKey, proj.LeaseGen)
 			dirty = true
 		}
-		sfBool3 := req.OwnerKey != ""
+		sfBool3 := proj.OwnerKey != ""
 		if sfBool3 {
-			sfBool3 = req.LeaseGen > 0
+			sfBool3 = proj.LeaseGen > 0
 		}
 		sfBool4 := sfBool3
 		if sfBool4 {
-			sfBool4 = nextCtrl.OwnerPendingGen[req.OwnerKey] > 0
+			sfBool4 = nextCtrl.OwnerPendingGen[proj.OwnerKey] > 0
 		}
 		sfBool5 := sfBool4
 		if sfBool5 {
-			sfBool5 = nextCtrl.OwnerPendingGen[req.OwnerKey] <= req.LeaseGen
+			sfBool5 = nextCtrl.OwnerPendingGen[proj.OwnerKey] <= proj.LeaseGen
 		}
 		if sfBool5 {
-			nextCtrl.OwnerPendingGen = actorrt.MapDelete(nextCtrl.OwnerPendingGen, req.OwnerKey, 0)
+			nextCtrl.OwnerPendingGen = actorrt.MapDelete(nextCtrl.OwnerPendingGen, proj.OwnerKey, 0)
 			dirty = true
 		}
 		if prevCtrl.DrainActive {
@@ -431,7 +473,7 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 			nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
 			dirty = true
 		}
-	case ClaimGrantedDraining:
+	case regtypes.ClaimGrantedDraining:
 		sfBool6 := !(nextCtrl.ClaimHeld[req.LeaseKey])
 		if sfBool6 {
 			sfBool6 = nextCtrl.DrainHolder != req.LeaseKey
@@ -447,229 +489,194 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 			nextCtrl.ClaimWorker = actorrt.MapSet(nextCtrl.ClaimWorker, req.LeaseKey, workerID)
 			dirty = true
 		}
-		sfBool8 := req.OwnerKey != ""
+		sfBool8 := proj.DrainHolderKey != ""
 		if sfBool8 {
-			sfBool8 = req.LeaseGen > 0
+			sfBool8 = !(nextCtrl.ClaimHeld[proj.DrainHolderKey])
 		}
-		sfBool9 := sfBool8
-		if sfBool9 {
-			sfBool9 = req.LeaseGen > nextCtrl.OwnerActiveGen[req.OwnerKey]
-		}
-		if sfBool9 {
-			nextCtrl.OwnerActiveGen = actorrt.MapSet(nextCtrl.OwnerActiveGen, req.OwnerKey, req.LeaseGen)
-			dirty = true
-		}
-		sfBool10 := req.OwnerKey != ""
-		if sfBool10 {
-			sfBool10 = req.LeaseGen > 0
-		}
-		sfBool11 := sfBool10
-		if sfBool11 {
-			sfBool11 = nextCtrl.OwnerPendingGen[req.OwnerKey] > 0
-		}
-		sfBool12 := sfBool11
-		if sfBool12 {
-			sfBool12 = nextCtrl.OwnerPendingGen[req.OwnerKey] <= req.LeaseGen
-		}
-		if sfBool12 {
-			nextCtrl.OwnerPendingGen = actorrt.MapDelete(nextCtrl.OwnerPendingGen, req.OwnerKey, 0)
-			dirty = true
-		}
-		sfBool13 := req.OwnerKey != ""
-		if sfBool13 {
-			sfBool13 = req.LeaseGen > 0
-		}
-		sfBool14 := sfBool13
-		if sfBool14 {
-			sfBool14 = nextCtrl.DrainActive
-		}
-		sfBool15 := sfBool14
-		if sfBool15 {
-			sfBool15 = nextCtrl.DrainOwner == req.OwnerKey
-		}
-		sfBool16 := sfBool15
-		if sfBool16 {
-			sfBool16 = nextCtrl.DrainGen <= req.LeaseGen
-		}
-		if sfBool16 {
-			nextCtrl.DrainPhase = "IDLE"
-			dirty = true
-			nextCtrl.DrainActive = false
-			dirty = true
-			nextCtrl.DrainHolder = "none"
-			dirty = true
-			nextCtrl.DrainOwner = "none"
-			dirty = true
-			nextCtrl.DrainGen = 0
-			dirty = true
-			nextCtrl.DrainEpoch = nextCtrl.DrainEpoch + 1
-			dirty = true
-		}
-		sfBool17 := req.DrainHolderKey != ""
-		if sfBool17 {
-			sfBool17 = !(nextCtrl.ClaimHeld[req.DrainHolderKey])
-		}
-		if sfBool17 {
-			sfBool18 := req.DrainHolderOwner != ""
-			if sfBool18 {
-				sfBool18 = req.DrainHolderGen > 0
+		if sfBool8 {
+			sfBool9 := proj.DrainHolderOwner != ""
+			if sfBool9 {
+				sfBool9 = proj.DrainHolderGen > 0
 			}
-			if sfBool18 {
-				sfBool19 := req.DrainHolderGen > nextCtrl.OwnerActiveGen[req.DrainHolderOwner]
-				if sfBool19 {
-					sfBool19 = req.DrainHolderGen >= nextCtrl.OwnerPendingGen[req.DrainHolderOwner]
+			if sfBool9 {
+				sfBool10 := proj.DrainHolderGen > nextCtrl.OwnerActiveGen[proj.DrainHolderOwner]
+				if sfBool10 {
+					sfBool10 = proj.DrainHolderGen >= nextCtrl.OwnerPendingGen[proj.DrainHolderOwner]
 				}
-				if sfBool19 {
-					nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, req.DrainHolderOwner, req.DrainHolderGen)
+				if sfBool10 {
+					nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, proj.DrainHolderOwner, proj.DrainHolderGen)
 					dirty = true
-					sfBool20 := !(nextCtrl.DrainActive)
-					if !sfBool20 {
-						sfBool20 = nextCtrl.DrainHolder != req.DrainHolderKey
+					sfBool11 := !(nextCtrl.DrainActive)
+					if !sfBool11 {
+						sfBool11 = nextCtrl.DrainHolder != proj.DrainHolderKey
 					}
-					sfBool21 := sfBool20
-					if !sfBool21 {
-						sfBool21 = nextCtrl.DrainOwner != req.DrainHolderOwner
+					sfBool12 := sfBool11
+					if !sfBool12 {
+						sfBool12 = nextCtrl.DrainOwner != proj.DrainHolderOwner
 					}
-					sfBool22 := sfBool21
-					if !sfBool22 {
-						sfBool22 = nextCtrl.DrainGen != req.DrainHolderGen
+					sfBool13 := sfBool12
+					if !sfBool13 {
+						sfBool13 = nextCtrl.DrainGen != proj.DrainHolderGen
 					}
-					if sfBool22 {
+					if sfBool13 {
 						nextCtrl.DrainPhase = "RESERVED"
 						dirty = true
 						nextCtrl.DrainActive = true
 						dirty = true
-						nextCtrl.DrainHolder = req.DrainHolderKey
+						nextCtrl.DrainHolder = proj.DrainHolderKey
 						dirty = true
-						nextCtrl.DrainOwner = req.DrainHolderOwner
+						nextCtrl.DrainOwner = proj.DrainHolderOwner
 						dirty = true
-						nextCtrl.DrainGen = req.DrainHolderGen
+						nextCtrl.DrainGen = proj.DrainHolderGen
 						dirty = true
 						nextCtrl.DrainEpoch = nextCtrl.DrainEpoch + 1
 						dirty = true
-						if dirty {
-							if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-								a.turnMu.Unlock()
-								return nil, err
-							}
-							dirty = false
-						}
-						a.turnMu.Unlock()
-						if reminderErr := a.armReminder(ctx, "process-liveness-probe", time.Minute); reminderErr != nil {
-							return nil, reminderErr
-						}
-						a.turnMu.Lock()
-						env23, err := a.loadEnvelope(ctx)
-						if err != nil {
-							a.turnMu.Unlock()
-							return nil, err
-						}
-						prevCtrl = env23.Control
-						nextCtrl = cloneRegistryCtrl(prevCtrl)
-						nextDom = env23.Domain
-						nextOutbox = env23.Outbox
-						nextOutboxSeq = env23.NextOutboxSeq
-						dirty = false
 					}
 				}
 			} else {
-				sfBool24 := !(prevCtrl.DrainActive)
-				if !sfBool24 {
-					sfBool24 = prevCtrl.DrainHolder != req.DrainHolderKey
+				sfBool14 := !(nextCtrl.DrainActive)
+				if !sfBool14 {
+					sfBool14 = nextCtrl.DrainHolder != proj.DrainHolderKey
 				}
-				sfBool25 := sfBool24
-				if !sfBool25 {
-					sfBool25 = prevCtrl.DrainOwner != "none"
+				sfBool15 := sfBool14
+				if !sfBool15 {
+					sfBool15 = nextCtrl.DrainOwner != "none"
 				}
-				sfBool26 := sfBool25
-				if !sfBool26 {
-					sfBool26 = prevCtrl.DrainGen != 0
+				sfBool16 := sfBool15
+				if !sfBool16 {
+					sfBool16 = nextCtrl.DrainGen != 0
 				}
-				if sfBool26 {
+				if sfBool16 {
 					nextCtrl.DrainPhase = "RESERVED"
 					dirty = true
 					nextCtrl.DrainActive = true
 					dirty = true
-					nextCtrl.DrainHolder = req.DrainHolderKey
+					nextCtrl.DrainHolder = proj.DrainHolderKey
 					dirty = true
 					nextCtrl.DrainOwner = "none"
 					dirty = true
 					nextCtrl.DrainGen = 0
 					dirty = true
-					nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
+					nextCtrl.DrainEpoch = nextCtrl.DrainEpoch + 1
 					dirty = true
-					if dirty {
-						if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-							a.turnMu.Unlock()
-							return nil, err
-						}
-						dirty = false
-					}
-					a.turnMu.Unlock()
-					if reminderErr := a.armReminder(ctx, "process-liveness-probe", time.Minute); reminderErr != nil {
-						return nil, reminderErr
-					}
-					a.turnMu.Lock()
-					env27, err := a.loadEnvelope(ctx)
-					if err != nil {
-						a.turnMu.Unlock()
-						return nil, err
-					}
-					prevCtrl = env27.Control
-					nextCtrl = cloneRegistryCtrl(prevCtrl)
-					nextDom = env27.Domain
-					nextOutbox = env27.Outbox
-					nextOutboxSeq = env27.NextOutboxSeq
-					dirty = false
 				}
 			}
 		}
-	case ClaimIdempotent:
-		sfBool28 := req.OwnerKey != ""
-		if sfBool28 {
-			sfBool28 = req.LeaseGen > 0
+		sfBool17 := proj.OwnerKey != ""
+		if sfBool17 {
+			sfBool17 = proj.LeaseGen > 0
 		}
-		sfBool29 := sfBool28
-		if sfBool29 {
-			sfBool29 = req.LeaseGen > nextCtrl.OwnerActiveGen[req.OwnerKey]
+		sfBool18 := sfBool17
+		if sfBool18 {
+			sfBool18 = proj.LeaseGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
 		}
-		if sfBool29 {
-			nextCtrl.OwnerActiveGen = actorrt.MapSet(nextCtrl.OwnerActiveGen, req.OwnerKey, req.LeaseGen)
+		sfBool19 := sfBool18
+		if sfBool19 {
+			sfBool20 := nextCtrl.DrainActive
+			if sfBool20 {
+				sfBool20 = nextCtrl.DrainOwner == proj.OwnerKey
+			}
+			sfBool21 := !(sfBool20)
+			if !sfBool21 {
+				sfBool21 = proj.LeaseGen < nextCtrl.DrainGen
+			}
+			sfBool19 = sfBool21
+		}
+		if sfBool19 {
+			nextCtrl.OwnerActiveGen = actorrt.MapSet(nextCtrl.OwnerActiveGen, proj.OwnerKey, proj.LeaseGen)
 			dirty = true
 		}
-		sfBool30 := req.OwnerKey != ""
+		sfBool22 := proj.OwnerKey != ""
+		if sfBool22 {
+			sfBool22 = proj.LeaseGen > 0
+		}
+		sfBool23 := sfBool22
+		if sfBool23 {
+			sfBool23 = nextCtrl.OwnerPendingGen[proj.OwnerKey] > 0
+		}
+		sfBool24 := sfBool23
+		if sfBool24 {
+			sfBool24 = nextCtrl.OwnerPendingGen[proj.OwnerKey] <= proj.LeaseGen
+		}
+		if sfBool24 {
+			nextCtrl.OwnerPendingGen = actorrt.MapDelete(nextCtrl.OwnerPendingGen, proj.OwnerKey, 0)
+			dirty = true
+		}
+		sfBool25 := nextCtrl.DrainActive
+		if sfBool25 {
+			sfBool25 = !(nextCtrl.ClaimHeld[nextCtrl.DrainHolder])
+		}
+		if sfBool25 {
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.armReminder(ctx, "process-liveness-probe", time.Minute); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env26, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env26.Control
+			nextCtrl = cloneRegistryCtrl(prevCtrl)
+			nextDom = env26.Domain
+			nextOutbox = env26.Outbox
+			nextOutboxSeq = env26.NextOutboxSeq
+			dirty = false
+		}
+	case regtypes.ClaimIdempotent:
+		sfBool27 := proj.OwnerKey != ""
+		if sfBool27 {
+			sfBool27 = proj.LeaseGen > 0
+		}
+		sfBool28 := sfBool27
+		if sfBool28 {
+			sfBool28 = proj.LeaseGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
+		}
+		if sfBool28 {
+			nextCtrl.OwnerActiveGen = actorrt.MapSet(nextCtrl.OwnerActiveGen, proj.OwnerKey, proj.LeaseGen)
+			dirty = true
+		}
+		sfBool29 := proj.OwnerKey != ""
+		if sfBool29 {
+			sfBool29 = proj.LeaseGen > 0
+		}
+		sfBool30 := sfBool29
 		if sfBool30 {
-			sfBool30 = req.LeaseGen > 0
+			sfBool30 = nextCtrl.OwnerPendingGen[proj.OwnerKey] > 0
 		}
 		sfBool31 := sfBool30
 		if sfBool31 {
-			sfBool31 = nextCtrl.OwnerPendingGen[req.OwnerKey] > 0
+			sfBool31 = nextCtrl.OwnerPendingGen[proj.OwnerKey] <= proj.LeaseGen
 		}
-		sfBool32 := sfBool31
-		if sfBool32 {
-			sfBool32 = nextCtrl.OwnerPendingGen[req.OwnerKey] <= req.LeaseGen
-		}
-		if sfBool32 {
-			nextCtrl.OwnerPendingGen = actorrt.MapDelete(nextCtrl.OwnerPendingGen, req.OwnerKey, 0)
+		if sfBool31 {
+			nextCtrl.OwnerPendingGen = actorrt.MapDelete(nextCtrl.OwnerPendingGen, proj.OwnerKey, 0)
 			dirty = true
 		}
-		sfBool33 := req.OwnerKey != ""
+		sfBool32 := proj.OwnerKey != ""
+		if sfBool32 {
+			sfBool32 = proj.LeaseGen > 0
+		}
+		sfBool33 := sfBool32
 		if sfBool33 {
-			sfBool33 = req.LeaseGen > 0
+			sfBool33 = prevCtrl.DrainActive
 		}
 		sfBool34 := sfBool33
 		if sfBool34 {
-			sfBool34 = prevCtrl.DrainActive
+			sfBool34 = prevCtrl.DrainOwner == proj.OwnerKey
 		}
 		sfBool35 := sfBool34
 		if sfBool35 {
-			sfBool35 = prevCtrl.DrainOwner == req.OwnerKey
+			sfBool35 = prevCtrl.DrainGen <= proj.LeaseGen
 		}
-		sfBool36 := sfBool35
-		if sfBool36 {
-			sfBool36 = prevCtrl.DrainGen <= req.LeaseGen
-		}
-		if sfBool36 {
+		if sfBool35 {
 			nextCtrl.DrainPhase = "IDLE"
 			dirty = true
 			nextCtrl.DrainActive = false
@@ -684,11 +691,11 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 			dirty = true
 		}
 		if nextCtrl.ClaimHeld[req.LeaseKey] {
-			sfBool37 := nextCtrl.DrainActive
-			if sfBool37 {
-				sfBool37 = nextCtrl.DrainHolder == req.LeaseKey
+			sfBool36 := nextCtrl.DrainActive
+			if sfBool36 {
+				sfBool36 = nextCtrl.DrainHolder == req.LeaseKey
 			}
-			if sfBool37 {
+			if sfBool36 {
 				nextCtrl.DrainPhase = "IDLE"
 				dirty = true
 				nextCtrl.DrainActive = false
@@ -709,11 +716,11 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 				dirty = true
 				nextCtrl.ClaimWorker = actorrt.MapSet(nextCtrl.ClaimWorker, req.LeaseKey, workerID)
 				dirty = true
-				sfBool38 := nextCtrl.DrainActive
-				if sfBool38 {
-					sfBool38 = nextCtrl.DrainHolder == req.LeaseKey
+				sfBool37 := nextCtrl.DrainActive
+				if sfBool37 {
+					sfBool37 = nextCtrl.DrainHolder == req.LeaseKey
 				}
-				if sfBool38 {
+				if sfBool37 {
 					nextCtrl.DrainPhase = "IDLE"
 					dirty = true
 					nextCtrl.DrainActive = false
@@ -729,272 +736,348 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 				}
 			}
 		}
-	case ClaimQueued:
-		sfBool39 := req.OwnerKey != ""
+	case regtypes.ClaimQueued:
+		sfBool38 := proj.OwnerKey != ""
+		if sfBool38 {
+			sfBool38 = proj.LeaseGen > 0
+		}
+		sfBool39 := sfBool38
 		if sfBool39 {
-			sfBool39 = req.LeaseGen > 0
+			sfBool39 = proj.LeaseGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
 		}
 		sfBool40 := sfBool39
 		if sfBool40 {
-			sfBool40 = req.LeaseGen > nextCtrl.OwnerActiveGen[req.OwnerKey]
+			sfBool40 = proj.LeaseGen >= nextCtrl.OwnerPendingGen[proj.OwnerKey]
 		}
 		sfBool41 := sfBool40
 		if sfBool41 {
-			sfBool41 = req.LeaseGen >= nextCtrl.OwnerPendingGen[req.OwnerKey]
-		}
-		sfBool42 := sfBool41
-		if sfBool42 {
-			sfBool43 := nextCtrl.DrainActive
+			sfBool42 := nextCtrl.DrainActive
+			if sfBool42 {
+				sfBool42 = nextCtrl.DrainOwner == proj.OwnerKey
+			}
+			sfBool43 := sfBool42
 			if sfBool43 {
-				sfBool43 = nextCtrl.DrainOwner == req.OwnerKey
+				sfBool43 = nextCtrl.DrainGen < proj.LeaseGen
 			}
-			sfBool44 := sfBool43
-			if sfBool44 {
-				sfBool44 = nextCtrl.DrainGen < req.LeaseGen
-			}
-			sfBool42 = !(sfBool44)
+			sfBool41 = !(sfBool43)
 		}
-		if sfBool42 {
-			nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, req.OwnerKey, req.LeaseGen)
+		if sfBool41 {
+			nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, proj.OwnerKey, proj.LeaseGen)
 			dirty = true
 		}
-	case ClaimQueuedDrainRetargeted:
-		sfBool45 := req.DrainHolderKey != ""
-		if sfBool45 {
-			sfBool45 = !(nextCtrl.ClaimHeld[req.DrainHolderKey])
+		sfBool44 := proj.OwnerKey != ""
+		if sfBool44 {
+			sfBool44 = proj.OwnerActiveGen > 0
 		}
+		sfBool45 := sfBool44
 		if sfBool45 {
-			sfBool46 := req.DrainHolderOwner != ""
-			if sfBool46 {
-				sfBool46 = req.DrainHolderGen > 0
+			sfBool45 = proj.OwnerActiveGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
+		}
+		sfBool46 := sfBool45
+		if sfBool46 {
+			sfBool47 := nextCtrl.OwnerPendingGen[proj.OwnerKey] == 0
+			if !sfBool47 {
+				sfBool47 = proj.OwnerActiveGen < nextCtrl.OwnerPendingGen[proj.OwnerKey]
 			}
-			if sfBool46 {
-				sfBool47 := req.DrainHolderGen > nextCtrl.OwnerActiveGen[req.DrainHolderOwner]
-				if sfBool47 {
-					sfBool47 = req.DrainHolderGen >= nextCtrl.OwnerPendingGen[req.DrainHolderOwner]
+			sfBool46 = sfBool47
+		}
+		sfBool48 := sfBool46
+		if sfBool48 {
+			sfBool49 := nextCtrl.DrainActive
+			if sfBool49 {
+				sfBool49 = nextCtrl.DrainOwner == proj.OwnerKey
+			}
+			sfBool50 := !(sfBool49)
+			if !sfBool50 {
+				sfBool50 = proj.OwnerActiveGen < nextCtrl.DrainGen
+			}
+			sfBool48 = sfBool50
+		}
+		if sfBool48 {
+			nextCtrl.OwnerActiveGen = actorrt.MapSet(nextCtrl.OwnerActiveGen, proj.OwnerKey, proj.OwnerActiveGen)
+			dirty = true
+		}
+	case regtypes.ClaimQueuedDrainRetargeted:
+		sfBool51 := proj.DrainHolderKey != ""
+		if sfBool51 {
+			sfBool51 = !(nextCtrl.ClaimHeld[proj.DrainHolderKey])
+		}
+		if sfBool51 {
+			sfBool52 := proj.DrainHolderOwner != ""
+			if sfBool52 {
+				sfBool52 = proj.DrainHolderGen > 0
+			}
+			if sfBool52 {
+				sfBool53 := proj.DrainHolderGen > nextCtrl.OwnerActiveGen[proj.DrainHolderOwner]
+				if sfBool53 {
+					sfBool53 = proj.DrainHolderGen >= nextCtrl.OwnerPendingGen[proj.DrainHolderOwner]
 				}
-				if sfBool47 {
-					nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, req.DrainHolderOwner, req.DrainHolderGen)
+				if sfBool53 {
+					nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, proj.DrainHolderOwner, proj.DrainHolderGen)
 					dirty = true
-					sfBool48 := !(nextCtrl.DrainActive)
-					if !sfBool48 {
-						sfBool48 = nextCtrl.DrainHolder != req.DrainHolderKey
+					sfBool54 := proj.OwnerKey != ""
+					if sfBool54 {
+						sfBool54 = proj.OwnerActiveGen > 0
 					}
-					sfBool49 := sfBool48
-					if !sfBool49 {
-						sfBool49 = nextCtrl.DrainOwner != req.DrainHolderOwner
+					sfBool55 := sfBool54
+					if sfBool55 {
+						sfBool55 = proj.OwnerActiveGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
 					}
-					sfBool50 := sfBool49
-					if !sfBool50 {
-						sfBool50 = nextCtrl.DrainGen != req.DrainHolderGen
+					sfBool56 := sfBool55
+					if sfBool56 {
+						sfBool57 := nextCtrl.OwnerPendingGen[proj.OwnerKey] == 0
+						if !sfBool57 {
+							sfBool57 = proj.OwnerActiveGen < nextCtrl.OwnerPendingGen[proj.OwnerKey]
+						}
+						sfBool56 = sfBool57
 					}
-					if sfBool50 {
+					sfBool58 := sfBool56
+					if sfBool58 {
+						sfBool59 := nextCtrl.DrainActive
+						if sfBool59 {
+							sfBool59 = nextCtrl.DrainOwner == proj.OwnerKey
+						}
+						sfBool60 := !(sfBool59)
+						if !sfBool60 {
+							sfBool60 = proj.OwnerActiveGen < nextCtrl.DrainGen
+						}
+						sfBool58 = sfBool60
+					}
+					if sfBool58 {
+						nextCtrl.OwnerActiveGen = actorrt.MapSet(nextCtrl.OwnerActiveGen, proj.OwnerKey, proj.OwnerActiveGen)
+						dirty = true
+					}
+					sfBool61 := !(nextCtrl.DrainActive)
+					if !sfBool61 {
+						sfBool61 = nextCtrl.DrainHolder != proj.DrainHolderKey
+					}
+					sfBool62 := sfBool61
+					if !sfBool62 {
+						sfBool62 = nextCtrl.DrainOwner != proj.DrainHolderOwner
+					}
+					sfBool63 := sfBool62
+					if !sfBool63 {
+						sfBool63 = nextCtrl.DrainGen != proj.DrainHolderGen
+					}
+					if sfBool63 {
 						nextCtrl.DrainPhase = "RESERVED"
 						dirty = true
 						nextCtrl.DrainActive = true
 						dirty = true
-						nextCtrl.DrainHolder = req.DrainHolderKey
+						nextCtrl.DrainHolder = proj.DrainHolderKey
 						dirty = true
-						nextCtrl.DrainOwner = req.DrainHolderOwner
+						nextCtrl.DrainOwner = proj.DrainHolderOwner
 						dirty = true
-						nextCtrl.DrainGen = req.DrainHolderGen
+						nextCtrl.DrainGen = proj.DrainHolderGen
 						dirty = true
 						nextCtrl.DrainEpoch = nextCtrl.DrainEpoch + 1
 						dirty = true
-						if dirty {
-							if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-								a.turnMu.Unlock()
-								return nil, err
-							}
-							dirty = false
-						}
-						a.turnMu.Unlock()
-						if reminderErr := a.armReminder(ctx, "process-liveness-probe", time.Minute); reminderErr != nil {
-							return nil, reminderErr
-						}
-						a.turnMu.Lock()
-						env51, err := a.loadEnvelope(ctx)
-						if err != nil {
-							a.turnMu.Unlock()
-							return nil, err
-						}
-						prevCtrl = env51.Control
-						nextCtrl = cloneRegistryCtrl(prevCtrl)
-						nextDom = env51.Domain
-						nextOutbox = env51.Outbox
-						nextOutboxSeq = env51.NextOutboxSeq
-						dirty = false
 					}
 				}
 			} else {
-				sfBool52 := !(prevCtrl.DrainActive)
-				if !sfBool52 {
-					sfBool52 = prevCtrl.DrainHolder != req.DrainHolderKey
+				sfBool64 := !(nextCtrl.DrainActive)
+				if !sfBool64 {
+					sfBool64 = nextCtrl.DrainHolder != proj.DrainHolderKey
 				}
-				sfBool53 := sfBool52
-				if !sfBool53 {
-					sfBool53 = prevCtrl.DrainOwner != "none"
+				sfBool65 := sfBool64
+				if !sfBool65 {
+					sfBool65 = nextCtrl.DrainOwner != "none"
 				}
-				sfBool54 := sfBool53
-				if !sfBool54 {
-					sfBool54 = prevCtrl.DrainGen != 0
+				sfBool66 := sfBool65
+				if !sfBool66 {
+					sfBool66 = nextCtrl.DrainGen != 0
 				}
-				if sfBool54 {
+				if sfBool66 {
 					nextCtrl.DrainPhase = "RESERVED"
 					dirty = true
 					nextCtrl.DrainActive = true
 					dirty = true
-					nextCtrl.DrainHolder = req.DrainHolderKey
+					nextCtrl.DrainHolder = proj.DrainHolderKey
 					dirty = true
 					nextCtrl.DrainOwner = "none"
 					dirty = true
 					nextCtrl.DrainGen = 0
 					dirty = true
-					nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
+					nextCtrl.DrainEpoch = nextCtrl.DrainEpoch + 1
 					dirty = true
-					if dirty {
-						if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-							a.turnMu.Unlock()
-							return nil, err
-						}
-						dirty = false
-					}
-					a.turnMu.Unlock()
-					if reminderErr := a.armReminder(ctx, "process-liveness-probe", time.Minute); reminderErr != nil {
-						return nil, reminderErr
-					}
-					a.turnMu.Lock()
-					env55, err := a.loadEnvelope(ctx)
-					if err != nil {
-						a.turnMu.Unlock()
-						return nil, err
-					}
-					prevCtrl = env55.Control
-					nextCtrl = cloneRegistryCtrl(prevCtrl)
-					nextDom = env55.Domain
-					nextOutbox = env55.Outbox
-					nextOutboxSeq = env55.NextOutboxSeq
-					dirty = false
 				}
 			}
 		}
-		sfBool56 := req.OwnerKey != ""
-		if sfBool56 {
-			sfBool56 = req.LeaseGen > 0
+		sfBool67 := proj.OwnerKey != ""
+		if sfBool67 {
+			sfBool67 = proj.LeaseGen > 0
 		}
-		sfBool57 := sfBool56
-		if sfBool57 {
-			sfBool57 = req.LeaseGen > nextCtrl.OwnerActiveGen[req.OwnerKey]
+		sfBool68 := sfBool67
+		if sfBool68 {
+			sfBool68 = proj.LeaseGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
 		}
-		sfBool58 := sfBool57
-		if sfBool58 {
-			sfBool58 = req.LeaseGen >= nextCtrl.OwnerPendingGen[req.OwnerKey]
+		sfBool69 := sfBool68
+		if sfBool69 {
+			sfBool69 = proj.LeaseGen >= nextCtrl.OwnerPendingGen[proj.OwnerKey]
 		}
-		sfBool59 := sfBool58
-		if sfBool59 {
-			sfBool60 := prevCtrl.DrainActive
-			if sfBool60 {
-				sfBool60 = prevCtrl.DrainOwner == req.OwnerKey
+		sfBool70 := sfBool69
+		if sfBool70 {
+			sfBool71 := nextCtrl.DrainActive
+			if sfBool71 {
+				sfBool71 = nextCtrl.DrainOwner == proj.OwnerKey
 			}
-			sfBool61 := sfBool60
-			if sfBool61 {
-				sfBool61 = prevCtrl.DrainGen < req.LeaseGen
+			sfBool72 := sfBool71
+			if sfBool72 {
+				sfBool72 = nextCtrl.DrainGen < proj.LeaseGen
 			}
-			sfBool59 = !(sfBool61)
+			sfBool70 = !(sfBool72)
 		}
-		if sfBool59 {
-			nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, req.OwnerKey, req.LeaseGen)
+		if sfBool70 {
+			nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, proj.OwnerKey, proj.LeaseGen)
 			dirty = true
 		}
-	case ClaimQueuedReserved:
-		sfBool62 := req.OwnerKey != ""
-		if sfBool62 {
-			sfBool62 = req.LeaseGen > 0
+		sfBool73 := proj.OwnerKey != ""
+		if sfBool73 {
+			sfBool73 = proj.OwnerActiveGen > 0
 		}
-		if sfBool62 {
-			sfBool63 := !(nextCtrl.ClaimHeld[req.LeaseKey])
-			if sfBool63 {
-				sfBool63 = req.LeaseGen > nextCtrl.OwnerActiveGen[req.OwnerKey]
+		sfBool74 := sfBool73
+		if sfBool74 {
+			sfBool74 = proj.OwnerActiveGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
+		}
+		sfBool75 := sfBool74
+		if sfBool75 {
+			sfBool76 := nextCtrl.OwnerPendingGen[proj.OwnerKey] == 0
+			if !sfBool76 {
+				sfBool76 = proj.OwnerActiveGen < nextCtrl.OwnerPendingGen[proj.OwnerKey]
 			}
-			sfBool64 := sfBool63
-			if sfBool64 {
-				sfBool64 = req.LeaseGen >= nextCtrl.OwnerPendingGen[req.OwnerKey]
+			sfBool75 = sfBool76
+		}
+		sfBool77 := sfBool75
+		if sfBool77 {
+			sfBool78 := nextCtrl.DrainActive
+			if sfBool78 {
+				sfBool78 = nextCtrl.DrainOwner == proj.OwnerKey
 			}
-			if sfBool64 {
-				nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, req.OwnerKey, req.LeaseGen)
-				dirty = true
-				sfBool65 := !(nextCtrl.ClaimHeld[req.LeaseKey])
-				if sfBool65 {
-					sfBool66 := !(prevCtrl.DrainActive)
-					if !sfBool66 {
-						sfBool66 = prevCtrl.DrainHolder != req.LeaseKey
-					}
-					sfBool67 := sfBool66
-					if !sfBool67 {
-						sfBool67 = prevCtrl.DrainOwner != req.OwnerKey
-					}
-					sfBool68 := sfBool67
-					if !sfBool68 {
-						sfBool68 = prevCtrl.DrainGen != req.LeaseGen
-					}
-					sfBool65 = sfBool68
+			sfBool79 := !(sfBool78)
+			if !sfBool79 {
+				sfBool79 = proj.OwnerActiveGen < nextCtrl.DrainGen
+			}
+			sfBool77 = sfBool79
+		}
+		if sfBool77 {
+			nextCtrl.OwnerActiveGen = actorrt.MapSet(nextCtrl.OwnerActiveGen, proj.OwnerKey, proj.OwnerActiveGen)
+			dirty = true
+		}
+		sfBool80 := nextCtrl.DrainActive
+		if sfBool80 {
+			sfBool80 = !(nextCtrl.ClaimHeld[nextCtrl.DrainHolder])
+		}
+		if sfBool80 {
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
 				}
-				if sfBool65 {
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.armReminder(ctx, "process-liveness-probe", time.Minute); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env81, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env81.Control
+			nextCtrl = cloneRegistryCtrl(prevCtrl)
+			nextDom = env81.Domain
+			nextOutbox = env81.Outbox
+			nextOutboxSeq = env81.NextOutboxSeq
+			dirty = false
+		}
+	case regtypes.ClaimQueuedReserved:
+		sfBool82 := proj.OwnerKey != ""
+		if sfBool82 {
+			sfBool82 = proj.LeaseGen > 0
+		}
+		if sfBool82 {
+			sfBool83 := !(nextCtrl.ClaimHeld[req.LeaseKey])
+			if sfBool83 {
+				sfBool83 = proj.LeaseGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
+			}
+			sfBool84 := sfBool83
+			if sfBool84 {
+				sfBool84 = proj.LeaseGen >= nextCtrl.OwnerPendingGen[proj.OwnerKey]
+			}
+			if sfBool84 {
+				nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, proj.OwnerKey, proj.LeaseGen)
+				dirty = true
+				sfBool85 := proj.OwnerKey != ""
+				if sfBool85 {
+					sfBool85 = proj.OwnerActiveGen > 0
+				}
+				sfBool86 := sfBool85
+				if sfBool86 {
+					sfBool86 = proj.OwnerActiveGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
+				}
+				sfBool87 := sfBool86
+				if sfBool87 {
+					sfBool88 := nextCtrl.OwnerPendingGen[proj.OwnerKey] == 0
+					if !sfBool88 {
+						sfBool88 = proj.OwnerActiveGen < nextCtrl.OwnerPendingGen[proj.OwnerKey]
+					}
+					sfBool87 = sfBool88
+				}
+				if sfBool87 {
+					nextCtrl.OwnerActiveGen = actorrt.MapSet(nextCtrl.OwnerActiveGen, proj.OwnerKey, proj.OwnerActiveGen)
+					dirty = true
+				}
+				sfBool89 := !(nextCtrl.ClaimHeld[req.LeaseKey])
+				if sfBool89 {
+					sfBool90 := !(prevCtrl.DrainActive)
+					if !sfBool90 {
+						sfBool90 = prevCtrl.DrainHolder != req.LeaseKey
+					}
+					sfBool91 := sfBool90
+					if !sfBool91 {
+						sfBool91 = prevCtrl.DrainOwner != proj.OwnerKey
+					}
+					sfBool92 := sfBool91
+					if !sfBool92 {
+						sfBool92 = prevCtrl.DrainGen != proj.LeaseGen
+					}
+					sfBool89 = sfBool92
+				}
+				if sfBool89 {
 					nextCtrl.DrainPhase = "RESERVED"
 					dirty = true
 					nextCtrl.DrainActive = true
 					dirty = true
 					nextCtrl.DrainHolder = req.LeaseKey
 					dirty = true
-					nextCtrl.DrainOwner = req.OwnerKey
+					nextCtrl.DrainOwner = proj.OwnerKey
 					dirty = true
-					nextCtrl.DrainGen = req.LeaseGen
+					nextCtrl.DrainGen = proj.LeaseGen
 					dirty = true
 					nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
 					dirty = true
-					if dirty {
-						if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-							a.turnMu.Unlock()
-							return nil, err
-						}
-						dirty = false
-					}
-					a.turnMu.Unlock()
-					if reminderErr := a.armReminder(ctx, "process-liveness-probe", time.Minute); reminderErr != nil {
-						return nil, reminderErr
-					}
-					a.turnMu.Lock()
-					env69, err := a.loadEnvelope(ctx)
-					if err != nil {
-						a.turnMu.Unlock()
-						return nil, err
-					}
-					prevCtrl = env69.Control
-					nextCtrl = cloneRegistryCtrl(prevCtrl)
-					nextDom = env69.Domain
-					nextOutbox = env69.Outbox
-					nextOutboxSeq = env69.NextOutboxSeq
-					dirty = false
 				}
 			}
 		} else {
-			sfBool70 := !(nextCtrl.ClaimHeld[req.LeaseKey])
-			if sfBool70 {
-				sfBool71 := !(prevCtrl.DrainActive)
-				if !sfBool71 {
-					sfBool71 = prevCtrl.DrainHolder != req.LeaseKey
+			sfBool93 := !(nextCtrl.ClaimHeld[req.LeaseKey])
+			if sfBool93 {
+				sfBool94 := !(nextCtrl.DrainActive)
+				if !sfBool94 {
+					sfBool94 = nextCtrl.DrainHolder != req.LeaseKey
 				}
-				sfBool72 := sfBool71
-				if !sfBool72 {
-					sfBool72 = prevCtrl.DrainOwner != "none"
+				sfBool95 := sfBool94
+				if !sfBool95 {
+					sfBool95 = nextCtrl.DrainOwner != "none"
 				}
-				sfBool73 := sfBool72
-				if !sfBool73 {
-					sfBool73 = prevCtrl.DrainGen != 0
+				sfBool96 := sfBool95
+				if !sfBool96 {
+					sfBool96 = nextCtrl.DrainGen != 0
 				}
-				sfBool70 = sfBool73
+				sfBool93 = sfBool96
 			}
-			if sfBool70 {
+			if sfBool93 {
 				nextCtrl.DrainPhase = "RESERVED"
 				dirty = true
 				nextCtrl.DrainActive = true
@@ -1005,34 +1088,72 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 				dirty = true
 				nextCtrl.DrainGen = 0
 				dirty = true
-				nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
+				nextCtrl.DrainEpoch = nextCtrl.DrainEpoch + 1
 				dirty = true
-				if dirty {
-					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-						a.turnMu.Unlock()
-						return nil, err
-					}
-					dirty = false
-				}
-				a.turnMu.Unlock()
-				if reminderErr := a.armReminder(ctx, "process-liveness-probe", time.Minute); reminderErr != nil {
-					return nil, reminderErr
-				}
-				a.turnMu.Lock()
-				env74, err := a.loadEnvelope(ctx)
-				if err != nil {
+			}
+		}
+		sfBool97 := proj.OwnerKey != ""
+		if sfBool97 {
+			sfBool97 = proj.OwnerActiveGen > 0
+		}
+		sfBool98 := sfBool97
+		if sfBool98 {
+			sfBool98 = proj.OwnerActiveGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
+		}
+		sfBool99 := sfBool98
+		if sfBool99 {
+			sfBool100 := nextCtrl.OwnerPendingGen[proj.OwnerKey] == 0
+			if !sfBool100 {
+				sfBool100 = proj.OwnerActiveGen < nextCtrl.OwnerPendingGen[proj.OwnerKey]
+			}
+			sfBool99 = sfBool100
+		}
+		sfBool101 := sfBool99
+		if sfBool101 {
+			sfBool102 := nextCtrl.DrainActive
+			if sfBool102 {
+				sfBool102 = nextCtrl.DrainOwner == proj.OwnerKey
+			}
+			sfBool103 := !(sfBool102)
+			if !sfBool103 {
+				sfBool103 = proj.OwnerActiveGen < nextCtrl.DrainGen
+			}
+			sfBool101 = sfBool103
+		}
+		if sfBool101 {
+			nextCtrl.OwnerActiveGen = actorrt.MapSet(nextCtrl.OwnerActiveGen, proj.OwnerKey, proj.OwnerActiveGen)
+			dirty = true
+		}
+		sfBool104 := nextCtrl.DrainActive
+		if sfBool104 {
+			sfBool104 = !(nextCtrl.ClaimHeld[nextCtrl.DrainHolder])
+		}
+		if sfBool104 {
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 					a.turnMu.Unlock()
 					return nil, err
 				}
-				prevCtrl = env74.Control
-				nextCtrl = cloneRegistryCtrl(prevCtrl)
-				nextDom = env74.Domain
-				nextOutbox = env74.Outbox
-				nextOutboxSeq = env74.NextOutboxSeq
 				dirty = false
 			}
+			a.turnMu.Unlock()
+			if reminderErr := a.armReminder(ctx, "process-liveness-probe", time.Minute); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env105, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env105.Control
+			nextCtrl = cloneRegistryCtrl(prevCtrl)
+			nextDom = env105.Domain
+			nextOutbox = env105.Outbox
+			nextOutboxSeq = env105.NextOutboxSeq
+			dirty = false
 		}
-	case ClaimQueuedNoDrain:
+	case regtypes.ClaimQueuedNoDrain:
 		if prevCtrl.DrainActive {
 			nextCtrl.DrainPhase = "IDLE"
 			dirty = true
@@ -1047,143 +1168,158 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 			nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
 			dirty = true
 		}
-		sfBool75 := req.OwnerKey != ""
-		if sfBool75 {
-			sfBool75 = req.LeaseGen > 0
+		sfBool106 := proj.OwnerKey != ""
+		if sfBool106 {
+			sfBool106 = proj.LeaseGen > 0
 		}
-		sfBool76 := sfBool75
-		if sfBool76 {
-			sfBool76 = req.LeaseGen > nextCtrl.OwnerActiveGen[req.OwnerKey]
+		sfBool107 := sfBool106
+		if sfBool107 {
+			sfBool107 = proj.LeaseGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
 		}
-		sfBool77 := sfBool76
-		if sfBool77 {
-			sfBool77 = req.LeaseGen >= nextCtrl.OwnerPendingGen[req.OwnerKey]
+		sfBool108 := sfBool107
+		if sfBool108 {
+			sfBool108 = proj.LeaseGen >= nextCtrl.OwnerPendingGen[proj.OwnerKey]
 		}
-		if sfBool77 {
-			nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, req.OwnerKey, req.LeaseGen)
+		if sfBool108 {
+			nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, proj.OwnerKey, proj.LeaseGen)
 			dirty = true
 		}
-	case ClaimRejectedDrainRetargeted:
-		sfBool78 := req.DrainHolderKey != ""
-		if sfBool78 {
-			sfBool78 = !(nextCtrl.ClaimHeld[req.DrainHolderKey])
+		sfBool109 := proj.OwnerKey != ""
+		if sfBool109 {
+			sfBool109 = proj.OwnerActiveGen > 0
 		}
-		if sfBool78 {
-			sfBool79 := req.DrainHolderOwner != ""
-			if sfBool79 {
-				sfBool79 = req.DrainHolderGen > 0
+		sfBool110 := sfBool109
+		if sfBool110 {
+			sfBool110 = proj.OwnerActiveGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
+		}
+		sfBool111 := sfBool110
+		if sfBool111 {
+			sfBool112 := nextCtrl.OwnerPendingGen[proj.OwnerKey] == 0
+			if !sfBool112 {
+				sfBool112 = proj.OwnerActiveGen < nextCtrl.OwnerPendingGen[proj.OwnerKey]
 			}
-			if sfBool79 {
-				sfBool80 := req.DrainHolderGen > nextCtrl.OwnerActiveGen[req.DrainHolderOwner]
-				if sfBool80 {
-					sfBool80 = req.DrainHolderGen >= nextCtrl.OwnerPendingGen[req.DrainHolderOwner]
+			sfBool111 = sfBool112
+		}
+		sfBool113 := sfBool111
+		if sfBool113 {
+			sfBool114 := nextCtrl.DrainActive
+			if sfBool114 {
+				sfBool114 = nextCtrl.DrainOwner == proj.OwnerKey
+			}
+			sfBool115 := !(sfBool114)
+			if !sfBool115 {
+				sfBool115 = proj.OwnerActiveGen < nextCtrl.DrainGen
+			}
+			sfBool113 = sfBool115
+		}
+		if sfBool113 {
+			nextCtrl.OwnerActiveGen = actorrt.MapSet(nextCtrl.OwnerActiveGen, proj.OwnerKey, proj.OwnerActiveGen)
+			dirty = true
+		}
+	case regtypes.ClaimRejectedDrainRetargeted:
+		sfBool116 := proj.DrainHolderKey != ""
+		if sfBool116 {
+			sfBool116 = !(nextCtrl.ClaimHeld[proj.DrainHolderKey])
+		}
+		if sfBool116 {
+			sfBool117 := proj.DrainHolderOwner != ""
+			if sfBool117 {
+				sfBool117 = proj.DrainHolderGen > 0
+			}
+			if sfBool117 {
+				sfBool118 := proj.DrainHolderGen > nextCtrl.OwnerActiveGen[proj.DrainHolderOwner]
+				if sfBool118 {
+					sfBool118 = proj.DrainHolderGen >= nextCtrl.OwnerPendingGen[proj.DrainHolderOwner]
 				}
-				if sfBool80 {
-					nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, req.DrainHolderOwner, req.DrainHolderGen)
+				if sfBool118 {
+					nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, proj.DrainHolderOwner, proj.DrainHolderGen)
 					dirty = true
-					sfBool81 := !(nextCtrl.DrainActive)
-					if !sfBool81 {
-						sfBool81 = nextCtrl.DrainHolder != req.DrainHolderKey
+					sfBool119 := !(nextCtrl.DrainActive)
+					if !sfBool119 {
+						sfBool119 = nextCtrl.DrainHolder != proj.DrainHolderKey
 					}
-					sfBool82 := sfBool81
-					if !sfBool82 {
-						sfBool82 = nextCtrl.DrainOwner != req.DrainHolderOwner
+					sfBool120 := sfBool119
+					if !sfBool120 {
+						sfBool120 = nextCtrl.DrainOwner != proj.DrainHolderOwner
 					}
-					sfBool83 := sfBool82
-					if !sfBool83 {
-						sfBool83 = nextCtrl.DrainGen != req.DrainHolderGen
+					sfBool121 := sfBool120
+					if !sfBool121 {
+						sfBool121 = nextCtrl.DrainGen != proj.DrainHolderGen
 					}
-					if sfBool83 {
+					if sfBool121 {
 						nextCtrl.DrainPhase = "RESERVED"
 						dirty = true
 						nextCtrl.DrainActive = true
 						dirty = true
-						nextCtrl.DrainHolder = req.DrainHolderKey
+						nextCtrl.DrainHolder = proj.DrainHolderKey
 						dirty = true
-						nextCtrl.DrainOwner = req.DrainHolderOwner
+						nextCtrl.DrainOwner = proj.DrainHolderOwner
 						dirty = true
-						nextCtrl.DrainGen = req.DrainHolderGen
+						nextCtrl.DrainGen = proj.DrainHolderGen
 						dirty = true
 						nextCtrl.DrainEpoch = nextCtrl.DrainEpoch + 1
 						dirty = true
-						if dirty {
-							if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-								a.turnMu.Unlock()
-								return nil, err
-							}
-							dirty = false
-						}
-						a.turnMu.Unlock()
-						if reminderErr := a.armReminder(ctx, "process-liveness-probe", time.Minute); reminderErr != nil {
-							return nil, reminderErr
-						}
-						a.turnMu.Lock()
-						env84, err := a.loadEnvelope(ctx)
-						if err != nil {
-							a.turnMu.Unlock()
-							return nil, err
-						}
-						prevCtrl = env84.Control
-						nextCtrl = cloneRegistryCtrl(prevCtrl)
-						nextDom = env84.Domain
-						nextOutbox = env84.Outbox
-						nextOutboxSeq = env84.NextOutboxSeq
-						dirty = false
 					}
 				}
 			} else {
-				sfBool85 := !(prevCtrl.DrainActive)
-				if !sfBool85 {
-					sfBool85 = prevCtrl.DrainHolder != req.DrainHolderKey
+				sfBool122 := !(nextCtrl.DrainActive)
+				if !sfBool122 {
+					sfBool122 = nextCtrl.DrainHolder != proj.DrainHolderKey
 				}
-				sfBool86 := sfBool85
-				if !sfBool86 {
-					sfBool86 = prevCtrl.DrainOwner != "none"
+				sfBool123 := sfBool122
+				if !sfBool123 {
+					sfBool123 = nextCtrl.DrainOwner != "none"
 				}
-				sfBool87 := sfBool86
-				if !sfBool87 {
-					sfBool87 = prevCtrl.DrainGen != 0
+				sfBool124 := sfBool123
+				if !sfBool124 {
+					sfBool124 = nextCtrl.DrainGen != 0
 				}
-				if sfBool87 {
+				if sfBool124 {
 					nextCtrl.DrainPhase = "RESERVED"
 					dirty = true
 					nextCtrl.DrainActive = true
 					dirty = true
-					nextCtrl.DrainHolder = req.DrainHolderKey
+					nextCtrl.DrainHolder = proj.DrainHolderKey
 					dirty = true
 					nextCtrl.DrainOwner = "none"
 					dirty = true
 					nextCtrl.DrainGen = 0
 					dirty = true
-					nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
+					nextCtrl.DrainEpoch = nextCtrl.DrainEpoch + 1
 					dirty = true
-					if dirty {
-						if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-							a.turnMu.Unlock()
-							return nil, err
-						}
-						dirty = false
-					}
-					a.turnMu.Unlock()
-					if reminderErr := a.armReminder(ctx, "process-liveness-probe", time.Minute); reminderErr != nil {
-						return nil, reminderErr
-					}
-					a.turnMu.Lock()
-					env88, err := a.loadEnvelope(ctx)
-					if err != nil {
-						a.turnMu.Unlock()
-						return nil, err
-					}
-					prevCtrl = env88.Control
-					nextCtrl = cloneRegistryCtrl(prevCtrl)
-					nextDom = env88.Domain
-					nextOutbox = env88.Outbox
-					nextOutboxSeq = env88.NextOutboxSeq
-					dirty = false
 				}
 			}
 		}
-	case ClaimRejectedDrainCleared:
+		sfBool125 := nextCtrl.DrainActive
+		if sfBool125 {
+			sfBool125 = !(nextCtrl.ClaimHeld[nextCtrl.DrainHolder])
+		}
+		if sfBool125 {
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.armReminder(ctx, "process-liveness-probe", time.Minute); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env126, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env126.Control
+			nextCtrl = cloneRegistryCtrl(prevCtrl)
+			nextDom = env126.Domain
+			nextOutbox = env126.Outbox
+			nextOutboxSeq = env126.NextOutboxSeq
+			dirty = false
+		}
+	case regtypes.ClaimRejectedDrainCleared:
 		if prevCtrl.DrainActive {
 			nextCtrl.DrainPhase = "IDLE"
 			dirty = true
@@ -1198,12 +1334,12 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 			nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
 			dirty = true
 		}
-	case ClaimDrainBlocked:
-		sfBool89 := nextCtrl.DrainActive
-		if sfBool89 {
-			sfBool89 = nextCtrl.DrainHolder == req.LeaseKey
+	case regtypes.ClaimDrainBlocked:
+		sfBool127 := nextCtrl.DrainActive
+		if sfBool127 {
+			sfBool127 = nextCtrl.DrainHolder == req.LeaseKey
 		}
-		if sfBool89 {
+		if sfBool127 {
 			nextCtrl.DrainPhase = "IDLE"
 			dirty = true
 			nextCtrl.DrainActive = false
@@ -1217,8 +1353,8 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 			nextCtrl.DrainEpoch = nextCtrl.DrainEpoch + 1
 			dirty = true
 		}
-	case ClaimRejected:
-	case ClaimNoFit:
+	case regtypes.ClaimRejected:
+	case regtypes.ClaimNoFit:
 	}
 	if dirty {
 		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
@@ -1264,27 +1400,27 @@ func (a *ProcessRegistryActor) ReleaseSlot(ctx context.Context, req *regtypes.Re
 	}
 	nextDom = sfDom5
 	dirty = true
-	outcome := sfOut5
-	switch outcome {
-	case ReleaseFreed:
+	proj := sfOut5
+	switch proj.Outcome {
+	case regtypes.ReleaseFreed:
 		nextCtrl.ClaimHeld = actorrt.MapDelete(nextCtrl.ClaimHeld, req.LeaseKey, false)
 		dirty = true
 		nextCtrl.ClaimWorker = actorrt.MapDelete(nextCtrl.ClaimWorker, req.LeaseKey, "none")
 		dirty = true
-		sfBool1 := req.OwnerKey != ""
+		sfBool1 := proj.OwnerKey != ""
 		if sfBool1 {
-			sfBool1 = req.RemainingActiveGen < nextCtrl.OwnerActiveGen[req.OwnerKey]
+			sfBool1 = proj.RemainingActiveGen < nextCtrl.OwnerActiveGen[proj.OwnerKey]
 		}
 		if sfBool1 {
-			if req.RemainingActiveGen == 0 {
-				nextCtrl.OwnerActiveGen = actorrt.MapDelete(nextCtrl.OwnerActiveGen, req.OwnerKey, 0)
+			if proj.RemainingActiveGen == 0 {
+				nextCtrl.OwnerActiveGen = actorrt.MapDelete(nextCtrl.OwnerActiveGen, proj.OwnerKey, 0)
 				dirty = true
 			} else {
-				nextCtrl.OwnerActiveGen = actorrt.MapSet(nextCtrl.OwnerActiveGen, req.OwnerKey, req.RemainingActiveGen)
+				nextCtrl.OwnerActiveGen = actorrt.MapSet(nextCtrl.OwnerActiveGen, proj.OwnerKey, proj.RemainingActiveGen)
 				dirty = true
 			}
 		}
-	case ReleaseReservation:
+	case regtypes.ReleaseReservation:
 		sfBool2 := prevCtrl.DrainActive
 		if sfBool2 {
 			sfBool2 = prevCtrl.DrainHolder == req.LeaseKey
@@ -1305,33 +1441,33 @@ func (a *ProcessRegistryActor) ReleaseSlot(ctx context.Context, req *regtypes.Re
 		}
 		nextCtrl.ClaimHeld = actorrt.MapDelete(nextCtrl.ClaimHeld, req.LeaseKey, false)
 		dirty = true
-		sfBool3 := req.OwnerKey != ""
+		sfBool3 := proj.OwnerKey != ""
 		if sfBool3 {
-			sfBool3 = req.RemainingPendingGen < nextCtrl.OwnerPendingGen[req.OwnerKey]
+			sfBool3 = proj.RemainingPendingGen < nextCtrl.OwnerPendingGen[proj.OwnerKey]
 		}
 		sfBool4 := sfBool3
 		if sfBool4 {
-			sfBool5 := req.RemainingPendingGen == 0
+			sfBool5 := proj.RemainingPendingGen == 0
 			if !sfBool5 {
-				sfBool5 = req.RemainingPendingGen > nextCtrl.OwnerActiveGen[req.OwnerKey]
+				sfBool5 = proj.RemainingPendingGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
 			}
 			sfBool4 = sfBool5
 		}
 		if sfBool4 {
-			if req.RemainingPendingGen == 0 {
-				nextCtrl.OwnerPendingGen = actorrt.MapDelete(nextCtrl.OwnerPendingGen, req.OwnerKey, 0)
+			if proj.RemainingPendingGen == 0 {
+				nextCtrl.OwnerPendingGen = actorrt.MapDelete(nextCtrl.OwnerPendingGen, proj.OwnerKey, 0)
 				dirty = true
 			} else {
-				nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, req.OwnerKey, req.RemainingPendingGen)
+				nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, proj.OwnerKey, proj.RemainingPendingGen)
 				dirty = true
 			}
 			sfBool6 := nextCtrl.DrainActive
 			if sfBool6 {
-				sfBool6 = nextCtrl.DrainOwner == req.OwnerKey
+				sfBool6 = nextCtrl.DrainOwner == proj.OwnerKey
 			}
 			sfBool7 := sfBool6
 			if sfBool7 {
-				sfBool7 = nextCtrl.DrainGen > req.RemainingPendingGen
+				sfBool7 = nextCtrl.DrainGen > proj.RemainingPendingGen
 			}
 			if sfBool7 {
 				nextCtrl.DrainPhase = "IDLE"
@@ -1348,89 +1484,67 @@ func (a *ProcessRegistryActor) ReleaseSlot(ctx context.Context, req *regtypes.Re
 				dirty = true
 			}
 		}
-	case ReleaseReservationRetargeted:
-		sfBool8 := req.OwnerKey != ""
+	case regtypes.ReleaseReservationRetargeted:
+		sfBool8 := proj.OwnerKey != ""
 		if sfBool8 {
-			sfBool8 = req.RemainingPendingGen < nextCtrl.OwnerPendingGen[req.OwnerKey]
+			sfBool8 = proj.RemainingPendingGen < nextCtrl.OwnerPendingGen[proj.OwnerKey]
 		}
 		sfBool9 := sfBool8
 		if sfBool9 {
-			sfBool10 := req.RemainingPendingGen == 0
+			sfBool10 := proj.RemainingPendingGen == 0
 			if !sfBool10 {
-				sfBool10 = req.RemainingPendingGen > nextCtrl.OwnerActiveGen[req.OwnerKey]
+				sfBool10 = proj.RemainingPendingGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
 			}
 			sfBool9 = sfBool10
 		}
 		if sfBool9 {
-			if req.RemainingPendingGen == 0 {
-				nextCtrl.OwnerPendingGen = actorrt.MapDelete(nextCtrl.OwnerPendingGen, req.OwnerKey, 0)
+			if proj.RemainingPendingGen == 0 {
+				nextCtrl.OwnerPendingGen = actorrt.MapDelete(nextCtrl.OwnerPendingGen, proj.OwnerKey, 0)
 				dirty = true
 			} else {
-				nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, req.OwnerKey, req.RemainingPendingGen)
-				dirty = true
-			}
-			sfBool11 := nextCtrl.DrainActive
-			if sfBool11 {
-				sfBool11 = nextCtrl.DrainOwner == req.OwnerKey
-			}
-			sfBool12 := sfBool11
-			if sfBool12 {
-				sfBool12 = nextCtrl.DrainGen > req.RemainingPendingGen
-			}
-			if sfBool12 {
-				nextCtrl.DrainPhase = "IDLE"
-				dirty = true
-				nextCtrl.DrainActive = false
-				dirty = true
-				nextCtrl.DrainHolder = "none"
-				dirty = true
-				nextCtrl.DrainOwner = "none"
-				dirty = true
-				nextCtrl.DrainGen = 0
-				dirty = true
-				nextCtrl.DrainEpoch = nextCtrl.DrainEpoch + 1
+				nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, proj.OwnerKey, proj.RemainingPendingGen)
 				dirty = true
 			}
 		}
-		sfBool13 := req.DrainHolderKey != ""
-		if sfBool13 {
-			sfBool13 = !(nextCtrl.ClaimHeld[req.DrainHolderKey])
+		sfBool11 := proj.DrainHolderKey != ""
+		if sfBool11 {
+			sfBool11 = !(nextCtrl.ClaimHeld[proj.DrainHolderKey])
 		}
-		if sfBool13 {
-			sfBool14 := req.DrainHolderOwner != ""
-			if sfBool14 {
-				sfBool14 = req.DrainHolderGen > 0
+		if sfBool11 {
+			sfBool12 := proj.DrainHolderOwner != ""
+			if sfBool12 {
+				sfBool12 = proj.DrainHolderGen > 0
 			}
-			if sfBool14 {
-				sfBool15 := req.DrainHolderGen > nextCtrl.OwnerActiveGen[req.DrainHolderOwner]
-				if sfBool15 {
-					sfBool15 = req.DrainHolderGen >= nextCtrl.OwnerPendingGen[req.DrainHolderOwner]
+			if sfBool12 {
+				sfBool13 := proj.DrainHolderGen > nextCtrl.OwnerActiveGen[proj.DrainHolderOwner]
+				if sfBool13 {
+					sfBool13 = proj.DrainHolderGen >= nextCtrl.OwnerPendingGen[proj.DrainHolderOwner]
 				}
-				if sfBool15 {
-					nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, req.DrainHolderOwner, req.DrainHolderGen)
+				if sfBool13 {
+					nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, proj.DrainHolderOwner, proj.DrainHolderGen)
 					dirty = true
-					sfBool16 := !(nextCtrl.DrainActive)
+					sfBool14 := !(nextCtrl.DrainActive)
+					if !sfBool14 {
+						sfBool14 = nextCtrl.DrainHolder != proj.DrainHolderKey
+					}
+					sfBool15 := sfBool14
+					if !sfBool15 {
+						sfBool15 = nextCtrl.DrainOwner != proj.DrainHolderOwner
+					}
+					sfBool16 := sfBool15
 					if !sfBool16 {
-						sfBool16 = nextCtrl.DrainHolder != req.DrainHolderKey
+						sfBool16 = nextCtrl.DrainGen != proj.DrainHolderGen
 					}
-					sfBool17 := sfBool16
-					if !sfBool17 {
-						sfBool17 = nextCtrl.DrainOwner != req.DrainHolderOwner
-					}
-					sfBool18 := sfBool17
-					if !sfBool18 {
-						sfBool18 = nextCtrl.DrainGen != req.DrainHolderGen
-					}
-					if sfBool18 {
+					if sfBool16 {
 						nextCtrl.DrainPhase = "RESERVED"
 						dirty = true
 						nextCtrl.DrainActive = true
 						dirty = true
-						nextCtrl.DrainHolder = req.DrainHolderKey
+						nextCtrl.DrainHolder = proj.DrainHolderKey
 						dirty = true
-						nextCtrl.DrainOwner = req.DrainHolderOwner
+						nextCtrl.DrainOwner = proj.DrainHolderOwner
 						dirty = true
-						nextCtrl.DrainGen = req.DrainHolderGen
+						nextCtrl.DrainGen = proj.DrainHolderGen
 						dirty = true
 						nextCtrl.DrainEpoch = nextCtrl.DrainEpoch + 1
 						dirty = true
@@ -1446,38 +1560,38 @@ func (a *ProcessRegistryActor) ReleaseSlot(ctx context.Context, req *regtypes.Re
 							return nil, reminderErr
 						}
 						a.turnMu.Lock()
-						env19, err := a.loadEnvelope(ctx)
+						env17, err := a.loadEnvelope(ctx)
 						if err != nil {
 							a.turnMu.Unlock()
 							return nil, err
 						}
-						prevCtrl = env19.Control
+						prevCtrl = env17.Control
 						nextCtrl = cloneRegistryCtrl(prevCtrl)
-						nextDom = env19.Domain
-						nextOutbox = env19.Outbox
-						nextOutboxSeq = env19.NextOutboxSeq
+						nextDom = env17.Domain
+						nextOutbox = env17.Outbox
+						nextOutboxSeq = env17.NextOutboxSeq
 						dirty = false
 					}
 				}
 			} else {
-				sfBool20 := !(prevCtrl.DrainActive)
+				sfBool18 := !(prevCtrl.DrainActive)
+				if !sfBool18 {
+					sfBool18 = prevCtrl.DrainHolder != proj.DrainHolderKey
+				}
+				sfBool19 := sfBool18
+				if !sfBool19 {
+					sfBool19 = prevCtrl.DrainOwner != "none"
+				}
+				sfBool20 := sfBool19
 				if !sfBool20 {
-					sfBool20 = prevCtrl.DrainHolder != req.DrainHolderKey
+					sfBool20 = prevCtrl.DrainGen != 0
 				}
-				sfBool21 := sfBool20
-				if !sfBool21 {
-					sfBool21 = prevCtrl.DrainOwner != "none"
-				}
-				sfBool22 := sfBool21
-				if !sfBool22 {
-					sfBool22 = prevCtrl.DrainGen != 0
-				}
-				if sfBool22 {
+				if sfBool20 {
 					nextCtrl.DrainPhase = "RESERVED"
 					dirty = true
 					nextCtrl.DrainActive = true
 					dirty = true
-					nextCtrl.DrainHolder = req.DrainHolderKey
+					nextCtrl.DrainHolder = proj.DrainHolderKey
 					dirty = true
 					nextCtrl.DrainOwner = "none"
 					dirty = true
@@ -1497,39 +1611,39 @@ func (a *ProcessRegistryActor) ReleaseSlot(ctx context.Context, req *regtypes.Re
 						return nil, reminderErr
 					}
 					a.turnMu.Lock()
-					env23, err := a.loadEnvelope(ctx)
+					env21, err := a.loadEnvelope(ctx)
 					if err != nil {
 						a.turnMu.Unlock()
 						return nil, err
 					}
-					prevCtrl = env23.Control
+					prevCtrl = env21.Control
 					nextCtrl = cloneRegistryCtrl(prevCtrl)
-					nextDom = env23.Domain
-					nextOutbox = env23.Outbox
-					nextOutboxSeq = env23.NextOutboxSeq
+					nextDom = env21.Domain
+					nextOutbox = env21.Outbox
+					nextOutboxSeq = env21.NextOutboxSeq
 					dirty = false
 				}
 			}
 		}
-	case ReleaseClosed:
+	case regtypes.ReleaseClosed:
 		nextCtrl.ClaimHeld = actorrt.MapDelete(nextCtrl.ClaimHeld, req.LeaseKey, false)
 		dirty = true
 		nextCtrl.ClaimWorker = actorrt.MapDelete(nextCtrl.ClaimWorker, req.LeaseKey, "none")
 		dirty = true
-		sfBool24 := req.OwnerKey != ""
-		if sfBool24 {
-			sfBool24 = req.RemainingActiveGen < nextCtrl.OwnerActiveGen[req.OwnerKey]
+		sfBool22 := proj.OwnerKey != ""
+		if sfBool22 {
+			sfBool22 = proj.RemainingActiveGen < nextCtrl.OwnerActiveGen[proj.OwnerKey]
 		}
-		if sfBool24 {
-			if req.RemainingActiveGen == 0 {
-				nextCtrl.OwnerActiveGen = actorrt.MapDelete(nextCtrl.OwnerActiveGen, req.OwnerKey, 0)
+		if sfBool22 {
+			if proj.RemainingActiveGen == 0 {
+				nextCtrl.OwnerActiveGen = actorrt.MapDelete(nextCtrl.OwnerActiveGen, proj.OwnerKey, 0)
 				dirty = true
 			} else {
-				nextCtrl.OwnerActiveGen = actorrt.MapSet(nextCtrl.OwnerActiveGen, req.OwnerKey, req.RemainingActiveGen)
+				nextCtrl.OwnerActiveGen = actorrt.MapSet(nextCtrl.OwnerActiveGen, proj.OwnerKey, proj.RemainingActiveGen)
 				dirty = true
 			}
 		}
-	case ReleaseAlreadyEmpty:
+	case regtypes.ReleaseAlreadyEmpty:
 		if req.LeaseKey != "" {
 			nextCtrl.ClaimHeld = actorrt.MapDelete(nextCtrl.ClaimHeld, req.LeaseKey, false)
 			dirty = true
@@ -1579,15 +1693,108 @@ func (a *ProcessRegistryActor) UpdateTaints(ctx context.Context, req *regtypes.U
 	}
 	nextDom = sfDom6
 	dirty = true
-	outcome := sfOut6
-	switch outcome {
-	case TaintsApplied:
+	proj := sfOut6
+	switch proj.Outcome {
+	case regtypes.TaintsApplied:
 		nextCtrl.WorkerTainted = actorrt.MapSet(nextCtrl.WorkerTainted, req.ProcessID, true)
 		dirty = true
-	case TaintsCleared:
+	case regtypes.TaintsCleared:
 		nextCtrl.WorkerTainted = actorrt.MapSet(nextCtrl.WorkerTainted, req.ProcessID, false)
 		dirty = true
-	case TaintsUnchanged:
+	case regtypes.TaintsUnchanged:
+	}
+	sfBool1 := proj.DrainCleared
+	if sfBool1 {
+		sfBool1 = prevCtrl.DrainActive
+	}
+	if sfBool1 {
+		nextCtrl.DrainPhase = "IDLE"
+		dirty = true
+		nextCtrl.DrainActive = false
+		dirty = true
+		nextCtrl.DrainHolder = "none"
+		dirty = true
+		nextCtrl.DrainOwner = "none"
+		dirty = true
+		nextCtrl.DrainGen = 0
+		dirty = true
+		nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
+		dirty = true
+	} else {
+		sfBool2 := proj.DrainHolderKey != ""
+		if sfBool2 {
+			sfBool2 = !(nextCtrl.ClaimHeld[proj.DrainHolderKey])
+		}
+		if sfBool2 {
+			sfBool3 := proj.DrainHolderOwner != ""
+			if sfBool3 {
+				sfBool3 = proj.DrainHolderGen > 0
+			}
+			if sfBool3 {
+				sfBool4 := proj.DrainHolderGen > nextCtrl.OwnerActiveGen[proj.DrainHolderOwner]
+				if sfBool4 {
+					sfBool4 = proj.DrainHolderGen >= nextCtrl.OwnerPendingGen[proj.DrainHolderOwner]
+				}
+				if sfBool4 {
+					nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, proj.DrainHolderOwner, proj.DrainHolderGen)
+					dirty = true
+					nextCtrl.DrainPhase = "RESERVED"
+					dirty = true
+					nextCtrl.DrainActive = true
+					dirty = true
+					nextCtrl.DrainHolder = proj.DrainHolderKey
+					dirty = true
+					nextCtrl.DrainOwner = proj.DrainHolderOwner
+					dirty = true
+					nextCtrl.DrainGen = proj.DrainHolderGen
+					dirty = true
+					nextCtrl.DrainEpoch = nextCtrl.DrainEpoch + 1
+					dirty = true
+				}
+			} else {
+				nextCtrl.DrainPhase = "RESERVED"
+				dirty = true
+				nextCtrl.DrainActive = true
+				dirty = true
+				nextCtrl.DrainHolder = proj.DrainHolderKey
+				dirty = true
+				nextCtrl.DrainOwner = "none"
+				dirty = true
+				nextCtrl.DrainGen = 0
+				dirty = true
+				nextCtrl.DrainEpoch = nextCtrl.DrainEpoch + 1
+				dirty = true
+			}
+			sfBool5 := nextCtrl.DrainActive
+			if sfBool5 {
+				sfBool5 = !(nextCtrl.ClaimHeld[nextCtrl.DrainHolder])
+			}
+			if sfBool5 {
+				if dirty {
+					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+						a.turnMu.Unlock()
+						return nil, err
+					}
+					dirty = false
+				}
+				a.turnMu.Unlock()
+				if reminderErr := a.armReminder(ctx, "process-liveness-probe", time.Minute); reminderErr != nil {
+					return nil, reminderErr
+				}
+				a.turnMu.Lock()
+				env6, err := a.loadEnvelope(ctx)
+				if err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				prevCtrl = env6.Control
+				nextCtrl = cloneRegistryCtrl(prevCtrl)
+				nextDom = env6.Domain
+				nextOutbox = env6.Outbox
+				nextOutboxSeq = env6.NextOutboxSeq
+				dirty = false
+			}
+		}
 	}
 	if dirty {
 		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
@@ -1633,47 +1840,51 @@ func (a *ProcessRegistryActor) ReportProbeResults(ctx context.Context, req *regt
 	}
 	nextDom = sfDom7
 	dirty = true
-	outcome := sfOut7
-	switch outcome {
-	case ProbeHealed:
-		if actorrt.SetLen(nextCtrl.SuspectWorkers) > 0 {
-			workerID := actorrt.SetPeek(nextCtrl.SuspectWorkers)
-			if 0 < nextCtrl.WorkerMaxSlots[workerID] {
-				nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, workerID, "HEALTHY")
-				dirty = true
-				nextCtrl.SuspectWorkers = actorrt.SetRemove(nextCtrl.SuspectWorkers, workerID)
-				dirty = true
-				nextCtrl.ReadyWorkers = actorrt.SetInsert(nextCtrl.ReadyWorkers, workerID)
-				dirty = true
-			}
+	proj := sfOut7
+	switch proj.Outcome {
+	case regtypes.ProbeHealed:
+		sfBool1 := actorrt.SetHas(nextCtrl.SuspectWorkers, proj.WorkerID)
+		if sfBool1 {
+			sfBool1 = 0 < nextCtrl.WorkerMaxSlots[proj.WorkerID]
 		}
-	case ProbeFailed:
-		if actorrt.SetLen(nextCtrl.SuspectWorkers) > 0 {
-			workerID := actorrt.SetPeek(nextCtrl.SuspectWorkers)
-			nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, workerID, "DEAD")
+		if sfBool1 {
+			nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, proj.WorkerID, "HEALTHY")
 			dirty = true
-			nextCtrl.WorkerSlots = actorrt.MapSet(nextCtrl.WorkerSlots, workerID, 0)
+			nextCtrl.SuspectWorkers = actorrt.SetRemove(nextCtrl.SuspectWorkers, proj.WorkerID)
 			dirty = true
-			nextCtrl.SuspectWorkers = actorrt.SetRemove(nextCtrl.SuspectWorkers, workerID)
+			nextCtrl.ReadyWorkers = actorrt.SetInsert(nextCtrl.ReadyWorkers, proj.WorkerID)
 			dirty = true
-			nextCtrl.ReadyWorkers = actorrt.SetRemove(nextCtrl.ReadyWorkers, workerID)
-			dirty = true
-			if prevCtrl.DrainActive {
-				nextCtrl.DrainPhase = "IDLE"
-				dirty = true
-				nextCtrl.DrainActive = false
-				dirty = true
-				nextCtrl.DrainHolder = "none"
-				dirty = true
-				nextCtrl.DrainOwner = "none"
-				dirty = true
-				nextCtrl.DrainGen = 0
-				dirty = true
-				nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
-				dirty = true
-			}
 		}
-	case ProbeStale:
+	case regtypes.ProbeFailed:
+		if actorrt.SetHas(nextCtrl.SuspectWorkers, proj.WorkerID) {
+			nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, proj.WorkerID, "DEAD")
+			dirty = true
+			nextCtrl.WorkerSlots = actorrt.MapSet(nextCtrl.WorkerSlots, proj.WorkerID, 0)
+			dirty = true
+			nextCtrl.SuspectWorkers = actorrt.SetRemove(nextCtrl.SuspectWorkers, proj.WorkerID)
+			dirty = true
+			nextCtrl.ReadyWorkers = actorrt.SetRemove(nextCtrl.ReadyWorkers, proj.WorkerID)
+			dirty = true
+		}
+		sfBool2 := proj.DrainCleared
+		if sfBool2 {
+			sfBool2 = prevCtrl.DrainActive
+		}
+		if sfBool2 {
+			nextCtrl.DrainPhase = "IDLE"
+			dirty = true
+			nextCtrl.DrainActive = false
+			dirty = true
+			nextCtrl.DrainHolder = "none"
+			dirty = true
+			nextCtrl.DrainOwner = "none"
+			dirty = true
+			nextCtrl.DrainGen = 0
+			dirty = true
+			nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
+			dirty = true
+		}
+	case regtypes.ProbeStale:
 	}
 	if dirty {
 		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
@@ -1716,9 +1927,9 @@ func (a *ProcessRegistryActor) LivenessSweep(ctx context.Context, req LivenessSw
 	}
 	nextDom = sfDom8
 	dirty = true
-	outcome := sfOut8
-	switch outcome {
-	case SweepApplied:
+	proj := sfOut8
+	switch proj.Outcome {
+	case regtypes.SweepApplied:
 		nextCtrl.DrainPhase = "IDLE"
 		dirty = true
 		nextCtrl.DrainActive = false
@@ -1731,7 +1942,16 @@ func (a *ProcessRegistryActor) LivenessSweep(ctx context.Context, req LivenessSw
 		dirty = true
 		nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
 		dirty = true
-	case SweepSkipped:
+		if proj.OwnerKey != "" {
+			nextCtrl.OwnerActiveGen = actorrt.MapDelete(nextCtrl.OwnerActiveGen, proj.OwnerKey, 0)
+			dirty = true
+		}
+	case regtypes.SweepPruned:
+		if proj.OwnerKey != "" {
+			nextCtrl.OwnerActiveGen = actorrt.MapDelete(nextCtrl.OwnerActiveGen, proj.OwnerKey, 0)
+			dirty = true
+		}
+	case regtypes.SweepSkipped:
 	}
 	if dirty {
 		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
@@ -1744,7 +1964,7 @@ func (a *ProcessRegistryActor) LivenessSweep(ctx context.Context, req LivenessSw
 	if err := a.flushOutbox(ctx, sm); err != nil {
 		return nil, err
 	}
-	return &LivenessSweepAck{Swept: outcome == SweepApplied}, nil
+	return &LivenessSweepAck{Swept: proj.Outcome == regtypes.SweepApplied || proj.Outcome == regtypes.SweepPruned}, nil
 }
 
 // ListProcesses handles one ListProcesses turn on this actor instance.

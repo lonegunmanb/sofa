@@ -60,6 +60,13 @@ type tlaAction struct {
 	PCStates []string
 	// Liveness is the rendered liveness property, if any.
 	Liveness string
+	// FairActions names the per-branch helper actions that receive weak
+	// fairness instead of the whole disjunctive action. Splitting fairness
+	// keeps a non-progress branch from satisfying WF_vars while starving the
+	// progress branch of a reminder-driven action.
+	FairActions []string
+	// Reminder is the durable reminder name that triggers this action.
+	Reminder string
 }
 
 // tlaPin is one pinned single-flight argument slot.
@@ -117,6 +124,10 @@ type tlaGen struct {
 
 	currentMethod string
 	noneLiteral   *bool
+
+	// quantSeq numbers per-expression quantifier binders so nested or
+	// side-by-side folds never collide.
+	quantSeq int
 }
 
 // GenerateTLA lowers the ActorSpecIR into a TLA+ module and its TLC config. The
@@ -884,6 +895,7 @@ func ctrlFieldOf(e ExprIR) (string, bool) {
 type tlaBinders struct {
 	order        []string
 	dom          map[string]string
+	proj         map[string]bool
 	reqParam     string
 	reqType      string
 	reminderName string
@@ -898,6 +910,14 @@ func (b *tlaBinders) bind(name, dom string) {
 	b.order = append(b.order, name)
 }
 
+func (b *tlaBinders) bindProjection(name, dom string) {
+	if b.proj == nil {
+		b.proj = map[string]bool{}
+	}
+	b.bind(name, dom)
+	b.proj[name] = true
+}
+
 // tlaScope is the identifier resolution environment of one action.
 type tlaScope struct {
 	gen       *tlaGen
@@ -907,6 +927,10 @@ type tlaScope struct {
 	localDom  map[string]string
 	valVars   map[string]string
 	binders   *tlaBinders
+	// projLocals maps a local bound to an actorspec.Eval[Proj](...) projection
+	// to the projection struct type, so proj.<Field> translates to the same
+	// nondeterministic environment variable as req_<field>.
+	projLocals map[string]string
 }
 
 func (s *tlaScope) clone() *tlaScope {
@@ -922,6 +946,10 @@ func (s *tlaScope) clone() *tlaScope {
 	cp.valVars = map[string]string{}
 	for k, v := range s.valVars {
 		cp.valVars[k] = v
+	}
+	cp.projLocals = map[string]string{}
+	for k, v := range s.projLocals {
+		cp.projLocals[k] = v
 	}
 	return &cp
 }
@@ -1020,6 +1048,8 @@ func (g *tlaGen) translate(e *ExprIR, sc *tlaScope, p *tlaPath) (string, error) 
 		return g.translateCall(e, sc, p)
 	case ExprCompositeLit:
 		return g.translateCompositeLit(e, sc, p)
+	case ExprFuncLit:
+		return "", fmt.Errorf("function literal %q is only supported as an argument to a bounded fold", e.GoString())
 	}
 	return "", fmt.Errorf("unsupported expression kind %q", e.Kind)
 }
@@ -1040,6 +1070,8 @@ func (g *tlaGen) translateSelector(e *ExprIR, sc *tlaScope, p *tlaPath) (string,
 		return sc.binders.reminderVar + "." + tlaSnake(e.Name), nil
 	case sc.binders != nil && base == sc.binders.reqParam:
 		return g.requestField(base, e.Name, sc)
+	case sc.binders != nil && sc.projLocals[base] != "":
+		return g.projectionFieldTyped(base, e.Name, sc.projLocals[base], sc)
 	}
 	if accessor, ok := sc.valVars[base]; ok {
 		return accessor + "." + tlaSnake(e.Name), nil
@@ -1050,12 +1082,26 @@ func (g *tlaGen) translateSelector(e *ExprIR, sc *tlaScope, p *tlaPath) (string,
 // requestField binds a request struct field as a nondeterministic environment
 // value and returns its TLA+ name.
 func (g *tlaGen) requestField(param, field string, sc *tlaScope) (string, error) {
+	return g.requestFieldTyped(param, field, sc.binders.reqType, sc)
+}
+
+func (g *tlaGen) requestFieldTyped(param, field, typName string, sc *tlaScope) (string, error) {
 	name := param + "_" + tlaSnake(field)
-	dom, err := g.requestFieldDomain(sc.binders.reqType, field)
+	dom, err := g.requestFieldDomain(typName, field)
 	if err != nil {
 		return "", err
 	}
 	sc.binders.bind(name, dom)
+	return name, nil
+}
+
+func (g *tlaGen) projectionFieldTyped(param, field, typName string, sc *tlaScope) (string, error) {
+	name := param + "_" + tlaSnake(field)
+	dom, err := g.requestFieldDomain(typName, field)
+	if err != nil {
+		return "", err
+	}
+	sc.binders.bindProjection(name, dom)
 	return name, nil
 }
 
@@ -1164,6 +1210,9 @@ func (g *tlaGen) translateCall(e *ExprIR, sc *tlaScope, p *tlaPath) (string, err
 				return text, err
 			}
 		}
+		if len(e.Args) == 0 && sc.projLocals[e.X.X.Name] != "" {
+			return g.translateSelector(&ExprIR{Kind: ExprSelector, X: e.X.X, Name: e.X.Name}, sc, p)
+		}
 	}
 	return "", fmt.Errorf("call %q has no TLA+ translation", e.GoString())
 }
@@ -1205,7 +1254,127 @@ func (g *tlaGen) translateActorspecCall(e *ExprIR, sc *tlaScope, p *tlaPath) (st
 		}
 		return "Cardinality({tlaTrueKey \\in " + c.KeySet + " : " + value + "[tlaTrueKey]})", true, nil
 	}
+	if e.X.Name == "MapForAll" || e.X.Name == "MapNonZeroCount" || e.X.Name == "SeqForAll" || e.X.Name == "SetForAll" {
+		text, err := g.translateInvariantFold(e, sc, p)
+		return text, true, err
+	}
 	return "", false, nil
+}
+
+// translateInvariantFold lowers the key-generic predicate folds used by Inv_*
+// assertions into finite TLA+ quantifiers over the control container's model
+// domain.
+func (g *tlaGen) translateInvariantFold(e *ExprIR, sc *tlaScope, p *tlaPath) (string, error) {
+	switch e.X.Name {
+	case "MapNonZeroCount":
+		return g.translateMapNonZeroCount(e, sc, p)
+	case "MapForAll":
+		return g.translateMapForAll(e, sc, p)
+	case "SeqForAll":
+		return g.translateSeqForAll(e, sc, p)
+	case "SetForAll":
+		return g.translateSetForAll(e, sc, p)
+	}
+	return "", fmt.Errorf("unsupported invariant fold %q", e.X.Name)
+}
+
+func (g *tlaGen) translateSetForAll(e *ExprIR, sc *tlaScope, p *tlaPath) (string, error) {
+	if len(e.Args) != 2 {
+		return "", fmt.Errorf("SetForAll expects 2 arguments")
+	}
+	c := g.ctrlFieldOfExpr(&e.Args[0], sc)
+	if c == nil || c.Kind != "Set" {
+		return "", fmt.Errorf("SetForAll requires a set ctrl field")
+	}
+	fn := &e.Args[1]
+	if fn.Kind != ExprFuncLit || fn.X == nil || len(fn.FuncParams) != 1 {
+		return "", fmt.Errorf("SetForAll requires a one-parameter function literal")
+	}
+	value, err := g.currentValue(c, sc, p)
+	if err != nil {
+		return "", err
+	}
+	g.quantSeq++
+	elemVar := fmt.Sprintf("qElem%d", g.quantSeq)
+	inner := sc.clone()
+	inner.locals[fn.FuncParams[0].Name] = elemVar
+	body, err := g.translate(fn.X, inner, p)
+	if err != nil {
+		return "", err
+	}
+	return "(\\A " + elemVar + " \\in " + value + " : (" + body + "))", nil
+}
+
+func (g *tlaGen) translateMapNonZeroCount(e *ExprIR, sc *tlaScope, p *tlaPath) (string, error) {
+	if len(e.Args) != 1 {
+		return "", fmt.Errorf("MapNonZeroCount expects 1 argument")
+	}
+	c := g.ctrlFieldOfExpr(&e.Args[0], sc)
+	if c == nil || c.Kind != "Map" || !c.Numeric {
+		return "", fmt.Errorf("MapNonZeroCount requires a numeric map ctrl field")
+	}
+	value, err := g.currentValue(c, sc, p)
+	if err != nil {
+		return "", err
+	}
+	g.quantSeq++
+	keyVar := fmt.Sprintf("qKey%d", g.quantSeq)
+	return "Cardinality({" + keyVar + " \\in " + c.KeySet + " : " + value + "[" + keyVar + "] # 0})", nil
+}
+
+func (g *tlaGen) translateMapForAll(e *ExprIR, sc *tlaScope, p *tlaPath) (string, error) {
+	if len(e.Args) != 2 {
+		return "", fmt.Errorf("MapForAll expects 2 arguments")
+	}
+	c := g.ctrlFieldOfExpr(&e.Args[0], sc)
+	if c == nil || c.Kind != "Map" {
+		return "", fmt.Errorf("MapForAll requires a map ctrl field")
+	}
+	fn := &e.Args[1]
+	if fn.Kind != ExprFuncLit || fn.X == nil || len(fn.FuncParams) != 2 {
+		return "", fmt.Errorf("MapForAll requires a two-parameter function literal")
+	}
+	value, err := g.currentValue(c, sc, p)
+	if err != nil {
+		return "", err
+	}
+	g.quantSeq++
+	keyVar := fmt.Sprintf("qKey%d", g.quantSeq)
+	inner := sc.clone()
+	inner.locals[fn.FuncParams[0].Name] = keyVar
+	inner.locals[fn.FuncParams[1].Name] = value + "[" + keyVar + "]"
+	body, err := g.translate(fn.X, inner, p)
+	if err != nil {
+		return "", err
+	}
+	return "(\\A " + keyVar + " \\in " + c.KeySet + " : (" + body + "))", nil
+}
+
+func (g *tlaGen) translateSeqForAll(e *ExprIR, sc *tlaScope, p *tlaPath) (string, error) {
+	if len(e.Args) != 2 {
+		return "", fmt.Errorf("SeqForAll expects 2 arguments")
+	}
+	c := g.ctrlFieldOfExpr(&e.Args[0], sc)
+	if c == nil || c.Kind != "Seq" {
+		return "", fmt.Errorf("SeqForAll requires a sequence ctrl field")
+	}
+	fn := &e.Args[1]
+	if fn.Kind != ExprFuncLit || fn.X == nil || len(fn.FuncParams) != 1 {
+		return "", fmt.Errorf("SeqForAll requires a one-parameter function literal")
+	}
+	value, err := g.currentValue(c, sc, p)
+	if err != nil {
+		return "", err
+	}
+	g.quantSeq++
+	idxVar := fmt.Sprintf("qIdx%d", g.quantSeq)
+	inner := sc.clone()
+	inner.locals[fn.FuncParams[0].Name] = value + "[" + idxVar + "]"
+	body, err := g.translate(fn.X, inner, p)
+	if err != nil {
+		return "", err
+	}
+	return "(\\A " + idxVar + " \\in DOMAIN " + value + " : (" + body + "))", nil
 }
 
 func (g *tlaGen) translateOpArgs(e *ExprIR, sc *tlaScope, p *tlaPath, name string, arity int, render func([]string) string, parenthesize bool) (string, error) {
@@ -1495,6 +1664,14 @@ func (g *tlaGen) cancelReminderStage(call *CallIR, p *tlaPath) error {
 func (g *tlaGen) assignStage(st StageIR, sc *tlaScope, p *tlaPath) error {
 	if len(st.Targets) == 0 || len(st.Values) == 0 {
 		return fmt.Errorf("malformed assignment")
+	}
+	// Typed projection assignment: remember the struct type so proj.<Field>
+	// reads bind the same nondeterministic environment variables as req.<Field>.
+	if st.ProjectionType != "" && st.Targets[0].Kind == ExprIdent {
+		if name := st.Targets[0].Name; name != "_" {
+			sc.projLocals[name] = st.ProjectionType
+		}
+		return nil
 	}
 	// Local variable declaration: hoist as a pre-state expression.
 	if st.Targets[0].Kind == ExprIdent {
@@ -2083,8 +2260,13 @@ func (g *tlaGen) domainOf(e *ExprIR, sc *tlaScope, p *tlaPath) (string, error) {
 		}
 		return "", fmt.Errorf("cannot infer the domain of %q", e.GoString())
 	case ExprSelector:
-		if e.X != nil && e.X.Kind == ExprIdent && sc.binders != nil && e.X.Name == sc.binders.reqParam {
-			return g.requestFieldDomain(sc.binders.reqType, e.Name)
+		if e.X != nil && e.X.Kind == ExprIdent {
+			if projType := sc.projLocals[e.X.Name]; projType != "" {
+				return g.requestFieldDomain(projType, e.Name)
+			}
+			if sc.binders != nil && e.X.Name == sc.binders.reqParam {
+				return g.requestFieldDomain(sc.binders.reqType, e.Name)
+			}
 		}
 		return "", fmt.Errorf("cannot infer the domain of %q", e.GoString())
 	case ExprCall:
@@ -2131,12 +2313,13 @@ func (g *tlaGen) newScope(a *ActionIR) *tlaScope {
 		ctrlParam = "ctrl"
 	}
 	sc := &tlaScope{
-		gen:       g,
-		ctrlParam: ctrlParam,
-		stateVar:  "state",
-		locals:    map[string]string{},
-		localDom:  map[string]string{},
-		valVars:   map[string]string{},
+		gen:        g,
+		ctrlParam:  ctrlParam,
+		stateVar:   "state",
+		locals:     map[string]string{},
+		localDom:   map[string]string{},
+		valVars:    map[string]string{},
+		projLocals: map[string]string{},
 		binders: &tlaBinders{
 			dom:      map[string]string{},
 			reqParam: paramByRole(a, RoleRequest),
@@ -2168,7 +2351,7 @@ func (g *tlaGen) renderAction(a *ActionIR) (tlaAction, error) {
 	defer func() { g.currentMethod = prevMethod }()
 
 	sc := g.newScope(a)
-	out := tlaAction{Method: a.Method, SF: a.SingleFlight}
+	out := tlaAction{Method: a.Method, SF: a.SingleFlight, Reminder: a.Reminder}
 	if a.SingleFlight {
 		out.SFName = "sf_" + tlaSnake(strings.TrimPrefix(a.Method, "On"))
 		out.ArgDomain = `{"none"}`
@@ -2236,40 +2419,92 @@ func (g *tlaGen) collectPreflight(a *ActionIR, pre []StageIR, sc *tlaScope, out 
 				livenessGuards = append(livenessGuards, grd)
 			}
 		case StageAssign:
-			if len(pre[i].Targets) == 0 || len(pre[i].Values) == 0 || pre[i].Targets[0].Kind != ExprIdent {
-				continue
-			}
-			name := pre[i].Targets[0].Name
-			val := pre[i].Values[0]
-			if val.Kind == ExprCall && callName(val.X) == "PinID" && len(val.Args) == 1 {
-				pin, err := g.buildPin(&val.Args[0], argVars, pinIdx, sc)
-				if err != nil {
-					return nil, nil, fmt.Errorf("action %s: %w", a.Method, err)
-				}
-				pinIdx++
-				out.Args = append(out.Args, pin)
-				if len(out.Args) == 1 {
-					out.ArgDomain = pin.Domain + ` \cup {"none"}`
-				}
-				sc.locals[name] = pin.Var
-				sc.localDom[name] = pin.Domain
-				continue
-			}
-			if inner, err := g.translate(&val, sc, newTLAPath()); err == nil {
-				sc.locals[name] = inner
+			if err := g.collectPreflightAssign(pre[i], sc, out, argVars, &pinIdx); err != nil {
+				return nil, nil, fmt.Errorf("action %s: %w", a.Method, err)
 			}
 		}
 	}
 	return preGuards, livenessGuards, nil
 }
 
+func (g *tlaGen) collectPreflightAssign(st StageIR, sc *tlaScope, out *tlaAction, argVars []string, pinIdx *int) error {
+	if len(st.Targets) == 0 || len(st.Values) == 0 || st.Targets[0].Kind != ExprIdent {
+		return nil
+	}
+	name := st.Targets[0].Name
+	if st.ProjectionType != "" {
+		if name != "_" {
+			sc.projLocals[name] = st.ProjectionType
+		}
+		return nil
+	}
+	val := st.Values[0]
+	if val.Kind == ExprCall && callName(val.X) == "PinID" && len(val.Args) == 1 {
+		pin, err := g.buildPin(&val.Args[0], argVars, *pinIdx, sc)
+		if err != nil {
+			return err
+		}
+		*pinIdx++
+		out.Args = append(out.Args, pin)
+		if len(out.Args) == 1 {
+			out.ArgDomain = pin.Domain + ` \cup {"none"}`
+		}
+		sc.locals[name] = pin.Var
+		sc.localDom[name] = pin.Domain
+		return nil
+	}
+	if inner, err := g.translate(&val, sc, newTLAPath()); err == nil {
+		sc.locals[name] = inner
+	}
+	return nil
+}
+
 func (g *tlaGen) finishSimpleAction(a *ActionIR, sc *tlaScope, out tlaAction, resumePaths []*tlaPath) (tlaAction, error) {
+	// Wide multi-way reminder actions mix progress and cleanup branches under
+	// one reminder. Fairness on the disjunction alone lets a cleanup branch
+	// satisfy WF_vars forever while a progress branch never runs. Narrower
+	// reminder actions keep their historical single constraint so their proven
+	// model fingerprints do not churn.
+	if len(g.ir.Liveness) > 0 && a.Reminder != "" && len(resumePaths) > 3 {
+		text, fair, err := g.renderBranchFairDisjunction(a.Method, resumePaths, sc)
+		if err != nil {
+			return out, err
+		}
+		out.Text = text
+		out.FairActions = fair
+		return out, nil
+	}
 	text, err := g.renderDisjunction(a.Method, resumePaths, sc, nil)
 	if err != nil {
 		return out, err
 	}
 	out.Text = text
 	return out, nil
+}
+
+// renderBranchFairDisjunction emits one helper action per switch branch and
+// keeps the public action as their disjunction. The helpers are what Spec
+// attaches WF_vars to, so a non-stuttering non-progress branch can no longer
+// satisfy fairness on behalf of a progress branch that never runs.
+func (g *tlaGen) renderBranchFairDisjunction(name string, paths []*tlaPath, sc *tlaScope) (string, []string, error) {
+	var b strings.Builder
+	names := make([]string, 0, len(paths))
+	branches := make([]string, 0, len(paths))
+	for i, p := range paths {
+		helper := name + "_Branch" + strconv.Itoa(i)
+		text, err := g.renderPath(p, sc, nil)
+		if err != nil {
+			return "", nil, err
+		}
+		b.WriteString(helper + " ==\n  \\/ " + text + "\n  \\/ FALSE\n\n")
+		names = append(names, helper)
+		branches = append(branches, helper)
+	}
+	b.WriteString(name + " ==\n")
+	for _, helper := range branches {
+		b.WriteString("  \\/ " + helper + "\n")
+	}
+	return b.String(), names, nil
 }
 
 func (g *tlaGen) finishSingleFlightAction(a *ActionIR, sc *tlaScope, out tlaAction, resumePaths []*tlaPath, preGuards, livenessGuards []string) (tlaAction, error) {
@@ -2464,13 +2699,12 @@ func (g *tlaGen) renderPath(p *tlaPath, sc *tlaScope, tr *sfTransition) (string,
 
 	body = append(body, g.selfSFClauses(p, tr)...)
 	body = append(body, g.otherSFClauses(p, tr)...)
-	binders := renderBinders(sc)
-
 	lines := make([]string, 0, len(body))
 	for _, line := range body {
 		lines = append(lines, "/\\ "+line)
 	}
 	text := strings.Join(lines, "\n     ")
+	binders := renderBindersForText(sc, text)
 	if len(binders) == 0 {
 		return text, nil
 	}
@@ -2545,16 +2779,40 @@ func (g *tlaGen) otherSFClauses(p *tlaPath, tr *sfTransition) []string {
 	return out
 }
 
-func renderBinders(sc *tlaScope) []string {
+func renderBindersForText(sc *tlaScope, body string) []string {
 	var binders []string
 	if sc.binders.reminderName != "" {
 		binders = append(binders,
 			"\\E "+sc.binders.reminderVar+" \\in {r \\in reminders : r.name = "+strconv.Quote(sc.binders.reminderName)+"}")
 	}
 	for _, name := range sc.binders.order {
+		if sc.binders.proj[name] && !containsTLAIdent(body, name) {
+			continue
+		}
 		binders = append(binders, "\\E "+name+" \\in "+sc.binders.dom[name])
 	}
 	return binders
+}
+
+func containsTLAIdent(text, ident string) bool {
+	for from := 0; ; {
+		idx := strings.Index(text[from:], ident)
+		if idx < 0 {
+			return false
+		}
+		start := from + idx
+		end := start + len(ident)
+		beforeOK := start == 0 || !isTLAIdentChar(text[start-1])
+		afterOK := end == len(text) || !isTLAIdentChar(text[end])
+		if beforeOK && afterOK {
+			return true
+		}
+		from = start + 1
+	}
+}
+
+func isTLAIdentChar(b byte) bool {
+	return b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
 // channelSet renders the next value of the outbox/network/reminders/probes
@@ -3305,12 +3563,15 @@ func (g *tlaGen) renderSpec() string {
 	// A durable reminder-driven action (a.Reminder != "") is the one
 	// non-SingleFlight family whose scheduling the actor itself controls, so it
 	// is the only one that legitimately earns fairness.
-	for i := range g.ir.Actions {
-		a := &g.ir.Actions[i]
-		if a.SingleFlight || a.Reminder == "" {
+	for i := range g.actions {
+		a := &g.actions[i]
+		if a.SF || a.Reminder == "" {
 			continue
 		}
 		line += " /\\ WF_vars(" + a.Method + ")"
+		for _, fair := range a.FairActions {
+			line += " /\\ WF_vars(" + fair + ")"
+		}
 	}
 	return line
 }

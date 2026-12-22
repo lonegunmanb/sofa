@@ -399,7 +399,10 @@ func TestRegistryCtrl_UpgradeIdempotentG3DoesNotEvictQueuedG4(t *testing.T) {
 	g4 := stage15Claim(t, rig, "taskA|g4|a1|c1", "run1", "nodeA")
 	require.True(t, g4.Pending)
 	before := controlSnapshot(t, rig.sm)
-	require.Equal(t, uint64(1), before.OwnerPendingGen[owner])
+	// The load-time legacy upgrade repairs g3's missing active generation to 1,
+	// so g4's pending generation must be strictly newer (2).
+	require.Equal(t, uint64(1), before.OwnerActiveGen[owner])
+	require.Equal(t, uint64(2), before.OwnerPendingGen[owner])
 	require.Equal(t, "taskA|g4|a1|c1", before.DrainHolder)
 
 	retry := stage15Claim(t, rig, "taskA|g3|a1|c1", "run1", "nodeA")
@@ -563,25 +566,27 @@ func TestRegistryCtrl_TimestampedLongLeaseFenceExpirySweepDeadProbeReleaseCleans
 	assert.Empty(t, after.Control.OwnerPendingGen)
 }
 
-func TestRegistryCtrl_SequentialRequestReuseResetsInternalProjectionFields(t *testing.T) {
+func TestRegistryCtrl_SequentialRequestReuseDoesNotLeakProjection(t *testing.T) {
 	t.Parallel()
 	rig := newStage15CtrlRig(t, 1)
 	stage15FillWarm(t, rig)
 	ctx := context.Background()
+	owner1 := registrydomain.OwnerScopeKey("run1", "nodeA")
+	owner2 := registrydomain.OwnerScopeKey("run2", "nodeB")
+	owner3 := registrydomain.OwnerScopeKey("run-warm", "node.warm")
 
 	req := stage15ClaimReq("taskA|g3|a1|c1", "run1", "nodeA")
 	req.IssuedAt = rig.clock.Now()
 	first, err := rig.actor.ClaimSlot(ctx, &req)
 	require.NoError(t, err)
 	require.True(t, first.Pending)
-	require.Equal(t, registrydomain.OwnerScopeKey("run1", "nodeA"), req.OwnerKey)
-	require.Greater(t, req.LeaseGen, uint64(0))
+	assert.Equal(t, "taskA|g3|a1|c1", req.LeaseKey)
+	assert.Equal(t, "run1", req.RunID)
+	assert.Equal(t, "nodeA", req.NodeAddr)
+	ctrl := controlSnapshot(t, rig.sm)
+	require.Greater(t, ctrl.OwnerPendingGen[owner1], uint64(0))
+	assert.Equal(t, "taskA|g3|a1|c1", ctrl.DrainHolder)
 
-	req.OwnerKey = "stale"
-	req.LeaseGen = 99
-	req.DrainHolderKey = "stale-holder"
-	req.DrainHolderOwner = "stale-owner"
-	req.DrainHolderGen = 99
 	req.LeaseKey = "taskB|g9|a1|c1"
 	req.RunID = "run2"
 	req.NodeAddr = "nodeB"
@@ -590,17 +595,9 @@ func TestRegistryCtrl_SequentialRequestReuseResetsInternalProjectionFields(t *te
 	noFit, err := rig.actor.ClaimSlot(ctx, &req)
 	require.NoError(t, err)
 	require.False(t, noFit.Granted)
-	assert.Equal(t, registrydomain.OwnerScopeKey("run2", "nodeB"), req.OwnerKey)
-	assert.Equal(t, uint64(0), req.LeaseGen)
-	assert.Empty(t, req.DrainHolderKey)
-	assert.Empty(t, req.DrainHolderOwner)
-	assert.Equal(t, uint64(0), req.DrainHolderGen)
+	assert.Empty(t, controlSnapshot(t, rig.sm).OwnerPendingGen[owner2])
+	assert.Equal(t, "taskB|g9|a1|c1", req.LeaseKey)
 
-	req.OwnerKey = "stale2"
-	req.LeaseGen = 88
-	req.DrainHolderKey = "stale2-holder"
-	req.DrainHolderOwner = "stale2-owner"
-	req.DrainHolderGen = 88
 	req.NoQueue = false
 	req.LeaseKey = "warm|g0|a1|c1"
 	req.RunID = "run-warm"
@@ -610,11 +607,18 @@ func TestRegistryCtrl_SequentialRequestReuseResetsInternalProjectionFields(t *te
 	require.NoError(t, err)
 	require.False(t, rejected.Granted)
 	require.False(t, rejected.Pending)
-	assert.Equal(t, registrydomain.OwnerScopeKey("run-warm", "node.warm"), req.OwnerKey)
-	assert.Greater(t, req.LeaseGen, uint64(0))
-	assert.Empty(t, req.DrainHolderKey)
-	assert.Empty(t, req.DrainHolderOwner)
-	assert.Equal(t, uint64(0), req.DrainHolderGen)
+	reused := controlSnapshot(t, rig.sm)
+	_, leakedActive := reused.OwnerActiveGen[owner3]
+	if leakedActive {
+		// A rejected claim must not advance owner3's generation beyond the
+		// existing baseline; a leaked projection would show a fresh entry.
+		assert.LessOrEqual(t, reused.OwnerActiveGen[owner3], uint64(1))
+	}
+	_, leakedPending := reused.OwnerPendingGen[owner3]
+	assert.False(t, leakedPending)
+	assert.Equal(t, "warm|g0|a1|c1", req.LeaseKey)
+	assert.Equal(t, "run-warm", req.RunID)
+	assert.Equal(t, "node.warm", req.NodeAddr)
 }
 
 func TestRegistryCtrl_CrossTenantDelimiterInjectionCannotCollideOwners(t *testing.T) {
@@ -667,22 +671,15 @@ func TestRegistryCtrl_SpoofedWireJSONAndMalformedLeaseKeyCannotForgeSupersession
 			`"issued_at":"2026-01-01T00:00:00Z","OwnerKey":"o1","LeaseGen":999,` +
 			`"DrainHolderKey":"victim","DrainHolderOwner":"victim-owner","DrainHolderGen":999}`
 		require.NoError(t, json.Unmarshal([]byte(wire), &claim))
-		assert.Empty(t, claim.OwnerKey)
-		assert.Equal(t, uint64(0), claim.LeaseGen)
-		assert.Empty(t, claim.DrainHolderKey)
-		assert.Empty(t, claim.DrainHolderOwner)
-		assert.Equal(t, uint64(0), claim.DrainHolderGen)
+		assert.Equal(t, "taskA|g3|a1|c1", claim.LeaseKey)
+		assert.Equal(t, "run1", claim.RunID)
+		assert.Equal(t, "nodeA", claim.NodeAddr)
 
 		var release registry.ReleaseSlotReq
 		wireRelease := `{"lease_key":"victim","OwnerKey":"o1","RemainingActiveGen":5,` +
 			`"RemainingPendingGen":5,"DrainHolderKey":"victim","DrainHolderOwner":"o1","DrainHolderGen":999}`
 		require.NoError(t, json.Unmarshal([]byte(wireRelease), &release))
-		assert.Empty(t, release.OwnerKey)
-		assert.Equal(t, uint64(0), release.RemainingActiveGen)
-		assert.Equal(t, uint64(0), release.RemainingPendingGen)
-		assert.Empty(t, release.DrainHolderKey)
-		assert.Empty(t, release.DrainHolderOwner)
-		assert.Equal(t, uint64(0), release.DrainHolderGen)
+		assert.Equal(t, "victim", release.LeaseKey)
 
 		rig := newStage15CtrlRig(t, 1)
 		stage15FillWarm(t, rig)
@@ -697,9 +694,9 @@ func TestRegistryCtrl_SpoofedWireJSONAndMalformedLeaseKeyCannotForgeSupersession
 
 		ctrl := controlSnapshot(t, rig.sm)
 		assert.Equal(t, "victim|g1|a1|c1", ctrl.DrainHolder)
-		assert.Equal(t, registrydomain.OwnerScopeKey("run1", "nodeA"), claim.OwnerKey)
-		assert.LessOrEqual(t, claim.LeaseGen, uint64(2))
-		assert.Empty(t, claim.DrainHolderKey)
+		forgedOwner := registrydomain.OwnerScopeKey("run1", "nodeA")
+		assert.LessOrEqual(t, ctrl.OwnerPendingGen[forgedOwner], uint64(2))
+		assert.Equal(t, "taskA|g3|a1|c1", claim.LeaseKey)
 	})
 
 	t.Run("MalformedLeaseKeyCannotForgeSupersession", func(t *testing.T) {

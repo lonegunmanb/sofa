@@ -33,6 +33,29 @@ type TaskActor struct {
 
 var _ actor.ServerContext = (*TaskActor)(nil)
 
+// CheckInvariants checks every TLA+ safety invariant declared in the spec.
+func CheckInvariants(ctrl TaskCtrl) error {
+	if !(!(ctrl.TerminalStatus != "none") || (!(ctrl.LeaseHeld))) {
+		return errors.New("TaskActor: invariant Inv_TerminalZeroLease violated")
+	}
+	if !(!(((ctrl.Status == "WAITING_HUMAN") || (ctrl.Status == "DECISION_ANSWERED")) || (ctrl.Status == "PAUSED")) || (!(ctrl.LeaseHeld))) {
+		return errors.New("TaskActor: invariant Inv_WaitingZeroLease violated")
+	}
+	if !(!((ctrl.TerminalStatus != "none") && (!(ctrl.TerminalAcked))) || (ctrl.ArtifactPinned)) {
+		return errors.New("TaskActor: invariant Inv_PinnedUntilAck violated")
+	}
+	if !(!(actorrt.SetLen(ctrl.PendingReleases) > 0) || ((((ctrl.Status == "PAUSING") || (ctrl.Status == "SUCCEEDED")) || (ctrl.Status == "FAILED")) || (ctrl.Status == "CANCELED"))) {
+		return errors.New("TaskActor: invariant Inv_PendingReleaseConverging violated")
+	}
+	if !(!(ctrl.Status == "PAUSING") || (actorrt.SetLen(ctrl.PendingReleases) > 0)) {
+		return errors.New("TaskActor: invariant Inv_PausingRequiresPendingRelease violated")
+	}
+	if !(!(ctrl.ClaimPending) || ((!(ctrl.LeaseHeld)) && ((ctrl.Status == "QUEUED") || (ctrl.Status == "CLAIMING")))) {
+		return errors.New("TaskActor: invariant Inv_PendingClaimBeforeLease violated")
+	}
+	return nil
+}
+
 // cloneTaskCtrl copies the container fields of TaskCtrl so a chained write can never
 // alias the snapshot an earlier stage read.
 func cloneTaskCtrl(in TaskCtrl) TaskCtrl {

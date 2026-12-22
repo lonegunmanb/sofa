@@ -250,6 +250,16 @@ func MapGet[K cmp.Ordered, V any](m map[K]V, key K) V {
 	return m[key]
 }
 
+// MapGetDefault returns the value for key, or fallback when key is absent.
+// Generated safety invariants use it to match TLA+ total maps whose sparse Go
+// representation omits default-valued keys.
+func MapGetDefault[K cmp.Ordered, V comparable](m map[K]V, key K, fallback V) V {
+	if val, ok := m[key]; ok {
+		return val
+	}
+	return fallback
+}
+
 // MapTrueCount returns how many entries in a boolean map are true.
 func MapTrueCount[K cmp.Ordered](m map[K]bool) int64 {
 	var count int64
@@ -259,6 +269,63 @@ func MapTrueCount[K cmp.Ordered](m map[K]bool) int64 {
 		}
 	}
 	return count
+}
+
+// MapForAll reports whether pred holds for every entry in m. Generated
+// CheckInvariants functions use it to evaluate key-generic invariants.
+func MapForAll[K cmp.Ordered, V any](m map[K]V, pred func(K, V) bool) bool {
+	for key, value := range m {
+		if !pred(key, value) {
+			return false
+		}
+	}
+	return true
+}
+
+// MapNonZeroCount returns how many entries in a numeric map are non-zero.
+func MapNonZeroCount[K cmp.Ordered, V ~int | ~int8 | ~int16 | ~int32 | ~int64 | ~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64](m map[K]V) int {
+	count := 0
+	for _, value := range m {
+		if value != 0 {
+			count++
+		}
+	}
+	return count
+}
+
+// MapKeys returns the keys of m in deterministic sorted order.
+func MapKeys[K cmp.Ordered, V any](m map[K]V) []K {
+	return slices.Sorted(maps.Keys(m))
+}
+
+// SetUnion returns the deterministic sorted union of the input slices.
+func SetUnion[T cmp.Ordered](sets ...[]T) []T {
+	var out []T
+	for _, set := range sets {
+		out = append(out, set...)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// SetForAll reports whether pred holds for every element in set.
+func SetForAll[T comparable](set []T, pred func(T) bool) bool {
+	for _, item := range set {
+		if !pred(item) {
+			return false
+		}
+	}
+	return true
+}
+
+// SeqForAll reports whether pred holds for every element in seq.
+func SeqForAll[T comparable](seq []T, pred func(T) bool) bool {
+	for _, item := range seq {
+		if !pred(item) {
+			return false
+		}
+	}
+	return true
 }
 
 // MapDelete returns a copy of m without key. The absent value is the TLA+ model's total-function

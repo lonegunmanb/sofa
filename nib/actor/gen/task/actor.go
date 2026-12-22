@@ -109,6 +109,9 @@ func NewTaskActor(opts Options) *TaskActor {
 		AfterSaveError:    deps.afterSaveError,
 		KeepReminder:      deps.keepReminder,
 		AfterCommit:       deps.afterCommit,
+		InvariantHook: func(ctrl TaskCtrl, _ TaskDomain) error {
+			return CheckInvariants(ctrl)
+		},
 	})
 	return a
 }
@@ -477,6 +480,17 @@ func (a *TaskActor) applyClosedRelease(ctx context.Context, work pendingReleaseW
 	ctrl := cloneTaskCtrl(env.Control)
 	ctrl.PendingReleases = actorrt.SetRemove(ctrl.PendingReleases, "l1")
 	switch verdict {
+	case taskdomain.ReleaseCleared:
+		// A human decision can resume the task (domain QUEUED) while the
+		// control projection still waits for the previous release to close.
+		// The confirmed release removes the last obligation, so project the
+		// authoritative domain status instead of leaving a stale PAUSING
+		// control that violates Inv_PausingRequiresPendingRelease.
+		if ctrl.Status == "PAUSING" && dom.Task != nil && string(dom.Task.Status) != "PAUSING" {
+			ctrl.Status = string(dom.Task.Status)
+			ctrl.RequeueAfterRelease = false
+			ctrl.WaitForHumanAfterRelease = false
+		}
 	case taskdomain.ReleaseWaitingHuman:
 		ctrl.RequeueAfterRelease = false
 		ctrl.WaitForHumanAfterRelease = false
@@ -566,8 +580,17 @@ func projectWaitHumanCtrl(prev TaskCtrl, dom TaskDomain) TaskCtrl {
 	ctrl.LeaseHeld = false
 	ctrl.ClaimPending = false
 	ctrl.RequeueAfterRelease = false
-	if len(dom.PendingReleases) > 0 && !actorrt.SetHas(ctrl.PendingReleases, "l1") {
-		ctrl.PendingReleases = actorrt.SetInsert(ctrl.PendingReleases, "l1")
+	ctrl.WaitForHumanAfterRelease = false
+	if len(dom.PendingReleases) == 0 {
+		ctrl.PendingReleases = nil
+	} else {
+		if !actorrt.SetHas(ctrl.PendingReleases, "l1") {
+			ctrl.PendingReleases = actorrt.SetInsert(ctrl.PendingReleases, "l1")
+		}
+		if ctrl.Status == "WAITING_HUMAN" {
+			ctrl.Status = "PAUSING"
+			ctrl.WaitForHumanAfterRelease = true
+		}
 	}
 	return ctrl
 }

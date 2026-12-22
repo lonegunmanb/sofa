@@ -2,7 +2,8 @@ package registry
 
 import (
 	"errors"
-	"strings"
+	"fmt"
+	"maps"
 	"time"
 
 	regtypes "github.com/lonegunmanb/sofa/nib/actor/registry"
@@ -149,290 +150,71 @@ func (l *RegistryLogic) Heartbeat(_ RegistryCtrl, dom RegistryDomain, req *regty
 }
 
 // Suspect marks a worker as awaiting a probe verdict.
-func (l *RegistryLogic) Suspect(_ RegistryCtrl, dom RegistryDomain, req *regtypes.ReportSuspectReq) (RegistryDomain, SuspectOutcome, *regtypes.ReportSuspectResp, error) {
-	verdict, resp, err := registrydomain.Suspect(&dom, req, l.clock())
+func (l *RegistryLogic) Suspect(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ReportSuspectReq) (RegistryDomain, regtypes.SuspectProjection, *regtypes.ReportSuspectResp, error) {
+	proj, resp, err := registrydomain.SuspectWithProjection(&dom, controlSnapshot(ctrl), req, l.clock())
 	if err != nil {
-		return dom, SuspectIgnored, nil, err
+		return dom, regtypes.SuspectProjection{Outcome: regtypes.SuspectIgnored}, nil, err
 	}
 	l.stageEvents(&dom)
-	if verdict == registrydomain.SuspectMarked {
-		return dom, SuspectMarked, resp, nil
+	return dom, proj, resp, nil
+}
+
+// controlSnapshot captures the pre-transition control projection the pure
+// domain needs to derive owner generations and drain ownership.
+func controlSnapshot(ctrl RegistryCtrl) regtypes.ControlSnapshot {
+	return regtypes.ControlSnapshot{
+		OwnerActiveGen:  maps.Clone(ctrl.OwnerActiveGen),
+		OwnerPendingGen: maps.Clone(ctrl.OwnerPendingGen),
+		DrainActive:     ctrl.DrainActive,
+		DrainHolder:     ctrl.DrainHolder,
+		DrainOwner:      ctrl.DrainOwner,
+		DrainGen:        ctrl.DrainGen,
+		DrainEpoch:      ctrl.DrainEpoch,
 	}
-	return dom, SuspectIgnored, resp, nil
-}
-
-func resetClaimProjection(req *regtypes.ClaimSlotReq) {
-	req.OwnerKey = ""
-	req.LeaseGen = 0
-	req.DrainHolderKey = ""
-	req.DrainHolderOwner = ""
-	req.DrainHolderGen = 0
-}
-
-func resetReleaseProjection(req *regtypes.ReleaseSlotReq) {
-	req.OwnerKey = ""
-	req.RemainingActiveGen = 0
-	req.RemainingPendingGen = 0
-	req.DrainHolderKey = ""
-	req.DrainHolderOwner = ""
-	req.DrainHolderGen = 0
 }
 
 // ClaimSlot places one slot lease, queueing the claim when it cannot be placed.
-func (l *RegistryLogic) ClaimSlot(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ClaimSlotReq) (RegistryDomain, ClaimOutcome, *regtypes.ClaimSlotResp, error) {
-	var beforeHasActive, beforeHasPending bool
-	var beforeMaxActive, beforeMaxPending string
-	if req != nil {
-		resetClaimProjection(req)
-		beforeHasActive, beforeMaxActive, beforeHasPending, beforeMaxPending =
-			registrydomain.OwnerGenerationSnapshotFor(&dom, req.OwnerNamespace, req.OwnerKind, req.RunID, req.NodeAddr)
-	}
-	verdict, resp, err := registrydomain.Claim(&dom, l.Policy(), req, l.clock())
+// The pure domain returns the typed control projection directly; the generated
+// actor applies it to Ctrl without hidden request fields.
+func (l *RegistryLogic) ClaimSlot(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ClaimSlotReq) (RegistryDomain, regtypes.ClaimProjection, *regtypes.ClaimSlotResp, error) {
+	proj, resp, err := registrydomain.ClaimSlotWithProjection(&dom, controlSnapshot(ctrl), l.Policy(), req, l.clock())
 	if err != nil {
-		return dom, ClaimRejected, nil, err
+		return dom, regtypes.NewClaimRejectedProjection(), nil, err
 	}
 	l.stageEvents(&dom)
-	leaseKey := strings.TrimSpace(req.LeaseKey)
-	req.OwnerKey = registrydomain.OwnerScopeKeyFor(req.OwnerNamespace, req.OwnerKind, req.RunID, req.NodeAddr)
-	req.LeaseGen = claimLeaseGen(&dom, ctrl, req, verdict, leaseKey,
-		beforeHasActive, beforeMaxActive, beforeHasPending, beforeMaxPending)
-	return dom, claimOutcomeAfter(ctrl, &dom, req, verdict, leaseKey), resp, nil
-}
-
-func claimLeaseGen(dom *RegistryDomain, ctrl RegistryCtrl, req *regtypes.ClaimSlotReq,
-	verdict registrydomain.Verdict, leaseKey string,
-	beforeHasActive bool, beforeMaxActive string, beforeHasPending bool, beforeMaxPending string) uint64 {
-	owner := req.OwnerKey
-	if owner == "" || !registrydomain.IsCanonicalLeaseKey(leaseKey) {
-		return 0
-	}
-	prevActive := ctrl.OwnerActiveGen[owner]
-	prevPending := ctrl.OwnerPendingGen[owner]
-	nextOrd := max(prevActive, prevPending) + 1
-	switch verdict {
-	case registrydomain.ClaimGranted:
-		if beforeHasActive && prevActive > 0 && prevPending == 0 &&
-			!registrydomain.LeaseKeySupersedes(leaseKey, beforeMaxActive) {
-			return prevActive
-		}
-		return nextOrd
-	case registrydomain.ClaimIdempotent:
-		return idempotentLeaseGen(dom, req, prevActive, prevPending, nextOrd, leaseKey)
-	case registrydomain.ClaimQueued:
-		if beforeHasPending && leaseKey == beforeMaxPending && prevPending > prevActive {
-			return prevPending
-		}
-		return nextOrd
-	default:
-		return prevActive
-	}
-}
-
-func idempotentLeaseGen(dom *RegistryDomain, req *regtypes.ClaimSlotReq,
-	prevActive, prevPending, nextOrd uint64, leaseKey string) uint64 {
-	_, _, afterHasPending, afterMaxPending :=
-		registrydomain.OwnerGenerationSnapshotFor(dom, req.OwnerNamespace, req.OwnerKind, req.RunID, req.NodeAddr)
-	if afterHasPending && registrydomain.LeaseKeySupersedes(afterMaxPending, leaseKey) {
-		return prevActive
-	}
-	if prevActive > 0 && prevPending == 0 {
-		return prevActive
-	}
-	return nextOrd
-}
-
-func claimOutcomeAfter(ctrl RegistryCtrl, dom *RegistryDomain, req *regtypes.ClaimSlotReq,
-	verdict registrydomain.Verdict, leaseKey string) ClaimOutcome {
-	switch verdict {
-	case registrydomain.ClaimGranted:
-		return claimGrantedOutcome(ctrl, dom, req, leaseKey)
-	case registrydomain.ClaimIdempotent:
-		return ClaimIdempotent
-	case registrydomain.ClaimQueued:
-		return claimQueuedOutcome(ctrl, dom, req, leaseKey)
-	case registrydomain.ClaimDrainBlocked:
-		return ClaimDrainBlocked
-	case registrydomain.ClaimNoFit:
-		// A NoQueue short probe that fit nowhere: nothing was queued, nothing was
-		// reserved and nothing was written.
-		return ClaimNoFit
-	default:
-		return claimRejectedOutcome(ctrl, dom, req, leaseKey)
-	}
-}
-
-// claimGrantedOutcome reports whether the domain kept another claim's drain
-// reservation alive across this grant. When the surviving reservation no longer
-// matches the control projection (a superseded head retargeted it during the
-// grant), the new holder and generation are handed to the projection through the
-// private DrainHolder* fields so it can be persisted and reminded in the same turn.
-func claimGrantedOutcome(ctrl RegistryCtrl, dom *RegistryDomain, req *regtypes.ClaimSlotReq, leaseKey string) ClaimOutcome {
-	if dom.ActiveDrain == nil || dom.ActiveDrain.LeaseKey == leaseKey {
-		return ClaimGranted
-	}
-	key, owner, gen := "", "", uint64(0)
-	populateDrainProjection(ctrl, dom, &key, &owner, &gen)
-	if ctrl.DrainActive && ctrl.DrainHolder == key && ctrl.DrainOwner == owner && ctrl.DrainGen == gen {
-		return ClaimGrantedDraining
-	}
-	req.DrainHolderKey, req.DrainHolderOwner, req.DrainHolderGen = key, owner, gen
-	return ClaimGrantedDraining
-}
-
-// claimQueuedOutcome reports the actual post-transition drain ownership so the
-// control projection mirrors the domain instead of guessing from the verdict.
-func claimQueuedOutcome(ctrl RegistryCtrl, dom *RegistryDomain, req *regtypes.ClaimSlotReq, leaseKey string) ClaimOutcome {
-	if dom.ActiveDrain == nil {
-		return ClaimQueuedNoDrain
-	}
-	if dom.ActiveDrain.LeaseKey == leaseKey {
-		return ClaimQueuedReserved
-	}
-	if !ctrl.DrainActive || ctrl.DrainHolder != dom.ActiveDrain.LeaseKey {
-		populateDrainProjection(ctrl, dom, &req.DrainHolderKey, &req.DrainHolderOwner, &req.DrainHolderGen)
-		return ClaimQueuedDrainRetargeted
-	}
-	return ClaimQueued
-}
-
-// claimRejectedOutcome detects a rejection whose reconcile pass cleared or
-// retargeted the drain reservation, handing the new holder to the projection
-// through the private DrainHolder* fields without touching the caller's LeaseKey.
-func claimRejectedOutcome(ctrl RegistryCtrl, dom *RegistryDomain, req *regtypes.ClaimSlotReq, leaseKey string) ClaimOutcome {
-	if dom.ActiveDrain == nil {
-		if ctrl.DrainActive {
-			return ClaimRejectedDrainCleared
-		}
-		return ClaimRejected
-	}
-	holder := dom.ActiveDrain.LeaseKey
-	if holder == "" || holder == leaseKey || (ctrl.DrainActive && ctrl.DrainHolder == holder) {
-		return ClaimRejected
-	}
-	populateDrainProjection(ctrl, dom, &req.DrainHolderKey, &req.DrainHolderOwner, &req.DrainHolderGen)
-	return ClaimRejectedDrainRetargeted
-}
-
-func populateDrainProjection(ctrl RegistryCtrl, dom *RegistryDomain, keyOut *string, ownerOut *string, genOut *uint64) {
-	if dom == nil || dom.ActiveDrain == nil {
-		*keyOut, *ownerOut, *genOut = "", "", 0
-		return
-	}
-	holder := dom.ActiveDrain
-	*keyOut = holder.LeaseKey
-	dOwner := registrydomain.OwnerScopeKeyFor(holder.OwnerNamespace, holder.OwnerKind, holder.RunID, holder.NodeAddr)
-	if dOwner == "" || !registrydomain.IsCanonicalLeaseKey(holder.LeaseKey) {
-		*ownerOut = ""
-		*genOut = 0
-		return
-	}
-	*ownerOut = dOwner
-	active := ctrl.OwnerActiveGen[dOwner]
-	pending := ctrl.OwnerPendingGen[dOwner]
-	if pending > active {
-		*genOut = pending
-		return
-	}
-	*genOut = max(active, pending) + 1
-}
-
-func locateReleaseOwner(dom *RegistryDomain, req *regtypes.ReleaseSlotReq) (string, string, string, string) {
-	leaseID := strings.TrimSpace(req.LeaseID)
-	leaseKey := strings.TrimSpace(req.LeaseKey)
-	if leaseID != "" {
-		if lease, ok := dom.Leases[leaseID]; ok {
-			return lease.OwnerNamespace, lease.OwnerKind, lease.RunID, lease.NodeAddr
-		}
-	}
-	if leaseKey != "" {
-		for _, lease := range dom.Leases {
-			if lease.LeaseKey == leaseKey {
-				return lease.OwnerNamespace, lease.OwnerKind, lease.RunID, lease.NodeAddr
-			}
-		}
-		for _, claim := range dom.PendingQueue {
-			if claim.LeaseKey == leaseKey {
-				return claim.OwnerNamespace, claim.OwnerKind, claim.RunID, claim.NodeAddr
-			}
-		}
-		if fence, ok := dom.ClaimIssuances[leaseKey]; ok {
-			return fence.OwnerNamespace, fence.OwnerKind, fence.RunID, fence.NodeAddr
-		}
-	}
-	return "", "", "", ""
+	return dom, proj, resp, nil
 }
 
 // ReleaseSlot frees a placement or gives back the drain reservation.
-func (l *RegistryLogic) ReleaseSlot(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ReleaseSlotReq) (RegistryDomain, ReleaseOutcome, *regtypes.ReleaseSlotResp, error) {
-	var relNamespace, relKind, relRunID, relNodeAddr string
-	if req != nil {
-		resetReleaseProjection(req)
-		relNamespace, relKind, relRunID, relNodeAddr = locateReleaseOwner(&dom, req)
-	}
-	verdict, resp, err := registrydomain.Release(&dom, l.Policy(), req, l.clock())
+func (l *RegistryLogic) ReleaseSlot(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ReleaseSlotReq) (RegistryDomain, regtypes.ReleaseProjection, *regtypes.ReleaseSlotResp, error) {
+	proj, resp, err := registrydomain.ReleaseSlotWithProjection(&dom, controlSnapshot(ctrl), l.Policy(), req, l.clock())
 	if err != nil {
-		return dom, ReleaseAlreadyEmpty, nil, err
+		return dom, regtypes.ReleaseProjection{Outcome: regtypes.ReleaseAlreadyEmpty}, nil, err
 	}
 	l.stageEvents(&dom)
-	owner := registrydomain.OwnerScopeKeyFor(relNamespace, relKind, relRunID, relNodeAddr)
-	req.OwnerKey = owner
-	hasActive, _, hasPending, _ := registrydomain.OwnerGenerationSnapshotFor(&dom, relNamespace, relKind, relRunID, relNodeAddr)
-	if hasActive {
-		req.RemainingActiveGen = ctrl.OwnerActiveGen[owner]
-	}
-	if hasPending {
-		req.RemainingPendingGen = ctrl.OwnerPendingGen[owner]
-	}
-	switch verdict {
-	case registrydomain.ReleaseFreed:
-		return dom, ReleaseFreed, resp, nil
-	case registrydomain.ReleaseReservation:
-		if dom.ActiveDrain != nil && dom.ActiveDrain.LeaseKey != strings.TrimSpace(req.LeaseKey) {
-			populateDrainProjection(ctrl, &dom, &req.DrainHolderKey, &req.DrainHolderOwner, &req.DrainHolderGen)
-			return dom, ReleaseReservationRetargeted, resp, nil
-		}
-		return dom, ReleaseReservation, resp, nil
-	case registrydomain.ReleaseClosed:
-		return dom, ReleaseClosed, resp, nil
-	default:
-		return dom, ReleaseAlreadyEmpty, resp, nil
-	}
+	return dom, proj, resp, nil
 }
 
 // AdjudicateProbe applies out-of-turn probe verdicts under the nonce fence.
-func (l *RegistryLogic) AdjudicateProbe(_ RegistryCtrl, dom RegistryDomain, req *regtypes.ReportProbeResultsReq) (RegistryDomain, ProbeOutcome, *regtypes.ReportProbeResultsResp, error) {
-	verdict, resp, err := registrydomain.AdjudicateProbe(&dom, l.Policy(), req, l.clock())
+func (l *RegistryLogic) AdjudicateProbe(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ReportProbeResultsReq) (RegistryDomain, regtypes.ProbeProjection, *regtypes.ReportProbeResultsResp, error) {
+	proj, resp, err := registrydomain.AdjudicateProbeWithProjection(&dom, controlSnapshot(ctrl), l.Policy(), req, l.clock())
 	if err != nil {
-		return dom, ProbeStale, nil, err
+		return dom, regtypes.ProbeProjection{Outcome: regtypes.ProbeStale}, nil, err
 	}
 	l.stageEvents(&dom)
-	switch verdict {
-	case registrydomain.ProbeHealed:
-		return dom, ProbeHealed, resp, nil
-	case registrydomain.ProbeFailed:
-		return dom, ProbeFailed, resp, nil
-	default:
-		return dom, ProbeStale, resp, nil
-	}
+	return dom, proj, resp, nil
 }
 
 // UpdateTaints replaces, unions or subtracts one live worker's taint set.
-func (l *RegistryLogic) UpdateTaints(_ RegistryCtrl, dom RegistryDomain, req *regtypes.UpdateTaintsReq) (RegistryDomain, UpdateTaintsOutcome, *regtypes.UpdateTaintsResp, error) {
-	verdict, resp, err := registrydomain.UpdateTaints(&dom, l.Policy(), req, l.clock())
+func (l *RegistryLogic) UpdateTaints(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.UpdateTaintsReq) (RegistryDomain, regtypes.UpdateTaintsProjection, *regtypes.UpdateTaintsResp, error) {
+	proj, resp, err := registrydomain.UpdateTaintsWithProjection(&dom, controlSnapshot(ctrl), l.Policy(), req, l.clock())
 	if err != nil {
 		// The not-found, DEAD and invalid-input sentinels are domain errors: they
 		// surface to the operator unchanged and never advance the projection.
-		return dom, TaintsUnchanged, nil, err
+		return dom, regtypes.UpdateTaintsProjection{Outcome: regtypes.TaintsUnchanged}, nil, err
 	}
 	l.stageEvents(&dom)
-	switch verdict {
-	case registrydomain.TaintsApplied:
-		return dom, TaintsApplied, resp, nil
-	case registrydomain.TaintsCleared:
-		return dom, TaintsCleared, resp, nil
-	default:
-		return dom, TaintsUnchanged, resp, nil
-	}
+	return dom, proj, resp, nil
 }
 
 // stageEvents hands the lifecycle events the domain staged during this turn to
@@ -448,16 +230,237 @@ func (l *RegistryLogic) stageEvents(dom *RegistryDomain) {
 // Sweep is the periodic liveness tick: it ages healthy workers into suspicion,
 // collects the probe targets the actor dispatches out of turn and expires the
 // queue and drain bookkeeping.
-func (l *RegistryLogic) Sweep(_ RegistryCtrl, dom RegistryDomain, req LivenessSweepRequest) (RegistryDomain, SweepOutcome, *LivenessSweepAck, error) {
-	verdict, hasTargets := registrydomain.Sweep(&dom, l.Policy(), req.Epoch, l.clock())
+func (l *RegistryLogic) Sweep(ctrl RegistryCtrl, dom RegistryDomain, req LivenessSweepRequest) (RegistryDomain, regtypes.SweepProjection, *LivenessSweepAck, error) {
+	proj, hasTargets := registrydomain.SweepWithProjection(&dom, controlSnapshot(ctrl), l.Policy(), req.Epoch, l.clock())
 	l.stageEvents(&dom)
-	if verdict == registrydomain.SweepApplied {
-		return dom, SweepApplied, &LivenessSweepAck{Swept: true}, nil
+	if proj.Outcome == regtypes.SweepSkipped {
+		return dom, proj, &LivenessSweepAck{Swept: hasTargets}, nil
 	}
-	return dom, SweepSkipped, &LivenessSweepAck{Swept: hasTargets}, nil
+	return dom, proj, &LivenessSweepAck{Swept: true}, nil
 }
 
 // QueryProjectProcesses renders the operator projection of the registry.
 func (l *RegistryLogic) QueryProjectProcesses(_ RegistryCtrl, dom RegistryDomain, req *regtypes.ListProcessesReq) (*regtypes.ListProcessesResp, error) {
 	return registrydomain.Project(&dom, l.Policy(), l.clock()), nil
+}
+
+// VerifyDomainParity confirms the generated control projection is in lockstep
+// with the pure domain state that produced it. It runs after every transition
+// alongside CheckInvariants so projection drift is caught at the transition
+// that introduced it instead of surfacing as scheduler misbehaviour later.
+func (l *RegistryLogic) VerifyDomainParity(ctrl RegistryCtrl, dom RegistryDomain) error {
+	return verifyDomainParity(ctrl, dom, false)
+}
+
+// VerifyDomainParityLegacyUpgrade is the explicit one-shot migration boundary
+// for persisted actor envelopes written before owner-generation and drain-epoch
+// metadata existed. Normal transitions always use strict VerifyDomainParity.
+func VerifyDomainParityLegacyUpgrade(ctrl RegistryCtrl, dom RegistryDomain) error {
+	return verifyDomainParity(ctrl, dom, true)
+}
+
+// UpgradeLegacyRegistryControl normalizes a persisted legacy envelope once on
+// load. It is a no-op for current-format state; if strict parity already passes
+// it returns nil. When only legacy tolerance accepts the state, the missing
+// owner-generation entries are reconstructed from the domain records so every
+// subsequent save is held to strict parity.
+func (l *RegistryLogic) UpgradeLegacyRegistryControl(ctrl *RegistryCtrl, dom *RegistryDomain) error {
+	if ctrl == nil || dom == nil {
+		return nil
+	}
+	if err := l.VerifyDomainParity(*ctrl, *dom); err == nil {
+		return nil
+	}
+	if !legacyParityCompatible(*ctrl, *dom) {
+		return nil
+	}
+	if ctrl.OwnerActiveGen == nil {
+		ctrl.OwnerActiveGen = make(map[string]uint64)
+	}
+	if ctrl.OwnerPendingGen == nil {
+		ctrl.OwnerPendingGen = make(map[string]uint64)
+	}
+	ensureOwnerGeneration(ctrl, *dom, true)
+	ensureOwnerGeneration(ctrl, *dom, false)
+	return nil
+}
+
+func legacyParityCompatible(ctrl RegistryCtrl, dom RegistryDomain) bool {
+	return VerifyDomainParityLegacyUpgrade(ctrl, dom) == nil
+}
+
+func ensureOwnerGeneration(ctrl *RegistryCtrl, dom RegistryDomain, active bool) {
+	expected := make(map[string]struct{})
+	if active {
+		for _, lease := range dom.Leases {
+			owner := registrydomain.OwnerScopeKeyFor(lease.OwnerNamespace, lease.OwnerKind, lease.RunID, lease.NodeAddr)
+			if owner != "" && registrydomain.IsCanonicalLeaseKey(lease.LeaseKey) {
+				expected[owner] = struct{}{}
+			}
+		}
+		for _, fence := range dom.ClaimIssuances {
+			if fence.RetiredAt.IsZero() || !fence.ReleasedAt.IsZero() {
+				continue
+			}
+			owner := registrydomain.OwnerScopeKeyFor(fence.OwnerNamespace, fence.OwnerKind, fence.RunID, fence.NodeAddr)
+			if owner != "" {
+				expected[owner] = struct{}{}
+			}
+		}
+		for owner := range expected {
+			if ctrl.OwnerActiveGen[owner] == 0 {
+				ctrl.OwnerActiveGen[owner] = 1
+			}
+		}
+		return
+	}
+	for _, claim := range dom.PendingQueue {
+		owner := registrydomain.OwnerScopeKeyFor(claim.OwnerNamespace, claim.OwnerKind, claim.RunID, claim.NodeAddr)
+		if owner != "" && registrydomain.IsCanonicalLeaseKey(claim.LeaseKey) {
+			expected[owner] = struct{}{}
+		}
+	}
+	for owner := range expected {
+		if ctrl.OwnerPendingGen[owner] == 0 {
+			ctrl.OwnerPendingGen[owner] = ctrl.OwnerActiveGen[owner] + 1
+		}
+	}
+}
+
+func verifyDomainParity(ctrl RegistryCtrl, dom RegistryDomain, legacy bool) error {
+	if err := verifyDrainParity(ctrl, dom, legacy); err != nil {
+		return err
+	}
+	if err := verifyOwnerActiveParity(ctrl, dom, legacy); err != nil {
+		return err
+	}
+	return verifyOwnerPendingParity(ctrl, dom, legacy)
+}
+
+func verifyDrainParity(ctrl RegistryCtrl, dom RegistryDomain, legacy bool) error {
+	drain := dom.ActiveDrain
+	if drain == nil {
+		if ctrl.DrainActive || ctrl.DrainPhase != "IDLE" || ctrl.DrainHolder != "none" ||
+			ctrl.DrainOwner != "none" || ctrl.DrainGen != 0 {
+			return fmt.Errorf("ProcessRegistryActor: domain parity: control drain %+v is stale for nil domain ActiveDrain",
+				drainControlView(ctrl))
+		}
+		if !legacy && ctrl.DrainEpoch != dom.DrainEpoch {
+			return fmt.Errorf("ProcessRegistryActor: domain parity: control DrainEpoch %d disagrees with domain DrainEpoch %d",
+				ctrl.DrainEpoch, dom.DrainEpoch)
+		}
+		return nil
+	}
+	if !ctrl.DrainActive || ctrl.DrainPhase != "RESERVED" || ctrl.DrainHolder != drain.LeaseKey {
+		return fmt.Errorf("ProcessRegistryActor: domain parity: control drain %+v disagrees with domain ActiveDrain lease %q",
+			drainControlView(ctrl), drain.LeaseKey)
+	}
+	if !legacy && ctrl.DrainEpoch != dom.DrainEpoch {
+		return fmt.Errorf("ProcessRegistryActor: domain parity: control DrainEpoch %d disagrees with domain DrainEpoch %d",
+			ctrl.DrainEpoch, dom.DrainEpoch)
+	}
+	expectedOwner := registrydomain.OwnerScopeKeyFor(drain.OwnerNamespace, drain.OwnerKind, drain.RunID, drain.NodeAddr)
+	if !registrydomain.IsCanonicalLeaseKey(drain.LeaseKey) || expectedOwner == "" {
+		if ctrl.DrainOwner != "none" || ctrl.DrainGen != 0 {
+			return fmt.Errorf("ProcessRegistryActor: domain parity: control drain owner/gen (%q,%d) must be (none,0) for noncanonical/unscoped ActiveDrain",
+				ctrl.DrainOwner, ctrl.DrainGen)
+		}
+		return nil
+	}
+	if ctrl.DrainOwner != expectedOwner {
+		return fmt.Errorf("ProcessRegistryActor: domain parity: control DrainOwner %q disagrees with domain ActiveDrain owner %q",
+			ctrl.DrainOwner, expectedOwner)
+	}
+	if legacy && drain.Generation == 0 {
+		if ctrl.DrainGen == 0 || ctrl.DrainGen <= ctrl.OwnerActiveGen[expectedOwner] ||
+			ctrl.DrainGen < ctrl.OwnerPendingGen[expectedOwner] {
+			return fmt.Errorf("ProcessRegistryActor: domain parity: DrainGen %d is not ahead of owner %q generations (active=%d pending=%d)",
+				ctrl.DrainGen, expectedOwner, ctrl.OwnerActiveGen[expectedOwner], ctrl.OwnerPendingGen[expectedOwner])
+		}
+		return nil
+	}
+	if ctrl.DrainGen != drain.Generation {
+		return fmt.Errorf("ProcessRegistryActor: domain parity: control DrainGen %d disagrees with domain ActiveDrain Generation %d",
+			ctrl.DrainGen, drain.Generation)
+	}
+	return nil
+}
+
+type drainView struct {
+	DrainPhase  string
+	DrainActive bool
+	DrainHolder string
+	DrainOwner  string
+	DrainGen    uint64
+}
+
+func drainControlView(ctrl RegistryCtrl) drainView {
+	return drainView{
+		DrainPhase:  ctrl.DrainPhase,
+		DrainActive: ctrl.DrainActive,
+		DrainHolder: ctrl.DrainHolder,
+		DrainOwner:  ctrl.DrainOwner,
+		DrainGen:    ctrl.DrainGen,
+	}
+}
+
+func verifyOwnerActiveParity(ctrl RegistryCtrl, dom RegistryDomain, legacy bool) error {
+	expected := make(map[string]struct{})
+	for _, lease := range dom.Leases {
+		owner := registrydomain.OwnerScopeKeyFor(lease.OwnerNamespace, lease.OwnerKind, lease.RunID, lease.NodeAddr)
+		if owner == "" || !registrydomain.IsCanonicalLeaseKey(lease.LeaseKey) {
+			continue
+		}
+		expected[owner] = struct{}{}
+	}
+	// A retired lease keeps its wakeup fence in ClaimIssuances until the owner
+	// releases it, so the control projection legitimately retains OwnerActiveGen
+	// for the retiring owner in the meantime.
+	for _, fence := range dom.ClaimIssuances {
+		if fence.RetiredAt.IsZero() || !fence.ReleasedAt.IsZero() {
+			continue
+		}
+		owner := registrydomain.OwnerScopeKeyFor(fence.OwnerNamespace, fence.OwnerKind, fence.RunID, fence.NodeAddr)
+		if owner == "" {
+			continue
+		}
+		expected[owner] = struct{}{}
+	}
+	return verifyOwnerGenMap("OwnerActiveGen", ctrl.OwnerActiveGen, expected, legacy)
+}
+
+func verifyOwnerPendingParity(ctrl RegistryCtrl, dom RegistryDomain, legacy bool) error {
+	expected := make(map[string]struct{})
+	for _, claim := range dom.PendingQueue {
+		owner := registrydomain.OwnerScopeKeyFor(claim.OwnerNamespace, claim.OwnerKind, claim.RunID, claim.NodeAddr)
+		if owner == "" || !registrydomain.IsCanonicalLeaseKey(claim.LeaseKey) {
+			continue
+		}
+		expected[owner] = struct{}{}
+	}
+	return verifyOwnerGenMap("OwnerPendingGen", ctrl.OwnerPendingGen, expected, legacy)
+}
+
+func verifyOwnerGenMap(name string, got map[string]uint64, expected map[string]struct{}, legacy bool) error {
+	for owner, gen := range got {
+		if owner == "" || gen == 0 {
+			return fmt.Errorf("ProcessRegistryActor: domain parity: %s has invalid entry %q=%d", name, owner, gen)
+		}
+		if _, ok := expected[owner]; !ok {
+			return fmt.Errorf("ProcessRegistryActor: domain parity: %s leaked owner %q with no matching domain record", name, owner)
+		}
+	}
+	for owner := range expected {
+		gen, ok := got[owner]
+		if !ok {
+			if legacy {
+				continue
+			}
+			return fmt.Errorf("ProcessRegistryActor: domain parity: %s is missing owner %q with matching domain record", name, owner)
+		}
+		if gen == 0 {
+			return fmt.Errorf("ProcessRegistryActor: domain parity: %s has zero generation for owner %q", name, owner)
+		}
+	}
+	return nil
 }

@@ -5,7 +5,7 @@ import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=TurnGateActor type=TurnGateActor package=memoryvalid domain_type=TurnGateDomain runtime=memory
 //tla:model_set Workers = {w1, w2}
-//tla:bound MaxSlotStep = 1
+//tla:bound MaxSlotStep = 4
 
 // AdvanceRequest asks the gate to advance one worker slot.
 type AdvanceRequest struct {
@@ -85,5 +85,5 @@ func Query_GetGateState(s *actorspec.Ctx, ctrl *TurnGateCtrl, dom TurnGateDomain
 
 // Inv_StepBounded asserts every worker stays within the model bound.
 func Inv_StepBounded(ctrl *TurnGateCtrl) bool {
-	return ctrl.SlotStep["w1"] <= 1 && ctrl.SlotStep["w2"] <= 1
+	return ctrl.SlotStep["w1"] <= 4 && ctrl.SlotStep["w2"] <= 4
 }

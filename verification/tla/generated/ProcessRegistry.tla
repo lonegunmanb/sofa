@@ -196,23 +196,56 @@ Heartbeat ==
      /\ UNCHANGED network
 
 ReportSuspect ==
-  \/ \E req_process_id \in ProcessIDs :
-     /\ (0 < state.worker_max_slots[req_process_id])
-     /\ Cardinality({p \in probes : p.worker = req_process_id}) < MaxInFlightProbes
-     /\ state' = CanonicalizeState([state EXCEPT !.probe_nonce = [state.probe_nonce EXCEPT ![req_process_id] = ClampMaxProbeNonce((state.probe_nonce[req_process_id] + 1))], !.ready_workers = (state.ready_workers \ {req_process_id}), !.suspect_workers = (state.suspect_workers \cup {req_process_id}), !.worker_status = [state.worker_status EXCEPT ![req_process_id] = "SUSPECT"]], (probes \cup {[worker |-> req_process_id, nonce |-> ClampMaxProbeNonce((state.probe_nonce[req_process_id] + 1))]}), reminders)
-     /\ probes' = (probes \cup {[worker |-> req_process_id, nonce |-> ClampMaxProbeNonce((state.probe_nonce[req_process_id] + 1))]})
+  \/ \E proj_worker_id \in Workers :
+     \E proj_drain_cleared \in BOOLEAN :
+     /\ (0 < state.worker_max_slots[proj_worker_id])
+     /\ Cardinality({p \in probes : p.worker = proj_worker_id}) < MaxInFlightProbes
+     /\ (proj_drain_cleared /\ state.drain_active)
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.probe_nonce = [state.probe_nonce EXCEPT ![proj_worker_id] = ClampMaxProbeNonce((state.probe_nonce[proj_worker_id] + 1))], !.ready_workers = (state.ready_workers \ {proj_worker_id}), !.suspect_workers = (state.suspect_workers \cup {proj_worker_id}), !.worker_status = [state.worker_status EXCEPT ![proj_worker_id] = "SUSPECT"]], (probes \cup {[worker |-> proj_worker_id, nonce |-> ClampMaxProbeNonce((state.probe_nonce[proj_worker_id] + 1))]}), reminders)
+     /\ probes' = (probes \cup {[worker |-> proj_worker_id, nonce |-> ClampMaxProbeNonce((state.probe_nonce[proj_worker_id] + 1))]})
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
-  \/ \E req_process_id \in ProcessIDs :
-     /\ ~((0 < state.worker_max_slots[req_process_id]))
+  \/ \E proj_worker_id \in Workers :
+     \E proj_drain_cleared \in BOOLEAN :
+     /\ (0 < state.worker_max_slots[proj_worker_id])
+     /\ Cardinality({p \in probes : p.worker = proj_worker_id}) < MaxInFlightProbes
+     /\ ~((proj_drain_cleared /\ state.drain_active))
+     /\ state' = CanonicalizeState([state EXCEPT !.probe_nonce = [state.probe_nonce EXCEPT ![proj_worker_id] = ClampMaxProbeNonce((state.probe_nonce[proj_worker_id] + 1))], !.ready_workers = (state.ready_workers \ {proj_worker_id}), !.suspect_workers = (state.suspect_workers \cup {proj_worker_id}), !.worker_status = [state.worker_status EXCEPT ![proj_worker_id] = "SUSPECT"]], (probes \cup {[worker |-> proj_worker_id, nonce |-> ClampMaxProbeNonce((state.probe_nonce[proj_worker_id] + 1))]}), reminders)
+     /\ probes' = (probes \cup {[worker |-> proj_worker_id, nonce |-> ClampMaxProbeNonce((state.probe_nonce[proj_worker_id] + 1))]})
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E proj_worker_id \in Workers :
+     \E proj_drain_cleared \in BOOLEAN :
+     /\ ~((0 < state.worker_max_slots[proj_worker_id]))
+     /\ (proj_drain_cleared /\ state.drain_active)
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE"], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E proj_worker_id \in Workers :
+     \E proj_drain_cleared \in BOOLEAN :
+     /\ ~((0 < state.worker_max_slots[proj_worker_id]))
+     /\ ~((proj_drain_cleared /\ state.drain_active))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
-  \/ \E req_process_id \in ProcessIDs :
-     /\ state' = CanonicalizeState([state EXCEPT !.ready_workers = (state.ready_workers \ {req_process_id})], probes, reminders)
+  \/ \E proj_worker_id \in Workers :
+     \E proj_drain_cleared \in BOOLEAN :
+     /\ (proj_drain_cleared /\ state.drain_active)
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.ready_workers = (state.ready_workers \ {proj_worker_id})], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E proj_worker_id \in Workers :
+     \E proj_drain_cleared \in BOOLEAN :
+     /\ ~((proj_drain_cleared /\ state.drain_active))
+     /\ state' = CanonicalizeState([state EXCEPT !.ready_workers = (state.ready_workers \ {proj_worker_id})], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
@@ -220,104 +253,83 @@ ReportSuspect ==
 
 ClaimSlot ==
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
      /\ (Cardinality(state.ready_workers) > 0)
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
      /\ state.drain_active
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
      /\ (Cardinality(state.ready_workers) > 0)
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
      /\ ~(state.drain_active)
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
      /\ (Cardinality(state.ready_workers) > 0)
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
      /\ state.drain_active
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
      /\ (Cardinality(state.ready_workers) > 0)
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
      /\ ~(state.drain_active)
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
      /\ (Cardinality(state.ready_workers) > 0)
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
      /\ state.drain_active
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
      /\ (Cardinality(state.ready_workers) > 0)
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
      /\ ~(state.drain_active)
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
      /\ (Cardinality(state.ready_workers) > 0)
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
      /\ state.drain_active
      /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE"], probes, reminders)
      /\ probes' = probes
@@ -325,14 +337,11 @@ ClaimSlot ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
      /\ (Cardinality(state.ready_workers) > 0)
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
      /\ ~(state.drain_active)
      /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE]], probes, reminders)
      /\ probes' = probes
@@ -340,104 +349,83 @@ ClaimSlot ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
      /\ ~((Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
      /\ state.drain_active
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
      /\ ~((Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
      /\ ~(state.drain_active)
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
      /\ ~((Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
      /\ state.drain_active
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
      /\ ~((Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
      /\ ~(state.drain_active)
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
      /\ ~((Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
      /\ state.drain_active
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
      /\ ~((Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
      /\ ~(state.drain_active)
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
      /\ ~((Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
      /\ state.drain_active
      /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE"], probes, reminders)
      /\ probes' = probes
@@ -445,14 +433,11 @@ ClaimSlot ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
      /\ ~((Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
      /\ ~(state.drain_active)
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
@@ -460,2234 +445,2109 @@ ClaimSlot ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)][req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner]))
-     /\ (((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # req_drain_holder_owner)) \/ (ClampMaxDrainGen(0) # req_drain_holder_gen))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(req_drain_holder_gen), !.drain_holder = req_drain_holder_key, !.drain_owner = req_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)] EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]}))
-     /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]})
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)][req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner]))
-     /\ ~((((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # req_drain_holder_owner)) \/ (ClampMaxDrainGen(0) # req_drain_holder_gen)))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)] EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ~(((req_drain_holder_gen > [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)][req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner])))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ (((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # "none")) \/ (ClampMaxDrainGen(0) # 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]}))
-     /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]})
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ ~((((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # "none")) \/ (ClampMaxDrainGen(0) # 0)))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ~(((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key])))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)][req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner]))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(req_drain_holder_gen), !.drain_holder = req_drain_holder_key, !.drain_owner = req_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)] EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(proj_drain_holder_gen)))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen))
+     /\ (TRUE /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)][req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner]))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen)))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)] EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, reminders)
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(proj_drain_holder_gen)))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen))
+     /\ ~((TRUE /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ~(((req_drain_holder_gen > [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)][req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner])))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(proj_drain_holder_gen)))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen)))
+     /\ (TRUE /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(proj_drain_holder_gen)))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen)))
+     /\ ~((TRUE /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ~(((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key])))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)][req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner]))
-     /\ (((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # req_drain_holder_owner)) \/ (ClampMaxDrainGen(0) # req_drain_holder_gen))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(req_drain_holder_gen), !.drain_holder = req_drain_holder_key, !.drain_owner = req_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]}))
-     /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]})
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)][req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner]))
-     /\ ~((((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # req_drain_holder_owner)) \/ (ClampMaxDrainGen(0) # req_drain_holder_gen)))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ~(((req_drain_holder_gen > [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)][req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner])))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ (((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # "none")) \/ (ClampMaxDrainGen(0) # 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]}))
-     /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]})
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ ~((((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # "none")) \/ (ClampMaxDrainGen(0) # 0)))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ~(((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key])))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)][req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner]))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(req_drain_holder_gen), !.drain_holder = req_drain_holder_key, !.drain_owner = req_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(proj_drain_holder_gen))))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen))
+     /\ (TRUE /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)][req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner]))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen)))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, reminders)
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(proj_drain_holder_gen))))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen))
+     /\ ~((TRUE /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ~(((req_drain_holder_gen > [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)][req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner])))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(proj_drain_holder_gen))))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen)))
+     /\ (TRUE /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, reminders)
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(proj_drain_holder_gen))))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen)))
+     /\ ~((TRUE /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ~(((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key])))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, reminders)
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen))
+     /\ (state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen))
+     /\ ~((state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner]))
-     /\ (((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # req_drain_holder_owner)) \/ (ClampMaxDrainGen(0) # req_drain_holder_gen))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(req_drain_holder_gen), !.drain_holder = req_drain_holder_key, !.drain_owner = req_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)] EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]}))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen)))
+     /\ (state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
      /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]})
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner]))
-     /\ ~((((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # req_drain_holder_owner)) \/ (ClampMaxDrainGen(0) # req_drain_holder_gen)))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)] EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ~(((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner])))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen)))
+     /\ ~((state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ (((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # "none")) \/ (ClampMaxDrainGen(0) # 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]}))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen))
+     /\ (state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
      /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]})
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ ~((((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # "none")) \/ (ClampMaxDrainGen(0) # 0)))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ~(((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key])))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen))
+     /\ ~((state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner]))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(req_drain_holder_gen), !.drain_holder = req_drain_holder_key, !.drain_owner = req_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)] EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen)))
+     /\ (state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
      /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner]))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen)))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)] EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ~(((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner])))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen)))
+     /\ ~((state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ (state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
      /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ~(((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key])))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ ~((state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner]))
-     /\ (((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # req_drain_holder_owner)) \/ (ClampMaxDrainGen(0) # req_drain_holder_gen))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(req_drain_holder_gen), !.drain_holder = req_drain_holder_key, !.drain_owner = req_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]}))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ (state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
      /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]})
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner]))
-     /\ ~((((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # req_drain_holder_owner)) \/ (ClampMaxDrainGen(0) # req_drain_holder_gen)))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, reminders)
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ ~((state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ~(((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner])))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE"], probes, reminders)
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ (state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ ~((state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ (((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # "none")) \/ (ClampMaxDrainGen(0) # 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED"], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]}))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ (state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
      /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]})
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ ~((((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # "none")) \/ (ClampMaxDrainGen(0) # 0)))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE"], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ~(((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key])))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE"], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner]))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(req_drain_holder_gen), !.drain_holder = req_drain_holder_key, !.drain_owner = req_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
-     /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner]))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen)))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ~(((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner])))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ ~((state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder])))
      /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED"], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(0)))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ (TRUE /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(0)))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ ~((TRUE /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(0)))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ (TRUE /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(0)))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ ~((TRUE /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(0))))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ (TRUE /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(0))))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ ~((TRUE /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(0))))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ (TRUE /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED"], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(0))))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ ~((TRUE /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED"], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ (state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ ~((state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ (state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ ~((state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ (state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ ~((state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ (state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
+     /\ ((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ ~((state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder])))
      /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
      /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ~(((req_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][req_drain_holder_key])))
+     /\ ~(((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ (state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
+     /\ ~(((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ ~((state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
+     /\ ~(((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ (state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
+     /\ ~(((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ ~((state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
+     /\ ~(((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ (state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
+     /\ ~(((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ ~((state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
+     /\ ~(((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ (state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     /\ ((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0))
+     /\ ~(((proj_drain_holder_key # "") /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][proj_drain_holder_key])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ ~((state.drain_active /\ ~([state.claim_held EXCEPT ![req_lease_key] = TRUE][state.drain_holder])))
      /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)][req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner]))
-     /\ (((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # req_drain_holder_owner)) \/ (ClampMaxDrainGen(0) # req_drain_holder_gen))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(req_drain_holder_gen), !.drain_holder = req_drain_holder_key, !.drain_owner = req_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)] EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]}))
-     /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]})
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)][req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner]))
-     /\ ~((((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # req_drain_holder_owner)) \/ (ClampMaxDrainGen(0) # req_drain_holder_gen)))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)] EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ~(((req_drain_holder_gen > [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)][req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner])))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ (((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # "none")) \/ (ClampMaxDrainGen(0) # 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]}))
-     /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]})
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ ~((((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # "none")) \/ (ClampMaxDrainGen(0) # 0)))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ~(((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key])))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)][req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner]))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(req_drain_holder_gen), !.drain_holder = req_drain_holder_key, !.drain_owner = req_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)] EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(proj_drain_holder_gen)))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)][req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner]))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen)))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)] EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, reminders)
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(proj_drain_holder_gen)))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ~(((req_drain_holder_gen > [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)][req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner])))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(proj_drain_holder_gen)))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen)))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(proj_drain_holder_gen)))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen)))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ~(((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key])))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)][req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner]))
-     /\ (((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # req_drain_holder_owner)) \/ (ClampMaxDrainGen(0) # req_drain_holder_gen))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(req_drain_holder_gen), !.drain_holder = req_drain_holder_key, !.drain_owner = req_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]}))
-     /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]})
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)][req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner]))
-     /\ ~((((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # req_drain_holder_owner)) \/ (ClampMaxDrainGen(0) # req_drain_holder_gen)))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ~(((req_drain_holder_gen > [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)][req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner])))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ (((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # "none")) \/ (ClampMaxDrainGen(0) # 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]}))
-     /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]})
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ ~((((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # "none")) \/ (ClampMaxDrainGen(0) # 0)))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ~(((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key])))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)][req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner]))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(req_drain_holder_gen), !.drain_holder = req_drain_holder_key, !.drain_owner = req_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(proj_drain_holder_gen))))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)][req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner]))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen)))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, reminders)
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(proj_drain_holder_gen))))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ~(((req_drain_holder_gen > [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)][req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner])))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(proj_drain_holder_gen))))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen)))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, reminders)
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(proj_drain_holder_gen))))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen)))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ~(((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key])))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, reminders)
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner]))
-     /\ (((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # req_drain_holder_owner)) \/ (ClampMaxDrainGen(0) # req_drain_holder_gen))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(req_drain_holder_gen), !.drain_holder = req_drain_holder_key, !.drain_owner = req_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)] EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]}))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen)))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
      /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]})
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner]))
-     /\ ~((((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # req_drain_holder_owner)) \/ (ClampMaxDrainGen(0) # req_drain_holder_gen)))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)] EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ~(((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner])))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen)))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ (((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # "none")) \/ (ClampMaxDrainGen(0) # 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]}))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
      /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]})
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ ~((((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # "none")) \/ (ClampMaxDrainGen(0) # 0)))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ~(((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key])))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner]))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(req_drain_holder_gen), !.drain_holder = req_drain_holder_key, !.drain_owner = req_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)] EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen)))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
      /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner]))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen)))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)] EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ~(((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner])))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] > 0)) /\ ([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] <= proj_lease_gen)))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
      /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ~(((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key])))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner]))
-     /\ (((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # req_drain_holder_owner)) \/ (ClampMaxDrainGen(0) # req_drain_holder_gen))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(req_drain_holder_gen), !.drain_holder = req_drain_holder_key, !.drain_owner = req_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]}))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
      /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]})
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner]))
-     /\ ~((((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # req_drain_holder_owner)) \/ (ClampMaxDrainGen(0) # req_drain_holder_gen)))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, reminders)
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ~(((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner])))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE"], probes, reminders)
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ (((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # "none")) \/ (ClampMaxDrainGen(0) # 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED"], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]}))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState(state, probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
      /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]})
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ ~((((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # "none")) \/ (ClampMaxDrainGen(0) # 0)))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE"], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
-     /\ ~(((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key])))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE"], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner]))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(req_drain_holder_gen), !.drain_holder = req_drain_holder_key, !.drain_owner = req_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
-     /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner]))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen)))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ~(((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner])))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED"], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(0)))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(0)))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(0)))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(0)))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(0))))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(0))))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(0))))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED"], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_lease_gen < ClampMaxDrainGen(0))))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED"], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState(state, probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
      /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
-     /\ ~(((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key])))
+     /\ ~(((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
+     /\ ~(((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
+     /\ ~(((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
+     /\ ~(((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
+     /\ ~(((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
+     /\ ~(((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
+     /\ ~(((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState(state, probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (state.drain_holder # req_lease_key)) /\ (Cardinality(state.ready_workers) > 0)))
+     /\ ~(((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_lease_gen < state.drain_gen)))))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen))
      /\ state.claim_held[req_lease_key]
      /\ (FALSE /\ ("none" = req_lease_key))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen))
      /\ state.claim_held[req_lease_key]
      /\ ~((FALSE /\ ("none" = req_lease_key)))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen))
      /\ ~(state.claim_held[req_lease_key])
      /\ (Cardinality(state.ready_workers) > 0)
      /\ (FALSE /\ ("none" = req_lease_key))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen))
      /\ ~(state.claim_held[req_lease_key])
      /\ (Cardinality(state.ready_workers) > 0)
      /\ ~((FALSE /\ ("none" = req_lease_key)))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen))
      /\ ~(state.claim_held[req_lease_key])
      /\ ~((Cardinality(state.ready_workers) > 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen)))
      /\ state.claim_held[req_lease_key]
      /\ (state.drain_active /\ (state.drain_holder = req_lease_key))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen)))
      /\ state.claim_held[req_lease_key]
      /\ ~((state.drain_active /\ (state.drain_holder = req_lease_key)))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen)))
      /\ ~(state.claim_held[req_lease_key])
      /\ (Cardinality(state.ready_workers) > 0)
      /\ (state.drain_active /\ (state.drain_holder = req_lease_key))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen)))
      /\ ~(state.claim_held[req_lease_key])
      /\ (Cardinality(state.ready_workers) > 0)
      /\ ~((state.drain_active /\ (state.drain_holder = req_lease_key)))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen)))
      /\ ~(state.claim_held[req_lease_key])
      /\ ~((Cardinality(state.ready_workers) > 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen))
      /\ state.claim_held[req_lease_key]
      /\ (FALSE /\ ("none" = req_lease_key))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen))
      /\ state.claim_held[req_lease_key]
      /\ ~((FALSE /\ ("none" = req_lease_key)))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen))
      /\ ~(state.claim_held[req_lease_key])
      /\ (Cardinality(state.ready_workers) > 0)
      /\ (FALSE /\ ("none" = req_lease_key))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen))
      /\ ~(state.claim_held[req_lease_key])
      /\ (Cardinality(state.ready_workers) > 0)
      /\ ~((FALSE /\ ("none" = req_lease_key)))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen))
      /\ ~(state.claim_held[req_lease_key])
      /\ ~((Cardinality(state.ready_workers) > 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen)))
      /\ state.claim_held[req_lease_key]
      /\ (state.drain_active /\ (state.drain_holder = req_lease_key))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen)))
      /\ state.claim_held[req_lease_key]
      /\ ~((state.drain_active /\ (state.drain_holder = req_lease_key)))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen)))
      /\ ~(state.claim_held[req_lease_key])
      /\ (Cardinality(state.ready_workers) > 0)
      /\ (state.drain_active /\ (state.drain_holder = req_lease_key))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen)))
      /\ ~(state.claim_held[req_lease_key])
      /\ (Cardinality(state.ready_workers) > 0)
      /\ ~((state.drain_active /\ (state.drain_holder = req_lease_key)))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key]))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ (((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key]))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen)))
      /\ ~(state.claim_held[req_lease_key])
      /\ ~((Cardinality(state.ready_workers) > 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_lease_gen)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_lease_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen))
      /\ state.claim_held[req_lease_key]
      /\ (FALSE /\ ("none" = req_lease_key))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen))
      /\ state.claim_held[req_lease_key]
      /\ ~((FALSE /\ ("none" = req_lease_key)))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen))
      /\ ~(state.claim_held[req_lease_key])
      /\ (Cardinality(state.ready_workers) > 0)
      /\ (FALSE /\ ("none" = req_lease_key))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen))
      /\ ~(state.claim_held[req_lease_key])
      /\ (Cardinality(state.ready_workers) > 0)
      /\ ~((FALSE /\ ("none" = req_lease_key)))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen))
      /\ ~(state.claim_held[req_lease_key])
      /\ ~((Cardinality(state.ready_workers) > 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen)))
      /\ state.claim_held[req_lease_key]
      /\ (state.drain_active /\ (state.drain_holder = req_lease_key))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen)))
      /\ state.claim_held[req_lease_key]
      /\ ~((state.drain_active /\ (state.drain_holder = req_lease_key)))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen)))
      /\ ~(state.claim_held[req_lease_key])
      /\ (Cardinality(state.ready_workers) > 0)
      /\ (state.drain_active /\ (state.drain_holder = req_lease_key))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen)))
      /\ ~(state.claim_held[req_lease_key])
      /\ (Cardinality(state.ready_workers) > 0)
      /\ ~((state.drain_active /\ (state.drain_holder = req_lease_key)))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = TRUE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = CHOOSE x \in state.ready_workers : TRUE], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen)))
      /\ ~(state.claim_held[req_lease_key])
      /\ ~((Cardinality(state.ready_workers) > 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen))
      /\ state.claim_held[req_lease_key]
      /\ (FALSE /\ ("none" = req_lease_key))
      /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE"], probes, reminders)
@@ -2696,14 +2556,11 @@ ClaimSlot ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen))
      /\ state.claim_held[req_lease_key]
      /\ ~((FALSE /\ ("none" = req_lease_key)))
      /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE"], probes, reminders)
@@ -2712,14 +2569,11 @@ ClaimSlot ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen))
      /\ ~(state.claim_held[req_lease_key])
      /\ (Cardinality(state.ready_workers) > 0)
      /\ (FALSE /\ ("none" = req_lease_key))
@@ -2729,14 +2583,11 @@ ClaimSlot ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen))
      /\ ~(state.claim_held[req_lease_key])
      /\ (Cardinality(state.ready_workers) > 0)
      /\ ~((FALSE /\ ("none" = req_lease_key)))
@@ -2746,14 +2597,11 @@ ClaimSlot ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen))
      /\ ~(state.claim_held[req_lease_key])
      /\ ~((Cardinality(state.ready_workers) > 0))
      /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE"], probes, reminders)
@@ -2762,14 +2610,11 @@ ClaimSlot ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen)))
      /\ state.claim_held[req_lease_key]
      /\ (state.drain_active /\ (state.drain_holder = req_lease_key))
      /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE"], probes, reminders)
@@ -2778,14 +2623,11 @@ ClaimSlot ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen)))
      /\ state.claim_held[req_lease_key]
      /\ ~((state.drain_active /\ (state.drain_holder = req_lease_key)))
      /\ state' = CanonicalizeState(state, probes, reminders)
@@ -2794,14 +2636,11 @@ ClaimSlot ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen)))
      /\ ~(state.claim_held[req_lease_key])
      /\ (Cardinality(state.ready_workers) > 0)
      /\ (state.drain_active /\ (state.drain_holder = req_lease_key))
@@ -2811,14 +2650,11 @@ ClaimSlot ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen)))
      /\ ~(state.claim_held[req_lease_key])
      /\ (Cardinality(state.ready_workers) > 0)
      /\ ~((state.drain_active /\ (state.drain_holder = req_lease_key)))
@@ -2828,14 +2664,11 @@ ClaimSlot ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])))
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (state.owner_pending_gen[req_owner_key] > 0)) /\ (state.owner_pending_gen[req_owner_key] <= req_lease_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen <= req_lease_gen)))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     /\ ~((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])))
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (state.owner_pending_gen[proj_owner_key] > 0)) /\ (state.owner_pending_gen[proj_owner_key] <= proj_lease_gen)))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ state.drain_active) /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen <= proj_lease_gen)))
      /\ ~(state.claim_held[req_lease_key])
      /\ ~((Cardinality(state.ready_workers) > 0))
      /\ state' = CanonicalizeState(state, probes, reminders)
@@ -2844,418 +2677,1878 @@ ClaimSlot ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])) /\ (req_lease_gen >= state.owner_pending_gen[req_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen < req_lease_gen)))))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_lease_gen)]], probes, reminders)
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen)))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])) /\ (req_lease_gen >= state.owner_pending_gen[req_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen < req_lease_gen))))))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen)))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen))))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen))))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner]))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])) /\ (req_lease_gen >= [state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)][req_owner_key])) /\ ~((((TRUE /\ (req_drain_holder_owner = req_owner_key)) /\ (ClampMaxDrainGen(req_drain_holder_gen) < req_lease_gen)))))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(req_drain_holder_gen), !.drain_holder = req_drain_holder_key, !.drain_owner = req_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)] EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((TRUE /\ (proj_drain_holder_owner = proj_owner_key)) /\ (ClampMaxDrainGen(proj_drain_holder_gen) < proj_lease_gen)))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ ((([[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(proj_drain_holder_gen)))))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [[state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner]))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])) /\ (req_lease_gen >= [state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)][req_owner_key])) /\ ~((((TRUE /\ (req_drain_holder_owner = req_owner_key)) /\ (ClampMaxDrainGen(req_drain_holder_gen) < req_lease_gen))))))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(req_drain_holder_gen), !.drain_holder = req_drain_holder_key, !.drain_owner = req_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((TRUE /\ (proj_drain_holder_owner = proj_owner_key)) /\ (ClampMaxDrainGen(proj_drain_holder_gen) < proj_lease_gen)))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ ((([[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(proj_drain_holder_gen)))))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [[state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((TRUE /\ (proj_drain_holder_owner = proj_owner_key)) /\ (ClampMaxDrainGen(proj_drain_holder_gen) < proj_lease_gen)))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ ((([[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(proj_drain_holder_gen))))))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner]))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])) /\ (req_lease_gen >= [state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)][req_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen < req_lease_gen)))))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)] EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_lease_gen)]], probes, reminders)
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((TRUE /\ (proj_drain_holder_owner = proj_owner_key)) /\ (ClampMaxDrainGen(proj_drain_holder_gen) < proj_lease_gen)))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ ((([[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(proj_drain_holder_gen))))))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner]))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])) /\ (req_lease_gen >= [state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)][req_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen < req_lease_gen))))))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, reminders)
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((TRUE /\ (proj_drain_holder_owner = proj_owner_key)) /\ (ClampMaxDrainGen(proj_drain_holder_gen) < proj_lease_gen))))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(proj_drain_holder_gen)))))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [[state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((TRUE /\ (proj_drain_holder_owner = proj_owner_key)) /\ (ClampMaxDrainGen(proj_drain_holder_gen) < proj_lease_gen))))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(proj_drain_holder_gen)))))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [[state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ~(((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner])))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])) /\ (req_lease_gen >= state.owner_pending_gen[req_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen < req_lease_gen)))))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_lease_gen)]], probes, reminders)
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((TRUE /\ (proj_drain_holder_owner = proj_owner_key)) /\ (ClampMaxDrainGen(proj_drain_holder_gen) < proj_lease_gen))))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(proj_drain_holder_gen))))))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((TRUE /\ (proj_drain_holder_owner = proj_owner_key)) /\ (ClampMaxDrainGen(proj_drain_holder_gen) < proj_lease_gen))))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(proj_drain_holder_gen))))))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ~(((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner])))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])) /\ (req_lease_gen >= state.owner_pending_gen[req_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen < req_lease_gen))))))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen)))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ ((([[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [[state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen)))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ ((([[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [[state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen)))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ ((([[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen)))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ ((([[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen))))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [[state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen))))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [[state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen))))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen))))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((TRUE /\ (proj_drain_holder_owner = proj_owner_key)) /\ (ClampMaxDrainGen(proj_drain_holder_gen) < proj_lease_gen)))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(proj_drain_holder_gen)))))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((TRUE /\ (proj_drain_holder_owner = proj_owner_key)) /\ (ClampMaxDrainGen(proj_drain_holder_gen) < proj_lease_gen)))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(proj_drain_holder_gen)))))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((TRUE /\ (proj_drain_holder_owner = proj_owner_key)) /\ (ClampMaxDrainGen(proj_drain_holder_gen) < proj_lease_gen)))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(proj_drain_holder_gen))))))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((TRUE /\ (proj_drain_holder_owner = proj_owner_key)) /\ (ClampMaxDrainGen(proj_drain_holder_gen) < proj_lease_gen)))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(proj_drain_holder_gen))))))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((TRUE /\ (proj_drain_holder_owner = proj_owner_key)) /\ (ClampMaxDrainGen(proj_drain_holder_gen) < proj_lease_gen))))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(proj_drain_holder_gen)))))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((TRUE /\ (proj_drain_holder_owner = proj_owner_key)) /\ (ClampMaxDrainGen(proj_drain_holder_gen) < proj_lease_gen))))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(proj_drain_holder_gen)))))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((TRUE /\ (proj_drain_holder_owner = proj_owner_key)) /\ (ClampMaxDrainGen(proj_drain_holder_gen) < proj_lease_gen))))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(proj_drain_holder_gen))))))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((TRUE /\ (proj_drain_holder_owner = proj_owner_key)) /\ (ClampMaxDrainGen(proj_drain_holder_gen) < proj_lease_gen))))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ (proj_drain_holder_owner = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(proj_drain_holder_gen))))))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen)))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen)))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen)))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen)))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen))))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen))))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen))))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen))))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen)))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen)))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen)))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen)))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen))))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen))))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen))))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState(state, probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen))))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])) /\ (req_lease_gen >= state.owner_pending_gen[req_owner_key])) /\ ~((((TRUE /\ ("none" = req_owner_key)) /\ (ClampMaxDrainGen(0) < req_lease_gen)))))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((TRUE /\ ("none" = proj_owner_key)) /\ (ClampMaxDrainGen(0) < proj_lease_gen)))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(0)))))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])) /\ (req_lease_gen >= state.owner_pending_gen[req_owner_key])) /\ ~((((TRUE /\ ("none" = req_owner_key)) /\ (ClampMaxDrainGen(0) < req_lease_gen))))))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED"], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
-     /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])) /\ (req_lease_gen >= state.owner_pending_gen[req_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen < req_lease_gen)))))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_lease_gen)]], probes, reminders)
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((TRUE /\ ("none" = proj_owner_key)) /\ (ClampMaxDrainGen(0) < proj_lease_gen)))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(0)))))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])) /\ (req_lease_gen >= state.owner_pending_gen[req_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen < req_lease_gen))))))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((TRUE /\ ("none" = proj_owner_key)) /\ (ClampMaxDrainGen(0) < proj_lease_gen)))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(0))))))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((TRUE /\ ("none" = proj_owner_key)) /\ (ClampMaxDrainGen(0) < proj_lease_gen)))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(0))))))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((TRUE /\ ("none" = proj_owner_key)) /\ (ClampMaxDrainGen(0) < proj_lease_gen))))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(0)))))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((TRUE /\ ("none" = proj_owner_key)) /\ (ClampMaxDrainGen(0) < proj_lease_gen))))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(0)))))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((TRUE /\ ("none" = proj_owner_key)) /\ (ClampMaxDrainGen(0) < proj_lease_gen))))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(0))))))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED"], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((TRUE /\ ("none" = proj_owner_key)) /\ (ClampMaxDrainGen(0) < proj_lease_gen))))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(0))))))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED"], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen)))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen)))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen)))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen)))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen))))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen))))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen))))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState(state, probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen))))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key])))
-     /\ (((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])) /\ (req_lease_gen >= state.owner_pending_gen[req_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen < req_lease_gen)))))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_lease_gen)]], probes, reminders)
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ~(((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen)))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ~(((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen)))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key])))
-     /\ ~((((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])) /\ (req_lease_gen >= state.owner_pending_gen[req_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen < req_lease_gen))))))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ~(((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen)))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ~(((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ (((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen)))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ~(((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen))))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ~(((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen))))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ~(((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen))))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState(state, probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ~(((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ ~((((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])) /\ ~((((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen < proj_lease_gen))))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((req_owner_key # "") /\ (req_lease_gen > 0))
-     /\ ((~(state.claim_held[req_lease_key]) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])) /\ (req_lease_gen >= state.owner_pending_gen[req_owner_key]))
-     /\ (~(state.claim_held[req_lease_key]) /\ ((((~(state.drain_active) \/ (state.drain_holder # req_lease_key)) \/ (state.drain_owner # req_owner_key)) \/ (state.drain_gen # req_lease_gen))))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(req_lease_gen), !.drain_holder = req_lease_key, !.drain_owner = req_owner_key, !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_owner_key # "") /\ (proj_lease_gen > 0))
+     /\ ((~(state.claim_held[req_lease_key]) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key]))
+     /\ ((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key]))))
+     /\ (~(state.claim_held[req_lease_key]) /\ ((((~(state.drain_active) \/ (state.drain_holder # req_lease_key)) \/ (state.drain_owner # proj_owner_key)) \/ (state.drain_gen # proj_lease_gen))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ (proj_owner_key = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(proj_lease_gen)))))
+     /\ (TRUE /\ ~(state.claim_held[req_lease_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_lease_gen), !.drain_holder = req_lease_key, !.drain_owner = proj_owner_key, !.drain_phase = "RESERVED", !.owner_active_gen = [[state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((req_owner_key # "") /\ (req_lease_gen > 0))
-     /\ ((~(state.claim_held[req_lease_key]) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])) /\ (req_lease_gen >= state.owner_pending_gen[req_owner_key]))
-     /\ ~((~(state.claim_held[req_lease_key]) /\ ((((~(state.drain_active) \/ (state.drain_holder # req_lease_key)) \/ (state.drain_owner # req_owner_key)) \/ (state.drain_gen # req_lease_gen)))))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_lease_gen)]], probes, reminders)
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_owner_key # "") /\ (proj_lease_gen > 0))
+     /\ ((~(state.claim_held[req_lease_key]) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key]))
+     /\ ((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key]))))
+     /\ (~(state.claim_held[req_lease_key]) /\ ((((~(state.drain_active) \/ (state.drain_holder # req_lease_key)) \/ (state.drain_owner # proj_owner_key)) \/ (state.drain_gen # proj_lease_gen))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ (proj_owner_key = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(proj_lease_gen)))))
+     /\ ~((TRUE /\ ~(state.claim_held[req_lease_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_lease_gen), !.drain_holder = req_lease_key, !.drain_owner = proj_owner_key, !.drain_phase = "RESERVED", !.owner_active_gen = [[state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((req_owner_key # "") /\ (req_lease_gen > 0))
-     /\ ~(((~(state.claim_held[req_lease_key]) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])) /\ (req_lease_gen >= state.owner_pending_gen[req_owner_key])))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_owner_key # "") /\ (proj_lease_gen > 0))
+     /\ ((~(state.claim_held[req_lease_key]) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key]))
+     /\ ((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key]))))
+     /\ (~(state.claim_held[req_lease_key]) /\ ((((~(state.drain_active) \/ (state.drain_holder # req_lease_key)) \/ (state.drain_owner # proj_owner_key)) \/ (state.drain_gen # proj_lease_gen))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ (proj_owner_key = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(proj_lease_gen))))))
+     /\ (TRUE /\ ~(state.claim_held[req_lease_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_lease_gen), !.drain_holder = req_lease_key, !.drain_owner = proj_owner_key, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_owner_key # "") /\ (proj_lease_gen > 0))
+     /\ ((~(state.claim_held[req_lease_key]) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key]))
+     /\ ((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key]))))
+     /\ (~(state.claim_held[req_lease_key]) /\ ((((~(state.drain_active) \/ (state.drain_holder # req_lease_key)) \/ (state.drain_owner # proj_owner_key)) \/ (state.drain_gen # proj_lease_gen))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ (proj_owner_key = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(proj_lease_gen))))))
+     /\ ~((TRUE /\ ~(state.claim_held[req_lease_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_lease_gen), !.drain_holder = req_lease_key, !.drain_owner = proj_owner_key, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_owner_key # "") /\ (proj_lease_gen > 0))
+     /\ ((~(state.claim_held[req_lease_key]) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key]))
+     /\ ((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key]))))
+     /\ ~((~(state.claim_held[req_lease_key]) /\ ((((~(state.drain_active) \/ (state.drain_holder # req_lease_key)) \/ (state.drain_owner # proj_owner_key)) \/ (state.drain_gen # proj_lease_gen)))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [[state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_owner_key # "") /\ (proj_lease_gen > 0))
+     /\ ((~(state.claim_held[req_lease_key]) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key]))
+     /\ ((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key]))))
+     /\ ~((~(state.claim_held[req_lease_key]) /\ ((((~(state.drain_active) \/ (state.drain_holder # req_lease_key)) \/ (state.drain_owner # proj_owner_key)) \/ (state.drain_gen # proj_lease_gen)))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [[state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)] EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_owner_key # "") /\ (proj_lease_gen > 0))
+     /\ ((~(state.claim_held[req_lease_key]) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key]))
+     /\ ((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key]))))
+     /\ ~((~(state.claim_held[req_lease_key]) /\ ((((~(state.drain_active) \/ (state.drain_holder # req_lease_key)) \/ (state.drain_owner # proj_owner_key)) \/ (state.drain_gen # proj_lease_gen)))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_owner_key # "") /\ (proj_lease_gen > 0))
+     /\ ((~(state.claim_held[req_lease_key]) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key]))
+     /\ ((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key]))))
+     /\ ~((~(state.claim_held[req_lease_key]) /\ ((((~(state.drain_active) \/ (state.drain_holder # req_lease_key)) \/ (state.drain_owner # proj_owner_key)) \/ (state.drain_gen # proj_lease_gen)))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)][proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_owner_key # "") /\ (proj_lease_gen > 0))
+     /\ ((~(state.claim_held[req_lease_key]) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key]))
+     /\ ~(((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))))
+     /\ (~(state.claim_held[req_lease_key]) /\ ((((~(state.drain_active) \/ (state.drain_holder # req_lease_key)) \/ (state.drain_owner # proj_owner_key)) \/ (state.drain_gen # proj_lease_gen))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ (proj_owner_key = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(proj_lease_gen)))))
+     /\ (TRUE /\ ~(state.claim_held[req_lease_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_lease_gen), !.drain_holder = req_lease_key, !.drain_owner = proj_owner_key, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_owner_key # "") /\ (proj_lease_gen > 0))
+     /\ ((~(state.claim_held[req_lease_key]) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key]))
+     /\ ~(((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))))
+     /\ (~(state.claim_held[req_lease_key]) /\ ((((~(state.drain_active) \/ (state.drain_holder # req_lease_key)) \/ (state.drain_owner # proj_owner_key)) \/ (state.drain_gen # proj_lease_gen))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ (proj_owner_key = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(proj_lease_gen)))))
+     /\ ~((TRUE /\ ~(state.claim_held[req_lease_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_lease_gen), !.drain_holder = req_lease_key, !.drain_owner = proj_owner_key, !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_owner_key # "") /\ (proj_lease_gen > 0))
+     /\ ((~(state.claim_held[req_lease_key]) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key]))
+     /\ ~(((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))))
+     /\ (~(state.claim_held[req_lease_key]) /\ ((((~(state.drain_active) \/ (state.drain_holder # req_lease_key)) \/ (state.drain_owner # proj_owner_key)) \/ (state.drain_gen # proj_lease_gen))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ (proj_owner_key = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(proj_lease_gen))))))
+     /\ (TRUE /\ ~(state.claim_held[req_lease_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_lease_gen), !.drain_holder = req_lease_key, !.drain_owner = proj_owner_key, !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_owner_key # "") /\ (proj_lease_gen > 0))
+     /\ ((~(state.claim_held[req_lease_key]) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key]))
+     /\ ~(((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))))
+     /\ (~(state.claim_held[req_lease_key]) /\ ((((~(state.drain_active) \/ (state.drain_holder # req_lease_key)) \/ (state.drain_owner # proj_owner_key)) \/ (state.drain_gen # proj_lease_gen))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((TRUE /\ (proj_owner_key = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(proj_lease_gen))))))
+     /\ ~((TRUE /\ ~(state.claim_held[req_lease_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_lease_gen), !.drain_holder = req_lease_key, !.drain_owner = proj_owner_key, !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_owner_key # "") /\ (proj_lease_gen > 0))
+     /\ ((~(state.claim_held[req_lease_key]) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key]))
+     /\ ~(((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))))
+     /\ ~((~(state.claim_held[req_lease_key]) /\ ((((~(state.drain_active) \/ (state.drain_holder # req_lease_key)) \/ (state.drain_owner # proj_owner_key)) \/ (state.drain_gen # proj_lease_gen)))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_owner_key # "") /\ (proj_lease_gen > 0))
+     /\ ((~(state.claim_held[req_lease_key]) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key]))
+     /\ ~(((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))))
+     /\ ~((~(state.claim_held[req_lease_key]) /\ ((((~(state.drain_active) \/ (state.drain_holder # req_lease_key)) \/ (state.drain_owner # proj_owner_key)) \/ (state.drain_gen # proj_lease_gen)))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_owner_key # "") /\ (proj_lease_gen > 0))
+     /\ ((~(state.claim_held[req_lease_key]) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key]))
+     /\ ~(((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))))
+     /\ ~((~(state.claim_held[req_lease_key]) /\ ((((~(state.drain_active) \/ (state.drain_holder # req_lease_key)) \/ (state.drain_owner # proj_owner_key)) \/ (state.drain_gen # proj_lease_gen)))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_owner_key # "") /\ (proj_lease_gen > 0))
+     /\ ((~(state.claim_held[req_lease_key]) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key]))
+     /\ ~(((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))))
+     /\ ~((~(state.claim_held[req_lease_key]) /\ ((((~(state.drain_active) \/ (state.drain_holder # req_lease_key)) \/ (state.drain_owner # proj_owner_key)) \/ (state.drain_gen # proj_lease_gen)))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_owner_key # "") /\ (proj_lease_gen > 0))
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_owner_key # "") /\ (proj_lease_gen > 0))
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_owner_key # "") /\ (proj_lease_gen > 0))
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState(state, probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ((proj_owner_key # "") /\ (proj_lease_gen > 0))
+     /\ ~(((~(state.claim_held[req_lease_key]) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((req_owner_key # "") /\ (req_lease_gen > 0)))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ~(((proj_owner_key # "") /\ (proj_lease_gen > 0)))
      /\ (~(state.claim_held[req_lease_key]) /\ ((((~(state.drain_active) \/ (state.drain_holder # req_lease_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(0)))))
+     /\ (TRUE /\ ~(state.claim_held[req_lease_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_lease_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ~(((proj_owner_key # "") /\ (proj_lease_gen > 0)))
+     /\ (~(state.claim_held[req_lease_key]) /\ ((((~(state.drain_active) \/ (state.drain_holder # req_lease_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(0)))))
+     /\ ~((TRUE /\ ~(state.claim_held[req_lease_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_lease_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ~(((proj_owner_key # "") /\ (proj_lease_gen > 0)))
+     /\ (~(state.claim_held[req_lease_key]) /\ ((((~(state.drain_active) \/ (state.drain_holder # req_lease_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(0))))))
+     /\ (TRUE /\ ~(state.claim_held[req_lease_key]))
      /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_lease_key, !.drain_owner = "none", !.drain_phase = "RESERVED"], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((req_owner_key # "") /\ (req_lease_gen > 0)))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ~(((proj_owner_key # "") /\ (proj_lease_gen > 0)))
+     /\ (~(state.claim_held[req_lease_key]) /\ ((((~(state.drain_active) \/ (state.drain_holder # req_lease_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((TRUE /\ ("none" = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(0))))))
+     /\ ~((TRUE /\ ~(state.claim_held[req_lease_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_lease_key, !.drain_owner = "none", !.drain_phase = "RESERVED"], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ~(((proj_owner_key # "") /\ (proj_lease_gen > 0)))
      /\ ~((~(state.claim_held[req_lease_key]) /\ ((((~(state.drain_active) \/ (state.drain_holder # req_lease_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ~(((proj_owner_key # "") /\ (proj_lease_gen > 0)))
+     /\ ~((~(state.claim_held[req_lease_key]) /\ ((((~(state.drain_active) \/ (state.drain_holder # req_lease_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ~(((proj_owner_key # "") /\ (proj_lease_gen > 0)))
+     /\ ~((~(state.claim_held[req_lease_key]) /\ ((((~(state.drain_active) \/ (state.drain_holder # req_lease_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState(state, probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ~(((proj_owner_key # "") /\ (proj_lease_gen > 0)))
+     /\ ~((~(state.claim_held[req_lease_key]) /\ ((((~(state.drain_active) \/ (state.drain_holder # req_lease_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
      /\ state.drain_active
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])) /\ (req_lease_gen >= state.owner_pending_gen[req_owner_key]))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_lease_gen)]], probes, reminders)
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key]))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((FALSE /\ ("none" = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(0)))))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
      /\ state.drain_active
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])) /\ (req_lease_gen >= state.owner_pending_gen[req_owner_key])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key]))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((FALSE /\ ("none" = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(0))))))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ state.drain_active
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((FALSE /\ ("none" = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(0)))))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ state.drain_active
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((FALSE /\ ("none" = proj_owner_key)))) \/ (proj_owner_active_gen < ClampMaxDrainGen(0))))))
      /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE"], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
      /\ ~(state.drain_active)
-     /\ ((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])) /\ (req_lease_gen >= state.owner_pending_gen[req_owner_key]))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_lease_gen)]], probes, reminders)
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key]))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
      /\ ~(state.drain_active)
-     /\ ~(((((req_owner_key # "") /\ (req_lease_gen > 0)) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])) /\ (req_lease_gen >= state.owner_pending_gen[req_owner_key])))
+     /\ ((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key]))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ ((([state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key] = 0) \/ (proj_owner_active_gen < [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)][proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_lease_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ~(state.drain_active)
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])))
+     /\ (((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen))))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_owner_active_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_lease_gen \in 0..MaxLeaseGen :
+     \E proj_owner_active_gen \in 0..MaxOwnerActiveGen :
+     /\ ~(state.drain_active)
+     /\ ~(((((proj_owner_key # "") /\ (proj_lease_gen > 0)) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key])))
+     /\ ~((((((proj_owner_key # "") /\ (proj_owner_active_gen > 0)) /\ (proj_owner_active_gen > state.owner_active_gen[proj_owner_key])) /\ (((state.owner_pending_gen[proj_owner_key] = 0) \/ (proj_owner_active_gen < state.owner_pending_gen[proj_owner_key])))) /\ ((~(((state.drain_active /\ (state.drain_owner = proj_owner_key)))) \/ (proj_owner_active_gen < state.drain_gen)))))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner]))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(req_drain_holder_gen), !.drain_holder = req_drain_holder_key, !.drain_owner = req_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner]))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen)))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, reminders)
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ~(((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner])))
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState(state, probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED"], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED"], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED"], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState(state, probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key])))
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     /\ ~(((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState(state, probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     /\ ~(((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ state.drain_active
      /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE"], probes, reminders)
      /\ probes' = probes
@@ -3263,11 +4556,6 @@ ClaimSlot ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ~(state.drain_active)
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
@@ -3275,11 +4563,6 @@ ClaimSlot ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ (state.drain_active /\ (state.drain_holder = req_lease_key))
      /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE"], probes, reminders)
      /\ probes' = probes
@@ -3287,11 +4570,6 @@ ClaimSlot ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ~((state.drain_active /\ (state.drain_holder = req_lease_key)))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
@@ -3299,22 +4577,12 @@ ClaimSlot ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_lease_gen \in 0..MaxLeaseGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
@@ -3323,778 +4591,456 @@ ClaimSlot ==
 
 ReleaseSlot ==
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((req_owner_key # "") /\ (req_remaining_active_gen < state.owner_active_gen[req_owner_key]))
-     /\ (req_remaining_active_gen = 0)
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = "none"], !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(0)]], probes, reminders)
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_active_gen \in 0..MaxRemainingActiveGen :
+     /\ ((proj_owner_key # "") /\ (proj_remaining_active_gen < state.owner_active_gen[proj_owner_key]))
+     /\ (proj_remaining_active_gen = 0)
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = "none"], !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((req_owner_key # "") /\ (req_remaining_active_gen < state.owner_active_gen[req_owner_key]))
-     /\ ~((req_remaining_active_gen = 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = "none"], !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_remaining_active_gen)]], probes, reminders)
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_active_gen \in 0..MaxRemainingActiveGen :
+     /\ ((proj_owner_key # "") /\ (proj_remaining_active_gen < state.owner_active_gen[proj_owner_key]))
+     /\ ~((proj_remaining_active_gen = 0))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = "none"], !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_remaining_active_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((req_owner_key # "") /\ (req_remaining_active_gen < state.owner_active_gen[req_owner_key])))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_active_gen \in 0..MaxRemainingActiveGen :
+     /\ ~(((proj_owner_key # "") /\ (proj_remaining_active_gen < state.owner_active_gen[proj_owner_key])))
      /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = "none"]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
      /\ (state.drain_active /\ (state.drain_holder = req_lease_key))
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ (req_remaining_pending_gen = 0)
-     /\ ((FALSE /\ ("none" = req_owner_key)) /\ (ClampMaxDrainGen(0) > req_remaining_pending_gen))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ (((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key]))))
+     /\ (proj_remaining_pending_gen = 0)
+     /\ ((FALSE /\ ("none" = proj_owner_key)) /\ (ClampMaxDrainGen(0) > proj_remaining_pending_gen))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
      /\ (state.drain_active /\ (state.drain_holder = req_lease_key))
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ (req_remaining_pending_gen = 0)
-     /\ ~(((FALSE /\ ("none" = req_owner_key)) /\ (ClampMaxDrainGen(0) > req_remaining_pending_gen)))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ (((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key]))))
+     /\ (proj_remaining_pending_gen = 0)
+     /\ ~(((FALSE /\ ("none" = proj_owner_key)) /\ (ClampMaxDrainGen(0) > proj_remaining_pending_gen)))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
      /\ (state.drain_active /\ (state.drain_holder = req_lease_key))
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ ~((req_remaining_pending_gen = 0))
-     /\ ((FALSE /\ ("none" = req_owner_key)) /\ (ClampMaxDrainGen(0) > req_remaining_pending_gen))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_remaining_pending_gen)]], probes, reminders)
+     /\ (((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key]))))
+     /\ ~((proj_remaining_pending_gen = 0))
+     /\ ((FALSE /\ ("none" = proj_owner_key)) /\ (ClampMaxDrainGen(0) > proj_remaining_pending_gen))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_remaining_pending_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
      /\ (state.drain_active /\ (state.drain_holder = req_lease_key))
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ ~((req_remaining_pending_gen = 0))
-     /\ ~(((FALSE /\ ("none" = req_owner_key)) /\ (ClampMaxDrainGen(0) > req_remaining_pending_gen)))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_remaining_pending_gen)]], probes, reminders)
+     /\ (((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key]))))
+     /\ ~((proj_remaining_pending_gen = 0))
+     /\ ~(((FALSE /\ ("none" = proj_owner_key)) /\ (ClampMaxDrainGen(0) > proj_remaining_pending_gen)))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_remaining_pending_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
      /\ (state.drain_active /\ (state.drain_holder = req_lease_key))
-     /\ ~((((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key])))))
+     /\ ~((((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key])))))
      /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE"], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
      /\ ~((state.drain_active /\ (state.drain_holder = req_lease_key)))
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ (req_remaining_pending_gen = 0)
-     /\ ((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ (((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key]))))
+     /\ (proj_remaining_pending_gen = 0)
+     /\ ((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen > proj_remaining_pending_gen))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
      /\ ~((state.drain_active /\ (state.drain_holder = req_lease_key)))
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ (req_remaining_pending_gen = 0)
-     /\ ~(((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen)))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     /\ (((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key]))))
+     /\ (proj_remaining_pending_gen = 0)
+     /\ ~(((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen > proj_remaining_pending_gen)))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
      /\ ~((state.drain_active /\ (state.drain_holder = req_lease_key)))
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ ~((req_remaining_pending_gen = 0))
-     /\ ((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_remaining_pending_gen)]], probes, reminders)
+     /\ (((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key]))))
+     /\ ~((proj_remaining_pending_gen = 0))
+     /\ ((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen > proj_remaining_pending_gen))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_remaining_pending_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
      /\ ~((state.drain_active /\ (state.drain_holder = req_lease_key)))
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ ~((req_remaining_pending_gen = 0))
-     /\ ~(((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen)))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_remaining_pending_gen)]], probes, reminders)
+     /\ (((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key]))))
+     /\ ~((proj_remaining_pending_gen = 0))
+     /\ ~(((state.drain_active /\ (state.drain_owner = proj_owner_key)) /\ (state.drain_gen > proj_remaining_pending_gen)))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_remaining_pending_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
      /\ ~((state.drain_active /\ (state.drain_holder = req_lease_key)))
-     /\ ~((((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key])))))
+     /\ ~((((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key])))))
      /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ (req_remaining_pending_gen = 0)
-     /\ ((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner]))
-     /\ (((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # req_drain_holder_owner)) \/ (ClampMaxDrainGen(0) # req_drain_holder_gen))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(req_drain_holder_gen), !.drain_holder = req_drain_holder_key, !.drain_owner = req_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)] EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]}))
-     /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]})
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ (req_remaining_pending_gen = 0)
-     /\ ((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner]))
-     /\ ~((((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # req_drain_holder_owner)) \/ (ClampMaxDrainGen(0) # req_drain_holder_gen)))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)] EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ (req_remaining_pending_gen = 0)
-     /\ ((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ~(((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner])))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ (req_remaining_pending_gen = 0)
-     /\ ((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ (((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # "none")) \/ (ClampMaxDrainGen(0) # 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]}))
-     /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]})
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ (req_remaining_pending_gen = 0)
-     /\ ((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ ~((((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # "none")) \/ (ClampMaxDrainGen(0) # 0)))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ (req_remaining_pending_gen = 0)
-     /\ ((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen))
-     /\ ~(((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key])))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ (req_remaining_pending_gen = 0)
-     /\ ~(((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner]))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(req_drain_holder_gen), !.drain_holder = req_drain_holder_key, !.drain_owner = req_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)] EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ (((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key]))))
+     /\ (proj_remaining_pending_gen = 0)
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)][proj_drain_holder_owner]))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)] EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ (req_remaining_pending_gen = 0)
-     /\ ~(((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner]))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen)))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)] EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, reminders)
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ (((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key]))))
+     /\ (proj_remaining_pending_gen = 0)
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)][proj_drain_holder_owner]))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)] EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ (req_remaining_pending_gen = 0)
-     /\ ~(((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ~(((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)][req_drain_holder_owner])))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ (((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key]))))
+     /\ (proj_remaining_pending_gen = 0)
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)][proj_drain_holder_owner])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ (req_remaining_pending_gen = 0)
-     /\ ~(((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ (((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key]))))
+     /\ (proj_remaining_pending_gen = 0)
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ (req_remaining_pending_gen = 0)
-     /\ ~(((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ (((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key]))))
+     /\ (proj_remaining_pending_gen = 0)
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ (req_remaining_pending_gen = 0)
-     /\ ~(((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen)))
-     /\ ~(((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key])))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     /\ (((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key]))))
+     /\ (proj_remaining_pending_gen = 0)
+     /\ ~(((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ ~((req_remaining_pending_gen = 0))
-     /\ ((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_remaining_pending_gen)][req_drain_holder_owner]))
-     /\ (((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # req_drain_holder_owner)) \/ (ClampMaxDrainGen(0) # req_drain_holder_gen))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(req_drain_holder_gen), !.drain_holder = req_drain_holder_key, !.drain_owner = req_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_remaining_pending_gen)] EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]}))
-     /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]})
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ ~((req_remaining_pending_gen = 0))
-     /\ ((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_remaining_pending_gen)][req_drain_holder_owner]))
-     /\ ~((((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # req_drain_holder_owner)) \/ (ClampMaxDrainGen(0) # req_drain_holder_gen)))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_remaining_pending_gen)] EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ ~((req_remaining_pending_gen = 0))
-     /\ ((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ~(((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_remaining_pending_gen)][req_drain_holder_owner])))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_remaining_pending_gen)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ ~((req_remaining_pending_gen = 0))
-     /\ ((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ (((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # "none")) \/ (ClampMaxDrainGen(0) # 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_remaining_pending_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]}))
-     /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((ClampMaxDrainEpoch((state.drain_epoch + 1)) + 1))]})
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ ~((req_remaining_pending_gen = 0))
-     /\ ((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ ~((((~(FALSE) \/ ("none" # req_drain_holder_key)) \/ ("none" # "none")) \/ (ClampMaxDrainGen(0) # 0)))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_remaining_pending_gen)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ ~((req_remaining_pending_gen = 0))
-     /\ ((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen))
-     /\ ~(((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key])))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_remaining_pending_gen)]], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ ~((req_remaining_pending_gen = 0))
-     /\ ~(((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_remaining_pending_gen)][req_drain_holder_owner]))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(req_drain_holder_gen), !.drain_holder = req_drain_holder_key, !.drain_owner = req_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_remaining_pending_gen)] EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ (((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key]))))
+     /\ ~((proj_remaining_pending_gen = 0))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_remaining_pending_gen)][proj_drain_holder_owner]))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_remaining_pending_gen)] EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ ~((req_remaining_pending_gen = 0))
-     /\ ~(((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_remaining_pending_gen)][req_drain_holder_owner]))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen)))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_remaining_pending_gen)] EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, reminders)
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ (((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key]))))
+     /\ ~((proj_remaining_pending_gen = 0))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_remaining_pending_gen)][proj_drain_holder_owner]))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [[state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_remaining_pending_gen)] EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ ~((req_remaining_pending_gen = 0))
-     /\ ~(((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ~(((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_remaining_pending_gen)][req_drain_holder_owner])))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_remaining_pending_gen)]], probes, reminders)
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ (((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key]))))
+     /\ ~((proj_remaining_pending_gen = 0))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_remaining_pending_gen)][proj_drain_holder_owner])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_remaining_pending_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ ~((req_remaining_pending_gen = 0))
-     /\ ~(((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_remaining_pending_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ (((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key]))))
+     /\ ~((proj_remaining_pending_gen = 0))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_remaining_pending_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ ~((req_remaining_pending_gen = 0))
-     /\ ~(((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen)))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_remaining_pending_gen)]], probes, reminders)
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ (((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key]))))
+     /\ ~((proj_remaining_pending_gen = 0))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_remaining_pending_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ (((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key]))))
-     /\ ~((req_remaining_pending_gen = 0))
-     /\ ~(((state.drain_active /\ (state.drain_owner = req_owner_key)) /\ (state.drain_gen > req_remaining_pending_gen)))
-     /\ ~(((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key])))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(req_remaining_pending_gen)]], probes, reminders)
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     /\ (((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key]))))
+     /\ ~((proj_remaining_pending_gen = 0))
+     /\ ~(((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(proj_remaining_pending_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~((((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key])))))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner]))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(req_drain_holder_gen), !.drain_holder = req_drain_holder_key, !.drain_owner = req_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~((((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key])))))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~((((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key])))))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner]))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # req_drain_holder_owner)) \/ (state.drain_gen # req_drain_holder_gen)))
-     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![req_drain_holder_owner] = ClampMaxOwnerPendingGen(req_drain_holder_gen)]], probes, reminders)
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~((((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key])))))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # proj_drain_holder_owner)) \/ (state.drain_gen # proj_drain_holder_gen)))
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~((((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key])))))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0))
-     /\ ~(((req_drain_holder_gen > state.owner_active_gen[req_drain_holder_owner]) /\ (req_drain_holder_gen >= state.owner_pending_gen[req_drain_holder_owner])))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~((((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key])))))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~((((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key])))))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ (((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = req_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED"], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~((((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key])))))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED"], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~((((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key])))))
-     /\ ((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key]))
-     /\ ~(((req_drain_holder_owner # "") /\ (req_drain_holder_gen > 0)))
-     /\ ~((((~(state.drain_active) \/ (state.drain_holder # req_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~((((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key])))))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((((~(state.drain_active) \/ (state.drain_holder # proj_drain_holder_key)) \/ (state.drain_owner # "none")) \/ (state.drain_gen # 0)))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~((((req_owner_key # "") /\ (req_remaining_pending_gen < state.owner_pending_gen[req_owner_key])) /\ (((req_remaining_pending_gen = 0) \/ (req_remaining_pending_gen > state.owner_active_gen[req_owner_key])))))
-     /\ ~(((req_drain_holder_key # "") /\ ~(state.claim_held[req_drain_holder_key])))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_pending_gen \in 0..MaxRemainingPendingGen :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     /\ ~((((proj_owner_key # "") /\ (proj_remaining_pending_gen < state.owner_pending_gen[proj_owner_key])) /\ (((proj_remaining_pending_gen = 0) \/ (proj_remaining_pending_gen > state.owner_active_gen[proj_owner_key])))))
+     /\ ~(((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key])))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((req_owner_key # "") /\ (req_remaining_active_gen < state.owner_active_gen[req_owner_key]))
-     /\ (req_remaining_active_gen = 0)
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = "none"], !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(0)]], probes, reminders)
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_active_gen \in 0..MaxRemainingActiveGen :
+     /\ ((proj_owner_key # "") /\ (proj_remaining_active_gen < state.owner_active_gen[proj_owner_key]))
+     /\ (proj_remaining_active_gen = 0)
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = "none"], !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(0)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ((req_owner_key # "") /\ (req_remaining_active_gen < state.owner_active_gen[req_owner_key]))
-     /\ ~((req_remaining_active_gen = 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = "none"], !.owner_active_gen = [state.owner_active_gen EXCEPT ![req_owner_key] = ClampMaxOwnerActiveGen(req_remaining_active_gen)]], probes, reminders)
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_active_gen \in 0..MaxRemainingActiveGen :
+     /\ ((proj_owner_key # "") /\ (proj_remaining_active_gen < state.owner_active_gen[proj_owner_key]))
+     /\ ~((proj_remaining_active_gen = 0))
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = "none"], !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(proj_remaining_active_gen)]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
-     /\ ~(((req_owner_key # "") /\ (req_remaining_active_gen < state.owner_active_gen[req_owner_key])))
+     \E proj_owner_key \in OwnerKeys :
+     \E proj_remaining_active_gen \in 0..MaxRemainingActiveGen :
+     /\ ~(((proj_owner_key # "") /\ (proj_remaining_active_gen < state.owner_active_gen[proj_owner_key])))
      /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = "none"]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ (req_lease_key # "")
      /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE]], probes, reminders)
      /\ probes' = probes
@@ -4102,12 +5048,6 @@ ReleaseSlot ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     \E req_owner_key \in OwnerKeys :
-     \E req_remaining_active_gen \in 0..MaxRemainingActiveGen :
-     \E req_remaining_pending_gen \in 0..MaxRemainingPendingGen :
-     \E req_drain_holder_key \in DrainHolderKeys :
-     \E req_drain_holder_owner \in DrainHolderOwners :
-     \E req_drain_holder_gen \in 0..MaxDrainHolderGen :
      /\ ~((req_lease_key # ""))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
@@ -4117,18 +5057,318 @@ ReleaseSlot ==
 
 UpdateTaints ==
   \/ \E req_process_id \in ProcessIDs :
+     \E proj_drain_cleared \in BOOLEAN :
+     /\ (proj_drain_cleared /\ state.drain_active)
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.worker_tainted = [state.worker_tainted EXCEPT ![req_process_id] = TRUE]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_process_id \in ProcessIDs :
+     \E proj_drain_cleared \in BOOLEAN :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~((proj_drain_cleared /\ state.drain_active))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)], !.worker_tainted = [state.worker_tainted EXCEPT ![req_process_id] = TRUE]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_process_id \in ProcessIDs :
+     \E proj_drain_cleared \in BOOLEAN :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~((proj_drain_cleared /\ state.drain_active))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)], !.worker_tainted = [state.worker_tainted EXCEPT ![req_process_id] = TRUE]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_process_id \in ProcessIDs :
+     \E proj_drain_cleared \in BOOLEAN :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~((proj_drain_cleared /\ state.drain_active))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.worker_tainted = [state.worker_tainted EXCEPT ![req_process_id] = TRUE]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_process_id \in ProcessIDs :
+     \E proj_drain_cleared \in BOOLEAN :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~((proj_drain_cleared /\ state.drain_active))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
      /\ state' = CanonicalizeState([state EXCEPT !.worker_tainted = [state.worker_tainted EXCEPT ![req_process_id] = TRUE]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_process_id \in ProcessIDs :
+     \E proj_drain_cleared \in BOOLEAN :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~((proj_drain_cleared /\ state.drain_active))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.worker_tainted = [state.worker_tainted EXCEPT ![req_process_id] = TRUE]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_process_id \in ProcessIDs :
+     \E proj_drain_cleared \in BOOLEAN :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~((proj_drain_cleared /\ state.drain_active))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.worker_tainted = [state.worker_tainted EXCEPT ![req_process_id] = TRUE]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_process_id \in ProcessIDs :
+     \E proj_drain_cleared \in BOOLEAN :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     /\ ~((proj_drain_cleared /\ state.drain_active))
+     /\ ~(((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.worker_tainted = [state.worker_tainted EXCEPT ![req_process_id] = TRUE]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_process_id \in ProcessIDs :
+     \E proj_drain_cleared \in BOOLEAN :
+     /\ (proj_drain_cleared /\ state.drain_active)
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.worker_tainted = [state.worker_tainted EXCEPT ![req_process_id] = FALSE]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_process_id \in ProcessIDs :
+     \E proj_drain_cleared \in BOOLEAN :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~((proj_drain_cleared /\ state.drain_active))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)], !.worker_tainted = [state.worker_tainted EXCEPT ![req_process_id] = FALSE]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_process_id \in ProcessIDs :
+     \E proj_drain_cleared \in BOOLEAN :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~((proj_drain_cleared /\ state.drain_active))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)], !.worker_tainted = [state.worker_tainted EXCEPT ![req_process_id] = FALSE]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_process_id \in ProcessIDs :
+     \E proj_drain_cleared \in BOOLEAN :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~((proj_drain_cleared /\ state.drain_active))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState([state EXCEPT !.worker_tainted = [state.worker_tainted EXCEPT ![req_process_id] = FALSE]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_process_id \in ProcessIDs :
+     \E proj_drain_cleared \in BOOLEAN :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~((proj_drain_cleared /\ state.drain_active))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
      /\ state' = CanonicalizeState([state EXCEPT !.worker_tainted = [state.worker_tainted EXCEPT ![req_process_id] = FALSE]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_process_id \in ProcessIDs :
+     \E proj_drain_cleared \in BOOLEAN :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~((proj_drain_cleared /\ state.drain_active))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.worker_tainted = [state.worker_tainted EXCEPT ![req_process_id] = FALSE]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_process_id \in ProcessIDs :
+     \E proj_drain_cleared \in BOOLEAN :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~((proj_drain_cleared /\ state.drain_active))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED", !.worker_tainted = [state.worker_tainted EXCEPT ![req_process_id] = FALSE]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_process_id \in ProcessIDs :
+     \E proj_drain_cleared \in BOOLEAN :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     /\ ~((proj_drain_cleared /\ state.drain_active))
+     /\ ~(((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.worker_tainted = [state.worker_tainted EXCEPT ![req_process_id] = FALSE]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_process_id \in ProcessIDs :
+     \E proj_drain_cleared \in BOOLEAN :
+     /\ (proj_drain_cleared /\ state.drain_active)
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE"], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_process_id \in ProcessIDs :
+     \E proj_drain_cleared \in BOOLEAN :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~((proj_drain_cleared /\ state.drain_active))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_process_id \in ProcessIDs :
+     \E proj_drain_cleared \in BOOLEAN :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~((proj_drain_cleared /\ state.drain_active))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner]))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(proj_drain_holder_gen), !.drain_holder = proj_drain_holder_key, !.drain_owner = proj_drain_holder_owner, !.drain_phase = "RESERVED", !.owner_pending_gen = [state.owner_pending_gen EXCEPT ![proj_drain_holder_owner] = ClampMaxOwnerPendingGen(proj_drain_holder_gen)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_process_id \in ProcessIDs :
+     \E proj_drain_cleared \in BOOLEAN :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~((proj_drain_cleared /\ state.drain_active))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ (state.drain_active /\ ~(state.claim_held[state.drain_holder]))
+     /\ state' = CanonicalizeState(state, probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> state.drain_epoch]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_process_id \in ProcessIDs :
+     \E proj_drain_cleared \in BOOLEAN :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~((proj_drain_cleared /\ state.drain_active))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0))
+     /\ ~(((proj_drain_holder_gen > state.owner_active_gen[proj_drain_holder_owner]) /\ (proj_drain_holder_gen >= state.owner_pending_gen[proj_drain_holder_owner])))
+     /\ ~((state.drain_active /\ ~(state.claim_held[state.drain_holder])))
+     /\ state' = CanonicalizeState(state, probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_process_id \in ProcessIDs :
+     \E proj_drain_cleared \in BOOLEAN :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~((proj_drain_cleared /\ state.drain_active))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ (TRUE /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED"], probes, (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "process-liveness-probe", epoch |-> ClampMaxDrainEpoch((state.drain_epoch + 1))]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_process_id \in ProcessIDs :
+     \E proj_drain_cleared \in BOOLEAN :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     \E proj_drain_holder_owner \in DrainHolderOwners :
+     \E proj_drain_holder_gen \in 0..MaxDrainHolderGen :
+     /\ ~((proj_drain_cleared /\ state.drain_active))
+     /\ ((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key]))
+     /\ ~(((proj_drain_holder_owner # "") /\ (proj_drain_holder_gen > 0)))
+     /\ ~((TRUE /\ ~(state.claim_held[proj_drain_holder_key])))
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = TRUE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = proj_drain_holder_key, !.drain_owner = "none", !.drain_phase = "RESERVED"], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_process_id \in ProcessIDs :
+     \E proj_drain_cleared \in BOOLEAN :
+     \E proj_drain_holder_key \in DrainHolderKeys :
+     /\ ~((proj_drain_cleared /\ state.drain_active))
+     /\ ~(((proj_drain_holder_key # "") /\ ~(state.claim_held[proj_drain_holder_key])))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
@@ -4136,41 +5376,51 @@ UpdateTaints ==
      /\ UNCHANGED network
 
 ReportProbeResults ==
-  \/ /\ (Cardinality(state.suspect_workers) > 0)
-     /\ (0 < state.worker_max_slots[CHOOSE x \in state.suspect_workers : TRUE])
-     /\ state' = CanonicalizeState([state EXCEPT !.ready_workers = (state.ready_workers \cup {CHOOSE x \in state.suspect_workers : TRUE}), !.suspect_workers = (state.suspect_workers \ {CHOOSE x \in state.suspect_workers : TRUE}), !.worker_status = [state.worker_status EXCEPT ![CHOOSE x \in state.suspect_workers : TRUE] = "HEALTHY"]], probes, reminders)
+  \/ \E proj_worker_id \in Workers :
+     /\ ((proj_worker_id \in state.suspect_workers) /\ (0 < state.worker_max_slots[proj_worker_id]))
+     /\ state' = CanonicalizeState([state EXCEPT !.ready_workers = (state.ready_workers \cup {proj_worker_id}), !.suspect_workers = (state.suspect_workers \ {proj_worker_id}), !.worker_status = [state.worker_status EXCEPT ![proj_worker_id] = "HEALTHY"]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
-  \/ /\ (Cardinality(state.suspect_workers) > 0)
-     /\ ~((0 < state.worker_max_slots[CHOOSE x \in state.suspect_workers : TRUE]))
+  \/ \E proj_worker_id \in Workers :
+     /\ ~(((proj_worker_id \in state.suspect_workers) /\ (0 < state.worker_max_slots[proj_worker_id])))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
-  \/ /\ ~((Cardinality(state.suspect_workers) > 0))
-     /\ state' = CanonicalizeState(state, probes, reminders)
+  \/ \E proj_worker_id \in Workers :
+     \E proj_drain_cleared \in BOOLEAN :
+     /\ (proj_worker_id \in state.suspect_workers)
+     /\ (proj_drain_cleared /\ state.drain_active)
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.ready_workers = (state.ready_workers \ {proj_worker_id}), !.suspect_workers = (state.suspect_workers \ {proj_worker_id}), !.worker_slots = [state.worker_slots EXCEPT ![proj_worker_id] = ClampMaxWorkerSlots(0)], !.worker_status = [state.worker_status EXCEPT ![proj_worker_id] = "DEAD"]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
-  \/ /\ (Cardinality(state.suspect_workers) > 0)
-     /\ state.drain_active
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.ready_workers = (state.ready_workers \ {CHOOSE x \in state.suspect_workers : TRUE}), !.suspect_workers = (state.suspect_workers \ {CHOOSE x \in state.suspect_workers : TRUE}), !.worker_slots = [state.worker_slots EXCEPT ![CHOOSE x \in state.suspect_workers : TRUE] = ClampMaxWorkerSlots(0)], !.worker_status = [state.worker_status EXCEPT ![CHOOSE x \in state.suspect_workers : TRUE] = "DEAD"]], probes, reminders)
+  \/ \E proj_worker_id \in Workers :
+     \E proj_drain_cleared \in BOOLEAN :
+     /\ (proj_worker_id \in state.suspect_workers)
+     /\ ~((proj_drain_cleared /\ state.drain_active))
+     /\ state' = CanonicalizeState([state EXCEPT !.ready_workers = (state.ready_workers \ {proj_worker_id}), !.suspect_workers = (state.suspect_workers \ {proj_worker_id}), !.worker_slots = [state.worker_slots EXCEPT ![proj_worker_id] = ClampMaxWorkerSlots(0)], !.worker_status = [state.worker_status EXCEPT ![proj_worker_id] = "DEAD"]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
-  \/ /\ (Cardinality(state.suspect_workers) > 0)
-     /\ ~(state.drain_active)
-     /\ state' = CanonicalizeState([state EXCEPT !.ready_workers = (state.ready_workers \ {CHOOSE x \in state.suspect_workers : TRUE}), !.suspect_workers = (state.suspect_workers \ {CHOOSE x \in state.suspect_workers : TRUE}), !.worker_slots = [state.worker_slots EXCEPT ![CHOOSE x \in state.suspect_workers : TRUE] = ClampMaxWorkerSlots(0)], !.worker_status = [state.worker_status EXCEPT ![CHOOSE x \in state.suspect_workers : TRUE] = "DEAD"]], probes, reminders)
+  \/ \E proj_worker_id \in Workers :
+     \E proj_drain_cleared \in BOOLEAN :
+     /\ ~((proj_worker_id \in state.suspect_workers))
+     /\ (proj_drain_cleared /\ state.drain_active)
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE"], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
-  \/ /\ ~((Cardinality(state.suspect_workers) > 0))
+  \/ \E proj_worker_id \in Workers :
+     \E proj_drain_cleared \in BOOLEAN :
+     /\ ~((proj_worker_id \in state.suspect_workers))
+     /\ ~((proj_drain_cleared /\ state.drain_active))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
@@ -4182,19 +5432,65 @@ ReportProbeResults ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
 
-LivenessSweep ==
+LivenessSweep_Branch0 ==
   \/ \E req \in {r \in reminders : r.name = "process-liveness-probe"} :
+     \E proj_owner_key \in OwnerKeys :
+     /\ (proj_owner_key # "")
+     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE", !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(0)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ FALSE
+
+LivenessSweep_Branch1 ==
+  \/ \E req \in {r \in reminders : r.name = "process-liveness-probe"} :
+     \E proj_owner_key \in OwnerKeys :
+     /\ ~((proj_owner_key # ""))
      /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_gen = ClampMaxDrainGen(0), !.drain_holder = "none", !.drain_owner = "none", !.drain_phase = "IDLE"], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
+  \/ FALSE
+
+LivenessSweep_Branch2 ==
+  \/ \E req \in {r \in reminders : r.name = "process-liveness-probe"} :
+     \E proj_owner_key \in OwnerKeys :
+     /\ (proj_owner_key # "")
+     /\ state' = CanonicalizeState([state EXCEPT !.owner_active_gen = [state.owner_active_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerActiveGen(0)]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ FALSE
+
+LivenessSweep_Branch3 ==
+  \/ \E req \in {r \in reminders : r.name = "process-liveness-probe"} :
+     \E proj_owner_key \in OwnerKeys :
+     /\ ~((proj_owner_key # ""))
+     /\ state' = CanonicalizeState(state, probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ FALSE
+
+LivenessSweep_Branch4 ==
   \/ \E req \in {r \in reminders : r.name = "process-liveness-probe"} :
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
+  \/ FALSE
+
+LivenessSweep ==
+  \/ LivenessSweep_Branch0
+  \/ LivenessSweep_Branch1
+  \/ LivenessSweep_Branch2
+  \/ LivenessSweep_Branch3
+  \/ LivenessSweep_Branch4
 
 ListProcesses ==
   \/ /\ state' = CanonicalizeState(state, probes, reminders)
@@ -4245,17 +5541,17 @@ Next ==
   \/ RetryHeadOutbox
 
 
-Spec == Init /\ [][Next]_vars /\ WF_vars(LivenessSweep)
+Spec == Init /\ [][Next]_vars /\ WF_vars(LivenessSweep) /\ WF_vars(LivenessSweep_Branch0) /\ WF_vars(LivenessSweep_Branch1) /\ WF_vars(LivenessSweep_Branch2) /\ WF_vars(LivenessSweep_Branch3) /\ WF_vars(LivenessSweep_Branch4)
 
-Inv_NoOversubscription == (((("w1" \in state.ready_workers)) => ((state.worker_max_slots["w1"] > 0))) /\ ((("w2" \in state.ready_workers)) => ((state.worker_max_slots["w2"] > 0))))
+Inv_NoOversubscription == (\A qElem1 \in state.ready_workers : ((state.worker_max_slots[qElem1] > 0)))
 
-Inv_DeadWorkerZeroLoad == ((((state.worker_status["w1"] = "DEAD")) => (((state.worker_slots["w1"] = 0) /\ ~(("w1" \in state.ready_workers))))) /\ (((state.worker_status["w2"] = "DEAD")) => (((state.worker_slots["w2"] = 0) /\ ~(("w2" \in state.ready_workers))))))
+Inv_DeadWorkerZeroLoad == (\A qKey2 \in Workers : ((((state.worker_status[qKey2] = "DEAD")) => (((state.worker_slots[qKey2] = 0) /\ ~((qKey2 \in state.ready_workers)))))))
 
 Inv_ConsistentDrainState == ((((state.drain_phase = "RESERVED")) => (state.drain_active)) /\ ((state.drain_active) => ((state.drain_phase = "RESERVED"))))
 
-Inv_DrainHolderNotLeased == ((((state.drain_holder = "c1")) => (~(state.claim_held["c1"]))) /\ (((state.drain_holder = "c2")) => (~(state.claim_held["c2"]))))
+Inv_DrainHolderNotLeased == (((state.drain_holder # "none")) => (~(state.claim_held[state.drain_holder])))
 
-Inv_NoSupersededPendingOrDrain == (((((((((state.owner_pending_gen["o1"] > 0) /\ (state.owner_active_gen["o1"] > 0))) => ((state.owner_pending_gen["o1"] > state.owner_active_gen["o1"]))) /\ ((((state.drain_active /\ (state.drain_owner = "o1")) /\ (state.owner_active_gen["o1"] > 0))) => ((state.drain_gen > state.owner_active_gen["o1"])))) /\ ((((state.drain_active /\ (state.drain_owner = "o1")) /\ (state.owner_pending_gen["o1"] > 0))) => ((state.drain_gen >= state.owner_pending_gen["o1"])))) /\ ((~(state.drain_active)) => (((state.drain_owner = "none") /\ (state.drain_gen = 0))))) /\ (((state.drain_owner = "none")) => ((state.drain_gen = 0)))) /\ (((state.drain_gen = 0)) => ((state.drain_owner = "none"))))
+Inv_NoSupersededPendingOrDrain == ((((((\A qKey3 \in OwnerKeys : (((((state.owner_pending_gen[qKey3] > 0) /\ (state.owner_active_gen[qKey3] > 0))) => ((state.owner_pending_gen[qKey3] > state.owner_active_gen[qKey3]))))) /\ ((((state.drain_active /\ (state.drain_owner # "none")) /\ (state.owner_active_gen[state.drain_owner] > 0))) => ((state.drain_gen > state.owner_active_gen[state.drain_owner])))) /\ ((((state.drain_active /\ (state.drain_owner # "none")) /\ (state.owner_pending_gen[state.drain_owner] > 0))) => ((state.drain_gen >= state.owner_pending_gen[state.drain_owner])))) /\ ((~(state.drain_active)) => (((state.drain_owner = "none") /\ (state.drain_gen = 0))))) /\ (((state.drain_owner = "none")) => ((state.drain_gen = 0)))) /\ (((state.drain_gen = 0)) => ((state.drain_owner = "none"))))
 
 Live_DrainEventuallyClears == ((state.drain_phase = "RESERVED")) ~> ((state.drain_phase = "IDLE"))
 

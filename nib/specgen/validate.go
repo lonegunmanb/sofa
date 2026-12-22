@@ -410,10 +410,18 @@ func (v *validator) requireExhaustive(switchStmt *ast.SwitchStmt, named *types.N
 // by object identity, so a same-named constant from another package or type can
 // never satisfy the rule.
 func (v *validator) enumConstants(named *types.Named) map[*types.Const]string {
-	if named == nil || v.p.pkg.Types == nil {
+	if named == nil {
 		return nil
 	}
-	scope := v.p.pkg.Types.Scope()
+	var scope *types.Scope
+	if named.Obj() != nil && named.Obj().Pkg() != nil {
+		scope = named.Obj().Pkg().Scope()
+	} else if v.p.pkg.Types != nil {
+		scope = v.p.pkg.Types.Scope()
+	}
+	if scope == nil {
+		return nil
+	}
 	out := map[*types.Const]string{}
 	for _, candidate := range scope.Names() {
 		constant, ok := scope.Lookup(candidate).(*types.Const)

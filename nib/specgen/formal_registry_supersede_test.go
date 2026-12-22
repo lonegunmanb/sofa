@@ -161,9 +161,9 @@ func TestFormalProcessRegistry_NegControl_StaleGenEntersDrainAfterActiveLease(t 
 	tla, cfg := renderProcessRegistryFormalModel(t, root)
 	mutated := replaceProcessRegistryText(t,
 		string(tla),
-		`((~(state.claim_held[req_lease_key]) /\ (req_lease_gen > state.owner_active_gen[req_owner_key])) /\ (req_lease_gen >= state.owner_pending_gen[req_owner_key]))`,
-		`((~(state.claim_held[req_lease_key])) /\ (req_lease_gen >= state.owner_pending_gen[req_owner_key]))`,
-		3,
+		`((~(state.claim_held[req_lease_key]) /\ (proj_lease_gen > state.owner_active_gen[proj_owner_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key]))`,
+		`((~(state.claim_held[req_lease_key])) /\ (proj_lease_gen >= state.owner_pending_gen[proj_owner_key]))`,
+		20,
 	)
 	requireProcessRegistryNegativeControl(t, []byte(mutated), cfg, root)
 }
@@ -173,7 +173,7 @@ func TestFormalProcessRegistry_NegControl_GrantForgetsToEvictPendingGen(t *testi
 	tla, cfg := renderProcessRegistryFormalModel(t, root)
 	mutated := replaceInClaimGrantedRegion(t,
 		string(tla),
-		`[state.owner_pending_gen EXCEPT ![req_owner_key] = ClampMaxOwnerPendingGen(0)]`,
+		`[state.owner_pending_gen EXCEPT ![proj_owner_key] = ClampMaxOwnerPendingGen(0)]`,
 		`state.owner_pending_gen`,
 		8,
 	)
@@ -187,7 +187,7 @@ func TestFormalProcessRegistry_NegControl_LegacyZeroGenWritesDrainOwner(t *testi
 		string(tla),
 		`!.drain_holder = req_lease_key, !.drain_owner = "none", !.drain_phase = "RESERVED"`,
 		`!.drain_holder = req_lease_key, !.drain_owner = "o1", !.drain_phase = "RESERVED"`,
-		1,
+		4,
 	)
 	requireProcessRegistryNegativeControl(t, []byte(mutated), cfg, root)
 }

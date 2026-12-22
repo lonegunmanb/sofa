@@ -54,7 +54,17 @@ func (c *Ctx) CancelReminder(name string) {}
 // Domain method (a single TOut) or an Effects method (a (TOut, error) pair, which
 // Go expands into the variadic error slot). The generator requires an exhaustive
 // switch over TOut and lowers an Effects call at its own cut point.
+//
+// TOut may also be a spec-local projection struct declared with a leading
+// `Outcome <Enum>` field (see OutcomeFieldName). In that case the generator
+// treats `proj.Outcome` as the exhaustive switch tag while the remaining typed
+// fields are projected straight into generated control-state assignments,
+// removing the need to smuggle hidden json:"-" fields onto request structs.
 func Eval[TOut comparable](call TOut, err ...error) TOut { return call }
+
+// OutcomeFieldName is the required field name that links a projection struct
+// type to its finite outcome enum for actorspec.Eval[Projection].
+const OutcomeFieldName = "Outcome"
 
 // PinID pins an immutable business key (ticketID, claimKey, ...) across an
 // Effects cut point, distinguishing it from a mutable state snapshot.
@@ -89,6 +99,18 @@ func SetHas[T cmp.Ordered](set []T, item T) bool { return slices.Contains(set, i
 // SetLen reports the ordered set cardinality.
 func SetLen[T cmp.Ordered](set []T) int { return len(set) }
 
+// SetForAll reports whether pred holds for every element in set. The TLA+
+// backend lowers it to a bounded universal quantifier over the control set, and
+// the Go backend lowers it to actorrt.SetForAll.
+func SetForAll[T cmp.Ordered](set []T, pred func(T) bool) bool {
+	for _, item := range set {
+		if !pred(item) {
+			return false
+		}
+	}
+	return true
+}
+
 // SetAdd inserts item keeping the slice sorted and deduplicated.
 func SetAdd[T cmp.Ordered](set *[]T, item T) {
 	if set == nil || slices.Contains(*set, item) {
@@ -117,6 +139,17 @@ func SeqLen[T comparable](seq []T) int { return len(seq) }
 
 // SeqHas reports whether the sequence contains item.
 func SeqHas[T comparable](seq []T, item T) bool { return slices.Contains(seq, item) }
+
+// SeqForAll reports whether pred holds for every element in seq. The TLA+
+// backend lowers it to a bounded universal quantifier over DOMAIN seq.
+func SeqForAll[T comparable](seq []T, pred func(T) bool) bool {
+	for _, item := range seq {
+		if !pred(item) {
+			return false
+		}
+	}
+	return true
+}
 
 // SeqHead returns the first element or the zero value for an empty sequence.
 func SeqHead[T comparable](seq []T) T {
@@ -180,6 +213,30 @@ func MapTrueCount[K cmp.Ordered](m map[K]bool) int64 {
 	var count int64
 	for _, value := range m {
 		if value {
+			count++
+		}
+	}
+	return count
+}
+
+// MapForAll reports whether pred holds for every entry in m. Spec invariants
+// use it to state key-generic properties: the TLA+ backend lowers it to a
+// bounded universal quantifier over the control map's finite key set and the
+// Go backend lowers it to actorrt.MapForAll.
+func MapForAll[K cmp.Ordered, V any](m map[K]V, pred func(K, V) bool) bool {
+	for key, value := range m {
+		if !pred(key, value) {
+			return false
+		}
+	}
+	return true
+}
+
+// MapNonZeroCount returns how many entries in a numeric map are non-zero.
+func MapNonZeroCount[K cmp.Ordered, V ~int | ~int8 | ~int16 | ~int32 | ~int64 | ~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64](m map[K]V) int {
+	count := 0
+	for _, value := range m {
+		if value != 0 {
 			count++
 		}
 	}

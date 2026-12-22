@@ -57,6 +57,12 @@ type MergeActor struct {
 
 var _ actor.ServerContext = (*MergeActor)(nil)
 
+// CheckInvariants checks every TLA+ safety invariant declared in the spec.
+func CheckInvariants(ctrl MergeCtrl) error {
+	_ = ctrl
+	return nil
+}
+
 // cloneMergeCtrl copies the container fields of MergeCtrl so a chained write can never
 // alias the snapshot an earlier stage read.
 func cloneMergeCtrl(in MergeCtrl) MergeCtrl {
