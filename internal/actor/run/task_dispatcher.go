@@ -607,7 +607,7 @@ func (a *RunActor) loadGitTaskTargetLocked(ctx context.Context, req *GitTaskResu
 	if !exists {
 		return persistedRunState{}, nil, PendingGitOpRecord{}, &GitTaskResultResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
 	}
-	if isTerminalRunStatus(st.Status) || st.Status == RunStatusDeleted {
+	if (isTerminalRunStatus(st.Status) && !hasPendingForceAccept(st)) || st.Status == RunStatusDeleted {
 		return st, nil, PendingGitOpRecord{}, stale(st.Status), nil
 	}
 	rec := st.Nodes[req.NodeAddr]
@@ -615,6 +615,13 @@ func (a *RunActor) loadGitTaskTargetLocked(ctx context.Context, req *GitTaskResu
 		return st, nil, PendingGitOpRecord{}, stale(st.Status), nil
 	}
 	op := *rec.PendingGitOp
+	// A FAILED run with a pending force-accept admits only that node's promotion operations.
+	// Every other callback (for example a sibling's base-anchor result) stays stale until the
+	// acceptance is confirmed and the ordinary planner makes the run runnable again.
+	if isTerminalRunStatus(st.Status) && hasPendingForceAccept(st) &&
+		(!rec.ForceAcceptPending || !isWorkPromotionKind(op.Kind)) {
+		return st, nil, PendingGitOpRecord{}, stale(st.Status), nil
+	}
 	// Work promotions are ref-scoped and deliberately outlive a node epoch bump: a rework must not
 	// invalidate the answer to a push that is already in flight. The unique token still fences every
 	// other operation.

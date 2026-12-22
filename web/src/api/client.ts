@@ -10,6 +10,8 @@ import type {
   DivergeRunRequest,
   DivergeRunResponse,
   EnvEntry,
+  ForceSucceedNodeOptions,
+  ForceSucceedNodeResponse,
   ForkRunPayload,
   ForkRunResponse,
   LogEvent,
@@ -372,6 +374,23 @@ export async function resumeNode(
   if (opts.message && opts.message.trim() !== '') body.message = opts.message.trim()
   return apiJSON<ResumeNodeResponse>(
     `/api/v1/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeAddr)}/resume`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }
+  )
+}
+
+export async function forceSucceedNode(
+  runId: string,
+  nodeAddr: string,
+  opts: ForceSucceedNodeOptions
+): Promise<ForceSucceedNodeResponse> {
+  const body: Record<string, unknown> = { reason: opts.reason.trim() }
+  if (opts.allowUnverifiedGatekeeper === true) body.allow_unverified_gatekeeper = true
+  if (opts.expectedCheckpointSha) body.expected_checkpoint_sha = opts.expectedCheckpointSha
+  return apiJSON<ForceSucceedNodeResponse>(
+    `/api/v1/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeAddr)}/force-succeed`,
     {
       method: 'POST',
       body: JSON.stringify(body)

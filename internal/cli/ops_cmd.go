@@ -493,7 +493,81 @@ func newNodesCommand(opts Options) *cobra.Command {
 		Args:  usageArgs(cobra.NoArgs),
 	}
 	nodesCmd.AddCommand(newNodesResumeCommand(opts))
+	nodesCmd.AddCommand(newNodesForceSucceedCommand(opts))
 	return nodesCmd
+}
+
+func newNodesForceSucceedCommand(opts Options) *cobra.Command {
+	var (
+		cf                        clientFlags
+		reason                    string
+		allowUnverifiedGatekeeper bool
+	)
+	cmd := &cobra.Command{
+		Use:   "force-succeed <run_id> <node_addr>",
+		Short: "Force-accept a FAILED worker node's latest checkpoint as SUCCEEDED and hand off downstream",
+		Args:  usageArgs(cobra.ExactArgs(2)),
+		RunE: func(command *cobra.Command, args []string) error {
+			reason = strings.TrimSpace(reason)
+			if reason == "" {
+				return &usageError{err: errors.New("--reason is required to audit the force-succeed")}
+			}
+			client, err := newAPIClient(cf, opts)
+			if err != nil {
+				return err
+			}
+			body := map[string]any{
+				"reason":                      reason,
+				"allow_unverified_gatekeeper": allowUnverifiedGatekeeper,
+			}
+			var resp struct {
+				Succeeded          bool     `json:"succeeded"`
+				Pending            bool     `json:"pending"`
+				ForceAccepted      bool     `json:"force_accepted"`
+				AlreadySucceeded   bool     `json:"already_succeeded"`
+				RunID              string   `json:"run_id"`
+				NodeAddr           string   `json:"node_addr"`
+				Status             string   `json:"status"`
+				WorkBranch         string   `json:"work_branch"`
+				CommitSHA          string   `json:"commit_sha"`
+				AwakenedDownstream []string `json:"awakened_downstream"`
+				RunStatus          string   `json:"run_status"`
+				CheckpointSeq      uint64   `json:"checkpoint_seq"`
+				CheckpointSHA      string   `json:"checkpoint_sha"`
+				GatekeeperVerified bool     `json:"gatekeeper_verified"`
+			}
+			if err := client.doJSON(
+				command.Context(),
+				http.MethodPost,
+				fmt.Sprintf("/api/v1/runs/%s/nodes/%s/force-succeed", url.PathEscape(args[0]), url.PathEscape(args[1])),
+				body,
+				&resp,
+			); err != nil {
+				return err
+			}
+			if resp.Pending {
+				_, _ = fmt.Fprintf(
+					command.OutOrStdout(),
+					"Force-succeed pending work-ref promotion confirmation for %s (status=%s run_status=%s work_branch=%s commit_sha=%s gatekeeper_verified=%t checkpoint_sha=%s); retry or wait for the promotion to confirm\n",
+					resp.NodeAddr, resp.Status, resp.RunStatus, resp.WorkBranch, resp.CommitSHA,
+					resp.GatekeeperVerified, resp.CheckpointSHA,
+				)
+				return nil
+			}
+			_, _ = fmt.Fprintf(
+				command.OutOrStdout(),
+				"Force-succeed accepted for %s (status=%s run_status=%s work_branch=%s commit_sha=%s gatekeeper_verified=%t checkpoint_sha=%s awakened_downstream=%s)\n",
+				resp.NodeAddr, resp.Status, resp.RunStatus, resp.WorkBranch, resp.CommitSHA,
+				resp.GatekeeperVerified, resp.CheckpointSHA, strings.Join(resp.AwakenedDownstream, ","),
+			)
+			return nil
+		},
+	}
+	bindClientFlags(cmd, &cf)
+	cmd.Flags().StringVar(&reason, "reason", "", "required audit reason for force-accepting the checkpoint")
+	cmd.Flags().BoolVar(&allowUnverifiedGatekeeper, "allow-unverified-gatekeeper", false,
+		"allow promotion when the gatekeeper did not verify the checkpoint")
+	return cmd
 }
 
 func newNodesResumeCommand(opts Options) *cobra.Command {

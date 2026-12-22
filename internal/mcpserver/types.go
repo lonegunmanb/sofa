@@ -66,6 +66,7 @@ type Service interface {
 	MCPDeleteRun(ctx context.Context, q RunLifecycleQuery) (*RunLifecycleResult, error)
 	MCPRerunNode(ctx context.Context, q RerunNodeQuery) (*RerunNodeResult, error)
 	MCPResumeFailedNode(ctx context.Context, q ResumeFailedNodeQuery) (*ResumeFailedNodeResult, error)
+	MCPForceSucceedNode(ctx context.Context, q ForceSucceedNodeQuery) (*ForceSucceedNodeResult, error)
 	MCPDivergeNode(ctx context.Context, q DivergeNodeQuery) (*DivergeNodeResult, error)
 	MCPPostBoardMessage(ctx context.Context, q BoardMessageQuery) (*BoardMessageResult, error)
 	MCPRespondDecision(ctx context.Context, q RespondDecisionQuery) (*DecisionResolutionView, error)
@@ -181,6 +182,34 @@ type ResumeFailedNodeResult struct {
 	QCRoundBudget int    `json:"qc_round_budget,omitempty"`
 	CheckpointRef string `json:"checkpoint_ref,omitempty"`
 	GuidanceID    string `json:"guidance_id,omitempty"`
+}
+
+// ForceSucceedNodeQuery force-accepts a FAILED worker node's latest valid checkpoint as SUCCEEDED.
+type ForceSucceedNodeQuery struct {
+	RunID                     string         `json:"run_id"`
+	NodeAddr                  string         `json:"node_addr"`
+	Reason                    string         `json:"reason"`
+	AllowUnverifiedGatekeeper bool           `json:"allow_unverified_gatekeeper,omitempty"`
+	ExpectedCheckpointSHA     string         `json:"expected_checkpoint_sha,omitempty"`
+	Caller                    CallerIdentity `json:"caller,omitempty"`
+}
+
+// ForceSucceedNodeResult reports the promoted checkpoint and awakened downstream nodes.
+type ForceSucceedNodeResult struct {
+	Succeeded          bool     `json:"succeeded"`
+	Pending            bool     `json:"pending,omitempty"`
+	ForceAccepted      bool     `json:"force_accepted"`
+	AlreadySucceeded   bool     `json:"already_succeeded,omitempty"`
+	RunID              string   `json:"run_id"`
+	NodeAddr           string   `json:"node_addr"`
+	Status             string   `json:"status,omitempty"`
+	WorkBranch         string   `json:"work_branch,omitempty"`
+	CommitSHA          string   `json:"commit_sha,omitempty"`
+	AwakenedDownstream []string `json:"awakened_downstream,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	RunStatus          string   `json:"run_status,omitempty"`
+	CheckpointSeq      uint64   `json:"checkpoint_seq,omitempty"`
+	CheckpointSHA      string   `json:"checkpoint_sha,omitempty"`
+	GatekeeperVerified bool     `json:"gatekeeper_verified"`
 }
 
 // DivergeNodeQuery selects one node to branch into a self-contained clone.

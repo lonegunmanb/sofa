@@ -562,6 +562,83 @@ func (s *Server) nibNodeResumeEligible(
 	return false
 }
 
+// nibNodeForceSucceedProjection reports whether a FAILED worker node has a valid COMPLETE
+// checkpoint that can be force-accepted, together with the checkpoint commit SHA and whether
+// the gatekeeper verification marker matches that checkpoint. It shares the RunActor's
+// candidate ordering and promotion validation so the panel and the mutation always select the
+// same checkpoint, even after the nib task's terminal receipt expires and only persisted
+// lineage references remain.
+func (s *Server) nibNodeForceSucceedProjection(
+	ctx context.Context,
+	sum *run.NodeRunSummary,
+	resp *task.GetTaskResp,
+	detail *NodeDetailResponse,
+) (bool, string, *bool) {
+	if sum == nil || detail == nil || detail.Status != run.StatusFailed ||
+		detail.ManualPaused || sum.ForceAccepted {
+		return false, "", nil
+	}
+	switch sum.Kind {
+	case "worker", "dynamic_worker", "serialized_worker":
+	default:
+		return false, "", nil
+	}
+	watermark := checkpoint.Candidate{}
+	var history []checkpoint.Candidate
+	if resp != nil && resp.Found {
+		watermark = checkpoint.Candidate{
+			Seq: resp.CheckpointSeq, Digest: resp.CheckpointDigest, BlobKey: resp.CheckpointBlobKey,
+		}
+		history = make([]checkpoint.Candidate, 0, len(resp.CheckpointHistory))
+		for _, ref := range resp.CheckpointHistory {
+			history = append(history, checkpoint.Candidate{Seq: ref.Seq, Digest: ref.OutcomeDigest, BlobKey: ref.BlobKey})
+		}
+	}
+	extras := make([]checkpoint.Candidate, 0, len(sum.LineageCheckpoints)+1)
+	if sum.InheritedCheckpointSeq != 0 || strings.TrimSpace(sum.InheritedCheckpointBlobKey) != "" {
+		extras = append(extras, checkpoint.Candidate{
+			Seq: sum.InheritedCheckpointSeq, Digest: sum.InheritedCheckpointDigest, BlobKey: sum.InheritedCheckpointBlobKey,
+		})
+	}
+	for _, ref := range sum.LineageCheckpoints {
+		extras = append(extras, checkpoint.Candidate{Seq: ref.Seq, Digest: ref.OutcomeDigest, BlobKey: ref.BlobKey})
+	}
+	for _, item := range checkpoint.OrderedCandidates(watermark, history, extras...) {
+		record, ok := s.readNibCheckpointBlob(ctx, item.BlobKey, item.Digest)
+		if !ok {
+			continue
+		}
+		sha, _, valid := checkpoint.ValidatePromotableRecord(record)
+		if !valid {
+			continue
+		}
+		verified := s.nibGatekeeperMarkerVerified(ctx, item.BlobKey, record.Seq, sha)
+		return true, sha, &verified
+	}
+	return false, "", nil
+}
+
+func (s *Server) nibGatekeeperMarkerVerified(
+	ctx context.Context,
+	checkpointBlobKey string,
+	seq uint64,
+	sha string,
+) bool {
+	if s == nil || s.cfg.BlobStore == nil || strings.TrimSpace(checkpointBlobKey) == "" {
+		return false
+	}
+	reader, _, err := s.cfg.BlobStore.Get(ctx, checkpoint.GatekeeperMarkerKey(checkpointBlobKey), "")
+	if err != nil || reader == nil {
+		return false
+	}
+	defer func() { _ = reader.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(reader, 64<<10))
+	if err != nil {
+		return false
+	}
+	return checkpoint.GatekeeperVerificationMatches(raw, seq, sha)
+}
+
 func publicCheckpointRecords(in []checkpoint.CheckpointRecord) []checkpoint.CheckpointRecord {
 	if in == nil {
 		return nil

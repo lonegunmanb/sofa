@@ -160,6 +160,10 @@ func (b *miniBackend) ResumeFailedNode(ctx context.Context, _ string, req *run.R
 	return b.runActor.ResumeFailedNode(ctx, req)
 }
 
+func (b *miniBackend) ForceSucceedNode(ctx context.Context, _ string, req *run.ForceSucceedNodeReq) (*run.ForceSucceedNodeResp, error) {
+	return b.runActor.ForceSucceedNode(ctx, req)
+}
+
 func (b *miniBackend) ListDecisions(ctx context.Context, _ string, req *run.ListDecisionsReq) (*run.ListDecisionsResp, error) {
 	return b.runActor.ListDecisions(ctx, req)
 }

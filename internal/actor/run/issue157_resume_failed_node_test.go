@@ -37,6 +37,9 @@ type issue157NibClient struct {
 	checkpoints map[string]issue157Checkpoint
 	histories   map[string][]task.CheckpointRef
 	getTaskErr  error
+	// getTaskErrTaskID scopes getTaskErr to a single task so expired-task scenarios do not
+	// poison every sibling's GetTask (which would contradict SubmitTask success in this fake).
+	getTaskErrTaskID string
 }
 
 func newIssue157NibClient() *issue157NibClient {
@@ -71,7 +74,7 @@ func (c *issue157NibClient) GetTask(
 ) (*task.GetTaskResp, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.getTaskErr != nil {
+	if c.getTaskErr != nil && (c.getTaskErrTaskID == "" || c.getTaskErrTaskID == taskID) {
 		return nil, c.getTaskErr
 	}
 	status, ok := c.statuses[taskID]
@@ -142,6 +145,14 @@ func (c *issue157NibClient) setGetTaskErr(err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.getTaskErr = err
+	c.getTaskErrTaskID = ""
+}
+
+func (c *issue157NibClient) setGetTaskErrFor(taskID string, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.getTaskErr = err
+	c.getTaskErrTaskID = taskID
 }
 
 func (c *issue157NibClient) submissions() []model.TaskSpec {

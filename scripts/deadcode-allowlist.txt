@@ -75,6 +75,7 @@ internal/actor/run/task_dispatcher.go LocalRunCallbackInvoker.InvokeOnGitTaskRes
 internal/actor/run/task_dispatcher.go LocalRunCallbackInvoker.InvokeOnTrapPollResult # intentional exported embedded/test RunCallbackInvoker seam
 internal/actor/run/types.go NewDirectRunClient # intentional embedded in-process RunActor client seam used by RunActor tests
 internal/actor/run/types.go directRunClient.DeleteRun # intentional embedded in-process RunActor client seam used by RunActor tests
+internal/actor/run/types.go directRunClient.ForceSucceedNode # intentional embedded in-process RunActor client seam used by RunActor tests
 internal/actor/run/types.go directRunClient.GetRunState # intentional embedded in-process RunActor client seam used by RunActor tests
 internal/actor/run/types.go directRunClient.ListDecisions # intentional embedded in-process RunActor client seam used by RunActor tests
 internal/actor/run/types.go directRunClient.PauseRun # intentional embedded in-process RunActor client seam used by RunActor tests
@@ -137,6 +138,7 @@ internal/worker/runner/daemon_clients.go stubRegistryClient.RegisterProcess # le
 internal/worker/runner/daemon_clients.go stubRegistryClient.ReleaseSlot # legacy/test registry and publisher seam retained for worker runner tests
 internal/worker/runner/daemon_sidecar_types.go NewSidecarError # Stage-2 sofa runtime/API surface retained for tests and embedded callers
 internal/worker/runner/executor_control.go NewScrubbingNodeControlPlane # Stage-2 sofa runtime/API surface retained for tests and embedded callers
+internal/worker/runner/executor_control.go scrubbingNodeControlPlane.MarkCheckpointGatekeeperVerified # forwards optional gatekeeper marker through the redaction wrapper via runtime interface assertion
 internal/worker/runner/executor_control.go scrubbingNodeControlPlane.PostBoardMessage # Stage-2 sofa runtime/API surface retained for tests and embedded callers
 internal/worker/runner/executor_ctx.go TaskBlobStoreFromContext # Stage-2 sofa runtime/API surface retained for tests and embedded callers
 internal/worker/runner/executor_ctx.go WithTaskBlobStore # Stage-2 sofa runtime/API surface retained for tests and embedded callers

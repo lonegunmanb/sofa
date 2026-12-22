@@ -447,6 +447,72 @@ func (s *Server) MCPResumeFailedNode(ctx context.Context, q mcpserver.ResumeFail
 	return result, nil
 }
 
+// MCPForceSucceedNode force-accepts a FAILED worker node's latest valid checkpoint as SUCCEEDED.
+func (s *Server) MCPForceSucceedNode(ctx context.Context, q mcpserver.ForceSucceedNodeQuery) (*mcpserver.ForceSucceedNodeResult, error) {
+	runID, err := mcpRunID(q.RunID)
+	if err != nil {
+		return nil, err
+	}
+	nodeAddr := strings.TrimSpace(q.NodeAddr)
+	if nodeAddr == "" {
+		return nil, invalidParamsError("node_addr is required")
+	}
+	reason := strings.TrimSpace(q.Reason)
+	if reason == "" {
+		return nil, invalidParamsError("reason is required")
+	}
+	resp, err := s.cfg.Backend.ForceSucceedNode(ctx, runID, &run.ForceSucceedNodeReq{
+		NodeAddr:                  nodeAddr,
+		Reason:                    reason,
+		AllowUnverifiedGatekeeper: q.AllowUnverifiedGatekeeper,
+		ExpectedCheckpointSHA:     strings.TrimSpace(q.ExpectedCheckpointSHA),
+		Source:                    callerSourceFromIdentity(q.Caller),
+	})
+	if err != nil {
+		return nil, mcpForceSucceedError(err)
+	}
+	if resp != nil && resp.ErrorCode != "" {
+		return nil, mcpForceSucceedError(run.DecodeForceSucceedNodeError(resp, nil))
+	}
+	result := &mcpserver.ForceSucceedNodeResult{
+		Succeeded:     true,
+		ForceAccepted: true,
+		RunID:         runID,
+		NodeAddr:      nodeAddr,
+		Status:        string(run.StatusSucceeded),
+	}
+	if resp != nil {
+		result.Succeeded = resp.Succeeded
+		result.Pending = resp.Pending
+		result.ForceAccepted = resp.ForceAccepted
+		result.AlreadySucceeded = resp.AlreadySucceeded
+		if resp.RunID != "" {
+			result.RunID = resp.RunID
+		}
+		if resp.NodeAddr != "" {
+			result.NodeAddr = resp.NodeAddr
+		}
+		if resp.Status != "" {
+			result.Status = string(resp.Status)
+		}
+		result.WorkBranch = resp.WorkBranch
+		result.CommitSHA = resp.CommitSHA
+		result.AwakenedDownstream = resp.AwakenedDownstream
+		result.RunStatus = string(resp.RunStatus)
+		result.CheckpointSeq = resp.CheckpointSeq
+		result.CheckpointSHA = resp.CheckpointSHA
+		result.GatekeeperVerified = resp.GatekeeperVerified
+	}
+	return result, nil
+}
+
+func mcpForceSucceedError(err error) error {
+	if errors.Is(err, run.ErrSystemPaused) {
+		return newSystemPausedErrorFromMessage(err.Error())
+	}
+	return mcpBackendError(err)
+}
+
 // MCPDivergeNode branches one node into a self-contained clone, enforcing the lineage fuse before any
 // expensive overlay work happens.
 func (s *Server) MCPDivergeNode(ctx context.Context, q mcpserver.DivergeNodeQuery) (*mcpserver.DivergeNodeResult, error) {

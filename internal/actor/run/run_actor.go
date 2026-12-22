@@ -318,6 +318,10 @@ type nodeStateRecord struct {
 	// WorkerMaxQCRounds caches the configured QC round budget from the last dispatch so a
 	// checkpoint-preserving resume can reset to the full configured budget.
 	WorkerMaxQCRounds int `json:"worker_max_qc_rounds,omitempty"`
+	// WorkerArtifacts persists the worker's declared artifact contract as of the last dispatch,
+	// so force-succeed can validate and publish the accepted checkpoint's artifacts without
+	// re-evaluating the plan.
+	WorkerArtifacts []artifact.Artifact `json:"worker_artifacts,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	// Resume* fields carry the transient checkpoint + QC-reset context of a FAILED-node resume
 	// bound to ResumeGeneration until that generation's nib dispatch accepts it.
 	ResumeGeneration        uint64                      `json:"resume_generation,omitempty"`
@@ -337,6 +341,10 @@ type nodeStateRecord struct {
 	InheritedCheckpointSeq     uint64 `json:"inherited_checkpoint_seq,omitempty"`
 	InheritedCheckpointDigest  string `json:"inherited_checkpoint_digest,omitempty"`
 	InheritedCheckpointBlobKey string `json:"inherited_checkpoint_blob_key,omitempty"`
+	// LineageCheckpoints persists the nib task's checkpoint references on the run before the
+	// terminal receipt is ACKed and later expires, so force-succeed and its projections reuse
+	// the same lineage-scoped references instead of requiring a live nib task snapshot.
+	LineageCheckpoints []task.CheckpointRef `json:"lineage_checkpoints,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	// LastResume* is the durable accepted resume projection used for idempotent retries and the
 	// control-plane board reconciliation.
 	LastResumeGeneration      uint64               `json:"last_resume_generation,omitempty"`
@@ -345,6 +353,21 @@ type nodeStateRecord struct {
 	LastResumeGuidanceID      string               `json:"last_resume_guidance_id,omitempty"`
 	LastResumeGuidanceSource  session.CallerSource `json:"last_resume_guidance_source,omitempty"`
 	LastResumeGuidanceMessage string               `json:"last_resume_guidance_message,omitempty"`
+	// ForceAccept* record an operator override that force-accepted a FAILED node's latest
+	// checkpoint commit as SUCCEEDED.
+	ForceAccepted                 bool                 `json:"force_accepted,omitempty"`
+	ForceAcceptReason             string               `json:"force_accept_reason,omitempty"`
+	ForceAcceptSource             session.CallerSource `json:"force_accept_source,omitempty"`
+	ForceAcceptCheckpointSeq      uint64               `json:"force_accept_checkpoint_seq,omitempty"`
+	ForceAcceptCheckpointSHA      string               `json:"force_accept_checkpoint_sha,omitempty"`
+	ForceAcceptGatekeeperVerified bool                 `json:"force_accept_gatekeeper_verified,omitempty"`
+	ForceAcceptedAt               string               `json:"force_accepted_at,omitempty"`
+	// ForceAcceptPending marks a force-accept whose shared work ref promotion has not yet been
+	// confirmed. The node stays non-SUCCEEDED and downstream stays blocked until finalization.
+	ForceAcceptPending            bool                         `json:"force_accept_pending,omitempty"`
+	ForceAcceptArtifactsSnapshot  *blob.ObjectMeta             `json:"force_accept_artifacts_snapshot,omitempty"`
+	ForceAcceptPendingArtifacts   []artifact.PublishedArtifact `json:"force_accept_pending_artifacts,omitempty"`   //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	ForceAcceptAwakenedDownstream []string                     `json:"force_accept_awakened_downstream,omitempty"` //nolint:tmgocheck // optional frozen persistence/API DTO field omitted when empty by contract
 }
 
 type persistedRunState struct {
@@ -608,7 +631,7 @@ func (a *RunActor) ReminderCall(reminderName string, _ []byte, _, _ string) {
 		a.unregisterDeleteReminder(ctx)
 		return
 	}
-	if isTerminalRunStatus(st.Status) || st.Status == RunStatusDeleting {
+	if (isTerminalRunStatus(st.Status) && !hasPendingForceAccept(st)) || st.Status == RunStatusDeleting {
 		a.unregisterReminder(ctx, reminderName, pollReminder)
 		return
 	}
@@ -1379,6 +1402,11 @@ func snapshotNodeState(rec *nodeStateRecord) *nodeStateRecord {
 		return nil
 	}
 	cp := *rec
+	cp.WorkerArtifacts = slices.Clone(rec.WorkerArtifacts)
+	cp.LineageCheckpoints = slices.Clone(rec.LineageCheckpoints)
+	cp.ForceAcceptArtifactsSnapshot = cloneBlobObjectMeta(rec.ForceAcceptArtifactsSnapshot)
+	cp.ForceAcceptPendingArtifacts = slices.Clone(rec.ForceAcceptPendingArtifacts)
+	cp.ForceAcceptAwakenedDownstream = slices.Clone(rec.ForceAcceptAwakenedDownstream)
 	return &cp
 }
 
@@ -1431,6 +1459,18 @@ func summaryFromState(st persistedRunState) RunSummary {
 		ResumeQueued:       st.ResumeQueued,
 		ResumeQueuedSource: st.ResumeQueuedSource,
 	}
+}
+
+// hasPendingForceAccept reports whether any node awaits shared work ref confirmation for a
+// force-succeed. The run stays FAILED until confirmation, but reconciliation must still run the
+// ref-scoped promotion and finalize work.
+func hasPendingForceAccept(st persistedRunState) bool {
+	for _, rec := range st.Nodes {
+		if rec != nil && rec.ForceAcceptPending {
+			return true
+		}
+	}
+	return false
 }
 
 func isTerminalRunStatus(s RunStatus) bool {
@@ -2621,7 +2661,7 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 			return resp, nil
 		}
 		lastSt = st
-		if !(st.Status == RunStatusPaused && st.ResumeQueued) &&
+		if (st.Status != RunStatusPaused || !st.ResumeQueued) &&
 			(st.PendingRunProjection != nil || a.pendingProjection.Load() != nil) {
 			st = a.retryPendingRunProjection(ctx, st)
 			lastSt = st
@@ -2693,7 +2733,7 @@ func (a *RunActor) reconcilePreDispatch(
 		}
 		return resp, reconcilePreStepReturn, nil
 	}
-	if isTerminalRunStatus(st.Status) || st.Status == RunStatusPaused || st.Status == RunStatusDeleting {
+	if (isTerminalRunStatus(st.Status) && !hasPendingForceAccept(st)) || st.Status == RunStatusPaused || st.Status == RunStatusDeleting {
 		return a.haltedReconcileResp(ctx, st, totals), reconcilePreStepReturn, nil
 	}
 	// A pause that commits between StartRun admission and the asynchronous PauseRun RPC must never
@@ -3086,14 +3126,8 @@ func (a *RunActor) runReconcileIteration(ctx context.Context, req *ReconcileReq,
 		return reconcileIteration{done: resp}, err
 	}
 	a.recoverMergeTargets(ctx, req, state.st, planResult)
-	if tick := planResult.pausingTick; tick.force || len(tick.resendNodes) > 0 {
-		state.st, err = a.executePausingTickActions(ctx, state.st, tick)
-		if err != nil {
-			if state.st.Status != state.prevStatus {
-				a.publishReconcileProjections(ctx, req, state.st, state.prevStatus, planResult)
-			}
-			return reconcileIteration{}, err
-		}
+	if err := a.runPausingTick(ctx, req, state); err != nil {
+		return reconcileIteration{}, err
 	}
 	a.dispatchReconcileSideEffects(ctx, state.st, planResult)
 	a.publishReconcileProjections(ctx, req, state.st, state.prevStatus, planResult)
@@ -3151,6 +3185,23 @@ func (a *RunActor) runReconcileIteration(ctx context.Context, req *ReconcileReq,
 		}
 	}
 	return reconcileIteration{last: last, wake: wake}, nil
+}
+
+// runPausingTick applies any due pausing tick actions and projects a status change on failure.
+func (a *RunActor) runPausingTick(ctx context.Context, req *ReconcileReq, state *reconcilePassState) error {
+	tick := state.plan.pausingTick
+	if !tick.force && len(tick.resendNodes) == 0 {
+		return nil
+	}
+	st, err := a.executePausingTickActions(ctx, state.st, tick)
+	state.st = st
+	if err == nil {
+		return nil
+	}
+	if state.st.Status != state.prevStatus {
+		a.publishReconcileProjections(ctx, req, state.st, state.prevStatus, state.plan)
+	}
+	return err
 }
 
 // loadReconcileLoopState loads the run snapshot that drives one loop iteration.
@@ -3302,7 +3353,8 @@ func (a *RunActor) reloadReconcileState(ctx context.Context, totals reconcileTot
 		a.mu.Unlock()
 		return st, nil, err
 	}
-	if !exists || isTerminalRunStatus(st.Status) || st.Status == RunStatusPaused || st.Status == RunStatusDeleting {
+	if !exists || (isTerminalRunStatus(st.Status) && !hasPendingForceAccept(st)) ||
+		st.Status == RunStatusPaused || st.Status == RunStatusDeleting {
 		a.mu.Unlock()
 		return st, &ReconcileResp{
 			RunID:           st.RunID,
@@ -3370,13 +3422,34 @@ func (a *RunActor) publishReconcilePromotions(ctx context.Context, p *reconcileP
 		a.reconcileWake = true
 		a.mu.Unlock()
 	}
-	if (len(p.plan.promotions) > 0 || len(p.plan.promotionReconciles) > 0) && a.publicationEnabled() {
-		a.advancePendingPublications(ctx)
-		a.mu.Lock()
-		a.reconcileWake = true
-		a.mu.Unlock()
+	if len(p.plan.promotions) > 0 || len(p.plan.promotionReconciles) > 0 {
+		if a.publicationEnabled() {
+			a.advancePendingPublications(ctx)
+		}
+		if a.publicationEnabled() || a.hasForceAcceptPending(ctx) {
+			a.mu.Lock()
+			a.reconcileWake = true
+			a.mu.Unlock()
+		}
 	}
 	return nil, nil
+}
+
+// hasForceAcceptPending reports whether any node still awaits shared-ref confirmation for a
+// force-accept, so a synchronous promotion schedules the follow-up finalize pass in the same call.
+func (a *RunActor) hasForceAcceptPending(ctx context.Context) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil || !exists {
+		return false
+	}
+	for _, rec := range st.Nodes {
+		if rec != nil && rec.ForceAcceptPending {
+			return true
+		}
+	}
+	return false
 }
 
 // handleSyncWorkPromotionFailure keeps transient candidate-resolution and promotion failures
@@ -3500,6 +3573,17 @@ func (a *RunActor) publishReconcileProjections(ctx context.Context, req *Reconci
 		// The run projection moved (new node state, artifacts) without a status transition.
 		a.publishRunProjectionEvent(ctx, st)
 	}
+	for _, finalized := range plan.forceFinalized {
+		cp := forceSucceedCheckpoint{
+			Ref:                resumeCheckpointRef{Seq: finalized.rec.ForceAcceptCheckpointSeq},
+			CommitSHA:          finalized.rec.ForceAcceptCheckpointSHA,
+			GatekeeperVerified: finalized.rec.ForceAcceptGatekeeperVerified,
+		}
+		a.publishNodeStateEvent(ctx, st.RunID, finalized.rec, finalized.rec.Status,
+			finalized.priorStatus, finalized.priorErr, finalized.rec.ErrorMessage)
+		a.publishNodeForceAcceptedEvent(ctx, st.RunID, finalized.rec, cp,
+			finalized.rec.ForceAcceptReason, finalized.rec.ForceAcceptSource, finalized.priorStatus)
+	}
 	// The graph itself grew: announce every expanded instance so a dashboard that only holds a
 	// node list can reload the run instead of showing a stale DAG.
 	for _, snapshot := range plan.topology {
@@ -3509,7 +3593,7 @@ func (a *RunActor) publishReconcileProjections(ctx context.Context, req *Reconci
 		}
 		a.publishTopologyChangedEvent(ctx, st.RunID, snapshot)
 	}
-	if isTerminalRunStatus(st.Status) && a.opts.ReminderScheduler != nil && a.ID() != "" {
+	if isTerminalRunStatus(st.Status) && !hasPendingForceAccept(st) && a.opts.ReminderScheduler != nil && a.ID() != "" {
 		_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
 		// A run can terminate while other hosts are still armed on a polling trap: sweep
 		// every recorded poll reminder so nothing wakes the finished run.
@@ -3674,6 +3758,7 @@ func clearResumeLineageFields(rec *nodeStateRecord) {
 	rec.InheritedCheckpointSeq = 0
 	rec.InheritedCheckpointDigest = ""
 	rec.InheritedCheckpointBlobKey = ""
+	rec.LineageCheckpoints = nil
 	rec.LastResumeGeneration = 0
 	rec.LastResumeQCRoundBudget = 0
 	rec.LastResumeCheckpointRef = ""
@@ -4243,6 +4328,16 @@ type reconcilePlanResult struct {
 	// topology holds the graph expansions discovered while planning. They are published only
 	// after the actor mutex is released so no bus call ever runs inside the critical section.
 	topology []topologySnapshot
+	// forceFinalized carries force-accepted nodes whose shared work ref promotion just confirmed,
+	// so their status and audit events publish only after the mutation is durable and unlocked.
+	forceFinalized []forceSucceedFinalizedNotice
+}
+
+// forceSucceedFinalizedNotice describes one force-accepted node finalized after promotion confirmation.
+type forceSucceedFinalizedNotice struct {
+	rec         *nodeStateRecord
+	priorStatus NodeStatus
+	priorErr    string
 }
 
 // addMergeRecovery records one target MergeActor cold-snapshot reconciliation,
@@ -4321,6 +4416,19 @@ func (a *RunActor) planReconcileActionsLocked(
 ) (reconcilePlanResult, error) {
 	var res reconcilePlanResult
 	rootPlan := loaded.Plan
+	// While a FAILED run carries a pending force-accept, only the accepted node's promotion may
+	// advance. Ordinary DAG planning resumes after confirmation makes the run RUNNING.
+	if isTerminalRunStatus(st.Status) && hasPendingForceAccept(*st) {
+		if err := a.planPendingForceAcceptPromotionsLocked(st, &res); err != nil {
+			return res, err
+		}
+		if err := a.finalizeWorkPromotionPendingLocked(st, loaded, &res, true); err != nil {
+			return res, err
+		}
+		if isTerminalRunStatus(st.Status) {
+			return res, nil
+		}
+	}
 	// Resolve outstanding `after` chains first so hosts that just completed stay RUNNING and
 	// keep gating their downstream nodes in this very pass.
 	if seeded, err := a.seedAfterChainsLocked(st, loaded); err != nil {
@@ -4336,7 +4444,7 @@ func (a *RunActor) planReconcileActionsLocked(
 	if err := a.planWorkPromotionsLocked(st, &res); err != nil {
 		return res, err
 	}
-	if err := a.finalizeWorkPromotionPendingLocked(st, loaded, &res); err != nil {
+	if err := a.finalizeWorkPromotionPendingLocked(st, loaded, &res, false); err != nil {
 		return res, err
 	}
 	a.planNibTerminalChecksLocked(st, &res)
@@ -6481,6 +6589,7 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 		return false, err
 	}
 	rec.WorkerMaxQCRounds = workerMaxQCRoundsFromRaw(mat.Raw)
+	rec.WorkerArtifacts = workerArtifactDeclarations(matJSON)
 	if a.opts.TaskDispatcher != nil && !rec.BaseAnchorPublished {
 		// Async anchor publication is outstanding: cloning from an unpublished `sofa/base` ref
 		// would let a forced source rewrite break the very retry the anchor defends.
@@ -6746,6 +6855,35 @@ func prepareNibWorkerIdentity(rec *nodeStateRecord, taskID string, generation ui
 	rec.DecisionAnswered = false
 	rec.NibPaused = false
 	rec.WorkPromotionPending = false
+	clearForceAcceptOverride(rec)
+}
+
+// clearForceAcceptOverride drops the current-execution force-accept projection when a worker
+// starts a fresh generation so an ordinary QC success is never misattributed to an old override.
+// Historical evidence remains in the durable event stream.
+func clearForceAcceptOverride(rec *nodeStateRecord) {
+	rec.ForceAcceptPending = false
+	rec.ForceAcceptArtifactsSnapshot = nil
+	rec.ForceAcceptPendingArtifacts = nil
+	rec.ForceAcceptAwakenedDownstream = nil
+	rec.ForceAccepted = false
+	rec.ForceAcceptReason = ""
+	rec.ForceAcceptSource = session.CallerSource{}
+	rec.ForceAcceptCheckpointSeq = 0
+	rec.ForceAcceptCheckpointSHA = ""
+	rec.ForceAcceptGatekeeperVerified = false
+	rec.ForceAcceptedAt = ""
+	rec.ForceAcceptPending = false
+	rec.ForceAcceptArtifactsSnapshot = nil
+	rec.ForceAcceptPendingArtifacts = nil
+}
+
+func cloneBlobObjectMeta(in *blob.ObjectMeta) *blob.ObjectMeta {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	return &out
 }
 
 // prepareNibWorkerResume reserves the next ControlVersion for a parked nib task before the
@@ -6812,6 +6950,7 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *NodeEventNotificatio
 
 	loaded, stateErr, gone, err := a.loadArchiveForNodeEventLocked(ctx, &st)
 	if err != nil {
+		a.mu.Unlock()
 		return nil, err
 	}
 	if stateErr != nil || gone {
@@ -7057,7 +7196,8 @@ func nodeEventStaleResp(st persistedRunState, rec *nodeStateRecord, notice *Node
 //
 // The slow path reloads the run state after re-acquiring the lock, because another turn may have
 // mutated it while the lock was released. A state reload error and a vanished run both surface as
-// NotFound, matching the pre-refactor contract. The archive error is returned with a.mu released.
+// NotFound, matching the pre-refactor contract. Every return path leaves a.mu held, including an
+// archive download error.
 func (a *RunActor) loadArchiveForNodeEventLocked(ctx context.Context, st *persistedRunState) (*plan.LoadedArchive, error, bool, error) {
 	loaded, err := a.ensureArchiveLoadedNoLockHint(st)
 	if err == nil {
@@ -7066,10 +7206,10 @@ func (a *RunActor) loadArchiveForNodeEventLocked(ctx context.Context, st *persis
 	snapshot := *st
 	a.mu.Unlock()
 	loaded, err = a.ensureArchiveLoaded(ctx, snapshot)
+	a.mu.Lock()
 	if err != nil {
 		return nil, nil, false, err
 	}
-	a.mu.Lock()
 	reloaded, exists, loadErr := a.loadStateLocked(ctx)
 	if loadErr != nil || !exists {
 		return nil, loadErr, true, nil
@@ -8242,9 +8382,23 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 		return nil, pauseErr
 	}
 
-	// Re-read the authoritative state: NodeActor.PauseNode settles QUEUED_SLOT/PENDING nodes without
-	// emitting an event, so a pause whose only in-flight work was queued must converge here instead of
-	// waiting for the next reconcile tick.
+	st, err = a.convergePauseSettle(ctx, st)
+	if err != nil {
+		return nil, err
+	}
+	return &PauseRunResp{
+		Paused:      st.Status == RunStatusPaused || st.Status == RunStatusPausing,
+		RunID:       st.RunID,
+		Status:      st.Status,
+		PauseSource: effectivePauseSource(st),
+		Revision:    st.Revision,
+	}, nil
+}
+
+// convergePauseSettle re-reads the authoritative state after pausing workers: NodeActor.PauseNode
+// settles QUEUED_SLOT/PENDING nodes without emitting an event, so a pause whose only in-flight work
+// was queued must converge here instead of waiting for the next reconcile tick.
+func (a *RunActor) convergePauseSettle(ctx context.Context, st persistedRunState) (persistedRunState, error) {
 	var needWake bool
 	a.mu.Lock()
 	cur, ok, _ := a.loadStateLocked(ctx)
@@ -8259,9 +8413,8 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 	}
 	a.mu.Unlock()
 	if settleErr != nil {
-		return nil, settleErr
+		return st, settleErr
 	}
-
 	if needWake {
 		// The settle this call performed must be consumed by the reconciler: it never runs on the
 		// caller's stack, so the PAUSING -> PAUSED -> RUNNING sequence stays inside reconcile turns.
@@ -8273,13 +8426,7 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 	} else {
 		a.syncOperatorAndEvents(ctx, st)
 	}
-	return &PauseRunResp{
-		Paused:      st.Status == RunStatusPaused || st.Status == RunStatusPausing,
-		RunID:       st.RunID,
-		Status:      st.Status,
-		PauseSource: effectivePauseSource(st),
-		Revision:    st.Revision,
-	}, nil
+	return st, nil
 }
 
 // prepareGlobalPauseLocked fences a global pause intent by generation and skips Runs a global
@@ -9861,69 +10008,63 @@ func (a *RunActor) validateResumeCheckpoint(ctx context.Context, prior resumeFai
 }
 
 func resumeCheckpointCandidates(snapshot *task.GetTaskResp, prior resumeFailedNodePrior) []resumeCheckpointCandidate {
-	out := make([]resumeCheckpointCandidate, 0, len(snapshot.CheckpointHistory)+2)
-	seen := make(map[string]struct{}, len(snapshot.CheckpointHistory)+2)
-	add := func(seq uint64, digest, blobKey string) {
-		digest = strings.TrimSpace(digest)
-		blobKey = strings.TrimSpace(blobKey)
-		if blobKey == "" || digest == "" {
-			return
-		}
-		key := blobKey + "|" + digest
-		if _, ok := seen[key]; ok {
-			return
-		}
-		seen[key] = struct{}{}
-		out = append(out, resumeCheckpointCandidate{Seq: seq, Digest: digest, BlobKey: blobKey})
+	watermark := checkpoint.Candidate{
+		Seq: snapshot.CheckpointSeq, Digest: snapshot.CheckpointDigest, BlobKey: snapshot.CheckpointBlobKey,
 	}
-	add(snapshot.CheckpointSeq, snapshot.CheckpointDigest, snapshot.CheckpointBlobKey)
-	history := append([]task.CheckpointRef(nil), snapshot.CheckpointHistory...)
-	sort.SliceStable(history, func(i, j int) bool { return history[i].Seq > history[j].Seq })
-	for _, ref := range history {
-		add(ref.Seq, ref.OutcomeDigest, ref.BlobKey)
+	history := make([]checkpoint.Candidate, 0, len(snapshot.CheckpointHistory))
+	for _, ref := range snapshot.CheckpointHistory {
+		history = append(history, checkpoint.Candidate{Seq: ref.Seq, Digest: ref.OutcomeDigest, BlobKey: ref.BlobKey})
 	}
-	add(prior.inheritedSeq, prior.inheritedDigest, prior.inheritedBlobKey)
+	ordered := checkpoint.OrderedCandidates(watermark, history, checkpoint.Candidate{
+		Seq: prior.inheritedSeq, Digest: prior.inheritedDigest, BlobKey: prior.inheritedBlobKey,
+	})
+	out := make([]resumeCheckpointCandidate, 0, len(ordered))
+	for _, c := range ordered {
+		out = append(out, resumeCheckpointCandidate{Seq: c.Seq, Digest: c.Digest, BlobKey: c.BlobKey})
+	}
 	return out
 }
 
 func validateResumeCheckpointCandidate(ctx context.Context, store blob.Store, candidate resumeCheckpointCandidate) (resumeCheckpointRef, bool, string, error) {
+	ref, _, valid, cause, err := decodeResumeCheckpointCandidate(ctx, store, candidate)
+	return ref, valid, cause, err
+}
+
+func decodeResumeCheckpointCandidate(ctx context.Context, store blob.Store, candidate resumeCheckpointCandidate) (resumeCheckpointRef, checkpoint.CheckpointRecord, bool, string, error) {
 	key := strings.TrimSpace(candidate.BlobKey)
 	digest := strings.TrimSpace(candidate.Digest)
 	if key == "" || digest == "" {
-		return resumeCheckpointRef{}, false, "checkpoint blob reference is incomplete", nil
+		return resumeCheckpointRef{}, checkpoint.CheckpointRecord{}, false, "checkpoint blob reference is incomplete", nil
 	}
 	ref := resumeCheckpointRef{Seq: candidate.Seq, Digest: digest, BlobKey: key}
 	if store == nil {
-		return ref, true, "", nil
+		return ref, checkpoint.CheckpointRecord{}, true, "", nil
 	}
 	reader, _, err := store.Get(ctx, key, digest)
 	if err != nil {
 		if errors.Is(err, blob.ErrNotFound) || errors.Is(err, blob.ErrDigestMismatch) {
-			return resumeCheckpointRef{}, false, "checkpoint blob is missing or corrupt", nil
+			return resumeCheckpointRef{}, checkpoint.CheckpointRecord{}, false, "checkpoint blob is missing or corrupt", nil
 		}
-		return resumeCheckpointRef{}, false, "", fmt.Errorf("%w: checkpoint blob lookup failed: %w", ErrResumeLookupTransient, err)
+		return resumeCheckpointRef{}, checkpoint.CheckpointRecord{}, false, "", fmt.Errorf("%w: checkpoint blob lookup failed: %w", ErrResumeLookupTransient, err)
 	}
 	data, readErr := io.ReadAll(io.LimitReader(reader, maxResumeCheckpointBlobBytes+1))
 	_ = reader.Close()
 	if readErr != nil {
 		if errors.Is(readErr, blob.ErrNotFound) || errors.Is(readErr, blob.ErrDigestMismatch) {
-			return resumeCheckpointRef{}, false, "checkpoint blob is missing or corrupt", nil
+			return resumeCheckpointRef{}, checkpoint.CheckpointRecord{}, false, "checkpoint blob is missing or corrupt", nil
 		}
-		return resumeCheckpointRef{}, false, "", fmt.Errorf("%w: checkpoint blob read failed: %w", ErrResumeLookupTransient, readErr)
+		return resumeCheckpointRef{}, checkpoint.CheckpointRecord{}, false, "", fmt.Errorf("%w: checkpoint blob read failed: %w", ErrResumeLookupTransient, readErr)
 	}
 	if len(data) > maxResumeCheckpointBlobBytes {
-		return resumeCheckpointRef{}, false, "checkpoint blob exceeds size limit", nil
+		return resumeCheckpointRef{}, checkpoint.CheckpointRecord{}, false, "checkpoint blob exceeds size limit", nil
 	}
-	var marker struct {
-		Kind string `json:"kind"`
-	}
-	if err := json.Unmarshal(data, &marker); err == nil && strings.TrimSpace(marker.Kind) != "" {
-		return resumeCheckpointRef{}, false, "latest checkpoint reference is a worker lifecycle marker", nil
+	if checkpoint.IsLifecycleMarker(data) {
+		return resumeCheckpointRef{}, checkpoint.CheckpointRecord{}, false, "latest checkpoint reference is a worker lifecycle marker", nil
 	}
 	var record checkpoint.CheckpointRecord
 	if parseErr := json.Unmarshal(data, &record); parseErr == nil {
 		if record.Seq == 0 || record.Status != checkpoint.StatusComplete {
-			return resumeCheckpointRef{}, false, "checkpoint record is not a completed checkpoint", nil
+			return resumeCheckpointRef{}, checkpoint.CheckpointRecord{}, false, "checkpoint record is not a completed checkpoint", nil
 		}
 		// The task watermark is the worker's per-generation nib checkpoint sequence, which resets
 		// when a new generation starts. The decoded record's ordinal is authoritative across resumes.
@@ -9931,9 +10072,9 @@ func validateResumeCheckpointCandidate(ctx context.Context, store blob.Store, ca
 		if consumed, ok := coresession.QCLedgerSnapshotCurrentRound(record.QCLedgerSnapshot); ok {
 			ref.ConsumedQCRound = consumed
 		}
-		return ref, true, "", nil
+		return ref, record, true, "", nil
 	}
-	return resumeCheckpointRef{}, false, "checkpoint blob is unreadable", nil
+	return resumeCheckpointRef{}, checkpoint.CheckpointRecord{}, false, "checkpoint blob is unreadable", nil
 }
 
 func resumeConfiguredQCRoundBudget(cached int, snapshot *task.GetTaskResp) int {
@@ -11302,35 +11443,44 @@ func buildNodeRunSummaries(st *persistedRunState) []NodeRunSummary {
 	nodes := make([]NodeRunSummary, 0, len(st.Nodes))
 	for _, rec := range st.Nodes {
 		nodes = append(nodes, NodeRunSummary{
-			Address:                  rec.Address,
-			CanonicalAddress:         rec.CanonicalAddress,
-			Kind:                     rec.Kind,
-			ModulePath:               rec.ModulePath,
-			Status:                   rec.Status,
-			CurrentEpoch:             rec.CurrentEpoch,
-			TaskID:                   rec.TaskID,
-			Generation:               rec.Generation,
-			ControlVersion:           rec.ControlVersion,
-			WorkBranch:               rec.WorkBranch,
-			CommitSHA:                rec.CommitSHA,
-			Artifacts:                slices.Clone(rec.Artifacts),
-			DynamicKeys:              slices.Clone(rec.DynamicKeys),
-			AfterSteps:               slices.Clone(rec.AfterSteps),
-			ErrorMessage:             rec.ErrorMessage,
-			InitialRepoURL:           rec.InitialRepoURL,
-			InitialRef:               rec.InitialRef,
-			InitialBaseSHA:           rec.InitialBaseSHA,
-			RepoURL:                  rec.RepoURL,
-			BaseSHA:                  rec.BaseSHA,
-			DependsOn:                slices.Clone(rec.DependsOn),
-			ParentDynamicAddr:        rec.ParentDynamicAddr,
-			ResumeGuidanceID:           rec.LastResumeGuidanceID,
-			ResumeGuidanceSource:       rec.LastResumeGuidanceSource,
-			ResumeGuidanceMessage:      rec.LastResumeGuidanceMessage,
-			ResumeGuidanceGeneration:   rec.LastResumeGeneration,
-			InheritedCheckpointSeq:     rec.InheritedCheckpointSeq,
-			InheritedCheckpointDigest:  rec.InheritedCheckpointDigest,
-			InheritedCheckpointBlobKey: rec.InheritedCheckpointBlobKey,
+			Address:                       rec.Address,
+			CanonicalAddress:              rec.CanonicalAddress,
+			Kind:                          rec.Kind,
+			ModulePath:                    rec.ModulePath,
+			Status:                        rec.Status,
+			CurrentEpoch:                  rec.CurrentEpoch,
+			TaskID:                        rec.TaskID,
+			Generation:                    rec.Generation,
+			ControlVersion:                rec.ControlVersion,
+			WorkBranch:                    rec.WorkBranch,
+			CommitSHA:                     rec.CommitSHA,
+			Artifacts:                     slices.Clone(rec.Artifacts),
+			DynamicKeys:                   slices.Clone(rec.DynamicKeys),
+			AfterSteps:                    slices.Clone(rec.AfterSteps),
+			ErrorMessage:                  rec.ErrorMessage,
+			InitialRepoURL:                rec.InitialRepoURL,
+			InitialRef:                    rec.InitialRef,
+			InitialBaseSHA:                rec.InitialBaseSHA,
+			RepoURL:                       rec.RepoURL,
+			BaseSHA:                       rec.BaseSHA,
+			DependsOn:                     slices.Clone(rec.DependsOn),
+			ParentDynamicAddr:             rec.ParentDynamicAddr,
+			ResumeGuidanceID:              rec.LastResumeGuidanceID,
+			ResumeGuidanceSource:          rec.LastResumeGuidanceSource,
+			ResumeGuidanceMessage:         rec.LastResumeGuidanceMessage,
+			ResumeGuidanceGeneration:      rec.LastResumeGeneration,
+			InheritedCheckpointSeq:        rec.InheritedCheckpointSeq,
+			InheritedCheckpointDigest:     rec.InheritedCheckpointDigest,
+			InheritedCheckpointBlobKey:    rec.InheritedCheckpointBlobKey,
+			LineageCheckpoints:            slices.Clone(rec.LineageCheckpoints),
+			ForceAccepted:                 rec.ForceAccepted,
+			ForceAcceptReason:             rec.ForceAcceptReason,
+			ForceAcceptSource:             rec.ForceAcceptSource,
+			ForceAcceptCheckpointSeq:      rec.ForceAcceptCheckpointSeq,
+			ForceAcceptCheckpointSHA:      rec.ForceAcceptCheckpointSHA,
+			ForceAcceptGatekeeperVerified: rec.ForceAcceptGatekeeperVerified,
+			ForceAcceptedAt:               rec.ForceAcceptedAt,
+			ForceAcceptPending:            rec.ForceAcceptPending,
 		})
 	}
 	attachSerializedSlices(st, nodes)
@@ -13025,6 +13175,7 @@ func resetModuleRecordForCascade(rec *nodeStateRecord) {
 func resetWorkerRecordForCascade(rec *nodeStateRecord, clearBase bool) {
 	bumpNibTaskGenerationIfOwned(rec)
 	clearResumeLineageFields(rec)
+	clearForceAcceptOverride(rec)
 	rec.Status = StatusPending
 	rec.AfterSteps = nil
 	rec.AfterChainResolved = false

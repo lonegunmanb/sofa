@@ -46,6 +46,7 @@ func (r *WorkerRunner) executeWorkQCLoop(ctx context.Context, st *runState) (Nod
 
 func (r *WorkerRunner) runWorkPhase(ctx context.Context, st *runState) (NodeOutcome, loopAction, error) {
 	st.refreshBoard()
+	st.gatekeeperVerifiedTree = ""
 	st.workAttempt++
 	params, err := st.buildWorkTurn()
 	if err != nil {
@@ -249,12 +250,13 @@ func (r *WorkerRunner) runGatekeeperPhase(ctx context.Context, st *runState) (No
 	}
 	st.gatekeeperAttempt++
 	st.emitGatekeeper(harnessruntime.EventGatekeeperStart, st.gatekeeperAttempt, fmt.Sprintf("running %d gatekeeper(s)", len(qc.Gatekeepers)))
+	testedTree := r.captureGatekeeperTestedTree(ctx, st.qcWorkspaceDir)
 	results, gkFail, gkErr, phaseErr := r.executeGatekeepers(ctx, st)
 	if phaseErr != nil {
 		outcome, failErr := failedOutcome(phaseErr)
 		return outcome, loopReturn, failErr
 	}
-	return r.handleGatekeeperResult(ctx, st, results, gkFail, gkErr)
+	return r.handleGatekeeperResult(ctx, st, results, gkFail, gkErr, testedTree)
 }
 
 func (r *WorkerRunner) executeGatekeepers(ctx context.Context, st *runState) ([]sandboxruntime.GatekeeperRunResult, *sandboxruntime.GatekeeperFailure, error, error) {
@@ -302,7 +304,7 @@ func (r *WorkerRunner) executeGatekeepers(ctx context.Context, st *runState) ([]
 	return roundResults, gkFail, gkErr, nil
 }
 
-func (r *WorkerRunner) handleGatekeeperResult(ctx context.Context, st *runState, results []sandboxruntime.GatekeeperRunResult, gkFail *sandboxruntime.GatekeeperFailure, gkErr error) (NodeOutcome, loopAction, error) {
+func (r *WorkerRunner) handleGatekeeperResult(ctx context.Context, st *runState, results []sandboxruntime.GatekeeperRunResult, gkFail *sandboxruntime.GatekeeperFailure, gkErr error, testedTree string) (NodeOutcome, loopAction, error) {
 	if gkErr != nil {
 		st.emitGatekeeper(harnessruntime.EventGatekeeperFailure, st.gatekeeperAttempt, gkErr.Error())
 		outcome, failErr := failedOutcome(gkErr)
@@ -310,6 +312,8 @@ func (r *WorkerRunner) handleGatekeeperResult(ctx context.Context, st *runState,
 	}
 	if gkFail == nil {
 		st.gatekeeperResults = results
+		st.gatekeeperVerifiedTree = testedTree
+		r.markCheckpointsMatchingTree(ctx, st, testedTree)
 		st.emitGatekeeper(harnessruntime.EventGatekeeperResult, st.gatekeeperAttempt, "gatekeeper passed")
 		return NodeOutcome{}, loopNext, nil
 	}

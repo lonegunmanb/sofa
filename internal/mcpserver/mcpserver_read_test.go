@@ -1339,6 +1339,7 @@ func TestMCPReadTools_LogTailCapSensitiveMaskAndDecisionDeeplink(t *testing.T) {
 			"sofa_delete_run",
 			"sofa_delete_var",
 			"sofa_diverge_node",
+			"sofa_force_succeed_node",
 			"sofa_fork_run",
 			"sofa_mint_plan_upload",
 			"sofa_pause_run",

@@ -68,6 +68,9 @@ type memBackend struct {
 	resumeQueued      bool
 	failedResumeCalls []run.ResumeFailedNodeReq
 	failedResumeErr   map[string]error
+	forceSucceedCalls []run.ForceSucceedNodeReq
+	forceSucceedErr   map[string]error
+	forceSucceedResp  *run.ForceSucceedNodeResp
 	nextGeneration    uint64
 	// resumeErr / resumeResp inject a late RunActor refusal after the resume preflight passed.
 	resumeErr        error
@@ -686,6 +689,58 @@ func (b *memBackend) RerunNode(_ context.Context, runID string, req *run.RerunNo
 	}
 	st.Status = run.RunStatusRunning
 	return &run.RerunNodeResp{Accepted: true, RunStatus: run.RunStatusRunning}, nil
+}
+
+func (b *memBackend) ForceSucceedNode(_ context.Context, runID string, req *run.ForceSucceedNodeReq) (*run.ForceSucceedNodeResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st, ok := b.runs[runID]
+	if !ok {
+		return nil, run.ErrRunNotFound
+	}
+	b.forceSucceedCalls = append(b.forceSucceedCalls, *req)
+	if b.forceSucceedErr != nil && b.forceSucceedErr[runID] != nil {
+		return nil, b.forceSucceedErr[runID]
+	}
+	if b.forceSucceedResp != nil {
+		resp := *b.forceSucceedResp
+		return &resp, nil
+	}
+	node, ok := b.nodes[runID+"\x00"+req.NodeAddr]
+	if !ok || node == nil {
+		return nil, run.ErrNodeNotFound
+	}
+	node.Status = run.StatusSucceeded
+	node.LastError = ""
+	workBranch := "sofa/work/" + runID + "/" + req.NodeAddr
+	if sum := findMemNodeSummary(st, req.NodeAddr); sum != nil {
+		sum.Status = run.StatusSucceeded
+		sum.ErrorMessage = ""
+		sum.WorkBranch = workBranch
+		sum.CommitSHA = "deadbeef"
+		sum.ForceAccepted = true
+		sum.ForceAcceptReason = req.Reason
+		sum.ForceAcceptSource = req.Source
+		sum.ForceAcceptCheckpointSHA = "deadbeef"
+		sum.ForceAcceptGatekeeperVerified = !req.AllowUnverifiedGatekeeper
+	}
+	if st.Status == run.RunStatusFailed {
+		st.Status = run.RunStatusRunning
+	}
+	return &run.ForceSucceedNodeResp{
+		Succeeded:          true,
+		ForceAccepted:      true,
+		RunID:              runID,
+		NodeAddr:           req.NodeAddr,
+		Status:             run.StatusSucceeded,
+		WorkBranch:         workBranch,
+		CommitSHA:          "deadbeef",
+		AwakenedDownstream: []string{},
+		RunStatus:          st.Status,
+		CheckpointSeq:      3,
+		CheckpointSHA:      "deadbeef",
+		GatekeeperVerified: !req.AllowUnverifiedGatekeeper,
+	}, nil
 }
 
 func (b *memBackend) ResumeFailedNode(_ context.Context, runID string, req *run.ResumeFailedNodeReq) (*run.ResumeFailedNodeResp, error) {

@@ -16,6 +16,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/git/substrate"
 	"github.com/lonegunmanb/sofa/internal/hcloverride"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	"github.com/lonegunmanb/sofa/nib/session"
@@ -72,7 +73,9 @@ const (
 	ErrCodeInvalidState            = "INVALID_STATE"
 	ErrCodeStaleEpoch              = "STALE_EPOCH"
 	ErrCodeNoCheckpoint            = "NO_CHECKPOINT"
+	ErrCodeGatekeeperUnverified    = "GATEKEEPER_UNVERIFIED"
 	ErrCodeResumeTransient         = "RESUME_LOOKUP_TRANSIENT"
+	ErrCodeForceSucceedTransient   = "FORCE_SUCCEED_LOOKUP_TRANSIENT"
 	ErrCodeSystemPaused            = "SYSTEM_PAUSED"
 )
 
@@ -85,8 +88,12 @@ var (
 	ErrRunConflict = errors.New("run: state conflict")
 	// ErrNoCheckpoint indicates a FAILED node has no persisted resumable checkpoint.
 	ErrNoCheckpoint = errors.New("run: failed node has no resumable checkpoint")
+	// ErrGatekeeperUnverified indicates a checkpoint whose gatekeeper verification was not recorded.
+	ErrGatekeeperUnverified = errors.New("run: checkpoint gatekeeper verification is required")
 	// ErrResumeLookupTransient indicates checkpoint lookup failed transiently and may be retried.
 	ErrResumeLookupTransient = errors.New("run: checkpoint lookup temporarily unavailable")
+	// ErrForceSucceedLookupTransient indicates force-succeed checkpoint lookup failed transiently.
+	ErrForceSucceedLookupTransient = errors.New("run: force-succeed checkpoint lookup temporarily unavailable")
 )
 
 // RunStatus identifies the authoritative lifecycle state of a RunActor.
@@ -179,9 +186,23 @@ type NodeRunSummary struct {
 	ResumeGuidanceGeneration uint64               `json:"resume_guidance_generation,omitempty"`
 	// InheritedCheckpoint* expose the permitted pre-resume checkpoint reference so the control
 	// plane can project server-computed resume eligibility scoped to the current lineage.
-	InheritedCheckpointSeq     uint64 `json:"inherited_checkpoint_seq,omitempty"`      //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	InheritedCheckpointDigest  string `json:"inherited_checkpoint_digest,omitempty"`   //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	InheritedCheckpointBlobKey string `json:"inherited_checkpoint_blob_key,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	InheritedCheckpointSeq     uint64 `json:"inherited_checkpoint_seq,omitempty"`
+	InheritedCheckpointDigest  string `json:"inherited_checkpoint_digest,omitempty"`
+	InheritedCheckpointBlobKey string `json:"inherited_checkpoint_blob_key,omitempty"`
+	// LineageCheckpoints are the run-persisted lineage-scoped checkpoint references available
+	// even after the nib task terminal receipt expires.
+	LineageCheckpoints []task.CheckpointRef `json:"lineage_checkpoints,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	// ForceAccepted and the ForceAccept* audit fields expose the operator override that
+	// promoted a FAILED worker node's checkpoint commit to SUCCEEDED.
+	ForceAccepted                 bool                 `json:"force_accepted,omitempty"`
+	ForceAcceptReason             string               `json:"force_accept_reason,omitempty"`
+	ForceAcceptSource             session.CallerSource `json:"force_accept_source,omitempty"`
+	ForceAcceptCheckpointSeq      uint64               `json:"force_accept_checkpoint_seq,omitempty"`
+	ForceAcceptCheckpointSHA      string               `json:"force_accept_checkpoint_sha,omitempty"`
+	ForceAcceptGatekeeperVerified bool                 `json:"force_accept_gatekeeper_verified,omitempty"`
+	ForceAcceptedAt               string               `json:"force_accepted_at,omitempty"`
+	// ForceAcceptPending marks a force-accept whose shared work ref promotion has not yet confirmed.
+	ForceAcceptPending bool `json:"force_accept_pending,omitempty"`
 }
 
 // SerializedSliceSummary is the observability view of one serialized_worker slice.
@@ -1106,19 +1127,19 @@ type WorkerEstopAck struct {
 
 // SystemPauseResp reports the durable global pause status plus the derived per-provenance counts.
 type SystemPauseResp struct {
-	Paused             bool              `json:"paused"`
-	EStop              bool              `json:"estop"`
-	PauseSource        string            `json:"pause_source,omitempty"`
-	KilledLeases       int               `json:"killed_leases,omitempty"`
-	WorkerAcks         []WorkerEstopAck  `json:"worker_acks"`
-	UnreachableWorkers []string          `json:"unreachable_workers"`
+	Paused             bool             `json:"paused"`
+	EStop              bool             `json:"estop"`
+	PauseSource        string           `json:"pause_source,omitempty"`
+	KilledLeases       int              `json:"killed_leases,omitempty"`
+	WorkerAcks         []WorkerEstopAck `json:"worker_acks"`
+	UnreachableWorkers []string         `json:"unreachable_workers"`
 	// WorkerEstopStatus distinguishes a confirmed zero fan-out from an unreachable worker or a
 	// failed worker enumeration. WorkerDiscoveryError carries the enumeration failure detail.
 	WorkerEstopStatus    string `json:"worker_estop_status,omitempty"`
 	WorkerDiscoveryError string `json:"worker_discovery_error,omitempty"`
 	// RegistryLatchError is set when the durable registry reconnect latch could not yet be
 	// reconciled to the authoritative generation.
-	RegistryLatchError string `json:"registry_latch_error,omitempty"`
+	RegistryLatchError string            `json:"registry_latch_error,omitempty"`
 	Reason             string            `json:"reason,omitempty"`
 	GraceSeconds       *int              `json:"grace_seconds,omitempty"`
 	Immediate          bool              `json:"immediate,omitempty"`
@@ -1232,6 +1253,61 @@ type ResumeFailedNodeResp struct {
 	RunStatus     RunStatus  `json:"run_status,omitempty"`
 	ErrorCode     string     `json:"error_code,omitempty"`
 	ErrorMessage  string     `json:"error_message,omitempty"`
+}
+
+// ForceSucceedNodeReq force-accepts one FAILED worker node's latest valid checkpoint commit as
+// SUCCEEDED, promoting that commit to its shared work branch so downstream nodes can continue.
+type ForceSucceedNodeReq struct {
+	NodeAddr                  string `json:"node_addr"`
+	Reason                    string `json:"reason"`
+	AllowUnverifiedGatekeeper bool   `json:"allow_unverified_gatekeeper,omitempty"`
+	// ExpectedCheckpointSHA is the checkpoint commit identity the operator confirmed. When set,
+	// a differing selected checkpoint is rejected as a conflict rather than promoting another one.
+	ExpectedCheckpointSHA string               `json:"expected_checkpoint_sha,omitempty"`
+	Source                session.CallerSource `json:"source,omitempty"`
+}
+
+// ForceSucceedNodeResp reports the force-succeed promotion outcome or a structured domain error.
+type ForceSucceedNodeResp struct {
+	Succeeded          bool       `json:"succeeded"`
+	ForceAccepted      bool       `json:"force_accepted"`
+	Pending            bool       `json:"pending,omitempty"`
+	AlreadySucceeded   bool       `json:"already_succeeded,omitempty"`
+	RunID              string     `json:"run_id,omitempty"`
+	NodeAddr           string     `json:"node_addr,omitempty"`
+	Status             NodeStatus `json:"status,omitempty"`
+	WorkBranch         string     `json:"work_branch,omitempty"`
+	CommitSHA          string     `json:"commit_sha,omitempty"`
+	AwakenedDownstream []string   `json:"awakened_downstream,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	RunStatus          RunStatus  `json:"run_status,omitempty"`
+	CheckpointSeq      uint64     `json:"checkpoint_seq,omitempty"`
+	CheckpointSHA      string     `json:"checkpoint_sha,omitempty"`
+	GatekeeperVerified bool       `json:"gatekeeper_verified,omitempty"`
+	ErrorCode          string     `json:"error_code,omitempty"`
+	ErrorMessage       string     `json:"error_message,omitempty"`
+}
+
+// DecodeForceSucceedNodeError translates ForceSucceedNodeResp domain codes back into sentinel errors.
+func DecodeForceSucceedNodeError(resp *ForceSucceedNodeResp, err error) error {
+	if err != nil {
+		return err
+	}
+	if resp == nil {
+		return errors.New("run: nil ForceSucceedNode response")
+	}
+	if resp.ErrorCode != "" {
+		if resp.ErrorCode == ErrCodeInvalidInput {
+			if resp.ErrorMessage != "" {
+				return fmt.Errorf("%w: %s", ErrInvalidInput, resp.ErrorMessage)
+			}
+			return ErrInvalidInput
+		}
+		return mapRunErrorCode(resp.ErrorCode, resp.ErrorMessage)
+	}
+	if !resp.Succeeded && !resp.Pending {
+		return ErrRunConflict
+	}
+	return nil
 }
 
 // WakeFailedNodeReq wakes a single FAILED node without resurrecting its failed siblings.
@@ -1492,8 +1568,12 @@ func mapRunErrorCode(code, msg string) error {
 		return wrap(gitx.ErrInvalidBaseSHA)
 	case ErrCodeNoCheckpoint:
 		return wrap(ErrNoCheckpoint)
+	case ErrCodeGatekeeperUnverified:
+		return wrap(ErrGatekeeperUnverified)
 	case ErrCodeResumeTransient:
 		return wrap(ErrResumeLookupTransient)
+	case ErrCodeForceSucceedTransient:
+		return wrap(ErrForceSucceedLookupTransient)
 	default:
 		if msg != "" {
 			return errors.New(msg)
@@ -1617,6 +1697,7 @@ type RunClient interface {
 	ResumeRun(ctx context.Context, req *ResumeRunReq) (*ResumeRunResp, error)
 	RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNodeResp, error)
 	ResumeFailedNode(ctx context.Context, req *ResumeFailedNodeReq) (*ResumeFailedNodeResp, error)
+	ForceSucceedNode(ctx context.Context, req *ForceSucceedNodeReq) (*ForceSucceedNodeResp, error)
 	DeleteRun(ctx context.Context, req *DeleteRunReq) (*DeleteRunResp, error)
 	GetRunState(ctx context.Context, req *GetRunStateReq) (*GetRunStateResp, error)
 	ListDecisions(ctx context.Context, req *ListDecisionsReq) (*ListDecisionsResp, error)
@@ -1716,6 +1797,7 @@ type RunClientStub struct {
 	ResumeRun              func(context.Context, *ResumeRunReq) (*ResumeRunResp, error)
 	RerunNode              func(context.Context, *RerunNodeReq) (*RerunNodeResp, error)
 	ResumeFailedNode       func(context.Context, *ResumeFailedNodeReq) (*ResumeFailedNodeResp, error)
+	ForceSucceedNode       func(context.Context, *ForceSucceedNodeReq) (*ForceSucceedNodeResp, error)
 	DeleteRun              func(context.Context, *DeleteRunReq) (*DeleteRunResp, error)
 	GetRunState            func(context.Context, *GetRunStateReq) (*GetRunStateResp, error)
 	ListDecisions          func(context.Context, *ListDecisionsReq) (*ListDecisionsResp, error)
@@ -1784,6 +1866,14 @@ func (c *directRunClient) RerunNode(ctx context.Context, req *RerunNodeReq) (*Re
 func (c *directRunClient) ResumeFailedNode(ctx context.Context, req *ResumeFailedNodeReq) (*ResumeFailedNodeResp, error) {
 	resp, err := c.actor.ResumeFailedNode(ctx, req)
 	if decErr := DecodeResumeFailedNodeError(resp, err); decErr != nil {
+		return resp, decErr
+	}
+	return resp, nil
+}
+
+func (c *directRunClient) ForceSucceedNode(ctx context.Context, req *ForceSucceedNodeReq) (*ForceSucceedNodeResp, error) {
+	resp, err := c.actor.ForceSucceedNode(ctx, req)
+	if decErr := DecodeForceSucceedNodeError(resp, err); decErr != nil {
 		return resp, decErr
 	}
 	return resp, nil
@@ -1877,6 +1967,14 @@ func (c *daprRunClient) RerunNode(ctx context.Context, req *RerunNodeReq) (*Reru
 func (c *daprRunClient) ResumeFailedNode(ctx context.Context, req *ResumeFailedNodeReq) (*ResumeFailedNodeResp, error) {
 	resp, err := c.stub.ResumeFailedNode(ctx, req)
 	if decErr := DecodeResumeFailedNodeError(resp, err); decErr != nil {
+		return resp, decErr
+	}
+	return resp, nil
+}
+
+func (c *daprRunClient) ForceSucceedNode(ctx context.Context, req *ForceSucceedNodeReq) (*ForceSucceedNodeResp, error) {
+	resp, err := c.stub.ForceSucceedNode(ctx, req)
+	if decErr := DecodeForceSucceedNodeError(resp, err); decErr != nil {
 		return resp, decErr
 	}
 	return resp, nil

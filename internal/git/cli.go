@@ -1636,6 +1636,81 @@ func (a *CLIAdapter) SquashCommitsSinceBase(
 	return squashedSHA, true, nil
 }
 
+// CommitTreeSHA returns the Git tree object SHA recorded by commitSHA in workspaceDir.
+func (a *CLIAdapter) CommitTreeSHA(ctx context.Context, workspaceDir, commitSHA string) (string, error) {
+	if strings.TrimSpace(workspaceDir) == "" {
+		return "", errors.New("workspace directory is required")
+	}
+	cleanSHA := strings.TrimSpace(commitSHA)
+	if !IsValidCommitSHA(cleanSHA) {
+		return "", fmt.Errorf("unexpected commit sha %q", cleanSHA)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return a.commitTreeSHA(ctx, workspaceDir, nil, nil, cleanSHA)
+}
+
+// WorktreeTreeSHA returns the Git tree object SHA of workspaceDir's current worktree content.
+// It mirrors stageAllPreservingExecutableModes in a throwaway index (GIT_INDEX_FILE) so the real
+// index is never mutated, and preserves executable bits recorded in the real index the same way a
+// checkpoint commit does.
+func (a *CLIAdapter) WorktreeTreeSHA(ctx context.Context, workspaceDir string) (string, error) {
+	if strings.TrimSpace(workspaceDir) == "" {
+		return "", errors.New("workspace directory is required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := a.ValidateWorkspaceLimits(ctx, workspaceDir); err != nil {
+		return "", err
+	}
+	executable, err := a.indexExecutablePaths(ctx, workspaceDir, nil, nil)
+	if err != nil {
+		return "", err
+	}
+	tmpDir, err := os.MkdirTemp("", "sofa-treehash-")
+	if err != nil {
+		return "", fmt.Errorf("worktree tree hash: create temp index dir: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	indexPath := filepath.Join(tmpDir, "index")
+	env := append(sanitizedGitBaseEnv(os.Environ()), "GIT_TERMINAL_PROMPT=0", "GIT_INDEX_FILE="+indexPath)
+	if _, _, _, err := a.runGit(ctx, workspaceDir, env, nil, "read-tree", "HEAD"); err != nil {
+		return "", fmt.Errorf("worktree tree hash: read HEAD: %w", err)
+	}
+	if _, _, _, err := a.runGit(ctx, workspaceDir, env, nil, "add", "-A"); err != nil {
+		return "", fmt.Errorf("worktree tree hash: stage worktree: %w", err)
+	}
+	if len(executable) > 0 {
+		cached, err := a.indexCachedPaths(ctx, workspaceDir, env, nil)
+		if err != nil {
+			return "", err
+		}
+		existing := make([]string, 0, len(executable))
+		for _, rel := range executable {
+			if _, ok := cached[rel]; ok {
+				existing = append(existing, rel)
+			}
+		}
+		if len(existing) > 0 {
+			args := append([]string{"update-index", "--chmod=+x", "--"}, existing...)
+			if _, _, _, err := a.runGit(ctx, workspaceDir, env, nil, args...); err != nil {
+				return "", fmt.Errorf("worktree tree hash: preserve executable modes: %w", err)
+			}
+		}
+	}
+	out, _, _, err := a.runGit(ctx, workspaceDir, env, nil, "write-tree")
+	if err != nil {
+		return "", fmt.Errorf("worktree tree hash: write tree: %w", err)
+	}
+	treeSHA := strings.TrimSpace(out)
+	if !IsValidCommitSHA(treeSHA) {
+		return "", fmt.Errorf("unexpected tree sha %q", treeSHA)
+	}
+	return treeSHA, nil
+}
+
 func (a *CLIAdapter) commitTreeSHA(ctx context.Context, workDir string, env, secrets []string, sha string) (string, error) {
 	out, _, _, err := a.runGit(ctx, workDir, env, secrets, "rev-parse", sha+"^{tree}")
 	if err != nil {

@@ -31,6 +31,7 @@ import (
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
+	nibcheckpoint "github.com/lonegunmanb/sofa/nib/checkpoint"
 	nibharness "github.com/lonegunmanb/sofa/nib/harness"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
@@ -1176,11 +1177,28 @@ var (
 	_ git.QCWorkspaceRestorer         = (*attemptScopedGitAdapter)(nil)
 	_ git.MigrationStarter            = (*attemptScopedGitAdapter)(nil)
 	_ git.WorkspaceLimiter            = (*attemptScopedGitAdapter)(nil)
+	_ git.TreeHasher                  = (*attemptScopedGitAdapter)(nil)
 	_ session.GitExecutableModeSetter = (*attemptScopedGitAdapter)(nil)
 	_ session.GitignoreHost           = (*attemptScopedGitAdapter)(nil)
 	_ hostWorkspaceGit                = (*attemptScopedGitAdapter)(nil)
 	_ nestingRepoGit                  = (*attemptScopedGitAdapter)(nil)
 )
+
+func (a *attemptScopedGitAdapter) WorktreeTreeSHA(ctx context.Context, workspaceDir string) (string, error) {
+	hasher, ok := a.inner.(git.TreeHasher)
+	if !ok || hasher == nil {
+		return "", fmt.Errorf("worker runner: git adapter %T does not support tree hashing", a.inner)
+	}
+	return hasher.WorktreeTreeSHA(ctx, workspaceDir)
+}
+
+func (a *attemptScopedGitAdapter) CommitTreeSHA(ctx context.Context, workspaceDir, commitSHA string) (string, error) {
+	hasher, ok := a.inner.(git.TreeHasher)
+	if !ok || hasher == nil {
+		return "", fmt.Errorf("worker runner: git adapter %T does not support tree hashing", a.inner)
+	}
+	return hasher.CommitTreeSHA(ctx, workspaceDir, commitSHA)
+}
 
 func (a *attemptScopedGitAdapter) ResolveBranchSHA(ctx context.Context, repoURL, branch string, auth git.AuthConfig) (string, error) {
 	// Branch inputs (upstream work refs, based_source, previous checkpoints) are explicit
@@ -1410,15 +1428,16 @@ func (a *attemptScopedGitAdapter) unsupported(operation string) error {
 // attemptScopedControlPlane scopes branch records and mirrors completed checkpoints to the Runtime.
 type attemptScopedControlPlane struct {
 	NodeControlPlane
-	scope       attemptScope
-	runID       string
-	nodeAddr    string
-	taskID      string
-	decisions   nibworker.DecisionClient
-	checkpoints nibworker.CheckpointStore
-	secrets     nibworker.SecretAccess
-	mu          sync.Mutex
-	completed   uint64
+	scope           attemptScope
+	runID           string
+	nodeAddr        string
+	taskID          string
+	decisions       nibworker.DecisionClient
+	checkpoints     nibworker.CheckpointStore
+	secrets         nibworker.SecretAccess
+	mu              sync.Mutex
+	completed       uint64
+	lastMirroredSeq uint64
 }
 
 // NewAttemptScopedControlPlane wraps base with attempt-scoped branch references and
@@ -1615,7 +1634,49 @@ func (c *attemptScopedControlPlane) mirrorCheckpoint(ctx context.Context, seq ui
 	}
 	c.mu.Lock()
 	c.completed++
+	c.lastMirroredSeq = seq
 	c.mu.Unlock()
+	return nil
+}
+
+// MarkCheckpointGatekeeperVerified records a sidecar marker beside the latest checkpoint blob so a
+// later force-succeed can verify the gatekeeper passed for that exact checkpoint sequence, commit,
+// and tested tree.
+func (c *attemptScopedControlPlane) MarkCheckpointGatekeeperVerified(ctx context.Context, epoch, seq uint64, sha, treeSHA string) error {
+	if c.checkpoints == nil || seq == 0 || strings.TrimSpace(sha) == "" || strings.TrimSpace(treeSHA) == "" {
+		return nil
+	}
+	markerStore, ok := c.checkpoints.(interface {
+		PutMarker(context.Context, string, []byte) error
+	})
+	if !ok {
+		return nil
+	}
+	blobKey := c.checkpointBlobKey(seq)
+	c.mu.Lock()
+	isLatestMirrored := c.lastMirroredSeq == seq
+	c.mu.Unlock()
+	if isLatestMirrored {
+		if keyer, ok := c.checkpoints.(interface{ LastCheckpointBlobKey() string }); ok {
+			if actual := strings.TrimSpace(keyer.LastCheckpointBlobKey()); actual != "" {
+				blobKey = actual
+			}
+		}
+	}
+	data, err := nibcheckpoint.EncodeGatekeeperVerification(nibcheckpoint.GatekeeperVerification{
+		Version:       1,
+		Verified:      true,
+		CheckpointSeq: seq,
+		CheckpointSHA: strings.TrimSpace(sha),
+		TreeSHA:       strings.TrimSpace(treeSHA),
+		Epoch:         epoch,
+	})
+	if err != nil {
+		return fmt.Errorf("sofa executor: encode gatekeeper marker: %w", err)
+	}
+	if err := markerStore.PutMarker(ctx, nibcheckpoint.GatekeeperMarkerKey(blobKey), data); err != nil {
+		return fmt.Errorf("sofa executor: persist gatekeeper marker: %w", err)
+	}
 	return nil
 }
 

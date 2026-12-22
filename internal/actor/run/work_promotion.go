@@ -12,6 +12,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/git/substrate"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
+	"github.com/lonegunmanb/sofa/nib/artifact"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/protocol"
@@ -197,6 +198,32 @@ func (a *RunActor) planWorkPromotionsLocked(st *persistedRunState, res *reconcil
 	return nil
 }
 
+// planPendingForceAcceptPromotionsLocked advances only the promotion state machines of nodes
+// awaiting force-accept confirmation. While the run is terminal, unrelated workers must not be
+// promoted or finalized.
+func (a *RunActor) planPendingForceAcceptPromotionsLocked(st *persistedRunState, res *reconcilePlanResult) error {
+	if st == nil || res == nil {
+		return nil
+	}
+	canons := make([]string, 0, len(st.Nodes))
+	for canon := range st.Nodes {
+		canons = append(canons, canon)
+	}
+	slices.Sort(canons)
+	now := a.opts.Clock()
+	async := a.opts.TaskDispatcher != nil
+	for _, canon := range canons {
+		rec := st.Nodes[canon]
+		if rec == nil || !rec.ForceAcceptPending || !rec.WorkPromotionPending {
+			continue
+		}
+		if err := a.planOneWorkPromotionLocked(st, rec, now, async, res); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // planOneWorkPromotionLocked advances at most one step of a single worker's promotion.
 func (a *RunActor) planOneWorkPromotionLocked(st *persistedRunState, rec *nodeStateRecord, now time.Time, async bool, res *reconcilePlanResult) error {
 	// A host whose own work finished keeps RUNNING while its after chain drains; its work
@@ -276,6 +303,7 @@ func (a *RunActor) finalizeWorkPromotionPendingLocked(
 	st *persistedRunState,
 	loaded *plan.LoadedArchive,
 	res *reconcilePlanResult,
+	onlyForceAccept bool,
 ) error {
 	if st == nil || res == nil {
 		return nil
@@ -290,10 +318,19 @@ func (a *RunActor) finalizeWorkPromotionPendingLocked(
 		if rec == nil || !rec.WorkPromotionPending || !workPromotionPublished(st, rec) {
 			continue
 		}
+		if onlyForceAccept && !rec.ForceAcceptPending {
+			continue
+		}
 		if rec.Kind == "merge" && !mergePromotionReadyForFinalize(rec) {
 			continue
 		}
+		priorStatus := rec.Status
+		priorErr := rec.ErrorMessage
 		rec.WorkPromotionPending = false
+		if rec.ForceAcceptPending {
+			a.finalizeForceAcceptedNodeLocked(st, loaded, rec, priorStatus, priorErr, res)
+			continue
+		}
 		rec.ErrorMessage = ""
 		hasChain, err := a.resolveAfterChainLocked(st, loaded, rec)
 		if err != nil {
@@ -315,6 +352,36 @@ func (a *RunActor) finalizeWorkPromotionPendingLocked(
 		res.mutated = true
 	}
 	return nil
+}
+
+// finalizeForceAcceptedNodeLocked completes a pending force-accept only after the shared work ref
+// serves the accepted checkpoint commit. The recovered artifacts are indexed with the same
+// contract as a normal QC success so downstream consumers see the publication before release.
+func (a *RunActor) finalizeForceAcceptedNodeLocked(
+	st *persistedRunState,
+	loaded *plan.LoadedArchive,
+	rec *nodeStateRecord,
+	priorStatus NodeStatus,
+	priorErr string,
+	res *reconcilePlanResult,
+) {
+	artifacts := slices.Clone(rec.ForceAcceptPendingArtifacts)
+	if len(artifacts) > 0 && st.PublishedArtifacts == nil {
+		st.PublishedArtifacts = make(map[string]artifact.PublishedArtifact, len(artifacts))
+	}
+	rec.ForceAcceptPending = false
+	rec.ForceAcceptPendingArtifacts = nil
+	rec.ForceAcceptAwakenedDownstream = forceSucceedDownstreamPending(loaded, st, rec.CanonicalAddress)
+	a.applyForceSucceedOutcomeLocked(st, loaded, rec, rec.WorkBranch, rec.CommitSHA, rec.CanonicalAddress, artifacts)
+	if rec.Status != StatusFailed && st.Status == RunStatusFailed && !st.ManualPaused {
+		st.Status = RunStatusRunning
+		st.ErrorMessage = ""
+		res.statusChanged = true
+	}
+	res.forceFinalized = append(res.forceFinalized, forceSucceedFinalizedNotice{
+		rec: snapshotNodeState(rec), priorStatus: priorStatus, priorErr: priorErr,
+	})
+	res.mutated = true
 }
 
 // mergePromotionReadyForFinalize prevents an intermediate merged candidate from completing a

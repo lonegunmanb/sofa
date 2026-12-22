@@ -122,6 +122,11 @@ func (f *fakeRunBackend) ResumeFailedNode(context.Context, string, *run.ResumeFa
 	return &run.ResumeFailedNodeResp{}, nil
 }
 
+func (f *fakeRunBackend) ForceSucceedNode(context.Context, string, *run.ForceSucceedNodeReq) (*run.ForceSucceedNodeResp, error) {
+	f.recordWrite("ForceSucceedNode")
+	return &run.ForceSucceedNodeResp{}, nil
+}
+
 func (f *fakeRunBackend) EnqueueInterjection(context.Context, string, string, *run.EnqueueInterjectionReq) (*run.EnqueueInterjectionResp, error) {
 	f.recordWrite("EnqueueInterjection")
 	return &run.EnqueueInterjectionResp{}, nil
@@ -321,6 +326,10 @@ func TestCachingBackend_WriteMethodsInvalidateRun(t *testing.T) {
 		}},
 		{"ResumeFailedNode", func(ctx context.Context, c *server.CachingBackend) error {
 			_, err := c.ResumeFailedNode(ctx, "run-1", &run.ResumeFailedNodeReq{NodeAddr: "source.project"})
+			return err
+		}},
+		{"ForceSucceedNode", func(ctx context.Context, c *server.CachingBackend) error {
+			_, err := c.ForceSucceedNode(ctx, "run-1", &run.ForceSucceedNodeReq{NodeAddr: "source.project", Reason: "test"})
 			return err
 		}},
 		{"EnqueueInterjection", func(ctx context.Context, c *server.CachingBackend) error {

@@ -446,6 +446,7 @@ func (s *Server) mountAuthedNodeRoutes(authed chi.Router) {
 	authed.Get("/runs/{run_id}/nodes/{node_id}/logs", s.handleGetNodeLogs)
 	authed.Post("/runs/{run_id}/nodes/{node_id}/rerun", s.handleRerunNode)
 	authed.Post("/runs/{run_id}/nodes/{node_id}/resume", s.handleResumeNode)
+	authed.Post("/runs/{run_id}/nodes/{node_id}/force-succeed", s.handleForceSucceedNode)
 	authed.Get("/runs/{run_id}/nodes/{node_id}/messages", s.handleListBoardMessages)
 	authed.Post("/runs/{run_id}/nodes/{node_id}/messages", s.handlePostBoardMessage)
 	authed.Post("/runs/{run_id}/nodes/{node_id}/diary-messages", s.handlePostBoardMessage)

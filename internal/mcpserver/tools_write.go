@@ -27,6 +27,7 @@ const (
 	ToolDeleteRun           = "sofa_delete_run"
 	ToolRerunNode           = "sofa_rerun_node"
 	ToolResumeFailedNode    = "sofa_resume_failed_node"
+	ToolForceSucceedNode    = "sofa_force_succeed_node"
 	ToolDivergeNode         = "sofa_diverge_node"
 	ToolPostBoardMessage    = "sofa_post_board_message"
 	ToolRespondDecision     = "sofa_respond_decision"
@@ -130,6 +131,17 @@ func registerNodeWriteTools(server *mcp.Server, h *Handler) {
 	}, h.resumeFailedNodeTool)
 
 	mcp.AddTool(server, &mcp.Tool{
+		Name:  ToolForceSucceedNode,
+		Title: "Force succeed node",
+		Description: "HIGH-IMPACT: force-accept a FAILED worker node's latest valid checkpoint as SUCCEEDED, " +
+			"promoting that checkpoint commit to the node's work branch and waking all downstream nodes. " +
+			"A non-empty `reason` is required and recorded in the audit trail. Refuses checkpoints whose " +
+			"gatekeeper verification marker is missing or mismatched unless `allow_unverified_gatekeeper` " +
+			"is true. Refused with SYSTEM_PAUSED while the system is globally paused.",
+		Annotations: highImpactAnnotations("Force succeed node"),
+	}, h.forceSucceedNodeTool)
+
+	mcp.AddTool(server, &mcp.Tool{
 		Name:  ToolDivergeNode,
 		Title: "Diverge node",
 		Description: "Branch the run into a self-contained clone that re-executes the selected node and " +
@@ -203,6 +215,16 @@ func openWorldAnnotations(title string) *mcp.ToolAnnotations {
 // destructiveAnnotations marks a tool that removes state.
 func destructiveAnnotations(title string) *mcp.ToolAnnotations {
 	return &mcp.ToolAnnotations{Title: title, ReadOnlyHint: false, DestructiveHint: annotationBool(true)}
+}
+
+// highImpactAnnotations marks a destructive yet idempotent high-impact mutation.
+func highImpactAnnotations(title string) *mcp.ToolAnnotations {
+	return &mcp.ToolAnnotations{
+		Title:           title,
+		ReadOnlyHint:    false,
+		DestructiveHint: annotationBool(true),
+		IdempotentHint:  true,
+	}
 }
 
 func annotationBool(value bool) *bool { return &value }
@@ -482,6 +504,43 @@ func (h *Handler) resumeFailedNodeTool(ctx context.Context, request *mcp.CallToo
 	})
 	if err != nil {
 		return nil, ResumeFailedNodeResult{}, toJSONRPCError(err)
+	}
+	return nil, *result, nil
+}
+
+// --------------------------------------------------------------------------- sofa_force_succeed_node
+
+type forceSucceedNodeIn struct {
+	RunID                     string `json:"run_id" jsonschema:"run id"`
+	NodeAddr                  string `json:"node_addr" jsonschema:"canonical node address of a FAILED worker node"`
+	Reason                    string `json:"reason" jsonschema:"required operator audit reason for force-accepting the checkpoint"`
+	AllowUnverifiedGatekeeper bool   `json:"allow_unverified_gatekeeper,omitempty" jsonschema:"acknowledge and allow promotion when the gatekeeper did not verify the checkpoint"`
+	ExpectedCheckpointSHA     string `json:"expected_checkpoint_sha,omitempty" jsonschema:"checkpoint commit identity the caller confirmed; a differing selection is rejected as conflict"`
+}
+
+func (h *Handler) forceSucceedNodeTool(ctx context.Context, request *mcp.CallToolRequest, in forceSucceedNodeIn) (*mcp.CallToolResult, ForceSucceedNodeResult, error) {
+	runID, err := requiredID(in.RunID, "run_id")
+	if err != nil {
+		return nil, ForceSucceedNodeResult{}, err
+	}
+	nodeAddr, err := requiredID(in.NodeAddr, "node_addr")
+	if err != nil {
+		return nil, ForceSucceedNodeResult{}, err
+	}
+	reason := strings.TrimSpace(in.Reason)
+	if reason == "" {
+		return nil, ForceSucceedNodeResult{}, invalidParams("reason is required")
+	}
+	result, err := h.svc.MCPForceSucceedNode(ctx, ForceSucceedNodeQuery{
+		RunID:                     runID,
+		NodeAddr:                  nodeAddr,
+		Reason:                    reason,
+		AllowUnverifiedGatekeeper: in.AllowUnverifiedGatekeeper,
+		ExpectedCheckpointSHA:     strings.TrimSpace(in.ExpectedCheckpointSHA),
+		Caller:                    callerIdentity(request),
+	})
+	if err != nil {
+		return nil, ForceSucceedNodeResult{}, toJSONRPCError(err)
 	}
 	return nil, *result, nil
 }

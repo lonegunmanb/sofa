@@ -136,6 +136,9 @@ type nibTerminalAdoption struct {
 	FinishedAt    time.Time
 	FailureReport string
 	PinRequired   bool
+	// CheckpointRefs carries the lineage-scoped checkpoint references observed on the live task
+	// snapshot so they are persisted on the run before the terminal receipt is released.
+	CheckpointRefs []task.CheckpointRef
 }
 
 type nibTerminalPersistFunc func(context.Context, nibTerminalAdoption) error
@@ -413,7 +416,8 @@ func (a *RunActor) adoptNibTerminalReceipt(ctx context.Context, bridge *NibTaskB
 		Generation: check.generation, Attempt: resp.Attempt, Status: receipt.Status,
 		OutcomeDigest: receipt.OutcomeDigest, ArtifactRefs: slices.Clone(receipt.ArtifactRefs),
 		FinishedAt: receipt.FinishedAt, FailureReport: nibTerminalFailureReport(receipt, resp.Reason),
-		PinRequired: len(receipt.ArtifactRefs) > 0,
+		PinRequired:    len(receipt.ArtifactRefs) > 0,
+		CheckpointRefs: lineageCheckpointRefsFromTask(resp),
 	}
 	if err := a.nibTerminalAdopter(bridge).Adopt(ctx, adoption); err != nil {
 		return true, err
@@ -457,7 +461,52 @@ func (a *RunActor) persistNibTerminalAdoption(ctx context.Context, ad nibTermina
 	return a.saveStateLocked(ctx, cur)
 }
 
+// lineageCheckpointRefsFromTask captures the task snapshot's newest-first deduplicated
+// checkpoint lineage so it survives normal nib terminal retention expiry on the run.
+func lineageCheckpointRefsFromTask(resp *task.GetTaskResp) []task.CheckpointRef {
+	if resp == nil {
+		return nil
+	}
+	refs := make([]task.CheckpointRef, 0, len(resp.CheckpointHistory)+1)
+	if resp.CheckpointSeq != 0 || strings.TrimSpace(resp.CheckpointBlobKey) != "" {
+		refs = append(refs, task.CheckpointRef{
+			Seq: resp.CheckpointSeq, BlobKey: resp.CheckpointBlobKey, OutcomeDigest: resp.CheckpointDigest,
+		})
+	}
+	refs = append(refs, resp.CheckpointHistory...)
+	sort.SliceStable(refs, func(i, j int) bool { return refs[i].Seq > refs[j].Seq })
+	seen := make(map[string]struct{}, len(refs))
+	out := refs[:0]
+	for _, ref := range refs {
+		if strings.TrimSpace(ref.BlobKey) == "" && strings.TrimSpace(ref.OutcomeDigest) == "" {
+			continue
+		}
+		key := ref.BlobKey + "|" + ref.OutcomeDigest
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, ref)
+	}
+	return out
+}
+
 func applyNibTerminalAdoptionLocked(cur *persistedRunState, rec *nodeStateRecord, ad nibTerminalAdoption) {
+	if len(ad.CheckpointRefs) > 0 {
+		rec.LineageCheckpoints = append([]task.CheckpointRef(nil), ad.CheckpointRefs...)
+	}
+	if rec.ForceAccepted && (rec.Status == StatusSucceeded || rec.ForceAcceptPending) {
+		// An operator force-accepted this node's checkpoint; a late failed task terminal receipt
+		// must never undo that decision or clear the pending work-ref promotion confirmation.
+		rec.ResultUnknown = false
+		rec.SubmitUnconfirmed = false
+		rec.ResumeInFlight = false
+		rec.TerminalAdoptedGen = ad.Generation
+		rec.TerminalAckPending = true
+		rec.TerminalFinishedAt = ad.FinishedAt
+		rec.TerminalOutcomeDigest = ad.OutcomeDigest
+		return
+	}
 	rec.ResultUnknown = false
 	rec.TerminalAckPending = true
 	rec.TerminalAdoptedGen = ad.Generation

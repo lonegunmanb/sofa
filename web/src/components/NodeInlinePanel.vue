@@ -4,6 +4,7 @@ import {
   apiRequest,
   getNode,
   parseNDJSON,
+  forceSucceedNode,
   postBoardMessage,
   rerunNode,
   resumeNode,
@@ -12,6 +13,7 @@ import {
 import type {
   ConversationEntry,
   DecisionCard,
+  ForceSucceedNodeResponse,
   InterjectTarget,
   LogEvent,
   NodeDetailResponse,
@@ -57,6 +59,7 @@ const emit = defineEmits<{
   (e: 'diverge', nodeAddr: string): void
   (e: 'open-reused-node', payload: { runId: string; nodeAddr: string }): void
   (e: 'decision-answered', payload: { nodeAddr: string; response?: RespondDecisionResponse }): void
+  (e: 'force-succeeded', payload: { nodeAddr: string; response?: ForceSucceedNodeResponse }): void
 }>()
 
 /** Diverge provenance of the current node, taken from the node detail summary. */
@@ -138,6 +141,12 @@ const resumeExtraQCRounds = ref(0)
 const resumeResetQCRounds = ref(true)
 const resuming = ref(false)
 const resumeError = ref('')
+
+const forceSucceedModalOpen = ref(false)
+const forceSucceedReason = ref('')
+const forceSucceedAllowUnverified = ref(false)
+const forcingSucceed = ref(false)
+const forceSucceedError = ref('')
 
 const fullscreen = ref(false)
 const copiedBranch = ref(false)
@@ -520,6 +529,27 @@ const nodeStatus = computed(() => detail.value?.status ?? '')
 const canResumeFromCheckpoint = computed(
   () => nodeStatus.value === 'FAILED' && detail.value?.resume_eligible === true
 )
+const canForceSucceedNode = computed(
+  () => nodeStatus.value === 'FAILED' && detail.value?.force_succeed_eligible === true
+)
+const forceSucceedCheckpointSHA = computed(() => {
+  const projected = detail.value?.force_succeed_checkpoint_sha
+  if (projected) return projected
+  const complete = [...(detail.value?.checkpoints ?? [])]
+    .filter((ckpt) => ckpt.status === 'COMPLETE')
+    .sort((a, b) => b.seq - a.seq)[0]
+  return complete?.final_sha ?? ''
+})
+const forceSucceedGatekeeperVerified = computed(() => detail.value?.gatekeeper_verified === true)
+const forceSucceedNeedsRiskAck = computed(
+  () => canForceSucceedNode.value && !forceSucceedGatekeeperVerified.value
+)
+const forceSucceedSubmitDisabled = computed(
+  () =>
+    forcingSucceed.value ||
+    forceSucceedReason.value.trim() === '' ||
+    (forceSucceedNeedsRiskAck.value && !forceSucceedAllowUnverified.value)
+)
 const pendingArbitrationCard = computed(() =>
   (detail.value?.decision_cards ?? []).find(
     (card) => card.kind === 'arbitration' && card.status === 'PENDING'
@@ -684,6 +714,40 @@ async function submitResume() {
     resumeError.value = err instanceof Error ? err.message : 'Failed to resume node'
   } finally {
     resuming.value = false
+  }
+}
+
+function openForceSucceedModal() {
+  forceSucceedReason.value = ''
+  forceSucceedAllowUnverified.value = false
+  forceSucceedError.value = ''
+  forceSucceedModalOpen.value = true
+}
+
+function closeForceSucceedModal() {
+  if (forcingSucceed.value) return
+  forceSucceedModalOpen.value = false
+}
+
+async function submitForceSucceed() {
+  if (forceSucceedSubmitDisabled.value) return
+  forcingSucceed.value = true
+  forceSucceedError.value = ''
+  try {
+    const response = await forceSucceedNode(props.runId, props.nodeAddr, {
+      reason: forceSucceedReason.value,
+      allowUnverifiedGatekeeper:
+        forceSucceedNeedsRiskAck.value && forceSucceedAllowUnverified.value,
+      expectedCheckpointSha: forceSucceedCheckpointSHA.value || undefined
+    })
+    forceSucceedModalOpen.value = false
+    emit('force-succeeded', { nodeAddr: props.nodeAddr, response })
+    await loadDetail()
+  } catch (err) {
+    forceSucceedError.value =
+      err instanceof Error ? err.message : 'Failed to force-succeed node'
+  } finally {
+    forcingSucceed.value = false
   }
 }
 
@@ -1125,6 +1189,16 @@ async function copyWorkBranch() {
         </button>
       </div>
 
+      <div v-if="canForceSucceedNode" class="resume-entry">
+        <button
+          type="button"
+          data-testid="inline-force-succeed-open"
+          @click="openForceSucceedModal"
+        >
+          Approve &amp; Mark Succeeded
+        </button>
+      </div>
+
       <form class="rerun-form" @submit.prevent="submitRerun">
         <label class="field">
           <span>Rerun reason (required)</span>
@@ -1186,6 +1260,68 @@ async function copyWorkBranch() {
             {{ resuming ? 'Resuming…' : 'Resume from Checkpoint' }}
           </button>
           <p v-if="resumeError" class="error-text" data-testid="resume-error">{{ resumeError }}</p>
+        </form>
+      </div>
+    </Teleport>
+
+    <Teleport to="body">
+      <div
+        v-if="forceSucceedModalOpen"
+        class="resume-modal"
+        data-testid="force-succeed-node-modal"
+        role="dialog"
+        aria-modal="true"
+      >
+        <header class="modal-header">
+          <span>Approve &amp; Mark Succeeded: {{ nodeAddr }}</span>
+          <button
+            type="button"
+            data-testid="force-succeed-modal-close"
+            @click="closeForceSucceedModal"
+          >
+            Close
+          </button>
+        </header>
+        <form class="resume-form" @submit.prevent="submitForceSucceed">
+          <p class="muted">
+            This promotes the node's latest valid checkpoint to its work branch and hands off to
+            downstream nodes, bypassing the normal worker/QC pass.
+          </p>
+          <p data-testid="force-succeed-checkpoint-sha">
+            Checkpoint SHA: <span class="mono">{{ forceSucceedCheckpointSHA || 'unknown' }}</span>
+          </p>
+          <p data-testid="force-succeed-gatekeeper-status">
+            Gatekeeper:
+            <span v-if="forceSucceedGatekeeperVerified">verified</span>
+            <span v-else class="error-text">unverified</span>
+          </p>
+          <label v-if="forceSucceedNeedsRiskAck" class="checkbox">
+            <input
+              v-model="forceSucceedAllowUnverified"
+              type="checkbox"
+              data-testid="force-succeed-allow-unverified"
+            />
+            <span>I understand this checkpoint was not verified by the gatekeeper</span>
+          </label>
+          <label class="field">
+            <span>Audit reason (required)</span>
+            <textarea
+              v-model="forceSucceedReason"
+              rows="2"
+              data-testid="force-succeed-reason-input"
+              placeholder="Why is this failed checkpoint being force-accepted?"
+            />
+          </label>
+          <button
+            type="submit"
+            data-testid="force-succeed-submit"
+            :disabled="forceSucceedSubmitDisabled"
+          >
+            {{ forcingSucceed ? 'Approving…' : 'Approve & Mark Succeeded' }}
+          </button>
+          <p v-if="forceSucceedError" class="error-text" data-testid="force-succeed-error">
+            {{ forceSucceedError }}
+          </p>
         </form>
       </div>
     </Teleport>
