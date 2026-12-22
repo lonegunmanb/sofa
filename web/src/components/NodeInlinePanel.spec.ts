@@ -15,6 +15,7 @@ const apiMocks = vi.hoisted(() => ({
   postBoardMessage: vi.fn(),
   rerunNode: vi.fn(),
   resumeNode: vi.fn(),
+  forceSucceedNode: vi.fn(),
   respondDecision: vi.fn(),
   mintPreviewUrl: vi.fn(),
   getNodeHCL: vi.fn()
@@ -646,6 +647,167 @@ describe('NodeInlinePanel actions', () => {
     })
     expect(apiMocks.getNode).toHaveBeenCalledTimes(2)
     expect(document.body.querySelector('[data-testid="resume-node-modal"]')).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('shows Approve & Mark Succeeded only when the node is FAILED with a valid checkpoint', async () => {
+    apiMocks.getNode.mockResolvedValue(nodeDetail({ status: 'RUNNING', force_succeed_eligible: true }))
+    const active = mountPanel()
+    await flushPromises()
+    expect(active.find('[data-testid="inline-force-succeed-open"]').exists()).toBe(false)
+    active.unmount()
+
+    apiMocks.getNode.mockResolvedValue(
+      nodeDetail({ status: 'FAILED', resume_eligible: true, force_succeed_eligible: false })
+    )
+    const noCkpt = mountPanel()
+    await flushPromises()
+    expect(noCkpt.find('[data-testid="inline-force-succeed-open"]').exists()).toBe(false)
+    noCkpt.unmount()
+
+    apiMocks.getNode.mockResolvedValue(
+      nodeDetail({
+        status: 'FAILED',
+        force_succeed_eligible: true,
+        force_succeed_checkpoint_sha: 'cafebabe1234',
+        gatekeeper_verified: true
+      })
+    )
+    const eligible = mountPanel()
+    await flushPromises()
+    expect(eligible.find('[data-testid="inline-force-succeed-open"]').exists()).toBe(true)
+    eligible.unmount()
+  })
+
+  it('requires explicit risk acknowledgement and reason when gatekeeper is unverified', async () => {
+    apiMocks.getNode.mockResolvedValueOnce(
+      nodeDetail({
+        status: 'FAILED',
+        force_succeed_eligible: true,
+        force_succeed_checkpoint_sha: 'cafebabe1234',
+        gatekeeper_verified: false
+      })
+    )
+    apiMocks.forceSucceedNode.mockResolvedValue({
+      succeeded: true,
+      force_accepted: true,
+      run_id: 'run-1',
+      node_addr: 'worker.a',
+      status: 'SUCCEEDED',
+      work_branch: 'sofa/run-1/worker.a',
+      commit_sha: 'cafebabe1234',
+      awakened_downstream: ['worker.w3'],
+      gatekeeper_verified: false
+    })
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    await wrapper.find('[data-testid="inline-force-succeed-open"]').trigger('click')
+    await nextTick()
+    const modal = document.body.querySelector('[data-testid="force-succeed-node-modal"]')
+    expect(modal).not.toBeNull()
+    expect(modal?.querySelector('[data-testid="force-succeed-checkpoint-sha"]')?.textContent).toContain(
+      'cafebabe1234'
+    )
+    expect(modal?.querySelector('[data-testid="force-succeed-gatekeeper-status"]')?.textContent).toContain(
+      'unverified'
+    )
+
+    apiMocks.getNode.mockResolvedValue(
+      nodeDetail({
+        status: 'SUCCEEDED',
+        summary: {
+          canonical_address: 'worker.a',
+          address: 'worker.a',
+          status: 'SUCCEEDED',
+          force_accepted: true
+        } as never
+      })
+    )
+    const submitButton = modal?.querySelector('[data-testid="force-succeed-submit"]') as HTMLButtonElement
+    expect(submitButton.disabled).toBe(true)
+
+    const reasonInput = modal?.querySelector('[data-testid="force-succeed-reason-input"]') as HTMLTextAreaElement
+    reasonInput.value = 'downstream blocked by flaky QC'
+    reasonInput.dispatchEvent(new Event('input'))
+    await nextTick()
+    expect(submitButton.disabled).toBe(true)
+
+    const riskCheckbox = modal?.querySelector(
+      '[data-testid="force-succeed-allow-unverified"]'
+    ) as HTMLInputElement
+    expect(riskCheckbox).not.toBeNull()
+    riskCheckbox.checked = true
+    riskCheckbox.dispatchEvent(new Event('change'))
+    await nextTick()
+    expect(submitButton.disabled).toBe(false)
+
+    const form = modal?.querySelector('form.resume-form') as HTMLFormElement
+    form.dispatchEvent(new Event('submit', { cancelable: true }))
+    await flushPromises()
+
+    expect(apiMocks.forceSucceedNode).toHaveBeenCalledWith('run-1', 'worker.a', {
+      reason: 'downstream blocked by flaky QC',
+      allowUnverifiedGatekeeper: true,
+      expectedCheckpointSha: 'cafebabe1234'
+    })
+    expect(wrapper.emitted('force-succeeded')?.[0]?.[0]).toMatchObject({
+      nodeAddr: 'worker.a',
+      response: { succeeded: true, force_accepted: true }
+    })
+    expect(apiMocks.getNode).toHaveBeenCalledTimes(2)
+    expect(document.body.querySelector('[data-testid="force-succeed-node-modal"]')).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('force-succeeds a verified checkpoint without requiring the risk checkbox', async () => {
+    apiMocks.getNode.mockResolvedValueOnce(
+      nodeDetail({
+        status: 'FAILED',
+        force_succeed_eligible: true,
+        force_succeed_checkpoint_sha: 'deadbeef9999',
+        gatekeeper_verified: true
+      })
+    )
+    apiMocks.forceSucceedNode.mockResolvedValue({
+      succeeded: true,
+      force_accepted: true,
+      run_id: 'run-1',
+      node_addr: 'worker.a',
+      status: 'SUCCEEDED',
+      work_branch: 'sofa/run-1/worker.a',
+      commit_sha: 'deadbeef9999',
+      awakened_downstream: [],
+      gatekeeper_verified: true
+    })
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    await wrapper.find('[data-testid="inline-force-succeed-open"]').trigger('click')
+    await nextTick()
+    const modal = document.body.querySelector('[data-testid="force-succeed-node-modal"]')
+    expect(modal).not.toBeNull()
+    expect(
+      modal?.querySelector('[data-testid="force-succeed-allow-unverified"]')
+    ).toBeNull()
+    expect(modal?.querySelector('[data-testid="force-succeed-gatekeeper-status"]')?.textContent).toContain(
+      'verified'
+    )
+    apiMocks.getNode.mockResolvedValue(nodeDetail({ status: 'SUCCEEDED' }))
+
+    const reasonInput = modal?.querySelector('[data-testid="force-succeed-reason-input"]') as HTMLTextAreaElement
+    reasonInput.value = 'QC quota exhausted'
+    reasonInput.dispatchEvent(new Event('input'))
+    await nextTick()
+    const form = modal?.querySelector('form.resume-form') as HTMLFormElement
+    form.dispatchEvent(new Event('submit', { cancelable: true }))
+    await flushPromises()
+
+    expect(apiMocks.forceSucceedNode).toHaveBeenCalledWith('run-1', 'worker.a', {
+      reason: 'QC quota exhausted',
+      allowUnverifiedGatekeeper: false,
+      expectedCheckpointSha: 'deadbeef9999'
+    })
     wrapper.unmount()
   })
 

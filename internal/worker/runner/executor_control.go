@@ -103,3 +103,13 @@ func NewScrubbingNodeControlPlane(cp NodeControlPlane, r *redact.Redactor) NodeC
 func (c *scrubbingNodeControlPlane) PostBoardMessage(ctx context.Context, text string) (BoardPostResult, error) {
 	return c.NodeControlPlane.PostBoardMessage(ctx, c.redactor.Scrub(text))
 }
+
+func (c *scrubbingNodeControlPlane) MarkCheckpointGatekeeperVerified(ctx context.Context, epoch, seq uint64, sha, treeSHA string) error {
+	marker, ok := c.NodeControlPlane.(interface {
+		MarkCheckpointGatekeeperVerified(context.Context, uint64, uint64, string, string) error
+	})
+	if !ok {
+		return nil
+	}
+	return marker.MarkCheckpointGatekeeperVerified(ctx, epoch, seq, sha, treeSHA)
+}

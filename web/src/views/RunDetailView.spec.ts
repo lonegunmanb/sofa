@@ -558,6 +558,58 @@ describe('RunDetailView run header and live run events (issue #17)', () => {
     wrapper.unmount()
   })
 
+  it('applies SUCCEEDED and RUNNING immediately when an inline force-succeed succeeds', async () => {
+    apiMocks.getRun.mockResolvedValue(
+      runDetail({
+        run_id: RUN_ID,
+        status: 'FAILED',
+        nodes: [
+          node('worker.a', {
+            status: 'FAILED',
+            current_epoch: 1,
+            error_message: 'worker failed'
+          })
+        ]
+      })
+    )
+    const InlinePanelStub = {
+      name: 'NodeInlinePanel',
+      emits: ['decision-answered', 'diverge', 'open-reused-node', 'force-succeeded'],
+      render: () => null
+    }
+    const wrapper = mount(RunDetailView, {
+      props: { runId: RUN_ID },
+      global: { stubs: { NodeInlinePanel: InlinePanelStub } }
+    })
+    await flushPromises()
+
+    const canvas = wrapper.findComponent({ name: 'DagCanvas' })
+    canvas.vm.$emit('toggle-expand', 'worker.a')
+    await flushPromises()
+
+    const panel = wrapper.findComponent({ name: 'NodeInlinePanel' })
+    expect(panel.exists()).toBe(true)
+    panel.vm.$emit('force-succeeded', {
+      nodeAddr: 'worker.a',
+      response: {
+        succeeded: true,
+        force_accepted: true,
+        run_id: RUN_ID,
+        node_addr: 'worker.a',
+        status: 'SUCCEEDED',
+        work_branch: 'sofa/work/run-1/worker.a',
+        commit_sha: 'deadbeef1234',
+        awakened_downstream: ['worker.b'],
+        run_status: 'RUNNING'
+      }
+    })
+    await flushPromises()
+
+    const card = wrapper.find('[data-node-addr="worker.a"]')
+    expect(card.text()).toContain('SUCCEEDED')
+    wrapper.unmount()
+  })
+
   it('preserves a newer live RUNNING status when the answer response arrives late', async () => {
     apiMocks.getRun.mockResolvedValue(
       runDetail({

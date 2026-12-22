@@ -40,6 +40,7 @@ type writeFakeService struct {
 	lastFork         mcpserver.ForkRunQuery
 	lastDiverge      mcpserver.DivergeNodeQuery
 	lastResumeFailed mcpserver.ResumeFailedNodeQuery
+	lastForceSucceed mcpserver.ForceSucceedNodeQuery
 	lastUpsert       mcpserver.UpsertVarsQuery
 	lastDelete       mcpserver.DeleteVarQuery
 	lastRunDelete    mcpserver.RunLifecycleQuery
@@ -198,6 +199,27 @@ func (f *writeFakeService) MCPResumeFailedNode(_ context.Context, q mcpserver.Re
 		Resumed: true, RunID: q.RunID, NodeAddr: q.NodeAddr, Status: string(run.StatusQueuedSlot),
 		Generation: 2, QCRoundBudget: 6,
 		CheckpointRef: "runs/" + q.RunID + "/checkpoints/" + q.NodeAddr + "/seq-000006.json",
+	}, nil
+}
+
+func (f *writeFakeService) MCPForceSucceedNode(_ context.Context, q mcpserver.ForceSucceedNodeQuery) (*mcpserver.ForceSucceedNodeResult, error) {
+	f.record(q)
+	f.mu.Lock()
+	f.lastForceSucceed = q
+	f.mu.Unlock()
+	return &mcpserver.ForceSucceedNodeResult{
+		Succeeded:          true,
+		ForceAccepted:      true,
+		RunID:              q.RunID,
+		NodeAddr:           q.NodeAddr,
+		Status:             string(run.StatusSucceeded),
+		WorkBranch:         "sofa/work/" + q.RunID + "/" + q.NodeAddr,
+		CommitSHA:          "abc123",
+		AwakenedDownstream: []string{"worker.w2"},
+		RunStatus:          string(run.RunStatusRunning),
+		CheckpointSeq:      2,
+		CheckpointSHA:      "abc123",
+		GatekeeperVerified: !q.AllowUnverifiedGatekeeper,
 	}, nil
 }
 
@@ -440,6 +462,7 @@ func TestMCPWriteTools_ProtocolSurface(t *testing.T) {
 		"sofa_post_board_message",
 		"sofa_respond_decision",
 		"sofa_resume_failed_node",
+		"sofa_force_succeed_node",
 		"sofa_upsert_vars",
 		"sofa_delete_var",
 		"sofa_update_worker_taints",
@@ -571,6 +594,50 @@ func TestMCPWriteTools_LifecycleToolsDelegateAllEleven(t *testing.T) {
 
 // TestMCPWriteTools_ResumeFailedNode drives the checkpoint resume tool through full and default
 // options and proves negative extra rounds are rejected as JSON-RPC invalid params.
+func TestMCPWriteTools_ForceSucceedNode(t *testing.T) {
+	svc := &writeFakeService{}
+	session := newWriteMCPFixture(t, svc)
+
+	out := callTool(t, session, "sofa_force_succeed_node", map[string]any{
+		"run_id":                      "run-1",
+		"node_addr":                   "worker.impl",
+		"reason":                      "hand off validated checkpoint",
+		"allow_unverified_gatekeeper": true,
+	})
+	assert.Equal(t, true, out["succeeded"])
+	assert.Equal(t, true, out["force_accepted"])
+	assert.Equal(t, "run-1", out["run_id"])
+	assert.Equal(t, "worker.impl", out["node_addr"])
+	assert.Equal(t, string(run.StatusSucceeded), out["status"])
+	assert.Equal(t, "sofa/work/run-1/worker.impl", out["work_branch"])
+	assert.Equal(t, "abc123", out["commit_sha"])
+	assert.Equal(t, []any{"worker.w2"}, out["awakened_downstream"])
+	assert.Equal(t, string(run.RunStatusRunning), out["run_status"])
+	assert.EqualValues(t, 2, out["checkpoint_seq"])
+	assert.Equal(t, "abc123", out["checkpoint_sha"])
+	assert.Equal(t, false, out["gatekeeper_verified"])
+
+	q := svc.lastForceSucceed
+	assert.Equal(t, "run-1", q.RunID)
+	assert.Equal(t, "worker.impl", q.NodeAddr)
+	assert.Equal(t, "hand off validated checkpoint", q.Reason)
+	assert.True(t, q.AllowUnverifiedGatekeeper)
+	assert.Equal(t, "sofa-write-test", q.Caller.ClientName)
+
+	_, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "sofa_force_succeed_node",
+		Arguments: map[string]any{
+			"run_id":    "run-1",
+			"node_addr": "worker.impl",
+			"reason":    "   ",
+		},
+	})
+	require.Error(t, err)
+	var rpcErr *jsonrpc.Error
+	require.True(t, errors.As(err, &rpcErr), "expected a *jsonrpc.Error, got %T: %v", err, err)
+	assert.EqualValues(t, jsonrpc.CodeInvalidParams, rpcErr.Code)
+}
+
 func TestMCPWriteTools_ResumeFailedNode(t *testing.T) {
 	svc := &writeFakeService{}
 	session := newWriteMCPFixture(t, svc)

@@ -72,3 +72,16 @@ type ExecutableModeSetter interface {
 }
 
 var _ QCWorkspaceRestorer = (*CLIAdapter)(nil)
+
+// TreeHasher is the narrow consumer-boundary surface used to bind a gatekeeper verdict to the
+// exact trusted tree it tested. It is deliberately not part of Adapter so host-only fakes of
+// Adapter stay source compatible; callers that need it fail closed when it is absent.
+type TreeHasher interface {
+	// WorktreeTreeSHA returns the Git tree object SHA of workspaceDir's current worktree content,
+	// using the same staging semantics as a checkpoint commit without mutating the real index.
+	WorktreeTreeSHA(ctx context.Context, workspaceDir string) (string, error)
+	// CommitTreeSHA returns the Git tree object SHA recorded by commitSHA in workspaceDir.
+	CommitTreeSHA(ctx context.Context, workspaceDir, commitSHA string) (string, error)
+}
+
+var _ TreeHasher = (*CLIAdapter)(nil)

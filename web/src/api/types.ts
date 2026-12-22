@@ -363,6 +363,29 @@ export interface ResumeNodeResponse {
   guidance_id?: string
 }
 
+export interface ForceSucceedNodeOptions {
+  reason: string
+  allowUnverifiedGatekeeper?: boolean
+  expectedCheckpointSha?: string
+}
+
+export interface ForceSucceedNodeResponse {
+  succeeded: boolean
+  pending?: boolean
+  force_accepted: boolean
+  already_succeeded?: boolean
+  run_id: string
+  node_addr: string
+  status: NodeStatus
+  work_branch: string
+  commit_sha: string
+  awakened_downstream: string[]
+  run_status?: RunStatus
+  checkpoint_seq?: number
+  checkpoint_sha?: string
+  gatekeeper_verified?: boolean
+}
+
 export interface CheckpointRecord {
   seq: number
   epoch: number
@@ -696,6 +719,9 @@ export interface NodeDetailResponse {
   worker_app_id?: string
   last_error?: string
   resume_eligible?: boolean
+  force_succeed_eligible?: boolean
+  force_succeed_checkpoint_sha?: string
+  gatekeeper_verified?: boolean
   checkpoints?: CheckpointRecord[]
   pending_interjections?: HumanInterjection[]
   interjection_log?: InterjectionRecord[]

@@ -67,6 +67,7 @@ type Backend interface {
 	DeleteRun(ctx context.Context, runID string, noWait bool) (*run.DeleteRunResp, error)
 	RerunNode(ctx context.Context, runID string, req *run.RerunNodeReq) (*run.RerunNodeResp, error)
 	ResumeFailedNode(ctx context.Context, runID string, req *run.ResumeFailedNodeReq) (*run.ResumeFailedNodeResp, error)
+	ForceSucceedNode(ctx context.Context, runID string, req *run.ForceSucceedNodeReq) (*run.ForceSucceedNodeResp, error)
 	ListDecisions(ctx context.Context, runID string, req *run.ListDecisionsReq) (*run.ListDecisionsResp, error)
 	ListNodeTrapDecisions(ctx context.Context, runID, nodeAddr string) (*run.ListDecisionsResp, error)
 	GetNodeState(ctx context.Context, runID, nodeAddr string) (*run.GetNodeStateResp, error)
@@ -262,6 +263,18 @@ func (b *daprBackend) ResumeFailedNode(ctx context.Context, runID string, req *r
 		return nil, err
 	}
 	return rc.ResumeFailedNode(ctx, req)
+}
+
+func (b *daprBackend) ForceSucceedNode(ctx context.Context, runID string, req *run.ForceSucceedNodeReq) (*run.ForceSucceedNodeResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	rc, err := run.NewDaprRunClient(runID, c)
+	if err != nil {
+		return nil, err
+	}
+	return rc.ForceSucceedNode(ctx, req)
 }
 
 func (b *daprBackend) ListDecisions(ctx context.Context, runID string, req *run.ListDecisionsReq) (*run.ListDecisionsResp, error) {
@@ -534,17 +547,20 @@ type NodeDetailResponse struct {
 	QCSession       *NodeSessionDetail  `json:"qc_session,omitempty"`
 	// WorkerConfig is the sanitized effective configuration projection (slice 113). Dispatched
 	// nodes project the actor's DispatchSpec; PENDING nodes fall back to the compiled plan.
-	WorkerConfig         *run.WorkerConfigSummary          `json:"worker_config,omitempty"`
-	ActivePhase          SessionPhase                      `json:"active_phase,omitempty"`
-	ResumeEligible       bool                              `json:"resume_eligible"`
-	Checkpoints          []checkpoint.CheckpointRecord     `json:"checkpoints,omitempty"`           //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	PendingInterjections []session.HumanInterjection       `json:"pending_interjections,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	InterjectionLog      []run.InterjectionRecord          `json:"interjection_log,omitempty"`      //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	DecisionCards        []run.DecisionCard                `json:"decision_cards,omitempty"`        //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	Artifacts            []artifact.PublishedArtifact      `json:"artifacts,omitempty"`             //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	Outcome              *runnerpkg.NodeOutcome            `json:"outcome,omitempty"`
-	AfterSteps           []AfterStepView                   `json:"after_steps,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	QCVerdicts           []runnerpkg.QCRoundVerdictSummary `json:"qc_verdicts,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	WorkerConfig              *run.WorkerConfigSummary          `json:"worker_config,omitempty"`
+	ActivePhase               SessionPhase                      `json:"active_phase,omitempty"`
+	ResumeEligible            bool                              `json:"resume_eligible"`
+	ForceSucceedEligible      bool                              `json:"force_succeed_eligible"`
+	ForceSucceedCheckpointSHA string                            `json:"force_succeed_checkpoint_sha,omitempty"`
+	GatekeeperVerified        *bool                             `json:"gatekeeper_verified,omitempty"`
+	Checkpoints               []checkpoint.CheckpointRecord     `json:"checkpoints,omitempty"`           //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	PendingInterjections      []session.HumanInterjection       `json:"pending_interjections,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	InterjectionLog           []run.InterjectionRecord          `json:"interjection_log,omitempty"`      //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	DecisionCards             []run.DecisionCard                `json:"decision_cards,omitempty"`        //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Artifacts                 []artifact.PublishedArtifact      `json:"artifacts,omitempty"`             //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	Outcome                   *runnerpkg.NodeOutcome            `json:"outcome,omitempty"`
+	AfterSteps                []AfterStepView                   `json:"after_steps,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	QCVerdicts                []runnerpkg.QCRoundVerdictSummary `json:"qc_verdicts,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	// Conversation is the cross-epoch board conversation projection (060d).
 	Conversation               []session.ConversationEntry `json:"conversation,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	PendingUnrepliedHumanCount int                         `json:"pending_unreplied_human_count"`
@@ -1564,11 +1580,16 @@ func (s *Server) applyTaskStateToNodeSummary(
 	if resp == nil || !resp.Found {
 		return false, nil
 	}
-	if status, ok := nibTaskStatusToNodeStatus(resp.Status); ok {
-		sum.Status = status
-	}
 	if resp.ControlVersion > 0 {
 		sum.ControlVersion = resp.ControlVersion
+	}
+	// A RunActor force-accept override is authoritative for the current execution; the retained
+	// FAILED nib terminal receipt must not regress the node projection while it is still retained.
+	if sum.ForceAccepted {
+		return true, nil
+	}
+	if status, ok := nibTaskStatusToNodeStatus(resp.Status); ok {
+		sum.Status = status
 	}
 	if reason := strings.TrimSpace(resp.Reason); reason != "" {
 		sum.ErrorMessage = reason
@@ -1583,47 +1604,66 @@ func (s *Server) applyTaskStateToNodeDetail(
 	detail *NodeDetailResponse,
 	fresh bool,
 ) error {
-	if sum == nil || detail == nil || strings.TrimSpace(sum.TaskID) == "" {
+	if sum == nil || detail == nil {
 		return nil
 	}
-	proxy := s.nibProxy()
-	if !proxy.hasClient() {
-		return nil
-	}
-	if fresh {
-		proxy.invalidateTask(sum.TaskID)
-	}
-	resp, apiErr := proxy.getTask(ctx, sum.TaskID, sum.Generation)
-	if apiErr != nil {
-		if apiErr.Status == http.StatusNotFound {
-			return nil
+	var resp *task.GetTaskResp
+	if strings.TrimSpace(sum.TaskID) != "" {
+		if proxy := s.nibProxy(); proxy.hasClient() {
+			if fresh {
+				proxy.invalidateTask(sum.TaskID)
+			}
+			fetched, apiErr := proxy.getTask(ctx, sum.TaskID, sum.Generation)
+			if apiErr != nil {
+				if apiErr.Status != http.StatusNotFound {
+					return wrapNibProxyError(apiErr)
+				}
+			} else if fetched != nil && fetched.Found {
+				resp = fetched
+			}
 		}
-		return wrapNibProxyError(apiErr)
 	}
-	if resp == nil || !resp.Found {
-		return nil
+	if resp != nil {
+		s.applyRetainedNibTaskStateToDetail(ctx, runID, canonical, sum, detail, resp)
 	}
-	if status, ok := nibTaskStatusToNodeStatus(resp.Status); ok {
-		sum.Status = status
-		detail.Status = status
-	} else {
-		detail.Status = sum.Status
-	}
+	detail.ForceSucceedEligible, detail.ForceSucceedCheckpointSHA, detail.GatekeeperVerified =
+		s.nibNodeForceSucceedProjection(ctx, sum, resp, detail)
+	return nil
+}
+
+// applyRetainedNibTaskStateToDetail projects the still-retained nib task snapshot onto the node
+// detail. A RunActor force-accept override wins over the retained FAILED terminal receipt for
+// status/error/outcome, while task diagnostics such as checkpoint history remain available.
+func (s *Server) applyRetainedNibTaskStateToDetail(
+	ctx context.Context,
+	runID, canonical string,
+	sum *run.NodeRunSummary,
+	detail *NodeDetailResponse,
+	resp *task.GetTaskResp,
+) {
 	if resp.ControlVersion > 0 {
 		sum.ControlVersion = resp.ControlVersion
 	}
-	reason := strings.TrimSpace(resp.Reason)
-	if resp.Terminal != nil {
-		if terminalErr := strings.TrimSpace(resp.Terminal.ErrorMessage); terminalErr != "" {
-			reason = terminalErr
+	if !sum.ForceAccepted {
+		if status, ok := nibTaskStatusToNodeStatus(resp.Status); ok {
+			sum.Status = status
+			detail.Status = status
+		} else {
+			detail.Status = sum.Status
 		}
-	}
-	if outcome := nibTaskOutcome(resp); outcome != nil {
-		detail.Outcome = outcome
-	}
-	if reason != "" {
-		sum.ErrorMessage = reason
-		detail.LastError = reason
+		reason := strings.TrimSpace(resp.Reason)
+		if resp.Terminal != nil {
+			if terminalErr := strings.TrimSpace(resp.Terminal.ErrorMessage); terminalErr != "" {
+				reason = terminalErr
+			}
+		}
+		if outcome := nibTaskOutcome(resp); outcome != nil {
+			detail.Outcome = outcome
+		}
+		if reason != "" {
+			sum.ErrorMessage = reason
+			detail.LastError = reason
+		}
 	}
 	if resp.Generation > 0 {
 		detail.CurrentEpoch = resp.Generation
@@ -1637,7 +1677,6 @@ func (s *Server) applyTaskStateToNodeDetail(
 		detail.Conversation = mergeConversationEntries(detail.Conversation, checkpointConversationEntry(publicRec))
 	}
 	detail.ResumeEligible = s.nibNodeResumeEligible(ctx, sum, resp, detail)
-	return nil
 }
 
 func publicCheckpointRecord(rec checkpoint.CheckpointRecord) checkpoint.CheckpointRecord {
@@ -2475,6 +2514,118 @@ func resumeFallbackResponse(runID, nodeAddr string) map[string]any {
 		"generation":      uint64(0),
 		"qc_round_budget": 0,
 		"checkpoint_ref":  "",
+	}
+}
+
+func (s *Server) handleForceSucceedNode(w http.ResponseWriter, r *http.Request) {
+	runID := chi.URLParam(r, "run_id")
+	nodeAddr := decodeNodeIDParam(r)
+	var body struct {
+		Reason                    string `json:"reason"`
+		AllowUnverifiedGatekeeper bool   `json:"allow_unverified_gatekeeper"`
+		ExpectedCheckpointSHA     string `json:"expected_checkpoint_sha"`
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json body: %v", err))
+			return
+		}
+	}
+	reason := strings.TrimSpace(body.Reason)
+	if reason == "" {
+		writeJSONError(w, http.StatusBadRequest, "reason is required")
+		return
+	}
+	resp, err := s.cfg.Backend.ForceSucceedNode(r.Context(), runID, &run.ForceSucceedNodeReq{
+		NodeAddr:                  nodeAddr,
+		Reason:                    reason,
+		AllowUnverifiedGatekeeper: body.AllowUnverifiedGatekeeper,
+		ExpectedCheckpointSHA:     strings.TrimSpace(body.ExpectedCheckpointSHA),
+		Source:                    session.CallerSource{Kind: session.CallerKindHuman},
+	})
+	if err != nil {
+		writeForceSucceedNodeError(w, err)
+		return
+	}
+	if resp != nil && resp.ErrorCode != "" {
+		writeForceSucceedNodeError(w, run.DecodeForceSucceedNodeError(resp, nil))
+		return
+	}
+	if resp == nil {
+		resp = &run.ForceSucceedNodeResp{
+			Succeeded:     true,
+			ForceAccepted: true,
+			RunID:         runID,
+			NodeAddr:      nodeAddr,
+			Status:        run.StatusSucceeded,
+		}
+	}
+	outRunID := resp.RunID
+	if outRunID == "" {
+		outRunID = runID
+	}
+	outNodeAddr := resp.NodeAddr
+	if outNodeAddr == "" {
+		outNodeAddr = nodeAddr
+	}
+	awakened := resp.AwakenedDownstream
+	if awakened == nil {
+		awakened = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"succeeded":           resp.Succeeded,
+		"pending":             resp.Pending,
+		"force_accepted":      resp.ForceAccepted,
+		"already_succeeded":   resp.AlreadySucceeded,
+		"run_id":              outRunID,
+		"node_addr":           outNodeAddr,
+		"status":              resp.Status,
+		"work_branch":         resp.WorkBranch,
+		"commit_sha":          resp.CommitSHA,
+		"awakened_downstream": awakened,
+		"run_status":          resp.RunStatus,
+		"checkpoint_seq":      resp.CheckpointSeq,
+		"checkpoint_sha":      resp.CheckpointSHA,
+		"gatekeeper_verified": resp.GatekeeperVerified,
+	})
+}
+
+func writeForceSucceedNodeError(w http.ResponseWriter, err error) {
+	msg := err.Error()
+	switch {
+	case errors.Is(err, run.ErrRunNotFound), errors.Is(err, run.ErrNodeNotFound):
+		writeJSONError(w, http.StatusNotFound, msg)
+	case errors.Is(err, run.ErrNoCheckpoint):
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":      msg,
+			"error_code": run.ErrCodeNoCheckpoint,
+			"code":       run.ErrCodeNoCheckpoint,
+		})
+	case errors.Is(err, run.ErrGatekeeperUnverified):
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":      msg,
+			"error_code": run.ErrCodeGatekeeperUnverified,
+			"code":       run.ErrCodeGatekeeperUnverified,
+		})
+	case errors.Is(err, run.ErrSystemPaused):
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":      msg,
+			"error_code": run.ErrCodeSystemPaused,
+			"code":       run.ErrCodeSystemPaused,
+		})
+	case errors.Is(err, run.ErrForceSucceedLookupTransient):
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error":      msg,
+			"error_code": run.ErrCodeForceSucceedTransient,
+			"code":       run.ErrCodeForceSucceedTransient,
+			"retryable":  true,
+		})
+	case errors.Is(err, run.ErrInvalidInput):
+		writeJSONError(w, http.StatusBadRequest, msg)
+	case errors.Is(err, run.ErrRunConflict), errors.Is(err, run.ErrInvalidState):
+		writeJSONError(w, http.StatusConflict, msg)
+	default:
+		writeJSONError(w, http.StatusInternalServerError, msg)
 	}
 }
 

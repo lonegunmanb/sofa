@@ -18,6 +18,7 @@ import {
   type WSConnectionHandle
 } from '../api/client'
 import type {
+  ForceSucceedNodeResponse,
   LogEvent,
   NodeRunSummary,
   NodeStatus,
@@ -394,6 +395,37 @@ function handleDecisionAnswered(
       })
       run.value = { ...run.value, nodes }
     }
+  }
+  bumpExpandedNodeRefresh(nodeAddr)
+  scheduleRunRefresh()
+}
+
+function handleForceSucceeded(payload: {
+  nodeAddr?: string
+  response?: ForceSucceedNodeResponse
+}) {
+  const nodeAddr = payload?.nodeAddr
+  const response = payload?.response
+  if (!nodeAddr || !run.value) return
+  if (response?.pending) {
+    bumpExpandedNodeRefresh(nodeAddr)
+    scheduleRunRefresh()
+    return
+  }
+  const nodes = (run.value.nodes ?? []).map((n) => {
+    if (nodeId(n) !== nodeAddr && n.address !== nodeAddr) return n
+    return {
+      ...n,
+      status: (response?.status || 'SUCCEEDED') as NodeStatus,
+      error_message: '',
+      work_branch: response?.work_branch || n.work_branch,
+      commit_sha: response?.commit_sha || n.commit_sha
+    }
+  })
+  run.value = {
+    ...run.value,
+    status: (response?.run_status || run.value.status) as RunStatus,
+    nodes
   }
   bumpExpandedNodeRefresh(nodeAddr)
   scheduleRunRefresh()
@@ -1087,6 +1119,7 @@ const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
               @diverge="openDivergeModal"
               @open-reused-node="openReusedNode"
               @decision-answered="handleDecisionAnswered"
+              @force-succeeded="handleForceSucceeded"
             />
           </template>
         </DagCanvas>
@@ -1148,6 +1181,7 @@ const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
               @diverge="openDivergeModal"
               @open-reused-node="openReusedNode"
               @decision-answered="handleDecisionAnswered"
+              @force-succeeded="handleForceSucceeded"
             />
           </div>
         </section>

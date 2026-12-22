@@ -55,9 +55,13 @@ func (issue157NibClientStub) GetTask(context.Context, string, uint64) (*task.Get
 type issue157TaskNibClient struct {
 	issue157NibClientStub
 	taskResp *task.GetTaskResp
+	taskErr  error
 }
 
 func (c issue157TaskNibClient) GetTask(context.Context, string, uint64) (*task.GetTaskResp, error) {
+	if c.taskErr != nil {
+		return nil, c.taskErr
+	}
 	if c.taskResp == nil {
 		return &task.GetTaskResp{}, nil
 	}

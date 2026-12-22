@@ -680,6 +680,7 @@ type taskCheckpointStore struct {
 	canonicalKey bool
 	mu           sync.Mutex
 	lastSeq      uint64
+	lastBlobKey  string
 	secrets      *secrets.ResolvedSecrets
 }
 
@@ -733,7 +734,48 @@ func (s *taskCheckpointStore) saveLocked(ctx context.Context, cp executor.Checkp
 		return 0, fmt.Errorf("%w: %s", ErrCheckpointRejected, reason)
 	}
 	s.lastSeq = nextSeq
+	s.lastBlobKey = key
 	return nextSeq, nil
+}
+
+// LastCheckpointBlobKey returns the object key of the most recently accepted checkpoint blob.
+func (s *taskCheckpointStore) LastCheckpointBlobKey() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastBlobKey
+}
+
+// PutMarker persists a small sidecar blob bound to the task attempt without allocating a checkpoint
+// sequence number or invoking the task actor.
+func (s *taskCheckpointStore) PutMarker(ctx context.Context, key string, data []byte) error {
+	if s == nil || strings.TrimSpace(key) == "" || len(data) == 0 {
+		return fmt.Errorf("%w: invalid gatekeeper marker", ErrCheckpointRejected)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.worker != nil && s.act != nil && s.worker.stopRequested(s.act) {
+		return fmt.Errorf("%w: task is fenced or aborted", ErrCheckpointRejected)
+	}
+	store := s.store
+	if store == nil && s.worker != nil {
+		store = s.worker.opts.BlobStore
+	}
+	if store == nil {
+		return ErrNoBlobStore
+	}
+	sum := sha256.Sum256(data)
+	digest := hex.EncodeToString(sum[:])
+	meta, err := store.Put(ctx, key, bytes.NewReader(data), digest)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(meta.Key) == "" {
+		return fmt.Errorf("%w: gatekeeper marker missing persisted key", ErrCheckpointRejected)
+	}
+	return nil
 }
 
 func (s *taskCheckpointStore) scrubCheckpoint(cp executor.Checkpoint) executor.Checkpoint {

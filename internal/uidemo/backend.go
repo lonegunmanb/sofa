@@ -517,6 +517,16 @@ func (b *DemoBackend) RerunNode(ctx context.Context, runID string, req *run.Reru
 	}, nil
 }
 
+func (b *DemoBackend) ForceSucceedNode(_ context.Context, _ string, req *run.ForceSucceedNodeReq) (*run.ForceSucceedNodeResp, error) {
+	if req == nil || strings.TrimSpace(req.NodeAddr) == "" {
+		return nil, fmt.Errorf("%w: node_addr is required", run.ErrNodeNotFound)
+	}
+	if strings.TrimSpace(req.Reason) == "" {
+		return nil, fmt.Errorf("%w: reason is required", run.ErrInvalidInput)
+	}
+	return nil, fmt.Errorf("%w: force succeed is not supported by the demo backend", run.ErrRunConflict)
+}
+
 func (b *DemoBackend) ResumeFailedNode(ctx context.Context, runID string, req *run.ResumeFailedNodeReq) (*run.ResumeFailedNodeResp, error) {
 	if req == nil || strings.TrimSpace(req.NodeAddr) == "" {
 		return nil, fmt.Errorf("%w: node_addr is required", run.ErrNodeNotFound)

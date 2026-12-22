@@ -219,11 +219,14 @@ type runState struct {
 	reworkPrompt      string
 	stripRepairHints  bool
 	gatekeeperResults []sandboxruntime.GatekeeperRunResult
-	artifactReworks   int
-	gatekeeperReworks int
-	qcRound           int
-	workAttempt       int
-	gatekeeperAttempt int
+	// gatekeeperVerifiedTree is the Git tree object SHA of the exact trusted worktree the last
+	// passing gatekeeper run tested. Empty means no proven tree hashes; markers are never written.
+	gatekeeperVerifiedTree string
+	artifactReworks        int
+	gatekeeperReworks      int
+	qcRound                int
+	workAttempt            int
+	gatekeeperAttempt      int
 
 	qcVerdictOriginalDecision    string
 	qcVerdictTriagedDowngrades   int
@@ -923,12 +926,114 @@ func (s *runState) installCheckpointHelpers(ctx context.Context) {
 		if refreshErr := s.nesting.Refresh(cctx); refreshErr != nil {
 			return rec, refreshErr
 		}
+		if s.gatekeeperVerifiedTree != "" {
+			s.runner.markCheckpointIfTreeMatches(cctx, s, rec, s.gatekeeperVerifiedTree)
+		}
 		return rec, nil
 	}
 	if s.nesting != nil {
 		s.handoffRecover = func(hctx context.Context, _ []string) error {
 			return s.nesting.ResetToTrusted(hctx)
 		}
+	}
+}
+
+type gatekeeperMarkerControlPlane interface {
+	MarkCheckpointGatekeeperVerified(ctx context.Context, epoch, seq uint64, sha, treeSHA string) error
+}
+
+func checkpointRecordCommitSHA(rec checkpoint.CheckpointRecord) string {
+	if sha := strings.TrimSpace(rec.CommitSHA); sha != "" {
+		return sha
+	}
+	return strings.TrimSpace(rec.FinalSHA)
+}
+
+func treeHasherFor(adapter git.Adapter) git.TreeHasher {
+	hasher, ok := adapter.(git.TreeHasher)
+	if !ok || hasher == nil {
+		return nil
+	}
+	return hasher
+}
+
+// captureGatekeeperTestedTree returns the tree SHA of workspaceDir's current worktree content. It
+// fails closed with an empty string when the adapter cannot hash trees or the hash fails, so no
+// verification marker is ever written from an unproven tree.
+func (r *WorkerRunner) captureGatekeeperTestedTree(ctx context.Context, workspaceDir string) string {
+	hasher := treeHasherFor(r.deps.GitAdapter)
+	if hasher == nil || strings.TrimSpace(workspaceDir) == "" {
+		return ""
+	}
+	tree, err := hasher.WorktreeTreeSHA(ctx, workspaceDir)
+	if err != nil || !git.IsValidCommitSHA(tree) {
+		return ""
+	}
+	return tree
+}
+
+func (r *WorkerRunner) markCheckpointGatekeeperVerified(ctx context.Context, st *runState, rec checkpoint.CheckpointRecord, treeSHA string) {
+	if r == nil || st == nil || r.deps.ControlPlane == nil {
+		return
+	}
+	marker, ok := r.deps.ControlPlane.(gatekeeperMarkerControlPlane)
+	if !ok {
+		return
+	}
+	sha := checkpointRecordCommitSHA(rec)
+	treeSHA = strings.TrimSpace(treeSHA)
+	if rec.Seq == 0 || !git.IsValidCommitSHA(sha) || !git.IsValidCommitSHA(treeSHA) {
+		return
+	}
+	_ = marker.MarkCheckpointGatekeeperVerified(ctx, st.req.Epoch, rec.Seq, sha, treeSHA)
+}
+
+// markCheckpointIfTreeMatches writes a gatekeeper verification marker only when the checkpoint's
+// committed tree equals the exact trusted tree a passing gatekeeper tested.
+func (r *WorkerRunner) markCheckpointIfTreeMatches(ctx context.Context, st *runState, rec checkpoint.CheckpointRecord, testedTree string) {
+	if r == nil || st == nil || rec.Seq == 0 || rec.Status != checkpoint.StatusComplete {
+		return
+	}
+	if _, ok := r.deps.ControlPlane.(gatekeeperMarkerControlPlane); !ok {
+		return
+	}
+	hasher := treeHasherFor(r.deps.GitAdapter)
+	if hasher == nil {
+		return
+	}
+	sha := checkpointRecordCommitSHA(rec)
+	if !git.IsValidCommitSHA(sha) || !git.IsValidCommitSHA(testedTree) {
+		return
+	}
+	commitTree, err := hasher.CommitTreeSHA(ctx, st.roots.workspaceDir, sha)
+	if err != nil || !strings.EqualFold(strings.TrimSpace(commitTree), strings.TrimSpace(testedTree)) {
+		return
+	}
+	r.markCheckpointGatekeeperVerified(ctx, st, rec, testedTree)
+}
+
+// markCheckpointsMatchingTree marks every completed checkpoint whose committed tree matches the
+// exact trusted tree a passing gatekeeper tested. A checkpoint whose commit differs never gets a
+// marker even when its sequence is higher than the tested one.
+func (r *WorkerRunner) markCheckpointsMatchingTree(ctx context.Context, st *runState, testedTree string) {
+	if r == nil || st == nil || r.deps.ControlPlane == nil {
+		return
+	}
+	if _, ok := r.deps.ControlPlane.(gatekeeperMarkerControlPlane); !ok {
+		return
+	}
+	if treeHasherFor(r.deps.GitAdapter) == nil || !git.IsValidCommitSHA(testedTree) {
+		return
+	}
+	records, err := r.deps.ControlPlane.ListCheckpoints(ctx)
+	if err != nil {
+		return
+	}
+	for _, rec := range records {
+		if rec.Status != checkpoint.StatusComplete || rec.Seq == 0 {
+			continue
+		}
+		r.markCheckpointIfTreeMatches(ctx, st, rec, testedTree)
 	}
 }
 
