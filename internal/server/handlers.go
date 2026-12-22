@@ -62,6 +62,7 @@ type Backend interface {
 	ResumeRun(ctx context.Context, runID string) (*run.ResumeRunResp, error)
 	DeleteRun(ctx context.Context, runID string, noWait bool) (*run.DeleteRunResp, error)
 	RerunNode(ctx context.Context, runID string, req *run.RerunNodeReq) (*run.RerunNodeResp, error)
+	ResumeFailedNode(ctx context.Context, runID string, req *run.ResumeFailedNodeReq) (*run.ResumeFailedNodeResp, error)
 	ListDecisions(ctx context.Context, runID string, req *run.ListDecisionsReq) (*run.ListDecisionsResp, error)
 	ListNodeTrapDecisions(ctx context.Context, runID, nodeAddr string) (*run.ListDecisionsResp, error)
 	GetNodeState(ctx context.Context, runID, nodeAddr string) (*run.GetNodeStateResp, error)
@@ -185,6 +186,18 @@ func (b *daprBackend) RerunNode(ctx context.Context, runID string, req *run.Reru
 		return nil, err
 	}
 	return rc.RerunNode(ctx, req)
+}
+
+func (b *daprBackend) ResumeFailedNode(ctx context.Context, runID string, req *run.ResumeFailedNodeReq) (*run.ResumeFailedNodeResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	rc, err := run.NewDaprRunClient(runID, c)
+	if err != nil {
+		return nil, err
+	}
+	return rc.ResumeFailedNode(ctx, req)
 }
 
 func (b *daprBackend) ListDecisions(ctx context.Context, runID string, req *run.ListDecisionsReq) (*run.ListDecisionsResp, error) {
@@ -459,6 +472,7 @@ type NodeDetailResponse struct {
 	// nodes project the actor's DispatchSpec; PENDING nodes fall back to the compiled plan.
 	WorkerConfig         *run.WorkerConfigSummary          `json:"worker_config,omitempty"`
 	ActivePhase          SessionPhase                      `json:"active_phase,omitempty"`
+	ResumeEligible       bool                              `json:"resume_eligible"`
 	Checkpoints          []checkpoint.CheckpointRecord     `json:"checkpoints,omitempty"`           //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	PendingInterjections []session.HumanInterjection       `json:"pending_interjections,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	InterjectionLog      []run.InterjectionRecord          `json:"interjection_log,omitempty"`      //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
@@ -1364,7 +1378,10 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.isNibBackedNode(&summary) {
-		s.applyNibBoardStateToDetail(r.Context(), runID, canonical, &detail)
+		if err := s.applyNibBoardStateToDetail(r.Context(), runID, canonical, &detail); err != nil {
+			writeJSONError(w, http.StatusServiceUnavailable, fmt.Sprintf("resume guidance board unavailable: %v", err))
+			return
+		}
 	}
 	s.applyNibTaskRuntime(r.Context(), runID, canonical, &summary, &detail)
 
@@ -1384,16 +1401,20 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 		)
 	}
 	if !boardOnly {
-		originalAddr := strings.TrimSpace(summary.Address)
-		if originalAddr == "" {
-			originalAddr = canonical
-		}
-		detail.QCVerdicts = s.projectNodeQCVerdictsForNode(
-			r.Context(), runID, canonical, originalAddr, &summary, detail.CurrentEpoch,
-		)
+		s.applyNodeQCVerdicts(r.Context(), runID, canonical, &summary, &detail)
 	}
 
 	writeJSON(w, http.StatusOK, detail)
+}
+
+func (s *Server) applyNodeQCVerdicts(ctx context.Context, runID, canonical string, summary *run.NodeRunSummary, detail *NodeDetailResponse) {
+	originalAddr := strings.TrimSpace(summary.Address)
+	if originalAddr == "" {
+		originalAddr = canonical
+	}
+	detail.QCVerdicts = s.projectNodeQCVerdictsForNode(
+		ctx, runID, canonical, originalAddr, summary, detail.CurrentEpoch,
+	)
 }
 
 // aggregateRunTaskStatuses refreshes every node carrying a nib task correlation from nib/client.
@@ -1507,10 +1528,19 @@ func (s *Server) applyTaskStateToNodeDetail(
 	detail.WorkerAppID = strings.TrimSpace(resp.AppID)
 	detail.ManualPaused = resp.ManualPaused || resp.Status == nibmodel.TaskStatusPaused
 	for _, rec := range s.loadNibCheckpointHistory(ctx, runID, canonical, sum.TaskID, resp) {
-		detail.Checkpoints = mergeCheckpointRecords(detail.Checkpoints, rec)
-		detail.Conversation = mergeConversationEntries(detail.Conversation, checkpointConversationEntry(rec))
+		publicRec := publicCheckpointRecord(rec)
+		detail.Checkpoints = mergeCheckpointRecords(detail.Checkpoints, publicRec)
+		detail.Conversation = mergeConversationEntries(detail.Conversation, checkpointConversationEntry(publicRec))
 	}
+	detail.ResumeEligible = s.nibNodeResumeEligible(ctx, sum, resp, detail)
 	return nil
+}
+
+func publicCheckpointRecord(rec checkpoint.CheckpointRecord) checkpoint.CheckpointRecord {
+	// QCLedgerSnapshot is private recovery data (it can contain QC issue evidence); keep it out of
+	// the public node detail projection.
+	rec.QCLedgerSnapshot = nil
+	return rec
 }
 
 // checkpointConversationKind tags the synthesized timeline entries that project a nib task's
@@ -1692,7 +1722,7 @@ func (s *Server) applyNodeActorState(
 	if ns.LastError != "" {
 		detail.LastError = ns.LastError
 	}
-	detail.Checkpoints = ns.Checkpoints
+	detail.Checkpoints = publicCheckpointRecords(ns.Checkpoints)
 	detail.PendingInterjections = ns.PendingInterjections
 	detail.InterjectionLog = ns.InterjectionLog
 	if !s.nibProxy().hasClient() {
@@ -2157,6 +2187,193 @@ func (s *Server) hasNodeLogRecordsBefore(ctx context.Context, runID, nodeAddr st
 	return false
 }
 
+func (s *Server) handleResumeNode(w http.ResponseWriter, r *http.Request) {
+	runID := chi.URLParam(r, "run_id")
+	nodeAddr := decodeNodeIDParam(r)
+	var body struct {
+		ResetQCRounds *bool  `json:"reset_qc_rounds"`
+		ExtraQCRounds int    `json:"extra_qc_rounds"`
+		Message       string `json:"message"`
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json body: %v", err))
+			return
+		}
+	}
+	if body.ExtraQCRounds < 0 {
+		writeJSONError(w, http.StatusBadRequest, "extra_qc_rounds must be >= 0")
+		return
+	}
+	resp, err := s.resumeFailedNodeAndRecordBoard(r.Context(), runID, &run.ResumeFailedNodeReq{
+		NodeAddr:      nodeAddr,
+		ResetQCRounds: body.ResetQCRounds,
+		ExtraQCRounds: body.ExtraQCRounds,
+		Message:       body.Message,
+	}, session.CallerSource{Kind: session.CallerKindHuman})
+	if err != nil {
+		writeResumeNodeError(w, err)
+		return
+	}
+	if resp != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"resumed":         true,
+			"run_id":          resp.RunID,
+			"node_addr":       resp.NodeAddr,
+			"status":          resp.Status,
+			"generation":      resp.Generation,
+			"qc_round_budget": resp.QCRoundBudget,
+			"checkpoint_ref":  resp.CheckpointRef,
+			"guidance_id":     resp.GuidanceID,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, resumeFallbackResponse(runID, nodeAddr))
+}
+
+var errResumeBoardPersist = errors.New("resume guidance board persistence failed")
+
+func (s *Server) attachResumeBoardContext(
+	ctx context.Context,
+	runID string,
+	req *run.ResumeFailedNodeReq,
+	source session.CallerSource,
+) (session.CallerSource, error) {
+	if source.Kind == "" {
+		source = session.CallerSource{Kind: session.CallerKindHuman}
+	}
+	source = source.Normalize()
+	if req == nil {
+		return source, nil
+	}
+	req.Source = source
+	if strings.TrimSpace(req.Message) == "" {
+		return source, nil
+	}
+	st, sum, err := s.reconcileNibResumeGuidanceFromBackend(ctx, runID, req.NodeAddr)
+	if err != nil {
+		return source, fmt.Errorf("%w: %w", errResumeBoardPersist, err)
+	}
+	if strings.TrimSpace(req.GuidanceID) == "" {
+		if sum != nil && sum.Status != run.StatusFailed &&
+			sum.ResumeGuidanceID != "" &&
+			sum.ResumeGuidanceGeneration == sum.Generation &&
+			strings.TrimSpace(sum.ResumeGuidanceMessage) == strings.TrimSpace(req.Message) {
+			req.GuidanceID = sum.ResumeGuidanceID
+		} else {
+			req.GuidanceID = uuid.NewString()
+		}
+	}
+	if st == nil {
+		return source, nil
+	}
+	if len(req.BoardConversation) == 0 && len(st.Conversation) > 0 {
+		req.BoardConversation = append([]session.ConversationEntry(nil), st.Conversation...)
+	}
+	next := st.NextTimelineSeq
+	for _, entry := range st.Conversation {
+		if entry.TimelineSeq > next {
+			next = entry.TimelineSeq
+		}
+	}
+	if next > req.BoardNextTimelineSeq {
+		req.BoardNextTimelineSeq = next
+	}
+	return source, nil
+}
+
+func (s *Server) resumeFailedNodeAndRecordBoard(
+	ctx context.Context,
+	runID string,
+	req *run.ResumeFailedNodeReq,
+	source session.CallerSource,
+) (*run.ResumeFailedNodeResp, error) {
+	var err error
+	source, err = s.attachResumeBoardContext(ctx, runID, req, source)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := s.cfg.Backend.ResumeFailedNode(ctx, runID, req)
+	if err != nil {
+		return nil, err
+	}
+	if resp != nil && strings.TrimSpace(req.Message) != "" {
+		nodeAddr := resp.NodeAddr
+		if nodeAddr == "" {
+			nodeAddr = req.NodeAddr
+		}
+		guidanceID := strings.TrimSpace(resp.GuidanceID)
+		if guidanceID == "" {
+			guidanceID = req.GuidanceID
+		}
+		if guidanceID == "" {
+			guidanceID = uuid.NewString()
+		}
+		_, _, err := s.boardStore().appendInterjection(ctx, runID, nodeAddr, nibBoardAppendInput{
+			ID:      guidanceID,
+			Message: req.Message,
+			Target:  session.InterjectionTargetBoth,
+			Epoch:   resp.Generation,
+			Floor:   req.BoardNextTimelineSeq,
+			Now:     s.cfg.Clock().UTC(),
+			Source:  source,
+		})
+		if err != nil {
+			return resp, fmt.Errorf("%w: %w", errResumeBoardPersist, err)
+		}
+		if resp.GuidanceID == "" {
+			resp.GuidanceID = guidanceID
+		}
+	}
+	return resp, nil
+}
+
+func writeResumeNodeError(w http.ResponseWriter, err error) {
+	msg := err.Error()
+	switch {
+	case errors.Is(err, run.ErrRunNotFound), errors.Is(err, run.ErrNodeNotFound):
+		writeJSONError(w, http.StatusNotFound, msg)
+	case errors.Is(err, run.ErrNoCheckpoint):
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":      msg,
+			"error_code": run.ErrCodeNoCheckpoint,
+			"code":       run.ErrCodeNoCheckpoint,
+		})
+	case errors.Is(err, run.ErrResumeLookupTransient):
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error":      msg,
+			"error_code": run.ErrCodeResumeTransient,
+			"code":       run.ErrCodeResumeTransient,
+			"retryable":  true,
+		})
+	case errors.Is(err, errResumeBoardPersist):
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error":      msg,
+			"error_code": "RESUME_BOARD_PERSIST_FAILED",
+			"code":       "RESUME_BOARD_PERSIST_FAILED",
+			"retryable":  true,
+		})
+	case errors.Is(err, run.ErrInvalidInput):
+		writeJSONError(w, http.StatusBadRequest, msg)
+	case errors.Is(err, run.ErrRunConflict), errors.Is(err, run.ErrInvalidState):
+		writeJSONError(w, http.StatusConflict, msg)
+	default:
+		writeJSONError(w, http.StatusInternalServerError, msg)
+	}
+}
+
+func resumeFallbackResponse(runID, nodeAddr string) map[string]any {
+	return map[string]any{
+		"resumed":         true,
+		"run_id":          runID,
+		"node_addr":       nodeAddr,
+		"status":          run.StatusQueuedSlot,
+		"generation":      uint64(0),
+		"qc_round_budget": 0,
+		"checkpoint_ref":  "",
+	}
+}
+
 func (s *Server) handleRerunNode(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "run_id")
 	nodeAddr := decodeNodeIDParam(r)
@@ -2226,6 +2443,10 @@ func (s *Server) handleListBoardMessages(w http.ResponseWriter, r *http.Request)
 		canonical = nodeAddr
 	}
 	if s.isNibBackedNode(sum) {
+		if err := s.reconcileNibResumeGuidance(r.Context(), runID, canonical, sum); err != nil {
+			writeJSONError(w, http.StatusServiceUnavailable, fmt.Sprintf("resume guidance board unavailable: %v", err))
+			return
+		}
 		messages := s.boardStore().list(runID, canonical)
 		if messages == nil {
 			messages = []session.ConversationEntry{}
@@ -2341,7 +2562,7 @@ func (s *Server) postNibBoardMessage(
 		}
 	}
 	floor := maxCheckpointTimeline(s.loadNibCheckpointHistory(r.Context(), runID, canonical, sum.TaskID, taskResp))
-	entry, st := s.boardStore().appendInterjection(r.Context(), runID, canonical, nibBoardAppendInput{
+	entry, st, err := s.boardStore().appendInterjection(r.Context(), runID, canonical, nibBoardAppendInput{
 		ID:      req.ID,
 		Message: req.Message,
 		Target:  req.Target,
@@ -2351,6 +2572,10 @@ func (s *Server) postNibBoardMessage(
 		Now:     s.cfg.Clock().UTC(),
 		Source:  req.Source,
 	})
+	if err != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, fmt.Sprintf("persist board message: %v", err))
+		return
+	}
 	if taskResp != nil {
 		// The durable board row is already persisted. A transient delivery failure is retried
 		// server-side for this original message ID, while a browser or API replay with the same ID

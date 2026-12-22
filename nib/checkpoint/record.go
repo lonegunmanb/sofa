@@ -96,6 +96,9 @@ type CheckpointRecord struct {
 	ConsecutivePedanticRounds int `json:"consecutive_pedantic_rounds,omitempty"`
 	// QCCircuitBroken carries the tripped QC circuit-breaker flag across same-epoch recovery.
 	QCCircuitBroken bool `json:"qc_circuit_broken,omitempty"`
+	// QCLedgerSnapshot carries the consumed QC round and ledger state so a checkpoint-preserving
+	// resume can continue the existing round budget when reset_qc_rounds=false.
+	QCLedgerSnapshot []byte `json:"qc_ledger_snapshot,omitempty"`
 }
 
 // CheckpointEnvelope is the domain-neutral spelling of CheckpointRecord.
@@ -106,6 +109,7 @@ func (r CheckpointRecord) Clone() CheckpointRecord {
 	out := r
 	out.ArtifactsSnapshot = CloneObjectMeta(r.ArtifactsSnapshot)
 	out.Diary = CloneDiaryInput(r.Diary)
+	out.QCLedgerSnapshot = append([]byte(nil), r.QCLedgerSnapshot...)
 	return out
 }
 

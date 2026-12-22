@@ -79,6 +79,7 @@ internal/actor/run/types.go directRunClient.GetRunState # intentional embedded i
 internal/actor/run/types.go directRunClient.ListDecisions # intentional embedded in-process RunActor client seam used by RunActor tests
 internal/actor/run/types.go directRunClient.PauseRun # intentional embedded in-process RunActor client seam used by RunActor tests
 internal/actor/run/types.go directRunClient.RerunNode # intentional embedded in-process RunActor client seam used by RunActor tests
+internal/actor/run/types.go directRunClient.ResumeFailedNode # intentional embedded in-process RunActor client seam used by RunActor tests
 internal/actor/run/types.go directRunClient.ResumeRun # intentional embedded in-process RunActor client seam used by RunActor tests
 internal/actor/run/types.go directRunClient.StartRun # intentional embedded in-process RunActor client seam used by RunActor tests
 internal/actor/run/types.go directRunClient.SubmitTrapDecision # intentional embedded in-process RunActor client seam used by RunActor tests

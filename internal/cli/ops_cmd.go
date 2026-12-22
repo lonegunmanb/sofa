@@ -303,6 +303,77 @@ func newRerunCommand(opts Options) *cobra.Command {
 	return cmd
 }
 
+func newNodesCommand(opts Options) *cobra.Command {
+	nodesCmd := &cobra.Command{
+		Use:   "nodes",
+		Short: "Inspect and control individual workflow nodes",
+		Args:  usageArgs(cobra.NoArgs),
+	}
+	nodesCmd.AddCommand(newNodesResumeCommand(opts))
+	return nodesCmd
+}
+
+func newNodesResumeCommand(opts Options) *cobra.Command {
+	var (
+		cf            clientFlags
+		extraQCRounds int
+		message       string
+		noResetQC     bool
+	)
+	cmd := &cobra.Command{
+		Use:   "resume <run_id> <node_addr>",
+		Short: "Resume a FAILED worker node from its latest checkpoint with a reset QC round budget",
+		Args:  usageArgs(cobra.ExactArgs(2)),
+		RunE: func(command *cobra.Command, args []string) error {
+			if extraQCRounds < 0 {
+				return &usageError{err: errors.New("--extra-qc-rounds must be >= 0")}
+			}
+			client, err := newAPIClient(cf, opts)
+			if err != nil {
+				return err
+			}
+			body := map[string]any{
+				"reset_qc_rounds": !noResetQC,
+			}
+			if extraQCRounds > 0 {
+				body["extra_qc_rounds"] = extraQCRounds
+			}
+			if strings.TrimSpace(message) != "" {
+				body["message"] = message
+			}
+			var resp struct {
+				Resumed       bool   `json:"resumed"`
+				RunID         string `json:"run_id"`
+				NodeAddr      string `json:"node_addr"`
+				Status        string `json:"status"`
+				Generation    uint64 `json:"generation"`
+				QCRoundBudget int    `json:"qc_round_budget"`
+				CheckpointRef string `json:"checkpoint_ref"`
+			}
+			if err := client.doJSON(
+				command.Context(),
+				http.MethodPost,
+				fmt.Sprintf("/api/v1/runs/%s/nodes/%s/resume", url.PathEscape(args[0]), url.PathEscape(args[1])),
+				body,
+				&resp,
+			); err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintf(
+				command.OutOrStdout(),
+				"Resume accepted for %s (status=%s generation=%d qc_round_budget=%d checkpoint=%s)\n",
+				resp.NodeAddr, resp.Status, resp.Generation, resp.QCRoundBudget, resp.CheckpointRef,
+			)
+			return nil
+		},
+	}
+	bindClientFlags(cmd, &cf)
+	cmd.Flags().IntVar(&extraQCRounds, "extra-qc-rounds", 0, "additional QC rounds to grant on top of the configured budget")
+	cmd.Flags().StringVar(&message, "message", "", "optional operator guidance message queued on the node board")
+	cmd.Flags().BoolVar(&noResetQC, "no-reset-qc-rounds", false, "keep the consumed QC round count instead of resetting it")
+	return cmd
+}
+
 func newDeleteCommand(opts Options) *cobra.Command {
 	var (
 		cf     clientFlags

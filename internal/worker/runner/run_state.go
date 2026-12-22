@@ -502,6 +502,7 @@ func (r *WorkerRunner) prepareRunState(ctx context.Context, req NodeExecutionReq
 	if err := r.applyResumeDirective(ctx, req, st); err != nil {
 		return nil, err
 	}
+	applyResumeQCBudget(st, req)
 	st.initRecoveredQCPrompt()
 	if err := r.loadBootstrapTimeline(ctx, req, st); err != nil {
 		return nil, err
@@ -638,13 +639,33 @@ func (r *WorkerRunner) restoreQCLedgerSnapshot(ctx context.Context, st *runState
 		return snapErr
 	}
 	if len(snapBytes) == 0 {
+		if st.req.ResumeInheritedCheckpoint {
+			applyResumeConsumedQCRound(st, st.req.ResumeConsumedQCRound)
+		}
 		return r.restoreRecoveredPedanticCircuit(ctx, st)
 	}
 	if restErr := st.qcLedger.Restore(snapBytes); restErr != nil {
 		return restErr
 	}
+	if !st.hasRecoveredPedanticCircuit {
+		st.qcLedger.SetPedanticCircuitState(0, false)
+	}
+	consumed := st.qcLedger.CurrentRound()
+	if consumed == 0 && st.req.ResumeInheritedCheckpoint && st.req.ResumeConsumedQCRound > 0 {
+		consumed = st.req.ResumeConsumedQCRound
+		st.qcLedger.SetCurrentRound(consumed)
+	}
+	st.resumeRound = consumed
 	st.consecutivePedanticQCRounds, st.qcCircuitBroken = st.qcLedger.PedanticCircuitState()
 	return nil
+}
+
+func applyResumeConsumedQCRound(st *runState, consumed int) {
+	if st == nil || st.qcLedger == nil || consumed <= 0 {
+		return
+	}
+	st.qcLedger.SetCurrentRound(consumed)
+	st.resumeRound = consumed
 }
 
 // restoreRecoveredPedanticCircuit rehydrates breaker state embedded in the restored checkpoint

@@ -462,6 +462,16 @@ func (c *CachingBackend) RerunNode(ctx context.Context, runID string, req *run.R
 	return inner.RerunNode(ctx, runID, req)
 }
 
+// ResumeFailedNode delegates and invalidates the run projection.
+func (c *CachingBackend) ResumeFailedNode(ctx context.Context, runID string, req *run.ResumeFailedNodeReq) (*run.ResumeFailedNodeResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	defer c.InvalidateRun(runID)
+	return inner.ResumeFailedNode(ctx, runID, req)
+}
+
 // ListDecisions delegates to the inner backend.
 func (c *CachingBackend) ListDecisions(ctx context.Context, runID string, req *run.ListDecisionsReq) (*run.ListDecisionsResp, error) {
 	inner, err := c.innerOrErr()

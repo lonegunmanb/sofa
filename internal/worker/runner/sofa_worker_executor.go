@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -356,6 +357,18 @@ type SofaWorkerTaskPayload struct {
 	Prompt       string            `json:"prompt,omitempty"`
 	QCPrompt     string            `json:"qc_prompt,omitempty"`
 
+	ResumeCheckpointSeq     uint64                      `json:"resume_checkpoint_seq,omitempty"`
+	ResumeCheckpointDigest  string                      `json:"resume_checkpoint_digest,omitempty"`
+	ResumeCheckpointBlobKey string                      `json:"resume_checkpoint_blob_key,omitempty"`
+	ResetQCRounds           bool                        `json:"reset_qc_rounds,omitempty"`
+	QCRoundBudget           int                         `json:"qc_round_budget,omitempty"`
+	ResumeGuidance          string                      `json:"resume_guidance,omitempty"`
+	ResumeGuidanceID        string                      `json:"resume_guidance_id,omitempty"`
+	ResumeGuidanceSource    session.CallerSource        `json:"resume_guidance_source,omitempty"`
+	ResumeNextTimelineSeq   uint64                      `json:"resume_next_timeline_seq,omitempty"`
+	ResumeConsumedQCRound   int                         `json:"resume_consumed_qc_round,omitempty"`
+	ResumeConversation      []session.ConversationEntry `json:"resume_conversation,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+
 	Sandboxes      map[string]sandboxspec.SandboxConfig `json:"sandboxes,omitempty"`       //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	Harnesses      map[string]harnessspec.HarnessConfig `json:"harnesses,omitempty"`       //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	ModelProviders map[string]provider.Config           `json:"model_providers,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
@@ -396,6 +409,17 @@ func NewSofaWorkerTaskPayload(task nibworker.AssignedTask, req NodeExecutionRequ
 		SystemPrompt:                req.SystemPrompt,
 		Prompt:                      req.Prompt,
 		QCPrompt:                    req.QCPrompt,
+		ResumeCheckpointSeq:         req.ResumeCheckpointSeq,
+		ResumeCheckpointDigest:      req.ResumeCheckpointDigest,
+		ResumeCheckpointBlobKey:     req.ResumeCheckpointBlobKey,
+		ResetQCRounds:               req.ResetQCRounds,
+		QCRoundBudget:               req.QCRoundBudget,
+		ResumeGuidance:              req.ResumeGuidance,
+		ResumeGuidanceID:            req.ResumeGuidanceID,
+		ResumeGuidanceSource:        req.ResumeGuidanceSource,
+		ResumeNextTimelineSeq:       req.ResumeNextTimelineSeq,
+		ResumeConsumedQCRound:       req.ResumeConsumedQCRound,
+		ResumeConversation:          append([]session.ConversationEntry(nil), req.ResumeConversation...),
 		Sandboxes:                   req.Sandboxes,
 		Harnesses:                   req.Harnesses,
 		ModelProviders:              req.ModelProviders,
@@ -1565,12 +1589,17 @@ func (c *attemptScopedControlPlane) mirrorCheckpoint(ctx context.Context, seq ui
 	if err != nil {
 		return fmt.Errorf("sofa executor: load qc ledger snapshot for checkpoint %d: %w", seq, err)
 	}
+	qcSnap, err = scrubQCLedgerSnapshot(c.secrets, qcSnap)
+	if err != nil {
+		return fmt.Errorf("sofa executor: scrub qc ledger snapshot for checkpoint %d: %w", seq, err)
+	}
 	consecutive, broken, stateErr := session.PedanticCircuitStateFromSnapshot(qcSnap)
 	if stateErr != nil {
 		return fmt.Errorf("sofa executor: decode qc ledger circuit state for checkpoint %d: %w", seq, stateErr)
 	}
 	record.ConsecutivePedanticRounds = consecutive
 	record.QCCircuitBroken = broken
+	record.QCLedgerSnapshot = append([]byte(nil), qcSnap...)
 	data, err := json.Marshal(record)
 	if err != nil {
 		return fmt.Errorf("sofa executor: encode checkpoint %d: %w", seq, err)
@@ -1625,6 +1654,45 @@ func scrubCheckpointRecord(secrets nibworker.SecretAccess, record checkpoint.Che
 		record.ArtifactsSnapshot = &snapshot
 	}
 	return record
+}
+
+// scrubQCLedgerSnapshot recursively scrubs every string value in the JSON QC ledger snapshot while
+// preserving its schema, so opaque base64 checkpoint fields cannot persist execution secrets.
+func scrubQCLedgerSnapshot(secrets nibworker.SecretAccess, raw []byte) ([]byte, error) {
+	if len(raw) == 0 || secrets == nil {
+		return append([]byte(nil), raw...), nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var value any
+	if err := dec.Decode(&value); err != nil {
+		return nil, err
+	}
+	value = scrubQCLedgerJSONValue(secrets, value)
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	return encoded, nil
+}
+
+func scrubQCLedgerJSONValue(secrets nibworker.SecretAccess, value any) any {
+	switch v := value.(type) {
+	case string:
+		return scrubStrictSecretMessage(secrets, v)
+	case []any:
+		for i := range v {
+			v[i] = scrubQCLedgerJSONValue(secrets, v[i])
+		}
+		return v
+	case map[string]any:
+		for key, item := range v {
+			v[key] = scrubQCLedgerJSONValue(secrets, item)
+		}
+		return v
+	default:
+		return value
+	}
 }
 
 func scrubDiary(secrets nibworker.SecretAccess, diary session.DiaryInput) session.DiaryInput {
@@ -1868,7 +1936,9 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 		payload.ArbitrationDirective = directive
 		payload.ArbitrationCompleted = true
 	}
-	controlPlane, err := e.resolveControlPlane(ctx, task, payload, rt, scope, secretAccess)
+	inheritedResumeCheckpoint := task.CheckpointSeq == 0 && payload.ResumeCheckpointSeq != 0
+	task = applyResumeCheckpointFallback(task, payload)
+	controlPlane, requiredCheckpointSeq, err := e.resolveControlPlane(ctx, task, payload, rt, scope, secretAccess)
 	if err != nil {
 		if cleanup != nil {
 			cleanup()
@@ -1878,7 +1948,9 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 	request := buildNodeExecutionRequest(ctx, payload, lookup.runtimeLookup, lookup.pluginLookup, rt)
 	request.BundleDir = bundleDir
 	request.ModelProviders = rehydratedProviders
-	request.RequiredCheckpointSeq = task.CheckpointSeq
+	request.RequiredCheckpointSeq = requiredCheckpointSeq
+	request.ResumeInheritedCheckpoint = inheritedResumeCheckpoint
+	applyResumeExecutionOverrides(&request, payload)
 	emitEvent, flushEvents := forwardHarnessEvents(ctx, rt.Events(), secretAccess)
 	request.OnEvent = emitEvent
 	return &workerRunBundle{
@@ -2123,7 +2195,7 @@ func (e *SofaWorkerExecutor) resolveSessionLauncher(proxy *llmProxyInfo) Session
 	return &llmProxySessionLauncher{inner: launcher, proxy: proxy}
 }
 
-func (e *SofaWorkerExecutor) resolveControlPlane(ctx context.Context, task nibworker.AssignedTask, payload SofaWorkerTaskPayload, rt nibworker.Runtime, scope attemptScope, secrets nibworker.SecretAccess) (*attemptScopedControlPlane, error) {
+func (e *SofaWorkerExecutor) resolveControlPlane(ctx context.Context, task nibworker.AssignedTask, payload SofaWorkerTaskPayload, rt nibworker.Runtime, scope attemptScope, secrets nibworker.SecretAccess) (*attemptScopedControlPlane, uint64, error) {
 	base := e.ControlPlane
 	if base == nil {
 		cp, err := NewLocalNodeControlPlane(LocalNodeControlPlaneOptions{
@@ -2131,43 +2203,120 @@ func (e *SofaWorkerExecutor) resolveControlPlane(ctx context.Context, task nibwo
 			OwnerNode:    payload.NodeAddr,
 		})
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		base = cp
 	}
-	if err := importAssignedCheckpoint(ctx, task, rt, base); err != nil {
-		return nil, err
+	assignedRecord, err := loadAssignedCheckpoint(ctx, task, rt)
+	if err != nil {
+		return nil, 0, err
+	}
+	if assignedRecord != nil {
+		importer, ok := base.(interface {
+			ImportCheckpoint(context.Context, checkpoint.CheckpointRecord) error
+		})
+		if !ok {
+			return nil, 0, errors.New("sofa executor: control plane cannot import the assigned resume checkpoint")
+		}
+		if err := importer.ImportCheckpoint(ctx, *assignedRecord); err != nil {
+			return nil, 0, fmt.Errorf("sofa executor: import assigned checkpoint %d: %w", assignedRecord.Seq, err)
+		}
+	}
+	if err := restoreResumeBoardHistory(ctx, base, payload); err != nil {
+		return nil, 0, err
+	}
+	if err := seedResumeGuidance(base, payload); err != nil {
+		return nil, 0, err
 	}
 	if extractArbitrationDirective(task.DecisionAnswer) == nil {
 		decision := nibworker.Decision{Answer: task.DecisionAnswer}
 		if err := enqueueDecisionAnswer(base, decision, "decision-"+task.TaskID, session.InterjectionTargetWorker); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	if err := drainRuntimeDecisions(ctx, rt.Decisions(), base, task.TaskID, session.InterjectionTargetWorker); err != nil {
-		return nil, err
+		return nil, 0, err
+	}
+	var requiredSeq uint64
+	if assignedRecord != nil {
+		requiredSeq = assignedRecord.Seq
 	}
 	return NewAttemptScopedControlPlane(
 		base, payload.RunID, payload.NodeAddr, task.TaskID,
 		scope.generation, scope.attempt, rt.Decisions(), rt.Checkpoints(), secrets,
-	), nil
+	), requiredSeq, nil
 }
 
-func importAssignedCheckpoint(ctx context.Context, task nibworker.AssignedTask, rt nibworker.Runtime, base NodeControlPlane) error {
-	record, err := loadAssignedCheckpoint(ctx, task, rt)
-	if err != nil || record == nil {
-		return err
+// applyResumeCheckpointFallback carries the checkpoint of a FAILED node's previous nib generation
+// into the freshly submitted generation's AssignedTask, because a new TaskActor has no checkpoint.
+func applyResumeCheckpointFallback(task nibworker.AssignedTask, payload SofaWorkerTaskPayload) nibworker.AssignedTask {
+	if task.CheckpointSeq != 0 || payload.ResumeCheckpointSeq == 0 {
+		return task
 	}
-	importer, ok := base.(interface {
-		ImportCheckpoint(context.Context, checkpoint.CheckpointRecord) error
+	task.CheckpointSeq = payload.ResumeCheckpointSeq
+	task.CheckpointDigest = payload.ResumeCheckpointDigest
+	task.CheckpointBlobKey = payload.ResumeCheckpointBlobKey
+	return task
+}
+
+// applyResumeExecutionOverrides installs the checkpoint-preserving resume QC budget on a request.
+func applyResumeExecutionOverrides(request *NodeExecutionRequest, payload SofaWorkerTaskPayload) {
+	if request == nil {
+		return
+	}
+	if request.ResumeInheritedCheckpoint {
+		request.ResetQCRounds = payload.ResetQCRounds
+	} else {
+		request.ResetQCRounds = false
+		request.ResumeConsumedQCRound = 0
+	}
+	if payload.QCRoundBudget > 0 && request.Worker.QC != nil {
+		qc := *request.Worker.QC
+		qc.MaxQCRounds = payload.QCRoundBudget
+		request.Worker.QC = &qc
+	}
+}
+
+func restoreResumeBoardHistory(ctx context.Context, base NodeControlPlane, payload SofaWorkerTaskPayload) error {
+	restorer, ok := base.(interface {
+		RestoreResumeBoardState(context.Context, ResumeBoardState) error
 	})
 	if !ok {
-		return errors.New("sofa executor: control plane cannot import the assigned resume checkpoint")
+		return nil
 	}
-	if err := importer.ImportCheckpoint(ctx, *record); err != nil {
-		return fmt.Errorf("sofa executor: import assigned checkpoint %d: %w", record.Seq, err)
+	if len(payload.ResumeConversation) == 0 && payload.ResumeNextTimelineSeq == 0 {
+		return nil
 	}
-	return nil
+	return restorer.RestoreResumeBoardState(ctx, ResumeBoardState{
+		Conversation:    append([]session.ConversationEntry(nil), payload.ResumeConversation...),
+		NextTimelineSeq: payload.ResumeNextTimelineSeq,
+	})
+}
+
+// seedResumeGuidance queues the operator's resume message on the node control plane so the
+// resumed worker sees it on its first turn, preserving the durable board identity and source.
+func seedResumeGuidance(base NodeControlPlane, payload SofaWorkerTaskPayload) error {
+	text := strings.TrimSpace(payload.ResumeGuidance)
+	if text == "" {
+		return nil
+	}
+	enqueuer, ok := base.(interface {
+		EnqueueInterjection(session.HumanInterjection) error
+	})
+	if !ok {
+		return nil
+	}
+	source := payload.ResumeGuidanceSource.Normalize()
+	if source.Kind == "" {
+		source = session.CallerSource{Kind: session.CallerKindHuman}
+	}
+	return enqueuer.EnqueueInterjection(session.HumanInterjection{
+		ID:         strings.TrimSpace(payload.ResumeGuidanceID),
+		Message:    text,
+		Target:     session.InterjectionTargetBoth,
+		Source:     source,
+		Idempotent: true,
+	})
 }
 
 func loadAssignedCheckpoint(ctx context.Context, task nibworker.AssignedTask, rt nibworker.Runtime) (*checkpoint.CheckpointRecord, error) {
@@ -2202,8 +2351,8 @@ func loadAssignedCheckpoint(ctx context.Context, task nibworker.AssignedTask, rt
 	if err := json.Unmarshal(data, &record); err != nil {
 		return nil, fmt.Errorf("sofa executor: decode assigned checkpoint %d: %w", task.CheckpointSeq, err)
 	}
-	if record.Seq != task.CheckpointSeq {
-		return nil, fmt.Errorf("sofa executor: assigned checkpoint seq %d does not match record seq %d", task.CheckpointSeq, record.Seq)
+	if record.Seq == 0 {
+		return nil, fmt.Errorf("sofa executor: assigned checkpoint record has zero sequence")
 	}
 	if record.Status != checkpoint.StatusComplete {
 		return nil, fmt.Errorf("sofa executor: assigned checkpoint %d is %s, expected %s", task.CheckpointSeq, record.Status, checkpoint.StatusComplete)
@@ -2230,6 +2379,17 @@ func buildNodeExecutionRequest(
 		SystemPrompt:                payload.SystemPrompt,
 		Prompt:                      payload.Prompt,
 		QCPrompt:                    payload.QCPrompt,
+		ResumeCheckpointSeq:         payload.ResumeCheckpointSeq,
+		ResumeCheckpointDigest:      payload.ResumeCheckpointDigest,
+		ResumeCheckpointBlobKey:     payload.ResumeCheckpointBlobKey,
+		ResetQCRounds:               payload.ResetQCRounds,
+		QCRoundBudget:               payload.QCRoundBudget,
+		ResumeGuidance:              payload.ResumeGuidance,
+		ResumeGuidanceID:            payload.ResumeGuidanceID,
+		ResumeGuidanceSource:        payload.ResumeGuidanceSource,
+		ResumeConversation:          append([]session.ConversationEntry(nil), payload.ResumeConversation...),
+		ResumeNextTimelineSeq:       payload.ResumeNextTimelineSeq,
+		ResumeConsumedQCRound:       payload.ResumeConsumedQCRound,
 		Sandboxes:                   payload.Sandboxes,
 		Harnesses:                   payload.Harnesses,
 		ModelProviders:              payload.ModelProviders,

@@ -26,7 +26,10 @@ import (
 	nibworker "github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 
-var pytestIssueIDPattern = regexp.MustCompile(`QC-[0-9]{3}`)
+var (
+	pytestIssueIDPattern       = regexp.MustCompile(`QC-[0-9]{3}`)
+	pytestQCIssuesFencePattern = regexp.MustCompile(`(?s)<untrusted_qc_issues>(.*?)</untrusted_qc_issues>`)
+)
 
 // downgradeAllTriageServer returns an OpenAI-compatible endpoint that answers every
 // revise-triage request by downgrading all issue IDs mentioned in the prompt.
@@ -38,7 +41,12 @@ func downgradeAllTriageServer(t *testing.T, calls *atomic.Int32) *httptest.Serve
 		calls.Add(1)
 		seen := make(map[string]struct{})
 		var ids []string
-		for _, id := range pytestIssueIDPattern.FindAllString(string(body), -1) {
+		decodedBody := strings.NewReplacer(`\u003c`, "<", `\u003e`, ">").Replace(string(body))
+		issuesBody := decodedBody
+		if match := pytestQCIssuesFencePattern.FindStringSubmatch(decodedBody); match != nil {
+			issuesBody = match[1]
+		}
+		for _, id := range pytestIssueIDPattern.FindAllString(issuesBody, -1) {
 			if _, dup := seen[id]; dup {
 				continue
 			}

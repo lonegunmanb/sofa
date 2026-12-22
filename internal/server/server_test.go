@@ -52,17 +52,20 @@ const expectedCSPHeader = "sandbox allow-scripts; default-src 'none'; script-src
 type memBackend struct {
 	mu sync.Mutex
 
-	runs         map[string]*run.GetRunStateResp
-	runSummaries map[string]run.RunSummary
-	nodes        map[string]*run.GetNodeStateResp // key: runID + "\x00" + nodeAddr
-	envs         map[string]config.EnvEntry       // key: scope|ns|runID|name
-	secrets      map[string]secretRecord          // key: scope|ns|runID|name
-	vars         map[string]storedTestVar         // key: scope|ns|runID|name
-	startCalls   []run.StartRunReq
-	pauseCalls   []string
-	resumeCalls  []string
-	resumeQueued bool
-	deleteCalls  []string
+	runs              map[string]*run.GetRunStateResp
+	runSummaries      map[string]run.RunSummary
+	nodes             map[string]*run.GetNodeStateResp // key: runID + "\x00" + nodeAddr
+	envs              map[string]config.EnvEntry       // key: scope|ns|runID|name
+	secrets           map[string]secretRecord          // key: scope|ns|runID|name
+	vars              map[string]storedTestVar         // key: scope|ns|runID|name
+	startCalls        []run.StartRunReq
+	pauseCalls        []string
+	resumeCalls       []string
+	resumeQueued      bool
+	failedResumeCalls []run.ResumeFailedNodeReq
+	failedResumeErr   map[string]error
+	nextGeneration    uint64
+	deleteCalls       []string
 	// deleteNoWaitCalls records the async flag forwarded by the REST/MCP surface.
 	deleteNoWaitCalls []bool
 	rerunCalls        []run.RerunNodeReq
@@ -315,6 +318,115 @@ func (b *memBackend) RerunNode(_ context.Context, runID string, req *run.RerunNo
 	}
 	st.Status = run.RunStatusRunning
 	return &run.RerunNodeResp{Accepted: true, RunStatus: run.RunStatusRunning}, nil
+}
+
+func (b *memBackend) ResumeFailedNode(_ context.Context, runID string, req *run.ResumeFailedNodeReq) (*run.ResumeFailedNodeResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st, ok := b.runs[runID]
+	if !ok {
+		return nil, run.ErrRunNotFound
+	}
+	b.failedResumeCalls = append(b.failedResumeCalls, *req)
+	if b.failedResumeErr != nil && b.failedResumeErr[runID] != nil {
+		return nil, b.failedResumeErr[runID]
+	}
+	node, ok := b.nodes[runID+"\x00"+req.NodeAddr]
+	if !ok || node == nil {
+		return nil, run.ErrNodeNotFound
+	}
+	guidanceID := strings.TrimSpace(req.GuidanceID)
+	if guidanceID == "" {
+		guidanceID = fmt.Sprintf("resume-msg-%d", len(node.Conversation)+1)
+	}
+	if node.Status != run.StatusFailed {
+		if sum := findMemNodeSummary(st, req.NodeAddr); sum != nil && isAcceptedResumeRetry(sum, req) {
+			return &run.ResumeFailedNodeResp{
+				Accepted:      true,
+				RunID:         runID,
+				NodeAddr:      req.NodeAddr,
+				Status:        node.Status,
+				Generation:    sum.Generation,
+				QCRoundBudget: 8,
+				CheckpointRef: "ckpt/" + req.NodeAddr,
+				GuidanceID:    sum.ResumeGuidanceID,
+				RunStatus:     st.Status,
+			}, nil
+		}
+		return nil, fmt.Errorf("%w: node %s is %s", run.ErrRunConflict, req.NodeAddr, node.Status)
+	}
+	source := req.Source
+	if source.Kind == "" {
+		source = session.CallerSource{Kind: session.CallerKindHuman}
+	}
+	source = source.Normalize()
+	node.CurrentEpoch++
+	node.Status = run.StatusQueuedSlot
+	st.Status = run.RunStatusRunning
+	b.nextGeneration++
+	gen := b.nextGeneration
+	if len(req.BoardConversation) > 0 {
+		node.Conversation = append([]session.ConversationEntry(nil), req.BoardConversation...)
+	}
+	msg := strings.TrimSpace(req.Message)
+	if msg != "" {
+		next := uint64(len(node.Conversation) + 1)
+		if req.BoardNextTimelineSeq >= next {
+			next = req.BoardNextTimelineSeq + 1
+		}
+		node.Conversation = append(node.Conversation, session.ConversationEntry{
+			ID:          guidanceID,
+			TimelineSeq: next,
+			Epoch:       gen,
+			Kind:        session.ConversationKindHumanMessage,
+			Text:        msg,
+			CreatedAt:   time.Now().UTC(),
+			Source:      source,
+		})
+	}
+	for i := range st.Nodes {
+		sum := &st.Nodes[i]
+		if sum.CanonicalAddress != req.NodeAddr && sum.Address != req.NodeAddr {
+			continue
+		}
+		sum.Status = run.StatusQueuedSlot
+		sum.CurrentEpoch = node.CurrentEpoch
+		sum.Generation = gen
+		if msg != "" {
+			sum.ResumeGuidanceID = guidanceID
+			sum.ResumeGuidanceSource = source
+			sum.ResumeGuidanceMessage = msg
+			sum.ResumeGuidanceGeneration = gen
+		}
+	}
+	return &run.ResumeFailedNodeResp{
+		Accepted:      true,
+		RunID:         runID,
+		NodeAddr:      req.NodeAddr,
+		Status:        run.StatusQueuedSlot,
+		Generation:    gen,
+		QCRoundBudget: 8,
+		CheckpointRef: "ckpt/" + req.NodeAddr,
+		GuidanceID:    guidanceID,
+		RunStatus:     run.RunStatusRunning,
+	}, nil
+}
+
+func findMemNodeSummary(st *run.GetRunStateResp, nodeAddr string) *run.NodeRunSummary {
+	for i := range st.Nodes {
+		if st.Nodes[i].CanonicalAddress == nodeAddr || st.Nodes[i].Address == nodeAddr {
+			return &st.Nodes[i]
+		}
+	}
+	return nil
+}
+
+func isAcceptedResumeRetry(sum *run.NodeRunSummary, req *run.ResumeFailedNodeReq) bool {
+	msg := strings.TrimSpace(req.Message)
+	return sum.ResumeGuidanceID != "" &&
+		sum.ResumeGuidanceGeneration == sum.Generation &&
+		msg != "" &&
+		strings.TrimSpace(sum.ResumeGuidanceMessage) == msg
 }
 
 func (b *memBackend) ListDecisions(_ context.Context, runID string, req *run.ListDecisionsReq) (*run.ListDecisionsResp, error) {

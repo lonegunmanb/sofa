@@ -64,6 +64,10 @@ func (b *miniBackend) RerunNode(ctx context.Context, _ string, req *run.RerunNod
 	return b.runActor.RerunNode(ctx, req)
 }
 
+func (b *miniBackend) ResumeFailedNode(ctx context.Context, _ string, req *run.ResumeFailedNodeReq) (*run.ResumeFailedNodeResp, error) {
+	return b.runActor.ResumeFailedNode(ctx, req)
+}
+
 func (b *miniBackend) ListDecisions(ctx context.Context, _ string, req *run.ListDecisionsReq) (*run.ListDecisionsResp, error) {
 	return b.runActor.ListDecisions(ctx, req)
 }

@@ -17,6 +17,8 @@ import type {
   NodeHCLResponse,
   RespondDecisionPayload,
   RespondDecisionResponse,
+  ResumeNodeOptions,
+  ResumeNodeResponse,
   RunDetailResponse,
   RunStatus,
   RunSummary,
@@ -303,6 +305,26 @@ export async function rerunNode(
   if (opts.clearConversation) body.clear_conversation = true
   await apiJSON(
     `/api/v1/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeAddr)}/rerun`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }
+  )
+}
+
+export async function resumeNode(
+  runId: string,
+  nodeAddr: string,
+  opts: ResumeNodeOptions = {}
+): Promise<ResumeNodeResponse> {
+  const body: Record<string, unknown> = {}
+  if (opts.resetQcRounds !== undefined) body.reset_qc_rounds = opts.resetQcRounds
+  if (opts.extraQcRounds !== undefined && opts.extraQcRounds > 0) {
+    body.extra_qc_rounds = opts.extraQcRounds
+  }
+  if (opts.message && opts.message.trim() !== '') body.message = opts.message.trim()
+  return apiJSON<ResumeNodeResponse>(
+    `/api/v1/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeAddr)}/resume`,
     {
       method: 'POST',
       body: JSON.stringify(body)

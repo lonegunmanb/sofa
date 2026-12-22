@@ -159,7 +159,7 @@ func (s *Server) MCPNodeDetail(ctx context.Context, q mcpserver.NodeDetailQuery)
 			if ns.LastError != "" {
 				projection.LastError = ns.LastError
 			}
-			projection.Checkpoints = ns.Checkpoints
+			projection.Checkpoints = publicCheckpointRecords(ns.Checkpoints)
 			projection.DecisionCards = sanitizeMCPCards(ns.DecisionCards)
 			projection.WorkerConfig = ns.WorkerConfig
 			if len(projection.Artifacts) == 0 && ns.Outcome != nil {

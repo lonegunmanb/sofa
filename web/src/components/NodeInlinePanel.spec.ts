@@ -14,6 +14,7 @@ const apiMocks = vi.hoisted(() => ({
   listDecisions: vi.fn(),
   postBoardMessage: vi.fn(),
   rerunNode: vi.fn(),
+  resumeNode: vi.fn(),
   respondDecision: vi.fn(),
   mintPreviewUrl: vi.fn(),
   getNodeHCL: vi.fn()
@@ -151,6 +152,15 @@ beforeEach(() => {
   apiMocks.apiRequest.mockResolvedValue(logsResponse([logEvent(1), logEvent(2)]))
   apiMocks.postBoardMessage.mockResolvedValue({ id: 'msg-1' })
   apiMocks.rerunNode.mockResolvedValue(undefined)
+  apiMocks.resumeNode.mockResolvedValue({
+    resumed: true,
+    run_id: 'run-1',
+    node_addr: 'worker.a',
+    status: 'QUEUED_SLOT',
+    generation: 3,
+    qc_round_budget: 8,
+    checkpoint_ref: 'ckpt/worker.a/2'
+  })
   apiMocks.respondDecision.mockResolvedValue(undefined)
   apiMocks.mintPreviewUrl.mockResolvedValue('/preview/ticket')
   apiMocks.getNodeHCL.mockResolvedValue({
@@ -559,6 +569,83 @@ describe('NodeInlinePanel actions', () => {
       reason: 'tests were flaky',
       clearConversation: true
     })
+    wrapper.unmount()
+  })
+
+  it('shows Resume from Checkpoint only when the server marks the node eligible', async () => {
+    apiMocks.getNode.mockResolvedValue(nodeDetail({ status: 'WAITING_HUMAN' }))
+    const waiting = mountPanel()
+    await flushPromises()
+    expect(waiting.find('[data-testid="inline-resume-open"]').exists()).toBe(false)
+    waiting.unmount()
+
+    apiMocks.getNode.mockResolvedValue(nodeDetail({ status: 'FAILED', checkpoints: [], resume_eligible: false }))
+    const noCkpt = mountPanel()
+    await flushPromises()
+    expect(noCkpt.find('[data-testid="inline-resume-open"]').exists()).toBe(false)
+    noCkpt.unmount()
+
+    apiMocks.getNode.mockResolvedValue(
+      nodeDetail({
+        status: 'FAILED',
+        // Retained diary history from an earlier generation is not resume-eligible after a full rerun.
+        checkpoints: [
+          {
+            seq: 1,
+            epoch: 1,
+            branch: 'sofa/run-1/worker.a',
+            initial_sha: 'aaaa111',
+            final_sha: 'bbbb222',
+            status: 'COMPLETE',
+            diary: { completed: ['older generation'], next_steps: ['discarded by full rerun'] }
+          }
+        ],
+        resume_eligible: false
+      })
+    )
+    const historical = mountPanel()
+    await flushPromises()
+    expect(historical.find('[data-testid="inline-resume-open"]').exists()).toBe(false)
+    historical.unmount()
+
+    apiMocks.getNode.mockResolvedValue(nodeDetail({ status: 'FAILED', resume_eligible: true }))
+    const failed = mountPanel()
+    await flushPromises()
+    expect(failed.find('[data-testid="inline-resume-open"]').exists()).toBe(true)
+    failed.unmount()
+  })
+
+  it('submits resume with guidance message and extra QC rounds then reloads status', async () => {
+    apiMocks.getNode.mockResolvedValueOnce(nodeDetail({ status: 'FAILED', resume_eligible: true }))
+    const wrapper = mountPanel()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="inline-resume-open"]').exists()).toBe(true)
+
+    apiMocks.getNode.mockResolvedValue(nodeDetail({ status: 'QUEUED_SLOT' }))
+    await wrapper.find('[data-testid="inline-resume-open"]').trigger('click')
+    await nextTick()
+    const modal = document.body.querySelector('[data-testid="resume-node-modal"]')
+    expect(modal).not.toBeNull()
+    const messageInput = modal?.querySelector('[data-testid="resume-message-input"]') as HTMLTextAreaElement
+    expect(messageInput).not.toBeNull()
+    messageInput.value = 'focus on the failing QC check'
+    messageInput.dispatchEvent(new Event('input'))
+    const extraInput = modal?.querySelector('[data-testid="resume-extra-qc-rounds"]') as HTMLInputElement
+    extraInput.value = '2'
+    extraInput.dispatchEvent(new Event('input'))
+    await nextTick()
+
+    const form = modal?.querySelector('form.resume-form') as HTMLFormElement
+    form.dispatchEvent(new Event('submit', { cancelable: true }))
+    await flushPromises()
+
+    expect(apiMocks.resumeNode).toHaveBeenCalledWith('run-1', 'worker.a', {
+      resetQcRounds: true,
+      extraQcRounds: 2,
+      message: 'focus on the failing QC check'
+    })
+    expect(apiMocks.getNode).toHaveBeenCalledTimes(2)
+    expect(document.body.querySelector('[data-testid="resume-node-modal"]')).toBeNull()
     wrapper.unmount()
   })
 

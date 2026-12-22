@@ -515,6 +515,64 @@ func (s *Server) readNibCheckpointBlob(
 	return decodeNibCheckpointBlob(raw, key)
 }
 
+// nibNodeResumeEligible mirrors RunActor's checkpoint candidate selection from the current task
+// watermark, task checkpoint history, and explicitly inherited checkpoint. Historical diary blobs
+// from earlier generations are intentionally excluded after a full rerun.
+func (s *Server) nibNodeResumeEligible(
+	ctx context.Context,
+	sum *run.NodeRunSummary,
+	resp *task.GetTaskResp,
+	detail *NodeDetailResponse,
+) bool {
+	if sum == nil || resp == nil || !resp.Found || detail == nil ||
+		detail.Status != run.StatusFailed || detail.ManualPaused {
+		return false
+	}
+	switch sum.Kind {
+	case "worker", "dynamic_worker", "serialized_worker":
+	default:
+		return false
+	}
+	type candidate struct {
+		key    string
+		digest string
+	}
+	candidates := make([]candidate, 0, len(resp.CheckpointHistory)+2)
+	if resp.CheckpointSeq != 0 {
+		candidates = append(candidates, candidate{key: resp.CheckpointBlobKey, digest: resp.CheckpointDigest})
+	}
+	for _, ref := range resp.CheckpointHistory {
+		candidates = append(candidates, candidate{key: ref.BlobKey, digest: ref.OutcomeDigest})
+	}
+	if sum.InheritedCheckpointSeq != 0 {
+		candidates = append(candidates, candidate{
+			key:    sum.InheritedCheckpointBlobKey,
+			digest: sum.InheritedCheckpointDigest,
+		})
+	}
+	for _, item := range candidates {
+		if strings.TrimSpace(item.key) == "" || strings.TrimSpace(item.digest) == "" {
+			continue
+		}
+		record, ok := s.readNibCheckpointBlob(ctx, item.key, item.digest)
+		if ok && record.Status == checkpoint.StatusComplete {
+			return true
+		}
+	}
+	return false
+}
+
+func publicCheckpointRecords(in []checkpoint.CheckpointRecord) []checkpoint.CheckpointRecord {
+	if in == nil {
+		return nil
+	}
+	out := make([]checkpoint.CheckpointRecord, len(in))
+	for i, rec := range in {
+		out[i] = publicCheckpointRecord(rec)
+	}
+	return out
+}
+
 // loadNibCheckpointHistory reconstructs the node-scoped checkpoint diary across every retained
 // task generation and attempt. It fails soft on missing or malformed blobs so the node view keeps
 // rendering from whatever durable history is available.
@@ -745,17 +803,20 @@ func (b *nibBoardStore) loadLocked(ctx context.Context, runID, nodeAddr string) 
 	return cloneNibBoardState(b.mem[key])
 }
 
-func (b *nibBoardStore) saveLocked(ctx context.Context, runID, nodeAddr string, st *nibBoardNodeState) {
+func (b *nibBoardStore) saveLocked(ctx context.Context, runID, nodeAddr string, st *nibBoardNodeState) error {
 	cp := cloneNibBoardState(st)
-	b.mem[nibBoardKey(runID, nodeAddr)] = cp
-	if b.blob == nil {
-		return
+	key := nibBoardKey(runID, nodeAddr)
+	if b.blob != nil {
+		raw, err := json.Marshal(cp)
+		if err != nil {
+			return fmt.Errorf("marshal node board: %w", err)
+		}
+		if _, err := b.blob.Put(ctx, nibBoardBlobKey(runID, nodeAddr), bytes.NewReader(raw), ""); err != nil {
+			return fmt.Errorf("put node board: %w", err)
+		}
 	}
-	raw, err := json.Marshal(cp)
-	if err != nil {
-		return
-	}
-	_, _ = b.blob.Put(ctx, nibBoardBlobKey(runID, nodeAddr), bytes.NewReader(raw), "")
+	b.mem[key] = cp
+	return nil
 }
 
 func (b *nibBoardStore) snapshot(ctx context.Context, runID, nodeAddr string) *nibBoardNodeState {
@@ -791,7 +852,7 @@ func (b *nibBoardStore) appendInterjection(
 	ctx context.Context,
 	runID, nodeAddr string,
 	in nibBoardAppendInput,
-) (session.ConversationEntry, *nibBoardNodeState) {
+) (session.ConversationEntry, *nibBoardNodeState, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if ctx == nil {
@@ -811,13 +872,14 @@ func (b *nibBoardStore) appendInterjection(
 	}
 	for _, existing := range st.Conversation {
 		if existing.ID == id {
-			return existing, st
+			return existing, cloneNibBoardState(st), nil
 		}
 	}
 	source := in.Source
 	if source.Kind == "" {
 		source = session.CallerSource{Kind: session.CallerKindHuman}
 	}
+	source = source.Normalize()
 	now := in.Now
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -852,17 +914,72 @@ func (b *nibBoardStore) appendInterjection(
 		CreatedAt:           now,
 	})
 	st.PendingUnrepliedCount = pendingHumanBoardCount(st.Conversation)
-	b.saveLocked(ctx, runID, nodeAddr, st)
-	return entry, cloneNibBoardState(st)
+	if err := b.saveLocked(ctx, runID, nodeAddr, st); err != nil {
+		return session.ConversationEntry{}, nil, err
+	}
+	return entry, cloneNibBoardState(st), nil
+}
+
+func (s *Server) reconcileNibResumeGuidance(
+	ctx context.Context,
+	runID, nodeAddr string,
+	sum *run.NodeRunSummary,
+) error {
+	if s == nil || sum == nil || strings.TrimSpace(sum.ResumeGuidanceID) == "" ||
+		strings.TrimSpace(sum.ResumeGuidanceMessage) == "" {
+		return nil
+	}
+	source := sum.ResumeGuidanceSource
+	if source.Kind == "" {
+		source = session.CallerSource{Kind: session.CallerKindHuman}
+	}
+	_, _, err := s.boardStore().appendInterjection(ctx, runID, nodeAddr, nibBoardAppendInput{
+		ID:      sum.ResumeGuidanceID,
+		Message: sum.ResumeGuidanceMessage,
+		Target:  session.InterjectionTargetBoth,
+		Epoch:   sum.ResumeGuidanceGeneration,
+		Now:     s.cfg.Clock().UTC(),
+		Source:  source,
+	})
+	return err
+}
+
+func (s *Server) reconcileNibResumeGuidanceFromBackend(
+	ctx context.Context,
+	runID, nodeAddr string,
+) (*nibBoardNodeState, *run.NodeRunSummary, error) {
+	if s == nil {
+		return nil, nil, nil
+	}
+	if s.cfg.Backend != nil {
+		if state, err := s.cfg.Backend.GetRunState(ctx, runID); err == nil {
+			if sum := findNodeSummary(state, nodeAddr); sum != nil && s.isNibBackedNode(sum) {
+				canonical := sum.CanonicalAddress
+				if canonical == "" {
+					canonical = nodeAddr
+				}
+				if err := s.reconcileNibResumeGuidance(ctx, runID, canonical, sum); err != nil {
+					return nil, sum, err
+				}
+				return s.boardStore().snapshot(ctx, runID, canonical), sum, nil
+			}
+		}
+	}
+	return s.boardStore().snapshot(ctx, runID, nodeAddr), nil, nil
 }
 
 func (s *Server) applyNibBoardStateToDetail(
 	ctx context.Context,
 	runID, canonical string,
 	detail *NodeDetailResponse,
-) {
+) error {
 	if s == nil || detail == nil {
-		return
+		return nil
+	}
+	if detail.Summary != nil {
+		if err := s.reconcileNibResumeGuidance(ctx, runID, canonical, detail.Summary); err != nil {
+			return err
+		}
 	}
 	st := s.boardStore().snapshot(ctx, runID, canonical)
 	if len(st.Conversation) > 0 {
@@ -875,6 +992,7 @@ func (s *Server) applyNibBoardStateToDetail(
 		detail.InterjectionLog = append([]run.InterjectionRecord(nil), st.InterjectionLog...)
 	}
 	detail.PendingUnrepliedHumanCount = pendingHumanBoardCount(detail.Conversation)
+	return nil
 }
 
 func nibBoardTargetIsWorker(target string) bool {

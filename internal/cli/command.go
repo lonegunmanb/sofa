@@ -195,6 +195,7 @@ func NewCommand(opts Options) *cobra.Command {
 		newPauseCommand(opts),
 		newResumeCommand(opts),
 		newRerunCommand(opts),
+		newNodesCommand(opts),
 		newDeleteCommand(opts),
 		newDivergeCommand(opts),
 		newInterjectCommand(opts),
