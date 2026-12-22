@@ -256,7 +256,7 @@ func TestSubstrateCooperativePauseAndResume(t *testing.T) {
 
 	// Confirming the forced cancellation settles the run; the resume reducer rewinds the worker.
 	st.Nodes["worker.first"].Status = StatusPaused
-	assert.False(t, a.settlePausedRunLocked(context.Background(), st))
+	assert.False(t, a.settlePausedRunLocked(st))
 	assert.Equal(t, RunStatusPaused, st.Status)
 	assert.False(t, st.ForcePause)
 	require.Empty(t, a.applyResumeReducerLocked(st))

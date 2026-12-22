@@ -61,6 +61,11 @@ type memoryStateManager struct {
 	// getHook, when set, observes each successfully decoded reply (including the hydrated pointer the
 	// caller supplied), so tests can prove a record was never mutated in memory.
 	getHook func(stateName string, reply any)
+	// saveHook, when set, can reject a staged write to reproduce a transient state-store failure.
+	saveHook func(stateName string, data []byte) error
+	// postSaveHook, when set, observes a committed write and may still return an error to
+	// reproduce a store whose response failed after the transaction became durable.
+	postSaveHook func(stateName string, data []byte) error
 }
 
 type stagedEntry struct {
@@ -149,14 +154,35 @@ func (m *memoryStateManager) Contains(_ context.Context, stateName string) (bool
 func (m *memoryStateManager) Save(_ context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.saveHook != nil {
+		for k, entry := range m.staged {
+			if entry.remove {
+				continue
+			}
+			if err := m.saveHook(k, append([]byte(nil), entry.data...)); err != nil {
+				// Mirror the production cached state manager: a rejected Save leaves the staged
+				// value readable through Get until Flush or a later successful Save.
+				return err
+			}
+		}
+	}
+	committed := make(map[string][]byte, len(m.staged))
 	for k, entry := range m.staged {
 		if entry.remove {
 			delete(m.persisted, k)
 		} else {
 			m.persisted[k] = append([]byte(nil), entry.data...)
+			committed[k] = append([]byte(nil), entry.data...)
 		}
 	}
 	m.staged = make(map[string]stagedEntry)
+	if m.postSaveHook != nil {
+		for k, data := range committed {
+			if err := m.postSaveHook(k, data); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
@@ -1308,13 +1334,19 @@ func (r *fakeReminderScheduler) deleteReminderCtxErrors() []error {
 }
 
 type fakeEventPublisher struct {
-	mu     sync.Mutex
-	events []any
+	mu       sync.Mutex
+	events   []any
+	failHook func(data any) error
 }
 
 func (p *fakeEventPublisher) PublishEvent(_ context.Context, _, _ string, data any) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.failHook != nil {
+		if err := p.failHook(data); err != nil {
+			return err
+		}
+	}
 	p.events = append(p.events, data)
 	return nil
 }

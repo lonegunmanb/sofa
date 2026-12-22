@@ -8,7 +8,7 @@ import {
   resumeRun,
   type WSConnectionHandle
 } from '../api/client'
-import type { DeleteRunResponse, RunStatus, RunSummary } from '../api/types'
+import type { DeleteRunResponse, RunStatus, RunSummary, WSEvent } from '../api/types'
 import { navigateTo } from '../router'
 
 const RUN_EVENT_TOPICS = ['sofa.run.events']
@@ -77,6 +77,62 @@ async function loadRuns() {
   }
 }
 
+const RUN_STATUSES: ReadonlySet<string> = new Set<RunStatus>([
+  'PENDING',
+  'RUNNING',
+  'WAITING_HUMAN',
+  'PAUSING',
+  'PAUSED',
+  'SUCCEEDED',
+  'FAILED',
+  'DELETING',
+  'DELETED'
+])
+
+function asRunStatus(value: unknown): RunStatus | null {
+  return typeof value === 'string' && RUN_STATUSES.has(value) ? (value as RunStatus) : null
+}
+
+/** Reports whether a run-level frame predates the row it would overwrite. */
+function isStaleRunFrame(frameUpdatedAt: string | undefined, rowUpdatedAt: string | undefined): boolean {
+  if (!frameUpdatedAt || !rowUpdatedAt) return false
+  const frameMs = Date.parse(frameUpdatedAt)
+  const rowMs = Date.parse(rowUpdatedAt)
+  if (Number.isNaN(frameMs) || Number.isNaN(rowMs)) return false
+  return frameMs < rowMs
+}
+
+/** Applies a run-level `sofa.run.events` frame to the visible row before the debounced reload. */
+function applyRunEvent(ev: WSEvent) {
+  const payload =
+    ev.payload && typeof ev.payload === 'object'
+      ? (ev.payload as Record<string, unknown>)
+      : {}
+  // Node-level frames carry their own status and must never overwrite the run row.
+  if (
+    payload.kind === 'node_status' ||
+    typeof payload.node_addr === 'string' ||
+    ev.type === 'node_status'
+  ) {
+    return
+  }
+  const runId = typeof payload.run_id === 'string' ? payload.run_id : ev.run_id
+  const status = asRunStatus(payload.status)
+  if (!runId || !status) return
+  const updatedAt = typeof payload.updated_at === 'string' ? payload.updated_at : undefined
+  runs.value = runs.value.map((r) => {
+    if (r.run_id !== runId || isDeleting(runId)) return r
+    if (isStaleRunFrame(updatedAt, r.updated_at)) return r
+    return {
+      ...r,
+      status,
+      updated_at: updatedAt ?? r.updated_at,
+      error_message:
+        typeof payload.error_message === 'string' ? payload.error_message : r.error_message
+    }
+  })
+}
+
 function scheduleLoadRuns() {
   // A WS frame that lands mid-delete describes the pre-ack projection; refreshing now would flash
   // the row back to its old status. The next frame after the ack refreshes normally.
@@ -94,6 +150,7 @@ onMounted(() => {
     undefined,
     (ev) => {
       if (ev.topic === 'sofa.run.events') {
+        applyRunEvent(ev)
         scheduleLoadRuns()
       }
     },

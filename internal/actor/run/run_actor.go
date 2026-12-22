@@ -163,6 +163,15 @@ type pendingRerunCascade struct {
 	ResetNodes   []pendingRerunReset  `json:"reset_nodes,omitempty"`
 }
 
+// pendingRunProjection records the projection legs (OperatorActor index upsert and/or run event
+// publish) that failed for one run status, so a later reconcile turn can retry them even while
+// the run is parked and reminders no longer re-enter the planning loop.
+type pendingRunProjection struct {
+	Status  RunStatus `json:"status"`
+	Upsert  bool      `json:"upsert,omitempty"`
+	Publish bool      `json:"publish,omitempty"`
+}
+
 type nodeStateRecord struct {
 	Address           string `json:"address"`
 	CanonicalAddress  string `json:"canonical_address"`
@@ -388,6 +397,9 @@ type persistedRunState struct {
 	// sequence to discard a response-losing replay of an already-applied reset.
 	RerunSequence uint64               `json:"rerun_sequence,omitempty"`
 	PendingRerun  *pendingRerunCascade `json:"pending_rerun,omitempty"`
+	// PendingRunProjection retains an incomplete PAUSED (or later) run projection so the parked
+	// run keeps retrying delivery instead of stranding OperatorActor and the dashboard.
+	PendingRunProjection *pendingRunProjection `json:"pending_run_projection,omitempty"`
 }
 
 // trapTimerReminderRecord binds one per-step Dapr reminder to its suspended timer trap step.
@@ -416,6 +428,9 @@ type RunActor struct {
 	// fallbackAdvanceInFlight fences concurrent replay of one persisted fallback guard while its
 	// AdvanceForRework RPC is already on the wire, so a same-guard reconcile cannot advance twice.
 	fallbackAdvanceInFlight sync.Map
+	// pendingProjection mirrors the durable pending_run_projection marker for lock-free checks
+	// during sync, and survives a failed state write so the reminder retry still runs.
+	pendingProjection atomic.Pointer[pendingRunProjection]
 }
 
 var _ actor.ReminderCallee = (*RunActor)(nil)
@@ -548,7 +563,15 @@ func (a *RunActor) ReminderCall(reminderName string, _ []byte, _, _ string) {
 		a.unregisterDeleteReminder(ctx)
 		return
 	}
-	if isTerminalRunStatus(st.Status) || st.Status == RunStatusDeleting || (st.Status == RunStatusPaused && !pollReminder) {
+	if isTerminalRunStatus(st.Status) || st.Status == RunStatusDeleting {
+		a.unregisterReminder(ctx, reminderName, pollReminder)
+		return
+	}
+	if st.Status == RunStatusPaused && !pollReminder {
+		if st.PendingRunProjection != nil || a.pendingProjection.Load() != nil {
+			_, _ = a.Reconcile(ctx, &ReconcileReq{Reason: "projection_retry"})
+			return
+		}
 		a.unregisterReminder(ctx, reminderName, pollReminder)
 		return
 	}
@@ -796,11 +819,20 @@ func (a *RunActor) saveStateLocked(ctx context.Context, st persistedRunState) er
 		return errors.New("run: state manager not initialized")
 	}
 	st.UpdatedAt = a.opts.Clock()
+	if st.PendingRunProjection != nil && st.PendingRunProjection.Status != st.Status {
+		st.PendingRunProjection = nil
+	}
 	if err := sm.Set(ctx, runStateKey, st); err != nil {
 		return fmt.Errorf("run: stage state: %w", err)
 	}
 	if err := sm.Save(ctx); err != nil {
+		// The state manager keeps a rejected staged value readable through Get; discard it so
+		// callers reload durable state and never project an uncommitted write.
+		sm.Flush(ctx)
 		return fmt.Errorf("run: save state: %w", err)
+	}
+	if prev := a.pendingProjection.Load(); prev != nil && prev.Status != st.Status {
+		a.pendingProjection.Store(nil)
 	}
 	// The state is durable: publish the new detached projection for lock-free state reads.
 	a.lastSnapshot.Store(buildRunStateRespLocked(&st))
@@ -829,14 +861,122 @@ func clampUint64ToInt64(v uint64) int64 {
 }
 
 func (a *RunActor) syncOperatorAndEvents(ctx context.Context, st persistedRunState) {
-	if a.opts.OperatorIndex != nil && st.Status != RunStatusDeleted {
-		opCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
-		_, _ = a.opts.OperatorIndex.UpsertRun(opCtx, &UpsertRunReq{
-			Summary: summaryFromState(st),
-		})
-		cancel()
+	marker := st.PendingRunProjection
+	if marker != nil && marker.Status != st.Status {
+		marker = nil
 	}
-	a.publishRunProjectionEvent(ctx, st)
+	pending := a.deliverRunProjection(ctx, st, marker)
+	if pending == nil {
+		if marker != nil {
+			a.clearPendingRunProjection(ctx, marker.Status)
+		}
+		if prev := a.pendingProjection.Load(); prev != nil && prev.Status == st.Status {
+			a.clearPendingRunProjection(ctx, prev.Status)
+		}
+		return
+	}
+	a.storePendingRunProjection(ctx, st, pending)
+}
+
+// deliverRunProjection attempts the still-pending projection legs of st and returns the marker
+// for any leg that failed, or nil when the projection was fully delivered.
+func (a *RunActor) deliverRunProjection(ctx context.Context, st persistedRunState, pending *pendingRunProjection) *pendingRunProjection {
+	next := pendingRunProjection{Status: st.Status}
+	if (pending == nil || pending.Upsert) && a.upsertOperatorRunChecked(ctx, st) != nil {
+		next.Upsert = true
+	}
+	if (pending == nil || pending.Publish) && a.publishRunProjectionEventChecked(ctx, st) != nil {
+		next.Publish = true
+	}
+	if !next.Upsert && !next.Publish {
+		return nil
+	}
+	return &next
+}
+
+func (a *RunActor) upsertOperatorRunChecked(ctx context.Context, st persistedRunState) error {
+	if a.opts.OperatorIndex == nil || st.Status == RunStatusDeleted {
+		return nil
+	}
+	opCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
+	defer cancel()
+	_, err := a.opts.OperatorIndex.UpsertRun(opCtx, &UpsertRunReq{Summary: summaryFromState(st)})
+	return err
+}
+
+// storePendingRunProjection persists the retry marker alongside the latest state and keeps the
+// reconcile reminder armed so a parked PAUSED run retries delivery. A marker is never written when
+// the run has already moved to a different status: the newer status owns its own projection.
+func (a *RunActor) storePendingRunProjection(ctx context.Context, st persistedRunState, pending *pendingRunProjection) {
+	if pending == nil {
+		a.clearPendingRunProjection(ctx, st.Status)
+		return
+	}
+	cp := *pending
+	a.pendingProjection.Store(&cp)
+	a.armProjectionRetryReminder(ctx)
+	a.mu.Lock()
+	cur, ok, err := a.loadStateLocked(ctx)
+	if err == nil && ok && cur.Status == cp.Status {
+		cur.PendingRunProjection = &cp
+		_ = a.saveStateLocked(ctx, cur)
+	}
+	a.mu.Unlock()
+}
+
+func (a *RunActor) clearPendingRunProjection(ctx context.Context, status RunStatus) {
+	if prev := a.pendingProjection.Load(); prev != nil && prev.Status == status {
+		a.pendingProjection.Store(nil)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	cur, ok, err := a.loadStateLocked(ctx)
+	if err != nil || !ok || cur.PendingRunProjection == nil || cur.PendingRunProjection.Status != status {
+		return
+	}
+	cur.PendingRunProjection = nil
+	_ = a.saveStateLocked(ctx, cur)
+}
+
+func (a *RunActor) armProjectionRetryReminder(ctx context.Context) {
+	if a.opts.ReminderScheduler == nil || a.ID() == "" {
+		return
+	}
+	_ = a.opts.ReminderScheduler.EnsureReconcileReminder(
+		context.WithoutCancel(ctx),
+		RunActorType,
+		a.ID(),
+		a.opts.ReconcileReminder,
+		a.opts.ReconcileInterval,
+		a.opts.ReconcileInterval,
+	)
+}
+
+// retryPendingRunProjection retries an incomplete run projection while the run is parked or
+// between active passes. A marker whose status no longer matches the run is discarded without
+// delivery so a stale PAUSED frame can never overwrite a superseding status.
+func (a *RunActor) retryPendingRunProjection(ctx context.Context, st persistedRunState) persistedRunState {
+	pending := st.PendingRunProjection
+	if pending == nil {
+		pending = a.pendingProjection.Load()
+	}
+	if pending == nil {
+		return st
+	}
+	if pending.Status != st.Status || (st.Status == RunStatusPaused && st.ResumeQueued) {
+		a.clearPendingRunProjection(ctx, pending.Status)
+		st.PendingRunProjection = nil
+		return st
+	}
+	next := a.deliverRunProjection(ctx, st, pending)
+	if next == nil {
+		a.clearPendingRunProjection(ctx, pending.Status)
+		st.PendingRunProjection = nil
+		return st
+	}
+	a.storePendingRunProjection(ctx, st, next)
+	st.PendingRunProjection = next
+	return st
 }
 
 // isAsyncMode reports whether this RunActor must reduce inbound callbacks into persisted state and
@@ -883,8 +1023,39 @@ func (a *RunActor) wakeReconcileAsync(ctx context.Context, reason string) {
 // be called while a.mu is held: the publish is a bus call, never a critical section. It never
 // touches OperatorIndex, so a node-local progress event cannot turn into a cross-actor write.
 func (a *RunActor) publishRunProjectionEvent(ctx context.Context, st persistedRunState) {
-	if a.opts.EventPublisher == nil {
+	if err := a.publishRunProjectionEventChecked(ctx, st); err != nil {
+		a.recordRunProjectionPublishFailure(ctx, st)
+	}
+}
+
+// recordRunProjectionPublishFailure merges an event-only projection failure with the latest
+// durable same-status marker so it never erases an unattempted OperatorActor upsert leg.
+func (a *RunActor) recordRunProjectionPublishFailure(ctx context.Context, st persistedRunState) {
+	pending := &pendingRunProjection{Status: st.Status, Publish: true}
+	if prev := a.pendingProjection.Load(); prev != nil && prev.Status == st.Status {
+		pending.Upsert = prev.Upsert
+	}
+	a.armProjectionRetryReminder(ctx)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	cur, ok, err := a.loadStateLocked(ctx)
+	if err == nil && ok && cur.Status == st.Status {
+		if cur.PendingRunProjection != nil && cur.PendingRunProjection.Status == st.Status {
+			pending.Upsert = pending.Upsert || cur.PendingRunProjection.Upsert
+		}
+		cp := *pending
+		a.pendingProjection.Store(&cp)
+		cur.PendingRunProjection = &cp
+		_ = a.saveStateLocked(ctx, cur)
 		return
+	}
+	cp := *pending
+	a.pendingProjection.Store(&cp)
+}
+
+func (a *RunActor) publishRunProjectionEventChecked(ctx context.Context, st persistedRunState) error {
+	if a.opts.EventPublisher == nil {
+		return nil
 	}
 	pubCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultRelayPublishTimeout)
 	defer cancel()
@@ -896,6 +1067,7 @@ func (a *RunActor) publishRunProjectionEvent(ctx context.Context, st persistedRu
 		"updated_at":    st.UpdatedAt,
 	})
 	logRunEventPublishFailure("run_projection", st.RunID, err)
+	return err
 }
 
 // topologyAddedNode is one node address that appeared because the planner expanded a coordinator
@@ -2261,7 +2433,6 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 			return resp, nil
 		}
 		lastSt = st
-
 		if st.Status == RunStatusPaused && st.ResumeQueued {
 			// A ResumeRun that arrived while the run was still PAUSING is applied here, in an owned
 			// reconcile turn: the settle that parked the run and the resume can never interleave.
@@ -2269,6 +2440,10 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 				return nil, err
 			}
 			continue
+		}
+		if st.PendingRunProjection != nil || a.pendingProjection.Load() != nil {
+			st = a.retryPendingRunProjection(ctx, st)
+			lastSt = st
 		}
 		if isTerminalRunStatus(st.Status) || st.Status == RunStatusPaused || st.Status == RunStatusDeleting {
 			return a.haltedReconcileResp(ctx, st, totals), nil
@@ -2634,11 +2809,15 @@ func (a *RunActor) runReconcileIteration(ctx context.Context, req *ReconcileReq,
 	if tick := planResult.pausingTick; tick.force || len(tick.resendNodes) > 0 {
 		state.st, err = a.executePausingTickActions(ctx, state.st, tick)
 		if err != nil {
+			if state.st.Status != state.prevStatus {
+				a.publishReconcileProjections(ctx, req, state.st, state.prevStatus, planResult)
+			}
 			return reconcileIteration{}, err
 		}
 	}
 	a.dispatchReconcileSideEffects(ctx, state.st, planResult)
 	a.publishReconcileProjections(ctx, req, state.st, state.prevStatus, planResult)
+	state.projectedStatus = state.st.Status
 	if resp, err := a.publishReconcileAnchors(ctx, state, *totals); err != nil || resp != nil {
 		return reconcileIteration{done: resp}, err
 	}
@@ -2665,6 +2844,12 @@ func (a *RunActor) runReconcileIteration(ctx context.Context, req *ReconcileReq,
 	latest, wake := a.reconcileLoopShouldContinue(ctx, planResult)
 	if latest.RunID != "" {
 		last = latest
+		// Post-projection folds (for example a superseded resume settling PAUSED, or a paused
+		// node releasing its last lease) can move the run without another planning pass. Sync
+		// the run index and broadcast the transition so the list never strands on PAUSING.
+		if last.Status != state.projectedStatus {
+			a.syncOperatorAndEvents(ctx, last)
+		}
 	}
 	return reconcileIteration{last: last, wake: wake}, nil
 }
@@ -2824,12 +3009,13 @@ func reconcilePlanNeedsSave(r *reconcilePlanResult) bool {
 
 // reconcilePassState carries one planning pass across the outside-the-lock phases.
 type reconcilePassState struct {
-	req        *ReconcileReq
-	st         persistedRunState
-	prevStatus RunStatus
-	loaded     *plan.LoadedArchive
-	plan       reconcilePlanResult
-	totals     reconcileTotals
+	req             *ReconcileReq
+	st              persistedRunState
+	prevStatus      RunStatus
+	projectedStatus RunStatus
+	loaded          *plan.LoadedArchive
+	plan            reconcilePlanResult
+	totals          reconcileTotals
 }
 
 // publishReconcilePromotions publishes the shared work refs before any gated consumer dispatches.
@@ -3812,6 +3998,7 @@ func (a *RunActor) planPausedReconcileLocked(
 		st.Status = RunStatusPaused
 		st.PauseGraceDeadline = time.Time{}
 		st.ForcePause = false
+		markPausedProjectionPending(st)
 		res.mutated = true
 		res.statusChanged = true
 	}
@@ -6517,7 +6704,10 @@ func (a *RunActor) applyNodeStatusEventLocked(st *persistedRunState, loaded *pla
 		rec.Status = StatusPaused
 		rec.NibPaused = true
 		if (st.ManualPaused || st.Status == RunStatusPausing) && !hasInFlightExecution(st) {
-			st.Status = RunStatusPaused
+			if st.Status != RunStatusPaused {
+				st.Status = RunStatusPaused
+				markPausedProjectionPending(st)
+			}
 		}
 		// A queued resume makes the settle reactive again: the reconcile turn must observe the
 		// PAUSED state and apply the resume instead of leaving the run parked.
@@ -7607,11 +7797,19 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 	var needWake bool
 	a.mu.Lock()
 	cur, ok, _ := a.loadStateLocked(ctx)
+	var settleErr error
 	if ok {
-		needWake = a.settlePausedRunLocked(ctx, &cur)
+		settled := cur.Status == RunStatusPausing && pauseSettled(&cur)
+		needWake = a.settlePausedRunLocked(&cur)
+		if settled {
+			settleErr = a.saveStateLocked(ctx, cur)
+		}
 		st = cur
 	}
 	a.mu.Unlock()
+	if settleErr != nil {
+		return nil, settleErr
+	}
 
 	if needWake {
 		// The settle this call performed must be consumed by the reconciler: it never runs on the
@@ -7723,6 +7921,9 @@ func (a *RunActor) applyPauseIntentLocked(st *persistedRunState, req *PauseRunRe
 	if force {
 		st.ForcePause = false
 	}
+	if prev != RunStatusPaused {
+		markPausedProjectionPending(st)
+	}
 	return toPause, toCancel
 }
 
@@ -7738,17 +7939,29 @@ func applyPauseGraceDeadline(a *RunActor, st *persistedRunState, req *PauseRunRe
 }
 
 // settlePausedRunLocked converges PAUSING to PAUSED after the node RPCs and reports a queued resume.
-func (a *RunActor) settlePausedRunLocked(ctx context.Context, st *persistedRunState) bool {
+// It only mutates memory: callers persist the settled state in the same state transaction that
+// applied their own change, so a committed PAUSED transition never depends on a second write.
+func (a *RunActor) settlePausedRunLocked(st *persistedRunState) bool {
 	if st.Status == RunStatusPausing && pauseSettled(st) {
 		st.Status = RunStatusPaused
 		st.PauseGraceDeadline = time.Time{}
 		st.ForcePause = false
-		_ = a.saveStateLocked(ctx, *st)
+		markPausedProjectionPending(st)
 		if st.ResumeQueued {
 			a.reconcileWake = true
 		}
 	}
 	return st.Status == RunStatusPaused && st.ResumeQueued
+}
+
+// markPausedProjectionPending records the projection obligation inside the same state
+// transaction that commits PAUSED, so a replacement actor can replay delivery after a crash.
+func markPausedProjectionPending(st *persistedRunState) {
+	st.PendingRunProjection = &pendingRunProjection{
+		Status:  RunStatusPaused,
+		Upsert:  true,
+		Publish: true,
+	}
 }
 
 // pauseSettled reports whether a pause can converge without leaving runnable nib work behind.
@@ -7838,21 +8051,53 @@ func (a *RunActor) executePausingTickActions(ctx context.Context, st persistedRu
 			a.forcePauseMerges(ctx, tick.forceMerges)
 		}
 		a.mu.Lock()
-		cur, ok, err := a.loadStateLocked(ctx)
-		if err == nil && ok {
-			a.settlePausedRunLocked(ctx, &cur)
+		cur, ok, loadErr := a.loadStateLocked(ctx)
+		var settleErr error
+		if loadErr == nil && ok {
+			settled := cur.Status == RunStatusPausing && pauseSettled(&cur)
+			a.settlePausedRunLocked(&cur)
+			if settled {
+				settleErr = a.saveStateLocked(ctx, cur)
+			}
 		}
 		a.mu.Unlock()
-		if err != nil {
-			return st, err
+		if loadErr != nil {
+			return st, loadErr
 		}
 		if !ok {
 			return st, pauseErr
 		}
-		a.syncOperatorAndEvents(ctx, cur)
+		if settleErr != nil {
+			// saveStateLocked discarded the rejected staged value, so reload the durable state:
+			// only a transition that actually committed PAUSED may drive projection.
+			a.mu.Lock()
+			reloaded, reOK, reErr := a.loadStateLocked(ctx)
+			a.mu.Unlock()
+			joined := settleErr
+			if pauseErr != nil {
+				joined = errors.Join(pauseErr, settleErr)
+			}
+			if reErr == nil && reOK {
+				return reloaded, joined
+			}
+			return st, joined
+		}
 		return cur, pauseErr
 	}
-	return st, a.pauseWorkers(ctx, st.RunID, tick.resendNodes, false, "pause_resend")
+	pauseErr := a.pauseWorkers(ctx, st.RunID, tick.resendNodes, false, "pause_resend")
+	// The resend RPC folds nib's accepted-pause outcome into storage; when that settles the run
+	// to PAUSED, the planner snapshot is stale and would hide the transition from
+	// publishReconcileProjections (leaving OperatorActor and WS at PAUSING forever).
+	a.mu.Lock()
+	cur, ok, err := a.loadStateLocked(ctx)
+	a.mu.Unlock()
+	if err != nil {
+		return st, err
+	}
+	if !ok {
+		return st, pauseErr
+	}
+	return cur, pauseErr
 }
 
 // pauseWorkers asks every collected worker host to hand in its work. The RPC is idempotent, so a
@@ -7990,7 +8235,7 @@ func (a *RunActor) foldSupersededResumePaused(ctx context.Context, canon, taskID
 	rec.NibPaused = true
 	rec.ErrorMessage = ""
 	if cur.ManualPaused {
-		a.settlePausedRunLocked(ctx, &cur)
+		a.settlePausedRunLocked(&cur)
 	}
 	return a.saveStateLocked(ctx, cur)
 }
@@ -8033,7 +8278,7 @@ func (a *RunActor) foldNibPauseOutcome(ctx context.Context, target nibControlTar
 		rec.NibPaused = true
 		rec.ControlVersion = target.controlVersion
 		if cur.ManualPaused {
-			a.settlePausedRunLocked(ctx, &cur)
+			a.settlePausedRunLocked(&cur)
 		}
 	case status == model.TaskStatusCanceled && force:
 		// CANCELED is terminal in nib: the next resume must submit a fresh generation.
@@ -8042,7 +8287,7 @@ func (a *RunActor) foldNibPauseOutcome(ctx context.Context, target nibControlTar
 		rec.CurrentEpoch++
 		rec.ErrorMessage = ""
 		if cur.ManualPaused {
-			a.settlePausedRunLocked(ctx, &cur)
+			a.settlePausedRunLocked(&cur)
 		}
 	default:
 		return nil
