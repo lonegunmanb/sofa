@@ -733,15 +733,17 @@ func Query_ListProcesses(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomai
 // max_concurrency must stay out of the selectable set, so placement can never
 // hand it a slot it has no capacity for.
 func Inv_NoOversubscription(ctrl *RegistryCtrl) bool {
-	return actorspec.Implies(actorspec.SetHas(ctrl.ReadyWorkers, "w1"), ctrl.WorkerMaxSlots["w1"] > 0) &&
-		actorspec.Implies(actorspec.SetHas(ctrl.ReadyWorkers, "w2"), ctrl.WorkerMaxSlots["w2"] > 0)
+	return actorspec.MapForAll(ctrl.WorkerMaxSlots, func(worker string, maxSlots int) bool {
+		return actorspec.Implies(actorspec.SetHas(ctrl.ReadyWorkers, worker), maxSlots > 0)
+	})
 }
 
 // Inv_DeadWorkerZeroLoad asserts a retired worker keeps no slot and is never
 // selectable for a new claim.
 func Inv_DeadWorkerZeroLoad(ctrl *RegistryCtrl) bool {
-	return actorspec.Implies(ctrl.WorkerStatus["w1"] == "DEAD", ctrl.WorkerSlots["w1"] == 0 && !actorspec.SetHas(ctrl.ReadyWorkers, "w1")) &&
-		actorspec.Implies(ctrl.WorkerStatus["w2"] == "DEAD", ctrl.WorkerSlots["w2"] == 0 && !actorspec.SetHas(ctrl.ReadyWorkers, "w2"))
+	return actorspec.MapForAll(ctrl.WorkerStatus, func(worker string, status string) bool {
+		return actorspec.Implies(status == "DEAD", ctrl.WorkerSlots[worker] == 0 && !actorspec.SetHas(ctrl.ReadyWorkers, worker))
+	})
 }
 
 // Inv_ConsistentDrainState asserts the drain reservation phase and its zero-safe
@@ -755,23 +757,21 @@ func Inv_ConsistentDrainState(ctrl *RegistryCtrl) bool {
 // attached to a claim that has already been granted a slot, and a claim key
 // can never hold both a lease and a drain reservation at the same time.
 func Inv_DrainHolderNotLeased(ctrl *RegistryCtrl) bool {
-	return actorspec.Implies(ctrl.DrainHolder == "c1", !ctrl.ClaimHeld["c1"]) &&
-		actorspec.Implies(ctrl.DrainHolder == "c2", !ctrl.ClaimHeld["c2"])
+	return actorspec.Implies(ctrl.DrainHolder != "none", !ctrl.ClaimHeld[ctrl.DrainHolder])
 }
 
 // Inv_NoSupersededPendingOrDrain asserts that neither PendingQueue nor ActiveDrain
 // can ever retain a generation superseded by a higher active lease or queued claim
 // of the same (RunID, NodeAddr) owner, and that DrainOwner/DrainGen stay consistent.
 func Inv_NoSupersededPendingOrDrain(ctrl *RegistryCtrl) bool {
-	return actorspec.Implies(
-		ctrl.OwnerPendingGen["o1"] > 0 && ctrl.OwnerActiveGen["o1"] > 0,
-		ctrl.OwnerPendingGen["o1"] > ctrl.OwnerActiveGen["o1"],
+	return actorspec.MapForAll(ctrl.OwnerPendingGen, func(owner string, pending uint64) bool {
+		return actorspec.Implies(pending > 0 && ctrl.OwnerActiveGen[owner] > 0, pending > ctrl.OwnerActiveGen[owner])
+	}) && actorspec.Implies(
+		ctrl.DrainActive && ctrl.DrainOwner != "none" && ctrl.OwnerActiveGen[ctrl.DrainOwner] > 0,
+		ctrl.DrainGen > ctrl.OwnerActiveGen[ctrl.DrainOwner],
 	) && actorspec.Implies(
-		ctrl.DrainActive && ctrl.DrainOwner == "o1" && ctrl.OwnerActiveGen["o1"] > 0,
-		ctrl.DrainGen > ctrl.OwnerActiveGen["o1"],
-	) && actorspec.Implies(
-		ctrl.DrainActive && ctrl.DrainOwner == "o1" && ctrl.OwnerPendingGen["o1"] > 0,
-		ctrl.DrainGen >= ctrl.OwnerPendingGen["o1"],
+		ctrl.DrainActive && ctrl.DrainOwner != "none" && ctrl.OwnerPendingGen[ctrl.DrainOwner] > 0,
+		ctrl.DrainGen >= ctrl.OwnerPendingGen[ctrl.DrainOwner],
 	) && actorspec.Implies(
 		!ctrl.DrainActive,
 		ctrl.DrainOwner == "none" && ctrl.DrainGen == 0,

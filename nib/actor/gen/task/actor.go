@@ -480,6 +480,12 @@ func (a *TaskActor) applyClosedRelease(ctx context.Context, work pendingReleaseW
 	ctrl := cloneTaskCtrl(env.Control)
 	ctrl.PendingReleases = actorrt.SetRemove(ctrl.PendingReleases, "l1")
 	switch verdict {
+	case taskdomain.ReleaseCleared:
+		if ctrl.Status == "PAUSING" && ctrl.WaitForHumanAfterRelease &&
+			dom.Task != nil && string(dom.Task.Status) == "WAITING_HUMAN" {
+			ctrl.Status = "WAITING_HUMAN"
+			ctrl.WaitForHumanAfterRelease = false
+		}
 	case taskdomain.ReleaseWaitingHuman:
 		ctrl.RequeueAfterRelease = false
 		ctrl.WaitForHumanAfterRelease = false
@@ -569,8 +575,17 @@ func projectWaitHumanCtrl(prev TaskCtrl, dom TaskDomain) TaskCtrl {
 	ctrl.LeaseHeld = false
 	ctrl.ClaimPending = false
 	ctrl.RequeueAfterRelease = false
-	if len(dom.PendingReleases) > 0 && !actorrt.SetHas(ctrl.PendingReleases, "l1") {
-		ctrl.PendingReleases = actorrt.SetInsert(ctrl.PendingReleases, "l1")
+	ctrl.WaitForHumanAfterRelease = false
+	if len(dom.PendingReleases) == 0 {
+		ctrl.PendingReleases = nil
+	} else {
+		if !actorrt.SetHas(ctrl.PendingReleases, "l1") {
+			ctrl.PendingReleases = actorrt.SetInsert(ctrl.PendingReleases, "l1")
+		}
+		if ctrl.Status == "WAITING_HUMAN" {
+			ctrl.Status = "PAUSING"
+			ctrl.WaitForHumanAfterRelease = true
+		}
 	}
 	return ctrl
 }

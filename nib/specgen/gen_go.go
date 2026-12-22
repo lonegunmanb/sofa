@@ -1225,9 +1225,10 @@ func (g *goActorGen) renderCheckInvariants() {
 		g.linef("")
 		return
 	}
+	defaults := invariantMapDefaults(ir.CtrlFields)
 	for i := range ir.Invariants {
 		inv := &ir.Invariants[i]
-		expr, err := renderInvariantExpr(inv.Expr)
+		expr, err := renderInvariantExpr(inv.Expr, defaults)
 		if err != nil {
 			// Validation catches unsupported forms before codegen; fall back to a
 			// fail-closed check instead of silently omitting the invariant.
@@ -1246,9 +1247,48 @@ func (g *goActorGen) renderCheckInvariants() {
 	g.linef("")
 }
 
+// hasModelLiteralMapInvariants reports whether any safety invariant indexes a
+// control map with a concrete string literal (e.g. ctrl.Accounted["call-par-a"]).
+// Those invariants describe finite TLA+ model instances rather than arbitrary
+// runtime keys, so their generated check must not be auto-installed on every
+// production transition.
+func (g *goActorGen) hasModelLiteralMapInvariants() bool {
+	for _, inv := range g.ir.Invariants {
+		if exprHasLiteralMapKey(inv.Expr) {
+			return true
+		}
+	}
+	return false
+}
+
+func exprHasLiteralMapKey(e *ExprIR) bool {
+	if e == nil {
+		return false
+	}
+	if e.Kind == ExprIndex && e.X != nil && e.X.Kind == ExprSelector &&
+		e.X.X != nil && e.X.X.Kind == ExprIdent && e.X.X.Name == "ctrl" &&
+		e.Y != nil && e.Y.Kind == ExprLiteral && strings.HasPrefix(e.Y.Value, `"`) {
+		return true
+	}
+	for _, child := range []*ExprIR{e.X, e.Y, e.Low, e.High, e.Max} {
+		if exprHasLiteralMapKey(child) {
+			return true
+		}
+	}
+	for i := range e.Args {
+		if exprHasLiteralMapKey(&e.Args[i]) {
+			return true
+		}
+	}
+	return false
+}
+
 // renderInvariantHookWiring installs the generated CheckInvariants check and
 // optional actor-registered VerifyDomainParity on cfg.InvariantHook.
 func (g *goActorGen) renderInvariantHookWiring() {
+	if g.hasModelLiteralMapInvariants() {
+		return
+	}
 	ir := g.ir
 	ctrl, dom := ir.CtrlType, ir.DomainType
 	g.linef("invariantHook := cfg.InvariantHook")
@@ -1284,8 +1324,26 @@ func (g *goActorGen) renderInvariantHookWiring() {
 	g.linef("}")
 }
 
+// invariantMapDefaults returns the TLA+ model default literal for every
+// map[string]string control field, so generated invariants read sparse Go maps
+// with the same total-map semantics as TLC.
+func invariantMapDefaults(fields []CtrlFieldIR) map[string]string {
+	out := make(map[string]string)
+	for _, f := range fields {
+		if f.GoType != "map[string]string" {
+			continue
+		}
+		fallback := "none"
+		if vals := splitValues(f.TLAAttrs["values"]); len(vals) > 0 {
+			fallback = vals[0]
+		}
+		out[f.Name] = fallback
+	}
+	return out
+}
+
 // renderInvariantExpr lowers a pure safety predicate ExprIR to native Go.
-func renderInvariantExpr(e *ExprIR) (string, error) {
+func renderInvariantExpr(e *ExprIR, defaults map[string]string) (string, error) {
 	if e == nil {
 		return "", errors.New("specgen: invariant predicate has no expression")
 	}
@@ -1298,62 +1356,83 @@ func renderInvariantExpr(e *ExprIR) (string, error) {
 		if e.X == nil {
 			return e.Name, nil
 		}
-		base, err := renderInvariantExpr(e.X)
+		base, err := renderInvariantExpr(e.X, defaults)
 		if err != nil {
 			return "", err
 		}
 		return base + "." + e.Name, nil
 	case ExprIndex:
-		x, err := renderInvariantExpr(e.X)
+		x, err := renderInvariantExpr(e.X, defaults)
 		if err != nil {
 			return "", err
 		}
-		y, err := renderInvariantExpr(e.Y)
+		y, err := renderInvariantExpr(e.Y, defaults)
 		if err != nil {
 			return "", err
+		}
+		if fallback, ok := invariantIndexedMapDefault(e.X, defaults); ok {
+			return "actorrt.MapGetDefault(" + x + ", " + y + ", " + strconv.Quote(fallback) + ")", nil
 		}
 		return x + "[" + y + "]", nil
 	case ExprParen:
-		x, err := renderInvariantExpr(e.X)
+		x, err := renderInvariantExpr(e.X, defaults)
 		if err != nil {
 			return "", err
 		}
 		return "(" + x + ")", nil
 	case ExprStar:
-		x, err := renderInvariantExpr(e.X)
+		x, err := renderInvariantExpr(e.X, defaults)
 		if err != nil {
 			return "", err
 		}
 		return "*" + x, nil
 	case ExprUnary:
-		x, err := renderInvariantExpr(e.X)
+		x, err := renderInvariantExpr(e.X, defaults)
 		if err != nil {
 			return "", err
 		}
 		return "(" + e.Op + "(" + x + "))", nil
 	case ExprBinary:
-		x, err := renderInvariantExpr(e.X)
+		x, err := renderInvariantExpr(e.X, defaults)
 		if err != nil {
 			return "", err
 		}
-		y, err := renderInvariantExpr(e.Y)
+		y, err := renderInvariantExpr(e.Y, defaults)
 		if err != nil {
 			return "", err
 		}
 		return "(" + x + " " + e.Op + " " + y + ")", nil
 	case ExprCall:
-		return renderInvariantCall(e)
+		return renderInvariantCall(e, defaults)
+	case ExprFuncLit:
+		body, err := renderInvariantExpr(e.X, defaults)
+		if err != nil {
+			return "", err
+		}
+		params := make([]string, 0, len(e.FuncParams))
+		for _, param := range e.FuncParams {
+			params = append(params, param.Name+" "+param.Type)
+		}
+		return "func(" + strings.Join(params, ", ") + ") bool { return " + body + " }", nil
 	}
 	return "", fmt.Errorf("specgen: unsupported invariant expression kind %q", e.Kind)
 }
 
-func renderInvariantCall(e *ExprIR) (string, error) {
+func invariantIndexedMapDefault(x *ExprIR, defaults map[string]string) (string, bool) {
+	if x == nil || x.Kind != ExprSelector || x.X == nil || x.X.Kind != ExprIdent || x.X.Name != "ctrl" {
+		return "", false
+	}
+	fallback, ok := defaults[x.Name]
+	return fallback, ok
+}
+
+func renderInvariantCall(e *ExprIR, defaults map[string]string) (string, error) {
 	if name, ok := actorspecCallName(e.X); ok {
-		return renderInvariantMarkerCall(name, e.Args)
+		return renderInvariantMarkerCall(name, e.Args, defaults)
 	}
 	args := make([]string, 0, len(e.Args))
 	for i := range e.Args {
-		arg, err := renderInvariantExpr(&e.Args[i])
+		arg, err := renderInvariantExpr(&e.Args[i], defaults)
 		if err != nil {
 			return "", err
 		}
@@ -1366,32 +1445,32 @@ func renderInvariantCall(e *ExprIR) (string, error) {
 	if e.X.Kind == ExprIdent && e.X.Name == "len" {
 		return "len(" + joined + ")", nil
 	}
-	base, err := renderInvariantExpr(e.X)
+	base, err := renderInvariantExpr(e.X, defaults)
 	if err != nil {
 		return "", err
 	}
 	return base + "(" + joined + ")", nil
 }
 
-func renderInvariantMarkerCall(name string, args []ExprIR) (string, error) {
+func renderInvariantMarkerCall(name string, args []ExprIR, defaults map[string]string) (string, error) {
 	switch name {
 	case "Implies":
 		if len(args) != 2 {
 			return "", fmt.Errorf("specgen: Implies expects 2 arguments, got %d", len(args))
 		}
-		lhs, err := renderInvariantExpr(&args[0])
+		lhs, err := renderInvariantExpr(&args[0], defaults)
 		if err != nil {
 			return "", err
 		}
-		rhs, err := renderInvariantExpr(&args[1])
+		rhs, err := renderInvariantExpr(&args[1], defaults)
 		if err != nil {
 			return "", err
 		}
 		return "(!(" + lhs + ") || (" + rhs + "))", nil
-	case "SetHas", "SetLen", "SetPeek", "SeqHas", "SeqLen", "SeqHead", "SeqTail", "MapGet", "MapTrueCount":
+	case "SetHas", "SetLen", "SetPeek", "SeqHas", "SeqLen", "SeqHead", "SeqTail", "SeqForAll", "MapGet", "MapTrueCount", "MapForAll", "MapNonZeroCount":
 		parts := make([]string, 0, len(args))
 		for i := range args {
-			arg, err := renderInvariantExpr(&args[i])
+			arg, err := renderInvariantExpr(&args[i], defaults)
 			if err != nil {
 				return "", err
 			}

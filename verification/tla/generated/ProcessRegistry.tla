@@ -4247,15 +4247,15 @@ Next ==
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(LivenessSweep)
 
-Inv_NoOversubscription == (((("w1" \in state.ready_workers)) => ((state.worker_max_slots["w1"] > 0))) /\ ((("w2" \in state.ready_workers)) => ((state.worker_max_slots["w2"] > 0))))
+Inv_NoOversubscription == (\A qKey1 \in Workers : ((((qKey1 \in state.ready_workers)) => ((state.worker_max_slots[qKey1] > 0)))))
 
-Inv_DeadWorkerZeroLoad == ((((state.worker_status["w1"] = "DEAD")) => (((state.worker_slots["w1"] = 0) /\ ~(("w1" \in state.ready_workers))))) /\ (((state.worker_status["w2"] = "DEAD")) => (((state.worker_slots["w2"] = 0) /\ ~(("w2" \in state.ready_workers))))))
+Inv_DeadWorkerZeroLoad == (\A qKey2 \in Workers : ((((state.worker_status[qKey2] = "DEAD")) => (((state.worker_slots[qKey2] = 0) /\ ~((qKey2 \in state.ready_workers)))))))
 
 Inv_ConsistentDrainState == ((((state.drain_phase = "RESERVED")) => (state.drain_active)) /\ ((state.drain_active) => ((state.drain_phase = "RESERVED"))))
 
-Inv_DrainHolderNotLeased == ((((state.drain_holder = "c1")) => (~(state.claim_held["c1"]))) /\ (((state.drain_holder = "c2")) => (~(state.claim_held["c2"]))))
+Inv_DrainHolderNotLeased == (((state.drain_holder # "none")) => (~(state.claim_held[state.drain_holder])))
 
-Inv_NoSupersededPendingOrDrain == (((((((((state.owner_pending_gen["o1"] > 0) /\ (state.owner_active_gen["o1"] > 0))) => ((state.owner_pending_gen["o1"] > state.owner_active_gen["o1"]))) /\ ((((state.drain_active /\ (state.drain_owner = "o1")) /\ (state.owner_active_gen["o1"] > 0))) => ((state.drain_gen > state.owner_active_gen["o1"])))) /\ ((((state.drain_active /\ (state.drain_owner = "o1")) /\ (state.owner_pending_gen["o1"] > 0))) => ((state.drain_gen >= state.owner_pending_gen["o1"])))) /\ ((~(state.drain_active)) => (((state.drain_owner = "none") /\ (state.drain_gen = 0))))) /\ (((state.drain_owner = "none")) => ((state.drain_gen = 0)))) /\ (((state.drain_gen = 0)) => ((state.drain_owner = "none"))))
+Inv_NoSupersededPendingOrDrain == ((((((\A qKey3 \in OwnerKeys : (((((state.owner_pending_gen[qKey3] > 0) /\ (state.owner_active_gen[qKey3] > 0))) => ((state.owner_pending_gen[qKey3] > state.owner_active_gen[qKey3]))))) /\ ((((state.drain_active /\ (state.drain_owner # "none")) /\ (state.owner_active_gen[state.drain_owner] > 0))) => ((state.drain_gen > state.owner_active_gen[state.drain_owner])))) /\ ((((state.drain_active /\ (state.drain_owner # "none")) /\ (state.owner_pending_gen[state.drain_owner] > 0))) => ((state.drain_gen >= state.owner_pending_gen[state.drain_owner])))) /\ ((~(state.drain_active)) => (((state.drain_owner = "none") /\ (state.drain_gen = 0))))) /\ (((state.drain_owner = "none")) => ((state.drain_gen = 0)))) /\ (((state.drain_gen = 0)) => ((state.drain_owner = "none"))))
 
 Live_DrainEventuallyClears == ((state.drain_phase = "RESERVED")) ~> ((state.drain_phase = "IDLE"))
 

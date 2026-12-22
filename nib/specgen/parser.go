@@ -1808,6 +1808,28 @@ func (p *parsedSpec) expr(node ast.Expr) ExprIR {
 			out.Args = append(out.Args, p.expr(elt))
 		}
 		return out
+	case *ast.FuncLit:
+		if e.Body == nil || len(e.Body.List) != 1 {
+			break
+		}
+		ret, ok := e.Body.List[0].(*ast.ReturnStmt)
+		if !ok || len(ret.Results) != 1 {
+			break
+		}
+		body := p.expr(ret.Results[0])
+		out := ExprIR{Kind: ExprFuncLit, X: &body, Line: line, Col: col}
+		if e.Type != nil && e.Type.Params != nil {
+			for _, field := range e.Type.Params.List {
+				paramType := p.typeString(field.Type)
+				if paramType == "" {
+					paramType = p.renderNode(field.Type)
+				}
+				for _, name := range field.Names {
+					out.FuncParams = append(out.FuncParams, FuncParamIR{Name: name.Name, Type: paramType})
+				}
+			}
+		}
+		return out
 	}
 	return ExprIR{Kind: ExprOther, Value: p.renderNode(node), Line: line, Col: col}
 }

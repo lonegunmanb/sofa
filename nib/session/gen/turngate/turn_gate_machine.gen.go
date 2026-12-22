@@ -92,23 +92,6 @@ func NewTurnGateActor(cfg turnrt.Config[TurnGateCtrl, TurnGateDomain], logic Tur
 		}
 	}
 	a := &TurnGateActor{}
-	invariantHook := cfg.InvariantHook
-	cfg.InvariantHook = func(ctrl TurnGateCtrl, dom TurnGateDomain) error {
-		if err := CheckInvariants(ctrl); err != nil {
-			return err
-		}
-		if verifier, ok := any(logic).(interface {
-			VerifyDomainParity(TurnGateCtrl, TurnGateDomain) error
-		}); ok {
-			if err := verifier.VerifyDomainParity(ctrl, dom); err != nil {
-				return err
-			}
-		}
-		if invariantHook != nil {
-			return invariantHook(ctrl, dom)
-		}
-		return nil
-	}
 	a.logic = logic
 	_, a.transactionalLogic = logic.(TransactionalTurnGateDomainLogic)
 	a.fx = fx

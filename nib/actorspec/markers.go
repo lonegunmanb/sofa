@@ -128,6 +128,17 @@ func SeqLen[T comparable](seq []T) int { return len(seq) }
 // SeqHas reports whether the sequence contains item.
 func SeqHas[T comparable](seq []T, item T) bool { return slices.Contains(seq, item) }
 
+// SeqForAll reports whether pred holds for every element in seq. The TLA+
+// backend lowers it to a bounded universal quantifier over DOMAIN seq.
+func SeqForAll[T comparable](seq []T, pred func(T) bool) bool {
+	for _, item := range seq {
+		if !pred(item) {
+			return false
+		}
+	}
+	return true
+}
+
 // SeqHead returns the first element or the zero value for an empty sequence.
 func SeqHead[T comparable](seq []T) T {
 	var zero T
@@ -190,6 +201,30 @@ func MapTrueCount[K cmp.Ordered](m map[K]bool) int64 {
 	var count int64
 	for _, value := range m {
 		if value {
+			count++
+		}
+	}
+	return count
+}
+
+// MapForAll reports whether pred holds for every entry in m. Spec invariants
+// use it to state key-generic properties: the TLA+ backend lowers it to a
+// bounded universal quantifier over the control map's finite key set and the
+// Go backend lowers it to actorrt.MapForAll.
+func MapForAll[K cmp.Ordered, V any](m map[K]V, pred func(K, V) bool) bool {
+	for key, value := range m {
+		if !pred(key, value) {
+			return false
+		}
+	}
+	return true
+}
+
+// MapNonZeroCount returns how many entries in a numeric map are non-zero.
+func MapNonZeroCount[K cmp.Ordered, V ~int | ~int8 | ~int16 | ~int32 | ~int64 | ~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64](m map[K]V) int {
+	count := 0
+	for _, value := range m {
+		if value != 0 {
 			count++
 		}
 	}

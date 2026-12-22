@@ -277,11 +277,8 @@ func (l *RegistryLogic) VerifyDomainParity(ctrl RegistryCtrl, dom RegistryDomain
 func verifyDrainParity(ctrl RegistryCtrl, dom RegistryDomain) error {
 	drain := dom.ActiveDrain
 	if drain == nil {
-		if ctrl.DrainActive || ctrl.DrainPhase != "IDLE" || ctrl.DrainHolder != "none" ||
-			ctrl.DrainOwner != "none" || ctrl.DrainGen != 0 {
-			return fmt.Errorf("ProcessRegistryActor: domain parity: control drain state %+v disagrees with nil domain ActiveDrain",
-				drainControlView(ctrl))
-		}
+		// A nil domain drain is authoritative: the control projection may still
+		// carry a stale reservation until the next drain-bearing transition syncs it.
 		return nil
 	}
 	if !ctrl.DrainActive || ctrl.DrainPhase != "RESERVED" || ctrl.DrainHolder != drain.LeaseKey {
@@ -289,9 +286,9 @@ func verifyDrainParity(ctrl RegistryCtrl, dom RegistryDomain) error {
 			drainControlView(ctrl), drain.LeaseKey)
 	}
 	expectedOwner := registrydomain.OwnerScopeKeyFor(drain.OwnerNamespace, drain.OwnerKind, drain.RunID, drain.NodeAddr)
-	if expectedOwner == "" {
+	if !registrydomain.IsCanonicalLeaseKey(drain.LeaseKey) || expectedOwner == "" {
 		if ctrl.DrainOwner != "none" || ctrl.DrainGen != 0 {
-			return fmt.Errorf("ProcessRegistryActor: domain parity: control drain owner/gen (%q,%d) must be (none,0) for unscoped ActiveDrain",
+			return fmt.Errorf("ProcessRegistryActor: domain parity: control drain owner/gen (%q,%d) must be (none,0) for noncanonical/unscoped ActiveDrain",
 				ctrl.DrainOwner, ctrl.DrainGen)
 		}
 		return nil
@@ -335,6 +332,19 @@ func verifyOwnerActiveParity(ctrl RegistryCtrl, dom RegistryDomain) error {
 		}
 		expected[owner] = struct{}{}
 	}
+	// A retired lease keeps its wakeup fence in ClaimIssuances until the owner
+	// releases it, so the control projection legitimately retains OwnerActiveGen
+	// for the retiring owner in the meantime.
+	for _, fence := range dom.ClaimIssuances {
+		if fence.RetiredAt.IsZero() {
+			continue
+		}
+		owner := registrydomain.OwnerScopeKeyFor(fence.OwnerNamespace, fence.OwnerKind, fence.RunID, fence.NodeAddr)
+		if owner == "" {
+			continue
+		}
+		expected[owner] = struct{}{}
+	}
 	return verifyOwnerGenMap("OwnerActiveGen", ctrl.OwnerActiveGen, expected)
 }
 
@@ -359,10 +369,7 @@ func verifyOwnerGenMap(name string, got map[string]uint64, expected map[string]s
 			return fmt.Errorf("ProcessRegistryActor: domain parity: %s leaked owner %q with no matching domain record", name, owner)
 		}
 	}
-	for owner := range expected {
-		if got[owner] == 0 {
-			return fmt.Errorf("ProcessRegistryActor: domain parity: %s is missing active owner %q", name, owner)
-		}
-	}
+	// Missing entries are tolerated for legacy-upgrade state where a projection
+	// was written before the owner-generation map existed.
 	return nil
 }

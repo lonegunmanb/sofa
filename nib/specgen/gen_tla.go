@@ -117,6 +117,10 @@ type tlaGen struct {
 
 	currentMethod string
 	noneLiteral   *bool
+
+	// quantSeq numbers per-expression quantifier binders so nested or
+	// side-by-side folds never collide.
+	quantSeq int
 }
 
 // GenerateTLA lowers the ActorSpecIR into a TLA+ module and its TLC config. The
@@ -1028,6 +1032,8 @@ func (g *tlaGen) translate(e *ExprIR, sc *tlaScope, p *tlaPath) (string, error) 
 		return g.translateCall(e, sc, p)
 	case ExprCompositeLit:
 		return g.translateCompositeLit(e, sc, p)
+	case ExprFuncLit:
+		return "", fmt.Errorf("function literal %q is only supported as an argument to a bounded fold", e.GoString())
 	}
 	return "", fmt.Errorf("unsupported expression kind %q", e.Kind)
 }
@@ -1219,7 +1225,86 @@ func (g *tlaGen) translateActorspecCall(e *ExprIR, sc *tlaScope, p *tlaPath) (st
 		}
 		return "Cardinality({tlaTrueKey \\in " + c.KeySet + " : " + value + "[tlaTrueKey]})", true, nil
 	}
+	if e.X.Name == "MapForAll" || e.X.Name == "MapNonZeroCount" || e.X.Name == "SeqForAll" {
+		text, err := g.translateInvariantFold(e, sc, p)
+		return text, true, err
+	}
 	return "", false, nil
+}
+
+// translateInvariantFold lowers the key-generic predicate folds used by Inv_*
+// assertions into finite TLA+ quantifiers over the control container's model
+// domain.
+func (g *tlaGen) translateInvariantFold(e *ExprIR, sc *tlaScope, p *tlaPath) (string, error) {
+	switch e.X.Name {
+	case "MapNonZeroCount":
+		if len(e.Args) != 1 {
+			return "", fmt.Errorf("MapNonZeroCount expects 1 argument")
+		}
+		c := g.ctrlFieldOfExpr(&e.Args[0], sc)
+		if c == nil || c.Kind != "Map" || !c.Numeric {
+			return "", fmt.Errorf("MapNonZeroCount requires a numeric map ctrl field")
+		}
+		value, err := g.currentValue(c, sc, p)
+		if err != nil {
+			return "", err
+		}
+		g.quantSeq++
+		keyVar := fmt.Sprintf("qKey%d", g.quantSeq)
+		return "Cardinality({" + keyVar + " \\in " + c.KeySet + " : " + value + "[" + keyVar + "] # 0})", nil
+	case "MapForAll":
+		if len(e.Args) != 2 {
+			return "", fmt.Errorf("MapForAll expects 2 arguments")
+		}
+		c := g.ctrlFieldOfExpr(&e.Args[0], sc)
+		if c == nil || c.Kind != "Map" {
+			return "", fmt.Errorf("MapForAll requires a map ctrl field")
+		}
+		fn := &e.Args[1]
+		if fn.Kind != ExprFuncLit || fn.X == nil || len(fn.FuncParams) != 2 {
+			return "", fmt.Errorf("MapForAll requires a two-parameter function literal")
+		}
+		value, err := g.currentValue(c, sc, p)
+		if err != nil {
+			return "", err
+		}
+		g.quantSeq++
+		keyVar := fmt.Sprintf("qKey%d", g.quantSeq)
+		inner := sc.clone()
+		inner.locals[fn.FuncParams[0].Name] = keyVar
+		inner.locals[fn.FuncParams[1].Name] = value + "[" + keyVar + "]"
+		body, err := g.translate(fn.X, inner, p)
+		if err != nil {
+			return "", err
+		}
+		return "(\\A " + keyVar + " \\in " + c.KeySet + " : (" + body + "))", nil
+	case "SeqForAll":
+		if len(e.Args) != 2 {
+			return "", fmt.Errorf("SeqForAll expects 2 arguments")
+		}
+		c := g.ctrlFieldOfExpr(&e.Args[0], sc)
+		if c == nil || c.Kind != "Seq" {
+			return "", fmt.Errorf("SeqForAll requires a sequence ctrl field")
+		}
+		fn := &e.Args[1]
+		if fn.Kind != ExprFuncLit || fn.X == nil || len(fn.FuncParams) != 1 {
+			return "", fmt.Errorf("SeqForAll requires a one-parameter function literal")
+		}
+		value, err := g.currentValue(c, sc, p)
+		if err != nil {
+			return "", err
+		}
+		g.quantSeq++
+		idxVar := fmt.Sprintf("qIdx%d", g.quantSeq)
+		inner := sc.clone()
+		inner.locals[fn.FuncParams[0].Name] = value + "[" + idxVar + "]"
+		body, err := g.translate(fn.X, inner, p)
+		if err != nil {
+			return "", err
+		}
+		return "(\\A " + idxVar + " \\in DOMAIN " + value + " : (" + body + "))", nil
+	}
+	return "", fmt.Errorf("unsupported invariant fold %q", e.X.Name)
 }
 
 func (g *tlaGen) translateOpArgs(e *ExprIR, sc *tlaScope, p *tlaPath, name string, arity int, render func([]string) string, parenthesize bool) (string, error) {

@@ -24,8 +24,16 @@ const (
 	ExprStar         ExprKind = "star"
 	ExprCompositeLit ExprKind = "composite_lit"
 	ExprKeyValue     ExprKind = "key_value"
+	ExprFuncLit      ExprKind = "func_lit"
 	ExprOther        ExprKind = "other"
 )
+
+// FuncParamIR is one parameter of a spec predicate function literal, used by
+// key-generic invariant folds such as actorspec.MapForAll.
+type FuncParamIR struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
 
 // ExprIR is a transport-free expression tree. The backends translate it into
 // production Go or TLA+ without re-parsing source.
@@ -40,6 +48,8 @@ type ExprIR struct {
 	High  *ExprIR  `json:"high,omitempty"`
 	Max   *ExprIR  `json:"max,omitempty"`
 	Args  []ExprIR `json:"args,omitempty"`
+	// FuncParams holds the typed parameter list of an ExprFuncLit.
+	FuncParams []FuncParamIR `json:"func_params,omitempty"`
 	// Ellipsis records a variadic call (`args...`), which changes Go semantics
 	// and must survive the round trip.
 	Ellipsis bool `json:"ellipsis,omitempty"`
@@ -92,6 +102,12 @@ func (e ExprIR) GoString() string {
 		return "*" + e.leftString()
 	case ExprKeyValue:
 		return e.leftString() + ": " + e.rightString()
+	case ExprFuncLit:
+		params := make([]string, 0, len(e.FuncParams))
+		for _, param := range e.FuncParams {
+			params = append(params, param.Name+" "+param.Type)
+		}
+		return "func(" + strings.Join(params, ", ") + ") bool { return " + e.leftString() + " }"
 	case ExprCompositeLit:
 		parts := make([]string, len(e.Args))
 		for i := range e.Args {

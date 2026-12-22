@@ -36,19 +36,25 @@ var _ actor.ServerContext = (*ProcessRegistryActor)(nil)
 
 // CheckInvariants checks every TLA+ safety invariant declared in the spec.
 func CheckInvariants(ctrl RegistryCtrl) error {
-	if !((!(actorrt.SetHas(ctrl.ReadyWorkers, "w1")) || (ctrl.WorkerMaxSlots["w1"] > 0)) && (!(actorrt.SetHas(ctrl.ReadyWorkers, "w2")) || (ctrl.WorkerMaxSlots["w2"] > 0))) {
+	if !(actorrt.MapForAll(ctrl.WorkerMaxSlots, func(worker string, maxSlots int) bool {
+		return (!(actorrt.SetHas(ctrl.ReadyWorkers, worker)) || (maxSlots > 0))
+	})) {
 		return errors.New("ProcessRegistryActor: invariant Inv_NoOversubscription violated")
 	}
-	if !((!(ctrl.WorkerStatus["w1"] == "DEAD") || ((ctrl.WorkerSlots["w1"] == 0) && (!(actorrt.SetHas(ctrl.ReadyWorkers, "w1"))))) && (!(ctrl.WorkerStatus["w2"] == "DEAD") || ((ctrl.WorkerSlots["w2"] == 0) && (!(actorrt.SetHas(ctrl.ReadyWorkers, "w2")))))) {
+	if !(actorrt.MapForAll(ctrl.WorkerStatus, func(worker string, status string) bool {
+		return (!(status == "DEAD") || ((ctrl.WorkerSlots[worker] == 0) && (!(actorrt.SetHas(ctrl.ReadyWorkers, worker)))))
+	})) {
 		return errors.New("ProcessRegistryActor: invariant Inv_DeadWorkerZeroLoad violated")
 	}
 	if !((!(ctrl.DrainPhase == "RESERVED") || (ctrl.DrainActive)) && (!(ctrl.DrainActive) || (ctrl.DrainPhase == "RESERVED"))) {
 		return errors.New("ProcessRegistryActor: invariant Inv_ConsistentDrainState violated")
 	}
-	if !((!(ctrl.DrainHolder == "c1") || (!(ctrl.ClaimHeld["c1"]))) && (!(ctrl.DrainHolder == "c2") || (!(ctrl.ClaimHeld["c2"])))) {
+	if !(!(ctrl.DrainHolder != "none") || (!(ctrl.ClaimHeld[ctrl.DrainHolder]))) {
 		return errors.New("ProcessRegistryActor: invariant Inv_DrainHolderNotLeased violated")
 	}
-	if !((((((!((ctrl.OwnerPendingGen["o1"] > 0) && (ctrl.OwnerActiveGen["o1"] > 0)) || (ctrl.OwnerPendingGen["o1"] > ctrl.OwnerActiveGen["o1"])) && (!((ctrl.DrainActive && (ctrl.DrainOwner == "o1")) && (ctrl.OwnerActiveGen["o1"] > 0)) || (ctrl.DrainGen > ctrl.OwnerActiveGen["o1"]))) && (!((ctrl.DrainActive && (ctrl.DrainOwner == "o1")) && (ctrl.OwnerPendingGen["o1"] > 0)) || (ctrl.DrainGen >= ctrl.OwnerPendingGen["o1"]))) && (!(!(ctrl.DrainActive)) || ((ctrl.DrainOwner == "none") && (ctrl.DrainGen == 0)))) && (!(ctrl.DrainOwner == "none") || (ctrl.DrainGen == 0))) && (!(ctrl.DrainGen == 0) || (ctrl.DrainOwner == "none"))) {
+	if !(((((actorrt.MapForAll(ctrl.OwnerPendingGen, func(owner string, pending uint64) bool {
+		return (!((pending > 0) && (ctrl.OwnerActiveGen[owner] > 0)) || (pending > ctrl.OwnerActiveGen[owner]))
+	}) && (!((ctrl.DrainActive && (ctrl.DrainOwner != "none")) && (ctrl.OwnerActiveGen[ctrl.DrainOwner] > 0)) || (ctrl.DrainGen > ctrl.OwnerActiveGen[ctrl.DrainOwner]))) && (!((ctrl.DrainActive && (ctrl.DrainOwner != "none")) && (ctrl.OwnerPendingGen[ctrl.DrainOwner] > 0)) || (ctrl.DrainGen >= ctrl.OwnerPendingGen[ctrl.DrainOwner]))) && (!(!(ctrl.DrainActive)) || ((ctrl.DrainOwner == "none") && (ctrl.DrainGen == 0)))) && (!(ctrl.DrainOwner == "none") || (ctrl.DrainGen == 0))) && (!(ctrl.DrainGen == 0) || (ctrl.DrainOwner == "none"))) {
 		return errors.New("ProcessRegistryActor: invariant Inv_NoSupersededPendingOrDrain violated")
 	}
 	return nil
