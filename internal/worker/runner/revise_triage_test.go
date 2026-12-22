@@ -222,8 +222,12 @@ func TestBuildReviseTriagePrompt_TruncationBoundsAndUTF8Safety(t *testing.T) {
 	require.Len(t, extractUntrustedFence(t, prompt, "untrusted_qc_criteria"), reviseTriageQCCriteriaMaxBytes)
 	require.Len(t, extractUntrustedFence(t, prompt, "untrusted_gatekeeper_summary"), reviseTriageGatekeeperSummaryMaxBytes)
 	issues := extractUntrustedFence(t, prompt, "untrusted_qc_issues")
-	require.Len(t, issues, reviseTriageQCIssuesMaxBytes)
+	require.LessOrEqual(t, len(issues), reviseTriageQCIssuesMaxBytes)
 	require.True(t, utf8.ValidString(issues))
+	var decoded []map[string]any
+	require.NoError(t, json.Unmarshal([]byte(issues), &decoded))
+	require.Len(t, decoded, 1)
+	require.Equal(t, "q1", decoded[0]["id"])
 }
 
 func TestBuildReviseTriagePrompt_RenderedFenceCapsWithExpandingClosingTags(t *testing.T) {

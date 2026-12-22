@@ -65,6 +65,7 @@ func newTriageLedger(t *testing.T) (*session.QCLedger, map[string]string) {
 			Message:          "missing nil guard",
 			Severity:         session.QCSeverityBlocker,
 			RealisticTrigger: "caller sends a nil payload",
+			ReproSnippet:     "if payload == nil { return Handle(payload.Field) }",
 		},
 		{
 			Criterion:        "docs",
@@ -72,6 +73,7 @@ func newTriageLedger(t *testing.T) (*session.QCLedger, map[string]string) {
 			Message:          "flag is undocumented",
 			Severity:         session.QCSeverityBlocker,
 			RealisticTrigger: "operator cannot discover the flag",
+			ReproSnippet:     "sofa run --help | grep undocumented-flag",
 		},
 	})
 	require.NoError(t, err)
@@ -725,6 +727,7 @@ func newTriageLedgerWithIssuePath(t *testing.T, issuePath string) (*session.QCLe
 		Severity:         session.QCSeverityBlocker,
 		Path:             issuePath,
 		RealisticTrigger: "caller triggers the path",
+		ReproSnippet:     "repro: invoke handler with invalid input",
 	}})
 	require.NoError(t, err)
 	return ledger, criteria

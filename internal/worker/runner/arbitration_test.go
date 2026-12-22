@@ -207,6 +207,7 @@ func qcReviseScript(promptOut *[]string) duoPhaseScript {
 							"message":           "needs more work",
 							"repair_hint":       "SECRET_QC_REPAIR_HINT",
 							"realistic_trigger": "A production caller hits the unguarded path.",
+							"repro_snippet":     "Handle(Request{Payload: nil})",
 						}},
 					}); err != nil {
 						return harnessruntime.TurnSummary{}, err

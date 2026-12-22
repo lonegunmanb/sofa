@@ -496,7 +496,7 @@ func buildQCRuntimeContractPrompt(in qcRuntimeContractInput) string {
 	}
 
 	b.WriteString("\n### QC protocol tools\n")
-	fmt.Fprintf(&b, "- Record every problem you find with `%s`.\n", session.ToolSofaQCOpenIssues)
+	fmt.Fprintf(&b, "- Record every problem you find with `%s`. Every `blocker` issue REQUIRES both a concrete `realistic_trigger` and a non-empty `repro_snippet` (minimal repro code/input, or a 1-line factual evidence string for non-code blockers; at most 800 bytes and 15 lines); `nit`/`suggestion` issues do not require either.\n", session.ToolSofaQCOpenIssues)
 	fmt.Fprintf(&b, "- Re-check repaired problems with `%s`.\n", session.ToolSofaQCResolveIssues)
 	fmt.Fprintf(&b, "- You MUST call `%s` to end the round: `pass` requires zero open `blocker` issues (`nit`/`suggestion` issues may remain open); "+
 		"`revise` requires at least one open `blocker` issue with a concrete `realistic_trigger`.\n", session.ToolSofaQCSubmitVerdict)

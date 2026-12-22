@@ -3,6 +3,7 @@ package runner
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -24,6 +25,8 @@ const (
 	reviseTriageAuditActor     = "revise_triage"
 	defaultReviseTriageTimeout = 60 * time.Second
 )
+
+var errReviseTriageInvalidAssessment = errors.New("revise triage: invalid batch assessment")
 
 type reviseTriageGateResult struct {
 	emitted     bool
@@ -95,20 +98,16 @@ func (r *WorkerRunner) runReviseTriageGate(ctx context.Context, st *runState, qc
 	}
 	triageCtx, cancel := context.WithTimeout(ctx, cfg.timeout)
 	defer cancel()
-	assessment, err := r.deps.ReviseTriage.Complete(triageCtx, ReviseTriageRequest{
-		Provider:        cfg.provider,
-		Model:           cfg.settings.Model,
-		ReasoningEffort: cfg.settings.ReasoningEffort,
-		MaxOutputTokens: cfg.settings.MaxOutputTokens,
-		Timeout:         cfg.timeout,
-		LookupEnv:       st.cfg.lookupEnv,
-		Input:           r.buildReviseTriageInput(ctx, st, cfg, blockers),
-	})
+	assessment, err := r.completeReviseTriageBatches(triageCtx, st, cfg, blockers)
 	if err != nil {
 		if parentErr := ctx.Err(); parentErr != nil {
 			return reviseTriageGateResult{}, parentErr
 		}
-		st.emitReviseTriageWarning("revise triage failed, keeping blockers: " + err.Error())
+		if errors.Is(err, errReviseTriageInvalidAssessment) {
+			st.emitReviseTriageWarning("revise triage returned an invalid assessment, keeping blockers")
+		} else {
+			st.emitReviseTriageWarning("revise triage failed, keeping blockers: " + err.Error())
+		}
 		if resetErr := r.resetConsecutivePedanticQCRounds(ctx, st); resetErr != nil {
 			return reviseTriageGateResult{}, resetErr
 		}
@@ -118,6 +117,33 @@ func (r *WorkerRunner) runReviseTriageGate(ctx context.Context, st *runState, qc
 		return reviseTriageGateResult{}, parentErr
 	}
 	return r.applyReviseTriageAssessment(ctx, st, qcRes, cfg, blockers, assessment)
+}
+
+func (r *WorkerRunner) completeReviseTriageBatches(ctx context.Context, st *runState, cfg reviseTriageGateConfig, blockers []session.QCIssue) (ReviseTriageAssessment, error) {
+	batches := partitionReviseTriageIssueBatches(blockers)
+	combined := ReviseTriageAssessment{Decisions: make([]ReviseTriageDecision, 0, len(blockers))}
+	for _, batch := range batches {
+		if err := ctx.Err(); err != nil {
+			return ReviseTriageAssessment{}, err
+		}
+		assessment, err := r.deps.ReviseTriage.Complete(ctx, ReviseTriageRequest{
+			Provider:        cfg.provider,
+			Model:           cfg.settings.Model,
+			ReasoningEffort: cfg.settings.ReasoningEffort,
+			MaxOutputTokens: cfg.settings.MaxOutputTokens,
+			Timeout:         cfg.timeout,
+			LookupEnv:       st.cfg.lookupEnv,
+			Input:           r.buildReviseTriageInput(ctx, st, cfg, batch),
+		})
+		if err != nil {
+			return ReviseTriageAssessment{}, err
+		}
+		if _, valid := validateReviseTriageAssessment(assessment, batch); !valid {
+			return ReviseTriageAssessment{}, errReviseTriageInvalidAssessment
+		}
+		combined.Decisions = append(combined.Decisions, assessment.Decisions...)
+	}
+	return combined, nil
 }
 
 func (r *WorkerRunner) applyReviseTriageAssessment(ctx context.Context, st *runState, qcRes *session.QCResult, cfg reviseTriageGateConfig, blockers []session.QCIssue, assessment ReviseTriageAssessment) (reviseTriageGateResult, error) {

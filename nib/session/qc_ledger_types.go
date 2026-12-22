@@ -20,6 +20,7 @@ type QCIssueInput struct {
 	RepairHint       string `json:"repair_hint,omitempty"`
 	Severity         string `json:"severity,omitempty"`
 	RealisticTrigger string `json:"realistic_trigger,omitempty"`
+	ReproSnippet     string `json:"repro_snippet,omitempty"`
 }
 
 // QCNegotiationEntry records one Worker/QC exchange on a specific issue.
@@ -44,6 +45,7 @@ type QCIssue struct {
 	ResolutionEvidence string               `json:"resolution_evidence,omitempty"`
 	Severity           string               `json:"severity"`
 	RealisticTrigger   string               `json:"realistic_trigger,omitempty"`
+	ReproSnippet       string               `json:"repro_snippet,omitempty"`
 	OpenedRound        int                  `json:"opened_round,omitempty"`
 	NegotiationHistory []QCNegotiationEntry `json:"negotiation_history,omitempty"`
 }

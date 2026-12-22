@@ -58,6 +58,7 @@ func TestQCVerdictPromptContract_BlockerOnly(t *testing.T) {
 					"code":              "DATA_LOSS",
 					"message":           "Job is dropped",
 					"realistic_trigger": "A queued job with an empty payload reaches the dispatcher.",
+					"repro_snippet":     "dispatch(Job{Payload: nil})",
 				},
 			},
 			wantOpen:           2,

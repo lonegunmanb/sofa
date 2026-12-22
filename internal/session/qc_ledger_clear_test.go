@@ -25,6 +25,7 @@ func TestClearQCLedgerArbitrationStatePreservesHistoryAndNextSeq(t *testing.T) {
 		Message:          "The empty-input path is unguarded.",
 		Severity:         session.QCSeverityBlocker,
 		RealisticTrigger: "A production request with an empty payload reaches the unguarded path.",
+		ReproSnippet:     "handle(Request{Payload: nil})",
 	}})
 	require.NoError(t, err)
 	require.Len(t, opened, 1)

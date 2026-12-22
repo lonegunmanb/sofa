@@ -146,6 +146,7 @@ func TestQCHandoff_IntegrationRotatesFreshQCSessionInSameRound(t *testing.T) {
 				"message":           "missing nil guard in Handler.Handle",
 				"repair_hint":       "add a nil guard before dereferencing payload",
 				"realistic_trigger": "production caller passes a nil payload to Handler.Handle.",
+				"repro_snippet":     "Handle(Request{Payload: nil})",
 			}},
 		})
 		if err != nil {

@@ -383,7 +383,7 @@ func TestBuildQCSystemPromptNilContainerNestingByteIdentical(t *testing.T) {
 - summary (file, required=true, non_empty=true): /.sofa/artifacts/summary.md
 
 ### QC protocol tools
-- Record every problem you find with 'sofa_qc_open_issues'.
+- Record every problem you find with 'sofa_qc_open_issues'. Every 'blocker' issue REQUIRES both a concrete 'realistic_trigger' and a non-empty 'repro_snippet' (minimal repro code/input, or a 1-line factual evidence string for non-code blockers; at most 800 bytes and 15 lines); 'nit'/'suggestion' issues do not require either.
 - Re-check repaired problems with 'sofa_qc_resolve_issues'.
 - You MUST call 'sofa_qc_submit_verdict' to end the round: 'pass' requires zero open 'blocker' issues ('nit'/'suggestion' issues may remain open); 'revise' requires at least one open 'blocker' issue with a concrete 'realistic_trigger'.`)
 
