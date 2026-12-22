@@ -54,7 +54,17 @@ func (c *Ctx) CancelReminder(name string) {}
 // Domain method (a single TOut) or an Effects method (a (TOut, error) pair, which
 // Go expands into the variadic error slot). The generator requires an exhaustive
 // switch over TOut and lowers an Effects call at its own cut point.
+//
+// TOut may also be a spec-local projection struct declared with a leading
+// `Outcome <Enum>` field (see OutcomeFieldName). In that case the generator
+// treats `proj.Outcome` as the exhaustive switch tag while the remaining typed
+// fields are projected straight into generated control-state assignments,
+// removing the need to smuggle hidden json:"-" fields onto request structs.
 func Eval[TOut comparable](call TOut, err ...error) TOut { return call }
+
+// OutcomeFieldName is the required field name that links a projection struct
+// type to its finite outcome enum for actorspec.Eval[Projection].
+const OutcomeFieldName = "Outcome"
 
 // PinID pins an immutable business key (ticketID, claimKey, ...) across an
 // Effects cut point, distinguishing it from a mutable state snapshot.
