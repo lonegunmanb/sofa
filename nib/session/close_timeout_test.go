@@ -410,6 +410,9 @@ func (closeTestQCLedger) SetCurrentRound(int)         {}
 func (closeTestQCLedger) OpenIssues([]QCIssueInput) ([]QCIssue, error) {
 	return nil, nil
 }
+func (closeTestQCLedger) UpdateIssueHint(string, string) (QCIssue, error) {
+	return QCIssue{}, nil
+}
 func (closeTestQCLedger) ResolveIssues([]string, string) ([]QCIssue, error) {
 	return nil, nil
 }

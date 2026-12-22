@@ -483,6 +483,17 @@ func (r *WorkerRunner) qcRoundToolExecutor(ctx context.Context, req NodeExecutio
 	}), nil
 }
 
+// clonePathList copies a writable_paths list while preserving the nil (unrestricted) vs
+// non-nil empty (read-only) distinction.
+func clonePathList(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
 func qcRoundBaseSession(req NodeExecutionRequest, p qcRoundParams, qc *workerspec.QCConfig, settings qcRoundSettings, materialized qcMaterializedSettings, skills preparedSessionSkills) harnessruntime.SessionConfig {
 	qcWorkingDir := sandboxruntime.DefaultContainerWorkingDir
 	qcSessionStoreDir := sandboxruntime.ContainerSessionStoreDir
@@ -500,6 +511,7 @@ func qcRoundBaseSession(req NodeExecutionRequest, p qcRoundParams, qc *workerspe
 		SystemPrompt: buildQCSystemPrompt(qcRuntimeContractInput{
 			SandboxRuntime:    p.QCSandbox.Runtime,
 			WorkingDir:        p.WorkspaceDir,
+			WritablePaths:     clonePathList(req.Worker.WritablePaths),
 			Artifacts:         req.Worker.Artifacts,
 			ContainerNesting:  p.QCSandbox.ContainerNesting,
 			QCLedger:          p.Ledger,
@@ -522,11 +534,20 @@ func qcRoundBaseSession(req NodeExecutionRequest, p qcRoundParams, qc *workerspe
 }
 
 func qcRoundPhaseConfig(r *WorkerRunner, req NodeExecutionRequest, p qcRoundParams, qc *workerspec.QCConfig, settings qcRoundSettings, handle SessionHandle, bindings []toolruntime.ToolBinding, toolExec *toolruntime.Executor, base harnessruntime.SessionConfig, prompt string, liveReg func(string, harnessruntime.Capabilities)) session.QCSessionConfig {
+	workspaceRoot := sandboxruntime.DefaultContainerWorkingDir
+	artifactsRoot := workerspec.ContainerArtifactsRoot
+	if sandboxspec.HostRuntime == p.QCSandbox.Runtime {
+		workspaceRoot = p.WorkspaceDir
+		artifactsRoot = p.ArtifactsDir
+	}
 	cfg := session.QCSessionConfig{
 		Opener:                handle.Opener(),
 		BaseSession:           base,
 		Prompt:                prompt,
 		Criteria:              p.Criteria,
+		WritablePaths:         clonePathList(req.Worker.WritablePaths),
+		WorkspaceRoot:         workspaceRoot,
+		ArtifactsRoot:         artifactsRoot,
 		ToolExecutor:          toolExec,
 		ToolBindings:          bindings,
 		WorkspaceProbe:        newQCWorkspaceProbe(req, p),

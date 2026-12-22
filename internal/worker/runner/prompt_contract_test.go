@@ -379,11 +379,15 @@ func TestBuildQCSystemPromptNilContainerNestingByteIdentical(t *testing.T) {
 - Artifacts root: /.sofa/artifacts (read-only)
 - Do not modify any workspace or artifact file and never run Git write commands. Use 'git status' and 'git diff' to inspect the delivered changes.
 
+### Worker writable_paths scope
+- The Worker 'writable_paths' is unrestricted ('**' or unset): the Worker may create or modify any ordinary workspace file, but never '.git/' or '.sofa/' control files.
+
 ### Artifacts under review
 - summary (file, required=true, non_empty=true): /.sofa/artifacts/summary.md
 
 ### QC protocol tools
-- Record every problem you find with 'sofa_qc_open_issues'. Every 'blocker' issue REQUIRES both a concrete 'realistic_trigger' and a non-empty 'repro_snippet' (minimal repro code/input, or a 1-line factual evidence string for non-code blockers; at most 800 bytes and 15 lines); 'nit'/'suggestion' issues do not require either.
+- Record every problem you find with 'sofa_qc_open_issues'. Every 'blocker' issue REQUIRES a concrete 'realistic_trigger', a non-empty 'repro_snippet' (minimal repro code/input, or a 1-line factual evidence string for non-code blockers; at most 800 bytes and 15 lines), and an actionable 'repair_hint' (at most 1000 bytes) that MUST state (a) the verifiable closure condition (what behavior or invariant closes the issue) and (b) one minimal viable fix, without locking out equivalent or better implementations; 'nit'/'suggestion' issues do not require them.
+- In Round 2+, when a 'blocker' remains open, call 'sofa_qc_update_issue_hint' to update its 'repair_hint' with the exact per-issue residual gap the Worker must close next round (it is rendered per-issue into the next Work prompt).
 - Re-check repaired problems with 'sofa_qc_resolve_issues'.
 - You MUST call 'sofa_qc_submit_verdict' to end the round: 'pass' requires zero open 'blocker' issues ('nit'/'suggestion' issues may remain open); 'revise' requires at least one open 'blocker' issue with a concrete 'realistic_trigger'.`)
 

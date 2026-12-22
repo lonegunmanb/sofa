@@ -77,6 +77,7 @@ func TestQCLedgerBlockerAcceptsLiteralReproSnippets(t *testing.T) {
 				Severity:         session.QCSeverityBlocker,
 				RealisticTrigger: "A request body omits the required property.",
 				ReproSnippet:     tc.snippet,
+				RepairHint:       "Validate the required property before dereferencing and cover the missing-field request with a regression test.",
 			}})
 			require.NoError(t, err)
 			require.Len(t, opened, 1)
@@ -112,6 +113,7 @@ func TestQCLedgerReproSnippetRejectsBatchAtomically(t *testing.T) {
 		Message:          "Sequence must not advance on rejection.",
 		RealisticTrigger: "A production caller reaches the unguarded branch.",
 		ReproSnippet:     "callUnguarded()",
+		RepairHint:       "Guard the unguarded branch so callUnguarded returns an error instead of panicking.",
 	}})
 	require.NoError(t, err)
 	require.Len(t, opened, 1)
@@ -169,6 +171,7 @@ func TestQCLedgerReproSnippetBounds(t *testing.T) {
 				Severity:         tc.severity,
 				RealisticTrigger: "A production caller reaches the branch.",
 				ReproSnippet:     tc.snippet,
+				RepairHint:       "Reject inputs beyond the documented bound and return a typed validation error.",
 			}})
 			if tc.wantError {
 				require.ErrorContains(t, err, "repro_snippet must be at most 800 bytes and 15 lines")
@@ -191,6 +194,7 @@ func TestQCLedgerReproSnippetPersistsRendersAndLegacyRestores(t *testing.T) {
 		Severity:         session.QCSeverityBlocker,
 		RealisticTrigger: "A production request with an empty payload reaches the handler.",
 		ReproSnippet:     "  handle(Request{Payload: nil})  ",
+		RepairHint:       "Return a validation error for a nil payload before calling handle's dereference.",
 	}})
 	require.NoError(t, err)
 	require.Equal(t, "handle(Request{Payload: nil})", opened[0].ReproSnippet)

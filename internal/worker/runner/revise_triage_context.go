@@ -237,6 +237,7 @@ func scrubIssueForTriage(issue session.QCIssue, redactor *redact.Redactor) sessi
 	issue.Code = redactor.Scrub(issue.Code)
 	issue.Message = redactor.Scrub(issue.Message)
 	issue.Path = redactor.Scrub(issue.Path)
+	issue.CanonicalPath = redactor.Scrub(issue.CanonicalPath)
 	issue.Evidence = redactor.Scrub(issue.Evidence)
 	issue.RepairHint = redactor.Scrub(issue.RepairHint)
 	issue.RealisticTrigger = redactor.Scrub(issue.RealisticTrigger)

@@ -232,6 +232,7 @@ func newNegotiationLedger(t *testing.T, count int) *session.QCLedger {
 			Severity:         session.QCSeverityBlocker,
 			RealisticTrigger: "A production caller reaches the defective path.",
 			ReproSnippet:     "defect(input)",
+			RepairHint:       "Validate input in the production path so defect(input) cannot panic.",
 		})
 	}
 	_, err = ledger.OpenIssues(inputs)

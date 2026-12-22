@@ -113,14 +113,21 @@ type WorkResult struct {
 
 // QCSessionConfig configures a single QC audit session execution loop.
 type QCSessionConfig struct {
-	Opener       runtime.Opener
-	BaseSession  runtime.SessionConfig
-	Prompt       string
-	Ledger       QCLedger
-	Criteria     map[string]string
-	ToolExecutor *toolruntime.Executor
-	ToolBindings []toolruntime.ToolBinding
-	MCPResources []toolruntime.MCPResourceSpec
+	Opener      runtime.Opener
+	BaseSession runtime.SessionConfig
+	Prompt      string
+	Ledger      QCLedger
+	Criteria    map[string]string
+	// WritablePaths is the Worker's configured workspace-relative writable allowlist passed to
+	// the QC protocol tools so out-of-scope blocker paths are rejected. Nil means unrestricted.
+	WritablePaths []string
+	// WorkspaceRoot and ArtifactsRoot are the absolute roots reported QC paths may reference.
+	// Empty values fall back to the standard container mount roots.
+	WorkspaceRoot string
+	ArtifactsRoot string
+	ToolExecutor  *toolruntime.Executor
+	ToolBindings  []toolruntime.ToolBinding
+	MCPResources  []toolruntime.MCPResourceSpec
 	// WorkspaceProbe supplies an optional read-only physical fingerprint for snapshot dedup.
 	WorkspaceProbe WorkspaceProbe
 	// Scrub redacts secrets from recorded QC handoff summaries and continuation prompts. Nil
@@ -766,7 +773,11 @@ func prepareQCPhase(cfg QCSessionConfig, holder *sessionHolder) (*qcPhaseSetup, 
 	if err != nil {
 		return nil, err
 	}
-	protoSpecs, protoHandlers := QCProtocolTools(gates, ledger)
+	protoSpecs, protoHandlers := QCProtocolToolsWithOptions(gates, ledger, QCProtocolOptions{
+		WritablePaths: cfg.WritablePaths,
+		WorkspaceRoot: cfg.WorkspaceRoot,
+		ArtifactsRoot: cfg.ArtifactsRoot,
+	})
 	sessionCfg := assembleSessionConfig(cfg.BaseSession, gates, protoSpecs, protoHandlers, customSpecs, customHandlers)
 	sessionCfg.SystemPrompt = normalizeQCVerdictContract(sessionCfg.SystemPrompt)
 	return &qcPhaseSetup{
@@ -2263,12 +2274,14 @@ func normalizeQCVerdictContract(systemPrompt string) string {
 
 const qcSeverityAndRealisticTriggerPrompt = "\n\n## QC severity and realistic counterexample rules\n\n" +
 	"- Before opening any blocker, construct a realistic production/caller/protocol-contract counterexample and describe it in the issue's realistic_trigger field. Artificially contrived mocks that violate upstream contract guarantees (for example permanently hanging an active RPC stream while concurrently queuing new calls and closing, or forcibly reusing random temp socket paths) are not valid blockers.\n" +
-	"- Each blocker (including one with omitted severity, which defaults to blocker) MUST include a non-empty realistic_trigger; otherwise sofa_qc_open_issues rejects the batch.\n" +
+	"- Each blocker (including one with omitted severity, which defaults to blocker) MUST include a non-empty realistic_trigger, a non-empty repro_snippet, and an actionable repair_hint; otherwise sofa_qc_open_issues rejects the batch. repair_hint MUST state (a) the verifiable closure condition (what behavior or invariant closes the issue) and (b) one minimal viable fix, without locking out equivalent or better implementations.\n" +
+	"- If the worker's writable_paths scope is narrower than universal [\"**\"], a blocker whose path lies outside writable_paths is rejected because the Worker cannot edit it; record such an observation as nit or suggestion instead.\n" +
+	"- In Round 2+, when a blocker remains open, call sofa_qc_update_issue_hint to record the exact per-issue residual gap the Worker must close next round instead of relying on a wall-of-text summary.\n" +
 	"- QC verdicts are blocker-only: call sofa_qc_submit_verdict with decision pass only when zero open blockers remain (open nits and suggestions do not block pass), and with decision revise only when at least one open blocker exists. Leave nits and suggestions open when appropriate; do not block work over non-blocking nits.\n" +
 	"- Record minor non-blocking observations (small shutdown latency jitter, ephemeral temp/PID files, style or wording preferences, documentation nits) as severity nit or suggestion.\n"
 
 func qcProtocolReminderPrompt() string {
-	return "Continue your QC audit. Record any defects with sofa_qc_open_issues (blockers require a realistic production trigger in realistic_trigger; minor non-blocking observations must use nit or suggestion and must not block pass), verify and close fixed issues with sofa_qc_resolve_issues, and conclude by calling sofa_qc_submit_verdict (pass requires zero open blockers; revise requires at least one open blocker)."
+	return "Continue your QC audit. Record any defects with sofa_qc_open_issues (blockers require a realistic production trigger in realistic_trigger, a repro_snippet, and an actionable repair_hint stating the verifiable closure condition plus one minimal viable fix; minor non-blocking observations must use nit or suggestion and must not block pass), update residual blocker hints with sofa_qc_update_issue_hint when still open in Round 2+, verify and close fixed issues with sofa_qc_resolve_issues, and conclude by calling sofa_qc_submit_verdict (pass requires zero open blockers; revise requires at least one open blocker)."
 }
 
 func workNegotiationReminderPrompt() string {

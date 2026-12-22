@@ -20,15 +20,26 @@ const ToolSofaQCResolveDisputes = nibsession.ToolSofaQCResolveDisputes
 const ToolSofaQCResolveIssues = nibsession.ToolSofaQCResolveIssues
 const ToolSofaQCRespondReview = nibsession.ToolSofaQCRespondReview
 const ToolSofaQCSubmitVerdict = nibsession.ToolSofaQCSubmitVerdict
+const ToolSofaQCUpdateIssueHint = nibsession.ToolSofaQCUpdateIssueHint
 const ToolSofaRequestDecision = nibsession.ToolSofaRequestDecision
 
 type ArbitratorOpinionState = nibsession.ArbitratorOpinionState
 type NegotiationTurnState = nibsession.NegotiationTurnState
+type QCProtocolOptions = nibsession.QCProtocolOptions
 type WorkProtocolOptions = nibsession.WorkProtocolOptions
 
 var ArbitratorProtocolTools = nibsession.ArbitratorProtocolTools
 var QCNegotiationProtocolTools = nibsession.QCNegotiationProtocolTools
 var QCProtocolTools = nibsession.QCProtocolTools
+var QCProtocolToolsWithOptions = nibsession.QCProtocolToolsWithOptions
+var WritablePathsUnrestricted = nibsession.WritablePathsUnrestricted
+var CompactWritablePaths = nibsession.CompactWritablePaths
+var TrimPathLineSuffix = nibsession.TrimPathLineSuffix
+var PathWithinWritablePaths = nibsession.PathWithinWritablePaths
+
+type PathScopeRoots = nibsession.PathScopeRoots
+
+var ResolveQCPathScope = nibsession.ResolveQCPathScope
 var WorkNegotiationProtocolTools = nibsession.WorkNegotiationProtocolTools
 var WorkProtocolTools = nibsession.WorkProtocolTools
 var WrapCustomTerminateHandler = nibsession.WrapCustomTerminateHandler

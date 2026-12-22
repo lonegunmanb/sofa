@@ -12,6 +12,7 @@ type QCLedger interface {
 	Criteria() map[string]string
 	SetCurrentRound(round int)
 	OpenIssues(inputs []QCIssueInput) ([]QCIssue, error)
+	UpdateIssueHint(id, repairHint string) (QCIssue, error)
 	ResolveIssues(ids []string, resolutionEvidence string) ([]QCIssue, error)
 	SubmitVerdict(decision, summary string) (QCVerdict, error)
 	OpenIssuesSnapshot() []QCIssue

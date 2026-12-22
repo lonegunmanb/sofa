@@ -21,6 +21,9 @@ type QCIssueInput struct {
 	Severity         string `json:"severity,omitempty"`
 	RealisticTrigger string `json:"realistic_trigger,omitempty"`
 	ReproSnippet     string `json:"repro_snippet,omitempty"`
+	// CanonicalPath is host-computed from the reported path and QC-visible roots; it is never
+	// accepted from model tool arguments.
+	CanonicalPath string `json:"-"`
 }
 
 // QCNegotiationEntry records one Worker/QC exchange on a specific issue.
@@ -38,6 +41,7 @@ type QCIssue struct {
 	Code               string               `json:"code"`
 	Message            string               `json:"message"`
 	Path               string               `json:"path,omitempty"`
+	CanonicalPath      string               `json:"canonical_path,omitempty"`
 	Evidence           string               `json:"evidence,omitempty"`
 	RepairHint         string               `json:"repair_hint,omitempty"`
 	Resolved           bool                 `json:"resolved"`

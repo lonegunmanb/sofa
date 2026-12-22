@@ -322,8 +322,8 @@ func TestQCLedgerSupersedeAllOpenIssues(t *testing.T) {
 	ledger.SetCurrentRound(2)
 
 	opened, err := ledger.OpenIssues([]session.QCIssueInput{
-		{Criterion: "spec", Code: "MISSING", Message: "the spec item is missing", RepairHint: "add it", RealisticTrigger: "A production caller invokes the missing spec branch.", ReproSnippet: "invokeMissing()"},
-		{Criterion: "spec", Code: "WRONG", Message: "the spec item is wrong", RepairHint: "fix it", RealisticTrigger: "A production caller hits the wrong spec behavior.", ReproSnippet: "invokeWrong()"},
+		{Criterion: "spec", Code: "MISSING", Message: "the spec item is missing", RepairHint: "Implement the missing spec branch so invokeMissing() returns the documented result.", RealisticTrigger: "A production caller invokes the missing spec branch.", ReproSnippet: "invokeMissing()"},
+		{Criterion: "spec", Code: "WRONG", Message: "the spec item is wrong", RepairHint: "Correct the wrong spec branch so invokeWrong() matches the documented contract.", RealisticTrigger: "A production caller hits the wrong spec behavior.", ReproSnippet: "invokeWrong()"},
 	})
 	require.NoError(t, err)
 	require.Len(t, opened, 2)
@@ -460,6 +460,7 @@ func TestFormatArbitratorExpertPromptRendersSeverityPerIssue(t *testing.T) {
 						Severity:         session.QCSeverityBlocker,
 						RealisticTrigger: "A queued job with an empty payload reaches the dispatcher.",
 						ReproSnippet:     "dispatch(Job{Payload: nil})",
+						RepairHint:       "Reject a nil payload before dispatch and return a validation error.",
 					},
 				})
 				require.NoError(t, err)

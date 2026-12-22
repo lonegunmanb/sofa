@@ -127,6 +127,7 @@ type workRuntimeContractInput struct {
 type qcRuntimeContractInput struct {
 	SandboxRuntime   string
 	WorkingDir       string
+	WritablePaths    []string
 	Artifacts        map[string]workerspec.Artifact
 	ContainerNesting *sandboxspec.ContainerNestingSpec
 	QCLedger         *session.QCLedger
@@ -303,7 +304,7 @@ func buildWorkNegotiationSystemPrompt(base string, ledger *session.QCLedger) str
 	b.WriteString("- If a finding cannot be soundly repaired inside the frozen scope, or QC flags a scope-boundary blocker alongside a functional blocker, call `" + session.ToolSofaRequestDecision + "` immediately to request operator scope approval instead of accepting, disputing, or attempting edits. The negotiation edit lock stays active and the run pauses for the human decision.\n")
 	if ledger != nil {
 		b.WriteString("\n")
-		b.WriteString(ledger.FormatHistoryForPrompt())
+		b.WriteString(formatQCLedgerHistoryForPrompt(ledger, false))
 		b.WriteString("\n")
 	}
 	return appendPromptSection(base, strings.TrimSpace(b.String()))
@@ -332,7 +333,7 @@ func buildWorkNegotiationPrompt(pending []session.QCIssue, ledger *session.QCLed
 	}
 	if ledger != nil {
 		b.WriteString("\n\n")
-		b.WriteString(ledger.FormatHistoryForPrompt())
+		b.WriteString(formatQCLedgerHistoryForPrompt(ledger, false))
 	}
 	return strings.TrimSpace(b.String())
 }
@@ -430,8 +431,15 @@ func formatQCLedgerHistoryForPrompt(ledger *session.QCLedger, stripRepairHints b
 		return ""
 	}
 	for i := range snap.History {
-		if stripRepairHints || snap.History[i].ResolutionEvidence == session.QCSupersededByArbitrationReason {
-			snap.History[i].RepairHint = ""
+		withheld := stripRepairHints || snap.History[i].ResolutionEvidence == session.QCSupersededByArbitrationReason
+		if !withheld {
+			continue
+		}
+		snap.History[i].RepairHint = ""
+		for j := range snap.History[i].NegotiationHistory {
+			if snap.History[i].NegotiationHistory[j].Action == "update_hint" {
+				snap.History[i].NegotiationHistory[j].Rationale = ""
+			}
 		}
 	}
 	filtered, err := json.Marshal(snap)
@@ -482,6 +490,11 @@ func buildQCRuntimeContractPrompt(in qcRuntimeContractInput) string {
 		b.WriteString(section)
 	}
 
+	if section := renderQCWritablePathsSection(in.WritablePaths); section != "" {
+		b.WriteString("\n")
+		b.WriteString(section)
+	}
+
 	if arts := sortedArtifacts(in.Artifacts); len(arts) > 0 {
 		b.WriteString("\n### Artifacts under review\n")
 		for _, art := range arts {
@@ -496,7 +509,8 @@ func buildQCRuntimeContractPrompt(in qcRuntimeContractInput) string {
 	}
 
 	b.WriteString("\n### QC protocol tools\n")
-	fmt.Fprintf(&b, "- Record every problem you find with `%s`. Every `blocker` issue REQUIRES both a concrete `realistic_trigger` and a non-empty `repro_snippet` (minimal repro code/input, or a 1-line factual evidence string for non-code blockers; at most 800 bytes and 15 lines); `nit`/`suggestion` issues do not require either.\n", session.ToolSofaQCOpenIssues)
+	fmt.Fprintf(&b, "- Record every problem you find with `%s`. Every `blocker` issue REQUIRES a concrete `realistic_trigger`, a non-empty `repro_snippet` (minimal repro code/input, or a 1-line factual evidence string for non-code blockers; at most 800 bytes and 15 lines), and an actionable `repair_hint` (at most 1000 bytes) that MUST state (a) the verifiable closure condition (what behavior or invariant closes the issue) and (b) one minimal viable fix, without locking out equivalent or better implementations; `nit`/`suggestion` issues do not require them.\n", session.ToolSofaQCOpenIssues)
+	fmt.Fprintf(&b, "- In Round 2+, when a `blocker` remains open, call `%s` to update its `repair_hint` with the exact per-issue residual gap the Worker must close next round (it is rendered per-issue into the next Work prompt).\n", session.ToolSofaQCUpdateIssueHint)
 	fmt.Fprintf(&b, "- Re-check repaired problems with `%s`.\n", session.ToolSofaQCResolveIssues)
 	fmt.Fprintf(&b, "- You MUST call `%s` to end the round: `pass` requires zero open `blocker` issues (`nit`/`suggestion` issues may remain open); "+
 		"`revise` requires at least one open `blocker` issue with a concrete `realistic_trigger`.\n", session.ToolSofaQCSubmitVerdict)
@@ -506,6 +520,30 @@ func buildQCRuntimeContractPrompt(in qcRuntimeContractInput) string {
 	}
 
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// renderQCWritablePathsSection injects the Worker's configured writable_paths scope into the
+// QC system prompt and warns when blockers demand edits outside that scope.
+func renderQCWritablePathsSection(writablePaths []string) string {
+	var b strings.Builder
+	b.WriteString("### Worker writable_paths scope\n")
+	if session.WritablePathsUnrestricted(writablePaths) {
+		b.WriteString("- The Worker `writable_paths` is unrestricted (`**` or unset): the Worker may create or modify any ordinary workspace file, but never `.git/` or `.sofa/` control files.\n")
+		return b.String()
+	}
+	compacted := session.CompactWritablePaths(writablePaths)
+	if len(compacted) == 0 {
+		b.WriteString("- The Worker `writable_paths` is explicitly empty (read-only workspace): the Worker is FORBIDDEN from creating, modifying, or deleting any workspace file.\n")
+	} else {
+		b.WriteString("- The Worker may ONLY create or modify workspace files matching these `writable_paths` globs (modify nothing else):\n")
+		for _, p := range compacted {
+			fmt.Fprintf(&b, "  - `%s`\n", p)
+		}
+	}
+	b.WriteString("- A `blocker` MUST be fixable strictly inside the Worker's `writable_paths`. If a defect requires editing files outside `writable_paths` and cannot be fixed within it, do NOT open a blocker: file it as a `nit` or `suggestion` instead. With a non-universal scope, `sofa_qc_open_issues` rejects any blocker whose `path` lies outside `writable_paths`.\n")
+	b.WriteString("- Report blocker `path` values as workspace-relative paths, absolute paths under the workspace root (for example `/workspace/...` or the host working directory), or paths under the worker-writable artifacts root (`.sofa/artifacts/...` or `/.sofa/artifacts/...`). Absolute workspace paths are resolved relative to the workspace before matching `writable_paths`, and declared artifacts under `.sofa/artifacts/` are always worker-writable regardless of narrower globs. Absolute paths outside the known workspace/artifact roots are rejected as out of scope.\n")
+	b.WriteString("- A `blocker` without `path` is accepted only for findings that are not tied to a single file (missing behavior, cross-cutting invariant, or whole-tree verification). For any file-backed finding include the repair target `path` (optionally with `:line`) so scope enforcement and the Worker can locate it.\n")
+	return b.String()
 }
 
 // renderContainerNestingSection renders the deterministic nested-engine contract
