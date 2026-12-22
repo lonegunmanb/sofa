@@ -428,9 +428,14 @@ func buildDispatchHarness(t *testing.T) string {
 			dispatchHarnessErr = err
 			return
 		}
-		dir, err := os.MkdirTemp("testdata", "_gen129b")
+		dir, err := os.MkdirTemp("", "_gen129b")
 		if err != nil {
 			dispatchHarnessErr = fmt.Errorf("temp dir: %w", err)
+			return
+		}
+		if err := initTempGoModule(dir); err != nil {
+			_ = os.RemoveAll(dir)
+			dispatchHarnessErr = fmt.Errorf("temp module: %w", err)
 			return
 		}
 		dispatchHarnessDir = dir

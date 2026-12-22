@@ -534,17 +534,24 @@ func (a *RunActor) failTrapPollTimeoutLocked(
 	res.statusChanged = true
 }
 
-// dispatchTrapPoll runs exactly one poll attempt outside the actor turn and feeds the reply back
-// through the fenced apply path. A missing worker or a transport error only clears the in-flight
-// marker: the periodic reminder retries and the outer timeout stays authoritative.
-func (a *RunActor) dispatchTrapPoll(ctx context.Context, act trapPollAction) {
+// dispatchTrapPollWithRelease executes one poll attempt and releases its scheduling admission
+// lease immediately after the worker side effect returns, before feeding the reply back.
+func (a *RunActor) dispatchTrapPollWithRelease(ctx context.Context, act trapPollAction, release func()) {
 	stamped, resp, pollErr := pollTrapOnce(ctx, a.opts.ActionDispatcher, a.opts.ProcessLister, act.req, act.tolerations)
+	if release != nil {
+		release()
+	}
 	if pollErr != nil {
 		a.clearTrapPollInFlight(ctx, act)
 		return
 	}
 	act.req = stamped
 	_ = a.applyTrapPollReply(ctx, act, resp)
+}
+
+// runDirectTrapPollLeased is the nil-dispatcher twin of the leased poll path.
+func (a *RunActor) runDirectTrapPollLeased(ctx context.Context, act trapPollAction, lease *schedulingAdmissionLease) {
+	a.dispatchTrapPollWithRelease(ctx, act, func() { lease.release(ctx) })
 }
 
 // OnTrapPollResult folds one dispatched poll outcome into the parked step. The reply is fenced by

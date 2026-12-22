@@ -57,6 +57,10 @@ func (b *stdioFakeBackend) ListRuns(context.Context, *run.ListRunsReq) (*run.Lis
 	return &run.ListRunsResp{}, nil
 }
 
+func (b *stdioFakeBackend) GetSystemPauseStatus(context.Context) (*run.SystemPauseResp, error) {
+	return &run.SystemPauseResp{Paused: false}, nil
+}
+
 func (b *stdioFakeBackend) GetRunState(_ context.Context, runID string) (*run.GetRunStateResp, error) {
 	if runID != mcpStdioTestRunID && !b.wasStarted(runID) {
 		return nil, run.ErrRunNotFound

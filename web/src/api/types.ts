@@ -114,6 +114,33 @@ export interface RunSummary {
   updated_at: string
 }
 
+export type PauseSource = 'manual' | 'global'
+
+/** Durable control-plane pause state (mirrors `run.SystemPauseResp`). */
+export interface SystemPauseState {
+  paused: boolean
+  reason?: string
+  grace_seconds?: number
+  immediate?: boolean
+  paused_at?: string
+  updated_at?: string
+  global_paused_count: number
+  manual_paused_count: number
+  affected_run_ids?: string[]
+  resumed_run_ids?: string[]
+  /** Per-run transition failures keyed by run id (`run.SystemPauseResp` wire shape). */
+  failed_runs?: Record<string, string>
+  /** Monotonic global intent generation; guards against stale status snapshots. */
+  generation?: number
+  /** Monotonic progress revision within the current generation. */
+  revision?: number
+  pending_run_ids?: string[]
+  pending_count?: number
+  applied_run_ids?: string[]
+  error_code?: string
+  error_message?: string
+}
+
 /** `DELETE /api/v1/runs/{run_id}` acknowledgement (mirrors `run.DeleteRunResp`). */
 export interface DeleteRunResponse {
   /** `true` when cleanup already finished synchronously; `false` means the run is `DELETING`. */

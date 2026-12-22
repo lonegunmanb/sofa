@@ -59,14 +59,33 @@ type memBackend struct {
 	secrets      map[string]secretRecord          // key: scope|ns|runID|name
 	vars         map[string]storedTestVar         // key: scope|ns|runID|name
 	startCalls   []run.StartRunReq
-	pauseCalls   []string
-	resumeCalls  []string
-	resumeQueued bool
-	deleteCalls  []string
+	// startRunParked models RunActor admitting a plan upload and then parking it because a
+	// global pause committed before its first reconcile dispatch.
+	startRunParked bool
+	pauseCalls     []string
+	resumeCalls    []string
+	resumeQueued   bool
+	// resumeErr / resumeResp inject a late RunActor refusal after the resume preflight passed.
+	resumeErr     error
+	resumeResp    *run.ResumeRunResp
+	systemPause   *run.SystemPauseState
+	systemPauses  []run.SystemPauseReq
+	systemResumes int
+	// systemPauseStatusCalls/systemPauseStatusHook/systemPauseStatusErr model a durable pause
+	// committed (or becoming unreadable) between an admission preflight and its late re-check.
+	systemPauseStatusCalls int
+	systemPauseStatusHook  func(call int)
+	systemPauseStatusErr   error
+	// startRunErr injects a RunActor admission failure after REST preflight/blob staging.
+	startRunErr error
+	deleteCalls []string
 	// deleteNoWaitCalls records the async flag forwarded by the REST/MCP surface.
 	deleteNoWaitCalls []bool
 	rerunCalls        []run.RerunNodeReq
-	submitCalls       []run.SubmitDecisionReq
+	// rerunErr / rerunResp inject a late RunActor rerun refusal after the preflight passed.
+	rerunErr    error
+	rerunResp   *run.RerunNodeResp
+	submitCalls []run.SubmitDecisionReq
 	// submitTrapCalls records RunActor-owned trap replies, which must never travel the node path.
 	submitTrapCalls []run.SubmitTrapDecisionReq
 	interjectCalls  []run.EnqueueInterjectionReq
@@ -169,6 +188,9 @@ func (b *memBackend) StartRun(_ context.Context, req *run.StartRunReq) (*run.Sta
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.startCalls = append(b.startCalls, *req)
+	if b.startRunErr != nil {
+		return nil, b.startRunErr
+	}
 	if req.SingleUse {
 		if _, exists := b.runs[req.RunID]; exists {
 			return nil, fmt.Errorf("%w: run %q was already created by a spent upload ticket", run.ErrRunConflict, req.RunID)
@@ -203,6 +225,7 @@ func (b *memBackend) StartRun(_ context.Context, req *run.StartRunReq) (*run.Sta
 	}
 	return &run.StartRunResp{
 		Accepted: true,
+		Parked:   b.startRunParked,
 		RunID:    req.RunID,
 		Status:   run.RunStatusRunning,
 	}, nil
@@ -239,7 +262,18 @@ func (b *memBackend) PauseRun(_ context.Context, runID string, req *run.PauseRun
 		}
 	}
 	b.pauseCalls = append(b.pauseCalls, runID+":"+label)
+	source := run.PauseSourceManual
+	if req != nil && req.PauseSource == run.PauseSourceGlobal {
+		source = run.PauseSourceGlobal
+	}
+	if source == run.PauseSourceGlobal && memIsTerminal(st.Status) {
+		return &run.PauseRunResp{Paused: false, RunID: runID, Status: st.Status, Skipped: true}, nil
+	}
+	if source == run.PauseSourceGlobal && st.ManualPaused && st.PauseSource != run.PauseSourceGlobal {
+		return &run.PauseRunResp{Paused: false, RunID: runID, Status: st.Status, PauseSource: st.PauseSource, Skipped: true}, nil
+	}
 	st.ManualPaused = true
+	st.PauseSource = source
 	if label == "immediate" {
 		st.Status = run.RunStatusPaused
 	} else {
@@ -247,12 +281,17 @@ func (b *memBackend) PauseRun(_ context.Context, runID string, req *run.PauseRun
 	}
 	if sum, exists := b.runSummaries[runID]; exists {
 		sum.Status = st.Status
+		sum.PauseSource = source
 		b.runSummaries[runID] = sum
 	}
-	return &run.PauseRunResp{Paused: true, RunID: runID, Status: st.Status}, nil
+	return &run.PauseRunResp{Paused: true, RunID: runID, Status: st.Status, PauseSource: source}, nil
 }
 
 func (b *memBackend) ResumeRun(_ context.Context, runID string) (*run.ResumeRunResp, error) {
+	return b.resumeWithSource(runID, run.PauseSourceManual)
+}
+
+func (b *memBackend) resumeWithSource(runID, source string) (*run.ResumeRunResp, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	st, ok := b.runs[runID]
@@ -260,13 +299,169 @@ func (b *memBackend) ResumeRun(_ context.Context, runID string) (*run.ResumeRunR
 		return nil, run.ErrRunNotFound
 	}
 	b.resumeCalls = append(b.resumeCalls, runID)
+	if b.resumeErr != nil {
+		return nil, b.resumeErr
+	}
+	if b.resumeResp != nil {
+		return b.resumeResp, nil
+	}
+	if source == run.PauseSourceGlobal {
+		if st.PauseSource != run.PauseSourceGlobal || memIsTerminal(st.Status) || (st.ManualPaused && st.PauseSource != run.PauseSourceGlobal) {
+			return &run.ResumeRunResp{Resumed: false, RunID: runID, Status: st.Status, PauseSource: st.PauseSource, Skipped: true}, nil
+		}
+	}
 	st.ManualPaused = false
+	st.PauseSource = ""
 	st.Status = run.RunStatusRunning
 	if sum, exists := b.runSummaries[runID]; exists {
 		sum.Status = st.Status
+		sum.PauseSource = ""
 		b.runSummaries[runID] = sum
 	}
 	return &run.ResumeRunResp{Resumed: true, RunID: runID, Status: st.Status, Queued: b.resumeQueued}, nil
+}
+
+func memIsTerminal(status run.RunStatus) bool {
+	switch status {
+	case run.RunStatusFailed, run.RunStatusSucceeded,
+		run.RunStatusDeleting, run.RunStatusDeleted:
+		return true
+	default:
+		return false
+	}
+}
+
+func (b *memBackend) GetSystemPauseStatus(_ context.Context) (*run.SystemPauseResp, error) {
+	b.mu.Lock()
+	b.systemPauseStatusCalls++
+	call := b.systemPauseStatusCalls
+	hook := b.systemPauseStatusHook
+	var resp *run.SystemPauseResp
+	var readErr error
+	if b.systemPauseStatusErr != nil {
+		readErr = b.systemPauseStatusErr
+	} else {
+		resp = b.buildSystemPauseRespLocked(nil, nil)
+	}
+	b.mu.Unlock()
+	if hook != nil {
+		hook(call)
+	}
+	return resp, readErr
+}
+
+func (b *memBackend) setSystemPauseStatusErr(err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.systemPauseStatusErr = err
+}
+
+func (b *memBackend) SystemPause(_ context.Context, req *run.SystemPauseReq) (*run.SystemPauseResp, error) {
+	if req == nil {
+		req = &run.SystemPauseReq{}
+	}
+	if req.Immediate && req.GraceSeconds != nil {
+		return &run.SystemPauseResp{ErrorCode: run.ErrCodeInvalidInput, ErrorMessage: "immediate and grace_seconds are mutually exclusive"}, nil
+	}
+	if req.GraceSeconds != nil && *req.GraceSeconds <= 0 {
+		return &run.SystemPauseResp{ErrorCode: run.ErrCodeInvalidInput, ErrorMessage: "invalid grace_seconds"}, nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.systemPauses = append(b.systemPauses, *req)
+	now := time.Now().UTC()
+	lock := &run.SystemPauseState{
+		Paused:       true,
+		Reason:       req.Reason,
+		GraceSeconds: req.GraceSeconds,
+		Immediate:    req.Immediate,
+		PausedAt:     now,
+		UpdatedAt:    now,
+	}
+	if b.systemPause != nil && b.systemPause.Paused && !b.systemPause.PausedAt.IsZero() {
+		lock.PausedAt = b.systemPause.PausedAt
+	}
+	b.systemPause = lock
+	affected := make([]string, 0)
+	for id, st := range b.runs {
+		if memIsTerminal(st.Status) {
+			continue
+		}
+		if st.ManualPaused && st.PauseSource != run.PauseSourceGlobal {
+			continue
+		}
+		if st.PauseSource == run.PauseSourceGlobal && (st.Status == run.RunStatusPaused || st.Status == run.RunStatusPausing) {
+			continue
+		}
+		st.ManualPaused = true
+		st.PauseSource = run.PauseSourceGlobal
+		if req.Immediate {
+			st.Status = run.RunStatusPaused
+		} else {
+			st.Status = run.RunStatusPausing
+		}
+		if sum, exists := b.runSummaries[id]; exists {
+			sum.Status = st.Status
+			sum.PauseSource = run.PauseSourceGlobal
+			b.runSummaries[id] = sum
+		}
+		affected = append(affected, id)
+	}
+	sort.Strings(affected)
+	return b.buildSystemPauseRespLocked(affected, nil), nil
+}
+
+func (b *memBackend) SystemResume(_ context.Context, _ *run.SystemResumeReq) (*run.SystemPauseResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.systemResumes++
+	b.systemPause = nil
+	resumed := make([]string, 0)
+	for id, st := range b.runs {
+		if st.PauseSource != run.PauseSourceGlobal || memIsTerminal(st.Status) {
+			continue
+		}
+		if st.ManualPaused && st.PauseSource != run.PauseSourceGlobal {
+			continue
+		}
+		st.ManualPaused = false
+		st.PauseSource = ""
+		st.Status = run.RunStatusRunning
+		if sum, exists := b.runSummaries[id]; exists {
+			sum.Status = st.Status
+			sum.PauseSource = ""
+			b.runSummaries[id] = sum
+		}
+		resumed = append(resumed, id)
+	}
+	sort.Strings(resumed)
+	return b.buildSystemPauseRespLocked(resumed, resumed), nil
+}
+
+func (b *memBackend) buildSystemPauseRespLocked(affected, resumed []string) *run.SystemPauseResp {
+	resp := &run.SystemPauseResp{AffectedRunIDs: affected, ResumedRunIDs: resumed}
+	if sp := b.systemPause; sp != nil && sp.Paused {
+		resp.Paused = true
+		resp.Reason = sp.Reason
+		resp.GraceSeconds = sp.GraceSeconds
+		resp.Immediate = sp.Immediate
+		resp.UpdatedAt = sp.UpdatedAt
+		if !sp.PausedAt.IsZero() {
+			at := sp.PausedAt
+			resp.PausedAt = &at
+		}
+	}
+	for _, st := range b.runs {
+		if memIsTerminal(st.Status) || !st.ManualPaused {
+			continue
+		}
+		if st.PauseSource == run.PauseSourceGlobal {
+			resp.GlobalPausedCount++
+		} else {
+			resp.ManualPausedCount++
+		}
+	}
+	return resp
 }
 
 func (b *memBackend) DeleteRun(_ context.Context, runID string, noWait bool) (*run.DeleteRunResp, error) {
@@ -294,6 +489,12 @@ func (b *memBackend) RerunNode(_ context.Context, runID string, req *run.RerunNo
 		return nil, run.ErrRunNotFound
 	}
 	b.rerunCalls = append(b.rerunCalls, *req)
+	if b.rerunErr != nil {
+		return nil, b.rerunErr
+	}
+	if b.rerunResp != nil {
+		return b.rerunResp, nil
+	}
 	if b.externallyMerged[runID+"\x00"+req.NodeAddr] {
 		// An externally merged commit is irreversible; the refusal reuses the generic
 		// ErrRunConflict contract (056b narrowed the guard to external PR merges only).

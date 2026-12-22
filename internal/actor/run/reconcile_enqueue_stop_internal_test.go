@@ -95,8 +95,9 @@ func TestRunActor_ApplyReconcileEnqueues_StopAfterFirstKeepsOneRPC(t *testing.T)
 	plan := enqueueStopProbePlan("worker.w1", "worker.w2")
 
 	cur := st
-	enqueued, failed := a.applyReconcileEnqueues(context.Background(), &cur, nil, plan, true)
+	enqueued, failed, err := a.applyReconcileEnqueues(context.Background(), &cur, nil, plan, true)
 
+	require.NoError(t, err)
 	require.False(t, failed)
 	assert.Equal(t, 1, ctrl.calls, "a failed dispatch must still submit exactly one queued merge candidate")
 	assert.Equal(t, 1, enqueued)
@@ -112,8 +113,9 @@ func TestRunActor_ApplyReconcileEnqueues_HealthyPassDrainsQueue(t *testing.T) {
 	plan := enqueueStopProbePlan("worker.w1", "worker.w2")
 
 	cur := st
-	enqueued, failed := a.applyReconcileEnqueues(context.Background(), &cur, nil, plan, false)
+	enqueued, failed, err := a.applyReconcileEnqueues(context.Background(), &cur, nil, plan, false)
 
+	require.NoError(t, err)
 	require.False(t, failed)
 	assert.Equal(t, 2, ctrl.calls)
 	assert.Equal(t, 2, enqueued)

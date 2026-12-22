@@ -97,6 +97,27 @@ func (c *CachingBackend) InvalidateRun(runID string) {
 	c.sf.Forget(runID)
 }
 
+// InvalidateAll fences every cached projection and drops the cache. Global pause/resume can change
+// an arbitrary number of runs, so per-run invalidation is not sufficient.
+func (c *CachingBackend) InvalidateAll() {
+	c.mu.Lock()
+	ids := make([]string, 0, len(c.gens)+len(c.entries))
+	for id := range c.gens {
+		c.gens[id]++
+		ids = append(ids, id)
+	}
+	for id := range c.entries {
+		if _, ok := c.gens[id]; !ok {
+			ids = append(ids, id)
+		}
+		delete(c.entries, id)
+	}
+	c.mu.Unlock()
+	for _, id := range ids {
+		c.sf.Forget(id)
+	}
+}
+
 func (c *CachingBackend) innerOrErr() (Backend, error) {
 	if c.inner == nil {
 		return nil, errors.New("server: caching backend has no inner backend")
@@ -440,6 +461,65 @@ func (c *CachingBackend) ResumeRun(ctx context.Context, runID string) (*run.Resu
 	}
 	defer c.InvalidateRun(runID)
 	return inner.ResumeRun(ctx, runID)
+}
+
+// BeginSchedulingAdmission delegates to the inner backend when it exposes the scheduling admission
+// extension; otherwise it reports the extension as unsupported so callers can fall back to the
+// durable pause status read.
+func (c *CachingBackend) BeginSchedulingAdmission(ctx context.Context, req *run.BeginSchedulingAdmissionReq) (*run.BeginSchedulingAdmissionResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	gate, ok := inner.(SchedulingAdmissionBackend)
+	if !ok {
+		return nil, errSchedulingAdmissionUnsupported
+	}
+	return gate.BeginSchedulingAdmission(ctx, req)
+}
+
+// EndSchedulingAdmission delegates lease release to the inner backend.
+func (c *CachingBackend) EndSchedulingAdmission(ctx context.Context, req *run.EndSchedulingAdmissionReq) (*run.EndSchedulingAdmissionResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	gate, ok := inner.(SchedulingAdmissionBackend)
+	if !ok {
+		return nil, errSchedulingAdmissionUnsupported
+	}
+	return gate.EndSchedulingAdmission(ctx, req)
+}
+
+// GetSystemPauseStatus delegates to the inner backend.
+func (c *CachingBackend) GetSystemPauseStatus(ctx context.Context) (*run.SystemPauseResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	return inner.GetSystemPauseStatus(ctx)
+}
+
+// SystemPause delegates and invalidates every cached run projection.
+func (c *CachingBackend) SystemPause(ctx context.Context, req *run.SystemPauseReq) (*run.SystemPauseResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	resp, callErr := inner.SystemPause(ctx, req)
+	c.InvalidateAll()
+	return resp, callErr
+}
+
+// SystemResume delegates and invalidates every cached run projection.
+func (c *CachingBackend) SystemResume(ctx context.Context, req *run.SystemResumeReq) (*run.SystemPauseResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	resp, callErr := inner.SystemResume(ctx, req)
+	c.InvalidateAll()
+	return resp, callErr
 }
 
 // DeleteRun delegates and invalidates the run projection.

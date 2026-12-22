@@ -22,6 +22,7 @@ import type {
   RunSummary,
   RunVariablesResponse,
   SecretMeta,
+  SystemPauseState,
   VarEntryView,
   VarScope,
   VarUpsertEntry,
@@ -145,6 +146,37 @@ export async function pauseRun(
     method: 'POST',
     body: JSON.stringify(body)
   })
+}
+
+export async function getSystemPause(): Promise<SystemPauseState> {
+  return apiJSON<SystemPauseState>('/api/v1/system/pause')
+}
+
+/** Global brake: cooperatively pauses every non-manual active run and freezes scheduling. */
+export async function systemPause(options?: {
+  graceSeconds?: number
+  immediate?: boolean
+  reason?: string
+}): Promise<SystemPauseState> {
+  const body: Record<string, number | boolean | string> = {}
+  if (options?.graceSeconds !== undefined) {
+    body.grace_seconds = options.graceSeconds
+  }
+  if (options?.immediate !== undefined) {
+    body.immediate = options.immediate
+  }
+  if (options?.reason?.trim()) {
+    body.reason = options.reason.trim()
+  }
+  return apiJSON<SystemPauseState>('/api/v1/system/pause', {
+    method: 'POST',
+    body: JSON.stringify(body)
+  })
+}
+
+/** Resumes only globally paused runs; individually manually paused runs stay paused. */
+export async function systemResume(): Promise<SystemPauseState> {
+  return apiJSON<SystemPauseState>('/api/v1/system/resume', { method: 'POST' })
 }
 
 /** `queued` means the run is still `PAUSING` and will resume once it settles. */

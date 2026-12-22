@@ -1429,23 +1429,46 @@ func (a *RunActor) applyTrapSuspensionActions(ctx context.Context, st persistedR
 		}
 		cancel()
 	}
-	// Polls run outside the lock and never gate the caller; each dispatch owns its own fencing.
+	// Polls run outside the lock. Each dispatch acquires a durable scheduling admission lease so
+	// a Pause All committing mid-reconcile cannot let a fresh worker-side poll slip through, and
+	// releases the lease only after one poll side effect returns.
 	for _, act := range res.trapPolls {
-		if a.opts.TaskDispatcher != nil {
-			a.opts.TaskDispatcher.DispatchTrapPoll(ctx, TrapPollTaskRequest{
-				RunID:        st.RunID,
-				HostNodeAddr: act.hostCanon,
-				Epoch:        act.epoch,
-				StepIndex:    act.stepIndex,
-				Token:        act.token,
-				Reason:       act.reason,
-				Req:          act.req,
-				Tolerations:  act.tolerations,
-			})
+		lease, paused, pauseErr := a.beginSchedulingAdmission(ctx, st.RunID)
+		if pauseErr != nil || paused {
 			continue
 		}
-		go a.dispatchTrapPoll(ctx, act)
+		if a.opts.TaskDispatcher != nil {
+			a.dispatchTrapPollLeased(ctx, st.RunID, act, lease)
+			continue
+		}
+		go a.dispatchTrapPollLeased(ctx, st.RunID, act, lease)
 	}
+}
+
+// dispatchTrapPollLeased hands one trap poll attempt to the dispatcher while keeping its
+// admission lease until the worker side effect completes.
+func (a *RunActor) dispatchTrapPollLeased(ctx context.Context, runID string, act trapPollAction, lease *schedulingAdmissionLease) {
+	req := TrapPollTaskRequest{
+		RunID:        runID,
+		HostNodeAddr: act.hostCanon,
+		Epoch:        act.epoch,
+		StepIndex:    act.stepIndex,
+		Token:        act.token,
+		Reason:       act.reason,
+		Req:          act.req,
+		Tolerations:  act.tolerations,
+	}
+	release := func(releaseCtx context.Context) { lease.release(releaseCtx) }
+	if a.opts.TaskDispatcher != nil {
+		if admitted, ok := a.opts.TaskDispatcher.(TrapPollAdmissionDispatcher); ok {
+			admitted.DispatchTrapPollAdmitted(ctx, req, release)
+			return
+		}
+		a.opts.TaskDispatcher.DispatchTrapPoll(ctx, req)
+		release(ctx)
+		return
+	}
+	a.runDirectTrapPollLeased(ctx, act, lease)
 }
 
 // mustTrapPlanNode returns the planned trap block of an after step, or a zero node.
@@ -1589,7 +1612,8 @@ func decodeTrapArtifactsValue(val cty.Value) []artifact.PublishedArtifact {
 
 // dispatchAfterStep executes one scheduled chain step and feeds the outcome back through
 // OnAfterStepResult. Any precondition change between planning and dispatch drops the step.
-func (a *RunActor) dispatchAfterStep(ctx context.Context, act afterStepDispatch) {
+func (a *RunActor) dispatchAfterStep(ctx context.Context, act afterStepDispatch, lease *schedulingAdmissionLease) {
+	defer lease.release(context.WithoutCancel(ctx))
 	a.mu.Lock()
 	st, exists, err := a.loadStateLocked(ctx)
 	if err != nil || !exists {

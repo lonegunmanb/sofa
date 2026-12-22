@@ -63,7 +63,30 @@ func mcpBackendError(err error) error {
 	if errors.As(err, &protocolErr) {
 		return protocolErr
 	}
+	if errors.Is(err, run.ErrSystemPaused) {
+		return mcpserver.NewSystemPausedError(systemPausedReason(err))
+	}
 	return err
+}
+
+// newSystemPausedErrorFromMessage preserves a backend's full refusal message while keeping the
+// structured MCP SYSTEM_PAUSED error shape.
+func newSystemPausedErrorFromMessage(message string) *mcpserver.ProtocolError {
+	protocolErr := mcpserver.NewSystemPausedError("")
+	if msg := strings.TrimSpace(message); msg != "" {
+		protocolErr.Message = msg
+		protocolErr.Data["error"] = msg
+	}
+	return protocolErr
+}
+
+// systemPausedReason extracts the configured pause reason from a typed admission error.
+func systemPausedReason(err error) string {
+	var admission *systemPausedAdmissionError
+	if errors.As(err, &admission) && admission != nil && admission.Resp != nil {
+		return admission.Resp.Reason
+	}
+	return ""
 }
 
 // mcpWriteError maps a shared-orchestration `*apiError` onto the MCP surface. The typed `Cause` is
@@ -81,6 +104,9 @@ func mcpWriteError(apiErr *apiError) error {
 		var scopeErr *sensitiveVarScopeError
 		if errors.As(apiErr.Cause, &scopeErr) {
 			return mcpserver.NewForbiddenScopeError(scopeErr.Name, scopeErr.SensitiveScope, scopeErr.TargetScope)
+		}
+		if errors.Is(apiErr.Cause, run.ErrSystemPaused) {
+			return mcpserver.NewSystemPausedError(systemPausedReason(apiErr.Cause))
 		}
 		var sensitiveErr *sensitiveVarWriteError
 		if errors.As(apiErr.Cause, &sensitiveErr) {
@@ -153,6 +179,13 @@ func (s *Server) MCPForkRun(ctx context.Context, q mcpserver.ForkRunQuery) (*mcp
 	if runID == "" {
 		return nil, invalidParamsError("run_id is required")
 	}
+	pausedResp, paused, err := s.rejectIfSystemPaused(ctx)
+	if err != nil {
+		return nil, mcpBackendError(err)
+	}
+	if paused {
+		return nil, mcpserver.NewSystemPausedError(pausedResp.Reason)
+	}
 	if s.cfg.ForkRun == nil {
 		return nil, errors.New("fork orchestration unavailable")
 	}
@@ -213,9 +246,19 @@ func (s *Server) MCPResumeRun(ctx context.Context, q mcpserver.RunLifecycleQuery
 	if err != nil {
 		return nil, err
 	}
+	pausedResp, paused, err := s.rejectIfSystemPaused(ctx)
+	if err != nil {
+		return nil, mcpBackendError(err)
+	}
+	if paused {
+		return nil, mcpserver.NewSystemPausedError(pausedResp.Reason)
+	}
 	resp, err := s.cfg.Backend.ResumeRun(ctx, runID)
 	if err != nil {
 		return nil, mcpBackendError(err)
+	}
+	if resp != nil && resp.ErrorCode == run.ErrCodeSystemPaused {
+		return nil, newSystemPausedErrorFromMessage(resp.ErrorMessage)
 	}
 	result := &mcpserver.RunLifecycleResult{RunID: runID}
 	if resp != nil {
@@ -223,6 +266,51 @@ func (s *Server) MCPResumeRun(ctx context.Context, q mcpserver.RunLifecycleQuery
 		result.Queued = resp.Queued
 	}
 	return result, nil
+}
+
+// MCPSystemPauseStatus reports the durable global pause lock and run counts.
+func (s *Server) MCPSystemPauseStatus(ctx context.Context) (*run.SystemPauseResp, error) {
+	if s.cfg.Backend == nil {
+		return nil, errors.New("server backend unavailable")
+	}
+	resp, err := s.cfg.Backend.GetSystemPauseStatus(ctx)
+	if err != nil {
+		return nil, mcpBackendError(err)
+	}
+	return resp, nil
+}
+
+// MCPSystemPause globally pauses the control plane, preserving manually paused and failed runs.
+func (s *Server) MCPSystemPause(ctx context.Context, q mcpserver.SystemPauseQuery) (*run.SystemPauseResp, error) {
+	if s.cfg.Backend == nil {
+		return nil, errors.New("server backend unavailable")
+	}
+	resp, err := s.cfg.Backend.SystemPause(ctx, &run.SystemPauseReq{
+		Reason:       strings.TrimSpace(q.Reason),
+		GraceSeconds: q.GraceSeconds,
+		Immediate:    q.Immediate,
+	})
+	if err != nil {
+		return nil, mcpBackendError(err)
+	}
+	if resp != nil && resp.ErrorCode != "" {
+		return nil, errors.New(resp.ErrorMessage)
+	}
+	s.publishSystemPauseChanged(resp)
+	return resp, nil
+}
+
+// MCPSystemResume clears the durable global pause lock and resumes only globally paused runs.
+func (s *Server) MCPSystemResume(ctx context.Context) (*run.SystemPauseResp, error) {
+	if s.cfg.Backend == nil {
+		return nil, errors.New("server backend unavailable")
+	}
+	resp, err := s.cfg.Backend.SystemResume(ctx, &run.SystemResumeReq{})
+	if err != nil {
+		return nil, mcpBackendError(err)
+	}
+	s.publishSystemPauseChanged(resp)
+	return resp, nil
 }
 
 // MCPDeleteRun deletes a Run and releases its resources.
@@ -252,12 +340,22 @@ func (s *Server) MCPRerunNode(ctx context.Context, q mcpserver.RerunNodeQuery) (
 	if nodeAddr == "" {
 		return nil, invalidParamsError("node_addr is required")
 	}
+	pausedResp, paused, err := s.rejectIfSystemPaused(ctx)
+	if err != nil {
+		return nil, mcpBackendError(err)
+	}
+	if paused {
+		return nil, mcpserver.NewSystemPausedError(pausedResp.Reason)
+	}
 	resp, err := s.cfg.Backend.RerunNode(ctx, runID, &run.RerunNodeReq{
 		NodeAddr: nodeAddr,
 		Reason:   "requested over MCP",
 	})
 	if err != nil {
 		return nil, mcpBackendError(err)
+	}
+	if resp != nil && resp.ErrorCode == run.ErrCodeSystemPaused {
+		return nil, newSystemPausedErrorFromMessage(resp.ErrorMessage)
 	}
 	if resp != nil && !resp.Accepted {
 		msg := resp.ErrorMessage
@@ -285,6 +383,13 @@ func (s *Server) MCPDivergeNode(ctx context.Context, q mcpserver.DivergeNodeQuer
 	nodeAddr := strings.TrimSpace(q.NodeAddr)
 	if nodeAddr == "" {
 		return nil, invalidParamsError("node_addr is required")
+	}
+	pausedResp, paused, err := s.rejectIfSystemPaused(ctx)
+	if err != nil {
+		return nil, mcpBackendError(err)
+	}
+	if paused {
+		return nil, mcpserver.NewSystemPausedError(pausedResp.Reason)
 	}
 	if s.cfg.DivergeNode == nil {
 		return nil, errors.New("diverge orchestration unavailable")

@@ -101,6 +101,26 @@ func (writeFakeReadService) MCPSidecarReset(context.Context, mcpserver.SidecarRe
 	return nil, nil
 }
 
+func (f *writeFakeService) MCPSystemPauseStatus(context.Context) (*run.SystemPauseResp, error) {
+	return &run.SystemPauseResp{ManualPausedCount: 2}, nil
+}
+
+func (f *writeFakeService) MCPSystemPause(_ context.Context, q mcpserver.SystemPauseQuery) (*run.SystemPauseResp, error) {
+	f.record(q)
+	return &run.SystemPauseResp{
+		Paused:            true,
+		Reason:            q.Reason,
+		GraceSeconds:      q.GraceSeconds,
+		Immediate:         q.Immediate,
+		GlobalPausedCount: 1,
+		AffectedRunIDs:    []string{"run-b"},
+	}, nil
+}
+
+func (f *writeFakeService) MCPSystemResume(context.Context) (*run.SystemPauseResp, error) {
+	return &run.SystemPauseResp{ResumedRunIDs: []string{"run-b"}, AffectedRunIDs: []string{"run-b"}}, nil
+}
+
 func (f *writeFakeService) MCPMintPlanUpload(_ context.Context, q mcpserver.MintUploadQuery) (*mcpserver.MintUploadResult, error) {
 	f.record(q)
 	if f.fuse != nil {

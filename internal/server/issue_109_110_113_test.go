@@ -141,6 +141,14 @@ func (b *issueBackend) GetRunState(context.Context, string) (*run.GetRunStateRes
 	return b.runState, nil
 }
 
+func (b *issueBackend) BeginSchedulingAdmission(context.Context, *run.BeginSchedulingAdmissionReq) (*run.BeginSchedulingAdmissionResp, error) {
+	return &run.BeginSchedulingAdmissionResp{Granted: true, LeaseID: "issue-backend-lease"}, nil
+}
+
+func (b *issueBackend) EndSchedulingAdmission(context.Context, *run.EndSchedulingAdmissionReq) (*run.EndSchedulingAdmissionResp, error) {
+	return &run.EndSchedulingAdmissionResp{OK: true}, nil
+}
+
 func (b *issueBackend) GetNodeState(context.Context, string, string) (*run.GetNodeStateResp, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

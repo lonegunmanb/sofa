@@ -272,6 +272,9 @@ func (h *WSHub) HandlePubSubEvent(_ context.Context, topic string, rawData []byt
 	if topic == runner.SidecarEventsTopic {
 		return h.handleSidecarEvent(topic, trimmed)
 	}
+	if topic == run.DefaultSystemEventsTopic {
+		return h.handleSystemPauseStatusEvent(topic, trimmed)
+	}
 	var meta struct {
 		RunID     string     `json:"run_id"`
 		NodeAddr  string     `json:"node_addr"`
@@ -301,6 +304,28 @@ func (h *WSHub) HandlePubSubEvent(_ context.Context, topic string, rawData []byt
 		RunID:     meta.RunID,
 		NodeAddr:  meta.NodeAddr,
 		Epoch:     meta.Epoch,
+		Timestamp: ts,
+		Payload:   json.RawMessage(trimmed),
+	})
+	return nil
+}
+
+// handleSystemPauseStatusEvent fans an authoritative global pause/resume progress snapshot out to
+// WebSocket subscribers as a system_pause_changed frame.
+func (h *WSHub) handleSystemPauseStatusEvent(topic, trimmed string) error {
+	if !json.Valid([]byte(trimmed)) {
+		return fmt.Errorf("server: decode system pause event on %q: invalid json", topic)
+	}
+	ts := time.Now().UTC()
+	var meta struct {
+		UpdatedAt time.Time `json:"updated_at"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &meta); err == nil && !meta.UpdatedAt.IsZero() {
+		ts = meta.UpdatedAt.UTC()
+	}
+	h.Publish(WSEvent{
+		Topic:     topic,
+		Type:      "system_pause_changed",
 		Timestamp: ts,
 		Payload:   json.RawMessage(trimmed),
 	})
@@ -664,6 +689,11 @@ func (s *Server) pubSubSubscriptions() []pubSubSubscription {
 		// design and never shares the node log topic.
 		{topic: runner.SidecarEventsTopic, route: "/pubsub/sofa-node-sidecar", handle: func(ctx context.Context, e *common.TopicEvent) (bool, error) {
 			return false, s.HandlePubSubEvent(ctx, runner.SidecarEventsTopic, e.RawData)
+		}},
+		// Authoritative global pause/resume progress broadcast by OperatorActor so connected
+		// dashboards converge on background target outcomes without a manual reload.
+		{topic: run.DefaultSystemEventsTopic, route: "/pubsub/sofa-system-events", handle: func(ctx context.Context, e *common.TopicEvent) (bool, error) {
+			return false, s.HandlePubSubEvent(ctx, run.DefaultSystemEventsTopic, e.RawData)
 		}},
 		{topic: task.TopicTaskLogs, route: "/pubsub/nib-task-logs", handle: func(ctx context.Context, e *common.TopicEvent) (bool, error) {
 			return false, s.HandlePubSubEvent(ctx, task.TopicTaskLogs, e.RawData)

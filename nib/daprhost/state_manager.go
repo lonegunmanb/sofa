@@ -239,22 +239,11 @@ func (s *cachedStateManager) Flush(_ context.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	for stateName, entry := range s.entries {
-		if entry.kind == opRemove {
-			delete(s.entries, stateName)
-			s.absent[stateName] = struct{}{}
-			continue
-		}
-		if entry.kind == opAdd && len(entry.rawBytes) == 0 {
-			// A never-fetched key staged only through Set has no durable bytes. Drop it
-			// entirely and never record it as absent: a direct Set may not have consulted
-			// remote state, so the next read must still perform the cold fetch.
-			delete(s.entries, stateName)
-			continue
-		}
-		entry.kind = opNone
-		entry.value = nil
-	}
+	// A failed Save is ambiguous: the transaction may have committed remotely before the
+	// error surfaced. Drop both staged writes and cached bytes/absence markers so the next
+	// read refetches authoritative remote state instead of resurrecting stale or failed data.
+	clear(s.entries)
+	clear(s.absent)
 }
 
 // stagedSnapshot exposes the pending change kind per key for tests.

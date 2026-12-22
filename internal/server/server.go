@@ -415,6 +415,9 @@ func (s *Server) mountAuthedRunRoutes(authed chi.Router) {
 	authed.Get("/runs/{run_id}", s.handleGetRun)
 	authed.Post("/runs/{run_id}/pause", s.handlePauseRun)
 	authed.Post("/runs/{run_id}/resume", s.handleResumeRun)
+	authed.Get("/system/pause", s.handleGetSystemPause)
+	authed.Post("/system/pause", s.handleSystemPause)
+	authed.Post("/system/resume", s.handleSystemResume)
 	authed.Delete("/runs/{run_id}", s.handleDeleteRun)
 	authed.Post("/runs/{run_id}/artifacts/{artifact_id}/preview-ticket", s.handleMintPreviewTicket)
 }

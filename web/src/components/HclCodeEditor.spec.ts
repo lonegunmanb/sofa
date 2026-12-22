@@ -9,7 +9,7 @@ import {
 } from '@codemirror/autocomplete'
 import { undo, undoDepth } from '@codemirror/commands'
 import { Transaction } from '@codemirror/state'
-import { foldCode, foldable, unfoldCode } from '@codemirror/language'
+import { foldCode, foldable, forceParsing, unfoldCode } from '@codemirror/language'
 import type { EditorView } from '@codemirror/view'
 import HclCodeEditor from './HclCodeEditor.vue'
 
@@ -420,6 +420,9 @@ describe('HclCodeEditor code affordances', () => {
     await flushPromises()
     const view = expose(wrapper).view as EditorView
     const opener = view.state.doc.line(1)
+
+    // The initial parse has a 20ms budget; finish it deterministically before checking folds.
+    expect(forceParsing(view, view.state.doc.length, 1000)).toBe(true)
 
     // Folding comes from the HCL grammar's own block ranges, not from a generic heuristic.
     expect(foldable(view.state, opener.from, opener.to)).not.toBeNull()

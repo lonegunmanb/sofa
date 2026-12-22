@@ -56,6 +56,62 @@ func (b *miniBackend) ResumeRun(ctx context.Context, _ string) (*run.ResumeRunRe
 	return b.runActor.ResumeRun(ctx, &run.ResumeRunReq{})
 }
 
+func (b *miniBackend) GetSystemPauseStatus(ctx context.Context) (*run.SystemPauseResp, error) {
+	st, err := b.GetRunState(ctx, "")
+	if err != nil {
+		return &run.SystemPauseResp{}, nil //nolint:nilerr // the example run may not exist yet
+	}
+	resp := &run.SystemPauseResp{}
+	if st != nil && st.ManualPaused {
+		if st.PauseSource == run.PauseSourceGlobal {
+			resp.Paused = true
+			resp.GlobalPausedCount = 1
+		} else {
+			resp.ManualPausedCount = 1
+		}
+	}
+	return resp, nil
+}
+
+func (b *miniBackend) SystemPause(ctx context.Context, req *run.SystemPauseReq) (*run.SystemPauseResp, error) {
+	if req == nil {
+		req = &run.SystemPauseReq{}
+	}
+	pauseReq := &run.PauseRunReq{
+		GraceSeconds: req.GraceSeconds,
+		Immediate:    req.Immediate,
+		PauseSource:  run.PauseSourceGlobal,
+	}
+	paused, err := b.runActor.PauseRun(ctx, pauseReq)
+	if err != nil {
+		return nil, err
+	}
+	resp := &run.SystemPauseResp{Paused: true, Reason: req.Reason}
+	if paused != nil && paused.Skipped {
+		resp.GlobalPausedCount = 0
+		resp.ManualPausedCount = 1
+		return resp, nil
+	}
+	resp.GlobalPausedCount = 1
+	if paused != nil {
+		resp.AffectedRunIDs = []string{paused.RunID}
+	}
+	return resp, nil
+}
+
+func (b *miniBackend) SystemResume(ctx context.Context, _ *run.SystemResumeReq) (*run.SystemPauseResp, error) {
+	resumed, err := b.runActor.ResumeRun(ctx, &run.ResumeRunReq{Source: run.PauseSourceGlobal})
+	if err != nil {
+		return nil, err
+	}
+	resp := &run.SystemPauseResp{}
+	if resumed != nil && !resumed.Skipped {
+		resp.ResumedRunIDs = []string{resumed.RunID}
+		resp.AffectedRunIDs = []string{resumed.RunID}
+	}
+	return resp, nil
+}
+
 func (b *miniBackend) DeleteRun(ctx context.Context, _ string, noWait bool) (*run.DeleteRunResp, error) {
 	return b.runActor.DeleteRun(ctx, &run.DeleteRunReq{NoWait: noWait})
 }

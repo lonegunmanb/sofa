@@ -59,6 +59,9 @@ type Service interface {
 	MCPForkRun(ctx context.Context, q ForkRunQuery) (*ForkRunResult, error)
 	MCPPauseRun(ctx context.Context, q RunLifecycleQuery) (*RunLifecycleResult, error)
 	MCPResumeRun(ctx context.Context, q RunLifecycleQuery) (*RunLifecycleResult, error)
+	MCPSystemPauseStatus(ctx context.Context) (*run.SystemPauseResp, error)
+	MCPSystemPause(ctx context.Context, q SystemPauseQuery) (*run.SystemPauseResp, error)
+	MCPSystemResume(ctx context.Context) (*run.SystemPauseResp, error)
 	MCPDeleteRun(ctx context.Context, q RunLifecycleQuery) (*RunLifecycleResult, error)
 	MCPRerunNode(ctx context.Context, q RerunNodeQuery) (*RerunNodeResult, error)
 	MCPDivergeNode(ctx context.Context, q DivergeNodeQuery) (*DivergeNodeResult, error)
@@ -108,6 +111,14 @@ type ForkRunResult struct {
 	Namespace  string        `json:"namespace,omitempty"`
 	Status     run.RunStatus `json:"status,omitempty"`
 	PlanSHA256 string        `json:"plan_sha256,omitempty"`
+}
+
+// SystemPauseQuery requests a global system pause. GraceSeconds and Immediate are mutually exclusive.
+type SystemPauseQuery struct {
+	Reason       string         `json:"reason,omitempty"`
+	GraceSeconds *int           `json:"grace_seconds,omitempty"`
+	Immediate    bool           `json:"immediate,omitempty"`
+	Caller       CallerIdentity `json:"caller,omitempty"`
 }
 
 // RunLifecycleQuery addresses one pause/resume/delete operation. GraceSeconds and Immediate are only

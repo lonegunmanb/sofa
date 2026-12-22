@@ -259,7 +259,7 @@ func TestSubstrateCooperativePauseAndResume(t *testing.T) {
 	assert.False(t, a.settlePausedRunLocked(context.Background(), st))
 	assert.Equal(t, RunStatusPaused, st.Status)
 	assert.False(t, st.ForcePause)
-	require.Empty(t, a.applyResumeReducerLocked(st))
+	require.Empty(t, a.applyResumeReducerLockedWithMode(st, false))
 	assert.False(t, st.ManualPaused)
 	assert.Equal(t, RunStatusRunning, st.Status)
 	assert.Equal(t, StatusPending, st.Nodes["worker.first"].Status)

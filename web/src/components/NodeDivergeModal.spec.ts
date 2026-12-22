@@ -108,7 +108,10 @@ function controllableViewport(initialNarrow: boolean) {
       media: query,
       onchange: null,
       addEventListener: (type: string, handler: (event: MediaQueryListEvent) => void) => {
-        if (type === 'change') listeners.push(handler)
+        // Only drive the component's breakpoint query. CodeMirror also registers a `change`
+        // listener on `matchMedia("print")`; firing it runs its print handler, which schedules a
+        // 500ms re-measure timer that survives unmount and fires after jsdom teardown.
+        if (type === 'change' && query === '(max-width: 767px)') listeners.push(handler)
       },
       removeEventListener: (type: string, handler: (event: MediaQueryListEvent) => void) => {
         const index = listeners.indexOf(handler)
