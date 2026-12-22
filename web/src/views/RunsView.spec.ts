@@ -269,6 +269,79 @@ describe('RunsView pause and resume', () => {
     wrapper.unmount()
   })
 
+  it('flips a PAUSING row to PAUSED immediately on a WebSocket run_status frame', async () => {
+    const wrapper = await mountView([runSummary({ run_id: 'run-pausing', status: 'PAUSING' })])
+
+    const handler = apiMocks.connectWS.mock.calls[0][1] as (ev: {
+      topic: string
+      type?: string
+      run_id?: string
+      timestamp: string
+      payload: Record<string, unknown>
+    }) => void
+    handler({
+      topic: 'sofa.run.events',
+      type: 'run_status:PAUSED',
+      run_id: 'run-pausing',
+      timestamp: '2026-12-10T00:01:00Z',
+      payload: {
+        run_id: 'run-pausing',
+        namespace: 'default',
+        status: 'PAUSED',
+        updated_at: '2026-12-10T00:01:00Z'
+      }
+    })
+    await flushPromises()
+
+    expect(wrapper.find('.status-PAUSED').text()).toBe('PAUSED')
+    expect(wrapper.find('.status-PAUSING').exists()).toBe(false)
+    expect(apiMocks.listRuns).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('ignores a delayed older WebSocket frame and still refreshes the authoritative list', async () => {
+    vi.useFakeTimers()
+    try {
+      const wrapper = await mountView([
+        runSummary({
+          run_id: 'run-paused',
+          status: 'PAUSED',
+          updated_at: '2026-12-10T00:02:00Z'
+        })
+      ])
+
+      const handler = apiMocks.connectWS.mock.calls[0][1] as (ev: {
+        topic: string
+        type?: string
+        run_id?: string
+        timestamp: string
+        payload: Record<string, unknown>
+      }) => void
+      handler({
+        topic: 'sofa.run.events',
+        type: 'run_status:PAUSING',
+        run_id: 'run-paused',
+        timestamp: '2026-12-10T00:01:00Z',
+        payload: {
+          run_id: 'run-paused',
+          namespace: 'default',
+          status: 'PAUSING',
+          updated_at: '2026-12-10T00:01:00Z'
+        }
+      })
+      await flushPromises()
+
+      expect(wrapper.find('.status-PAUSED').text()).toBe('PAUSED')
+      expect(wrapper.find('.status-PAUSING').exists()).toBe(false)
+      await vi.advanceTimersByTimeAsync(1000)
+      await flushPromises()
+      expect(apiMocks.listRuns.mock.calls.length).toBeGreaterThanOrEqual(2)
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('Pause buttons are gated by status', async () => {
     const wrapper = await mountView([
       runSummary({ run_id: 'run-pending', status: 'PENDING' }),

@@ -879,7 +879,10 @@ func (a *RunActor) settleAfterStepResult(ctx context.Context, st persistedRunSta
 	// PauseRun(planned) parks the run in PAUSING while chain steps are in flight; the last
 	// callback settles it into PAUSED.
 	if (st.ManualPaused || st.Status == RunStatusPausing) && !hasInFlightExecution(&st) {
-		st.Status = RunStatusPaused
+		if st.Status != RunStatusPaused {
+			st.Status = RunStatusPaused
+			markPausedProjectionPending(&st)
+		}
 	}
 	mirrorReq := afterStepsMirrorOf(rec)
 	hostRecCopy := snapshotNodeState(rec)
