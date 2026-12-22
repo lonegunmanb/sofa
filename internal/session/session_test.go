@@ -771,8 +771,8 @@ func TestQCLedger_CrossRoundAntiAmnesiaAndSnapshotRestore(t *testing.T) {
 
 		openOut, err := callHostTool(ctx, s.cfg, "q2", "sofa_qc_open_issues", map[string]any{
 			"issues": []map[string]any{
-				{"criterion": "tests", "code": "missing_test", "message": "Add unit test for edge case", "realistic_trigger": "A production caller hits the edge case without regression coverage.", "repro_snippet": "func TestEdgeCase(t *testing.T) { collide() }"},
-				{"criterion": "security", "code": "secret_leak", "message": "Remove API key literal", "realistic_trigger": "A production caller reads the literal secret from the configured path.", "repro_snippet": "const apiKey = \"sk-live-123\""},
+				{"criterion": "tests", "code": "missing_test", "message": "Add unit test for edge case", "realistic_trigger": "A production caller hits the edge case without regression coverage.", "repro_snippet": "func TestEdgeCase(t *testing.T) { collide() }", "repair_hint": "Add TestEdgeCase covering collide() and run it to green."},
+				{"criterion": "security", "code": "secret_leak", "message": "Remove API key literal", "realistic_trigger": "A production caller reads the literal secret from the configured path.", "repro_snippet": "const apiKey = \"sk-live-123\"", "repair_hint": "Read the API key from configuration instead of the literal, keeping the literal out of source."},
 			},
 		})
 		require.NoError(t, err)
@@ -876,6 +876,7 @@ func TestQCLedger_CrossRoundAntiAmnesiaAndSnapshotRestore(t *testing.T) {
 		Message:          "extra check",
 		RealisticTrigger: "A production caller hits the follow-up branch.",
 		ReproSnippet:     "collide(); collide()",
+		RepairHint:       "Make collide() idempotent when called twice with the same input.",
 	}})
 	require.NoError(t, err)
 	require.Len(t, nextOpened, 1)
@@ -1122,7 +1123,7 @@ func TestAdditionalEdgeCases_RequestDecision_RunawayCheckpoint_And_QCErrors(t *t
 	t.Run("QCLedger rejects duplicate, unknown, already-resolved IDs and blank evidence", func(t *testing.T) {
 		ledger, err := session.NewQCLedger(map[string]string{"tests": "unit tests"})
 		require.NoError(t, err)
-		opened, err := ledger.OpenIssues([]session.QCIssueInput{{Criterion: "tests", Code: "c1", Message: "m1", RealisticTrigger: "A production caller hits the unguarded path.", ReproSnippet: "collide()"}})
+		opened, err := ledger.OpenIssues([]session.QCIssueInput{{Criterion: "tests", Code: "c1", Message: "m1", RealisticTrigger: "A production caller hits the unguarded path.", ReproSnippet: "collide()", RepairHint: "Guard collide() against nil input and return a typed error."}})
 		require.NoError(t, err)
 		require.Equal(t, "QC-001", opened[0].ID)
 

@@ -59,6 +59,7 @@ func TestQCVerdictPromptContract_BlockerOnly(t *testing.T) {
 					"message":           "Job is dropped",
 					"realistic_trigger": "A queued job with an empty payload reaches the dispatcher.",
 					"repro_snippet":     "dispatch(Job{Payload: nil})",
+					"repair_hint":       "Reject a nil payload before dispatch and cover Job{Payload: nil} with a regression test.",
 				},
 			},
 			wantOpen:           2,

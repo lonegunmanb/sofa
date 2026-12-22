@@ -120,11 +120,28 @@ func (r *WorkerRunner) runReviseTriageGate(ctx context.Context, st *runState, qc
 }
 
 func (r *WorkerRunner) completeReviseTriageBatches(ctx context.Context, st *runState, cfg reviseTriageGateConfig, blockers []session.QCIssue) (ReviseTriageAssessment, error) {
-	batches := partitionReviseTriageIssueBatches(blockers)
+	redactor := SecretRedactorFromContext(ctx)
+	scrubbed := make([]session.QCIssue, 0, len(blockers))
+	for _, blocker := range blockers {
+		scrubbed = append(scrubbed, scrubIssueForTriage(blocker, redactor))
+	}
+	rawWritablePaths := st.req.Worker.WritablePaths
+	writablePaths := scrubReviseTriageWritablePaths(redactor, rawWritablePaths)
+	roots := reviseTriageScopeRoots(st)
+	projected := projectReviseTriageIssuesForPrompt(blockers, scrubbed, rawWritablePaths, roots)
+	batches := partitionReviseTriageIssueBatchesProjected(blockers, projected)
+	scrubbedByID := make(map[string]session.QCIssue, len(scrubbed))
+	for _, issue := range scrubbed {
+		scrubbedByID[issue.ID] = issue
+	}
 	combined := ReviseTriageAssessment{Decisions: make([]ReviseTriageDecision, 0, len(blockers))}
 	for _, batch := range batches {
 		if err := ctx.Err(); err != nil {
 			return ReviseTriageAssessment{}, err
+		}
+		scrubbedBatch := make([]session.QCIssue, 0, len(batch.issues))
+		for _, issue := range batch.issues {
+			scrubbedBatch = append(scrubbedBatch, scrubbedByID[issue.ID])
 		}
 		assessment, err := r.deps.ReviseTriage.Complete(ctx, ReviseTriageRequest{
 			Provider:        cfg.provider,
@@ -133,12 +150,18 @@ func (r *WorkerRunner) completeReviseTriageBatches(ctx context.Context, st *runS
 			MaxOutputTokens: cfg.settings.MaxOutputTokens,
 			Timeout:         cfg.timeout,
 			LookupEnv:       st.cfg.lookupEnv,
-			Input:           r.buildReviseTriageInput(ctx, st, cfg, batch),
+			Input: r.buildReviseTriageInput(ctx, st, cfg, reviseTriageInputBuild{
+				gitDiffIssues:  batch.issues,
+				scrubbedIssues: scrubbedBatch,
+				promptIssues:   batch.projected,
+				writablePaths:  writablePaths,
+				roots:          roots,
+			}),
 		})
 		if err != nil {
 			return ReviseTriageAssessment{}, err
 		}
-		if _, valid := validateReviseTriageAssessment(assessment, batch); !valid {
+		if _, valid := validateReviseTriageAssessment(assessment, batch.issues); !valid {
 			return ReviseTriageAssessment{}, errReviseTriageInvalidAssessment
 		}
 		combined.Decisions = append(combined.Decisions, assessment.Decisions...)
@@ -257,15 +280,22 @@ func (s *runState) syncPedanticCircuitStateFromLedger() {
 	}
 }
 
-func (r *WorkerRunner) buildReviseTriageInput(ctx context.Context, st *runState, cfg reviseTriageGateConfig, blockers []session.QCIssue) ReviseTriagePromptInput {
+type reviseTriageInputBuild struct {
+	gitDiffIssues  []session.QCIssue
+	scrubbedIssues []session.QCIssue
+	promptIssues   []reviseTriagePromptIssue
+	writablePaths  []string
+	roots          session.PathScopeRoots
+}
+
+// buildReviseTriageInput renders one triage request from blockers and writable paths that
+// have already been scrubbed, so batch budgeting and the rendered projection stay identical.
+// Targeted Git diff selection uses the original issues while Issues carries the scrubbed view.
+func (r *WorkerRunner) buildReviseTriageInput(ctx context.Context, st *runState, cfg reviseTriageGateConfig, in reviseTriageInputBuild) ReviseTriagePromptInput {
 	redactor := SecretRedactorFromContext(ctx)
 	priorQCRounds := ""
 	if st.qcRound >= 2 {
 		priorQCRounds = capReviseTriageField(redactor, formatPriorQCRoundsForTriage(st.qcLedger, st.qcRound, redactor), reviseTriagePriorQCRoundsMaxBytes)
-	}
-	issues := make([]session.QCIssue, 0, len(blockers))
-	for _, blocker := range blockers {
-		issues = append(issues, scrubIssueForTriage(blocker, redactor))
 	}
 	return ReviseTriagePromptInput{
 		Round:                 st.qcRound,
@@ -274,12 +304,16 @@ func (r *WorkerRunner) buildReviseTriageInput(ctx context.Context, st *runState,
 		QCCriteria:            cloneReviseTriageCriteria(st.qcCriteria),
 		GatekeeperSummary:     formatGatekeeperPassSummary(st.gatekeeperResults),
 		WorkerSummary:         scrubReviseTriageField(redactor, collectReviseTriageWorkerSummary(st)),
-		GitDiffSummary:        scrubReviseTriageField(redactor, r.collectReviseTriageGitDiff(ctx, st, blockers)),
+		GitDiffSummary:        scrubReviseTriageField(redactor, r.collectReviseTriageGitDiff(ctx, st, in.gitDiffIssues)),
 		PriorHumanDecisions:   scrubReviseTriageField(redactor, collectReviseTriagePriorHumanDecisions(st)),
 		PriorQCRounds:         priorQCRounds,
 		OperatorGuidance:      capReviseTriageField(redactor, cfg.settings.Guidance, reviseTriageOperatorGuidanceMaxBytes),
 		OperatorBoardMessages: r.collectReviseTriageOperatorBoardMessages(ctx, st, redactor),
-		Issues:                issues,
+		WritablePaths:         in.writablePaths,
+		WorkspaceRoot:         in.roots.WorkspaceRoot,
+		ArtifactsRoot:         in.roots.ArtifactsRoot,
+		Issues:                in.scrubbedIssues,
+		promptIssues:          in.promptIssues,
 	}
 }
 
@@ -478,7 +512,13 @@ func reviseTriageIssuePaths(issues []session.QCIssue) []string {
 	seen := make(map[string]struct{}, len(issues))
 	paths := make([]string, 0, len(issues))
 	for _, issue := range issues {
-		path := strings.TrimSpace(issue.Path)
+		path := strings.TrimSpace(issue.CanonicalPath)
+		if path == session.QCCanonicalArtifactsTarget || strings.HasPrefix(path, session.QCCanonicalArtifactsTarget+"/") {
+			continue
+		}
+		if path == "" {
+			path = strings.TrimSpace(issue.Path)
+		}
 		if path == "" {
 			continue
 		}

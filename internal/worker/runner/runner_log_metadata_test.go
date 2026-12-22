@@ -258,6 +258,7 @@ func TestWorkerRunnerAttributesReworkRoundsAndExplicitQCModel(t *testing.T) {
 								"message":           "handle empty input",
 								"realistic_trigger": "A production caller passes empty input.",
 								"repro_snippet":     "Handle(Request{Payload: []byte{}})",
+								"repair_hint":       "Reject an empty payload before Handle dereferences it and cover it with a regression test.",
 							}},
 						})
 						invokeToolMustOK(t, cfg, session.ToolSofaQCSubmitVerdict, map[string]any{

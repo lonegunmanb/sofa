@@ -24,6 +24,7 @@ func TestWorkerRunnerFreshQCCarriesBindingTriageRulings(t *testing.T) {
 			Severity:         session.QCSeverityBlocker,
 			RealisticTrigger: "A reviewer opens an unused style helper.",
 			ReproSnippet:     "func unusedStyleHelper() {}",
+			RepairHint:       "Remove or document the unused style helper so the file has no dead code.",
 		}})
 		require.NoError(t, err)
 		require.Len(t, opened, 1)

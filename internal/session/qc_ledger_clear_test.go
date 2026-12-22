@@ -26,6 +26,7 @@ func TestClearQCLedgerArbitrationStatePreservesHistoryAndNextSeq(t *testing.T) {
 		Severity:         session.QCSeverityBlocker,
 		RealisticTrigger: "A production request with an empty payload reaches the unguarded path.",
 		ReproSnippet:     "handle(Request{Payload: nil})",
+		RepairHint:       "Return a validation error for a nil payload before handle dereferences it.",
 	}})
 	require.NoError(t, err)
 	require.Len(t, opened, 1)

@@ -176,6 +176,7 @@ func newV3PriorRoundsLedger(t *testing.T, secret string, extraRound1 int) (*sess
 		Path:             "docs/triage.md",
 		RealisticTrigger: "operator reads documentation",
 		ReproSnippet:     "sofa triage --help # wording is unclear",
+		RepairHint:       "Clarify the triage help wording so the documented behavior is unambiguous.",
 	})
 	for i := 0; i < extraRound1; i++ {
 		inputs = append(inputs, session.QCIssueInput{
@@ -186,6 +187,7 @@ func newV3PriorRoundsLedger(t *testing.T, secret string, extraRound1 int) (*sess
 			Path:             fmt.Sprintf("scripts/doc_%02d.md", i),
 			RealisticTrigger: "developer runs local helper",
 			ReproSnippet:     fmt.Sprintf("bash scripts/doc_%02d.sh", i),
+			RepairHint:       fmt.Sprintf("Document the local helper script_%02d usage so its expected output is clear.", i),
 		})
 	}
 	inputs = append(inputs, session.QCIssueInput{
@@ -196,6 +198,7 @@ func newV3PriorRoundsLedger(t *testing.T, secret string, extraRound1 int) (*sess
 		Path:             "internal/runtime/handler.go",
 		RealisticTrigger: "production request hits a nil payload",
 		ReproSnippet:     "Handle(Request{Payload: nil})",
+		RepairHint:       "Reject a nil payload before Handle dereferences it and add a regression test.",
 	})
 	opened, err := ledger.OpenIssues(inputs)
 	require.NoError(t, err)
@@ -214,6 +217,7 @@ func newV3PriorRoundsLedger(t *testing.T, secret string, extraRound1 int) (*sess
 		Path:             "scripts/install.sh",
 		RealisticTrigger: "installer runs with an unexpected path",
 		ReproSnippet:     "bash scripts/install.sh /unexpected/path",
+		RepairHint:       "Validate the install target path in scripts/install.sh and fail with a clear error.",
 	}})
 	require.NoError(t, err)
 	require.Len(t, round2, 1)
@@ -441,6 +445,7 @@ func TestReviseTriagePhase_PriorRoundsHistoryAsOfRoundAndLegacySnapshot(t *testi
 			Path:             "docs/a.md",
 			RealisticTrigger: "reader opens the documentation",
 			ReproSnippet:     "cat docs/a.md # doc wording is wordy",
+			RepairHint:       "Tighten the docs/a.md wording so the documented contract is concise and accurate.",
 		},
 		{
 			Criterion:        "quality",
@@ -450,6 +455,7 @@ func TestReviseTriagePhase_PriorRoundsHistoryAsOfRoundAndLegacySnapshot(t *testi
 			Path:             "internal/a.go",
 			RealisticTrigger: "caller passes a nil payload",
 			ReproSnippet:     "Call(Input{Payload: nil})",
+			RepairHint:       "Reject a nil payload in Call and return a typed error.",
 		},
 	})
 	require.NoError(t, err)
@@ -467,6 +473,7 @@ func TestReviseTriagePhase_PriorRoundsHistoryAsOfRoundAndLegacySnapshot(t *testi
 		Path:             "internal/b.go",
 		RealisticTrigger: "caller passes an empty payload",
 		ReproSnippet:     "Call(Input{Payload: []byte{}})",
+		RepairHint:       "Reject an empty payload in Call and return a validation error.",
 	}})
 	require.NoError(t, err)
 	require.Len(t, round2, 1)
@@ -523,6 +530,7 @@ func TestReviseTriagePhase_PriorRoundsScrubsCredentialSpanningSummaryBoundary(t 
 		Path:             "internal/handler.go",
 		RealisticTrigger: "A production request hits the handler.",
 		ReproSnippet:     "Handle(Request{Payload: nil})",
+		RepairHint:       "Reject a nil payload before Handle dereferences it.",
 	}})
 	require.NoError(t, err)
 	require.Len(t, opened, 1)

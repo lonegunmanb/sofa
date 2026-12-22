@@ -61,6 +61,7 @@ func openNewBlockerRound(t *testing.T, ledger *session.QCLedger, st *runState, r
 			Severity:         session.QCSeverityBlocker,
 			RealisticTrigger: "reviewer nitpicks",
 			ReproSnippet:     "repro: pedantic counterexample for " + code,
+			RepairHint:       "Satisfy the reported invariant for " + code + " and add a regression test.",
 		})
 	}
 	_, err := ledger.OpenIssues(inputs)

@@ -1566,7 +1566,14 @@ func buildQCPrompt(redactor *redact.Redactor, explicit string, round int, criter
 		if len(blockers) > 0 {
 			b.WriteString("\nPreviously opened unresolved issues (verify and close via sofa_qc_resolve_issues if fixed):\n")
 			for _, iss := range blockers {
-				fmt.Fprintf(&b, "- %s [%s/%s]: %s\n", iss.ID, iss.Criterion, iss.Code, iss.Message)
+				fmt.Fprintf(&b, "- %s [%s/%s]: %s", iss.ID, iss.Criterion, iss.Code, iss.Message)
+				if iss.RepairHint != "" {
+					fmt.Fprintf(&b, " — repair_hint: %s", iss.RepairHint)
+				}
+				b.WriteByte('\n')
+			}
+			if round >= 2 {
+				fmt.Fprintf(&b, "\nFor every blocker that is still not fixed, call %s to update its repair_hint with the exact per-issue residual gap so the next Work round receives a per-issue directive.\n", session.ToolSofaQCUpdateIssueHint)
 			}
 		}
 		if len(informational) > 0 {
@@ -1581,8 +1588,8 @@ func buildQCPrompt(redactor *redact.Redactor, explicit string, round int, criter
 			b.WriteString("\n")
 		}
 	}
-	fmt.Fprintf(&b, "\nInspect frozen /workspace and /.sofa/artifacts, use %s to inspect the ledger, %s / %s as needed, and finish with %s.",
-		toolSofaQCListIssues, session.ToolSofaQCOpenIssues, session.ToolSofaQCResolveIssues, session.ToolSofaQCSubmitVerdict)
+	fmt.Fprintf(&b, "\nInspect frozen /workspace and /.sofa/artifacts, use %s to inspect the ledger, %s / %s / %s as needed, and finish with %s.",
+		toolSofaQCListIssues, session.ToolSofaQCOpenIssues, session.ToolSofaQCUpdateIssueHint, session.ToolSofaQCResolveIssues, session.ToolSofaQCSubmitVerdict)
 	return strings.TrimSpace(b.String())
 }
 

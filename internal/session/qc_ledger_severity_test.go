@@ -25,6 +25,7 @@ func TestQCLedgerSeverityControlsVerdictsAndDowngrade(t *testing.T) {
 			Severity:         session.QCSeverityBlocker,
 			RealisticTrigger: "A production request with an empty payload reaches this handler without the new unit test.",
 			ReproSnippet:     "handle(Request{Payload: nil})",
+			RepairHint:       "Add the missing nil-payload regression test so handle(Request{Payload: nil}) is covered and fails before the fix.",
 		},
 		{
 			Criterion: "docs",
@@ -76,6 +77,7 @@ func TestQCLedgerOmittedSeverityIsBlockerAndSuggestionOnlyPasses(t *testing.T) {
 		Message:          "legacy omitted severity",
 		RealisticTrigger: "A caller omitting the optional field reaches this branch.",
 		ReproSnippet:     "legacy()",
+		RepairHint:       "Make legacy() reject nil input and return a typed error.",
 	}})
 	require.NoError(t, err)
 	require.Equal(t, session.QCSeverityBlocker, opened[0].Severity)
@@ -109,6 +111,7 @@ func TestQCLedgerInvalidSeverityRejectsWholeBatchWithoutConsumingSequence(t *tes
 			Severity:         session.QCSeverityBlocker,
 			RealisticTrigger: "A production request reaches the unguarded branch.",
 			ReproSnippet:     "callUnguarded()",
+			RepairHint:       "Guard callUnguarded() so it returns an error instead of panicking.",
 		},
 		{
 			Criterion: "quality",
@@ -126,6 +129,7 @@ func TestQCLedgerInvalidSeverityRejectsWholeBatchWithoutConsumingSequence(t *tes
 		Message:          "The first committed issue must be QC-001.",
 		RealisticTrigger: "A production request reaches the unguarded branch.",
 		ReproSnippet:     "callUnguarded()",
+		RepairHint:       "Guard the unguarded branch so callUnguarded() returns an error instead of panicking.",
 	}})
 	require.NoError(t, err)
 	require.Equal(t, "QC-001", opened[0].ID)

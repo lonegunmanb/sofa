@@ -83,6 +83,7 @@ func TestReviseTriagePhase_RedactsReproSnippetBeforeComplete(t *testing.T) {
 		Severity:         session.QCSeverityBlocker,
 		RealisticTrigger: "caller sends a nil payload",
 		ReproSnippet:     "print(\"" + secret + "\")",
+		RepairHint:       "Print the redacted payload label instead of the private value.",
 	}})
 	require.NoError(t, err)
 
@@ -121,6 +122,7 @@ func TestWorkAndNegotiationPromptsOmitReproSnippetSecret(t *testing.T) {
 		Severity:         session.QCSeverityBlocker,
 		RealisticTrigger: "a production request logs the configured credential",
 		ReproSnippet:     "print(\"" + secret + "\")",
+		RepairHint:       "Read the credential from configuration and never render it in logs.",
 	}})
 	require.NoError(t, err)
 
@@ -158,6 +160,7 @@ func TestReviseTriagePhase_BatchesLargeIssueSetsWithoutDroppingRepros(t *testing
 			Evidence:         strings.Repeat("e", 520),
 			RealisticTrigger: strings.Repeat("t", 180),
 			ReproSnippet:     prefix + suffix + strings.Repeat("x", 700-len(prefix)-len(suffix)),
+			RepairHint:       "Validate the batched issue input and add a regression test.",
 		})
 	}
 	opened, err := ledger.OpenIssues(inputs)

@@ -50,6 +50,17 @@ func (l *qcListIssuesFakeLedger) OpenIssues([]QCIssueInput) ([]QCIssue, error) {
 	return nil, nil
 }
 
+func (l *qcListIssuesFakeLedger) UpdateIssueHint(id, repairHint string) (QCIssue, error) {
+	l.recordMutation("UpdateIssueHint")
+	for i := range l.all {
+		if l.all[i].ID == id {
+			l.all[i].RepairHint = repairHint
+			return l.all[i], nil
+		}
+	}
+	return QCIssue{}, fmt.Errorf("unknown issue id %q", id)
+}
+
 func (l *qcListIssuesFakeLedger) ResolveIssues([]string, string) ([]QCIssue, error) {
 	l.recordMutation("ResolveIssues")
 	return nil, nil
@@ -484,14 +495,14 @@ func TestQCListIssuesRegistrationRequiresLedger(t *testing.T) {
 	assert.NotContains(t, qcHandlers, ToolSofaQCListIssues)
 	assert.True(t, toolSpecPresent(qcSpecs, ToolSofaQCHandoff))
 	require.Contains(t, qcHandlers, ToolSofaQCHandoff)
-	assert.Len(t, qcSpecs, 4)
-	assert.Len(t, qcHandlers, 4)
+	assert.Len(t, qcSpecs, 5)
+	assert.Len(t, qcHandlers, 5)
 
 	qcSpecs, qcHandlers = QCProtocolTools(gates, ledger)
 	assert.True(t, toolSpecPresent(qcSpecs, ToolSofaQCListIssues))
 	require.Contains(t, qcHandlers, ToolSofaQCListIssues)
-	assert.Len(t, qcSpecs, 5)
-	assert.Len(t, qcHandlers, 5)
+	assert.Len(t, qcSpecs, 6)
+	assert.Len(t, qcHandlers, 6)
 }
 
 func TestRunWorkAndQCPhasesMountQCListIssues(t *testing.T) {

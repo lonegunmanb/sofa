@@ -27,6 +27,7 @@ const (
 
 	ToolSofaQCOpenIssues      = "sofa_qc_open_issues"
 	ToolSofaQCListIssues      = "sofa_qc_list_issues"
+	ToolSofaQCUpdateIssueHint = "sofa_qc_update_issue_hint"
 	ToolSofaQCResolveIssues   = "sofa_qc_resolve_issues"
 	ToolSofaQCSubmitVerdict   = "sofa_qc_submit_verdict"
 	ToolSofaQCHandoff         = "sofa_qc_handoff"
@@ -87,6 +88,23 @@ func (s *NegotiationTurnState) TurnDone() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.turnDone
+}
+
+// QCProtocolOptions configures the QC protocol host tools.
+type QCProtocolOptions struct {
+	// WritablePaths is the Worker's configured workspace-relative writable allowlist. When it
+	// is narrower than universal ["**"] (including an explicitly empty list), sofa_qc_open_issues
+	// rejects any blocker whose path lies outside the allowlist so QC does not demand edits the
+	// Worker is forbidden to make.
+	WritablePaths []string
+	// WorkspaceRoot is the absolute workspace root reported QC paths may reference (for example
+	// "/workspace" in containers or the host workspace directory). Empty falls back to
+	// "/workspace"; both roots are always recognized.
+	WorkspaceRoot string
+	// ArtifactsRoot is the absolute worker-writable artifacts root (for example
+	// "/.sofa/artifacts" in containers or the host artifacts directory). Empty falls back to
+	// "/.sofa/artifacts"; declared artifacts are worker-writable regardless of WritablePaths.
+	ArtifactsRoot string
 }
 
 // WorkProtocolOptions configures which Work protocol tools are mounted and how they validate.
@@ -282,11 +300,22 @@ func baseWorkProtocolTools(gates *GateController, opts WorkProtocolOptions) ([]r
 }
 
 func QCProtocolTools(gates *GateController, ledger QCLedger) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
+	return QCProtocolToolsWithOptions(gates, ledger, QCProtocolOptions{})
+}
+
+// QCProtocolToolsWithOptions builds HostToolSpecs and gated ToolHandlers for a QC audit
+// session, applying the configured writable_paths scope to blocker validation.
+func QCProtocolToolsWithOptions(gates *GateController, ledger QCLedger, opts QCProtocolOptions) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
 	specs := []runtime.HostToolSpec{
 		{
 			Name:                 ToolSofaQCOpenIssues,
-			Description:          "Open one or more concrete QC issues tied to declared criteria. Use blocker only for real engineering defects with a realistic production trigger; every blocker REQUIRES a non-empty repro_snippet (minimal repro code/input, or a 1-line factual evidence string for non-code blockers). Documentation, style, or minor non-blocking observations must use nit or suggestion. The host assigns sequential QC-xxx IDs.",
+			Description:          "Open one or more concrete QC issues tied to declared criteria. Use blocker only for real engineering defects with a realistic production trigger; every blocker REQUIRES a non-empty repro_snippet (minimal repro code/input, or a 1-line factual evidence string for non-code blockers) AND an actionable repair_hint stating (a) the verifiable closure condition and (b) one minimal viable fix without locking out equivalent or better implementations. When the worker has a non-universal writable_paths scope, any blocker whose path is outside writable_paths is rejected—file a nit or suggestion instead. Report paths as workspace-relative, absolute under the workspace root (resolved to workspace-relative before matching writable_paths), or under the worker-writable artifacts root (.sofa/artifacts or /.sofa/artifacts, always accepted); absolute paths outside those known roots are rejected. A blocker without path is accepted only for findings not tied to a single file (for file-backed findings include the repair target path so scope enforcement can check it). Documentation, style, or minor non-blocking observations must use nit or suggestion. The host assigns sequential QC-xxx IDs.",
 			ParametersJSONSchema: qcOpenIssuesSchemaJSON(),
+		},
+		{
+			Name:                 ToolSofaQCUpdateIssueHint,
+			Description:          "Update the actionable repair_hint on an existing open blocker (typically in Round 2+) to record the exact per-issue residual gap the Worker must close next round. The new repair_hint must state (a) the verifiable closure condition and (b) one minimal viable fix without locking out equivalent or better implementations; placeholder values are rejected. Does not resolve the issue or change its severity.",
+			ParametersJSONSchema: qcUpdateIssueHintSchemaJSON(),
 		},
 		{
 			Name:                 ToolSofaQCResolveIssues,
@@ -306,10 +335,11 @@ func QCProtocolTools(gates *GateController, ledger QCLedger) ([]runtime.HostTool
 		},
 	}
 	handlers := map[string]runtime.ToolHandler{
-		ToolSofaQCOpenIssues:    gates.WrapHostTool(ToolSofaQCOpenIssues, HostToolBusiness, "", qcOpenIssuesHandler(ledger)),
-		ToolSofaQCResolveIssues: gates.WrapHostTool(ToolSofaQCResolveIssues, HostToolBusiness, "", qcResolveIssuesHandler(ledger)),
-		ToolSofaQCSubmitVerdict: gates.WrapHostTool(ToolSofaQCSubmitVerdict, HostToolHandoff, "", qcSubmitVerdictHandler(gates, ledger)),
-		ToolSofaQCHandoff:       gates.WrapHostTool(ToolSofaQCHandoff, HostToolCheckpoint, "", qcHandoffHandler(gates)),
+		ToolSofaQCOpenIssues:      gates.WrapHostTool(ToolSofaQCOpenIssues, HostToolBusiness, "", qcOpenIssuesHandler(ledger, opts)),
+		ToolSofaQCUpdateIssueHint: gates.WrapHostTool(ToolSofaQCUpdateIssueHint, HostToolBusiness, "", qcUpdateIssueHintHandler(ledger)),
+		ToolSofaQCResolveIssues:   gates.WrapHostTool(ToolSofaQCResolveIssues, HostToolBusiness, "", qcResolveIssuesHandler(ledger)),
+		ToolSofaQCSubmitVerdict:   gates.WrapHostTool(ToolSofaQCSubmitVerdict, HostToolHandoff, "", qcSubmitVerdictHandler(gates, ledger)),
+		ToolSofaQCHandoff:         gates.WrapHostTool(ToolSofaQCHandoff, HostToolCheckpoint, "", qcHandoffHandler(gates)),
 	}
 	if ledger != nil {
 		specs = append(specs, qcListIssuesToolSpec())
@@ -806,7 +836,7 @@ func escalateHandler(gates *GateController, allowedFallbacks []string) runtime.T
 	}
 }
 
-func qcOpenIssuesHandler(ledger QCLedger) runtime.ToolHandler {
+func qcOpenIssuesHandler(ledger QCLedger, opts QCProtocolOptions) runtime.ToolHandler {
 	return func(_ context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
 		if ledger == nil {
 			msg := "qc ledger is not configured"
@@ -818,6 +848,15 @@ func qcOpenIssuesHandler(ledger QCLedger) runtime.ToolHandler {
 		if err := decodeStrictJSONObject(call.ArgumentsJSON, &req); err != nil {
 			return modelProtocolRejection(fmt.Sprintf("invalid %s arguments: %v", ToolSofaQCOpenIssues, err)), nil
 		}
+		if err := validateQCBlockerPathScope(req.Issues, opts); err != nil {
+			return modelProtocolRejection(err.Error()), nil
+		}
+		roots := PathScopeRoots{WorkspaceRoot: opts.WorkspaceRoot, ArtifactsRoot: opts.ArtifactsRoot}
+		for i := range req.Issues {
+			if canonical, ok := CanonicalQCPath(req.Issues[i].Path, roots); ok {
+				req.Issues[i].CanonicalPath = canonical
+			}
+		}
 		opened, err := ledger.OpenIssues(req.Issues)
 		if err != nil {
 			return modelProtocolRejection(err.Error()), nil
@@ -825,6 +864,64 @@ func qcOpenIssuesHandler(ledger QCLedger) runtime.ToolHandler {
 		return modelAcceptedJSON(map[string]any{
 			"accepted": true,
 			"issues":   opened,
+		}), nil
+	}
+}
+
+func validateQCBlockerPathScope(issues []QCIssueInput, opts QCProtocolOptions) error {
+	if WritablePathsUnrestricted(opts.WritablePaths) {
+		return nil
+	}
+	compacted := CompactWritablePaths(opts.WritablePaths)
+	roots := PathScopeRoots{WorkspaceRoot: opts.WorkspaceRoot, ArtifactsRoot: opts.ArtifactsRoot}
+	for i, issue := range issues {
+		severity := strings.TrimSpace(issue.Severity)
+		if severity != "" && severity != QCSeverityBlocker {
+			continue
+		}
+		rawPath := TrimPathLineSuffix(issue.Path)
+		if rawPath == "" {
+			continue
+		}
+		relPath, artifact, ok := ResolveQCPathScope(rawPath, roots)
+		if artifact {
+			continue
+		}
+		if ok && relPath != "" && PathWithinWritablePaths(compacted, relPath) {
+			continue
+		}
+		scope := strings.Join(compacted, ", ")
+		if scope == "" {
+			scope = "read-only (writable_paths is explicitly empty)"
+		}
+		if !ok {
+			return fmt.Errorf("issues[%d]: blocker path %q is outside the known workspace/artifact roots, so it cannot be matched against the Worker's writable_paths [%s]. Report the path as workspace-relative, under the absolute workspace root, or under the declared artifacts root; otherwise file a blocker only for a finding with an in-scope repair target and explain in repair_hint how to resolve it strictly within writable_paths (or file severity %q or %q)", i, rawPath, scope, QCSeverityNit, QCSeveritySuggestion)
+		}
+		return fmt.Errorf("issues[%d]: blocker path %q is outside the Worker's writable_paths [%s]. The Worker cannot modify files outside writable_paths, so a blocker that requires such edits is not actionable; file it as severity %q or %q instead (or point the blocker at an in-scope path and explain in repair_hint how to resolve it strictly within writable_paths). Declared artifacts under .sofa/artifacts or /.sofa/artifacts are always worker-writable", i, rawPath, scope, QCSeverityNit, QCSeveritySuggestion)
+	}
+	return nil
+}
+
+func qcUpdateIssueHintHandler(ledger QCLedger) runtime.ToolHandler {
+	return func(_ context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
+		if ledger == nil {
+			msg := "qc ledger is not configured"
+			return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: msg, HandlerError: msg}, nil
+		}
+		var req struct {
+			IssueID    string `json:"issue_id"`
+			RepairHint string `json:"repair_hint"`
+		}
+		if err := decodeStrictJSONObject(call.ArgumentsJSON, &req); err != nil {
+			return modelProtocolRejection(fmt.Sprintf("invalid %s arguments: %v", ToolSofaQCUpdateIssueHint, err)), nil
+		}
+		updated, err := ledger.UpdateIssueHint(req.IssueID, req.RepairHint)
+		if err != nil {
+			return modelProtocolRejection(err.Error()), nil
+		}
+		return modelAcceptedJSON(map[string]any{
+			"accepted": true,
+			"issue":    updated,
 		}), nil
 	}
 }
@@ -1609,16 +1706,23 @@ func qcOpenIssuesSchemaJSON() []byte {
 				"items": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"criterion":   map[string]any{"type": "string"},
-						"code":        map[string]any{"type": "string"},
-						"message":     map[string]any{"type": "string"},
-						"path":        map[string]any{"type": "string"},
-						"evidence":    map[string]any{"type": "string"},
-						"repair_hint": map[string]any{"type": "string"},
+						"criterion": map[string]any{"type": "string"},
+						"code":      map[string]any{"type": "string"},
+						"message":   map[string]any{"type": "string"},
+						"path": map[string]any{
+							"type":        "string",
+							"description": "Repair target path (optionally with :line). Use a workspace-relative path, an absolute path under the workspace root (resolved relative before writable_paths matching), or a path under worker-writable artifacts (.sofa/artifacts or /.sofa/artifacts, always accepted); absolute paths outside those known roots are rejected under restricted scope. Include a path for file-backed findings; omit only for findings not tied to a single file.",
+						},
+						"evidence": map[string]any{"type": "string"},
+						"repair_hint": map[string]any{
+							"type":        "string",
+							"maxLength":   1000,
+							"description": "Required when severity is blocker (including the default when severity is omitted): an actionable hint stating (a) the verifiable closure condition (what behavior or invariant closes the issue) and (b) one minimal viable fix, without locking out equivalent or better implementations. Optional for nit/suggestion. Placeholder-only values are rejected; values over 1000 bytes are rejected.",
+						},
 						"severity": map[string]any{
 							"type":        "string",
 							"enum":        []string{QCSeverityBlocker, QCSeverityNit, QCSeveritySuggestion},
-							"description": "Use blocker only for real engineering defects (logic or contract bugs, security/isolation invariant violations, missing tests, gate failures, or out-of-scope edits) that are reachable through a realistic production/caller/protocol contract; blocker REQUIRES a non-empty realistic_trigger and repro_snippet. Record non-blocking minor observations (e.g. minor shutdown latency, ephemeral temp files, style/wording) as nit or suggestion; open nits and suggestions do not block pass.",
+							"description": "Use blocker only for real engineering defects (logic or contract bugs, security/isolation invariant violations, missing tests, gate failures, or out-of-scope edits) that are reachable through a realistic production/caller/protocol contract; blocker REQUIRES a non-empty realistic_trigger, repro_snippet, and actionable repair_hint. Record non-blocking minor observations (e.g. minor shutdown latency, ephemeral temp files, style/wording) as nit or suggestion; open nits and suggestions do not block pass.",
 						},
 						"realistic_trigger": map[string]any{
 							"type":        "string",
@@ -1651,6 +1755,25 @@ func qcListIssuesSchemaJSON() []byte {
 				"description": "Filter issues by status: \"open\" (default) returns unresolved issues only; \"all\" returns both open and resolved issues.",
 			},
 		},
+		"additionalProperties": false,
+	})
+}
+
+func qcUpdateIssueHintSchemaJSON() []byte {
+	return mustMarshalSchema(map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"issue_id": map[string]any{
+				"type":        "string",
+				"description": "ID of the open blocker issue to update (for example QC-001).",
+			},
+			"repair_hint": map[string]any{
+				"type":        "string",
+				"maxLength":   1000,
+				"description": "Required: updated actionable repair hint stating (a) the verifiable closure condition and (b) one minimal viable fix without locking out equivalent or better implementations. Placeholder values are rejected; values over 1000 bytes are rejected.",
+			},
+		},
+		"required":             []string{"issue_id", "repair_hint"},
 		"additionalProperties": false,
 	})
 }

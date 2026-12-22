@@ -409,6 +409,11 @@ func qcOpenReviseOpener(t *testing.T, id string, issues []session.QCIssueInput) 
 							snippet = "trigger: " + trigger
 						}
 						item["repro_snippet"] = snippet
+						repairHint := issue.RepairHint
+						if repairHint == "" {
+							repairHint = "Close the reported issue and add a regression test covering the production path."
+						}
+						item["repair_hint"] = repairHint
 						payload = append(payload, item)
 					}
 					invokeToolMustOK(t, cfg, session.ToolSofaQCOpenIssues, map[string]any{"issues": payload})

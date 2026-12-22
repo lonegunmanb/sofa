@@ -111,7 +111,7 @@ func isExemptProtocolTool(toolName string) bool {
 	case ToolSofaCheckpoint, ToolSofaCompleteWork, ToolSofaRequestDecision,
 		ToolSofaPostMessage, ToolSofaPause, ToolSofaPauseForHuman, ToolSofaEscalate,
 		ToolSofaQCSubmitVerdict, ToolSofaQCHandoff, ToolSofaQCListIssues,
-		ToolSofaQCOpenIssues, ToolSofaQCResolveIssues, "sofa_qc_report_issue", ToolSofaQCRespondReview,
+		ToolSofaQCOpenIssues, ToolSofaQCUpdateIssueHint, ToolSofaQCResolveIssues, "sofa_qc_report_issue", ToolSofaQCRespondReview,
 		ToolSofaQCResolveDisputes, ArbitratorOpinionToolName:
 		return true
 	default:

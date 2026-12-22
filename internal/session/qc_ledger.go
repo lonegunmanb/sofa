@@ -32,6 +32,9 @@ const QCSeveritySuggestion = nibsession.QCSeveritySuggestion
 // every open issue before a stateless fresh QC starts.
 const QCSupersededByArbitrationReason = "superseded_by_arbitration"
 
+// QCCanonicalArtifactsTarget is the root-independent canonical repair target for artifact issues.
+const QCCanonicalArtifactsTarget = nibsession.QCCanonicalArtifactsTarget
+
 // QCIssueInput is the caller-supplied shape of a QC issue.
 //
 // Deprecated: use nib/session.QCIssueInput instead.
@@ -150,6 +153,10 @@ func (l *QCLedger) OpenIssues(inputs []QCIssueInput) ([]QCIssue, error) {
 		if err := validateQCIssueReproSnippet(i, severity, in.ReproSnippet); err != nil {
 			return nil, err
 		}
+		if err := validateQCIssueRepairHint(i, severity, in.RepairHint); err != nil {
+			return nil, err
+		}
+
 		if strings.TrimSpace(in.Code) == "" {
 			return nil, fmt.Errorf("issues[%d]: code is required", i)
 		}
@@ -169,6 +176,7 @@ func (l *QCLedger) OpenIssues(inputs []QCIssueInput) ([]QCIssue, error) {
 			Code:             strings.TrimSpace(in.Code),
 			Message:          strings.TrimSpace(in.Message),
 			Path:             strings.TrimSpace(in.Path),
+			CanonicalPath:    strings.TrimSpace(in.CanonicalPath),
 			Evidence:         strings.TrimSpace(in.Evidence),
 			RepairHint:       strings.TrimSpace(in.RepairHint),
 			Severity:         severity,
@@ -182,6 +190,46 @@ func (l *QCLedger) OpenIssues(inputs []QCIssueInput) ([]QCIssue, error) {
 		opened = append(opened, issue)
 	}
 	return opened, nil
+}
+
+// UpdateIssueHint replaces the actionable repair_hint on an unresolved blocker and records
+// an audit entry. QC uses it in Round 2+ to publish the per-issue residual gap the Worker
+// must close next round.
+func (l *QCLedger) UpdateIssueHint(id, repairHint string) (QCIssue, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return QCIssue{}, fmt.Errorf("issue id must not be empty")
+	}
+	hint := strings.TrimSpace(repairHint)
+	if len(hint) > qcRepairHintMaxBytes {
+		return QCIssue{}, fmt.Errorf("repair_hint must be at most %d bytes (got %d): state (a) the verifiable closure condition and (b) one minimal viable fix without locking out equivalent or better implementations", qcRepairHintMaxBytes, len(hint))
+	}
+	if hint == "" || isPlaceholderRepairHint(hint) {
+		return QCIssue{}, fmt.Errorf("repair_hint is required and must not be a placeholder: state (a) the verifiable closure condition (what behavior/invariant closes the issue) and (b) one minimal viable fix, without locking out equivalent or better implementations")
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ensureInit()
+
+	idx, ok := l.byID[id]
+	if !ok {
+		return QCIssue{}, fmt.Errorf("unknown issue id %q", id)
+	}
+	if l.history[idx].Resolved {
+		return QCIssue{}, fmt.Errorf("cannot update repair_hint on resolved issue %q", id)
+	}
+	if issueSeverity(l.history[idx]) != QCSeverityBlocker {
+		return QCIssue{}, fmt.Errorf("issue %q is not an open blocker", id)
+	}
+	l.history[idx].RepairHint = hint
+	l.history[idx].NegotiationHistory = append(l.history[idx].NegotiationHistory, QCNegotiationEntry{
+		Round:     l.currentRound,
+		Actor:     "qc",
+		Action:    "update_hint",
+		Rationale: hint,
+	})
+	return cloneQCIssue(l.history[idx]), nil
 }
 
 // ResolveIssues validates all issue IDs atomically and marks them resolved with evidence.
@@ -776,7 +824,43 @@ func (l *QCLedger) openBlockerIDsLocked() []string {
 const (
 	qcReproSnippetMaxBytes = 800
 	qcReproSnippetMaxLines = 15
+	qcRepairHintMaxBytes   = 1000
 )
+
+func validateQCIssueRepairHint(index int, severity, raw string) error {
+	hint := strings.TrimSpace(raw)
+	if hint != "" && len(hint) > qcRepairHintMaxBytes {
+		return fmt.Errorf("issues[%d]: repair_hint must be at most %d bytes (got %d): state (a) the verifiable closure condition and (b) one minimal viable fix without locking out equivalent or better implementations", index, qcRepairHintMaxBytes, len(hint))
+	}
+	if severity != QCSeverityBlocker {
+		return nil
+	}
+	if hint == "" || isPlaceholderRepairHint(hint) {
+		return fmt.Errorf("issues[%d]: repair_hint is required when severity is %q and must not be a placeholder: state (a) the verifiable closure condition (what behavior/invariant closes the issue) and (b) one minimal viable fix, without locking out equivalent or better implementations; or use severity %q or %q for a non-blocking observation", index, QCSeverityBlocker, QCSeverityNit, QCSeveritySuggestion)
+	}
+	return nil
+}
+
+func isPlaceholderRepairHint(hint string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(hint))
+	normalized = strings.Trim(normalized, " \t\r\n`\"'.,;:-_*<>()")
+	switch normalized {
+	case "", "n/a", "na", "none", "todo", "tbd", "placeholder", "xxx", "fixme", "unknown",
+		"sample", "example", "missing", "fix", "fixed", "fix it", "fix this",
+		"see above", "same as above", "as above",
+		"not applicable", "not-applicable", "does not apply", "not available",
+		"to be determined", "to be decided", "to be determined later", "to be confirmed", "tba", "tbc",
+		"pending", "pending determination", "not determined", "not yet determined", "not specified", "unspecified",
+		"no repair hint", "no hint", "no remediation", "no remediation hint",
+		"no fix", "no fix needed", "no change needed", "no action needed", "no action required",
+		"no guidance", "not provided", "none provided", "none given", "none needed", "not needed", "nothing",
+		"missing hint", "missing repair hint", "not sure", "will update", "will be updated",
+		"needs investigation", "needs more investigation", "unknown at this time":
+		return true
+	default:
+		return false
+	}
+}
 
 func validateQCIssueReproSnippet(index int, severity, raw string) error {
 	snippet := strings.TrimSpace(raw)
