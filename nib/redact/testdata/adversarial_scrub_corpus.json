@@ -1,0 +1,312 @@
+{
+  "version": 1,
+  "placeholder": "[redacted]",
+  "description": "Shared cross-language adversarial JSON/UTF-8 scrubbing corpus for Go, Python, and TypeScript SDKs. Each vector is executed with a literal secret scrubber that replaces every entry in secrets (longest-first) with placeholder. JSON serialization formatting may differ by language; invariants check valid UTF-8/JSON, verbatim number tokens, decoded value survival, and zero secret residue.",
+  "vectors": [
+    {
+      "id": "lone_surrogates_and_valid_pairs_json",
+      "description": "Lone surrogate escapes and valid surrogate pairs survive JSON scrubbing as valid UTF-8/JSON.",
+      "mode": "json",
+      "secrets": [
+        "sk-live-secret123456"
+      ],
+      "input": "{\"lone_high\":\"\\uD800\",\"lone_low\":\"\\uDFFF\",\"unpaired_high_with_tail\":\"\\uD800x\",\"unpaired_low_with_head\":\"y\\uDFFF\",\"mixed\":\"prefix \\uDFFF suffix\",\"emoji\":\"\ud83d\ude00\",\"valid_pair\":\"\\uD83D\\uDE00\",\"secret\":\"sk-live-secret123456\",\"visible\":\"keep-me\"}",
+      "must_not_contain": [
+        "sk-live-secret123456",
+        "sk-live"
+      ],
+      "decoded_must_contain": [
+        "\ud83d\ude00",
+        "keep-me"
+      ]
+    },
+    {
+      "id": "lone_surrogate_bare_text",
+      "description": "Bare text containing lone surrogates must never raise UnicodeEncodeError and must scrub secrets.",
+      "mode": "text",
+      "secrets": [
+        "sk-text-secret999"
+      ],
+      "input": "start \ud800 mid \udfff secret sk-text-secret999 end",
+      "must_contain": [
+        "start ",
+        " end",
+        "[redacted]"
+      ],
+      "must_not_contain": [
+        "sk-text-secret999"
+      ]
+    },
+    {
+      "id": "high_precision_numbers_json",
+      "description": "Non-secret numbers must be preserved verbatim without IEEE-754 float rounding.",
+      "mode": "json",
+      "secrets": [
+        "sk-num-secret-777"
+      ],
+      "input": "{\"decimal\":1.2345678901234567890123456789,\"bigint\":9007199254740993,\"tiny\":1e-308,\"neg_exp\":-2.2250738585072014e-308,\"negative\":-9007199254740993,\"zero\":0,\"float\":1.0,\"safe\":\"ok\",\"secret\":\"sk-num-secret-777\"}",
+      "must_contain_numbers": [
+        "1.2345678901234567890123456789",
+        "9007199254740993",
+        "1e-308",
+        "-2.2250738585072014e-308",
+        "-9007199254740993",
+        "1.0"
+      ],
+      "decoded_must_contain": [
+        "ok"
+      ],
+      "must_not_contain": [
+        "sk-num-secret-777"
+      ]
+    },
+    {
+      "id": "duplicate_keys_with_secret_json",
+      "description": "Duplicate JSON keys (Go last-wins, Python/TS pair-preserving) must never leak secrets.",
+      "mode": "json",
+      "secrets": [
+        "sk-dup-secret-0001"
+      ],
+      "input": "{\"a\":\"sk-dup-secret-0001\",\"a\":\"ok\",\"b\":\"keep\",\"nested\":{\"k\":\"sk-dup-secret-0001\",\"k\":\"safe\"}}",
+      "decoded_must_contain": [
+        "ok",
+        "keep",
+        "safe"
+      ],
+      "must_not_contain": [
+        "sk-dup-secret-0001",
+        "sk-dup-secret"
+      ]
+    },
+    {
+      "id": "escaped_quotes_backslashes_nul_json",
+      "description": "Escaped quotes, backslashes, and NUL bytes are parsed and re-encoded without corruption.",
+      "mode": "json",
+      "secrets": [
+        "tok\"en\\slash"
+      ],
+      "input": "{\"quoted\":\"prefix tok\\\"en\\\\slash suffix\",\"nul\":\"a\\u0000b\",\"slash\":\"C:\\\\tmp\\\\file\",\"quote\":\"say \\\"hi\\\"\",\"after\":\"safe\"}",
+      "must_contain": [
+        "\\u0000",
+        "[redacted]"
+      ],
+      "must_not_contain": [
+        "tok\"en\\slash",
+        "tok\\\"en\\\\slash"
+      ],
+      "decoded_must_contain": [
+        "prefix [redacted] suffix",
+        "a\u0000b",
+        "C:\\tmp\\file",
+        "say \"hi\"",
+        "safe"
+      ]
+    },
+    {
+      "id": "secret_in_json_key",
+      "description": "JSON object keys are scrubbed just like string values.",
+      "mode": "json",
+      "secrets": [
+        "sk-key-secret-900"
+      ],
+      "input": "{\"sk-key-secret-900\":\"value\",\"safe\":\"v\"}",
+      "decoded_must_contain": [
+        "value",
+        "safe"
+      ],
+      "must_not_contain": [
+        "sk-key-secret-900",
+        "sk-key-secret"
+      ]
+    },
+    {
+      "id": "deeply_nested_json",
+      "description": "Deep JSON structure (depth 200) with a secret at the leaf scrubs without recursion failure.",
+      "mode": "json",
+      "secrets": [
+        "sk-deep-secret-42"
+      ],
+      "input": "{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"lvl\":[{\"secret\":\"sk-deep-secret-42\",\"safe\":\"deep-safe\"}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}",
+      "decoded_must_contain": [
+        "deep-safe"
+      ],
+      "must_not_contain": [
+        "sk-deep-secret-42",
+        "sk-deep-secret"
+      ]
+    },
+    {
+      "id": "truncate_multibyte_secret_boundary",
+      "description": "Scrubbing happens before truncation; cut never splits UTF-8 and never exposes a secret prefix.",
+      "mode": "truncate",
+      "secrets": [
+        "sk-trunc-secret-ABCDEFGH"
+      ],
+      "input": "ab\u6c49\u6c49\u6c49\u6c49\u6c49\u6c49sk-trunc-secret-ABCDEFGH\u6c49\u6c49\u6c49\u6c49\u6c49\u6c49end",
+      "max_bytes": 34,
+      "expected": "ab\u6c49\u6c49\u6c49\u6c49\u6c49\u6c49[redacted]...",
+      "max_output_bytes": 34,
+      "must_contain": [
+        "[redacted]",
+        "..."
+      ],
+      "must_not_contain": [
+        "sk-trunc-secret-ABCDEFGH",
+        "sk-trunc"
+      ]
+    },
+    {
+      "id": "truncate_multibyte_codepoint_boundary",
+      "description": "Truncation backs off to a UTF-8 codepoint boundary instead of splitting a 4-byte emoji.",
+      "mode": "truncate",
+      "secrets": [],
+      "input": "x\ud83d\ude42\ud83d\ude42\ud83d\ude42\ud83d\ude42\ud83d\ude42\ud83d\ude42\ud83d\ude42\ud83d\ude42\ud83d\ude42\ud83d\ude42",
+      "max_bytes": 11,
+      "expected": "x\ud83d\ude42...",
+      "max_output_bytes": 11,
+      "must_contain": [
+        "x\ud83d\ude42",
+        "..."
+      ]
+    },
+    {
+      "id": "truncate_max_bytes_below_rune",
+      "description": "When max_bytes cannot fit the first multibyte rune, output is empty.",
+      "mode": "truncate",
+      "secrets": [],
+      "input": "\u6c49\u6c49",
+      "max_bytes": 2,
+      "expected": "",
+      "max_output_bytes": 2
+    },
+    {
+      "id": "truncate_error_secret_across_boundary",
+      "description": "Error message truncation scrubs a long token that crosses max_bytes before truncating.",
+      "mode": "truncate",
+      "secrets": [
+        "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+      ],
+      "input": "error: xxxxxxxxxxxxxxxxxxxxxxxxghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 tail",
+      "max_bytes": 44,
+      "expected": "error: xxxxxxxxxxxxxxxxxxxxxxxx[redacted]...",
+      "max_output_bytes": 44,
+      "must_contain": [
+        "[redacted]",
+        "..."
+      ],
+      "must_not_contain": [
+        "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+        "ghp_"
+      ]
+    },
+    {
+      "id": "major_secret_patterns_json",
+      "description": "Bearer, sk-, ghp_, AWS keys, URL basic auth, api_key, and nested arrays in JSON payloads.",
+      "mode": "json",
+      "secrets": [
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.signature",
+        "sk-proj-abc123XYZ789secret",
+        "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+        "AKIAIOSFODNN7EXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "sup3rS3cretPass!",
+        "key_live_1234567890abcdef",
+        "YWRtaW46c3VwM3JTM2NyZXRQYXNzIQ=="
+      ],
+      "input": "{\"messages\":[{\"role\":\"assistant\",\"authorization\":\"Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.signature\"},{\"items\":[\"ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\",\"sk-proj-abc123XYZ789secret\",{\"aws_access_key_id\":\"AKIAIOSFODNN7EXAMPLE\",\"aws_secret_access_key\":\"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\"}]}],\"url\":\"https://admin:sup3rS3cretPass!@example.com/repo.git\",\"query\":\"https://api.example.com/v1?api_key=key_live_1234567890abcdef&safe=1\",\"api_key\":\"key_live_1234567890abcdef\",\"headers\":{\"Authorization\":\"Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.signature\",\"X-Api-Key\":\"key_live_1234567890abcdef\",\"BasicAuthorization\":\"Basic YWRtaW46c3VwM3JTM2NyZXRQYXNzIQ==\"},\"error_message\":\"Upstream failed: invalid Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.signature or api_key=key_live_1234567890abcdef\",\"safe\":\"untouched\"}",
+      "decoded_must_contain": [
+        "Bearer [redacted]",
+        "https://admin:[redacted]@example.com/repo.git",
+        "https://api.example.com/v1?api_key=[redacted]&safe=1",
+        "Basic [redacted]",
+        "Upstream failed: invalid Bearer [redacted] or api_key=[redacted]",
+        "untouched"
+      ],
+      "must_not_contain": [
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.signature",
+        "sk-proj-abc123XYZ789secret",
+        "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+        "AKIAIOSFODNN7EXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "sup3rS3cretPass!",
+        "key_live_1234567890abcdef",
+        "YWRtaW46c3VwM3JTM2NyZXRQYXNzIQ=="
+      ]
+    },
+    {
+      "id": "major_secret_patterns_bare_text",
+      "description": "Major secret patterns in bare logs and error messages are scrubbed verbatim.",
+      "mode": "text",
+      "secrets": [
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.signature",
+        "sk-proj-abc123XYZ789secret",
+        "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+        "AKIAIOSFODNN7EXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "sup3rS3cretPass!",
+        "key_live_1234567890abcdef",
+        "YWRtaW46c3VwM3JTM2NyZXRQYXNzIQ=="
+      ],
+      "input": "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.signature\nURL https://admin:sup3rS3cretPass!@example.com/repo.git\napi_key=key_live_1234567890abcdef github=ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 openai=sk-proj-abc123XYZ789secret aws=AKIAIOSFODNN7EXAMPLE secret=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\nERROR: request rejected",
+      "expected": "Authorization: Bearer [redacted]\nURL https://admin:[redacted]@example.com/repo.git\napi_key=[redacted] github=[redacted] openai=[redacted] aws=[redacted] secret=[redacted]\nERROR: request rejected",
+      "must_contain": [
+        "Authorization: Bearer [redacted]",
+        "api_key=[redacted]",
+        "ERROR: request rejected"
+      ],
+      "must_not_contain": [
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.signature",
+        "sk-proj-abc123XYZ789secret",
+        "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+        "AKIAIOSFODNN7EXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "sup3rS3cretPass!",
+        "key_live_1234567890abcdef",
+        "YWRtaW46c3VwM3JTM2NyZXRQYXNzIQ=="
+      ]
+    },
+    {
+      "id": "overlapping_secrets_longest_first",
+      "description": "Overlapping secrets are replaced longest-first so no partial token survives.",
+      "mode": "text",
+      "secrets": [
+        "sk-overlap-abcdef",
+        "sk-overlap-abcdef123456"
+      ],
+      "input": "token sk-overlap-abcdef123456 and short sk-overlap-abcdef done",
+      "expected": "token [redacted] and short [redacted] done",
+      "must_not_contain": [
+        "sk-overlap-abcdef",
+        "sk-overlap-abcdef123456"
+      ],
+      "must_contain": [
+        "[redacted]"
+      ]
+    },
+    {
+      "id": "secret_adjacent_json_delimiters_and_escapes",
+      "description": "Secrets abutting JSON delimiters, newlines, tabs, quotes, and backslashes scrub without corrupting valid JSON.",
+      "mode": "json",
+      "secrets": [
+        "sk-boundary-SECRET-12345",
+        "quote\"secret\\tail"
+      ],
+      "input": "{\"prefix\":\"sk-boundary-SECRET-12345\",\"suffix_key_sk-boundary-SECRET-12345\":\"v\",\"newline\":\"line1\\nsk-boundary-SECRET-12345\\nline2\",\"tab\":\"\\tsk-boundary-SECRET-12345\",\"escaped\":\"a quote\\\"secret\\\\tail b\",\"empty\":\"\",\"number\":123456789012345678901234567890,\"nested\":[{\"deep\":[\"sk-boundary-SECRET-12345\"]}]}",
+      "decoded_must_contain": [
+        "[redacted]",
+        "line1\n[redacted]\nline2",
+        "\t[redacted]",
+        "a [redacted] b",
+        ""
+      ],
+      "must_contain_numbers": [
+        "123456789012345678901234567890"
+      ],
+      "must_not_contain": [
+        "sk-boundary-SECRET-12345",
+        "quote\"secret\\tail",
+        "quote\\\"secret\\\\tail"
+      ]
+    }
+  ]
+}

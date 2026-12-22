@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable
 from typing import Any
 
@@ -39,6 +40,12 @@ _STREAMING_DELTA_KINDS = frozenset(
     }
 )
 _TRUNCATION_SUFFIX = "..."
+_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def sanitize_utf8(text: str) -> str:
+    """Replace lone UTF-16 surrogates so text is always UTF-8 encodable."""
+    return _LONE_SURROGATE_RE.sub("\ufffd", text)
 
 
 def unclassified_session_event_fields(
@@ -77,6 +84,7 @@ def truncate_utf8(text: str, max_bytes: int) -> str:
     """UTF-8-safe truncation bounded by max_bytes including any ellipsis."""
     if max_bytes <= 0:
         return ""
+    text = sanitize_utf8(text)
     encoded = text.encode("utf-8")
     if len(encoded) <= max_bytes:
         return text
@@ -111,7 +119,7 @@ def scrub_json_value_only(scrubber: Any, raw: str | bytes) -> str:
     if scrubber is None:
         return text
     if not text.strip():
-        return _call_scrubber(scrubber, text)
+        return sanitize_utf8(_call_scrubber(scrubber, text))
     try:
         value = json.loads(
             text,
@@ -123,7 +131,7 @@ def scrub_json_value_only(scrubber: Any, raw: str | bytes) -> str:
         scrubbed = _scrub_json_value(scrubber, value)
         return _serialize_json_value(scrubbed)
     except (ValueError, TypeError):
-        return _call_scrubber(scrubber, text)
+        return sanitize_utf8(_call_scrubber(scrubber, text))
 
 
 def _reject_json_constant(value: str) -> Any:
@@ -256,7 +264,7 @@ def scrub_session_event(
         value = getattr(event, name)
         if not value:
             continue
-        scrubbed = _call_scrubber(scrubber, value)
+        scrubbed = sanitize_utf8(_call_scrubber(scrubber, value))
         if max_field_bytes > 0 and not (name == "text" and streaming):
             scrubbed = truncate_utf8(scrubbed, max_field_bytes)
         setattr(event, name, scrubbed)

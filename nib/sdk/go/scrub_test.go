@@ -282,6 +282,37 @@ func TestTurnForwarderEmitEventScrubsWhenConfigured(t *testing.T) {
 	}
 }
 
+func TestTurnForwarderSetEventScrubberUpdatesSubsequentEvents(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream := newFakeTurnStream(ctx)
+	fwd := NewTurnForwarder(stream)
+	defer fwd.Close()
+	fwd.SetEventScrubber(secretScrubber("sk-live-secret123"), 2000)
+
+	if err := fwd.EmitEvent(&harnessv2.SessionEvent{Text: "token sk-live-secret123"}); err != nil {
+		t.Fatalf("EmitEvent with scrubber: %v", err)
+	}
+	frames := stream.snapshot()
+	if len(frames) != 1 {
+		t.Fatalf("frames = %d, want 1", len(frames))
+	}
+	if strings.Contains(frames[0].GetEvent().GetText(), "sk-live-secret123") {
+		t.Fatalf("event text leaked secret: %q", frames[0].GetEvent().GetText())
+	}
+
+	fwd.SetEventScrubber(nil, 0)
+	if err := fwd.EmitEvent(&harnessv2.SessionEvent{EventId: "2", Text: "token sk-live-secret123"}); err != nil {
+		t.Fatalf("EmitEvent without scrubber: %v", err)
+	}
+	frames = stream.snapshot()
+	if len(frames) != 2 || frames[1].GetEvent().GetText() != "token sk-live-secret123" {
+		t.Fatalf("nil scrubber did not disable scrubbing: %v", frames)
+	}
+}
+
 func TestTurnForwarderRegisteredPipesScrubEvents(t *testing.T) {
 	t.Parallel()
 

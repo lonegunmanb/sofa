@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import nib_harness_sdk
-from nib_harness_sdk import HostToolNamespace, harness_pb2
+from nib_harness_sdk import HostToolNamespace, harness_pb2, scrub_json_value_only
 
 from sofa_harness_agy.backend import (
     STDERR_TAIL_MAX_LINES,
@@ -350,16 +350,20 @@ def _sanitize_structured_stderr_value(value: Any, *, depth: int = 0) -> Any:
     return value
 
 
+def _sanitize_structured_stderr_line(scrubber: Any, text: str) -> str:
+    parsed = json.loads(text)
+    sanitized = _sanitize_structured_stderr_value(parsed)
+    encoded = json.dumps(sanitized, ensure_ascii=False, separators=(",", ":"))
+    return scrub_json_value_only(scrubber, encoded)
+
+
 def _sanitize_stderr_line(scrubber: Any, text: str) -> str:
-    cleaned = text
     if text.lstrip().startswith(("{", "[")):
         try:
-            parsed = json.loads(text)
-            sanitized = _sanitize_structured_stderr_value(parsed)
-            cleaned = json.dumps(sanitized, ensure_ascii=False, separators=(",", ":"))
+            return _sanitize_structured_stderr_line(scrubber, text)
         except (ValueError, TypeError, RecursionError):
-            cleaned = text
-    return scrubber.scrub(cleaned)
+            pass
+    return scrubber.scrub(sanitize_utf8(text))
 
 
 def _extract_chunk_text(update: dict[str, Any]) -> str:

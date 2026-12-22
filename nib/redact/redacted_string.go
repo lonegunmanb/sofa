@@ -1,6 +1,9 @@
 package redact
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+)
 
 // TruncationSuffix is appended when a RedactedString is shortened by Truncate.
 const TruncationSuffix = "..."
@@ -54,15 +57,16 @@ func Truncate(s RedactedString, maxBytes int) RedactedString {
 	if maxBytes <= 0 {
 		return Literal("")
 	}
-	if len(s.value) <= maxBytes {
-		return s
+	value := strings.ToValidUTF8(s.value, "\uFFFD")
+	if len(value) <= maxBytes {
+		return RedactedString{value: value}
 	}
 	if maxBytes <= len(TruncationSuffix) {
-		cut := utf8PrefixCut(s.value, maxBytes)
-		return RedactedString{value: s.value[:cut]}
+		cut := utf8PrefixCut(value, maxBytes)
+		return RedactedString{value: value[:cut]}
 	}
-	cut := utf8PrefixCut(s.value, maxBytes-len(TruncationSuffix))
-	return RedactedString{value: s.value[:cut] + TruncationSuffix}
+	cut := utf8PrefixCut(value, maxBytes-len(TruncationSuffix))
+	return RedactedString{value: value[:cut] + TruncationSuffix}
 }
 
 // ScrubAndTruncate scrubs the full raw string first and only then applies

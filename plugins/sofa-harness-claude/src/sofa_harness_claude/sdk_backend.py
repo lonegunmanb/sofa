@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from nib_harness_sdk import HostToolNamespace, harness_pb2
+from nib_harness_sdk import HostToolNamespace, harness_pb2, scrub_json_value_only
 
 from sofa_harness_claude.auth import (
     PROVIDER_CREDENTIAL_ENV_KEYS,
@@ -416,34 +416,34 @@ def _one_line(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def _scrub_structured_value(value: Any, scrubber: Scrubber | None) -> Any:
-    if scrubber is None:
-        return value
-    if isinstance(value, str):
-        return scrubber.scrub(value)
-    if isinstance(value, Mapping):
-        return {
-            (scrubber.scrub(key) if isinstance(key, str) else key): _scrub_structured_value(
-                entry, scrubber
-            )
-            for key, entry in value.items()
-        }
-    if isinstance(value, (list, tuple)):
-        return [_scrub_structured_value(entry, scrubber) for entry in value]
-    return value
+def _scrub_text(scrubber: Scrubber | None, text: str) -> str:
+    return scrubber.scrub(text) if scrubber is not None else text
 
 
 def _compact_json(value: Any, scrubber: Scrubber | None = None) -> str:
-    # Scrub string leaves before JSON escaping doubles backslashes, otherwise a
-    # registered literal containing an escaped character no longer matches.
-    safe_value = _scrub_structured_value(value, scrubber)
     try:
         encoded = json.dumps(
-            safe_value, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+            value, ensure_ascii=False, separators=(",", ":"), sort_keys=True
         )
     except (TypeError, ValueError):
-        encoded = str(safe_value)
-    return scrubber.scrub(encoded) if scrubber is not None else encoded
+        encoded = str(value)
+    if scrubber is None:
+        return encoded
+    return scrub_json_value_only(scrubber, encoded)
+
+
+def _redact_credential_arguments(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        redacted: dict[Any, Any] = {}
+        for key, entry in value.items():
+            if isinstance(key, str) and _credential_argument_key(key):
+                redacted[key] = REDACTED
+            else:
+                redacted[key] = _redact_credential_arguments(entry)
+        return redacted
+    if isinstance(value, (list, tuple)):
+        return [_redact_credential_arguments(entry) for entry in value]
+    return value
 
 
 def _first_string(arguments: dict[str, Any], keys: tuple[str, ...]) -> str:
@@ -1288,31 +1288,16 @@ class ClaudeAgentSession:
         )
 
     # ---- tool observability ------------------------------------------------
-    def _scrub_json_value(self, value: Any) -> Any:
-        if isinstance(value, str):
-            return self._scrubber.scrub(value)
-        if isinstance(value, Mapping):
-            redacted: dict[Any, Any] = {}
-            for key, entry in value.items():
-                if isinstance(key, str):
-                    clean_key = self._scrubber.scrub(key)
-                    redacted[clean_key] = (
-                        REDACTED if _credential_argument_key(key) else self._scrub_json_value(entry)
-                    )
-                else:
-                    redacted[key] = self._scrub_json_value(entry)
-            return redacted
-        if isinstance(value, (list, tuple)):
-            return [self._scrub_json_value(entry) for entry in value]
-        return value
-
     def _arguments_json(self, arguments: Any, summary: str) -> bytes:
         payload = arguments if arguments is not None else {}
-        safe_summary = self._scrubber.scrub(str(summary or ""))
+        safe_summary = _scrub_text(self._scrubber, str(summary or ""))
         try:
-            encoded = json.dumps(
-                self._scrub_json_value(payload), ensure_ascii=False, separators=(",", ":")
-            ).encode("utf-8")
+            raw = json.dumps(
+                _redact_credential_arguments(payload),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            encoded = scrub_json_value_only(self._scrubber, raw).encode("utf-8")
         except (TypeError, ValueError, UnicodeEncodeError):
             encoded = json.dumps(
                 {"summary": safe_summary}, ensure_ascii=False, separators=(",", ":")
