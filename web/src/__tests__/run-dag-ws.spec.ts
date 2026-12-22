@@ -664,13 +664,13 @@ describe('App shell — global topic filter, coalesced badge and reconnect', () 
     return decisionUrls
   }
 
-  it('subscribes the global socket to sofa.run.events only', async () => {
+  it('subscribes the global socket to run and system events', async () => {
     const decisionUrls = installShellFetch()
     const wrapper = mount(App)
     await flushPromises()
 
     const globalSocket = MockWebSocket.instances[0]
-    expect(globalSocket.url).toBe('ws://127.0.0.1:8080/api/v1/ws?topics=sofa.run.events')
+    expect(globalSocket.url).toBe('ws://127.0.0.1:8080/api/v1/ws?topics=sofa.run.events%2Csofa.system.events')
     expect(globalSocket.url).not.toContain('run_id=')
     expect(decisionUrls).toEqual(['/api/v1/decisions?status=PENDING&count_only=true'])
     wrapper.unmount()
@@ -723,7 +723,7 @@ describe('App shell — global topic filter, coalesced badge and reconnect', () 
 
     expect(MockWebSocket.instances.length).toBe(before + 1)
     expect(MockWebSocket.instances[MockWebSocket.instances.length - 1].url).toContain(
-      'topics=sofa.run.events'
+      'topics=sofa.run.events%2Csofa.system.events'
     )
     wrapper.unmount()
   })

@@ -14,6 +14,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/protocol"
+	"github.com/lonegunmanb/sofa/nib/worker"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -95,6 +96,27 @@ func (c *CachingBackend) InvalidateRun(runID string) {
 	delete(c.entries, runID)
 	c.mu.Unlock()
 	c.sf.Forget(runID)
+}
+
+// InvalidateAll fences every cached projection and drops the cache. Global pause/resume can change
+// an arbitrary number of runs, so per-run invalidation is not sufficient.
+func (c *CachingBackend) InvalidateAll() {
+	c.mu.Lock()
+	ids := make([]string, 0, len(c.gens)+len(c.entries))
+	for id := range c.gens {
+		c.gens[id]++
+		ids = append(ids, id)
+	}
+	for id := range c.entries {
+		if _, ok := c.gens[id]; !ok {
+			ids = append(ids, id)
+		}
+		delete(c.entries, id)
+	}
+	c.mu.Unlock()
+	for _, id := range ids {
+		c.sf.Forget(id)
+	}
 }
 
 func (c *CachingBackend) innerOrErr() (Backend, error) {
@@ -440,6 +462,132 @@ func (c *CachingBackend) ResumeRun(ctx context.Context, runID string) (*run.Resu
 	}
 	defer c.InvalidateRun(runID)
 	return inner.ResumeRun(ctx, runID)
+}
+
+// BeginSchedulingAdmission delegates to the inner backend when it exposes the scheduling admission
+// extension; otherwise it reports the extension as unsupported so callers can fall back to the
+// durable pause status read.
+func (c *CachingBackend) BeginSchedulingAdmission(ctx context.Context, req *run.BeginSchedulingAdmissionReq) (*run.BeginSchedulingAdmissionResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	gate, ok := inner.(SchedulingAdmissionBackend)
+	if !ok {
+		return nil, errSchedulingAdmissionUnsupported
+	}
+	return gate.BeginSchedulingAdmission(ctx, req)
+}
+
+// EndSchedulingAdmission delegates lease release to the inner backend.
+func (c *CachingBackend) EndSchedulingAdmission(ctx context.Context, req *run.EndSchedulingAdmissionReq) (*run.EndSchedulingAdmissionResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	gate, ok := inner.(SchedulingAdmissionBackend)
+	if !ok {
+		return nil, errSchedulingAdmissionUnsupported
+	}
+	return gate.EndSchedulingAdmission(ctx, req)
+}
+
+// GetSystemPauseStatus delegates to the inner backend.
+func (c *CachingBackend) GetSystemPauseStatus(ctx context.Context) (*run.SystemPauseResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	return inner.GetSystemPauseStatus(ctx)
+}
+
+// SystemPause delegates and invalidates every cached run projection.
+func (c *CachingBackend) SystemPause(ctx context.Context, req *run.SystemPauseReq) (*run.SystemPauseResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	resp, callErr := inner.SystemPause(ctx, req)
+	c.InvalidateAll()
+	return resp, callErr
+}
+
+// SystemEmergencyStop delegates and invalidates every cached run projection.
+func (c *CachingBackend) SystemEmergencyStop(ctx context.Context, req *run.SystemEmergencyStopReq) (*run.SystemPauseResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	resp, callErr := inner.SystemEmergencyStop(ctx, req)
+	c.InvalidateAll()
+	return resp, callErr
+}
+
+// SupportsEmergencyStop reports whether the wrapped backend implements the optional E-Stop
+// control-plane extension, preventing background reconciliation from invoking an unsupported
+// inner backend.
+func (c *CachingBackend) SupportsEmergencyStop() bool {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return false
+	}
+	_, ok := inner.(EmergencyStopExtension)
+	return ok
+}
+
+// DispatchWorkerEmergencyStop forwards the E-Stop worker fan-out to the inner backend extension.
+func (c *CachingBackend) DispatchWorkerEmergencyStop(ctx context.Context, appID string, req *worker.EmergencyStopReq) (*worker.EmergencyStopResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	ext, ok := inner.(EmergencyStopExtension)
+	if !ok {
+		return nil, errors.New("server: emergency stop extension unsupported")
+	}
+	return ext.DispatchWorkerEmergencyStop(ctx, appID, req)
+}
+
+// SetRegistryEmergencyStop forwards the generation-fenced durable registry E-Stop latch write to
+// the inner backend.
+func (c *CachingBackend) SetRegistryEmergencyStop(ctx context.Context, enabled bool, reason string, generation uint64) error {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return err
+	}
+	ext, ok := inner.(EmergencyStopExtension)
+	if !ok {
+		return errors.New("server: emergency stop extension unsupported")
+	}
+	return ext.SetRegistryEmergencyStop(ctx, enabled, reason, generation)
+}
+
+// RecordWorkerEstopOutcomes forwards the generation-scoped worker fan-out outcome to the inner
+// backend's authoritative OperatorActor state.
+func (c *CachingBackend) RecordWorkerEstopOutcomes(
+	ctx context.Context,
+	req *run.RecordWorkerEstopOutcomesReq,
+) (*run.RecordWorkerEstopOutcomesResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	ext, ok := inner.(EmergencyStopExtension)
+	if !ok {
+		return nil, errors.New("server: emergency stop extension unsupported")
+	}
+	return ext.RecordWorkerEstopOutcomes(ctx, req)
+}
+
+// SystemResume delegates and invalidates every cached run projection.
+func (c *CachingBackend) SystemResume(ctx context.Context, req *run.SystemResumeReq) (*run.SystemPauseResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	resp, callErr := inner.SystemResume(ctx, req)
+	c.InvalidateAll()
+	return resp, callErr
 }
 
 // DeleteRun delegates and invalidates the run projection.

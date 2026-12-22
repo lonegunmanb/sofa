@@ -470,6 +470,13 @@ func (s *Server) handleDivergeRun(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusServiceUnavailable, "server backend or blob store unavailable")
 		return
 	}
+	if resp, paused, err := s.rejectIfSystemPaused(r.Context()); err != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "unable to read system pause state: "+err.Error())
+		return
+	} else if paused {
+		writeJSON(w, http.StatusConflict, systemPausedPayload(resp))
+		return
+	}
 	runID := chi.URLParam(r, "run_id")
 	nodeAddr := decodeNodeIDParam(r)
 	var body run.DivergeRunRequest
@@ -544,6 +551,13 @@ func (s *Server) DivergeNode(ctx context.Context, in DivergeInput) (*run.Diverge
 		lineageDepth: in.NextLineageDepth,
 	})
 	if cloneErr != nil {
+		var pausedErr *systemPausedAdmissionError
+		switch {
+		case errors.As(cloneErr, &pausedErr):
+			return nil, &apiError{Status: http.StatusConflict, Payload: systemPausedPayload(pausedErr.Resp), Cause: run.ErrSystemPaused}
+		case errors.Is(cloneErr, errSystemPauseGateRead):
+			return nil, &apiError{Status: http.StatusServiceUnavailable, Payload: errorPayload("unable to read system pause state: " + cloneErr.Error()), Cause: cloneErr}
+		}
 		return nil, &apiError{Status: http.StatusBadRequest, Payload: errorPayload(redactText(cloneErr.Error(), sensitiveValues))}
 	}
 	return &run.DivergeRunResponse{
@@ -1179,7 +1193,46 @@ func (s *Server) cloneDivergeRun(ctx context.Context, in divergeCloneInput) (*di
 		return nil, err
 	}
 
-	startReq := &run.StartRunReq{
+	if pauseResp, paused, gateErr := s.rejectIfSystemPaused(ctx); gateErr != nil {
+		_ = s.cfg.BlobStore.DeletePrefix(ctx, fmt.Sprintf("runs/%s/", in.newRunID))
+		s.cleanupDivergeSecrets(ctx, scopedSecrets, in.newRunID)
+		return nil, fmt.Errorf("%w: %w", errSystemPauseGateRead, gateErr)
+	} else if paused {
+		_ = s.cfg.BlobStore.DeletePrefix(ctx, fmt.Sprintf("runs/%s/", in.newRunID))
+		s.cleanupDivergeSecrets(ctx, scopedSecrets, in.newRunID)
+		return nil, &systemPausedAdmissionError{Resp: pauseResp}
+	}
+
+	startReq := s.buildDivergeStartRunReq(in, newPlanKey, planSHA, reused, seededArtifacts, ledgerEntries)
+	startResp, startErr := s.cfg.Backend.StartRun(ctx, startReq)
+	if startErr != nil || startResp == nil || !startResp.Accepted {
+		_ = s.cfg.BlobStore.DeletePrefix(ctx, fmt.Sprintf("runs/%s/", in.newRunID))
+		s.cleanupDivergeSecrets(ctx, scopedSecrets, in.newRunID)
+		if errors.Is(startErr, run.ErrSystemPaused) || (startResp != nil && startResp.ErrorCode == run.ErrCodeSystemPaused) {
+			return nil, &systemPausedAdmissionError{}
+		}
+		if startErr != nil {
+			return nil, startErr
+		}
+		msg := "failed to start diverged run"
+		if startResp != nil && startResp.ErrorMessage != "" {
+			msg = startResp.ErrorMessage
+		}
+		return nil, errors.New(msg)
+	}
+	return &divergeCloneResult{runID: startResp.RunID, status: startResp.Status}, nil
+}
+
+// buildDivergeStartRunReq assembles the StartRun request for a cloned diverge Run.
+func (s *Server) buildDivergeStartRunReq(
+	in divergeCloneInput,
+	newPlanKey string,
+	planSHA string,
+	reused []run.NodeRunSummary,
+	seededArtifacts map[string]artifact.PublishedArtifact,
+	ledgerEntries []git.BranchEntry,
+) *run.StartRunReq {
+	return &run.StartRunReq{
 		RunID:                 in.newRunID,
 		Namespace:             in.namespace,
 		PlanBlobKey:           newPlanKey,
@@ -1204,20 +1257,6 @@ func (s *Server) cloneDivergeRun(ctx context.Context, in divergeCloneInput) (*di
 		PinnedNodeBases:     buildPinnedBases(in),
 		NodeOverrides:       buildNodeOverrides(in),
 	}
-	startResp, startErr := s.cfg.Backend.StartRun(ctx, startReq)
-	if startErr != nil || startResp == nil || !startResp.Accepted {
-		_ = s.cfg.BlobStore.DeletePrefix(ctx, fmt.Sprintf("runs/%s/", in.newRunID))
-		s.cleanupDivergeSecrets(ctx, scopedSecrets, in.newRunID)
-		if startErr != nil {
-			return nil, startErr
-		}
-		msg := "failed to start diverged run"
-		if startResp != nil && startResp.ErrorMessage != "" {
-			msg = startResp.ErrorMessage
-		}
-		return nil, errors.New(msg)
-	}
-	return &divergeCloneResult{runID: startResp.RunID, status: startResp.Status}, nil
 }
 
 func cloneStringMap(in map[string]string) map[string]string {

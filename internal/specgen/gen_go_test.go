@@ -844,8 +844,12 @@ func ticketActorIR(t testing.TB) *specgen.ActorSpecIR {
 // driver into a throwaway underscore-prefixed directory inside the module and
 // compiles it, so every assertion below runs against compiling Go source.
 func buildGeneratedHarness() (string, error) {
-	dir, err := os.MkdirTemp("testdata", "_gentmp")
+	dir, err := os.MkdirTemp("", "_gentmp")
 	if err != nil {
+		return "", err
+	}
+	if err := initTempGoModule(dir); err != nil {
+		_ = os.RemoveAll(dir)
 		return "", err
 	}
 	cleanup := func(err error) (string, error) {
@@ -1161,11 +1165,7 @@ func TestGenGo_QualifiedTypesResolveSpecImports(t *testing.T) {
 // real build instead of a substring match.
 func compileGeneratedPackage(t *testing.T, files map[string][]byte, support string) {
 	t.Helper()
-	dir, err := os.MkdirTemp("testdata", "_genpkg")
-	if err != nil {
-		t.Fatalf("MkdirTemp: %v", err)
-	}
-	defer func() { _ = os.RemoveAll(dir) }()
+	dir := newTempGoModule(t)
 	for name, src := range files {
 		if err := os.WriteFile(filepath.Join(dir, name), src, 0o644); err != nil {
 			t.Fatalf("WriteFile: %v", err)

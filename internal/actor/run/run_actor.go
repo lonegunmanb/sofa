@@ -352,6 +352,7 @@ type persistedRunState struct {
 	Namespace          string    `json:"namespace"`
 	Status             RunStatus `json:"status"`
 	ManualPaused       bool      `json:"manual_paused"`
+	PauseSource        string    `json:"pause_source,omitempty"`
 	PauseGraceDeadline time.Time `json:"pause_grace_deadline,omitempty"`
 	// ForcePause records an immediate or grace-expired cancellation intent until every
 	// in-flight nod task is confirmed canceled. It keeps the run reconcilable after a
@@ -361,20 +362,30 @@ type persistedRunState struct {
 	// ResumeQueued records a ResumeRun that arrived while the run was still PAUSING. The resume is
 	// applied by the reconcile turn that observes the settle into PAUSED, so a cooperative hand-in
 	// is never raced by an immediate restart.
-	ResumeQueued          bool                       `json:"resume_queued,omitempty"`
-	ErrorMessage          string                     `json:"error_message,omitempty"`
-	PlanBlobKey           string                     `json:"plan_blob_key,omitempty"`
-	PlanSHA256            string                     `json:"plan_sha256,omitempty"`
-	BundleExtractDir      string                     `json:"bundle_extract_dir,omitempty"`
-	RunOverrides          map[string]string          `json:"run_overrides,omitempty"`
-	RequiredArch          string                     `json:"required_arch,omitempty"`
-	TargetPlatform        *harnessinstaller.Platform `json:"target_platform,omitempty"`
-	MaxGatekeeperReworks  int                        `json:"max_gatekeeper_reworks,omitempty"`
-	MaxArtifactReworks    int                        `json:"max_artifact_reworks,omitempty"`
-	StallTimeout          time.Duration              `json:"stall_timeout,omitempty"`
-	WatchdogCheckInterval time.Duration              `json:"watchdog_check_interval,omitempty"`
-	Sources               map[string]sourceRecord    `json:"sources,omitempty"`
-	Ledger                gitx.LedgerSnapshot        `json:"ledger,omitempty"`
+	ResumeQueued bool `json:"resume_queued,omitempty"`
+	// ResumeQueuedSource records the provenance of the queued resume; a global resume never
+	// revives FAILED nodes.
+	ResumeQueuedSource string `json:"resume_queued_source,omitempty"`
+	// ResumeQueuedGeneration fences a queued resume against a newer global pause intent.
+	ResumeQueuedGeneration uint64 `json:"resume_queued_generation,omitempty"`
+	// Revision is the monotonic state revision incremented on every durable save.
+	Revision uint64 `json:"revision,omitempty"`
+	// AppliedSystemGeneration is the newest global system intent generation this Run applied (or
+	// deliberately skipped as stale). A stale opposite intent can never override it.
+	AppliedSystemGeneration uint64                     `json:"applied_system_generation,omitempty"`
+	ErrorMessage            string                     `json:"error_message,omitempty"`
+	PlanBlobKey             string                     `json:"plan_blob_key,omitempty"`
+	PlanSHA256              string                     `json:"plan_sha256,omitempty"`
+	BundleExtractDir        string                     `json:"bundle_extract_dir,omitempty"`
+	RunOverrides            map[string]string          `json:"run_overrides,omitempty"`
+	RequiredArch            string                     `json:"required_arch,omitempty"`
+	TargetPlatform          *harnessinstaller.Platform `json:"target_platform,omitempty"`
+	MaxGatekeeperReworks    int                        `json:"max_gatekeeper_reworks,omitempty"`
+	MaxArtifactReworks      int                        `json:"max_artifact_reworks,omitempty"`
+	StallTimeout            time.Duration              `json:"stall_timeout,omitempty"`
+	WatchdogCheckInterval   time.Duration              `json:"watchdog_check_interval,omitempty"`
+	Sources                 map[string]sourceRecord    `json:"sources,omitempty"`
+	Ledger                  gitx.LedgerSnapshot        `json:"ledger,omitempty"`
 	// DeletedBranches records branches confirmed deleted by a partially completed DeleteRun. A
 	// durable reminder retry ignores stale NodeActor snapshots that still report them registered.
 	DeletedBranches    []gitx.BranchTarget                   `json:"deleted_branches,omitempty"`
@@ -856,6 +867,7 @@ func (a *RunActor) saveStateLocked(ctx context.Context, st persistedRunState) er
 	if st.PendingRunProjection != nil && st.PendingRunProjection.Status != st.Status {
 		st.PendingRunProjection = nil
 	}
+	st.Revision++
 	if err := sm.Set(ctx, runStateKey, st); err != nil {
 		return fmt.Errorf("run: stage state: %w", err)
 	}
@@ -1402,21 +1414,133 @@ func (a *RunActor) publishTerminalRun(ctx context.Context, teardownReminders boo
 
 func summaryFromState(st persistedRunState) RunSummary {
 	return RunSummary{
-		RunID:           st.RunID,
-		Namespace:       st.Namespace,
-		Status:          st.Status,
-		PlanBlobKey:     st.PlanBlobKey,
-		PlanSHA256:      st.PlanSHA256,
-		ErrorMessage:    st.ErrorMessage,
-		CreatedAt:       st.CreatedAt,
-		UpdatedAt:       st.UpdatedAt,
-		CreatedBy:       st.CreatedBy,
-		MCPLineageDepth: st.MCPLineageDepth,
+		RunID:              st.RunID,
+		Namespace:          st.Namespace,
+		Status:             st.Status,
+		PlanBlobKey:        st.PlanBlobKey,
+		PlanSHA256:         st.PlanSHA256,
+		ErrorMessage:       st.ErrorMessage,
+		CreatedAt:          st.CreatedAt,
+		UpdatedAt:          st.UpdatedAt,
+		CreatedBy:          st.CreatedBy,
+		MCPLineageDepth:    st.MCPLineageDepth,
+		ManualPaused:       st.ManualPaused,
+		PauseSource:        effectivePauseSource(st),
+		SystemGeneration:   st.AppliedSystemGeneration,
+		Revision:           st.Revision,
+		ResumeQueued:       st.ResumeQueued,
+		ResumeQueuedSource: st.ResumeQueuedSource,
 	}
 }
 
 func isTerminalRunStatus(s RunStatus) bool {
 	return s == RunStatusSucceeded || s == RunStatusFailed || s == RunStatusDeleted
+}
+
+func pausedStartRunResp(runID, reason string) *StartRunResp {
+	msg := "system is globally paused; resume the system before starting new runs"
+	if trimmed := strings.TrimSpace(reason); trimmed != "" {
+		msg = "system is globally paused (" + trimmed + "); resume the system before starting new runs"
+	}
+	return &StartRunResp{
+		RunID:        runID,
+		Accepted:     false,
+		ErrorCode:    ErrCodeSystemPaused,
+		ErrorMessage: msg,
+	}
+}
+
+// startRunRespFromReconcile maps a reconcile outcome to the StartRun reply. When the Run already won
+// durable admission (registered in OperatorActor), a later global-pause refusal of its first
+// reconcile must report it as accepted and parked so the caller preserves the admitted Run's archive
+// and scoped inputs. A never-admitted submission is still refused with Accepted=false.
+func startRunRespFromReconcile(runID string, recResp *ReconcileResp, admitted bool) *StartRunResp {
+	if recResp != nil && recResp.ErrorCode == ErrCodeSystemPaused {
+		if admitted {
+			return &StartRunResp{
+				RunID:    runID,
+				Accepted: true,
+				Parked:   true,
+				Status:   recResp.Status,
+			}
+		}
+		return &StartRunResp{
+			RunID:        runID,
+			Accepted:     false,
+			Status:       recResp.Status,
+			ErrorCode:    recResp.ErrorCode,
+			ErrorMessage: recResp.ErrorMessage,
+		}
+	}
+	resp := &StartRunResp{Accepted: true, RunID: runID}
+	if recResp != nil {
+		resp.Status = recResp.Status
+		resp.ErrorCode = recResp.ErrorCode
+		resp.ErrorMessage = recResp.ErrorMessage
+	}
+	return resp
+}
+
+func admittedParkedStartRunResp(runID string, status RunStatus) *StartRunResp {
+	return &StartRunResp{
+		RunID:    runID,
+		Accepted: true,
+		Parked:   true,
+		Status:   status,
+	}
+}
+
+// registerFreshRunAdmission atomically registers a newly created Run in OperatorActor("global"),
+// refusing admission when the durable global pause lock is active. OperatorActor serializes the
+// check with the global pause transition, so a Run can never be admitted between the pause target
+// snapshot and the lock commit.
+func (a *RunActor) registerFreshRunAdmission(ctx context.Context, st persistedRunState) (*StartRunResp, error) {
+	if a.opts.OperatorIndex == nil {
+		return nil, nil
+	}
+	opCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
+	defer cancel()
+	resp, err := a.opts.OperatorIndex.UpsertRun(opCtx, &UpsertRunReq{
+		Summary:          summaryFromState(st),
+		RequireNotPaused: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil || (resp.OK && resp.ErrorCode == "") {
+		return nil, nil
+	}
+	code := resp.ErrorCode
+	if code == "" {
+		code = ErrCodeConflict
+	}
+	msg := resp.ErrorMessage
+	if msg == "" {
+		msg = "run admission was rejected by the operator index"
+	}
+	return &StartRunResp{
+		RunID:        st.RunID,
+		Accepted:     false,
+		ErrorCode:    code,
+		ErrorMessage: msg,
+	}, nil
+}
+
+// cleanupRejectedRunAdmission removes the persisted Run state installed by a StartRun whose
+// OperatorActor admission was refused, so a retry is not treated as an existing Run.
+func (a *RunActor) cleanupRejectedRunAdmission(ctx context.Context) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.cachedArchive = nil
+	a.lastSnapshot.Store(nil)
+	sm := a.GetStateManager()
+	if sm == nil {
+		return
+	}
+	remCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
+	defer cancel()
+	_ = sm.Remove(remCtx, runStateKey)
+	_ = sm.Save(remCtx)
 }
 
 // StartRun initializes a Run from its .sofaplan archive, pins source SHAs, seeds gitx.Ledger,
@@ -1432,6 +1556,11 @@ func (a *RunActor) StartRun(ctx context.Context, req *StartRunReq) (*StartRunRes
 	if resp, handled, err := a.existingStartRunState(ctx, req, runID); err != nil || handled {
 		return resp, err
 	}
+	if gateResp, gateErr := a.systemPauseGate(ctx); gateErr != nil {
+		return nil, gateErr
+	} else if gateResp != nil && gateResp.Paused {
+		return pausedStartRunResp(runID, gateResp.Reason), nil
+	}
 
 	st, loaded, badResp, err := a.initializeRunState(ctx, req, runID, planKey)
 	if err != nil {
@@ -1440,8 +1569,22 @@ func (a *RunActor) StartRun(ctx context.Context, req *StartRunReq) (*StartRunRes
 	if badResp != nil {
 		return badResp, nil
 	}
+	// Re-check the durable lock after the slow archive download and source resolution so a pause
+	// committed while this submission was staging can never be bypassed.
+	if gateResp, gateErr := a.systemPauseGate(ctx); gateErr != nil {
+		return nil, gateErr
+	} else if gateResp != nil && gateResp.Paused {
+		return pausedStartRunResp(runID, gateResp.Reason), nil
+	}
 	if resp, handled, err := a.installInitialRunState(ctx, req, st, loaded); err != nil || handled {
 		return resp, err
+	}
+	if resp, err := a.registerFreshRunAdmission(ctx, st); err != nil || resp != nil {
+		a.cleanupRejectedRunAdmission(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return resp, nil
 	}
 
 	st, err = a.seedReusedNodeActorsAndMark(ctx, st)
@@ -1457,13 +1600,7 @@ func (a *RunActor) StartRun(ctx context.Context, req *StartRunReq) (*StartRunRes
 	if err != nil {
 		return nil, err
 	}
-	return &StartRunResp{
-		Accepted:     true,
-		RunID:        runID,
-		Status:       recResp.Status,
-		ErrorCode:    recResp.ErrorCode,
-		ErrorMessage: recResp.ErrorMessage,
-	}, nil
+	return startRunRespFromReconcile(runID, recResp, true), nil
 }
 
 func startRunIdentity(req *StartRunReq, fallbackRunID string) (string, string, *StartRunResp) {
@@ -1636,12 +1773,35 @@ func (a *RunActor) seedReusedNodeActorsAndMark(ctx context.Context, st persisted
 // completed the NodeActor seeding phase. It is idempotent: a fully initialized Run is accepted
 // as-is, and a half-initialized one re-runs the seeding fan-out before anything observes it.
 func (a *RunActor) resumeRunInitialization(ctx context.Context, st persistedRunState) (*StartRunResp, error) {
+	admitted := st.SeedsApplied
 	if !st.SeedsApplied {
+		// A recovered partial upload may have been persisted before its first OperatorActor index
+		// registration. Route it through the same atomic guarded UpsertRun as fresh StartRun BEFORE
+		// seeding or acceptance, so a Pause All committing mid-recovery can neither omit the Run
+		// from its target set nor let the retry answer 201 under the active lock.
+		if resp, err := a.registerFreshRunAdmission(ctx, st); err != nil || resp != nil {
+			if err != nil {
+				return nil, err
+			}
+			a.cleanupRejectedRunAdmission(ctx)
+			return resp, nil
+		}
+		admitted = true
 		resumed, err := a.completeSeedingPhase(ctx, st)
 		if err != nil {
 			return nil, err
 		}
 		st = resumed
+	}
+	if gateResp, gateErr := a.systemPauseGate(ctx); gateErr != nil {
+		return nil, gateErr
+	} else if gateResp != nil && gateResp.Paused {
+		if admitted {
+			// Admission already won; preserve this Run's archive/scoped inputs and report it parked
+			// instead of rejecting an admitted Run.
+			return admittedParkedStartRunResp(st.RunID, st.Status), nil
+		}
+		return pausedStartRunResp(st.RunID, gateResp.Reason), nil
 	}
 
 	a.syncOperatorAndEvents(ctx, st)
@@ -1652,13 +1812,7 @@ func (a *RunActor) resumeRunInitialization(ctx context.Context, st persistedRunS
 	if err != nil {
 		return nil, err
 	}
-	return &StartRunResp{
-		Accepted:     true,
-		RunID:        st.RunID,
-		Status:       recResp.Status,
-		ErrorCode:    recResp.ErrorCode,
-		ErrorMessage: recResp.ErrorMessage,
-	}, nil
+	return startRunRespFromReconcile(st.RunID, recResp, admitted), nil
 }
 
 // completeSeedingPhase finishes the NodeActor seeding phase of a Run whose initialization never
@@ -2467,20 +2621,21 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 			return resp, nil
 		}
 		lastSt = st
-		if st.Status == RunStatusPaused && st.ResumeQueued {
-			// A ResumeRun that arrived while the run was still PAUSING is applied here, in an owned
-			// reconcile turn: the settle that parked the run and the resume can never interleave.
-			if err := a.applyQueuedResume(ctx); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		if st.PendingRunProjection != nil || a.pendingProjection.Load() != nil {
+		if !(st.Status == RunStatusPaused && st.ResumeQueued) &&
+			(st.PendingRunProjection != nil || a.pendingProjection.Load() != nil) {
 			st = a.retryPendingRunProjection(ctx, st)
 			lastSt = st
 		}
-		if isTerminalRunStatus(st.Status) || st.Status == RunStatusPaused || st.Status == RunStatusDeleting {
-			return a.haltedReconcileResp(ctx, st, totals), nil
+
+		preResp, action, err := a.reconcilePreDispatch(ctx, st, totals)
+		if err != nil {
+			return nil, err
+		}
+		switch action {
+		case reconcilePreStepReturn:
+			return preResp, nil
+		case reconcilePreStepContinue:
+			continue
 		}
 
 		it, err := a.runReconcileIteration(ctx, req, st, &totals)
@@ -2509,6 +2664,97 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 type pendingRerunWork struct {
 	runID   string
 	cascade pendingRerunCascade
+}
+
+type reconcilePreStep int
+
+const (
+	reconcilePreStepProceed reconcilePreStep = iota
+	reconcilePreStepContinue
+	reconcilePreStepReturn
+)
+
+// reconcilePreDispatch applies the paused/queued-resume and durable global-pause gates before any
+// dispatch, returning a terminal response, a directive to continue the loop, or a clean proceed.
+func (a *RunActor) reconcilePreDispatch(
+	ctx context.Context,
+	st persistedRunState,
+	totals reconcileTotals,
+) (*ReconcileResp, reconcilePreStep, error) {
+	if st.Status == RunStatusPaused && st.ResumeQueued {
+		// A ResumeRun that arrived while the run was still PAUSING is applied here, in an owned
+		// reconcile turn: the settle that parked the run and the resume can never interleave.
+		resp, progressed, err := a.reconcileQueuedResume(ctx, st, totals)
+		if err != nil {
+			return nil, reconcilePreStepProceed, err
+		}
+		if progressed {
+			return nil, reconcilePreStepContinue, nil
+		}
+		return resp, reconcilePreStepReturn, nil
+	}
+	if isTerminalRunStatus(st.Status) || st.Status == RunStatusPaused || st.Status == RunStatusDeleting {
+		return a.haltedReconcileResp(ctx, st, totals), reconcilePreStepReturn, nil
+	}
+	// A pause that commits between StartRun admission and the asynchronous PauseRun RPC must never
+	// let this run dispatch.
+	fenceResp, fenceErr := a.reconcileGlobalPauseFence(ctx, st)
+	if fenceErr != nil {
+		return nil, reconcilePreStepProceed, fenceErr
+	}
+	if fenceResp != nil {
+		return fenceResp, reconcilePreStepReturn, nil
+	}
+	return nil, reconcilePreStepProceed, nil
+}
+
+func (a *RunActor) reconcileQueuedResume(
+	ctx context.Context,
+	st persistedRunState,
+	totals reconcileTotals,
+) (*ReconcileResp, bool, error) {
+	progressed, err := a.applyQueuedResume(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	if !progressed {
+		return a.haltedReconcileResp(ctx, st, totals), false, nil
+	}
+	return nil, true, nil
+}
+
+func (a *RunActor) reconcileGlobalPauseFence(
+	ctx context.Context,
+	st persistedRunState,
+) (*ReconcileResp, error) {
+	if st.Status == RunStatusPausing {
+		return nil, nil
+	}
+	gateResp, gateErr := a.systemPauseGate(ctx)
+	if gateErr != nil {
+		return nil, gateErr
+	}
+	if gateResp == nil || !gateResp.Paused {
+		return nil, nil
+	}
+	return &ReconcileResp{
+		RunID:        st.RunID,
+		Status:       st.Status,
+		ErrorCode:    ErrCodeSystemPaused,
+		ErrorMessage: "system is globally paused; reconcile is fenced until SystemResume",
+	}, nil
+}
+
+// durableGlobalPauseActive reads the durable global pause lock at a side-effect admission
+// boundary. OperatorActor commits the lock inside its own actor turn before issuing the
+// asynchronous per-Run pause RPC, so rechecking here serializes fresh task/merge/after admission
+// against that commit: a pause committed before this read always fences the side effect.
+func (a *RunActor) durableGlobalPauseActive(ctx context.Context) (bool, error) {
+	gateResp, gateErr := a.systemPauseGate(ctx)
+	if gateErr != nil {
+		return false, gateErr
+	}
+	return gateResp != nil && gateResp.Paused, nil
 }
 
 type pendingRerunStep struct {
@@ -2855,6 +3101,20 @@ func (a *RunActor) runReconcileIteration(ctx context.Context, req *ReconcileReq,
 	if resp, err := a.publishReconcileAnchors(ctx, state, *totals); err != nil || resp != nil {
 		return reconcileIteration{done: resp}, err
 	}
+	// The durable global lock is committed by OperatorActor before its asynchronous per-Run
+	// PauseRun RPC, which cannot interrupt this in-flight turn. Re-check it after the anchor push
+	// and immediately before fresh task admission so a pause that committed during archive load or
+	// the base-anchor push fences dispatch instead of losing the race.
+	if paused, pauseErr := a.durableGlobalPauseActive(ctx); pauseErr != nil {
+		return reconcileIteration{}, pauseErr
+	} else if paused {
+		return reconcileIteration{done: &ReconcileResp{
+			RunID:        state.st.RunID,
+			Status:       state.st.Status,
+			ErrorCode:    ErrCodeSystemPaused,
+			ErrorMessage: "system is globally paused; reconcile dispatch is fenced until SystemResume",
+		}}, nil
+	}
 
 	dispatched, failed, err := a.applyReconcileDispatches(ctx, state.st.RunID, &state.st, planResult)
 	if err != nil {
@@ -2863,7 +3123,10 @@ func (a *RunActor) runReconcileIteration(ctx context.Context, req *ReconcileReq,
 	totals.dispatched += dispatched
 	// Base always enters the enqueue phase, even after a terminal dispatch failure: it runs the
 	// first enqueue iteration and only then stops. Preserve that observable RPC ordering.
-	enqueued, enqFailed := a.applyReconcileEnqueues(ctx, &state.st, state.loaded, &planResult, failed)
+	enqueued, enqFailed, enqErr := a.applyReconcileEnqueues(ctx, &state.st, state.loaded, &planResult, failed)
+	if enqErr != nil {
+		return reconcileIteration{}, enqErr
+	}
 	totals.enqueued += enqueued
 	if enqFailed {
 		failed = true
@@ -2874,7 +3137,9 @@ func (a *RunActor) runReconcileIteration(ctx context.Context, req *ReconcileReq,
 
 	last := a.applyReconcileReworkAdvances(ctx, &state.st, planResult)
 	a.applyReconcileFallbackAdvances(ctx, planResult)
-	a.dispatchAfterChainSteps(ctx, planResult)
+	if afterErr := a.dispatchAfterChainSteps(ctx, planResult); afterErr != nil {
+		return reconcileIteration{}, afterErr
+	}
 	latest, wake := a.reconcileLoopShouldContinue(ctx, planResult)
 	if latest.RunID != "" {
 		last = latest
@@ -2902,26 +3167,64 @@ func (a *RunActor) loadReconcileLoopState(ctx context.Context) (persistedRunStat
 	return st, nil, nil
 }
 
-// applyQueuedResume applies a ResumeRun that arrived while the run was still PAUSING.
-func (a *RunActor) applyQueuedResume(ctx context.Context) error {
+// applyQueuedResume applies a ResumeRun that arrived while the run was still PAUSING. It reports
+// whether the reconcile loop should continue. A manual queued resume is fenced by the durable
+// global pause lock and stays queued (preserving manual provenance) until SystemResume.
+func (a *RunActor) applyQueuedResume(ctx context.Context) (bool, error) {
 	a.mu.Lock()
 	cur, ok, lErr := a.loadStateLocked(ctx)
 	if lErr != nil {
 		a.mu.Unlock()
-		return lErr
+		return false, lErr
 	}
 	if !ok || cur.Status != RunStatusPaused || !cur.ResumeQueued {
 		a.mu.Unlock()
-		return nil
+		return false, nil
 	}
-	waitingWorkers := a.applyResumeReducerLocked(&cur)
+	queuedGlobal := cur.ResumeQueuedSource == PauseSourceGlobal && cur.ResumeQueuedGeneration > 0
+	if queuedGlobal && cur.ResumeQueuedGeneration < cur.AppliedSystemGeneration {
+		cur.ResumeQueued = false
+		cur.ResumeQueuedSource = ""
+		cur.ResumeQueuedGeneration = 0
+		if sErr := a.saveStateLocked(ctx, cur); sErr != nil {
+			a.mu.Unlock()
+			return false, sErr
+		}
+		a.mu.Unlock()
+		return true, nil
+	}
+	if !queuedGlobal {
+		a.mu.Unlock()
+		gateResp, gateErr := a.systemPauseGate(ctx)
+		if gateErr != nil {
+			return false, gateErr
+		}
+		if gateResp != nil && gateResp.Paused {
+			return false, nil
+		}
+		a.mu.Lock()
+		cur, ok, lErr = a.loadStateLocked(ctx)
+		if lErr != nil {
+			a.mu.Unlock()
+			return false, lErr
+		}
+		if !ok || cur.Status != RunStatusPaused || !cur.ResumeQueued {
+			a.mu.Unlock()
+			return false, nil
+		}
+		if cur.ResumeQueuedSource == PauseSourceGlobal && cur.ResumeQueuedGeneration > 0 {
+			a.mu.Unlock()
+			return true, nil
+		}
+	}
+	waitingWorkers := a.applyResumeReducerLockedWithMode(&cur, cur.ResumeQueuedSource == PauseSourceGlobal)
 	if sErr := a.saveStateLocked(ctx, cur); sErr != nil {
 		a.mu.Unlock()
-		return sErr
+		return false, sErr
 	}
 	a.mu.Unlock()
 	if wErr := a.wakeAnsweredWaitingWorkers(ctx, cur.RunID, waitingWorkers); wErr != nil {
-		return wErr
+		return false, wErr
 	}
 
 	a.mu.Lock()
@@ -2933,7 +3236,7 @@ func (a *RunActor) applyQueuedResume(ctx context.Context) error {
 	if a.opts.ReminderScheduler != nil && a.ID() != "" {
 		_ = a.opts.ReminderScheduler.EnsureReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder, a.opts.ReconcileInterval, a.opts.ReconcileInterval)
 	}
-	return nil
+	return true, nil
 }
 
 // haltedReconcileResp renders the early return of a paused, deleting or terminal run.
@@ -3415,7 +3718,23 @@ func (a *RunActor) applyReconcileDispatches(ctx context.Context, runID string, s
 	if err := a.applyNibTerminalChecks(ctx, plan.nibTerminalChecks); err != nil {
 		return dispatchedNow, false, err
 	}
+	if len(plan.dispatches) == 0 {
+		return a.foldReconcileDispatches(ctx, st, plan, nil, dispatchedNow)
+	}
+	lease, paused, pauseErr := a.beginSchedulingAdmission(ctx, runID)
+	if pauseErr != nil {
+		return dispatchedNow, false, pauseErr
+	}
+	if paused {
+		return dispatchedNow, false, nil
+	}
 	outcomes := a.dispatchNodes(ctx, runID, plan.dispatches)
+	lease.release(ctx)
+	return a.foldReconcileDispatches(ctx, st, plan, outcomes, dispatchedNow)
+}
+
+// foldReconcileDispatches writes the concurrent dispatch batch back in plan order.
+func (a *RunActor) foldReconcileDispatches(ctx context.Context, st *persistedRunState, plan reconcilePlanResult, outcomes []dispatchCallOutcome, dispatchedNow int) (int, bool, error) {
 	// The calls ran concurrently, but the write-back is serialized in plan order: every node is
 	// folded into the same persisted state, so a fast neighbour can never be overwritten by a
 	// slow one, and a single failing node never cancels the batch.
@@ -3461,12 +3780,20 @@ func (a *RunActor) applyReconcileDispatches(ctx context.Context, runID string, s
 // applyReconcileEnqueues submits every queued merge candidate and folds the tickets back.
 // When stopAfterFirst is set (a dispatch already failed the run), it mirrors base by running
 // exactly one enqueue iteration before returning.
-func (a *RunActor) applyReconcileEnqueues(ctx context.Context, st *persistedRunState, loaded *plan.LoadedArchive, plan *reconcilePlanResult, stopAfterFirst bool) (int, bool) {
+func (a *RunActor) applyReconcileEnqueues(ctx context.Context, st *persistedRunState, loaded *plan.LoadedArchive, plan *reconcilePlanResult, stopAfterFirst bool) (int, bool, error) {
 	enqueuedNow := 0
 	for _, enq := range plan.enqueues {
+		lease, paused, pauseErr := a.beginSchedulingAdmission(ctx, st.RunID)
+		if pauseErr != nil {
+			return enqueuedNow, false, pauseErr
+		}
+		if paused {
+			return enqueuedNow, false, nil
+		}
 		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
 		resp, eErr := a.opts.MergeController.EnqueueCandidate(stepCtx, enq.repoURL, enq.targetBranch, enq.req)
 		cancelStep()
+		lease.release(ctx)
 		// The completion ticket already carries the merged tip, so the reducer never needs a
 		// second cross-actor merge-state round trip on the enqueue path.
 		latestTip := ""
@@ -3496,10 +3823,10 @@ func (a *RunActor) applyReconcileEnqueues(ctx context.Context, st *persistedRunS
 			a.publishTopologyFor(ctx, changedRunID, topologyReasonMergeCandidateEnqueued, changed.CurrentEpoch)
 		}
 		if failed || stopAfterFirst {
-			return enqueuedNow, failed
+			return enqueuedNow, failed, nil
 		}
 	}
-	return enqueuedNow, false
+	return enqueuedNow, false, nil
 }
 
 // foldMergeEnqueueLocked folds one EnqueueCandidate response into its merge host record.
@@ -3739,22 +4066,45 @@ func (a *RunActor) advanceFallbackTarget(ctx context.Context, advance fallbackAd
 }
 
 // dispatchAfterChainSteps hands every planned after step to its out-of-turn dispatcher.
-func (a *RunActor) dispatchAfterChainSteps(ctx context.Context, plan reconcilePlanResult) {
-	// After chain steps run outside the actor turn; the callback re-enters Reconcile.
+func (a *RunActor) dispatchAfterChainSteps(ctx context.Context, plan reconcilePlanResult) error {
+	// After chain steps run outside the actor turn; the callback re-enters Reconcile. Each step
+	// acquires a durable scheduling admission lease before its worker side effect and releases it
+	// only after execute_action returns, so a pending Pause All commits after the in-flight step.
 	for _, act := range plan.afterDispatches {
+		lease, paused, pauseErr := a.beginSchedulingAdmission(ctx, act.req.RunID)
+		if pauseErr != nil {
+			return pauseErr
+		}
+		if paused {
+			return nil
+		}
 		if a.opts.TaskDispatcher != nil {
-			a.opts.TaskDispatcher.DispatchAfterStep(ctx, AfterStepTaskRequest{
-				RunID:        act.req.RunID,
-				HostNodeAddr: act.hostCanon,
-				Epoch:        act.epoch,
-				StepIndex:    act.stepIndex,
-				Req:          act.req,
-				Tolerations:  act.tolerations,
-			})
+			a.dispatchAfterStepLeased(ctx, act, lease)
 			continue
 		}
-		go a.dispatchAfterStep(ctx, act)
+		go a.dispatchAfterStep(ctx, act, lease)
 	}
+	return nil
+}
+
+// dispatchAfterStepLeased hands one after step to the configured dispatcher, releasing the
+// admission lease after the worker side effect completes.
+func (a *RunActor) dispatchAfterStepLeased(ctx context.Context, act afterStepDispatch, lease *schedulingAdmissionLease) {
+	req := AfterStepTaskRequest{
+		RunID:        act.req.RunID,
+		HostNodeAddr: act.hostCanon,
+		Epoch:        act.epoch,
+		StepIndex:    act.stepIndex,
+		Req:          act.req,
+		Tolerations:  act.tolerations,
+	}
+	release := func(releaseCtx context.Context) { lease.release(releaseCtx) }
+	if admitted, ok := a.opts.TaskDispatcher.(AfterStepAdmissionDispatcher); ok {
+		admitted.DispatchAfterStepAdmitted(ctx, req, release)
+		return
+	}
+	a.opts.TaskDispatcher.DispatchAfterStep(ctx, req)
+	release(ctx)
 }
 
 // reconcileLoopShouldContinue decides whether another planning pass is required.
@@ -7844,7 +8194,8 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 	if resp := validatePauseRequest(req); resp != nil {
 		return resp, nil
 	}
-	force := req.Immediate
+	source := normalizePauseSource(req.PauseSource)
+	force := req.Immediate || source == PauseSourceEstop
 
 	a.mu.Lock()
 	st, badResp, err := a.loadPauseStateLocked(ctx)
@@ -7856,14 +8207,30 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 		a.mu.Unlock()
 		return badResp, nil
 	}
-	toPause, toCancel := a.applyPauseIntentLocked(&st, req, force)
+	skipResp, freshGen, prepErr := a.prepareGlobalPauseLocked(ctx, &st, source, req.Generation)
+	if prepErr != nil {
+		a.mu.Unlock()
+		return nil, prepErr
+	}
+	if skipResp != nil {
+		a.mu.Unlock()
+		return skipResp, nil
+	}
+	toPause, toCancel := a.applyPauseIntentLocked(&st, req, force, source, freshGen)
+	estopGen := uint64(0)
+	if source == PauseSourceEstop {
+		estopGen = st.AppliedSystemGeneration
+		if estopGen == 0 {
+			estopGen = 1
+		}
+	}
 	if err := a.saveStateLocked(ctx, st); err != nil {
 		a.mu.Unlock()
 		return nil, err
 	}
 	a.mu.Unlock()
 
-	pauseErr := a.pauseWorkers(ctx, st.RunID, toPause, force, req.Reason)
+	pauseErr := a.pauseWorkers(ctx, st.RunID, toPause, force, estopGen, req.Reason)
 	if force {
 		a.forcePauseMerges(ctx, toCancel)
 	}
@@ -7907,10 +8274,105 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 		a.syncOperatorAndEvents(ctx, st)
 	}
 	return &PauseRunResp{
-		Paused: st.Status == RunStatusPaused || st.Status == RunStatusPausing,
-		RunID:  st.RunID,
-		Status: st.Status,
+		Paused:      st.Status == RunStatusPaused || st.Status == RunStatusPausing,
+		RunID:       st.RunID,
+		Status:      st.Status,
+		PauseSource: effectivePauseSource(st),
+		Revision:    st.Revision,
 	}, nil
+}
+
+// prepareGlobalPauseLocked fences a global pause intent by generation and skips Runs a global
+// pause must not touch. Caller holds a.mu; a non-nil response is the skipped result.
+func (a *RunActor) prepareGlobalPauseLocked(
+	ctx context.Context,
+	st *persistedRunState,
+	source string,
+	gen uint64,
+) (*PauseRunResp, bool, error) {
+	if source != PauseSourceGlobal && source != PauseSourceEstop {
+		return nil, true, nil
+	}
+	advanced := false
+	if gen > 0 {
+		if gen < st.AppliedSystemGeneration {
+			return skippedPauseResp(*st), false, nil
+		}
+		if gen > st.AppliedSystemGeneration {
+			st.AppliedSystemGeneration = gen
+			advanced = true
+		}
+	}
+	if canGlobalPause(*st) {
+		return nil, gen == 0 || advanced, nil
+	}
+	if advanced {
+		if err := a.saveStateLocked(ctx, *st); err != nil {
+			return nil, false, err
+		}
+	}
+	return skippedPauseResp(*st), false, nil
+}
+
+func skippedPauseResp(st persistedRunState) *PauseRunResp {
+	return &PauseRunResp{
+		RunID:       st.RunID,
+		Status:      st.Status,
+		PauseSource: effectivePauseSource(st),
+		Skipped:     true,
+		Revision:    st.Revision,
+	}
+}
+
+// systemPauseGate reads the durable global pause lock when the configured OperatorIndex exposes it.
+func (a *RunActor) systemPauseGate(ctx context.Context) (*SystemPauseResp, error) {
+	if a.opts.OperatorIndex == nil {
+		return nil, nil
+	}
+	gate, ok := a.opts.OperatorIndex.(SystemPauseGate)
+	if !ok {
+		return nil, nil
+	}
+	return gate.GetSystemPauseStatus(ctx)
+}
+
+// normalizePauseSource maps an empty or unknown source to a manual pause.
+func normalizePauseSource(source string) string {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case PauseSourceGlobal:
+		return PauseSourceGlobal
+	case PauseSourceEstop:
+		return PauseSourceEstop
+	default:
+		return PauseSourceManual
+	}
+}
+
+// effectivePauseSource returns the persisted provenance, deriving manual for legacy paused runs
+// that predate the PauseSource field.
+func effectivePauseSource(st persistedRunState) string {
+	if st.PauseSource != "" {
+		return st.PauseSource
+	}
+	if st.ManualPaused {
+		return PauseSourceManual
+	}
+	return ""
+}
+
+// canGlobalPause reports whether a global pause may touch the Run. A Run the operator paused
+// manually stays manual, and terminal Runs are never revived or touched.
+func canGlobalPause(st persistedRunState) bool {
+	if isTerminalRunStatus(st.Status) || st.Status == RunStatusDeleting {
+		return false
+	}
+	if st.ManualPaused && st.PauseSource != PauseSourceGlobal && st.PauseSource != PauseSourceEstop {
+		return false
+	}
+	if st.PauseSource == PauseSourceManual {
+		return false
+	}
+	return true
 }
 
 func validatePauseRequest(req *PauseRunReq) *PauseRunResp {
@@ -7958,23 +8420,31 @@ func (a *RunActor) loadPauseStateLocked(ctx context.Context) (persistedRunState,
 }
 
 // applyPauseIntentLocked records the pause intent and returns the worker/merge RPC targets.
-func (a *RunActor) applyPauseIntentLocked(st *persistedRunState, req *PauseRunReq, force bool) ([]string, []cancelMergeAction) {
+func (a *RunActor) applyPauseIntentLocked(st *persistedRunState, req *PauseRunReq, force bool, source string, freshGen bool) ([]string, []cancelMergeAction) {
 	prev := st.Status
 	st.ManualPaused = true
+	st.PauseSource = source
 	// An operator pause cancels a resume that was still queued: the last intent wins, so a stop
 	// that races a resume must leave the run parked instead of resurrecting it.
 	st.ResumeQueued = false
+	st.ResumeQueuedSource = ""
+	st.ResumeQueuedGeneration = 0
 	// The grace deadline belongs to ONE pause session (design D14): a fresh session clears any stale
 	// deadline, a re-entrant pause keeps it unless the caller supplies a new value, and the forced
 	// path never leaves a deadline behind.
-	applyPauseGraceDeadline(a, st, req, force, prev)
-	if force {
+	applyPauseGraceDeadline(a, st, req, force, prev, freshGen)
+	estop := source == PauseSourceEstop
+	if force && !estop {
 		st.ForcePause = true
 	}
 	if prev != RunStatusPausing && prev != RunStatusPaused {
 		st.PausedAt = a.opts.Clock()
 	}
 
+	// An emergency stop is noncooperative: it never waits for a graceful hand-in and never
+	// cancels attempts (which would make them terminal and unrecoverable). It fences the active
+	// attempt through PauseTask with EstopGeneration, letting the normal PendingRelease path
+	// retire the registry lease and a later SystemResume recover from the last checkpoint.
 	var toPause []string
 	var toCancel []cancelMergeAction
 	for canon, rec := range st.Nodes {
@@ -8002,7 +8472,7 @@ func (a *RunActor) applyPauseIntentLocked(st *persistedRunState, req *PauseRunRe
 		return toPause, toCancel
 	}
 	st.Status = RunStatusPaused
-	if force {
+	if force && !estop {
 		st.ForcePause = false
 	}
 	if prev != RunStatusPaused {
@@ -8011,12 +8481,16 @@ func (a *RunActor) applyPauseIntentLocked(st *persistedRunState, req *PauseRunRe
 	return toPause, toCancel
 }
 
-func applyPauseGraceDeadline(a *RunActor, st *persistedRunState, req *PauseRunReq, force bool, prev RunStatus) {
+func applyPauseGraceDeadline(a *RunActor, st *persistedRunState, req *PauseRunReq, force bool, prev RunStatus, freshGen bool) {
 	switch {
 	case force:
 		st.PauseGraceDeadline = time.Time{}
 	case req.GraceSeconds != nil:
-		st.PauseGraceDeadline = a.opts.Clock().Add(time.Duration(*req.GraceSeconds) * time.Second)
+		// A same-generation replay (restart recovery) preserves the durable deadline instead of
+		// restarting the grace timer; only a fresh generation computes a new deadline.
+		if freshGen {
+			st.PauseGraceDeadline = a.opts.Clock().Add(time.Duration(*req.GraceSeconds) * time.Second)
+		}
 	case prev != RunStatusPausing:
 		st.PauseGraceDeadline = time.Time{}
 	}
@@ -8130,7 +8604,7 @@ func pauseForceMergeActions(st *persistedRunState, reason string) []cancelMergeA
 // publish a PAUSED run whose node records still look alive.
 func (a *RunActor) executePausingTickActions(ctx context.Context, st persistedRunState, tick pausingTickActions) (persistedRunState, error) {
 	if tick.force {
-		pauseErr := a.pauseWorkers(ctx, st.RunID, tick.forceNodes, true, "pause_grace_expired")
+		pauseErr := a.pauseWorkers(ctx, st.RunID, tick.forceNodes, true, 0, "pause_grace_expired")
 		if len(tick.forceMerges) > 0 && a.opts.MergeController != nil {
 			a.forcePauseMerges(ctx, tick.forceMerges)
 		}
@@ -8168,7 +8642,14 @@ func (a *RunActor) executePausingTickActions(ctx context.Context, st persistedRu
 		}
 		return cur, pauseErr
 	}
-	pauseErr := a.pauseWorkers(ctx, st.RunID, tick.resendNodes, false, "pause_resend")
+	estopGen := uint64(0)
+	if st.PauseSource == PauseSourceEstop {
+		estopGen = st.AppliedSystemGeneration
+		if estopGen == 0 {
+			estopGen = 1
+		}
+	}
+	pauseErr := a.pauseWorkers(ctx, st.RunID, tick.resendNodes, false, estopGen, "pause_resend")
 	// The resend RPC folds nib's accepted-pause outcome into storage; when that settles the run
 	// to PAUSED, the planner snapshot is stale and would hide the transition from
 	// publishReconcileProjections (leaving OperatorActor and WS at PAUSING forever).
@@ -8185,8 +8666,9 @@ func (a *RunActor) executePausingTickActions(ctx context.Context, st persistedRu
 }
 
 // pauseWorkers asks every collected worker host to hand in its work. The RPC is idempotent, so a
-// repeated pause re-sends it, and a forced pause aborts the container instead.
-func (a *RunActor) pauseWorkers(ctx context.Context, runID string, toPause []string, force bool, reason string) error {
+// repeated pause re-sends it, and a forced pause aborts the container instead. A non-zero
+// estopGen issues a fenced E-Stop pause (never a cancel) so the attempt stays recoverable.
+func (a *RunActor) pauseWorkers(ctx context.Context, runID string, toPause []string, force bool, estopGen uint64, reason string) error {
 	_ = runID
 	bridge := a.nibBridge()
 	if bridge == nil {
@@ -8195,12 +8677,12 @@ func (a *RunActor) pauseWorkers(ctx context.Context, runID string, toPause []str
 		}
 		return nil
 	}
-	return a.pauseNibTasks(ctx, bridge, toPause, force, reason)
+	return a.pauseNibTasks(ctx, bridge, toPause, force, estopGen, reason)
 }
 
 // pauseNibTasks advances each task's ControlVersion and issues PauseTask/CancelTask through nib,
 // folding every accepted outcome into the matching node record.
-func (a *RunActor) pauseNibTasks(ctx context.Context, bridge *NibTaskBridge, toPause []string, force bool, reason string) error {
+func (a *RunActor) pauseNibTasks(ctx context.Context, bridge *NibTaskBridge, toPause []string, force bool, estopGen uint64, reason string) error {
 	targets, err := a.advanceNibControlTargets(ctx, toPause)
 	if err != nil {
 		return err
@@ -8211,13 +8693,20 @@ func (a *RunActor) pauseNibTasks(ctx context.Context, bridge *NibTaskBridge, toP
 		var status model.TaskStatus
 		var accepted bool
 		var callErr error
-		if force {
+		switch {
+		case estopGen > 0:
+			resp, pErr := bridge.PauseForEstop(stepCtx, target.taskID, target.generation, target.controlVersion, estopGen, reason)
+			callErr = pErr
+			if resp != nil {
+				status, accepted = resp.Status, resp.Accepted
+			}
+		case force:
 			resp, cErr := bridge.Cancel(stepCtx, target.taskID, target.generation, target.controlVersion, reason)
 			callErr = cErr
 			if resp != nil {
 				status, accepted = resp.Status, resp.Accepted
 			}
-		} else {
+		default:
 			resp, pErr := bridge.Pause(stepCtx, target.taskID, target.generation, target.controlVersion, reason)
 			callErr = pErr
 			if resp != nil {
@@ -8234,7 +8723,7 @@ func (a *RunActor) pauseNibTasks(ctx context.Context, bridge *NibTaskBridge, toP
 		if !accepted {
 			continue
 		}
-		if fErr := a.foldNibPauseOutcome(ctx, target, status, force); fErr != nil && firstErr == nil {
+		if fErr := a.foldNibPauseOutcome(ctx, target, status, force && estopGen == 0); fErr != nil && firstErr == nil {
 			firstErr = fErr
 		}
 	}
@@ -8275,7 +8764,7 @@ func (a *RunActor) pauseSupersededResume(ctx context.Context, canon string) erro
 	}
 	if getErr == nil && snapshot != nil && snapshot.Found &&
 		snapshot.Status != model.TaskStatusPaused && !snapshot.Status.IsTerminal() {
-		return a.pauseNibTasks(ctx, bridge, []string{canon}, force, "superseded_resume")
+		return a.pauseNibTasks(ctx, bridge, []string{canon}, force, 0, "superseded_resume")
 	}
 	return a.foldSupersededResumePaused(ctx, canon, taskID, generation)
 }
@@ -8428,7 +8917,14 @@ func (a *RunActor) forcePauseMerges(ctx context.Context, toCancel []cancelMergeA
 // ResumeRun clears manual pause, resets paused/failed workers back to PENDING (leaving checkpoints intact),
 // and triggers reconciliation. A run that is still PAUSING cannot be resumed on this turn: the queued
 // intent is persisted instead and applied by the reconcile pass that observes the settle into PAUSED.
-func (a *RunActor) ResumeRun(ctx context.Context, _ *ResumeRunReq) (*ResumeRunResp, error) {
+func (a *RunActor) ResumeRun(ctx context.Context, req *ResumeRunReq) (*ResumeRunResp, error) {
+	if req == nil {
+		req = &ResumeRunReq{}
+	}
+	source := normalizePauseSource(req.Source)
+	if blocked, gateErr := a.rejectManualResumeWhilePaused(ctx, source); gateErr != nil || blocked != nil {
+		return blocked, gateErr
+	}
 	a.mu.Lock()
 	st, badResp, err := a.loadResumeStateLocked(ctx)
 	if err != nil {
@@ -8439,24 +8935,27 @@ func (a *RunActor) ResumeRun(ctx context.Context, _ *ResumeRunReq) (*ResumeRunRe
 		a.mu.Unlock()
 		return badResp, nil
 	}
+	skipResp, globalGen, prepErr := a.prepareGlobalResumeLocked(ctx, &st, source, req.Generation)
+	if prepErr != nil {
+		a.mu.Unlock()
+		return nil, prepErr
+	}
+	if skipResp != nil {
+		a.mu.Unlock()
+		return skipResp, nil
+	}
 	if st.Status == RunStatusPausing {
-		// The grace deadline stays armed: a straggler that never hands in must still be terminated
-		// by the deadline pass, and only then does the queued resume become applicable.
-		st.ResumeQueued = true
-		if sErr := a.saveStateLocked(ctx, st); sErr != nil {
+		queuedResp, qErr := a.queueResumeWhilePausing(ctx, &st, source, req.Generation, globalGen)
+		if qErr != nil {
 			a.mu.Unlock()
-			return nil, sErr
+			return nil, qErr
 		}
 		a.mu.Unlock()
 		a.syncOperatorAndEvents(ctx, st)
-		return &ResumeRunResp{
-			Queued: true,
-			RunID:  st.RunID,
-			Status: st.Status,
-		}, nil
+		return queuedResp, nil
 	}
 
-	waitingWorkers := a.applyResumeReducerLocked(&st)
+	waitingWorkers := a.applyResumeReducerLockedWithMode(&st, source == PauseSourceGlobal || source == PauseSourceEstop)
 	if err := a.saveStateLocked(ctx, st); err != nil {
 		a.mu.Unlock()
 		return nil, err
@@ -8488,11 +8987,121 @@ func (a *RunActor) ResumeRun(ctx context.Context, _ *ResumeRunReq) (*ResumeRunRe
 	if wakeErr != nil {
 		return nil, wakeErr
 	}
+	if cur, ok, lErr := a.loadStateLocked(ctx); lErr == nil && ok {
+		st = cur
+	}
 	return &ResumeRunResp{
-		Resumed: true,
-		RunID:   st.RunID,
-		Status:  recResp.Status,
+		Resumed:  true,
+		RunID:    st.RunID,
+		Status:   recResp.Status,
+		Revision: st.Revision,
 	}, nil
+}
+
+// rejectManualResumeWhilePaused returns a system-paused response when a manual resume runs while
+// the durable global pause lock is active. Global resumes bypass the gate.
+func (a *RunActor) rejectManualResumeWhilePaused(ctx context.Context, source string) (*ResumeRunResp, error) {
+	if source == PauseSourceGlobal || source == PauseSourceEstop {
+		return nil, nil
+	}
+	gateResp, gateErr := a.systemPauseGate(ctx)
+	if gateErr != nil {
+		return nil, gateErr
+	}
+	if gateResp != nil && gateResp.Paused {
+		return &ResumeRunResp{
+			RunID:        a.ID(),
+			ErrorCode:    ErrCodeSystemPaused,
+			ErrorMessage: "system is globally paused; resume the system before resuming runs",
+		}, nil
+	}
+	return nil, nil
+}
+
+// prepareGlobalResumeLocked fences a global resume intent by generation and skips Runs a global
+// resume must not touch. Caller holds a.mu; a non-nil response is the skipped result.
+func (a *RunActor) prepareGlobalResumeLocked(
+	ctx context.Context,
+	st *persistedRunState,
+	source string,
+	gen uint64,
+) (*ResumeRunResp, bool, error) {
+	if source != PauseSourceGlobal && source != PauseSourceEstop {
+		return nil, false, nil
+	}
+	globalGen := gen > 0
+	advanced := false
+	if globalGen {
+		if gen < st.AppliedSystemGeneration {
+			return skippedResumeResp(*st), globalGen, nil
+		}
+		if gen > st.AppliedSystemGeneration {
+			st.AppliedSystemGeneration = gen
+			advanced = true
+		}
+	}
+	if canGlobalResume(*st) {
+		return nil, globalGen, nil
+	}
+	if advanced {
+		if err := a.saveStateLocked(ctx, *st); err != nil {
+			return nil, globalGen, err
+		}
+	}
+	return skippedResumeResp(*st), globalGen, nil
+}
+
+func skippedResumeResp(st persistedRunState) *ResumeRunResp {
+	return &ResumeRunResp{
+		RunID:       st.RunID,
+		Status:      st.Status,
+		PauseSource: effectivePauseSource(st),
+		Skipped:     true,
+		Revision:    st.Revision,
+	}
+}
+
+// queueResumeWhilePausing records a resume that must wait for a PAUSING Run to settle. Caller
+// holds a.mu and is responsible for unlocking and syncing operator/event state.
+func (a *RunActor) queueResumeWhilePausing(
+	ctx context.Context,
+	st *persistedRunState,
+	source string,
+	gen uint64,
+	globalGen bool,
+) (*ResumeRunResp, error) {
+	// The grace deadline stays armed: a straggler that never hands in must still be terminated
+	// by the deadline pass, and only then does the queued resume become applicable.
+	st.ResumeQueued = true
+	st.ResumeQueuedSource = source
+	if globalGen {
+		st.ResumeQueuedGeneration = gen
+	} else {
+		st.ResumeQueuedGeneration = 0
+	}
+	if err := a.saveStateLocked(ctx, *st); err != nil {
+		return nil, err
+	}
+	st.Revision++
+	return &ResumeRunResp{
+		Queued:      true,
+		RunID:       st.RunID,
+		Status:      st.Status,
+		PauseSource: effectivePauseSource(*st),
+		Revision:    st.Revision,
+	}, nil
+}
+
+// canGlobalResume reports whether a global resume may touch the Run: only globally paused Runs,
+// never a manually paused Run and never a FAILED Run.
+func canGlobalResume(st persistedRunState) bool {
+	if st.Status == RunStatusFailed || isTerminalRunStatus(st.Status) || st.Status == RunStatusDeleting {
+		return false
+	}
+	if !st.ManualPaused {
+		return false
+	}
+	return st.PauseSource == PauseSourceGlobal || st.PauseSource == PauseSourceEstop
 }
 
 // loadResumeStateLocked loads the Run and rejects states that can never be resumed.
@@ -8515,18 +9124,22 @@ func (a *RunActor) loadResumeStateLocked(ctx context.Context) (persistedRunState
 	return st, nil, nil
 }
 
-// applyResumeReducerLocked is the pure state transition of a resume: it clears the pause intent and
+// applyResumeReducerLockedWithMode is the pure state transition of a resume: it clears the pause intent and
 // rewinds everything the pause stopped, without any Actor RPC. The caller holds a.mu, saves the
-// returned state and then dispatches outside the lock.
+// returned state and then dispatches outside the lock. preserveFailed protects FAILED nodes during
+// a global resume.
 //
 // It returns the WAITING_HUMAN workers whose decision cards were already answered while the run was
 // paused; those have no pending human input left and must be handed back to the scheduler.
-func (a *RunActor) applyResumeReducerLocked(st *persistedRunState) []string {
+func (a *RunActor) applyResumeReducerLockedWithMode(st *persistedRunState, preserveFailed bool) []string {
 	now := a.opts.Clock()
 	st.ManualPaused = false
+	st.PauseSource = ""
 	st.Status = RunStatusRunning
 	st.ErrorMessage = ""
 	st.ResumeQueued = false
+	st.ResumeQueuedSource = ""
+	st.ResumeQueuedGeneration = 0
 	st.PauseGraceDeadline = time.Time{}
 	st.ForcePause = false
 
@@ -8538,7 +9151,7 @@ func (a *RunActor) applyResumeReducerLocked(st *persistedRunState) []string {
 		for i := range rec.AfterSteps {
 			a.rewindAfterStepForResume(st, canon, &rec.AfterSteps[i], now)
 		}
-		if resumeNodeRecord(st, canon, rec) {
+		if resumeNodeRecordWithMode(st, canon, rec, preserveFailed) {
 			waitingWorkers = append(waitingWorkers, canon)
 		}
 	}
@@ -8587,16 +9200,18 @@ func (a *RunActor) rewindAfterStepForResume(st *persistedRunState, canon string,
 	}
 }
 
-// resumeNodeRecord rewinds one node record and reports whether it is a WAITING_HUMAN worker.
-func resumeNodeRecord(st *persistedRunState, canon string, rec *nodeStateRecord) bool {
+func resumeNodeRecordWithMode(st *persistedRunState, canon string, rec *nodeStateRecord, preserveFailed bool) bool {
 	switch {
 	case rec.Status == StatusFailed:
 		// A FAILED node's nib task is terminal and cannot be resumed in place. Bump the
 		// deterministic generation so Reconcile submits a fresh attempt while preserving
-		// the node's checkpoints and work-branch state.
-		bumpNibTaskGenerationIfOwned(rec)
-		rec.Status = StatusPending
-		rec.ErrorMessage = ""
+		// the node's checkpoints and work-branch state. A global resume never revives
+		// failed work.
+		if !preserveFailed {
+			bumpNibTaskGenerationIfOwned(rec)
+			rec.Status = StatusPending
+			rec.ErrorMessage = ""
+		}
 	case rec.Status == StatusPaused:
 		rec.Status = StatusPending
 		rec.ErrorMessage = ""
@@ -9400,6 +10015,29 @@ func (a *RunActor) scheduleAsyncResume(ctx context.Context, addr string) {
 	a.wakeReconcileAsync(context.WithoutCancel(ctx), "resume-failed:"+addr)
 }
 
+// systemPausedRerunResp returns a structured refusal when the durable global pause lock is active.
+func (a *RunActor) systemPausedRerunResp(ctx context.Context) (*RerunNodeResp, error) {
+	gateResp, gateErr := a.systemPauseGate(ctx)
+	if gateErr != nil {
+		return nil, gateErr
+	}
+	if gateResp == nil || !gateResp.Paused {
+		return nil, nil
+	}
+	status := RunStatus("")
+	a.mu.Lock()
+	if cur, ok, err := a.loadStateLocked(ctx); err == nil && ok {
+		status = cur.Status
+	}
+	a.mu.Unlock()
+	return &RerunNodeResp{
+		Accepted:     false,
+		RunStatus:    status,
+		ErrorCode:    ErrCodeSystemPaused,
+		ErrorMessage: "system is globally paused; resume the system before rerunning nodes",
+	}, nil
+}
+
 // RerunNode cascades epoch++ resets across NodeAddr and its transitive downstream subgraph.
 // A rerun is refused with ErrCodeConflict (ErrRunConflict, HTTP 409) only when the target or one
 // of its transitive downstream nodes was CONFIRMED merged into an external branch (a `github_pr`
@@ -9411,6 +10049,9 @@ func (a *RunActor) scheduleAsyncResume(ctx context.Context, addr string) {
 func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNodeResp, error) {
 	if req == nil || strings.TrimSpace(req.NodeAddr) == "" {
 		return &RerunNodeResp{Accepted: false, ErrorCode: ErrCodeInvalidInput, ErrorMessage: "node_addr is required"}, nil
+	}
+	if pausedResp, err := a.systemPausedRerunResp(ctx); err != nil || pausedResp != nil {
+		return pausedResp, err
 	}
 
 	a.mu.Lock()
@@ -9531,6 +10172,13 @@ func (a *RunActor) prepareRerunStateLocked(
 ) {
 	st.Status = RunStatusRunning
 	st.ManualPaused = false
+	st.PauseSource = ""
+	st.ResumeQueued = false
+	st.ResumeQueuedSource = ""
+	st.ResumeQueuedGeneration = 0
+	st.PauseGraceDeadline = time.Time{}
+	st.ForcePause = false
+	st.PausedAt = time.Time{}
 	st.ErrorMessage = ""
 	st.Outputs = make(map[string]EvaluatedOutput)
 	if !a.isAsyncMode() {
@@ -10594,6 +11242,35 @@ func (a *RunActor) GetRunState(ctx context.Context, _ *GetRunStateReq) (*GetRunS
 func buildRunStateRespLocked(st *persistedRunState) *GetRunStateResp {
 	nodes := buildNodeRunSummaries(st)
 
+	sources, preserves := buildRunStateAuxiliary(st)
+
+	return &GetRunStateResp{
+		RunID:         st.RunID,
+		Namespace:     st.Namespace,
+		Status:        st.Status,
+		ManualPaused:  st.ManualPaused,
+		PauseSource:   effectivePauseSource(*st),
+		PlanBlobKey:   st.PlanBlobKey,
+		PlanSHA256:    st.PlanSHA256,
+		ErrorMessage:  st.ErrorMessage,
+		Nodes:         nodes,
+		Outputs:       cloneEvaluatedOutputs(st.Outputs),
+		Sources:       sources,
+		Preserves:     preserves,
+		Ledger:        cloneLedgerSnapshot(st.Ledger),
+		CreatedAt:     st.CreatedAt,
+		UpdatedAt:     st.UpdatedAt,
+		TrapDecisions: cloneDecisionCards(st.TrapDecisions),
+
+		PublishedArtifacts: clonePublishedArtifacts(st.PublishedArtifacts),
+		Lineage:            cloneDivergeLineage(st.Lineage),
+		NodeOverrides:      cloneNodeOverrides(st.NodeOverrides),
+		CreatedBy:          st.CreatedBy,
+		MCPLineageDepth:    st.MCPLineageDepth,
+	}
+}
+
+func buildRunStateAuxiliary(st *persistedRunState) ([]SourceRuntimeState, []gitx.PreserveRef) {
 	sources := make([]SourceRuntimeState, 0, len(st.Sources))
 	for _, s := range st.Sources {
 		sources = append(sources, SourceRuntimeState{
@@ -10618,30 +11295,7 @@ func buildRunStateRespLocked(st *persistedRunState) *GetRunStateResp {
 		}
 		return preserves[i].Branch < preserves[j].Branch
 	})
-
-	return &GetRunStateResp{
-		RunID:         st.RunID,
-		Namespace:     st.Namespace,
-		Status:        st.Status,
-		ManualPaused:  st.ManualPaused,
-		PlanBlobKey:   st.PlanBlobKey,
-		PlanSHA256:    st.PlanSHA256,
-		ErrorMessage:  st.ErrorMessage,
-		Nodes:         nodes,
-		Outputs:       cloneEvaluatedOutputs(st.Outputs),
-		Sources:       sources,
-		Preserves:     preserves,
-		Ledger:        cloneLedgerSnapshot(st.Ledger),
-		CreatedAt:     st.CreatedAt,
-		UpdatedAt:     st.UpdatedAt,
-		TrapDecisions: cloneDecisionCards(st.TrapDecisions),
-
-		PublishedArtifacts: clonePublishedArtifacts(st.PublishedArtifacts),
-		Lineage:            cloneDivergeLineage(st.Lineage),
-		NodeOverrides:      cloneNodeOverrides(st.NodeOverrides),
-		CreatedBy:          st.CreatedBy,
-		MCPLineageDepth:    st.MCPLineageDepth,
-	}
+	return sources, preserves
 }
 
 func buildNodeRunSummaries(st *persistedRunState) []NodeRunSummary {

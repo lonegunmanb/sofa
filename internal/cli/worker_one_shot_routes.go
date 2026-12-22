@@ -21,6 +21,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/redact"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
+	"github.com/lonegunmanb/sofa/nib/turnrt"
 	nibworker "github.com/lonegunmanb/sofa/nib/worker"
 )
 
@@ -98,12 +99,40 @@ func (r *workerOneShotRoutes) handleExecuteAction(wr http.ResponseWriter, req *h
 		http.Error(wr, fmt.Sprintf("daemon: decode execute_action request: %v", err), http.StatusBadRequest)
 		return
 	}
-	resp, err := r.executeAction(req.Context(), payload)
+	ctx, release, admitErr := r.beginOneShot(req.Context())
+	if admitErr != nil {
+		writeOneShotAdmissionError(wr, admitErr)
+		return
+	}
+	defer release()
+	resp, err := r.executeAction(ctx, payload)
 	if err != nil {
 		http.Error(wr, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	writeOneShotJSON(wr, resp)
+}
+
+func (r *workerOneShotRoutes) beginOneShot(ctx context.Context) (context.Context, func(), error) {
+	if r == nil || r.worker == nil {
+		return ctx, func() {}, nil
+	}
+	workCtx, release, err := r.worker.BeginOneShotWorkload(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return workCtx, release, nil
+}
+
+func writeOneShotAdmissionError(wr http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, nibworker.ErrEmergencyStop):
+		http.Error(wr, err.Error(), http.StatusConflict)
+	case errors.Is(err, turnrt.ErrClosed):
+		http.Error(wr, err.Error(), http.StatusServiceUnavailable)
+	default:
+		http.Error(wr, err.Error(), http.StatusInternalServerError)
+	}
 }
 
 func (r *workerOneShotRoutes) executeAction(ctx context.Context, req runner.ExecuteActionRequest) (runner.ExecuteActionResponse, error) {
@@ -251,7 +280,13 @@ func (r *workerOneShotRoutes) handlePollTrap(wr http.ResponseWriter, req *http.R
 		http.Error(wr, fmt.Sprintf("daemon: decode poll_trap request: %v", err), http.StatusBadRequest)
 		return
 	}
-	resp, err := r.pollTrap(req.Context(), payload)
+	ctx, release, admitErr := r.beginOneShot(req.Context())
+	if admitErr != nil {
+		writeOneShotAdmissionError(wr, admitErr)
+		return
+	}
+	defer release()
+	resp, err := r.pollTrap(ctx, payload)
 	if err != nil {
 		http.Error(wr, err.Error(), http.StatusInternalServerError)
 		return

@@ -37,6 +37,10 @@ type TaskRecord struct {
 	RequeueAfterRelease      bool                      `json:"requeue_after_release,omitempty"`
 	WaitForHumanAfterRelease bool                      `json:"wait_for_human_after_release,omitempty"`
 	ManualPaused             bool                      `json:"manual_paused,omitempty"`
+	// EstopGeneration fences an attempt that was active when a global E-Stop
+	// committed. While non-zero the authoritative write boundary rejects any
+	// checkpoint or completion from that attempt regardless of its lease tuple.
+	EstopGeneration uint64 `json:"estop_generation,omitempty"`
 	// TerminalFromCancel marks a terminal receipt/projection written by the
 	// control plane's Cancel rather than by a worker completion. A late in-flight
 	// worker outcome must never be mistaken for a duplicate of that cancellation.

@@ -72,6 +72,10 @@ func (w *TaskWorker) beginExecution(act *activeTask) bool {
 		w.markExecutionFenced(act)
 		return false
 	}
+	if w.stopRequested(act) {
+		w.markExecutionFenced(act)
+		return false
+	}
 	req := &task.StartExecutionReq{
 		TaskID:     act.assign.TaskID,
 		Generation: act.assign.Generation,
@@ -80,6 +84,10 @@ func (w *TaskWorker) beginExecution(act *activeTask) bool {
 	}
 	backoff := executionStartRetryInitial
 	for attempt := 1; attempt <= executionStartMaxAttempts; attempt++ {
+		if w.stopRequested(act) {
+			w.markExecutionFenced(act)
+			return false
+		}
 		ctx, cancel := context.WithTimeout(act.ctx, protocol.DefaultStepRPCTimeout)
 		resp, err := w.opts.Tasks.StartExecution(ctx, req)
 		cancel()
@@ -219,6 +227,16 @@ func (w *TaskWorker) SessionsForTask(taskID string) *executor.SessionRegistry {
 	return nil
 }
 
+func (w *TaskWorker) stopRequested(act *activeTask) bool {
+	if act == nil {
+		return true
+	}
+	w.mu.Lock()
+	blocked := act.aborted || act.fenced
+	w.mu.Unlock()
+	return blocked || (act.ctx != nil && act.ctx.Err() != nil)
+}
+
 func (w *TaskWorker) skipCompletion(act *activeTask) bool {
 	w.mu.Lock()
 	skip := act.paused || act.aborted || act.fenced
@@ -230,6 +248,9 @@ func (w *TaskWorker) skipCompletion(act *activeTask) bool {
 }
 
 func (w *TaskWorker) settleTask(act *activeTask, outcome executor.Outcome) {
+	if w.stopRequested(act) {
+		return
+	}
 	outcome = scrubOutcome(outcome, act.secrets)
 	ctx, cancel := protocol.NewStepContext(context.Background(), protocol.DefaultStepRPCTimeout)
 	defer cancel()
@@ -672,6 +693,9 @@ func (s *taskCheckpointStore) Save(ctx context.Context, cp executor.Checkpoint) 
 }
 
 func (s *taskCheckpointStore) saveLocked(ctx context.Context, cp executor.Checkpoint) (uint64, error) {
+	if s.worker != nil && s.act != nil && s.worker.stopRequested(s.act) {
+		return 0, fmt.Errorf("%w: task is fenced or aborted", ErrCheckpointRejected)
+	}
 	nextSeq := s.lastSeq + 1
 	if cp.Seq != 0 && cp.Seq != nextSeq {
 		return 0, fmt.Errorf("%w: got %d, want %d", ErrCheckpointSequence, cp.Seq, nextSeq)
@@ -684,6 +708,9 @@ func (s *taskCheckpointStore) saveLocked(ctx context.Context, cp executor.Checkp
 	savedAt := cp.SavedAt
 	if savedAt.IsZero() {
 		savedAt = s.worker.opts.Clock()
+	}
+	if s.worker != nil && s.act != nil && s.worker.stopRequested(s.act) {
+		return 0, fmt.Errorf("%w: task is fenced or aborted", ErrCheckpointRejected)
 	}
 	resp, err := s.worker.opts.Tasks.Checkpoint(ctx, &task.CheckpointReq{
 		TaskID:        s.assign.TaskID,

@@ -380,6 +380,24 @@ func (m *Manager) Close() error {
 	return closeErr
 }
 
+// CloseAllAttempts immediately revokes and closes every active Attempt while keeping the Manager
+// open for future work after resume. Emergency stop uses this to sever every LLM proxy connection.
+func (m *Manager) CloseAllAttempts() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	attempts := make([]*Attempt, 0, len(m.attempts))
+	for attempt := range m.attempts {
+		attempts = append(attempts, attempt)
+	}
+	m.mu.Unlock()
+	for _, attempt := range attempts {
+		_ = attempt.Close()
+	}
+	return len(attempts)
+}
+
 func (a *Attempt) serve() {
 	err := a.server.Serve(a.listener)
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {

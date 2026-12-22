@@ -1800,8 +1800,9 @@ func registerControlPlaneActors(svc common.Service, opts controlPlaneActorOption
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 		return run.NewOperatorActor(run.OperatorOptions{
-			ClientProvider: opts.clientProvider,
-			RelayPublisher: opts.wiring.relayPublisher,
+			ClientProvider:    opts.clientProvider,
+			RelayPublisher:    opts.wiring.relayPublisher,
+			ReminderScheduler: run.NewDaprReminderScheduler(opts.clientProvider),
 		})
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
@@ -2396,27 +2397,59 @@ func (d *drainableTaskDispatcher) DispatchGitOp(ctx context.Context, req run.Git
 }
 
 func (d *drainableTaskDispatcher) DispatchAfterStep(ctx context.Context, req run.AfterStepTaskRequest) {
+	d.DispatchAfterStepAdmitted(ctx, req, nil)
+}
+
+func (d *drainableTaskDispatcher) DispatchAfterStepAdmitted(ctx context.Context, req run.AfterStepTaskRequest, release func(context.Context)) {
+	releaseOnce := func() {
+		if release != nil {
+			release(ctx)
+		}
+	}
 	if d == nil || d.inner == nil {
+		releaseOnce()
 		return
 	}
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	if d.closed {
+		releaseOnce()
+		return
+	}
+	if admitted, ok := d.inner.(run.AfterStepAdmissionDispatcher); ok {
+		admitted.DispatchAfterStepAdmitted(ctx, req, release)
 		return
 	}
 	d.inner.DispatchAfterStep(ctx, req)
+	releaseOnce()
 }
 
 func (d *drainableTaskDispatcher) DispatchTrapPoll(ctx context.Context, req run.TrapPollTaskRequest) {
+	d.DispatchTrapPollAdmitted(ctx, req, nil)
+}
+
+func (d *drainableTaskDispatcher) DispatchTrapPollAdmitted(ctx context.Context, req run.TrapPollTaskRequest, release func(context.Context)) {
+	releaseOnce := func() {
+		if release != nil {
+			release(ctx)
+		}
+	}
 	if d == nil || d.inner == nil {
+		releaseOnce()
 		return
 	}
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	if d.closed {
+		releaseOnce()
+		return
+	}
+	if admitted, ok := d.inner.(run.TrapPollAdmissionDispatcher); ok {
+		admitted.DispatchTrapPollAdmitted(ctx, req, release)
 		return
 	}
 	d.inner.DispatchTrapPoll(ctx, req)
+	releaseOnce()
 }
 
 // Shutdown stops accepting new dispatches, then waits for the inner dispatcher's work queue.

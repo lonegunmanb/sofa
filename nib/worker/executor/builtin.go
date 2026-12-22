@@ -108,6 +108,26 @@ func (b *BuiltinExecutor) Execute(ctx context.Context, task AssignedTask, rt Run
 	return exec.Execute(ctx, task, rt)
 }
 
+// EmergencyCleanup forwards E-Stop workload cleanup to registered executors that support it.
+func (b *BuiltinExecutor) EmergencyCleanup(ctx context.Context) int {
+	if b == nil {
+		return 0
+	}
+	b.mu.RLock()
+	sources := make([]TaskExecutor, 0, len(b.executors))
+	for _, exec := range b.executors {
+		sources = append(sources, exec)
+	}
+	b.mu.RUnlock()
+	killed := 0
+	for _, source := range sources {
+		if cleaner, ok := source.(EmergencyCleaner); ok {
+			killed += cleaner.EmergencyCleanup(ctx)
+		}
+	}
+	return killed
+}
+
 // ValidateOutcome checks that an executor produced a terminal outcome or the
 // resumable WAITING_HUMAN handoff.
 func ValidateOutcome(outcome Outcome) error {

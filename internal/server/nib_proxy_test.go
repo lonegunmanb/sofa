@@ -415,6 +415,42 @@ type nibTestStateBackend struct {
 	trapListCalls   int
 	getStateCalls   int
 	getNodeCalls    int
+
+	admissionResp    *run.BeginSchedulingAdmissionResp
+	admissionErr     error
+	admissionRunIDs  []string
+	admissionEnded   int
+	admissionEndedID []string
+}
+
+func (b *nibTestStateBackend) BeginSchedulingAdmission(_ context.Context, req *run.BeginSchedulingAdmissionReq) (*run.BeginSchedulingAdmissionResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if req != nil {
+		b.admissionRunIDs = append(b.admissionRunIDs, req.RunID)
+	}
+	if b.admissionErr != nil {
+		return nil, b.admissionErr
+	}
+	if b.admissionResp != nil {
+		cp := *b.admissionResp
+		return &cp, nil
+	}
+	return &run.BeginSchedulingAdmissionResp{Granted: true, LeaseID: "test-admission-lease"}, nil
+}
+
+func (b *nibTestStateBackend) EndSchedulingAdmission(_ context.Context, req *run.EndSchedulingAdmissionReq) (*run.EndSchedulingAdmissionResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.admissionEnded++
+	if req != nil {
+		b.admissionEndedID = append(b.admissionEndedID, req.LeaseID)
+	}
+	return &run.EndSchedulingAdmissionResp{OK: true}, nil
+}
+
+func (b *nibTestStateBackend) GetSystemPauseStatus(context.Context) (*run.SystemPauseResp, error) {
+	return &run.SystemPauseResp{Paused: false}, nil
 }
 
 func (b *nibTestStateBackend) GetRunState(_ context.Context, runID string) (*run.GetRunStateResp, error) {

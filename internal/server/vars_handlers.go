@@ -525,6 +525,13 @@ func (s *Server) handleForkRun(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusServiceUnavailable, "server backend or blob store unavailable")
 		return
 	}
+	if resp, paused, err := s.rejectIfSystemPaused(r.Context()); err != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "unable to read system pause state: "+err.Error())
+		return
+	} else if paused {
+		writeJSON(w, http.StatusConflict, systemPausedPayload(resp))
+		return
+	}
 	runID := chi.URLParam(r, "run_id")
 	var body ForkRunRequest
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
@@ -794,6 +801,13 @@ func (s *Server) startForkedRun(
 	meta blob.ObjectMeta,
 	sensitiveValues []string,
 ) (*run.StartRunResp, *apiError) {
+	if pauseResp, paused, gateErr := s.rejectIfSystemPaused(ctx); gateErr != nil {
+		_ = s.cfg.BlobStore.Delete(ctx, meta.Key)
+		return nil, &apiError{Status: http.StatusServiceUnavailable, Payload: errorPayload("unable to read system pause state: " + gateErr.Error()), Cause: gateErr}
+	} else if paused {
+		_ = s.cfg.BlobStore.Delete(ctx, meta.Key)
+		return nil, &apiError{Status: http.StatusConflict, Payload: systemPausedPayload(pauseResp), Cause: run.ErrSystemPaused}
+	}
 	startResp, err := s.cfg.Backend.StartRun(ctx, &run.StartRunReq{
 		RunID:                 newRunID,
 		Namespace:             targetNS,
@@ -812,6 +826,9 @@ func (s *Server) startForkedRun(
 		return startResp, nil
 	}
 	_ = s.cfg.BlobStore.Delete(ctx, meta.Key)
+	if errors.Is(err, run.ErrSystemPaused) || (startResp != nil && startResp.ErrorCode == run.ErrCodeSystemPaused) {
+		return nil, &apiError{Status: http.StatusConflict, Payload: systemPausedPayload(nil), Cause: run.ErrSystemPaused}
+	}
 	if err != nil {
 		return nil, &apiError{Status: http.StatusBadRequest, Payload: errorPayload(redactText(err.Error(), sensitiveValues))}
 	}

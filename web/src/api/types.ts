@@ -114,6 +114,55 @@ export interface RunSummary {
   updated_at: string
 }
 
+export type PauseSource = 'manual' | 'global' | 'estop'
+
+/** Per-worker E-Stop acknowledgement returned by `POST /api/v1/system/emergency-stop`. */
+export interface EmergencyStopWorkerAck {
+  worker_app_id: string
+  process_id?: string
+  killed_leases: number
+  killed_task_ids?: string[]
+  killed_harness?: number
+  error?: string
+}
+
+/** Durable control-plane pause state (mirrors `run.SystemPauseResp`). */
+export interface SystemPauseState {
+  paused: boolean
+  /** Durable global E-Stop lock is active until explicit human resume. */
+  estop?: boolean
+  pause_source?: PauseSource
+  killed_leases?: number
+  worker_acks?: EmergencyStopWorkerAck[]
+  unreachable_workers?: string[]
+  /** Confirmed zero vs unreachable / failed discovery / pending fan-out status. */
+  worker_estop_status?: string
+  /** Worker enumeration failure detail when worker_estop_status is discovery_failed. */
+  worker_discovery_error?: string
+  /** Durable registry reconnect latch write still pending reconciliation. */
+  registry_latch_error?: string
+  reason?: string
+  grace_seconds?: number
+  immediate?: boolean
+  paused_at?: string
+  updated_at?: string
+  global_paused_count: number
+  manual_paused_count: number
+  affected_run_ids?: string[]
+  resumed_run_ids?: string[]
+  /** Per-run transition failures keyed by run id (`run.SystemPauseResp` wire shape). */
+  failed_runs?: Record<string, string>
+  /** Monotonic global intent generation; guards against stale status snapshots. */
+  generation?: number
+  /** Monotonic progress revision within the current generation. */
+  revision?: number
+  pending_run_ids?: string[]
+  pending_count?: number
+  applied_run_ids?: string[]
+  error_code?: string
+  error_message?: string
+}
+
 /** `DELETE /api/v1/runs/{run_id}` acknowledgement (mirrors `run.DeleteRunResp`). */
 export interface DeleteRunResponse {
   /** `true` when cleanup already finished synchronously; `false` means the run is `DELETING`. */

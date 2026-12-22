@@ -322,6 +322,32 @@ func (w *TaskWorker) applyHeartbeatResponse(ctx context.Context, resp *registry.
 	if resp == nil {
 		return nil
 	}
+	if resp.EmergencyStop {
+		w.mu.Lock()
+		alreadyActive := w.estopActive
+		freshGeneration := resp.EmergencyStopGeneration > w.estopGeneration
+		if resp.EmergencyStopGeneration > w.estopGeneration {
+			w.estopGeneration = resp.EmergencyStopGeneration
+		}
+		w.estopActive = true
+		w.mu.Unlock()
+		if !alreadyActive || freshGeneration {
+			w.EmergencyStop(ctx, EmergencyStopReq{
+				Reason:     resp.EmergencyStopReason,
+				Generation: resp.EmergencyStopGeneration,
+			})
+		}
+	} else {
+		w.mu.Lock()
+		// A heartbeat produced before a newer E-Stop command must never clear the fence; only a
+		// resume generation at or after the observed E-Stop generation clears it.
+		if resp.EmergencyStopGeneration >= w.estopGeneration {
+			w.estopActive = false
+			w.estopGeneration = resp.EmergencyStopGeneration
+			w.estopAck = emergencyStopAckCache{}
+		}
+		w.mu.Unlock()
+	}
 	if resp.FenceRequired || resp.Status == registry.StatusDead {
 		return w.selfFence(ctx, resp.Taints, resp.TaintsKnown)
 	}

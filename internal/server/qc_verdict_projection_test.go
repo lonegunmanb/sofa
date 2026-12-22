@@ -202,8 +202,10 @@ func TestGetNodeDetailOmitsQCVerdictsForLegacyAndBoardProjection(t *testing.T) {
 
 func TestWSHubPublishesQCVerdictToEventIngestor(t *testing.T) {
 	t.Parallel()
+	fixedNow := func() time.Time { return time.Date(2026, 12, 19, 13, 0, 0, 0, time.UTC) }
 	journal := mcpjournal.NewMemoryJournal()
-	ing := mcpserver.NewEventIngestor(mcpserver.EventIngestorOptions{Journal: journal})
+	journal.SetClock(fixedNow)
+	ing := mcpserver.NewEventIngestor(mcpserver.EventIngestorOptions{Journal: journal, Now: fixedNow})
 	hub := NewWSHub(8)
 	t.Cleanup(hub.Close)
 	hub.SetOnQCVerdict(func(ctx context.Context, ev mcpserver.QCVerdictEventInput) {
@@ -238,8 +240,10 @@ func TestWSHubPublishesQCVerdictToEventIngestor(t *testing.T) {
 
 func TestWSHubHandlePubSubEventIngestsQCVerdictIdempotently(t *testing.T) {
 	t.Parallel()
+	fixedNow := func() time.Time { return time.Date(2026, 12, 19, 13, 0, 0, 0, time.UTC) }
 	journal := mcpjournal.NewMemoryJournal()
-	ing := mcpserver.NewEventIngestor(mcpserver.EventIngestorOptions{Journal: journal})
+	journal.SetClock(fixedNow)
+	ing := mcpserver.NewEventIngestor(mcpserver.EventIngestorOptions{Journal: journal, Now: fixedNow})
 	hub := NewWSHub(8)
 	t.Cleanup(hub.Close)
 	hub.SetOnQCVerdict(func(ctx context.Context, ev mcpserver.QCVerdictEventInput) {

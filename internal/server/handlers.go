@@ -60,6 +60,10 @@ type Backend interface {
 	GetRunState(ctx context.Context, runID string) (*run.GetRunStateResp, error)
 	PauseRun(ctx context.Context, runID string, req *run.PauseRunReq) (*run.PauseRunResp, error)
 	ResumeRun(ctx context.Context, runID string) (*run.ResumeRunResp, error)
+	GetSystemPauseStatus(ctx context.Context) (*run.SystemPauseResp, error)
+	SystemPause(ctx context.Context, req *run.SystemPauseReq) (*run.SystemPauseResp, error)
+	SystemEmergencyStop(ctx context.Context, req *run.SystemEmergencyStopReq) (*run.SystemPauseResp, error)
+	SystemResume(ctx context.Context, req *run.SystemResumeReq) (*run.SystemPauseResp, error)
 	DeleteRun(ctx context.Context, runID string, noWait bool) (*run.DeleteRunResp, error)
 	RerunNode(ctx context.Context, runID string, req *run.RerunNodeReq) (*run.RerunNodeResp, error)
 	ResumeFailedNode(ctx context.Context, runID string, req *run.ResumeFailedNodeReq) (*run.ResumeFailedNodeResp, error)
@@ -83,6 +87,14 @@ type Backend interface {
 	SidecarAsk(ctx context.Context, workerAppID string, req runnerpkg.SidecarAskRequest) (runnerpkg.SidecarAskResponse, error)
 	SidecarGet(ctx context.Context, workerAppID string, req runnerpkg.SidecarGetRequest) (runnerpkg.SidecarGetResponse, error)
 	SidecarReset(ctx context.Context, workerAppID string, req runnerpkg.SidecarResetRequest) (runnerpkg.SidecarResetResponse, error)
+}
+
+// SchedulingAdmissionBackend is the optional OperatorActor admission extension. A backend that
+// implements it lets decision-triggered task resumption serialize with the durable global pause
+// lock instead of racing a Pause All from outside the Actor turn.
+type SchedulingAdmissionBackend interface {
+	BeginSchedulingAdmission(ctx context.Context, req *run.BeginSchedulingAdmissionReq) (*run.BeginSchedulingAdmissionResp, error)
+	EndSchedulingAdmission(ctx context.Context, req *run.EndSchedulingAdmissionReq) (*run.EndSchedulingAdmissionResp, error)
 }
 
 type daprBackend struct {
@@ -162,6 +174,58 @@ func (b *daprBackend) ResumeRun(ctx context.Context, runID string) (*run.ResumeR
 		return nil, err
 	}
 	return rc.ResumeRun(ctx, &run.ResumeRunReq{})
+}
+
+func (b *daprBackend) GetSystemPauseStatus(ctx context.Context) (*run.SystemPauseResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	return run.NewOperatorClientStub(c).GetSystemPause(ctx, &run.GetSystemPauseReq{})
+}
+
+func (b *daprBackend) BeginSchedulingAdmission(ctx context.Context, req *run.BeginSchedulingAdmissionReq) (*run.BeginSchedulingAdmissionResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	if req == nil {
+		req = &run.BeginSchedulingAdmissionReq{}
+	}
+	return run.NewOperatorClientStub(c).BeginSchedulingAdmission(ctx, req)
+}
+
+func (b *daprBackend) EndSchedulingAdmission(ctx context.Context, req *run.EndSchedulingAdmissionReq) (*run.EndSchedulingAdmissionResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	if req == nil {
+		req = &run.EndSchedulingAdmissionReq{}
+	}
+	return run.NewOperatorClientStub(c).EndSchedulingAdmission(ctx, req)
+}
+
+func (b *daprBackend) SystemPause(ctx context.Context, req *run.SystemPauseReq) (*run.SystemPauseResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	if req == nil {
+		req = &run.SystemPauseReq{}
+	}
+	return run.NewOperatorClientStub(c).SystemPause(ctx, req)
+}
+
+func (b *daprBackend) SystemResume(ctx context.Context, req *run.SystemResumeReq) (*run.SystemPauseResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	if req == nil {
+		req = &run.SystemResumeReq{}
+	}
+	return run.NewOperatorClientStub(c).SystemResume(ctx, req)
 }
 
 func (b *daprBackend) DeleteRun(ctx context.Context, runID string, noWait bool) (*run.DeleteRunResp, error) {
@@ -504,6 +568,8 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 
 func decodeRunBackendError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, run.ErrSystemPaused):
+		writeJSON(w, http.StatusConflict, systemPausedPayload(nil))
 	case errors.Is(err, run.ErrRunNotFound), errors.Is(err, run.ErrNodeNotFound):
 		writeJSONError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, run.ErrRunConflict):
@@ -714,6 +780,8 @@ type apiError struct {
 // the MCP port can react to it.
 func runBackendAPIError(err error) *apiError {
 	switch {
+	case errors.Is(err, run.ErrSystemPaused):
+		return &apiError{Status: http.StatusConflict, Payload: systemPausedPayload(nil), Cause: err}
 	case errors.Is(err, run.ErrRunNotFound), errors.Is(err, run.ErrNodeNotFound):
 		return &apiError{Status: http.StatusNotFound, Payload: errorPayload(err.Error()), Cause: err}
 	case errors.Is(err, run.ErrRunConflict):
@@ -750,6 +818,11 @@ func planBlobKeyForAttempt(runID string) string {
 // startRunFromPlan validates, preflights, stores, and starts one uploaded plan archive. It never
 // writes to the response: the caller owns the status code and the body.
 func (s *Server) startRunFromPlan(ctx context.Context, in planStartRequest) (map[string]any, int, *planStartError) {
+	if resp, paused, err := s.rejectIfSystemPaused(ctx); err != nil {
+		return nil, 0, &planStartError{Status: http.StatusServiceUnavailable, Payload: errorPayload("unable to read system pause state: " + err.Error())}
+	} else if paused {
+		return nil, 0, &planStartError{Status: http.StatusConflict, Payload: systemPausedPayload(resp)}
+	}
 	if startErr := s.preflightPlan(ctx, in); startErr != nil {
 		return nil, 0, startErr
 	}
@@ -773,14 +846,29 @@ func (s *Server) startRunFromPlan(ctx context.Context, in planStartRequest) (map
 		releaseRunScope()
 		return nil, 0, startErr
 	}
+	// Re-check the durable global lock after preflight/blob staging so a pause committed while this
+	// submission was in flight is not bypassed by a stale preflight read.
+	if pauseResp, paused, gateErr := s.rejectIfSystemPaused(ctx); gateErr != nil {
+		_ = s.cfg.BlobStore.Delete(ctx, meta.Key)
+		releaseRunScope()
+		return nil, 0, &planStartError{Status: http.StatusServiceUnavailable, Payload: errorPayload("unable to read system pause state: " + gateErr.Error())}
+	} else if paused {
+		_ = s.cfg.BlobStore.Delete(ctx, meta.Key)
+		releaseRunScope()
+		return nil, 0, &planStartError{Status: http.StatusConflict, Payload: systemPausedPayload(pauseResp)}
+	}
 
 	startResp, err := s.cfg.Backend.StartRun(ctx, s.startRunReq(in, meta))
 	if err == nil && startResp != nil && startResp.Accepted {
-		return map[string]any{
+		payload := map[string]any{
 			"run_id":    startResp.RunID,
 			"namespace": in.Namespace,
 			"status":    startResp.Status,
-		}, http.StatusCreated, nil
+		}
+		if startResp.Parked {
+			payload["parked"] = true
+		}
+		return payload, http.StatusCreated, nil
 	}
 
 	// Only this attempt's own staging key is removed. A rejected replay therefore cannot delete the
@@ -871,10 +959,15 @@ func (s *Server) startRunReq(in planStartRequest, meta blob.ObjectMeta) *run.Sta
 
 func mapStartRunFailure(err error, startResp *run.StartRunResp) (map[string]any, int, *planStartError) {
 	switch {
+	case errors.Is(err, run.ErrSystemPaused):
+		return nil, 0, &planStartError{Status: http.StatusConflict, Payload: systemPausedPayload(nil)}
 	case errors.Is(err, run.ErrRunConflict):
 		return nil, 0, &planStartError{Status: http.StatusConflict, Payload: errorPayload(err.Error())}
 	case err != nil:
 		return nil, 0, &planStartError{Status: http.StatusBadRequest, Payload: errorPayload(err.Error())}
+	}
+	if startResp != nil && startResp.ErrorCode == run.ErrCodeSystemPaused {
+		return nil, 0, &planStartError{Status: http.StatusConflict, Payload: systemPausedPayload(nil)}
 	}
 	msg := "failed to start run"
 	if startResp != nil && startResp.ErrorMessage != "" {
@@ -1174,10 +1267,21 @@ func (s *Server) handlePauseRun(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleResumeRun(w http.ResponseWriter, r *http.Request) {
+	if resp, paused, err := s.rejectIfSystemPaused(r.Context()); err != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "unable to read system pause state: "+err.Error())
+		return
+	} else if paused {
+		writeJSON(w, http.StatusConflict, systemPausedPayload(resp))
+		return
+	}
 	runID := chi.URLParam(r, "run_id")
 	resp, err := s.cfg.Backend.ResumeRun(r.Context(), runID)
 	if err != nil {
 		decodeRunBackendError(w, err)
+		return
+	}
+	if resp != nil && resp.ErrorCode == run.ErrCodeSystemPaused {
+		writeJSON(w, http.StatusConflict, systemPausedPayload(nil))
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -2393,7 +2497,22 @@ func (s *Server) handleRerunNode(w http.ResponseWriter, r *http.Request) {
 		ClearConversation: body.ClearConversation,
 	})
 	if err != nil {
+		if errors.Is(err, run.ErrSystemPaused) {
+			writeJSON(w, http.StatusConflict, systemPausedPayload(nil))
+			return
+		}
 		decodeRunBackendError(w, err)
+		return
+	}
+	if resp != nil && resp.ErrorCode == run.ErrCodeSystemPaused {
+		msg := resp.ErrorMessage
+		if msg == "" {
+			msg = "system is globally paused"
+		}
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":      msg,
+			"error_code": run.ErrCodeSystemPaused,
+		})
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -3347,14 +3466,41 @@ func (s *Server) answerNibDecision(ctx context.Context, req RespondDecisionReque
 	autoResumed := false
 	var resumedStatus nibmodel.TaskStatus
 	if taskID := strings.TrimSpace(resolved.TaskID); taskID != "" {
-		if resp.Accepted {
-			autoResumed, resumedStatus = proxy.resumeTaskAfterDecision(ctx, taskID, resolved.Generation, resolved.ID)
-		}
+		autoResumed, resumedStatus = s.admitAndResumeNibDecisionTask(
+			ctx, proxy, taskID, resolved.ID, resolved.Generation, resolved.OwnerRef.ID, req.RunID, resp.Accepted,
+		)
 		proxy.invalidateTask(taskID)
 	}
 	resolution := buildNibDecisionResolution(ctx, proxy, resolved, answered, req, st, resp.Accepted, autoResumed, resumedStatus)
 	s.publishNibDecisionTransition(resolution, req, *decision, autoResumed)
 	return resolution, true, nil
+}
+
+// admitAndResumeNibDecisionTask resumes an answered nib task through the serialized Operator
+// admission lease. The answer is already durable in nib, so a denied or unreadable admission gate
+// keeps the task parked for the RunActor resume path instead of enqueueing work under a pause.
+func (s *Server) admitAndResumeNibDecisionTask(
+	ctx context.Context,
+	proxy *nibProxy,
+	taskID, decisionID string,
+	generation uint64,
+	ownerRunID, reqRunID string,
+	accepted bool,
+) (bool, nibmodel.TaskStatus) {
+	if !accepted {
+		return false, ""
+	}
+	resumeRunID := strings.TrimSpace(ownerRunID)
+	if resumeRunID == "" {
+		resumeRunID = strings.TrimSpace(reqRunID)
+	}
+	leaseID, admitted := s.beginDecisionResumeAdmission(ctx, resumeRunID)
+	if !admitted {
+		return false, ""
+	}
+	autoResumed, resumedStatus := proxy.resumeTaskAfterDecision(ctx, taskID, generation, decisionID)
+	s.endDecisionResumeAdmission(ctx, leaseID)
+	return autoResumed, resumedStatus
 }
 
 // publishNibDecisionTransition invalidates the cached run projection and, when a task decision

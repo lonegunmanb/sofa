@@ -24,6 +24,7 @@ import type {
   RunSummary,
   RunVariablesResponse,
   SecretMeta,
+  SystemPauseState,
   VarEntryView,
   VarScope,
   VarUpsertEntry,
@@ -144,6 +145,52 @@ export async function pauseRun(
     body.immediate = options.immediate
   }
   await apiJSON(`/api/v1/runs/${encodeURIComponent(runId)}/pause`, {
+    method: 'POST',
+    body: JSON.stringify(body)
+  })
+}
+
+export async function getSystemPause(): Promise<SystemPauseState> {
+  return apiJSON<SystemPauseState>('/api/v1/system/pause')
+}
+
+/** Global brake: cooperatively pauses every non-manual active run and freezes scheduling. */
+export async function systemPause(options?: {
+  graceSeconds?: number
+  immediate?: boolean
+  reason?: string
+}): Promise<SystemPauseState> {
+  const body: Record<string, number | boolean | string> = {}
+  if (options?.graceSeconds !== undefined) {
+    body.grace_seconds = options.graceSeconds
+  }
+  if (options?.immediate !== undefined) {
+    body.immediate = options.immediate
+  }
+  if (options?.reason?.trim()) {
+    body.reason = options.reason.trim()
+  }
+  return apiJSON<SystemPauseState>('/api/v1/system/pause', {
+    method: 'POST',
+    body: JSON.stringify(body)
+  })
+}
+
+/** Resumes only globally paused runs; individually manually paused runs stay paused. */
+export async function systemResume(): Promise<SystemPauseState> {
+  return apiJSON<SystemPauseState>('/api/v1/system/resume', { method: 'POST' })
+}
+
+/**
+ * Emergency Stop: immediately force-kills all worker workloads harness-first without checkpointing
+ * and latches a durable global E-Stop lock until explicit `systemResume()`.
+ */
+export async function systemEmergencyStop(reason?: string): Promise<SystemPauseState> {
+  const body: Record<string, string> = {}
+  if (reason?.trim()) {
+    body.reason = reason.trim()
+  }
+  return apiJSON<SystemPauseState>('/api/v1/system/emergency-stop', {
     method: 'POST',
     body: JSON.stringify(body)
   })

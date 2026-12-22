@@ -63,6 +63,19 @@ func NewForbiddenScopeError(name, sensitiveScope, targetScope string) *ProtocolE
 	}
 }
 
+// NewSystemPausedError reports a refused mutation because the durable global pause lock is active.
+func NewSystemPausedError(reason string) *ProtocolError {
+	message := "system is globally paused; resume the system before starting or resuming runs"
+	if reason != "" {
+		message = fmt.Sprintf("system is globally paused (%s); resume the system first", reason)
+	}
+	return &ProtocolError{
+		Code:    CodeForbidden,
+		Message: message,
+		Data:    map[string]any{"error_code": "SYSTEM_PAUSED", "error": message},
+	}
+}
+
 // NewFuseError reports a tripped opt-in runaway fuse. The payload field names are frozen by the
 // Stage 8 contract (`limit`, `max`, `current`).
 func NewFuseError(limit string, max, current int) *ProtocolError {

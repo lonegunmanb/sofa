@@ -21,13 +21,14 @@ import (
 type countingClient struct {
 	client.Client
 
-	mu       sync.Mutex
-	gets     int
-	getKeys  []string
-	saves    int
-	failSave bool
-	ops      []*client.ActorStateOperation
-	data     map[string][]byte
+	mu           sync.Mutex
+	gets         int
+	getKeys      []string
+	saves        int
+	failSave     bool
+	commitOnFail bool
+	ops          []*client.ActorStateOperation
+	data         map[string][]byte
 }
 
 func newCountingClient(data map[string][]byte) *countingClient {
@@ -53,7 +54,19 @@ func (c *countingClient) SaveStateTransactionally(_ context.Context, actorType, 
 		return errors.New("actor type and id are required")
 	}
 	if c.failSave {
-		return errors.New("simulated save failure")
+		if !c.commitOnFail {
+			return errors.New("simulated save failure")
+		}
+		for _, op := range operations {
+			if op.OperationType == "delete" {
+				delete(c.data, op.Key)
+				continue
+			}
+			c.data[op.Key] = slices.Clone(op.Value)
+		}
+		c.failSave = false
+		c.commitOnFail = false
+		return errors.New("simulated ambiguous save failure after commit")
 	}
 	c.ops = nil
 	for _, op := range operations {
@@ -89,6 +102,14 @@ func (c *countingClient) setFailSave(fail bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.failSave = fail
+	c.commitOnFail = false
+}
+
+func (c *countingClient) setAmbiguousSaveFailure() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.failSave = true
+	c.commitOnFail = true
 }
 
 func (c *countingClient) resetOps() {
@@ -323,4 +344,28 @@ func TestCachedStateManager_ColdOpAddFlushRefetchesExistingRemoteValue(t *testin
 	require.NoError(t, sm.Get(ctx, "fresh", &got))
 	assert.Equal(t, map[string]string{"a": "remote"}, got,
 		"the failed staged write must be discarded in favour of the durable remote value")
+}
+
+func TestCachedStateManager_FlushRefetchesAmbiguousCommittedValue(t *testing.T) {
+	oldRaw, err := json.Marshal(map[string]string{"state": "old"})
+	require.NoError(t, err)
+	stub := newCountingClient(map[string][]byte{"cached": oldRaw})
+	sm := newTestStateManager(t, stub)
+	ctx := context.Background()
+
+	var got map[string]string
+	require.NoError(t, sm.Get(ctx, "cached", &got))
+	require.Equal(t, map[string]string{"state": "old"}, got)
+
+	require.NoError(t, sm.Set(ctx, "cached", map[string]string{"state": "committed"}))
+	stub.setAmbiguousSaveFailure()
+	require.Error(t, sm.Save(ctx), "the ambiguous transaction surfaces an error")
+
+	sm.Flush(ctx)
+
+	before := stub.getCount()
+	got = nil
+	require.NoError(t, sm.Get(ctx, "cached", &got))
+	require.Greater(t, stub.getCount(), before, "Flush must force a remote read after an ambiguous commit")
+	assert.Equal(t, map[string]string{"state": "committed"}, got)
 }

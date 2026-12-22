@@ -86,12 +86,34 @@ func registerReadTools(server *mcp.Server, h *Handler) {
 	}, h.getDecisionBriefTool)
 
 	mcp.AddTool(server, &mcp.Tool{
+		Name:  ToolSystemPauseStatus,
+		Title: "Get system pause status",
+		Description: "Read the durable global pause lock: whether the system is globally paused plus " +
+			"global_paused_count vs manual_paused_count and the most recent affected run ids.",
+		Annotations: readOnlyAnnotations("Get system pause status"),
+	}, h.systemPauseStatusTool)
+
+	mcp.AddTool(server, &mcp.Tool{
 		Name:  "sofa_list_vars",
 		Title: "List variables",
 		Description: "List Input Variables of one scope (`global`, `namespace` or `run`). A " +
 			"sensitive variable always reports `value: null`.",
 		Annotations: readOnlyAnnotations("List variables"),
 	}, h.listVarsTool)
+}
+
+func (h *Handler) systemPauseStatusTool(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, run.SystemPauseResp, error) {
+	if err := h.requireService(); err != nil {
+		return nil, run.SystemPauseResp{}, err
+	}
+	resp, err := h.svc.MCPSystemPauseStatus(ctx)
+	if err != nil {
+		return nil, run.SystemPauseResp{}, fmt.Errorf("get system pause status: %w", err)
+	}
+	if resp == nil {
+		return nil, run.SystemPauseResp{}, nil
+	}
+	return nil, *resp, nil
 }
 
 // readOnlyAnnotations marks a tool as a pure read so a client can auto-approve it.

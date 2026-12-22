@@ -193,6 +193,7 @@ func NewCommand(opts Options) *cobra.Command {
 		newEventsCommand(opts),
 		newLogsCommand(opts),
 		newPauseCommand(opts),
+		newEstopCommand(opts),
 		newResumeCommand(opts),
 		newRerunCommand(opts),
 		newNodesCommand(opts),

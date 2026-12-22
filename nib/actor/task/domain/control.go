@@ -132,6 +132,7 @@ func resumeStatus(rec *TaskRecord, req *tasktypes.ResumeTaskReq, now time.Time) 
 	rec.RequeueAfterRelease = false
 	rec.WaitForHumanAfterRelease = false
 	rec.ManualPaused = false
+	rec.EstopGeneration = 0
 	rec.UpdatedAt = now.UTC()
 	return "", nil
 }
@@ -183,6 +184,10 @@ func Pause(st *State, req *tasktypes.PauseTaskReq, now time.Time) (PauseVerdict,
 	rec := st.Task
 	if rec.Generation != req.Generation {
 		return PauseRejected, &tasktypes.PauseTaskResp{Reason: "generation mismatch"}
+	}
+	if req.EstopGeneration > rec.EstopGeneration && !rec.Status.IsTerminal() {
+		rec.EstopGeneration = req.EstopGeneration
+		rec.UpdatedAt = now.UTC()
 	}
 	if rec.Status == model.TaskStatusPausing || rec.Status == model.TaskStatusPaused {
 		return pauseAlreadyPausingOrPaused(rec, st, req, now)

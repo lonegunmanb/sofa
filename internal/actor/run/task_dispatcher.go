@@ -255,48 +255,114 @@ func (d *DefaultTaskDispatcher) DispatchGitOp(ctx context.Context, req GitTaskRe
 	d.goAsync(ctx, func(detached context.Context) { d.runGitOp(detached, req) })
 }
 
+// AfterStepAdmissionDispatcher is an optional TaskDispatcher extension that keeps a scheduling
+// admission lease held until the worker after-step side effect completes.
+type AfterStepAdmissionDispatcher interface {
+	DispatchAfterStepAdmitted(ctx context.Context, req AfterStepTaskRequest, release func(context.Context))
+}
+
 // DispatchAfterStep implements TaskDispatcher.
 func (d *DefaultTaskDispatcher) DispatchAfterStep(ctx context.Context, req AfterStepTaskRequest) {
+	d.DispatchAfterStepAdmitted(ctx, req, nil)
+}
+
+// DispatchAfterStepAdmitted implements AfterStepAdmissionDispatcher.
+func (d *DefaultTaskDispatcher) DispatchAfterStepAdmitted(ctx context.Context, req AfterStepTaskRequest, release func(context.Context)) {
+	if d == nil {
+		if release != nil {
+			release(ctx)
+		}
+		return
+	}
 	d.goAsync(ctx, func(detached context.Context) {
-		notice := executeAfterStepTask(detached, d.opts.ActionDispatcher, d.opts.ProcessLister, afterStepDispatch{
-			hostCanon:   req.HostNodeAddr,
-			stepIndex:   req.StepIndex,
-			epoch:       req.Epoch,
-			req:         req.Req,
-			tolerations: req.Tolerations,
-		})
-		notice.RunID = nonEmptyString(req.RunID, notice.RunID)
-		if d.opts.Callbacks == nil {
+		d.runDispatchedAfterStep(detached, req, release)
+	})
+}
+
+func (d *DefaultTaskDispatcher) runDispatchedAfterStep(detached context.Context, req AfterStepTaskRequest, release func(context.Context)) {
+	var released bool
+	releaseOnce := func() {
+		if released || release == nil {
 			return
 		}
-		_, _ = d.opts.Callbacks.InvokeOnAfterStepResult(detached, notice.RunID, notice)
+		released = true
+		relCtx, cancel := context.WithTimeout(context.WithoutCancel(detached), protocol.DefaultFastActorRPCTimeout)
+		release(relCtx)
+		cancel()
+	}
+	defer releaseOnce()
+	notice := executeAfterStepTask(detached, d.opts.ActionDispatcher, d.opts.ProcessLister, afterStepDispatch{
+		hostCanon:   req.HostNodeAddr,
+		stepIndex:   req.StepIndex,
+		epoch:       req.Epoch,
+		req:         req.Req,
+		tolerations: req.Tolerations,
 	})
+	releaseOnce()
+	notice.RunID = nonEmptyString(req.RunID, notice.RunID)
+	if d.opts.Callbacks == nil {
+		return
+	}
+	_, _ = d.opts.Callbacks.InvokeOnAfterStepResult(detached, notice.RunID, notice)
+}
+
+// TrapPollAdmissionDispatcher is an optional TaskDispatcher extension that keeps a scheduling
+// admission lease until one trap poll side effect has completed.
+type TrapPollAdmissionDispatcher interface {
+	DispatchTrapPollAdmitted(ctx context.Context, req TrapPollTaskRequest, release func(context.Context))
 }
 
 // DispatchTrapPoll implements TaskDispatcher.
 func (d *DefaultTaskDispatcher) DispatchTrapPoll(ctx context.Context, req TrapPollTaskRequest) {
+	d.DispatchTrapPollAdmitted(ctx, req, nil)
+}
+
+// DispatchTrapPollAdmitted implements TrapPollAdmissionDispatcher.
+func (d *DefaultTaskDispatcher) DispatchTrapPollAdmitted(ctx context.Context, req TrapPollTaskRequest, release func(context.Context)) {
+	if d == nil {
+		if release != nil {
+			release(ctx)
+		}
+		return
+	}
 	d.goAsync(ctx, func(detached context.Context) {
-		result := &TrapPollResultReq{
-			RunID:        req.RunID,
-			HostNodeAddr: req.HostNodeAddr,
-			Epoch:        req.Epoch,
-			StepIndex:    req.StepIndex,
-			Token:        req.Token,
-			Reason:       req.Reason,
-			Request:      req.Req,
-		}
-		stamped, resp, err := pollTrapOnce(detached, d.opts.ActionDispatcher, d.opts.ProcessLister, req.Req, req.Tolerations)
-		result.Request = stamped
-		if err != nil {
-			result.ErrorMessage = err.Error()
-		} else {
-			result.Response = &resp
-		}
-		if d.opts.Callbacks == nil {
+		d.runDispatchedTrapPoll(detached, req, release)
+	})
+}
+
+func (d *DefaultTaskDispatcher) runDispatchedTrapPoll(detached context.Context, req TrapPollTaskRequest, release func(context.Context)) {
+	var released bool
+	releaseOnce := func() {
+		if released || release == nil {
 			return
 		}
-		_, _ = d.opts.Callbacks.InvokeOnTrapPollResult(detached, req.RunID, result)
-	})
+		released = true
+		relCtx, cancel := context.WithTimeout(context.WithoutCancel(detached), protocol.DefaultFastActorRPCTimeout)
+		release(relCtx)
+		cancel()
+	}
+	defer releaseOnce()
+	result := &TrapPollResultReq{
+		RunID:        req.RunID,
+		HostNodeAddr: req.HostNodeAddr,
+		Epoch:        req.Epoch,
+		StepIndex:    req.StepIndex,
+		Token:        req.Token,
+		Reason:       req.Reason,
+		Request:      req.Req,
+	}
+	stamped, resp, err := pollTrapOnce(detached, d.opts.ActionDispatcher, d.opts.ProcessLister, req.Req, req.Tolerations)
+	releaseOnce()
+	result.Request = stamped
+	if err != nil {
+		result.ErrorMessage = err.Error()
+	} else {
+		result.Response = &resp
+	}
+	if d.opts.Callbacks == nil {
+		return
+	}
+	_, _ = d.opts.Callbacks.InvokeOnTrapPollResult(detached, req.RunID, result)
 }
 
 // runGitOp performs one Git operation and reports it. Every failure is an outcome, never a panic:

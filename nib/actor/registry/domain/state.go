@@ -133,6 +133,11 @@ type State struct {
 	// PendingEvents stages this turn's lifecycle payloads. It is never persisted:
 	// the actor publishes it after the commit releases the turn lock.
 	PendingEvents []regtypes.WorkerLifecycleEvent `json:"-"`
+	// EmergencyStop mirrors the control-plane E-Stop latch so every heartbeat
+	// tells reconnecting workers to self-clean residual local workloads.
+	EmergencyStop           bool   `json:"emergency_stop,omitempty"`
+	EmergencyStopReason     string `json:"emergency_stop_reason,omitempty"`
+	EmergencyStopGeneration uint64 `json:"emergency_stop_generation,omitempty"`
 }
 
 // NewState returns an empty registry domain.
@@ -150,19 +155,22 @@ func NewState() State {
 // Clone deep-copies the state so a turn can never mutate persisted values.
 func (s State) Clone() State {
 	out := State{
-		Processes:          make(map[string]regtypes.ProcessRecord, len(s.Processes)),
-		Leases:             make(map[string]regtypes.SlotLease, len(s.Leases)),
-		LeaseKeys:          maps.Clone(s.LeaseKeys),
-		ClosedClaims:       maps.Clone(s.ClosedClaims),
-		ClaimIssuances:     maps.Clone(s.ClaimIssuances),
-		ClaimIssuanceOrder: slices.Clone(s.ClaimIssuanceOrder),
-		PendingQueue:       clonePendingQueue(s.PendingQueue),
-		ActiveDrain:        cloneDrainReservation(s.ActiveDrain),
-		PendingDeadAcks:    slices.Clone(s.PendingDeadAcks),
-		PublishedDeadAcks:  slices.Clone(s.PublishedDeadAcks),
-		ProbeTargets:       slices.Clone(s.ProbeTargets),
-		NextEventSeq:       s.NextEventSeq,
-		PendingEvents:      slices.Clone(s.PendingEvents),
+		Processes:               make(map[string]regtypes.ProcessRecord, len(s.Processes)),
+		Leases:                  make(map[string]regtypes.SlotLease, len(s.Leases)),
+		LeaseKeys:               maps.Clone(s.LeaseKeys),
+		ClosedClaims:            maps.Clone(s.ClosedClaims),
+		ClaimIssuances:          maps.Clone(s.ClaimIssuances),
+		ClaimIssuanceOrder:      slices.Clone(s.ClaimIssuanceOrder),
+		PendingQueue:            clonePendingQueue(s.PendingQueue),
+		ActiveDrain:             cloneDrainReservation(s.ActiveDrain),
+		PendingDeadAcks:         slices.Clone(s.PendingDeadAcks),
+		PublishedDeadAcks:       slices.Clone(s.PublishedDeadAcks),
+		ProbeTargets:            slices.Clone(s.ProbeTargets),
+		NextEventSeq:            s.NextEventSeq,
+		PendingEvents:           slices.Clone(s.PendingEvents),
+		EmergencyStop:           s.EmergencyStop,
+		EmergencyStopReason:     s.EmergencyStopReason,
+		EmergencyStopGeneration: s.EmergencyStopGeneration,
 	}
 	for id, proc := range s.Processes {
 		proc.Attributes = cloneAttributes(proc.Attributes)

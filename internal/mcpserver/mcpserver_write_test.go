@@ -102,6 +102,40 @@ func (writeFakeReadService) MCPSidecarReset(context.Context, mcpserver.SidecarRe
 	return nil, nil
 }
 
+func (f *writeFakeService) MCPSystemPauseStatus(context.Context) (*run.SystemPauseResp, error) {
+	return &run.SystemPauseResp{ManualPausedCount: 2}, nil
+}
+
+func (f *writeFakeService) MCPSystemPause(_ context.Context, q mcpserver.SystemPauseQuery) (*run.SystemPauseResp, error) {
+	f.record(q)
+	return &run.SystemPauseResp{
+		Paused:            true,
+		Reason:            q.Reason,
+		GraceSeconds:      q.GraceSeconds,
+		Immediate:         q.Immediate,
+		GlobalPausedCount: 1,
+		AffectedRunIDs:    []string{"run-b"},
+	}, nil
+}
+
+func (f *writeFakeService) MCPSystemEmergencyStop(_ context.Context, q mcpserver.SystemEmergencyStopQuery) (*run.SystemPauseResp, error) {
+	f.record(q)
+	return &run.SystemPauseResp{
+		Paused:             true,
+		EStop:              true,
+		PauseSource:        run.PauseSourceEstop,
+		Reason:             q.Reason,
+		KilledLeases:       2,
+		AffectedRunIDs:     []string{"run-b"},
+		WorkerAcks:         []run.WorkerEstopAck{{WorkerAppID: "worker-1", KilledLeases: 2}},
+		UnreachableWorkers: []string{},
+	}, nil
+}
+
+func (f *writeFakeService) MCPSystemResume(context.Context) (*run.SystemPauseResp, error) {
+	return &run.SystemPauseResp{ResumedRunIDs: []string{"run-b"}, AffectedRunIDs: []string{"run-b"}}, nil
+}
+
 func (f *writeFakeService) MCPMintPlanUpload(_ context.Context, q mcpserver.MintUploadQuery) (*mcpserver.MintUploadResult, error) {
 	f.record(q)
 	if f.fuse != nil {
@@ -409,6 +443,7 @@ func TestMCPWriteTools_ProtocolSurface(t *testing.T) {
 		"sofa_upsert_vars",
 		"sofa_delete_var",
 		"sofa_update_worker_taints",
+		"sofa_system_emergency_stop",
 	}
 	for _, name := range wantWrite {
 		tool, ok := byName[name]

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -192,11 +193,14 @@ func newPauseCommand(opts Options) *cobra.Command {
 		cf        clientFlags
 		grace     time.Duration
 		immediate bool
+		all       bool
+		status    bool
+		reason    string
 	)
 	cmd := &cobra.Command{
-		Use:   "pause <run_id>",
-		Short: "Pause an active run (sessions hand in their work, then the run settles into PAUSED)",
-		Args:  usageArgs(cobra.ExactArgs(1)),
+		Use:   "pause [run_id]",
+		Short: "Pause an active run, or globally pause the whole system with --all",
+		Args:  usageArgs(cobra.MaximumNArgs(1)),
 		RunE: func(command *cobra.Command, args []string) error {
 			graceSet := command.Flags().Changed("grace")
 			if immediate && graceSet {
@@ -209,7 +213,25 @@ func newPauseCommand(opts Options) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if status {
+				if all || len(args) != 0 || graceSet || immediate {
+					return &usageError{err: fmt.Errorf("--status cannot be combined with a run id, --all, --grace or --immediate")}
+				}
+				return runSystemPauseStatus(command, client)
+			}
+			if all {
+				if len(args) != 0 {
+					return &usageError{err: fmt.Errorf("--all does not accept a run id")}
+				}
+				return runSystemPause(command, client, reason, grace, graceSet, immediate)
+			}
+			if len(args) != 1 {
+				return &usageError{err: fmt.Errorf("requires exactly 1 arg(s), only received %d", len(args))}
+			}
 			body := map[string]any{}
+			if reason != "" {
+				body["reason"] = reason
+			}
 			if graceSet {
 				body["grace_seconds"] = int(grace.Seconds())
 			} else if immediate {
@@ -232,19 +254,179 @@ func newPauseCommand(opts Options) *cobra.Command {
 	bindClientFlags(cmd, &cf)
 	cmd.Flags().DurationVar(&grace, "grace", 0, "force-terminate sessions that have not handed in after this duration (must be > 0); omit for no timeout")
 	cmd.Flags().BoolVar(&immediate, "immediate", false, "do not wait for sessions to hand in; force-terminate right away")
+	cmd.Flags().BoolVar(&all, "all", false, "globally pause the system; new runs are refused and non-manually-paused runs are parked")
+	cmd.Flags().BoolVar(&status, "status", false, "show the durable global pause status and run counts")
+	cmd.Flags().StringVar(&reason, "reason", "", "optional human-readable reason for the pause")
 	return cmd
 }
 
-func newResumeCommand(opts Options) *cobra.Command {
-	var cf clientFlags
+func runSystemPause(command *cobra.Command, client *apiClient, reason string, grace time.Duration, graceSet, immediate bool) error {
+	body := map[string]any{}
+	if strings.TrimSpace(reason) != "" {
+		body["reason"] = strings.TrimSpace(reason)
+	}
+	if graceSet {
+		body["grace_seconds"] = int(grace.Seconds())
+	} else if immediate {
+		body["immediate"] = true
+	}
+	var resp run.SystemPauseResp
+	if err := client.doJSON(command.Context(), http.MethodPost, "/api/v1/system/pause", body, &resp); err != nil {
+		return err
+	}
+	printSystemPauseSummary(command.OutOrStdout(), &resp)
+	return nil
+}
+
+func runSystemPauseStatus(command *cobra.Command, client *apiClient) error {
+	var resp run.SystemPauseResp
+	if err := client.doJSON(command.Context(), http.MethodGet, "/api/v1/system/pause", nil, &resp); err != nil {
+		return err
+	}
+	printSystemPauseSummary(command.OutOrStdout(), &resp)
+	return nil
+}
+
+func runSystemResume(command *cobra.Command, client *apiClient) error {
+	var resp run.SystemPauseResp
+	if err := client.doJSON(command.Context(), http.MethodPost, "/api/v1/system/resume", nil, &resp); err != nil {
+		return err
+	}
+	printSystemPauseSummary(command.OutOrStdout(), &resp)
+	return nil
+}
+
+func printSystemPauseSummary(w io.Writer, resp *run.SystemPauseResp) {
+	_, _ = fmt.Fprintf(w, "System paused=%v global_paused_count=%d manual_paused_count=%d\n",
+		resp.Paused, resp.GlobalPausedCount, resp.ManualPausedCount)
+	if strings.TrimSpace(resp.Reason) != "" {
+		_, _ = fmt.Fprintf(w, "Reason: %s\n", resp.Reason)
+	}
+	if len(resp.AffectedRunIDs) > 0 {
+		_, _ = fmt.Fprintf(w, "Affected runs: %s\n", strings.Join(resp.AffectedRunIDs, ", "))
+	}
+	if len(resp.PendingRunIDs) > 0 || resp.PendingCount > 0 {
+		if len(resp.PendingRunIDs) > 0 {
+			_, _ = fmt.Fprintf(w, "Pending runs (%d): %s\n",
+				resp.PendingCount, strings.Join(resp.PendingRunIDs, ", "))
+		} else {
+			_, _ = fmt.Fprintf(w, "Pending runs: %d\n", resp.PendingCount)
+		}
+	}
+	if len(resp.QueuedRunIDs) > 0 {
+		_, _ = fmt.Fprintf(w, "Queued runs: %s\n", strings.Join(resp.QueuedRunIDs, ", "))
+	}
+	if len(resp.ResumedRunIDs) > 0 {
+		_, _ = fmt.Fprintf(w, "Resumed runs: %s\n", strings.Join(resp.ResumedRunIDs, ", "))
+	}
+	if len(resp.FailedRuns) > 0 {
+		ids := make([]string, 0, len(resp.FailedRuns))
+		for runID := range resp.FailedRuns {
+			ids = append(ids, runID)
+		}
+		sort.Strings(ids)
+		for _, runID := range ids {
+			_, _ = fmt.Fprintf(w, "Failed run %s: %s\n", runID, resp.FailedRuns[runID])
+		}
+	}
+}
+
+func newEstopCommand(opts Options) *cobra.Command {
+	var (
+		cf     clientFlags
+		reason string
+	)
 	cmd := &cobra.Command{
-		Use:   "resume <run_id>",
-		Short: "Resume a paused or failed run from its latest complete checkpoint",
-		Args:  usageArgs(cobra.ExactArgs(1)),
-		RunE: func(command *cobra.Command, args []string) error {
+		Use:   "estop",
+		Short: "Emergency stop: immediately hard-kill all worker workloads without checkpointing",
+		Args:  usageArgs(cobra.NoArgs),
+		RunE: func(command *cobra.Command, _ []string) error {
 			client, err := newAPIClient(cf, opts)
 			if err != nil {
 				return err
+			}
+			return runSystemEmergencyStop(command, client, reason)
+		},
+	}
+	bindClientFlags(cmd, &cf)
+	cmd.Flags().StringVar(&reason, "reason", "", "optional human-readable reason for the emergency stop")
+	return cmd
+}
+
+func runSystemEmergencyStop(command *cobra.Command, client *apiClient, reason string) error {
+	body := map[string]any{}
+	if strings.TrimSpace(reason) != "" {
+		body["reason"] = strings.TrimSpace(reason)
+	}
+	var resp run.SystemPauseResp
+	if err := client.doJSON(command.Context(), http.MethodPost, "/api/v1/system/emergency-stop", body, &resp); err != nil {
+		return err
+	}
+	printEmergencyStopSummary(command.OutOrStdout(), &resp)
+	return nil
+}
+
+func printEmergencyStopSummary(w io.Writer, resp *run.SystemPauseResp) {
+	_, _ = fmt.Fprintf(w, "System E-Stop estop=%v paused=%v killed_leases=%d\n",
+		resp.EStop, resp.Paused, resp.KilledLeases)
+	if strings.TrimSpace(resp.Reason) != "" {
+		_, _ = fmt.Fprintf(w, "Reason: %s\n", resp.Reason)
+	}
+	if len(resp.AffectedRunIDs) > 0 {
+		_, _ = fmt.Fprintf(w, "Affected runs: %s\n", strings.Join(resp.AffectedRunIDs, ", "))
+	}
+	if len(resp.WorkerAcks) > 0 {
+		_, _ = fmt.Fprintln(w, "Worker acks:")
+		for _, ack := range resp.WorkerAcks {
+			_, _ = fmt.Fprintf(w, "  %s: killed_leases=%d\n", ack.WorkerAppID, ack.KilledLeases)
+		}
+	}
+	if strings.TrimSpace(resp.RegistryLatchError) != "" {
+		_, _ = fmt.Fprintf(w, "Registry reconnect latch pending: %s\n", resp.RegistryLatchError)
+	}
+	if resp.WorkerEstopStatus == run.WorkerEstopStatusDiscoveryFailed {
+		detail := strings.TrimSpace(resp.WorkerDiscoveryError)
+		if detail == "" {
+			detail = "worker discovery unavailable"
+		}
+		_, _ = fmt.Fprintf(w, "Worker slots UNCONFIRMED (discovery failed): %s\n", detail)
+		return
+	}
+	if len(resp.UnreachableWorkers) > 0 {
+		_, _ = fmt.Fprintf(w, "Unreachable workers (%d): %s\n",
+			len(resp.UnreachableWorkers), strings.Join(resp.UnreachableWorkers, ", "))
+		_, _ = fmt.Fprintln(w, "Slot-zero not confirmed for unreachable workers; they will self-clean on reconnect")
+		return
+	}
+	if resp.WorkerEstopStatus == run.WorkerEstopStatusConfirmed {
+		_, _ = fmt.Fprintln(w, "All worker slots confirmed zero")
+		return
+	}
+	_, _ = fmt.Fprintln(w, "Worker slot state unconfirmed (worker outcomes pending)")
+}
+
+func newResumeCommand(opts Options) *cobra.Command {
+	var (
+		cf  clientFlags
+		all bool
+	)
+	cmd := &cobra.Command{
+		Use:   "resume [run_id]",
+		Short: "Resume a paused or failed run, or globally resume globally paused runs with --all",
+		Args:  usageArgs(cobra.MaximumNArgs(1)),
+		RunE: func(command *cobra.Command, args []string) error {
+			if all && len(args) != 0 {
+				return &usageError{err: fmt.Errorf("--all does not accept a run id")}
+			}
+			if !all && len(args) != 1 {
+				return &usageError{err: fmt.Errorf("requires exactly 1 arg(s), only received %d", len(args))}
+			}
+			client, err := newAPIClient(cf, opts)
+			if err != nil {
+				return err
+			}
+			if all {
+				return runSystemResume(command, client)
 			}
 			var resp run.ResumeRunResp
 			if err := client.doJSON(command.Context(), http.MethodPost, "/api/v1/runs/"+url.PathEscape(args[0])+"/resume", nil, &resp); err != nil {
@@ -258,6 +440,7 @@ func newResumeCommand(opts Options) *cobra.Command {
 		},
 	}
 	bindClientFlags(cmd, &cf)
+	cmd.Flags().BoolVar(&all, "all", false, "globally resume only runs with pause_source=global; manually paused runs stay paused")
 	return cmd
 }
 

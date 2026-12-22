@@ -129,8 +129,12 @@ type PodmanEngine struct {
 
 	// explicitBin is the caller-supplied CLI override. When empty the CLI is derived from each
 	// sandbox runtime instead, so one engine drives every runtime in the same process.
-	explicitBin string
-	containers  map[string]ContainerBackend
+	explicitBin      string
+	containers       map[string]ContainerBackend
+	containerSeq     map[string]uint64
+	nextContainerSeq uint64
+	sidecarSeq       map[string]uint64
+	nextSidecarSeq   uint64
 
 	// tlsTempRoot keeps every generated sidecar private key inside the run's temp directory so a
 	// host with a shared /tmp never exposes an engine credential to another user.
@@ -245,7 +249,12 @@ func (e *PodmanEngine) rememberContainer(name string, backend ContainerBackend) 
 	if e.containers == nil {
 		e.containers = map[string]ContainerBackend{}
 	}
+	if e.containerSeq == nil {
+		e.containerSeq = map[string]uint64{}
+	}
+	e.nextContainerSeq++
 	e.containers[name] = backend
+	e.containerSeq[name] = e.nextContainerSeq
 }
 
 func (e *PodmanEngine) forgetContainer(name string) {
@@ -260,6 +269,7 @@ func (e *PodmanEngine) forgetContainer(name string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	delete(e.containers, name)
+	delete(e.containerSeq, name)
 	e.releasePluginPortLocked(name)
 }
 
@@ -353,7 +363,12 @@ func (e *PodmanEngine) storeSidecar(mainContainerName string, res sidecarResourc
 	if e.sidecars == nil {
 		e.sidecars = map[string]sidecarResources{}
 	}
+	if e.sidecarSeq == nil {
+		e.sidecarSeq = map[string]uint64{}
+	}
+	e.nextSidecarSeq++
 	e.sidecars[mainContainerName] = res
+	e.sidecarSeq[mainContainerName] = e.nextSidecarSeq
 }
 
 func (e *PodmanEngine) lookupSidecar(mainContainerName string) (sidecarResources, bool) {
@@ -375,6 +390,7 @@ func (e *PodmanEngine) forgetSidecar(mainContainerName string) (sidecarResources
 	res, ok := e.sidecars[mainContainerName]
 	if ok {
 		delete(e.sidecars, mainContainerName)
+		delete(e.sidecarSeq, mainContainerName)
 	}
 	return res, ok
 }

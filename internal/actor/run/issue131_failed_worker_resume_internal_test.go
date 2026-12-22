@@ -19,7 +19,7 @@ func TestIssue131ResumeNodeRecordBumpsFailedGenerationOnly(t *testing.T) {
 		PendingDecisionID: "card-1", DecisionAnswered: true, NibPaused: true,
 	}
 	st := &persistedRunState{RunID: "run-1"}
-	resumeNodeRecord(st, "worker.w1", failed)
+	resumeNodeRecordWithMode(st, "worker.w1", failed, false)
 	assert.Equal(t, StatusPending, failed.Status)
 	assert.Empty(t, failed.ErrorMessage)
 	assert.Empty(t, failed.TaskID, "terminal nib task identity must be invalidated")
@@ -35,7 +35,7 @@ func TestIssue131ResumeNodeRecordBumpsFailedGenerationOnly(t *testing.T) {
 		Kind: "worker", Status: StatusPaused, TaskID: "task-2", Generation: 1,
 		ControlVersion: 4, WorkBranch: "sofa/work/run/worker.w2",
 	}
-	resumeNodeRecord(st, "worker.w2", paused)
+	resumeNodeRecordWithMode(st, "worker.w2", paused, false)
 	assert.Equal(t, StatusPending, paused.Status)
 	assert.Equal(t, "task-2", paused.TaskID, "paused task keeps its exact identity for ResumeTask")
 	assert.Equal(t, uint64(1), paused.Generation)

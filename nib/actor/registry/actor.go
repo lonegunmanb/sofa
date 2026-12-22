@@ -43,19 +43,26 @@ type persistedRegistryState struct {
 	// PendingDeadAcks is the durable FIFO of unacknowledged OnWorkerDead deliveries. It is written
 	// in the same saveState as the DEAD transition and lease purge, so a crash can never lose it.
 	PendingDeadAcks []PendingDeadNotice `json:"pending_dead_acks,omitempty"`
+	// EmergencyStop mirrors the control-plane E-Stop latch for worker heartbeats.
+	EmergencyStop           bool   `json:"emergency_stop,omitempty"`
+	EmergencyStopReason     string `json:"emergency_stop_reason,omitempty"`
+	EmergencyStopGeneration uint64 `json:"emergency_stop_generation,omitempty"`
 }
 
 func (s persistedRegistryState) clone() persistedRegistryState {
 	return persistedRegistryState{
-		Processes:          maps.Clone(s.Processes),
-		Leases:             maps.Clone(s.Leases),
-		LeaseKeys:          maps.Clone(s.LeaseKeys),
-		PendingQueue:       clonePendingQueue(s.PendingQueue),
-		ClosedClaims:       maps.Clone(s.ClosedClaims),
-		ClaimIssuances:     maps.Clone(s.ClaimIssuances),
-		ClaimIssuanceOrder: slices.Clone(s.ClaimIssuanceOrder),
-		ActiveDrain:        cloneDrainReservation(s.ActiveDrain),
-		PendingDeadAcks:    slices.Clone(s.PendingDeadAcks),
+		Processes:               maps.Clone(s.Processes),
+		Leases:                  maps.Clone(s.Leases),
+		LeaseKeys:               maps.Clone(s.LeaseKeys),
+		PendingQueue:            clonePendingQueue(s.PendingQueue),
+		ClosedClaims:            maps.Clone(s.ClosedClaims),
+		ClaimIssuances:          maps.Clone(s.ClaimIssuances),
+		ClaimIssuanceOrder:      slices.Clone(s.ClaimIssuanceOrder),
+		ActiveDrain:             cloneDrainReservation(s.ActiveDrain),
+		PendingDeadAcks:         slices.Clone(s.PendingDeadAcks),
+		EmergencyStop:           s.EmergencyStop,
+		EmergencyStopReason:     s.EmergencyStopReason,
+		EmergencyStopGeneration: s.EmergencyStopGeneration,
 	}
 }
 
@@ -335,8 +342,11 @@ func (a *ProcessRegistryActor) Heartbeat(ctx context.Context, req *HeartbeatReq)
 	proc, exists := state.Processes[processID]
 	if !exists || proc.Status == StatusDead {
 		return &HeartbeatResp{
-			Status:        StatusDead,
-			FenceRequired: true,
+			Status:                  StatusDead,
+			FenceRequired:           true,
+			EmergencyStop:           state.EmergencyStop,
+			EmergencyStopReason:     state.EmergencyStopReason,
+			EmergencyStopGeneration: state.EmergencyStopGeneration,
 		}, nil
 	}
 
@@ -357,8 +367,43 @@ func (a *ProcessRegistryActor) Heartbeat(ctx context.Context, req *HeartbeatReq)
 		return nil, err
 	}
 	return &HeartbeatResp{
-		Status:        StatusHealthy,
-		FenceRequired: false,
+		Status:                  StatusHealthy,
+		FenceRequired:           false,
+		EmergencyStop:           state.EmergencyStop,
+		EmergencyStopReason:     state.EmergencyStopReason,
+		EmergencyStopGeneration: state.EmergencyStopGeneration,
+	}, nil
+}
+
+// SetEmergencyStop persists the control-plane E-Stop latch for heartbeat propagation.
+func (a *ProcessRegistryActor) SetEmergencyStop(ctx context.Context, req *SetEmergencyStopReq) (*SetEmergencyStopResp, error) {
+	if req == nil {
+		return nil, errors.New("registry: SetEmergencyStop request is nil")
+	}
+	state, err := a.loadState(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if req.Generation < state.EmergencyStopGeneration {
+		return &SetEmergencyStopResp{
+			Enabled:    state.EmergencyStop,
+			Reason:     state.EmergencyStopReason,
+			Generation: state.EmergencyStopGeneration,
+			Stale:      true,
+		}, nil
+	}
+	state.EmergencyStop = req.Enabled
+	state.EmergencyStopReason = strings.TrimSpace(req.Reason)
+	if req.Generation > state.EmergencyStopGeneration {
+		state.EmergencyStopGeneration = req.Generation
+	}
+	if err := a.saveState(ctx, state); err != nil {
+		return nil, err
+	}
+	return &SetEmergencyStopResp{
+		Enabled:    state.EmergencyStop,
+		Reason:     state.EmergencyStopReason,
+		Generation: state.EmergencyStopGeneration,
 	}, nil
 }
 
@@ -418,6 +463,13 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *ClaimSlotReq)
 		return nil, err
 	}
 	state.ensureMaps()
+	if state.EmergencyStop {
+		return &ClaimSlotResp{
+			Granted:  false,
+			LeaseKey: leaseKey,
+			Reason:   "global emergency stop active",
+		}, nil
+	}
 
 	now := a.now()
 	if closedAt, closed := state.ClosedClaims[leaseKey]; closed && now.Sub(closedAt) <= ClosedClaimTTL {
@@ -1671,14 +1723,15 @@ func (s *daprReminderScheduler) EnsureProbeReminder(ctx context.Context, actorTy
 // ClientStub provides a type-safe Dapr Actor client wrapper over ProcessRegistryActor("global")
 // populated via daprclient.Client.ImplActorClientStub.
 type ClientStub struct {
-	actorID         string
-	RegisterProcess func(context.Context, *RegisterProcessReq) (*RegisterProcessResp, error)
-	Heartbeat       func(context.Context, *HeartbeatReq) (*HeartbeatResp, error)
-	ReportSuspect   func(context.Context, *ReportSuspectReq) (*ReportSuspectResp, error)
-	ClaimSlot       func(context.Context, *ClaimSlotReq) (*ClaimSlotResp, error)
-	ReleaseSlot     func(context.Context, *ReleaseSlotReq) (*ReleaseSlotResp, error)
-	ListProcesses   func(context.Context, *ListProcessesReq) (*ListProcessesResp, error)
-	UpdateTaints    func(context.Context, *UpdateTaintsReq) (*UpdateTaintsResp, error)
+	actorID          string
+	RegisterProcess  func(context.Context, *RegisterProcessReq) (*RegisterProcessResp, error)
+	Heartbeat        func(context.Context, *HeartbeatReq) (*HeartbeatResp, error)
+	ReportSuspect    func(context.Context, *ReportSuspectReq) (*ReportSuspectResp, error)
+	ClaimSlot        func(context.Context, *ClaimSlotReq) (*ClaimSlotResp, error)
+	ReleaseSlot      func(context.Context, *ReleaseSlotReq) (*ReleaseSlotResp, error)
+	ListProcesses    func(context.Context, *ListProcessesReq) (*ListProcessesResp, error)
+	UpdateTaints     func(context.Context, *UpdateTaintsReq) (*UpdateTaintsResp, error)
+	SetEmergencyStop func(context.Context, *SetEmergencyStopReq) (*SetEmergencyStopResp, error)
 }
 
 // Type implements actor.Client.

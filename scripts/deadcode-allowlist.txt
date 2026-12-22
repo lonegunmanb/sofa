@@ -162,6 +162,7 @@ nib/actor/registry/actor.go ProcessRegistryActor.ReleaseSlot # nib substrate API
 nib/actor/registry/actor.go ProcessRegistryActor.ReminderCall # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actor/registry/actor.go ProcessRegistryActor.ReportProbeResults # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actor/registry/actor.go ProcessRegistryActor.ReportSuspect # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.SetEmergencyStop # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actor/registry/actor.go ProcessRegistryActor.SetStateManager # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actor/registry/actor.go ProcessRegistryActor.Type # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actor/registry/actor.go ProcessRegistryActor.applyProbeOutcomeLocked # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products

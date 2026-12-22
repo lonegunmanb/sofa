@@ -68,11 +68,7 @@ func TestParser_RuntimeDirective(t *testing.T) {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			dir, err := os.MkdirTemp("testdata", "runtime-")
-			if err != nil {
-				t.Fatalf("temp fixture dir: %v", err)
-			}
-			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			dir := newTempGoModule(t)
 			body := strings.Replace(string(base), tc.old, tc.repl, 1)
 			if body == string(base) && tc.old != tc.repl {
 				t.Fatalf("fixture did not contain %q", tc.old)
@@ -421,11 +417,7 @@ func TestGeneratedCompiles(t *testing.T) {}
 
 func writeMemoryFixturePackage(t *testing.T, specBody, harness string) (string, map[string][]byte) {
 	t.Helper()
-	dir, err := os.MkdirTemp("testdata", "memrun-")
-	if err != nil {
-		t.Fatalf("temp fixture dir: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	dir := newTempGoModule(t)
 	specDir := filepath.Join(dir, "specsrc")
 	if err := os.MkdirAll(specDir, 0o755); err != nil {
 		t.Fatalf("mkdir specsrc: %v", err)
@@ -526,11 +518,7 @@ func TestGenerateGo_MemoryWakeAliasAndInvalidTarget(t *testing.T) {
 	if bad == string(base) {
 		t.Fatal("fixture did not contain WakeSelf call")
 	}
-	badDir, err := os.MkdirTemp("testdata", "membad-")
-	if err != nil {
-		t.Fatalf("temp bad fixture: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(badDir) })
+	badDir := newTempGoModule(t)
 	if err := os.WriteFile(filepath.Join(badDir, "spec.go"), []byte(bad), 0o600); err != nil {
 		t.Fatalf("write bad spec: %v", err)
 	}
@@ -688,11 +676,7 @@ func OnDrain(s *actorspec.Ctx, ctrl *TurnGateCtrl, dom TurnGateDomain, fx TurnGa
 	if nonEmpty == body {
 		t.Fatal("fixture did not contain empty DrainRequest")
 	}
-	badDir, err := os.MkdirTemp("testdata", "memcrossbad-")
-	if err != nil {
-		t.Fatalf("temp bad fixture: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(badDir) })
+	badDir := newTempGoModule(t)
 	if err := os.WriteFile(filepath.Join(badDir, "spec.go"), []byte(nonEmpty), 0o600); err != nil {
 		t.Fatalf("write bad spec: %v", err)
 	}
@@ -708,11 +692,7 @@ func OnDrain(s *actorspec.Ctx, ctrl *TurnGateCtrl, dom TurnGateDomain, fx TurnGa
 	if embedded == body {
 		t.Fatal("fixture did not contain empty DrainRequest")
 	}
-	embeddedDir, err := os.MkdirTemp("testdata", "memcrossembedded-")
-	if err != nil {
-		t.Fatalf("temp embedded fixture: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(embeddedDir) })
+	embeddedDir := newTempGoModule(t)
 	if err := os.WriteFile(filepath.Join(embeddedDir, "spec.go"), []byte(embedded), 0o600); err != nil {
 		t.Fatalf("write embedded spec: %v", err)
 	}
@@ -789,11 +769,7 @@ func OnResetSteps(s *actorspec.Ctx, ctrl *TurnGateCtrl, dom TurnGateDomain, fx T
 	if body == string(base) || strings.Count(body, "OnResetSteps") != 1 {
 		t.Fatal("failed to construct MapDelete-in-range fixture")
 	}
-	dir, err := os.MkdirTemp("testdata", "memdel-")
-	if err != nil {
-		t.Fatalf("MkdirTemp: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	dir := newTempGoModule(t)
 	if err := os.WriteFile(filepath.Join(dir, "spec.go"), []byte(body), 0o600); err != nil {
 		t.Fatalf("write fixture spec: %v", err)
 	}
@@ -852,11 +828,7 @@ func OnResetMap(s *actorspec.Ctx, ctrl *TurnGateCtrl, dom TurnGateDomain, fx Tur
 	if body == string(base) || strings.Count(body, "OnResetMap") != 1 {
 		t.Fatal("failed to construct MapReset fixture")
 	}
-	dir, err := os.MkdirTemp("testdata", "memreset-")
-	if err != nil {
-		t.Fatalf("MkdirTemp: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	dir := newTempGoModule(t)
 	if err := os.WriteFile(filepath.Join(dir, "spec.go"), []byte(body), 0o600); err != nil {
 		t.Fatalf("write fixture spec: %v", err)
 	}

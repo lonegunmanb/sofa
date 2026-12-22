@@ -20,6 +20,25 @@ const operatorStateKey = "operator_actor_v1"
 
 type persistedOperatorState struct {
 	Runs map[string]RunSummary `json:"runs,omitempty"`
+	// SystemPause is the durable global pause lock. Nil means scheduling is not globally frozen.
+	SystemPause *SystemPauseState `json:"system_pause,omitempty"`
+	// SystemGeneration is the monotonic global system intent generation. It survives resume so a
+	// stale pause/resume intent from an older generation can never override a newer decision.
+	SystemGeneration uint64 `json:"system_generation,omitempty"`
+	// SystemTransition is the latest durable global transition including per-Run pending progress.
+	SystemTransition *SystemPauseTransition `json:"system_transition,omitempty"`
+	// StatusRevision is the monotonic system pause/resume status revision across all generations;
+	// it advances on every lock change and every recorded target result.
+	StatusRevision uint64 `json:"status_revision,omitempty"`
+	// StatusUpdatedAt is the last authoritative status mutation timestamp. It survives resume (when
+	// SystemPause is cleared) so same-generation GET snapshots remain orderable by clients.
+	StatusUpdatedAt time.Time `json:"status_updated_at,omitempty"`
+	// PendingSystemPause is a Pause All that is effectively active for admission purposes but waits
+	// for active scheduling leases to drain before the durable lock is committed.
+	PendingSystemPause *PendingSystemPauseState `json:"pending_system_pause,omitempty"`
+	// SchedulingLeases tracks in-flight RunActor side-effect admissions that serialize with Pause
+	// All. Leases carry a bounded TTL so a crashed RunActor cannot strand a pending pause.
+	SchedulingLeases map[string]SchedulingAdmissionLease `json:"scheduling_leases,omitempty"`
 }
 
 // OperatorOptions configures OperatorActor("global") dependencies.
@@ -30,7 +49,14 @@ type OperatorOptions struct {
 	// ReminderScheduler is the embedded-Dapr fallback wake so recovery never stalls without a relay.
 	ReminderScheduler ReminderScheduler
 	RunReconciler     RunReconciler
-	Clock             func() time.Time
+	// SystemRunController orchestrates per-Run pause/resume for the global pause brake.
+	SystemRunController SystemRunController
+	Clock               func() time.Time
+	// StatusPublisher broadcasts authoritative pause/resume progress updates on
+	// DefaultSystemEventsTopic so connected dashboards converge without a reload.
+	StatusPublisher EventPublisher
+	// SchedulingAdmissionLeaseTTL bounds an in-flight RunActor admission lease.
+	SchedulingAdmissionLeaseTTL time.Duration
 }
 
 // OperatorActor maintains the persistent Run index and wakes active Runs on control-plane recovery.
@@ -39,6 +65,9 @@ type OperatorActor struct {
 
 	mu   sync.Mutex
 	opts OperatorOptions
+	// inFlight tracks transition generations whose async per-Run application is already running.
+	inFlight     map[uint64]struct{}
+	nextLeaseSeq uint64
 }
 
 // NewOperatorActor constructs an OperatorActor singleton instance.
@@ -48,6 +77,15 @@ func NewOperatorActor(opts OperatorOptions) *OperatorActor {
 	}
 	if opts.RunReconciler == nil && opts.ClientProvider != nil {
 		opts.RunReconciler = NewDaprRunReconciler(opts.ClientProvider)
+	}
+	if opts.SystemRunController == nil && opts.ClientProvider != nil {
+		opts.SystemRunController = NewDaprSystemRunController(opts.ClientProvider)
+	}
+	if opts.StatusPublisher == nil && opts.ClientProvider != nil {
+		opts.StatusPublisher = NewDaprEventPublisher(opts.ClientProvider)
+	}
+	if opts.SchedulingAdmissionLeaseTTL <= 0 {
+		opts.SchedulingAdmissionLeaseTTL = DefaultSchedulingAdmissionLeaseTTL
 	}
 	return &OperatorActor{opts: opts}
 }
@@ -101,6 +139,12 @@ func (a *OperatorActor) saveStateLocked(ctx context.Context, st persistedOperato
 		return fmt.Errorf("operator: stage state: %w", err)
 	}
 	if err := sm.Save(ctx); err != nil {
+		// The production cached actor state manager retains staged writes after a failed
+		// transaction. A later successful Dapr actor method triggers the SDK's save hook and
+		// would commit that failed state without the caller ever running its post-save logic
+		// (for example starting the global pause transition). Discard staged state so a failed
+		// durable write can never be committed by a subsequent read.
+		sm.Flush(ctx)
 		return fmt.Errorf("operator: save state: %w", err)
 	}
 	return nil
@@ -117,11 +161,20 @@ func (a *OperatorActor) UpsertRun(ctx context.Context, req *UpsertRunReq) (*Upse
 	}
 
 	a.mu.Lock()
-	defer a.mu.Unlock()
-
 	st, err := a.loadStateLocked(ctx)
 	if err != nil {
+		a.mu.Unlock()
 		return nil, err
+	}
+	if _, existed := st.Runs[runID]; req.RequireNotPaused && !existed {
+		if paused, reason, _ := effectiveSystemPauseLocked(st); paused {
+			msg := "system is paused; new runs cannot be admitted"
+			if trimmed := strings.TrimSpace(reason); trimmed != "" {
+				msg = "system is paused: " + trimmed
+			}
+			a.mu.Unlock()
+			return &UpsertRunResp{OK: false, ErrorCode: ErrCodeSystemPaused, ErrorMessage: msg}, nil
+		}
 	}
 
 	now := a.opts.Clock()
@@ -129,23 +182,23 @@ func (a *OperatorActor) UpsertRun(ctx context.Context, req *UpsertRunReq) (*Upse
 	summary.RunID = runID
 	summary.Namespace = normalizeNamespace(summary.Namespace)
 	if existing, ok := st.Runs[runID]; ok {
-		if summary.CreatedAt.IsZero() {
-			summary.CreatedAt = existing.CreatedAt
+		merged, stale := mergeExistingRunSummary(existing, summary)
+		if stale {
+			a.mu.Unlock()
+			return &UpsertRunResp{OK: true, Summary: existing}, nil
 		}
-		if summary.PlanBlobKey == "" {
-			summary.PlanBlobKey = existing.PlanBlobKey
-		}
-		if summary.PlanSHA256 == "" {
-			summary.PlanSHA256 = existing.PlanSHA256
-		}
-		// The creator identity is minted once at StartRun and is never part of a status-only
-		// upsert, so a later projection must inherit it instead of erasing it.
-		if summary.CreatedBy.Kind == "" {
-			summary.CreatedBy = existing.CreatedBy
-		}
-		if summary.MCPLineageDepth == 0 {
-			summary.MCPLineageDepth = existing.MCPLineageDepth
-		}
+		summary = merged
+	}
+	// An active RunActor that has not yet observed the emergency stop may still project a
+	// running/paused summary. Preserve the durable estop fence until an explicit SystemResume.
+	if existing, ok := st.Runs[runID]; ok && existing.PauseSource == PauseSourceEstop &&
+		existing.ManualPaused && st.SystemPause != nil && st.SystemPause.Paused && st.SystemPause.EStop &&
+		!isTerminalSummaryStatus(summary.Status) {
+		summary.ManualPaused = true
+		summary.PauseSource = PauseSourceEstop
+		summary.Status = RunStatusPaused
+		summary.ResumeQueued = false
+		summary.ResumeQueuedSource = ""
 	}
 	if summary.CreatedAt.IsZero() {
 		summary.CreatedAt = now
@@ -153,14 +206,55 @@ func (a *OperatorActor) UpsertRun(ctx context.Context, req *UpsertRunReq) (*Upse
 	if summary.UpdatedAt.IsZero() {
 		summary.UpdatedAt = now
 	}
+	before := buildSystemPauseResp(st)
 	st.Runs[runID] = summary
+	advanceQueuedResumeTargetLocked(&st, runID, summary, now)
+	var publishResp *SystemPauseResp
+	if systemPauseDisplayChanged(before, buildSystemPauseResp(st)) {
+		a.bumpSystemStatusLocked(&st, now)
+		publishResp = buildSystemPauseResp(st)
+	}
 	if err := a.saveStateLocked(ctx, st); err != nil {
+		a.mu.Unlock()
 		return nil, err
+	}
+	a.mu.Unlock()
+	if publishResp != nil {
+		a.publishSystemPauseStatus(ctx, publishResp)
 	}
 	return &UpsertRunResp{
 		OK:      true,
 		Summary: summary,
 	}, nil
+}
+
+// mergeExistingRunSummary merges a status-only upsert with the stored summary. It reports stale
+// when the incoming summary carries an older non-zero revision than the durable projection.
+func mergeExistingRunSummary(existing, summary RunSummary) (RunSummary, bool) {
+	if summary.Revision > 0 && existing.Revision > summary.Revision {
+		return existing, true
+	}
+	if summary.Revision == 0 {
+		summary.Revision = existing.Revision
+	}
+	if summary.CreatedAt.IsZero() {
+		summary.CreatedAt = existing.CreatedAt
+	}
+	if summary.PlanBlobKey == "" {
+		summary.PlanBlobKey = existing.PlanBlobKey
+	}
+	if summary.PlanSHA256 == "" {
+		summary.PlanSHA256 = existing.PlanSHA256
+	}
+	// The creator identity is minted once at StartRun and is never part of a status-only
+	// upsert, so a later projection must inherit it instead of erasing it.
+	if summary.CreatedBy.Kind == "" {
+		summary.CreatedBy = existing.CreatedBy
+	}
+	if summary.MCPLineageDepth == 0 {
+		summary.MCPLineageDepth = existing.MCPLineageDepth
+	}
+	return summary, false
 }
 
 // GetRunSummary retrieves a single RunSummary by run_id.
@@ -227,18 +321,30 @@ func (a *OperatorActor) RemoveRun(ctx context.Context, req *RemoveRunReq) (*Remo
 	runID := strings.TrimSpace(req.RunID)
 
 	a.mu.Lock()
-	defer a.mu.Unlock()
-
 	st, err := a.loadStateLocked(ctx)
 	if err != nil {
+		a.mu.Unlock()
 		return nil, err
 	}
 	if _, ok := st.Runs[runID]; !ok {
+		a.mu.Unlock()
 		return &RemoveRunResp{Removed: false}, nil
 	}
+	before := buildSystemPauseResp(st)
 	delete(st.Runs, runID)
+	now := a.opts.Clock()
+	var publishResp *SystemPauseResp
+	if systemPauseDisplayChanged(before, buildSystemPauseResp(st)) {
+		a.bumpSystemStatusLocked(&st, now)
+		publishResp = buildSystemPauseResp(st)
+	}
 	if err := a.saveStateLocked(ctx, st); err != nil {
+		a.mu.Unlock()
 		return nil, err
+	}
+	a.mu.Unlock()
+	if publishResp != nil {
+		a.publishSystemPauseStatus(ctx, publishResp)
 	}
 	return &RemoveRunResp{Removed: true}, nil
 }
@@ -266,42 +372,55 @@ func (a *OperatorActor) RecoverActiveRuns(ctx context.Context, req *RecoverActiv
 		}
 	}
 	sort.Strings(toWake)
+	transitionGen, transErr := a.recoverSystemTransitionLocked(ctx, &st)
+	if transErr != nil {
+		a.mu.Unlock()
+		return nil, transErr
+	}
 	reconciler := a.opts.RunReconciler
 	publisher := a.opts.RelayPublisher
 	reminders := a.opts.ReminderScheduler
+	pendingDelay := pendingPauseFinalizeDelayLocked(st, a.opts.Clock())
 	a.mu.Unlock()
+	if transitionGen != 0 {
+		go a.runSystemTransition(context.WithoutCancel(ctx), transitionGen)
+	}
+	if pendingDelay > 0 {
+		a.scheduleSystemPauseFinalizeReminder(ctx, pendingDelay)
+	}
 
 	resp := &RecoverActiveRunsResp{}
 	for _, runID := range toWake {
-		if publisher != nil {
-			// Dual wake: the relay wake is the primary path, the reminder guarantees progress for
-			// an embedded deployment that has no relay bus. The two paths get INDEPENDENT deadlines,
-			// so a publish that burns its whole budget can never leave the fallback with an expired
-			// context, and neither may block recovery.
-			pubCtx, cancelPub := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
-			_ = publisher.PublishWake(pubCtx, protocol.WakeEnvelope{
-				TargetActorType: RunActorType,
-				TargetActorID:   runID,
-				TargetMethod:    "Reconcile",
-				Reason:          reason,
-			})
-			cancelPub()
-			if reminders != nil {
-				remCtx, cancelRem := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
-				_ = reminders.EnsureReconcileReminder(
-					remCtx,
-					RunActorType,
-					runID,
-					DefaultReconcileReminderName,
-					protocol.DefaultRelayWakeDelay,
-					DefaultReconcileInterval,
-				)
-				cancelRem()
-			}
-			resp.RecoveredRunIDs = append(resp.RecoveredRunIDs, runID)
-			continue
-		}
-		if reconciler == nil && reminders != nil {
+		a.wakeRecoveredRun(ctx, runID, reason, reconciler, publisher, reminders, resp)
+	}
+	return resp, nil
+}
+
+// wakeRecoveredRun wakes one recovered Run through the relay, reminder fallback, or direct
+// reconcile RPC, recording its outcome on resp.
+func (a *OperatorActor) wakeRecoveredRun(
+	ctx context.Context,
+	runID string,
+	reason string,
+	reconciler RunReconciler,
+	publisher relay.Publisher,
+	reminders ReminderScheduler,
+	resp *RecoverActiveRunsResp,
+) {
+	if publisher != nil {
+		// Dual wake: the relay wake is the primary path, the reminder guarantees progress for
+		// an embedded deployment that has no relay bus. The two paths get INDEPENDENT deadlines,
+		// so a publish that burns its whole budget can never leave the fallback with an expired
+		// context, and neither may block recovery.
+		pubCtx, cancelPub := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
+		_ = publisher.PublishWake(pubCtx, protocol.WakeEnvelope{
+			TargetActorType: RunActorType,
+			TargetActorID:   runID,
+			TargetMethod:    "Reconcile",
+			Reason:          reason,
+		})
+		cancelPub()
+		if reminders != nil {
 			remCtx, cancelRem := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
 			_ = reminders.EnsureReconcileReminder(
 				remCtx,
@@ -312,23 +431,36 @@ func (a *OperatorActor) RecoverActiveRuns(ctx context.Context, req *RecoverActiv
 				DefaultReconcileInterval,
 			)
 			cancelRem()
-			resp.RecoveredRunIDs = append(resp.RecoveredRunIDs, runID)
-			continue
-		}
-		if reconciler == nil {
-			resp.RecoveredRunIDs = append(resp.RecoveredRunIDs, runID)
-			continue
-		}
-		if _, recErr := reconciler.Reconcile(ctx, runID, &ReconcileReq{Reason: reason}); recErr != nil {
-			if resp.FailedRuns == nil {
-				resp.FailedRuns = make(map[string]string)
-			}
-			resp.FailedRuns[runID] = recErr.Error()
-			continue
 		}
 		resp.RecoveredRunIDs = append(resp.RecoveredRunIDs, runID)
+		return
 	}
-	return resp, nil
+	if reconciler == nil && reminders != nil {
+		remCtx, cancelRem := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
+		_ = reminders.EnsureReconcileReminder(
+			remCtx,
+			RunActorType,
+			runID,
+			DefaultReconcileReminderName,
+			protocol.DefaultRelayWakeDelay,
+			DefaultReconcileInterval,
+		)
+		cancelRem()
+		resp.RecoveredRunIDs = append(resp.RecoveredRunIDs, runID)
+		return
+	}
+	if reconciler == nil {
+		resp.RecoveredRunIDs = append(resp.RecoveredRunIDs, runID)
+		return
+	}
+	if _, recErr := reconciler.Reconcile(ctx, runID, &ReconcileReq{Reason: reason}); recErr != nil {
+		if resp.FailedRuns == nil {
+			resp.FailedRuns = make(map[string]string)
+		}
+		resp.FailedRuns[runID] = recErr.Error()
+		return
+	}
+	resp.RecoveredRunIDs = append(resp.RecoveredRunIDs, runID)
 }
 
 func normalizeNamespace(ns string) string {

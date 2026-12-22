@@ -40,6 +40,8 @@ var (
 	ErrCheckpointRejected = errors.New("nib worker: checkpoint rejected")
 	// ErrNoBlobStore rejects a data-bearing checkpoint without a blob store.
 	ErrNoBlobStore = errors.New("nib worker: blob store is required to persist checkpoint data")
+	// ErrEmergencyStop rejects new work admission while the global E-Stop latch is active.
+	ErrEmergencyStop = errors.New("nib worker: global emergency stop active")
 )
 
 // RegistryClient is the worker-side boundary over ProcessRegistryActor.
@@ -115,6 +117,37 @@ type Options struct {
 	// LedgerLimit overrides the completion dedup ledger retention limit.
 	// Zero falls back to the pure-domain default.
 	LedgerLimit int
+	// EmergencyHarnessKiller is the Priority #1 E-Stop hook that force-kills all
+	// active Agent Harness process trees. Nil uses the process-wide harness registry.
+	EmergencyHarnessKiller func(ctx context.Context) int
+	// EmergencyWorkloadCleanup is the Priority #2 E-Stop hook that kills lingering
+	// sandbox containers and helpers after harness termination. Nil uses executors and sidecar.
+	EmergencyWorkloadCleanup func(ctx context.Context) int
+	// EmergencyWorkloadCleanupPlan captures exact generation-scoped resource handles
+	// synchronously at E-Stop time and returns the Priority #2 cleanup that removes only
+	// those handles. When set it replaces the legacy global cleanup sweeps so cleanup
+	// from an older E-Stop can never remove containers created after Resume.
+	EmergencyWorkloadCleanupPlan func() func(ctx context.Context) int
+}
+
+// EmergencyStopReq requests an immediate harness-first hard kill of all local workloads.
+type EmergencyStopReq struct {
+	Reason     string `json:"reason,omitempty"`
+	Generation uint64 `json:"generation,omitempty"`
+}
+
+// EmergencyStopResp reports the local E-Stop outcome to the control plane.
+type EmergencyStopResp struct {
+	Accepted      bool     `json:"accepted"`
+	ProcessID     string   `json:"process_id,omitempty"`
+	KilledLeases  int      `json:"killed_leases"`
+	KilledTaskIDs []string `json:"killed_task_ids"`
+	KilledHarness int      `json:"killed_harness,omitempty"`
+	Error         string   `json:"error,omitempty"`
+	Generation    uint64   `json:"generation,omitempty"`
+	// Stale reports that the request generation was older than the worker's observed E-Stop
+	// generation (for example a late E-Stop arriving after a newer Resume) and was ignored.
+	Stale bool `json:"stale,omitempty"`
 }
 
 // TaskEventSink accepts fenced work-plane task events for one assignment.
@@ -265,9 +298,18 @@ type handleStopSnapshot struct {
 	reserving bool
 }
 
+// emergencyStopAckCache retains the first acknowledgement for an active E-Stop
+// generation so duplicate requests are idempotent and cannot erase killed counts.
+type emergencyStopAckCache struct {
+	valid      bool
+	generation uint64
+	resp       EmergencyStopResp
+}
+
 // TaskWorker is the standalone work executor process.
 type TaskWorker struct {
 	mu                  sync.Mutex
+	estopMu             sync.Mutex
 	opts                Options
 	processID           string
 	appID               string
@@ -291,4 +333,9 @@ type TaskWorker struct {
 	registered          chan struct{}
 	sidecar             *SidecarManager
 	routeHooks          []workerRouteHook
+	estopActive         bool
+	estopGeneration     uint64
+	estopAck            emergencyStopAckCache
+	oneShotSeq          uint64
+	oneShots            map[uint64]context.CancelFunc
 }

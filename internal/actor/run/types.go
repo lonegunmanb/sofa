@@ -37,6 +37,15 @@ const (
 	DefaultWorkerCleanupTimeout = 3 * time.Second
 	// DefaultReconcileReminderName is the persistent reminder name used by RunActor.
 	DefaultReconcileReminderName = "run-reconcile"
+	// SystemTransitionRetryReminderName is the one-shot OperatorActor reminder that re-drives an
+	// unfinished global pause/resume transition after a transient progress-write failure.
+	SystemTransitionRetryReminderName = "operator-system-transition-retry"
+	// SystemPauseFinalizeReminderName is the one-shot OperatorActor reminder that finalizes a
+	// pending global pause as soon as all in-flight scheduling admission leases drain or expire.
+	SystemPauseFinalizeReminderName = "operator-system-pause-finalize"
+	// DefaultSchedulingAdmissionLeaseTTL bounds how long an orphaned scheduling admission lease can
+	// delay a pending global pause commit after a RunActor crashes mid-admission.
+	DefaultSchedulingAdmissionLeaseTTL = 2 * time.Minute
 	// DefaultDeleteReminderName is the deterministic reminder that retries an async DeleteRun until
 	// the Run reaches DELETED, including across process restarts.
 	DefaultDeleteReminderName = "run-delete"
@@ -49,6 +58,8 @@ const (
 	DefaultPubSubName = "sofa-pubsub"
 	// DefaultRunEventsTopic is the default pubsub topic for Run status and node event notifications.
 	DefaultRunEventsTopic = "sofa.run.events"
+	// DefaultSystemEventsTopic is the pubsub topic for authoritative global pause/resume progress.
+	DefaultSystemEventsTopic = "sofa.system.events"
 )
 
 const (
@@ -62,6 +73,7 @@ const (
 	ErrCodeStaleEpoch              = "STALE_EPOCH"
 	ErrCodeNoCheckpoint            = "NO_CHECKPOINT"
 	ErrCodeResumeTransient         = "RESUME_LOOKUP_TRANSIENT"
+	ErrCodeSystemPaused            = "SYSTEM_PAUSED"
 )
 
 var (
@@ -108,6 +120,16 @@ type RunSummary struct {
 	// MCPLineageDepth is 1 for an MCP-created Run and parent+1 for a Run it spawned, which bounds
 	// runaway agent self-replication.
 	MCPLineageDepth uint32 `json:"mcp_lineage_depth,omitempty"`
+	// ManualPaused marks a paused Run; PauseSource distinguishes a manual pause from a global one.
+	ManualPaused bool   `json:"manual_paused,omitempty"`
+	PauseSource  string `json:"pause_source,omitempty"`
+	// SystemGeneration is the newest global pause/resume intent generation this Run applied.
+	SystemGeneration uint64 `json:"system_generation,omitempty"`
+	// Revision is the monotonic RunActor state revision, used to fence stale projections.
+	Revision uint64 `json:"revision,omitempty"`
+	// ResumeQueued records a ResumeRun that arrived while the Run was still PAUSING.
+	ResumeQueued       bool   `json:"resume_queued,omitempty"`
+	ResumeQueuedSource string `json:"resume_queued_source,omitempty"`
 }
 
 // NodeRunSummary provides an authoritative snapshot of one Run DAG node for REST/UI queries.
@@ -426,12 +448,18 @@ func (o EvaluatedOutput) DecodeValue() (cty.Value, error) {
 // UpsertRunReq inserts or updates a RunSummary in OperatorActor("global").
 type UpsertRunReq struct {
 	Summary RunSummary `json:"summary"`
+	// RequireNotPaused atomically refuses the first registration of a Run while the durable global
+	// pause lock is active. OperatorActor serializes it with the global pause transition so a Run
+	// can never slip into the index between the pause snapshot and the lock commit.
+	RequireNotPaused bool `json:"require_not_paused,omitempty"`
 }
 
 // UpsertRunResp returns the normalized stored RunSummary.
 type UpsertRunResp struct {
-	OK      bool       `json:"ok"`
-	Summary RunSummary `json:"summary"`
+	OK           bool       `json:"ok"`
+	Summary      RunSummary `json:"summary"`
+	ErrorCode    string     `json:"error_code,omitempty"`
+	ErrorMessage string     `json:"error_message,omitempty"`
 }
 
 // GetRunSummaryReq fetches a single RunSummary by run_id from OperatorActor.
@@ -631,9 +659,12 @@ const (
 	DivergeBaseModeWorkHead = "work_head"
 )
 
-// StartRunResp reports whether StartRun was accepted and the resulting RunStatus.
+// StartRunResp reports whether StartRun was accepted and the resulting RunStatus. Parked marks a
+// Run that won durable admission before a global pause fenced its first reconcile: its archive and
+// scoped inputs are retained and it stays visibly parked until SystemResume.
 type StartRunResp struct {
 	Accepted     bool      `json:"accepted"`
+	Parked       bool      `json:"parked,omitempty"`
 	RunID        string    `json:"run_id"`
 	Status       RunStatus `json:"status"`
 	ErrorCode    string    `json:"error_code,omitempty"`
@@ -799,15 +830,29 @@ type WebhookTrapObservationResp struct {
 	ErrorMessage string    `json:"error_message,omitempty"`
 }
 
+// Pause provenance values persisted per Run so a global resume never revives a manually paused Run.
+const (
+	PauseSourceManual = "manual"
+	PauseSourceGlobal = "global"
+	// PauseSourceEstop marks runs force-killed by a global emergency stop. A global resume clears
+	// estop-paused runs too, while manual pauses always stay untouched.
+	PauseSourceEstop = "estop"
+)
+
 // PauseRunReq transitions a Run into PAUSING (running sessions are asked to hand in their work)
 // or PAUSED (nothing in flight). GraceSeconds is optional and must be positive: nil means no forced
 // termination, a positive value forces termination of stragglers after that many seconds.
 // Immediate skips the cooperative hand-in and force-terminates right away; it is mutually exclusive
-// with GraceSeconds.
+// with GraceSeconds. PauseSource records who asked for the pause: empty or "manual" is an operator
+// pause, "global" is a system-wide pause that a global resume may later clear.
 type PauseRunReq struct {
 	Reason       string `json:"reason,omitempty"`
 	GraceSeconds *int   `json:"grace_seconds,omitempty"`
 	Immediate    bool   `json:"immediate,omitempty"`
+	PauseSource  string `json:"pause_source,omitempty"`
+	// Generation is the monotonic global system intent generation. Zero means an operator-local
+	// request that is not part of a global transition.
+	Generation uint64 `json:"generation,omitempty"`
 }
 
 // PauseRunResp reports the Run status after PauseRun.
@@ -817,10 +862,22 @@ type PauseRunResp struct {
 	Status       RunStatus `json:"status"`
 	ErrorCode    string    `json:"error_code,omitempty"`
 	ErrorMessage string    `json:"error_message,omitempty"`
+	// PauseSource is the effective persisted provenance after the call.
+	PauseSource string `json:"pause_source,omitempty"`
+	// Skipped is true when a global pause left a manually paused Run untouched.
+	Skipped bool `json:"skipped,omitempty"`
+	// Revision is the RunActor state revision this response reflects.
+	Revision uint64 `json:"revision,omitempty"`
 }
 
-// ResumeRunReq clears manual pause and resumes orchestration.
-type ResumeRunReq struct{}
+// ResumeRunReq clears manual pause and resumes orchestration. Source is empty or "manual" for a
+// single-run resume; "global" restricts the resume to Runs whose pause provenance is global.
+type ResumeRunReq struct {
+	Source string `json:"source,omitempty"`
+	// Generation is the monotonic global system intent generation. Zero means an operator-local
+	// request that is not part of a global transition.
+	Generation uint64 `json:"generation,omitempty"`
+}
 
 // ResumeRunResp reports the Run status after ResumeRun.
 type ResumeRunResp struct {
@@ -832,6 +889,298 @@ type ResumeRunResp struct {
 	// Queued is true when the run was still PAUSING: the resume intent is persisted and applies
 	// automatically once the run reaches PAUSED.
 	Queued bool `json:"queued,omitempty"`
+	// PauseSource is the effective persisted provenance after the call.
+	PauseSource string `json:"pause_source,omitempty"`
+	// Skipped is true when a global resume left a manually paused or FAILED Run untouched.
+	Skipped bool `json:"skipped,omitempty"`
+	// Revision is the RunActor state revision this response reflects.
+	Revision uint64 `json:"revision,omitempty"`
+}
+
+// SystemTransitionTarget states for durable global pause/resume progress.
+const (
+	SystemTargetPending = "pending"
+	SystemTargetApplied = "applied"
+	SystemTargetSkipped = "skipped"
+	SystemTargetFailed  = "failed"
+)
+
+// SystemPauseTarget is one per-Run work item of a global pause/resume transition.
+type SystemPauseTarget struct {
+	RunID       string    `json:"run_id"`
+	State       string    `json:"state,omitempty"`
+	PauseSource string    `json:"pause_source,omitempty"`
+	Status      RunStatus `json:"status,omitempty"`
+	// Queued is true when a resume target was accepted while the Run was still PAUSING, so the
+	// resume is confirmed queued rather than confirmed applied. It keeps queued outcomes distinct
+	// from confirmed resumed IDs on the wire.
+	Queued bool `json:"queued,omitempty"`
+	// Resumed is true only when a resume target confirmed that the Run actually resumed.
+	Resumed bool `json:"resumed,omitempty"`
+	// PreviouslyGloballyPaused records that this resume target's RunSummary was globally paused
+	// when the resume transition was created, so an idempotent retry of an already-resumed target
+	// can be distinguished from a superseded pause that never paused the Run.
+	PreviouslyGloballyPaused bool      `json:"previously_globally_paused,omitempty"`
+	Error                    string    `json:"error,omitempty"`
+	UpdatedAt                time.Time `json:"updated_at,omitempty"`
+}
+
+// SystemPauseTransition is the durable, generation-fenced record of the latest global pause or
+// resume intent plus its recoverable per-Run progress. OperatorActor persists this record before
+// applying anything and startup recovery re-drives every target still in pending.
+type SystemPauseTransition struct {
+	Generation    uint64    `json:"generation"`
+	DesiredPaused bool      `json:"desired_paused"`
+	Reason        string    `json:"reason,omitempty"`
+	GraceSeconds  *int      `json:"grace_seconds,omitempty"`
+	Immediate     bool      `json:"immediate,omitempty"`
+	PausedAt      time.Time `json:"paused_at,omitempty"`
+	StartedAt     time.Time `json:"started_at,omitempty"`
+	CompletedAt   time.Time `json:"completed_at,omitempty"`
+	// RetryAttempt counts consecutive transient result-write failures for this generation so the
+	// durable retry wake uses a bounded exponential backoff. It survives restarts with the rest of
+	// the transition record.
+	RetryAttempt int                 `json:"retry_attempt,omitempty"`
+	RetryDueAt   time.Time           `json:"retry_due_at,omitempty"`
+	Targets      []SystemPauseTarget `json:"targets,omitempty"`
+}
+
+// SystemPauseState is the durable global pause lock persisted in OperatorActor state.
+type SystemPauseState struct {
+	Paused       bool      `json:"paused"`
+	EStop        bool      `json:"estop,omitempty"`
+	Reason       string    `json:"reason,omitempty"`
+	GraceSeconds *int      `json:"grace_seconds,omitempty"`
+	Immediate    bool      `json:"immediate,omitempty"`
+	PausedAt     time.Time `json:"paused_at,omitempty"`
+	UpdatedAt    time.Time `json:"updated_at,omitempty"`
+	// Generation is the monotonic system intent generation; every global pause/resume bumps it.
+	Generation uint64 `json:"generation,omitempty"`
+	// Revision is the monotonic progress revision within this generation. Every recorded target
+	// result advances it so clients can order authoritative progress snapshots without relying on
+	// wall-clock timestamps alone.
+	Revision uint64 `json:"revision,omitempty"`
+	// Transition carries the latest transition progress and survives restarts.
+	Transition *SystemPauseTransition `json:"transition,omitempty"`
+	// WorkerEstop carries the durable generation-scoped worker fan-out outcome so a dashboard
+	// reload or CLI status read still sees unreachable workers and killed leases.
+	WorkerEstop *WorkerEstopOutcomes `json:"worker_estop,omitempty"`
+}
+
+// Worker E-Stop status values surfaced by SystemPauseResp.WorkerEstopStatus.
+const (
+	WorkerEstopStatusPending         = "pending"
+	WorkerEstopStatusConfirmed       = "confirmed"
+	WorkerEstopStatusUnreachable     = "unreachable"
+	WorkerEstopStatusDiscoveryFailed = "discovery_failed"
+)
+
+// WorkerEstopOutcomes is the durable, generation-scoped result of the E-Stop worker fan-out.
+type WorkerEstopOutcomes struct {
+	Generation         uint64           `json:"generation,omitempty"`
+	DiscoveryFailed    bool             `json:"discovery_failed,omitempty"`
+	DiscoveryError     string           `json:"discovery_error,omitempty"`
+	WorkerAcks         []WorkerEstopAck `json:"worker_acks,omitempty"`
+	UnreachableWorkers []string         `json:"unreachable_workers,omitempty"`
+	KilledLeases       int              `json:"killed_leases,omitempty"`
+	ReportedAt         time.Time        `json:"reported_at,omitempty"`
+}
+
+// RecordWorkerEstopOutcomesReq reports the generation-scoped worker fan-out outcome to the
+// authoritative OperatorActor state. A stale generation is ignored.
+type RecordWorkerEstopOutcomesReq struct {
+	Generation         uint64           `json:"generation"`
+	DiscoveryFailed    bool             `json:"discovery_failed,omitempty"`
+	DiscoveryError     string           `json:"discovery_error,omitempty"`
+	WorkerAcks         []WorkerEstopAck `json:"worker_acks,omitempty"`
+	UnreachableWorkers []string         `json:"unreachable_workers,omitempty"`
+	KilledLeases       int              `json:"killed_leases,omitempty"`
+}
+
+// RecordWorkerEstopOutcomesResp reports the resulting global pause summary.
+type RecordWorkerEstopOutcomesResp struct {
+	Summary *SystemPauseResp `json:"summary,omitempty"`
+}
+
+// RecordSystemTransitionResultReq reports the outcome of applying one global transition target.
+type RecordSystemTransitionResultReq struct {
+	Generation   uint64    `json:"generation"`
+	RunID        string    `json:"run_id"`
+	Paused       bool      `json:"paused,omitempty"`
+	Resumed      bool      `json:"resumed,omitempty"`
+	Queued       bool      `json:"queued,omitempty"`
+	Skipped      bool      `json:"skipped,omitempty"`
+	Status       RunStatus `json:"status,omitempty"`
+	PauseSource  string    `json:"pause_source,omitempty"`
+	ErrorCode    string    `json:"error_code,omitempty"`
+	ErrorMessage string    `json:"error_message,omitempty"`
+	ApplyError   string    `json:"apply_error,omitempty"`
+	// RunRevision is the RunActor state revision observed for the target, so a late receipt cannot
+	// overwrite a newer manual provenance projection.
+	RunRevision uint64 `json:"run_revision,omitempty"`
+}
+
+// RecordSystemTransitionResultResp reports the resulting global pause summary.
+type RecordSystemTransitionResultResp struct {
+	Summary *SystemPauseResp `json:"summary,omitempty"`
+}
+
+// PendingSystemPauseState is the durable intent of a Pause All that arrived while one or more
+// RunActor scheduling admission leases were active. It makes the system effectively paused
+// immediately while deferring the durable lock commit until every in-flight admission drains, so
+// fresh side effects can never start after the pause persists and in-flight ones finish before the
+// lock commits.
+type PendingSystemPauseState struct {
+	Generation   uint64    `json:"generation"`
+	Reason       string    `json:"reason,omitempty"`
+	GraceSeconds *int      `json:"grace_seconds,omitempty"`
+	Immediate    bool      `json:"immediate,omitempty"`
+	RequestedAt  time.Time `json:"requested_at,omitempty"`
+	TargetRunIDs []string  `json:"target_run_ids,omitempty"`
+}
+
+// SchedulingAdmissionLease is one durable RunActor admission-in-progress lease. Pause All waits
+// for these leases to drain (or expire) before committing the global pause lock.
+type SchedulingAdmissionLease struct {
+	LeaseID   string    `json:"lease_id"`
+	RunID     string    `json:"run_id,omitempty"`
+	ExpiresAt time.Time `json:"expires_at,omitempty"`
+}
+
+// BeginSchedulingAdmissionReq asks OperatorActor for a side-effect admission lease.
+type BeginSchedulingAdmissionReq struct {
+	RunID   string `json:"run_id,omitempty"`
+	LeaseID string `json:"lease_id,omitempty"`
+}
+
+// BeginSchedulingAdmissionResp reports whether fresh side-effect admission is allowed.
+type BeginSchedulingAdmissionResp struct {
+	Granted      bool   `json:"granted"`
+	LeaseID      string `json:"lease_id,omitempty"`
+	Paused       bool   `json:"paused,omitempty"`
+	ErrorCode    string `json:"error_code,omitempty"`
+	ErrorMessage string `json:"error_message,omitempty"`
+	Generation   uint64 `json:"generation,omitempty"`
+}
+
+// EndSchedulingAdmissionReq releases one scheduling admission lease.
+type EndSchedulingAdmissionReq struct {
+	LeaseID string `json:"lease_id"`
+}
+
+// EndSchedulingAdmissionResp reports whether releasing the lease finalized a pending pause.
+type EndSchedulingAdmissionResp struct {
+	OK        bool `json:"ok"`
+	Finalized bool `json:"finalized,omitempty"`
+}
+
+// GetSystemPauseReq queries the durable global pause status.
+type GetSystemPauseReq struct{}
+
+// SystemPauseReq requests a global cooperative pause of every eligible Run.
+type SystemPauseReq struct {
+	Reason       string `json:"reason,omitempty"`
+	GraceSeconds *int   `json:"grace_seconds,omitempty"`
+	Immediate    bool   `json:"immediate,omitempty"`
+}
+
+// SystemResumeReq requests the global resume that clears the global pause lock and resumes only
+// globally paused Runs.
+type SystemResumeReq struct{}
+
+// SystemEmergencyStopReq requests the global emergency stop. E-Stop immediately commits the
+// durable global lock with estop provenance, fences all scheduling admission leases, and asks the
+// control plane to hard-kill every worker workload without cooperative pause or checkpoints.
+type SystemEmergencyStopReq struct {
+	Reason string `json:"reason,omitempty"`
+}
+
+// WorkerEstopAck is one worker's acknowledgement of an emergency-stop hard-kill request.
+type WorkerEstopAck struct {
+	WorkerAppID   string   `json:"worker_app_id"`
+	ProcessID     string   `json:"process_id,omitempty"`
+	KilledLeases  int      `json:"killed_leases"`
+	KilledTaskIDs []string `json:"killed_task_ids,omitempty"`
+	Error         string   `json:"error,omitempty"`
+}
+
+// SystemPauseResp reports the durable global pause status plus the derived per-provenance counts.
+type SystemPauseResp struct {
+	Paused             bool              `json:"paused"`
+	EStop              bool              `json:"estop"`
+	PauseSource        string            `json:"pause_source,omitempty"`
+	KilledLeases       int               `json:"killed_leases,omitempty"`
+	WorkerAcks         []WorkerEstopAck  `json:"worker_acks"`
+	UnreachableWorkers []string          `json:"unreachable_workers"`
+	// WorkerEstopStatus distinguishes a confirmed zero fan-out from an unreachable worker or a
+	// failed worker enumeration. WorkerDiscoveryError carries the enumeration failure detail.
+	WorkerEstopStatus    string `json:"worker_estop_status,omitempty"`
+	WorkerDiscoveryError string `json:"worker_discovery_error,omitempty"`
+	// RegistryLatchError is set when the durable registry reconnect latch could not yet be
+	// reconciled to the authoritative generation.
+	RegistryLatchError string `json:"registry_latch_error,omitempty"`
+	Reason             string            `json:"reason,omitempty"`
+	GraceSeconds       *int              `json:"grace_seconds,omitempty"`
+	Immediate          bool              `json:"immediate,omitempty"`
+	PausedAt           *time.Time        `json:"paused_at,omitempty"`
+	UpdatedAt          time.Time         `json:"updated_at,omitempty"`
+	GlobalPausedCount  int               `json:"global_paused_count"`
+	ManualPausedCount  int               `json:"manual_paused_count"`
+	AffectedRunIDs     []string          `json:"affected_run_ids"`
+	FailedRuns         map[string]string `json:"failed_runs"`
+	// Generation is the monotonic system intent generation used by clients to reject stale
+	// status snapshots that arrive after a newer WebSocket event.
+	Generation uint64 `json:"generation,omitempty"`
+	// Revision is the monotonic progress revision; it advances on every accepted target result so
+	// a same-generation GET can still be ordered against an earlier optimistic broadcast.
+	Revision uint64 `json:"revision,omitempty"`
+	// PendingRunIDs / PendingCount distinguish transition targets whose outcome is still unknown
+	// from the successfully applied runs counted in GlobalPausedCount / AffectedRunIDs.
+	PendingRunIDs []string `json:"pending_run_ids"`
+	PendingCount  int      `json:"pending_count"`
+	// AppliedRunIDs lists transition targets whose application succeeded (state applied, not
+	// skipped or failed). Resume targets appear here when their resume applied.
+	AppliedRunIDs []string `json:"applied_run_ids"`
+	// QueuedRunIDs / QueuedCount list resume transition targets whose resume was confirmed
+	// queued because the Run was still PAUSING. They are distinct from pending targets and from
+	// ResumedRunIDs, which only lists confirmed resumed Runs.
+	QueuedRunIDs []string `json:"queued_run_ids"`
+	QueuedCount  int      `json:"queued_count"`
+	// ResumedRunIDs lists resume transition targets whose resume actually applied (confirmed).
+	ResumedRunIDs []string `json:"resumed_run_ids"`
+	ErrorCode     string   `json:"error_code,omitempty"`
+	ErrorMessage  string   `json:"error_message,omitempty"`
+}
+
+// MarshalJSON keeps collection fields as JSON arrays/objects even when unset so REST and MCP
+// response schemas never see null for affected_run_ids, resumed_run_ids, or failed_runs.
+func (r SystemPauseResp) MarshalJSON() ([]byte, error) {
+	type alias SystemPauseResp
+	if r.AffectedRunIDs == nil {
+		r.AffectedRunIDs = []string{}
+	}
+	if r.ResumedRunIDs == nil {
+		r.ResumedRunIDs = []string{}
+	}
+	if r.FailedRuns == nil {
+		r.FailedRuns = map[string]string{}
+	}
+	if r.PendingRunIDs == nil {
+		r.PendingRunIDs = []string{}
+	}
+	if r.AppliedRunIDs == nil {
+		r.AppliedRunIDs = []string{}
+	}
+	if r.QueuedRunIDs == nil {
+		r.QueuedRunIDs = []string{}
+	}
+	if r.WorkerAcks == nil {
+		r.WorkerAcks = []WorkerEstopAck{}
+	}
+	if r.UnreachableWorkers == nil {
+		r.UnreachableWorkers = []string{}
+	}
+	return json.Marshal(alias(r))
 }
 
 // RerunNodeReq requests an epoch++ rerun cascade starting at NodeAddr. Reason and
@@ -940,6 +1289,7 @@ type GetRunStateResp struct {
 	Namespace    string                     `json:"namespace"`
 	Status       RunStatus                  `json:"status"`
 	ManualPaused bool                       `json:"manual_paused"`
+	PauseSource  string                     `json:"pause_source,omitempty"`
 	PlanBlobKey  string                     `json:"plan_blob_key,omitempty"`
 	PlanSHA256   string                     `json:"plan_sha256,omitempty"`
 	ErrorMessage string                     `json:"error_message,omitempty"`
@@ -1132,6 +1482,8 @@ func mapRunErrorCode(code, msg string) error {
 		return wrap(ErrRunNotFound)
 	case ErrCodeConflict:
 		return wrap(ErrRunConflict)
+	case ErrCodeSystemPaused:
+		return wrap(ErrSystemPaused)
 	case ErrCodeProtectedSourceBranch:
 		return wrap(gitx.ErrProtectedSourceBranch)
 	case ErrCodeBranchOwnershipConflict:
@@ -1180,6 +1532,21 @@ type MergeController interface {
 type OperatorIndex interface {
 	UpsertRun(ctx context.Context, req *UpsertRunReq) (*UpsertRunResp, error)
 	RemoveRun(ctx context.Context, req *RemoveRunReq) (*RemoveRunResp, error)
+}
+
+// SystemPauseGate reads the durable global pause lock. RunActor checks it during admission and
+// single-run resume so a pause racing a REST preflight or blob write can never admit work. It is
+// an optional capability of OperatorIndex so legacy test doubles keep compiling.
+type SystemPauseGate interface {
+	GetSystemPauseStatus(ctx context.Context) (*SystemPauseResp, error)
+}
+
+// SchedulingAdmissionGate serializes fresh RunActor side-effect admission with the global pause
+// lock commit. It is an optional add-on capability of OperatorIndex; legacy doubles fall back to
+// the durable status read.
+type SchedulingAdmissionGate interface {
+	BeginSchedulingAdmission(ctx context.Context, req *BeginSchedulingAdmissionReq) (*BeginSchedulingAdmissionResp, error)
+	EndSchedulingAdmission(ctx context.Context, req *EndSchedulingAdmissionReq) (*EndSchedulingAdmissionResp, error)
 }
 
 // ConfigManager resolves credential references and cleans up Run-scoped config on deletion.
@@ -1258,12 +1625,71 @@ type RunClient interface {
 
 // OperatorClientStub wraps Dapr Actor RPCs for OperatorActor("global").
 type OperatorClientStub struct {
-	ActorID           string
-	UpsertRun         func(context.Context, *UpsertRunReq) (*UpsertRunResp, error)
-	GetRunSummary     func(context.Context, *GetRunSummaryReq) (*GetRunSummaryResp, error)
-	ListRuns          func(context.Context, *ListRunsReq) (*ListRunsResp, error)
-	RemoveRun         func(context.Context, *RemoveRunReq) (*RemoveRunResp, error)
-	RecoverActiveRuns func(context.Context, *RecoverActiveRunsReq) (*RecoverActiveRunsResp, error)
+	ActorID                      string
+	UpsertRun                    func(context.Context, *UpsertRunReq) (*UpsertRunResp, error)
+	GetRunSummary                func(context.Context, *GetRunSummaryReq) (*GetRunSummaryResp, error)
+	ListRuns                     func(context.Context, *ListRunsReq) (*ListRunsResp, error)
+	RemoveRun                    func(context.Context, *RemoveRunReq) (*RemoveRunResp, error)
+	RecoverActiveRuns            func(context.Context, *RecoverActiveRunsReq) (*RecoverActiveRunsResp, error)
+	GetSystemPause               func(context.Context, *GetSystemPauseReq) (*SystemPauseResp, error)
+	SystemPause                  func(context.Context, *SystemPauseReq) (*SystemPauseResp, error)
+	SystemResume                 func(context.Context, *SystemResumeReq) (*SystemPauseResp, error)
+	SystemEmergencyStop          func(context.Context, *SystemEmergencyStopReq) (*SystemPauseResp, error)
+	RecordSystemTransitionResult func(context.Context, *RecordSystemTransitionResultReq) (*RecordSystemTransitionResultResp, error)
+	RecordWorkerEstopOutcomes    func(context.Context, *RecordWorkerEstopOutcomesReq) (*RecordWorkerEstopOutcomesResp, error)
+	BeginSchedulingAdmission     func(context.Context, *BeginSchedulingAdmissionReq) (*BeginSchedulingAdmissionResp, error)
+	EndSchedulingAdmission       func(context.Context, *EndSchedulingAdmissionReq) (*EndSchedulingAdmissionResp, error)
+}
+
+// SystemRunController lets the OperatorActor orchestrate per-Run pause/resume without owning the
+// RunActor transport. The production implementation wraps Dapr RunActor clients.
+type SystemRunController interface {
+	PauseRun(ctx context.Context, runID string, req *PauseRunReq) (*PauseRunResp, error)
+	ResumeRun(ctx context.Context, runID string, req *ResumeRunReq) (*ResumeRunResp, error)
+}
+
+type daprSystemRunController struct {
+	clientProvider func() daprclient.Client
+}
+
+// NewDaprSystemRunController builds the production SystemRunController from a Dapr client provider.
+func NewDaprSystemRunController(clientProvider func() daprclient.Client) SystemRunController {
+	return &daprSystemRunController{clientProvider: clientProvider}
+}
+
+func (c *daprSystemRunController) client() (daprclient.Client, error) {
+	if c.clientProvider == nil {
+		return nil, errors.New("run: dapr client provider is nil")
+	}
+	cl := c.clientProvider()
+	if cl == nil {
+		return nil, errors.New("run: dapr client is unavailable")
+	}
+	return cl, nil
+}
+
+func (c *daprSystemRunController) PauseRun(ctx context.Context, runID string, req *PauseRunReq) (*PauseRunResp, error) {
+	cl, err := c.client()
+	if err != nil {
+		return nil, err
+	}
+	rc, err := NewDaprRunClient(runID, cl)
+	if err != nil {
+		return nil, err
+	}
+	return rc.PauseRun(ctx, req)
+}
+
+func (c *daprSystemRunController) ResumeRun(ctx context.Context, runID string, req *ResumeRunReq) (*ResumeRunResp, error) {
+	cl, err := c.client()
+	if err != nil {
+		return nil, err
+	}
+	rc, err := NewDaprRunClient(runID, cl)
+	if err != nil {
+		return nil, err
+	}
+	return rc.ResumeRun(ctx, req)
 }
 
 func (c *OperatorClientStub) Type() string { return OperatorActorType }
@@ -1709,6 +2135,30 @@ func (o *daprOperatorIndex) RemoveRun(ctx context.Context, req *RemoveRunReq) (*
 		return nil, errors.New("run: dapr client unavailable")
 	}
 	return NewOperatorClientStub(c).RemoveRun(ctx, req)
+}
+
+func (o *daprOperatorIndex) GetSystemPauseStatus(ctx context.Context) (*SystemPauseResp, error) {
+	c := o.clientProvider()
+	if c == nil {
+		return nil, errors.New("run: dapr client unavailable")
+	}
+	return NewOperatorClientStub(c).GetSystemPause(ctx, &GetSystemPauseReq{})
+}
+
+func (o *daprOperatorIndex) BeginSchedulingAdmission(ctx context.Context, req *BeginSchedulingAdmissionReq) (*BeginSchedulingAdmissionResp, error) {
+	c := o.clientProvider()
+	if c == nil {
+		return nil, errors.New("run: dapr client unavailable")
+	}
+	return NewOperatorClientStub(c).BeginSchedulingAdmission(ctx, req)
+}
+
+func (o *daprOperatorIndex) EndSchedulingAdmission(ctx context.Context, req *EndSchedulingAdmissionReq) (*EndSchedulingAdmissionResp, error) {
+	c := o.clientProvider()
+	if c == nil {
+		return nil, errors.New("run: dapr client unavailable")
+	}
+	return NewOperatorClientStub(c).EndSchedulingAdmission(ctx, req)
 }
 
 type daprConfigManager struct {

@@ -221,6 +221,7 @@ func (r *ExecContainerRunner) Start(ctx context.Context) error {
 	// Bind a context for noctx lint; go-plugin cancels startCtx right after Start returns, so a
 	// background context is used deliberately and shutdown stays managed by Kill.
 	cmd := exec.CommandContext(context.Background(), r.runtimeBin, r.startArgs()...) //nolint:gosec // G204: runtimeBin is the operator-configured sandbox runtime CLI
+	configureProcessGroup(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return fmt.Errorf("attach exec stdout pipe: %w", err)
@@ -272,7 +273,8 @@ func newPluginPIDFile() string {
 	return "/tmp/sofa-plugin-" + hex.EncodeToString(raw[:]) + ".pid"
 }
 
-// ForceStop terminates only the exact in-container process launched by this runner. It works
+// ForceStop terminates the exact in-container harness process tree launched by this runner
+// (wrapper, agent CLI, and tool descendants) plus the local exec client process group. It works
 // independently of a blocked go-plugin controller Shutdown and never stops the shared epoch
 // container or any sibling role process.
 func (r *ExecContainerRunner) ForceStop(ctx context.Context) error {
@@ -281,19 +283,32 @@ func (r *ExecContainerRunner) ForceStop(ctx context.Context) error {
 	}
 	var stopErr error
 	if r.pidFile != "" && r.containerName != "" && r.runtimeBin != "" {
-		script := fmt.Sprintf(
-			"p=$(cat '%[1]s' 2>/dev/null); rm -f '%[1]s'; "+
-				"if [ -n \"$p\" ]; then kill -9 \"$p\" 2>/dev/null || true; "+
-				"i=0; while [ -d \"/proc/$p\" ] && [ $i -lt 50 ]; do sleep 0.02; i=$((i+1)); done; fi",
-			r.pidFile,
-		)
+		script := fmt.Sprintf(`p=$(cat '%[1]s' 2>/dev/null); rm -f '%[1]s'
+[ -n "$p" ] || exit 0
+targets="$p"
+changed=1
+while [ "$changed" = 1 ]; do
+  changed=0
+  for stat in /proc/[0-9]*/stat; do
+    [ -r "$stat" ] || continue
+    line=$(cat "$stat" 2>/dev/null) || continue
+    cpid=${stat#/proc/}; cpid=${cpid%%/stat}
+    rest=${line#*) }
+    set -- $rest
+    ppid=${2:-}
+    case " $targets " in *" $ppid "*) case " $targets " in *" $cpid "*) ;; *) targets="$targets $cpid"; changed=1;; esac;; esac
+  done
+done
+for t in $targets; do kill -9 "$t" 2>/dev/null || true; done
+i=0
+while [ -d "/proc/$p" ] && [ $i -lt 50 ]; do sleep 0.02; i=$((i+1)); done`, r.pidFile)
 		cmd := exec.CommandContext(ctx, r.runtimeBin, "exec", r.containerName, "/bin/sh", "-c", script) //nolint:gosec // G204: runtimeBin is the operator-configured sandbox runtime CLI
 		if err := cmd.Run(); err != nil {
-			stopErr = fmt.Errorf("force-stop harness plugin in container %q: %w", r.containerName, err)
+			stopErr = fmt.Errorf("force-stop harness plugin tree in container %q: %w", r.containerName, err)
 		}
 	}
 	if r.cmd != nil && r.cmd.Process != nil {
-		_ = r.cmd.Process.Kill()
+		killProcessTree(r.cmd.Process.Pid)
 	}
 	return stopErr
 }
@@ -333,7 +348,7 @@ func (r *ExecContainerRunner) Kill(_ context.Context) error {
 	case <-r.waitDone:
 	case <-time.After(3 * time.Second):
 	}
-	_ = r.cmd.Process.Kill()
+	killProcessTree(r.cmd.Process.Pid)
 	r.doWait()
 	return nil
 }

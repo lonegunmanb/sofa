@@ -135,11 +135,7 @@ func TestRun(t *testing.T) {
 	})
 
 	t.Run("go-out output compiles", func(t *testing.T) {
-		dir, err := os.MkdirTemp(filepath.Join("..", "..", "internal", "specgen", "testdata"), "_cliout")
-		if err != nil {
-			t.Fatalf("MkdirTemp: %v", err)
-		}
-		defer func() { _ = os.RemoveAll(dir) }()
+		dir := newTempGoModule(t)
 		var stdout, stderr bytes.Buffer
 		assert.Equal(t, exitOK, run([]string{"--spec", validSpec, "--go-out", dir}, &stdout, &stderr))
 		assert.Empty(t, stderr.String())
