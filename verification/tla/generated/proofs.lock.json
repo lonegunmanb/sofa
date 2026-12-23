@@ -125,6 +125,19 @@
       "artifact_sha256": "73c266435188b3091e8b4c1de6fd9a867dec6be9e23b7fa4627e2b18ab3850d3",
       "distinct_states": 1161057
     },
+    "RunInterventionGit": {
+      "kind": "single",
+      "actors": [
+        "RunInterventionGitActor"
+      ],
+      "source_specs": [
+        "contracts/actors/run_intervention_git_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/RunInterventionGit.tla",
+      "cfg_file": "verification/tla/generated/RunInterventionGit.cfg",
+      "artifact_sha256": "86cf96a5401c5dd78173d7a30c49aa7b812d7a5fa08455cf9259c01dce5ecea1",
+      "distinct_states": 7252
+    },
     "Task": {
       "kind": "single",
       "actors": [
