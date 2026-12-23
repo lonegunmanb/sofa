@@ -166,9 +166,14 @@ func runBundler(repoRoot, plugin string, target releaseTarget, staging string) e
 				python = "python"
 			}
 		}
+		wheelPath, err := buildNibSDKWheel(repoRoot, staging, python)
+		if err != nil {
+			return fmt.Errorf("build nib-harness-sdk wheel: %w", err)
+		}
 		//nolint:gosec // G204: release packaging invokes the repository's own Python build-bundle script
 		cmd = exec.CommandContext(context.Background(), python, "scripts/build_linux_bundle.py",
-			"--out", staging, "--os", target.OS, "--arch", target.Arch)
+			"--out", staging, "--os", target.OS, "--arch", target.Arch,
+			"--nib-sdk-wheel", wheelPath)
 	default:
 		return fmt.Errorf("unsupported plugin %q", plugin)
 	}
@@ -180,6 +185,40 @@ func runBundler(repoRoot, plugin string, target releaseTarget, staging string) e
 		return fmt.Errorf("run %s bundler: %w", plugin, err)
 	}
 	return nil
+}
+
+// buildNibSDKWheel builds a local wheel for nib/sdk/python into a temp dir under
+// staging so sofa-harness-claude bundles the exact workspace SDK without querying PyPI.
+func buildNibSDKWheel(repoRoot, staging, python string) (string, error) {
+	sdkDir := filepath.Join(repoRoot, "nib", "sdk", "python")
+	wheelDir := filepath.Join(staging, "nib-sdk-wheel")
+	if err := os.MkdirAll(wheelDir, 0o750); err != nil {
+		return "", fmt.Errorf("create wheel dir: %w", err)
+	}
+	var cmd *exec.Cmd
+	if uvBin, err := exec.LookPath("uv"); err == nil && uvBin != "" {
+		//nolint:gosec // G204: invokes uv on the workspace nib/sdk/python directory
+		cmd = exec.CommandContext(context.Background(), uvBin, "build", "--wheel", "--out-dir", wheelDir, sdkDir)
+	} else {
+		//nolint:gosec // G204: invokes python -m pip wheel on the workspace nib/sdk/python directory
+		cmd = exec.CommandContext(context.Background(), python, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", wheelDir, sdkDir)
+	}
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.Env = os.Environ()
+	if err := cmd.Run(); err != nil {
+		return "", err
+	}
+	entries, err := os.ReadDir(wheelDir)
+	if err != nil {
+		return "", fmt.Errorf("read wheel dir: %w", err)
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(strings.ToLower(entry.Name()), ".whl") {
+			return filepath.Join(wheelDir, entry.Name()), nil
+		}
+	}
+	return "", fmt.Errorf("no .whl file produced in %q", wheelDir)
 }
 
 func findRepoRoot() (string, error) {
