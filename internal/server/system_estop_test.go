@@ -318,7 +318,14 @@ func TestSystemEmergencyStop_DiscoveryFailureIsUnconfirmedAndPersistsAcrossReloa
 }
 
 func TestSystemEmergencyStop_ExtendedRegistryLatchOutageRecovery(t *testing.T) {
-	srv, backend, _ := newEmergencyStopFixture(t, registry.ProcessRecord{ProcessID: "p-a", AppID: "worker-a"})
+	lister := &fakeWorkerLister{resp: &registry.ListProcessesResp{Processes: []registry.ProcessRecord{
+		{ProcessID: "p-a", AppID: "worker-a"},
+	}}}
+	srv, backend, _ := newTestServer(t, func(cfg *server.Config) {
+		cfg.Workers = lister
+		cfg.RegistryEstopRetryBase = 10 * time.Millisecond
+		cfg.RegistryEstopRetryMax = 20 * time.Millisecond
+	})
 	t.Cleanup(func() { _ = srv.Stop(context.Background()) })
 	backend.registryEstopFailures = 6
 	ts := httptest.NewServer(srv.PublicHandler())

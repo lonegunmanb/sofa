@@ -327,6 +327,7 @@ func TestManager_NativeLogRotationArgsForBothChildren(t *testing.T) {
 	})
 	require.NoError(t, err)
 	mgr.readinessTimeout = 5 * time.Second
+	mgr.stopGrace = 100 * time.Millisecond
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -374,6 +375,7 @@ func TestManager_RawCaptureForBothChildren(t *testing.T) {
 	})
 	require.NoError(t, err)
 	mgr.readinessTimeout = 5 * time.Second
+	mgr.stopGrace = 100 * time.Millisecond
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -525,6 +527,7 @@ func newFakeManager(t *testing.T, stateDir, exe string) *Manager {
 	})
 	require.NoError(t, err)
 	mgr.readinessTimeout = 5 * time.Second
+	mgr.stopGrace = 100 * time.Millisecond
 	return mgr
 }
 

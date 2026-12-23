@@ -110,6 +110,7 @@ type Manager struct {
 	client           daprclient.Client
 	httpProbeClient  *http.Client
 	readinessTimeout time.Duration
+	stopGrace        time.Duration
 	watchCh          chan error
 	stopCh           chan struct{}
 	stopping         atomic.Bool
@@ -559,7 +560,7 @@ func (m *Manager) stopLocked(ctx context.Context) error {
 	}
 
 	if m.daprdProc != nil {
-		if err := stopOrAwaitProcess(ctx, m.daprdProc, 5*time.Second); err != nil {
+		if err := stopOrAwaitProcess(ctx, m.daprdProc, m.effectiveStopGrace()); err != nil {
 			errs = append(errs, fmt.Errorf("stop daprd: %w", err))
 		}
 		_ = m.daprdProc.closeRawLog()
@@ -653,6 +654,13 @@ func formatUnexpectedExit(name, rawLogPath, nativeLogPath string, exitErr error,
 		return fmt.Errorf("daprhost: %s exited unexpectedly (%s); logs %s and %s are empty", name, detail, rawLogPath, nativeLogPath)
 	}
 	return fmt.Errorf("daprhost: %s exited unexpectedly (%s)\nraw log: %s\nnative log: %s\ntail:\n%s", name, detail, rawLogPath, nativeLogPath, tail)
+}
+
+func (m *Manager) effectiveStopGrace() time.Duration {
+	if m.stopGrace > 0 {
+		return m.stopGrace
+	}
+	return 5 * time.Second
 }
 
 func stopOrAwaitProcess(ctx context.Context, proc *managedProc, grace time.Duration) error {

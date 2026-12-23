@@ -60,6 +60,7 @@ type issue121OpenResult struct {
 }
 
 func TestGRPCClientOpenerOverlappingStaleFailuresKeepReplacement_Issue121(t *testing.T) {
+	t.Parallel()
 	pluginBin := buildRelaunchLoopbackPlugin(t)
 	mu := sync.Mutex{}
 	next := 0
@@ -134,6 +135,7 @@ func TestGRPCClientOpenerOverlappingStaleFailuresKeepReplacement_Issue121(t *tes
 }
 
 func TestGRPCClientOpenerRelaunchCancellationDuringHandshake_Issue121(t *testing.T) {
+	t.Parallel()
 	pluginBin := buildRelaunchLoopbackPlugin(t)
 	dir := t.TempDir()
 	countFile := filepath.Join(dir, "launch-count")
@@ -182,6 +184,7 @@ func TestGRPCClientOpenerRelaunchCancellationDuringHandshake_Issue121(t *testing
 }
 
 func TestGRPCClientOpenerPermanentOpenErrorKeepsHealthyPlugin_Issue121(t *testing.T) {
+	t.Parallel()
 	pluginBin := buildRelaunchLoopbackPlugin(t)
 	opener, err := NewLocalSubprocessOpener(pluginBin)
 	require.NoError(t, err)

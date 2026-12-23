@@ -151,11 +151,21 @@ func TestMCPEventJournal_IdempotentDedupEvictionAndTruncatedCursor(t *testing.T)
 	require.EqualValues(t, 1, duplicate.Entries[0].Seq)
 	require.Equal(t, first.Cursor, duplicate.Cursor)
 
-	// Fill past the 2048-entry window with distinct event ids.
-	for i := 0; i < MaxJournalEntries+7; i++ {
-		eventID := fmt.Sprintf("evt-bulk-%04d", i)
-		appendOne(t, a, eventID, "sofa.decision.requested", now.Add(time.Duration(i)*time.Millisecond))
+	// Fill past the 2048-entry window with distinct event ids in one batch.
+	bulkEntries := make([]AppendEntry, MaxJournalEntries+7)
+	for i := range bulkEntries {
+		bulkEntries[i] = AppendEntry{
+			EventID:   fmt.Sprintf("evt-bulk-%04d", i),
+			Name:      "sofa.decision.requested",
+			Namespace: "default",
+			RunID:     "run_1",
+			Timestamp: now.Add(time.Duration(i) * time.Millisecond),
+			Data:      json.RawMessage(`{"run_id":"run_1"}`),
+		}
 	}
+	bulkResp, err := a.Append(ctx, &AppendReq{Entries: bulkEntries})
+	require.NoError(t, err)
+	require.Len(t, bulkResp.Entries, len(bulkEntries))
 
 	tail := appendOne(t, a, "evt-tail", "sofa.run.state_changed", now)
 	tailCursor, err := DecodeCursor(tail.Cursor)

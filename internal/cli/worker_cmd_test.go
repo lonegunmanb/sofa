@@ -72,6 +72,10 @@ func TestResolveWorkerBlobFlags(t *testing.T) {
 }
 
 func TestWorkerCommandStateDirOnlySkipsBlobStore(t *testing.T) {
+	origDialTimeout := externalDaprDialTimeout
+	externalDaprDialTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { externalDaprDialTimeout = origDialTimeout })
+
 	// No AWS_* variables are set: any S3 client construction would fail loudly, so a
 	// Dapr connection error proves the worker never touched blob-store configuration.
 	t.Setenv("AWS_ACCESS_KEY_ID", "")
@@ -316,6 +320,10 @@ func TestWorkerBlankTokenPreservesAmbientDaprEnv(t *testing.T) {
 }
 
 func TestWorkerRestoresDaprEnvAfterConnectionError(t *testing.T) {
+	origDialTimeout := externalDaprDialTimeout
+	externalDaprDialTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { externalDaprDialTimeout = origDialTimeout })
+
 	snapshotWorkerDaprEnv(t, "DAPR_GRPC_PORT", "DAPR_API_TOKEN")
 
 	cmd := NewCommand(Options{LookupEnv: workerLookupEnv(map[string]string{

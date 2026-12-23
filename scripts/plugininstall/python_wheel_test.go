@@ -11,9 +11,25 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
+
+var (
+	slice247InstallerOnce sync.Once
+	slice247InstallerDir  string
+	slice247InstallerBin  string
+	slice247InstallerErr  error
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if slice247InstallerDir != "" {
+		_ = os.RemoveAll(slice247InstallerDir)
+	}
+	os.Exit(code)
+}
 
 func slice247RepoRoot(t *testing.T) string {
 	t.Helper()
@@ -36,14 +52,29 @@ func slice247WriteFile(t *testing.T, filePath, content string) {
 
 func slice247BuildInstaller(t *testing.T, repoRoot string) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "install-local-plugins")
-	cmd := exec.Command("go", "build", "-o", bin, "./scripts/install-local-plugins.go")
-	cmd.Dir = repoRoot
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("build installer: %v\n%s", err, out)
+	slice247InstallerOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "sofa-plugininstall-bin-*")
+		if err != nil {
+			slice247InstallerErr = err
+			return
+		}
+		slice247InstallerDir = dir
+		bin := filepath.Join(dir, "install-local-plugins")
+		if runtime.GOOS == "windows" {
+			bin += ".exe"
+		}
+		cmd := exec.Command("go", "build", "-o", bin, "./scripts/install-local-plugins.go")
+		cmd.Dir = repoRoot
+		if out, buildErr := cmd.CombinedOutput(); buildErr != nil {
+			slice247InstallerErr = fmt.Errorf("build installer: %w\n%s", buildErr, out)
+			return
+		}
+		slice247InstallerBin = bin
+	})
+	if slice247InstallerErr != nil {
+		t.Fatal(slice247InstallerErr)
 	}
-	return bin
+	return slice247InstallerBin
 }
 
 func slice247RunInstaller(t *testing.T, bin, cwd string, args ...string) (string, error) {

@@ -6,26 +6,64 @@ import (
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 )
 
+var (
+	relaunchPluginOnce sync.Once
+	relaunchPluginDir  string
+	relaunchPluginBin  string
+	relaunchPluginErr  error
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if relaunchPluginDir != "" {
+		_ = os.RemoveAll(relaunchPluginDir)
+	}
+	os.Exit(code)
+}
+
 func buildRelaunchLoopbackPlugin(t *testing.T) string {
 	t.Helper()
-	binName := "sofa-harness-loopback-relaunch"
-	if goruntime.GOOS == "windows" {
-		binName += ".exe"
-	}
-	outPath := filepath.Join(t.TempDir(), binName)
-	cmd := exec.Command("go", "build", "-o", outPath, "./testdata/loopbackplugin")
-	out, err := cmd.CombinedOutput()
-	require.NoError(t, err, "build loopback plugin: %s", string(out))
-	return outPath
+	relaunchPluginOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "sofa-loopback-relaunch-*")
+		if err != nil {
+			relaunchPluginErr = err
+			return
+		}
+		relaunchPluginDir = dir
+		binName := "sofa-harness-loopback-relaunch"
+		if goruntime.GOOS == "windows" {
+			binName += ".exe"
+		}
+		outPath := filepath.Join(dir, binName)
+		cmd := exec.Command("go", "build", "-o", outPath, "./testdata/loopbackplugin")
+		if out, buildErr := cmd.CombinedOutput(); buildErr != nil {
+			relaunchPluginErr = &relaunchBuildError{err: buildErr, out: string(out)}
+			return
+		}
+		relaunchPluginBin = outPath
+	})
+	require.NoError(t, relaunchPluginErr)
+	return relaunchPluginBin
+}
+
+type relaunchBuildError struct {
+	err error
+	out string
+}
+
+func (e *relaunchBuildError) Error() string {
+	return "build loopback plugin: " + e.err.Error() + ": " + e.out
 }
 
 func TestGRPCClientOpenerEnsureAliveRelaunchesExitedPlugin_Issue121(t *testing.T) {
+	t.Parallel()
 	pluginBin := buildRelaunchLoopbackPlugin(t)
 	opener, err := NewLocalSubprocessOpener(pluginBin)
 	require.NoError(t, err)
@@ -48,6 +86,7 @@ func TestGRPCClientOpenerEnsureAliveRelaunchesExitedPlugin_Issue121(t *testing.T
 }
 
 func TestGRPCClientOpenerOpenRelaunchesDeadSocket_Issue121(t *testing.T) {
+	t.Parallel()
 	pluginBin := buildRelaunchLoopbackPlugin(t)
 	opener, err := NewLocalSubprocessOpener(pluginBin)
 	require.NoError(t, err)
@@ -71,6 +110,7 @@ func TestGRPCClientOpenerOpenRelaunchesDeadSocket_Issue121(t *testing.T) {
 }
 
 func TestGRPCClientOpenerRelaunchAfterClose_Issue121(t *testing.T) {
+	t.Parallel()
 	pluginBin := buildRelaunchLoopbackPlugin(t)
 	opener, err := NewLocalSubprocessOpener(pluginBin)
 	require.NoError(t, err)
@@ -84,6 +124,7 @@ func TestGRPCClientOpenerRelaunchAfterClose_Issue121(t *testing.T) {
 }
 
 func TestGRPCClientOpenerRelaunchPreservesHostEnvAndWorkDir_Issue121(t *testing.T) {
+	t.Parallel()
 	pluginBin := buildRelaunchLoopbackPlugin(t)
 	workDir := t.TempDir()
 	baseEnv := append(os.Environ(), "SOFA_RELAUNCH_MARKER=keep")

@@ -16,6 +16,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
+	"github.com/lonegunmanb/sofa/internal/server"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 )
 
@@ -302,7 +303,9 @@ func readSSEData(t *testing.T, reader *bufio.Reader, deadline time.Time) string 
 }
 
 func TestSEP3415_PollStreamUmbrellaEventAndStopPublicDrain(t *testing.T) {
-	f := newMCPFixture(t, nil)
+	f := newMCPFixture(t, func(cfg *server.Config) {
+		cfg.MCPStreamHeartbeatTickOverride = 450 * time.Millisecond
+	})
 	url := f.endpoint()
 
 	t.Run("initialize declares the events extension", func(t *testing.T) {

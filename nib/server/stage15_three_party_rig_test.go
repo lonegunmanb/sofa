@@ -122,10 +122,7 @@ type stage15TaskRouter struct {
 	clock            func() time.Time
 	releaser         task.ClaimReleaser
 	actors           map[string]*gentask.TaskActor
-	beforeComplete   func(*task.CompleteTaskReq)
 	beforeCheckpoint func(*task.CheckpointReq)
-	afterComplete    func(*task.CompleteTaskReq, *task.CompleteTaskResp, error)
-	beforeCancel     func(*task.CancelTaskReq)
 	afterCancel      func(*task.CancelTaskReq, *task.CancelTaskResp, error) (*task.CancelTaskResp, error)
 }
 
@@ -153,44 +150,10 @@ func (r *stage15TaskRouter) ensureActor(taskID string) *gentask.TaskActor {
 	return actor
 }
 
-func (r *stage15TaskRouter) setBeforeComplete(hook func(*task.CompleteTaskReq)) {
-	r.mu.Lock()
-	r.beforeComplete = hook
-	r.mu.Unlock()
-}
-
-func (r *stage15TaskRouter) completeHook() func(*task.CompleteTaskReq) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.beforeComplete
-}
-
-func (r *stage15TaskRouter) setAfterComplete(
-	hook func(*task.CompleteTaskReq, *task.CompleteTaskResp, error),
-) {
-	r.mu.Lock()
-	r.afterComplete = hook
-	r.mu.Unlock()
-}
-
-func (r *stage15TaskRouter) afterCompleteHook() func(
-	*task.CompleteTaskReq, *task.CompleteTaskResp, error,
-) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.afterComplete
-}
-
 func (r *stage15TaskRouter) checkpointHook() func(*task.CheckpointReq) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.beforeCheckpoint
-}
-
-func (r *stage15TaskRouter) setBeforeCancel(hook func(*task.CancelTaskReq)) {
-	r.mu.Lock()
-	r.beforeCancel = hook
-	r.mu.Unlock()
 }
 
 func (r *stage15TaskRouter) setAfterCancel(
@@ -207,12 +170,6 @@ func (r *stage15TaskRouter) afterCancelHook() func(
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.afterCancel
-}
-
-func (r *stage15TaskRouter) cancelHook() func(*task.CancelTaskReq) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.beforeCancel
 }
 
 func (r *stage15TaskRouter) SubmitTask(
@@ -239,9 +196,6 @@ func (r *stage15TaskRouter) CancelTask(
 	ctx context.Context, req *task.CancelTaskReq,
 ) (*task.CancelTaskResp, error) {
 	actor := r.ensureActor(req.TaskID)
-	if hook := r.cancelHook(); hook != nil {
-		hook(req)
-	}
 	resp, err := actor.CancelTask(ctx, req)
 	if hook := r.afterCancelHook(); hook != nil {
 		return hook(req, resp, err)
@@ -304,15 +258,7 @@ func (r *stage15TaskRouter) Checkpoint(ctx context.Context, req *task.Checkpoint
 func (r *stage15TaskRouter) CompleteTask(
 	ctx context.Context, req *task.CompleteTaskReq,
 ) (*task.CompleteTaskResp, error) {
-	actor := r.ensureActor(req.TaskID)
-	if hook := r.completeHook(); hook != nil {
-		hook(req)
-	}
-	resp, err := actor.CompleteTask(ctx, req)
-	if hook := r.afterCompleteHook(); hook != nil {
-		hook(req, resp, err)
-	}
-	return resp, err
+	return r.ensureActor(req.TaskID).CompleteTask(ctx, req)
 }
 
 func (r *stage15TaskRouter) WorkerDead(
@@ -327,9 +273,6 @@ func (r *stage15TaskRouter) RetryQueues(ctx context.Context, taskID string) (*ta
 
 type stage15RegistryAdapter struct {
 	actor *genregistry.ProcessRegistryActor
-
-	mu            sync.Mutex
-	heartbeatGate func(context.Context, *registry.HeartbeatReq) error
 }
 
 type stage15DelayedListRegistry struct {
@@ -354,14 +297,6 @@ func (r *stage15DelayedListRegistry) ListProcesses(
 	return r.RegistryClient.ListProcesses(ctx, req)
 }
 
-func (a *stage15RegistryAdapter) setHeartbeatGate(
-	gate func(context.Context, *registry.HeartbeatReq) error,
-) {
-	a.mu.Lock()
-	a.heartbeatGate = gate
-	a.mu.Unlock()
-}
-
 func (a *stage15RegistryAdapter) RegisterProcess(
 	ctx context.Context, req *registry.RegisterProcessReq,
 ) (*registry.RegisterProcessResp, error) {
@@ -371,14 +306,6 @@ func (a *stage15RegistryAdapter) RegisterProcess(
 func (a *stage15RegistryAdapter) Heartbeat(
 	ctx context.Context, req *registry.HeartbeatReq,
 ) (*registry.HeartbeatResp, error) {
-	a.mu.Lock()
-	gate := a.heartbeatGate
-	a.mu.Unlock()
-	if gate != nil {
-		if err := gate(ctx, req); err != nil {
-			return nil, err
-		}
-	}
 	return a.actor.Heartbeat(ctx, req)
 }
 

@@ -21,11 +21,12 @@ import (
 const allPluginsVerifyTimeout = 5 * time.Minute
 
 func TestAllPluginsVerify(t *testing.T) {
-	t.Run("codex", runCodexVerify)
-	t.Run("claude", runClaudeVerify)
-	t.Run("copilot", runCopilotVerify)
-	t.Run("agy", runAgyVerify)
-	t.Run("nib-harness-echo", runEchoVerify)
+	t.Parallel()
+	t.Run("codex", func(t *testing.T) { t.Parallel(); runCodexVerify(t) })
+	t.Run("claude", func(t *testing.T) { t.Parallel(); runClaudeVerify(t) })
+	t.Run("copilot", func(t *testing.T) { t.Parallel(); runCopilotVerify(t) })
+	t.Run("agy", func(t *testing.T) { t.Parallel(); runAgyVerify(t) })
+	t.Run("nib-harness-echo", func(t *testing.T) { t.Parallel(); runEchoVerify(t) })
 }
 
 func runCodexVerify(t *testing.T) {
@@ -386,6 +387,7 @@ func tailOut(out string) string {
 }
 
 func TestClassifyOfflineUnavailable(t *testing.T) {
+	t.Parallel()
 	boom := errors.New("exit status 1")
 	cases := []struct {
 		name     string

@@ -269,9 +269,17 @@ func retryRegistryEmergencyStop(
 	enabled bool,
 	reason string,
 	generation uint64,
+	retryBase time.Duration,
+	retryMax time.Duration,
 	onSuccess func(),
 ) {
-	delay := registryEmergencyStopRetryBase
+	if retryBase <= 0 {
+		retryBase = registryEmergencyStopRetryBase
+	}
+	if retryMax <= 0 {
+		retryMax = registryEmergencyStopRetryMax
+	}
+	delay := retryBase
 	for {
 		timer := time.NewTimer(delay)
 		select {
@@ -292,10 +300,10 @@ func retryRegistryEmergencyStop(
 		if errors.Is(err, ErrRegistryEmergencyStopStale) || ctx.Err() != nil {
 			return
 		}
-		if delay < registryEmergencyStopRetryMax {
+		if delay < retryMax {
 			delay *= 2
-			if delay > registryEmergencyStopRetryMax {
-				delay = registryEmergencyStopRetryMax
+			if delay > retryMax {
+				delay = retryMax
 			}
 		}
 	}
@@ -357,9 +365,18 @@ func (s *Server) startRegistryLatchRetry(
 	s.registryLatchRetryMu.Unlock()
 	go func() {
 		defer cancel()
-		retryRegistryEmergencyStop(ctx, ext, enabled, reason, generation, func() {
-			s.markRegistryLatchReconciled(generation, enabled)
-		})
+		retryRegistryEmergencyStop(
+			ctx,
+			ext,
+			enabled,
+			reason,
+			generation,
+			s.cfg.RegistryEstopRetryBase,
+			s.cfg.RegistryEstopRetryMax,
+			func() {
+				s.markRegistryLatchReconciled(generation, enabled)
+			},
+		)
 	}()
 }
 

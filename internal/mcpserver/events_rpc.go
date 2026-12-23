@@ -592,7 +592,11 @@ func (h *Handler) runEventStreamLoop(
 ) {
 	pollTicker := time.NewTicker(streamPollInterval)
 	defer pollTicker.Stop()
-	heartbeat := time.NewTicker(time.Duration(heartbeatMs) * time.Millisecond)
+	heartbeatInterval := time.Duration(heartbeatMs) * time.Millisecond
+	if h.heartbeatTickOverride > 0 {
+		heartbeatInterval = h.heartbeatTickOverride
+	}
+	heartbeat := time.NewTicker(heartbeatInterval)
 	defer heartbeat.Stop()
 
 	for {

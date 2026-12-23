@@ -78,11 +78,18 @@ type Config struct {
 	// MCPSessionTimeout bounds how long an idle MCP Streamable HTTP session is retained before the
 	// transport closes it. Zero keeps the 30-minute default.
 	MCPSessionTimeout time.Duration
-	PreviewSecret     []byte
-	PreviewTicketTTL  time.Duration
-	MaxUploadBytes    int64
-	Backend           Backend
-	BlobStore         blob.Store
+	// MCPStreamHeartbeatTickOverride overrides the internal SSE heartbeat ticker cadence for tests
+	// while keeping the negotiated heartbeatMs wire value unchanged. Zero keeps the production default.
+	MCPStreamHeartbeatTickOverride time.Duration
+	// RegistryEstopRetryBase and RegistryEstopRetryMax override the background E-Stop registry
+	// latch retry backoff. Zero keeps the production 100ms..2s defaults.
+	RegistryEstopRetryBase time.Duration
+	RegistryEstopRetryMax  time.Duration
+	PreviewSecret          []byte
+	PreviewTicketTTL       time.Duration
+	MaxUploadBytes         int64
+	Backend                Backend
+	BlobStore              blob.Store
 	// BlobSigningKey overrides the derived capability signing key for /api/v1/blobs routes.
 	BlobSigningKey []byte
 	// BlobPresignTTL bounds the lifetime of a minted blob capability. Zero keeps the nib default.
@@ -323,13 +330,14 @@ func New(cfg Config) (*Server, error) {
 		s.stopCapacity = s.mcpEvents.StartCapacitySampler(context.Background(), cfg.Workers)
 		s.blockedWebhookPorts = s.mcpBlockedLocalPorts(cfg)
 		mcpHandler, mcpErr := mcpserver.New(mcpserver.Config{
-			Service:               mcpService,
-			BlobStore:             cfg.BlobStore,
-			SessionTimeout:        cfg.MCPSessionTimeout,
-			Events:                s.mcpEvents,
-			DevMode:               cfg.DevMode,
-			AllowInsecureWebhooks: cfg.MCPAllowInsecureWebhooks,
-			BlockedLocalPorts:     s.blockedWebhookPorts,
+			Service:                     mcpService,
+			BlobStore:                   cfg.BlobStore,
+			SessionTimeout:              cfg.MCPSessionTimeout,
+			Events:                      s.mcpEvents,
+			DevMode:                     cfg.DevMode,
+			AllowInsecureWebhooks:       cfg.MCPAllowInsecureWebhooks,
+			BlockedLocalPorts:           s.blockedWebhookPorts,
+			StreamHeartbeatTickOverride: cfg.MCPStreamHeartbeatTickOverride,
 		})
 		if mcpErr != nil {
 			return nil, fmt.Errorf("server: build mcp endpoint: %w", mcpErr)

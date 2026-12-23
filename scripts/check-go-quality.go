@@ -549,41 +549,53 @@ func findGolangCILint() (string, bool) {
 	return lintBin, true
 }
 
-func makeLintCheck(lintBin, dir string, args []string, env []string) func() error {
-	return func() error {
-		cmd := exec.Command(lintBin, args...)
-		cmd.Dir = dir
-		cmd.Env = env
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if runErr := cmd.Run(); runErr != nil {
-			return fmt.Errorf("golangci-lint (%s): %w", dir, runErr)
-		}
-		return nil
+type namedGate struct {
+	name string
+	fn   func(out io.Writer) error
+}
+
+func makeLintCheck(lintBin, dir string, args []string, env []string) namedGate {
+	label := filepath.ToSlash(dir)
+	if label == "." {
+		label = "root"
+	}
+	return namedGate{
+		name: "golangci-lint (" + label + ")",
+		fn: func(out io.Writer) error {
+			cmd := exec.Command(lintBin, args...)
+			cmd.Dir = dir
+			cmd.Env = env
+			cmd.Stdout = out
+			cmd.Stderr = out
+			if runErr := cmd.Run(); runErr != nil {
+				return fmt.Errorf("golangci-lint (%s): %w", dir, runErr)
+			}
+			return nil
+		},
 	}
 }
 
-func runGoInDir(env []string, dir string, args ...string) error {
+func runGoInDir(out io.Writer, env []string, dir string, args ...string) error {
 	cmd := exec.Command("go", args...)
 	cmd.Dir = filepath.FromSlash(dir)
 	cmd.Env = env
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	cmd.Stdout = out
+	cmd.Stderr = out
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("go %s (%s): %w", strings.Join(args, " "), dir, err)
 	}
 	return nil
 }
 
-func runGoVet(env []string, pkgs []string) error {
+func runGoVet(out io.Writer, env []string, pkgs []string) error {
 	if len(pkgs) == 0 {
 		return nil
 	}
 	args := append([]string{"vet"}, pkgs...)
 	vetCmd := exec.Command("go", args...)
 	vetCmd.Env = env
-	vetCmd.Stdout = os.Stdout
-	vetCmd.Stderr = os.Stderr
+	vetCmd.Stdout = out
+	vetCmd.Stderr = out
 	if err := vetCmd.Run(); err != nil {
 		return fmt.Errorf("go vet %s: %w", strings.Join(pkgs, " "), err)
 	}
@@ -615,17 +627,84 @@ func testParallelism() int {
 	return n
 }
 
-func buildStaticChecks(env []string, scope qualityScope) ([]func() error, error) {
-	var checks []func() error
+// lptHeavyPackages orders known long-running test packages ahead of fast
+// packages (Longest Processing Time first) so `go test -p N` starts them at
+// t=0 instead of letting alphabetical `nib/*` and `scripts/*` packages form a
+// late serial straggler tail.
+var lptHeavyPackages = map[string]int{
+	"./internal/specgen":            1,
+	"./nib/harness/runtime":         2,
+	"./cmd/sofa-spec-gen":           3,
+	"./scripts/plugininstall":       4,
+	"./examples":                    5,
+	"./nib/specgen":                 6,
+	"./nib/worker/executor/process": 7,
+	"./nib/session":                 8,
+	"./internal/sandbox/runtime":    9,
+	"./internal/worker/runner":      10,
+	"./internal/cli":                11,
+	"./nib/harness/verify":          12,
+	"./tests/arch":                  13,
+	"./internal/server":             14,
+	"./nib/actor/registry":          15,
+	"./internal/actor/run":          16,
+	"./internal/mcpserver":          17,
+	"./tests/integration":           18,
+	"./nib/daprhost":                19,
+}
+
+func orderPackagesLPT(env []string, pkgs []string) []string {
+	expanded := pkgs
+	if len(pkgs) == 1 && pkgs[0] == "./..." {
+		modPath := readModulePath()
+		if modPath != "" {
+			cmd := exec.Command("go", "list", "./...")
+			cmd.Env = env
+			if out, err := cmd.Output(); err == nil {
+				var list []string
+				for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+					imp := strings.TrimSpace(line)
+					if imp == "" {
+						continue
+					}
+					if imp == modPath {
+						list = append(list, ".")
+					} else if strings.HasPrefix(imp, modPath+"/") {
+						list = append(list, "./"+strings.TrimPrefix(imp, modPath+"/"))
+					}
+				}
+				if len(list) > 0 {
+					expanded = list
+				}
+			}
+		}
+	}
+	ordered := append([]string(nil), expanded...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		ri, oki := lptHeavyPackages[ordered[i]]
+		rj, okj := lptHeavyPackages[ordered[j]]
+		if oki && okj {
+			return ri < rj
+		}
+		if oki != okj {
+			return oki
+		}
+		return ordered[i] < ordered[j]
+	})
+	return ordered
+}
+
+func buildStaticGates(env []string, scope qualityScope) ([]namedGate, error) {
+	var gates []namedGate
 	lintBin, hasLint := findGolangCILint()
 
 	if scope.full || scope.lintAll {
 		if hasLint {
 			rootArgs := []string{"run", "--allow-parallel-runners", "./nib/...", "./cmd/...", "./internal/...", "./pkg/...", "./scripts/...", "./tools/...", "./verification/..."}
-			checks = append(checks, makeLintCheck(lintBin, ".", rootArgs, env))
+			gates = append(gates, makeLintCheck(lintBin, ".", rootArgs, env))
 			for _, sub := range []string{filepath.Join("plugins", "sofa-harness-codex"), filepath.Join("plugins", "sofa-harness-copilot")} {
 				if _, err := os.Stat(sub); err == nil {
-					checks = append(checks, makeLintCheck(lintBin, sub, []string{"run", "--allow-parallel-runners", "-c", "../../.golangci.yml", "./..."}, env))
+					gates = append(gates, makeLintCheck(lintBin, sub, []string{"run", "--allow-parallel-runners", "-c", "../../.golangci.yml", "./..."}, env))
 				}
 			}
 			vetPkgs, err := vetUncoveredPackages()
@@ -633,34 +712,34 @@ func buildStaticChecks(env []string, scope qualityScope) ([]func() error, error)
 				return nil, err
 			}
 			if len(vetPkgs) > 0 {
-				checks = append(checks, func() error { return runGoVet(env, vetPkgs) })
+				gates = append(gates, namedGate{name: "go vet (extra)", fn: func(out io.Writer) error { return runGoVet(out, env, vetPkgs) }})
 			}
 		} else {
-			checks = append(checks, func() error { return runGoVet(env, []string{"./..."}) })
+			gates = append(gates, namedGate{name: "go vet (root)", fn: func(out io.Writer) error { return runGoVet(out, env, []string{"./..."}) }})
 		}
 	} else {
 		if hasLint {
 			if len(scope.lintRootPkgs) > 0 {
 				args := append([]string{"run", "--allow-parallel-runners"}, scope.lintRootPkgs...)
-				checks = append(checks, makeLintCheck(lintBin, ".", args, env))
+				gates = append(gates, makeLintCheck(lintBin, ".", args, env))
 			}
 			if scope.lintCodex {
 				sub := filepath.Join("plugins", "sofa-harness-codex")
 				if _, err := os.Stat(sub); err == nil {
-					checks = append(checks, makeLintCheck(lintBin, sub, []string{"run", "--allow-parallel-runners", "-c", "../../.golangci.yml", "./..."}, env))
+					gates = append(gates, makeLintCheck(lintBin, sub, []string{"run", "--allow-parallel-runners", "-c", "../../.golangci.yml", "./..."}, env))
 				}
 			}
 			if scope.lintCopilot {
 				sub := filepath.Join("plugins", "sofa-harness-copilot")
 				if _, err := os.Stat(sub); err == nil {
-					checks = append(checks, makeLintCheck(lintBin, sub, []string{"run", "--allow-parallel-runners", "-c", "../../.golangci.yml", "./..."}, env))
+					gates = append(gates, makeLintCheck(lintBin, sub, []string{"run", "--allow-parallel-runners", "-c", "../../.golangci.yml", "./..."}, env))
 				}
 			}
 			if len(scope.vetExtraPkgs) > 0 {
-				checks = append(checks, func() error { return runGoVet(env, scope.vetExtraPkgs) })
+				gates = append(gates, namedGate{name: "go vet (extra)", fn: func(out io.Writer) error { return runGoVet(out, env, scope.vetExtraPkgs) }})
 			}
 		} else if len(scope.testPkgs) > 0 {
-			checks = append(checks, func() error { return runGoVet(env, scope.testPkgs) })
+			gates = append(gates, namedGate{name: "go vet (affected)", fn: func(out io.Writer) error { return runGoVet(out, env, scope.testPkgs) }})
 		}
 	}
 
@@ -668,70 +747,150 @@ func buildStaticChecks(env []string, scope qualityScope) ([]func() error, error)
 		if _, err := os.Stat(filepath.FromSlash("nib/sdk/go/go.mod")); err == nil {
 			if hasLint {
 				sub := filepath.Join("nib", "sdk", "go")
-				checks = append(checks, makeLintCheck(lintBin, sub, []string{"run", "--allow-parallel-runners", "-c", "../../../.golangci.yml", "./..."}, env))
+				gates = append(gates, makeLintCheck(lintBin, sub, []string{"run", "--allow-parallel-runners", "-c", "../../../.golangci.yml", "./..."}, env))
 			}
-			checks = append(checks, func() error { return runGoInDir(env, "nib/sdk/go", "vet", "./...") })
+			gates = append(gates, namedGate{name: "go vet (nib/sdk/go)", fn: func(out io.Writer) error { return runGoInDir(out, env, "nib/sdk/go", "vet", "./...") }})
 		}
 	}
 
-	checks = append(checks, func() error {
-		violations, err := gatequality.CheckFormalLockGuard(".")
-		if err != nil {
-			return fmt.Errorf("formal proof-lock check: %w", err)
-		}
-		return gatequality.FormatFormalLockViolations(violations)
+	gates = append(gates, namedGate{
+		name: "formallock",
+		fn: func(io.Writer) error {
+			violations, err := gatequality.CheckFormalLockGuard(".")
+			if err != nil {
+				return fmt.Errorf("formal proof-lock check: %w", err)
+			}
+			return gatequality.FormatFormalLockViolations(violations)
+		},
 	})
 
-	checks = append(checks, func() error {
-		buildCmd := exec.Command("go", "build", "./...")
-		buildCmd.Env = env
-		buildCmd.Stdout = os.Stdout
-		buildCmd.Stderr = os.Stderr
-		if err := buildCmd.Run(); err != nil {
-			return fmt.Errorf("CGO_ENABLED=0 go build ./...: %w", err)
-		}
-		return nil
+	gates = append(gates, namedGate{
+		name: "go build ./...",
+		fn: func(out io.Writer) error {
+			buildCmd := exec.Command("go", "build", "./...")
+			buildCmd.Env = env
+			buildCmd.Stdout = out
+			buildCmd.Stderr = out
+			if err := buildCmd.Run(); err != nil {
+				return fmt.Errorf("CGO_ENABLED=0 go build ./...: %w", err)
+			}
+			return nil
+		},
 	})
 
-	return checks, nil
+	return gates, nil
 }
 
-// buildTestOverlapChecks returns the slower whole-program reachability checks
-// that do not need to gate lint/vet/build and can run concurrently with go test.
-func buildTestOverlapChecks(env, boundaryEnv []string, scope qualityScope) ([]func() error, error) {
+// buildTestOverlapGates returns whole-program reachability and boundary checks
+// that run concurrently alongside static gates and go test.
+func buildTestOverlapGates(env, boundaryEnv []string, scope qualityScope) ([]namedGate, error) {
 	hasNib, err := hasGoFiles("nib")
 	if err != nil {
 		return nil, fmt.Errorf("inspect nib directory: %w", err)
 	}
 	plan := qualityscope.PlanOverlapChecks(scope.full, scope.runNibBoundary, hasNib)
-	var checks []func() error
+	var gates []namedGate
 	if plan.NibBoundary {
-		checks = append(checks, func() error {
-			nibCmd := exec.Command("go", "run", "./cmd/nibboundary", "./nib/...")
-			nibCmd.Env = boundaryEnv
-			nibCmd.Stdout = os.Stdout
-			nibCmd.Stderr = os.Stderr
-			if err := nibCmd.Run(); err != nil {
-				return fmt.Errorf("nibboundary ./nib/...: %w", err)
-			}
-			return nil
+		gates = append(gates, namedGate{
+			name: "nibboundary",
+			fn: func(out io.Writer) error {
+				nibCmd := exec.Command("go", "run", "./cmd/nibboundary", "./nib/...")
+				nibCmd.Env = boundaryEnv
+				nibCmd.Stdout = out
+				nibCmd.Stderr = out
+				if err := nibCmd.Run(); err != nil {
+					return fmt.Errorf("nibboundary ./nib/...: %w", err)
+				}
+				return nil
+			},
 		})
 	}
 	if plan.Deadcode {
-		checks = append(checks, func() error { return runDeadcodeCheck(env) })
+		gates = append(gates, namedGate{
+			name: "deadcode",
+			fn:   func(io.Writer) error { return runDeadcodeCheck(env) },
+		})
 	}
-	return checks, nil
+	return gates, nil
 }
 
-func runParallelChecks(checks []func() error) error {
-	errs := make([]error, len(checks))
+func buildTestGates(env []string, scope qualityScope) []namedGate {
+	var gates []namedGate
+	pFlag := fmt.Sprintf("%d", testParallelism())
+	pkgs := []string{"./..."}
+	runRootTests := true
+	if !scope.full {
+		if len(scope.testPkgs) == 0 {
+			runRootTests = false
+			if !scope.lintHarnessSDK {
+				fmt.Fprintf(os.Stderr, "check-go-quality: no Go packages affected by changed files; skipping go test\n")
+			}
+		} else {
+			if len(scope.testPkgs) < 80 {
+				pkgs = scope.testPkgs
+			}
+			fmt.Fprintf(os.Stderr, "check-go-quality: incremental mode (%d direct, %d affected package(s))\n",
+				len(scope.directDirs), len(scope.testPkgs))
+		}
+	}
+	if runRootTests {
+		orderedPkgs := orderPackagesLPT(env, pkgs)
+		gates = append(gates, namedGate{
+			name: "go test (root)",
+			fn: func(out io.Writer) error {
+				args := append([]string{"test", "-count=1", "-p", pFlag}, orderedPkgs...)
+				cmd := exec.Command("go", args...)
+				cmd.Env = env
+				cmd.Stdout = out
+				cmd.Stderr = out
+				if err := cmd.Run(); err != nil {
+					return fmt.Errorf("go test -count=1: %w", err)
+				}
+				return nil
+			},
+		})
+	}
+	if scope.full || scope.lintHarnessSDK {
+		if _, err := os.Stat(filepath.FromSlash("nib/sdk/go/go.mod")); err == nil {
+			gates = append(gates, namedGate{
+				name: "go test (nib/sdk/go)",
+				fn: func(out io.Writer) error {
+					return runGoInDir(out, env, "nib/sdk/go", "test", "-count=1", "./...")
+				},
+			})
+		}
+	}
+	return gates
+}
+
+func runParallelGates(gates []namedGate) error {
+	errs := make([]error, len(gates))
+	var printMu sync.Mutex
 	var wg sync.WaitGroup
-	for i, runCheck := range checks {
+	for i, gate := range gates {
 		wg.Add(1)
-		go func(idx int, fn func() error) {
+		go func(idx int, g namedGate) {
 			defer wg.Done()
-			errs[idx] = fn()
-		}(i, runCheck)
+			start := time.Now()
+			var buf bytes.Buffer
+			err := g.fn(&buf)
+			elapsed := time.Since(start).Round(10 * time.Millisecond)
+			errs[idx] = err
+
+			printMu.Lock()
+			defer printMu.Unlock()
+			status := "PASS"
+			if err != nil {
+				status = "FAIL"
+			}
+			fmt.Fprintf(os.Stderr, "check-go-quality: [%s] %s (%s)\n", status, g.name, elapsed)
+			if err != nil && buf.Len() > 0 {
+				_, _ = os.Stderr.Write(buf.Bytes())
+				if !bytes.HasSuffix(buf.Bytes(), []byte("\n")) {
+					_, _ = os.Stderr.WriteString("\n")
+				}
+			}
+		}(i, gate)
 	}
 	wg.Wait()
 	for _, checkErr := range errs {
@@ -742,39 +901,8 @@ func runParallelChecks(checks []func() error) error {
 	return nil
 }
 
-func runGoTests(env []string, scope qualityScope) error {
-	pFlag := fmt.Sprintf("%d", testParallelism())
-	pkgs := []string{"./..."}
-	if !scope.full {
-		if len(scope.testPkgs) == 0 {
-			if scope.lintHarnessSDK {
-				return runGoInDir(env, "nib/sdk/go", "test", "-count=1", "./...")
-			}
-			fmt.Fprintf(os.Stderr, "check-go-quality: no Go packages affected by changed files; skipping go test\n")
-			return nil
-		}
-		if len(scope.testPkgs) < 80 {
-			pkgs = scope.testPkgs
-		}
-		fmt.Fprintf(os.Stderr, "check-go-quality: incremental mode (%d direct, %d affected package(s))\n",
-			len(scope.directDirs), len(scope.testPkgs))
-	}
-
-	args := append([]string{"test", "-count=1", "-p", pFlag}, pkgs...)
-	cmd := exec.Command("go", args...)
-	cmd.Env = env
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("go test -count=1: %w", err)
-	}
-	if scope.full || scope.lintHarnessSDK {
-		return runGoInDir(env, "nib/sdk/go", "test", "-count=1", "./...")
-	}
-	return nil
-}
-
 func run() error {
+	totalStart := time.Now()
 	hostEnv := sanitizedEnv()
 	baseEnv := qualityscope.PureGoEnv(hostEnv)
 	scope := computeScope(baseEnv)
@@ -801,17 +929,24 @@ func run() error {
 		return fmt.Errorf("gofmt check failed")
 	}
 
-	checks, err := buildStaticChecks(env, scope)
+	staticGates, err := buildStaticGates(env, scope)
 	if err != nil {
 		return err
 	}
-	if err := runParallelChecks(checks); err != nil {
-		return err
-	}
-	overlapChecks, err := buildTestOverlapChecks(env, boundaryEnv, scope)
+	overlapGates, err := buildTestOverlapGates(env, boundaryEnv, scope)
 	if err != nil {
 		return err
 	}
-	overlapChecks = append(overlapChecks, func() error { return runGoTests(env, scope) })
-	return runParallelChecks(overlapChecks)
+	testGates := buildTestGates(env, scope)
+
+	allGates := make([]namedGate, 0, len(staticGates)+len(overlapGates)+len(testGates))
+	allGates = append(allGates, testGates...)
+	allGates = append(allGates, staticGates...)
+	allGates = append(allGates, overlapGates...)
+	if err := runParallelGates(allGates); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "check-go-quality: all %d gate(s) passed in %s\n",
+		len(allGates), time.Since(totalStart).Round(10*time.Millisecond))
+	return nil
 }

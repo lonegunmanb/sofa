@@ -38,7 +38,9 @@ func loadRegistryWithOverlay(t *testing.T, source string) []packages.Error {
 }
 
 func TestClaimProjection_RequiredGrantMappingCompileChecked(t *testing.T) {
+	t.Parallel()
 	t.Run("keyed literal with Outcome is rejected", func(t *testing.T) {
+		t.Parallel()
 		errs := loadRegistryWithOverlay(t, `package registry
 var _ = ClaimProjection{Outcome: ClaimGranted}
 `)
@@ -52,6 +54,7 @@ var _ = ClaimProjection{Outcome: ClaimGranted}
 	})
 
 	t.Run("grant constructor requires owner generation mapping", func(t *testing.T) {
+		t.Parallel()
 		errs := loadRegistryWithOverlay(t, `package registry
 var _ = NewClaimGrantedProjection("owner")
 `)
@@ -64,6 +67,7 @@ var _ = NewClaimGrantedProjection("owner")
 	})
 
 	t.Run("complete grant constructions compile", func(t *testing.T) {
+		t.Parallel()
 		errs := loadRegistryWithOverlay(t, `package registry
 var _ = NewClaimGrantedProjection("owner", 3, 3)
 var _ = NewClaimGrantedDrainingProjection("owner", 3, 3, "holder", "owner2", 4)

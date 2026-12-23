@@ -4847,8 +4847,9 @@ func TestOperatorActor_RecoverActiveRunsKeepsIndependentWakeContexts(t *testing.
 	pub := &recordingWakePublisher{}
 	rem := &recordingReminderScheduler{fakeReminderScheduler: newFakeReminderScheduler()}
 	op := run.NewOperatorActor(run.OperatorOptions{
-		RelayPublisher:    pub,
-		ReminderScheduler: rem,
+		RelayPublisher:      pub,
+		ReminderScheduler:   rem,
+		RecoveryWakeTimeout: 100 * time.Millisecond,
 		RunReconciler: &funcReconciler{fn: func(context.Context, string, *run.ReconcileReq) (*run.ReconcileResp, error) {
 			return nil, errors.New("the legacy reconciler must not run when a relay publisher is configured")
 		}},
@@ -5047,8 +5048,9 @@ func TestOperatorActor_RecoverActiveRunsArmsReminderAfterBlockedPublish(t *testi
 	pub := &blockingWakePublisher{}
 	rem := &recordingReminderScheduler{fakeReminderScheduler: newFakeReminderScheduler()}
 	op := run.NewOperatorActor(run.OperatorOptions{
-		RelayPublisher:    pub,
-		ReminderScheduler: rem,
+		RelayPublisher:      pub,
+		ReminderScheduler:   rem,
+		RecoveryWakeTimeout: 100 * time.Millisecond,
 		RunReconciler: &funcReconciler{fn: func(context.Context, string, *run.ReconcileReq) (*run.ReconcileResp, error) {
 			return nil, errors.New("the legacy reconciler must not run when a relay publisher is configured")
 		}},

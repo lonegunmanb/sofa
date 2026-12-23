@@ -55,6 +55,9 @@ type Config struct {
 	// BlockedLocalPorts is evaluated at dial time and reports control-plane ports that a loopback
 	// callback must never reach (Dapr sidecar gRPC/HTTP). It may be nil.
 	BlockedLocalPorts func() []int
+	// StreamHeartbeatTickOverride overrides the internal SSE heartbeat ticker cadence while
+	// preserving the negotiated SEP-3415 heartbeatMs wire contract. Zero uses heartbeatMs.
+	StreamHeartbeatTickOverride time.Duration
 }
 
 // Handler serves the MCP Streamable HTTP endpoint mounted at /mcp.
@@ -69,8 +72,9 @@ type Handler struct {
 	svc   Service
 	blobs blob.Store
 
-	httpHandler    *mcp.StreamableHTTPHandler
-	sessionTimeout time.Duration
+	httpHandler           *mcp.StreamableHTTPHandler
+	sessionTimeout        time.Duration
+	heartbeatTickOverride time.Duration
 
 	events   *EventIngestor
 	webhooks *MCPWebhookDispatcher
@@ -127,15 +131,16 @@ func New(cfg Config) (*Handler, error) {
 		})
 	}
 	h := &Handler{
-		svc:            cfg.Service,
-		blobs:          cfg.BlobStore,
-		events:         events,
-		webhooks:       webhooks,
-		sessionTimeout: timeout,
-		sessions:       make(map[string]*sessionRecord),
-		streams:        make(map[eventStreamKey]*eventStream),
-		stopReaper:     make(chan struct{}),
-		reaperDone:     make(chan struct{}),
+		svc:                   cfg.Service,
+		blobs:                 cfg.BlobStore,
+		events:                events,
+		webhooks:              webhooks,
+		sessionTimeout:        timeout,
+		heartbeatTickOverride: cfg.StreamHeartbeatTickOverride,
+		sessions:              make(map[string]*sessionRecord),
+		streams:               make(map[eventStreamKey]*eventStream),
+		stopReaper:            make(chan struct{}),
+		reaperDone:            make(chan struct{}),
 	}
 
 	server := mcp.NewServer(&mcp.Implementation{

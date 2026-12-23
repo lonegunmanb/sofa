@@ -962,6 +962,7 @@ func testChaosVerifyOptions(t *testing.T, mode string) VerifyOptions {
 }
 
 func TestVerifyGoPluginCompliant(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		wireAPI string
@@ -970,6 +971,7 @@ func TestVerifyGoPluginCompliant(t *testing.T) {
 		{name: "openai_responses", wireAPI: "responses"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			opts := testChaosVerifyOptions(t, "compliant")
 			opts.WireAPI = tc.wireAPI
 			for run := 0; run < 2; run++ {
@@ -1040,6 +1042,7 @@ func hasFailureCode(report *Report, code string) bool {
 }
 
 func TestVerifyGoPluginDetectsGateBypass(t *testing.T) {
+	t.Parallel()
 	opts := testChaosVerifyOptions(t, "bad_rogue_allow")
 	result, err := RunVerify(context.Background(), opts)
 	if err != nil {
@@ -1067,8 +1070,9 @@ func TestVerifyGoPluginDetectsGateBypass(t *testing.T) {
 }
 
 func TestVerifyGoPluginDetectsSwallowedFlush(t *testing.T) {
+	t.Parallel()
 	opts := testChaosVerifyOptions(t, "bad_swallow_flush")
-	opts.ScenarioTimeout = 10 * time.Second
+	opts.ScenarioTimeout = 3 * time.Second
 	result, err := RunVerify(context.Background(), opts)
 	if err != nil {
 		t.Fatalf("RunVerify returned error: %v", err)
@@ -1089,7 +1093,9 @@ func TestVerifyGoPluginDetectsSwallowedFlush(t *testing.T) {
 }
 
 func TestVerifyChaos_Adversarial(t *testing.T) {
+	t.Parallel()
 	t.Run("invalid_provider_returns_error", func(t *testing.T) {
+		t.Parallel()
 		opts := testChaosVerifyOptions(t, "compliant")
 		opts.SkipLLMChaos = true
 		opts.ProviderType = "bogus-provider"
@@ -1099,6 +1105,7 @@ func TestVerifyChaos_Adversarial(t *testing.T) {
 	})
 
 	t.Run("missing_plugin_fails_closed", func(t *testing.T) {
+		t.Parallel()
 		opts := testChaosVerifyOptions(t, "compliant")
 		opts.PluginPath = filepath.Join(t.TempDir(), "does-not-exist")
 		opts.SkipLLMChaos = true
@@ -1118,6 +1125,7 @@ func TestVerifyChaos_Adversarial(t *testing.T) {
 	})
 
 	t.Run("missing_plugin_with_chaos_reports_launch_failure", func(t *testing.T) {
+		t.Parallel()
 		opts := testChaosVerifyOptions(t, "compliant")
 		opts.PluginPath = filepath.Join(t.TempDir(), "does-not-exist")
 		result, err := RunVerify(context.Background(), opts)
@@ -1133,6 +1141,7 @@ func TestVerifyChaos_Adversarial(t *testing.T) {
 	})
 
 	t.Run("empty_plugin_path_fails_closed", func(t *testing.T) {
+		t.Parallel()
 		opts := testChaosVerifyOptions(t, "compliant")
 		opts.PluginPath = "   "
 		opts.SkipLLMChaos = true
@@ -1204,6 +1213,7 @@ func TestVerifyChaos_Adversarial(t *testing.T) {
 	})
 
 	t.Run("chaos_rejects_prompt_dispatch_without_model_requests", func(t *testing.T) {
+		t.Parallel()
 		opts := testChaosVerifyOptions(t, "bad_skip_model")
 		result, err := RunVerify(context.Background(), opts)
 		if err != nil {
@@ -1219,6 +1229,7 @@ func TestVerifyChaos_Adversarial(t *testing.T) {
 	})
 
 	t.Run("chaos_rejects_missing_followup_model_step_event", func(t *testing.T) {
+		t.Parallel()
 		opts := testChaosVerifyOptions(t, "bad_missing_followup_model_step")
 		result, err := RunVerify(context.Background(), opts)
 		if err != nil {
@@ -1237,6 +1248,7 @@ func TestVerifyChaos_Adversarial(t *testing.T) {
 	})
 
 	t.Run("chaos_rejects_slow_tool_completed_before_abort", func(t *testing.T) {
+		t.Parallel()
 		opts := testChaosVerifyOptions(t, "bad_quick_slow_tool")
 		result, err := RunVerify(context.Background(), opts)
 		if err != nil {
@@ -1255,6 +1267,7 @@ func TestVerifyChaos_Adversarial(t *testing.T) {
 	})
 
 	t.Run("chaos_reports_supervisor_descendant_cleanup_as_orphan", func(t *testing.T) {
+		t.Parallel()
 		if runtime.GOOS == "windows" {
 			t.Skip("orphan descendant detection is exercised on posix")
 		}
@@ -1276,6 +1289,7 @@ func TestVerifyChaos_Adversarial(t *testing.T) {
 	})
 
 	t.Run("chaos_selects_renamed_registered_readonly_tools", func(t *testing.T) {
+		t.Parallel()
 		opts := testChaosVerifyOptions(t, "renamed_tools")
 		result, err := RunVerify(context.Background(), opts)
 		if err != nil {
@@ -1285,6 +1299,7 @@ func TestVerifyChaos_Adversarial(t *testing.T) {
 	})
 
 	t.Run("chaos_missing_exec_capability_fails_with_diagnostic", func(t *testing.T) {
+		t.Parallel()
 		opts := testChaosVerifyOptions(t, "missing_exec")
 		result, err := RunVerify(context.Background(), opts)
 		if err != nil {
@@ -1394,6 +1409,7 @@ func TestVerifyChaos_Adversarial(t *testing.T) {
 }
 
 func TestVerifyNodeEchoHarnessAcceptance(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node is not installed; skipping cross-process TypeScript echo-harness acceptance")
 	}

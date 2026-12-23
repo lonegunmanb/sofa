@@ -1958,8 +1958,19 @@ func devSessionLauncher(installer *harnessinstaller.Installer, toolCacheDir stri
 	}
 }
 
+// externalDaprDialTimeout overrides the external Dapr sidecar dial timeout in
+// tests so negative connection-error cases do not block for dapr/go-sdk's
+// default 5s dial window. Zero preserves daprclient.NewClientWithPort's
+// production behavior unchanged.
+var externalDaprDialTimeout time.Duration
+
 func connectExternalDaprClient(grpcPort string) (daprclient.Client, error) {
 	if p := strings.TrimSpace(grpcPort); p != "" {
+		if externalDaprDialTimeout > 0 {
+			dialCtx, cancel := context.WithTimeout(context.Background(), externalDaprDialTimeout)
+			defer cancel()
+			return daprclient.NewClientWithAddressContext(dialCtx, net.JoinHostPort("127.0.0.1", p))
+		}
 		return daprclient.NewClientWithPort(p)
 	}
 	return daprclient.NewClient()

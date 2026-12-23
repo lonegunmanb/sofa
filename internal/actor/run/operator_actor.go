@@ -57,6 +57,9 @@ type OperatorOptions struct {
 	StatusPublisher EventPublisher
 	// SchedulingAdmissionLeaseTTL bounds an in-flight RunActor admission lease.
 	SchedulingAdmissionLeaseTTL time.Duration
+	// RecoveryWakeTimeout bounds each per-Run recovery wake/reminder call. Zero
+	// defaults to protocol.DefaultFastActorRPCTimeout.
+	RecoveryWakeTimeout time.Duration
 }
 
 // OperatorActor maintains the persistent Run index and wakes active Runs on control-plane recovery.
@@ -407,12 +410,16 @@ func (a *OperatorActor) wakeRecoveredRun(
 	reminders ReminderScheduler,
 	resp *RecoverActiveRunsResp,
 ) {
+	wakeTimeout := a.opts.RecoveryWakeTimeout
+	if wakeTimeout <= 0 {
+		wakeTimeout = protocol.DefaultFastActorRPCTimeout
+	}
 	if publisher != nil {
 		// Dual wake: the relay wake is the primary path, the reminder guarantees progress for
 		// an embedded deployment that has no relay bus. The two paths get INDEPENDENT deadlines,
 		// so a publish that burns its whole budget can never leave the fallback with an expired
 		// context, and neither may block recovery.
-		pubCtx, cancelPub := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
+		pubCtx, cancelPub := protocol.NewStepContext(context.WithoutCancel(ctx), wakeTimeout)
 		_ = publisher.PublishWake(pubCtx, protocol.WakeEnvelope{
 			TargetActorType: RunActorType,
 			TargetActorID:   runID,
@@ -421,7 +428,7 @@ func (a *OperatorActor) wakeRecoveredRun(
 		})
 		cancelPub()
 		if reminders != nil {
-			remCtx, cancelRem := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
+			remCtx, cancelRem := protocol.NewStepContext(context.WithoutCancel(ctx), wakeTimeout)
 			_ = reminders.EnsureReconcileReminder(
 				remCtx,
 				RunActorType,

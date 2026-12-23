@@ -229,6 +229,7 @@ func testPluginAuditOptions(t *testing.T, mode string, extraEnv ...string) Stati
 }
 
 func TestRunStaticAudit_Compliant(t *testing.T) {
+	t.Parallel()
 	runCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	report, err := RunStaticAudit(runCtx, testPluginAuditOptions(t, "compliant"))
@@ -253,6 +254,7 @@ func TestRunStaticAudit_Compliant(t *testing.T) {
 }
 
 func TestRunStaticAudit_SupportsForkSkipsRejection(t *testing.T) {
+	t.Parallel()
 	report, err := RunStaticAudit(context.Background(), testPluginAuditOptions(t, "fork_supported"))
 	if err != nil {
 		t.Fatalf("RunStaticAudit: %v", err)
@@ -267,6 +269,7 @@ func TestRunStaticAudit_SupportsForkSkipsRejection(t *testing.T) {
 }
 
 func TestRunStaticAudit_FailureModes(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		mode     string
 		wantCode string
@@ -286,6 +289,7 @@ func TestRunStaticAudit_FailureModes(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.mode, func(t *testing.T) {
+			t.Parallel()
 			runCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			opts := testPluginAuditOptions(t, tc.mode)
@@ -327,6 +331,7 @@ func TestRunStaticAudit_FailureModes(t *testing.T) {
 }
 
 func TestRunStaticAudit_CleansUpChildProcess(t *testing.T) {
+	t.Parallel()
 	pidFile := filepath.Join(t.TempDir(), "plugin.pid")
 	opts := testPluginAuditOptions(t, "no_flush_ack", "NIB_VERIFY_PID_FILE="+pidFile)
 	opts.FlushTimeout = 200 * time.Millisecond
@@ -402,6 +407,7 @@ func TestRunStaticAudit_RelativePathPreservesPathEnv(t *testing.T) {
 }
 
 func TestRunStaticAudit_LaunchFailures(t *testing.T) {
+	t.Parallel()
 	missing := filepath.Join(t.TempDir(), "does-not-exist")
 	report, err := RunStaticAudit(context.Background(), StaticAuditOptions{PluginPath: missing})
 	if err != nil {
@@ -430,6 +436,7 @@ func TestRunStaticAudit_LaunchFailures(t *testing.T) {
 }
 
 func TestRunStaticAudit_CanceledContext(t *testing.T) {
+	t.Parallel()
 	cancelCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 	report, err := RunStaticAudit(cancelCtx, StaticAuditOptions{PluginPath: "whatever"})
@@ -525,6 +532,7 @@ func TestStaticAuditOptions_WithDefaultsFlushLimit(t *testing.T) {
 }
 
 func TestRunStaticAudit_FlushLimitCannotBeRaisedByCaller(t *testing.T) {
+	t.Parallel()
 	runCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	opts := testPluginAuditOptions(t, "slow_flush_ack")
@@ -542,6 +550,7 @@ func TestRunStaticAudit_FlushLimitCannotBeRaisedByCaller(t *testing.T) {
 }
 
 func TestRunStaticAudit_OpenSessionProbesSendModel(t *testing.T) {
+	t.Parallel()
 	runCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	opts := testPluginAuditOptions(t, "require_model")
@@ -565,8 +574,10 @@ func TestRunStaticAudit_OpenSessionProbesSendModel(t *testing.T) {
 }
 
 func TestRunStaticAudit_CloseSessionFailureReported(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"close_structured_error", "close_rpc_error"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			runCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			report, err := RunStaticAudit(runCtx, testPluginAuditOptions(t, mode))
@@ -662,6 +673,7 @@ func assertWorkerGoneImmediately(t *testing.T, pid int) {
 }
 
 func TestRunStaticAudit_WrapperTimeoutReapsLaunchedChild(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("posix process group wrapper test")
 	}
@@ -677,6 +689,7 @@ func TestRunStaticAudit_WrapperTimeoutReapsLaunchedChild(t *testing.T) {
 }
 
 func TestRunStaticAudit_OrphanedWorkerReapedOnTimeout(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("posix process group wrapper test")
 	}
@@ -691,6 +704,7 @@ func TestRunStaticAudit_OrphanedWorkerReapedOnTimeout(t *testing.T) {
 }
 
 func TestRunStaticAudit_WrapperRealPluginWorkerReapedOnTimeout(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("posix shell wrapper test")
 	}
@@ -725,6 +739,7 @@ func TestRunStaticAudit_WrapperRealPluginWorkerReapedOnTimeout(t *testing.T) {
 }
 
 func TestRunStaticAudit_DetachedOrphanWorkerReapedOnTimeout(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("posix detached-session wrapper test")
 	}
@@ -743,6 +758,7 @@ func TestRunStaticAudit_DetachedOrphanWorkerReapedOnTimeout(t *testing.T) {
 }
 
 func TestRunStaticAudit_DetachedWaitingWrapperTimeoutReapsWorker(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("posix detached-session wrapper test")
 	}
@@ -761,6 +777,7 @@ func TestRunStaticAudit_DetachedWaitingWrapperTimeoutReapsWorker(t *testing.T) {
 }
 
 func TestRunStaticAudit_AllowlistedOrphanSameGroupReapedOnTimeout(t *testing.T) {
+	t.Parallel()
 	requireLinuxForOwnershipTest(t)
 	exe, err := os.Executable()
 	if err != nil {
@@ -777,6 +794,7 @@ func TestRunStaticAudit_AllowlistedOrphanSameGroupReapedOnTimeout(t *testing.T) 
 }
 
 func TestRunStaticAudit_AllowlistedOrphanDetachedReapedOnTimeout(t *testing.T) {
+	t.Parallel()
 	requireLinuxForOwnershipTest(t)
 	if _, err := exec.LookPath("setsid"); err != nil {
 		t.Skip("setsid is not available")
@@ -796,6 +814,7 @@ func TestRunStaticAudit_AllowlistedOrphanDetachedReapedOnTimeout(t *testing.T) {
 }
 
 func TestRunStaticAudit_GracefulShutdownLiveProviderFailsAndReaps(t *testing.T) {
+	t.Parallel()
 	requireLinuxForOwnershipTest(t)
 	for _, detached := range []bool{false, true} {
 		name := "same_group"
@@ -808,6 +827,7 @@ func TestRunStaticAudit_GracefulShutdownLiveProviderFailsAndReaps(t *testing.T) 
 			}
 		}
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			pidFile := filepath.Join(root, "provider.pid")
 			mode := "leak_provider"
@@ -1022,6 +1042,7 @@ func linuxProcessRunning(pid int) bool {
 }
 
 func TestRunStaticAudit_StartupContextDeadline(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("posix shell wrapper test")
 	}
