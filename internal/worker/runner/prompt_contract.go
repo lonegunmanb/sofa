@@ -391,11 +391,15 @@ func criticalQCReworkContract(ledger *session.QCLedger, stripRepairHints bool) s
 	if ledger == nil || len(ledger.OpenBlockerIssuesSnapshot()) == 0 {
 		return ""
 	}
+	regressionRule := ""
+	if !stripRepairHints {
+		regressionRule = "\n- For every genuine blocker you fix, you MUST also implement the concrete regression test case(s) specified in QC's `repair_hint` (such as its `Regression test:` block — exact setup, input, boundary/interaction condition, and expected assertion) to lock in the fix and prevent follow-up regressions."
+	}
 	contract := strings.TrimSpace(`### Critical QC rework review
 
 - Do not blindly comply with QC. Before editing, verify each blocker against the original blueprint, frozen contracts, source, and the complete historical review ledger.
 - Cross-check duplicate findings and self-contradictory QC requirements across rounds. Do not implement mutually inconsistent requests.
-- Repair genuine engineering defects. If a requirement is contradictory or evidence disproves a finding, escalate the conflict through the available Work protocol instead of silently degrading the design.
+- Repair genuine engineering defects. If a requirement is contradictory or evidence disproves a finding, escalate the conflict through the available Work protocol instead of silently degrading the design.` + regressionRule + `
 - If QC raises a scope-boundary blocker alongside a functional blocker, do not burn extra QC rounds debating scope with QC: immediately call ` + "`" + session.ToolSofaRequestDecision + "`" + ` to request operator scope approval.
 - If context compaction drops the rework list, call ` + "`" + toolSofaQCListIssues + "`" + ` to re-fetch the current QC ledger instead of re-reading files.`)
 	history := formatQCLedgerHistoryForPrompt(ledger, stripRepairHints)
@@ -509,8 +513,8 @@ func buildQCRuntimeContractPrompt(in qcRuntimeContractInput) string {
 	}
 
 	b.WriteString("\n### QC protocol tools\n")
-	fmt.Fprintf(&b, "- Record every problem you find with `%s`. Every `blocker` issue REQUIRES a concrete `realistic_trigger`, a non-empty `repro_snippet` (minimal repro code/input, or a 1-line factual evidence string for non-code blockers; at most 800 bytes and 15 lines), and an actionable `repair_hint` (at most 1000 bytes) that MUST state (a) the verifiable closure condition (what behavior or invariant closes the issue) and (b) one minimal viable fix, without locking out equivalent or better implementations; `nit`/`suggestion` issues do not require them.\n", session.ToolSofaQCOpenIssues)
-	fmt.Fprintf(&b, "- In Round 2+, when a `blocker` remains open, call `%s` to update its `repair_hint` with the exact per-issue residual gap the Worker must close next round (it is rendered per-issue into the next Work prompt).\n", session.ToolSofaQCUpdateIssueHint)
+	fmt.Fprintf(&b, "- Record every problem you find with `%s`. Every `blocker` issue REQUIRES a concrete `realistic_trigger`, a non-empty `repro_snippet` (minimal repro code/input, or a 1-line factual evidence string for non-code blockers; at most 800 bytes and 15 lines), and an actionable `repair_hint` (at most 1000 bytes) that MUST state (a) the verifiable closure condition (what behavior or invariant closes the issue), (b) one minimal viable fix without locking out equivalent or better implementations, and (c) a concise `Regression test:` block specifying concrete regression test case(s) (exact setup, input, boundary/interaction condition, and expected assertion) that the Worker MUST add to lock in the fix and prevent follow-up regressions; `nit`/`suggestion` issues do not require them.\n", session.ToolSofaQCOpenIssues)
+	fmt.Fprintf(&b, "- In Round 2+, when a `blocker` remains open, call `%s` to update its `repair_hint` with the exact per-issue residual gap and any needed `Regression test:` case(s) the Worker must close next round (it is rendered per-issue into the next Work prompt).\n", session.ToolSofaQCUpdateIssueHint)
 	fmt.Fprintf(&b, "- Re-check repaired problems with `%s`.\n", session.ToolSofaQCResolveIssues)
 	fmt.Fprintf(&b, "- You MUST call `%s` to end the round: `pass` requires zero open `blocker` issues (`nit`/`suggestion` issues may remain open); "+
 		"`revise` requires at least one open `blocker` issue with a concrete `realistic_trigger`.\n", session.ToolSofaQCSubmitVerdict)

@@ -386,8 +386,8 @@ func TestBuildQCSystemPromptNilContainerNestingByteIdentical(t *testing.T) {
 - summary (file, required=true, non_empty=true): /.sofa/artifacts/summary.md
 
 ### QC protocol tools
-- Record every problem you find with 'sofa_qc_open_issues'. Every 'blocker' issue REQUIRES a concrete 'realistic_trigger', a non-empty 'repro_snippet' (minimal repro code/input, or a 1-line factual evidence string for non-code blockers; at most 800 bytes and 15 lines), and an actionable 'repair_hint' (at most 1000 bytes) that MUST state (a) the verifiable closure condition (what behavior or invariant closes the issue) and (b) one minimal viable fix, without locking out equivalent or better implementations; 'nit'/'suggestion' issues do not require them.
-- In Round 2+, when a 'blocker' remains open, call 'sofa_qc_update_issue_hint' to update its 'repair_hint' with the exact per-issue residual gap the Worker must close next round (it is rendered per-issue into the next Work prompt).
+- Record every problem you find with 'sofa_qc_open_issues'. Every 'blocker' issue REQUIRES a concrete 'realistic_trigger', a non-empty 'repro_snippet' (minimal repro code/input, or a 1-line factual evidence string for non-code blockers; at most 800 bytes and 15 lines), and an actionable 'repair_hint' (at most 1000 bytes) that MUST state (a) the verifiable closure condition (what behavior or invariant closes the issue), (b) one minimal viable fix without locking out equivalent or better implementations, and (c) a concise 'Regression test:' block specifying concrete regression test case(s) (exact setup, input, boundary/interaction condition, and expected assertion) that the Worker MUST add to lock in the fix and prevent follow-up regressions; 'nit'/'suggestion' issues do not require them.
+- In Round 2+, when a 'blocker' remains open, call 'sofa_qc_update_issue_hint' to update its 'repair_hint' with the exact per-issue residual gap and any needed 'Regression test:' case(s) the Worker must close next round (it is rendered per-issue into the next Work prompt).
 - Re-check repaired problems with 'sofa_qc_resolve_issues'.
 - You MUST call 'sofa_qc_submit_verdict' to end the round: 'pass' requires zero open 'blocker' issues ('nit'/'suggestion' issues may remain open); 'revise' requires at least one open 'blocker' issue with a concrete 'realistic_trigger'.`)
 
@@ -642,4 +642,47 @@ func TestBuildQCPromptAuditDisciplineByRound(t *testing.T) {
 			assert.NotContains(t, prompt, "never stop scanning early")
 		}
 	})
+}
+
+func TestQCAndWorkerReworkPromptsRequireRegressionTests(t *testing.T) {
+	t.Parallel()
+
+	qcPrompt := buildQCSystemPrompt(qcRuntimeContractInput{
+		SandboxRuntime: "podman",
+		WorkingDir:     "/workspace",
+	})
+	assert.Contains(t, qcPrompt, "Regression test:")
+	assert.Contains(t, qcPrompt, "exact setup, input, boundary/interaction condition, and expected assertion")
+	assert.Contains(t, qcPrompt, "lock in the fix and prevent follow-up regressions")
+
+	ledger, err := session.NewQCLedger(map[string]string{
+		"correctness": "Code compiles and passes unit tests.",
+	})
+	require.NoError(t, err)
+	ledger.SetCurrentRound(1)
+	_, err = ledger.OpenIssues([]session.QCIssueInput{{
+		Criterion:        "correctness",
+		Code:             "FILTER_REGRESSION",
+		Message:          "Filter broke SAME_AS recanonicalization",
+		RealisticTrigger: "Caller filters records with SAME_AS aliases.",
+		ReproSnippet:     "filter(sameAsRecords)",
+		RepairHint:       "Preserve canonical IDs during filtering. Regression test: pass two SAME_AS records through filter and assert both resolve to the same canonical ID.",
+	}})
+	require.NoError(t, err)
+
+	reworkContract := criticalQCReworkContract(ledger, false)
+	assert.Contains(t, reworkContract, "MUST also implement the concrete regression test case(s)")
+	assert.Contains(t, reworkContract, "Regression test:")
+
+	strippedContract := criticalQCReworkContract(ledger, true)
+	assert.NotContains(t, strippedContract, "repair_hint")
+
+	revisePrompt := formatQCRevisePrompt(session.QCVerdict{
+		Decision: "revise",
+		Summary:  "Fix filter regression",
+	}, ledger.OpenBlockerIssuesSnapshot())
+	assert.Contains(t, revisePrompt, "Regression tests: for every blocker you fix, you MUST also implement the concrete regression test case(s)")
+
+	round2QCPrompt := buildQCPrompt(nil, "", 2, ledger.Criteria(), ledger)
+	assert.Contains(t, round2QCPrompt, "Regression test:")
 }

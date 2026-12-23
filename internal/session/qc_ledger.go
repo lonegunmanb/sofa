@@ -202,10 +202,10 @@ func (l *QCLedger) UpdateIssueHint(id, repairHint string) (QCIssue, error) {
 	}
 	hint := strings.TrimSpace(repairHint)
 	if len(hint) > qcRepairHintMaxBytes {
-		return QCIssue{}, fmt.Errorf("repair_hint must be at most %d bytes (got %d): state (a) the verifiable closure condition and (b) one minimal viable fix without locking out equivalent or better implementations", qcRepairHintMaxBytes, len(hint))
+		return QCIssue{}, fmt.Errorf("repair_hint must be at most %d bytes (got %d): state (a) the verifiable closure condition, (b) one minimal viable fix without locking out equivalent or better implementations, and (c) a concise 'Regression test:' block with concrete regression test case(s)", qcRepairHintMaxBytes, len(hint))
 	}
 	if hint == "" || isPlaceholderRepairHint(hint) {
-		return QCIssue{}, fmt.Errorf("repair_hint is required and must not be a placeholder: state (a) the verifiable closure condition (what behavior/invariant closes the issue) and (b) one minimal viable fix, without locking out equivalent or better implementations")
+		return QCIssue{}, fmt.Errorf("repair_hint is required and must not be a placeholder: state (a) the verifiable closure condition (what behavior/invariant closes the issue), (b) one minimal viable fix without locking out equivalent or better implementations, and (c) a concise 'Regression test:' block with concrete regression test case(s)")
 	}
 
 	l.mu.Lock()
@@ -830,13 +830,13 @@ const (
 func validateQCIssueRepairHint(index int, severity, raw string) error {
 	hint := strings.TrimSpace(raw)
 	if hint != "" && len(hint) > qcRepairHintMaxBytes {
-		return fmt.Errorf("issues[%d]: repair_hint must be at most %d bytes (got %d): state (a) the verifiable closure condition and (b) one minimal viable fix without locking out equivalent or better implementations", index, qcRepairHintMaxBytes, len(hint))
+		return fmt.Errorf("issues[%d]: repair_hint must be at most %d bytes (got %d): state (a) the verifiable closure condition, (b) one minimal viable fix without locking out equivalent or better implementations, and (c) a concise 'Regression test:' block with concrete regression test case(s)", index, qcRepairHintMaxBytes, len(hint))
 	}
 	if severity != QCSeverityBlocker {
 		return nil
 	}
 	if hint == "" || isPlaceholderRepairHint(hint) {
-		return fmt.Errorf("issues[%d]: repair_hint is required when severity is %q and must not be a placeholder: state (a) the verifiable closure condition (what behavior/invariant closes the issue) and (b) one minimal viable fix, without locking out equivalent or better implementations; or use severity %q or %q for a non-blocking observation", index, QCSeverityBlocker, QCSeverityNit, QCSeveritySuggestion)
+		return fmt.Errorf("issues[%d]: repair_hint is required when severity is %q and must not be a placeholder: state (a) the verifiable closure condition (what behavior/invariant closes the issue), (b) one minimal viable fix without locking out equivalent or better implementations, and (c) a concise 'Regression test:' block with concrete regression test case(s); or use severity %q or %q for a non-blocking observation", index, QCSeverityBlocker, QCSeverityNit, QCSeveritySuggestion)
 	}
 	return nil
 }

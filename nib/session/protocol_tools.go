@@ -309,12 +309,12 @@ func QCProtocolToolsWithOptions(gates *GateController, ledger QCLedger, opts QCP
 	specs := []runtime.HostToolSpec{
 		{
 			Name:                 ToolSofaQCOpenIssues,
-			Description:          "Open one or more concrete QC issues tied to declared criteria. Use blocker only for real engineering defects with a realistic production trigger; every blocker REQUIRES a non-empty repro_snippet (minimal repro code/input, or a 1-line factual evidence string for non-code blockers) AND an actionable repair_hint stating (a) the verifiable closure condition and (b) one minimal viable fix without locking out equivalent or better implementations. When the worker has a non-universal writable_paths scope, any blocker whose path is outside writable_paths is rejected—file a nit or suggestion instead. Report paths as workspace-relative, absolute under the workspace root (resolved to workspace-relative before matching writable_paths), or under the worker-writable artifacts root (.sofa/artifacts or /.sofa/artifacts, always accepted); absolute paths outside those known roots are rejected. A blocker without path is accepted only for findings not tied to a single file (for file-backed findings include the repair target path so scope enforcement can check it). Documentation, style, or minor non-blocking observations must use nit or suggestion. The host assigns sequential QC-xxx IDs.",
+			Description:          "Open one or more concrete QC issues tied to declared criteria. Use blocker only for real engineering defects with a realistic production trigger; every blocker REQUIRES a non-empty repro_snippet (minimal repro code/input, or a 1-line factual evidence string for non-code blockers) AND an actionable repair_hint stating (a) the verifiable closure condition, (b) one minimal viable fix without locking out equivalent or better implementations, and (c) a concise 'Regression test:' block specifying concrete regression test case(s) (exact setup, input, boundary/interaction condition, and expected assertion) that the Worker must add to lock in the fix and prevent follow-up regressions. When the worker has a non-universal writable_paths scope, any blocker whose path is outside writable_paths is rejected—file a nit or suggestion instead. Report paths as workspace-relative, absolute under the workspace root (resolved to workspace-relative before matching writable_paths), or under the worker-writable artifacts root (.sofa/artifacts or /.sofa/artifacts, always accepted); absolute paths outside those known roots are rejected. A blocker without path is accepted only for findings not tied to a single file (for file-backed findings include the repair target path so scope enforcement can check it). Documentation, style, or minor non-blocking observations must use nit or suggestion. The host assigns sequential QC-xxx IDs.",
 			ParametersJSONSchema: qcOpenIssuesSchemaJSON(),
 		},
 		{
 			Name:                 ToolSofaQCUpdateIssueHint,
-			Description:          "Update the actionable repair_hint on an existing open blocker (typically in Round 2+) to record the exact per-issue residual gap the Worker must close next round. The new repair_hint must state (a) the verifiable closure condition and (b) one minimal viable fix without locking out equivalent or better implementations; placeholder values are rejected. Does not resolve the issue or change its severity.",
+			Description:          "Update the actionable repair_hint on an existing open blocker (typically in Round 2+) to record the exact per-issue residual gap the Worker must close next round. The new repair_hint must state (a) the verifiable closure condition, (b) one minimal viable fix without locking out equivalent or better implementations, and (c) a concise 'Regression test:' block specifying concrete regression test case(s) (exact setup, input, boundary/interaction condition, and expected assertion) the Worker must add or update; placeholder values are rejected. Does not resolve the issue or change its severity.",
 			ParametersJSONSchema: qcUpdateIssueHintSchemaJSON(),
 		},
 		{
@@ -1717,7 +1717,7 @@ func qcOpenIssuesSchemaJSON() []byte {
 						"repair_hint": map[string]any{
 							"type":        "string",
 							"maxLength":   1000,
-							"description": "Required when severity is blocker (including the default when severity is omitted): an actionable hint stating (a) the verifiable closure condition (what behavior or invariant closes the issue) and (b) one minimal viable fix, without locking out equivalent or better implementations. Optional for nit/suggestion. Placeholder-only values are rejected; values over 1000 bytes are rejected.",
+							"description": "Required when severity is blocker (including the default when severity is omitted): an actionable hint stating (a) the verifiable closure condition (what behavior or invariant closes the issue), (b) one minimal viable fix without locking out equivalent or better implementations, and (c) a concise 'Regression test:' block specifying concrete regression test case(s) (exact setup, input, boundary/interaction condition, and expected assertion) that the Worker must add to lock in the fix and prevent follow-up regressions. Optional for nit/suggestion. Placeholder-only values are rejected; values over 1000 bytes are rejected.",
 						},
 						"severity": map[string]any{
 							"type":        "string",
@@ -1770,7 +1770,7 @@ func qcUpdateIssueHintSchemaJSON() []byte {
 			"repair_hint": map[string]any{
 				"type":        "string",
 				"maxLength":   1000,
-				"description": "Required: updated actionable repair hint stating (a) the verifiable closure condition and (b) one minimal viable fix without locking out equivalent or better implementations. Placeholder values are rejected; values over 1000 bytes are rejected.",
+				"description": "Required: updated actionable repair hint stating (a) the verifiable closure condition, (b) one minimal viable fix without locking out equivalent or better implementations, and (c) a concise 'Regression test:' block specifying concrete regression test case(s) (exact setup, input, boundary/interaction condition, and expected assertion) the Worker must add or update. Placeholder values are rejected; values over 1000 bytes are rejected.",
 			},
 		},
 		"required":             []string{"issue_id", "repair_hint"},

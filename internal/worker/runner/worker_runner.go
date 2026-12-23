@@ -1502,6 +1502,7 @@ func formatQCRevisePrompt(verdict session.QCVerdict, openIssues []session.QCIssu
 		}
 		b.WriteByte('\n')
 	}
+	b.WriteString("\nRegression tests: for every blocker you fix, you MUST also implement the concrete regression test case(s) specified in QC's hint (such as its `Regression test:` block) to lock in the fix and prevent follow-up regressions.")
 	fmt.Fprintf(&b, "\nScope-boundary deadlock fast path: if QC raised a scope-boundary blocker alongside a functional blocker, immediately call `%s` to request operator scope approval instead of burning extra QC rounds debating scope with QC.", session.ToolSofaRequestDecision)
 	fmt.Fprintf(&b, "\nIf context compaction or session resume has dropped this list, call `%s` to re-fetch the current QC ledger instead of re-reading files.", toolSofaQCListIssues)
 	return strings.TrimSpace(b.String())
@@ -1573,7 +1574,7 @@ func buildQCPrompt(redactor *redact.Redactor, explicit string, round int, criter
 				b.WriteByte('\n')
 			}
 			if round >= 2 {
-				fmt.Fprintf(&b, "\nFor every blocker that is still not fixed, call %s to update its repair_hint with the exact per-issue residual gap so the next Work round receives a per-issue directive.\n", session.ToolSofaQCUpdateIssueHint)
+				fmt.Fprintf(&b, "\nFor every blocker that is still not fixed, call %s to update its repair_hint with the exact per-issue residual gap and any required Regression test: case(s) so the next Work round receives a per-issue directive.\n", session.ToolSofaQCUpdateIssueHint)
 			}
 		}
 		if len(informational) > 0 {

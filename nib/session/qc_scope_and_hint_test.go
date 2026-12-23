@@ -362,6 +362,8 @@ func TestIssue161QCProtocolToolsUpdateHintAndSchemas(t *testing.T) {
 	openSpec := issue161FindSpec(t, specs, ToolSofaQCOpenIssues)
 	updateSpec := issue161FindSpec(t, specs, ToolSofaQCUpdateIssueHint)
 	assert.Contains(t, openSpec.Description, "repair_hint")
+	assert.Contains(t, openSpec.Description, "Regression test:")
+	assert.Contains(t, openSpec.Description, "boundary/interaction condition")
 	assert.Contains(t, openSpec.Description, "writable_paths")
 	assert.Contains(t, openSpec.Description, "nit or suggestion")
 	assert.Contains(t, openSpec.Description, "absolute under the workspace root")
@@ -372,6 +374,7 @@ func TestIssue161QCProtocolToolsUpdateHintAndSchemas(t *testing.T) {
 	assert.Contains(t, updateSpec.Description, "residual gap")
 	assert.Contains(t, updateSpec.Description, "verifiable closure condition")
 	assert.Contains(t, updateSpec.Description, "minimal viable fix")
+	assert.Contains(t, updateSpec.Description, "Regression test:")
 	assert.Contains(t, handlers, ToolSofaQCOpenIssues)
 	assert.Contains(t, handlers, ToolSofaQCUpdateIssueHint)
 	assert.Contains(t, handlers, ToolSofaQCListIssues)
@@ -381,6 +384,7 @@ func TestIssue161QCProtocolToolsUpdateHintAndSchemas(t *testing.T) {
 	openHint := issue161Map(t, issueProps, "repair_hint")
 	assert.Equal(t, float64(1000), openHint["maxLength"])
 	assert.Contains(t, openHint["description"], "verifiable closure condition")
+	assert.Contains(t, openHint["description"], "Regression test:")
 	assert.Contains(t, openHint["description"], "Optional for nit/suggestion")
 	pathProp := issue161Map(t, issueProps, "path")
 	assert.Contains(t, pathProp["description"], "absolute path under the workspace root")
@@ -389,8 +393,18 @@ func TestIssue161QCProtocolToolsUpdateHintAndSchemas(t *testing.T) {
 
 	updateSchema := issue161DecodeSchema(t, updateSpec.ParametersJSONSchema)
 	updateProps := issue161Map(t, updateSchema, "properties")
-	assert.Equal(t, float64(1000), issue161Map(t, updateProps, "repair_hint")["maxLength"])
+	updateHint := issue161Map(t, updateProps, "repair_hint")
+	assert.Equal(t, float64(1000), updateHint["maxLength"])
+	assert.Contains(t, updateHint["description"], "Regression test:")
 	assert.ElementsMatch(t, []any{"issue_id", "repair_hint"}, updateSchema["required"])
+}
+
+func TestQCPromptGuidanceRequiresRegressionTestBlock(t *testing.T) {
+	t.Parallel()
+	assert.Contains(t, qcSeverityAndRealisticTriggerPrompt, "Regression test:")
+	assert.Contains(t, qcSeverityAndRealisticTriggerPrompt, "exact setup, input, boundary/interaction condition, and expected assertion")
+	assert.Contains(t, qcSeverityAndRealisticTriggerPrompt, "lock in the fix and prevent follow-up regressions")
+	assert.Contains(t, qcProtocolReminderPrompt(), "Regression test:")
 }
 
 func TestIssue161QCOpenIssuesWritablePathsScopeEnforcement(t *testing.T) {
