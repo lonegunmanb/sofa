@@ -45,6 +45,23 @@ Unit tests written *after* your implementation suffer from **confirmation bias**
      - Don't use `time.Now()` inside `**/domain` tests (violates `[HP004]` `hookspurity`); pass fixed `time.Date(...)` values.
      - Don't chase arbitrary repo-wide coverage percentages or re-run `scripts/check-go-quality.go` in a loop; verify changed packages with `go test -race -count=1 ./<changed_pkg>` + `golangci-lint run ./<changed_pkg>/...` (+ `go run ./cmd/nibboundary ./nib/...` if `nib/` was touched).
 
+## Test-Author Case Design Checklist (4 Classic QA Methods)
+
+When authoring tests up front (especially in `*_tests` Test-Author workers), systematically derive cases from these 4 methods to maximize first-round defect catch without bloating runtime:
+
+1. **Boundary Value Analysis**:
+   - **Output length bounds**: for CLI `stderr`, error detail payloads, or multi-row lists, include at least one multi-item payload **> 512 bytes** to catch hidden truncation caps (e.g. 256B sanitizers).
+   - **Identifier bounds**: for opaque IDs/keys, test **leading/trailing whitespace** (`" id "` vs `"id"`), path-traversal dot segments (`../`), URL-reserved chars (`/`, `?`, `#`, `%`), empty/blank strings, and multi-byte UTF-8.
+   - **Numeric & paging bounds**: test omitted vs `0` vs `-1` vs `limit` vs `limit+1` (e.g. `--max-hops`, `--limit`, `page_size+1`).
+2. **Equivalence Partitioning (Complete + Non-Redundant)**:
+   - Cover every distinct **principal × input-shape** equivalence class (e.g. direct commit vs review-approved commit; entity-only vs scalar-bearing arguments; omitted vs explicit `null` vs invalid enum).
+   - Pick **1 minimal representative** per class — never seed thousands of duplicate rows in `-race` unit tests (keep bulk throughput checks in `Benchmark*`).
+3. **Data-Flow Slicing (Cut at Persistence & Async Boundaries)**:
+   - Slice tests at state-commit and async-projection handoffs (e.g. post-commit before projection settles, post-approval commit, and with an unrelated concurrent write interleaved during projection wait) instead of only testing monolithic happy paths.
+4. **Exploratory 3-Layer Model (Focus on Feature Interactions)**:
+   - After single-feature checks, explicitly include **3–5 high-risk feature-interaction pairs** (e.g. `pause × WAITING_HUMAN`, `move × search/catalog redaction`, `default visibility × PR approval`, `flag A × flag B`).
+   - Prefer `httptest.ResponseRecorder` for HTTP contract tests, reserve real TCP `httptest.NewServer` / SQLite for streaming/search/E2E seams, and never re-invoke exported `Test*` functions inside `t.Run` (use unexported helpers).
+
 ## Pre-Submit 60-Second Self-QC Checklist
 
 Before calling `sofa_complete_work`, verify all four:
