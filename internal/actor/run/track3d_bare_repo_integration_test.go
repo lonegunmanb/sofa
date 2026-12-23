@@ -521,7 +521,7 @@ output "final_branch" {
 		"the late candidate push may only replay its own ref")
 
 	// ---- Step 3a: reconcile the lost W1 callback, then promote W2 ----
-	h.clock.Advance(36 * time.Second)
+	h.clock.Advance(run.GitOpInFlightGrace + time.Second)
 	require.Eventually(t, func() bool {
 		pump("track3d-lost-callback-reconcile")
 		return itBareRevParse(t, bareDir, "refs/heads/"+workRef) == w2

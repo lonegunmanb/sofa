@@ -514,6 +514,14 @@ type RunActor struct {
 	// pendingProjection mirrors the durable pending_run_projection marker for lock-free checks
 	// during sync, and survives a failed state write so the reminder retry still runs.
 	pendingProjection atomic.Pointer[pendingRunProjection]
+	// gitDispatchTrackers tracks detached Git dispatches per run so DeleteRun can cancel and
+	// drain them outside the actor lock. Guarded by mu.
+	gitDispatchTrackers map[string]*gitDispatchRunTracker
+	// deletingGitRuns fences new Git dispatch admission once deletion begins. Guarded by mu.
+	deletingGitRuns map[string]struct{}
+	// deleteCanceledGitOps records exact pending Git tokens canceled by deletion so a late
+	// callback still settles safely after a run-level fence rollback. Guarded by mu.
+	deleteCanceledGitOps map[gitDeleteCancelKey]struct{}
 }
 
 var _ actor.ReminderCallee = (*RunActor)(nil)
@@ -11106,6 +11114,7 @@ func (a *RunActor) DeleteRun(ctx context.Context, req *DeleteRunReq) (*DeleteRun
 		a.mu.Unlock()
 		return nil, err
 	}
+	a.beginGitDeletionLocked(st.RunID)
 	a.mu.Unlock()
 
 	// Announce DELETING before the cleanup can announce DELETED so observers always see the
@@ -11155,6 +11164,58 @@ func (a *RunActor) loadCurrentRunStatus(ctx context.Context) RunStatus {
 // finishDelete performs the destructive cleanup. It is entered by the synchronous caller, the
 // detached async goroutine and the delete reminder, and the in-flight fence guarantees only one of
 // them actually deletes branches, blobs and index entries at a time.
+type deleteCleanupPlan struct {
+	inputs  *deleteCleanupInputs
+	targets []gitx.BranchTarget
+	status  RunStatus
+}
+
+// prepareDeleteCleanup runs the archive load and the three planning phases outside the actor
+// lock where cross-actor RPCs are required, returning the authoritative cleanup inputs.
+func (a *RunActor) prepareDeleteCleanup(
+	ctx context.Context, st persistedRunState, loaded *plan.LoadedArchive,
+) (*deleteCleanupPlan, *DeleteRunResp, error) {
+	if loaded == nil && st.PlanBlobKey != "" && a.opts.BlobStore != nil {
+		loaded, _ = a.ensureArchiveLoaded(ctx, st)
+	}
+	a.mu.Lock()
+	reloaded, exists, err := a.loadStateLocked(ctx)
+	if err != nil || !exists {
+		a.mu.Unlock()
+		//nolint:nilerr // DeleteRun reports an unreadable or missing run as a not-found response
+		return nil, &DeleteRunResp{Deleted: false, ErrorCode: ErrCodeNotFound}, nil
+	}
+	// Phase 1 (locked): classify the nodes whose locally registered branches have not necessarily
+	// reached this ledger yet, and build the cleanup inputs. No cross-actor RPC happens here.
+	inputs := a.collectDeletePhaseInputs(&reloaded, loaded)
+	a.mu.Unlock()
+
+	// Phase 2 (unlocked): collect the branches the nodes registered locally but never delivered.
+	// Pausing a RUNNING node returns its snapshot directly; a finished node is read through
+	// GetNodeState. Both happen outside the lock so no node turn can deadlock on this run turn.
+	collected, collectErr := a.collectDeleteRegisteredBranches(ctx, inputs)
+	if collectErr != nil {
+		return nil, nil, collectErr
+	}
+
+	// Phase 3 (re-locked): fold the collected branches into the authoritative ledger BEFORE cleanup
+	// is planned, so no branch a node created can be orphaned by the deletion.
+	a.mu.Lock()
+	reloaded, exists, err = a.loadStateLocked(ctx)
+	if err != nil || !exists {
+		a.mu.Unlock()
+		//nolint:nilerr // DeleteRun reports an unreadable or missing run as a not-found response
+		return nil, &DeleteRunResp{Deleted: false, ErrorCode: ErrCodeNotFound}, nil
+	}
+	status, cleanupTargets, foldErr := a.foldDeleteBranchesLocked(ctx, &reloaded, inputs, collected)
+	if foldErr != nil {
+		a.mu.Unlock()
+		return nil, nil, foldErr
+	}
+	a.mu.Unlock()
+	return &deleteCleanupPlan{inputs: inputs, targets: cleanupTargets, status: status}, nil, nil
+}
+
 func (a *RunActor) finishDelete(ctx context.Context) (*DeleteRunResp, error) {
 	if !a.deleteInFlight.CompareAndSwap(false, true) {
 		return &DeleteRunResp{Deleted: false, Status: a.loadCurrentRunStatus(ctx)}, nil
@@ -11173,75 +11234,60 @@ func (a *RunActor) finishDelete(ctx context.Context) (*DeleteRunResp, error) {
 		return &DeleteRunResp{Deleted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
 	}
 	if st.Status == RunStatusDeleted {
+		runID := st.RunID
 		a.mu.Unlock()
 		a.unregisterDeleteReminder(ctx)
+		a.clearGitDeletionFence(runID)
 		return &DeleteRunResp{Deleted: true, Status: RunStatusDeleted}, nil
 	}
-
+	a.beginGitDeletionLocked(st.RunID)
+	runID := st.RunID
+	completed := false
+	defer func() {
+		if !completed {
+			a.rollbackGitDeletionFenceIfRunning(context.WithoutCancel(ctx), runID)
+		}
+	}()
 	loaded, _ := a.ensureArchiveLoadedNoLockHint(&st)
 	a.mu.Unlock()
-	if loaded == nil && st.PlanBlobKey != "" && a.opts.BlobStore != nil {
-		loaded, _ = a.ensureArchiveLoaded(ctx, st)
-	}
-
-	a.mu.Lock()
-	st, exists, err = a.loadStateLocked(ctx)
-	if err != nil || !exists {
-		a.mu.Unlock()
-		return &DeleteRunResp{Deleted: false, ErrorCode: ErrCodeNotFound}, nil
-	}
-	// Phase 1 (locked): classify the nodes whose locally registered branches have not necessarily
-	// reached this ledger yet, and build the cleanup inputs. No cross-actor RPC happens here.
-	inputs := a.collectDeletePhaseInputs(&st, loaded)
-	a.mu.Unlock()
-
-	// Phase 2 (unlocked): collect the branches the nodes registered locally but never delivered.
-	// Pausing a RUNNING node returns its snapshot directly; a finished node is read through
-	// GetNodeState. Both happen outside the lock so no node turn can deadlock on this run turn.
-	collected, collectErr := a.collectDeleteRegisteredBranches(ctx, inputs)
-	if collectErr != nil {
-		return nil, collectErr
-	}
-
-	// Phase 3 (re-locked): fold the collected branches into the authoritative ledger BEFORE cleanup
-	// is planned, so no branch a node created can be orphaned by the deletion.
-	a.mu.Lock()
-	st, exists, err = a.loadStateLocked(ctx)
-	if err != nil || !exists {
-		a.mu.Unlock()
-		return &DeleteRunResp{Deleted: false, ErrorCode: ErrCodeNotFound}, nil
-	}
-	status, cleanupTargets, cErr := a.foldDeleteBranchesLocked(ctx, &st, inputs, collected)
-	if cErr != nil {
-		a.mu.Unlock()
-		return nil, cErr
-	}
-	a.mu.Unlock()
-
-	deletedBranches, badResp, err := a.deleteCleanupBranches(ctx, inputs, cleanupTargets, status)
+	plan, badResp, err := a.prepareDeleteCleanup(ctx, st, loaded)
 	if err != nil || badResp != nil {
 		return badResp, err
 	}
-	if err := a.deleteRunResources(ctx, inputs); err != nil {
+	if err := a.waitGitDispatchesSettled(ctx, plan.inputs.runID); err != nil {
 		return nil, err
 	}
-	a.markRunDeleted(ctx, inputs.runID)
-
-	if a.opts.EventPublisher != nil {
-		pubCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultRelayPublishTimeout)
-		err := a.opts.EventPublisher.PublishEvent(pubCtx, a.opts.PubSubName, a.opts.EventsTopic, map[string]any{
-			"run_id":     inputs.runID,
-			"status":     RunStatusDeleted,
-			"updated_at": a.opts.Clock(),
-		})
-		cancel()
-		logRunEventPublishFailure("run_deleted", inputs.runID, err)
+	deletedBranches, badResp, err := a.deleteCleanupBranches(ctx, plan.inputs, plan.targets, plan.status)
+	if err != nil || badResp != nil {
+		return badResp, err
 	}
+	if err := a.deleteRunResources(ctx, plan.inputs); err != nil {
+		return nil, err
+	}
+	a.markRunDeleted(ctx, plan.inputs.runID)
+	a.clearGitDeletionFence(plan.inputs.runID)
+	completed = true
+
+	a.publishRunDeletedEvent(ctx, plan.inputs.runID)
 	return &DeleteRunResp{
 		Deleted:         true,
 		DeletedBranches: deletedBranches,
 		Status:          RunStatusDeleted,
 	}, nil
+}
+
+func (a *RunActor) publishRunDeletedEvent(ctx context.Context, runID string) {
+	if a.opts.EventPublisher == nil {
+		return
+	}
+	pubCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultRelayPublishTimeout)
+	defer cancel()
+	err := a.opts.EventPublisher.PublishEvent(pubCtx, a.opts.PubSubName, a.opts.EventsTopic, map[string]any{
+		"run_id":     runID,
+		"status":     RunStatusDeleted,
+		"updated_at": a.opts.Clock(),
+	})
+	logRunEventPublishFailure("run_deleted", runID, err)
 }
 
 type deleteCleanupInputs struct {

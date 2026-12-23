@@ -7,6 +7,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -30,11 +31,32 @@ const (
 	// GitOpPublishAnchor pushes the durable `sofa/base/<run>/<node>` anti-GC anchor.
 	GitOpPublishAnchor GitOpKind = "PUBLISH_ANCHOR"
 
+	// gitOpAttemptTimeout is the per-attempt step deadline for one remote Git dispatch.
+	gitOpAttemptTimeout = 30 * time.Second
+	// gitOpRetryAttempts mirrors the production default total attempt budget.
+	gitOpRetryAttempts = 4
+	// gitOpRetryBackoffBudget covers the maximum exponential backoff before attempts 2..4.
+	gitOpRetryBackoffBudget = 7 * time.Second
+	// gitOpOperationOverhead covers ref-lock queueing, credential resolution, and scheduling slack.
+	gitOpOperationOverhead = 15 * time.Second
+	// gitOpCallbackMargin lets an expired dispatch deliver its fenced terminal callback.
+	gitOpCallbackMargin = 5 * time.Second
+	// deleteFenceRollbackTimeout bounds the detached fence rollback after a failed deletion.
+	deleteFenceRollbackTimeout = 5 * time.Second
+	// gitOpOperationBudget bounds credential resolution, lock wait, every attempt, and backoff
+	// for one dispatch. The dispatch context is capped at this budget.
+	gitOpOperationBudget = gitOpRetryAttempts*gitOpAttemptTimeout + gitOpRetryBackoffBudget + gitOpOperationOverhead
 	// gitOpInFlightGrace is the lease of one outstanding Git dispatch. A reconcile pass that runs
 	// again within the lease reuses the token instead of starting a second operation, so a
 	// duplicate dispatch can never race its own answer; after the lease the record is considered
-	// abandoned and a fresh token invalidates the late reply.
-	gitOpInFlightGrace = 35 * time.Second
+	// abandoned and a fresh token invalidates the late reply. The lease covers the whole bounded
+	// operation budget plus the terminal callback margin.
+	gitOpInFlightGrace = gitOpOperationBudget + gitOpCallbackMargin
+	// GitOpInFlightGrace is the exported lease window for Git dispatches so integration tests
+	// can advance past the same budget the actor uses.
+	GitOpInFlightGrace = gitOpInFlightGrace
+	// gitOpCancelDrainTimeout bounds waiting for canceled dispatcher writes before a delete sweep.
+	gitOpCancelDrainTimeout = 30 * time.Second
 
 	// defaultConcurrentDispatchLimit bounds the concurrent StartOrResume fan-out of one pass.
 	defaultConcurrentDispatchLimit = 8
@@ -73,6 +95,7 @@ type gitTaskAction struct {
 	expectedOldSHA string
 	tokenRef       *string
 	sshKeyRef      *string
+	startedAt      time.Time
 }
 
 // GitTaskRequest is the credential-free description of one Git operation handed to a
@@ -90,6 +113,10 @@ type GitTaskRequest struct {
 	ExpectedOldSHA string
 	TokenRef       *string
 	SSHKeyRef      *string
+	// Deadline is the absolute operation deadline persisted for this dispatch. Zero keeps the
+	// legacy behavior of budgeting from admission; production dispatches always set it from the
+	// PendingGitOpRecord StartedAt so actor ownership and dispatcher execution share one expiry.
+	Deadline time.Time
 }
 
 // authKeys lists the ConfigActor keys this request must resolve.
@@ -187,6 +214,9 @@ type TaskDispatcherOptions struct {
 	Callbacks   RunCallbackInvoker
 	// Clock is optional; the dispatcher only uses it to stamp callback timestamps.
 	Clock func() time.Time
+	// GitRetry tunes bounded exponential-backoff retries for dispatcher-issued remote Git
+	// operations. Zero values select production defaults.
+	GitRetry git.RemoteRetryOptions
 }
 
 // DefaultTaskDispatcher executes dispatched work on detached goroutines and reports every outcome
@@ -198,7 +228,7 @@ type DefaultTaskDispatcher struct {
 	// Two promotions of the same shared work ref must never overlap, even when they belong to
 	// different nodes/epochs or arrive through different wake paths.
 	refMu    sync.Mutex
-	refLocks map[string]*sync.Mutex
+	refLocks map[string]chan struct{}
 }
 
 // NewDefaultTaskDispatcher constructs a dispatcher bound to the given adapters.
@@ -206,24 +236,29 @@ func NewDefaultTaskDispatcher(opts TaskDispatcherOptions) *DefaultTaskDispatcher
 	if opts.Clock == nil {
 		opts.Clock = func() time.Time { return time.Now().UTC() }
 	}
-	return &DefaultTaskDispatcher{opts: opts, refLocks: make(map[string]*sync.Mutex)}
+	return &DefaultTaskDispatcher{opts: opts, refLocks: make(map[string]chan struct{})}
 }
 
-// lockRef takes the per-(repo, ref) execution lock and returns its release function.
-func (d *DefaultTaskDispatcher) lockRef(repoURL, ref string) func() {
+// lockRef takes the per-(repo, ref) execution lock while honoring ctx cancellation. It returns
+// an error when the overall operation budget expires before the lock is acquired.
+func (d *DefaultTaskDispatcher) lockRef(ctx context.Context, repoURL, ref string) (func(), error) {
 	if d == nil {
-		return func() {}
+		return func() {}, nil
 	}
 	key := gitx.NormalizeRepoURL(repoURL) + "\x00" + strings.TrimPrefix(ref, "refs/heads/")
 	d.refMu.Lock()
-	mu := d.refLocks[key]
-	if mu == nil {
-		mu = &sync.Mutex{}
-		d.refLocks[key] = mu
+	sem := d.refLocks[key]
+	if sem == nil {
+		sem = make(chan struct{}, 1)
+		d.refLocks[key] = sem
 	}
 	d.refMu.Unlock()
-	mu.Lock()
-	return mu.Unlock
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // Wait blocks until every dispatched task has reported its outcome. Production never waits; a test
@@ -250,9 +285,158 @@ func (d *DefaultTaskDispatcher) goAsync(ctx context.Context, fn func(context.Con
 	}()
 }
 
-// DispatchGitOp implements TaskDispatcher.
+type gitDispatchMetaKey struct{}
+
+// gitDeleteCancelKey identifies one pending Git operation that DeleteRun has canceled while
+// draining. The marker survives a run-level fence rollback until that exact dispatch settles.
+type gitDeleteCancelKey struct {
+	RunID    string
+	NodeAddr string
+	Kind     GitOpKind
+	Token    string
+}
+
+type gitDispatchCompletion struct {
+	once sync.Once
+	done chan struct{}
+	key  gitDeleteCancelKey
+}
+
+func (c *gitDispatchCompletion) complete() {
+	if c != nil {
+		c.once.Do(func() { close(c.done) })
+	}
+}
+
+type gitDispatchMeta struct {
+	completion *gitDispatchCompletion
+	claimed    atomic.Bool
+}
+
+func gitDispatchMetaFrom(ctx context.Context) *gitDispatchMeta {
+	if ctx == nil {
+		return nil
+	}
+	meta, _ := ctx.Value(gitDispatchMetaKey{}).(*gitDispatchMeta)
+	return meta
+}
+
+// gitDispatchRunTracker tracks the detached Git dispatches of one run so DeleteRun can cancel and
+// drain them before its final remote branch sweep.
+type gitDispatchRunTracker struct {
+	mu     sync.Mutex
+	active map[*gitDispatchCompletion]context.CancelFunc
+}
+
+func newGitDispatchRunTracker() *gitDispatchRunTracker {
+	return &gitDispatchRunTracker{active: make(map[*gitDispatchCompletion]context.CancelFunc)}
+}
+
+func (t *gitDispatchRunTracker) add(completion *gitDispatchCompletion, cancel context.CancelFunc) {
+	if t == nil || completion == nil {
+		return
+	}
+	t.mu.Lock()
+	if t.active == nil {
+		t.active = make(map[*gitDispatchCompletion]context.CancelFunc)
+	}
+	t.active[completion] = cancel
+	t.mu.Unlock()
+}
+
+func (t *gitDispatchRunTracker) remove(completion *gitDispatchCompletion) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	delete(t.active, completion)
+	t.mu.Unlock()
+}
+
+func (t *gitDispatchRunTracker) empty() bool {
+	if t == nil {
+		return true
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.active) == 0
+}
+
+type gitDispatchHandle struct {
+	cancel context.CancelFunc
+	done   <-chan struct{}
+	key    gitDeleteCancelKey
+}
+
+// cancelAndWait marks and cancels every tracked dispatch, then waits for each write and its
+// fenced callback to settle. beforeCancel runs after the snapshot and before cancellation so a
+// callback that races the cancel still observes its delete-cancellation marker. It returns
+// ctx.Err() if the drain budget expires with a write still outstanding.
+func (t *gitDispatchRunTracker) cancelAndWait(ctx context.Context, beforeCancel func([]gitDispatchHandle)) error {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	handles := make([]gitDispatchHandle, 0, len(t.active))
+	for completion, cancel := range t.active {
+		handles = append(handles, gitDispatchHandle{cancel: cancel, done: completion.done, key: completion.key})
+	}
+	t.mu.Unlock()
+	if beforeCancel != nil {
+		beforeCancel(handles)
+	}
+	for _, h := range handles {
+		if h.cancel != nil {
+			h.cancel()
+		}
+	}
+	for _, h := range handles {
+		select {
+		case <-h.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+// withTrackedGitDispatch prepares a detached, cancelable dispatch context carrying a completion
+// signal that fires once the dispatcher write and its fenced terminal callback have settled.
+func withTrackedGitDispatch(parent context.Context, key gitDeleteCancelKey) (context.Context, context.CancelFunc, *gitDispatchCompletion) {
+	completion := &gitDispatchCompletion{done: make(chan struct{}), key: key}
+	base := context.WithValue(context.WithoutCancel(parent), gitDispatchMetaKey{}, &gitDispatchMeta{completion: completion})
+	ctx, cancel := context.WithCancel(base)
+	return ctx, cancel, completion
+}
+
+func completeGitDispatch(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if meta, ok := ctx.Value(gitDispatchMetaKey{}).(*gitDispatchMeta); ok && meta != nil {
+		meta.completion.complete()
+	}
+}
+
+// DispatchGitOp implements TaskDispatcher. Tracked run dispatches arrive already detached from
+// the actor turn but explicitly cancelable by DeleteRun; ordinary callers keep legacy detach.
 func (d *DefaultTaskDispatcher) DispatchGitOp(ctx context.Context, req GitTaskRequest) {
-	d.goAsync(ctx, func(detached context.Context) { d.runGitOp(detached, req) })
+	if d == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dispatchCtx := context.WithoutCancel(ctx)
+	if meta := gitDispatchMetaFrom(ctx); meta != nil {
+		meta.claimed.Store(true)
+		dispatchCtx = ctx
+	}
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		d.runGitOp(dispatchCtx, req)
+	}()
 }
 
 // AfterStepAdmissionDispatcher is an optional TaskDispatcher extension that keeps a scheduling
@@ -377,66 +561,194 @@ func (d *DefaultTaskDispatcher) runGitOp(ctx context.Context, req GitTaskRequest
 		BaseSHA:    req.BaseSHA,
 		OccurredAt: d.opts.Clock(),
 	}
+	opCtx, cancelOp := d.gitOpContext(ctx, req.Deadline)
+	opCtx = git.WithRemoteAttemptTimeout(opCtx, d.gitAttemptTimeout())
+	defer cancelOp()
 	defer func() {
-		if d.opts.Callbacks == nil {
-			return
+		if d.opts.Callbacks != nil {
+			cbCtx, cbCancel := context.WithTimeout(context.WithoutCancel(opCtx), d.gitOpCallbackBudget(req.Deadline))
+			_, _ = d.opts.Callbacks.InvokeOnGitTaskResult(cbCtx, req.RunID, out)
+			cbCancel()
 		}
-		_, _ = d.opts.Callbacks.InvokeOnGitTaskResult(ctx, req.RunID, out)
+		completeGitDispatch(ctx)
 	}()
 
-	auth, err := d.resolveGitAuth(ctx, req)
+	auth, err := d.resolveGitAuth(opCtx, req)
 	if err != nil {
 		out.ErrorMessage = fmt.Sprintf("resolve git credential: %v", err)
 		return
 	}
-	stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-	defer cancel()
 	switch req.Kind {
 	case GitOpPublishWorkPromotion, GitOpReconcileWorkPromotion, GitOpPublishAnchor:
-		release := d.lockRef(req.RepoURL, req.Ref)
+		release, lockErr := d.lockRef(opCtx, req.RepoURL, req.Ref)
+		if lockErr != nil {
+			out.ErrorMessage = fmt.Sprintf("wait for ref lock %s: %v", req.Ref, lockErr)
+			return
+		}
 		defer release()
 	}
 	switch req.Kind {
 	case GitOpResolveRef, GitOpResolveInitialRef, GitOpResolveWorkCandidate:
-		if d.opts.GitAdapter == nil {
-			out.ErrorMessage = "git adapter is not configured"
-			return
-		}
-		sha, resolveErr := d.opts.GitAdapter.ResolveBranchSHA(stepCtx, req.RepoURL, req.Ref, auth)
-		if resolveErr != nil {
-			out.ErrorMessage = fmt.Sprintf("resolve %s@%s: %v", req.RepoURL, req.Ref, resolveErr)
-			return
-		}
-		if strings.TrimSpace(sha) == "" {
-			out.ErrorMessage = fmt.Sprintf("resolve %s@%s returned an empty commit", req.RepoURL, req.Ref)
-			return
-		}
-		out.ResolvedSHA = strings.TrimSpace(sha)
+		d.resolveGitRef(opCtx, req, auth, out)
 	case GitOpPublishAnchor, GitOpPublishWorkPromotion:
-		anchorer, ok := d.opts.GitAdapter.(anchorCapableGit)
-		if !ok {
-			out.ErrorMessage = fmt.Sprintf("git adapter %T cannot publish anchors or promotions", d.opts.GitAdapter)
-			return
-		}
-		if err := anchorer.AnchorBranchAtCommit(stepCtx, req.RepoURL, req.BaseSHA, req.Ref, req.ExpectedOldSHA, auth); err != nil {
-			out.ErrorMessage = fmt.Sprintf("publish %s at %s: %v", req.BaseSHA, req.Ref, err)
-			return
-		}
+		d.publishGitAnchor(opCtx, req, auth, out)
 	case GitOpReconcileWorkPromotion:
-		promoter, ok := d.opts.GitAdapter.(promotionCapableGit)
-		if !ok {
-			out.ErrorMessage = fmt.Sprintf("git adapter %T cannot reconcile work promotions", d.opts.GitAdapter)
-			return
-		}
-		tip, _, err := promoter.BranchContainsSHA(stepCtx, req.RepoURL, req.Ref, req.BaseSHA, auth)
-		if err != nil {
-			out.ErrorMessage = fmt.Sprintf("reconcile %s: %v", req.Ref, err)
-			return
-		}
-		out.ResolvedSHA = tip
+		d.reconcileGitPromotion(opCtx, req, auth, out)
 	default:
 		out.ErrorMessage = fmt.Sprintf("unsupported git op kind %q", req.Kind)
 	}
+}
+
+// gitOpContext derives the dispatcher operation context from the persisted absolute deadline,
+// including time spent before admission. The remaining duration is measured in the dispatcher's
+// clock domain so an injected test clock and the Go runtime timer domain never mix.
+func (d *DefaultTaskDispatcher) gitOpContext(ctx context.Context, deadline time.Time) (context.Context, context.CancelFunc) {
+	timeout := gitOpOperationBudget
+	if !deadline.IsZero() {
+		timeout = deadline.Sub(d.opts.Clock())
+		if timeout < 0 {
+			timeout = 0
+		}
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
+// gitOpCallbackBudget reserves a terminal callback window inside the actor's absolute lease.
+func (d *DefaultTaskDispatcher) gitOpCallbackBudget(deadline time.Time) time.Duration {
+	if deadline.IsZero() {
+		return gitOpCallbackMargin
+	}
+	remaining := deadline.Add(gitOpCallbackMargin).Sub(d.opts.Clock())
+	if remaining <= 0 {
+		return 0
+	}
+	if remaining > gitOpCallbackMargin {
+		return gitOpCallbackMargin
+	}
+	return remaining
+}
+
+// gitOpDeadline returns the absolute expiry stamped alongside a dispatch's PendingGitOpRecord.
+func gitOpDeadline(startedAt time.Time) time.Time {
+	if startedAt.IsZero() {
+		return time.Time{}
+	}
+	return startedAt.Add(gitOpOperationBudget)
+}
+
+// gitOpLeaseLive reports whether the persisted dispatch started at startedAt still owns its
+// dispatch token. The lease covers the operation budget plus the terminal callback margin.
+func gitOpLeaseLive(now, startedAt time.Time) bool {
+	if startedAt.IsZero() {
+		return false
+	}
+	return now.Sub(startedAt) < gitOpInFlightGrace
+}
+
+func (d *DefaultTaskDispatcher) adapterRetriesRemoteGit() bool {
+	retrier, ok := d.opts.GitAdapter.(interface{ RetriesRemoteGit() bool })
+	return ok && retrier.RetriesRemoteGit()
+}
+
+// gitAttemptTimeout is the per-command attempt timeout the dispatcher opts into for its remote
+// Git operations. A configured GitRetry.AttemptTimeout overrides the production default, which
+// lets tests exercise the opt-in chain without waiting 30 seconds per stalled transfer.
+func (d *DefaultTaskDispatcher) gitAttemptTimeout() time.Duration {
+	if d != nil && d.opts.GitRetry.AttemptTimeout > 0 {
+		return d.opts.GitRetry.AttemptTimeout
+	}
+	return gitOpAttemptTimeout
+}
+
+// retryRemoteGit runs one remote Git operation. Adapters that own their retry loop (CLIAdapter)
+// receive a single call under the dispatch's overall absolute deadline so their per-command
+// attempt progression and backoff index are never restarted by a wrapping dispatcher. Other
+// adapters are wrapped in the bounded dispatcher retry loop with a per-attempt step deadline.
+func (d *DefaultTaskDispatcher) retryRemoteGit(ctx context.Context, operation string, auth git.AuthConfig, fn func(context.Context) error) error {
+	if d.adapterRetriesRemoteGit() {
+		return fn(ctx)
+	}
+	return git.RetryRemoteGit(ctx, d.opts.GitRetry, operation, gitAuthSecrets(auth), func(attemptCtx context.Context) error {
+		stepTimeout := d.gitAttemptTimeout()
+		if deadline, ok := attemptCtx.Deadline(); ok {
+			if remaining := time.Until(deadline); remaining < stepTimeout {
+				stepTimeout = remaining
+			}
+		}
+		if stepTimeout <= 0 {
+			return context.DeadlineExceeded
+		}
+		stepCtx, cancel := context.WithTimeout(attemptCtx, stepTimeout)
+		defer cancel()
+		return fn(stepCtx)
+	})
+}
+
+// gitAuthSecrets lists the resolved credential plaintexts so retry logs can redact them.
+func gitAuthSecrets(auth git.AuthConfig) []string {
+	var secrets []string
+	if auth.TokenRef != nil && *auth.TokenRef != "" {
+		secrets = append(secrets, *auth.TokenRef)
+	}
+	if auth.SSHKeyRef != nil && *auth.SSHKeyRef != "" {
+		secrets = append(secrets, *auth.SSHKeyRef)
+	}
+	return secrets
+}
+
+func (d *DefaultTaskDispatcher) resolveGitRef(ctx context.Context, req GitTaskRequest, auth git.AuthConfig, out *GitTaskResultReq) {
+	if d.opts.GitAdapter == nil {
+		out.ErrorMessage = "git adapter is not configured"
+		return
+	}
+	var sha string
+	err := d.retryRemoteGit(ctx, "resolve_ref", auth, func(attemptCtx context.Context) error {
+		var resolveErr error
+		sha, resolveErr = d.opts.GitAdapter.ResolveBranchSHA(attemptCtx, req.RepoURL, req.Ref, auth)
+		return resolveErr
+	})
+	if err != nil {
+		out.ErrorMessage = fmt.Sprintf("resolve %s@%s: %v", req.RepoURL, req.Ref, err)
+		return
+	}
+	if strings.TrimSpace(sha) == "" {
+		out.ErrorMessage = fmt.Sprintf("resolve %s@%s returned an empty commit", req.RepoURL, req.Ref)
+		return
+	}
+	out.ResolvedSHA = strings.TrimSpace(sha)
+}
+
+func (d *DefaultTaskDispatcher) publishGitAnchor(ctx context.Context, req GitTaskRequest, auth git.AuthConfig, out *GitTaskResultReq) {
+	anchorer, ok := d.opts.GitAdapter.(anchorCapableGit)
+	if !ok {
+		out.ErrorMessage = fmt.Sprintf("git adapter %T cannot publish anchors or promotions", d.opts.GitAdapter)
+		return
+	}
+	err := d.retryRemoteGit(ctx, "publish_anchor", auth, func(attemptCtx context.Context) error {
+		return anchorer.AnchorBranchAtCommit(attemptCtx, req.RepoURL, req.BaseSHA, req.Ref, req.ExpectedOldSHA, auth)
+	})
+	if err != nil {
+		out.ErrorMessage = fmt.Sprintf("publish %s at %s: %v", req.BaseSHA, req.Ref, err)
+	}
+}
+
+func (d *DefaultTaskDispatcher) reconcileGitPromotion(ctx context.Context, req GitTaskRequest, auth git.AuthConfig, out *GitTaskResultReq) {
+	promoter, ok := d.opts.GitAdapter.(promotionCapableGit)
+	if !ok {
+		out.ErrorMessage = fmt.Sprintf("git adapter %T cannot reconcile work promotions", d.opts.GitAdapter)
+		return
+	}
+	var tip string
+	err := d.retryRemoteGit(ctx, "reconcile_work_promotion", auth, func(attemptCtx context.Context) error {
+		var containsErr error
+		tip, _, containsErr = promoter.BranchContainsSHA(attemptCtx, req.RepoURL, req.Ref, req.BaseSHA, auth)
+		return containsErr
+	})
+	if err != nil {
+		out.ErrorMessage = fmt.Sprintf("reconcile %s: %v", req.Ref, err)
+		return
+	}
+	out.ResolvedSHA = tip
 }
 
 // resolveGitAuth decrypts the configured credential keys in this goroutine only. The plaintext
@@ -447,7 +759,7 @@ func (d *DefaultTaskDispatcher) resolveGitAuth(ctx context.Context, req GitTaskR
 	if len(keys) == 0 || d.opts.ConfigManager == nil {
 		return auth, nil
 	}
-	stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+	stepCtx, cancel := context.WithTimeout(ctx, protocol.DefaultStepRPCTimeout)
 	defer cancel()
 	resp, err := d.opts.ConfigManager.ResolveForNode(stepCtx, &actorcfg.ResolveForNodeReq{
 		RunID:        req.RunID,
@@ -497,9 +809,12 @@ func (a *RunActor) queueGitTaskLocked(
 	if st == nil || rec == nil || res == nil {
 		return false
 	}
+	if a.isGitDeletionFencedLocked(st.RunID) || st.Status == RunStatusDeleting || st.Status == RunStatusDeleted {
+		return false
+	}
 	now := a.opts.Clock()
 	if op := rec.PendingGitOp; op != nil && op.Kind == kind && op.RepoURL == repoURL && op.Ref == ref &&
-		op.BaseSHA == baseSHA && now.Sub(op.StartedAt) < gitOpInFlightGrace {
+		op.BaseSHA == baseSHA && gitOpLeaseLive(now, op.StartedAt) {
 		return true
 	}
 	token := uuid.NewString()
@@ -528,6 +843,7 @@ func (a *RunActor) queueGitTaskLocked(
 		expectedOldSHA: expectedOldSHA,
 		tokenRef:       tokenRef,
 		sshKeyRef:      sshKeyRef,
+		startedAt:      now,
 	})
 	res.mutated = true
 	return true
@@ -535,12 +851,20 @@ func (a *RunActor) queueGitTaskLocked(
 
 // dispatchGitTasks hands every queued Git operation to the dispatcher. Legacy (nil dispatcher) mode
 // never queues one: the synchronous path resolved the ref and published the anchor inside the turn.
+// Each dispatch carries a tracked, cancelable context so DeleteRun can cancel and drain its writes
+// before sweeping remote branches.
 func (a *RunActor) dispatchGitTasks(ctx context.Context, tasks []gitTaskAction) {
-	if a.opts.TaskDispatcher == nil {
+	if a.opts.TaskDispatcher == nil || len(tasks) == 0 {
 		return
 	}
 	for _, task := range tasks {
-		a.opts.TaskDispatcher.DispatchGitOp(ctx, GitTaskRequest{
+		key := gitDeleteCancelKey{RunID: task.runID, NodeAddr: task.nodeAddr, Kind: task.kind, Token: task.token}
+		dispatchCtx, cancel, completion := withTrackedGitDispatch(ctx, key)
+		if !a.registerGitDispatch(task.runID, completion, cancel) {
+			cancel()
+			continue
+		}
+		a.opts.TaskDispatcher.DispatchGitOp(dispatchCtx, GitTaskRequest{
 			RunID:          task.runID,
 			Namespace:      task.namespace,
 			RunOverrides:   task.runOverrides,
@@ -553,8 +877,171 @@ func (a *RunActor) dispatchGitTasks(ctx context.Context, tasks []gitTaskAction) 
 			ExpectedOldSHA: task.expectedOldSHA,
 			TokenRef:       task.tokenRef,
 			SSHKeyRef:      task.sshKeyRef,
+			Deadline:       gitOpDeadline(task.startedAt),
 		})
+		meta := gitDispatchMetaFrom(dispatchCtx)
+		if meta == nil || !meta.claimed.Load() {
+			completeGitDispatch(dispatchCtx)
+			cancel()
+			a.releaseGitDispatch(task.runID, completion)
+			continue
+		}
+		go func(runID string, completion *gitDispatchCompletion) {
+			<-completion.done
+			a.releaseGitDispatch(runID, completion)
+		}(task.runID, completion)
 	}
+}
+
+// beginGitDeletionLocked fences new Git dispatch admission for runID once deletion begins.
+// Caller holds a.mu.
+func (a *RunActor) beginGitDeletionLocked(runID string) {
+	if strings.TrimSpace(runID) == "" {
+		return
+	}
+	if a.deletingGitRuns == nil {
+		a.deletingGitRuns = make(map[string]struct{})
+	}
+	a.deletingGitRuns[runID] = struct{}{}
+}
+
+// isGitDeletionFencedLocked reports whether deletion has begun for runID. Caller holds a.mu.
+func (a *RunActor) isGitDeletionFencedLocked(runID string) bool {
+	if a.deletingGitRuns == nil {
+		return false
+	}
+	_, ok := a.deletingGitRuns[runID]
+	return ok
+}
+
+// clearGitDeletionFence marks the run permanently closed to Git admission once fully deleted.
+// The fence entry stays for DELETED runs so stale queued actions can never start a write after
+// the final sweep; only the tracker map entry is pruned (and only when no write remains).
+func (a *RunActor) clearGitDeletionFence(runID string) {
+	a.mu.Lock()
+	a.beginGitDeletionLocked(runID)
+	if tracker := a.gitDispatchTrackers[runID]; tracker == nil || tracker.empty() {
+		delete(a.gitDispatchTrackers, runID)
+	}
+	a.mu.Unlock()
+}
+
+// rollbackGitDeletionFenceIfRunning rolls the fence back only while the run still has a RUNNING
+// state, so a NoWait or reminder retry parked in DELETING keeps admission closed.
+func (a *RunActor) rollbackGitDeletionFenceIfRunning(ctx context.Context, runID string) {
+	if strings.TrimSpace(runID) == "" {
+		return
+	}
+	fenceCtx, cancel := context.WithTimeout(ctx, deleteFenceRollbackTimeout)
+	defer cancel()
+	a.mu.Lock()
+	st, exists, err := a.loadStateLocked(fenceCtx)
+	rolledBack := false
+	if err == nil && exists && st.Status == RunStatusRunning {
+		delete(a.deletingGitRuns, runID)
+		rolledBack = true
+	}
+	a.mu.Unlock()
+	if rolledBack {
+		// The failed delete left the run runnable: let reconciliation replan any canceled Git
+		// operation that the deletion drain cleared.
+		a.wakeReconcileAsync(context.WithoutCancel(ctx), "delete_fence_rollback")
+	}
+}
+
+// registerGitDispatch records one tracked dispatch unless deletion has already fenced the run.
+func (a *RunActor) registerGitDispatch(runID string, completion *gitDispatchCompletion, cancel context.CancelFunc) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.isGitDeletionFencedLocked(runID) {
+		return false
+	}
+	if a.gitDispatchTrackers == nil {
+		a.gitDispatchTrackers = make(map[string]*gitDispatchRunTracker)
+	}
+	tracker := a.gitDispatchTrackers[runID]
+	if tracker == nil {
+		tracker = newGitDispatchRunTracker()
+		a.gitDispatchTrackers[runID] = tracker
+	}
+	tracker.add(completion, cancel)
+	return true
+}
+
+func (a *RunActor) releaseGitDispatch(runID string, completion *gitDispatchCompletion) {
+	a.mu.Lock()
+	if completion != nil {
+		a.clearGitDeleteCanceledLocked(completion.key)
+	}
+	tracker := a.gitDispatchTrackers[runID]
+	if tracker != nil {
+		tracker.remove(completion)
+		if tracker.empty() {
+			delete(a.gitDispatchTrackers, runID)
+		}
+	}
+	a.mu.Unlock()
+}
+
+// markGitDeleteCanceledLocked records that the exact pending Git token is being canceled by
+// deletion. The marker outlives a run-level fence rollback until that dispatch settles.
+func (a *RunActor) markGitDeleteCanceledLocked(key gitDeleteCancelKey) {
+	if strings.TrimSpace(key.RunID) == "" || strings.TrimSpace(key.Token) == "" {
+		return
+	}
+	if a.deleteCanceledGitOps == nil {
+		a.deleteCanceledGitOps = make(map[gitDeleteCancelKey]struct{})
+	}
+	a.deleteCanceledGitOps[key] = struct{}{}
+}
+
+func (a *RunActor) isGitDeleteCanceledLocked(key gitDeleteCancelKey) bool {
+	_, ok := a.deleteCanceledGitOps[key]
+	return ok
+}
+
+func (a *RunActor) clearGitDeleteCanceledLocked(key gitDeleteCancelKey) {
+	delete(a.deleteCanceledGitOps, key)
+}
+
+// waitGitDispatchesSettled cancels and drains every dispatched Git write of runID before the
+// delete sweep. It must be called without a.mu held. The tracker entry is retained until the
+// writes actually settle, so a repeated delete after a timed-out drain still has to wait instead
+// of sweeping or reporting success ahead of an outstanding write.
+func (a *RunActor) waitGitDispatchesSettled(ctx context.Context, runID string) error {
+	a.mu.Lock()
+	tracker := a.gitDispatchTrackers[runID]
+	a.mu.Unlock()
+	if tracker == nil {
+		return nil
+	}
+	drainTimeout := gitOpCancelDrainTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining < drainTimeout {
+			drainTimeout = remaining
+		}
+	}
+	if drainTimeout < 0 {
+		drainTimeout = 0
+	}
+	drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainTimeout)
+	defer cancel()
+	markCanceled := func(handles []gitDispatchHandle) {
+		a.mu.Lock()
+		for _, h := range handles {
+			a.markGitDeleteCanceledLocked(h.key)
+		}
+		a.mu.Unlock()
+	}
+	if err := tracker.cancelAndWait(drainCtx, markCanceled); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	if current := a.gitDispatchTrackers[runID]; current == tracker && tracker.empty() {
+		delete(a.gitDispatchTrackers, runID)
+	}
+	a.mu.Unlock()
+	return nil
 }
 
 // OnGitTaskResult folds one dispatched Git outcome into the run state. It is the only writer of
@@ -574,6 +1061,16 @@ func (a *RunActor) OnGitTaskResult(ctx context.Context, req *GitTaskResultReq) (
 	if badResp != nil {
 		a.mu.Unlock()
 		return badResp, nil
+	}
+	key := gitDeleteCancelKey{RunID: st.RunID, NodeAddr: req.NodeAddr, Kind: req.Kind, Token: req.Token}
+	fenced := a.isGitDeletionFencedLocked(st.RunID)
+	deleteCanceled := a.isGitDeleteCanceledLocked(key)
+	if fenced || deleteCanceled {
+		// DeleteRun is canceling and draining this dispatch while the run is still RUNNING.
+		// Settle the suspended operation without letting a canceled attempt mutate the run to
+		// FAILED or unregister reconciliation. Even after a rolled-back sync fence, the retained
+		// token marker settles the late callback and wakes the planner to issue a fresh operation.
+		return a.settleCanceledGitTaskLocked(ctx, st, rec, fenced, deleteCanceled)
 	}
 	rec.PendingGitOp = nil
 	if req.ErrorMessage != "" {
@@ -595,6 +1092,25 @@ func (a *RunActor) OnGitTaskResult(ctx context.Context, req *GitTaskResultReq) (
 	return &GitTaskResultResp{Accepted: true, RunStatus: runStatus, NodeStatus: nodeStatus}, nil
 }
 
+// settleCanceledGitTaskLocked settles a Git callback canceled by deletion without mutating the
+// runnable state. Caller holds a.mu; it unlocks before waking reconciliation.
+func (a *RunActor) settleCanceledGitTaskLocked(
+	ctx context.Context, st persistedRunState, rec *nodeStateRecord, fenced, deleteCanceled bool,
+) (*GitTaskResultResp, error) {
+	rec.PendingGitOp = nil
+	if err := a.saveStateLocked(ctx, st); err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	nodeStatus := rec.Status
+	runStatus := st.Status
+	a.mu.Unlock()
+	if deleteCanceled && !fenced {
+		a.wakeReconcileAsync(ctx, "git_delete_cancel_settled")
+	}
+	return &GitTaskResultResp{Accepted: true, RunStatus: runStatus, NodeStatus: nodeStatus}, nil
+}
+
 // loadGitTaskTargetLocked validates the run/node/pending-operation fence. Caller holds a.mu.
 func (a *RunActor) loadGitTaskTargetLocked(ctx context.Context, req *GitTaskResultReq) (persistedRunState, *nodeStateRecord, PendingGitOpRecord, *GitTaskResultResp, error) {
 	stale := func(status RunStatus) *GitTaskResultResp {
@@ -607,7 +1123,8 @@ func (a *RunActor) loadGitTaskTargetLocked(ctx context.Context, req *GitTaskResu
 	if !exists {
 		return persistedRunState{}, nil, PendingGitOpRecord{}, &GitTaskResultResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
 	}
-	if (isTerminalRunStatus(st.Status) && !hasPendingForceAccept(st)) || st.Status == RunStatusDeleted {
+	if st.Status == RunStatusDeleting || st.Status == RunStatusDeleted ||
+		(isTerminalRunStatus(st.Status) && !hasPendingForceAccept(st)) {
 		return st, nil, PendingGitOpRecord{}, stale(st.Status), nil
 	}
 	rec := st.Nodes[req.NodeAddr]

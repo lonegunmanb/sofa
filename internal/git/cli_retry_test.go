@@ -193,9 +193,9 @@ func TestCLIAdapterRemoteGitDefaultRetryBudget(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, 4, attempts)
 	require.Len(t, sleeps, 3)
-	for _, d := range sleeps {
-		assert.Greater(t, d, time.Duration(0))
-		assert.LessOrEqual(t, d, 12*time.Second)
+	for i, base := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second} {
+		assert.GreaterOrEqual(t, sleeps[i], base/2)
+		assert.LessOrEqual(t, sleeps[i], base)
 	}
 }
 

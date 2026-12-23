@@ -123,7 +123,7 @@ func TestIssue158ForceSucceedAsyncStaysPendingUntilWorkRefConfirmed(t *testing.T
 
 	// The retry reconciles the abandoned in-flight lease; confirming the remote does not
 	// hold the checkpoint SHA schedules a fresh publish that can then succeed.
-	h.clock.Advance(36 * time.Second)
+	h.clock.Advance(run.GitOpInFlightGrace + time.Second)
 	h.pumpAsync(t, "force_succeed_retry")
 	reconciles := promotionTasksOfKind(disp.gitTasks(), run.GitOpReconcileWorkPromotion)
 	require.Len(t, reconciles, 1)

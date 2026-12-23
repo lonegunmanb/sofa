@@ -411,7 +411,7 @@ func (a *RunActor) reconcileInFlightPromotionLocked(
 	async bool,
 	res *reconcilePlanResult,
 ) error {
-	if now.Sub(promo.StartedAt) < gitOpInFlightGrace {
+	if gitOpLeaseLive(now, promo.StartedAt) {
 		st.WorkPromotions[key] = promo
 		return nil
 	}
@@ -422,6 +422,9 @@ func (a *RunActor) reconcileInFlightPromotionLocked(
 		if a.queueGitTaskLocked(st, rec, GitOpReconcileWorkPromotion, repoURL, targetRef,
 			promo.InFlightSHA, "", tokenRef, sshKeyRef, res) {
 			promo.StartedAt = now
+			if op := rec.PendingGitOp; op != nil && op.Kind == GitOpReconcileWorkPromotion && !op.StartedAt.IsZero() {
+				promo.StartedAt = op.StartedAt
+			}
 			st.WorkPromotions[key] = promo
 			res.mutated = true
 		}
@@ -472,6 +475,11 @@ func (a *RunActor) launchWorkPromotionLocked(
 	if async {
 		a.queueGitTaskLocked(st, rec, GitOpPublishWorkPromotion, repoURL, targetRef, desired,
 			expectedOld, tokenRef, sshKeyRef, res)
+		if op := rec.PendingGitOp; op != nil && op.Kind == GitOpPublishWorkPromotion &&
+			op.RepoURL == repoURL && op.Ref == targetRef && !op.StartedAt.IsZero() {
+			promo.StartedAt = op.StartedAt
+			st.WorkPromotions[key] = promo
+		}
 		return nil
 	}
 	res.promotions = append(res.promotions, workPromotionAction{

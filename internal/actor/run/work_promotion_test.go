@@ -76,7 +76,7 @@ func TestRunActor_WorkPromotionSerializesAndReconcilesLostCallback(t *testing.T)
 
 	// A lost callback: the push landed on the remote but its result never reached the actor.
 	h.gitAdapter.setBranchSHA(repo, workRef, shaBase)
-	h.clock.Advance(36 * time.Second)
+	h.clock.Advance(run.GitOpInFlightGrace + time.Second)
 	h.pumpAsync(t, "work_promotion_retry")
 
 	reconciles := promotionTasksOfKind(disp.gitTasks(), run.GitOpReconcileWorkPromotion)

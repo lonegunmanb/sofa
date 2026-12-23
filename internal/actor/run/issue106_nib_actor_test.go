@@ -301,7 +301,7 @@ func TestIssue106NibWorkerPromotionFailureBlocksSuccessAndDownstream(t *testing.
 	assert.NotEmpty(t, promo.LastError)
 
 	h.gitAdapter.setBranchSHA(issue106RepoURL, workRef, shaBase)
-	h.clock.Advance(36 * time.Second)
+	h.clock.Advance(run.GitOpInFlightGrace + time.Second)
 	require.Eventually(t, func() bool {
 		h.pumpAsync(t, "issue106_promotion_reconcile")
 		return len(promotionTasksOfKind(disp.gitTasks(), run.GitOpReconcileWorkPromotion)) == 1
@@ -349,7 +349,7 @@ func TestIssue106NibWorkerLostPromotionCallbackReconcilesRemoteTip(t *testing.T)
 	require.Len(t, promotionTasksOfKind(disp.gitTasks(), run.GitOpPublishWorkPromotion), 1)
 
 	h.gitAdapter.setBranchSHA(issue106RepoURL, workRef, shaBase)
-	h.clock.Advance(36 * time.Second)
+	h.clock.Advance(run.GitOpInFlightGrace + time.Second)
 	require.Eventually(t, func() bool {
 		h.pumpAsync(t, "issue106_lost_promotion_reconcile")
 		return len(promotionTasksOfKind(disp.gitTasks(), run.GitOpReconcileWorkPromotion)) == 1
@@ -397,7 +397,7 @@ func TestIssue106NibWorkerFailedPromotionReconcilePreservesInFlight(t *testing.T
 	require.Len(t, promotionTasksOfKind(disp.gitTasks(), run.GitOpPublishWorkPromotion), 1)
 
 	h.gitAdapter.setBranchSHA(issue106RepoURL, workRef, shaBase)
-	h.clock.Advance(36 * time.Second)
+	h.clock.Advance(run.GitOpInFlightGrace + time.Second)
 	require.Eventually(t, func() bool {
 		h.pumpAsync(t, "issue106_lost_promotion_reconcile")
 		return len(promotionTasksOfKind(disp.gitTasks(), run.GitOpReconcileWorkPromotion)) == 1
@@ -429,7 +429,7 @@ func TestIssue106NibWorkerFailedPromotionReconcilePreservesInFlight(t *testing.T
 	assert.NotEmpty(t, promo.LastError)
 	assert.Equal(t, 1, nibFake.submittedCount())
 
-	h.clock.Advance(36 * time.Second)
+	h.clock.Advance(run.GitOpInFlightGrace + time.Second)
 	require.Eventually(t, func() bool {
 		h.pumpAsync(t, "issue106_reconcile_retry")
 		return len(promotionTasksOfKind(disp.gitTasks(), run.GitOpReconcileWorkPromotion)) == 2
@@ -872,7 +872,7 @@ func TestIssue106SyncPromotionFailureRemainsRetryable(t *testing.T) {
 	assert.False(t, anchored, "the failed push must not confirm the shared work ref")
 	assert.Equal(t, 1, nibFake.submittedCount(), "a failed promotion must not dispatch downstream worker.w2")
 
-	h.clock.Advance(36 * time.Second)
+	h.clock.Advance(run.GitOpInFlightGrace + time.Second)
 	resp, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "issue106_sync_promotion_retry"})
 	require.NoError(t, err)
 	assert.Equal(t, run.RunStatusRunning, resp.Status)
@@ -934,7 +934,7 @@ func TestIssue106SyncPrivatePromotionRecoversWithResolvedCredentials(t *testing.
 	assert.Equal(t, 1, nibFake.submittedCount(),
 		"a failed private promotion must not dispatch downstream worker.w2")
 
-	h.clock.Advance(36 * time.Second)
+	h.clock.Advance(run.GitOpInFlightGrace + time.Second)
 	resp, err = h.runActor.Reconcile(
 		h.ctx, &run.ReconcileReq{Reason: "issue106_private_promotion_retry"})
 	require.NoError(t, err)
@@ -1032,7 +1032,7 @@ func TestIssue106SyncLostPromotionReconcilesRemoteTipBeforeRetry(t *testing.T) {
 
 				mainKey := gitx.NormalizeRepoURL(issue106RepoURL) + "\x00" + workRef
 				siblingKey := gitx.NormalizeRepoURL(otherRepo) + "\x00" + workRef
-				startedAt := h.clock.Now().Add(-36 * time.Second)
+				startedAt := h.clock.Now().Add(-(run.GitOpInFlightGrace + time.Second))
 				sibling := issue106PersistedPromotion{
 					RepoURL:       otherRepo,
 					TargetRef:     workRef,
@@ -1110,7 +1110,7 @@ func TestIssue106SyncLostPromotionReconcilesRemoteTipBeforeRetry(t *testing.T) {
 					"a sibling repo with the same target ref must remain unchanged")
 			}
 
-			h.clock.Advance(36 * time.Second)
+			h.clock.Advance(run.GitOpInFlightGrace + time.Second)
 			h.pumpReconcile(t)
 
 			rec = issue106ReadPersistedNode(t, h, "worker.w1")

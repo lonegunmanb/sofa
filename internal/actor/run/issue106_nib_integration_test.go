@@ -301,7 +301,7 @@ func TestIssue106_BareRepoNibWorkerPromotionFailureBlocksDownstream(t *testing.T
 	assert.False(t, issue106RefExists(t, bareDir, "refs/heads/"+workRefA),
 		"within the in-flight grace window no replacement push may run")
 
-	h.clock.Advance(36 * time.Second)
+	h.clock.Advance(run.GitOpInFlightGrace + time.Second)
 	require.Eventually(t, func() bool {
 		pump("issue106-fail-recover")
 		return nibFake.submittedCount() == 2

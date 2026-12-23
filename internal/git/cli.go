@@ -457,6 +457,12 @@ func (a *CLIAdapter) runGit(ctx context.Context, workDir string, env []string, s
 	if errors.As(runErr, &exitErr) {
 		exitCode = exitErr.ExitCode()
 	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if detail := strings.TrimSpace(stderrStr); detail != "" {
+			return stdoutStr, stderrStr, exitCode, fmt.Errorf("git %s: %w (%s)", args[0], ctxErr, detail)
+		}
+		return stdoutStr, stderrStr, exitCode, fmt.Errorf("git %s: %w", args[0], ctxErr)
+	}
 	errMsg := redactSecrets(runErr.Error(), secrets)
 	if detail := strings.TrimSpace(stderrStr); detail != "" {
 		return stdoutStr, stderrStr, exitCode, fmt.Errorf("git %s: %s (%s)", args[0], errMsg, detail)

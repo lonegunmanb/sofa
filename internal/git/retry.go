@@ -2,6 +2,7 @@ package git
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"math/rand/v2"
 	"strings"
@@ -17,8 +18,9 @@ const (
 // RemoteRetryOptions bounds the retry loop around remote-network Git operations.
 //
 // A zero value is the production default: 4 total attempts, a 1s initial exponential backoff
-// capped at 12s, and half-to-full random jitter. Tests inject Sleep (and usually Jitter) so they
-// exercise the retry state machine without real waiting.
+// capped at 12s, half-to-full random jitter, and no per-attempt timeout (the caller's context
+// governs). Tests inject Sleep (and usually Jitter) so they exercise the retry state machine
+// without real waiting.
 type RemoteRetryOptions struct {
 	// MaxAttempts is the total number of tries, including the first. Values <= 0 default to 4.
 	MaxAttempts int
@@ -26,11 +28,18 @@ type RemoteRetryOptions struct {
 	InitialBackoff time.Duration
 	// MaxBackoff caps the exponential delay before jitter. Values <= 0 default to 12s.
 	MaxBackoff time.Duration
+	// AttemptTimeout bounds one attempt when positive. Values <= 0 apply no per-attempt timeout;
+	// the caller context governs unless WithRemoteAttemptTimeout supplies an opt-in bound.
+	AttemptTimeout time.Duration
 	// Sleep waits for delay while honoring ctx cancellation. Nil uses a real ctx-aware timer.
 	Sleep func(ctx context.Context, delay time.Duration) error
 	// Jitter maps the capped exponential delay to the actual wait. Nil uses half-to-full jitter.
 	Jitter func(delay time.Duration) time.Duration
 }
+
+// RetriesRemoteGit reports that CLIAdapter remote calls already run their own transient-command
+// retry loop, so a wrapping dispatcher must not restart an exhausted ordinary-transient burst.
+func (a *CLIAdapter) RetriesRemoteGit() bool { return true }
 
 // transientRemoteGitErrorPatterns is the explicit, case-insensitive allowlist of transport and
 // server failures that are worth retrying. Deterministic local/CAS/auth failures deliberately do
@@ -39,24 +48,25 @@ var transientRemoteGitErrorPatterns = []string{
 	// SSH / transport.
 	"connection closed by",
 	"connection reset by peer",
+	"connection refused",
 	"broken pipe",
 	"kex_exchange_identification",
 	"ssh_exchange_identification",
 	"connection timed out",
 	"operation timed out",
 	"could not resolve host",
+	"dns lookup failed",
 	"temporary failure in name resolution",
 	"network is unreachable",
 	"early eof",
 	"unexpected disconnect while reading sideband packet",
 	"the remote end hung up unexpectedly",
+	// libcurl connect failures (Git's HTTPS transport reports TCP refusals this way).
+	"failed to connect to",
+	"could not connect to server",
+	"couldn't connect to server",
 	// HTTPS / server.
-	"http 500",
-	"http 502",
-	"http 503",
-	"http 504",
-	"the requested url returned error: 50",
-	"unable to access",
+	"too many requests",
 	"tls handshake timeout",
 	"ssl_connect",
 }
@@ -76,21 +86,71 @@ var nonRetryableRemoteGitErrorPatterns = []string{
 	"the requested url returned error: 401",
 	"the requested url returned error: 403",
 	"the requested url returned error: 404",
+	"host key verification failed",
+	"url using bad/illegal format",
 }
 
-// isTransientRemoteGitError reports whether err is a retryable remote-network failure. A hard
-// deterministic rejection always wins over a transient phrase in the same output.
-func isTransientRemoteGitError(err error) bool {
-	if err == nil {
-		return false
-	}
-	text := strings.ToLower(err.Error())
-	for _, pattern := range nonRetryableRemoteGitErrorPatterns {
-		if strings.Contains(text, pattern) {
-			return false
+func isRetryableHTTPStatus(code int) bool {
+	return code == 408 || code == 425 || code == 429 || (code >= 500 && code <= 599)
+}
+
+func scanHTTPStatusAfter(text, marker string) []int {
+	var codes []int
+	for offset := 0; offset < len(text); {
+		idx := strings.Index(text[offset:], marker)
+		if idx < 0 {
+			break
 		}
+		pos := offset + idx + len(marker)
+		for pos < len(text) && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == ':' || text[pos] == '=') {
+			pos++
+		}
+		if pos+3 <= len(text) && text[pos] >= '4' && text[pos] <= '5' &&
+			text[pos+1] >= '0' && text[pos+1] <= '9' && text[pos+2] >= '0' && text[pos+2] <= '9' &&
+			(pos+3 == len(text) || text[pos+3] < '0' || text[pos+3] > '9') {
+			code := int(text[pos]-'0')*100 + int(text[pos+1]-'0')*10 + int(text[pos+2]-'0')
+			codes = append(codes, code)
+		}
+		offset = pos
 	}
-	for _, pattern := range transientRemoteGitErrorPatterns {
+	return codes
+}
+
+func explicitHTTPStatusCodes(text string) []int {
+	var codes []int
+	for _, marker := range []string{"http", "returned error:", "status code:", "status:"} {
+		codes = append(codes, scanHTTPStatusAfter(text, marker)...)
+	}
+	return codes
+}
+
+// stripQuotedDiagnostic removes quoted URLs and identifiers (for example a repository path named
+// "non-fast-forward-demo.git") so rejection markers are matched only in Git's own diagnostic
+// fields, never inside a quoted remote location.
+func stripQuotedDiagnostic(text string) string {
+	var b strings.Builder
+	b.Grow(len(text))
+	var quote byte
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+				b.WriteByte(' ')
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func hasAnyPattern(text string, patterns []string) bool {
+	for _, pattern := range patterns {
 		if strings.Contains(text, pattern) {
 			return true
 		}
@@ -98,11 +158,48 @@ func isTransientRemoteGitError(err error) bool {
 	return false
 }
 
-func (a *CLIAdapter) remoteRetryConfig() RemoteRetryOptions {
-	var opts RemoteRetryOptions
-	if a != nil {
-		opts = a.remoteRetry
+// isTransientRemoteGitError reports whether err is a retryable remote-network failure. Explicit
+// HTTP status codes are classified before fallbacks, permanent rejection markers are matched
+// outside quoted repository locations, and a context deadline is treated as a per-attempt timeout.
+func isTransientRemoteGitError(err error) bool {
+	if err == nil {
+		return false
 	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	text := strings.ToLower(err.Error())
+	sanitized := stripQuotedDiagnostic(text)
+	if codes := explicitHTTPStatusCodes(sanitized); len(codes) > 0 {
+		for _, code := range codes {
+			if !isRetryableHTTPStatus(code) {
+				return false
+			}
+		}
+		return !hasAnyPattern(sanitized, nonRetryableRemoteGitErrorPatterns)
+	}
+	if hasAnyPattern(sanitized, nonRetryableRemoteGitErrorPatterns) {
+		return false
+	}
+	return hasAnyPattern(sanitized, transientRemoteGitErrorPatterns)
+}
+
+// retryableRemoteGitError reports whether err may be retried while parentCtx is still live.
+// Parent cancellation or deadline always stops the loop and surfaces the parent's cause.
+func retryableRemoteGitError(parentCtx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if parentCtx != nil && parentCtx.Err() != nil {
+		return false
+	}
+	return isTransientRemoteGitError(err)
+}
+
+func resolveRemoteRetry(opts RemoteRetryOptions) RemoteRetryOptions {
 	if opts.MaxAttempts <= 0 {
 		opts.MaxAttempts = defaultRemoteRetryMaxAttempts
 	}
@@ -114,6 +211,9 @@ func (a *CLIAdapter) remoteRetryConfig() RemoteRetryOptions {
 	}
 	if opts.MaxBackoff < opts.InitialBackoff {
 		opts.MaxBackoff = opts.InitialBackoff
+	}
+	if opts.AttemptTimeout < 0 {
+		opts.AttemptTimeout = 0
 	}
 	if opts.Sleep == nil {
 		opts.Sleep = sleepWithContext
@@ -178,50 +278,112 @@ func remoteRetryBackoff(opts RemoteRetryOptions, attempt int) time.Duration {
 	return opts.Jitter(delay)
 }
 
-// runRemoteGit is the retry boundary for remote-network Git operations (ls-remote, fetch, push).
-// Local repository/usage commands stay on runGit and are never retried.
+type remoteAttemptTimeoutKey struct{}
+
+// WithRemoteAttemptTimeout opts ctx into a per-attempt timeout for remote Git retry loops that do
+// not set an explicit RemoteRetryOptions.AttemptTimeout. A nil ctx or a non-positive timeout
+// returns ctx unchanged. Callers with longer parent budgets (such as workspace checkouts) keep
+// the caller context as-is unless they opt in.
+func WithRemoteAttemptTimeout(ctx context.Context, timeout time.Duration) context.Context {
+	if ctx == nil || timeout <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, remoteAttemptTimeoutKey{}, timeout)
+}
+
+func remoteAttemptTimeoutFromContext(ctx context.Context) time.Duration {
+	if ctx == nil {
+		return 0
+	}
+	timeout, _ := ctx.Value(remoteAttemptTimeoutKey{}).(time.Duration)
+	if timeout <= 0 {
+		return 0
+	}
+	return timeout
+}
+
+// RetryRemoteGit runs fn with bounded exponential backoff and jitter, retrying only transient
+// remote-network failures (including a per-attempt context.DeadlineExceeded while ctx is live).
+// A permanent error or parent context cancellation returns immediately without sleeping. When an
+// explicit AttemptTimeout or WithRemoteAttemptTimeout opt-in is positive, each attempt receives a
+// derived context bounded by it; otherwise fn receives the caller's ctx unchanged. The parent ctx
+// stays live so a timed-out attempt can be retried while a canceled parent stops the loop.
+func RetryRemoteGit(ctx context.Context, opts RemoteRetryOptions, operation string, secrets []string, fn func(context.Context) error) error {
+	return retryRemoteGit(ctx, opts, operation, secrets, fn)
+}
+
+func retryRemoteGit(ctx context.Context, opts RemoteRetryOptions, operation string, secrets []string, fn func(context.Context) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if fn == nil {
+		return nil
+	}
+	resolved := resolveRemoteRetry(opts)
+	attemptTimeout := resolved.AttemptTimeout
+	if attemptTimeout <= 0 {
+		attemptTimeout = remoteAttemptTimeoutFromContext(ctx)
+	}
+	var lastErr error
+	for attempt := 1; attempt <= resolved.MaxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		attemptCtx := ctx
+		var cancelAttempt context.CancelFunc = func() {}
+		if attemptTimeout > 0 {
+			attemptCtx, cancelAttempt = context.WithTimeout(ctx, attemptTimeout)
+		}
+		err := fn(attemptCtx)
+		cancelAttempt()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if !retryableRemoteGitError(ctx, err) || attempt >= resolved.MaxAttempts {
+			return err
+		}
+		backoff := remoteRetryBackoff(resolved, attempt)
+		slog.Warn("git remote operation failed; retrying",
+			"operation", operation,
+			"attempt", attempt,
+			"max_attempts", resolved.MaxAttempts,
+			"backoff", backoff,
+			"error", redactSecrets(err.Error(), secrets),
+		)
+		if sleepErr := resolved.Sleep(ctx, backoff); sleepErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return sleepErr
+		}
+	}
+	return lastErr
+}
+
+// runRemoteGit is the single retry owner for remote-network Git operations (ls-remote, fetch,
+// push). Each invocation keeps its own attempt/backoff progression, so a fetch and a later push
+// never share or exhaust each other's budget. Local repository/usage commands stay on runGit and
+// are never retried.
 func (a *CLIAdapter) runRemoteGit(ctx context.Context, workDir string, env, secrets []string, args ...string) (string, string, int, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	opts := a.remoteRetryConfig()
 	operation := ""
 	if len(args) > 0 {
 		operation = args[0]
 	}
-
-	var stdout, stderr string
-	var exitCode int
-	var err error
-	for attempt := 1; attempt <= opts.MaxAttempts; attempt++ {
-		stdout, stderr, exitCode, err = a.runGit(ctx, workDir, env, secrets, args...)
-		if err == nil {
-			return stdout, stderr, exitCode, nil
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return stdout, stderr, exitCode, ctxErr
-		}
-		if !isTransientRemoteGitError(err) {
-			return stdout, stderr, exitCode, err
-		}
-		if attempt >= opts.MaxAttempts {
-			return stdout, stderr, exitCode, err
-		}
-
-		backoff := remoteRetryBackoff(opts, attempt)
-		slog.Warn("git remote operation failed; retrying",
-			"operation", operation,
-			"attempt", attempt,
-			"max_attempts", opts.MaxAttempts,
-			"backoff", backoff,
-			"error", redactSecrets(err.Error(), secrets),
-		)
-		if sleepErr := opts.Sleep(ctx, backoff); sleepErr != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return stdout, stderr, exitCode, ctxErr
-			}
-			return stdout, stderr, exitCode, sleepErr
-		}
-	}
+	stdout, stderr, exitCode := "", "", -1
+	err := retryRemoteGit(ctx, a.remoteRetry, operation, secrets, func(attemptCtx context.Context) error {
+		var callErr error
+		stdout, stderr, exitCode, callErr = a.runGit(attemptCtx, workDir, env, secrets, args...)
+		return callErr
+	})
 	return stdout, stderr, exitCode, err
 }
