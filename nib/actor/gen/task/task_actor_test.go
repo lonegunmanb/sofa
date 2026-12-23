@@ -179,6 +179,10 @@ func seedActive(t *testing.T, sm *actorrt.MemStateManager, generation uint64) {
 	env.Domain.Task.LeaseID = "lease-1"
 	env.Domain.Task.LeaseKey = "run-1/node.a/g1/a2"
 	env.Domain.Task.Status = model.TaskStatusRunning
+	env.Control.Status = string(model.TaskStatusRunning)
+	env.Control.Attempt = 2
+	env.Control.LeaseHeld = true
+	env.Control.ClaimPending = false
 	require.NoError(t, actorrt.SaveAtomic[gentask.TaskCtrl, gentask.TaskDomain](
 		ctx, sm, gentask.ActorType, testActorID, env))
 }

@@ -18,6 +18,7 @@ import (
 
 //sofa:actor name=Task type=TaskActor package=task domain_type=TaskDomain constructor=manual
 //tla:model_set Leases = {l1, l2}
+//tla:model_set DecisionIDs = {none, d1}
 //tla:bound MaxAttempt = 2
 //tla:bound MaxCheckpointSeq = 2
 //tla:bound MaxControlVersion = 2
@@ -175,6 +176,8 @@ type TaskCtrl struct {
 	CheckpointSeq            uint64   `tla:"kind=Scalar, desc=Monotonic checkpoint sequence" json:"checkpoint_seq,omitempty"`
 	ControlVersion           uint64   `tla:"kind=Scalar, desc=Applied upper-layer control version" json:"control_version,omitempty"`
 	DecisionID               string   `tla:"kind=Scalar, values={none,d1}, desc=Pending human decision binding" json:"decision_id,omitempty"`
+	DecisionPresent          bool     `tla:"kind=Scalar, desc=Whether a concrete decision binding is present" json:"decision_present,omitempty"`
+	DecisionAnswered         bool     `tla:"kind=Scalar, desc=Whether the bound human decision has been answered" json:"decision_answered,omitempty"`
 	TerminalStatus           string   `tla:"kind=Scalar, values={none,SUCCEEDED,FAILED,CANCELED}, desc=Durable terminal receipt status" json:"terminal_status,omitempty"`
 	TerminalAcked            bool     `tla:"kind=Scalar, desc=Whether the terminal receipt was acknowledged" json:"terminal_acked,omitempty"`
 	ArtifactPinned           bool     `tla:"kind=Scalar, desc=Whether the nib.terminal artifact pin is held" json:"artifact_pinned,omitempty"`
@@ -197,6 +200,7 @@ type TaskDomain interface {
 	SubmitDecision(req *tasktypes.SubmitDecisionReq) DecisionOutcome
 	ResumeTask(req *tasktypes.ResumeTaskReq) ResumeOutcome
 	WaitForHuman(req *tasktypes.WaitForHumanReq) WaitHumanOutcome
+	WaitHuman(req *tasktypes.WaitHumanReq) WaitHumanOutcome
 	PauseTask(req *tasktypes.PauseTaskReq) PauseOutcome
 	CancelTask(req *tasktypes.CancelTaskReq) CancelOutcome
 	AckTaskTerminal(req *tasktypes.AckTaskTerminalReq) TaskAckOutcome
@@ -219,6 +223,8 @@ func OnSubmitTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktyp
 		ctrl.CheckpointSeq = 0
 		ctrl.ControlVersion = 0
 		ctrl.DecisionID = "none"
+		ctrl.DecisionPresent = false
+		ctrl.DecisionAnswered = false
 		ctrl.TerminalStatus = "none"
 		ctrl.TerminalAcked = false
 		ctrl.ArtifactPinned = false
@@ -341,6 +347,9 @@ func HandleWorkerDead(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tas
 			actorspec.SetAdd(&ctrl.PendingReleases, "l1")
 			ctrl.RequeueAfterRelease = true
 			ctrl.WaitForHumanAfterRelease = false
+			ctrl.DecisionID = "none"
+			ctrl.DecisionPresent = false
+			ctrl.DecisionAnswered = false
 		}
 	case WorkerDeadIgnored:
 	}
@@ -384,10 +393,18 @@ func OnSubmitDecision(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tas
 	outcome := actorspec.Eval[DecisionOutcome](dom.SubmitDecision(req))
 	switch outcome {
 	case DecisionAccepted:
-		if ctrl.TerminalStatus == "none" && ctrl.Status == "WAITING_HUMAN" {
-			ctrl.Status = "DECISION_ANSWERED"
-			ctrl.DecisionID = "d1"
+		if ctrl.TerminalStatus == "none" &&
+			(ctrl.Status == "WAITING_HUMAN" ||
+				(ctrl.Status == "PAUSING" && ctrl.WaitForHumanAfterRelease && !ctrl.DecisionAnswered)) {
+			if ctrl.Status == "WAITING_HUMAN" {
+				ctrl.Status = "DECISION_ANSWERED"
+			}
+			ctrl.DecisionID = req.DecisionID
+			ctrl.DecisionPresent = true
+			ctrl.DecisionAnswered = true
 			ctrl.LeaseHeld = false
+			ctrl.WaitForHumanAfterRelease = false
+			ctrl.RequeueAfterRelease = false
 		}
 	case DecisionRejected:
 	}
@@ -401,14 +418,24 @@ func OnResumeTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktyp
 	outcome := actorspec.Eval[ResumeOutcome](dom.ResumeTask(req))
 	switch outcome {
 	case ResumeAccepted:
-		if ctrl.TerminalStatus == "none" && (ctrl.Status == "DECISION_ANSWERED" || ctrl.Status == "PAUSED") {
-			ctrl.Status = "QUEUED"
+		if ctrl.TerminalStatus == "none" &&
+			(ctrl.Status == "DECISION_ANSWERED" || ctrl.Status == "PAUSED" ||
+				(ctrl.Status == "PAUSING" && ctrl.DecisionAnswered && ctrl.DecisionPresent) ||
+				(ctrl.Status == "PAUSING" && !ctrl.WaitForHumanAfterRelease && !ctrl.DecisionAnswered)) &&
+			(!(ctrl.Status == "DECISION_ANSWERED" || (ctrl.DecisionPresent && ctrl.DecisionAnswered)) || req.DecisionID == ctrl.DecisionID) {
+			if ctrl.Status == "PAUSING" {
+				ctrl.RequeueAfterRelease = true
+			} else {
+				ctrl.Status = "QUEUED"
+				ctrl.RequeueAfterRelease = false
+			}
 			ctrl.Attempt = ctrl.Attempt + 1
 			ctrl.ControlVersion = ctrl.ControlVersion + 1
 			ctrl.DecisionID = "none"
+			ctrl.DecisionPresent = false
+			ctrl.DecisionAnswered = false
 			ctrl.LeaseHeld = false
 			ctrl.ClaimPending = false
-			ctrl.RequeueAfterRelease = false
 			ctrl.WaitForHumanAfterRelease = false
 		}
 	case ResumeStale:
@@ -432,11 +459,47 @@ func OnWaitForHuman(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *taskt
 			ctrl.ClaimPending = false
 			ctrl.WaitForHumanAfterRelease = true
 			ctrl.RequeueAfterRelease = false
+			ctrl.DecisionID = "none"
+			ctrl.DecisionPresent = false
+			ctrl.DecisionAnswered = false
 		}
 	case WaitHumanDuplicate:
 	case WaitHumanRejected:
 	}
 	return actorspec.DomainResp[*tasktypes.WaitForHumanResp]()
+}
+
+// OnWaitHuman parks a task directly into WAITING_HUMAN bound to a decision id.
+//
+//sofa:rpc method=WaitHuman req=*tasktypes.WaitHumanReq resp=*tasktypes.WaitHumanResp
+func OnWaitHuman(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktypes.WaitHumanReq) *tasktypes.WaitHumanResp {
+	outcome := actorspec.Eval[WaitHumanOutcome](dom.WaitHuman(req))
+	switch outcome {
+	case WaitHumanAccepted:
+		if ctrl.TerminalStatus == "none" &&
+			ctrl.Status != "PAUSED" && ctrl.Status != "DECISION_ANSWERED" &&
+			ctrl.Status != "SUCCEEDED" && ctrl.Status != "FAILED" && ctrl.Status != "CANCELED" &&
+			(ctrl.Status != "PAUSING" || ctrl.WaitForHumanAfterRelease || ctrl.RequeueAfterRelease) &&
+			(ctrl.Status != "WAITING_HUMAN" || !ctrl.DecisionPresent) {
+			if ctrl.LeaseHeld || ctrl.ClaimPending || ctrl.Status == "PAUSING" {
+				ctrl.Status = "PAUSING"
+				actorspec.SetAdd(&ctrl.PendingReleases, "l1")
+				ctrl.WaitForHumanAfterRelease = true
+			} else {
+				ctrl.Status = "WAITING_HUMAN"
+				ctrl.WaitForHumanAfterRelease = false
+			}
+			ctrl.DecisionID = req.DecisionID
+			ctrl.DecisionPresent = true
+			ctrl.DecisionAnswered = false
+			ctrl.LeaseHeld = false
+			ctrl.ClaimPending = false
+			ctrl.RequeueAfterRelease = false
+		}
+	case WaitHumanDuplicate:
+	case WaitHumanRejected:
+	}
+	return actorspec.DomainResp[*tasktypes.WaitHumanResp]()
 }
 
 // OnPauseTask converges the task to zero leases.
@@ -446,26 +509,37 @@ func OnPauseTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktype
 	outcome := actorspec.Eval[PauseOutcome](dom.PauseTask(req))
 	switch outcome {
 	case PauseAccepted:
-		if ctrl.TerminalStatus == "none" && ctrl.Status != "PAUSING" && ctrl.Status != "PAUSED" {
+		if ctrl.TerminalStatus == "none" &&
+			ctrl.Status != "PAUSED" && ctrl.Status != "DECISION_ANSWERED" &&
+			ctrl.Status != "SUCCEEDED" && ctrl.Status != "FAILED" && ctrl.Status != "CANCELED" &&
+			!ctrl.DecisionAnswered {
 			if ctrl.LeaseHeld || ctrl.ClaimPending {
 				ctrl.Status = "PAUSING"
 				actorspec.SetAdd(&ctrl.PendingReleases, "l1")
 				ctrl.LeaseHeld = false
 				ctrl.ClaimPending = false
-			} else {
+			} else if ctrl.Status != "PAUSING" {
 				ctrl.Status = "PAUSED"
 				ctrl.ClaimPending = false
 			}
 			ctrl.RequeueAfterRelease = false
 			ctrl.WaitForHumanAfterRelease = false
+			ctrl.DecisionID = "none"
+			ctrl.DecisionPresent = false
+			ctrl.DecisionAnswered = false
 		}
 	case PausePaused:
-		ctrl.LeaseHeld = false
-		ctrl.ClaimPending = false
-		ctrl.RequeueAfterRelease = false
-		ctrl.WaitForHumanAfterRelease = false
-		if actorspec.SetLen(ctrl.PendingReleases) == 0 {
-			ctrl.Status = "PAUSED"
+		if (ctrl.Status == "PAUSING" || ctrl.Status == "PAUSED") && !ctrl.DecisionAnswered {
+			ctrl.LeaseHeld = false
+			ctrl.ClaimPending = false
+			ctrl.RequeueAfterRelease = false
+			ctrl.WaitForHumanAfterRelease = false
+			ctrl.DecisionID = "none"
+			ctrl.DecisionPresent = false
+			ctrl.DecisionAnswered = false
+			if actorspec.SetLen(ctrl.PendingReleases) == 0 {
+				ctrl.Status = "PAUSED"
+			}
 		}
 	case PauseRejected:
 	}
@@ -491,6 +565,9 @@ func OnCancelTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktyp
 			ctrl.ClaimPending = false
 			ctrl.RequeueAfterRelease = false
 			ctrl.WaitForHumanAfterRelease = false
+			ctrl.DecisionID = "none"
+			ctrl.DecisionPresent = false
+			ctrl.DecisionAnswered = false
 		}
 	case CancelTerminal:
 		ctrl.Status = "CANCELED"
@@ -503,6 +580,9 @@ func OnCancelTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktyp
 		ctrl.ClaimPending = false
 		ctrl.RequeueAfterRelease = false
 		ctrl.WaitForHumanAfterRelease = false
+		ctrl.DecisionID = "none"
+		ctrl.DecisionPresent = false
+		ctrl.DecisionAnswered = false
 	case CancelRejected:
 	}
 	return actorspec.DomainResp[*tasktypes.CancelTaskResp]()
@@ -536,31 +616,61 @@ func OnConfirmRelease(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tas
 	outcome := actorspec.Eval[TaskReleaseOutcome](dom.ConfirmRelease(req))
 	switch outcome {
 	case TaskReleaseCleared:
-		if ctrl.Status != "PAUSING" || actorspec.SetLen(ctrl.PendingReleases) > 1 {
+		if actorspec.SetLen(ctrl.PendingReleases) <= 1 {
+			actorspec.SetDel(&ctrl.PendingReleases, "l1")
+			if ctrl.Status == "PAUSING" {
+				if ctrl.RequeueAfterRelease {
+					ctrl.Status = "QUEUED"
+					ctrl.DecisionID = "none"
+					ctrl.DecisionPresent = false
+					ctrl.DecisionAnswered = false
+				} else if ctrl.DecisionAnswered {
+					ctrl.Status = "DECISION_ANSWERED"
+				} else if ctrl.WaitForHumanAfterRelease {
+					ctrl.Status = "WAITING_HUMAN"
+				} else {
+					ctrl.Status = "PAUSED"
+					ctrl.DecisionID = "none"
+					ctrl.DecisionPresent = false
+					ctrl.DecisionAnswered = false
+				}
+				ctrl.RequeueAfterRelease = false
+				ctrl.WaitForHumanAfterRelease = false
+				ctrl.LeaseHeld = false
+				ctrl.ClaimPending = false
+			}
+		} else {
 			actorspec.SetDel(&ctrl.PendingReleases, "l1")
 		}
 	case TaskReleaseWaitingHuman:
-		s.BranchRequire(ctrl.Status == "PAUSING" && ctrl.WaitForHumanAfterRelease && actorspec.SetLen(ctrl.PendingReleases) == 1 && actorspec.SetHas(ctrl.PendingReleases, "l1"))
+		s.BranchRequire(ctrl.Status == "PAUSING" && ctrl.WaitForHumanAfterRelease && !ctrl.DecisionAnswered && actorspec.SetLen(ctrl.PendingReleases) == 1 && actorspec.SetHas(ctrl.PendingReleases, "l1"))
 		actorspec.SetDel(&ctrl.PendingReleases, "l1")
 		if ctrl.Status == "PAUSING" {
 			ctrl.Status = "WAITING_HUMAN"
 		}
 		ctrl.WaitForHumanAfterRelease = false
 		ctrl.RequeueAfterRelease = false
+		ctrl.DecisionAnswered = false
 	case TaskReleasePaused:
-		s.BranchRequire(ctrl.Status == "PAUSING" && !ctrl.RequeueAfterRelease && !ctrl.WaitForHumanAfterRelease && actorspec.SetLen(ctrl.PendingReleases) == 1 && actorspec.SetHas(ctrl.PendingReleases, "l1"))
+		s.BranchRequire(ctrl.Status == "PAUSING" && !ctrl.RequeueAfterRelease && !ctrl.WaitForHumanAfterRelease && !ctrl.DecisionAnswered && actorspec.SetLen(ctrl.PendingReleases) == 1 && actorspec.SetHas(ctrl.PendingReleases, "l1"))
 		actorspec.SetDel(&ctrl.PendingReleases, "l1")
 		if ctrl.Status == "PAUSING" {
 			ctrl.Status = "PAUSED"
 		}
 		ctrl.RequeueAfterRelease = false
 		ctrl.WaitForHumanAfterRelease = false
+		ctrl.DecisionID = "none"
+		ctrl.DecisionPresent = false
+		ctrl.DecisionAnswered = false
 	case TaskReleaseRequeued:
-		s.BranchRequire(ctrl.Status == "PAUSING" && ctrl.RequeueAfterRelease && !ctrl.WaitForHumanAfterRelease && actorspec.SetLen(ctrl.PendingReleases) == 1 && actorspec.SetHas(ctrl.PendingReleases, "l1"))
+		s.BranchRequire(ctrl.Status == "PAUSING" && ctrl.RequeueAfterRelease && !ctrl.WaitForHumanAfterRelease && !ctrl.DecisionAnswered && actorspec.SetLen(ctrl.PendingReleases) == 1 && actorspec.SetHas(ctrl.PendingReleases, "l1"))
 		actorspec.SetDel(&ctrl.PendingReleases, "l1")
 		ctrl.Status = "QUEUED"
 		ctrl.RequeueAfterRelease = false
 		ctrl.WaitForHumanAfterRelease = false
+		ctrl.DecisionID = "none"
+		ctrl.DecisionPresent = false
+		ctrl.DecisionAnswered = false
 	case TaskReleaseUnknown:
 	case TaskReleaseRejected:
 	}
@@ -622,4 +732,17 @@ func Inv_PausingRequiresPendingRelease(ctrl *TaskCtrl) bool {
 func Inv_PendingClaimBeforeLease(ctrl *TaskCtrl) bool {
 	return actorspec.Implies(ctrl.ClaimPending, !ctrl.LeaseHeld &&
 		(ctrl.Status == "QUEUED" || ctrl.Status == "CLAIMING"))
+}
+
+// Inv_PausedNoUnansweredDecision asserts pausing an unanswered human wait
+// clears its decision binding so a later resume can never require a stale id.
+func Inv_PausedNoUnansweredDecision(ctrl *TaskCtrl) bool {
+	return actorspec.Implies(ctrl.Status == "PAUSED" && !ctrl.DecisionAnswered,
+		!ctrl.DecisionPresent && ctrl.DecisionID == "none")
+}
+
+// Inv_DecisionAnsweredRequiresID asserts an answered decision keeps a concrete
+// decision binding (independent of the raw caller id, including "none").
+func Inv_DecisionAnsweredRequiresID(ctrl *TaskCtrl) bool {
+	return actorspec.Implies(ctrl.Status == "DECISION_ANSWERED", ctrl.DecisionPresent && ctrl.DecisionAnswered)
 }

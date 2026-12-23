@@ -15,6 +15,8 @@ type TaskCtrl struct {
 	CheckpointSeq            uint64   `tla:"kind=Scalar, desc=Monotonic checkpoint sequence" json:"checkpoint_seq,omitempty"`
 	ControlVersion           uint64   `tla:"kind=Scalar, desc=Applied upper-layer control version" json:"control_version,omitempty"`
 	DecisionID               string   `tla:"kind=Scalar, values={none,d1}, desc=Pending human decision binding" json:"decision_id,omitempty"`
+	DecisionPresent          bool     `tla:"kind=Scalar, desc=Whether a concrete decision binding is present" json:"decision_present,omitempty"`
+	DecisionAnswered         bool     `tla:"kind=Scalar, desc=Whether the bound human decision has been answered" json:"decision_answered,omitempty"`
 	TerminalStatus           string   `tla:"kind=Scalar, values={none,SUCCEEDED,FAILED,CANCELED}, desc=Durable terminal receipt status" json:"terminal_status,omitempty"`
 	TerminalAcked            bool     `tla:"kind=Scalar, desc=Whether the terminal receipt was acknowledged" json:"terminal_acked,omitempty"`
 	ArtifactPinned           bool     `tla:"kind=Scalar, desc=Whether the nib.terminal artifact pin is held" json:"artifact_pinned,omitempty"`
@@ -198,6 +200,7 @@ type TaskDomainLogic interface {
 	SubmitDecision(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.SubmitDecisionReq) (TaskDomain, DecisionOutcome, *tasktypes.SubmitDecisionResp, error)
 	ResumeTask(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.ResumeTaskReq) (TaskDomain, ResumeOutcome, *tasktypes.ResumeTaskResp, error)
 	WaitForHuman(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.WaitForHumanReq) (TaskDomain, WaitHumanOutcome, *tasktypes.WaitForHumanResp, error)
+	WaitHuman(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.WaitHumanReq) (TaskDomain, WaitHumanOutcome, *tasktypes.WaitHumanResp, error)
 	PauseTask(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.PauseTaskReq) (TaskDomain, PauseOutcome, *tasktypes.PauseTaskResp, error)
 	CancelTask(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.CancelTaskReq) (TaskDomain, CancelOutcome, *tasktypes.CancelTaskResp, error)
 	AckTaskTerminal(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.AckTaskTerminalReq) (TaskDomain, TaskAckOutcome, *tasktypes.AckTaskTerminalResp, error)

@@ -56,6 +56,7 @@ func WaitHuman(st *State, req *tasktypes.WaitHumanReq, now time.Time) (WaitHuman
 			return WaitHumanRejected, &tasktypes.WaitHumanResp{Status: rec.Status, Reason: "task is already waiting on a different decision"}
 		}
 		rec.PendingDecisionID = req.DecisionID
+		rec.DecisionAnswer = nil
 		rec.UpdatedAt = now.UTC()
 		return WaitHumanAccepted, &tasktypes.WaitHumanResp{Accepted: true, Status: rec.Status}
 	}
@@ -65,6 +66,7 @@ func WaitHuman(st *State, req *tasktypes.WaitHumanReq, now time.Time) (WaitHuman
 		}
 		if rec.PendingDecisionID == "" {
 			rec.PendingDecisionID = req.DecisionID
+			rec.DecisionAnswer = nil
 			rec.UpdatedAt = now.UTC()
 			return WaitHumanAccepted, &tasktypes.WaitHumanResp{Accepted: true, Status: rec.Status}
 		}
@@ -81,6 +83,7 @@ func WaitHuman(st *State, req *tasktypes.WaitHumanReq, now time.Time) (WaitHuman
 	}
 	rec.Status = model.TaskStatusWaitingHuman
 	rec.PendingDecisionID = req.DecisionID
+	rec.DecisionAnswer = nil
 	rec.RequeueAfterRelease = false
 	rec.UpdatedAt = now.UTC()
 	return WaitHumanAccepted, &tasktypes.WaitHumanResp{Accepted: true, Status: rec.Status}
@@ -93,6 +96,14 @@ func isActiveTaskStatus(status model.TaskStatus) bool {
 	default:
 		return false
 	}
+}
+
+// RequiresDecisionIDForResume reports whether a resume of the given task state
+// must name the exact pending decision id. It is the single source of truth for
+// both the actor's resume fence and the HTTP pre-flight gate.
+func RequiresDecisionIDForResume(status model.TaskStatus, pendingDecisionID string, decisionAnswer []byte) bool {
+	return status == model.TaskStatusDecisionAnswered ||
+		(pendingDecisionID != "" && len(decisionAnswer) > 0)
 }
 
 // Resume applies the two-key recovery fence: ControlVersion must increase
@@ -120,8 +131,7 @@ func resumeStatus(rec *TaskRecord, req *tasktypes.ResumeTaskReq, now time.Time) 
 	default:
 		return ResumeRejected, &tasktypes.ResumeTaskResp{Status: rec.Status, Reason: "task is not resumable"}
 	}
-	needsDecision := rec.Status == model.TaskStatusDecisionAnswered ||
-		(rec.PendingDecisionID != "" && len(rec.DecisionAnswer) > 0)
+	needsDecision := RequiresDecisionIDForResume(rec.Status, rec.PendingDecisionID, rec.DecisionAnswer)
 	if needsDecision && (req.DecisionID == "" || req.DecisionID != rec.PendingDecisionID) {
 		return ResumeRejected, &tasktypes.ResumeTaskResp{Status: rec.Status, Reason: "decision_id does not match the pending answer"}
 	}
@@ -165,6 +175,8 @@ func WaitForHuman(st *State, req *tasktypes.WaitForHumanReq, now time.Time) (Wai
 	}
 	releaseActiveClaim(st, rec, now)
 	rec.Status = model.TaskStatusPausing
+	rec.PendingDecisionID = ""
+	rec.DecisionAnswer = nil
 	rec.RequeueAfterRelease = false
 	rec.WaitForHumanAfterRelease = true
 	rec.ManualPaused = false
@@ -213,9 +225,10 @@ func pauseAlreadyPausingOrPaused(
 	now time.Time,
 ) (PauseVerdict, *tasktypes.PauseTaskResp) {
 	if rec.ManualPaused && req.ControlVersion == rec.AppliedControlVersion {
-		if len(rec.DecisionAnswer) == 0 {
-			rec.PendingDecisionID = ""
+		rec.PendingDecisionID = ""
+		if rec.Status == model.TaskStatusPausing && rec.WaitForHumanAfterRelease {
 			rec.DecisionAnswer = nil
+			rec.WaitForHumanAfterRelease = false
 		}
 		if rec.Status == model.TaskStatusPausing && len(st.PendingReleases) == 0 {
 			rec.Status = model.TaskStatusPaused
@@ -233,8 +246,8 @@ func pauseAlreadyPausingOrPaused(
 	rec.RequeueAfterRelease = false
 	rec.WaitForHumanAfterRelease = false
 	rec.ManualPaused = true
-	if len(rec.DecisionAnswer) == 0 {
-		rec.PendingDecisionID = ""
+	rec.PendingDecisionID = ""
+	if rec.Status == model.TaskStatusPausing {
 		rec.DecisionAnswer = nil
 	}
 	rec.UpdatedAt = now.UTC()
@@ -249,20 +262,18 @@ func applyPause(rec *TaskRecord, st *State, version uint64, now time.Time) {
 	rec.RequeueAfterRelease = false
 	rec.WaitForHumanAfterRelease = false
 	rec.ManualPaused = true
-	if len(rec.DecisionAnswer) == 0 {
-		rec.PendingDecisionID = ""
-		rec.DecisionAnswer = nil
-	}
+	rec.PendingDecisionID = ""
 	rec.UpdatedAt = now.UTC()
 	if isWaiting(rec.Status) {
-		rec.Status = model.TaskStatusPaused
-		return
+		rec.DecisionAnswer = nil
 	}
 	if rec.LeaseID != "" || rec.LeaseKey != "" || rec.PendingClaimKey != "" {
 		// A queued pending claim is still an outstanding registry obligation:
 		// enqueue its release and converge through PAUSING until ClosedClaims is
 		// confirmed, exactly like an active lease.
 		releaseActiveClaim(st, rec, now)
+	}
+	if len(st.PendingReleases) > 0 {
 		rec.Status = model.TaskStatusPausing
 		return
 	}

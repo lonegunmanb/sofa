@@ -2,7 +2,6 @@ package task
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -109,8 +108,12 @@ func NewTaskActor(opts Options) *TaskActor {
 		AfterSaveError:    deps.afterSaveError,
 		KeepReminder:      deps.keepReminder,
 		AfterCommit:       deps.afterCommit,
-		InvariantHook: func(ctrl TaskCtrl, _ TaskDomain) error {
-			return CheckInvariants(ctrl)
+		OnLoad:            normalizeTaskEnvelopeOnLoad,
+		InvariantHook: func(ctrl TaskCtrl, dom TaskDomain) error {
+			if err := CheckInvariants(ctrl); err != nil {
+				return err
+			}
+			return logic.VerifyDomainParity(ctrl, dom)
 		},
 	})
 	return a
@@ -479,42 +482,235 @@ func (a *TaskActor) applyClosedRelease(ctx context.Context, work pendingReleaseW
 	}
 	ctrl := cloneTaskCtrl(env.Control)
 	ctrl.PendingReleases = actorrt.SetRemove(ctrl.PendingReleases, "l1")
-	switch verdict {
-	case taskdomain.ReleaseCleared:
-		// A human decision can resume the task (domain QUEUED) while the
-		// control projection still waits for the previous release to close.
-		// The confirmed release removes the last obligation, so project the
-		// authoritative domain status instead of leaving a stale PAUSING
-		// control that violates Inv_PausingRequiresPendingRelease.
-		if ctrl.Status == "PAUSING" && dom.Task != nil && string(dom.Task.Status) != "PAUSING" {
-			ctrl.Status = string(dom.Task.Status)
-			ctrl.RequeueAfterRelease = false
-			ctrl.WaitForHumanAfterRelease = false
-		}
-	case taskdomain.ReleaseWaitingHuman:
-		ctrl.RequeueAfterRelease = false
-		ctrl.WaitForHumanAfterRelease = false
-		if ctrl.Status == "PAUSING" {
-			ctrl.Status = "WAITING_HUMAN"
-		}
-	case taskdomain.ReleasePaused:
-		ctrl.RequeueAfterRelease = false
-		ctrl.WaitForHumanAfterRelease = false
-		if ctrl.Status == "PAUSING" {
-			ctrl.Status = "PAUSED"
-		}
-	case taskdomain.ReleaseRequeued:
-		ctrl.RequeueAfterRelease = false
-		ctrl.WaitForHumanAfterRelease = false
-		if ctrl.Status == "PAUSING" {
-			ctrl.Status = "QUEUED"
-		}
+	if len(dom.PendingReleases) > 0 {
+		// More releases remain unconfirmed; the PAUSING/terminal overlay must
+		// keep its pending-release obligation until the registry closes all.
+		ctrl.PendingReleases = actorrt.SetInsert(ctrl.PendingReleases, "l1")
+	} else {
+		projectClosedRelease(&ctrl, dom.Task, verdict)
 	}
 	if saveErr := a.saveEnvelope(ctx, sm, ctrl, dom, env.Outbox, env.NextOutboxSeq); saveErr != nil {
 		return
 	}
 	if len(env.Outbox) == 0 && len(dom.PendingEvents) == 0 && !deps.keepReminder(ctrl, dom) {
 		deps.unregisterRetry(ctx)
+	}
+}
+
+func closedReleaseStatus(verdict taskdomain.ReleaseVerdict) (string, bool) {
+	switch verdict {
+	case taskdomain.ReleaseWaitingHuman:
+		return "WAITING_HUMAN", true
+	case taskdomain.ReleasePaused:
+		return "PAUSED", true
+	case taskdomain.ReleaseRequeued:
+		return "QUEUED", true
+	default:
+		return "", false
+	}
+}
+
+func projectClosedRelease(ctrl *TaskCtrl, task *taskdomain.TaskRecord, verdict taskdomain.ReleaseVerdict) {
+	if status, ok := closedReleaseStatus(verdict); ok {
+		ctrl.RequeueAfterRelease = false
+		ctrl.WaitForHumanAfterRelease = false
+		if ctrl.Status == "PAUSING" {
+			ctrl.Status = status
+		}
+		if task != nil {
+			syncControlDecision(ctrl, task)
+		}
+		return
+	}
+	// A human decision can resume the task (domain QUEUED) while the control
+	// projection still waits for the previous release to close. The confirmed
+	// release removes the last obligation, so project the authoritative domain
+	// status instead of leaving a stale PAUSING control that violates
+	// Inv_PausingRequiresPendingRelease.
+	if verdict == taskdomain.ReleaseCleared && ctrl.Status == "PAUSING" && task != nil &&
+		string(task.Status) != "PAUSING" {
+		ctrl.Status = string(task.Status)
+		ctrl.RequeueAfterRelease = false
+		ctrl.WaitForHumanAfterRelease = false
+		syncControlDecision(ctrl, task)
+	}
+}
+
+// normalizeTaskEnvelopeOnLoad migrates pre-upgrade control projections from
+// the authoritative persisted domain on load. Older envelopes wrote a synthetic
+// "d1" binding without the presence/answered fields, so legacy answered tasks
+// could not match the exact persisted decision id on resume.
+func normalizeTaskEnvelopeOnLoad(ctrl *TaskCtrl, dom *TaskDomain) error {
+	if ctrl == nil || dom == nil {
+		return nil
+	}
+	if dom.Task == nil {
+		clearControlDecision(ctrl)
+		return nil
+	}
+	rec := dom.Task
+	switch rec.Status {
+	case model.TaskStatusDecisionAnswered:
+		normalizeAnsweredOnLoad(ctrl, rec)
+	case model.TaskStatusWaitingHuman:
+		normalizeWaitingOnLoad(ctrl, rec, dom)
+	case model.TaskStatusPausing:
+		normalizePausingOnLoad(ctrl, rec)
+	case model.TaskStatusPaused:
+		normalizePausedOnLoad(ctrl, rec, dom)
+	default:
+		normalizeDefaultOnLoad(ctrl, rec, dom)
+	}
+	return nil
+}
+
+func normalizeAnsweredOnLoad(ctrl *TaskCtrl, rec *taskdomain.TaskRecord) {
+	id := rec.PendingDecisionID
+	if id == "" {
+		id = "d1"
+	}
+	ctrl.DecisionID = id
+	ctrl.DecisionPresent = true
+	ctrl.DecisionAnswered = true
+	if len(ctrl.PendingReleases) > 0 {
+		ctrl.Status = "PAUSING"
+		return
+	}
+	ctrl.Status = "DECISION_ANSWERED"
+}
+
+func normalizeWaitingOnLoad(ctrl *TaskCtrl, rec *taskdomain.TaskRecord, dom *TaskDomain) {
+	ctrl.DecisionAnswered = false
+	ctrl.RequeueAfterRelease = false
+	ctrl.LeaseHeld = false
+	ctrl.ClaimPending = false
+	if rec.PendingDecisionID != "" {
+		ctrl.DecisionID = rec.PendingDecisionID
+		ctrl.DecisionPresent = true
+	} else {
+		ctrl.DecisionID = "none"
+		ctrl.DecisionPresent = false
+	}
+	if len(dom.PendingReleases) > 0 {
+		ctrl.Status = "PAUSING"
+		ctrl.WaitForHumanAfterRelease = true
+		if len(ctrl.PendingReleases) == 0 {
+			ctrl.PendingReleases = []string{"l1"}
+		}
+		return
+	}
+	ctrl.Status = "WAITING_HUMAN"
+	ctrl.WaitForHumanAfterRelease = false
+	ctrl.PendingReleases = nil
+}
+
+func normalizePausingOnLoad(ctrl *TaskCtrl, rec *taskdomain.TaskRecord) {
+	ctrl.Status = "PAUSING"
+	ctrl.DecisionAnswered = false
+	ctrl.LeaseHeld = false
+	ctrl.ClaimPending = false
+	if len(ctrl.PendingReleases) == 0 {
+		ctrl.PendingReleases = []string{"l1"}
+	}
+	if !rec.WaitForHumanAfterRelease {
+		clearControlDecision(ctrl)
+		return
+	}
+	ctrl.WaitForHumanAfterRelease = true
+	if rec.PendingDecisionID != "" {
+		ctrl.DecisionID = rec.PendingDecisionID
+		ctrl.DecisionPresent = true
+		return
+	}
+	ctrl.DecisionID = "none"
+	ctrl.DecisionPresent = false
+}
+
+func normalizePausedOnLoad(ctrl *TaskCtrl, rec *taskdomain.TaskRecord, dom *TaskDomain) {
+	if rec.PendingDecisionID != "" && len(rec.DecisionAnswer) == 0 {
+		rec.PendingDecisionID = ""
+		rec.DecisionAnswer = nil
+	}
+	if len(dom.PendingReleases) > 0 {
+		// Keep the authoritative PAUSED domain status: rewriting it to PAUSING
+		// on read made GetTask disagree with the committed PauseTask response
+		// and rejected a valid resume. Retain the release obligation under a
+		// PAUSING control projection until ClosedClaims converges both to PAUSED.
+		ctrl.Status = "PAUSING"
+		ctrl.PendingReleases = []string{"l1"}
+		ctrl.RequeueAfterRelease = false
+		ctrl.WaitForHumanAfterRelease = false
+		ctrl.LeaseHeld = false
+		ctrl.ClaimPending = false
+		clearControlDecision(ctrl)
+		return
+	}
+	ctrl.Status = "PAUSED"
+	ctrl.PendingReleases = nil
+	ctrl.RequeueAfterRelease = false
+	ctrl.WaitForHumanAfterRelease = false
+	if rec.PendingDecisionID != "" {
+		ctrl.DecisionID = rec.PendingDecisionID
+		ctrl.DecisionPresent = true
+		ctrl.DecisionAnswered = true
+		return
+	}
+	clearControlDecision(ctrl)
+}
+
+func normalizeDefaultOnLoad(ctrl *TaskCtrl, rec *taskdomain.TaskRecord, dom *TaskDomain) {
+	if ctrl.Status == "PAUSING" {
+		if rec.Status == model.TaskStatusQueued && (len(ctrl.PendingReleases) > 0 || len(dom.PendingReleases) > 0) {
+			ctrl.RequeueAfterRelease = true
+			ctrl.WaitForHumanAfterRelease = false
+			if len(ctrl.PendingReleases) == 0 {
+				ctrl.PendingReleases = []string{"l1"}
+			}
+		} else {
+			ctrl.Status = string(rec.Status)
+			ctrl.RequeueAfterRelease = false
+			ctrl.WaitForHumanAfterRelease = false
+		}
+	} else if !rec.Status.IsTerminal() {
+		ctrl.Status = string(rec.Status)
+		ctrl.RequeueAfterRelease = false
+		ctrl.WaitForHumanAfterRelease = false
+	}
+	clearControlDecision(ctrl)
+}
+
+func clearControlDecision(ctrl *TaskCtrl) {
+	ctrl.DecisionID = "none"
+	ctrl.DecisionPresent = false
+	ctrl.DecisionAnswered = false
+}
+
+// syncControlDecision projects the domain's concrete pending/answered decision
+// binding onto the abstract control fields. The generated control records the
+// decision projection from a turn that observed the decision transition; when
+// a pending release closes after a decision turn, this keeps the control state
+// and the domain state aligned without a second public RPC turn.
+func syncControlDecision(ctrl *TaskCtrl, rec *taskdomain.TaskRecord) {
+	switch rec.Status {
+	case model.TaskStatusDecisionAnswered:
+		if rec.PendingDecisionID != "" {
+			ctrl.DecisionID = rec.PendingDecisionID
+		} else if ctrl.DecisionID == "" || ctrl.DecisionID == "none" {
+			ctrl.DecisionID = "d1"
+		}
+		ctrl.DecisionPresent = true
+		ctrl.DecisionAnswered = true
+	case model.TaskStatusWaitingHuman:
+		if rec.PendingDecisionID != "" {
+			ctrl.DecisionID = rec.PendingDecisionID
+			ctrl.DecisionPresent = true
+		} else {
+			ctrl.DecisionID = "none"
+			ctrl.DecisionPresent = false
+		}
+		ctrl.DecisionAnswered = false
+	default:
+		clearControlDecision(ctrl)
 	}
 }
 
@@ -527,72 +723,6 @@ func (a *TaskActor) ReminderCall(reminderName string, raw []byte, _, _ string) {
 		payload = []byte("{}")
 	}
 	_, _ = a.DispatchReminder(a.baseContext(), reminderName, payload)
-}
-
-// WaitHuman parks the task into WAITING_HUMAN bound to DecisionID. It is
-// hand-written because the generated contract predates the generic Decision
-// Center, and it reuses the same turn lock, atomic save and outbox flush as
-// every generated turn so reminder invariants stay intact.
-func (a *TaskActor) WaitHuman(ctx context.Context, req *tasktypes.WaitHumanReq) (*tasktypes.WaitHumanResp, error) {
-	if req == nil {
-		return nil, errors.New("TaskActor: WaitHuman request is nil")
-	}
-	a.turnMu.Lock()
-	sm := a.GetStateManager()
-	env, err := a.loadEnvelope(ctx)
-	if err != nil {
-		a.turnMu.Unlock()
-		return nil, err
-	}
-	dom, cloneErr := actorrt.CloneDomain(env.Domain)
-	if cloneErr != nil {
-		a.turnMu.Unlock()
-		return nil, cloneErr
-	}
-	now := time.Now().UTC()
-	if deps := a.deps(); deps != nil {
-		now = deps.clock()
-	}
-	verdict, resp := taskdomain.WaitHuman(&dom, req, now)
-	if verdict != taskdomain.WaitHumanAccepted && verdict != taskdomain.WaitHumanDuplicate {
-		a.turnMu.Unlock()
-		return resp, nil
-	}
-	nextCtrl := projectWaitHumanCtrl(env.Control, dom)
-	if err := a.saveEnvelope(ctx, sm, nextCtrl, dom, env.Outbox, env.NextOutboxSeq); err != nil {
-		a.turnMu.Unlock()
-		return nil, err
-	}
-	a.turnMu.Unlock()
-	if err := a.flushOutbox(ctx, sm); err != nil {
-		return nil, err
-	}
-	return resp, nil
-}
-
-func projectWaitHumanCtrl(prev TaskCtrl, dom TaskDomain) TaskCtrl {
-	ctrl := cloneTaskCtrl(prev)
-	if dom.Task == nil {
-		return ctrl
-	}
-	ctrl.Status = string(dom.Task.Status)
-	ctrl.DecisionID = "d1"
-	ctrl.LeaseHeld = false
-	ctrl.ClaimPending = false
-	ctrl.RequeueAfterRelease = false
-	ctrl.WaitForHumanAfterRelease = false
-	if len(dom.PendingReleases) == 0 {
-		ctrl.PendingReleases = nil
-	} else {
-		if !actorrt.SetHas(ctrl.PendingReleases, "l1") {
-			ctrl.PendingReleases = actorrt.SetInsert(ctrl.PendingReleases, "l1")
-		}
-		if ctrl.Status == "WAITING_HUMAN" {
-			ctrl.Status = "PAUSING"
-			ctrl.WaitForHumanAfterRelease = true
-		}
-	}
-	return ctrl
 }
 
 // materializeOutbox converts staged domain events into the durable outbox of
