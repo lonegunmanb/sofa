@@ -9,7 +9,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/specgen"
 )
 
-const taskWorkerFormalStateBudget = 200000
+const taskWorkerFormalStateBudget = 400000
 
 func renderTaskWorkerFormalModel(t *testing.T) ([]byte, []byte) {
 	t.Helper()
@@ -80,7 +80,7 @@ func TestFormalTaskWorkerCluster_LaunchingControlFirstRaceReachable(t *testing.T
 			taskStatus:    `"CANCELED"`,
 			terminal:      `"CANCELED"`,
 			postRelease:   `"none"`,
-			action:        "TaskCancel",
+			action:        "CancelBindCommit",
 		},
 		{
 			name:          "immediate_pause",

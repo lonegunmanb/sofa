@@ -11,7 +11,7 @@ import (
 
 const (
 	stage15TaskWorkerCompose    = "contracts/actors/task_worker_compose.go"
-	stage15TaskWorkerMaxStates  = 200000
+	stage15TaskWorkerMaxStates  = 400000
 	stage15GracefulPauseOnlyCfg = `SPECIFICATION Spec
 INVARIANTS
   TypeOK
@@ -60,12 +60,14 @@ func TestFormal_Stage15TaskWorkerCluster_NegativeControl_DropCompletedDedup(t *t
 	root := requireStage13Prereqs(t)
 	name, tla, cfg := loadStage13Compose(t, root, stage15TaskWorkerCompose)
 	const before = `WorkerAcceptStartTask(a, p) ==
+    /\ NotLiveCancelPending
     /\ StartTaskPkt(a, p) \in rpc_inflight
     /\ p = worker_process
     /\ [attempt |-> a, proc |-> p] \notin worker_active
     /\ [attempt |-> a, proc |-> p] \notin worker_completed
 `
 	const after = `WorkerAcceptStartTask(a, p) ==
+    /\ NotLiveCancelPending
     /\ StartTaskPkt(a, p) \in rpc_inflight
     /\ p = worker_process
     /\ [attempt |-> a, proc |-> p] \notin worker_active
@@ -80,11 +82,13 @@ func TestFormal_Stage15TaskWorkerCluster_NegativeControl_DropStaleProcessFence(t
 	root := requireStage13Prereqs(t)
 	name, tla, cfg := loadStage13Compose(t, root, stage15TaskWorkerCompose)
 	const before = `WorkerAcceptStartTask(a, p) ==
+    /\ NotLiveCancelPending
     /\ StartTaskPkt(a, p) \in rpc_inflight
     /\ p = worker_process
     /\ [attempt |-> a, proc |-> p] \notin worker_active
 `
 	const after = `WorkerAcceptStartTask(a, p) ==
+    /\ NotLiveCancelPending
     /\ StartTaskPkt(a, p) \in rpc_inflight
     /\ [attempt |-> a, proc |-> p] \notin worker_active
 `
@@ -104,7 +108,7 @@ func TestFormal_Stage15TaskWorkerCluster_NegativeControl_StaleCompleteOverwrites
 	mutant := replaceStage13Once(t, tla, before, after)
 	result := runStage13TLC(t, root, name, mutant, cfg)
 	combined := assertStage13Violated(t, result, "Invariant ClusterInv_TerminalImmutable is violated")
-	assertStage13TraceContains(t, combined, "TaskCancel", "TaskHandleComplete")
+	assertStage13TraceContains(t, combined, "CancelBindCommit", "TaskHandleComplete")
 }
 
 func TestFormal_Stage15TaskWorkerCluster_NegativeControl_PrematurePausingOnGracefulPause(t *testing.T) {
@@ -115,14 +119,18 @@ func TestFormal_Stage15TaskWorkerCluster_NegativeControl_PrematurePausingOnGrace
     /\ UNCHANGED <<failed_pause_settled, task_status, active_attempt, next_attempt, bound_process,
                    pending_releases, post_release, terminal_status, worker_process,
                    worker_active, worker_fenced, worker_completed, exec_count,
-                   dispatched, dup_sent, start_exec_emitted, ckpt_emitted>>`
+                   dispatched, dup_sent, start_exec_emitted, ckpt_emitted,
+                   abortTarget, harnessAlive, containerAlive, containerCleanupBlocked,
+                   estopIssued, cancelCommitted>>`
 	const after = `    /\ graceful_pause_pending' = TRUE
     /\ task_status' = "PAUSING"
     /\ rpc_inflight' = rpc_inflight \cup {PauseTaskPkt(active_attempt, bound_process)}
     /\ UNCHANGED <<failed_pause_settled, active_attempt, next_attempt, bound_process,
                    pending_releases, post_release, terminal_status, worker_process,
                    worker_active, worker_fenced, worker_completed, exec_count,
-                   dispatched, dup_sent, start_exec_emitted, ckpt_emitted>>`
+                   dispatched, dup_sent, start_exec_emitted, ckpt_emitted,
+                   abortTarget, harnessAlive, containerAlive, containerCleanupBlocked,
+                   estopIssued, cancelCommitted>>`
 	mutant := replaceStage13Once(t, tla, before, after)
 	result := runStage13TLC(t, root, name, mutant, []byte(stage15GracefulPauseOnlyCfg))
 	combined := assertStage13Violated(t, result, "Invariant ClusterInv_WaitingAndPausedProtected is violated")
@@ -133,11 +141,13 @@ func TestFormal_Stage15TaskWorkerCluster_NegativeControl_DropPendingReleaseOnWor
 	root := requireStage13Prereqs(t)
 	name, tla, cfg := loadStage13Compose(t, root, stage15TaskWorkerCompose)
 	const before = `TaskOnWorkerDead ==
+    /\ NotAnyCancelPending
     /\ task_status \in {"LAUNCHING", "RUNNING"}
     /\ active_attempt # NONE
     /\ task_status' = "PAUSING"
     /\ pending_releases' = pending_releases \cup {active_attempt}`
 	const after = `TaskOnWorkerDead ==
+    /\ NotAnyCancelPending
     /\ task_status \in {"LAUNCHING", "RUNNING"}
     /\ active_attempt # NONE
     /\ task_status' = "PAUSING"

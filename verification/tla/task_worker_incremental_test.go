@@ -61,8 +61,8 @@ func TestTaskWorkerCluster_LockEntryNormalizedAndWithinBudget(t *testing.T) {
 	if want := tlcrunner.ComputeModelArtifactSHA256(tlaBytes, cfgBytes); recorded.ArtifactSHA256 != want {
 		t.Fatalf("artifact_sha256 = %s, want %s", recorded.ArtifactSHA256, want)
 	}
-	if recorded.DistinctStates <= 0 || recorded.DistinctStates > 200000 {
-		t.Fatalf("distinct_states = %d, want 0 < states <= 200000", recorded.DistinctStates)
+	if recorded.DistinctStates <= 0 || recorded.DistinctStates > 400000 {
+		t.Fatalf("distinct_states = %d, want 0 < states <= 400000", recorded.DistinctStates)
 	}
 }
 

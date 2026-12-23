@@ -21,6 +21,8 @@ var (
 		"terminal_status", "worker_process", "worker_active", "worker_fenced",
 		"worker_completed", "exec_count", "failed_pause_settled", "dispatched",
 		"dup_sent", "start_exec_emitted", "ckpt_emitted", "rpc_inflight",
+		"abortTarget", "harnessAlive", "containerAlive", "containerCleanupBlocked",
+		"estopIssued", "cancelCommitted",
 	}
 	taskWorkerActions = []string{
 		"TaskBindAndDispatch",
@@ -41,18 +43,23 @@ var (
 		"TaskPauseAfterHandoff",
 		"TaskPauseHandoffFailed",
 		"TaskRequestPauseImmediate",
-		"WorkerHandleAbortTask",
+		"WorkerHandleAbort",
+		"WorkerEmergencyStop",
 		"TaskHandleStartExecution",
 		"TaskHandleCheckpoint",
 		"TaskHandleComplete",
 		"TaskHandleWaitHuman",
 		"TaskSubmitDecision",
 		"TaskResume",
-		"TaskCancel",
+		"CancelStart",
+		"CancelBindCommit",
+		"SendWorkerAbort",
 		"TaskConfirmRelease",
+		"WorkerFinishCleanup",
 	}
 	taskWorkerForbiddenFairness = []string{
-		"TaskCancel",
+		"CancelStart",
+		"WorkerEmergencyStop",
 		"WorkerSelfFenceRotate",
 		"TaskOnWorkerDead",
 		"NetworkDuplicateStartTask",
@@ -70,10 +77,12 @@ var (
 		"WorkerCompletePauseHandoff",
 		"TaskPauseAfterHandoff",
 		"TaskPauseHandoffFailed",
-		"WorkerHandleAbortTask",
+		"WorkerHandleAbort",
 		"WorkerAcceptStartTask",
 		"WorkerDedupeStartTask",
 		"WorkerRejectStaleStartTask",
+		"CancelBindCommit",
+		"SendWorkerAbort",
 	}
 )
 
@@ -102,7 +111,7 @@ func taskWorkerComposeError(t *testing.T, path string) error {
 }
 
 // TestGenerateCompose_TaskWorkerClusterRendersAllActionsAndObligations covers
-// the happy path: all 27 actions, 19 lanes, and 6 cfg obligations render and
+// the happy path: all 31 actions, 25 lanes, and 11 cfg obligations render and
 // stay byte-stable across runs.
 func TestGenerateCompose_TaskWorkerClusterRendersAllActionsAndObligations(t *testing.T) {
 	t.Parallel()
@@ -150,7 +159,12 @@ func TestGenerateCompose_TaskWorkerClusterRendersAllActionsAndObligations(t *tes
 		"ClusterInv_TerminalImmutable ==",
 		"ClusterInv_WaitingAndPausedProtected ==",
 		"ClusterInv_ReleaseObligationPreserved ==",
+		"ClusterInv_CanceledTaskNeverLeaksUnabortedWorker ==",
+		"ClusterInv_CanceledTerminalNeverOverwritten ==",
+		"ClusterInv_EStopHarnessFirst ==",
+		"ClusterInv_EStopCleanupAfterHarness ==",
 		"ClusterLive_PauseAndTerminalConverge ==",
+		"ClusterLive_CanceledWorkerEventuallyAborted ==",
 	} {
 		if !strings.Contains(module, want) {
 			t.Fatalf("task_worker module is missing %q", want)
@@ -165,8 +179,13 @@ func TestGenerateCompose_TaskWorkerClusterRendersAllActionsAndObligations(t *tes
 		"  ClusterInv_TerminalImmutable\n" +
 		"  ClusterInv_WaitingAndPausedProtected\n" +
 		"  ClusterInv_ReleaseObligationPreserved\n" +
+		"  ClusterInv_CanceledTaskNeverLeaksUnabortedWorker\n" +
+		"  ClusterInv_CanceledTerminalNeverOverwritten\n" +
+		"  ClusterInv_EStopHarnessFirst\n" +
+		"  ClusterInv_EStopCleanupAfterHarness\n" +
 		"PROPERTIES\n" +
-		"  ClusterLive_PauseAndTerminalConverge\n"
+		"  ClusterLive_PauseAndTerminalConverge\n" +
+		"  ClusterLive_CanceledWorkerEventuallyAborted\n"
 	if string(cfg) != wantConfig {
 		t.Fatalf("task_worker cfg =\n%s\nwant\n%s", cfg, wantConfig)
 	}
@@ -177,8 +196,8 @@ func TestGenerateCompose_TaskWorkerClusterRendersAllActionsAndObligations(t *tes
 func assertTaskWorkerCanonicalChannelPolicy(t *testing.T, module string) {
 	t.Helper()
 	for _, want := range []string{
-		"TaskBindAndDispatch(p) ==\n    /\\ task_status = \"QUEUED\"",
-		"NetworkDuplicateStartTask(a, p) ==\n    /\\ [attempt |-> a, proc |-> p] \\in dispatched",
+		"TaskBindAndDispatch(p) ==\n    /\\ NotLiveCancelPending\n    /\\ task_status = \"QUEUED\"",
+		"NetworkDuplicateStartTask(a, p) ==\n    /\\ NotAnyCancelPending\n    /\\ estopIssued = FALSE\n    /\\ [attempt |-> a, proc |-> p] \\in dispatched",
 		`pkt.op = "StartTask" /\ pkt.attempt = active_attempt /\ pkt.proc = bound_process`,
 		`Cardinality(rpc_inflight) = 1`,
 		`"PauseTask", "PauseCheckpoint", "PauseCheckpointAck",`,
@@ -198,20 +217,42 @@ func assertTaskWorkerCanonicalChannelPolicy(t *testing.T, module string) {
 		!strings.Contains(complete, `/\ Cardinality(rpc_inflight) = 1 /\ \A pkt \in rpc_inflight :`) {
 		t.Fatalf("WorkerEmitComplete must admit matching AbortTask or one same-attempt pause packet for an active execution while pending:\n%s", complete)
 	}
-	for _, action := range []string{"TaskRequestPauseImmediate", "TaskCancel"} {
-		body := actionBody(t, module, action)
-		if strings.Count(body, `\A pkt \in rpc_inflight :`) != 2 ||
-			strings.Count(body, `pkt.op = "StartTask" /\ pkt.attempt = active_attempt /\ pkt.proc = bound_process`) != 2 ||
-			strings.Count(body, `pkt.op \in {"StartExecution", "Checkpoint", "CompleteTask", "WaitForHuman"}`) != 1 ||
-			strings.Count(body, `"PauseTask", "PauseCheckpoint", "PauseCheckpointAck",`) != 2 ||
-			strings.Count(body, `Cardinality(rpc_inflight) = 2`) != 2 ||
-			strings.Count(body, `Cardinality({ pkt \in rpc_inflight : pkt.op = "CompleteTask" }) = 1`) != 1 ||
-			strings.Count(body, `Cardinality({ pkt \in rpc_inflight :`) != 3 ||
-			strings.Count(body, `pkt.op = "StartTask" /\ pkt.attempt = active_attempt /\ pkt.proc = bound_process }) = 1`) != 1 ||
-			strings.Count(body, `Cardinality(rpc_inflight) = 1`) != 1 ||
-			strings.Contains(body, `Cardinality(rpc_inflight) = 1 /\ \A pkt \in rpc_inflight :`) {
-			t.Fatalf("%s must admit matching StartTask/callbacks, the bounded pause+CompleteTask mixture, and the bounded StartTask+pause pair:\n%s", action, body)
-		}
+	immediate := actionBody(t, module, "TaskRequestPauseImmediate")
+	if strings.Count(immediate, `\A pkt \in rpc_inflight :`) != 2 ||
+		strings.Count(immediate, `pkt.op = "StartTask" /\ pkt.attempt = active_attempt /\ pkt.proc = bound_process`) != 2 ||
+		strings.Count(immediate, `pkt.op \in {"StartExecution", "Checkpoint", "CompleteTask", "WaitForHuman"}`) != 1 ||
+		strings.Count(immediate, `"PauseTask", "PauseCheckpoint", "PauseCheckpointAck",`) != 2 ||
+		strings.Count(immediate, `Cardinality(rpc_inflight) = 2`) != 2 ||
+		strings.Count(immediate, `Cardinality({ pkt \in rpc_inflight : pkt.op = "CompleteTask" }) = 1`) != 1 ||
+		strings.Count(immediate, `Cardinality({ pkt \in rpc_inflight :`) != 3 ||
+		strings.Count(immediate, `pkt.op = "StartTask" /\ pkt.attempt = active_attempt /\ pkt.proc = bound_process }) = 1`) != 1 ||
+		strings.Count(immediate, `Cardinality(rpc_inflight) = 1`) != 1 ||
+		strings.Contains(immediate, `Cardinality(rpc_inflight) = 1 /\ \A pkt \in rpc_inflight :`) {
+		t.Fatalf("TaskRequestPauseImmediate must admit matching StartTask/callbacks, the bounded pause+CompleteTask mixture, and the bounded StartTask+pause pair:\n%s", immediate)
+	}
+	cancel := actionBody(t, module, "CancelBindCommit")
+	if !strings.Contains(cancel, `/\ CancelWorkerCovered`) ||
+		!strings.Contains(cancel, `\/ (active_attempt = NONE /\ CancelIdleChannelOK)`) ||
+		!strings.Contains(cancel, `\/ (active_attempt # NONE /\ CancelActiveChannelOK)`) {
+		t.Fatalf("CancelBindCommit must delegate worker coverage and channel bounds to its named predicates:\n%s", cancel)
+	}
+	cancelActive := actionBody(t, module, "CancelActiveChannelOK")
+	if strings.Count(cancelActive, `\A pkt \in rpc_inflight :`) != 1 ||
+		strings.Count(cancelActive, `pkt.op = "StartTask" /\ pkt.attempt = active_attempt /\ pkt.proc = bound_process`) != 2 ||
+		strings.Count(cancelActive, `pkt.op \in {"StartExecution", "Checkpoint", "CompleteTask", "WaitForHuman"}`) != 1 ||
+		strings.Count(cancelActive, `"PauseTask", "PauseCheckpoint", "PauseCheckpointAck",`) != 3 ||
+		strings.Count(cancelActive, `Cardinality(rpc_inflight) = 2`) != 1 ||
+		strings.Count(cancelActive, `Cardinality({ pkt \in rpc_inflight : pkt.op = "CompleteTask" }) = 1`) != 1 ||
+		strings.Count(cancelActive, `Cardinality({ pkt \in rpc_inflight :`) != 4 ||
+		strings.Count(cancelActive, `pkt.op = "StartTask" /\ pkt.attempt = active_attempt /\ pkt.proc = bound_process }) = 1`) != 1 ||
+		strings.Count(cancelActive, `Cardinality(rpc_inflight) = 1`) != 1 {
+		t.Fatalf("CancelActiveChannelOK must admit matching StartTask/callbacks, the bounded pause+CompleteTask mixture, and the bounded StartTask+pause pair:\n%s", cancelActive)
+	}
+	cancelIdle := actionBody(t, module, "CancelIdleChannelOK")
+	if !strings.Contains(cancelIdle, `Cardinality(rpc_inflight) = 3`) ||
+		!strings.Contains(cancelIdle, `AbortTaskPkt(a, p) \in rpc_inflight`) ||
+		strings.Count(cancelIdle, `"PauseTask", "PauseCheckpoint", "PauseCheckpointAck",`) != 2 {
+		t.Fatalf("CancelIdleChannelOK must admit an idle abort plus deferred pause/start/completion mixture:\n%s", cancelIdle)
 	}
 	rotation := actionBody(t, module, "WorkerSelfFenceRotate")
 	if !strings.Contains(rotation, `/\ task_status \in {"LAUNCHING", "RUNNING", "PAUSING"}`) ||
@@ -226,7 +267,7 @@ func assertTaskWorkerCanonicalChannelPolicy(t *testing.T, module string) {
 }
 
 // TestGenerateCompose_TaskWorkerClusterEveryActionConstrainsEveryLane reuses
-// the repository's unconstrained-variable contract over all 27 actions and
+// the repository's unconstrained-variable contract over all 30 actions and
 // enforces the three Next/assignment formatting invariants.
 func TestGenerateCompose_TaskWorkerClusterEveryActionConstrainsEveryLane(t *testing.T) {
 	t.Parallel()
@@ -514,7 +555,7 @@ func TestGenerateCompose_TaskWorkerNoVacuousExternalFairness(t *testing.T) {
 		}
 		matched := ""
 		for _, action := range taskWorkerFairActions {
-			if !strings.Contains(trimmed, action+"(") {
+			if !strings.Contains(trimmed, action+"(") && !strings.Contains(trimmed, action+")") {
 				continue
 			}
 			if matched != "" {
@@ -767,9 +808,9 @@ func TestGenerateCompose_TaskWorkerTwoPhaseGracefulPausePreservesRunningForCheck
 	})
 	t.Run("cancel_and_immediate_pause_during_inflight_graceful_checkpoint", func(t *testing.T) {
 		immediate := actionBody(t, module, "TaskRequestPauseImmediate")
-		cancel := actionBody(t, module, "TaskCancel")
+		cancel := actionBody(t, module, "CancelBindCommit") + "\n" + actionBody(t, module, "CancelActiveChannelOK")
 		release := actionBody(t, module, "TaskConfirmRelease")
-		for _, body := range []string{immediate, cancel} {
+		for _, body := range []string{immediate} {
 			if strings.Count(body, `\A pkt \in rpc_inflight :`) != 2 ||
 				!strings.Contains(body, `rpc_inflight = {}`) ||
 				!strings.Contains(body, `Cardinality(rpc_inflight) = 2`) ||
@@ -785,10 +826,12 @@ func TestGenerateCompose_TaskWorkerTwoPhaseGracefulPausePreservesRunningForCheck
 			t.Fatalf("TaskRequestPauseImmediate must win the control-first race against in-flight completion:\n%s", immediate)
 		}
 		if !strings.Contains(cancel, `/\ terminal_status = "none"`) ||
-			!strings.Contains(cancel, `/\ (active_attempt = NONE \/`) ||
+			!strings.Contains(cancel, `/\ CancelWorkerCovered`) ||
+			!strings.Contains(cancel, `\/ (active_attempt = NONE /\ CancelIdleChannelOK)`) ||
+			!strings.Contains(cancel, `\/ (active_attempt # NONE /\ CancelActiveChannelOK)`) ||
 			!strings.Contains(cancel, `/\ task_status' = "CANCELED"`) ||
 			!strings.Contains(cancel, `/\ terminal_status' = "CANCELED"`) {
-			t.Fatalf("TaskCancel must win the control-first race and accept a fresh terminal transition for a bound task:\n%s", cancel)
+			t.Fatalf("CancelBindCommit must win the control-first race and accept a fresh terminal transition for a bound task:\n%s", cancel)
 		}
 		completion := actionBody(t, module, "TaskHandleComplete")
 		if strings.Count(completion, `(terminal_status = "none" /\ task_status \in {"LAUNCHING", "RUNNING"} /\ active_attempt = a)`) != 6 {
@@ -848,7 +891,7 @@ func TestGenerateCompose_TaskWorkerTwoPhaseGracefulPausePreservesRunningForCheck
 					{op: "CompleteTask", attempt: "a1", proc: "none"},
 				},
 			}) {
-				t.Fatalf("TaskCancel must reject cardinality-3 StartTask+pause+Complete mixture for %s", op)
+				t.Fatalf("CancelBindCommit must reject cardinality-3 StartTask+pause+Complete mixture for %s", op)
 			}
 			if taskWorkerPauseChannelAllows(t, cancel, taskWorkerPauseOverlapState{
 				taskStatus: "LAUNCHING", activeAttempt: "a1", boundProcess: "p1",
@@ -857,13 +900,13 @@ func TestGenerateCompose_TaskWorkerTwoPhaseGracefulPausePreservesRunningForCheck
 					{op: op, attempt: "a1", proc: "p1"},
 				},
 			}) {
-				t.Fatalf("TaskCancel must reject mismatched StartTask process paired with pause packet %s", op)
+				t.Fatalf("CancelBindCommit must reject mismatched StartTask process paired with pause packet %s", op)
 			}
 			if taskWorkerPauseChannelAllows(t, cancel, taskWorkerPauseOverlapState{
 				taskStatus: "RUNNING", activeAttempt: "a2", boundProcess: "p1",
 				inFlight: []taskWorkerOverlapPacket{{op: op, attempt: "a1", proc: "p1"}},
 			}) {
-				t.Fatalf("TaskCancel must reject cross-attempt in-flight pause packet %s", op)
+				t.Fatalf("CancelBindCommit must reject cross-attempt pause packet %s", op)
 			}
 			if taskWorkerPauseChannelAllows(t, cancel, taskWorkerPauseOverlapState{
 				taskStatus: "RUNNING", activeAttempt: "a1", boundProcess: "p1",
@@ -872,12 +915,15 @@ func TestGenerateCompose_TaskWorkerTwoPhaseGracefulPausePreservesRunningForCheck
 					{op: "CompleteTask", attempt: "a2", proc: "none"},
 				},
 			}) {
-				t.Fatalf("TaskCancel must reject cross-attempt CompleteTask mixed with pause packet %s", op)
+				t.Fatalf("CancelBindCommit must reject cross-attempt CompleteTask mixed with pause packet %s", op)
 			}
 		}
-		if !strings.Contains(cancel, `THEN pending_releases \cup {active_attempt}`) ||
-			!strings.Contains(cancel, `THEN rpc_inflight \cup {AbortTaskPkt(active_attempt, bound_process)}`) {
-			t.Fatalf("TaskCancel must register release and emit AbortTask even with a pause packet in flight:\n%s", cancel)
+		cancelStart := actionBody(t, module, "CancelStart")
+		abortSend := actionBody(t, module, "SendWorkerAbort")
+		if !strings.Contains(cancelStart, `abortTarget' = [attempt |-> active_attempt, proc |-> bound_process]`) ||
+			!strings.Contains(cancel, `THEN pending_releases \cup {active_attempt}`) ||
+			!strings.Contains(abortSend, `rpc_inflight' = rpc_inflight \cup {AbortTaskPkt(abortTarget.attempt, abortTarget.proc)}`) {
+			t.Fatalf("CancelStart must snapshot the binding, CancelBindCommit must register release, and SendWorkerAbort must emit AbortTask even with a pause packet in flight:\n%s\n%s\n%s", cancelStart, cancel, abortSend)
 		}
 		if !strings.Contains(immediate, `THEN pending_releases \cup {active_attempt}`) ||
 			!strings.Contains(immediate, `THEN rpc_inflight \cup {AbortTaskPkt(active_attempt, bound_process)}`) {
@@ -891,7 +937,7 @@ func TestGenerateCompose_TaskWorkerTwoPhaseGracefulPausePreservesRunningForCheck
 		}
 		if !strings.Contains(release, `/\ a \in pending_releases`) ||
 			!strings.Contains(release, `/\ pending_releases' = pending_releases \ {a}`) ||
-			!strings.Contains(release, "rpc_inflight>>") {
+			!strings.Contains(release, "rpc_inflight, cancelCommitted>>") {
 			t.Fatalf("TaskConfirmRelease must drain pending_releases without waiting for stale pause packets:\n%s", release)
 		}
 	})
@@ -979,7 +1025,7 @@ func TestGenerateCompose_TaskWorkerCompletionDuringGracefulPauseRace(t *testing.
 	release := actionBody(t, module, "TaskConfirmRelease")
 	if !strings.Contains(release, `/\ a \in pending_releases`) ||
 		!strings.Contains(release, `/\ pending_releases' = pending_releases \ {a}`) ||
-		!strings.Contains(release, "rpc_inflight>>") {
+		!strings.Contains(release, "rpc_inflight, cancelCommitted>>") {
 		t.Fatalf("TaskConfirmRelease must drain the completion release while a pause packet remains:\n%s", release)
 	}
 	workerPause := actionBody(t, module, "WorkerHandlePauseTask")
@@ -1051,13 +1097,13 @@ type taskWorkerPauseOverlapState struct {
 // operation set from the rendered action body instead of duplicating it.
 func taskWorkerPauseChannelAllows(t *testing.T, body string, state taskWorkerPauseOverlapState) bool {
 	t.Helper()
-	guard := strings.Index(body, `rpc_inflight = {} \/`)
+	guard := strings.Index(body, `rpc_inflight = {}`)
 	if guard < 0 {
 		t.Fatalf("action body has no empty-channel or matching-packet guard:\n%s", body)
 	}
 	allowlists := parseTaskWorkerOpAllowlists(t, body[guard:])
-	if len(allowlists) != 3 {
-		t.Fatalf("action body has %d operation allowlists, want 3:\n%s", len(allowlists), body)
+	if len(allowlists) != 3 && len(allowlists) != 4 {
+		t.Fatalf("action body has %d operation allowlists, want 3 or 4:\n%s", len(allowlists), body)
 	}
 	if len(allowlists[2]) != len(allowlists[1]) {
 		t.Fatalf("StartTask+pause allowlist must match the pause packet allowlist:\n%s", body)
@@ -1203,16 +1249,33 @@ func TestGenerateCompose_TaskWorkerDropCompletedDedupMutationIsReachable(t *test
 	if taskWorkerAdmissionAllows(t, accept, authorized) {
 		t.Fatalf("WorkerAcceptStartTask must reject a second failed-pause replay at exec_count=2:\n%s", accept)
 	}
+	fresh := taskWorkerAdmissionState{startInflight: true, procMatches: true, cardinality0: true}
+	pendingCancel := fresh
+	pendingCancel.pendingLiveCancel = true
+	if taskWorkerAdmissionAllows(t, accept, pendingCancel) {
+		t.Fatalf("WorkerAcceptStartTask must reject a start while a live cancel snapshot is pending:\n%s", accept)
+	}
+	lateAfterCancel := fresh
+	if !taskWorkerAdmissionAllows(t, accept, lateAfterCancel) {
+		t.Fatalf("WorkerAcceptStartTask must locally reserve a delayed StartTask after a committed cancellation:\n%s", accept)
+	}
+	stopped := fresh
+	stopped.estopped = true
+	if taskWorkerAdmissionAllows(t, accept, stopped) {
+		t.Fatalf("WorkerAcceptStartTask must reject a start after E-Stop:\n%s", accept)
+	}
 }
 
 type taskWorkerAdmissionState struct {
-	startInflight bool
-	procMatches   bool
-	active        bool
-	completed     bool
-	cardinality0  bool
-	settled       bool
-	execCount     int
+	startInflight     bool
+	procMatches       bool
+	active            bool
+	completed         bool
+	cardinality0      bool
+	settled           bool
+	execCount         int
+	pendingLiveCancel bool
+	estopped          bool
 }
 
 func taskWorkerAdmissionAllows(t *testing.T, body string, state taskWorkerAdmissionState) bool {
@@ -1241,6 +1304,10 @@ func taskWorkerAdmissionAllows(t *testing.T, body string, state taskWorkerAdmiss
 			ok = !state.completed
 		case `Cardinality(worker_active) = 0`:
 			ok = state.cardinality0
+		case `NotLiveCancelPending`:
+			ok = !state.pendingLiveCancel
+		case `estopIssued = FALSE`:
+			ok = !state.estopped
 		case `(([attempt |-> a, proc |-> p] \in failed_pause_settled) => (exec_count[a] = 1))`:
 			ok = !state.settled || state.execCount == 1
 		default:
@@ -1402,14 +1469,24 @@ func TestGenerateCompose_TaskWorkerStaleProcessAndFencedCallbackIsolation(t *tes
 			}
 		}
 	}
-	cancel := actionBody(t, module, "TaskCancel")
+	cancel := actionBody(t, module, "CancelBindCommit")
 	for _, want := range []string{
 		"active_attempt # NONE",
-		"AbortTaskPkt(active_attempt, bound_process)",
 		"pending_releases' = IF active_attempt # NONE",
+		`abortTarget' = [attempt |-> active_attempt, proc |-> bound_process]`,
 	} {
 		if !strings.Contains(cancel, want) {
-			t.Fatalf("TaskCancel is missing %q:\n%s", want, cancel)
+			t.Fatalf("CancelBindCommit is missing %q:\n%s", want, cancel)
+		}
+	}
+	abortSend := actionBody(t, module, "SendWorkerAbort")
+	for _, want := range []string{
+		`terminal_status = "CANCELED"`,
+		`AbortTaskPkt(abortTarget.attempt, abortTarget.proc)`,
+		`rpc_inflight' = rpc_inflight \cup {AbortTaskPkt(abortTarget.attempt, abortTarget.proc)}`,
+	} {
+		if !strings.Contains(abortSend, want) {
+			t.Fatalf("SendWorkerAbort is missing %q:\n%s", want, abortSend)
 		}
 	}
 	t.Run("stale_attempt_pause_failure_preserves_newer_pending", func(t *testing.T) {

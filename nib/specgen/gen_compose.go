@@ -266,9 +266,14 @@ var composePatternSpecs = map[ComposePattern]composePatternSpec{
 			"ClusterInv_TerminalImmutable",
 			"ClusterInv_WaitingAndPausedProtected",
 			"ClusterInv_ReleaseObligationPreserved",
+			"ClusterInv_CanceledTaskNeverLeaksUnabortedWorker",
+			"ClusterInv_CanceledTerminalNeverOverwritten",
+			"ClusterInv_EStopHarnessFirst",
+			"ClusterInv_EStopCleanupAfterHarness",
 		},
 		properties: []string{
 			"ClusterLive_PauseAndTerminalConverge",
+			"ClusterLive_CanceledWorkerEventuallyAborted",
 		},
 	},
 }

@@ -10,15 +10,20 @@ VARIABLES task_status, active_attempt, next_attempt, bound_process,
           pending_releases, post_release, graceful_pause_pending,
           terminal_status, worker_process, worker_active, worker_fenced,
           worker_completed, exec_count, failed_pause_settled, dispatched,
-          dup_sent, start_exec_emitted, ckpt_emitted, rpc_inflight
+          dup_sent, start_exec_emitted, ckpt_emitted, rpc_inflight,
+          abortTarget, harnessAlive, containerAlive, containerCleanupBlocked,
+          estopIssued, cancelCommitted
 
 vars == <<task_status, active_attempt, next_attempt, bound_process,
           pending_releases, post_release, graceful_pause_pending,
           terminal_status, worker_process, worker_active, worker_fenced,
           worker_completed, exec_count, failed_pause_settled, dispatched,
-          dup_sent, start_exec_emitted, ckpt_emitted, rpc_inflight>>
+          dup_sent, start_exec_emitted, ckpt_emitted, rpc_inflight,
+          abortTarget, harnessAlive, containerAlive, containerCleanupBlocked,
+          estopIssued, cancelCommitted>>
 
 NONE == "none"
+IDLE == "idle"
 Ops == {"AbortTask", "Checkpoint", "CompleteTask", "PauseTask", "StartExecution", "StartTask", "WaitForHuman"}
 ReplyValues == {"Accepted", "Duplicate", "Stale", "none"}
 
@@ -29,6 +34,15 @@ TaskStatuses == {
 PostReleaseTargets == {"none", "requeue", "pause", "wait_human"}
 TerminalStatuses == {"none", "SUCCEEDED", "CANCELED"}
 WorkerRec == [attempt : Attempts, proc : Processes]
+IdleAbort == [attempt |-> IDLE, proc |-> IDLE]
+
+\* CancelStart snapshots the current binding into abortTarget. The positive
+\* CancelBindCommit path unconditionally captures the live binding; the
+\* mutation controls use cancelSnapshotAttempt/cancelSnapshotProcess or a
+\* cleared binding to prove stale-target safety. These read-only observers
+\* expose the snapshot captured by CancelStart to those controls.
+cancelSnapshotAttempt == abortTarget.attempt
+cancelSnapshotProcess == abortTarget.proc
 
 NextAttempt(a) == IF a = "a1" THEN "a2" ELSE "done"
 ClampExec(n) == IF n >= 2 THEN 2 ELSE n
@@ -83,6 +97,12 @@ TypeOK ==
     /\ exec_count \in [Attempts -> 0..2]
     /\ dispatched \in SUBSET WorkerRec
     /\ dup_sent \in SUBSET Attempts
+    /\ abortTarget \in [attempt : Attempts \cup {NONE, IDLE}, proc : Processes \cup {NONE, IDLE}]
+    /\ harnessAlive \in BOOLEAN
+    /\ containerAlive \in BOOLEAN
+    /\ containerCleanupBlocked \in BOOLEAN
+    /\ estopIssued \in BOOLEAN
+    /\ cancelCommitted \in BOOLEAN
     /\ start_exec_emitted \in SUBSET Attempts
     /\ ckpt_emitted \in SUBSET Attempts
     /\ rpc_inflight \in SUBSET PacketSet
@@ -107,12 +127,25 @@ Init ==
     /\ start_exec_emitted = {}
     /\ ckpt_emitted = {}
     /\ rpc_inflight = {}
+    /\ abortTarget = IdleAbort
+    /\ harnessAlive = FALSE
+    /\ containerAlive = TRUE
+    /\ containerCleanupBlocked = TRUE
+    /\ estopIssued = FALSE
+    /\ cancelCommitted = FALSE
+
+CancelLivePending == terminal_status = "none" /\ abortTarget # IdleAbort /\ abortTarget.attempt # NONE
+CancelAnyPending == terminal_status = "none" /\ abortTarget # IdleAbort
+NotLiveCancelPending == ~CancelLivePending
+NotAnyCancelPending == ~CancelAnyPending
 
 TaskBindAndDispatch(p) ==
+    /\ NotLiveCancelPending
     /\ task_status = "QUEUED"
     /\ next_attempt \in Attempts
     /\ pending_releases = {}
     /\ rpc_inflight = {}
+    /\ estopIssued = FALSE
     /\ (p = worker_process \/ p = "p1")
     /\ task_status' = "LAUNCHING"
     /\ active_attempt' = next_attempt
@@ -123,27 +156,34 @@ TaskBindAndDispatch(p) ==
     /\ UNCHANGED <<failed_pause_settled, post_release, graceful_pause_pending, terminal_status,
                    worker_process, worker_active, worker_fenced, worker_completed,
                    exec_count, dup_sent, start_exec_emitted, ckpt_emitted,
-                   pending_releases>>
+                   pending_releases, abortTarget, harnessAlive, containerAlive,
+                   containerCleanupBlocked, estopIssued, cancelCommitted>>
 
 NetworkDuplicateStartTask(a, p) ==
+    /\ NotAnyCancelPending
+    /\ estopIssued = FALSE
     /\ [attempt |-> a, proc |-> p] \in dispatched
     /\ a \notin dup_sent
     /\ task_status \in {"LAUNCHING", "RUNNING", "SUCCEEDED"}
     /\ StartTaskPkt(a, p) \notin rpc_inflight
     /\ rpc_inflight = {}
+    /\ abortTarget = IdleAbort
     /\ dup_sent' = dup_sent \cup {a}
     /\ rpc_inflight' = rpc_inflight \cup {StartTaskPkt(a, p)}
     /\ UNCHANGED <<failed_pause_settled, task_status, active_attempt, next_attempt, bound_process,
                    pending_releases, post_release, graceful_pause_pending,
                    terminal_status, worker_process, worker_active, worker_fenced,
                    worker_completed, exec_count, dispatched, start_exec_emitted,
-                   ckpt_emitted>>
+                   ckpt_emitted, abortTarget, harnessAlive, containerAlive,
+                   containerCleanupBlocked, estopIssued, cancelCommitted>>
 
 WorkerAcceptStartTask(a, p) ==
+    /\ NotLiveCancelPending
     /\ StartTaskPkt(a, p) \in rpc_inflight
     /\ p = worker_process
     /\ [attempt |-> a, proc |-> p] \notin worker_active
     /\ [attempt |-> a, proc |-> p] \notin worker_completed
+    /\ estopIssued = FALSE
     /\ Cardinality(worker_active) = 0
     /\ (([attempt |-> a, proc |-> p] \in failed_pause_settled) => (exec_count[a] = 1))
     /\ rpc_inflight' = rpc_inflight \ {StartTaskPkt(a, p)}
@@ -153,9 +193,11 @@ WorkerAcceptStartTask(a, p) ==
                    pending_releases, post_release, graceful_pause_pending,
                    terminal_status, worker_process, worker_fenced,
                    worker_completed, dispatched, dup_sent, start_exec_emitted,
-                   ckpt_emitted>>
+                   ckpt_emitted, abortTarget, harnessAlive, containerAlive,
+                   containerCleanupBlocked, estopIssued, cancelCommitted>>
 
 WorkerDedupeStartTask(a, p) ==
+    /\ NotAnyCancelPending
     /\ StartTaskPkt(a, p) \in rpc_inflight
     /\ p = worker_process
     /\ ([attempt |-> a, proc |-> p] \in worker_active \/ [attempt |-> a, proc |-> p] \in worker_completed)
@@ -164,19 +206,24 @@ WorkerDedupeStartTask(a, p) ==
                    pending_releases, post_release, graceful_pause_pending,
                    terminal_status, worker_process, worker_active, worker_fenced,
                    worker_completed, exec_count, dispatched, dup_sent,
-                   start_exec_emitted, ckpt_emitted>>
+                   start_exec_emitted, ckpt_emitted, abortTarget, harnessAlive,
+                   containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
 
 WorkerRejectStaleStartTask(a, p) ==
+    /\ NotAnyCancelPending
     /\ StartTaskPkt(a, p) \in rpc_inflight
-    /\ p # worker_process
+    /\ (p # worker_process \/ estopIssued = TRUE)
     /\ rpc_inflight' = rpc_inflight \ {StartTaskPkt(a, p)}
     /\ UNCHANGED <<failed_pause_settled, task_status, active_attempt, next_attempt, bound_process,
                    pending_releases, post_release, graceful_pause_pending,
                    terminal_status, worker_process, worker_active, worker_fenced,
                    worker_completed, exec_count, dispatched, dup_sent,
-                   start_exec_emitted, ckpt_emitted>>
+                   start_exec_emitted, ckpt_emitted, abortTarget, harnessAlive,
+                   containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
 
 WorkerEmitStartExecution(a, p) ==
+    /\ NotLiveCancelPending
+    /\ estopIssued = FALSE
     /\ \A pkt \in rpc_inflight : (pkt.op = "AbortTask" /\ pkt.attempt = a /\ pkt.proc = p)
     /\ (([attempt |-> a, proc |-> p] \in worker_active /\ a \notin start_exec_emitted)
         \/ [attempt |-> a, proc |-> p] \in worker_fenced)
@@ -190,12 +237,16 @@ WorkerEmitStartExecution(a, p) ==
     /\ UNCHANGED <<failed_pause_settled, task_status, active_attempt, next_attempt, bound_process,
                    pending_releases, post_release, graceful_pause_pending,
                    terminal_status, worker_process, worker_active, worker_completed,
-                   exec_count, dispatched, dup_sent, ckpt_emitted>>
+                   exec_count, dispatched, dup_sent, ckpt_emitted, harnessAlive,
+                   containerAlive, containerCleanupBlocked, estopIssued, abortTarget, cancelCommitted>>
 
 WorkerEmitCheckpoint(a, p) ==
+    /\ NotAnyCancelPending
+    /\ estopIssued = FALSE
     /\ \A pkt \in rpc_inflight : (pkt.op = "AbortTask" /\ pkt.attempt = a /\ pkt.proc = p)
     /\ (([attempt |-> a, proc |-> p] \in worker_active /\ a \notin ckpt_emitted)
         \/ [attempt |-> a, proc |-> p] \in worker_fenced)
+    /\ abortTarget = IdleAbort
     /\ rpc_inflight' = rpc_inflight \cup {CheckpointPkt(a)}
     /\ ckpt_emitted' = IF [attempt |-> a, proc |-> p] \in worker_active
         THEN ckpt_emitted \cup {a}
@@ -206,7 +257,9 @@ WorkerEmitCheckpoint(a, p) ==
     /\ UNCHANGED <<failed_pause_settled, task_status, active_attempt, next_attempt, bound_process,
                    pending_releases, post_release, graceful_pause_pending,
                    terminal_status, worker_process, worker_active, worker_completed,
-                   exec_count, dispatched, dup_sent, start_exec_emitted>>
+                   exec_count, dispatched, dup_sent, start_exec_emitted,
+                   abortTarget, harnessAlive, containerAlive, containerCleanupBlocked,
+                   estopIssued, cancelCommitted>>
 
 \* Completion is sent on an execution-independent RPC context, so an active
 \* worker execution may emit CompleteTask while a same-attempt graceful-pause
@@ -215,6 +268,7 @@ WorkerEmitCheckpoint(a, p) ==
 \* bounded to an empty channel, matching AbortTask only, or one same-attempt
 \* pause packet while the execution is still active (state-budget bound).
 WorkerEmitComplete(a, p) ==
+    /\ NotAnyCancelPending
     /\ (rpc_inflight = {}
         \/ (\A pkt \in rpc_inflight :
             pkt.op = "AbortTask" /\ pkt.attempt = a /\ pkt.proc = p)
@@ -232,12 +286,18 @@ WorkerEmitComplete(a, p) ==
     /\ worker_fenced' = IF [attempt |-> a, proc |-> p] \in worker_fenced
         THEN worker_fenced \ {[attempt |-> a, proc |-> p]}
         ELSE worker_fenced
+    /\ harnessAlive' = IF ([attempt |-> a, proc |-> p] \in worker_active)
+        THEN FALSE
+        ELSE harnessAlive
     /\ UNCHANGED <<failed_pause_settled, task_status, active_attempt, next_attempt, bound_process,
                    pending_releases, post_release, graceful_pause_pending,
                    terminal_status, worker_process, exec_count, dispatched,
-                   dup_sent, start_exec_emitted, ckpt_emitted>>
+                   dup_sent, start_exec_emitted, ckpt_emitted, abortTarget,
+                   containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
 
 WorkerEmitWaitHuman(a, p) ==
+    /\ NotAnyCancelPending
+    /\ estopIssued = FALSE
     /\ \A pkt \in rpc_inflight : (pkt.op = "AbortTask" /\ pkt.attempt = a /\ pkt.proc = p)
     /\ ([attempt |-> a, proc |-> p] \in worker_active \/ [attempt |-> a, proc |-> p] \in worker_fenced)
     /\ rpc_inflight' = rpc_inflight \cup {WaitForHumanPkt(a)}
@@ -248,12 +308,18 @@ WorkerEmitWaitHuman(a, p) ==
     /\ worker_fenced' = IF [attempt |-> a, proc |-> p] \in worker_fenced
         THEN worker_fenced \ {[attempt |-> a, proc |-> p]}
         ELSE worker_fenced
+    /\ harnessAlive' = IF ([attempt |-> a, proc |-> p] \in worker_active)
+        THEN FALSE
+        ELSE harnessAlive
     /\ UNCHANGED <<failed_pause_settled, task_status, active_attempt, next_attempt, bound_process,
                    pending_releases, post_release, graceful_pause_pending,
                    terminal_status, worker_process, exec_count, dispatched,
-                   dup_sent, start_exec_emitted, ckpt_emitted>>
+                   dup_sent, start_exec_emitted, ckpt_emitted, abortTarget,
+                   containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
 
 WorkerSelfFenceRotate ==
+    /\ NotAnyCancelPending
+    /\ estopIssued = FALSE
     /\ worker_process = "p1"
     /\ task_status \in {"LAUNCHING", "RUNNING", "PAUSING"}
     /\ worker_active # {}
@@ -261,25 +327,33 @@ WorkerSelfFenceRotate ==
     /\ worker_fenced' = worker_fenced \cup worker_active
     /\ worker_active' = {}
     /\ worker_completed' = {}
+    /\ harnessAlive' = IF worker_active # {} THEN FALSE ELSE harnessAlive
     /\ UNCHANGED <<failed_pause_settled, task_status, active_attempt, next_attempt, bound_process,
                    pending_releases, post_release, graceful_pause_pending,
                    terminal_status, exec_count, dispatched, dup_sent,
-                   start_exec_emitted, ckpt_emitted, rpc_inflight>>
+                   start_exec_emitted, ckpt_emitted, rpc_inflight,
+                   abortTarget, containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
 
 TaskOnWorkerDead ==
+    /\ NotAnyCancelPending
     /\ task_status \in {"LAUNCHING", "RUNNING"}
     /\ active_attempt # NONE
     /\ task_status' = "PAUSING"
     /\ pending_releases' = pending_releases \cup {active_attempt}
+    /\ estopIssued = FALSE
     /\ post_release' = "requeue"
     /\ active_attempt' = NONE
     /\ bound_process' = NONE
     /\ graceful_pause_pending' = FALSE
-    /\ UNCHANGED <<failed_pause_settled, next_attempt, terminal_status, worker_process, worker_active,
-                   worker_fenced, worker_completed, exec_count, dispatched,
-                   dup_sent, start_exec_emitted, ckpt_emitted, rpc_inflight>>
+    /\ UNCHANGED <<failed_pause_settled, next_attempt, terminal_status, worker_process,
+                   worker_active, worker_fenced, worker_completed, exec_count, dispatched,
+                   dup_sent, start_exec_emitted, ckpt_emitted, rpc_inflight,
+                   abortTarget, harnessAlive, containerAlive, containerCleanupBlocked,
+                   estopIssued, cancelCommitted>>
 
 ControllerRequestGracefulPause ==
+    /\ NotAnyCancelPending
+    /\ estopIssued = FALSE
     /\ task_status \in {"LAUNCHING", "RUNNING"}
     /\ ~graceful_pause_pending
     /\ active_attempt # NONE
@@ -292,7 +366,9 @@ ControllerRequestGracefulPause ==
     /\ UNCHANGED <<failed_pause_settled, task_status, active_attempt, next_attempt, bound_process,
                    pending_releases, post_release, terminal_status, worker_process,
                    worker_active, worker_fenced, worker_completed, exec_count,
-                   dispatched, dup_sent, start_exec_emitted, ckpt_emitted>>
+                   dispatched, dup_sent, start_exec_emitted, ckpt_emitted,
+                   abortTarget, harnessAlive, containerAlive, containerCleanupBlocked,
+                   estopIssued, cancelCommitted>>
 
 \* Worker-first pause handling: an active reservation hands off through a
 \* checkpoint; a bound lease with no active handle (including LAUNCHING before
@@ -300,6 +376,7 @@ ControllerRequestGracefulPause ==
 \* controller treats as handoff done and pauses the TaskActor directly; a
 \* retained failed handoff or wrong process replays failure and keeps the lease.
 WorkerHandlePauseTask(a, p) ==
+    /\ NotAnyCancelPending
     /\ PauseTaskPkt(a, p) \in rpc_inflight
     /\ rpc_inflight' = IF ([attempt |-> a, proc |-> p] \in worker_active /\ p = worker_process)
         THEN (rpc_inflight \ {PauseTaskPkt(a, p)}) \cup {PauseCheckpointPkt(a, p)}
@@ -310,7 +387,8 @@ WorkerHandlePauseTask(a, p) ==
                    pending_releases, post_release, graceful_pause_pending,
                    terminal_status, worker_process, worker_active, worker_fenced,
                    worker_completed, exec_count, dispatched, dup_sent,
-                   start_exec_emitted, ckpt_emitted>>
+                   start_exec_emitted, ckpt_emitted, abortTarget, harnessAlive,
+                   containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
 
 \* Failure settles the failed execution without completion dedupe, keeps
 \* exec_count as retained execution history, and records the settled handle in
@@ -318,6 +396,7 @@ WorkerHandlePauseTask(a, p) ==
 \* replay with fresh emission caps; a plain PauseTask retry sees no active
 \* record and replays failure without a fresh checkpoint or release obligation.
 TaskHandlePauseCheckpoint(a, p) ==
+    /\ NotAnyCancelPending
     /\ PauseCheckpointPkt(a, p) \in rpc_inflight
     /\ \/ /\ (task_status \in {"LAUNCHING", "RUNNING"} /\ active_attempt = a)
           /\ rpc_inflight' = (rpc_inflight \ {PauseCheckpointPkt(a, p)}) \cup {PauseCheckpointAckPkt(a, p)}
@@ -328,6 +407,7 @@ TaskHandlePauseCheckpoint(a, p) ==
           /\ exec_count' = exec_count
           /\ start_exec_emitted' = start_exec_emitted
           /\ ckpt_emitted' = ckpt_emitted
+          /\ harnessAlive' = harnessAlive
        \/ /\ (task_status \in {"LAUNCHING", "RUNNING"} /\ active_attempt = a)
           /\ rpc_inflight' = (rpc_inflight \ {PauseCheckpointPkt(a, p)}) \cup {PauseHandoffFailedPkt(a)}
           /\ task_status' = task_status
@@ -345,6 +425,9 @@ TaskHandlePauseCheckpoint(a, p) ==
           /\ ckpt_emitted' = IF ([attempt |-> a, proc |-> p] \in worker_active /\ p = worker_process)
               THEN ckpt_emitted \ {a}
               ELSE ckpt_emitted
+          /\ harnessAlive' = IF ([attempt |-> a, proc |-> p] \in worker_active /\ p = worker_process)
+              THEN FALSE
+              ELSE harnessAlive
        \/ /\ ~(task_status \in {"LAUNCHING", "RUNNING"} /\ active_attempt = a)
           /\ rpc_inflight' = (rpc_inflight \ {PauseCheckpointPkt(a, p)}) \cup {PauseHandoffFailedPkt(a)}
           /\ task_status' = task_status
@@ -354,11 +437,15 @@ TaskHandlePauseCheckpoint(a, p) ==
           /\ exec_count' = exec_count
           /\ start_exec_emitted' = start_exec_emitted
           /\ ckpt_emitted' = ckpt_emitted
+          /\ harnessAlive' = harnessAlive
     /\ UNCHANGED <<active_attempt, next_attempt, bound_process, pending_releases,
                    post_release, graceful_pause_pending, terminal_status,
-                   worker_process, worker_fenced, dispatched, dup_sent>>
+                   worker_process, worker_fenced, dispatched, dup_sent,
+                   abortTarget, containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
 
 WorkerCompletePauseHandoff(a, p) ==
+    /\ NotAnyCancelPending
+    /\ estopIssued = FALSE
     /\ PauseCheckpointAckPkt(a, p) \in rpc_inflight
     /\ rpc_inflight' = IF ([attempt |-> a, proc |-> p] \in worker_active /\ p = worker_process)
         THEN (rpc_inflight \ {PauseCheckpointAckPkt(a, p)}) \cup {PauseHandoffDonePkt(a)}
@@ -369,12 +456,18 @@ WorkerCompletePauseHandoff(a, p) ==
     /\ worker_completed' = IF ([attempt |-> a, proc |-> p] \in worker_active /\ p = worker_process)
         THEN worker_completed \cup {[attempt |-> a, proc |-> p]}
         ELSE worker_completed
+    /\ harnessAlive' = IF ([attempt |-> a, proc |-> p] \in worker_active /\ p = worker_process)
+        THEN FALSE
+        ELSE harnessAlive
     /\ UNCHANGED <<failed_pause_settled, task_status, active_attempt, next_attempt, bound_process,
                    pending_releases, post_release, graceful_pause_pending,
                    terminal_status, worker_process, worker_fenced, exec_count,
-                   dispatched, dup_sent, start_exec_emitted, ckpt_emitted>>
+                   dispatched, dup_sent, start_exec_emitted, ckpt_emitted,
+                   abortTarget, containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
 
 TaskPauseAfterHandoff(a) ==
+    /\ NotAnyCancelPending
+    /\ estopIssued = FALSE
     /\ PauseHandoffDonePkt(a) \in rpc_inflight
     /\ rpc_inflight' = rpc_inflight \ {PauseHandoffDonePkt(a)}
     /\ task_status' = IF (task_status \in {"LAUNCHING", "RUNNING"} /\ graceful_pause_pending /\ active_attempt = a)
@@ -397,9 +490,13 @@ TaskPauseAfterHandoff(a) ==
         ELSE graceful_pause_pending
     /\ UNCHANGED <<failed_pause_settled, next_attempt, terminal_status, worker_process, worker_active,
                    worker_fenced, worker_completed, exec_count, dispatched,
-                   dup_sent, start_exec_emitted, ckpt_emitted>>
+                   dup_sent, start_exec_emitted, ckpt_emitted,
+                   abortTarget, harnessAlive, containerAlive,
+                   containerCleanupBlocked, estopIssued, cancelCommitted>>
 
 TaskPauseHandoffFailed(a) ==
+    /\ NotAnyCancelPending
+    /\ estopIssued = FALSE
     /\ PauseHandoffFailedPkt(a) \in rpc_inflight
     /\ rpc_inflight' = rpc_inflight \ {PauseHandoffFailedPkt(a)}
     /\ graceful_pause_pending' = IF (graceful_pause_pending /\ active_attempt = a)
@@ -408,9 +505,13 @@ TaskPauseHandoffFailed(a) ==
     /\ UNCHANGED <<failed_pause_settled, task_status, active_attempt, next_attempt, bound_process,
                    pending_releases, post_release, terminal_status, worker_process,
                    worker_active, worker_fenced, worker_completed, exec_count,
-                   dispatched, dup_sent, start_exec_emitted, ckpt_emitted>>
+                   dispatched, dup_sent, start_exec_emitted, ckpt_emitted,
+                   abortTarget, harnessAlive, containerAlive, containerCleanupBlocked,
+                   estopIssued, cancelCommitted>>
 
 TaskRequestPauseImmediate ==
+    /\ NotAnyCancelPending
+    /\ estopIssued = FALSE
     /\ (task_status \in {"QUEUED", "WAITING_HUMAN", "LAUNCHING", "RUNNING"}
         \/ (task_status = "PAUSING" /\ post_release # "pause"))
     /\ (task_status \notin {"LAUNCHING", "RUNNING"} \/
@@ -461,35 +562,85 @@ TaskRequestPauseImmediate ==
         ELSE rpc_inflight
     /\ UNCHANGED <<failed_pause_settled, next_attempt, terminal_status, worker_process, worker_active,
                    worker_fenced, worker_completed, exec_count, dispatched,
-                   dup_sent, start_exec_emitted, ckpt_emitted>>
+                   dup_sent, start_exec_emitted, ckpt_emitted, abortTarget,
+                   harnessAlive, containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
 
-WorkerHandleAbortTask(a, p) ==
+WorkerHandleAbort(a, p) ==
     /\ AbortTaskPkt(a, p) \in rpc_inflight
     /\ rpc_inflight' = rpc_inflight \ {AbortTaskPkt(a, p)}
+    /\ estopIssued = FALSE
     /\ worker_active' = IF ([attempt |-> a, proc |-> p] \in worker_active /\ p = worker_process)
         THEN worker_active \ {[attempt |-> a, proc |-> p]}
         ELSE worker_active
     /\ worker_completed' = IF ([attempt |-> a, proc |-> p] \in worker_active /\ p = worker_process)
         THEN worker_completed \cup {[attempt |-> a, proc |-> p]}
         ELSE worker_completed
+    /\ harnessAlive' = IF ([attempt |-> a, proc |-> p] \in worker_active /\ p = worker_process)
+        THEN FALSE
+        ELSE harnessAlive
     /\ UNCHANGED <<failed_pause_settled, task_status, active_attempt, next_attempt, bound_process,
                    pending_releases, post_release, graceful_pause_pending,
                    terminal_status, worker_process, worker_fenced, exec_count,
-                   dispatched, dup_sent, start_exec_emitted, ckpt_emitted>>
+                   dispatched, dup_sent, start_exec_emitted, ckpt_emitted,
+                   abortTarget, containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
+
+WorkerEmergencyStop ==
+    /\ estopIssued = FALSE
+    /\ harnessAlive = TRUE
+    /\ estopIssued' = TRUE
+    /\ harnessAlive' = FALSE
+    /\ containerAlive' = IF containerCleanupBlocked THEN containerAlive ELSE FALSE
+    /\ graceful_pause_pending' = FALSE
+    /\ rpc_inflight' = {}
+    /\ worker_active' = {}
+    /\ UNCHANGED <<failed_pause_settled, task_status, active_attempt, next_attempt, bound_process,
+                   pending_releases, post_release, terminal_status, worker_process,
+                   worker_fenced, worker_completed, exec_count, dispatched, dup_sent,
+                   start_exec_emitted, ckpt_emitted, abortTarget, containerCleanupBlocked,
+                   cancelCommitted>>
+
+WorkerFinishCleanup ==
+    /\ estopIssued = TRUE
+    /\ harnessAlive = FALSE
+    /\ containerAlive = TRUE
+    /\ containerAlive' = FALSE
+    /\ containerCleanupBlocked' = FALSE
+    /\ UNCHANGED <<failed_pause_settled, task_status, active_attempt, next_attempt, bound_process,
+                   pending_releases, post_release, graceful_pause_pending,
+                   terminal_status, worker_process, worker_active, worker_fenced,
+                   worker_completed, exec_count, dispatched, dup_sent,
+                   start_exec_emitted, ckpt_emitted, rpc_inflight, abortTarget,
+                   harnessAlive, estopIssued, cancelCommitted>>
 
 TaskHandleStartExecution(a) ==
+    /\ NotLiveCancelPending
+    /\ estopIssued = FALSE
     /\ StartExecutionPkt(a) \in rpc_inflight
     /\ rpc_inflight' = rpc_inflight \ {StartExecutionPkt(a)}
-    /\ task_status' = IF (task_status = "LAUNCHING" /\ active_attempt = a)
+    /\ task_status' = IF (task_status = "LAUNCHING" /\ active_attempt = a
+                          /\ \E p \in Processes : [attempt |-> a, proc |-> p] \in worker_active)
         THEN "RUNNING"
         ELSE task_status
+    /\ worker_active' = IF (task_status = "LAUNCHING" /\ active_attempt = a)
+        THEN worker_active
+        ELSE { r \in worker_active : r.attempt # a }
+    /\ worker_completed' = IF (task_status = "LAUNCHING" /\ active_attempt = a)
+        THEN worker_completed
+        ELSE worker_completed \cup { r \in worker_active : r.attempt = a }
+    /\ harnessAlive' = IF (task_status = "LAUNCHING" /\ active_attempt = a
+                           /\ \E p \in Processes : [attempt |-> a, proc |-> p] \in worker_active)
+        THEN TRUE
+        ELSE IF (\E r \in worker_active : r.attempt = a) THEN FALSE ELSE harnessAlive
     /\ UNCHANGED <<failed_pause_settled, active_attempt, next_attempt, bound_process, pending_releases,
                    post_release, graceful_pause_pending, terminal_status,
-                   worker_process, worker_active, worker_fenced, worker_completed,
+                   worker_process, worker_fenced,
                    exec_count, dispatched, dup_sent, start_exec_emitted,
-                   ckpt_emitted>>
+                   ckpt_emitted, abortTarget, containerAlive,
+                   containerCleanupBlocked, estopIssued, cancelCommitted>>
 
 TaskHandleCheckpoint(a) ==
+    /\ NotAnyCancelPending
+    /\ estopIssued = FALSE
     /\ CheckpointPkt(a) \in rpc_inflight
     /\ rpc_inflight' = rpc_inflight \ {CheckpointPkt(a)}
     /\ task_status' = IF (terminal_status = "none" /\ task_status \in {"LAUNCHING", "RUNNING"} /\ active_attempt = a)
@@ -499,14 +650,17 @@ TaskHandleCheckpoint(a) ==
                    post_release, graceful_pause_pending, terminal_status,
                    worker_process, worker_active, worker_fenced, worker_completed,
                    exec_count, dispatched, dup_sent, start_exec_emitted,
-                   ckpt_emitted>>
+                   ckpt_emitted, abortTarget, harnessAlive, containerAlive,
+                   containerCleanupBlocked, estopIssued, cancelCommitted>>
 
 TaskHandleComplete(a) ==
+    /\ NotAnyCancelPending
     /\ CompleteTaskPkt(a) \in rpc_inflight
     /\ rpc_inflight' = rpc_inflight \ {CompleteTaskPkt(a)}
     /\ task_status' = IF (terminal_status = "none" /\ task_status \in {"LAUNCHING", "RUNNING"} /\ active_attempt = a)
         THEN "SUCCEEDED"
         ELSE task_status
+    /\ estopIssued = FALSE
     /\ terminal_status' = IF (terminal_status = "none" /\ task_status \in {"LAUNCHING", "RUNNING"} /\ active_attempt = a)
         THEN "SUCCEEDED"
         ELSE terminal_status
@@ -524,9 +678,12 @@ TaskHandleComplete(a) ==
         ELSE graceful_pause_pending
     /\ UNCHANGED <<failed_pause_settled, next_attempt, post_release, worker_process, worker_active,
                    worker_fenced, worker_completed, exec_count, dispatched,
-                   dup_sent, start_exec_emitted, ckpt_emitted>>
+                   dup_sent, start_exec_emitted, ckpt_emitted, abortTarget,
+                   harnessAlive, containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
 
 TaskHandleWaitHuman(a) ==
+    /\ NotAnyCancelPending
+    /\ estopIssued = FALSE
     /\ WaitForHumanPkt(a) \in rpc_inflight
     /\ rpc_inflight' = rpc_inflight \ {WaitForHumanPkt(a)}
     /\ task_status' = IF (terminal_status = "none" /\ task_status \in {"LAUNCHING", "RUNNING"} /\ active_attempt = a)
@@ -549,18 +706,24 @@ TaskHandleWaitHuman(a) ==
         ELSE graceful_pause_pending
     /\ UNCHANGED <<failed_pause_settled, next_attempt, terminal_status, worker_process, worker_active,
                    worker_fenced, worker_completed, exec_count, dispatched,
-                   dup_sent, start_exec_emitted, ckpt_emitted>>
+                   dup_sent, start_exec_emitted, ckpt_emitted, abortTarget,
+                   harnessAlive, containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
 
 TaskSubmitDecision ==
+    /\ NotAnyCancelPending
+    /\ estopIssued = FALSE
     /\ task_status = "WAITING_HUMAN"
     /\ task_status' = "DECISION_ANSWERED"
     /\ UNCHANGED <<failed_pause_settled, active_attempt, next_attempt, bound_process, pending_releases,
                    post_release, graceful_pause_pending, terminal_status,
                    worker_process, worker_active, worker_fenced, worker_completed,
                    exec_count, dispatched, dup_sent, start_exec_emitted,
-                   ckpt_emitted, rpc_inflight>>
+                   ckpt_emitted, rpc_inflight, abortTarget, harnessAlive,
+                   containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
 
 TaskResume ==
+    /\ NotAnyCancelPending
+    /\ estopIssued = FALSE
     /\ task_status \in {"PAUSED", "DECISION_ANSWERED"}
     /\ pending_releases = {}
     /\ task_status' = "QUEUED"
@@ -568,31 +731,92 @@ TaskResume ==
                    post_release, graceful_pause_pending, terminal_status,
                    worker_process, worker_active, worker_fenced, worker_completed,
                    exec_count, dispatched, dup_sent, start_exec_emitted,
-                   ckpt_emitted, rpc_inflight>>
+                   ckpt_emitted, rpc_inflight, abortTarget, harnessAlive,
+                   containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
 
-TaskCancel ==
-    /\ terminal_status = "none"
-    /\ (active_attempt = NONE \/
-        (rpc_inflight = {} \/
-         (\A pkt \in rpc_inflight :
-             (pkt.op = "StartTask" /\ pkt.attempt = active_attempt /\ pkt.proc = bound_process)
-             \/ (pkt.op \in {"StartExecution", "Checkpoint", "CompleteTask", "WaitForHuman"}
-                 /\ pkt.attempt = active_attempt))
-         \/ ((\A pkt \in rpc_inflight :
-                 ((pkt.op \in {"PauseTask", "PauseCheckpoint", "PauseCheckpointAck",
-                               "PauseHandoffDone", "PauseHandoffFailed"}
-                   /\ pkt.attempt = active_attempt)
-                  \/ (pkt.op = "CompleteTask" /\ pkt.attempt = active_attempt)))
-             /\ (Cardinality(rpc_inflight) = 1
-                 \/ (Cardinality(rpc_inflight) = 2
-                     /\ Cardinality({ pkt \in rpc_inflight : pkt.op = "CompleteTask" }) = 1)))
-         \/ (Cardinality(rpc_inflight) = 2
-             /\ Cardinality({ pkt \in rpc_inflight :
-                    pkt.op = "StartTask" /\ pkt.attempt = active_attempt /\ pkt.proc = bound_process }) = 1
-             /\ Cardinality({ pkt \in rpc_inflight :
+CancelActiveChannelOK ==
+    /\ (rpc_inflight = {}
+        \/ (Cardinality(rpc_inflight) = 1 /\ \A pkt \in rpc_inflight :
+            (pkt.op = "StartTask" /\ pkt.attempt = active_attempt /\ pkt.proc = bound_process)
+            \/ (pkt.op \in {"StartExecution", "Checkpoint", "CompleteTask", "WaitForHuman"}
+                /\ pkt.attempt = active_attempt)
+            \/ (pkt.op \in {"PauseTask", "PauseCheckpoint", "PauseCheckpointAck",
+                           "PauseHandoffDone", "PauseHandoffFailed"}
+                /\ pkt.attempt = active_attempt))
+        \/ (Cardinality(rpc_inflight) = 2
+            /\ (\/ (Cardinality({ pkt \in rpc_inflight :
+                       pkt.op = "StartTask" /\ pkt.attempt = active_attempt /\ pkt.proc = bound_process }) = 1
+                    /\ Cardinality({ pkt \in rpc_inflight :
+                       pkt.op \in {"PauseTask", "PauseCheckpoint", "PauseCheckpointAck",
+                                   "PauseHandoffDone", "PauseHandoffFailed"}
+                       /\ pkt.attempt = active_attempt }) = 1)
+                \/ (Cardinality({ pkt \in rpc_inflight : pkt.op = "CompleteTask" }) = 1
+                    /\ Cardinality({ pkt \in rpc_inflight :
+                       pkt.op \in {"PauseTask", "PauseCheckpoint", "PauseCheckpointAck",
+                                   "PauseHandoffDone", "PauseHandoffFailed"}
+                       /\ pkt.attempt = active_attempt }) = 1))))
+
+CancelIdleChannelOK ==
+    /\ (rpc_inflight = {}
+        \/ (Cardinality(rpc_inflight) = 1)
+        \/ (Cardinality(rpc_inflight) = 2
+            /\ \E a \in Attempts, p \in Processes :
+                Cardinality({ pkt \in rpc_inflight :
                     pkt.op \in {"PauseTask", "PauseCheckpoint", "PauseCheckpointAck",
                                 "PauseHandoffDone", "PauseHandoffFailed"}
-                    /\ pkt.attempt = active_attempt }) = 1)))
+                    /\ pkt.attempt = a }) = 1
+                /\ ((\/ StartTaskPkt(a, p) \in rpc_inflight)
+                    \/ (CompleteTaskPkt(a) \in rpc_inflight)))
+        \/ (Cardinality(rpc_inflight) = 2
+            /\ \E a \in Attempts, p \in Processes :
+                AbortTaskPkt(a, p) \in rpc_inflight
+                /\ CheckpointPkt(a) \in rpc_inflight)
+        \/ (Cardinality(rpc_inflight) = 3
+            /\ \E a \in Attempts, p \in Processes :
+                AbortTaskPkt(a, p) \in rpc_inflight
+                /\ Cardinality({ pkt \in rpc_inflight :
+                    pkt.op \in {"PauseTask", "PauseCheckpoint", "PauseCheckpointAck",
+                                "PauseHandoffDone", "PauseHandoffFailed"}
+                    /\ pkt.attempt = a }) = 1
+                /\ ((\/ StartTaskPkt(a, p) \in rpc_inflight)
+                    \/ (CompleteTaskPkt(a) \in rpc_inflight))))
+
+CancelWorkerCovered ==
+    /\ (worker_active = {}
+        \/ harnessAlive = FALSE
+        \/ (active_attempt # NONE /\ [attempt |-> active_attempt, proc |-> bound_process] \in worker_active)
+        \/ (\A r \in worker_active :
+               AbortTaskPkt(r.attempt, r.proc) \in rpc_inflight
+               \/ (active_attempt # NONE /\ r.attempt = active_attempt /\ r.proc = bound_process)))
+
+CancelStart ==
+    /\ terminal_status = "none"
+    /\ abortTarget = IdleAbort
+    /\ estopIssued = FALSE
+    /\ CancelWorkerCovered
+    /\ (\/ (task_status = "QUEUED" /\ active_attempt = NONE /\ bound_process = NONE /\ rpc_inflight = {})
+        \/ (task_status \in {"LAUNCHING", "RUNNING"} /\ active_attempt # NONE /\ bound_process # NONE
+            /\ CancelActiveChannelOK)
+        \/ (task_status = "PAUSING" /\ active_attempt = NONE /\ bound_process = NONE
+            /\ CancelIdleChannelOK)
+        \/ (task_status \in {"PAUSED", "WAITING_HUMAN", "DECISION_ANSWERED"}
+            /\ active_attempt = NONE /\ bound_process = NONE /\ rpc_inflight = {}))
+    /\ abortTarget' = [attempt |-> active_attempt, proc |-> bound_process]
+    /\ UNCHANGED <<failed_pause_settled, task_status, active_attempt, next_attempt, bound_process,
+                   pending_releases, post_release, graceful_pause_pending,
+                   terminal_status, worker_process, worker_active, worker_fenced,
+                   worker_completed, exec_count, dispatched, dup_sent,
+                   start_exec_emitted, ckpt_emitted, rpc_inflight,
+                   harnessAlive, containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
+
+CancelBindCommit ==
+    /\ estopIssued = FALSE
+    /\ terminal_status = "none"
+    /\ abortTarget # IdleAbort
+    /\ CancelWorkerCovered
+    /\ (\/ (active_attempt = NONE /\ CancelIdleChannelOK)
+        \/ (active_attempt # NONE /\ CancelActiveChannelOK))
+    /\ abortTarget' = [attempt |-> active_attempt, proc |-> bound_process]
     /\ task_status' = "CANCELED"
     /\ terminal_status' = "CANCELED"
     /\ graceful_pause_pending' = FALSE
@@ -600,18 +824,31 @@ TaskCancel ==
     /\ pending_releases' = IF active_attempt # NONE
         THEN pending_releases \cup {active_attempt}
         ELSE pending_releases
-    /\ rpc_inflight' = IF active_attempt # NONE
-        THEN rpc_inflight \cup {AbortTaskPkt(active_attempt, bound_process)}
-        ELSE rpc_inflight
     /\ active_attempt' = IF active_attempt # NONE
         THEN NONE
         ELSE active_attempt
     /\ bound_process' = IF active_attempt # NONE
         THEN NONE
         ELSE bound_process
+    /\ cancelCommitted' = TRUE
     /\ UNCHANGED <<failed_pause_settled, next_attempt, worker_process, worker_active, worker_fenced,
                    worker_completed, exec_count, dispatched, dup_sent,
-                   start_exec_emitted, ckpt_emitted>>
+                   start_exec_emitted, ckpt_emitted, rpc_inflight, harnessAlive,
+                   containerAlive, containerCleanupBlocked, estopIssued>>
+
+SendWorkerAbort ==
+    /\ estopIssued = FALSE
+    /\ terminal_status = "CANCELED"
+    /\ abortTarget.attempt \in Attempts
+    /\ abortTarget.proc \in Processes
+    /\ AbortTaskPkt(abortTarget.attempt, abortTarget.proc) \notin rpc_inflight
+    /\ rpc_inflight' = rpc_inflight \cup {AbortTaskPkt(abortTarget.attempt, abortTarget.proc)}
+    /\ UNCHANGED <<failed_pause_settled, task_status, active_attempt, next_attempt, bound_process,
+                   pending_releases, post_release, graceful_pause_pending,
+                   terminal_status, worker_process, worker_active, worker_fenced,
+                   worker_completed, exec_count, dispatched, dup_sent,
+                   start_exec_emitted, ckpt_emitted, abortTarget, harnessAlive,
+                   containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
 
 TaskConfirmRelease(a) ==
     /\ a \in pending_releases
@@ -629,7 +866,8 @@ TaskConfirmRelease(a) ==
                    graceful_pause_pending, terminal_status, worker_process,
                    worker_active, worker_fenced, worker_completed, exec_count,
                    dispatched, dup_sent, start_exec_emitted, ckpt_emitted,
-                   rpc_inflight>>
+                   abortTarget, harnessAlive, containerAlive, containerCleanupBlocked,
+                   estopIssued, rpc_inflight, cancelCommitted>>
 
 Next ==
     \/ \E p \in Processes : TaskBindAndDispatch(p)
@@ -650,14 +888,18 @@ Next ==
     \/ \E a \in Attempts : TaskPauseAfterHandoff(a)
     \/ \E a \in Attempts : TaskPauseHandoffFailed(a)
     \/ TaskRequestPauseImmediate
-    \/ \E a \in Attempts, p \in Processes : WorkerHandleAbortTask(a, p)
+    \/ \E a \in Attempts, p \in Processes : WorkerHandleAbort(a, p)
+    \/ WorkerEmergencyStop
+    \/ WorkerFinishCleanup
     \/ \E a \in Attempts : TaskHandleStartExecution(a)
     \/ \E a \in Attempts : TaskHandleCheckpoint(a)
     \/ \E a \in Attempts : TaskHandleComplete(a)
     \/ \E a \in Attempts : TaskHandleWaitHuman(a)
     \/ TaskSubmitDecision
     \/ TaskResume
-    \/ TaskCancel
+    \/ CancelStart
+    \/ CancelBindCommit
+    \/ SendWorkerAbort
     \/ \E a \in Attempts : TaskConfirmRelease(a)
 
 Spec == Init
@@ -672,10 +914,12 @@ Spec == Init
     /\ WF_vars(\E a \in Attempts, p \in Processes : WorkerCompletePauseHandoff(a, p))
     /\ WF_vars(\E a \in Attempts : TaskPauseAfterHandoff(a))
     /\ WF_vars(\E a \in Attempts : TaskPauseHandoffFailed(a))
-    /\ WF_vars(\E a \in Attempts, p \in Processes : WorkerHandleAbortTask(a, p))
+    /\ WF_vars(\E a \in Attempts, p \in Processes : WorkerHandleAbort(a, p))
     /\ WF_vars(\E a \in Attempts, p \in Processes : WorkerAcceptStartTask(a, p))
     /\ WF_vars(\E a \in Attempts, p \in Processes : WorkerDedupeStartTask(a, p))
     /\ WF_vars(\E a \in Attempts, p \in Processes : WorkerRejectStaleStartTask(a, p))
+    /\ WF_vars(SendWorkerAbort)
+    /\ WF_vars(CancelBindCommit)
 
 \* 1. At most one non-fenced active attempt executes on the worker. Normal
 \*    dispatch duplicates are absorbed by active/completed dedupe; a failed
@@ -717,11 +961,47 @@ ClusterInv_ReleaseObligationPreserved ==
     /\ (task_status = "PAUSING") <=> (post_release # "none")
     /\ (pending_releases # {}) => (task_status \in {"PAUSING", "SUCCEEDED", "CANCELED"})
 
-\* 5. Cross-actor liveness: every graceful pause handshake eventually resolves
+\* 5. A cancelled task never leaves a live executing harness without an abort
+\*    obligation: while harnessAlive is TRUE, the live worker record equals the
+\*    captured abort target or has its AbortTask packet in flight. A late
+\*    StartTask reservation without an authorized StartExecution never sets
+\*    harnessAlive and is retired by the rejected StartExecution transition.
+ClusterInv_CanceledTaskNeverLeaksUnabortedWorker ==
+    (terminal_status = "CANCELED" /\ harnessAlive) =>
+        (worker_active # {}
+         /\ \A r \in worker_active :
+                r = abortTarget \/ AbortTaskPkt(r.attempt, r.proc) \in rpc_inflight)
+
+\* 6. A cancelled terminal can never be overwritten by a late completion, and a
+\*    committed cancellation witness keeps CANCELED irreversible across
+\*    coordinated status rewrites.
+ClusterInv_CanceledTerminalNeverOverwritten ==
+    /\ (terminal_status = "CANCELED") => (task_status = "CANCELED")
+    /\ (cancelCommitted) => (terminal_status = "CANCELED" /\ task_status = "CANCELED")
+
+\* 7. E-Stop always terminates the harness first, even while container cleanup
+\*    is blocked.
+ClusterInv_EStopHarnessFirst ==
+    (estopIssued) => (harnessAlive = FALSE)
+
+\* 8. Container cleanup may remain blocked or finish, but it can never overtake
+\*    the harness kill.
+ClusterInv_EStopCleanupAfterHarness ==
+    (containerCleanupBlocked = FALSE \/ containerAlive = FALSE) => (harnessAlive = FALSE)
+
+\* 8. Cross-actor liveness: every graceful pause handshake eventually resolves
 \*    (never wedged), and every PAUSING or terminal task drains all releases.
 ClusterLive_PauseAndTerminalConverge ==
     /\ (graceful_pause_pending) ~> (~graceful_pause_pending)
     /\ (task_status = "PAUSING") ~> (task_status \in {"QUEUED", "PAUSED", "WAITING_HUMAN", "CANCELED"} /\ pending_releases = {})
     /\ (terminal_status # "none") ~> (pending_releases = {})
+
+\* 9. A canceled live harness eventually terminates. Weak fairness applies to
+\*    the internal abort commit, forwarding, and delivery consumption
+\*    (CancelBindCommit, SendWorkerAbort, WorkerHandleAbort); client CancelStart
+\*    and E-Stop requests remain unfair.
+ClusterLive_CanceledWorkerEventuallyAborted ==
+    (((CancelLivePending \/ terminal_status = "CANCELED") /\ harnessAlive)
+    ~> (harnessAlive = FALSE))
 
 ====

@@ -35,10 +35,18 @@ func requireStage13Prereqs(t *testing.T) string {
 	if err != nil {
 		t.Fatalf("FindRepoRoot: %v", err)
 	}
+	explicitRunner := strings.TrimSpace(os.Getenv(tlcrunner.RuntimeEnv)) != ""
 	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(tlcrunner.JarRelPath))); err != nil {
+		if explicitRunner {
+			t.Fatalf("pinned TLC jar is missing while %s is set; run scripts/fetch-tla2tools first: %v",
+				tlcrunner.RuntimeEnv, err)
+		}
 		t.Skipf("pinned TLC jar is missing; run scripts/fetch-tla2tools first: %v", err)
 	}
 	if _, err := tlcrunner.DetectRuntime(nil); err != nil {
+		if explicitRunner {
+			t.Fatalf("no TLC runtime available while %s is set: %v", tlcrunner.RuntimeEnv, err)
+		}
 		t.Skipf("no TLC runtime available for the formal check: %v", err)
 	}
 	return root
