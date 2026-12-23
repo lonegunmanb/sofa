@@ -44,12 +44,12 @@ func newEstopCLIServer(t *testing.T, resp run.SystemPauseResp) (*httptest.Server
 
 func TestEstopCommand_PostsReasonAndPrintsConfirmedZeroSlots(t *testing.T) {
 	srv, capture := newEstopCLIServer(t, run.SystemPauseResp{
-		Paused:         true,
-		EStop:          true,
-		PauseSource:    run.PauseSourceEstop,
-		Reason:         "runaway tokens",
-		KilledLeases:   3,
-		AffectedRunIDs: []string{"run-1"},
+		Paused:            true,
+		EStop:             true,
+		PauseSource:       run.PauseSourceEstop,
+		Reason:            "runaway tokens",
+		KilledLeases:      3,
+		AffectedRunIDs:    []string{"run-1"},
 		WorkerAcks:        []run.WorkerEstopAck{{WorkerAppID: "worker-a", KilledLeases: 2}},
 		WorkerEstopStatus: run.WorkerEstopStatusConfirmed,
 	})

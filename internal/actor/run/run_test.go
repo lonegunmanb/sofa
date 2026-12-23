@@ -745,10 +745,13 @@ func (f *fakeMergeController) Recover(_ context.Context, repoURL, effectiveTarge
 }
 
 func (f *fakeMergeController) GetMergeState(_ context.Context, repoURL, effectiveTargetBranch string) (*merge.GetMergeStateResp, error) {
-	f.mu.Lock()
-	f.getStateCalls++
-	hook := f.getStateHook
-	f.mu.Unlock()
+	var hook func()
+	func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.getStateCalls++
+		hook = f.getStateHook
+	}()
 
 	if hook != nil {
 		hook()
@@ -915,14 +918,20 @@ func (g *fakeGitAdapter) SquashCommitsSinceBase(_ context.Context, _, baseSHA, h
 	return headSHA, true, nil
 }
 func (g *fakeGitAdapter) DeleteRemoteBranch(ctx context.Context, repoURL, remoteBranch string, _ git.AuthConfig) error {
-	g.mu.Lock()
-	gate := g.deleteGate
-	g.deleteAttempts++
-	shouldFail := g.deleteFailures > 0
-	if shouldFail {
-		g.deleteFailures--
-	}
-	g.mu.Unlock()
+	var (
+		gate       chan struct{}
+		shouldFail bool
+	)
+	func() {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		gate = g.deleteGate
+		g.deleteAttempts++
+		shouldFail = g.deleteFailures > 0
+		if shouldFail {
+			g.deleteFailures--
+		}
+	}()
 	if gate != nil {
 		select {
 		case <-gate:
@@ -1005,10 +1014,16 @@ func (g *fakeGitAdapter) IntegrateCandidate(_ context.Context, _, _, _, _ string
 // A non-fast-forward move is only allowed with the lease the RunActor derived from the ledger,
 // mirroring `git push --force-with-lease` on a real remote.
 func (g *fakeGitAdapter) AnchorBranchAtCommit(_ context.Context, repoURL, commitSHA, targetBranch, expectedOldSHA string, auth git.AuthConfig) error {
-	g.mu.Lock()
-	gate := g.anchorGate
-	hold := g.anchorHold
-	g.mu.Unlock()
+	var (
+		gate chan struct{}
+		hold func(string, string) (chan struct{}, bool)
+	)
+	func() {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		gate = g.anchorGate
+		hold = g.anchorHold
+	}()
 	if hold != nil {
 		if ch, ok := hold(commitSHA, targetBranch); ok && ch != nil {
 			<-ch
@@ -1205,11 +1220,18 @@ func (r *fakeReminderScheduler) UnregisterStepReminder(_ context.Context, actorT
 }
 
 func (r *fakeReminderScheduler) EnsureDeleteReminder(ctx context.Context, actorType, actorID, reminderName string, dueTime, period time.Duration) error {
-	r.mu.Lock()
-	gate := r.deleteEnsureGate
-	entered := r.deleteEnsureEntered
-	fail := r.failDeleteEnsure
-	r.mu.Unlock()
+	var (
+		gate    chan struct{}
+		entered chan struct{}
+		fail    error
+	)
+	func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		gate = r.deleteEnsureGate
+		entered = r.deleteEnsureEntered
+		fail = r.failDeleteEnsure
+	}()
 
 	if entered != nil {
 		select {
@@ -1221,9 +1243,11 @@ func (r *fakeReminderScheduler) EnsureDeleteReminder(ctx context.Context, actorT
 		select {
 		case <-gate:
 		case <-ctx.Done():
-			r.mu.Lock()
-			r.deleteEnsureCtxErrs = append(r.deleteEnsureCtxErrs, ctx.Err())
-			r.mu.Unlock()
+			func() {
+				r.mu.Lock()
+				defer r.mu.Unlock()
+				r.deleteEnsureCtxErrs = append(r.deleteEnsureCtxErrs, ctx.Err())
+			}()
 			return ctx.Err()
 		}
 	}

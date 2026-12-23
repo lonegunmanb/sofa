@@ -6263,13 +6263,18 @@ func (a *RunActor) advanceSerializedMergeRework(
 	if a.opts.NodeController == nil {
 		return false
 	}
-	a.mu.Lock()
-	st, ok, err := a.loadStateLocked(ctx)
-	var plan serializedMergeReworkPlan
-	if err == nil && ok {
-		plan, ok = planSerializedMergeReworkLocked(&st, mergeAddr, source, targetEpoch)
-	}
-	a.mu.Unlock()
+	var (
+		plan serializedMergeReworkPlan
+		ok   bool
+	)
+	func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		st, loaded, err := a.loadStateLocked(ctx)
+		if err == nil && loaded {
+			plan, ok = planSerializedMergeReworkLocked(&st, mergeAddr, source, targetEpoch)
+		}
+	}()
 	if !ok {
 		return false
 	}
@@ -6287,7 +6292,7 @@ func (a *RunActor) advanceSerializedMergeRework(
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	st, ok, err = a.loadStateLocked(ctx)
+	st, ok, err := a.loadStateLocked(ctx)
 	if err != nil || !ok {
 		return false
 	}

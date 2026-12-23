@@ -413,10 +413,12 @@ func TestTaskWorker_EmergencyStopDelayedCleanupNeverRemovesResumedResources(t *t
 		EmergencyStopGeneration: 8,
 	}))
 	assert.False(t, w.EmergencyStopActive())
-	mu.Lock()
-	owned["reused-name"] = 2
-	owned["fresh-only"] = 1
-	mu.Unlock()
+	func() {
+		mu.Lock()
+		defer mu.Unlock()
+		owned["reused-name"] = 2
+		owned["fresh-only"] = 1
+	}()
 
 	workCtx, release, err := w.BeginOneShotWorkload(t.Context())
 	require.NoError(t, err, "resumed worker must admit fresh work while old cleanup is still draining")

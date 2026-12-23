@@ -299,9 +299,12 @@ type uiSidecarRoute struct {
 }
 
 func (b *uiParityBackend) GetRunState(ctx context.Context, runID string) (*run.GetRunStateResp, error) {
-	b.mu.Lock()
-	actor := b.runActor
-	b.mu.Unlock()
+	var actor *run.RunActor
+	func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		actor = b.runActor
+	}()
 	if actor != nil {
 		return actor.GetRunState(ctx, &run.GetRunStateReq{})
 	}

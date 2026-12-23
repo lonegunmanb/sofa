@@ -129,6 +129,15 @@ func TestFormalProcessRegistry_GeneratedArtifactsMatchSpec(t *testing.T) {
 func TestFormalProcessRegistry_PositiveAndStateBudget(t *testing.T) {
 	root := requireSpecgenFormalPrereqs(t)
 	tla, cfg := renderProcessRegistryFormalModel(t, root)
+	if states, ok := specgenProofMatchesLock(root, "ProcessRegistry", tla, cfg); ok {
+		if states > processRegistryMaxDistinctStates {
+			t.Fatalf("ProcessRegistry state budget exceeded: locked %d distinct states, budget %d",
+				states, processRegistryMaxDistinctStates)
+		}
+		t.Logf("ProcessRegistry: SKIP redundant TLC (matched %s, distinct_states=%d; set SOFA_TLA_FORCE=1 to rerun)",
+			tlcrunner.LockRelPath, states)
+		return
+	}
 	result := runProcessRegistryFormalModel(t, root, tla, cfg)
 	if result.ExitCode != 0 {
 		t.Fatalf("TLC rejected the positive ProcessRegistry model with exit code %d:\n%s%s",

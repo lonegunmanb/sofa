@@ -24,6 +24,14 @@ func renderTaskWorkerFormalModel(t *testing.T) ([]byte, []byte) {
 func TestFormalTaskWorkerCluster_Positive(t *testing.T) {
 	root := requireSpecgenFormalPrereqs(t)
 	tla, cfg := renderTaskWorkerFormalModel(t)
+	if states, ok := specgenProofMatchesLock(root, "TaskWorkerCluster", tla, cfg); ok {
+		if states > taskWorkerFormalStateBudget {
+			t.Fatalf("TaskWorkerCluster explored %d distinct states, exceeding the %d Stage 15 budget",
+				states, taskWorkerFormalStateBudget)
+		}
+		t.Logf("TaskWorkerCluster: SKIP redundant TLC (matched proofs.lock.json, distinct_states=%d; set SOFA_TLA_FORCE=1 to rerun)", states)
+		return
+	}
 	result := runSpecgenFormalModel(t, root, "TaskWorkerCluster", tla, cfg)
 	combined := result.Stdout + result.Stderr
 	if result.ExitCode != 0 {

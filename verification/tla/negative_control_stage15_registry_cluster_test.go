@@ -3,6 +3,7 @@
 package tla
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -65,6 +66,28 @@ INVARIANTS
 `
 )
 
+func stageProofMatchesLock(root, name string, tla, cfg []byte) (int64, bool) {
+	if os.Getenv("SOFA_TLA_FORCE") == "1" {
+		return 0, false
+	}
+	lock, err := tlcrunner.LoadLock(filepath.Join(root, filepath.FromSlash(tlcrunner.LockRelPath)))
+	if err != nil || lock == nil {
+		return 0, false
+	}
+	jarSHA, err := tlcrunner.FileSHA256(filepath.Join(root, filepath.FromSlash(tlcrunner.JarRelPath)))
+	if err != nil || jarSHA == "" || jarSHA != lock.TLA2ToolsSHA256 {
+		return 0, false
+	}
+	rec, ok := lock.Models[name]
+	if !ok || rec.DistinctStates <= 0 {
+		return 0, false
+	}
+	if rec.ArtifactSHA256 != tlcrunner.ComputeModelArtifactSHA256(tla, cfg) {
+		return 0, false
+	}
+	return rec.DistinctStates, true
+}
+
 // TestFormal_Stage15TaskRegistryPositiveAndStateBudget proves the hardened
 // TaskRegistryCluster still verifies and stays below the 800,000-state budget
 // while the committed lock records the exact same artifact fingerprint.
@@ -73,6 +96,13 @@ func TestFormal_Stage15TaskRegistryPositiveAndStateBudget(t *testing.T) {
 	name, tla, cfg := loadStage13Compose(t, root, stage15TaskRegistryCompose)
 	if name != "TaskRegistryCluster" {
 		t.Fatalf("compose module name = %q, want TaskRegistryCluster", name)
+	}
+	if states, ok := stageProofMatchesLock(root, name, tla, cfg); ok {
+		if states <= 0 || states > stage15TaskRegistryMaxStates {
+			t.Fatalf("distinct states = %d, want 0 < states <= %d", states, stage15TaskRegistryMaxStates)
+		}
+		t.Logf("%s: SKIP redundant TLC (matched %s, distinct_states=%d; set SOFA_TLA_FORCE=1 to rerun)", name, tlcrunner.LockRelPath, states)
+		return
 	}
 	result := runStage13TLC(t, root, name, tla, cfg)
 	if result.ExitCode != 0 {

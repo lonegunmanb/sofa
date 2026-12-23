@@ -129,6 +129,14 @@ func TestFormalWorkerState_GeneratedArtifactsMatchSpec(t *testing.T) {
 func TestFormalWorkerState_PositiveAndStateBudget(t *testing.T) {
 	root := requireWorkerStateFormalPrereqs(t)
 	tla, cfg := renderWorkerStateFormalModel(t, root)
+	if states, ok := specgenProofMatchesLock(root, "TaskWorker", tla, cfg); ok {
+		if states <= 0 || states > 100000 {
+			t.Fatalf("TaskWorker distinct states = %d, want 0 < states <= 100000", states)
+		}
+		t.Logf("TaskWorker: SKIP redundant TLC (matched %s, distinct_states=%d; set SOFA_TLA_FORCE=1 to rerun)",
+			tlcrunner.LockRelPath, states)
+		return
+	}
 	result := runWorkerStateFormalModel(t, root, "TaskWorker", tla, cfg)
 	if result.ExitCode != 0 {
 		t.Fatalf("TLC rejected the positive TaskWorker model with exit code %d:\n%s%s",

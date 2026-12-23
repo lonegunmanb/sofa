@@ -456,13 +456,16 @@ func (b *RelayBus) acquireWake(key, reason string) *wakeState {
 // that arrives during the rerun is handed off to a brand-new slot under the same
 // mutex, so the busy period stays bounded without ever dropping a wake.
 func (b *RelayBus) settleWake(key string, state *wakeState) *wakeState {
-	b.mu.Lock()
-	state.runs++
-	consumed := state.rerun && b.baseCtx.Err() == nil && state.runs < wakeMaxRunsPerSlot
-	if consumed {
-		state.rerun = false
-	}
-	b.mu.Unlock()
+	var consumed bool
+	func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		state.runs++
+		consumed = state.rerun && b.baseCtx.Err() == nil && state.runs < wakeMaxRunsPerSlot
+		if consumed {
+			state.rerun = false
+		}
+	}()
 	if consumed {
 		return state
 	}

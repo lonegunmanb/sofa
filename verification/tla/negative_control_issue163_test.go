@@ -194,6 +194,10 @@ func replaceIssue163ActionGuard(t *testing.T, tla []byte, action, old, replaceme
 func TestFormal_Issue163DecisionTransitionGuardsHold(t *testing.T) {
 	root := requireIssue163TLC(t)
 	tlaBytes, cfgBytes := renderIssue163TaskModel(t, root)
+	if states, ok := stageProofMatchesLock(root, "Task", tlaBytes, cfgBytes); ok {
+		t.Logf("Task (Issue163 guards): SKIP redundant TLC (matched proofs.lock.json, distinct_states=%d; set SOFA_TLA_FORCE=1 to rerun)", states)
+		return
+	}
 	withProps := appendIssue163Properties(t, tlaBytes, issue163DecisionGuardProperties)
 	cfg := issue163PropertyCfg(t, cfgBytes,
 		"Issue163WaitHumanStuttersFromPaused",

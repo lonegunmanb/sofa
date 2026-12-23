@@ -507,11 +507,14 @@ func (b *memBackend) DispatchWorkerEmergencyStop(ctx context.Context, appID stri
 }
 
 func (b *memBackend) SetRegistryEmergencyStop(_ context.Context, enabled bool, reason string, generation uint64) error {
-	b.mu.Lock()
-	b.registryEstopCalls = append(b.registryEstopCalls, enabled)
-	b.registryEstopGenerations = append(b.registryEstopGenerations, generation)
-	hook := b.registryEstopHook
-	b.mu.Unlock()
+	var hook func(bool, uint64)
+	func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.registryEstopCalls = append(b.registryEstopCalls, enabled)
+		b.registryEstopGenerations = append(b.registryEstopGenerations, generation)
+		hook = b.registryEstopHook
+	}()
 	if hook != nil {
 		hook(enabled, generation)
 	}

@@ -675,6 +675,14 @@ func buildStaticChecks(env []string, scope qualityScope) ([]func() error, error)
 	}
 
 	checks = append(checks, func() error {
+		violations, err := gatequality.CheckFormalLockGuard(".")
+		if err != nil {
+			return fmt.Errorf("formal proof-lock check: %w", err)
+		}
+		return gatequality.FormatFormalLockViolations(violations)
+	})
+
+	checks = append(checks, func() error {
 		buildCmd := exec.Command("go", "build", "./...")
 		buildCmd.Env = env
 		buildCmd.Stdout = os.Stdout

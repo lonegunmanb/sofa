@@ -83,10 +83,17 @@ func notifyEntered(ch chan<- struct{}) {
 }
 
 func (f *fakeSystemRunController) PauseRun(ctx context.Context, runID string, req *run.PauseRunReq) (*run.PauseRunResp, error) {
-	f.mu.Lock()
-	f.pauseCalls = append(f.pauseCalls, runID)
-	gate, entered, beforeErr := f.pauseGate, f.pauseEntered, f.pauseErr
-	f.mu.Unlock()
+	var (
+		gate      <-chan struct{}
+		entered   chan<- struct{}
+		beforeErr error
+	)
+	func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.pauseCalls = append(f.pauseCalls, runID)
+		gate, entered, beforeErr = f.pauseGate, f.pauseEntered, f.pauseErr
+	}()
 	notifyEntered(entered)
 	if err := f.waitGate(ctx, gate); err != nil {
 		return nil, err
@@ -132,10 +139,17 @@ func (f *fakeSystemRunController) PauseRun(ctx context.Context, runID string, re
 }
 
 func (f *fakeSystemRunController) ResumeRun(ctx context.Context, runID string, req *run.ResumeRunReq) (*run.ResumeRunResp, error) {
-	f.mu.Lock()
-	f.resumeCalls = append(f.resumeCalls, runID)
-	gate, entered, beforeErr := f.resumeGate, f.resumeEntered, f.resumeErr
-	f.mu.Unlock()
+	var (
+		gate      <-chan struct{}
+		entered   chan<- struct{}
+		beforeErr error
+	)
+	func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.resumeCalls = append(f.resumeCalls, runID)
+		gate, entered, beforeErr = f.resumeGate, f.resumeEntered, f.resumeErr
+	}()
 	notifyEntered(entered)
 	if err := f.waitGate(ctx, gate); err != nil {
 		return nil, err

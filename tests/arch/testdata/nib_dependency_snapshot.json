@@ -182,6 +182,9 @@
         "github.com/lonegunmanb/sofa/nib/session/gen/turngate/domain"
       ]
     },
+    "github.com/lonegunmanb/sofa/nib/internal/jsoncodec": {
+      "imports": []
+    },
     "github.com/lonegunmanb/sofa/nib/llmproxy": {
       "imports": [
         "github.com/lonegunmanb/sofa/nib/model",
@@ -232,6 +235,7 @@
         "github.com/lonegunmanb/sofa/nib/actor/registry",
         "github.com/lonegunmanb/sofa/nib/actor/relay",
         "github.com/lonegunmanb/sofa/nib/actor/task",
+        "github.com/lonegunmanb/sofa/nib/actor/task/domain",
         "github.com/lonegunmanb/sofa/nib/actorrt",
         "github.com/lonegunmanb/sofa/nib/artifact",
         "github.com/lonegunmanb/sofa/nib/blob",
@@ -348,7 +352,9 @@
       ]
     },
     "github.com/lonegunmanb/sofa/nib/worker/gen/workerstate/domain": {
-      "imports": []
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/internal/jsoncodec"
+      ]
     },
     "github.com/lonegunmanb/sofa/nib/worker/secrets": {
       "imports": [
@@ -623,6 +629,7 @@
         "github.com/lonegunmanb/sofa/nib/sched",
         "github.com/lonegunmanb/sofa/nib/server",
         "github.com/lonegunmanb/sofa/nib/sysinfo",
+        "github.com/lonegunmanb/sofa/nib/turnrt",
         "github.com/lonegunmanb/sofa/nib/worker",
         "github.com/lonegunmanb/sofa/nib/worker/executor",
         "github.com/lonegunmanb/sofa/nib/worker/secrets",

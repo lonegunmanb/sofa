@@ -58,6 +58,28 @@ func TestFormal_MergeModelsAreGeneratedFromSpecs(t *testing.T) {
 	}
 }
 
+func mergeProofMatchesLock(root, name string, tla, cfg []byte) (int64, bool) {
+	if os.Getenv("SOFA_TLA_FORCE") == "1" {
+		return 0, false
+	}
+	lock, err := tlcrunner.LoadLock(filepath.Join(root, filepath.FromSlash(tlcrunner.LockRelPath)))
+	if err != nil || lock == nil {
+		return 0, false
+	}
+	jarSHA, err := tlcrunner.FileSHA256(filepath.Join(root, filepath.FromSlash(tlcrunner.JarRelPath)))
+	if err != nil || jarSHA == "" || jarSHA != lock.TLA2ToolsSHA256 {
+		return 0, false
+	}
+	rec, ok := lock.Models[name]
+	if !ok || rec.DistinctStates <= 0 {
+		return 0, false
+	}
+	if rec.ArtifactSHA256 != tlcrunner.ComputeModelArtifactSHA256(tla, cfg) {
+		return 0, false
+	}
+	return rec.DistinctStates, true
+}
+
 // TestFormal_MergePassesSafetyAndLiveness runs the real containerised TLC over
 // Merge.tla: every safety invariant must hold and the task-backed progress
 // properties must not be violated.
@@ -78,6 +100,10 @@ func TestFormal_MergePassesSafetyAndLiveness(t *testing.T) {
 		if !strings.Contains(string(model.cfg), property) {
 			t.Fatalf("Merge.cfg no longer checks the %s liveness property:\n%s", property, model.cfg)
 		}
+	}
+	if states, matched := mergeProofMatchesLock(root, "Merge", model.tla, model.cfg); matched {
+		t.Logf("Merge: SKIP redundant TLC (matched %s, distinct_states=%d; set SOFA_TLA_FORCE=1 to rerun)", tlcrunner.LockRelPath, states)
+		return
 	}
 	result := verifyMergeModel(t, root, "Merge", model)
 	combined := result.Stdout + result.Stderr
@@ -105,6 +131,10 @@ func TestFormal_MergeClusterPassesSafetyAndLiveness(t *testing.T) {
 		return
 	}
 	model := renderMergeClusterModel(t)
+	if states, matched := mergeProofMatchesLock(root, "MergeRegistryCluster", model.tla, model.cfg); matched {
+		t.Logf("MergeRegistryCluster: SKIP redundant TLC (matched %s, distinct_states=%d; set SOFA_TLA_FORCE=1 to rerun)", tlcrunner.LockRelPath, states)
+		return
+	}
 	result := verifyMergeModel(t, root, "MergeRegistryCluster", model)
 	combined := result.Stdout + result.Stderr
 	if result.ExitCode != 0 {

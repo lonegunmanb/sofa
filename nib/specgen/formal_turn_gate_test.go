@@ -202,9 +202,35 @@ func TestFormalTurnGate_GeneratedArtifactsMatchSpec(t *testing.T) {
 	}
 }
 
+func specgenProofMatchesLock(root, name string, tla, cfg []byte) (int64, bool) {
+	if os.Getenv("SOFA_TLA_FORCE") == "1" {
+		return 0, false
+	}
+	lock, err := tlcrunner.LoadLock(filepath.Join(root, filepath.FromSlash(tlcrunner.LockRelPath)))
+	if err != nil || lock == nil {
+		return 0, false
+	}
+	jarSHA, err := tlcrunner.FileSHA256(filepath.Join(root, filepath.FromSlash(tlcrunner.JarRelPath)))
+	if err != nil || jarSHA == "" || jarSHA != lock.TLA2ToolsSHA256 {
+		return 0, false
+	}
+	rec, ok := lock.Models[name]
+	if !ok || rec.DistinctStates <= 0 {
+		return 0, false
+	}
+	if rec.ArtifactSHA256 != tlcrunner.ComputeModelArtifactSHA256(tla, cfg) {
+		return 0, false
+	}
+	return rec.DistinctStates, true
+}
+
 func TestFormalTurnGate_Positive(t *testing.T) {
 	root := requireSpecgenFormalPrereqs(t)
 	tla, cfg := renderTurnGateFormalModel(t, root)
+	if states, ok := specgenProofMatchesLock(root, "TurnGate", tla, cfg); ok {
+		t.Logf("TurnGate: SKIP redundant TLC (matched %s, distinct_states=%d; set SOFA_TLA_FORCE=1 to rerun)", tlcrunner.LockRelPath, states)
+		return
+	}
 	result := runSpecgenFormalModel(t, root, "TurnGate", tla, cfg)
 	if result.ExitCode != 0 {
 		t.Fatalf("TLC rejected the positive TurnGate model with exit code %d:\n%s%s",

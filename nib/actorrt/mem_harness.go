@@ -101,13 +101,17 @@ func (m *MemStateManager) set(_ context.Context, stateName string, value any) er
 	if stateName == "" {
 		return errors.New("state name can't be empty")
 	}
-	m.mu.Lock()
-	if m.FailNextSet {
-		m.FailNextSet = false
-		m.mu.Unlock()
-		return errors.New("memstate: injected set failure")
+	if err := func() error {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.FailNextSet {
+			m.FailNextSet = false
+			return errors.New("memstate: injected set failure")
+		}
+		return nil
+	}(); err != nil {
+		return err
 	}
-	m.mu.Unlock()
 
 	raw, err := json.Marshal(value)
 	if err != nil {

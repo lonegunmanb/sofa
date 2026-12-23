@@ -48,6 +48,28 @@ func TestFormal_RegistryModelIsGeneratedFromSpec(t *testing.T) {
 	}
 }
 
+func registryProofMatchesLock(root, name string, tla, cfg []byte) (int64, bool) {
+	if os.Getenv("SOFA_TLA_FORCE") == "1" {
+		return 0, false
+	}
+	lock, err := tlcrunner.LoadLock(filepath.Join(root, filepath.FromSlash(tlcrunner.LockRelPath)))
+	if err != nil || lock == nil {
+		return 0, false
+	}
+	jarSHA, err := tlcrunner.FileSHA256(filepath.Join(root, filepath.FromSlash(tlcrunner.JarRelPath)))
+	if err != nil || jarSHA == "" || jarSHA != lock.TLA2ToolsSHA256 {
+		return 0, false
+	}
+	rec, ok := lock.Models[name]
+	if !ok || rec.DistinctStates <= 0 {
+		return 0, false
+	}
+	if rec.ArtifactSHA256 != tlcrunner.ComputeModelArtifactSHA256(tla, cfg) {
+		return 0, false
+	}
+	return rec.DistinctStates, true
+}
+
 // TestFormal_RegistryPassesSafetyAndLiveness runs the real containerised TLC
 // over ProcessRegistry.tla: every safety invariant must hold and the drain
 // liveness property must not be violated.
@@ -66,6 +88,10 @@ func TestFormal_RegistryPassesSafetyAndLiveness(t *testing.T) {
 		if !strings.Contains(string(model.cfg), property) {
 			t.Fatalf("ProcessRegistry.cfg no longer checks %s:\n%s", property, model.cfg)
 		}
+	}
+	if states, matched := registryProofMatchesLock(root, "ProcessRegistry", model.tla, model.cfg); matched {
+		t.Logf("ProcessRegistry: SKIP redundant TLC (matched %s, distinct_states=%d; set SOFA_TLA_FORCE=1 to rerun)", tlcrunner.LockRelPath, states)
+		return
 	}
 	result := verifyRegistryModel(t, root, "ProcessRegistry", model)
 	combined := result.Stdout + result.Stderr

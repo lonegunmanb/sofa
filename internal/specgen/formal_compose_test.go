@@ -54,6 +54,10 @@ func mutateComposeModule(t *testing.T, tla []byte, old, new string) []byte {
 func TestFormal_ComposeClusterPassesSafetyAndLiveness(t *testing.T) {
 	root := requireFormalPrereqs(t)
 	name, tlaBytes, cfgBytes := loadComposeModel(t, root, composeDeclaration)
+	if states, ok := publicationProofMatchesLock(root, name, tlaBytes, cfgBytes); ok {
+		t.Logf("%s: SKIP redundant TLC (matched proofs.lock.json, distinct_states=%d; set SOFA_TLA_FORCE=1 to rerun)", name, states)
+		return
+	}
 	result := verifyFormalModel(t, root, name, tlaBytes, cfgBytes)
 	combined := result.Stdout + result.Stderr
 	if result.ExitCode != 0 {

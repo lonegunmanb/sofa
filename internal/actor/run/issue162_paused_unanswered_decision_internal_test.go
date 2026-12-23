@@ -121,7 +121,7 @@ func TestIssue162PausedUnansweredDecisionResumesCleanly(t *testing.T) {
 
 		waitingUnanswered := &nodeStateRecord{
 			Kind: "worker", Status: StatusWaitingHuman, TaskID: "task-wait", Generation: 1,
-			ControlVersion: 3,
+			ControlVersion:    3,
 			PendingDecisionID: "card-wait", DecisionAnswered: false,
 		}
 		_, waitEligible := nibResumeRequestForNode(waitingUnanswered)

@@ -723,15 +723,22 @@ func applyNibReworkSourceResetLocked(rec *nodeStateRecord, advance mergeReworkAd
 // active task correlation in the Run's durable state, and latches SUCCEEDED once every DAG node
 // has completed.
 func (a *RunActor) ReconcileNibTerminalReceipts(ctx context.Context) error {
-	a.mu.Lock()
-	cur, ok, err := a.loadStateLocked(ctx)
-	var checks []nibTerminalCheck
-	if err == nil && ok {
-		var res reconcilePlanResult
-		a.planNibTerminalChecksLocked(&cur, &res)
-		checks = res.nibTerminalChecks
-	}
-	a.mu.Unlock()
+	var (
+		cur    persistedRunState
+		ok     bool
+		err    error
+		checks []nibTerminalCheck
+	)
+	func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		cur, ok, err = a.loadStateLocked(ctx)
+		if err == nil && ok {
+			var res reconcilePlanResult
+			a.planNibTerminalChecksLocked(&cur, &res)
+			checks = res.nibTerminalChecks
+		}
+	}()
 	if err != nil || !ok {
 		return err
 	}

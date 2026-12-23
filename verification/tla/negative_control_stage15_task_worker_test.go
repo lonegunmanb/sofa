@@ -25,6 +25,13 @@ func TestFormal_Stage15TaskWorkerCluster_PositiveAndStateBudget(t *testing.T) {
 	if name != "TaskWorkerCluster" {
 		t.Fatalf("compose module name = %q, want TaskWorkerCluster", name)
 	}
+	if states, ok := stageProofMatchesLock(root, name, tla, cfg); ok {
+		if states <= 0 || states > stage15TaskWorkerMaxStates {
+			t.Fatalf("distinct states = %d, want 0 < states <= %d", states, stage15TaskWorkerMaxStates)
+		}
+		t.Logf("%s: SKIP redundant TLC (matched %s, distinct_states=%d; set SOFA_TLA_FORCE=1 to rerun)", name, tlcrunner.LockRelPath, states)
+		return
+	}
 	result := runStage13TLC(t, root, name, tla, cfg)
 	if result.ExitCode != 0 {
 		t.Fatalf("positive model failed with exit %d:\n%s%s", result.ExitCode, result.Stdout, result.Stderr)
