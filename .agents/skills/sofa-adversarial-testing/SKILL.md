@@ -60,6 +60,7 @@ When authoring tests up front (especially in `*_tests` Test-Author workers), sys
    - Slice tests at state-commit and async-projection handoffs (e.g. post-commit before projection settles, post-approval commit, and with an unrelated concurrent write interleaved during projection wait) instead of only testing monolithic happy paths.
 4. **Exploratory 3-Layer Model (Focus on Feature Interactions)**:
    - After single-feature checks, explicitly include **3–5 high-risk feature-interaction pairs** (e.g. `pause × WAITING_HUMAN`, `move × search/catalog redaction`, `default visibility × PR approval`, `flag A × flag B`).
+   - **Existing-Entrypoint & Upgrade/Rollback Impact Scan**: Whenever introducing a new lifecycle state (e.g. `Archived`, `Paused`, `PROMOTING`), retiring a feature, or changing persisted formats, enumerate ALL existing write/query entrypoints in the same package/layer and add explicit tests for (a) each existing entrypoint encountering the new state, and (b) persisted pre-upgrade records / outbox items / rollback compatibility.
    - Prefer `httptest.ResponseRecorder` for HTTP contract tests, reserve real TCP `httptest.NewServer` / SQLite for streaming/search/E2E seams, and never re-invoke exported `Test*` functions inside `t.Run` (use unexported helpers).
 
 ## Pre-Submit 60-Second Self-QC Checklist
