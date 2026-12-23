@@ -24,11 +24,17 @@ const deferredValue = "(known after apply)"
 const sensitiveMarkKey = "sensitive"
 
 type workerConfigBuildOptions struct {
-	requiredArch       string
-	systemPrompt       string
-	prompt             string
-	systemPromptMasked bool
-	promptMasked       bool
+	requiredArch         string
+	systemPrompt         string
+	prompt               string
+	systemPromptMasked   bool
+	promptMasked         bool
+	grantedWritablePaths []string
+}
+
+// WithGrantedWritablePaths carries the node's accumulated temporary writable_paths grants (Issue #167).
+func WithGrantedWritablePaths(paths []string) WorkerConfigOption {
+	return func(o *workerConfigBuildOptions) { o.grantedWritablePaths = cloneStringsPreserveNil(paths) }
 }
 
 // WorkerConfigOption customizes BuildWorkerConfigSummary for a projection source.
@@ -77,30 +83,32 @@ func BuildWorkerConfigSummary(
 	}
 
 	summary := &run.WorkerConfigSummary{
-		Source:              source,
-		Model:               worker.Model,
-		Profile:             worker.Profile,
-		ReasoningEffort:     worker.ReasoningEffort,
-		UpstreamRef:         worker.UpstreamRef,
-		UpstreamExpr:        worker.UpstreamExpr,
-		BaseSHA:             worker.UpstreamSHA,
-		RequiredArch:        build.requiredArch,
-		Permission:          worker.Permission,
-		WritablePaths:       cloneStrings(worker.WritablePaths),
-		CheckpointRounds:    worker.CheckpointRounds,
-		CheckpointToolCalls: worker.CheckpointToolCalls,
-		MaxProtocolAttempts: worker.MaxProtocolAttempts,
-		Retry:               retrySummary(worker.Retry),
-		ToolIDs:             cloneStrings(worker.ToolIDs),
-		MCPToolIDs:          cloneStrings(worker.MCPToolIDs),
-		MCPResourceIDs:      cloneStrings(worker.MCPResourceIDs),
-		TerminateToolID:     worker.TerminateToolID,
-		AllowedTools:        cloneStrings(worker.AllowedTools),
-		DisallowedTools:     cloneStrings(worker.DisallowedTools),
-		ToolCallQuota:       cloneIntMap(worker.ToolCallQuota),
-		SkillDirectories:    cloneStrings(worker.SkillDirectories),
-		Skills:              cloneStrings(worker.Skills),
-		DisabledSkills:      cloneStrings(worker.DisabledSkills),
+		Source:               source,
+		Model:                worker.Model,
+		Profile:              worker.Profile,
+		ReasoningEffort:      worker.ReasoningEffort,
+		UpstreamRef:          worker.UpstreamRef,
+		UpstreamExpr:         worker.UpstreamExpr,
+		BaseSHA:              worker.UpstreamSHA,
+		RequiredArch:         build.requiredArch,
+		Permission:           worker.Permission,
+		WritablePaths:        cloneStrings(worker.WritablePaths),
+		InitialWritablePaths: cloneStringsPreserveNil(worker.WritablePaths),
+		GrantedWritablePaths: cloneStringsPreserveNil(build.grantedWritablePaths),
+		CheckpointRounds:     worker.CheckpointRounds,
+		CheckpointToolCalls:  worker.CheckpointToolCalls,
+		MaxProtocolAttempts:  worker.MaxProtocolAttempts,
+		Retry:                retrySummary(worker.Retry),
+		ToolIDs:              cloneStrings(worker.ToolIDs),
+		MCPToolIDs:           cloneStrings(worker.MCPToolIDs),
+		MCPResourceIDs:       cloneStrings(worker.MCPResourceIDs),
+		TerminateToolID:      worker.TerminateToolID,
+		AllowedTools:         cloneStrings(worker.AllowedTools),
+		DisallowedTools:      cloneStrings(worker.DisallowedTools),
+		ToolCallQuota:        cloneIntMap(worker.ToolCallQuota),
+		SkillDirectories:     cloneStrings(worker.SkillDirectories),
+		Skills:               cloneStrings(worker.Skills),
+		DisabledSkills:       cloneStrings(worker.DisabledSkills),
 	}
 	if worker.TimeoutRaw != "" {
 		summary.Timeout = worker.TimeoutRaw
@@ -482,6 +490,17 @@ func planBlockAddress(address string) string {
 		return strings.TrimSpace(address[:idx])
 	}
 	return strings.TrimSpace(address)
+}
+
+// cloneStringsPreserveNil preserves the Issue #47 tri-state: nil stays nil while an explicitly
+// empty non-nil slice stays non-nil empty so JSON encodes [] rather than null.
+func cloneStringsPreserveNil(values []string) []string {
+	if values == nil {
+		return nil
+	}
+	out := make([]string, len(values))
+	copy(out, values)
+	return out
 }
 
 func cloneStrings(values []string) []string {

@@ -21,6 +21,8 @@ type WorkerConfigSummary struct {
 	RequiredArch         string                   `json:"required_arch,omitempty"`
 	Permission           string                   `json:"permission,omitempty"`
 	WritablePaths        []string                 `json:"writable_paths,omitempty"` //nolint:tmgocheck // optional node-config projection field omitted when empty by frozen wire contract
+	InitialWritablePaths []string                 `json:"initial_writable_paths"`   // nil encodes null (unrestricted), [] encodes an explicitly empty restricted allowlist (Issue #167)
+	GrantedWritablePaths []string                 `json:"granted_writable_paths"`
 	Timeout              string                   `json:"timeout,omitempty"`
 	CheckpointRounds     int                      `json:"checkpoint_rounds,omitempty"`
 	CheckpointToolCalls  int                      `json:"checkpoint_tool_calls,omitempty"`

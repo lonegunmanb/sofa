@@ -256,7 +256,13 @@ type DecisionCard struct {
 	OptionHints       map[string]string          `json:"option_hints,omitempty"`
 	Questions         []session.DecisionQuestion `json:"questions,omitempty"`
 	Answers           map[string]DecisionAnswer  `json:"answers,omitempty"`
-	HasWidget         bool                       `json:"has_widget,omitempty"`
+	// RequestedWritablePaths lists workspace-relative paths the node requested temporary write
+	// access to (Issue #167). The host validates and grants them; the worker never self-grants.
+	RequestedWritablePaths []string `json:"requested_writable_paths,omitempty"` //nolint:tmgocheck // optional decision field omitted when empty
+	// GrantedWritablePaths records the temporary writable_paths grants the host approved for this
+	// decision (Issue #167).
+	GrantedWritablePaths []string `json:"granted_writable_paths,omitempty"` //nolint:tmgocheck // optional decision field omitted when empty
+	HasWidget            bool     `json:"has_widget,omitempty"`
 	// WidgetBlobKey/WidgetSHA256 locate the offloaded widget HTML; WidgetHTML is the in-memory
 	// fallback used only when the actor has no BlobStore or the upload failed.
 	WidgetBlobKey string                   `json:"widget_blob_key,omitempty"`
@@ -425,9 +431,11 @@ type DispatchSpec struct {
 	BaseSHA       string          `json:"base_sha,omitempty"`
 	RequiredArch  string          `json:"required_arch,omitempty"`
 	Worker        json.RawMessage `json:"worker"`
-	SystemPrompt  string          `json:"system_prompt,omitempty"`
-	Prompt        string          `json:"prompt,omitempty"`
-	QCPrompt      string          `json:"qc_prompt,omitempty"`
+	// GrantedWritablePaths carries the node's accumulated temporary writable_paths grants (Issue #167).
+	GrantedWritablePaths []string `json:"granted_writable_paths,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	SystemPrompt         string   `json:"system_prompt,omitempty"`
+	Prompt               string   `json:"prompt,omitempty"`
+	QCPrompt             string   `json:"qc_prompt,omitempty"`
 	// SystemPromptSensitive/PromptSensitive remember the sensitivity marks of the planned prompt
 	// values. The state store does not preserve cty value marks, so they are captured at dispatch
 	// time for the read-only config projection.
@@ -500,7 +508,10 @@ type StartOrResumeReq struct {
 	PlanSHA256            string                                  `json:"plan_sha256,omitempty"`
 	// SensitiveVarValues carries the unmarked raw values of sensitive input variables so the worker
 	// can scrub them from logs and metadata; it must never be forwarded into the container env.
-	SensitiveVarValues    []string                   `json:"sensitive_var_values,omitempty"`
+	SensitiveVarValues []string `json:"sensitive_var_values,omitempty"`
+	// GrantedWritablePaths carries the node's accumulated temporary writable_paths grants
+	// (Issue #167) so a resumed or refreshed dispatch re-applies them to the worker session.
+	GrantedWritablePaths  []string                   `json:"granted_writable_paths,omitempty"` //nolint:tmgocheck // optional dispatch field omitted when empty
 	BundlePath            string                     `json:"bundle_path,omitempty"`
 	TargetPlatform        *harnessinstaller.Platform `json:"target_platform,omitempty"`
 	MaxGatekeeperReworks  int                        `json:"max_gatekeeper_reworks,omitempty"`
@@ -627,6 +638,10 @@ type SubmitDecisionReq struct {
 	// Source is the trusted caller provenance, persisted on the answer record so the transcript
 	// records whether a human or an MCP client resolved the card.
 	Source session.CallerSource `json:"source,omitempty"`
+	// GrantWritablePaths carries the operator-approved temporary writable_paths grants attached to
+	// a decision answer (Issue #167). The host validates and applies them; the worker never
+	// self-grants.
+	GrantWritablePaths []string `json:"grant_writable_paths,omitempty"` //nolint:tmgocheck // optional decision field omitted when empty
 }
 
 // SubmitDecisionResp returns the updated DecisionCard and whether execution auto-resumed.
@@ -636,6 +651,36 @@ type SubmitDecisionResp struct {
 	Epoch       uint64        `json:"epoch"`
 	Status      NodeStatus    `json:"status"`
 	AutoResumed bool          `json:"auto_resumed"`
+	// GrantedWritablePaths echoes the node's accumulated temporary writable_paths grants after the
+	// decision was applied (Issue #167).
+	GrantedWritablePaths []string `json:"granted_writable_paths,omitempty"` //nolint:tmgocheck // optional decision field omitted when empty
+}
+
+// GrantNodeWritablePathsReq appends temporary writable_paths grants to a running node
+// (Issue #167). Paths are workspace-relative and validated by ValidateWritablePathGrant.
+type GrantNodeWritablePathsReq struct {
+	RunID      string   `json:"run_id,omitempty"`
+	NodeAddr   string   `json:"node_addr,omitempty"`
+	Paths      []string `json:"paths"`
+	Reason     string   `json:"reason,omitempty"`
+	GrantedBy  string   `json:"granted_by,omitempty"`
+	DecisionID string   `json:"decision_id,omitempty"`
+}
+
+// GrantNodeWritablePathsResp reports the node's writable_paths state after a grant.
+type GrantNodeWritablePathsResp struct {
+	// InitialWritablePaths is the node's static initial allowlist. It is deliberately encoded
+	// without omitempty so nil (unrestricted) marshals as null and an explicitly empty restricted
+	// allowlist marshals as [] across the wire (Issue #167).
+	InitialWritablePaths []string `json:"initial_writable_paths"`
+	// GrantedWritablePaths is the accumulated temporary grant list.
+	GrantedWritablePaths []string `json:"granted_writable_paths"`
+	// EffectiveWritablePaths is ComputeEffectiveWritablePaths(initial, granted); nil stays
+	// unrestricted (null) while a restricted node serializes its explicit effective set.
+	EffectiveWritablePaths []string `json:"effective_writable_paths"`
+	// RefreshNeeded is true when the node is RUNNING and the effective set grew, so the worker
+	// session must refresh its writable scope.
+	RefreshNeeded bool `json:"refresh_needed,omitempty"`
 }
 
 // GetNodeStateReq queries the full authoritative state of a NodeActor.

@@ -205,6 +205,15 @@ type NodeRunSummary struct {
 	ForceAcceptedAt               string               `json:"force_accepted_at,omitempty"`
 	// ForceAcceptPending marks a force-accept whose shared work ref promotion has not yet confirmed.
 	ForceAcceptPending bool `json:"force_accept_pending,omitempty"`
+	// InitialWritablePaths and GrantedWritablePaths project the worker's persisted static
+	// writable_paths scope and accumulated temporary grants after an actor state reload, including
+	// after rerun (Issue #167). InitialWritablePaths keeps the Issue #47 tri-state across JSON:
+	// nil encodes null (unrestricted) and an explicitly empty restricted allowlist encodes [].
+	InitialWritablePaths []string `json:"initial_writable_paths"`
+	GrantedWritablePaths []string `json:"granted_writable_paths"`
+	// Conversation exposes the Run-owned node board/timeline entries (including writable_paths
+	// grant audits) through the actor read projection.
+	Conversation []session.ConversationEntry `json:"conversation,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 }
 
 // SerializedSliceSummary is the observability view of one serialized_worker slice.

@@ -615,6 +615,7 @@ func nibNodeExecutionRequest(req *StartOrResumeReq, epoch uint64) (runner.NodeEx
 		BaseSHA:                 req.BaseSHA,
 		Auth:                    req.Auth,
 		Worker:                  workerCfg,
+		GrantedWritablePaths:    append([]string(nil), req.GrantedWritablePaths...),
 		SystemPrompt:            req.SystemPrompt,
 		Prompt:                  req.Prompt,
 		QCPrompt:                req.QCPrompt,

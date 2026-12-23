@@ -700,6 +700,7 @@ func (a *RunActor) applyNibReworkAdvance(ctx context.Context, advance mergeRewor
 }
 
 func applyNibReworkSourceResetLocked(rec *nodeStateRecord, advance mergeReworkAdvanceAction) {
+	resetWritablePathState(rec)
 	if rec.CurrentEpoch < advance.targetEpoch {
 		rec.CurrentEpoch = advance.targetEpoch
 	}

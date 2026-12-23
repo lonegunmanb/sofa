@@ -281,6 +281,9 @@ type DecisionRequest struct {
 	// the BlobStore before persistence, so a card never carries the bytes in its actor state.
 	WidgetHTML string             `json:"widget_html,omitempty"`
 	Questions  []DecisionQuestion `json:"questions,omitempty"`
+	// RequestedWritablePaths lists workspace-relative paths the node requests temporary write access
+	// to (Issue #167). The host validates and grants them; the worker never self-grants.
+	RequestedWritablePaths []string `json:"requested_writable_paths,omitempty"` //nolint:tmgocheck // optional decision field omitted when empty
 }
 
 // Validate checks that DecisionRequest is a well-formed decision payload. It keeps the legacy value
@@ -352,6 +355,11 @@ func (r *DecisionRequest) NormalizeAndValidate(requireContext bool, forTrap bool
 	if err := validateDecisionOptionHints("decision option_hints", r.OptionHints, r.Options); err != nil {
 		return err
 	}
+	normalizedPaths, err := ValidateWritablePathGrant(r.RequestedWritablePaths)
+	if err != nil {
+		return fmt.Errorf("decision requested_writable_paths: %w", err)
+	}
+	r.RequestedWritablePaths = normalizedPaths
 	return r.validateQuestions()
 }
 
@@ -522,6 +530,7 @@ func (r DecisionRequest) Scrub(fn func(string) string) DecisionRequest {
 	out.Tags = scrubDecisionStrings(scrub, r.Tags)
 	out.Options = scrubDecisionStrings(scrub, r.Options)
 	out.OptionHints = scrubDecisionHintMap(scrub, r.OptionHints)
+	out.RequestedWritablePaths = scrubDecisionStrings(scrub, r.RequestedWritablePaths)
 	if len(r.Questions) > 0 {
 		questions := make([]DecisionQuestion, len(r.Questions))
 		for i, question := range r.Questions {

@@ -1,9 +1,11 @@
 package session
 
 import (
+	"fmt"
 	"path"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -15,11 +17,18 @@ const (
 	// QCCanonicalArtifactsTarget is the root-independent canonical repair target recorded for
 	// QC issues whose reported path resolves under the declared artifacts root.
 	QCCanonicalArtifactsTarget = qcRelativeArtifactsDirName
+
+	// MaxWritablePathGrants is the maximum number of temporary writable path grants accepted for
+	// a single node execution (Issue #167).
+	MaxWritablePathGrants = 32
+	// MaxWritablePathEntryBytes is the maximum normalized byte length of one writable path entry.
+	MaxWritablePathEntryBytes = 512
 )
 
 var (
 	qcPathLineSuffixPattern = regexp.MustCompile(`:\d+(?::\d+)?(?:-\d+)?$`)
 	windowsAbsPathPattern   = regexp.MustCompile(`^[A-Za-z]:/`)
+	windowsDrivePathPattern = regexp.MustCompile(`^[A-Za-z]:`)
 )
 
 // PathScopeRoots identifies the absolute workspace and artifacts roots reported QC paths may
@@ -158,6 +167,125 @@ func CompactWritablePaths(writablePaths []string) []string {
 	out := make([]string, 0, len(writablePaths))
 	for _, raw := range writablePaths {
 		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+// ValidateWritablePathGrant trims, normalizes, and strictly validates a batch of dynamic temporary
+// writable_paths grants (Issue #167). It rejects blank entries, backslashes, absolute paths, `..`
+// traversal segments, `.git`/`.sofa` control paths, NUL/control characters, oversized entries, and
+// batches larger than MaxWritablePathGrants. Duplicates are removed preserving input order.
+func ValidateWritablePathGrant(paths []string) ([]string, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	if len(paths) > MaxWritablePathGrants {
+		return nil, fmt.Errorf("writable_paths grant accepts at most %d entries, got %d", MaxWritablePathGrants, len(paths))
+	}
+	out := make([]string, 0, len(paths))
+	seen := make(map[string]struct{}, len(paths))
+	for i, raw := range paths {
+		normalized, err := validateWritablePathGrantEntry(raw)
+		if err != nil {
+			return nil, fmt.Errorf("writable_paths grant[%d]: %w", i, err)
+		}
+		if _, ok := seen[normalized]; ok {
+			continue
+		}
+		seen[normalized] = struct{}{}
+		out = append(out, normalized)
+	}
+	return out, nil
+}
+
+func validateWritablePathGrantEntry(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("entry must not be empty")
+	}
+	if strings.ContainsRune(raw, '\\') {
+		return "", fmt.Errorf("entry %q must not contain backslashes; use workspace-relative POSIX paths", trimmed)
+	}
+	if hasWritablePathControlChar(raw) {
+		return "", fmt.Errorf("entry must not contain NUL or control characters")
+	}
+	if err := rejectAbsoluteWritablePathGrant(trimmed); err != nil {
+		return "", err
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("entry %q must not contain '..' traversal segments", trimmed)
+		}
+	}
+	// A trailing slash grants the directory recursively (matching normalizeWritableGlob and
+	// PathWithinWritablePaths). path.Clean strips it, which would silently turn "docs/" into the
+	// literal pattern "docs"; preserve the recursive directory suffix across normalization.
+	recursiveDir := strings.HasSuffix(trimmed, "/")
+	normalized := path.Clean(trimmed)
+	normalized = strings.TrimPrefix(normalized, "./")
+	if normalized == "" || normalized == "." {
+		return "", fmt.Errorf("entry %q must not resolve to the workspace root", trimmed)
+	}
+	if err := rejectAbsoluteWritablePathGrant(normalized); err != nil {
+		return "", err
+	}
+	if recursiveDir {
+		normalized += "/"
+	}
+	if len(normalized) > MaxWritablePathEntryBytes {
+		return "", fmt.Errorf("entry exceeds %d bytes", MaxWritablePathEntryBytes)
+	}
+	for _, seg := range strings.Split(normalized, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("entry %q must not contain '..' traversal segments", trimmed)
+		}
+		if strings.EqualFold(seg, ".git") || strings.EqualFold(seg, ".sofa") {
+			return "", fmt.Errorf("entry %q must not grant access to .git or .sofa control paths", trimmed)
+		}
+	}
+	return normalized, nil
+}
+
+func rejectAbsoluteWritablePathGrant(value string) error {
+	if strings.HasPrefix(value, "/") || windowsDrivePathPattern.MatchString(value) {
+		return fmt.Errorf("entry %q must be a workspace-relative path, not absolute", value)
+	}
+	return nil
+}
+
+func hasWritablePathControlChar(value string) bool {
+	for _, r := range value {
+		if r == 0 || unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// ComputeEffectiveWritablePaths merges the initial static writable_paths allowlist with dynamic
+// temporary grants while preserving the Issue #47 tri-state contract: a nil initial allowlist
+// means unrestricted and always stays nil, a non-nil empty allowlist remains restricted and
+// expands to the grants, and a non-nil allowlist yields the deduplicated union. Input slices are
+// never mutated and a non-nil initial list always yields a non-nil result.
+func ComputeEffectiveWritablePaths(initial, granted []string) []string {
+	if initial == nil {
+		return nil
+	}
+	capacity := len(initial) + len(granted)
+	out := make([]string, 0, capacity)
+	seen := make(map[string]struct{}, capacity)
+	for _, list := range [][]string{initial, granted} {
+		for _, raw := range list {
+			trimmed := strings.TrimSpace(raw)
+			if trimmed == "" {
+				continue
+			}
+			if _, ok := seen[trimmed]; ok {
+				continue
+			}
+			seen[trimmed] = struct{}{}
 			out = append(out, trimmed)
 		}
 	}

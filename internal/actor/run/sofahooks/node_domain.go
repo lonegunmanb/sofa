@@ -282,6 +282,7 @@ func (h *Hooks) WorkerConfigSummary(dispatch *run.DispatchSpec) *run.WorkerConfi
 		WithRequiredArch(dispatch.RequiredArch),
 		WithPromptFallbacks(dispatch.SystemPrompt, dispatch.Prompt),
 		WithPromptMasks(dispatch.SystemPromptSensitive, dispatch.PromptSensitive),
+		WithGrantedWritablePaths(dispatch.GrantedWritablePaths),
 	)
 }
 

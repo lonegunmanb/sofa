@@ -37,6 +37,12 @@ var CompactWritablePaths = nibsession.CompactWritablePaths
 var TrimPathLineSuffix = nibsession.TrimPathLineSuffix
 var PathWithinWritablePaths = nibsession.PathWithinWritablePaths
 
+const MaxWritablePathGrants = nibsession.MaxWritablePathGrants
+const MaxWritablePathEntryBytes = nibsession.MaxWritablePathEntryBytes
+
+var ValidateWritablePathGrant = nibsession.ValidateWritablePathGrant
+var ComputeEffectiveWritablePaths = nibsession.ComputeEffectiveWritablePaths
+
 type PathScopeRoots = nibsession.PathScopeRoots
 
 var ResolveQCPathScope = nibsession.ResolveQCPathScope

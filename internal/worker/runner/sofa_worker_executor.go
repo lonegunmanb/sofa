@@ -353,10 +353,11 @@ type SofaWorkerTaskPayload struct {
 	BaseSHA     string         `json:"base_sha,omitempty"`
 	Auth        git.AuthConfig `json:"auth"`
 
-	Worker       workerspec.Config `json:"worker"`
-	SystemPrompt string            `json:"system_prompt,omitempty"`
-	Prompt       string            `json:"prompt,omitempty"`
-	QCPrompt     string            `json:"qc_prompt,omitempty"`
+	Worker               workerspec.Config `json:"worker"`
+	GrantedWritablePaths []string          `json:"granted_writable_paths,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	SystemPrompt         string            `json:"system_prompt,omitempty"`
+	Prompt               string            `json:"prompt,omitempty"`
+	QCPrompt             string            `json:"qc_prompt,omitempty"`
 
 	ResumeCheckpointSeq     uint64                      `json:"resume_checkpoint_seq,omitempty"`
 	ResumeCheckpointDigest  string                      `json:"resume_checkpoint_digest,omitempty"`
@@ -418,6 +419,7 @@ func NewSofaWorkerTaskPayload(task nibworker.AssignedTask, req NodeExecutionRequ
 		ResumeGuidance:              req.ResumeGuidance,
 		ResumeGuidanceID:            req.ResumeGuidanceID,
 		ResumeGuidanceSource:        req.ResumeGuidanceSource,
+		GrantedWritablePaths:        append([]string(nil), req.GrantedWritablePaths...),
 		ResumeNextTimelineSeq:       req.ResumeNextTimelineSeq,
 		ResumeConsumedQCRound:       req.ResumeConsumedQCRound,
 		ResumeConversation:          append([]session.ConversationEntry(nil), req.ResumeConversation...),

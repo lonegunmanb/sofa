@@ -317,10 +317,12 @@ type NodeExecutionRequest struct {
 	BaseSHA     string
 	Auth        git.AuthConfig
 
-	Worker       workerspec.Config
-	SystemPrompt string
-	Prompt       string
-	QCPrompt     string
+	Worker workerspec.Config
+	// GrantedWritablePaths carries the node's accumulated temporary writable_paths grants (Issue #167).
+	GrantedWritablePaths []string
+	SystemPrompt         string
+	Prompt               string
+	QCPrompt             string
 
 	Sandboxes      map[string]sandboxspec.SandboxConfig
 	Harnesses      map[string]harnessspec.HarnessConfig

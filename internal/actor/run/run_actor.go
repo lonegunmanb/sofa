@@ -15,6 +15,7 @@ import (
 	"math"
 	"math/big"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -337,6 +338,18 @@ type nodeStateRecord struct {
 	// so force-succeed can validate and publish the accepted checkpoint's artifacts without
 	// re-evaluating the plan.
 	WorkerArtifacts []artifact.Artifact `json:"worker_artifacts,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	// InitialWritablePaths snapshots the worker's static writable_paths allowlist at dispatch time
+	// (nil means unrestricted). GrantedWritablePaths accumulates temporary grants approved for this
+	// node epoch (Issue #167), and WritablePathsRefreshNeeded asks the running worker session to
+	// refresh its writable scope. Conversation persists the Run-owned node board/timeline entries.
+	InitialWritablePaths           []string                    `json:"initial_writable_paths,omitempty"` //nolint:tmgocheck // optional persistence field omitted when empty
+	InitialWritablePathsRestricted bool                        `json:"initial_writable_paths_restricted,omitempty"`
+	InitialWritablePathsResolved   bool                        `json:"initial_writable_paths_resolved,omitempty"`
+	GrantedWritablePaths           []string                    `json:"granted_writable_paths,omitempty"` //nolint:tmgocheck // optional persistence field omitted when empty
+	GrantedWritablePathsEpoch      uint64                      `json:"granted_writable_paths_epoch,omitempty"`
+	WritablePathsRefreshNeeded     bool                        `json:"writable_paths_refresh_needed,omitempty"`
+	BoardTimelineHighWater         uint64                      `json:"board_timeline_high_water,omitempty"`
+	Conversation                   []session.ConversationEntry `json:"conversation,omitempty"` //nolint:tmgocheck // optional persistence field omitted when empty
 	// Resume* fields carry the transient checkpoint + QC-reset context of a FAILED-node resume
 	// bound to ResumeGeneration until that generation's nib dispatch accepts it.
 	ResumeGeneration        uint64                      `json:"resume_generation,omitempty"`
@@ -1430,6 +1443,9 @@ func snapshotNodeState(rec *nodeStateRecord) *nodeStateRecord {
 	cp.ForceAcceptArtifactsSnapshot = cloneBlobObjectMeta(rec.ForceAcceptArtifactsSnapshot)
 	cp.ForceAcceptPendingArtifacts = slices.Clone(rec.ForceAcceptPendingArtifacts)
 	cp.ForceAcceptAwakenedDownstream = slices.Clone(rec.ForceAcceptAwakenedDownstream)
+	cp.InitialWritablePaths = rec.initialWritablePaths()
+	cp.GrantedWritablePaths = slices.Clone(rec.GrantedWritablePaths)
+	cp.Conversation = append([]session.ConversationEntry(nil), rec.Conversation...)
 	return &cp
 }
 
@@ -6132,6 +6148,7 @@ func applyMergeSourceEpochAdvancedLocked(
 		srcRec.CurrentEpoch = targetEpoch
 	}
 	srcRec.Status = StatusPending
+	resetWritablePathState(srcRec)
 	if track.ReworkBasedSource != "" {
 		srcRec.BasedSource = track.ReworkBasedSource
 	}
@@ -6829,6 +6846,12 @@ func (a *RunActor) newWorkerDispatchAction(
 	generation := nibNodeGeneration(rec)
 	taskID := nibTaskID(st.RunID, rec.CanonicalAddress, NibTaskRoleWorker, generation)
 	prepareNibWorkerIdentity(rec, taskID, generation, a.nibClock())
+	if cfg, decodeErr := decodeNibWorkerConfig(matJSON); decodeErr == nil {
+		rec.InitialWritablePathsRestricted = cfg.WritablePaths != nil
+		rec.InitialWritablePaths = nilPreservingCloneStrings(cfg.WritablePaths)
+		rec.InitialWritablePathsResolved = true
+	}
+	rec.WritablePathsRefreshNeeded = false
 	action := dispatchNodeAction{
 		canonAddr:      rec.CanonicalAddress,
 		taskID:         taskID,
@@ -6853,6 +6876,7 @@ func (a *RunActor) newWorkerDispatchAction(
 			BaseSHA:               baseSHA,
 			RequiredArch:          st.RequiredArch,
 			Worker:                matJSON,
+			GrantedWritablePaths:  rec.activeGrantedWritablePaths(),
 			SystemPrompt:          sysPrompt,
 			Prompt:                promptStr,
 			SystemPromptSensitive: sysSensitive,
@@ -9090,6 +9114,7 @@ func (a *RunActor) foldNibPauseOutcome(ctx context.Context, target nibControlTar
 		rec.Status = StatusPaused
 		advanceNibTaskGenerationForRework(rec)
 		rec.CurrentEpoch++
+		resetWritablePathState(rec)
 		rec.ErrorMessage = ""
 		if cur.ManualPaused {
 			a.settlePausedRunLocked(&cur)
@@ -9949,6 +9974,7 @@ func (a *RunActor) prepareResumeFailedNode(ctx context.Context, addr string, pri
 	// dashboard updates immediately.
 	rec.Status = StatusPending
 	rec.CurrentEpoch++
+	resetWritablePathState(rec)
 	rec.ErrorMessage = ""
 	rec.ResumeGeneration = nibNodeGeneration(rec)
 	rec.ResumeCheckpointSeq = checkpoint.Seq
@@ -9959,6 +9985,14 @@ func (a *RunActor) prepareResumeFailedNode(ctx context.Context, addr string, pri
 	rec.ResumeGuidance = guidance.message
 	rec.ResumeGuidanceID = guidance.id
 	rec.ResumeGuidanceSource = guidance.source
+	for _, entry := range guidance.conversation {
+		if entry.TimelineSeq >= rec.BoardTimelineHighWater {
+			rec.BoardTimelineHighWater = entry.TimelineSeq + 1
+		}
+	}
+	if guidance.nextTimelineSeq > rec.BoardTimelineHighWater {
+		rec.BoardTimelineHighWater = guidance.nextTimelineSeq
+	}
 	rec.ResumeConversation = append([]session.ConversationEntry(nil), guidance.conversation...)
 	rec.ResumeNextTimelineSeq = guidance.nextTimelineSeq
 	rec.ResumeConsumedQCRound = consumedRound
@@ -10409,6 +10443,9 @@ func (a *RunActor) prepareRerunStateLocked(
 	st.PausedAt = time.Time{}
 	st.ErrorMessage = ""
 	st.Outputs = make(map[string]EvaluatedOutput)
+	for _, target := range resetNodes {
+		resetWritablePathState(st.Nodes[target.Addr])
+	}
 	if !a.isAsyncMode() {
 		return
 	}
@@ -10531,6 +10568,7 @@ func advancePendingRerunEpochsLocked(st *persistedRunState, pending *pendingReru
 		if rec := st.Nodes[action.NodeAddr]; rec != nil {
 			rec.CurrentEpoch++
 			rec.RerunEventFloor = rec.CurrentEpoch
+			resetWritablePathState(rec)
 		}
 	}
 }
@@ -11720,6 +11758,9 @@ func buildNodeRunSummaries(st *persistedRunState) []NodeRunSummary {
 			ForceAcceptGatekeeperVerified: rec.ForceAcceptGatekeeperVerified,
 			ForceAcceptedAt:               rec.ForceAcceptedAt,
 			ForceAcceptPending:            rec.ForceAcceptPending,
+			InitialWritablePaths:          rec.projectedInitialWritablePaths(),
+			GrantedWritablePaths:          rec.activeGrantedWritablePaths(),
+			Conversation:                  slices.Clone(rec.Conversation),
 		})
 	}
 	attachSerializedSlices(st, nodes)
@@ -11756,6 +11797,9 @@ func cloneGetRunStateResp(in *GetRunStateResp) *GetRunStateResp {
 		n.DependsOn = slices.Clone(n.DependsOn)
 		n.WorkBranches = slices.Clone(n.WorkBranches)
 		n.Slices = slices.Clone(n.Slices)
+		n.InitialWritablePaths = slices.Clone(n.InitialWritablePaths)
+		n.GrantedWritablePaths = slices.Clone(n.GrantedWritablePaths)
+		n.Conversation = slices.Clone(n.Conversation)
 		out.Nodes[i] = n
 	}
 	out.Outputs = cloneEvaluatedOutputs(in.Outputs)
@@ -13362,6 +13406,7 @@ func clearBasePair(rec *nodeStateRecord) {
 }
 
 func resetMergeRecordForCascade(rec *nodeStateRecord) {
+	resetWritablePathState(rec)
 	rec.MergeEpoch++
 	rec.Status = StatusPending
 	rec.AfterSteps = nil
@@ -13385,6 +13430,7 @@ func resetMergeRecordForCascade(rec *nodeStateRecord) {
 }
 
 func resetDynamicParentForCascade(st *persistedRunState, dynRec *nodeStateRecord, resetWorkerAddrs *[]string) {
+	resetWritablePathState(dynRec)
 	for _, k := range dynRec.DynamicKeys {
 		instAddr := dynamicInstanceCanon(dynRec.CanonicalAddress, k)
 		if inst := st.Nodes[instAddr]; inst != nil {
@@ -13405,6 +13451,7 @@ func resetDynamicParentForCascade(st *persistedRunState, dynRec *nodeStateRecord
 // dropped and the coordinator forgets its rolling result. The pinned initial upstream triple is
 // kept so slice 0 re-derives the same baseline after the cold start.
 func resetSerializedParentForCascade(st *persistedRunState, rec *nodeStateRecord, resetWorkerAddrs *[]string) {
+	resetWritablePathState(rec)
 	for _, k := range rec.DynamicKeys {
 		instAddr := dynamicInstanceCanon(rec.CanonicalAddress, k)
 		if inst := st.Nodes[instAddr]; inst != nil {
@@ -13436,6 +13483,7 @@ func resetModuleRecordForCascade(rec *nodeStateRecord) {
 }
 
 func resetWorkerRecordForCascade(rec *nodeStateRecord, clearBase bool) {
+	resetWritablePathState(rec)
 	bumpNibTaskGenerationIfOwned(rec)
 	clearResumeLineageFields(rec)
 	clearForceAcceptOverride(rec)
@@ -14720,6 +14768,7 @@ func routeTrapCallerRework(st *persistedRunState, rec *nodeStateRecord, step *Af
 		return act
 	}
 	// Caller rework: drop the whole resolved chain so the re-run resolves it again.
+	resetWritablePathState(rec)
 	bumpNibTaskGenerationIfOwned(rec)
 	rec.AfterSteps = nil
 	rec.AfterChainResolved = false
@@ -14801,6 +14850,7 @@ func routeTrapTargetRework(st *persistedRunState, loaded *plan.LoadedArchive, re
 		return act
 	}
 	resetActs, cancelMerges := resetTrapCascadeRecords(st, downstream, "trap-rework:"+rework.name)
+	resetWritablePathState(targetRec)
 	bumpNibTaskGenerationIfOwned(targetRec)
 	targetRec.Status = StatusPending
 	targetRec.Result = nil
@@ -15254,6 +15304,7 @@ func applyPRClosedContinueRework(st *persistedRunState, rec *nodeStateRecord, ca
 	reason := fmt.Sprintf(
 		"GitHub PR %s closed without merge; human requested another rework round", prLabel,
 	)
+	resetWritablePathState(rec)
 	bumpNibTaskGenerationIfOwned(rec)
 	rec.AfterSteps = nil
 	rec.AfterChainResolved = false
@@ -15451,4 +15502,332 @@ func (a *RunActor) executeTrapAnswerActions(
 		}
 		_, _ = a.Reconcile(ctx, &ReconcileReq{Reason: "trap_answer"})
 	}
+}
+
+// ErrWritablePathScopeUnresolved is returned until the node's authoritative static
+// writable_paths scope has been resolved from a dispatch. Callers may retry after dispatch.
+var ErrWritablePathScopeUnresolved = fmt.Errorf("run: writable_paths scope unresolved")
+
+// GrantNodeWritablePaths appends validated temporary writable_paths grants to an active node
+// (Issue #167). It persists the accumulated grants atomically, records an audited
+// ConversationEntry on the node board, and flags a RUNNING node whose effective writable allowlist
+// grew so the worker session refreshes its scope. A nil initial allowlist (unrestricted) stays
+// unrestricted, so grants never narrow or change it. The static scope must already be resolved
+// from dispatch; an unresolved scope is never treated as unrestricted.
+func (a *RunActor) GrantNodeWritablePaths(ctx context.Context, req *GrantNodeWritablePathsReq) (*GrantNodeWritablePathsResp, error) {
+	if req == nil || strings.TrimSpace(req.NodeAddr) == "" {
+		return nil, fmt.Errorf("run: grant writable paths: node_addr is required")
+	}
+	paths, err := session.ValidateWritablePathGrant(req.Paths)
+	if err != nil {
+		return nil, fmt.Errorf("run: grant writable paths: %w", err)
+	}
+	if len(paths) == 0 {
+		return nil, fmt.Errorf("run: grant writable paths: at least one path is required")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, fmt.Errorf("run: grant writable paths: run not found")
+	}
+	rec := lookupNodeRecordLocked(&st, req.NodeAddr)
+	if rec == nil {
+		return nil, fmt.Errorf("run: grant writable paths: node %q not found", strings.TrimSpace(req.NodeAddr))
+	}
+	if isWritablePathGrantSettledStatus(rec.Status) {
+		return nil, fmt.Errorf("run: grant writable paths: node %q is terminal or settled (%s)", rec.CanonicalAddress, rec.Status)
+	}
+	initial, resolved := rec.resolvedInitialWritablePaths()
+	if !resolved {
+		return nil, fmt.Errorf("%w: node %q has not resolved its static writable_paths scope yet; retry after dispatch", ErrWritablePathScopeUnresolved, rec.CanonicalAddress)
+	}
+	rec.dropStaleWritablePathGrantsLocked()
+	previousEffective := session.ComputeEffectiveWritablePaths(initial, rec.GrantedWritablePaths)
+	merged := mergeWritablePathGrants(rec.GrantedWritablePaths, paths)
+	if len(merged) > session.MaxWritablePathGrants {
+		return nil, fmt.Errorf("run: grant writable paths: node %q exceeds max %d grants", rec.CanonicalAddress, session.MaxWritablePathGrants)
+	}
+	effective := session.ComputeEffectiveWritablePaths(initial, merged)
+	grew := writablePathSetGrew(previousEffective, effective)
+	refreshNeeded := rec.Status == StatusRunning && grew
+	rec.GrantedWritablePaths = merged
+	rec.GrantedWritablePathsEpoch = rec.CurrentEpoch
+	if refreshNeeded {
+		rec.WritablePathsRefreshNeeded = true
+	}
+	appendWritablePathGrantAudit(rec, req, paths, a.opts.Clock())
+	if err := a.saveStateLocked(ctx, st); err != nil {
+		return nil, err
+	}
+	return &GrantNodeWritablePathsResp{
+		InitialWritablePaths:   nilPreservingCloneStrings(initial),
+		GrantedWritablePaths:   nilPreservingCloneStrings(rec.GrantedWritablePaths),
+		EffectiveWritablePaths: nilPreservingCloneStrings(effective),
+		RefreshNeeded:          refreshNeeded,
+	}, nil
+}
+
+// initialWritablePaths returns the node's static allowlist while preserving the Issue #47
+// tri-state: a restricted node with an explicitly empty allowlist yields a non-nil empty slice.
+func (rec *nodeStateRecord) initialWritablePaths() []string {
+	if rec == nil {
+		return nil
+	}
+	if rec.InitialWritablePaths == nil && rec.InitialWritablePathsRestricted {
+		return []string{}
+	}
+	return nilPreservingCloneStrings(rec.InitialWritablePaths)
+}
+
+// resolvedInitialWritablePaths returns the authoritative static allowlist only once dispatch has
+// resolved it. The second result reports whether the scope is known; an unresolved scope must
+// never be interpreted as unrestricted.
+func (rec *nodeStateRecord) resolvedInitialWritablePaths() ([]string, bool) {
+	if rec == nil || !rec.InitialWritablePathsResolved {
+		return nil, false
+	}
+	if rec.InitialWritablePaths == nil && rec.InitialWritablePathsRestricted {
+		return []string{}, true
+	}
+	return nilPreservingCloneStrings(rec.InitialWritablePaths), true
+}
+
+// projectedInitialWritablePaths returns the persisted static allowlist for read projections.
+func (rec *nodeStateRecord) projectedInitialWritablePaths() []string {
+	if rec == nil || !rec.InitialWritablePathsResolved {
+		return nil
+	}
+	if rec.InitialWritablePaths == nil && rec.InitialWritablePathsRestricted {
+		return []string{}
+	}
+	return nilPreservingCloneStrings(rec.InitialWritablePaths)
+}
+
+// activeGrantedWritablePaths returns grants only when they belong to the node's current epoch.
+func (rec *nodeStateRecord) activeGrantedWritablePaths() []string {
+	if rec == nil || len(rec.GrantedWritablePaths) == 0 {
+		return nil
+	}
+	if rec.GrantedWritablePathsEpoch != rec.CurrentEpoch {
+		return nil
+	}
+	return nilPreservingCloneStrings(rec.GrantedWritablePaths)
+}
+
+// dropStaleWritablePathGrantsLocked fences grants to their owning epoch: any grants carried over
+// from an earlier epoch are discarded (audit conversation survives) before a new grant applies.
+func (rec *nodeStateRecord) dropStaleWritablePathGrantsLocked() {
+	if rec == nil {
+		return
+	}
+	if rec.GrantedWritablePathsEpoch != rec.CurrentEpoch {
+		rec.GrantedWritablePaths = nil
+		rec.WritablePathsRefreshNeeded = false
+		rec.GrantedWritablePathsEpoch = rec.CurrentEpoch
+	}
+}
+
+func nilPreservingCloneStrings(values []string) []string {
+	if values == nil {
+		return nil
+	}
+	out := make([]string, len(values))
+	copy(out, values)
+	return out
+}
+
+func lookupNodeRecordLocked(st *persistedRunState, addr string) *nodeStateRecord {
+	trimmed := strings.TrimSpace(addr)
+	if trimmed == "" || st == nil {
+		return nil
+	}
+	if rec := st.Nodes[trimmed]; rec != nil {
+		return rec
+	}
+	for _, rec := range st.Nodes {
+		if rec == nil {
+			continue
+		}
+		if strings.TrimSpace(rec.Address) == trimmed || strings.TrimSpace(rec.CanonicalAddress) == trimmed {
+			return rec
+		}
+	}
+	return nil
+}
+
+func isTerminalNodeStatus(status NodeStatus) bool {
+	return status == StatusSucceeded || status == StatusFailed
+}
+
+// isWritablePathGrantSettledStatus rejects every status whose epoch can no longer accept a grant.
+func isWritablePathGrantSettledStatus(status NodeStatus) bool {
+	return isTerminalNodeStatus(status) || status == StatusFallbackTriggered
+}
+
+func resetWritablePathState(rec *nodeStateRecord) {
+	if rec == nil {
+		return
+	}
+	rec.GrantedWritablePaths = nil
+	rec.GrantedWritablePathsEpoch = 0
+	rec.WritablePathsRefreshNeeded = false
+}
+
+func mergeWritablePathGrants(existing, added []string) []string {
+	out := make([]string, 0, len(existing)+len(added))
+	seen := make(map[string]struct{}, len(existing)+len(added))
+	for _, list := range [][]string{existing, added} {
+		for _, raw := range list {
+			trimmed := strings.TrimSpace(raw)
+			if trimmed == "" {
+				continue
+			}
+			if _, ok := seen[trimmed]; ok {
+				continue
+			}
+			seen[trimmed] = struct{}{}
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func writablePathSetGrew(previous, current []string) bool {
+	if current == nil {
+		return false
+	}
+	if previous == nil {
+		return true
+	}
+	seen := make(map[string]struct{}, len(previous))
+	for _, p := range previous {
+		seen[p] = struct{}{}
+	}
+	for _, p := range current {
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		// A newly granted literal that is already covered by an existing recursive directory
+		// grant (e.g. "docs/guide.md" under "docs/") does not widen the effective scope.
+		// For recursive trailing-slash grants, use conservative subtree containment rather
+		// than a point/synthetic-descendant match: a prior literal "docs" or narrow glob such
+		// as "docs/*/*" does not cover the full recursive "docs/" subtree.
+		if !strings.ContainsAny(p, "*?") {
+			if strings.HasSuffix(p, "/") {
+				if writablePathRecursiveGrantCovered(previous, p) {
+					continue
+				}
+			} else if session.PathWithinWritablePaths(previous, p) {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// writablePathRecursiveGrantCovered reports whether an existing writable_paths rule
+// demonstrably contains the full recursive subtree of a trailing-slash grant. It only accepts
+// an unrestricted rule or a recursive rule whose directory pattern matches the grant directory
+// or one of its ancestors; narrow globs and literal point entries intentionally return false so
+// a RUNNING worker receives a refresh.
+func writablePathRecursiveGrantCovered(previous []string, grant string) bool {
+	if !strings.HasSuffix(grant, "/") {
+		return false
+	}
+	grantBase := path.Clean(strings.TrimSuffix(strings.TrimSpace(grant), "/"))
+	grantBase = strings.TrimPrefix(grantBase, "./")
+	if grantBase == "" || grantBase == "." || strings.ContainsAny(grantBase, "*?") {
+		return false
+	}
+	grantSegments := strings.Split(grantBase, "/")
+	for _, raw := range previous {
+		rule := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+		if rule == "" {
+			continue
+		}
+		if strings.HasSuffix(rule, "/") {
+			rule += "**"
+		}
+		rule = path.Clean(rule)
+		rule = strings.TrimPrefix(rule, "./")
+		if rule == "**" {
+			return true
+		}
+		if !strings.HasSuffix(rule, "/**") {
+			continue
+		}
+		prefix := strings.TrimSuffix(rule, "/**")
+		if prefix == "" || strings.ContainsAny(prefix, "*?") {
+			continue
+		}
+		// Compare directory segments byte-for-byte without re-trimming the extracted prefix:
+		// a rule such as "docs /**" targets the distinct directory "docs " and must not cover "docs/".
+		prefixSegments := strings.Split(prefix, "/")
+		if len(prefixSegments) > len(grantSegments) {
+			continue
+		}
+		matched := true
+		for i, seg := range prefixSegments {
+			if seg != grantSegments[i] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func appendWritablePathGrantAudit(rec *nodeStateRecord, req *GrantNodeWritablePathsReq, paths []string, now time.Time) {
+	seq := nextNodeConversationTimelineSeq(rec)
+	text := fmt.Sprintf("Granted temporary writable_paths: %s", strings.Join(paths, ", "))
+	if reason := strings.TrimSpace(req.Reason); reason != "" {
+		text += fmt.Sprintf(" (reason: %s)", reason)
+	}
+	if grantedBy := strings.TrimSpace(req.GrantedBy); grantedBy != "" {
+		text += fmt.Sprintf(" [granted_by: %s]", grantedBy)
+	}
+	if decisionID := strings.TrimSpace(req.DecisionID); decisionID != "" {
+		text += fmt.Sprintf(" [decision_id: %s]", decisionID)
+	}
+	entry := session.ConversationEntry{
+		ID:           uuid.NewString(),
+		TimelineSeq:  seq,
+		Epoch:        rec.CurrentEpoch,
+		Kind:         session.ConversationKindDecisionResponse,
+		Text:         text,
+		CardID:       strings.TrimSpace(req.DecisionID),
+		DecisionKind: "writable_paths_grant",
+		CreatedAt:    now.UTC(),
+		Source:       session.CallerSource{Kind: session.CallerKindHuman},
+	}
+	rec.Conversation = append(rec.Conversation, entry)
+	if seq+1 > rec.BoardTimelineHighWater {
+		rec.BoardTimelineHighWater = seq + 1
+	}
+}
+
+// nextNodeConversationTimelineSeq returns the next free sequence above every actor-owned audit
+// entry and above the durable board high-water floor supplied by the control plane.
+func nextNodeConversationTimelineSeq(rec *nodeStateRecord) uint64 {
+	next := uint64(1)
+	for _, entry := range rec.Conversation {
+		if entry.TimelineSeq >= next {
+			next = entry.TimelineSeq + 1
+		}
+	}
+	if rec.ResumeNextTimelineSeq > next {
+		next = rec.ResumeNextTimelineSeq
+	}
+	if rec.BoardTimelineHighWater > next {
+		next = rec.BoardTimelineHighWater
+	}
+	return next
 }
