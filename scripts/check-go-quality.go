@@ -838,15 +838,7 @@ func buildTestGates(env []string, scope qualityScope) []namedGate {
 		gates = append(gates, namedGate{
 			name: "go test (root)",
 			fn: func(out io.Writer) error {
-				args := append([]string{"test", "-count=1", "-p", pFlag}, orderedPkgs...)
-				cmd := exec.Command("go", args...)
-				cmd.Env = env
-				cmd.Stdout = out
-				cmd.Stderr = out
-				if err := cmd.Run(); err != nil {
-					return fmt.Errorf("go test -count=1: %w", err)
-				}
-				return nil
+				return runRootGoTestWithBudget(out, env, pFlag, orderedPkgs)
 			},
 		})
 	}
@@ -861,6 +853,59 @@ func buildTestGates(env []string, scope qualityScope) []namedGate {
 		}
 	}
 	return gates
+}
+
+func loadSlowTestAllowlist() ([]gatequality.SlowTestAllowlistEntry, error) {
+	raw, err := os.ReadFile(filepath.FromSlash(gatequality.SlowTestAllowlistPath))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read %s: %w", gatequality.SlowTestAllowlistPath, err)
+	}
+	return gatequality.ParseSlowTestAllowlist(string(raw))
+}
+
+func runRootGoTestWithBudget(out io.Writer, env []string, pFlag string, orderedPkgs []string) error {
+	budget, err := gatequality.ResolveSlowTestBudget(os.Getenv("SOFA_SLOW_TEST_BUDGET"), gatequality.DefaultSlowTestBudget)
+	if err != nil {
+		return err
+	}
+	allowlist, err := loadSlowTestAllowlist()
+	if err != nil {
+		return err
+	}
+
+	args := append([]string{"test", "-json", "-count=1", "-p", pFlag}, orderedPkgs...)
+	cmd := exec.Command("go", args...)
+	cmd.Env = env
+	var jsonBuf, stderrBuf bytes.Buffer
+	cmd.Stdout = &jsonBuf
+	cmd.Stderr = &stderrBuf
+	runErr := cmd.Run()
+
+	summary, parseErr := gatequality.ParseGoTestJSON(&jsonBuf, readModulePath())
+	if runErr != nil {
+		if stderrBuf.Len() > 0 {
+			_, _ = out.Write(stderrBuf.Bytes())
+		}
+		if summary.FailureOutput != "" {
+			_, _ = io.WriteString(out, summary.FailureOutput)
+		}
+		return fmt.Errorf("go test -count=1: %w", runErr)
+	}
+	if parseErr != nil {
+		return parseErr
+	}
+
+	report := gatequality.CheckSlowTests(summary.Timings, budget, allowlist)
+	if top := report.FormatTop(5); top != "" {
+		fmt.Fprint(os.Stderr, top)
+	}
+	if !report.OK() {
+		return fmt.Errorf("%s", report.Error())
+	}
+	return nil
 }
 
 func runParallelGates(gates []namedGate) error {

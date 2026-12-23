@@ -1,0 +1,14 @@
+# Explicit allowlist for single tests exceeding the default slow-test duration
+# budget in scripts/check-go-quality.go (SOFA_SLOW_TEST_BUDGET, default 12s).
+#
+# Only genuinely heavy external-process/build tests belong here.
+# Format: <pkg-rel-path> <TestName> # reason
+internal/specgen TestGenTLA_FairnessStaysOffExternalRPCs # full go/packages AST load and TLA generation under parallel load
+internal/specgen TestGenTLA_IdleStageZeroTransitionResetsStageZeroArgs # full go/packages AST load and TLA generation under parallel load
+internal/specgen TestGenTLA_MaxOutboxDefaultsAndHonoursBound # full go/packages AST load and TLA generation under parallel load
+nib/session TestIssue121QCRound2Consolidated_Adversarial # multi-subtest adversarial session lifecycle suite
+nib/specgen TestGenerateGo_DomainCloneErrorFailsClosed # invokes go test subprocess on generated actor package
+nib/specgen TestGenerateGo_MemoryWakeReasonLocalCompiles # invokes go build subprocess on generated actor package
+nib/specgen TestGenerateGo_ReadOnlyQueryResponseDetached # invokes go test subprocess on generated actor package
+nib/worker/executor/process TestSofaExecutorBinaryHandshakeAndRealDispatch # builds real sofa-executor binary and runs plugin handshake
+tests/arch TestNibDependencyGraphSnapshot # runs whole-module go list dependency graph analysis
