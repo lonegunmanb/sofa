@@ -180,3 +180,14 @@ RUN set -eux; \
     ln -sf /go/bin/golangci-lint /usr/local/bin/golangci-lint; \
     rm -rf /tmp/gcl-custom /tmp/tmgocheck /root/.cache/go-build /go/pkg/mod; \
     golangci-lint --version
+
+# 11. Pre-bake pinned TLA+ v1.7.1 tla2tools.jar so local Java TLC verification works
+#     offline and on read-only checkouts without creating tools/tla/tla2tools.jar.
+ARG TLA2TOOLS_URL=https://github.com/tlaplus/tlaplus/releases/download/v1.7.1/tla2tools.jar
+ARG TLA2TOOLS_SHA256=d532ba31aafe17afba1130f92410d9257454ff7393d1eb2fe032f0c07f352da5
+ENV TLA2TOOLS_JAR=/usr/local/share/tla/tla2tools.jar
+RUN set -eux; \
+    mkdir -p /usr/local/share/tla; \
+    curl -fsSL "${TLA2TOOLS_URL}" -o "${TLA2TOOLS_JAR}"; \
+    echo "${TLA2TOOLS_SHA256}  ${TLA2TOOLS_JAR}" | sha256sum -c -; \
+    chmod 0644 "${TLA2TOOLS_JAR}"
