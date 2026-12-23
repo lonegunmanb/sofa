@@ -20,6 +20,7 @@ INVARIANTS
 )
 
 func TestFormal_Stage15TaskWorkerCluster_PositiveAndStateBudget(t *testing.T) {
+	t.Parallel()
 	root := requireStage13Prereqs(t)
 	name, tla, cfg := loadStage13Compose(t, root, stage15TaskWorkerCompose)
 	if name != "TaskWorkerCluster" {
@@ -57,6 +58,7 @@ func TestFormal_Stage15TaskWorkerCluster_PositiveAndStateBudget(t *testing.T) {
 }
 
 func TestFormal_Stage15TaskWorkerCluster_NegativeControl_DropCompletedDedup(t *testing.T) {
+	t.Parallel()
 	root := requireStage13Prereqs(t)
 	name, tla, cfg := loadStage13Compose(t, root, stage15TaskWorkerCompose)
 	const before = `WorkerAcceptStartTask(a, p) ==
@@ -79,6 +81,7 @@ func TestFormal_Stage15TaskWorkerCluster_NegativeControl_DropCompletedDedup(t *t
 }
 
 func TestFormal_Stage15TaskWorkerCluster_NegativeControl_DropStaleProcessFence(t *testing.T) {
+	t.Parallel()
 	root := requireStage13Prereqs(t)
 	name, tla, cfg := loadStage13Compose(t, root, stage15TaskWorkerCompose)
 	const before = `WorkerAcceptStartTask(a, p) ==
@@ -99,6 +102,7 @@ func TestFormal_Stage15TaskWorkerCluster_NegativeControl_DropStaleProcessFence(t
 }
 
 func TestFormal_Stage15TaskWorkerCluster_NegativeControl_StaleCompleteOverwritesTerminal(t *testing.T) {
+	t.Parallel()
 	root := requireStage13Prereqs(t)
 	name, tla, cfg := loadStage13Compose(t, root, stage15TaskWorkerCompose)
 	const before = `    /\ task_status' = IF (terminal_status = "none" /\ task_status \in {"LAUNCHING", "RUNNING"} /\ active_attempt = a)
@@ -112,6 +116,7 @@ func TestFormal_Stage15TaskWorkerCluster_NegativeControl_StaleCompleteOverwrites
 }
 
 func TestFormal_Stage15TaskWorkerCluster_NegativeControl_PrematurePausingOnGracefulPause(t *testing.T) {
+	t.Parallel()
 	root := requireStage13Prereqs(t)
 	name, tla, _ := loadStage13Compose(t, root, stage15TaskWorkerCompose)
 	const before = `    /\ graceful_pause_pending' = TRUE
@@ -138,6 +143,7 @@ func TestFormal_Stage15TaskWorkerCluster_NegativeControl_PrematurePausingOnGrace
 }
 
 func TestFormal_Stage15TaskWorkerCluster_NegativeControl_DropPendingReleaseOnWorkerDead(t *testing.T) {
+	t.Parallel()
 	root := requireStage13Prereqs(t)
 	name, tla, cfg := loadStage13Compose(t, root, stage15TaskWorkerCompose)
 	const before = `TaskOnWorkerDead ==
@@ -159,6 +165,7 @@ func TestFormal_Stage15TaskWorkerCluster_NegativeControl_DropPendingReleaseOnWor
 }
 
 func TestFormal_Stage15TaskWorkerCluster_NegativeControl_WedgedGracefulPauseHandoff(t *testing.T) {
+	t.Parallel()
 	root := requireStage13Prereqs(t)
 	name, tla, cfg := loadStage13Compose(t, root, stage15TaskWorkerCompose)
 	const before = `            ELSE (rpc_inflight \ {PauseTaskPkt(a, p)}) \cup {PauseHandoffFailedPkt(a)}`

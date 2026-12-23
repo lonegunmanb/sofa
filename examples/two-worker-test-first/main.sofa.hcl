@@ -1,0 +1,156 @@
+source "repo" {
+  url       = var.repo_url
+  branch    = var.base_branch
+  token_ref = var.git_token_ref
+}
+
+sandbox "go_dev" {
+  runtime = "podman"
+  image   = var.sandbox_image
+
+  dynamic "mount" {
+    for_each = var.go_mod_cache_dir != null ? [var.go_mod_cache_dir] : []
+    content {
+      source    = mount.value
+      target    = "/go/pkg/mod"
+      read_only = true
+    }
+  }
+}
+
+harness "copilot" {}
+
+harness "codex" {
+  options = {
+    web_search = "disabled"
+  }
+}
+
+model_provider "work" {
+  type        = var.work_provider_type
+  endpoint    = var.work_api_url
+  wire_api    = var.work_wire_api
+  api_key     = var.work_api_key
+  api_key_ref = var.work_api_key_ref
+}
+
+model_provider "qc" {
+  type        = var.qc_provider_type
+  endpoint    = var.qc_api_url
+  wire_api    = var.qc_wire_api
+  api_key     = var.qc_api_key
+  api_key_ref = var.qc_api_key_ref
+}
+
+# Stage 1: Test-Author Worker on the stronger reasoning / QC model.
+# Front-loads blueprint & bug-repro coverage with t.Skip("pending implementation in next worker").
+worker "feature_tests" {
+  upstream         = source.repo
+  sandbox          = sandbox.go_dev
+  harness          = harness.codex
+  model_provider   = model_provider.qc
+  model            = var.qc_model
+  reasoning_effort = var.qc_reasoning_effort
+  writable_paths   = var.test_writable_paths
+
+  system_prompt = <<-EOT
+    You are the Test-Author Worker in a Two-Worker Test-First pipeline.
+    Translate the task specification into concrete reproduction, positive, negative, and boundary tests
+    using the 4-method checklist (boundary values, equivalence classes, dataflow/state transitions, exploratory edge cases).
+    Mark tests that await production implementation with:
+      t.Skip("pending implementation in next worker")
+    Add minimal compilable stubs ONLY when new exported symbols are introduced so `go test` compiles cleanly.
+    Write a concise test plan and coverage summary to ${artifact("summary").path}.
+  EOT
+
+  prompt = var.task_prompt
+
+  artifact "summary" {
+    type        = "file"
+    path        = "summary.md"
+    description = "Test-Author coverage matrix and pending t.Skip markers."
+    required    = true
+    non_empty   = true
+  }
+
+  qc {
+    harness          = harness.codex
+    model_provider   = model_provider.qc
+    model            = var.qc_model
+    reasoning_effort = var.qc_reasoning_effort
+    max_qc_rounds    = 3
+
+    gatekeeper "go_quality" {
+      command                = ["go", "run", "./scripts/check-go-quality.go"]
+      working_dir            = "."
+      timeout                = "10m"
+      expect_exit_code       = 0
+      require_clean_worktree = true
+    }
+
+    criteria = {
+      test_coverage = "PRAGMATIC TEST-QC CALIBRATION: Verify broad blueprint/bug-repro coverage (positive, negative, and realistic boundary cases) and that pending assertions use t.Skip(\"pending implementation in next worker\") while compiling cleanly. Unless security/privacy-related, downgrade requests for obscure or contrived edge cases to nit so Test-Author converges in 1 round."
+      scope_clean   = "Verify edits stay strictly within test_writable_paths and summary.md accurately lists the added test cases."
+    }
+  }
+}
+
+# Stage 2: Implementation Worker on the fast work model.
+# Removes every t.Skip from feature_tests and implements the feature/fix without weakening assertions.
+worker "feature_impl" {
+  upstream         = worker.feature_tests
+  sandbox          = sandbox.go_dev
+  harness          = harness.copilot
+  model_provider   = model_provider.work
+  model            = var.work_model
+  reasoning_effort = var.work_reasoning_effort
+  writable_paths   = var.impl_writable_paths
+
+  import_artifact "test_summary" {
+    sources = [worker.feature_tests.artifact.summary]
+  }
+
+  system_prompt = <<-EOT
+    You are the Implementation Worker in a Two-Worker Test-First pipeline.
+    Read the Test-Author summary at ${import_artifact.test_summary.path}.
+    Remove ALL `t.Skip("pending implementation in next worker")` markers added by `worker.feature_tests`
+    and implement the feature/fix until every test and gatekeeper passes.
+    NON-NEGOTIABLE: Do NOT delete or weaken Test-Author assertions unless you prove a genuine spec contradiction in ${artifact("summary").path}.
+    Write a concise implementation and verification summary to ${artifact("summary").path}.
+  EOT
+
+  prompt = var.task_prompt
+
+  artifact "summary" {
+    type        = "file"
+    path        = "summary.md"
+    description = "Implementation summary, modified files, and verification results."
+    required    = true
+    non_empty   = true
+  }
+
+  qc {
+    harness          = harness.codex
+    model_provider   = model_provider.qc
+    model            = var.qc_model
+    reasoning_effort = var.qc_reasoning_effort
+    max_qc_rounds    = 5
+
+    gatekeeper "go_quality" {
+      command                = ["go", "run", "./scripts/check-go-quality.go"]
+      working_dir            = "."
+      timeout                = "10m"
+      expect_exit_code       = 0
+      require_clean_worktree = true
+    }
+
+    criteria = {
+      no_weakened_tests  = "Verify every `t.Skip(\"pending implementation in next worker\")` from worker.feature_tests was removed and NO Test-Author assertion was deleted or weakened without a proven spec contradiction in summary.md."
+      correctness_scoped = "Verify production code satisfies the task goal cleanly with no real engineering/logic/security defects. For every blocker, provide an actionable repair_hint and a concrete regression test case."
+    }
+  }
+}
+
+preserve "feature_branch" {
+  upstream = worker.feature_impl
+}

@@ -56,6 +56,12 @@ const (
 	// RuntimeEnv overrides runtime detection. Supported values are auto (the
 	// default), container, podman, docker, local, and java.
 	RuntimeEnv = "SOFA_TLC_RUNNER"
+	// MaxHeapEnv optionally overrides DefaultMaxHeap when Runner.MaxHeap is unset
+	// (e.g. "2g" when running parallel TLC invocations on memory-bounded runners).
+	MaxHeapEnv = "SOFA_TLC_MAX_HEAP"
+	// WorkersEnv optionally overrides DefaultWorkers when Runner.Workers is unset
+	// (e.g. "2" when running parallel TLC invocations on 4-vCPU runners).
+	WorkersEnv = "SOFA_TLC_WORKERS"
 )
 
 // distinctStatesRe extracts TLC's "N distinct states found" progress line.
@@ -254,9 +260,15 @@ func (r *Runner) Verify(ctx context.Context, model ModelArtifact) (Result, error
 func (r *Runner) verifyArgs(runtime ContainerRuntime, jar, workDir, metaDir, tlaPath, cfgPath string) []string {
 	maxHeap := strings.TrimSpace(r.MaxHeap)
 	if maxHeap == "" {
+		maxHeap = strings.TrimSpace(os.Getenv(MaxHeapEnv))
+	}
+	if maxHeap == "" {
 		maxHeap = DefaultMaxHeap
 	}
 	workers := strings.TrimSpace(r.Workers)
+	if workers == "" {
+		workers = strings.TrimSpace(os.Getenv(WorkersEnv))
+	}
 	if workers == "" {
 		workers = DefaultWorkers
 	}

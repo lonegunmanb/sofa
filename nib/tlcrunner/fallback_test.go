@@ -117,6 +117,8 @@ func (r *localRecordingRunner) LookPath(file string) (string, error) {
 
 func TestRunnerVerifyBuildsDirectJavaCommandInLocalMode(t *testing.T) {
 	t.Setenv(tlcrunner.RuntimeEnv, "")
+	t.Setenv(tlcrunner.MaxHeapEnv, "")
+	t.Setenv(tlcrunner.WorkersEnv, "")
 	root := t.TempDir()
 	genDir := filepath.Join(root, "verification", "tla", "generated")
 	jarPath := filepath.Join(root, "tools", "tla", "tla2tools.jar")
@@ -168,5 +170,48 @@ func TestRunnerVerifyBuildsDirectJavaCommandInLocalMode(t *testing.T) {
 	}
 	if metaDir == tlcrunner.MetaDirMountPath || !filepath.IsAbs(metaDir) {
 		t.Fatalf("local java -metadir must be a host scratch path, got %q", metaDir)
+	}
+}
+
+func TestRunnerVerifyHonorsHeapAndWorkersEnvOverrides(t *testing.T) {
+	t.Setenv(tlcrunner.RuntimeEnv, "local")
+	t.Setenv(tlcrunner.MaxHeapEnv, "2g")
+	t.Setenv(tlcrunner.WorkersEnv, "2")
+	root := t.TempDir()
+	genDir := filepath.Join(root, "verification", "tla", "generated")
+	jarPath := filepath.Join(root, "tools", "tla", "tla2tools.jar")
+	if err := writeFile(jarPath, "jar"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFile(filepath.Join(genDir, "Model.tla"), "---- MODULE Model ----\n====\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFile(filepath.Join(genDir, "Model.cfg"), "SPECIFICATION Spec\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := &localRecordingRunner{look: map[string]string{"java": "/usr/bin/java"}}
+	runner := &tlcrunner.Runner{RepoRoot: root, Cmd: rec}
+	if _, err := runner.Verify(context.Background(), tlcrunner.ModelArtifact{Name: "Model"}); err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if rec.args[0] != "-Xmx2g" {
+		t.Fatalf("heap arg = %q, want -Xmx2g", rec.args[0])
+	}
+	if rec.args[5] != "-workers" || rec.args[6] != "2" {
+		t.Fatalf("workers args = %q %q, want -workers 2", rec.args[5], rec.args[6])
+	}
+
+	// Explicit struct fields take precedence over env vars.
+	runner.MaxHeap = "1g"
+	runner.Workers = "1"
+	if _, err := runner.Verify(context.Background(), tlcrunner.ModelArtifact{Name: "Model"}); err != nil {
+		t.Fatalf("Verify with explicit fields: %v", err)
+	}
+	if rec.args[0] != "-Xmx1g" {
+		t.Fatalf("explicit heap arg = %q, want -Xmx1g", rec.args[0])
+	}
+	if rec.args[5] != "-workers" || rec.args[6] != "1" {
+		t.Fatalf("explicit workers args = %q %q, want -workers 1", rec.args[5], rec.args[6])
 	}
 }

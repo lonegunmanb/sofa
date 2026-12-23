@@ -131,5 +131,14 @@ jobs:
 
       # The cluster obligations are only worth committing if a defect actually
       # refutes them, so the negative controls run against the same pinned TLC.
+      # Cap concurrent packages (-p 1) and per-package parallelism (-parallel 2)
+      # with 2g heap / 2 workers each so two JVMs saturate the 4-vCPU / 7GB
+      # ubuntu-latest runner without OOMing while cutting total wall-clock time.
       - name: Formal negative controls
-        run: go test -tags formal ./internal/specgen/... ./nib/specgen/... ./verification/tla/... -run TestFormal -count=1 -v
+        env:
+          SOFA_TLC_MAX_HEAP: 2g
+          SOFA_TLC_WORKERS: "2"
+        run: >-
+          go test -tags formal -timeout 45m -p 1 -parallel 2
+          ./internal/specgen/... ./nib/specgen/... ./verification/tla/...
+          -run TestFormal -count=1 -v

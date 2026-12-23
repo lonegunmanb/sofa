@@ -609,3 +609,99 @@ func TestBuildBundleOSFlagOutputNaming(t *testing.T) {
 		require.FileExists(t, filepath.Join(outDir, "sofa-harness-copilot", "bin", "copilot"))
 	})
 }
+
+func TestTwoWorkerTestFirstExampleCompilesAndRoundTripsPlan(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	exampleDir := filepath.Join(repoRootDir(t), "examples", "two-worker-test-first")
+	stateDir := filepath.Join(t.TempDir(), ".sofa")
+	archivePath := filepath.Join(t.TempDir(), "feature.sofaplan")
+	extractDir := filepath.Join(t.TempDir(), "extracted")
+
+	require.NoError(t, project.Init(ctx, exampleDir, stateDir, project.InitOptions{}))
+	proj, err := project.OpenProject(stateDir)
+	require.NoError(t, err)
+
+	loadedDir, diags, err := config.LoadDirectoryContext(ctx, proj.ConfigDirectory)
+	require.NoError(t, err)
+	require.False(t, diags.HasErrors(), diags.Error())
+
+	cfg := planner.NewSofaConfig(planner.ConfigArgs{
+		Context:          ctx,
+		Directory:        proj.ConfigDirectory,
+		ModulesDirectory: proj.ModulesDirectory,
+		BundlePath:       "config",
+		CliFlagAssignedVariables: []golden.CliFlagAssignedVariables{
+			golden.NewCliFlagAssignedVariable("repo_url", strconv.Quote("https://github.com/lonegunmanb/sofa.git")),
+			golden.NewCliFlagAssignedVariable("task_prompt", strconv.Quote("Fix transient Git retry backoff with tests.")),
+		},
+	})
+	require.NoError(t, cfg.Init(loadedDir.Blocks))
+	require.NoError(t, cfg.RunPlan())
+
+	exported, err := cfg.ExportPlan(planner.ExportOptions{})
+	require.NoError(t, err)
+
+	require.NoError(t, plan.SaveArchive(archivePath, exported, plan.ArchiveSource{
+		ConfigDir:  proj.ConfigDirectory,
+		ModulesDir: proj.ModulesDirectory,
+	}))
+	loadedArchive, err := plan.LoadArchive(archivePath, extractDir, plan.LoadArchiveOptions{})
+	require.NoError(t, err)
+
+	planned := loadedArchive.Plan
+	testsNode := findPlanNode(t, planned, "worker.feature_tests")
+	implNode := findPlanNode(t, planned, "worker.feature_impl")
+	_ = findPlanNode(t, planned, "preserve.feature_branch")
+
+	evalCtx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{
+		Sources: map[string]applyeval.SourceRuntimeState{
+			"source.repo": {
+				URL:       "https://github.com/lonegunmanb/sofa.git",
+				Branch:    "main",
+				CommitSHA: "1111111111111111111111111111111111111111",
+			},
+		},
+	}, applyeval.WithBaseDir(extractDir))
+	require.NoError(t, err)
+
+	testsCfg, err := applyeval.EvalReadyWorker(evalCtx, testsNode, applyeval.WithPlan(planned))
+	require.NoError(t, err)
+	assert.Equal(t, "harness.codex", testsCfg.Harness.GetAttr("address").AsString())
+	assert.Equal(t, "model_provider.qc", testsCfg.ModelProvider.GetAttr("address").AsString())
+	require.NotNil(t, testsCfg.QC)
+
+	implEvalCtx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{
+		Sources: map[string]applyeval.SourceRuntimeState{
+			"source.repo": {
+				URL:       "https://github.com/lonegunmanb/sofa.git",
+				Branch:    "main",
+				CommitSHA: "1111111111111111111111111111111111111111",
+			},
+		},
+		Workers: map[string]applyeval.WorkerRuntimeResult{
+			"worker.feature_tests": {
+				WorkBranch: "sofa/work/run-1/feature_tests",
+				CommitSHA:  "2222222222222222222222222222222222222222",
+				Artifacts: map[string]applyeval.ArtifactRuntimeState{
+					"summary": {
+						ID:            "art-test-summary",
+						Name:          "summary",
+						Type:          "file",
+						RelPath:       "summary.md",
+						ContainerPath: "/.sofa/artifacts/summary.md",
+					},
+				},
+			},
+		},
+	}, applyeval.WithBaseDir(extractDir))
+	require.NoError(t, err)
+
+	implCfg, err := applyeval.EvalReadyWorker(implEvalCtx, implNode, applyeval.WithPlan(planned))
+	require.NoError(t, err)
+	assert.Equal(t, "sofa/work/run-1/feature_tests", implCfg.UpstreamRef)
+	assert.Equal(t, "harness.copilot", implCfg.Harness.GetAttr("address").AsString())
+	assert.Equal(t, "model_provider.work", implCfg.ModelProvider.GetAttr("address").AsString())
+	require.NotNil(t, implCfg.QC)
+}

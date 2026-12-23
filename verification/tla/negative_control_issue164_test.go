@@ -134,6 +134,7 @@ func issue164SinglePropertyCfg(t *testing.T, cfg []byte, property string) []byte
 }
 
 func TestFormal_Issue164GeneratedDispatcherArtifactsMatchSpec(t *testing.T) {
+	t.Parallel()
 	root, err := tlcrunner.FindRepoRoot()
 	if err != nil {
 		t.Fatalf("FindRepoRoot: %v", err)
@@ -159,6 +160,7 @@ func TestFormal_Issue164GeneratedDispatcherArtifactsMatchSpec(t *testing.T) {
 }
 
 func TestFormal_DispatcherRegistryPositiveAndStateBudget(t *testing.T) {
+	t.Parallel()
 	root := requireIssue164TLC(t)
 	tlaBytes, cfgBytes := renderIssue164DispatcherModel(t, root)
 	if states, ok := stageProofMatchesLock(root, "DispatcherRegistry", tlaBytes, cfgBytes); ok {
@@ -181,6 +183,7 @@ func TestFormal_DispatcherRegistryPositiveAndStateBudget(t *testing.T) {
 }
 
 func TestFormal_Issue164SuppressedLaunchAfterReservationNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireIssue164TLC(t)
 	tlaBytes, cfgBytes := renderIssue164DispatcherModel(t, root)
 	mutant := issue164ReplaceOnce(t, tlaBytes,
@@ -196,6 +199,7 @@ func TestFormal_Issue164SuppressedLaunchAfterReservationNegativeControl(t *testi
 }
 
 func TestFormal_Issue164EarlyBusyWakeBeforeConfirmedReleaseNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireIssue164TLC(t)
 	tlaBytes, cfgBytes := renderIssue164DispatcherModel(t, root)
 	// Preserve only an already-pending wake at release confirmation: the
@@ -214,6 +218,7 @@ func TestFormal_Issue164EarlyBusyWakeBeforeConfirmedReleaseNegativeControl(t *te
 }
 
 func TestFormal_Issue164PreclaimRejectionDropsCleanupKeyNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireIssue164TLC(t)
 	tlaBytes, cfgBytes := renderIssue164DispatcherModel(t, root)
 	mutant := issue164ReplaceOnce(t, tlaBytes,
@@ -225,6 +230,7 @@ func TestFormal_Issue164PreclaimRejectionDropsCleanupKeyNegativeControl(t *testi
 }
 
 func TestFormal_Issue164AbandonedHeldLeaseWithStaleKeyNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireIssue164TLC(t)
 	tlaBytes, cfgBytes := renderIssue164DispatcherModel(t, root)
 	mutant := issue164ReplaceOnce(t, tlaBytes,
@@ -236,6 +242,7 @@ func TestFormal_Issue164AbandonedHeldLeaseWithStaleKeyNegativeControl(t *testing
 }
 
 func TestFormal_Issue164OverlappingStaleReleaseOnLiveLeaseNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireIssue164TLC(t)
 	tlaBytes, cfgBytes := renderIssue164DispatcherModel(t, root)
 	mutant := issue164ReplaceOnce(t, tlaBytes,
@@ -247,6 +254,7 @@ func TestFormal_Issue164OverlappingStaleReleaseOnLiveLeaseNegativeControl(t *tes
 }
 
 func TestFormal_Issue164StaleReleaseBeforeStartNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireIssue164TLC(t)
 	tlaBytes, cfgBytes := renderIssue164DispatcherModel(t, root)
 	mutant := issue164ReplaceOnce(t, tlaBytes,
@@ -258,6 +266,7 @@ func TestFormal_Issue164StaleReleaseBeforeStartNegativeControl(t *testing.T) {
 }
 
 func TestFormal_Issue164RestartReserveWithoutStartNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireIssue164TLC(t)
 	tlaBytes, cfgBytes := renderIssue164DispatcherModel(t, root)
 	mutant := issue164ReplaceOnce(t, tlaBytes,
@@ -273,6 +282,7 @@ func TestFormal_Issue164RestartReserveWithoutStartNegativeControl(t *testing.T) 
 }
 
 func TestFormal_Issue164RestartWithoutRehydrateNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireIssue164TLC(t)
 	tlaBytes, cfgBytes := renderIssue164DispatcherModel(t, root)
 	mutant := issue164ReplaceAll(t, tlaBytes,
@@ -285,6 +295,7 @@ func TestFormal_Issue164RestartWithoutRehydrateNegativeControl(t *testing.T) {
 }
 
 func TestFormal_Issue164TrackingOnlyRehydrateNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireIssue164TLC(t)
 	tlaBytes, cfgBytes := renderIssue164DispatcherModel(t, root)
 	mutant := issue164ReplaceAll(t, tlaBytes,
@@ -297,6 +308,7 @@ func TestFormal_Issue164TrackingOnlyRehydrateNegativeControl(t *testing.T) {
 }
 
 func TestFormal_Issue164BlindTrackingRehydrateNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireIssue164TLC(t)
 	tlaBytes, cfgBytes := renderIssue164DispatcherModel(t, root)
 	mutant := issue164ReplaceOnce(t, tlaBytes,

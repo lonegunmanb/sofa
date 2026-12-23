@@ -116,6 +116,7 @@ func assertIssue155TraceContainsAnyAction(t *testing.T, combined string, actions
 }
 
 func TestFormal_Issue155OperatorRunGlobalPositiveAndStateBudget(t *testing.T) {
+	t.Parallel()
 	root := requireStage13Prereqs(t)
 	tlaBytes, cfgBytes := renderIssue155OperatorRunGlobalModel(t, root)
 	generatedDir := filepath.Join(root, filepath.FromSlash(tlcrunner.GeneratedRelDir))
@@ -158,6 +159,7 @@ func TestFormal_Issue155OperatorRunGlobalPositiveAndStateBudget(t *testing.T) {
 // GlobalEStop overwrites a manually settling PAUSING run's durable ownership
 // witness, so the run can later be auto-resumed by a global resume.
 func TestFormal_Issue155ManualPauseOwnershipNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireStage13Prereqs(t)
 	tlaBytes, cfgBytes := renderIssue155OperatorRunGlobalModel(t, root)
 	mutant := issue155ReplaceInAction(t, tlaBytes, "GlobalEStop",
@@ -172,6 +174,7 @@ func TestFormal_Issue155ManualPauseOwnershipNegativeControl(t *testing.T) {
 // prior PAUSE command replays after a newer RESUME already started the run and
 // the epoch fence is ignored, corrupting the run status and provenance.
 func TestFormal_Issue155StaleReplayNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireStage13Prereqs(t)
 	tlaBytes, cfgBytes := renderIssue155OperatorRunGlobalModel(t, root)
 	mutant := issue155ReplaceInAction(t, tlaBytes, "ReplayPriorCmdR1_Branch16",
@@ -186,6 +189,7 @@ func TestFormal_Issue155StaleReplayNegativeControl(t *testing.T) {
 // QC-003: a queued global resume is consumed after a newer GlobalEStop
 // superseded it while the worker was still settling.
 func TestFormal_Issue155StaleQueuedGlobalResumeNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireStage13Prereqs(t)
 	tlaBytes, cfgBytes := renderIssue155OperatorRunGlobalModel(t, root)
 	mutant := issue155ReplaceInAction(t, tlaBytes, "RunSettlePausedR1_Branch1",
@@ -200,6 +204,7 @@ func TestFormal_Issue155StaleQueuedGlobalResumeNegativeControl(t *testing.T) {
 // QC-004: a crash/restart drops the durable pending intent, so fairness can no
 // longer converge the run to the global target status.
 func TestFormal_Issue155CrashLostPendingIntentNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireStage13Prereqs(t)
 	tlaBytes, cfgBytes := renderIssue155OperatorRunGlobalModel(t, root)
 	mutant := issue155ReplaceInAction(t, tlaBytes, "CrashRestart",
@@ -222,6 +227,7 @@ func TestFormal_Issue155CrashLostPendingIntentNegativeControl(t *testing.T) {
 // receiver clears pending intent without applying the target PAUSING status,
 // so epoch agreement alone is insufficient.
 func TestFormal_Issue155EpochOnlyAckNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireStage13Prereqs(t)
 	tlaBytes, cfgBytes := renderIssue155OperatorRunGlobalModel(t, root)
 	mutant := issue155ReplaceInAction(t, tlaBytes, "DeliverOpToRunCmdR1_Branch17",
@@ -243,6 +249,7 @@ func TestFormal_Issue155EpochOnlyAckNegativeControl(t *testing.T) {
 // apply/fork/diverge registers a new pending index entry while a global lock is
 // active because the admission guard is missing.
 func TestFormal_Issue155UnfencedAdmissionNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireStage13Prereqs(t)
 	tlaBytes, cfgBytes := renderIssue155OperatorRunGlobalModel(t, root)
 	mutant := issue155ReplaceInAction(t, tlaBytes, "OperatorAdmitRun",
@@ -258,6 +265,7 @@ func TestFormal_Issue155UnfencedAdmissionNegativeControl(t *testing.T) {
 // QC-005: a run registered while unlocked is dispatched after an intervening
 // GlobalPause because the first-dispatch transition ignores the lock.
 func TestFormal_Issue155InterveningLockDispatchNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireStage13Prereqs(t)
 	tlaBytes, cfgBytes := renderIssue155OperatorRunGlobalModel(t, root)
 	mutant := issue155ReplaceInAction(t, tlaBytes, "RunStartDispatchR1",
@@ -273,6 +281,7 @@ func TestFormal_Issue155InterveningLockDispatchNegativeControl(t *testing.T) {
 // delayed global command delivers PAUSE to an already FAILED run, reviving its
 // status and violating terminal immutability.
 func TestFormal_Issue155TerminalRevivalNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireStage13Prereqs(t)
 	tlaBytes, cfgBytes := renderIssue155OperatorRunGlobalModel(t, root)
 	mutant := issue155ReplaceInAction(t, tlaBytes, "DeliverOpToRunCmdR1_Branch7",
@@ -290,6 +299,7 @@ func TestFormal_Issue155TerminalRevivalNegativeControl(t *testing.T) {
 // QC-006: a terminal run rewrites its recorded outcome from FAILED to
 // SUCCEEDED, which terminal immutability must reject.
 func TestFormal_Issue155TerminalOutcomeMutationNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireStage13Prereqs(t)
 	tlaBytes, cfgBytes := renderIssue155OperatorRunGlobalModel(t, root)
 	mutant := issue155ReplaceInAction(t, tlaBytes, "RunFinishTerminal",
@@ -305,6 +315,7 @@ func TestFormal_Issue155TerminalOutcomeMutationNegativeControl(t *testing.T) {
 // operator index because the receiver revision guard is missing, leaving the
 // index stuck at PAUSING.
 func TestFormal_Issue155IndexRevisionRegressionNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireStage13Prereqs(t)
 	tlaBytes, cfgBytes := renderIssue155OperatorRunGlobalModel(t, root)
 	mutant := issue155ReplaceInAction(t, tlaBytes, "DrainPriorOutboxR1_Branch2",
@@ -326,6 +337,7 @@ func TestFormal_Issue155IndexRevisionRegressionNegativeControl(t *testing.T) {
 // RunSettlePaused settles to PAUSED but forgets to write the durable PAUSED
 // outbox snapshot, so the OperatorActor index remains stuck at PAUSING.
 func TestFormal_Issue155MissingSettleOutboxNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireStage13Prereqs(t)
 	tlaBytes, cfgBytes := renderIssue155OperatorRunGlobalModel(t, root)
 	mutant := issue155ReplaceInAction(t, tlaBytes, "RunSettlePausedR1_Branch6",

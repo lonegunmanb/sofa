@@ -83,6 +83,7 @@ func runIssue163TaskTLC(t *testing.T, root string, tla, cfg []byte) tlcrunner.Re
 }
 
 func TestFormal_Issue163GeneratedTaskArtifactsMatchSpec(t *testing.T) {
+	t.Parallel()
 	root, err := tlcrunner.FindRepoRoot()
 	if err != nil {
 		t.Fatalf("FindRepoRoot: %v", err)
@@ -192,6 +193,7 @@ func replaceIssue163ActionGuard(t *testing.T, tla []byte, action, old, replaceme
 }
 
 func TestFormal_Issue163DecisionTransitionGuardsHold(t *testing.T) {
+	t.Parallel()
 	root := requireIssue163TLC(t)
 	tlaBytes, cfgBytes := renderIssue163TaskModel(t, root)
 	if states, ok := stageProofMatchesLock(root, "Task", tlaBytes, cfgBytes); ok {
@@ -216,6 +218,7 @@ func TestFormal_Issue163DecisionTransitionGuardsHold(t *testing.T) {
 }
 
 func TestFormal_Issue163WaitHumanRejectsPausedNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireIssue163TLC(t)
 	tlaBytes, cfgBytes := renderIssue163TaskModel(t, root)
 	withProps := appendIssue163Properties(t, tlaBytes, issue163DecisionGuardProperties)
@@ -233,6 +236,7 @@ func TestFormal_Issue163WaitHumanRejectsPausedNegativeControl(t *testing.T) {
 }
 
 func TestFormal_Issue163PauseTaskRejectsAnsweredNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireIssue163TLC(t)
 	tlaBytes, cfgBytes := renderIssue163TaskModel(t, root)
 	withProps := appendIssue163Properties(t, tlaBytes, issue163DecisionGuardProperties)
@@ -251,6 +255,7 @@ func TestFormal_Issue163PauseTaskRejectsAnsweredNegativeControl(t *testing.T) {
 }
 
 func TestFormal_Issue163PauseTaskOmitsDecisionClearNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireIssue163TLC(t)
 	tlaBytes, cfgBytes := renderIssue163TaskModel(t, root)
 	mutated := mutateIssue163PauseTask(t, tlaBytes)

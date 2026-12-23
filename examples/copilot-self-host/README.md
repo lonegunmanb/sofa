@@ -7,6 +7,8 @@ This template runs a containerized self-hosting pipeline on **sofa** using **`ru
 3. **Independent Read-Only QC (`qc`)**: `harness.copilot` + `model_provider.qc` auditing a read-only workspace mount of `sandbox.go_dev` together with `summary.md`. QC always runs in the owning worker's sandbox (`sandbox.go_dev`, `runtime = "podman"`); the read-only container workspace is what isolates the audit, and host shallow-clone isolation applies only when the worker sandbox is `runtime = "host"`.
 4. **Rebase Merge & Preservation (`merge.integrate`, `preserve.integration_branch`)**: Rebases verified slice branches and preserves the resulting integration branch.
 
+> **Recommended patterns:** For complex stateful slices and bug fixes, see [`examples/two-worker-test-first`](../two-worker-test-first) and [`examples/README.md`](../README.md) for the **Two-Worker Test-First (`*_tests` → `*_impl`)**, **Contract-First**, and **Incremental Gatekeeper** patterns.
+
 ---
 
 ## 1. Install Local Linux Plugin (`copilot`)

@@ -101,13 +101,18 @@ Run 结束时（无论成功或出错）或任务被删除时，运行时根据�
 
 | 组件 | 职责 |
 | --- | --- |
-| OperatorActor | 管理全局 Run 注册表与生命周期入口 |
-| RunActor | 推进单个 Run 的 DAG 调度、依赖门禁、`after` 链、工作分支提升与状态核对 |
-| NodeActor | 管理单个工序节点、Work／QC Session、检查点、日记对话与人工决策 |
-| MergeActor | 基于模型驱动代码生成与 TLA+ 验证，对目标分支串行集成、处理冲突并重新测试 |
-| PublicationActor | 基于模型驱动代码生成与 TLA+ 验证，管理工作分支发布确认与下游／合并交接 |
-| ProcessRegistryActor | 基于模型驱动代码生成与 TLA+ 验证，登记 Worker 进程、资源容量、Taints 与存活状态 |
-| WorkerDaemon | 在宿主机调度沙箱容器、运行 Agent Harness 插件并回报执行状态与日志流 |
+| OperatorActor | 管理全局 Run 注册表、全局暂停/恢复与急停（E-Stop）入口（与 `RunActor` 组成 `OperatorRunGlobal` TLA+ 模型） |
+| RunActor | 推进单个 Run 的 DAG 调度、依赖门禁、`after` 链、人工干预与异步 Git 提升（`RunInterventionGit` TLA+ 模型）及状态核对 |
+| TaskActor / NodeActor | 基于 `nib` 模型驱动实现，管理单个工序节点、Work／QC Session、检查点、日记对话与人工决策（`Task` / `TaskWorkerCluster` / `TaskRegistryCluster` TLA+ 模型） |
+| MergeActor | 基于模型驱动代码生成与 TLA+ 验证（`Merge` / `MergeRegistryCluster`），对目标分支串行集成、处理冲突并重新测试 |
+| PublicationActor | 基于模型驱动代码生成与 TLA+ 验证（`Publication`），管理任意单调 epoch 的工作分支发布确认与下游／合并交接 |
+| ProcessRegistryActor | 基于模型驱动代码生成与 TLA+ 验证（`ProcessRegistry` / `DispatcherRegistry`），登记 Worker 进程、资源容量、Taints 与存活状态 |
+| WorkerDaemon | 在宿主机调度沙箱容器、运行 `nib.harness.v2` 无状态 Agent Harness 插件（经 TLA+ 验证的 `TurnGate`）并回报执行状态与脱敏日志流 |
+
+### 模块化核心（`nib/`）与模型驱动形式化验证
+
+- **`nib/` 独立核心层**：将无业务逻辑耦合的底层能力抽离为独立子包（`nib/actor`、`nib/actorrt`、`nib/actorspec`、`nib/daprhost`、`nib/sched`、`nib/session`、`nib/specgen`、`nib/tlcrunner`、`nib/turnrt`、`nib/worker`、`nib/harness` 等），并通过零拷贝只读 Turn 快速路径与 O(1) COW 状态变更降低控制面开销。
+- **15 个 TLA+ 形式化模型与锁门禁**：核心单 Actor 与跨 Actor 集群协议（含 `OperatorRunGlobal`、`RunInterventionGit`、`TaskWorkerCluster` 取消/中止/急停交错、`TaskRegistryCluster`、`DispatcherRegistry`、`MergeRegistryCluster`、`Publication`、`TurnGate` 等）均从 Go 规范双向生成生产代码（含 `CheckInvariants` 与 `VerifyDomainParity`）与 TLA+ 模块，并通过 `hookspurity` 纯度检查与 `verification/tla/generated/proofs.lock.json` 指纹锁 + 差量 TLC 验证（支持容器与本机 Java 回退）与反例控制测试持续守护。
 
 节点完成后会通知 Operator，由 Operator 找出下一批可执行节点。通知不能是唯一的推进依据：Actor 持久状态与 reminder 需要支持恢复和状态核对。Operator 的调度操作应保持短调用，不能被长时间运行的 Agent 工作阻塞。
 
@@ -185,10 +190,11 @@ Agent Harness 插件以只读方式挂入容器；项目工作区按 Session 配
 
 - **单机模式（已实测）：** 通过 `sofa server --dev` 启动内置 `daprd` + `scheduler` + 本地 WorkerDaemon，状态保存在本地状态目录，提供完整的流程与恢复语义。
 - **分布式 / 集群模式（尚未经过测试）：** 基于 Dapr Actor、共享状态存储与消息总线，当前尚未完成多机实测验证。
-- **暂停：** 不启动新的 DAG 节点。运行中的 Session 被要求交卷（保存检查点）并释放执行槽位；可给出 grace 期限，超时后强制终止未交卷的 Session。
+- **暂停：** 不启动新的 DAG 节点。运行中的 Session 被要求交卷（保存检查点）并释放执行槽位；可给出 `grace_seconds` 期限，超时后强制终止未交卷的 Session。支持全局暂停/恢复与 Harness 优先急停（E-Stop）。
 - **立即暂停：** 不等 Session 交卷，立即强制终止正在执行的工作（自上一个检查点以来的进度会被舍弃）。
+- **失败恢复（`resume` / `force-succeed`）：** 对 `FAILED` Worker 节点可从最新完整检查点**续跑**（自动重置 QC 轮次预算），或经人工确认后**强制接受（`force-succeed`）**该检查点并交接下游；远端 Git 推送/拉取等瞬时故障内置指数退避与随机抖动重试。
 - **手动重跑：** 可针对运行中或报错节点；必须隔离旧执行，并处理受影响的下游结果。
-- **删除任务：** 停止并隔离残留执行，清理任务所属资源，保留 `source` 分支和 `preserve` 指定的分支。
+- **删除任务：** 停止并隔离残留执行，清理任务所属资源（含批量清理远端中间分支与未登记的 `sofa/ckpt` / `sofa/candidate` 分支并自动清理过期 PENDING 决策卡），保留 `source` 分支和 `preserve` 指定的分支。
 
 ## 示例：从规格到代码
 
@@ -480,7 +486,16 @@ output "final_branch" {
 }
 ```
 
-安装与运行命令请参阅 [`examples/copilot-agy-self-host/README.md`](./examples/copilot-agy-self-host/README.md)。
+安装与运行命令请参阅 [`examples/copilot-agy-self-host/README.md`](./examples/copilot-agy-self-host/README.md)。更多官方示例与模式见 [`examples/README.md`](./examples/README.md)。
+
+## 生产级工作流最佳实践
+
+在多轮真实自举实践中，以下编排模式显著提升了交付质量、收敛速度与成本效率（完整可运行示例见 [`examples/two-worker-test-first`](./examples/two-worker-test-first) 与 [`examples/README.md`](./examples/README.md)）：
+
+- **双 Worker 测试先行（Two-Worker Test-First：`*_tests` → `*_impl`）**：将复杂切片或缺陷修复拆为两个串行 Worker。前置 `*_tests` 使用更强推理能力的 QC 模型，按边界值、等价类、数据流、探索性四法把需求或复现条件写成具体测试，并以 `t.Skip("pending implementation in next worker")` 标记待实现用例；后置 `*_impl` 使用快速工作模型移除 `t.Skip` 并完成实现，同时由 QC 禁止删减或弱化前置断言。
+- **两阶段质检、回归测试提示与 `revise_triage`**：QC 首轮进行一次性全面审查，对每个阻塞项要求给出可执行的 `repro_snippet`、`repair_hint` 与具体回归测试用例；第二轮起仅聚焦修复项与新引入回归，并结合无状态 `revise_triage` 过滤吹毛求疵的返工死循环。
+- **契约先行（Contract-First）**：针对跨层或存在串行依赖的任务，先用薄切片冻结公共接口、共享 DTO 与错误码，并跑通基于 Mock 的跨层调用链冒烟测试，再扇出并行实现 Worker。
+- **增量门禁（Incremental Gatekeepers）**：不触及 `contracts/actors/**` 与 `verification/tla/**` 的切片在门禁中跳过重复 TLC 校验，并将 `go test` / lint 收缩至变更包及其反向依赖闭包，仅在形式化或最终验收切片运行完整门禁。
 
 ## 可观测与追溯
 

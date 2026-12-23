@@ -191,6 +191,7 @@ func isolateLateClaimReplay(t *testing.T, tla []byte) []byte {
 // reserve and re-lease a closed key, refuting both the generated
 // ClusterInv_ClosedNeverReopened obligation and the lease-only consequence.
 func TestFormal_Stage13ClosedClaimsReleaseNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireStage13Prereqs(t)
 	name, tla, _ := loadStage13Compose(t, root, stage13TaskRegistryCompose)
 	if name != "TaskRegistryCluster" {
@@ -215,6 +216,7 @@ func TestFormal_Stage13ClosedClaimsReleaseNegativeControl(t *testing.T) {
 // task, and execute it a second time, refuting the duplicate-execution
 // invariant while the verified Next stays receipt-preserving.
 func TestFormal_Stage13LostTerminalReceiptNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireStage13Prereqs(t)
 	name, tla, cfg := loadStage13Compose(t, root, stage13ControllerTaskCompose)
 	if name != "ControllerTask" {

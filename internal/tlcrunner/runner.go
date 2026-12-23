@@ -16,6 +16,8 @@ const (
 	WorkDirMountPath = nib.WorkDirMountPath
 	MetaDirMountPath = nib.MetaDirMountPath
 	RuntimeEnv       = nib.RuntimeEnv
+	MaxHeapEnv       = nib.MaxHeapEnv
+	WorkersEnv       = nib.WorkersEnv
 	SkipMessage      = nib.SkipMessage
 )
 

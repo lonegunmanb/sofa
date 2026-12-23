@@ -98,6 +98,7 @@ func renderIssue165RunInterventionGit(t *testing.T) (string, []byte, []byte) {
 }
 
 func TestFormal_Issue165RunInterventionGitPositiveAndStateBudget(t *testing.T) {
+	t.Parallel()
 	root, tla, cfg := renderIssue165RunInterventionGit(t)
 	generatedDir := filepath.Join(root, filepath.FromSlash(tlcrunner.GeneratedRelDir))
 	for _, item := range []struct {
@@ -209,6 +210,7 @@ func runIssue165NegativeControl(t *testing.T, root string, tla, cfg []byte, obli
 
 // F1 (#158 QC-005) publishes success at acceptance while confirmation is still absent.
 func TestFormal_Issue165ForceSucceedBeforeGitConfirmedNegativeControl(t *testing.T) {
+	t.Parallel()
 	root, tla, cfg := renderIssue165RunInterventionGit(t)
 	mutant := mutateIssue165Action(t, tla, "ForceSucceed", func(body string) string {
 		return issue165PromotingWrite.ReplaceAllString(body, `${1}"SUCCEEDED"`)
@@ -218,6 +220,7 @@ func TestFormal_Issue165ForceSucceedBeforeGitConfirmedNegativeControl(t *testing
 
 // F2 (#158 QC-014) lets Reconcile dispatch w3 while a failed run has a different node promoting.
 func TestFormal_Issue165ReconcileUnrelatedDispatchNegativeControl(t *testing.T) {
+	t.Parallel()
 	root, tla, cfg := renderIssue165RunInterventionGit(t)
 	const running = `(state.run_status = "RUNNING")`
 	const whilePromoting = `((state.run_status = "FAILED") /\ (\E w \in DOMAIN state.node_status : w # "w3" /\ state.node_status[w] = "PROMOTING"))`
@@ -244,6 +247,7 @@ func TestFormal_Issue165ReconcileUnrelatedDispatchNegativeControl(t *testing.T) 
 
 // F3 (#158 QC-009) lets ForceSucceed commit after global pause takes effect.
 func TestFormal_Issue165ForceSucceedUnderGlobalPauseNegativeControl(t *testing.T) {
+	t.Parallel()
 	root, tla, cfg := renderIssue165RunInterventionGit(t)
 	pausePredicate := regexp.MustCompile(`~\(state\.global_paused\)|\(state\.global_paused = FALSE\)`)
 	mutant := mutateIssue165Action(t, tla, "ForceSucceed", func(body string) string {
@@ -260,6 +264,7 @@ func TestFormal_Issue165ForceSucceedUnderGlobalPauseNegativeControl(t *testing.T
 
 // F4 (#158 QC-008) preserves the prior force acceptance when Rerun advances the generation.
 func TestFormal_Issue165RerunRetainsForceAcceptedNegativeControl(t *testing.T) {
+	t.Parallel()
 	root, tla, cfg := renderIssue165RunInterventionGit(t)
 	clear := regexp.MustCompile(`!\.force_accepted = (?:\[state\.force_accepted EXCEPT !\[[^\]\n]+\] = )?FALSE`)
 	cascade := regexp.MustCompile(`!\.force_accepted = \[([A-Za-z_][A-Za-z0-9_]*) \\in [A-Za-z_][A-Za-z0-9_]* \|-> IF [^\n]+? ELSE state\.force_accepted\[[A-Za-z_][A-Za-z0-9_]*\]\]`)
@@ -281,6 +286,7 @@ func TestFormal_Issue165RerunRetainsForceAcceptedNegativeControl(t *testing.T) {
 
 // F5 (#157) strands the accepted resume in QUEUED_SLOT before dispatch.
 func TestFormal_Issue165ResumeFailedSkipsPendingNegativeControl(t *testing.T) {
+	t.Parallel()
 	root, tla, cfg := renderIssue165RunInterventionGit(t)
 	pending := regexp.MustCompile(`(!\.node_status = (?:\[state\.node_status EXCEPT !\[[^\]\n]+\] = )?)"PENDING"`)
 	mutant := mutateIssue165Action(t, tla, "ResumeFailed", func(body string) string {
@@ -291,6 +297,7 @@ func TestFormal_Issue165ResumeFailedSkipsPendingNegativeControl(t *testing.T) {
 
 // F6 drops callback delivery after a promotion has been accepted.
 func TestFormal_Issue165MissingGitPromotionCallbackNegativeControl(t *testing.T) {
+	t.Parallel()
 	root, tla, cfg := renderIssue165RunInterventionGit(t)
 	mutant := mutateIssue165Action(t, tla, "GitPromotionCallback", func(string) string {
 		return `  /\ FALSE
@@ -302,6 +309,7 @@ func TestFormal_Issue165MissingGitPromotionCallbackNegativeControl(t *testing.T)
 // F1b (#165 QC-002) publishes success while skipping the Git attempt entirely,
 // so absence of a pending operation cannot masquerade as confirmation.
 func TestFormal_Issue165ForceSucceedWithoutGitAttemptNegativeControl(t *testing.T) {
+	t.Parallel()
 	root, tla, cfg := renderIssue165RunInterventionGit(t)
 	mutant := mutateIssue165Action(t, tla, "ForceSucceed", func(body string) string {
 		body = issue165PromotingWrite.ReplaceAllString(body, `${1}"SUCCEEDED"`)
@@ -313,6 +321,7 @@ func TestFormal_Issue165ForceSucceedWithoutGitAttemptNegativeControl(t *testing.
 // F3b (#165 QC-004) revives a paused failed run when a late Git confirmation
 // arrives after Pause All committed during an in-flight promotion.
 func TestFormal_Issue165PausedGitPromotionCallbackRevivesRunNegativeControl(t *testing.T) {
+	t.Parallel()
 	root, tla, cfg := renderIssue165RunInterventionGit(t)
 	const parked = `!.parked_confirmation = TRUE`
 	mutant := mutateIssue165Action(t, tla, "GitPromotionCallback", func(body string) string {
@@ -323,6 +332,7 @@ func TestFormal_Issue165PausedGitPromotionCallbackRevivesRunNegativeControl(t *t
 
 // F4b (#165 QC-005) omits the downstream w2 generation reset on Rerun(w1).
 func TestFormal_Issue165RerunOmitsDownstreamCascadeNegativeControl(t *testing.T) {
+	t.Parallel()
 	root, tla, cfg := renderIssue165RunInterventionGit(t)
 	const cascade = `((req_node = "w1") /\ (k = "w2"))`
 	mutant := mutateIssue165Action(t, tla, "Rerun", func(body string) string {
@@ -334,6 +344,7 @@ func TestFormal_Issue165RerunOmitsDownstreamCascadeNegativeControl(t *testing.T)
 // F7 (#165 QC-001) changes node status without recording the sticky dispatch
 // witness, so a status change alone cannot discharge the resume obligation.
 func TestFormal_Issue165ResumeStatusChangeWithoutDispatchNegativeControl(t *testing.T) {
+	t.Parallel()
 	root, tla, cfg := renderIssue165RunInterventionGit(t)
 	mutant := mutateIssue165Action(t, tla, "Reconcile", func(body string) string {
 		return strings.ReplaceAll(body, `"DISPATCHED"`, `"PENDING"`)
@@ -345,6 +356,7 @@ func TestFormal_Issue165ResumeStatusChangeWithoutDispatchNegativeControl(t *test
 // fail w3 while w1 is still PENDING, confirm w3's force promotion to restore
 // RUNNING, then dispatch that same w1 gen 1.
 func TestFormal_Issue165SiblingFailureResumeDispatchReachable(t *testing.T) {
+	t.Parallel()
 	root, tla, cfg := renderIssue165RunInterventionGit(t)
 	extended, cfgBytes := issue165OrderedReachabilityModel(t, tla, cfg)
 	runIssue165NegativeControl(t, root, extended, cfgBytes, issue165OrderedInvariant,
@@ -354,6 +366,7 @@ func TestFormal_Issue165SiblingFailureResumeDispatchReachable(t *testing.T) {
 // F7c (#165 QC-001) blocks w3 from failing while w1's resume is PENDING and
 // proves the ordered witness is no longer reachable.
 func TestFormal_Issue165OrderedWitnessRequiresSiblingFailureNegativeControl(t *testing.T) {
+	t.Parallel()
 	root, tla, cfg := renderIssue165RunInterventionGit(t)
 	const running = `(state.node_status[req_node] = "RUNNING")`
 	mutant := mutateIssue165Action(t, tla, "NodeFail", func(body string) string {
@@ -372,6 +385,7 @@ func TestFormal_Issue165OrderedWitnessRequiresSiblingFailureNegativeControl(t *t
 // F2c (#165 QC-003) lets the resumed-sibling branch dispatch w3 into RUNNING
 // while the run is FAILED and a different node is PROMOTING.
 func TestFormal_Issue165ResumedSiblingDispatchDuringFailureNegativeControl(t *testing.T) {
+	t.Parallel()
 	root, tla, cfg := renderIssue165RunInterventionGit(t)
 	const running = `(state.run_status = "RUNNING")`
 	const whilePromoting = `((state.run_status = "FAILED") /\ (\E w \in DOMAIN state.node_status : state.node_status[w] = "PROMOTING"))`
@@ -389,6 +403,7 @@ func TestFormal_Issue165ResumedSiblingDispatchDuringFailureNegativeControl(t *te
 // F4c (#165 QC-005) preserves w2's old generation on the Rerun(w1) cascade
 // even while its status and force acceptance are correctly reset.
 func TestFormal_Issue165RerunPreservesDownstreamGenerationNegativeControl(t *testing.T) {
+	t.Parallel()
 	root, tla, cfg := renderIssue165RunInterventionGit(t)
 	const cascadeGen = `IF ((k = req_node) \/ (((req_node = "w1") /\ (k = "w2")))) THEN ClampMaxNodeGen((state.node_gen[k] + 1)) ELSE state.node_gen[k]`
 	const ownOnly = `IF (k = req_node) THEN ClampMaxNodeGen((state.node_gen[k] + 1)) ELSE state.node_gen[k]`
@@ -401,6 +416,7 @@ func TestFormal_Issue165RerunPreservesDownstreamGenerationNegativeControl(t *tes
 // F2b (#165 QC-003) proves the failed run with an active sibling and an
 // in-flight force promotion is reachable, rather than excluded by a guard.
 func TestFormal_Issue165SiblingActiveForceAcceptanceReachable(t *testing.T) {
+	t.Parallel()
 	root, tla, cfg := renderIssue165RunInterventionGit(t)
 	const reach = `  /\ state.run_status = "FAILED"
   /\ state.node_status["w1"] = "PROMOTING"

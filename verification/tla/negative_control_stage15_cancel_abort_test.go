@@ -37,6 +37,7 @@ func renderIssue156TaskWorkerCluster(t *testing.T) (string, string, []byte, []by
 }
 
 func TestFormal_Issue156TaskWorkerCancelAbortPositiveAndStateBudget(t *testing.T) {
+	t.Parallel()
 	root, name, tla, cfg := renderIssue156TaskWorkerCluster(t)
 	for ext, generated := range map[string][]byte{".tla": tla, ".cfg": cfg} {
 		path := filepath.Join(root, filepath.FromSlash(tlcrunner.GeneratedRelDir), name+ext)
@@ -151,6 +152,7 @@ func mutateIssue156CancelTarget(t *testing.T, tla []byte, snapshotGuard, target 
 // F1 (s263 QC-004): commit the cancellation and clear its lease as usual,
 // but save the cleared binding as the abort target for an already bound task.
 func TestFormal_Issue156CancelAbortClearsLeaseBeforeCaptureNegativeControl(t *testing.T) {
+	t.Parallel()
 	root, name, tla, cfg := renderIssue156TaskWorkerCluster(t)
 	requireIssue156Obligation(t, tla, cfg, issue156NoWorkerLeak)
 	mutant := mutateIssue156CancelTarget(t, tla, `cancelSnapshotAttempt # NONE`, `[attempt |-> NONE, proc |-> NONE]`)
@@ -163,6 +165,7 @@ func TestFormal_Issue156CancelAbortClearsLeaseBeforeCaptureNegativeControl(t *te
 // F2 (s263 QC-010): capture an empty snapshot, admit and start an attempt,
 // then commit Cancel using only that snapshot to choose the abort target.
 func TestFormal_Issue156CancelAbortUsesStaleSnapshotNegativeControl(t *testing.T) {
+	t.Parallel()
 	root, name, tla, cfg := renderIssue156TaskWorkerCluster(t)
 	requireIssue156Obligation(t, tla, cfg, issue156NoWorkerLeak)
 	mutant := mutateIssue156CancelTarget(t, tla, `cancelSnapshotAttempt = NONE /\ cancelSnapshotProcess = NONE`,
@@ -179,6 +182,7 @@ func TestFormal_Issue156CancelAbortUsesStaleSnapshotNegativeControl(t *testing.T
 // F3: consume a CompleteTask callback emitted before cancellation and let
 // it change the published status while retaining the cancellation witness.
 func TestFormal_Issue156CancelAbortLateCompleteOverwritesCanceledNegativeControl(t *testing.T) {
+	t.Parallel()
 	root, name, tla, cfg := renderIssue156TaskWorkerCluster(t)
 	requireIssue156Obligation(t, tla, cfg, issue156CanceledTerminal)
 	const completeStatus = `    /\ task_status' = IF (terminal_status = "none" /\ task_status \in {"LAUNCHING", "RUNNING"} /\ active_attempt = a)
@@ -205,6 +209,7 @@ func TestFormal_Issue156CancelAbortLateCompleteOverwritesCanceledNegativeControl
 // F4: E-Stop fences the worker but leaves a live harness running when
 // container cleanup is blocked.
 func TestFormal_Issue156CancelAbortEStopWaitsForContainerCleanupNegativeControl(t *testing.T) {
+	t.Parallel()
 	root, name, tla, cfg := renderIssue156TaskWorkerCluster(t)
 	requireIssue156Obligation(t, tla, cfg, issue156HarnessFirst)
 	mutant := mutateIssue156Action(t, tla, "WorkerEmergencyStop", func(body []byte) []byte {
@@ -264,6 +269,7 @@ func mutateIssue156DropAbort(t *testing.T, tla []byte) []byte {
 // F5: the wire consumes a canceled attempt's AbortTask packet without
 // applying it. The delivery action still takes a step under Spec's fairness.
 func TestFormal_Issue156CancelAbortDroppedDeliveryNegativeControl(t *testing.T) {
+	t.Parallel()
 	root, name, tla, cfg := renderIssue156TaskWorkerCluster(t)
 	requireIssue156Obligation(t, tla, cfg, issue156EventuallyAborted)
 	mutant := mutateIssue156DropAbort(t, tla)
@@ -328,6 +334,7 @@ func assertIssue156WitnessReached(t *testing.T, root, name string, tla []byte, b
 // QC-001: a committed cancellation with a captured live abort target must not
 // satisfy the liveness obligation by silently skipping SendWorkerAbort.
 func TestFormal_Issue156CancelAbortSuppressedForwardingNegativeControl(t *testing.T) {
+	t.Parallel()
 	root, name, tla, cfg := renderIssue156TaskWorkerCluster(t)
 	requireIssue156Obligation(t, tla, cfg, issue156EventuallyAborted)
 	mutant := mutateIssue156Action(t, tla, "SendWorkerAbort", func(body []byte) []byte {
@@ -350,6 +357,7 @@ func TestFormal_Issue156CancelAbortSuppressedForwardingNegativeControl(t *testin
 // QC-002: CancelStart must remain reachable after bind while StartTask or a
 // graceful pause is in flight, and while a checkpoint callback is pending.
 func TestFormal_Issue156CancelAbortCancelStartReachableDuringInFlightControl(t *testing.T) {
+	t.Parallel()
 	root, name, tla, _ := renderIssue156TaskWorkerCluster(t)
 	requireStage13Prereqs(t)
 	t.Run("cancel_after_bind_with_start_and_pause_in_flight", func(t *testing.T) {
@@ -447,6 +455,7 @@ func isolateIssue156AbortBeforeReservation(t *testing.T, tla []byte) []byte {
 // QC-003: abort delivery before reservation must not strand the delayed
 // StartTask; it is admitted, actor-denied, and retired without a harness.
 func TestFormal_Issue156CancelAbortLateStartTaskAfterAbortBeforeReservationWitness(t *testing.T) {
+	t.Parallel()
 	root, name, tla, _ := renderIssue156TaskWorkerCluster(t)
 	requireStage13Prereqs(t)
 	isolated := restrictIssue156CancelStartToQueued(t, tla)
@@ -470,6 +479,7 @@ func TestFormal_Issue156CancelAbortLateStartTaskAfterAbortBeforeReservationWitne
 // QC-003: admission that consults the actor's terminal status strands an
 // already dispatched StartTask after cancellation.
 func TestFormal_Issue156CancelAbortLateStartTaskStrandedWhenAdmissionConsultsTerminalNegativeControl(t *testing.T) {
+	t.Parallel()
 	root, name, tla, _ := renderIssue156TaskWorkerCluster(t)
 	requireStage13Prereqs(t)
 	const guard = "WorkerAcceptStartTask(a, p) ==\n    /\\ NotLiveCancelPending\n"
@@ -489,6 +499,7 @@ func TestFormal_Issue156CancelAbortLateStartTaskStrandedWhenAdmissionConsultsTer
 // QC-004: E-Stop must be reachable amid an in-flight checkpoint callback and
 // must kill the harness before a separate cleanup action can complete.
 func TestFormal_Issue156CancelAbortEStopAmidInFlightCallbackWitness(t *testing.T) {
+	t.Parallel()
 	root, name, tla, _ := renderIssue156TaskWorkerCluster(t)
 	requireStage13Prereqs(t)
 	t.Run("estop_after_inflight_checkpoint", func(t *testing.T) {
@@ -516,6 +527,7 @@ func TestFormal_Issue156CancelAbortEStopAmidInFlightCallbackWitness(t *testing.T
 
 // QC-004: cleanup must not overtake the harness kill.
 func TestFormal_Issue156CancelAbortEStopCleanupOvertakesHarnessNegativeControl(t *testing.T) {
+	t.Parallel()
 	root, name, tla, cfg := renderIssue156TaskWorkerCluster(t)
 	requireIssue156Obligation(t, tla, cfg, issue156CleanupAfterKill)
 	mutant := mutateIssue156Action(t, tla, "WorkerEmergencyStop", func(body []byte) []byte {
@@ -534,6 +546,7 @@ func TestFormal_Issue156CancelAbortEStopCleanupOvertakesHarnessNegativeControl(t
 // QC-005: a coordinated late completion that rewrites both CANCELED status
 // fields must violate cancellation immutability.
 func TestFormal_Issue156CancelAbortCoordinatedOverwriteNegativeControl(t *testing.T) {
+	t.Parallel()
 	root, name, tla, cfg := renderIssue156TaskWorkerCluster(t)
 	requireIssue156Obligation(t, tla, cfg, issue156CanceledTerminal)
 	const condition = `(terminal_status = "none" /\ task_status \in {"LAUNCHING", "RUNNING"} /\ active_attempt = a)`
@@ -553,6 +566,7 @@ func TestFormal_Issue156CancelAbortCoordinatedOverwriteNegativeControl(t *testin
 // QC-006: the actor's WorkerDead lease notice must leave the physical harness
 // live, and a real E-Stop must still retire it after that notice.
 func TestFormal_Issue156CancelAbortActorWorkerDeadNoticeKeepsHarnessLiveWitness(t *testing.T) {
+	t.Parallel()
 	root, name, tla, _ := renderIssue156TaskWorkerCluster(t)
 	requireStage13Prereqs(t)
 	t.Run("actor_notice_does_not_clear_live_harness", func(t *testing.T) {

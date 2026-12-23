@@ -101,13 +101,18 @@ The control plane is built on Dapr Actors (single-machine `--dev` mode runs the 
 
 | Component | Responsibility |
 | --- | --- |
-| OperatorActor | Manage the global Run registry and lifecycle entry points |
-| RunActor | Drive per-Run DAG scheduling, dependency gates, `after` chains, work-branch promotion, and reconciliation |
-| NodeActor | Manage per-node execution, Work/QC Sessions, checkpoints, diary conversations, and human decisions |
-| MergeActor | Model-driven & TLA+-verified actor that serially integrates onto target branches, handles conflicts, and reruns gates |
-| PublicationActor | Model-driven & TLA+-verified actor that confirms work-branch publication before releasing Merge/downstream nodes |
-| ProcessRegistryActor | Model-driven & TLA+-verified actor that tracks worker processes, resource capacity, taints, and liveness |
-| WorkerDaemon | Launch/manage sandbox containers on a host, run Agent Harness plugins, and stream logs and status |
+| OperatorActor | Manage the global Run registry, global pause/resume, and emergency stop (E-Stop) entry points (verified with `RunActor` in the `OperatorRunGlobal` TLA+ model) |
+| RunActor | Drive per-Run DAG scheduling, dependency gates, `after` chains, manual intervention x async Git promotion (`RunInterventionGit` TLA+ model), and reconciliation |
+| TaskActor / NodeActor | Model-driven `nib` actor managing per-node execution, Work/QC Sessions, checkpoints, diary conversations, and human decisions (`Task` / `TaskWorkerCluster` / `TaskRegistryCluster` TLA+ models) |
+| MergeActor | Model-driven & TLA+-verified actor (`Merge` / `MergeRegistryCluster`) that serially integrates onto target branches, handles conflicts, and reruns gates |
+| PublicationActor | Model-driven & TLA+-verified actor (`Publication`) that confirms arbitrary monotonic-epoch work-branch publication before releasing Merge/downstream nodes |
+| ProcessRegistryActor | Model-driven & TLA+-verified actor (`ProcessRegistry` / `DispatcherRegistry`) that tracks worker processes, resource capacity, taints, and liveness |
+| WorkerDaemon | Launch/manage sandbox containers on a host, run stateless `nib.harness.v2` Agent Harness plugins behind a TLA+-verified `TurnGate`, and stream scrubbed logs and status |
+
+### Modular `nib/` Core & Model-Driven Formal Verification
+
+- **Modular `nib/` core**: Extracted domain-agnostic runtime infrastructure into standalone packages (`nib/actor`, `nib/actorrt`, `nib/actorspec`, `nib/daprhost`, `nib/sched`, `nib/session`, `nib/specgen`, `nib/tlcrunner`, `nib/turnrt`, `nib/worker`, `nib/harness`, etc.), backed by a zero-copy read-only turn fast path and O(1) COW state mutations.
+- **15 TLA+-verified models & lock gate**: Single-actor and cross-actor cluster protocols (including `OperatorRunGlobal`, `RunInterventionGit`, `TaskWorkerCluster` cancel/abort/E-Stop interleavings, `TaskRegistryCluster`, `DispatcherRegistry`, `MergeRegistryCluster`, `Publication`, and `TurnGate`) dual-generate production Go code (with generated `CheckInvariants` and `VerifyDomainParity`) and TLA+ specs, guarded by the `hookspurity` domain linter, `verification/tla/generated/proofs.lock.json`, differential TLC verification (containerized or local Java fallback), and negative-control tests.
 
 After a node completes, it notifies the Operator, which discovers the next batch of runnable nodes. Notifications are not the only source of progression: Actor persistent state and reminders must support recovery and state reconciliation. Operator scheduling operations must remain short and must not be blocked by long-running Agent work.
 
@@ -185,10 +190,11 @@ Humans may request additional experiments from a decision card. When the Agent f
 
 - **Single-machine mode (tested):** `sofa server --dev` launches bundled `daprd`, `scheduler`, and a local WorkerDaemon with local persistent state and full recovery semantics.
 - **Distributed / cluster mode (untested):** Designed on Dapr Actors, shared state stores, and pub/sub; multi-machine deployment has not been tested yet.
-- **Pause:** No new node is started. Running sessions are asked to hand in their work (checkpoint) and release their execution slot; pass a grace period to force-terminate sessions that do not.
+- **Pause:** No new node is started. Running sessions are asked to hand in their work (checkpoint) and release their execution slot; pass `grace_seconds` to force-terminate sessions that do not. Supports global pause/resume and harness-first emergency stop (E-Stop).
 - **Pause Immediate:** Do not wait for sessions to hand in; force-terminate running work right away (progress since the last checkpoint is discarded).
+- **Failed-node recovery (`resume` / `force-succeed`):** Resume a `FAILED` worker node from its latest complete checkpoint with a reset QC round budget, or `force-succeed` a verified checkpoint to hand off downstream. Transient remote Git operations automatically retry with exponential backoff and jitter.
 - **Manual rerun:** May target running or errored nodes; old execution must be isolated and affected downstream results handled.
-- **Delete task:** Stop and isolate residual execution, clean up task-owned resources, and retain `source` branches and branches declared by `preserve`.
+- **Delete task:** Stop and isolate residual execution, clean up task-owned resources (including batched remote branch deletion, unregistered `sofa/ckpt` / `sofa/candidate` prefix sweep, and stale `PENDING` decision pruning), and retain `source` branches and branches declared by `preserve`.
 
 ## Example: From Specification to Code
 
@@ -481,7 +487,16 @@ output "final_branch" {
 }
 ```
 
-See [`examples/copilot-agy-self-host/README.md`](./examples/copilot-agy-self-host/README.md) for installation and run commands.
+See [`examples/copilot-agy-self-host/README.md`](./examples/copilot-agy-self-host/README.md) for installation and run commands, and [`examples/README.md`](./examples/README.md) for all official templates and patterns.
+
+## Production Workflow Best Practices
+
+Across real self-hosting runs, the following workflow patterns dramatically improve convergence speed, defect catch rate, and model cost efficiency (see [`examples/two-worker-test-first`](./examples/two-worker-test-first) and [`examples/README.md`](./examples/README.md) for runnable HCL):
+
+- **Two-Worker Test-First (`*_tests` → `*_impl`)**: Split complex slices and bug fixes into two sequential workers. `*_tests` runs on the stronger reasoning/QC model to front-load reproduction and 4-method (boundary, equivalence, dataflow, exploratory) tests marked with `t.Skip("pending implementation in next worker")`; `*_impl` runs on the fast work model to remove `t.Skip` and implement the fix while QC forbids deleting or weakening those assertions.
+- **Two-Phase QC, Regression Test Hints & `revise_triage`**: Round-1 QC performs an exhaustive pass requiring actionable `repro_snippet`, `repair_hint`, and concrete regression test cases on every blocker; Round 2+ focuses strictly on fixes and regressions, backed by stateless `revise_triage` to circuit-break pedantic loops.
+- **Contract-First for Multi-Layer Tasks**: Freeze shared interfaces, DTOs, and error contracts with a mock end-to-end call-chain smoke test in a thin upstream slice before fanning out parallel implementation workers.
+- **Incremental Gatekeepers**: Omit `verify-tla.sh` on slices that do not touch `contracts/actors/**` or `verification/tla/**`, and scope `go test` / lint to changed packages plus their reverse-dependency closure; run full formal and `-race` gates on TLA-touching and final acceptance slices.
 
 ## Observability and Traceability
 

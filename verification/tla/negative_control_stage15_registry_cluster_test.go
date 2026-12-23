@@ -92,6 +92,7 @@ func stageProofMatchesLock(root, name string, tla, cfg []byte) (int64, bool) {
 // TaskRegistryCluster still verifies and stays below the 800,000-state budget
 // while the committed lock records the exact same artifact fingerprint.
 func TestFormal_Stage15TaskRegistryPositiveAndStateBudget(t *testing.T) {
+	t.Parallel()
 	root := requireStage13Prereqs(t)
 	name, tla, cfg := loadStage13Compose(t, root, stage15TaskRegistryCompose)
 	if name != "TaskRegistryCluster" {
@@ -134,6 +135,7 @@ func TestFormal_Stage15TaskRegistryPositiveAndStateBudget(t *testing.T) {
 // safety invariant must be refuted on a trace traversing both
 // NetworkReplayStaleGenClaim and RegistryQueueClaim.
 func TestFormal_Stage15GhostDrainSafetyNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireStage13Prereqs(t)
 	name, tla, cfg := loadStage13Compose(t, root, stage15TaskRegistryCompose)
 	mutant := replaceStage13Once(t, tla, stage15TaskRegistryStaleGuard, stage15TaskRegistryStaleNoGuard)
@@ -166,6 +168,7 @@ func TestFormal_Stage15GhostDrainSafetyNegativeControl(t *testing.T) {
 // enter the liveness check, and the absence of WF_vars(TaskCancel/TaskPause)
 // prevents a vacuous pass.
 func TestFormal_Stage15GhostDrainStarvationNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireStage13Prereqs(t)
 	name, tla, _ := loadStage13Compose(t, root, stage15TaskRegistryCompose)
 	mutant := replaceStage13Once(t, tla, stage15TaskRegistryStaleGuard, stage15TaskRegistryStaleNoGuard)
@@ -199,6 +202,7 @@ func TestFormal_Stage15GhostDrainStarvationNegativeControl(t *testing.T) {
 // migration is load bearing: hard-coding NONE when a queued claim is promoted
 // breaks ClusterInv_DrainOwnership.
 func TestFormal_Stage15DropNextDrainHolderNegativeControl(t *testing.T) {
+	t.Parallel()
 	root := requireStage13Prereqs(t)
 	name, tla, cfg := loadStage13Compose(t, root, stage15TaskRegistryCompose)
 	mutant := replaceStage13Once(t, tla,
@@ -221,6 +225,7 @@ func TestFormal_Stage15DropNextDrainHolderNegativeControl(t *testing.T) {
 // send ReleaseRequest after promotion; any trace valid here is valid in the
 // unmodified model.
 func TestFormal_Stage15PausePromotionReleaseReachable(t *testing.T) {
+	t.Parallel()
 	root := requireStage13Prereqs(t)
 	name, tla, _ := loadStage13Compose(t, root, stage15TaskRegistryCompose)
 	probe := replaceStage13Once(t, tla,

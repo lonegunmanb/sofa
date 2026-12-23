@@ -8,6 +8,8 @@ This template runs a cross-harness self-hosting pipeline on **sofa** (`runtime =
 4. **Independent Cross-Harness Read-Only QC (`qc`)**: `harness.agy` (`model_provider = null`, `model = "gemini-4-carbon-medium"`) auditing the isolated read-only shallow clone and `summary.md` via local signed-in `agy acp` (or `GEMINI_API_KEY` when `var.agy_gemini_api_key_ref` is set).
 5. **Delivery & Preservation (`local.slice_after_steps`, `preserve.integration_branch`)**: Each slice's `after` chain is assembled from four boolean toggles (see below). With delivery disabled the slices chain locally and `preserve.integration_branch` keeps the final branch; with delivery enabled each slice is delivered as its own pull request and merged before the next slice starts.
 
+> **Recommended patterns:** See [`examples/README.md`](../README.md) and [`examples/two-worker-test-first`](../two-worker-test-first) for the **Two-Worker Test-First (`*_tests` → `*_impl`)**, **Contract-First**, and **Incremental Gatekeeper** production patterns.
+
 ---
 
 ## Delivery Modes & Toggles
