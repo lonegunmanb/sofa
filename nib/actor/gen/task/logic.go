@@ -1,11 +1,13 @@
 package task
 
 import (
+	"fmt"
 	"time"
 
 	tasktypes "github.com/lonegunmanb/sofa/nib/actor/task"
 	taskdomain "github.com/lonegunmanb/sofa/nib/actor/task/domain"
 	"github.com/lonegunmanb/sofa/nib/actorrt"
+	"github.com/lonegunmanb/sofa/nib/model"
 )
 
 // TaskDomain is the rich persisted decision document of the generated actor.
@@ -186,6 +188,19 @@ func (l *TaskLogic) WaitForHuman(_ TaskCtrl, dom TaskDomain, req *tasktypes.Wait
 	}
 }
 
+// WaitHuman parks a task directly into WAITING_HUMAN bound to a decision id.
+func (l *TaskLogic) WaitHuman(_ TaskCtrl, dom TaskDomain, req *tasktypes.WaitHumanReq) (TaskDomain, WaitHumanOutcome, *tasktypes.WaitHumanResp, error) {
+	verdict, resp := taskdomain.WaitHuman(&dom, req, l.clock())
+	switch verdict {
+	case taskdomain.WaitHumanAccepted:
+		return dom, WaitHumanAccepted, resp, nil
+	case taskdomain.WaitHumanDuplicate:
+		return dom, WaitHumanDuplicate, resp, nil
+	default:
+		return dom, WaitHumanRejected, resp, nil
+	}
+}
+
 // PauseTask converges the task to zero leases.
 func (l *TaskLogic) PauseTask(_ TaskCtrl, dom TaskDomain, req *tasktypes.PauseTaskReq) (TaskDomain, PauseOutcome, *tasktypes.PauseTaskResp, error) {
 	verdict, resp := taskdomain.Pause(&dom, req, l.clock())
@@ -263,4 +278,153 @@ func (l *TaskLogic) RetryQueues(_ TaskCtrl, dom TaskDomain, _ *tasktypes.RetryQu
 // QueryProjectTask projects the durable task snapshot.
 func (l *TaskLogic) QueryProjectTask(_ TaskCtrl, dom TaskDomain, req *tasktypes.GetTaskReq) (*tasktypes.GetTaskResp, error) {
 	return taskdomain.Project(dom, *req), nil
+}
+
+// VerifyDomainParity confirms the generated control projection agrees with the
+// domain decision record on pending/answered human decisions.
+func (l *TaskLogic) VerifyDomainParity(ctrl TaskCtrl, dom TaskDomain) error {
+	if dom.Task == nil {
+		if !decisionAbsent(ctrl) {
+			return domainDecisionMismatch(ctrl, nil)
+		}
+		return nil
+	}
+	rec := dom.Task
+	switch rec.Status {
+	case model.TaskStatusDecisionAnswered:
+		return verifyDecisionAnsweredParity(ctrl, rec)
+	case model.TaskStatusWaitingHuman:
+		return verifyWaitingHumanParity(ctrl, rec)
+	case model.TaskStatusPausing:
+		return verifyPausingParity(ctrl, rec)
+	case model.TaskStatusPaused:
+		return verifyPausedParity(ctrl, rec)
+	default:
+		return verifyInactiveParity(ctrl, rec)
+	}
+}
+
+func decisionAbsent(ctrl TaskCtrl) bool {
+	return !ctrl.DecisionPresent && !ctrl.DecisionAnswered &&
+		(ctrl.DecisionID == "none" || ctrl.DecisionID == "")
+}
+
+func decisionPlaceholder(ctrl TaskCtrl) bool {
+	if ctrl.DecisionAnswered {
+		return false
+	}
+	return !ctrl.DecisionPresent && (ctrl.DecisionID == "none" || ctrl.DecisionID == "d1" || ctrl.DecisionID == "")
+}
+
+func verifyDecisionAnsweredParity(ctrl TaskCtrl, rec *taskdomain.TaskRecord) error {
+	if rec.PendingDecisionID == "" {
+		return domainDecisionMismatch(ctrl, rec)
+	}
+	if ctrl.waitingForRelease() {
+		if ctrl.DecisionPresent && ctrl.DecisionAnswered && ctrl.DecisionID == rec.PendingDecisionID {
+			return nil
+		}
+		if !ctrl.DecisionPresent && !ctrl.DecisionAnswered &&
+			(ctrl.DecisionID == "none" || ctrl.DecisionID == "d1" || ctrl.DecisionID == rec.PendingDecisionID) {
+			return nil
+		}
+		return domainDecisionMismatch(ctrl, rec)
+	}
+	if ctrl.Status != "DECISION_ANSWERED" || !ctrl.DecisionPresent || !ctrl.DecisionAnswered ||
+		ctrl.DecisionID != rec.PendingDecisionID {
+		return domainDecisionMismatch(ctrl, rec)
+	}
+	return nil
+}
+
+func verifyWaitingHumanParity(ctrl TaskCtrl, rec *taskdomain.TaskRecord) error {
+	if ctrl.DecisionAnswered {
+		return domainDecisionMismatch(ctrl, rec)
+	}
+	if ctrl.Status != "WAITING_HUMAN" && (ctrl.Status != "PAUSING" || !ctrl.WaitForHumanAfterRelease) {
+		return domainDecisionMismatch(ctrl, rec)
+	}
+	if rec.PendingDecisionID != "" {
+		if !ctrl.DecisionPresent || ctrl.DecisionID != rec.PendingDecisionID {
+			return domainDecisionMismatch(ctrl, rec)
+		}
+		return nil
+	}
+	if decisionAbsent(ctrl) || decisionPlaceholder(ctrl) {
+		return nil
+	}
+	if ctrl.DecisionPresent && (ctrl.DecisionID == "d1" || ctrl.DecisionID == "none") {
+		return nil
+	}
+	return domainDecisionMismatch(ctrl, rec)
+}
+
+func verifyPausingParity(ctrl TaskCtrl, rec *taskdomain.TaskRecord) error {
+	if ctrl.Status != "PAUSING" || ctrl.DecisionAnswered {
+		return domainDecisionMismatch(ctrl, rec)
+	}
+	if !rec.WaitForHumanAfterRelease {
+		if !decisionAbsent(ctrl) {
+			return domainDecisionMismatch(ctrl, rec)
+		}
+		return nil
+	}
+	if rec.PendingDecisionID != "" {
+		if !ctrl.DecisionPresent || ctrl.DecisionID != rec.PendingDecisionID {
+			return domainDecisionMismatch(ctrl, rec)
+		}
+		return nil
+	}
+	if decisionAbsent(ctrl) || decisionPlaceholder(ctrl) {
+		return nil
+	}
+	if ctrl.DecisionPresent && (ctrl.DecisionID == "d1" || ctrl.DecisionID == "none") {
+		return nil
+	}
+	return domainDecisionMismatch(ctrl, rec)
+}
+
+func verifyPausedParity(ctrl TaskCtrl, rec *taskdomain.TaskRecord) error {
+	if rec.PendingDecisionID != "" {
+		if len(rec.DecisionAnswer) == 0 {
+			return domainDecisionMismatch(ctrl, rec)
+		}
+		if ctrl.Status != "PAUSED" || !ctrl.DecisionPresent || !ctrl.DecisionAnswered ||
+			ctrl.DecisionID != rec.PendingDecisionID {
+			return domainDecisionMismatch(ctrl, rec)
+		}
+		return nil
+	}
+	if ctrl.Status == "PAUSED" && decisionAbsent(ctrl) {
+		return nil
+	}
+	if ctrl.waitingForRelease() && !ctrl.WaitForHumanAfterRelease && decisionAbsent(ctrl) {
+		return nil
+	}
+	return domainDecisionMismatch(ctrl, rec)
+}
+
+func verifyInactiveParity(ctrl TaskCtrl, rec *taskdomain.TaskRecord) error {
+	if ctrl.waitingForRelease() && ctrl.RequeueAfterRelease && !ctrl.WaitForHumanAfterRelease &&
+		decisionAbsent(ctrl) {
+		return nil
+	}
+	if !decisionAbsent(ctrl) {
+		return domainDecisionMismatch(ctrl, rec)
+	}
+	return nil
+}
+
+func (c TaskCtrl) waitingForRelease() bool {
+	return c.Status == "PAUSING" && len(c.PendingReleases) > 0
+}
+
+func domainDecisionMismatch(ctrl TaskCtrl, rec *taskdomain.TaskRecord) error {
+	if rec == nil {
+		return fmt.Errorf("TaskActor: control decision (status=%q id=%q present=%v answered=%v) disagrees with empty domain task",
+			ctrl.Status, ctrl.DecisionID, ctrl.DecisionPresent, ctrl.DecisionAnswered)
+	}
+	return fmt.Errorf("TaskActor: control decision (status=%q id=%q present=%v answered=%v) disagrees with domain (status=%q pending=%q answer=%d)",
+		ctrl.Status, ctrl.DecisionID, ctrl.DecisionPresent, ctrl.DecisionAnswered,
+		rec.Status, rec.PendingDecisionID, len(rec.DecisionAnswer))
 }

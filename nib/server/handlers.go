@@ -17,6 +17,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
+	taskdomain "github.com/lonegunmanb/sofa/nib/actor/task/domain"
 	"github.com/lonegunmanb/sofa/nib/client"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/sched"
@@ -270,8 +271,7 @@ func (s *Server) handleResumeTask(w http.ResponseWriter, r *http.Request) {
 	if req.Generation == 0 {
 		req.Generation = snap.Generation
 	}
-	needsDecision := snap.Status == clientTaskStatusDecisionAnswered ||
-		(snap.PendingDecisionID != "" && len(snap.DecisionAnswer) > 0)
+	needsDecision := taskdomain.RequiresDecisionIDForResume(snap.Status, snap.PendingDecisionID, snap.DecisionAnswer)
 	if needsDecision && (req.DecisionID == "" || req.DecisionID != snap.PendingDecisionID) {
 		writeAPIError(w, http.StatusConflict, "DECISION_ID_MISMATCH", "decision_id must match the pending decision answer")
 		return
