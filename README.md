@@ -103,7 +103,7 @@ Run 结束时（无论成功或出错）或任务被删除时，运行时根据�
 | --- | --- |
 | OperatorActor | 管理全局 Run 注册表、全局暂停/恢复与急停（E-Stop）入口（与 `RunActor` 组成 `OperatorRunGlobal` TLA+ 模型） |
 | RunActor | 推进单个 Run 的 DAG 调度、依赖门禁、`after` 链、人工干预与异步 Git 提升（`RunInterventionGit` TLA+ 模型）及状态核对 |
-| TaskActor / NodeActor | 基于 `nib` 模型驱动实现，管理单个工序节点、Work／QC Session、检查点、日记对话与人工决策（`Task` / `TaskWorkerCluster` / `TaskRegistryCluster` TLA+ 模型） |
+| TaskActor | 基于 `nib` 模型驱动实现，管理单个工序节点、Work／QC Session、检查点、日记对话与人工决策（`Task` / `TaskWorkerCluster` / `TaskRegistryCluster` TLA+ 模型） |
 | MergeActor | 基于模型驱动代码生成与 TLA+ 验证（`Merge` / `MergeRegistryCluster`），对目标分支串行集成、处理冲突并重新测试 |
 | PublicationActor | 基于模型驱动代码生成与 TLA+ 验证（`Publication`），管理任意单调 epoch 的工作分支发布确认与下游／合并交接 |
 | ProcessRegistryActor | 基于模型驱动代码生成与 TLA+ 验证（`ProcessRegistry` / `DispatcherRegistry`），登记 Worker 进程、资源容量、Taints 与存活状态 |

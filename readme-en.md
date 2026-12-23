@@ -103,7 +103,7 @@ The control plane is built on Dapr Actors (single-machine `--dev` mode runs the 
 | --- | --- |
 | OperatorActor | Manage the global Run registry, global pause/resume, and emergency stop (E-Stop) entry points (verified with `RunActor` in the `OperatorRunGlobal` TLA+ model) |
 | RunActor | Drive per-Run DAG scheduling, dependency gates, `after` chains, manual intervention x async Git promotion (`RunInterventionGit` TLA+ model), and reconciliation |
-| TaskActor / NodeActor | Model-driven `nib` actor managing per-node execution, Work/QC Sessions, checkpoints, diary conversations, and human decisions (`Task` / `TaskWorkerCluster` / `TaskRegistryCluster` TLA+ models) |
+| TaskActor | Model-driven `nib` actor managing per-node execution, Work/QC Sessions, checkpoints, diary conversations, and human decisions (`Task` / `TaskWorkerCluster` / `TaskRegistryCluster` TLA+ models) |
 | MergeActor | Model-driven & TLA+-verified actor (`Merge` / `MergeRegistryCluster`) that serially integrates onto target branches, handles conflicts, and reruns gates |
 | PublicationActor | Model-driven & TLA+-verified actor (`Publication`) that confirms arbitrary monotonic-epoch work-branch publication before releasing Merge/downstream nodes |
 | ProcessRegistryActor | Model-driven & TLA+-verified actor (`ProcessRegistry` / `DispatcherRegistry`) that tracks worker processes, resource capacity, taints, and liveness |
