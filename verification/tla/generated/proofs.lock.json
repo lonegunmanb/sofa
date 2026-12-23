@@ -31,6 +31,19 @@
       "artifact_sha256": "41fe3c5317760a88115f30b642b859d163b15dc6030ac9f52000c6a83aa45bbe",
       "distinct_states": 13970
     },
+    "DispatcherRegistry": {
+      "kind": "single",
+      "actors": [
+        "DispatcherRegistryActor"
+      ],
+      "source_specs": [
+        "contracts/actors/dispatcher_registry_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/DispatcherRegistry.tla",
+      "cfg_file": "verification/tla/generated/DispatcherRegistry.cfg",
+      "artifact_sha256": "46c40a7ee51ddf816573ef057cf7d67346cbb548f19340d9b4d9e42cdf7ae36b",
+      "distinct_states": 482
+    },
     "Merge": {
       "kind": "single",
       "actors": [
