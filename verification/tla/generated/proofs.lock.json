@@ -86,6 +86,19 @@
       "artifact_sha256": "4278ef0eab24d91d7d374b92231261a10a91e33e7bf678bce06b0184e2b1ea80",
       "distinct_states": 546
     },
+    "OperatorRunGlobal": {
+      "kind": "single",
+      "actors": [
+        "OperatorRunGlobalActor"
+      ],
+      "source_specs": [
+        "contracts/actors/operator_run_global_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/OperatorRunGlobal.tla",
+      "cfg_file": "verification/tla/generated/OperatorRunGlobal.cfg",
+      "artifact_sha256": "cfec173ab1b5d61bd11e1ad23c76a5ba94ff58c75164fc1d1f03c370c80980ea",
+      "distinct_states": 99823
+    },
     "ProcessRegistry": {
       "kind": "single",
       "actors": [
