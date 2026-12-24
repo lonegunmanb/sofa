@@ -473,17 +473,20 @@ type SweepOutcome string
 
 // SweepOutcome values.
 const (
-	SweepApplied SweepOutcome = "applied"
-	SweepPruned  SweepOutcome = "pruned"
-	SweepSkipped SweepOutcome = "skipped"
+	SweepArchived SweepOutcome = "archived"
+	SweepApplied  SweepOutcome = "applied"
+	SweepPruned   SweepOutcome = "pruned"
+	SweepSkipped  SweepOutcome = "skipped"
 )
 
 // SweepProjection is the typed liveness-sweep projection the generated actor
 // applies to control state. OwnerKey names the retired owner whose remaining
 // fence was collected and whose OwnerActiveGen entry must be deleted.
 type SweepProjection struct {
-	Outcome  SweepOutcome
-	OwnerKey string
+	WorkerID     string
+	DrainCleared bool
+	Outcome      SweepOutcome
+	OwnerKey     string
 }
 
 // ProbeOutcome is the typed probe projection outcome.
@@ -491,9 +494,10 @@ type ProbeOutcome string
 
 // ProbeOutcome values.
 const (
-	ProbeHealed ProbeOutcome = "healed"
-	ProbeFailed ProbeOutcome = "failed"
-	ProbeStale  ProbeOutcome = "stale"
+	ProbeArchived ProbeOutcome = "archived"
+	ProbeHealed   ProbeOutcome = "healed"
+	ProbeFailed   ProbeOutcome = "failed"
+	ProbeStale    ProbeOutcome = "stale"
 )
 
 // ProbeProjection is the typed probe-adjudication projection carrying the
@@ -517,6 +521,7 @@ const (
 // UpdateTaintsProjection carries the outcome plus any drain mutation the taint
 // change caused so the generated actor can mirror it into control state.
 type UpdateTaintsProjection struct {
+	ShuttingDown     bool
 	Outcome          UpdateTaintsOutcome
 	DrainCleared     bool
 	DrainHolderKey   string
@@ -546,6 +551,7 @@ type SuspectProjection struct {
 // constructor-owned so a successful claim projection cannot be assembled as a
 // keyed literal that omits the required owner-generation mapping.
 type ClaimProjection struct {
+	WorkerID         string
 	outcome          ClaimOutcome
 	OwnerKey         string
 	LeaseGen         uint64
@@ -955,10 +961,19 @@ type GetAutoResumeBlockedResp struct {
 // ErrClientStubNotBound is returned when a Stage 16 ClientStub RPC has no bound Dapr transport.
 var ErrClientStubNotBound = errors.New("registry: ClientStub RPC is not bound to a Dapr client")
 
-// ArchiveShutdownWorker invokes ProcessRegistryActor.ArchiveShutdownWorker.
-func (c *ClientStub) ArchiveShutdownWorker(ctx context.Context, req *ArchiveShutdownWorkerReq) (*ArchiveShutdownWorkerResp, error) {
-	return nil, ErrClientStubNotBound
+// ArchiveProjection separates successful removal from idempotent and rejected requests.
+type ArchiveProjection struct {
+	Outcome      ArchiveOutcome
+	DrainCleared bool
 }
+
+// ArchiveOutcome is the control consequence of an archive request.
+type ArchiveOutcome string
+
+const (
+	ArchiveRemoved   ArchiveOutcome = "removed"
+	ArchiveUnchanged ArchiveOutcome = "unchanged"
+)
 
 // SetAutoResumeBlocked invokes ProcessRegistryActor.SetAutoResumeBlocked.
 func (c *ClientStub) SetAutoResumeBlocked(ctx context.Context, req *SetAutoResumeBlockedReq) (*SetAutoResumeBlockedResp, error) {

@@ -1723,15 +1723,16 @@ func (s *daprReminderScheduler) EnsureProbeReminder(ctx context.Context, actorTy
 // ClientStub provides a type-safe Dapr Actor client wrapper over ProcessRegistryActor("global")
 // populated via daprclient.Client.ImplActorClientStub.
 type ClientStub struct {
-	actorID          string
-	RegisterProcess  func(context.Context, *RegisterProcessReq) (*RegisterProcessResp, error)
-	Heartbeat        func(context.Context, *HeartbeatReq) (*HeartbeatResp, error)
-	ReportSuspect    func(context.Context, *ReportSuspectReq) (*ReportSuspectResp, error)
-	ClaimSlot        func(context.Context, *ClaimSlotReq) (*ClaimSlotResp, error)
-	ReleaseSlot      func(context.Context, *ReleaseSlotReq) (*ReleaseSlotResp, error)
-	ListProcesses    func(context.Context, *ListProcessesReq) (*ListProcessesResp, error)
-	UpdateTaints     func(context.Context, *UpdateTaintsReq) (*UpdateTaintsResp, error)
-	SetEmergencyStop func(context.Context, *SetEmergencyStopReq) (*SetEmergencyStopResp, error)
+	actorID               string
+	RegisterProcess       func(context.Context, *RegisterProcessReq) (*RegisterProcessResp, error)
+	Heartbeat             func(context.Context, *HeartbeatReq) (*HeartbeatResp, error)
+	ReportSuspect         func(context.Context, *ReportSuspectReq) (*ReportSuspectResp, error)
+	ClaimSlot             func(context.Context, *ClaimSlotReq) (*ClaimSlotResp, error)
+	ReleaseSlot           func(context.Context, *ReleaseSlotReq) (*ReleaseSlotResp, error)
+	ListProcesses         func(context.Context, *ListProcessesReq) (*ListProcessesResp, error)
+	ArchiveShutdownWorker func(context.Context, *ArchiveShutdownWorkerReq) (*ArchiveShutdownWorkerResp, error)
+	UpdateTaints          func(context.Context, *UpdateTaintsReq) (*UpdateTaintsResp, error)
+	SetEmergencyStop      func(context.Context, *SetEmergencyStopReq) (*SetEmergencyStopResp, error)
 }
 
 // Type implements actor.Client.
@@ -1749,7 +1750,9 @@ func (c *ClientStub) ID() string {
 
 // NewClientStub constructs a ClientStub bound to client via ImplActorClientStub.
 func NewClientStub(client daprclient.Client) *ClientStub {
-	stub := &ClientStub{actorID: GlobalActorID}
+	stub := &ClientStub{actorID: GlobalActorID, ArchiveShutdownWorker: func(context.Context, *ArchiveShutdownWorkerReq) (*ArchiveShutdownWorkerResp, error) {
+		return nil, ErrClientStubNotBound
+	}}
 	if client != nil {
 		client.ImplActorClientStub(stub)
 	}

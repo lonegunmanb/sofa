@@ -2,6 +2,7 @@ package domain
 
 import (
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -200,7 +201,7 @@ func rejectIneligibleCandidate(outcome *placementOutcome, proc regtypes.ProcessR
 		// like a capacity shortage.
 		outcome.rejections.UnsupportedExecutor++
 		return true
-	case !corespec.ToleratesAll(req.Tolerations, proc.Taints):
+	case !acceptsNewWork(proc.Taints, req.Tolerations):
 		// The taint funnel sits between the capability firewall and every
 		// resource dimension, so an operator can fence a worker off the pool
 		// without inventing a fake shortage.
@@ -212,6 +213,12 @@ func rejectIneligibleCandidate(outcome *placementOutcome, proc regtypes.ProcessR
 		return true
 	}
 	return false
+}
+
+// Shutdown fences new grants and drain reservations even when a claim
+// explicitly tolerates the marker. Existing leases bypass placement on replay.
+func acceptsNewWork(taints, tolerations []string) bool {
+	return !slices.Contains(taints, regtypes.TaintShuttingDown) && corespec.ToleratesAll(tolerations, taints)
 }
 
 func candidateConstraintsFailed(proc regtypes.ProcessRecord, req *regtypes.ClaimSlotReq, requiredArch string, attrs map[string]string) bool {
@@ -329,7 +336,7 @@ func hostsClaimOnEmpty(proc regtypes.ProcessRecord, claim *regtypes.PendingClaim
 	}
 	// A reservation only makes sense on a worker the queued claim could actually
 	// run on, so the tolerance relation is re-checked here as well.
-	if !corespec.ToleratesAll(claim.Tolerations, proc.Taints) {
+	if !acceptsNewWork(proc.Taints, claim.Tolerations) {
 		return false
 	}
 	if claim.RequiredArch != "" && !strings.EqualFold(strings.TrimSpace(proc.Arch), claim.RequiredArch) {

@@ -111,10 +111,6 @@ func TestShutdownArchive_LivenessActorProjection(t *testing.T) {
 			require.Equal(t, before.Domain.Leases, after.Domain.Leases)
 			t.Logf("committed domain status=%q control status=%q deaths=%d",
 				after.Domain.Processes[archiveRPCWorker].Status, after.Control.WorkerStatus[archiveRPCWorker], probeResp.DeadProcesses)
-			const shutdownLivenessRPCPending = true
-			if shutdownLivenessRPCPending {
-				t.Skip("pending implementation in next worker")
-			}
 			requireArchiveRPCWorkerAbsent(t, after)
 			require.Zero(t, probeResp.DeadProcesses)
 			require.Empty(t, after.Domain.PendingDeadAcks)
@@ -241,9 +237,6 @@ func verifyArchiveRPC(t *testing.T, store *actorrt.MemStateManager, reason, drai
 	}
 	request := []byte(`{"process_id":"shutdown:worker/雪"}`)
 	raw, status := rpc.InvokeMethod(t.Context(), registry.GlobalActorID, "ArchiveShutdownWorker", request)
-	if status == actorerr.ErrActorMethodNoFound {
-		t.Skip("pending implementation in next worker")
-	}
 	require.Equal(t, actorerr.Success, status, "archive rejections must survive RPC as reason payloads")
 	requireArchiveRPCResponse(t, raw, reason == "", false, reason)
 	after := readArchiveRPCEnvelope(t, store.SimulateDeactivate())
@@ -320,4 +313,171 @@ func requireArchiveRPCResponse(t *testing.T, raw []byte, archived, gone bool, re
 	if reason != "" {
 		require.Equal(t, reason, fields["reason"])
 	}
+}
+
+func TestShutdownArchive_LegacySiblingClaim(t *testing.T) {
+	t.Setenv("DAPR_GRPC_ENDPOINT", "")
+	store := actorrt.NewMemStateManager()
+	rpc := newShutdownArchiveRPC(t, store)
+	registerShutdownArchiveRPCFixture(t, rpc, false, true)
+	env := readArchiveRPCEnvelope(t, store)
+	// Earlier projections used the first ready worker, even when the scheduler
+	// actually granted a different worker. The domain lease remains authoritative.
+	env.Control.ClaimWorker["sibling-lease"] = archiveRPCWorker
+	env.Control.WorkerShuttingDown = nil
+	storeArchiveRPCEnvelope(t, store, env)
+	cold := store.SimulateDeactivate()
+	verifyArchiveRPC(t, cold, "", "")
+	after := readArchiveRPCEnvelope(t, cold)
+	require.Equal(t, archiveRPCSibling, after.Control.ClaimWorker["sibling-lease"])
+	require.True(t, after.Control.ClaimHeld["sibling-lease"])
+}
+
+func TestShutdownArchive_MixedProbeBatch(t *testing.T) {
+	t.Setenv("DAPR_GRPC_ENDPOINT", "")
+	store := actorrt.NewMemStateManager()
+	rpc := newShutdownArchiveRPC(t, store)
+	registerShutdownArchiveRPCFixture(t, rpc, false, true)
+	env := seedShutdownLivenessEnvelope(t, store, registry.StatusSuspect)
+	other := env.Domain.Processes[archiveRPCWorker]
+	other.ProcessID = "also-drained"
+	env.Domain.Processes[other.ProcessID] = other
+	env.Control.WorkerStatus[other.ProcessID] = string(registry.StatusSuspect)
+	env.Control.WorkerMaxSlots[other.ProcessID] = other.MaxConcurrency
+	env.Control.WorkerShuttingDown[other.ProcessID] = true
+	env.Control.WorkerTainted[other.ProcessID] = true
+	busy := env.Domain.Processes[archiveRPCSibling]
+	busy.Status, busy.ProbeDispatchedAt, busy.ProbeNonce = registry.StatusSuspect, busy.LastHeartbeatAt, 2
+	env.Domain.Processes[archiveRPCSibling] = busy
+	env.Control.WorkerStatus[archiveRPCSibling] = string(registry.StatusSuspect)
+	env.Control.SuspectWorkers = []string{other.ProcessID, archiveRPCSibling, archiveRPCWorker}
+	env.Control.ReadyWorkers = nil
+	storeArchiveRPCEnvelope(t, store, env)
+	var req registry.ReportProbeResultsReq
+	for _, id := range env.Control.SuspectWorkers {
+		proc := env.Domain.Processes[id]
+		req.Results = append(req.Results, registry.ProbeResultItem{ProcessID: id, ProbeNonce: proc.ProbeNonce, SnapshotHeartbeated: proc.LastHeartbeatAt, ErrorMessage: "unreachable"})
+	}
+	cold := store.SimulateDeactivate()
+	raw := invokeArchiveFixture(t, newShutdownArchiveRPC(t, cold), "ReportProbeResults", req)
+	var resp registry.ReportProbeResultsResp
+	require.NoError(t, json.Unmarshal(raw, &resp))
+	require.Equal(t, 1, resp.DeadProcesses)
+	after := readArchiveRPCEnvelope(t, cold.SimulateDeactivate())
+	requireArchiveRPCWorkerAbsent(t, after)
+	require.NotContains(t, after.Domain.Processes, other.ProcessID)
+	require.NotContains(t, after.Control.WorkerStatus, other.ProcessID)
+	require.Empty(t, after.Control.WorkerShuttingDown)
+	require.Empty(t, after.Control.SuspectWorkers)
+	require.Empty(t, after.Control.ClaimHeld)
+	require.Equal(t, string(registry.StatusDead), after.Control.WorkerStatus[archiveRPCSibling])
+	require.Len(t, after.Domain.PendingDeadAcks, 1)
+}
+
+func TestShutdownArchive_SchedulingAdversarial(t *testing.T) {
+	t.Setenv("DAPR_GRPC_ENDPOINT", "")
+	for _, tc := range []struct {
+		name                   string
+		noQueue, existingDrain bool
+	}{
+		{name: "short_probe", noQueue: true},
+		{name: "queued_claim"},
+		{name: "existing_drain", existingDrain: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := actorrt.NewMemStateManager()
+			rpc := newShutdownArchiveRPC(t, store)
+			invokeArchiveFixture(t, rpc, "RegisterProcess", registry.RegisterProcessReq{
+				ProcessID: archiveRPCWorker, AppID: "worker", MaxConcurrency: 2,
+				TotalMilliCPU: 8000, AllocatableMilliCPU: 8000, TotalMemoryBytes: 16 << 30, AllocatableMemoryBytes: 16 << 30,
+			})
+			claim := func(req registry.ClaimSlotReq) registry.ClaimSlotResp {
+				t.Helper()
+				var resp registry.ClaimSlotResp
+				require.NoError(t, json.Unmarshal(invokeArchiveFixture(t, rpc, "ClaimSlot", req), &resp))
+				return resp
+			}
+			original := registry.ClaimSlotReq{LeaseKey: "original", OwnerActorID: "original", OwnerActorType: "TaskActor", MilliCPU: 2000}
+			granted := claim(original)
+			require.True(t, granted.Granted)
+			require.NotEmpty(t, granted.LeaseID)
+			fresh := registry.ClaimSlotReq{LeaseKey: "fresh", OwnerActorID: "fresh", OwnerActorType: "TaskActor",
+				NoQueue: tc.noQueue, Tolerations: []string{registry.TaintShuttingDown}}
+			if tc.existingDrain {
+				fresh.MilliCPU = 8000
+				require.True(t, claim(fresh).Pending)
+				drain := readArchiveRPCEnvelope(t, store).Domain.ActiveDrain
+				require.NotNil(t, drain)
+				require.Equal(t, archiveRPCWorker, drain.TargetProcessID)
+			}
+			invokeArchiveFixture(t, rpc, "UpdateTaints", registry.UpdateTaintsReq{ProcessID: archiveRPCWorker,
+				Mode: registry.TaintUpdateModeAdd, Add: []string{registry.TaintShuttingDown}, AllowSystemTaintMutation: true})
+			require.Nil(t, readArchiveRPCEnvelope(t, store).Domain.ActiveDrain)
+			replay := claim(original)
+			require.True(t, replay.Granted)
+			require.Equal(t, granted.LeaseID, replay.LeaseID)
+			require.False(t, claim(fresh).Granted)
+			env := readArchiveRPCEnvelope(t, store)
+			require.Nil(t, env.Domain.ActiveDrain)
+			require.False(t, env.Control.DrainActive)
+			require.Len(t, env.Domain.Leases, 1)
+			require.Equal(t, 1, env.Control.WorkerSlots[archiveRPCWorker])
+			raw := invokeArchiveFixture(t, rpc, "ReleaseSlot", registry.ReleaseSlotReq{LeaseID: granted.LeaseID, LeaseKey: original.LeaseKey})
+			require.Contains(t, string(raw), `"released":true`)
+			raw = invokeArchiveFixture(t, rpc, "ArchiveShutdownWorker", registry.ArchiveShutdownWorkerReq{ProcessID: archiveRPCWorker})
+			requireArchiveRPCResponse(t, raw, true, false, "")
+			requireArchiveRPCWorkerAbsent(t, readArchiveRPCEnvelope(t, store))
+		})
+	}
+}
+
+func TestShutdownArchive_MixedProbePreservesThirdDrain(t *testing.T) {
+	t.Setenv("DAPR_GRPC_ENDPOINT", "")
+	store := actorrt.NewMemStateManager()
+	rpc := newShutdownArchiveRPC(t, store)
+	registerShutdownArchiveRPCFixture(t, rpc, false, true)
+	const busyID = "crashing-worker"
+	invokeArchiveFixture(t, rpc, "RegisterProcess", registry.RegisterProcessReq{
+		ProcessID: busyID, AppID: "busy", Arch: "riscv64", MaxConcurrency: 1,
+		TotalMilliCPU: 8000, AllocatableMilliCPU: 8000, TotalMemoryBytes: 16 << 30, AllocatableMemoryBytes: 16 << 30,
+	})
+	raw := invokeArchiveFixture(t, rpc, "ClaimSlot", registry.ClaimSlotReq{
+		LeaseKey: "busy-lease", RequiredArch: "riscv64", OwnerActorType: "TaskActor", OwnerActorID: "busy",
+	})
+	var granted registry.ClaimSlotResp
+	require.NoError(t, json.Unmarshal(raw, &granted))
+	require.True(t, granted.Granted)
+	require.Equal(t, busyID, granted.ProcessID)
+	queueSiblingArchiveDrain(t, rpc)
+	before := seedShutdownLivenessEnvelope(t, store, registry.StatusSuspect)
+	requireSiblingDrainFixture(t, before)
+	busy := before.Domain.Processes[busyID]
+	require.Equal(t, 1, busy.ActiveSlots)
+	busy.Status, busy.ProbeDispatchedAt, busy.ProbeNonce = registry.StatusSuspect, busy.LastHeartbeatAt, 2
+	before.Domain.Processes[busyID] = busy
+	before.Control.WorkerStatus[busyID] = string(registry.StatusSuspect)
+	before.Control.ProbeNonce[busyID] = busy.ProbeNonce
+	before.Control.SuspectWorkers = []string{busyID, archiveRPCWorker}
+	before.Control.ReadyWorkers = []string{archiveRPCSibling}
+	storeArchiveRPCEnvelope(t, store, before)
+	var req registry.ReportProbeResultsReq
+	for _, id := range before.Control.SuspectWorkers {
+		proc := before.Domain.Processes[id]
+		req.Results = append(req.Results, registry.ProbeResultItem{ProcessID: id, ProbeNonce: proc.ProbeNonce,
+			SnapshotHeartbeated: proc.LastHeartbeatAt, ErrorMessage: "unreachable"})
+	}
+	cold := store.SimulateDeactivate()
+	raw = invokeArchiveFixture(t, newShutdownArchiveRPC(t, cold), "ReportProbeResults", req)
+	var resp registry.ReportProbeResultsResp
+	require.NoError(t, json.Unmarshal(raw, &resp))
+	require.Equal(t, 1, resp.DeadProcesses)
+	after := readArchiveRPCEnvelope(t, cold.SimulateDeactivate())
+	requireArchiveRPCWorkerAbsent(t, after)
+	require.Len(t, after.Domain.Processes, 2)
+	require.Equal(t, registry.StatusDead, after.Domain.Processes[busyID].Status)
+	require.Equal(t, string(registry.StatusDead), after.Control.WorkerStatus[busyID])
+	require.Len(t, after.Domain.PendingDeadAcks, 1)
+	require.Equal(t, before.Domain.Processes[archiveRPCSibling], after.Domain.Processes[archiveRPCSibling])
+	requireSiblingDrainFixture(t, after)
+	verifyArchiveRPCDrain(t, before, after, archiveRPCSibling)
 }

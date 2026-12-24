@@ -1,6 +1,8 @@
 package domain
 
 import (
+	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -8,10 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const (
-	shutdownWorker         = "worker-shutting-down"
-	shutdownArchivePending = true
-)
+const shutdownWorker = "worker-shutting-down"
 
 func TestShutdownArchiveAdversarial_TaintMutation(t *testing.T) {
 	t.Parallel()
@@ -57,9 +56,6 @@ func checkShutdownTaintUpdate(t *testing.T, req regtypes.UpdateTaintsReq, regula
 		return
 	}
 	t.Logf("external update returned taints %v", resp.Taints)
-	if shutdownArchivePending {
-		t.Skip("pending implementation in next worker")
-	}
 	require.Contains(t, resp.Taints, regtypes.TaintShuttingDown)
 	require.True(t, resp.Tainted)
 }
@@ -91,9 +87,6 @@ func TestShutdownArchive_SweepIdle(t *testing.T) {
 			_, hasProbes := Sweep(&st, pol, 0, testClock())
 			require.Equal(t, before, st.Processes["sibling"])
 			t.Logf("sweep left worker present=%t, probes=%v", st.Processes[shutdownWorker].ProcessID != "", st.ProbeTargets)
-			if shutdownArchivePending {
-				t.Skip("pending implementation in next worker")
-			}
 			require.False(t, hasProbes)
 			require.Empty(t, st.ProbeTargets)
 			requireSilentShutdownArchive(t, &st)
@@ -115,9 +108,6 @@ func TestShutdownArchive_ProbeIdle(t *testing.T) {
 			mutated, dead := applyProbeOutcome(&st, pol, item, true, testClock())
 			require.Equal(t, before, st.Processes["sibling"])
 			t.Logf("probe outcome: mutated=%t, becameDead=%t, status=%s", mutated, dead, st.Processes[shutdownWorker].Status)
-			if shutdownArchivePending {
-				t.Skip("pending implementation in next worker")
-			}
 			require.True(t, mutated)
 			require.False(t, dead)
 			requireSilentShutdownArchive(t, &st)
@@ -280,4 +270,89 @@ func requireSilentShutdownArchive(t *testing.T, st *State) {
 	require.Nil(t, st.ActiveDrain)
 	require.Empty(t, st.PendingDeadAcks)
 	require.Empty(t, st.PendingEvents)
+}
+
+func TestArchiveShutdownWorker_Adversarial(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		reason string
+		change func(*State)
+	}{
+		{"success", "", func(*State) {}},
+		{"gone", regtypes.ArchiveAlreadyGone, func(st *State) { delete(st.Processes, shutdownWorker) }},
+		{"dead", regtypes.ArchiveRejectedDead, func(st *State) {
+			mutateShutdownWorker(st, func(p *regtypes.ProcessRecord) { p.Status = regtypes.StatusDead })
+		}},
+		{"no_taint", regtypes.ArchiveRejectedNotShuttingDown, func(st *State) {
+			mutateShutdownWorker(st, func(p *regtypes.ProcessRecord) { p.Taints = nil })
+		}},
+		{"nonzero_slots", regtypes.ArchiveRejectedActiveSlots, func(st *State) {
+			mutateShutdownWorker(st, func(p *regtypes.ProcessRecord) { p.ActiveSlots = 1 })
+		}},
+		{"unindexed_lease", regtypes.ArchiveRejectedActiveSlots, func(st *State) {
+			st.Leases["orphan"] = regtypes.SlotLease{ProcessID: shutdownWorker}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pol := Policy{}.Normalized()
+			st := newShutdownState(t, pol, false)
+			tc.change(&st)
+			st.ActiveDrain = &regtypes.DrainReservation{TargetProcessID: shutdownWorker, LeaseKey: "drain"}
+			st.ProbeTargets = []regtypes.ProbeTargetSnapshot{{ProcessID: shutdownWorker}, {ProcessID: "sibling"}}
+			before := st.Clone()
+			proj, resp, err := ArchiveShutdownWorker(&st, pol, &regtypes.ArchiveShutdownWorkerReq{ProcessID: " " + shutdownWorker + " "}, testClock())
+			require.NoError(t, err)
+			require.Equal(t, tc.reason, resp.Reason)
+			require.Equal(t, tc.reason == "", resp.Archived)
+			require.Equal(t, tc.reason == regtypes.ArchiveAlreadyGone, resp.AlreadyGone)
+			if tc.reason != "" {
+				require.Equal(t, regtypes.ArchiveUnchanged, proj.Outcome)
+				require.Equal(t, before, st)
+				return
+			}
+			require.Equal(t, regtypes.ArchiveRemoved, proj.Outcome)
+			require.True(t, proj.DrainCleared)
+			require.Equal(t, before.DrainEpoch+1, st.DrainEpoch)
+			require.Equal(t, before.ProbeTargets[1:], st.ProbeTargets)
+			requireSilentShutdownArchive(t, &st)
+		})
+	}
+}
+
+func TestShutdownArchive_TaintCapacity(t *testing.T) {
+	t.Parallel()
+	st, now, pol := NewState(), testClock(), Policy{}.Normalized()
+	ordinary := make([]string, 64)
+	for i := range ordinary {
+		ordinary[i] = fmt.Sprintf("ordinary-%02d", i)
+	}
+	req := regtypes.RegisterProcessReq{ProcessID: shutdownWorker, AppID: "app", MaxConcurrency: 1,
+		Taints: append(slices.Clone(ordinary), "overflow")}
+	_, _, err := Register(&st, &req, now)
+	require.ErrorContains(t, err, "65 exceeds maximum of 64")
+	require.Empty(t, st.Processes)
+	req.Taints = ordinary
+	_, _, err = Register(&st, &req, now)
+	require.NoError(t, err)
+	add := regtypes.UpdateTaintsReq{ProcessID: shutdownWorker, Mode: regtypes.TaintUpdateModeAdd,
+		Add: []string{regtypes.TaintShuttingDown}, AllowSystemTaintMutation: true}
+	_, resp, err := UpdateTaints(&st, pol, &add, now)
+	require.NoError(t, err)
+	want := append([]string{regtypes.TaintShuttingDown}, ordinary...)
+	require.Equal(t, want, resp.Taints)
+	require.Equal(t, want, st.Processes[shutdownWorker].Taints)
+	add.Add = []string{"overflow"}
+	_, _, err = UpdateTaints(&st, pol, &add, now)
+	require.ErrorContains(t, err, "65 exceeds maximum of 64")
+	require.Equal(t, want, st.Processes[shutdownWorker].Taints)
+	_, resp, err = UpdateTaints(&st, pol, &regtypes.UpdateTaintsReq{ProcessID: shutdownWorker, Mode: regtypes.TaintUpdateModeSet}, now)
+	require.NoError(t, err)
+	require.Equal(t, []string{regtypes.TaintShuttingDown}, resp.Taints)
+	DrainPendingEvents(&st)
+	_, archive, err := ArchiveShutdownWorker(&st, pol, &regtypes.ArchiveShutdownWorkerReq{ProcessID: shutdownWorker}, now)
+	require.NoError(t, err)
+	require.True(t, archive.Archived)
+	requireSilentShutdownArchive(t, &st)
 }

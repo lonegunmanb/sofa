@@ -215,3 +215,75 @@ func TestRunnerVerifyHonorsHeapAndWorkersEnvOverrides(t *testing.T) {
 		t.Fatalf("explicit workers args = %q %q, want -workers 1", rec.args[5], rec.args[6])
 	}
 }
+
+type launchRecorder struct {
+	localRecordingRunner
+	calls         []string
+	containerExit int
+}
+
+func (r *launchRecorder) Run(ctx context.Context, dir, name string, args ...string) ([]byte, []byte, int, error) {
+	r.calls = append(r.calls, name)
+	if name == "java" {
+		return r.localRecordingRunner.Run(ctx, dir, name, args...)
+	}
+	if r.containerExit == 125 {
+		return nil, []byte("Error: configure storage: 'overlay' is not supported over overlayfs"), 125, nil
+	}
+	return []byte("Invariant Inv_Test is violated.\n3 distinct states found"), nil, r.containerExit, nil
+}
+
+func TestRunnerVerifyFallback_Adversarial(t *testing.T) {
+	root := t.TempDir()
+	for _, path := range []string{tlcrunner.JarRelPath, tlcrunner.GeneratedRelDir + "/Model.tla", tlcrunner.GeneratedRelDir + "/Model.cfg"} {
+		if err := writeFile(filepath.Join(root, path), "fixture"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name, mode, paths, wantCalls string
+		containerExit, wantCode      int
+		pinned                       bool
+	}{
+		{"nested overlay", "", "podman java", "podman java", 125, 0, false},
+		{"auto preference", " AUTO ", "podman docker java", "podman docker java", 125, 0, false},
+		{"docker unavailable", "auto", "docker java", "docker java", 125, 0, false},
+		{"missing java", "", "podman", "podman", 125, 125, false},
+		{"forced container", "container", "podman java", "podman", 125, 125, false},
+		{"forced podman", "podman", "podman java", "podman", 125, 125, false},
+		{"forced docker", "docker", "docker java", "docker", 125, 125, false},
+		{"explicit runtime", "", "podman java", "podman", 125, 125, true},
+		{"TLC counterexample", "", "podman docker java", "podman", 12, 12, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(tlcrunner.RuntimeEnv, tc.mode)
+			rec := &launchRecorder{containerExit: tc.containerExit}
+			rec.look = map[string]string{}
+			for _, name := range strings.Fields(tc.paths) {
+				rec.look[name] = name
+			}
+			runner := tlcrunner.Runner{RepoRoot: root, Cmd: rec}
+			if tc.pinned {
+				runner.Runtime = tlcrunner.ContainerRuntime{Name: "podman", Path: "podman"}
+			}
+			got, err := runner.Verify(t.Context(), tlcrunner.ModelArtifact{Name: "Model"})
+			if err != nil || got.ExitCode != tc.wantCode || strings.Join(rec.calls, " ") != tc.wantCalls {
+				t.Fatalf("calls=%v result=%+v err=%v, want %q exit %d", rec.calls, got, err, tc.wantCalls, tc.wantCode)
+			}
+			switch tc.wantCode {
+			case 0:
+				if !rec.metaOK || rec.args[3] != filepath.Join(root, tlcrunner.JarRelPath) || got.DistinctStates != 1234 {
+					t.Fatalf("invalid local verification: %v %+v", rec.args, got)
+				}
+			case 12:
+				if got.DistinctStates != 3 || !strings.Contains(got.Stdout, "Invariant Inv_Test is violated") {
+					t.Fatalf("lost TLC counterexample: %+v", got)
+				}
+			case 125:
+				if !strings.Contains(got.Stderr, "configure storage") {
+					t.Fatalf("lost container diagnostic: %+v", got)
+				}
+			}
+		})
+	}
+}

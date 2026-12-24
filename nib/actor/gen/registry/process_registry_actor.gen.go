@@ -55,6 +55,21 @@ func CheckInvariants(ctrl RegistryCtrl) error {
 	}) && (!((ctrl.DrainActive && (ctrl.DrainOwner != "none")) && (ctrl.OwnerActiveGen[ctrl.DrainOwner] > 0)) || (ctrl.DrainGen > ctrl.OwnerActiveGen[ctrl.DrainOwner]))) && (!((ctrl.DrainActive && (ctrl.DrainOwner != "none")) && (ctrl.OwnerPendingGen[ctrl.DrainOwner] > 0)) || (ctrl.DrainGen >= ctrl.OwnerPendingGen[ctrl.DrainOwner]))) && (!(!(ctrl.DrainActive)) || ((ctrl.DrainOwner == "none") && (ctrl.DrainGen == 0)))) && (!(ctrl.DrainOwner == "none") || (ctrl.DrainGen == 0))) && (!(ctrl.DrainGen == 0) || (ctrl.DrainOwner == "none"))) {
 		return errors.New("ProcessRegistryActor: invariant Inv_NoSupersededPendingOrDrain violated")
 	}
+	if !(actorrt.MapForAll(ctrl.WorkerStatus, func(worker string, status string) bool {
+		return (!(status == "NONE") || (ctrl.WorkerSlots[worker] == 0))
+	}) && actorrt.MapForAll(ctrl.ClaimHeld, func(key string, held bool) bool {
+		return (!(held) || (actorrt.MapGetDefault(ctrl.WorkerStatus, actorrt.MapGetDefault(ctrl.ClaimWorker, key, "none"), "NONE") != "NONE"))
+	})) {
+		return errors.New("ProcessRegistryActor: invariant Inv_NoLiveLeaseOnArchivedWorker violated")
+	}
+	if !((!(ctrl.IdleShutdownRetired)) && actorrt.MapForAll(ctrl.WorkerShuttingDown, func(worker string, shuttingDown bool) bool {
+		return (!(shuttingDown && (ctrl.WorkerSlots[worker] == 0)) || (actorrt.MapGetDefault(ctrl.WorkerStatus, worker, "NONE") != "DEAD"))
+	})) {
+		return errors.New("ProcessRegistryActor: invariant Inv_ShutdownIdleNeverDead violated")
+	}
+	if !(actorrt.MapForAll(ctrl.WorkerShuttingDown, func(worker string, shuttingDown bool) bool { return (!(shuttingDown) || (ctrl.WorkerTainted[worker])) })) {
+		return errors.New("ProcessRegistryActor: invariant Inv_ShutdownTainted violated")
+	}
 	return nil
 }
 
@@ -66,6 +81,7 @@ func cloneRegistryCtrl(in RegistryCtrl) RegistryCtrl {
 	out.WorkerMaxSlots = maps.Clone(in.WorkerMaxSlots)
 	out.WorkerSlots = maps.Clone(in.WorkerSlots)
 	out.ProbeNonce = maps.Clone(in.ProbeNonce)
+	out.WorkerShuttingDown = maps.Clone(in.WorkerShuttingDown)
 	out.WorkerTainted = maps.Clone(in.WorkerTainted)
 	out.ReadyWorkers = slices.Clone(in.ReadyWorkers)
 	out.SuspectWorkers = slices.Clone(in.SuspectWorkers)
@@ -188,48 +204,46 @@ func (a *ProcessRegistryActor) RegisterProcess(ctx context.Context, req *regtype
 	outcome := sfOut1
 	switch outcome {
 	case RegisterAccepted:
-		nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, req.ProcessID, "HEALTHY")
-		dirty = true
-		nextCtrl.WorkerMaxSlots = actorrt.MapSet(nextCtrl.WorkerMaxSlots, req.ProcessID, req.MaxConcurrency)
-		dirty = true
-		nextCtrl.WorkerSlots = actorrt.MapSet(nextCtrl.WorkerSlots, req.ProcessID, 0)
-		dirty = true
-		nextCtrl.ProbeNonce = actorrt.MapSet(nextCtrl.ProbeNonce, req.ProcessID, 0)
-		dirty = true
-		if 0 < req.MaxConcurrency {
-			nextCtrl.ReadyWorkers = actorrt.SetInsert(nextCtrl.ReadyWorkers, req.ProcessID)
-			dirty = true
-		}
-		if req.MaxConcurrency <= 0 {
-			nextCtrl.ReadyWorkers = actorrt.SetRemove(nextCtrl.ReadyWorkers, req.ProcessID)
-			dirty = true
-		}
-		nextCtrl.SuspectWorkers = actorrt.SetRemove(nextCtrl.SuspectWorkers, req.ProcessID)
-		dirty = true
-	case RegisterRefreshed:
-		nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, req.ProcessID, "HEALTHY")
-		dirty = true
-		if nextCtrl.WorkerSlots[req.ProcessID] <= req.MaxConcurrency {
-			if 0 < req.MaxConcurrency {
-				nextCtrl.WorkerMaxSlots = actorrt.MapSet(nextCtrl.WorkerMaxSlots, req.ProcessID, req.MaxConcurrency)
-				dirty = true
+		sfBool1 := req.MaxConcurrency > 0
+		if sfBool1 {
+			sfBool2 := nextCtrl.WorkerMaxSlots[req.ProcessID] == 0
+			if !sfBool2 {
+				sfBool2 = nextCtrl.WorkerStatus[req.ProcessID] == "DEAD"
 			}
+			sfBool1 = sfBool2
 		}
-		if 0 < req.MaxConcurrency {
+		if sfBool1 {
+			nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, req.ProcessID, "HEALTHY")
+			dirty = true
+			nextCtrl.WorkerMaxSlots = actorrt.MapSet(nextCtrl.WorkerMaxSlots, req.ProcessID, req.MaxConcurrency)
+			dirty = true
+			nextCtrl.WorkerSlots = actorrt.MapSet(nextCtrl.WorkerSlots, req.ProcessID, 0)
+			dirty = true
 			nextCtrl.ReadyWorkers = actorrt.SetInsert(nextCtrl.ReadyWorkers, req.ProcessID)
 			dirty = true
+			nextCtrl.SuspectWorkers = actorrt.SetRemove(nextCtrl.SuspectWorkers, req.ProcessID)
+			dirty = true
 		}
-		nextCtrl.SuspectWorkers = actorrt.SetRemove(nextCtrl.SuspectWorkers, req.ProcessID)
-		dirty = true
+	case RegisterRefreshed:
+		sfBool3 := nextCtrl.WorkerMaxSlots[req.ProcessID] > 0
+		if sfBool3 {
+			sfBool3 = req.MaxConcurrency > 0
+		}
+		sfBool4 := sfBool3
+		if sfBool4 {
+			sfBool4 = nextCtrl.WorkerStatus[req.ProcessID] != "DEAD"
+		}
+		if sfBool4 {
+			nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, req.ProcessID, "HEALTHY")
+			dirty = true
+			nextCtrl.WorkerMaxSlots = actorrt.MapSet(nextCtrl.WorkerMaxSlots, req.ProcessID, req.MaxConcurrency)
+			dirty = true
+			nextCtrl.ReadyWorkers = actorrt.SetInsert(nextCtrl.ReadyWorkers, req.ProcessID)
+			dirty = true
+			nextCtrl.SuspectWorkers = actorrt.SetRemove(nextCtrl.SuspectWorkers, req.ProcessID)
+			dirty = true
+		}
 	case RegisterDeadRejected:
-		nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, req.ProcessID, "DEAD")
-		dirty = true
-		nextCtrl.WorkerSlots = actorrt.MapSet(nextCtrl.WorkerSlots, req.ProcessID, 0)
-		dirty = true
-		nextCtrl.ReadyWorkers = actorrt.SetRemove(nextCtrl.ReadyWorkers, req.ProcessID)
-		dirty = true
-		nextCtrl.SuspectWorkers = actorrt.SetRemove(nextCtrl.SuspectWorkers, req.ProcessID)
-		dirty = true
 	}
 	if dirty {
 		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
@@ -278,7 +292,11 @@ func (a *ProcessRegistryActor) Heartbeat(ctx context.Context, req *regtypes.Hear
 	outcome := sfOut2
 	switch outcome {
 	case HeartbeatAccepted:
-		if 0 < nextCtrl.WorkerMaxSlots[req.ProcessID] {
+		sfBool1 := 0 < nextCtrl.WorkerMaxSlots[req.ProcessID]
+		if sfBool1 {
+			sfBool1 = nextCtrl.WorkerStatus[req.ProcessID] != "DEAD"
+		}
+		if sfBool1 {
 			nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, req.ProcessID, "HEALTHY")
 			dirty = true
 			nextCtrl.ProbeNonce = actorrt.MapSet(nextCtrl.ProbeNonce, req.ProcessID, nextCtrl.ProbeNonce[req.ProcessID]+1)
@@ -289,14 +307,6 @@ func (a *ProcessRegistryActor) Heartbeat(ctx context.Context, req *regtypes.Hear
 			dirty = true
 		}
 	case HeartbeatDead:
-		nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, req.ProcessID, "DEAD")
-		dirty = true
-		nextCtrl.WorkerSlots = actorrt.MapSet(nextCtrl.WorkerSlots, req.ProcessID, 0)
-		dirty = true
-		nextCtrl.ReadyWorkers = actorrt.SetRemove(nextCtrl.ReadyWorkers, req.ProcessID)
-		dirty = true
-		nextCtrl.SuspectWorkers = actorrt.SetRemove(nextCtrl.SuspectWorkers, req.ProcessID)
-		dirty = true
 	}
 	if dirty {
 		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
@@ -345,7 +355,7 @@ func (a *ProcessRegistryActor) ReportSuspect(ctx context.Context, req *regtypes.
 	proj := sfOut3
 	switch proj.Outcome {
 	case regtypes.SuspectMarked:
-		if 0 < nextCtrl.WorkerMaxSlots[proj.WorkerID] {
+		if nextCtrl.WorkerStatus[proj.WorkerID] == "HEALTHY" {
 			nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, proj.WorkerID, "SUSPECT")
 			dirty = true
 			nextCtrl.ProbeNonce = actorrt.MapSet(nextCtrl.ProbeNonce, proj.WorkerID, nextCtrl.ProbeNonce[proj.WorkerID]+1)
@@ -356,8 +366,6 @@ func (a *ProcessRegistryActor) ReportSuspect(ctx context.Context, req *regtypes.
 			dirty = true
 		}
 	case regtypes.SuspectIgnored:
-		nextCtrl.ReadyWorkers = actorrt.SetRemove(nextCtrl.ReadyWorkers, proj.WorkerID)
-		dirty = true
 	}
 	sfBool1 := proj.DrainCleared
 	if sfBool1 {
@@ -422,10 +430,13 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 	nextDom = sfDom4
 	dirty = true
 	proj := sfOut4
+	canAssign := actorrt.SetHas(nextCtrl.ReadyWorkers, proj.WorkerID) && !nextCtrl.WorkerShuttingDown[proj.WorkerID] && nextCtrl.WorkerSlots[proj.WorkerID] < nextCtrl.WorkerMaxSlots[proj.WorkerID] && (nextCtrl.ClaimWorker[req.LeaseKey] == "none" || nextCtrl.ClaimWorker[req.LeaseKey] == "")
 	switch proj.Outcome() {
 	case regtypes.ClaimGranted:
-		if actorrt.SetLen(nextCtrl.ReadyWorkers) > 0 {
-			workerID := actorrt.SetPeek(nextCtrl.ReadyWorkers)
+		if canAssign {
+			workerID := proj.WorkerID
+			nextCtrl.WorkerSlots = actorrt.MapSet(nextCtrl.WorkerSlots, workerID, nextCtrl.WorkerSlots[workerID]+1)
+			dirty = true
 			nextCtrl.ClaimHeld = actorrt.MapSet(nextCtrl.ClaimHeld, req.LeaseKey, true)
 			dirty = true
 			nextCtrl.ClaimWorker = actorrt.MapSet(nextCtrl.ClaimWorker, req.LeaseKey, workerID)
@@ -480,10 +491,12 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 		}
 		sfBool7 := sfBool6
 		if sfBool7 {
-			sfBool7 = actorrt.SetLen(nextCtrl.ReadyWorkers) > 0
+			sfBool7 = canAssign
 		}
 		if sfBool7 {
-			workerID := actorrt.SetPeek(nextCtrl.ReadyWorkers)
+			workerID := proj.WorkerID
+			nextCtrl.WorkerSlots = actorrt.MapSet(nextCtrl.WorkerSlots, workerID, nextCtrl.WorkerSlots[workerID]+1)
+			dirty = true
 			nextCtrl.ClaimHeld = actorrt.MapSet(nextCtrl.ClaimHeld, req.LeaseKey, true)
 			dirty = true
 			nextCtrl.ClaimWorker = actorrt.MapSet(nextCtrl.ClaimWorker, req.LeaseKey, workerID)
@@ -710,8 +723,10 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 				dirty = true
 			}
 		} else {
-			if actorrt.SetLen(nextCtrl.ReadyWorkers) > 0 {
-				workerID := actorrt.SetPeek(nextCtrl.ReadyWorkers)
+			if canAssign {
+				workerID := proj.WorkerID
+				nextCtrl.WorkerSlots = actorrt.MapSet(nextCtrl.WorkerSlots, workerID, nextCtrl.WorkerSlots[workerID]+1)
+				dirty = true
 				nextCtrl.ClaimHeld = actorrt.MapSet(nextCtrl.ClaimHeld, req.LeaseKey, true)
 				dirty = true
 				nextCtrl.ClaimWorker = actorrt.MapSet(nextCtrl.ClaimWorker, req.LeaseKey, workerID)
@@ -1401,17 +1416,26 @@ func (a *ProcessRegistryActor) ReleaseSlot(ctx context.Context, req *regtypes.Re
 	nextDom = sfDom5
 	dirty = true
 	proj := sfOut5
+	sfBool1 := nextCtrl.ClaimHeld[req.LeaseKey]
+	if sfBool1 {
+		sfBool1 = nextCtrl.WorkerSlots[nextCtrl.ClaimWorker[req.LeaseKey]] > 0
+	}
+	if sfBool1 {
+		workerID := nextCtrl.ClaimWorker[req.LeaseKey]
+		nextCtrl.WorkerSlots = actorrt.MapSet(nextCtrl.WorkerSlots, workerID, nextCtrl.WorkerSlots[workerID]-1)
+		dirty = true
+	}
 	switch proj.Outcome {
 	case regtypes.ReleaseFreed:
 		nextCtrl.ClaimHeld = actorrt.MapDelete(nextCtrl.ClaimHeld, req.LeaseKey, false)
 		dirty = true
 		nextCtrl.ClaimWorker = actorrt.MapDelete(nextCtrl.ClaimWorker, req.LeaseKey, "none")
 		dirty = true
-		sfBool1 := proj.OwnerKey != ""
-		if sfBool1 {
-			sfBool1 = proj.RemainingActiveGen < nextCtrl.OwnerActiveGen[proj.OwnerKey]
+		sfBool2 := proj.OwnerKey != ""
+		if sfBool2 {
+			sfBool2 = proj.RemainingActiveGen < nextCtrl.OwnerActiveGen[proj.OwnerKey]
 		}
-		if sfBool1 {
+		if sfBool2 {
 			if proj.RemainingActiveGen == 0 {
 				nextCtrl.OwnerActiveGen = actorrt.MapDelete(nextCtrl.OwnerActiveGen, proj.OwnerKey, 0)
 				dirty = true
@@ -1421,11 +1445,11 @@ func (a *ProcessRegistryActor) ReleaseSlot(ctx context.Context, req *regtypes.Re
 			}
 		}
 	case regtypes.ReleaseReservation:
-		sfBool2 := prevCtrl.DrainActive
-		if sfBool2 {
-			sfBool2 = prevCtrl.DrainHolder == req.LeaseKey
+		sfBool3 := prevCtrl.DrainActive
+		if sfBool3 {
+			sfBool3 = prevCtrl.DrainHolder == req.LeaseKey
 		}
-		if sfBool2 {
+		if sfBool3 {
 			nextCtrl.DrainPhase = "IDLE"
 			dirty = true
 			nextCtrl.DrainActive = false
@@ -1441,19 +1465,21 @@ func (a *ProcessRegistryActor) ReleaseSlot(ctx context.Context, req *regtypes.Re
 		}
 		nextCtrl.ClaimHeld = actorrt.MapDelete(nextCtrl.ClaimHeld, req.LeaseKey, false)
 		dirty = true
-		sfBool3 := proj.OwnerKey != ""
-		if sfBool3 {
-			sfBool3 = proj.RemainingPendingGen < nextCtrl.OwnerPendingGen[proj.OwnerKey]
-		}
-		sfBool4 := sfBool3
+		nextCtrl.ClaimWorker = actorrt.MapDelete(nextCtrl.ClaimWorker, req.LeaseKey, "none")
+		dirty = true
+		sfBool4 := proj.OwnerKey != ""
 		if sfBool4 {
-			sfBool5 := proj.RemainingPendingGen == 0
-			if !sfBool5 {
-				sfBool5 = proj.RemainingPendingGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
+			sfBool4 = proj.RemainingPendingGen < nextCtrl.OwnerPendingGen[proj.OwnerKey]
+		}
+		sfBool5 := sfBool4
+		if sfBool5 {
+			sfBool6 := proj.RemainingPendingGen == 0
+			if !sfBool6 {
+				sfBool6 = proj.RemainingPendingGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
 			}
-			sfBool4 = sfBool5
+			sfBool5 = sfBool6
 		}
-		if sfBool4 {
+		if sfBool5 {
 			if proj.RemainingPendingGen == 0 {
 				nextCtrl.OwnerPendingGen = actorrt.MapDelete(nextCtrl.OwnerPendingGen, proj.OwnerKey, 0)
 				dirty = true
@@ -1461,15 +1487,15 @@ func (a *ProcessRegistryActor) ReleaseSlot(ctx context.Context, req *regtypes.Re
 				nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, proj.OwnerKey, proj.RemainingPendingGen)
 				dirty = true
 			}
-			sfBool6 := nextCtrl.DrainActive
-			if sfBool6 {
-				sfBool6 = nextCtrl.DrainOwner == proj.OwnerKey
-			}
-			sfBool7 := sfBool6
+			sfBool7 := nextCtrl.DrainActive
 			if sfBool7 {
-				sfBool7 = nextCtrl.DrainGen > proj.RemainingPendingGen
+				sfBool7 = nextCtrl.DrainOwner == proj.OwnerKey
 			}
-			if sfBool7 {
+			sfBool8 := sfBool7
+			if sfBool8 {
+				sfBool8 = nextCtrl.DrainGen > proj.RemainingPendingGen
+			}
+			if sfBool8 {
 				nextCtrl.DrainPhase = "IDLE"
 				dirty = true
 				nextCtrl.DrainActive = false
@@ -1485,19 +1511,23 @@ func (a *ProcessRegistryActor) ReleaseSlot(ctx context.Context, req *regtypes.Re
 			}
 		}
 	case regtypes.ReleaseReservationRetargeted:
-		sfBool8 := proj.OwnerKey != ""
-		if sfBool8 {
-			sfBool8 = proj.RemainingPendingGen < nextCtrl.OwnerPendingGen[proj.OwnerKey]
-		}
-		sfBool9 := sfBool8
+		nextCtrl.ClaimHeld = actorrt.MapDelete(nextCtrl.ClaimHeld, req.LeaseKey, false)
+		dirty = true
+		nextCtrl.ClaimWorker = actorrt.MapDelete(nextCtrl.ClaimWorker, req.LeaseKey, "none")
+		dirty = true
+		sfBool9 := proj.OwnerKey != ""
 		if sfBool9 {
-			sfBool10 := proj.RemainingPendingGen == 0
-			if !sfBool10 {
-				sfBool10 = proj.RemainingPendingGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
+			sfBool9 = proj.RemainingPendingGen < nextCtrl.OwnerPendingGen[proj.OwnerKey]
+		}
+		sfBool10 := sfBool9
+		if sfBool10 {
+			sfBool11 := proj.RemainingPendingGen == 0
+			if !sfBool11 {
+				sfBool11 = proj.RemainingPendingGen > nextCtrl.OwnerActiveGen[proj.OwnerKey]
 			}
-			sfBool9 = sfBool10
+			sfBool10 = sfBool11
 		}
-		if sfBool9 {
+		if sfBool10 {
 			if proj.RemainingPendingGen == 0 {
 				nextCtrl.OwnerPendingGen = actorrt.MapDelete(nextCtrl.OwnerPendingGen, proj.OwnerKey, 0)
 				dirty = true
@@ -1506,36 +1536,36 @@ func (a *ProcessRegistryActor) ReleaseSlot(ctx context.Context, req *regtypes.Re
 				dirty = true
 			}
 		}
-		sfBool11 := proj.DrainHolderKey != ""
-		if sfBool11 {
-			sfBool11 = !(nextCtrl.ClaimHeld[proj.DrainHolderKey])
+		sfBool12 := proj.DrainHolderKey != ""
+		if sfBool12 {
+			sfBool12 = !(nextCtrl.ClaimHeld[proj.DrainHolderKey])
 		}
-		if sfBool11 {
-			sfBool12 := proj.DrainHolderOwner != ""
-			if sfBool12 {
-				sfBool12 = proj.DrainHolderGen > 0
+		if sfBool12 {
+			sfBool13 := proj.DrainHolderOwner != ""
+			if sfBool13 {
+				sfBool13 = proj.DrainHolderGen > 0
 			}
-			if sfBool12 {
-				sfBool13 := proj.DrainHolderGen > nextCtrl.OwnerActiveGen[proj.DrainHolderOwner]
-				if sfBool13 {
-					sfBool13 = proj.DrainHolderGen >= nextCtrl.OwnerPendingGen[proj.DrainHolderOwner]
+			if sfBool13 {
+				sfBool14 := proj.DrainHolderGen > nextCtrl.OwnerActiveGen[proj.DrainHolderOwner]
+				if sfBool14 {
+					sfBool14 = proj.DrainHolderGen >= nextCtrl.OwnerPendingGen[proj.DrainHolderOwner]
 				}
-				if sfBool13 {
+				if sfBool14 {
 					nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, proj.DrainHolderOwner, proj.DrainHolderGen)
 					dirty = true
-					sfBool14 := !(nextCtrl.DrainActive)
-					if !sfBool14 {
-						sfBool14 = nextCtrl.DrainHolder != proj.DrainHolderKey
-					}
-					sfBool15 := sfBool14
+					sfBool15 := !(nextCtrl.DrainActive)
 					if !sfBool15 {
-						sfBool15 = nextCtrl.DrainOwner != proj.DrainHolderOwner
+						sfBool15 = nextCtrl.DrainHolder != proj.DrainHolderKey
 					}
 					sfBool16 := sfBool15
 					if !sfBool16 {
-						sfBool16 = nextCtrl.DrainGen != proj.DrainHolderGen
+						sfBool16 = nextCtrl.DrainOwner != proj.DrainHolderOwner
 					}
-					if sfBool16 {
+					sfBool17 := sfBool16
+					if !sfBool17 {
+						sfBool17 = nextCtrl.DrainGen != proj.DrainHolderGen
+					}
+					if sfBool17 {
 						nextCtrl.DrainPhase = "RESERVED"
 						dirty = true
 						nextCtrl.DrainActive = true
@@ -1560,33 +1590,33 @@ func (a *ProcessRegistryActor) ReleaseSlot(ctx context.Context, req *regtypes.Re
 							return nil, reminderErr
 						}
 						a.turnMu.Lock()
-						env17, err := a.loadEnvelope(ctx)
+						env18, err := a.loadEnvelope(ctx)
 						if err != nil {
 							a.turnMu.Unlock()
 							return nil, err
 						}
-						prevCtrl = env17.Control
+						prevCtrl = env18.Control
 						nextCtrl = cloneRegistryCtrl(prevCtrl)
-						nextDom = env17.Domain
-						nextOutbox = env17.Outbox
-						nextOutboxSeq = env17.NextOutboxSeq
+						nextDom = env18.Domain
+						nextOutbox = env18.Outbox
+						nextOutboxSeq = env18.NextOutboxSeq
 						dirty = false
 					}
 				}
 			} else {
-				sfBool18 := !(prevCtrl.DrainActive)
-				if !sfBool18 {
-					sfBool18 = prevCtrl.DrainHolder != proj.DrainHolderKey
-				}
-				sfBool19 := sfBool18
+				sfBool19 := !(prevCtrl.DrainActive)
 				if !sfBool19 {
-					sfBool19 = prevCtrl.DrainOwner != "none"
+					sfBool19 = prevCtrl.DrainHolder != proj.DrainHolderKey
 				}
 				sfBool20 := sfBool19
 				if !sfBool20 {
-					sfBool20 = prevCtrl.DrainGen != 0
+					sfBool20 = prevCtrl.DrainOwner != "none"
 				}
-				if sfBool20 {
+				sfBool21 := sfBool20
+				if !sfBool21 {
+					sfBool21 = prevCtrl.DrainGen != 0
+				}
+				if sfBool21 {
 					nextCtrl.DrainPhase = "RESERVED"
 					dirty = true
 					nextCtrl.DrainActive = true
@@ -1611,16 +1641,16 @@ func (a *ProcessRegistryActor) ReleaseSlot(ctx context.Context, req *regtypes.Re
 						return nil, reminderErr
 					}
 					a.turnMu.Lock()
-					env21, err := a.loadEnvelope(ctx)
+					env22, err := a.loadEnvelope(ctx)
 					if err != nil {
 						a.turnMu.Unlock()
 						return nil, err
 					}
-					prevCtrl = env21.Control
+					prevCtrl = env22.Control
 					nextCtrl = cloneRegistryCtrl(prevCtrl)
-					nextDom = env21.Domain
-					nextOutbox = env21.Outbox
-					nextOutboxSeq = env21.NextOutboxSeq
+					nextDom = env22.Domain
+					nextOutbox = env22.Outbox
+					nextOutboxSeq = env22.NextOutboxSeq
 					dirty = false
 				}
 			}
@@ -1630,11 +1660,11 @@ func (a *ProcessRegistryActor) ReleaseSlot(ctx context.Context, req *regtypes.Re
 		dirty = true
 		nextCtrl.ClaimWorker = actorrt.MapDelete(nextCtrl.ClaimWorker, req.LeaseKey, "none")
 		dirty = true
-		sfBool22 := proj.OwnerKey != ""
-		if sfBool22 {
-			sfBool22 = proj.RemainingActiveGen < nextCtrl.OwnerActiveGen[proj.OwnerKey]
+		sfBool23 := proj.OwnerKey != ""
+		if sfBool23 {
+			sfBool23 = proj.RemainingActiveGen < nextCtrl.OwnerActiveGen[proj.OwnerKey]
 		}
-		if sfBool22 {
+		if sfBool23 {
 			if proj.RemainingActiveGen == 0 {
 				nextCtrl.OwnerActiveGen = actorrt.MapDelete(nextCtrl.OwnerActiveGen, proj.OwnerKey, 0)
 				dirty = true
@@ -1646,6 +1676,8 @@ func (a *ProcessRegistryActor) ReleaseSlot(ctx context.Context, req *regtypes.Re
 	case regtypes.ReleaseAlreadyEmpty:
 		if req.LeaseKey != "" {
 			nextCtrl.ClaimHeld = actorrt.MapDelete(nextCtrl.ClaimHeld, req.LeaseKey, false)
+			dirty = true
+			nextCtrl.ClaimWorker = actorrt.MapDelete(nextCtrl.ClaimWorker, req.LeaseKey, "none")
 			dirty = true
 		}
 	}
@@ -1696,18 +1728,28 @@ func (a *ProcessRegistryActor) UpdateTaints(ctx context.Context, req *regtypes.U
 	proj := sfOut6
 	switch proj.Outcome {
 	case regtypes.TaintsApplied:
-		nextCtrl.WorkerTainted = actorrt.MapSet(nextCtrl.WorkerTainted, req.ProcessID, true)
-		dirty = true
+		sfBool1 := nextCtrl.WorkerStatus[req.ProcessID] == "HEALTHY"
+		if !sfBool1 {
+			sfBool1 = nextCtrl.WorkerStatus[req.ProcessID] == "SUSPECT"
+		}
+		if sfBool1 {
+			nextCtrl.WorkerTainted = actorrt.MapSet(nextCtrl.WorkerTainted, req.ProcessID, true)
+			dirty = true
+			nextCtrl.WorkerShuttingDown = actorrt.MapSet(nextCtrl.WorkerShuttingDown, req.ProcessID, proj.ShuttingDown)
+			dirty = true
+		}
 	case regtypes.TaintsCleared:
-		nextCtrl.WorkerTainted = actorrt.MapSet(nextCtrl.WorkerTainted, req.ProcessID, false)
+		nextCtrl.WorkerTainted = actorrt.MapDelete(nextCtrl.WorkerTainted, req.ProcessID, false)
+		dirty = true
+		nextCtrl.WorkerShuttingDown = actorrt.MapDelete(nextCtrl.WorkerShuttingDown, req.ProcessID, false)
 		dirty = true
 	case regtypes.TaintsUnchanged:
 	}
-	sfBool1 := proj.DrainCleared
-	if sfBool1 {
-		sfBool1 = prevCtrl.DrainActive
+	sfBool2 := proj.DrainCleared
+	if sfBool2 {
+		sfBool2 = prevCtrl.DrainActive
 	}
-	if sfBool1 {
+	if sfBool2 {
 		nextCtrl.DrainPhase = "IDLE"
 		dirty = true
 		nextCtrl.DrainActive = false
@@ -1721,21 +1763,21 @@ func (a *ProcessRegistryActor) UpdateTaints(ctx context.Context, req *regtypes.U
 		nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
 		dirty = true
 	} else {
-		sfBool2 := proj.DrainHolderKey != ""
-		if sfBool2 {
-			sfBool2 = !(nextCtrl.ClaimHeld[proj.DrainHolderKey])
+		sfBool3 := proj.DrainHolderKey != ""
+		if sfBool3 {
+			sfBool3 = !(nextCtrl.ClaimHeld[proj.DrainHolderKey])
 		}
-		if sfBool2 {
-			sfBool3 := proj.DrainHolderOwner != ""
-			if sfBool3 {
-				sfBool3 = proj.DrainHolderGen > 0
+		if sfBool3 {
+			sfBool4 := proj.DrainHolderOwner != ""
+			if sfBool4 {
+				sfBool4 = proj.DrainHolderGen > 0
 			}
-			if sfBool3 {
-				sfBool4 := proj.DrainHolderGen > nextCtrl.OwnerActiveGen[proj.DrainHolderOwner]
-				if sfBool4 {
-					sfBool4 = proj.DrainHolderGen >= nextCtrl.OwnerPendingGen[proj.DrainHolderOwner]
+			if sfBool4 {
+				sfBool5 := proj.DrainHolderGen > nextCtrl.OwnerActiveGen[proj.DrainHolderOwner]
+				if sfBool5 {
+					sfBool5 = proj.DrainHolderGen >= nextCtrl.OwnerPendingGen[proj.DrainHolderOwner]
 				}
-				if sfBool4 {
+				if sfBool5 {
 					nextCtrl.OwnerPendingGen = actorrt.MapSet(nextCtrl.OwnerPendingGen, proj.DrainHolderOwner, proj.DrainHolderGen)
 					dirty = true
 					nextCtrl.DrainPhase = "RESERVED"
@@ -1765,11 +1807,11 @@ func (a *ProcessRegistryActor) UpdateTaints(ctx context.Context, req *regtypes.U
 				nextCtrl.DrainEpoch = nextCtrl.DrainEpoch + 1
 				dirty = true
 			}
-			sfBool5 := nextCtrl.DrainActive
-			if sfBool5 {
-				sfBool5 = !(nextCtrl.ClaimHeld[nextCtrl.DrainHolder])
+			sfBool6 := nextCtrl.DrainActive
+			if sfBool6 {
+				sfBool6 = !(nextCtrl.ClaimHeld[nextCtrl.DrainHolder])
 			}
-			if sfBool5 {
+			if sfBool6 {
 				if dirty {
 					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 						a.turnMu.Unlock()
@@ -1782,16 +1824,16 @@ func (a *ProcessRegistryActor) UpdateTaints(ctx context.Context, req *regtypes.U
 					return nil, reminderErr
 				}
 				a.turnMu.Lock()
-				env6, err := a.loadEnvelope(ctx)
+				env7, err := a.loadEnvelope(ctx)
 				if err != nil {
 					a.turnMu.Unlock()
 					return nil, err
 				}
-				prevCtrl = env6.Control
+				prevCtrl = env7.Control
 				nextCtrl = cloneRegistryCtrl(prevCtrl)
-				nextDom = env6.Domain
-				nextOutbox = env6.Outbox
-				nextOutboxSeq = env6.NextOutboxSeq
+				nextDom = env7.Domain
+				nextOutbox = env7.Outbox
+				nextOutboxSeq = env7.NextOutboxSeq
 				dirty = false
 			}
 		}
@@ -1808,6 +1850,101 @@ func (a *ProcessRegistryActor) UpdateTaints(ctx context.Context, req *regtypes.U
 		return nil, err
 	}
 	return sfResp6, nil
+}
+
+// ArchiveShutdownWorker handles one ArchiveShutdownWorker turn on this actor instance.
+func (a *ProcessRegistryActor) ArchiveShutdownWorker(ctx context.Context, req *regtypes.ArchiveShutdownWorkerReq) (*regtypes.ArchiveShutdownWorkerResp, error) {
+	if req == nil {
+		return nil, errors.New("ProcessRegistryActor: ArchiveShutdownWorker request is nil")
+	}
+	a.turnMu.Lock()
+	sm := a.GetStateManager()
+	env0, err := a.loadEnvelope(ctx)
+	if err != nil {
+		a.turnMu.Unlock()
+		return nil, err
+	}
+	prevCtrl := env0.Control
+	nextCtrl := cloneRegistryCtrl(prevCtrl)
+	nextDom := env0.Domain
+	nextOutbox := env0.Outbox
+	nextOutboxSeq := env0.NextOutboxSeq
+	dirty := false
+	sfDomIn7, sfCloneErr7 := actorrt.CloneDomain(nextDom)
+	if sfCloneErr7 != nil {
+		a.turnMu.Unlock()
+		return nil, sfCloneErr7
+	}
+	sfDom7, sfOut7, sfResp7, sfErr7 := a.logic.ArchiveShutdownWorker(prevCtrl, sfDomIn7, req)
+	if sfErr7 != nil {
+		a.turnMu.Unlock()
+		return nil, sfErr7
+	}
+	nextDom = sfDom7
+	dirty = true
+	proj := sfOut7
+	switch proj.Outcome {
+	case regtypes.ArchiveRemoved:
+		sfBool1 := nextCtrl.WorkerShuttingDown[req.ProcessID]
+		if sfBool1 {
+			sfBool1 = nextCtrl.WorkerSlots[req.ProcessID] == 0
+		}
+		sfBool2 := sfBool1
+		if sfBool2 {
+			sfBool3 := nextCtrl.WorkerStatus[req.ProcessID] == "HEALTHY"
+			if !sfBool3 {
+				sfBool3 = nextCtrl.WorkerStatus[req.ProcessID] == "SUSPECT"
+			}
+			sfBool2 = sfBool3
+		}
+		if sfBool2 {
+			nextCtrl.WorkerStatus = actorrt.MapDelete(nextCtrl.WorkerStatus, req.ProcessID, "NONE")
+			dirty = true
+			nextCtrl.WorkerMaxSlots = actorrt.MapDelete(nextCtrl.WorkerMaxSlots, req.ProcessID, 0)
+			dirty = true
+			nextCtrl.WorkerSlots = actorrt.MapDelete(nextCtrl.WorkerSlots, req.ProcessID, 0)
+			dirty = true
+			nextCtrl.WorkerTainted = actorrt.MapDelete(nextCtrl.WorkerTainted, req.ProcessID, false)
+			dirty = true
+			nextCtrl.WorkerShuttingDown = actorrt.MapDelete(nextCtrl.WorkerShuttingDown, req.ProcessID, false)
+			dirty = true
+			nextCtrl.ReadyWorkers = actorrt.SetRemove(nextCtrl.ReadyWorkers, req.ProcessID)
+			dirty = true
+			nextCtrl.SuspectWorkers = actorrt.SetRemove(nextCtrl.SuspectWorkers, req.ProcessID)
+			dirty = true
+		}
+		sfBool4 := proj.DrainCleared
+		if sfBool4 {
+			sfBool4 = prevCtrl.DrainActive
+		}
+		if sfBool4 {
+			nextCtrl.DrainPhase = "IDLE"
+			dirty = true
+			nextCtrl.DrainActive = false
+			dirty = true
+			nextCtrl.DrainHolder = "none"
+			dirty = true
+			nextCtrl.DrainOwner = "none"
+			dirty = true
+			nextCtrl.DrainGen = 0
+			dirty = true
+			nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
+			dirty = true
+		}
+	case regtypes.ArchiveUnchanged:
+	}
+	if dirty {
+		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+			a.turnMu.Unlock()
+			return nil, err
+		}
+		dirty = false
+	}
+	a.turnMu.Unlock()
+	if err := a.flushOutbox(ctx, sm); err != nil {
+		return nil, err
+	}
+	return sfResp7, nil
 }
 
 // ReportProbeResults handles one ReportProbeResults turn on this actor instance.
@@ -1828,26 +1965,55 @@ func (a *ProcessRegistryActor) ReportProbeResults(ctx context.Context, req *regt
 	nextOutbox := env0.Outbox
 	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
-	sfDomIn7, sfCloneErr7 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr7 != nil {
+	sfDomIn8, sfCloneErr8 := actorrt.CloneDomain(nextDom)
+	if sfCloneErr8 != nil {
 		a.turnMu.Unlock()
-		return nil, sfCloneErr7
+		return nil, sfCloneErr8
 	}
-	sfDom7, sfOut7, sfResp7, sfErr7 := a.logic.AdjudicateProbe(prevCtrl, sfDomIn7, req)
-	if sfErr7 != nil {
+	sfDom8, sfOut8, sfResp8, sfErr8 := a.logic.AdjudicateProbe(prevCtrl, sfDomIn8, req)
+	if sfErr8 != nil {
 		a.turnMu.Unlock()
-		return nil, sfErr7
+		return nil, sfErr8
 	}
-	nextDom = sfDom7
+	nextDom = sfDom8
 	dirty = true
-	proj := sfOut7
+	proj := sfOut8
 	switch proj.Outcome {
-	case regtypes.ProbeHealed:
-		sfBool1 := actorrt.SetHas(nextCtrl.SuspectWorkers, proj.WorkerID)
+	case regtypes.ProbeArchived:
+		sfBool1 := nextCtrl.WorkerShuttingDown[proj.WorkerID]
 		if sfBool1 {
-			sfBool1 = 0 < nextCtrl.WorkerMaxSlots[proj.WorkerID]
+			sfBool1 = nextCtrl.WorkerSlots[proj.WorkerID] == 0
 		}
-		if sfBool1 {
+		sfBool2 := sfBool1
+		if sfBool2 {
+			sfBool3 := nextCtrl.WorkerStatus[proj.WorkerID] == "HEALTHY"
+			if !sfBool3 {
+				sfBool3 = nextCtrl.WorkerStatus[proj.WorkerID] == "SUSPECT"
+			}
+			sfBool2 = sfBool3
+		}
+		if sfBool2 {
+			nextCtrl.WorkerStatus = actorrt.MapDelete(nextCtrl.WorkerStatus, proj.WorkerID, "NONE")
+			dirty = true
+			nextCtrl.WorkerMaxSlots = actorrt.MapDelete(nextCtrl.WorkerMaxSlots, proj.WorkerID, 0)
+			dirty = true
+			nextCtrl.WorkerSlots = actorrt.MapDelete(nextCtrl.WorkerSlots, proj.WorkerID, 0)
+			dirty = true
+			nextCtrl.WorkerTainted = actorrt.MapDelete(nextCtrl.WorkerTainted, proj.WorkerID, false)
+			dirty = true
+			nextCtrl.WorkerShuttingDown = actorrt.MapDelete(nextCtrl.WorkerShuttingDown, proj.WorkerID, false)
+			dirty = true
+			nextCtrl.ReadyWorkers = actorrt.SetRemove(nextCtrl.ReadyWorkers, proj.WorkerID)
+			dirty = true
+			nextCtrl.SuspectWorkers = actorrt.SetRemove(nextCtrl.SuspectWorkers, proj.WorkerID)
+			dirty = true
+		}
+	case regtypes.ProbeHealed:
+		sfBool4 := actorrt.SetHas(nextCtrl.SuspectWorkers, proj.WorkerID)
+		if sfBool4 {
+			sfBool4 = 0 < nextCtrl.WorkerMaxSlots[proj.WorkerID]
+		}
+		if sfBool4 {
 			nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, proj.WorkerID, "HEALTHY")
 			dirty = true
 			nextCtrl.SuspectWorkers = actorrt.SetRemove(nextCtrl.SuspectWorkers, proj.WorkerID)
@@ -1856,7 +2022,28 @@ func (a *ProcessRegistryActor) ReportProbeResults(ctx context.Context, req *regt
 			dirty = true
 		}
 	case regtypes.ProbeFailed:
-		if actorrt.SetHas(nextCtrl.SuspectWorkers, proj.WorkerID) {
+		canRetire := (!nextCtrl.WorkerShuttingDown[proj.WorkerID] || nextCtrl.WorkerSlots[proj.WorkerID] > 0)
+		sfBool5 := actorrt.SetHas(nextCtrl.SuspectWorkers, proj.WorkerID)
+		if sfBool5 {
+			sfBool5 = canRetire
+		}
+		if sfBool5 {
+			nextCtrl.IdleShutdownRetired = nextCtrl.WorkerShuttingDown[proj.WorkerID] && nextCtrl.WorkerSlots[proj.WorkerID] == 0
+			dirty = true
+			nextCtrl.WorkerShuttingDown = actorrt.MapDelete(nextCtrl.WorkerShuttingDown, proj.WorkerID, false)
+			dirty = true
+			for _, key := range actorrt.SortedKeys(prevCtrl.ClaimHeld) {
+				if nextCtrl.ClaimWorker[key] == proj.WorkerID {
+					nextCtrl.ClaimHeld = actorrt.MapDelete(nextCtrl.ClaimHeld, key, false)
+					dirty = true
+				}
+			}
+			for _, key := range actorrt.SortedKeys(prevCtrl.ClaimWorker) {
+				if nextCtrl.ClaimWorker[key] == proj.WorkerID {
+					nextCtrl.ClaimWorker = actorrt.MapDelete(nextCtrl.ClaimWorker, key, "none")
+					dirty = true
+				}
+			}
 			nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, proj.WorkerID, "DEAD")
 			dirty = true
 			nextCtrl.WorkerSlots = actorrt.MapSet(nextCtrl.WorkerSlots, proj.WorkerID, 0)
@@ -1866,25 +2053,25 @@ func (a *ProcessRegistryActor) ReportProbeResults(ctx context.Context, req *regt
 			nextCtrl.ReadyWorkers = actorrt.SetRemove(nextCtrl.ReadyWorkers, proj.WorkerID)
 			dirty = true
 		}
-		sfBool2 := proj.DrainCleared
-		if sfBool2 {
-			sfBool2 = prevCtrl.DrainActive
-		}
-		if sfBool2 {
-			nextCtrl.DrainPhase = "IDLE"
-			dirty = true
-			nextCtrl.DrainActive = false
-			dirty = true
-			nextCtrl.DrainHolder = "none"
-			dirty = true
-			nextCtrl.DrainOwner = "none"
-			dirty = true
-			nextCtrl.DrainGen = 0
-			dirty = true
-			nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
-			dirty = true
-		}
 	case regtypes.ProbeStale:
+	}
+	sfBool6 := proj.DrainCleared
+	if sfBool6 {
+		sfBool6 = prevCtrl.DrainActive
+	}
+	if sfBool6 {
+		nextCtrl.DrainPhase = "IDLE"
+		dirty = true
+		nextCtrl.DrainActive = false
+		dirty = true
+		nextCtrl.DrainHolder = "none"
+		dirty = true
+		nextCtrl.DrainOwner = "none"
+		dirty = true
+		nextCtrl.DrainGen = 0
+		dirty = true
+		nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
+		dirty = true
 	}
 	if dirty {
 		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
@@ -1897,7 +2084,7 @@ func (a *ProcessRegistryActor) ReportProbeResults(ctx context.Context, req *regt
 	if err := a.flushOutbox(ctx, sm); err != nil {
 		return nil, err
 	}
-	return sfResp7, nil
+	return sfResp8, nil
 }
 
 // LivenessSweep handles one LivenessSweep turn on this actor instance.
@@ -1915,20 +2102,71 @@ func (a *ProcessRegistryActor) LivenessSweep(ctx context.Context, req LivenessSw
 	nextOutbox := env0.Outbox
 	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
-	sfDomIn8, sfCloneErr8 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr8 != nil {
+	sfDomIn9, sfCloneErr9 := actorrt.CloneDomain(nextDom)
+	if sfCloneErr9 != nil {
 		a.turnMu.Unlock()
-		return nil, sfCloneErr8
+		return nil, sfCloneErr9
 	}
-	sfDom8, sfOut8, _, sfErr8 := a.logic.Sweep(prevCtrl, sfDomIn8, req)
-	if sfErr8 != nil {
+	sfDom9, sfOut9, _, sfErr9 := a.logic.Sweep(prevCtrl, sfDomIn9, req)
+	if sfErr9 != nil {
 		a.turnMu.Unlock()
-		return nil, sfErr8
+		return nil, sfErr9
 	}
-	nextDom = sfDom8
+	nextDom = sfDom9
 	dirty = true
-	proj := sfOut8
+	proj := sfOut9
 	switch proj.Outcome {
+	case regtypes.SweepArchived:
+		sfBool1 := nextCtrl.WorkerShuttingDown[proj.WorkerID]
+		if sfBool1 {
+			sfBool1 = nextCtrl.WorkerSlots[proj.WorkerID] == 0
+		}
+		sfBool2 := sfBool1
+		if sfBool2 {
+			sfBool3 := nextCtrl.WorkerStatus[proj.WorkerID] == "HEALTHY"
+			if !sfBool3 {
+				sfBool3 = nextCtrl.WorkerStatus[proj.WorkerID] == "SUSPECT"
+			}
+			sfBool2 = sfBool3
+		}
+		if sfBool2 {
+			nextCtrl.WorkerStatus = actorrt.MapDelete(nextCtrl.WorkerStatus, proj.WorkerID, "NONE")
+			dirty = true
+			nextCtrl.WorkerMaxSlots = actorrt.MapDelete(nextCtrl.WorkerMaxSlots, proj.WorkerID, 0)
+			dirty = true
+			nextCtrl.WorkerSlots = actorrt.MapDelete(nextCtrl.WorkerSlots, proj.WorkerID, 0)
+			dirty = true
+			nextCtrl.WorkerTainted = actorrt.MapDelete(nextCtrl.WorkerTainted, proj.WorkerID, false)
+			dirty = true
+			nextCtrl.WorkerShuttingDown = actorrt.MapDelete(nextCtrl.WorkerShuttingDown, proj.WorkerID, false)
+			dirty = true
+			nextCtrl.ReadyWorkers = actorrt.SetRemove(nextCtrl.ReadyWorkers, proj.WorkerID)
+			dirty = true
+			nextCtrl.SuspectWorkers = actorrt.SetRemove(nextCtrl.SuspectWorkers, proj.WorkerID)
+			dirty = true
+		}
+		sfBool4 := proj.DrainCleared
+		if sfBool4 {
+			sfBool4 = prevCtrl.DrainActive
+		}
+		if sfBool4 {
+			nextCtrl.DrainPhase = "IDLE"
+			dirty = true
+			nextCtrl.DrainActive = false
+			dirty = true
+			nextCtrl.DrainHolder = "none"
+			dirty = true
+			nextCtrl.DrainOwner = "none"
+			dirty = true
+			nextCtrl.DrainGen = 0
+			dirty = true
+			nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
+			dirty = true
+		}
+		if proj.OwnerKey != "" {
+			nextCtrl.OwnerActiveGen = actorrt.MapDelete(nextCtrl.OwnerActiveGen, proj.OwnerKey, 0)
+			dirty = true
+		}
 	case regtypes.SweepApplied:
 		nextCtrl.DrainPhase = "IDLE"
 		dirty = true
@@ -1940,7 +2178,7 @@ func (a *ProcessRegistryActor) LivenessSweep(ctx context.Context, req LivenessSw
 		dirty = true
 		nextCtrl.DrainGen = 0
 		dirty = true
-		nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
+		nextCtrl.DrainEpoch = nextCtrl.DrainEpoch + 1
 		dirty = true
 		if proj.OwnerKey != "" {
 			nextCtrl.OwnerActiveGen = actorrt.MapDelete(nextCtrl.OwnerActiveGen, proj.OwnerKey, 0)
@@ -1964,7 +2202,7 @@ func (a *ProcessRegistryActor) LivenessSweep(ctx context.Context, req LivenessSw
 	if err := a.flushOutbox(ctx, sm); err != nil {
 		return nil, err
 	}
-	return &LivenessSweepAck{Swept: proj.Outcome == regtypes.SweepApplied || proj.Outcome == regtypes.SweepPruned}, nil
+	return &LivenessSweepAck{Swept: proj.Outcome == regtypes.SweepArchived || proj.Outcome == regtypes.SweepApplied || proj.Outcome == regtypes.SweepPruned}, nil
 }
 
 // ListProcesses handles one ListProcesses turn on this actor instance.
