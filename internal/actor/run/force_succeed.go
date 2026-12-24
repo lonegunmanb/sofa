@@ -555,8 +555,9 @@ func (a *RunActor) prepareForceSucceedNode(
 	priorStatus := rec.Status
 	priorErr := rec.ErrorMessage
 	shared := gitx.WorkBranchName(runBranchNamespaces, cur.RunID, rec.CanonicalAddress)
+	candidate := gitx.CandidateBranchName(runBranchNamespaces, cur.RunID, rec.CanonicalAddress, forceAcceptCandidateEpoch(rec))
 	convergeNodeLeftWaitingHumanLocked(&cur, rec, a.opts.Clock(), false)
-	applyForceSucceedRecordLocked(rec, cp, reason, source, shared, a.opts.Clock().UTC().Format(time.RFC3339))
+	applyForceSucceedRecordLocked(rec, cp, reason, source, shared, candidate, a.opts.Clock().UTC().Format(time.RFC3339))
 	rec.ForceAcceptPending = true
 	rec.ForceAcceptArtifactsSnapshot = checkpoint.CloneObjectMeta(cp.Record.ArtifactsSnapshot)
 	rec.ForceAcceptPendingArtifacts = slices.Clone(cp.Artifacts)
@@ -580,7 +581,7 @@ func (a *RunActor) prepareForceSucceedNode(
 	return cur, snapshotNodeState(rec), priorStatus, priorErr, awakened, promotionRequired, nil, nil, nil
 }
 
-func applyForceSucceedRecordLocked(rec *nodeStateRecord, cp forceSucceedCheckpoint, reason string, source session.CallerSource, shared, acceptedAt string) {
+func applyForceSucceedRecordLocked(rec *nodeStateRecord, cp forceSucceedCheckpoint, reason string, source session.CallerSource, shared, candidate, acceptedAt string) {
 	rec.ForceAccepted = true
 	rec.ForceAcceptReason = reason
 	rec.ForceAcceptSource = source
@@ -588,7 +589,7 @@ func applyForceSucceedRecordLocked(rec *nodeStateRecord, cp forceSucceedCheckpoi
 	rec.ForceAcceptCheckpointSHA = cp.CommitSHA
 	rec.ForceAcceptGatekeeperVerified = cp.GatekeeperVerified
 	rec.ForceAcceptedAt = acceptedAt
-	rec.CandidateBranch = ""
+	rec.CandidateBranch = candidate
 	rec.WorkBranch = shared
 	rec.CommitSHA = cp.CommitSHA
 	rec.WorkPromotionPending = true
@@ -596,6 +597,15 @@ func applyForceSucceedRecordLocked(rec *nodeStateRecord, cp forceSucceedCheckpoi
 	rec.PublicationConfirmedSHA = ""
 	rec.PublicationMergeReleased = false
 	rec.PublicationDownstreamReleased = false
+}
+
+// forceAcceptCandidateEpoch returns the positive epoch used to name the candidate ref a
+// force-accepted worker publishes so downstream merge nodes can fetch it.
+func forceAcceptCandidateEpoch(rec *nodeStateRecord) uint64 {
+	if rec == nil || rec.CurrentEpoch == 0 {
+		return 1
+	}
+	return rec.CurrentEpoch
 }
 
 func (a *RunActor) applyForceSucceedOutcomeLocked(st *persistedRunState, loaded *plan.LoadedArchive, rec *nodeStateRecord, shared, commitSHA, addr string, artifacts []artifact.PublishedArtifact) {

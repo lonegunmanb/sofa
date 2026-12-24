@@ -874,7 +874,7 @@ func (a *RunActor) failAfterStepResult(ctx context.Context, st persistedRunState
 // settleAfterStepResult persists a successful/unfinished step, then unlocks and publishes.
 func (a *RunActor) settleAfterStepResult(ctx context.Context, st persistedRunState, rec *nodeStateRecord, prevStatus RunStatus, hostPrevStatus NodeStatus, hostPrevErr string) (*OnAfterStepResultResp, error) {
 	if !hasIncompleteAfterChain(rec) {
-		applyFinalAfterStepOutcome(rec)
+		applyFinalAfterStepOutcome(&st, rec)
 	}
 	// PauseRun(planned) parks the run in PAUSING while chain steps are in flight; the last
 	// callback settles it into PAUSED.
@@ -915,21 +915,27 @@ func (a *RunActor) settleAfterStepResult(ctx context.Context, st persistedRunSta
 	return &OnAfterStepResultResp{Accepted: true, RunStatus: st.Status}, nil
 }
 
-// applyFinalAfterStepOutcome promotes the host after the last chain step succeeds and
-// adopts the last non-empty (branch, sha) pair produced by the chain.
-func applyFinalAfterStepOutcome(rec *nodeStateRecord) {
+// applyFinalAfterStepOutcome promotes the host after the last chain step succeeds and adopts the
+// last confirmed (branch, sha) pair produced by the chain.
+func applyFinalAfterStepOutcome(st *persistedRunState, rec *nodeStateRecord) {
+	priorWorkBranch := strings.TrimSpace(rec.WorkBranch)
+	priorCommit := strings.TrimSpace(rec.CommitSHA)
+	var adopted *AfterStepRecord
+	var publishing *AfterStepRecord
 	for i := len(rec.AfterSteps) - 1; i >= 0; i-- {
-		step := rec.AfterSteps[i]
+		step := &rec.AfterSteps[i]
 		if strings.TrimSpace(step.UpdatedBranch) == "" && strings.TrimSpace(step.UpdatedSHA) == "" {
 			continue
 		}
-		if branch := strings.TrimSpace(step.UpdatedBranch); branch != "" {
-			rec.WorkBranch = branch
+		if adopted == nil {
+			adopted = step
 		}
-		if sha := strings.TrimSpace(step.UpdatedSHA); sha != "" {
-			rec.CommitSHA = sha
+		if publishing == nil && isPublishingAfterStep(*step) {
+			publishing = step
 		}
-		break
+		if adopted != nil && publishing != nil {
+			break
+		}
 	}
 	rec.Status = StatusSucceeded
 	rec.ErrorMessage = ""
@@ -938,6 +944,89 @@ func applyFinalAfterStepOutcome(rec *nodeStateRecord) {
 	// confirmed external merge, distinct from a generic after-step branch update: it makes the
 	// slice irreversible for a later rerun (§3.3).
 	rec.ExternalMergedBranch, rec.ExternalMergedSHA = externalMergedPair(rec)
+
+	// Only a publishing after step (a merged `github_pr` or a `git_push`) can supersede the
+	// checkpoint's published pair. A generic tool result that merely echoes `ref`/`commit_sha`
+	// output fields never published anything: where a verified pair matters (publication enabled,
+	// a pending merge, or a serialized slice feeding its successor), keep the last confirmed pair
+	// authoritative and record the unverified tool output separately instead of adopting it.
+	needsVerified := st != nil && (st.PublicationRequired || hasPendingMergeNode(st) || isSerializedSliceRecord(st, rec))
+	if adopted != nil && !isPublishingAfterStep(*adopted) && needsVerified {
+		rec.AfterChainUnverifiedBranch = strings.TrimSpace(adopted.UpdatedBranch)
+		rec.AfterChainUnverifiedSHA = strings.TrimSpace(adopted.UpdatedSHA)
+		if publishing == nil {
+			rec.AfterChainUnverified = false
+			rec.AfterChainCandidateRef = ""
+			rec.AfterChainCandidateSHA = ""
+			rec.AfterChainCandidatePending = false
+			rec.AfterChainCandidateConfirmed = false
+			return
+		}
+		// An earlier publishing step superseded the checkpoint: pin that confirmed pair.
+		adopted = publishing
+	}
+	if adopted != nil {
+		if branch := strings.TrimSpace(adopted.UpdatedBranch); branch != "" {
+			rec.WorkBranch = branch
+		}
+		if sha := strings.TrimSpace(adopted.UpdatedSHA); sha != "" {
+			rec.CommitSHA = sha
+		}
+	}
+	finalBranch := strings.TrimSpace(rec.WorkBranch)
+	finalSHA := strings.TrimSpace(rec.CommitSHA)
+	if finalSHA == "" {
+		return
+	}
+	changed := finalSHA != priorCommit || finalBranch != priorWorkBranch ||
+		strings.TrimSpace(rec.ExternalMergedSHA) != ""
+	if !changed {
+		return
+	}
+	if adopted == nil || !isPublishingAfterStep(*adopted) {
+		rec.AfterChainUnverified = true
+		rec.AfterChainCandidateRef = ""
+		rec.AfterChainCandidateSHA = ""
+		rec.AfterChainCandidatePending = false
+		rec.AfterChainCandidateConfirmed = false
+		return
+	}
+	pinnedRef := afterChainCandidateRef(st, rec, finalSHA)
+	if pinnedRef == "" {
+		rec.AfterChainUnverified = true
+		rec.AfterChainCandidatePending = false
+		rec.AfterChainCandidateConfirmed = false
+		return
+	}
+	rec.AfterChainCandidateRef = pinnedRef
+	rec.AfterChainCandidateSHA = finalSHA
+	rec.AfterChainCandidateConfirmed = false
+	rec.AfterChainUnverified = false
+	rec.AfterChainUnverifiedBranch = ""
+	rec.AfterChainUnverifiedSHA = ""
+	// The pinned candidate ref must exist on the remote before dependents may fetch it. When
+	// there is no remote or no consumer that needs it, confirm immediately.
+	needsPin := strings.TrimSpace(rec.RepoURL) != "" &&
+		(st != nil && (st.PublicationRequired || hasPendingMergeNode(st)))
+	if needsPin {
+		rec.AfterChainCandidatePending = true
+		return
+	}
+	rec.AfterChainCandidatePending = false
+	confirmAfterChainCandidatePin(st, rec, pinnedRef, finalSHA)
+}
+
+// isPublishingAfterStep reports whether an after step actually published commits to a remote,
+// either as a merged `github_pr` trap or as a `github_pr`/`git_push` action block.
+func isPublishingAfterStep(step AfterStepRecord) bool {
+	if step.Kind == AfterKindTrap {
+		return step.TrapType == TrapTypeGitHubPR
+	}
+	addr, err := parseActionBlockAddress(step.Address)
+	if err != nil {
+		return false
+	}
+	return addr.Type == TrapTypeGitHubPR || addr.Type == "git_push"
 }
 
 // isExternalMergeStep reports whether an after step published commits through a pull request, either
@@ -1387,7 +1476,7 @@ func (a *RunActor) expireTrapTimerStepLocked(
 	res.trapReminders = append(res.trapReminders, trapReminderAction{name: reminderName, unregister: true})
 	res.mutated = true
 	if !hasIncompleteAfterChain(rec) {
-		applyFinalAfterStepOutcome(rec)
+		applyFinalAfterStepOutcome(st, rec)
 	}
 	return true, nil
 }

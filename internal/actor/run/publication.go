@@ -102,6 +102,9 @@ func publicationReleasedForDownstream(st *persistedRunState, rec *nodeStateRecor
 	if st == nil || !st.PublicationRequired || !publicationEligibleRecord(rec) {
 		return true
 	}
+	if rec.AfterChainUnverified || rec.AfterChainCandidatePending {
+		return false
+	}
 	if rec.PublicationPending == nil && rec.PublicationConfirmedSHA == "" {
 		return true
 	}
@@ -116,11 +119,21 @@ func publicationReleasedForMerge(st *persistedRunState, rec *nodeStateRecord) bo
 	if st == nil || !st.PublicationRequired || !publicationEligibleRecord(rec) {
 		return true
 	}
+	if !afterChainMergeCandidateReady(rec) {
+		return false
+	}
+	if rec.AfterChainCandidateConfirmed && strings.TrimSpace(rec.AfterChainCandidateSHA) != "" {
+		return rec.PublicationDownstreamReleased && rec.PublicationMergeReleased &&
+			rec.PublicationConfirmedSHA == rec.AfterChainCandidateSHA
+	}
 	return publicationReleasedForDownstream(st, rec) && rec.PublicationMergeReleased
 }
 
 func (a *RunActor) armPublicationForSuccess(st *persistedRunState, rec *nodeStateRecord) bool {
 	if !a.publicationEnabled() || !publicationEligibleRecord(rec) {
+		return false
+	}
+	if rec.AfterChainCandidatePending || rec.AfterChainUnverified {
 		return false
 	}
 	if rec.PublicationPending != nil && rec.PublicationPending.CandidateSHA == rec.CommitSHA {
@@ -249,7 +262,7 @@ func nextPendingPublication(st *persistedRunState) (string, *publicationPendingR
 		return "", nil
 	}
 	for addr, rec := range st.Nodes {
-		if rec != nil && rec.PublicationPending != nil && workPromotionPublished(st, rec) {
+		if rec != nil && rec.PublicationPending != nil && !rec.AfterChainUnverified && workPromotionPublished(st, rec) {
 			return addr, rec.PublicationPending
 		}
 	}
@@ -378,6 +391,9 @@ func (a *RunActor) requestPublicationReconcile(ctx context.Context, reason strin
 func publicationCandidateSHA(rec *nodeStateRecord) string {
 	if rec == nil {
 		return ""
+	}
+	if rec.AfterChainCandidateConfirmed && strings.TrimSpace(rec.AfterChainCandidateSHA) != "" {
+		return rec.AfterChainCandidateSHA
 	}
 	if rec.PublicationConfirmedSHA != "" {
 		return rec.PublicationConfirmedSHA

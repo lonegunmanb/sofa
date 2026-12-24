@@ -330,6 +330,22 @@ type nodeStateRecord struct {
 	// halves the generated actor emits after confirmation. Both are idempotent.
 	PublicationMergeReleased      bool `json:"publication_merge_released,omitempty"`
 	PublicationDownstreamReleased bool `json:"publication_downstream_released,omitempty"`
+	// AfterChainCandidateRef/SHA record the distinct managed candidate ref pinned for an
+	// after-chain final pair (for example a merged github_pr) that superseded the accepted
+	// checkpoint. Pending is true until the Git dispatcher confirms the remote ref serves SHA;
+	// Confirmed is true once that pin is verified. Unverified marks a final pair adopted from a
+	// non-publishing step (for example a generic tool output), which must never become a merge
+	// candidate or release the publication barrier.
+	AfterChainCandidateRef       string `json:"after_chain_candidate_ref,omitempty"`
+	AfterChainCandidateSHA       string `json:"after_chain_candidate_sha,omitempty"`
+	AfterChainCandidatePending   bool   `json:"after_chain_candidate_pending,omitempty"`
+	AfterChainCandidateConfirmed bool   `json:"after_chain_candidate_confirmed,omitempty"`
+	AfterChainUnverified         bool   `json:"after_chain_unverified,omitempty"`
+	// AfterChainUnverifiedBranch/SHA record a non-publishing after-step pair that was ignored
+	// because the last confirmed pair stayed authoritative. They are diagnostic only and never
+	// feed dispatch, publication, or merge selection.
+	AfterChainUnverifiedBranch string `json:"after_chain_unverified_branch,omitempty"`
+	AfterChainUnverifiedSHA    string `json:"after_chain_unverified_sha,omitempty"`
 	// WorkerMaxQCRounds caches the configured QC round budget from the last dispatch so a
 	// checkpoint-preserving resume can reset to the full configured budget.
 	WorkerMaxQCRounds int `json:"worker_max_qc_rounds,omitempty"`
@@ -2666,8 +2682,6 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 	if blocked {
 		return resp, nil
 	}
-	a.reconcileNibHumanTrapAnswers(ctx)
-
 	var totals reconcileTotals
 	var lastSt persistedRunState
 
@@ -2676,6 +2690,8 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 	a.advancePendingPublications(ctx)
 
 	for {
+		// Poll answered human traps each iteration: a coalesced wake lands after the first poll.
+		a.reconcileNibHumanTrapAnswers(ctx)
 		st, resp, err := a.loadReconcileLoopState(ctx)
 		if err != nil {
 			return nil, err
@@ -3480,16 +3496,21 @@ func (a *RunActor) publishReconcilePromotions(ctx context.Context, p *reconcileP
 	if aErr := a.publishWorkPromotions(ctx, p.plan.promotions, p.plan.promotionReconciles); aErr != nil {
 		return a.handleSyncWorkPromotionFailure(ctx, p.st, aErr, p.totals)
 	}
+	if aErr := a.publishAfterChainCandidatePins(ctx, p.plan.afterChainCandidatePins); aErr != nil {
+		return a.handleSyncWorkPromotionFailure(ctx, p.st, aErr, p.totals)
+	}
 	if len(p.plan.workCandidateResolves) > 0 {
 		a.mu.Lock()
 		a.reconcileWake = true
 		a.mu.Unlock()
 	}
-	if len(p.plan.promotions) > 0 || len(p.plan.promotionReconciles) > 0 {
+	if len(p.plan.promotions) > 0 || len(p.plan.promotionReconciles) > 0 ||
+		len(p.plan.afterChainCandidatePins) > 0 {
 		if a.publicationEnabled() {
 			a.advancePendingPublications(ctx)
 		}
-		if a.publicationEnabled() || a.hasForceAcceptPending(ctx) {
+		if a.publicationEnabled() || a.hasForceAcceptPending(ctx) ||
+			len(p.plan.afterChainCandidatePins) > 0 {
 			a.mu.Lock()
 			a.reconcileWake = true
 			a.mu.Unlock()
@@ -4380,6 +4401,8 @@ type reconcilePlanResult struct {
 	workCandidateResolves []workCandidateResolveAction
 	// promotionReconciles are the synchronous lost-callback `ls-remote` checks of this pass.
 	promotionReconciles []workPromotionReconcileAction
+	// afterChainCandidatePins are the synchronous create-only pins of after-chain final pairs.
+	afterChainCandidatePins []workPromotionAction
 	// pausingTick carries the PAUSING resend / grace-expiry intents of this pass. They are executed
 	// right after the actor lock is released, never inside the planning pass.
 	pausingTick pausingTickActions
@@ -4485,6 +4508,9 @@ func (a *RunActor) planReconcileActionsLocked(
 		if err := a.planPendingForceAcceptPromotionsLocked(st, &res); err != nil {
 			return res, err
 		}
+		if err := a.planAfterChainCandidatePinsLocked(st, &res); err != nil {
+			return res, err
+		}
 		if err := a.finalizeWorkPromotionPendingLocked(st, loaded, &res, true); err != nil {
 			return res, err
 		}
@@ -4505,6 +4531,9 @@ func (a *RunActor) planReconcileActionsLocked(
 	}
 	a.reconcileDivergeGroupsLocked(st, &res)
 	if err := a.planWorkPromotionsLocked(st, &res); err != nil {
+		return res, err
+	}
+	if err := a.planAfterChainCandidatePinsLocked(st, &res); err != nil {
 		return res, err
 	}
 	if err := a.finalizeWorkPromotionPendingLocked(st, loaded, &res, false); err != nil {
@@ -5070,6 +5099,12 @@ func (a *RunActor) reconcileSerializedWorkerNodeLocked(scope *reconcileScope, n 
 	}
 	allDone, anyWaiting := serializedChainAggregate(scope.st, canon, rec)
 	if allDone {
+		// A rolling result may only be published once the last slice's pair is verified: an
+		// unverified tool echo or an unconfirmed pin must never become the coordinator's pair.
+		last := scope.st.Nodes[dynamicInstanceCanon(canon, rec.DynamicKeys[len(rec.DynamicKeys)-1])]
+		if last == nil || !afterChainMergeCandidateReady(last) {
+			return nil
+		}
 		// Every slice AND every slice after-chain finished: publish the rolling result.
 		applySerializedFinalPair(scope.st, rec)
 		if rec.Status != StatusSucceeded {
@@ -12678,6 +12713,9 @@ func candidateBranchForSource(st *persistedRunState, rec *nodeStateRecord) strin
 	if rec == nil {
 		return ""
 	}
+	if rec.AfterChainCandidateConfirmed && strings.TrimSpace(rec.AfterChainCandidateRef) != "" {
+		return rec.AfterChainCandidateRef
+	}
 	if strings.TrimSpace(rec.CandidateBranch) != "" {
 		return rec.CandidateBranch
 	}
@@ -12740,7 +12778,8 @@ func mergeCandidateLocalAddrs(currentPlan *plan.Plan, mergeNode plan.NodeSpec) (
 func candidateSourcesForNode(st *persistedRunState, canon string, rec *nodeStateRecord) []mergeCandidateSource {
 	switch rec.Kind {
 	case "worker":
-		if rec.Status == StatusSucceeded && rec.WorkBranch != "" && publicationReleasedForMerge(st, rec) && workPromotionPublished(st, rec) {
+		if rec.Status == StatusSucceeded && rec.WorkBranch != "" && publicationReleasedForMerge(st, rec) &&
+			workPromotionPublished(st, rec) && afterChainMergeCandidateReady(rec) {
 			return []mergeCandidateSource{newWorkerCandidateSource(st, rec)}
 		}
 	case "merge":
@@ -12757,7 +12796,8 @@ func candidateSourcesForNode(st *persistedRunState, canon string, rec *nodeState
 		return dynamicWorkerCandidateSources(st, canon, rec)
 	case "serialized_worker":
 		if rec.Status == StatusSucceeded &&
-			rec.WorkBranch != "" && rec.CommitSHA != "" && publicationReleasedForMerge(st, rec) && workPromotionPublished(st, rec) {
+			rec.WorkBranch != "" && rec.CommitSHA != "" && publicationReleasedForMerge(st, rec) &&
+			workPromotionPublished(st, rec) && afterChainMergeCandidateReady(rec) {
 			candBranch := rec.CandidateBranch
 			if candBranch == "" && len(rec.DynamicKeys) > 0 {
 				last := st.Nodes[dynamicInstanceCanon(rec.CanonicalAddress, rec.DynamicKeys[len(rec.DynamicKeys)-1])]
@@ -12796,7 +12836,9 @@ func dynamicWorkerCandidateSources(st *persistedRunState, canon string, rec *nod
 	var out []mergeCandidateSource
 	for _, k := range rec.DynamicKeys {
 		inst := st.Nodes[dynamicInstanceCanon(canon, k)]
-		if inst != nil && inst.Status == StatusSucceeded && inst.WorkBranch != "" && publicationReleasedForMerge(st, inst) && workPromotionPublished(st, inst) {
+		if inst != nil && inst.Status == StatusSucceeded && inst.WorkBranch != "" &&
+			publicationReleasedForMerge(st, inst) && workPromotionPublished(st, inst) &&
+			afterChainMergeCandidateReady(inst) {
 			out = append(out, newWorkerCandidateSource(st, inst))
 		}
 	}
@@ -13023,6 +13065,11 @@ func serializedSliceBaseline(st *persistedRunState, parent *nodeStateRecord, idx
 	if prev == nil || prev.CommitSHA == "" || prev.WorkBranch == "" || prev.RepoURL == "" {
 		return workerDispatchBaseline{}, false
 	}
+	// A predecessor whose after-chain pair was never verified must not hand that pair to its
+	// successor: the successor would be dispatched onto a commit that may not exist remotely.
+	if prev.AfterChainUnverified {
+		return workerDispatchBaseline{}, false
+	}
 	if !workPromotionPublished(st, prev) {
 		return workerDispatchBaseline{}, false
 	}
@@ -13039,6 +13086,10 @@ func serializedPredecessorAwaitingPromotion(st *persistedRunState, parent *nodeS
 	}
 	prev := st.Nodes[dynamicInstanceCanon(parent.CanonicalAddress, parent.DynamicKeys[idx-1])]
 	if prev == nil || prev.CommitSHA == "" || prev.WorkBranch == "" || prev.RepoURL == "" {
+		return false
+	}
+	if prev.AfterChainUnverified {
+		// An unverified pair is a terminal failure for the chain, not a promotion still in flight.
 		return false
 	}
 	return !workPromotionPublished(st, prev)
@@ -13361,12 +13412,31 @@ func clearBasePair(rec *nodeStateRecord) {
 	rec.RepoURL = ""
 }
 
+// clearAfterChainPublicationState forgets the after-chain publication/pin state of an
+// invalidated chain. Prior refs stay in the Run cleanup ledger; a rerun or rework must publish
+// and enqueue its own verified result instead of inheriting the previous attempt's state.
+func clearAfterChainPublicationState(rec *nodeStateRecord) {
+	if rec == nil {
+		return
+	}
+	rec.AfterChainCandidateRef = ""
+	rec.AfterChainCandidateSHA = ""
+	rec.AfterChainCandidatePending = false
+	rec.AfterChainCandidateConfirmed = false
+	rec.AfterChainUnverified = false
+	rec.AfterChainUnverifiedBranch = ""
+	rec.AfterChainUnverifiedSHA = ""
+	rec.ExternalMergedBranch = ""
+	rec.ExternalMergedSHA = ""
+}
+
 func resetMergeRecordForCascade(rec *nodeStateRecord) {
 	rec.MergeEpoch++
 	rec.Status = StatusPending
 	rec.AfterSteps = nil
 	rec.AfterChainResolved = false
 	rec.AfterChainArmed = false
+	clearAfterChainPublicationState(rec)
 	clearBasePair(rec)
 	rec.CommitSHA = ""
 	rec.CandidateBranch = ""
@@ -13398,6 +13468,8 @@ func resetDynamicParentForCascade(st *persistedRunState, dynRec *nodeStateRecord
 	dynRec.DynamicElements = nil
 	dynRec.AfterSteps = nil
 	dynRec.AfterChainResolved = false
+	dynRec.AfterChainArmed = false
+	clearAfterChainPublicationState(dynRec)
 	dynRec.ErrorMessage = ""
 }
 
@@ -13419,6 +13491,7 @@ func resetSerializedParentForCascade(st *persistedRunState, rec *nodeStateRecord
 	rec.AfterSteps = nil
 	rec.AfterChainResolved = false
 	rec.AfterChainArmed = false
+	clearAfterChainPublicationState(rec)
 	rec.RepoURL = ""
 	rec.WorkBranch = ""
 	rec.CandidateBranch = ""
@@ -13443,6 +13516,10 @@ func resetWorkerRecordForCascade(rec *nodeStateRecord, clearBase bool) {
 	rec.AfterSteps = nil
 	rec.AfterChainResolved = false
 	rec.AfterChainArmed = false
+	// The invalidated chain's after-chain publication state belongs to the previous epoch: a
+	// rerun must publish and enqueue its own verified result, never inherit a stale unverified
+	// flag or pinned candidate from the earlier attempt. Prior refs stay in the cleanup ledger.
+	clearAfterChainPublicationState(rec)
 	if clearBase {
 		clearBasePair(rec)
 	}
@@ -14560,7 +14637,7 @@ func applyTrapAnswerLocked(
 	outcome := selected
 
 	if trapOutcomeMatches(readCtyStringListAttr(trapNode.Config, "pass_on"), outcome, selected) {
-		return applyTrapPassOnOutcome(rec, step, trapNode, outcome, feedback)
+		return applyTrapPassOnOutcome(st, rec, step, trapNode, outcome, feedback)
 	}
 
 	rework, ok := findTrapRework(decodeTrapReworksValue(getCtyAttr(trapNode.Config, "reworks")), outcome, selected)
@@ -14617,7 +14694,7 @@ func validateTrapAnswerOption(trapNode plan.NodeSpec, selected, feedback string)
 }
 
 // applyTrapPassOnOutcome records the successful pass-on outcome of a trap step.
-func applyTrapPassOnOutcome(rec *nodeStateRecord, step *AfterStepRecord, trapNode plan.NodeSpec, outcome, feedback string) (trapAnswerActions, error) {
+func applyTrapPassOnOutcome(st *persistedRunState, rec *nodeStateRecord, step *AfterStepRecord, trapNode plan.NodeSpec, outcome, feedback string) (trapAnswerActions, error) {
 	var act trapAnswerActions
 	output, err := encodeTrapStepOutput(map[string]cty.Value{
 		"address":  cty.StringVal(step.Address),
@@ -14635,7 +14712,7 @@ func applyTrapPassOnOutcome(rec *nodeStateRecord, step *AfterStepRecord, trapNod
 	step.Output = output
 	step.ErrorMessage = ""
 	if !hasIncompleteAfterChain(rec) {
-		applyFinalAfterStepOutcome(rec)
+		applyFinalAfterStepOutcome(st, rec)
 	}
 	act.reconcile = true
 	return act, nil
@@ -14724,6 +14801,7 @@ func routeTrapCallerRework(st *persistedRunState, rec *nodeStateRecord, step *Af
 	rec.AfterSteps = nil
 	rec.AfterChainResolved = false
 	rec.AfterChainArmed = false
+	clearAfterChainPublicationState(rec)
 	rec.Result = nil
 	rec.Artifacts = nil
 	rec.CommitSHA = ""
@@ -15258,6 +15336,7 @@ func applyPRClosedContinueRework(st *persistedRunState, rec *nodeStateRecord, ca
 	rec.AfterSteps = nil
 	rec.AfterChainResolved = false
 	rec.AfterChainArmed = false
+	clearAfterChainPublicationState(rec)
 	rec.Result = nil
 	rec.Artifacts = nil
 	rec.CommitSHA = ""

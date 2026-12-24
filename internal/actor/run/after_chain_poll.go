@@ -931,7 +931,7 @@ func (a *RunActor) applyTrapPollOutcomeLocked(
 		step.PollLastAt = now
 		act.pollReminder = a.detachTrapPollReminderLocked(st, rec, step)
 		if !hasIncompleteAfterChain(rec) {
-			applyFinalAfterStepOutcome(rec)
+			applyFinalAfterStepOutcome(st, rec)
 		}
 		act.reconcile = true
 		return act, nil
