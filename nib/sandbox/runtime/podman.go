@@ -196,6 +196,12 @@ func (e *PodmanEngine) tlsRoot() string {
 	return e.tlsTempRoot
 }
 
+// TLSTempRoot reports the staging root for container_nesting sidecar PKI material so callers can
+// account for the isolated-kernel client mount before the container engine starts.
+func (e *PodmanEngine) TLSTempRoot() string {
+	return e.tlsRoot()
+}
+
 var _ Engine = (*PodmanEngine)(nil)
 var _ VolumeManager = (*PodmanEngine)(nil)
 

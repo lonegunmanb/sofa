@@ -17,6 +17,7 @@ import (
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
+	nibsandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 )
 
 // Node container lifecycle seams. They are package variables so Tier-1 tests can observe the
@@ -160,9 +161,18 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 	}
 
 	spec := newNodeContainerSpec(p, workHarnessDir, qcHarnessDir, pluginSocketDir, publishPluginPort, expert1HarnessDir, expert2HarnessDir)
+	engine := r.sandboxEngine()
+	applyLLMProxyToNodeContainer(&spec, nodeContainerProxyInfo(engine))
+	descriptors, err := sandboxruntime.NodeContainerMountDescriptors(spec, nodeContainerTLSRoot(engine))
+	if err != nil {
+		return nil, fmt.Errorf("worker runner: resolve shared node container mounts: %w", err)
+	}
+	if err := nibsandboxspec.ValidateRenderedNerdctlMountBudgetForDriver(p.Sandbox.Runtime, p.Sandbox.Driver, descriptors); err != nil {
+		return nil, fmt.Errorf("worker runner: writable_paths exceed the shared node container mount budget: %w", err)
+	}
 	startCtx, cancel := context.WithTimeout(ctx, nodeContainerTimeout)
 	defer cancel()
-	handle, err := startNodeContainerFn(startCtx, r.sandboxEngine(), spec)
+	handle, err := startNodeContainerFn(startCtx, engine, spec)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
@@ -179,6 +189,24 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 
 		ExtraHostPluginPorts: handle.ExtraHostPluginPorts,
 	}, nil
+}
+
+func nodeContainerProxyInfo(engine sandboxruntime.Engine) *llmProxyInfo {
+	proxyEngine, ok := engine.(*llmProxySandboxEngine)
+	if !ok {
+		return nil
+	}
+	return proxyEngine.proxy
+}
+
+func nodeContainerTLSRoot(engine sandboxruntime.Engine) string {
+	if proxyEngine, ok := engine.(*llmProxySandboxEngine); ok {
+		engine = proxyEngine.Engine
+	}
+	if provider, ok := engine.(interface{ TLSTempRoot() string }); ok {
+		return provider.TLSTempRoot()
+	}
+	return ""
 }
 
 func prepareNodeHarnessDirs(ctx context.Context, p nodeContainerStartParams) (string, string, error) {

@@ -117,7 +117,12 @@ func NerdctlMountBudgetForDriver(runtimeName, driver string, sandboxMounts []Mou
 		if !fixed.namedVolume {
 			source = root + fixed.source
 		}
-		mounts = append(mounts, mountBudgetMount{source: source, target: fixed.target, readOnly: fixed.readOnly})
+		mounts = append(mounts, mountBudgetMount{
+			source:      source,
+			target:      fixed.target,
+			readOnly:    fixed.readOnly,
+			namedVolume: fixed.namedVolume,
+		})
 	}
 	for _, sandboxMount := range sandboxMounts {
 		mounts = append(mounts, mountBudgetMount{
@@ -134,14 +139,100 @@ func NerdctlMountBudgetForDriver(runtimeName, driver string, sandboxMounts []Mou
 		if mount.readOnly {
 			mode = "ro"
 		}
-		points = append(points, containerdMountPoint{
-			Type:        "bind",
-			Source:      mount.source,
+		point := containerdMountPoint{
 			Destination: mount.target,
 			Mode:        mode,
 			RW:          !mount.readOnly,
-		})
+		}
+		if mount.namedVolume {
+			point.Type = "volume"
+			point.Name = mount.source
+		} else {
+			point.Type = "bind"
+			point.Source = mount.source
+		}
+		points = append(points, point)
 	}
+	return renderedMountPointBudget(points)
+}
+
+// MountDescriptor is one resolved container mount rendered by the launcher. It lets the executor
+// validate the exact serialized nerdctl/mounts label instead of relying on a fixed-size estimate.
+type MountDescriptor struct {
+	Source   string
+	Target   string
+	ReadOnly bool
+	Volume   bool
+}
+
+// RenderedNerdctlMountBudgetForDriver computes the exact nerdctl/mounts label size for the given
+// resolved mount descriptors when the runtime/driver combination stores mounts in that label. The
+// encoder matches containerdMountPoint field-for-field, including the always-present Propagation
+// field.
+func RenderedNerdctlMountBudgetForDriver(runtimeName, driver string, mounts []MountDescriptor) MountBudget {
+	if !NerdctlMountBudgetAppliesForDriver(runtimeName, driver) {
+		return MountBudget{}
+	}
+	points := make([]containerdMountPoint, 0, len(mounts))
+	for _, mount := range mounts {
+		mode := "rw"
+		if mount.ReadOnly {
+			mode = "ro"
+		}
+		point := containerdMountPoint{
+			Destination: path.Clean(mount.Target),
+			Mode:        mode,
+			RW:          !mount.ReadOnly,
+		}
+		if mount.Volume {
+			point.Type = "volume"
+			point.Name = mount.Source
+		} else {
+			point.Type = "bind"
+			point.Source = mount.Source
+		}
+		points = append(points, point)
+	}
+	return renderedMountPointBudget(points)
+}
+
+// ValidateRenderedNerdctlMountBudgetForDriver fails when the exact rendered layout of a
+// nerdctl-backed node container would exceed containerd's per-label limit.
+func ValidateRenderedNerdctlMountBudgetForDriver(runtimeName, driver string, mounts []MountDescriptor) error {
+	if !NerdctlMountBudgetAppliesForDriver(runtimeName, driver) {
+		return nil
+	}
+	budget := RenderedNerdctlMountBudgetForDriver(runtimeName, driver, mounts)
+	if !budget.Exceeded() {
+		return nil
+	}
+	return &MountBudgetExceededError{
+		Runtime:           runtimeName,
+		LabelBytes:        budget.LabelBytes,
+		Limit:             budget.Limit,
+		MountCount:        budget.MountCount,
+		WritablePathCount: renderedWritablePathCount(mounts),
+	}
+}
+
+func renderedWritablePathCount(mounts []MountDescriptor) int {
+	count := 0
+	for _, mount := range mounts {
+		if mount.Volume || mount.ReadOnly {
+			continue
+		}
+		cleaned := path.Clean(mount.Target)
+		if cleaned == defaultContainerWorkspaceTarget || cleaned == defaultContainerWorkspaceTarget+"/.git" {
+			continue
+		}
+		if strings.HasPrefix(cleaned, defaultContainerWorkspaceTarget+"/") {
+			count++
+		}
+	}
+	return count
+}
+
+func renderedMountPointBudget(points []containerdMountPoint) MountBudget {
 	encoded, err := json.Marshal(points)
 	if err != nil {
 		// encoding/json cannot fail for a slice of plain strings/bools.
@@ -182,9 +273,10 @@ func ValidateNerdctlMountBudgetForDriver(runtimeName, driver string, sandboxMoun
 }
 
 type mountBudgetMount struct {
-	source   string
-	target   string
-	readOnly bool
+	source      string
+	target      string
+	readOnly    bool
+	namedVolume bool
 }
 
 type nodeContainerSystemMount struct {
@@ -241,8 +333,12 @@ func nodeContainerSystemMounts(runtimeName string) []nodeContainerSystemMount {
 // read-only, and non-empty lists mount /workspace read-only plus one rw submount per distinct
 // top-level directory. A root-level wildcard falls back to the full writable workspace.
 func workspaceBudgetMounts(root string, writablePaths []string) []mountBudgetMount {
-	workspace := mountBudgetMount{source: root, target: defaultContainerWorkspaceTarget}
-	git := mountBudgetMount{source: root + "/.git", target: defaultContainerWorkspaceTarget + "/.git", readOnly: true}
+	// The executor additionally validates the exact rendered layout (including the /workspace
+	// suffix) before starting the container; the estimate keeps the fixed root breadth so it stays
+	// a conservative early gate.
+	workspaceRoot := root
+	workspace := mountBudgetMount{source: workspaceRoot, target: defaultContainerWorkspaceTarget}
+	git := mountBudgetMount{source: workspaceRoot + "/.git", target: defaultContainerWorkspaceTarget + "/.git", readOnly: true}
 	if writablePaths == nil {
 		return []mountBudgetMount{workspace, git}
 	}
@@ -263,7 +359,7 @@ func workspaceBudgetMounts(root string, writablePaths []string) []mountBudgetMou
 		}
 		seen[first] = struct{}{}
 		subMounts = append(subMounts, mountBudgetMount{
-			source: root + "/" + first,
+			source: workspaceRoot + "/" + first,
 			target: defaultContainerWorkspaceTarget + "/" + first,
 		})
 	}
