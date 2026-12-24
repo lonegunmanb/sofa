@@ -90,10 +90,10 @@ func TestNerdctlConfig_RootlessDefaults(t *testing.T) {
 	t.Setenv("HOME", "/home/worker")
 	cfgPath, err = nerdctlTOMLPath(true)
 	require.NoError(t, err)
-	assert.Equal(t, "/home/worker/.config/nerdctl/nerdctl.toml", cfgPath)
+	assert.Equal(t, filepath.Join("/home/worker", ".config", "nerdctl", "nerdctl.toml"), cfgPath)
 	dataRoot, err = defaultNerdctlDataRoot(true)
 	require.NoError(t, err)
-	assert.Equal(t, "/home/worker/.local/share/nerdctl", dataRoot)
+	assert.Equal(t, filepath.Join("/home/worker", ".local", "share", "nerdctl"), dataRoot)
 
 	t.Setenv("HOME", "")
 	_, err = nerdctlTOMLPath(true)
@@ -128,7 +128,7 @@ func TestNerdctlVolumeStoreConfig_ConfiguredBackingPath(t *testing.T) {
 	}
 	volumeName := "sofa-node-issue16701-sock"
 	assert.Equal(t,
-		filepath.Join(cfg.DataRoot, addressHash, "volumes", cfg.Namespace, volumeName, "_data"),
+		filepath.ToSlash(filepath.Join(cfg.DataRoot, addressHash, "volumes", cfg.Namespace, volumeName, "_data")),
 		cfg.NamedVolumeMountPath(volumeName),
 	)
 }

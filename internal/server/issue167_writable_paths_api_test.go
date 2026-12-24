@@ -505,3 +505,49 @@ func TestIssue167RESTDecisions_ProjectRequestedAndGranted(t *testing.T) {
 	issue167AssertPaths(t, answered, "requested_writable_paths", []string{"docs/**", "private/**"})
 	issue167AssertPaths(t, answered, "granted_writable_paths", []string{"docs/**"})
 }
+
+func TestIssue167RESTNode_GrantErrorMappingDoesNotMisclassifyNotFoundSubstring(t *testing.T) {
+	t.Parallel()
+	const dynNotFoundNode = `dynamic_worker.docs["not found"]`
+	for _, tc := range []struct {
+		name     string
+		grantErr error
+		want     int
+	}{
+		{
+			name:     "cumulative cap on node whose key contains not found",
+			grantErr: fmt.Errorf("%w: grant writable paths: node %q exceeds max %d grants", run.ErrInvalidInput, dynNotFoundNode, session.MaxWritablePathGrants),
+			want:     http.StatusBadRequest,
+		},
+		{
+			name:     "settled conflict on node whose key contains not found",
+			grantErr: fmt.Errorf("%w: grant writable paths: node %q is terminal or settled (SUCCEEDED)", run.ErrRunConflict, dynNotFoundNode),
+			want:     http.StatusConflict,
+		},
+		{
+			name:     "unresolved scope maps to conflict",
+			grantErr: fmt.Errorf("%w: node %q has not resolved its static writable_paths scope yet", run.ErrWritablePathScopeUnresolved, dynNotFoundNode),
+			want:     http.StatusConflict,
+		},
+		{
+			name:     "generic backend error containing not found stays 500",
+			grantErr: errors.New("state store backend key not found"),
+			want:     http.StatusInternalServerError,
+		},
+		{
+			name:     "typed node not found maps to 404",
+			grantErr: fmt.Errorf("%w: grant writable paths: node %q not found", run.ErrNodeNotFound, dynNotFoundNode),
+			want:     http.StatusNotFound,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := newIssue167APIBackend(t, run.StatusQueuedSlot, []string{"src/"}, nil)
+			backend.grantErr = tc.grantErr
+			h := newIssue167PublicServer(t, backend, nil).PublicHandler()
+			rec := issue167Request(t, h, http.MethodPost, issue167NodePath("/writable-paths"), issue167Token, map[string]any{
+				"paths": []string{"docs/**"},
+			})
+			issue167JSON(t, rec, tc.want)
+		})
+	}
+}

@@ -3347,6 +3347,24 @@ func (a *RunActor) applyQueuedResume(ctx context.Context) (bool, error) {
 			return true, nil
 		}
 	}
+	if refreshTargets := collectWritablePathsRefreshTargetsLocked(cur); len(refreshTargets) > 0 {
+		a.mu.Unlock()
+		resolved, rErr := a.resolveWritablePathsRefreshCheckpoints(ctx, refreshTargets)
+		if rErr != nil {
+			return false, rErr
+		}
+		a.mu.Lock()
+		cur, ok, lErr = a.loadStateLocked(ctx)
+		if lErr != nil {
+			a.mu.Unlock()
+			return false, lErr
+		}
+		if !ok || cur.Status != RunStatusPaused || !cur.ResumeQueued {
+			a.mu.Unlock()
+			return false, nil
+		}
+		applyWritablePathsRefreshTargetsLocked(&cur, resolved)
+	}
 	waitingWorkers := a.applyResumeReducerLockedWithMode(&cur, cur.ResumeQueuedSource == PauseSourceGlobal)
 	if sErr := a.saveStateLocked(ctx, cur); sErr != nil {
 		a.mu.Unlock()
@@ -9210,6 +9228,35 @@ func (a *RunActor) ResumeRun(ctx context.Context, req *ResumeRunReq) (*ResumeRun
 		a.mu.Unlock()
 		a.syncOperatorAndEvents(ctx, st)
 		return queuedResp, nil
+	}
+
+	if refreshTargets := collectWritablePathsRefreshTargetsLocked(st); len(refreshTargets) > 0 {
+		a.mu.Unlock()
+		resolved, rErr := a.resolveWritablePathsRefreshCheckpoints(ctx, refreshTargets)
+		if rErr != nil {
+			return nil, rErr
+		}
+		a.mu.Lock()
+		st, badResp, err = a.loadResumeStateLocked(ctx)
+		if err != nil {
+			a.mu.Unlock()
+			return nil, err
+		}
+		if badResp != nil {
+			a.mu.Unlock()
+			return badResp, nil
+		}
+		if st.Status == RunStatusPausing {
+			queuedResp, qErr := a.queueResumeWhilePausing(ctx, &st, source, req.Generation, globalGen)
+			if qErr != nil {
+				a.mu.Unlock()
+				return nil, qErr
+			}
+			a.mu.Unlock()
+			a.syncOperatorAndEvents(ctx, st)
+			return queuedResp, nil
+		}
+		applyWritablePathsRefreshTargetsLocked(&st, resolved)
 	}
 
 	waitingWorkers := a.applyResumeReducerLockedWithMode(&st, source == PauseSourceGlobal || source == PauseSourceEstop)
@@ -15516,14 +15563,14 @@ var ErrWritablePathScopeUnresolved = fmt.Errorf("run: writable_paths scope unres
 // from dispatch; an unresolved scope is never treated as unrestricted.
 func (a *RunActor) GrantNodeWritablePaths(ctx context.Context, req *GrantNodeWritablePathsReq) (*GrantNodeWritablePathsResp, error) {
 	if req == nil || strings.TrimSpace(req.NodeAddr) == "" {
-		return nil, fmt.Errorf("run: grant writable paths: node_addr is required")
+		return nil, fmt.Errorf("%w: grant writable paths: node_addr is required", ErrInvalidInput)
 	}
 	paths, err := session.ValidateWritablePathGrant(req.Paths)
 	if err != nil {
-		return nil, fmt.Errorf("run: grant writable paths: %w", err)
+		return nil, fmt.Errorf("%w: grant writable paths: %w", ErrInvalidInput, err)
 	}
 	if len(paths) == 0 {
-		return nil, fmt.Errorf("run: grant writable paths: at least one path is required")
+		return nil, fmt.Errorf("%w: grant writable paths: at least one path is required", ErrInvalidInput)
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -15532,24 +15579,24 @@ func (a *RunActor) GrantNodeWritablePaths(ctx context.Context, req *GrantNodeWri
 		return nil, err
 	}
 	if !exists {
-		return nil, fmt.Errorf("run: grant writable paths: run not found")
+		return nil, fmt.Errorf("%w: grant writable paths", ErrRunNotFound)
 	}
 	rec := lookupNodeRecordLocked(&st, req.NodeAddr)
 	if rec == nil {
-		return nil, fmt.Errorf("run: grant writable paths: node %q not found", strings.TrimSpace(req.NodeAddr))
+		return nil, fmt.Errorf("%w: grant writable paths: node %q not found", ErrNodeNotFound, strings.TrimSpace(req.NodeAddr))
 	}
 	if isWritablePathGrantSettledStatus(rec.Status) {
-		return nil, fmt.Errorf("run: grant writable paths: node %q is terminal or settled (%s)", rec.CanonicalAddress, rec.Status)
+		return nil, fmt.Errorf("%w: grant writable paths: node %q is terminal or settled (%s)", ErrRunConflict, rec.CanonicalAddress, rec.Status)
 	}
 	initial, resolved := rec.resolvedInitialWritablePaths()
 	if !resolved {
-		return nil, fmt.Errorf("%w: node %q has not resolved its static writable_paths scope yet; retry after dispatch", ErrWritablePathScopeUnresolved, rec.CanonicalAddress)
+		return nil, fmt.Errorf("%w: %w: node %q has not resolved its static writable_paths scope yet; retry after dispatch", ErrRunConflict, ErrWritablePathScopeUnresolved, rec.CanonicalAddress)
 	}
 	rec.dropStaleWritablePathGrantsLocked()
 	previousEffective := session.ComputeEffectiveWritablePaths(initial, rec.GrantedWritablePaths)
 	merged := mergeWritablePathGrants(rec.GrantedWritablePaths, paths)
 	if len(merged) > session.MaxWritablePathGrants {
-		return nil, fmt.Errorf("run: grant writable paths: node %q exceeds max %d grants", rec.CanonicalAddress, session.MaxWritablePathGrants)
+		return nil, fmt.Errorf("%w: grant writable paths: node %q exceeds max %d grants", ErrInvalidInput, rec.CanonicalAddress, session.MaxWritablePathGrants)
 	}
 	effective := session.ComputeEffectiveWritablePaths(initial, merged)
 	grew := writablePathSetGrew(previousEffective, effective)
@@ -15668,6 +15715,7 @@ func isWritablePathGrantSettledStatus(status NodeStatus) bool {
 	return isTerminalNodeStatus(status) || status == StatusFallbackTriggered
 }
 
+// resetWritablePathState clears epoch-scoped writable-path grants and refresh flags.
 func resetWritablePathState(rec *nodeStateRecord) {
 	if rec == nil {
 		return
@@ -15675,6 +15723,109 @@ func resetWritablePathState(rec *nodeStateRecord) {
 	rec.GrantedWritablePaths = nil
 	rec.GrantedWritablePathsEpoch = 0
 	rec.WritablePathsRefreshNeeded = false
+}
+
+type writablePathsRefreshTarget struct {
+	canon           string
+	taskID          string
+	generation      uint64
+	inheritedSeq    uint64
+	inheritedDigest string
+	inheritedKey    string
+	checkpoint      resumeCheckpointRef
+	hasCheckpoint   bool
+}
+
+func collectWritablePathsRefreshTargetsLocked(st persistedRunState) []writablePathsRefreshTarget {
+	canons := make([]string, 0, len(st.Nodes))
+	for canon, rec := range st.Nodes {
+		if rec != nil && rec.Status == StatusPaused && rec.WritablePathsRefreshNeeded && rec.TaskID != "" {
+			canons = append(canons, canon)
+		}
+	}
+	if len(canons) == 0 {
+		return nil
+	}
+	sort.Strings(canons)
+	targets := make([]writablePathsRefreshTarget, 0, len(canons))
+	for _, canon := range canons {
+		rec := st.Nodes[canon]
+		targets = append(targets, writablePathsRefreshTarget{
+			canon:           canon,
+			taskID:          rec.TaskID,
+			generation:      nibNodeGeneration(rec),
+			inheritedSeq:    rec.InheritedCheckpointSeq,
+			inheritedDigest: rec.InheritedCheckpointDigest,
+			inheritedKey:    rec.InheritedCheckpointBlobKey,
+		})
+	}
+	return targets
+}
+
+func (a *RunActor) resolveWritablePathsRefreshCheckpoints(
+	ctx context.Context,
+	targets []writablePathsRefreshTarget,
+) ([]writablePathsRefreshTarget, error) {
+	if len(targets) == 0 {
+		return nil, nil
+	}
+	bridge := a.nibBridge()
+	if bridge == nil {
+		return targets, nil
+	}
+	out := append([]writablePathsRefreshTarget(nil), targets...)
+	for i := range out {
+		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultFastActorRPCTimeout)
+		snapshot, err := bridge.GetTask(stepCtx, out[i].taskID, out[i].generation)
+		cancelStep()
+		if err != nil {
+			return nil, err
+		}
+		if snapshot == nil || !snapshot.Found {
+			continue
+		}
+		candidates := resumeCheckpointCandidates(snapshot, resumeFailedNodePrior{
+			inheritedSeq:     out[i].inheritedSeq,
+			inheritedDigest:  out[i].inheritedDigest,
+			inheritedBlobKey: out[i].inheritedKey,
+		})
+		for _, candidate := range candidates {
+			ref, _, valid, _, readErr := decodeResumeCheckpointCandidate(ctx, a.opts.BlobStore, candidate)
+			if readErr != nil {
+				return nil, readErr
+			}
+			if valid {
+				out[i].checkpoint = ref
+				out[i].hasCheckpoint = true
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+func applyWritablePathsRefreshTargetsLocked(st *persistedRunState, targets []writablePathsRefreshTarget) {
+	for _, target := range targets {
+		rec := st.Nodes[target.canon]
+		if rec == nil || rec.Status != StatusPaused || !rec.WritablePathsRefreshNeeded {
+			continue
+		}
+		if rec.TaskID != target.taskID || nibNodeGeneration(rec) != target.generation {
+			continue
+		}
+		bumpNibTaskGenerationIfOwned(rec)
+		rec.WritablePathsRefreshNeeded = false
+		if target.hasCheckpoint {
+			rec.ResumeGeneration = nibNodeGeneration(rec)
+			rec.ResumeCheckpointSeq = target.checkpoint.Seq
+			rec.ResumeCheckpointDigest = target.checkpoint.Digest
+			rec.ResumeCheckpointBlobKey = target.checkpoint.BlobKey
+			rec.ResumeConsumedQCRound = target.checkpoint.ConsumedQCRound
+			rec.InheritedCheckpointSeq = target.checkpoint.Seq
+			rec.InheritedCheckpointDigest = target.checkpoint.Digest
+			rec.InheritedCheckpointBlobKey = target.checkpoint.BlobKey
+		}
+	}
 }
 
 func mergeWritablePathGrants(existing, added []string) []string {

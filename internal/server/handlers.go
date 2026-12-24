@@ -1592,19 +1592,7 @@ func (s *Server) grantNodeWritablePaths(
 		GrantedBy: grantedBy,
 	})
 	if err != nil {
-		switch {
-		case errors.Is(err, run.ErrRunNotFound), errors.Is(err, run.ErrNodeNotFound), invalidDecisionIsNotFound(err):
-			return nil, &apiError{Status: http.StatusNotFound, Payload: errorPayload(err.Error())}
-		case errors.Is(err, run.ErrRunConflict):
-			return nil, &apiError{Status: http.StatusConflict, Payload: errorPayload(err.Error())}
-		case errors.Is(err, run.ErrInvalidDecision):
-			if invalidDecisionIsValidation(err) {
-				return nil, badRequestAPIError(err.Error())
-			}
-			return nil, &apiError{Status: http.StatusConflict, Payload: errorPayload(err.Error())}
-		default:
-			return nil, &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(err.Error())}
-		}
+		return nil, mapGrantNodeWritablePathsError(err)
 	}
 	if resp == nil {
 		resp = &run.GrantNodeWritablePathsResp{
@@ -1624,6 +1612,34 @@ func (s *Server) grantNodeWritablePaths(
 		s.invalidateRunCache(runID)
 	}
 	return resp, nil
+}
+
+// mapGrantNodeWritablePathsError classifies RunActor.GrantNodeWritablePaths errors using typed
+// sentinels first and exact sentinel message prefixes second (for Dapr RPC transport), without
+// scanning arbitrary substrings like "not found" that can collide with dynamic node keys.
+func mapGrantNodeWritablePathsError(err error) *apiError {
+	msg := err.Error()
+	switch {
+	case errors.Is(err, run.ErrRunNotFound), errors.Is(err, run.ErrNodeNotFound):
+		return &apiError{Status: http.StatusNotFound, Payload: errorPayload(msg)}
+	case errors.Is(err, run.ErrInvalidInput):
+		return badRequestAPIError(msg)
+	case errors.Is(err, run.ErrRunConflict), errors.Is(err, run.ErrWritablePathScopeUnresolved):
+		return &apiError{Status: http.StatusConflict, Payload: errorPayload(msg)}
+	case errors.Is(err, run.ErrInvalidDecision):
+		if invalidDecisionIsValidation(err) {
+			return badRequestAPIError(msg)
+		}
+		return &apiError{Status: http.StatusConflict, Payload: errorPayload(msg)}
+	case strings.Contains(msg, run.ErrRunNotFound.Error()), strings.Contains(msg, run.ErrNodeNotFound.Error()):
+		return &apiError{Status: http.StatusNotFound, Payload: errorPayload(msg)}
+	case strings.Contains(msg, run.ErrInvalidInput.Error()):
+		return badRequestAPIError(msg)
+	case strings.Contains(msg, run.ErrRunConflict.Error()), strings.Contains(msg, run.ErrWritablePathScopeUnresolved.Error()):
+		return &apiError{Status: http.StatusConflict, Payload: errorPayload(msg)}
+	default:
+		return &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(msg)}
+	}
 }
 
 func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
