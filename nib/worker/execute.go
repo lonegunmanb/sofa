@@ -738,6 +738,40 @@ func (s *taskCheckpointStore) saveLocked(ctx context.Context, cp executor.Checkp
 	return nextSeq, nil
 }
 
+// AdvanceCheckpointSeq raises the next-sequence floor so the next mirrored
+// checkpoint is strictly above every sequence already known to the task actor.
+func (s *taskCheckpointStore) AdvanceCheckpointSeq(floor uint64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if floor > s.lastSeq {
+		s.lastSeq = floor
+	}
+}
+
+// TaskCheckpointWatermark returns the durable checkpoint sequence recorded on
+// the task actor when it still matches this assignment's active fence. A
+// resumed attempt uses it to raise its mirror floor above checkpoints accepted
+// on an earlier attempt even when the assigned checkpoint tuple is stale.
+func (s *taskCheckpointStore) TaskCheckpointWatermark(ctx context.Context) (uint64, bool) {
+	if s == nil || s.worker == nil || s.worker.opts.Tasks == nil {
+		return 0, false
+	}
+	resp, err := s.worker.opts.Tasks.GetTask(ctx, &task.GetTaskReq{
+		TaskID:     s.assign.TaskID,
+		Generation: s.assign.Generation,
+	})
+	if err != nil || resp == nil || !resp.Found {
+		return 0, false
+	}
+	if resp.Generation != s.assign.Generation || resp.Attempt != s.assign.Attempt || resp.LeaseID != s.assign.LeaseID {
+		return 0, false
+	}
+	return resp.CheckpointSeq, true
+}
+
 // LastCheckpointBlobKey returns the object key of the most recently accepted checkpoint blob.
 func (s *taskCheckpointStore) LastCheckpointBlobKey() string {
 	if s == nil {

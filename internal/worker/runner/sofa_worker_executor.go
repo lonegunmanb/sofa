@@ -1440,6 +1440,19 @@ type attemptScopedControlPlane struct {
 	mu              sync.Mutex
 	completed       uint64
 	lastMirroredSeq uint64
+
+	mirrorFloorEnabled    bool
+	taskCheckpointSeq     uint64
+	restoredCheckpointSeq uint64
+	mirrored              map[uint64]mirroredCheckpointIdentity
+}
+
+// mirroredCheckpointIdentity records the accepted task-actor sequence and blob
+// key for a local checkpoint sequence. The diary keeps its local sequence while
+// gatekeeper markers must match the actor reference exactly.
+type mirroredCheckpointIdentity struct {
+	actorSeq uint64
+	blobKey  string
 }
 
 // NewAttemptScopedControlPlane wraps base with attempt-scoped branch references and
@@ -1461,6 +1474,28 @@ func NewAttemptScopedControlPlane(
 		decisions:        decisions,
 		checkpoints:      checkpoints,
 		secrets:          secrets,
+	}
+}
+
+func (c *attemptScopedControlPlane) configureMirrorFloor(taskCheckpointSeq, restoredCheckpointSeq uint64, enabled bool) {
+	c.mirrorFloorEnabled = enabled
+	c.taskCheckpointSeq = taskCheckpointSeq
+	c.restoredCheckpointSeq = restoredCheckpointSeq
+}
+
+// refreshMirrorWatermark raises the mirror floor to the durable task actor
+// watermark before the first same-generation resumed mirror. Fresh attempts
+// keep their own numbering and still rely on actor monotonicity rejection.
+func (c *attemptScopedControlPlane) refreshMirrorWatermark(ctx context.Context) {
+	if c == nil || !c.mirrorFloorEnabled || c.checkpoints == nil {
+		return
+	}
+	source, ok := c.checkpoints.(checkpointWatermarkSource)
+	if !ok {
+		return
+	}
+	if durable, valid := source.TaskCheckpointWatermark(ctx); valid {
+		advanceMirrorCheckpointFloor(c.checkpoints, durable)
 	}
 }
 
@@ -1625,18 +1660,34 @@ func (c *attemptScopedControlPlane) mirrorCheckpoint(ctx context.Context, seq ui
 	if err != nil {
 		return fmt.Errorf("sofa executor: encode checkpoint %d: %w", seq, err)
 	}
-	if _, err := c.checkpoints.Save(ctx, nibworker.Checkpoint{
+	if c.mirrorFloorEnabled {
+		floor := c.taskCheckpointSeq
+		if c.restoredCheckpointSeq > floor {
+			floor = c.restoredCheckpointSeq
+		}
+		if seq > floor {
+			floor = seq
+		}
+		advanceMirrorCheckpointFloor(c.checkpoints, floor)
+	}
+	blobKey := c.checkpointBlobKey(seq)
+	acceptedSeq, err := c.checkpoints.Save(ctx, nibworker.Checkpoint{
 		Seq:           0,
 		OutcomeDigest: sha256Hex(data),
-		BlobKey:       c.checkpointBlobKey(seq),
+		BlobKey:       blobKey,
 		Data:          data,
 		SavedAt:       time.Now().UTC(),
-	}); err != nil {
+	})
+	if err != nil {
 		return fmt.Errorf("sofa executor: mirror checkpoint %d: %w", seq, err)
 	}
 	c.mu.Lock()
 	c.completed++
 	c.lastMirroredSeq = seq
+	if c.mirrored == nil {
+		c.mirrored = make(map[uint64]mirroredCheckpointIdentity)
+	}
+	c.mirrored[seq] = mirroredCheckpointIdentity{actorSeq: acceptedSeq, blobKey: blobKey}
 	c.mu.Unlock()
 	return nil
 }
@@ -1654,11 +1705,20 @@ func (c *attemptScopedControlPlane) MarkCheckpointGatekeeperVerified(ctx context
 	if !ok {
 		return nil
 	}
+	actorSeq := seq
 	blobKey := c.checkpointBlobKey(seq)
 	c.mu.Lock()
+	identity, mirrored := c.mirrored[seq]
 	isLatestMirrored := c.lastMirroredSeq == seq
 	c.mu.Unlock()
-	if isLatestMirrored {
+	if mirrored {
+		if identity.actorSeq != 0 {
+			actorSeq = identity.actorSeq
+		}
+		if strings.TrimSpace(identity.blobKey) != "" {
+			blobKey = identity.blobKey
+		}
+	} else if isLatestMirrored {
 		if keyer, ok := c.checkpoints.(interface{ LastCheckpointBlobKey() string }); ok {
 			if actual := strings.TrimSpace(keyer.LastCheckpointBlobKey()); actual != "" {
 				blobKey = actual
@@ -1668,7 +1728,7 @@ func (c *attemptScopedControlPlane) MarkCheckpointGatekeeperVerified(ctx context
 	data, err := nibcheckpoint.EncodeGatekeeperVerification(nibcheckpoint.GatekeeperVerification{
 		Version:       1,
 		Verified:      true,
-		CheckpointSeq: seq,
+		CheckpointSeq: actorSeq,
 		CheckpointSHA: strings.TrimSpace(sha),
 		TreeSHA:       strings.TrimSpace(treeSHA),
 		Epoch:         epoch,
@@ -2102,6 +2162,7 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 		payload.ArbitrationDirective = directive
 		payload.ArbitrationCompleted = true
 	}
+	assignedCheckpointSeq := task.CheckpointSeq
 	inheritedResumeCheckpoint := task.CheckpointSeq == 0 && payload.ResumeCheckpointSeq != 0
 	task = applyResumeCheckpointFallback(task, payload)
 	controlPlane, requiredCheckpointSeq, err := e.resolveControlPlane(ctx, task, payload, rt, scope, secretAccess)
@@ -2111,6 +2172,8 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 		}
 		return nil, err
 	}
+	controlPlane.configureMirrorFloor(assignedCheckpointSeq, requiredCheckpointSeq, assignedCheckpointSeq > 0)
+	controlPlane.refreshMirrorWatermark(ctx)
 	request := buildNodeExecutionRequest(ctx, payload, lookup.runtimeLookup, lookup.pluginLookup, rt)
 	request.BundleDir = bundleDir
 	request.ModelProviders = rehydratedProviders
