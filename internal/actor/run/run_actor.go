@@ -3981,7 +3981,8 @@ func foldDispatchOutcomeLocked(cur *persistedRunState, act dispatchNodeAction, o
 // interception or a missing resume target clears the unusable identity so a later pass submits a
 // fresh generation instead of retrying a tombstoned task forever.
 func foldDispatchFailureLocked(rec *nodeStateRecord, act dispatchNodeAction, out dispatchCallOutcome) bool {
-	if isNibPreSubmitInterception(out.err) || (act.resume != nil && isNibTaskNotFound(out.err)) {
+	if isNibPreSubmitInterception(out.err) ||
+		(act.resume != nil && (isNibTaskNotFound(out.err) || errors.Is(out.err, errNibResumeTaskMissing))) {
 		invalidateNibTaskIdentityLocked(rec, act.generation)
 		rec.ErrorMessage = ""
 		return true
@@ -4106,6 +4107,17 @@ func (a *RunActor) foldReconcileDispatches(ctx context.Context, st *persistedRun
 	// folded into the same persisted state, so a fast neighbour can never be overwritten by a
 	// slow one, and a single failing node never cancels the batch.
 	for i, act := range plan.dispatches {
+		if terminal := outcomes[i].terminal; terminal != nil {
+			failed, aErr := a.adoptReconcileTerminalOutcome(ctx, st, act, terminal)
+			if aErr != nil {
+				return dispatchedNow, false, aErr
+			}
+			dispatchedNow++
+			if failed {
+				return dispatchedNow, true, nil
+			}
+			continue
+		}
 		var res dispatchFoldResult
 		var cur persistedRunState
 		a.mu.Lock()
@@ -4142,6 +4154,56 @@ func (a *RunActor) foldReconcileDispatches(ctx context.Context, st *persistedRun
 		}
 	}
 	return dispatchedNow, false, nil
+}
+
+// adoptReconcileTerminalOutcome adopts a settled nib task discovered by a rejected resume
+// through the same pin -> persist -> ACK pipeline as ordinary terminal reconciliation. Keeping
+// the original generation preserves the promotion barrier for gated Git workers and never
+// releases downstream nodes before the receipt is adopted.
+func (a *RunActor) adoptReconcileTerminalOutcome(
+	ctx context.Context, st *persistedRunState, act dispatchNodeAction, live *task.GetTaskResp,
+) (bool, error) {
+	bridge := a.nibBridge()
+	if bridge == nil {
+		return false, nil
+	}
+	prior := a.nodeSnapshot(act.canonAddr)
+	check := nibTerminalCheck{
+		canonAddr: act.canonAddr, taskID: act.taskID, generation: act.generation,
+	}
+	changed, err := a.adoptNibTerminalReceipt(ctx, bridge, check, live)
+	if err != nil {
+		return false, err
+	}
+	if !changed {
+		return false, nil
+	}
+	a.mu.Lock()
+	a.reconcileWake = true
+	cur, ok, lErr := a.loadStateLocked(ctx)
+	if lErr != nil || !ok {
+		a.mu.Unlock()
+		return false, lErr
+	}
+	rec := cur.Nodes[act.canonAddr]
+	failedRun := rec != nil && rec.Status == StatusFailed && cur.Status == RunStatusFailed
+	if failedRun {
+		*st = cur
+	}
+	var publish *nodeStateRecord
+	var priorStatus NodeStatus
+	var priorErr, runID string
+	if rec != nil && prior != nil && (prior.Status != rec.Status || prior.ErrorMessage != rec.ErrorMessage) {
+		publish = snapshotNodeState(rec)
+		priorStatus = prior.Status
+		priorErr = prior.ErrorMessage
+		runID = cur.RunID
+	}
+	a.mu.Unlock()
+	if publish != nil {
+		a.publishNodeStateEvent(ctx, runID, publish, publish.Status, priorStatus, priorErr, publish.ErrorMessage)
+	}
+	return failedRun, nil
 }
 
 // applyReconcileEnqueues submits every queued merge candidate and folds the tickets back.
@@ -4527,6 +4589,9 @@ func startNibTaskNode(ctx context.Context, bridge *NibTaskBridge, act dispatchNo
 	if act.resume != nil {
 		resp, err := bridge.Resume(ctx, *act.resume)
 		if err != nil {
+			if isNibResumeNotResumable(err) {
+				return resolveNibResumeRejected(ctx, bridge, act)
+			}
 			return dispatchCallOutcome{err: err, taskID: act.taskID}
 		}
 		return dispatchCallOutcome{resp: nibResumeRespToStartResp(resp, act.epoch), taskID: act.taskID}
@@ -4563,6 +4628,44 @@ func startNibTaskNode(ctx context.Context, bridge *NibTaskBridge, act dispatchNo
 		return dispatchCallOutcome{err: err, taskID: taskID}
 	}
 	return dispatchCallOutcome{resp: nibSubmitRespToStartResp(resp, act.epoch), taskID: taskID}
+}
+
+var errNibResumeTaskMissing = errors.New("run: nib task missing after RESUME_REJECTED")
+
+// resolveNibResumeRejected reconciles a 409 RESUME_REJECTED against nib's authoritative task
+// snapshot. A live active task means an earlier resume already took effect (for example after a
+// lost reply), so the rejection is an idempotent no-op that restores the active status. A settled
+// task carries its terminal snapshot into the reconcile fold so the normal receipt adoption path
+// pins artifacts, persists the result and ACKs nib before releasing success or failure.
+func resolveNibResumeRejected(ctx context.Context, bridge *NibTaskBridge, act dispatchNodeAction) dispatchCallOutcome {
+	live, err := bridge.GetTask(ctx, act.taskID, act.generation)
+	if err != nil {
+		return dispatchCallOutcome{err: err, taskID: act.taskID}
+	}
+	if live == nil || !live.Found {
+		return dispatchCallOutcome{err: errNibResumeTaskMissing, taskID: act.taskID}
+	}
+	if live.Terminal != nil || live.Status.IsTerminal() {
+		return dispatchCallOutcome{terminal: live, taskID: act.taskID}
+	}
+	return dispatchCallOutcome{
+		resp: &StartOrResumeResp{
+			Accepted: true, Epoch: act.epoch, Status: nibTaskStatusToNodeStatus(live.Status),
+		},
+		taskID: act.taskID,
+	}
+}
+
+// nibTaskStatusActive reports whether nib's live task state already reflects a successful
+// resume, making a RESUME_REJECTED retry an idempotent no-op instead of an identity failure.
+func nibTaskStatusActive(status model.TaskStatus) bool {
+	switch status {
+	case model.TaskStatusQueued, model.TaskStatusClaiming, model.TaskStatusLaunching,
+		model.TaskStatusRunning, model.TaskStatusPausing:
+		return true
+	default:
+		return false
+	}
 }
 
 type reconcilePlanResult struct {
@@ -9824,8 +9927,10 @@ func (a *RunActor) resumeOneNibTask(ctx context.Context, bridge *NibTaskBridge, 
 	switch {
 	case errors.Is(rErr, ErrNibResumeFenceInvalid):
 		return a.releaseNibResumeReservation(ctx, target.canon, target.req)
-	case isNibTaskNotFound(rErr) || isNibResumeNotResumable(rErr):
+	case isNibTaskNotFound(rErr):
 		return a.invalidateMissingNibTask(ctx, target.canon, target.req)
+	case isNibResumeNotResumable(rErr):
+		return a.resolveNibResumeRejectedWake(ctx, bridge, target)
 	case isNibControlVersionStale(rErr):
 		return a.releaseSupersededNibResume(ctx, target.canon, target.req, rErr)
 	case rErr != nil:
@@ -10057,6 +10162,99 @@ func (a *RunActor) releaseNibResumeReservation(ctx context.Context, canon string
 		return nil
 	}
 	rec.ResumeInFlight = false
+	return a.saveStateLocked(ctx, cur)
+}
+
+// resolveNibResumeRejectedWake classifies a 409 RESUME_REJECTED against nib's authoritative
+// snapshot. Only a confirmed missing task or a terminal failure abandons the identity: active
+// tasks are idempotent no-ops, settled success adopts the receipt, and a new human wait keeps
+// the decision on the same task. A transient lookup failure leaves the reservation intact so a
+// later pass can observe the live task instead of resubmitting it under a new generation.
+func (a *RunActor) resolveNibResumeRejectedWake(ctx context.Context, bridge *NibTaskBridge, target nibResumeTarget) error {
+	stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultFastActorRPCTimeout)
+	defer cancelStep()
+	live, err := bridge.GetTask(stepCtx, target.req.TaskID, target.req.Generation)
+	if err != nil {
+		if isNibTaskNotFound(err) {
+			return a.invalidateMissingNibTask(ctx, target.canon, target.req)
+		}
+		return err
+	}
+	if live == nil || !live.Found {
+		return a.invalidateMissingNibTask(ctx, target.canon, target.req)
+	}
+	switch {
+	case live.Status == model.TaskStatusSucceeded:
+		return a.adoptNibResumeRejectedSuccess(ctx, bridge, target, live)
+	case live.Status == model.TaskStatusWaitingHuman || live.Status == model.TaskStatusDecisionAnswered:
+		return a.recordNibResumeRejectedHumanWait(ctx, target.canon, target.req, live)
+	case nibTaskStatusActive(live.Status):
+		superseded, err := a.recordNibTaskResumedOutcome(ctx, target.canon, target.req, live.Status)
+		if err != nil || !superseded {
+			return err
+		}
+		return a.pauseSupersededResume(ctx, target.canon)
+	default:
+		// FAILED/CANCELED keep the Issue #131 self-healing path that abandons the unusable
+		// identity so the next reconcile submits a fresh generation.
+		return a.invalidateMissingNibTask(ctx, target.canon, target.req)
+	}
+}
+
+// adoptNibResumeRejectedSuccess routes a task that completed during an ambiguous resume through
+// the normal terminal receipt adoption pipeline (pin artifacts, persist result, then ACK).
+func (a *RunActor) adoptNibResumeRejectedSuccess(
+	ctx context.Context, bridge *NibTaskBridge, target nibResumeTarget, live *task.GetTaskResp,
+) error {
+	if live.Terminal == nil {
+		// A terminal status without a receipt cannot be adopted yet; keep the identity and
+		// reservation intact so a later pass observes the receipt instead of resubmitting.
+		return nil
+	}
+	check := nibTerminalCheck{
+		canonAddr: target.canon, taskID: target.req.TaskID, generation: target.req.Generation,
+	}
+	changed, err := a.adoptNibTerminalReceipt(ctx, bridge, check, live)
+	if err != nil {
+		return err
+	}
+	if changed {
+		a.mu.Lock()
+		a.reconcileWake = true
+		a.mu.Unlock()
+	}
+	return nil
+}
+
+// recordNibResumeRejectedHumanWait keeps a task that parked on a new human decision on its
+// original identity. The local node mirrors nib's wait and decision key so the card stays
+// answerable and a later resume targets the same task instead of a fresh generation.
+func (a *RunActor) recordNibResumeRejectedHumanWait(
+	ctx context.Context, canon string, req NibResumeRequest, live *task.GetTaskResp,
+) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	cur, ok, err := a.loadStateLocked(ctx)
+	if err != nil || !ok {
+		return err
+	}
+	rec := cur.Nodes[canon]
+	if rec == nil || rec.TaskID != req.TaskID || nibNodeGeneration(rec) != req.Generation ||
+		!rec.ResumeInFlight || rec.ControlVersion != req.ControlVersion {
+		return nil
+	}
+	rec.ResumeInFlight = false
+	rec.SubmitUnconfirmed = false
+	rec.ControlVersion = req.ControlVersion
+	rec.ErrorMessage = ""
+	rec.PendingDecisionID = strings.TrimSpace(live.PendingDecisionID)
+	rec.DecisionAnswered = live.Status == model.TaskStatusDecisionAnswered
+	if cur.ManualPaused {
+		rec.NibPaused = true
+		return a.saveStateLocked(ctx, cur)
+	}
+	rec.NibPaused = false
+	applyNodeWaitingHumanEventLocked(&cur, rec)
 	return a.saveStateLocked(ctx, cur)
 }
 
