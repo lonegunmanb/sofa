@@ -1341,6 +1341,7 @@ func TestMCPReadTools_LogTailCapSensitiveMaskAndDecisionDeeplink(t *testing.T) {
 			"sofa_diverge_node",
 			"sofa_force_succeed_node",
 			"sofa_fork_run",
+			"sofa_grant_node_writable_paths",
 			"sofa_mint_plan_upload",
 			"sofa_pause_run",
 			"sofa_post_board_message",

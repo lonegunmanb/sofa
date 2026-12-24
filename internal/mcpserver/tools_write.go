@@ -661,7 +661,7 @@ type respondDecisionIn struct {
 	SelectedOption     string                        `json:"selected_option,omitempty" jsonschema:"single-choice selection"`
 	AnswerText         string                        `json:"answer_text,omitempty" jsonschema:"free-form answer text"`
 	Answers            map[string]run.DecisionAnswer `json:"answers,omitempty" jsonschema:"per-question answers keyed by question id"`
-	GrantWritablePaths []string                      `json:"grant_writable_paths,omitempty" jsonschema:"optional workspace-relative path globs to grant temporarily before answering"`
+	GrantWritablePaths any                           `json:"grant_writable_paths,omitempty" jsonschema:"optional array of workspace-relative path globs to grant temporarily before answering"`
 }
 
 func (h *Handler) respondDecisionTool(ctx context.Context, request *mcp.CallToolRequest, in respondDecisionIn) (*mcp.CallToolResult, DecisionResolutionView, error) {
@@ -676,10 +676,9 @@ func (h *Handler) respondDecisionTool(ctx context.Context, request *mcp.CallTool
 	if strings.TrimSpace(in.SelectedOption) == "" && strings.TrimSpace(in.AnswerText) == "" && len(in.Answers) == 0 {
 		return nil, DecisionResolutionView{}, invalidParams("one of selected_option, answer_text or answers is required")
 	}
-	if len(in.GrantWritablePaths) > 0 {
-		if _, err := session.ValidateWritablePathGrant(in.GrantWritablePaths); err != nil {
-			return nil, DecisionResolutionView{}, invalidParams("%v", err)
-		}
+	grantPaths, err := writablePathGrantInput(in.GrantWritablePaths, "grant_writable_paths", false)
+	if err != nil {
+		return nil, DecisionResolutionView{}, err
 	}
 	result, err := h.svc.MCPRespondDecision(ctx, RespondDecisionQuery{
 		RunID:              runID,
@@ -688,7 +687,7 @@ func (h *Handler) respondDecisionTool(ctx context.Context, request *mcp.CallTool
 		SelectedOption:     in.SelectedOption,
 		AnswerText:         in.AnswerText,
 		Answers:            in.Answers,
-		GrantWritablePaths: in.GrantWritablePaths,
+		GrantWritablePaths: grantPaths,
 		Caller:             callerIdentity(request),
 	})
 	if err != nil {
@@ -700,10 +699,10 @@ func (h *Handler) respondDecisionTool(ctx context.Context, request *mcp.CallTool
 // --------------------------------------------------------------------------- sofa_grant_node_writable_paths
 
 type grantNodeWritablePathsIn struct {
-	RunID    string   `json:"run_id" jsonschema:"run id"`
-	NodeAddr string   `json:"node_addr" jsonschema:"canonical node address"`
-	Paths    []string `json:"paths" jsonschema:"workspace-relative writable path globs to grant"`
-	Reason   string   `json:"reason,omitempty" jsonschema:"optional audit reason for the grant"`
+	RunID    string `json:"run_id" jsonschema:"run id"`
+	NodeAddr string `json:"node_addr" jsonschema:"canonical node address"`
+	Paths    any    `json:"paths" jsonschema:"array of workspace-relative writable path globs to grant"`
+	Reason   string `json:"reason,omitempty" jsonschema:"optional audit reason for the grant"`
 }
 
 func (h *Handler) grantNodeWritablePathsTool(ctx context.Context, request *mcp.CallToolRequest, in grantNodeWritablePathsIn) (*mcp.CallToolResult, GrantNodeWritablePathsResult, error) {
@@ -718,16 +717,14 @@ func (h *Handler) grantNodeWritablePathsTool(ctx context.Context, request *mcp.C
 	if err != nil {
 		return nil, GrantNodeWritablePathsResult{}, err
 	}
-	if len(in.Paths) == 0 {
-		return nil, GrantNodeWritablePathsResult{}, invalidParams("paths must not be empty")
-	}
-	if _, err := session.ValidateWritablePathGrant(in.Paths); err != nil {
-		return nil, GrantNodeWritablePathsResult{}, invalidParams("%v", err)
+	paths, err := writablePathGrantInput(in.Paths, "paths", true)
+	if err != nil {
+		return nil, GrantNodeWritablePathsResult{}, err
 	}
 	result, err := h.svc.MCPGrantNodeWritablePaths(ctx, GrantNodeWritablePathsQuery{
 		RunID:    runID,
 		NodeAddr: nodeAddr,
-		Paths:    in.Paths,
+		Paths:    paths,
 		Reason:   strings.TrimSpace(in.Reason),
 		Caller:   callerIdentity(request),
 	})
@@ -735,6 +732,44 @@ func (h *Handler) grantNodeWritablePathsTool(ctx context.Context, request *mcp.C
 		return nil, GrantNodeWritablePathsResult{}, toJSONRPCError(err)
 	}
 	return nil, *result, nil
+}
+
+// writablePathGrantInput validates a JSON-typed writable path grant list manually so a wrong JSON
+// type (for example a bare string instead of an array) becomes a JSON-RPC InvalidParams error
+// instead of the SDK's schema-validation CallToolResult{IsError:true}.
+func writablePathGrantInput(value any, field string, required bool) ([]string, error) {
+	if value == nil {
+		if required {
+			return nil, invalidParams("%s is required", field)
+		}
+		return nil, nil
+	}
+	var raw []string
+	switch typed := value.(type) {
+	case []any:
+		raw = make([]string, 0, len(typed))
+		for _, item := range typed {
+			text, ok := item.(string)
+			if !ok {
+				return nil, invalidParams("%s must be an array of strings", field)
+			}
+			raw = append(raw, text)
+		}
+	case []string:
+		raw = typed
+	default:
+		return nil, invalidParams("%s must be an array of strings", field)
+	}
+	if len(raw) == 0 {
+		if required {
+			return nil, invalidParams("%s must not be empty", field)
+		}
+		return nil, nil
+	}
+	if _, err := session.ValidateWritablePathGrant(raw); err != nil {
+		return nil, invalidParams("%v", err)
+	}
+	return raw, nil
 }
 
 // --------------------------------------------------------------------------- sofa_upsert_vars / sofa_delete_var
