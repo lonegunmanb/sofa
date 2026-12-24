@@ -137,6 +137,7 @@ type domainTaskStore struct {
 	resumes     []task.ResumeTaskReq
 	cancels     []task.CancelTaskReq
 	now         func() time.Time
+	ackHook     func()
 }
 
 var realNibNow = func() time.Time {
@@ -195,7 +196,19 @@ func (s *domainTaskStore) CancelTask(_ context.Context, req *task.CancelTaskReq)
 	return resp, err
 }
 
+func (s *domainTaskStore) setAckHook(hook func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ackHook = hook
+}
+
 func (s *domainTaskStore) AckTaskTerminal(context.Context, *task.AckTaskTerminalReq) (*task.AckTaskTerminalResp, error) {
+	s.mu.Lock()
+	hook := s.ackHook
+	s.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	return &task.AckTaskTerminalResp{Accepted: true}, nil
 }
 

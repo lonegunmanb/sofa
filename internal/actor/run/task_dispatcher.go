@@ -15,6 +15,7 @@ import (
 	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/git/substrate"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/protocol"
 )
 
@@ -825,6 +826,10 @@ type dispatchCallOutcome struct {
 	err  error
 	// taskID is the deterministic nib TaskID produced by a nib-backed dispatch.
 	taskID string
+	// terminal carries nib's authoritative GetTask snapshot when a rejected resume discovered
+	// the task already settled. The reconcile fold adopts the receipt through the normal
+	// pin -> persist -> ACK pipeline instead of synthesizing a start reply.
+	terminal *task.GetTaskResp
 }
 
 // queueGitTaskLocked records (or reuses) the single outstanding Git operation of a node and queues

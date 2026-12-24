@@ -143,7 +143,7 @@ func issue170RequireRejection(t *testing.T, srv *realNibTestServer, observed <-c
 	}
 	require.Equal(t, model.TaskStatusPaused, first.before.Status)
 	committedStatus := live
-	if live == model.TaskStatusFailed {
+	if live != model.TaskStatusQueued {
 		committedStatus = model.TaskStatusRunning
 	}
 	require.Equal(t, committedStatus, first.after.Status)
@@ -186,10 +186,9 @@ func TestIssue170ResumeRejected_Adversarial(t *testing.T) {
 			attempt := issue170RequireRejection(t, srv, observed, paused, tc.live)
 			afterResume := qcNodeSummary(t, h, issue170Worker)
 			if tc.live != model.TaskStatusFailed {
-				// Characterize the persisted bug before a later reconcile or worker event.
 				record := persistedNodeRecord(t, loadPersistedRunStateMap(t, h.runSM), issue170Worker)
-				assert.Equal(t, issue170Rejection, record["error_message"])
-				issue170AssertNode(t, afterResume, paused, run.StatusPending, issue170Rejection)
+				assert.Empty(t, record["error_message"])
+				issue170AssertNode(t, afterResume, paused, tc.want, "")
 			}
 			_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "issue170 recheck"})
 			require.NoError(t, err)
@@ -203,7 +202,6 @@ func TestIssue170ResumeRejected_Adversarial(t *testing.T) {
 				return
 			}
 			t.Run("idempotent_noop", func(t *testing.T) {
-				t.Skip("pending implementation in next worker")
 				issue170AssertNode(t, afterResume, paused, tc.want, "")
 				issue170AssertNode(t, afterReconcile, paused, tc.want, "")
 			})
@@ -213,13 +211,12 @@ func TestIssue170ResumeRejected_Adversarial(t *testing.T) {
 
 func issue170AssertTerminalFailure(t *testing.T, h *runHarness, paused, got run.NodeRunSummary) {
 	t.Helper()
-	issue170AssertNode(t, got, paused, run.StatusFailed, issue170Rejection)
+	issue170AssertNode(t, got, paused, run.StatusFailed, issue170Failure)
 	state, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
 	require.NoError(t, err)
 	assert.Equal(t, run.RunStatusFailed, state.Status)
 	assert.Contains(t, state.ErrorMessage, issue170Failure)
 	t.Run("preserves_worker_failure", func(t *testing.T) {
-		t.Skip("pending implementation in next worker")
 		assert.Equal(t, issue170Failure, got.ErrorMessage)
 	})
 }
