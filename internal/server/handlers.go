@@ -3843,7 +3843,7 @@ func (s *Server) answerNibDecision(ctx context.Context, req RespondDecisionReque
 		if err != nil {
 			return nil, true, wrapNibProxyError(badRequestAPIError(err.Error()))
 		}
-		if err := s.persistDecisionWritablePaths(ctx, *decision, req, normalized); err != nil {
+		if err := s.persistDecisionWritablePaths(ctx, *decision, &req, normalized); err != nil {
 			return nil, true, err
 		}
 	}
@@ -3897,7 +3897,7 @@ func isTrapDecisionCard(card run.DecisionCard, decision nibclient.Decision) bool
 func (s *Server) persistDecisionWritablePaths(
 	ctx context.Context,
 	decision nibclient.Decision,
-	req RespondDecisionRequest,
+	req *RespondDecisionRequest,
 	normalized []string,
 ) error {
 	if s.cfg.Backend == nil {

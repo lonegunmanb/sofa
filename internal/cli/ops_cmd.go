@@ -40,8 +40,19 @@ func newRunsCommand(opts Options) *cobra.Command {
 		newRunsGetCommand(opts),
 		newRunsWaitCommand(opts),
 		newRunsAskCommand(opts),
+		newRunsNodesCommand(opts),
 	)
 	return runsCmd
+}
+
+func newRunsNodesCommand(opts Options) *cobra.Command {
+	nodesCmd := &cobra.Command{
+		Use:   "nodes",
+		Short: "Control individual workflow nodes",
+		Args:  usageArgs(cobra.NoArgs),
+	}
+	nodesCmd.AddCommand(newNodesGrantWritablePathsCommand(opts))
+	return nodesCmd
 }
 
 func newRunsListCommand(opts Options) *cobra.Command {
