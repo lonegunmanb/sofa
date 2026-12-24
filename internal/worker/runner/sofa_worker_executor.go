@@ -1987,15 +1987,39 @@ func effectiveWritablePathsForRun(task nibworker.AssignedTask, payload SofaWorke
 	if err != nil {
 		return nil, fmt.Errorf("sofa executor: invalid granted_writable_paths in decision answer: %w", err)
 	}
-	grants := make([]string, 0, len(payloadGrants)+len(answerGrants))
-	grants = append(grants, payloadGrants...)
-	grants = append(grants, answerGrants...)
+	grants := mergeUniqueWritablePathGrants(payloadGrants, answerGrants)
+	if len(grants) > nibsession.MaxWritablePathGrants {
+		return nil, fmt.Errorf(
+			"sofa executor: effective writable_paths grants exceed the per-node limit of %d unique entries (got %d)",
+			nibsession.MaxWritablePathGrants, len(grants),
+		)
+	}
 	return nibsession.ComputeEffectiveWritablePaths(payload.Worker.WritablePaths, grants), nil
+}
+
+func mergeUniqueWritablePathGrants(lists ...[]string) []string {
+	total := 0
+	for _, list := range lists {
+		total += len(list)
+	}
+	out := make([]string, 0, total)
+	seen := make(map[string]struct{}, total)
+	for _, list := range lists {
+		for _, entry := range list {
+			if _, duplicate := seen[entry]; duplicate {
+				continue
+			}
+			seen[entry] = struct{}{}
+			out = append(out, entry)
+		}
+	}
+	return out
 }
 
 // decisionAnswerWritablePathGrants extracts the operator-granted writable_paths from a structured
 // decision answer object. Legacy plain-string/object answers without the grant field yield no
-// grants; a present-but-malformed grant field fails closed.
+// grants; a present grant field that is malformed, JSON null, or not an array of strings fails
+// closed.
 func decisionAnswerWritablePathGrants(raw json.RawMessage) ([]string, error) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed[0] != '{' {
@@ -2008,6 +2032,9 @@ func decisionAnswerWritablePathGrants(raw json.RawMessage) ([]string, error) {
 	rawGrants, ok := envelope["granted_writable_paths"]
 	if !ok {
 		return nil, nil
+	}
+	if strings.TrimSpace(string(rawGrants)) == "null" {
+		return nil, fmt.Errorf("granted_writable_paths must be an array of workspace-relative paths, not null")
 	}
 	var grants []string
 	if err := json.Unmarshal(rawGrants, &grants); err != nil {
@@ -3134,6 +3161,7 @@ func scrubDecisionRequestStrict(secrets nibworker.SecretAccess, request *session
 	out.Tags = scrubStrictStrings(secrets, out.Tags)
 	out.RecommendedReason = scrubStrictSecretMessage(secrets, out.RecommendedReason)
 	out.OptionHints = scrubStrictOptionHints(secrets, out.OptionHints)
+	out.RequestedWritablePaths = scrubStrictStrings(secrets, out.RequestedWritablePaths)
 	out.WidgetHTML = scrubStrictSecretMessage(secrets, out.WidgetHTML)
 	if request.Questions != nil {
 		out.Questions = make([]session.DecisionQuestion, len(request.Questions))
