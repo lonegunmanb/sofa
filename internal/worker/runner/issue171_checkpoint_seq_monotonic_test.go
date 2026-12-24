@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -41,9 +42,6 @@ func TestIssue171CheckpointSequence_Adversarial(t *testing.T) {
 		{name: "cross_generation_resume", resume: true, generation: 2, localSeqs: []uint64{8, 9}, actorSeqs: []uint64{1, 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.stale {
-				t.Skip("pending implementation in next worker")
-			}
 			t.Parallel()
 			f := newIssue171Fixture(t)
 			var actor, prior *gentask.TaskActor
@@ -125,6 +123,105 @@ func TestIssue171CheckpointSequence_RejectsBrokenCaller(t *testing.T) {
 	}
 }
 
+// TestIssue171CheckpointSequence_StaleAssignmentUsesDurableWatermark locks in QC-001:
+// a resumed attempt with a stale seq-7 assignment must observe the durable actor
+// watermark (9) and emit strictly increasing sequences above it.
+func TestIssue171CheckpointSequence_StaleAssignmentUsesDurableWatermark(t *testing.T) {
+	t.Parallel()
+	f := newIssue171Fixture(t)
+	actor, snapshot := f.pauseAndRestartAt(t, 9)
+	require.Equal(t, uint64(7), snapshot.Seq)
+
+	req := f.resume(t, actor)
+	// Replay the original seq-7 tuple with the current attempt and lease.
+	req.CheckpointSeq = snapshot.Seq
+	req.CheckpointBlobKey = snapshot.BlobKey
+	req.CheckpointDigest = snapshot.OutcomeDigest
+
+	result := f.run(t, actor, req, nil)
+	require.NoError(t, result.err)
+	require.Equal(t, uint64(7), result.restoredSeq, "restored diary stays at seq 7")
+	require.Equal(t, []uint64{8, 9}, result.localSeqs, "new diaries keep local numbering 8 and 9")
+	f.assertHistory(t, actor, req, []uint64{7, 8, 9, 10, 11}, []uint64{8, 9})
+
+	state := f.get(t, actor)
+	require.Equal(t, uint64(10), state.CheckpointHistory[3].Seq)
+	require.Equal(t, uint64(11), state.CheckpointHistory[4].Seq)
+	require.Greater(t, state.CheckpointHistory[3].Seq, uint64(9))
+	require.Greater(t, state.CheckpointHistory[4].Seq, state.CheckpointHistory[3].Seq)
+	require.Equal(t, uint64(8), f.readRecord(t, state.CheckpointHistory[3]).Seq)
+	require.Equal(t, uint64(9), f.readRecord(t, state.CheckpointHistory[4]).Seq)
+}
+
+// TestIssue171CheckpointSequence_GatekeeperMarkerMatchesMirroredActorRef locks in QC-002:
+// the gatekeeper marker must bind to the accepted actor sequence and blob key while
+// the diary record keeps its local sequence.
+func TestIssue171CheckpointSequence_GatekeeperMarkerMatchesMirroredActorRef(t *testing.T) {
+	t.Parallel()
+	f := newIssue171Fixture(t)
+	actor, snapshot := f.pauseAndRestartAt(t, 7)
+	require.Equal(t, uint64(7), snapshot.Seq)
+
+	req := f.resume(t, actor)
+	require.Equal(t, uint64(7), req.CheckpointSeq)
+
+	const treeSHA = "2222222222222222222222222222222222222222"
+	result := f.runScenario(t, actor, req, func(ctx context.Context, assigned executor.AssignedTask, rt executor.Runtime) issue171Result {
+		payload, err := DecodeSofaWorkerTaskPayload(assigned.Spec.Payload)
+		if err != nil {
+			return issue171Result{err: err}
+		}
+		if err := validateTaskFence(assigned, payload.Fence); err != nil {
+			return issue171Result{err: err}
+		}
+		scope := newAttemptScope(assigned.Generation, assigned.Attempt).withOwnership(payload.RunID, payload.NodeAddr)
+		bundle, err := (&SofaWorkerExecutor{}).prepareRun(ctx, assigned, payload, rt, scope)
+		if err != nil {
+			return issue171Result{err: err}
+		}
+		if bundle.cleanup != nil {
+			defer bundle.cleanup()
+		}
+		defer bundle.flushEventStream()
+		out := issue171Result{restoredSeq: bundle.request.RequiredCheckpointSeq}
+		cp := bundle.controlPlane
+		branch := fmt.Sprintf("sofa/ckpt/%s/%s/e%d/gatekeeper", payload.RunID, payload.NodeAddr, payload.Epoch)
+		seq, err := cp.BeginCheckpoint(ctx, payload.Epoch, branch, issue171SHA, session.DiaryInput{Completed: []string{"gatekeeper checkpoint"}})
+		if err != nil {
+			out.err = err
+			return out
+		}
+		out.localSeqs = append(out.localSeqs, seq)
+		if out.err = cp.CompleteCheckpoint(ctx, payload.Epoch, seq, issue171SHA, nil); out.err != nil {
+			return out
+		}
+		out.err = cp.MarkCheckpointGatekeeperVerified(ctx, payload.Epoch, seq, issue171SHA, treeSHA)
+		return out
+	})
+	require.NoError(t, result.err)
+	require.Equal(t, uint64(7), result.restoredSeq)
+	require.Equal(t, []uint64{8}, result.localSeqs)
+
+	state := f.get(t, actor)
+	require.Len(t, state.CheckpointHistory, 2)
+	ref := state.CheckpointHistory[1]
+	require.Equal(t, uint64(9), ref.Seq, "mirror floor maps local 8 to actor 9")
+
+	rec := f.readRecord(t, ref)
+	require.Equal(t, uint64(8), rec.Seq, "diary keeps its local sequence")
+	require.Equal(t, []string{"gatekeeper checkpoint"}, rec.Diary.Completed)
+
+	reader, _, err := f.store.Get(t.Context(), checkpoint.GatekeeperMarkerKey(ref.BlobKey), "")
+	require.NoError(t, err)
+	marker, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.NoError(t, reader.Close())
+	require.True(t, checkpoint.GatekeeperVerificationMatches(marker, ref.Seq, issue171SHA),
+		"marker must match the accepted actor ref sequence and checkpoint SHA")
+	require.False(t, checkpoint.GatekeeperVerificationMatches(marker, rec.Seq, issue171SHA),
+		"marker must not carry the local diary sequence")
+}
+
 type issue171Fixture struct {
 	now   time.Time
 	store *blob.LocalStore
@@ -199,6 +296,13 @@ func (f issue171Fixture) bind(t *testing.T, actor *gentask.TaskActor, state *tas
 
 func (f issue171Fixture) pauseAndRestart(t *testing.T) (*gentask.TaskActor, task.CheckpointRef) {
 	t.Helper()
+	return f.pauseAndRestartAt(t, 8)
+}
+
+// pauseAndRestartAt persists real actor mirrors from sequence 7 through lastActorSeq,
+// all pointing at diary record 7, then pauses and restarts the actor from the same state.
+func (f issue171Fixture) pauseAndRestartAt(t *testing.T, lastActorSeq uint64) (*gentask.TaskActor, task.CheckpointRef) {
+	t.Helper()
 	ctx := t.Context()
 	state := actorrt.NewMemStateManager()
 	actor := f.submitTo(t, 1, NodeExecutionRequest{}, state)
@@ -218,7 +322,7 @@ func (f issue171Fixture) pauseAndRestart(t *testing.T) (*gentask.TaskActor, task
 	require.NoError(t, err)
 	meta, err := f.store.Put(ctx, "runs/run-171/checkpoints/worker.w1/g1-a1/seq-000007.json", bytes.NewReader(record), "")
 	require.NoError(t, err)
-	for _, seq := range []uint64{7, 8} {
+	for seq := uint64(7); seq <= lastActorSeq; seq++ {
 		resp, err := actor.Checkpoint(ctx, &task.CheckpointReq{
 			TaskID: req.TaskID, Generation: req.Generation, Attempt: req.Attempt, LeaseID: req.LeaseID,
 			CheckpointSeq: seq, OutcomeDigest: meta.SHA256, BlobKey: meta.Key, SavedAt: f.now,
@@ -237,11 +341,13 @@ func (f issue171Fixture) pauseAndRestart(t *testing.T) (*gentask.TaskActor, task
 	restarted := f.newActor(req.TaskID, state)
 	durable := f.get(t, restarted)
 	require.Equal(t, model.TaskStatusPaused, durable.Status)
-	require.Equal(t, uint64(8), durable.CheckpointSeq)
-	require.Len(t, durable.CheckpointHistory, 2)
+	require.Equal(t, lastActorSeq, durable.CheckpointSeq)
+	require.Len(t, durable.CheckpointHistory, int(lastActorSeq-6))
 	prior := durable.CheckpointHistory[0]
 	require.Equal(t, uint64(7), prior.Seq)
-	require.Equal(t, uint64(7), f.readRecord(t, durable.CheckpointHistory[1]).Seq)
+	for _, ref := range durable.CheckpointHistory {
+		require.Equal(t, uint64(7), f.readRecord(t, ref).Seq)
+	}
 	return restarted, prior
 }
 
@@ -274,10 +380,17 @@ type issue171Registry struct{ worker.RegistryClient }
 
 func (f issue171Fixture) run(t *testing.T, actor *gentask.TaskActor, req worker.StartTaskReq, beforeMirror func(context.Context, executor.AssignedTask) error) issue171Result {
 	t.Helper()
+	return f.runScenario(t, actor, req, func(ctx context.Context, assigned executor.AssignedTask, rt executor.Runtime) issue171Result {
+		return issue171MirrorTwice(ctx, assigned, rt, beforeMirror)
+	})
+}
+
+func (f issue171Fixture) runScenario(t *testing.T, actor *gentask.TaskActor, req worker.StartTaskReq, scenario func(context.Context, executor.AssignedTask, executor.Runtime) issue171Result) issue171Result {
+	t.Helper()
 	results := make(chan issue171Result, 1)
 	executors := executor.NewBuiltinExecutor()
 	require.NoError(t, executors.Register(SofaWorkerExecutorName, issue171Executor(func(ctx context.Context, assigned executor.AssignedTask, rt executor.Runtime) (executor.Outcome, error) {
-		result := issue171MirrorTwice(ctx, assigned, rt, beforeMirror)
+		result := scenario(ctx, assigned, rt)
 		results <- result
 		if result.err != nil {
 			return executor.Outcome{}, result.err
