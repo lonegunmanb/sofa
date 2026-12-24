@@ -27,7 +27,20 @@ const (
 	WorstCaseMountHostPathBytes = 110
 
 	defaultContainerWorkspaceTarget = "/workspace"
+
+	// Nerdctl's default rootful data store is /var/lib/nerdctl/<address-hash>/volumes/<namespace>,
+	// where the address hash is the first 8 hex characters of SHA-256 of the resolved containerd
+	// address (/run/containerd/containerd.sock -> 1935db59) and the default namespace is
+	// "default". A named volume is mounted from <store>/<volume>/_data, and nerdctl serializes
+	// that resolved path plus Driver="local" into the nerdctl/mounts label.
+	defaultNerdctlVolumeStoreRoot = "/var/lib/nerdctl/1935db59/volumes/default"
 )
+
+// NerdctlNamedVolumeMountPath returns the resolved backing path nerdctl serializes for a named
+// volume under its default rootful configuration.
+func NerdctlNamedVolumeMountPath(volumeName string) string {
+	return path.Join(defaultNerdctlVolumeStoreRoot, volumeName, "_data")
+}
 
 // MountBudget is the estimated size of the serialized nerdctl/mounts label for one node
 // container. LabelBytes counts len(label key) + len(JSON value), matching containerd's
@@ -163,6 +176,10 @@ type MountDescriptor struct {
 	Target   string
 	ReadOnly bool
 	Volume   bool
+	// VolumeName is the nerdctl volume name for Volume mounts. Source then holds the resolved
+	// volume backing path (<store>/<name>/_data); when VolumeName is empty, Source is treated as
+	// the legacy volume-name-only form.
+	VolumeName string
 }
 
 // RenderedNerdctlMountBudgetForDriver computes the exact nerdctl/mounts label size for the given
@@ -186,7 +203,13 @@ func RenderedNerdctlMountBudgetForDriver(runtimeName, driver string, mounts []Mo
 		}
 		if mount.Volume {
 			point.Type = "volume"
-			point.Name = mount.Source
+			point.Driver = "local"
+			if mount.VolumeName != "" {
+				point.Name = mount.VolumeName
+				point.Source = mount.Source
+			} else {
+				point.Name = mount.Source
+			}
 		} else {
 			point.Type = "bind"
 			point.Source = mount.Source

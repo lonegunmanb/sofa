@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,9 +23,8 @@ import (
 // executor must reject the resumed expansion before the container engine starts while the fitting
 // control still starts.
 func TestIssue167_ResumedGrantExpansionExactRenderedMountBudget(t *testing.T) {
-	base, err := os.MkdirTemp("", "i167-")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	base := issue167ShortTempBase(t, "i167-")
+	var err error
 
 	execRoot := issue167ExactLengthDir(t, filepath.Join(base, "e"), 130)
 	workspace := filepath.Join(execRoot, "workspace")
@@ -53,7 +53,7 @@ func TestIssue167_ResumedGrantExpansionExactRenderedMountBudget(t *testing.T) {
 	}
 
 	params := nodeContainerStartParams{
-		Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.NerdctlRuntime, Image: "golang:1.27"},
+		Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.NerdctlRuntime, Image: "golang:1.27", Network: "bridge"},
 		Platform:         harnessinstaller.Platform{OS: "linux", Arch: "amd64"},
 		HostOS:           "linux",
 		HostWorkspaceDir: workspace,
@@ -87,10 +87,148 @@ func TestIssue167_ResumedGrantExpansionExactRenderedMountBudget(t *testing.T) {
 	assert.Contains(t, err.Error(), "4096")
 	assert.Zero(t, starts, "the rejected grant expansion must never reach the container engine")
 
+	// Ordered grants can create a pending directory in the launcher: with generated absent,
+	// ["src/**", "generated/report.txt", "generated"] mounts src and generated, not the full
+	// workspace. Preflight must model that pending mkdir and reject the 4228-byte rendered layout.
+	generatedDir := filepath.Join(workspace, "generated")
+	require.NoDirExists(t, generatedDir)
+	ordered := params
+	ordered.WritablePaths = []string{"src/**", "generated/report.txt", "generated"}
+	orderedBytes := issue167RenderedMountBytes(t, ordered, workHarnessDir, qcHarnessDir)
+	require.Equal(t, 4228, orderedBytes)
+	require.NoDirExists(t, generatedDir, "preflight must not mutate the workspace")
+	_, err = (&WorkerRunner{}).startNodeContainerForEpoch(t.Context(), ordered)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "writable_paths")
+	assert.Contains(t, err.Error(), "mount budget")
+	assert.Zero(t, starts, "the ordered pending-mkdir expansion must never reach the container engine")
+
+	orderedSpec := newNodeContainerSpec(ordered, workHarnessDir, qcHarnessDir, ordered.PluginSocketDir, false, "", "")
+	launcherOrderedBytes := issue167LauncherMountLabelBytes(t, orderedSpec)
+	require.Equal(t, launcherOrderedBytes, orderedBytes, "preflight must match the launcher's rendered mount label")
+	require.Greater(t, launcherOrderedBytes, sandboxspec.ContainerdMountLabelByteLimit)
+
 	target, err := (&WorkerRunner{}).startNodeContainerForEpoch(t.Context(), params)
 	require.NoError(t, err)
 	require.NotNil(t, target)
 	assert.Equal(t, 1, starts, "the fitting control layout must still start")
+}
+
+// TestIssue167_RenderedMountBudgetCountsNerdctlNestingVolumes reproduces the QC-001 nesting
+// boundary: with nerdctl nesting enabled, nerdctl serializes each named volume's resolved backing
+// path and Driver="local" into the mounts label. The control fits; approving one more writable root
+// overflows and must be rejected before the container engine starts.
+func TestIssue167_RenderedMountBudgetCountsNerdctlNestingVolumes(t *testing.T) {
+	base := issue167ShortTempBase(t, "i167nest-")
+	var err error
+
+	execRoot := issue167ExactLengthDir(t, filepath.Join(base, "e"), 100)
+	workspace := filepath.Join(execRoot, "workspace")
+	require.Len(t, workspace, 110)
+	require.NoError(t, os.MkdirAll(filepath.Join(workspace, ".git"), 0o700))
+	require.NoError(t, os.MkdirAll(filepath.Join(workspace, "src"), 0o700))
+	bundleDir := issue167ExactLengthDir(t, filepath.Join(base, "b"), 45)
+	workHarnessDir := issue167ExactLengthDir(t, filepath.Join(base, "wh"), 100)
+	qcHarnessDir := issue167ExactLengthDir(t, filepath.Join(base, "qh"), 100)
+
+	prepareNodeHarnessDirOriginal := prepareNodeHarnessDir
+	t.Cleanup(func() { prepareNodeHarnessDir = prepareNodeHarnessDirOriginal })
+	prepareNodeHarnessDir = func(_ context.Context, cfg harnessspec.HarnessConfig, _ harnessinstaller.Platform, _ harnessinstaller.ResolveOptions) (string, error) {
+		if cfg.Name == "qc" {
+			return qcHarnessDir, nil
+		}
+		return workHarnessDir, nil
+	}
+
+	startNodeContainerFnOriginal := startNodeContainerFn
+	t.Cleanup(func() { startNodeContainerFn = startNodeContainerFnOriginal })
+	starts := 0
+	startNodeContainerFn = func(_ context.Context, _ sandboxruntime.Engine, _ sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
+		starts++
+		return sandboxruntime.NodeContainerHandle{ContainerName: "issue167-nest-node"}, nil
+	}
+
+	params := nodeContainerStartParams{
+		Sandbox: sandboxspec.SandboxConfig{
+			Runtime: sandboxspec.NerdctlRuntime,
+			Image:   "golang:1.27",
+			Network: "bridge",
+			ContainerNesting: &sandboxspec.ContainerNestingSpec{
+				Runtime:        "docker",
+				Image:          sandboxspec.DefaultNestedDockerImage,
+				Privileged:     true,
+				StartupTimeout: sandboxspec.DefaultNestingStartupTimeout,
+			},
+		},
+		Platform:         harnessinstaller.Platform{OS: "linux", Arch: "amd64"},
+		HostOS:           "linux",
+		HostWorkspaceDir: workspace,
+		WritablePaths:    []string{"src/**"},
+		BundleDir:        bundleDir,
+		ImportsDir:       filepath.Join(execRoot, "imports"),
+		ArtifactsDir:     filepath.Join(execRoot, "artifacts"),
+		SkillsRootDir:    filepath.Join(execRoot, "skills"),
+		WorkToolsDir:     filepath.Join(execRoot, "tools", "work"),
+		QCToolsDir:       filepath.Join(execRoot, "tools", "qc"),
+		WorkStoreDir:     filepath.Join(execRoot, "work-session-store"),
+		QCStoreDir:       filepath.Join(execRoot, "qc-session-store"),
+		WorkToolIPCDir:   filepath.Join(execRoot, "tool-ipc", "work"),
+		QCToolIPCDir:     filepath.Join(execRoot, "tool-ipc", "qc"),
+		PluginSocketDir:  filepath.Join(execRoot, "plugin-sock"),
+		WorkHarness:      harnessspec.HarnessConfig{Name: "work"},
+		QCHarness:        &harnessspec.HarnessConfig{Name: "qc"},
+	}
+
+	controlBytes := issue167RenderedMountBytes(t, params, workHarnessDir, qcHarnessDir)
+	require.Equal(t, 3979, controlBytes, "default rootful named-volume backing paths and Driver=local must be charged")
+
+	expanded := params
+	expanded.WritablePaths = []string{"src/**", "generated/report.txt"}
+	expandedBytes := issue167RenderedMountBytes(t, expanded, workHarnessDir, qcHarnessDir)
+	require.Equal(t, 4203, expandedBytes)
+	require.Greater(t, expandedBytes, sandboxspec.ContainerdMountLabelByteLimit)
+
+	_, err = (&WorkerRunner{}).startNodeContainerForEpoch(t.Context(), expanded)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "writable_paths")
+	assert.Contains(t, err.Error(), "mount budget")
+	assert.Contains(t, err.Error(), "4096")
+	assert.Zero(t, starts, "the nesting volume expansion must never reach the container engine")
+
+	target, err := (&WorkerRunner{}).startNodeContainerForEpoch(t.Context(), params)
+	require.NoError(t, err)
+	require.NotNil(t, target)
+	assert.Equal(t, 1, starts, "the fitting nesting control layout must still start")
+}
+
+// issue167ShortTempBase picks the shortest writable standard temp root so fixture path lengths do
+// not depend on a long host TMPDIR (for example macOS /var/folders or a CI scratch directory).
+func issue167ShortTempBase(t *testing.T, pattern string) string {
+	t.Helper()
+	var best string
+	for _, root := range []string{"/tmp", "/var/tmp", ""} {
+		if root != "" {
+			info, err := os.Stat(root)
+			if err != nil || !info.IsDir() {
+				continue
+			}
+		}
+		dir, err := os.MkdirTemp(root, pattern)
+		if err != nil {
+			continue
+		}
+		if best == "" || len(dir) < len(best) {
+			if best != "" {
+				_ = os.RemoveAll(best)
+			}
+			best = dir
+			continue
+		}
+		_ = os.RemoveAll(dir)
+	}
+	require.NotEmpty(t, best, "no writable temporary root available")
+	t.Cleanup(func() { _ = os.RemoveAll(best) })
+	return best
 }
 
 func issue167ExactLengthDir(t *testing.T, prefix string, length int) string {
@@ -110,15 +248,57 @@ func issue167RenderedMountBytes(t *testing.T, params nodeContainerStartParams, w
 	return budget.LabelBytes
 }
 
+// issue167LauncherMountLabelBytes renders the real launcher run arguments and maps them through
+// nerdctl's dockercompat.MountPoint encoding, independent of the descriptor encoder under test.
+func issue167LauncherMountLabelBytes(t *testing.T, spec sandboxruntime.NodeContainerSpec) int {
+	t.Helper()
+	layout, err := sandboxruntime.NodeContainerLayout(spec)
+	require.NoError(t, err)
+	args, err := sandboxruntime.BuildRunArgs(layout)
+	require.NoError(t, err)
+	type nerdctlMountPoint struct {
+		Type        string `json:",omitempty"`
+		Name        string `json:",omitempty"`
+		Source      string
+		Destination string
+		Driver      string `json:",omitempty"`
+		Mode        string
+		RW          bool
+		Propagation string
+	}
+	points := make([]nerdctlMountPoint, 0, len(args)/2)
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] != "-v" && args[i] != "--volume" {
+			continue
+		}
+		parts := strings.Split(args[i+1], ":")
+		require.Len(t, parts, 3, "unexpected launcher volume flag %q", args[i+1])
+		source, target, mode := parts[0], parts[1], parts[2]
+		point := nerdctlMountPoint{Destination: target, Mode: mode, RW: mode == "rw"}
+		if strings.Contains(source, "/") || source == "." || strings.HasPrefix(source, "~") {
+			point.Type = "bind"
+			point.Source = source
+		} else {
+			point.Type = "volume"
+			point.Name = source
+			point.Source = sandboxspec.NerdctlNamedVolumeMountPath(source)
+			point.Driver = "local"
+		}
+		points = append(points, point)
+	}
+	encoded, err := json.Marshal(points)
+	require.NoError(t, err)
+	return len(sandboxspec.ContainerdNerdctlMountsLabelKey) + len(encoded)
+}
+
 // TestIssue167_RenderedMountBudgetIncludesOptionalRoleAndPreviousEpochMounts pins QC-001's
 // optional-mount gap: the exact rendered budget must charge conditional previous-epoch data and
 // duo_review expert role mounts, not just the fixed work/qc system list. A resumed grant expansion
 // that pushes such a layout past containerd's 4096-byte label is rejected before the container
 // engine starts while the fitting control still starts.
 func TestIssue167_RenderedMountBudgetIncludesOptionalRoleAndPreviousEpochMounts(t *testing.T) {
-	base, err := os.MkdirTemp("", "i167opt-")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	base := issue167ShortTempBase(t, "i167opt-")
+	var err error
 
 	execRoot := issue167ExactLengthDir(t, filepath.Join(base, "e"), 30)
 	workspace := filepath.Join(execRoot, "workspace")
@@ -157,7 +337,7 @@ func TestIssue167_RenderedMountBudgetIncludesOptionalRoleAndPreviousEpochMounts(
 	expert1 := harnessspec.HarnessConfig{Name: "expert1"}
 	expert2 := harnessspec.HarnessConfig{Name: "expert2"}
 	params := nodeContainerStartParams{
-		Sandbox:           sandboxspec.SandboxConfig{Runtime: sandboxspec.NerdctlRuntime, Image: "golang:1.27"},
+		Sandbox:           sandboxspec.SandboxConfig{Runtime: sandboxspec.NerdctlRuntime, Image: "golang:1.27", Network: "bridge"},
 		Platform:          harnessinstaller.Platform{OS: "linux", Arch: "amd64"},
 		HostOS:            "linux",
 		HostWorkspaceDir:  workspace,

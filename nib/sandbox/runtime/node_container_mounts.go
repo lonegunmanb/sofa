@@ -127,14 +127,23 @@ func appendNestingMountDescriptors(descriptors []sandboxspec.MountDescriptor, la
 				Target:   ContainerNestingTLSClientDir,
 				ReadOnly: true,
 			},
-			sandboxspec.MountDescriptor{Source: tmpVol, Target: "/tmp", Volume: true},
+			nerdctlNamedVolumeDescriptor(tmpVol, "/tmp"),
 		), nil
 	}
 	sockVol, tmpVol := nestingVolumeNames(layout.ContainerName)
 	return append(descriptors,
-		sandboxspec.MountDescriptor{Source: sockVol, Target: ContainerNestingSocketDir, Volume: true},
-		sandboxspec.MountDescriptor{Source: tmpVol, Target: "/tmp", Volume: true},
+		nerdctlNamedVolumeDescriptor(sockVol, ContainerNestingSocketDir),
+		nerdctlNamedVolumeDescriptor(tmpVol, "/tmp"),
 	), nil
+}
+
+func nerdctlNamedVolumeDescriptor(volumeName, target string) sandboxspec.MountDescriptor {
+	return sandboxspec.MountDescriptor{
+		Source:     sandboxspec.NerdctlNamedVolumeMountPath(volumeName),
+		Target:     target,
+		Volume:     true,
+		VolumeName: volumeName,
+	}
 }
 
 func isolatedSidecarTLSClientDir(tlsTempRoot string) string {
@@ -187,20 +196,48 @@ func nodeContainerWorkspaceMountDescriptors(hostWorkspace string, readOnlyWorksp
 	if globs, normalizeErr := validateAndNormalizeWritablePaths(writablePaths); normalizeErr == nil {
 		normalized = globs
 	}
+	subMounts, fallback, err := nodeContainerWritableSubMounts(absWorkspace, normalized)
+	if err != nil {
+		return nil, err
+	}
+	if fallback {
+		return fullWorkspace(), nil
+	}
+	workspace.ReadOnly = true
+	mounts := make([]sandboxspec.MountDescriptor, 0, 2+len(subMounts))
+	mounts = append(mounts, workspace)
+	mounts = append(mounts, subMounts...)
+	if gitExists {
+		mounts = append(mounts, git)
+	}
+	return mounts, nil
+}
+
+// nodeContainerWritableSubMounts mirrors computeWorkspaceSubMounts without mutating the
+// workspace. It reports fallback when the launcher would mount the full writable workspace.
+func nodeContainerWritableSubMounts(absWorkspace string, normalized []string) ([]sandboxspec.MountDescriptor, bool, error) {
 	seen := make(map[string]struct{}, len(normalized))
+	// ComputeWorkspaceMounts creates a missing top-level directory when an earlier multi-segment
+	// writable path names it (for example "generated/report.txt"), so a later single-segment
+	// literal ("generated") sees an existing directory instead of falling back to the full
+	// workspace. Model those pending mkdirs without mutating the filesystem.
+	pendingDirs := make(map[string]struct{}, len(normalized))
 	subMounts := make([]sandboxspec.MountDescriptor, 0, len(normalized))
 	for _, raw := range normalized {
 		first := nodeWritableTopLevel(raw)
 		if first == "." || nodeHasGlobMeta(first) {
-			return fullWorkspace(), nil
+			return nil, true, nil
 		}
-		if len(strings.Split(raw, "/")) == 1 {
-			if _, err := os.Lstat(filepath.Join(absWorkspace, first)); err != nil {
-				// ComputeWorkspaceMounts falls back to the full workspace when a single-segment
-				// writable root does not exist yet.
-				if os.IsNotExist(err) {
-					return fullWorkspace(), nil
-				}
+		if _, pending := pendingDirs[first]; !pending {
+			pendingDir, fallback, err := nodeWritableRootState(absWorkspace, first, strings.Contains(raw, "/"))
+			if err != nil {
+				return nil, false, err
+			}
+			if fallback {
+				return nil, true, nil
+			}
+			if pendingDir {
+				pendingDirs[first] = struct{}{}
 			}
 		}
 		if _, duplicate := seen[first]; duplicate {
@@ -212,14 +249,30 @@ func nodeContainerWorkspaceMountDescriptors(hostWorkspace string, readOnlyWorksp
 			Target: path.Join(DefaultContainerWorkingDir, first),
 		})
 	}
-	workspace.ReadOnly = true
-	mounts := make([]sandboxspec.MountDescriptor, 0, 2+len(subMounts))
-	mounts = append(mounts, workspace)
-	mounts = append(mounts, subMounts...)
-	if gitExists {
-		mounts = append(mounts, git)
+	return subMounts, false, nil
+}
+
+func nodeWritableRootState(absWorkspace, first string, multiSegment bool) (pendingDir, fallback bool, err error) {
+	info, lstatErr := os.Lstat(filepath.Join(absWorkspace, first))
+	switch {
+	case lstatErr == nil:
+		if info.Mode()&os.ModeSymlink != 0 {
+			return false, false, fmt.Errorf("writable_paths root %q is a symlink", first)
+		}
+		if multiSegment && !info.IsDir() {
+			return false, false, fmt.Errorf("writable_paths root %q is not a directory", first)
+		}
+		return false, false, nil
+	case os.IsNotExist(lstatErr):
+		if multiSegment {
+			return true, false, nil
+		}
+		// ComputeWorkspaceMounts falls back to the full workspace when a
+		// single-segment writable root does not exist yet.
+		return false, true, nil
+	default:
+		return false, false, fmt.Errorf("inspect writable_paths root %q: %w", first, lstatErr)
 	}
-	return mounts, nil
 }
 
 func nodeWritableTopLevel(raw string) string {
