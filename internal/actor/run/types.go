@@ -784,15 +784,17 @@ type OnAfterStepResultResp struct {
 // GitTaskResultReq reports the outcome of one out-of-turn Git operation. The fencing token is
 // (RunID, NodeAddr, Kind, Token) and the node epoch carried by NodeAddr's pending record.
 type GitTaskResultReq struct {
-	RunID        string    `json:"run_id"`
-	NodeAddr     string    `json:"node_addr"`
-	Kind         GitOpKind `json:"kind"`
-	Token        string    `json:"token"`
-	Ref          string    `json:"ref,omitempty"`
-	BaseSHA      string    `json:"base_sha,omitempty"`
-	ResolvedSHA  string    `json:"resolved_sha,omitempty"`
-	ErrorMessage string    `json:"error_message,omitempty"`
-	OccurredAt   time.Time `json:"occurred_at"`
+	RunID                string    `json:"run_id"`
+	NodeAddr             string    `json:"node_addr"`
+	Kind                 GitOpKind `json:"kind"`
+	Token                string    `json:"token"`
+	Ref                  string    `json:"ref,omitempty"`
+	BaseSHA              string    `json:"base_sha,omitempty"`
+	CandidateRef         string    `json:"candidate_ref,omitempty"`
+	ResolvedSHA          string    `json:"resolved_sha,omitempty"`
+	CandidateResolvedSHA string    `json:"candidate_resolved_sha,omitempty"`
+	ErrorMessage         string    `json:"error_message,omitempty"`
+	OccurredAt           time.Time `json:"occurred_at"`
 }
 
 // GitTaskResultResp acknowledges a Git task callback. IgnoredStale marks a reply that no longer owned

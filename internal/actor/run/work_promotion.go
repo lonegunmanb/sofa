@@ -30,6 +30,10 @@ const (
 	// GitOpReconcileWorkPromotion resolves the remote tip of a shared work ref so a lost callback,
 	// timeout or restart converges the local promotion ledger before the next push.
 	GitOpReconcileWorkPromotion GitOpKind = "RECONCILE_WORK_PROMOTION"
+	// GitOpPublishAfterChainCandidate pins an after-chain's final external pair under a distinct
+	// managed candidate ref so downstream merges can fetch the exact commit even if the upstream
+	// branch advances before dispatch.
+	GitOpPublishAfterChainCandidate GitOpKind = "PUBLISH_AFTER_CHAIN_CANDIDATE"
 )
 
 // workPromotionRecord is the durable, ref-scoped state machine of one shared work ref. It is keyed
@@ -40,6 +44,8 @@ type workPromotionRecord struct {
 	DesiredSHA    string    `json:"desired_sha,omitempty"`
 	InFlightSHA   string    `json:"in_flight_sha,omitempty"`
 	PromotedSHA   string    `json:"promoted_sha,omitempty"`
+	CandidateRef  string    `json:"candidate_ref,omitempty"`
+	CandidateSHA  string    `json:"candidate_sha,omitempty"`
 	InFlightEpoch uint64    `json:"in_flight_epoch,omitempty"`
 	StartedAt     time.Time `json:"started_at,omitempty"`
 	LastError     string    `json:"last_error,omitempty"`
@@ -72,7 +78,130 @@ func isWorkPromotionKind(kind GitOpKind) bool {
 // isRetryableWorkGitKind reports Git operations whose failure keeps the node non-terminal so the
 // next reconciliation can retry instead of failing the run.
 func isRetryableWorkGitKind(kind GitOpKind) bool {
-	return isWorkPromotionKind(kind) || kind == GitOpResolveWorkCandidate
+	return isWorkPromotionKind(kind) || kind == GitOpResolveWorkCandidate ||
+		kind == GitOpPublishAfterChainCandidate
+}
+
+// isForceAcceptAllowedGitKind reports Git operations that may advance while a terminal run still
+// carries a pending force-accept.
+func isForceAcceptAllowedGitKind(kind GitOpKind) bool {
+	return isWorkPromotionKind(kind) || kind == GitOpPublishAfterChainCandidate
+}
+
+// forceAcceptCandidateRef returns the epoch-scoped candidate ref a pending force-accept must
+// publish alongside its shared work ref. Non-force-accept nodes have no companion candidate.
+func forceAcceptCandidateRef(st *persistedRunState, rec *nodeStateRecord) string {
+	if rec == nil || !rec.ForceAcceptPending {
+		return ""
+	}
+	if ref := canonicalBranchName(rec.CandidateBranch); gitx.IsCandidateBranch(runBranchNamespaces, ref) {
+		return ref
+	}
+	if st == nil {
+		return ""
+	}
+	ref := gitx.CandidateBranchName(runBranchNamespaces, st.RunID, rec.CanonicalAddress, forceAcceptCandidateEpoch(rec))
+	if gitx.IsCandidateBranch(runBranchNamespaces, ref) {
+		return ref
+	}
+	return ""
+}
+
+// forceAcceptCandidateConfirmed reports whether the promotion record already confirmed the exact
+// current-epoch candidate ref at the accepted commit. A shared-ref match alone is not enough: a
+// same-SHA rerun bumps the epoch and must still publish its own candidate ref.
+func forceAcceptCandidateConfirmed(rec *nodeStateRecord, promo workPromotionRecord, candidateRef, desired string) bool {
+	if rec == nil || !rec.ForceAcceptPending {
+		return true
+	}
+	if candidateRef == "" || !gitx.IsValidCommitSHA(desired) {
+		return false
+	}
+	return canonicalBranchName(promo.CandidateRef) == candidateRef &&
+		strings.EqualFold(strings.TrimSpace(promo.CandidateSHA), desired)
+}
+
+// afterChainCandidateRef derives the distinct managed candidate ref that pins an after-chain's
+// final external commit. It lives under the candidate namespace so DeleteRun reclaims it and is
+// deliberately distinct from the checkpoint's epoch candidate ref.
+func afterChainCandidateRef(st *persistedRunState, rec *nodeStateRecord, sha string) string {
+	if st == nil || rec == nil || !gitx.IsValidCommitSHA(sha) {
+		return ""
+	}
+	base := gitx.CandidateBranchName(runBranchNamespaces, st.RunID, rec.CanonicalAddress, forceAcceptCandidateEpoch(rec))
+	short := sha
+	if len(short) > 12 {
+		short = short[:12]
+	}
+	ref := base + "-after-" + short
+	if !gitx.IsCandidateBranch(runBranchNamespaces, ref) {
+		return ""
+	}
+	return ref
+}
+
+// afterChainMergeCandidateReady reports whether an after-chain's final pair may feed a downstream
+// merge: an unverified tool echo or an unconfirmed pinned candidate must stay closed.
+func afterChainMergeCandidateReady(rec *nodeStateRecord) bool {
+	if rec == nil {
+		return false
+	}
+	return !rec.AfterChainUnverified && !rec.AfterChainCandidatePending
+}
+
+// hasPendingMergeNode reports whether the run still owns a merge node that has not succeeded.
+func hasPendingMergeNode(st *persistedRunState) bool {
+	if st == nil {
+		return false
+	}
+	for _, rec := range st.Nodes {
+		if rec != nil && rec.Kind == "merge" && rec.Status != StatusSucceeded {
+			return true
+		}
+	}
+	return false
+}
+
+// isSerializedSliceRecord reports whether rec is one materialized slice of a rolling
+// serialized_worker chain, whose published pair becomes the next slice's dispatch baseline.
+func isSerializedSliceRecord(st *persistedRunState, rec *nodeStateRecord) bool {
+	if st == nil || rec == nil || rec.ParentDynamicAddr == "" {
+		return false
+	}
+	parent := st.Nodes[rec.ParentDynamicAddr]
+	return parent != nil && parent.Kind == "serialized_worker"
+}
+
+// confirmAfterChainCandidatePin records that the pinned candidate ref now serves the exact final
+// commit. It adopts the managed ref as the merge candidate and supersedes any checkpoint
+// publication state so a confirmed checkpoint SHA no longer gates downstream release.
+func confirmAfterChainCandidatePin(st *persistedRunState, rec *nodeStateRecord, pinnedRef, sha string) {
+	if rec == nil {
+		return
+	}
+	pinnedRef = canonicalBranchName(pinnedRef)
+	sha = strings.TrimSpace(sha)
+	if pinnedRef == "" || !gitx.IsValidCommitSHA(sha) {
+		return
+	}
+	rec.AfterChainCandidateRef = pinnedRef
+	rec.AfterChainCandidateSHA = sha
+	rec.AfterChainCandidatePending = false
+	rec.AfterChainCandidateConfirmed = true
+	rec.AfterChainUnverified = false
+	rec.AfterChainUnverifiedBranch = ""
+	rec.AfterChainUnverifiedSHA = ""
+	switch rec.Kind {
+	case "worker", "dynamic_worker", "serialized_worker":
+		rec.CandidateBranch = pinnedRef
+	}
+	if (st != nil && st.PublicationRequired) || rec.PublicationPending != nil ||
+		strings.TrimSpace(rec.PublicationConfirmedSHA) != "" {
+		rec.PublicationPending = nil
+		rec.PublicationConfirmedSHA = sha
+		rec.PublicationMergeReleased = true
+		rec.PublicationDownstreamReleased = true
+	}
 }
 
 // workPromotionRef returns the shared ref a record promotes to. A serialized coordinator mirrors
@@ -97,6 +226,14 @@ func workPromotionPublished(st *persistedRunState, rec *nodeStateRecord) bool {
 	if st == nil || rec == nil {
 		return true
 	}
+	if rec.Kind == "worker" || rec.Kind == "dynamic_worker" || rec.Kind == "serialized_worker" {
+		if rec.AfterChainCandidatePending {
+			return false
+		}
+		if rec.AfterChainCandidateConfirmed && strings.TrimSpace(rec.AfterChainCandidateSHA) != "" {
+			return true
+		}
+	}
 	if rec.WorkPromotionPending {
 		desired := strings.TrimSpace(rec.CommitSHA)
 		if !gitx.IsValidCommitSHA(desired) {
@@ -111,7 +248,10 @@ func workPromotionPublished(st *persistedRunState, rec *nodeStateRecord) bool {
 			return false
 		}
 		promo, ok := st.WorkPromotions[workPromotionKey(repo, ref)]
-		return ok && promo.PromotedSHA == desired && promo.InFlightSHA == ""
+		if !ok || promo.PromotedSHA != desired || promo.InFlightSHA != "" {
+			return false
+		}
+		return forceAcceptCandidateConfirmed(rec, promo, forceAcceptCandidateRef(st, rec), desired)
 	}
 	if strings.TrimSpace(rec.CommitSHA) == "" {
 		return true
@@ -158,6 +298,7 @@ type workPromotionAction struct {
 	targetRef      string
 	sha            string
 	expectedOldSHA string
+	candidateRef   string
 	tokenRef       *string
 	sshKeyRef      *string
 }
@@ -194,6 +335,65 @@ func (a *RunActor) planWorkPromotionsLocked(st *persistedRunState, res *reconcil
 		if err := a.planOneWorkPromotionLocked(st, rec, now, async, res); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// planAfterChainCandidatePinsLocked pins each pending after-chain final pair under its distinct
+// managed candidate ref. Async mode queues a create-only Git task; legacy mode records a
+// synchronous action executed after the actor lock is released.
+func (a *RunActor) planAfterChainCandidatePinsLocked(st *persistedRunState, res *reconcilePlanResult) error {
+	if st == nil || res == nil {
+		return nil
+	}
+	canons := make([]string, 0, len(st.Nodes))
+	for canon := range st.Nodes {
+		canons = append(canons, canon)
+	}
+	slices.Sort(canons)
+	async := a.opts.TaskDispatcher != nil
+	for _, canon := range canons {
+		rec := st.Nodes[canon]
+		if rec == nil || !rec.AfterChainCandidatePending || rec.AfterChainCandidateConfirmed {
+			continue
+		}
+		pinnedRef := canonicalBranchName(rec.AfterChainCandidateRef)
+		pinnedSHA := strings.TrimSpace(rec.AfterChainCandidateSHA)
+		if pinnedRef == "" || !gitx.IsValidCommitSHA(pinnedSHA) {
+			continue
+		}
+		repoURL := strings.TrimSpace(rec.RepoURL)
+		if repoURL == "" {
+			confirmAfterChainCandidatePin(st, rec, pinnedRef, pinnedSHA)
+			res.mutated = true
+			continue
+		}
+		if async {
+			if op := rec.PendingGitOp; op != nil && op.Kind == GitOpPublishAfterChainCandidate &&
+				op.RepoURL == repoURL && op.Ref == pinnedRef && op.BaseSHA == pinnedSHA &&
+				gitOpLeaseLive(a.opts.Clock(), op.StartedAt) {
+				continue
+			}
+		}
+		ledger, err := restoreLedger(st.Ledger)
+		if err != nil {
+			return err
+		}
+		if err := registerWorkPromotionLedger(ledger, rec, repoURL, pinnedRef, pinnedSHA); err != nil {
+			return fmt.Errorf("register after-chain candidate %q: %w", pinnedRef, err)
+		}
+		st.Ledger = ledger.Snapshot()
+		res.mutated = true
+		tokenRef, sshKeyRef := findSourceCredentialRefs(st, repoURL)
+		if async {
+			a.queueGitTaskRefLocked(st, rec, GitOpPublishAfterChainCandidate, repoURL, pinnedRef,
+				pinnedSHA, "", "", tokenRef, sshKeyRef, res)
+			continue
+		}
+		res.afterChainCandidatePins = append(res.afterChainCandidatePins, workPromotionAction{
+			repoURL: repoURL, targetRef: pinnedRef, sha: pinnedSHA, expectedOldSHA: "",
+			tokenRef: tokenRef, sshKeyRef: sshKeyRef,
+		})
 	}
 	return nil
 }
@@ -261,7 +461,9 @@ func (a *RunActor) planOneWorkPromotionLocked(st *persistedRunState, rec *nodeSt
 		promo.DesiredSHA = desired
 		res.mutated = true
 	}
-	if promo.PromotedSHA == desired && promo.InFlightSHA == "" {
+	candidateRef := forceAcceptCandidateRef(st, rec)
+	if promo.PromotedSHA == desired && promo.InFlightSHA == "" &&
+		forceAcceptCandidateConfirmed(rec, promo, candidateRef, desired) {
 		st.WorkPromotions[key] = promo
 		return nil
 	}
@@ -417,10 +619,17 @@ func (a *RunActor) reconcileInFlightPromotionLocked(
 	}
 	// The push callback was lost (crash, timeout, restart). Reconcile the remote tip
 	// against the ledger before any new promotion of this ref may launch.
+	candidateRef := forceAcceptCandidateRef(st, rec)
+	if candidateRef != "" {
+		if canonicalBranchName(promo.CandidateRef) != candidateRef {
+			promo.CandidateSHA = ""
+		}
+		promo.CandidateRef = candidateRef
+	}
 	tokenRef, sshKeyRef := findSourceCredentialRefs(st, repoURL)
 	if async {
-		if a.queueGitTaskLocked(st, rec, GitOpReconcileWorkPromotion, repoURL, targetRef,
-			promo.InFlightSHA, "", tokenRef, sshKeyRef, res) {
+		if a.queueGitTaskRefLocked(st, rec, GitOpReconcileWorkPromotion, repoURL, targetRef,
+			promo.InFlightSHA, "", candidateRef, tokenRef, sshKeyRef, res) {
 			promo.StartedAt = now
 			if op := rec.PendingGitOp; op != nil && op.Kind == GitOpReconcileWorkPromotion && !op.StartedAt.IsZero() {
 				promo.StartedAt = op.StartedAt
@@ -435,7 +644,7 @@ func (a *RunActor) reconcileInFlightPromotionLocked(
 	st.WorkPromotions[key] = promo
 	res.promotionReconciles = append(res.promotionReconciles, workPromotionReconcileAction{
 		repoURL: repoURL, targetRef: targetRef, inFlightSHA: promo.InFlightSHA,
-		tokenRef: tokenRef, sshKeyRef: sshKeyRef,
+		candidateRef: candidateRef, tokenRef: tokenRef, sshKeyRef: sshKeyRef,
 	})
 	res.mutated = true
 	return nil
@@ -463,9 +672,21 @@ func (a *RunActor) launchWorkPromotionLocked(
 	if err := registerWorkPromotionLedger(ledger, rec, repoURL, targetRef, desired); err != nil {
 		return fmt.Errorf("register work promotion %q: %w", targetRef, err)
 	}
+	// A force-accepted worker publishes its epoch candidate ref in the same push so downstream
+	// merge nodes can fetch the exact candidate matching the promoted commit.
+	candidateRef := forceAcceptCandidateRef(st, rec)
+	if candidateRef != "" {
+		if err := registerWorkPromotionLedger(ledger, rec, repoURL, candidateRef, desired); err != nil {
+			return fmt.Errorf("register force-accept candidate %q: %w", candidateRef, err)
+		}
+	}
 	st.Ledger = ledger.Snapshot()
 	promo.InFlightSHA = desired
 	promo.InFlightEpoch = rec.CurrentEpoch
+	if candidateRef != "" {
+		promo.CandidateRef = candidateRef
+		promo.CandidateSHA = ""
+	}
 	promo.StartedAt = now
 	promo.LastError = ""
 	st.WorkPromotions[key] = promo
@@ -473,8 +694,8 @@ func (a *RunActor) launchWorkPromotionLocked(
 
 	tokenRef, sshKeyRef := findSourceCredentialRefs(st, repoURL)
 	if async {
-		a.queueGitTaskLocked(st, rec, GitOpPublishWorkPromotion, repoURL, targetRef, desired,
-			expectedOld, tokenRef, sshKeyRef, res)
+		a.queueGitTaskRefLocked(st, rec, GitOpPublishWorkPromotion, repoURL, targetRef, desired,
+			expectedOld, candidateRef, tokenRef, sshKeyRef, res)
 		if op := rec.PendingGitOp; op != nil && op.Kind == GitOpPublishWorkPromotion &&
 			op.RepoURL == repoURL && op.Ref == targetRef && !op.StartedAt.IsZero() {
 			promo.StartedAt = op.StartedAt
@@ -484,15 +705,20 @@ func (a *RunActor) launchWorkPromotionLocked(
 	}
 	res.promotions = append(res.promotions, workPromotionAction{
 		repoURL: repoURL, targetRef: targetRef, sha: desired, expectedOldSHA: expectedOld,
-		tokenRef: tokenRef, sshKeyRef: sshKeyRef,
+		candidateRef: candidateRef, tokenRef: tokenRef, sshKeyRef: sshKeyRef,
 	})
 	return nil
 }
 
 // registerWorkPromotionLedger records the shared ref before its push. Workers own KindWorkBranch;
 // merge nodes keep the KindMergeBranch registration created by registerMergeBranchLocked so the
-// merge node's own idempotent ledger check remains consistent.
+// merge node's own idempotent ledger check remains consistent. Force-accepted epoch candidate refs
+// are registered as KindCandidateBranch so DeleteRun reclaims them.
 func registerWorkPromotionLedger(ledger *gitx.Ledger, rec *nodeStateRecord, repoURL, targetRef, desired string) error {
+	if gitx.IsCandidateBranch(runBranchNamespaces, canonicalBranchName(targetRef)) {
+		baseSHA := nonEmptyString(strings.TrimSpace(rec.BaseSHA), desired)
+		return ledger.Register(repoURL, targetRef, baseSHA, gitx.KindCandidateBranch, rec.CanonicalAddress, forceAcceptCandidateEpoch(rec))
+	}
 	epoch := rec.CurrentEpoch
 	if epoch == 0 {
 		epoch = 1
@@ -513,11 +739,12 @@ func registerWorkPromotionLedger(ledger *gitx.Ledger, rec *nodeStateRecord, repo
 
 // workPromotionReconcileAction is one synchronous ls-remote reconciliation.
 type workPromotionReconcileAction struct {
-	repoURL     string
-	targetRef   string
-	inFlightSHA string
-	tokenRef    *string
-	sshKeyRef   *string
+	repoURL      string
+	targetRef    string
+	inFlightSHA  string
+	candidateRef string
+	tokenRef     *string
+	sshKeyRef    *string
 }
 
 // publishWorkPromotions executes the synchronous promotion actions and records the confirmed tips.
@@ -552,7 +779,17 @@ func (a *RunActor) publishWorkPromotions(ctx context.Context, actions []workProm
 			return a.failWorkPromotion(ctx, rec.repoURL, rec.targetRef, rec.inFlightSHA,
 				fmt.Errorf("reconcile work promotion %s: %w", rec.targetRef, err))
 		}
-		if err := a.foldWorkPromotionReconcile(ctx, rec.repoURL, rec.targetRef, tip); err != nil {
+		candidateTip := ""
+		if candidate := canonicalBranchName(rec.candidateRef); candidate != "" && candidate != canonicalBranchName(rec.targetRef) {
+			candCtx, candCancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+			candidateTip, _, err = promoter.BranchContainsSHA(candCtx, rec.repoURL, candidate, rec.inFlightSHA, auth)
+			candCancel()
+			if err != nil {
+				return a.failWorkPromotion(ctx, rec.repoURL, rec.targetRef, rec.inFlightSHA,
+					fmt.Errorf("reconcile force-accept candidate %s: %w", candidate, err))
+			}
+		}
+		if err := a.foldWorkPromotionReconcile(ctx, rec.repoURL, rec.targetRef, tip, rec.candidateRef, candidateTip); err != nil {
 			return err
 		}
 	}
@@ -561,6 +798,15 @@ func (a *RunActor) publishWorkPromotions(ctx context.Context, actions []workProm
 		if err != nil {
 			// No push was attempted, so the cached lease is still authoritative.
 			return a.failWorkPromotionDefinite(ctx, act.repoURL, act.targetRef, act.sha, err)
+		}
+		if act.candidateRef != "" && act.candidateRef != act.targetRef {
+			candidateCtx, candidateCancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+			candidateErr := promoter.AnchorBranchAtCommit(candidateCtx, act.repoURL, act.sha, act.candidateRef, "", auth)
+			candidateCancel()
+			if candidateErr != nil {
+				return a.failWorkPromotion(ctx, act.repoURL, act.targetRef, act.sha,
+					fmt.Errorf("publish force-accept candidate %s at %s: %w", act.sha, act.candidateRef, candidateErr))
+			}
 		}
 		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
 		err = promoter.AnchorBranchAtCommit(stepCtx, act.repoURL, act.sha, act.targetRef, act.expectedOldSHA, auth)
@@ -571,7 +817,7 @@ func (a *RunActor) publishWorkPromotions(ctx context.Context, actions []workProm
 			return a.failWorkPromotion(ctx, act.repoURL, act.targetRef, act.sha,
 				fmt.Errorf("promote %s to %s: %w", act.sha, act.targetRef, err))
 		}
-		if err := a.foldWorkPromotionSuccess(ctx, act.repoURL, act.targetRef, act.sha); err != nil {
+		if err := a.foldWorkPromotionSuccess(ctx, act.repoURL, act.targetRef, act.sha, act.candidateRef); err != nil {
 			return err
 		}
 	}
@@ -696,7 +942,7 @@ func (a *RunActor) resolveWorkPromotionAuth(ctx context.Context, tokenRef, sshKe
 	return a.resolveGitAuth(ctx, st.RunID, st.Namespace, st.RunOverrides, auth, keys)
 }
 
-func (a *RunActor) foldWorkPromotionSuccess(ctx context.Context, repoURL, targetRef, sha string) error {
+func (a *RunActor) foldWorkPromotionSuccess(ctx context.Context, repoURL, targetRef, sha, candidateRef string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	st, exists, err := a.loadStateLocked(ctx)
@@ -712,6 +958,10 @@ func (a *RunActor) foldWorkPromotionSuccess(ctx context.Context, repoURL, target
 		promo.PromotedSHA = sha
 		promo.InFlightSHA = ""
 		promo.LastError = ""
+		if candidate := canonicalBranchName(candidateRef); candidate != "" {
+			promo.CandidateRef = candidate
+			promo.CandidateSHA = sha
+		}
 	}
 	st.WorkPromotions[key] = promo
 	if err := a.saveStateLocked(ctx, st); err != nil {
@@ -721,7 +971,7 @@ func (a *RunActor) foldWorkPromotionSuccess(ctx context.Context, repoURL, target
 	return nil
 }
 
-func (a *RunActor) foldWorkPromotionReconcile(ctx context.Context, repoURL, targetRef, tip string) error {
+func (a *RunActor) foldWorkPromotionReconcile(ctx context.Context, repoURL, targetRef, tip, candidateRef, candidateTip string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	st, exists, err := a.loadStateLocked(ctx)
@@ -737,7 +987,77 @@ func (a *RunActor) foldWorkPromotionReconcile(ctx context.Context, repoURL, targ
 	// the next pass either sees the desired commit already promoted or leases exactly that tip.
 	promo.PromotedSHA = strings.TrimSpace(tip)
 	promo.InFlightSHA = ""
+	if candidate := canonicalBranchName(candidateRef); candidate != "" {
+		promo.CandidateRef = candidate
+		promo.CandidateSHA = strings.TrimSpace(candidateTip)
+	}
 	st.WorkPromotions[key] = promo
+	if err := a.saveStateLocked(ctx, st); err != nil {
+		return err
+	}
+	a.reconcileWake = true
+	return nil
+}
+
+// publishAfterChainCandidatePins executes the synchronous create-only pins of after-chain final
+// pairs. Failures stay retryable so the pending pin is re-planned on the next reconcile.
+func (a *RunActor) publishAfterChainCandidatePins(ctx context.Context, actions []workPromotionAction) error {
+	if len(actions) == 0 {
+		return nil
+	}
+	promoter, ok := a.opts.GitAdapter.(promotionCapableGit)
+	if !ok {
+		return &workPromotionRetryError{err: fmt.Errorf(
+			"git adapter %T cannot publish after-chain candidates", a.opts.GitAdapter)}
+	}
+	for _, act := range actions {
+		auth, err := a.resolveWorkPromotionAuth(ctx, act.tokenRef, act.sshKeyRef)
+		if err != nil {
+			return &workPromotionRetryError{err: fmt.Errorf(
+				"pin after-chain candidate %s: resolve credentials: %w", act.targetRef, err)}
+		}
+		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		err = promoter.AnchorBranchAtCommit(stepCtx, act.repoURL, act.sha, act.targetRef, "", auth)
+		cancel()
+		if err != nil {
+			return &workPromotionRetryError{err: fmt.Errorf(
+				"pin after-chain candidate %s at %s: %w", act.sha, act.targetRef, err)}
+		}
+		if err := a.foldAfterChainCandidatePin(ctx, act.repoURL, act.targetRef, act.sha); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// foldAfterChainCandidatePin confirms the matching pending after-chain candidate pin after a
+// successful sync publication and wakes the reconciler so downstream merges can dispatch.
+func (a *RunActor) foldAfterChainCandidatePin(ctx context.Context, repoURL, pinnedRef, sha string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil || !exists {
+		return err
+	}
+	pinnedRef = canonicalBranchName(pinnedRef)
+	sha = strings.TrimSpace(sha)
+	for _, rec := range st.Nodes {
+		if rec == nil || !rec.AfterChainCandidatePending {
+			continue
+		}
+		if strings.TrimSpace(rec.RepoURL) != "" && strings.TrimSpace(rec.RepoURL) != strings.TrimSpace(repoURL) {
+			continue
+		}
+		if canonicalBranchName(rec.AfterChainCandidateRef) != pinnedRef ||
+			!strings.EqualFold(strings.TrimSpace(rec.AfterChainCandidateSHA), sha) {
+			continue
+		}
+		confirmAfterChainCandidatePin(&st, rec, pinnedRef, sha)
+		if rec.PendingGitOp != nil && rec.PendingGitOp.Kind == GitOpPublishAfterChainCandidate &&
+			canonicalBranchName(rec.PendingGitOp.Ref) == pinnedRef {
+			rec.PendingGitOp = nil
+		}
+	}
 	if err := a.saveStateLocked(ctx, st); err != nil {
 		return err
 	}

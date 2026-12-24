@@ -75,6 +75,7 @@ type PendingGitOpRecord struct {
 	Ref            string    `json:"ref"`
 	BaseSHA        string    `json:"base_sha,omitempty"`
 	ExpectedOldSHA string    `json:"expected_old_sha,omitempty"`
+	CandidateRef   string    `json:"candidate_ref,omitempty"`
 	TokenRef       *string   `json:"token_ref,omitempty"`
 	SSHKeyRef      *string   `json:"ssh_key_ref,omitempty"`
 	StartedAt      time.Time `json:"started_at"`
@@ -93,6 +94,7 @@ type gitTaskAction struct {
 	ref            string
 	baseSHA        string
 	expectedOldSHA string
+	candidateRef   string
 	tokenRef       *string
 	sshKeyRef      *string
 	startedAt      time.Time
@@ -111,6 +113,7 @@ type GitTaskRequest struct {
 	Ref            string
 	BaseSHA        string
 	ExpectedOldSHA string
+	CandidateRef   string
 	TokenRef       *string
 	SSHKeyRef      *string
 	// Deadline is the absolute operation deadline persisted for this dispatch. Zero keeps the
@@ -553,13 +556,14 @@ func (d *DefaultTaskDispatcher) runDispatchedTrapPoll(detached context.Context, 
 // the actor decides what a failed resolution or publication means for the run.
 func (d *DefaultTaskDispatcher) runGitOp(ctx context.Context, req GitTaskRequest) {
 	out := &GitTaskResultReq{
-		RunID:      req.RunID,
-		NodeAddr:   req.NodeAddr,
-		Kind:       req.Kind,
-		Token:      req.Token,
-		Ref:        req.Ref,
-		BaseSHA:    req.BaseSHA,
-		OccurredAt: d.opts.Clock(),
+		RunID:        req.RunID,
+		NodeAddr:     req.NodeAddr,
+		Kind:         req.Kind,
+		Token:        req.Token,
+		Ref:          req.Ref,
+		BaseSHA:      req.BaseSHA,
+		CandidateRef: req.CandidateRef,
+		OccurredAt:   d.opts.Clock(),
 	}
 	opCtx, cancelOp := d.gitOpContext(ctx, req.Deadline)
 	opCtx = git.WithRemoteAttemptTimeout(opCtx, d.gitAttemptTimeout())
@@ -579,7 +583,15 @@ func (d *DefaultTaskDispatcher) runGitOp(ctx context.Context, req GitTaskRequest
 		return
 	}
 	switch req.Kind {
-	case GitOpPublishWorkPromotion, GitOpReconcileWorkPromotion, GitOpPublishAnchor:
+	case GitOpPublishWorkPromotion, GitOpReconcileWorkPromotion, GitOpPublishAnchor, GitOpPublishAfterChainCandidate:
+		if candidate := strings.TrimSpace(req.CandidateRef); candidate != "" && candidate != req.Ref {
+			releaseCandidate, lockErr := d.lockRef(opCtx, req.RepoURL, candidate)
+			if lockErr != nil {
+				out.ErrorMessage = fmt.Sprintf("wait for ref lock %s: %v", candidate, lockErr)
+				return
+			}
+			defer releaseCandidate()
+		}
 		release, lockErr := d.lockRef(opCtx, req.RepoURL, req.Ref)
 		if lockErr != nil {
 			out.ErrorMessage = fmt.Sprintf("wait for ref lock %s: %v", req.Ref, lockErr)
@@ -590,7 +602,7 @@ func (d *DefaultTaskDispatcher) runGitOp(ctx context.Context, req GitTaskRequest
 	switch req.Kind {
 	case GitOpResolveRef, GitOpResolveInitialRef, GitOpResolveWorkCandidate:
 		d.resolveGitRef(opCtx, req, auth, out)
-	case GitOpPublishAnchor, GitOpPublishWorkPromotion:
+	case GitOpPublishAnchor, GitOpPublishWorkPromotion, GitOpPublishAfterChainCandidate:
 		d.publishGitAnchor(opCtx, req, auth, out)
 	case GitOpReconcileWorkPromotion:
 		d.reconcileGitPromotion(opCtx, req, auth, out)
@@ -724,6 +736,15 @@ func (d *DefaultTaskDispatcher) publishGitAnchor(ctx context.Context, req GitTas
 		out.ErrorMessage = fmt.Sprintf("git adapter %T cannot publish anchors or promotions", d.opts.GitAdapter)
 		return
 	}
+	if candidate := strings.TrimSpace(req.CandidateRef); candidate != "" && candidate != req.Ref {
+		err := d.retryRemoteGit(ctx, "publish_candidate", auth, func(attemptCtx context.Context) error {
+			return anchorer.AnchorBranchAtCommit(attemptCtx, req.RepoURL, req.BaseSHA, candidate, "", auth)
+		})
+		if err != nil {
+			out.ErrorMessage = fmt.Sprintf("publish candidate %s at %s: %v", req.BaseSHA, candidate, err)
+			return
+		}
+	}
 	err := d.retryRemoteGit(ctx, "publish_anchor", auth, func(attemptCtx context.Context) error {
 		return anchorer.AnchorBranchAtCommit(attemptCtx, req.RepoURL, req.BaseSHA, req.Ref, req.ExpectedOldSHA, auth)
 	})
@@ -749,6 +770,19 @@ func (d *DefaultTaskDispatcher) reconcileGitPromotion(ctx context.Context, req G
 		return
 	}
 	out.ResolvedSHA = tip
+	if candidate := strings.TrimSpace(req.CandidateRef); candidate != "" && candidate != req.Ref {
+		var candidateTip string
+		candErr := d.retryRemoteGit(ctx, "reconcile_candidate", auth, func(attemptCtx context.Context) error {
+			var containsErr error
+			candidateTip, _, containsErr = promoter.BranchContainsSHA(attemptCtx, req.RepoURL, candidate, req.BaseSHA, auth)
+			return containsErr
+		})
+		if candErr != nil {
+			out.ErrorMessage = fmt.Sprintf("reconcile candidate %s: %v", candidate, candErr)
+			return
+		}
+		out.CandidateResolvedSHA = candidateTip
+	}
 }
 
 // resolveGitAuth decrypts the configured credential keys in this goroutine only. The plaintext
@@ -806,6 +840,19 @@ func (a *RunActor) queueGitTaskLocked(
 	tokenRef, sshKeyRef *string,
 	res *reconcilePlanResult,
 ) bool {
+	return a.queueGitTaskRefLocked(st, rec, kind, repoURL, ref, baseSHA, expectedOldSHA, "", tokenRef, sshKeyRef, res)
+}
+
+// queueGitTaskRefLocked is queueGitTaskLocked with an optional companion ref published in the same
+// Git operation (used by force-accept work promotion to create the epoch candidate ref).
+func (a *RunActor) queueGitTaskRefLocked(
+	st *persistedRunState,
+	rec *nodeStateRecord,
+	kind GitOpKind,
+	repoURL, ref, baseSHA, expectedOldSHA, candidateRef string,
+	tokenRef, sshKeyRef *string,
+	res *reconcilePlanResult,
+) bool {
 	if st == nil || rec == nil || res == nil {
 		return false
 	}
@@ -814,7 +861,7 @@ func (a *RunActor) queueGitTaskLocked(
 	}
 	now := a.opts.Clock()
 	if op := rec.PendingGitOp; op != nil && op.Kind == kind && op.RepoURL == repoURL && op.Ref == ref &&
-		op.BaseSHA == baseSHA && gitOpLeaseLive(now, op.StartedAt) {
+		op.BaseSHA == baseSHA && op.CandidateRef == candidateRef && gitOpLeaseLive(now, op.StartedAt) {
 		return true
 	}
 	token := uuid.NewString()
@@ -826,6 +873,7 @@ func (a *RunActor) queueGitTaskLocked(
 		Ref:            ref,
 		BaseSHA:        baseSHA,
 		ExpectedOldSHA: expectedOldSHA,
+		CandidateRef:   candidateRef,
 		TokenRef:       tokenRef,
 		SSHKeyRef:      sshKeyRef,
 		StartedAt:      now,
@@ -841,6 +889,7 @@ func (a *RunActor) queueGitTaskLocked(
 		ref:            ref,
 		baseSHA:        baseSHA,
 		expectedOldSHA: expectedOldSHA,
+		candidateRef:   candidateRef,
 		tokenRef:       tokenRef,
 		sshKeyRef:      sshKeyRef,
 		startedAt:      now,
@@ -875,6 +924,7 @@ func (a *RunActor) dispatchGitTasks(ctx context.Context, tasks []gitTaskAction) 
 			Ref:            task.ref,
 			BaseSHA:        task.baseSHA,
 			ExpectedOldSHA: task.expectedOldSHA,
+			CandidateRef:   task.candidateRef,
 			TokenRef:       task.tokenRef,
 			SSHKeyRef:      task.sshKeyRef,
 			Deadline:       gitOpDeadline(task.startedAt),
@@ -1136,7 +1186,7 @@ func (a *RunActor) loadGitTaskTargetLocked(ctx context.Context, req *GitTaskResu
 	// Every other callback (for example a sibling's base-anchor result) stays stale until the
 	// acceptance is confirmed and the ordinary planner makes the run runnable again.
 	if isTerminalRunStatus(st.Status) && hasPendingForceAccept(st) &&
-		(!rec.ForceAcceptPending || !isWorkPromotionKind(op.Kind)) {
+		(!rec.ForceAcceptPending || !isForceAcceptAllowedGitKind(op.Kind)) {
 		return st, nil, PendingGitOpRecord{}, stale(st.Status), nil
 	}
 	// Work promotions are ref-scoped and deliberately outlive a node epoch bump: a rework must not
@@ -1145,7 +1195,8 @@ func (a *RunActor) loadGitTaskTargetLocked(ctx context.Context, req *GitTaskResu
 	if strings.TrimSpace(op.Token) == "" || op.Token != req.Token || op.Kind != req.Kind ||
 		(op.NodeEpoch != rec.CurrentEpoch && !isWorkPromotionKind(op.Kind)) ||
 		(req.Ref != "" && req.Ref != op.Ref) ||
-		(req.BaseSHA != "" && req.BaseSHA != op.BaseSHA) {
+		(req.BaseSHA != "" && req.BaseSHA != op.BaseSHA) ||
+		(req.CandidateRef != "" && req.CandidateRef != op.CandidateRef) {
 		return st, nil, PendingGitOpRecord{}, stale(st.Status), nil
 	}
 	return st, rec, op, nil, nil
@@ -1215,6 +1266,10 @@ func (a *RunActor) applyGitTaskSuccessLocked(st persistedRunState, rec *nodeStat
 			promo.PromotedSHA = op.BaseSHA
 			promo.InFlightSHA = ""
 			promo.LastError = ""
+			if candidate := canonicalBranchName(op.CandidateRef); candidate != "" {
+				promo.CandidateRef = candidate
+				promo.CandidateSHA = op.BaseSHA
+			}
 			st.WorkPromotions[key] = promo
 		}
 	case GitOpReconcileWorkPromotion:
@@ -1223,7 +1278,17 @@ func (a *RunActor) applyGitTaskSuccessLocked(st persistedRunState, rec *nodeStat
 			// The remote tip is authoritative after a lost callback.
 			promo.PromotedSHA = strings.TrimSpace(req.ResolvedSHA)
 			promo.InFlightSHA = ""
+			if candidate := canonicalBranchName(op.CandidateRef); candidate != "" {
+				promo.CandidateRef = candidate
+				promo.CandidateSHA = strings.TrimSpace(req.CandidateResolvedSHA)
+			}
 			st.WorkPromotions[key] = promo
+		}
+	case GitOpPublishAfterChainCandidate:
+		if rec.AfterChainCandidatePending &&
+			canonicalBranchName(op.Ref) == canonicalBranchName(rec.AfterChainCandidateRef) &&
+			strings.EqualFold(strings.TrimSpace(op.BaseSHA), strings.TrimSpace(rec.AfterChainCandidateSHA)) {
+			confirmAfterChainCandidatePin(&st, rec, op.Ref, op.BaseSHA)
 		}
 	}
 }
