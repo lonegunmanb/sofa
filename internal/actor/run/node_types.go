@@ -683,6 +683,59 @@ type GrantNodeWritablePathsResp struct {
 	RefreshNeeded bool `json:"refresh_needed,omitempty"`
 }
 
+// Stable wire codes for expected GrantNodeWritablePaths rejections carried inside
+// GrantNodeWritablePathsRPCResp. Dapr's HTTP actor callback collapses any non-nil actor error into
+// ErrActorInvokeFailed (empty HTTP 500), so expected rejections are serialized in-band instead.
+const (
+	GrantWritablePathsErrCodeInvalidInput    = "invalid_input"
+	GrantWritablePathsErrCodeRunNotFound     = "run_not_found"
+	GrantWritablePathsErrCodeNodeNotFound    = "node_not_found"
+	GrantWritablePathsErrCodeConflict        = "conflict"
+	GrantWritablePathsErrCodeScopeUnresolved = "conflict_scope_unresolved"
+)
+
+// GrantNodeWritablePathsRPCResp is the transport-safe envelope returned by
+// RunActor.GrantNodeWritablePathsRPC. A nil Go error with a non-empty ErrorCode represents an
+// expected typed rejection; infrastructure failures remain real actor errors (HTTP 500).
+type GrantNodeWritablePathsRPCResp struct {
+	Resp         *GrantNodeWritablePathsResp `json:"resp,omitempty"`
+	ErrorCode    string                      `json:"error_code,omitempty"`
+	ErrorMessage string                      `json:"error_message,omitempty"`
+}
+
+// GrantNodeWritablePathsRPCError reconstructs a typed grant rejection decoded from the RPC
+// envelope so server error mapping never relies on arbitrary error text.
+type GrantNodeWritablePathsRPCError struct {
+	Code    string
+	Message string
+}
+
+func (e *GrantNodeWritablePathsRPCError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Message
+}
+
+func (e *GrantNodeWritablePathsRPCError) Is(target error) bool {
+	if e == nil {
+		return false
+	}
+	switch e.Code {
+	case GrantWritablePathsErrCodeInvalidInput:
+		return target == ErrInvalidInput
+	case GrantWritablePathsErrCodeRunNotFound:
+		return target == ErrRunNotFound
+	case GrantWritablePathsErrCodeNodeNotFound:
+		return target == ErrNodeNotFound
+	case GrantWritablePathsErrCodeConflict:
+		return target == ErrRunConflict
+	case GrantWritablePathsErrCodeScopeUnresolved:
+		return target == ErrRunConflict || target == ErrWritablePathScopeUnresolved
+	}
+	return false
+}
+
 // GetNodeStateReq queries the full authoritative state of a NodeActor.
 type GetNodeStateReq struct{}
 
