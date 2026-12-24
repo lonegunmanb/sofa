@@ -686,3 +686,14 @@ func TestQCAndWorkerReworkPromptsRequireRegressionTests(t *testing.T) {
 	round2QCPrompt := buildQCPrompt(nil, "", 2, ledger.Criteria(), ledger)
 	assert.Contains(t, round2QCPrompt, "Regression test:")
 }
+
+func TestIssue167_WorkPromptDocumentsWritablePathsPrefill(t *testing.T) {
+	t.Parallel()
+	t.Skip("pending implementation in next worker")
+	prompt := buildWorkRuntimeContractPrompt(workRuntimeContractInput{WritablePaths: []string{"src/**"}})
+	_, protocol, found := strings.Cut(prompt, "### Protocol tools")
+	require.True(t, found)
+	assert.Contains(t, protocol, "`"+session.ToolSofaRequestDecision+"`")
+	assert.Contains(t, protocol, "`requested_writable_paths`")
+	assert.Contains(t, protocol, "workspace-relative")
+}
