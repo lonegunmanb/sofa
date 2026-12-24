@@ -693,13 +693,14 @@ func (s *Server) MCPRespondDecision(ctx context.Context, q mcpserver.RespondDeci
 	}
 
 	resolution, err := s.RespondDecision(ctx, RespondDecisionRequest{
-		RunID:          runID,
-		NodeAddr:       nodeAddr,
-		CardID:         cardID,
-		SelectedOption: q.SelectedOption,
-		AnswerText:     q.AnswerText,
-		Answers:        q.Answers,
-		Source:         callerSourceFromIdentity(q.Caller),
+		RunID:              runID,
+		NodeAddr:           nodeAddr,
+		CardID:             cardID,
+		SelectedOption:     q.SelectedOption,
+		AnswerText:         q.AnswerText,
+		Answers:            q.Answers,
+		GrantWritablePaths: q.GrantWritablePaths,
+		Source:             callerSourceFromIdentity(q.Caller),
 	})
 	if err != nil {
 		return nil, mcpBackendError(err)
@@ -709,6 +710,30 @@ func (s *Server) MCPRespondDecision(ctx context.Context, q mcpserver.RespondDeci
 		NodeAddr: resolution.NodeAddr,
 		Target:   string(resolution.Target),
 		Payload:  resolution.Payload,
+	}, nil
+}
+
+// MCPGrantNodeWritablePaths persists a temporary writable_paths grant for one node through the same
+// orchestration the REST endpoint uses, including cooperative refresh pause/resume on RUNNING nodes.
+func (s *Server) MCPGrantNodeWritablePaths(ctx context.Context, q mcpserver.GrantNodeWritablePathsQuery) (*mcpserver.GrantNodeWritablePathsResult, error) {
+	runID, err := mcpRunID(q.RunID)
+	if err != nil {
+		return nil, err
+	}
+	nodeAddr := strings.TrimSpace(q.NodeAddr)
+	if nodeAddr == "" {
+		return nil, invalidParamsError("node_addr is required")
+	}
+	resp, apiErr := s.grantNodeWritablePaths(
+		ctx, runID, nodeAddr, q.Paths, q.Reason, string(callerSourceFromIdentity(q.Caller).Kind),
+	)
+	if apiErr != nil {
+		return nil, mcpWriteError(apiErr)
+	}
+	return &mcpserver.GrantNodeWritablePathsResult{
+		InitialWritablePaths:   resp.InitialWritablePaths,
+		GrantedWritablePaths:   resp.GrantedWritablePaths,
+		EffectiveWritablePaths: resp.EffectiveWritablePaths,
 	}, nil
 }
 

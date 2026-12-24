@@ -494,7 +494,63 @@ func newNodesCommand(opts Options) *cobra.Command {
 	}
 	nodesCmd.AddCommand(newNodesResumeCommand(opts))
 	nodesCmd.AddCommand(newNodesForceSucceedCommand(opts))
+	nodesCmd.AddCommand(newNodesGrantWritablePathsCommand(opts))
 	return nodesCmd
+}
+
+func newNodesGrantWritablePathsCommand(opts Options) *cobra.Command {
+	var (
+		cf     clientFlags
+		paths  []string
+		reason string
+	)
+	cmd := &cobra.Command{
+		Use:   "grant-writable-paths <run_id> <node_addr>",
+		Short: "Temporarily widen a node's mounted writable_paths scope (Issue #167)",
+		Args:  usageArgs(cobra.ExactArgs(2)),
+		RunE: func(command *cobra.Command, args []string) error {
+			if len(paths) == 0 {
+				return &usageError{err: errors.New("--path is required")}
+			}
+			for _, p := range paths {
+				if strings.TrimSpace(p) == "" {
+					return &usageError{err: errors.New("--path must not be blank")}
+				}
+			}
+			client, err := newAPIClient(cf, opts)
+			if err != nil {
+				return err
+			}
+			body := map[string]any{"paths": paths}
+			if trimmed := strings.TrimSpace(reason); trimmed != "" {
+				body["reason"] = trimmed
+			}
+			var resp struct {
+				InitialWritablePaths   []string `json:"initial_writable_paths"`
+				GrantedWritablePaths   []string `json:"granted_writable_paths"`
+				EffectiveWritablePaths []string `json:"effective_writable_paths"`
+			}
+			if err := client.doJSON(
+				command.Context(),
+				http.MethodPost,
+				fmt.Sprintf("/api/v1/runs/%s/nodes/%s/writable-paths", url.PathEscape(args[0]), url.PathEscape(args[1])),
+				body,
+				&resp,
+			); err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintf(
+				command.OutOrStdout(),
+				"Writable paths granted for %s (effective=%s)\n",
+				args[1], strings.Join(resp.EffectiveWritablePaths, ","),
+			)
+			return nil
+		},
+	}
+	bindClientFlags(cmd, &cf)
+	cmd.Flags().StringArrayVar(&paths, "path", nil, "writable path glob to grant (repeatable, relative to the workspace)")
+	cmd.Flags().StringVar(&reason, "reason", "", "optional audit reason for the grant")
+	return cmd
 }
 
 func newNodesForceSucceedCommand(opts Options) *cobra.Command {
@@ -850,13 +906,14 @@ func newDecisionsCommand(opts Options) *cobra.Command {
 		respNodeAddr string
 		choice       string
 		comment      string
+		respGrants   []string
 	)
 	respondCmd := &cobra.Command{
 		Use:   "respond <decision_id>",
 		Short: "Respond to a pending decision or trap card",
 		Args:  usageArgs(cobra.ExactArgs(1)),
 		RunE: func(command *cobra.Command, args []string) error {
-			return runDecisionRespond(command, args[0], opts, respCF, respRunID, respNodeAddr, choice, comment)
+			return runDecisionRespond(command, args[0], opts, respCF, respRunID, respNodeAddr, choice, comment, respGrants)
 		},
 	}
 	bindClientFlags(respondCmd, &respCF)
@@ -864,6 +921,8 @@ func newDecisionsCommand(opts Options) *cobra.Command {
 	respondCmd.Flags().StringVar(&respNodeAddr, "node", "", "owning node_addr (auto-detected if omitted)")
 	respondCmd.Flags().StringVar(&choice, "choice", "", "selected option id (required for trap cards)")
 	respondCmd.Flags().StringVar(&comment, "comment", "", "free-text answer or trap feedback")
+	respondCmd.Flags().StringArrayVar(&respGrants, "grant-writable-path", nil,
+		"temporary writable path glob to grant before answering (repeatable)")
 
 	decisionsCmd.AddCommand(listCmd, respondCmd)
 	return decisionsCmd
@@ -875,6 +934,7 @@ func runDecisionRespond(
 	opts Options,
 	cf clientFlags,
 	runID, nodeAddr, choice, comment string,
+	grantWritablePaths []string,
 ) error {
 	ctx := command.Context()
 	client, err := newAPIClient(cf, opts)
@@ -897,11 +957,15 @@ func runDecisionRespond(
 	}
 
 	var resp run.SubmitDecisionResp
+	body := decisionResponseBody(runID, nodeAddr, choice, comment)
+	if len(grantWritablePaths) > 0 {
+		body["grant_writable_paths"] = grantWritablePaths
+	}
 	if err := client.doJSON(
 		ctx,
 		http.MethodPost,
 		fmt.Sprintf("/api/v1/decisions/%s/respond", url.PathEscape(cardID)),
-		decisionResponseBody(runID, nodeAddr, choice, comment),
+		body,
 		&resp,
 	); err != nil {
 		return err
