@@ -52,6 +52,26 @@ func TestResolveNerdctlVolumeStoreConfig_MalformedRelevantKeyFailsClosed(t *test
 	assert.Contains(t, err.Error(), "data_root")
 }
 
+func TestResolveNerdctlVolumeStoreConfig_QuotedKeys(t *testing.T) {
+	t.Setenv("ROOTLESSKIT_STATE_DIR", "")
+	t.Setenv("CONTAINERD_ADDRESS", "")
+	t.Setenv("CONTAINERD_NAMESPACE", "")
+
+	tomlPath := filepath.Join(t.TempDir(), "nerdctl.toml")
+	require.NoError(t, os.WriteFile(tomlPath, []byte(
+		"\"data_root\" = \"/mnt/worker-storage/production/region-a/container-runtime/persistent/nerdctl\"\n"+
+			"'namespace' = \"sofa-production-workers\"\n"+
+			"\"address\" = \"/run/quoted/containerd.sock\"\n",
+	), 0o600))
+	t.Setenv("NERDCTL_TOML", tomlPath)
+
+	cfg, err := ResolveNerdctlVolumeStoreConfig()
+	require.NoError(t, err)
+	assert.Equal(t, "/mnt/worker-storage/production/region-a/container-runtime/persistent/nerdctl", cfg.DataRoot)
+	assert.Equal(t, "sofa-production-workers", cfg.Namespace)
+	assert.Equal(t, "/run/quoted/containerd.sock", cfg.Address)
+}
+
 func TestNerdctlConfig_RootlessDefaults(t *testing.T) {
 	t.Setenv("NERDCTL_TOML", "")
 	t.Setenv("XDG_CONFIG_HOME", "/xdg-config")

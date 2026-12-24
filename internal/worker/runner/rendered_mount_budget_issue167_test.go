@@ -226,6 +226,34 @@ func TestIssue167_RenderedMountBudgetCountsNerdctlNestingVolumes(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, target)
 	assert.Equal(t, 1, starts, "the fitting empty-scope nesting control layout must still start")
+
+	// Equivalent valid TOML with quoted keys must decode identically to nerdctl v2.1.6: an ignored
+	// quoted key would fall back to the default rootful store and wrongly permit the overflow.
+	quotedNerdctlTOML := filepath.Join(base, "nerdctl-quoted.toml")
+	require.NoError(t, os.WriteFile(quotedNerdctlTOML, []byte(fmt.Sprintf(
+		"\"data_root\" = %q\n\"namespace\" = %q\n",
+		issue167ConfiguredDataRoot,
+		issue167ConfiguredNamespace,
+	)), 0o600))
+	t.Setenv("NERDCTL_TOML", quotedNerdctlTOML)
+
+	quotedControlBytes := issue167RenderedMountBytes(t, control, workHarnessDir, qcHarnessDir)
+	require.Equal(t, 3704, quotedControlBytes, "quoted-key configured data_root and namespace must widen both named-volume backing paths")
+	quotedExpandedBytes := issue167RenderedMountBytes(t, expanded, workHarnessDir, qcHarnessDir)
+	require.Equal(t, 4131, quotedExpandedBytes)
+	require.Greater(t, quotedExpandedBytes, sandboxspec.ContainerdMountLabelByteLimit)
+
+	_, err = (&WorkerRunner{}).startNodeContainerForEpoch(t.Context(), expanded)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "writable_paths")
+	assert.Contains(t, err.Error(), "mount budget")
+	assert.Contains(t, err.Error(), "4096")
+	assert.Equal(t, 1, starts, "the quoted-key configured-store nesting expansion must never reach the container engine")
+
+	target, err = (&WorkerRunner{}).startNodeContainerForEpoch(t.Context(), control)
+	require.NoError(t, err)
+	require.NotNil(t, target)
+	assert.Equal(t, 2, starts, "the fitting quoted-key empty-scope nesting control layout must still start")
 }
 
 // issue167ShortTempBase picks the shortest writable standard temp root so fixture path lengths do

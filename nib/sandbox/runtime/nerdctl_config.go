@@ -135,7 +135,8 @@ func defaultNerdctlDataRoot(rootless bool) (string, error) {
 }
 
 // parseNerdctlTOML extracts the top-level string keys address, namespace, and data_root from a
-// nerdctl.toml document. Unknown keys, sections, and comments are ignored; a relevant key with a
+// nerdctl.toml document. Bare and TOML-quoted keys (basic or literal strings) are decoded with
+// TOML semantics. Unknown keys, sections, and comments are ignored; a relevant key with a
 // non-string value fails closed.
 func parseNerdctlTOML(data []byte) (sandboxspec.NerdctlVolumeStoreConfig, error) {
 	var cfg sandboxspec.NerdctlVolumeStoreConfig
@@ -152,11 +153,14 @@ func parseNerdctlTOML(data []byte) (sandboxspec.NerdctlVolumeStoreConfig, error)
 		if !topLevel {
 			continue
 		}
-		key, value, ok := splitTOMLAssignment(line)
+		rawKey, value, ok := splitTOMLAssignment(line)
 		if !ok {
 			continue
 		}
-		key = strings.TrimSpace(key)
+		key, err := parseTOMLKey(rawKey)
+		if err != nil {
+			return cfg, fmt.Errorf("key: %w", err)
+		}
 		switch key {
 		case "address", "namespace", "data_root":
 			parsed, err := parseTOMLStringValue(value)
@@ -174,6 +178,19 @@ func parseNerdctlTOML(data []byte) (sandboxspec.NerdctlVolumeStoreConfig, error)
 		}
 	}
 	return cfg, nil
+}
+
+// parseTOMLKey decodes a TOML key token: quoted basic/literal strings follow TOML string escaping,
+// while bare keys are returned as-is (dotted/nested keys never match the top-level config fields).
+func parseTOMLKey(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("empty key")
+	}
+	if trimmed[0] == '"' || trimmed[0] == '\'' {
+		return parseTOMLStringValue(trimmed)
+	}
+	return trimmed, nil
 }
 
 func splitTOMLAssignment(line string) (key, value string, ok bool) {
