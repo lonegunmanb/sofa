@@ -1850,6 +1850,58 @@ describe('NodeInlinePanel waiting-human default tab (issue #19)', () => {
     )
     wrapper.unmount()
   })
+
+  it('shows a rejected decision grant error, retains the draft and allows a corrected retry', async () => {
+    apiMocks.getNode.mockResolvedValue(
+      nodeDetail({
+        decision_cards: [
+          decisionCard({
+            requested_writable_paths: ['docs/**'],
+            recommended: 'approve'
+          })
+        ]
+      })
+    )
+    apiMocks.respondDecision.mockRejectedValueOnce(new Error('Use a workspace-relative path'))
+    apiMocks.respondDecision.mockResolvedValueOnce({
+      accepted: true,
+      auto_resumed: true,
+      status: 'QUEUED_SLOT',
+      epoch: 2
+    })
+
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    const customInput = wrapper.find('[data-testid="writable-path-custom-dec-1"]')
+    await customInput.setValue('/etc/passwd')
+    await wrapper.find('[data-testid="submit-decision-dec-1"]').trigger('click')
+    await flushPromises()
+
+    const error = wrapper.find('[data-testid="inline-decision-error-dec-1"]')
+    expect(error.exists()).toBe(true)
+    expect(error.text()).toContain('Use a workspace-relative path')
+    expect(
+      (wrapper.find('[data-testid="writable-path-custom-dec-1"]').element as HTMLTextAreaElement)
+        .value
+    ).toBe('/etc/passwd')
+    expect(wrapper.find('[data-testid="submit-decision-dec-1"]').exists()).toBe(true)
+
+    await wrapper.find('[data-testid="writable-path-custom-dec-1"]').setValue('config/**')
+    await wrapper.find('[data-testid="submit-decision-dec-1"]').trigger('click')
+    await flushPromises()
+
+    expect(apiMocks.respondDecision).toHaveBeenCalledTimes(2)
+    expect(apiMocks.respondDecision).toHaveBeenLastCalledWith('dec-1', {
+      run_id: 'run-1',
+      node_addr: 'worker.a',
+      selected_option: 'approve',
+      answer_text: '',
+      grant_writable_paths: ['docs/**', 'config/**']
+    })
+    expect(wrapper.find('[data-testid="inline-decision-error-dec-1"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
 })
 
 // Issue #41: a manual Refresh replaces every rendered row (fresh keys) while the tail signature can

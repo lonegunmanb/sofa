@@ -275,12 +275,174 @@ func (p nestedProbe) run(phase string, paths scriptedPaths) error {
 	return nil
 }
 
+const issue167UpdatedContent = "updated by worker\n"
+
+func scriptedEnv(req *harnessv2.OpenSessionRequest, key string) string {
+	if value := strings.TrimSpace(req.GetHarnessEnv()[key]); value != "" {
+		return value
+	}
+	return strings.TrimSpace(os.Getenv(key))
+}
+
+func (s *scriptedServer) runWritablePathsWork(stream harnessv2.AgentHarness_RunTurnServer, startReq *harnessv2.StartTurnRequest, sessReq *harnessv2.OpenSessionRequest, paths scriptedPaths, mode string) error {
+	marker := scriptedEnv(sessReq, "SOFA_SCRIPTED_RESUME_MARKER")
+	resumed := mode == "write-granted" || (marker != "" && strings.Contains(startReq.GetPrompt(), marker))
+	writePath := scriptedEnv(sessReq, "SOFA_SCRIPTED_WRITE_PATH")
+	if writePath == "" {
+		writePath = "docs/guide.md"
+	}
+	if resumed {
+		return s.runGrantedWriteWork(stream, startReq, sessReq, paths, writePath)
+	}
+	return s.runRequestDecisionWork(stream, startReq, sessReq, paths, writePath)
+}
+
+// runRequestDecisionWork proves the read-only mount really rejects the write before asking the
+// operator for temporary scope via sofa_request_decision.
+func (s *scriptedServer) runRequestDecisionWork(stream harnessv2.AgentHarness_RunTurnServer, startReq *harnessv2.StartTurnRequest, sessReq *harnessv2.OpenSessionRequest, paths scriptedPaths, writePath string) error {
+	target := filepath.Join(paths.workspace, filepath.FromSlash(writePath))
+	if err := os.WriteFile(target, []byte(issue167UpdatedContent), 0o644); err == nil {
+		return fmt.Errorf("read-only attempt to write %s unexpectedly succeeded", writePath)
+	}
+	requested := []string{"docs/**", "private/**"}
+	if raw := scriptedEnv(sessReq, "SOFA_SCRIPTED_REQUESTED_PATHS"); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &requested); err != nil {
+			return fmt.Errorf("parse SOFA_SCRIPTED_REQUESTED_PATHS: %w", err)
+		}
+	}
+	if _, err := invokeHostTool(stream, "call-request-decision", "sofa_request_decision", map[string]any{
+		"question":                 "Allow temporary writes under docs?",
+		"context":                  "The docs guide must be updated before QC can inspect it.",
+		"category":                 "architecture",
+		"requested_writable_paths": requested,
+	}); err != nil {
+		return err
+	}
+	return stream.Send(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_TurnResult{
+			TurnResult: &harnessv2.TurnResult{
+				TurnId:             startReq.TurnId,
+				AssistantMessageId: "msg-work-decision",
+				FinalContent:       "waiting on the operator scope decision",
+			},
+		},
+	})
+}
+
+// runGrantedWriteWork writes the granted path, proves the unapproved path stays read-only, then
+// checkpoints and completes.
+func (s *scriptedServer) runGrantedWriteWork(stream harnessv2.AgentHarness_RunTurnServer, startReq *harnessv2.StartTurnRequest, sessReq *harnessv2.OpenSessionRequest, paths scriptedPaths, writePath string) error {
+	target := filepath.Join(paths.workspace, filepath.FromSlash(writePath))
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return fmt.Errorf("mkdir for %s: %w", writePath, err)
+	}
+	if err := os.WriteFile(target, []byte(issue167UpdatedContent), 0o644); err != nil {
+		return fmt.Errorf("write granted path %s: %w", writePath, err)
+	}
+	unwritable := scriptedEnv(sessReq, "SOFA_SCRIPTED_UNWRITABLE_PATH")
+	if unwritable == "" {
+		unwritable = "private/secret.txt"
+	}
+	if err := os.WriteFile(filepath.Join(paths.workspace, filepath.FromSlash(unwritable)), []byte("must not be written\n"), 0o644); err == nil {
+		return fmt.Errorf("write to unapproved path %s unexpectedly succeeded", unwritable)
+	}
+	ckpt, err := invokeHostTool(stream, "call-ckpt-granted", "sofa_checkpoint", map[string]any{
+		"completed":  []string{"Updated the granted writable path"},
+		"next_steps": []string{"complete work"},
+	})
+	if err != nil {
+		return err
+	}
+	if ckpt.GetHandlerError() != "" || strings.Contains(ckpt.GetTextResultForLlm(), `"accepted":false`) {
+		return fmt.Errorf("checkpoint rejected: handler_error=%q text=%s", ckpt.GetHandlerError(), ckpt.GetTextResultForLlm())
+	}
+	if _, err := invokeHostTool(stream, "call-complete-granted", "sofa_complete_work", map[string]any{
+		"summary": "updated " + writePath,
+	}); err != nil {
+		return err
+	}
+	return stream.Send(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_TurnResult{
+			TurnResult: &harnessv2.TurnResult{
+				TurnId:             startReq.TurnId,
+				AssistantMessageId: "msg-work-granted",
+				FinalContent:       "work completed",
+			},
+		},
+	})
+}
+
+func (s *scriptedServer) runWritablePathsQC(stream harnessv2.AgentHarness_RunTurnServer, startReq *harnessv2.StartTurnRequest, sessReq *harnessv2.OpenSessionRequest, paths scriptedPaths) error {
+	granted := scriptedEnv(sessReq, "SOFA_SCRIPTED_QC_GRANTED_PATH")
+	if granted == "" {
+		granted = "docs/guide.md"
+	}
+	unapproved := scriptedEnv(sessReq, "SOFA_SCRIPTED_QC_UNAPPROVED_PATH")
+	if unapproved == "" {
+		unapproved = "private/secret.txt"
+	}
+	content, err := os.ReadFile(filepath.Join(paths.workspace, filepath.FromSlash(granted)))
+	if err != nil || strings.TrimSpace(string(content)) != strings.TrimSpace(issue167UpdatedContent) {
+		return fmt.Errorf("expected granted path %s to hold updated content: err=%v content=%q", granted, err, string(content))
+	}
+	inScope := map[string]any{
+		"criterion": "quality", "code": "docs_stale_sentence", "severity": "nit",
+		"message": "The docs guide still contains a stale sentence", "path": "/workspace/" + granted + ":1",
+		"realistic_trigger": "A reader follows the guide to the removed endpoint.",
+		"repro_snippet":     "Open " + granted + " and read line 1.",
+		"repair_hint":       "Remove the stale sentence.",
+	}
+	accepted, err := invokeHostTool(stream, "call-qc-in-scope", "sofa_qc_open_issues", map[string]any{"issues": []map[string]any{inScope}})
+	if err != nil {
+		return err
+	}
+	if accepted.GetHandlerError() != "" || !strings.Contains(accepted.GetTextResultForLlm(), `"accepted":true`) {
+		return fmt.Errorf("QC rejected an in-scope issue: %s", accepted.GetTextResultForLlm())
+	}
+	outOfScope := map[string]any{
+		"criterion": "quality", "code": "private_sentence", "severity": "blocker",
+		"message": "The private file still contains a stale sentence", "path": "/workspace/" + unapproved + ":1",
+		"realistic_trigger": "A reader follows the guide to the removed endpoint.",
+		"repro_snippet":     "Open " + unapproved + " and read line 1.",
+		"repair_hint":       "Remove the stale sentence.",
+	}
+	denied, err := invokeHostTool(stream, "call-qc-out-of-scope", "sofa_qc_open_issues", map[string]any{"issues": []map[string]any{outOfScope}})
+	if err != nil {
+		return err
+	}
+	if denied.GetHandlerError() != "" || !strings.Contains(denied.GetTextResultForLlm(), `"accepted":false`) || !strings.Contains(denied.GetTextResultForLlm(), "writable_paths") {
+		return fmt.Errorf("QC must reject an out-of-scope issue: %s", denied.GetTextResultForLlm())
+	}
+	verdict, err := invokeHostTool(stream, "call-qc-verdict-pass", "sofa_qc_submit_verdict", map[string]any{
+		"decision": "pass",
+		"summary":  "granted writable scope verified",
+	})
+	if err != nil {
+		return err
+	}
+	if verdict.GetHandlerError() != "" || !strings.Contains(verdict.GetTextResultForLlm(), `"accepted":true`) {
+		return fmt.Errorf("QC verdict was rejected: %s", verdict.GetTextResultForLlm())
+	}
+	return stream.Send(&harnessv2.PluginTurnFrame{
+		Payload: &harnessv2.PluginTurnFrame_TurnResult{
+			TurnResult: &harnessv2.TurnResult{
+				TurnId:             startReq.TurnId,
+				AssistantMessageId: "msg-qc-granted",
+				FinalContent:       "qc completed",
+			},
+		},
+	})
+}
+
 func (s *scriptedServer) runWork(stream harnessv2.AgentHarness_RunTurnServer, startReq *harnessv2.StartTurnRequest, sessReq *harnessv2.OpenSessionRequest, paths scriptedPaths, probe nestedProbe) error {
 	if err := probe.run("work", paths); err != nil {
 		return err
 	}
 	if err := runCacheProbe(sessReq, paths); err != nil {
 		return err
+	}
+	if mode := scriptedEnv(sessReq, "SOFA_SCRIPTED_WORK_MODE"); mode != "" {
+		return s.runWritablePathsWork(stream, startReq, sessReq, paths, mode)
 	}
 	// SOFA_SCRIPTED_PAUSE_FOR_HUMAN makes the Work turn hand control back to a human, which lets the
 	// integration suite prove that a paused node still tears its shared epoch container down.
@@ -348,6 +510,9 @@ func (s *scriptedServer) runQC(stream harnessv2.AgentHarness_RunTurnServer, star
 	// sidecar and image store: a QC-side probe that lists a Work-created marker proves the sharing.
 	if err := probe.run("qc", paths); err != nil {
 		return err
+	}
+	if scriptedEnv(sessReq, "SOFA_SCRIPTED_QC_MODE") == "writable-paths" {
+		return s.runWritablePathsQC(stream, startReq, sessReq, paths)
 	}
 
 	reportPath := filepath.Join(paths.sofa, "artifacts", "report.json")

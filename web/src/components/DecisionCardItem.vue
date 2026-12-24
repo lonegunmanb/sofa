@@ -11,6 +11,7 @@ import type {
 } from '../api/types'
 import { buildDecisionWidgetUrl, mintDecisionWidgetTicket } from '../api/client'
 import { isHtmlArtifact, isTextPreviewableArtifact } from '../lib/artifactKind'
+import { mergeWritablePaths, parseWritablePathInput } from '../lib/writablePaths'
 import ArtifactSandboxPreview from './ArtifactSandboxPreview.vue'
 import ArtifactTextPreview from './ArtifactTextPreview.vue'
 import ArtifactLinkActions from './ArtifactLinkActions.vue'
@@ -77,6 +78,75 @@ const isTrap = computed(
 const isPRClosed = computed(() => props.card.kind === 'trap_pr_closed')
 const isArbitration = computed(() => props.card.kind === 'arbitration')
 const arbitration = computed(() => props.card.arbitration)
+
+// ---------------------------------------------------------------------------------------------
+// Issue #167: one-click writable_paths approval
+// ---------------------------------------------------------------------------------------------
+
+const requestedWritablePaths = computed<string[]>(() => props.card.requested_writable_paths ?? [])
+const hasRequestedWritablePaths = computed(() => requestedWritablePaths.value.length > 0)
+const grantedWritablePaths = computed<string[]>(() => props.card.granted_writable_paths ?? [])
+const selectedWritablePaths = ref<string[]>([])
+const declinedWritablePaths = ref<string[]>([])
+const trackedWritableCardId = ref<string | null>(null)
+const customWritablePath = ref('')
+
+watch(
+  () => [props.card.card_id, requestedWritablePaths.value] as const,
+  ([cardId, paths], previous) => {
+    const isNewCard = trackedWritableCardId.value !== cardId || !previous || previous[0] !== cardId
+    if (isNewCard) {
+      // Pre-check every agent-requested path so the operator can approve with one click.
+      trackedWritableCardId.value = cardId
+      declinedWritablePaths.value = []
+      selectedWritablePaths.value = [...paths]
+      return
+    }
+    // The decision list refreshes on ordinary run events. Reconcile actual request changes while
+    // preserving the operator's selections and never reselecting a path they declined.
+    const currentRequested = new Set(paths)
+    const declined = new Set(declinedWritablePaths.value)
+    const next = selectedWritablePaths.value.filter((path) => currentRequested.has(path))
+    for (const path of paths) {
+      if (!next.includes(path) && !declined.has(path)) next.push(path)
+    }
+    selectedWritablePaths.value = next
+  },
+  { immediate: true }
+)
+
+function isWritablePathSelected(path: string): boolean {
+  return selectedWritablePaths.value.includes(path)
+}
+
+function toggleWritablePath(path: string) {
+  if (selectedWritablePaths.value.includes(path)) {
+    selectedWritablePaths.value = selectedWritablePaths.value.filter(
+      (candidate) => candidate !== path
+    )
+    if (!declinedWritablePaths.value.includes(path)) {
+      declinedWritablePaths.value = [...declinedWritablePaths.value, path]
+    }
+    return
+  }
+  selectedWritablePaths.value = [...selectedWritablePaths.value, path]
+  declinedWritablePaths.value = declinedWritablePaths.value.filter((candidate) => candidate !== path)
+}
+
+const showWritablePathApproval = computed(
+  () => hasRequestedWritablePaths.value && !isTrap.value && !isArbitration.value
+)
+const customWritablePaths = computed(() => parseWritablePathInput(customWritablePath.value))
+const grantableWritablePaths = computed<string[]>(() => {
+  if (!showWritablePathApproval.value) return []
+  return mergeWritablePaths(selectedWritablePaths.value, customWritablePaths.value)
+})
+
+function grantPayload(): Pick<RespondDecisionPayload, 'grant_writable_paths'> {
+  return grantableWritablePaths.value.length
+    ? { grant_writable_paths: grantableWritablePaths.value }
+    : {}
+}
 
 // The context is optional on the persisted card, so the panel degrades instead of crashing when
 // an older card payload reaches the dashboard without it.
@@ -491,7 +561,8 @@ function submitStructured() {
   emit('respond', props.card.card_id, {
     run_id: props.card.run_id,
     node_addr: props.card.node_addr,
-    answers
+    answers,
+    ...grantPayload()
   })
 }
 
@@ -505,7 +576,8 @@ function submitMixed() {
     run_id: props.card.run_id,
     node_addr: props.card.node_addr,
     ...topLevelAnswerPayload(),
-    answers
+    answers,
+    ...grantPayload()
   })
 }
 
@@ -515,7 +587,8 @@ function adoptRecommended() {
     run_id: props.card.run_id,
     node_addr: props.card.node_addr,
     selected_option: props.card.recommended,
-    answer_text: answerText.value
+    answer_text: answerText.value,
+    ...grantPayload()
   })
 }
 
@@ -539,7 +612,8 @@ function submitArbitration(
     run_id: props.card.run_id,
     node_addr: props.card.node_addr,
     selected_option: option,
-    answer_text: ''
+    answer_text: '',
+    ...grantPayload()
   })
 }
 
@@ -550,7 +624,8 @@ function submitArbitrationClarification() {
     run_id: props.card.run_id,
     node_addr: props.card.node_addr,
     selected_option: 'clarify_and_rework',
-    answer_text: text
+    answer_text: text,
+    ...grantPayload()
   })
 }
 
@@ -565,7 +640,8 @@ function submitChoice(optionId?: string) {
       run_id: props.card.run_id,
       node_addr: props.card.node_addr,
       selected_option: undefined,
-      answer_text: answerText.value.trim()
+      answer_text: answerText.value.trim(),
+      ...grantPayload()
     })
     return
   }
@@ -573,7 +649,8 @@ function submitChoice(optionId?: string) {
     run_id: props.card.run_id,
     node_addr: props.card.node_addr,
     selected_option: selected || undefined,
-    answer_text: answerText.value
+    answer_text: answerText.value,
+    ...grantPayload()
   })
 }
 </script>
@@ -1128,6 +1205,42 @@ function submitChoice(optionId?: string) {
           </div>
         </div>
 
+        <div
+          v-if="showWritablePathApproval"
+          class="writable-paths-request"
+          :data-testid="`requested-writable-paths-${card.card_id}`"
+        >
+          <div class="row writable-paths-head">
+            <span class="badge">Writable paths requested</span>
+            <span class="muted">Approve temporary write access while answering.</span>
+          </div>
+          <div class="writable-paths-list">
+            <label
+              v-for="(path, index) in requestedWritablePaths"
+              :key="path"
+              class="row option-item writable-path-option"
+            >
+              <input
+                type="checkbox"
+                :checked="isWritablePathSelected(path)"
+                :data-testid="`writable-path-option-${card.card_id}-${index}`"
+                @change="toggleWritablePath(path)"
+              />
+              <span class="mono">{{ path }}</span>
+            </label>
+          </div>
+          <textarea
+            v-model="customWritablePath"
+            rows="2"
+            class="writable-path-custom"
+            :data-testid="`writable-path-custom-${card.card_id}`"
+            placeholder="Additional path(s) or glob(s), one per line (optional)"
+          />
+          <span class="muted hint">
+            One path or glob per line. Commas are preserved as part of the path/glob.
+          </span>
+        </div>
+
         <div class="row submit-row">
           <button
             type="button"
@@ -1204,6 +1317,26 @@ function submitChoice(optionId?: string) {
           </div>
           <p v-if="entry.selected.length" class="mono">{{ entry.selected.join(', ') }}</p>
           <p v-if="entry.text" class="muted">{{ entry.text }}</p>
+        </div>
+      </div>
+
+      <div
+        v-if="grantedWritablePaths.length"
+        class="answered-grants"
+        :data-testid="`decision-granted-writable-paths-${card.card_id}`"
+      >
+        <div class="row">
+          <span class="badge">Cumulative granted writable paths</span>
+        </div>
+        <div class="row grant-badges">
+          <span
+            v-for="(path, index) in grantedWritablePaths"
+            :key="path"
+            class="badge mono"
+            :data-testid="`decision-granted-writable-path-${card.card_id}-${index}`"
+          >
+            {{ path }}
+          </span>
         </div>
       </div>
     </div>
@@ -1522,5 +1655,48 @@ function submitChoice(optionId?: string) {
 .error-text {
   color: #fca5a5;
   margin: 0;
+}
+
+.writable-paths-request {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  border: 1px solid #1e40af;
+  border-radius: 8px;
+  padding: 0.55rem 0.7rem;
+  background: rgba(30, 64, 175, 0.12);
+}
+
+.writable-paths-head {
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.writable-paths-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.writable-path-custom {
+  font-size: 0.8rem;
+  padding: 0.3rem 0.45rem;
+  border-radius: 5px;
+  border: 1px solid #334155;
+  background: #0f172a;
+  color: inherit;
+}
+
+.answered-grants {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  border-top: 1px dashed #334155;
+  padding-top: 0.45rem;
+}
+
+.grant-badges {
+  flex-wrap: wrap;
+  gap: 0.3rem;
 }
 </style>

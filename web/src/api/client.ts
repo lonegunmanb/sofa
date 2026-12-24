@@ -14,6 +14,8 @@ import type {
   ForceSucceedNodeResponse,
   ForkRunPayload,
   ForkRunResponse,
+  GrantNodeWritablePathsPayload,
+  GrantNodeWritablePathsResponse,
   LogEvent,
   NodeDetailResponse,
   NodeHCLResponse,
@@ -301,6 +303,21 @@ export async function getNode(
   const qs = q.toString()
   return apiJSON<NodeDetailResponse>(
     `/api/v1/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeAddr)}${qs ? `?${qs}` : ''}`
+  )
+}
+
+/** Issue #167: persist a temporary writable_paths grant for a node (ad-hoc or decision approval). */
+export async function grantNodeWritablePaths(
+  runId: string,
+  nodeAddr: string,
+  payload: GrantNodeWritablePathsPayload
+): Promise<GrantNodeWritablePathsResponse> {
+  return apiJSON<GrantNodeWritablePathsResponse>(
+    `/api/v1/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeAddr)}/writable-paths`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }
   )
 }
 

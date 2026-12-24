@@ -434,6 +434,10 @@ export interface DecisionCard {
   artifacts?: PublishedArtifact[]
   selected_option?: string
   answer_text?: string
+  /** Issue #167: writable_paths globs the agent requested for one-click operator approval. */
+  requested_writable_paths?: string[]
+  /** Issue #167: operator-granted writable_paths audit recorded when the card was answered. */
+  granted_writable_paths?: string[]
   invalidated_reason?: string
   /** 080a: machine-triageable domain. */
   category?: DecisionCategory
@@ -734,6 +738,12 @@ export interface NodeDetailResponse {
   worker_session?: NodeSessionDetail
   qc_session?: NodeSessionDetail
   worker_config?: WorkerConfigSummary
+  /** Issue #167: initial static writable_paths scope. null/undefined = unrestricted, [] = read-only. */
+  initial_writable_paths?: string[] | null
+  /** Issue #167: cumulative temporary writable_paths grants. */
+  granted_writable_paths?: string[]
+  /** Issue #167: computed union of initial + granted paths (null/undefined = unrestricted). */
+  effective_writable_paths?: string[] | null
   active_phase?: SessionPhase
   qc_verdicts?: QCRoundVerdictSummary[]
 }
@@ -844,6 +854,22 @@ export interface RespondDecisionPayload {
   answer_text?: string
   /** 080a structured answers keyed by question id. */
   answers?: Record<string, DecisionAnswer>
+  /** Issue #167: operator-approved writable_paths globs granted while answering the card. */
+  grant_writable_paths?: string[]
+}
+
+/** Issue #167 ad-hoc writable_paths grant request body. */
+export interface GrantNodeWritablePathsPayload {
+  paths: string[]
+  reason?: string
+}
+
+/** Issue #167 response of `POST /api/v1/runs/{run_id}/nodes/{node_addr}/writable-paths`. */
+export interface GrantNodeWritablePathsResponse {
+  initial_writable_paths?: string[] | null
+  granted_writable_paths?: string[]
+  effective_writable_paths?: string[] | null
+  refresh_needed?: boolean
 }
 
 /**

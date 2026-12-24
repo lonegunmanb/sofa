@@ -2,17 +2,23 @@
 import { computed, ref, watch } from 'vue'
 import { ApiError, getNodeHCL } from '../api/client'
 import type {
+  GrantNodeWritablePathsResponse,
   LogUsage,
   NodeDetailResponse,
   NodeSessionDetail,
   SandboxMountSummary,
   WorkerConfigSummary
 } from '../api/types'
+import WritablePathsPanel from './WritablePathsPanel.vue'
 
 const props = defineProps<{
   runId: string
   nodeAddr: string
   detail: NodeDetailResponse | null
+}>()
+
+const emit = defineEmits<{
+  (e: 'writable-paths-granted', payload: GrantNodeWritablePathsResponse): void
 }>()
 
 const config = computed<WorkerConfigSummary | null>(() => props.detail?.worker_config ?? null)
@@ -232,6 +238,13 @@ async function copyHcl() {
     >
       Effective dispatch
     </span>
+
+    <WritablePathsPanel
+      :run-id="runId"
+      :node-addr="nodeAddr"
+      :detail="detail"
+      @granted="emit('writable-paths-granted', $event)"
+    />
 
     <p v-if="!hasAnyConfig" class="config-empty" data-testid="config-empty-state">
       No worker configuration for this node kind.

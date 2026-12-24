@@ -1328,3 +1328,202 @@ describe('DecisionCardItem arbitration duplicate review card', () => {
     expect(wrapper.find('[data-testid="submit-decision-dec-arb-1"]').exists()).toBe(false)
   })
 })
+
+describe('DecisionCardItem writable_paths approval (Issue #167)', () => {
+  const requested = ['src/generated/**', 'docs/api/**']
+
+  it('renders pre-checked checkboxes for every requested path and grants all by default', async () => {
+    const wrapper = mount(DecisionCardItem, {
+      props: { card: requestCard({ requested_writable_paths: requested }) }
+    })
+
+    const section = wrapper.find('[data-testid="requested-writable-paths-dec-custom-1"]')
+    expect(section.exists()).toBe(true)
+    const boxes = section.findAll('input[type="checkbox"]')
+    expect(boxes).toHaveLength(2)
+    expect((boxes[0].element as HTMLInputElement).checked).toBe(true)
+    expect((boxes[1].element as HTMLInputElement).checked).toBe(true)
+    expect(section.text()).toContain('src/generated/**')
+    expect(section.text()).toContain('docs/api/**')
+    expect(wrapper.find('[data-testid="writable-path-custom-dec-custom-1"]').exists()).toBe(true)
+
+    await wrapper.find('[data-testid="submit-decision-dec-custom-1"]').trigger('click')
+    const { payload } = emittedPayload(wrapper)
+    expect(payload.selected_option).toBe('Option A')
+    expect(payload.grant_writable_paths).toEqual(requested)
+  })
+
+  it('sends only checked selections plus custom globs without duplicates', async () => {
+    const wrapper = mount(DecisionCardItem, {
+      props: { card: requestCard({ requested_writable_paths: requested }) }
+    })
+
+    await wrapper.find('[data-testid="writable-path-option-dec-custom-1-1"]').setValue(false)
+    await wrapper
+      .find('[data-testid="writable-path-custom-dec-custom-1"]')
+      .setValue('src/generated/**\nconfig/**\nsrc/generated/**')
+    await wrapper.find('[data-testid="submit-decision-dec-custom-1"]').trigger('click')
+
+    const { payload } = emittedPayload(wrapper)
+    expect(payload.grant_writable_paths).toEqual(['src/generated/**', 'config/**'])
+  })
+
+  it('preserves comma-bearing globs and filenames in the custom path textarea', async () => {
+    const wrapper = mount(DecisionCardItem, {
+      props: { card: requestCard({ requested_writable_paths: requested }) }
+    })
+
+    await wrapper
+      .find('[data-testid="writable-path-custom-dec-custom-1"]')
+      .setValue('docs/chapter[1,2].md\ndocs/Paris, Texas.md\nconfig/**')
+    await wrapper.find('[data-testid="submit-decision-dec-custom-1"]').trigger('click')
+
+    const { payload } = emittedPayload(wrapper)
+    expect(payload.grant_writable_paths).toEqual([
+      'src/generated/**',
+      'docs/api/**',
+      'docs/chapter[1,2].md',
+      'docs/Paris, Texas.md',
+      'config/**'
+    ])
+  })
+
+  it('keeps an unchecked path declined across a decision list refresh of the same card', async () => {
+    const wrapper = mount(DecisionCardItem, {
+      props: { card: requestCard({ requested_writable_paths: requested }) }
+    })
+
+    await wrapper.find('[data-testid="writable-path-option-dec-custom-1-1"]').setValue(false)
+    // DecisionsView refreshes the list on ordinary run events, replacing the card with a newly
+    // decoded equivalent object while the operator is still filling the form.
+    await wrapper.setProps({
+      card: requestCard({ requested_writable_paths: ['src/generated/**', 'docs/api/**'] })
+    })
+    await nextTick()
+
+    const boxes = wrapper
+      .find('[data-testid="requested-writable-paths-dec-custom-1"]')
+      .findAll('input[type="checkbox"]')
+    expect((boxes[0].element as HTMLInputElement).checked).toBe(true)
+    expect((boxes[1].element as HTMLInputElement).checked).toBe(false)
+
+    await wrapper.find('[data-testid="submit-decision-dec-custom-1"]').trigger('click')
+    const { payload } = emittedPayload(wrapper)
+    expect(payload.grant_writable_paths).toEqual(['src/generated/**'])
+  })
+
+  it('reconciles genuinely new requested paths without reselecting a declined path', async () => {
+    const wrapper = mount(DecisionCardItem, {
+      props: { card: requestCard({ requested_writable_paths: requested }) }
+    })
+
+    await wrapper.find('[data-testid="writable-path-option-dec-custom-1-1"]').setValue(false)
+    await wrapper.setProps({
+      card: requestCard({
+        requested_writable_paths: ['src/generated/**', 'docs/api/**', 'config/**']
+      })
+    })
+    await nextTick()
+
+    const boxes = wrapper
+      .find('[data-testid="requested-writable-paths-dec-custom-1"]')
+      .findAll('input[type="checkbox"]')
+    expect((boxes[0].element as HTMLInputElement).checked).toBe(true)
+    expect((boxes[1].element as HTMLInputElement).checked).toBe(false)
+    expect((boxes[2].element as HTMLInputElement).checked).toBe(true)
+
+    await wrapper.find('[data-testid="submit-decision-dec-custom-1"]').trigger('click')
+    const { payload } = emittedPayload(wrapper)
+    expect(payload.grant_writable_paths).toEqual(['src/generated/**', 'config/**'])
+  })
+
+  it('omits grant_writable_paths when every checkbox is unchecked and no custom glob is entered', async () => {
+    const wrapper = mount(DecisionCardItem, {
+      props: { card: requestCard({ requested_writable_paths: requested }) }
+    })
+
+    await wrapper.find('[data-testid="writable-path-option-dec-custom-1-0"]').setValue(false)
+    await wrapper.find('[data-testid="writable-path-option-dec-custom-1-1"]').setValue(false)
+    await wrapper.find('[data-testid="submit-decision-dec-custom-1"]').trigger('click')
+
+    const { payload } = emittedPayload(wrapper)
+    expect(payload.grant_writable_paths).toBeUndefined()
+  })
+
+  it('renders answered grant audit badges and no checkboxes once answered', () => {
+    const wrapper = mount(DecisionCardItem, {
+      props: {
+        card: requestCard({
+          status: 'ANSWERED',
+          selected_option: 'Option A',
+          requested_writable_paths: requested,
+          granted_writable_paths: ['src/generated/**']
+        })
+      }
+    })
+
+    expect(wrapper.find('[data-testid="requested-writable-paths-dec-custom-1"]').exists()).toBe(
+      false
+    )
+    const audit = wrapper.find('[data-testid="decision-granted-writable-paths-dec-custom-1"]')
+    expect(audit.exists()).toBe(true)
+    expect(audit.text()).toContain('src/generated/**')
+    expect(audit.text()).not.toContain('docs/api/**')
+  })
+
+  it('never renders or sends writable_paths grants on trap cards', async () => {
+    const wrapper = mount(DecisionCardItem, {
+      props: { card: trapHumanCard({ requested_writable_paths: requested }) }
+    })
+
+    expect(
+      wrapper.find('[data-testid="requested-writable-paths-dec-trap-custom-1"]').exists()
+    ).toBe(false)
+    await wrapper.find('[data-testid="submit-decision-dec-trap-custom-1"]').trigger('click')
+    const { payload } = emittedPayload(wrapper)
+    expect(payload.grant_writable_paths).toBeUndefined()
+  })
+
+  it('preserves the legacy payload shape when no writable paths were requested', async () => {
+    const wrapper = mount(DecisionCardItem, { props: { card: requestCard() } })
+    expect(wrapper.find('[data-testid="requested-writable-paths-dec-custom-1"]').exists()).toBe(false)
+    await wrapper.find('[data-testid="submit-decision-dec-custom-1"]').trigger('click')
+    const { payload } = emittedPayload(wrapper)
+    expect(payload).toEqual({
+      run_id: 'run-custom',
+      node_addr: 'worker.a',
+      selected_option: 'Option A',
+      answer_text: ''
+    })
+  })
+
+  it('sends selected writable paths with the quick-adopt recommendation action', async () => {
+    const wrapper = mount(DecisionCardItem, {
+      props: {
+        card: requestCard({
+          recommended: 'Option A',
+          recommended_reason: 'Keeps the contract stable.',
+          requested_writable_paths: requested
+        })
+      }
+    })
+
+    await wrapper.find('[data-testid="writable-path-option-dec-custom-1-1"]').setValue(false)
+    await wrapper.find('[data-testid="quick-adopt-recommended-dec-custom-1"]').trigger('click')
+
+    const { payload } = emittedPayload(wrapper)
+    expect(payload.selected_option).toBe('Option A')
+    expect(payload.grant_writable_paths).toEqual(['src/generated/**'])
+  })
+
+  it('never renders or sends writable_paths grants on arbitration cards', async () => {
+    const wrapper = mount(DecisionCardItem, {
+      props: { card: arbitrationCard({ requested_writable_paths: requested }) }
+    })
+
+    expect(wrapper.find('[data-testid="requested-writable-paths-dec-arb-1"]').exists()).toBe(false)
+    await wrapper.find('[data-testid="arbitration-action-dec-arb-1-approve_e2"]').trigger('click')
+    const { payload } = emittedPayload(wrapper)
+    expect(payload.grant_writable_paths).toBeUndefined()
+  })
+})

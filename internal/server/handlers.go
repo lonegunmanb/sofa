@@ -3863,6 +3863,10 @@ func (s *Server) answerNibDecision(ctx context.Context, req RespondDecisionReque
 		if err := s.persistDecisionWritablePaths(ctx, *decision, &req, normalized); err != nil {
 			return nil, true, err
 		}
+	} else if !isTrapDecisionCard(card, *decision) {
+		if grants := decisionCumulativeWritablePaths(*decision, st); len(grants) > 0 {
+			req.cumulativeGrantedWritablePaths = grants
+		}
 	}
 	resp, apiErr := proxy.submitDecisionAnswer(ctx, *decision, card, req)
 	if apiErr != nil {
@@ -3939,6 +3943,34 @@ func (s *Server) persistDecisionWritablePaths(
 	}
 	s.invalidateRunCache(decision.OwnerRef.ID)
 	return nil
+}
+
+// decisionCumulativeWritablePaths returns the owning node's active-epoch temporary grants for a
+// worker decision answer that adds no new grants. An ad-hoc grant made from the node panel while
+// the worker waits for this decision must reach the resumed attempt even when the answer itself
+// selects no additional paths.
+func decisionCumulativeWritablePaths(decision nibclient.Decision, st *run.GetRunStateResp) []string {
+	summary := findNodeSummary(st, decision.OwnerRef.SubID)
+	if summary == nil || summary.CurrentEpoch == 0 {
+		return nil
+	}
+	epoch, ok := workerDecisionCorrelationEpoch(decision.OwnerRef.CorrelationID)
+	if !ok || epoch != summary.CurrentEpoch {
+		return nil
+	}
+	return clonePreserveNil(summary.GrantedWritablePaths)
+}
+
+func workerDecisionCorrelationEpoch(correlationID string) (uint64, bool) {
+	trimmed := strings.TrimSpace(correlationID)
+	if !strings.HasPrefix(trimmed, "worker-epoch:") {
+		return 0, false
+	}
+	epoch, err := strconv.ParseUint(strings.TrimPrefix(trimmed, "worker-epoch:"), 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return epoch, true
 }
 
 func fillNibDecisionDefaults(resolved *nibclient.Decision, decision nibclient.Decision) {

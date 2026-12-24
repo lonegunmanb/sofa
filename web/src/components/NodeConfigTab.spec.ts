@@ -2,11 +2,18 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import type { NodeDetailResponse, WorkerConfigSummary } from '../api/types'
 
-const apiMocks = vi.hoisted(() => ({ getNodeHCL: vi.fn() }))
+const apiMocks = vi.hoisted(() => ({
+  getNodeHCL: vi.fn(),
+  grantNodeWritablePaths: vi.fn()
+}))
 
 vi.mock('../api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../api/client')>()
-  return { ...actual, getNodeHCL: apiMocks.getNodeHCL }
+  return {
+    ...actual,
+    getNodeHCL: apiMocks.getNodeHCL,
+    grantNodeWritablePaths: apiMocks.grantNodeWritablePaths
+  }
 })
 
 import NodeConfigTab from './NodeConfigTab.vue'
@@ -133,6 +140,11 @@ beforeEach(() => {
     kind: 'worker',
     hcl: 'worker "a" {\n  model = "gpt-5"\n}',
     has_work_head: false
+  })
+  apiMocks.grantNodeWritablePaths.mockResolvedValue({
+    initial_writable_paths: ['src/**'],
+    granted_writable_paths: ['docs/**'],
+    effective_writable_paths: ['src/**', 'docs/**']
   })
 })
 
@@ -288,6 +300,166 @@ describe('NodeConfigTab lazy effective HCL', () => {
     expect(notice.exists()).toBe(true)
     expect(notice.text()).toContain('No editable HCL is available for this node.')
     expect(wrapper.find('[data-testid="inline-raw-hcl-code"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+})
+
+describe('NodeConfigTab writable_paths display and ad-hoc grant (Issue #167)', () => {
+  it('displays initial, temporary granted and effective writable paths distinctly', async () => {
+    const wrapper = mountTab(
+      nodeDetail({
+        status: 'RUNNING',
+        initial_writable_paths: ['src/**'],
+        granted_writable_paths: ['docs/**'],
+        effective_writable_paths: ['src/**', 'docs/**']
+      })
+    )
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="initial-writable-paths"]').text()).toContain('src/**')
+    expect(wrapper.find('[data-testid="granted-writable-paths"]').text()).toContain('docs/**')
+    expect(wrapper.find('[data-testid="effective-writable-paths"]').text()).toContain('docs/**')
+    expect(wrapper.find('[data-testid="ad-hoc-writable-grant-form"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('renders the tri-state initial scope for read-only and unrestricted nodes', async () => {
+    const readOnly = mountTab(
+      nodeDetail({
+        status: 'RUNNING',
+        initial_writable_paths: [],
+        granted_writable_paths: [],
+        effective_writable_paths: []
+      })
+    )
+    await flushPromises()
+    expect(readOnly.find('[data-testid="initial-writable-paths"]').text()).toContain('Read-only')
+    expect(readOnly.find('[data-testid="granted-writable-paths"]').text()).toContain('None')
+    readOnly.unmount()
+
+    const unrestricted = mountTab(
+      nodeDetail({
+        status: 'RUNNING',
+        initial_writable_paths: null,
+        granted_writable_paths: [],
+        effective_writable_paths: null
+      })
+    )
+    await flushPromises()
+    expect(unrestricted.find('[data-testid="initial-writable-paths"]').text()).toContain(
+      'Unrestricted'
+    )
+    expect(unrestricted.find('[data-testid="effective-writable-paths"]').text()).toContain(
+      'Unrestricted'
+    )
+    unrestricted.unmount()
+  })
+
+  it('grants ad-hoc writable paths inline and refreshes the displayed granted set', async () => {
+    const wrapper = mountTab(
+      nodeDetail({
+        status: 'RUNNING',
+        initial_writable_paths: ['src/**'],
+        granted_writable_paths: [],
+        effective_writable_paths: ['src/**']
+      })
+    )
+    await flushPromises()
+
+    const submit = wrapper.find('[data-testid="ad-hoc-writable-grant-submit"]')
+    expect(submit.attributes('disabled')).toBeDefined()
+    await wrapper.find('[data-testid="ad-hoc-writable-path-input"]').setValue('docs/**\nconfig/**')
+    await wrapper.find('[data-testid="ad-hoc-writable-path-reason"]').setValue('need docs')
+    expect(submit.attributes('disabled')).toBeUndefined()
+
+    await submit.trigger('click')
+    await flushPromises()
+
+    expect(apiMocks.grantNodeWritablePaths).toHaveBeenCalledWith('run-1', 'worker.a', {
+      paths: ['docs/**', 'config/**'],
+      reason: 'need docs'
+    })
+    expect(wrapper.find('[data-testid="granted-writable-paths"]').text()).toContain('docs/**')
+    expect(wrapper.find('[data-testid="ad-hoc-writable-grant-success"]').text()).toContain(
+      'Granted docs/**, config/**'
+    )
+    expect(wrapper.emitted('writable-paths-granted')).toBeTruthy()
+    wrapper.unmount()
+  })
+
+  it('hides the ad-hoc grant form for terminal and fallback-settled nodes', async () => {
+    for (const status of ['SUCCEEDED', 'FAILED', 'FALLBACK_TRIGGERED'] as const) {
+      const wrapper = mountTab(
+        nodeDetail({
+          status,
+          initial_writable_paths: ['src/**'],
+          granted_writable_paths: [],
+          effective_writable_paths: ['src/**']
+        })
+      )
+      await flushPromises()
+
+      expect(wrapper.find('[data-testid="ad-hoc-writable-grant-form"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="ad-hoc-writable-grant-terminal"]').exists()).toBe(true)
+      wrapper.unmount()
+    }
+  })
+
+  it('shows pending scope without an active form while detail is unavailable', async () => {
+    const wrapper = mountTab(null)
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="initial-writable-paths"]').text()).toContain('Pending')
+    expect(wrapper.find('[data-testid="initial-writable-paths"]').text()).not.toContain(
+      'Unrestricted'
+    )
+    expect(wrapper.find('[data-testid="ad-hoc-writable-grant-form"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="ad-hoc-writable-grant-pending"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('suppresses grants for a pre-dispatch plan projection', async () => {
+    const wrapper = mountTab(
+      nodeDetail({
+        status: 'PENDING',
+        worker_config: workerConfig({ source: 'plan' }),
+        initial_writable_paths: null,
+        granted_writable_paths: [],
+        effective_writable_paths: null
+      })
+    )
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="initial-writable-paths"]').text()).toContain('Pending')
+    expect(wrapper.find('[data-testid="ad-hoc-writable-grant-form"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="ad-hoc-writable-grant-pending"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('surfaces API rejection errors and leaves the granted set unchanged', async () => {
+    const { ApiError } = await import('../api/client')
+    apiMocks.grantNodeWritablePaths.mockRejectedValueOnce(
+      new ApiError(400, 'writable_paths entry ".git/config" is not allowed')
+    )
+    const wrapper = mountTab(
+      nodeDetail({
+        status: 'RUNNING',
+        initial_writable_paths: [],
+        granted_writable_paths: [],
+        effective_writable_paths: []
+      })
+    )
+    await flushPromises()
+
+    await wrapper.find('[data-testid="ad-hoc-writable-path-input"]').setValue('.git/config')
+    await wrapper.find('[data-testid="ad-hoc-writable-grant-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="ad-hoc-writable-grant-error"]').text()).toContain(
+      '.git/config'
+    )
+    expect(wrapper.find('[data-testid="granted-writable-paths"]').text()).toContain('None')
+    expect(wrapper.emitted('writable-paths-granted')).toBeFalsy()
     wrapper.unmount()
   })
 })

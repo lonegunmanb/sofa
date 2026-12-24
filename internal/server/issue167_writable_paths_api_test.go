@@ -224,6 +224,37 @@ func TestIssue167RESTDecision_GrantBeforeAnswer(t *testing.T) {
 	assert.JSONEq(t, `"Edit the docs only."`, string(answer["answer_text"]))
 }
 
+func TestIssue167RESTDecision_AdHocGrantBeforeOrdinaryAnswer(t *testing.T) {
+	t.Parallel()
+	backend := newIssue167APIBackend(t, run.StatusWaitingHuman, []string{"src/"}, nil)
+	client := newIssue167DecisionClient()
+	h := newIssue167PublicServer(t, backend, client).PublicHandler()
+	nodePath := issue167NodePath("")
+	post := issue167JSON(t, issue167Request(t, h, http.MethodPost, nodePath+"/writable-paths", issue167Token,
+		map[string]any{"paths": []string{"docs/**"}}), http.StatusOK)
+	issue167AssertPaths(t, post, "granted_writable_paths", []string{"docs/**"})
+
+	issue167JSON(t, issue167Request(t, h, http.MethodPost, issue167Decision, issue167Token, issue167AnswerBody()), http.StatusOK)
+	require.Len(t, backend.grantCalls, 1, "an ordinary answer must not create another grant")
+	require.Len(t, client.answers, 1)
+	var answer map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(client.answers[0].Answer, &answer))
+	issue167AssertPaths(t, answer, "granted_writable_paths", []string{"docs/**"})
+	assert.JSONEq(t, `"Edit the docs only."`, string(answer["answer_text"]))
+}
+
+func TestIssue167RESTDecision_OrdinaryAnswerIgnoresStaleEpochAdHocGrant(t *testing.T) {
+	t.Parallel()
+	backend := newIssue167APIBackend(t, run.StatusWaitingHuman, []string{"src/"}, []string{"docs/**"})
+	client := newIssue167DecisionClient()
+	client.card.OwnerRef.CorrelationID = fmt.Sprintf("worker-epoch:%d", issue167Epoch-1)
+	h := newIssue167PublicServer(t, backend, client).PublicHandler()
+	issue167JSON(t, issue167Request(t, h, http.MethodPost, issue167Decision, issue167Token, issue167AnswerBody()), http.StatusOK)
+	require.Len(t, client.answers, 1)
+	assert.NotContains(t, string(client.answers[0].Answer), "granted_writable_paths",
+		"a decision from an earlier epoch must not receive the current epoch's grants")
+}
+
 func TestIssue167RESTDecision_CompatibilityAndAuth(t *testing.T) {
 	t.Parallel()
 	backend := newIssue167APIBackend(t, run.StatusWaitingHuman, nil, nil)

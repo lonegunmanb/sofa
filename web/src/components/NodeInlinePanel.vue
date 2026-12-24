@@ -456,10 +456,16 @@ function refreshNow() {
   void loadLogs(true)
 }
 
+function onWritablePathsGranted() {
+  void loadDetail()
+}
+
 watch(
   () => [props.runId, props.nodeAddr],
   () => {
     detail.value = null
+    decisionSubmitting.value = {}
+    decisionErrors.value = {}
     // A different node re-evaluates the waiting-human default from scratch.
     tabChosenByOperator = false
     activeTab.value = 'logs'
@@ -647,14 +653,30 @@ function bubbleTarget(entry: ConversationEntry): string {
 }
 
 
+const decisionSubmitting = ref<Record<string, boolean>>({})
+const decisionErrors = ref<Record<string, string>>({})
+
 async function onRespond(cardId: string, payload: RespondDecisionPayload) {
-  const response = await respondDecision(cardId, payload)
-  // Forward the typed server result so the run workspace only applies an API-confirmed status.
-  emit('decision-answered', { nodeAddr: props.nodeAddr, response })
-  // Answering the question pins the board: the node may resume on this same refresh.
-  tabChosenByOperator = true
-  await loadDetail()
-  await loadLogs(true)
+  if (decisionSubmitting.value[cardId]) return
+  decisionSubmitting.value = { ...decisionSubmitting.value, [cardId]: true }
+  decisionErrors.value = { ...decisionErrors.value, [cardId]: '' }
+  try {
+    const response = await respondDecision(cardId, payload)
+    // Forward the typed server result so the run workspace only applies an API-confirmed status.
+    emit('decision-answered', { nodeAddr: props.nodeAddr, response })
+    // Answering the question pins the board: the node may resume on this same refresh.
+    tabChosenByOperator = true
+    await loadDetail()
+    await loadLogs(true)
+  } catch (err) {
+    // Keep the pending card and the operator's draft intact so a rejected grant can be corrected.
+    decisionErrors.value = {
+      ...decisionErrors.value,
+      [cardId]: err instanceof Error ? err.message : 'Failed to submit decision'
+    }
+  } finally {
+    decisionSubmitting.value = { ...decisionSubmitting.value, [cardId]: false }
+  }
 }
 
 async function submitInterject() {
@@ -945,7 +967,12 @@ async function copyWorkBranch() {
       class="inline-panel-body custom-scroll"
       data-testid="inline-panel-config"
     >
-      <NodeConfigTab :run-id="runId" :node-addr="nodeAddr" :detail="detail" />
+      <NodeConfigTab
+        :run-id="runId"
+        :node-addr="nodeAddr"
+        :detail="detail"
+        @writable-paths-granted="onWritablePathsGranted"
+      />
     </section>
 
     <section
@@ -1052,7 +1079,18 @@ async function copyWorkBranch() {
               :data-decision-id="row.entry.card_id"
               :data-testid="`inline-decision-${row.entry.card_id}`"
             >
-              <DecisionCardItem :card="row.card" @respond="onRespond" />
+              <DecisionCardItem
+                :card="row.card"
+                :submitting="Boolean(decisionSubmitting[row.entry.card_id])"
+                @respond="onRespond"
+              />
+              <p
+                v-if="decisionErrors[row.entry.card_id]"
+                class="error-text inline-decision-error"
+                :data-testid="`inline-decision-error-${row.entry.card_id}`"
+              >
+                {{ decisionErrors[row.entry.card_id] }}
+              </p>
             </div>
           </div>
 
@@ -1105,7 +1143,18 @@ async function copyWorkBranch() {
                 :data-decision-id="row.entry.card_id"
                 :data-testid="`inline-decision-${row.entry.card_id}`"
               >
-                <DecisionCardItem :card="row.card" @respond="onRespond" />
+                <DecisionCardItem
+                  :card="row.card"
+                  :submitting="Boolean(decisionSubmitting[row.entry.card_id])"
+                  @respond="onRespond"
+                />
+                <p
+                  v-if="decisionErrors[row.entry.card_id]"
+                  class="error-text inline-decision-error"
+                  :data-testid="`inline-decision-error-${row.entry.card_id}`"
+                >
+                  {{ decisionErrors[row.entry.card_id] }}
+                </p>
               </div>
             </div>
 

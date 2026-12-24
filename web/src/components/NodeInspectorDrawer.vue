@@ -26,6 +26,7 @@ import ArtifactSandboxPreview from './ArtifactSandboxPreview.vue'
 import ArtifactTextPreview from './ArtifactTextPreview.vue'
 import ArtifactLinkActions from './ArtifactLinkActions.vue'
 import DecisionCardItem from './DecisionCardItem.vue'
+import WritablePathsPanel from './WritablePathsPanel.vue'
 
 const props = defineProps<{
   runId: string
@@ -465,6 +466,10 @@ async function refreshBoardProjection() {
   }
 }
 
+function onWritablePathsGranted() {
+  void refreshBoardProjection()
+}
+
 watch(() => [props.runId, props.nodeAddr], () => {
   // The only place the selection fence advances: a refresh must never fence off the load that is
   // still fetching this node's log history.
@@ -879,6 +884,15 @@ async function handleSendBoardMessage() {
         >
           {{ usageLine(currentDetail.qc_session.runtime?.usage) }}
         </div>
+      </section>
+
+      <section class="section-block">
+        <WritablePathsPanel
+          :run-id="runId"
+          :node-addr="nodeAddr"
+          :detail="currentDetail"
+          @granted="onWritablePathsGranted"
+        />
       </section>
 
       <section class="section-block">
