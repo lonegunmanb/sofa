@@ -49,14 +49,8 @@ func evacuationResumeReq() *tasktypes.ResumeTaskReq {
 	}
 }
 
-// Set true in the implementation checkpoint to make every Slice 265 assertion mandatory.
-const evacuationAssertionsEnabled = false
-
 func pendingEvacuationAssertions(t *testing.T) {
 	t.Helper()
-	if !evacuationAssertionsEnabled {
-		t.Skip("pending implementation in next worker")
-	}
 }
 
 // Only the persisted provenance fields are absent in the test-author checkpoint.
@@ -553,4 +547,206 @@ func TestEvacuationWireShape_PreservesSourceAndProcessFence(t *testing.T) {
 	resumeWire := evacuationWireObject(t, evacuationResumeReq())
 	assert.Equal(t, "evacuation", resumeWire["source"])
 	assert.Equal(t, "process-a", resumeWire["evacuation_process_id"])
+}
+
+func TestEvacuationPause_AbsentTaskRejectsWithoutTombstone(t *testing.T) {
+	ctx := context.Background()
+	taskID := testSpec(1).TaskID
+	t.Run("evacuation_rejects_without_tombstone", func(t *testing.T) {
+		sm := actorrt.NewMemStateManager()
+		a := gentask.NewTaskActor(gentask.Options{
+			Clock: testNow, ReminderScheduler: actorrt.NewMemReminderScheduler(),
+			Releaser: &evacuationControlledReleaser{},
+		})
+		a.SetID(taskID)
+		a.SetStateManager(sm)
+		resp, err := a.PauseTask(ctx, &tasktypes.PauseTaskReq{
+			TaskID: taskID, Generation: 1,
+			Source: tasktypes.PauseSourceEvacuation, ExpectedProcessID: "worker-a",
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		assert.False(t, resp.Accepted)
+		env, err := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, sm)
+		require.NoError(t, err)
+		assert.Nil(t, env.Domain.Tombstone)
+		submitted, err := a.SubmitTask(ctx, submitReqs(1))
+		require.NoError(t, err)
+		require.NotNil(t, submitted)
+		assert.True(t, submitted.Accepted, "%+v", submitted)
+	})
+	t.Run("manual_pause_still_writes_legacy_tombstone", func(t *testing.T) {
+		sm := actorrt.NewMemStateManager()
+		a := gentask.NewTaskActor(gentask.Options{
+			Clock: testNow, ReminderScheduler: actorrt.NewMemReminderScheduler(),
+			Releaser: &evacuationControlledReleaser{},
+		})
+		a.SetID(taskID)
+		a.SetStateManager(sm)
+		resp, err := a.PauseTask(ctx, &tasktypes.PauseTaskReq{
+			TaskID: taskID, Generation: 1, Reason: "operator pause",
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		assert.True(t, resp.Accepted)
+		env, err := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, sm)
+		require.NoError(t, err)
+		require.NotNil(t, env.Domain.Tombstone)
+		assert.Equal(t, "PAUSE", env.Domain.Tombstone.Action)
+		submitted, err := a.SubmitTask(ctx, submitReqs(1))
+		require.NoError(t, err)
+		require.NotNil(t, submitted)
+		assert.False(t, submitted.Accepted)
+		assert.Contains(t, submitted.Reason, "intercepted")
+	})
+}
+
+func TestEvacuationEstop_StaleControlVersionEscalatesProvenance(t *testing.T) {
+	for _, alreadyClosed := range []bool{false, true} {
+		name := "release_pending"
+		if alreadyClosed {
+			name = "release_confirmed"
+		}
+		t.Run(name, func(t *testing.T) {
+			st := boundEvacuationTask(t)
+			_, paused := taskdomain.Pause(&st, evacuationPauseReq(), testNow())
+			require.NotNil(t, paused)
+			require.True(t, paused.Accepted)
+			if alreadyClosed {
+				_, confirmation := confirmEvacuationRelease(&st)
+				require.True(t, confirmation.Released)
+			}
+			before := st.Clone()
+			now := testNow().Add(time.Second)
+			verdict, resp := taskdomain.Pause(&st, &tasktypes.PauseTaskReq{
+				TaskID: st.Task.TaskID, Generation: 1, ControlVersion: 11, EstopGeneration: 5,
+			}, now)
+			require.NotNil(t, resp)
+			assertPauseRejected(t, verdict, resp)
+			assert.Equal(t, uint64(11), st.Task.AppliedControlVersion)
+			assert.ElementsMatch(t, before.PendingReleases, st.PendingReleases)
+			assert.Equal(t, uint64(5), st.Task.EstopGeneration)
+			assert.True(t, st.Task.ManualPaused)
+			assertProvenance(t, st.Task, tasktypes.PauseSourceEstop, "")
+			if !alreadyClosed {
+				_, confirmation := confirmEvacuationRelease(&st)
+				require.True(t, confirmation.Released)
+			}
+			require.Equal(t, model.TaskStatusPaused, st.Task.Status)
+			resumeVerdict, resumeResp := taskdomain.Resume(&st, evacuationResumeReq(), now.Add(time.Second))
+			require.NotNil(t, resumeResp)
+			assertResumeRejected(t, resumeVerdict, resumeResp)
+			assert.Equal(t, model.TaskStatusPaused, st.Task.Status)
+			assertProvenance(t, st.Task, tasktypes.PauseSourceEstop, "")
+		})
+	}
+}
+
+func TestEvacuationEstop_StaleControlVersionRetryStaysRejected(t *testing.T) {
+	for _, alreadyClosed := range []bool{false, true} {
+		name := "release_pending"
+		if alreadyClosed {
+			name = "release_confirmed"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			sm := actorrt.NewMemStateManager()
+			bind := evacuationBinding()
+			target := tasktypes.ReleaseClaimReq{LeaseID: bind.LeaseID, LeaseKey: bind.LeaseKey}
+			releaser := &evacuationControlledReleaser{target: target}
+			a := gentask.NewTaskActor(gentask.Options{
+				Clock: testNow, ReminderScheduler: actorrt.NewMemReminderScheduler(), Releaser: releaser,
+			})
+			a.SetID(bind.TaskID)
+			a.SetStateManager(sm)
+			submitted, err := a.SubmitTask(ctx, submitReqs(bind.Generation))
+			require.NoError(t, err)
+			require.True(t, submitted.Accepted, "%+v", submitted)
+			paused, err := a.PauseTask(ctx, &tasktypes.PauseTaskReq{
+				TaskID: bind.TaskID, Generation: bind.Generation, ControlVersion: 10,
+			})
+			require.NoError(t, err)
+			require.NotNil(t, paused)
+			require.True(t, paused.Accepted, "%+v", paused)
+			resumed, err := a.ResumeTask(ctx, &tasktypes.ResumeTaskReq{
+				TaskID: bind.TaskID, Generation: bind.Generation, ControlVersion: 11,
+			})
+			require.NoError(t, err)
+			require.NotNil(t, resumed)
+			require.True(t, resumed.Accepted, "%+v", resumed)
+			bound, err := a.BindLease(ctx, bind)
+			require.NoError(t, err)
+			require.True(t, bound.Accepted, "%+v", bound)
+			require.Equal(t, uint64(1), bound.Attempt)
+			started, err := a.StartExecution(ctx, &tasktypes.StartExecutionReq{
+				TaskID: bind.TaskID, Generation: bind.Generation, Attempt: bound.Attempt, LeaseID: bind.LeaseID,
+			})
+			require.NoError(t, err)
+			require.True(t, started.Accepted, "%+v", started)
+			evacPause, err := a.PauseTask(ctx, evacuationPauseReq())
+			require.NoError(t, err)
+			require.NotNil(t, evacPause)
+			require.True(t, evacPause.Accepted, "%+v", evacPause)
+			require.Contains(t, releaser.attempted, target)
+			if alreadyClosed {
+				releaser.allowClose = true
+				handled, err := a.DispatchReminder(ctx, tasktypes.RetryReminderName, []byte(`{}`))
+				require.NoError(t, err)
+				require.True(t, handled)
+			}
+			before, err := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, sm)
+			require.NoError(t, err)
+			expectedStatus := model.TaskStatusPausing
+			if alreadyClosed {
+				expectedStatus = model.TaskStatusPaused
+			}
+			require.Equal(t, expectedStatus, before.Domain.Task.Status)
+			require.Equal(t, uint64(11), before.Domain.Task.AppliedControlVersion)
+			estopReq := &tasktypes.PauseTaskReq{
+				TaskID: bind.TaskID, Generation: bind.Generation, ControlVersion: 11, EstopGeneration: 5,
+			}
+			for attempt := 0; attempt < 2; attempt++ {
+				resp, err := a.PauseTask(ctx, estopReq)
+				require.NoError(t, err)
+				require.NotNil(t, resp)
+				assert.False(t, resp.Accepted, "attempt %d: %+v", attempt, resp)
+				env, err := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, sm)
+				require.NoError(t, err)
+				assert.Equal(t, uint64(11), env.Domain.Task.AppliedControlVersion)
+				assert.ElementsMatch(t, before.Domain.PendingReleases, env.Domain.PendingReleases)
+				assert.Equal(t, uint64(5), env.Domain.Task.EstopGeneration)
+				assert.True(t, env.Domain.Task.ManualPaused)
+				assertProvenance(t, env.Domain.Task, tasktypes.PauseSourceEstop, "")
+			}
+			if !alreadyClosed {
+				releaser.allowClose = true
+				handled, err := a.DispatchReminder(ctx, tasktypes.RetryReminderName, []byte(`{}`))
+				require.NoError(t, err)
+				require.True(t, handled)
+			}
+			closed, err := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, sm)
+			require.NoError(t, err)
+			require.Equal(t, model.TaskStatusPaused, closed.Domain.Task.Status)
+			require.Empty(t, closed.Domain.PendingReleases)
+			oldOwnerResume, err := a.ResumeTask(ctx, evacuationResumeReq())
+			require.NoError(t, err)
+			require.NotNil(t, oldOwnerResume)
+			assert.False(t, oldOwnerResume.Accepted, "%+v", oldOwnerResume)
+			estopV12 := &tasktypes.PauseTaskReq{
+				TaskID: bind.TaskID, Generation: bind.Generation, ControlVersion: 12, EstopGeneration: 5,
+			}
+			for attempt := 0; attempt < 2; attempt++ {
+				resp, err := a.PauseTask(ctx, estopV12)
+				require.NoError(t, err)
+				require.NotNil(t, resp)
+				assert.True(t, resp.Accepted, "attempt %d: %+v", attempt, resp)
+				env, err := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, sm)
+				require.NoError(t, err)
+				assert.Equal(t, uint64(12), env.Domain.Task.AppliedControlVersion)
+				assert.Equal(t, uint64(5), env.Domain.Task.EstopGeneration)
+				assert.True(t, env.Domain.Task.ManualPaused)
+				assertProvenance(t, env.Domain.Task, tasktypes.PauseSourceEstop, "")
+			}
+		})
+	}
 }
