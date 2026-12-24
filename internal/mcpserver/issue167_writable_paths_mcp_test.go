@@ -143,7 +143,6 @@ func TestIssue167MCPRespondDecision_GrantArrayAndCompatibility(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			if withGrant {
-				t.Skip("pending implementation in next worker")
 			}
 			backend := &issue167MCPBackend{status: run.StatusWaitingHuman}
 			nib := &issue167MCPDecisionClient{
@@ -182,7 +181,6 @@ func TestIssue167MCPRespondDecision_GrantArrayAndCompatibility(t *testing.T) {
 
 func TestIssue167MCPGrant_OperatorTool(t *testing.T) {
 	t.Parallel()
-	t.Skip("pending implementation in next worker")
 	backend := &issue167MCPBackend{}
 	s := newIssue167MCPPublicServer(t, backend, nil)
 	session := newIssue167MCPSession(t, s.PublicHandler(), issue167MCPToken)
@@ -231,7 +229,6 @@ func TestIssue167MCPGrant_OperatorScopeAndBearerAuth(t *testing.T) {
 		})
 	}
 	t.Run("SDK client name grants no operator scope", func(t *testing.T) {
-		t.Skip("pending implementation in next worker")
 		backend := &issue167MCPBackend{}
 		s := newIssue167MCPPublicServer(t, backend, nil)
 		// A session on the embeddable MCP handler has no principal middleware. A client
@@ -254,7 +251,6 @@ func TestIssue167MCPGrant_OperatorScopeAndBearerAuth(t *testing.T) {
 func TestIssue167MCPWritablePaths_InvalidArguments(t *testing.T) {
 	t.Parallel()
 	t.Run("direct grant", func(t *testing.T) {
-		t.Skip("pending implementation in next worker")
 		backend := &issue167MCPBackend{}
 		session := newIssue167MCPSession(t, newIssue167MCPPublicServer(t, backend, nil).PublicHandler(), issue167MCPToken)
 		for _, tc := range []struct {
@@ -273,7 +269,6 @@ func TestIssue167MCPWritablePaths_InvalidArguments(t *testing.T) {
 		assert.Empty(t, calls)
 	})
 	t.Run("decision grant", func(t *testing.T) {
-		t.Skip("pending implementation in next worker")
 		svc := &writeFakeService{}
 		session := newWriteMCPFixture(t, svc)
 		for _, paths := range []any{"docs/**", []string{"docs/**", "../etc"}, []string{".sofa/**"}} {

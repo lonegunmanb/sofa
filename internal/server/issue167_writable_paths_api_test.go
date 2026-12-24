@@ -199,7 +199,6 @@ func issue167AnswerBody() map[string]any {
 
 func TestIssue167RESTDecision_GrantBeforeAnswer(t *testing.T) {
 	t.Parallel()
-	t.Skip("pending implementation in next worker")
 	backend := newIssue167APIBackend(t, run.StatusWaitingHuman, []string{"src/"}, []string{"testdata/"})
 	client := newIssue167DecisionClient()
 	client.beforeSave = func() {
@@ -257,7 +256,6 @@ func TestIssue167RESTWritablePaths_Adversarial(t *testing.T) {
 	} {
 		for _, decision := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/decision=%t", tc.name, decision), func(t *testing.T) {
-				t.Skip("pending implementation in next worker")
 				backend := newIssue167APIBackend(t, run.StatusWaitingHuman, []string{"src/"}, nil)
 				client := newIssue167DecisionClient()
 				h := newIssue167PublicServer(t, backend, client).PublicHandler()
@@ -322,7 +320,6 @@ func TestIssue167RESTDecision_RejectsTrapGrants(t *testing.T) {
 	for _, kind := range []run.DecisionCardKind{run.DecisionKindTrapHuman, run.DecisionKindTrapPRClosed} {
 		for _, useNib := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s/nib=%t", kind, useNib), func(t *testing.T) {
-				t.Skip("pending implementation in next worker")
 				h, backend, client, body := newIssue167TrapFixture(t, kind, useNib)
 				body["grant_writable_paths"] = []string{"docs/**"}
 				issue167JSON(t, issue167Request(t, h, http.MethodPost, issue167Decision, issue167Token, body), http.StatusBadRequest)
@@ -347,7 +344,6 @@ func TestIssue167RESTDecision_GrantFailureAndWrongOwnerLeaveCardPending(t *testi
 	for _, wrongOwner := range []bool{false, true} {
 		t.Run(fmt.Sprintf("wrong_owner=%t", wrongOwner), func(t *testing.T) {
 			if !wrongOwner {
-				t.Skip("pending implementation in next worker")
 			}
 			backend := newIssue167APIBackend(t, run.StatusWaitingHuman, []string{"src/"}, nil)
 			backend.grantErr = errors.New("grant persistence unavailable")
@@ -397,7 +393,6 @@ func TestIssue167RESTNode_GrantThenRead(t *testing.T) {
 		{"unrestricted stays unrestricted", nil, nil, nil, []string{"docs/**"}, []string{"docs/**"}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Skip("pending implementation in next worker")
 			backend := newIssue167APIBackend(t, run.StatusQueuedSlot, tc.initial, tc.prior)
 			// Match production cache wiring and warm the node detail before the write. No cache
 			// bypass is sent after the grant. Hold the clock still so only invalidation can
@@ -448,7 +443,6 @@ func TestIssue167RESTNode_ValidationAndBoundary(t *testing.T) {
 		{name: "maximum batch", status: run.StatusQueuedSlot, body: map[string]any{"paths": issue167NumberedPaths(session.MaxWritablePathGrants)}, want: http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Skip("pending implementation in next worker")
 			backend := newIssue167APIBackend(t, tc.status, []string{"src/"}, nil)
 			h := newIssue167PublicServer(t, backend, nil).PublicHandler()
 			endpoint, token, body := issue167NodePath("/writable-paths"), issue167Token, tc.body
@@ -481,7 +475,6 @@ func TestIssue167RESTNode_ValidationAndBoundary(t *testing.T) {
 
 func TestIssue167RESTDecisions_ProjectRequestedAndGranted(t *testing.T) {
 	t.Parallel()
-	t.Skip("pending implementation in next worker")
 	backend := newIssue167APIBackend(t, run.StatusWaitingHuman, []string{"src/"}, nil)
 	client := newIssue167DecisionClient()
 	request, ok := buildWorkerDecisionCreateRequest(task.TaskEvent{

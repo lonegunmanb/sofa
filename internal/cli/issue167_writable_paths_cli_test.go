@@ -81,7 +81,6 @@ func TestIssue167CLIDecision_RepeatableGrantAndLegacyAnswer(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.want != "" {
-				t.Skip("pending implementation in next worker")
 			}
 			opts, calls := issue167CLIEndpoint(t, http.StatusOK, map[string]any{"accepted": true, "status": "WAITING_HUMAN"})
 			args := append([]string{"decisions", "respond", card, "--run", "run-167", "--node", "worker.docs",
@@ -108,7 +107,6 @@ func TestIssue167CLINodeGrant_RepeatablePathsAndOptionalReason(t *testing.T) {
 	const node = `dynamic_worker.docs["文書/#%"]`
 	for _, reason := range []string{"", "Update the Japanese guide."} {
 		t.Run("reason="+reason, func(t *testing.T) {
-			t.Skip("pending implementation in next worker")
 			opts, calls := issue167CLIEndpoint(t, http.StatusOK, map[string]any{
 				"initial_writable_paths": []string{"src/"}, "granted_writable_paths": []string{"docs/日本語/**", "guide/{a,b}.md"},
 				"effective_writable_paths": []string{"src/", "docs/日本語/**", "guide/{a,b}.md"},
@@ -144,7 +142,6 @@ func TestIssue167CLINodeGrant_UsageDoesNotSendRequest(t *testing.T) {
 		{"blank path", []string{"run-167", "worker.docs", "--path", " "}, "path"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Skip("pending implementation in next worker")
 			opts, calls := issue167CLIEndpoint(t, http.StatusOK, map[string]bool{"accepted": true})
 			args := append([]string{"runs", "nodes", "grant-writable-paths"}, tc.args...)
 			code, _, stderr := issue167CLIRun(t, args, opts)
@@ -166,7 +163,6 @@ func TestIssue167CLIWritablePaths_ServerRefusal(t *testing.T) {
 		{"invalid decision grant", []string{"decisions", "respond", "card-167", "--run", "run-167", "--node", "worker.docs", "--comment", "continue", "--grant-writable-path", "docs/**"}, http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Skip("pending implementation in next worker")
 			message := strings.Repeat("grant scope rejected; ", 27) + "no changes applied"
 			require.Greater(t, len(message), 512)
 			opts, calls := issue167CLIEndpoint(t, tc.status, map[string]string{"error": message})

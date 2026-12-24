@@ -708,12 +708,14 @@ type nibDecisionAnswer struct {
 	Feedback             string                                `json:"feedback,omitempty"`
 	Answers              map[string]runpkg.DecisionAnswer      `json:"answers,omitempty"`
 	ArbitrationDirective *runnerpkg.ArbitrationResumeDirective `json:"arbitration_directive,omitempty"`
+	GrantedWritablePaths []string                              `json:"granted_writable_paths,omitempty"`
 }
 
 func encodeNibDecisionAnswer(
 	selected, text string,
 	answers map[string]runpkg.DecisionAnswer,
 	directive *runnerpkg.ArbitrationResumeDirective,
+	grantedWritablePaths []string,
 ) (json.RawMessage, error) {
 	payload := nibDecisionAnswer{
 		SelectedOption:       selected,
@@ -722,6 +724,7 @@ func encodeNibDecisionAnswer(
 		Feedback:             text,
 		Answers:              answers,
 		ArbitrationDirective: directive,
+		GrantedWritablePaths: grantedWritablePaths,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {

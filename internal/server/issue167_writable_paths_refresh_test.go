@@ -266,7 +266,6 @@ func TestIssue167RESTNode_RunningGrantRefresh(t *testing.T) {
 		{"widen mount set", "docs/", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Skip("pending implementation in next worker")
 			h, actor, worker, old := newIssue167RefreshFixture(t)
 			rec := issue167Request(t, h, http.MethodPost, issue167NodeURL+issue167RefreshNode+"/writable-paths", issue167Token,
 				map[string]any{"paths": []string{tc.path}, "reason": "Update the guides"})
