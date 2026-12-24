@@ -122,6 +122,14 @@ func TestIssue167_RenderedMountBudgetCountsNerdctlNestingVolumes(t *testing.T) {
 	base := issue167ShortTempBase(t, "i167nest-")
 	var err error
 
+	defaultNerdctlTOML := filepath.Join(base, "default-nerdctl.toml")
+	require.NoError(t, os.WriteFile(defaultNerdctlTOML, []byte(
+		"data_root = \"/var/lib/nerdctl\"\nnamespace = \"default\"\n",
+	), 0o600))
+	t.Setenv("NERDCTL_TOML", defaultNerdctlTOML)
+	t.Setenv("CONTAINERD_ADDRESS", "")
+	t.Setenv("CONTAINERD_NAMESPACE", "")
+
 	execRoot := issue167ExactLengthDir(t, filepath.Join(base, "e"), 100)
 	workspace := filepath.Join(execRoot, "workspace")
 	require.Len(t, workspace, 110)
@@ -179,13 +187,32 @@ func TestIssue167_RenderedMountBudgetCountsNerdctlNestingVolumes(t *testing.T) {
 		QCHarness:        &harnessspec.HarnessConfig{Name: "qc"},
 	}
 
-	controlBytes := issue167RenderedMountBytes(t, params, workHarnessDir, qcHarnessDir)
-	require.Equal(t, 3979, controlBytes, "default rootful named-volume backing paths and Driver=local must be charged")
+	// Default rootful store: src/** control fits at 3979 and the approved extra mount overflows.
+	defaultControlBytes := issue167RenderedMountBytes(t, params, workHarnessDir, qcHarnessDir)
+	require.Equal(t, 3979, defaultControlBytes, "default rootful named-volume backing paths and Driver=local must be charged")
+	defaultExpanded := params
+	defaultExpanded.WritablePaths = []string{"src/**", "generated/report.txt"}
+	require.Equal(t, 4203, issue167RenderedMountBytes(t, defaultExpanded, workHarnessDir, qcHarnessDir))
+
+	// Configured nerdctl volume store: the two nesting backing paths add 152 bytes. An explicit
+	// empty static scope still fits at 3704, but approving src/** moves the rendered label to 4131.
+	nerdctlTOML := filepath.Join(base, "nerdctl.toml")
+	require.NoError(t, os.WriteFile(nerdctlTOML, []byte(fmt.Sprintf(
+		"data_root = %q\nnamespace = %q\n",
+		issue167ConfiguredDataRoot,
+		issue167ConfiguredNamespace,
+	)), 0o600))
+	t.Setenv("NERDCTL_TOML", nerdctlTOML)
+
+	control := params
+	control.WritablePaths = []string{}
+	controlBytes := issue167RenderedMountBytes(t, control, workHarnessDir, qcHarnessDir)
+	require.Equal(t, 3704, controlBytes, "configured data_root and namespace must widen both named-volume backing paths")
 
 	expanded := params
-	expanded.WritablePaths = []string{"src/**", "generated/report.txt"}
+	expanded.WritablePaths = []string{"src/**"}
 	expandedBytes := issue167RenderedMountBytes(t, expanded, workHarnessDir, qcHarnessDir)
-	require.Equal(t, 4203, expandedBytes)
+	require.Equal(t, 4131, expandedBytes)
 	require.Greater(t, expandedBytes, sandboxspec.ContainerdMountLabelByteLimit)
 
 	_, err = (&WorkerRunner{}).startNodeContainerForEpoch(t.Context(), expanded)
@@ -193,12 +220,12 @@ func TestIssue167_RenderedMountBudgetCountsNerdctlNestingVolumes(t *testing.T) {
 	assert.Contains(t, err.Error(), "writable_paths")
 	assert.Contains(t, err.Error(), "mount budget")
 	assert.Contains(t, err.Error(), "4096")
-	assert.Zero(t, starts, "the nesting volume expansion must never reach the container engine")
+	assert.Zero(t, starts, "the configured-store nesting expansion must never reach the container engine")
 
-	target, err := (&WorkerRunner{}).startNodeContainerForEpoch(t.Context(), params)
+	target, err := (&WorkerRunner{}).startNodeContainerForEpoch(t.Context(), control)
 	require.NoError(t, err)
 	require.NotNil(t, target)
-	assert.Equal(t, 1, starts, "the fitting nesting control layout must still start")
+	assert.Equal(t, 1, starts, "the fitting empty-scope nesting control layout must still start")
 }
 
 // issue167ShortTempBase picks the shortest writable standard temp root so fixture path lengths do
@@ -281,7 +308,7 @@ func issue167LauncherMountLabelBytes(t *testing.T, spec sandboxruntime.NodeConta
 		} else {
 			point.Type = "volume"
 			point.Name = source
-			point.Source = sandboxspec.NerdctlNamedVolumeMountPath(source)
+			point.Source = issue167ConfiguredVolumeBackingPath(source)
 			point.Driver = "local"
 		}
 		points = append(points, point)
@@ -289,6 +316,27 @@ func issue167LauncherMountLabelBytes(t *testing.T, spec sandboxruntime.NodeConta
 	encoded, err := json.Marshal(points)
 	require.NoError(t, err)
 	return len(sandboxspec.ContainerdNerdctlMountsLabelKey) + len(encoded)
+}
+
+const (
+	issue167ConfiguredDataRoot  = "/mnt/worker-storage/production/region-a/container-runtime/persistent/nerdctl"
+	issue167ConfiguredNamespace = "sofa-production-workers"
+	issue167DefaultAddressHash  = "1935db59"
+	issue167VolumeDataDirName   = "_data"
+	issue167NerdctlVolumesDir   = "volumes"
+)
+
+// issue167ConfiguredVolumeBackingPath is an independent expected nerdctl backing path for the
+// configured store, deliberately not calling the production path helper under test.
+func issue167ConfiguredVolumeBackingPath(volumeName string) string {
+	return filepath.Join(
+		issue167ConfiguredDataRoot,
+		issue167DefaultAddressHash,
+		issue167NerdctlVolumesDir,
+		issue167ConfiguredNamespace,
+		volumeName,
+		issue167VolumeDataDirName,
+	)
 }
 
 // TestIssue167_RenderedMountBudgetIncludesOptionalRoleAndPreviousEpochMounts pins QC-001's

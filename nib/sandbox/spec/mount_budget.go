@@ -1,6 +1,8 @@
 package spec
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"path"
@@ -33,13 +35,85 @@ const (
 	// address (/run/containerd/containerd.sock -> 1935db59) and the default namespace is
 	// "default". A named volume is mounted from <store>/<volume>/_data, and nerdctl serializes
 	// that resolved path plus Driver="local" into the nerdctl/mounts label.
-	defaultNerdctlVolumeStoreRoot = "/var/lib/nerdctl/1935db59/volumes/default"
+	defaultNerdctlRootfulDataRoot = "/var/lib/nerdctl"
+	defaultNerdctlRootfulAddress  = "/run/containerd/containerd.sock"
+	defaultNerdctlNamespace       = "default"
+	nerdctlVolumesDirName         = "volumes"
+	nerdctlVolumeDataDirName      = "_data"
 )
+
+// NerdctlVolumeStoreConfig holds the effective nerdctl configuration inputs that determine the
+// resolved backing directory of a named volume. Unset fields fall back to nerdctl's built-in
+// rootful defaults via WithDefaults.
+type NerdctlVolumeStoreConfig struct {
+	DataRoot  string
+	Namespace string
+	Address   string
+}
+
+// DefaultNerdctlVolumeStoreConfig returns nerdctl's built-in rootful defaults.
+func DefaultNerdctlVolumeStoreConfig() NerdctlVolumeStoreConfig {
+	return NerdctlVolumeStoreConfig{
+		DataRoot:  defaultNerdctlRootfulDataRoot,
+		Namespace: defaultNerdctlNamespace,
+		Address:   defaultNerdctlRootfulAddress,
+	}
+}
+
+// WithDefaults fills unset fields with nerdctl's built-in rootful defaults.
+func (c NerdctlVolumeStoreConfig) WithDefaults() NerdctlVolumeStoreConfig {
+	if strings.TrimSpace(c.DataRoot) == "" {
+		c.DataRoot = defaultNerdctlRootfulDataRoot
+	}
+	if strings.TrimSpace(c.Namespace) == "" {
+		c.Namespace = defaultNerdctlNamespace
+	}
+	if strings.TrimSpace(c.Address) == "" {
+		c.Address = defaultNerdctlRootfulAddress
+	}
+	return c
+}
+
+// NerdctlAddressHash returns nerdctl's 8-hex-character data-store directory derived from the
+// containerd address (the first 8 hex digits of SHA-256 over the symlink-resolved address with
+// any unix:// prefix stripped). nerdctl fails when EvalSymlinks cannot resolve the socket; here an
+// unresolvable socket falls back to the raw path because the hash is always 8 hex characters and
+// therefore does not change the serialized mount label length. The default
+// /run/containerd/containerd.sock hashes to 1935db59.
+func NerdctlAddressHash(address string) string {
+	normalized := strings.TrimSpace(address)
+	normalized = strings.TrimPrefix(normalized, "unix://")
+	if normalized == "" {
+		normalized = defaultNerdctlRootfulAddress
+	}
+	if resolved, err := filepath.EvalSymlinks(normalized); err == nil {
+		normalized = resolved
+	}
+	sum := sha256.Sum256([]byte(normalized))
+	return hex.EncodeToString(sum[:])[:8]
+}
+
+// VolumeStoreRoot returns <data_root>/<address-hash>/volumes/<namespace>.
+func (c NerdctlVolumeStoreConfig) VolumeStoreRoot() string {
+	resolved := c.WithDefaults()
+	return path.Join(
+		resolved.DataRoot,
+		NerdctlAddressHash(resolved.Address),
+		nerdctlVolumesDirName,
+		resolved.Namespace,
+	)
+}
+
+// NamedVolumeMountPath returns the resolved backing path (<store>/<name>/_data) nerdctl serializes
+// for a named volume under this configuration.
+func (c NerdctlVolumeStoreConfig) NamedVolumeMountPath(volumeName string) string {
+	return path.Join(c.VolumeStoreRoot(), volumeName, nerdctlVolumeDataDirName)
+}
 
 // NerdctlNamedVolumeMountPath returns the resolved backing path nerdctl serializes for a named
 // volume under its default rootful configuration.
 func NerdctlNamedVolumeMountPath(volumeName string) string {
-	return path.Join(defaultNerdctlVolumeStoreRoot, volumeName, "_data")
+	return DefaultNerdctlVolumeStoreConfig().NamedVolumeMountPath(volumeName)
 }
 
 // MountBudget is the estimated size of the serialized nerdctl/mounts label for one node

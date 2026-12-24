@@ -1,7 +1,10 @@
 package runtime
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +13,11 @@ import (
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+)
+
+const (
+	issue167RuntimeDataRoot  = "/mnt/worker-storage/production/region-a/container-runtime/persistent/nerdctl"
+	issue167RuntimeNamespace = "sofa-production-workers"
 )
 
 type issue167NerdctlMountPoint struct {
@@ -28,7 +36,33 @@ type issue167NerdctlMountPoint struct {
 // dockercompat.MountPoint encoding. It proves the descriptor encoder charges the same label bytes,
 // including resolved named-volume backing paths and Driver="local".
 func TestIssue167_RenderedNestingMountLabelMatchesLauncherArgs(t *testing.T) {
-	t.Parallel()
+	addressPath := filepath.Join(t.TempDir(), "containerd.sock")
+	require.NoError(t, os.WriteFile(addressPath, nil, 0o600))
+	resolvedAddress, err := filepath.EvalSymlinks(addressPath)
+	require.NoError(t, err)
+	addressSum := sha256.Sum256([]byte(resolvedAddress))
+	addressHash := hex.EncodeToString(addressSum[:])[:8]
+	nerdctlTOML := filepath.Join(t.TempDir(), "nerdctl.toml")
+	require.NoError(t, os.WriteFile(nerdctlTOML, []byte(fmt.Sprintf(
+		"address = %q\ndata_root = %q\nnamespace = %q\n",
+		addressPath,
+		issue167RuntimeDataRoot,
+		issue167RuntimeNamespace,
+	)), 0o600))
+	t.Setenv("NERDCTL_TOML", nerdctlTOML)
+	t.Setenv("CONTAINERD_ADDRESS", "")
+	t.Setenv("CONTAINERD_NAMESPACE", "")
+	expectedVolumeSource := func(volumeName string) string {
+		return filepath.Join(
+			issue167RuntimeDataRoot,
+			addressHash,
+			"volumes",
+			issue167RuntimeNamespace,
+			volumeName,
+			"_data",
+		)
+	}
+
 	workspace := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(workspace, ".git"), 0o700))
 	require.NoError(t, os.MkdirAll(filepath.Join(workspace, "src"), 0o700))
@@ -71,7 +105,7 @@ func TestIssue167_RenderedNestingMountLabelMatchesLauncherArgs(t *testing.T) {
 		} else {
 			point.Type = "volume"
 			point.Name = source
-			point.Source = sandboxspec.NerdctlNamedVolumeMountPath(source)
+			point.Source = expectedVolumeSource(source)
 			point.Driver = "local"
 		}
 		points = append(points, point)
@@ -91,7 +125,7 @@ func TestIssue167_RenderedNestingMountLabelMatchesLauncherArgs(t *testing.T) {
 		tmpVol:  "/tmp",
 	} {
 		point := byName[name]
-		assert.Equal(t, sandboxspec.NerdctlNamedVolumeMountPath(name), point.Source)
+		assert.Equal(t, expectedVolumeSource(name), point.Source)
 		assert.Equal(t, "local", point.Driver)
 		assert.Equal(t, destination, point.Destination)
 		assert.Equal(t, "rw", point.Mode)

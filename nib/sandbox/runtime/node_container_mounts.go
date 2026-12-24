@@ -27,7 +27,15 @@ func NodeContainerMountDescriptors(spec NodeContainerSpec, tlsTempRoot string) (
 	if err != nil {
 		return nil, err
 	}
-	descriptors, err = appendNestingMountDescriptors(descriptors, layout, tlsTempRoot)
+	volumeCfg := sandboxspec.DefaultNerdctlVolumeStoreConfig()
+	if layout.Sandbox.ContainerNesting != nil && sandboxspec.NerdctlMountBudgetAppliesForDriver(layout.Sandbox.Runtime, layout.Sandbox.Driver) {
+		resolved, resolveErr := ResolveNerdctlVolumeStoreConfig()
+		if resolveErr != nil {
+			return nil, resolveErr
+		}
+		volumeCfg = resolved
+	}
+	descriptors, err = appendNestingMountDescriptors(descriptors, layout, tlsTempRoot, volumeCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -115,7 +123,7 @@ func appendProxyAndRoleMountDescriptors(descriptors []sandboxspec.MountDescripto
 	return descriptors, nil
 }
 
-func appendNestingMountDescriptors(descriptors []sandboxspec.MountDescriptor, layout SessionMountLayout, tlsTempRoot string) ([]sandboxspec.MountDescriptor, error) {
+func appendNestingMountDescriptors(descriptors []sandboxspec.MountDescriptor, layout SessionMountLayout, tlsTempRoot string, volumeCfg sandboxspec.NerdctlVolumeStoreConfig) ([]sandboxspec.MountDescriptor, error) {
 	if layout.Sandbox.ContainerNesting == nil {
 		return descriptors, nil
 	}
@@ -127,19 +135,19 @@ func appendNestingMountDescriptors(descriptors []sandboxspec.MountDescriptor, la
 				Target:   ContainerNestingTLSClientDir,
 				ReadOnly: true,
 			},
-			nerdctlNamedVolumeDescriptor(tmpVol, "/tmp"),
+			nerdctlNamedVolumeDescriptor(tmpVol, "/tmp", volumeCfg),
 		), nil
 	}
 	sockVol, tmpVol := nestingVolumeNames(layout.ContainerName)
 	return append(descriptors,
-		nerdctlNamedVolumeDescriptor(sockVol, ContainerNestingSocketDir),
-		nerdctlNamedVolumeDescriptor(tmpVol, "/tmp"),
+		nerdctlNamedVolumeDescriptor(sockVol, ContainerNestingSocketDir, volumeCfg),
+		nerdctlNamedVolumeDescriptor(tmpVol, "/tmp", volumeCfg),
 	), nil
 }
 
-func nerdctlNamedVolumeDescriptor(volumeName, target string) sandboxspec.MountDescriptor {
+func nerdctlNamedVolumeDescriptor(volumeName, target string, volumeCfg sandboxspec.NerdctlVolumeStoreConfig) sandboxspec.MountDescriptor {
 	return sandboxspec.MountDescriptor{
-		Source:     sandboxspec.NerdctlNamedVolumeMountPath(volumeName),
+		Source:     volumeCfg.NamedVolumeMountPath(volumeName),
 		Target:     target,
 		Volume:     true,
 		VolumeName: volumeName,
