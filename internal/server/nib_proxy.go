@@ -496,7 +496,7 @@ func (p *nibProxy) submitDecisionAnswer(
 	if err != nil {
 		return nil, badRequestAPIError(err.Error())
 	}
-	raw, err := encodeNibDecisionAnswer(req.SelectedOption, req.AnswerText, req.Answers, directive, nil)
+	raw, err := encodeNibDecisionAnswer(req.SelectedOption, req.AnswerText, req.Answers, directive, req.cumulativeGrantedWritablePaths)
 	if err != nil {
 		return nil, badRequestAPIError(err.Error())
 	}

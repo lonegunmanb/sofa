@@ -98,6 +98,12 @@ type SchedulingAdmissionBackend interface {
 	EndSchedulingAdmission(ctx context.Context, req *run.EndSchedulingAdmissionReq) (*run.EndSchedulingAdmissionResp, error)
 }
 
+// WritablePathGrantBackend is the optional RunActor extension that persists dynamic temporary
+// writable_paths grants for a node (Issue #167).
+type WritablePathGrantBackend interface {
+	GrantNodeWritablePaths(ctx context.Context, runID string, req *run.GrantNodeWritablePathsReq) (*run.GrantNodeWritablePathsResp, error)
+}
+
 type daprBackend struct {
 	clientProvider func() daprclient.Client
 }
@@ -275,6 +281,36 @@ func (b *daprBackend) ForceSucceedNode(ctx context.Context, runID string, req *r
 		return nil, err
 	}
 	return rc.ForceSucceedNode(ctx, req)
+}
+
+func (b *daprBackend) GrantNodeWritablePaths(ctx context.Context, runID string, req *run.GrantNodeWritablePathsReq) (*run.GrantNodeWritablePathsResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	if req == nil {
+		req = &run.GrantNodeWritablePathsReq{}
+	}
+	data, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.InvokeActor(ctx, &daprclient.InvokeActorRequest{
+		ActorType: run.RunActorType,
+		ActorID:   runID,
+		Method:    "GrantNodeWritablePaths",
+		Data:      data,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var out run.GrantNodeWritablePathsResp
+	if len(resp.Data) > 0 {
+		if err := json.Unmarshal(resp.Data, &out); err != nil {
+			return nil, fmt.Errorf("decode run GrantNodeWritablePaths response: %w", err)
+		}
+	}
+	return &out, nil
 }
 
 func (b *daprBackend) ListDecisions(ctx context.Context, runID string, req *run.ListDecisionsReq) (*run.ListDecisionsResp, error) {
@@ -532,19 +568,36 @@ type AfterStepView struct {
 	ErrorMessage  string         `json:"error_message,omitempty"`
 }
 
+// clonePreserveNil defensively copies a string slice while keeping nil distinct from an
+// explicitly empty slice (Issue #167 tri-state writable_paths projection).
+func clonePreserveNil(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
 // NodeDetailResponse is the REST JSON representation of GET /api/v1/runs/{run_id}/nodes/{node_id}.
 type NodeDetailResponse struct {
-	RunID           string              `json:"run_id"`
-	NodeAddr        string              `json:"node_addr"`
-	Summary         *run.NodeRunSummary `json:"summary,omitempty"`
-	CurrentEpoch    uint64              `json:"current_epoch"`
-	Status          run.NodeStatus      `json:"status"`
-	ManualPaused    bool                `json:"manual_paused"`
-	WorkerProcessID string              `json:"worker_process_id,omitempty"`
-	WorkerAppID     string              `json:"worker_app_id,omitempty"`
-	LastError       string              `json:"last_error,omitempty"`
-	WorkerSession   *NodeSessionDetail  `json:"worker_session,omitempty"`
-	QCSession       *NodeSessionDetail  `json:"qc_session,omitempty"`
+	RunID        string              `json:"run_id"`
+	NodeAddr     string              `json:"node_addr"`
+	Summary      *run.NodeRunSummary `json:"summary,omitempty"`
+	CurrentEpoch uint64              `json:"current_epoch"`
+	Status       run.NodeStatus      `json:"status"`
+	ManualPaused bool                `json:"manual_paused"`
+	// InitialWritablePaths/GrantedWritablePaths/EffectiveWritablePaths expose the node's
+	// tri-state static writable_paths scope, accumulated grants and computed effective set
+	// (Issue #167). Nil means unrestricted; an explicitly empty allowlist encodes as [].
+	InitialWritablePaths   []string           `json:"initial_writable_paths"`
+	GrantedWritablePaths   []string           `json:"granted_writable_paths"`
+	EffectiveWritablePaths []string           `json:"effective_writable_paths"`
+	WorkerProcessID        string             `json:"worker_process_id,omitempty"`
+	WorkerAppID            string             `json:"worker_app_id,omitempty"`
+	LastError              string             `json:"last_error,omitempty"`
+	WorkerSession          *NodeSessionDetail `json:"worker_session,omitempty"`
+	QCSession              *NodeSessionDetail `json:"qc_session,omitempty"`
 	// WorkerConfig is the sanitized effective configuration projection (slice 113). Dispatched
 	// nodes project the actor's DispatchSpec; PENDING nodes fall back to the compiled plan.
 	WorkerConfig              *run.WorkerConfigSummary          `json:"worker_config,omitempty"`
@@ -1444,6 +1497,134 @@ func sanitizeSummaryAfterSteps(steps []run.AfterStepRecord, reveal bool) []run.A
 	return out
 }
 
+// handleGrantNodeWritablePaths persists a dynamic temporary writable_paths grant for a node
+// (Issue #167). When the node is RUNNING and the mounted allowlist widened, the RunActor is asked
+// to cooperatively pause the current task at a checkpoint and resume it in a new generation so the
+// worker remounts the widened scope.
+func (s *Server) handleGrantNodeWritablePaths(w http.ResponseWriter, r *http.Request) {
+	runID := strings.TrimSpace(chi.URLParam(r, "run_id"))
+	nodeAddr := strings.TrimSpace(decodeNodeIDParam(r))
+	var body struct {
+		Paths  []string `json:"paths"`
+		Reason string   `json:"reason"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json body: %v", err))
+		return
+	}
+	resp, apiErr := s.grantNodeWritablePaths(r.Context(), runID, nodeAddr, body.Paths, body.Reason, "")
+	if apiErr != nil {
+		writeJSON(w, apiErr.Status, apiErr.Payload)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// grantNodeWritablePaths is the shared orchestration behind the REST handler and the MCP tool.
+// It validates the grant, verifies the node exists and is unsettled, persists the grant through
+// the RunActor, invalidates the run cache, and triggers the cooperative refresh pause/resume when
+// the actor reports the running mount set widened.
+func (s *Server) grantNodeWritablePaths(
+	ctx context.Context,
+	runID, nodeAddr string,
+	rawPaths []string,
+	reason, grantedBy string,
+) (*run.GrantNodeWritablePathsResp, *apiError) {
+	runID = strings.TrimSpace(runID)
+	nodeAddr = strings.TrimSpace(nodeAddr)
+	if runID == "" || nodeAddr == "" {
+		return nil, badRequestAPIError("run_id and node_addr are required")
+	}
+	if len(rawPaths) == 0 {
+		return nil, badRequestAPIError("paths must not be empty")
+	}
+	normalized, err := session.ValidateWritablePathGrant(rawPaths)
+	if err != nil {
+		return nil, badRequestAPIError(err.Error())
+	}
+	if len(normalized) == 0 {
+		return nil, badRequestAPIError("paths must not be empty")
+	}
+	if s.cfg.Backend == nil {
+		return nil, serviceUnavailableAPIError("backend is not configured")
+	}
+	st, err := s.cfg.Backend.GetRunState(ctx, runID)
+	if err != nil {
+		if errors.Is(err, run.ErrRunNotFound) {
+			return nil, &apiError{Status: http.StatusNotFound, Payload: errorPayload(err.Error())}
+		}
+		return nil, &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(err.Error())}
+	}
+	summary := findNodeSummary(st, nodeAddr)
+	if summary == nil {
+		return nil, &apiError{
+			Status:  http.StatusNotFound,
+			Payload: errorPayload(fmt.Sprintf("node %q not found in run %q", nodeAddr, runID)),
+		}
+	}
+	switch summary.Status {
+	case run.StatusSucceeded, run.StatusFailed:
+		return nil, &apiError{
+			Status:  http.StatusConflict,
+			Payload: errorPayload(fmt.Sprintf("node %q is in terminal status %s and cannot accept writable_paths grants", nodeAddr, summary.Status)),
+		}
+	}
+	canonical := strings.TrimSpace(summary.CanonicalAddress)
+	if canonical == "" {
+		canonical = strings.TrimSpace(summary.Address)
+	}
+	if canonical == "" {
+		canonical = nodeAddr
+	}
+	grantBackend, ok := s.cfg.Backend.(WritablePathGrantBackend)
+	if !ok {
+		return nil, &apiError{
+			Status:  http.StatusServiceUnavailable,
+			Payload: errorPayload("backend does not support writable_paths grants"),
+		}
+	}
+	resp, err := grantBackend.GrantNodeWritablePaths(ctx, runID, &run.GrantNodeWritablePathsReq{
+		RunID:     runID,
+		NodeAddr:  canonical,
+		Paths:     normalized,
+		Reason:    strings.TrimSpace(reason),
+		GrantedBy: grantedBy,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, run.ErrRunNotFound), errors.Is(err, run.ErrNodeNotFound), invalidDecisionIsNotFound(err):
+			return nil, &apiError{Status: http.StatusNotFound, Payload: errorPayload(err.Error())}
+		case errors.Is(err, run.ErrRunConflict):
+			return nil, &apiError{Status: http.StatusConflict, Payload: errorPayload(err.Error())}
+		case errors.Is(err, run.ErrInvalidDecision):
+			if invalidDecisionIsValidation(err) {
+				return nil, badRequestAPIError(err.Error())
+			}
+			return nil, &apiError{Status: http.StatusConflict, Payload: errorPayload(err.Error())}
+		default:
+			return nil, &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(err.Error())}
+		}
+	}
+	if resp == nil {
+		resp = &run.GrantNodeWritablePathsResp{
+			InitialWritablePaths:   clonePreserveNil(summary.InitialWritablePaths),
+			GrantedWritablePaths:   clonePreserveNil(summary.GrantedWritablePaths),
+			EffectiveWritablePaths: session.ComputeEffectiveWritablePaths(summary.InitialWritablePaths, summary.GrantedWritablePaths),
+		}
+	}
+	s.invalidateRunCache(runID)
+	if resp.RefreshNeeded {
+		if _, err := s.cfg.Backend.PauseRun(ctx, runID, &run.PauseRunReq{}); err != nil {
+			return nil, &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(fmt.Sprintf("writable_paths grant persisted, but cooperative pause failed: %v", err))}
+		}
+		if _, err := s.cfg.Backend.ResumeRun(ctx, runID); err != nil {
+			return nil, &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(fmt.Sprintf("writable_paths grant persisted, but resume failed: %v", err))}
+		}
+		s.invalidateRunCache(runID)
+	}
+	return resp, nil
+}
+
 func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 	q, ok := parseRequestQuery(w, r)
 	if !ok {
@@ -1482,14 +1663,17 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 	}
 
 	detail := NodeDetailResponse{
-		RunID:        runID,
-		NodeAddr:     canonical,
-		Summary:      &summary,
-		CurrentEpoch: summary.CurrentEpoch,
-		Status:       summary.Status,
-		LastError:    summary.ErrorMessage,
-		Artifacts:    summary.Artifacts,
-		AfterSteps:   formatAfterSteps(sum.AfterSteps, reveal),
+		RunID:                  runID,
+		NodeAddr:               canonical,
+		Summary:                &summary,
+		CurrentEpoch:           summary.CurrentEpoch,
+		Status:                 summary.Status,
+		LastError:              summary.ErrorMessage,
+		Artifacts:              summary.Artifacts,
+		AfterSteps:             formatAfterSteps(sum.AfterSteps, reveal),
+		InitialWritablePaths:   clonePreserveNil(summary.InitialWritablePaths),
+		GrantedWritablePaths:   clonePreserveNil(summary.GrantedWritablePaths),
+		EffectiveWritablePaths: session.ComputeEffectiveWritablePaths(summary.InitialWritablePaths, summary.GrantedWritablePaths),
 	}
 	s.applyNodeActorState(r.Context(), runID, canonical, boardOnly, &summary, &detail)
 	s.applyStaticWorkerConfig(r.Context(), runState, &summary, canonical, boardOnly, &detail)
@@ -3426,11 +3610,12 @@ func sortDecisionViews(views []decisionCardView) {
 func (s *Server) handleRespondDecision(w http.ResponseWriter, r *http.Request) {
 	cardID := chi.URLParam(r, "id")
 	var body struct {
-		RunID          string                        `json:"run_id,omitempty"`
-		NodeAddr       string                        `json:"node_addr,omitempty"`
-		SelectedOption string                        `json:"selected_option,omitempty"`
-		AnswerText     string                        `json:"answer_text,omitempty"`
-		Answers        map[string]run.DecisionAnswer `json:"answers,omitempty"`
+		RunID              string                        `json:"run_id,omitempty"`
+		NodeAddr           string                        `json:"node_addr,omitempty"`
+		SelectedOption     string                        `json:"selected_option,omitempty"`
+		AnswerText         string                        `json:"answer_text,omitempty"`
+		Answers            map[string]run.DecisionAnswer `json:"answers,omitempty"`
+		GrantWritablePaths []string                      `json:"grant_writable_paths,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json body: %v", err))
@@ -3470,12 +3655,13 @@ func (s *Server) handleRespondDecision(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resolution, err := s.RespondDecision(r.Context(), RespondDecisionRequest{
-		RunID:          runID,
-		NodeAddr:       nodeAddr,
-		CardID:         cardID,
-		SelectedOption: body.SelectedOption,
-		AnswerText:     body.AnswerText,
-		Answers:        body.Answers,
+		RunID:              runID,
+		NodeAddr:           nodeAddr,
+		CardID:             cardID,
+		SelectedOption:     body.SelectedOption,
+		AnswerText:         body.AnswerText,
+		Answers:            body.Answers,
+		GrantWritablePaths: body.GrantWritablePaths,
 	})
 	if err != nil {
 		writeDecisionResponseError(w, err)
@@ -3524,14 +3710,18 @@ const (
 // RespondDecisionRequest is the transport-neutral decision answer shape shared by the REST handler
 // and (in slice 117) the MCP tool surface.
 type RespondDecisionRequest struct {
-	RunID          string
-	NodeAddr       string
-	CardID         string
-	SelectedOption string
-	AnswerText     string
-	Answers        map[string]run.DecisionAnswer
+	RunID              string
+	NodeAddr           string
+	CardID             string
+	SelectedOption     string
+	AnswerText         string
+	Answers            map[string]run.DecisionAnswer
+	GrantWritablePaths []string
 	// Source is the trusted caller provenance forwarded to the owning Actor.
 	Source session.CallerSource
+	// cumulativeGrantedWritablePaths captures the actor's accumulated grants after a grant
+	// succeeded so the nib answer embeds the full cumulative set (Issue #167).
+	cumulativeGrantedWritablePaths []string
 }
 
 // DecisionResolution reports which Actor resolved the card and the payload to project back.
@@ -3558,6 +3748,9 @@ func (s *Server) RespondDecision(ctx context.Context, req RespondDecisionRequest
 	}
 
 	if s.runTrapOwnsCard(ctx, runID, nodeAddr, cardID) {
+		if len(req.GrantWritablePaths) > 0 {
+			return nil, wrapNibProxyError(badRequestAPIError("trap decision cards do not accept writable path grants"))
+		}
 		resp, err := s.cfg.Backend.SubmitTrapDecision(ctx, runID, &run.SubmitTrapDecisionReq{
 			CardID:         cardID,
 			SelectedOption: req.SelectedOption,
@@ -3575,13 +3768,18 @@ func (s *Server) RespondDecision(ctx context.Context, req RespondDecisionRequest
 	if st, err := s.cfg.Backend.GetRunState(ctx, runID); err == nil && st != nil {
 		runPaused = st.ManualPaused || st.Status == run.RunStatusPaused || st.Status == run.RunStatusPausing
 	}
+	normalizedGrants, err := session.ValidateWritablePathGrant(req.GrantWritablePaths)
+	if err != nil {
+		return nil, wrapNibProxyError(badRequestAPIError(err.Error()))
+	}
 	resp, err := s.cfg.Backend.SubmitDecision(ctx, runID, nodeAddr, &run.SubmitDecisionReq{
-		CardID:         cardID,
-		SelectedOption: req.SelectedOption,
-		AnswerText:     req.AnswerText,
-		Answers:        req.Answers,
-		RunPaused:      runPaused,
-		Source:         req.Source.Normalize(),
+		CardID:             cardID,
+		SelectedOption:     req.SelectedOption,
+		AnswerText:         req.AnswerText,
+		Answers:            req.Answers,
+		GrantWritablePaths: normalizedGrants,
+		RunPaused:          runPaused,
+		Source:             req.Source.Normalize(),
 	})
 	if err != nil {
 		return nil, err
@@ -3637,6 +3835,18 @@ func (s *Server) answerNibDecision(ctx context.Context, req RespondDecisionReque
 	if err := validateNibDecisionResponse(card, req); err != nil {
 		return nil, true, wrapNibProxyError(badRequestAPIError(err.Error()))
 	}
+	if len(req.GrantWritablePaths) > 0 {
+		if isTrapDecisionCard(card, *decision) {
+			return nil, true, wrapNibProxyError(badRequestAPIError("trap decision cards do not accept writable path grants"))
+		}
+		normalized, err := session.ValidateWritablePathGrant(req.GrantWritablePaths)
+		if err != nil {
+			return nil, true, wrapNibProxyError(badRequestAPIError(err.Error()))
+		}
+		if err := s.persistDecisionWritablePaths(ctx, *decision, req, normalized); err != nil {
+			return nil, true, err
+		}
+	}
 	resp, apiErr := proxy.submitDecisionAnswer(ctx, *decision, card, req)
 	if apiErr != nil {
 		return nil, true, wrapNibProxyError(apiErr)
@@ -3667,6 +3877,51 @@ func (s *Server) answerNibDecision(ctx context.Context, req RespondDecisionReque
 	resolution := buildNibDecisionResolution(ctx, proxy, resolved, answered, req, st, resp.Accepted, autoResumed, resumedStatus)
 	s.publishNibDecisionTransition(resolution, req, *decision, autoResumed)
 	return resolution, true, nil
+}
+
+// isTrapDecisionCard reports whether a decision card belongs to a RunActor-owned trap rather than
+// a task-bound worker request_decision card. Traps cannot carry writable path grants (Issue #167).
+func isTrapDecisionCard(card run.DecisionCard, decision nibclient.Decision) bool {
+	if strings.TrimSpace(decision.TaskID) == "" {
+		return true
+	}
+	switch card.Kind {
+	case run.DecisionKindTrapHuman, run.DecisionKindTrapPRClosed:
+		return true
+	}
+	return strings.HasPrefix(string(card.Kind), "trap_")
+}
+
+// persistDecisionWritablePaths persists the operator's requested grants before the nib decision
+// answer is saved, then records the actor's cumulative grant list on req for the answer payload.
+func (s *Server) persistDecisionWritablePaths(
+	ctx context.Context,
+	decision nibclient.Decision,
+	req RespondDecisionRequest,
+	normalized []string,
+) error {
+	if s.cfg.Backend == nil {
+		return errors.New("server: backend is not configured")
+	}
+	grantBackend, ok := s.cfg.Backend.(WritablePathGrantBackend)
+	if !ok {
+		return errors.New("server: backend does not support writable-path grants")
+	}
+	resp, err := grantBackend.GrantNodeWritablePaths(ctx, decision.OwnerRef.ID, &run.GrantNodeWritablePathsReq{
+		RunID:      decision.OwnerRef.ID,
+		NodeAddr:   decision.OwnerRef.SubID,
+		Paths:      normalized,
+		GrantedBy:  string(req.Source.Normalize().Kind),
+		DecisionID: decision.ID,
+	})
+	if err != nil {
+		return err
+	}
+	if resp != nil {
+		req.cumulativeGrantedWritablePaths = clonePreserveNil(resp.GrantedWritablePaths)
+	}
+	s.invalidateRunCache(decision.OwnerRef.ID)
+	return nil
 }
 
 func fillNibDecisionDefaults(resolved *nibclient.Decision, decision nibclient.Decision) {

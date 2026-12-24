@@ -62,6 +62,7 @@ type CachingBackend struct {
 
 var _ Backend = (*CachingBackend)(nil)
 var _ RunCacheInvalidator = (*CachingBackend)(nil)
+var _ WritablePathGrantBackend = (*CachingBackend)(nil)
 
 // NewCachingBackend wraps inner with a run projection cache.
 func NewCachingBackend(inner Backend, opts StateCacheOptions) *CachingBackend {
@@ -117,6 +118,29 @@ func (c *CachingBackend) InvalidateAll() {
 	for _, id := range ids {
 		c.sf.Forget(id)
 	}
+}
+
+// GrantNodeWritablePaths delegates the actor grant and drops the run's cached projection so a
+// subsequent read observes the widened writable_paths scope (Issue #167).
+func (c *CachingBackend) GrantNodeWritablePaths(
+	ctx context.Context,
+	runID string,
+	req *run.GrantNodeWritablePathsReq,
+) (*run.GrantNodeWritablePathsResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	grant, ok := inner.(WritablePathGrantBackend)
+	if !ok {
+		return nil, errors.New("server: inner backend does not support writable-path grants")
+	}
+	resp, err := grant.GrantNodeWritablePaths(ctx, runID, req)
+	if err != nil {
+		return nil, err
+	}
+	c.InvalidateRun(runID)
+	return resp, nil
 }
 
 func (c *CachingBackend) innerOrErr() (Backend, error) {
