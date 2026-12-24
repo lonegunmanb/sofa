@@ -15,10 +15,12 @@ import (
 	runnerpkg "github.com/lonegunmanb/sofa/internal/worker/runner"
 )
 
-func newQCVerdictHubRig(t *testing.T) (*WSHub, *mcpserver.EventIngestor, *mcpjournal.MemoryJournal, chan error) {
+func newQCVerdictHubRig(t *testing.T, at time.Time) (*WSHub, *mcpserver.EventIngestor, *mcpjournal.MemoryJournal, chan error) {
 	t.Helper()
 	journal := mcpjournal.NewMemoryJournal()
-	ing := mcpserver.NewEventIngestor(mcpserver.EventIngestorOptions{Journal: journal})
+	clock := func() time.Time { return at }
+	journal.SetClock(clock)
+	ing := mcpserver.NewEventIngestor(mcpserver.EventIngestorOptions{Journal: journal, Now: clock})
 	hub := NewWSHub(8)
 	t.Cleanup(hub.Close)
 	processed := make(chan error, 32)
@@ -81,7 +83,7 @@ func TestIssue136_QCVerdictRedeliveryAfterNamespaceDiscoveryDeduplicates(t *test
 	at := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
 
 	t.Run("producer identified frame", func(t *testing.T) {
-		hub, ing, journal, processed := newQCVerdictHubRig(t)
+		hub, ing, journal, processed := newQCVerdictHubRig(t, at)
 		raw := qcVerdictLogBytes(t, runnerpkg.QCRoundVerdictSummary{
 			VerdictID:                 "verdict-trip-1",
 			Round:                     1,
@@ -109,7 +111,7 @@ func TestIssue136_QCVerdictRedeliveryAfterNamespaceDiscoveryDeduplicates(t *test
 	})
 
 	t.Run("legacy frame without producer identity", func(t *testing.T) {
-		hub, ing, journal, processed := newQCVerdictHubRig(t)
+		hub, ing, journal, processed := newQCVerdictHubRig(t, at)
 		raw := qcVerdictLogBytes(t, runnerpkg.QCRoundVerdictSummary{
 			Round:     1,
 			Decision:  "pass",
@@ -137,7 +139,7 @@ func TestIssue136_QCVerdictRedeliveryAfterNamespaceDiscoveryDeduplicates(t *test
 func TestIssue136_QCVerdictDistinctSameEpochSkipsKeepDistinctIdentities(t *testing.T) {
 	t.Parallel()
 	at := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
-	hub, ing, journal, processed := newQCVerdictHubRig(t)
+	hub, ing, journal, processed := newQCVerdictHubRig(t, at)
 
 	base := runnerpkg.QCRoundVerdictSummary{
 		Round:                     1,
@@ -173,8 +175,7 @@ func TestIssue136_QCVerdictDistinctSameEpochSkipsKeepDistinctIdentities(t *testi
 func TestIssue136_QCVerdictRedeliveryStableAfterOlderEntryEviction(t *testing.T) {
 	t.Parallel()
 	at := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
-	hub, ing, journal, processed := newQCVerdictHubRig(t)
-	journal.SetClock(func() time.Time { return at })
+	hub, ing, journal, processed := newQCVerdictHubRig(t, at)
 	ctx := context.Background()
 
 	clean := runnerpkg.QCRoundVerdictSummary{

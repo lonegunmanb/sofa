@@ -46,6 +46,15 @@ func NewForbiddenError(kind, name string) *ProtocolError {
 	}
 }
 
+// NewOperatorOnlyError reports a write tool that requires an authenticated operator principal.
+func NewOperatorOnlyError(tool string) *ProtocolError {
+	return &ProtocolError{
+		Code:    CodeForbidden,
+		Message: fmt.Sprintf("tool %q requires an authenticated operator session", tool),
+		Data:    map[string]any{"kind": "operator", "tool": tool},
+	}
+}
+
 // NewForbiddenScopeError reports a cross-scope sensitive shadowing attempt, naming both the scope
 // that already declares the variable sensitive and the scope the caller tried to write.
 func NewForbiddenScopeError(name, sensitiveScope, targetScope string) *ProtocolError {

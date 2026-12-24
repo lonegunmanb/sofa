@@ -496,7 +496,7 @@ func (p *nibProxy) submitDecisionAnswer(
 	if err != nil {
 		return nil, badRequestAPIError(err.Error())
 	}
-	raw, err := encodeNibDecisionAnswer(req.SelectedOption, req.AnswerText, req.Answers, directive)
+	raw, err := encodeNibDecisionAnswer(req.SelectedOption, req.AnswerText, req.Answers, directive, req.cumulativeGrantedWritablePaths)
 	if err != nil {
 		return nil, badRequestAPIError(err.Error())
 	}
@@ -708,12 +708,14 @@ type nibDecisionAnswer struct {
 	Feedback             string                                `json:"feedback,omitempty"`
 	Answers              map[string]runpkg.DecisionAnswer      `json:"answers,omitempty"`
 	ArbitrationDirective *runnerpkg.ArbitrationResumeDirective `json:"arbitration_directive,omitempty"`
+	GrantedWritablePaths []string                              `json:"granted_writable_paths,omitempty"`
 }
 
 func encodeNibDecisionAnswer(
 	selected, text string,
 	answers map[string]runpkg.DecisionAnswer,
 	directive *runnerpkg.ArbitrationResumeDirective,
+	grantedWritablePaths []string,
 ) (json.RawMessage, error) {
 	payload := nibDecisionAnswer{
 		SelectedOption:       selected,
@@ -722,6 +724,7 @@ func encodeNibDecisionAnswer(
 		Feedback:             text,
 		Answers:              answers,
 		ArbitrationDirective: directive,
+		GrantedWritablePaths: grantedWritablePaths,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -748,10 +751,11 @@ func decisionCardFromNib(decision nibclient.Decision) runpkg.DecisionCard {
 	}
 	applyNibDecisionMetadata(&card, decision.Metadata)
 	if strings.EqualFold(strings.TrimSpace(decision.Status), "answered") {
-		selected, feedback, answers := decodeNibDecisionAnswer(decision.Answer)
+		selected, feedback, answers, granted := decodeNibDecisionAnswer(decision.Answer)
 		card.SelectedOption = selected
 		card.AnswerText = feedback
 		card.Answers = answers
+		card.GrantedWritablePaths = granted
 		card.ResultJSON = append(json.RawMessage(nil), decision.Answer...)
 		answered := decision.AnsweredAt
 		card.AnsweredAt = &answered
@@ -790,10 +794,10 @@ func nibDecisionEpoch(correlationID string) uint64 {
 	return epoch
 }
 
-func decodeNibDecisionAnswer(raw json.RawMessage) (selected, feedback string, answers map[string]runpkg.DecisionAnswer) {
+func decodeNibDecisionAnswer(raw json.RawMessage) (selected, feedback string, answers map[string]runpkg.DecisionAnswer, granted []string) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" {
-		return "", "", nil
+		return "", "", nil, nil
 	}
 	var payload nibDecisionAnswer
 	if err := json.Unmarshal(raw, &payload); err == nil {
@@ -808,13 +812,16 @@ func decodeNibDecisionAnswer(raw json.RawMessage) (selected, feedback string, an
 				}
 			}
 		}
-		return selected, feedback, answers
+		if len(payload.GrantedWritablePaths) > 0 {
+			granted = slices.Clone(payload.GrantedWritablePaths)
+		}
+		return selected, feedback, answers, granted
 	}
 	var plain string
 	if err := json.Unmarshal(raw, &plain); err == nil {
-		return strings.TrimSpace(plain), "", nil
+		return strings.TrimSpace(plain), "", nil, nil
 	}
-	return trimmed, "", nil
+	return trimmed, "", nil, nil
 }
 
 func nibDecisionOutcome(raw json.RawMessage, fallback string) string {

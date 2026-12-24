@@ -29,22 +29,23 @@ type nibTaskResumer interface {
 }
 
 type nibWorkerDecisionMetadata struct {
-	Kind              run.DecisionCardKind            `json:"kind,omitempty"`
-	Epoch             uint64                          `json:"epoch,omitempty"`
-	Options           []string                        `json:"options,omitempty"`
-	Recommended       string                          `json:"recommended,omitempty"`
-	RecommendedReason string                          `json:"recommended_reason,omitempty"`
-	OptionHints       map[string]string               `json:"option_hints,omitempty"`
-	Context           string                          `json:"context,omitempty"`
-	Category          session.DecisionCategory        `json:"category,omitempty"`
-	Tags              []string                        `json:"tags,omitempty"`
-	PauseReason       string                          `json:"pause_reason,omitempty"`
-	Questions         []session.DecisionQuestion      `json:"questions,omitempty"`
-	Arbitration       *run.ArbitrationDecisionContext `json:"arbitration,omitempty"`
-	WidgetHTML        string                          `json:"widget_html,omitempty"`
-	WidgetBlobKey     string                          `json:"widget_blob_key,omitempty"`
-	WidgetSHA256      string                          `json:"widget_sha256,omitempty"`
-	HasWidget         bool                            `json:"has_widget,omitempty"`
+	Kind                   run.DecisionCardKind            `json:"kind,omitempty"`
+	Epoch                  uint64                          `json:"epoch,omitempty"`
+	Options                []string                        `json:"options,omitempty"`
+	Recommended            string                          `json:"recommended,omitempty"`
+	RecommendedReason      string                          `json:"recommended_reason,omitempty"`
+	OptionHints            map[string]string               `json:"option_hints,omitempty"`
+	Context                string                          `json:"context,omitempty"`
+	Category               session.DecisionCategory        `json:"category,omitempty"`
+	Tags                   []string                        `json:"tags,omitempty"`
+	PauseReason            string                          `json:"pause_reason,omitempty"`
+	RequestedWritablePaths []string                        `json:"requested_writable_paths,omitempty"` //nolint:tmgocheck // optional decision field omitted when empty
+	Questions              []session.DecisionQuestion      `json:"questions,omitempty"`
+	Arbitration            *run.ArbitrationDecisionContext `json:"arbitration,omitempty"`
+	WidgetHTML             string                          `json:"widget_html,omitempty"`
+	WidgetBlobKey          string                          `json:"widget_blob_key,omitempty"`
+	WidgetSHA256           string                          `json:"widget_sha256,omitempty"`
+	HasWidget              bool                            `json:"has_widget,omitempty"`
 }
 
 type nibWorkerOutcomePayload struct {
@@ -396,6 +397,7 @@ func buildWorkerDecisionCreateRequest(event task.TaskEvent, payload nibWorkerOut
 		meta.Context = strings.TrimSpace(req.Context)
 		meta.Category = req.Category
 		meta.Tags = slices.Clone(req.Tags)
+		meta.RequestedWritablePaths = slices.Clone(req.RequestedWritablePaths)
 		meta.Questions = slices.Clone(req.Questions)
 		if req.WidgetHTML != "" {
 			meta.WidgetHTML = req.WidgetHTML
@@ -568,6 +570,9 @@ func applyNibDecisionMetadata(card *run.DecisionCard, raw json.RawMessage) {
 	}
 	if len(meta.Questions) > 0 {
 		card.Questions = slices.Clone(meta.Questions)
+	}
+	if len(meta.RequestedWritablePaths) > 0 {
+		card.RequestedWritablePaths = slices.Clone(meta.RequestedWritablePaths)
 	}
 	if meta.Arbitration != nil {
 		card.Arbitration = meta.Arbitration

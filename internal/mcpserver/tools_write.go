@@ -17,24 +17,25 @@ import (
 
 // Tool names of the eleven control-plane write tools.
 const (
-	ToolMintPlanUpload      = "sofa_mint_plan_upload"
-	ToolForkRun             = "sofa_fork_run"
-	ToolPauseRun            = "sofa_pause_run"
-	ToolResumeRun           = "sofa_resume_run"
-	ToolSystemPause         = "sofa_system_pause"
-	ToolSystemEmergencyStop = "sofa_system_emergency_stop"
-	ToolSystemResume        = "sofa_system_resume"
-	ToolDeleteRun           = "sofa_delete_run"
-	ToolRerunNode           = "sofa_rerun_node"
-	ToolResumeFailedNode    = "sofa_resume_failed_node"
-	ToolForceSucceedNode    = "sofa_force_succeed_node"
-	ToolDivergeNode         = "sofa_diverge_node"
-	ToolPostBoardMessage    = "sofa_post_board_message"
-	ToolRespondDecision     = "sofa_respond_decision"
-	ToolUpsertVars          = "sofa_upsert_vars"
-	ToolDeleteVar           = "sofa_delete_var"
-	ToolSystemPauseStatus   = "sofa_system_pause_status"
-	ToolUpdateWorkerTaints  = "sofa_update_worker_taints"
+	ToolMintPlanUpload         = "sofa_mint_plan_upload"
+	ToolForkRun                = "sofa_fork_run"
+	ToolPauseRun               = "sofa_pause_run"
+	ToolResumeRun              = "sofa_resume_run"
+	ToolSystemPause            = "sofa_system_pause"
+	ToolSystemEmergencyStop    = "sofa_system_emergency_stop"
+	ToolSystemResume           = "sofa_system_resume"
+	ToolDeleteRun              = "sofa_delete_run"
+	ToolRerunNode              = "sofa_rerun_node"
+	ToolResumeFailedNode       = "sofa_resume_failed_node"
+	ToolForceSucceedNode       = "sofa_force_succeed_node"
+	ToolDivergeNode            = "sofa_diverge_node"
+	ToolPostBoardMessage       = "sofa_post_board_message"
+	ToolRespondDecision        = "sofa_respond_decision"
+	ToolGrantNodeWritablePaths = "sofa_grant_node_writable_paths"
+	ToolUpsertVars             = "sofa_upsert_vars"
+	ToolDeleteVar              = "sofa_delete_var"
+	ToolSystemPauseStatus      = "sofa_system_pause_status"
+	ToolUpdateWorkerTaints     = "sofa_update_worker_taints"
 )
 
 // registerWriteTools installs the eleven control-plane write tools. Every handler delegates to the
@@ -164,9 +165,20 @@ func registerNodeWriteTools(server *mcp.Server, h *Handler) {
 		Title: "Respond decision",
 		Description: "Answer any decision card: request_decision, pause_for_human, a worker trap or a " +
 			"merge trap. `node_addr` may be omitted; the owning node is resolved from the card. " +
-			"Multi-question cards accept `answers` keyed by question id.",
+			"Multi-question cards accept `answers` keyed by question id. Optionally grant temporary " +
+			"writable_paths via `grant_writable_paths` when answering a request_decision card.",
 		Annotations: writeAnnotations("Respond decision"),
 	}, h.respondDecisionTool)
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:  ToolGrantNodeWritablePaths,
+		Title: "Grant node writable paths",
+		Description: "OPERATOR-ONLY: temporarily widen one node's mounted writable_paths scope by " +
+			"granting workspace-relative path globs. Persists the cumulative grant and, when the node " +
+			"is RUNNING and its mount set widens, requests a cooperative checkpoint-preserving pause " +
+			"and new-generation resume. Requires an authenticated operator principal.",
+		Annotations: writeAnnotations("Grant node writable paths"),
+	}, h.grantNodeWritablePathsTool)
 }
 
 func registerVarAndWorkerWriteTools(server *mcp.Server, h *Handler) {
@@ -643,12 +655,13 @@ func (h *Handler) postBoardMessageTool(ctx context.Context, request *mcp.CallToo
 // --------------------------------------------------------------------------- sofa_respond_decision
 
 type respondDecisionIn struct {
-	RunID          string                        `json:"run_id" jsonschema:"run id"`
-	CardID         string                        `json:"card_id" jsonschema:"decision card id"`
-	NodeAddr       string                        `json:"node_addr,omitempty" jsonschema:"node address; resolved from the card when omitted"`
-	SelectedOption string                        `json:"selected_option,omitempty" jsonschema:"single-choice selection"`
-	AnswerText     string                        `json:"answer_text,omitempty" jsonschema:"free-form answer text"`
-	Answers        map[string]run.DecisionAnswer `json:"answers,omitempty" jsonschema:"per-question answers keyed by question id"`
+	RunID              string                        `json:"run_id" jsonschema:"run id"`
+	CardID             string                        `json:"card_id" jsonschema:"decision card id"`
+	NodeAddr           string                        `json:"node_addr,omitempty" jsonschema:"node address; resolved from the card when omitted"`
+	SelectedOption     string                        `json:"selected_option,omitempty" jsonschema:"single-choice selection"`
+	AnswerText         string                        `json:"answer_text,omitempty" jsonschema:"free-form answer text"`
+	Answers            map[string]run.DecisionAnswer `json:"answers,omitempty" jsonschema:"per-question answers keyed by question id"`
+	GrantWritablePaths any                           `json:"grant_writable_paths,omitempty" jsonschema:"optional array of workspace-relative path globs to grant temporarily before answering"`
 }
 
 func (h *Handler) respondDecisionTool(ctx context.Context, request *mcp.CallToolRequest, in respondDecisionIn) (*mcp.CallToolResult, DecisionResolutionView, error) {
@@ -663,19 +676,100 @@ func (h *Handler) respondDecisionTool(ctx context.Context, request *mcp.CallTool
 	if strings.TrimSpace(in.SelectedOption) == "" && strings.TrimSpace(in.AnswerText) == "" && len(in.Answers) == 0 {
 		return nil, DecisionResolutionView{}, invalidParams("one of selected_option, answer_text or answers is required")
 	}
+	grantPaths, err := writablePathGrantInput(in.GrantWritablePaths, "grant_writable_paths", false)
+	if err != nil {
+		return nil, DecisionResolutionView{}, err
+	}
 	result, err := h.svc.MCPRespondDecision(ctx, RespondDecisionQuery{
-		RunID:          runID,
-		CardID:         cardID,
-		NodeAddr:       strings.TrimSpace(in.NodeAddr),
-		SelectedOption: in.SelectedOption,
-		AnswerText:     in.AnswerText,
-		Answers:        in.Answers,
-		Caller:         callerIdentity(request),
+		RunID:              runID,
+		CardID:             cardID,
+		NodeAddr:           strings.TrimSpace(in.NodeAddr),
+		SelectedOption:     in.SelectedOption,
+		AnswerText:         in.AnswerText,
+		Answers:            in.Answers,
+		GrantWritablePaths: grantPaths,
+		Caller:             callerIdentity(request),
 	})
 	if err != nil {
 		return nil, DecisionResolutionView{}, toJSONRPCError(err)
 	}
 	return nil, *result, nil
+}
+
+// --------------------------------------------------------------------------- sofa_grant_node_writable_paths
+
+type grantNodeWritablePathsIn struct {
+	RunID    string `json:"run_id" jsonschema:"run id"`
+	NodeAddr string `json:"node_addr" jsonschema:"canonical node address"`
+	Paths    any    `json:"paths" jsonschema:"array of workspace-relative writable path globs to grant"`
+	Reason   string `json:"reason,omitempty" jsonschema:"optional audit reason for the grant"`
+}
+
+func (h *Handler) grantNodeWritablePathsTool(ctx context.Context, request *mcp.CallToolRequest, in grantNodeWritablePathsIn) (*mcp.CallToolResult, GrantNodeWritablePathsResult, error) {
+	if strings.TrimSpace(PrincipalFromContext(ctx)) == "" {
+		return nil, GrantNodeWritablePathsResult{}, toJSONRPCError(NewOperatorOnlyError(ToolGrantNodeWritablePaths))
+	}
+	runID, err := requiredID(in.RunID, "run_id")
+	if err != nil {
+		return nil, GrantNodeWritablePathsResult{}, err
+	}
+	nodeAddr, err := requiredID(in.NodeAddr, "node_addr")
+	if err != nil {
+		return nil, GrantNodeWritablePathsResult{}, err
+	}
+	paths, err := writablePathGrantInput(in.Paths, "paths", true)
+	if err != nil {
+		return nil, GrantNodeWritablePathsResult{}, err
+	}
+	result, err := h.svc.MCPGrantNodeWritablePaths(ctx, GrantNodeWritablePathsQuery{
+		RunID:    runID,
+		NodeAddr: nodeAddr,
+		Paths:    paths,
+		Reason:   strings.TrimSpace(in.Reason),
+		Caller:   callerIdentity(request),
+	})
+	if err != nil {
+		return nil, GrantNodeWritablePathsResult{}, toJSONRPCError(err)
+	}
+	return nil, *result, nil
+}
+
+// writablePathGrantInput validates a JSON-typed writable path grant list manually so a wrong JSON
+// type (for example a bare string instead of an array) becomes a JSON-RPC InvalidParams error
+// instead of the SDK's schema-validation CallToolResult{IsError:true}.
+func writablePathGrantInput(value any, field string, required bool) ([]string, error) {
+	if value == nil {
+		if required {
+			return nil, invalidParams("%s is required", field)
+		}
+		return nil, nil
+	}
+	var raw []string
+	switch typed := value.(type) {
+	case []any:
+		raw = make([]string, 0, len(typed))
+		for _, item := range typed {
+			text, ok := item.(string)
+			if !ok {
+				return nil, invalidParams("%s must be an array of strings", field)
+			}
+			raw = append(raw, text)
+		}
+	case []string:
+		raw = typed
+	default:
+		return nil, invalidParams("%s must be an array of strings", field)
+	}
+	if len(raw) == 0 {
+		if required {
+			return nil, invalidParams("%s must not be empty", field)
+		}
+		return nil, nil
+	}
+	if _, err := session.ValidateWritablePathGrant(raw); err != nil {
+		return nil, invalidParams("%v", err)
+	}
+	return raw, nil
 }
 
 // --------------------------------------------------------------------------- sofa_upsert_vars / sofa_delete_var

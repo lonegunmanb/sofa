@@ -70,6 +70,7 @@ type Service interface {
 	MCPDivergeNode(ctx context.Context, q DivergeNodeQuery) (*DivergeNodeResult, error)
 	MCPPostBoardMessage(ctx context.Context, q BoardMessageQuery) (*BoardMessageResult, error)
 	MCPRespondDecision(ctx context.Context, q RespondDecisionQuery) (*DecisionResolutionView, error)
+	MCPGrantNodeWritablePaths(ctx context.Context, q GrantNodeWritablePathsQuery) (*GrantNodeWritablePathsResult, error)
 	MCPUpsertVars(ctx context.Context, q UpsertVarsQuery) (*VarsWriteResult, error)
 	MCPDeleteVar(ctx context.Context, q DeleteVarQuery) (*VarsWriteResult, error)
 	MCPUpdateWorkerTaints(ctx context.Context, q UpdateWorkerTaintsQuery) (*WorkerTaintsResult, error)
@@ -254,13 +255,32 @@ type BoardMessageResult struct {
 // RespondDecisionQuery answers exactly one decision card. NodeAddr may be empty: the server resolves
 // the owning node (including a RunActor-owned merge trap) from the card id.
 type RespondDecisionQuery struct {
-	RunID          string                        `json:"run_id"`
-	CardID         string                        `json:"card_id"`
-	NodeAddr       string                        `json:"node_addr,omitempty"`
-	SelectedOption string                        `json:"selected_option,omitempty"`
-	AnswerText     string                        `json:"answer_text,omitempty"`
-	Answers        map[string]run.DecisionAnswer `json:"answers,omitempty"`
-	Caller         CallerIdentity                `json:"caller,omitempty"`
+	RunID              string                        `json:"run_id"`
+	CardID             string                        `json:"card_id"`
+	NodeAddr           string                        `json:"node_addr,omitempty"`
+	SelectedOption     string                        `json:"selected_option,omitempty"`
+	AnswerText         string                        `json:"answer_text,omitempty"`
+	Answers            map[string]run.DecisionAnswer `json:"answers,omitempty"`
+	GrantWritablePaths []string                      `json:"grant_writable_paths,omitempty"`
+	Caller             CallerIdentity                `json:"caller,omitempty"`
+}
+
+// GrantNodeWritablePathsQuery persists a dynamic temporary writable_paths grant onto one node.
+// Operator-only: the MCP tool refuses callers without an authenticated operator principal.
+type GrantNodeWritablePathsQuery struct {
+	RunID    string         `json:"run_id"`
+	NodeAddr string         `json:"node_addr"`
+	Paths    []string       `json:"paths"`
+	Reason   string         `json:"reason,omitempty"`
+	Caller   CallerIdentity `json:"caller,omitempty"`
+}
+
+// GrantNodeWritablePathsResult reports the node's initial, cumulative granted, and effective
+// writable_paths scopes after the grant.
+type GrantNodeWritablePathsResult struct {
+	InitialWritablePaths   []string `json:"initial_writable_paths"`
+	GrantedWritablePaths   []string `json:"granted_writable_paths"`
+	EffectiveWritablePaths []string `json:"effective_writable_paths"`
 }
 
 // DecisionResolutionView reports which Actor resolved the card.

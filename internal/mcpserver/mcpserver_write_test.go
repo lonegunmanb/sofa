@@ -267,6 +267,15 @@ func (f *writeFakeService) MCPRespondDecision(_ context.Context, q mcpserver.Res
 	return &mcpserver.DecisionResolutionView{RunID: q.RunID, NodeAddr: q.NodeAddr, Target: "node"}, nil
 }
 
+func (f *writeFakeService) MCPGrantNodeWritablePaths(_ context.Context, q mcpserver.GrantNodeWritablePathsQuery) (*mcpserver.GrantNodeWritablePathsResult, error) {
+	f.record(q)
+	return &mcpserver.GrantNodeWritablePathsResult{
+		InitialWritablePaths:   []string{"src/"},
+		GrantedWritablePaths:   q.Paths,
+		EffectiveWritablePaths: append([]string{"src/"}, q.Paths...),
+	}, nil
+}
+
 func (f *writeFakeService) MCPUpsertVars(_ context.Context, q mcpserver.UpsertVarsQuery) (*mcpserver.VarsWriteResult, error) {
 	f.record(q)
 	f.mu.Lock()
