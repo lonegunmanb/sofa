@@ -35,6 +35,18 @@ type RegistryClient interface {
 	UpdateTaints(ctx context.Context, req *registry.UpdateTaintsReq) (*registry.UpdateTaintsResp, error)
 }
 
+// ShutdownRegistryClient is the Stage 16 extension of RegistryClient covering
+// graceful worker shutdown and the persisted AutoResumeBlocked latch. It is
+// kept as a separate interface so existing RegistryClient implementations
+// (notably generated ProcessRegistryActor test doubles) remain source-compatible
+// until the generated actor exposes these RPCs.
+type ShutdownRegistryClient interface {
+	RegistryClient
+	ArchiveShutdownWorker(ctx context.Context, req *registry.ArchiveShutdownWorkerReq) (*registry.ArchiveShutdownWorkerResp, error)
+	SetAutoResumeBlocked(ctx context.Context, req *registry.SetAutoResumeBlockedReq) (*registry.SetAutoResumeBlockedResp, error)
+	GetAutoResumeBlocked(ctx context.Context, req *registry.GetAutoResumeBlockedReq) (*registry.GetAutoResumeBlockedResp, error)
+}
+
 // WorkerInvoker delivers task dispatch and best-effort control requests to a
 // registered worker process through Dapr service invocation.
 type WorkerInvoker interface {

@@ -99,6 +99,7 @@ type Options struct {
 	LLMProxy           *LLMProxyOptions
 	EventSink          executor.EventSink
 	TaskEventSink      TaskEventSink
+	ShutdownPublisher  WorkerShutdownPublisher
 	Clock              func() time.Time
 	OnProcessIDChanged func(oldID, newID string)
 	// DeviceProbe re-probes the host GPUs on a background cadence. Nil disables
@@ -338,4 +339,10 @@ type TaskWorker struct {
 	estopAck            emergencyStopAckCache
 	oneShotSeq          uint64
 	oneShots            map[uint64]context.CancelFunc
+}
+
+// WorkerShutdownPublisher publishes graceful-shutdown lifecycle events to the
+// nib.worker.shutdown PubSub topic. It is optional; nil disables publishing.
+type WorkerShutdownPublisher interface {
+	PublishShutdownEvent(ctx context.Context, event registry.WorkerShutdownEvent) error
 }

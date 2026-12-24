@@ -821,8 +821,9 @@ type UpdateTaintsReq struct {
 	Taints []string `json:"taints,omitempty"`
 	// Add and Remove are the PATCH operands of TaintUpdateModeAdd / TaintUpdateModeRemove and
 	// may also accompany a set.
-	Add    []string `json:"add,omitempty"`
-	Remove []string `json:"remove,omitempty"`
+	Add                      []string `json:"add,omitempty"`
+	Remove                   []string `json:"remove,omitempty"`
+	AllowSystemTaintMutation bool     `json:"allow_system_taint_mutation,omitempty"`
 }
 
 // UpdateTaintsResp reports the resulting authoritative taint snapshot.
@@ -879,4 +880,92 @@ type WorkerLifecycleEvent struct {
 // the actor turn lock and MUST NOT fail a committed turn.
 type WorkerEventPublisher interface {
 	PublishWorkerEvent(ctx context.Context, pubSubName, topic string, event WorkerLifecycleEvent) error
+}
+
+// Stage 16 worker graceful shutdown and evacuation contracts.
+const (
+	TaintShuttingDown              = "nib.system/shutting-down"
+	TopicWorkerShutdown            = "nib.worker.shutdown"
+	WorkerEventShutdownRequested   = "shutdown_requested"
+	WorkerEventShutdownCompleted   = "shutdown_completed"
+	WorkerShutdownEventRequested   = WorkerEventShutdownRequested
+	WorkerShutdownEventCompleted   = WorkerEventShutdownCompleted
+	ArchiveAlreadyGone             = "already_gone"
+	ArchiveRejectedDead            = "rejected_dead"
+	ArchiveRejectedNotShuttingDown = "rejected_not_shutting_down"
+	ArchiveRejectedActiveSlots     = "rejected_active_slots"
+)
+
+// ShutdownTaskRef identifies an active task leased to a worker during graceful shutdown.
+type ShutdownTaskRef struct {
+	TaskID     string `json:"task_id"`
+	Generation uint64 `json:"generation"`
+	Attempt    uint64 `json:"attempt"`
+	LeaseID    string `json:"lease_id"`
+	LeaseKey   string `json:"lease_key"`
+}
+
+// WorkerShutdownEvent is published by a worker on the nib.worker.shutdown topic.
+type WorkerShutdownEvent struct {
+	EventID     string            `json:"event_id"`
+	Kind        string            `json:"kind"`
+	ProcessID   string            `json:"process_id"`
+	AppID       string            `json:"app_id"`
+	ActiveTasks []ShutdownTaskRef `json:"active_tasks,omitempty"`
+	Timestamp   time.Time         `json:"timestamp"`
+}
+
+// ArchiveShutdownWorkerReq requests removal of a cleanly drained shutting-down worker.
+type ArchiveShutdownWorkerReq struct {
+	ProcessID string `json:"process_id"`
+}
+
+// ArchiveShutdownWorkerResp reports the outcome of archiving a shutting-down worker.
+type ArchiveShutdownWorkerResp struct {
+	ProcessID   string `json:"process_id,omitempty"`
+	Archived    bool   `json:"archived"`
+	AlreadyGone bool   `json:"already_gone,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+}
+
+// SetAutoResumeBlockedReq sets the persisted auto-resume-blocked flag.
+type SetAutoResumeBlockedReq struct {
+	Blocked bool   `json:"blocked"`
+	Reason  string `json:"reason,omitempty"`
+}
+
+// SetAutoResumeBlockedResp reports the persisted auto-resume-blocked flag.
+type SetAutoResumeBlockedResp struct {
+	Blocked bool   `json:"blocked"`
+	Reason  string `json:"reason,omitempty"`
+}
+
+// GetAutoResumeBlockedReq reads the persisted auto-resume-blocked flag.
+type GetAutoResumeBlockedReq struct{}
+
+// GetAutoResumeBlockedResp reports both independent recovery latches: the
+// persisted SystemPause auto-resume-blocked flag and the registry E-Stop latch.
+// Slice 269 requires the evacuation coordinator to deny automatic recovery when
+// either latch is active, so both fields are always emitted explicitly.
+type GetAutoResumeBlockedResp struct {
+	Blocked       bool `json:"blocked"`
+	EmergencyStop bool `json:"emergency_stop"`
+}
+
+// ErrClientStubNotBound is returned when a Stage 16 ClientStub RPC has no bound Dapr transport.
+var ErrClientStubNotBound = errors.New("registry: ClientStub RPC is not bound to a Dapr client")
+
+// ArchiveShutdownWorker invokes ProcessRegistryActor.ArchiveShutdownWorker.
+func (c *ClientStub) ArchiveShutdownWorker(ctx context.Context, req *ArchiveShutdownWorkerReq) (*ArchiveShutdownWorkerResp, error) {
+	return nil, ErrClientStubNotBound
+}
+
+// SetAutoResumeBlocked invokes ProcessRegistryActor.SetAutoResumeBlocked.
+func (c *ClientStub) SetAutoResumeBlocked(ctx context.Context, req *SetAutoResumeBlockedReq) (*SetAutoResumeBlockedResp, error) {
+	return nil, ErrClientStubNotBound
+}
+
+// GetAutoResumeBlocked invokes ProcessRegistryActor.GetAutoResumeBlocked.
+func (c *ClientStub) GetAutoResumeBlocked(ctx context.Context, req *GetAutoResumeBlockedReq) (*GetAutoResumeBlockedResp, error) {
+	return nil, ErrClientStubNotBound
 }
