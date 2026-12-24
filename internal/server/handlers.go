@@ -1524,6 +1524,7 @@ func (s *Server) handleGrantNodeWritablePaths(w http.ResponseWriter, r *http.Req
 // It validates the grant, verifies the node exists and is unsettled, persists the grant through
 // the RunActor, invalidates the run cache, and triggers the cooperative refresh pause/resume when
 // the actor reports the running mount set widened.
+// grantNodeWritablePaths persists cumulative writable-path grants and requests a cooperative pause when a RUNNING node needs a fresh generation.
 func (s *Server) grantNodeWritablePaths(
 	ctx context.Context,
 	runID, nodeAddr string,
