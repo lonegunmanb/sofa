@@ -80,8 +80,6 @@ func TestIssue167CLIDecision_RepeatableGrantAndLegacyAnswer(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.want != "" {
-			}
 			opts, calls := issue167CLIEndpoint(t, http.StatusOK, map[string]any{"accepted": true, "status": "WAITING_HUMAN"})
 			args := append([]string{"decisions", "respond", card, "--run", "run-167", "--node", "worker.docs",
 				"--choice", "accept", "--comment", "Please edit the guide."}, tc.args...)

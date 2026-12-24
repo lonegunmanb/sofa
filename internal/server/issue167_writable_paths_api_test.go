@@ -343,8 +343,6 @@ func TestIssue167RESTDecision_GrantFailureAndWrongOwnerLeaveCardPending(t *testi
 	t.Parallel()
 	for _, wrongOwner := range []bool{false, true} {
 		t.Run(fmt.Sprintf("wrong_owner=%t", wrongOwner), func(t *testing.T) {
-			if !wrongOwner {
-			}
 			backend := newIssue167APIBackend(t, run.StatusWaitingHuman, []string{"src/"}, nil)
 			backend.grantErr = errors.New("grant persistence unavailable")
 			client := newIssue167DecisionClient()

@@ -142,8 +142,6 @@ func TestIssue167MCPRespondDecision_GrantArrayAndCompatibility(t *testing.T) {
 			name = "grant and answer"
 		}
 		t.Run(name, func(t *testing.T) {
-			if withGrant {
-			}
 			backend := &issue167MCPBackend{status: run.StatusWaitingHuman}
 			nib := &issue167MCPDecisionClient{
 				card: nibclient.Decision{
