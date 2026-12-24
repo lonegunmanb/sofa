@@ -298,19 +298,37 @@ func (b *daprBackend) GrantNodeWritablePaths(ctx context.Context, runID string, 
 	resp, err := c.InvokeActor(ctx, &daprclient.InvokeActorRequest{
 		ActorType: run.RunActorType,
 		ActorID:   runID,
-		Method:    "GrantNodeWritablePaths",
+		Method:    "GrantNodeWritablePathsRPC",
 		Data:      data,
 	})
 	if err != nil {
 		return nil, err
 	}
-	var out run.GrantNodeWritablePathsResp
+	var envelope run.GrantNodeWritablePathsRPCResp
 	if len(resp.Data) > 0 {
-		if err := json.Unmarshal(resp.Data, &out); err != nil {
+		if err := json.Unmarshal(resp.Data, &envelope); err != nil {
 			return nil, fmt.Errorf("decode run GrantNodeWritablePaths response: %w", err)
 		}
 	}
-	return &out, nil
+	if envelope.ErrorCode != "" {
+		return nil, &run.GrantNodeWritablePathsRPCError{
+			Code:    envelope.ErrorCode,
+			Message: envelope.ErrorMessage,
+		}
+	}
+	if envelope.Resp != nil {
+		return envelope.Resp, nil
+	}
+	var legacy run.GrantNodeWritablePathsResp
+	if len(resp.Data) > 0 && (strings.Contains(string(resp.Data), "initial_writable_paths") ||
+		strings.Contains(string(resp.Data), "granted_writable_paths") ||
+		strings.Contains(string(resp.Data), "effective_writable_paths")) {
+		if err := json.Unmarshal(resp.Data, &legacy); err != nil {
+			return nil, fmt.Errorf("decode run GrantNodeWritablePaths response: %w", err)
+		}
+		return &legacy, nil
+	}
+	return &run.GrantNodeWritablePathsResp{}, nil
 }
 
 func (b *daprBackend) ListDecisions(ctx context.Context, runID string, req *run.ListDecisionsReq) (*run.ListDecisionsResp, error) {
@@ -1603,8 +1621,19 @@ func (s *Server) grantNodeWritablePaths(
 	}
 	s.invalidateRunCache(runID)
 	if resp.RefreshNeeded {
-		if _, err := s.cfg.Backend.PauseRun(ctx, runID, &run.PauseRunReq{}); err != nil {
-			return nil, &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(fmt.Sprintf("writable_paths grant persisted, but cooperative pause failed: %v", err))}
+		// A worker may have already cooperatively handed in and settled the run in PAUSED;
+		// issuing another manual PauseRun would overwrite the refresh pause provenance and clear
+		// the grant-owned resume marker needed for replay convergence.
+		alreadyPaused := st.Status == run.RunStatusPaused
+		if !alreadyPaused {
+			if latest, latestErr := s.cfg.Backend.GetRunState(ctx, runID); latestErr == nil && latest != nil {
+				alreadyPaused = latest.Status == run.RunStatusPaused
+			}
+		}
+		if !alreadyPaused {
+			if _, err := s.cfg.Backend.PauseRun(ctx, runID, &run.PauseRunReq{}); err != nil {
+				return nil, &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(fmt.Sprintf("writable_paths grant persisted, but cooperative pause failed: %v", err))}
+			}
 		}
 		if _, err := s.cfg.Backend.ResumeRun(ctx, runID); err != nil {
 			return nil, &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(fmt.Sprintf("writable_paths grant persisted, but resume failed: %v", err))}
@@ -1631,14 +1660,36 @@ func mapGrantNodeWritablePathsError(err error) *apiError {
 			return badRequestAPIError(msg)
 		}
 		return &apiError{Status: http.StatusConflict, Payload: errorPayload(msg)}
-	case strings.Contains(msg, run.ErrRunNotFound.Error()), strings.Contains(msg, run.ErrNodeNotFound.Error()):
+	case sentinelPrefixMatch(msg, run.ErrRunNotFound.Error()), sentinelPrefixMatch(msg, run.ErrNodeNotFound.Error()):
 		return &apiError{Status: http.StatusNotFound, Payload: errorPayload(msg)}
-	case strings.Contains(msg, run.ErrInvalidInput.Error()):
+	case sentinelPrefixMatch(msg, run.ErrInvalidInput.Error()):
 		return badRequestAPIError(msg)
-	case strings.Contains(msg, run.ErrRunConflict.Error()), strings.Contains(msg, run.ErrWritablePathScopeUnresolved.Error()):
+	case sentinelPrefixMatch(msg, run.ErrRunConflict.Error()), sentinelPrefixMatch(msg, run.ErrWritablePathScopeUnresolved.Error()):
 		return &apiError{Status: http.StatusConflict, Payload: errorPayload(msg)}
 	default:
 		return &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(msg)}
+	}
+}
+
+// sentinelPrefixMatch recognizes a serialized sentinel only at the start of the error or of a
+// transport "desc = " segment, so a dynamic node key embedded later in a backend failure can
+// never spoof a sentinel phrase.
+func sentinelPrefixMatch(msg, sentinel string) bool {
+	if sentinel == "" {
+		return false
+	}
+	if strings.HasPrefix(msg, sentinel) {
+		return true
+	}
+	for {
+		idx := strings.Index(msg, "desc = ")
+		if idx < 0 {
+			return false
+		}
+		msg = msg[idx+len("desc = "):]
+		if strings.HasPrefix(msg, sentinel) {
+			return true
+		}
 	}
 }
 

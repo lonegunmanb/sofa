@@ -506,6 +506,66 @@ func TestIssue167RESTDecisions_ProjectRequestedAndGranted(t *testing.T) {
 	issue167AssertPaths(t, answered, "granted_writable_paths", []string{"docs/**"})
 }
 
+func TestIssue167RESTNode_GrantErrorMapping_SentinelPrefixInjectionAndTransportFallback(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		grantErr error
+		want     int
+	}{
+		{
+			name:     "dynamic node key containing full node-not-found sentinel stays 500",
+			grantErr: errors.New(`state store failure for node "dynamic_worker.docs[\"run: node not found\"]"`),
+			want:     http.StatusInternalServerError,
+		},
+		{
+			name:     "sentinel phrase after transport desc prefix stays 500",
+			grantErr: errors.New("rpc error: code = Unknown desc = backend error: run: node not found"),
+			want:     http.StatusInternalServerError,
+		},
+		{
+			name:     "sentinel phrase not at message start stays 500",
+			grantErr: errors.New("wrapped transport: run: state conflict"),
+			want:     http.StatusInternalServerError,
+		},
+		{
+			name:     "transport desc node not found maps to 404",
+			grantErr: errors.New("rpc error: code = Unknown desc = run: node not found"),
+			want:     http.StatusNotFound,
+		},
+		{
+			name:     "transport desc run not found maps to 404",
+			grantErr: errors.New("invoke actor failed: rpc error: code = Unknown desc = run: run not found"),
+			want:     http.StatusNotFound,
+		},
+		{
+			name:     "transport desc invalid input maps to 400",
+			grantErr: errors.New("rpc error: code = Unknown desc = node: invalid input: paths is required"),
+			want:     http.StatusBadRequest,
+		},
+		{
+			name:     "transport desc state conflict maps to 409",
+			grantErr: errors.New("rpc error: code = Unknown desc = run: state conflict"),
+			want:     http.StatusConflict,
+		},
+		{
+			name:     "transport desc unresolved scope maps to 409",
+			grantErr: errors.New("rpc error: code = Unknown desc = run: writable_paths scope unresolved"),
+			want:     http.StatusConflict,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := newIssue167APIBackend(t, run.StatusQueuedSlot, []string{"src/"}, nil)
+			backend.grantErr = tc.grantErr
+			h := newIssue167PublicServer(t, backend, nil).PublicHandler()
+			rec := issue167Request(t, h, http.MethodPost, issue167NodePath("/writable-paths"), issue167Token, map[string]any{
+				"paths": []string{"docs/**"},
+			})
+			issue167JSON(t, rec, tc.want)
+		})
+	}
+}
+
 func TestIssue167RESTNode_GrantErrorMappingDoesNotMisclassifyNotFoundSubstring(t *testing.T) {
 	t.Parallel()
 	const dynNotFoundNode = `dynamic_worker.docs["not found"]`

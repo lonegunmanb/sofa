@@ -180,6 +180,16 @@ type pendingRerunCascade struct {
 	ResetNodes   []pendingRerunReset  `json:"reset_nodes,omitempty"`
 }
 
+// pendingSupersededNibCancel records a paused nib task identity superseded by a writable_paths
+// refresh. The old task must be canceled after its checkpoint was captured so repeated grants do
+// not accumulate nonterminal PAUSED records that nib retention cannot sweep.
+type pendingSupersededNibCancel struct {
+	NodeAddr          string `json:"node_addr"`
+	NibTaskID         string `json:"nib_task_id"`
+	NibGeneration     uint64 `json:"nib_generation,omitempty"`
+	NibControlVersion uint64 `json:"nib_control_version,omitempty"`
+}
+
 // pendingRunProjection records the projection legs (OperatorActor index upsert and/or run event
 // publish) that failed for one run status, so a later reconcile turn can retry them even while
 // the run is parked and reminders no longer re-enter the planning loop.
@@ -493,6 +503,12 @@ type persistedRunState struct {
 	// sequence to discard a response-losing replay of an already-applied reset.
 	RerunSequence uint64               `json:"rerun_sequence,omitempty"`
 	PendingRerun  *pendingRerunCascade `json:"pending_rerun,omitempty"`
+	// PendingSupersededNibCancels records nib task identities superseded by writable_paths refresh
+	// generations. Draining is idempotent and survives restarts or lost cancel replies.
+	PendingSupersededNibCancels []pendingSupersededNibCancel `json:"pending_superseded_nib_cancels,omitempty"`
+	// PendingWritablePathsRefreshResume marks a grant-owned mount refresh whose cooperative pause
+	// has settled and whose resume must converge even if checkpoint lookup fails transiently.
+	PendingWritablePathsRefreshResume bool `json:"pending_writable_paths_refresh_resume,omitempty"`
 	// PendingRunProjection retains an incomplete PAUSED (or later) run projection so the parked
 	// run keeps retrying delivery instead of stranding OperatorActor and the dashboard.
 	PendingRunProjection *pendingRunProjection `json:"pending_run_projection,omitempty"`
@@ -667,6 +683,13 @@ func (a *RunActor) ReminderCall(reminderName string, _ []byte, _, _ string) {
 		a.unregisterDeleteReminder(ctx)
 		return
 	}
+	if runHasPendingSupersededNibCancels(st) && st.Status != RunStatusDeleting {
+		// Retirement must converge even when the run is parked or terminal; keep the retry wake
+		// alive until the durable obligation is drained, and let Reconcile drain before dispatch.
+		_, _ = a.Reconcile(ctx, &ReconcileReq{Reason: "superseded_retirement_retry"})
+		a.settleParkedRetirementReminder(ctx, reminderName, pollReminder)
+		return
+	}
 	if (isTerminalRunStatus(st.Status) && !hasPendingForceAccept(st)) || st.Status == RunStatusDeleting {
 		a.unregisterReminder(ctx, reminderName, pollReminder)
 		return
@@ -674,6 +697,13 @@ func (a *RunActor) ReminderCall(reminderName string, _ []byte, _, _ string) {
 	if st.Status == RunStatusPaused && !pollReminder {
 		if st.PendingRunProjection != nil || a.pendingProjection.Load() != nil {
 			_, _ = a.Reconcile(ctx, &ReconcileReq{Reason: "projection_retry"})
+			return
+		}
+		if st.ResumeQueued {
+			// A durable queued resume must stay wakeable while paused instead of unregistering
+			// the reconcile reminder once projection delivery succeeds.
+			_, _ = a.Reconcile(ctx, &ReconcileReq{Reason: "queued_resume_retry"})
+			a.settleParkedRetirementReminder(ctx, reminderName, pollReminder)
 			return
 		}
 		a.unregisterReminder(ctx, reminderName, pollReminder)
@@ -2682,6 +2712,13 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 	if blocked {
 		return resp, nil
 	}
+	blocked, resp, err = a.resumePendingSupersededNibCancels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if blocked {
+		return resp, nil
+	}
 	a.reconcileNibHumanTrapAnswers(ctx)
 
 	var totals reconcileTotals
@@ -2798,6 +2835,15 @@ func (a *RunActor) reconcileQueuedResume(
 	}
 	if !progressed {
 		return a.haltedReconcileResp(ctx, st, totals), false, nil
+	}
+	// A mount refresh applied by applyQueuedResume may have recorded a new superseded-task
+	// retirement obligation; drain it before the reconcile loop can plan or dispatch.
+	blocked, resp, err := a.resumePendingSupersededNibCancels(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	if blocked {
+		return resp, false, nil
 	}
 	return nil, true, nil
 }
@@ -2979,6 +3025,15 @@ func (a *RunActor) resetPendingRerunNode(ctx context.Context, work *pendingRerun
 // advanced the worker generation. A missing bridge has nothing to cancel; nib treats a missing
 // task as an idempotent tombstone, so retrying after a lost reply is safe.
 func (a *RunActor) cancelSupersededNibTask(ctx context.Context, targetAddr string, action pendingRerunReset) error {
+	return a.cancelSupersededNibTaskWithReason(ctx, pendingSupersededNibCancel{
+		NodeAddr:          targetAddr,
+		NibTaskID:         action.NibTaskID,
+		NibGeneration:     action.NibGeneration,
+		NibControlVersion: action.NibControlVersion,
+	}, "rerun:"+targetAddr)
+}
+
+func (a *RunActor) cancelSupersededNibTaskWithReason(ctx context.Context, action pendingSupersededNibCancel, reason string) error {
 	bridge := a.nibBridge()
 	if bridge == nil || strings.TrimSpace(action.NibTaskID) == "" {
 		return nil
@@ -2991,6 +3046,9 @@ func (a *RunActor) cancelSupersededNibTask(ctx context.Context, targetAddr strin
 		return fmt.Errorf("run: inspect superseded nib task %s: %w", action.NibTaskID, getErr)
 	}
 	if getErr == nil && current != nil && current.Found {
+		if current.Status == model.TaskStatusCanceled {
+			return nil
+		}
 		controlVersion = current.ControlVersion + 1
 	}
 	_, err := bridge.Cancel(
@@ -2998,10 +3056,80 @@ func (a *RunActor) cancelSupersededNibTask(ctx context.Context, targetAddr strin
 		action.NibTaskID,
 		action.NibGeneration,
 		controlVersion,
-		"rerun:"+targetAddr,
+		reason,
 	)
 	if err != nil && !isNibTaskNotFound(err) {
 		return fmt.Errorf("run: cancel superseded nib task %s: %w", action.NibTaskID, err)
+	}
+	return nil
+}
+
+func (a *RunActor) loadPendingSupersededNibCancel(ctx context.Context) (pendingSupersededNibCancel, string, RunStatus, bool, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return pendingSupersededNibCancel{}, "", "", false, err
+	}
+	if !exists {
+		return pendingSupersededNibCancel{}, "", "", false, nil
+	}
+	if st.Status == RunStatusDeleted {
+		if len(st.PendingSupersededNibCancels) > 0 {
+			st.PendingSupersededNibCancels = nil
+			if saveErr := a.saveStateLocked(ctx, st); saveErr != nil {
+				return pendingSupersededNibCancel{}, "", "", false, saveErr
+			}
+		}
+		return pendingSupersededNibCancel{}, st.RunID, st.Status, false, nil
+	}
+	if st.Status == RunStatusDeleting {
+		// Delete cleanup owns retirement of pending superseded tasks; keep the obligation durable
+		// so a failed delete can retry instead of abandoning the paused task.
+		return pendingSupersededNibCancel{}, st.RunID, st.Status, false, nil
+	}
+	if len(st.PendingSupersededNibCancels) == 0 {
+		return pendingSupersededNibCancel{}, st.RunID, "", false, nil
+	}
+	return st.PendingSupersededNibCancels[0], st.RunID, "", true, nil
+}
+
+func (a *RunActor) resumePendingSupersededNibCancels(ctx context.Context) (bool, *ReconcileResp, error) {
+	for {
+		action, runID, status, has, err := a.loadPendingSupersededNibCancel(ctx)
+		if err != nil {
+			a.ensureReconcileReminder(ctx)
+			return true, nil, err
+		}
+		if status != "" {
+			return true, &ReconcileResp{RunID: runID, Status: status}, nil
+		}
+		if !has {
+			return false, nil, nil
+		}
+		if err := a.cancelSupersededNibTaskWithReason(ctx, action, "writable_paths_refresh:"+action.NodeAddr); err != nil {
+			a.ensureReconcileReminder(ctx)
+			return true, &ReconcileResp{RunID: runID, ErrorMessage: err.Error()}, nil
+		}
+		if err := a.consumePendingSupersededNibCancel(ctx, action); err != nil {
+			a.ensureReconcileReminder(ctx)
+			return true, nil, err
+		}
+	}
+}
+
+func (a *RunActor) consumePendingSupersededNibCancel(ctx context.Context, action pendingSupersededNibCancel) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil || !exists {
+		return err
+	}
+	for i, cur := range st.PendingSupersededNibCancels {
+		if cur.NodeAddr == action.NodeAddr && cur.NibTaskID == action.NibTaskID && cur.NibGeneration == action.NibGeneration {
+			st.PendingSupersededNibCancels = slices.Delete(st.PendingSupersededNibCancels, i, i+1)
+			return a.saveStateLocked(ctx, st)
+		}
 	}
 	return nil
 }
@@ -3323,6 +3451,8 @@ func (a *RunActor) applyQueuedResume(ctx context.Context) (bool, error) {
 		a.mu.Unlock()
 		return true, nil
 	}
+	queuedSource := cur.ResumeQueuedSource
+	queuedGeneration := cur.ResumeQueuedGeneration
 	if !queuedGlobal {
 		a.mu.Unlock()
 		gateResp, gateErr := a.systemPauseGate(ctx)
@@ -3346,12 +3476,26 @@ func (a *RunActor) applyQueuedResume(ctx context.Context) (bool, error) {
 			a.mu.Unlock()
 			return true, nil
 		}
+		queuedSource = cur.ResumeQueuedSource
+		queuedGeneration = cur.ResumeQueuedGeneration
 	}
 	if refreshTargets := collectWritablePathsRefreshTargetsLocked(cur); len(refreshTargets) > 0 {
 		a.mu.Unlock()
 		resolved, rErr := a.resolveWritablePathsRefreshCheckpoints(ctx, refreshTargets)
 		if rErr != nil {
+			a.ensureReconcileReminder(ctx)
 			return false, rErr
+		}
+		// Recheck the durable manual gate after the fallible lookup: an operator can commit a
+		// system pause while this turn is outside a.mu, and the queued intent must stay parked.
+		if !queuedGlobal {
+			gateResp, gateErr := a.systemPauseGate(ctx)
+			if gateErr != nil {
+				return false, gateErr
+			}
+			if gateResp != nil && gateResp.Paused {
+				return false, nil
+			}
 		}
 		a.mu.Lock()
 		cur, ok, lErr = a.loadStateLocked(ctx)
@@ -3363,9 +3507,28 @@ func (a *RunActor) applyQueuedResume(ctx context.Context) (bool, error) {
 			a.mu.Unlock()
 			return false, nil
 		}
+		if cur.ResumeQueuedSource != queuedSource || cur.ResumeQueuedGeneration != queuedGeneration {
+			a.mu.Unlock()
+			return false, nil
+		}
+		if cur.ResumeQueuedSource == PauseSourceGlobal && cur.ResumeQueuedGeneration > 0 &&
+			cur.ResumeQueuedGeneration < cur.AppliedSystemGeneration {
+			cur.ResumeQueued = false
+			cur.ResumeQueuedSource = ""
+			cur.ResumeQueuedGeneration = 0
+			if sErr := a.saveStateLocked(ctx, cur); sErr != nil {
+				a.mu.Unlock()
+				return false, sErr
+			}
+			a.mu.Unlock()
+			return true, nil
+		}
 		applyWritablePathsRefreshTargetsLocked(&cur, resolved)
 	}
 	waitingWorkers := a.applyResumeReducerLockedWithMode(&cur, cur.ResumeQueuedSource == PauseSourceGlobal)
+	if !runHasPendingWritablePathsRefresh(cur) {
+		cur.PendingWritablePathsRefreshResume = false
+	}
 	if sErr := a.saveStateLocked(ctx, cur); sErr != nil {
 		a.mu.Unlock()
 		return false, sErr
@@ -8699,6 +8862,11 @@ func (a *RunActor) applyPauseIntentLocked(st *persistedRunState, req *PauseRunRe
 	st.ResumeQueued = false
 	st.ResumeQueuedSource = ""
 	st.ResumeQueuedGeneration = 0
+	if prev == RunStatusPaused {
+		// A newer operator pause supersedes an outstanding grant-owned refresh resume parked on
+		// this run; replaying the original grant must not resurrect it.
+		st.PendingWritablePathsRefreshResume = false
+	}
 	// The grace deadline belongs to ONE pause session (design D14): a fresh session clears any stale
 	// deadline, a re-entrant pause keeps it unless the caller supplies a new value, and the forced
 	// path never leaves a deadline behind.
@@ -9231,10 +9399,30 @@ func (a *RunActor) ResumeRun(ctx context.Context, req *ResumeRunReq) (*ResumeRun
 	}
 
 	if refreshTargets := collectWritablePathsRefreshTargetsLocked(st); len(refreshTargets) > 0 {
+		// Persist the resume intent before the fallible checkpoint lookup so a transient nib/blob
+		// failure cannot strand the grant-triggered mount refresh: reconcile retries it, and an
+		// identical grant replay converges. A newer operator pause clears the queued intent.
+		ownedRefreshResume := st.Status == RunStatusPaused
+		ownedRefreshSource := ""
+		ownedRefreshGeneration := uint64(0)
+		if ownedRefreshResume {
+			if err := a.persistOwnedRefreshResumeLocked(ctx, &st, source, req.Generation, globalGen); err != nil {
+				a.mu.Unlock()
+				return nil, err
+			}
+			ownedRefreshSource = st.ResumeQueuedSource
+			ownedRefreshGeneration = st.ResumeQueuedGeneration
+		}
 		a.mu.Unlock()
 		resolved, rErr := a.resolveWritablePathsRefreshCheckpoints(ctx, refreshTargets)
 		if rErr != nil {
+			a.ensureReconcileReminder(ctx)
 			return nil, rErr
+		}
+		// Re-check the durable manual gate after the lookup: an operator can commit a system pause
+		// while this turn is outside a.mu.
+		if blocked, gateErr := a.rejectManualResumeWhilePaused(ctx, source); gateErr != nil || blocked != nil {
+			return blocked, gateErr
 		}
 		a.mu.Lock()
 		st, badResp, err = a.loadResumeStateLocked(ctx)
@@ -9245,6 +9433,27 @@ func (a *RunActor) ResumeRun(ctx context.Context, req *ResumeRunReq) (*ResumeRun
 		if badResp != nil {
 			a.mu.Unlock()
 			return badResp, nil
+		}
+		// Revalidate the resume intent against the reloaded state and reapply global preparation
+		// so AppliedSystemGeneration advances on the state that will actually be saved.
+		skipResp, globalGen, prepErr = a.prepareGlobalResumeLocked(ctx, &st, source, req.Generation)
+		if prepErr != nil {
+			a.mu.Unlock()
+			return nil, prepErr
+		}
+		if skipResp != nil {
+			a.mu.Unlock()
+			return skipResp, nil
+		}
+		if ownedRefreshResume && st.Status != RunStatusRunning &&
+			(!st.PendingWritablePathsRefreshResume || !st.ResumeQueued ||
+				st.ResumeQueuedSource != ownedRefreshSource ||
+				st.ResumeQueuedGeneration != ownedRefreshGeneration) {
+			// A newer operator pause superseded the grant-owned refresh intent while the fallible
+			// checkpoint lookup was in flight. Leave the parked run untouched instead of
+			// resurrecting it from a stale lookup result.
+			a.mu.Unlock()
+			return skippedResumeResp(st), nil
 		}
 		if st.Status == RunStatusPausing {
 			queuedResp, qErr := a.queueResumeWhilePausing(ctx, &st, source, req.Generation, globalGen)
@@ -9260,6 +9469,9 @@ func (a *RunActor) ResumeRun(ctx context.Context, req *ResumeRunReq) (*ResumeRun
 	}
 
 	waitingWorkers := a.applyResumeReducerLockedWithMode(&st, source == PauseSourceGlobal || source == PauseSourceEstop)
+	if !runHasPendingWritablePathsRefresh(st) {
+		st.PendingWritablePathsRefreshResume = false
+	}
 	if err := a.saveStateLocked(ctx, st); err != nil {
 		a.mu.Unlock()
 		return nil, err
@@ -11454,10 +11666,43 @@ func nibTaskCancelableOnDelete(rec *nodeStateRecord) bool {
 	return strings.TrimSpace(rec.TaskID) != "" || nibNodeHasOutstandingDispatch(rec)
 }
 
+// drainPendingSupersededNibCancelsForDelete retires every paused nib identity superseded by a
+// writable_paths refresh before the run is marked DELETED. Failures keep the durable obligation
+// so the delete reminder retries rather than leaving a nonterminal task behind.
+func (a *RunActor) drainPendingSupersededNibCancelsForDelete(ctx context.Context) error {
+	bridge := a.nibBridge()
+	for {
+		a.mu.Lock()
+		st, exists, err := a.loadStateLocked(ctx)
+		if err != nil {
+			a.mu.Unlock()
+			return err
+		}
+		if !exists || len(st.PendingSupersededNibCancels) == 0 {
+			a.mu.Unlock()
+			return nil
+		}
+		action := st.PendingSupersededNibCancels[0]
+		a.mu.Unlock()
+		if bridge == nil {
+			return ErrNibTaskClientMissing
+		}
+		if err := a.cancelSupersededNibTaskWithReason(ctx, action, "delete_run"); err != nil {
+			return err
+		}
+		if err := a.consumePendingSupersededNibCancel(ctx, action); err != nil {
+			return err
+		}
+	}
+}
+
 // collectDeleteRegisteredBranches gathers the branches nodes registered locally but never
 // delivered, outside the actor lock.
 func (a *RunActor) collectDeleteRegisteredBranches(ctx context.Context, inputs *deleteCleanupInputs) ([]RefEntry, error) {
 	collected := make([]RefEntry, 0)
+	if err := a.drainPendingSupersededNibCancelsForDelete(ctx); err != nil {
+		return nil, err
+	}
 	bridge := a.nibBridge()
 	if bridge != nil {
 		if err := a.cancelNibTasksForDelete(ctx, bridge, inputs.toCancelNib); err != nil {
@@ -15600,12 +15845,23 @@ func (a *RunActor) GrantNodeWritablePaths(ctx context.Context, req *GrantNodeWri
 	}
 	effective := session.ComputeEffectiveWritablePaths(initial, merged)
 	grew := writablePathSetGrew(previousEffective, effective)
-	refreshNeeded := rec.Status == StatusRunning && grew
+	refreshNeeded := false
+	switch rec.Status {
+	case StatusRunning:
+		if grew {
+			refreshNeeded = true
+			rec.WritablePathsRefreshNeeded = true
+			st.PendingWritablePathsRefreshResume = true
+		}
+	case StatusPaused:
+		// Replaying the grant after a settled cooperative pause must converge the pending mount
+		// refresh unless a newer operator pause superseded the grant-owned resume intent.
+		if rec.WritablePathsRefreshNeeded && st.PendingWritablePathsRefreshResume {
+			refreshNeeded = true
+		}
+	}
 	rec.GrantedWritablePaths = merged
 	rec.GrantedWritablePathsEpoch = rec.CurrentEpoch
-	if refreshNeeded {
-		rec.WritablePathsRefreshNeeded = true
-	}
 	appendWritablePathGrantAudit(rec, req, paths, a.opts.Clock())
 	if err := a.saveStateLocked(ctx, st); err != nil {
 		return nil, err
@@ -15616,6 +15872,42 @@ func (a *RunActor) GrantNodeWritablePaths(ctx context.Context, req *GrantNodeWri
 		EffectiveWritablePaths: nilPreservingCloneStrings(effective),
 		RefreshNeeded:          refreshNeeded,
 	}, nil
+}
+
+// encodeGrantNodeWritablePathsRPCError classifies expected grant rejections into stable wire
+// codes. Unclassified errors return an empty code so they remain genuine transport failures.
+func encodeGrantNodeWritablePathsRPCError(err error) (string, string) {
+	if err == nil {
+		return "", ""
+	}
+	switch {
+	case errors.Is(err, ErrInvalidInput):
+		return GrantWritablePathsErrCodeInvalidInput, err.Error()
+	case errors.Is(err, ErrRunNotFound):
+		return GrantWritablePathsErrCodeRunNotFound, err.Error()
+	case errors.Is(err, ErrNodeNotFound):
+		return GrantWritablePathsErrCodeNodeNotFound, err.Error()
+	case errors.Is(err, ErrWritablePathScopeUnresolved):
+		return GrantWritablePathsErrCodeScopeUnresolved, err.Error()
+	case errors.Is(err, ErrRunConflict):
+		return GrantWritablePathsErrCodeConflict, err.Error()
+	default:
+		return "", ""
+	}
+}
+
+// GrantNodeWritablePathsRPC is the Dapr-safe wrapper around GrantNodeWritablePaths. Dapr's HTTP
+// actor callback replaces any non-nil actor error with ErrActorInvokeFailed (empty HTTP 500), so
+// expected rejections are serialized into the successful reply and reconstructed by daprBackend.
+func (a *RunActor) GrantNodeWritablePathsRPC(ctx context.Context, req *GrantNodeWritablePathsReq) (*GrantNodeWritablePathsRPCResp, error) {
+	resp, err := a.GrantNodeWritablePaths(ctx, req)
+	if err == nil {
+		return &GrantNodeWritablePathsRPCResp{Resp: resp}, nil
+	}
+	if code, msg := encodeGrantNodeWritablePathsRPCError(err); code != "" {
+		return &GrantNodeWritablePathsRPCResp{ErrorCode: code, ErrorMessage: msg}, nil
+	}
+	return nil, err
 }
 
 // initialWritablePaths returns the node's static allowlist while preserving the Issue #47
@@ -15770,19 +16062,23 @@ func (a *RunActor) resolveWritablePathsRefreshCheckpoints(
 		return nil, nil
 	}
 	bridge := a.nibBridge()
-	if bridge == nil {
-		return targets, nil
-	}
 	out := append([]writablePathsRefreshTarget(nil), targets...)
 	for i := range out {
-		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultFastActorRPCTimeout)
-		snapshot, err := bridge.GetTask(stepCtx, out[i].taskID, out[i].generation)
-		cancelStep()
-		if err != nil {
-			return nil, err
-		}
-		if snapshot == nil || !snapshot.Found {
-			continue
+		snapshot := &task.GetTaskResp{}
+		if bridge != nil {
+			stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultFastActorRPCTimeout)
+			got, err := bridge.GetTask(stepCtx, out[i].taskID, out[i].generation)
+			cancelStep()
+			if err != nil {
+				// A missing nib task or unconfigured bridge cannot supply a task snapshot, but the
+				// RunActor's independently persisted inherited checkpoint reference must still be
+				// validated and used instead of silently starting the replacement fresh.
+				if !isNibTaskNotFound(err) && !errors.Is(err, ErrNibTaskClientMissing) {
+					return nil, err
+				}
+			} else if got != nil && got.Found {
+				snapshot = got
+			}
 		}
 		candidates := resumeCheckpointCandidates(snapshot, resumeFailedNodePrior{
 			inheritedSeq:     out[i].inheritedSeq,
@@ -15804,6 +16100,38 @@ func (a *RunActor) resolveWritablePathsRefreshCheckpoints(
 	return out, nil
 }
 
+func (a *RunActor) ensureReconcileReminder(ctx context.Context) {
+	if a.opts.ReminderScheduler == nil || a.ID() == "" {
+		return
+	}
+	_ = a.opts.ReminderScheduler.EnsureReconcileReminder(
+		context.WithoutCancel(ctx),
+		RunActorType,
+		a.ID(),
+		a.opts.ReconcileReminder,
+		a.opts.ReconcileInterval,
+		a.opts.ReconcileInterval,
+	)
+}
+
+func (a *RunActor) persistOwnedRefreshResumeLocked(
+	ctx context.Context,
+	st *persistedRunState,
+	source string,
+	generation uint64,
+	globalGen bool,
+) error {
+	st.ResumeQueued = true
+	st.ResumeQueuedSource = source
+	if globalGen {
+		st.ResumeQueuedGeneration = generation
+	} else {
+		st.ResumeQueuedGeneration = 0
+	}
+	st.PendingWritablePathsRefreshResume = true
+	return a.saveStateLocked(ctx, *st)
+}
+
 func applyWritablePathsRefreshTargetsLocked(st *persistedRunState, targets []writablePathsRefreshTarget) {
 	for _, target := range targets {
 		rec := st.Nodes[target.canon]
@@ -15813,8 +16141,25 @@ func applyWritablePathsRefreshTargetsLocked(st *persistedRunState, targets []wri
 		if rec.TaskID != target.taskID || nibNodeGeneration(rec) != target.generation {
 			continue
 		}
+		oldTaskID := strings.TrimSpace(rec.TaskID)
+		oldGeneration := nibNodeGeneration(rec)
+		oldControlVersion := rec.ControlVersion + 1
 		bumpNibTaskGenerationIfOwned(rec)
 		rec.WritablePathsRefreshNeeded = false
+		// Drop any stale transient resume context so only the checkpoint resolved for this new
+		// generation is applied to it.
+		clearTransientResumeFields(rec)
+		if oldTaskID != "" {
+			st.PendingSupersededNibCancels = appendPendingSupersededNibCancel(
+				st.PendingSupersededNibCancels,
+				pendingSupersededNibCancel{
+					NodeAddr:          target.canon,
+					NibTaskID:         oldTaskID,
+					NibGeneration:     oldGeneration,
+					NibControlVersion: oldControlVersion,
+				},
+			)
+		}
 		if target.hasCheckpoint {
 			rec.ResumeGeneration = nibNodeGeneration(rec)
 			rec.ResumeCheckpointSeq = target.checkpoint.Seq
@@ -15826,6 +16171,54 @@ func applyWritablePathsRefreshTargetsLocked(st *persistedRunState, targets []wri
 			rec.InheritedCheckpointBlobKey = target.checkpoint.BlobKey
 		}
 	}
+	if !runHasPendingWritablePathsRefresh(*st) {
+		st.PendingWritablePathsRefreshResume = false
+	}
+}
+
+func appendPendingSupersededNibCancel(existing []pendingSupersededNibCancel, action pendingSupersededNibCancel) []pendingSupersededNibCancel {
+	if strings.TrimSpace(action.NibTaskID) == "" {
+		return existing
+	}
+	for _, cur := range existing {
+		if cur.NodeAddr == action.NodeAddr && cur.NibTaskID == action.NibTaskID && cur.NibGeneration == action.NibGeneration {
+			return existing
+		}
+	}
+	return append(existing[:len(existing):len(existing)], action)
+}
+
+func runHasPendingWritablePathsRefresh(st persistedRunState) bool {
+	for _, rec := range st.Nodes {
+		if rec != nil && rec.WritablePathsRefreshNeeded {
+			return true
+		}
+	}
+	return false
+}
+
+func runHasPendingSupersededNibCancels(st persistedRunState) bool {
+	return len(st.PendingSupersededNibCancels) > 0
+}
+
+func (a *RunActor) settleParkedRetirementReminder(ctx context.Context, reminderName string, pollReminder bool) {
+	a.mu.Lock()
+	st, exists, err := a.loadStateLocked(ctx)
+	a.mu.Unlock()
+	if err != nil || !exists || runHasPendingSupersededNibCancels(st) {
+		return
+	}
+	if isTerminalRunStatus(st.Status) && !hasPendingForceAccept(st) {
+		a.unregisterReminder(ctx, reminderName, pollReminder)
+		return
+	}
+	if st.Status != RunStatusPaused || pollReminder {
+		return
+	}
+	if st.ResumeQueued || st.PendingRunProjection != nil || a.pendingProjection.Load() != nil {
+		return
+	}
+	a.unregisterReminder(ctx, reminderName, pollReminder)
 }
 
 func mergeWritablePathGrants(existing, added []string) []string {

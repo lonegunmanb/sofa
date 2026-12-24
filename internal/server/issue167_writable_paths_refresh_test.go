@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -63,12 +64,16 @@ func (issue167RefreshGit) AnchorBranchAtCommit(context.Context, string, string, 
 // RunActor chooses what generation and payload to submit.
 type issue167RefreshClient struct {
 	issue117FakeNibClient
-	mu        sync.Mutex
-	old       task.GetTaskResp
-	handIn    blob.ObjectMeta
-	submitted []model.TaskSpec
-	pauses    []task.PauseTaskReq
-	effects   []string
+	mu                   sync.Mutex
+	old                  task.GetTaskResp
+	handIn               blob.ObjectMeta
+	submitted            []model.TaskSpec
+	pauses               []task.PauseTaskReq
+	effects              []string
+	canceled             []string
+	failGetTaskRemaining int
+	autoSettlePause      bool
+	loseNextCancelReply  bool
 }
 
 func (c *issue167RefreshClient) SubmitTask(_ context.Context, spec model.TaskSpec, _ nibclient.SubmitTaskOptions) (*task.SubmitTaskResp, error) {
@@ -82,6 +87,10 @@ func (c *issue167RefreshClient) SubmitTask(_ context.Context, spec model.TaskSpe
 func (c *issue167RefreshClient) GetTask(_ context.Context, id string, generation uint64) (*task.GetTaskResp, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.failGetTaskRemaining > 0 {
+		c.failGetTaskRemaining--
+		return nil, errors.New("nib transport unavailable")
+	}
 	if id == c.old.Spec.TaskID && generation == c.old.Generation {
 		out := c.old
 		return &out, nil
@@ -108,6 +117,13 @@ func (c *issue167RefreshClient) PauseTask(_ context.Context, req task.PauseTaskR
 		c.effects = append(c.effects, "pause accepted")
 	}
 	c.old.ControlVersion = req.ControlVersion
+	if c.autoSettlePause && c.old.Status == model.TaskStatusPausing {
+		c.old.Status = model.TaskStatusPaused
+		c.old.CheckpointSeq = 9
+		c.old.CheckpointDigest = c.handIn.SHA256
+		c.old.CheckpointBlobKey = c.handIn.Key
+		c.effects = append(c.effects, "checkpoint handed in")
+	}
 	return &task.PauseTaskResp{Accepted: true, Status: c.old.Status}, nil
 }
 
@@ -130,11 +146,25 @@ func (c *issue167RefreshClient) ResumeTask(ctx context.Context, req task.ResumeT
 	return c.issue117FakeNibClient.ResumeTask(ctx, req)
 }
 
-func (c *issue167RefreshClient) CancelTask(context.Context, task.CancelTaskReq) (*task.CancelTaskResp, error) {
+func (c *issue167RefreshClient) CancelTask(_ context.Context, req task.CancelTaskReq) (*task.CancelTaskResp, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.effects = append(c.effects, "cancel")
+	c.canceled = append(c.canceled, req.TaskID)
+	if req.TaskID == c.old.Spec.TaskID {
+		c.old.Status = model.TaskStatusCanceled
+	}
+	if c.loseNextCancelReply {
+		c.loseNextCancelReply = false
+		return nil, errors.New("cancel reply lost")
+	}
 	return &task.CancelTaskResp{Accepted: true, Status: model.TaskStatusCanceled}, nil
+}
+
+func (c *issue167RefreshClient) canceledTaskIDs() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.canceled...)
 }
 
 func (c *issue167RefreshClient) capture() ([]model.TaskSpec, []task.PauseTaskReq, []string) {
@@ -184,6 +214,12 @@ func issue167RefreshBundle(t *testing.T, store blob.Store) blob.ObjectMeta {
 
 func newIssue167RefreshFixture(t *testing.T) (http.Handler, *run.RunActor, *issue167RefreshClient, model.TaskSpec) {
 	t.Helper()
+	h, actor, client, old, _ := newIssue167RefreshFixtureWithState(t)
+	return h, actor, client, old
+}
+
+func newIssue167RefreshFixtureWithState(t *testing.T) (http.Handler, *run.RunActor, *issue167RefreshClient, model.TaskSpec, *actorrt.MemStateManager) {
+	t.Helper()
 	store, err := blob.NewLocalStore(t.TempDir())
 	require.NoError(t, err)
 	bundle := issue167RefreshBundle(t, store)
@@ -202,7 +238,8 @@ func newIssue167RefreshFixture(t *testing.T) (http.Handler, *run.RunActor, *issu
 		GitAdapter: issue167RefreshGit{}, NibClient: client,
 	})
 	actor.SetID(issue167Run)
-	actor.SetStateManager(actorrt.NewMemStateManager())
+	sm := actorrt.NewMemStateManager()
+	actor.SetStateManager(sm)
 	started, err := actor.StartRun(t.Context(), &run.StartRunReq{RunID: issue167Run, PlanBlobKey: bundle.Key, PlanSHA256: bundle.SHA256})
 	require.NoError(t, err)
 	require.True(t, started.Accepted, "%+v", started)
@@ -230,7 +267,7 @@ func newIssue167RefreshFixture(t *testing.T) (http.Handler, *run.RunActor, *issu
 	srv, err := New(Config{APIToken: issue167Token, Backend: backend, NibClient: client, BlobStore: store})
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, srv.Stop(context.Background())) })
-	return srv.PublicHandler(), actor, client, first
+	return srv.PublicHandler(), actor, client, first, sm
 }
 
 func TestIssue167RESTNode_CooperativePauseSettlementControl(t *testing.T) {
