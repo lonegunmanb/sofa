@@ -348,6 +348,31 @@ func TestIssue167_ExecutorGrantIngress_Adversarial(t *testing.T) {
 		{name: "invalid answer still rejected with unrestricted initial", answer: `{"granted_writable_paths":["/outside"]}`, wantErr: true, pending: true},
 		{name: "wrong answer field type fails closed", initial: []string{}, answer: `{"granted_writable_paths":"docs/"}`, wantErr: true, pending: true},
 		{name: "mixed answer types fail closed", initial: []string{}, answer: `{"granted_writable_paths":["docs/",7]}`, wantErr: true, pending: true},
+		{name: "null grant field fails closed", initial: []string{}, answer: `{"granted_writable_paths":null}`, wantErr: true, pending: true},
+		{
+			name:      "thirty-two distinct grants across payload and decision succeed",
+			initial:   []string{},
+			payload:   issue167GrantPaths(31, "granted-"),
+			answer:    issue167GrantAnswer([]string{"decision-only/file.txt"}),
+			wantPaths: append(issue167GrantPaths(31, "granted-"), "decision-only/file.txt"),
+			pending:   true,
+		},
+		{
+			name:      "overlapping grants across payload and decision count once",
+			initial:   []string{},
+			payload:   issue167GrantPaths(32, "granted-"),
+			answer:    issue167GrantAnswer([]string{"granted-00/file.txt"}),
+			wantPaths: issue167GrantPaths(32, "granted-"),
+			pending:   true,
+		},
+		{
+			name:    "thirty-three distinct grants across payload and decision exceed node cap",
+			initial: []string{},
+			payload: issue167GrantPaths(32, "granted-"),
+			answer:  issue167GrantAnswer([]string{"decision-only/file.txt"}),
+			wantErr: true,
+			pending: true,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -357,6 +382,19 @@ func TestIssue167_ExecutorGrantIngress_Adversarial(t *testing.T) {
 			checkIssue167GrantIngress(t, req, tc.answer, tc.wantPaths, tc.wantErr)
 		})
 	}
+}
+
+func issue167GrantPaths(count int, prefix string) []string {
+	out := make([]string, count)
+	for i := range out {
+		out[i] = fmt.Sprintf("%s%02d/file.txt", prefix, i)
+	}
+	return out
+}
+
+func issue167GrantAnswer(paths []string) string {
+	raw, _ := json.Marshal(map[string]any{"granted_writable_paths": paths})
+	return string(raw)
 }
 
 func checkIssue167GrantIngress(t *testing.T, req runner.NodeExecutionRequest, answer string, wantPaths []string, wantErr bool) {

@@ -19,8 +19,26 @@ func NodeContainerMountDescriptors(spec NodeContainerSpec, tlsTempRoot string) (
 	if err != nil {
 		return nil, err
 	}
-	descriptors := make([]sandboxspec.MountDescriptor, 0, 32)
+	descriptors, err := appendSandboxAndSystemMountDescriptors(nil, layout)
+	if err != nil {
+		return nil, err
+	}
+	descriptors, err = appendProxyAndRoleMountDescriptors(descriptors, layout)
+	if err != nil {
+		return nil, err
+	}
+	descriptors, err = appendNestingMountDescriptors(descriptors, layout, tlsTempRoot)
+	if err != nil {
+		return nil, err
+	}
+	workspaceMounts, err := nodeContainerWorkspaceMountDescriptors(layout.HostWorkspaceDir, layout.ReadOnlyWorkspace, layout.WritablePaths)
+	if err != nil {
+		return nil, err
+	}
+	return append(descriptors, workspaceMounts...), nil
+}
 
+func appendSandboxAndSystemMountDescriptors(descriptors []sandboxspec.MountDescriptor, layout SessionMountLayout) ([]sandboxspec.MountDescriptor, error) {
 	for _, mount := range layout.Sandbox.Mounts {
 		absSource, err := filepath.Abs(mount.Source)
 		if err != nil {
@@ -65,7 +83,10 @@ func NodeContainerMountDescriptors(spec NodeContainerSpec, tlsTempRoot string) (
 			ReadOnly: mount.readOnly,
 		})
 	}
+	return descriptors, nil
+}
 
+func appendProxyAndRoleMountDescriptors(descriptors []sandboxspec.MountDescriptor, layout SessionMountLayout) ([]sandboxspec.MountDescriptor, error) {
 	if layout.LLMProxySocketPath != "" {
 		absSocket, err := filepath.Abs(layout.LLMProxySocketPath)
 		if err != nil {
@@ -77,7 +98,6 @@ func NodeContainerMountDescriptors(spec NodeContainerSpec, tlsTempRoot string) (
 			ReadOnly: true,
 		})
 	}
-
 	for _, mount := range layout.RoleMounts {
 		if strings.TrimSpace(mount.Source) == "" {
 			return nil, fmt.Errorf("role mount source for %s is required", mount.Target)
@@ -92,33 +112,29 @@ func NodeContainerMountDescriptors(spec NodeContainerSpec, tlsTempRoot string) (
 			ReadOnly: mount.ReadOnly,
 		})
 	}
-
-	if layout.Sandbox.ContainerNesting != nil {
-		if sandboxspec.IsIsolatedKernelRuntime(layout.Sandbox.Runtime) {
-			_, tmpVol := nestingVolumeNames(layout.ContainerName)
-			descriptors = append(descriptors,
-				sandboxspec.MountDescriptor{
-					Source:   isolatedSidecarTLSClientDir(tlsTempRoot),
-					Target:   ContainerNestingTLSClientDir,
-					ReadOnly: true,
-				},
-				sandboxspec.MountDescriptor{Source: tmpVol, Target: "/tmp", Volume: true},
-			)
-		} else {
-			sockVol, tmpVol := nestingVolumeNames(layout.ContainerName)
-			descriptors = append(descriptors,
-				sandboxspec.MountDescriptor{Source: sockVol, Target: ContainerNestingSocketDir, Volume: true},
-				sandboxspec.MountDescriptor{Source: tmpVol, Target: "/tmp", Volume: true},
-			)
-		}
-	}
-
-	workspaceMounts, err := nodeContainerWorkspaceMountDescriptors(layout.HostWorkspaceDir, layout.ReadOnlyWorkspace, layout.WritablePaths)
-	if err != nil {
-		return nil, err
-	}
-	descriptors = append(descriptors, workspaceMounts...)
 	return descriptors, nil
+}
+
+func appendNestingMountDescriptors(descriptors []sandboxspec.MountDescriptor, layout SessionMountLayout, tlsTempRoot string) ([]sandboxspec.MountDescriptor, error) {
+	if layout.Sandbox.ContainerNesting == nil {
+		return descriptors, nil
+	}
+	if sandboxspec.IsIsolatedKernelRuntime(layout.Sandbox.Runtime) {
+		_, tmpVol := nestingVolumeNames(layout.ContainerName)
+		return append(descriptors,
+			sandboxspec.MountDescriptor{
+				Source:   isolatedSidecarTLSClientDir(tlsTempRoot),
+				Target:   ContainerNestingTLSClientDir,
+				ReadOnly: true,
+			},
+			sandboxspec.MountDescriptor{Source: tmpVol, Target: "/tmp", Volume: true},
+		), nil
+	}
+	sockVol, tmpVol := nestingVolumeNames(layout.ContainerName)
+	return append(descriptors,
+		sandboxspec.MountDescriptor{Source: sockVol, Target: ContainerNestingSocketDir, Volume: true},
+		sandboxspec.MountDescriptor{Source: tmpVol, Target: "/tmp", Volume: true},
+	), nil
 }
 
 func isolatedSidecarTLSClientDir(tlsTempRoot string) string {
@@ -178,6 +194,15 @@ func nodeContainerWorkspaceMountDescriptors(hostWorkspace string, readOnlyWorksp
 		if first == "." || nodeHasGlobMeta(first) {
 			return fullWorkspace(), nil
 		}
+		if len(strings.Split(raw, "/")) == 1 {
+			if _, err := os.Lstat(filepath.Join(absWorkspace, first)); err != nil {
+				// ComputeWorkspaceMounts falls back to the full workspace when a single-segment
+				// writable root does not exist yet.
+				if os.IsNotExist(err) {
+					return fullWorkspace(), nil
+				}
+			}
+		}
 		if _, duplicate := seen[first]; duplicate {
 			continue
 		}
@@ -208,5 +233,5 @@ func nodeWritableTopLevel(raw string) string {
 }
 
 func nodeHasGlobMeta(segment string) bool {
-	return strings.ContainsAny(segment, "*?[{")
+	return strings.ContainsAny(segment, "*?[")
 }
