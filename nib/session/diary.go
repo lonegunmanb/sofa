@@ -283,7 +283,7 @@ type DecisionRequest struct {
 	Questions  []DecisionQuestion `json:"questions,omitempty"`
 	// RequestedWritablePaths lists workspace-relative paths the node requests temporary write access
 	// to (Issue #167). The host validates and grants them; the worker never self-grants.
-	RequestedWritablePaths []string `json:"requested_writable_paths,omitempty"` //nolint:tmgocheck // optional decision field omitted when empty
+	RequestedWritablePaths []string `json:"requested_writable_paths,omitempty"`
 }
 
 // Validate checks that DecisionRequest is a well-formed decision payload. It keeps the legacy value

@@ -1975,7 +1975,70 @@ func (b *workerRunBundle) flushEventStream() {
 	}
 }
 
+// effectiveWritablePathsForRun validates every dispatched temporary writable_paths grant and merges
+// them into the worker's static allowlist before the runner starts. Requested prefill paths on a
+// decision answer are never treated as grants.
+func effectiveWritablePathsForRun(task nibworker.AssignedTask, payload SofaWorkerTaskPayload) ([]string, error) {
+	payloadGrants, err := nibsession.ValidateWritablePathGrant(payload.GrantedWritablePaths)
+	if err != nil {
+		return nil, fmt.Errorf("sofa executor: invalid granted_writable_paths in worker payload: %w", err)
+	}
+	answerGrants, err := decisionAnswerWritablePathGrants(task.DecisionAnswer)
+	if err != nil {
+		return nil, fmt.Errorf("sofa executor: invalid granted_writable_paths in decision answer: %w", err)
+	}
+	grants := make([]string, 0, len(payloadGrants)+len(answerGrants))
+	grants = append(grants, payloadGrants...)
+	grants = append(grants, answerGrants...)
+	return nibsession.ComputeEffectiveWritablePaths(payload.Worker.WritablePaths, grants), nil
+}
+
+// decisionAnswerWritablePathGrants extracts the operator-granted writable_paths from a structured
+// decision answer object. Legacy plain-string/object answers without the grant field yield no
+// grants; a present-but-malformed grant field fails closed.
+func decisionAnswerWritablePathGrants(raw json.RawMessage) ([]string, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed[0] != '{' {
+		return nil, nil
+	}
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &envelope); err != nil {
+		return nil, fmt.Errorf("decision answer must be a JSON object: %w", err)
+	}
+	rawGrants, ok := envelope["granted_writable_paths"]
+	if !ok {
+		return nil, nil
+	}
+	var grants []string
+	if err := json.Unmarshal(rawGrants, &grants); err != nil {
+		return nil, fmt.Errorf("granted_writable_paths must be an array of workspace-relative paths: %w", err)
+	}
+	return nibsession.ValidateWritablePathGrant(grants)
+}
+
+// validateEffectiveWritablePathMountBudget rejects grant expansions that would push a
+// nerdctl-backed node container past containerd's mount label limit, before any workspace,
+// control-plane, Git, or container side effect starts. An unresolvable sandbox reference is left
+// for the runner's normal request validation.
+func validateEffectiveWritablePathMountBudget(payload SofaWorkerTaskPayload) error {
+	sandbox, err := lookupSandbox(payload.Sandboxes, payload.Worker.Sandbox, "worker sandbox")
+	if err == nil {
+		if budgetErr := sandboxspec.ValidateNerdctlMountBudgetForDriver(sandbox.Runtime, sandbox.Driver, sandbox.Mounts, payload.Worker.WritablePaths, 0); budgetErr != nil {
+			return fmt.Errorf("sofa executor: effective writable_paths exceed the node container mount budget: %w", budgetErr)
+		}
+	}
+	return nil
+}
+
 func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.AssignedTask, payload SofaWorkerTaskPayload, rt nibworker.Runtime, scope attemptScope) (*workerRunBundle, error) {
+	effectivePaths, err := effectiveWritablePathsForRun(task, payload)
+	if err != nil {
+		return nil, err
+	}
+	payload.Worker.WritablePaths = effectivePaths
+	if err := validateEffectiveWritablePathMountBudget(payload); err != nil {
+		return nil, err
+	}
 	secrets, _ := rt.(nibworker.SecretRuntime)
 	var secretAccess nibworker.SecretAccess
 	if secrets != nil {

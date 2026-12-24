@@ -206,6 +206,8 @@ func buildWorkRuntimeContractPrompt(in workRuntimeContractInput) string {
 		"to end the turn. Never stop with plain text only.\n", terminateTool)
 	fmt.Fprintf(&b, "- Call `%s` only when blocked on requirement ambiguity or human sign-off.\n",
 		session.ToolSofaRequestDecision)
+	fmt.Fprintf(&b, "- When blocked on scope, `%s` may include `requested_writable_paths` (workspace-relative paths) "+
+		"to ask the operator for temporary write access; you cannot grant paths yourself.\n", session.ToolSofaRequestDecision)
 	if in.QCLedger != nil {
 		fmt.Fprintf(&b, "- Call `%s` at any time to re-fetch the current QC issues read-only after context compaction or session resume.\n",
 			toolSofaQCListIssues)

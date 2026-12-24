@@ -15,9 +15,6 @@ func TestIssue167_EffectiveWritablePathsCrossNerdctlMountBudget(t *testing.T) {
 	for _, runtimeName := range []string{sandboxspec.NerdctlRuntime, sandboxspec.KataRuntime, "gvisor"} {
 		t.Run(runtimeName, func(t *testing.T) {
 			t.Parallel()
-			if runtimeName == "gvisor" {
-				t.Skip("pending implementation in next worker")
-			}
 			initial := []string{"src/**"}
 			const hostPathBytes = 120
 			withGrant := func(count int) []string {

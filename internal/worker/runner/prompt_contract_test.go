@@ -357,6 +357,7 @@ func TestBuildWorkRuntimeContractPromptNilContainerNestingByteIdentical(t *testi
 - At key milestones call 'sofa_checkpoint' with a structured progress diary ('completed', 'next_steps').
 - Once all work and declared artifacts are written and self-verified, you MUST call 'sofa_complete_work' to end the turn. Never stop with plain text only.
 - Call 'sofa_request_decision' only when blocked on requirement ambiguity or human sign-off.
+- When blocked on scope, 'sofa_request_decision' may include 'requested_writable_paths' (workspace-relative paths) to ask the operator for temporary write access; you cannot grant paths yourself.
 - Escalation fallbacks: 'replan'. Call 'sofa_escalate' with the chosen fallback name when the task exceeds your scope.`)
 
 	require.Equal(t, want, prompt)
@@ -689,7 +690,6 @@ func TestQCAndWorkerReworkPromptsRequireRegressionTests(t *testing.T) {
 
 func TestIssue167_WorkPromptDocumentsWritablePathsPrefill(t *testing.T) {
 	t.Parallel()
-	t.Skip("pending implementation in next worker")
 	prompt := buildWorkRuntimeContractPrompt(workRuntimeContractInput{WritablePaths: []string{"src/**"}})
 	_, protocol, found := strings.Cut(prompt, "### Protocol tools")
 	require.True(t, found)

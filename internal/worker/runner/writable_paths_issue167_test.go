@@ -44,7 +44,6 @@ func TestIssue167_ExecutorResumeScopeAcrossWorkAndQC(t *testing.T) {
 	})
 	t.Run("merge dispatched and decision grants on resume", func(t *testing.T) {
 		t.Parallel()
-		t.Skip("pending implementation in next worker")
 		checkIssue167ResumeScope(t, true)
 	})
 }
@@ -353,9 +352,6 @@ func TestIssue167_ExecutorGrantIngress_Adversarial(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if tc.pending {
-				t.Skip("pending implementation in next worker")
-			}
 			req := newSofaExecWorkerRequest(t, "run-scope-ingress", "worker.ingress")
 			req.Worker.WritablePaths, req.GrantedWritablePaths = tc.initial, tc.payload
 			checkIssue167GrantIngress(t, req, tc.answer, tc.wantPaths, tc.wantErr)
@@ -412,7 +408,6 @@ func TestIssue167_ExecutorGrantExpansionMountBudget(t *testing.T) {
 	for _, name := range []string{sandboxspec.NerdctlRuntime, sandboxspec.KataRuntime, "gvisor"} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			t.Skip("pending implementation in next worker")
 			req := newSofaExecWorkerRequest(t, "run-mount-budget", "worker.budget")
 			sandbox := req.Sandboxes["sandbox.work"]
 			sandbox.Runtime = name

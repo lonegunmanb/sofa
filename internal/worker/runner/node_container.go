@@ -129,6 +129,9 @@ const nodeReapTimeout = 30 * time.Second
 // startNodeContainerForEpoch starts the single long-lived container of this (node, epoch)
 // execution and returns the target every later session appends to its launch request.
 func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeContainerStartParams) (*NodeContainerTarget, error) {
+	if err := sandboxspec.ValidateNerdctlMountBudgetForDriver(p.Sandbox.Runtime, p.Sandbox.Driver, p.Sandbox.Mounts, p.WritablePaths, 0); err != nil {
+		return nil, fmt.Errorf("worker runner: writable_paths exceed the shared node container mount budget: %w", err)
+	}
 	workHarnessDir, qcHarnessDir, err := prepareNodeHarnessDirs(ctx, p)
 	if err != nil {
 		return nil, err

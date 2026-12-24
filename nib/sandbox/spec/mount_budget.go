@@ -79,10 +79,11 @@ func NerdctlMountBudgetApplies(runtimeName string) bool {
 // NerdctlMountBudgetAppliesForDriver is the driver-aware variant: a katacontainer sandbox driven
 // through the docker CLI never touches containerd's nerdctl/mounts label, so it is unrestricted.
 func NerdctlMountBudgetAppliesForDriver(runtimeName, driver string) bool {
-	if runtimeName == NerdctlRuntime {
+	normalized := strings.ToLower(strings.TrimSpace(runtimeName))
+	if normalized == NerdctlRuntime || normalized == "gvisor" {
 		return true
 	}
-	if !IsIsolatedKernelRuntime(runtimeName) {
+	if !IsIsolatedKernelRuntime(normalized) {
 		return false
 	}
 	return strings.ToLower(strings.TrimSpace(driver)) != KataDockerDriver

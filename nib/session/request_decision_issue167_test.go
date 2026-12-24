@@ -22,7 +22,6 @@ func issue167DecisionTools(gates *GateController, negotiation bool) ([]runtime.H
 
 func TestIssue167_RequestDecisionPrefillSchema(t *testing.T) {
 	t.Parallel()
-	t.Skip("pending implementation in next worker")
 	for _, negotiation := range []bool{false, true} {
 		t.Run(fmt.Sprintf("negotiation=%t", negotiation), func(t *testing.T) {
 			t.Parallel()

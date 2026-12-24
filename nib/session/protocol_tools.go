@@ -1638,6 +1638,13 @@ func requestDecisionSchemaJSON() []byte {
 				"type":        "string",
 				"description": "Optional self-contained HTML preview; it is offloaded to the blob store before persistence.",
 			},
+			"requested_writable_paths": map[string]any{
+				"type":     "array",
+				"items":    map[string]any{"type": "string"},
+				"maxItems": MaxWritablePathGrants,
+				"description": "Optional workspace-relative paths you request temporary write access to. " +
+					"The operator decides; you cannot grant paths yourself.",
+			},
 			"questions": map[string]any{
 				"type":     "array",
 				"maxItems": MaxDecisionQuestions,
