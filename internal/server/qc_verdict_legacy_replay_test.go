@@ -74,8 +74,7 @@ func TestIssue136_QCVerdictLegacyJournalReplayWithOuterEventIDDoesNotAdvanceJour
 	ctx := context.Background()
 	at := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
 
-	hub, ing, journal, processed := newQCVerdictHubRig(t)
-	journal.SetClock(func() time.Time { return at })
+	hub, ing, journal, processed := newQCVerdictHubRig(t, at)
 
 	// The namespace cache is populated after the first observation, matching the pre-upgrade
 	// legacy write path.
