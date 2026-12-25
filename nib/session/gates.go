@@ -33,7 +33,7 @@ type PhaseOutcome struct {
 	DecisionRequest *DecisionRequest   `json:"decision_request,omitempty"`
 	PauseReason     string             `json:"pause_reason,omitempty"`
 	Escalation      *EscalationRequest `json:"escalation,omitempty"`
-	QCVerdict       *QCVerdict         `json:"qc_verdict,omitempty"`
+	Payload         any                `json:"payload,omitempty"`
 }
 
 // HostToolKind classifies how GateController gates and accounts for a host tool.
@@ -58,9 +58,11 @@ const unansweredHumanBoardMessageRejection = "unanswered human board message(s) 
 const NegotiationToolLockDenialReason = "Denied by preToolUse hook: negotiation phase active — all workspace/shell tools are locked; call sofa_qc_respond_review to accept or dispute each open blocker, or sofa_request_decision to request operator scope approval."
 
 const (
-	handoffReadOnlyDenyReason        = "HANDOFF_DRAINING: read-only exploration is locked at the 80% context watermark; save pending edits and call sofa_checkpoint now with exact file:line:function coordinates, verified hypotheses, and the next edit."
-	handoffGraceExhaustedDenyReason  = "HANDOFF_DRAINING: the non-read tool grace window is exhausted; call sofa_checkpoint now with exact file:line:function coordinates, verified hypotheses, and the next edit."
-	handoffCheckpointReadyDenyReason = "HANDOFF_DRAINING: handoff checkpoint is already saved; stop calling tools and finish the current response immediately to switch to a new context."
+	handoffReadOnlyDenyReason          = "HANDOFF_DRAINING: read-only exploration is locked at the 80% context watermark; save pending edits and call sofa_checkpoint now with exact file:line:function coordinates, verified hypotheses, and the next edit."
+	handoffGraceExhaustedDenyReason    = "HANDOFF_DRAINING: the non-read tool grace window is exhausted; call sofa_checkpoint now with exact file:line:function coordinates, verified hypotheses, and the next edit."
+	handoffCheckpointReadyDenyReason   = "HANDOFF_DRAINING: handoff checkpoint is already saved; stop calling tools and finish the current response immediately to switch to a new context."
+	qcHandoffGraceExhaustedDenyReason  = "QC context pressure handoff grace exhausted: call sofa_qc_handoff now with audited_files, verified_findings, open_issue_ids, overlay_test_design, overlay_test_status, and remaining_checks"
+	qcHandoffCheckpointReadyDenyReason = "QC handoff recorded: finish your final response without additional tool calls; the host will open a fresh read-only QC session in the same QC round"
 )
 
 // TurnAccounting summarizes tool activity observed during a single RunTurn.
@@ -137,6 +139,9 @@ type GateControllerConfig struct {
 	FlushHook runtime.FlushFunc
 	// ProtocolVersion must be 2 (nib.harness.v2); v1 manifests are unsupported.
 	ProtocolVersion uint32
+	// MaxNonHostToolCalls caps the total number of admitted non-host tool calls in a single
+	// session. Values <= 0 disable the cap.
+	MaxNonHostToolCalls int
 }
 
 // GateController enforces the four host safety gates across PreToolUse, PostToolUse, and InvokeHostTool.
@@ -212,7 +217,9 @@ type GateController struct {
 	recentDiaries                  []CheckpointDiary
 	recentDiarySeq                 uint64
 	scrub                          func(string) string
-	qcHandoffSummary               *QCHandoffSummary
+	handoffPayload                 any
+	maxNonHostToolCalls            int
+	nonHostToolCalls               int
 
 	turnBusinessTools    int
 	turnCheckpointCalls  int
@@ -243,8 +250,7 @@ type fallbackQuotaReservation struct {
 	rolledBack bool
 }
 
-// NewGateController constructs a GateController with closed idle barrier and initialized activity timestamp.
-func NewGateController(cfg GateControllerConfig) *GateController {
+func resolveGateDefaults(cfg GateControllerConfig) (ControlHooks, BoardMessageHooks, func() time.Time) {
 	hooks := cfg.Hooks
 	if hooks == nil {
 		hooks = NoopControlHooks{}
@@ -261,20 +267,21 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 	if now == nil {
 		now = time.Now
 	}
+	return hooks, boardHooks, now
+}
+
+func newClosedSignalChan() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}
+
+// NewGateController constructs a GateController with closed idle barrier and initialized activity timestamp.
+func NewGateController(cfg GateControllerConfig) *GateController {
+	hooks, boardHooks, now := resolveGateDefaults(cfg)
 	initialNow := now()
-	idle := make(chan struct{})
-	close(idle)
-	toolsIdle := make(chan struct{})
-	close(toolsIdle)
-	softThreshold, hardThreshold := resolveNoChangeThresholds(
-		cfg.NoChangeCheckpointSoftThreshold,
-		cfg.NoChangeCheckpointHardThreshold,
-	)
-	postCommitSoft, postCommitHard := resolvePostCommitStallThresholds(
-		cfg.PostCommitStallSoftThreshold,
-		cfg.PostCommitStallHardThreshold,
-	)
-	governor := newGateContextGovernor(cfg.SessionRole, cfg.PermissionMode)
+	softThreshold, hardThreshold := resolveNoChangeThresholds(cfg.NoChangeCheckpointSoftThreshold, cfg.NoChangeCheckpointHardThreshold)
+	postCommitSoft, postCommitHard := resolvePostCommitStallThresholds(cfg.PostCommitStallSoftThreshold, cfg.PostCommitStallHardThreshold)
 	controller := &GateController{
 		scrub:                  cfg.Scrub,
 		hooks:                  hooks,
@@ -288,8 +295,8 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 		negotiationOnly:        cfg.NegotiationOnly,
 		onEvent:                cfg.OnEvent,
 		boardHooks:             boardHooks,
-		hostIdleCh:             idle,
-		toolsIdleCh:            toolsIdle,
+		hostIdleCh:             newClosedSignalChan(),
+		toolsIdleCh:            newClosedSignalChan(),
 		toolsIdle:              true,
 		lastActivityUnixNano:   initialNow.UnixNano(),
 		lastCheckpointAt:       initialNow,
@@ -298,12 +305,13 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 		pauseRequested:         cfg.PauseRequested,
 		sessionRole:            cfg.SessionRole,
 		permissionMode:         cfg.PermissionMode,
+		maxNonHostToolCalls:    cfg.MaxNonHostToolCalls,
 		noChangeSoftThreshold:  softThreshold,
 		noChangeHardThreshold:  hardThreshold,
 		workspaceProbe:         cfg.WorkspaceProbe,
 		readBucket:             NewCappedReadOnlyBucket(cfg.ReadOnlyCallCap, cfg.SessionRole, cfg.PermissionMode),
 		readDedup:              &SnapshotReadDedup{},
-		governor:               governor,
+		governor:               newGateContextGovernor(cfg.SessionRole, cfg.PermissionMode),
 		factLedger:             NewExecutionFactLedger(),
 		preemptCh:              make(chan TurnPreemptReason, 4),
 		turnGate: newTurnGateAdapter(turnGateAdapterConfig{
@@ -392,30 +400,44 @@ func (g *GateController) handoffDrainingAdvisoryLocked() string {
 	return handoffDrainingAdvisory
 }
 
-// RecordQCHandoffSummary stores a validated, scrubbed QC handoff summary until the next rotation.
-func (g *GateController) RecordQCHandoffSummary(summary QCHandoffSummary) {
+// RecordHandoffPayload stores an opaque domain handoff payload until the next rotation.
+func (g *GateController) RecordHandoffPayload(payload any) {
 	if g == nil {
 		return
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	sanitized := sanitizeQCHandoffSummary(summary, g.scrub)
-	g.qcHandoffSummary = &sanitized
+	g.handoffPayload = payload
 }
 
-// ConsumeQCHandoffSummary returns and clears the pending QC handoff summary.
-func (g *GateController) ConsumeQCHandoffSummary() (QCHandoffSummary, bool) {
+// ConsumeHandoffPayload returns and clears the pending domain handoff payload.
+func (g *GateController) ConsumeHandoffPayload() (any, bool) {
 	if g == nil {
-		return QCHandoffSummary{}, false
+		return nil, false
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.qcHandoffSummary == nil {
-		return QCHandoffSummary{}, false
+	if g.handoffPayload == nil {
+		return nil, false
 	}
-	summary := g.qcHandoffSummary.Clone()
-	g.qcHandoffSummary = nil
-	return summary, true
+	payload := g.handoffPayload
+	g.handoffPayload = nil
+	return payload, true
+}
+
+// ScrubText applies the configured secret scrubber to text, returning text unchanged when no
+// scrubber is configured.
+func (g *GateController) ScrubText(text string) string {
+	if g == nil {
+		return text
+	}
+	g.mu.Lock()
+	scrub := g.scrub
+	g.mu.Unlock()
+	if scrub == nil {
+		return text
+	}
+	return scrub(text)
 }
 
 // SetQCListIssuesAvailable records whether sofa_qc_list_issues is mounted so no-change guidance can
@@ -1430,6 +1452,13 @@ func (g *GateController) PreToolUse(
 	if g.turnGate != nil {
 		existingSlot, existingMerge = g.turnGate.preToolExistingSlot(input)
 	}
+	if !existingMerge && !isExemptProtocolTool(input.ToolName) &&
+		g.maxNonHostToolCalls > 0 && g.nonHostToolCalls >= g.maxNonHostToolCalls {
+		return *g.preToolReadDenyLocked(
+			fmt.Sprintf("non-host tool call cap (%d) reached for this session; stop exploring and submit your final verdict/response now", g.maxNonHostToolCalls),
+			additionalCtx,
+		), nil
+	}
 	var quotaReserved bool
 	if !existingMerge {
 		output, reserved := g.reservePreToolQuotaLocked(input, additionalCtx)
@@ -1444,6 +1473,9 @@ func (g *GateController) PreToolUse(
 	}
 	if handoffGrace && g.governor != nil {
 		g.governor.ConsumeHandoffGrace()
+	}
+	if !existingMerge && !isExemptProtocolTool(input.ToolName) {
+		g.nonHostToolCalls++
 	}
 	g.recordAllowedPreToolLocked(ctx, input, quotaReserved, exemptScratchpad)
 	additionalCtx = g.consumePendingForAllowLocked(additionalCtx)
@@ -1961,7 +1993,7 @@ func (g *GateController) hostRequiresDrain(toolName string, kind HostToolKind) b
 
 func negotiationHostToolAllowed(toolName string, kind HostToolKind) bool {
 	name := strings.TrimSpace(toolName)
-	return (kind == HostToolNegotiation && name == ToolSofaQCRespondReview) ||
+	return (kind == HostToolNegotiation && name == "sofa_qc_respond_review") ||
 		(kind == HostToolHandoff && name == ToolSofaRequestDecision)
 }
 
@@ -1973,7 +2005,7 @@ func (g *GateController) WrapHostTool(toolName string, kind HostToolKind, quotaK
 			return gateDenyFailure(fmt.Sprintf(
 				"negotiation phase active: host tool %q is locked; call %s to accept or dispute each open blocker or %s to request operator scope approval",
 				toolName,
-				ToolSofaQCRespondReview,
+				"sofa_qc_respond_review",
 				ToolSofaRequestDecision,
 			)), nil
 		}
@@ -2306,6 +2338,14 @@ func (g *GateController) finishHostToolCall(
 	}
 }
 
+// RecordRejectedHandoff increments the per-turn rejected handoff counter.
+func (g *GateController) RecordRejectedHandoff() {
+	if g == nil {
+		return
+	}
+	g.recordRejectedHandoff()
+}
+
 func (g *GateController) recordRejectedHandoff() {
 	g.mu.Lock()
 	g.turnRejectedHandoffs++
@@ -2390,6 +2430,14 @@ func (g *GateController) recordBusinessToolCallLocked() {
 	}
 }
 
+// CompleteRound marks the current phase round complete with the given outcome.
+func (g *GateController) CompleteRound(outcome PhaseOutcome) {
+	if g == nil {
+		return
+	}
+	g.completeRound(outcome)
+}
+
 func (g *GateController) completeRound(outcome PhaseOutcome) {
 	g.mu.Lock()
 	if outcome.Status == OutcomeWaitingHuman {
@@ -2430,6 +2478,14 @@ func isAllowedDuringHumanPause(toolName string, kind HostToolKind) bool {
 	}
 	return toolName == ToolSofaPauseForHuman || toolName == ToolSofaCheckpoint ||
 		toolName == ToolSofaPause || toolName == ToolSofaPostMessage || toolName == "sofa_read_mcp_resource"
+}
+
+// WrapReadOnlyHostTool wraps a read-only host tool handler under HostToolReadOnly gating.
+func (g *GateController) WrapReadOnlyHostTool(toolName string, handler runtime.ToolHandler) runtime.ToolHandler {
+	if g == nil {
+		return handler
+	}
+	return g.WrapHostTool(toolName, HostToolReadOnly, "", handler)
 }
 
 // IsReadOnlyBuiltInTool reports whether toolName is a built-in, side-effect-free inspection tool

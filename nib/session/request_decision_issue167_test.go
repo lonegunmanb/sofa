@@ -14,7 +14,11 @@ import (
 
 func issue167DecisionTools(gates *GateController, negotiation bool) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
 	if negotiation {
-		specs, handlers, _ := WorkNegotiationProtocolTools(gates, nil, nil, 1)
+		specs := []runtime.HostToolSpec{RequestDecisionToolSpec()}
+		handlers := map[string]runtime.ToolHandler{
+			ToolSofaRequestDecision: gates.WrapHostTool(ToolSofaRequestDecision, HostToolHandoff, "", RequestDecisionHandler(gates)),
+		}
+		gates.RegisterHostToolSpecs(specs)
 		return specs, handlers
 	}
 	return WorkProtocolTools(gates, WorkProtocolOptions{})

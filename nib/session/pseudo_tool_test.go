@@ -70,14 +70,14 @@ func TestDetectPseudoToolCall(t *testing.T) {
 func TestPseudoToolCallNudgePrompt(t *testing.T) {
 	t.Parallel()
 
-	prompt := pseudoToolCallNudgePrompt(pseudoToolCallUse, ToolSofaQCSubmitVerdict)
+	prompt := pseudoToolCallNudgePrompt(pseudoToolCallUse, "sofa_qc_submit_verdict")
 	for _, want := range []string{
 		"<tool_use>",
 		"<tool_call>",
 		"<function=",
 		"ToolSearch",
 		"native tool-calling API",
-		ToolSofaQCSubmitVerdict,
+		"sofa_qc_submit_verdict",
 		ToolSofaCheckpoint,
 	} {
 		if !strings.Contains(prompt, want) {

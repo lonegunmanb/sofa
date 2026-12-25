@@ -42,6 +42,8 @@ var (
 		"context_window":            {},
 		"auto_compact_token_limit":  {},
 		"max_qc_rounds":             {},
+		"freeze_after_round":        {},
+		"blocker_quotas":            {},
 		"max_qc_negotiation_rounds": {},
 		"max_gatekeeper_reworks":    {},
 		"tool_ids":                  {},
@@ -185,6 +187,8 @@ type QCConfig struct {
 	AutoCompactTokenLimit     int64
 	AutoCompactTokenLimitSet  bool
 	MaxQCRounds               int
+	FreezeAfterRound          int
+	BlockerQuotas             []int
 	MaxQCNegotiationRounds    int
 	MaxQCNegotiationRoundsSet bool
 	MaxGatekeeperReworks      int
@@ -213,6 +217,7 @@ func (q QCConfig) Clone() QCConfig {
 		}
 	}
 	cloned.ToolIDs = slices.Clone(q.ToolIDs)
+	cloned.BlockerQuotas = slices.Clone(q.BlockerQuotas)
 	cloned.ToolCallQuota = maps.Clone(q.ToolCallQuota)
 	cloned.AllowedTools = slices.Clone(q.AllowedTools)
 	cloned.DisallowedTools = slices.Clone(q.DisallowedTools)
@@ -334,6 +339,23 @@ func decodeQCRounds(block *golden.HclBlock, ctx *hcl.EvalContext, result *QCConf
 		return fail("qc max_qc_rounds must be positive")
 	}
 	result.MaxQCRounds = maxRounds
+
+	freezeAfterPtr, freezeAfterSet, err := optionalWholeIntPtr(block, ctx, "freeze_after_round", "qc")
+	if err != nil {
+		return err
+	}
+	if freezeAfterSet {
+		if *freezeAfterPtr <= 0 {
+			return fail("qc freeze_after_round must be positive")
+		}
+		result.FreezeAfterRound = *freezeAfterPtr
+	}
+
+	quotas, err := optionalNonNegativeIntList(block, ctx, "blocker_quotas", "qc")
+	if err != nil {
+		return err
+	}
+	result.BlockerQuotas = quotas
 
 	result.MaxQCNegotiationRounds = DefaultMaxQCNegotiationRounds
 	maxNegotiationPtr, negotiationSet, err := optionalWholeIntPtr(block, ctx, "max_qc_negotiation_rounds", "qc")
@@ -797,6 +819,41 @@ func EffectiveQCArbitratorHarnessModel(qc *QCConfig, workerHarness cty.Value, wo
 		model = trimmed
 	}
 	return harnessName, model
+}
+
+func optionalNonNegativeIntList(block *golden.HclBlock, ctx *hcl.EvalContext, name, scope string) ([]int, error) {
+	attr, ok := block.Attributes()[name]
+	if !ok {
+		return nil, nil
+	}
+	val, diags := attr.Expr.Value(ctx)
+	if diags.HasErrors() {
+		return nil, diags
+	}
+	unmarked, _ := val.UnmarkDeep()
+	if unmarked == cty.NilVal || unmarked.IsNull() {
+		return nil, nil
+	}
+	if !unmarked.IsWhollyKnown() {
+		return nil, fail("%s %s must be a known list of non-negative integers", scope, name)
+	}
+	vt := unmarked.Type()
+	if !vt.IsListType() && !vt.IsTupleType() && !vt.IsSetType() {
+		return nil, fail("%s %s must be a list of non-negative integers", scope, name)
+	}
+	out := make([]int, 0, unmarked.LengthInt())
+	for it := unmarked.ElementIterator(); it.Next(); {
+		_, elem := it.Element()
+		n, err := ctyToWholeInt(elem, fmt.Sprintf("%s %s", scope, name))
+		if err != nil {
+			return nil, err
+		}
+		if n < 0 {
+			return nil, fail("%s %s entries must be non-negative", scope, name)
+		}
+		out = append(out, n)
+	}
+	return out, nil
 }
 
 // ReferenceName reads the `name` attribute of a block reference object, falling back to the

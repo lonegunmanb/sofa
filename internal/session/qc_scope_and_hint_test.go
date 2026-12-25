@@ -84,12 +84,12 @@ func issue161BlockerInput(path, severity string) QCIssueInput {
 	}
 }
 
-func issue161QCTools(t *testing.T, writablePaths []string, ledger QCLedger) map[string]runtime.ToolHandler {
+func issue161QCTools(t *testing.T, writablePaths []string, ledger QCLedgerStore) map[string]runtime.ToolHandler {
 	t.Helper()
 	return issue161QCToolsWithOptions(t, QCProtocolOptions{WritablePaths: writablePaths}, ledger)
 }
 
-func issue161QCToolsWithOptions(t *testing.T, opts QCProtocolOptions, ledger QCLedger) map[string]runtime.ToolHandler {
+func issue161QCToolsWithOptions(t *testing.T, opts QCProtocolOptions, ledger QCLedgerStore) map[string]runtime.ToolHandler {
 	t.Helper()
 	gates := newTestGateController(GateControllerConfig{})
 	_, handlers := QCProtocolToolsWithOptions(gates, ledger, opts)
@@ -404,7 +404,7 @@ func TestQCPromptGuidanceRequiresRegressionTestBlock(t *testing.T) {
 	assert.Contains(t, qcSeverityAndRealisticTriggerPrompt, "Regression test:")
 	assert.Contains(t, qcSeverityAndRealisticTriggerPrompt, "exact setup, input, boundary/interaction condition, and expected assertion")
 	assert.Contains(t, qcSeverityAndRealisticTriggerPrompt, "lock in the fix and prevent follow-up regressions")
-	assert.Contains(t, qcProtocolReminderPrompt(), "Regression test:")
+	assert.Contains(t, qcProtocolReminderPrompt(false), "Regression test:")
 }
 
 func TestIssue161QCOpenIssuesWritablePathsScopeEnforcement(t *testing.T) {

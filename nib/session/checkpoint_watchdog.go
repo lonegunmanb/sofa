@@ -178,7 +178,7 @@ func (g *GateController) noChangeGuidance(base string) string {
 	if !g.qcListIssuesAvailable {
 		return base
 	}
-	return base + " If you are reworking QC findings, call `" + ToolSofaQCListIssues + "` to re-fetch the current issue list instead of re-reading files."
+	return base + " If you are reworking QC findings, call `sofa_qc_list_issues` to re-fetch the current issue list instead of re-reading files."
 }
 
 func noChangeSoftWarning(count int) string {

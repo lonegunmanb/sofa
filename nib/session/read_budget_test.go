@@ -252,10 +252,10 @@ func TestCappedReadOnlyBucket_ReadOnlyRolesAndProtocolToolsExempt(t *testing.T) 
 		ToolSofaPause,
 		ToolSofaPauseForHuman,
 		ToolSofaEscalate,
-		ToolSofaQCSubmitVerdict,
+		"sofa_qc_submit_verdict",
 		"sofa_qc_report_issue",
-		ToolSofaQCRespondReview,
-		ToolSofaQCResolveDisputes,
+		"sofa_qc_respond_review",
+		"sofa_qc_resolve_disputes",
 		ArbitratorOpinionToolName,
 	}
 	for _, tool := range protocolTools {

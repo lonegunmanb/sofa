@@ -436,7 +436,7 @@ func TestQCRoundDiscipline_RunnerIntegration_Adversarial(t *testing.T) {
 				Prompt:       cty.StringVal("implement"),
 				QC: &workerspec.QCConfig{
 					Criteria:    cty.MapVal(map[string]cty.Value{"correctness": cty.StringVal("must pass")}),
-					MaxQCRounds: 2,
+					MaxQCRounds: 3,
 				},
 			},
 		})
@@ -599,7 +599,7 @@ func TestQCRoundDiscipline_RunnerIntegration_Adversarial(t *testing.T) {
 				Prompt:       cty.StringVal("implement"),
 				QC: &workerspec.QCConfig{
 					Criteria:    cty.MapVal(map[string]cty.Value{"correctness": cty.StringVal("must pass")}),
-					MaxQCRounds: 2,
+					MaxQCRounds: 6,
 					ReviseTriage: &workerspec.QCReviseTriageSpec{
 						ModelProvider:    cty.ObjectVal(map[string]cty.Value{"address": cty.StringVal("model_provider.qc")}),
 						ModelProviderSet: true,

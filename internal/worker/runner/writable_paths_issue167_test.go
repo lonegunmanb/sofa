@@ -22,7 +22,6 @@ import (
 	"github.com/lonegunmanb/sofa/nib/model"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
-	nibsession "github.com/lonegunmanb/sofa/nib/session"
 	nibworker "github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -202,7 +201,7 @@ func issue167QCOpener(t *testing.T, want []string) func(string, runner.SessionLa
 		for _, p := range want {
 			assert.Contains(t, cfg.SystemPrompt, "  - `"+p+"`")
 		}
-		listed := issue167ToolOutput(t, cfg, "issue-list", nibsession.ToolSofaQCListIssues, map[string]string{"status": "open"})
+		listed := issue167ToolOutput(t, cfg, "issue-list", session.ToolSofaQCListIssues, map[string]string{"status": "open"})
 		assert.Contains(t, listed, issue167PriorIssue)
 		assert.Contains(t, listed, "QC-001")
 

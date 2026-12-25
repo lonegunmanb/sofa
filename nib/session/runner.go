@@ -57,10 +57,9 @@ type WorkSessionConfig struct {
 	GitignoreWorkspaceDir string
 	// PreviousEpoch mounts the read-only previous-baseline inspection tools when non-nil.
 	PreviousEpoch *PreviousEpochReference
-	// Ledger mounts the read-only sofa_qc_list_issues tool when non-nil.
-	Ledger QCLedger
-	// StripRepairHints omits repair_hint from sofa_qc_list_issues during post-arbitration rework.
-	StripRepairHints      bool
+	// ExtraTools optionally mounts domain-specific host tools (for example sofa_qc_list_issues)
+	// into the Work session.
+	ExtraTools            func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler)
 	CheckpointEveryRounds int
 	CheckpointToolCalls   int
 	CheckpointInterval    time.Duration
@@ -111,119 +110,56 @@ type WorkResult struct {
 	QuotaRemaining map[string]int
 }
 
-// QCSessionConfig configures a single QC audit session execution loop.
-type QCSessionConfig struct {
-	Opener      runtime.Opener
-	BaseSession runtime.SessionConfig
-	Prompt      string
-	Ledger      QCLedger
-	Criteria    map[string]string
-	// WritablePaths is the Worker's configured workspace-relative writable allowlist passed to
-	// the QC protocol tools so out-of-scope blocker paths are rejected. Nil means unrestricted.
-	WritablePaths []string
-	// WorkspaceRoot and ArtifactsRoot are the absolute roots reported QC paths may reference.
-	// Empty values fall back to the standard container mount roots.
-	WorkspaceRoot string
-	ArtifactsRoot string
-	// QCReprosDir is the host directory backing /.sofa/qc-repros for validating optional
-	// repro_file references in sofa_qc_open_issues / sofa_qc_update_issue_hint.
-	QCReprosDir   string
-	ToolExecutor  *toolruntime.Executor
-	ToolBindings  []toolruntime.ToolBinding
-	MCPResources  []toolruntime.MCPResourceSpec
-	// WorkspaceProbe supplies an optional read-only physical fingerprint for snapshot dedup.
-	WorkspaceProbe WorkspaceProbe
-	// Scrub redacts secrets from recorded QC handoff summaries and continuation prompts. Nil
-	// disables scrubbing.
+// GenericPhaseConfig configures a generic domain-owned session phase executed by RunGenericPhase.
+type GenericPhaseConfig struct {
+	Opener                runtime.Opener
+	BaseSession           runtime.SessionConfig
+	Prompt                string
+	ToolExecutor          *toolruntime.Executor
+	ToolBindings          []toolruntime.ToolBinding
+	MCPResources          []toolruntime.MCPResourceSpec
+	WorkspaceProbe        WorkspaceProbe
 	Scrub                 func(string) string
 	MaxProtocolAttempts   int
 	MaxTurns              int
+	MaxNonHostToolCalls   int
 	ToolCallQuota         map[string]int
 	RetryPolicy           provider.RetryPolicy
 	StallTimeout          time.Duration
 	WatchdogCheckInterval time.Duration
 	Hooks                 ControlHooks
 	OnEvent               func(runtime.Event)
-	// OnSessionOpened reports each successfully opened session, including a replacement opened
-	// after corrupted conversation history is discarded.
-	OnSessionOpened func(sessionID string, caps runtime.Capabilities)
-	// SessionRole/Round/Model attribute every forwarded event to its emitting session. Zero values
-	// preserve legacy unattributed events.
-	SessionRole string
-	Round       int
-	Model       string
-	Sleep       func(ctx context.Context, d time.Duration) error
-	Jitter      func(d time.Duration) time.Duration
-	// Now supplies the clock used by the gate watchdog; nil falls back to time.Now.
-	Now func() time.Time
-	// SessionCloseTimeout bounds the deferred session Close at the end of the phase.
-	// Values <= 0 fall back to defaultSessionCloseTimeout.
-	SessionCloseTimeout time.Duration
+	OnSessionOpened       func(sessionID string, caps runtime.Capabilities)
+	SessionRole           string
+	Round                 int
+	Model                 string
+	Sleep                 func(ctx context.Context, d time.Duration) error
+	Jitter                func(d time.Duration) time.Duration
+	Now                   func() time.Time
+	SessionCloseTimeout   time.Duration
+	// NegotiationOnly locks non-host tools and replaces HostTools with BuildProtocolTools only.
+	NegotiationOnly        bool
+	SuppressHumanBoardGate bool
+	ReadOnly               bool
+	ReadOnlyExecMode       turngatedomain.ReadOnlyExecMode
+	// EnableRecovery enables corrupted-history fresh-session recovery.
+	EnableRecovery     bool
+	RecoveryRole       string
+	IsQC               bool
+	ProtocolReminder   string
+	NativeTerminalTool string
+	// BuildProtocolTools constructs the domain protocol host tools for the phase.
+	BuildProtocolTools func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler)
+	// BuildHandoffPrompt builds the continuation prompt after a context-watermark rotation.
+	// When nil, context-watermark rotation is disabled for this phase.
+	BuildHandoffPrompt func(gates *GateController, initialPrompt string, forcedLedgerHandoff bool) string
 }
 
-// QCResult summarizes the completed QC phase verdict and ledger state.
-type QCResult struct {
+// GenericPhaseResult summarizes the completed generic phase outcome and quota state.
+type GenericPhaseResult struct {
 	SessionID      string
-	Verdict        QCVerdict
-	OpenIssues     []QCIssue
-	AllIssues      []QCIssue
 	Outcome        PhaseOutcome
 	QuotaRemaining map[string]int
-}
-
-// WorkNegotiationConfig configures one negotiation-only Worker turn.
-type WorkNegotiationConfig struct {
-	Opener                runtime.Opener
-	BaseSession           runtime.SessionConfig
-	Prompt                string
-	Ledger                QCLedger
-	PendingIssueIDs       []string
-	NegotiationRound      int
-	MaxProtocolAttempts   int
-	MaxTurns              int
-	RetryPolicy           provider.RetryPolicy
-	StallTimeout          time.Duration
-	WatchdogCheckInterval time.Duration
-	Hooks                 ControlHooks
-	OnEvent               func(runtime.Event)
-	SessionRole           string
-	Model                 string
-	Sleep                 func(ctx context.Context, d time.Duration) error
-	Jitter                func(d time.Duration) time.Duration
-	SessionCloseTimeout   time.Duration
-}
-
-// QCNegotiationConfig configures one read-only QC dispute-adjudication turn.
-type QCNegotiationConfig struct {
-	Opener                runtime.Opener
-	BaseSession           runtime.SessionConfig
-	Prompt                string
-	Ledger                QCLedger
-	DisputedIssueIDs      []string
-	NegotiationRound      int
-	MaxProtocolAttempts   int
-	MaxTurns              int
-	RetryPolicy           provider.RetryPolicy
-	StallTimeout          time.Duration
-	WatchdogCheckInterval time.Duration
-	Hooks                 ControlHooks
-	OnEvent               func(runtime.Event)
-	SessionRole           string
-	Model                 string
-	Sleep                 func(ctx context.Context, d time.Duration) error
-	Jitter                func(d time.Duration) time.Duration
-	SessionCloseTimeout   time.Duration
-}
-
-// NegotiationResult summarizes one successfully completed negotiation turn.
-type NegotiationResult struct {
-	SessionID     string
-	Outcome       PhaseOutcome
-	AcceptedIDs   []string
-	DisputedIDs   []string
-	UpheldIDs     []string
-	WithdrawnIDs  []string
-	DowngradedIDs []string
 }
 
 // RunWorkPhase executes the full Work session lifecycle with protocol tools, four host gates,
@@ -416,8 +352,7 @@ func prepareWorkPhase(cfg WorkSessionConfig, holder *sessionHolder) (*workPhaseS
 		GitignoreHost:           cfg.GitignoreHost,
 		GitignoreWorkspaceDir:   cfg.GitignoreWorkspaceDir,
 		PreviousEpoch:           cfg.PreviousEpoch,
-		Ledger:                  cfg.Ledger,
-		StripRepairHints:        cfg.StripRepairHints,
+		ExtraTools:              cfg.ExtraTools,
 	})
 	sessionCfg := assembleSessionConfig(cfg.BaseSession, gates, protoSpecs, protoHandlers, customSpecs, customHandlers)
 	return &workPhaseSetup{
@@ -685,50 +620,61 @@ func workPhaseResult(holder *sessionHolder, setup *workPhaseSetup, outcome Phase
 	return result, nil
 }
 
-// RunQCPhase executes the QC audit session lifecycle backed by the host-owned QCLedger.
-func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
+// RunGenericPhase executes a domain-configured session lifecycle with generic gate enforcement,
+// quota tracking, retry policy, stall watchdog, and optional context-watermark handoff rotation.
+func RunGenericPhase(ctx context.Context, cfg GenericPhaseConfig) (GenericPhaseResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if cfg.Opener == nil {
-		return QCResult{}, errors.New("qc session opener is required")
+		return GenericPhaseResult{}, errors.New("session opener is required")
 	}
 	holder := &sessionHolder{}
-	setup, err := prepareQCPhase(cfg, holder)
+	setup, err := prepareGenericPhase(cfg, holder)
 	if err != nil {
-		return QCResult{}, err
+		return GenericPhaseResult{}, err
 	}
-	opened, err := openQCPhaseSession(ctx, cfg, setup, holder)
+	opened, err := openGenericPhaseSession(ctx, cfg, setup, holder)
 	if err != nil {
-		return QCResult{}, err
+		return GenericPhaseResult{}, err
 	}
 	defer func() { opened.closeCurrent(holder.current()) }()
-	initialPrompt := cfg.Prompt + qcSeverityAndRealisticTriggerPrompt
-	outcome, err := driveTurnLoop(ctx, turnLoopParams{
+	loopParams := turnLoopParams{
 		Session:             opened.session,
 		RecoverSession:      opened.recover,
 		ReopenSession:       opened.reopen,
 		CloseSession:        opened.closeCurrent,
 		Gates:               setup.gates,
 		RetryExec:           setup.retryExec,
-		InitialPrompt:       initialPrompt,
+		InitialPrompt:       cfg.Prompt,
 		MaxProtocolAttempts: opened.maxProtocol,
 		MaxTurns:            opened.maxTurns,
 		StallTimeout:        cfg.StallTimeout,
 		CheckInterval:       cfg.WatchdogCheckInterval,
 		OnEvent:             opened.emit,
 		AllowHumanPause:     false,
-		IsQC:                true,
-		NativeTerminalTool:  ToolSofaQCSubmitVerdict,
-		RotateForContextHandoff: func(rctx context.Context) (runtime.Session, func(runtime.Event), string, error) {
-			return rotateQCSessionForContextHandoff(rctx, cfg, setup, opened, initialPrompt)
-		},
-	})
-	return qcPhaseResult(holder, setup, outcome, err)
+		IsQC:                cfg.IsQC,
+		ProtocolReminder:    cfg.ProtocolReminder,
+		NativeTerminalTool:  cfg.NativeTerminalTool,
+	}
+	if cfg.BuildHandoffPrompt != nil {
+		loopParams.RotateForContextHandoff = func(rctx context.Context) (runtime.Session, func(runtime.Event), string, error) {
+			return rotateGenericSessionForContextHandoff(rctx, cfg, setup, opened, cfg.Prompt)
+		}
+	}
+	outcome, err := driveTurnLoop(ctx, loopParams)
+	result := GenericPhaseResult{
+		SessionID:      holder.sessionID(),
+		QuotaRemaining: setup.quota.Snapshot(),
+	}
+	if err != nil {
+		return result, err
+	}
+	result.Outcome = outcome
+	return result, nil
 }
 
-type qcPhaseSetup struct {
-	ledger     QCLedger
+type genericPhaseSetup struct {
 	quota      *QuotaTracker
 	gates      *GateController
 	retryExec  *RetryExecutor
@@ -736,63 +682,59 @@ type qcPhaseSetup struct {
 	relay      *eventRelay
 }
 
-func prepareQCPhase(cfg QCSessionConfig, holder *sessionHolder) (*qcPhaseSetup, error) {
-	ledger := cfg.Ledger
-	if ledger == nil {
-		var err error
-		ledger, err = newQCLedger(cfg.Criteria)
-		if err != nil {
-			return nil, err
-		}
-	}
+func prepareGenericPhase(cfg GenericPhaseConfig, holder *sessionHolder) (*genericPhaseSetup, error) {
 	quota, err := NewQuotaTracker(cfg.ToolCallQuota)
 	if err != nil {
 		return nil, err
 	}
 	relay := &eventRelay{}
-	gateRole := cfg.SessionRole
-	if !isReadOnlyCheckpointRole(gateRole) {
-		gateRole = "qc"
-	}
-	gates := NewGateController(GateControllerConfig{
+	gateCfg := GateControllerConfig{
 		Hooks:                  cfg.Hooks,
 		Quota:                  quota,
 		Now:                    cfg.Now,
 		OnEvent:                relay.forward,
-		SuppressHumanBoardGate: true,
-		SessionRole:            gateRole,
+		NegotiationOnly:        cfg.NegotiationOnly,
+		SuppressHumanBoardGate: cfg.SuppressHumanBoardGate,
+		SessionRole:            cfg.SessionRole,
 		WorkspaceProbe:         cfg.WorkspaceProbe,
 		Scrub:                  cfg.Scrub,
-		PermissionMode:         readOnlyPermissionMode,
-		ReadOnlyExecMode:       turngatedomain.ReadOnlyExecAllow,
-	})
+		MaxNonHostToolCalls:    cfg.MaxNonHostToolCalls,
+	}
+	if cfg.ReadOnly {
+		gateCfg.PermissionMode = readOnlyPermissionMode
+		gateCfg.ReadOnlyExecMode = cfg.ReadOnlyExecMode
+	}
+	gates := NewGateController(gateCfg)
 	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
 	if err != nil {
 		return nil, err
 	}
-	_, customSpecs, customHandlers, err := buildCustomAndMCPTools(
-		gates, cfg.ToolExecutor, cfg.ToolBindings, cfg.MCPResources, cfg.ToolCallQuota, nil, holder.readMCP,
-	)
-	if err != nil {
-		return nil, err
+	var protoSpecs []runtime.HostToolSpec
+	var protoHandlers map[string]runtime.ToolHandler
+	if cfg.BuildProtocolTools != nil {
+		protoSpecs, protoHandlers = cfg.BuildProtocolTools(gates)
 	}
-	protoSpecs, protoHandlers := QCProtocolToolsWithOptions(gates, ledger, QCProtocolOptions{
-		WritablePaths: cfg.WritablePaths,
-		WorkspaceRoot: cfg.WorkspaceRoot,
-		ArtifactsRoot: cfg.ArtifactsRoot,
-		QCReprosDir:   cfg.QCReprosDir,
-	})
-	sessionCfg := assembleSessionConfig(cfg.BaseSession, gates, protoSpecs, protoHandlers, customSpecs, customHandlers)
-	sessionCfg.SystemPrompt = normalizeQCVerdictContract(sessionCfg.SystemPrompt)
-	return &qcPhaseSetup{
-		ledger: ledger, quota: quota, gates: gates, retryExec: retryExec, sessionCfg: sessionCfg, relay: relay,
+	var sessionCfg runtime.SessionConfig
+	if cfg.NegotiationOnly {
+		sessionCfg = assembleNegotiationSessionConfig(cfg.BaseSession, gates, protoSpecs, protoHandlers)
+	} else {
+		_, customSpecs, customHandlers, toolErr := buildCustomAndMCPTools(
+			gates, cfg.ToolExecutor, cfg.ToolBindings, cfg.MCPResources, cfg.ToolCallQuota, nil, holder.readMCP,
+		)
+		if toolErr != nil {
+			return nil, toolErr
+		}
+		sessionCfg = assembleSessionConfig(cfg.BaseSession, gates, protoSpecs, protoHandlers, customSpecs, customHandlers)
+	}
+	return &genericPhaseSetup{
+		quota: quota, gates: gates, retryExec: retryExec, sessionCfg: sessionCfg, relay: relay,
 	}, nil
 }
 
-func openQCPhaseSession(
+func openGenericPhaseSession(
 	ctx context.Context,
-	cfg QCSessionConfig,
-	setup *qcPhaseSetup,
+	cfg GenericPhaseConfig,
+	setup *genericPhaseSetup,
 	holder *sessionHolder,
 ) (*openedPhaseSession, error) {
 	sess, effectiveCfg, err := setup.retryExec.OpenWithRetry(ctx, cfg.Opener, setup.sessionCfg, "")
@@ -815,21 +757,28 @@ func openQCPhaseSession(
 	closeCurrent := func(current runtime.Session) {
 		closeSessionBounded(current, cfg.SessionCloseTimeout, relayEmit, cfg.SessionRole, cfg.Round, cfg.Model)
 	}
-	recovery := newSessionRecovery(
-		cfg.Opener, setup.sessionCfg, "", setup.retryExec, setup.gates,
-		strings.TrimSpace(cfg.BaseSession.ResumeSessionID) != "", relayEmit, cfg.OnSessionOpened,
-	)
-	recovery.sessionRole = "qc"
-	recoverSession := func(rctx context.Context, current runtime.Session, cause error, completedTurns int) (runtime.Session, bool, error) {
-		fresh, recovered, recoverErr := recovery.recover(rctx, current, cause, completedTurns, closeCurrent)
-		if recovered && recoverErr == nil {
-			if bindErr := bindOpenedSessionGates(rctx, cfg.Opener, setup.gates, fresh, namespace); bindErr != nil {
-				closeCurrent(fresh)
-				return nil, true, bindErr
-			}
-			holder.set(fresh)
+	var recoverSession func(context.Context, runtime.Session, error, int) (runtime.Session, bool, error)
+	if cfg.EnableRecovery {
+		recovery := newSessionRecovery(
+			cfg.Opener, setup.sessionCfg, "", setup.retryExec, setup.gates,
+			strings.TrimSpace(cfg.BaseSession.ResumeSessionID) != "", relayEmit, cfg.OnSessionOpened,
+		)
+		recoveryRole := strings.TrimSpace(cfg.RecoveryRole)
+		if recoveryRole == "" {
+			recoveryRole = cfg.SessionRole
 		}
-		return fresh, recovered, recoverErr
+		recovery.sessionRole = recoveryRole
+		recoverSession = func(rctx context.Context, current runtime.Session, cause error, completedTurns int) (runtime.Session, bool, error) {
+			fresh, recovered, recoverErr := recovery.recover(rctx, current, cause, completedTurns, closeCurrent)
+			if recovered && recoverErr == nil {
+				if bindErr := bindOpenedSessionGates(rctx, cfg.Opener, setup.gates, fresh, namespace); bindErr != nil {
+					closeCurrent(fresh)
+					return nil, true, bindErr
+				}
+				holder.set(fresh)
+			}
+			return fresh, recovered, recoverErr
+		}
 	}
 	setActive := func(next runtime.Session) error {
 		if err := bindOpenedSessionGates(ctx, cfg.Opener, setup.gates, next, namespace); err != nil {
@@ -846,15 +795,15 @@ func openQCPhaseSession(
 	}, nil
 }
 
-func rotateQCSessionForContextHandoff(
+func rotateGenericSessionForContextHandoff(
 	ctx context.Context,
-	cfg QCSessionConfig,
-	setup *qcPhaseSetup,
+	cfg GenericPhaseConfig,
+	setup *genericPhaseSetup,
 	opened *openedPhaseSession,
 	initialPrompt string,
 ) (runtime.Session, func(runtime.Event), string, error) {
 	if opened.holder == nil || opened.holder.current() == nil {
-		return nil, nil, "", errors.New("qc context handoff rotation requires an active session holder")
+		return nil, nil, "", errors.New("context handoff rotation requires an active session holder")
 	}
 	forcedLedgerHandoff := setup.gates.ForcedLedgerHandoff()
 	opened.closeCurrent(opened.holder.current())
@@ -869,45 +818,22 @@ func rotateQCSessionForContextHandoff(
 	freshCfg.ResumeSessionID = ""
 	fresh, effectiveCfg, err := setup.retryExec.OpenWithRetry(ctx, cfg.Opener, freshCfg, "")
 	if err != nil {
-		return nil, nil, "", fmt.Errorf("open fresh QC session after context handoff: %w", err)
+		return nil, nil, "", fmt.Errorf("open fresh session after context handoff: %w", err)
 	}
 	namespace := effectiveHostToolNamespace(effectiveCfg.HostToolNamespace, setup.sessionCfg.HostToolNamespace)
 	if err := bindOpenedSessionGates(ctx, cfg.Opener, setup.gates, fresh, namespace); err != nil {
 		closeSessionBounded(fresh, cfg.SessionCloseTimeout, nil, cfg.SessionRole, cfg.Round, cfg.Model)
-		return nil, nil, "", fmt.Errorf("bind fresh QC session after context handoff: %w", err)
+		return nil, nil, "", fmt.Errorf("bind fresh session after context handoff: %w", err)
 	}
 	opened.holder.set(fresh)
 	notifySessionOpened(ctx, cfg.Opener, cfg.OnSessionOpened, fresh.ID())
-	summary, hasSummary := setup.gates.ConsumeQCHandoffSummary()
-	prompt := buildQCHandoffPrompt(initialPrompt, summary, hasSummary, forcedLedgerHandoff, setup.ledger.AllIssues(), setup.gates.scrubQCHandoffText)
+	prompt := cfg.BuildHandoffPrompt(setup.gates, initialPrompt, forcedLedgerHandoff)
 	if scrub := setup.gates.scrub; scrub != nil {
 		prompt = scrub(prompt)
 	}
 	opened.session = fresh
 	opened.emit = nextEmit
 	return fresh, nextEmit, prompt, nil
-}
-
-func qcPhaseResult(
-	holder *sessionHolder,
-	setup *qcPhaseSetup,
-	outcome PhaseOutcome,
-	err error,
-) (QCResult, error) {
-	result := QCResult{
-		SessionID:      holder.sessionID(),
-		OpenIssues:     setup.ledger.OpenIssuesSnapshot(),
-		AllIssues:      setup.ledger.AllIssues(),
-		QuotaRemaining: setup.quota.Snapshot(),
-	}
-	if err != nil {
-		return result, err
-	}
-	if outcome.QCVerdict != nil {
-		result.Verdict = *outcome.QCVerdict
-	}
-	result.Outcome = outcome
-	return result, nil
 }
 
 // ArbitratorSessionConfig configures one read-only duo-review expert arbitration session.
@@ -1124,206 +1050,6 @@ func arbitratorProtocolReminderPrompt(role string) string {
 		role = "arbitrator"
 	}
 	return fmt.Sprintf("Protocol reminder: as the read-only %s you must finish this turn by calling %s exactly once with a valid JSON opinion (verdict, summary, and the verdict-specific evidence or failed_criteria plus remediation_plan). Do not end the turn without it.", role, ArbitratorOpinionToolName)
-}
-
-// RunWorkNegotiationTurn resumes a Worker session inside the strict negotiation-only
-// tool gate and drives it until sofa_qc_respond_review is accepted.
-func RunWorkNegotiationTurn(ctx context.Context, cfg WorkNegotiationConfig) (NegotiationResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if cfg.Opener == nil {
-		return NegotiationResult{}, errors.New("work negotiation opener is required")
-	}
-	if cfg.NegotiationRound <= 0 {
-		return NegotiationResult{}, errors.New("work negotiation round must be positive")
-	}
-	setup, err := prepareWorkNegotiation(cfg)
-	if err != nil {
-		return NegotiationResult{}, err
-	}
-	role := cfg.SessionRole
-	if role == "" {
-		role = "worker-negotiation"
-	}
-	holder := &sessionHolder{}
-	opened, err := openNegotiationSession(
-		ctx, cfg.Opener, setup, holder, role, cfg.NegotiationRound, cfg.Model,
-		cfg.OnEvent, cfg.SessionCloseTimeout, cfg.MaxProtocolAttempts, cfg.MaxTurns,
-	)
-	if err != nil {
-		return NegotiationResult{}, err
-	}
-	defer func() { opened.closeCurrent(holder.current()) }()
-	outcome, err := driveTurnLoop(ctx, turnLoopParams{
-		Session:             opened.session,
-		ReopenSession:       opened.reopen,
-		CloseSession:        opened.closeCurrent,
-		Gates:               setup.gates,
-		RetryExec:           setup.retryExec,
-		InitialPrompt:       cfg.Prompt,
-		MaxProtocolAttempts: opened.maxProtocol,
-		MaxTurns:            opened.maxTurns,
-		StallTimeout:        cfg.StallTimeout,
-		CheckInterval:       cfg.WatchdogCheckInterval,
-		OnEvent:             opened.emit,
-		ProtocolReminder:    workNegotiationReminderPrompt(),
-		NativeTerminalTool:  ToolSofaQCRespondReview,
-	})
-	result := negotiationResultFromState(holder.sessionID(), outcome, setup.state)
-	if err != nil {
-		return result, err
-	}
-	if outcome.Status == OutcomeWaitingHuman {
-		return result, nil
-	}
-	if !setup.state.TurnDone() {
-		return result, errors.New("work negotiation ended without an accepted sofa_qc_respond_review turn")
-	}
-	return result, nil
-}
-
-// RunQCNegotiationTurn resumes the read-only QC session, exposes only the dispute
-// adjudication tool, and drives it until sofa_qc_resolve_disputes is accepted.
-func RunQCNegotiationTurn(ctx context.Context, cfg QCNegotiationConfig) (NegotiationResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if cfg.Opener == nil {
-		return NegotiationResult{}, errors.New("qc negotiation opener is required")
-	}
-	if cfg.NegotiationRound <= 0 {
-		return NegotiationResult{}, errors.New("qc negotiation round must be positive")
-	}
-	setup, err := prepareQCNegotiation(cfg)
-	if err != nil {
-		return NegotiationResult{}, err
-	}
-	role := cfg.SessionRole
-	if role == "" {
-		role = "qc-negotiation"
-	}
-	holder := &sessionHolder{}
-	opened, err := openNegotiationSession(
-		ctx, cfg.Opener, setup, holder, role, cfg.NegotiationRound, cfg.Model,
-		cfg.OnEvent, cfg.SessionCloseTimeout, cfg.MaxProtocolAttempts, cfg.MaxTurns,
-	)
-	if err != nil {
-		return NegotiationResult{}, err
-	}
-	defer func() { opened.closeCurrent(holder.current()) }()
-	outcome, err := driveTurnLoop(ctx, turnLoopParams{
-		Session:             opened.session,
-		ReopenSession:       opened.reopen,
-		CloseSession:        opened.closeCurrent,
-		Gates:               setup.gates,
-		RetryExec:           setup.retryExec,
-		InitialPrompt:       cfg.Prompt,
-		MaxProtocolAttempts: opened.maxProtocol,
-		MaxTurns:            opened.maxTurns,
-		StallTimeout:        cfg.StallTimeout,
-		CheckInterval:       cfg.WatchdogCheckInterval,
-		OnEvent:             opened.emit,
-		ProtocolReminder:    qcNegotiationReminderPrompt(cfg.DisputedIssueIDs),
-		NativeTerminalTool:  ToolSofaQCResolveDisputes,
-	})
-	result := negotiationResultFromState(opened.session.ID(), outcome, setup.state)
-	if err != nil {
-		return result, err
-	}
-	if !setup.state.TurnDone() {
-		return result, errors.New("qc negotiation ended without an accepted sofa_qc_resolve_disputes turn")
-	}
-	return result, nil
-}
-
-type negotiationPhaseSetup struct {
-	gates      *GateController
-	retryExec  *RetryExecutor
-	sessionCfg runtime.SessionConfig
-	state      *NegotiationTurnState
-	relay      *eventRelay
-}
-
-func prepareWorkNegotiation(cfg WorkNegotiationConfig) (*negotiationPhaseSetup, error) {
-	relay := &eventRelay{}
-	gates := NewGateController(GateControllerConfig{Hooks: cfg.Hooks, NegotiationOnly: true, OnEvent: relay.forward})
-	specs, handlers, state := WorkNegotiationProtocolTools(gates, cfg.Ledger, cfg.PendingIssueIDs, cfg.NegotiationRound)
-	sessionCfg := assembleNegotiationSessionConfig(cfg.BaseSession, gates, specs, handlers)
-	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
-	if err != nil {
-		return nil, err
-	}
-	return &negotiationPhaseSetup{gates: gates, retryExec: retryExec, sessionCfg: sessionCfg, state: state, relay: relay}, nil
-}
-
-func prepareQCNegotiation(cfg QCNegotiationConfig) (*negotiationPhaseSetup, error) {
-	gateRole := cfg.SessionRole
-	if !isReadOnlyCheckpointRole(gateRole) && !strings.EqualFold(strings.TrimSpace(gateRole), "qc-negotiation") {
-		gateRole = "qc-negotiation"
-	}
-	relay := &eventRelay{}
-	gates := NewGateController(GateControllerConfig{
-		Hooks:            cfg.Hooks,
-		OnEvent:          relay.forward,
-		SessionRole:      gateRole,
-		PermissionMode:   readOnlyPermissionMode,
-		ReadOnlyExecMode: turngatedomain.ReadOnlyExecAllow,
-	})
-	specs, handlers, state := QCNegotiationProtocolTools(gates, cfg.Ledger, cfg.DisputedIssueIDs, cfg.NegotiationRound)
-	sessionCfg := assembleNegotiationSessionConfig(cfg.BaseSession, gates, specs, handlers)
-	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
-	if err != nil {
-		return nil, err
-	}
-	return &negotiationPhaseSetup{gates: gates, retryExec: retryExec, sessionCfg: sessionCfg, state: state, relay: relay}, nil
-}
-
-func openNegotiationSession(
-	ctx context.Context,
-	opener runtime.Opener,
-	setup *negotiationPhaseSetup,
-	holder *sessionHolder,
-	role string,
-	round int,
-	model string,
-	onEvent func(runtime.Event),
-	closeTimeout time.Duration,
-	maxProtocolAttempts, maxTurns int,
-) (*openedPhaseSession, error) {
-	sess, effectiveCfg, err := setup.retryExec.OpenWithRetry(ctx, opener, setup.sessionCfg, "")
-	if err != nil {
-		return nil, err
-	}
-	namespace := effectiveHostToolNamespace(effectiveCfg.HostToolNamespace, setup.sessionCfg.HostToolNamespace)
-	if err := bindOpenedSessionGates(ctx, opener, setup.gates, sess, namespace); err != nil {
-		closeSessionBounded(sess, closeTimeout, nil, role, round, model)
-		return nil, err
-	}
-	holder.set(sess)
-	emit := newPhaseSessionEmitter(
-		onEvent, setup.gates, setup.gates.SessionGeneration(),
-		role, round, holder, model,
-	)
-	if setup.relay != nil {
-		setup.relay.set(emit)
-	}
-	closeCurrent := func(current runtime.Session) {
-		closeSessionBounded(current, closeTimeout, emit, role, round, model)
-	}
-	setActive := func(next runtime.Session) error {
-		if err := bindOpenedSessionGates(ctx, opener, setup.gates, next, namespace); err != nil {
-			return err
-		}
-		holder.set(next)
-		return nil
-	}
-	reopenSession := newSessionReopener(setup.retryExec, opener, setup.sessionCfg, "", nil, setActive)
-	maxProto, maxTurns := resolvePhaseTurnLimits(maxProtocolAttempts, maxTurns)
-	return &openedPhaseSession{
-		session: sess, emit: emit, closeCurrent: closeCurrent, reopen: reopenSession,
-		maxProtocol: maxProto, maxTurns: maxTurns,
-	}, nil
 }
 
 type turnLoopParams struct {
@@ -1558,7 +1284,11 @@ func outputTruncationPhaseGuidance(p turnLoopParams) string {
 		}
 		return fmt.Sprintf("Keep your response and tool arguments concise in this turn, and invoke %s with the complete required payload instead of producing a long single-turn response.", tool)
 	case p.IsQC:
-		return fmt.Sprintf("Continue the read-only audit in smaller inspection steps, keep your output concise, record minor non-blocking observations as severity nit or suggestion, include realistic_trigger for any blocker, and finish the audit by calling %s (pass requires zero open blockers; revise requires at least one open blocker).", ToolSofaQCSubmitVerdict)
+		tool := p.NativeTerminalTool
+		if tool == "" {
+			tool = "sofa_qc_submit_verdict"
+		}
+		return fmt.Sprintf("Continue the read-only audit in smaller inspection steps, keep your output concise, record minor non-blocking observations as severity nit or suggestion, include realistic_trigger for any blocker, and finish the audit by calling %s (pass requires zero open blockers; revise requires at least one open blocker).", tool)
 	default:
 		return "Do not emit oversized patches, full-file rewrites, or lengthy responses in a single turn. Break the remaining edits into smaller incremental steps and check the current workspace state before continuing."
 	}
@@ -1752,9 +1482,6 @@ func defaultContinuationPromptForTurn(p turnLoopParams, acc TurnAccounting) stri
 	if p.ProtocolReminder != "" {
 		return p.ProtocolReminder
 	}
-	if p.IsQC {
-		return qcProtocolReminderPrompt()
-	}
 	return appendGateRecentDiarySummary(workContinuationPrompt(p.HasCustomTerminate, acc.RejectedHandoffs > 0), p.Gates)
 }
 
@@ -1775,18 +1502,6 @@ func assembleNegotiationSessionConfig(
 	cfg.PostToolUseHook = gates.PostToolUse
 	cfg.PostToolUseContextHook = gates.PostToolUseContext
 	return cfg
-}
-
-func negotiationResultFromState(sessionID string, outcome PhaseOutcome, state *NegotiationTurnState) NegotiationResult {
-	return NegotiationResult{
-		SessionID:     sessionID,
-		Outcome:       outcome,
-		AcceptedIDs:   state.AcceptedIDs(),
-		DisputedIDs:   state.DisputedIDs(),
-		UpheldIDs:     state.UpheldIDs(),
-		WithdrawnIDs:  state.WithdrawnIDs(),
-		DowngradedIDs: state.DowngradedIDs(),
-	}
 }
 
 // effectiveHostToolNamespace prefers the opener-effective namespace and falls back
@@ -2257,44 +1972,4 @@ func workContinuationPrompt(hasCustomTerminate, rejectedHandoff bool) string {
 		return fmt.Sprintf("Your previous handoff attempt was rejected. Resolve all reported issues and call %s (or sofa_request_decision / sofa_pause_for_human / sofa_escalate if applicable).", completeTool)
 	}
 	return fmt.Sprintf("Continue working on the task. When all work is verified and ready, call %s (or sofa_request_decision / sofa_pause_for_human if human input is required).", completeTool)
-}
-
-const (
-	legacyQCVerdictClause      = "`pass` requires zero open issues; `revise` requires at least one open issue."
-	blockerOnlyQCVerdictClause = "`pass` requires zero open blockers (open nits and suggestions do not block `pass`); `revise` requires at least one open blocker"
-)
-
-// normalizeQCVerdictContract aligns the delivered QC system prompt with the
-// blocker-only ledger verdict contract regardless of the inherited host clause.
-func normalizeQCVerdictContract(systemPrompt string) string {
-	if strings.Contains(systemPrompt, legacyQCVerdictClause) {
-		systemPrompt = strings.ReplaceAll(systemPrompt, legacyQCVerdictClause, blockerOnlyQCVerdictClause+".")
-	}
-	if !strings.Contains(systemPrompt, "zero open blockers") {
-		systemPrompt = appendPromptSection(systemPrompt, "## QC verdict contract\n\n- "+blockerOnlyQCVerdictClause+".")
-	}
-	return systemPrompt
-}
-
-const qcSeverityAndRealisticTriggerPrompt = "\n\n## QC severity and realistic counterexample rules\n\n" +
-	"- Before opening any blocker, construct a realistic production/caller/protocol-contract counterexample and describe it in the issue's realistic_trigger field. Artificially contrived mocks that violate upstream contract guarantees (for example permanently hanging an active RPC stream while concurrently queuing new calls and closing, or forcibly reusing random temp socket paths) are not valid blockers.\n" +
-	"- Each blocker (including one with omitted severity, which defaults to blocker) MUST include a non-empty realistic_trigger, a non-empty repro_snippet, and an actionable repair_hint; otherwise sofa_qc_open_issues rejects the batch. repair_hint MUST state (a) the verifiable closure condition (what behavior or invariant closes the issue), (b) one minimal viable fix without locking out equivalent or better implementations, and (c) a concise 'Regression test:' block with concrete regression test case(s) (exact setup, input, boundary/interaction condition, and expected assertion) that the Worker MUST add to lock in the fix and prevent follow-up regressions.\n" +
-	"- If the worker's writable_paths scope is narrower than universal [\"**\"], a blocker whose path lies outside writable_paths is rejected because the Worker cannot edit it; record such an observation as nit or suggestion instead.\n" +
-	"- In Round 2+, when a blocker remains open, call sofa_qc_update_issue_hint to record the exact per-issue residual gap the Worker must close next round instead of relying on a wall-of-text summary.\n" +
-	"- QC verdicts are blocker-only: call sofa_qc_submit_verdict with decision pass only when zero open blockers remain (open nits and suggestions do not block pass), and with decision revise only when at least one open blocker exists. Leave nits and suggestions open when appropriate; do not block work over non-blocking nits.\n" +
-	"- Record minor non-blocking observations (small shutdown latency jitter, ephemeral temp/PID files, style or wording preferences, documentation nits) as severity nit or suggestion.\n"
-
-func qcProtocolReminderPrompt() string {
-	return "Continue your QC audit. Record any defects with sofa_qc_open_issues (blockers require a realistic production trigger in realistic_trigger, a repro_snippet, and an actionable repair_hint stating the verifiable closure condition, one minimal viable fix, and a concise 'Regression test:' block with concrete regression test case(s); minor non-blocking observations must use nit or suggestion and must not block pass), update residual blocker hints with sofa_qc_update_issue_hint when still open in Round 2+, verify and close fixed issues with sofa_qc_resolve_issues, and conclude by calling sofa_qc_submit_verdict (pass requires zero open blockers; revise requires at least one open blocker)."
-}
-
-func workNegotiationReminderPrompt() string {
-	return "Negotiation phase active. Workspace and shell tools are locked. Call sofa_qc_respond_review once with an accept or dispute decision and concrete rationale for every pending open blocker."
-}
-
-func qcNegotiationReminderPrompt(disputedIDs []string) string {
-	return fmt.Sprintf(
-		"QC dispute adjudication is active. Call sofa_qc_resolve_disputes once with withdraw, downgrade, or uphold plus rationale for every disputed blocker (%s).",
-		strings.Join(disputedIDs, ", "),
-	)
 }

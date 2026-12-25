@@ -10,7 +10,6 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/nib/redact"
-	nibsession "github.com/lonegunmanb/sofa/nib/session"
 )
 
 const (
@@ -405,7 +404,7 @@ func readReviseTriageReproExcerpt(root *os.Root, rawReproFile string, redactor *
 	if root == nil || remainingBudget <= 0 {
 		return ""
 	}
-	rel, err := nibsession.ValidateQCReproFileLexical(rawReproFile)
+	rel, err := session.ValidateQCReproFileLexical(rawReproFile)
 	if err != nil || rel == "" {
 		return ""
 	}

@@ -110,9 +110,9 @@ func isExemptProtocolTool(toolName string) bool {
 	switch strings.TrimSpace(toolName) {
 	case ToolSofaCheckpoint, ToolSofaCompleteWork, ToolSofaRequestDecision,
 		ToolSofaPostMessage, ToolSofaPause, ToolSofaPauseForHuman, ToolSofaEscalate,
-		ToolSofaQCSubmitVerdict, ToolSofaQCHandoff, ToolSofaQCListIssues,
-		ToolSofaQCOpenIssues, ToolSofaQCUpdateIssueHint, ToolSofaQCResolveIssues, "sofa_qc_report_issue", ToolSofaQCRespondReview,
-		ToolSofaQCResolveDisputes, ArbitratorOpinionToolName:
+		"sofa_qc_submit_verdict", "sofa_qc_handoff", "sofa_qc_list_issues",
+		"sofa_qc_open_issues", "sofa_qc_update_issue_hint", "sofa_qc_resolve_issues", "sofa_qc_report_issue", "sofa_qc_respond_review",
+		"sofa_qc_resolve_disputes", ArbitratorOpinionToolName:
 		return true
 	default:
 		return false

@@ -120,6 +120,7 @@ internal/server/vars_helpers.go ParseJSONValue # substrate bridge re-export (sli
 internal/server/vars_helpers.go ParseVarsScope # substrate bridge re-export (slice 191) for downstream products
 internal/server/vars_helpers.go RedactText # substrate bridge re-export (slice 191) for downstream products
 internal/session/qc_ledger.go ClearQCLedgerArbitrationState # Stage-2 sofa runtime/API surface retained for tests and embedded callers
+internal/session/qc_protocol_tools.go QCProtocolTools # QC protocol convenience wrapper retained for tests and embedded callers
 internal/spec/spec_alias.go NormalizeTaints # compatibility alias retained for spec consumers
 internal/spec/spec_alias.go ToleratesAll # compatibility alias retained for spec consumers
 internal/tool/gotool/analyze.go Analyze # offline Go tool analysis helper used by tests and embedders

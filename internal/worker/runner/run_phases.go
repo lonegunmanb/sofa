@@ -1,19 +1,23 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"os/exec"
 	"strings"
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/git"
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
 	"github.com/lonegunmanb/sofa/internal/provider"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	"github.com/lonegunmanb/sofa/nib/redact"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 )
 
@@ -388,6 +392,8 @@ func (r *WorkerRunner) runQCRoundPhase(ctx context.Context, st *runState) (NodeO
 		outcome, failErr := failedOutcome(err)
 		return outcome, loopReturn, failErr
 	}
+	convergence := st.prepareQCRoundConvergence(ctx)
+	defer st.qcLedger.ClearRoundGate()
 	containerQC, guardErr := captureContainerQCGuard(st.nodeContainer, st.workWorkspaceDir,
 		hostQCStateDirs{ArtifactsDir: st.roots.artifactsDir, ImportsDir: st.roots.importsDir},
 		st.qcRound, qcWorkspaceRestorerFor(r.deps.GitAdapter))
@@ -395,7 +401,7 @@ func (r *WorkerRunner) runQCRoundPhase(ctx context.Context, st *runState) (NodeO
 		outcome, failErr := failedOutcome(guardErr)
 		return outcome, loopReturn, failErr
 	}
-	qcRes, qcErr := r.runQCRound(ctx, st.req, st.qcRoundParams(containerQC, promptOverride))
+	qcRes, qcErr := r.runQCRound(ctx, st.req, st.qcRoundParams(containerQC, promptOverride, convergence))
 	containerQC.restoreWorkspace(ctx, st.qcRound, qcWorkspaceWarnFunc(st.req))
 	if tamperErr := containerQC.verify(); tamperErr != nil {
 		_ = r.snapshotQCReprosToLedger(ctx, st)
@@ -423,10 +429,14 @@ func (r *WorkerRunner) runQCRoundPhase(ctx context.Context, st *runState) (NodeO
 		return outcome, loopReturn, failErr
 	}
 	st.lastQCSessionID = qcRes.SessionID
-	gateResult, gateErr := r.runReviseTriageGate(ctx, st, &qcRes)
-	if gateErr != nil {
-		outcome, failErr := failedOutcome(gateErr)
-		return outcome, loopReturn, failErr
+	var gateResult reviseTriageGateResult
+	if !isReviseQCDecision(qcRes.Verdict.Decision) || st.qcLedger.HasNewBlockerOrHintUpdateInRound(st.effectiveQCAuditRound()) {
+		var gateErr error
+		gateResult, gateErr = r.runReviseTriageGate(ctx, st, &qcRes)
+		if gateErr != nil {
+			outcome, failErr := failedOutcome(gateErr)
+			return outcome, loopReturn, failErr
+		}
 	}
 	if !gateResult.emitted {
 		st.emitQCVerdictSummary(qcRes.Verdict, st.qcLedger.OpenIssuesSnapshot())
@@ -492,7 +502,102 @@ func (r *WorkerRunner) buildFreshQCOverride(ctx context.Context, st *runState) (
 	return override, nil
 }
 
-func (s *runState) qcRoundParams(containerQC *containerQCWorkspace, promptOverride string) qcRoundParams {
+type qcRoundConvergence struct {
+	policy                 session.ConvergencePolicy
+	relRound               int
+	frozen                 bool
+	deltaSpans             *session.UnifiedDiffDeltaSpans
+	maxNonHostToolCalls    int
+	priorTriageCalibration string
+}
+
+func (s *runState) prepareQCRoundConvergence(ctx context.Context) qcRoundConvergence {
+	qc := s.req.Worker.QC
+	policy := session.ConvergencePolicy{
+		MaxQCRounds:      qc.MaxQCRounds,
+		FreezeAfterRound: qc.FreezeAfterRound,
+		BlockerQuotas:    qc.BlockerQuotas,
+	}
+	effectiveRound := s.effectiveQCAuditRound()
+	relRound := s.qcLedger.RelativeEffectiveRound(effectiveRound)
+	frozen := policy.IsFrozenRelRound(relRound)
+
+	var deltaSpans *session.UnifiedDiffDeltaSpans
+	if !frozen && relRound >= 2 && git.IsValidCommitSHA(strings.TrimSpace(s.prevQCRoundSHA)) {
+		dir := strings.TrimSpace(s.qcWorkspaceDir)
+		if dir == "" {
+			dir = strings.TrimSpace(s.roots.workspaceDir)
+		}
+		if parsed, ok := captureQCRoundDeltaSpans(ctx, dir, s.prevQCRoundSHA); ok {
+			deltaSpans = parsed
+		}
+	}
+
+	workspaceRoot := sandboxruntime.DefaultContainerWorkingDir
+	artifactsRoot := workerspec.ContainerArtifactsRoot
+	if sandboxspec.HostRuntime == s.cfg.qcSandbox.Runtime {
+		workspaceRoot = s.qcWorkspaceDir
+		artifactsRoot = s.qcArtifactsDir
+	}
+	s.qcLedger.SetRoundGate(session.QCRoundGateConfig{
+		Policy:        policy,
+		DeltaSpans:    qcDeltaLineSet(deltaSpans),
+		WorkspaceRoot: workspaceRoot,
+		ArtifactsRoot: artifactsRoot,
+		Enforce:       true,
+	})
+
+	var priorCalibration string
+	if !frozen && relRound >= 2 {
+		priorCalibration = formatPriorTriageCalibrationForSystemPrompt(s.qcLedger, effectiveRound, SecretRedactorFromContext(ctx))
+	}
+
+	return qcRoundConvergence{
+		policy:                 policy,
+		relRound:               relRound,
+		frozen:                 frozen,
+		deltaSpans:             deltaSpans,
+		maxNonHostToolCalls:    policy.NonHostToolCapForRelRound(relRound, 0),
+		priorTriageCalibration: priorCalibration,
+	}
+}
+
+func captureQCRoundDeltaSpans(ctx context.Context, workspaceDir, prevRoundSHA string) (*session.UnifiedDiffDeltaSpans, bool) {
+	dir := strings.TrimSpace(workspaceDir)
+	prev := strings.TrimSpace(prevRoundSHA)
+	if dir == "" || !git.IsValidCommitSHA(prev) {
+		return nil, false
+	}
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "-U0", prev, "HEAD") //nolint:gosec // G204: vetted git diff with validated commit SHA
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, false
+	}
+	return session.ParseUnifiedDiffDeltaSpans(stdout.String(), session.DefaultDeltaLineMargin), true
+}
+
+func formatPriorTriageCalibrationForSystemPrompt(ledger *session.QCLedger, effectiveRound int, redactor *redact.Redactor) string {
+	downgraded := triageDowngradedIssuesFromLedger(ledger, effectiveRound, redactor)
+	if len(downgraded) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, iss := range downgraded {
+		fmt.Fprintf(&b, "- [%s] %s", iss.ID, strings.TrimSpace(iss.Code))
+		if p := strings.TrimSpace(iss.Path); p != "" {
+			fmt.Fprintf(&b, " (%s)", p)
+		}
+		if r := strings.TrimSpace(iss.Reason); r != "" {
+			fmt.Fprintf(&b, " — triage ruling: %s", r)
+		}
+		b.WriteByte('\n')
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func (s *runState) qcRoundParams(containerQC *containerQCWorkspace, promptOverride string, conv qcRoundConvergence) qcRoundParams {
 	return qcRoundParams{
 		Round:               s.qcRound,
 		BoardConversation:   s.boardConversation,
@@ -526,8 +631,14 @@ func (s *runState) qcRoundParams(containerQC *containerQCWorkspace, promptOverri
 			s.lastQCHarness = harness
 			s.lastQCRetry = retry
 		},
-		PromptOverride: promptOverride,
-		PrevRoundSHA:   s.prevQCRoundSHA,
+		PromptOverride:         promptOverride,
+		PrevRoundSHA:           s.prevQCRoundSHA,
+		ConvergencePolicy:      conv.policy,
+		RelRound:               conv.relRound,
+		Frozen:                 conv.frozen,
+		DeltaSpans:             conv.deltaSpans,
+		MaxNonHostToolCalls:    conv.maxNonHostToolCalls,
+		PriorTriageCalibration: conv.priorTriageCalibration,
 		OnSessionOpened: func(sessionID string, _ harnessruntime.Capabilities) {
 			if sessionID != "" {
 				s.lastQCSessionID = sessionID

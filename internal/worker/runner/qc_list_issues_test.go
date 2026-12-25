@@ -45,7 +45,7 @@ func qcListWorkScript(prompts *[]string, listOutputs *[]string, listCall int) du
 				onTurn: func(prompt string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
 					*prompts = append(*prompts, prompt)
 					if call == listCall {
-						out, err := invokeRunnerHostTool(cfg, nibsession.ToolSofaQCListIssues, map[string]any{})
+						out, err := invokeRunnerHostTool(cfg, session.ToolSofaQCListIssues, map[string]any{})
 						if err != nil {
 							return harnessruntime.TurnSummary{}, err
 						}
@@ -69,7 +69,7 @@ func qcListProbeQCScript(prompts *[]string, listOutputs *[]string, resolveOnPass
 				cfg: cfg,
 				onTurn: func(prompt string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
 					*prompts = append(*prompts, prompt)
-					out, err := invokeRunnerHostTool(cfg, nibsession.ToolSofaQCListIssues, map[string]any{"status": "all"})
+					out, err := invokeRunnerHostTool(cfg, session.ToolSofaQCListIssues, map[string]any{"status": "all"})
 					if err != nil {
 						return harnessruntime.TurnSummary{}, err
 					}
@@ -128,14 +128,14 @@ func TestWorkerRunnerWorkSessionMountsQCListIssuesDuringRework(t *testing.T) {
 	require.Equal(t, runner.StatusSucceeded, outcome.Status)
 
 	require.Len(t, workPrompts, 2)
-	assert.Contains(t, workPrompts[1], nibsession.ToolSofaQCListIssues)
+	assert.Contains(t, workPrompts[1], session.ToolSofaQCListIssues)
 	require.Len(t, workLists, 1)
 	assert.Contains(t, workLists[0], `"open_count":1`)
 	assert.Contains(t, workLists[0], `"id":"QC-001"`)
 	assert.Contains(t, workLists[0], `"repair_hint":"`+repairHintText+`"`)
 
 	require.Len(t, qcLists, 2)
-	assert.Contains(t, qcPrompts[0], nibsession.ToolSofaQCListIssues)
+	assert.Contains(t, qcPrompts[0], session.ToolSofaQCListIssues)
 	assert.Contains(t, qcLists[0], `"open_count":0`)
 	assert.Contains(t, qcLists[1], `"open_count":1`)
 	assert.Contains(t, qcLists[1], `"repair_hint":"`+repairHintText+`"`)
@@ -283,14 +283,14 @@ func TestWorkerRunnerWorkWithoutQCLedgerOmitsQCListIssuesAndWatchdogHint(t *test
 			require.NoError(t, err)
 			require.Equal(t, runner.StatusSucceeded, out.Status, out.FailureReason)
 			require.True(t, workOpened)
-			_, hasTool := workCfg.ToolHandlers[nibsession.ToolSofaQCListIssues]
+			_, hasTool := workCfg.ToolHandlers[session.ToolSofaQCListIssues]
 			assert.False(t, hasTool, "a nil ledger must not advertise sofa_qc_list_issues")
-			assert.NotContains(t, workCfg.SystemPrompt, nibsession.ToolSofaQCListIssues)
+			assert.NotContains(t, workCfg.SystemPrompt, session.ToolSofaQCListIssues)
 			require.Len(t, payloads, 4)
 			warning, _ := payloads[3]["warning"].(string)
 			guidance, _ := payloads[3]["guidance"].(string)
 			assert.NotEmpty(t, warning)
-			assert.NotContains(t, warning+" "+guidance, nibsession.ToolSofaQCListIssues)
+			assert.NotContains(t, warning+" "+guidance, session.ToolSofaQCListIssues)
 		})
 	}
 }
@@ -318,7 +318,7 @@ func TestWorkerRunnerPostArbitrationGatekeeperRetryKeepsRepairHintsStripped(t *t
 				workSysPrompts = append(workSysPrompts, cfg.SystemPrompt)
 				var outputs []string
 				for _, args := range []map[string]any{{}, {"status": "all"}} {
-					out, err := invokeRunnerHostTool(cfg, nibsession.ToolSofaQCListIssues, args)
+					out, err := invokeRunnerHostTool(cfg, session.ToolSofaQCListIssues, args)
 					if err != nil {
 						return harnessruntime.TurnSummary{}, err
 					}
@@ -420,7 +420,7 @@ func TestWorkerRunnerRestoredArbitrationLedgerKeepsRepairHintsStripped(t *testin
 						workPrompts = append(workPrompts, prompt)
 						workSysPrompts = append(workSysPrompts, cfg.SystemPrompt)
 						for _, args := range []map[string]any{{}, {"status": "all"}} {
-							out, err := invokeRunnerHostTool(cfg, nibsession.ToolSofaQCListIssues, args)
+							out, err := invokeRunnerHostTool(cfg, session.ToolSofaQCListIssues, args)
 							if err != nil {
 								return harnessruntime.TurnSummary{}, err
 							}
@@ -498,7 +498,7 @@ func TestWorkerRunnerFreshQCListAllSuppressesSupersededRepairHints(t *testing.T)
 		return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
 			freshSystemPrompt = cfg.SystemPrompt
 			return &scriptedSession{id: "qc-fresh-list", cfg: cfg, onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
-				outBefore, err := invokeRunnerHostTool(cfg, nibsession.ToolSofaQCListIssues, map[string]any{"status": "all"})
+				outBefore, err := invokeRunnerHostTool(cfg, session.ToolSofaQCListIssues, map[string]any{"status": "all"})
 				if err != nil {
 					return harnessruntime.TurnSummary{}, err
 				}
@@ -515,7 +515,7 @@ func TestWorkerRunnerFreshQCListAllSuppressesSupersededRepairHints(t *testing.T)
 				}); err != nil {
 					return harnessruntime.TurnSummary{}, err
 				}
-				outAfter, err := invokeRunnerHostTool(cfg, nibsession.ToolSofaQCListIssues, map[string]any{"status": "all"})
+				outAfter, err := invokeRunnerHostTool(cfg, session.ToolSofaQCListIssues, map[string]any{"status": "all"})
 				if err != nil {
 					return harnessruntime.TurnSummary{}, err
 				}
@@ -582,13 +582,13 @@ func TestWorkQCListIssuesToolOmitsSnippetOnlySecret(t *testing.T) {
 	gates := nibsession.NewGateController(nibsession.GateControllerConfig{})
 	_, handlers := nibsession.WorkProtocolTools(gates, nibsession.WorkProtocolOptions{
 		HasCustomTerminate: true,
-		Ledger:             ledger,
+		ExtraTools:         session.QCListIssuesWorkExtraTools(ledger, false),
 	})
-	handler := handlers[nibsession.ToolSofaQCListIssues]
+	handler := handlers[session.ToolSofaQCListIssues]
 	require.NotNil(t, handler)
 	out, err := handler(context.Background(), harnessruntime.ToolInvocation{
 		ToolCallID:    "tc-work-list",
-		ToolName:      nibsession.ToolSofaQCListIssues,
+		ToolName:      session.ToolSofaQCListIssues,
 		ArgumentsJSON: []byte(`{"status":"all"}`),
 	})
 	require.NoError(t, err)

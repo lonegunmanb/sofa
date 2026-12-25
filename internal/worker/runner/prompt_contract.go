@@ -151,6 +151,10 @@ type qcRuntimeContractInput struct {
 	// QCReprosDir is the host qc-repros directory path (used in host mode to advertise the exact
 	// writable repro handoff path; container mode always uses /.sofa/qc-repros).
 	QCReprosDir string
+	// Frozen narrows the QC system prompt to verification-only mode for relRound > F.
+	Frozen bool
+	// PriorTriageCalibration injects prior revise_triage downgrade rulings into Round 2..F system prompts.
+	PriorTriageCalibration string
 }
 
 // buildWorkRuntimeContractPrompt renders the host-owned runtime environment and
@@ -499,11 +503,18 @@ func qcLedgerHasSupersededIssue(ledger *session.QCLedger) bool {
 	return false
 }
 
+// frozenQCAuditSystemPrompt is the narrowed lead instruction for frozen verification rounds (relRound > F).
+const frozenQCAuditSystemPrompt = "本轮为终局核销轮，仅执行已锁定的 /.sofa/qc-repros/* 验证旧单是否修复，并针对最新微补丁核查是否存在硬编码测试字面量作弊。"
+
 // buildQCSystemPrompt composes the full QC system prompt: the layout-aware lead
 // audit sentence followed by the host-owned read-only environment contract.
 func buildQCSystemPrompt(in qcRuntimeContractInput) string {
 	layout := newPromptPathLayoutWithQCRepros(in.SandboxRuntime, in.WorkingDir, in.QCReprosDir)
-	return appendPromptSection(qcAuditSystemPrompt(layout), buildQCRuntimeContractPrompt(in))
+	lead := qcAuditSystemPrompt(layout)
+	if in.Frozen {
+		lead = frozenQCAuditSystemPrompt
+	}
+	return appendPromptSection(lead, buildQCRuntimeContractPrompt(in))
 }
 
 // buildQCRuntimeContractPrompt renders the host-owned read-only audit environment
@@ -524,7 +535,7 @@ func buildQCRuntimeContractPrompt(in qcRuntimeContractInput) string {
 	}
 	b.WriteString("- Do not modify any workspace or artifact file and never run Git write commands. " +
 		"Use `git status` and `git diff` to inspect the delivered changes.\n")
-	if layout.qcReprosRoot != "" {
+	if !in.Frozen && layout.qcReprosRoot != "" {
 		fmt.Fprintf(&b, "- Whenever you write and run a temporary failing test or repro script to verify a blocker, save that minimal runnable repro file under `%s` (for example `%s/r<round>_<code>_test.go`, at most 32 KiB) and pass its relative filename in `repro_file` when calling `%s` or `%s`. Keep `%s` untouched.\n",
 			layout.qcReprosRoot, layout.qcReprosRoot, session.ToolSofaQCOpenIssues, session.ToolSofaQCUpdateIssueHint, layout.workingDir)
 	}
@@ -534,9 +545,11 @@ func buildQCRuntimeContractPrompt(in qcRuntimeContractInput) string {
 		b.WriteString(section)
 	}
 
-	if section := renderQCWritablePathsSection(in.WritablePaths); section != "" {
-		b.WriteString("\n")
-		b.WriteString(section)
+	if !in.Frozen {
+		if section := renderQCWritablePathsSection(in.WritablePaths); section != "" {
+			b.WriteString("\n")
+			b.WriteString(section)
+		}
 	}
 
 	if arts := sortedArtifacts(in.Artifacts); len(arts) > 0 {
@@ -552,12 +565,26 @@ func buildQCRuntimeContractPrompt(in qcRuntimeContractInput) string {
 		b.WriteByte('\n')
 	}
 
+	if !in.Frozen && strings.TrimSpace(in.PriorTriageCalibration) != "" {
+		b.WriteString("\n### Prior Triage Calibration Rulings\n")
+		b.WriteString("Previous `revise_triage` rulings downgraded the following issues as over-engineering or pedantic. ")
+		b.WriteString("Do NOT raise similar or rephrased findings as `blocker`; record them only as `nit` (or omit them):\n")
+		b.WriteString(strings.TrimSpace(in.PriorTriageCalibration))
+		b.WriteByte('\n')
+	}
+
 	b.WriteString("\n### QC protocol tools\n")
-	fmt.Fprintf(&b, "- Record every problem you find with `%s`. Every `blocker` issue REQUIRES a concrete `realistic_trigger`, a non-empty `repro_snippet` (minimal repro code/input, or a 1-line factual evidence string for non-code blockers; at most 800 bytes and 15 lines), and an actionable `repair_hint` (at most 1000 bytes) that MUST state (a) the verifiable closure condition (what behavior or invariant closes the issue), (b) one minimal viable fix without locking out equivalent or better implementations, and (c) a concise `Regression test:` block specifying concrete regression test case(s) (exact setup, input, boundary/interaction condition, and expected assertion) that the Worker MUST add to lock in the fix and prevent follow-up regressions; `nit`/`suggestion` issues do not require them.\n", session.ToolSofaQCOpenIssues)
-	fmt.Fprintf(&b, "- In Round 2+, when a `blocker` remains open, call `%s` to update its `repair_hint` with the exact per-issue residual gap and any needed `Regression test:` case(s) the Worker must close next round (it is rendered per-issue into the next Work prompt).\n", session.ToolSofaQCUpdateIssueHint)
-	fmt.Fprintf(&b, "- Re-check repaired problems with `%s`.\n", session.ToolSofaQCResolveIssues)
-	fmt.Fprintf(&b, "- You MUST call `%s` to end the round: `pass` requires zero open `blocker` issues (`nit`/`suggestion` issues may remain open); "+
-		"`revise` requires at least one open `blocker` issue with a concrete `realistic_trigger`.\n", session.ToolSofaQCSubmitVerdict)
+	if in.Frozen {
+		fmt.Fprintf(&b, "- Verify previously opened blockers against their locked repro files under `%s` and close fixed ones with `%s`.\n", layout.qcReprosRoot, session.ToolSofaQCResolveIssues)
+		fmt.Fprintf(&b, "- You may only record non-blocking `nit` or `suggestion` observations with `%s` (blockers are forbidden in frozen verification rounds).\n", session.ToolSofaQCOpenIssues)
+		fmt.Fprintf(&b, "- You MUST call `%s` to end the round: `pass` requires zero open `blocker` issues (`nit`/`suggestion` issues may remain open); `revise` requires at least one open `blocker` issue.\n", session.ToolSofaQCSubmitVerdict)
+	} else {
+		fmt.Fprintf(&b, "- Record every problem you find with `%s`. Every `blocker` issue REQUIRES a concrete `realistic_trigger`, a non-empty `repro_snippet` (minimal repro code/input, or a 1-line factual evidence string for non-code blockers; at most 800 bytes and 15 lines), and an actionable `repair_hint` (at most 1000 bytes) that MUST state (a) the verifiable closure condition (what behavior or invariant closes the issue), (b) one minimal viable fix without locking out equivalent or better implementations, and (c) a concise `Regression test:` block specifying concrete regression test case(s) (exact setup, input, boundary/interaction condition, and expected assertion) that the Worker MUST add to lock in the fix and prevent follow-up regressions; `nit`/`suggestion` issues do not require them.\n", session.ToolSofaQCOpenIssues)
+		fmt.Fprintf(&b, "- In Round 2+, when a `blocker` remains open, call `%s` to update its `repair_hint` with the exact per-issue residual gap and any needed `Regression test:` case(s) the Worker must close next round (it is rendered per-issue into the next Work prompt).\n", session.ToolSofaQCUpdateIssueHint)
+		fmt.Fprintf(&b, "- Re-check repaired problems with `%s`.\n", session.ToolSofaQCResolveIssues)
+		fmt.Fprintf(&b, "- You MUST call `%s` to end the round: `pass` requires zero open `blocker` issues (`nit`/`suggestion` issues may remain open); "+
+			"`revise` requires at least one open `blocker` issue with a concrete `realistic_trigger`.\n", session.ToolSofaQCSubmitVerdict)
+	}
 	if in.QCLedger != nil {
 		fmt.Fprintf(&b, "- Inspect the current QC issue ledger read-only with `%s` (`status` defaults to `open`; use `all` to include resolved issues).\n",
 			toolSofaQCListIssues)

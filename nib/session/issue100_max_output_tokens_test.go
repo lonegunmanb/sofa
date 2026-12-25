@@ -675,7 +675,7 @@ func TestIssue100_TurnPreemptContextHandoffRotatesBeforeNudge(t *testing.T) {
 }
 
 func TestIssue100_CrossPhaseRecovery(t *testing.T) {
-	t.Run("RunQCPhase", func(t *testing.T) {
+	t.Run("RunGenericPhase_QC", func(t *testing.T) {
 		ctx := context.Background()
 		sess := newIssue100Session("issue100-qc")
 		sess.turns = []issue100Turn{
@@ -684,9 +684,9 @@ func TestIssue100_CrossPhaseRecovery(t *testing.T) {
 			},
 			func(tctx context.Context, s *issue100Session, prompt string, _ func(runtime.Event)) (runtime.TurnSummary, error) {
 				assert.Contains(t, prompt, "read-only audit")
-				assert.Contains(t, prompt, ToolSofaQCSubmitVerdict)
+				assert.Contains(t, prompt, "sofa_qc_submit_verdict")
 				assert.NotContains(t, prompt, "oversized patches")
-				out := issue100CallHost(t, tctx, s.cfg, "tc-qc-verdict", ToolSofaQCSubmitVerdict, map[string]any{
+				out := issue100CallHost(t, tctx, s.cfg, "tc-qc-verdict", "sofa_qc_submit_verdict", map[string]any{
 					"decision": "pass",
 					"summary":  "audit completed after truncation recovery",
 				})
@@ -696,19 +696,29 @@ func TestIssue100_CrossPhaseRecovery(t *testing.T) {
 		}
 		opener := &issue100Opener{sessions: []*issue100Session{sess}}
 		var events []runtime.Event
-		criteria := map[string]string{"tests": "must pass"}
-		ledger := &qcListIssuesFakeLedger{criteria: criteria}
 
-		res, err := RunQCPhase(ctx, QCSessionConfig{
-			Opener:   opener,
-			Prompt:   "audit the change",
-			Criteria: criteria,
-			Ledger:   ledger,
-			OnEvent:  func(ev runtime.Event) { events = append(events, ev) },
+		res, err := RunGenericPhase(ctx, GenericPhaseConfig{
+			Opener:             opener,
+			Prompt:             "audit the change",
+			ReadOnly:           true,
+			IsQC:               true,
+			NativeTerminalTool: "sofa_qc_submit_verdict",
+			OnEvent:            func(ev runtime.Event) { events = append(events, ev) },
+			BuildProtocolTools: func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
+				specs := []runtime.HostToolSpec{{Name: "sofa_qc_submit_verdict", RequiresNonHostDrain: true}}
+				handlers := map[string]runtime.ToolHandler{
+					"sofa_qc_submit_verdict": gates.WrapHostTool("sofa_qc_submit_verdict", HostToolHandoff, "", func(_ context.Context, _ runtime.ToolInvocation) (runtime.ToolOutput, error) {
+						gates.CompleteRound(PhaseOutcome{Status: OutcomeQCCompleted, Summary: "audit completed after truncation recovery", Payload: "pass"})
+						return modelAcceptedJSON(map[string]any{"accepted": true}), nil
+					}),
+				}
+				gates.RegisterHostToolSpecs(specs)
+				return specs, handlers
+			},
 		})
 		require.NoError(t, err)
 		assert.Equal(t, OutcomeQCCompleted, res.Outcome.Status)
-		assert.Equal(t, "pass", res.Verdict.Decision)
+		assert.Equal(t, "pass", res.Outcome.Payload)
 		assert.Len(t, opener.opened, 1)
 		assert.Equal(t, 2, sess.promptCount())
 		warnings := issue100Warnings(events)
@@ -779,7 +789,7 @@ func TestIssue100_CrossPhaseRecovery(t *testing.T) {
 		assert.True(t, sawRecovery)
 	})
 
-	t.Run("RunWorkNegotiationTurn", func(t *testing.T) {
+	t.Run("RunGenericPhase_Negotiation", func(t *testing.T) {
 		ctx := context.Background()
 		sess := newIssue100Session("issue100-negotiation")
 		sess.turns = []issue100Turn{
@@ -787,11 +797,11 @@ func TestIssue100_CrossPhaseRecovery(t *testing.T) {
 				return runtime.TurnSummary{}, issue100TruncationError()
 			},
 			func(tctx context.Context, s *issue100Session, prompt string, _ func(runtime.Event)) (runtime.TurnSummary, error) {
-				assert.Contains(t, prompt, ToolSofaQCRespondReview)
+				assert.Contains(t, prompt, "sofa_qc_respond_review")
 				lower := strings.ToLower(prompt)
 				assert.NotContains(t, lower, "workspace")
 				assert.NotContains(t, lower, "patch")
-				out := issue100CallHost(t, tctx, s.cfg, "tc-negotiation", ToolSofaQCRespondReview, map[string]any{
+				out := issue100CallHost(t, tctx, s.cfg, "tc-negotiation", "sofa_qc_respond_review", map[string]any{
 					"decisions": []map[string]any{
 						{"issue_id": "QC-001", "action": "accept", "rationale": "failing test was fixed"},
 					},
@@ -801,21 +811,28 @@ func TestIssue100_CrossPhaseRecovery(t *testing.T) {
 			},
 		}
 		opener := &issue100Opener{sessions: []*issue100Session{sess}}
-		criteria := map[string]string{"tests": "must pass"}
-		issue := QCIssue{ID: "QC-001", Criterion: "tests", Severity: QCSeverityBlocker, Message: "failing test"}
-		ledger := &qcListIssuesFakeLedger{criteria: criteria, open: []QCIssue{issue}, all: []QCIssue{issue}}
 		var events []runtime.Event
 
-		res, err := RunWorkNegotiationTurn(ctx, WorkNegotiationConfig{
-			Opener:           opener,
-			Prompt:           "negotiate QC-001",
-			Ledger:           ledger,
-			PendingIssueIDs:  []string{"QC-001"},
-			NegotiationRound: 1,
-			OnEvent:          func(ev runtime.Event) { events = append(events, ev) },
+		res, err := RunGenericPhase(ctx, GenericPhaseConfig{
+			Opener:             opener,
+			Prompt:             "negotiate QC-001",
+			NegotiationOnly:    true,
+			NativeTerminalTool: "sofa_qc_respond_review",
+			OnEvent:            func(ev runtime.Event) { events = append(events, ev) },
+			BuildProtocolTools: func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
+				specs := []runtime.HostToolSpec{{Name: "sofa_qc_respond_review", RequiresNonHostDrain: true}}
+				handlers := map[string]runtime.ToolHandler{
+					"sofa_qc_respond_review": gates.WrapHostTool("sofa_qc_respond_review", HostToolNegotiation, "", func(_ context.Context, _ runtime.ToolInvocation) (runtime.ToolOutput, error) {
+						gates.CompleteRound(PhaseOutcome{Status: OutcomeSucceeded, Summary: "accepted"})
+						return modelAcceptedJSON(map[string]any{"accepted": true}), nil
+					}),
+				}
+				gates.RegisterHostToolSpecs(specs)
+				return specs, handlers
+			},
 		})
 		require.NoError(t, err)
-		assert.Equal(t, []string{"QC-001"}, res.AcceptedIDs)
+		assert.Equal(t, OutcomeSucceeded, res.Outcome.Status)
 		assert.Len(t, opener.opened, 1)
 		assert.Equal(t, 2, sess.promptCount())
 		warnings := issue100Warnings(events)

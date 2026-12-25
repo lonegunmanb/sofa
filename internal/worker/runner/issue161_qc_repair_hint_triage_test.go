@@ -17,7 +17,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/session"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/lonegunmanb/sofa/nib/redact"
-	nibsession "github.com/lonegunmanb/sofa/nib/session"
 )
 
 func TestBuildReviseTriagePrompt_RepairHintWritablePathsAndRule(t *testing.T) {
@@ -623,20 +622,20 @@ func TestReviseTriagePhase_RetainedHostQCBlockerStaysInScopeAfterCloneRotation(t
 	require.NoError(t, err)
 	ledger.SetCurrentRound(1)
 	st.qcLedger = ledger
-	gates := nibsession.NewGateController(nibsession.GateControllerConfig{})
-	_, handlers := nibsession.QCProtocolToolsWithOptions(gates, ledger, nibsession.QCProtocolOptions{
+	gates := session.NewGateController(session.GateControllerConfig{})
+	_, handlers := session.QCProtocolToolsWithOptions(gates, ledger, session.QCProtocolOptions{
 		WritablePaths: worker.WritablePaths,
 		WorkspaceRoot: roundOneWorkspace,
 		ArtifactsRoot: roundOneArtifacts,
 	})
 	sourcePath := filepath.ToSlash(filepath.Join(roundOneWorkspace, "internal", "session", secret, "x.go")) + ":42"
 	artifactPath := filepath.ToSlash(filepath.Join(roundOneArtifacts, "summary-"+secret+".md"))
-	inputs := []nibsession.QCIssueInput{
+	inputs := []session.QCIssueInput{
 		{
 			Criterion:        "quality",
 			Code:             "BUG",
 			Message:          "validation bug in " + sourcePath,
-			Severity:         nibsession.QCSeverityBlocker,
+			Severity:         session.QCSeverityBlocker,
 			Path:             sourcePath,
 			RealisticTrigger: "caller triggers " + secret,
 			ReproSnippet:     `validate("` + secret + `", nil)`,
@@ -646,7 +645,7 @@ func TestReviseTriagePhase_RetainedHostQCBlockerStaysInScopeAfterCloneRotation(t
 			Criterion:        "quality",
 			Code:             "ARTIFACT_BUG",
 			Message:          "required artifact missing section",
-			Severity:         nibsession.QCSeverityBlocker,
+			Severity:         session.QCSeverityBlocker,
 			Path:             artifactPath,
 			RealisticTrigger: "gatekeeper reads the summary artifact",
 			ReproSnippet:     "cat " + artifactPath,
@@ -655,8 +654,8 @@ func TestReviseTriagePhase_RetainedHostQCBlockerStaysInScopeAfterCloneRotation(t
 	}
 	raw, err := json.Marshal(map[string]any{"issues": inputs})
 	require.NoError(t, err)
-	openOut, err := handlers[nibsession.ToolSofaQCOpenIssues](context.Background(), harnessruntime.ToolInvocation{
-		ToolCallID: "qc-009-open", ToolName: nibsession.ToolSofaQCOpenIssues, ArgumentsJSON: raw,
+	openOut, err := handlers[session.ToolSofaQCOpenIssues](context.Background(), harnessruntime.ToolInvocation{
+		ToolCallID: "qc-009-open", ToolName: session.ToolSofaQCOpenIssues, ArgumentsJSON: raw,
 	})
 	require.NoError(t, err)
 	require.Equal(t, harnessruntime.HostToolResultSuccess, openOut.ResultType)
@@ -677,8 +676,8 @@ func TestReviseTriagePhase_RetainedHostQCBlockerStaysInScopeAfterCloneRotation(t
 			"repair_hint": "Round 2 residual gap for " + id + ": close the defect and add a regression test.",
 		})
 		require.NoError(t, marshalErr)
-		updateOut, callErr := handlers[nibsession.ToolSofaQCUpdateIssueHint](context.Background(), harnessruntime.ToolInvocation{
-			ToolCallID: "qc-009-update-" + id, ToolName: nibsession.ToolSofaQCUpdateIssueHint, ArgumentsJSON: updateRaw,
+		updateOut, callErr := handlers[session.ToolSofaQCUpdateIssueHint](context.Background(), harnessruntime.ToolInvocation{
+			ToolCallID: "qc-009-update-" + id, ToolName: session.ToolSofaQCUpdateIssueHint, ArgumentsJSON: updateRaw,
 		})
 		require.NoError(t, callErr)
 		require.Equal(t, harnessruntime.HostToolResultSuccess, updateOut.ResultType)

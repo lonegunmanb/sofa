@@ -788,6 +788,19 @@ type qcRoundParams struct {
 	// PrevRoundSHA is the commit SHA audited in the previous QC round, used in Round 2+ prompts
 	// to scope incremental regression review to git diff <prev_round_sha>..HEAD.
 	PrevRoundSHA string
+	// ConvergencePolicy is the N-round convergence schedule resolved from Worker.QC.
+	ConvergencePolicy session.ConvergencePolicy
+	// RelRound is the 1-based relative effective round (max(1, effectiveRound - FreezeBaselineRound)).
+	RelRound int
+	// Frozen indicates a frozen verification round (RelRound > F).
+	Frozen bool
+	// DeltaSpans holds the parsed unified diff line spans for incremental Round 2..F.
+	DeltaSpans *session.UnifiedDiffDeltaSpans
+	// MaxNonHostToolCalls caps admitted non-host tool calls for this QC session (0 = uncapped).
+	MaxNonHostToolCalls int
+	// PriorTriageCalibration holds prior revise_triage downgrade rulings injected into the
+	// Round 2..F QC system prompt.
+	PriorTriageCalibration string
 	// OnSessionOpened persists a replacement session ID before the phase returns.
 	OnSessionOpened func(string, harnessruntime.Capabilities)
 }
@@ -834,7 +847,7 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 	if p.OnSessionConfig != nil {
 		p.OnSessionConfig(qcBaseSession)
 	}
-	qcPrompt := buildQCPromptWithPrevSHA(SecretRedactorFromContext(ctx), req.QCPrompt, p.Round, p.Criteria, p.Ledger, p.PrevRoundSHA)
+	qcPrompt := buildQCPromptForRound(SecretRedactorFromContext(ctx), req.QCPrompt, p)
 	if strings.TrimSpace(p.PromptOverride) != "" {
 		qcPrompt = p.PromptOverride
 	}
@@ -1576,6 +1589,64 @@ func formatRecoveredQCPromptWithReprosRoot(ledger *session.QCLedger, stripRepair
 		Summary:  "Unresolved blocker issues were recovered from a previous epoch.",
 	}, open, qcReprosRoot)
 	return appendPromptSection(base, formatQCLedgerHistoryForPrompt(ledger, stripRepairHints))
+}
+
+func qcDeltaLineSet(spans *session.UnifiedDiffDeltaSpans) session.DeltaLineSet {
+	if spans == nil {
+		return nil
+	}
+	return spans
+}
+
+func buildQCPromptForRound(redactor *redact.Redactor, explicit string, p qcRoundParams) string {
+	if p.Frozen {
+		return buildFrozenQCPrompt(p.Round, p.Ledger, qcReprosPromptRootFor(p.QCSandbox.Runtime, p.QCReprosDir))
+	}
+	base := buildQCPromptWithPrevSHA(redactor, explicit, p.Round, p.Criteria, p.Ledger, p.PrevRoundSHA)
+	if p.RelRound < 2 {
+		return base
+	}
+	var extra strings.Builder
+	limit, limited := p.ConvergencePolicy.QuotaForRelRound(p.RelRound)
+	if limited {
+		fmt.Fprintf(&extra, "## Round %d Incremental Convergence Budget\n", p.RelRound)
+		fmt.Fprintf(&extra, "- Remaining new `blocker` quota for this round: %d (any blocker beyond this quota is automatically downgraded to `nit`).\n", limit)
+		extra.WriteString("- Every new `blocker` MUST include `anchor_line` (1-based line number) falling inside the changed diff spans below; any blocker outside these spans is automatically downgraded to `nit`.\n")
+	}
+	if p.DeltaSpans != nil && !p.DeltaSpans.IsEmpty() {
+		extra.WriteString("\n### Allowed Delta Diff Spans (`git diff -U0 prev..HEAD` ±10 lines)\n")
+		extra.WriteString(p.DeltaSpans.FormatSummary())
+		extra.WriteByte('\n')
+	}
+	return appendPromptSection(base, strings.TrimSpace(extra.String()))
+}
+
+func buildFrozenQCPrompt(round int, ledger *session.QCLedger, qcReprosRoot string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "QC Audit Round %d (Frozen Verification Round)\n\n", round)
+	b.WriteString(frozenQCAuditSystemPrompt)
+	b.WriteString("\n\n")
+	if ledger != nil {
+		open := ledger.OpenBlockerIssuesSnapshot()
+		if len(open) > 0 {
+			b.WriteString("Open blockers to verify and resolve:\n")
+			for _, iss := range open {
+				fmt.Fprintf(&b, "- %s [%s/%s]: %s", iss.ID, iss.Criterion, iss.Code, iss.Message)
+				if iss.ReproFile != "" {
+					fmt.Fprintf(&b, " — locked repro_file: %s", formatQCReproFilePath(qcReprosRoot, iss.ReproFile))
+				}
+				if iss.RepairHint != "" {
+					fmt.Fprintf(&b, " — repair_hint: %s", iss.RepairHint)
+				}
+				b.WriteByte('\n')
+			}
+		} else {
+			b.WriteString("No open blockers remain in the ledger.\n")
+		}
+	}
+	fmt.Fprintf(&b, "\nRun each locked repro file, resolve every passing blocker via `%s`, and finish by calling `%s` (`pass` when 0 open blockers remain; `revise` if any open blocker still fails).",
+		session.ToolSofaQCResolveIssues, session.ToolSofaQCSubmitVerdict)
+	return strings.TrimSpace(b.String())
 }
 
 func buildQCPrompt(redactor *redact.Redactor, explicit string, round int, criteria map[string]string, ledger *session.QCLedger) string {

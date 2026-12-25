@@ -152,14 +152,14 @@ func TestRunWorkPhaseReturnsResultWhenCloseBlocks(t *testing.T) {
 	assert.Less(t, elapsed, 500*time.Millisecond, "RunWorkPhase must not block on a wedged session close")
 }
 
-func TestRunQCPhaseReturnsVerdictWhenCloseBlocks(t *testing.T) {
+func TestRunGenericPhaseReturnsOutcomeWhenCloseBlocks(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)
 
 	sess := newCloseTestSession("qc-blocked")
 	sess.closeFn = func(context.Context) error { <-release; return nil }
 	sess.turnFn = func(ctx context.Context, cfg runtime.SessionConfig) (runtime.TurnSummary, error) {
-		out := invokeHostTool(t, cfg, ToolSofaQCSubmitVerdict, map[string]any{
+		out := invokeHostTool(t, cfg, "test_submit_verdict", map[string]any{
 			"decision": "pass",
 			"summary":  "no issues found",
 		})
@@ -169,21 +169,34 @@ func TestRunQCPhaseReturnsVerdictWhenCloseBlocks(t *testing.T) {
 
 	rec := &closeEventRecorder{}
 	start := time.Now()
-	res, err := RunQCPhase(context.Background(), QCSessionConfig{
+	res, err := RunGenericPhase(context.Background(), GenericPhaseConfig{
 		Opener:              &closeTestOpener{sess: sess},
 		Prompt:              "audit the change",
-		Criteria:            map[string]string{"tests": "all tests pass"},
 		SessionCloseTimeout: 50 * time.Millisecond,
 		OnEvent:             rec.onEvent,
 		SessionRole:         "qc",
 		Round:               2,
 		Model:               "qc-model",
+		ReadOnly:            true,
+		IsQC:                true,
+		NativeTerminalTool:  "test_submit_verdict",
+		BuildProtocolTools: func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
+			specs := []runtime.HostToolSpec{{Name: "test_submit_verdict", RequiresNonHostDrain: true}}
+			handlers := map[string]runtime.ToolHandler{
+				"test_submit_verdict": gates.WrapHostTool("test_submit_verdict", HostToolHandoff, "", func(_ context.Context, _ runtime.ToolInvocation) (runtime.ToolOutput, error) {
+					gates.CompleteRound(PhaseOutcome{Status: OutcomeQCCompleted, Summary: "no issues found", Payload: "pass"})
+					return modelAcceptedJSON(map[string]any{"accepted": true}), nil
+				}),
+			}
+			gates.RegisterHostToolSpecs(specs)
+			return specs, handlers
+		},
 	})
 	elapsed := time.Since(start)
 
-	require.NoError(t, err, "a blocked close must never turn a successful QC phase into an error")
+	require.NoError(t, err, "a blocked close must never turn a successful generic phase into an error")
 	assert.Equal(t, "qc-blocked", res.SessionID)
-	assert.Equal(t, "pass", res.Verdict.Decision)
+	assert.Equal(t, "pass", res.Outcome.Payload)
 
 	warns := rec.warnings()
 	require.Len(t, warns, 1, "a timed-out close must emit exactly one warning")
@@ -191,7 +204,7 @@ func TestRunQCPhaseReturnsVerdictWhenCloseBlocks(t *testing.T) {
 	assert.Equal(t, "qc", warns[0].SessionRole)
 	assert.Equal(t, 2, warns[0].Round)
 	assert.Equal(t, "qc-model", warns[0].Model)
-	assert.Less(t, elapsed, 500*time.Millisecond, "RunQCPhase must not block on a wedged session close")
+	assert.Less(t, elapsed, 500*time.Millisecond, "RunGenericPhase must not block on a wedged session close")
 }
 
 func TestRunWorkPhaseDefaultCloseTimeoutIsTenSeconds(t *testing.T) {
@@ -376,11 +389,11 @@ func TestRunWorkPhaseCloseErrorEmitsSingleWarningAndKeepsResult(t *testing.T) {
 	assert.Equal(t, "model-z", warns[0].Model)
 }
 
-func TestRunQCPhaseCloseErrorKeepsVerdict(t *testing.T) {
+func TestRunGenericPhaseCloseErrorKeepsOutcome(t *testing.T) {
 	sess := newCloseTestSession("qc-close-error")
 	sess.closeFn = func(context.Context) error { return errors.New("disconnect failed") }
 	sess.turnFn = func(ctx context.Context, cfg runtime.SessionConfig) (runtime.TurnSummary, error) {
-		require.Equal(t, runtime.HostToolResultSuccess, invokeHostTool(t, cfg, ToolSofaQCSubmitVerdict, map[string]any{
+		require.Equal(t, runtime.HostToolResultSuccess, invokeHostTool(t, cfg, "test_submit_verdict", map[string]any{
 			"decision": "pass",
 			"summary":  "clean",
 		}).ResultType)
@@ -388,56 +401,28 @@ func TestRunQCPhaseCloseErrorKeepsVerdict(t *testing.T) {
 	}
 
 	rec := &closeEventRecorder{}
-	res, err := RunQCPhase(context.Background(), QCSessionConfig{
-		Opener:   &closeTestOpener{sess: sess},
-		Prompt:   "audit",
-		Criteria: map[string]string{"tests": "all tests pass"},
-		OnEvent:  rec.onEvent,
+	res, err := RunGenericPhase(context.Background(), GenericPhaseConfig{
+		Opener:             &closeTestOpener{sess: sess},
+		Prompt:             "audit",
+		OnEvent:            rec.onEvent,
+		ReadOnly:           true,
+		IsQC:               true,
+		NativeTerminalTool: "test_submit_verdict",
+		BuildProtocolTools: func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
+			specs := []runtime.HostToolSpec{{Name: "test_submit_verdict", RequiresNonHostDrain: true}}
+			handlers := map[string]runtime.ToolHandler{
+				"test_submit_verdict": gates.WrapHostTool("test_submit_verdict", HostToolHandoff, "", func(_ context.Context, _ runtime.ToolInvocation) (runtime.ToolOutput, error) {
+					gates.CompleteRound(PhaseOutcome{Status: OutcomeQCCompleted, Summary: "clean", Payload: "pass"})
+					return modelAcceptedJSON(map[string]any{"accepted": true}), nil
+				}),
+			}
+			gates.RegisterHostToolSpecs(specs)
+			return specs, handlers
+		},
 	})
 
 	require.NoError(t, err)
-	assert.Equal(t, "pass", res.Verdict.Decision)
+	assert.Equal(t, "pass", res.Outcome.Payload)
 	require.Len(t, rec.warnings(), 1)
 	assert.Contains(t, rec.warnings()[0].Text, "session close failed")
-}
-
-// closeTestQCLedger is the minimal ledger used by RunQCPhase tests that omit an
-// explicit QCSessionConfig.Ledger.
-type closeTestQCLedger struct{}
-
-func (closeTestQCLedger) Criteria() map[string]string { return nil }
-func (closeTestQCLedger) SetCurrentRound(int)         {}
-func (closeTestQCLedger) OpenIssues([]QCIssueInput) ([]QCIssue, error) {
-	return nil, nil
-}
-func (closeTestQCLedger) UpdateIssueHint(string, string) (QCIssue, error) {
-	return QCIssue{}, nil
-}
-func (closeTestQCLedger) ResolveIssues([]string, string) ([]QCIssue, error) {
-	return nil, nil
-}
-func (closeTestQCLedger) SubmitVerdict(decision, summary string) (QCVerdict, error) {
-	switch decision {
-	case "pass":
-	case "revise":
-		return QCVerdict{}, errors.New("cannot submit revise verdict with 0 open blocker issues")
-	default:
-		return QCVerdict{}, errors.New(`decision must be "pass" or "revise"`)
-	}
-	return QCVerdict{Decision: decision, Summary: summary}, nil
-}
-func (closeTestQCLedger) OpenIssuesSnapshot() []QCIssue        { return nil }
-func (closeTestQCLedger) OpenBlockerIssuesSnapshot() []QCIssue { return nil }
-func (closeTestQCLedger) AllIssues() []QCIssue                 { return nil }
-func (closeTestQCLedger) DowngradeIssue(string, string) (QCIssue, error) {
-	return QCIssue{}, nil
-}
-func (closeTestQCLedger) AppendNegotiation(string, QCNegotiationEntry) error { return nil }
-func (closeTestQCLedger) Snapshot() ([]byte, error)                          { return nil, nil }
-func (closeTestQCLedger) Restore([]byte) error                               { return nil }
-
-func init() {
-	RegisterQCLedgerFactory(func(map[string]string) (QCLedger, error) {
-		return closeTestQCLedger{}, nil
-	})
 }

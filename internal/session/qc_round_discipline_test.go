@@ -10,7 +10,6 @@ import (
 
 	internalsession "github.com/lonegunmanb/sofa/internal/session"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
-	nibsession "github.com/lonegunmanb/sofa/nib/session"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -28,11 +27,11 @@ func TestQCLedger_ReproFileLockAndOpenedRound(t *testing.T) {
 		require.NoError(t, err)
 		ledger.SetCurrentRound(1)
 
-		opened, err := ledger.OpenIssues([]nibsession.QCIssueInput{{
+		opened, err := ledger.OpenIssues([]internalsession.QCIssueInput{{
 			Criterion:        "correctness",
 			Code:             "NIL_BUG",
 			Message:          "nil deref",
-			Severity:         nibsession.QCSeverityBlocker,
+			Severity:         internalsession.QCSeverityBlocker,
 			RealisticTrigger: "caller passes nil",
 			ReproSnippet:     "Handle(nil)",
 			RepairHint:       hint1,
@@ -63,8 +62,8 @@ func TestQCLedger_ReproFileLockAndOpenedRound(t *testing.T) {
 		_, err = ledger.UpdateIssueHintWithReproFile("QC-001", hint2, "r2_new_edge_test.go")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "locked")
-		assert.Contains(t, err.Error(), nibsession.ToolSofaQCResolveIssues)
-		assert.Contains(t, err.Error(), nibsession.ToolSofaQCOpenIssues)
+		assert.Contains(t, err.Error(), internalsession.ToolSofaQCResolveIssues)
+		assert.Contains(t, err.Error(), internalsession.ToolSofaQCOpenIssues)
 
 		// Failed swap must leave RepairHint, ReproFile, and NegotiationHistory unchanged.
 		snap := ledger.OpenIssuesSnapshot()
@@ -79,11 +78,11 @@ func TestQCLedger_ReproFileLockAndOpenedRound(t *testing.T) {
 		require.NoError(t, err)
 		ledger.SetCurrentRound(1)
 
-		_, err = ledger.OpenIssues([]nibsession.QCIssueInput{{
+		_, err = ledger.OpenIssues([]internalsession.QCIssueInput{{
 			Criterion:        "correctness",
 			Code:             "EMPTY_REPRO",
 			Message:          "missing check",
-			Severity:         nibsession.QCSeverityBlocker,
+			Severity:         internalsession.QCSeverityBlocker,
 			RealisticTrigger: "caller passes bad arg",
 			ReproSnippet:     "Run(bad)",
 			RepairHint:       hint1,
@@ -107,11 +106,11 @@ func TestQCLedger_ReproFileLockAndOpenedRound(t *testing.T) {
 		ledger, err := internalsession.NewQCLedger(map[string]string{"correctness": "must work"})
 		require.NoError(t, err)
 		ledger.SetCurrentRound(1)
-		_, err = ledger.OpenIssues([]nibsession.QCIssueInput{{
+		_, err = ledger.OpenIssues([]internalsession.QCIssueInput{{
 			Criterion:        "correctness",
 			Code:             "R1_BUG",
 			Message:          "epoch 1 round 1 bug",
-			Severity:         nibsession.QCSeverityBlocker,
+			Severity:         internalsession.QCSeverityBlocker,
 			RealisticTrigger: "real caller",
 			ReproSnippet:     "Do()",
 			RepairHint:       hint1,
@@ -141,11 +140,11 @@ func TestQCLedger_ReproFileLockAndOpenedRound(t *testing.T) {
 
 		// Resumed Epoch Round 1 starts: new issue stamps cumulative OpenedRound = 4 + 1 = 5.
 		restored.SetCurrentRound(1)
-		r5, err := restored.OpenIssues([]nibsession.QCIssueInput{{
+		r5, err := restored.OpenIssues([]internalsession.QCIssueInput{{
 			Criterion:        "correctness",
 			Code:             "R5_REGRESSION",
 			Message:          "new finding in resumed epoch round 1",
-			Severity:         nibsession.QCSeverityBlocker,
+			Severity:         internalsession.QCSeverityBlocker,
 			RealisticTrigger: "real caller",
 			ReproSnippet:     "DoNew()",
 			RepairHint:       hint2,
@@ -191,8 +190,8 @@ func TestQCRoundDiscipline_Adversarial(t *testing.T) {
 		ledger, err := internalsession.NewQCLedger(map[string]string{"correctness": "must work"})
 		require.NoError(t, err)
 		ledger.SetCurrentRound(1)
-		gates := nibsession.NewGateController(nibsession.GateControllerConfig{})
-		_, handlers := nibsession.QCProtocolToolsWithOptions(gates, ledger, nibsession.QCProtocolOptions{
+		gates := internalsession.NewGateController(internalsession.GateControllerConfig{})
+		_, handlers := internalsession.QCProtocolToolsWithOptions(gates, ledger, internalsession.QCProtocolOptions{
 			QCReprosDir: reproDir,
 		})
 
@@ -203,7 +202,7 @@ func TestQCRoundDiscipline_Adversarial(t *testing.T) {
 				"repro_snippet": "F()", "repair_hint": hintA, "repro_file": "locked_test.go",
 			}},
 		})
-		out, err := handlers[nibsession.ToolSofaQCOpenIssues](context.Background(), harnessruntime.ToolInvocation{ArgumentsJSON: openRaw})
+		out, err := handlers[internalsession.ToolSofaQCOpenIssues](context.Background(), harnessruntime.ToolInvocation{ArgumentsJSON: openRaw})
 		require.NoError(t, err)
 		assert.Contains(t, out.TextResultForLLM, `"accepted":true`)
 
@@ -215,7 +214,7 @@ func TestQCRoundDiscipline_Adversarial(t *testing.T) {
 				swapRaw, _ := json.Marshal(map[string]any{
 					"issue_id": "QC-001", "repair_hint": hintB, "repro_file": "swap_test.go",
 				})
-				res, _ := handlers[nibsession.ToolSofaQCUpdateIssueHint](context.Background(), harnessruntime.ToolInvocation{ArgumentsJSON: swapRaw})
+				res, _ := handlers[internalsession.ToolSofaQCUpdateIssueHint](context.Background(), harnessruntime.ToolInvocation{ArgumentsJSON: swapRaw})
 				assert.Contains(t, res.TextResultForLLM, `"accepted":false`)
 			}()
 			go func() {
@@ -223,7 +222,7 @@ func TestQCRoundDiscipline_Adversarial(t *testing.T) {
 				sameRaw, _ := json.Marshal(map[string]any{
 					"issue_id": "QC-001", "repair_hint": hintA, "repro_file": "locked_test.go",
 				})
-				_, _ = handlers[nibsession.ToolSofaQCUpdateIssueHint](context.Background(), harnessruntime.ToolInvocation{ArgumentsJSON: sameRaw})
+				_, _ = handlers[internalsession.ToolSofaQCUpdateIssueHint](context.Background(), harnessruntime.ToolInvocation{ArgumentsJSON: sameRaw})
 			}()
 			go func() {
 				defer wg.Done()
@@ -242,15 +241,15 @@ func TestQCRoundDiscipline_Adversarial(t *testing.T) {
 		ledger, err := internalsession.NewQCLedger(map[string]string{"correctness": "must work"})
 		require.NoError(t, err)
 		ledger.SetCurrentRound(1)
-		_, err = ledger.OpenIssues([]nibsession.QCIssueInput{
+		_, err = ledger.OpenIssues([]internalsession.QCIssueInput{
 			{
 				Criterion: "correctness", Code: "A", Message: "locked",
-				Severity: nibsession.QCSeverityBlocker, RealisticTrigger: "real",
+				Severity: internalsession.QCSeverityBlocker, RealisticTrigger: "real",
 				ReproSnippet: "A()", RepairHint: hintA, ReproFile: "a_test.go",
 			},
 			{
 				Criterion: "correctness", Code: "B", Message: "unlocked",
-				Severity: nibsession.QCSeverityBlocker, RealisticTrigger: "real",
+				Severity: internalsession.QCSeverityBlocker, RealisticTrigger: "real",
 				ReproSnippet: "B()", RepairHint: hintA,
 			},
 		})
@@ -297,19 +296,19 @@ func TestQCRoundDiscipline_Adversarial(t *testing.T) {
 		ledger, err := internalsession.NewQCLedger(map[string]string{"correctness": "must work"})
 		require.NoError(t, err)
 		ledger.SetCurrentRound(1)
-		gates := nibsession.NewGateController(nibsession.GateControllerConfig{})
-		_, handlers := nibsession.QCProtocolToolsWithOptions(gates, ledger, nibsession.QCProtocolOptions{
+		gates := internalsession.NewGateController(internalsession.GateControllerConfig{})
+		_, handlers := internalsession.QCProtocolToolsWithOptions(gates, ledger, internalsession.QCProtocolOptions{
 			QCReprosDir: reproDir,
 		})
 
 		openRaw := []byte(`{"issues":[{"criterion":"correctness","code":"WIRE","message":"wire bug","severity":"blocker","realistic_trigger":"real","repro_snippet":"Run()","repair_hint":"` + hintA + `","repro_file":"orig_test.go"}]}`)
-		out, err := handlers[nibsession.ToolSofaQCOpenIssues](context.Background(), harnessruntime.ToolInvocation{ArgumentsJSON: openRaw})
+		out, err := handlers[internalsession.ToolSofaQCOpenIssues](context.Background(), harnessruntime.ToolInvocation{ArgumentsJSON: openRaw})
 		require.NoError(t, err)
 		assert.Contains(t, out.TextResultForLLM, `"accepted":true`)
 
 		// Whitespace-padded issue_id and swapped repro_file must be rejected at tool boundary.
 		swapRaw := []byte(`{"issue_id":" QC-001 ","repair_hint":"` + hintB + `","repro_file":" new_test.go "}`)
-		out, err = handlers[nibsession.ToolSofaQCUpdateIssueHint](context.Background(), harnessruntime.ToolInvocation{ArgumentsJSON: swapRaw})
+		out, err = handlers[internalsession.ToolSofaQCUpdateIssueHint](context.Background(), harnessruntime.ToolInvocation{ArgumentsJSON: swapRaw})
 		require.NoError(t, err)
 		assert.Contains(t, out.TextResultForLLM, `"accepted":false`)
 		assert.Contains(t, out.TextResultForLLM, "locked")
@@ -318,7 +317,7 @@ func TestQCRoundDiscipline_Adversarial(t *testing.T) {
 
 		// Repeating identical repro_file with whitespace trimming succeeds.
 		sameRaw := []byte(`{"issue_id":" QC-001 ","repair_hint":"` + hintB + `","repro_file":" orig_test.go "}`)
-		out, err = handlers[nibsession.ToolSofaQCUpdateIssueHint](context.Background(), harnessruntime.ToolInvocation{ArgumentsJSON: sameRaw})
+		out, err = handlers[internalsession.ToolSofaQCUpdateIssueHint](context.Background(), harnessruntime.ToolInvocation{ArgumentsJSON: sameRaw})
 		require.NoError(t, err)
 		assert.Contains(t, out.TextResultForLLM, `"accepted":true`)
 		assert.Equal(t, hintB, ledger.OpenIssuesSnapshot()[0].RepairHint)

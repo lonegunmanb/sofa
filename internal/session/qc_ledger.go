@@ -11,77 +11,50 @@ import (
 	"sync"
 
 	"github.com/lonegunmanb/sofa/nib/blob"
-	nibsession "github.com/lonegunmanb/sofa/nib/session"
 )
 
-// QCSeverityBlocker is the QC issue severity for blocking findings.
-//
-// Deprecated: use nib/session.QCSeverityBlocker instead.
-const QCSeverityBlocker = nibsession.QCSeverityBlocker
-
-// QCSeverityNit is the QC issue severity for non-blocking minor findings.
-//
-// Deprecated: use nib/session.QCSeverityNit instead.
-const QCSeverityNit = nibsession.QCSeverityNit
-
-// QCSeveritySuggestion is the QC issue severity for non-blocking suggestions.
-//
-// Deprecated: use nib/session.QCSeveritySuggestion instead.
-const QCSeveritySuggestion = nibsession.QCSeveritySuggestion
-
-// QCSupersededByArbitrationReason is the resolution evidence recorded when arbitration archives
-// every open issue before a stateless fresh QC starts.
-const QCSupersededByArbitrationReason = "superseded_by_arbitration"
-
-// QCCanonicalArtifactsTarget is the root-independent canonical repair target for artifact issues.
-const QCCanonicalArtifactsTarget = nibsession.QCCanonicalArtifactsTarget
-
-// QCIssueInput is the caller-supplied shape of a QC issue.
-//
-// Deprecated: use nib/session.QCIssueInput instead.
-type QCIssueInput = nibsession.QCIssueInput
-
-// QCNegotiationEntry is one round of QC negotiation history.
-//
-// Deprecated: use nib/session.QCNegotiationEntry instead.
-type QCNegotiationEntry = nibsession.QCNegotiationEntry
-
-// QCIssue is a single tracked QC finding.
-//
-// Deprecated: use nib/session.QCIssue instead.
-type QCIssue = nibsession.QCIssue
-
-// QCVerdict is the overall QC verdict for a round.
-//
-// Deprecated: use nib/session.QCVerdict instead.
-type QCVerdict = nibsession.QCVerdict
-
 type qcLedgerSnapshot struct {
-	Criteria                  map[string]string `json:"criteria"`
-	CurrentRound              int               `json:"current_round,omitempty"`
-	PriorAuditRounds          int               `json:"prior_audit_rounds,omitempty"`
-	LastAuditedSHA            string            `json:"last_audited_sha,omitempty"`
-	NextSeq                   int               `json:"next_seq"`
-	History                   []QCIssue         `json:"history"`
-	ArbitrationExecuted       bool              `json:"arbitration_executed,omitempty"`
-	ArbitrationsUsed          int               `json:"arbitrations_used,omitempty"`
-	PendingFreshQC            bool              `json:"pending_fresh_qc,omitempty"`
-	ConsecutivePedanticRounds int               `json:"consecutive_pedantic_rounds,omitempty"`
-	QCCircuitBroken           bool              `json:"qc_circuit_broken,omitempty"`
-	QCReprosSnapshot          *blob.ObjectMeta  `json:"qc_repros_snapshot,omitempty"`
+	Criteria                      map[string]string `json:"criteria"`
+	CurrentRound                  int               `json:"current_round,omitempty"`
+	PriorAuditRounds              int               `json:"prior_audit_rounds,omitempty"`
+	FreezeBaselineRound           int               `json:"freeze_baseline_round,omitempty"`
+	LastGrantedWritablePathsCount int               `json:"last_granted_writable_paths_count,omitempty"`
+	LastHintUpdateEffectiveRound  int               `json:"last_hint_update_effective_round,omitempty"`
+	LastAuditedSHA                string            `json:"last_audited_sha,omitempty"`
+	NextSeq                       int               `json:"next_seq"`
+	History                       []QCIssue         `json:"history"`
+	ArbitrationExecuted           bool              `json:"arbitration_executed,omitempty"`
+	ArbitrationsUsed              int               `json:"arbitrations_used,omitempty"`
+	PendingFreshQC                bool              `json:"pending_fresh_qc,omitempty"`
+	ConsecutivePedanticRounds     int               `json:"consecutive_pedantic_rounds,omitempty"`
+	QCCircuitBroken               bool              `json:"qc_circuit_broken,omitempty"`
+	QCReprosSnapshot              *blob.ObjectMeta  `json:"qc_repros_snapshot,omitempty"`
+}
+
+// QCRoundGateConfig configures host-side convergence enforcement on QCLedger for a single QC round.
+type QCRoundGateConfig struct {
+	Policy        ConvergencePolicy
+	DeltaSpans    DeltaLineSet
+	WorkspaceRoot string
+	ArtifactsRoot string
+	Enforce       bool
 }
 
 // QCLedger is a thread-safe host-owned cross-round QC issue ledger.
 type QCLedger struct {
-	mu               sync.Mutex
-	criteria         map[string]string
-	nextSeq          int
-	history          []QCIssue
-	byID             map[string]int
-	openIDs          []string
-	currentRound     int
-	priorAuditRounds int
-	lastAuditedSHA   string
+	mu                            sync.Mutex
+	criteria                      map[string]string
+	nextSeq                       int
+	history                       []QCIssue
+	byID                          map[string]int
+	openIDs                       []string
+	currentRound                  int
+	priorAuditRounds              int
+	freezeBaselineRound           int
+	lastGrantedWritablePathsCount int
+	lastHintUpdateEffectiveRound  int
+	lastAuditedSHA                string
+	roundGate                     QCRoundGateConfig
 
 	arbitrationExecuted bool
 	arbitrationsUsed    int
@@ -158,6 +131,120 @@ func (l *QCLedger) effectiveOpenedRoundLocked() int {
 	return l.priorAuditRounds + l.currentRound
 }
 
+// EffectiveRound returns the cumulative audit round (priorAuditRounds + currentRound).
+func (l *QCLedger) EffectiveRound() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.effectiveOpenedRoundLocked()
+}
+
+// FreezeBaselineRound returns the persisted baseline round used to compute relative rounds.
+func (l *QCLedger) FreezeBaselineRound() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.freezeBaselineRound
+}
+
+// RelativeEffectiveRound returns max(1, effectiveRound - FreezeBaselineRound).
+func (l *QCLedger) RelativeEffectiveRound(effectiveRound int) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.relativeEffectiveRoundLocked(effectiveRound)
+}
+
+func (l *QCLedger) relativeEffectiveRoundLocked(effectiveRound int) int {
+	rel := effectiveRound - l.freezeBaselineRound
+	if rel < 1 {
+		return 1
+	}
+	return rel
+}
+
+// AdvanceFreezeBaselineForScopeExpansion shifts FreezeBaselineRound to max(0, currentEffectiveRound-1)
+// so newly granted writable_paths receive an incremental review window starting at relRound = 2.
+func (l *QCLedger) AdvanceFreezeBaselineForScopeExpansion(currentEffectiveRound int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if currentEffectiveRound <= 1 {
+		l.freezeBaselineRound = 0
+		return
+	}
+	l.freezeBaselineRound = currentEffectiveRound - 1
+}
+
+// LastGrantedWritablePathsCount returns the last observed count of operator-granted writable paths.
+func (l *QCLedger) LastGrantedWritablePathsCount() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.lastGrantedWritablePathsCount
+}
+
+// SetLastGrantedWritablePathsCount records the observed count of operator-granted writable paths.
+func (l *QCLedger) SetLastGrantedWritablePathsCount(count int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if count < 0 {
+		count = 0
+	}
+	l.lastGrantedWritablePathsCount = count
+}
+
+// SetRoundGate installs the per-round convergence policy and delta diff spans for host-side gating.
+func (l *QCLedger) SetRoundGate(cfg QCRoundGateConfig) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.roundGate = cfg
+}
+
+// ClearRoundGate disables per-round convergence gating on this ledger.
+func (l *QCLedger) ClearRoundGate() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.roundGate = QCRoundGateConfig{}
+}
+
+// CanUpdateIssueHint reports whether sofa_qc_update_issue_hint is permitted in the current round.
+// Rule A: returns false in frozen rounds (relRound > F).
+func (l *QCLedger) CanUpdateIssueHint() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.roundGate.Enforce {
+		return true
+	}
+	relRound := l.relativeEffectiveRoundLocked(l.effectiveOpenedRoundLocked())
+	return !l.roundGate.Policy.IsFrozenRelRound(relRound)
+}
+
+// HasNewBlockerOrHintUpdateInRound reports whether any blocker was opened OR any repair_hint
+// update occurred in effectiveRound.
+// HasNewBlockerOrHintUpdateInRound reports whether any blocker was opened OR any repair_hint
+// update occurred in effectiveRound. lastHintUpdateEffectiveRound is authoritative across epochs;
+// NegotiationHistory entries store per-epoch rounds and are only consulted when priorAuditRounds == 0
+// (legacy snapshots saved before lastHintUpdateEffectiveRound existed).
+func (l *QCLedger) HasNewBlockerOrHintUpdateInRound(effectiveRound int) bool {
+	if effectiveRound <= 0 {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.lastHintUpdateEffectiveRound == effectiveRound {
+		return true
+	}
+	for _, issue := range l.history {
+		if issue.OpenedRound == effectiveRound && issueSeverity(issue) == QCSeverityBlocker {
+			return true
+		}
+		if l.priorAuditRounds == 0 {
+			for _, entry := range issue.NegotiationHistory {
+				if entry.Action == "update_hint" && entry.Round == effectiveRound {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // LastAuditedSHA returns the commit SHA audited in the most recent completed QC round.
 func (l *QCLedger) LastAuditedSHA() string {
 	l.mu.Lock()
@@ -173,7 +260,105 @@ func (l *QCLedger) SetLastAuditedSHA(sha string) {
 	l.lastAuditedSHA = strings.TrimSpace(sha)
 }
 
+type openRoundGateState struct {
+	effectiveRound        int
+	relRound              int
+	enforced              bool
+	frozen                bool
+	quotaLimit            int
+	quotaLimited          bool
+	existingRoundBlockers int
+	batchAcceptedBlockers int
+	roots                 PathScopeRoots
+}
+
+type resolvedOpenIssue struct {
+	severity             string
+	autoDowngradedReason string
+}
+
+func (l *QCLedger) newOpenRoundGateStateLocked() openRoundGateState {
+	effectiveRound := l.effectiveOpenedRoundLocked()
+	relRound := l.relativeEffectiveRoundLocked(effectiveRound)
+	gs := openRoundGateState{
+		effectiveRound: effectiveRound,
+		relRound:       relRound,
+		enforced:       l.roundGate.Enforce,
+		roots: PathScopeRoots{
+			WorkspaceRoot: l.roundGate.WorkspaceRoot,
+			ArtifactsRoot: l.roundGate.ArtifactsRoot,
+		},
+	}
+	if !gs.enforced {
+		return gs
+	}
+	gs.frozen = l.roundGate.Policy.IsFrozenRelRound(relRound)
+	gs.quotaLimit, gs.quotaLimited = l.roundGate.Policy.QuotaForRelRound(relRound)
+	if gs.quotaLimited {
+		for _, issue := range l.history {
+			if issue.OpenedRound == effectiveRound && issueSeverity(issue) == QCSeverityBlocker {
+				gs.existingRoundBlockers++
+			}
+		}
+	}
+	return gs
+}
+
+func (l *QCLedger) resolveAndValidateOpenIssueLocked(i int, in QCIssueInput, gs *openRoundGateState) (resolvedOpenIssue, error) {
+	if _, ok := l.criteria[in.Criterion]; !ok {
+		return resolvedOpenIssue{}, fmt.Errorf("issues[%d]: unknown criterion %q (allowed: %s)", i, in.Criterion, strings.Join(l.sortedCriteriaKeysLocked(), ", "))
+	}
+	severity, err := normalizeQCSeverity(in.Severity)
+	if err != nil {
+		return resolvedOpenIssue{}, fmt.Errorf("issues[%d]: %w", i, err)
+	}
+	var downgradeReason string
+	if gs.enforced && severity == QCSeverityBlocker {
+		switch {
+		case gs.frozen:
+			severity = QCSeverityNit
+			downgradeReason = AutoDowngradeReasonFrozenRound
+		case gs.relRound >= 2 && l.roundGate.DeltaSpans != nil && !blockerWithinDeltaLocked(in, gs.roots, l.roundGate.DeltaSpans):
+			severity = QCSeverityNit
+			downgradeReason = AutoDowngradeReasonOutsideDeltaDiff
+		case gs.quotaLimited && gs.existingRoundBlockers+gs.batchAcceptedBlockers >= gs.quotaLimit:
+			severity = QCSeverityNit
+			downgradeReason = AutoDowngradeReasonRoundQuotaExceeded
+		default:
+			gs.batchAcceptedBlockers++
+		}
+	}
+	if err := validateOpenIssueFields(i, severity, in); err != nil {
+		return resolvedOpenIssue{}, err
+	}
+	return resolvedOpenIssue{severity: severity, autoDowngradedReason: downgradeReason}, nil
+}
+
+func validateOpenIssueFields(i int, severity string, in QCIssueInput) error {
+	if severity == QCSeverityBlocker && strings.TrimSpace(in.RealisticTrigger) == "" {
+		return fmt.Errorf("issues[%d]: realistic_trigger is required when severity is %q: describe the realistic production/caller path that triggers the defect, or use severity %q or %q for a non-blocking observation", i, QCSeverityBlocker, QCSeverityNit, QCSeveritySuggestion)
+	}
+	if err := validateQCIssueReproSnippet(i, severity, in.ReproSnippet); err != nil {
+		return err
+	}
+	if err := validateQCIssueRepairHint(i, severity, in.RepairHint); err != nil {
+		return err
+	}
+	if _, err := ValidateQCReproFileLexical(in.ReproFile); err != nil {
+		return fmt.Errorf("issues[%d]: %w", i, err)
+	}
+	if strings.TrimSpace(in.Code) == "" {
+		return fmt.Errorf("issues[%d]: code is required", i)
+	}
+	if strings.TrimSpace(in.Message) == "" {
+		return fmt.Errorf("issues[%d]: message is required", i)
+	}
+	return nil
+}
+
 // OpenIssues validates all inputs atomically, assigns sequential QC-001.. IDs, and records them.
+// When a round gate is active, Rules B/C/D silently downgrade disallowed blockers to nit with
+// AutoDowngradedReason set, skipping blocker-only validation for those entries.
 func (l *QCLedger) OpenIssues(inputs []QCIssueInput) ([]QCIssue, error) {
 	if len(inputs) == 0 {
 		return nil, fmt.Errorf("at least one issue is required")
@@ -187,54 +372,36 @@ func (l *QCLedger) OpenIssues(inputs []QCIssueInput) ([]QCIssue, error) {
 		return nil, fmt.Errorf("qc ledger has no configured criteria")
 	}
 
+	gs := l.newOpenRoundGateStateLocked()
+	resolved := make([]resolvedOpenIssue, len(inputs))
 	for i, in := range inputs {
-		if _, ok := l.criteria[in.Criterion]; !ok {
-			return nil, fmt.Errorf("issues[%d]: unknown criterion %q (allowed: %s)", i, in.Criterion, strings.Join(l.sortedCriteriaKeysLocked(), ", "))
-		}
-		severity, err := normalizeQCSeverity(in.Severity)
+		res, err := l.resolveAndValidateOpenIssueLocked(i, in, &gs)
 		if err != nil {
-			return nil, fmt.Errorf("issues[%d]: %w", i, err)
-		}
-		if severity == QCSeverityBlocker && strings.TrimSpace(in.RealisticTrigger) == "" {
-			return nil, fmt.Errorf("issues[%d]: realistic_trigger is required when severity is %q: describe the realistic production/caller path that triggers the defect, or use severity %q or %q for a non-blocking observation", i, QCSeverityBlocker, QCSeverityNit, QCSeveritySuggestion)
-		}
-		if err := validateQCIssueReproSnippet(i, severity, in.ReproSnippet); err != nil {
 			return nil, err
 		}
-		if err := validateQCIssueRepairHint(i, severity, in.RepairHint); err != nil {
-			return nil, err
-		}
-		if _, err := nibsession.ValidateQCReproFileLexical(in.ReproFile); err != nil {
-			return nil, fmt.Errorf("issues[%d]: %w", i, err)
-		}
-
-		if strings.TrimSpace(in.Code) == "" {
-			return nil, fmt.Errorf("issues[%d]: code is required", i)
-		}
-		if strings.TrimSpace(in.Message) == "" {
-			return nil, fmt.Errorf("issues[%d]: message is required", i)
-		}
+		resolved[i] = res
 	}
 
 	opened := make([]QCIssue, 0, len(inputs))
-	for _, in := range inputs {
+	for i, in := range inputs {
 		id := fmt.Sprintf("QC-%03d", l.nextSeq)
 		l.nextSeq++
-		severity, _ := normalizeQCSeverity(in.Severity)
 		issue := QCIssue{
-			ID:               id,
-			Criterion:        in.Criterion,
-			Code:             strings.TrimSpace(in.Code),
-			Message:          strings.TrimSpace(in.Message),
-			Path:             strings.TrimSpace(in.Path),
-			CanonicalPath:    strings.TrimSpace(in.CanonicalPath),
-			Evidence:         strings.TrimSpace(in.Evidence),
-			RepairHint:       strings.TrimSpace(in.RepairHint),
-			Severity:         severity,
-			RealisticTrigger: strings.TrimSpace(in.RealisticTrigger),
-			ReproSnippet:     strings.TrimSpace(in.ReproSnippet),
-			ReproFile:        strings.TrimSpace(in.ReproFile),
-			OpenedRound:      l.effectiveOpenedRoundLocked(),
+			ID:                   id,
+			Criterion:            in.Criterion,
+			Code:                 strings.TrimSpace(in.Code),
+			Message:              strings.TrimSpace(in.Message),
+			Path:                 strings.TrimSpace(in.Path),
+			AnchorLine:           in.AnchorLine,
+			CanonicalPath:        strings.TrimSpace(in.CanonicalPath),
+			Evidence:             strings.TrimSpace(in.Evidence),
+			RepairHint:           strings.TrimSpace(in.RepairHint),
+			Severity:             resolved[i].severity,
+			AutoDowngradedReason: resolved[i].autoDowngradedReason,
+			RealisticTrigger:     strings.TrimSpace(in.RealisticTrigger),
+			ReproSnippet:         strings.TrimSpace(in.ReproSnippet),
+			ReproFile:            strings.TrimSpace(in.ReproFile),
+			OpenedRound:          gs.effectiveRound,
 		}
 		l.byID[id] = len(l.history)
 		l.history = append(l.history, issue)
@@ -242,6 +409,21 @@ func (l *QCLedger) OpenIssues(inputs []QCIssueInput) ([]QCIssue, error) {
 		opened = append(opened, issue)
 	}
 	return opened, nil
+}
+
+func blockerWithinDeltaLocked(in QCIssueInput, roots PathScopeRoots, delta DeltaLineSet) bool {
+	if delta == nil || in.AnchorLine <= 0 {
+		return false
+	}
+	rawPath := TrimPathLineSuffix(in.Path)
+	if rawPath == "" {
+		return false
+	}
+	relPath, artifact, ok := ResolveQCPathScope(rawPath, roots)
+	if artifact || !ok || relPath == "" {
+		return false
+	}
+	return delta.Contains(relPath, in.AnchorLine)
 }
 
 // UpdateIssueHint replaces the actionable repair_hint on an unresolved blocker and records
@@ -266,7 +448,7 @@ func (l *QCLedger) UpdateIssueHintWithReproFile(id, repairHint, reproFile string
 	if hint == "" || isPlaceholderRepairHint(hint) {
 		return QCIssue{}, fmt.Errorf("repair_hint is required and must not be a placeholder: state (a) the verifiable closure condition (what behavior/invariant closes the issue), (b) one minimal viable fix without locking out equivalent or better implementations, and (c) a concise 'Regression test:' block with concrete regression test case(s)")
 	}
-	normalizedRepro, err := nibsession.ValidateQCReproFileLexical(reproFile)
+	normalizedRepro, err := ValidateQCReproFileLexical(reproFile)
 	if err != nil {
 		return QCIssue{}, err
 	}
@@ -274,6 +456,14 @@ func (l *QCLedger) UpdateIssueHintWithReproFile(id, repairHint, reproFile string
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.ensureInit()
+
+	// Rule A: frozen verification rounds are read-only for repair_hint updates.
+	if l.roundGate.Enforce {
+		relRound := l.relativeEffectiveRoundLocked(l.effectiveOpenedRoundLocked())
+		if l.roundGate.Policy.IsFrozenRelRound(relRound) {
+			return QCIssue{}, fmt.Errorf("cannot update repair_hint on issue %q during a frozen verification round (ledger is read-only for blocker hints)", id)
+		}
+	}
 
 	idx, ok := l.byID[id]
 	if !ok {
@@ -289,7 +479,7 @@ func (l *QCLedger) UpdateIssueHintWithReproFile(id, repairHint, reproFile string
 	if normalizedRepro != "" && existingRepro != "" && normalizedRepro != existingRepro {
 		return QCIssue{}, fmt.Errorf(
 			"cannot replace locked repro_file %q on issue %q with %q: the original repro_file is locked to prevent goalpost-moving; if the original repro now passes, call %s on %q and open a new issue_id via %s for any new failure",
-			existingRepro, id, normalizedRepro, nibsession.ToolSofaQCResolveIssues, id, nibsession.ToolSofaQCOpenIssues,
+			existingRepro, id, normalizedRepro, ToolSofaQCResolveIssues, id, ToolSofaQCOpenIssues,
 		)
 	}
 	l.history[idx].RepairHint = hint
@@ -297,6 +487,8 @@ func (l *QCLedger) UpdateIssueHintWithReproFile(id, repairHint, reproFile string
 	if normalizedRepro != "" && existingRepro == "" {
 		l.history[idx].ReproFile = normalizedRepro
 	}
+	effectiveRound := l.effectiveOpenedRoundLocked()
+	l.lastHintUpdateEffectiveRound = effectiveRound
 	l.history[idx].NegotiationHistory = append(l.history[idx].NegotiationHistory, QCNegotiationEntry{
 		Round:     l.currentRound,
 		Actor:     "qc",
@@ -696,18 +888,21 @@ func (l *QCLedger) Snapshot() ([]byte, error) {
 	l.ensureInit()
 
 	snap := qcLedgerSnapshot{
-		Criteria:                  maps.Clone(l.criteria),
-		CurrentRound:              l.currentRound,
-		PriorAuditRounds:          l.priorAuditRounds,
-		LastAuditedSHA:            l.lastAuditedSHA,
-		NextSeq:                   l.nextSeq,
-		History:                   cloneQCIssues(l.history),
-		ArbitrationExecuted:       l.arbitrationExecuted,
-		ArbitrationsUsed:          l.arbitrationsUsed,
-		PendingFreshQC:            l.pendingFreshQC,
-		ConsecutivePedanticRounds: l.consecutivePedanticQCRounds,
-		QCCircuitBroken:           l.qcCircuitBroken,
-		QCReprosSnapshot:          cloneBlobObjectMeta(l.qcReprosSnapshot),
+		Criteria:                      maps.Clone(l.criteria),
+		CurrentRound:                  l.currentRound,
+		PriorAuditRounds:              l.priorAuditRounds,
+		FreezeBaselineRound:           l.freezeBaselineRound,
+		LastGrantedWritablePathsCount: l.lastGrantedWritablePathsCount,
+		LastHintUpdateEffectiveRound:  l.lastHintUpdateEffectiveRound,
+		LastAuditedSHA:                l.lastAuditedSHA,
+		NextSeq:                       l.nextSeq,
+		History:                       cloneQCIssues(l.history),
+		ArbitrationExecuted:           l.arbitrationExecuted,
+		ArbitrationsUsed:              l.arbitrationsUsed,
+		PendingFreshQC:                l.pendingFreshQC,
+		ConsecutivePedanticRounds:     l.consecutivePedanticQCRounds,
+		QCCircuitBroken:               l.qcCircuitBroken,
+		QCReprosSnapshot:              cloneBlobObjectMeta(l.qcReprosSnapshot),
 	}
 	return json.Marshal(snap)
 }
@@ -738,6 +933,12 @@ func (l *QCLedger) Restore(data []byte) error {
 	if snap.PriorAuditRounds < 0 {
 		return fmt.Errorf("qc ledger snapshot has negative prior_audit_rounds %d", snap.PriorAuditRounds)
 	}
+	if snap.FreezeBaselineRound < 0 {
+		return fmt.Errorf("qc ledger snapshot has negative freeze_baseline_round %d", snap.FreezeBaselineRound)
+	}
+	if snap.LastGrantedWritablePathsCount < 0 {
+		return fmt.Errorf("qc ledger snapshot has negative last_granted_writable_paths_count %d", snap.LastGrantedWritablePathsCount)
+	}
 	if snap.ArbitrationsUsed == 0 && snap.ArbitrationExecuted {
 		snap.ArbitrationsUsed = 1
 	}
@@ -765,6 +966,9 @@ func (l *QCLedger) Restore(data []byte) error {
 	l.criteria = maps.Clone(snap.Criteria)
 	l.currentRound = snap.CurrentRound
 	l.priorAuditRounds = snap.PriorAuditRounds
+	l.freezeBaselineRound = snap.FreezeBaselineRound
+	l.lastGrantedWritablePathsCount = snap.LastGrantedWritablePathsCount
+	l.lastHintUpdateEffectiveRound = snap.LastHintUpdateEffectiveRound
 	l.lastAuditedSHA = strings.TrimSpace(snap.LastAuditedSHA)
 	l.nextSeq = snap.NextSeq
 	l.history = normalizedHistory
@@ -804,7 +1008,7 @@ func sanitizeRestoredIssue(index int, issue QCIssue, byID map[string]int) (QCIss
 		issue.Resolved = true
 	}
 	if issue.ReproFile != "" {
-		cleanRepro, reproErr := nibsession.ValidateQCReproFileLexical(issue.ReproFile)
+		cleanRepro, reproErr := ValidateQCReproFileLexical(issue.ReproFile)
 		if reproErr != nil {
 			// Defense-in-depth: strip tampered/invalid repro_file paths from persisted snapshots.
 			issue.ReproFile = ""
@@ -1076,10 +1280,4 @@ func compareQCIssueIDs(a, b string) int {
 		}
 	}
 	return strings.Compare(a, b)
-}
-
-func init() {
-	nibsession.RegisterQCLedgerFactory(func(criteria map[string]string) (nibsession.QCLedger, error) {
-		return NewQCLedger(criteria)
-	})
 }

@@ -12,7 +12,6 @@ import (
 
 	internalsession "github.com/lonegunmanb/sofa/internal/session"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
-	nibsession "github.com/lonegunmanb/sofa/nib/session"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -25,24 +24,24 @@ func TestValidateQCReproFile(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(reproRoot, "r1_nil_deref_test.go"), []byte("package foo\n"), 0o644))
 	require.NoError(t, os.MkdirAll(filepath.Join(reproRoot, "nested", "pkg"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(reproRoot, "nested", "pkg", "repro_test.go"), []byte("package pkg\n"), 0o644))
-	require.NoError(t, os.WriteFile(filepath.Join(reproRoot, "exact_limit.go"), bytes.Repeat([]byte("a"), nibsession.QCReproFileMaxBytes), 0o644))
-	require.NoError(t, os.WriteFile(filepath.Join(reproRoot, "over_limit.go"), bytes.Repeat([]byte("a"), nibsession.QCReproFileMaxBytes+1), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(reproRoot, "exact_limit.go"), bytes.Repeat([]byte("a"), internalsession.QCReproFileMaxBytes), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(reproRoot, "over_limit.go"), bytes.Repeat([]byte("a"), internalsession.QCReproFileMaxBytes+1), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(reproRoot, "empty.go"), nil, 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(outsideDir, "secret.txt"), []byte("top-secret"), 0o644))
 
 	t.Run("omitted or whitespace is allowed", func(t *testing.T) {
-		got, err := nibsession.ValidateQCReproFile("", "")
+		got, err := internalsession.ValidateQCReproFile("", "")
 		require.NoError(t, err)
 		assert.Equal(t, "", got)
 
-		got, err = nibsession.ValidateQCReproFile(reproRoot, "   ")
+		got, err = internalsession.ValidateQCReproFile(reproRoot, "   ")
 		require.NoError(t, err)
 		assert.Equal(t, "", got)
 	})
 
 	t.Run("valid flat nested and exact 32KiB files", func(t *testing.T) {
 		for _, tc := range []string{"r1_nil_deref_test.go", "nested/pkg/repro_test.go", "exact_limit.go"} {
-			got, err := nibsession.ValidateQCReproFile(reproRoot, tc)
+			got, err := internalsession.ValidateQCReproFile(reproRoot, tc)
 			require.NoError(t, err, "case %q", tc)
 			assert.Equal(t, tc, got)
 		}
@@ -72,7 +71,7 @@ func TestValidateQCReproFile(t *testing.T) {
 		}
 		for _, tc := range badCases {
 			t.Run(tc.name, func(t *testing.T) {
-				_, err := nibsession.ValidateQCReproFile(reproRoot, tc.path)
+				_, err := internalsession.ValidateQCReproFile(reproRoot, tc.path)
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tc.want)
 			})
@@ -80,7 +79,7 @@ func TestValidateQCReproFile(t *testing.T) {
 	})
 
 	t.Run("rejects unconfigured root when repro_file is non-empty", func(t *testing.T) {
-		_, err := nibsession.ValidateQCReproFile("", "r1_nil_deref_test.go")
+		_, err := internalsession.ValidateQCReproFile("", "r1_nil_deref_test.go")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "not configured")
 	})
@@ -93,13 +92,13 @@ func TestValidateQCReproFile(t *testing.T) {
 			}
 			require.NoError(t, err)
 		}
-		_, err := nibsession.ValidateQCReproFile(reproRoot, "sym_repro.go")
+		_, err := internalsession.ValidateQCReproFile(reproRoot, "sym_repro.go")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "symlink")
 
 		dirLink := filepath.Join(reproRoot, "symdir")
 		require.NoError(t, os.Symlink(outsideDir, dirLink))
-		_, err = nibsession.ValidateQCReproFile(reproRoot, "symdir/secret.txt")
+		_, err = internalsession.ValidateQCReproFile(reproRoot, "symdir/secret.txt")
 		require.Error(t, err)
 	})
 }
@@ -134,8 +133,8 @@ func TestQCReproFile_Adversarial(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(reproDir, "r1_b_test.go"), []byte("package b\n"), 0o644))
 
 		ledger := newLedger(t)
-		gates := nibsession.NewGateController(nibsession.GateControllerConfig{})
-		_, handlers := nibsession.QCProtocolToolsWithOptions(gates, ledger, nibsession.QCProtocolOptions{
+		gates := internalsession.NewGateController(internalsession.GateControllerConfig{})
+		_, handlers := internalsession.QCProtocolToolsWithOptions(gates, ledger, internalsession.QCProtocolOptions{
 			QCReprosDir: reproDir,
 		})
 
@@ -152,7 +151,7 @@ func TestQCReproFile_Adversarial(t *testing.T) {
 			}},
 		})
 		require.NoError(t, err)
-		out, err := handlers[nibsession.ToolSofaQCOpenIssues](context.Background(), harnessruntime.ToolInvocation{
+		out, err := handlers[internalsession.ToolSofaQCOpenIssues](context.Background(), harnessruntime.ToolInvocation{
 			ArgumentsJSON: openPayload,
 		})
 		require.NoError(t, err)
@@ -163,7 +162,7 @@ func TestQCReproFile_Adversarial(t *testing.T) {
 			wg.Add(3)
 			go func() {
 				defer wg.Done()
-				_, _ = handlers[nibsession.ToolSofaQCListIssues](context.Background(), harnessruntime.ToolInvocation{
+				_, _ = handlers[internalsession.ToolSofaQCListIssues](context.Background(), harnessruntime.ToolInvocation{
 					ArgumentsJSON: []byte(`{"status":"all"}`),
 				})
 			}()
@@ -174,7 +173,7 @@ func TestQCReproFile_Adversarial(t *testing.T) {
 					"repair_hint": validHint,
 					"repro_file":  "r1_b_test.go",
 				})
-				_, _ = handlers[nibsession.ToolSofaQCUpdateIssueHint](context.Background(), harnessruntime.ToolInvocation{
+				_, _ = handlers[internalsession.ToolSofaQCUpdateIssueHint](context.Background(), harnessruntime.ToolInvocation{
 					ArgumentsJSON: upd,
 				})
 			}()
@@ -197,8 +196,8 @@ func TestQCReproFile_Adversarial(t *testing.T) {
 		// nodeBDir intentionally does NOT have repro_test.go.
 
 		ledgerB := newLedger(t)
-		gatesB := nibsession.NewGateController(nibsession.GateControllerConfig{})
-		_, handlersB := nibsession.QCProtocolToolsWithOptions(gatesB, ledgerB, nibsession.QCProtocolOptions{
+		gatesB := internalsession.NewGateController(internalsession.GateControllerConfig{})
+		_, handlersB := internalsession.QCProtocolToolsWithOptions(gatesB, ledgerB, internalsession.QCProtocolOptions{
 			QCReprosDir: nodeBDir,
 		})
 
@@ -213,7 +212,7 @@ func TestQCReproFile_Adversarial(t *testing.T) {
 			}},
 		})
 		require.NoError(t, err)
-		out, err := handlersB[nibsession.ToolSofaQCOpenIssues](context.Background(), harnessruntime.ToolInvocation{
+		out, err := handlersB[internalsession.ToolSofaQCOpenIssues](context.Background(), harnessruntime.ToolInvocation{
 			ArgumentsJSON: payload,
 		})
 		require.NoError(t, err)
@@ -226,11 +225,11 @@ func TestQCReproFile_Adversarial(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(reproDir, "r1_bug_test.go"), []byte("package bug\n"), 0o644))
 
 		ledger := newLedger(t)
-		opened, err := ledger.OpenIssues([]nibsession.QCIssueInput{{
+		opened, err := ledger.OpenIssues([]internalsession.QCIssueInput{{
 			Criterion:        "correctness",
 			Code:             "BUG_1",
 			Message:          "fails on edge input",
-			Severity:         nibsession.QCSeverityBlocker,
+			Severity:         internalsession.QCSeverityBlocker,
 			RealisticTrigger: "user submits empty list",
 			ReproSnippet:     "Run(nil)",
 			RepairHint:       validHint,
@@ -273,8 +272,8 @@ func TestQCReproFile_Adversarial(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(reproDir, "good_test.go"), []byte("package good\n"), 0o644))
 
 		ledger := newLedger(t)
-		gates := nibsession.NewGateController(nibsession.GateControllerConfig{})
-		_, handlers := nibsession.QCProtocolToolsWithOptions(gates, ledger, nibsession.QCProtocolOptions{
+		gates := internalsession.NewGateController(internalsession.GateControllerConfig{})
+		_, handlers := internalsession.QCProtocolToolsWithOptions(gates, ledger, internalsession.QCProtocolOptions{
 			QCReprosDir: reproDir,
 		})
 
@@ -304,7 +303,7 @@ func TestQCReproFile_Adversarial(t *testing.T) {
 			},
 		})
 		require.NoError(t, err)
-		out, err := handlers[nibsession.ToolSofaQCOpenIssues](context.Background(), harnessruntime.ToolInvocation{
+		out, err := handlers[internalsession.ToolSofaQCOpenIssues](context.Background(), harnessruntime.ToolInvocation{
 			ArgumentsJSON: batchPayload,
 		})
 		require.NoError(t, err)
@@ -312,11 +311,11 @@ func TestQCReproFile_Adversarial(t *testing.T) {
 		assert.Empty(t, ledger.AllIssues(), "failed batch must not partially persist QC-001")
 
 		// Open valid issue, then attempt hint update with nonexistent repro_file -> hint must remain unchanged.
-		_, err = ledger.OpenIssues([]nibsession.QCIssueInput{{
+		_, err = ledger.OpenIssues([]internalsession.QCIssueInput{{
 			Criterion:        "correctness",
 			Code:             "GOOD",
 			Message:          "valid issue",
-			Severity:         nibsession.QCSeverityBlocker,
+			Severity:         internalsession.QCSeverityBlocker,
 			RealisticTrigger: "valid trigger",
 			ReproSnippet:     "f(1)",
 			RepairHint:       validHint,
@@ -330,7 +329,7 @@ func TestQCReproFile_Adversarial(t *testing.T) {
 			"repro_file":  "missing_test.go",
 		})
 		require.NoError(t, err)
-		out, err = handlers[nibsession.ToolSofaQCUpdateIssueHint](context.Background(), harnessruntime.ToolInvocation{
+		out, err = handlers[internalsession.ToolSofaQCUpdateIssueHint](context.Background(), harnessruntime.ToolInvocation{
 			ArgumentsJSON: badUpd,
 		})
 		require.NoError(t, err)
@@ -345,19 +344,19 @@ func TestQCReproFile_Adversarial(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(reproDir, utf8Name), []byte("package utf8test\n"), 0o644))
 
 		ledger := newLedger(t)
-		gates := nibsession.NewGateController(nibsession.GateControllerConfig{})
-		_, handlers := nibsession.QCProtocolToolsWithOptions(gates, ledger, nibsession.QCProtocolOptions{
+		gates := internalsession.NewGateController(internalsession.GateControllerConfig{})
+		_, handlers := internalsession.QCProtocolToolsWithOptions(gates, ledger, internalsession.QCProtocolOptions{
 			QCReprosDir: reproDir,
 		})
 
 		raw := []byte(`{"issues":[{"criterion":"correctness","code":"UTF8","message":"utf8 repro","severity":"blocker","realistic_trigger":"real trigger","repro_snippet":"Run()","repair_hint":"` + validHint + `","repro_file":"` + utf8Name + `"}]}`)
-		out, err := handlers[nibsession.ToolSofaQCOpenIssues](context.Background(), harnessruntime.ToolInvocation{
+		out, err := handlers[internalsession.ToolSofaQCOpenIssues](context.Background(), harnessruntime.ToolInvocation{
 			ArgumentsJSON: raw,
 		})
 		require.NoError(t, err)
 		assert.Contains(t, out.TextResultForLLM, `"accepted":true`)
 
-		listOut, err := handlers[nibsession.ToolSofaQCListIssues](context.Background(), harnessruntime.ToolInvocation{
+		listOut, err := handlers[internalsession.ToolSofaQCListIssues](context.Background(), harnessruntime.ToolInvocation{
 			ArgumentsJSON: []byte(`{"status":"open"}`),
 		})
 		require.NoError(t, err)
@@ -365,7 +364,7 @@ func TestQCReproFile_Adversarial(t *testing.T) {
 
 		// Unknown field must still be rejected by strict JSON decoding.
 		unknownField := []byte(`{"issue_id":"QC-001","repair_hint":"` + validHint + `","repro_artifact":"bad"}`)
-		out, err = handlers[nibsession.ToolSofaQCUpdateIssueHint](context.Background(), harnessruntime.ToolInvocation{
+		out, err = handlers[internalsession.ToolSofaQCUpdateIssueHint](context.Background(), harnessruntime.ToolInvocation{
 			ArgumentsJSON: unknownField,
 		})
 		require.NoError(t, err)

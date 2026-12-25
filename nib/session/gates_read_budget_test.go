@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
+	turngatedomain "github.com/lonegunmanb/sofa/nib/session/gen/turngate/domain"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1022,8 +1023,11 @@ func TestQCAndArbitratorPhaseDefaultsExemptReadCap(t *testing.T) {
 			name: "qc-default",
 			setup: func(t *testing.T) *GateController {
 				t.Helper()
-				setup, err := prepareQCPhase(QCSessionConfig{
-					Criteria: map[string]string{"c1": "must pass"},
+				setup, err := prepareGenericPhase(GenericPhaseConfig{
+					SessionRole:      "qc",
+					ReadOnly:         true,
+					ReadOnlyExecMode: turngatedomain.ReadOnlyExecAllow,
+					IsQC:             true,
 				}, &sessionHolder{})
 				require.NoError(t, err)
 				require.NotNil(t, setup.sessionCfg.PostToolUseContextHook)
@@ -1092,20 +1096,29 @@ func TestQCAndArbitratorPhaseDefaultsExemptReadCap(t *testing.T) {
 func TestQCNegotiationAssembledHooksExemptReadCapButKeepDedup(t *testing.T) {
 	cases := []struct {
 		name string
-		cfg  QCNegotiationConfig
+		cfg  GenericPhaseConfig
 	}{
-		{name: "defaults"},
+		{
+			name: "defaults",
+			cfg: GenericPhaseConfig{
+				SessionRole:      "qc-negotiation",
+				ReadOnly:         true,
+				ReadOnlyExecMode: turngatedomain.ReadOnlyExecAllow,
+			},
+		},
 		{
 			name: "explicit-read-only",
-			cfg: QCNegotiationConfig{
-				BaseSession: runtime.SessionConfig{PermissionMode: readOnlyPermissionMode},
-				SessionRole: "qc-negotiation",
+			cfg: GenericPhaseConfig{
+				BaseSession:      runtime.SessionConfig{PermissionMode: readOnlyPermissionMode},
+				SessionRole:      "qc-negotiation",
+				ReadOnly:         true,
+				ReadOnlyExecMode: turngatedomain.ReadOnlyExecAllow,
 			},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			setup, err := prepareQCNegotiation(tc.cfg)
+			setup, err := prepareGenericPhase(tc.cfg, &sessionHolder{})
 			require.NoError(t, err)
 			setup.gates.BindSession(
 				newCloseTestSession("qc-negotiation"),

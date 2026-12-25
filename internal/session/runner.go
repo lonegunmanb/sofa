@@ -10,16 +10,8 @@ import nibsession "github.com/lonegunmanb/sofa/nib/session"
 
 type ArbitratorResult = nibsession.ArbitratorResult
 type ArbitratorSessionConfig = nibsession.ArbitratorSessionConfig
-type NegotiationResult = nibsession.NegotiationResult
-type QCNegotiationConfig = nibsession.QCNegotiationConfig
-type QCResult = nibsession.QCResult
-type QCSessionConfig = nibsession.QCSessionConfig
-type WorkNegotiationConfig = nibsession.WorkNegotiationConfig
 type WorkResult = nibsession.WorkResult
 type WorkSessionConfig = nibsession.WorkSessionConfig
 
 var RunArbitratorPhase = nibsession.RunArbitratorPhase
-var RunQCNegotiationTurn = nibsession.RunQCNegotiationTurn
-var RunQCPhase = nibsession.RunQCPhase
-var RunWorkNegotiationTurn = nibsession.RunWorkNegotiationTurn
 var RunWorkPhase = nibsession.RunWorkPhase

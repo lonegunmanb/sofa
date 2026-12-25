@@ -928,9 +928,21 @@ func TestSlice238DualObserverEscalationFlip(t *testing.T) {
 func TestSlice238NonBarrierHostToolNotBlocked(t *testing.T) {
 	ctx := context.Background()
 	gates := newSlice238Gate(GateControllerConfig{})
-	ledger := newQCListIssuesFakeLedger()
-	_, handlers := WorkProtocolTools(gates, WorkProtocolOptions{Ledger: ledger})
-	listIssues := handlers[ToolSofaQCListIssues]
+	readCount := 0
+	const readToolName = "test_read_only_host_tool"
+	_, handlers := WorkProtocolTools(gates, WorkProtocolOptions{
+		ExtraTools: func(g *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
+			specs := []runtime.HostToolSpec{{Name: readToolName, RequiresNonHostDrain: false}}
+			h := map[string]runtime.ToolHandler{
+				readToolName: g.WrapReadOnlyHostTool(readToolName, func(_ context.Context, _ runtime.ToolInvocation) (runtime.ToolOutput, error) {
+					readCount++
+					return modelAcceptedJSON(map[string]any{"ok": true}), nil
+				}),
+			}
+			return specs, h
+		},
+	})
+	listIssues := handlers[readToolName]
 	completeWork := handlers[ToolSofaCompleteWork]
 	require.NotNil(t, listIssues)
 	require.NotNil(t, completeWork)
@@ -945,12 +957,12 @@ func TestSlice238NonBarrierHostToolNotBlocked(t *testing.T) {
 
 	out, err := listIssues(ctx, runtime.ToolInvocation{
 		ToolCallID:    "host-list",
-		ToolName:      ToolSofaQCListIssues,
+		ToolName:      readToolName,
 		ArgumentsJSON: []byte(`{}`),
 	})
 	require.NoError(t, err)
 	assert.Equal(t, runtime.HostToolResultSuccess, out.ResultType, out.TextResultForLLM)
-	assert.Equal(t, 1, ledger.readCount())
+	assert.Equal(t, 1, readCount)
 
 	blocked, err := completeWork(ctx, runtime.ToolInvocation{
 		ToolCallID:    "host-done",
@@ -979,9 +991,18 @@ func TestSlice238NonBarrierHostToolNotBlocked(t *testing.T) {
 func TestSlice238NonBarrierHostToolKeepsFrontGates(t *testing.T) {
 	ctx := context.Background()
 	gates := newSlice238Gate(GateControllerConfig{})
-	ledger := newQCListIssuesFakeLedger()
-	_, handlers := WorkProtocolTools(gates, WorkProtocolOptions{Ledger: ledger})
-	listIssues := handlers[ToolSofaQCListIssues]
+	const readToolName = "test_read_only_host_tool"
+	extra := func(g *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
+		specs := []runtime.HostToolSpec{{Name: readToolName, RequiresNonHostDrain: false}}
+		h := map[string]runtime.ToolHandler{
+			readToolName: g.WrapReadOnlyHostTool(readToolName, func(_ context.Context, _ runtime.ToolInvocation) (runtime.ToolOutput, error) {
+				return modelAcceptedJSON(map[string]any{"ok": true}), nil
+			}),
+		}
+		return specs, h
+	}
+	_, handlers := WorkProtocolTools(gates, WorkProtocolOptions{ExtraTools: extra})
+	listIssues := handlers[readToolName]
 	require.NotNil(t, listIssues)
 
 	gates.mu.Lock()
@@ -989,7 +1010,7 @@ func TestSlice238NonBarrierHostToolKeepsFrontGates(t *testing.T) {
 	gates.mu.Unlock()
 	out, err := listIssues(ctx, runtime.ToolInvocation{
 		ToolCallID:    "list-checkpoint",
-		ToolName:      ToolSofaQCListIssues,
+		ToolName:      readToolName,
 		ArgumentsJSON: []byte(`{}`),
 	})
 	require.NoError(t, err)
@@ -1000,12 +1021,12 @@ func TestSlice238NonBarrierHostToolKeepsFrontGates(t *testing.T) {
 	pausedGates := newSlice238Gate(GateControllerConfig{
 		PauseRequested: func() bool { return paused },
 	})
-	_, pausedHandlers := WorkProtocolTools(pausedGates, WorkProtocolOptions{Ledger: ledger})
-	pausedList := pausedHandlers[ToolSofaQCListIssues]
+	_, pausedHandlers := WorkProtocolTools(pausedGates, WorkProtocolOptions{ExtraTools: extra})
+	pausedList := pausedHandlers[readToolName]
 	paused = true
 	out, err = pausedList(ctx, runtime.ToolInvocation{
 		ToolCallID:    "list-paused",
-		ToolName:      ToolSofaQCListIssues,
+		ToolName:      readToolName,
 		ArgumentsJSON: []byte(`{}`),
 	})
 	require.NoError(t, err)

@@ -8,10 +8,6 @@ import (
 	"unicode/utf8"
 )
 
-const qcHandoffGraceExhaustedDenyReason = "QC context pressure handoff grace exhausted: call sofa_qc_handoff now with audited_files, verified_findings, open_issue_ids, overlay_test_design, overlay_test_status, and remaining_checks"
-
-const qcHandoffCheckpointReadyDenyReason = "QC handoff recorded: finish your final response without additional tool calls; the host will open a fresh read-only QC session in the same QC round"
-
 const (
 	maxQCHandoffFiles         = 64
 	maxQCHandoffFindings      = 32
@@ -19,7 +15,6 @@ const (
 	maxQCHandoffRemaining     = 32
 	maxQCHandoffItemChars     = 1024
 	maxQCHandoffOverlayChars  = 4096
-	maxQCHandoffPromptItems   = 12
 	maxQCHandoffPromptChars   = 320
 	maxQCHandoffLedgerIssues  = 40
 	maxQCHandoffHistoryRuling = 5
@@ -72,7 +67,7 @@ func sanitizeQCHandoffSummary(s QCHandoffSummary, scrub func(string) string) QCH
 	if scrub == nil {
 		return s.Clone()
 	}
-	out := QCHandoffSummary{
+	return QCHandoffSummary{
 		AuditedFiles:      scrubQCHandoffList(s.AuditedFiles, scrub),
 		VerifiedFindings:  scrubQCHandoffList(s.VerifiedFindings, scrub),
 		OpenIssueIDs:      scrubQCHandoffList(s.OpenIssueIDs, scrub),
@@ -80,7 +75,6 @@ func sanitizeQCHandoffSummary(s QCHandoffSummary, scrub func(string) string) QCH
 		OverlayTestStatus: scrub(s.OverlayTestStatus),
 		RemainingChecks:   scrubQCHandoffList(s.RemainingChecks, scrub),
 	}
-	return out
 }
 
 func scrubQCHandoffList(items []string, scrub func(string) string) []string {
@@ -124,32 +118,6 @@ func truncateQCHandoffText(text string, maxChars int) string {
 		cut--
 	}
 	return text[:cut] + "…[truncated]"
-}
-
-// SanitizeQCHandoffSummary scrubs the complete summary payload before any presentation bounds apply.
-func (g *GateController) SanitizeQCHandoffSummary(summary QCHandoffSummary) QCHandoffSummary {
-	if g == nil {
-		return summary.Clone()
-	}
-	g.mu.Lock()
-	scrub := g.scrub
-	g.mu.Unlock()
-	return sanitizeQCHandoffSummary(summary, scrub)
-}
-
-// scrubQCHandoffText applies the configured secret scrubber to a complete ledger string before
-// presentation truncation limits are applied.
-func (g *GateController) scrubQCHandoffText(text string) string {
-	if g == nil {
-		return text
-	}
-	g.mu.Lock()
-	scrub := g.scrub
-	g.mu.Unlock()
-	if scrub == nil {
-		return text
-	}
-	return scrub(text)
 }
 
 // FormatQCHandoffSummary renders a compact markdown representation of the structured QC handoff.
@@ -224,15 +192,15 @@ func buildQCHandoffPrompt(
 	if hasSummary {
 		b.WriteString(qcOverlayContinuationGuidance(summary))
 		b.WriteString(" Address only the remaining checks, and update the ledger with ")
-		b.WriteString("sofa_qc_open_issues")
+		b.WriteString(ToolSofaQCOpenIssues)
 		b.WriteString("/")
-		b.WriteString("sofa_qc_resolve_issues")
+		b.WriteString(ToolSofaQCResolveIssues)
 		b.WriteString(" as needed. When the audit is complete, call ")
-		b.WriteString("sofa_qc_submit_verdict")
+		b.WriteString(ToolSofaQCSubmitVerdict)
 		b.WriteString(". Do not open new issues that were already resolved or rejected by prior triage rulings.\n")
 	} else {
 		b.WriteString("Resume the remaining QC checks from the retained ledger, preserve all prior triage rulings, and call ")
-		b.WriteString("sofa_qc_submit_verdict")
+		b.WriteString(ToolSofaQCSubmitVerdict)
 		b.WriteString(" only when the audit is complete.\n")
 	}
 	return strings.TrimSpace(b.String())

@@ -181,13 +181,12 @@ func newQCListIssuesFakeLedger() *qcListIssuesFakeLedger {
 	}
 }
 
-func qcListIssuesWorkHandler(t *testing.T, ledger QCLedger, stripRepairHints bool) runtime.ToolHandler {
+func qcListIssuesWorkHandler(t *testing.T, ledger QCLedgerStore, stripRepairHints bool) runtime.ToolHandler {
 	t.Helper()
 	gates := newTestGateController(GateControllerConfig{})
 	_, handlers := WorkProtocolTools(gates, WorkProtocolOptions{
 		HasCustomTerminate: true,
-		Ledger:             ledger,
-		StripRepairHints:   stripRepairHints,
+		ExtraTools:         QCListIssuesWorkExtraTools(ledger, stripRepairHints),
 	})
 	handler := handlers[ToolSofaQCListIssues]
 	require.NotNil(t, handler)
@@ -483,7 +482,7 @@ func TestQCListIssuesRegistrationRequiresLedger(t *testing.T) {
 
 	workSpecs, workHandlers = WorkProtocolTools(gates, WorkProtocolOptions{
 		HasCustomTerminate: true,
-		Ledger:             ledger,
+		ExtraTools:         QCListIssuesWorkExtraTools(ledger, false),
 	})
 	assert.True(t, toolSpecPresent(workSpecs, ToolSofaQCListIssues))
 	require.Contains(t, workHandlers, ToolSofaQCListIssues)
@@ -519,7 +518,7 @@ func TestRunWorkAndQCPhasesMountQCListIssues(t *testing.T) {
 	workRes, err := RunWorkPhase(context.Background(), WorkSessionConfig{
 		Opener:      &closeTestOpener{sess: workSess},
 		Prompt:      "fix qc issues",
-		Ledger:      ledger,
+		ExtraTools:  QCListIssuesWorkExtraTools(ledger, false),
 		SessionRole: "worker",
 	})
 	require.NoError(t, err)
@@ -559,7 +558,7 @@ func TestCheckpointWatchdogMentionsQCListIssuesOnlyWhenMounted(t *testing.T) {
 		hooks := &watchdogResultHooks{results: []CheckpointResult{{NoChanges: true}}}
 		handler := newWatchdogCheckpointHandler(t,
 			GateControllerConfig{Hooks: hooks},
-			WorkProtocolOptions{HasCustomTerminate: true, Ledger: ledger},
+			WorkProtocolOptions{HasCustomTerminate: true, ExtraTools: QCListIssuesWorkExtraTools(ledger, false)},
 		)
 		var payload map[string]any
 		for i := 1; i <= 4; i++ {

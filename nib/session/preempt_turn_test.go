@@ -264,17 +264,19 @@ func openWiredWorkPhase(t *testing.T, ctx context.Context, namespace string) wir
 func openWiredQCPhase(t *testing.T, ctx context.Context, namespace string) wiredPhase {
 	t.Helper()
 	sess := newWiringSession("qc-wired")
-	cfg := QCSessionConfig{
+	cfg := GenericPhaseConfig{
 		Opener:              newWiringOpener(sess),
 		BaseSession:         runtime.SessionConfig{PermissionMode: readOnlyPermissionMode, HostToolNamespace: namespace},
-		Ledger:              closeTestQCLedger{},
 		SessionRole:         "qc",
+		ReadOnly:            true,
+		ReadOnlyExecMode:    turngatedomain.ReadOnlyExecAllow,
+		IsQC:                true,
 		SessionCloseTimeout: time.Second,
 	}
 	holder := &sessionHolder{}
-	setup, err := prepareQCPhase(cfg, holder)
+	setup, err := prepareGenericPhase(cfg, holder)
 	require.NoError(t, err)
-	opened, err := openQCPhaseSession(ctx, cfg, setup, holder)
+	opened, err := openGenericPhaseSession(ctx, cfg, setup, holder)
 	require.NoError(t, err)
 	t.Cleanup(func() { opened.closeCurrent(opened.session) })
 	return wiredPhase{opened: opened, gates: setup.gates, session: sess}
@@ -304,38 +306,30 @@ func openWiredNegotiation(t *testing.T, ctx context.Context, qc bool, namespace 
 	sess := newWiringSession("negotiation-wired")
 	opener := newWiringOpener(sess)
 	holder := &sessionHolder{}
-	var setup *negotiationPhaseSetup
-	var role string
+	var cfg GenericPhaseConfig
 	if qc {
-		cfg := QCNegotiationConfig{
+		cfg = GenericPhaseConfig{
 			Opener:              opener,
 			BaseSession:         runtime.SessionConfig{PermissionMode: readOnlyPermissionMode, HostToolNamespace: namespace},
-			Ledger:              closeTestQCLedger{},
-			NegotiationRound:    1,
+			Round:               1,
 			SessionRole:         "qc-negotiation",
+			ReadOnly:            true,
+			ReadOnlyExecMode:    turngatedomain.ReadOnlyExecAllow,
 			SessionCloseTimeout: time.Second,
 		}
-		var err error
-		setup, err = prepareQCNegotiation(cfg)
-		require.NoError(t, err)
-		role = "qc-negotiation"
 	} else {
-		cfg := WorkNegotiationConfig{
+		cfg = GenericPhaseConfig{
 			Opener:              opener,
 			BaseSession:         runtime.SessionConfig{HostToolNamespace: namespace},
-			Ledger:              closeTestQCLedger{},
-			NegotiationRound:    1,
+			Round:               1,
 			SessionRole:         "worker-negotiation",
+			NegotiationOnly:     true,
 			SessionCloseTimeout: time.Second,
 		}
-		var err error
-		setup, err = prepareWorkNegotiation(cfg)
-		require.NoError(t, err)
-		role = "worker-negotiation"
 	}
-	opened, err := openNegotiationSession(
-		ctx, opener, setup, holder, role, 1, "model", nil, time.Second, 0, 1,
-	)
+	setup, err := prepareGenericPhase(cfg, holder)
+	require.NoError(t, err)
+	opened, err := openGenericPhaseSession(ctx, cfg, setup, holder)
 	require.NoError(t, err)
 	t.Cleanup(func() { opened.closeCurrent(opened.session) })
 	return wiredPhase{opened: opened, gates: setup.gates, session: sess}

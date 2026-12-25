@@ -654,6 +654,9 @@ func (r *WorkerRunner) restoreQCLedgerSnapshot(ctx context.Context, st *runState
 		return snapErr
 	}
 	if len(snapBytes) == 0 {
+		if len(st.req.GrantedWritablePaths) > 0 {
+			st.qcLedger.SetLastGrantedWritablePathsCount(len(st.req.GrantedWritablePaths))
+		}
 		if st.req.ResumeInheritedCheckpoint {
 			applyResumeConsumedQCRound(st, st.req.ResumeConsumedQCRound)
 		}
@@ -672,6 +675,13 @@ func (r *WorkerRunner) restoreQCLedgerSnapshot(ctx context.Context, st *runState
 	if consumed == 0 && st.req.ResumeInheritedCheckpoint && st.req.ResumeConsumedQCRound > 0 {
 		consumed = st.req.ResumeConsumedQCRound
 		st.qcLedger.SetCurrentRound(consumed)
+	}
+	if grantedCount := len(st.req.GrantedWritablePaths); grantedCount > st.qcLedger.LastGrantedWritablePathsCount() {
+		priorEffective := st.qcLedger.PriorAuditRounds() + consumed
+		if priorEffective > 0 {
+			st.qcLedger.AdvanceFreezeBaselineForScopeExpansion(priorEffective)
+		}
+		st.qcLedger.SetLastGrantedWritablePathsCount(grantedCount)
 	}
 	st.resumeRound = consumed
 	st.prevQCRoundSHA = strings.TrimSpace(st.qcLedger.LastAuditedSHA())

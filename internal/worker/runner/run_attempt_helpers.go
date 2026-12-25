@@ -290,7 +290,6 @@ func workAttemptPhaseConfig(r *WorkerRunner, p workAttemptParams, verdictDir, ho
 		GitignoreHost:         gitignoreEditorFor(r.deps.GitAdapter),
 		GitignoreWorkspaceDir: hostGitWorkspaceDir,
 		PreviousEpoch:         p.Req.PreviousEpochReference,
-		StripRepairHints:      p.StripRepairHints,
 		CheckpointEveryRounds: p.Req.Worker.CheckpointRounds,
 		CheckpointToolCalls:   checkpointToolCallsOrDefault(p.Req.Worker.CheckpointToolCalls),
 		CheckpointInterval:    checkpointIntervalOrDefault(p.Req.Worker.CheckpointInterval),
@@ -329,7 +328,7 @@ func workAttemptPhaseConfig(r *WorkerRunner, p workAttemptParams, verdictDir, ho
 		},
 	}
 	if p.Ledger != nil {
-		cfg.Ledger = p.Ledger
+		cfg.ExtraTools = session.QCListIssuesWorkExtraTools(p.Ledger, p.StripRepairHints)
 	}
 	return cfg
 }
@@ -516,14 +515,16 @@ func qcRoundBaseSession(req NodeExecutionRequest, p qcRoundParams, qc *workerspe
 		Profile:         settings.Profile,
 		ReasoningEffort: settings.Effort,
 		SystemPrompt: buildQCSystemPrompt(qcRuntimeContractInput{
-			SandboxRuntime:    p.QCSandbox.Runtime,
-			WorkingDir:        p.WorkspaceDir,
-			WritablePaths:     clonePathList(req.Worker.WritablePaths),
-			Artifacts:         req.Worker.Artifacts,
-			ContainerNesting:  p.QCSandbox.ContainerNesting,
-			QCLedger:          p.Ledger,
-			BoardConversation: session.FilterConversationForRole(p.BoardConversation, session.InterjectionTargetQC),
-			QCReprosDir:       p.QCReprosDir,
+			SandboxRuntime:         p.QCSandbox.Runtime,
+			WorkingDir:             p.WorkspaceDir,
+			WritablePaths:          clonePathList(req.Worker.WritablePaths),
+			Artifacts:              req.Worker.Artifacts,
+			ContainerNesting:       p.QCSandbox.ContainerNesting,
+			QCLedger:               p.Ledger,
+			BoardConversation:      session.FilterConversationForRole(p.BoardConversation, session.InterjectionTargetQC),
+			QCReprosDir:            p.QCReprosDir,
+			Frozen:                 p.Frozen,
+			PriorTriageCalibration: p.PriorTriageCalibration,
 		}),
 		WorkingDirectory:      qcWorkingDir,
 		SessionStoreDirectory: qcSessionStoreDir,
@@ -557,6 +558,9 @@ func qcRoundPhaseConfig(r *WorkerRunner, req NodeExecutionRequest, p qcRoundPara
 		WorkspaceRoot:         workspaceRoot,
 		ArtifactsRoot:         artifactsRoot,
 		QCReprosDir:           p.QCReprosDir,
+		Frozen:                p.Frozen,
+		DeltaSpans:            qcDeltaLineSet(p.DeltaSpans),
+		MaxNonHostToolCalls:   p.MaxNonHostToolCalls,
 		ToolExecutor:          toolExec,
 		ToolBindings:          bindings,
 		WorkspaceProbe:        newQCWorkspaceProbe(req, p),
