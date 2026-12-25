@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -69,6 +70,7 @@ func NewTaskWorker(opts Options) (*TaskWorker, error) {
 		runCtx:       runCtx,
 		cancelRun:    cancelRun,
 		stopCh:       make(chan struct{}),
+		drainedCh:    make(chan struct{}),
 		llmProxy:     llmProxy,
 		devices:      devicehealth.Clone(opts.Capacity.Devices),
 		registered:   make(chan struct{}),
@@ -187,15 +189,32 @@ func (w *TaskWorker) HeartbeatInterval() time.Duration {
 
 // RegisterOnce registers this worker with ProcessRegistryActor.
 func (w *TaskWorker) RegisterOnce(ctx context.Context) (*registry.RegisterProcessResp, error) {
+	return w.registerProcess(ctx, false)
+}
+
+// registerProcess performs one registry registration. When requireNotDraining
+// is true, the admission decision is serialized with BeginGracefulShutdown
+// under w.mu so no rotated identity can register after drain has begun.
+// Registry I/O always runs strictly outside w.mu.
+func (w *TaskWorker) registerProcess(ctx context.Context, requireNotDraining bool) (*registry.RegisterProcessResp, error) {
 	w.mu.Lock()
+	if requireNotDraining && w.draining {
+		w.mu.Unlock()
+		return nil, nil
+	}
+	w.registrationInFlight++
 	req := w.registerRequestLocked()
 	advertised := append([]string(nil), req.SupportedExecutors...)
 	w.mu.Unlock()
+
 	resp, err := w.opts.Registry.RegisterProcess(ctx, req)
+
+	w.mu.Lock()
 	if err != nil {
+		w.finishRegistrationLocked()
+		w.mu.Unlock()
 		return nil, err
 	}
-	w.mu.Lock()
 	w.advertisedExecutors = advertised
 	if resp != nil && resp.HeartbeatIntervalMs > 0 {
 		w.heartbeat = time.Duration(resp.HeartbeatIntervalMs) * time.Millisecond
@@ -205,8 +224,35 @@ func (w *TaskWorker) RegisterOnce(ctx context.Context) (*registry.RegisterProces
 	default:
 		close(w.registered)
 	}
+	w.finishRegistrationLocked()
 	w.mu.Unlock()
 	return resp, nil
+}
+
+// finishRegistrationLocked decrements the admitted registration count and
+// wakes any drain waiter once the last in-flight registration completes.
+// Callers MUST hold w.mu.
+func (w *TaskWorker) finishRegistrationLocked() {
+	if w.registrationInFlight > 0 {
+		w.registrationInFlight--
+	}
+	if w.registrationInFlight == 0 && w.registrationIdle != nil {
+		close(w.registrationIdle)
+		w.registrationIdle = nil
+	}
+}
+
+// registrationIdleLocked returns a channel that closes when every currently
+// admitted registration completes, or nil when none is in flight. Callers
+// MUST hold w.mu.
+func (w *TaskWorker) registrationIdleLocked() <-chan struct{} {
+	if w.registrationInFlight == 0 {
+		return nil
+	}
+	if w.registrationIdle == nil {
+		w.registrationIdle = make(chan struct{})
+	}
+	return w.registrationIdle
 }
 
 // Ready is closed once this worker has successfully registered at least once.
@@ -299,6 +345,166 @@ func (w *TaskWorker) Stop() {
 	})
 }
 
+const (
+	shutdownPublishInitialBackoff = 50 * time.Millisecond
+	shutdownPublishMaxBackoff     = 2 * time.Second
+)
+
+// notifyDrainedLocked closes drainedCh once the worker is draining and every
+// active task has exited. Callers MUST hold w.mu.
+func (w *TaskWorker) notifyDrainedLocked() {
+	if !w.draining || len(w.active) > 0 || w.drainedCh == nil {
+		return
+	}
+	w.drainedOnce.Do(func() { close(w.drainedCh) })
+}
+
+// activeTaskRefsLocked snapshots active tasks for shutdown lifecycle events.
+// Callers MUST hold w.mu.
+func (w *TaskWorker) activeTaskRefsLocked() []registry.ShutdownTaskRef {
+	if len(w.active) == 0 {
+		return nil
+	}
+	refs := make([]registry.ShutdownTaskRef, 0, len(w.active))
+	for _, act := range w.active {
+		if act == nil {
+			continue
+		}
+		refs = append(refs, registry.ShutdownTaskRef{
+			TaskID:     act.assign.TaskID,
+			Generation: act.assign.Generation,
+			Attempt:    act.assign.Attempt,
+			LeaseID:    act.assign.LeaseID,
+			LeaseKey:   act.assign.LeaseKey,
+		})
+	}
+	if len(refs) == 0 {
+		return nil
+	}
+	slices.SortFunc(refs, func(a, b registry.ShutdownTaskRef) int {
+		if a.TaskID != b.TaskID {
+			if a.TaskID < b.TaskID {
+				return -1
+			}
+			return 1
+		}
+		if a.LeaseID < b.LeaseID {
+			return -1
+		}
+		if a.LeaseID > b.LeaseID {
+			return 1
+		}
+		return 0
+	})
+	return refs
+}
+
+func (w *TaskWorker) shutdownTimestamp() time.Time {
+	if w.opts.Clock != nil {
+		return w.opts.Clock()
+	}
+	return time.Now().UTC()
+}
+
+func (w *TaskWorker) isDraining() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.draining
+}
+
+// BeginGracefulShutdown transitions the worker into draining, publishes
+// worker.shutdown_requested with the active task snapshot, waits until every
+// active task has drained or forceCtx is cancelled, and publishes
+// worker.shutdown_completed with the same snapshot. w.mu is never held across
+// PubSub I/O or waits.
+func (w *TaskWorker) BeginGracefulShutdown(forceCtx context.Context) error {
+	if forceCtx == nil {
+		forceCtx = context.Background()
+	}
+	w.mu.Lock()
+	if w.stateMachine == nil {
+		w.mu.Unlock()
+		return errors.New("nib worker: state machine is closed")
+	}
+	if w.drainedCh == nil {
+		w.drainedCh = make(chan struct{})
+	}
+	if _, err := w.stateMachine.OnBeginShutdown(context.Background(), &domain.BeginShutdownReq{}); err != nil {
+		w.mu.Unlock()
+		return err
+	}
+	w.draining = true
+	processID := w.processID
+	appID := w.appID
+	refs := w.activeTaskRefsLocked()
+	w.notifyDrainedLocked()
+	drained := w.drainedCh
+	regIdle := w.registrationIdleLocked()
+	w.mu.Unlock()
+
+	// Drain admission is serialized with registration admission; finish any
+	// registration admitted before drain before publishing shutdown events.
+	if regIdle != nil {
+		select {
+		case <-regIdle:
+		case <-forceCtx.Done():
+			return forceCtx.Err()
+		}
+	}
+
+	requested := registry.WorkerShutdownEvent{
+		EventID:     uuid.NewString(),
+		Kind:        registry.WorkerEventShutdownRequested,
+		ProcessID:   processID,
+		AppID:       appID,
+		ActiveTasks: refs,
+		Timestamp:   w.shutdownTimestamp(),
+	}
+	if err := w.publishShutdownWithRetry(forceCtx, requested); err != nil {
+		return err
+	}
+	select {
+	case <-drained:
+	case <-forceCtx.Done():
+		return forceCtx.Err()
+	}
+	completed := registry.WorkerShutdownEvent{
+		EventID:     uuid.NewString(),
+		Kind:        registry.WorkerEventShutdownCompleted,
+		ProcessID:   processID,
+		AppID:       appID,
+		ActiveTasks: refs,
+		Timestamp:   w.shutdownTimestamp(),
+	}
+	return w.publishShutdownWithRetry(forceCtx, completed)
+}
+
+func (w *TaskWorker) publishShutdownWithRetry(forceCtx context.Context, event registry.WorkerShutdownEvent) error {
+	if w.opts.ShutdownPublisher == nil {
+		return nil
+	}
+	backoff := shutdownPublishInitialBackoff
+	for {
+		pubCtx, cancel := context.WithCancel(forceCtx)
+		err := w.opts.ShutdownPublisher.PublishShutdownEvent(pubCtx, event)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		if forceCtx.Err() != nil {
+			return forceCtx.Err()
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-timer.C:
+		case <-forceCtx.Done():
+			timer.Stop()
+			return forceCtx.Err()
+		}
+		backoff = min(backoff*2, shutdownPublishMaxBackoff)
+	}
+}
+
 func (w *TaskWorker) heartbeatOnce(ctx context.Context) error {
 	resp, err := w.opts.Registry.Heartbeat(ctx, &registry.HeartbeatReq{
 		ProcessID:   w.ProcessID(),
@@ -314,7 +520,7 @@ func (w *TaskWorker) heartbeatOnce(ctx context.Context) error {
 	if !w.executorSetChanged() {
 		return nil
 	}
-	_, err = w.RegisterOnce(ctx)
+	_, err = w.registerProcess(ctx, true)
 	return err
 }
 
@@ -400,6 +606,7 @@ func (w *TaskWorker) selfFence(ctx context.Context, authoritativeTaints []string
 		})
 	}
 	clear(w.active)
+	w.notifyDrainedLocked()
 	if known {
 		w.taints = append([]string(nil), authoritativeTaints...)
 	}
@@ -424,7 +631,10 @@ func (w *TaskWorker) selfFence(ctx context.Context, authoritativeTaints []string
 	if w.opts.OnProcessIDChanged != nil {
 		w.opts.OnProcessIDChanged(oldID, newID)
 	}
-	_, err = w.RegisterOnce(ctx)
+	// Serialize the registration decision with drain admission under w.mu: a
+	// drain that began during cleanup or the identity-change callback wins and
+	// suppresses registering the rotated identity.
+	_, err = w.registerProcess(ctx, true)
 	return err
 }
 

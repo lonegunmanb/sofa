@@ -278,7 +278,35 @@ func (c DaprRegistryClient) UpdateTaints(ctx context.Context, req *registry.Upda
 	return &resp, nil
 }
 
+// ArchiveShutdownWorker implements RegistryClient.
+func (c DaprRegistryClient) ArchiveShutdownWorker(ctx context.Context, req *registry.ArchiveShutdownWorkerReq) (*registry.ArchiveShutdownWorkerResp, error) {
+	var resp registry.ArchiveShutdownWorkerResp
+	if err := c.invoke(ctx, "ArchiveShutdownWorker", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// SetAutoResumeBlocked implements RegistryClient.
+func (c DaprRegistryClient) SetAutoResumeBlocked(ctx context.Context, req *registry.SetAutoResumeBlockedReq) (*registry.SetAutoResumeBlockedResp, error) {
+	var resp registry.SetAutoResumeBlockedResp
+	if err := c.invoke(ctx, "SetAutoResumeBlocked", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// GetAutoResumeBlocked implements RegistryClient.
+func (c DaprRegistryClient) GetAutoResumeBlocked(ctx context.Context, req *registry.GetAutoResumeBlockedReq) (*registry.GetAutoResumeBlockedResp, error) {
+	var resp registry.GetAutoResumeBlockedResp
+	if err := c.invoke(ctx, "GetAutoResumeBlocked", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 var _ RegistryClient = DaprRegistryClient{}
+var _ ShutdownRegistryClient = DaprRegistryClient{}
 
 // DaprWorkerInvoker delivers control-plane service invocations to workers.
 type DaprWorkerInvoker struct {

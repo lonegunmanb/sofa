@@ -123,23 +123,25 @@ const (
 // finite shape the TLA+ model can exhaust; the rich process, lease and pending
 // claim records stay in RegistryDomain so the model stays small enough for TLC.
 type RegistryCtrl struct {
-	WorkerStatus    map[string]string `tla:"kind=Map, elem=WorkerID, values={NONE,HEALTHY,SUSPECT,DEAD}, desc=Worker lifecycle status" json:"worker_status,omitempty"`
-	WorkerMaxSlots  map[string]int    `tla:"kind=Map, elem=WorkerID, desc=Dynamic per-worker slot capacity" json:"worker_max_slots,omitempty"`
-	WorkerSlots     map[string]int    `tla:"kind=Map, elem=WorkerID, desc=Slots currently leased per worker" json:"worker_slots,omitempty"`
-	ProbeNonce      map[string]uint64 `tla:"kind=Map, elem=WorkerID, desc=Monotonic probe generation fence" json:"probe_nonce,omitempty"`
-	WorkerTainted   map[string]bool   `tla:"kind=Map, elem=WorkerID, desc=Whether a worker carries at least one taint" json:"worker_tainted,omitempty"`
-	ReadyWorkers    []string          `tla:"kind=Set, elem=Worker, desc=Workers selectable for a new claim" json:"ready_workers,omitempty"`
-	SuspectWorkers  []string          `tla:"kind=Set, elem=Worker, desc=Workers awaiting a probe verdict" json:"suspect_workers,omitempty"`
-	ClaimHeld       map[string]bool   `tla:"kind=Map, elem=LeaseKey, desc=Whether a claim key is currently leased" json:"claim_held,omitempty"`
-	ClaimWorker     map[string]string `tla:"kind=Map, elem=LeaseKey, values={none,w1,w2}, desc=Owning worker per claim key" json:"claim_worker,omitempty"`
-	DrainPhase      string            `tla:"kind=Scalar, values={IDLE,RESERVED}, desc=Drain reservation phase" json:"drain_phase,omitempty"`
-	DrainActive     bool              `tla:"kind=Scalar, desc=Zero-safe twin of DrainPhase" json:"drain_active,omitempty"`
-	DrainHolder     string            `tla:"kind=Scalar, values={none,c1,c2}, desc=Claim key holding the drain reservation" json:"drain_holder,omitempty"`
-	DrainEpoch      uint64            `tla:"kind=Scalar, desc=Drain generation" json:"drain_epoch,omitempty"`
-	OwnerActiveGen  map[string]uint64 `tla:"kind=Map, elem=OwnerKeys, desc=Highest active-lease generation per owner" json:"owner_active_gen,omitempty"`
-	OwnerPendingGen map[string]uint64 `tla:"kind=Map, elem=OwnerKeys, desc=Highest pending-queue generation per owner" json:"owner_pending_gen,omitempty"`
-	DrainOwner      string            `tla:"kind=Scalar, values={none,o1}, desc=Owner of active drain reservation" json:"drain_owner,omitempty"`
-	DrainGen        uint64            `tla:"kind=Scalar, desc=Generation of active drain reservation" json:"drain_gen,omitempty"`
+	IdleShutdownRetired bool              `tla:"kind=Scalar, desc=Failed probe retired an idle shutdown worker" json:"idle_shutdown_retired,omitempty"`
+	WorkerStatus        map[string]string `tla:"kind=Map, elem=WorkerID, values={NONE,HEALTHY,SUSPECT,DEAD}, desc=Worker lifecycle status" json:"worker_status,omitempty"`
+	WorkerMaxSlots      map[string]int    `tla:"kind=Map, elem=WorkerID, desc=Dynamic per-worker slot capacity" json:"worker_max_slots,omitempty"`
+	WorkerSlots         map[string]int    `tla:"kind=Map, elem=WorkerID, desc=Slots currently leased per worker" json:"worker_slots,omitempty"`
+	ProbeNonce          map[string]uint64 `tla:"kind=Map, elem=WorkerID, desc=Monotonic probe generation fence" json:"probe_nonce,omitempty"`
+	WorkerShuttingDown  map[string]bool   `tla:"kind=Map, elem=WorkerID, desc=Live worker carrying the shutdown taint" json:"worker_shutting_down,omitempty"`
+	WorkerTainted       map[string]bool   `tla:"kind=Map, elem=WorkerID, desc=Whether a worker carries at least one taint" json:"worker_tainted,omitempty"`
+	ReadyWorkers        []string          `tla:"kind=Set, elem=Worker, desc=Workers selectable for a new claim" json:"ready_workers,omitempty"`
+	SuspectWorkers      []string          `tla:"kind=Set, elem=Worker, desc=Workers awaiting a probe verdict" json:"suspect_workers,omitempty"`
+	ClaimHeld           map[string]bool   `tla:"kind=Map, elem=LeaseKey, desc=Whether a claim key is currently leased" json:"claim_held,omitempty"`
+	ClaimWorker         map[string]string `tla:"kind=Map, elem=LeaseKey, values={none,w1,w2}, desc=Owning worker per claim key" json:"claim_worker,omitempty"`
+	DrainPhase          string            `tla:"kind=Scalar, values={IDLE,RESERVED}, desc=Drain reservation phase" json:"drain_phase,omitempty"`
+	DrainActive         bool              `tla:"kind=Scalar, desc=Zero-safe twin of DrainPhase" json:"drain_active,omitempty"`
+	DrainHolder         string            `tla:"kind=Scalar, values={none,c1,c2}, desc=Claim key holding the drain reservation" json:"drain_holder,omitempty"`
+	DrainEpoch          uint64            `tla:"kind=Scalar, desc=Drain generation" json:"drain_epoch,omitempty"`
+	OwnerActiveGen      map[string]uint64 `tla:"kind=Map, elem=OwnerKeys, desc=Highest active-lease generation per owner" json:"owner_active_gen,omitempty"`
+	OwnerPendingGen     map[string]uint64 `tla:"kind=Map, elem=OwnerKeys, desc=Highest pending-queue generation per owner" json:"owner_pending_gen,omitempty"`
+	DrainOwner          string            `tla:"kind=Scalar, values={none,o1}, desc=Owner of active drain reservation" json:"drain_owner,omitempty"`
+	DrainGen            uint64            `tla:"kind=Scalar, desc=Generation of active drain reservation" json:"drain_gen,omitempty"`
 }
 
 // RegistryDomain is the pure decision core owned by
@@ -155,6 +157,7 @@ type RegistryDomain interface {
 	ReleaseSlot(req *regtypes.ReleaseSlotReq) regtypes.ReleaseProjection
 	AdjudicateProbe(req *regtypes.ReportProbeResultsReq) regtypes.ProbeProjection
 	UpdateTaints(req *regtypes.UpdateTaintsReq) regtypes.UpdateTaintsProjection
+	ArchiveShutdownWorker(req *regtypes.ArchiveShutdownWorkerReq) regtypes.ArchiveProjection
 	Sweep(epoch uint64) regtypes.SweepProjection
 	ProjectProcesses(req *regtypes.ListProcessesReq) *regtypes.ListProcessesResp
 }
@@ -169,43 +172,24 @@ func OnRegisterProcess(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain,
 	outcome := actorspec.Eval[RegisterOutcome](dom.RegisterProcess(req))
 	switch outcome {
 	case RegisterAccepted:
-		actorspec.MapSet(&ctrl.WorkerStatus, req.ProcessID, "HEALTHY")
-		actorspec.MapSet(&ctrl.WorkerMaxSlots, req.ProcessID, req.MaxConcurrency)
-		actorspec.MapSet(&ctrl.WorkerSlots, req.ProcessID, 0)
-		actorspec.MapSet(&ctrl.ProbeNonce, req.ProcessID, 0)
-		// WorkerTainted is zero-safe: an absent entry reads as untainted, so a fresh identity
-		// needs no projection write. The taint set itself lives in the domain, because a
-		// bounded []string model dimension would explode the TLC state space.
-		if 0 < req.MaxConcurrency {
+		// The domain normalizes capacity before projection. A fresh identity
+		// has a zero nonce by default and has no in-flight probe.
+		if req.MaxConcurrency > 0 && (ctrl.WorkerMaxSlots[req.ProcessID] == 0 || ctrl.WorkerStatus[req.ProcessID] == "DEAD") {
+			actorspec.MapSet(&ctrl.WorkerStatus, req.ProcessID, "HEALTHY")
+			actorspec.MapSet(&ctrl.WorkerMaxSlots, req.ProcessID, req.MaxConcurrency)
+			actorspec.MapSet(&ctrl.WorkerSlots, req.ProcessID, 0)
 			actorspec.SetAdd(&ctrl.ReadyWorkers, req.ProcessID)
+			actorspec.SetDel(&ctrl.SuspectWorkers, req.ProcessID)
 		}
-		// A zero-capacity (re)registration must also withdraw a previously advertised
-		// capacity, otherwise a ready worker would keep a zero slot budget.
-		if req.MaxConcurrency <= 0 {
-			actorspec.SetDel(&ctrl.ReadyWorkers, req.ProcessID)
-		}
-		actorspec.SetDel(&ctrl.SuspectWorkers, req.ProcessID)
 	case RegisterRefreshed:
-		actorspec.MapSet(&ctrl.WorkerStatus, req.ProcessID, "HEALTHY")
-		// A refresh may only advertise a positive capacity: lowering the stored
-		// capacity to zero would keep an already selectable worker leased out. The
-		// nesting keeps the model's conditional writes simple.
-		if ctrl.WorkerSlots[req.ProcessID] <= req.MaxConcurrency {
-			if 0 < req.MaxConcurrency {
-				actorspec.MapSet(&ctrl.WorkerMaxSlots, req.ProcessID, req.MaxConcurrency)
-			}
-		}
-		// A refresh preserves the stored taint set, so the projection is untouched, and
-		// a worker that advertises no capacity must never enter the selectable set.
-		if 0 < req.MaxConcurrency {
+		if ctrl.WorkerMaxSlots[req.ProcessID] > 0 && req.MaxConcurrency > 0 && ctrl.WorkerStatus[req.ProcessID] != "DEAD" {
+			actorspec.MapSet(&ctrl.WorkerStatus, req.ProcessID, "HEALTHY")
+			actorspec.MapSet(&ctrl.WorkerMaxSlots, req.ProcessID, req.MaxConcurrency)
 			actorspec.SetAdd(&ctrl.ReadyWorkers, req.ProcessID)
+			actorspec.SetDel(&ctrl.SuspectWorkers, req.ProcessID)
 		}
-		actorspec.SetDel(&ctrl.SuspectWorkers, req.ProcessID)
 	case RegisterDeadRejected:
-		actorspec.MapSet(&ctrl.WorkerStatus, req.ProcessID, "DEAD")
-		actorspec.MapSet(&ctrl.WorkerSlots, req.ProcessID, 0)
-		actorspec.SetDel(&ctrl.ReadyWorkers, req.ProcessID)
-		actorspec.SetDel(&ctrl.SuspectWorkers, req.ProcessID)
+		// Rejection never changes the retained record.
 	}
 	return actorspec.DomainResp[*regtypes.RegisterProcessResp]()
 }
@@ -222,17 +206,15 @@ func OnHeartbeat(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 		// A positive advertised capacity is the projection's witness that the identity is a
 		// registered record: the domain only reports accepted for a record it already stores,
 		// and a stored record always advertises at least one slot.
-		if 0 < ctrl.WorkerMaxSlots[req.ProcessID] {
+		if 0 < ctrl.WorkerMaxSlots[req.ProcessID] && ctrl.WorkerStatus[req.ProcessID] != "DEAD" {
 			actorspec.MapSet(&ctrl.WorkerStatus, req.ProcessID, "HEALTHY")
 			actorspec.MapSet(&ctrl.ProbeNonce, req.ProcessID, ctrl.ProbeNonce[req.ProcessID]+1)
 			actorspec.SetAdd(&ctrl.ReadyWorkers, req.ProcessID)
 			actorspec.SetDel(&ctrl.SuspectWorkers, req.ProcessID)
 		}
 	case HeartbeatDead:
-		actorspec.MapSet(&ctrl.WorkerStatus, req.ProcessID, "DEAD")
-		actorspec.MapSet(&ctrl.WorkerSlots, req.ProcessID, 0)
-		actorspec.SetDel(&ctrl.ReadyWorkers, req.ProcessID)
-		actorspec.SetDel(&ctrl.SuspectWorkers, req.ProcessID)
+		// An absent (including archived) identity gets a fence response
+		// without creating a DEAD record.
 	}
 	return actorspec.DomainResp[*regtypes.HeartbeatResp]()
 }
@@ -247,14 +229,14 @@ func OnReportSuspect(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, r
 	case regtypes.SuspectMarked:
 		// Only a registered identity can be demoted: an unknown process_id is Ignored, so
 		// suspect_workers never accepts a worker the registry cannot probe.
-		if 0 < ctrl.WorkerMaxSlots[proj.WorkerID] {
+		if ctrl.WorkerStatus[proj.WorkerID] == "HEALTHY" {
 			actorspec.MapSet(&ctrl.WorkerStatus, proj.WorkerID, "SUSPECT")
 			actorspec.MapSet(&ctrl.ProbeNonce, proj.WorkerID, ctrl.ProbeNonce[proj.WorkerID]+1)
 			actorspec.SetDel(&ctrl.ReadyWorkers, proj.WorkerID)
 			actorspec.SetAdd(&ctrl.SuspectWorkers, proj.WorkerID)
 		}
 	case regtypes.SuspectIgnored:
-		actorspec.SetDel(&ctrl.ReadyWorkers, proj.WorkerID)
+		// An ignored report does not withdraw a healthy worker.
 	}
 	if proj.DrainCleared && ctrl.DrainActive {
 		ctrl.DrainPhase = "IDLE"
@@ -280,10 +262,14 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 	// (nil, nil) and silently drop its LeaseKey, and the TLA+ model would leave
 	// the stage permanently unreachable.
 	proj := actorspec.Eval[regtypes.ClaimProjection](dom.ClaimSlot(req))
+	canAssign := actorspec.SetHas(ctrl.ReadyWorkers, proj.WorkerID) && !ctrl.WorkerShuttingDown[proj.WorkerID] &&
+		ctrl.WorkerSlots[proj.WorkerID] < ctrl.WorkerMaxSlots[proj.WorkerID] &&
+		(ctrl.ClaimWorker[req.LeaseKey] == "none" || ctrl.ClaimWorker[req.LeaseKey] == "")
 	switch proj.Outcome() {
 	case regtypes.ClaimGranted:
-		if actorspec.SetLen(ctrl.ReadyWorkers) > 0 {
-			workerID := actorspec.SetPeek(ctrl.ReadyWorkers)
+		if canAssign {
+			workerID := proj.WorkerID
+			actorspec.MapSet(&ctrl.WorkerSlots, workerID, ctrl.WorkerSlots[workerID]+1)
 			actorspec.MapSet(&ctrl.ClaimHeld, req.LeaseKey, true)
 			actorspec.MapSet(&ctrl.ClaimWorker, req.LeaseKey, workerID)
 		}
@@ -307,8 +293,9 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 	case regtypes.ClaimGrantedDraining:
 		// An independent grant while another claim's drain reservation is still
 		// active must leave that reservation persisted exactly as the domain kept it.
-		if !ctrl.ClaimHeld[req.LeaseKey] && ctrl.DrainHolder != req.LeaseKey && actorspec.SetLen(ctrl.ReadyWorkers) > 0 {
-			workerID := actorspec.SetPeek(ctrl.ReadyWorkers)
+		if !ctrl.ClaimHeld[req.LeaseKey] && ctrl.DrainHolder != req.LeaseKey && canAssign {
+			workerID := proj.WorkerID
+			actorspec.MapSet(&ctrl.WorkerSlots, workerID, ctrl.WorkerSlots[workerID]+1)
 			actorspec.MapSet(&ctrl.ClaimHeld, req.LeaseKey, true)
 			actorspec.MapSet(&ctrl.ClaimWorker, req.LeaseKey, workerID)
 		}
@@ -376,8 +363,9 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 				ctrl.DrainGen = 0
 				ctrl.DrainEpoch = ctrl.DrainEpoch + 1
 			}
-		} else if actorspec.SetLen(ctrl.ReadyWorkers) > 0 {
-			workerID := actorspec.SetPeek(ctrl.ReadyWorkers)
+		} else if canAssign {
+			workerID := proj.WorkerID
+			actorspec.MapSet(&ctrl.WorkerSlots, workerID, ctrl.WorkerSlots[workerID]+1)
 			actorspec.MapSet(&ctrl.ClaimHeld, req.LeaseKey, true)
 			actorspec.MapSet(&ctrl.ClaimWorker, req.LeaseKey, workerID)
 			if ctrl.DrainActive && ctrl.DrainHolder == req.LeaseKey {
@@ -559,6 +547,10 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 //sofa:rpc method=ReleaseSlot req=*regtypes.ReleaseSlotReq resp=*regtypes.ReleaseSlotResp
 func OnReleaseSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *regtypes.ReleaseSlotReq) *regtypes.ReleaseSlotResp {
 	proj := actorspec.Eval[regtypes.ReleaseProjection](dom.ReleaseSlot(req))
+	if ctrl.ClaimHeld[req.LeaseKey] && ctrl.WorkerSlots[ctrl.ClaimWorker[req.LeaseKey]] > 0 {
+		workerID := ctrl.ClaimWorker[req.LeaseKey]
+		actorspec.MapSet(&ctrl.WorkerSlots, workerID, ctrl.WorkerSlots[workerID]-1)
+	}
 	switch proj.Outcome {
 	case regtypes.ReleaseFreed:
 		// A released key must not leave a permanent false/"none" row in the persisted
@@ -583,6 +575,7 @@ func OnReleaseSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req
 			ctrl.DrainEpoch = ctrl.DrainEpoch + 1
 		}
 		actorspec.MapDelete(&ctrl.ClaimHeld, req.LeaseKey, false)
+		actorspec.MapDelete(&ctrl.ClaimWorker, req.LeaseKey, "none")
 		if proj.OwnerKey != "" && proj.RemainingPendingGen < ctrl.OwnerPendingGen[proj.OwnerKey] &&
 			(proj.RemainingPendingGen == 0 || proj.RemainingPendingGen > ctrl.OwnerActiveGen[proj.OwnerKey]) {
 			if proj.RemainingPendingGen == 0 {
@@ -600,6 +593,8 @@ func OnReleaseSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req
 			}
 		}
 	case regtypes.ReleaseReservationRetargeted:
+		actorspec.MapDelete(&ctrl.ClaimHeld, req.LeaseKey, false)
+		actorspec.MapDelete(&ctrl.ClaimWorker, req.LeaseKey, "none")
 		if proj.OwnerKey != "" && proj.RemainingPendingGen < ctrl.OwnerPendingGen[proj.OwnerKey] &&
 			(proj.RemainingPendingGen == 0 || proj.RemainingPendingGen > ctrl.OwnerActiveGen[proj.OwnerKey]) {
 			if proj.RemainingPendingGen == 0 {
@@ -652,13 +647,14 @@ func OnReleaseSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req
 		// empty string here would create a phantom persisted entry that no release form owns.
 		if req.LeaseKey != "" {
 			actorspec.MapDelete(&ctrl.ClaimHeld, req.LeaseKey, false)
+			actorspec.MapDelete(&ctrl.ClaimWorker, req.LeaseKey, "none")
 		}
 	}
 	return actorspec.DomainResp[*regtypes.ReleaseSlotResp]()
 }
 
 // UpdateTaints mutates one live worker's taint set. The rich set stays in the
-// domain; the projection keeps only the one-bit flag placement and drain
+// domain; the projection keeps only the two flags placement and shutdown
 // reasoning need, because a []string taint set would explode the TLC state
 // space. The invalid-input and DEAD/unknown sentinels are domain errors, so they
 // are never modelled as an s.Require firewall.
@@ -668,9 +664,13 @@ func OnUpdateTaints(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, re
 	proj := actorspec.Eval[regtypes.UpdateTaintsProjection](dom.UpdateTaints(req))
 	switch proj.Outcome {
 	case regtypes.TaintsApplied:
-		actorspec.MapSet(&ctrl.WorkerTainted, req.ProcessID, true)
+		if ctrl.WorkerStatus[req.ProcessID] == "HEALTHY" || ctrl.WorkerStatus[req.ProcessID] == "SUSPECT" {
+			actorspec.MapSet(&ctrl.WorkerTainted, req.ProcessID, true)
+			actorspec.MapSet(&ctrl.WorkerShuttingDown, req.ProcessID, proj.ShuttingDown)
+		}
 	case regtypes.TaintsCleared:
-		actorspec.MapSet(&ctrl.WorkerTainted, req.ProcessID, false)
+		actorspec.MapDelete(&ctrl.WorkerTainted, req.ProcessID, false)
+		actorspec.MapDelete(&ctrl.WorkerShuttingDown, req.ProcessID, false)
 	case regtypes.TaintsUnchanged:
 	}
 	if proj.DrainCleared && ctrl.DrainActive {
@@ -707,6 +707,36 @@ func OnUpdateTaints(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, re
 	return actorspec.DomainResp[*regtypes.UpdateTaintsResp]()
 }
 
+// OnArchiveShutdownWorker removes an idle worker without publishing a death.
+//
+//sofa:rpc method=ArchiveShutdownWorker req=*regtypes.ArchiveShutdownWorkerReq resp=*regtypes.ArchiveShutdownWorkerResp
+func OnArchiveShutdownWorker(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *regtypes.ArchiveShutdownWorkerReq) *regtypes.ArchiveShutdownWorkerResp {
+	proj := actorspec.Eval[regtypes.ArchiveProjection](dom.ArchiveShutdownWorker(req))
+	switch proj.Outcome {
+	case regtypes.ArchiveRemoved:
+		if ctrl.WorkerShuttingDown[req.ProcessID] && ctrl.WorkerSlots[req.ProcessID] == 0 &&
+			(ctrl.WorkerStatus[req.ProcessID] == "HEALTHY" || ctrl.WorkerStatus[req.ProcessID] == "SUSPECT") {
+			actorspec.MapDelete(&ctrl.WorkerStatus, req.ProcessID, "NONE")
+			actorspec.MapDelete(&ctrl.WorkerMaxSlots, req.ProcessID, 0)
+			actorspec.MapDelete(&ctrl.WorkerSlots, req.ProcessID, 0)
+			actorspec.MapDelete(&ctrl.WorkerTainted, req.ProcessID, false)
+			actorspec.MapDelete(&ctrl.WorkerShuttingDown, req.ProcessID, false)
+			actorspec.SetDel(&ctrl.ReadyWorkers, req.ProcessID)
+			actorspec.SetDel(&ctrl.SuspectWorkers, req.ProcessID)
+		}
+		if proj.DrainCleared && ctrl.DrainActive {
+			ctrl.DrainPhase = "IDLE"
+			ctrl.DrainActive = false
+			ctrl.DrainHolder = "none"
+			ctrl.DrainOwner = "none"
+			ctrl.DrainGen = 0
+			ctrl.DrainEpoch = ctrl.DrainEpoch + 1
+		}
+	case regtypes.ArchiveUnchanged:
+	}
+	return actorspec.DomainResp[*regtypes.ArchiveShutdownWorkerResp]()
+}
+
 // ReportProbeResults applies the nonce-fenced probe verdicts computed out of
 // turn. A failed probe retires the worker permanently: it stops being selectable
 // and its slots return to zero.
@@ -717,6 +747,17 @@ func OnReportProbeResults(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDoma
 	// WakeSelf-driven background loop: no SingleFlight gate may wrap it.
 	proj := actorspec.Eval[regtypes.ProbeProjection](dom.AdjudicateProbe(req))
 	switch proj.Outcome {
+	case regtypes.ProbeArchived:
+		if ctrl.WorkerShuttingDown[proj.WorkerID] && ctrl.WorkerSlots[proj.WorkerID] == 0 &&
+			(ctrl.WorkerStatus[proj.WorkerID] == "HEALTHY" || ctrl.WorkerStatus[proj.WorkerID] == "SUSPECT") {
+			actorspec.MapDelete(&ctrl.WorkerStatus, proj.WorkerID, "NONE")
+			actorspec.MapDelete(&ctrl.WorkerMaxSlots, proj.WorkerID, 0)
+			actorspec.MapDelete(&ctrl.WorkerSlots, proj.WorkerID, 0)
+			actorspec.MapDelete(&ctrl.WorkerTainted, proj.WorkerID, false)
+			actorspec.MapDelete(&ctrl.WorkerShuttingDown, proj.WorkerID, false)
+			actorspec.SetDel(&ctrl.ReadyWorkers, proj.WorkerID)
+			actorspec.SetDel(&ctrl.SuspectWorkers, proj.WorkerID)
+		}
 	case regtypes.ProbeHealed:
 		// The projection names the affected worker; only that worker may leave
 		// the suspect set. A worker that lost every slot must not re-enter the
@@ -727,28 +768,41 @@ func OnReportProbeResults(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDoma
 			actorspec.SetAdd(&ctrl.ReadyWorkers, proj.WorkerID)
 		}
 	case regtypes.ProbeFailed:
-		if actorspec.SetHas(ctrl.SuspectWorkers, proj.WorkerID) {
+		// Only a crash with outstanding work can retire a shutting-down worker.
+		canRetire := (!ctrl.WorkerShuttingDown[proj.WorkerID] || ctrl.WorkerSlots[proj.WorkerID] > 0)
+		if actorspec.SetHas(ctrl.SuspectWorkers, proj.WorkerID) && canRetire {
+			// Keep the pre-retirement evidence after clearing shutdown and slots.
+			ctrl.IdleShutdownRetired = ctrl.WorkerShuttingDown[proj.WorkerID] && ctrl.WorkerSlots[proj.WorkerID] == 0
+			actorspec.MapDelete(&ctrl.WorkerShuttingDown, proj.WorkerID, false)
+			for key := range ctrl.ClaimHeld {
+				if ctrl.ClaimWorker[key] == proj.WorkerID {
+					actorspec.MapDelete(&ctrl.ClaimHeld, key, false)
+				}
+			}
+			for key := range ctrl.ClaimWorker {
+				if ctrl.ClaimWorker[key] == proj.WorkerID {
+					actorspec.MapDelete(&ctrl.ClaimWorker, key, "none")
+				}
+			}
 			actorspec.MapSet(&ctrl.WorkerStatus, proj.WorkerID, "DEAD")
 			actorspec.MapSet(&ctrl.WorkerSlots, proj.WorkerID, 0)
 			actorspec.SetDel(&ctrl.SuspectWorkers, proj.WorkerID)
 			actorspec.SetDel(&ctrl.ReadyWorkers, proj.WorkerID)
-		}
-		// Only clear the control drain when the domain actually cleared the
-		// reservation targeted by the dead process; a worker dying while another
-		// worker holds the reservation must preserve it.
-		if proj.DrainCleared && ctrl.DrainActive {
-			ctrl.DrainPhase = "IDLE"
-			ctrl.DrainActive = false
-			ctrl.DrainHolder = "none"
-			ctrl.DrainOwner = "none"
-			ctrl.DrainGen = 0
-			ctrl.DrainEpoch = ctrl.DrainEpoch + 1
 		}
 	case regtypes.ProbeStale:
 		// A stale nonce must not mutate the projection. Deleting the (possibly
 		// still-probing) worker, or writing a WorkerID into the LeaseKey-keyed
 		// ClaimWorker map, corrupts the function domain in TLA+ and the
 		// persisted map in Go while the newer probe is still in flight.
+	}
+	// Only the domain knows whether this batch removed the drain target.
+	if proj.DrainCleared && ctrl.DrainActive {
+		ctrl.DrainPhase = "IDLE"
+		ctrl.DrainActive = false
+		ctrl.DrainHolder = "none"
+		ctrl.DrainOwner = "none"
+		ctrl.DrainGen = 0
+		ctrl.DrainEpoch = ctrl.DrainEpoch + 1
 	}
 	return actorspec.DomainResp[*regtypes.ReportProbeResultsResp]()
 }
@@ -761,6 +815,28 @@ func OnReportProbeResults(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDoma
 func OnLivenessSweep(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req LivenessSweepRequest) *LivenessSweepAck {
 	proj := actorspec.Eval[regtypes.SweepProjection](dom.Sweep(req.Epoch))
 	switch proj.Outcome {
+	case regtypes.SweepArchived:
+		if ctrl.WorkerShuttingDown[proj.WorkerID] && ctrl.WorkerSlots[proj.WorkerID] == 0 &&
+			(ctrl.WorkerStatus[proj.WorkerID] == "HEALTHY" || ctrl.WorkerStatus[proj.WorkerID] == "SUSPECT") {
+			actorspec.MapDelete(&ctrl.WorkerStatus, proj.WorkerID, "NONE")
+			actorspec.MapDelete(&ctrl.WorkerMaxSlots, proj.WorkerID, 0)
+			actorspec.MapDelete(&ctrl.WorkerSlots, proj.WorkerID, 0)
+			actorspec.MapDelete(&ctrl.WorkerTainted, proj.WorkerID, false)
+			actorspec.MapDelete(&ctrl.WorkerShuttingDown, proj.WorkerID, false)
+			actorspec.SetDel(&ctrl.ReadyWorkers, proj.WorkerID)
+			actorspec.SetDel(&ctrl.SuspectWorkers, proj.WorkerID)
+		}
+		if proj.DrainCleared && ctrl.DrainActive {
+			ctrl.DrainPhase = "IDLE"
+			ctrl.DrainActive = false
+			ctrl.DrainHolder = "none"
+			ctrl.DrainOwner = "none"
+			ctrl.DrainGen = 0
+			ctrl.DrainEpoch = ctrl.DrainEpoch + 1
+		}
+		if proj.OwnerKey != "" {
+			actorspec.MapDelete(&ctrl.OwnerActiveGen, proj.OwnerKey, 0)
+		}
 	case regtypes.SweepApplied:
 		ctrl.DrainPhase = "IDLE"
 		ctrl.DrainActive = false
@@ -782,7 +858,7 @@ func OnLivenessSweep(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, r
 		// DrainActive && DrainPhase == "IDLE", violating Inv_ConsistentDrainState
 		// and wiping the in-flight reservation state in production.
 	}
-	return &LivenessSweepAck{Swept: proj.Outcome == regtypes.SweepApplied || proj.Outcome == regtypes.SweepPruned}
+	return &LivenessSweepAck{Swept: proj.Outcome == regtypes.SweepArchived || proj.Outcome == regtypes.SweepApplied || proj.Outcome == regtypes.SweepPruned}
 }
 
 // Query_ListProcesses projects the registry through the pure domain. A nil
@@ -850,6 +926,29 @@ func Inv_NoSupersededPendingOrDrain(ctrl *RegistryCtrl) bool {
 		ctrl.DrainGen == 0,
 		ctrl.DrainOwner == "none",
 	)
+}
+
+// Inv_NoLiveLeaseOnArchivedWorker excludes both charged slots and live claim keys.
+func Inv_NoLiveLeaseOnArchivedWorker(ctrl *RegistryCtrl) bool {
+	return actorspec.MapForAll(ctrl.WorkerStatus, func(worker string, status string) bool {
+		return actorspec.Implies(status == "NONE", ctrl.WorkerSlots[worker] == 0)
+	}) && actorspec.MapForAll(ctrl.ClaimHeld, func(key string, held bool) bool {
+		return actorspec.Implies(held, ctrl.WorkerStatus[ctrl.ClaimWorker[key]] != "NONE")
+	})
+}
+
+// Inv_ShutdownIdleNeverDead forbids retiring an idle shutdown as a crash.
+func Inv_ShutdownIdleNeverDead(ctrl *RegistryCtrl) bool {
+	return !ctrl.IdleShutdownRetired && actorspec.MapForAll(ctrl.WorkerShuttingDown, func(worker string, shuttingDown bool) bool {
+		return actorspec.Implies(shuttingDown && ctrl.WorkerSlots[worker] == 0, ctrl.WorkerStatus[worker] != "DEAD")
+	})
+}
+
+// Inv_ShutdownTainted keeps the shutdown projection a subset of tainted workers.
+func Inv_ShutdownTainted(ctrl *RegistryCtrl) bool {
+	return actorspec.MapForAll(ctrl.WorkerShuttingDown, func(worker string, shuttingDown bool) bool {
+		return actorspec.Implies(shuttingDown, ctrl.WorkerTainted[worker])
+	})
 }
 
 // Live_DrainEventuallyClears asserts an open drain reservation is always

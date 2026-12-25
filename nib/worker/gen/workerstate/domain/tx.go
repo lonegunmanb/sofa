@@ -47,6 +47,14 @@ func stateAttachTx(s *State, tx *txLog) {
 	s.PauseHandoffs.tx = tx
 }
 
+func stateSetDraining(s *State, value bool) {
+	old := s.Draining
+	txRecord(s.tx, func() {
+		s.Draining = old
+	})
+	s.Draining = value
+}
+
 func stateSetActive(s *State, key string, entry ActiveEntry) {
 	if s.Active == nil {
 		s.Active = make(map[string]ActiveEntry)

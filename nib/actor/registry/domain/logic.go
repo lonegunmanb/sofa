@@ -330,13 +330,23 @@ func normalizeTaintRequest(tokens []string) ([]string, error) {
 	if len(tokens) == 0 {
 		return nil, nil
 	}
+	// The system marker must fit even at the ordinary taint limit.
+	shutdown := false
 	cleaned := make([]string, 0, len(tokens))
 	for _, token := range tokens {
-		if trimmed := strings.TrimSpace(token); trimmed != "" {
+		trimmed := strings.TrimSpace(token)
+		if trimmed == regtypes.TaintShuttingDown {
+			shutdown = true
+		} else if trimmed != "" {
 			cleaned = append(cleaned, trimmed)
 		}
 	}
-	return corespec.NormalizeTaintSet(cleaned)
+	ordinary, err := corespec.NormalizeTaintSet(cleaned)
+	if err != nil || !shutdown {
+		return ordinary, err
+	}
+	i, _ := slices.BinarySearch(ordinary, regtypes.TaintShuttingDown)
+	return slices.Insert(ordinary, i, regtypes.TaintShuttingDown), nil
 }
 
 // UpdateTaints replaces, unions or subtracts one live worker's taint set and
@@ -376,6 +386,7 @@ func UpdateTaintsWithProjection(st *State, snap regtypes.ControlSnapshot, pol Po
 	switch verdict {
 	case TaintsApplied:
 		proj.Outcome = regtypes.TaintsApplied
+		proj.ShuttingDown = slices.Contains(resp.Taints, regtypes.TaintShuttingDown)
 	case TaintsCleared:
 		proj.Outcome = regtypes.TaintsCleared
 	}
@@ -407,7 +418,7 @@ func updateTaintsCore(st *State, pol Policy, req *regtypes.UpdateTaintsReq, now 
 	if err != nil {
 		return TaintsUnchanged, nil, err
 	}
-	next, err := buildTaintSet(proc.Taints, mode, set, add, remove)
+	next, err := buildTaintSet(proc.Taints, mode, set, add, remove, req.AllowSystemTaintMutation)
 	if err != nil {
 		return TaintsUnchanged, nil, err
 	}
@@ -471,7 +482,7 @@ func normalizeTaintUpdateSets(req *regtypes.UpdateTaintsReq) (set, add, remove [
 	return set, add, remove, nil
 }
 
-func buildTaintSet(previous []string, mode regtypes.TaintUpdateMode, set, add, remove []string) ([]string, error) {
+func buildTaintSet(previous []string, mode regtypes.TaintUpdateMode, set, add, remove []string, allowSystem bool) ([]string, error) {
 	base := previous
 	if mode == regtypes.TaintUpdateModeSet {
 		base = set
@@ -492,7 +503,11 @@ func buildTaintSet(previous []string, mode regtypes.TaintUpdateMode, set, add, r
 		}
 		next = kept
 	}
-	next, err := corespec.NormalizeTaintSet(next)
+	// Restore the protected token before enforcing the final size limit.
+	if !allowSystem && slices.Contains(previous, regtypes.TaintShuttingDown) && !slices.Contains(next, regtypes.TaintShuttingDown) {
+		next = append(next, regtypes.TaintShuttingDown)
+	}
+	next, err := normalizeTaintRequest(next)
 	if err != nil {
 		return nil, fmt.Errorf("registry: invalid taint set: %w", err)
 	}
@@ -1072,11 +1087,64 @@ func closeClaim(st *State, pol Policy, leaseKey string, now time.Time) {
 	st.ClaimIssuances[leaseKey] = fence
 }
 
+// ArchiveShutdownWorker silently removes a drained shutdown identity. Rejections
+// travel as response data so callers can distinguish retries from tombstones.
+func ArchiveShutdownWorker(st *State, _ Policy, req *regtypes.ArchiveShutdownWorkerReq, _ time.Time) (regtypes.ArchiveProjection, *regtypes.ArchiveShutdownWorkerResp, error) {
+	proj := regtypes.ArchiveProjection{Outcome: regtypes.ArchiveUnchanged}
+	if req == nil || strings.TrimSpace(req.ProcessID) == "" {
+		return proj, nil, errors.New("registry: process_id is required")
+	}
+	pid := strings.TrimSpace(req.ProcessID)
+	resp := &regtypes.ArchiveShutdownWorkerResp{ProcessID: pid}
+	proc, ok := st.Processes[pid]
+	switch {
+	case !ok:
+		resp.Reason, resp.AlreadyGone = regtypes.ArchiveAlreadyGone, true
+	case proc.Status == regtypes.StatusDead:
+		resp.Reason = regtypes.ArchiveRejectedDead
+	case !slices.Contains(proc.Taints, regtypes.TaintShuttingDown):
+		resp.Reason = regtypes.ArchiveRejectedNotShuttingDown
+	case proc.ActiveSlots != 0 || hasLiveLeaseForProcess(st, pid):
+		resp.Reason = regtypes.ArchiveRejectedActiveSlots
+	default:
+		proj.Outcome = regtypes.ArchiveRemoved
+		proj.DrainCleared = clearDrainFor(st, "", pid)
+		if proj.DrainCleared {
+			st.DrainEpoch++
+		}
+		delete(st.Processes, pid)
+		st.ProbeTargets = slices.DeleteFunc(st.ProbeTargets, func(target regtypes.ProbeTargetSnapshot) bool {
+			return target.ProcessID == pid
+		})
+		resp.Archived = true
+	}
+	return proj, resp, nil
+}
+
+func hasLiveLeaseForProcess(st *State, pid string) bool {
+	for _, lease := range st.Leases {
+		if lease.ProcessID == pid {
+			return true
+		}
+	}
+	return false
+}
+
+func archiveIdleShutdown(st *State, pol Policy, proc regtypes.ProcessRecord, now time.Time) bool {
+	if proc.ActiveSlots != 0 || !slices.Contains(proc.Taints, regtypes.TaintShuttingDown) {
+		return false
+	}
+	proj, _, _ := ArchiveShutdownWorker(st, pol, &regtypes.ArchiveShutdownWorkerReq{ProcessID: proc.ProcessID}, now)
+	return proj.Outcome == regtypes.ArchiveRemoved
+}
+
 // AdjudicateProbe applies out-of-turn probe outcomes behind the freshness and
 // nonce fences.
 func AdjudicateProbe(st *State, pol Policy, req *regtypes.ReportProbeResultsReq, now time.Time) (Verdict, *regtypes.ReportProbeResultsResp, error) {
 	proj, resp, err := adjudicateProbeCore(st, pol, req, now)
 	switch proj.Outcome {
+	case regtypes.ProbeArchived:
+		return ProbeArchived, resp, err
 	case regtypes.ProbeFailed:
 		return ProbeFailed, resp, err
 	case regtypes.ProbeHealed:
@@ -1111,19 +1179,19 @@ func adjudicateProbeCore(st *State, pol Policy, req *regtypes.ReportProbeResults
 	deadProcesses := 0
 	for _, item := range req.Results {
 		mutated, becameDead := applyProbeOutcome(st, pol, item, true, now)
-		if becameDead {
-			deadProcesses++
-			verdict = regtypes.ProbeFailed
-			if workerID == "" {
-				workerID = strings.TrimSpace(item.ProcessID)
-			}
+		if !mutated {
 			continue
 		}
-		if mutated && verdict != regtypes.ProbeFailed {
-			verdict = regtypes.ProbeHealed
-			if workerID == "" {
-				workerID = strings.TrimSpace(item.ProcessID)
-			}
+		pid := strings.TrimSpace(item.ProcessID)
+		_, present := st.Processes[pid]
+		switch {
+		case becameDead:
+			deadProcesses++
+			verdict, workerID = regtypes.ProbeFailed, pid
+		case !present && verdict != regtypes.ProbeFailed:
+			verdict, workerID = regtypes.ProbeArchived, pid
+		case verdict == regtypes.ProbeStale:
+			verdict, workerID = regtypes.ProbeHealed, pid
 		}
 	}
 	proj := regtypes.ProbeProjection{Outcome: verdict, WorkerID: workerID}
@@ -1131,13 +1199,13 @@ func adjudicateProbeCore(st *State, pol Policy, req *regtypes.ReportProbeResults
 	return proj, &regtypes.ReportProbeResultsResp{DeadProcesses: deadProcesses}, nil
 }
 
-// applyProbeOutcome applies one probe outcome to a SUSPECT record, enforcing the
+// applyProbeOutcome applies a probe result to a live record, enforcing the
 // heartbeat freshness fence and, when requireNonce is set, the one-shot
 // ProbeNonce fence.
 func applyProbeOutcome(st *State, pol Policy, item regtypes.ProbeResultItem, requireNonce bool, probeTime time.Time) (bool, bool) {
 	processID := strings.TrimSpace(item.ProcessID)
 	proc, ok := st.Processes[processID]
-	if !ok || proc.Status != regtypes.StatusSuspect {
+	if !ok || (proc.Status != regtypes.StatusSuspect && proc.Status != regtypes.StatusHealthy) {
 		return false, false
 	}
 	// Fence 1: a fresh heartbeat arrived while the probe was in flight.
@@ -1151,6 +1219,12 @@ func applyProbeOutcome(st *State, pol Policy, item regtypes.ProbeResultItem, req
 			return false, false
 		}
 		proc.ProbeDispatchedAt = time.Time{}
+	}
+	if !item.Healthy && archiveIdleShutdown(st, pol, proc, probeTime) {
+		return true, false
+	}
+	if proc.Status != regtypes.StatusSuspect {
+		return false, false
 	}
 	if item.Healthy {
 		proc.Status = regtypes.StatusHealthy
@@ -1190,6 +1264,9 @@ func applyProbeOutcome(st *State, pol Policy, item regtypes.ProbeResultItem, req
 // closed by this sweep.
 func Sweep(st *State, pol Policy, epoch uint64, now time.Time) (Verdict, bool) {
 	proj, hasTargets := sweepCore(st, pol, epoch, now)
+	if proj.Outcome == regtypes.SweepArchived {
+		return SweepArchived, hasTargets
+	}
 	if proj.Outcome == regtypes.SweepApplied || proj.Outcome == regtypes.SweepPruned {
 		return SweepApplied, hasTargets
 	}
@@ -1202,7 +1279,7 @@ func SweepWithProjection(st *State, snap regtypes.ControlSnapshot, pol Policy, e
 	proj, hasTargets := sweepCore(st, pol, epoch, now)
 	if st != nil {
 		st.DrainEpoch = snap.DrainEpoch
-		if proj.Outcome == regtypes.SweepApplied {
+		if proj.DrainCleared {
 			st.DrainEpoch = snap.DrainEpoch + 1
 		}
 	}
@@ -1219,8 +1296,16 @@ func sweepCore(st *State, pol Policy, epoch uint64, now time.Time) (regtypes.Swe
 	targets := make([]regtypes.ProbeTargetSnapshot, 0)
 	grace := pol.PingTimeout + 2*time.Second
 
+	archived := ""
 	for pid, proc := range st.Processes {
-		if proc.Status == regtypes.StatusHealthy && now.Sub(proc.LastHeartbeatAt) >= pol.SuspectTimeout {
+		expired := proc.Status == regtypes.StatusHealthy && now.Sub(proc.LastHeartbeatAt) >= pol.SuspectTimeout
+		if (expired || proc.Status == regtypes.StatusSuspect) && archiveIdleShutdown(st, pol, proc, now) {
+			if archived == "" || pid < archived {
+				archived = pid
+			}
+			continue
+		}
+		if expired {
 			proc.Status = regtypes.StatusSuspect
 			st.Processes[pid] = proc
 			// A reservation is only justified while its target is HEALTHY: clear it
@@ -1261,8 +1346,10 @@ func sweepCore(st *State, pol Policy, epoch uint64, now time.Time) (regtypes.Swe
 		clearDrainFor(st, st.ActiveDrain.LeaseKey, "")
 	}
 	drainCleared := drainBefore != "" && drainFingerprint(st.ActiveDrain) == ""
-	proj := regtypes.SweepProjection{Outcome: regtypes.SweepSkipped, OwnerKey: collectOwner}
+	proj := regtypes.SweepProjection{Outcome: regtypes.SweepSkipped, OwnerKey: collectOwner, DrainCleared: drainCleared, WorkerID: archived}
 	switch {
+	case archived != "":
+		proj.Outcome = regtypes.SweepArchived
 	case drainCleared:
 		proj.Outcome = regtypes.SweepApplied
 	case pruned || collectOwner != "":

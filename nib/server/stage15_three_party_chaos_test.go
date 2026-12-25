@@ -654,7 +654,7 @@ func TestStage15E2E_FourFormalFortressesPresentAndWithinStateBudgets(t *testing.
 	require.NoError(t, json.Unmarshal(raw, &lock))
 	budgets := map[string]int64{
 		"ProcessRegistry": 500000, "TaskRegistryCluster": 800000,
-		"TaskWorker": 100000, "TaskWorkerCluster": 200000,
+		"TaskWorker": 100000, "TaskWorkerCluster": 400000,
 	}
 	for name, max := range budgets {
 		m, ok := lock.Models[name]

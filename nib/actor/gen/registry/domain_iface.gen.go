@@ -8,23 +8,25 @@ import (
 
 // RegistryCtrl is the generated control state persisted for ProcessRegistryActor.
 type RegistryCtrl struct {
-	WorkerStatus    map[string]string `tla:"kind=Map, elem=WorkerID, values={NONE,HEALTHY,SUSPECT,DEAD}, desc=Worker lifecycle status" json:"worker_status,omitempty"`
-	WorkerMaxSlots  map[string]int    `tla:"kind=Map, elem=WorkerID, desc=Dynamic per-worker slot capacity" json:"worker_max_slots,omitempty"`
-	WorkerSlots     map[string]int    `tla:"kind=Map, elem=WorkerID, desc=Slots currently leased per worker" json:"worker_slots,omitempty"`
-	ProbeNonce      map[string]uint64 `tla:"kind=Map, elem=WorkerID, desc=Monotonic probe generation fence" json:"probe_nonce,omitempty"`
-	WorkerTainted   map[string]bool   `tla:"kind=Map, elem=WorkerID, desc=Whether a worker carries at least one taint" json:"worker_tainted,omitempty"`
-	ReadyWorkers    []string          `tla:"kind=Set, elem=Worker, desc=Workers selectable for a new claim" json:"ready_workers,omitempty"`
-	SuspectWorkers  []string          `tla:"kind=Set, elem=Worker, desc=Workers awaiting a probe verdict" json:"suspect_workers,omitempty"`
-	ClaimHeld       map[string]bool   `tla:"kind=Map, elem=LeaseKey, desc=Whether a claim key is currently leased" json:"claim_held,omitempty"`
-	ClaimWorker     map[string]string `tla:"kind=Map, elem=LeaseKey, values={none,w1,w2}, desc=Owning worker per claim key" json:"claim_worker,omitempty"`
-	DrainPhase      string            `tla:"kind=Scalar, values={IDLE,RESERVED}, desc=Drain reservation phase" json:"drain_phase,omitempty"`
-	DrainActive     bool              `tla:"kind=Scalar, desc=Zero-safe twin of DrainPhase" json:"drain_active,omitempty"`
-	DrainHolder     string            `tla:"kind=Scalar, values={none,c1,c2}, desc=Claim key holding the drain reservation" json:"drain_holder,omitempty"`
-	DrainEpoch      uint64            `tla:"kind=Scalar, desc=Drain generation" json:"drain_epoch,omitempty"`
-	OwnerActiveGen  map[string]uint64 `tla:"kind=Map, elem=OwnerKeys, desc=Highest active-lease generation per owner" json:"owner_active_gen,omitempty"`
-	OwnerPendingGen map[string]uint64 `tla:"kind=Map, elem=OwnerKeys, desc=Highest pending-queue generation per owner" json:"owner_pending_gen,omitempty"`
-	DrainOwner      string            `tla:"kind=Scalar, values={none,o1}, desc=Owner of active drain reservation" json:"drain_owner,omitempty"`
-	DrainGen        uint64            `tla:"kind=Scalar, desc=Generation of active drain reservation" json:"drain_gen,omitempty"`
+	IdleShutdownRetired bool              `tla:"kind=Scalar, desc=Failed probe retired an idle shutdown worker" json:"idle_shutdown_retired,omitempty"`
+	WorkerStatus        map[string]string `tla:"kind=Map, elem=WorkerID, values={NONE,HEALTHY,SUSPECT,DEAD}, desc=Worker lifecycle status" json:"worker_status,omitempty"`
+	WorkerMaxSlots      map[string]int    `tla:"kind=Map, elem=WorkerID, desc=Dynamic per-worker slot capacity" json:"worker_max_slots,omitempty"`
+	WorkerSlots         map[string]int    `tla:"kind=Map, elem=WorkerID, desc=Slots currently leased per worker" json:"worker_slots,omitempty"`
+	ProbeNonce          map[string]uint64 `tla:"kind=Map, elem=WorkerID, desc=Monotonic probe generation fence" json:"probe_nonce,omitempty"`
+	WorkerShuttingDown  map[string]bool   `tla:"kind=Map, elem=WorkerID, desc=Live worker carrying the shutdown taint" json:"worker_shutting_down,omitempty"`
+	WorkerTainted       map[string]bool   `tla:"kind=Map, elem=WorkerID, desc=Whether a worker carries at least one taint" json:"worker_tainted,omitempty"`
+	ReadyWorkers        []string          `tla:"kind=Set, elem=Worker, desc=Workers selectable for a new claim" json:"ready_workers,omitempty"`
+	SuspectWorkers      []string          `tla:"kind=Set, elem=Worker, desc=Workers awaiting a probe verdict" json:"suspect_workers,omitempty"`
+	ClaimHeld           map[string]bool   `tla:"kind=Map, elem=LeaseKey, desc=Whether a claim key is currently leased" json:"claim_held,omitempty"`
+	ClaimWorker         map[string]string `tla:"kind=Map, elem=LeaseKey, values={none,w1,w2}, desc=Owning worker per claim key" json:"claim_worker,omitempty"`
+	DrainPhase          string            `tla:"kind=Scalar, values={IDLE,RESERVED}, desc=Drain reservation phase" json:"drain_phase,omitempty"`
+	DrainActive         bool              `tla:"kind=Scalar, desc=Zero-safe twin of DrainPhase" json:"drain_active,omitempty"`
+	DrainHolder         string            `tla:"kind=Scalar, values={none,c1,c2}, desc=Claim key holding the drain reservation" json:"drain_holder,omitempty"`
+	DrainEpoch          uint64            `tla:"kind=Scalar, desc=Drain generation" json:"drain_epoch,omitempty"`
+	OwnerActiveGen      map[string]uint64 `tla:"kind=Map, elem=OwnerKeys, desc=Highest active-lease generation per owner" json:"owner_active_gen,omitempty"`
+	OwnerPendingGen     map[string]uint64 `tla:"kind=Map, elem=OwnerKeys, desc=Highest pending-queue generation per owner" json:"owner_pending_gen,omitempty"`
+	DrainOwner          string            `tla:"kind=Scalar, values={none,o1}, desc=Owner of active drain reservation" json:"drain_owner,omitempty"`
+	DrainGen            uint64            `tla:"kind=Scalar, desc=Generation of active drain reservation" json:"drain_gen,omitempty"`
 }
 
 // defaultRegistryCtrl returns the seeded control state of a fresh actor.
@@ -34,6 +36,7 @@ func defaultRegistryCtrl() RegistryCtrl {
 	out.WorkerMaxSlots = make(map[string]int)
 	out.WorkerSlots = make(map[string]int)
 	out.ProbeNonce = make(map[string]uint64)
+	out.WorkerShuttingDown = make(map[string]bool)
 	out.WorkerTainted = make(map[string]bool)
 	out.ReadyWorkers = make([]string, 0)
 	out.SuspectWorkers = make([]string, 0)
@@ -116,6 +119,7 @@ type RegistryDomainLogic interface {
 	ReleaseSlot(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ReleaseSlotReq) (RegistryDomain, regtypes.ReleaseProjection, *regtypes.ReleaseSlotResp, error)
 	AdjudicateProbe(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ReportProbeResultsReq) (RegistryDomain, regtypes.ProbeProjection, *regtypes.ReportProbeResultsResp, error)
 	UpdateTaints(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.UpdateTaintsReq) (RegistryDomain, regtypes.UpdateTaintsProjection, *regtypes.UpdateTaintsResp, error)
+	ArchiveShutdownWorker(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ArchiveShutdownWorkerReq) (RegistryDomain, regtypes.ArchiveProjection, *regtypes.ArchiveShutdownWorkerResp, error)
 	Sweep(ctrl RegistryCtrl, dom RegistryDomain, req LivenessSweepRequest) (RegistryDomain, regtypes.SweepProjection, *LivenessSweepAck, error)
 	QueryProjectProcesses(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ListProcessesReq) (*regtypes.ListProcessesResp, error)
 }

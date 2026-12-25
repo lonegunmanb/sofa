@@ -149,6 +149,30 @@ func (s DaprSidecarEventSink) EmitSidecarEvent(ctx context.Context, event Sideca
 	return client.PublishEvent(ctx, daprhost.PubSubComponentName, SidecarEventsTopic, event)
 }
 
+// DaprShutdownPublisher publishes graceful-shutdown lifecycle events to the
+// nib.worker.shutdown PubSub topic.
+type DaprShutdownPublisher struct {
+	ClientProvider DaprClientProvider
+}
+
+// PublishShutdownEvent implements WorkerShutdownPublisher.
+func (p DaprShutdownPublisher) PublishShutdownEvent(ctx context.Context, event registry.WorkerShutdownEvent) error {
+	if p.ClientProvider == nil {
+		return errors.New("nib worker: dapr client provider is nil")
+	}
+	client := p.ClientProvider()
+	if client == nil {
+		return errors.New("nib worker: dapr client unavailable")
+	}
+	if event.EventID == "" {
+		event.EventID = uuid.NewString()
+	}
+	if event.Timestamp.IsZero() {
+		event.Timestamp = time.Now().UTC()
+	}
+	return client.PublishEvent(ctx, daprhost.PubSubComponentName, registry.TopicWorkerShutdown, event)
+}
+
 // Checkpoint implements TaskClient.
 func (c DaprTaskClient) Checkpoint(ctx context.Context, req *task.CheckpointReq) (*task.CheckpointResp, error) {
 	var resp task.CheckpointResp

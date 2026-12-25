@@ -104,8 +104,8 @@ func (r *localRecordingRunner) Run(_ context.Context, dir, name string, args ...
 	r.dir = dir
 	r.name = name
 	r.args = append([]string{}, args...)
-	if len(args) > 10 {
-		_, err := os.Stat(args[10])
+	if len(args) > 11 {
+		_, err := os.Stat(args[11])
 		r.metaOK = err == nil
 	}
 	return []byte("1234 distinct states found"), nil, 0, nil
@@ -151,10 +151,11 @@ func TestRunnerVerifyBuildsDirectJavaCommandInLocalMode(t *testing.T) {
 
 	cfgPath := filepath.Join(genDir, "Model.cfg")
 	tlaPath := filepath.Join(genDir, "Model.tla")
-	metaDir := rec.args[10]
+	metaDir := rec.args[11]
 	want := []string{
 		"-Xmx" + tlcrunner.DefaultMaxHeap,
 		"-XX:+UseParallelGC",
+		"-Djava.io.tmpdir=" + metaDir,
 		"-cp", jarPath,
 		"tlc2.TLC",
 		"-workers", tlcrunner.DefaultWorkers,

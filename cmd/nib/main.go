@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"syscall"
 
 	"github.com/spf13/cobra"
 )
@@ -16,13 +17,20 @@ func main() {
 }
 
 func runMain(args []string, stdout, stderr io.Writer) int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	return runMainWithSignals(args, stdout, stderr, sigCh)
+}
+
+func runMainWithSignals(args []string, stdout, stderr io.Writer, sigCh <-chan os.Signal) int {
+	gracefulCtx, forceCtx, stop := signalContexts(context.Background(), sigCh)
 	defer stop()
 	root := newRootCommand()
 	root.SetArgs(args)
 	root.SetOut(stdout)
 	root.SetErr(stderr)
-	if err := root.ExecuteContext(ctx); err != nil {
+	if err := root.ExecuteContext(withForceContext(gracefulCtx, forceCtx)); err != nil {
 		_, _ = fmt.Fprintln(stderr, err)
 		return 1
 	}

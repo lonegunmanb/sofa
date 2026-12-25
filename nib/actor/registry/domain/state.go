@@ -77,9 +77,10 @@ const (
 
 // Probe verdicts.
 const (
-	ProbeHealed Verdict = "healed"
-	ProbeFailed Verdict = "failed"
-	ProbeStale  Verdict = "stale"
+	ProbeArchived Verdict = "archived"
+	ProbeHealed   Verdict = "healed"
+	ProbeFailed   Verdict = "failed"
+	ProbeStale    Verdict = "stale"
 )
 
 // UpdateTaints verdicts.
@@ -91,8 +92,9 @@ const (
 
 // Sweep verdicts.
 const (
-	SweepApplied Verdict = "applied"
-	SweepSkipped Verdict = "skipped"
+	SweepArchived Verdict = "archived"
+	SweepApplied  Verdict = "applied"
+	SweepSkipped  Verdict = "skipped"
 )
 
 // State is the persisted registry domain: every booking is derivable from it,
