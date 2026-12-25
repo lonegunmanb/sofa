@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"slices"
 	"sync"
 	"testing"
@@ -30,9 +29,6 @@ import (
 )
 
 const (
-	// Remove this opt-in together with the pending markers when the coordinator is wired.
-	evac269RunPending = "SOFA_TEST_SLICE269_EVACUATION"
-
 	evac269Process = "draining-process"
 	evac269Sibling = "replacement-process"
 	evac269App     = "shared-worker-app"
@@ -310,10 +306,6 @@ func testEvac269Ordering(t *testing.T) {
 		ack <- evac269Callback(f.srv, ctx, f.raw)
 	}()
 	synctest.Wait()
-	// PENDING_IMPL: ACK while /pause_task is blocked, then exactly one actor pause after handoff.
-	if os.Getenv(evac269RunPending) != "1" {
-		t.Skip("pending implementation in next worker")
-	}
 	select {
 	case resp := <-ack:
 		requireEvac269Ack(t, resp, common.SubscriptionResponseStatusSuccess)
@@ -370,10 +362,6 @@ func testEvac269Timeout(t *testing.T) {
 	})
 	ack := beginEvac269Callback(t.Context(), f)
 	synctest.Wait()
-	// PENDING_IMPL: wrapped Dapr deadline errors retry with backoff until worker handoff.
-	if os.Getenv(evac269RunPending) != "1" {
-		t.Skip("pending implementation in next worker")
-	}
 	requireEvac269Ack(t, awaitEvac269(t, ack), common.SubscriptionResponseStatusSuccess)
 	requireEvac269WorkerPause(t, awaitEvac269(t, calls), f.ref)
 	for range 2 {
@@ -405,10 +393,6 @@ func testEvac269Stop(t *testing.T) {
 	})
 	ack := beginEvac269Callback(t.Context(), f)
 	synctest.Wait()
-	// PENDING_IMPL: stopping the server cancels in-flight worker RPCs without pausing the actor.
-	if os.Getenv(evac269RunPending) != "1" {
-		t.Skip("pending implementation in next worker")
-	}
 	requireEvac269Ack(t, awaitEvac269(t, ack), common.SubscriptionResponseStatusSuccess)
 	awaitEvac269(t, entered)
 	stopCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -433,10 +417,6 @@ func testEvac269Idle(t *testing.T) {
 	requireEvac269Ack(t, evac269Callback(srv, t.Context(), requested), common.SubscriptionResponseStatusSuccess)
 	done := evac269Callback(srv, t.Context(), evac269Payload(t, registry.WorkerEventShutdownCompleted))
 	requireEvac269Ack(t, done, common.SubscriptionResponseStatusSuccess)
-	// PENDING_IMPL: idle shutdown removes the process without touching the sibling lease.
-	if os.Getenv(evac269RunPending) != "1" {
-		t.Skip("pending implementation in next worker")
-	}
 	requireEvac269Archived(t, reg)
 	after := evac269Processes(t, reg)
 	require.Len(t, after.Leases, 1)
@@ -461,10 +441,6 @@ func testEvac269OutOfOrder(t *testing.T) {
 			srv, d := newEvac269Server(t, reg, rpc)
 			done := evac269Payload(t, registry.WorkerEventShutdownCompleted, evac269RecoveryRef(evac269Task))
 			retry, err := srv.HandleWorkerShutdownEvent(t.Context(), done)
-			// PENDING_IMPL: both archive rejections are PubSub RETRY; neither may resume a task.
-			if os.Getenv(evac269RunPending) != "1" {
-				t.Skip("pending implementation in next worker")
-			}
 			require.True(t, retry, "archive verdict %q: %v", reason, err)
 			requireEvac269Ack(t, evac269Callback(srv, t.Context(), done), common.SubscriptionResponseStatusRetry)
 			require.Len(t, evac269Processes(t, reg).Processes, 2)
@@ -549,10 +525,6 @@ func testEvac269Recovery(t *testing.T) {
 	}
 	done := evac269Payload(t, registry.WorkerEventShutdownCompleted, refs...)
 	resp := evac269Callback(srv, t.Context(), done)
-	// PENDING_IMPL: recover from ActiveTasks alone, with provenance, dispatch registration and wake.
-	if os.Getenv(evac269RunPending) != "1" {
-		t.Skip("pending implementation in next worker")
-	}
 	requireEvac269Ack(t, resp, common.SubscriptionResponseStatusSuccess)
 	requireEvac269Archived(t, reg)
 	requireEvac269Resume(t, rpc, d)
@@ -584,10 +556,6 @@ func testEvac269Latches(t *testing.T) {
 			rpc := &evac269RPC{states: evac269RecoveryStates()}
 			srv, d := newEvac269Server(t, reg, rpc)
 			resp := evac269Callback(srv, t.Context(), evac269Payload(t, registry.WorkerEventShutdownCompleted, evac269RecoveryRef(evac269Task)))
-			// PENDING_IMPL: either persisted latch independently blocks resume and dispatch, not archive.
-			if os.Getenv(evac269RunPending) != "1" {
-				t.Skip("pending implementation in next worker")
-			}
 			requireEvac269Ack(t, resp, common.SubscriptionResponseStatusSuccess)
 			requireEvac269Archived(t, reg)
 			require.Empty(t, rpc.writes())

@@ -63,6 +63,7 @@ type Server struct {
 	hub           *WSHub
 	blobSigner    *blobCapabilitySigner
 	actorBus      *relay.DaprRelayBus
+	evacuation    *EvacuationCoordinator
 	publicRouter  *chi.Mux
 	internalMux   *chi.Mux
 	internalSvc   common.Service
@@ -102,6 +103,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	s.appTokenValue.Store(cfg.AppAPIToken)
 	s.wireDispatcher()
+	s.mountEvacuationCoordinator()
 	s.publicRouter = s.buildPublicRouter()
 	if err := s.initInternalService(); err != nil {
 		return nil, err
@@ -128,6 +130,25 @@ func applyServerDefaults(cfg *Config) {
 	if cfg.Decisions == nil {
 		cfg.Decisions = NewMemoryDecisionStore(cfg.Clock)
 	}
+}
+
+func (s *Server) mountEvacuationCoordinator() {
+	if s.cfg.WorkerShutdownReceiver != nil {
+		return
+	}
+	reg, ok := s.cfg.Registry.(ShutdownRegistryClient)
+	if !ok || reg == nil || s.cfg.Tasks == nil || s.cfg.Workers == nil || s.cfg.Dispatcher == nil {
+		return
+	}
+	coord := NewEvacuationCoordinator(EvacuationCoordinatorConfig{
+		Registry:   reg,
+		Tasks:      s.cfg.Tasks,
+		Workers:    s.cfg.Workers,
+		Dispatcher: s.cfg.Dispatcher,
+		Clock:      s.cfg.Clock,
+	})
+	s.evacuation = coord
+	s.cfg.WorkerShutdownReceiver = coord.HandleShutdownEvent
 }
 
 func (s *Server) wireDispatcher() {
@@ -572,6 +593,11 @@ func (s *Server) Stop(ctx context.Context) error {
 
 	s.hub.Close()
 	var errs []error
+	if s.evacuation != nil {
+		if err := s.evacuation.stop(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("stop evacuation coordinator: %w", err))
+		}
+	}
 	if !notStarted {
 		if pubHTTP != nil {
 			errs = append(errs, shutdownPublicHTTP(ctx, pubHTTP, pubErr)...)
