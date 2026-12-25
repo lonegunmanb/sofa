@@ -12,6 +12,7 @@ import (
 	"github.com/dapr/go-sdk/actor"
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/lonegunmanb/sofa/nib/actor/relay"
+	nibclient "github.com/lonegunmanb/sofa/nib/client"
 	"github.com/lonegunmanb/sofa/nib/daprhost"
 	"github.com/lonegunmanb/sofa/nib/protocol"
 )
@@ -43,6 +44,8 @@ type persistedOperatorState struct {
 
 // OperatorOptions configures OperatorActor("global") dependencies.
 type OperatorOptions struct {
+	// NibClient is the work-plane HTTP client for global pause coordination.
+	NibClient      *nibclient.Client
 	ClientProvider func() daprclient.Client
 	// RelayPublisher publishes the wake envelope that replaces the blocking recovery Reconcile RPC.
 	RelayPublisher relay.Publisher

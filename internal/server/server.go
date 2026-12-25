@@ -103,8 +103,10 @@ type Config struct {
 	NibClient        NibClient
 	UIHandler        http.Handler
 	RegisterInternal func(svc common.Service) error
-	RunDefaults      RunStartDefaults
-	Clock            func() time.Time
+	// WorkerShutdownHandler forwards raw Dapr events to the embedded nib server.
+	WorkerShutdownHandler func(context.Context, json.RawMessage) (bool, error)
+	RunDefaults           RunStartDefaults
+	Clock                 func() time.Time
 	// RelayBus subscribes the internal listener to the actor outbox/wake topics. A nil bus keeps the
 	// legacy single-hop behaviour: no relay routes are registered at all.
 	RelayBus RelaySubscriber
