@@ -649,7 +649,7 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 	}
 
 	var sidecarMgr atomic.Pointer[daprhost.Manager]
-	srv, err := newDevServer(cfg, opts, env, cpClientProvider, adapter, gitAdapter, relayBus, &sidecarMgr, wiring, plane.client, plane.worker, plane.oneShot)
+	srv, err := newDevServer(cfg, opts, env, cpClientProvider, adapter, gitAdapter, relayBus, &sidecarMgr, wiring, plane)
 	if err != nil {
 		_ = plane.stop(context.Background())
 		return err
@@ -1258,13 +1258,11 @@ func newDevServer(
 	relayBus *relay.DaprRelayBus,
 	sidecarMgr *atomic.Pointer[daprhost.Manager],
 	wiring controlPlaneWiring,
-	nibClient *nibclient.Client,
-	nibWorker *nibworker.TaskWorker,
-	oneShot ...*workerOneShotRoutes,
+	plane *nibWorkPlane,
 ) (*server.Server, error) {
 	var nibControlClient server.NibClient
-	if nibClient != nil {
-		nibControlClient = nibClient
+	if plane.client != nil {
+		nibControlClient = plane.client
 	}
 	srv, err := server.New(server.Config{
 		PublicAddr:               cfg.PublicAddr,
@@ -1279,7 +1277,7 @@ func newDevServer(
 		Backend:                  server.NewCachingBackend(server.NewDaprBackend(cpClientProvider), server.StateCacheOptions{}),
 		MCPJournal:               mcpjournal.NewDaprClient(cpClientProvider),
 		RelayBus:                 relayBus,
-		Workers:                  configuredWorkerLister(nibClient, adapter),
+		Workers:                  configuredWorkerLister(plane.client, adapter),
 		NibClient:                nibControlClient,
 		BlobStore:                env.blobStore,
 		BranchAnchorer:           gitAdapter,
@@ -1298,8 +1296,8 @@ func newDevServer(
 				schedulerAlg:    cfg.SchedulerAlg,
 				gitAdapter:      gitAdapter,
 				wiring:          wiring,
-				nibClient:       nibClient,
-				embeddedNib:     nibWorker != nil,
+				nibClient:       plane.client,
+				embeddedNib:     plane.worker != nil,
 				pinStore:        env.pinStore,
 			})
 			return nil
@@ -1309,7 +1307,7 @@ func newDevServer(
 		return nil, fmt.Errorf("create server: %w", err)
 	}
 	wireQCVerdictIngestion(srv)
-	if err := mountNibWorkerHandlers(srv, nibWorker, oneShot...); err != nil {
+	if err := mountNibWorkerHandlers(srv, plane.worker, plane.oneShot); err != nil {
 		return nil, err
 	}
 	return srv, nil

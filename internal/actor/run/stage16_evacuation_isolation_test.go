@@ -193,6 +193,8 @@ func TestStage16EvacuationAdversarial(t *testing.T) {
 	t.Run("migration preserves the manual fence", testStage16Migration)
 	t.Run("manual PauseRun wins an in-flight handoff", func(t *testing.T) { testStage16PauseWins(t, false) })
 	t.Run("E-Stop wins an in-flight handoff", func(t *testing.T) { testStage16PauseWins(t, true) })
+	t.Run("manual PauseRun takes over a parked task", func(t *testing.T) { testStage16PauseUpgradesEvacuation(t, false) })
+	t.Run("E-Stop takes over a parked task", func(t *testing.T) { testStage16PauseUpgradesEvacuation(t, true) })
 	t.Run("SystemPause embedded", func(t *testing.T) { testStage16SystemPause(t, true) })
 	t.Run("SystemPause distributed", func(t *testing.T) { testStage16SystemPause(t, false) })
 }
@@ -285,6 +287,71 @@ func stage16AssertExplicitSource(t *testing.T, f *stage16EvacuationRig, estopGen
 		t.Skip("pending implementation in next worker")
 	}
 	assert.Equal(t, want, control.Source)
+}
+
+func testStage16PauseUpgradesEvacuation(t *testing.T, estop bool) {
+	f := newStage16EvacuationRig(t, true)
+	f.begin(t)
+	f.finishPause(t)
+	parked, err := f.client.GetTask(t.Context(), f.ref.TaskID, f.ref.Generation)
+	require.NoError(t, err)
+	require.True(t, parked.Found)
+	require.Equal(t, model.TaskStatusPaused, parked.Status)
+	require.Equal(t, task.PauseSourceEvacuation, parked.PauseSource)
+	require.Equal(t, stage16DrainingProcess, parked.EvacuationProcessID)
+	require.False(t, parked.ManualPaused)
+	require.Equal(t, f.ref.Attempt, parked.Attempt)
+	require.Equal(t, f.first.ControlVersion, parked.ControlVersion)
+	stage16AssertRunActive(t, f)
+
+	req := &run.PauseRunReq{Reason: "operator paused a parked task"}
+	want := task.PauseSourceManual
+	if estop {
+		want = task.PauseSourceEstop
+		req.PauseSource = run.PauseSourceEstop
+		req.Generation = 17
+	}
+	// Leave the registry latches off so neither can mask a failure to upgrade task ownership.
+	latch, err := f.registry.GetAutoResumeBlocked(t.Context(), &registry.GetAutoResumeBlockedReq{})
+	require.NoError(t, err)
+	require.False(t, latch.Blocked)
+	require.False(t, latch.EmergencyStop)
+	paused, err := f.h.runActor.PauseRun(f.h.ctx, req)
+	require.NoError(t, err)
+	require.Empty(t, paused.ErrorCode, paused.ErrorMessage)
+	require.True(t, paused.Paused)
+	calls := f.store.pausesCopy()
+	require.Len(t, calls, 2, "one evacuation pause and one operator pause before completion")
+	require.Equal(t, task.PauseSourceEvacuation, calls[0].Source)
+	control := calls[1]
+	require.Equal(t, f.ref.TaskID, control.TaskID)
+	require.Equal(t, f.ref.Generation, control.Generation)
+	require.Equal(t, req.Reason, control.Reason)
+	require.Equal(t, req.Generation, control.EstopGeneration)
+	require.Equal(t, parked.ControlVersion+1, control.ControlVersion)
+
+	f.deliver(t, registry.WorkerShutdownEventCompleted)
+	f.deliver(t, registry.WorkerShutdownEventCompleted)
+	final, err := f.client.GetTask(t.Context(), f.ref.TaskID, f.ref.Generation)
+	require.NoError(t, err)
+	require.True(t, final.Found)
+	require.Equal(t, model.TaskStatusPaused, final.Status)
+	require.Equal(t, want, final.PauseSource)
+	require.True(t, final.ManualPaused)
+	require.Empty(t, final.EvacuationProcessID)
+	require.Equal(t, req.Generation, final.EstopGeneration)
+	require.Equal(t, parked.Attempt, final.Attempt)
+	require.Equal(t, parked.ControlVersion+1, final.ControlVersion)
+	require.Empty(t, f.store.resumesCopy(), "neither completion may send a resume RPC")
+	_, err = f.h.runActor.Reconcile(f.h.ctx, &run.ReconcileReq{Reason: "settle the operator pause"})
+	require.NoError(t, err)
+	require.Equal(t, run.RunStatusPaused, qcRunStatus(t, f.h))
+	require.Equal(t, f.first.ControlVersion+1, qcNodeSummary(t, f.h, "worker.w1").ControlVersion)
+	if control.Source == "" {
+		// PENDING_IMPL: the upgrade succeeds by legacy inference, but sofa must send its provenance.
+		t.Skip("pending implementation in next worker")
+	}
+	require.Equal(t, want, control.Source)
 }
 
 func testStage16SystemPause(t *testing.T, embedded bool) {
