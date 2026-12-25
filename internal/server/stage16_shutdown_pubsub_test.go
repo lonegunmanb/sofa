@@ -79,6 +79,10 @@ func TestStage16EmbeddedShutdownPubSub(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, stage16Callback(srv.PublicHandler(), http.MethodPost, route, stage16CallbackToken, raw).Code)
 	stage16RequireAck(t, first, common.SubscriptionResponseStatusRetry)
 	stage16RequireAck(t, second, common.SubscriptionResponseStatusSuccess)
+	malformed := event
+	malformed.ProcessID = ""
+	bad := stage16Callback(srv.InternalHandler(), http.MethodPost, route, stage16CallbackToken, stage16CloudEvent(t, malformed))
+	stage16RequireAck(t, bad, common.SubscriptionResponseStatusDrop)
 	require.Len(t, seen, 2)
 	assert.Equal(t, event, seen[0])
 	assert.Equal(t, event, seen[1])

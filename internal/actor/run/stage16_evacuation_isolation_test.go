@@ -133,18 +133,26 @@ func (f *stage16EvacuationRig) bind(t *testing.T, process string) registry.Shutd
 
 func (f *stage16EvacuationRig) deliver(t *testing.T, kind string) {
 	t.Helper()
+	f.deliverWithContext(t, t.Context(), kind)
+}
+
+func (f *stage16EvacuationRig) deliverWithContext(t *testing.T, ctx context.Context, kind string) {
+	t.Helper()
 	raw, err := json.Marshal(registry.WorkerShutdownEvent{EventID: kind + "-stage16", Kind: kind,
 		ProcessID: stage16DrainingProcess, AppID: stage16DrainingProcess, ActiveTasks: []registry.ShutdownTaskRef{f.ref},
 		Timestamp: realNibNow()})
 	require.NoError(t, err)
-	retry, err := f.server.HandleWorkerShutdownEvent(t.Context(), raw)
+	retry, err := f.server.HandleWorkerShutdownEvent(ctx, raw)
 	require.NoError(t, err)
 	require.False(t, retry)
 }
 
 func (f *stage16EvacuationRig) begin(t *testing.T) {
 	t.Helper()
-	f.deliver(t, registry.WorkerShutdownEventRequested)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	f.deliverWithContext(t, ctx, registry.WorkerShutdownEventRequested)
+	cancel() // An acknowledged callback must not own the asynchronous handoff's lifetime.
 	select {
 	case req := <-f.handoff.calls:
 		require.Equal(t, f.ref.TaskID, req.TaskID)
@@ -180,7 +188,7 @@ func TestStage16EvacuationAdversarial(t *testing.T) {
 	// Probe 1: RunActor reconciliation and manual, system, and E-Stop controls during evacuation.
 	// Probe 2: migration must change worker/lease without changing the task identity or generation.
 	// Probe 3: compare run state and emitted HTTP controls against the independent nib task record.
-	// Probe 4: replay shutdown_requested during the blocked worker handoff and replay completion.
+	// Probe 4: cancel the request context after acknowledgement and replay both shutdown messages.
 	// Probe 5: RunActor and OperatorActor use the production nib client and authenticated HTTP router.
 	t.Run("migration preserves the manual fence", testStage16Migration)
 	t.Run("manual PauseRun wins an in-flight handoff", func(t *testing.T) { testStage16PauseWins(t, false) })
