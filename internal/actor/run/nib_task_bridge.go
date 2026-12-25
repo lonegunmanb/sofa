@@ -936,6 +936,7 @@ func (b *NibTaskBridge) Pause(ctx context.Context, taskID string, generation, co
 		Generation:     generation,
 		ControlVersion: controlVersion,
 		Reason:         reason,
+		Source:         task.PauseSourceManual,
 	})
 }
 
@@ -951,6 +952,7 @@ func (b *NibTaskBridge) PauseForEstop(ctx context.Context, taskID string, genera
 		Generation:      generation,
 		ControlVersion:  controlVersion,
 		Reason:          reason,
+		Source:          task.PauseSourceEstop,
 		EstopGeneration: estopGeneration,
 	})
 }

@@ -122,12 +122,6 @@ func stage16AssertEmbeddedShutdownDelivery(t *testing.T, base string, shutdown [
 		route = shutdown[0].Route
 	}
 	code, body := stage16DevCallback(t, http.MethodPost, base+route, raw)
-	if len(shutdown) == 0 {
-		require.Equal(t, http.StatusNotFound, code, string(body))
-		require.Empty(t, seen, "reproduce the missing embedded delivery")
-		// PENDING_IMPL: newDevServer must wire the work plane's shutdown handler into sofa.
-		t.Skip("pending implementation in next worker")
-	}
 	require.Len(t, shutdown, 1, "embedded dev must advertise its worker shutdown route")
 	require.Equal(t, daprhost.PubSubComponentName, shutdown[0].PubsubName)
 	require.Equal(t, http.StatusOK, code, string(body))

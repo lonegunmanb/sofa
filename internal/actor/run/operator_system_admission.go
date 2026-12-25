@@ -203,6 +203,18 @@ func (a *OperatorActor) finalizePendingPauseLocked(ctx context.Context, st *pers
 	if gen == 0 {
 		gen = st.SystemGeneration + 1
 	}
+	// Every deferred finalization path (admission release, reminder, recovery) must establish the
+	// work-plane evacuation fence before committing the durable pause lock.
+	latchChanged, latchErr := a.syncWorkPlaneLatchLocked(ctx, st, gen, true)
+	if latchErr != nil {
+		if latchChanged {
+			if saveErr := a.saveStateLocked(ctx, *st); saveErr != nil {
+				return nil, 0, saveErr
+			}
+		}
+		a.scheduleSystemPauseFinalizeReminder(ctx, time.Second)
+		return nil, 0, latchErr
+	}
 	if gen > st.SystemGeneration {
 		st.SystemGeneration = gen
 	}
@@ -311,6 +323,16 @@ func (a *OperatorActor) handleSystemPauseFinalizeReminder(ctx context.Context) {
 		return
 	}
 	pruned := pruneExpiredSchedulingLeasesLocked(&st, now)
+	if st.PendingSystemPause == nil && st.PendingSystemEstop != nil {
+		resp, startGen, recErr := a.reconcilePendingEstopLocked(ctx, &st, now)
+		a.mu.Unlock()
+		if recErr != nil {
+			a.scheduleSystemPauseFinalizeReminder(ctx, time.Second)
+			return
+		}
+		a.finishPendingPauseFinalization(ctx, resp, startGen)
+		return
+	}
 	if st.PendingSystemPause == nil {
 		if pruned {
 			_ = a.saveStateLocked(ctx, st)
@@ -350,7 +372,16 @@ func (a *OperatorActor) handleSystemPauseFinalizeReminder(ctx context.Context) {
 // pendingPauseFinalizeDelayLocked returns the delay until a pending pause should next attempt
 // finalization, or zero when no pending pause is waiting for leases. Caller holds a.mu.
 func pendingPauseFinalizeDelayLocked(st persistedOperatorState, now time.Time) time.Duration {
-	if st.PendingSystemPause == nil || activeSchedulingLeaseCountLocked(st) == 0 {
+	if st.PendingSystemEstop != nil {
+		return time.Second
+	}
+	if st.PendingSystemPause == nil {
+		return 0
+	}
+	if activeSchedulingLeaseCountLocked(st) == 0 {
+		if st.WorkPlaneLatch != nil && !st.WorkPlaneLatch.Synced {
+			return time.Second
+		}
 		return 0
 	}
 	earliest := earliestSchedulingLeaseExpiryLocked(st)

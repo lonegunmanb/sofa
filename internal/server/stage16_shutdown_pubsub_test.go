@@ -69,13 +69,7 @@ func TestStage16EmbeddedShutdownPubSub(t *testing.T) {
 	raw := stage16CloudEvent(t, event)
 	first := stage16Callback(t, internal, http.MethodPost, route, stage16CallbackToken, raw)
 	second := stage16Callback(t, internal, http.MethodPost, route, stage16CallbackToken, raw)
-	if len(shutdown) == 0 {
-		require.Equal(t, http.StatusNotFound, first.code, string(first.body))
-		require.Zero(t, len(seen))
-		// PENDING_IMPL: the embedded sofa Dapr service advertises and wires the shutdown topic.
-		t.Skip("pending implementation in next worker")
-	}
-	require.Len(t, shutdown, 1)
+	require.Len(t, shutdown, 1, "the embedded sofa Dapr service must advertise the shutdown topic")
 	assert.Equal(t, daprhost.PubSubComponentName, shutdown[0].PubsubName)
 	assert.Equal(t, http.StatusUnauthorized, stage16Callback(t, internal, http.MethodPost, route, "", raw).code)
 	assert.Equal(t, http.StatusNotFound, stage16Callback(t, public, http.MethodPost, route, stage16CallbackToken, raw).code)

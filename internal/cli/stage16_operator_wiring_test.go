@@ -69,10 +69,6 @@ func testStage16ControlPlaneOperatorFactory(t *testing.T, embedded bool) {
 	require.False(t, resumed.Paused)
 	after, err := reg.GetAutoResumeBlocked(t.Context(), &registry.GetAutoResumeBlockedReq{})
 	require.NoError(t, err)
-	if !during.Blocked {
-		// PENDING_IMPL: the production factory must connect its nib client to OperatorActor.
-		t.Skip("pending implementation in next worker")
-	}
 	require.True(t, during.Blocked)
 	require.False(t, after.Blocked)
 }

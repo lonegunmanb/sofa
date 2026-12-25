@@ -282,10 +282,6 @@ func stage16AssertExplicitSource(t *testing.T, f *stage16EvacuationRig, estopGen
 	require.Equal(t, f.ref.Generation, control.Generation)
 	require.Equal(t, f.first.ControlVersion+1, control.ControlVersion)
 	require.Equal(t, estopGeneration, control.EstopGeneration)
-	if control.Source == "" {
-		// PENDING_IMPL: sofa must transmit explicit provenance instead of relying on nib's legacy inference.
-		t.Skip("pending implementation in next worker")
-	}
 	assert.Equal(t, want, control.Source)
 }
 
@@ -347,10 +343,6 @@ func testStage16PauseUpgradesEvacuation(t *testing.T, estop bool) {
 	require.NoError(t, err)
 	require.Equal(t, run.RunStatusPaused, qcRunStatus(t, f.h))
 	require.Equal(t, f.first.ControlVersion+1, qcNodeSummary(t, f.h, "worker.w1").ControlVersion)
-	if control.Source == "" {
-		// PENDING_IMPL: the upgrade succeeds by legacy inference, but sofa must send its provenance.
-		t.Skip("pending implementation in next worker")
-	}
 	require.Equal(t, want, control.Source)
 }
 
@@ -378,12 +370,7 @@ func testStage16SystemPause(t *testing.T, embedded bool) {
 	require.False(t, resumed.Paused)
 	after, err := f.registry.GetAutoResumeBlocked(t.Context(), &registry.GetAutoResumeBlockedReq{})
 	require.NoError(t, err)
-	if !latch.Blocked {
-		require.Equal(t, model.TaskStatusQueued, duringPause.Status, "reproduce the latch bypass while #149 is active")
-		require.Len(t, resumes, 1)
-		// PENDING_IMPL: #149 must synchronously propagate both directions to the work-plane latch.
-		t.Skip("pending implementation in next worker")
-	}
+	require.True(t, latch.Blocked, "#149 SystemPause must synchronously block the work-plane auto-resume latch")
 	assert.Equal(t, model.TaskStatusPaused, duringPause.Status)
 	assert.Equal(t, f.ref.Attempt, duringPause.Attempt)
 	assert.Empty(t, resumes)

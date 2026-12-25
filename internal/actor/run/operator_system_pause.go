@@ -64,16 +64,97 @@ func (a *OperatorActor) SystemPause(ctx context.Context, req *SystemPauseReq) (*
 		return nil, err
 	}
 	pruned := pruneExpiredSchedulingLeasesLocked(&st, now)
+	// Establish the work-plane evacuation fence before the pause becomes observable. A failed
+	// write persists a generation-scoped unsynced intent that recovery reconciles.
+	latchGen := pauseLatchGenerationLocked(st)
+	if st.PendingSystemEstop != nil && latchGen > pendingEstopGenerationLocked(st) {
+		// A newer Pause All supersedes an unacknowledged E-Stop intent.
+		st.PendingSystemEstop = nil
+		pruned = true
+	}
+	latchChanged, latchErr := a.syncWorkPlaneLatchLocked(ctx, &st, latchGen, true)
+	pruned = pruned || latchChanged
+	if latchErr != nil {
+		resp, err := a.deferSystemPauseForLatchLocked(ctx, &st, req, now, pruned)
+		if err != nil {
+			return nil, err
+		}
+		if resp != nil {
+			resp.RegistryLatchError = latchErr.Error()
+		}
+		return resp, nil
+	}
+	var resp *SystemPauseResp
 	switch {
 	case st.PendingSystemPause != nil:
-		return a.systemPauseWithPendingLocked(ctx, &st, now, pruned)
+		resp, err = a.systemPauseWithPendingLocked(ctx, &st, now, pruned)
 	case activeSchedulingLeaseCountLocked(st) > 0:
-		return a.systemPauseWhileLeasedLocked(ctx, &st, req, now)
+		resp, err = a.systemPauseWhileLeasedLocked(ctx, &st, req, now)
 	case st.SystemPause != nil && st.SystemPause.Paused:
-		return a.systemPauseIdempotentLocked(ctx, &st, pruned)
+		resp, err = a.systemPauseIdempotentLocked(ctx, &st, pruned)
 	default:
-		return a.systemPauseFreshLocked(ctx, &st, req, now)
+		resp, err = a.systemPauseFreshLocked(ctx, &st, req, now)
 	}
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+// deferSystemPauseForLatchLocked persists a deferred pause when the work-plane evacuation fence
+// could not be established, so Paused is never observable while AutoResumeBlocked is unknown.
+// Caller holds a.mu.
+func (a *OperatorActor) deferSystemPauseForLatchLocked(ctx context.Context, st *persistedOperatorState, req *SystemPauseReq, now time.Time, modified bool) (*SystemPauseResp, error) {
+	if st.PendingSystemPause == nil && (st.SystemPause == nil || !st.SystemPause.Paused) {
+		eligible := filterPauseEligibleLocked(*st, mergeRunIDs(systemPauseTargets(*st), transitionPendingRunIDs(*st)))
+		if a.opts.SystemRunController == nil && len(eligible) > 0 {
+			a.mu.Unlock()
+			return nil, errors.New("operator: system run controller not configured")
+		}
+		gen := pauseLatchGenerationLocked(*st)
+		st.SystemGeneration = max(st.SystemGeneration, gen)
+		st.PendingSystemPause = &PendingSystemPauseState{
+			Generation:   gen,
+			Reason:       strings.TrimSpace(req.Reason),
+			GraceSeconds: cloneIntPtr(req.GraceSeconds),
+			Immediate:    req.Immediate,
+			RequestedAt:  now,
+			TargetRunIDs: eligible,
+		}
+		a.bumpSystemStatusLocked(st, now)
+		modified = true
+	}
+	if modified {
+		if saveErr := a.saveStateLocked(ctx, *st); saveErr != nil {
+			a.mu.Unlock()
+			return nil, saveErr
+		}
+	}
+	var resp *SystemPauseResp
+	if st.PendingSystemPause != nil {
+		resp = buildSystemPauseResp(*st)
+	} else {
+		resp = optimisticSystemRespLocked(*st)
+	}
+	delay := pendingPauseFinalizeDelayLocked(*st, now)
+	a.mu.Unlock()
+	if delay > 0 {
+		a.scheduleSystemPauseFinalizeReminder(ctx, delay)
+	}
+	a.publishSystemPauseStatus(ctx, resp)
+	return resp, nil
+}
+
+// setAutoResumeBlocked synchronously propagates the global pause lock to the work-plane registry
+// latch so evacuation completion cannot auto-resume tasks while #149 is active.
+func (a *OperatorActor) setAutoResumeBlocked(ctx context.Context, blocked bool) error {
+	if a.opts.NibClient == nil {
+		return nil
+	}
+	if _, err := a.opts.NibClient.SetAutoResumeBlocked(ctx, blocked); err != nil {
+		return fmt.Errorf("operator: set auto-resume blocked=%t: %w", blocked, err)
+	}
+	return nil
 }
 
 // systemPauseWithPendingLocked handles a repeated Pause All while a deferred pause is still
@@ -224,12 +305,20 @@ func (a *OperatorActor) SystemEmergencyStop(ctx context.Context, req *SystemEmer
 		return nil, err
 	}
 	if sp := st.SystemPause; sp != nil && sp.Paused && sp.EStop {
-		resp, saveErr := a.systemEmergencyStopExistingLocked(ctx, st)
-		a.mu.Unlock()
-		return resp, saveErr
+		return a.systemEmergencyStopActiveLocked(ctx, &st)
+	}
+	if st.PendingSystemEstop != nil {
+		return a.completePendingEstopOnStopLocked(ctx, &st, now)
 	}
 	eligible := filterPauseEligibleLocked(st, mergeRunIDs(systemPauseTargets(st), transitionPendingRunIDs(st)))
 	gen := st.SystemGeneration + 1
+	// E-Stop must fence evacuation in the work plane before its lock becomes effective. A
+	// transient latch error is retried synchronously; if the latch is still unacknowledged the
+	// E-Stop stays pending and is never published as effective.
+	_, latchErr := a.retryWorkPlaneLatchLocked(ctx, &st, gen, true, 3)
+	if latchErr != nil {
+		return a.deferEstopOnLatchOutageLocked(ctx, &st, req, gen, now, latchErr)
+	}
 	st.SystemGeneration = gen
 	lock := &SystemPauseState{
 		Paused:     true,
@@ -274,6 +363,9 @@ func (a *OperatorActor) SystemEmergencyStop(ctx context.Context, req *SystemEmer
 	resp := optimisticSystemRespLocked(st)
 	resp.EStop = true
 	resp.PauseSource = PauseSourceEstop
+	if latchErr != nil {
+		resp.RegistryLatchError = latchErr.Error()
+	}
 	a.mu.Unlock()
 	if len(tr.Targets) == 0 {
 		a.unregisterSystemPauseFinalizeReminder(ctx)
@@ -286,12 +378,61 @@ func (a *OperatorActor) SystemEmergencyStop(ctx context.Context, req *SystemEmer
 	return resp, nil
 }
 
+// deferEstopOnLatchOutageLocked keeps a new E-Stop pending while its work-plane latch write
+// fails and surfaces the latch error on the response. It expects a.mu held.
+func (a *OperatorActor) deferEstopOnLatchOutageLocked(ctx context.Context, st *persistedOperatorState, req *SystemEmergencyStopReq, gen uint64, now time.Time, latchErr error) (*SystemPauseResp, error) {
+	resp, deferErr := a.deferSystemEstopForLatchLocked(ctx, st, req, gen, now)
+	if deferErr != nil {
+		return nil, deferErr
+	}
+	if resp != nil {
+		resp.RegistryLatchError = latchErr.Error()
+	}
+	return resp, nil
+}
+
+// systemEmergencyStopActiveLocked retries the E-Stop latch and converges an already-active lock.
+// It expects a.mu held and releases it before returning.
+func (a *OperatorActor) systemEmergencyStopActiveLocked(ctx context.Context, st *persistedOperatorState) (*SystemPauseResp, error) {
+	sp := st.SystemPause
+	gen := max(sp.Generation, st.SystemGeneration)
+	latchChanged, latchErr := a.retryWorkPlaneLatchLocked(ctx, st, gen, true, 3)
+	resp, saveErr := a.systemEmergencyStopExistingLocked(ctx, st, latchChanged)
+	if resp != nil && latchErr != nil {
+		resp.RegistryLatchError = latchErr.Error()
+	}
+	a.mu.Unlock()
+	return resp, saveErr
+}
+
+// completePendingEstopOnStopLocked reconciles a pending E-Stop when another E-Stop request arrives.
+// It expects a.mu held and releases it before returning.
+func (a *OperatorActor) completePendingEstopOnStopLocked(ctx context.Context, st *persistedOperatorState, now time.Time) (*SystemPauseResp, error) {
+	resp, startGen, recErr := a.reconcilePendingEstopLocked(ctx, st, now)
+	if recErr != nil {
+		pendingResp := buildSystemPauseResp(*st)
+		pendingResp.RegistryLatchError = recErr.Error()
+		a.mu.Unlock()
+		a.scheduleSystemPauseFinalizeReminder(ctx, time.Second)
+		return pendingResp, nil //nolint:nilerr // a transient latch outage keeps the E-Stop pending and is reported via RegistryLatchError
+	}
+	if resp == nil {
+		resp = buildSystemPauseResp(*st)
+	}
+	a.mu.Unlock()
+	a.unregisterSystemPauseFinalizeReminder(ctx)
+	if startGen != 0 {
+		go a.runSystemTransition(context.WithoutCancel(ctx), startGen)
+	}
+	a.publishSystemPauseStatus(ctx, resp)
+	return resp, nil
+}
+
 // systemEmergencyStopExistingLocked converges an already-active E-Stop lock: it drops any
 // lingering scheduling admission leases, retries an incomplete transition, and returns the
 // estop-provenance response.
-func (a *OperatorActor) systemEmergencyStopExistingLocked(ctx context.Context, st persistedOperatorState) (*SystemPauseResp, error) {
-	modified := false
-	if activeSchedulingLeaseCountLocked(st) > 0 {
+func (a *OperatorActor) systemEmergencyStopExistingLocked(ctx context.Context, st *persistedOperatorState, modified bool) (*SystemPauseResp, error) {
+	if activeSchedulingLeaseCountLocked(*st) > 0 {
 		st.SchedulingLeases = map[string]SchedulingAdmissionLease{}
 		modified = true
 	}
@@ -302,17 +443,211 @@ func (a *OperatorActor) systemEmergencyStopExistingLocked(ctx context.Context, s
 		}
 	}
 	if modified {
-		if err := a.saveStateLocked(ctx, st); err != nil {
+		if err := a.saveStateLocked(ctx, *st); err != nil {
 			return nil, err
 		}
 	}
-	resp := optimisticSystemRespLocked(st)
+	resp := optimisticSystemRespLocked(*st)
 	resp.EStop = true
 	resp.PauseSource = PauseSourceEstop
 	if startGen != 0 {
 		go a.runSystemTransition(context.WithoutCancel(ctx), startGen)
 	}
 	return resp, nil
+}
+
+// deferSystemEstopForLatchLocked persists a generation-scoped pending E-Stop when the work-plane
+// evacuation latch could not be acknowledged. The E-Stop lock itself is not effective until a
+// recovery/reminder path reconciles the latch, so no lease is dropped and no E-Stop status is
+// published. To ensure an evacuation completion can never requeue the affected tasks during the
+// outage, it immediately persists and drives the equivalent per-Run E-Stop transition so every
+// RunActor escalates its nib task attempt to durable estop provenance. Caller holds a.mu.
+func (a *OperatorActor) deferSystemEstopForLatchLocked(
+	ctx context.Context,
+	st *persistedOperatorState,
+	req *SystemEmergencyStopReq,
+	gen uint64,
+	now time.Time,
+) (*SystemPauseResp, error) {
+	eligible := filterPauseEligibleLocked(*st, mergeRunIDs(systemPauseTargets(*st), transitionPendingRunIDs(*st)))
+	if a.opts.SystemRunController == nil && len(eligible) > 0 {
+		a.mu.Unlock()
+		return nil, errors.New("operator: system run controller not configured")
+	}
+	reason := strings.TrimSpace(req.Reason)
+	st.PendingSystemPause = nil
+	st.PendingSystemEstop = &PendingSystemEstopState{
+		Generation:  gen,
+		Reason:      reason,
+		RequestedAt: now,
+	}
+	if gen > st.SystemGeneration {
+		st.SystemGeneration = gen
+	}
+	fence := &SystemPauseTransition{
+		Generation:    gen,
+		DesiredPaused: true,
+		Reason:        reason,
+		Immediate:     true,
+		PausedAt:      now,
+		StartedAt:     now,
+		Targets:       buildTransitionTargets(eligible, PauseSourceEstop),
+	}
+	if len(fence.Targets) == 0 {
+		fence.CompletedAt = now
+	}
+	st.SystemTransition = fence
+	a.bumpSystemStatusLocked(st, now)
+	if saveErr := a.saveStateLocked(ctx, *st); saveErr != nil {
+		a.mu.Unlock()
+		return nil, saveErr
+	}
+	start := len(fence.Targets) > 0 && a.markInFlightLocked(gen)
+	resp := buildSystemPauseResp(*st)
+	a.mu.Unlock()
+	if start {
+		go a.runSystemTransition(context.WithoutCancel(ctx), gen)
+	}
+	a.scheduleSystemPauseFinalizeReminder(ctx, time.Second)
+	a.publishSystemPauseStatus(ctx, resp)
+	return resp, nil
+}
+
+// reconcilePendingEstopLocked finalizes a deferred E-Stop once its work-plane latch is
+// acknowledged, committing the durable lock and transition. Caller holds a.mu.
+func (a *OperatorActor) reconcilePendingEstopLocked(
+	ctx context.Context,
+	st *persistedOperatorState,
+	now time.Time,
+) (*SystemPauseResp, uint64, error) {
+	pending := st.PendingSystemEstop
+	if pending == nil {
+		return nil, 0, nil
+	}
+	gen := pending.Generation
+	if gen == 0 {
+		gen = st.SystemGeneration
+	}
+	if gen < st.SystemGeneration {
+		// A newer pause/resume generation superseded this E-Stop intent.
+		st.PendingSystemEstop = nil
+		if err := a.saveStateLocked(ctx, *st); err != nil {
+			return nil, 0, err
+		}
+		return nil, 0, nil
+	}
+	changed, latchErr := a.retryWorkPlaneLatchLocked(ctx, st, gen, true, 3)
+	if latchErr != nil {
+		if changed {
+			_ = a.saveStateLocked(ctx, *st)
+		}
+		return nil, 0, latchErr
+	}
+	eligible := filterPauseEligibleLocked(*st, mergeRunIDs(systemPauseTargets(*st), transitionPendingRunIDs(*st)))
+	lock := &SystemPauseState{
+		Paused:     true,
+		EStop:      true,
+		Reason:     pending.Reason,
+		Immediate:  true,
+		PausedAt:   pending.RequestedAt,
+		UpdatedAt:  now,
+		Generation: gen,
+	}
+	if lock.PausedAt.IsZero() {
+		lock.PausedAt = now
+	}
+	if prev := st.SystemPause; prev != nil && prev.Paused && !prev.PausedAt.IsZero() {
+		lock.PausedAt = prev.PausedAt
+	}
+	st.PendingSystemEstop = nil
+	st.PendingSystemPause = nil
+	st.SchedulingLeases = map[string]SchedulingAdmissionLease{}
+	tr := reusableDeferredEstopTransition(*st, gen, eligible, lock.PausedAt, now)
+	tr.Reason = lock.Reason
+	tr.Immediate = true
+	tr.PausedAt = lock.PausedAt
+	if len(tr.Targets) == 0 && tr.CompletedAt.IsZero() {
+		tr.CompletedAt = now
+	}
+	lock.Transition = tr
+	st.SystemPause = lock
+	st.SystemTransition = tr
+	if gen > st.SystemGeneration {
+		st.SystemGeneration = gen
+	}
+	a.bumpSystemStatusLocked(st, now)
+	if saveErr := a.saveStateLocked(ctx, *st); saveErr != nil {
+		return nil, 0, saveErr
+	}
+	var startGen uint64
+	if transitionIncomplete(tr) && a.markInFlightLocked(gen) {
+		startGen = gen
+	}
+	resp := optimisticSystemRespLocked(*st)
+	resp.EStop = true
+	resp.PauseSource = PauseSourceEstop
+	return resp, startGen, nil
+}
+
+// reusableDeferredEstopTransition reuses the fence transition persisted during the latch outage
+// so already-applied E-Stop targets keep their recorded state instead of being re-driven from
+// scratch. Runs admitted while the latch was unacknowledged are merged in so activation fences
+// every eligible Run; a completed transition is reopened to drive them.
+func reusableDeferredEstopTransition(
+	st persistedOperatorState,
+	gen uint64,
+	eligible []string,
+	pausedAt time.Time,
+	now time.Time,
+) *SystemPauseTransition {
+	tr := st.SystemTransition
+	if tr == nil || tr.Generation != gen || !tr.DesiredPaused {
+		return &SystemPauseTransition{
+			Generation:    gen,
+			DesiredPaused: true,
+			Immediate:     true,
+			PausedAt:      pausedAt,
+			StartedAt:     now,
+			Targets:       buildTransitionTargets(eligible, PauseSourceEstop),
+		}
+	}
+	mergeDeferredEstopTargetsLocked(tr, eligible)
+	return tr
+}
+
+// mergeDeferredEstopTargetsLocked adds Runs that became eligible while a deferred E-Stop's
+// work-plane latch was unacknowledged to the reused fence transition as pending E-Stop targets.
+// Existing target progress is preserved and a completed transition is reopened so the new targets
+// are driven on the recovered generation. Caller holds a.mu.
+func mergeDeferredEstopTargetsLocked(tr *SystemPauseTransition, eligible []string) {
+	if tr == nil {
+		return
+	}
+	known := make(map[string]struct{}, len(tr.Targets))
+	for _, target := range tr.Targets {
+		known[target.RunID] = struct{}{}
+	}
+	added := false
+	for _, runID := range eligible {
+		if _, ok := known[runID]; ok {
+			continue
+		}
+		tr.Targets = append(tr.Targets, SystemPauseTarget{
+			RunID:       runID,
+			State:       SystemTargetPending,
+			PauseSource: PauseSourceEstop,
+		})
+		known[runID] = struct{}{}
+		added = true
+	}
+	if !added {
+		return
+	}
+	if !tr.CompletedAt.IsZero() {
+		tr.CompletedAt = time.Time{}
+		tr.RetryAttempt = 0
+		tr.RetryDueAt = time.Time{}
+	}
 }
 
 // SystemResume clears the durable global pause lock and persists a generation-fenced resume
@@ -325,15 +660,35 @@ func (a *OperatorActor) SystemResume(ctx context.Context, _ *SystemResumeReq) (*
 		a.mu.Unlock()
 		return nil, err
 	}
-	pruneExpiredSchedulingLeasesLocked(&st, now)
-	switch {
-	case st.PendingSystemPause != nil && (st.SystemPause == nil || !st.SystemPause.Paused):
-		return a.systemResumeCancelPendingLocked(ctx, &st, now)
-	case st.SystemPause == nil || !st.SystemPause.Paused:
-		return a.systemResumeIdempotentLocked(ctx, &st)
-	default:
-		return a.systemResumeFreshLocked(ctx, &st, now)
+	pruned := pruneExpiredSchedulingLeasesLocked(&st, now)
+	resumeGen := st.SystemGeneration
+	if st.PendingSystemPause != nil || st.PendingSystemEstop != nil || (st.SystemPause != nil && st.SystemPause.Paused) {
+		resumeGen = st.SystemGeneration + 1
 	}
+	// Persist a generation-scoped clear intent with the resume commit so a failed HTTP clear is
+	// always recoverable and a newer pause can supersede it.
+	if a.opts.NibClient != nil && markWorkPlaneLatchIntentLocked(&st, resumeGen, false) {
+		pruned = true
+	}
+	needsLatchSync := a.opts.NibClient != nil && workPlaneLatchPendingSync(st, resumeGen, false)
+	var resp *SystemPauseResp
+	switch {
+	case (st.PendingSystemPause != nil || st.PendingSystemEstop != nil) && (st.SystemPause == nil || !st.SystemPause.Paused):
+		resp, err = a.systemResumeCancelPendingLocked(ctx, &st, now)
+	case st.SystemPause == nil || !st.SystemPause.Paused:
+		resp, err = a.systemResumeIdempotentLocked(ctx, &st, pruned)
+	default:
+		resp, err = a.systemResumeFreshLocked(ctx, &st, now)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if needsLatchSync {
+		if latchErr := a.reconcilePendingWorkPlaneLatch(ctx, resumeGen, false); latchErr != nil && resp != nil {
+			resp.RegistryLatchError = latchErr.Error()
+		}
+	}
+	return resp, nil
 }
 
 // systemResumeCancelPendingLocked cancels a deferred Pause All that has not committed its lock.
@@ -342,6 +697,7 @@ func (a *OperatorActor) systemResumeCancelPendingLocked(ctx context.Context, st 
 	gen := st.SystemGeneration + 1
 	st.SystemGeneration = gen
 	st.PendingSystemPause = nil
+	st.PendingSystemEstop = nil
 	targets := mergeRunIDs(systemResumeTargets(*st), transitionPendingRunIDs(*st))
 	if a.opts.SystemRunController == nil && len(targets) > 0 {
 		a.mu.Unlock()
@@ -375,7 +731,11 @@ func (a *OperatorActor) systemResumeCancelPendingLocked(ctx context.Context, st 
 
 // systemResumeIdempotentLocked returns the current unpaused summary and retries an incomplete
 // resume transition. Caller holds a.mu.
-func (a *OperatorActor) systemResumeIdempotentLocked(ctx context.Context, st *persistedOperatorState) (*SystemPauseResp, error) {
+func (a *OperatorActor) systemResumeIdempotentLocked(ctx context.Context, st *persistedOperatorState, pruned bool) (*SystemPauseResp, error) {
+	if st.PendingSystemEstop != nil {
+		st.PendingSystemEstop = nil
+		pruned = true
+	}
 	var startGen uint64
 	resp := buildSystemPauseResp(*st)
 	if tr := st.SystemTransition; tr != nil && !tr.DesiredPaused && transitionIncomplete(tr) {
@@ -383,6 +743,12 @@ func (a *OperatorActor) systemResumeIdempotentLocked(ctx context.Context, st *pe
 			startGen = tr.Generation
 		}
 		resp = optimisticSystemRespLocked(*st)
+	}
+	if pruned {
+		if saveErr := a.saveStateLocked(ctx, *st); saveErr != nil {
+			a.mu.Unlock()
+			return nil, saveErr
+		}
 	}
 	a.mu.Unlock()
 	if startGen != 0 {
@@ -402,6 +768,7 @@ func (a *OperatorActor) systemResumeFreshLocked(ctx context.Context, st *persist
 	st.SystemGeneration = gen
 	st.SystemPause = nil
 	st.PendingSystemPause = nil
+	st.PendingSystemEstop = nil
 	tr := &SystemPauseTransition{
 		Generation:    gen,
 		DesiredPaused: false,
@@ -729,21 +1096,58 @@ func (a *OperatorActor) clearInFlight(gen uint64) {
 // runSystemTransition applies every incomplete target of transition gen outside the actor turn.
 func (a *OperatorActor) runSystemTransition(ctx context.Context, gen uint64) {
 	defer a.clearInFlight(gen)
+	for {
+		tr, targets, pending, ok, err := a.snapshotSystemTransition(ctx, gen)
+		if err != nil {
+			a.scheduleSystemTransitionRetry(ctx, gen)
+			return
+		}
+		if !ok || !pending {
+			return
+		}
+		if a.sweepSystemTransitionTargets(ctx, gen, tr, targets) {
+			a.scheduleSystemTransitionRetry(ctx, gen)
+			return
+		}
+		// Re-sweep: targets appended concurrently (e.g. a Run admitted during a deferred E-Stop
+		// latch outage) must be driven before this goroutine releases the in-flight marker.
+	}
+}
+
+// snapshotSystemTransition returns the current transition snapshot for gen. When no target remains
+// incomplete it releases the in-flight marker under the same lock as the completion check so a
+// concurrent target append either sees the marker and re-sweeps or starts a fresh run.
+func (a *OperatorActor) snapshotSystemTransition(
+	ctx context.Context,
+	gen uint64,
+) (SystemPauseTransition, []SystemPauseTarget, bool, bool, error) {
 	a.mu.Lock()
+	defer a.mu.Unlock()
 	st, err := a.loadStateLocked(ctx)
 	if err != nil {
-		a.mu.Unlock()
-		a.scheduleSystemTransitionRetry(ctx, gen)
-		return
+		return SystemPauseTransition{}, nil, false, false, err
 	}
 	if st.SystemGeneration != gen || st.SystemTransition == nil || st.SystemTransition.Generation != gen {
-		a.mu.Unlock()
-		return
+		return SystemPauseTransition{}, nil, false, false, nil
 	}
 	tr := *st.SystemTransition
 	tr.GraceSeconds = cloneIntPtr(tr.GraceSeconds)
 	targets := append([]SystemPauseTarget(nil), tr.Targets...)
-	a.mu.Unlock()
+	pending := transitionIncomplete(st.SystemTransition)
+	if !pending {
+		delete(a.inFlight, gen)
+	}
+	return tr, targets, pending, true, nil
+}
+
+// sweepSystemTransitionTargets applies every incomplete target in one snapshot. It reports whether
+// a retryable failure requires the durable retry wake.
+func (a *OperatorActor) sweepSystemTransitionTargets(
+	ctx context.Context,
+	gen uint64,
+	tr SystemPauseTransition,
+	targets []SystemPauseTarget,
+) bool {
 	retryableFailure := false
 	for _, target := range targets {
 		if target.State == SystemTargetApplied || target.State == SystemTargetSkipped {
@@ -751,24 +1155,20 @@ func (a *OperatorActor) runSystemTransition(ctx context.Context, gen uint64) {
 		}
 		current, stateErr := a.systemTransitionStillCurrent(ctx, gen)
 		if stateErr != nil {
-			a.scheduleSystemTransitionRetry(ctx, gen)
-			return
+			return true
 		}
 		if !current {
-			return
+			return false
 		}
 		result := a.applySystemTransitionTarget(ctx, gen, tr, target)
 		if recordErr := a.recordSystemTransitionResult(ctx, result); recordErr != nil {
-			a.scheduleSystemTransitionRetry(ctx, gen)
-			return
+			return true
 		}
 		if result.ApplyError != "" {
 			retryableFailure = true
 		}
 	}
-	if retryableFailure {
-		a.scheduleSystemTransitionRetry(ctx, gen)
-	}
+	return retryableFailure
 }
 
 // recordSystemTransitionResult reports progress through the Dapr actor client in production so
@@ -1277,7 +1677,8 @@ func buildSystemPauseResp(st persistedOperatorState) *SystemPauseResp {
 	if sp := st.SystemPause; sp != nil && sp.Paused && sp.EStop {
 		applyWorkerEstopOutcomes(resp, sp)
 	}
-	if pending := st.PendingSystemPause; pending != nil {
+	latchPending := st.WorkPlaneLatch != nil && !st.WorkPlaneLatch.Synced
+	if pending := st.PendingSystemPause; pending != nil && !latchPending {
 		resp.Paused = true
 		resp.Reason = pending.Reason
 		resp.GraceSeconds = cloneIntPtr(pending.GraceSeconds)
@@ -1292,7 +1693,7 @@ func buildSystemPauseResp(st persistedOperatorState) *SystemPauseResp {
 		resp.PendingCount = len(resp.PendingRunIDs)
 	}
 	countPausedRunsResp(resp, st.Runs)
-	if st.PendingSystemPause != nil {
+	if st.PendingSystemPause != nil && !latchPending {
 		resp = applyOptimisticPause(resp, st)
 	}
 	return resp
@@ -1519,11 +1920,36 @@ func (a *OperatorActor) recoverSystemTransitionLocked(ctx context.Context, st *p
 	if st.PendingSystemPause != nil {
 		return a.recoverPendingSystemPauseLocked(ctx, st, now, changed)
 	}
+	if st.PendingSystemEstop != nil {
+		// A deferred E-Stop must never be normalized into an effective lock before its work-plane
+		// latch is acknowledged; reconcile the latch first and only then publish the E-Stop lock.
+		_, startGen, recErr := a.reconcilePendingEstopLocked(ctx, st, now)
+		if recErr != nil {
+			a.scheduleSystemPauseFinalizeReminder(ctx, time.Second)
+			return 0, recErr
+		}
+		if st.PendingSystemEstop != nil || (st.SystemPause != nil && st.SystemPause.Paused) {
+			a.unregisterSystemPauseFinalizeReminder(ctx)
+			return startGen, nil
+		}
+		// The pending intent was superseded by a newer generation; continue normal recovery.
+		changed = false
+	}
 	if a.normalizePauseLockWithoutTransitionLocked(st, now) {
 		changed = true
 	}
 	if a.normalizeTransitionForRecoveryLocked(st) {
 		changed = true
+	}
+	latchChanged, latchErr := a.reconcileWorkPlaneLatchLocked(ctx, st)
+	if latchChanged {
+		changed = true
+	}
+	if latchErr != nil {
+		if changed {
+			_ = a.saveStateLocked(ctx, *st)
+		}
+		return 0, latchErr
 	}
 	if changed {
 		a.bumpSystemStatusLocked(st, now)
@@ -1546,7 +1972,21 @@ func (a *OperatorActor) recoverSystemTransitionLocked(ctx context.Context, st *p
 func (a *OperatorActor) recoverPendingSystemPauseLocked(ctx context.Context, st *persistedOperatorState, now time.Time, changed bool) (uint64, error) {
 	if activeSchedulingLeaseCountLocked(*st) == 0 {
 		_, startGen, finErr := a.finalizePendingPauseLocked(ctx, st, now)
-		return startGen, finErr
+		if finErr != nil {
+			a.scheduleSystemPauseFinalizeReminder(ctx, time.Second)
+			return 0, finErr
+		}
+		return startGen, nil
+	}
+	latchChanged, latchErr := a.reconcileWorkPlaneLatchLocked(ctx, st)
+	if latchChanged {
+		changed = true
+	}
+	if latchErr != nil {
+		if changed {
+			_ = a.saveStateLocked(ctx, *st)
+		}
+		return 0, latchErr
 	}
 	if changed {
 		if err := a.saveStateLocked(ctx, *st); err != nil {
