@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -30,13 +31,23 @@ func TestStage16EmbeddedShutdownPubSub(t *testing.T) {
 	nib, err := nibserver.New(nibserver.Config{DevMode: true, APIToken: stage16CallbackToken,
 		WorkerShutdownReceiver: func(_ context.Context, ev registry.WorkerShutdownEvent) (bool, error) {
 			seen = append(seen, ev)
-			return len(seen) == 1, nil // Exercise retry propagation and eventual acknowledgement.
+			if len(seen) == 1 {
+				return true, errors.New("transient shutdown receiver failure")
+			}
+			return false, nil
 		},
 	})
 	require.NoError(t, err)
-	srv, err := New(Config{DevMode: true, APIToken: stage16CallbackToken, AppAPIToken: stage16CallbackToken,
+	srv, err := New(Config{DevMode: true, InternalAddr: "127.0.0.1:0", APIToken: stage16CallbackToken, AppAPIToken: stage16CallbackToken,
 		WorkerShutdownHandler: nib.HandleWorkerShutdownEvent})
 	require.NoError(t, err)
+
+	require.NoError(t, srv.StartInternal(t.Context()))
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		assert.NoError(t, srv.Stop(ctx))
+	})
 
 	discovery := stage16Callback(srv.InternalHandler(), http.MethodGet, "/dapr/subscribe", stage16CallbackToken, nil)
 	require.Equal(t, http.StatusOK, discovery.Code, discovery.Body.String())
@@ -77,7 +88,7 @@ func stage16Callback(handler http.Handler, method, path, token string, raw []byt
 	req := httptest.NewRequest(method, path, bytes.NewReader(raw))
 	req.Header.Set("Content-Type", "application/cloudevents+json")
 	if token != "" {
-		req.Header.Set("dapr-api-token", token)
+		req.Header.Set(common.APITokenKey, token)
 	}
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
