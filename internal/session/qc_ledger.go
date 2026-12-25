@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -172,6 +173,18 @@ func (l *QCLedger) AdvanceFreezeBaselineForScopeExpansion(currentEffectiveRound 
 	l.freezeBaselineRound = currentEffectiveRound - 1
 }
 
+// ResetFreezeBaselineForFreshQC sets FreezeBaselineRound to max(0, currentEffectiveRound-1)
+// so a post-arbitration stateless fresh QC round starts at relRound = 1.
+func (l *QCLedger) ResetFreezeBaselineForFreshQC(currentEffectiveRound int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if currentEffectiveRound <= 1 {
+		l.freezeBaselineRound = 0
+		return
+	}
+	l.freezeBaselineRound = currentEffectiveRound - 1
+}
+
 // LastGrantedWritablePathsCount returns the last observed count of operator-granted writable paths.
 func (l *QCLedger) LastGrantedWritablePathsCount() int {
 	l.mu.Lock()
@@ -275,6 +288,7 @@ type openRoundGateState struct {
 type resolvedOpenIssue struct {
 	severity             string
 	autoDowngradedReason string
+	anchorLine           int
 }
 
 func (l *QCLedger) newOpenRoundGateStateLocked() openRoundGateState {
@@ -312,6 +326,8 @@ func (l *QCLedger) resolveAndValidateOpenIssueLocked(i int, in QCIssueInput, gs 
 	if err != nil {
 		return resolvedOpenIssue{}, fmt.Errorf("issues[%d]: %w", i, err)
 	}
+	anchorLine := resolveIssueAnchorLine(in)
+	in.AnchorLine = anchorLine
 	var downgradeReason string
 	if gs.enforced && severity == QCSeverityBlocker {
 		switch {
@@ -331,7 +347,7 @@ func (l *QCLedger) resolveAndValidateOpenIssueLocked(i int, in QCIssueInput, gs 
 	if err := validateOpenIssueFields(i, severity, in); err != nil {
 		return resolvedOpenIssue{}, err
 	}
-	return resolvedOpenIssue{severity: severity, autoDowngradedReason: downgradeReason}, nil
+	return resolvedOpenIssue{severity: severity, autoDowngradedReason: downgradeReason, anchorLine: anchorLine}, nil
 }
 
 func validateOpenIssueFields(i int, severity string, in QCIssueInput) error {
@@ -392,7 +408,7 @@ func (l *QCLedger) OpenIssues(inputs []QCIssueInput) ([]QCIssue, error) {
 			Code:                 strings.TrimSpace(in.Code),
 			Message:              strings.TrimSpace(in.Message),
 			Path:                 strings.TrimSpace(in.Path),
-			AnchorLine:           in.AnchorLine,
+			AnchorLine:           resolved[i].anchorLine,
 			CanonicalPath:        strings.TrimSpace(in.CanonicalPath),
 			Evidence:             strings.TrimSpace(in.Evidence),
 			RepairHint:           strings.TrimSpace(in.RepairHint),
@@ -411,8 +427,29 @@ func (l *QCLedger) OpenIssues(inputs []QCIssueInput) ([]QCIssue, error) {
 	return opened, nil
 }
 
+var qcPathTrailingLineRE = regexp.MustCompile(`:(\d+)(?::\d+)?(?:-\d+)?$`)
+
+func resolveIssueAnchorLine(in QCIssueInput) int {
+	if in.AnchorLine > 0 {
+		return in.AnchorLine
+	}
+	trimmed := strings.TrimSpace(in.Path)
+	if trimmed == "" {
+		return in.AnchorLine
+	}
+	m := qcPathTrailingLineRE.FindStringSubmatch(trimmed)
+	if len(m) < 2 {
+		return in.AnchorLine
+	}
+	line, err := strconv.Atoi(m[1])
+	if err != nil || line <= 0 {
+		return in.AnchorLine
+	}
+	return line
+}
+
 func blockerWithinDeltaLocked(in QCIssueInput, roots PathScopeRoots, delta DeltaLineSet) bool {
-	if delta == nil || in.AnchorLine <= 0 {
+	if delta == nil {
 		return false
 	}
 	rawPath := TrimPathLineSuffix(in.Path)
@@ -420,10 +457,17 @@ func blockerWithinDeltaLocked(in QCIssueInput, roots PathScopeRoots, delta Delta
 		return false
 	}
 	relPath, artifact, ok := ResolveQCPathScope(rawPath, roots)
-	if artifact || !ok || relPath == "" {
+	if !ok {
 		return false
 	}
-	return delta.Contains(relPath, in.AnchorLine)
+	if artifact {
+		return true
+	}
+	anchorLine := resolveIssueAnchorLine(in)
+	if anchorLine <= 0 || relPath == "" {
+		return false
+	}
+	return delta.Contains(relPath, anchorLine)
 }
 
 // UpdateIssueHint replaces the actionable repair_hint on an unresolved blocker and records

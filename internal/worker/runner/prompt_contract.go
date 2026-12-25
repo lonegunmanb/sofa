@@ -504,7 +504,7 @@ func qcLedgerHasSupersededIssue(ledger *session.QCLedger) bool {
 }
 
 // frozenQCAuditSystemPrompt is the narrowed lead instruction for frozen verification rounds (relRound > F).
-const frozenQCAuditSystemPrompt = "本轮为终局核销轮，仅执行已锁定的 /.sofa/qc-repros/* 验证旧单是否修复，并针对最新微补丁核查是否存在硬编码测试字面量作弊。"
+const frozenQCAuditSystemPrompt = "This is a frozen verification round. ONLY run the locked /.sofa/qc-repros/* repros to verify whether existing open blockers are fixed, and inspect the latest micro-patch for hardcoded test-literal cheating. Opening new blockers and updating repair_hint are disabled in frozen rounds: if you detect test-literal hardcoding or cheating on an open blocker, do NOT resolve that blocker—submit a `revise` verdict explaining the cheating evidence in `summary`."
 
 // buildQCSystemPrompt composes the full QC system prompt: the layout-aware lead
 // audit sentence followed by the host-owned read-only environment contract.

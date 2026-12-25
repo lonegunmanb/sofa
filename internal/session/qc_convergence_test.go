@@ -88,6 +88,17 @@ func TestConvergencePolicyDefaultsAndCustomQuotas(t *testing.T) {
 		assert.False(t, p.IsFrozenRelRound(1))
 		assert.True(t, p.IsFrozenRelRound(2))
 	})
+
+	t.Run("FrozenNonHostToolCap scales with open blockers", func(t *testing.T) {
+		assert.Equal(t, 12, FrozenNonHostToolCap(-1))
+		assert.Equal(t, 12, FrozenNonHostToolCap(0))
+		assert.Equal(t, 12, FrozenNonHostToolCap(1))
+		assert.Equal(t, 12, FrozenNonHostToolCap(2))
+		assert.Equal(t, 16, FrozenNonHostToolCap(3))
+		assert.Equal(t, 20, FrozenNonHostToolCap(4))
+		assert.Equal(t, 24, FrozenNonHostToolCap(5))
+		assert.Equal(t, 24, FrozenNonHostToolCap(10))
+	})
 }
 
 func TestUnifiedDiffDeltaSpansParsingAndContainment(t *testing.T) {
@@ -329,4 +340,127 @@ func TestQCProtocolToolsFrozenModeAndAnchorLineSchema(t *testing.T) {
 	assert.Contains(t, out.TextResultForLLM, `"accepted":true`)
 	assert.Contains(t, out.TextResultForLLM, `"auto_downgraded_reason":"frozen_round"`)
 	assert.Empty(t, ledger.OpenBlockerIssuesSnapshot())
+}
+
+func TestQCLedgerAnchorLineFallbackAndArtifactBlockersInRound2(t *testing.T) {
+	t.Parallel()
+
+	criteria := map[string]string{"quality": "must be correct"}
+	policy := ConvergencePolicy{MaxQCRounds: 4, FreezeAfterRound: 2, BlockerQuotas: []int{0, 5}}
+	diff := "--- a/pkg/foo.go\n+++ b/pkg/foo.go\n@@ -39,0 +40,5 @@\n+a\n+b\n+c\n+d\n+e\n"
+	delta := ParseUnifiedDiffDeltaSpans(diff, 10) // [30, 54]
+
+	ledger, err := NewQCLedger(criteria)
+	require.NoError(t, err)
+	ledger.SetCurrentRound(2)
+	ledger.SetRoundGate(QCRoundGateConfig{Policy: policy, DeltaSpans: delta, Enforce: true})
+
+	opened, err := ledger.OpenIssues([]QCIssueInput{
+		{
+			// Fallback :line inside delta -> stays blocker and preserves resolved AnchorLine.
+			Criterion:        "quality",
+			Code:             "PATH_LINE_IN_DELTA",
+			Message:          "bug at line 42",
+			Path:             "pkg/foo.go:42",
+			AnchorLine:       0,
+			Severity:         QCSeverityBlocker,
+			RealisticTrigger: "caller hits line 42",
+			ReproSnippet:     "Foo(42)",
+			RepairHint:       "Fix line 42. Regression test: Foo(42).",
+		},
+		{
+			// Fallback :line:col inside delta -> stays blocker and preserves resolved AnchorLine.
+			Criterion:        "quality",
+			Code:             "PATH_LINE_COL_IN_DELTA",
+			Message:          "bug at line 43 col 7",
+			Path:             "pkg/foo.go:43:7",
+			AnchorLine:       0,
+			Severity:         QCSeverityBlocker,
+			RealisticTrigger: "caller hits line 43",
+			ReproSnippet:     "Foo(43)",
+			RepairHint:       "Fix line 43. Regression test: Foo(43).",
+		},
+		{
+			// Fallback :line outside delta -> auto-downgraded, resolved AnchorLine preserved.
+			Criterion:  "quality",
+			Code:       "PATH_LINE_OUT_OF_DELTA",
+			Message:    "bug at line 999",
+			Path:       "pkg/foo.go:999",
+			AnchorLine: 0,
+			Severity:   QCSeverityBlocker,
+		},
+		{
+			// Explicit anchor_line takes precedence over :line suffix (42 in delta beats :999).
+			Criterion:        "quality",
+			Code:             "EXPLICIT_ANCHOR_WINS",
+			Message:          "explicit anchor wins",
+			Path:             "pkg/foo.go:999",
+			AnchorLine:       42,
+			Severity:         QCSeverityBlocker,
+			RealisticTrigger: "caller hits line 42",
+			ReproSnippet:     "Foo(42)",
+			RepairHint:       "Fix line 42. Regression test: Foo(42).",
+		},
+		{
+			// No anchor_line and no :line suffix -> auto-downgraded.
+			Criterion:  "quality",
+			Code:       "NO_LINE_AT_ALL",
+			Message:    "missing line",
+			Path:       "pkg/foo.go",
+			AnchorLine: 0,
+			Severity:   QCSeverityBlocker,
+		},
+		{
+			// Artifact-root blocker passes delta check in Round 2..F without anchor_line.
+			Criterion:        "quality",
+			Code:             "ARTIFACT_DEFECT",
+			Message:          "summary artifact missing required section",
+			Path:             ".sofa/artifacts/summary.md",
+			AnchorLine:       0,
+			Severity:         QCSeverityBlocker,
+			RealisticTrigger: "downstream consumer parses summary.md",
+			ReproSnippet:     "missing required heading in summary.md",
+			RepairHint:       "Add required heading to summary.md. Regression test: validate summary.md.",
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, opened, 6)
+
+	assert.Equal(t, QCSeverityBlocker, opened[0].Severity)
+	assert.Equal(t, 42, opened[0].AnchorLine)
+	assert.Empty(t, opened[0].AutoDowngradedReason)
+
+	assert.Equal(t, QCSeverityBlocker, opened[1].Severity)
+	assert.Equal(t, 43, opened[1].AnchorLine)
+	assert.Empty(t, opened[1].AutoDowngradedReason)
+
+	assert.Equal(t, QCSeverityNit, opened[2].Severity)
+	assert.Equal(t, 999, opened[2].AnchorLine)
+	assert.Equal(t, AutoDowngradeReasonOutsideDeltaDiff, opened[2].AutoDowngradedReason)
+
+	assert.Equal(t, QCSeverityBlocker, opened[3].Severity)
+	assert.Equal(t, 42, opened[3].AnchorLine)
+	assert.Empty(t, opened[3].AutoDowngradedReason)
+
+	assert.Equal(t, QCSeverityNit, opened[4].Severity)
+	assert.Equal(t, 0, opened[4].AnchorLine)
+	assert.Equal(t, AutoDowngradeReasonOutsideDeltaDiff, opened[4].AutoDowngradedReason)
+
+	assert.Equal(t, QCSeverityBlocker, opened[5].Severity)
+	assert.Empty(t, opened[5].AutoDowngradedReason)
+
+	// Artifact blockers are still subject to frozen-round freeze.
+	ledger.SetCurrentRound(3)
+	ledger.SetRoundGate(QCRoundGateConfig{Policy: policy, DeltaSpans: delta, Enforce: true})
+	frozenArt, err := ledger.OpenIssues([]QCIssueInput{{
+		Criterion: "quality",
+		Code:      "FROZEN_ARTIFACT",
+		Message:   "new artifact issue in frozen round",
+		Path:      "/.sofa/artifacts/summary.md",
+		Severity:  QCSeverityBlocker,
+	}})
+	require.NoError(t, err)
+	require.Len(t, frozenArt, 1)
+	assert.Equal(t, QCSeverityNit, frozenArt[0].Severity)
+	assert.Equal(t, AutoDowngradeReasonFrozenRound, frozenArt[0].AutoDowngradedReason)
 }

@@ -24,8 +24,13 @@ const (
 	// DefaultIncrementalQCNonHostToolCap is the non-host tool call cap for incremental rounds (2..F)
 	// when no custom Round 1 baseline is configured (half of the 40-step Round 1 baseline).
 	DefaultIncrementalQCNonHostToolCap = 20
-	// FrozenQCNonHostToolCap is the verification-level non-host tool call cap for frozen rounds (> F).
+	// FrozenQCNonHostToolCap is the static fallback verification-level non-host tool call cap
+	// for frozen rounds (> F) when open blocker count is unknown.
 	FrozenQCNonHostToolCap = 10
+	// MinFrozenQCNonHostToolCap is the minimum scaled non-host tool call cap for frozen rounds.
+	MinFrozenQCNonHostToolCap = 12
+	// MaxFrozenQCNonHostToolCap is the maximum scaled non-host tool call cap for frozen rounds.
+	MaxFrozenQCNonHostToolCap = 24
 )
 
 // ConvergencePolicy defines the N-round deterministic QC convergence schedule.
@@ -111,6 +116,15 @@ func (p ConvergencePolicy) NonHostToolCapForRelRound(relRound, round1Baseline in
 		return max(1, round1Baseline/2)
 	}
 	return DefaultIncrementalQCNonHostToolCap
+}
+
+// FrozenNonHostToolCap scales the verification-level non-host tool call cap for frozen rounds
+// based on the number of currently open blockers: min(24, max(12, 4*openBlockers+4)).
+func FrozenNonHostToolCap(openBlockers int) int {
+	if openBlockers < 0 {
+		openBlockers = 0
+	}
+	return min(MaxFrozenQCNonHostToolCap, max(MinFrozenQCNonHostToolCap, 4*openBlockers+4))
 }
 
 // DeltaLineSet checks whether a workspace-relative file path and 1-based line number fall within

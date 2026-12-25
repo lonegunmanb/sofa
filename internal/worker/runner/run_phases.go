@@ -474,6 +474,7 @@ func (r *WorkerRunner) buildFreshQCOverride(ctx context.Context, st *runState) (
 	st.forceFreshNextQC = false
 	st.lastQCSessionID = ""
 	st.qcLedger.SupersedeAllOpenIssues(session.QCSupersededByArbitrationReason, st.qcRound)
+	st.qcLedger.ResetFreezeBaselineForFreshQC(st.effectiveQCAuditRound())
 	if persistErr := r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger); persistErr != nil {
 		return "", persistErr
 	}
@@ -552,12 +553,17 @@ func (s *runState) prepareQCRoundConvergence(ctx context.Context) qcRoundConverg
 		priorCalibration = formatPriorTriageCalibrationForSystemPrompt(s.qcLedger, effectiveRound, SecretRedactorFromContext(ctx))
 	}
 
+	maxNonHostToolCalls := policy.NonHostToolCapForRelRound(relRound, 0)
+	if frozen {
+		maxNonHostToolCalls = session.FrozenNonHostToolCap(len(s.qcLedger.OpenBlockerIssuesSnapshot()))
+	}
+
 	return qcRoundConvergence{
 		policy:                 policy,
 		relRound:               relRound,
 		frozen:                 frozen,
 		deltaSpans:             deltaSpans,
-		maxNonHostToolCalls:    policy.NonHostToolCapForRelRound(relRound, 0),
+		maxNonHostToolCalls:    maxNonHostToolCalls,
 		priorTriageCalibration: priorCalibration,
 	}
 }

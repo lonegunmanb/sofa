@@ -384,21 +384,22 @@ func TestQCConvergence_FourRoundLifecycle(t *testing.T) {
 		}}
 	}
 
-	// QC Round 3 (relRound=3 > F=2, FROZEN): verifies narrowed Chinese prompt, no update_issue_hint,
-	// restricted severity enum, step cap 10, resolves QC-003, submits revise -> triage MUST be bypassed!
+	// QC Round 3 (relRound=3 > F=2, FROZEN): verifies narrowed English prompt, no update_issue_hint,
+	// restricted severity enum, scaled step cap 12 (2 open blockers), resolves QC-003, submits revise -> triage MUST be bypassed!
 	qcR3 := func(SessionLaunchRequest) harnessruntime.Opener {
 		return &convergenceOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
 			return &roundDisciplineSession{id: "qc-r3", cfg: cfg, onTurn: func(prompt string, sc harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
 				assert.NotContains(t, sc.ToolHandlers, session.ToolSofaQCUpdateIssueHint)
 				assert.Contains(t, sc.SystemPrompt, frozenQCAuditSystemPrompt)
 				assert.Contains(t, prompt, frozenQCAuditSystemPrompt)
+				assert.Contains(t, sc.SystemPrompt, "do NOT resolve that blocker")
 				for _, spec := range sc.HostTools {
 					assert.NotEqual(t, session.ToolSofaQCUpdateIssueHint, spec.Name)
 					if spec.Name == session.ToolSofaQCOpenIssues {
 						assert.Contains(t, string(spec.ParametersJSONSchema), `"enum":["nit","suggestion"]`)
 					}
 				}
-				assertNonHostCap(t, sc, 10)
+				assertNonHostCap(t, sc, 12)
 				invokeConvTool(t, sc, session.ToolSofaQCResolveIssues, map[string]any{
 					"ids":                 []string{"QC-003"},
 					"resolution_evidence": "verified fixed",
