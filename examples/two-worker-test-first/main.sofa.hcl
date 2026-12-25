@@ -208,7 +208,7 @@ worker "feature_impl" {
     max_qc_rounds    = 5
 
     gatekeeper "go_quality" {
-      command                = ["sh", "-c", "! grep -rn 'PENDING_IMPL' --include='*_test.go' . && ${local.bounded_go_quality}"]
+      command                = ["sh", "-c", "! git grep -n 'PENDING_IMPL' -- '*_test.go' && ${local.bounded_go_quality}"]
       working_dir            = "."
       timeout                = "10m"
       expect_exit_code       = 0
