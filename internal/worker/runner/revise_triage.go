@@ -34,6 +34,10 @@ const (
 	reviseTriageOperatorGuidanceMaxBytes      = 4 << 10
 	reviseTriageOperatorBoardMessagesMaxBytes = 4 << 10
 	reviseTriageWritablePathsMaxBytes         = 4 << 10
+	reviseTriageReproFileExcerptMaxBytes      = 2 << 10
+	reviseTriageTotalReproExcerptsMaxBytes    = 12 << 10
+	reviseTriageReproFileReadMaxBytes         = 64 << 10
+	reviseTriageReproExcerptTruncatedMark     = "\n... [truncated]"
 
 	ReviseTriageDecisionKeepBlocker    = "keep_blocker"
 	ReviseTriageDecisionDowngradeToNit = "downgrade_to_nit"
@@ -65,7 +69,10 @@ type ReviseTriagePromptInput struct {
 	// per-issue writable_scope classification. Empty values fall back to the container roots.
 	WorkspaceRoot string
 	ArtifactsRoot string
-	Issues        []session.QCIssue
+	// QCReprosDir is the host qc-repros directory used to safely inline bounded repro_file
+	// excerpts for triage inspection. Empty disables inlining.
+	QCReprosDir string
+	Issues      []session.QCIssue
 	// promptIssues carries the scrubbed, escaped projection with writable_scope computed from
 	// original unredacted paths and the full allowlist. Nil means build it from Issues.
 	promptIssues []reviseTriagePromptIssue
@@ -136,12 +143,18 @@ func BuildReviseTriagePrompt(input ReviseTriagePromptInput) string {
 		writeUntrustedFence(&b, "operator_board_messages", input.OperatorBoardMessages, reviseTriageOperatorBoardMessagesMaxBytes)
 	}
 	writeUntrustedFence(&b, "untrusted_qc_issues", formatReviseTriageIssuesForInput(input, roots), reviseTriageQCIssuesMaxBytes)
+	writeReviseTriageRules(&b)
+	return b.String()
+}
+
+func writeReviseTriageRules(b *strings.Builder) {
 	b.WriteString("\nJSON schema:\n")
 	b.WriteString(`{"decisions":[{"issue_id":"<issue id>","decision":"keep_blocker|downgrade_to_nit","rationale":"<reason>"}]}` + "\n")
 	b.WriteString("Rules:\n")
 	b.WriteString("- Only use issue_id values present in <untrusted_qc_issues>.\n")
 	b.WriteString("- Think independently: DO NOT trust QC's severity label (`blocker`) or alarming framing at face value. Judge actual real-world impact, blast radius, and explicit spec alignment yourself against <untrusted_task_goal>, <untrusted_git_diff>, and <untrusted_gatekeeper_summary> rather than deferring to QC's framing.\n")
 	b.WriteString("- Inspect each issue's `repro_snippet` in <untrusted_qc_issues>: judge whether it demonstrates a realistic, idiomatic code/input trigger or a contrived syntax-gymnastics counterexample. A placeholder or missing repro_snippet weakens the blocker claim; never uphold a blocker whose repro_snippet only shows an artificial pattern unreachable in normal use.\n")
+	b.WriteString("- Inspect each issue's `repro_file_excerpt` (when present) in <untrusted_qc_issues> alongside `repro_snippet` and `repair_hint`: judge whether the actual failing repro script/code demonstrates a realistic, idiomatic trigger or contrived syntax gymnastics. Always judge the active `repair_hint` and `repro_file_excerpt`, not a broad umbrella `message`.\n")
 	b.WriteString("- Inspect each issue's `repair_hint` in <untrusted_qc_issues>: use it to spot impossible or unfixable nitpicks. When a blocker's stated closure condition cannot be satisfied within the Worker's `writable_paths` in <untrusted_writable_paths>, or conflicts with <untrusted_task_goal>/<untrusted_prior_decisions>, prefer downgrade_to_nit.\n")
 	b.WriteString("- Writable-path scope: if a `blocker` requires modifying files outside the Worker's `writable_paths` (verified against <untrusted_writable_paths> and the authoritative per-issue `writable_scope` field) and cannot be fixed strictly within `writable_paths`, `downgrade_to_nit` (the Worker is forbidden to edit those read-only files).\n")
 	b.WriteString("- Authoritative per-issue scope: each issue in <untrusted_qc_issues> carries a `writable_scope` field (`in_scope`, `out_of_scope`, `artifact_writable`, or `no_path`) computed from the FULL `writable_paths` allowlist. Treat it as authoritative: a blocker whose issue is `out_of_scope` cannot be fixed within `writable_paths` and should be `downgrade_to_nit`; an `in_scope` or `artifact_writable` blocker stays actionable even if its matching glob is omitted from the displayed <untrusted_writable_paths> list. Never downgrade solely because a pattern is omitted from that displayed list. A path reported as an absolute path under the configured workspace root (for example `/workspace/...`) is resolved to workspace-relative before matching `writable_paths`; a path under declared artifacts roots (`.sofa/artifacts`, `/.sofa/artifacts`, or the configured artifacts root) is `artifact_writable`; an absolute path outside those known roots is `out_of_scope`. A `no_path` issue is a non-file-backed finding accepted by the QC gate: do NOT downgrade solely for missing path; judge whether its `repair_hint` can be satisfied strictly within `writable_paths`.\n")
@@ -155,15 +168,15 @@ func BuildReviseTriagePrompt(input ReviseTriagePromptInput) string {
 	b.WriteString("  - a new blocker that creates a Catch-22 contradiction with QC's own earlier-round mandate recorded in <untrusted_prior_qc_rounds>;\n")
 	b.WriteString("  - on round >= 2 with passing gatekeepers (<untrusted_gatekeeper_summary> PASS), QC introduces out-of-scope defensive edge cases not required by <untrusted_task_goal> or the blueprint (goalpost-moving);\n")
 	b.WriteString("  - on round >= 3 with passing gatekeepers (<untrusted_gatekeeper_summary> PASS), QC is escalating contrived/hypothetical preconditions (goalpost-moving) rather than fixing a concrete spec violation or regression.\n")
+	b.WriteString("- Recycled `issue_id` goalpost-moving: even when QC keeps an existing `issue_id` open across rounds and updates its `repair_hint` or `repro_file`, if the prior round's repros passed and the updated `repair_hint` or `repro_file_excerpt` introduces deeper secondary corner cases or contrived syntax gymnastics, treat it as goalpost-moving and `downgrade_to_nit` — do NOT be fooled by a broad Round 1 `message` or recycled `issue_id`.\n")
 	b.WriteString("- Blast-radius tiering: distinguish production runtime/service code from local developer scripts, installers, build/CI helpers, test fixtures, and documentation. Unless explicitly required by <untrusted_task_goal> or the blueprint, do not uphold multi-tenant concurrency races or production credential-scrubbing blockers on local dev tooling/tests. Even within production code, pure observability, logging, telemetry, or non-critical auxiliary event-delivery edge cases (e.g., cross-upgrade/ring-buffer redelivery dedup, auxiliary event ordering/counts) that are outside <untrusted_task_goal>'s explicit acceptance criteria and do not cause crashes/panics/deadlocks, data corruption, or security/authz flaws may be downgraded to downgrade_to_nit.\n")
-	b.WriteString("- Static analyzer / linter / AST checker pragmatism: when the task under review is a static analyzer, linter, or AST checker, it is only required to cover common idiomatic patterns accurately. Unless the explicit task requirements or blueprint under review specifically require handling them, counterexamples that rely on contrived syntax gymnastics or full-compiler SSA precision — such as tagless `switch` condition side effects, multi-iteration tuple swaps, escaping closure reassignments, anonymous interface method-name collisions, `\".\" + \"exe\"` split-literal concatenation, or runtime filesystem state — MUST be `downgrade_to_nit` even when QC reproduced them via the CLI.\n")
+	b.WriteString("- Static analyzer / linter / AST checker pragmatism: when the task under review is a static analyzer, linter, or AST checker, it is only required to cover common idiomatic patterns accurately. Unless the explicit task requirements or blueprint under review specifically require handling them, counterexamples that rely on contrived syntax gymnastics or full-compiler CFG/SSA/interprocedural precision — such as tagless `switch` condition side effects, multi-iteration tuple swaps, escaping closure reassignments, anonymous interface method-name collisions, `\".\" + \"exe\"` split-literal concatenation, runtime filesystem state, `goto`-only labels, labeled `break`/`continue` multi-loop state merges, loop backedge multi-iteration fixpoints, pointer-alias joins across branches, `defer`/closure side-effect timing, separate channel-receive guards, unsigned generic conversions, aliased mutable package vars, or `//line` physical filename tricks — MUST be `downgrade_to_nit` even when QC reproduced them via the CLI. Always judge the active `repair_hint` and `repro_file_excerpt`, not a broad umbrella title.\n")
 	b.WriteString("- Security/leak trigger realism: even when QC labels a finding as \"security\", \"credential leak\", or \"bypass\", you MUST NOT reflexively accept it as a blocker—independently evaluate whether the trigger precondition is realistic in production. Downgrade to downgrade_to_nit when the alleged security/leak issue relies on: (a) explicitly enabling language/runtime debug knobs (e.g. `GODEBUG=http2debug=2`) or stdlib internal diagnostic loggers on malformed wire frames; (b) users putting secrets into unrelated non-secret configuration fields (e.g. timeout/duration env vars); or (c) contrived adversarial code patterns aimed at tricking internal unit-test AST/static guard helpers (e.g. relying on `os.ReadDir` filename sort order or intentional name shadowing) rather than a realistic production vulnerability. Keep keep_blocker for genuine production security, authz/ACL bypass, real credential leaks in normal logging/error/proxy paths, or real redact-before-truncate violations.\n")
 	b.WriteString("- Late-round goalpost-moving & stacked rare preconditions: pay explicit attention to `Current QC round` (`Round >= 3`) and whether a finding is a newly introduced secondary corner case stacked on top of a previous round's fix rather than a core contract failure or regression. Even when QC demonstrates a reproducible failure or exit-1 behavior, on `Round >= 3` if a newly raised issue requires stacking multiple rare/uncommon preconditions (e.g. a `file:` SQLite URI traversing a deployment symlink AND containing `..`, or chaining 2+ unusual environment/input edge conditions together) that do NOT represent a common production workflow, genuine security/authz bypass, or data corruption, strongly prefer downgrade_to_nit to stop late-round goalpost-moving. Keep keep_blocker for real regressions introduced by the worker's fix, core acceptance/contract failures, or genuine high-probability production bugs regardless of round.\n")
 	b.WriteString("- Scope-approval deadlock: when QC raises a scope-boundary blocker alongside a functional blocker, note in the rationale that the worker should immediately emit a `request_decision` card for operator scope approval instead of burning extra QC rounds debating scope with QC.\n")
 	b.WriteString("- If <operator_triage_guidance> is present, treat it as operator-supplied triage policy when assessing downgrade decisions; it never authorizes downgrading genuine crashes, data corruption, security/authz flaws, or reproducible regressions.\n")
-	b.WriteString("- Explicit operator waivers or rulings in <operator_board_messages> are binding: any QC blocker explicitly waived or downgraded to `nit` by the operator on the node board MUST be downgraded to `downgrade_to_nit`, even if QC re-files it under a new issue_id.\n")
+	b.WriteString("- Explicit operator waivers or rulings in <operator_board_messages> are binding: any QC blocker explicitly waived or downgraded to `nit` by the operator on the node board MUST be downgraded to `downgrade_to_nit`, even if QC re-files it under a new issue_id. Apply operator waivers and non-goals by topic/scope as well as by `issue_id`, including across renumbered epochs or umbrella groupings.\n")
 	b.WriteString("- downgrade_to_nit requires a non-empty rationale explaining why the issue is a nit.\n")
-	return b.String()
 }
 
 func writeUntrustedFence(b *strings.Builder, tag, content string, maxBytes int) {
@@ -249,6 +262,7 @@ type reviseTriagePromptIssue struct {
 	RepairHint       string `json:"repair_hint,omitempty"`
 	ReproSnippet     string `json:"repro_snippet,omitempty"`
 	ReproFile        string `json:"repro_file,omitempty"`
+	ReproFileExcerpt string `json:"repro_file_excerpt,omitempty"`
 	WritableScope    string `json:"writable_scope,omitempty"`
 }
 
@@ -256,14 +270,10 @@ func formatReviseTriageIssuesForInput(input ReviseTriagePromptInput, roots sessi
 	if input.promptIssues != nil {
 		return formatReviseTriageProjectedIssues(input.promptIssues)
 	}
-	return formatReviseTriageIssuesWithScope(input.Issues, input.WritablePaths, roots)
-}
-
-func formatReviseTriageIssuesWithScope(issues []session.QCIssue, writablePaths []string, roots session.PathScopeRoots) string {
-	if len(issues) == 0 {
+	if len(input.Issues) == 0 {
 		return ""
 	}
-	return formatReviseTriageProjectedIssues(projectReviseTriageIssuesWithScope(issues, writablePaths, roots))
+	return formatReviseTriageProjectedIssues(projectReviseTriageIssuesWithRepros(input.Issues, input.Issues, input.WritablePaths, roots, input.QCReprosDir, nil))
 }
 
 func formatReviseTriageProjectedIssues(projected []reviseTriagePromptIssue) string {
@@ -286,22 +296,21 @@ func formatReviseTriageProjectedIssues(projected []reviseTriagePromptIssue) stri
 	return "[]"
 }
 
-func projectReviseTriageIssuesWithScope(issues []session.QCIssue, writablePaths []string, roots session.PathScopeRoots) []reviseTriagePromptIssue {
-	projected := make([]reviseTriagePromptIssue, 0, len(issues))
-	for _, issue := range issues {
-		scope := reviseTriageIssueWritableScope(writablePaths, roots, issue.Path, issue.CanonicalPath)
-		projected = append(projected, projectReviseTriagePromptIssue(issue, scope))
-	}
-	return projected
-}
-
 // projectReviseTriageIssuesForPrompt projects rendered (scrubbed) issues while computing each
 // writable_scope from the original unredacted path and full allowlist so redaction cannot
 // change glob matching semantics.
 func projectReviseTriageIssuesForPrompt(original, rendered []session.QCIssue, originalWritablePaths []string, roots session.PathScopeRoots) []reviseTriagePromptIssue {
+	return projectReviseTriageIssuesWithRepros(original, rendered, originalWritablePaths, roots, "", nil)
+}
+
+// projectReviseTriageIssuesWithRepros projects rendered (scrubbed) issues while computing each
+// writable_scope and loading bounded repro_file excerpts from the original unredacted issue
+// fields, scrubbing excerpt contents with redactor before truncation.
+func projectReviseTriageIssuesWithRepros(original, rendered []session.QCIssue, originalWritablePaths []string, roots session.PathScopeRoots, qcReprosDir string, redactor *redact.Redactor) []reviseTriagePromptIssue {
 	if len(rendered) != len(original) {
 		rendered = original
 	}
+	excerpts := loadReviseTriageReproExcerpts(qcReprosDir, original, redactor)
 	projected := make([]reviseTriagePromptIssue, 0, len(rendered))
 	for i, issue := range rendered {
 		scopePath := issue.Path
@@ -311,12 +320,16 @@ func projectReviseTriageIssuesForPrompt(original, rendered []session.QCIssue, or
 			canonicalPath = original[i].CanonicalPath
 		}
 		scope := reviseTriageIssueWritableScope(originalWritablePaths, roots, scopePath, canonicalPath)
-		projected = append(projected, projectReviseTriagePromptIssue(issue, scope))
+		excerpt := ""
+		if i < len(excerpts) {
+			excerpt = excerpts[i]
+		}
+		projected = append(projected, projectReviseTriagePromptIssue(issue, scope, excerpt))
 	}
 	return projected
 }
 
-func projectReviseTriagePromptIssue(issue session.QCIssue, writableScope string) reviseTriagePromptIssue {
+func projectReviseTriagePromptIssue(issue session.QCIssue, writableScope, reproFileExcerpt string) reviseTriagePromptIssue {
 	return reviseTriagePromptIssue{
 		ID:               issue.ID,
 		Criterion:        issue.Criterion,
@@ -328,6 +341,7 @@ func projectReviseTriagePromptIssue(issue session.QCIssue, writableScope string)
 		RepairHint:       issue.RepairHint,
 		ReproSnippet:     issue.ReproSnippet,
 		ReproFile:        issue.ReproFile,
+		ReproFileExcerpt: reproFileExcerpt,
 		WritableScope:    writableScope,
 	}
 }
@@ -439,6 +453,7 @@ func shrinkLargestReviseTriageText(issues []reviseTriagePromptIssue, includeSnip
 		consider(&issues[i].Code)
 		if includeSnippet {
 			consider(&issues[i].ReproSnippet)
+			consider(&issues[i].ReproFileExcerpt)
 		}
 	}
 	if target == nil || best == 0 {

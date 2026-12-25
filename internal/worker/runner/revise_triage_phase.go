@@ -128,7 +128,8 @@ func (r *WorkerRunner) completeReviseTriageBatches(ctx context.Context, st *runS
 	rawWritablePaths := st.req.Worker.WritablePaths
 	writablePaths := scrubReviseTriageWritablePaths(redactor, rawWritablePaths)
 	roots := reviseTriageScopeRoots(st)
-	projected := projectReviseTriageIssuesForPrompt(blockers, scrubbed, rawWritablePaths, roots)
+	qcReprosDir := strings.TrimSpace(st.roots.qcReprosDir)
+	projected := projectReviseTriageIssuesWithRepros(blockers, scrubbed, rawWritablePaths, roots, qcReprosDir, redactor)
 	batches := partitionReviseTriageIssueBatchesProjected(blockers, projected)
 	scrubbedByID := make(map[string]session.QCIssue, len(scrubbed))
 	for _, issue := range scrubbed {
@@ -312,6 +313,7 @@ func (r *WorkerRunner) buildReviseTriageInput(ctx context.Context, st *runState,
 		WritablePaths:         in.writablePaths,
 		WorkspaceRoot:         in.roots.WorkspaceRoot,
 		ArtifactsRoot:         in.roots.ArtifactsRoot,
+		QCReprosDir:           strings.TrimSpace(st.roots.qcReprosDir),
 		Issues:                in.scrubbedIssues,
 		promptIssues:          in.promptIssues,
 	}

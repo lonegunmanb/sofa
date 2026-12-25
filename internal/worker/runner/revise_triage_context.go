@@ -3,11 +3,14 @@ package runner
 import (
 	"context"
 	"fmt"
+	"io"
+	"os"
 	"sort"
 	"strings"
 
 	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/nib/redact"
+	nibsession "github.com/lonegunmanb/sofa/nib/session"
 )
 
 const (
@@ -366,4 +369,110 @@ func summarizeTriageIssue(issue session.QCIssue) string {
 func sanitizeTriageNoticeField(value string, maxBytes int) string {
 	cleaned := strings.Join(strings.Fields(value), " ")
 	return truncateUTF8Bytes(cleaned, maxBytes)
+}
+
+func loadReviseTriageReproExcerpts(qcReprosDir string, issues []session.QCIssue, redactor *redact.Redactor) []string {
+	if len(issues) == 0 {
+		return nil
+	}
+	dir := strings.TrimSpace(qcReprosDir)
+	if dir == "" {
+		return nil
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = root.Close() }()
+
+	excerpts := make([]string, len(issues))
+	remaining := reviseTriageTotalReproExcerptsMaxBytes
+	for i, issue := range issues {
+		if remaining <= 0 {
+			break
+		}
+		excerpt := readReviseTriageReproExcerpt(root, issue.ReproFile, redactor, remaining)
+		if excerpt == "" {
+			continue
+		}
+		excerpts[i] = excerpt
+		remaining -= len(excerpt)
+	}
+	return excerpts
+}
+
+func readReviseTriageReproExcerpt(root *os.Root, rawReproFile string, redactor *redact.Redactor, remainingBudget int) string {
+	if root == nil || remainingBudget <= 0 {
+		return ""
+	}
+	rel, err := nibsession.ValidateQCReproFileLexical(rawReproFile)
+	if err != nil || rel == "" {
+		return ""
+	}
+	if hasSymlinkSegment(root, rel) {
+		return ""
+	}
+	info, err := root.Lstat(rel)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || info.IsDir() || !info.Mode().IsRegular() {
+		return ""
+	}
+	raw, readTruncated, ok := readBoundedRegularFile(root, rel, reviseTriageReproFileReadMaxBytes)
+	if !ok {
+		return ""
+	}
+	text := strings.ToValidUTF8(string(raw), "\uFFFD")
+	if redactor != nil {
+		text = redactor.Scrub(text)
+	}
+	if strings.TrimSpace(text) == "" {
+		return ""
+	}
+	return boundReviseTriageReproExcerpt(text, readTruncated, minInt(reviseTriageReproFileExcerptMaxBytes, remainingBudget))
+}
+
+func hasSymlinkSegment(root *os.Root, rel string) bool {
+	parts := strings.Split(rel, "/")
+	for i := range parts {
+		cur := strings.Join(parts[:i+1], "/")
+		info, err := root.Lstat(cur)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func readBoundedRegularFile(root *os.Root, rel string, maxBytes int) ([]byte, bool, bool) {
+	f, err := root.Open(rel)
+	if err != nil {
+		return nil, false, false
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, false, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)+1))
+	if err != nil {
+		return nil, false, false
+	}
+	if len(raw) > maxBytes {
+		return raw[:maxBytes], true, true
+	}
+	return raw, false, true
+}
+
+func boundReviseTriageReproExcerpt(text string, forceTruncated bool, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	escaped := escapeUntrustedContent(text, len(text)*4+64)
+	if !forceTruncated && len(escaped) <= limit {
+		return escaped
+	}
+	if limit <= len(reviseTriageReproExcerptTruncatedMark) {
+		return ""
+	}
+	prefix := escapeUntrustedContent(text, limit-len(reviseTriageReproExcerptTruncatedMark))
+	return prefix + reviseTriageReproExcerptTruncatedMark
 }
