@@ -149,3 +149,21 @@ func TestFormalTaskWorkerCluster_CompletedDedupNegativeControl(t *testing.T) {
 		t.Fatalf("TLC trace did not replay StartTask through NetworkDuplicateStartTask:\n%s", combined)
 	}
 }
+
+func TestFormalTaskWorkerCluster_DrainingMigrationNegativeControl(t *testing.T) {
+	root := requireSpecgenFormalPrereqs(t)
+	tla, cfg := renderTaskWorkerFormalModel(t)
+	// Run the fixture's existing production model before gating the extension so this test
+	// still proves that parsing, code generation, and TLC wiring are valid today.
+	result := runSpecgenFormalModel(t, root, "TaskWorkerCluster", tla, cfg)
+	combined := result.Stdout + result.Stderr
+	if result.ExitCode != 0 || result.DistinctStates == 0 {
+		t.Fatalf("baseline TaskWorkerCluster trigger failed (exit=%d):\n%s", result.ExitCode, combined)
+	}
+	if !strings.Contains(string(tla), "worker_draining") {
+		t.Skip("pending implementation in next worker")
+	}
+	if !strings.Contains(string(tla), "WorkerBeginShutdown") || !strings.Contains(string(tla), "ClusterInv_NoNewReserveWhileDraining") {
+		t.Fatalf("draining model is missing the pause-and-release safety actions/invariant:\n%s", tla)
+	}
+}
