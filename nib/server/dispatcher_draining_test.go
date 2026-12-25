@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"slices"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,7 +33,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/worker"
 )
 
-func TestSlice268Adversarial(t *testing.T) {
+func TestSlice268DrainingAdversarial(t *testing.T) {
 	// Probe 1: RegistryLatch interleaves the latch with the existing E-Stop RPC.
 	// Probe 2: Redispatch rotates the lease identity and leaves no live or queued claim.
 	// Probe 3: RegistryLatch checks committed bytes beyond the lifetime of one actor.
@@ -476,11 +480,39 @@ const slice268ShutdownRoute = "/pubsub/nib-worker-shutdown"
 
 func testSlice268ShutdownPubSub(t *testing.T) {
 	const appToken = "slice268-app-token"
-	srv := newTestServer(t, server.Config{AppAPIToken: appToken})
+	var receiver slice268ShutdownReceiver
+	cfg := server.Config{AppAPIToken: appToken}
+	attached := attachSlice268ShutdownReceiver(t, &cfg, receiver.handle)
+	srv := newTestServer(t, cfg)
 	require.NoError(t, srv.StartInternal(t.Context()))
 	t.Cleanup(func() { require.NoError(t, srv.Stop(context.Background())) })
 	internal := slice268InternalHTTP{client: &http.Client{Timeout: 3 * time.Second}, base: "http://" + srv.InternalAddr()}
 	t.Cleanup(internal.client.CloseIdleConnections)
+	shutdown := discoverSlice268Shutdown(t, internal, appToken)
+
+	raw := slice268ShutdownPayload(registry.WorkerEventShutdownCompleted)
+	event := slice268CloudEvent(raw)
+	unauthorized, _ := internal.request(t, http.MethodPost, slice268ShutdownRoute, testAPIToken, event)
+	require.Equal(t, http.StatusUnauthorized, unauthorized)
+	public := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, slice268ShutdownRoute, testAPIToken, event, nil)
+	require.Equal(t, http.StatusNotFound, public.Code)
+	require.Empty(t, receiver.takeCalls(), "rejected deliveries must not reach the receiver")
+
+	callback, body := internal.request(t, http.MethodPost, slice268ShutdownRoute, appToken, event)
+	if !attached && shutdown == 0 && callback == http.StatusNotFound {
+		// PENDING_IMPL: Dapr must discover the subscription and deliver to the shared handler.
+		t.Skip("pending implementation in next worker")
+	}
+	require.Equal(t, 1, shutdown)
+	require.True(t, attached, "server.Config.WorkerShutdownReceiver must be wired through the shared handler")
+	completed := expectedSlice268Shutdown(registry.WorkerEventShutdownCompleted)
+	require.Equal(t, []registry.WorkerShutdownEvent{completed}, receiver.takeCalls(), "authenticated callback must forward exactly one intact shutdown event")
+	assertSlice268Callback(t, callback, body, common.SubscriptionResponseStatusRetry)
+	assertSlice268ShutdownDelivery(t, srv, &receiver, internal, appToken)
+}
+
+func discoverSlice268Shutdown(t *testing.T, internal slice268InternalHTTP, appToken string) int {
+	t.Helper()
 	statusCode, discovery := internal.request(t, http.MethodGet, "/dapr/subscribe", appToken, nil)
 	require.Equal(t, http.StatusOK, statusCode, string(discovery))
 	var subscriptions []struct {
@@ -501,19 +533,45 @@ func testSlice268ShutdownPubSub(t *testing.T) {
 		}
 	}
 	require.Equal(t, 1, known, "fixture must load the production Dapr subscription registry")
-	event := slice268CloudEvent(slice268ShutdownPayload(registry.WorkerEventShutdownRequested))
-	unauthorized, _ := internal.request(t, http.MethodPost, slice268ShutdownRoute, testAPIToken, event)
-	require.Equal(t, http.StatusUnauthorized, unauthorized)
-	public := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, slice268ShutdownRoute, testAPIToken, event, nil)
-	require.Equal(t, http.StatusNotFound, public.Code)
-	callback, body := internal.request(t, http.MethodPost, slice268ShutdownRoute, appToken, event)
-	if shutdown == 0 && callback == http.StatusNotFound {
-		// PENDING_IMPL: Dapr must discover one subscription and deliver to the exported handler.
-		t.Skip("pending implementation in next worker")
+	return shutdown
+}
+
+// Look up the constructor seam dynamically until it exists on the baseline.
+func attachSlice268ShutdownReceiver(t *testing.T, cfg *server.Config, receiver func(context.Context, registry.WorkerShutdownEvent) (bool, error)) bool {
+	t.Helper()
+	field := reflect.ValueOf(cfg).Elem().FieldByName("WorkerShutdownReceiver")
+	if !field.IsValid() {
+		return false
 	}
-	require.Equal(t, 1, shutdown)
-	assertSlice268Callback(t, callback, body, common.SubscriptionResponseStatusSuccess)
-	assertSlice268ShutdownDelivery(t, srv, internal, appToken)
+	require.True(t, field.CanSet() && reflect.TypeOf(receiver).AssignableTo(field.Type()), "WorkerShutdownReceiver must accept decoded shutdown events and return the SDK retry result")
+	field.Set(reflect.ValueOf(receiver))
+	return true
+}
+
+type slice268ShutdownReceiver struct {
+	mu    sync.Mutex
+	calls []registry.WorkerShutdownEvent
+}
+
+var errSlice268ShutdownRetry = errors.New("test shutdown receiver requests retry")
+
+func (r *slice268ShutdownReceiver) handle(_ context.Context, event registry.WorkerShutdownEvent) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	event.ActiveTasks = slices.Clone(event.ActiveTasks)
+	r.calls = append(r.calls, event)
+	if event.Kind == registry.WorkerEventShutdownCompleted {
+		return true, errSlice268ShutdownRetry
+	}
+	return false, nil
+}
+
+func (r *slice268ShutdownReceiver) takeCalls() []registry.WorkerShutdownEvent {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	calls := r.calls
+	r.calls = nil
+	return calls
 }
 
 type slice268InternalHTTP struct {
@@ -545,44 +603,63 @@ func slice268CloudEvent(raw json.RawMessage) json.RawMessage {
 	return json.RawMessage(`{"specversion":"1.0","id":"delivery-1","source":"nib-worker","type":"com.dapr.event.sent","datacontenttype":"application/json","topic":"nib.worker.shutdown","pubsubname":"` + daprhost.PubSubComponentName + `","data":` + string(raw) + `}`)
 }
 
-func assertSlice268ShutdownDelivery(t *testing.T, srv *server.Server, internal slice268InternalHTTP, appToken string) {
+func expectedSlice268Shutdown(kind string) registry.WorkerShutdownEvent {
+	return registry.WorkerShutdownEvent{
+		EventID: "drain-" + kind, Kind: kind, ProcessID: "proc-1", AppID: "app-w1",
+		ActiveTasks: []registry.ShutdownTaskRef{{TaskID: "tâche", Generation: 17, Attempt: 2, LeaseID: "lease-1", LeaseKey: "lease-key-1"}},
+		Timestamp:   time.Date(2026, 6, 25, 10, 0, 0, 0, time.UTC),
+	}
+}
+
+func slice268RawShutdownHandler(t *testing.T, srv *server.Server) func(context.Context, json.RawMessage) (bool, error) {
 	t.Helper()
-	var handle func(context.Context, json.RawMessage) (bool, error)
 	switch s := any(srv).(type) {
 	case interface {
 		HandleWorkerShutdownEvent(context.Context, json.RawMessage) (bool, error)
 	}:
-		handle = s.HandleWorkerShutdownEvent
+		return s.HandleWorkerShutdownEvent
 	case interface {
 		HandleWorkerShutdownEvent(context.Context, []byte) (bool, error)
 	}:
-		handle = func(ctx context.Context, raw json.RawMessage) (bool, error) {
+		return func(ctx context.Context, raw json.RawMessage) (bool, error) {
 			return s.HandleWorkerShutdownEvent(ctx, raw)
 		}
 	default:
 		t.Fatal("server does not expose the raw shutdown event handler")
+		return nil
 	}
-	for _, raw := range []json.RawMessage{
-		slice268ShutdownPayload(registry.WorkerEventShutdownRequested),
-		slice268ShutdownPayload(registry.WorkerEventShutdownCompleted),
-		slice268ShutdownPayload(registry.WorkerEventShutdownCompleted),
-		json.RawMessage(`"not an event object"`),
-	} {
-		retry, err := handle(t.Context(), raw)
-		expected := common.SubscriptionResponseStatusSuccess
-		if err != nil {
-			expected = common.SubscriptionResponseStatusDrop
-			if retry {
-				expected = common.SubscriptionResponseStatusRetry
-			}
-		}
-		if raw[0] == '{' {
-			require.NoError(t, err)
-			require.False(t, retry)
-		}
-		code, body := internal.request(t, http.MethodPost, slice268ShutdownRoute, appToken, slice268CloudEvent(raw))
-		assertSlice268Callback(t, code, body, expected)
+}
+
+func assertSlice268ShutdownDelivery(t *testing.T, srv *server.Server, receiver *slice268ShutdownReceiver, internal slice268InternalHTTP, appToken string) {
+	t.Helper()
+	handle := slice268RawShutdownHandler(t, srv)
+	completed := slice268ShutdownPayload(registry.WorkerEventShutdownCompleted)
+	wantCompleted := []registry.WorkerShutdownEvent{expectedSlice268Shutdown(registry.WorkerEventShutdownCompleted)}
+	retry, err := handle(t.Context(), completed)
+	require.True(t, retry)
+	require.ErrorIs(t, err, errSlice268ShutdownRetry)
+	require.Equal(t, wantCompleted, receiver.takeCalls())
+
+	// The SDK can redeliver after RETRY; transport must forward the replay once.
+	code, body := internal.request(t, http.MethodPost, slice268ShutdownRoute, appToken, slice268CloudEvent(completed))
+	assertSlice268Callback(t, code, body, common.SubscriptionResponseStatusRetry)
+	require.Equal(t, wantCompleted, receiver.takeCalls())
+
+	requested := slice268ShutdownPayload(registry.WorkerEventShutdownRequested)
+	code, body = internal.request(t, http.MethodPost, slice268ShutdownRoute, appToken, slice268CloudEvent(requested))
+	assertSlice268Callback(t, code, body, common.SubscriptionResponseStatusSuccess)
+	require.Equal(t, []registry.WorkerShutdownEvent{expectedSlice268Shutdown(registry.WorkerEventShutdownRequested)}, receiver.takeCalls())
+
+	malformed := json.RawMessage(`"not an event object"`)
+	retry, err = handle(t.Context(), malformed)
+	require.False(t, retry, "an invalid payload cannot become valid on redelivery")
+	expected := common.SubscriptionResponseStatusSuccess
+	if err != nil {
+		expected = common.SubscriptionResponseStatusDrop
 	}
+	code, body = internal.request(t, http.MethodPost, slice268ShutdownRoute, appToken, slice268CloudEvent(malformed))
+	assertSlice268Callback(t, code, body, expected)
+	require.Empty(t, receiver.takeCalls(), "malformed payload must never reach the receiver")
 }
 
 func assertSlice268Callback(t *testing.T, code int, body []byte, expected common.SubscriptionResponseStatus) {
