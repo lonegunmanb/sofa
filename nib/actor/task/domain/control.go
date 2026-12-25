@@ -108,6 +108,8 @@ func RequiresDecisionIDForResume(status model.TaskStatus, pendingDecisionID stri
 
 // Resume applies the two-key recovery fence: ControlVersion must increase
 // strictly and a decision resume must name the exact pending DecisionID.
+// An evacuation resume is fenced by the persisted pause provenance and owning
+// process instead, and never consumes AppliedControlVersion.
 func Resume(st *State, req *tasktypes.ResumeTaskReq, now time.Time) (ResumeVerdict, *tasktypes.ResumeTaskResp) {
 	if st == nil || req == nil || st.Task == nil {
 		return ResumeRejected, &tasktypes.ResumeTaskResp{Reason: "task does not exist"}
@@ -116,12 +118,44 @@ func Resume(st *State, req *tasktypes.ResumeTaskReq, now time.Time) (ResumeVerdi
 	if rec.Generation != req.Generation {
 		return ResumeStale, &tasktypes.ResumeTaskResp{Status: rec.Status, Reason: "generation mismatch"}
 	}
+	if req.Source == tasktypes.PauseSourceEvacuation {
+		return resumeEvacuation(rec, req, now)
+	}
 	if req.ControlVersion <= rec.AppliedControlVersion {
 		return ResumeStale, &tasktypes.ResumeTaskResp{Status: rec.Status, Reason: "control_version must strictly increase"}
 	}
 	if verdict, resp := resumeStatus(rec, req, now); verdict != "" {
 		return verdict, resp
 	}
+	return ResumeAccepted, &tasktypes.ResumeTaskResp{Accepted: true, Status: rec.Status}
+}
+
+// resumeEvacuation restores a task paused by a draining worker without
+// consuming AppliedControlVersion. Only the exact evacuation owner may resume
+// it; any manual or E-Stop escalation permanently blocks this path.
+func resumeEvacuation(rec *TaskRecord, req *tasktypes.ResumeTaskReq, now time.Time) (ResumeVerdict, *tasktypes.ResumeTaskResp) {
+	if rec.Status != model.TaskStatusPaused {
+		return ResumeRejected, &tasktypes.ResumeTaskResp{Status: rec.Status, Reason: "task is not paused"}
+	}
+	if rec.PauseSource != tasktypes.PauseSourceEvacuation || rec.EvacuationProcessID == "" ||
+		rec.EvacuationProcessID != req.EvacuationProcessID {
+		return ResumeRejected, &tasktypes.ResumeTaskResp{Status: rec.Status, Reason: "evacuation pause provenance does not match"}
+	}
+	if rec.ManualPaused || rec.EstopGeneration > 0 {
+		return ResumeRejected, &tasktypes.ResumeTaskResp{Status: rec.Status, Reason: "task pause was escalated"}
+	}
+	rec.Attempt++
+	rec.Status = model.TaskStatusQueued
+	rec.PendingDecisionID = ""
+	clearTaskLease(rec)
+	rec.RequeueAfterRelease = false
+	rec.WaitForHumanAfterRelease = false
+	rec.ManualPaused = false
+	rec.PauseSource = ""
+	rec.EvacuationProcessID = ""
+	rec.PauseFenceEscalated = false
+	rec.EstopGeneration = 0
+	rec.UpdatedAt = now.UTC()
 	return ResumeAccepted, &tasktypes.ResumeTaskResp{Accepted: true, Status: rec.Status}
 }
 
@@ -143,6 +177,9 @@ func resumeStatus(rec *TaskRecord, req *tasktypes.ResumeTaskReq, now time.Time) 
 	rec.RequeueAfterRelease = false
 	rec.WaitForHumanAfterRelease = false
 	rec.ManualPaused = false
+	rec.PauseSource = ""
+	rec.EvacuationProcessID = ""
+	rec.PauseFenceEscalated = false
 	rec.EstopGeneration = 0
 	rec.UpdatedAt = now.UTC()
 	return "", nil
@@ -191,6 +228,11 @@ func Pause(st *State, req *tasktypes.PauseTaskReq, now time.Time) (PauseVerdict,
 		return PauseRejected, &tasktypes.PauseTaskResp{Reason: "nil request or state"}
 	}
 	if st.Task == nil {
+		if req.Source == tasktypes.PauseSourceEvacuation {
+			return PauseRejected, &tasktypes.PauseTaskResp{
+				Reason: "evacuation pause requires an active task owned by expected_process_id",
+			}
+		}
 		WriteTombstone(st, req.TaskID, req.Generation, "PAUSE", req.Reason, now)
 		return PausePaused, &tasktypes.PauseTaskResp{Accepted: true, Status: model.TaskStatusPaused}
 	}
@@ -198,8 +240,17 @@ func Pause(st *State, req *tasktypes.PauseTaskReq, now time.Time) (PauseVerdict,
 	if rec.Generation != req.Generation {
 		return PauseRejected, &tasktypes.PauseTaskResp{Reason: "generation mismatch"}
 	}
+	if req.Source == tasktypes.PauseSourceEvacuation {
+		return pauseEvacuation(st, rec, req, now)
+	}
 	if req.EstopGeneration > rec.EstopGeneration && !rec.Status.IsTerminal() {
 		rec.EstopGeneration = req.EstopGeneration
+		if rec.PauseSource == tasktypes.PauseSourceEvacuation {
+			rec.PauseSource = tasktypes.PauseSourceEstop
+			rec.ManualPaused = true
+			rec.EvacuationProcessID = ""
+			rec.PauseFenceEscalated = true
+		}
 		rec.UpdatedAt = now.UTC()
 	}
 	if rec.Status == model.TaskStatusPausing || rec.Status == model.TaskStatusPaused {
@@ -214,7 +265,41 @@ func Pause(st *State, req *tasktypes.PauseTaskReq, now time.Time) (PauseVerdict,
 	if req.ControlVersion <= rec.AppliedControlVersion {
 		return PauseRejected, &tasktypes.PauseTaskResp{Status: rec.Status, Reason: "control_version must strictly increase"}
 	}
-	applyPause(rec, st, req.ControlVersion, now)
+	applyPause(rec, st, req, now)
+	return PauseAccepted, &tasktypes.PauseTaskResp{Accepted: true, Status: rec.Status}
+}
+
+// pauseEvacuation pauses only the task owned by the draining worker without
+// consuming AppliedControlVersion. It never overrides a manual or E-Stop pause
+// and never touches a task that is already paused, waiting on a human, or
+// terminal.
+func pauseEvacuation(st *State, rec *TaskRecord, req *tasktypes.PauseTaskReq, now time.Time) (PauseVerdict, *tasktypes.PauseTaskResp) {
+	if req.ExpectedProcessID == "" || rec.ProcessID != req.ExpectedProcessID {
+		return PauseRejected, &tasktypes.PauseTaskResp{Status: rec.Status, Reason: "expected process does not match the active assignment"}
+	}
+	if !isActiveTaskStatus(rec.Status) {
+		return PauseRejected, &tasktypes.PauseTaskResp{Status: rec.Status, Reason: "task is not active"}
+	}
+	if rec.ManualPaused || rec.EstopGeneration > 0 ||
+		(rec.PauseSource != "" && rec.PauseSource != tasktypes.PauseSourceEvacuation) {
+		return PauseRejected, &tasktypes.PauseTaskResp{Status: rec.Status, Reason: "task is held by a stronger pause owner"}
+	}
+	rec.PauseSource = tasktypes.PauseSourceEvacuation
+	rec.EvacuationProcessID = req.ExpectedProcessID
+	rec.ManualPaused = false
+	rec.PauseFenceEscalated = false
+	rec.RequeueAfterRelease = false
+	rec.WaitForHumanAfterRelease = false
+	rec.PendingDecisionID = ""
+	rec.UpdatedAt = now.UTC()
+	if rec.LeaseID != "" || rec.LeaseKey != "" || rec.PendingClaimKey != "" {
+		releaseActiveClaim(st, rec, now)
+	}
+	if len(st.PendingReleases) > 0 {
+		rec.Status = model.TaskStatusPausing
+	} else {
+		rec.Status = model.TaskStatusPaused
+	}
 	return PauseAccepted, &tasktypes.PauseTaskResp{Accepted: true, Status: rec.Status}
 }
 
@@ -224,7 +309,7 @@ func pauseAlreadyPausingOrPaused(
 	req *tasktypes.PauseTaskReq,
 	now time.Time,
 ) (PauseVerdict, *tasktypes.PauseTaskResp) {
-	if rec.ManualPaused && req.ControlVersion == rec.AppliedControlVersion {
+	if !rec.PauseFenceEscalated && rec.ManualPaused && req.ControlVersion == rec.AppliedControlVersion {
 		rec.PendingDecisionID = ""
 		if rec.Status == model.TaskStatusPausing && rec.WaitForHumanAfterRelease {
 			rec.DecisionAnswer = nil
@@ -246,6 +331,9 @@ func pauseAlreadyPausingOrPaused(
 	rec.RequeueAfterRelease = false
 	rec.WaitForHumanAfterRelease = false
 	rec.ManualPaused = true
+	rec.PauseSource = manualPauseSource(rec, req)
+	rec.EvacuationProcessID = ""
+	rec.PauseFenceEscalated = false
 	rec.PendingDecisionID = ""
 	if rec.Status == model.TaskStatusPausing {
 		rec.DecisionAnswer = nil
@@ -257,11 +345,21 @@ func pauseAlreadyPausingOrPaused(
 	return PausePaused, &tasktypes.PauseTaskResp{Accepted: true, Status: rec.Status}
 }
 
-func applyPause(rec *TaskRecord, st *State, version uint64, now time.Time) {
-	rec.AppliedControlVersion = version
+func manualPauseSource(rec *TaskRecord, req *tasktypes.PauseTaskReq) tasktypes.PauseSource {
+	if rec.EstopGeneration > 0 || req.EstopGeneration > 0 || req.Source == tasktypes.PauseSourceEstop {
+		return tasktypes.PauseSourceEstop
+	}
+	return tasktypes.PauseSourceManual
+}
+
+func applyPause(rec *TaskRecord, st *State, req *tasktypes.PauseTaskReq, now time.Time) {
+	rec.AppliedControlVersion = req.ControlVersion
 	rec.RequeueAfterRelease = false
 	rec.WaitForHumanAfterRelease = false
 	rec.ManualPaused = true
+	rec.PauseSource = manualPauseSource(rec, req)
+	rec.EvacuationProcessID = ""
+	rec.PauseFenceEscalated = false
 	rec.PendingDecisionID = ""
 	rec.UpdatedAt = now.UTC()
 	if isWaiting(rec.Status) {

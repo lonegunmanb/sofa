@@ -37,6 +37,20 @@ type TaskRecord struct {
 	RequeueAfterRelease      bool                      `json:"requeue_after_release,omitempty"`
 	WaitForHumanAfterRelease bool                      `json:"wait_for_human_after_release,omitempty"`
 	ManualPaused             bool                      `json:"manual_paused,omitempty"`
+	// PauseSource records the provenance of the current pause so a manual or
+	// E-Stop pause can never be resumed by an evacuation coordinator. Legacy
+	// records with ManualPaused=true and an empty PauseSource are treated as
+	// manual pauses.
+	PauseSource tasktypes.PauseSource `json:"pause_source,omitempty"`
+	// EvacuationProcessID fences the worker process that owned the task when an
+	// evacuation pause committed; only that process may resume it.
+	EvacuationProcessID string `json:"evacuation_process_id,omitempty"`
+	// PauseFenceEscalated records that an evacuation-owned pause was escalated
+	// to E-Stop ownership only by the independent EstopGeneration fence, without
+	// a fresh versioned Pause. While set, AppliedControlVersion was not written
+	// by a Pause, so an equal-version Pause retry must stay rejected until a
+	// fresh versioned pause is accepted or the task resumes.
+	PauseFenceEscalated bool `json:"pause_fence_escalated,omitempty"`
 	// EstopGeneration fences an attempt that was active when a global E-Stop
 	// committed. While non-zero the authoritative write boundary rejects any
 	// checkpoint or completion from that attempt regardless of its lease tuple.
