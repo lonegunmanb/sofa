@@ -165,7 +165,7 @@ RUN set -eux; \
 
 # 10. Build custom golangci-lint with github.com/lonegunmanb/tmgocheck module plugin baked in
 #     so `golangci-lint run` executes tmgocheck rules directly without runtime plugin compilation.
-ARG TMGOCHECK_VERSION=2ba475e92c81f6c071a0d93a2c82cd5556a17ca6fc038996daf72c32829f25b1
+ARG TMGOCHECK_VERSION=bcbc7fc154181da193fce8796c7e7a1cca3b46be0394728573a6356099d3efb1
 RUN set -eux; \
     gcl_ver="v$(golangci-lint --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)"; \
     mkdir -p /tmp/gcl-custom; \
