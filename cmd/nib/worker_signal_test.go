@@ -104,9 +104,7 @@ func TestWorkerSignal_Adversarial(t *testing.T) {
 			f.startTask(t)
 			require.NoError(t, f.cmd.Process.Signal(tc.first))
 			first := f.waitForFirstSignal(t)
-			if first == nil {
-				t.Skip("pending implementation in next worker")
-			}
+			require.NotNil(t, first, "first signal must publish shutdown_requested")
 			f.assertDraining(t, first)
 			switch {
 			case tc.second != nil:
@@ -138,9 +136,7 @@ func TestWorkerSignal_CooperativePauseDuringDrain(t *testing.T) {
 	f.startPauseTask(t)
 	require.NoError(t, f.cmd.Process.Signal(os.Interrupt))
 	first := f.waitForFirstSignal(t)
-	if first == nil {
-		t.Skip("pending implementation in next worker")
-	}
+	require.NotNil(t, first, "first signal must publish shutdown_requested")
 	f.assertDraining(t, first)
 	f.pauseActiveTask(t)
 	completed := takeSignalTestValue(t, f.rpc.completed, "shutdown_completed after cooperative pause")
@@ -204,9 +200,7 @@ func TestWorkerSignal_SecondSignalCancelsFirstPublication(t *testing.T) {
 	f.startTask(t)
 	require.NoError(t, f.cmd.Process.Signal(os.Interrupt))
 	first := f.waitForFirstSignal(t)
-	if first == nil {
-		t.Skip("pending implementation in next worker")
-	}
+	require.NotNil(t, first, "first signal must publish shutdown_requested")
 	assertSignalTestPublication(t, *first, registry.WorkerEventShutdownRequested)
 	require.Empty(t, f.rpc.requestedCanceled)
 	// Both the task checkpoint and the first publication are still in flight.
@@ -222,9 +216,7 @@ func TestWorkerSignal_ExternalTeardownEndsCallbackBeforeClient(t *testing.T) {
 	require.EqualValues(t, 1, f.rpc.connections.started.Load())
 	require.NoError(t, f.cmd.Process.Signal(syscall.SIGTERM))
 	first := f.waitForFirstSignal(t)
-	if first == nil {
-		t.Skip("pending implementation in next worker")
-	}
+	require.NotNil(t, first, "first signal must publish shutdown_requested")
 	f.assertDraining(t, first)
 	close(f.rpc.releaseCheckpoint)
 	f.assertTaskCompleted(t)

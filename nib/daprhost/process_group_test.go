@@ -55,9 +55,6 @@ func TestManagedProcessGroups_StopReapsBothChildren(t *testing.T) {
 	}
 
 	t.Run("isolated_process_groups", func(t *testing.T) {
-		if children[0].cmd.SysProcAttr == nil && children[1].cmd.SysProcAttr == nil {
-			t.Skip("pending implementation in next worker")
-		}
 		assertManagedProcessGroups(t, children, groups)
 	})
 }

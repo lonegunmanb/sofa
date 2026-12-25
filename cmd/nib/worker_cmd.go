@@ -304,9 +304,7 @@ func runManagedWorker(ctx context.Context, cmd *cobra.Command, cfg workerConfig,
 	restoreDaprEnv := setProcessEnv(daprProcessEnvOverrides(strconv.Itoa(mgr.GRPCPort()), mgr.DaprAPIToken()))
 	defer restoreDaprEnv()
 	printWorkerBanner(cmd, w, listen)
-	runErr := runWithWatch(ctx, mgr.Watch(), func(runCtx context.Context) error {
-		return serveWorker(runCtx, w, svcErr)
-	})
+	runErr := superviseWorker(ctx, forceContextFrom(ctx), mgr.Watch(), w, svcErr)
 	shutdownCtx, cancel := shutdownContext()
 	defer cancel()
 	return errors.Join(runErr, svc.Stop(), mgr.Stop(shutdownCtx))
@@ -341,9 +339,10 @@ func runExternalWorker(ctx context.Context, cmd *cobra.Command, cfg workerConfig
 		return err
 	}
 	printWorkerBanner(cmd, w, listen)
-	runErr := serveWorker(ctx, w, svcErr)
+	runErr := superviseWorker(ctx, forceContextFrom(ctx), nil, w, svcErr)
+	svcStopErr := svc.Stop()
 	client.Close()
-	return errors.Join(runErr, svc.Stop())
+	return errors.Join(runErr, svcStopErr)
 }
 
 func newTaskWorker(
@@ -366,6 +365,7 @@ func newTaskWorker(
 		HeartbeatInterval: cfg.heartbeatInterval,
 		Registry:          worker.DaprRegistryClient{ClientProvider: provider},
 		Tasks:             worker.DaprTaskClient{ClientProvider: provider},
+		ShutdownPublisher: worker.DaprShutdownPublisher{ClientProvider: provider},
 		BlobStore:         prep.blobStore,
 		HostHelpers: map[string]worker.HostHelperRegistration{
 			githosthelper.HelperName: {
@@ -488,35 +488,6 @@ func startWorkerCallback(ctx context.Context, listen string, w *worker.TaskWorke
 		return nil, nil, fmt.Errorf("nib worker: wait callback listener %q: %w", listen, err)
 	}
 	return svc, errCh, nil
-}
-
-func serveWorker(ctx context.Context, w *worker.TaskWorker, svcErr <-chan error) error {
-	workerErr := make(chan error, 1)
-	go func() { workerErr <- w.Start(ctx) }()
-	var runErr error
-	waitWorker := true
-	select {
-	case <-ctx.Done():
-	case err := <-workerErr:
-		runErr = err
-		waitWorker = false
-	case err := <-svcErr:
-		if err != nil {
-			runErr = fmt.Errorf("nib worker: callback server exited: %w", err)
-		}
-	}
-	w.Stop()
-	if !waitWorker {
-		return runErr
-	}
-	select {
-	case err := <-workerErr:
-		if runErr == nil {
-			runErr = err
-		}
-	case <-time.After(2 * time.Second):
-	}
-	return runErr
 }
 
 func printWorkerBanner(cmd *cobra.Command, w *worker.TaskWorker, listen string) {

@@ -8,6 +8,13 @@ import (
 	"time"
 )
 
+// configureManagedProcess isolates managed daprd/scheduler children in their
+// own process group so an interactive Ctrl+C (SIGINT to the foreground group)
+// never kills the sidecar while the worker is draining.
+func configureManagedProcess(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+}
+
 func stopChildProcess(cmd *exec.Cmd, done <-chan struct{}, grace time.Duration) error {
 	if cmd == nil || cmd.Process == nil {
 		return nil
