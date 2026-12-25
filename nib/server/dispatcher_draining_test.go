@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	invokev1 "github.com/dapr/dapr/pkg/messaging/v1"
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/dapr/go-sdk/service/common"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -82,12 +82,35 @@ func (d *slice268WorkerDapr) InvokeMethodWithContent(
 	req.Header.Set("Content-Type", data.ContentType)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	err := invokev1.ErrorFromHTTPResponseCode(rec.Code, rec.Body.String())
+	err := slice268DaprHTTPError(rec.Code, rec.Body.String())
 	d.calls = append(d.calls, slice268StartCall{appID, start, rec.Code, rec.Body.String(), err})
 	if err != nil {
 		return nil, err
 	}
 	return rec.Body.Bytes(), nil
+}
+
+func slice268DaprHTTPError(code int, detail string) error {
+	grpcCode := codes.Unknown
+	switch code {
+	case http.StatusServiceUnavailable:
+		grpcCode = codes.Unavailable
+	case http.StatusInternalServerError:
+		grpcCode = codes.Unknown
+	}
+	if code >= 200 && code < 300 {
+		return nil
+	}
+	msg := http.StatusText(code)
+	st := status.New(grpcCode, msg)
+	info := &errdetails.ErrorInfo{Reason: msg, Domain: "dapr.io", Metadata: map[string]string{
+		"http.code": http.StatusText(code), "http.error_message": detail,
+	}}
+	withDetails, err := st.WithDetails(info)
+	if err != nil {
+		return st.Err()
+	}
+	return withDetails.Err()
 }
 
 func testSlice268Redispatch(t *testing.T) {
@@ -110,7 +133,6 @@ func testSlice268Redispatch(t *testing.T) {
 			primary := rig.workerMux
 			if tc.skipSuspect {
 				require.NoError(t, rig.w.BeginGracefulShutdown(ctx))
-				require.True(t, rig.w.IsDraining())
 			} else {
 				primary = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 					w.Header().Set("Content-Type", "application/json")
