@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -59,7 +61,7 @@ type slice268StartCall struct {
 }
 
 // Stand in for sidecar routing only: the worker writes real HTTP JSON and
-// Dapr's production HTTP-to-gRPC codec produces the error seen by the adapter.
+// the shim reproduces the details from Dapr's HTTP-to-gRPC conversion.
 type slice268WorkerDapr struct {
 	daprclient.Client
 	t        *testing.T
@@ -91,20 +93,19 @@ func (d *slice268WorkerDapr) InvokeMethodWithContent(
 }
 
 func slice268DaprHTTPError(code int, detail string) error {
-	grpcCode := codes.Unknown
-	switch code {
-	case http.StatusServiceUnavailable:
-		grpcCode = codes.Unavailable
-	case http.StatusInternalServerError:
-		grpcCode = codes.Unknown
-	}
 	if code >= 200 && code < 300 {
 		return nil
 	}
+	grpcCode := codes.Unknown
+	if code == http.StatusServiceUnavailable {
+		grpcCode = codes.Unavailable
+	}
+	// Dapr v1.19 truncates the body to 63 bytes in ErrorInfo metadata.
+	detail = detail[:min(len(detail), 63)]
 	msg := http.StatusText(code)
 	st := status.New(grpcCode, msg)
 	info := &errdetails.ErrorInfo{Reason: msg, Domain: "dapr.io", Metadata: map[string]string{
-		"http.code": http.StatusText(code), "http.error_message": detail,
+		"http.code": strconv.Itoa(code), "http.error_message": detail,
 	}}
 	withDetails, err := st.WithDetails(info)
 	if err != nil {
@@ -127,7 +128,8 @@ func testSlice268Redispatch(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rig := newStage15Rig(t, stage15RigConfig{})
 			ctx := t.Context()
-			const taskID = "slice268-dispatch"
+			owner := stage15Owner("slice268", "dispatch")
+			taskID := model.TaskID(owner, 1)
 			const otherApp = "app-slice268-spare"
 			const otherProcess = "proc-slice268-spare"
 			primary := rig.workerMux
@@ -144,7 +146,7 @@ func testSlice268Redispatch(t *testing.T) {
 			spy := &slice268RegistrySpy{RegistryClient: rig.regActor}
 			rig.disp.Registry = spy
 			rig.disp.Workers = server.DaprWorkerInvoker{ClientProvider: func() daprclient.Client { return dapr }}
-			rig.submitTaskHTTP(stage15Owner("slice268", "dispatch"), taskID, 1)
+			rig.submitTaskHTTP(owner, taskID, 1)
 			require.Empty(t, dapr.calls, "HTTP intake must leave launch to the dispatcher")
 			require.Equal(t, registry.StatusHealthy, rig.listProcesses().Processes[0].Status)
 			firstErr := rig.disp.Step(ctx)
@@ -155,7 +157,7 @@ func testSlice268Redispatch(t *testing.T) {
 			health := rig.listProcesses().Processes[0].Status
 			// Mirror the separate shutdown event's placement effect after the race window.
 			tainted, err := rig.regActor.UpdateTaints(ctx, &registry.UpdateTaintsReq{
-				ProcessID: stage15ProcessID, Mode: registry.TaintUpdateModeAdd, Taints: []string{"test/route-away"},
+				ProcessID: stage15ProcessID, Mode: registry.TaintUpdateModeAdd, Add: []string{"test/route-away"},
 			})
 			require.NoError(t, err)
 			require.True(t, tainted.Updated)
@@ -345,6 +347,7 @@ func testSlice268RegistryLatch(t *testing.T) {
 		require.True(t, resp.Blocked)
 	}
 	saved := slice268Envelope(t, cold)
+	dom = nil
 	require.NoError(t, json.Unmarshal(saved["domain"], &dom))
 	require.JSONEq(t, `true`, string(dom["auto_resume_blocked"]))
 	delete(dom, "auto_resume_blocked")
@@ -456,15 +459,18 @@ const slice268ShutdownRoute = "/pubsub/nib-worker-shutdown"
 func testSlice268ShutdownPubSub(t *testing.T) {
 	const appToken = "slice268-app-token"
 	srv := newTestServer(t, server.Config{AppAPIToken: appToken})
-	internal := srv.InternalHandler()
-	appHeaders := map[string]string{common.APITokenKey: appToken}
-	discovery := doJSONRequest(t, internal, http.MethodGet, "/dapr/subscribe", "", nil, appHeaders)
-	require.Equal(t, http.StatusOK, discovery.Code, discovery.Body.String())
-	subscriptions := decodeResponse[[]struct {
+	require.NoError(t, srv.StartInternal(t.Context()))
+	t.Cleanup(func() { require.NoError(t, srv.Stop(context.Background())) })
+	internal := slice268InternalHTTP{client: &http.Client{Timeout: 3 * time.Second}, base: "http://" + srv.InternalAddr()}
+	t.Cleanup(internal.client.CloseIdleConnections)
+	statusCode, discovery := internal.request(t, http.MethodGet, "/dapr/subscribe", appToken, nil)
+	require.Equal(t, http.StatusOK, statusCode, string(discovery))
+	var subscriptions []struct {
 		PubsubName string `json:"pubsubname"`
 		Topic      string `json:"topic"`
 		Route      string `json:"route"`
-	}](t, discovery)
+	}
+	require.NoError(t, json.Unmarshal(discovery, &subscriptions))
 	known, shutdown := 0, 0
 	for _, sub := range subscriptions {
 		if sub.Topic == registry.DefaultWorkerEventsTopic && sub.PubsubName == daprhost.PubSubComponentName {
@@ -478,19 +484,39 @@ func testSlice268ShutdownPubSub(t *testing.T) {
 	}
 	require.Equal(t, 1, known, "fixture must load the production Dapr subscription registry")
 	event := slice268CloudEvent(slice268ShutdownPayload(registry.WorkerEventShutdownRequested))
-	unauthorized := doJSONRequest(t, internal, http.MethodPost, slice268ShutdownRoute, testAPIToken, event, nil)
-	require.Equal(t, http.StatusUnauthorized, unauthorized.Code)
+	unauthorized, _ := internal.request(t, http.MethodPost, slice268ShutdownRoute, testAPIToken, event)
+	require.Equal(t, http.StatusUnauthorized, unauthorized)
 	public := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, slice268ShutdownRoute, testAPIToken, event, nil)
 	require.Equal(t, http.StatusNotFound, public.Code)
-	callback := doJSONRequest(t, internal, http.MethodPost, slice268ShutdownRoute, "", event, appHeaders)
-	if shutdown == 0 && callback.Code == http.StatusNotFound {
+	callback, body := internal.request(t, http.MethodPost, slice268ShutdownRoute, appToken, event)
+	if shutdown == 0 && callback == http.StatusNotFound {
 		// PENDING_IMPL: Dapr must discover one subscription and deliver to the exported handler.
 		t.Skip("pending implementation in next worker")
 	}
 	require.Equal(t, 1, shutdown)
-	require.Equal(t, http.StatusOK, callback.Code, callback.Body.String())
-	require.Equal(t, common.SubscriptionResponseStatusSuccess, decodeResponse[common.SubscriptionResponse](t, callback).Status)
-	assertSlice268ShutdownDelivery(t, srv, appHeaders)
+	assertSlice268Callback(t, callback, body, common.SubscriptionResponseStatusSuccess)
+	assertSlice268ShutdownDelivery(t, srv, internal, appToken)
+}
+
+type slice268InternalHTTP struct {
+	client *http.Client
+	base   string
+}
+
+func (h slice268InternalHTTP) request(t *testing.T, method, path, token string, body json.RawMessage) (int, []byte) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, h.base+path, bytes.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set(common.APITokenKey, token)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/cloudevents+json")
+	}
+	resp, err := h.client.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	return resp.StatusCode, raw
 }
 
 func slice268ShutdownPayload(kind string) json.RawMessage {
@@ -501,7 +527,7 @@ func slice268CloudEvent(raw json.RawMessage) json.RawMessage {
 	return json.RawMessage(`{"specversion":"1.0","id":"delivery-1","source":"nib-worker","type":"com.dapr.event.sent","datacontenttype":"application/json","topic":"nib.worker.shutdown","pubsubname":"` + daprhost.PubSubComponentName + `","data":` + string(raw) + `}`)
 }
 
-func assertSlice268ShutdownDelivery(t *testing.T, srv *server.Server, headers map[string]string) {
+func assertSlice268ShutdownDelivery(t *testing.T, srv *server.Server, internal slice268InternalHTTP, appToken string) {
 	t.Helper()
 	var handle func(context.Context, json.RawMessage) (bool, error)
 	switch s := any(srv).(type) {
@@ -536,8 +562,15 @@ func assertSlice268ShutdownDelivery(t *testing.T, srv *server.Server, headers ma
 			require.NoError(t, err)
 			require.False(t, retry)
 		}
-		rec := doJSONRequest(t, srv.InternalHandler(), http.MethodPost, slice268ShutdownRoute, "", slice268CloudEvent(raw), headers)
-		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-		require.Equal(t, expected, decodeResponse[common.SubscriptionResponse](t, rec).Status)
+		code, body := internal.request(t, http.MethodPost, slice268ShutdownRoute, appToken, slice268CloudEvent(raw))
+		assertSlice268Callback(t, code, body, expected)
 	}
+}
+
+func assertSlice268Callback(t *testing.T, code int, body []byte, expected common.SubscriptionResponseStatus) {
+	t.Helper()
+	require.Equal(t, http.StatusOK, code, string(body))
+	var resp common.SubscriptionResponse
+	require.NoError(t, json.Unmarshal(body, &resp))
+	require.Equal(t, expected, resp.Status)
 }
