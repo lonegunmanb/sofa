@@ -202,6 +202,11 @@ func stage16Deliver(t *testing.T, srv *server.Server, event registry.WorkerShutd
 	require.Equal(t, want, ack.Status)
 }
 
+// Probe 1: hot migration checks that another task keeps running during evacuation.
+// Probe 2: single-worker restart drains a full worker and preserves the pending claim.
+// Probe 3: hot migration restarts the server and observes replacement execution.
+// Probe 4: forced exit, crash, and completion replay fence attempts and leases.
+// Probe 5: worker RPCs and PubSub callbacks exercise the production JSON handlers.
 func TestStage16EvacuationChaos(t *testing.T) {
 	t.Run("multi_worker_server_restart", testStage16HotMigration)
 	t.Run("single_worker_restart", testStage16SingleWorker)
@@ -317,7 +322,7 @@ func (f *stage16MigrationRig) checkReplacement(t *testing.T, old, next executor.
 		require.Equal(t, checkpoint.CheckpointBlobKey, next.CheckpointBlobKey)
 		r, _, err := f.store.Get(t.Context(), next.CheckpointBlobKey, "")
 		require.NoError(t, err)
-		defer r.Close()
+		defer func() { require.NoError(t, r.Close()) }()
 		raw, err := io.ReadAll(r)
 		require.NoError(t, err)
 		require.JSONEq(t, stage16Checkpoint, string(raw))
@@ -566,7 +571,7 @@ func stage16RPC[Resp any](ctx context.Context, base, path string, in any) (*Resp
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		return nil, fmt.Errorf("%s: %s: %s", path, resp.Status, body)
@@ -659,7 +664,8 @@ func TestStage16WorkerSubprocess(t *testing.T) {
 		require.NoError(t, stage16Await(t, workerDone, "worker heartbeat loop stopped"))
 	}()
 	stage16Await(t, c.registered, "worker registration")
-	fmt.Fprintln(os.Stdout, endpoint.URL)
+	_, err = fmt.Fprintln(os.Stdout, endpoint.URL)
+	require.NoError(t, err)
 	<-interrupts
 	drained := make(chan error, 1)
 	go func() { drained <- w.BeginGracefulShutdown(forceCtx) }()
