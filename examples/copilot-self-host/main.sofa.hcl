@@ -8,6 +8,11 @@ sandbox "go_dev" {
   runtime = "podman"
   image   = var.work_sandbox_image
 
+  resources {
+    cpus   = "2"
+    memory = "4g"
+  }
+
   dynamic "mount" {
     for_each = var.go_mod_cache_dir != null ? [var.go_mod_cache_dir] : []
     content {
@@ -21,6 +26,11 @@ sandbox "go_dev" {
 sandbox "merge_env" {
   runtime = "podman"
   image   = var.merge_sandbox_image
+
+  resources {
+    cpus   = "2"
+    memory = "4g"
+  }
 
   dynamic "mount" {
     for_each = var.go_mod_cache_dir != null ? [var.go_mod_cache_dir] : []

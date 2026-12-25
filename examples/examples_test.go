@@ -651,11 +651,12 @@ func TestTwoWorkerTestFirstExampleCompilesAndRoundTripsPlan(t *testing.T) {
 	require.NoError(t, err)
 
 	planned := loadedArchive.Plan
+	contractsNode := findPlanNode(t, planned, "worker.feature_contracts")
 	testsNode := findPlanNode(t, planned, "worker.feature_tests")
 	implNode := findPlanNode(t, planned, "worker.feature_impl")
 	_ = findPlanNode(t, planned, "preserve.feature_branch")
 
-	evalCtx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{
+	contractsEvalCtx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{
 		Sources: map[string]applyeval.SourceRuntimeState{
 			"source.repo": {
 				URL:       "https://github.com/lonegunmanb/sofa.git",
@@ -666,8 +667,41 @@ func TestTwoWorkerTestFirstExampleCompilesAndRoundTripsPlan(t *testing.T) {
 	}, applyeval.WithBaseDir(extractDir))
 	require.NoError(t, err)
 
+	contractsCfg, err := applyeval.EvalReadyWorker(contractsEvalCtx, contractsNode, applyeval.WithPlan(planned))
+	require.NoError(t, err)
+	assert.Equal(t, "harness.copilot", contractsCfg.Harness.GetAttr("address").AsString())
+	assert.Equal(t, "model_provider.work", contractsCfg.ModelProvider.GetAttr("address").AsString())
+	require.NotNil(t, contractsCfg.QC)
+
+	evalCtx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{
+		Sources: map[string]applyeval.SourceRuntimeState{
+			"source.repo": {
+				URL:       "https://github.com/lonegunmanb/sofa.git",
+				Branch:    "main",
+				CommitSHA: "1111111111111111111111111111111111111111",
+			},
+		},
+		Workers: map[string]applyeval.WorkerRuntimeResult{
+			"worker.feature_contracts": {
+				WorkBranch: "sofa/work/run-1/feature_contracts",
+				CommitSHA:  "1111111111111111111111111111111111111112",
+				Artifacts: map[string]applyeval.ArtifactRuntimeState{
+					"summary": {
+						ID:            "art-contracts-summary",
+						Name:          "summary",
+						Type:          "file",
+						RelPath:       "summary.md",
+						ContainerPath: "/.sofa/artifacts/summary.md",
+					},
+				},
+			},
+		},
+	}, applyeval.WithBaseDir(extractDir))
+	require.NoError(t, err)
+
 	testsCfg, err := applyeval.EvalReadyWorker(evalCtx, testsNode, applyeval.WithPlan(planned))
 	require.NoError(t, err)
+	assert.Equal(t, "sofa/work/run-1/feature_contracts", testsCfg.UpstreamRef)
 	assert.Equal(t, "harness.codex", testsCfg.Harness.GetAttr("address").AsString())
 	assert.Equal(t, "model_provider.qc", testsCfg.ModelProvider.GetAttr("address").AsString())
 	require.NotNil(t, testsCfg.QC)
@@ -681,6 +715,19 @@ func TestTwoWorkerTestFirstExampleCompilesAndRoundTripsPlan(t *testing.T) {
 			},
 		},
 		Workers: map[string]applyeval.WorkerRuntimeResult{
+			"worker.feature_contracts": {
+				WorkBranch: "sofa/work/run-1/feature_contracts",
+				CommitSHA:  "1111111111111111111111111111111111111112",
+				Artifacts: map[string]applyeval.ArtifactRuntimeState{
+					"summary": {
+						ID:            "art-contracts-summary",
+						Name:          "summary",
+						Type:          "file",
+						RelPath:       "summary.md",
+						ContainerPath: "/.sofa/artifacts/summary.md",
+					},
+				},
+			},
 			"worker.feature_tests": {
 				WorkBranch: "sofa/work/run-1/feature_tests",
 				CommitSHA:  "2222222222222222222222222222222222222222",

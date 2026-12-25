@@ -1,18 +1,22 @@
-# Two-Worker Test-First Template (`two-worker-test-first`)
+# Contract-First + Two-Worker Test-First Template (`two-worker-test-first`)
 
-This template demonstrates the **Two-Worker Test-First** pattern (`feature_tests` → `feature_impl`) on `podman`:
+This template demonstrates the full **Contract-First + Two-Worker Test-First** pipeline (`feature_contracts` → `feature_tests` → `feature_impl`) on `podman` with container resource caps:
 
+0. **`worker.feature_contracts` (Contract-First on fast work model)**:
+   - Freezes shared public interfaces, DTOs, query projections, and error codes up front, plus a mock-based end-to-end call-chain smoke test so downstream test and implementation workers compose cleanly with zero read-only hand-raises.
 1. **`worker.feature_tests` (Test-Author on strong reasoning / QC model)**:
-   - Runs on `harness.codex` + `model_provider.qc` (`var.qc_model`) to front-load blueprint and bug-repro edge cases (boundary, equivalence, dataflow, and exploratory cases).
-   - Marks pending cases with `t.Skip("pending implementation in next worker")` so the package compiles and passes the incremental gatekeeper immediately.
+   - Branches from `worker.feature_contracts` on `harness.codex` + `model_provider.qc` (`var.qc_model`) to front-load blueprint and bug-repro edge cases (boundary, equivalence, dataflow, and exploratory cases).
+   - Runs full fixture setup and triggers FIRST, placing `t.Skip("pending implementation in next worker")` ONLY immediately before post-fix assertions.
    - Calibrated for **1-round pragmatic Test-QC** (broad coverage check; obscure/contrived non-security edge cases downgraded to `nit`).
 2. **`worker.feature_impl` (Implementation on fast work model)**:
    - Branches directly from `worker.feature_tests` on `harness.copilot` + `model_provider.work` (`var.work_model`).
    - Removes every `t.Skip("pending implementation in next worker")` and implements the feature/fix until all tests and gatekeepers pass.
    - QC strictly forbids deleting or weakening Test-Author assertions and requires concrete regression test cases on any blocker.
-3. **`preserve.feature_branch`**: Retains `worker.feature_impl`'s verified work branch for review or merge.
+3. **Container Resource Caps (`sandbox.go_dev`)**:
+   - Configures `resources { cpus = "2"; memory = "4g" }` (overridable via `var.sandbox_cpus` / `var.sandbox_memory`) plus `GOMEMLIMIT=3GiB SOFA_TLC_MAX_HEAP=1536m SOFA_TLC_WORKERS=2` in gatekeepers so concurrent `-race` and TLC runs cannot exhaust host VM memory.
+4. **`preserve.feature_branch`**: Retains `worker.feature_impl`'s verified work branch for review or merge.
 
-See [`examples/README.md`](../README.md) for the full rationale behind Two-Worker Test-First, Contract-First, and Incremental Gatekeepers.
+See [`examples/README.md`](../README.md) for the full rationale behind Contract-First, Two-Worker Test-First, Resource Caps, and Incremental Gatekeepers.
 
 ## Usage
 

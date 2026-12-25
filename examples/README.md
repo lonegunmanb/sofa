@@ -4,8 +4,8 @@ This directory contains tracked, CI-verified `sofa` workflow templates. Every te
 
 | Template | Sandbox | Harnesses | Best For |
 | --- | --- | --- | --- |
-| [`two-worker-test-first`](./two-worker-test-first) | `podman` (with shared `/go/pkg/mod`) | `codex` (Test-Author / QC) + `copilot` (Impl) | Complex stateful slices & bug fixes using the **Two-Worker Test-First** (`*_tests` → `*_impl`) pattern |
-| [`copilot-self-host`](./copilot-self-host) | `podman` | `copilot` (Work + QC) | Containerized multi-slice planning, parallel `dynamic_worker` execution, and `merge` integration |
+| [`two-worker-test-first`](./two-worker-test-first) | `podman` (`2 vCPU / 4g RAM` + shared `/go/pkg/mod`) | `codex` (Test-Author / QC) + `copilot` (Contracts / Impl) | Complex stateful slices & bug fixes using **Contract-First + Two-Worker Test-First** (`*_contracts` → `*_tests` → `*_impl`) |
+| [`copilot-self-host`](./copilot-self-host) | `podman` (`2 vCPU / 4g RAM`) | `copilot` (Work + QC) | Containerized multi-slice planning, parallel `dynamic_worker` execution, and `merge` integration |
 | [`copilot-agy-self-host`](./copilot-agy-self-host) | `host` (`sofa server --dev`) | `copilot` (Work) + `agy` (QC) | Serialized slice delivery with optional human approval traps and GitHub PR delivery (`after` chain) |
 
 ---

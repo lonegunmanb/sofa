@@ -21,6 +21,18 @@ variable "sandbox_image" {
   default     = "sofa-dev:latest"
 }
 
+variable "sandbox_cpus" {
+  type        = string
+  description = "CPU limit applied to sandbox.go_dev containers."
+  default     = "2"
+}
+
+variable "sandbox_memory" {
+  type        = string
+  description = "Memory limit applied to sandbox.go_dev containers (e.g. 4g) to protect the host VM."
+  default     = "4g"
+}
+
 variable "go_mod_cache_dir" {
   type        = string
   description = "Optional host Go module cache directory mounted read-only at /go/pkg/mod."
@@ -29,7 +41,13 @@ variable "go_mod_cache_dir" {
 
 variable "task_prompt" {
   type        = string
-  description = "Detailed specification or bug report for the Two-Worker Test-First pipeline."
+  description = "Detailed specification or bug report for the Contract-First + Two-Worker Test-First pipeline."
+}
+
+variable "contract_writable_paths" {
+  type        = list(string)
+  description = "Writable path globs granted to worker.feature_contracts (shared types, interfaces, DTOs, and smoke test)."
+  default     = ["**/*.go"]
 }
 
 variable "test_writable_paths" {
