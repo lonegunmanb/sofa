@@ -106,7 +106,7 @@ func newStage16MigrationRig(t *testing.T) *stage16MigrationRig {
 
 func (f *stage16MigrationRig) newServer(t *testing.T) (*server.Server, *server.Dispatcher) {
 	t.Helper()
-	disp := &server.Dispatcher{Clock: time.Now, Interval: 10 * time.Millisecond}
+	disp := &server.Dispatcher{Clock: f.clock.Now, Interval: 10 * time.Millisecond}
 	srv := newTestServer(t, server.Config{Tasks: f.router, Registry: f.regActor, Workers: f.invoker,
 		AppAPIToken: stage15WorkerToken, Dispatcher: disp, Clock: f.clock.Now})
 	t.Cleanup(func() { require.NoError(t, srv.Stop(context.Background())) })
@@ -200,7 +200,8 @@ func TestStage16EvacuationChaos(t *testing.T) {
 
 func (f *stage16MigrationRig) start(t *testing.T, id string, observe <-chan executor.AssignedTask) executor.AssignedTask {
 	t.Helper()
-	require.True(t, f.submitTaskHTTP(stage15Owner("stage16-run", id), id, 17).Accepted)
+	owner := stage15Owner("stage16-run", id)
+	require.True(t, f.submitTaskHTTP(owner, model.TaskID(owner, 17), 17).Accepted)
 	f.step(t.Context())
 	return stage16Await(t, observe, id+" execution")
 }
@@ -345,7 +346,7 @@ func testStage16HotMigration(t *testing.T) {
 	require.Equal(t, next.Attempt, f.get(t, a.TaskID).Attempt)
 	require.Empty(t, f.newStarts, "completion replay must not start either task again")
 	require.Equal(t, siblingLease, f.requireLease(t, sibling.LeaseID))
-	other := f.get(t, stage16Sibling)
+	other := f.get(t, sibling.TaskID)
 	require.Equal(t, model.TaskStatusRunning, other.Status)
 	require.Equal(t, sibling.Attempt, other.Attempt)
 	require.Equal(t, sibling.LeaseID, other.LeaseID)
@@ -359,7 +360,7 @@ func testStage16SingleWorker(t *testing.T) {
 	stage16Deliver(t, f.srv, completed, common.SubscriptionResponseStatusSuccess)
 	require.NoError(t, f.disp.Step(t.Context()))
 	queued := f.get(t, a.TaskID)
-	require.Equal(t, model.TaskStatusQueuedSlot, queued.Status)
+	require.Equal(t, model.TaskStatusQueued, queued.Status)
 	require.Empty(t, queued.LeaseID)
 	require.NotEmpty(t, queued.PendingClaimKey)
 	view := f.listProcesses()
@@ -369,6 +370,7 @@ func testStage16SingleWorker(t *testing.T) {
 	require.Equal(t, queued.PendingClaimKey, view.PendingQueue[0].LeaseKey)
 	f.runDispatcher(t, f.disp)
 	f.replacement(t)
+	f.advance(time.Second) // Let the ordinary dispatcher retry deadline elapse.
 	next := stage16Await(t, f.newStarts, "queued task pickup after ordinary registration")
 	f.checkReplacement(t, a, next, paused)
 	stage16Deliver(t, f.srv, completed, common.SubscriptionResponseStatusSuccess)
@@ -401,6 +403,7 @@ func testStage16Crash(t *testing.T) {
 	}}})
 	require.NoError(t, err)
 	require.Equal(t, registry.StatusDead, f.requireProcess(t, stage16Old).Status)
+	f.regActor.ReminderCall(registry.DefaultReminderName, nil, "5s", "5s")
 	death := stage16Await(t, f.deaths, "task worker-death delivery")
 	require.Equal(t, task.ActorType, death.actorType)
 	require.Equal(t, a.TaskID, death.taskID)
