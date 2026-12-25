@@ -210,6 +210,7 @@ type runState struct {
 
 	lastWorkSessionID string
 	lastQCSessionID   string
+	prevQCRoundSHA    string
 	lastWorkSummary   string
 	lastWorkBase      harnessruntime.SessionConfig
 	lastQCBase        harnessruntime.SessionConfig
@@ -673,6 +674,7 @@ func (r *WorkerRunner) restoreQCLedgerSnapshot(ctx context.Context, st *runState
 		st.qcLedger.SetCurrentRound(consumed)
 	}
 	st.resumeRound = consumed
+	st.prevQCRoundSHA = strings.TrimSpace(st.qcLedger.LastAuditedSHA())
 	st.consecutivePedanticQCRounds, st.qcCircuitBroken = st.qcLedger.PedanticCircuitState()
 	return nil
 }
@@ -737,6 +739,16 @@ func (s *runState) initRecoveredQCPrompt() {
 
 func (s *runState) qcReprosPromptRoot() string {
 	return qcReprosPromptRootFor(s.cfg.workSandbox.Runtime, s.roots.qcReprosDir)
+}
+
+func (s *runState) effectiveQCAuditRound() int {
+	if s == nil {
+		return 0
+	}
+	if s.qcLedger == nil {
+		return s.qcRound
+	}
+	return s.qcLedger.PriorAuditRounds() + s.qcRound
 }
 
 // restoreQCReprosFromLedger restores the latest post-QC qc-repros snapshot recorded on the QC

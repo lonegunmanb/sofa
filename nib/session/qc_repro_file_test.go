@@ -187,7 +187,7 @@ func TestQCReproFile_Adversarial(t *testing.T) {
 
 		open := ledger.OpenIssuesSnapshot()
 		require.Len(t, open, 1)
-		assert.Equal(t, "r1_b_test.go", open[0].ReproFile)
+		assert.Equal(t, "r1_a_test.go", open[0].ReproFile, "locked repro_file must not be swapped to r1_b_test.go")
 	})
 
 	t.Run("Probe2_CrossNodeIsolationAndNitBoundary", func(t *testing.T) {

@@ -294,12 +294,13 @@ type reviseTriageInputBuild struct {
 // Targeted Git diff selection uses the original issues while Issues carries the scrubbed view.
 func (r *WorkerRunner) buildReviseTriageInput(ctx context.Context, st *runState, cfg reviseTriageGateConfig, in reviseTriageInputBuild) ReviseTriagePromptInput {
 	redactor := SecretRedactorFromContext(ctx)
+	effectiveRound := st.effectiveQCAuditRound()
 	priorQCRounds := ""
-	if st.qcRound >= 2 {
-		priorQCRounds = capReviseTriageField(redactor, formatPriorQCRoundsForTriage(st.qcLedger, st.qcRound, redactor), reviseTriagePriorQCRoundsMaxBytes)
+	if effectiveRound >= 2 {
+		priorQCRounds = capReviseTriageField(redactor, formatPriorQCRoundsForTriage(st.qcLedger, effectiveRound, redactor), reviseTriagePriorQCRoundsMaxBytes)
 	}
 	return ReviseTriagePromptInput{
-		Round:                 st.qcRound,
+		Round:                 effectiveRound,
 		TaskGoal:              st.cfg.initialPrompt,
 		QCPrompt:              st.req.QCPrompt,
 		QCCriteria:            cloneReviseTriageCriteria(st.qcCriteria),

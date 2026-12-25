@@ -785,6 +785,9 @@ type qcRoundParams struct {
 	// PromptOverride replaces the regular round prompt. The fresh post-arbitration auditor uses it to
 	// receive the frozen BaseSHA..HEAD diff and the two expert opinions in one self-contained turn.
 	PromptOverride string
+	// PrevRoundSHA is the commit SHA audited in the previous QC round, used in Round 2+ prompts
+	// to scope incremental regression review to git diff <prev_round_sha>..HEAD.
+	PrevRoundSHA string
 	// OnSessionOpened persists a replacement session ID before the phase returns.
 	OnSessionOpened func(string, harnessruntime.Capabilities)
 }
@@ -831,7 +834,7 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 	if p.OnSessionConfig != nil {
 		p.OnSessionConfig(qcBaseSession)
 	}
-	qcPrompt := buildQCPrompt(SecretRedactorFromContext(ctx), req.QCPrompt, p.Round, p.Criteria, p.Ledger)
+	qcPrompt := buildQCPromptWithPrevSHA(SecretRedactorFromContext(ctx), req.QCPrompt, p.Round, p.Criteria, p.Ledger, p.PrevRoundSHA)
 	if strings.TrimSpace(p.PromptOverride) != "" {
 		qcPrompt = p.PromptOverride
 	}
@@ -1576,6 +1579,10 @@ func formatRecoveredQCPromptWithReprosRoot(ledger *session.QCLedger, stripRepair
 }
 
 func buildQCPrompt(redactor *redact.Redactor, explicit string, round int, criteria map[string]string, ledger *session.QCLedger) string {
+	return buildQCPromptWithPrevSHA(redactor, explicit, round, criteria, ledger, "")
+}
+
+func buildQCPromptWithPrevSHA(redactor *redact.Redactor, explicit string, round int, criteria map[string]string, ledger *session.QCLedger, prevRoundSHA string) string {
 	var b strings.Builder
 	if strings.TrimSpace(explicit) != "" {
 		b.WriteString(strings.TrimSpace(explicit))
@@ -1591,56 +1598,75 @@ func buildQCPrompt(redactor *redact.Redactor, explicit string, round int, criter
 		fmt.Fprintf(&b, "- %s: %s\n", k, criteria[k])
 	}
 	b.WriteString("\n")
-	b.WriteString(formatQCRoundAuditDiscipline(round))
+	b.WriteString(formatQCRoundAuditDiscipline(round, prevRoundSHA))
 	b.WriteString("\n")
 	if ledger != nil {
-		open := ledger.OpenIssuesSnapshot()
-		var blockers, informational []session.QCIssue
-		for _, iss := range open {
-			if normalizeQCIssueSeverity(iss.Severity) == session.QCSeverityBlocker {
-				blockers = append(blockers, iss)
-			} else {
-				informational = append(informational, iss)
-			}
-		}
-		if len(blockers) > 0 {
-			b.WriteString("\nPreviously opened unresolved issues (verify and close via sofa_qc_resolve_issues if fixed):\n")
-			for _, iss := range blockers {
-				fmt.Fprintf(&b, "- %s [%s/%s]: %s", iss.ID, iss.Criterion, iss.Code, iss.Message)
-				if iss.RepairHint != "" {
-					fmt.Fprintf(&b, " — repair_hint: %s", iss.RepairHint)
-				}
-				b.WriteByte('\n')
-			}
-			if round >= 2 {
-				fmt.Fprintf(&b, "\nFor every blocker that is still not fixed, call %s to update its repair_hint with the exact per-issue residual gap and any required Regression test: case(s) so the next Work round receives a per-issue directive.\n", session.ToolSofaQCUpdateIssueHint)
-			}
-		}
-		if len(informational) > 0 {
-			b.WriteString("\nPreviously recorded non-blocking nits/suggestions (informational only; do not block pass):\n")
-			for _, iss := range informational {
-				fmt.Fprintf(&b, "- %s [%s] [%s/%s]: %s\n", iss.ID, normalizeQCIssueSeverity(iss.Severity), iss.Criterion, iss.Code, iss.Message)
-			}
-		}
-		if notice := formatTriageAntiResurrectionNotice(triageDowngradedIssuesFromLedger(ledger, round, redactor)); notice != "" {
-			b.WriteString("\n")
-			b.WriteString(notice)
-			b.WriteString("\n")
-		}
+		writeQCPromptLedgerSection(&b, redactor, round, ledger, prevRoundSHA)
 	}
 	fmt.Fprintf(&b, "\nInspect frozen /workspace and /.sofa/artifacts, use %s to inspect the ledger, %s / %s / %s as needed, and finish with %s.",
 		toolSofaQCListIssues, session.ToolSofaQCOpenIssues, session.ToolSofaQCUpdateIssueHint, session.ToolSofaQCResolveIssues, session.ToolSofaQCSubmitVerdict)
 	return strings.TrimSpace(b.String())
 }
 
-func formatQCRoundAuditDiscipline(round int) string {
-	if round <= 1 {
+func writeQCPromptLedgerSection(b *strings.Builder, redactor *redact.Redactor, round int, ledger *session.QCLedger, prevRoundSHA string) {
+	open := ledger.OpenIssuesSnapshot()
+	var blockers, informational []session.QCIssue
+	for _, iss := range open {
+		if normalizeQCIssueSeverity(iss.Severity) == session.QCSeverityBlocker {
+			blockers = append(blockers, iss)
+		} else {
+			informational = append(informational, iss)
+		}
+	}
+	if len(blockers) > 0 {
+		b.WriteString("\nPreviously opened unresolved issues (verify and close via sofa_qc_resolve_issues if fixed):\n")
+		for _, iss := range blockers {
+			fmt.Fprintf(b, "- %s [%s/%s]: %s", iss.ID, iss.Criterion, iss.Code, iss.Message)
+			if iss.ReproFile != "" {
+				fmt.Fprintf(b, " — repro_file: %s", iss.ReproFile)
+			}
+			if iss.RepairHint != "" {
+				fmt.Fprintf(b, " — repair_hint: %s", iss.RepairHint)
+			}
+			b.WriteByte('\n')
+		}
+		if round >= 2 || git.IsValidCommitSHA(strings.TrimSpace(prevRoundSHA)) {
+			fmt.Fprintf(b, "\nFor every blocker that is still not fixed, call %s to update its repair_hint with the exact per-issue residual gap and any required Regression test: case(s) so the next Work round receives a per-issue directive.\n", session.ToolSofaQCUpdateIssueHint)
+		}
+	}
+	if len(informational) > 0 {
+		b.WriteString("\nPreviously recorded non-blocking nits/suggestions (informational only; do not block pass):\n")
+		for _, iss := range informational {
+			fmt.Fprintf(b, "- %s [%s] [%s/%s]: %s\n", iss.ID, normalizeQCIssueSeverity(iss.Severity), iss.Criterion, iss.Code, iss.Message)
+		}
+	}
+	effectiveRound := round + ledger.PriorAuditRounds()
+	if notice := formatTriageAntiResurrectionNotice(triageDowngradedIssuesFromLedger(ledger, effectiveRound, redactor)); notice != "" {
+		b.WriteString("\n")
+		b.WriteString(notice)
+		b.WriteString("\n")
+	}
+}
+
+func formatQCRoundAuditDiscipline(round int, prevRoundSHA string) string {
+	validPrevSHA := strings.TrimSpace(prevRoundSHA)
+	if !git.IsValidCommitSHA(validPrevSHA) {
+		validPrevSHA = ""
+	}
+	if round <= 1 && validPrevSHA == "" {
 		return "Round 1 Audit Discipline (Exhaustive Single-Pass Scan):\n" +
 			"- Conduct a thorough, exhaustive single-pass audit of all delivered changes and artifacts against every declared criterion.\n" +
 			"- Report ALL genuine blockers in Round 1 — never stop scanning early after finding the first 1-2 blockers so rework can resolve everything in one pass."
 	}
+	diffTarget := "the latest incremental rework diff"
+	if validPrevSHA != "" {
+		diffTarget = fmt.Sprintf("`git diff %s..HEAD`", validPrevSHA)
+	}
 	return "Round 2+ Audit Discipline (Convergence & Regression Verification):\n" +
-		"- This is a convergence & regression verification round. Focus strictly on: (1) verifying whether previously opened blockers are fixed, and (2) checking whether the latest rework changes introduced genuine regressions.\n" +
-		"- Do NOT open new blockers on untouched code from earlier rounds unless it is a severe production defect (security vulnerability, data corruption/loss, panic/crash, or deadlock/fencing bypass).\n" +
+		"- This is a fresh-session convergence & regression verification round. Focus strictly on:\n" +
+		"  1. (1) verifying whether previously opened blockers are fixed using each blocker's locked `repro_file` / closure condition. If the original repro now passes, you MUST resolve that `issue_id` via `sofa_qc_resolve_issues` (never swap `repro_file` on an existing `issue_id`; `sofa_qc_update_issue_hint` rejects replacing a locked `repro_file`).\n" +
+		"  2. (2) inspecting ONLY the incremental fix diff (" + diffTarget + ") to verify the fix did not introduce genuine regressions or break a gate/invariant.\n" +
+		"  3. Do NOT re-audit unchanged pre-existing code to hunt for brand-new secondary edge cases. Do NOT open new blockers on untouched code from earlier rounds unless it is a severe production defect (security vulnerability, data corruption/loss, panic/crash, or deadlock/fencing bypass).\n" +
+		"- Any genuine regression found in " + diffTarget + " MUST be opened as a new `issue_id` via `sofa_qc_open_issues` (which automatically stamps `opened_in_round`) with a runnable repro in `/.sofa/qc-repros/`.\n" +
 		"- Newly noticed minor or esoteric edge cases on untouched code MUST be recorded as `nit`/`suggestion` (non-blocking) or omitted so rounds converge cleanly."
 }

@@ -509,6 +509,8 @@ func qcRoundBaseSession(req NodeExecutionRequest, p qcRoundParams, qc *workerspe
 		qcWorkingDir = p.WorkspaceDir
 		qcSessionStoreDir = p.SessionStoreDir
 	}
+	// Fresh QC session per round: ResumeSessionID is intentionally left empty so Round 2+
+	// starts with clean context while keeping QCLedger, /.sofa/qc-repros/, and prevQCRoundSHA.
 	return harnessruntime.SessionConfig{
 		Model:           settings.Model,
 		Profile:         settings.Profile,

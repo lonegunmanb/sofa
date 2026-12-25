@@ -317,7 +317,7 @@ func QCProtocolToolsWithOptions(gates *GateController, ledger QCLedger, opts QCP
 		},
 		{
 			Name:                 ToolSofaQCUpdateIssueHint,
-			Description:          "Update the actionable repair_hint on an existing open blocker (typically in Round 2+) to record the exact per-issue residual gap the Worker must close next round. The new repair_hint must state (a) the verifiable closure condition, (b) one minimal viable fix without locking out equivalent or better implementations, and (c) a concise 'Regression test:' block specifying concrete regression test case(s) (exact setup, input, boundary/interaction condition, and expected assertion) the Worker must add or update; placeholder values are rejected. Does not resolve the issue or change its severity.",
+			Description:          "Update the actionable repair_hint on an existing open blocker (typically in Round 2+) to record the exact per-issue residual gap the Worker must close next round. The new repair_hint must state (a) the verifiable closure condition, (b) one minimal viable fix without locking out equivalent or better implementations, and (c) a concise 'Regression test:' block specifying concrete regression test case(s) (exact setup, input, boundary/interaction condition, and expected assertion) the Worker must add or update; placeholder values are rejected. Once a repro_file is attached to an issue_id, it is locked and cannot be replaced with a different file (if the original repro passes, resolve the issue via sofa_qc_resolve_issues and open a new issue_id via sofa_qc_open_issues for any new failure). Does not resolve the issue or change its severity.",
 			ParametersJSONSchema: qcUpdateIssueHintSchemaJSON(),
 		},
 		{
@@ -935,6 +935,13 @@ func qcUpdateIssueHintHandler(ledger QCLedger, opts QCProtocolOptions) runtime.T
 			err     error
 		)
 		if reproFile != "" {
+			if existing, found := findOpenIssueReproFile(ledger, req.IssueID); found && existing != "" && existing != reproFile {
+				issueID := strings.TrimSpace(req.IssueID)
+				return modelProtocolRejection(fmt.Sprintf(
+					"cannot replace locked repro_file %q on issue %q with %q: the original repro_file is locked to prevent goalpost-moving; if the original repro now passes, call %s on %q and open a new issue_id via %s for any new failure",
+					existing, issueID, reproFile, ToolSofaQCResolveIssues, issueID, ToolSofaQCOpenIssues,
+				)), nil
+			}
 			updater, ok := ledger.(QCLedgerReproFileUpdater)
 			if !ok {
 				return modelProtocolRejection("qc ledger does not support updating repro_file"), nil
@@ -951,6 +958,19 @@ func qcUpdateIssueHintHandler(ledger QCLedger, opts QCProtocolOptions) runtime.T
 			"issue":    updated,
 		}), nil
 	}
+}
+
+func findOpenIssueReproFile(ledger QCLedger, rawID string) (string, bool) {
+	id := strings.TrimSpace(rawID)
+	if ledger == nil || id == "" {
+		return "", false
+	}
+	for _, iss := range ledger.OpenIssuesSnapshot() {
+		if iss.ID == id {
+			return strings.TrimSpace(iss.ReproFile), true
+		}
+	}
+	return "", false
 }
 
 type qcListIssuesPayload struct {
@@ -1814,7 +1834,7 @@ func qcUpdateIssueHintSchemaJSON() []byte {
 			},
 			"repro_file": map[string]any{
 				"type":        "string",
-				"description": "Optional relative path to a minimal runnable repro test or script saved under the node's qc-repros directory. Must be a non-empty regular file at most 32 KiB with no leading '/' or '..' segments. Omitting preserves any previously attached repro_file.",
+				"description": "Optional relative path to a minimal runnable repro test or script saved under the node's qc-repros directory. Must be a non-empty regular file at most 32 KiB with no leading '/' or '..' segments. Omitting (or repeating the same path) preserves any previously attached repro_file; once set on an issue_id, repro_file is locked and cannot be swapped to a different file.",
 			},
 		},
 		"required":             []string{"issue_id", "repair_hint"},

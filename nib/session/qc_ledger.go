@@ -25,7 +25,9 @@ type QCLedger interface {
 }
 
 // QCLedgerReproFileUpdater is an optional QCLedger capability that updates an open blocker's
-// repair_hint and (when non-empty) attaches or updates its validated repro_file path atomically.
+// repair_hint and (when non-empty) attaches a validated repro_file path atomically. Once a
+// non-empty repro_file is attached to an issue, it is locked and cannot be replaced with a
+// different file.
 type QCLedgerReproFileUpdater interface {
 	UpdateIssueHintWithReproFile(id, repairHint, reproFile string) (QCIssue, error)
 }

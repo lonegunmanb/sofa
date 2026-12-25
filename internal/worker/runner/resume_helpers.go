@@ -9,6 +9,6 @@ func applyResumeQCBudget(st *runState, req NodeExecutionRequest) {
 	st.resumeRound = 0
 	st.qcRound = 0
 	if st.qcLedger != nil {
-		st.qcLedger.SetCurrentRound(0)
+		st.qcLedger.ResetRoundForNewEpoch()
 	}
 }

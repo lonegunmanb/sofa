@@ -380,7 +380,9 @@ func (r *WorkerRunner) runQCRoundPhase(ctx context.Context, st *runState) (NodeO
 	st.refreshBoard()
 	st.qcRound++
 	st.qcLedger.SetCurrentRound(st.qcRound)
+	st.lastQCSessionID = ""
 	st.resetQCVerdictTriageProjection()
+	roundHeadSHA := r.captureQCRoundHeadSHA(ctx, st)
 	promptOverride, err := r.buildFreshQCOverride(ctx, st)
 	if err != nil {
 		outcome, failErr := failedOutcome(err)
@@ -400,6 +402,10 @@ func (r *WorkerRunner) runQCRoundPhase(ctx context.Context, st *runState) (NodeO
 		_ = r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger)
 		outcome, failErr := failedOutcome(tamperErr)
 		return outcome, loopReturn, failErr
+	}
+	if qcErr == nil && roundHeadSHA != "" {
+		st.prevQCRoundSHA = roundHeadSHA
+		st.qcLedger.SetLastAuditedSHA(roundHeadSHA)
 	}
 	if snapReproErr := r.snapshotQCReprosToLedger(ctx, st); snapReproErr != nil {
 		outcome, failErr := failedOutcome(snapReproErr)
@@ -521,12 +527,35 @@ func (s *runState) qcRoundParams(containerQC *containerQCWorkspace, promptOverri
 			s.lastQCRetry = retry
 		},
 		PromptOverride: promptOverride,
+		PrevRoundSHA:   s.prevQCRoundSHA,
 		OnSessionOpened: func(sessionID string, _ harnessruntime.Capabilities) {
 			if sessionID != "" {
 				s.lastQCSessionID = sessionID
 			}
 		},
 	}
+}
+
+func (r *WorkerRunner) captureQCRoundHeadSHA(ctx context.Context, st *runState) string {
+	if r == nil || r.deps.GitAdapter == nil || st == nil {
+		return ""
+	}
+	dir := strings.TrimSpace(st.qcWorkspaceDir)
+	if dir == "" {
+		dir = strings.TrimSpace(st.roots.workspaceDir)
+	}
+	if dir == "" {
+		return ""
+	}
+	headSHA, err := r.deps.GitAdapter.HeadSHA(ctx, dir)
+	if err != nil {
+		return ""
+	}
+	headSHA = strings.TrimSpace(headSHA)
+	if !git.IsValidCommitSHA(headSHA) {
+		return ""
+	}
+	return headSHA
 }
 
 func (r *WorkerRunner) handleQCRevise(ctx context.Context, st *runState, qcRes session.QCResult) (NodeOutcome, loopAction, error) {

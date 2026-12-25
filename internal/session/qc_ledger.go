@@ -59,25 +59,29 @@ type QCVerdict = nibsession.QCVerdict
 type qcLedgerSnapshot struct {
 	Criteria                  map[string]string `json:"criteria"`
 	CurrentRound              int               `json:"current_round,omitempty"`
+	PriorAuditRounds          int               `json:"prior_audit_rounds,omitempty"`
+	LastAuditedSHA            string            `json:"last_audited_sha,omitempty"`
 	NextSeq                   int               `json:"next_seq"`
 	History                   []QCIssue         `json:"history"`
 	ArbitrationExecuted       bool              `json:"arbitration_executed,omitempty"`
 	ArbitrationsUsed          int               `json:"arbitrations_used,omitempty"`
 	PendingFreshQC            bool              `json:"pending_fresh_qc,omitempty"`
-	ConsecutivePedanticRounds int              `json:"consecutive_pedantic_rounds,omitempty"`
-	QCCircuitBroken           bool             `json:"qc_circuit_broken,omitempty"`
-	QCReprosSnapshot          *blob.ObjectMeta `json:"qc_repros_snapshot,omitempty"`
+	ConsecutivePedanticRounds int               `json:"consecutive_pedantic_rounds,omitempty"`
+	QCCircuitBroken           bool              `json:"qc_circuit_broken,omitempty"`
+	QCReprosSnapshot          *blob.ObjectMeta  `json:"qc_repros_snapshot,omitempty"`
 }
 
 // QCLedger is a thread-safe host-owned cross-round QC issue ledger.
 type QCLedger struct {
-	mu           sync.Mutex
-	criteria     map[string]string
-	nextSeq      int
-	history      []QCIssue
-	byID         map[string]int
-	openIDs      []string
-	currentRound int
+	mu               sync.Mutex
+	criteria         map[string]string
+	nextSeq          int
+	history          []QCIssue
+	byID             map[string]int
+	openIDs          []string
+	currentRound     int
+	priorAuditRounds int
+	lastAuditedSHA   string
 
 	arbitrationExecuted bool
 	arbitrationsUsed    int
@@ -126,6 +130,47 @@ func (l *QCLedger) CurrentRound() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.currentRound
+}
+
+// PriorAuditRounds returns the cumulative count of QC audit rounds completed in earlier
+// epochs before a resume budget reset.
+func (l *QCLedger) PriorAuditRounds() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.priorAuditRounds
+}
+
+// ResetRoundForNewEpoch resets the per-epoch currentRound counter to 0 while folding any
+// completed rounds into priorAuditRounds and preserving lastAuditedSHA and existing issues.
+func (l *QCLedger) ResetRoundForNewEpoch() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.currentRound > 0 {
+		l.priorAuditRounds += l.currentRound
+	}
+	l.currentRound = 0
+}
+
+func (l *QCLedger) effectiveOpenedRoundLocked() int {
+	if l.currentRound <= 0 {
+		return l.currentRound
+	}
+	return l.priorAuditRounds + l.currentRound
+}
+
+// LastAuditedSHA returns the commit SHA audited in the most recent completed QC round.
+func (l *QCLedger) LastAuditedSHA() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.lastAuditedSHA
+}
+
+// SetLastAuditedSHA records the commit SHA audited by the latest completed QC round so
+// Round 2+ can scope incremental regression review to git diff <prev_round_sha>..HEAD.
+func (l *QCLedger) SetLastAuditedSHA(sha string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lastAuditedSHA = strings.TrimSpace(sha)
 }
 
 // OpenIssues validates all inputs atomically, assigns sequential QC-001.. IDs, and records them.
@@ -189,7 +234,7 @@ func (l *QCLedger) OpenIssues(inputs []QCIssueInput) ([]QCIssue, error) {
 			RealisticTrigger: strings.TrimSpace(in.RealisticTrigger),
 			ReproSnippet:     strings.TrimSpace(in.ReproSnippet),
 			ReproFile:        strings.TrimSpace(in.ReproFile),
-			OpenedRound:      l.currentRound,
+			OpenedRound:      l.effectiveOpenedRoundLocked(),
 		}
 		l.byID[id] = len(l.history)
 		l.history = append(l.history, issue)
@@ -207,7 +252,8 @@ func (l *QCLedger) UpdateIssueHint(id, repairHint string) (QCIssue, error) {
 }
 
 // UpdateIssueHintWithReproFile replaces the actionable repair_hint on an unresolved blocker
-// and, when reproFile is non-empty, attaches or replaces its repro_file path atomically.
+// and, when reproFile is non-empty, attaches its repro_file path atomically. Once a non-empty
+// repro_file is recorded on an issue, it is locked and cannot be replaced with a different file.
 func (l *QCLedger) UpdateIssueHintWithReproFile(id, repairHint, reproFile string) (QCIssue, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -239,8 +285,15 @@ func (l *QCLedger) UpdateIssueHintWithReproFile(id, repairHint, reproFile string
 	if issueSeverity(l.history[idx]) != QCSeverityBlocker {
 		return QCIssue{}, fmt.Errorf("issue %q is not an open blocker", id)
 	}
+	existingRepro := strings.TrimSpace(l.history[idx].ReproFile)
+	if normalizedRepro != "" && existingRepro != "" && normalizedRepro != existingRepro {
+		return QCIssue{}, fmt.Errorf(
+			"cannot replace locked repro_file %q on issue %q with %q: the original repro_file is locked to prevent goalpost-moving; if the original repro now passes, call %s on %q and open a new issue_id via %s for any new failure",
+			existingRepro, id, normalizedRepro, nibsession.ToolSofaQCResolveIssues, id, nibsession.ToolSofaQCOpenIssues,
+		)
+	}
 	l.history[idx].RepairHint = hint
-	if normalizedRepro != "" {
+	if normalizedRepro != "" && existingRepro == "" {
 		l.history[idx].ReproFile = normalizedRepro
 	}
 	l.history[idx].NegotiationHistory = append(l.history[idx].NegotiationHistory, QCNegotiationEntry{
@@ -644,6 +697,8 @@ func (l *QCLedger) Snapshot() ([]byte, error) {
 	snap := qcLedgerSnapshot{
 		Criteria:                  maps.Clone(l.criteria),
 		CurrentRound:              l.currentRound,
+		PriorAuditRounds:          l.priorAuditRounds,
+		LastAuditedSHA:            l.lastAuditedSHA,
 		NextSeq:                   l.nextSeq,
 		History:                   cloneQCIssues(l.history),
 		ArbitrationExecuted:       l.arbitrationExecuted,
@@ -679,6 +734,9 @@ func (l *QCLedger) Restore(data []byte) error {
 	if snap.ConsecutivePedanticRounds < 0 {
 		return fmt.Errorf("qc ledger snapshot has negative consecutive_pedantic_rounds %d", snap.ConsecutivePedanticRounds)
 	}
+	if snap.PriorAuditRounds < 0 {
+		return fmt.Errorf("qc ledger snapshot has negative prior_audit_rounds %d", snap.PriorAuditRounds)
+	}
 	if snap.ArbitrationsUsed == 0 && snap.ArbitrationExecuted {
 		snap.ArbitrationsUsed = 1
 	}
@@ -705,6 +763,8 @@ func (l *QCLedger) Restore(data []byte) error {
 	defer l.mu.Unlock()
 	l.criteria = maps.Clone(snap.Criteria)
 	l.currentRound = snap.CurrentRound
+	l.priorAuditRounds = snap.PriorAuditRounds
+	l.lastAuditedSHA = strings.TrimSpace(snap.LastAuditedSHA)
 	l.nextSeq = snap.NextSeq
 	l.history = normalizedHistory
 	l.byID = byID
