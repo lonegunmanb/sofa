@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -23,13 +24,21 @@ func requireWorkerStateFormalPrereqs(t *testing.T) string {
 	if err != nil {
 		t.Fatalf("FindRepoRoot: %v", err)
 	}
+	requireWorkerStateFormalPrereqsAt(t, root)
+	return root
+}
+
+// requireWorkerStateFormalPrereqsAt fails hard when the pinned TLC jar or a
+// runnable TLC container runtime is unavailable. The WorkerState formal suite
+// must never report a green result without actually checking the model.
+func requireWorkerStateFormalPrereqsAt(t *testing.T, root string) {
+	t.Helper()
 	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(tlcrunner.JarRelPath))); err != nil {
-		t.Skipf("pinned TLC jar is missing; run scripts/fetch-tla2tools first: %v", err)
+		t.Fatalf("pinned TLC jar is missing; run scripts/fetch-tla2tools first: %v", err)
 	}
 	if _, err := tlcrunner.DetectRuntime(nil); err != nil {
-		t.Skipf("no container runtime available for the formal TLC check: %v", err)
+		t.Fatalf("no container runtime available for the formal TLC check: %v", err)
 	}
-	return root
 }
 
 func renderWorkerStateFormalModel(t *testing.T, root string) ([]byte, []byte) {
@@ -46,8 +55,8 @@ func renderWorkerStateFormalModel(t *testing.T, root string) ([]byte, []byte) {
 	if err != nil {
 		t.Fatalf("specgen.GenerateTLA(TaskWorker): %v", err)
 	}
-	if len(ir.Invariants) != 7 {
-		t.Fatalf("TaskWorker spec emitted %d invariants, want 7", len(ir.Invariants))
+	if len(ir.Invariants) != 9 {
+		t.Fatalf("TaskWorker spec emitted %d invariants, want 9", len(ir.Invariants))
 	}
 	return tla, cfg
 }
@@ -101,6 +110,48 @@ func runWorkerStateNegativeControl(t *testing.T, name, oldText, newText string, 
 	}
 }
 
+// TestFormalWorkerState_PrerequisiteFailuresAreFatal locks in that a missing
+// pinned jar or an invalid TLC runner fails the explicitly requested WorkerState
+// formal gate instead of skipping to a false green.
+func TestFormalWorkerState_PrerequisiteFailuresAreFatal(t *testing.T) {
+	const modeEnv = "NIB_TEST_WORKERSTATE_PREREQ_MODE"
+	switch os.Getenv(modeEnv) {
+	case "invalid_runner":
+		root, err := tlcrunner.FindRepoRoot()
+		if err != nil {
+			t.Fatalf("FindRepoRoot: %v", err)
+		}
+		t.Setenv(tlcrunner.RuntimeEnv, "dokcer")
+		requireWorkerStateFormalPrereqsAt(t, root)
+		return
+	case "missing_jar":
+		t.Setenv(tlcrunner.RuntimeEnv, "java")
+		requireWorkerStateFormalPrereqsAt(t, t.TempDir())
+		return
+	}
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	runChild := func(mode string) (string, error) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), binary, "-test.run=^TestFormalWorkerState_PrerequisiteFailuresAreFatal$")
+		cmd.Env = append(os.Environ(), modeEnv+"="+mode)
+		output, runErr := cmd.CombinedOutput()
+		return string(output), runErr
+	}
+	if output, runErr := runChild("invalid_runner"); runErr == nil {
+		t.Fatalf("invalid SOFA_TLC_RUNNER unexpectedly passed:\n%s", output)
+	} else if !strings.Contains(output, "no container runtime available") {
+		t.Fatalf("invalid SOFA_TLC_RUNNER did not fail on runtime detection:\n%s", output)
+	}
+	if output, runErr := runChild("missing_jar"); runErr == nil {
+		t.Fatalf("missing pinned TLC jar unexpectedly passed:\n%s", output)
+	} else if !strings.Contains(output, "pinned TLC jar is missing") {
+		t.Fatalf("missing pinned TLC jar did not fail on prerequisite check:\n%s", output)
+	}
+}
+
 func TestFormalWorkerState_GeneratedArtifactsMatchSpec(t *testing.T) {
 	root, err := tlcrunner.FindRepoRoot()
 	if err != nil {
@@ -150,8 +201,8 @@ func TestFormalWorkerState_PositiveAndStateBudget(t *testing.T) {
 func TestFormalWorkerState_NegControl_StaleProcessAdmittedOnReserve(t *testing.T) {
 	runWorkerStateNegativeControl(t,
 		"stale_process_admitted_on_reserve",
-		`((state.initialized /\ (req_process_id = state.current_process)) /\ (req_key # ""))`,
-		`(state.initialized /\ (req_key # ""))`,
+		`((state.initialized /\ ~(state.draining)) /\ (req_process_id = state.current_process))`,
+		`(state.initialized /\ ~(state.draining))`,
 		2,
 		"Inv_StaleProcessNeverAdmitted",
 	)

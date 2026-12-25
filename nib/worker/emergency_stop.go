@@ -54,6 +54,12 @@ func (w *TaskWorker) EmergencyStop(ctx context.Context, req EmergencyStopReq) Em
 	// One-shot action/probe executors and task contexts are cancelled only after the harness
 	// tree kill and cleanup snapshot; cancellation is non-blocking and wakes ordinary teardown.
 	w.cancelStoppedWork(snaps, oneShotCancels)
+	// E-Stop removes handles from w.active before their executors settle, so the
+	// ordinary settle path can no longer observe the last-handle removal. Wake
+	// any drain waiter here, after the synchronous kill/cancel sequence.
+	w.mu.Lock()
+	w.notifyDrainedLocked()
+	w.mu.Unlock()
 	resp.Generation = generation
 	w.storeEmergencyStopResponse(resp)
 

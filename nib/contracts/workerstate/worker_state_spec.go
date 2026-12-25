@@ -22,19 +22,22 @@ import (
 //tla:bound MaxCompletedOrder = 2
 
 type WorkerStateCtrl struct {
-	Initialized    bool              `tla:"kind=Scalar, desc=Whether worker identity and capacity are initialized" json:"initialized"`
-	CurrentProcess string            `tla:"kind=Scalar, values={none,p1,p2}, desc=Active process fencing identity" json:"current_process"`
-	MaxConcurrency int               `tla:"kind=Scalar, desc=Configured concurrency slot ceiling" json:"max_concurrency"`
-	ActiveCount    int               `tla:"kind=Scalar, desc=Current RESERVING plus RUNNING slot count" json:"active_count"`
-	SlotPhase      map[string]int    `tla:"kind=Map, elem=Keys, desc=Per-key active slot phase 0 EMPTY 1 RESERVING 2 RUNNING" json:"slot_phase"`
-	SlotOwner      map[string]string `tla:"kind=Map, elem=Keys, values={none,p1,p2}, desc=Owning process of active slot" json:"slot_owner"`
-	SlotAborted    map[string]bool   `tla:"kind=Map, elem=Keys, desc=Whether active slot was aborted" json:"slot_aborted"`
-	SlotPaused     map[string]bool   `tla:"kind=Map, elem=Keys, desc=Whether active slot has pause requested" json:"slot_paused"`
-	Completed      map[string]bool   `tla:"kind=Map, elem=Keys, desc=Current process completed dedup ledger" json:"completed"`
-	CompletedOwner map[string]string `tla:"kind=Map, elem=Keys, values={none,p1,p2}, desc=Owning process of completed ledger entry" json:"completed_owner"`
-	ExecCount      map[string]int    `tla:"kind=Map, elem=Keys, desc=Execution count per key in current process epoch" json:"exec_count"`
-	LedgerLimit    int               `tla:"kind=Scalar, desc=Configured completion ledger retention limit" json:"ledger_limit"`
-	CompletedOrder []string          `tla:"kind=Seq, elem=Keys, desc=Retained completed keys in oldest-first eviction order" json:"completed_order"`
+	Initialized        bool              `tla:"kind=Scalar, desc=Whether worker identity and capacity are initialized" json:"initialized"`
+	Draining           bool              `tla:"kind=Scalar, desc=Whether worker is draining for graceful shutdown" json:"draining"`
+	CurrentProcess     string            `tla:"kind=Scalar, values={none,p1,p2}, desc=Active process fencing identity" json:"current_process"`
+	MaxConcurrency     int               `tla:"kind=Scalar, desc=Configured concurrency slot ceiling" json:"max_concurrency"`
+	ActiveCount        int               `tla:"kind=Scalar, desc=Current RESERVING plus RUNNING slot count" json:"active_count"`
+	SlotPhase          map[string]int    `tla:"kind=Map, elem=Keys, desc=Per-key active slot phase 0 EMPTY 1 RESERVING 2 RUNNING" json:"slot_phase"`
+	SlotOwner          map[string]string `tla:"kind=Map, elem=Keys, values={none,p1,p2}, desc=Owning process of active slot" json:"slot_owner"`
+	SlotAborted        map[string]bool   `tla:"kind=Map, elem=Keys, desc=Whether active slot was aborted" json:"slot_aborted"`
+	SlotPaused         map[string]bool   `tla:"kind=Map, elem=Keys, desc=Whether active slot has pause requested" json:"slot_paused"`
+	DrainEntryActive   map[string]bool   `tla:"kind=Map, elem=Keys, desc=Whether slot was already active when drain began" json:"drain_entry_active"`
+	DrainExplicitAbort map[string]bool   `tla:"kind=Map, elem=Keys, desc=Whether slot was explicitly aborted by a control request" json:"drain_explicit_abort"`
+	Completed          map[string]bool   `tla:"kind=Map, elem=Keys, desc=Current process completed dedup ledger" json:"completed"`
+	CompletedOwner     map[string]string `tla:"kind=Map, elem=Keys, values={none,p1,p2}, desc=Owning process of completed ledger entry" json:"completed_owner"`
+	ExecCount          map[string]int    `tla:"kind=Map, elem=Keys, desc=Execution count per key in current process epoch" json:"exec_count"`
+	LedgerLimit        int               `tla:"kind=Scalar, desc=Configured completion ledger retention limit" json:"ledger_limit"`
+	CompletedOrder     []string          `tla:"kind=Seq, elem=Keys, desc=Retained completed keys in oldest-first eviction order" json:"completed_order"`
 }
 
 type InitOutcome string
@@ -53,6 +56,7 @@ const (
 	ReserveCapacityFull        ReserveOutcome = "capacity_full"
 	ReserveUnsupportedExecutor ReserveOutcome = "unsupported_executor"
 	ReserveInvalidInput        ReserveOutcome = "invalid_input"
+	ReserveDraining            ReserveOutcome = "draining"
 )
 
 type CommitOutcome string
@@ -97,9 +101,17 @@ const (
 	RotateRejected RotateOutcome = "rejected"
 )
 
+type ShutdownOutcome string
+
+const (
+	ShutdownApplied  ShutdownOutcome = "applied"
+	ShutdownRejected ShutdownOutcome = "rejected"
+)
+
 type WorkerStateDomain interface {
 	actorspec.Domain
 	Init(*domtypes.InitReq) InitOutcome
+	BeginShutdown(*domtypes.BeginShutdownReq) ShutdownOutcome
 	BeginReserve(*domtypes.BeginReserveReq) ReserveOutcome
 	CommitLaunch(*domtypes.CommitLaunchReq) CommitOutcome
 	RollbackReserve(*domtypes.RollbackReserveReq) RollbackOutcome
@@ -139,7 +151,7 @@ func OnBeginReserve(s *actorspec.Ctx, ctrl *WorkerStateCtrl, dom WorkerStateDoma
 	outcome := actorspec.Eval[ReserveOutcome](dom.BeginReserve(req))
 	switch outcome {
 	case ReserveAccepted:
-		if ctrl.Initialized && req.ProcessID == ctrl.CurrentProcess && req.Key != "" &&
+		if ctrl.Initialized && !ctrl.Draining && req.ProcessID == ctrl.CurrentProcess && req.Key != "" &&
 			actorspec.MapGet(ctrl.SlotPhase, req.Key) == 0 &&
 			!actorspec.MapGet(ctrl.Completed, req.Key) &&
 			actorspec.MapGet(ctrl.ExecCount, req.Key) == 0 &&
@@ -148,11 +160,30 @@ func OnBeginReserve(s *actorspec.Ctx, ctrl *WorkerStateCtrl, dom WorkerStateDoma
 			actorspec.MapSet(&ctrl.SlotOwner, req.Key, req.ProcessID)
 			actorspec.MapSet(&ctrl.SlotAborted, req.Key, false)
 			actorspec.MapSet(&ctrl.SlotPaused, req.Key, false)
+			actorspec.MapSet(&ctrl.DrainEntryActive, req.Key, false)
 			ctrl.ActiveCount = ctrl.ActiveCount + 1 //nolint:gocritic // actorspec TLA+ backend only lowers binary addition, not ++/--
 		}
-	case ReserveDuplicate, ReserveStaleProcess, ReserveCapacityFull, ReserveUnsupportedExecutor, ReserveInvalidInput:
+	case ReserveDuplicate, ReserveStaleProcess, ReserveCapacityFull, ReserveUnsupportedExecutor, ReserveInvalidInput, ReserveDraining:
 	}
 	return actorspec.DomainResp[*domtypes.BeginReserveResp]()
+}
+
+//sofa:rpc method=OnBeginShutdown req=*domtypes.BeginShutdownReq resp=*domtypes.BeginShutdownResp
+func OnBeginShutdown(s *actorspec.Ctx, ctrl *WorkerStateCtrl, dom WorkerStateDomain, req *domtypes.BeginShutdownReq) *domtypes.BeginShutdownResp {
+	outcome := actorspec.Eval[ShutdownOutcome](dom.BeginShutdown(req))
+	switch outcome {
+	case ShutdownApplied:
+		if ctrl.Initialized && !ctrl.Draining {
+			ctrl.Draining = true
+			for k := range ctrl.DrainEntryActive {
+				if actorspec.MapGet(ctrl.SlotPhase, k) != 0 {
+					actorspec.MapSet(&ctrl.DrainEntryActive, k, true)
+				}
+			}
+		}
+	case ShutdownRejected:
+	}
+	return actorspec.DomainResp[*domtypes.BeginShutdownResp]()
 }
 
 //sofa:rpc method=OnCommitLaunch req=*domtypes.CommitLaunchReq resp=*domtypes.CommitLaunchResp
@@ -178,6 +209,8 @@ func OnCommitLaunch(s *actorspec.Ctx, ctrl *WorkerStateCtrl, dom WorkerStateDoma
 			actorspec.MapDelete(&ctrl.SlotOwner, req.Key, "none")
 			actorspec.MapDelete(&ctrl.SlotAborted, req.Key, false)
 			actorspec.MapDelete(&ctrl.SlotPaused, req.Key, false)
+			actorspec.MapDelete(&ctrl.DrainEntryActive, req.Key, false)
+			actorspec.MapDelete(&ctrl.DrainExplicitAbort, req.Key, false)
 			ctrl.ActiveCount = ctrl.ActiveCount - 1 //nolint:gocritic // actorspec TLA+ backend only lowers binary addition, not ++/--
 			if !actorspec.MapGet(ctrl.Completed, req.Key) {
 				if len(ctrl.CompletedOrder) >= ctrl.LedgerLimit && len(ctrl.CompletedOrder) > 0 {
@@ -209,6 +242,8 @@ func OnRollbackReserve(s *actorspec.Ctx, ctrl *WorkerStateCtrl, dom WorkerStateD
 			actorspec.MapDelete(&ctrl.SlotOwner, req.Key, "none")
 			actorspec.MapDelete(&ctrl.SlotAborted, req.Key, false)
 			actorspec.MapDelete(&ctrl.SlotPaused, req.Key, false)
+			actorspec.MapDelete(&ctrl.DrainEntryActive, req.Key, false)
+			actorspec.MapDelete(&ctrl.DrainExplicitAbort, req.Key, false)
 			ctrl.ActiveCount = ctrl.ActiveCount - 1 //nolint:gocritic // actorspec TLA+ backend only lowers binary addition, not ++/--
 		}
 	case RollbackIgnored:
@@ -226,6 +261,7 @@ func OnRequestAbort(s *actorspec.Ctx, ctrl *WorkerStateCtrl, dom WorkerStateDoma
 			actorspec.MapGet(ctrl.SlotPhase, req.Key) != 0 &&
 			actorspec.MapGet(ctrl.SlotOwner, req.Key) == ctrl.CurrentProcess {
 			actorspec.MapSet(&ctrl.SlotAborted, req.Key, true)
+			actorspec.MapSet(&ctrl.DrainExplicitAbort, req.Key, true)
 		}
 	case ControlNotFound, ControlStaleProcess, ControlRetained, ControlAmbiguous:
 	}
@@ -261,6 +297,8 @@ func OnSettleActive(s *actorspec.Ctx, ctrl *WorkerStateCtrl, dom WorkerStateDoma
 			actorspec.MapDelete(&ctrl.SlotOwner, req.Key, "none")
 			actorspec.MapDelete(&ctrl.SlotAborted, req.Key, false)
 			actorspec.MapDelete(&ctrl.SlotPaused, req.Key, false)
+			actorspec.MapDelete(&ctrl.DrainEntryActive, req.Key, false)
+			actorspec.MapDelete(&ctrl.DrainExplicitAbort, req.Key, false)
 			ctrl.ActiveCount = ctrl.ActiveCount - 1 //nolint:gocritic // actorspec TLA+ backend only lowers binary addition, not ++/--
 			if !actorspec.MapGet(ctrl.Completed, req.Key) {
 				if len(ctrl.CompletedOrder) >= ctrl.LedgerLimit && len(ctrl.CompletedOrder) > 0 {
@@ -283,6 +321,8 @@ func OnSettleActive(s *actorspec.Ctx, ctrl *WorkerStateCtrl, dom WorkerStateDoma
 			actorspec.MapDelete(&ctrl.SlotOwner, req.Key, "none")
 			actorspec.MapDelete(&ctrl.SlotAborted, req.Key, false)
 			actorspec.MapDelete(&ctrl.SlotPaused, req.Key, false)
+			actorspec.MapDelete(&ctrl.DrainEntryActive, req.Key, false)
+			actorspec.MapDelete(&ctrl.DrainExplicitAbort, req.Key, false)
 			actorspec.MapDelete(&ctrl.ExecCount, req.Key, 0)
 			ctrl.ActiveCount = ctrl.ActiveCount - 1 //nolint:gocritic // actorspec TLA+ backend only lowers binary addition, not ++/--
 		}
@@ -295,6 +335,8 @@ func OnSettleActive(s *actorspec.Ctx, ctrl *WorkerStateCtrl, dom WorkerStateDoma
 			actorspec.MapDelete(&ctrl.SlotOwner, req.Key, "none")
 			actorspec.MapDelete(&ctrl.SlotAborted, req.Key, false)
 			actorspec.MapDelete(&ctrl.SlotPaused, req.Key, false)
+			actorspec.MapDelete(&ctrl.DrainEntryActive, req.Key, false)
+			actorspec.MapDelete(&ctrl.DrainExplicitAbort, req.Key, false)
 			actorspec.MapDelete(&ctrl.ExecCount, req.Key, 0)
 			ctrl.ActiveCount = ctrl.ActiveCount - 1 //nolint:gocritic // actorspec TLA+ backend only lowers binary addition, not ++/--
 		}
@@ -313,6 +355,8 @@ func OnSelfFenceRotate(s *actorspec.Ctx, ctrl *WorkerStateCtrl, dom WorkerStateD
 			actorspec.MapReset(&ctrl.SlotOwner)
 			actorspec.MapReset(&ctrl.SlotAborted)
 			actorspec.MapReset(&ctrl.SlotPaused)
+			actorspec.MapReset(&ctrl.DrainEntryActive)
+			actorspec.MapReset(&ctrl.DrainExplicitAbort)
 			actorspec.MapReset(&ctrl.Completed)
 			actorspec.MapReset(&ctrl.CompletedOwner)
 			actorspec.MapReset(&ctrl.ExecCount)
@@ -398,4 +442,21 @@ func Inv_CompletedRetentionBounded(ctrl *WorkerStateCtrl) bool {
 		actorspec.Implies(ctrl.Completed["a2"], actorspec.SeqHas(ctrl.CompletedOrder, "a2")) &&
 		actorspec.Implies(actorspec.SeqHas(ctrl.CompletedOrder, "a1"), ctrl.Completed["a1"]) &&
 		actorspec.Implies(actorspec.SeqHas(ctrl.CompletedOrder, "a2"), ctrl.Completed["a2"])
+}
+
+// 8. A draining worker never admits a new RESERVING slot; reservations present
+// when drain began may finish by committing or rolling back.
+func Inv_NoNewReserveWhileDraining(ctrl *WorkerStateCtrl) bool {
+	return actorspec.Implies(ctrl.Draining, actorspec.MapForAll(ctrl.SlotPhase, func(k string, phase int) bool {
+		return phase != 1 || actorspec.MapGet(ctrl.DrainEntryActive, k)
+	}))
+}
+
+// 9. Draining never aborts a RUNNING slot on its own; it must finish for pause.
+// A running slot may be aborted only when an explicit abort request targeted it.
+func Inv_DrainingPreservesRunningForPause(ctrl *WorkerStateCtrl) bool {
+	return actorspec.Implies(ctrl.Draining, actorspec.MapForAll(ctrl.SlotPhase, func(k string, phase int) bool {
+		return phase != 2 || !actorspec.MapGet(ctrl.SlotAborted, k) ||
+			actorspec.MapGet(ctrl.DrainExplicitAbort, k)
+	}))
 }

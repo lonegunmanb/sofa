@@ -55,6 +55,9 @@ func BeginReserve(st *State, req BeginReserveReq) (ReserveOutcome, BeginReserveR
 	if req.ProcessID == "" || st.ProcessID == "" || req.ProcessID != st.ProcessID {
 		return ReserveStaleProcess, BeginReserveResp{Outcome: ReserveStaleProcess, ProcessID: st.ProcessID}
 	}
+	if st.Draining {
+		return ReserveDraining, BeginReserveResp{Outcome: ReserveDraining, ProcessID: st.ProcessID}
+	}
 	attempt := AttemptIdentity{TaskID: req.TaskID, Generation: req.Generation, Attempt: req.Attempt}
 	key := ActiveKey(req.LeaseID, attempt)
 	if st.Completed.Matches(st.ProcessID, req.LeaseID, attempt) || st.ExecCount[key] > 0 || hasActiveDuplicate(st.Active, req) {
@@ -81,6 +84,17 @@ func BeginReserve(st *State, req BeginReserveReq) (ReserveOutcome, BeginReserveR
 		Phase:      PhaseReserving,
 	})
 	return ReserveAccepted, BeginReserveResp{Outcome: ReserveAccepted, Key: key, ProcessID: st.ProcessID}
+}
+
+// BeginShutdown flips the worker into the draining state so no further
+// reservations are admitted. It is rejected for an uninitialized state or a
+// worker that is already draining.
+func BeginShutdown(st *State, _ BeginShutdownReq) (ShutdownOutcome, BeginShutdownResp) {
+	if st == nil || st.ProcessID == "" || st.Draining {
+		return ShutdownRejected, BeginShutdownResp{Outcome: ShutdownRejected}
+	}
+	stateSetDraining(st, true)
+	return ShutdownApplied, BeginShutdownResp{Outcome: ShutdownApplied}
 }
 
 func hasActiveDuplicate(active map[string]ActiveEntry, req BeginReserveReq) bool {

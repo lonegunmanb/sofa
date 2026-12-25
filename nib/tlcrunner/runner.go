@@ -307,7 +307,12 @@ func (r *Runner) verifyArgs(runtime ContainerRuntime, jar, workDir, metaDir, tla
 
 func localJavaArgs(jar, metaDir, cfgPath, tlaPath, maxHeap, workers string) []string {
 	return []string{
-		"-Xmx" + maxHeap, "-XX:+UseParallelGC", "-cp", jar, "tlc2.TLC",
+		"-Xmx" + maxHeap, "-XX:+UseParallelGC",
+		// TLC extracts the standard modules (Naturals.tla, Sequences.tla,
+		// FiniteSets.tla) into java.io.tmpdir. Give every local-java run its own
+		// scratch dir so parallel TLC processes never truncate each other's copies.
+		"-Djava.io.tmpdir=" + metaDir,
+		"-cp", jar, "tlc2.TLC",
 		"-workers", workers,
 		"-lncheck", "final",
 		"-metadir", metaDir,

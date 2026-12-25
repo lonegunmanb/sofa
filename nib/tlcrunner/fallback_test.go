@@ -104,8 +104,8 @@ func (r *localRecordingRunner) Run(_ context.Context, dir, name string, args ...
 	r.dir = dir
 	r.name = name
 	r.args = append([]string{}, args...)
-	if len(args) > 10 {
-		_, err := os.Stat(args[10])
+	if len(args) > 11 {
+		_, err := os.Stat(args[11])
 		r.metaOK = err == nil
 	}
 	return []byte("1234 distinct states found"), nil, 0, nil
@@ -153,10 +153,11 @@ func TestRunnerVerifyBuildsDirectJavaCommandInLocalMode(t *testing.T) {
 
 	cfgPath := filepath.Join(genDir, "Model.cfg")
 	tlaPath := filepath.Join(genDir, "Model.tla")
-	metaDir := rec.args[10]
+	metaDir := rec.args[11]
 	want := []string{
 		"-Xmx" + tlcrunner.DefaultMaxHeap,
 		"-XX:+UseParallelGC",
+		"-Djava.io.tmpdir=" + metaDir,
 		"-cp", jarPath,
 		"tlc2.TLC",
 		"-workers", tlcrunner.DefaultWorkers,
@@ -170,6 +171,60 @@ func TestRunnerVerifyBuildsDirectJavaCommandInLocalMode(t *testing.T) {
 	}
 	if metaDir == tlcrunner.MetaDirMountPath || !filepath.IsAbs(metaDir) {
 		t.Fatalf("local java -metadir must be a host scratch path, got %q", metaDir)
+	}
+}
+
+type multiRunRecorder struct {
+	look map[string]string
+	runs [][]string
+}
+
+func (r *multiRunRecorder) Run(_ context.Context, _, _ string, args ...string) ([]byte, []byte, int, error) {
+	r.runs = append(r.runs, append([]string{}, args...))
+	return []byte("1234 distinct states found"), nil, 0, nil
+}
+
+func (r *multiRunRecorder) LookPath(file string) (string, error) {
+	return runtimeLookup(r.look)(file)
+}
+
+func TestRunnerVerifyIsolatesLocalJavaTmpdirPerRun(t *testing.T) {
+	t.Setenv(tlcrunner.RuntimeEnv, "local")
+	root := t.TempDir()
+	genDir := filepath.Join(root, "verification", "tla", "generated")
+	if err := writeFile(filepath.Join(root, "tools", "tla", "tla2tools.jar"), "jar"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFile(filepath.Join(genDir, "Model.tla"), "---- MODULE Model ----\n====\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFile(filepath.Join(genDir, "Model.cfg"), "SPECIFICATION Spec\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := &multiRunRecorder{look: map[string]string{"java": "/usr/bin/java"}}
+	runner := &tlcrunner.Runner{RepoRoot: root, Cmd: rec}
+	for i := 0; i < 2; i++ {
+		if _, err := runner.Verify(context.Background(), tlcrunner.ModelArtifact{Name: "Model"}); err != nil {
+			t.Fatalf("Verify #%d: %v", i, err)
+		}
+	}
+	if len(rec.runs) != 2 {
+		t.Fatalf("runs = %d, want 2", len(rec.runs))
+	}
+	seen := map[string]bool{}
+	for i, args := range rec.runs {
+		if len(args) < 3 || !strings.HasPrefix(args[2], "-Djava.io.tmpdir=") {
+			t.Fatalf("run %d missing -Djava.io.tmpdir: %q", i, args)
+		}
+		tmp := strings.TrimPrefix(args[2], "-Djava.io.tmpdir=")
+		if tmp == "" || tmp == os.TempDir() || tmp == tlcrunner.MetaDirMountPath || !filepath.IsAbs(tmp) {
+			t.Fatalf("run %d java.io.tmpdir = %q, want a private absolute scratch dir", i, tmp)
+		}
+		if seen[tmp] {
+			t.Fatalf("run %d reused shared java.io.tmpdir %q; concurrent TLC processes would corrupt extracted standard modules", i, tmp)
+		}
+		seen[tmp] = true
 	}
 }
 
@@ -198,8 +253,8 @@ func TestRunnerVerifyHonorsHeapAndWorkersEnvOverrides(t *testing.T) {
 	if rec.args[0] != "-Xmx2g" {
 		t.Fatalf("heap arg = %q, want -Xmx2g", rec.args[0])
 	}
-	if rec.args[5] != "-workers" || rec.args[6] != "2" {
-		t.Fatalf("workers args = %q %q, want -workers 2", rec.args[5], rec.args[6])
+	if rec.args[6] != "-workers" || rec.args[7] != "2" {
+		t.Fatalf("workers args = %q %q, want -workers 2", rec.args[6], rec.args[7])
 	}
 
 	// Explicit struct fields take precedence over env vars.
@@ -211,8 +266,8 @@ func TestRunnerVerifyHonorsHeapAndWorkersEnvOverrides(t *testing.T) {
 	if rec.args[0] != "-Xmx1g" {
 		t.Fatalf("explicit heap arg = %q, want -Xmx1g", rec.args[0])
 	}
-	if rec.args[5] != "-workers" || rec.args[6] != "1" {
-		t.Fatalf("explicit workers args = %q %q, want -workers 1", rec.args[5], rec.args[6])
+	if rec.args[6] != "-workers" || rec.args[7] != "1" {
+		t.Fatalf("explicit workers args = %q %q, want -workers 1", rec.args[6], rec.args[7])
 	}
 }
 
@@ -272,7 +327,7 @@ func TestRunnerVerifyFallback_Adversarial(t *testing.T) {
 			}
 			switch tc.wantCode {
 			case 0:
-				if !rec.metaOK || rec.args[3] != filepath.Join(root, tlcrunner.JarRelPath) || got.DistinctStates != 1234 {
+				if !rec.metaOK || rec.args[4] != filepath.Join(root, tlcrunner.JarRelPath) || got.DistinctStates != 1234 {
 					t.Fatalf("invalid local verification: %v %+v", rec.args, got)
 				}
 			case 12:

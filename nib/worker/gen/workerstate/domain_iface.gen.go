@@ -8,19 +8,22 @@ import (
 
 // WorkerStateCtrl is the generated control state persisted for TaskWorkerActor.
 type WorkerStateCtrl struct {
-	Initialized    bool              `tla:"kind=Scalar, desc=Whether worker identity and capacity are initialized" json:"initialized"`
-	CurrentProcess string            `tla:"kind=Scalar, values={none,p1,p2}, desc=Active process fencing identity" json:"current_process"`
-	MaxConcurrency int               `tla:"kind=Scalar, desc=Configured concurrency slot ceiling" json:"max_concurrency"`
-	ActiveCount    int               `tla:"kind=Scalar, desc=Current RESERVING plus RUNNING slot count" json:"active_count"`
-	SlotPhase      map[string]int    `tla:"kind=Map, elem=Keys, desc=Per-key active slot phase 0 EMPTY 1 RESERVING 2 RUNNING" json:"slot_phase"`
-	SlotOwner      map[string]string `tla:"kind=Map, elem=Keys, values={none,p1,p2}, desc=Owning process of active slot" json:"slot_owner"`
-	SlotAborted    map[string]bool   `tla:"kind=Map, elem=Keys, desc=Whether active slot was aborted" json:"slot_aborted"`
-	SlotPaused     map[string]bool   `tla:"kind=Map, elem=Keys, desc=Whether active slot has pause requested" json:"slot_paused"`
-	Completed      map[string]bool   `tla:"kind=Map, elem=Keys, desc=Current process completed dedup ledger" json:"completed"`
-	CompletedOwner map[string]string `tla:"kind=Map, elem=Keys, values={none,p1,p2}, desc=Owning process of completed ledger entry" json:"completed_owner"`
-	ExecCount      map[string]int    `tla:"kind=Map, elem=Keys, desc=Execution count per key in current process epoch" json:"exec_count"`
-	LedgerLimit    int               `tla:"kind=Scalar, desc=Configured completion ledger retention limit" json:"ledger_limit"`
-	CompletedOrder []string          `tla:"kind=Seq, elem=Keys, desc=Retained completed keys in oldest-first eviction order" json:"completed_order"`
+	Initialized        bool              `tla:"kind=Scalar, desc=Whether worker identity and capacity are initialized" json:"initialized"`
+	Draining           bool              `tla:"kind=Scalar, desc=Whether worker is draining for graceful shutdown" json:"draining"`
+	CurrentProcess     string            `tla:"kind=Scalar, values={none,p1,p2}, desc=Active process fencing identity" json:"current_process"`
+	MaxConcurrency     int               `tla:"kind=Scalar, desc=Configured concurrency slot ceiling" json:"max_concurrency"`
+	ActiveCount        int               `tla:"kind=Scalar, desc=Current RESERVING plus RUNNING slot count" json:"active_count"`
+	SlotPhase          map[string]int    `tla:"kind=Map, elem=Keys, desc=Per-key active slot phase 0 EMPTY 1 RESERVING 2 RUNNING" json:"slot_phase"`
+	SlotOwner          map[string]string `tla:"kind=Map, elem=Keys, values={none,p1,p2}, desc=Owning process of active slot" json:"slot_owner"`
+	SlotAborted        map[string]bool   `tla:"kind=Map, elem=Keys, desc=Whether active slot was aborted" json:"slot_aborted"`
+	SlotPaused         map[string]bool   `tla:"kind=Map, elem=Keys, desc=Whether active slot has pause requested" json:"slot_paused"`
+	DrainEntryActive   map[string]bool   `tla:"kind=Map, elem=Keys, desc=Whether slot was already active when drain began" json:"drain_entry_active"`
+	DrainExplicitAbort map[string]bool   `tla:"kind=Map, elem=Keys, desc=Whether slot was explicitly aborted by a control request" json:"drain_explicit_abort"`
+	Completed          map[string]bool   `tla:"kind=Map, elem=Keys, desc=Current process completed dedup ledger" json:"completed"`
+	CompletedOwner     map[string]string `tla:"kind=Map, elem=Keys, values={none,p1,p2}, desc=Owning process of completed ledger entry" json:"completed_owner"`
+	ExecCount          map[string]int    `tla:"kind=Map, elem=Keys, desc=Execution count per key in current process epoch" json:"exec_count"`
+	LedgerLimit        int               `tla:"kind=Scalar, desc=Configured completion ledger retention limit" json:"ledger_limit"`
+	CompletedOrder     []string          `tla:"kind=Seq, elem=Keys, desc=Retained completed keys in oldest-first eviction order" json:"completed_order"`
 }
 
 // defaultWorkerStateCtrl returns the seeded control state of a fresh actor.
@@ -31,6 +34,8 @@ func defaultWorkerStateCtrl() WorkerStateCtrl {
 	out.SlotOwner = make(map[string]string)
 	out.SlotAborted = make(map[string]bool)
 	out.SlotPaused = make(map[string]bool)
+	out.DrainEntryActive = make(map[string]bool)
+	out.DrainExplicitAbort = make(map[string]bool)
 	out.Completed = make(map[string]bool)
 	out.CompletedOwner = make(map[string]string)
 	out.ExecCount = make(map[string]int)
@@ -56,6 +61,7 @@ const (
 	ReserveCapacityFull        ReserveOutcome = "capacity_full"
 	ReserveUnsupportedExecutor ReserveOutcome = "unsupported_executor"
 	ReserveInvalidInput        ReserveOutcome = "invalid_input"
+	ReserveDraining            ReserveOutcome = "draining"
 )
 
 // CommitOutcome is the generated spec-local outcome enum.
@@ -105,6 +111,14 @@ const (
 	RotateRejected RotateOutcome = "rejected"
 )
 
+// ShutdownOutcome is the generated spec-local outcome enum.
+type ShutdownOutcome string
+
+const (
+	ShutdownApplied  ShutdownOutcome = "applied"
+	ShutdownRejected ShutdownOutcome = "rejected"
+)
+
 // WorkerStateDomainLogic is the production decision boundary TaskWorkerActor calls at a
 // single-stack-frame cut point. A mutation receives the read-only control
 // snapshot, an isolated deep copy of the persisted domain and the decoded
@@ -117,6 +131,7 @@ const (
 type WorkerStateDomainLogic interface {
 	IsActorDomainLogic()
 	Init(ctrl WorkerStateCtrl, dom WorkerStateDomain, req *domtypes.InitReq) (WorkerStateDomain, InitOutcome, *domtypes.InitResp, error)
+	BeginShutdown(ctrl WorkerStateCtrl, dom WorkerStateDomain, req *domtypes.BeginShutdownReq) (WorkerStateDomain, ShutdownOutcome, *domtypes.BeginShutdownResp, error)
 	BeginReserve(ctrl WorkerStateCtrl, dom WorkerStateDomain, req *domtypes.BeginReserveReq) (WorkerStateDomain, ReserveOutcome, *domtypes.BeginReserveResp, error)
 	CommitLaunch(ctrl WorkerStateCtrl, dom WorkerStateDomain, req *domtypes.CommitLaunchReq) (WorkerStateDomain, CommitOutcome, *domtypes.CommitLaunchResp, error)
 	RollbackReserve(ctrl WorkerStateCtrl, dom WorkerStateDomain, req *domtypes.RollbackReserveReq) (WorkerStateDomain, RollbackOutcome, *domtypes.RollbackReserveResp, error)

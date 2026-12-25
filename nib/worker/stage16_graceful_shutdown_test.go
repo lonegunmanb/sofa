@@ -111,18 +111,12 @@ func stage16Receive[T any](t *testing.T, ch <-chan T, what string) T {
 	}
 }
 
-// The interface assertion keeps the test buildable while the next worker adds
-// the public method. Callers exercise existing production paths before skipping.
 func (f stage16ShutdownFixture) beginDrain(t *testing.T) (context.CancelFunc, <-chan error) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
-	shutdown, ok := any(f.w).(interface{ BeginGracefulShutdown(context.Context) error })
-	if !ok {
-		return cancel, nil
-	}
 	done := make(chan error, 1)
-	go func() { done <- shutdown.BeginGracefulShutdown(ctx) }()
+	go func() { done <- f.w.BeginGracefulShutdown(ctx) }()
 	return cancel, done
 }
 
@@ -202,9 +196,6 @@ func TestStage16GracefulShutdown_Idle(t *testing.T) {
 	require.Equal(t, http.StatusOK, ping.Code, ping.Body.String())
 	require.Zero(t, f.w.ActiveTasks())
 	_, done := f.beginDrain(t)
-	if done == nil {
-		t.Skip("pending implementation in next worker")
-	}
 	requested := f.requireRequested(t)
 	require.Equal(t, f.w.ProcessID(), requested.event.ProcessID)
 	require.NoError(t, stage16Receive(t, done, "graceful shutdown return"))
@@ -292,10 +283,7 @@ func testStage16CooperativePauseSnapshot(t *testing.T) {
 	stage16Receive(t, started, "running executor")
 	stage16Receive(t, otherStarted, "second running executor")
 	_, done := f.beginDrain(t)
-	var requested stage16ShutdownPublication
-	if done != nil {
-		requested = f.requireWaitingDrain(t, done, 2)
-	}
+	requested := f.requireWaitingDrain(t, done, 2)
 
 	control := stage16Control(start)
 	canceled, cancel := context.WithCancel(t.Context())
@@ -329,9 +317,6 @@ func testStage16CooperativePauseSnapshot(t *testing.T) {
 	require.Len(t, checkpoints, 2)
 	require.Equal(t, start.LeaseID, checkpoints[0].LeaseID)
 	require.Equal(t, other.LeaseID, checkpoints[1].LeaseID)
-	if done == nil {
-		t.Skip("pending implementation in next worker")
-	}
 	require.Equal(t, start.ProcessID, requested.event.ProcessID)
 	require.NoError(t, stage16RequireQuiescentReturn(t, done))
 	requireCompleteStage16Drain(t, f, requested, []registry.ShutdownTaskRef{stage16TaskRef(start), stage16TaskRef(other)})
@@ -390,9 +375,7 @@ func testStage16ReservationExit(t *testing.T, abort bool) {
 	require.Equal(t, 1, f.w.ActiveTasks())
 	require.Empty(t, f.tasks.startSnapshot())
 	_, done := f.beginDrain(t)
-	if done != nil {
-		f.requireWaitingDrain(t, done, 1)
-	}
+	f.requireWaitingDrain(t, done, 1)
 
 	if abort {
 		rec := f.post(t, t.Context(), stage16FixtureToken, "/abort_task", stage16Control(start))
@@ -417,9 +400,6 @@ func testStage16ReservationExit(t *testing.T, abort bool) {
 	synctest.Wait()
 	require.Zero(t, f.w.ActiveTasks())
 	require.Empty(t, f.tasks.startSnapshot())
-	if done == nil {
-		t.Skip("pending implementation in next worker")
-	}
 	require.NoError(t, stage16RequireQuiescentReturn(t, done))
 	completed := stage16Receive(t, f.pub.calls, "shutdown_completed")
 	require.Equal(t, "shutdown_completed", completed.event.Kind)
@@ -464,18 +444,12 @@ func testStage16HeartbeatSelfFence(t *testing.T) {
 		return &registry.HeartbeatResp{FenceRequired: true}, nil
 	}
 	_, done := f.beginDrain(t)
-	if done != nil {
-		f.requireWaitingDrain(t, done, 1)
-	}
+	f.requireWaitingDrain(t, done, 1)
 	require.NoError(t, f.w.heartbeatOnce(t.Context()))
 	require.Zero(t, f.w.ActiveTasks())
 	f.reg.mu.Lock()
 	registered := len(f.reg.regs)
 	f.reg.mu.Unlock()
-	if done == nil {
-		require.Equal(t, 2, registered, "fixture must reach the pre-slice re-registration path")
-		t.Skip("pending implementation in next worker")
-	}
 	require.Equal(t, 1, registered, "draining self-fence must not register a new identity")
 	require.NoError(t, stage16RequireQuiescentReturn(t, done))
 	completed := stage16Receive(t, f.pub.calls, "shutdown_completed")
@@ -491,14 +465,9 @@ func TestStage16GracefulShutdown_ForceAbort(t *testing.T) {
 func testStage16ForceAbort(t *testing.T) {
 	f, _ := newStage16BusyWorker(t, nil)
 	cancel, done := f.beginDrain(t)
-	if done != nil {
-		f.requireWaitingDrain(t, done, 1)
-	}
+	f.requireWaitingDrain(t, done, 1)
 	require.Equal(t, 1, f.w.ActiveTasks())
 	cancel()
-	if done == nil {
-		t.Skip("pending implementation in next worker")
-	}
 	requireStage16ForceReturn(t, done)
 	f.requireNoPublication(t)
 }
@@ -518,11 +487,6 @@ func testStage16ForceDuringPublish(t *testing.T, duringBackoff bool) {
 	f, _ := newStage16BusyWorker(t, nil)
 	release := f.pub.holdFirstAttempt(t)
 	cancel, done := f.beginDrain(t)
-	if done == nil {
-		cancel()
-		require.Equal(t, 1, f.w.ActiveTasks())
-		t.Skip("pending implementation in next worker")
-	}
 	f.requireRequested(t)
 	if duringBackoff {
 		release()
@@ -578,9 +542,7 @@ func TestStage16GracefulShutdown_Adversarial(t *testing.T) {
 	f, running := newStage16BusyWorker(t, nil)
 	release := f.pub.holdFirstAttempt(t)
 	cancel, done := f.beginDrain(t)
-	if done != nil {
-		f.requireRequested(t)
-	}
+	f.requireRequested(t)
 	// A blocked publisher must leave w.mu available for live callbacks.
 	callbacks := stage16ConcurrentCallbacks(t, f, running)
 	release()
@@ -593,12 +555,6 @@ func TestStage16GracefulShutdown_Adversarial(t *testing.T) {
 	f.reg.mu.Unlock()
 	require.Equal(t, 1, registered)
 	require.Equal(t, 1, heartbeats)
-	if done == nil {
-		for _, cb := range callbacks[:2] {
-			require.Equal(t, http.StatusOK, cb.reply.Code, cb.reply.Body.String())
-		}
-		t.Skip("pending implementation in next worker")
-	}
 	for _, cb := range callbacks[:2] {
 		cb.check(t)
 	}
@@ -625,10 +581,7 @@ func TestStage16GracefulShutdown_RetryKeepsInitialSnapshot(t *testing.T) {
 	stage16Receive(t, started, "running executor")
 	release := f.pub.holdFirstAttempt(t)
 	_, done := f.beginDrain(t)
-	var initial stage16ShutdownPublication
-	if done != nil {
-		initial = f.requireRequested(t)
-	}
+	initial := f.requireRequested(t)
 
 	close(save)
 	f.requirePauseHandoff(t, stage16Control(start))
@@ -636,9 +589,6 @@ func TestStage16GracefulShutdown_RetryKeepsInitialSnapshot(t *testing.T) {
 	require.Zero(t, f.w.ActiveTasks())
 	f.requireNoPublication(t)
 	release()
-	if done == nil {
-		t.Skip("pending implementation in next worker")
-	}
 	retry := f.requireRequested(t)
 	refs := []registry.ShutdownTaskRef{stage16TaskRef(start)}
 	require.Equal(t, start.ProcessID, initial.event.ProcessID)

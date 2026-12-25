@@ -50,6 +50,12 @@ func (*WorkerStateLogic) BeginReserve(_ WorkerStateCtrl, dom WorkerStateDomain, 
 	return dom, ReserveOutcome(outcome), &resp, nil
 }
 
+// BeginShutdown applies the draining transition and projects its outcome.
+func (*WorkerStateLogic) BeginShutdown(_ WorkerStateCtrl, dom WorkerStateDomain, req *domain.BeginShutdownReq) (WorkerStateDomain, ShutdownOutcome, *domain.BeginShutdownResp, error) {
+	outcome, resp := domain.BeginShutdown(&dom, *req)
+	return dom, ShutdownOutcome(outcome), &resp, nil
+}
+
 // CommitLaunch applies the commit transition and projects its outcome.
 func (*WorkerStateLogic) CommitLaunch(_ WorkerStateCtrl, dom WorkerStateDomain, req *domain.CommitLaunchReq) (WorkerStateDomain, CommitOutcome, *domain.CommitLaunchResp, error) {
 	outcome, resp := domain.CommitLaunch(&dom, *req)

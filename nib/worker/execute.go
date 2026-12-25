@@ -424,6 +424,7 @@ func (w *TaskWorker) settleActive(act *activeTask) {
 	}
 	if w.active[act.key] == act {
 		delete(w.active, act.key)
+		w.notifyDrainedLocked()
 	}
 	w.mu.Unlock()
 	if act.cancel != nil {

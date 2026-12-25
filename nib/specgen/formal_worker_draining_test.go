@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -19,45 +20,143 @@ import (
 
 func TestFormalWorkerDraining_ReserveWhileDraining(t *testing.T) {
 	root, model, cfg := stage16RenderWorkerModel(t)
-	implemented := strings.Contains(model, "\nOnBeginShutdown ==\n")
 	mutant := stage16MutateWorkerAction(t, model, "OnBeginReserve", `state.active_count + 1`, func(branch string) string {
-		if !implemented {
-			// The legacy model has no draining guard. Check mutation placement
-			// with its existing capacity guard in the same accepting branch.
-			return strings.Replace(branch, `state.active_count < state.max_concurrency`, `state.active_count < MaxActiveCount`, 1)
-		}
 		guard := regexp.MustCompile(`~\(state\.draining\)|~state\.draining|\(state\.draining = FALSE\)`)
 		require.Len(t, guard.FindAllString(branch, -1), 1, "reservation acceptance guard")
 		return guard.ReplaceAllString(branch, "TRUE")
 	})
-	result := stage16RunWorkerMutant(t, root, mutant, cfg, !implemented)
-	if !implemented {
-		t.Skip("pending implementation in next worker")
-	}
+	result := stage16RunWorkerModel(t, root, mutant, cfg)
 	stage16RequireWorkerViolation(t, cfg, result, "Inv_NoNewReserveWhileDraining", "OnBeginReserve")
 }
 
 func TestFormalWorkerDraining_ShutdownAbortsRunningSlot(t *testing.T) {
 	root, model, cfg := stage16RenderWorkerModel(t)
-	implemented := strings.Contains(model, "\nOnBeginShutdown ==\n")
-	action, write := "OnBeginShutdown", "!.draining = TRUE"
-	if !implemented {
-		// Exercise the insertion against the legacy running transition while
-		// the actual shutdown action and its invariant are still absent.
-		action, write = "OnCommitLaunch", "ClampMaxSlotPhase(2)"
-	}
-	mutant := stage16MutateWorkerAction(t, model, action, write, func(branch string) string {
+	mutant := stage16MutateWorkerAction(t, model, "OnBeginShutdown", "!.draining = TRUE", func(branch string) string {
 		const stateWrite = `state' = CanonicalizeState([state EXCEPT `
 		const abortRunning = `!.slot_aborted = [k \in Keys |-> IF state.slot_phase[k] = 2 THEN TRUE ELSE state.slot_aborted[k]], `
 		require.Equal(t, 1, strings.Count(branch, stateWrite))
 		require.NotContains(t, branch, "!.slot_aborted =")
 		return strings.Replace(branch, stateWrite, stateWrite+abortRunning, 1)
 	})
-	result := stage16RunWorkerMutant(t, root, mutant, cfg, !implemented)
-	if !implemented {
-		t.Skip("pending implementation in next worker")
-	}
+	result := stage16RunWorkerModel(t, root, mutant, cfg)
 	stage16RequireWorkerViolation(t, cfg, result, "Inv_DrainingPreservesRunningForPause", "OnBeginShutdown")
+}
+
+// TestFormalWorkerDraining_DrainWithReservationWitness proves the positive
+// shutdown interleaving: a worker may enter drain while a slot is RESERVING,
+// and that preserved reservation may subsequently commit or roll back without
+// violating any declared invariant.
+func TestFormalWorkerDraining_DrainWithReservationWitness(t *testing.T) {
+	t.Parallel()
+	root, model, cfg := stage16RenderWorkerModel(t)
+	t.Run("commit_after_drain_with_reserving_slot", func(t *testing.T) {
+		t.Parallel()
+		const (
+			invariant = "Inv_WitnessDrainCommit"
+			expr      = `~(state.draining /\ (\E k \in Keys : state.slot_phase[k] = 2 /\ state.drain_entry_active[k]))`
+		)
+		moduleEnd := strings.LastIndex(model, "\n====")
+		require.NotEqual(t, -1, moduleEnd, "rendered model must close with ====")
+		witnessModel := model[:moduleEnd] + "\n" + invariant + " == " + expr + "\n" + model[moduleEnd:]
+		witnessCfg := append(append([]byte(nil), cfg...), []byte("  "+invariant+"\n")...)
+		result := stage16RunWorkerModel(t, root, witnessModel, witnessCfg)
+		output := result.Stdout + result.Stderr
+		require.NotZero(t, result.ExitCode, "TLC never reached commit witness")
+		require.Contains(t, output, "Invariant "+invariant+" is violated")
+		require.Regexp(t, `(?m)^State [0-9]+: <OnBeginReserve `, output, "witness must reserve before shutdown")
+		require.Regexp(t, `(?m)^State [0-9]+: <OnBeginShutdown `, output, "witness must enter drain with a reservation")
+		require.Regexp(t, `(?m)^State [0-9]+: <OnCommitLaunch `, output, "witness must finish with OnCommitLaunch")
+		require.Regexp(t, `draining \|-> TRUE`, output)
+		require.Regexp(t, `slot_phase \|-> \[[^\]]*?a[12] \|-> 1`, output, "reservation must stay RESERVING when drain begins")
+		require.Regexp(t, `drain_entry_active \|-> \[[^\]]*?a[12] \|-> TRUE`, output, "drain must snapshot the pre-existing reservation")
+	})
+	t.Run("rollback_after_drain_with_reserving_slot", func(t *testing.T) {
+		t.Parallel()
+		const invariant = "Inv_WitnessDrainRollback"
+		witnessModel := stage16AddRollbackWitnessMonitor(t, model)
+		moduleEnd := strings.LastIndex(witnessModel, "\n====")
+		require.NotEqual(t, -1, moduleEnd, "rendered model must close with ====")
+		witnessModel = witnessModel[:moduleEnd] + "\n" + invariant + ` == witness # "rolled"` + "\n" + witnessModel[moduleEnd:]
+		witnessCfg := append(append([]byte(nil), cfg...), []byte("  "+invariant+"\n")...)
+		result := stage16RunWorkerModel(t, root, witnessModel, witnessCfg)
+		output := result.Stdout + result.Stderr
+		require.NotZero(t, result.ExitCode, "TLC never reached rollback witness")
+		_, trace, violated := strings.Cut(output, "Invariant "+invariant+" is violated.")
+		require.True(t, violated, "TLC did not report %s:\n%s", invariant, output)
+		states := stage16TLCStateHeader.FindAllStringSubmatchIndex(trace, -1)
+		require.GreaterOrEqual(t, len(states), 4, "rollback witness trace too short:\n%s", trace)
+		actions := make([]string, len(states))
+		for i, state := range states {
+			actions[i] = trace[state[2]:state[3]]
+		}
+		reserveAt := slices.Index(actions, "OnBeginReserve")
+		shutdownAt := slices.Index(actions, "OnBeginShutdown")
+		rollbackAt := slices.Index(actions, "OnRollbackReserve")
+		require.NotEqual(t, -1, reserveAt, "witness trace: %v", actions)
+		require.NotEqual(t, -1, shutdownAt, "witness trace: %v", actions)
+		require.NotEqual(t, -1, rollbackAt, "witness trace: %v", actions)
+		require.Less(t, reserveAt, shutdownAt)
+		require.Less(t, shutdownAt, rollbackAt)
+		require.Equal(t, "WitnessMonitor", actions[len(actions)-1], "witness trace: %v", actions)
+		shutdownState := trace[states[shutdownAt][1]:states[shutdownAt+1][0]]
+		require.Regexp(t, `draining \|-> TRUE`, shutdownState)
+		require.Regexp(t, `slot_phase \|-> \[[^\]]*?a[12] \|-> 1`, shutdownState, "reservation must stay RESERVING when drain begins")
+		require.Regexp(t, `drain_entry_active \|-> \[[^\]]*?a[12] \|-> TRUE`, shutdownState, "drain must snapshot the pre-existing reservation")
+		finalState := trace[states[len(states)-1][1]:]
+		require.Regexp(t, `slot_phase \|-> \[[^\]]*?a1 \|-> 0, a2 \|-> 0`, finalState)
+		require.Regexp(t, `drain_entry_active \|-> \[[^\]]*?a1 \|-> FALSE, a2 \|-> FALSE`, finalState, "rollback must clear drain-entry metadata")
+		require.Regexp(t, `drain_explicit_abort \|-> \[[^\]]*?a1 \|-> FALSE, a2 \|-> FALSE`, finalState, "rollback must clear explicit-abort metadata")
+	})
+}
+
+// stage16AddRollbackWitnessMonitor adds a bounded witness monitor to the
+// rendered model. Clearing drain-entry metadata on rollback means a state
+// predicate can no longer detect the transition, so the witness records
+// "witness_none" -> reserved key -> "rolled".
+func stage16AddRollbackWitnessMonitor(t *testing.T, model string) string {
+	t.Helper()
+	const (
+		varsBefore           = "VARIABLES state, outbox, network, reminders, probes\n"
+		varsAfter            = "VARIABLES state, outbox, network, reminders, probes, witness\n"
+		varsTupleBefore      = "vars == <<state, outbox, network, reminders, probes>>\n"
+		varsTupleAfter       = "vars == <<state, outbox, network, reminders, probes, witness>>\n"
+		initBefore           = "  /\\ probes = {}\n\nCanonicalizeState"
+		initAfter            = "  /\\ probes = {}\n  /\\ witness = \"witness_none\"\n\nCanonicalizeState"
+		actionNetwork        = "     /\\ UNCHANGED network\n"
+		actionNetworkWitness = "     /\\ UNCHANGED network\n     /\\ UNCHANGED witness\n"
+		helperProbes         = "  /\\ UNCHANGED probes\n"
+		helperProbesWitness  = "  /\\ UNCHANGED probes\n  /\\ UNCHANGED witness\n"
+		nextRetry            = "  \\/ RetryHeadOutbox\n"
+		nextRetryMonitor     = "  \\/ RetryHeadOutbox\n  \\/ WitnessMonitor\n"
+		nextHeader           = "\nNext ==\n"
+		monitor              = `WitnessMonitor ==
+  /\ ( \/ (witness = "witness_none" /\ state.draining /\ (\E k \in Keys : state.slot_phase[k] = 1 /\ state.drain_entry_active[k] /\ witness' = k))
+        \/ (witness \in Keys /\ state.draining /\ state.slot_phase[witness] = 0 /\ ~state.drain_entry_active[witness] /\ witness' = "rolled")
+        \/ (witness' = witness) )
+  /\ UNCHANGED state
+  /\ UNCHANGED outbox
+  /\ UNCHANGED network
+  /\ UNCHANGED reminders
+  /\ UNCHANGED probes
+`
+	)
+	stateWrites := strings.Count(model, "state' = CanonicalizeState")
+	require.Positive(t, stateWrites)
+	require.Equal(t, stateWrites, strings.Count(model, actionNetwork), "every generated action branch must leave network unchanged")
+	require.Equal(t, 1, strings.Count(model, varsBefore))
+	require.Equal(t, 1, strings.Count(model, varsTupleBefore))
+	require.Equal(t, 1, strings.Count(model, initBefore))
+	require.Equal(t, 3, strings.Count(model, helperProbes), "three network helper actions must leave probes unchanged")
+	require.Equal(t, 1, strings.Count(model, nextRetry))
+	require.Equal(t, 1, strings.Count(model, nextHeader))
+	model = strings.Replace(model, varsBefore, varsAfter, 1)
+	model = strings.Replace(model, varsTupleBefore, varsTupleAfter, 1)
+	model = strings.Replace(model, initBefore, initAfter, 1)
+	model = strings.ReplaceAll(model, actionNetwork, actionNetworkWitness)
+	model = strings.ReplaceAll(model, helperProbes, helperProbesWitness)
+	model = strings.Replace(model, nextRetry, nextRetryMonitor, 1)
+	model = strings.Replace(model, nextHeader, "\n"+monitor+nextHeader, 1)
+	return model
 }
 
 func stage16RenderWorkerModel(t *testing.T) (root, model string, cfg []byte) {
@@ -94,7 +193,7 @@ func stage16MutateWorkerAction(t *testing.T, model, action, marker string, mutat
 	return before + header + strings.Join(branches, disjunct) + "\n\n" + after
 }
 
-func stage16RunWorkerMutant(t *testing.T, root, model string, cfg []byte, pending bool) tlcrunner.Result {
+func stage16RunWorkerModel(t *testing.T, root, model string, cfg []byte) tlcrunner.Result {
 	t.Helper()
 	dir := t.TempDir()
 	tlaPath, cfgPath := filepath.Join(dir, "TaskWorker.tla"), filepath.Join(dir, "TaskWorker.cfg")
@@ -104,18 +203,9 @@ func stage16RunWorkerMutant(t *testing.T, root, model string, cfg []byte, pendin
 	defer cancel()
 	runner := &tlcrunner.Runner{RepoRoot: root}
 	result, err := runner.Verify(ctx, tlcrunner.ModelArtifact{Name: "TaskWorker", Dir: dir})
-	if pending && os.IsNotExist(checkStage16TLCJar(root)) {
-		t.Logf("TLC fixture written, runner reports %v", err)
-		return result
-	}
 	require.NoError(t, err)
-	require.Positive(t, result.DistinctStates, "TLC did not explore the mutant:\n%s%s", result.Stdout, result.Stderr)
+	require.Positive(t, result.DistinctStates, "TLC did not explore the model:\n%s%s", result.Stdout, result.Stderr)
 	return result
-}
-
-func checkStage16TLCJar(root string) error {
-	_, err := os.Stat(filepath.Join(root, filepath.FromSlash(tlcrunner.JarRelPath)))
-	return err
 }
 
 func stage16RequireWorkerViolation(t *testing.T, cfg []byte, result tlcrunner.Result, invariant, mutatedAction string) {
