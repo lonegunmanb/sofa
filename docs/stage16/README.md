@@ -1,9 +1,10 @@
-# 阶段十六（Stage 16）开发总纲：`nib worker` 优雅关机与任务级热迁移（`264`–`272`）
+# 阶段十六（Stage 16）开发总纲：Track A `nib worker` 优雅关机与任务热迁移（`264`–`272`）+ Track B `/.sofa` 双安全域挂载收敛（`273`–`278`）
 
-> **关联 Issue**：[#160](https://github.com/lonegunmanb/sofa/issues/160)
+> **关联 Issue**：Track A [#160](https://github.com/lonegunmanb/sofa/issues/160)；Track B [#177](https://github.com/lonegunmanb/sofa/issues/177)
 > **面向下游开发与 QC Agent 的强制阅读说明（NON-NEGOTIABLE）**：
-> - 阶段十六（Stage 16）的核心目标，是在 `nib` 工作面原生实现 **`nib worker` 收到 `SIGINT` / `SIGTERM` 时的优雅关机与任务级热迁移协议**（Graceful Shutdown & Live Task Evacuation），并在确认关机后自动将成功暂停的任务重调度至其他健康 worker（或在单机重启场景下进入 `QUEUED_SLOT` 等待新 worker 上线无缝续跑），同时严格隔离手动暂停、#149 全局 `SystemPause` 与 #150 `E-Stop`。
-> - 在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`/speckit-tasks` 或编写代码之前，必须逐字通读本总纲、总体设计真源 [worker-graceful-shutdown-and-evacuation-design.md](./worker-graceful-shutdown-and-evacuation-design.md) 以及对应编号分片蓝图（`264`–`272`）。
+> - **Track A（`264`–`272`）**：在 `nib` 工作面原生实现 **`nib worker` 收到 `SIGINT` / `SIGTERM` 时的优雅关机与任务级热迁移协议**（Graceful Shutdown & Live Task Evacuation），并在确认关机后自动将成功暂停的任务重调度至其他健康 worker（或在单机重启场景下进入 `QUEUED_SLOT` 等待新 worker 上线无缝续跑），同时严格隔离手动暂停、#149 全局 `SystemPause` 与 #150 `E-Stop`。
+> - **Track B（`273`–`278`）**：将共享节点容器的 12–18 个 `/.sofa/*` 零散挂载收敛为 **Hybrid `2 + K` 双安全域挂载模型**（`/.sofa/ro:ro` + `/.sofa/rw:rw` + 按 `HostDir` 去重的 `/.sofa/harness/h<i>:ro`，`1 <= K <= 4`），修复 `katacontainer` + `duo_review` + `prev_epoch` + `container_nesting` 在 containerd `4096` 字节 `nerdctl/mounts` 标签上限下的溢出崩溃，同时 100% 保留 `/.sofa/harness` 插件容器安全守卫并消除 Plan 期与 Runtime 期预算漂移。
+> - 在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`/speckit-tasks` 或编写代码之前，必须逐字通读本总纲、对应 Track 的总体设计真源（Track A：[worker-graceful-shutdown-and-evacuation-design.md](./worker-graceful-shutdown-and-evacuation-design.md)；Track B：[sandbox-dual-root-mount-consolidation-design.md](./sandbox-dual-root-mount-consolidation-design.md)）以及对应编号分片蓝图。
 
 ---
 
@@ -66,3 +67,39 @@ flowchart LR
 3. **跨进程与嵌入式暂停隔离**：原本已手动暂停的任务、或在排空期间叠加手动暂停 / #149 全局 `SystemPause`（无论 `sofa server --dev` 嵌入式还是 `--nib-endpoint` 分布式）/ #150 `E-Stop` 的任务，绝不被自动误恢复；
 4. **二次信号强退与崩溃兜底**：排空期间首次 `Ctrl+C` 不会误杀托管 `daprd`；二次发送 `SIGINT`/`SIGTERM` 立即强制退出；若排空中途因 `SIGKILL`/OOM 崩溃且 `ActiveSlots > 0`，仍按常规探活兜底转 `DEAD` 触发故障转移；
 5. **形式化与质量门禁全绿**：`ProcessRegistry`、`WorkerState`、`TaskWorkerCluster` TLA+ 模型及负向反例测试全部通过并更新 `proofs.lock.json`；`hookspurity`、`nibboundary`、`-race`、`tests/arch` 与 `scripts/check-go-quality.go` 全绿。
+
+---
+
+## 四、 Track B：`/.sofa` 双安全域挂载收敛（`273`–`278`，共 6 个微切片，与 Track A 零依赖可独立并行）
+
+> 总体设计真源：[sandbox-dual-root-mount-consolidation-design.md](./sandbox-dual-root-mount-consolidation-design.md)
+
+```mermaid
+flowchart LR
+    S273["273 路径常量、双兼容校验器\n与 2+K 精确预算\n(SWU=8)"]
+    S274["274 nib/sandbox/runtime\n双根挂载与去重 harness\n(SWU=8)"]
+    S275["275 宿主机 sofa-{ro,rw}\n目录编排与路径收口\n(SWU=7)"]
+    S276["276 NodeContainer 双根切流\nExecRunner 与预算切换\n(SWU=9)"]
+    S277["277 规范容器路径全栈切换\n与单测断言对齐\n(SWU=8)"]
+    S278["278 Track B 端到端验收\n安全审计与契约同步\n(SWU=9)"]
+
+    S273 --> S274 --> S275 --> S276 --> S277 --> S278
+```
+
+### Track B SWU 量化评估总表（全部 `SWU <= 9`，零 `*.go` 通配）
+
+| 切片编号 | 蓝图文档 | C | B | L | S | G | SWU | 等级 | 前置依赖 |
+| :---: | :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :---: |
+| **`273`** | [273-dual-root-path-constants-compat-validators-and-budget.md](./273-dual-root-path-constants-compat-validators-and-budget.md) | 3 | 2 | 1 | 2 | 0 | **8** | S | 无 |
+| **`274`** | [274-sandbox-runtime-dual-root-mounts-and-harness-dedup.md](./274-sandbox-runtime-dual-root-mounts-and-harness-dedup.md) | 3 | 2 | 1 | 2 | 0 | **8** | S | `273` |
+| **`275`** | [275-runner-dual-root-staging-and-node-container-cutover.md](./275-runner-dual-root-staging-and-node-container-cutover.md) | 3 | 1 | 1 | 2 | 0 | **7** | S | `274` |
+| **`276`** | [276-node-container-dual-root-cutover-and-budget-switch.md](./276-node-container-dual-root-cutover-and-budget-switch.md) | 3 | 3 | 1 | 2 | 0 | **9** | M | `275` |
+| **`277`** | [277-canonical-container-paths-cutover-and-unit-tests.md](./277-canonical-container-paths-cutover-and-unit-tests.md) | 3 | 3 | 1 | 1 | 0 | **8** | S | `276` |
+| **`278`** | [278-stage16-track-b-e2e-acceptance-and-contract-sync.md](./278-stage16-track-b-e2e-acceptance-and-contract-sync.md) | 3 | 2 | 0 | 2 | 2 | **9** | M | `277` |
+
+### Track B 验收总览
+
+1. **预算扩容与 Plan/Runtime 对齐**：`katacontainer` + `duo_review`（`K=3`）+ `prev_epoch` + `container_nesting` + **8 个** `writable_paths` 顶层目录在 Plan 期与 Runtime 渲染期均 `<= 4096 B`；未来新增 `/.sofa/{ro,rw}/*` 子目录为 `O(1)`（0 额外挂载 / 0 标签字节）；
+2. **插件容器安全守卫零退化**：保留 `/.sofa/harness/h<i>:ro` 去重挂载，`sofa-harness-codex` / `sofa-harness-claude`（含历史已锁插件二进制）在无 `/.dockerenv` 的 containerd 运行时下持续识别容器环境；
+3. **权限链与只读隔离**：`<execRoot>` `0700`、`sofa-{ro,rw}` `0755`、`tool-ipc` `0711`、`qc-repros` `0777`、`engine-tls` `0711`（仅 3 个客户端 PEM，绝无服务端私钥）；`SidecarExecutor` 绝不整挂 `sofa-rw`；`captureContainerQCGuard` 篡改检测全绿；
+4. **全量门禁**：`go test -race ./...`、`nibboundary`、`hookspurity` 与 `scripts/check-go-quality.go` 全绿，且 `docs/hcl-contract.md` 与 `AGENTS.md` 同步完成。
