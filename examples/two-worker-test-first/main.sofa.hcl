@@ -105,7 +105,7 @@ worker "feature_contracts" {
 }
 
 # Stage 1: Test-Author Worker on the stronger reasoning / QC model.
-# Front-loads blueprint & bug-repro coverage with t.Skip("pending implementation in next worker").
+# Front-loads blueprint & bug-repro coverage with t.Skip("PENDING_IMPL: ...").
 worker "feature_tests" {
   upstream         = worker.feature_contracts
   sandbox          = sandbox.go_dev
@@ -124,10 +124,9 @@ worker "feature_tests" {
     Read the frozen contract summary at ${import_artifact.contracts_summary.path}.
     Translate the task specification into concrete reproduction, positive, negative, and boundary tests
     using the 4-method checklist (boundary values, equivalence classes, dataflow/state transitions, exploratory edge cases):
-    1. NEVER put `t.Skip` on line 1 of a test: run the full fixture setup and production trigger FIRST (proving the fixture is valid and reproduces the pre-fix state), and place `t.Skip("pending implementation in next worker")` ONLY immediately before the post-fix assertions.
-    2. Include at least ONE production-seam test exercising the real public entrypoint through production assembly/builders (not just isolated helpers).
-    3. Cover the 3 high-yield blind spots where applicable: principal/session switch isolation, in-flight async/cancel/duplicate-retry idempotency, and real cross-boundary wire shapes (RPC error transport, URL encoding, JSON `[]` vs `null`).
-    4. Respect `worker.feature_impl`'s `writable_paths` boundary: verify any read-only dependency already supports the asserted hook instead of requiring out-of-scope edits.
+    1. NEVER put `t.Skip` on line 1 of a test: run full fixture setup and the real production trigger FIRST (for bug fixes assert broken behavior reproduces; for greenfield features assert valid baseline state), and place `t.Skip("PENDING_IMPL: <expected invariant>")` ONLY immediately before post-impl assertions.
+    2. Include a dedicated `Adversarial` suite with a 5-line top comment mapping Probes 1-5 (sibling entrypoints/loops, key/quota collisions, independent oracles + restart/next-write survival, fault-rollback/in-flight/context-switch, real constructor + external byte seam) or `N/A (<reason>)`.
+    3. Respect `worker.feature_impl`'s `writable_paths` boundary: verify any read-only dependency already supports the asserted hook instead of requiring out-of-scope edits.
     Write a concise test plan and coverage summary to ${artifact("summary").path}.
   EOT
 
@@ -157,7 +156,7 @@ worker "feature_tests" {
     }
 
     criteria = {
-      test_coverage = "PRAGMATIC TEST-QC CALIBRATION: Verify broad blueprint/bug-repro coverage (positive, negative, and realistic boundary cases) and that pending assertions use t.Skip(\"pending implementation in next worker\") while compiling cleanly. Unless security/privacy-related, downgrade requests for obscure or contrived edge cases to nit so Test-Author converges in 1 round."
+      test_coverage = "PRAGMATIC TEST-QC CALIBRATION: Verify broad blueprint/bug-repro coverage (including explicit Probe 1-5 mapping in the Adversarial suite) and that pending assertions use t.Skip(\"PENDING_IMPL: ...\") after fixture setup while compiling cleanly. Unless security/privacy-related, downgrade requests for obscure or contrived edge cases to nit so Test-Author converges in 1 round."
       scope_clean   = "Verify edits stay strictly within test_writable_paths and summary.md accurately lists the added test cases."
     }
   }
@@ -185,7 +184,7 @@ worker "feature_impl" {
   system_prompt = <<-EOT
     You are the Implementation Worker in a Contract-First + Two-Worker Test-First pipeline.
     Read the frozen contracts at ${import_artifact.contracts_summary.path} and the Test-Author summary at ${import_artifact.test_summary.path}.
-    Remove ALL `t.Skip("pending implementation in next worker")` markers added by `worker.feature_tests`
+    Remove ALL `t.Skip("PENDING_IMPL: ...")` markers added by `worker.feature_tests`
     and implement the feature/fix until every test and gatekeeper passes.
     NON-NEGOTIABLE: Do NOT delete or weaken Test-Author assertions unless you prove a genuine spec contradiction in ${artifact("summary").path}.
     Write a concise implementation and verification summary to ${artifact("summary").path}.
@@ -209,7 +208,7 @@ worker "feature_impl" {
     max_qc_rounds    = 5
 
     gatekeeper "go_quality" {
-      command                = ["sh", "-c", local.bounded_go_quality]
+      command                = ["sh", "-c", "! grep -rn 'PENDING_IMPL' --include='*_test.go' . && ${local.bounded_go_quality}"]
       working_dir            = "."
       timeout                = "10m"
       expect_exit_code       = 0
@@ -217,7 +216,7 @@ worker "feature_impl" {
     }
 
     criteria = {
-      no_weakened_tests  = "Verify every `t.Skip(\"pending implementation in next worker\")` from worker.feature_tests was removed and NO Test-Author assertion was deleted or weakened without a proven spec contradiction in summary.md."
+      no_weakened_tests  = "Verify every `PENDING_IMPL` skip from worker.feature_tests was removed and NO Test-Author assertion was deleted or weakened without a proven spec contradiction in summary.md."
       correctness_scoped = "Verify production code satisfies the task goal cleanly with no real engineering/logic/security defects. For every blocker, provide an actionable repair_hint and a concrete regression test case."
     }
   }

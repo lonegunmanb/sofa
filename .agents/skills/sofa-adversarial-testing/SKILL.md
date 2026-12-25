@@ -1,77 +1,58 @@
 ---
 name: "sofa-adversarial-testing"
-description: "Adversarial self-testing discipline for sofa workers: red-first TDD, real-wiring & wire-contract seam tests, Go test hygiene (DO/DON'T), and a 5-axis adversarial counterexample matrix to defeat confirmation bias before QC."
-compatibility: "Requires go on PATH."
-metadata:
-  source: "Authored for sofa self-hosting workers based on real QC rejection post-mortems"
+description: "Project-agnostic mechanical adversarial testing discipline: mode-safe TDD (test-author vs implementation), real entry/serialization seams, and a 5-probe bug-escape matrix targeting sibling-method interference, key/quota collisions, weak oracles, fault-rollback pollution, and in-memory seam bypasses."
 ---
 
-# Adversarial Self-Testing for `sofa` Workers
+# Adversarial Testing Discipline
 
-Unit tests written *after* your implementation suffer from **confirmation bias**: they verify the happy path you just coded while leaving the exact seams QC attacks wide open. Before calling `sofa_complete_work`, switch hats and try to **break your own diff like a hostile QC reviewer**.
+Tests written to confirm your own mental model typically verify the happy path while leaving real failure seams wide open. Before completing your task, switch hats and **mechanically falsify** the change across real boundaries.
 
-## Core Rules
+## 1. Execution Mode Contract (Test-Author vs. Implementation)
 
-1. **Red-First TDD, Real Failure Shapes & Wire-Level Seams.**
-   - **Write failing tests FIRST** (especially for bug fixes and QC rework): reproduce the **exact real failure shape** — never substitute an easier, simplified input — confirm it fails before your edit, then turn it green.
-   - **Test behavior through public APIs / real production entry points**, not mocked illusions. Inspect the real production constructor (`internal/cli/server_cmd.go`, `cmd/nib/*`, `internal/actor/run/*`) and mirror its actual defaults (including `nil` optional dependencies such as `EventSink == nil`, empty caches, or default flags).
-   - **Validate actual serialized wire shapes across boundaries**: for REST/NDJSON/gRPC/actor contracts, assert the real serialized JSON/proto fields, types, nullability, enums, and error payloads — separate green client and server unit tests do not prove compatibility.
-   - Use real in-process components (`httptest.NewServer`, `t.TempDir()` bare Git repos, `MemHarness` / real `TaskActor` + `RunActor`) for at least one end-to-end seam test per changed boundary.
-   - Only add narrow same-package white-box tests for complex pure logic (redaction, state machines, address resolution) whose edge cases are impractical to exhaust through public APIs — never export internal functions just to test them.
+Identify your role in the workflow first and follow its exact gate:
 
-2. **Write ONE consolidated `Test<Feature>_Adversarial` table-driven matrix before submitting.**
-   Cover every axis that applies to your diff (skip an axis only if provably inapplicable):
+- **Test-Author Mode (pre-implementation / `*_tests` worker)**:
+  - Strictly respect allowed `writable_paths`. Do not write tests requiring hooks in read-only modules unless those hooks already exist.
+  - **Compilation & Unimplemented Symbols**: Drive new behavior through **existing public entrypoints** (CLI args, command dispatchers, config/DSL parsers, message envelopes, public interfaces) whenever feasible. Reference brand-new symbols only if stubs already exist or your writable scope explicitly permits adding minimal signature stubs.
+  - **No Line-1 Skip**: Execute full fixture setup and the real production trigger FIRST. For bug fixes, assert that the **current broken behavior reproduces** first (for greenfield features, assert valid fixture setup and baseline pre-state instead), then place a single greppable skip marker (`PENDING_IMPL: <expected post-fix invariant>`) **immediately before** assertions requiring unimplemented code.
+- **Implementation / Standalone Mode (`*_impl` or single-pass worker)**:
+  - **Zero Ghost Skips**: Eliminate every `PENDING_IMPL` skip in touched modules (searching for `PENDING_IMPL` across your target scope must return zero matches) and turn pre-authored assertions green without weakening them.
+  - When fixing bugs or reworking without pre-authored tests: write the failing test reproducing the **exact real failure shape** FIRST, confirm it fails, then implement the fix.
 
-   | Axis | Concrete Counterexamples to Try |
-   |---|---|
-   | **1. Config Overlap & Precedence** | Simultaneous `*_ref` + inline values (e.g. `api_key_ref` + inline `headers`); parent vs child module same-name resources; explicit address vs fallback alias; dynamic/deferred inputs missed by static plan scans. |
-   | **2. Fail-Closed Misses & Nil Seams** | Missing/unmatched lookup key must fail closed (NEVER substitute another entry); `nil` callback / `nil` `EventSink` / unconfigured optional subsystem; forbidden/unauthorized scope (e.g. `redact_only` must scrub logs yet stay absent from runtime env). |
-   | **3. Stale, Out-of-Order & Cross-Epoch Replay** | Stale `(Generation, Attempt, LeaseID)` or `ControlVersion`; duplicate terminal ACK / duplicate completion; `pause` + `resume` across epochs (`g2-a1/e2`); concurrent race under `go test -race`. |
-   | **4. Encoding, Bounds & Redaction Extremes** | Empty / 1–3 byte short values vs oversized (>8 KiB stream window) values; multi-byte UTF-8 truncation; JSON string escaping (`json.Marshal` vs `SetEscapeHTML(false)`); schema preservation (scrubbing must NOT turn a valid JSON object into a string). |
-   | **5. Backward Compatibility & Sibling Isolation** | Existing CLI flags, REST JSON field names/zero values, legacy fallback paths when `nib` client is absent; zero accidental edits outside the slice's allowed scope. |
+## 2. The 5 Mechanical Adversarial Probes
 
-3. **Go Test Hygiene (DO / DON'T).**
-   - **DO**:
-     - Write tests FIRST (TDD) and use descriptive scenario names (`Test<Area>_<Scenario>`).
-     - Use table-driven tests for comprehensive positive + error + edge-case coverage.
-     - Assert observable behavior and invariants — not merely "was called", HTTP 200, or fragile fixed counts/snapshots.
-     - Mark test helpers with `t.Helper()` and release all servers/handles/temp resources with `t.Cleanup()`.
-     - Use `t.Parallel()` for independent tests that do **not** call `t.Setenv` / `os.Chdir` or mutate shared package state.
-   - **DON'T**:
-     - Don't delete, weaken assertions in, or `t.Skip()` existing tests merely to get green.
-     - Don't mock everything — prefer real in-process integration seams whenever possible.
-     - Don't skip error paths or ignore flaky tests (fix root causes; never mask with retries).
-     - Don't use `time.Sleep()` for synchronization (use channels, barriers, or `require.Eventually`).
-     - Don't use `time.Now()` inside `**/domain` tests (violates `[HP004]` `hookspurity`); pass fixed `time.Date(...)` values.
-     - Don't chase arbitrary repo-wide coverage percentages or re-run `scripts/check-go-quality.go` in a loop; verify changed packages with `go test -race -count=1 ./<changed_pkg>` + `golangci-lint run ./<changed_pkg>/...` (+ `go run ./cmd/nibboundary ./nib/...` if `nib/` was touched).
+Consolidate adversarial scenarios into a dedicated `Adversarial` test suite/matrix (plus race/concurrency checks where applicable). At the top of that test function, write a 5-line comment mapping **Probe 1–5** to either the specific subtest covering it or `N/A (<concrete structural reason, e.g., pure stateless math function>)`.
 
-## Test-Author Case Design Checklist (4 Classic QA Methods)
+1. **Sibling Entrypoints & Background Loops (`New State × Existing Operations`)**
+   - Locate the state owner (struct, class, actor, module, or state machine) and enumerate **all existing public operations, lifecycle teardown hooks (`Close`/`Stop`/`Cancel`), and background loops/timers**.
+   - While the owner is in the **new or modified state**, interleave and concurrently invoke existing sibling read/write operations and teardown hooks (with the language's race detector enabled) to catch state clobbering, stale caches, data races, and false completion signals.
 
-When authoring tests up front (especially in `*_tests` Test-Author workers), systematically derive cases from these 4 methods to maximize first-round defect catch without bloating runtime:
+2. **Shared Container, Key-Space & Quota Collision**
+   - Whenever distinct concepts share a map, table, cache, queue, slice, or namespace: inject **identical raw IDs/names across distinct entity kinds, scopes, or versions** and assert zero overwrite or cross-scope leakage.
+   - **Full-Quota Preemption**: Fill user/payload capacity to its exact hard limit (e.g., `N/N` slots, max buffer/queue size), then trigger system-level control actions (shutdown, eviction, tombstoning, administrative override) to verify control paths are not starved or bypassed by user data limits.
 
-1. **Boundary Value Analysis**:
-   - **Output length bounds**: for CLI `stderr`, error detail payloads, or multi-row lists, include at least one multi-item payload **> 512 bytes** to catch hidden truncation caps (e.g. 256B sanitizers).
-   - **Identifier bounds**: for opaque IDs/keys, test **leading/trailing whitespace** (`" id "` vs `"id"`), path-traversal dot segments (`../`), URL-reserved chars (`/`, `?`, `#`, `%`), empty/blank strings, and multi-byte UTF-8.
-   - **Numeric & paging bounds**: test omitted vs `0` vs `-1` vs `limit` vs `limit+1` (e.g. `--max-hops`, `--limit`, `page_size+1`).
-2. **Equivalence Partitioning (Complete + Non-Redundant)**:
-   - Cover every distinct **principal × input-shape** equivalence class (e.g. direct commit vs review-approved commit; entity-only vs scalar-bearing arguments; omitted vs explicit `null` vs invalid enum).
-   - Pick **1 minimal representative** per class — never seed thousands of duplicate rows in `-race` unit tests (keep bulk throughput checks in `Benchmark*`).
-3. **Data-Flow Slicing (Cut at Persistence & Async Boundaries)**:
-   - Slice tests at state-commit and async-projection handoffs (e.g. post-commit before projection settles, post-approval commit, and with an unrelated concurrent write interleaved during projection wait) instead of only testing monolithic happy paths.
-4. **Exploratory 3-Layer Model (Focus on Feature Interactions)**:
-   - After single-feature checks, explicitly include **3–5 high-risk feature-interaction pairs** (e.g. `pause × WAITING_HUMAN`, `move × search/catalog redaction`, `default visibility × PR approval`, `flag A × flag B`).
-   - **Existing-Entrypoint & Upgrade/Rollback Impact Scan**: Whenever introducing a new lifecycle state (e.g. `Archived`, `Paused`, `PROMOTING`), retiring a feature, or changing persisted formats, enumerate ALL existing write/query entrypoints in the same package/layer and add explicit tests for (a) each existing entrypoint encountering the new state, and (b) persisted pre-upgrade records / outbox items / rollback compatibility.
-   - Prefer `httptest.ResponseRecorder` for HTTP contract tests, reserve real TCP `httptest.NewServer` / SQLite for streaming/search/E2E seams, and never re-invoke exported `Test*` functions inside `t.Run` (use unexported helpers).
-5. **Two-Worker Test-Author (`*_tests`) Execution & Blind-Spot Rules**:
-   - **Never `t.Skip` on line 1**: Run the full fixture setup and production trigger FIRST so invalid fixtures or stale mocks fail immediately (and bug-fix tests prove reproduction of the old broken behavior); place `t.Skip("pending implementation in next worker")` ONLY immediately before the post-fix assertion(s).
-   - **Production Seam Requirement**: Include at least **1 real-wiring test** that flows from the real public entrypoint through production glue/builders to the real exit boundary (avoid testing only isolated helpers).
-   - **3 High-Yield Blind-Spot Checks**: Always cover (a) **principal/session switch isolation** (sign-out, principal change, permission downgrade never leaks cached drafts/state), (b) **in-flight async / cancel / duplicate-retry idempotency** (canceled request lease release, duplicate RPC retry, stale response arriving late), and (c) **real cross-boundary wire shapes** (Dapr RPC error-string transport losing Go `errors.Is` types, URL-encoded `:`/`/`, JSON `[]` vs `null`).
-   - **Respect `*_impl`'s `writable_paths` Boundary**: Before asserting behavior that depends on an adjacent read-only package/layer outside the slice's `writable_paths`, verify that the read-only layer ALREADY implements the needed production hook; never author a blocking test that forces `*_impl` to edit read-only files.
+3. **Independent Oracles & Lifecycle Survival (No Self-Blinding)**
+   - **Do not trust self-reported telemetry** (e.g., `result.ItemsScanned`, `result.Truncated`, or status flags cleared within the same step). Wrap underlying I/O, storage, or compute sinks with an independent spy/counter to verify actual read/write counts, pushed-down limits, and resource bounds.
+   - Verify state invariants survive **persistence reload / component restart AND a subsequent sibling mutation** — not merely an immediate in-memory getter.
+   - **Killability Check**: Mentally (or temporarily during implementation) remove the production guard; if the test would still pass, the assertion is self-blinding and must be rewritten.
 
-## Pre-Submit 60-Second Self-QC Checklist
+4. **Fault-Rollback Purity, In-Flight Cancellation & Context Switch**
+   - **Failed-Write / Failed-Load Purity**: Inject persistence/sink write failures and startup load errors; assert in-memory caches or projections **do not expose uncommitted mutations** and do not cache transient read failures as valid empty state.
+   - **In-Flight & Idempotent Replay**: Mutate inputs or cancel execution while an async task/operation is in-flight (late completions must not clobber newer state). Replay duplicate events/commands and semantically equivalent inputs in alternate representations (e.g., non-UTC timezone offsets vs. `Z`, unnormalized paths) without double-transitioning or false conflicts.
+   - **Context / Principal Isolation**: Switch active user, tenant, workspace, profile, or permission level mid-session and verify zero cached state or draft leakage.
 
-Before calling `sofa_complete_work`, verify all four:
-- [ ] Every row in `plan.md`'s `## Old-Path Parity Table` has both a production caller and a test asserting it.
-- [ ] At least one test exercises the **exact production constructor/wiring path** with realistic defaults (no hand-crafted shortcut bypassing production assembly) and checks serialized wire payloads across boundaries.
-- [ ] Every applicable row of the 5-axis adversarial matrix above has a red-then-green regression case reproducing the real failure shape.
-- [ ] `summary.md` lists exact `TestXxx` names under `## Rerun & Compat Tests` and exact `file:line` callers under `## Production Wiring`.
+5. **Zero-Bypass External Seam & Production Assembly**
+   - Instantiate components through the **real production constructor/wiring path** with realistic defaults (including `nil`/unset optional dependencies, empty caches, and default flags) rather than hand-crafted test shortcuts.
+   - Cross at least one **real external serialization or I/O boundary** matching the project's actual interface (e.g., raw CLI `argv`/`stdin`/`stdout` bytes, on-disk file format/SQLite, IPC/RPC wire bytes, AST/DSL parser text, or local loopback transport) — avoid reducing boundary contract tests to in-memory object passing.
+   - Feed boundary-hostile inputs: language zero-values (e.g., zero timestamps, uninitialized enums), omitted vs. `null` vs. zero vs. empty collection, escaped/non-ASCII UTF-8 keys and identifiers, canonical float/int representations (`1` vs `1.0`), path-traversal/reserved characters (`../`, spaces, delimiters), oversized error/output payloads (exposing hidden buffer truncations), and error-type loss across serialized boundaries.
+
+## 3. Universal Test Hygiene
+
+- **Determinism**: Avoid wall-clock `sleep` for synchronization (use channels, condition barriers, deterministic clocks, or bounded polling helpers). Pass fixed timestamps/seeds into pure domain logic. Clean up temporary files, processes, and handles deterministically on test exit.
+- **Speed & Pyramid Budget**: Keep `-race` suites fast. Run high-cardinality combinatorial/malformed-input matrices through **in-process byte-level codecs/parsers and in-memory fakes** (never spawn subprocesses, disk DB migrations, or network listeners inside tight table loops); reserve heavy infrastructure (loopback sockets/IPC, on-disk storage, compiled CLI subprocesses) for **1–3 real-wiring seam tests per changed boundary**.
+- **Verification**: Run the project's test runner with race detection enabled and caching disabled on changed modules, followed by the project's linter/static analyzer. Never delete, skip, or weaken existing assertions just to turn a build green.
+
+## 4. Pre-Submit Gate
+
+- **If Test-Author (`*_tests`)**: (1) Target modules compile and pass the test runner; (2) The `Adversarial` suite explicitly maps all 5 probes; (3) Every `PENDING_IMPL` skip sits *after* real setup/trigger (and after pre-fix failure reproduction); (4) Zero edits outside allowed paths.
+- **If Implementation / Standalone (`*_impl`)**: (1) Zero `PENDING_IMPL` markers remain; (2) All planned parity rows and applicable 5-probe cases pass; (3) At least one real-wiring + real-boundary test passes; (4) Delivery summary records exact test names and `file:line` production entrypoints.
