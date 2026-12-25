@@ -56,6 +56,12 @@ const (
 	// It is mounted writable but never part of the workspace, so a tool can hand a structured
 	// result back without it ever entering a commit or a QC diff.
 	ContainerToolIPCDir = "/.sofa/tool-ipc"
+	// ContainerQCReprosDir is the workspace-external root where QC saves minimal runnable
+	// reproduction tests/scripts for the Worker to inspect read-only without touching /workspace.
+	ContainerQCReprosDir = "/.sofa/qc-repros"
+	// QCReprosEnvVar is the environment variable exposing the node's qc-repros directory path
+	// to both container and host-mode QC/Worker/Expert sessions.
+	QCReprosEnvVar = "SOFA_QC_REPROS_DIR"
 	// ContainerPreviousEpochDir is the read-only previous-baseline reference root mounted into a
 	// shared node container. It contains workspace/ and artifacts/ for the rework's prior attempt.
 	ContainerPreviousEpochDir = "/.sofa/prev_epoch"
@@ -133,7 +139,11 @@ type SessionMountLayout struct {
 	PreviousEpochDir string
 	// ToolIPCDir is the host directory mounted at ContainerToolIPCDir: the workspace-external
 	// per-call result channel. It is deliberately excluded from ReadOnlyWorkspace handling.
-	ToolIPCDir           string
+	ToolIPCDir string
+	// QCReprosDir is the host directory mounted at ContainerQCReprosDir for QC-to-Worker
+	// reproducible test handoff. ReadOnlyQCRepros controls :ro (Worker/Experts) vs :rw (QC).
+	QCReprosDir          string
+	ReadOnlyQCRepros     bool
 	NestingStorageVolume string
 	// NestingEnv carries the dispatch-resolved container_nesting env_refs values. It is
 	// forwarded only to the nesting Sidecar container, never to the primary container.
@@ -176,9 +186,12 @@ type NodeContainerSpec struct {
 	PreviousEpochDir    string
 	// WorkToolIPCDir and QCToolIPCDir are the per-role out-of-band tool result roots. They are
 	// never role-shared: a work call must not be able to read a qc result directory.
-	WorkToolIPCDir       string
-	QCToolIPCDir         string
-	PublishPluginPort    bool
+	WorkToolIPCDir string
+	QCToolIPCDir   string
+	// QCReprosDir is the per-node host directory mounted at /.sofa/qc-repros for QC-to-Worker
+	// reproducible test handoff.
+	QCReprosDir       string
+	PublishPluginPort bool
 	Entrypoint           string
 	NestingStorageVolume string
 	// NestingEnv carries the dispatch-resolved container_nesting env_refs values that are
@@ -837,6 +850,7 @@ func appendSystemMountArgs(args []string, layout SessionMountLayout) ([]string, 
 		{layout.PreviousEpochDir, ContainerPreviousEpochDir, true},
 		{layout.ToolsDir, "/.sofa/tools", true},
 		{layout.ToolIPCDir, ContainerToolIPCDir, false},
+		{layout.QCReprosDir, ContainerQCReprosDir, layout.ReadOnlyQCRepros},
 		{layout.HarnessDir, "/.sofa/harness", true},
 		{layout.SessionStoreDir, "/.sofa/session-store", false},
 		{layout.PluginSocketDir, "/.sofa/plugin", false},

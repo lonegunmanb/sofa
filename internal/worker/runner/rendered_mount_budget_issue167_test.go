@@ -26,9 +26,9 @@ func TestIssue167_ResumedGrantExpansionExactRenderedMountBudget(t *testing.T) {
 	base := issue167ShortTempBase(t, "i167-")
 	var err error
 
-	execRoot := issue167ExactLengthDir(t, filepath.Join(base, "e"), 130)
+	execRoot := issue167ExactLengthDir(t, filepath.Join(base, "e"), 173)
 	workspace := filepath.Join(execRoot, "workspace")
-	require.Len(t, workspace, 140)
+	require.Len(t, workspace, 183)
 	require.NoError(t, os.MkdirAll(filepath.Join(workspace, ".git"), 0o700))
 	require.NoError(t, os.MkdirAll(filepath.Join(workspace, "src"), 0o700))
 	bundleDir := issue167ExactLengthDir(t, filepath.Join(base, "b"), 45)
@@ -68,16 +68,17 @@ func TestIssue167_ResumedGrantExpansionExactRenderedMountBudget(t *testing.T) {
 		QCStoreDir:       filepath.Join(execRoot, "qc-session-store"),
 		WorkToolIPCDir:   filepath.Join(execRoot, "tool-ipc", "work"),
 		QCToolIPCDir:     filepath.Join(execRoot, "tool-ipc", "qc"),
+		QCReprosDir:      filepath.Join(execRoot, "qc-repros"),
 		PluginSocketDir:  filepath.Join(execRoot, "plugin-sock"),
 		WorkHarness:      harnessspec.HarnessConfig{Name: "work"},
 		QCHarness:        &harnessspec.HarnessConfig{Name: "qc"},
 	}
 
-	require.Equal(t, 3974, issue167RenderedMountBytes(t, params, workHarnessDir, qcHarnessDir))
+	require.Equal(t, 3976, issue167RenderedMountBytes(t, params, workHarnessDir, qcHarnessDir))
 
 	expanded := params
 	expanded.WritablePaths = []string{"src/**", "generated/report.txt"}
-	require.Equal(t, 4228, issue167RenderedMountBytes(t, expanded, workHarnessDir, qcHarnessDir))
+	require.Equal(t, 4273, issue167RenderedMountBytes(t, expanded, workHarnessDir, qcHarnessDir))
 
 	_, err = (&WorkerRunner{}).startNodeContainerForEpoch(t.Context(), expanded)
 	require.Error(t, err)
@@ -95,7 +96,7 @@ func TestIssue167_ResumedGrantExpansionExactRenderedMountBudget(t *testing.T) {
 	ordered := params
 	ordered.WritablePaths = []string{"src/**", "generated/report.txt", "generated"}
 	orderedBytes := issue167RenderedMountBytes(t, ordered, workHarnessDir, qcHarnessDir)
-	require.Equal(t, 4228, orderedBytes)
+	require.Equal(t, 4273, orderedBytes)
 	require.NoDirExists(t, generatedDir, "preflight must not mutate the workspace")
 	_, err = (&WorkerRunner{}).startNodeContainerForEpoch(t.Context(), ordered)
 	require.Error(t, err)
@@ -130,9 +131,9 @@ func TestIssue167_RenderedMountBudgetCountsNerdctlNestingVolumes(t *testing.T) {
 	t.Setenv("CONTAINERD_ADDRESS", "")
 	t.Setenv("CONTAINERD_NAMESPACE", "")
 
-	execRoot := issue167ExactLengthDir(t, filepath.Join(base, "e"), 100)
+	execRoot := issue167ExactLengthDir(t, filepath.Join(base, "e"), 138)
 	workspace := filepath.Join(execRoot, "workspace")
-	require.Len(t, workspace, 110)
+	require.Len(t, workspace, 148)
 	require.NoError(t, os.MkdirAll(filepath.Join(workspace, ".git"), 0o700))
 	require.NoError(t, os.MkdirAll(filepath.Join(workspace, "src"), 0o700))
 	bundleDir := issue167ExactLengthDir(t, filepath.Join(base, "b"), 45)
@@ -182,20 +183,21 @@ func TestIssue167_RenderedMountBudgetCountsNerdctlNestingVolumes(t *testing.T) {
 		QCStoreDir:       filepath.Join(execRoot, "qc-session-store"),
 		WorkToolIPCDir:   filepath.Join(execRoot, "tool-ipc", "work"),
 		QCToolIPCDir:     filepath.Join(execRoot, "tool-ipc", "qc"),
+		QCReprosDir:      filepath.Join(execRoot, "qc-repros"),
 		PluginSocketDir:  filepath.Join(execRoot, "plugin-sock"),
 		WorkHarness:      harnessspec.HarnessConfig{Name: "work"},
 		QCHarness:        &harnessspec.HarnessConfig{Name: "qc"},
 	}
 
-	// Default rootful store: src/** control fits at 3979 and the approved extra mount overflows.
+	// Default rootful store: src/** control fits at 3981 and the approved extra mount overflows.
 	defaultControlBytes := issue167RenderedMountBytes(t, params, workHarnessDir, qcHarnessDir)
-	require.Equal(t, 3979, defaultControlBytes, "default rootful named-volume backing paths and Driver=local must be charged")
+	require.Equal(t, 3981, defaultControlBytes, "default rootful named-volume backing paths and Driver=local must be charged")
 	defaultExpanded := params
 	defaultExpanded.WritablePaths = []string{"src/**", "generated/report.txt"}
-	require.Equal(t, 4203, issue167RenderedMountBytes(t, defaultExpanded, workHarnessDir, qcHarnessDir))
+	require.Equal(t, 4243, issue167RenderedMountBytes(t, defaultExpanded, workHarnessDir, qcHarnessDir))
 
 	// Configured nerdctl volume store: the two nesting backing paths add 152 bytes. An explicit
-	// empty static scope still fits at 3704, but approving src/** moves the rendered label to 4131.
+	// empty static scope still fits at 3630, but approving src/** moves the rendered label to 4133.
 	nerdctlTOML := filepath.Join(base, "nerdctl.toml")
 	require.NoError(t, os.WriteFile(nerdctlTOML, []byte(fmt.Sprintf(
 		"data_root = %q\nnamespace = %q\n",
@@ -207,12 +209,12 @@ func TestIssue167_RenderedMountBudgetCountsNerdctlNestingVolumes(t *testing.T) {
 	control := params
 	control.WritablePaths = []string{}
 	controlBytes := issue167RenderedMountBytes(t, control, workHarnessDir, qcHarnessDir)
-	require.Equal(t, 3704, controlBytes, "configured data_root and namespace must widen both named-volume backing paths")
+	require.Equal(t, 3630, controlBytes, "configured data_root and namespace must widen both named-volume backing paths")
 
 	expanded := params
 	expanded.WritablePaths = []string{"src/**"}
 	expandedBytes := issue167RenderedMountBytes(t, expanded, workHarnessDir, qcHarnessDir)
-	require.Equal(t, 4131, expandedBytes)
+	require.Equal(t, 4133, expandedBytes)
 	require.Greater(t, expandedBytes, sandboxspec.ContainerdMountLabelByteLimit)
 
 	_, err = (&WorkerRunner{}).startNodeContainerForEpoch(t.Context(), expanded)
@@ -238,9 +240,9 @@ func TestIssue167_RenderedMountBudgetCountsNerdctlNestingVolumes(t *testing.T) {
 	t.Setenv("NERDCTL_TOML", quotedNerdctlTOML)
 
 	quotedControlBytes := issue167RenderedMountBytes(t, control, workHarnessDir, qcHarnessDir)
-	require.Equal(t, 3704, quotedControlBytes, "quoted-key configured data_root and namespace must widen both named-volume backing paths")
+	require.Equal(t, 3630, quotedControlBytes, "quoted-key configured data_root and namespace must widen both named-volume backing paths")
 	quotedExpandedBytes := issue167RenderedMountBytes(t, expanded, workHarnessDir, qcHarnessDir)
-	require.Equal(t, 4131, quotedExpandedBytes)
+	require.Equal(t, 4133, quotedExpandedBytes)
 	require.Greater(t, quotedExpandedBytes, sandboxspec.ContainerdMountLabelByteLimit)
 
 	_, err = (&WorkerRunner{}).startNodeContainerForEpoch(t.Context(), expanded)

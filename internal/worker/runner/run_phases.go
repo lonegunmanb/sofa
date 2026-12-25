@@ -53,9 +53,18 @@ func (r *WorkerRunner) runWorkPhase(ctx context.Context, st *runState) (NodeOutc
 		outcome, failErr := failedOutcome(err)
 		return outcome, loopReturn, failErr
 	}
+	reprosGuard, guardErr := captureQCReprosGuard(st.roots.qcReprosDir, "work")
+	if guardErr != nil {
+		outcome, failErr := failedOutcome(guardErr)
+		return outcome, loopReturn, failErr
+	}
 	workRes, workErr := r.runWorkAttempt(ctx, *params)
 	if workErr != nil {
 		return r.handleWorkAttemptError(ctx, st, workErr)
+	}
+	if tamperErr := reprosGuard.verify(); tamperErr != nil {
+		outcome, failErr := failedOutcome(tamperErr)
+		return outcome, loopReturn, failErr
 	}
 	st.absorbWorkResult(workRes)
 	if outcome, terminal, specialErr := r.handleSpecialWorkOutcome(ctx, st, workRes); terminal {
@@ -269,10 +278,14 @@ func (r *WorkerRunner) executeGatekeepers(ctx context.Context, st *runState) ([]
 	var roundResults []sandboxruntime.GatekeeperRunResult
 	for _, gatekeeper := range st.req.Worker.QC.Gatekeepers {
 		guard, guardErr := captureContainerQCGuard(st.nodeContainer, st.workWorkspaceDir,
-			hostQCStateDirs{ArtifactsDir: st.roots.artifactsDir, ImportsDir: st.roots.importsDir},
+			hostQCStateDirs{ArtifactsDir: st.roots.artifactsDir, ImportsDir: st.roots.importsDir, QCReprosDir: st.roots.qcReprosDir},
 			st.gatekeeperAttempt, qcWorkspaceRestorerFor(r.deps.GitAdapter))
 		if guardErr != nil {
 			return nil, nil, nil, guardErr
+		}
+		reprosGuard, reprosGuardErr := captureQCReprosGuard(st.roots.qcReprosDir, "gatekeeper")
+		if reprosGuardErr != nil {
+			return nil, nil, nil, reprosGuardErr
 		}
 		gkFail, gkErr = r.sandboxEngine().RunGatekeepers(ctx, sandboxruntime.GatekeeperRunSpec{
 			Sandbox:               st.cfg.qcSandbox,
@@ -294,6 +307,9 @@ func (r *WorkerRunner) executeGatekeepers(ctx context.Context, st *runState) ([]
 			return nil, nil, nil, tamperErr
 		}
 		if tamperErr := guard.verify(); tamperErr != nil {
+			return nil, nil, nil, tamperErr
+		}
+		if tamperErr := reprosGuard.verify(); tamperErr != nil {
 			return nil, nil, nil, tamperErr
 		}
 		guard.restoreWorkspace(ctx, st.gatekeeperAttempt, qcWorkspaceWarnFunc(st.req))
@@ -380,8 +396,13 @@ func (r *WorkerRunner) runQCRoundPhase(ctx context.Context, st *runState) (NodeO
 	qcRes, qcErr := r.runQCRound(ctx, st.req, st.qcRoundParams(containerQC, promptOverride))
 	containerQC.restoreWorkspace(ctx, st.qcRound, qcWorkspaceWarnFunc(st.req))
 	if tamperErr := containerQC.verify(); tamperErr != nil {
+		_ = r.snapshotQCReprosToLedger(ctx, st)
 		_ = r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger)
 		outcome, failErr := failedOutcome(tamperErr)
+		return outcome, loopReturn, failErr
+	}
+	if snapReproErr := r.snapshotQCReprosToLedger(ctx, st); snapReproErr != nil {
+		outcome, failErr := failedOutcome(snapReproErr)
 		return outcome, loopReturn, failErr
 	}
 	if snapErr := r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger); snapErr != nil {
@@ -491,6 +512,7 @@ func (s *runState) qcRoundParams(containerQC *containerQCWorkspace, promptOverri
 		ContainerToolsDir:   s.qcContainerToolsDir,
 		ContainerSkillsRoot: s.qcContainerSkillsRoot,
 		ToolIPCDir:          s.roots.qcToolIPCDir,
+		QCReprosDir:         s.roots.qcReprosDir,
 		OnSessionConfig: func(cfg harnessruntime.SessionConfig) {
 			s.lastQCBase = cfg
 		},
@@ -518,7 +540,7 @@ func (r *WorkerRunner) handleQCRevise(ctx context.Context, st *runState, qcRes s
 	if st.cfg.duo == nil && st.req.Worker.QC.MaxQCNegotiationRounds > 0 {
 		return r.runNegotiationRework(ctx, st)
 	}
-	st.reworkPrompt = formatQCRevisePrompt(qcRes.Verdict, qcRes.OpenIssues)
+	st.reworkPrompt = formatQCRevisePromptWithReprosRoot(qcRes.Verdict, qcRes.OpenIssues, st.qcReprosPromptRoot())
 	return NodeOutcome{}, loopContinue, nil
 }
 
@@ -579,6 +601,7 @@ func (s *runState) duoReviewParams(qcRes session.QCResult) duoReviewArbitrationP
 		WorkspaceDir:      s.qcWorkspaceDir,
 		ArtifactsDir:      s.qcArtifactsDir,
 		ImportsDir:        s.qcImportsDir,
+		QCReprosDir:       s.roots.qcReprosDir,
 		NodeContainer:     s.nodeContainer,
 	}
 }
@@ -594,11 +617,12 @@ func (r *WorkerRunner) routeArbitrationOutcome(ctx context.Context, st *runState
 		st.lastQCSessionID = ""
 		st.stripRepairHints = true
 		st.reworkPrompt = appendQCListIssuesRecoveryHint(session.FormatArbitrationReworkPrompt(session.ArbitrationReworkPromptInput{
-			SpecPrompt:  st.req.QCPrompt,
-			Criteria:    st.qcCriteria,
-			UnmetIssues: qcRes.OpenIssues,
-			Expert1:     &arbRes.Expert1,
-			Expert2:     &arbRes.Expert2,
+			SpecPrompt:   st.req.QCPrompt,
+			Criteria:     st.qcCriteria,
+			UnmetIssues:  qcRes.OpenIssues,
+			Expert1:      &arbRes.Expert1,
+			Expert2:      &arbRes.Expert2,
+			QCReprosRoot: st.qcReprosPromptRoot(),
 		}))
 		return NodeOutcome{}, loopContinue, nil
 	default:
@@ -645,21 +669,9 @@ func (r *WorkerRunner) runNegotiationRework(ctx context.Context, st *runState) (
 		Ledger:       st.qcLedger,
 		Conversation: st.boardConversation,
 		MaxRounds:    st.req.Worker.QC.MaxQCNegotiationRounds,
+		QCReprosRoot: st.qcReprosPromptRoot(),
 		WorkTurn: func(turnCtx context.Context, pendingIDs []string, round int, prompt string) (session.NegotiationResult, error) {
-			res, turnErr := r.runWorkNegotiationAttempt(turnCtx, workNegotiationParams{
-				Req:              st.req,
-				Sandbox:          st.cfg.workSandbox,
-				Harness:          st.cfg.workHarness,
-				MountLayout:      st.workLayout,
-				Platform:         st.workPlatform,
-				BaseSession:      st.lastWorkBase,
-				SessionID:        st.lastWorkSessionID,
-				Prompt:           prompt,
-				Ledger:           st.qcLedger,
-				PendingIssueIDs:  pendingIDs,
-				NegotiationRound: round,
-				RetryPolicy:      st.cfg.workRetry,
-			})
+			res, turnErr := r.runGuardedWorkNegotiationTurn(turnCtx, st, pendingIDs, round, prompt)
 			if turnErr == nil && res.Outcome.Status == session.OutcomeWaitingHuman {
 				waiting := res.Outcome
 				waitingHuman = &waiting
@@ -685,6 +697,7 @@ func (r *WorkerRunner) runNegotiationRework(ctx context.Context, st *runState) (
 				ToolsDir:         st.roots.qcToolsDir,
 				SessionStoreDir:  st.roots.qcStoreDir,
 				ToolIPCDir:       st.roots.qcToolIPCDir,
+				QCReprosDir:      st.roots.qcReprosDir,
 				HostQC:           st.hostQC,
 				RetryPolicy:      st.lastQCRetry,
 				HostOS:           st.cfg.hostOS,
@@ -710,6 +723,39 @@ func (r *WorkerRunner) runNegotiationRework(ctx context.Context, st *runState) (
 	st.stripRepairHints = false
 	st.reworkPrompt = negotiatedRework
 	return NodeOutcome{}, loopContinue, nil
+}
+
+func (r *WorkerRunner) runGuardedWorkNegotiationTurn(
+	ctx context.Context,
+	st *runState,
+	pendingIDs []string,
+	round int,
+	prompt string,
+) (session.NegotiationResult, error) {
+	reprosGuard, guardErr := captureQCReprosGuard(st.roots.qcReprosDir, "work negotiation")
+	if guardErr != nil {
+		return session.NegotiationResult{}, guardErr
+	}
+	res, turnErr := r.runWorkNegotiationAttempt(ctx, workNegotiationParams{
+		Req:              st.req,
+		Sandbox:          st.cfg.workSandbox,
+		Harness:          st.cfg.workHarness,
+		MountLayout:      st.workLayout,
+		Platform:         st.workPlatform,
+		BaseSession:      st.lastWorkBase,
+		SessionID:        st.lastWorkSessionID,
+		Prompt:           prompt,
+		Ledger:           st.qcLedger,
+		PendingIssueIDs:  pendingIDs,
+		NegotiationRound: round,
+		RetryPolicy:      st.cfg.workRetry,
+	})
+	if turnErr == nil {
+		if tamperErr := reprosGuard.verify(); tamperErr != nil {
+			return res, tamperErr
+		}
+	}
+	return res, turnErr
 }
 
 func (r *WorkerRunner) pauseNegotiationForHuman(ctx context.Context, st *runState, waiting *session.PhaseOutcome) (NodeOutcome, loopAction, error) {

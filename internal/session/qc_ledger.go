@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/lonegunmanb/sofa/nib/blob"
 	nibsession "github.com/lonegunmanb/sofa/nib/session"
 )
 
@@ -63,8 +64,9 @@ type qcLedgerSnapshot struct {
 	ArbitrationExecuted       bool              `json:"arbitration_executed,omitempty"`
 	ArbitrationsUsed          int               `json:"arbitrations_used,omitempty"`
 	PendingFreshQC            bool              `json:"pending_fresh_qc,omitempty"`
-	ConsecutivePedanticRounds int               `json:"consecutive_pedantic_rounds,omitempty"`
-	QCCircuitBroken           bool              `json:"qc_circuit_broken,omitempty"`
+	ConsecutivePedanticRounds int              `json:"consecutive_pedantic_rounds,omitempty"`
+	QCCircuitBroken           bool             `json:"qc_circuit_broken,omitempty"`
+	QCReprosSnapshot          *blob.ObjectMeta `json:"qc_repros_snapshot,omitempty"`
 }
 
 // QCLedger is a thread-safe host-owned cross-round QC issue ledger.
@@ -83,6 +85,7 @@ type QCLedger struct {
 
 	consecutivePedanticQCRounds int
 	qcCircuitBroken             bool
+	qcReprosSnapshot            *blob.ObjectMeta
 }
 
 // NewQCLedger constructs a QCLedger initialized with valid qc.criteria keys.
@@ -156,6 +159,9 @@ func (l *QCLedger) OpenIssues(inputs []QCIssueInput) ([]QCIssue, error) {
 		if err := validateQCIssueRepairHint(i, severity, in.RepairHint); err != nil {
 			return nil, err
 		}
+		if _, err := nibsession.ValidateQCReproFileLexical(in.ReproFile); err != nil {
+			return nil, fmt.Errorf("issues[%d]: %w", i, err)
+		}
 
 		if strings.TrimSpace(in.Code) == "" {
 			return nil, fmt.Errorf("issues[%d]: code is required", i)
@@ -182,6 +188,7 @@ func (l *QCLedger) OpenIssues(inputs []QCIssueInput) ([]QCIssue, error) {
 			Severity:         severity,
 			RealisticTrigger: strings.TrimSpace(in.RealisticTrigger),
 			ReproSnippet:     strings.TrimSpace(in.ReproSnippet),
+			ReproFile:        strings.TrimSpace(in.ReproFile),
 			OpenedRound:      l.currentRound,
 		}
 		l.byID[id] = len(l.history)
@@ -196,6 +203,12 @@ func (l *QCLedger) OpenIssues(inputs []QCIssueInput) ([]QCIssue, error) {
 // an audit entry. QC uses it in Round 2+ to publish the per-issue residual gap the Worker
 // must close next round.
 func (l *QCLedger) UpdateIssueHint(id, repairHint string) (QCIssue, error) {
+	return l.UpdateIssueHintWithReproFile(id, repairHint, "")
+}
+
+// UpdateIssueHintWithReproFile replaces the actionable repair_hint on an unresolved blocker
+// and, when reproFile is non-empty, attaches or replaces its repro_file path atomically.
+func (l *QCLedger) UpdateIssueHintWithReproFile(id, repairHint, reproFile string) (QCIssue, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return QCIssue{}, fmt.Errorf("issue id must not be empty")
@@ -206,6 +219,10 @@ func (l *QCLedger) UpdateIssueHint(id, repairHint string) (QCIssue, error) {
 	}
 	if hint == "" || isPlaceholderRepairHint(hint) {
 		return QCIssue{}, fmt.Errorf("repair_hint is required and must not be a placeholder: state (a) the verifiable closure condition (what behavior/invariant closes the issue), (b) one minimal viable fix without locking out equivalent or better implementations, and (c) a concise 'Regression test:' block with concrete regression test case(s)")
+	}
+	normalizedRepro, err := nibsession.ValidateQCReproFileLexical(reproFile)
+	if err != nil {
+		return QCIssue{}, err
 	}
 
 	l.mu.Lock()
@@ -223,6 +240,9 @@ func (l *QCLedger) UpdateIssueHint(id, repairHint string) (QCIssue, error) {
 		return QCIssue{}, fmt.Errorf("issue %q is not an open blocker", id)
 	}
 	l.history[idx].RepairHint = hint
+	if normalizedRepro != "" {
+		l.history[idx].ReproFile = normalizedRepro
+	}
 	l.history[idx].NegotiationHistory = append(l.history[idx].NegotiationHistory, QCNegotiationEntry{
 		Round:     l.currentRound,
 		Actor:     "qc",
@@ -594,6 +614,9 @@ func (l *QCLedger) FormatHistoryForPrompt() string {
 		if issue.RealisticTrigger != "" {
 			fmt.Fprintf(&b, "- Realistic trigger: %s\n", issue.RealisticTrigger)
 		}
+		if issue.ReproFile != "" {
+			fmt.Fprintf(&b, "- Repro file: %s\n", issue.ReproFile)
+		}
 		if issue.RepairHint != "" {
 			fmt.Fprintf(&b, "- Repair hint: %s\n", issue.RepairHint)
 		}
@@ -628,6 +651,7 @@ func (l *QCLedger) Snapshot() ([]byte, error) {
 		PendingFreshQC:            l.pendingFreshQC,
 		ConsecutivePedanticRounds: l.consecutivePedanticQCRounds,
 		QCCircuitBroken:           l.qcCircuitBroken,
+		QCReprosSnapshot:          cloneBlobObjectMeta(l.qcReprosSnapshot),
 	}
 	return json.Marshal(snap)
 }
@@ -665,28 +689,11 @@ func (l *QCLedger) Restore(data []byte) error {
 	normalizedHistory := make([]QCIssue, len(snap.History))
 	byID := make(map[string]int, len(snap.History))
 	openIDs := make([]string, 0, len(snap.History))
-	for i, issue := range snap.History {
-		if strings.TrimSpace(issue.ID) == "" {
-			return fmt.Errorf("qc ledger snapshot history[%d] missing id", i)
-		}
-		if _, dup := byID[issue.ID]; dup {
-			return fmt.Errorf("qc ledger snapshot has duplicate issue id %q", issue.ID)
-		}
-		severity, err := normalizeQCSeverity(issue.Severity)
+	for i, rawIssue := range snap.History {
+		issue, err := sanitizeRestoredIssue(i, rawIssue, byID)
 		if err != nil {
-			return fmt.Errorf("qc ledger snapshot history[%d]: %w", i, err)
+			return err
 		}
-		issue.Severity = severity
-		if issue.ResolvedRound < 0 {
-			return fmt.Errorf("qc ledger snapshot history[%d] has negative resolved_round %d", i, issue.ResolvedRound)
-		}
-		// Legacy snapshots persisted before resolved_round existed carry Resolved=true with
-		// ResolvedRound==0; they are left intact and interpreted explicitly by round-aware
-		// prompt reconstruction as resolved for every round.
-		if issue.ResolvedRound > 0 && !issue.Resolved {
-			issue.Resolved = true
-		}
-		issue.NegotiationHistory = slices.Clone(issue.NegotiationHistory)
 		normalizedHistory[i] = issue
 		byID[issue.ID] = i
 		if !issue.Resolved {
@@ -707,7 +714,66 @@ func (l *QCLedger) Restore(data []byte) error {
 	l.pendingFreshQC = snap.PendingFreshQC
 	l.consecutivePedanticQCRounds = snap.ConsecutivePedanticRounds
 	l.qcCircuitBroken = snap.QCCircuitBroken
+	l.qcReprosSnapshot = cloneBlobObjectMeta(snap.QCReprosSnapshot)
 	return nil
+}
+
+func sanitizeRestoredIssue(index int, issue QCIssue, byID map[string]int) (QCIssue, error) {
+	if strings.TrimSpace(issue.ID) == "" {
+		return QCIssue{}, fmt.Errorf("qc ledger snapshot history[%d] missing id", index)
+	}
+	if _, dup := byID[issue.ID]; dup {
+		return QCIssue{}, fmt.Errorf("qc ledger snapshot has duplicate issue id %q", issue.ID)
+	}
+	severity, err := normalizeQCSeverity(issue.Severity)
+	if err != nil {
+		return QCIssue{}, fmt.Errorf("qc ledger snapshot history[%d]: %w", index, err)
+	}
+	issue.Severity = severity
+	if issue.ResolvedRound < 0 {
+		return QCIssue{}, fmt.Errorf("qc ledger snapshot history[%d] has negative resolved_round %d", index, issue.ResolvedRound)
+	}
+	// Legacy snapshots persisted before resolved_round existed carry Resolved=true with
+	// ResolvedRound==0; they are left intact and interpreted explicitly by round-aware
+	// prompt reconstruction as resolved for every round.
+	if issue.ResolvedRound > 0 && !issue.Resolved {
+		issue.Resolved = true
+	}
+	if issue.ReproFile != "" {
+		cleanRepro, reproErr := nibsession.ValidateQCReproFileLexical(issue.ReproFile)
+		if reproErr != nil {
+			// Defense-in-depth: strip tampered/invalid repro_file paths from persisted snapshots.
+			issue.ReproFile = ""
+		} else {
+			issue.ReproFile = cleanRepro
+		}
+	}
+	issue.NegotiationHistory = slices.Clone(issue.NegotiationHistory)
+	return issue, nil
+}
+
+// QCReprosSnapshot returns a defensive copy of the latest persisted qc-repros BlobStore snapshot
+// metadata recorded on this ledger, or nil if none has been captured.
+func (l *QCLedger) QCReprosSnapshot() *blob.ObjectMeta {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return cloneBlobObjectMeta(l.qcReprosSnapshot)
+}
+
+// SetQCReprosSnapshot records the latest qc-repros BlobStore snapshot metadata on this ledger so
+// cross-epoch restarts restore /.sofa/qc-repros even if no Work checkpoint happened after QC.
+func (l *QCLedger) SetQCReprosSnapshot(meta *blob.ObjectMeta) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.qcReprosSnapshot = cloneBlobObjectMeta(meta)
+}
+
+func cloneBlobObjectMeta(meta *blob.ObjectMeta) *blob.ObjectMeta {
+	if meta == nil {
+		return nil
+	}
+	cp := *meta
+	return &cp
 }
 
 // PedanticCircuitState returns the persisted consecutive all-pedantic triage round count

@@ -125,6 +125,9 @@ type QCSessionConfig struct {
 	// Empty values fall back to the standard container mount roots.
 	WorkspaceRoot string
 	ArtifactsRoot string
+	// QCReprosDir is the host directory backing /.sofa/qc-repros for validating optional
+	// repro_file references in sofa_qc_open_issues / sofa_qc_update_issue_hint.
+	QCReprosDir   string
 	ToolExecutor  *toolruntime.Executor
 	ToolBindings  []toolruntime.ToolBinding
 	MCPResources  []toolruntime.MCPResourceSpec
@@ -777,6 +780,7 @@ func prepareQCPhase(cfg QCSessionConfig, holder *sessionHolder) (*qcPhaseSetup, 
 		WritablePaths: cfg.WritablePaths,
 		WorkspaceRoot: cfg.WorkspaceRoot,
 		ArtifactsRoot: cfg.ArtifactsRoot,
+		QCReprosDir:   cfg.QCReprosDir,
 	})
 	sessionCfg := assembleSessionConfig(cfg.BaseSession, gates, protoSpecs, protoHandlers, customSpecs, customHandlers)
 	sessionCfg.SystemPrompt = normalizeQCVerdictContract(sessionCfg.SystemPrompt)

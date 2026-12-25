@@ -105,6 +105,9 @@ type QCProtocolOptions struct {
 	// "/.sofa/artifacts" in containers or the host artifacts directory). Empty falls back to
 	// "/.sofa/artifacts"; declared artifacts are worker-writable regardless of WritablePaths.
 	ArtifactsRoot string
+	// QCReprosDir is the host directory backing /.sofa/qc-repros where QC saves runnable repro
+	// files. When a tool call supplies repro_file, ValidateQCReproFile checks it against this root.
+	QCReprosDir string
 }
 
 // WorkProtocolOptions configures which Work protocol tools are mounted and how they validate.
@@ -336,7 +339,7 @@ func QCProtocolToolsWithOptions(gates *GateController, ledger QCLedger, opts QCP
 	}
 	handlers := map[string]runtime.ToolHandler{
 		ToolSofaQCOpenIssues:      gates.WrapHostTool(ToolSofaQCOpenIssues, HostToolBusiness, "", qcOpenIssuesHandler(ledger, opts)),
-		ToolSofaQCUpdateIssueHint: gates.WrapHostTool(ToolSofaQCUpdateIssueHint, HostToolBusiness, "", qcUpdateIssueHintHandler(ledger)),
+		ToolSofaQCUpdateIssueHint: gates.WrapHostTool(ToolSofaQCUpdateIssueHint, HostToolBusiness, "", qcUpdateIssueHintHandler(ledger, opts)),
 		ToolSofaQCResolveIssues:   gates.WrapHostTool(ToolSofaQCResolveIssues, HostToolBusiness, "", qcResolveIssuesHandler(ledger)),
 		ToolSofaQCSubmitVerdict:   gates.WrapHostTool(ToolSofaQCSubmitVerdict, HostToolHandoff, "", qcSubmitVerdictHandler(gates, ledger)),
 		ToolSofaQCHandoff:         gates.WrapHostTool(ToolSofaQCHandoff, HostToolCheckpoint, "", qcHandoffHandler(gates)),
@@ -851,6 +854,13 @@ func qcOpenIssuesHandler(ledger QCLedger, opts QCProtocolOptions) runtime.ToolHa
 		if err := validateQCBlockerPathScope(req.Issues, opts); err != nil {
 			return modelProtocolRejection(err.Error()), nil
 		}
+		for i := range req.Issues {
+			reproFile, reproErr := ValidateQCReproFile(opts.QCReprosDir, req.Issues[i].ReproFile)
+			if reproErr != nil {
+				return modelProtocolRejection(fmt.Sprintf("issues[%d]: %v", i, reproErr)), nil
+			}
+			req.Issues[i].ReproFile = reproFile
+		}
 		roots := PathScopeRoots{WorkspaceRoot: opts.WorkspaceRoot, ArtifactsRoot: opts.ArtifactsRoot}
 		for i := range req.Issues {
 			if canonical, ok := CanonicalQCPath(req.Issues[i].Path, roots); ok {
@@ -902,7 +912,7 @@ func validateQCBlockerPathScope(issues []QCIssueInput, opts QCProtocolOptions) e
 	return nil
 }
 
-func qcUpdateIssueHintHandler(ledger QCLedger) runtime.ToolHandler {
+func qcUpdateIssueHintHandler(ledger QCLedger, opts QCProtocolOptions) runtime.ToolHandler {
 	return func(_ context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
 		if ledger == nil {
 			msg := "qc ledger is not configured"
@@ -911,11 +921,28 @@ func qcUpdateIssueHintHandler(ledger QCLedger) runtime.ToolHandler {
 		var req struct {
 			IssueID    string `json:"issue_id"`
 			RepairHint string `json:"repair_hint"`
+			ReproFile  string `json:"repro_file,omitempty"`
 		}
 		if err := decodeStrictJSONObject(call.ArgumentsJSON, &req); err != nil {
 			return modelProtocolRejection(fmt.Sprintf("invalid %s arguments: %v", ToolSofaQCUpdateIssueHint, err)), nil
 		}
-		updated, err := ledger.UpdateIssueHint(req.IssueID, req.RepairHint)
+		reproFile, reproErr := ValidateQCReproFile(opts.QCReprosDir, req.ReproFile)
+		if reproErr != nil {
+			return modelProtocolRejection(reproErr.Error()), nil
+		}
+		var (
+			updated QCIssue
+			err     error
+		)
+		if reproFile != "" {
+			updater, ok := ledger.(QCLedgerReproFileUpdater)
+			if !ok {
+				return modelProtocolRejection("qc ledger does not support updating repro_file"), nil
+			}
+			updated, err = updater.UpdateIssueHintWithReproFile(req.IssueID, req.RepairHint, reproFile)
+		} else {
+			updated, err = ledger.UpdateIssueHint(req.IssueID, req.RepairHint)
+		}
 		if err != nil {
 			return modelProtocolRejection(err.Error()), nil
 		}
@@ -941,6 +968,7 @@ type qcListIssuesEntry struct {
 	Message          string  `json:"message"`
 	Evidence         string  `json:"evidence"`
 	RealisticTrigger string  `json:"realistic_trigger,omitempty"`
+	ReproFile        string  `json:"repro_file,omitempty"`
 	RepairHint       *string `json:"repair_hint,omitempty"`
 	OpenedRound      int     `json:"opened_round"`
 	ResolvedRound    int     `json:"resolved_round"`
@@ -1064,6 +1092,7 @@ func projectQCListIssue(issue QCIssue, stripRepairHints bool) qcListIssuesEntry 
 		Message:          issue.Message,
 		Evidence:         issue.Evidence,
 		RealisticTrigger: issue.RealisticTrigger,
+		ReproFile:        issue.ReproFile,
 		OpenedRound:      issue.OpenedRound,
 	}
 	if !stripRepairHints && issue.ResolutionEvidence != QCSupersededByArbitrationReason {
@@ -1740,6 +1769,10 @@ func qcOpenIssuesSchemaJSON() []byte {
 							"maxLength":   800,
 							"description": "Required when severity is blocker (including the default when severity is omitted): include the minimal reproducible code/input snippet (at most 800 bytes and 15 lines), or a 1-line factual evidence string for non-code blockers (for example \"missing POST /api/v1/... handler\"). Optional for nit/suggestion. Placeholder-only values such as TODO, TBD, N/A, or ... are rejected; oversized snippets are rejected.",
 						},
+						"repro_file": map[string]any{
+							"type":        "string",
+							"description": "Optional relative path to a minimal runnable repro test or script saved under the node's qc-repros directory (for example \"r1_nil_deref_test.go\" or \"QC-001_repro_test.go\"). Must be a non-empty regular file at most 32 KiB with no leading '/' or '..' segments.",
+						},
 					},
 					"required":             []string{"criterion", "code", "message"},
 					"additionalProperties": false,
@@ -1778,6 +1811,10 @@ func qcUpdateIssueHintSchemaJSON() []byte {
 				"type":        "string",
 				"maxLength":   1000,
 				"description": "Required: updated actionable repair hint stating (a) the verifiable closure condition, (b) one minimal viable fix without locking out equivalent or better implementations, and (c) a concise 'Regression test:' block specifying concrete regression test case(s) (exact setup, input, boundary/interaction condition, and expected assertion) the Worker must add or update. Placeholder values are rejected; values over 1000 bytes are rejected.",
+			},
+			"repro_file": map[string]any{
+				"type":        "string",
+				"description": "Optional relative path to a minimal runnable repro test or script saved under the node's qc-repros directory. Must be a non-empty regular file at most 32 KiB with no leading '/' or '..' segments. Omitting preserves any previously attached repro_file.",
 			},
 		},
 		"required":             []string{"issue_id", "repair_hint"},

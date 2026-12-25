@@ -31,6 +31,9 @@ type ArbitrationReworkPromptInput struct {
 	Expert2            *ArbitratorOpinion
 	HumanDecision      string
 	HumanClarification string
+	// QCReprosRoot overrides the read-only repro directory prefix rendered for UnmetIssues with
+	// ReproFile set (host mode passes the host qc-repros directory; empty defaults to /.sofa/qc-repros).
+	QCReprosRoot string
 }
 
 // FreshQCArbitrationInput configures the stateless fresh-QC prompt for the post-arbitration e3.
@@ -92,6 +95,9 @@ func FormatArbitratorExpertPrompt(in ArbitratorExpertPromptInput) string {
 			if trigger := strings.TrimSpace(issue.RealisticTrigger); trigger != "" {
 				fmt.Fprintf(&b, "- Realistic trigger: %s\n", trigger)
 			}
+			if reproFile := strings.TrimSpace(issue.ReproFile); reproFile != "" {
+				fmt.Fprintf(&b, "- Repro file: %s\n", reproFile)
+			}
 			if issue.RepairHint != "" {
 				fmt.Fprintf(&b, "- Repair hint: %s\n", issue.RepairHint)
 			}
@@ -143,6 +149,13 @@ func FormatArbitrationReworkPrompt(in ArbitrationReworkPromptInput) string {
 			}
 			if issue.Evidence != "" {
 				fmt.Fprintf(&b, "- Evidence: %s\n", issue.Evidence)
+			}
+			if reproFile := strings.TrimSpace(issue.ReproFile); reproFile != "" {
+				reprosRoot := strings.TrimRight(strings.TrimSpace(in.QCReprosRoot), `/\`)
+				if reprosRoot == "" {
+					reprosRoot = "/.sofa/qc-repros"
+				}
+				fmt.Fprintf(&b, "- Repro test file (read-only): %s/%s\n", reprosRoot, strings.TrimLeft(reproFile, "/"))
 			}
 			b.WriteString("\n")
 		}

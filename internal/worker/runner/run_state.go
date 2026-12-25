@@ -84,6 +84,7 @@ type runRoots struct {
 	toolIPCRoot         string
 	workToolIPCDir      string
 	qcToolIPCDir        string
+	qcReprosDir         string
 	expert1Paths        expertRolePaths
 	expert2Paths        expertRolePaths
 }
@@ -394,6 +395,7 @@ func computeRunRoots(req NodeExecutionRequest, cfg *runConfig) *runRoots {
 		toolIPCRoot:     toolIPCRoot,
 		workToolIPCDir:  filepath.Join(toolIPCRoot, sandboxruntime.NodeWorkRole),
 		qcToolIPCDir:    filepath.Join(toolIPCRoot, sandboxruntime.NodeQCRole),
+		qcReprosDir:     filepath.Join(execRoot, "qc-repros"),
 	}
 	if cfg.duo != nil {
 		roots.expert1Paths = expertRolePathsFor(execRoot, sandboxruntime.NodeExpert1Role)
@@ -404,6 +406,9 @@ func computeRunRoots(req NodeExecutionRequest, cfg *runConfig) *runRoots {
 
 func createRunRootDirs(roots *runRoots, cfg *runConfig) error {
 	dirs := []string{roots.workStoreDir, roots.qcStoreDir, roots.workToolsDir, roots.qcToolsDir, roots.toolIPCRoot, roots.workToolIPCDir, roots.qcToolIPCDir}
+	if strings.TrimSpace(roots.qcReprosDir) != "" {
+		dirs = append(dirs, roots.qcReprosDir)
+	}
 	if cfg.duo != nil {
 		for _, paths := range []expertRolePaths{roots.expert1Paths, roots.expert2Paths} {
 			dirs = append(dirs, paths.StoreDir, paths.ToolsDir, paths.SkillsDir, paths.ToolIPCDir)
@@ -432,6 +437,11 @@ func createRunRootDirs(roots *runRoots, cfg *runConfig) error {
 	for _, dir := range ipcDirs {
 		if chmodErr := os.Chmod(dir, 0o711); chmodErr != nil { //nolint:gosec // G302: 0711 tool-ipc root lets non-root container users traverse without listing
 			return fmt.Errorf("prepare tool ipc dir %q: %w", dir, chmodErr)
+		}
+	}
+	if strings.TrimSpace(roots.qcReprosDir) != "" {
+		if chmodErr := os.Chmod(roots.qcReprosDir, 0o777); chmodErr != nil { //nolint:gosec // G302: 0777 qc-repros under 0700 execRoot lets non-root/rootless QC container users save repro files
+			return fmt.Errorf("prepare qc-repros dir %q: %w", roots.qcReprosDir, chmodErr)
 		}
 	}
 	return nil
@@ -531,6 +541,7 @@ func (r *WorkerRunner) initRunEnvironment(ctx context.Context, st *runState) err
 		GitAdapter:  r.deps.GitAdapter,
 		BlobStore:   r.deps.BlobStore,
 		ArtifactSvc: st.artSvc,
+		QCReprosDir: st.roots.qcReprosDir,
 	})
 	if err != nil {
 		return err
@@ -650,6 +661,9 @@ func (r *WorkerRunner) restoreQCLedgerSnapshot(ctx context.Context, st *runState
 	if restErr := st.qcLedger.Restore(snapBytes); restErr != nil {
 		return restErr
 	}
+	if err := r.restoreQCReprosFromLedger(ctx, st); err != nil {
+		return err
+	}
 	if !st.hasRecoveredPedanticCircuit {
 		st.qcLedger.SetPedanticCircuitState(0, false)
 	}
@@ -701,7 +715,7 @@ func (r *WorkerRunner) applyResumeDirective(ctx context.Context, req NodeExecuti
 		return nil
 	}
 	st.resumeRound = st.directive.TriggerRound
-	st.resumeArbitrationWorkPrompt = formatArbitrationResumeWorkPrompt(req, st.qcCriteria, st.qcLedger, st.directive)
+	st.resumeArbitrationWorkPrompt = formatArbitrationResumeWorkPromptWithReprosRoot(req, st.qcCriteria, st.qcLedger, st.directive, st.qcReprosPromptRoot())
 	st.stripRepairHints = true
 	st.freshQCHumanDecision, st.freshQCHumanPlan = arbitrationFreshQCHumanNotice(st.directive)
 	if st.cfg.duo != nil {
@@ -718,7 +732,52 @@ func (s *runState) initRecoveredQCPrompt() {
 	if s.qcLedger == nil || len(s.qcLedger.OpenBlockerIssuesSnapshot()) == 0 {
 		return
 	}
-	s.recoveredQCPrompt = formatRecoveredQCPrompt(s.qcLedger, s.stripRepairHints)
+	s.recoveredQCPrompt = formatRecoveredQCPromptWithReprosRoot(s.qcLedger, s.stripRepairHints, s.qcReprosPromptRoot())
+}
+
+func (s *runState) qcReprosPromptRoot() string {
+	return qcReprosPromptRootFor(s.cfg.workSandbox.Runtime, s.roots.qcReprosDir)
+}
+
+// restoreQCReprosFromLedger restores the latest post-QC qc-repros snapshot recorded on the QC
+// ledger. It intentionally runs after recoverRunCheckpoint so a post-QC ledger snapshot supersedes
+// any older Work checkpoint snapshot when a node paused or crashed after QC before the next Work
+// checkpoint.
+func (r *WorkerRunner) restoreQCReprosFromLedger(ctx context.Context, st *runState) error {
+	if st == nil || st.qcLedger == nil || st.artSvc == nil || strings.TrimSpace(st.roots.qcReprosDir) == "" {
+		return nil
+	}
+	meta := st.qcLedger.QCReprosSnapshot()
+	if meta == nil {
+		return nil
+	}
+	if err := st.artSvc.RestoreStagingDir(ctx, *meta, st.roots.qcReprosDir); err != nil {
+		return fmt.Errorf("worker runner: restore qc-repros from ledger snapshot: %w", err)
+	}
+	if !st.cfg.workIsHost {
+		_ = os.Chmod(st.roots.qcReprosDir, 0o777) //nolint:gosec // G302: keep qc-repros writable for non-root QC containers after restore
+	}
+	return nil
+}
+
+func (r *WorkerRunner) snapshotQCReprosToLedger(ctx context.Context, st *runState) error {
+	if st == nil || st.qcLedger == nil || st.artSvc == nil || strings.TrimSpace(st.roots.qcReprosDir) == "" {
+		return nil
+	}
+	blobKey := fmt.Sprintf("runs/%s/checkpoints/%s/qc-repros-e%d-r%d.zip",
+		sanitizePathSegment(st.req.RunID, "run"),
+		sanitizeNodeDirSegment(st.req.NodeAddr),
+		st.req.Epoch,
+		st.qcRound,
+	)
+	meta, err := st.artSvc.SnapshotStagingDir(ctx, blobKey, st.roots.qcReprosDir)
+	if err != nil {
+		return fmt.Errorf("worker runner: snapshot qc-repros: %w", err)
+	}
+	if meta != nil {
+		st.qcLedger.SetQCReprosSnapshot(meta)
+	}
+	return nil
 }
 
 func shouldStripRepairHintsOnRestore(s *runState) bool {
@@ -1107,6 +1166,7 @@ func (s *runState) nodeContainerStartParams(qcHarness *harnessspec.HarnessConfig
 		QCStoreDir:           s.roots.qcStoreDir,
 		WorkToolIPCDir:       s.roots.workToolIPCDir,
 		QCToolIPCDir:         s.roots.qcToolIPCDir,
+		QCReprosDir:          s.roots.qcReprosDir,
 		PluginSocketDir:      s.roots.pluginSocketDir,
 		PluginSocketDialDir:  s.roots.pluginSocketDialDir,
 		PreviousEpochDir:     previousEpochHostDir(s.req.PreviousEpochReference),

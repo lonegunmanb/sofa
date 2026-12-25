@@ -89,6 +89,7 @@ type CheckpointRecord struct {
 	FinalSHA          string           `json:"final_sha"`
 	CommitSHA         string           `json:"commit_sha,omitempty"`
 	ArtifactsSnapshot *blob.ObjectMeta `json:"artifacts_snapshot,omitempty"`
+	QCReprosSnapshot  *blob.ObjectMeta `json:"qc_repros_snapshot,omitempty"`
 	Diary             DiaryInput       `json:"diary"`
 	Status            Status           `json:"status"`
 	// ConsecutivePedanticRounds carries the QC circuit-breaker streak earned in this epoch so a
@@ -108,6 +109,7 @@ type CheckpointEnvelope = CheckpointRecord
 func (r CheckpointRecord) Clone() CheckpointRecord {
 	out := r
 	out.ArtifactsSnapshot = CloneObjectMeta(r.ArtifactsSnapshot)
+	out.QCReprosSnapshot = CloneObjectMeta(r.QCReprosSnapshot)
 	out.Diary = CloneDiaryInput(r.Diary)
 	out.QCLedgerSnapshot = append([]byte(nil), r.QCLedgerSnapshot...)
 	return out

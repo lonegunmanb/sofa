@@ -21,6 +21,7 @@ type QCIssueInput struct {
 	Severity         string `json:"severity,omitempty"`
 	RealisticTrigger string `json:"realistic_trigger,omitempty"`
 	ReproSnippet     string `json:"repro_snippet,omitempty"`
+	ReproFile        string `json:"repro_file,omitempty"`
 	// CanonicalPath is host-computed from the reported path and QC-visible roots; it is never
 	// accepted from model tool arguments.
 	CanonicalPath string `json:"-"`
@@ -50,6 +51,7 @@ type QCIssue struct {
 	Severity           string               `json:"severity"`
 	RealisticTrigger   string               `json:"realistic_trigger,omitempty"`
 	ReproSnippet       string               `json:"repro_snippet,omitempty"`
+	ReproFile          string               `json:"repro_file,omitempty"`
 	OpenedRound        int                  `json:"opened_round,omitempty"`
 	NegotiationHistory []QCNegotiationEntry `json:"negotiation_history,omitempty"`
 }

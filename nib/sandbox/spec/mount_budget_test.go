@@ -173,6 +173,23 @@ func TestMountBudgetExceededErrorMentionsMountCount(t *testing.T) {
 	assert.True(t, strings.Contains(err.Error(), "mount"), err.Error())
 }
 
+func TestNerdctlMountBudgetAccountsForQCReprosMount(t *testing.T) {
+	t.Parallel()
+
+	for _, runtimeName := range []string{NerdctlRuntime, KataRuntime} {
+		mounts := nodeContainerSystemMounts(runtimeName)
+		found := false
+		for _, m := range mounts {
+			if m.target == "/.sofa/qc-repros" {
+				found = true
+				assert.Equal(t, "/qc-repros", m.source)
+				assert.False(t, m.readOnly)
+			}
+		}
+		assert.True(t, found, "expected /.sofa/qc-repros in nodeContainerSystemMounts(%q)", runtimeName)
+	}
+}
+
 // TestNerdctlMountBudgetKataDriverGating pins Issue #48: only the nerdctl-driven Kata sandbox
 // stores mounts in containerd's nerdctl/mounts label, so a docker-driven Kata sandbox must never
 // fail the 4096-byte budget check.

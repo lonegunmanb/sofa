@@ -956,6 +956,7 @@ type CompleteCheckpointReq struct {
 	Seq               uint64           `json:"seq"`
 	FinalSHA          string           `json:"final_sha"`
 	ArtifactsSnapshot *blob.ObjectMeta `json:"artifacts_snapshot,omitempty"`
+	QCReprosSnapshot  *blob.ObjectMeta `json:"qc_repros_snapshot,omitempty"`
 }
 
 // ListCheckpointsReq requests all checkpoint records ordered newest-to-oldest.

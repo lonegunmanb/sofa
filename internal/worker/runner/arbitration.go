@@ -137,6 +137,7 @@ type duoReviewArbitrationParams struct {
 	WorkspaceDir      string
 	ArtifactsDir      string
 	ImportsDir        string
+	QCReprosDir       string
 	NodeContainer     *NodeContainerTarget
 }
 
@@ -262,6 +263,7 @@ func (r *WorkerRunner) prepareDuoReviewWorkspaces(
 	containerQC, err := captureContainerQCGuard(p.NodeContainer, p.WorkspaceDir, hostQCStateDirs{
 		ArtifactsDir: p.ArtifactsDir,
 		ImportsDir:   p.ImportsDir,
+		QCReprosDir:  p.QCReprosDir,
 	}, p.Round, qcWorkspaceRestorerFor(r.deps.GitAdapter))
 	if err != nil {
 		return nil, nil, err
@@ -288,6 +290,11 @@ func (r *WorkerRunner) runDuoReviewExperts(
 ) ([2]session.ArbitratorOpinion, error) {
 	gatekeeperSummary := formatGatekeeperPassSummary(p.GatekeeperResults)
 	issues := duoReviewBlockingIssues(p.Ledger)
+
+	reprosGuard, reprosGuardErr := captureQCReprosGuard(p.QCReprosDir, "duo_review experts")
+	if reprosGuardErr != nil {
+		return [2]session.ArbitratorOpinion{}, reprosGuardErr
+	}
 
 	group, groupCtx := errgroup.WithContext(ctx)
 	// Indexed slots keep the concurrent writes race-free without a mutex: each goroutine owns
@@ -321,6 +328,9 @@ func (r *WorkerRunner) runDuoReviewExperts(
 		if tamperErr := clone.verifyIsolation(); tamperErr != nil {
 			return opinions, fmt.Errorf("worker runner: %s isolation violation: %w", role, tamperErr)
 		}
+	}
+	if tamperErr := reprosGuard.verify(); tamperErr != nil {
+		return opinions, fmt.Errorf("worker runner: duo_review expert isolation violation: %w", tamperErr)
 	}
 	return opinions, waitErr
 }
@@ -415,7 +425,7 @@ func (r *WorkerRunner) runDuoReviewExpert(ctx context.Context, p duoReviewArbitr
 		GatekeeperSummary: gatekeeperSummary,
 		QCIssues:          issues,
 	})
-	baseSession := duoExpertBaseSession(expert, workspaceDir, isHost, workingDir, sessionStoreDir, matProvider, matHarnessEnv, harnessOpts)
+	baseSession := duoExpertBaseSession(p, expert, workspaceDir, isHost, workingDir, sessionStoreDir, matProvider, matHarnessEnv, harnessOpts)
 	result, err := session.RunArbitratorPhase(ctx, session.ArbitratorSessionConfig{
 		Opener:                handle.Opener(),
 		BaseSession:           baseSession,
@@ -512,6 +522,8 @@ func duoExpertMountLayout(p duoReviewArbitrationParams, expert resolvedDuoReview
 		ToolsDir:             expert.Paths.ToolsDir,
 		SessionStoreDir:      expert.Paths.StoreDir,
 		ToolIPCDir:           expert.Paths.ToolIPCDir,
+		QCReprosDir:          p.QCReprosDir,
+		ReadOnlyQCRepros:     true,
 		NestingStorageVolume: "",
 		AllocatedDevices:     p.Req.AllocatedDevices,
 	}
@@ -568,6 +580,7 @@ func duoExpertWorkingDirs(expert resolvedDuoReviewExpert, workspaceDir string, i
 }
 
 func duoExpertBaseSession(
+	p duoReviewArbitrationParams,
 	expert resolvedDuoReviewExpert,
 	workspaceDir string,
 	isHost bool,
@@ -585,7 +598,7 @@ func duoExpertBaseSession(
 		SessionStoreDirectory: sessionStoreDir,
 		PermissionMode:        expert.Permission,
 		Provider:              matProvider,
-		HarnessEnv:            matHarnessEnv,
+		HarnessEnv:            withQCReprosEnv(matHarnessEnv, qcReprosPromptRootFor(p.QCSandbox.Runtime, p.QCReprosDir)),
 		HarnessOptionsJSON:    harnessOpts,
 		AvailableTools:        toToolFilter(expert.Config.AllowedTools),
 		ExcludedTools:         toToolFilter(expert.Config.DisallowedTools),
@@ -837,14 +850,16 @@ func arbitrationFreshQCHumanNotice(d *ArbitrationResumeDirective) (string, strin
 	return decision, d.Plan()
 }
 
-// formatArbitrationResumeWorkPrompt builds the e3 Work prompt for an arbitration resume. The unmet
-// criteria come from the persisted ledger (RepairHint included in the issue struct but physically
-// dropped by the formatter), and the adopted plan is rendered as the winning expert plan.
-func formatArbitrationResumeWorkPrompt(
+// formatArbitrationResumeWorkPromptWithReprosRoot builds the e3 Work prompt for an arbitration
+// resume. The unmet criteria come from the persisted ledger (RepairHint included in the issue
+// struct but physically dropped by the formatter), and the adopted plan is rendered as the winning
+// expert plan.
+func formatArbitrationResumeWorkPromptWithReprosRoot(
 	req NodeExecutionRequest,
 	criteria map[string]string,
 	ledger *session.QCLedger,
 	directive *ArbitrationResumeDirective,
+	qcReprosRoot string,
 ) string {
 	if directive == nil {
 		return ""
@@ -884,6 +899,7 @@ func formatArbitrationResumeWorkPrompt(
 		Expert2:            expert2,
 		HumanDecision:      decision,
 		HumanClarification: clarification,
+		QCReprosRoot:       qcReprosRoot,
 	}))
 }
 

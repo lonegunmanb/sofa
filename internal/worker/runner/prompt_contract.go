@@ -50,24 +50,35 @@ type promptPathLayout struct {
 	workingDir    string
 	artifactsRoot string
 	importsRoot   string
+	qcReprosRoot  string
 }
 
 func newPromptPathLayout(sandboxRuntime, hostWorkingDir string) promptPathLayout {
+	return newPromptPathLayoutWithQCRepros(sandboxRuntime, hostWorkingDir, "")
+}
+
+func newPromptPathLayoutWithQCRepros(sandboxRuntime, hostWorkingDir, hostQCReprosDir string) promptPathLayout {
 	if strings.EqualFold(strings.TrimSpace(sandboxRuntime), HostSandboxRuntime) {
 		workingDir := strings.TrimSpace(hostWorkingDir)
 		if workingDir == "" {
 			workingDir = "."
 		}
+		qcReprosRoot := strings.TrimSpace(hostQCReprosDir)
+		if qcReprosRoot == "" {
+			qcReprosRoot = "$" + sandboxruntime.QCReprosEnvVar
+		}
 		return promptPathLayout{
 			workingDir:    workingDir,
 			artifactsRoot: hostArtifactsRoot,
 			importsRoot:   hostImportsRoot,
+			qcReprosRoot:  qcReprosRoot,
 		}
 	}
 	return promptPathLayout{
 		workingDir:    sandboxruntime.DefaultContainerWorkingDir,
 		artifactsRoot: workerspec.ContainerArtifactsRoot,
 		importsRoot:   workerspec.ContainerImportsRoot,
+		qcReprosRoot:  sandboxruntime.ContainerQCReprosDir,
 	}
 }
 
@@ -120,6 +131,9 @@ type workRuntimeContractInput struct {
 	// BoardConversation is the node board conversation rendered read-only so an audit cannot
 	// contradict a decision the human already made.
 	BoardConversation []session.ConversationEntry
+	// QCReprosDir is the host qc-repros directory path (used in host mode to advertise the exact
+	// read-only repro handoff path; container mode always uses /.sofa/qc-repros).
+	QCReprosDir string
 }
 
 // qcRuntimeContractInput captures the host-owned runtime facts rendered into
@@ -134,12 +148,15 @@ type qcRuntimeContractInput struct {
 	// BoardConversation is the node board conversation rendered read-only so an audit cannot
 	// contradict a decision the human already made.
 	BoardConversation []session.ConversationEntry
+	// QCReprosDir is the host qc-repros directory path (used in host mode to advertise the exact
+	// writable repro handoff path; container mode always uses /.sofa/qc-repros).
+	QCReprosDir string
 }
 
 // buildWorkRuntimeContractPrompt renders the host-owned runtime environment and
 // protocol tool contract appended to the Work system prompt.
 func buildWorkRuntimeContractPrompt(in workRuntimeContractInput) string {
-	layout := newPromptPathLayout(in.SandboxRuntime, in.WorkingDir)
+	layout := newPromptPathLayoutWithQCRepros(in.SandboxRuntime, in.WorkingDir, in.QCReprosDir)
 	terminateTool := strings.TrimSpace(in.TerminateTool)
 	if terminateTool == "" {
 		terminateTool = session.ToolSofaCompleteWork
@@ -194,7 +211,7 @@ func buildWorkRuntimeContractPrompt(in workRuntimeContractInput) string {
 		}
 	}
 
-	if section := criticalQCReworkContract(in.QCLedger, in.StripRepairHints); section != "" {
+	if section := criticalQCReworkContractWithReprosRoot(in.QCLedger, in.StripRepairHints, layout.qcReprosRoot); section != "" {
 		b.WriteString("\n")
 		b.WriteString(section)
 	}
@@ -325,6 +342,9 @@ func buildWorkNegotiationPrompt(pending []session.QCIssue, ledger *session.QCLed
 		if issue.RepairHint != "" {
 			fmt.Fprintf(&b, " — hint: %s", issue.RepairHint)
 		}
+		if issue.ReproFile != "" {
+			fmt.Fprintf(&b, " — repro_file: %s", issue.ReproFile)
+		}
 		b.WriteByte('\n')
 	}
 	b.WriteString("\nDispute with concrete historical or source evidence when the finding is not a real blocker. Accept only genuine defects.")
@@ -390,6 +410,10 @@ func buildQCNegotiationPrompt(disputed []session.QCIssue, ledger *session.QCLedg
 }
 
 func criticalQCReworkContract(ledger *session.QCLedger, stripRepairHints bool) string {
+	return criticalQCReworkContractWithReprosRoot(ledger, stripRepairHints, sandboxruntime.ContainerQCReprosDir)
+}
+
+func criticalQCReworkContractWithReprosRoot(ledger *session.QCLedger, stripRepairHints bool, qcReprosRoot string) string {
 	if ledger == nil || len(ledger.OpenBlockerIssuesSnapshot()) == 0 {
 		return ""
 	}
@@ -397,11 +421,18 @@ func criticalQCReworkContract(ledger *session.QCLedger, stripRepairHints bool) s
 	if !stripRepairHints {
 		regressionRule = "\n- For every genuine blocker you fix, you MUST also implement the concrete regression test case(s) specified in QC's `repair_hint` (such as its `Regression test:` block — exact setup, input, boundary/interaction condition, and expected assertion) to lock in the fix and prevent follow-up regressions."
 	}
+	reproRule := ""
+	for _, iss := range ledger.OpenBlockerIssuesSnapshot() {
+		if strings.TrimSpace(iss.ReproFile) != "" {
+			reproRule = fmt.Sprintf("\n- When a blocker includes a read-only `repro_file` under `%s`, inspect or copy it into the workspace, run it first to confirm it fails (red), then implement the fix and verify it passes (green).", qcReprosRoot)
+			break
+		}
+	}
 	contract := strings.TrimSpace(`### Critical QC rework review
 
 - Do not blindly comply with QC. Before editing, verify each blocker against the original blueprint, frozen contracts, source, and the complete historical review ledger.
 - Cross-check duplicate findings and self-contradictory QC requirements across rounds. Do not implement mutually inconsistent requests.
-- Repair genuine engineering defects. If a requirement is contradictory or evidence disproves a finding, escalate the conflict through the available Work protocol instead of silently degrading the design.` + regressionRule + `
+- Repair genuine engineering defects. If a requirement is contradictory or evidence disproves a finding, escalate the conflict through the available Work protocol instead of silently degrading the design.` + reproRule + regressionRule + `
 - If QC raises a scope-boundary blocker alongside a functional blocker, do not burn extra QC rounds debating scope with QC: immediately call ` + "`" + session.ToolSofaRequestDecision + "`" + ` to request operator scope approval.
 - If context compaction drops the rework list, call ` + "`" + toolSofaQCListIssues + "`" + ` to re-fetch the current QC ledger instead of re-reading files.`)
 	history := formatQCLedgerHistoryForPrompt(ledger, stripRepairHints)
@@ -471,14 +502,14 @@ func qcLedgerHasSupersededIssue(ledger *session.QCLedger) bool {
 // buildQCSystemPrompt composes the full QC system prompt: the layout-aware lead
 // audit sentence followed by the host-owned read-only environment contract.
 func buildQCSystemPrompt(in qcRuntimeContractInput) string {
-	layout := newPromptPathLayout(in.SandboxRuntime, in.WorkingDir)
+	layout := newPromptPathLayoutWithQCRepros(in.SandboxRuntime, in.WorkingDir, in.QCReprosDir)
 	return appendPromptSection(qcAuditSystemPrompt(layout), buildQCRuntimeContractPrompt(in))
 }
 
 // buildQCRuntimeContractPrompt renders the host-owned read-only audit environment
 // and QC protocol tool contract appended to the QC system prompt.
 func buildQCRuntimeContractPrompt(in qcRuntimeContractInput) string {
-	layout := newPromptPathLayout(in.SandboxRuntime, in.WorkingDir)
+	layout := newPromptPathLayoutWithQCRepros(in.SandboxRuntime, in.WorkingDir, in.QCReprosDir)
 	readOnlySuffix := "(mounted read-only)"
 	if layout.isHost() {
 		readOnlySuffix = "(read-only)"
@@ -488,8 +519,15 @@ func buildQCRuntimeContractPrompt(in qcRuntimeContractInput) string {
 	b.WriteString("## Read-Only Audit Environment\n\n")
 	fmt.Fprintf(&b, "- Working directory: %s %s\n", layout.workingDir, readOnlySuffix)
 	fmt.Fprintf(&b, "- Artifacts root: %s (read-only)\n", layout.artifactsRoot)
+	if layout.qcReprosRoot != "" {
+		fmt.Fprintf(&b, "- QC repros directory: %s (writable for QC, read-only for the Worker; also exposed as `%s`)\n", layout.qcReprosRoot, sandboxruntime.QCReprosEnvVar)
+	}
 	b.WriteString("- Do not modify any workspace or artifact file and never run Git write commands. " +
 		"Use `git status` and `git diff` to inspect the delivered changes.\n")
+	if layout.qcReprosRoot != "" {
+		fmt.Fprintf(&b, "- Whenever you write and run a temporary failing test or repro script to verify a blocker, save that minimal runnable repro file under `%s` (for example `%s/r<round>_<code>_test.go`, at most 32 KiB) and pass its relative filename in `repro_file` when calling `%s` or `%s`. Keep `%s` untouched.\n",
+			layout.qcReprosRoot, layout.qcReprosRoot, session.ToolSofaQCOpenIssues, session.ToolSofaQCUpdateIssueHint, layout.workingDir)
+	}
 
 	if section := renderContainerNestingSection(in.SandboxRuntime, layout, in.ContainerNesting); section != "" {
 		b.WriteString("\n")

@@ -319,6 +319,7 @@ type qcNegotiationParams struct {
 	ToolsDir        string
 	SessionStoreDir string
 	ToolIPCDir      string
+	QCReprosDir     string
 	HostQC          *hostQCWorkspace
 	RetryPolicy     provider.RetryPolicy
 	HostOS          string
@@ -332,6 +333,7 @@ type qcNegotiationLoopConfig struct {
 	// prompts so neither side re-litigates a decision the human already made.
 	Conversation []session.ConversationEntry
 	MaxRounds    int
+	QCReprosRoot string
 	WorkTurn     func(context.Context, []string, int, string) (session.NegotiationResult, error)
 	QCTurn       func(context.Context, []string, int, string) (session.NegotiationResult, error)
 	Persist      func(context.Context) error
@@ -371,7 +373,7 @@ func runQCNegotiationLoop(ctx context.Context, cfg qcNegotiationLoopConfig) (boo
 		disputedIDs := sortedUniqueStrings(workResult.DisputedIDs)
 		if len(disputedIDs) == 0 {
 			remaining := filterOpenBlockers(cfg.Ledger.OpenBlockerIssuesSnapshot(), acceptedIDs)
-			return false, formatQCNegotiationReworkPrompt(remaining), nil
+			return false, formatQCNegotiationReworkPromptWithReprosRoot(remaining, cfg.QCReprosRoot), nil
 		}
 		if negRound > cfg.MaxRounds {
 			return false, "", fmt.Errorf(
@@ -401,7 +403,7 @@ func runQCNegotiationLoop(ctx context.Context, cfg qcNegotiationLoopConfig) (boo
 			if len(remaining) == 0 {
 				return true, "", nil
 			}
-			return false, formatQCNegotiationReworkPrompt(remaining), nil
+			return false, formatQCNegotiationReworkPromptWithReprosRoot(remaining, cfg.QCReprosRoot), nil
 		}
 		pendingDisputeIDs = upheldIDs
 	}
@@ -448,13 +450,17 @@ func filterOpenBlockers(issues []session.QCIssue, wanted map[string]bool) []sess
 }
 
 func formatQCNegotiationReworkPrompt(issues []session.QCIssue) string {
+	return formatQCNegotiationReworkPromptWithReprosRoot(issues, sandboxruntime.ContainerQCReprosDir)
+}
+
+func formatQCNegotiationReworkPromptWithReprosRoot(issues []session.QCIssue, qcReprosRoot string) string {
 	if len(issues) == 0 {
 		return "All QC blockers were accepted as fixed by negotiation. No Work rework is required."
 	}
-	return formatQCRevisePrompt(session.QCVerdict{
+	return formatQCRevisePromptWithReprosRoot(session.QCVerdict{
 		Decision: "revise",
 		Summary:  "QC negotiation ended with accepted blockers that must be repaired.",
-	}, issues)
+	}, issues, qcReprosRoot)
 }
 
 func sortedUniqueStrings(values []string) []string {
@@ -536,13 +542,20 @@ func (r *WorkerRunner) runWorkNegotiationAttempt(ctx context.Context, p workNego
 }
 
 func (r *WorkerRunner) runQCNegotiationAttempt(ctx context.Context, p qcNegotiationParams) (session.NegotiationResult, error) {
-	containerGuard, guardErr := captureContainerQCGuard(p.Req.NodeContainer, p.WorkspaceDir, hostQCStateDirs{ArtifactsDir: p.ArtifactsDir, ImportsDir: p.ImportsDir}, p.QCRound, qcWorkspaceRestorerFor(r.deps.GitAdapter))
+	containerGuard, guardErr := captureContainerQCGuard(p.Req.NodeContainer, p.WorkspaceDir, hostQCStateDirs{ArtifactsDir: p.ArtifactsDir, ImportsDir: p.ImportsDir, QCReprosDir: p.QCReprosDir}, p.QCRound, qcWorkspaceRestorerFor(r.deps.GitAdapter))
 	if guardErr != nil {
 		return session.NegotiationResult{}, guardErr
+	}
+	reprosGuard, reprosGuardErr := captureQCReprosGuard(p.QCReprosDir, "qc negotiation")
+	if reprosGuardErr != nil {
+		return session.NegotiationResult{}, reprosGuardErr
 	}
 	res, runErr := r.executeQCNegotiationTurn(ctx, p, qcNegotiationMountLayout(p))
 	containerGuard.restoreWorkspace(ctx, p.QCRound, qcWorkspaceWarnFunc(p.Req))
 	if tamperErr := containerGuard.verify(); tamperErr != nil {
+		return res, tamperErr
+	}
+	if tamperErr := reprosGuard.verify(); tamperErr != nil {
 		return res, tamperErr
 	}
 	if runErr == nil && p.HostQC != nil {
@@ -759,6 +772,8 @@ type qcRoundParams struct {
 	ContainerSkillsRoot string
 	// ToolIPCDir is the host root of the QC role's out-of-band tool result channel.
 	ToolIPCDir string
+	// QCReprosDir is the per-node host directory backing /.sofa/qc-repros for QC-to-Worker repro handoff.
+	QCReprosDir string
 	// Req carries the node execution request so a container-mode QC session can exec into the shared
 	// epoch container and reap its orphans.
 	Req NodeExecutionRequest
@@ -1483,8 +1498,13 @@ func formatGatekeeperFailurePrompt(f *sandboxruntime.GatekeeperFailure) string {
 }
 
 func formatQCRevisePrompt(verdict session.QCVerdict, openIssues []session.QCIssue) string {
+	return formatQCRevisePromptWithReprosRoot(verdict, openIssues, sandboxruntime.ContainerQCReprosDir)
+}
+
+func formatQCRevisePromptWithReprosRoot(verdict session.QCVerdict, openIssues []session.QCIssue, qcReprosRoot string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "QC returned verdict %q: %s\nOpen QC issues to resolve:\n", verdict.Decision, verdict.Summary)
+	hasReproFile := false
 	for _, iss := range openIssues {
 		severity := strings.ToUpper(iss.Severity)
 		if severity == "" {
@@ -1500,12 +1520,27 @@ func formatQCRevisePrompt(verdict session.QCVerdict, openIssues []session.QCIssu
 		if iss.RepairHint != "" {
 			fmt.Fprintf(&b, " — hint: %s", iss.RepairHint)
 		}
+		if reproFile := strings.TrimSpace(iss.ReproFile); reproFile != "" {
+			hasReproFile = true
+			fmt.Fprintf(&b, "\n  Repro test file (read-only): %s", formatQCReproFilePath(qcReprosRoot, reproFile))
+		}
 		b.WriteByte('\n')
+	}
+	if hasReproFile {
+		b.WriteString("\nRepro test files: for every blocker with a read-only repro test file above, inspect or copy it into the workspace, run it first to confirm it fails (red), then implement the fix and verify it passes (green).")
 	}
 	b.WriteString("\nRegression tests: for every blocker you fix, you MUST also implement the concrete regression test case(s) specified in QC's hint (such as its `Regression test:` block) to lock in the fix and prevent follow-up regressions.")
 	fmt.Fprintf(&b, "\nScope-boundary deadlock fast path: if QC raised a scope-boundary blocker alongside a functional blocker, immediately call `%s` to request operator scope approval instead of burning extra QC rounds debating scope with QC.", session.ToolSofaRequestDecision)
 	fmt.Fprintf(&b, "\nIf context compaction or session resume has dropped this list, call `%s` to re-fetch the current QC ledger instead of re-reading files.", toolSofaQCListIssues)
 	return strings.TrimSpace(b.String())
+}
+
+func formatQCReproFilePath(qcReprosRoot, rel string) string {
+	root := strings.TrimSpace(qcReprosRoot)
+	if root == "" {
+		root = sandboxruntime.ContainerQCReprosDir
+	}
+	return strings.TrimRight(root, `/\`) + "/" + strings.TrimLeft(rel, "/")
 }
 
 func appendQCListIssuesRecoveryHint(prompt string) string {
@@ -1517,6 +1552,10 @@ func appendQCListIssuesRecoveryHint(prompt string) string {
 }
 
 func formatRecoveredQCPrompt(ledger *session.QCLedger, stripRepairHints bool) string {
+	return formatRecoveredQCPromptWithReprosRoot(ledger, stripRepairHints, sandboxruntime.ContainerQCReprosDir)
+}
+
+func formatRecoveredQCPromptWithReprosRoot(ledger *session.QCLedger, stripRepairHints bool, qcReprosRoot string) string {
 	if ledger == nil {
 		return ""
 	}
@@ -1529,10 +1568,10 @@ func formatRecoveredQCPrompt(ledger *session.QCLedger, stripRepairHints bool) st
 			open[i].RepairHint = ""
 		}
 	}
-	base := formatQCRevisePrompt(session.QCVerdict{
+	base := formatQCRevisePromptWithReprosRoot(session.QCVerdict{
 		Decision: "revise",
 		Summary:  "Unresolved blocker issues were recovered from a previous epoch.",
-	}, open)
+	}, open, qcReprosRoot)
 	return appendPromptSection(base, formatQCLedgerHistoryForPrompt(ledger, stripRepairHints))
 }
 

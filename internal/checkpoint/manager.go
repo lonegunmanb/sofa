@@ -29,6 +29,11 @@ type ManagerConfig struct {
 	GitAdapter  git.Adapter
 	BlobStore   blob.Store
 	ArtifactSvc *artifact.Service
+	// QCReprosDir is the optional per-node host directory backing /.sofa/qc-repros. When non-empty,
+	// SaveCheckpoint snapshots its contents into BlobStore (if non-empty) and recovery restores
+	// QCReprosSnapshot back into this directory. Legacy checkpoints without QCReprosSnapshot load
+	// cleanly with no error.
+	QCReprosDir string
 }
 
 // RecoveryResult describes a three-way-aligned checkpoint restored onto a new machine/epoch.
@@ -47,8 +52,9 @@ type Manager struct {
 	auth       git.AuthConfig
 	stateStore NodeStateStore
 	gitAdapter git.Adapter
-	blobStore  blob.Store
-	snapshots  *nibcheckpoint.SnapshotStore
+	blobStore   blob.Store
+	snapshots   *nibcheckpoint.SnapshotStore
+	qcReprosDir string
 
 	mu               sync.Mutex
 	registeredEpochs map[uint64]string
@@ -87,6 +93,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		gitAdapter:       cfg.GitAdapter,
 		blobStore:        cfg.BlobStore,
 		snapshots:        nibcheckpoint.NewSnapshotStoreWithService(artSvc),
+		qcReprosDir:      strings.TrimSpace(cfg.QCReprosDir),
 		registeredEpochs: make(map[uint64]string),
 	}, nil
 }
@@ -125,9 +132,9 @@ func (m *Manager) SaveCheckpoint(
 		return CheckpointRecord{}, err
 	}
 
-	// Phase 2: Commit (if dirty) and push to e<epoch>, append new FinalSHA if changed, and snapshot /.sofa/artifacts.
+	// Phase 2: Commit (if dirty) and push to e<epoch>, append new FinalSHA if changed, and snapshot /.sofa/artifacts & /.sofa/qc-repros.
 	commitMsg := formatCheckpointCommitMessage(m.runID, m.nodeAddr, epoch, seq, diary)
-	finalSHA, artifactsSnap, err := m.commitAndSnapshotCheckpoint(
+	finalSHA, artifactsSnap, qcReprosSnap, err := m.commitAndSnapshotCheckpoint(
 		ctx, epoch, workspaceDir, artifactsDir, ckptBranch, initialSHA, seq, commitMsg,
 	)
 	if err != nil {
@@ -135,7 +142,7 @@ func (m *Manager) SaveCheckpoint(
 	}
 
 	// Phase 3: Three-way alignment verification (Git remote branch + BlobStore + epoch fence).
-	if err := m.verifyAndCompleteCheckpoint(ctx, epoch, seq, ckptBranch, finalSHA, artifactsSnap); err != nil {
+	if err := m.verifyAndCompleteCheckpoint(ctx, epoch, seq, ckptBranch, finalSHA, artifactsSnap, qcReprosSnap); err != nil {
 		return CheckpointRecord{}, err
 	}
 
@@ -148,6 +155,7 @@ func (m *Manager) SaveCheckpoint(
 		InitialSHA:        initialSHA,
 		FinalSHA:          finalSHA,
 		ArtifactsSnapshot: cloneObjectMeta(artifactsSnap),
+		QCReprosSnapshot:  cloneObjectMeta(qcReprosSnap),
 		Diary:             cloneDiaryInput(diary),
 		Status:            StatusComplete,
 	}, nil
@@ -214,17 +222,17 @@ func (m *Manager) commitAndSnapshotCheckpoint(
 	workspaceDir, artifactsDir, ckptBranch, initialSHA string,
 	seq uint64,
 	commitMsg string,
-) (string, *blob.ObjectMeta, error) {
+) (string, *blob.ObjectMeta, *blob.ObjectMeta, error) {
 	finalSHA, committed, err := m.gitAdapter.CommitAllAndPush(ctx, workspaceDir, m.repoURL, ckptBranch, commitMsg, m.auth)
 	if err != nil {
-		return "", nil, fmt.Errorf("checkpoint commit and push: %w", err)
+		return "", nil, nil, fmt.Errorf("checkpoint commit and push: %w", err)
 	}
 	if !git.IsValidCommitSHA(finalSHA) {
-		return "", nil, fmt.Errorf("checkpoint commit returned invalid sha %q", finalSHA)
+		return "", nil, nil, fmt.Errorf("checkpoint commit returned invalid sha %q", finalSHA)
 	}
 	if committed && finalSHA != initialSHA {
 		if err := m.stateStore.AppendFinalSHA(ctx, epoch, seq, finalSHA); err != nil {
-			return "", nil, err
+			return "", nil, nil, err
 		}
 	}
 
@@ -233,17 +241,25 @@ func (m *Manager) commitAndSnapshotCheckpoint(
 		ckptBlobKey := m.checkpointBlobKey(seq, epoch)
 		artifactsSnap, err = m.snapshots.Save(ctx, ckptBlobKey, artifactsDir)
 		if err != nil {
-			return "", nil, fmt.Errorf("checkpoint snapshot artifacts: %w", err)
+			return "", nil, nil, fmt.Errorf("checkpoint snapshot artifacts: %w", err)
 		}
 	}
-	return finalSHA, artifactsSnap, nil
+	var qcReprosSnap *blob.ObjectMeta
+	if m.qcReprosDir != "" {
+		reprosBlobKey := m.qcReprosBlobKey(seq, epoch)
+		qcReprosSnap, err = m.snapshots.Save(ctx, reprosBlobKey, m.qcReprosDir)
+		if err != nil {
+			return "", nil, nil, fmt.Errorf("checkpoint snapshot qc-repros: %w", err)
+		}
+	}
+	return finalSHA, artifactsSnap, qcReprosSnap, nil
 }
 
 func (m *Manager) verifyAndCompleteCheckpoint(
 	ctx context.Context,
 	epoch, seq uint64,
 	ckptBranch, finalSHA string,
-	artifactsSnap *blob.ObjectMeta,
+	artifactsSnap, qcReprosSnap *blob.ObjectMeta,
 ) error {
 	_, contains, err := m.gitAdapter.BranchContainsSHA(ctx, m.repoURL, ckptBranch, finalSHA, m.auth)
 	if err != nil {
@@ -256,6 +272,14 @@ func (m *Manager) verifyAndCompleteCheckpoint(
 		if err := m.verifyArtifactBlob(ctx, artifactsSnap.Key, artifactsSnap.SHA256); err != nil {
 			return fmt.Errorf("checkpoint verify artifact blob %q: %w", artifactsSnap.Key, err)
 		}
+	}
+	if qcReprosSnap != nil {
+		if err := m.verifyArtifactBlob(ctx, qcReprosSnap.Key, qcReprosSnap.SHA256); err != nil {
+			return fmt.Errorf("checkpoint verify qc-repros blob %q: %w", qcReprosSnap.Key, err)
+		}
+	}
+	if ext, ok := m.stateStore.(QCReprosCheckpointStore); ok {
+		return ext.CompleteCheckpointWithQCRepros(ctx, epoch, seq, finalSHA, artifactsSnap, qcReprosSnap)
 	}
 	return m.stateStore.CompleteCheckpoint(ctx, epoch, seq, finalSHA, artifactsSnap)
 }
@@ -349,6 +373,15 @@ func (m *Manager) recoverAlignedRecord(
 			return RecoveryResult{}, false, fmt.Errorf("recovery read artifact blob %q: %w", rec.ArtifactsSnapshot.Key, readErr)
 		}
 	}
+	if rec.QCReprosSnapshot != nil {
+		readErr := m.verifyArtifactBlob(ctx, rec.QCReprosSnapshot.Key, rec.QCReprosSnapshot.SHA256)
+		if errors.Is(readErr, blob.ErrNotFound) || errors.Is(readErr, blob.ErrDigestMismatch) {
+			return RecoveryResult{}, false, nil
+		}
+		if readErr != nil {
+			return RecoveryResult{}, false, fmt.Errorf("recovery read qc-repros blob %q: %w", rec.QCReprosSnapshot.Key, readErr)
+		}
+	}
 
 	newBranch := git.CheckpointBranchName(m.runID, m.nodeAddr, newEpoch)
 	if err := m.fenceRecoveryBranch(ctx, newEpoch, rec, newBranch); err != nil {
@@ -358,6 +391,9 @@ func (m *Manager) recoverAlignedRecord(
 		return RecoveryResult{}, false, fmt.Errorf("recovery prepare workspace: %w", err)
 	}
 	if err := m.restoreRecoveredArtifacts(ctx, rec, destArtifactsDir); err != nil {
+		return RecoveryResult{}, false, err
+	}
+	if err := m.restoreRecoveredQCRepros(ctx, rec); err != nil {
 		return RecoveryResult{}, false, err
 	}
 
@@ -379,6 +415,16 @@ func (m *Manager) restoreRecoveredArtifacts(ctx context.Context, rec CheckpointR
 	}
 	if err := m.snapshots.Restore(ctx, *rec.ArtifactsSnapshot, destArtifactsDir); err != nil {
 		return fmt.Errorf("recovery restore artifacts: %w", err)
+	}
+	return nil
+}
+
+func (m *Manager) restoreRecoveredQCRepros(ctx context.Context, rec CheckpointRecord) error {
+	if rec.QCReprosSnapshot == nil || m.qcReprosDir == "" {
+		return nil
+	}
+	if err := m.snapshots.Restore(ctx, *rec.QCReprosSnapshot, m.qcReprosDir); err != nil {
+		return fmt.Errorf("recovery restore qc-repros: %w", err)
 	}
 	return nil
 }
@@ -434,6 +480,9 @@ func (m *Manager) RecoverCheckpointExact(
 		return RecoveryResult{}, fmt.Errorf("recovery prepare exact workspace: %w", err)
 	}
 	if err := restoreExactArtifacts(ctx, m.snapshots, rec, destArtifactsDir); err != nil {
+		return RecoveryResult{}, err
+	}
+	if err := m.restoreRecoveredQCRepros(ctx, rec); err != nil {
 		return RecoveryResult{}, err
 	}
 
@@ -642,6 +691,15 @@ func (m *Manager) markEpochBranchRegistered(epoch uint64, ckptBranch string) {
 
 func (m *Manager) checkpointBlobKey(seq, epoch uint64) string {
 	return fmt.Sprintf("runs/%s/checkpoints/%s/seq-%06d-e%d-artifacts.zip",
+		sanitizeBlobRunSegment(m.runID),
+		sanitizeBlobNodeSegment(m.nodeAddr),
+		seq,
+		epoch,
+	)
+}
+
+func (m *Manager) qcReprosBlobKey(seq, epoch uint64) string {
+	return fmt.Sprintf("runs/%s/checkpoints/%s/seq-%06d-e%d-qc-repros.zip",
 		sanitizeBlobRunSegment(m.runID),
 		sanitizeBlobNodeSegment(m.nodeAddr),
 		seq,

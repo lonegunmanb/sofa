@@ -24,6 +24,10 @@ import (
 type hostQCStateDirs struct {
 	ArtifactsDir string
 	ImportsDir   string
+	// QCReprosDir, when non-empty, adds /.sofa/qc-repros to the container read-only tamper guard
+	// for non-QC phases (Gatekeeper, Negotiation, DuoReview Experts). Ordinary QC audit rounds
+	// leave it empty so QC can write new repro files.
+	QCReprosDir string
 }
 
 // hostQCWorkspace describes the disposable shallow clone that hosts the QC phase when the QC
@@ -50,6 +54,7 @@ const (
 	hostQCWorkspaceRootLabel = "workspace"
 	hostQCArtifactsRootLabel = "artifacts"
 	hostQCImportsRootLabel   = "imports"
+	hostQCReprosRootLabel    = "qc-repros"
 )
 
 // hostQCSourceRoot is one watched directory of the Work state.
@@ -542,10 +547,14 @@ func captureContainerQCGuard(target *NodeContainerTarget, workspaceDir string, s
 	if target == nil {
 		return nil, nil
 	}
-	baseline, err := captureHostQCSourceRoots([]hostQCSourceRoot{
+	roots := []hostQCSourceRoot{
 		{Label: hostQCArtifactsRootLabel, Dir: state.ArtifactsDir},
 		{Label: hostQCImportsRootLabel, Dir: state.ImportsDir},
-	}, true)
+	}
+	if strings.TrimSpace(state.QCReprosDir) != "" {
+		roots = append(roots, hostQCSourceRoot{Label: hostQCReprosRootLabel, Dir: state.QCReprosDir})
+	}
+	baseline, err := captureHostQCSourceRoots(roots, true)
 	if err != nil {
 		return nil, fmt.Errorf("worker runner: snapshot container qc round %d: %w", round, err)
 	}
@@ -632,6 +641,52 @@ func (w *containerQCWorkspace) verify() error {
 		return fmt.Errorf("worker runner: qc workspace tampered during read-only QC round %d: %s: %s", w.Round, root.Label, offender)
 	}
 	return nil
+}
+
+// qcReprosGuard enforces host-side read-only immutability of a node's qc-repros directory across
+// non-QC phases (Work, Gatekeeper, Negotiation, DuoReview Experts) in both shared-container and
+// host modes.
+type qcReprosGuard struct {
+	dir      string
+	phase    string
+	snapshot *hostWorkspaceSnapshot
+}
+
+func captureQCReprosGuard(dir, phase string) (*qcReprosGuard, error) {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if _, err := os.Lstat(trimmed); errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	snap, err := snapshotHostWorkspace(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("worker runner: snapshot qc-repros before %s: %w", phase, err)
+	}
+	return &qcReprosGuard{
+		dir:      trimmed,
+		phase:    phase,
+		snapshot: snap,
+	}, nil
+}
+
+func (g *qcReprosGuard) verify() error {
+	if g == nil || g.snapshot == nil {
+		return nil
+	}
+	current, err := snapshotHostWorkspace(g.dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("worker runner: qc-repros tampered during %s: directory removed", g.phase)
+		}
+		return err
+	}
+	offender, changed := firstHostSnapshotOffender(g.snapshot, current)
+	if !changed {
+		return nil
+	}
+	return fmt.Errorf("worker runner: qc-repros tampered during %s: %s", g.phase, offender)
 }
 
 // qcRestoreTimeout bounds one host-side workspace restore so a stuck Git command can never hang the

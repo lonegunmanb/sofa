@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	goruntime "runtime"
 	"slices"
 	"sort"
@@ -2059,43 +2060,124 @@ func normalizeSlashPath(raw string) string {
 	return cleaned
 }
 
+type roleMountEntry struct {
+	role   string
+	source string
+}
+
+// canConsolidateRoleGroup reports whether all non-empty entries in a role group (at least 2) are
+// direct sibling directories under one shared parent whose basenames equal their role names
+// (work, qc, expert1, expert2). When true, mounting that single parent at the group root preserves
+// every in-container role path while trimming nerdctl/mounts label bytes.
+func canConsolidateRoleGroup(entries []roleMountEntry) (string, bool) {
+	parent := ""
+	count := 0
+	for _, entry := range entries {
+		src := strings.TrimSpace(entry.source)
+		if src == "" {
+			continue
+		}
+		cleaned := filepath.Clean(src)
+		if filepath.Base(cleaned) != entry.role {
+			return "", false
+		}
+		dir := filepath.Dir(cleaned)
+		if dir == "." || dir == cleaned {
+			return "", false
+		}
+		if parent == "" {
+			parent = dir
+		} else if dir != parent {
+			return "", false
+		}
+		count++
+	}
+	return parent, count >= 2
+}
+
 // BuildNodeContainerMounts renders the role bind mounts of a shared node container: the work and qc
 // harness/skills/tools/session-store trees are mounted at distinct container paths so the two roles
 // never share state, and the optional expert1/expert2 trees of duo_review arbitration follow the
-// exact same shape when configured.
+// exact same shape when configured. When sibling skills/tools/tool-ipc role directories share a
+// common host parent (<parent>/{work,qc,expert1,expert2}), each group is consolidated into one
+// mount at /.sofa/{skills,tools,tool-ipc} so containerd's 4096-byte nerdctl/mounts label stays
+// within budget across all runtimes including katacontainer.
 func BuildNodeContainerMounts(spec NodeContainerSpec) []BindMount {
-	// An unconfigured tool-ipc root must not become a mount: the bind happens through the
-	// sanitized-clone path that legitimately drops every empty source.
-	mounts := []BindMount{
-		{Source: spec.WorkHarnessDir, Target: "/.sofa/harness/" + NodeWorkRole, ReadOnly: true},
-		{Source: spec.QCHarnessDir, Target: "/.sofa/harness/" + NodeQCRole, ReadOnly: true},
-		{Source: spec.WorkSkillsDir, Target: "/.sofa/skills/" + NodeWorkRole, ReadOnly: true},
-		{Source: spec.QCSkillsDir, Target: "/.sofa/skills/" + NodeQCRole, ReadOnly: true},
-		{Source: spec.WorkToolsDir, Target: "/.sofa/tools/" + NodeWorkRole, ReadOnly: true},
-		{Source: spec.QCToolsDir, Target: "/.sofa/tools/" + NodeQCRole, ReadOnly: true},
-		{Source: spec.WorkSessionStoreDir, Target: "/.sofa/session-store/" + NodeWorkRole, ReadOnly: false},
-		{Source: spec.QCSessionStoreDir, Target: "/.sofa/session-store/" + NodeQCRole, ReadOnly: false},
-		{Source: spec.WorkToolIPCDir, Target: NodeWorkToolIPCDir, ReadOnly: false},
-		{Source: spec.QCToolIPCDir, Target: NodeQCToolIPCDir, ReadOnly: false},
-		{Source: spec.Expert1HarnessDir, Target: "/.sofa/harness/" + NodeExpert1Role, ReadOnly: true},
-		{Source: spec.Expert1SkillsDir, Target: "/.sofa/skills/" + NodeExpert1Role, ReadOnly: true},
-		{Source: spec.Expert1ToolsDir, Target: "/.sofa/tools/" + NodeExpert1Role, ReadOnly: true},
-		{Source: spec.Expert1SessionStoreDir, Target: "/.sofa/session-store/" + NodeExpert1Role, ReadOnly: false},
-		{Source: spec.Expert1ToolIPCDir, Target: NodeExpert1ToolIPCDir, ReadOnly: false},
-		{Source: spec.Expert2HarnessDir, Target: "/.sofa/harness/" + NodeExpert2Role, ReadOnly: true},
-		{Source: spec.Expert2SkillsDir, Target: "/.sofa/skills/" + NodeExpert2Role, ReadOnly: true},
-		{Source: spec.Expert2ToolsDir, Target: "/.sofa/tools/" + NodeExpert2Role, ReadOnly: true},
-		{Source: spec.Expert2SessionStoreDir, Target: "/.sofa/session-store/" + NodeExpert2Role, ReadOnly: false},
-		{Source: spec.Expert2ToolIPCDir, Target: NodeExpert2ToolIPCDir, ReadOnly: false},
-	}
-	out := mounts[:0]
-	for _, m := range mounts {
-		if strings.TrimSpace(m.Source) == "" {
-			continue
+	skillsParent, consolidateSkills := canConsolidateRoleGroup([]roleMountEntry{
+		{NodeWorkRole, spec.WorkSkillsDir},
+		{NodeQCRole, spec.QCSkillsDir},
+		{NodeExpert1Role, spec.Expert1SkillsDir},
+		{NodeExpert2Role, spec.Expert2SkillsDir},
+	})
+	toolsParent, consolidateTools := canConsolidateRoleGroup([]roleMountEntry{
+		{NodeWorkRole, spec.WorkToolsDir},
+		{NodeQCRole, spec.QCToolsDir},
+		{NodeExpert1Role, spec.Expert1ToolsDir},
+		{NodeExpert2Role, spec.Expert2ToolsDir},
+	})
+	ipcParent, consolidateIPC := canConsolidateRoleGroup([]roleMountEntry{
+		{NodeWorkRole, spec.WorkToolIPCDir},
+		{NodeQCRole, spec.QCToolIPCDir},
+		{NodeExpert1Role, spec.Expert1ToolIPCDir},
+		{NodeExpert2Role, spec.Expert2ToolIPCDir},
+	})
+
+	mounts := make([]BindMount, 0, 20)
+	add := func(source, target string, readOnly bool) {
+		if strings.TrimSpace(source) == "" {
+			return
 		}
-		out = append(out, m)
+		mounts = append(mounts, BindMount{Source: source, Target: target, ReadOnly: readOnly})
 	}
-	return out
+
+	add(spec.WorkHarnessDir, "/.sofa/harness/"+NodeWorkRole, true)
+	add(spec.QCHarnessDir, "/.sofa/harness/"+NodeQCRole, true)
+	if consolidateSkills {
+		add(skillsParent, ContainerSkillsDir, true)
+	} else {
+		add(spec.WorkSkillsDir, "/.sofa/skills/"+NodeWorkRole, true)
+		add(spec.QCSkillsDir, "/.sofa/skills/"+NodeQCRole, true)
+	}
+	if consolidateTools {
+		add(toolsParent, ContainerToolsDir, true)
+	} else {
+		add(spec.WorkToolsDir, "/.sofa/tools/"+NodeWorkRole, true)
+		add(spec.QCToolsDir, "/.sofa/tools/"+NodeQCRole, true)
+	}
+	add(spec.WorkSessionStoreDir, "/.sofa/session-store/"+NodeWorkRole, false)
+	add(spec.QCSessionStoreDir, "/.sofa/session-store/"+NodeQCRole, false)
+	if consolidateIPC {
+		add(ipcParent, ContainerToolIPCDir, false)
+	} else {
+		add(spec.WorkToolIPCDir, NodeWorkToolIPCDir, false)
+		add(spec.QCToolIPCDir, NodeQCToolIPCDir, false)
+	}
+
+	add(spec.Expert1HarnessDir, "/.sofa/harness/"+NodeExpert1Role, true)
+	if !consolidateSkills {
+		add(spec.Expert1SkillsDir, "/.sofa/skills/"+NodeExpert1Role, true)
+	}
+	if !consolidateTools {
+		add(spec.Expert1ToolsDir, "/.sofa/tools/"+NodeExpert1Role, true)
+	}
+	add(spec.Expert1SessionStoreDir, "/.sofa/session-store/"+NodeExpert1Role, false)
+	if !consolidateIPC {
+		add(spec.Expert1ToolIPCDir, NodeExpert1ToolIPCDir, false)
+	}
+
+	add(spec.Expert2HarnessDir, "/.sofa/harness/"+NodeExpert2Role, true)
+	if !consolidateSkills {
+		add(spec.Expert2SkillsDir, "/.sofa/skills/"+NodeExpert2Role, true)
+	}
+	if !consolidateTools {
+		add(spec.Expert2ToolsDir, "/.sofa/tools/"+NodeExpert2Role, true)
+	}
+	add(spec.Expert2SessionStoreDir, "/.sofa/session-store/"+NodeExpert2Role, false)
+	if !consolidateIPC {
+		add(spec.Expert2ToolIPCDir, NodeExpert2ToolIPCDir, false)
+	}
+
+	return mounts
 }
 
 // NodeContainerLayout renders the SessionMountLayout of the single long-lived node container.
@@ -2147,6 +2229,8 @@ func NodeContainerLayout(spec NodeContainerSpec) (SessionMountLayout, error) {
 		ImportsDir:           spec.ImportsDir,
 		ArtifactsDir:         spec.ArtifactsDir,
 		ReadOnlyArtifacts:    false,
+		QCReprosDir:          spec.QCReprosDir,
+		ReadOnlyQCRepros:     false,
 		PreviousEpochDir:     spec.PreviousEpochDir,
 		NestingStorageVolume: spec.NestingStorageVolume,
 		LLMProxySocketPath:   spec.LLMProxySocketPath,

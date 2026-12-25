@@ -70,6 +70,7 @@ func (s *runState) workTurnPrompts() (string, string) {
 		ContainerNesting: s.cfg.workSandbox.ContainerNesting,
 		QCLedger:         s.qcLedger,
 		StripRepairHints: s.stripRepairHints,
+		QCReprosDir:      s.roots.qcReprosDir,
 	}))
 	return effectiveSysPrompt, turnPrompt
 }
@@ -102,6 +103,8 @@ func (s *runState) workMountLayout(skills preparedSessionSkills) sandboxruntime.
 		ToolsDir:          s.roots.workToolsDir,
 		SessionStoreDir:   s.roots.workStoreDir,
 		ToolIPCDir:        s.roots.workToolIPCDir,
+		QCReprosDir:       s.roots.qcReprosDir,
+		ReadOnlyQCRepros:  true,
 		AllocatedDevices:  s.req.AllocatedDevices,
 	}
 }
@@ -129,7 +132,7 @@ func (s *runState) workBaseSession(effectiveSysPrompt string, skills preparedSes
 		ContextWindowTokens:   s.req.Worker.ContextWindow,
 		AutoCompactTokenLimit: s.req.Worker.AutoCompactTokenLimit,
 		Provider:              s.matWorkProvider,
-		HarnessEnv:            s.matWorkHarnessEnv,
+		HarnessEnv:            withQCReprosEnv(s.matWorkHarnessEnv, s.qcReprosPromptRoot()),
 		HarnessOptionsJSON:    s.workHarnessOpts,
 		AvailableTools:        toToolFilter(s.req.Worker.AllowedTools),
 		ExcludedTools:         toToolFilter(s.req.Worker.DisallowedTools),
@@ -449,6 +452,8 @@ func qcRoundMountLayout(req NodeExecutionRequest, p qcRoundParams, harness harne
 		ToolsDir:             p.ToolsDir,
 		SessionStoreDir:      p.SessionStoreDir,
 		ToolIPCDir:           p.ToolIPCDir,
+		QCReprosDir:          p.QCReprosDir,
+		ReadOnlyQCRepros:     false,
 		NestingStorageVolume: "",
 		AllocatedDevices:     req.AllocatedDevices,
 	}
@@ -516,6 +521,7 @@ func qcRoundBaseSession(req NodeExecutionRequest, p qcRoundParams, qc *workerspe
 			ContainerNesting:  p.QCSandbox.ContainerNesting,
 			QCLedger:          p.Ledger,
 			BoardConversation: session.FilterConversationForRole(p.BoardConversation, session.InterjectionTargetQC),
+			QCReprosDir:       p.QCReprosDir,
 		}),
 		WorkingDirectory:      qcWorkingDir,
 		SessionStoreDirectory: qcSessionStoreDir,
@@ -523,7 +529,7 @@ func qcRoundBaseSession(req NodeExecutionRequest, p qcRoundParams, qc *workerspe
 		ContextWindowTokens:   settings.ContextWindow,
 		AutoCompactTokenLimit: settings.AutoCompactTokenLimit,
 		Provider:              materialized.Provider,
-		HarnessEnv:            materialized.HarnessEnv,
+		HarnessEnv:            withQCReprosEnv(materialized.HarnessEnv, qcReprosPromptRootFor(p.QCSandbox.Runtime, p.QCReprosDir)),
 		HarnessOptionsJSON:    materialized.HarnessOptions,
 		AvailableTools:        toToolFilter(qc.AllowedTools),
 		ExcludedTools:         toToolFilter(qc.DisallowedTools),
@@ -548,6 +554,7 @@ func qcRoundPhaseConfig(r *WorkerRunner, req NodeExecutionRequest, p qcRoundPara
 		WritablePaths:         clonePathList(req.Worker.WritablePaths),
 		WorkspaceRoot:         workspaceRoot,
 		ArtifactsRoot:         artifactsRoot,
+		QCReprosDir:           p.QCReprosDir,
 		ToolExecutor:          toolExec,
 		ToolBindings:          bindings,
 		WorkspaceProbe:        newQCWorkspaceProbe(req, p),
@@ -595,8 +602,30 @@ func qcNegotiationMountLayout(p qcNegotiationParams) sandboxruntime.SessionMount
 		ToolsDir:          p.ToolsDir,
 		SessionStoreDir:   p.SessionStoreDir,
 		ToolIPCDir:        p.ToolIPCDir,
+		QCReprosDir:       p.QCReprosDir,
+		ReadOnlyQCRepros:  true,
 		AllocatedDevices:  p.Req.AllocatedDevices,
 	}
+}
+
+func qcReprosPromptRootFor(sandboxRuntime, hostQCReprosDir string) string {
+	if strings.EqualFold(strings.TrimSpace(sandboxRuntime), HostSandboxRuntime) {
+		return strings.TrimSpace(hostQCReprosDir)
+	}
+	return sandboxruntime.ContainerQCReprosDir
+}
+
+func withQCReprosEnv(env map[string]string, reprosDir string) map[string]string {
+	dir := strings.TrimSpace(reprosDir)
+	if dir == "" {
+		return env
+	}
+	cloned := make(map[string]string, len(env)+1)
+	for k, v := range env {
+		cloned[k] = v
+	}
+	cloned[sandboxruntime.QCReprosEnvVar] = dir
+	return cloned
 }
 
 func (r *WorkerRunner) executeQCNegotiationTurn(ctx context.Context, p qcNegotiationParams, layout sandboxruntime.SessionMountLayout) (session.NegotiationResult, error) {

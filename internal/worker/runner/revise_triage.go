@@ -248,6 +248,7 @@ type reviseTriagePromptIssue struct {
 	RealisticTrigger string `json:"realistic_trigger,omitempty"`
 	RepairHint       string `json:"repair_hint,omitempty"`
 	ReproSnippet     string `json:"repro_snippet,omitempty"`
+	ReproFile        string `json:"repro_file,omitempty"`
 	WritableScope    string `json:"writable_scope,omitempty"`
 }
 
@@ -326,6 +327,7 @@ func projectReviseTriagePromptIssue(issue session.QCIssue, writableScope string)
 		RealisticTrigger: issue.RealisticTrigger,
 		RepairHint:       issue.RepairHint,
 		ReproSnippet:     issue.ReproSnippet,
+		ReproFile:        issue.ReproFile,
 		WritableScope:    writableScope,
 	}
 }

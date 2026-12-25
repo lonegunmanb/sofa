@@ -72,6 +72,7 @@ func appendSandboxAndSystemMountDescriptors(descriptors []sandboxspec.MountDescr
 		{layout.PreviousEpochDir, ContainerPreviousEpochDir, true},
 		{layout.ToolsDir, "/.sofa/tools", true},
 		{layout.ToolIPCDir, ContainerToolIPCDir, false},
+		{layout.QCReprosDir, ContainerQCReprosDir, layout.ReadOnlyQCRepros},
 		{layout.HarnessDir, "/.sofa/harness", true},
 		{layout.SessionStoreDir, "/.sofa/session-store", false},
 		{layout.PluginSocketDir, "/.sofa/plugin", false},

@@ -378,7 +378,9 @@ func TestBuildQCSystemPromptNilContainerNestingByteIdentical(t *testing.T) {
 
 - Working directory: /workspace (mounted read-only)
 - Artifacts root: /.sofa/artifacts (read-only)
+- QC repros directory: /.sofa/qc-repros (writable for QC, read-only for the Worker; also exposed as 'SOFA_QC_REPROS_DIR')
 - Do not modify any workspace or artifact file and never run Git write commands. Use 'git status' and 'git diff' to inspect the delivered changes.
+- Whenever you write and run a temporary failing test or repro script to verify a blocker, save that minimal runnable repro file under '/.sofa/qc-repros' (for example '/.sofa/qc-repros/r<round>_<code>_test.go', at most 32 KiB) and pass its relative filename in 'repro_file' when calling 'sofa_qc_open_issues' or 'sofa_qc_update_issue_hint'. Keep '/workspace' untouched.
 
 ### Worker writable_paths scope
 - The Worker 'writable_paths' is unrestricted ('**' or unset): the Worker may create or modify any ordinary workspace file, but never '.git/' or '.sofa/' control files.

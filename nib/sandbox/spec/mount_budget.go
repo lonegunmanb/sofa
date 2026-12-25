@@ -403,16 +403,14 @@ func nodeContainerSystemMounts(runtimeName string) []nodeContainerSystemMount {
 		{source: "/bundle", target: "/.sofa/bundle", readOnly: true},
 		{source: "/imports", target: "/.sofa/imports", readOnly: true},
 		{source: "/artifacts", target: "/.sofa/artifacts"},
+		{source: "/qc-repros", target: "/.sofa/qc-repros"},
 		{source: "/harness/work", target: "/.sofa/harness/work", readOnly: true},
 		{source: "/harness/qc", target: "/.sofa/harness/qc", readOnly: true},
-		{source: "/skills/work", target: "/.sofa/skills/work", readOnly: true},
-		{source: "/skills/qc", target: "/.sofa/skills/qc", readOnly: true},
-		{source: "/tools/work", target: "/.sofa/tools/work", readOnly: true},
-		{source: "/tools/qc", target: "/.sofa/tools/qc", readOnly: true},
+		{source: "/skills", target: "/.sofa/skills", readOnly: true},
+		{source: "/tools", target: "/.sofa/tools", readOnly: true},
 		{source: "/work-session-store", target: "/.sofa/session-store/work"},
 		{source: "/qc-session-store", target: "/.sofa/session-store/qc"},
-		{source: "/tool-ipc/work", target: "/.sofa/tool-ipc/work"},
-		{source: "/tool-ipc/qc", target: "/.sofa/tool-ipc/qc"},
+		{source: "/tool-ipc", target: "/.sofa/tool-ipc"},
 	}
 	if runtimeName == KataRuntime {
 		// An isolated kernel publishes the plugin port over TCP, so the socket-directory mount is

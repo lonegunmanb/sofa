@@ -53,6 +53,12 @@ type NodeStateStore interface {
 	ListCheckpoints(ctx context.Context) ([]CheckpointRecord, error)
 }
 
+// QCReprosCheckpointStore is an optional NodeStateStore extension that also persists a
+// QCReprosSnapshot alongside ArtifactsSnapshot when completing a checkpoint.
+type QCReprosCheckpointStore interface {
+	CompleteCheckpointWithQCRepros(ctx context.Context, reqEpoch, seq uint64, finalSHA string, artifactsSnap, qcReprosSnap *blob.ObjectMeta) error
+}
+
 func cloneObjectMeta(meta *blob.ObjectMeta) *blob.ObjectMeta {
 	return nibcheckpoint.CloneObjectMeta(meta)
 }

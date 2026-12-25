@@ -1580,7 +1580,15 @@ func (c *attemptScopedControlPlane) BootstrapSessionContext(ctx context.Context,
 }
 
 func (c *attemptScopedControlPlane) CompleteCheckpoint(ctx context.Context, reqEpoch, seq uint64, finalSHA string, artifactsSnap *blob.ObjectMeta) error {
-	if err := c.NodeControlPlane.CompleteCheckpoint(ctx, reqEpoch, seq, finalSHA, artifactsSnap); err != nil {
+	return c.CompleteCheckpointWithQCRepros(ctx, reqEpoch, seq, finalSHA, artifactsSnap, nil)
+}
+
+func (c *attemptScopedControlPlane) CompleteCheckpointWithQCRepros(ctx context.Context, reqEpoch, seq uint64, finalSHA string, artifactsSnap, qcReprosSnap *blob.ObjectMeta) error {
+	if ext, ok := c.NodeControlPlane.(checkpoint.QCReprosCheckpointStore); ok {
+		if err := ext.CompleteCheckpointWithQCRepros(ctx, reqEpoch, seq, finalSHA, artifactsSnap, qcReprosSnap); err != nil {
+			return err
+		}
+	} else if err := c.NodeControlPlane.CompleteCheckpoint(ctx, reqEpoch, seq, finalSHA, artifactsSnap); err != nil {
 		return err
 	}
 	return c.mirrorCheckpoint(ctx, seq)
@@ -1640,6 +1648,14 @@ func (c *attemptScopedControlPlane) mirrorCheckpoint(ctx context.Context, seq ui
 			snapshot.Key = scrubStrictSecretMessage(c.secrets, snapshot.Key)
 		}
 		record.ArtifactsSnapshot = &snapshot
+	}
+	if record.QCReprosSnapshot != nil {
+		snapshot := *record.QCReprosSnapshot
+		snapshot.Key = c.scope.scopeBlobKey(snapshot.Key)
+		if c.secrets != nil {
+			snapshot.Key = scrubStrictSecretMessage(c.secrets, snapshot.Key)
+		}
+		record.QCReprosSnapshot = &snapshot
 	}
 	qcSnap, err := c.LoadQCLedgerSnapshot(ctx)
 	if err != nil {
@@ -1775,6 +1791,11 @@ func scrubCheckpointRecord(secrets nibworker.SecretAccess, record checkpoint.Che
 		snapshot := *record.ArtifactsSnapshot
 		snapshot.Key = scrubStrictSecretMessage(secrets, snapshot.Key)
 		record.ArtifactsSnapshot = &snapshot
+	}
+	if record.QCReprosSnapshot != nil {
+		snapshot := *record.QCReprosSnapshot
+		snapshot.Key = scrubStrictSecretMessage(secrets, snapshot.Key)
+		record.QCReprosSnapshot = &snapshot
 	}
 	return record
 }
@@ -2117,6 +2138,13 @@ func validateEffectiveWritablePathMountBudget(payload SofaWorkerTaskPayload) err
 	return nil
 }
 
+func runtimeSecretAccess(rt nibworker.Runtime) nibworker.SecretAccess {
+	if secrets, ok := rt.(nibworker.SecretRuntime); ok && secrets != nil {
+		return secrets.Secrets()
+	}
+	return nil
+}
+
 func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.AssignedTask, payload SofaWorkerTaskPayload, rt nibworker.Runtime, scope attemptScope) (*workerRunBundle, error) {
 	effectivePaths, err := effectiveWritablePathsForRun(task, payload)
 	if err != nil {
@@ -2126,11 +2154,7 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 	if err := validateEffectiveWritablePathMountBudget(payload); err != nil {
 		return nil, err
 	}
-	secrets, _ := rt.(nibworker.SecretRuntime)
-	var secretAccess nibworker.SecretAccess
-	if secrets != nil {
-		secretAccess = secrets.Secrets()
-	}
+	secretAccess := runtimeSecretAccess(rt)
 	proxy := describeLLMProxy(rt.LLMProxy())
 	providerRefs := collectActiveProviderSecretRefs(payload.Worker, payload.ModelProviders)
 	if len(providerRefs) > 0 && proxyToken(proxy) == "" {
@@ -2146,8 +2170,7 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 	}
 	rehydratedProviders, inlineSecrets := rehydrateVerifiedProviderCredentials(verifiedPlan, payload)
 	inlineSecrets = append(inlineSecrets, normalizeProviderRefAuth(rehydratedProviders)...)
-	secretAccess = registerInlineSecrets(secretAccess, inlineSecrets)
-	secretAccess = wrapSecretAccessWithProxy(secretAccess, proxy)
+	secretAccess = wrapSecretAccessWithProxy(registerInlineSecrets(secretAccess, inlineSecrets), proxy)
 	lookup := &executorSecretLookup{
 		secrets:      secretAccess,
 		virtualToken: proxyToken(proxy),

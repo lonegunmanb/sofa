@@ -245,18 +245,27 @@ func (c *RemoteNodeControlPlane) AppendFinalSHA(ctx context.Context, reqEpoch, s
 
 // CompleteCheckpoint verifies epoch fencing, stores ArtifactsSnapshot, and marks StatusComplete.
 func (c *RemoteNodeControlPlane) CompleteCheckpoint(ctx context.Context, reqEpoch, seq uint64, finalSHA string, artifactsSnap *blob.ObjectMeta) error {
+	return c.CompleteCheckpointWithQCRepros(ctx, reqEpoch, seq, finalSHA, artifactsSnap, nil)
+}
+
+// CompleteCheckpointWithQCRepros verifies epoch fencing, stores ArtifactsSnapshot and optional
+// QCReprosSnapshot, and marks StatusComplete.
+func (c *RemoteNodeControlPlane) CompleteCheckpointWithQCRepros(ctx context.Context, reqEpoch, seq uint64, finalSHA string, artifactsSnap, qcReprosSnap *blob.ObjectMeta) error {
 	if err := checkCtx(ctx); err != nil {
 		return err
 	}
 	if !c.refDomain().ValidRevision(finalSHA) {
 		return fmt.Errorf("%w: final_sha %q", ErrInvalidRevision, finalSHA)
 	}
-	if artifactsSnap != nil {
-		if err := blob.ValidateKey(artifactsSnap.Key); err != nil {
+	for _, snap := range []*blob.ObjectMeta{artifactsSnap, qcReprosSnap} {
+		if snap == nil {
+			continue
+		}
+		if err := blob.ValidateKey(snap.Key); err != nil {
 			return err
 		}
-		if !blob.IsValidSHA256Hex(artifactsSnap.SHA256) {
-			return fmt.Errorf("%w: invalid snapshot sha256 %q", blob.ErrDigestMismatch, artifactsSnap.SHA256)
+		if !blob.IsValidSHA256Hex(snap.SHA256) {
+			return fmt.Errorf("%w: invalid snapshot sha256 %q", blob.ErrDigestMismatch, snap.SHA256)
 		}
 	}
 	resp, err := c.stub.CompleteCheckpoint(ensureCtx(ctx), &CompleteCheckpointReq{
@@ -264,6 +273,7 @@ func (c *RemoteNodeControlPlane) CompleteCheckpoint(ctx context.Context, reqEpoc
 		Seq:               seq,
 		FinalSHA:          finalSHA,
 		ArtifactsSnapshot: artifactsSnap,
+		QCReprosSnapshot:  qcReprosSnap,
 	})
 	if err != nil {
 		return err

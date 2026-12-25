@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 
+	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	nibcheckpoint "github.com/lonegunmanb/sofa/nib/checkpoint"
 	"github.com/lonegunmanb/sofa/nib/redact"
@@ -102,6 +103,13 @@ func NewScrubbingNodeControlPlane(cp NodeControlPlane, r *redact.Redactor) NodeC
 
 func (c *scrubbingNodeControlPlane) PostBoardMessage(ctx context.Context, text string) (BoardPostResult, error) {
 	return c.NodeControlPlane.PostBoardMessage(ctx, c.redactor.Scrub(text))
+}
+
+func (c *scrubbingNodeControlPlane) CompleteCheckpointWithQCRepros(ctx context.Context, reqEpoch, seq uint64, finalSHA string, artifactsSnap, qcReprosSnap *blob.ObjectMeta) error {
+	if ext, ok := c.NodeControlPlane.(checkpoint.QCReprosCheckpointStore); ok {
+		return ext.CompleteCheckpointWithQCRepros(ctx, reqEpoch, seq, finalSHA, artifactsSnap, qcReprosSnap)
+	}
+	return c.CompleteCheckpoint(ctx, reqEpoch, seq, finalSHA, artifactsSnap)
 }
 
 func (c *scrubbingNodeControlPlane) MarkCheckpointGatekeeperVerified(ctx context.Context, epoch, seq uint64, sha, treeSHA string) error {

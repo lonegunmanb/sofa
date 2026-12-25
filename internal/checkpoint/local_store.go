@@ -279,18 +279,27 @@ func (s *LocalNodeStateStore) AppendFinalSHA(ctx context.Context, reqEpoch, seq 
 
 // CompleteCheckpoint verifies reqEpoch == currentEpoch, stores ArtifactsSnapshot, and marks StatusComplete.
 func (s *LocalNodeStateStore) CompleteCheckpoint(ctx context.Context, reqEpoch, seq uint64, finalSHA string, artifactsSnap *blob.ObjectMeta) error {
+	return s.CompleteCheckpointWithQCRepros(ctx, reqEpoch, seq, finalSHA, artifactsSnap, nil)
+}
+
+// CompleteCheckpointWithQCRepros verifies reqEpoch == currentEpoch, stores ArtifactsSnapshot and
+// optional QCReprosSnapshot, and marks StatusComplete.
+func (s *LocalNodeStateStore) CompleteCheckpointWithQCRepros(ctx context.Context, reqEpoch, seq uint64, finalSHA string, artifactsSnap, qcReprosSnap *blob.ObjectMeta) error {
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
 	if !git.IsValidCommitSHA(finalSHA) {
 		return fmt.Errorf("%w: final_sha %q", git.ErrInvalidBaseSHA, finalSHA)
 	}
-	if artifactsSnap != nil {
-		if err := blob.ValidateKey(artifactsSnap.Key); err != nil {
+	for _, snap := range []*blob.ObjectMeta{artifactsSnap, qcReprosSnap} {
+		if snap == nil {
+			continue
+		}
+		if err := blob.ValidateKey(snap.Key); err != nil {
 			return err
 		}
-		if !blob.IsValidSHA256Hex(artifactsSnap.SHA256) {
-			return fmt.Errorf("%w: invalid snapshot sha256 %q", blob.ErrDigestMismatch, artifactsSnap.SHA256)
+		if !blob.IsValidSHA256Hex(snap.SHA256) {
+			return fmt.Errorf("%w: invalid snapshot sha256 %q", blob.ErrDigestMismatch, snap.SHA256)
 		}
 	}
 
@@ -317,6 +326,7 @@ func (s *LocalNodeStateStore) CompleteCheckpoint(ctx context.Context, reqEpoch, 
 	nextRecords := cloneRecordSlice(s.records)
 	nextRecords[idx].FinalSHA = finalSHA
 	nextRecords[idx].ArtifactsSnapshot = cloneObjectMeta(artifactsSnap)
+	nextRecords[idx].QCReprosSnapshot = cloneObjectMeta(qcReprosSnap)
 	nextRecords[idx].Status = StatusComplete
 	if err := persistStoreState(s.statePath, persistedState{
 		Epoch:              s.epoch,
@@ -400,14 +410,16 @@ func validateImportedCheckpoint(rec CheckpointRecord) error {
 	if !git.IsValidCommitSHA(rec.FinalSHA) {
 		return fmt.Errorf("%w: imported checkpoint final_sha %q", git.ErrInvalidBaseSHA, rec.FinalSHA)
 	}
-	if rec.ArtifactsSnapshot == nil {
-		return nil
-	}
-	if err := blob.ValidateKey(rec.ArtifactsSnapshot.Key); err != nil {
-		return err
-	}
-	if !blob.IsValidSHA256Hex(rec.ArtifactsSnapshot.SHA256) {
-		return fmt.Errorf("%w: invalid imported snapshot sha256 %q", blob.ErrDigestMismatch, rec.ArtifactsSnapshot.SHA256)
+	for _, snap := range []*blob.ObjectMeta{rec.ArtifactsSnapshot, rec.QCReprosSnapshot} {
+		if snap == nil {
+			continue
+		}
+		if err := blob.ValidateKey(snap.Key); err != nil {
+			return err
+		}
+		if !blob.IsValidSHA256Hex(snap.SHA256) {
+			return fmt.Errorf("%w: invalid imported snapshot sha256 %q", blob.ErrDigestMismatch, snap.SHA256)
+		}
 	}
 	return nil
 }
