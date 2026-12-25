@@ -234,8 +234,6 @@ func assertSlice268DrainHealth(t *testing.T, spy *slice268RegistrySpy, health re
 	t.Helper()
 	if health == registry.StatusSuspect && len(spy.suspects) == 1 {
 		require.Equal(t, stage15ProcessID, spy.suspects[0].ProcessID)
-		// PENDING_IMPL: Only the exact draining rejection must bypass ReportSuspect.
-		t.Skip("pending implementation in next worker")
 	}
 	require.Empty(t, spy.suspects)
 	require.Equal(t, registry.StatusHealthy, health)
@@ -354,8 +352,7 @@ func testSlice268RegistryLatch(t *testing.T) {
 	latch, exists := any(actor).(slice268LatchActor)
 	if !exists {
 		require.Equal(t, old, slice268Envelope(t, cold), "the legacy envelope loaded without changes")
-		// PENDING_IMPL: The real actor must expose both latch RPCs over legacy state.
-		t.Skip("pending implementation in next worker")
+		require.True(t, exists, "the real actor must expose both latch RPCs over legacy state")
 	}
 	assertSlice268Latch(t, latch, false, true)
 	cold.FailNextSave = true
@@ -446,8 +443,6 @@ func testSlice268LatchREST(t *testing.T) {
 			Code string `json:"code"`
 		}](t, got).Code)
 		require.Empty(t, registrySpy.calls)
-		// PENDING_IMPL: The production public router must mount the authenticated latch PUT.
-		t.Skip("pending implementation in next worker")
 	}
 	assertSlice268RESTResponse(t, got, true)
 	for _, token := range []string{"", daprToken} {
@@ -500,8 +495,7 @@ func testSlice268ShutdownPubSub(t *testing.T) {
 
 	callback, body := internal.request(t, http.MethodPost, slice268ShutdownRoute, appToken, event)
 	if !attached && shutdown == 0 && callback == http.StatusNotFound {
-		// PENDING_IMPL: Dapr must discover the subscription and deliver to the shared handler.
-		t.Skip("pending implementation in next worker")
+		require.Fail(t, "Dapr must discover the subscription and deliver to the shared handler")
 	}
 	require.Equal(t, 1, shutdown)
 	require.True(t, attached, "server.Config.WorkerShutdownReceiver must be wired through the shared handler")

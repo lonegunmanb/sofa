@@ -37,9 +37,9 @@ type RegistryClient interface {
 
 // ShutdownRegistryClient is the Stage 16 extension of RegistryClient covering
 // graceful worker shutdown and the persisted AutoResumeBlocked latch. It is
-// kept as a separate interface so existing RegistryClient implementations
-// (notably generated ProcessRegistryActor test doubles) remain source-compatible
-// until the generated actor exposes these RPCs.
+// kept as a separate interface so existing lightweight RegistryClient test
+// doubles remain source-compatible; the generated ProcessRegistryActor and
+// DaprRegistryClient both implement these RPCs.
 type ShutdownRegistryClient interface {
 	RegistryClient
 	ArchiveShutdownWorker(ctx context.Context, req *registry.ArchiveShutdownWorkerReq) (*registry.ArchiveShutdownWorkerResp, error)

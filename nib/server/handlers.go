@@ -894,6 +894,46 @@ func writeRegistryError(w http.ResponseWriter, err error) {
 	}
 }
 
+type autoResumeBlocker interface {
+	SetAutoResumeBlocked(context.Context, *registry.SetAutoResumeBlockedReq) (*registry.SetAutoResumeBlockedResp, error)
+}
+
+func (s *Server) handleSetAutoResumeBlocked(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRegistryClient(w) {
+		return
+	}
+	// An omitted or null boolean must never be interpreted as an explicit
+	// resume request, so decode into *bool and reject anything that is not
+	// exactly one JSON object carrying a non-null boolean.
+	var payload struct {
+		Blocked *bool  `json:"blocked"`
+		Reason  string `json:"reason,omitempty"`
+	}
+	if !decodeSingleJSONObject(w, r, &payload, maxJSONBodyBytes) {
+		return
+	}
+	if payload.Blocked == nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_INPUT", "blocked boolean is required")
+		return
+	}
+	req := registry.SetAutoResumeBlockedReq{Blocked: *payload.Blocked, Reason: payload.Reason}
+	client, ok := s.cfg.Registry.(autoResumeBlocker)
+	if !ok {
+		writeAPIError(w, http.StatusServiceUnavailable, "REGISTRY_SERVICE_UNAVAILABLE", "registry client does not support auto-resume block")
+		return
+	}
+	resp, err := client.SetAutoResumeBlocked(r.Context(), &req)
+	if err != nil {
+		writeAPIError(w, http.StatusBadGateway, "REGISTRY_SERVICE_ERROR", err.Error())
+		return
+	}
+	if resp == nil {
+		writeAPIError(w, http.StatusBadGateway, "REGISTRY_SERVICE_ERROR", "registry actor returned no response")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"blocked": resp.Blocked})
+}
+
 func (s *Server) handleListDecisions(w http.ResponseWriter, r *http.Request) {
 	if _, ok := parseRequestQuery(w, r); !ok {
 		return
@@ -1182,6 +1222,26 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any, limit int64
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "INVALID_INPUT", "invalid JSON body")
+		return false
+	}
+	return true
+}
+
+// decodeSingleJSONObject decodes exactly one JSON value and rejects trailing
+// non-whitespace tokens, unlike decodeJSONBody which stops after the first value.
+func decodeSingleJSONObject(w http.ResponseWriter, r *http.Request, dst any, limit int64) bool {
+	if r.Body == nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_INPUT", "request body is required")
+		return false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_INPUT", "invalid JSON body")
+		return false
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_INPUT", "request body must be a single JSON object")
 		return false
 	}
 	return true

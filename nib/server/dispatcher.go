@@ -10,6 +10,9 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc/status"
+
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/model"
@@ -1161,7 +1164,13 @@ func (d *Dispatcher) handleStartFailure(
 	startResp *worker.StartTaskResp,
 ) (bool, error) {
 	failure := describeStartFailure(startErr, startResp)
-	suspectErr := d.reportSuspect(ctx, claimResp.ProcessID, failure)
+	// A draining worker that rejects a launch with 503 WORKER_DRAINING is
+	// expected to refuse dispatch; marking it SUSPECT would prematurely
+	// quarantine a healthy worker mid-evacuation. Still roll back and rotate.
+	var suspectErr error
+	if !isWorkerDrainingFailure(startErr) {
+		suspectErr = d.reportSuspect(ctx, claimResp.ProcessID, failure)
+	}
 	rollbackErr := d.rollbackLaunch(ctx, snap.taskID, claimResp.LeaseID, claimReq.LeaseKey, claimResp.ProcessID, claimResp.AppID, "start_task failed: "+failure)
 	releaseErr := d.releaseLease(ctx, claimResp.LeaseID, claimReq.LeaseKey)
 	d.rotateClaim(snap.taskID, d.interval())
@@ -1276,6 +1285,64 @@ func describeBindFailure(err error, resp *task.BindLeaseResp) error {
 		reason = resp.Reason
 	}
 	return errors.New("nib server: dispatcher BindLease: " + reason)
+}
+
+// isWorkerDrainingFailure recognizes only an HTTP 503 rejection whose JSON
+// body code is exactly WORKER_DRAINING, read from Dapr's truncated ErrorInfo
+// metadata. Substring matches against status text or message fields never count.
+func isWorkerDrainingFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	st, ok := status.FromError(err)
+	if !ok {
+		return false
+	}
+	for _, detail := range st.Details() {
+		info, ok := detail.(*errdetails.ErrorInfo)
+		if !ok || info.Metadata["http.code"] != "503" {
+			continue
+		}
+		if errorBodyCodeIs(info.Metadata["http.error_message"], "WORKER_DRAINING") {
+			return true
+		}
+	}
+	return false
+}
+
+func errorBodyCodeIs(body, code string) bool {
+	var parsed struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal([]byte(body), &parsed); err == nil {
+		return parsed.Code == code
+	}
+	// Dapr truncates error_message to 63 bytes, so the body may end mid-value.
+	// Walk only top-level fields instead of matching a bare code fragment.
+	dec := json.NewDecoder(strings.NewReader(body))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return false
+	}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return false
+		}
+		var value any
+		if err := dec.Decode(&value); err != nil {
+			return false
+		}
+		if key == "code" {
+			valueStr, ok := value.(string)
+			return ok && valueStr == code
+		}
+	}
+	return false
 }
 
 func describeStartFailure(err error, resp *worker.StartTaskResp) string {
