@@ -1,12 +1,20 @@
 package server_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"os/exec"
+	"os/signal"
+	"runtime"
 	"testing"
 	"time"
 
@@ -76,7 +84,7 @@ type stage16MigrationRig struct {
 	oldStarts, newStarts          chan executor.AssignedTask
 }
 
-func newStage16MigrationRig(t *testing.T) *stage16MigrationRig {
+func newStage16MigrationRig(t *testing.T, inProcess bool) *stage16MigrationRig {
 	t.Helper()
 	clock := newStage15Clock()
 	router := newStage15TaskRouter(clock.Now)
@@ -99,7 +107,9 @@ func newStage16MigrationRig(t *testing.T) *stage16MigrationRig {
 	var err error
 	f.store, err = blob.NewLocalStore(t.TempDir())
 	require.NoError(t, err)
-	f.w = f.register(t, stage16Old, 1, &stage15ChaosExec{fn: f.executeOld})
+	if inProcess {
+		f.w = f.register(t, stage16Old, 1, &stage15ChaosExec{fn: f.executeOld})
+	}
 	f.srv, f.disp = f.newServer(t)
 	return f
 }
@@ -195,6 +205,7 @@ func stage16Deliver(t *testing.T, srv *server.Server, event registry.WorkerShutd
 func TestStage16EvacuationChaos(t *testing.T) {
 	t.Run("multi_worker_server_restart", testStage16HotMigration)
 	t.Run("single_worker_restart", testStage16SingleWorker)
+	t.Run("double_signal_forced_exit", testStage16ForcedExit)
 	t.Run("crash_mid_drain", testStage16Crash)
 }
 
@@ -236,7 +247,7 @@ func (f *stage16MigrationRig) requireProcess(t *testing.T, id string) registry.P
 	return registry.ProcessRecord{}
 }
 
-func (f *stage16MigrationRig) begin(t *testing.T, a executor.AssignedTask, reorder bool) (registry.WorkerShutdownEvent, <-chan error, context.CancelFunc) {
+func (f *stage16MigrationRig) begin(t *testing.T, a executor.AssignedTask, reorder bool) (registry.WorkerShutdownEvent, <-chan error) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
@@ -259,7 +270,7 @@ func (f *stage16MigrationRig) begin(t *testing.T, a executor.AssignedTask, reord
 	require.Contains(t, proc.Taints, registry.TaintShuttingDown)
 	require.Equal(t, 1, proc.ActiveSlots)
 	f.requireLease(t, a.LeaseID)
-	return req, done, cancel
+	return req, done
 }
 
 func (f *stage16MigrationRig) finish(t *testing.T, a executor.AssignedTask, req registry.WorkerShutdownEvent, done <-chan error) (registry.WorkerShutdownEvent, *task.GetTaskResp) {
@@ -309,7 +320,7 @@ func (f *stage16MigrationRig) checkReplacement(t *testing.T, old, next executor.
 		defer r.Close()
 		raw, err := io.ReadAll(r)
 		require.NoError(t, err)
-		require.NotEmpty(t, raw)
+		require.JSONEq(t, stage16Checkpoint, string(raw))
 	}
 }
 
@@ -322,12 +333,12 @@ func (f *stage16MigrationRig) runDispatcher(t *testing.T, d *server.Dispatcher) 
 }
 
 func testStage16HotMigration(t *testing.T) {
-	f := newStage16MigrationRig(t)
+	f := newStage16MigrationRig(t, true)
 	a := f.start(t, stage16Task, f.oldStarts)
 	f.replacement(t)
 	sibling := f.start(t, stage16Sibling, f.newStarts)
 	siblingLease := f.requireLease(t, sibling.LeaseID)
-	req, done, _ := f.begin(t, a, true)
+	req, done := f.begin(t, a, true)
 	completed, paused := f.finish(t, a, req, done)
 	require.NoError(t, f.srv.Stop(t.Context()))
 	restarted, d := f.newServer(t)
@@ -353,9 +364,9 @@ func testStage16HotMigration(t *testing.T) {
 }
 
 func testStage16SingleWorker(t *testing.T) {
-	f := newStage16MigrationRig(t)
+	f := newStage16MigrationRig(t, true)
 	a := f.start(t, stage16Task, f.oldStarts)
-	req, done, _ := f.begin(t, a, false)
+	req, done := f.begin(t, a, false)
 	completed, paused := f.finish(t, a, req, done)
 	stage16Deliver(t, f.srv, completed, common.SubscriptionResponseStatusSuccess)
 	require.NoError(t, f.disp.Step(t.Context()))
@@ -379,15 +390,20 @@ func testStage16SingleWorker(t *testing.T) {
 	require.Empty(t, f.newStarts)
 }
 
+func testStage16ForcedExit(t *testing.T) {
+	f, child, a := stage16ProcessDraining(t)
+	child.interrupt(t)
+	require.NoError(t, stage16Await(t, child.done, "forced worker exit"))
+	require.Empty(t, f.events, "second signal cannot publish shutdown_completed")
+	f.requireLease(t, a.LeaseID)
+}
+
 func testStage16Crash(t *testing.T) {
-	f := newStage16MigrationRig(t)
-	a := f.start(t, stage16Task, f.oldStarts)
-	_, done, force := f.begin(t, a, false)
+	f, child, a := stage16ProcessDraining(t)
+	require.NoError(t, child.cmd.Process.Kill())
+	require.Error(t, stage16Await(t, child.done, "worker process killed mid-drain"))
 	f.invoker.Register(stage16Old, nil)
-	force()
-	require.ErrorIs(t, stage16Await(t, done, "worker shutdown interruption"), context.Canceled)
-	f.w.Stop()
-	require.Empty(t, f.events)
+	require.Empty(t, f.events, "a killed worker cannot publish shutdown_completed")
 	f.requireLease(t, a.LeaseID)
 	f.advance(20 * time.Second)
 	f.replacement(t)
@@ -415,4 +431,239 @@ func testStage16Crash(t *testing.T) {
 	next := stage16Await(t, f.newStarts, "replacement execution after liveness failure")
 	f.checkReplacement(t, a, next, nil)
 	require.Empty(t, f.events)
+}
+
+const stage16ParentURL = "NIB_STAGE16_TEST_PARENT_URL"
+
+type stage16Process struct {
+	cmd      *exec.Cmd
+	done     <-chan error
+	callback string
+}
+
+func (p stage16Process) interrupt(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		require.NoError(t, p.cmd.Process.Signal(os.Interrupt))
+		return
+	}
+	// Windows cannot deliver Interrupt to another process through os.Process.
+	_, err := stage16RPC[struct{}](t.Context(), p.callback, "/interrupt", struct{}{})
+	require.NoError(t, err)
+}
+
+func stage16ProcessDraining(t *testing.T) (*stage16MigrationRig, stage16Process, executor.AssignedTask) {
+	t.Helper()
+	f := newStage16MigrationRig(t, false)
+	parent := httptest.NewServer(f.childRPC())
+	t.Cleanup(parent.Close)
+	child := stage16Spawn(t, parent.URL)
+	callback, err := url.Parse(child.callback)
+	require.NoError(t, err)
+	f.invoker.Register(stage16Old, httputil.NewSingleHostReverseProxy(callback))
+	a := f.start(t, stage16Task, f.oldStarts)
+	child.interrupt(t)
+	requested := stage16Await(t, f.events, "subprocess shutdown_requested")
+	require.Equal(t, registry.WorkerShutdownEventRequested, requested.Kind)
+	require.Equal(t, stage16Old, requested.ProcessID)
+	require.Equal(t, []registry.ShutdownTaskRef{{TaskID: a.TaskID, Generation: a.Generation, Attempt: a.Attempt, LeaseID: a.LeaseID, LeaseKey: a.LeaseKey}}, requested.ActiveTasks)
+	stage16Deliver(t, f.srv, requested, common.SubscriptionResponseStatusSuccess)
+	stage16Await(t, f.pause, "subprocess handoff held before checkpoint")
+	process := f.requireProcess(t, stage16Old)
+	require.Contains(t, process.Taints, registry.TaintShuttingDown)
+	require.Equal(t, 1, process.ActiveSlots)
+	require.Equal(t, model.TaskStatusRunning, f.get(t, a.TaskID).Status)
+	f.requireLease(t, a.LeaseID)
+	return f, child, a
+}
+
+func stage16Spawn(t *testing.T, parent string) stage16Process {
+	t.Helper()
+	self, err := os.Executable()
+	require.NoError(t, err)
+	cmd := exec.CommandContext(t.Context(), self, "-test.run=^TestStage16WorkerSubprocess$")
+	cmd.Env = append(os.Environ(), stage16ParentURL+"="+parent)
+	cmd.Stderr = os.Stderr
+	stdout, err := cmd.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	done, ready := make(chan error, 1), make(chan string, 1)
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		scan := bufio.NewScanner(stdout)
+		if scan.Scan() {
+			ready <- scan.Text()
+		}
+		_, _ = io.Copy(os.Stderr, stdout)
+		done <- cmd.Wait()
+	}()
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		stage16Await(t, exited, "worker subprocess reaped")
+	})
+	select {
+	case addr := <-ready:
+		require.Contains(t, addr, "http://127.0.0.1:")
+		return stage16Process{cmd: cmd, done: done, callback: addr}
+	case err := <-done:
+		t.Fatalf("worker subprocess exited before opening its callback: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for worker subprocess callback")
+	}
+	return stage16Process{}
+}
+
+// Only the transport is substituted: callback requests go to the real registry
+// and task actors in the parent, and dispatch goes to the real worker in the child.
+func (f *stage16MigrationRig) childRPC() http.Handler {
+	mux := http.NewServeMux()
+	stage16RPCHandler(mux, "/register", f.regActor.RegisterProcess)
+	stage16RPCHandler(mux, "/heartbeat", f.regActor.Heartbeat)
+	stage16RPCHandler(mux, "/bind", f.router.BindLease)
+	stage16RPCHandler(mux, "/start", f.router.StartExecution)
+	stage16RPCHandler(mux, "/get", f.router.GetTask)
+	stage16RPCHandler(mux, "/event", func(ctx context.Context, req *registry.WorkerShutdownEvent) (*struct{}, error) {
+		return &struct{}{}, f.events.PublishShutdownEvent(ctx, *req)
+	})
+	stage16RPCHandler(mux, "/execute", func(_ context.Context, req *executor.AssignedTask) (*struct{}, error) {
+		f.oldStarts <- *req
+		return &struct{}{}, nil
+	})
+	stage16RPCHandler(mux, "/pause", func(_ context.Context, _ *struct{}) (*struct{}, error) {
+		f.pause <- struct{}{}
+		return &struct{}{}, nil
+	})
+	return mux
+}
+
+func stage16RPCHandler[Req, Resp any](mux *http.ServeMux, path string, call func(context.Context, *Req) (*Resp, error)) {
+	mux.HandleFunc("POST "+path, func(w http.ResponseWriter, r *http.Request) {
+		var req Req
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		resp, err := call(r.Context(), &req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	})
+}
+
+func stage16RPC[Resp any](ctx context.Context, base, path string, in any) (*Resp, error) {
+	raw, err := json.Marshal(in)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+path, bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("%s: %s: %s", path, resp.Status, body)
+	}
+	var parsed Resp
+	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+		return nil, err
+	}
+	return &parsed, nil
+}
+
+type stage16ChildBoundary struct {
+	worker.RegistryClient
+	worker.TaskClient
+	url        string
+	registered chan struct{}
+}
+
+func (c stage16ChildBoundary) RegisterProcess(ctx context.Context, req *registry.RegisterProcessReq) (*registry.RegisterProcessResp, error) {
+	resp, err := stage16RPC[registry.RegisterProcessResp](ctx, c.url, "/register", req)
+	if err == nil {
+		select {
+		case c.registered <- struct{}{}:
+		default:
+		}
+	}
+	return resp, err
+}
+func (c stage16ChildBoundary) Heartbeat(ctx context.Context, req *registry.HeartbeatReq) (*registry.HeartbeatResp, error) {
+	return stage16RPC[registry.HeartbeatResp](ctx, c.url, "/heartbeat", req)
+}
+func (c stage16ChildBoundary) BindLease(ctx context.Context, req *task.BindLeaseReq) (*task.BindLeaseResp, error) {
+	return stage16RPC[task.BindLeaseResp](ctx, c.url, "/bind", req)
+}
+func (c stage16ChildBoundary) StartExecution(ctx context.Context, req *task.StartExecutionReq) (*task.StartExecutionResp, error) {
+	return stage16RPC[task.StartExecutionResp](ctx, c.url, "/start", req)
+}
+func (c stage16ChildBoundary) GetTask(ctx context.Context, req *task.GetTaskReq) (*task.GetTaskResp, error) {
+	return stage16RPC[task.GetTaskResp](ctx, c.url, "/get", req)
+}
+func (c stage16ChildBoundary) PublishShutdownEvent(ctx context.Context, ev registry.WorkerShutdownEvent) error {
+	_, err := stage16RPC[struct{}](ctx, c.url, "/event", ev)
+	return err
+}
+func (c stage16ChildBoundary) execute(ctx context.Context, a executor.AssignedTask, rt executor.Runtime) (executor.Outcome, error) {
+	if _, err := stage16RPC[struct{}](ctx, c.url, "/execute", a); err != nil {
+		return executor.Outcome{}, err
+	}
+	select {
+	case <-ctx.Done():
+		return executor.Outcome{}, ctx.Err()
+	case <-rt.PauseRequested():
+	}
+	if _, err := stage16RPC[struct{}](ctx, c.url, "/pause", struct{}{}); err != nil {
+		return executor.Outcome{}, err
+	}
+	<-ctx.Done() // Keep the checkpoint pending until forced exit or SIGKILL.
+	return executor.Outcome{}, ctx.Err()
+}
+
+func TestStage16WorkerSubprocess(t *testing.T) {
+	parent, ok := os.LookupEnv(stage16ParentURL)
+	if !ok {
+		return
+	} // The parent scenarios launch this fixture explicitly.
+	c := stage16ChildBoundary{url: parent, registered: make(chan struct{}, 1)}
+	ex := executor.NewBuiltinExecutor()
+	require.NoError(t, ex.Register("chaos.exec", &stage15ChaosExec{fn: c.execute}))
+	w, err := worker.NewTaskWorker(worker.Options{ProcessID: stage16Old, AppID: stage16Old,
+		Capacity: stage15Capacity(1), Executors: ex, Registry: c, Tasks: c, ShutdownPublisher: c})
+	require.NoError(t, err)
+	forceCtx, force := context.WithCancel(t.Context())
+	defer force()
+	interrupts := make(chan os.Signal, 2)
+	signal.Notify(interrupts, os.Interrupt)
+	defer signal.Stop(interrupts)
+	callbacks := http.NewServeMux()
+	callbacks.Handle("/", w.MuxWithAppToken(stage15WorkerToken))
+	stage16RPCHandler(callbacks, "/interrupt", func(_ context.Context, _ *struct{}) (*struct{}, error) {
+		interrupts <- os.Interrupt
+		return &struct{}{}, nil
+	})
+	endpoint := httptest.NewServer(callbacks)
+	defer endpoint.Close()
+	workerCtx, stop := context.WithCancel(t.Context())
+	workerDone := make(chan error, 1)
+	go func() { workerDone <- w.Start(workerCtx) }()
+	defer func() {
+		stop() // Stop the held worker callback before closing the listener.
+		require.NoError(t, stage16Await(t, workerDone, "worker heartbeat loop stopped"))
+	}()
+	stage16Await(t, c.registered, "worker registration")
+	fmt.Fprintln(os.Stdout, endpoint.URL)
+	<-interrupts
+	drained := make(chan error, 1)
+	go func() { drained <- w.BeginGracefulShutdown(forceCtx) }()
+	<-interrupts
+	force()
+	require.ErrorIs(t, stage16Await(t, drained, "forced shutdown result"), context.Canceled)
 }

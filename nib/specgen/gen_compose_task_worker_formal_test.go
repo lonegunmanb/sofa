@@ -3,6 +3,7 @@
 package specgen_test
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 
@@ -151,8 +152,8 @@ func TestFormalTaskWorkerCluster_CompletedDedupNegativeControl(t *testing.T) {
 }
 
 func TestFormalTaskWorkerCluster_DrainingMigrationNegativeControl(t *testing.T) {
-	root := requireSpecgenFormalPrereqs(t)
 	tla, cfg := renderTaskWorkerFormalModel(t)
+	root := requireSpecgenFormalPrereqs(t)
 	// Run the fixture's existing production model before gating the extension so this test
 	// still proves that parsing, code generation, and TLC wiring are valid today.
 	result := runSpecgenFormalModel(t, root, "TaskWorkerCluster", tla, cfg)
@@ -163,7 +164,132 @@ func TestFormalTaskWorkerCluster_DrainingMigrationNegativeControl(t *testing.T) 
 	if !strings.Contains(string(tla), "worker_draining") {
 		t.Skip("pending implementation in next worker")
 	}
-	if !strings.Contains(string(tla), "WorkerBeginShutdown") || !strings.Contains(string(tla), "ClusterInv_NoNewReserveWhileDraining") {
-		t.Fatalf("draining model is missing the pause-and-release safety actions/invariant:\n%s", tla)
+	const stage16Budget = 200000
+	if result.DistinctStates < 1 || result.DistinctStates > stage16Budget {
+		t.Fatalf("Stage 16 TaskWorkerCluster explored %d states; want 1..%d", result.DistinctStates, stage16Budget)
+	}
+	t.Run("busy_drain_checkpoint_pause_release", func(t *testing.T) {
+		testTaskWorkerDrainWitness(t, root, string(tla))
+	})
+	t.Run("in_flight_start_after_drain_entry", func(t *testing.T) {
+		testTaskWorkerDrainMutant(t, root, string(tla), cfg)
+	})
+}
+
+// The witness schedules original actions and constrains their inputs. The
+// unmodified production model and cfg are evaluated independently above.
+const taskWorkerDrainWitnessSchedule = `
+VARIABLE stage16Step
+Stage16WitnessInit == Init /\ stage16Step = 0
+Stage16WitnessStep ==
+    \/ /\ stage16Step = 0 /\ TaskBindAndDispatch("p1") /\ stage16Step' = 1
+    \/ /\ stage16Step = 1 /\ WorkerAcceptStartTask("a1", "p1") /\ stage16Step' = 2
+    \/ /\ stage16Step = 2 /\ WorkerEmitStartExecution("a1", "p1") /\ stage16Step' = 3
+    \/ /\ stage16Step = 3 /\ TaskHandleStartExecution("a1") /\ stage16Step' = 4
+    \/ /\ stage16Step = 4 /\ task_status = "RUNNING" /\ active_attempt = "a1"
+       /\ worker_active = {[attempt |-> "a1", proc |-> "p1"]}
+       /\ WorkerBeginShutdown /\ worker_draining' /\ stage16Step' = 5
+    \/ /\ stage16Step = 5 /\ ~graceful_pause_pending
+       /\ ControllerRequestGracefulPause /\ UNCHANGED stage16Step
+    \/ /\ stage16Step = 5 /\ WorkerHandlePauseTask("a1", "p1") /\ stage16Step' = 6
+    \/ /\ stage16Step = 6 /\ TaskHandlePauseCheckpoint("a1", "p1")
+       /\ PauseCheckpointAckPkt("a1", "p1") \in rpc_inflight'
+       /\ active_attempt' = "a1" /\ Cardinality(worker_active') = 1 /\ stage16Step' = 7
+    \/ /\ stage16Step = 7 /\ WorkerCompletePauseHandoff("a1", "p1") /\ stage16Step' = 8
+    \/ /\ stage16Step = 8 /\ TaskPauseAfterHandoff("a1")
+       /\ pending_releases' = {"a1"} /\ task_status' = "PAUSING" /\ stage16Step' = 9
+    \/ /\ stage16Step = 9 /\ TaskConfirmRelease("a1") /\ stage16Step' = 10
+Stage16WitnessNext == Next /\ Stage16WitnessStep
+Stage16WitnessSpec == Stage16WitnessInit /\ [][Stage16WitnessNext]_<<vars, stage16Step>>
+`
+
+func testTaskWorkerDrainWitness(t *testing.T, root, model string) {
+	t.Helper()
+	const witness = "Stage16BusyDrainReleased"
+	end := strings.LastIndex(model, "====")
+	if end < 0 {
+		t.Fatal("missing TaskWorkerCluster module terminator")
+	}
+	module := injectTaskWorkerInvariant(t, model[:end]+taskWorkerDrainWitnessSchedule+model[end:], witness, `
+        /\ stage16Step = 10
+        /\ worker_draining
+        /\ task_status = "PAUSED"
+        /\ active_attempt = NONE
+        /\ bound_process = NONE
+        /\ pending_releases = {}
+        /\ Cardinality(worker_active) = 0`)
+	cfg := []byte("SPECIFICATION Stage16WitnessSpec\nINVARIANTS\n  TypeOK\n  " + witness + "\nCHECK_DEADLOCK FALSE\n")
+	result := runSpecgenFormalModel(t, root, "TaskWorkerCluster", module, cfg)
+	trace := taskWorkerDrainTrace(t, result.ExitCode, result.Stdout+result.Stderr, witness)
+	taskWorkerDrainTraceOrder(t, trace,
+		`(?m)stage16Step = 5$`, `(?m)stage16Step = 7$`, `(?m)stage16Step = 9$`, `(?m)stage16Step = 10$`)
+}
+
+func testTaskWorkerDrainMutant(t *testing.T, root, model string, cfg []byte) {
+	t.Helper()
+	const invariant = "ClusterInv_NoNewReserveWhileDraining"
+	invariants, _, _ := strings.Cut(string(cfg), "PROPERTIES")
+	if !regexp.MustCompile(`(?m)^[ \t]*` + invariant + `[ \t]*$`).MatchString(invariants) {
+		t.Fatalf("production cfg does not check %s:\n%s", invariant, cfg)
+	}
+	mutant := taskWorkerRemoveDrainGuard(t, model)
+	result := runSpecgenFormalModel(t, root, "TaskWorkerCluster", mutant, cfg)
+	trace := taskWorkerDrainTrace(t, result.ExitCode, result.Stdout+result.Stderr, invariant)
+	actions := regexp.MustCompile(`(?m)^State [0-9]+:[ \t]*<?([[:alnum:]_]+)`).FindAllStringSubmatchIndex(trace, -1)
+	if len(actions) < 3 {
+		t.Fatalf("expected the dispatch, drain and reserve states:\n%s", trace)
+	}
+	previous, last := actions[len(actions)-2], actions[len(actions)-1]
+	if action := trace[last[2]:last[3]]; action != "WorkerAcceptStartTask" {
+		t.Fatalf("violating action = %s, want WorkerAcceptStartTask:\n%s", action, trace)
+	}
+	before, after := trace[previous[1]:last[0]], trace[last[1]:]
+	taskWorkerDrainTraceOrder(t, trace[:last[0]],
+		`(?m)^State [0-9]+: <?TaskBindAndDispatch`, `(?m)^State [0-9]+: <?WorkerBeginShutdown`)
+	taskWorkerDrainTraceOrder(t, before, `(?m)worker_draining = TRUE$`)
+	if !regexp.MustCompile(`(?ms)rpc_inflight = \{[^}]*"StartTask"`).MatchString(before) {
+		t.Fatalf("the last transition did not consume a StartTask packet sent before reserve:\n%s", trace)
+	}
+	taskWorkerDrainTraceOrder(t, after, `(?m)worker_active = \{[^}]+\}$`)
+}
+
+func taskWorkerRemoveDrainGuard(t *testing.T, model string) []byte {
+	t.Helper()
+	const action = "WorkerAcceptStartTask(a, p) =="
+	start := strings.Index(model, action)
+	if start < 0 {
+		t.Fatalf("missing %s", action)
+	}
+	next := strings.Index(model[start:], "\n\n")
+	if next < 0 {
+		t.Fatalf("missing end of %s", action)
+	}
+	end := start + next
+	block := model[start:end]
+	guard := regexp.MustCompile(`(?m)^([ \t]*/\\[ \t]*)(~worker_draining|worker_draining[ \t]*=[ \t]*FALSE)[ \t]*$`)
+	if hits := guard.FindAllString(block, -1); len(hits) != 1 {
+		t.Fatalf("want exactly one draining admission guard in %s:\n%s", action, block)
+	}
+	return []byte(model[:start] + guard.ReplaceAllString(block, `${1}TRUE`) + model[end:])
+}
+
+func taskWorkerDrainTrace(t *testing.T, exitCode int, out, invariant string) string {
+	t.Helper()
+	_, trace, found := strings.Cut(out, "Invariant "+invariant+" is violated.")
+	if exitCode == 0 || !found {
+		t.Fatalf("expected TLC violation %s (exit=%d):\n%s", invariant, exitCode, out)
+	}
+	return trace
+}
+
+func taskWorkerDrainTraceOrder(t *testing.T, trace string, patterns ...string) {
+	t.Helper()
+	rest := trace
+	for _, pattern := range patterns {
+		at := regexp.MustCompile(pattern).FindStringIndex(rest)
+		if at == nil {
+			t.Fatalf("missing ordered trace match %q:\n%s", pattern, trace)
+		}
+		rest = rest[at[1]:]
 	}
 }
