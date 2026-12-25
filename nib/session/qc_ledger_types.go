@@ -53,6 +53,7 @@ type QCIssue struct {
 	ReproSnippet       string               `json:"repro_snippet,omitempty"`
 	ReproFile          string               `json:"repro_file,omitempty"`
 	OpenedRound        int                  `json:"opened_round,omitempty"`
+	HintUpdateCount    int                  `json:"hint_update_count,omitempty"`
 	NegotiationHistory []QCNegotiationEntry `json:"negotiation_history,omitempty"`
 }
 

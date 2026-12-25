@@ -35,6 +35,7 @@ func TestReviseTriage_OpenedInRoundProjectionAndRules(t *testing.T) {
 			{
 				ID:               "QC-001",
 				OpenedRound:      1,
+				HintUpdateCount:  2,
 				Criterion:        "correctness",
 				Code:             "R1_BUG",
 				Message:          "round 1 finding",
@@ -61,9 +62,10 @@ func TestReviseTriage_OpenedInRoundProjectionAndRules(t *testing.T) {
 		},
 	})
 
-	// Rules must explicitly instruct revise_triage to use opened_in_round >= 2.
+	// Rules must explicitly instruct revise_triage to use opened_in_round >= 2 and hint_update_count >= 1.
 	assert.Contains(t, prompt, "`opened_in_round`")
 	assert.Contains(t, prompt, "`opened_in_round >= 2`")
+	assert.Contains(t, prompt, "`hint_update_count >= 1`")
 	assert.Contains(t, prompt, "goalpost-moving")
 
 	// Extract and parse <untrusted_qc_issues> JSON array to verify exact wire projection.
@@ -78,8 +80,11 @@ func TestReviseTriage_OpenedInRoundProjectionAndRules(t *testing.T) {
 	require.Len(t, decoded, 3)
 
 	assert.Equal(t, float64(1), decoded[0]["opened_in_round"])
+	assert.Equal(t, float64(2), decoded[0]["hint_update_count"])
 	assert.Equal(t, float64(2), decoded[1]["opened_in_round"])
+	assert.NotContains(t, decoded[1], "hint_update_count", "zero HintUpdateCount must be omitted via omitempty")
 	assert.NotContains(t, decoded[2], "opened_in_round", "zero OpenedRound must be omitted via omitempty")
+	assert.NotContains(t, decoded[2], "hint_update_count", "zero HintUpdateCount must be omitted via omitempty")
 }
 
 func TestBuildQCPromptWithPrevSHA_ScopedVerificationMandate(t *testing.T) {

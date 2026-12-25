@@ -230,23 +230,18 @@ func TestBuildReviseTriagePrompt_HardenedRulesContract(t *testing.T) {
 	t.Parallel()
 	prompt := BuildReviseTriagePrompt(sampleReviseTriageInput())
 	clauses := []string{
-		"Inspect each issue's `repro_file_excerpt` (when present) in <untrusted_qc_issues> alongside `repro_snippet` and `repair_hint`",
-		"Always judge the active `repair_hint` and `repro_file_excerpt`, not a broad umbrella `message`.",
-		"Recycled `issue_id` goalpost-moving",
-		"even when QC keeps an existing `issue_id` open across rounds and updates its `repair_hint` or `repro_file`",
-		"do NOT be fooled by a broad Round 1 `message` or recycled `issue_id`",
-		"full-compiler CFG/SSA/interprocedural precision",
-		"`goto`-only labels",
-		"labeled `break`/`continue` multi-loop state merges",
-		"loop backedge multi-iteration fixpoints",
-		"pointer-alias joins across branches",
-		"`defer`/closure side-effect timing",
-		"separate channel-receive guards",
-		"unsigned generic conversions",
-		"aliased mutable package vars",
-		"`//line` physical filename tricks",
-		"Always judge the active `repair_hint` and `repro_file_excerpt`, not a broad umbrella title.",
-		"Apply operator waivers and non-goals by topic/scope as well as by `issue_id`, including across renumbered epochs or umbrella groupings.",
+		"Judge the active `repair_hint` and `repro_file_excerpt`/`repro_snippet` (not broad umbrella titles) strictly through the ordered decision gates below.",
+		"1. TRUE REGRESSION vs. PATCH-DERIVED EDGE SHIFT:",
+		"2. REALISTIC TRIGGER vs. CONTRIVED COUNTEREXAMPLE:",
+		"[Gate 1: Binding Operator Rulings & Hard Scope Limits] -> Immediate `downgrade_to_nit`",
+		"Any issue, topic, or non-goal explicitly waived or downgraded in <operator_board_messages> MUST be `downgrade_to_nit` (applies across renumbered issue_ids and epochs).",
+		"[Gate 2: Trigger Realism & Complexity Proportionality] -> Immediate `downgrade_to_nit`",
+		"the active `repro_snippet` / `repro_file_excerpt` demonstrates a contrived counterexample (as defined above) rather than normal idiomatic usage.",
+		"demanding full compiler dataflow/CFG/SSA/alias/interprocedural precision from a heuristic linter/AST check",
+		"[Gate 3: Anti-Onion-Peeling (Round >= 2 or Recycled Issues)] -> Presumptive `downgrade_to_nit`",
+		"`Current QC round >= 2`, `opened_in_round >= 2`, `hint_update_count >= 1`, OR QC recycled an older `issue_id` whose original failure is fixed while shifting `repair_hint` to a deeper secondary corner case",
+		"[Gate 4: Uphold Real Engineering Risks] -> `keep_blocker`",
+		"[Gate 5: Output Contract]",
 	}
 	for _, clause := range clauses {
 		assert.Contains(t, prompt, clause)

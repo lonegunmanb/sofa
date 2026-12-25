@@ -37,17 +37,13 @@ func TestBuildReviseTriagePrompt_ReproSnippetInspectionAndLinterPragmatism(t *te
 	t.Parallel()
 	prompt := BuildReviseTriagePrompt(sampleReviseTriageInput())
 	clauses := []string{
-		"Inspect each issue's `repro_snippet` in <untrusted_qc_issues>",
-		"realistic, idiomatic code/input trigger or a contrived syntax-gymnastics counterexample",
-		"Static analyzer / linter / AST checker pragmatism",
-		"tagless `switch` condition side effects",
-		"multi-iteration tuple swaps",
-		"escaping closure reassignments",
-		"anonymous interface method-name collisions",
-		"`\".\" + \"exe\"` split-literal concatenation",
-		"runtime filesystem state",
-		"Unless the explicit task requirements or blueprint under review specifically require handling them",
-		"MUST be `downgrade_to_nit` even when QC reproduced them via the CLI",
+		"Judge the active `repair_hint` and `repro_file_excerpt`/`repro_snippet` (not broad umbrella titles)",
+		"A reproducible exit-1 test proves a behavior exists, NOT that it matters.",
+		"adversarial syntax/input gymnastics",
+		"Placeholder/missing repro, OR the active `repro_snippet` / `repro_file_excerpt` demonstrates a contrived counterexample (as defined above) rather than normal idiomatic usage.",
+		"Architectural Overreach:",
+		"demanding full compiler dataflow/CFG/SSA/alias/interprocedural precision from a heuristic linter/AST check",
+		"MUST be `downgrade_to_nit`, even with a working CLI repro.",
 	}
 	for _, clause := range clauses {
 		assert.Contains(t, prompt, clause)

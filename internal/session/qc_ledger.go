@@ -293,6 +293,7 @@ func (l *QCLedger) UpdateIssueHintWithReproFile(id, repairHint, reproFile string
 		)
 	}
 	l.history[idx].RepairHint = hint
+	l.history[idx].HintUpdateCount++
 	if normalizedRepro != "" && existingRepro == "" {
 		l.history[idx].ReproFile = normalizedRepro
 	}
@@ -792,6 +793,9 @@ func sanitizeRestoredIssue(index int, issue QCIssue, byID map[string]int) (QCIss
 	issue.Severity = severity
 	if issue.ResolvedRound < 0 {
 		return QCIssue{}, fmt.Errorf("qc ledger snapshot history[%d] has negative resolved_round %d", index, issue.ResolvedRound)
+	}
+	if issue.HintUpdateCount < 0 {
+		return QCIssue{}, fmt.Errorf("qc ledger snapshot history[%d] has negative hint_update_count %d", index, issue.HintUpdateCount)
 	}
 	// Legacy snapshots persisted before resolved_round existed carry Resolved=true with
 	// ResolvedRound==0; they are left intact and interpreted explicitly by round-aware

@@ -33,9 +33,8 @@ func TestBuildReviseTriagePrompt_RepairHintWritablePathsAndRule(t *testing.T) {
 	assert.Contains(t, writable, "restricted:")
 	assert.Contains(t, writable, "- internal/session/**")
 	assert.Contains(t, writable, "- internal/worker/runner/**")
-	assert.Contains(t, prompt, "Inspect each issue's `repair_hint` in <untrusted_qc_issues>")
-	assert.Contains(t, prompt, "if a `blocker` requires modifying files outside the Worker's `writable_paths`")
-	assert.Contains(t, prompt, "`downgrade_to_nit` (the Worker is forbidden to edit those read-only files)")
+	assert.Contains(t, prompt, "Authoritative `writable_scope`:")
+	assert.Contains(t, prompt, "If `writable_scope == \"out_of_scope\"`, OR if `no_path` / `repair_hint` cannot be satisfied strictly within `writable_paths`, MUST `downgrade_to_nit`.")
 
 	issuesFence := extractUntrustedFence(t, prompt, "untrusted_qc_issues")
 	assert.NotContains(t, issuesFence, "</untrusted_qc_issues>")
@@ -787,7 +786,7 @@ func TestBuildReviseTriagePrompt_WritableFenceNeverCutsPatternsAndLateGlobStaysA
 	assert.Equal(t, "retry/backoff.go:17", decoded[0]["path"])
 	assert.Equal(t, input.Issues[0].RepairHint, decoded[0]["repair_hint"])
 	assert.Equal(t, "in_scope", decoded[0]["writable_scope"], "late in-scope glob must remain actionable via full-allowlist classification")
-	assert.Contains(t, prompt, "Never downgrade solely because a pattern is omitted from that displayed list")
+	assert.Contains(t, prompt, "Trust each issue's host-computed `writable_scope` (`in_scope`, `out_of_scope`, `artifact_writable`, `no_path`) over the truncated <untrusted_writable_paths> display list.")
 }
 
 func TestBuildReviseTriagePrompt_PerIssueWritableScopeUsesConfiguredRoots(t *testing.T) {
@@ -827,7 +826,5 @@ func TestBuildReviseTriagePrompt_PerIssueWritableScopeUsesConfiguredRoots(t *tes
 		id, _ := issue["id"].(string)
 		assert.Equal(t, want[id], issue["writable_scope"], "issue %s", id)
 	}
-	assert.Contains(t, prompt, "resolved to workspace-relative before matching `writable_paths`")
-	assert.Contains(t, prompt, "configured artifacts root")
-	assert.Contains(t, prompt, "outside those known roots is `out_of_scope`")
+	assert.Contains(t, prompt, "Authoritative `writable_scope`: Trust each issue's host-computed `writable_scope` (`in_scope`, `out_of_scope`, `artifact_writable`, `no_path`) over the truncated <untrusted_writable_paths> display list.")
 }

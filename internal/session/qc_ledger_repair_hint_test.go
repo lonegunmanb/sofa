@@ -314,4 +314,60 @@ func TestQCLedgerUpdateIssueHintSnapshotShape(t *testing.T) {
 	require.Equal(t, "update_hint", negotiation["action"])
 	require.Equal(t, "qc", negotiation["actor"])
 	require.Equal(t, float64(2), negotiation["round"])
+	require.Equal(t, float64(1), entry["hint_update_count"])
+}
+
+func TestQCLedgerHintUpdateCount_IncrementsRejectionsAndSnapshot(t *testing.T) {
+	t.Parallel()
+	ledger := newRepairHintTestLedger(t)
+	in := validBlockerIssueInput("Initial actionable hint with closure condition and fix.")
+	in.ReproFile = "r1_initial_test.go"
+	opened, err := ledger.OpenIssues([]session.QCIssueInput{in})
+	require.NoError(t, err)
+	require.Len(t, opened, 1)
+	require.Equal(t, 0, opened[0].HintUpdateCount)
+
+	// Initial snapshot must omit zero hint_update_count via omitempty.
+	initialSnap, err := ledger.Snapshot()
+	require.NoError(t, err)
+	require.NotContains(t, string(initialSnap), `"hint_update_count"`)
+
+	// First valid UpdateIssueHint increments to 1.
+	updated, err := ledger.UpdateIssueHint("QC-001", "Round 2 residual: close nil branch and add test.")
+	require.NoError(t, err)
+	require.Equal(t, 1, updated.HintUpdateCount)
+
+	// Rejected calls (locked repro_file swap, empty hint, placeholder hint) MUST NOT increment.
+	_, err = ledger.UpdateIssueHintWithReproFile("QC-001", "Valid hint trying to swap repro.", "r2_different_test.go")
+	require.ErrorContains(t, err, "cannot replace locked repro_file")
+	_, err = ledger.UpdateIssueHint("QC-001", "   ")
+	require.ErrorContains(t, err, "repair_hint is required")
+	_, err = ledger.UpdateIssueHint("QC-001", "TODO")
+	require.ErrorContains(t, err, "must not be a placeholder")
+	require.Equal(t, 1, ledger.AllIssues()[0].HintUpdateCount)
+
+	// Second valid UpdateIssueHintWithReproFile with same locked repro_file increments to 2.
+	updated2, err := ledger.UpdateIssueHintWithReproFile("QC-001", "Round 3 residual: handle empty slice too.", "r1_initial_test.go")
+	require.NoError(t, err)
+	require.Equal(t, 2, updated2.HintUpdateCount)
+
+	// Survives Snapshot/Restore round-trip.
+	snap, err := ledger.Snapshot()
+	require.NoError(t, err)
+	require.Contains(t, string(snap), `"hint_update_count":2`)
+
+	restored := newRepairHintTestLedger(t)
+	require.NoError(t, restored.Restore(snap))
+	require.Equal(t, 2, restored.AllIssues()[0].HintUpdateCount)
+
+	// Legacy snapshot without hint_update_count restores cleanly to 0.
+	legacy := `{"criteria":{"quality":"Implementation quality"},"current_round":2,"next_seq":2,"history":[{"id":"QC-001","criterion":"quality","code":"legacy","message":"old","severity":"blocker","opened_round":1}]}`
+	legacyLedger := newRepairHintTestLedger(t)
+	require.NoError(t, legacyLedger.Restore([]byte(legacy)))
+	require.Equal(t, 0, legacyLedger.AllIssues()[0].HintUpdateCount)
+
+	// Negative hint_update_count in snapshot is rejected.
+	negative := `{"criteria":{"quality":"Implementation quality"},"current_round":2,"next_seq":2,"history":[{"id":"QC-001","criterion":"quality","code":"bad","message":"neg","severity":"blocker","opened_round":1,"hint_update_count":-1}]}`
+	negLedger := newRepairHintTestLedger(t)
+	require.ErrorContains(t, negLedger.Restore([]byte(negative)), "negative hint_update_count")
 }
