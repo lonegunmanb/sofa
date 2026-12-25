@@ -175,6 +175,12 @@ func testSlice268Redispatch(t *testing.T) {
 			require.NotEqual(t, first.start.LeaseID, retry.start.LeaseID)
 			require.NotEqual(t, first.start.LeaseKey, retry.start.LeaseKey)
 			rig.requireQuiescentRegistry()
+			result, err := rig.router.GetTask(ctx, &task.GetTaskReq{TaskID: taskID, Generation: 1})
+			require.NoError(t, err)
+			require.Equal(t, model.TaskStatusSucceeded, result.Status)
+			rig.advance(2 * rig.disp.Interval)
+			rig.step(ctx)
+			require.Len(t, dapr.calls, 2, "settled retry must not launch again")
 			if tc.skipSuspect {
 				assertSlice268DrainHealth(t, spy, health)
 			} else {
@@ -200,11 +206,23 @@ func assertSlice268StartFailure(t *testing.T, first slice268StartCall, taskID st
 	require.NoError(t, json.Unmarshal([]byte(first.body), &body))
 	require.Equal(t, code, body.Code)
 	require.Error(t, first.err)
+	wire := status.Convert(first.err)
+	wantCode := codes.Unknown
 	if httpStatus == http.StatusServiceUnavailable {
-		wire := status.Convert(first.err)
-		require.Equal(t, codes.Unavailable, wire.Code())
-		require.NotContains(t, wire.Message(), code, "application code is in Dapr's error details")
-		require.Contains(t, wire.Proto().String(), code)
+		wantCode = codes.Unavailable
+	}
+	require.Equal(t, wantCode, wire.Code())
+	require.NotContains(t, wire.Message(), code, "application code is in Dapr's error details")
+	details := wire.Details()
+	require.Len(t, details, 1)
+	info, ok := details[0].(*errdetails.ErrorInfo)
+	require.True(t, ok)
+	require.Equal(t, "dapr.io", info.Domain)
+	require.Equal(t, strconv.Itoa(httpStatus), info.Metadata["http.code"])
+	message := info.Metadata["http.error_message"]
+	require.Contains(t, message, `"code":"`+code+`"`)
+	if code == "WORKER_STOPPING" {
+		require.Contains(t, message, "WORKER_DRAINING", "the message must bait substring matching")
 	}
 }
 
@@ -513,7 +531,7 @@ func (h slice268InternalHTTP) request(t *testing.T, method, path, token string, 
 	}
 	resp, err := h.client.Do(req)
 	require.NoError(t, err)
-	defer resp.Body.Close()
+	defer func() { require.NoError(t, resp.Body.Close()) }()
 	raw, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
 	return resp.StatusCode, raw
