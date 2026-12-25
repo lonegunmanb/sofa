@@ -71,11 +71,9 @@ func trimSHA(s string) string {
 // end-to-end inside runQCRoundPhase.
 type convergenceGitAdapter struct {
 	roundDisciplineGitAdapter
-	t          *testing.T
-	originDir  string
-	workDir    string
-	onWorkDone func(workDir string, attempt int)
-	workCalls  int
+	t         *testing.T
+	originDir string
+	workDir   string
 }
 
 func (g *convergenceGitAdapter) ResolveBranchSHA(context.Context, string, string, git.AuthConfig) (string, error) {
