@@ -321,14 +321,14 @@ func TestSEP3415_PollStreamUmbrellaEventAndStopPublicDrain(t *testing.T) {
 		assert.Equal(t, false, events["listChanged"])
 	})
 
-	t.Run("events/list advertises the thirteen descriptors", func(t *testing.T) {
+	t.Run("events/list advertises the fifteen descriptors", func(t *testing.T) {
 		env := decodeMCPBody(t, postMCP(t, url, eventsHeaders(nil), `{"jsonrpc":"2.0","id":1,"method":"events/list"}`))
 		result, ok := env["result"].(map[string]any)
 		require.True(t, ok, "events/list must succeed: %v", env)
 		assert.Equal(t, "complete", result["resultType"])
 		events, ok := result["events"].([]any)
 		require.True(t, ok)
-		require.Len(t, events, 13)
+		require.Len(t, events, 15)
 		names := make([]string, 0, len(events))
 		for _, raw := range events {
 			desc := raw.(map[string]any)
@@ -349,6 +349,8 @@ func TestSEP3415_PollStreamUmbrellaEventAndStopPublicDrain(t *testing.T) {
 			"sofa.worker.drained",
 			"sofa.worker.taints_cleared",
 			"sofa.worker.liveness_changed",
+			"sofa.worker.shutdown_requested",
+			"sofa.worker.shutdown_completed",
 			"sofa.qc.verdict",
 			"sofa.control.event",
 		}, names)

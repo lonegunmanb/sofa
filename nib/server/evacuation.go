@@ -43,6 +43,7 @@ type EvacuationCoordinator struct {
 	tasks      TaskClient
 	workers    WorkerInvoker
 	dispatcher *Dispatcher
+	hub        *WSHub
 	clock      func() time.Time
 
 	ctx    context.Context
@@ -63,11 +64,16 @@ func NewEvacuationCoordinator(cfg EvacuationCoordinatorConfig) *EvacuationCoordi
 		clock = func() time.Time { return time.Now().UTC() }
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	var hub *WSHub
+	if cfg.Dispatcher != nil {
+		hub = cfg.Dispatcher.Hub
+	}
 	return &EvacuationCoordinator{
 		registry:   cfg.Registry,
 		tasks:      cfg.Tasks,
 		workers:    cfg.Workers,
 		dispatcher: cfg.Dispatcher,
+		hub:        hub,
 		clock:      clock,
 		ctx:        ctx,
 		cancel:     cancel,
@@ -120,14 +126,24 @@ func (c *EvacuationCoordinator) HandleShutdownEvent(ctx context.Context, event r
 	if c.isClosed() {
 		return true, errEvacuationStopping
 	}
+	var (
+		retry bool
+		err   error
+	)
 	switch event.Kind {
 	case registry.WorkerEventShutdownRequested:
-		return c.handleShutdownRequested(ctx, event)
+		retry, err = c.handleShutdownRequested(ctx, event)
 	case registry.WorkerEventShutdownCompleted:
-		return c.handleShutdownCompleted(ctx, event)
+		retry, err = c.handleShutdownCompleted(ctx, event)
 	default:
 		return false, nil
 	}
+	if !retry && err == nil && strings.TrimSpace(event.ProcessID) != "" {
+		if c.hub != nil {
+			c.hub.PublishShutdownEvent(registry.DefaultWorkerEventsTopic, event)
+		}
+	}
+	return retry, err
 }
 
 func (c *EvacuationCoordinator) handleShutdownRequested(ctx context.Context, event registry.WorkerShutdownEvent) (bool, error) {

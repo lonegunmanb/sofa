@@ -50,8 +50,6 @@ func testShutdown272PublicWS(t *testing.T) {
 	srv.Hub().Publish(WSEvent{Topic: TopicTaskEvents, Type: "task_submitted", Payload: json.RawMessage(`{}`)})
 	require.Equal(t, "task_submitted", readShutdown272WS(t, taskConn).Type)
 
-	// PENDING_IMPL: Accepted Dapr deliveries are visible to worker-topic subscribers.
-	t.Skip("pending implementation in next worker")
 	assertShutdown272Frame(t, readShutdown272WS(t, workerConn), requested)
 	assertShutdown272Frame(t, readShutdown272WS(t, workerConn), completed)
 }
@@ -100,8 +98,6 @@ func testShutdown272Backpressure(t *testing.T) {
 		frames, requested = collectShutdown272UnderBackpressure(t)
 	})
 
-	// PENDING_IMPL: Even under backpressure a healthy subscriber receives shutdown_requested.
-	t.Skip("pending implementation in next worker")
 	require.Len(t, frames, 1)
 	var got WSEvent
 	require.NoError(t, json.Unmarshal(frames[0], &got))

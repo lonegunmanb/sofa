@@ -31,10 +31,40 @@ func TestSlice272WorkersListShutdownStatus(t *testing.T) {
 	require.NotContains(t, manual, "SHUTTING_DOWN")
 	require.NotContains(t, clean, "SHUTTING_DOWN")
 
-	// PENDING_IMPL: The exact system taint changes STATUS for busy and idle workers.
-	t.Skip("pending implementation in next worker")
 	require.Equal(t, "SHUTTING_DOWN", busy[shutdown272StatusColumn], busy[0])
 	require.Equal(t, "SHUTTING_DOWN", idle[shutdown272StatusColumn], idle[0])
+}
+
+func TestQC272ShutdownCLIStillReportsDeadWorker(t *testing.T) {
+	fleet := newFleetFake(t,
+		fleetWorker{ProcessID: "died-draining", Status: "DEAD", Taints: []string{shutdown272Taint}},
+		fleetWorker{ProcessID: "live-draining", Taints: []string{shutdown272Taint}},
+	)
+	code, stdout, stderr := runFleetCLI(t, fleet, "", "workers", "list", "--all")
+	require.Equal(t, cli.ExitSuccess, code, stderr)
+	dead := shutdown272Row(t, stdout, "died-draining")
+	live := shutdown272Row(t, stdout, "live-draining")
+	require.Equal(t, "DEAD", dead[shutdown272StatusColumn], dead[0])
+	require.Equal(t, "SHUTTING_DOWN", live[shutdown272StatusColumn], live[0])
+	require.Contains(t, strings.Join(dead, " "), shutdown272Taint)
+	require.Contains(t, strings.Join(live, " "), shutdown272Taint)
+
+	code, stdout, stderr = runFleetCLI(t, fleet, "", "workers", "list", "--all", "--json")
+	require.Equal(t, cli.ExitSuccess, code, stderr)
+	var snapshot struct {
+		Workers []struct {
+			ProcessID string   `json:"process_id"`
+			Status    string   `json:"status"`
+			Taints    []string `json:"taints"`
+		} `json:"workers"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(stdout), &snapshot))
+	statuses := make(map[string]string, len(snapshot.Workers))
+	for _, worker := range snapshot.Workers {
+		statuses[worker.ProcessID] = worker.Status
+	}
+	require.Equal(t, "DEAD", statuses["died-draining"])
+	require.Equal(t, "HEALTHY", statuses["live-draining"])
 }
 
 func TestSlice272WorkersListJSONPreservesWireStatus(t *testing.T) {

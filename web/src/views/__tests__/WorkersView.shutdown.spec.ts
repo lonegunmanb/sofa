@@ -80,8 +80,7 @@ function badgeLabels(view: VueWrapper, id: WorkerID) {
 }
 
 describe('WorkersView shutdown taint', () => {
-  // PENDING_IMPL: Keep the badge visible in both themes and scoped to the exact system taint.
-  it.skip('shows Shutting Down only for the exact system taint in dark and light themes', async () => {
+  it('shows Shutting Down only for the exact system taint in dark and light themes', async () => {
     document.documentElement.setAttribute('data-theme', 'dark')
     const { view } = await mountFleet()
     for (const theme of ['dark', 'light']) {
@@ -91,6 +90,28 @@ describe('WorkersView shutdown taint', () => {
         expect(badgeLabels(view, id), `${theme}: ${id}`).toHaveLength(id.startsWith('shutdown-') ? 1 : 0)
       }
     }
+  })
+
+  it('keeps DEAD status without a current-tense Shutting Down badge while preserving the taint', async () => {
+    const dead: WorkerView = {
+      ...worker('shutdown-idle', [shutdownTaint], 0),
+      process_id: 'dead-draining',
+      status: 'DEAD'
+    }
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input === '/api/v1/workers' && (!init?.method || init.method === 'GET')) {
+        return Response.json({ workers: [dead], pending_queue_depth: 0, pending_claims: [] })
+      }
+      return Response.json({ error: 'unexpected request' }, { status: 404 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const view = mount(WorkersView, { attachTo: document.body })
+    wrapper = view
+    await flushPromises()
+    const deadCard = view.get('[data-testid="worker-card-dead-draining"]')
+    expect(deadCard.text()).toContain('DEAD')
+    expect(deadCard.get('[data-testid="worker-taints"]').text()).toContain(shutdownTaint)
+    expect(deadCard.find('[data-testid="worker-shutting-down-badge"]').exists()).toBe(false)
   })
 
   it('preserves the taint filter and scopes an editor write to the selected worker', async () => {

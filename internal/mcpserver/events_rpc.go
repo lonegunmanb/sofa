@@ -212,6 +212,22 @@ func (b eventSchemaBuilder) workerEventDescriptors() []eventDescriptor {
 				"target_statuses": b.strList,
 			}),
 		},
+		{
+			Name:        EventWorkerShutdownRequested,
+			Description: "A worker requested graceful shutdown and began draining.",
+			Delivery:    b.push,
+			InputSchema: b.filter(map[string]any{
+				"process_id": b.str,
+			}),
+		},
+		{
+			Name:        EventWorkerShutdownCompleted,
+			Description: "A worker finished draining and completed graceful shutdown.",
+			Delivery:    b.push,
+			InputSchema: b.filter(map[string]any{
+				"process_id": b.str,
+			}),
+		},
 	}
 }
 
