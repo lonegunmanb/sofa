@@ -442,7 +442,11 @@ func validateHostGatekeeper(spec GatekeeperRunSpec, gk corespec.GatekeeperConfig
 	if err != nil {
 		return 0, "", nil, fmt.Errorf("gatekeeper %q working_dir: %w", gk.Name, err)
 	}
-	cmd := RelocateBundleCommandArgsForHost(gk.Command, spec.BundleDir, spec.HostWorkspaceDir)
+	cmd := RelocateContainerCommandArgsForHost(gk.Command, ContainerCommandDirs{
+		BundleDir:    spec.BundleDir,
+		ImportsDir:   spec.ImportsDir,
+		ArtifactsDir: spec.ArtifactsDir,
+	}, spec.HostWorkspaceDir)
 	return timeout, workDir, cmd, nil
 }
 

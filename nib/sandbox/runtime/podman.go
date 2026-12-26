@@ -1531,7 +1531,11 @@ func (e *PodmanEngine) preparePodmanGatekeeper(
 		return 0, nil, nil, "", ContainerBackend{}, SessionMountLayout{}, fmt.Errorf("gatekeeper %q timeout %q must be a positive duration", gk.Name, gk.Timeout)
 	}
 	ga := e.gitAdapter()
-	cmd := RelocateBundleCommandArgs(gk.Command, spec.BundleDir, spec.HostWorkspaceDir)
+	cmd := RelocateContainerCommandArgs(gk.Command, ContainerCommandDirs{
+		BundleDir:    spec.BundleDir,
+		ImportsDir:   spec.ImportsDir,
+		ArtifactsDir: spec.ArtifactsDir,
+	}, spec.HostWorkspaceDir)
 	containerName := "sofa-gk-" + uuid.NewString()[:12]
 	backend, err := e.backendForSandbox(spec.Sandbox)
 	if err != nil {
@@ -1664,7 +1668,11 @@ func (e *PodmanEngine) execGatekeeper(ctx context.Context, spec GatekeeperRunSpe
 		return nil, fmt.Errorf("gatekeeper %q timeout %q must be a positive duration", gk.Name, gk.Timeout)
 	}
 
-	cmd := RelocateBundleCommandArgs(gk.Command, spec.BundleDir, spec.HostWorkspaceDir)
+	cmd := RelocateContainerCommandArgs(gk.Command, ContainerCommandDirs{
+		BundleDir:    spec.BundleDir,
+		ImportsDir:   spec.ImportsDir,
+		ArtifactsDir: spec.ArtifactsDir,
+	}, spec.HostWorkspaceDir)
 
 	gkCtx, cancel := context.WithTimeout(ctx, timeout)
 	result, execErr := e.Exec(gkCtx, containerName, gk.WorkingDir, cmd, nil, nil)
@@ -2193,17 +2201,17 @@ func BuildNodeContainerMounts(spec NodeContainerSpec) []BindMount {
 	if consolidateSkills {
 		add(skillsParent, ContainerSkillsDir, true)
 	} else {
-		add(spec.WorkSkillsDir, "/.sofa/skills/"+NodeWorkRole, true)
-		add(spec.QCSkillsDir, "/.sofa/skills/"+NodeQCRole, true)
+		add(spec.WorkSkillsDir, ContainerSkillsDir+"/"+NodeWorkRole, true)
+		add(spec.QCSkillsDir, ContainerSkillsDir+"/"+NodeQCRole, true)
 	}
 	if consolidateTools {
 		add(toolsParent, ContainerToolsDir, true)
 	} else {
-		add(spec.WorkToolsDir, "/.sofa/tools/"+NodeWorkRole, true)
-		add(spec.QCToolsDir, "/.sofa/tools/"+NodeQCRole, true)
+		add(spec.WorkToolsDir, ContainerToolsDir+"/"+NodeWorkRole, true)
+		add(spec.QCToolsDir, ContainerToolsDir+"/"+NodeQCRole, true)
 	}
-	add(spec.WorkSessionStoreDir, "/.sofa/session-store/"+NodeWorkRole, false)
-	add(spec.QCSessionStoreDir, "/.sofa/session-store/"+NodeQCRole, false)
+	add(spec.WorkSessionStoreDir, ContainerSessionStoreDir+"/"+NodeWorkRole, false)
+	add(spec.QCSessionStoreDir, ContainerSessionStoreDir+"/"+NodeQCRole, false)
 	if consolidateIPC {
 		add(ipcParent, ContainerToolIPCDir, false)
 	} else {
@@ -2213,24 +2221,24 @@ func BuildNodeContainerMounts(spec NodeContainerSpec) []BindMount {
 
 	add(spec.Expert1HarnessDir, "/.sofa/harness/"+NodeExpert1Role, true)
 	if !consolidateSkills {
-		add(spec.Expert1SkillsDir, "/.sofa/skills/"+NodeExpert1Role, true)
+		add(spec.Expert1SkillsDir, ContainerSkillsDir+"/"+NodeExpert1Role, true)
 	}
 	if !consolidateTools {
-		add(spec.Expert1ToolsDir, "/.sofa/tools/"+NodeExpert1Role, true)
+		add(spec.Expert1ToolsDir, ContainerToolsDir+"/"+NodeExpert1Role, true)
 	}
-	add(spec.Expert1SessionStoreDir, "/.sofa/session-store/"+NodeExpert1Role, false)
+	add(spec.Expert1SessionStoreDir, ContainerSessionStoreDir+"/"+NodeExpert1Role, false)
 	if !consolidateIPC {
 		add(spec.Expert1ToolIPCDir, NodeExpert1ToolIPCDir, false)
 	}
 
 	add(spec.Expert2HarnessDir, "/.sofa/harness/"+NodeExpert2Role, true)
 	if !consolidateSkills {
-		add(spec.Expert2SkillsDir, "/.sofa/skills/"+NodeExpert2Role, true)
+		add(spec.Expert2SkillsDir, ContainerSkillsDir+"/"+NodeExpert2Role, true)
 	}
 	if !consolidateTools {
-		add(spec.Expert2ToolsDir, "/.sofa/tools/"+NodeExpert2Role, true)
+		add(spec.Expert2ToolsDir, ContainerToolsDir+"/"+NodeExpert2Role, true)
 	}
-	add(spec.Expert2SessionStoreDir, "/.sofa/session-store/"+NodeExpert2Role, false)
+	add(spec.Expert2SessionStoreDir, ContainerSessionStoreDir+"/"+NodeExpert2Role, false)
 	if !consolidateIPC {
 		add(spec.Expert2ToolIPCDir, NodeExpert2ToolIPCDir, false)
 	}

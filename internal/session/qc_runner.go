@@ -393,7 +393,7 @@ const qcSeverityAndRealisticTriggerPrompt = "\n\n## QC severity and realistic co
 
 func qcProtocolReminderPrompt(frozen bool) string {
 	if frozen {
-		return "Frozen verification round: verify previously opened blockers against their locked /.sofa/qc-repros/* tests, resolve fixed blockers via sofa_qc_resolve_issues, and finish by calling sofa_qc_submit_verdict (pass requires zero open blockers; revise requires at least one open blocker)."
+		return "Frozen verification round: verify previously opened blockers against their locked /.sofa/rw/qc-repros/* tests, resolve fixed blockers via sofa_qc_resolve_issues, and finish by calling sofa_qc_submit_verdict (pass requires zero open blockers; revise requires at least one open blocker)."
 	}
 	return "Continue your QC audit. Record any defects with sofa_qc_open_issues (blockers require a realistic production trigger in realistic_trigger, a repro_snippet, and an actionable repair_hint stating the verifiable closure condition, one minimal viable fix, and a concise 'Regression test:' block with concrete regression test case(s); minor non-blocking observations must use nit or suggestion and must not block pass), update residual blocker hints with sofa_qc_update_issue_hint when still open in Round 2+, verify and close fixed issues with sofa_qc_resolve_issues, and conclude by calling sofa_qc_submit_verdict (pass requires zero open blockers; revise requires at least one open blocker)."
 }

@@ -132,7 +132,7 @@ type workRuntimeContractInput struct {
 	// contradict a decision the human already made.
 	BoardConversation []session.ConversationEntry
 	// QCReprosDir is the host qc-repros directory path (used in host mode to advertise the exact
-	// read-only repro handoff path; container mode always uses /.sofa/qc-repros).
+	// read-only repro handoff path; container mode always uses /.sofa/rw/qc-repros).
 	QCReprosDir string
 }
 
@@ -149,7 +149,7 @@ type qcRuntimeContractInput struct {
 	// contradict a decision the human already made.
 	BoardConversation []session.ConversationEntry
 	// QCReprosDir is the host qc-repros directory path (used in host mode to advertise the exact
-	// writable repro handoff path; container mode always uses /.sofa/qc-repros).
+	// writable repro handoff path; container mode always uses /.sofa/rw/qc-repros).
 	QCReprosDir string
 	// Frozen narrows the QC system prompt to verification-only mode for relRound > F.
 	Frozen bool
@@ -504,7 +504,33 @@ func qcLedgerHasSupersededIssue(ledger *session.QCLedger) bool {
 }
 
 // frozenQCAuditSystemPrompt is the narrowed lead instruction for frozen verification rounds (relRound > F).
-const frozenQCAuditSystemPrompt = "This is a frozen verification round. ONLY run the locked /.sofa/qc-repros/* repros to verify whether existing open blockers are fixed, and inspect the latest micro-patch for hardcoded test-literal cheating. Opening new blockers and updating repair_hint are disabled in frozen rounds: if you detect test-literal hardcoding or cheating on an open blocker, do NOT resolve that blocker—submit a `revise` verdict explaining the cheating evidence in `summary`."
+const frozenQCAuditSystemPrompt = "This is a frozen verification round. ONLY run the locked /.sofa/rw/qc-repros/* repros to verify whether existing open blockers are fixed, and inspect the latest micro-patch for hardcoded test-literal cheating. Opening new blockers and updating repair_hint are disabled in frozen rounds: if you detect test-literal hardcoding or cheating on an open blocker, do NOT resolve that blocker—submit a `revise` verdict explaining the cheating evidence in `summary`."
+
+// frozenQCAuditSystemPromptFor renders the frozen-round lead against the selected path layout.
+// Container layouts keep the exact frozenQCAuditSystemPrompt text; host layouts advertise the
+// host QC repros directory instead of the container-only /.sofa/rw/qc-repros path.
+func frozenQCAuditSystemPromptFor(layout promptPathLayout) string {
+	root := strings.TrimSpace(layout.qcReprosRoot)
+	if root == "" || root == sandboxruntime.ContainerQCReprosDir {
+		return frozenQCAuditSystemPrompt
+	}
+	return strings.Replace(
+		frozenQCAuditSystemPrompt,
+		sandboxruntime.ContainerQCReprosDir+"/*",
+		strings.TrimRight(root, "/")+"/*",
+		1,
+	)
+}
+
+// qcReprosDisplayRoot returns the layout's QC repros root, falling back to the advertised
+// environment variable when the layout has no concrete directory.
+func qcReprosDisplayRoot(layout promptPathLayout) string {
+	root := strings.TrimSpace(layout.qcReprosRoot)
+	if root == "" {
+		root = "$" + sandboxruntime.QCReprosEnvVar
+	}
+	return strings.TrimRight(root, "/")
+}
 
 // buildQCSystemPrompt composes the full QC system prompt: the layout-aware lead
 // audit sentence followed by the host-owned read-only environment contract.
@@ -512,7 +538,7 @@ func buildQCSystemPrompt(in qcRuntimeContractInput) string {
 	layout := newPromptPathLayoutWithQCRepros(in.SandboxRuntime, in.WorkingDir, in.QCReprosDir)
 	lead := qcAuditSystemPrompt(layout)
 	if in.Frozen {
-		lead = frozenQCAuditSystemPrompt
+		lead = frozenQCAuditSystemPromptFor(layout)
 	}
 	return appendPromptSection(lead, buildQCRuntimeContractPrompt(in))
 }
@@ -612,7 +638,7 @@ func renderQCWritablePathsSection(writablePaths []string) string {
 		}
 	}
 	b.WriteString("- A `blocker` MUST be fixable strictly inside the Worker's `writable_paths`. If a defect requires editing files outside `writable_paths` and cannot be fixed within it, do NOT open a blocker: file it as a `nit` or `suggestion` instead. With a non-universal scope, `sofa_qc_open_issues` rejects any blocker whose `path` lies outside `writable_paths`.\n")
-	b.WriteString("- Report blocker `path` values as workspace-relative paths, absolute paths under the workspace root (for example `/workspace/...` or the host working directory), or paths under the worker-writable artifacts root (`.sofa/artifacts/...` or `/.sofa/artifacts/...`). Absolute workspace paths are resolved relative to the workspace before matching `writable_paths`, and declared artifacts under `.sofa/artifacts/` are always worker-writable regardless of narrower globs. Absolute paths outside the known workspace/artifact roots are rejected as out of scope.\n")
+	b.WriteString("- Report blocker `path` values as workspace-relative paths, absolute paths under the workspace root (for example `/workspace/...` or the host working directory), or paths under the worker-writable artifacts root (`.sofa/artifacts/...` or `/.sofa/rw/artifacts/...`). Absolute workspace paths are resolved relative to the workspace before matching `writable_paths`, and declared artifacts under `.sofa/artifacts/` are always worker-writable regardless of narrower globs. Absolute paths outside the known workspace/artifact roots are rejected as out of scope.\n")
 	b.WriteString("- A `blocker` without `path` is accepted only for findings that are not tied to a single file (missing behavior, cross-cutting invariant, or whole-tree verification). For any file-backed finding include the repair target `path` (optionally with `:line`) so scope enforcement and the Worker can locate it.\n")
 	return b.String()
 }
@@ -633,7 +659,7 @@ func renderContainerNestingSection(sandboxRuntime string, layout promptPathLayou
 		b.WriteString("- The nested engine runs inside a dedicated hardware/kernel-isolated sidecar and is reached " +
 			"over mutual TLS; the primary sandbox never hosts the daemon and must not start one.\n")
 		fmt.Fprintf(&b, "- `DOCKER_HOST=tcp://$SOFA_NESTING_HOST:%d`, `DOCKER_TLS_VERIFY=1` and "+
-			"`DOCKER_CERT_PATH=/.sofa/engine-tls` are pre-set; the `docker` CLI is usable.\n",
+			"`DOCKER_CERT_PATH=/.sofa/ro/engine-tls` are pre-set; the `docker` CLI is usable.\n",
 			nestedEngineTCPPort)
 		b.WriteString("- `SOFA_NESTING_HOST` and `TESTCONTAINERS_HOST_OVERRIDE` point at the sidecar, so " +
 			"testcontainers and direct clients resolve published nested ports there.\n")

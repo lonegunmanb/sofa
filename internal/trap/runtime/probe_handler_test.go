@@ -131,7 +131,7 @@ func (c *probeTestCompiler) Compile(
 		ToolID:        spec.ID,
 		CacheKey:      "probeTest",
 		BinaryPath:    binaryPath,
-		ContainerPath: "/.sofa/tools/" + spec.ID,
+		ContainerPath: "/.sofa/ro/tools/" + spec.ID,
 		TargetOS:      c.targetOS,
 		TargetArch:    c.targetArch,
 	}, nil

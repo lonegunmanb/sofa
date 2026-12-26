@@ -167,9 +167,9 @@ func TestPublishAndStageImportsCrossMachineRoundTrip(t *testing.T) {
 	pubPlan := published1[0]
 	pubDist := published1[1]
 	assert.True(t, strings.HasPrefix(pubPlan.ID, "art_"))
-	assert.Equal(t, "/.sofa/artifacts/docs/plan.md", pubPlan.ContainerPath)
+	assert.Equal(t, "/.sofa/rw/artifacts/docs/plan.md", pubPlan.ContainerPath)
 	assert.Equal(t, "runs/run-42/artifacts/"+pubPlan.ID+".zip", pubPlan.BlobKey)
-	assert.Equal(t, "/.sofa/artifacts/dist", pubDist.ContainerPath)
+	assert.Equal(t, "/.sofa/rw/artifacts/dist", pubDist.ContainerPath)
 
 	// Verify ZIP internal layout ("payload" and sorted "tree/<rel>" at Unix epoch).
 	verifyZipLayout(t, store, pubPlan.BlobKey, []string{"payload"})

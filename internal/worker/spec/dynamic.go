@@ -2,6 +2,8 @@ package spec
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/golden"
@@ -37,7 +39,7 @@ type DynamicConfig struct {
 }
 
 func (c DynamicConfig) Clone() DynamicConfig {
-	cloned := c
+	cloned := c //nolint:tmgocheck // slice fields are deep-cloned via element Clone; remaining pointer and cty fields are immutable plan handles
 	if c.Parallelism != nil {
 		parallelism := *c.Parallelism
 		cloned.Parallelism = &parallelism
@@ -178,7 +180,8 @@ func (d *DynamicWorkerBlock) ExecuteDuringPlan() error {
 }
 
 func validateDynamicWorkerSchema(block *golden.HclBlock, scope string) error {
-	for name := range block.Attributes() {
+	attrs := block.Attributes()
+	for _, name := range slices.Sorted(maps.Keys(attrs)) {
 		if _, ok := dynamicWorkerAttributes[name]; ok {
 			continue
 		}

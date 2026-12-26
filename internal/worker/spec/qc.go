@@ -209,7 +209,7 @@ type QCConfig struct {
 }
 
 func (q QCConfig) Clone() QCConfig {
-	cloned := q
+	cloned := q //nolint:tmgocheck // slice fields are deep-cloned via element Clone; remaining pointer and cty fields are immutable plan handles
 	if q.Gatekeepers != nil {
 		cloned.Gatekeepers = make([]GatekeeperConfig, len(q.Gatekeepers))
 		for i, g := range q.Gatekeepers {

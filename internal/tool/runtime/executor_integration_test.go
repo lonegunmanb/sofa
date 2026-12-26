@@ -67,7 +67,7 @@ func Invoke(ctx context.Context, in Input) (ToolResponse[Output], error) {
 	if err != nil {
 		return ToolResponse[Output]{}, err
 	}
-	impBytes, err := os.ReadFile("/.sofa/imports/spec.md")
+	impBytes, err := os.ReadFile("/.sofa/ro/imports/spec.md")
 	if err != nil {
 		return ToolResponse[Output]{}, err
 	}
@@ -85,7 +85,7 @@ func Invoke(ctx context.Context, in Input) (ToolResponse[Output], error) {
 		Summary: "verified",
 		Quotes: []QuoteItem{
 			{Path: "/workspace/src.txt", ExactQuote: quote1},
-			{Path: "/.sofa/imports/spec.md", ExactQuote: "Podman container must have no Go compiler."},
+			{Path: "/.sofa/ro/imports/spec.md", ExactQuote: "Podman container must have no Go compiler."},
 		},
 	}
 	return ToolResponse[Output]{Accepted: true, Output: &out}, nil
@@ -142,7 +142,7 @@ func Invoke(ctx context.Context, in Input) (ToolResponse[Output], error) {
 		Exec:         toolruntime.NewPodmanContainerExec(eng, cid),
 	})
 
-	// 1. go_tool reads /workspace/src.txt and /.sofa/imports/spec.md inside alpine and passes QuotePaths + postcondition.
+	// 1. go_tool reads /workspace/src.txt and /.sofa/ro/imports/spec.md inside alpine and passes QuotePaths + postcondition.
 	goHandler := exec.Handler(toolruntime.ToolBinding{Spec: goSpec.RuntimeDTO()})
 	okOut, err := goHandler(t.Context(), harnessruntime.ToolInvocation{
 		ToolCallID:    "tc-go-1",

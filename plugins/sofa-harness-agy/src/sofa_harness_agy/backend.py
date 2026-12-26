@@ -25,6 +25,13 @@ from sofa_harness_agy.utf8_guard import (
 )
 
 
+def _resolve_artifacts_dir() -> Path:
+    canonical = Path("/.sofa/rw/artifacts")
+    if canonical.exists():
+        return canonical
+    return Path("/.sofa/artifacts")
+
+
 @dataclass(slots=True)
 class SessionOpenParams:
     """Normalized parameters extracted from OpenSessionRequest."""
@@ -1616,7 +1623,7 @@ class ScriptedFakeSession:
 
     async def _run_work(self, callbacks: TurnCallbacks) -> str:
         ws = Path(self.params.working_directory or "/workspace")
-        artifacts_dir = Path("/.sofa/artifacts")
+        artifacts_dir = _resolve_artifacts_dir()
 
         args_bytes = json.dumps({"path": "allowed/feature.txt", "content": "feature-v1\n"}).encode("utf-8")
         dec = await callbacks.pre_tool_use("tc-ag-edit-1", "edit_file", args_bytes)
@@ -1655,7 +1662,7 @@ class ScriptedFakeSession:
 
     async def _run_qc(self, callbacks: TurnCallbacks) -> str:
         ws = Path(self.params.working_directory or "/workspace")
-        artifacts_dir = Path("/.sofa/artifacts")
+        artifacts_dir = _resolve_artifacts_dir()
         issues: list[dict[str, str]] = []
 
         # 1. Verify workspace is physically read-only.
@@ -1671,14 +1678,14 @@ class ScriptedFakeSession:
         except OSError:
             pass
 
-        # 2. Verify /.sofa/artifacts/report.json is physically read-only.
+        # 2. Verify the artifacts report.json is physically read-only.
         try:
             (artifacts_dir / "report.json").write_text("tampered", encoding="utf-8")
             issues.append(
                 {
                     "criterion": "read_only_isolation",
                     "code": "artifacts_writable",
-                    "message": "QC container was unexpectedly able to write to /.sofa/artifacts/report.json",
+                    "message": f"QC container was unexpectedly able to write to {artifacts_dir / 'report.json'}",
                 }
             )
         except OSError:

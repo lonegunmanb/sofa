@@ -117,7 +117,7 @@ func TestPodmanContainerRunnerAutoMTLSAndZeroSecretEnv(t *testing.T) {
 		SessionID:             "ctr-sess-1",
 		Model:                 "gpt-5",
 		WorkingDirectory:      "/workspace",
-		SessionStoreDirectory: "/.sofa/session-store",
+		SessionStoreDirectory: sandboxruntime.ContainerSessionStoreDir,
 		PermissionMode:        "approve_all",
 		Provider:              &matProvider,
 		HarnessEnv:            matHarnessEnv,

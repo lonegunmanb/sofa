@@ -32,7 +32,7 @@ type ArbitrationReworkPromptInput struct {
 	HumanDecision      string
 	HumanClarification string
 	// QCReprosRoot overrides the read-only repro directory prefix rendered for UnmetIssues with
-	// ReproFile set (host mode passes the host qc-repros directory; empty defaults to /.sofa/qc-repros).
+	// ReproFile set (host mode passes the host qc-repros directory; empty defaults to /.sofa/rw/qc-repros).
 	QCReprosRoot string
 }
 
@@ -153,7 +153,7 @@ func FormatArbitrationReworkPrompt(in ArbitrationReworkPromptInput) string {
 			if reproFile := strings.TrimSpace(issue.ReproFile); reproFile != "" {
 				reprosRoot := strings.TrimRight(strings.TrimSpace(in.QCReprosRoot), `/\`)
 				if reprosRoot == "" {
-					reprosRoot = "/.sofa/qc-repros"
+					reprosRoot = "/.sofa/rw/qc-repros"
 				}
 				fmt.Fprintf(&b, "- Repro test file (read-only): %s/%s\n", reprosRoot, strings.TrimLeft(reproFile, "/"))
 			}

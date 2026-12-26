@@ -908,7 +908,7 @@ func TestP11DeferredExpressionCompleteness(t *testing.T) {
 	require.Contains(t, expr, "retry =")
 	require.Contains(t, expr, "artifact =")
 	require.Contains(t, expr, "import_artifact =")
-	require.Contains(t, expr, `"/.sofa/imports/spec"`)
+	require.Contains(t, expr, `"/.sofa/ro/imports/spec"`)
 	require.Contains(t, expr, "qc =")
 	require.Contains(t, expr, "gatekeeper =")
 	require.Contains(t, expr, "fallback =")
@@ -1268,9 +1268,9 @@ func TestContainerExternalArtifactAndImportPaths(t *testing.T) {
 	w, err := decodeWorkerHCL(t, hclCode, vars)
 	require.NoError(t, err)
 	cfg := w.WorkerConfig()
-	require.Equal(t, "/.sofa/artifacts/docs/plan.md|docs/plan.md|/.sofa/imports/defaulted|/.sofa/imports/inputs/plan.md", cfg.Prompt.AsString())
+	require.Equal(t, "/.sofa/rw/artifacts/docs/plan.md|docs/plan.md|/.sofa/ro/imports/defaulted|/.sofa/ro/imports/inputs/plan.md", cfg.Prompt.AsString())
 	artVal := w.Values()["artifact"].GetAttr("design")
-	require.Equal(t, "/.sofa/artifacts/docs/plan.md", artVal.GetAttr("path").AsString())
+	require.Equal(t, "/.sofa/rw/artifacts/docs/plan.md", artVal.GetAttr("path").AsString())
 	require.Equal(t, "docs/plan.md", artVal.GetAttr("rel_path").AsString())
 
 	// Absolute or escaping artifact/import paths MUST fail.
@@ -1365,10 +1365,10 @@ func TestHostSandboxRelativeArtifactAndImportPaths(t *testing.T) {
 	w, err = decodeWorkerHCL(t, workerHCL("sandbox.go_env"), upstreamVars)
 	require.NoError(t, err)
 	require.Equal(t,
-		"/.sofa/artifacts/summary.md|/.sofa/imports/defaulted|/.sofa/imports/in",
+		"/.sofa/rw/artifacts/summary.md|/.sofa/ro/imports/defaulted|/.sofa/ro/imports/in",
 		w.WorkerConfig().Prompt.AsString())
 	require.Equal(t,
-		"/.sofa/artifacts/summary.md",
+		"/.sofa/rw/artifacts/summary.md",
 		w.Values()["artifact"].GetAttr("design").GetAttr("path").AsString())
 }
 
@@ -1461,8 +1461,8 @@ func TestHostSandboxDynamicExpansionUsesHostPaths(t *testing.T) {
 	w, err = decodeWorkerHCL(t, workerHCL("sandbox.go_env"), vars)
 	require.NoError(t, err)
 	containerCommands := gatekeeperCommands(t, w)
-	require.Equal(t, []string{"test", "-f", "/.sofa/artifacts/summary.md"}, containerCommands["artifact"])
-	require.Equal(t, []string{"test", "-f", "/.sofa/imports/in"}, containerCommands["import"])
+	require.Equal(t, []string{"test", "-f", "/.sofa/rw/artifacts/summary.md"}, containerCommands["artifact"])
+	require.Equal(t, []string{"test", "-f", "/.sofa/ro/imports/in"}, containerCommands["import"])
 }
 
 func TestHostSandboxFallbackDeclaredArtifactPath(t *testing.T) {

@@ -388,8 +388,12 @@ func TestQCConvergence_FourRoundLifecycle(t *testing.T) {
 		return &convergenceOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
 			return &roundDisciplineSession{id: "qc-r3", cfg: cfg, onTurn: func(prompt string, sc harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
 				assert.NotContains(t, sc.ToolHandlers, session.ToolSofaQCUpdateIssueHint)
-				assert.Contains(t, sc.SystemPrompt, frozenQCAuditSystemPrompt)
-				assert.Contains(t, prompt, frozenQCAuditSystemPrompt)
+				assert.Contains(t, sc.SystemPrompt, "frozen verification round. ONLY run the locked ")
+				assert.Contains(t, sc.SystemPrompt, "/qc-repros/* repros to verify whether existing open blockers are fixed")
+				assert.NotContains(t, sc.SystemPrompt, "/.sofa/rw/qc-repros")
+				assert.Contains(t, prompt, "frozen verification round. ONLY run the locked ")
+				assert.Contains(t, prompt, "/qc-repros/* repros to verify whether existing open blockers are fixed")
+				assert.NotContains(t, prompt, "/.sofa/rw/qc-repros")
 				assert.Contains(t, sc.SystemPrompt, "do NOT resolve that blocker")
 				for _, spec := range sc.HostTools {
 					assert.NotEqual(t, session.ToolSofaQCUpdateIssueHint, spec.Name)

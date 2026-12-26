@@ -107,7 +107,7 @@ type Config struct {
 }
 
 func (c Config) Clone() Config {
-	cloned := c
+	cloned := c //nolint:tmgocheck // slice fields are deep-cloned via element Clone; remaining pointer and cty fields are immutable plan handles
 	cloned.WritablePaths = slices.Clone(c.WritablePaths)
 	cloned.Tolerations = slices.Clone(c.Tolerations)
 	if c.Timeout != nil {
@@ -534,7 +534,9 @@ func validateToolUseInputAgainstConstraint(use ToolUse, inputType cty.Type) erro
 	if !unmarked.Type().IsObjectType() && !unmarked.Type().IsMapType() {
 		return nil
 	}
-	for fieldName, fieldVal := range unmarked.AsValueMap() {
+	fields := unmarked.AsValueMap()
+	for _, fieldName := range slices.Sorted(maps.Keys(fields)) {
+		fieldVal := fields[fieldName]
 		if !inputType.HasAttribute(fieldName) {
 			return fail("tool_use %q input field %q is not declared in tool %q", use.Name, fieldName, use.ToolID)
 		}
@@ -606,7 +608,9 @@ func validateStrictMap(val cty.Value, expected cty.Type, path string) error {
 	if !val.Type().IsMapType() && !val.Type().IsObjectType() {
 		return fail("%s must be a map", path)
 	}
-	for k, elem := range val.AsValueMap() {
+	entries := val.AsValueMap()
+	for _, k := range slices.Sorted(maps.Keys(entries)) {
+		elem := entries[k]
 		if err := validateStrictValueType(elem, expected.ElementType(), path+"."+k); err != nil {
 			return err
 		}
@@ -619,12 +623,14 @@ func validateStrictObject(val cty.Value, expected cty.Type, path string) error {
 		return fail("%s must be an object", path)
 	}
 	values := val.AsValueMap()
-	for k := range values {
+	for _, k := range slices.Sorted(maps.Keys(values)) {
 		if !expected.HasAttribute(k) {
 			return fail("%s has undeclared attribute %q", path, k)
 		}
 	}
-	for k, attrType := range expected.AttributeTypes() {
+	attrTypes := expected.AttributeTypes()
+	for _, k := range slices.Sorted(maps.Keys(attrTypes)) {
+		attrType := attrTypes[k]
 		elem, exists := values[k]
 		if !exists {
 			continue
@@ -874,7 +880,8 @@ func hasDynamicBlocks(block *golden.HclBlock) bool {
 }
 
 func (w *WorkerBlock) validateSchema(block *golden.HclBlock) error {
-	for name := range block.Attributes() {
+	attrs := block.Attributes()
+	for _, name := range slices.Sorted(maps.Keys(attrs)) {
 		if _, ok := workerAttributes[name]; ok || golden.MetaAttributeNames.Contains(name) {
 			continue
 		}
@@ -921,7 +928,8 @@ func validateNestedBlockSchema(
 	allowedAttrs map[string]struct{},
 	allowedNested map[string]struct{},
 ) error {
-	for name := range block.Attributes() {
+	attrs := block.Attributes()
+	for _, name := range slices.Sorted(maps.Keys(attrs)) {
 		if _, ok := allowedAttrs[name]; ok {
 			continue
 		}
@@ -993,7 +1001,8 @@ func (w *WorkerBlock) decodeNestedDeclarations(block *golden.HclBlock, ctx *hcl.
 }
 
 func findConflictingPath(existing map[string]string, candidate string) (string, bool) {
-	for existingPath, owner := range existing {
+	for _, existingPath := range slices.Sorted(maps.Keys(existing)) {
+		owner := existing[existingPath]
 		if existingPath == candidate ||
 			strings.HasPrefix(candidate, existingPath+"/") ||
 			strings.HasPrefix(existingPath, candidate+"/") {
@@ -1472,7 +1481,8 @@ func (w *WorkerBlock) validatePolicies() error {
 }
 
 func validateToolCallQuota(quota map[string]int, sessionToolIDs []string, scope string) error {
-	for toolName, limit := range quota {
+	for _, toolName := range slices.Sorted(maps.Keys(quota)) {
+		limit := quota[toolName]
 		if strings.TrimSpace(toolName) == "" {
 			return fail("%s tool_call_quota must not contain an empty tool name", scope)
 		}

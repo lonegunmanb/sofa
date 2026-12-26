@@ -25,7 +25,7 @@ const (
 	// DefaultMaxToolResultBytes caps one out-of-band result payload.
 	DefaultMaxToolResultBytes int64 = 4 << 20
 	// ContainerToolIPCDir is the workspace-external container root of the result channel.
-	ContainerToolIPCDir = "/.sofa/tool-ipc"
+	ContainerToolIPCDir = "/.sofa/rw/tool-ipc"
 	// ContainerToolIPCMountPerm is the outer mount permission: a non-root container user must be
 	// able to traverse into the directory but never list it.
 	ContainerToolIPCMountPerm fs.FileMode = 0o711

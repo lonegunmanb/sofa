@@ -164,7 +164,7 @@ func TestLocalLoopbackBridgeAllRPCsAndSecurity(t *testing.T) {
 		Profile:               "coder",
 		SystemPrompt:          "follow protocol",
 		WorkingDirectory:      "/workspace",
-		SessionStoreDirectory: "/.sofa/session-store",
+		SessionStoreDirectory: sandboxruntime.ContainerSessionStoreDir,
 		PermissionMode:        "approve_all",
 		Provider:              &matProvider,
 		HarnessEnv:            matHarnessEnv,
@@ -460,7 +460,7 @@ func TestContainerRunnerLinuxUDSAndWindowsTCPConfig(t *testing.T) {
 	harnessDir := t.TempDir()
 	tmpDir := t.TempDir()
 
-	// Linux host mode: mounts tmpDir at /.sofa/plugin, rewrites PLUGIN_UNIX_SOCKET_DIR, translates UDS path.
+	// Linux host mode: mounts tmpDir at ContainerPluginDir, rewrites PLUGIN_UNIX_SOCKET_DIR, translates UDS path.
 	linuxRunnerFn := runtime.NewContainerRunnerFunc(
 		sandboxConfigForTest(ws, harnessDir, "linux"),
 		"podman",
@@ -476,7 +476,7 @@ func TestContainerRunnerLinuxUDSAndWindowsTCPConfig(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, strings.HasPrefix(rLinux.ID(), "sofa-harness-"))
 
-	netType, hostAddr, err := rLinux.PluginToHost("unix", "/.sofa/plugin/plugin123")
+	netType, hostAddr, err := rLinux.PluginToHost("unix", sandboxruntime.ContainerPluginDir+"/plugin123")
 	require.NoError(t, err)
 	assert.Equal(t, "unix", netType)
 	assert.Equal(t, filepath.Join(tmpDir, "plugin123"), hostAddr)
@@ -936,6 +936,7 @@ func TestContainerRunnerResolvesNerdctlForKataOnLinux(t *testing.T) {
 	assert.Contains(t, joined, "--runtime\x00io.containerd.kata.v2")
 	// Isolated kernels lack host AF_UNIX forwarding, so the plugin port is published.
 	assert.Contains(t, joined, "-p\x00127.0.0.1::19500")
+	assert.NotContains(t, joined, sandboxruntime.ContainerPluginDir)
 	assert.NotContains(t, joined, "/.sofa/plugin")
 }
 

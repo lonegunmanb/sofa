@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/hashicorp/hcl/v2"
@@ -89,8 +90,9 @@ func resolveModuleSingleton(ctx *hcl.EvalContext, name string) (cty.Value, int) 
 	if count != 1 {
 		return cty.NilVal, count
 	}
-	for _, only := range unmarked.AsValueMap() {
-		return only, 1
+	entries := unmarked.AsValueMap()
+	for _, name := range slices.Sorted(maps.Keys(entries)) {
+		return entries[name], 1
 	}
 	return cty.NilVal, count
 }
@@ -337,7 +339,9 @@ func collectElementArtifacts(raw cty.Value, locals *workerListLocals, scope stri
 	if !unmarked.Type().IsObjectType() && !unmarked.Type().IsMapType() {
 		return nil
 	}
-	for name, member := range unmarked.AsValueMap() {
+	entries := unmarked.AsValueMap()
+	for _, name := range slices.Sorted(maps.Keys(entries)) {
+		member := entries[name]
 		artifact, ok := artifactFromMember(name, member)
 		if !ok {
 			continue
@@ -389,7 +393,9 @@ func collectElementImports(raw cty.Value, locals *workerListLocals, scope string
 	if !unmarked.Type().IsObjectType() && !unmarked.Type().IsMapType() {
 		return nil
 	}
-	for name, member := range unmarked.AsValueMap() {
+	entries := unmarked.AsValueMap()
+	for _, name := range slices.Sorted(maps.Keys(entries)) {
+		member := entries[name]
 		obj, _ := member.UnmarkDeep()
 		if obj == cty.NilVal || obj.IsNull() || !obj.IsKnown() || !obj.Type().IsObjectType() {
 			continue

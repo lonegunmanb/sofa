@@ -78,7 +78,7 @@ func Invoke(ctx context.Context, in Input) (ToolResponse[Output], error) {
 			compiled, err := compiler.Compile(t.Context(), spec.RuntimeDTO())
 			require.NoError(t, err)
 
-			assert.Equal(t, "/.sofa/tools/"+spec.ID+tc.wantSuffix, compiled.ContainerPath)
+			assert.Equal(t, "/.sofa/ro/tools/"+spec.ID+tc.wantSuffix, compiled.ContainerPath)
 			assert.Equal(t, tc.targetOS, compiled.TargetOS)
 			assert.Equal(t, "tool"+tc.wantSuffix, filepath.Base(compiled.BinaryPath))
 
@@ -297,7 +297,7 @@ func TestExecutorHostModeExternalToolRelocatesBundleAndRedacts(t *testing.T) {
 	assert.Equal(t, secretVal, gotEnv["EXTERNAL_TOKEN"])
 	assert.Equal(t, secretVal, decodeJSONValue(t, res.ValidatedOutput).GetAttr("token").AsString())
 
-	// Container mode keeps the /.sofa/bundle rewrite and must not be affected by host fields.
+	// Container mode keeps the /.sofa/ro/bundle rewrite and must not be affected by host fields.
 	var containerCmd []string
 	containerExec := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
 		Validator:    ctyvalidator.New(),
@@ -322,7 +322,7 @@ func TestExecutorHostModeExternalToolRelocatesBundleAndRedacts(t *testing.T) {
 	}, []byte(`{"q":"hi"}`))
 	require.NoError(t, err)
 	require.True(t, cres.Accepted)
-	assert.Equal(t, []string{"sh", "/.sofa/bundle/config/host_tool.sh"}, containerCmd)
+	assert.Equal(t, []string{"sh", "/.sofa/ro/bundle/config/host_tool.sh"}, containerCmd)
 }
 
 func TestExecutorHostModeExternalToolRedactsFailure(t *testing.T) {

@@ -41,7 +41,7 @@ type Pin struct {
 	TaskID     string    `json:"task_id,omitempty"`
 	Generation uint64    `json:"generation,omitempty"`
 	BlobKeys   []string  `json:"blob_keys,omitempty"`
-	CreatedAt  time.Time `json:"created_at,omitempty"`
+	CreatedAt  time.Time `json:"created_at,omitempty"` //nolint:tmgocheck // preserve the legacy artifact pin JSON contract for this out-of-scope field
 }
 
 // SystemPinHolder returns the deterministic holder of one task's terminal pin.
@@ -309,7 +309,7 @@ func (s *FilePinStore) Pin(ctx context.Context, pin Pin) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.mem.KeyGuard().Protect(ctx, normalized.BlobKeys, func() error {
+	return s.mem.KeyGuard().Protect(ctx, normalized.BlobKeys, func() error { //nolint:tmgocheck // Pin mutation must hold s.mu across the key-guard critical section to serialize with concurrent pin/unpin
 		return s.pinLocked(ctx, normalized)
 	})
 }

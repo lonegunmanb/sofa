@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"maps"
+	"path"
 	"slices"
 	"sort"
 	"strings"
@@ -1221,7 +1222,7 @@ func buildWorkerArtifactsObject(workerCfg cty.Value, runtimeArtifacts map[string
 		}
 		containerPath := art.ContainerPath()
 		if hasRT && rt.ContainerPath != "" {
-			containerPath = rt.ContainerPath
+			containerPath = normalizeArtifactContainerPath(rt.ContainerPath, rt.RelPath)
 		}
 		out[name] = cty.ObjectVal(map[string]cty.Value{
 			"id":          idVal,
@@ -1239,10 +1240,7 @@ func buildWorkerArtifactsObject(workerCfg cty.Value, runtimeArtifacts map[string
 		if _, exists := out[name]; exists {
 			continue
 		}
-		containerPath := rt.ContainerPath
-		if containerPath == "" {
-			containerPath = workerspec.Artifact{Name: name, Path: rt.RelPath}.ContainerPath()
-		}
+		containerPath := normalizeArtifactContainerPath(rt.ContainerPath, rt.RelPath)
 		out[name] = cty.ObjectVal(map[string]cty.Value{
 			"id":          cty.StringVal(rt.ID),
 			"name":        cty.StringVal(name),
@@ -1259,6 +1257,34 @@ func buildWorkerArtifactsObject(workerCfg cty.Value, runtimeArtifacts map[string
 		return cty.EmptyObjectVal
 	}
 	return cty.ObjectVal(out)
+}
+
+// normalizeArtifactContainerPath projects persisted artifact metadata onto the canonical
+// dual-root artifact path. Pre-cutover metadata may still carry the retired /.sofa/artifacts
+// root; exact roots and slash-delimited children are rewritten while canonical and lookalike
+// paths stay unchanged. When no persisted container path is available it is derived from the
+// validated relative path.
+func normalizeArtifactContainerPath(containerPath, relPath string) string {
+	if strings.TrimSpace(containerPath) == "" {
+		return workerspec.Artifact{Path: relPath}.ContainerPath()
+	}
+	if strings.Contains(containerPath, `\`) || !strings.HasPrefix(containerPath, "/") {
+		return containerPath
+	}
+	for _, seg := range strings.Split(containerPath, "/") {
+		if seg == ".." {
+			return containerPath
+		}
+	}
+	const legacyArtifactsRoot = "/.sofa/artifacts"
+	cleaned := path.Clean(containerPath)
+	if cleaned == legacyArtifactsRoot {
+		return workerspec.ContainerArtifactsRoot
+	}
+	if strings.HasPrefix(cleaned, legacyArtifactsRoot+"/") {
+		return workerspec.ContainerArtifactsRoot + strings.TrimPrefix(cleaned, legacyArtifactsRoot)
+	}
+	return containerPath
 }
 
 func extractPlannedArtifacts(workerCfg cty.Value) map[string]workerspec.Artifact {
@@ -1353,7 +1379,8 @@ func initialLocalValues(ctx *hcl.EvalContext) map[string]cty.Value {
 func parseLocalExpressions(localExprs map[string]string) (map[string]hcl.Expression, map[string][]string, error) {
 	parsed := make(map[string]hcl.Expression, len(localExprs))
 	deps := make(map[string][]string, len(localExprs))
-	for name, raw := range localExprs {
+	for _, name := range slices.Sorted(maps.Keys(localExprs)) {
+		raw := localExprs[name]
 		expr, diags := hclsyntax.ParseExpression([]byte(raw), "local."+name, hcl.InitialPos)
 		if diags.HasErrors() {
 			return nil, nil, fmt.Errorf("parse local.%s: %w", name, diags)

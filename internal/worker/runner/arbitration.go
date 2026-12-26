@@ -1046,7 +1046,7 @@ func (r *WorkerRunner) publishApprovedE2(
 	artSvc *artifact.Service,
 	basedSource, baseSHA string,
 	restoredCheckpointSeq uint64,
-	workspaceDir, artifactsDir string,
+	workspaceDir, artifactsDir, artifactsRoot string,
 	artifactDecls []workerspec.Artifact,
 	resultJSON json.RawMessage,
 ) (NodeOutcome, error) {
@@ -1070,7 +1070,7 @@ func (r *WorkerRunner) publishApprovedE2(
 			return NodeOutcome{Status: StatusFailed, FailureReason: valErr.Error()}, valErr
 		}
 		if len(issues) > 0 {
-			return NodeOutcome{Status: StatusFailed, FailureReason: formatArtifactIssuesPrompt(issues)}, nil
+			return NodeOutcome{Status: StatusFailed, FailureReason: formatArtifactIssuesPromptWithRoot(issues, artifactsRoot)}, nil
 		}
 		sort.Slice(validDecls, func(i, j int) bool { return validDecls[i].Name < validDecls[j].Name })
 		publishedArts, err = artSvc.Publish(ctx, req.RunID, artifactsDir, validDecls)

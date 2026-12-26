@@ -2,6 +2,8 @@ package spec
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/golden"
@@ -43,7 +45,7 @@ type SerializedConfig struct {
 }
 
 func (c SerializedConfig) Clone() SerializedConfig {
-	cloned := c
+	cloned := c //nolint:tmgocheck // slice fields are deep-cloned via element Clone; remaining pointer and cty fields are immutable plan handles
 	if c.Items != nil {
 		cloned.Items = make([]NamedWorkerItem, len(c.Items))
 		for i, item := range c.Items {
@@ -200,7 +202,8 @@ func (d *SerializedWorkerBlock) ExecuteDuringPlan() error {
 }
 
 func validateSerializedWorkerSchema(block *golden.HclBlock, scope string) error {
-	for name := range block.Attributes() {
+	attrs := block.Attributes()
+	for _, name := range slices.Sorted(maps.Keys(attrs)) {
 		if _, ok := serializedWorkerAttributes[name]; ok {
 			continue
 		}

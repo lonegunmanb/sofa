@@ -74,11 +74,11 @@ func TestIssue167_ResumedGrantExpansionExactRenderedMountBudget(t *testing.T) {
 		QCHarness:        &harnessspec.HarnessConfig{Name: "qc"},
 	}
 
-	require.Equal(t, 3976, issue167RenderedMountBytes(t, params, workHarnessDir, qcHarnessDir))
+	require.Equal(t, 4006, issue167RenderedMountBytes(t, params, workHarnessDir, qcHarnessDir))
 
 	expanded := params
 	expanded.WritablePaths = []string{"src/**", "generated/report.txt"}
-	require.Equal(t, 4273, issue167RenderedMountBytes(t, expanded, workHarnessDir, qcHarnessDir))
+	require.Equal(t, 4303, issue167RenderedMountBytes(t, expanded, workHarnessDir, qcHarnessDir))
 
 	_, err = (&WorkerRunner{}).startNodeContainerForEpoch(t.Context(), expanded)
 	require.Error(t, err)
@@ -96,7 +96,7 @@ func TestIssue167_ResumedGrantExpansionExactRenderedMountBudget(t *testing.T) {
 	ordered := params
 	ordered.WritablePaths = []string{"src/**", "generated/report.txt", "generated"}
 	orderedBytes := issue167RenderedMountBytes(t, ordered, workHarnessDir, qcHarnessDir)
-	require.Equal(t, 4273, orderedBytes)
+	require.Equal(t, 4303, orderedBytes)
 	require.NoDirExists(t, generatedDir, "preflight must not mutate the workspace")
 	_, err = (&WorkerRunner{}).startNodeContainerForEpoch(t.Context(), ordered)
 	require.Error(t, err)
@@ -191,10 +191,10 @@ func TestIssue167_RenderedMountBudgetCountsNerdctlNestingVolumes(t *testing.T) {
 
 	// Default rootful store: src/** control fits at 3981 and the approved extra mount overflows.
 	defaultControlBytes := issue167RenderedMountBytes(t, params, workHarnessDir, qcHarnessDir)
-	require.Equal(t, 3981, defaultControlBytes, "default rootful named-volume backing paths and Driver=local must be charged")
+	require.Equal(t, 4011, defaultControlBytes, "default rootful named-volume backing paths and Driver=local must be charged")
 	defaultExpanded := params
 	defaultExpanded.WritablePaths = []string{"src/**", "generated/report.txt"}
-	require.Equal(t, 4243, issue167RenderedMountBytes(t, defaultExpanded, workHarnessDir, qcHarnessDir))
+	require.Equal(t, 4273, issue167RenderedMountBytes(t, defaultExpanded, workHarnessDir, qcHarnessDir))
 
 	// Configured nerdctl volume store: the two nesting backing paths add 152 bytes. An explicit
 	// empty static scope still fits at 3630, but approving src/** moves the rendered label to 4133.
@@ -209,12 +209,12 @@ func TestIssue167_RenderedMountBudgetCountsNerdctlNestingVolumes(t *testing.T) {
 	control := params
 	control.WritablePaths = []string{}
 	controlBytes := issue167RenderedMountBytes(t, control, workHarnessDir, qcHarnessDir)
-	require.Equal(t, 3630, controlBytes, "configured data_root and namespace must widen both named-volume backing paths")
+	require.Equal(t, 3660, controlBytes, "configured data_root and namespace must widen both named-volume backing paths")
 
 	expanded := params
 	expanded.WritablePaths = []string{"src/**"}
 	expandedBytes := issue167RenderedMountBytes(t, expanded, workHarnessDir, qcHarnessDir)
-	require.Equal(t, 4133, expandedBytes)
+	require.Equal(t, 4163, expandedBytes)
 	require.Greater(t, expandedBytes, sandboxspec.ContainerdMountLabelByteLimit)
 
 	_, err = (&WorkerRunner{}).startNodeContainerForEpoch(t.Context(), expanded)
@@ -240,9 +240,9 @@ func TestIssue167_RenderedMountBudgetCountsNerdctlNestingVolumes(t *testing.T) {
 	t.Setenv("NERDCTL_TOML", quotedNerdctlTOML)
 
 	quotedControlBytes := issue167RenderedMountBytes(t, control, workHarnessDir, qcHarnessDir)
-	require.Equal(t, 3630, quotedControlBytes, "quoted-key configured data_root and namespace must widen both named-volume backing paths")
+	require.Equal(t, 3660, quotedControlBytes, "quoted-key configured data_root and namespace must widen both named-volume backing paths")
 	quotedExpandedBytes := issue167RenderedMountBytes(t, expanded, workHarnessDir, qcHarnessDir)
-	require.Equal(t, 4133, quotedExpandedBytes)
+	require.Equal(t, 4163, quotedExpandedBytes)
 	require.Greater(t, quotedExpandedBytes, sandboxspec.ContainerdMountLabelByteLimit)
 
 	_, err = (&WorkerRunner{}).startNodeContainerForEpoch(t.Context(), expanded)

@@ -826,6 +826,10 @@ func (s *runState) qcReprosPromptRoot() string {
 	return qcReprosPromptRootFor(s.cfg.workSandbox.Runtime, s.roots.qcReprosDir)
 }
 
+func (s *runState) promptPathLayout() promptPathLayout {
+	return newPromptPathLayoutWithQCRepros(s.cfg.workSandbox.Runtime, s.roots.workspaceDir, s.roots.qcReprosDir)
+}
+
 func (s *runState) effectiveQCAuditRound() int {
 	if s == nil {
 		return 0
@@ -1344,7 +1348,7 @@ func (r *WorkerRunner) finalizeRun(ctx context.Context, req NodeExecutionRequest
 			return failedOutcome(valErr)
 		}
 		if len(issues) > 0 {
-			return NodeOutcome{Status: StatusFailed, FailureReason: formatArtifactIssuesPrompt(issues)}, nil
+			return NodeOutcome{Status: StatusFailed, FailureReason: formatArtifactIssuesPromptWithRoot(issues, st.promptPathLayout().artifactsRoot)}, nil
 		}
 		sort.Slice(validDecls, func(i, j int) bool {
 			return validDecls[i].Name < validDecls[j].Name
@@ -1367,6 +1371,6 @@ func (r *WorkerRunner) publishApprovedE2Outcome(ctx context.Context, st *runStat
 	}
 	return r.publishApprovedE2(
 		ctx, st.req, st.ckptMgr, st.artSvc, st.cfg.basedSource, st.baseSHA, st.restoredCheckpointSeq,
-		st.roots.workspaceDir, st.roots.artifactsDir, st.artifactDecls, approvedResult,
+		st.roots.workspaceDir, st.roots.artifactsDir, st.promptPathLayout().artifactsRoot, st.artifactDecls, approvedResult,
 	)
 }

@@ -126,7 +126,7 @@ func TestQC275NerdctlStagedMountLayoutFitsAndReachesLauncher(t *testing.T) {
 	require.NotEmpty(t, tc.roots.mountSourceDir, "nerdctl mount sources must use short worker-private symlinks")
 	legacyBytes := issue167RenderedMountBytes(t, tc.legacy, tc.workHarness, tc.qcHarness)
 	stagedBytes := issue167RenderedMountBytes(t, tc.staged, tc.workHarness, tc.qcHarness)
-	require.Equal(t, 3976, legacyBytes)
+	require.Equal(t, 4006, legacyBytes)
 	require.NotEmpty(t, tc.staged.SofaRORootDir)
 	require.NotEmpty(t, tc.staged.SofaRWRootDir)
 	require.LessOrEqual(t, stagedBytes, 2100, "dual-root staged nerdctl layout must be far below the legacy 4096-byte ceiling")

@@ -8,9 +8,9 @@ import (
 
 const (
 	// ContainerArtifactsRoot is the in-container root for published worker artifacts.
-	ContainerArtifactsRoot = "/.sofa/artifacts"
+	ContainerArtifactsRoot = "/.sofa/rw/artifacts"
 	// ContainerImportsRoot is the in-container root for staged import_artifact trees.
-	ContainerImportsRoot = "/.sofa/imports"
+	ContainerImportsRoot = "/.sofa/ro/imports"
 	// HostArtifactsRoot is the workspace-relative root for published worker artifacts.
 	HostArtifactsRoot = ".sofa/artifacts"
 	// HostImportsRoot is the workspace-relative root for staged import_artifact trees.

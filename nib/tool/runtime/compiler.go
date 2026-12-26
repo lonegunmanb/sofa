@@ -19,7 +19,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/tool/gotool"
 )
 
-const containerToolsDir = "/.sofa/tools"
+const containerToolsDir = "/.sofa/ro/tools"
 
 // CompiledTool describes a host-compiled and cached static binary for a go_tool.
 type CompiledTool struct {

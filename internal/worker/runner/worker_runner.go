@@ -775,7 +775,7 @@ type qcRoundParams struct {
 	QCSkillsRoot string
 	// ToolIPCDir is the host root of the QC role's out-of-band tool result channel.
 	ToolIPCDir string
-	// QCReprosDir is the per-node host directory backing /.sofa/qc-repros for QC-to-Worker repro handoff.
+	// QCReprosDir is the per-node host directory backing /.sofa/rw/qc-repros for QC-to-Worker repro handoff.
 	QCReprosDir string
 	// Req carries the node execution request so a container-mode QC session can exec into the shared
 	// epoch container and reap its orphans.
@@ -1479,9 +1479,13 @@ func appendPromptSection(base, extra string) string {
 	return base + "\n\n" + extra
 }
 
-func formatArtifactIssuesPrompt(issues []artifact.Issue) string {
+func formatArtifactIssuesPromptWithRoot(issues []artifact.Issue, artifactsRoot string) string {
+	root := strings.TrimSpace(artifactsRoot)
+	if root == "" {
+		root = workerspec.ContainerArtifactsRoot
+	}
 	var b strings.Builder
-	b.WriteString("Artifact validation failed after Work completion. Fix all missing/invalid artifacts under /.sofa/artifacts and resubmit:\n")
+	fmt.Fprintf(&b, "Artifact validation failed after Work completion. Fix all missing/invalid artifacts under %s and resubmit:\n", root)
 	for _, iss := range issues {
 		pathStr := ""
 		if iss.Path != nil {
@@ -1602,10 +1606,11 @@ func qcDeltaLineSet(spans *session.UnifiedDiffDeltaSpans) session.DeltaLineSet {
 }
 
 func buildQCPromptForRound(redactor *redact.Redactor, explicit string, p qcRoundParams) string {
+	layout := newPromptPathLayoutWithQCRepros(p.QCSandbox.Runtime, p.WorkspaceDir, p.QCReprosDir)
 	if p.Frozen {
-		return buildFrozenQCPrompt(p.Round, p.Ledger, qcReprosPromptRootFor(p.QCSandbox.Runtime, p.QCReprosDir))
+		return buildFrozenQCPrompt(p.Round, p.Ledger, layout)
 	}
-	base := buildQCPromptWithPrevSHA(redactor, explicit, p.Round, p.Criteria, p.Ledger, p.PrevRoundSHA)
+	base := buildQCPromptWithPrevSHALayout(redactor, explicit, p.Round, p.Criteria, p.Ledger, p.PrevRoundSHA, layout)
 	if p.RelRound < 2 {
 		return base
 	}
@@ -1624,10 +1629,10 @@ func buildQCPromptForRound(redactor *redact.Redactor, explicit string, p qcRound
 	return appendPromptSection(base, strings.TrimSpace(extra.String()))
 }
 
-func buildFrozenQCPrompt(round int, ledger *session.QCLedger, qcReprosRoot string) string {
+func buildFrozenQCPrompt(round int, ledger *session.QCLedger, layout promptPathLayout) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "QC Audit Round %d (Frozen Verification Round)\n\n", round)
-	b.WriteString(frozenQCAuditSystemPrompt)
+	b.WriteString(frozenQCAuditSystemPromptFor(layout))
 	b.WriteString("\n\n")
 	if ledger != nil {
 		open := ledger.OpenBlockerIssuesSnapshot()
@@ -1636,7 +1641,7 @@ func buildFrozenQCPrompt(round int, ledger *session.QCLedger, qcReprosRoot strin
 			for _, iss := range open {
 				fmt.Fprintf(&b, "- %s [%s/%s]: %s", iss.ID, iss.Criterion, iss.Code, iss.Message)
 				if iss.ReproFile != "" {
-					fmt.Fprintf(&b, " — locked repro_file: %s", formatQCReproFilePath(qcReprosRoot, iss.ReproFile))
+					fmt.Fprintf(&b, " — locked repro_file: %s", formatQCReproFilePath(layout.qcReprosRoot, iss.ReproFile))
 				}
 				if iss.RepairHint != "" {
 					fmt.Fprintf(&b, " — repair_hint: %s", iss.RepairHint)
@@ -1653,10 +1658,10 @@ func buildFrozenQCPrompt(round int, ledger *session.QCLedger, qcReprosRoot strin
 }
 
 func buildQCPrompt(redactor *redact.Redactor, explicit string, round int, criteria map[string]string, ledger *session.QCLedger) string {
-	return buildQCPromptWithPrevSHA(redactor, explicit, round, criteria, ledger, "")
+	return buildQCPromptWithPrevSHALayout(redactor, explicit, round, criteria, ledger, "", newPromptPathLayout("podman", sandboxruntime.DefaultContainerWorkingDir))
 }
 
-func buildQCPromptWithPrevSHA(redactor *redact.Redactor, explicit string, round int, criteria map[string]string, ledger *session.QCLedger, prevRoundSHA string) string {
+func buildQCPromptWithPrevSHALayout(redactor *redact.Redactor, explicit string, round int, criteria map[string]string, ledger *session.QCLedger, prevRoundSHA string, layout promptPathLayout) string {
 	var b strings.Builder
 	if strings.TrimSpace(explicit) != "" {
 		b.WriteString(strings.TrimSpace(explicit))
@@ -1672,12 +1677,13 @@ func buildQCPromptWithPrevSHA(redactor *redact.Redactor, explicit string, round 
 		fmt.Fprintf(&b, "- %s: %s\n", k, criteria[k])
 	}
 	b.WriteString("\n")
-	b.WriteString(formatQCRoundAuditDiscipline(round, prevRoundSHA))
+	b.WriteString(formatQCRoundAuditDisciplineLayout(round, prevRoundSHA, layout))
 	b.WriteString("\n")
 	if ledger != nil {
 		writeQCPromptLedgerSection(&b, redactor, round, ledger, prevRoundSHA)
 	}
-	fmt.Fprintf(&b, "\nInspect frozen /workspace and /.sofa/artifacts, use %s to inspect the ledger, %s / %s / %s as needed, and finish with %s.",
+	fmt.Fprintf(&b, "\nInspect frozen %s and %s, use %s to inspect the ledger, %s / %s / %s as needed, and finish with %s.",
+		layout.workingDir, layout.artifactsRoot,
 		toolSofaQCListIssues, session.ToolSofaQCOpenIssues, session.ToolSofaQCUpdateIssueHint, session.ToolSofaQCResolveIssues, session.ToolSofaQCSubmitVerdict)
 	return strings.TrimSpace(b.String())
 }
@@ -1722,7 +1728,7 @@ func writeQCPromptLedgerSection(b *strings.Builder, redactor *redact.Redactor, r
 	}
 }
 
-func formatQCRoundAuditDiscipline(round int, prevRoundSHA string) string {
+func formatQCRoundAuditDisciplineLayout(round int, prevRoundSHA string, layout promptPathLayout) string {
 	validPrevSHA := strings.TrimSpace(prevRoundSHA)
 	if !git.IsValidCommitSHA(validPrevSHA) {
 		validPrevSHA = ""
@@ -1741,6 +1747,6 @@ func formatQCRoundAuditDiscipline(round int, prevRoundSHA string) string {
 		"  1. (1) verifying whether previously opened blockers are fixed using each blocker's locked `repro_file` / closure condition. If the original repro now passes, you MUST resolve that `issue_id` via `sofa_qc_resolve_issues` (never swap `repro_file` on an existing `issue_id`; `sofa_qc_update_issue_hint` rejects replacing a locked `repro_file`).\n" +
 		"  2. (2) inspecting ONLY the incremental fix diff (" + diffTarget + ") to verify the fix did not introduce genuine regressions or break a gate/invariant.\n" +
 		"  3. Do NOT re-audit unchanged pre-existing code to hunt for brand-new secondary edge cases. Do NOT open new blockers on untouched code from earlier rounds unless it is a severe production defect (security vulnerability, data corruption/loss, panic/crash, or deadlock/fencing bypass).\n" +
-		"- Any genuine regression found in " + diffTarget + " MUST be opened as a new `issue_id` via `sofa_qc_open_issues` (which automatically stamps `opened_in_round`) with a runnable repro in `/.sofa/qc-repros/`.\n" +
+		"- Any genuine regression found in " + diffTarget + " MUST be opened as a new `issue_id` via `sofa_qc_open_issues` (which automatically stamps `opened_in_round`) with a runnable repro in `" + qcReprosDisplayRoot(layout) + "/`.\n" +
 		"- Newly noticed minor or esoteric edge cases on untouched code MUST be recorded as `nit`/`suggestion` (non-blocking) or omitted so rounds converge cleanly."
 }

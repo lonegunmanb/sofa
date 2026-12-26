@@ -219,10 +219,10 @@ func (r *WorkerRunner) validateWorkArtifacts(ctx context.Context, st *runState) 
 	}
 	if st.artifactReworks < st.maxArtReworks {
 		st.artifactReworks++
-		st.reworkPrompt = formatArtifactIssuesPrompt(artIssues)
+		st.reworkPrompt = formatArtifactIssuesPromptWithRoot(artIssues, st.promptPathLayout().artifactsRoot)
 		return NodeOutcome{}, loopContinue, nil
 	}
-	return NodeOutcome{Status: StatusFailed, FailureReason: formatArtifactIssuesPrompt(artIssues)}, loopReturn, nil
+	return NodeOutcome{Status: StatusFailed, FailureReason: formatArtifactIssuesPromptWithRoot(artIssues, st.promptPathLayout().artifactsRoot)}, loopReturn, nil
 }
 
 func (r *WorkerRunner) prepareQCWorkspaceForRound(ctx context.Context, st *runState) error {

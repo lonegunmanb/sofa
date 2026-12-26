@@ -714,11 +714,11 @@ dynamic_worker "verify" {
 	require.NoError(t, err)
 	cfg := d.DynamicWorkerConfig().Items[0].Config
 	require.Equal(t,
-		"Read /.sofa/artifacts/summary.md and /.sofa/imports/in",
+		"Read /.sofa/rw/artifacts/summary.md and /.sofa/ro/imports/in",
 		cfg.SystemPrompt.AsString())
 	require.NotNil(t, cfg.QC)
 	criteria := cfg.QC.Criteria.AsValueMap()
-	require.Equal(t, "verify /.sofa/artifacts/summary.md", criteria["artifact_path"].AsString())
+	require.Equal(t, "verify /.sofa/rw/artifacts/summary.md", criteria["artifact_path"].AsString())
 }
 
 func TestDynamicWorkerHostSandboxArtifactPaths(t *testing.T) {
@@ -775,7 +775,7 @@ dynamic_worker "verify" {
 	d, err = decodeDynamicWorkerHCL(t, src("sandbox.go_env"), vars)
 	require.NoError(t, err)
 	require.Equal(t,
-		"Read /.sofa/artifacts/summary.md and /.sofa/imports/in",
+		"Read /.sofa/rw/artifacts/summary.md and /.sofa/ro/imports/in",
 		d.DynamicWorkerConfig().Items[0].Config.SystemPrompt.AsString())
 }
 

@@ -71,17 +71,17 @@ func appendSandboxAndSystemMountDescriptors(descriptors []sandboxspec.MountDescr
 		target   string
 		readOnly bool
 	}{
-		{layout.BundleDir, "/.sofa/bundle", true},
-		{layout.SkillsDir, "/.sofa/skills", true},
-		{layout.ImportsDir, "/.sofa/imports", true},
-		{layout.ArtifactsDir, "/.sofa/artifacts", artifactsRO},
+		{layout.BundleDir, ContainerROBundleDir, true},
+		{layout.SkillsDir, ContainerROSkillsDir, true},
+		{layout.ImportsDir, ContainerROImportsDir, true},
+		{layout.ArtifactsDir, ContainerRWArtifactsDir, artifactsRO},
 		{layout.PreviousEpochDir, ContainerPreviousEpochDir, true},
-		{layout.ToolsDir, "/.sofa/tools", true},
+		{layout.ToolsDir, ContainerROToolsDir, true},
 		{layout.ToolIPCDir, ContainerToolIPCDir, false},
 		{layout.QCReprosDir, ContainerQCReprosDir, layout.ReadOnlyQCRepros},
-		{layout.HarnessDir, "/.sofa/harness", true},
-		{layout.SessionStoreDir, "/.sofa/session-store", false},
-		{layout.PluginSocketDir, "/.sofa/plugin", false},
+		{layout.HarnessDir, ContainerHarnessDir, true},
+		{layout.SessionStoreDir, ContainerSessionStoreDir, false},
+		{layout.PluginSocketDir, ContainerPluginDir, false},
 	}
 	for _, mount := range systemMounts {
 		trimmed := strings.TrimSpace(mount.hostDir)

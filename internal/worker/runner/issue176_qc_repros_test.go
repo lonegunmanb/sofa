@@ -22,7 +22,7 @@ import (
 )
 
 func TestIssue176_DefaultOnPromptsAndRoleMounts(t *testing.T) {
-	t.Run("container QC prompt advertises /.sofa/qc-repros and repro_file by default", func(t *testing.T) {
+	t.Run("container QC prompt advertises /.sofa/rw/qc-repros and repro_file by default", func(t *testing.T) {
 		prompt := buildQCSystemPrompt(qcRuntimeContractInput{
 			SandboxRuntime: "docker",
 			WorkingDir:     "/workspace",
@@ -66,7 +66,7 @@ func TestIssue176_DefaultOnPromptsAndRoleMounts(t *testing.T) {
 		}
 		verdict := session.QCVerdict{Decision: "revise", Summary: "2 blockers"}
 		rework := formatQCRevisePrompt(verdict, issues)
-		assert.Contains(t, rework, "Repro test file (read-only): /.sofa/qc-repros/r1_nil_deref_test.go")
+		assert.Contains(t, rework, "Repro test file (read-only): /.sofa/rw/qc-repros/r1_nil_deref_test.go")
 		assert.Contains(t, rework, "confirm it fails (red)")
 		assert.Contains(t, rework, "passes (green)")
 
@@ -101,11 +101,11 @@ func TestIssue176_DefaultOnPromptsAndRoleMounts(t *testing.T) {
 			QCLedger:       ledger,
 		})
 		assert.Contains(t, workPrompt, "repro_file")
-		assert.Contains(t, workPrompt, "/.sofa/qc-repros")
+		assert.Contains(t, workPrompt, "/.sofa/rw/qc-repros")
 		assert.Contains(t, workPrompt, "- Repro file: r1_bug_test.go")
 
-		recovered := formatRecoveredQCPromptWithReprosRoot(ledger, false, "/.sofa/qc-repros")
-		assert.Contains(t, recovered, "Repro test file (read-only): /.sofa/qc-repros/r1_bug_test.go")
+		recovered := formatRecoveredQCPromptWithReprosRoot(ledger, false, "/.sofa/rw/qc-repros")
+		assert.Contains(t, recovered, "Repro test file (read-only): /.sofa/rw/qc-repros/r1_bug_test.go")
 	})
 
 	t.Run("revise triage and arbitration prompts include repro_file and scrub secrets", func(t *testing.T) {
@@ -147,7 +147,7 @@ func TestIssue176_DefaultOnPromptsAndRoleMounts(t *testing.T) {
 			Criteria:    map[string]string{"correctness": "must work"},
 			UnmetIssues: []session.QCIssue{issue},
 		})
-		assert.Contains(t, arbRework, "- Repro test file (read-only): /.sofa/qc-repros/r1_clean_test.go")
+		assert.Contains(t, arbRework, "- Repro test file (read-only): /.sofa/rw/qc-repros/r1_clean_test.go")
 	})
 
 	t.Run("role mount layouts and HarnessEnv enforce ro/rw isolation and immutability", func(t *testing.T) {
@@ -434,7 +434,7 @@ func TestIssue176_QC003_HostModeArbitrationAndNegotiationReworkPrompts(t *testin
 		Criteria:    map[string]string{"correctness": "must work"},
 		UnmetIssues: issues,
 	})
-	assert.Contains(t, arbDefault, "- Repro test file (read-only): /.sofa/qc-repros/r1_bug_test.go")
+	assert.Contains(t, arbDefault, "- Repro test file (read-only): /.sofa/rw/qc-repros/r1_bug_test.go")
 
 	arbHost := session.FormatArbitrationReworkPrompt(session.ArbitrationReworkPromptInput{
 		Criteria:     map[string]string{"correctness": "must work"},
@@ -444,7 +444,7 @@ func TestIssue176_QC003_HostModeArbitrationAndNegotiationReworkPrompts(t *testin
 	assert.Contains(t, arbHost, "- Repro test file (read-only): /tmp/exec-host/qc-repros/r1_bug_test.go")
 
 	negDefault := formatQCNegotiationReworkPrompt(issues)
-	assert.Contains(t, negDefault, "Repro test file (read-only): /.sofa/qc-repros/r1_bug_test.go")
+	assert.Contains(t, negDefault, "Repro test file (read-only): /.sofa/rw/qc-repros/r1_bug_test.go")
 
 	negHost := formatQCNegotiationReworkPromptWithReprosRoot(issues, hostRoot)
 	assert.Contains(t, negHost, "Repro test file (read-only): /tmp/exec-host/qc-repros/r1_bug_test.go")

@@ -18,13 +18,14 @@ func TestExecRunnerContainerPluginDirDualRoot(t *testing.T) {
 	t.Parallel()
 
 	hostSocketDir := t.TempDir()
+	const overrideDir = "/.sofa/custom-plugin"
 	spec := runtime.ExecRunnerSpec{
 		RuntimeBin:         "podman",
 		HostOS:             "linux",
 		ContainerName:      "sofa-node-dual-root",
 		Entrypoint:         "/.sofa/harness/h0/sofa-harness-copilot",
 		PluginSocketDir:    hostSocketDir,
-		ContainerPluginDir: "  " + sandboxruntime.ContainerRWPluginDir + "/  ",
+		ContainerPluginDir: "  " + overrideDir + "/  ",
 	}
 	cfg := runtime.ExecClientConfig(spec, runtime.OpenerOptions{})
 	cmd := exec.Command("ignored")
@@ -39,8 +40,9 @@ func TestExecRunnerContainerPluginDirDualRoot(t *testing.T) {
 	require.True(t, ok)
 
 	joined := strings.Join(execRunner.Args(), "\x00")
-	assert.Contains(t, joined, "-e\x00PLUGIN_UNIX_SOCKET_DIR="+sandboxruntime.ContainerRWPluginDir)
+	assert.Contains(t, joined, "-e\x00PLUGIN_UNIX_SOCKET_DIR="+overrideDir)
 	assert.NotContains(t, joined, "PLUGIN_UNIX_SOCKET_DIR="+sandboxruntime.ContainerPluginDir)
+	assert.NotContains(t, joined, "PLUGIN_UNIX_SOCKET_DIR=/.sofa/plugin")
 
 	translator, ok := r.(interface {
 		PluginToHost(string, string) (string, string, error)
@@ -48,7 +50,7 @@ func TestExecRunnerContainerPluginDirDualRoot(t *testing.T) {
 	})
 	require.True(t, ok)
 
-	netType, hostAddr, err := translator.PluginToHost("unix", sandboxruntime.ContainerRWPluginDir+"/plugin123")
+	netType, hostAddr, err := translator.PluginToHost("unix", overrideDir+"/plugin123")
 	require.NoError(t, err)
 	assert.Equal(t, "unix", netType)
 	assert.Equal(t, filepath.Join(hostSocketDir, "plugin123"), hostAddr)
@@ -56,25 +58,25 @@ func TestExecRunnerContainerPluginDirDualRoot(t *testing.T) {
 	revNet, revAddr, err := translator.HostToPlugin("unix", filepath.Join(hostSocketDir, "plugin123"))
 	require.NoError(t, err)
 	assert.Equal(t, "unix", revNet)
-	assert.Equal(t, sandboxruntime.ContainerRWPluginDir+"/plugin123", revAddr)
+	assert.Equal(t, overrideDir+"/plugin123", revAddr)
 
-	netType, untouched, err := translator.PluginToHost("unix", sandboxruntime.ContainerPluginDir+"/plugin123")
+	netType, untouched, err := translator.PluginToHost("unix", "/.sofa/plugin/plugin123")
 	require.NoError(t, err)
 	assert.Equal(t, "unix", netType)
-	assert.Equal(t, sandboxruntime.ContainerPluginDir+"/plugin123", untouched,
+	assert.Equal(t, "/.sofa/plugin/plugin123", untouched,
 		"the legacy plugin directory must not be rewritten when ContainerPluginDir is overridden")
 }
 
-// TestExecRunnerContainerPluginDirDefaultsToLegacy verifies that an unset ContainerPluginDir
-// preserves the pre-dual-root /.sofa/plugin behavior.
-func TestExecRunnerContainerPluginDirDefaultsToLegacy(t *testing.T) {
+// TestExecRunnerContainerPluginDirDefaultsToCanonical verifies that an unset ContainerPluginDir
+// defaults to the canonical /.sofa/rw/plugin directory.
+func TestExecRunnerContainerPluginDirDefaultsToCanonical(t *testing.T) {
 	t.Parallel()
 
 	hostSocketDir := t.TempDir()
 	spec := runtime.ExecRunnerSpec{
 		RuntimeBin:      "podman",
 		HostOS:          "linux",
-		ContainerName:   "sofa-node-legacy",
+		ContainerName:   "sofa-node-canonical",
 		Entrypoint:      "/.sofa/harness/work/sofa-harness-copilot",
 		PluginSocketDir: hostSocketDir,
 	}
@@ -90,15 +92,19 @@ func TestExecRunnerContainerPluginDirDefaultsToLegacy(t *testing.T) {
 	require.True(t, ok)
 
 	joined := strings.Join(execRunner.Args(), "\x00")
-	assert.Contains(t, joined, "-e\x00PLUGIN_UNIX_SOCKET_DIR="+sandboxruntime.ContainerPluginDir)
+	assert.Contains(t, joined, "-e\x00PLUGIN_UNIX_SOCKET_DIR=/.sofa/rw/plugin")
 
 	translator, ok := r.(interface {
 		PluginToHost(string, string) (string, string, error)
 		HostToPlugin(string, string) (string, string, error)
 	})
 	require.True(t, ok)
-	netType, hostAddr, err := translator.PluginToHost("unix", sandboxruntime.ContainerPluginDir+"/plugin123")
+	netType, hostAddr, err := translator.PluginToHost("unix", "/.sofa/rw/plugin/plugin123")
 	require.NoError(t, err)
 	assert.Equal(t, "unix", netType)
 	assert.Equal(t, filepath.Join(hostSocketDir, "plugin123"), hostAddr)
+	revNet, revAddr, err := translator.HostToPlugin("unix", filepath.Join(hostSocketDir, "plugin123"))
+	require.NoError(t, err)
+	assert.Equal(t, "unix", revNet)
+	assert.Equal(t, "/.sofa/rw/plugin/plugin123", revAddr)
 }

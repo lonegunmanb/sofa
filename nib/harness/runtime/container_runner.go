@@ -21,7 +21,7 @@ import (
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 )
 
-const containerPluginUnixDir = "/.sofa/plugin"
+const containerPluginUnixDir = "/.sofa/rw/plugin"
 
 // ContainerRunner implements hashicorp/go-plugin's runner.Runner and runner.AddrTranslator
 // to execute an external AgentHarness plugin as the primary PID inside a Podman/OCI container.
