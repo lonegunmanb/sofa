@@ -47,6 +47,9 @@ func NodeContainerMountDescriptors(spec NodeContainerSpec, tlsTempRoot string) (
 }
 
 func appendSandboxAndSystemMountDescriptors(descriptors []sandboxspec.MountDescriptor, layout SessionMountLayout) ([]sandboxspec.MountDescriptor, error) {
+	if err := layout.validateDualRootConfig(); err != nil {
+		return nil, err
+	}
 	for _, mount := range layout.Sandbox.Mounts {
 		absSource, err := filepath.Abs(mount.Source)
 		if err != nil {
@@ -58,6 +61,9 @@ func appendSandboxAndSystemMountDescriptors(descriptors []sandboxspec.MountDescr
 			ReadOnly: true,
 		})
 	}
+	if layout.isDualRoot() {
+		return appendDualRootSystemMountDescriptors(descriptors, layout)
+	}
 
 	artifactsRO := layout.ReadOnlyWorkspace || layout.ReadOnlyArtifacts
 	systemMounts := []struct {
@@ -65,17 +71,17 @@ func appendSandboxAndSystemMountDescriptors(descriptors []sandboxspec.MountDescr
 		target   string
 		readOnly bool
 	}{
-		{layout.BundleDir, "/.sofa/bundle", true},
-		{layout.SkillsDir, "/.sofa/skills", true},
-		{layout.ImportsDir, "/.sofa/imports", true},
-		{layout.ArtifactsDir, "/.sofa/artifacts", artifactsRO},
+		{layout.BundleDir, ContainerROBundleDir, true},
+		{layout.SkillsDir, ContainerROSkillsDir, true},
+		{layout.ImportsDir, ContainerROImportsDir, true},
+		{layout.ArtifactsDir, ContainerRWArtifactsDir, artifactsRO},
 		{layout.PreviousEpochDir, ContainerPreviousEpochDir, true},
-		{layout.ToolsDir, "/.sofa/tools", true},
+		{layout.ToolsDir, ContainerROToolsDir, true},
 		{layout.ToolIPCDir, ContainerToolIPCDir, false},
 		{layout.QCReprosDir, ContainerQCReprosDir, layout.ReadOnlyQCRepros},
-		{layout.HarnessDir, "/.sofa/harness", true},
-		{layout.SessionStoreDir, "/.sofa/session-store", false},
-		{layout.PluginSocketDir, "/.sofa/plugin", false},
+		{layout.HarnessDir, ContainerHarnessDir, true},
+		{layout.SessionStoreDir, ContainerSessionStoreDir, false},
+		{layout.PluginSocketDir, ContainerPluginDir, false},
 	}
 	for _, mount := range systemMounts {
 		trimmed := strings.TrimSpace(mount.hostDir)
@@ -90,6 +96,31 @@ func appendSandboxAndSystemMountDescriptors(descriptors []sandboxspec.MountDescr
 			Source:   filepath.Clean(absDir),
 			Target:   mount.target,
 			ReadOnly: mount.readOnly,
+		})
+	}
+	return descriptors, nil
+}
+
+// appendDualRootSystemMountDescriptors renders only the two dual security-domain root mounts,
+// mirroring appendDualRootSystemMountArgs in launcher order.
+func appendDualRootSystemMountDescriptors(descriptors []sandboxspec.MountDescriptor, layout SessionMountLayout) ([]sandboxspec.MountDescriptor, error) {
+	roots := []struct {
+		hostDir  string
+		target   string
+		readOnly bool
+	}{
+		{layout.SofaRORootDir, ContainerSofaRORoot, true},
+		{layout.SofaRWRootDir, ContainerSofaRWRoot, false},
+	}
+	for _, root := range roots {
+		absDir, err := filepath.Abs(strings.TrimSpace(root.hostDir))
+		if err != nil {
+			return nil, fmt.Errorf("resolve dual-root mount %q for %s: %w", root.hostDir, root.target, err)
+		}
+		descriptors = append(descriptors, sandboxspec.MountDescriptor{
+			Source:   filepath.Clean(absDir),
+			Target:   root.target,
+			ReadOnly: root.readOnly,
 		})
 	}
 	return descriptors, nil
@@ -130,13 +161,19 @@ func appendNestingMountDescriptors(descriptors []sandboxspec.MountDescriptor, la
 	}
 	if sandboxspec.IsIsolatedKernelRuntime(layout.Sandbox.Runtime) {
 		_, tmpVol := nestingVolumeNames(layout.ContainerName)
+		tmpDescriptor := nerdctlNamedVolumeDescriptor(tmpVol, "/tmp", volumeCfg)
+		if layout.isDualRoot() {
+			// The mTLS client PKI is staged into <SofaRORootDir>/engine-tls and reaches the primary
+			// container through /.sofa/ro, so only the shared /tmp volume is added.
+			return append(descriptors, tmpDescriptor), nil
+		}
 		return append(descriptors,
 			sandboxspec.MountDescriptor{
 				Source:   isolatedSidecarTLSClientDir(tlsTempRoot),
 				Target:   ContainerNestingTLSClientDir,
 				ReadOnly: true,
 			},
-			nerdctlNamedVolumeDescriptor(tmpVol, "/tmp", volumeCfg),
+			tmpDescriptor,
 		), nil
 	}
 	sockVol, tmpVol := nestingVolumeNames(layout.ContainerName)

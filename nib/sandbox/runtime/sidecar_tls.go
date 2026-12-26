@@ -290,6 +290,46 @@ func (b *SidecarTLSBundle) ActivateServerCert(sidecarIP string) error {
 	return nil
 }
 
+// StageClientCerts copies only the three client-visible TLS files (ca.pem, cert.pem, key.pem)
+// from the bundle's client directory into destDir. The directory is forced to 0711 (traversable
+// but unlistable for non-root container users) and every file is published atomically with mode
+// 0644. Server and probe private keys are never read or copied.
+func (b *SidecarTLSBundle) StageClientCerts(destDir string) error {
+	if b == nil {
+		return errors.New("sidecar TLS bundle is not prepared")
+	}
+	clientHostDir := strings.TrimSpace(b.ClientHostDir)
+	if clientHostDir == "" {
+		return errors.New("sidecar TLS bundle has no client directory")
+	}
+	target := strings.TrimSpace(destDir)
+	if target == "" {
+		return errors.New("sidecar TLS client certificate destination is required")
+	}
+	if err := os.MkdirAll(target, 0o711); err != nil { //nolint:gosec // G301: non-root container users need traverse access to the staged TLS directory
+		return fmt.Errorf("create staged TLS client directory %q: %w", target, err)
+	}
+	// MkdirAll honours the process umask; keep the directory traversable but unlistable.
+	if err := os.Chmod(target, 0o711); err != nil { //nolint:gosec // G302: non-root container users need traverse access to the staged TLS directory
+		return fmt.Errorf("restrict staged TLS client directory %q: %w", target, err)
+	}
+	clientRoot, err := os.OpenRoot(clientHostDir)
+	if err != nil {
+		return fmt.Errorf("open sidecar TLS client directory %q: %w", clientHostDir, err)
+	}
+	defer func() { _ = clientRoot.Close() }()
+	for _, name := range []string{sidecarTLSCAFile, sidecarTLSClientCert, sidecarTLSClientKey} {
+		data, readErr := clientRoot.ReadFile(name)
+		if readErr != nil {
+			return fmt.Errorf("read sidecar TLS client file %q: %w", name, readErr)
+		}
+		if writeErr := writeAtomicFile(target, name, 0o644, data); writeErr != nil {
+			return fmt.Errorf("stage sidecar TLS client file %q: %w", name, writeErr)
+		}
+	}
+	return nil
+}
+
 func generateSidecarRSAKey() (*rsa.PrivateKey, error) {
 	return rsa.GenerateKey(rand.Reader, NestingTLSKeyBits)
 }

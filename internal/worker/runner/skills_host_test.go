@@ -143,8 +143,8 @@ func TestPrepareSessionSkillsContainerModeUnchanged(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, out.SkillDirectories, 2)
-	assert.Equal(t, "/.sofa/bundle/config/skills", out.SkillDirectories[0])
-	assert.Equal(t, "/.sofa/bundle/modules", out.SkillDirectories[1])
+	assert.Equal(t, "/.sofa/ro/bundle/config/skills", out.SkillDirectories[0])
+	assert.Equal(t, "/.sofa/ro/bundle/modules", out.SkillDirectories[1])
 	assert.Empty(t, out.HostSkillsDir)
 }
 
@@ -164,7 +164,8 @@ func TestPrepareSessionSkillsHostModeRejectsTraversal(t *testing.T) {
 
 // TestPrepareSessionSkillsHostModeRejectsOutsideAbsolutePaths asserts that an absolute host skill
 // directory escaping every permitted root is rejected before staging, while the documented
-// container mappings (/workspace and /.sofa/imports) and in-root host paths stay accepted.
+// container mappings (/workspace and both legacy/canonical bundle and imports roots) and
+// in-root host paths stay accepted.
 func TestPrepareSessionSkillsHostModeRejectsOutsideAbsolutePaths(t *testing.T) {
 	f := newHostSkillFixture(t)
 
@@ -186,11 +187,15 @@ func TestPrepareSessionSkillsHostModeRejectsOutsideAbsolutePaths(t *testing.T) {
 		out := f.prepare(t, sessionSkillsInput{SkillDirectories: []string{
 			"/workspace",
 			"/.sofa/imports",
+			"/.sofa/ro/imports",
 			"/.sofa/bundle/config/skills",
+			"/.sofa/ro/bundle/config/skills",
 		}})
 		assert.Equal(t, f.workspaceDir, out.SkillDirectories[0])
 		assert.Equal(t, f.importsDir, out.SkillDirectories[1])
-		assert.Equal(t, filepath.Join(f.bundleDir, "config", "skills"), out.SkillDirectories[2])
+		assert.Equal(t, f.importsDir, out.SkillDirectories[2])
+		assert.Equal(t, filepath.Join(f.bundleDir, "config", "skills"), out.SkillDirectories[3])
+		assert.Equal(t, filepath.Join(f.bundleDir, "config", "skills"), out.SkillDirectories[4])
 	})
 
 	t.Run("explicit host root paths stay accepted", func(t *testing.T) {

@@ -65,7 +65,7 @@ worker "plan" {
 	planValue := cfg.EvalContext().Variables["worker"].GetAttr("plan")
 	require.True(t, planValue.Type().HasAttribute("work_branch"))
 	require.True(t, planValue.Type().HasAttribute("artifact"))
-	require.Equal(t, "/.sofa/artifacts/docs/design.md",
+	require.Equal(t, "/.sofa/rw/artifacts/docs/design.md",
 		planValue.GetAttr("artifact").GetAttr("design").GetAttr("path").AsString())
 	require.Equal(t, "docs/design.md",
 		planValue.GetAttr("artifact").GetAttr("design").GetAttr("rel_path").AsString())
@@ -101,7 +101,7 @@ worker "specify" {
 	}
 	require.NotNil(t, specifyBlock)
 	require.Equal(t, "design", specifyBlock.WorkerConfig().Imports["design"].Path)
-	require.Equal(t, "/.sofa/imports/design", specifyBlock.WorkerConfig().Imports["design"].ContainerPath())
+	require.Equal(t, "/.sofa/ro/imports/design", specifyBlock.WorkerConfig().Imports["design"].ContainerPath())
 
 	// Same relative path in artifact and import_artifact must NOT conflict (disjoint container mount roots).
 	disjointDir := t.TempDir()
@@ -384,9 +384,9 @@ func TestWorkerRootSandboxDefaultResolvesArtifactPaths(t *testing.T) {
   image   = "ghcr.io/example/go:1.27"
 }
 `,
-			wantPath:     "/.sofa/artifacts/docs/design.md",
-			wantImport:   "/.sofa/imports/spec",
-			wantProducer: "/.sofa/artifacts/docs/spec.md",
+			wantPath:     "/.sofa/rw/artifacts/docs/design.md",
+			wantImport:   "/.sofa/ro/imports/spec",
+			wantProducer: "/.sofa/rw/artifacts/docs/spec.md",
 		},
 	}
 	for _, tt := range tests {

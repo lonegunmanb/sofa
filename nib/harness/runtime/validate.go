@@ -2,6 +2,8 @@ package runtime
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"unicode/utf8"
 )
 
@@ -22,11 +24,11 @@ func requireValidUTF8Slice(field string, values []string) error {
 }
 
 func requireValidUTF8Map(field string, values map[string]string) error {
-	for key, value := range values {
+	for _, key := range slices.Sorted(maps.Keys(values)) {
 		if !utf8.ValidString(key) {
 			return fmt.Errorf("invalid UTF-8 in %s key", field)
 		}
-		if !utf8.ValidString(value) {
+		if !utf8.ValidString(values[key]) {
 			return fmt.Errorf("invalid UTF-8 in %s value", field)
 		}
 	}

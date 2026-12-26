@@ -239,14 +239,14 @@ func TestBuildRunArgsMatrixAndGuards(t *testing.T) {
 	require.NotEmpty(t, mounts)
 	assert.Equal(t, filepath.Join(ws, ".git")+":/workspace/.git:ro", mounts[len(mounts)-1], "/workspace/.git:ro must be final mount")
 	assert.Contains(t, mounts, userMountDir+":/opt/cache:ro")
-	assert.Contains(t, mounts, bundleDir+":/.sofa/bundle:ro")
-	assert.Contains(t, mounts, skillsDir+":/.sofa/skills:ro")
-	assert.Contains(t, mounts, importsDir+":/.sofa/imports:ro")
-	assert.Contains(t, mounts, artifactsDir+":/.sofa/artifacts:rw")
-	assert.Contains(t, mounts, toolsDir+":/.sofa/tools:ro")
+	assert.Contains(t, mounts, bundleDir+":/.sofa/ro/bundle:ro")
+	assert.Contains(t, mounts, skillsDir+":/.sofa/ro/skills:ro")
+	assert.Contains(t, mounts, importsDir+":/.sofa/ro/imports:ro")
+	assert.Contains(t, mounts, artifactsDir+":/.sofa/rw/artifacts:rw")
+	assert.Contains(t, mounts, toolsDir+":/.sofa/ro/tools:ro")
 	assert.Contains(t, mounts, harnessDir+":/.sofa/harness:ro")
-	assert.Contains(t, mounts, sessionStoreDir+":/.sofa/session-store:rw")
-	assert.Contains(t, mounts, pluginSockDir+":/.sofa/plugin:rw")
+	assert.Contains(t, mounts, sessionStoreDir+":/.sofa/rw/session-store:rw")
+	assert.Contains(t, mounts, pluginSockDir+":/.sofa/rw/plugin:rw")
 	assert.Contains(t, mounts, ws+":/workspace:ro")
 	assert.Contains(t, mounts, filepath.Join(ws, "docs")+":/workspace/docs:rw")
 	assert.Contains(t, mounts, filepath.Join(ws, "internal")+":/workspace/internal:rw")
@@ -265,7 +265,7 @@ func TestBuildRunArgsMatrixAndGuards(t *testing.T) {
 		ReadOnlyArtifacts: true,
 	})
 	require.NoError(t, err)
-	assert.Contains(t, collectFlagValues(gkArgs, "-v"), artifactsDir+":/.sofa/artifacts:ro")
+	assert.Contains(t, collectFlagValues(gkArgs, "-v"), artifactsDir+":/.sofa/rw/artifacts:ro")
 
 	// Cross-platform Agent network guard: Windows & macOS reject network = "none" for Agent sessions.
 	for _, hostOS := range []string{"windows", "darwin"} {
@@ -279,7 +279,7 @@ func TestBuildRunArgsMatrixAndGuards(t *testing.T) {
 		assert.Contains(t, err.Error(), "none")
 	}
 
-	// Linux Agent session allows network = "none" (UDS over /.sofa/plugin).
+	// Linux Agent session allows network = "none" (UDS over /.sofa/rw/plugin).
 	_, err = runtime.BuildRunArgs(runtime.SessionMountLayout{
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
 		HostOS:           "linux",
@@ -670,10 +670,10 @@ func TestPodmanEngineRunGatekeepersRelocatesBundleScripts(t *testing.T) {
 	ws := newFakeGitDir(t)
 	bundleDir := t.TempDir()
 
-	// config/check.sh exists ONLY in bundleDir -> must relocate to /.sofa/bundle/config/check.sh.
+	// config/check.sh exists ONLY in bundleDir -> must relocate to /.sofa/ro/bundle/config/check.sh.
 	require.NoError(t, os.MkdirAll(filepath.Join(bundleDir, "config"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(bundleDir, "config", "check.sh"), []byte("#!/bin/sh\nexit 0\n"), 0o755))
-	// modules/sub/check.sh exists ONLY in bundleDir -> must relocate to /.sofa/bundle/modules/sub/check.sh.
+	// modules/sub/check.sh exists ONLY in bundleDir -> must relocate to /.sofa/ro/bundle/modules/sub/check.sh.
 	require.NoError(t, os.MkdirAll(filepath.Join(bundleDir, "modules", "sub"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(bundleDir, "modules", "sub", "check.sh"), []byte("#!/bin/sh\nexit 0\n"), 0o755))
 	// config/ws_check.sh exists in BOTH bundleDir and workspace -> must NOT shadow workspace file!
@@ -713,12 +713,12 @@ func TestPodmanEngineRunGatekeepersRelocatesBundleScripts(t *testing.T) {
 	require.Nil(t, failure)
 	require.Len(t, runner.recorded, 3)
 
-	// 1. sh config/check.sh -> --entrypoint sh ... /.sofa/bundle/config/check.sh
+	// 1. sh config/check.sh -> --entrypoint sh ... /.sofa/ro/bundle/config/check.sh
 	assertFlagPair(t, runner.recorded[0].args, "--entrypoint", "sh")
-	assert.Equal(t, []string{"alpine:latest", "/.sofa/bundle/config/check.sh"}, runner.recorded[0].args[len(runner.recorded[0].args)-2:])
+	assert.Equal(t, []string{"alpine:latest", "/.sofa/ro/bundle/config/check.sh"}, runner.recorded[0].args[len(runner.recorded[0].args)-2:])
 
-	// 2. modules/sub/check.sh --strict -> --entrypoint /.sofa/bundle/modules/sub/check.sh ... --strict
-	assertFlagPair(t, runner.recorded[1].args, "--entrypoint", "/.sofa/bundle/modules/sub/check.sh")
+	// 2. modules/sub/check.sh --strict -> --entrypoint /.sofa/ro/bundle/modules/sub/check.sh ... --strict
+	assertFlagPair(t, runner.recorded[1].args, "--entrypoint", "/.sofa/ro/bundle/modules/sub/check.sh")
 	assert.Equal(t, []string{"alpine:latest", "--strict"}, runner.recorded[1].args[len(runner.recorded[1].args)-2:])
 
 	// 3. sh config/ws_check.sh -> NOT relocated because /workspace/config/ws_check.sh exists
@@ -1493,18 +1493,18 @@ func TestPodmanEngineStartNodeContainerDualRoleMounts(t *testing.T) {
 
 	mounts := collectFlagValues(args, "-v")
 	for _, want := range []string{
-		spec.BundleDir + ":/.sofa/bundle:ro",
-		spec.ImportsDir + ":/.sofa/imports:ro",
-		spec.ArtifactsDir + ":/.sofa/artifacts:rw",
+		spec.BundleDir + ":/.sofa/ro/bundle:ro",
+		spec.ImportsDir + ":/.sofa/ro/imports:ro",
+		spec.ArtifactsDir + ":/.sofa/rw/artifacts:rw",
 		spec.WorkHarnessDir + ":/.sofa/harness/work:ro",
 		spec.QCHarnessDir + ":/.sofa/harness/qc:ro",
-		spec.WorkSkillsDir + ":/.sofa/skills/work:ro",
-		spec.QCSkillsDir + ":/.sofa/skills/qc:ro",
-		spec.WorkToolsDir + ":/.sofa/tools/work:ro",
-		spec.QCToolsDir + ":/.sofa/tools/qc:ro",
-		spec.WorkSessionStoreDir + ":/.sofa/session-store/work:rw",
-		spec.QCSessionStoreDir + ":/.sofa/session-store/qc:rw",
-		spec.PluginSocketDir + ":/.sofa/plugin:rw",
+		spec.WorkSkillsDir + ":/.sofa/ro/skills/work:ro",
+		spec.QCSkillsDir + ":/.sofa/ro/skills/qc:ro",
+		spec.WorkToolsDir + ":/.sofa/ro/tools/work:ro",
+		spec.QCToolsDir + ":/.sofa/ro/tools/qc:ro",
+		spec.WorkSessionStoreDir + ":/.sofa/rw/session-store/work:rw",
+		spec.QCSessionStoreDir + ":/.sofa/rw/session-store/qc:rw",
+		spec.PluginSocketDir + ":/.sofa/rw/plugin:rw",
 		spec.HostWorkspaceDir + ":/workspace:rw",
 		filepath.Join(spec.HostWorkspaceDir, ".git") + ":/workspace/.git:ro",
 	} {
@@ -1537,7 +1537,7 @@ func TestPodmanEngineStartNodeContainerPluginChannel(t *testing.T) {
 		assert.Equal(t, 41234, handle.HostPluginPort)
 		require.Len(t, runner.recorded, 2)
 		assertFlagPair(t, runner.recorded[0].args, "-p", "127.0.0.1::19500")
-		assert.NotContains(t, collectFlagValues(runner.recorded[0].args, "-v"), spec.PluginSocketDir+":/.sofa/plugin:rw",
+		assert.NotContains(t, collectFlagValues(runner.recorded[0].args, "-v"), spec.PluginSocketDir+":/.sofa/rw/plugin:rw",
 			"non-linux hosts cannot share a unix socket directory with the container")
 	})
 }
@@ -1993,9 +1993,9 @@ func TestPodmanEngineMultiRuntimeDispatch(t *testing.T) {
 			assert.Equal(t, tc.wantHTTPProxy, slices.Contains(run.args, "--http-proxy=false"))
 
 			pluginMounted := slices.ContainsFunc(collectFlagValues(run.args, "-v"), func(mount string) bool {
-				return strings.Contains(mount, "/.sofa/plugin")
+				return strings.Contains(mount, "/.sofa/rw/plugin")
 			})
-			assert.Equal(t, tc.wantPluginMount, pluginMounted, "only runtimes sharing a bind-mounted UDS carry /.sofa/plugin")
+			assert.Equal(t, tc.wantPluginMount, pluginMounted, "only runtimes sharing a bind-mounted UDS carry /.sofa/rw/plugin")
 			if tc.wantPortPublish {
 				assertFlagPair(t, run.args, "-p", "127.0.0.1::19500")
 				assert.Equal(t, 55001, handle.HostPluginPort)
@@ -2687,23 +2687,23 @@ func TestNodeContainerExpertRoleMounts(t *testing.T) {
 	expertMounts := layout.RoleMounts[10:]
 	want := []runtime.BindMount{
 		{Source: e1.harness, Target: "/.sofa/harness/expert1", ReadOnly: true},
-		{Source: e1.skills, Target: "/.sofa/skills/expert1", ReadOnly: true},
-		{Source: e1.tools, Target: "/.sofa/tools/expert1", ReadOnly: true},
-		{Source: e1.store, Target: "/.sofa/session-store/expert1", ReadOnly: false},
-		{Source: e1.ipc, Target: "/.sofa/tool-ipc/expert1", ReadOnly: false},
+		{Source: e1.skills, Target: "/.sofa/ro/skills/expert1", ReadOnly: true},
+		{Source: e1.tools, Target: "/.sofa/ro/tools/expert1", ReadOnly: true},
+		{Source: e1.store, Target: "/.sofa/rw/session-store/expert1", ReadOnly: false},
+		{Source: e1.ipc, Target: "/.sofa/rw/tool-ipc/expert1", ReadOnly: false},
 		{Source: e2.harness, Target: "/.sofa/harness/expert2", ReadOnly: true},
-		{Source: e2.skills, Target: "/.sofa/skills/expert2", ReadOnly: true},
-		{Source: e2.tools, Target: "/.sofa/tools/expert2", ReadOnly: true},
-		{Source: e2.store, Target: "/.sofa/session-store/expert2", ReadOnly: false},
-		{Source: e2.ipc, Target: "/.sofa/tool-ipc/expert2", ReadOnly: false},
+		{Source: e2.skills, Target: "/.sofa/ro/skills/expert2", ReadOnly: true},
+		{Source: e2.tools, Target: "/.sofa/ro/tools/expert2", ReadOnly: true},
+		{Source: e2.store, Target: "/.sofa/rw/session-store/expert2", ReadOnly: false},
+		{Source: e2.ipc, Target: "/.sofa/rw/tool-ipc/expert2", ReadOnly: false},
 	}
 	require.Equal(t, want, expertMounts)
 
 	// The role directory names are part of the frozen contract with the harness entrypoint.
 	assert.Equal(t, "expert1", runtime.NodeExpert1Role)
 	assert.Equal(t, "expert2", runtime.NodeExpert2Role)
-	assert.Equal(t, "/.sofa/tool-ipc/expert1", runtime.NodeExpert1ToolIPCDir)
-	assert.Equal(t, "/.sofa/tool-ipc/expert2", runtime.NodeExpert2ToolIPCDir)
+	assert.Equal(t, "/.sofa/rw/tool-ipc/expert1", runtime.NodeExpert1ToolIPCDir)
+	assert.Equal(t, "/.sofa/rw/tool-ipc/expert2", runtime.NodeExpert2ToolIPCDir)
 
 	runArgs, err := runtime.BuildRunArgs(layout)
 	require.NoError(t, err)

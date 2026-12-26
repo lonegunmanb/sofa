@@ -396,7 +396,7 @@ func formatReviseTriageWritablePaths(writablePaths []string) string {
 	}
 	compacted := compactStrings(writablePaths)
 	if len(compacted) == 0 {
-		return "read-only: writable_paths is explicitly empty (the Worker may not create, modify, or delete any workspace file; declared artifacts under .sofa/artifacts or /.sofa/artifacts remain worker-writable regardless)"
+		return "read-only: writable_paths is explicitly empty (the Worker may not create, modify, or delete any workspace file; declared artifacts under .sofa/artifacts or /.sofa/rw/artifacts remain worker-writable regardless)"
 	}
 	for _, p := range compacted {
 		if session.WritablePathsUnrestricted([]string{p}) {
@@ -405,7 +405,7 @@ func formatReviseTriageWritablePaths(writablePaths []string) string {
 	}
 	render := func(count int) string {
 		var b strings.Builder
-		b.WriteString("restricted: the Worker may ONLY create or modify files matching these workspace-relative writable_paths globs (declared artifacts under .sofa/artifacts or /.sofa/artifacts are worker-writable regardless of these globs):")
+		b.WriteString("restricted: the Worker may ONLY create or modify files matching these workspace-relative writable_paths globs (declared artifacts under .sofa/artifacts or /.sofa/rw/artifacts are worker-writable regardless of these globs):")
 		for _, p := range compacted[:count] {
 			b.WriteString("\n- ")
 			b.WriteString(p)

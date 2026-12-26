@@ -234,7 +234,7 @@ func TestIssue108_WorkerHistoricalCheckpointInputVerbatimAndMigrated(t *testing.
 
 	var previousEpochWorkspaceGitPresent bool
 	launcher := sofaExecSingleWorkLauncher("work-hist-ckpt", func(launchReq runner.SessionLaunchRequest, _ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
-		_, statErr := os.Stat(filepath.Join(filepath.Dir(launchReq.MountLayout.HostWorkspaceDir), "prev-epoch-ref", "workspace", ".git"))
+		_, statErr := os.Stat(filepath.Join(filepath.Dir(launchReq.MountLayout.HostWorkspaceDir), "sofa-ro", "prev_epoch", "workspace", ".git"))
 		previousEpochWorkspaceGitPresent = statErr == nil
 		invokeToolMustOK(t, cfg, session.ToolSofaCompleteWork, map[string]any{"summary": "done"})
 		return harnessruntime.TurnSummary{FinalContent: "done"}, nil

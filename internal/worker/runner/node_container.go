@@ -94,6 +94,10 @@ type nodeContainerStartParams struct {
 	Expert2ToolsDir   string
 	Expert2StoreDir   string
 	Expert2ToolIPCDir string
+	// SofaRORootDir and SofaRWRootDir enable the dual security-domain root mount model when
+	// both are non-empty. They are the host roots of <execRoot>/sofa-ro and <execRoot>/sofa-rw.
+	SofaRORootDir string
+	SofaRWRootDir string
 }
 
 // PluginPortForRole reports the container-side plugin listener of one harness role and the host
@@ -131,9 +135,6 @@ const nodeReapTimeout = 30 * time.Second
 // startNodeContainerForEpoch starts the single long-lived container of this (node, epoch)
 // execution and returns the target every later session appends to its launch request.
 func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeContainerStartParams) (*NodeContainerTarget, error) {
-	if err := sandboxspec.ValidateNerdctlMountBudgetForDriver(p.Sandbox.Runtime, p.Sandbox.Driver, p.Sandbox.Mounts, p.WritablePaths, 0); err != nil {
-		return nil, fmt.Errorf("worker runner: writable_paths exceed the shared node container mount budget: %w", err)
-	}
 	workHarnessDir, qcHarnessDir, err := prepareNodeHarnessDirs(ctx, p)
 	if err != nil {
 		return nil, err
@@ -161,8 +162,26 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 		return nil, err
 	}
 
-	spec := newNodeContainerSpec(p, workHarnessDir, qcHarnessDir, pluginSocketDir, publishPluginPort, expert1HarnessDir, expert2HarnessDir)
+	harnessMounts, harnessMountByRole, err := sandboxruntime.DeduplicateHarnessMounts([]sandboxruntime.RoleHarnessInput{
+		{Role: sandboxruntime.NodeWorkRole, HostDir: workHarnessDir},
+		{Role: sandboxruntime.NodeQCRole, HostDir: qcHarnessDir},
+		{Role: sandboxruntime.NodeExpert1Role, HostDir: expert1HarnessDir},
+		{Role: sandboxruntime.NodeExpert2Role, HostDir: expert2HarnessDir},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("worker runner: deduplicate harness mounts: %w", err)
+	}
 	engine := r.sandboxEngine()
+	budgetOpts := sandboxspec.DualRootMountBudgetOptions{
+		DistinctHarnesses:   len(harnessMounts),
+		HasContainerNesting: p.Sandbox.ContainerNesting != nil,
+		HasLLMProxy:         nodeContainerProxyInfo(engine) != nil,
+	}
+	if err := sandboxspec.ValidateDualRootNerdctlMountBudgetForDriver(p.Sandbox.Runtime, p.Sandbox.Driver, p.Sandbox.Mounts, p.WritablePaths, 0, budgetOpts); err != nil {
+		return nil, fmt.Errorf("worker runner: writable_paths exceed the shared node container mount budget: %w", err)
+	}
+
+	spec := newNodeContainerSpec(p, workHarnessDir, qcHarnessDir, pluginSocketDir, publishPluginPort, expert1HarnessDir, expert2HarnessDir)
 	applyLLMProxyToNodeContainer(&spec, nodeContainerProxyInfo(engine))
 	descriptors, err := sandboxruntime.NodeContainerMountDescriptors(spec, nodeContainerTLSRoot(engine))
 	if err != nil {
@@ -180,7 +199,7 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 		}
 		return nil, fmt.Errorf("worker runner: start shared node container: %w", err)
 	}
-	return &NodeContainerTarget{
+	target := &NodeContainerTarget{
 		ContainerName:   handle.ContainerName,
 		HostOS:          p.HostOS,
 		RuntimeBin:      backend.CLIBin,
@@ -189,7 +208,12 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 		UseTCPPlugin:    publishPluginPort,
 
 		ExtraHostPluginPorts: handle.ExtraHostPluginPorts,
-	}, nil
+	}
+	if strings.TrimSpace(p.SofaRORootDir) != "" && strings.TrimSpace(p.SofaRWRootDir) != "" {
+		target.HarnessMountByRole = harnessMountByRole
+		target.ContainerPluginDir = sandboxruntime.ContainerRWPluginDir
+	}
+	return target, nil
 }
 
 func nodeContainerProxyInfo(engine sandboxruntime.Engine) *llmProxyInfo {
@@ -282,6 +306,8 @@ func newNodeContainerSpec(
 		Expert2ToolsDir:        p.Expert2ToolsDir,
 		Expert2SessionStoreDir: p.Expert2StoreDir,
 		Expert2ToolIPCDir:      p.Expert2ToolIPCDir,
+		SofaRORootDir:          p.SofaRORootDir,
+		SofaRWRootDir:          p.SofaRWRootDir,
 	}
 	if publishPluginPort && (p.Expert1Harness != nil || p.Expert2Harness != nil) {
 		// The experts run concurrently with work/qc, so each needs its own loopback port.

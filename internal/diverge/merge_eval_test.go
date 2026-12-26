@@ -153,7 +153,7 @@ worker "implement" {
 	)
 	require.Empty(t, hostToContainer.Diagnostics)
 	require.NotNil(t, hostToContainer.Worker)
-	require.Equal(t, "/.sofa/artifacts/summary.md", hostToContainer.Worker.Prompt.AsString())
+	require.Equal(t, "/.sofa/rw/artifacts/summary.md", hostToContainer.Worker.Prompt.AsString())
 }
 
 func TestApplyOverrideGuardsReturnAccurateDiagnostics(t *testing.T) {

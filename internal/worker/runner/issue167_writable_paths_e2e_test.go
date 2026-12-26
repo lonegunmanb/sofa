@@ -216,18 +216,16 @@ func assertIssue167E2ECheckpointContinuity(t *testing.T, rig *sofaExecRig, task 
 	raw, err := json.Marshal(prior)
 	require.NoError(t, err)
 	assert.JSONEq(t, string(raw), string(rig.artifacts.readBlob(t, task.CheckpointBlobKey)))
-	found := false
 	for _, item := range rig.checkpoints.snapshot() {
 		record := sofaExecDecodeRecord(t, item.Data)
 		if len(record.Diary.Completed) == 1 && record.Diary.Completed[0] == "Updated the docs guide" {
-			found = true
 			assert.True(t, strings.HasPrefix(item.BlobKey, "g1-a2/"))
 			assert.Equal(t, prior.Seq+1, record.Seq)
 			assert.Equal(t, prior.FinalSHA, record.InitialSHA)
 			return
 		}
 	}
-	assert.True(t, found, "the resumed checkpoint must preserve the prior checkpoint as its initial commit")
+	assert.Fail(t, "the resumed checkpoint must preserve the prior checkpoint as its initial commit")
 }
 
 // TestIssue167WritablePathsE2E_InvalidDecisionGrantRejected proves an invalid granted_writable_paths

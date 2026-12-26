@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	goruntime "runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -1441,7 +1442,8 @@ func MaterializeMCPServerConfig(cfg mcppkg.Config, lookupEnv func(string) (strin
 		if env == nil {
 			env = make(map[string]string)
 		}
-		for dstKey, srcEnv := range cfg.Stdio.EnvRefs {
+		for _, dstKey := range slices.Sorted(maps.Keys(cfg.Stdio.EnvRefs)) {
+			srcEnv := cfg.Stdio.EnvRefs[dstKey]
 			val, ok := lookupEnv(srcEnv)
 			if !ok || strings.TrimSpace(val) == "" {
 				return MCPServerConfig{}, fmt.Errorf("mcp server %q env_refs[%q] (%q) is not set or empty", name, dstKey, srcEnv)
@@ -1471,7 +1473,8 @@ func MaterializeHarnessEnv(envRefs map[string]string, lookupEnv func(string) (st
 		lookupEnv = os.LookupEnv
 	}
 	out := make(map[string]string, len(envRefs))
-	for dstKey, srcEnv := range envRefs {
+	for _, dstKey := range slices.Sorted(maps.Keys(envRefs)) {
+		srcEnv := envRefs[dstKey]
 		val, ok := lookupEnv(srcEnv)
 		if !ok || strings.TrimSpace(val) == "" {
 			return nil, fmt.Errorf("harness env_refs[%q] (%q) is not set or empty", dstKey, srcEnv)

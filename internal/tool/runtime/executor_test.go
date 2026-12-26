@@ -159,7 +159,7 @@ func Invoke(ctx context.Context, in Input) (ToolResponse[Output], error) {
 	for i := 0; i < workers; i++ {
 		require.NoError(t, errs[i])
 		assert.Equal(t, spec.ID, results[i].ToolID)
-		assert.Equal(t, "/.sofa/tools/"+spec.ID+ext, results[i].ContainerPath)
+		assert.Equal(t, "/.sofa/ro/tools/"+spec.ID+ext, results[i].ContainerPath)
 		assert.FileExists(t, results[i].BinaryPath)
 	}
 	assert.Equal(t, int32(1), buildInvocations.Load(), "concurrent compiles should invoke go build once")
@@ -467,7 +467,7 @@ func Invoke(ctx context.Context, in Input) (ToolResponse[Output], error) {
 		WorkspaceDir: ws,
 		Exec: func(ctx context.Context, workDir string, command []string, env map[string]string, stdin []byte) (string, string, int, error) {
 			assert.Equal(t, "/workspace", workDir)
-			assert.Equal(t, []string{"/.sofa/tools/" + spec.ID}, command)
+			assert.Equal(t, []string{"/.sofa/ro/tools/" + spec.ID}, command)
 			assert.Empty(t, env)
 			return runNativeCompiledBinary(ctx, compiled.BinaryPath, stdin)
 		},
@@ -562,8 +562,8 @@ func TestExecutorQuotePathsVerification(t *testing.T) {
 	})
 	binding := toolruntime.ToolBinding{Spec: spec.RuntimeDTO()}
 
-	// 1. Real quotes across workspace, /.sofa/imports/, and /.sofa/bundle/ pass.
-	cannedOutput = `{"accepted":true,"output":{"primary":{"path":"/workspace/src/main.go","exact_quote":"func Hello() string { return \"real-code\" }"},"items":[{"path":"/.sofa/imports/spec.md","exact_quote":"verify exact quotes."},{"path":"/.sofa/bundle/policy.txt","exact_quote":"Never hallucinate"}]}}`
+	// 1. Real quotes across workspace, /.sofa/ro/imports/, and /.sofa/ro/bundle/ pass.
+	cannedOutput = `{"accepted":true,"output":{"primary":{"path":"/workspace/src/main.go","exact_quote":"func Hello() string { return \"real-code\" }"},"items":[{"path":"/.sofa/ro/imports/spec.md","exact_quote":"verify exact quotes."},{"path":"/.sofa/ro/bundle/policy.txt","exact_quote":"Never hallucinate"}]}}`
 	res, err := exec.Invoke(t.Context(), binding, []byte(`{"mode":"valid"}`))
 	require.NoError(t, err)
 	assert.True(t, res.Accepted)
@@ -781,17 +781,22 @@ func TestExecutorExternalToolRelocatesBundleProgram(t *testing.T) {
 		{
 			name:    "config script relocated",
 			program: []string{"sh", "config/tool.sh"},
-			want:    []string{"sh", "/.sofa/bundle/config/tool.sh"},
+			want:    []string{"sh", "/.sofa/ro/bundle/config/tool.sh"},
 		},
 		{
 			name:    "module entrypoint relocated",
 			program: []string{"modules/sub/run.sh", "--flag"},
-			want:    []string{"/.sofa/bundle/modules/sub/run.sh", "--flag"},
+			want:    []string{"/.sofa/ro/bundle/modules/sub/run.sh", "--flag"},
 		},
 		{
 			name:    "workspace file takes precedence over bundle",
 			program: []string{"sh", "config/ws_tool.sh"},
 			want:    []string{"sh", "config/ws_tool.sh"},
+		},
+		{
+			name:    "legacy absolute bundle path normalized",
+			program: []string{"sh", "/.sofa/bundle/config/tool.sh"},
+			want:    []string{"sh", "/.sofa/ro/bundle/config/tool.sh"},
 		},
 	}
 

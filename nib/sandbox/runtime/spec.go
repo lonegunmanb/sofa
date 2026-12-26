@@ -34,7 +34,7 @@ const (
 	ContainerNestingSocketURI = "unix:///.sofa/engine/engine.sock"
 	// ContainerPluginDir is the shared go-plugin socket directory mounted into node containers
 	// on Linux hosts so every Work/QC round can create a fresh socket without a restart.
-	ContainerPluginDir = "/.sofa/plugin"
+	ContainerPluginDir = "/.sofa/rw/plugin"
 	// ContainerExpert1PluginPort and ContainerExpert2PluginPort are the extra loopback ports the
 	// expert1 and expert2 harnesses listen on inside a shared node container, so both experts can
 	// run concurrently with the work/qc roles instead of colliding on ContainerPluginPort.
@@ -49,22 +49,40 @@ const (
 	// ContainerHarnessDir, ContainerSkillsDir, ContainerToolsDir and ContainerSessionStoreDir are
 	// the in-container roots of the per-role trees mounted into a shared node container.
 	ContainerHarnessDir      = "/.sofa/harness"
-	ContainerSkillsDir       = "/.sofa/skills"
-	ContainerToolsDir        = "/.sofa/tools"
-	ContainerSessionStoreDir = "/.sofa/session-store"
+	ContainerSkillsDir       = "/.sofa/ro/skills"
+	ContainerToolsDir        = "/.sofa/ro/tools"
+	ContainerSessionStoreDir = "/.sofa/rw/session-store"
+	// ContainerSofaRORoot and ContainerSofaRWRoot are the two dual security-domain roots of the
+	// shared node container. Read-only runtime inputs live under /.sofa/ro and writable state
+	// lives under /.sofa/rw.
+	ContainerSofaRORoot = "/.sofa/ro"
+	ContainerSofaRWRoot = "/.sofa/rw"
+	// Canonical read-only subtree paths under ContainerSofaRORoot.
+	ContainerROBundleDir        = ContainerSofaRORoot + "/bundle"
+	ContainerROImportsDir       = ContainerSofaRORoot + "/imports"
+	ContainerROSkillsDir        = ContainerSofaRORoot + "/skills"
+	ContainerROToolsDir         = ContainerSofaRORoot + "/tools"
+	ContainerROPreviousEpochDir = ContainerSofaRORoot + "/prev_epoch"
+	ContainerROEngineTLSDir     = ContainerSofaRORoot + "/engine-tls"
+	// Canonical writable subtree paths under ContainerSofaRWRoot.
+	ContainerRWArtifactsDir    = ContainerSofaRWRoot + "/artifacts"
+	ContainerRWQCReprosDir     = ContainerSofaRWRoot + "/qc-repros"
+	ContainerRWSessionStoreDir = ContainerSofaRWRoot + "/session-store"
+	ContainerRWToolIPCDir      = ContainerSofaRWRoot + "/tool-ipc"
+	ContainerRWPluginDir       = ContainerSofaRWRoot + "/plugin"
 	// ContainerToolIPCDir is the workspace-external root of the out-of-band tool result channel.
 	// It is mounted writable but never part of the workspace, so a tool can hand a structured
 	// result back without it ever entering a commit or a QC diff.
-	ContainerToolIPCDir = "/.sofa/tool-ipc"
+	ContainerToolIPCDir = "/.sofa/rw/tool-ipc"
 	// ContainerQCReprosDir is the workspace-external root where QC saves minimal runnable
 	// reproduction tests/scripts for the Worker to inspect read-only without touching /workspace.
-	ContainerQCReprosDir = "/.sofa/qc-repros"
+	ContainerQCReprosDir = "/.sofa/rw/qc-repros"
 	// QCReprosEnvVar is the environment variable exposing the node's qc-repros directory path
 	// to both container and host-mode QC/Worker/Expert sessions.
 	QCReprosEnvVar = "SOFA_QC_REPROS_DIR"
 	// ContainerPreviousEpochDir is the read-only previous-baseline reference root mounted into a
 	// shared node container. It contains workspace/ and artifacts/ for the rework's prior attempt.
-	ContainerPreviousEpochDir = "/.sofa/prev_epoch"
+	ContainerPreviousEpochDir = "/.sofa/ro/prev_epoch"
 	// NodeWorkToolIPCDir, NodeQCToolIPCDir, NodeExpert1ToolIPCDir and NodeExpert2ToolIPCDir are the
 	// per-role channels of a shared node container. They are never role-shared.
 	NodeWorkToolIPCDir    = ContainerToolIPCDir + "/" + NodeWorkRole
@@ -75,9 +93,20 @@ const (
 	GatekeeperResultOutputLimit = 8 << 10
 )
 
+// ContainerHarnessSlotDir returns the deduplicated read-only harness mount path for slot index.
+func ContainerHarnessSlotDir(index int) string {
+	return ContainerHarnessDir + "/h" + strconv.Itoa(index)
+}
+
 // NodeContainerBlockingScript is the long-lived PID 1 of a node container: it traps
 // TERM/INT so a runtime stop/remove returns promptly, and otherwise sleeps forever.
 const NodeContainerBlockingScript = "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done"
+
+// NodeContainerDualRootBlockingScript is the long-lived PID 1 of a dual-root node container: it
+// traps TERM/INT so a runtime stop/remove returns promptly, creates best-effort legacy
+// compatibility symlinks under /.sofa when that directory is writable, and otherwise sleeps
+// forever. Each symlink is created independently so one failure never aborts the script.
+const NodeContainerDualRootBlockingScript = "trap 'exit 0' TERM INT; if [ -w /.sofa ]; then for p in artifacts:rw/artifacts imports:ro/imports bundle:ro/bundle qc-repros:rw/qc-repros prev_epoch:ro/prev_epoch; do dst=\"/.sofa/${p%%:*}\"; src=\"${p#*:}\"; if [ ! -e \"$dst\" ] || [ -L \"$dst\" ]; then ln -sfn \"$src\" \"$dst\" 2>/dev/null || true; fi; done; fi; while :; do sleep 3600 & wait $!; done"
 
 // Platform identifies the container engine target Linux OS/architecture pair.
 type Platform = installer.Platform
@@ -161,6 +190,32 @@ type SessionMountLayout struct {
 	// NodeContainerBlockingScript itself: --init is omitted so catatonit never pushes the keeper
 	// shell to PID 2 (ReapProcesses spares only PID 1). Other detached containers keep --init.
 	SharedNodeContainer bool
+	// SofaRORootDir and SofaRWRootDir are the host roots of the dual security-domain mount model.
+	// When both are non-empty they are mounted at /.sofa/ro:ro and /.sofa/rw:rw and replace every
+	// legacy per-subtree /.sofa/* system mount. Setting exactly one is an error (fail-closed).
+	SofaRORootDir string
+	SofaRWRootDir string
+}
+
+// isDualRoot reports whether the layout enables the dual security-domain root mount model.
+func (layout SessionMountLayout) isDualRoot() bool {
+	return strings.TrimSpace(layout.SofaRORootDir) != "" && strings.TrimSpace(layout.SofaRWRootDir) != ""
+}
+
+// validateDualRootConfig rejects a half-configured dual-root layout instead of silently falling
+// back to the legacy per-subtree mounts.
+func (layout SessionMountLayout) validateDualRootConfig() error {
+	return validateDualRootDirs(layout.SofaRORootDir, layout.SofaRWRootDir)
+}
+
+// validateDualRootDirs fails when exactly one of the two dual-root host directories is set.
+func validateDualRootDirs(sofaRORootDir, sofaRWRootDir string) error {
+	hasRO := strings.TrimSpace(sofaRORootDir) != ""
+	hasRW := strings.TrimSpace(sofaRWRootDir) != ""
+	if hasRO != hasRW {
+		return errors.New("dual-root mount layout requires both SofaRORootDir and SofaRWRootDir")
+	}
+	return nil
 }
 
 // NodeContainerSpec describes the single long-lived container that serves every Work round,
@@ -190,8 +245,8 @@ type NodeContainerSpec struct {
 	QCToolIPCDir   string
 	// QCReprosDir is the per-node host directory mounted at /.sofa/qc-repros for QC-to-Worker
 	// reproducible test handoff.
-	QCReprosDir       string
-	PublishPluginPort bool
+	QCReprosDir          string
+	PublishPluginPort    bool
 	Entrypoint           string
 	NestingStorageVolume string
 	// NestingEnv carries the dispatch-resolved container_nesting env_refs values that are
@@ -218,6 +273,10 @@ type NodeContainerSpec struct {
 	// ExtraPluginPorts are the extra loopback ports published for the expert roles. They are only
 	// forwarded when the container publishes the plugin port at all.
 	ExtraPluginPorts []int
+	// SofaRORootDir and SofaRWRootDir enable the dual security-domain root mount model when both
+	// are non-empty. Setting only one is rejected by NodeContainerLayout.
+	SofaRORootDir string
+	SofaRWRootDir string
 }
 
 // NodeContainerHandle exposes the started node container plus the optional nesting sidecar.
@@ -280,6 +339,10 @@ type GatekeeperFailure struct {
 	DirtyFiles       []string
 	Stdout           string
 	Stderr           string
+	// Message carries an actionable explanation for synthetic failures that exit as expected
+	// (for example, `go test -run` matching zero tests). It is empty for ordinary exit-code,
+	// timeout, and clean-tree failures.
+	Message string
 }
 
 // Engine abstracts container platform detection, in-container exec, and deterministic gatekeepers.
@@ -518,6 +581,10 @@ type isolatedNestingAttach struct {
 	tmpVol           string
 	tlsClientHostDir string
 	sidecarIP        string
+	// tlsClientInSofaRO marks that the client PKI was staged into <SofaRORootDir>/engine-tls and
+	// is therefore already visible at ContainerROEngineTLSDir through the /.sofa/ro mount. In
+	// that mode the primary container omits the separate /.sofa/engine-tls bind mount.
+	tlsClientInSofaRO bool
 }
 
 // buildRunArgs renders the primary container arguments for a nested-engine sidecar that shares its
@@ -590,6 +657,9 @@ func prepareRunArgsContext(
 	sidecarName string,
 	iso *isolatedNestingAttach,
 ) (ContainerBackend, string, []BindMount, error) {
+	if err := layout.validateDualRootConfig(); err != nil {
+		return ContainerBackend{}, "", nil, err
+	}
 	if err := layout.Sandbox.Validate(); err != nil {
 		return ContainerBackend{}, "", nil, err
 	}
@@ -663,7 +733,7 @@ func validateIsolatedAttachment(nesting *sandboxspec.ContainerNestingSpec, iso *
 	if net.ParseIP(strings.TrimSpace(iso.sidecarIP)) == nil {
 		return fmt.Errorf("isolated nesting sidecar address %q must be an IP address", iso.sidecarIP)
 	}
-	if strings.TrimSpace(iso.tlsClientHostDir) == "" {
+	if !iso.tlsClientInSofaRO && strings.TrimSpace(iso.tlsClientHostDir) == "" {
 		return errors.New("isolated nesting requires the sidecar TLS client directory")
 	}
 	return nil
@@ -731,7 +801,7 @@ func appendNestingEnvironmentArgs(
 	if sidecarName != "" || iso != nil {
 		var envEntries []string
 		if iso != nil {
-			envEntries = isolatedNestingEnvEntries(strings.TrimSpace(iso.sidecarIP))
+			envEntries = isolatedNestingEnvEntries(strings.TrimSpace(iso.sidecarIP), iso.tlsClientInSofaRO)
 		} else {
 			var err error
 			envEntries, err = nestingEnvEntries(layout.Sandbox.ContainerNesting)
@@ -820,6 +890,12 @@ func appendSandboxMountArgs(args []string, mounts []sandboxspec.MountSpec) ([]st
 }
 
 func appendSystemMountArgs(args []string, layout SessionMountLayout) ([]string, error) {
+	if err := layout.validateDualRootConfig(); err != nil {
+		return nil, err
+	}
+	if layout.isDualRoot() {
+		return appendDualRootSystemMountArgs(args, layout)
+	}
 	appendSystemMount := func(hostDir, target string, readOnly bool) error {
 		trimmed := strings.TrimSpace(hostDir)
 		if trimmed == "" {
@@ -843,22 +919,47 @@ func appendSystemMountArgs(args []string, layout SessionMountLayout) ([]string, 
 		target   string
 		readOnly bool
 	}{
-		{layout.BundleDir, "/.sofa/bundle", true},
-		{layout.SkillsDir, "/.sofa/skills", true},
-		{layout.ImportsDir, "/.sofa/imports", true},
-		{layout.ArtifactsDir, "/.sofa/artifacts", artifactsRO},
+		{layout.BundleDir, ContainerROBundleDir, true},
+		{layout.SkillsDir, ContainerROSkillsDir, true},
+		{layout.ImportsDir, ContainerROImportsDir, true},
+		{layout.ArtifactsDir, ContainerRWArtifactsDir, artifactsRO},
 		{layout.PreviousEpochDir, ContainerPreviousEpochDir, true},
-		{layout.ToolsDir, "/.sofa/tools", true},
+		{layout.ToolsDir, ContainerROToolsDir, true},
 		{layout.ToolIPCDir, ContainerToolIPCDir, false},
 		{layout.QCReprosDir, ContainerQCReprosDir, layout.ReadOnlyQCRepros},
-		{layout.HarnessDir, "/.sofa/harness", true},
-		{layout.SessionStoreDir, "/.sofa/session-store", false},
-		{layout.PluginSocketDir, "/.sofa/plugin", false},
+		{layout.HarnessDir, ContainerHarnessDir, true},
+		{layout.SessionStoreDir, ContainerSessionStoreDir, false},
+		{layout.PluginSocketDir, ContainerPluginDir, false},
 	}
 	for _, sm := range systemMounts {
 		if err := appendSystemMount(sm.hostDir, sm.target, sm.readOnly); err != nil {
 			return nil, err
 		}
+	}
+	return args, nil
+}
+
+// appendDualRootSystemMountArgs renders only the two dual security-domain root mounts. Every
+// legacy per-subtree /.sofa/* mount is represented inside those roots on the host.
+func appendDualRootSystemMountArgs(args []string, layout SessionMountLayout) ([]string, error) {
+	roots := []struct {
+		hostDir  string
+		target   string
+		readOnly bool
+	}{
+		{layout.SofaRORootDir, ContainerSofaRORoot, true},
+		{layout.SofaRWRootDir, ContainerSofaRWRoot, false},
+	}
+	for _, root := range roots {
+		absDir, err := filepath.Abs(strings.TrimSpace(root.hostDir))
+		if err != nil {
+			return nil, fmt.Errorf("resolve dual-root mount %q for %s: %w", root.hostDir, root.target, err)
+		}
+		args = append(args, "-v", BindMount{
+			Source:   filepath.Clean(absDir),
+			Target:   root.target,
+			ReadOnly: root.readOnly,
+		}.FlagValue())
 	}
 	return args, nil
 }
@@ -899,14 +1000,18 @@ func appendSidecarVolumeArgs(
 	}
 	// The mTLS client PKI and the shared /tmp volume must also precede the workspace mounts.
 	if iso != nil {
-		absTLSClientDir, err := filepath.Abs(strings.TrimSpace(iso.tlsClientHostDir))
-		if err != nil {
-			return nil, fmt.Errorf("resolve sidecar TLS client directory %q: %w", iso.tlsClientHostDir, err)
+		if !iso.tlsClientInSofaRO {
+			absTLSClientDir, err := filepath.Abs(strings.TrimSpace(iso.tlsClientHostDir))
+			if err != nil {
+				return nil, fmt.Errorf("resolve sidecar TLS client directory %q: %w", iso.tlsClientHostDir, err)
+			}
+			args = append(args, "-v", BindMount{
+				Source:   filepath.Clean(absTLSClientDir),
+				Target:   ContainerNestingTLSClientDir,
+				ReadOnly: true,
+			}.FlagValue())
 		}
-		args = append(args,
-			"-v", BindMount{Source: filepath.Clean(absTLSClientDir), Target: ContainerNestingTLSClientDir, ReadOnly: true}.FlagValue(),
-			"-v", BindMount{Source: iso.tmpVol, Target: "/tmp", ReadOnly: false}.FlagValue(),
-		)
+		args = append(args, "-v", BindMount{Source: iso.tmpVol, Target: "/tmp", ReadOnly: false}.FlagValue())
 	}
 	return args, nil
 }
@@ -914,12 +1019,16 @@ func appendSidecarVolumeArgs(
 // isolatedNestingEnvEntries renders the mutual-TLS client plumbing of an isolated-kernel primary
 // container. Every entry points at the sidecar bridge address; no unix socket crosses the kernel
 // boundary.
-func isolatedNestingEnvEntries(sidecarIP string) []string {
+func isolatedNestingEnvEntries(sidecarIP string, tlsClientInSofaRO bool) []string {
 	endpoint := "tcp://" + sidecarIP + ":" + strconv.Itoa(ContainerNestingTCPPort)
+	certPath := ContainerNestingTLSClientDir
+	if tlsClientInSofaRO {
+		certPath = ContainerROEngineTLSDir
+	}
 	return []string{
 		"DOCKER_HOST=" + endpoint,
 		"DOCKER_TLS_VERIFY=1",
-		"DOCKER_CERT_PATH=" + ContainerNestingTLSClientDir,
+		"DOCKER_CERT_PATH=" + certPath,
 		"SOFA_NESTING_HOST=" + sidecarIP,
 		"TESTCONTAINERS_HOST_OVERRIDE=" + sidecarIP,
 		"TESTCONTAINERS_RYUK_DISABLED=true",
@@ -1040,22 +1149,245 @@ func validateExplicitEnvEntry(entry string) error {
 	return nil
 }
 
+// legacyContainerSystemRoots maps retired /.sofa/* container roots to their canonical dual-root
+// targets. Only exact roots and slash-delimited children are rewritten so lookalike prefixes such
+// as /.sofa/bundle-evil are never touched.
+var legacyContainerSystemRoots = []struct {
+	legacy    string
+	canonical string
+}{
+	{"/.sofa/artifacts", ContainerRWArtifactsDir},
+	{"/.sofa/imports", ContainerROImportsDir},
+	{"/.sofa/bundle", ContainerROBundleDir},
+	{"/.sofa/qc-repros", ContainerRWQCReprosDir},
+	{"/.sofa/prev_epoch", ContainerROPreviousEpochDir},
+	{"/.sofa/skills", ContainerROSkillsDir},
+	{"/.sofa/tools", ContainerROToolsDir},
+	{"/.sofa/session-store", ContainerRWSessionStoreDir},
+	{"/.sofa/tool-ipc", ContainerRWToolIPCDir},
+	{"/.sofa/plugin", ContainerRWPluginDir},
+	{"/.sofa/engine-tls", ContainerROEngineTLSDir},
+}
+
+// NormalizeLegacyContainerSystemPath rewrites a clean retired container system path
+// (/.sofa/bundle, /.sofa/imports, /.sofa/artifacts, ...) to its canonical dual-root target.
+// Exact roots and slash-delimited children are normalized; lookalike prefixes and paths with
+// traversal segments are returned unchanged.
+func NormalizeLegacyContainerSystemPath(raw string) string {
+	if raw == "" || strings.Contains(raw, `\`) || !strings.HasPrefix(raw, "/") {
+		return raw
+	}
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == ".." {
+			return raw
+		}
+	}
+	cleaned := path.Clean(raw)
+	for _, root := range legacyContainerSystemRoots {
+		if cleaned == root.legacy {
+			return root.canonical
+		}
+		if strings.HasPrefix(cleaned, root.legacy+"/") {
+			return root.canonical + strings.TrimPrefix(cleaned, root.legacy)
+		}
+	}
+	return raw
+}
+
+// ContainerCommandDirs names the host staging directories backing canonical container mounts for
+// one execution. An empty field leaves that root unbacked, so legacy argv tokens naming it stay
+// verbatim instead of being rewritten unconditionally.
+type ContainerCommandDirs struct {
+	BundleDir    string
+	ImportsDir   string
+	ArtifactsDir string
+}
+
+// commandContainerRoot maps a retired container system root to its canonical dual-root target and
+// the host staging directory backing it for one execution.
+type commandContainerRoot struct {
+	legacy    string
+	canonical string
+	hostDir   string
+}
+
+// containerCommandRoots builds the runtime-backed legacy-root table from the staged host
+// directories available to the caller. Unconfigured roots are omitted so legacy argv tokens
+// naming them are never rewritten unconditionally.
+func containerCommandRoots(bundleDir, importsDir, artifactsDir string) []commandContainerRoot {
+	candidates := []struct {
+		legacy    string
+		canonical string
+		hostDir   string
+	}{
+		{"/.sofa/bundle", ContainerROBundleDir, bundleDir},
+		{"/.sofa/imports", ContainerROImportsDir, importsDir},
+		{"/.sofa/artifacts", ContainerRWArtifactsDir, artifactsDir},
+	}
+	roots := make([]commandContainerRoot, 0, len(candidates))
+	for _, candidate := range candidates {
+		hostDir := strings.TrimSpace(candidate.hostDir)
+		if hostDir == "" {
+			continue
+		}
+		roots = append(roots, commandContainerRoot{
+			legacy:    candidate.legacy,
+			canonical: candidate.canonical,
+			hostDir:   hostDir,
+		})
+	}
+	return roots
+}
+
+// hostCommandRoots extends runtime-backed roots with their canonical spellings so host execution
+// maps both legacy and canonical container references to the real host staging directory.
+func hostCommandRoots(bundleDir, importsDir, artifactsDir string) []commandContainerRoot {
+	legacyRoots := containerCommandRoots(bundleDir, importsDir, artifactsDir)
+	roots := make([]commandContainerRoot, 0, len(legacyRoots)*2)
+	for _, root := range legacyRoots {
+		roots = append(roots, root, commandContainerRoot{
+			legacy:    root.canonical,
+			canonical: root.canonical,
+			hostDir:   root.hostDir,
+		})
+	}
+	return roots
+}
+
+// RelocateContainerCommandArgs rewrites runtime-backed legacy container system paths
+// (/.sofa/bundle/..., /.sofa/imports/..., /.sofa/artifacts/...) and clean bundle-relative
+// arguments to their canonical container paths. A legacy path is rewritten only when its backing
+// host directory is configured and the referenced child exists there; only the legacy root prefix
+// is substituted so command-visible suffixes such as "/." keep their filesystem semantics.
+func RelocateContainerCommandArgs(args []string, dirs ContainerCommandDirs, hostWorkspaceDir string) []string {
+	out := RelocateBundleCommandArgs(args, dirs.BundleDir, hostWorkspaceDir)
+	if len(out) == 0 {
+		return out
+	}
+	extraRoots := containerCommandRoots("", dirs.ImportsDir, dirs.ArtifactsDir)
+	if len(extraRoots) == 0 {
+		return out
+	}
+	return relocateLegacyCommandArgs(out, extraRoots, containerRootRewrite)
+}
+
+// RelocateContainerCommandArgsForHost behaves like RelocateContainerCommandArgs but maps matched
+// paths to their real host locations for execution without a container mount.
+func RelocateContainerCommandArgsForHost(args []string, dirs ContainerCommandDirs, hostWorkspaceDir string) []string {
+	out := RelocateBundleCommandArgsForHost(args, dirs.BundleDir, hostWorkspaceDir)
+	if len(out) == 0 {
+		return out
+	}
+	extraRoots := hostCommandRoots("", dirs.ImportsDir, dirs.ArtifactsDir)
+	if len(extraRoots) == 0 {
+		return out
+	}
+	return relocateLegacyCommandArgs(out, extraRoots, hostRootRewrite)
+}
+
 // RelocateBundleCommandArgs rewrites clean bundle-relative slash arguments ("config/..." or
-// "modules/...") to "/.sofa/bundle/<cleaned>" when present under bundleDir and absent under
-// hostWorkspaceDir, ensuring workspace files are never shadowed.
+// "modules/...") to "/.sofa/ro/bundle/<cleaned>" when present under bundleDir and absent under
+// hostWorkspaceDir, ensuring workspace files are never shadowed. A retired absolute bundle path
+// (/.sofa/bundle...) is rewritten to "/.sofa/ro/bundle..." only when bundleDir is mounted and the
+// referenced child exists in its staging source; suffixes such as "/." are preserved verbatim.
 func RelocateBundleCommandArgs(args []string, bundleDir, hostWorkspaceDir string) []string {
-	return relocateBundleArgs(args, bundleDir, hostWorkspaceDir, func(cleaned string) string {
-		return "/.sofa/bundle/" + cleaned
-	})
+	roots := containerCommandRoots(bundleDir, "", "")
+	return relocateCommandArgs(args, roots, bundleDir, hostWorkspaceDir, containerRootRewrite, containerBundleRewrite)
 }
 
 // RelocateBundleCommandArgsForHost behaves like RelocateBundleCommandArgs but rewrites matching
 // arguments to their real host path under bundleDir, for execution without a container mount.
 func RelocateBundleCommandArgsForHost(args []string, bundleDir, hostWorkspaceDir string) []string {
-	trimmedBundle := strings.TrimSpace(bundleDir)
-	return relocateBundleArgs(args, bundleDir, hostWorkspaceDir, func(cleaned string) string {
-		return filepath.Join(trimmedBundle, filepath.FromSlash(cleaned))
-	})
+	roots := hostCommandRoots(bundleDir, "", "")
+	bundleHostDir := strings.TrimSpace(bundleDir)
+	rewriteBundle := func(cleaned string) string {
+		return filepath.Join(filepath.Clean(bundleHostDir), filepath.FromSlash(cleaned))
+	}
+	return relocateCommandArgs(args, roots, bundleDir, hostWorkspaceDir, hostRootRewrite, rewriteBundle)
+}
+
+func containerRootRewrite(root commandContainerRoot, suffix string) string {
+	return root.canonical + suffix
+}
+
+func containerBundleRewrite(cleaned string) string {
+	return ContainerROBundleDir + "/" + cleaned
+}
+
+func hostRootRewrite(root commandContainerRoot, suffix string) string {
+	return filepath.Clean(root.hostDir) + filepath.FromSlash(suffix)
+}
+
+// relocateCommandArgs applies runtime-backed legacy-root relocation first, then clean
+// bundle-relative argument relocation. Lookalike prefixes, traversal segments, unbacked roots and
+// missing staging children are left untouched.
+func relocateCommandArgs(
+	args []string,
+	roots []commandContainerRoot,
+	bundleDir, hostWorkspaceDir string,
+	rewriteRoot func(commandContainerRoot, string) string,
+	rewriteBundle func(string) string,
+) []string {
+	if len(args) == 0 {
+		return nil
+	}
+	out := relocateLegacyCommandArgs(args, roots, rewriteRoot)
+	return relocateBundleArgs(out, bundleDir, hostWorkspaceDir, rewriteBundle)
+}
+
+func relocateLegacyCommandArgs(args []string, roots []commandContainerRoot, rewriteRoot func(commandContainerRoot, string) string) []string {
+	out := slices.Clone(args)
+	for i, arg := range out {
+		root, suffix, ok := matchCommandContainerRoot(arg, roots)
+		if !ok {
+			continue
+		}
+		out[i] = rewriteRoot(root, suffix)
+	}
+	return out
+}
+
+// matchCommandContainerRoot reports the runtime-backed legacy root matching raw and the verbatim
+// suffix after that root. Only exact roots and slash-delimited children match; lookalike prefixes,
+// backslashes, traversal segments, unbacked roots and missing staging children never match.
+func matchCommandContainerRoot(raw string, roots []commandContainerRoot) (commandContainerRoot, string, bool) {
+	if raw == "" || strings.Contains(raw, `\`) || !strings.HasPrefix(raw, "/") {
+		return commandContainerRoot{}, "", false
+	}
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == ".." {
+			return commandContainerRoot{}, "", false
+		}
+	}
+	for _, root := range roots {
+		suffix, ok := trimLegacyRootPrefix(raw, root.legacy)
+		if !ok {
+			continue
+		}
+		if !commandRootChildExists(root, raw) {
+			continue
+		}
+		return root, suffix, true
+	}
+	return commandContainerRoot{}, "", false
+}
+
+func trimLegacyRootPrefix(raw, legacyRoot string) (string, bool) {
+	if raw == legacyRoot {
+		return "", true
+	}
+	if strings.HasPrefix(raw, legacyRoot+"/") {
+		return strings.TrimPrefix(raw, legacyRoot), true
+	}
+	return "", false
+}
+
+func commandRootChildExists(root commandContainerRoot, raw string) bool {
+	cleaned := path.Clean(raw)
+	rel := strings.TrimPrefix(cleaned, root.legacy)
+	rel = strings.TrimPrefix(rel, "/")
+	_, err := os.Stat(filepath.Join(root.hostDir, filepath.FromSlash(rel)))
+	return err == nil
 }
 
 // relocateBundleArgs is the shared selection core for bundle-argument relocation. rewrite maps a

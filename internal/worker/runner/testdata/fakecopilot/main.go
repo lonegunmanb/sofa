@@ -6,6 +6,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -29,6 +30,13 @@ type rpcMessage struct {
 type rpcError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
+}
+
+func artifactsDir() string {
+	if info, err := os.Stat("/.sofa/rw/artifacts"); err == nil && info.IsDir() {
+		return "/.sofa/rw/artifacts"
+	}
+	return "/.sofa/artifacts"
 }
 
 type server struct {
@@ -166,8 +174,7 @@ func (s *server) invokeHook(sessionID, hookType string, input map[string]any) (m
 	return out.Output, nil
 }
 
-func (s *server) runWorkTurn(sessionID string) {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+func (s *server) notifyWorkStart(sessionID, now string) {
 	_ = s.notify("session.event", map[string]any{
 		"sessionId": sessionID,
 		"event": map[string]any{
@@ -193,6 +200,36 @@ func (s *server) runWorkTurn(sessionID string) {
 			},
 		},
 	})
+}
+
+func (s *server) notifyWorkEnd(sessionID string) {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_ = s.notify("session.event", map[string]any{
+		"sessionId": sessionID,
+		"event": map[string]any{
+			"id":        "ev-msg-1",
+			"timestamp": now,
+			"type":      "assistant.message",
+			"data": map[string]any{
+				"messageId": "msg-work",
+				"content":   "work completed",
+			},
+		},
+	})
+	_ = s.notify("session.event", map[string]any{
+		"sessionId": sessionID,
+		"event": map[string]any{
+			"id":        "ev-idle-1",
+			"timestamp": now,
+			"type":      "session.idle",
+			"data":      map[string]any{},
+		},
+	})
+}
+
+func (s *server) runWorkTurn(sessionID string) {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	s.notifyWorkStart(sessionID, now)
 
 	// Verify HarnessEnv was injected exclusively into copilot CLI's env and PLUGIN_* was scrubbed.
 	for _, entry := range os.Environ() {
@@ -244,10 +281,11 @@ func (s *server) runWorkTurn(sessionID string) {
 		return
 	}
 
-	_ = os.MkdirAll("/workspace/allowed", 0o755)
-	_ = os.WriteFile("/workspace/allowed/feature.txt", []byte("feature-v1\n"), 0o644)
-	_ = os.MkdirAll("/.sofa/artifacts", 0o755)
-	_ = os.WriteFile("/.sofa/artifacts/report.json", []byte(`{"status":"ok","harness":"copilot"}`+"\n"), 0o644)
+	_ = os.MkdirAll("/workspace/allowed", 0o750)
+	_ = os.WriteFile("/workspace/allowed/feature.txt", []byte("feature-v1\n"), 0o600)
+	artifactsRoot := artifactsDir()
+	_ = os.MkdirAll(artifactsRoot, 0o750)
+	_ = os.WriteFile(filepath.Join(artifactsRoot, "report.json"), []byte(`{"status":"ok","harness":"copilot"}`+"\n"), 0o600)
 
 	_, _ = s.invokeHook(sessionID, "postToolUse", map[string]any{
 		"sessionId":  sessionID,
@@ -266,27 +304,7 @@ func (s *server) runWorkTurn(sessionID string) {
 		"summary": "feature.txt and report.json ready via copilot plugin",
 	})
 
-	_ = s.notify("session.event", map[string]any{
-		"sessionId": sessionID,
-		"event": map[string]any{
-			"id":        "ev-msg-1",
-			"timestamp": time.Now().UTC().Format(time.RFC3339Nano),
-			"type":      "assistant.message",
-			"data": map[string]any{
-				"messageId": "msg-work",
-				"content":   "work completed",
-			},
-		},
-	})
-	_ = s.notify("session.event", map[string]any{
-		"sessionId": sessionID,
-		"event": map[string]any{
-			"id":        "ev-idle-1",
-			"timestamp": time.Now().UTC().Format(time.RFC3339Nano),
-			"type":      "session.idle",
-			"data":      map[string]any{},
-		},
-	})
+	s.notifyWorkEnd(sessionID)
 }
 
 func (s *server) runQCTurn(sessionID string) {
@@ -304,7 +322,7 @@ func (s *server) runQCTurn(sessionID string) {
 			"message":   fmt.Sprintf("unexpected feature.txt: err=%v content=%q", err, string(featBytes)),
 		})
 	}
-	repBytes, err := os.ReadFile("/.sofa/artifacts/report.json")
+	repBytes, err := os.ReadFile(filepath.Join(artifactsDir(), "report.json"))
 	if err != nil || !strings.Contains(string(repBytes), `"harness":"copilot"`) {
 		issues = append(issues, map[string]any{
 			"criterion": "feature_content",
@@ -368,8 +386,8 @@ func (s *server) handleRequest(msg rpcMessage) {
 		}
 		_ = json.Unmarshal(msg.Params, &p)
 		if p.ConfigDir != "" {
-			_ = os.MkdirAll(p.ConfigDir, 0o755)
-			_ = os.WriteFile(filepath.Join(p.ConfigDir, p.SessionID+".marker"), []byte("ok\n"), 0o644)
+			_ = os.MkdirAll(p.ConfigDir, 0o750)
+			_ = os.WriteFile(filepath.Join(p.ConfigDir, p.SessionID+".marker"), []byte("ok\n"), 0o600)
 		}
 		s.sessMu.Lock()
 		s.sessions[p.SessionID] = p.Model
@@ -461,7 +479,7 @@ func main() {
 	for {
 		raw, err := readFrame(reader)
 		if err != nil {
-			if err == io.EOF {
+			if errors.Is(err, io.EOF) {
 				return
 			}
 			os.Exit(1)

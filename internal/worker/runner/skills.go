@@ -24,7 +24,7 @@ type sessionSkillsInput struct {
 	SandboxMounts    []sandboxspec.MountSpec
 	StageRootDir     string
 	// ContainerSkillsRoot is the container directory the sandbox mounts the staged skills under. It is
-	// empty outside the shared node container, where the default "/.sofa/skills" root applies.
+	// empty outside the shared node container, where the default "/.sofa/ro/skills" root applies.
 	ContainerSkillsRoot string
 	// HostMode relocates skill directories to absolute host paths and stages disabled skills into
 	// absolute <StageRootDir>/dir-NN directories. Container mode ignores it.
@@ -319,7 +319,7 @@ func relocateSkillDirectory(raw, bundleDir string) (string, error) {
 		return "", err
 	}
 	if strings.HasPrefix(raw, "/") {
-		return path.Clean(raw), nil
+		return sandboxruntime.NormalizeLegacyContainerSystemPath(path.Clean(raw)), nil
 	}
 
 	cleaned := path.Clean(raw)
@@ -349,23 +349,24 @@ func validateSkillDirectorySyntax(raw string) error {
 }
 
 func relocateContainerBundleSkill(cleaned, bundleDir string) string {
+	bundleRoot := sandboxruntime.ContainerROBundleDir
 	trimmedBundle := strings.TrimSpace(bundleDir)
 	if trimmedBundle != "" {
 		direct := filepath.Join(trimmedBundle, filepath.FromSlash(cleaned))
 		if _, err := os.Stat(direct); err != nil {
 			if cleaned == "config" {
 				if info, bErr := os.Stat(trimmedBundle); bErr == nil && info.IsDir() {
-					return "/.sofa/bundle"
+					return bundleRoot
 				}
 			} else if strings.HasPrefix(cleaned, "config/") {
 				stripped := strings.TrimPrefix(cleaned, "config/")
 				if _, sErr := os.Stat(filepath.Join(trimmedBundle, filepath.FromSlash(stripped))); sErr == nil {
-					return "/.sofa/bundle/" + stripped
+					return bundleRoot + "/" + stripped
 				}
 			}
 		}
 	}
-	return "/.sofa/bundle/" + cleaned
+	return bundleRoot + "/" + cleaned
 }
 
 // relocateSkillDirectoryForHost maps a skill_directories entry to an absolute host path.
@@ -443,32 +444,35 @@ func isBundleSkillRelative(cleaned string) bool {
 		strings.HasPrefix(cleaned, "external_skills/")
 }
 
+func mapContainerPrefixToHost(containerDir, prefix, hostDir string) (string, bool) {
+	if containerDir == prefix {
+		return hostDir, true
+	}
+	if !strings.HasPrefix(containerDir, prefix+"/") {
+		return "", false
+	}
+	rel := strings.TrimPrefix(containerDir, prefix+"/")
+	return filepath.Join(hostDir, filepath.FromSlash(rel)), true
+}
+
 func mapContainerSkillDirToHost(containerDir, bundleDir, workspaceDir, importsDir string, mounts []sandboxspec.MountSpec) (string, bool) {
 	if trimmed := strings.TrimSpace(bundleDir); trimmed != "" {
-		if containerDir == "/.sofa/bundle" {
-			return trimmed, true
-		}
-		if strings.HasPrefix(containerDir, "/.sofa/bundle/") {
-			rel := strings.TrimPrefix(containerDir, "/.sofa/bundle/")
-			return filepath.Join(trimmed, filepath.FromSlash(rel)), true
+		for _, prefix := range []string{sandboxruntime.ContainerROBundleDir, "/.sofa/bundle"} {
+			if mapped, ok := mapContainerPrefixToHost(containerDir, prefix, trimmed); ok {
+				return mapped, true
+			}
 		}
 	}
 	if trimmed := strings.TrimSpace(workspaceDir); trimmed != "" {
-		if containerDir == sandboxruntime.DefaultContainerWorkingDir {
-			return trimmed, true
-		}
-		if strings.HasPrefix(containerDir, sandboxruntime.DefaultContainerWorkingDir+"/") {
-			rel := strings.TrimPrefix(containerDir, sandboxruntime.DefaultContainerWorkingDir+"/")
-			return filepath.Join(trimmed, filepath.FromSlash(rel)), true
+		if mapped, ok := mapContainerPrefixToHost(containerDir, sandboxruntime.DefaultContainerWorkingDir, trimmed); ok {
+			return mapped, true
 		}
 	}
 	if trimmed := strings.TrimSpace(importsDir); trimmed != "" {
-		if containerDir == "/.sofa/imports" {
-			return trimmed, true
-		}
-		if strings.HasPrefix(containerDir, "/.sofa/imports/") {
-			rel := strings.TrimPrefix(containerDir, "/.sofa/imports/")
-			return filepath.Join(trimmed, filepath.FromSlash(rel)), true
+		for _, prefix := range []string{sandboxruntime.ContainerROImportsDir, "/.sofa/imports"} {
+			if mapped, ok := mapContainerPrefixToHost(containerDir, prefix, trimmed); ok {
+				return mapped, true
+			}
 		}
 	}
 	for _, m := range mounts {
@@ -477,12 +481,8 @@ func mapContainerSkillDirToHost(containerDir, bundleDir, workspaceDir, importsDi
 		if target == "" || target == "." || src == "" {
 			continue
 		}
-		if containerDir == target {
-			return src, true
-		}
-		if strings.HasPrefix(containerDir, target+"/") {
-			rel := strings.TrimPrefix(containerDir, target+"/")
-			return filepath.Join(src, filepath.FromSlash(rel)), true
+		if mapped, ok := mapContainerPrefixToHost(containerDir, target, src); ok {
+			return mapped, true
 		}
 	}
 	return "", false

@@ -201,6 +201,9 @@ func resolveQuoteRootAndRel(qc toolruntime.QuoteContext, rawPath string) (string
 	var hostRoot string
 	var relCandidate string
 	if qc.HostMode {
+		if hasCanonicalContainerQuotePrefix(trimmed) {
+			return "", "", fmt.Errorf("quote path %q uses a container path, which is invalid in host mode", rawPath)
+		}
 		hostRoot, relCandidate = resolveHostQuoteRoot(qc, trimmed)
 		if hostRoot == "" && relCandidate == "" {
 			if hasContainerQuotePrefix(trimmed) {
@@ -210,12 +213,12 @@ func resolveQuoteRootAndRel(qc toolruntime.QuoteContext, rawPath string) (string
 		}
 	} else {
 		switch {
-		case strings.HasPrefix(trimmed, "/.sofa/imports/"):
+		case strings.HasPrefix(trimmed, "/.sofa/imports/"), strings.HasPrefix(trimmed, "/.sofa/ro/imports/"):
 			hostRoot = qc.ImportsDir
-			relCandidate = strings.TrimPrefix(trimmed, "/.sofa/imports/")
-		case strings.HasPrefix(trimmed, "/.sofa/bundle/"):
+			relCandidate = trimQuoteContainerPrefix(trimmed, "/.sofa/imports/", "/.sofa/ro/imports/")
+		case strings.HasPrefix(trimmed, "/.sofa/bundle/"), strings.HasPrefix(trimmed, "/.sofa/ro/bundle/"):
 			hostRoot = qc.BundleDir
-			relCandidate = strings.TrimPrefix(trimmed, "/.sofa/bundle/")
+			relCandidate = trimQuoteContainerPrefix(trimmed, "/.sofa/bundle/", "/.sofa/ro/bundle/")
 		case strings.HasPrefix(trimmed, "/workspace/"):
 			hostRoot = qc.WorkspaceDir
 			relCandidate = strings.TrimPrefix(trimmed, "/workspace/")
@@ -240,15 +243,37 @@ func resolveQuoteRootAndRel(qc toolruntime.QuoteContext, rawPath string) (string
 	return hostRoot, cleaned, nil
 }
 
+func trimQuoteContainerPrefix(raw, legacyPrefix, canonicalPrefix string) string {
+	if strings.HasPrefix(raw, canonicalPrefix) {
+		return strings.TrimPrefix(raw, canonicalPrefix)
+	}
+	return strings.TrimPrefix(raw, legacyPrefix)
+}
+
 // hasContainerQuotePrefix reports whether rawPath uses a container-only root that is meaningless on
 // the host.
 func hasContainerQuotePrefix(rawPath string) bool {
-	for _, prefix := range []string{"/workspace/", "/.sofa/imports/", "/.sofa/bundle/"} {
+	if hasCanonicalContainerQuotePrefix(rawPath) {
+		return true
+	}
+	for _, prefix := range []string{
+		"/workspace/",
+		"/.sofa/imports/",
+		"/.sofa/bundle/",
+	} {
 		if strings.HasPrefix(rawPath, prefix) {
 			return true
 		}
 	}
 	return false
+}
+
+// hasCanonicalContainerQuotePrefix reports whether rawPath uses one of the dual-root canonical
+// container prefixes. Host mode must reject these before host-root containment so a host
+// deployment that happens to configure the same path cannot resolve them as host quotes.
+func hasCanonicalContainerQuotePrefix(rawPath string) bool {
+	return strings.HasPrefix(rawPath, "/.sofa/ro/imports/") ||
+		strings.HasPrefix(rawPath, "/.sofa/ro/bundle/")
 }
 
 // resolveHostQuoteRoot maps a host-mode quote path to (rootDir, relCandidate). Both return values are

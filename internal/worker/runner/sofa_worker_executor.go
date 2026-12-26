@@ -2131,11 +2131,39 @@ func decisionAnswerWritablePathGrants(raw json.RawMessage) ([]string, error) {
 func validateEffectiveWritablePathMountBudget(payload SofaWorkerTaskPayload) error {
 	sandbox, err := lookupSandbox(payload.Sandboxes, payload.Worker.Sandbox, "worker sandbox")
 	if err == nil {
-		if budgetErr := sandboxspec.ValidateNerdctlMountBudgetForDriver(sandbox.Runtime, sandbox.Driver, sandbox.Mounts, payload.Worker.WritablePaths, 0); budgetErr != nil {
+		opts := payloadWorkerMountBudgetOptions(payload.Worker, sandbox)
+		if budgetErr := sandboxspec.ValidateDualRootNerdctlMountBudgetForDriver(sandbox.Runtime, sandbox.Driver, sandbox.Mounts, payload.Worker.WritablePaths, 0, opts); budgetErr != nil {
 			return fmt.Errorf("sofa executor: effective writable_paths exceed the node container mount budget: %w", budgetErr)
 		}
 	}
 	return nil
+}
+
+// payloadWorkerMountBudgetOptions derives the dual-root mount budget dimensions from the
+// evaluated worker configuration carried by a dispatched task payload.
+func payloadWorkerMountBudgetOptions(worker workerspec.Config, sandbox sandboxspec.SandboxConfig) sandboxspec.DualRootMountBudgetOptions {
+	harnesses := make(map[string]struct{}, 4)
+	addHarness := func(value cty.Value) {
+		if address := workerspec.BlockAddress(value); address != "" {
+			harnesses[address] = struct{}{}
+		}
+	}
+	addHarness(worker.Harness)
+	if worker.QC != nil {
+		addHarness(worker.QC.Harness)
+		if arbitrator := worker.QC.ArbitratorConfig; arbitrator != nil && arbitrator.DuoReview != nil {
+			addHarness(arbitrator.DuoReview.Expert1.Harness)
+			addHarness(arbitrator.DuoReview.Expert2.Harness)
+		}
+	}
+	distinct := len(harnesses)
+	if distinct < 1 {
+		distinct = 1
+	}
+	return sandboxspec.DualRootMountBudgetOptions{
+		DistinctHarnesses:   distinct,
+		HasContainerNesting: sandbox.ContainerNesting != nil,
+	}
 }
 
 func runtimeSecretAccess(rt nibworker.Runtime) nibworker.SecretAccess {

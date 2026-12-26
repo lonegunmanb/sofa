@@ -80,5 +80,6 @@ func newGatekeeperFailure(failure GatekeeperFailure) *GatekeeperFailure {
 	}
 	failure.Stdout = SanitizeProcessOutput(failure.Stdout)
 	failure.Stderr = SanitizeProcessOutput(failure.Stderr)
+	failure.Message = SanitizeProcessOutput(failure.Message)
 	return &failure
 }

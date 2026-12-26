@@ -450,12 +450,11 @@ func TestWorkerRunnerMixedRuntimeQCSeesWorkState(t *testing.T) {
 									workStateArtifacts = filepath.Join(cfg.WorkingDirectory, filepath.FromSlash(workerspec.HostArtifactsRoot))
 									workStateImports = filepath.Join(cfg.WorkingDirectory, filepath.FromSlash(workerspec.HostImportsRoot))
 								} else {
-									matches, globErr := filepath.Glob(filepath.Join(tempRoot, runID, "*", "artifacts"))
-									require.NoError(t, globErr)
-									require.Len(t, matches, 1)
-									workStateArtifacts = matches[0]
-									workStateImports = filepath.Join(filepath.Dir(matches[0]), "imports")
+									workStateArtifacts = req.MountLayout.ArtifactsDir
+									workStateImports = req.MountLayout.ImportsDir
 								}
+								require.NotEmpty(t, workStateArtifacts)
+								require.NotEmpty(t, workStateImports)
 								require.NoError(t, os.WriteFile(filepath.Join(workStateArtifacts, artifactRel), []byte(artifactVal), 0o644))
 								require.NoError(t, os.WriteFile(filepath.Join(workStateImports, importRel), []byte(importVal), 0o644))
 								invokeToolMustOK(t, cfg, session.ToolSofaCompleteWork, map[string]any{"summary": "done"})

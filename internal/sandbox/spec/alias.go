@@ -31,35 +31,38 @@ const (
 )
 
 type (
-	MountSpec                 = nibspec.MountSpec
-	ConstraintSpec            = nibspec.ConstraintSpec
-	AffinitySpec              = nibspec.AffinitySpec
-	DeviceSpec                = nibspec.DeviceSpec
-	AllocatedDevice           = nibspec.AllocatedDevice
-	ResourcesSpec             = nibspec.ResourcesSpec
-	ContainerNestingSpec      = nibspec.ContainerNestingSpec
-	SandboxConfig             = nibspec.SandboxConfig
-	SchedulerDemand           = nibspec.SchedulerDemand
-	MountBudget               = nibspec.MountBudget
-	MountBudgetExceededError  = nibspec.MountBudgetExceededError
-	HostDirEntry              = nibspec.HostDirEntry
-	HostDirectoryReader       = nibspec.HostDirectoryReader
-	KataWindowsHostMountCheck = nibspec.KataWindowsHostMountCheck
-	KataWindowsHostMountError = nibspec.KataWindowsHostMountError
+	MountSpec                  = nibspec.MountSpec
+	ConstraintSpec             = nibspec.ConstraintSpec
+	AffinitySpec               = nibspec.AffinitySpec
+	DeviceSpec                 = nibspec.DeviceSpec
+	AllocatedDevice            = nibspec.AllocatedDevice
+	ResourcesSpec              = nibspec.ResourcesSpec
+	ContainerNestingSpec       = nibspec.ContainerNestingSpec
+	SandboxConfig              = nibspec.SandboxConfig
+	SchedulerDemand            = nibspec.SchedulerDemand
+	MountBudget                = nibspec.MountBudget
+	DualRootMountBudgetOptions = nibspec.DualRootMountBudgetOptions
+	MountBudgetExceededError   = nibspec.MountBudgetExceededError
+	HostDirEntry               = nibspec.HostDirEntry
+	HostDirectoryReader        = nibspec.HostDirectoryReader
+	KataWindowsHostMountCheck  = nibspec.KataWindowsHostMountCheck
+	KataWindowsHostMountError  = nibspec.KataWindowsHostMountError
 )
 
 var (
-	IsIsolatedKernelRuntime             = nibspec.IsIsolatedKernelRuntime
-	DefaultSchedulerDemand              = nibspec.DefaultSchedulerDemand
-	SchedulerDemandFor                  = nibspec.SchedulerDemandFor
-	NerdctlMountBudgetApplies           = nibspec.NerdctlMountBudgetApplies
-	NerdctlMountBudgetAppliesForDriver  = nibspec.NerdctlMountBudgetAppliesForDriver
-	NerdctlMountBudget                  = nibspec.NerdctlMountBudget
-	NerdctlMountBudgetForDriver         = nibspec.NerdctlMountBudgetForDriver
-	ValidateNerdctlMountBudget          = nibspec.ValidateNerdctlMountBudget
-	ValidateNerdctlMountBudgetForDriver = nibspec.ValidateNerdctlMountBudgetForDriver
-	ReadHostDirectory                   = nibspec.ReadHostDirectory
-	ValidateKataWindowsHostMounts       = nibspec.ValidateKataWindowsHostMounts
+	IsIsolatedKernelRuntime                     = nibspec.IsIsolatedKernelRuntime
+	DefaultSchedulerDemand                      = nibspec.DefaultSchedulerDemand
+	SchedulerDemandFor                          = nibspec.SchedulerDemandFor
+	NerdctlMountBudgetApplies                   = nibspec.NerdctlMountBudgetApplies
+	NerdctlMountBudgetAppliesForDriver          = nibspec.NerdctlMountBudgetAppliesForDriver
+	NerdctlMountBudget                          = nibspec.NerdctlMountBudget
+	NerdctlMountBudgetForDriver                 = nibspec.NerdctlMountBudgetForDriver
+	ValidateNerdctlMountBudget                  = nibspec.ValidateNerdctlMountBudget
+	ValidateNerdctlMountBudgetForDriver         = nibspec.ValidateNerdctlMountBudgetForDriver
+	DualRootNerdctlMountBudgetForDriver         = nibspec.DualRootNerdctlMountBudgetForDriver
+	ValidateDualRootNerdctlMountBudgetForDriver = nibspec.ValidateDualRootNerdctlMountBudgetForDriver
+	ReadHostDirectory                           = nibspec.ReadHostDirectory
+	ValidateKataWindowsHostMounts               = nibspec.ValidateKataWindowsHostMounts
 )
 
 var validateConstraintAttribute = nibspec.ValidateConstraintAttribute

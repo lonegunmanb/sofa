@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -21,11 +22,12 @@ const (
 	// mount-heavy worker can overflow containerd's per-label limit at container creation.
 	ContainerdNerdctlMountsLabelKey = "nerdctl/mounts"
 
-	// WorstCaseMountHostPathBytes bounds the absolute host path of the per-execution root that
-	// owns workspace/, bundle/, imports/, artifacts/, the role trees, and the plugin socket.
-	// nerdctl writes the resolved host path into every mount entry, and issue #40 observed
-	// ~110-byte workspace paths on Windows/WSL, where one writable_paths entry costs roughly
-	// 280-350 label bytes.
+	// WorstCaseMountHostPathBytes is a representative planning assumption for the absolute host
+	// path of the per-execution root that owns sofa-ro/, sofa-rw/, and the harness mount
+	// accounting. It is not a runtime cap: callers that know the resolved execution-root length
+	// can pass it as hostPathBytes. The default dual-root workspace source is modeled as
+	// <execRoot>/workspace (hostPathBytes + len("/workspace")); callers that know a different
+	// resolved workspace root can supply it through DualRootMountBudgetOptions.WorkspaceRoot.
 	WorstCaseMountHostPathBytes = 110
 
 	defaultContainerWorkspaceTarget = "/workspace"
@@ -40,6 +42,24 @@ const (
 	defaultNerdctlNamespace       = "default"
 	nerdctlVolumesDirName         = "volumes"
 	nerdctlVolumeDataDirName      = "_data"
+
+	// worstCaseHarnessHostPathBytes is a representative planning assumption for the absolute host
+	// path of one verified plugin cache HostDir mounted at /.sofa/harness/h<i>. It is not a
+	// runtime cap: plugin/cache roots are configurable and may be longer than 146 bytes. Plugin
+	// caches live outside the per-execution root, so their synthetic path is budgeted
+	// independently from hostPathBytes.
+	worstCaseHarnessHostPathBytes = 146
+	minDualRootHarnessMounts      = 1
+	maxDualRootHarnessMounts      = 4
+	syntheticNestingVolumeSuffix  = "000000000000"
+
+	// minimumLLMProxySocketPath is a documented lower-bound fallback for the gateway's
+	// <socketRoot>/l-<random>/p.sock path when the resolved socket source is unknown. Go's
+	// os.MkdirTemp suffix is an unpadded uint32 decimal string (one to ten digits), so the
+	// shortest absolute POSIX path the gateway can produce is socketRoot="/" plus a one-digit
+	// suffix. This fallback therefore cannot reject a layout that the exact rendered mount check
+	// would accept.
+	minimumLLMProxySocketPath = "/l-0/p.sock"
 )
 
 // NerdctlVolumeStoreConfig holds the effective nerdctl configuration inputs that determine the
@@ -123,6 +143,102 @@ type MountBudget struct {
 	LabelBytes int
 	MountCount int
 	Limit      int
+}
+
+// DualRootMountBudgetOptions carries the variable dimensions of the Hybrid 2+K dual-root
+// node container mount model: two security-domain roots, K deduplicated read-only harness
+// mounts, optional isolated/nested-container volumes, and the optional host LLM proxy socket.
+//
+// WorkspaceRoot and LLMProxySocketPath are resolved runtime host paths when a caller knows them;
+// leaving them empty uses the documented default models. The harness path length, execution-root
+// length, and default nerdctl volume-store paths are representative planning assumptions, not
+// runtime caps. In particular, actual plugin/cache roots may exceed 146 bytes.
+type DualRootMountBudgetOptions struct {
+	DistinctHarnesses   int
+	HasContainerNesting bool
+	HasLLMProxy         bool
+	// WorkspaceRoot optionally supplies the resolved host workspace root. When empty, the
+	// default layout models <execRoot>/workspace using hostPathBytes + len("/workspace").
+	WorkspaceRoot string
+	// LLMProxySocketPath optionally supplies the resolved host LLM proxy socket source. When
+	// empty and HasLLMProxy is true, minimumLLMProxySocketPath is used as a lower-bound fallback
+	// so an unknown socket path cannot veto a launchable rendered layout.
+	LLMProxySocketPath string
+}
+
+// DualRootNerdctlMountBudgetForDriver estimates the serialized nerdctl/mounts label for the
+// dual-root node container layout: /.sofa/ro:ro, /.sofa/rw:rw, K deduplicated
+// /.sofa/harness/h<i>:ro mounts, optional container_nesting named volumes, optional
+// /.nib/llm-proxy.sock:ro, user sandbox mounts, and workspace mounts.
+//
+// Design-table reconciliation: the Stage 16 table's 1,105/1,353/1,601/1,849-byte figures assumed
+// hostPathBytes=110 was also the workspace source root. The actual default workspace source is
+// <execRoot>/workspace (120 bytes), so each workspace mount adds 10 bytes to those figures. The
+// legacy NerdctlMountBudgetForDriver intentionally keeps its historical workspace accounting.
+func DualRootNerdctlMountBudgetForDriver(runtimeName, driver string, sandboxMounts []MountSpec, writablePaths []string, hostPathBytes int, opts DualRootMountBudgetOptions) MountBudget {
+	if !NerdctlMountBudgetAppliesForDriver(runtimeName, driver) {
+		return MountBudget{}
+	}
+	if hostPathBytes <= 0 {
+		hostPathBytes = WorstCaseMountHostPathBytes
+	}
+	root := strings.Repeat("x", hostPathBytes)
+	points := dualRootSystemMountPoints(runtimeName, root, opts)
+	for _, sandboxMount := range sandboxMounts {
+		points = append(points, bindMountPoint(
+			budgetAbsoluteSource(sandboxMount.Source, root),
+			path.Clean(sandboxMount.Target),
+			sandboxMount.ReadOnly,
+		))
+	}
+	if opts.HasLLMProxy {
+		points = append(points, bindMountPoint(dualRootLLMProxySource(opts), "/.nib/llm-proxy.sock", true))
+	}
+	for _, mount := range workspaceBudgetMountsAt(dualRootWorkspaceRoot(root, opts), writablePaths) {
+		points = append(points, mountBudgetPoint(mount))
+	}
+	return renderedMountPointBudget(points)
+}
+
+func dualRootWorkspaceRoot(execRoot string, opts DualRootMountBudgetOptions) string {
+	if resolved := resolvedBudgetPath(opts.WorkspaceRoot); resolved != "" {
+		return resolved
+	}
+	return execRoot + defaultContainerWorkspaceTarget
+}
+
+func dualRootLLMProxySource(opts DualRootMountBudgetOptions) string {
+	if resolved := resolvedBudgetPath(opts.LLMProxySocketPath); resolved != "" {
+		return resolved
+	}
+	return minimumLLMProxySocketPath
+}
+
+func resolvedBudgetPath(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	return path.Clean(strings.ReplaceAll(trimmed, `\`, "/"))
+}
+
+// ValidateDualRootNerdctlMountBudgetForDriver fails when the dual-root node container layout
+// would exceed containerd's per-label limit on a nerdctl-backed runtime.
+func ValidateDualRootNerdctlMountBudgetForDriver(runtimeName, driver string, sandboxMounts []MountSpec, writablePaths []string, hostPathBytes int, opts DualRootMountBudgetOptions) error {
+	if !NerdctlMountBudgetAppliesForDriver(runtimeName, driver) {
+		return nil
+	}
+	budget := DualRootNerdctlMountBudgetForDriver(runtimeName, driver, sandboxMounts, writablePaths, hostPathBytes, opts)
+	if !budget.Exceeded() {
+		return nil
+	}
+	return &MountBudgetExceededError{
+		Runtime:           runtimeName,
+		LabelBytes:        budget.LabelBytes,
+		Limit:             budget.Limit,
+		MountCount:        budget.MountCount,
+		WritablePathCount: distinctWritableTopLevels(writablePaths),
+	}
 }
 
 // Exceeded reports whether the estimate is over containerd's label limit.
@@ -376,6 +492,91 @@ type mountBudgetMount struct {
 	namedVolume bool
 }
 
+func clampDistinctHarnessMounts(count int) int {
+	if count <= 0 {
+		return minDualRootHarnessMounts
+	}
+	if count > maxDualRootHarnessMounts {
+		return maxDualRootHarnessMounts
+	}
+	return count
+}
+
+func dualRootSystemMountPoints(runtimeName, root string, opts DualRootMountBudgetOptions) []containerdMountPoint {
+	points := []containerdMountPoint{
+		bindMountPoint(root+"/sofa-ro", "/.sofa/ro", true),
+		bindMountPoint(root+"/sofa-rw", "/.sofa/rw", false),
+	}
+	for index := 0; index < clampDistinctHarnessMounts(opts.DistinctHarnesses); index++ {
+		points = append(points, bindMountPoint(
+			worstCaseHarnessHostDir(index),
+			"/.sofa/harness/h"+strconv.Itoa(index),
+			true,
+		))
+	}
+	if opts.HasContainerNesting {
+		points = append(points, dualRootNestingVolumeMountPoints(runtimeName)...)
+	}
+	return points
+}
+
+func worstCaseHarnessHostDir(index int) string {
+	slot := "/h" + strconv.Itoa(index)
+	return strings.Repeat("h", worstCaseHarnessHostPathBytes-len(slot)) + slot
+}
+
+func dualRootNestingVolumeMountPoints(runtimeName string) []containerdMountPoint {
+	tmpVolume := "sofa-tmp-" + syntheticNestingVolumeSuffix
+	if IsIsolatedKernelRuntime(runtimeName) {
+		return []containerdMountPoint{namedVolumeMountPoint(tmpVolume, "/tmp")}
+	}
+	sockVolume := "sofa-sock-" + syntheticNestingVolumeSuffix
+	return []containerdMountPoint{
+		namedVolumeMountPoint(sockVolume, "/.sofa/engine"),
+		namedVolumeMountPoint(tmpVolume, "/tmp"),
+	}
+}
+
+func bindMountPoint(source, target string, readOnly bool) containerdMountPoint {
+	mode := "rw"
+	if readOnly {
+		mode = "ro"
+	}
+	return containerdMountPoint{
+		Type:        "bind",
+		Source:      source,
+		Destination: target,
+		Mode:        mode,
+		RW:          !readOnly,
+	}
+}
+
+func namedVolumeMountPoint(volumeName, target string) containerdMountPoint {
+	return containerdMountPoint{
+		Type:        "volume",
+		Name:        volumeName,
+		Source:      NerdctlNamedVolumeMountPath(volumeName),
+		Destination: target,
+		Driver:      "local",
+		Mode:        "rw",
+		RW:          true,
+	}
+}
+
+func mountBudgetPoint(mount mountBudgetMount) containerdMountPoint {
+	mode := "rw"
+	if mount.readOnly {
+		mode = "ro"
+	}
+	return containerdMountPoint{
+		Type:        "bind",
+		Source:      mount.source,
+		Destination: mount.target,
+		Mode:        mode,
+		RW:          !mount.readOnly,
+	}
+}
+
 type nodeContainerSystemMount struct {
 	source      string
 	target      string
@@ -423,17 +624,20 @@ func nodeContainerSystemMounts(runtimeName string) []nodeContainerSystemMount {
 	return append(mounts, nodeContainerSystemMount{source: "/plugin-sock", target: "/.sofa/plugin"})
 }
 
-// workspaceBudgetMounts mirrors ComputeWorkspaceMounts for the branches that matter to the
+// workspaceBudgetMounts preserves the legacy estimator's historical workspace-root accounting:
+// it treats root as the workspace source. Dual-root callers use workspaceBudgetMountsAt with the
+// modeled <execRoot>/workspace root.
+func workspaceBudgetMounts(root string, writablePaths []string) []mountBudgetMount {
+	return workspaceBudgetMountsAt(root, writablePaths)
+}
+
+// workspaceBudgetMountsAt mirrors ComputeWorkspaceMounts for the branches that matter to the
 // budget: nil writable_paths keeps the workspace writable, an explicit empty list makes it
 // read-only, and non-empty lists mount /workspace read-only plus one rw submount per distinct
 // top-level directory. A root-level wildcard falls back to the full writable workspace.
-func workspaceBudgetMounts(root string, writablePaths []string) []mountBudgetMount {
-	// The executor additionally validates the exact rendered layout (including the /workspace
-	// suffix) before starting the container; the estimate keeps the fixed root breadth so it stays
-	// a conservative early gate.
-	workspaceRoot := root
+func workspaceBudgetMountsAt(workspaceRoot string, writablePaths []string) []mountBudgetMount {
 	workspace := mountBudgetMount{source: workspaceRoot, target: defaultContainerWorkspaceTarget}
-	git := mountBudgetMount{source: workspaceRoot + "/.git", target: defaultContainerWorkspaceTarget + "/.git", readOnly: true}
+	git := mountBudgetMount{source: path.Join(workspaceRoot, ".git"), target: defaultContainerWorkspaceTarget + "/.git", readOnly: true}
 	if writablePaths == nil {
 		return []mountBudgetMount{workspace, git}
 	}
@@ -454,7 +658,7 @@ func workspaceBudgetMounts(root string, writablePaths []string) []mountBudgetMou
 		}
 		seen[first] = struct{}{}
 		subMounts = append(subMounts, mountBudgetMount{
-			source: workspaceRoot + "/" + first,
+			source: path.Join(workspaceRoot, first),
 			target: defaultContainerWorkspaceTarget + "/" + first,
 		})
 	}

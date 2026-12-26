@@ -106,23 +106,89 @@ func normalizeSidecarRole(role string) string { return NormalizeSidecarRole(role
 // never mutate registry state through a snapshot.
 func (r LiveSessionRecord) Clone() LiveSessionRecord {
 	out := r
-	if r.Provider != nil {
-		provider := *r.Provider
-		out.Provider = &provider
+	out.Provider = cloneProviderConfig(r.Provider)
+	out.HarnessEnv = cloneStringMap(r.HarnessEnv)
+	out.HarnessOptionsJSON = cloneBytes(r.HarnessOptionsJSON)
+	out.Sandbox = cloneSandboxConfig(r.Sandbox)
+	out.Harness = r.Harness.Clone()
+	out.ResolveOpts = cloneResolveOptions(r.ResolveOpts)
+	return out
+}
+
+func cloneProviderConfig(in *harnessruntime.ProviderConfig) *harnessruntime.ProviderConfig {
+	if in == nil {
+		return nil
 	}
-	if r.HarnessEnv != nil {
-		out.HarnessEnv = make(map[string]string, len(r.HarnessEnv))
-		for k, v := range r.HarnessEnv {
-			out.HarnessEnv[k] = v
-		}
+	out := *in
+	out.Headers = cloneStringMap(in.Headers)
+	return &out
+}
+
+func cloneSandboxConfig(in sandboxspec.SandboxConfig) sandboxspec.SandboxConfig {
+	out := in
+	out.Mounts = cloneSlice(in.Mounts)
+	out.Constraints = cloneSlice(in.Constraints)
+	out.Affinities = cloneSlice(in.Affinities)
+	out.Resources = cloneResourcesSpec(in.Resources)
+	out.ContainerNesting = cloneContainerNestingSpec(in.ContainerNesting)
+	return out
+}
+
+func cloneResourcesSpec(in *sandboxspec.ResourcesSpec) *sandboxspec.ResourcesSpec {
+	if in == nil {
+		return nil
 	}
-	if r.HarnessOptionsJSON != nil {
-		out.HarnessOptionsJSON = append([]byte(nil), r.HarnessOptionsJSON...)
+	out := *in
+	out.Devices = cloneSlice(in.Devices)
+	return &out
+}
+
+func cloneContainerNestingSpec(in *sandboxspec.ContainerNestingSpec) *sandboxspec.ContainerNestingSpec {
+	if in == nil {
+		return nil
 	}
-	if r.Sandbox.Mounts != nil {
-		out.Sandbox.Mounts = append([]sandboxspec.MountSpec(nil), r.Sandbox.Mounts...)
+	out := *in
+	out.Env = cloneStringMap(in.Env)
+	out.EnvRefs = cloneStringMap(in.EnvRefs)
+	out.Resources = cloneResourcesSpec(in.Resources)
+	return &out
+}
+
+func cloneResolveOptions(in harnessinstaller.ResolveOptions) harnessinstaller.ResolveOptions {
+	out := in
+	out.LockFile.Plugins = cloneSlice(in.LockFile.Plugins)
+	for i := range out.LockFile.Plugins {
+		out.LockFile.Plugins[i].Assets = cloneMap(in.LockFile.Plugins[i].Assets)
 	}
-	out.ResolveOpts = r.ResolveOpts
+	out.BinaryPrefixes = cloneSlice(in.BinaryPrefixes)
+	return out
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	return cloneMap(in)
+}
+
+func cloneBytes(in []byte) []byte {
+	return cloneSlice(in)
+}
+
+func cloneSlice[T any](in []T) []T {
+	if in == nil {
+		return nil
+	}
+	out := make([]T, len(in))
+	copy(out, in)
+	return out
+}
+
+func cloneMap[K comparable, V any](in map[K]V) map[K]V {
+	if in == nil {
+		return nil
+	}
+	out := make(map[K]V, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
 	return out
 }
 

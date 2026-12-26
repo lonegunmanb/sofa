@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -448,12 +449,7 @@ func (e *Executor) invokeExternalTool(runtimeState invocationRuntime, binding To
 		return invocationOutput{}, &result
 	}
 
-	var cmd []string
-	if e.hostMode {
-		cmd = sandboxruntime.RelocateBundleCommandArgsForHost(binding.Spec.Program, e.bundleDir, e.workspaceDir)
-	} else {
-		cmd = sandboxruntime.RelocateBundleCommandArgs(binding.Spec.Program, e.bundleDir, e.workspaceDir)
-	}
+	cmd := e.relocateProgramArgs(binding.Spec.Program)
 	stdout, stderr, exitCode, execErr := e.execFn(runtimeState.execCtx, workDir, cmd, env, prepared.canonicalInputJSON)
 	if execErr != nil {
 		result := failureResult(e.scrubErrorText(fmt.Sprintf("external_tool %s execution error: %v (%s)", binding.EffectiveName(), execErr, strings.TrimSpace(stderr)), runtimeState.secrets))
@@ -485,6 +481,14 @@ func (e *Executor) invokeExternalTool(runtimeState invocationRuntime, binding To
 		return invocationOutput{}, &result
 	}
 	return invocationOutput{json: outputJSON}, nil
+}
+
+func (e *Executor) relocateProgramArgs(program []string) []string {
+	dirs := sandboxruntime.ContainerCommandDirs{BundleDir: e.bundleDir, ImportsDir: e.importsDir}
+	if e.hostMode {
+		return sandboxruntime.RelocateContainerCommandArgsForHost(program, dirs, e.workspaceDir)
+	}
+	return sandboxruntime.RelocateContainerCommandArgs(program, dirs, e.workspaceDir)
 }
 
 func (e *Executor) quoteContext() QuoteContext {
@@ -643,14 +647,16 @@ func HostToolValidator(validators ...PayloadValidator) PayloadValidator {
 
 func materializeExternalToolEnv(staticEnv, envRefs map[string]string, lookupEnv func(string) (string, bool)) (map[string]string, []string, error) {
 	out := make(map[string]string, len(staticEnv)+len(envRefs))
-	for k, v := range staticEnv {
+	for _, k := range slices.Sorted(maps.Keys(staticEnv)) {
+		v := staticEnv[k]
 		if IsReservedToolEnvKey(k) {
 			return nil, nil, fmt.Errorf("tool environment key %q is reserved by sofa runtime", k)
 		}
 		out[k] = v
 	}
 	secrets := make([]string, 0, len(envRefs))
-	for dstKey, srcEnv := range envRefs {
+	for _, dstKey := range slices.Sorted(maps.Keys(envRefs)) {
+		srcEnv := envRefs[dstKey]
 		if strings.TrimSpace(dstKey) == "" || strings.TrimSpace(srcEnv) == "" {
 			return nil, secrets, fmt.Errorf("external_tool env_refs[%q] (%q) must not be empty", dstKey, srcEnv)
 		}

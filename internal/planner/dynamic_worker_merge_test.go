@@ -328,9 +328,9 @@ func TestDynamicWorkerRootSandboxDefaultResolvesArtifactPaths(t *testing.T) {
 }
 `,
 			host:         false,
-			wantPath:     "/.sofa/artifacts/summary.md",
-			wantImport:   "/.sofa/imports/spec",
-			wantProducer: "/.sofa/artifacts/docs/spec.md",
+			wantPath:     "/.sofa/rw/artifacts/summary.md",
+			wantImport:   "/.sofa/ro/imports/spec",
+			wantProducer: "/.sofa/rw/artifacts/docs/spec.md",
 		},
 	}
 	for _, tt := range tests {

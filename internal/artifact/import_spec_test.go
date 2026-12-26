@@ -12,7 +12,7 @@ import (
 
 func TestImportSpecPathsAndAliases(t *testing.T) {
 	imported := artifact.ImportSpec{Name: "bundle"}
-	assert.Equal(t, "/.sofa/imports/bundle", imported.ContainerPath())
+	assert.Equal(t, "/.sofa/ro/imports/bundle", imported.ContainerPath())
 	assert.Equal(t, ".sofa/imports/bundle", imported.HostPath())
 	assert.Equal(t, "nested/tree", artifact.EffectiveImportRelPath(artifact.ImportSpec{Name: "x", Path: "nested/tree"}))
 

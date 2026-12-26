@@ -257,7 +257,7 @@ output "propagated_secret" {
 	assert.Equal(t, "model_provider.main", designCfg.ModelProvider.GetAttr("address").AsString())
 	assert.True(t, designCfg.Prompt.HasMark(golden.SensitiveMark))
 	unmarkedDesignPrompt, _ := designCfg.Prompt.UnmarkDeep()
-	assert.Contains(t, unmarkedDesignPrompt.AsString(), "/.sofa/artifacts/docs/spec.md")
+	assert.Contains(t, unmarkedDesignPrompt.AsString(), "/.sofa/rw/artifacts/docs/spec.md")
 
 	// Record worker.design completion
 	designResultJSON := `{"summary":"Auth overhaul","tasks":{"api":"Add JWT","ui":"Add login form"}}`
@@ -271,7 +271,7 @@ output "propagated_secret" {
 				Name:          "spec_doc",
 				Type:          "file",
 				RelPath:       "docs/spec.md",
-				ContainerPath: "/.sofa/artifacts/docs/spec.md",
+				ContainerPath: "/.sofa/rw/artifacts/docs/spec.md",
 				Description:   "Specification document",
 				Required:      true,
 				NonEmpty:      true,
@@ -289,11 +289,11 @@ output "propagated_secret" {
 	assert.Equal(t, "Implement Auth overhaul", implCfg.SystemPrompt.AsString())
 	assert.True(t, implCfg.Prompt.HasMark(golden.SensitiveMark))
 	unmarkedImplPrompt, _ := implCfg.Prompt.UnmarkDeep()
-	assert.Contains(t, unmarkedImplPrompt.AsString(), "/.sofa/imports/spec.md")
-	assert.Contains(t, unmarkedImplPrompt.AsString(), "/.sofa/artifacts/logs/impl.txt")
+	assert.Contains(t, unmarkedImplPrompt.AsString(), "/.sofa/ro/imports/spec.md")
+	assert.Contains(t, unmarkedImplPrompt.AsString(), "/.sofa/rw/artifacts/logs/impl.txt")
 	require.Contains(t, implCfg.Imports, "spec")
 	assert.Equal(t, "spec.md", implCfg.Imports["spec"].Path)
-	assert.Equal(t, "/.sofa/imports/spec.md", implCfg.Imports["spec"].ContainerPath())
+	assert.Equal(t, "/.sofa/ro/imports/spec.md", implCfg.Imports["spec"].ContainerPath())
 	require.True(t, implCfg.Imports["spec"].Sources.IsWhollyKnown())
 	assert.Equal(t, "art-spec-doc-001", implCfg.Imports["spec"].Sources.Index(cty.NumberIntVal(0)).GetAttr("id").AsString())
 	require.Len(t, implCfg.ToolUses, 1)
@@ -312,7 +312,7 @@ output "propagated_secret" {
 	assert.Equal(t, "sofa/run-1/worker.design", apiCfg.UpstreamRef)
 	assert.Equal(t, "https://github.com/example/sofa.git", apiCfg.SourceURL)
 	assert.Equal(t, "Code task api", apiCfg.SystemPrompt.AsString())
-	assert.Equal(t, "Task api: Add JWT using /.sofa/imports/spec.md and write /.sofa/artifacts/reports/task.json", apiCfg.Prompt.AsString())
+	assert.Equal(t, "Task api: Add JWT using /.sofa/ro/imports/spec.md and write /.sofa/rw/artifacts/reports/task.json", apiCfg.Prompt.AsString())
 	assert.Equal(t, "spec.md", apiCfg.Imports["spec"].Path)
 	assert.Equal(t, "art-spec-doc-001", apiCfg.Imports["spec"].Sources.Index(cty.NumberIntVal(0)).GetAttr("id").AsString())
 
@@ -1828,9 +1828,9 @@ dynamic_worker "fan" {
   image   = "ghcr.io/example/go:1.27"
 }`,
 			sandboxRef:          "sandbox.dev",
-			importsPath:         "/.sofa/imports/spec.md",
-			artifactPath:        "/.sofa/artifacts/logs/impl.txt",
-			dynamicArtifactPath: "/.sofa/artifacts/reports/task.json",
+			importsPath:         "/.sofa/ro/imports/spec.md",
+			artifactPath:        "/.sofa/rw/artifacts/logs/impl.txt",
+			dynamicArtifactPath: "/.sofa/rw/artifacts/reports/task.json",
 		},
 	}
 
@@ -1871,7 +1871,7 @@ dynamic_worker "fan" {
 								Name:          "spec_doc",
 								Type:          "file",
 								RelPath:       "docs/spec.md",
-								ContainerPath: "/.sofa/artifacts/docs/spec.md",
+								ContainerPath: "/.sofa/rw/artifacts/docs/spec.md",
 								Description:   "Specification document",
 							},
 						},
@@ -1893,7 +1893,7 @@ dynamic_worker "fan" {
 				implCfg.Prompt.AsString())
 			require.Contains(t, implCfg.Imports, "spec")
 			assert.Equal(t, "spec.md", implCfg.Imports["spec"].Path)
-			assert.Equal(t, "/.sofa/imports/spec.md", implCfg.Imports["spec"].ContainerPath())
+			assert.Equal(t, "/.sofa/ro/imports/spec.md", implCfg.Imports["spec"].ContainerPath())
 
 			dynNode := nodeByAddress(t, planned, "dynamic_worker.fan")
 			items, err := applyeval.EvalDynamicWorkerList(ctx, dynNode, workerspec.ResolveInheritedWorkerDefaults(ctx), applyeval.WithPlan(planned))
@@ -2019,9 +2019,9 @@ dynamic_worker "fan" {
   image   = "ghcr.io/example/go:1.27"
 }`,
 			host:                false,
-			importsPath:         "/.sofa/imports/in",
-			artifactPath:        "/.sofa/artifacts/summary.md",
-			dynamicArtifactPath: "/.sofa/artifacts/reports/summary.md",
+			importsPath:         "/.sofa/ro/imports/in",
+			artifactPath:        "/.sofa/rw/artifacts/summary.md",
+			dynamicArtifactPath: "/.sofa/rw/artifacts/reports/summary.md",
 		},
 	}
 
@@ -2057,7 +2057,7 @@ dynamic_worker "fan" {
 								Name:          "spec_doc",
 								Type:          "file",
 								RelPath:       "docs/spec.md",
-								ContainerPath: "/.sofa/artifacts/docs/spec.md",
+								ContainerPath: "/.sofa/rw/artifacts/docs/spec.md",
 								Description:   "Specification document",
 							},
 						},

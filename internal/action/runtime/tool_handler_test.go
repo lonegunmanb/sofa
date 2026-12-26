@@ -67,7 +67,7 @@ func (c *toolActionTestCompiler) Compile(ctx context.Context, spec plan.ToolSpec
 		ToolID:        spec.ID,
 		CacheKey:      "toolActionTest",
 		BinaryPath:    binaryPath,
-		ContainerPath: "/.sofa/tools/" + spec.ID,
+		ContainerPath: "/.sofa/ro/tools/" + spec.ID,
 		TargetOS:      c.targetOS,
 		TargetArch:    c.targetArch,
 	}, nil
@@ -619,7 +619,7 @@ func TestToolActionContainerGoTool(t *testing.T) {
 	require.Len(t, h.runner.runs, 1)
 
 	run := h.runner.runs[0]
-	require.Equal(t, "/.sofa/tools/list_files", run.Command[0])
+	require.Equal(t, "/.sofa/ro/tools/list_files", run.Command[0])
 	require.Equal(t, "/workspace", run.WorkingDir)
 	require.Equal(t, req.WorkDir, run.HostWorkspaceDir)
 	require.Equal(t, filepath.Join(req.WorkDir, ".sofa-tools"), run.ToolsDir)
@@ -670,7 +670,7 @@ func TestToolActionContainerExternalTool(t *testing.T) {
 
 	require.Len(t, h.runner.runs, 1)
 	run := h.runner.runs[0]
-	require.Equal(t, "/.sofa/bundle/config/run.sh", run.Command[0])
+	require.Equal(t, "/.sofa/ro/bundle/config/run.sh", run.Command[0])
 	require.Equal(t, "/workspace/sub", run.WorkingDir)
 	require.Empty(t, run.ToolsDir, "external tools never stage a tools dir")
 	require.Empty(t, h.compiler.calls)

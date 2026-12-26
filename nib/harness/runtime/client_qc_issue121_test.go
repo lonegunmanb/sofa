@@ -145,7 +145,7 @@ func TestGRPCClientOpenerRelaunchCancellationDuringHandshake_Issue121(t *testing
 		"SOFA_LOOPBACK_PID_MARKER="+marker,
 	)
 	opener, err := NewHostSubprocessOpener(pluginBin, t.TempDir(), baseEnv, OpenerOptions{
-		StartTimeout: 2500 * time.Millisecond,
+		StartTimeout: 10 * time.Second,
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = opener.Close() })

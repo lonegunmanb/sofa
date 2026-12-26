@@ -442,7 +442,11 @@ func validateHostGatekeeper(spec GatekeeperRunSpec, gk corespec.GatekeeperConfig
 	if err != nil {
 		return 0, "", nil, fmt.Errorf("gatekeeper %q working_dir: %w", gk.Name, err)
 	}
-	cmd := RelocateBundleCommandArgsForHost(gk.Command, spec.BundleDir, spec.HostWorkspaceDir)
+	cmd := RelocateContainerCommandArgsForHost(gk.Command, ContainerCommandDirs{
+		BundleDir:    spec.BundleDir,
+		ImportsDir:   spec.ImportsDir,
+		ArtifactsDir: spec.ArtifactsDir,
+	}, spec.HostWorkspaceDir)
 	return timeout, workDir, cmd, nil
 }
 
@@ -499,7 +503,22 @@ func hostGatekeeperOutcome(
 	timedOut bool,
 	dirtyFiles []string,
 ) *GatekeeperFailure {
-	if timedOut || exitCode != gk.ExpectExitCode || len(dirtyFiles) > 0 {
+	if timedOut || exitCode != gk.ExpectExitCode {
+		return newGatekeeperFailure(GatekeeperFailure{
+			Name:             gk.Name,
+			Command:          slices.Clone(cmd),
+			ExitCode:         exitCode,
+			ExpectedExitCode: gk.ExpectExitCode,
+			TimedOut:         timedOut,
+			DirtyFiles:       dirtyFiles,
+			Stdout:           stdout,
+			Stderr:           stderr,
+		})
+	}
+	if gatekeeperGoTestMatchedZeroTests(gk, stdout, stderr) {
+		return newGoTestRunZeroMatchFailure(gk, cmd, exitCode, stdout, stderr, dirtyFiles)
+	}
+	if len(dirtyFiles) > 0 {
 		return newGatekeeperFailure(GatekeeperFailure{
 			Name:             gk.Name,
 			Command:          slices.Clone(cmd),

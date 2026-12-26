@@ -43,8 +43,8 @@ func TestBuildWorkRuntimeContractPromptContainerMode(t *testing.T) {
 	assert.Contains(t, prompt, ".git/")
 	assert.Contains(t, prompt, ".sofa/")
 	assert.NotContains(t, prompt, "`internal/**` ->")
-	assert.Contains(t, prompt, "/.sofa/artifacts/summary.md")
-	assert.Contains(t, prompt, "- spec_bundle: /.sofa/imports/bundle")
+	assert.Contains(t, prompt, "/.sofa/rw/artifacts/summary.md")
+	assert.Contains(t, prompt, "- spec_bundle: /.sofa/ro/imports/bundle")
 	assert.NotContains(t, prompt, "`spec_bundle` ->")
 	assert.Contains(t, prompt, "Change summary.")
 	assert.Contains(t, prompt, "sofa_checkpoint")
@@ -115,13 +115,13 @@ func TestBuildWorkRuntimeContractPromptArtifactBooleanFlags(t *testing.T) {
 	})
 
 	assert.Contains(t, prompt,
-		"- alpha (file, required=true, non_empty=true): /.sofa/artifacts/alpha.txt — Alpha output.")
+		"- alpha (file, required=true, non_empty=true): /.sofa/rw/artifacts/alpha.txt — Alpha output.")
 	assert.Contains(t, prompt,
-		"- bravo (file, required=true, non_empty=false): /.sofa/artifacts/bravo.txt")
+		"- bravo (file, required=true, non_empty=false): /.sofa/rw/artifacts/bravo.txt")
 	assert.Contains(t, prompt,
-		"- charlie (directory, required=false, non_empty=true): /.sofa/artifacts/charlie")
+		"- charlie (directory, required=false, non_empty=true): /.sofa/rw/artifacts/charlie")
 	assert.Contains(t, prompt,
-		"- delta (file, required=false, non_empty=false): /.sofa/artifacts/delta.txt")
+		"- delta (file, required=false, non_empty=false): /.sofa/rw/artifacts/delta.txt")
 
 	assert.Less(t,
 		strings.Index(prompt, "- alpha "),
@@ -159,7 +159,9 @@ func TestBuildWorkRuntimeContractPromptHostMode(t *testing.T) {
 	assert.Contains(t, prompt, ".sofa/artifacts/summary.md")
 	assert.Contains(t, prompt, "- bundle: .sofa/imports/bundle")
 	assert.NotContains(t, prompt, "`bundle` ->")
+	assert.NotContains(t, prompt, "/.sofa/rw/artifacts")
 	assert.NotContains(t, prompt, "/.sofa/artifacts")
+	assert.NotContains(t, prompt, "/.sofa/ro/imports")
 	assert.NotContains(t, prompt, "/.sofa/imports")
 }
 
@@ -174,8 +176,8 @@ func TestBuildQCRuntimeContractPromptContainerMode(t *testing.T) {
 	})
 
 	assert.Contains(t, prompt, "/workspace")
-	assert.Contains(t, prompt, "/.sofa/artifacts/summary.md")
-	assert.Contains(t, prompt, "/.sofa/artifacts/report.json")
+	assert.Contains(t, prompt, "/.sofa/rw/artifacts/summary.md")
+	assert.Contains(t, prompt, "/.sofa/rw/artifacts/report.json")
 	assert.Contains(t, prompt, "read-only")
 	assert.Contains(t, prompt, "git status")
 	assert.Contains(t, prompt, "git diff")
@@ -185,8 +187,8 @@ func TestBuildQCRuntimeContractPromptContainerMode(t *testing.T) {
 	assert.Contains(t, prompt, "pass")
 	assert.Contains(t, prompt, "revise")
 	assert.Less(t,
-		strings.Index(prompt, "/.sofa/artifacts/report.json"),
-		strings.Index(prompt, "/.sofa/artifacts/summary.md"),
+		strings.Index(prompt, "/.sofa/rw/artifacts/report.json"),
+		strings.Index(prompt, "/.sofa/rw/artifacts/summary.md"),
 		"artifacts must be listed sorted by name",
 	)
 }
@@ -202,6 +204,7 @@ func TestBuildQCRuntimeContractPromptHostMode(t *testing.T) {
 
 	assert.Contains(t, prompt, "/tmp/sofa/run/qc-workspace-r1")
 	assert.Contains(t, prompt, ".sofa/artifacts/summary.md")
+	assert.NotContains(t, prompt, "/.sofa/rw/artifacts")
 	assert.NotContains(t, prompt, "/.sofa/artifacts")
 	assert.Contains(t, prompt, "sofa_qc_submit_verdict")
 }
@@ -213,9 +216,9 @@ func TestBuildQCSystemPromptContainerMode(t *testing.T) {
 	})
 
 	assert.Contains(t, prompt,
-		"Perform an independent, read-only quality control audit of /workspace and /.sofa/artifacts against all declared criteria.")
+		"Perform an independent, read-only quality control audit of /workspace and /.sofa/rw/artifacts against all declared criteria.")
 	assert.Contains(t, prompt, "Working directory: /workspace (mounted read-only)")
-	assert.Contains(t, prompt, "Artifacts root: /.sofa/artifacts (read-only)")
+	assert.Contains(t, prompt, "Artifacts root: /.sofa/rw/artifacts (read-only)")
 	assert.Contains(t, prompt, "sofa_qc_submit_verdict")
 }
 
@@ -232,6 +235,7 @@ func TestBuildQCSystemPromptHostMode(t *testing.T) {
 	assert.Contains(t, prompt, "sofa_qc_submit_verdict")
 
 	assert.NotContains(t, prompt, "/workspace")
+	assert.NotContains(t, prompt, "/.sofa/rw/artifacts")
 	assert.NotContains(t, prompt, "/.sofa/artifacts")
 	assert.NotContains(t, prompt, "(mounted read-only)")
 }
@@ -308,8 +312,8 @@ func TestMergeImportArtifactsStagedEmptyNameFallsBackToRelPath(t *testing.T) {
 		Imports:        merged,
 		TerminateTool:  "sofa_complete_work",
 	})
-	assert.Contains(t, prompt, "- staged/only: /.sofa/imports/staged/only")
-	assert.Contains(t, prompt, "- staged/blank-name: /.sofa/imports/staged/blank-name")
+	assert.Contains(t, prompt, "- staged/only: /.sofa/ro/imports/staged/only")
+	assert.Contains(t, prompt, "- staged/blank-name: /.sofa/ro/imports/staged/blank-name")
 }
 
 // goldenWithBackticks expands the "'" stand-in into a backtick so the golden
@@ -348,10 +352,10 @@ func TestBuildWorkRuntimeContractPromptNilContainerNestingByteIdentical(t *testi
 - You MUST NOT touch '.git/' or '.sofa/' control files even when they appear to match an allowed glob.
 
 ### Imported artifacts (read-only)
-- spec_bundle: /.sofa/imports/bundle — Spec bundle
+- spec_bundle: /.sofa/ro/imports/bundle — Spec bundle
 
 ### Declared output artifacts
-- summary (file, required=true, non_empty=true): /.sofa/artifacts/summary.md
+- summary (file, required=true, non_empty=true): /.sofa/rw/artifacts/summary.md
 
 ### Protocol tools
 - At key milestones call 'sofa_checkpoint' with a structured progress diary ('completed', 'next_steps').
@@ -372,21 +376,21 @@ func TestBuildQCSystemPromptNilContainerNestingByteIdentical(t *testing.T) {
 		},
 	})
 
-	want := goldenWithBackticks(`Perform an independent, read-only quality control audit of /workspace and /.sofa/artifacts against all declared criteria.
+	want := goldenWithBackticks(`Perform an independent, read-only quality control audit of /workspace and /.sofa/rw/artifacts against all declared criteria.
 
 ## Read-Only Audit Environment
 
 - Working directory: /workspace (mounted read-only)
-- Artifacts root: /.sofa/artifacts (read-only)
-- QC repros directory: /.sofa/qc-repros (writable for QC, read-only for the Worker; also exposed as 'SOFA_QC_REPROS_DIR')
+- Artifacts root: /.sofa/rw/artifacts (read-only)
+- QC repros directory: /.sofa/rw/qc-repros (writable for QC, read-only for the Worker; also exposed as 'SOFA_QC_REPROS_DIR')
 - Do not modify any workspace or artifact file and never run Git write commands. Use 'git status' and 'git diff' to inspect the delivered changes.
-- Whenever you write and run a temporary failing test or repro script to verify a blocker, save that minimal runnable repro file under '/.sofa/qc-repros' (for example '/.sofa/qc-repros/r<round>_<code>_test.go', at most 32 KiB) and pass its relative filename in 'repro_file' when calling 'sofa_qc_open_issues' or 'sofa_qc_update_issue_hint'. Keep '/workspace' untouched.
+- Whenever you write and run a temporary failing test or repro script to verify a blocker, save that minimal runnable repro file under '/.sofa/rw/qc-repros' (for example '/.sofa/rw/qc-repros/r<round>_<code>_test.go', at most 32 KiB) and pass its relative filename in 'repro_file' when calling 'sofa_qc_open_issues' or 'sofa_qc_update_issue_hint'. Keep '/workspace' untouched.
 
 ### Worker writable_paths scope
 - The Worker 'writable_paths' is unrestricted ('**' or unset): the Worker may create or modify any ordinary workspace file, but never '.git/' or '.sofa/' control files.
 
 ### Artifacts under review
-- summary (file, required=true, non_empty=true): /.sofa/artifacts/summary.md
+- summary (file, required=true, non_empty=true): /.sofa/rw/artifacts/summary.md
 
 ### QC protocol tools
 - Record every problem you find with 'sofa_qc_open_issues'. Every 'blocker' issue REQUIRES a concrete 'realistic_trigger', a non-empty 'repro_snippet' (minimal repro code/input, or a 1-line factual evidence string for non-code blockers; at most 800 bytes and 15 lines), and an actionable 'repair_hint' (at most 1000 bytes) that MUST state (a) the verifiable closure condition (what behavior or invariant closes the issue), (b) one minimal viable fix without locking out equivalent or better implementations, and (c) a concise 'Regression test:' block specifying concrete regression test case(s) (exact setup, input, boundary/interaction condition, and expected assertion) that the Worker MUST add to lock in the fix and prevent follow-up regressions; 'nit'/'suggestion' issues do not require them.
@@ -568,7 +572,7 @@ func TestBuildWorkRuntimeContractPromptContainerNestingIsolatedKernel(t *testing
 			assert.Contains(t, prompt, "### Nested Container Engine (container_nesting)")
 			assert.Contains(t, prompt, "hardware/kernel-isolated sidecar")
 			assert.Contains(t, prompt, "`DOCKER_TLS_VERIFY=1`")
-			assert.Contains(t, prompt, "`DOCKER_CERT_PATH=/.sofa/engine-tls`")
+			assert.Contains(t, prompt, "`DOCKER_CERT_PATH=/.sofa/ro/engine-tls`")
 			assert.Contains(t, prompt, "`SOFA_NESTING_HOST`")
 			assert.Contains(t, prompt, "`TESTCONTAINERS_HOST_OVERRIDE`")
 			assert.Contains(t, prompt, "`"+layout.workingDir+"` and `/tmp` are shared with the nested engine")
@@ -600,7 +604,7 @@ func TestBuildQCRuntimeContractPromptContainerNestingIsolatedKernel(t *testing.T
 			assert.Contains(t, prompt, "### Nested Container Engine (container_nesting)")
 			assert.Contains(t, prompt, "hardware/kernel-isolated sidecar")
 			assert.Contains(t, prompt, "`DOCKER_TLS_VERIFY=1`")
-			assert.Contains(t, prompt, "`DOCKER_CERT_PATH=/.sofa/engine-tls`")
+			assert.Contains(t, prompt, "`DOCKER_CERT_PATH=/.sofa/ro/engine-tls`")
 			assert.Contains(t, prompt, "`SOFA_NESTING_HOST`")
 			assert.Contains(t, prompt, "`TESTCONTAINERS_HOST_OVERRIDE`")
 			assert.Contains(t, prompt, "`"+layout.workingDir+"` and `/tmp` are shared with the nested engine")
@@ -688,6 +692,34 @@ func TestQCAndWorkerReworkPromptsRequireRegressionTests(t *testing.T) {
 
 	round2QCPrompt := buildQCPrompt(nil, "", 2, ledger.Criteria(), ledger)
 	assert.Contains(t, round2QCPrompt, "Regression test:")
+}
+
+func TestHostPromptsUseLayoutRoots(t *testing.T) {
+	t.Parallel()
+
+	frozen := buildQCSystemPrompt(qcRuntimeContractInput{
+		SandboxRuntime: HostSandboxRuntime,
+		WorkingDir:     "/tmp/host-workspace",
+		QCReprosDir:    "/tmp/host-repros",
+		Frozen:         true,
+	})
+	assert.Contains(t, frozen, "ONLY run the locked /tmp/host-repros/* repros")
+	assert.NotContains(t, frozen, "/.sofa/rw/qc-repros")
+
+	container := buildQCSystemPrompt(qcRuntimeContractInput{
+		SandboxRuntime: "podman",
+		WorkingDir:     "/workspace",
+		Frozen:         true,
+	})
+	assert.Contains(t, container, frozenQCAuditSystemPrompt)
+
+	rework := formatArtifactIssuesPromptWithRoot(nil, ".sofa/artifacts")
+	assert.Contains(t, rework, "under .sofa/artifacts")
+	assert.NotContains(t, rework, "/.sofa/rw/artifacts")
+}
+
+func testContainerPromptLayout() promptPathLayout {
+	return newPromptPathLayout("podman", "/workspace")
 }
 
 func TestIssue167_WorkPromptDocumentsWritablePathsPrefill(t *testing.T) {

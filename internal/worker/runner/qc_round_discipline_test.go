@@ -108,13 +108,13 @@ func TestBuildQCPromptWithPrevSHA_ScopedVerificationMandate(t *testing.T) {
 	require.NoError(t, err)
 
 	t.Run("round 1 without prevSHA uses exhaustive single-pass scan", func(t *testing.T) {
-		prompt := buildQCPromptWithPrevSHA(nil, "", 1, criteria, ledger, "")
+		prompt := buildQCPromptWithPrevSHALayout(nil, "", 1, criteria, ledger, "", testContainerPromptLayout())
 		assert.Contains(t, prompt, "Round 1 Audit Discipline (Exhaustive Single-Pass Scan):")
 		assert.NotContains(t, prompt, "git diff ")
 	})
 
 	t.Run("round 1 WITH valid prevSHA (resumed epoch) activates scoped verification and git diff", func(t *testing.T) {
-		prompt := buildQCPromptWithPrevSHA(nil, "", 1, criteria, ledger, prevSHA)
+		prompt := buildQCPromptWithPrevSHALayout(nil, "", 1, criteria, ledger, prevSHA, testContainerPromptLayout())
 		assert.Contains(t, prompt, "Round 2+ Audit Discipline (Convergence & Regression Verification):")
 		assert.Contains(t, prompt, "`git diff "+prevSHA+"..HEAD`")
 		assert.Contains(t, prompt, "repro_file: r1_nil_test.go")
@@ -127,21 +127,21 @@ func TestBuildQCPromptWithPrevSHA_ScopedVerificationMandate(t *testing.T) {
 	})
 
 	t.Run("round 2 with valid prevSHA renders scoped verification mandate", func(t *testing.T) {
-		prompt := buildQCPromptWithPrevSHA(nil, "", 2, criteria, ledger, prevSHA)
+		prompt := buildQCPromptWithPrevSHALayout(nil, "", 2, criteria, ledger, prevSHA, testContainerPromptLayout())
 		assert.Contains(t, prompt, "`git diff "+prevSHA+"..HEAD`")
 		assert.Contains(t, prompt, "repro_file: r1_nil_test.go")
 		assert.Contains(t, prompt, "sofa_qc_open_issues")
-		assert.Contains(t, prompt, "/.sofa/qc-repros/")
+		assert.Contains(t, prompt, "/.sofa/rw/qc-repros/")
 	})
 
 	t.Run("malformed prevSHA is never interpolated into git diff", func(t *testing.T) {
 		malicious := "--evil; rm -rf /"
-		prompt := buildQCPromptWithPrevSHA(nil, "", 2, criteria, ledger, malicious)
+		prompt := buildQCPromptWithPrevSHALayout(nil, "", 2, criteria, ledger, malicious, testContainerPromptLayout())
 		assert.NotContains(t, prompt, malicious)
 		assert.Contains(t, prompt, "the latest incremental rework diff")
 
 		// Round 1 with malformed prevSHA stays in Round 1 mode rather than trusting garbage.
-		r1Prompt := buildQCPromptWithPrevSHA(nil, "", 1, criteria, ledger, malicious)
+		r1Prompt := buildQCPromptWithPrevSHALayout(nil, "", 1, criteria, ledger, malicious, testContainerPromptLayout())
 		assert.NotContains(t, r1Prompt, malicious)
 		assert.Contains(t, r1Prompt, "Round 1 Audit Discipline (Exhaustive Single-Pass Scan):")
 	})

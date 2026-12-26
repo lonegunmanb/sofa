@@ -56,6 +56,15 @@ func expertRolePathsFor(execRoot, role string) expertRolePaths {
 	}
 }
 
+func expertRolePathsForDualRoot(sofaRORoot, sofaRWRoot, role string) expertRolePaths {
+	return expertRolePaths{
+		StoreDir:   filepath.Join(sofaRWRoot, "session-store", role),
+		ToolsDir:   filepath.Join(sofaRORoot, "tools", role),
+		SkillsDir:  filepath.Join(sofaRORoot, "skills", role),
+		ToolIPCDir: filepath.Join(sofaRWRoot, "tool-ipc", role),
+	}
+}
+
 // duoReviewConfig returns the configured duo_review snapshot, or nil for a node without an
 // arbitrator. It never synthesizes defaults: the plan-time decoder owns them.
 func duoReviewConfig(qc *workerspec.QCConfig) *arbitratorspec.DuoReviewConfig {
@@ -133,12 +142,33 @@ type duoReviewArbitrationParams struct {
 	HasWorkProvider   bool
 	WorkProvider      provider.Config
 	ExecRoot          string
+	Expert1Paths      expertRolePaths
+	Expert2Paths      expertRolePaths
+	SofaRORoot        string
+	SofaRWRoot        string
 	BaseSHA           string
 	WorkspaceDir      string
 	ArtifactsDir      string
 	ImportsDir        string
 	QCReprosDir       string
 	NodeContainer     *NodeContainerTarget
+}
+
+func (p duoReviewArbitrationParams) expertPathsFor(role string) expertRolePaths {
+	var paths expertRolePaths
+	switch role {
+	case sandboxruntime.NodeExpert1Role:
+		paths = p.Expert1Paths
+	case sandboxruntime.NodeExpert2Role:
+		paths = p.Expert2Paths
+	}
+	if paths != (expertRolePaths{}) {
+		return paths
+	}
+	if strings.TrimSpace(p.SofaRORoot) != "" && strings.TrimSpace(p.SofaRWRoot) != "" {
+		return expertRolePathsForDualRoot(p.SofaRORoot, p.SofaRWRoot, role)
+	}
+	return expertRolePathsFor(p.ExecRoot, role)
 }
 
 // duoReviewArbitrationResult bundles the deterministic route with the durable payload.
@@ -324,7 +354,16 @@ func (r *WorkerRunner) runDuoReviewExperts(
 	if tamperErr := containerQC.verifyStrict(); tamperErr != nil {
 		return opinions, fmt.Errorf("worker runner: duo_review expert isolation violation: %w", tamperErr)
 	}
-	for role, clone := range hostQC {
+	roles := make([]string, 0, len(hostQC))
+	for role := range hostQC {
+		roles = append(roles, role)
+	}
+	sort.Strings(roles)
+	for _, role := range roles {
+		clone := hostQC[role]
+		if clone == nil {
+			continue
+		}
 		if tamperErr := clone.verifyIsolation(); tamperErr != nil {
 			return opinions, fmt.Errorf("worker runner: %s isolation violation: %w", role, tamperErr)
 		}
@@ -461,7 +500,7 @@ func prepareDuoExpertSkills(
 ) (resolvedDuoReviewExpert, error) {
 	containerSkillsRoot := ""
 	if !isHost {
-		containerSkillsRoot = dirJoin(sandboxruntime.ContainerSkillsDir, expert.Role)
+		containerSkillsRoot = dirJoin(sandboxruntime.ContainerROSkillsDir, expert.Role)
 	}
 	skills, err := prepareSessionSkills(sessionSkillsInput{
 		SkillDirectories:    expert.Config.SkillDirectories,
@@ -547,10 +586,8 @@ func (r *WorkerRunner) buildDuoExpertToolExecutor(
 	switch {
 	case isHost:
 		containerIPCDir = ""
-	case expert.Role == sandboxruntime.NodeExpert1Role:
-		containerIPCDir = sandboxruntime.NodeExpert1ToolIPCDir
 	default:
-		containerIPCDir = sandboxruntime.NodeExpert2ToolIPCDir
+		containerIPCDir = dirJoin(sandboxruntime.ContainerRWToolIPCDir, expert.Role)
 	}
 	return toolruntime.NewExecutor(toolruntime.ExecutorOptions{
 		Validator:           ctyvalidator.New(),
@@ -561,7 +598,7 @@ func (r *WorkerRunner) buildDuoExpertToolExecutor(
 		LookupEnv:           p.LookupEnv,
 		HostMode:            isHost,
 		HostToolsDir:        expert.Paths.ToolsDir,
-		ContainerToolsDir:   dirJoin(sandboxruntime.ContainerToolsDir, expert.Role),
+		ContainerToolsDir:   dirJoin(sandboxruntime.ContainerROToolsDir, expert.Role),
 		SkillDirs:           absoluteSkillDirs(expert.Skills.SkillDirectories),
 		HostToolIPCDir:      expert.Paths.ToolIPCDir,
 		ContainerToolIPCDir: containerIPCDir,
@@ -571,7 +608,7 @@ func (r *WorkerRunner) buildDuoExpertToolExecutor(
 
 func duoExpertWorkingDirs(expert resolvedDuoReviewExpert, workspaceDir string, isHost bool) (string, string) {
 	workingDir := sandboxruntime.DefaultContainerWorkingDir
-	sessionStoreDir := dirJoin(sandboxruntime.ContainerSessionStoreDir, expert.Role)
+	sessionStoreDir := dirJoin(sandboxruntime.ContainerRWSessionStoreDir, expert.Role)
 	if isHost {
 		workingDir = workspaceDir
 		sessionStoreDir = expert.Paths.StoreDir
@@ -615,7 +652,7 @@ func (r *WorkerRunner) resolveDuoReviewExpert(p duoReviewArbitrationParams, role
 		Profile:         strings.TrimSpace(raw.Profile),
 		ReasoningEffort: strings.TrimSpace(raw.ReasoningEffort),
 		Permission:      strings.TrimSpace(raw.Permission),
-		Paths:           expertRolePathsFor(p.ExecRoot, role),
+		Paths:           p.expertPathsFor(role),
 	}
 	if expert.Model == "" {
 		expert.Model = p.Req.Worker.Model
@@ -1009,7 +1046,7 @@ func (r *WorkerRunner) publishApprovedE2(
 	artSvc *artifact.Service,
 	basedSource, baseSHA string,
 	restoredCheckpointSeq uint64,
-	workspaceDir, artifactsDir string,
+	workspaceDir, artifactsDir, artifactsRoot string,
 	artifactDecls []workerspec.Artifact,
 	resultJSON json.RawMessage,
 ) (NodeOutcome, error) {
@@ -1033,7 +1070,7 @@ func (r *WorkerRunner) publishApprovedE2(
 			return NodeOutcome{Status: StatusFailed, FailureReason: valErr.Error()}, valErr
 		}
 		if len(issues) > 0 {
-			return NodeOutcome{Status: StatusFailed, FailureReason: formatArtifactIssuesPrompt(issues)}, nil
+			return NodeOutcome{Status: StatusFailed, FailureReason: formatArtifactIssuesPromptWithRoot(issues, artifactsRoot)}, nil
 		}
 		sort.Slice(validDecls, func(i, j int) bool { return validDecls[i].Name < validDecls[j].Name })
 		publishedArts, err = artSvc.Publish(ctx, req.RunID, artifactsDir, validDecls)

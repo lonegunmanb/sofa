@@ -1534,7 +1534,8 @@ func validateWorkerPrompt(cfg *workerspec.Config, scope string) error {
 }
 
 func validateWorkerImports(cfg *workerspec.Config, scope string) error {
-	for name, imp := range cfg.Imports {
+	for _, name := range slices.Sorted(maps.Keys(cfg.Imports)) {
+		imp := cfg.Imports[name]
 		if imp.Sources == cty.NilVal {
 			return fmt.Errorf("%s import_artifact %q sources must not be null", scope, name)
 		}
@@ -2426,8 +2427,9 @@ func contextSourceURL(ctx *hcl.EvalContext) string {
 	if !unmarked.IsKnown() || unmarked.IsNull() || !unmarked.Type().IsObjectType() || unmarked.LengthInt() != 1 {
 		return ""
 	}
-	for _, entry := range unmarked.AsValueMap() {
-		if u := readStringAttr(entry, "url"); u != "" {
+	entries := unmarked.AsValueMap()
+	for _, name := range slices.Sorted(maps.Keys(entries)) {
+		if u := readStringAttr(entries[name], "url"); u != "" {
 			return u
 		}
 	}

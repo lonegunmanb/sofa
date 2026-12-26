@@ -1047,15 +1047,15 @@ func TestWorkerRunnerReworkLoopFreezeAndQCOverrides(t *testing.T) {
 	assert.Contains(t, workSysPrompt, "git push")
 	assert.Contains(t, workSysPrompt, "git checkout")
 	assert.Contains(t, workSysPrompt, "allowed/**")
-	assert.Contains(t, workSysPrompt, "/.sofa/artifacts/report.json")
-	assert.Contains(t, workSysPrompt, "/.sofa/imports/bundle")
+	assert.Contains(t, workSysPrompt, "/.sofa/rw/artifacts/report.json")
+	assert.Contains(t, workSysPrompt, "/.sofa/ro/imports/bundle")
 	assert.Contains(t, workSysPrompt, "sofa_checkpoint")
 	assert.Contains(t, workSysPrompt, "sofa_complete_work")
 
 	require.NotEmpty(t, qcSessionCfgs)
 	qcSysPrompt := qcSessionCfgs[0].SystemPrompt
 	assert.Contains(t, qcSysPrompt, "/workspace")
-	assert.Contains(t, qcSysPrompt, "/.sofa/artifacts/report.json")
+	assert.Contains(t, qcSysPrompt, "/.sofa/rw/artifacts/report.json")
 	assert.Contains(t, qcSysPrompt, "read-only")
 	assert.Contains(t, qcSysPrompt, "git diff")
 	assert.Contains(t, qcSysPrompt, "sofa_qc_open_issues")
@@ -1192,7 +1192,7 @@ func TestWorkerRunnerAutoInjectsCustomTerminateToolIntoWorkPrompt(t *testing.T) 
 	assert.Contains(t, captured.SystemPrompt, "domain guidance only")
 	assert.Contains(t, captured.SystemPrompt, "submit_result")
 	assert.NotContains(t, captured.SystemPrompt, session.ToolSofaCompleteWork)
-	assert.Contains(t, captured.SystemPrompt, "/.sofa/artifacts/summary.md")
+	assert.Contains(t, captured.SystemPrompt, "/.sofa/rw/artifacts/summary.md")
 }
 
 func TestWorkerRunnerInjectsContainerNestingIntoWorkAndQCPrompts(t *testing.T) {
@@ -1356,11 +1356,11 @@ func TestWorkerRunnerInjectsStagedNodeImportsIntoWorkPrompt(t *testing.T) {
 
 	require.NotEmpty(t, captured.SystemPrompt)
 	assert.Contains(t, captured.SystemPrompt,
-		"- declared_bundle: /.sofa/imports/declared/path — Declared bundle metadata",
+		"- declared_bundle: /.sofa/ro/imports/declared/path — Declared bundle metadata",
 		"declared Worker.Imports metadata must win over the staging request path")
-	assert.Contains(t, captured.SystemPrompt, "- staged_only: /.sofa/imports/staged/only",
+	assert.Contains(t, captured.SystemPrompt, "- staged_only: /.sofa/ro/imports/staged/only",
 		"imports present only in NodeExecutionRequest.Imports must still be listed")
-	assert.NotContains(t, captured.SystemPrompt, "/.sofa/imports/staged/other")
+	assert.NotContains(t, captured.SystemPrompt, "/.sofa/ro/imports/staged/other")
 }
 
 func TestWorkerRunnerUnauthorizedPathExhaustionHardRollback(t *testing.T) {
@@ -2687,9 +2687,9 @@ func TestWorkerRunnerSkillRelocationFilteringAndStaging(t *testing.T) {
 			assert.NotZero(t, stagedRunMode.Perm()&0o111, "staged run.sh must keep +x executable bit")
 		}
 		assert.Equal(t, []string{
-			"/.sofa/skills/work/dir-00",
-			"/.sofa/bundle/modules/sub/skills",
-			"/.sofa/bundle/external_skills/abcd1234",
+			"/.sofa/ro/skills/work/dir-00",
+			"/.sofa/ro/bundle/modules/sub/skills",
+			"/.sofa/ro/bundle/external_skills/abcd1234",
 			"/workspace/.agents/skills",
 			"/workspace/nonexistent-skills",
 		}, workSessionCfg.SkillDirectories)
@@ -2700,12 +2700,12 @@ func TestWorkerRunnerSkillRelocationFilteringAndStaging(t *testing.T) {
 		assert.NotEqual(t, workSkillsDir, qcSkillsDir)
 		assert.True(t, qcStagedKeepExists)
 		assert.True(t, qcStagedDropGone)
-		assert.Equal(t, []string{"/.sofa/skills/qc/dir-00", "/workspace/optional-missing"}, qcSessionCfg.SkillDirectories)
+		assert.Equal(t, []string{"/.sofa/ro/skills/qc/dir-00", "/workspace/optional-missing"}, qcSessionCfg.SkillDirectories)
 		assert.Equal(t, []string{"qc-audit"}, qcSessionCfg.Skills)
 		assert.Equal(t, []string{"qc-drop"}, qcSessionCfg.DisabledSkills)
 	})
 
-	t.Run("legacy direct caller passing config dir as BundleDir relocates config/skills to /.sofa/bundle/skills", func(t *testing.T) {
+	t.Run("legacy direct caller passing config dir as BundleDir relocates config/skills to /.sofa/ro/bundle/skills", func(t *testing.T) {
 		legacyConfigDir := t.TempDir()
 		writeSkill(filepath.Join(legacyConfigDir, "skills"), "legacy_skill", "# Legacy\n")
 
@@ -2754,7 +2754,7 @@ func TestWorkerRunnerSkillRelocationFilteringAndStaging(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.Equal(t, runner.StatusSucceeded, out.Status)
-		assert.Equal(t, []string{"/.sofa/bundle/skills"}, workCfg.SkillDirectories)
+		assert.Equal(t, []string{"/.sofa/ro/bundle/skills"}, workCfg.SkillDirectories)
 		assert.Equal(t, []string{"legacy_skill"}, workCfg.Skills)
 	})
 

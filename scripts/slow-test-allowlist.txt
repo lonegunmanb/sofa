@@ -6,6 +6,7 @@
 internal/specgen TestGenTLA_FairnessStaysOffExternalRPCs # full go/packages AST load and TLA generation under parallel load
 internal/specgen TestGenTLA_IdleStageZeroTransitionResetsStageZeroArgs # full go/packages AST load and TLA generation under parallel load
 internal/specgen TestGenTLA_MaxOutboxDefaultsAndHonoursBound # full go/packages AST load and TLA generation under parallel load
+nib/harness/runtime TestGRPCClientOpenerCrashRelaunchRemovesOwnedSocket_Issue121 # builds and runs loopback plugin binary with external Go build
 nib/session TestIssue121QCRound2Consolidated_Adversarial # multi-subtest adversarial session lifecycle suite
 nib/specgen TestGenerateGo_DomainCloneErrorFailsClosed # invokes go test subprocess on generated actor package
 nib/specgen TestGenerateGo_MemoryWakeReasonLocalCompiles # invokes go build subprocess on generated actor package

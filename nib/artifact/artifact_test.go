@@ -17,10 +17,10 @@ func TestArtifactSpecPathsAndAliases(t *testing.T) {
 	// historical pins that artifact.Artifact remains a usable alias of artifact.ArtifactSpec.
 	historical := artifact.Artifact(spec)
 	assert.Equal(t, spec, historical)
-	assert.Equal(t, "/.sofa/artifacts/docs/plan.md", spec.ContainerPath())
+	assert.Equal(t, "/.sofa/rw/artifacts/docs/plan.md", spec.ContainerPath())
 	assert.Equal(t, ".sofa/artifacts/docs/plan.md", spec.HostPath())
 	assert.Equal(t, ".sofa/artifacts/docs/plan.md", spec.ArtifactPath(true))
-	assert.Equal(t, "/.sofa/artifacts/docs/plan.md", spec.ArtifactPath(false))
+	assert.Equal(t, "/.sofa/rw/artifacts/docs/plan.md", spec.ArtifactPath(false))
 
 	require.NoError(t, artifact.ValidateSafeLabel("safe", "artifact", true))
 	require.Error(t, artifact.ValidateSafeLabel("../escape", "artifact", true))
@@ -50,7 +50,7 @@ func TestArtifactValidateAndCrossMachineServiceRoundTrip(t *testing.T) {
 	published, err := svc.Publish(ctx, "run-182", artifactsDir, valid)
 	require.NoError(t, err)
 	require.Len(t, published, 2)
-	assert.Equal(t, "/.sofa/artifacts/docs/plan.md", published[0].ContainerPath)
+	assert.Equal(t, "/.sofa/rw/artifacts/docs/plan.md", published[0].ContainerPath)
 
 	require.NoError(t, os.RemoveAll(machineA))
 	importsDir := filepath.Join(t.TempDir(), "imports")

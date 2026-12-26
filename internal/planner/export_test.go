@@ -333,9 +333,9 @@ output "secret_out" {
 	assert.False(t, byAddr["worker.plan_step"].Config.GetAttr("qc").Type().HasAttribute("sandbox"))
 	assert.Equal(t, "opus-audit", byAddr["worker.plan_step"].Config.GetAttr("qc").GetAttr("profile").AsString())
 	assert.Equal(t, "docs/plan.md", byAddr["worker.plan_step"].Config.GetAttr("artifacts").GetAttr("plan_doc").GetAttr("path").AsString())
-	assert.Equal(t, "/.sofa/artifacts/docs/plan.md", byAddr["worker.plan_step"].Config.GetAttr("artifacts").GetAttr("plan_doc").GetAttr("container_path").AsString())
+	assert.Equal(t, "/.sofa/rw/artifacts/docs/plan.md", byAddr["worker.plan_step"].Config.GetAttr("artifacts").GetAttr("plan_doc").GetAttr("container_path").AsString())
 	assert.Equal(t, "inputs/plan.md", byAddr["worker.after_local"].Config.GetAttr("imports").GetAttr("plan_doc").GetAttr("path").AsString())
-	assert.Equal(t, "/.sofa/imports/inputs/plan.md", byAddr["worker.after_local"].Config.GetAttr("imports").GetAttr("plan_doc").GetAttr("container_path").AsString())
+	assert.Equal(t, "/.sofa/ro/imports/inputs/plan.md", byAddr["worker.after_local"].Config.GetAttr("imports").GetAttr("plan_doc").GetAttr("container_path").AsString())
 
 	// Child module plan & deferred validations
 	modNode := byAddr["module.audit"]
