@@ -516,6 +516,9 @@ type LocalNodeControlPlane struct {
 	checkpointTimelineSeqs map[uint64]uint64
 	migrationStartSHA      string
 	migrationStartEpoch    uint64
+	epochCond              *sync.Cond
+	activeCheckpointBegins int
+	activeMigrationBinds   int
 }
 
 var _ NodeControlPlane = (*LocalNodeControlPlane)(nil)
@@ -547,6 +550,7 @@ func NewLocalNodeControlPlane(opts LocalNodeControlPlaneOptions) (*LocalNodeCont
 		registeredWorkBranches: make(map[string]registeredWorkBranchEntry),
 		interjectionDelivered:  make(map[string][]string),
 	}
+	cp.epochCond = sync.NewCond(&cp.mu)
 
 	if cp.statePath != "" {
 		absPath, err := filepath.Abs(cp.statePath)
@@ -767,7 +771,44 @@ func (c *LocalNodeControlPlane) commitLocked(snap controlPlaneStateSnapshot, wha
 func (c *LocalNodeControlPlane) AdvanceEpoch(nextEpoch uint64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.waitForEpochAdvanceLocked()
 	return c.LocalNodeStateStore.AdvanceEpoch(nextEpoch)
+}
+
+// initEpochCondLocked prepares the condition variable used to coordinate in-flight store
+// transactions with epoch advance. Callers must hold c.mu.
+func (c *LocalNodeControlPlane) initEpochCondLocked() {
+	if c.epochCond == nil {
+		c.epochCond = sync.NewCond(&c.mu)
+	}
+}
+
+// waitForEpochAdvanceLocked blocks until no checkpoint begin or migration bind is in flight, so an
+// epoch advance can never interleave with a fenced store transition and its timeline publication.
+// Callers must hold c.mu.
+func (c *LocalNodeControlPlane) waitForEpochAdvanceLocked() {
+	c.initEpochCondLocked()
+	for c.activeCheckpointBegins > 0 || c.activeMigrationBinds > 0 {
+		c.epochCond.Wait()
+	}
+}
+
+// finishCheckpointBeginLocked releases one checkpoint-begin reservation and wakes epoch waiters.
+// Callers must hold c.mu.
+func (c *LocalNodeControlPlane) finishCheckpointBeginLocked() {
+	c.activeCheckpointBegins--
+	if c.epochCond != nil {
+		c.epochCond.Broadcast()
+	}
+}
+
+// finishMigrationBindLocked releases one migration-bind reservation and wakes epoch waiters.
+// Callers must hold c.mu.
+func (c *LocalNodeControlPlane) finishMigrationBindLocked() {
+	c.activeMigrationBinds--
+	if c.epochCond != nil {
+		c.epochCond.Broadcast()
+	}
 }
 
 // HasPendingInterjections reports whether one or more operator interjections are still queued for
@@ -968,22 +1009,40 @@ func (c *LocalNodeControlPlane) BindMigrationStart(ctx context.Context, epoch ui
 	baseSHA = strings.ToLower(baseSHA)
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.initEpochCondLocked()
+	for c.activeMigrationBinds > 0 {
+		c.epochCond.Wait()
+	}
 	if epoch != c.CurrentEpoch() {
+		c.mu.Unlock()
 		return "", checkpoint.ErrStaleEpoch
 	}
 	if c.migrationStartSHA != "" && c.migrationStartEpoch == epoch {
-		return c.migrationStartSHA, nil
+		sha := c.migrationStartSHA
+		c.mu.Unlock()
+		return sha, nil
 	}
-	// The embedded store owns the durable branch ledger and epoch fence.
-	if err := c.RegisterCheckpointBranch(ctx, epoch, repoURL, cleanBranch, baseSHA); err != nil {
+	c.activeMigrationBinds++
+	c.mu.Unlock()
+
+	// The reservation keeps epoch advance and competing binds behind this store transaction, so
+	// the first writer persists and binds its candidate while every later caller returns that SHA.
+	err = c.RegisterCheckpointBranch(ctx, epoch, repoURL, cleanBranch, baseSHA)
+	if err != nil {
+		c.mu.Lock()
+		c.finishMigrationBindLocked()
+		c.mu.Unlock()
 		return "", err
 	}
+	c.mu.Lock()
 	snap := c.snapshotLocked()
 	c.migrationStartSHA = baseSHA
 	c.migrationStartEpoch = epoch
-	if err := c.commitLocked(snap, "bound migration start"); err != nil {
-		return "", err
+	commitErr := c.commitLocked(snap, "bound migration start")
+	c.finishMigrationBindLocked()
+	c.mu.Unlock()
+	if commitErr != nil {
+		return "", commitErr
 	}
 	return baseSHA, nil
 }
@@ -1010,12 +1069,13 @@ func (c *LocalNodeControlPlane) BootstrapSessionContext(ctx context.Context, epo
 	if ctx != nil && ctx.Err() != nil {
 		return SessionBootstrap{}, ctx.Err()
 	}
-	// One critical section covers the fence, the checkpoint snapshot and the drain: the queue is
-	// mutated here, so a zero or stale epoch must be rejected before anything is read, exactly like
-	// the Dapr actor's BootstrapSessionContext. A zero epoch is never a valid owner, so it is refused
-	// explicitly rather than comparing it against the stored value. AdvanceEpoch takes the same lock,
-	// so the epoch cannot move between the fence and the drain: a stale execution is rejected instead
-	// of draining the queue after the authoritative epoch has advanced.
+	// The epoch fence and the queue drain share the ownership lock so an advance can never land
+	// between them: a zero or stale epoch is rejected before anything is read, exactly like the Dapr
+	// actor's BootstrapSessionContext. A zero epoch is never a valid owner, so it is refused
+	// explicitly rather than comparing it against the stored value. The embedded store reads the
+	// checkpoint snapshot outside the lock, then the fence is re-validated before the drain so a
+	// stale execution is rejected instead of draining the queue after the authoritative epoch has
+	// advanced.
 	c.mu.Lock()
 	current := c.CurrentEpoch()
 	if epoch == 0 || epoch != current {
@@ -1023,24 +1083,63 @@ func (c *LocalNodeControlPlane) BootstrapSessionContext(ctx context.Context, epo
 		return SessionBootstrap{}, fmt.Errorf("%w: bootstrap for epoch %d, node is at %d",
 			checkpoint.ErrStaleEpoch, epoch, current)
 	}
-	// The drain is a transaction: the pre-drain snapshot is kept so a failed write can be rolled back.
-	// A bootstrap that returns an error delivered nothing, so a retry must still see every message.
-	snap := c.snapshotLocked()
-
+	c.mu.Unlock()
 	checkpointsOut, err := c.LocalNodeStateStore.ListCheckpoints(ctx)
 	if err != nil {
-		c.mu.Unlock()
 		return SessionBootstrap{}, err
 	}
-	c.projectCheckpointTimelineSeqsLocked(checkpointsOut)
-	// Defence in depth: the ownership lock already stops an epoch advance from interleaving, but the
-	// drain is the point of no return, so the fence is re-validated here exactly like a store
-	// transaction would. A move means this execution is stale and must not consume the queue.
+	c.mu.Lock()
+	// Defence in depth: the ownership lock stops an epoch advance from interleaving with the drain,
+	// but the checkpoint snapshot was read outside it, so re-validate the fence before mutating state.
 	if fresh := c.CurrentEpoch(); fresh != current {
 		c.mu.Unlock()
 		return SessionBootstrap{}, fmt.Errorf("%w: bootstrap for epoch %d, node is at %d",
 			checkpoint.ErrStaleEpoch, epoch, fresh)
 	}
+	// The drain is a transaction: the pre-drain snapshot is kept so a failed write can be rolled back.
+	// A bootstrap that returns an error delivered nothing, so a retry must still see every message.
+	snap := c.snapshotLocked()
+	c.projectCheckpointTimelineSeqsLocked(checkpointsOut)
+	drained := c.drainWorkerInterjectionsLocked()
+	if err := c.persistLocked(); err != nil {
+		c.restoreLocked(snap)
+		c.mu.Unlock()
+		return SessionBootstrap{}, fmt.Errorf("persist drained control-plane state: %w", err)
+	}
+	c.mu.Unlock()
+
+	var restored uint64
+	for _, rec := range checkpointsOut {
+		if rec.Status == checkpoint.StatusComplete && rec.Seq > restored {
+			restored = rec.Seq
+		}
+	}
+	sort.Slice(checkpointsOut, func(i, j int) bool { return checkpointsOut[i].Seq < checkpointsOut[j].Seq })
+	sort.Slice(drained.conversation, func(i, j int) bool { return drained.conversation[i].TimelineSeq < drained.conversation[j].TimelineSeq })
+	if drained.nextSeq == 0 {
+		drained.nextSeq = 1
+	}
+	return SessionBootstrap{
+		CurrentEpoch:          current,
+		Checkpoints:           checkpointsOut,
+		Conversation:          drained.conversation,
+		UnrepliedHumanCount:   drained.count,
+		RestoredCheckpointSeq: restored,
+		NextTimelineSeq:       drained.nextSeq,
+		PendingInterjections:  drained.pending,
+	}, nil
+}
+
+type drainedWorkerInterjections struct {
+	conversation []session.ConversationEntry
+	pending      []session.HumanInterjection
+	count        int
+	nextSeq      uint64
+}
+
+// drainWorkerInterjectionsLocked removes the worker-targeted pending interjections and collects
+// the conversation snapshot in the same critical section. Callers must hold c.mu.
+func (c *LocalNodeControlPlane) drainWorkerInterjectionsLocked() drainedWorkerInterjections {
 	conversationOut := session.FilterConversationForRole(append([]session.ConversationEntry(nil), c.conversation...), session.InterjectionTargetWorker)
 	pending := make([]session.HumanInterjection, 0, len(c.interjections))
 	remaining := make([]session.HumanInterjection, 0, len(c.interjections))
@@ -1057,35 +1156,12 @@ func (c *LocalNodeControlPlane) BootstrapSessionContext(ctx context.Context, epo
 		}
 	}
 	c.interjections = remaining
-	count := c.pendingUnrepliedCount
-	nextSeq := c.nextTimelineSeq
-	if err := c.persistLocked(); err != nil {
-		c.restoreLocked(snap)
-		c.mu.Unlock()
-		return SessionBootstrap{}, fmt.Errorf("persist drained control-plane state: %w", err)
+	return drainedWorkerInterjections{
+		conversation: conversationOut,
+		pending:      pending,
+		count:        c.pendingUnrepliedCount,
+		nextSeq:      c.nextTimelineSeq,
 	}
-	c.mu.Unlock()
-
-	var restored uint64
-	for _, rec := range checkpointsOut {
-		if rec.Status == checkpoint.StatusComplete && rec.Seq > restored {
-			restored = rec.Seq
-		}
-	}
-	sort.Slice(checkpointsOut, func(i, j int) bool { return checkpointsOut[i].Seq < checkpointsOut[j].Seq })
-	sort.Slice(conversationOut, func(i, j int) bool { return conversationOut[i].TimelineSeq < conversationOut[j].TimelineSeq })
-	if nextSeq == 0 {
-		nextSeq = 1
-	}
-	return SessionBootstrap{
-		CurrentEpoch:          current,
-		Checkpoints:           checkpointsOut,
-		Conversation:          conversationOut,
-		UnrepliedHumanCount:   count,
-		RestoredCheckpointSeq: restored,
-		NextTimelineSeq:       nextSeq,
-		PendingInterjections:  pending,
-	}, nil
 }
 
 // ListConversation returns conversation entries after the exclusive afterSeq cursor.
@@ -1218,11 +1294,23 @@ func (c *LocalNodeControlPlane) BeginCheckpoint(ctx context.Context, epoch uint6
 		return 0, ctx.Err()
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	if epoch != c.CurrentEpoch() {
+		c.mu.Unlock()
+		return 0, checkpoint.ErrStaleEpoch
+	}
+	c.activeCheckpointBegins++
+	c.mu.Unlock()
+
+	// The reservation keeps AdvanceEpoch behind this store transition, so a successful begin always
+	// wins its epoch and publishes a nonzero TimelineSeq, while a stale begin never writes a record.
 	seq, err := c.LocalNodeStateStore.BeginCheckpoint(ctx, epoch, branch, initialSHA, diary)
 	if err != nil {
+		c.mu.Lock()
+		c.finishCheckpointBeginLocked()
+		c.mu.Unlock()
 		return 0, err
 	}
+	c.mu.Lock()
 	if c.checkpointTimelineSeqs == nil {
 		c.checkpointTimelineSeqs = make(map[uint64]uint64)
 	}
@@ -1230,8 +1318,12 @@ func (c *LocalNodeControlPlane) BeginCheckpoint(ctx context.Context, epoch uint6
 	if err := c.persistLocked(); err != nil {
 		// The position was never published, so the ordinal must not be reported as interleaved.
 		delete(c.checkpointTimelineSeqs, seq)
+		c.finishCheckpointBeginLocked()
+		c.mu.Unlock()
 		return 0, fmt.Errorf("persist checkpoint timeline position: %w", err)
 	}
+	c.finishCheckpointBeginLocked()
+	c.mu.Unlock()
 	return seq, nil
 }
 

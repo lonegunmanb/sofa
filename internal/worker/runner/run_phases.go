@@ -604,6 +604,10 @@ func formatPriorTriageCalibrationForSystemPrompt(ledger *session.QCLedger, effec
 }
 
 func (s *runState) qcRoundParams(containerQC *containerQCWorkspace, promptOverride string, conv qcRoundConvergence) qcRoundParams {
+	qcSkillsRoot := ""
+	if strings.TrimSpace(s.qcContainerSkillsRoot) != "" {
+		qcSkillsRoot = s.roots.qcSkillsRoot
+	}
 	return qcRoundParams{
 		Round:               s.qcRound,
 		BoardConversation:   s.boardConversation,
@@ -628,6 +632,7 @@ func (s *runState) qcRoundParams(containerQC *containerQCWorkspace, promptOverri
 		ContainerQC:         containerQC,
 		ContainerToolsDir:   s.qcContainerToolsDir,
 		ContainerSkillsRoot: s.qcContainerSkillsRoot,
+		QCSkillsRoot:        qcSkillsRoot,
 		ToolIPCDir:          s.roots.qcToolIPCDir,
 		QCReprosDir:         s.roots.qcReprosDir,
 		OnSessionConfig: func(cfg harnessruntime.SessionConfig) {
@@ -743,6 +748,10 @@ func (s *runState) duoReviewParams(qcRes session.QCResult) duoReviewArbitrationP
 		HasWorkProvider:   s.cfg.hasWorkProvider,
 		WorkProvider:      s.cfg.workProvider,
 		ExecRoot:          s.roots.execRoot,
+		Expert1Paths:      s.roots.expert1Paths,
+		Expert2Paths:      s.roots.expert2Paths,
+		SofaRORoot:        s.roots.sofaRORoot,
+		SofaRWRoot:        s.roots.sofaRWRoot,
 		BaseSHA:           s.baseSHA,
 		WorkspaceDir:      s.qcWorkspaceDir,
 		ArtifactsDir:      s.qcArtifactsDir,

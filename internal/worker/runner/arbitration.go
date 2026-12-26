@@ -56,6 +56,15 @@ func expertRolePathsFor(execRoot, role string) expertRolePaths {
 	}
 }
 
+func expertRolePathsForDualRoot(sofaRORoot, sofaRWRoot, role string) expertRolePaths {
+	return expertRolePaths{
+		StoreDir:   filepath.Join(sofaRWRoot, "session-store", role),
+		ToolsDir:   filepath.Join(sofaRORoot, "tools", role),
+		SkillsDir:  filepath.Join(sofaRORoot, "skills", role),
+		ToolIPCDir: filepath.Join(sofaRWRoot, "tool-ipc", role),
+	}
+}
+
 // duoReviewConfig returns the configured duo_review snapshot, or nil for a node without an
 // arbitrator. It never synthesizes defaults: the plan-time decoder owns them.
 func duoReviewConfig(qc *workerspec.QCConfig) *arbitratorspec.DuoReviewConfig {
@@ -133,12 +142,33 @@ type duoReviewArbitrationParams struct {
 	HasWorkProvider   bool
 	WorkProvider      provider.Config
 	ExecRoot          string
+	Expert1Paths      expertRolePaths
+	Expert2Paths      expertRolePaths
+	SofaRORoot        string
+	SofaRWRoot        string
 	BaseSHA           string
 	WorkspaceDir      string
 	ArtifactsDir      string
 	ImportsDir        string
 	QCReprosDir       string
 	NodeContainer     *NodeContainerTarget
+}
+
+func (p duoReviewArbitrationParams) expertPathsFor(role string) expertRolePaths {
+	var paths expertRolePaths
+	switch role {
+	case sandboxruntime.NodeExpert1Role:
+		paths = p.Expert1Paths
+	case sandboxruntime.NodeExpert2Role:
+		paths = p.Expert2Paths
+	}
+	if paths != (expertRolePaths{}) {
+		return paths
+	}
+	if strings.TrimSpace(p.SofaRORoot) != "" && strings.TrimSpace(p.SofaRWRoot) != "" {
+		return expertRolePathsForDualRoot(p.SofaRORoot, p.SofaRWRoot, role)
+	}
+	return expertRolePathsFor(p.ExecRoot, role)
 }
 
 // duoReviewArbitrationResult bundles the deterministic route with the durable payload.
@@ -324,7 +354,16 @@ func (r *WorkerRunner) runDuoReviewExperts(
 	if tamperErr := containerQC.verifyStrict(); tamperErr != nil {
 		return opinions, fmt.Errorf("worker runner: duo_review expert isolation violation: %w", tamperErr)
 	}
-	for role, clone := range hostQC {
+	roles := make([]string, 0, len(hostQC))
+	for role := range hostQC {
+		roles = append(roles, role)
+	}
+	sort.Strings(roles)
+	for _, role := range roles {
+		clone := hostQC[role]
+		if clone == nil {
+			continue
+		}
 		if tamperErr := clone.verifyIsolation(); tamperErr != nil {
 			return opinions, fmt.Errorf("worker runner: %s isolation violation: %w", role, tamperErr)
 		}
@@ -615,7 +654,7 @@ func (r *WorkerRunner) resolveDuoReviewExpert(p duoReviewArbitrationParams, role
 		Profile:         strings.TrimSpace(raw.Profile),
 		ReasoningEffort: strings.TrimSpace(raw.ReasoningEffort),
 		Permission:      strings.TrimSpace(raw.Permission),
-		Paths:           expertRolePathsFor(p.ExecRoot, role),
+		Paths:           p.expertPathsFor(role),
 	}
 	if expert.Model == "" {
 		expert.Model = p.Req.Worker.Model

@@ -70,13 +70,20 @@ type runConfig struct {
 
 type runRoots struct {
 	execRoot            string
+	sofaRORoot          string
+	sofaRWRoot          string
+	mountSourceDir      string
+	mountSources        containerMountSources
 	workspaceDir        string
+	bundleDir           string
+	previousEpochDir    string
 	importsDir          string
 	artifactsDir        string
 	workStoreDir        string
 	qcStoreDir          string
 	workToolsDir        string
 	qcToolsDir          string
+	skillsRoot          string
 	workSkillsRoot      string
 	qcSkillsRoot        string
 	pluginSocketDir     string
@@ -370,42 +377,82 @@ func computeRunRoots(req NodeExecutionRequest, cfg *runConfig) *runRoots {
 	if cfg.nestingActive {
 		workspaceDir = filepath.Join(execRoot, trustedRepoDirName)
 	}
-	importsDir := filepath.Join(execRoot, "imports")
-	artifactsDir := filepath.Join(execRoot, "artifacts")
+	roots := &runRoots{
+		execRoot:     execRoot,
+		workspaceDir: workspaceDir,
+	}
 	if cfg.workIsHost {
-		hostSofaRoot := workspaceDir
-		if cfg.nestingActive {
-			hostSofaRoot = filepath.Join(execRoot, workWorkspaceDirName)
-		}
-		importsDir = filepath.Join(hostSofaRoot, workerspec.HostImportsRoot)
-		artifactsDir = filepath.Join(hostSofaRoot, workerspec.HostArtifactsRoot)
+		computeHostRunRoots(roots, req, cfg)
+		return roots
+	}
+	computeContainerRunRoots(roots, cfg)
+	return roots
+}
+
+func computeContainerRunRoots(roots *runRoots, cfg *runConfig) {
+	execRoot := roots.execRoot
+	sofaRO := filepath.Join(execRoot, "sofa-ro")
+	sofaRW := filepath.Join(execRoot, "sofa-rw")
+	toolIPCRoot := filepath.Join(sofaRW, "tool-ipc")
+	roots.sofaRORoot = sofaRO
+	roots.sofaRWRoot = sofaRW
+	roots.bundleDir = filepath.Join(sofaRO, "bundle")
+	roots.previousEpochDir = filepath.Join(sofaRO, "prev_epoch")
+	roots.importsDir = filepath.Join(sofaRO, "imports")
+	roots.artifactsDir = filepath.Join(sofaRW, "artifacts")
+	roots.workStoreDir = filepath.Join(sofaRW, "session-store", sandboxruntime.NodeWorkRole)
+	roots.qcStoreDir = filepath.Join(sofaRW, "session-store", sandboxruntime.NodeQCRole)
+	roots.workToolsDir = filepath.Join(sofaRO, "tools", sandboxruntime.NodeWorkRole)
+	roots.qcToolsDir = filepath.Join(sofaRO, "tools", sandboxruntime.NodeQCRole)
+	roots.skillsRoot = filepath.Join(sofaRO, "skills")
+	roots.workSkillsRoot = filepath.Join(roots.skillsRoot, sandboxruntime.NodeWorkRole)
+	roots.qcSkillsRoot = filepath.Join(roots.skillsRoot, sandboxruntime.NodeQCRole)
+	roots.pluginSocketDir = filepath.Join(sofaRW, "plugin")
+	roots.toolIPCRoot = toolIPCRoot
+	roots.workToolIPCDir = filepath.Join(toolIPCRoot, sandboxruntime.NodeWorkRole)
+	roots.qcToolIPCDir = filepath.Join(toolIPCRoot, sandboxruntime.NodeQCRole)
+	roots.qcReprosDir = filepath.Join(sofaRW, "qc-repros")
+	if cfg.duo != nil {
+		roots.expert1Paths = expertRolePathsForDualRoot(sofaRO, sofaRW, sandboxruntime.NodeExpert1Role)
+		roots.expert2Paths = expertRolePathsForDualRoot(sofaRO, sofaRW, sandboxruntime.NodeExpert2Role)
+	}
+}
+
+func computeHostRunRoots(roots *runRoots, req NodeExecutionRequest, cfg *runConfig) {
+	execRoot := roots.execRoot
+	hostSofaRoot := roots.workspaceDir
+	if cfg.nestingActive {
+		hostSofaRoot = filepath.Join(execRoot, workWorkspaceDirName)
 	}
 	toolIPCRoot := filepath.Join(execRoot, "tool-ipc")
-	roots := &runRoots{
-		execRoot:        execRoot,
-		workspaceDir:    workspaceDir,
-		importsDir:      importsDir,
-		artifactsDir:    artifactsDir,
-		workStoreDir:    filepath.Join(execRoot, "work-session-store"),
-		qcStoreDir:      filepath.Join(execRoot, "qc-session-store"),
-		workToolsDir:    filepath.Join(execRoot, "tools", "work"),
-		qcToolsDir:      filepath.Join(execRoot, "tools", "qc"),
-		workSkillsRoot:  filepath.Join(execRoot, "skills", sandboxruntime.NodeWorkRole),
-		qcSkillsRoot:    filepath.Join(execRoot, "skills", sandboxruntime.NodeQCRole),
-		pluginSocketDir: filepath.Join(execRoot, "plugin-sock"),
-		toolIPCRoot:     toolIPCRoot,
-		workToolIPCDir:  filepath.Join(toolIPCRoot, sandboxruntime.NodeWorkRole),
-		qcToolIPCDir:    filepath.Join(toolIPCRoot, sandboxruntime.NodeQCRole),
-		qcReprosDir:     filepath.Join(execRoot, "qc-repros"),
-	}
+	roots.bundleDir = req.BundleDir
+	roots.previousEpochDir = filepath.Join(execRoot, previousEpochRefDirName)
+	roots.importsDir = filepath.Join(hostSofaRoot, workerspec.HostImportsRoot)
+	roots.artifactsDir = filepath.Join(hostSofaRoot, workerspec.HostArtifactsRoot)
+	roots.workStoreDir = filepath.Join(execRoot, "work-session-store")
+	roots.qcStoreDir = filepath.Join(execRoot, "qc-session-store")
+	roots.workToolsDir = filepath.Join(execRoot, "tools", sandboxruntime.NodeWorkRole)
+	roots.qcToolsDir = filepath.Join(execRoot, "tools", sandboxruntime.NodeQCRole)
+	roots.skillsRoot = filepath.Join(execRoot, "skills")
+	roots.workSkillsRoot = filepath.Join(roots.skillsRoot, sandboxruntime.NodeWorkRole)
+	roots.qcSkillsRoot = filepath.Join(roots.skillsRoot, sandboxruntime.NodeQCRole)
+	roots.pluginSocketDir = filepath.Join(execRoot, "plugin-sock")
+	roots.toolIPCRoot = toolIPCRoot
+	roots.workToolIPCDir = filepath.Join(toolIPCRoot, sandboxruntime.NodeWorkRole)
+	roots.qcToolIPCDir = filepath.Join(toolIPCRoot, sandboxruntime.NodeQCRole)
+	roots.qcReprosDir = filepath.Join(execRoot, "qc-repros")
 	if cfg.duo != nil {
 		roots.expert1Paths = expertRolePathsFor(execRoot, sandboxruntime.NodeExpert1Role)
 		roots.expert2Paths = expertRolePathsFor(execRoot, sandboxruntime.NodeExpert2Role)
 	}
-	return roots
 }
 
 func createRunRootDirs(roots *runRoots, cfg *runConfig) error {
+	if !cfg.workIsHost {
+		if err := prepareContainerExecRoot(roots); err != nil {
+			return err
+		}
+	}
 	dirs := []string{roots.workStoreDir, roots.qcStoreDir, roots.workToolsDir, roots.qcToolsDir, roots.toolIPCRoot, roots.workToolIPCDir, roots.qcToolIPCDir}
 	if strings.TrimSpace(roots.qcReprosDir) != "" {
 		dirs = append(dirs, roots.qcReprosDir)
@@ -417,7 +464,10 @@ func createRunRootDirs(roots *runRoots, cfg *runConfig) error {
 	}
 	switch {
 	case !cfg.workIsHost:
-		dirs = append(dirs, roots.importsDir, roots.artifactsDir, roots.workSkillsRoot, roots.qcSkillsRoot, roots.pluginSocketDir)
+		dirs = append(dirs, roots.bundleDir, roots.importsDir, roots.artifactsDir, roots.workSkillsRoot, roots.qcSkillsRoot, roots.previousEpochDir)
+		if !sandboxruntime.RequiresTCPPluginTransport(cfg.hostOS, cfg.workSandbox.Runtime) {
+			dirs = append(dirs, roots.pluginSocketDir)
+		}
 	case cfg.nestingActive:
 		dirs = append(dirs, roots.workspaceDir)
 	default:
@@ -445,11 +495,32 @@ func createRunRootDirs(roots *runRoots, cfg *runConfig) error {
 			return fmt.Errorf("prepare qc-repros dir %q: %w", roots.qcReprosDir, chmodErr)
 		}
 	}
+	return prepareContainerMountSources(roots, cfg)
+}
+
+func prepareContainerExecRoot(roots *runRoots) error {
+	if err := os.MkdirAll(roots.execRoot, 0o700); err != nil {
+		return fmt.Errorf("create worker exec root %q: %w", roots.execRoot, err)
+	}
+	if err := os.Chmod(roots.execRoot, 0o700); err != nil { //nolint:gosec // G302: execRoot is a directory that must stay owner-traversable at 0700
+		return fmt.Errorf("restrict worker exec root %q: %w", roots.execRoot, err)
+	}
+	for _, root := range []string{roots.sofaRORoot, roots.sofaRWRoot} {
+		if strings.TrimSpace(root) == "" {
+			continue
+		}
+		if err := os.MkdirAll(root, 0o755); err != nil { //nolint:gosec // G301: dual-root mount dirs must be traversable by non-root container users
+			return fmt.Errorf("create dual-root mount dir %q: %w", root, err)
+		}
+		if err := os.Chmod(root, 0o755); err != nil { //nolint:gosec // G302: dual-root mount dirs must be traversable by non-root container users
+			return fmt.Errorf("open dual-root mount dir %q: %w", root, err)
+		}
+	}
 	return nil
 }
 
 func preparePluginSocketDialDir(roots *runRoots, cfg *runConfig) (string, error) {
-	if cfg.workIsHost || cfg.hostOS != "linux" {
+	if cfg.workIsHost || sandboxruntime.RequiresTCPPluginTransport(cfg.hostOS, cfg.workSandbox.Runtime) {
 		return "", nil
 	}
 	return shortNodePluginSocketDir(roots.pluginSocketDir)
@@ -463,6 +534,7 @@ func (r *WorkerRunner) prepareRunRoots(req NodeExecutionRequest, cfg *runConfig)
 	dialDir, err := preparePluginSocketDialDir(roots, cfg)
 	if err != nil {
 		_ = os.RemoveAll(roots.execRoot)
+		_ = os.RemoveAll(roots.mountSourceDir)
 		return nil, err
 	}
 	roots.pluginSocketDialDir = dialDir
@@ -486,6 +558,9 @@ func (r *WorkerRunner) prepareRunExecution(ctx context.Context, req NodeExecutio
 		return nil, err
 	}
 	cleanup.add(removeAllCleanup(roots.execRoot))
+	if roots.mountSourceDir != "" {
+		cleanup.add(removeAllCleanup(roots.mountSourceDir))
+	}
 	if roots.pluginSocketDialDir != "" {
 		cleanup.add(removePathCleanup(roots.pluginSocketDialDir))
 	}
@@ -891,7 +966,14 @@ func (s *runState) initLoopState() {
 }
 
 func (r *WorkerRunner) prepareRunWorkspace(ctx context.Context, req NodeExecutionRequest, st *runState, cleanup *runCleanup) error {
-	st.req.PreviousEpochReference = r.preparePreviousEpochReference(ctx, st.req, st.roots.execRoot)
+	if st.cfg.workIsHost {
+		st.req.PreviousEpochReference = r.preparePreviousEpochReference(ctx, st.req, st.roots.execRoot)
+	} else {
+		st.req.PreviousEpochReference = r.preparePreviousEpochReferenceTo(ctx, st.req, st.roots.execRoot, st.roots.previousEpochDir)
+	}
+	if err := stageRunBundle(st); err != nil {
+		return err
+	}
 	if err := r.prepareMigrationContext(ctx, st); err != nil {
 		return err
 	}
@@ -913,6 +995,17 @@ func (r *WorkerRunner) prepareRunWorkspace(ctx context.Context, req NodeExecutio
 		return err
 	}
 	return r.prepareRunToolBindings(st)
+}
+
+func stageRunBundle(st *runState) error {
+	if st == nil || st.cfg.workIsHost || strings.TrimSpace(st.req.BundleDir) == "" {
+		return nil
+	}
+	if err := stageBundleDir(st.req.BundleDir, st.roots.bundleDir); err != nil {
+		return err
+	}
+	st.req.BundleDir = st.roots.bundleDir
+	return nil
 }
 
 func (r *WorkerRunner) prepareRunToolBindings(st *runState) error {
@@ -1154,6 +1247,10 @@ func (r *WorkerRunner) resolveRunExperts(ctx context.Context, st *runState) (*re
 	base := duoReviewArbitrationParams{
 		Req:             st.req,
 		ExecRoot:        st.roots.execRoot,
+		Expert1Paths:    st.roots.expert1Paths,
+		Expert2Paths:    st.roots.expert2Paths,
+		SofaRORoot:      st.roots.sofaRORoot,
+		SofaRWRoot:      st.roots.sofaRWRoot,
 		HasWorkProvider: st.cfg.hasWorkProvider,
 		WorkProvider:    st.cfg.workProvider,
 	}
@@ -1171,6 +1268,18 @@ func (r *WorkerRunner) resolveRunExperts(ctx context.Context, st *runState) (*re
 }
 
 func (s *runState) nodeContainerStartParams(qcHarness *harnessspec.HarnessConfig, expert1, expert2 *resolvedDuoReviewExpert) nodeContainerStartParams {
+	bundleDir := s.req.BundleDir
+	if bundleDir != "" && bundleDir == s.roots.bundleDir {
+		bundleDir = preferShortMountSource(s.roots.mountSources.bundleDir, bundleDir)
+	}
+	prevEpochDir := previousEpochHostDir(s.req.PreviousEpochReference)
+	if prevEpochDir != "" && prevEpochDir == s.roots.previousEpochDir {
+		prevEpochDir = preferShortMountSource(s.roots.mountSources.previousEpochDir, prevEpochDir)
+	}
+	pluginSocketDir := preferShortMountSource(s.roots.mountSources.pluginSocketDir, s.roots.pluginSocketDir)
+	if sandboxruntime.RequiresTCPPluginTransport(s.cfg.hostOS, s.cfg.workSandbox.Runtime) {
+		pluginSocketDir = ""
+	}
 	params := nodeContainerStartParams{
 		Req:                  s.req,
 		Sandbox:              s.cfg.workSandbox,
@@ -1178,35 +1287,35 @@ func (s *runState) nodeContainerStartParams(qcHarness *harnessspec.HarnessConfig
 		HostOS:               s.cfg.hostOS,
 		HostWorkspaceDir:     s.workWorkspaceDir,
 		WritablePaths:        s.req.Worker.WritablePaths,
-		BundleDir:            s.req.BundleDir,
-		ImportsDir:           s.roots.importsDir,
-		ArtifactsDir:         s.roots.artifactsDir,
-		WorkToolsDir:         s.roots.workToolsDir,
-		QCToolsDir:           s.roots.qcToolsDir,
-		SkillsRootDir:        filepath.Join(s.roots.execRoot, "skills"),
-		WorkStoreDir:         s.roots.workStoreDir,
-		QCStoreDir:           s.roots.qcStoreDir,
-		WorkToolIPCDir:       s.roots.workToolIPCDir,
-		QCToolIPCDir:         s.roots.qcToolIPCDir,
-		QCReprosDir:          s.roots.qcReprosDir,
-		PluginSocketDir:      s.roots.pluginSocketDir,
+		BundleDir:            bundleDir,
+		ImportsDir:           preferShortMountSource(s.roots.mountSources.importsDir, s.roots.importsDir),
+		ArtifactsDir:         preferShortMountSource(s.roots.mountSources.artifactsDir, s.roots.artifactsDir),
+		WorkToolsDir:         preferShortMountSource(s.roots.mountSources.workToolsDir, s.roots.workToolsDir),
+		QCToolsDir:           preferShortMountSource(s.roots.mountSources.qcToolsDir, s.roots.qcToolsDir),
+		SkillsRootDir:        preferShortMountSource(s.roots.mountSources.skillsRoot, s.roots.skillsRoot),
+		WorkStoreDir:         preferShortMountSource(s.roots.mountSources.workStoreDir, s.roots.workStoreDir),
+		QCStoreDir:           preferShortMountSource(s.roots.mountSources.qcStoreDir, s.roots.qcStoreDir),
+		WorkToolIPCDir:       preferShortMountSource(s.roots.mountSources.workToolIPCDir, s.roots.workToolIPCDir),
+		QCToolIPCDir:         preferShortMountSource(s.roots.mountSources.qcToolIPCDir, s.roots.qcToolIPCDir),
+		QCReprosDir:          preferShortMountSource(s.roots.mountSources.qcReprosDir, s.roots.qcReprosDir),
+		PluginSocketDir:      pluginSocketDir,
 		PluginSocketDialDir:  s.roots.pluginSocketDialDir,
-		PreviousEpochDir:     previousEpochHostDir(s.req.PreviousEpochReference),
+		PreviousEpochDir:     prevEpochDir,
 		WorkHarness:          s.cfg.workHarness,
 		QCHarness:            qcHarness,
 		NestingStorageVolume: s.workStoreVolume,
 	}
 	if s.cfg.duo != nil && expert1 != nil && expert2 != nil {
 		params.Expert1Harness = &expert1.Harness
-		params.Expert1SkillsDir = s.roots.expert1Paths.SkillsDir
-		params.Expert1ToolsDir = s.roots.expert1Paths.ToolsDir
-		params.Expert1StoreDir = s.roots.expert1Paths.StoreDir
-		params.Expert1ToolIPCDir = s.roots.expert1Paths.ToolIPCDir
+		params.Expert1SkillsDir = preferShortMountSource(s.roots.mountSources.expert1Paths.SkillsDir, s.roots.expert1Paths.SkillsDir)
+		params.Expert1ToolsDir = preferShortMountSource(s.roots.mountSources.expert1Paths.ToolsDir, s.roots.expert1Paths.ToolsDir)
+		params.Expert1StoreDir = preferShortMountSource(s.roots.mountSources.expert1Paths.StoreDir, s.roots.expert1Paths.StoreDir)
+		params.Expert1ToolIPCDir = preferShortMountSource(s.roots.mountSources.expert1Paths.ToolIPCDir, s.roots.expert1Paths.ToolIPCDir)
 		params.Expert2Harness = &expert2.Harness
-		params.Expert2SkillsDir = s.roots.expert2Paths.SkillsDir
-		params.Expert2ToolsDir = s.roots.expert2Paths.ToolsDir
-		params.Expert2StoreDir = s.roots.expert2Paths.StoreDir
-		params.Expert2ToolIPCDir = s.roots.expert2Paths.ToolIPCDir
+		params.Expert2SkillsDir = preferShortMountSource(s.roots.mountSources.expert2Paths.SkillsDir, s.roots.expert2Paths.SkillsDir)
+		params.Expert2ToolsDir = preferShortMountSource(s.roots.mountSources.expert2Paths.ToolsDir, s.roots.expert2Paths.ToolsDir)
+		params.Expert2StoreDir = preferShortMountSource(s.roots.mountSources.expert2Paths.StoreDir, s.roots.expert2Paths.StoreDir)
+		params.Expert2ToolIPCDir = preferShortMountSource(s.roots.mountSources.expert2Paths.ToolIPCDir, s.roots.expert2Paths.ToolIPCDir)
 	}
 	return params
 }

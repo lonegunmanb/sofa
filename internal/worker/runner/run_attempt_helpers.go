@@ -416,7 +416,10 @@ func materializeQCRoundSettings(settings qcRoundSettings, p qcRoundParams) (qcMa
 
 func prepareQCRoundSkills(req NodeExecutionRequest, p qcRoundParams, qc *workerspec.QCConfig, qcSandbox sandboxspec.SandboxConfig) (preparedSessionSkills, error) {
 	stageRoot := filepath.Join(p.ExecRoot, fmt.Sprintf("qc-skills-r%d", p.Round))
-	if strings.TrimSpace(p.ContainerSkillsRoot) != "" {
+	switch {
+	case strings.TrimSpace(p.QCSkillsRoot) != "":
+		stageRoot = p.QCSkillsRoot
+	case strings.TrimSpace(p.ContainerSkillsRoot) != "":
 		stageRoot = dirJoin(p.ExecRoot, "skills", sandboxruntime.NodeQCRole)
 	}
 	return prepareSessionSkills(sessionSkillsInput{

@@ -212,6 +212,8 @@ func selectNewestReviseTriageBoardLines(lines []string) []string {
 	return selected
 }
 
+const reviseTriagePriorQCRoundCap = 64
+
 func formatPriorQCRoundsForTriage(ledger *session.QCLedger, currentRound int, redactor *redact.Redactor) string {
 	if ledger == nil || currentRound <= 1 {
 		return ""
@@ -220,7 +222,7 @@ func formatPriorQCRoundsForTriage(ledger *session.QCLedger, currentRound int, re
 	if len(issues) == 0 {
 		return ""
 	}
-	lines := make([]string, 0, currentRound-1)
+	lines := make([]string, 0, min(currentRound-1, reviseTriagePriorQCRoundCap))
 	for round := 1; round < currentRound; round++ {
 		if line, ok := formatPriorQCRoundLine(issues, round, redactor); ok {
 			lines = append(lines, line)

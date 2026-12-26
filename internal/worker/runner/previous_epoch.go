@@ -25,14 +25,23 @@ const previousEpochRefDirName = "prev-epoch-ref"
 // leaves half a tree behind. It deliberately calls GitAdapter.PrepareWorkspace directly and never
 // RegisterCheckpointBranch: this reference is evidence, not a resumable epoch.
 func (r *WorkerRunner) preparePreviousEpochReference(ctx context.Context, req NodeExecutionRequest, execRoot string) *session.PreviousEpochReference {
+	return r.preparePreviousEpochReferenceTo(ctx, req, execRoot, filepath.Join(execRoot, previousEpochRefDirName))
+}
+
+// preparePreviousEpochReferenceTo materializes the newest restorable previous-baseline checkpoint
+// into destRoot. Container mode publishes directly into the read-only dual-root tree so the
+// directory can be mounted without a second copy; host mode keeps the legacy prev-epoch-ref name.
+func (r *WorkerRunner) preparePreviousEpochReferenceTo(ctx context.Context, req NodeExecutionRequest, execRoot, destRoot string) *session.PreviousEpochReference {
 	if len(req.PreviousBaselineCheckpoints) == 0 || r == nil || r.deps.GitAdapter == nil {
 		return nil
+	}
+	if strings.TrimSpace(destRoot) == "" {
+		destRoot = filepath.Join(execRoot, previousEpochRefDirName)
 	}
 	candidates := make([]checkpoint.CheckpointRecord, len(req.PreviousBaselineCheckpoints))
 	copy(candidates, req.PreviousBaselineCheckpoints)
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].Seq > candidates[j].Seq })
 
-	destRoot := filepath.Join(execRoot, previousEpochRefDirName)
 	_ = os.RemoveAll(destRoot)
 	for _, rec := range candidates {
 		if ctxErr := ctx.Err(); ctxErr != nil {

@@ -770,6 +770,9 @@ type qcRoundParams struct {
 	// node container; both are empty on the host runtime.
 	ContainerToolsDir   string
 	ContainerSkillsRoot string
+	// QCSkillsRoot is the host directory backing the QC role's skills tree in the shared node
+	// container (for example <execRoot>/sofa-ro/skills/qc). Empty falls back to the legacy layout.
+	QCSkillsRoot string
 	// ToolIPCDir is the host root of the QC role's out-of-band tool result channel.
 	ToolIPCDir string
 	// QCReprosDir is the per-node host directory backing /.sofa/qc-repros for QC-to-Worker repro handoff.
