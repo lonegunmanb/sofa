@@ -47,6 +47,9 @@ func NodeContainerMountDescriptors(spec NodeContainerSpec, tlsTempRoot string) (
 }
 
 func appendSandboxAndSystemMountDescriptors(descriptors []sandboxspec.MountDescriptor, layout SessionMountLayout) ([]sandboxspec.MountDescriptor, error) {
+	if err := layout.validateDualRootConfig(); err != nil {
+		return nil, err
+	}
 	for _, mount := range layout.Sandbox.Mounts {
 		absSource, err := filepath.Abs(mount.Source)
 		if err != nil {
@@ -57,6 +60,9 @@ func appendSandboxAndSystemMountDescriptors(descriptors []sandboxspec.MountDescr
 			Target:   path.Clean(mount.Target),
 			ReadOnly: true,
 		})
+	}
+	if layout.isDualRoot() {
+		return appendDualRootSystemMountDescriptors(descriptors, layout)
 	}
 
 	artifactsRO := layout.ReadOnlyWorkspace || layout.ReadOnlyArtifacts
@@ -90,6 +96,31 @@ func appendSandboxAndSystemMountDescriptors(descriptors []sandboxspec.MountDescr
 			Source:   filepath.Clean(absDir),
 			Target:   mount.target,
 			ReadOnly: mount.readOnly,
+		})
+	}
+	return descriptors, nil
+}
+
+// appendDualRootSystemMountDescriptors renders only the two dual security-domain root mounts,
+// mirroring appendDualRootSystemMountArgs in launcher order.
+func appendDualRootSystemMountDescriptors(descriptors []sandboxspec.MountDescriptor, layout SessionMountLayout) ([]sandboxspec.MountDescriptor, error) {
+	roots := []struct {
+		hostDir  string
+		target   string
+		readOnly bool
+	}{
+		{layout.SofaRORootDir, ContainerSofaRORoot, true},
+		{layout.SofaRWRootDir, ContainerSofaRWRoot, false},
+	}
+	for _, root := range roots {
+		absDir, err := filepath.Abs(strings.TrimSpace(root.hostDir))
+		if err != nil {
+			return nil, fmt.Errorf("resolve dual-root mount %q for %s: %w", root.hostDir, root.target, err)
+		}
+		descriptors = append(descriptors, sandboxspec.MountDescriptor{
+			Source:   filepath.Clean(absDir),
+			Target:   root.target,
+			ReadOnly: root.readOnly,
 		})
 	}
 	return descriptors, nil
@@ -130,13 +161,19 @@ func appendNestingMountDescriptors(descriptors []sandboxspec.MountDescriptor, la
 	}
 	if sandboxspec.IsIsolatedKernelRuntime(layout.Sandbox.Runtime) {
 		_, tmpVol := nestingVolumeNames(layout.ContainerName)
+		tmpDescriptor := nerdctlNamedVolumeDescriptor(tmpVol, "/tmp", volumeCfg)
+		if layout.isDualRoot() {
+			// The mTLS client PKI is staged into <SofaRORootDir>/engine-tls and reaches the primary
+			// container through /.sofa/ro, so only the shared /tmp volume is added.
+			return append(descriptors, tmpDescriptor), nil
+		}
 		return append(descriptors,
 			sandboxspec.MountDescriptor{
 				Source:   isolatedSidecarTLSClientDir(tlsTempRoot),
 				Target:   ContainerNestingTLSClientDir,
 				ReadOnly: true,
 			},
-			nerdctlNamedVolumeDescriptor(tmpVol, "/tmp", volumeCfg),
+			tmpDescriptor,
 		), nil
 	}
 	sockVol, tmpVol := nestingVolumeNames(layout.ContainerName)

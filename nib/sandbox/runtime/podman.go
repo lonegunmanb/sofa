@@ -923,6 +923,13 @@ func (e *PodmanEngine) prepareIsolatedNestingRunArgs(ctx context.Context, layout
 		return cause
 	}
 
+	tlsClientInSofaRO := layout.isDualRoot() && sandboxspec.IsIsolatedKernelRuntime(layout.Sandbox.Runtime)
+	if tlsClientInSofaRO {
+		if stageErr := tlsBundle.StageClientCerts(filepath.Join(layout.SofaRORootDir, "engine-tls")); stageErr != nil {
+			return nil, noop, rollback(fmt.Errorf("stage isolated nesting TLS client certificates: %w", stageErr))
+		}
+	}
+
 	if err := e.startIsolatedNestingSidecar(ctx, layout, backend, res, tlsBundle, rollback); err != nil {
 		return nil, noop, err
 	}
@@ -932,10 +939,11 @@ func (e *PodmanEngine) prepareIsolatedNestingRunArgs(ctx context.Context, layout
 	}
 
 	runArgs, err := buildRunArgsWithNesting(layout, "", &isolatedNestingAttach{
-		networkName:      res.networkName,
-		tmpVol:           res.tmpVol,
-		tlsClientHostDir: tlsBundle.ClientHostDir,
-		sidecarIP:        sidecarIP,
+		networkName:       res.networkName,
+		tmpVol:            res.tmpVol,
+		tlsClientHostDir:  tlsBundle.ClientHostDir,
+		sidecarIP:         sidecarIP,
+		tlsClientInSofaRO: tlsClientInSofaRO,
 	})
 	if err != nil {
 		return nil, noop, rollback(err)
@@ -1824,7 +1832,13 @@ func captureChangedSnapshotPaths(
 	dirtySet := make(map[string]struct{})
 	var preRestore []string
 	// 1. Check all pre-existing dirty/untracked/deleted paths against post-gatekeeper disk state.
-	for rel, pre := range entries {
+	rels := make([]string, 0, len(entries))
+	for rel := range entries {
+		rels = append(rels, rel)
+	}
+	sort.Strings(rels)
+	for _, rel := range rels {
+		pre := entries[rel]
 		changed, err := hasPathStateChanged(root, rel, pre)
 		if err != nil {
 			return nil, nil, err
@@ -2098,6 +2112,47 @@ func canConsolidateRoleGroup(entries []roleMountEntry) (string, bool) {
 	return parent, count >= 2
 }
 
+// RoleHarnessInput pairs a node role with the host directory of the verified harness plugin
+// cache that role uses.
+type RoleHarnessInput struct {
+	Role    string
+	HostDir string
+}
+
+// DeduplicateHarnessMounts normalizes each non-empty harness HostDir, deduplicates identical
+// host directories in input order, and assigns read-only container mount slots
+// /.sofa/harness/h0 .. /.sofa/harness/h(K-1). It returns the ordered bind mounts plus the
+// per-role container directory map. Empty HostDir entries are skipped; a non-empty HostDir
+// without a role name is an error.
+func DeduplicateHarnessMounts(roles []RoleHarnessInput) ([]BindMount, map[string]string, error) {
+	mounts := make([]BindMount, 0, len(roles))
+	byRole := make(map[string]string, len(roles))
+	slotByHost := make(map[string]string, len(roles))
+	for _, role := range roles {
+		hostDir := strings.TrimSpace(role.HostDir)
+		if hostDir == "" {
+			continue
+		}
+		roleName := strings.TrimSpace(role.Role)
+		if roleName == "" {
+			return nil, nil, fmt.Errorf("role harness input for %q is missing its role name", hostDir)
+		}
+		absHostDir, err := filepath.Abs(hostDir)
+		if err != nil {
+			return nil, nil, fmt.Errorf("resolve harness host directory %q: %w", hostDir, err)
+		}
+		cleaned := filepath.Clean(absHostDir)
+		target, ok := slotByHost[cleaned]
+		if !ok {
+			target = fmt.Sprintf("%s/h%d", ContainerHarnessDir, len(mounts))
+			slotByHost[cleaned] = target
+			mounts = append(mounts, BindMount{Source: cleaned, Target: target, ReadOnly: true})
+		}
+		byRole[roleName] = target
+	}
+	return mounts, byRole, nil
+}
+
 // BuildNodeContainerMounts renders the role bind mounts of a shared node container: the work and qc
 // harness/skills/tools/session-store trees are mounted at distinct container paths so the two roles
 // never share state, and the optional expert1/expert2 trees of duo_review arbitration follow the
@@ -2185,6 +2240,9 @@ func BuildNodeContainerMounts(spec NodeContainerSpec) []BindMount {
 
 // NodeContainerLayout renders the SessionMountLayout of the single long-lived node container.
 func NodeContainerLayout(spec NodeContainerSpec) (SessionMountLayout, error) {
+	if err := validateDualRootDirs(spec.SofaRORootDir, spec.SofaRWRootDir); err != nil {
+		return SessionMountLayout{}, err
+	}
 	hostOS := strings.TrimSpace(spec.HostOS)
 	if hostOS == "" {
 		hostOS = goruntime.GOOS
@@ -2202,7 +2260,8 @@ func NodeContainerLayout(spec NodeContainerSpec) (SessionMountLayout, error) {
 			"node container on host OS %q with runtime %q must publish the plugin port %d (the go-plugin channel is required)",
 			hostOS, spec.Sandbox.Runtime, ContainerPluginPort)
 	}
-	if !publishPort && strings.TrimSpace(spec.PluginSocketDir) == "" {
+	dualRoot := strings.TrimSpace(spec.SofaRORootDir) != "" && strings.TrimSpace(spec.SofaRWRootDir) != ""
+	if !publishPort && !dualRoot && strings.TrimSpace(spec.PluginSocketDir) == "" {
 		return SessionMountLayout{}, fmt.Errorf(
 			"node container plugin socket directory is required for host OS %q with runtime %q",
 			hostOS, spec.Sandbox.Runtime)
@@ -2214,6 +2273,19 @@ func NodeContainerLayout(spec NodeContainerSpec) (SessionMountLayout, error) {
 	if err != nil {
 		return SessionMountLayout{}, err
 	}
+	if dualRoot {
+		return buildDualRootNodeContainerLayout(spec, hostOS, entrypoint, publishPort, extraPorts)
+	}
+	return buildLegacyNodeContainerLayout(spec, hostOS, entrypoint, publishPort, extraPorts)
+}
+
+// buildLegacyNodeContainerLayout renders the pre-dual-root per-subtree layout.
+func buildLegacyNodeContainerLayout(
+	spec NodeContainerSpec,
+	hostOS, entrypoint string,
+	publishPort bool,
+	extraPorts []int,
+) (SessionMountLayout, error) {
 	layout := SessionMountLayout{
 		Sandbox:              spec.Sandbox,
 		HostOS:               hostOS,
@@ -2249,6 +2321,52 @@ func NodeContainerLayout(spec NodeContainerSpec) (SessionMountLayout, error) {
 	// is dropped; every other runtime bind-mounts it and creates a fresh unix socket per round.
 	if !publishPort {
 		layout.PluginSocketDir = spec.PluginSocketDir
+	}
+	return layout, nil
+}
+
+// buildDualRootNodeContainerLayout renders the Hybrid 2+K dual-root layout: only /.sofa/ro:ro,
+// /.sofa/rw:rw, and the deduplicated /.sofa/harness/h<i>:ro mounts are added, while the legacy
+// per-subtree host fields stay empty because those trees live inside the two roots.
+func buildDualRootNodeContainerLayout(
+	spec NodeContainerSpec,
+	hostOS, entrypoint string,
+	publishPort bool,
+	extraPorts []int,
+) (SessionMountLayout, error) {
+	roleMounts, _, err := DeduplicateHarnessMounts([]RoleHarnessInput{
+		{Role: NodeWorkRole, HostDir: spec.WorkHarnessDir},
+		{Role: NodeQCRole, HostDir: spec.QCHarnessDir},
+		{Role: NodeExpert1Role, HostDir: spec.Expert1HarnessDir},
+		{Role: NodeExpert2Role, HostDir: spec.Expert2HarnessDir},
+	})
+	if err != nil {
+		return SessionMountLayout{}, err
+	}
+	layout := SessionMountLayout{
+		Sandbox:              spec.Sandbox,
+		HostOS:               hostOS,
+		ContainerName:        spec.ContainerName,
+		Detached:             true,
+		SharedNodeContainer:  true,
+		PublishPluginPort:    publishPort,
+		ForAgentSession:      publishPort,
+		Entrypoint:           entrypoint,
+		Args:                 []string{"-c", NodeContainerDualRootBlockingScript},
+		NestingEnv:           spec.NestingEnv,
+		HostWorkspaceDir:     spec.HostWorkspaceDir,
+		WritablePaths:        spec.WritablePaths,
+		SofaRORootDir:        spec.SofaRORootDir,
+		SofaRWRootDir:        spec.SofaRWRootDir,
+		NestingStorageVolume: spec.NestingStorageVolume,
+		LLMProxySocketPath:   spec.LLMProxySocketPath,
+		LLMProxyToken:        spec.LLMProxyToken,
+		LLMProxyUpstreamHost: spec.LLMProxyUpstreamHost,
+		RoleMounts:           roleMounts,
+		AllocatedDevices:     spec.AllocatedDevices,
+	}
+	if publishPort {
+		layout.ExtraPluginPorts = extraPorts
 	}
 	return layout, nil
 }

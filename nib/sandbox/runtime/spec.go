@@ -102,6 +102,12 @@ func ContainerHarnessSlotDir(index int) string {
 // TERM/INT so a runtime stop/remove returns promptly, and otherwise sleeps forever.
 const NodeContainerBlockingScript = "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done"
 
+// NodeContainerDualRootBlockingScript is the long-lived PID 1 of a dual-root node container: it
+// traps TERM/INT so a runtime stop/remove returns promptly, creates best-effort legacy
+// compatibility symlinks under /.sofa when that directory is writable, and otherwise sleeps
+// forever. Each symlink is created independently so one failure never aborts the script.
+const NodeContainerDualRootBlockingScript = "trap 'exit 0' TERM INT; if [ -w /.sofa ]; then for p in artifacts:rw/artifacts imports:ro/imports bundle:ro/bundle qc-repros:rw/qc-repros prev_epoch:ro/prev_epoch; do dst=\"/.sofa/${p%%:*}\"; src=\"${p#*:}\"; if [ ! -e \"$dst\" ] || [ -L \"$dst\" ]; then ln -sfn \"$src\" \"$dst\" 2>/dev/null || true; fi; done; fi; while :; do sleep 3600 & wait $!; done"
+
 // Platform identifies the container engine target Linux OS/architecture pair.
 type Platform = installer.Platform
 
@@ -184,6 +190,32 @@ type SessionMountLayout struct {
 	// NodeContainerBlockingScript itself: --init is omitted so catatonit never pushes the keeper
 	// shell to PID 2 (ReapProcesses spares only PID 1). Other detached containers keep --init.
 	SharedNodeContainer bool
+	// SofaRORootDir and SofaRWRootDir are the host roots of the dual security-domain mount model.
+	// When both are non-empty they are mounted at /.sofa/ro:ro and /.sofa/rw:rw and replace every
+	// legacy per-subtree /.sofa/* system mount. Setting exactly one is an error (fail-closed).
+	SofaRORootDir string
+	SofaRWRootDir string
+}
+
+// isDualRoot reports whether the layout enables the dual security-domain root mount model.
+func (layout SessionMountLayout) isDualRoot() bool {
+	return strings.TrimSpace(layout.SofaRORootDir) != "" && strings.TrimSpace(layout.SofaRWRootDir) != ""
+}
+
+// validateDualRootConfig rejects a half-configured dual-root layout instead of silently falling
+// back to the legacy per-subtree mounts.
+func (layout SessionMountLayout) validateDualRootConfig() error {
+	return validateDualRootDirs(layout.SofaRORootDir, layout.SofaRWRootDir)
+}
+
+// validateDualRootDirs fails when exactly one of the two dual-root host directories is set.
+func validateDualRootDirs(sofaRORootDir, sofaRWRootDir string) error {
+	hasRO := strings.TrimSpace(sofaRORootDir) != ""
+	hasRW := strings.TrimSpace(sofaRWRootDir) != ""
+	if hasRO != hasRW {
+		return errors.New("dual-root mount layout requires both SofaRORootDir and SofaRWRootDir")
+	}
+	return nil
 }
 
 // NodeContainerSpec describes the single long-lived container that serves every Work round,
@@ -241,6 +273,10 @@ type NodeContainerSpec struct {
 	// ExtraPluginPorts are the extra loopback ports published for the expert roles. They are only
 	// forwarded when the container publishes the plugin port at all.
 	ExtraPluginPorts []int
+	// SofaRORootDir and SofaRWRootDir enable the dual security-domain root mount model when both
+	// are non-empty. Setting only one is rejected by NodeContainerLayout.
+	SofaRORootDir string
+	SofaRWRootDir string
 }
 
 // NodeContainerHandle exposes the started node container plus the optional nesting sidecar.
@@ -545,6 +581,10 @@ type isolatedNestingAttach struct {
 	tmpVol           string
 	tlsClientHostDir string
 	sidecarIP        string
+	// tlsClientInSofaRO marks that the client PKI was staged into <SofaRORootDir>/engine-tls and
+	// is therefore already visible at ContainerROEngineTLSDir through the /.sofa/ro mount. In
+	// that mode the primary container omits the separate /.sofa/engine-tls bind mount.
+	tlsClientInSofaRO bool
 }
 
 // buildRunArgs renders the primary container arguments for a nested-engine sidecar that shares its
@@ -617,6 +657,9 @@ func prepareRunArgsContext(
 	sidecarName string,
 	iso *isolatedNestingAttach,
 ) (ContainerBackend, string, []BindMount, error) {
+	if err := layout.validateDualRootConfig(); err != nil {
+		return ContainerBackend{}, "", nil, err
+	}
 	if err := layout.Sandbox.Validate(); err != nil {
 		return ContainerBackend{}, "", nil, err
 	}
@@ -690,7 +733,7 @@ func validateIsolatedAttachment(nesting *sandboxspec.ContainerNestingSpec, iso *
 	if net.ParseIP(strings.TrimSpace(iso.sidecarIP)) == nil {
 		return fmt.Errorf("isolated nesting sidecar address %q must be an IP address", iso.sidecarIP)
 	}
-	if strings.TrimSpace(iso.tlsClientHostDir) == "" {
+	if !iso.tlsClientInSofaRO && strings.TrimSpace(iso.tlsClientHostDir) == "" {
 		return errors.New("isolated nesting requires the sidecar TLS client directory")
 	}
 	return nil
@@ -758,7 +801,7 @@ func appendNestingEnvironmentArgs(
 	if sidecarName != "" || iso != nil {
 		var envEntries []string
 		if iso != nil {
-			envEntries = isolatedNestingEnvEntries(strings.TrimSpace(iso.sidecarIP))
+			envEntries = isolatedNestingEnvEntries(strings.TrimSpace(iso.sidecarIP), iso.tlsClientInSofaRO)
 		} else {
 			var err error
 			envEntries, err = nestingEnvEntries(layout.Sandbox.ContainerNesting)
@@ -847,6 +890,12 @@ func appendSandboxMountArgs(args []string, mounts []sandboxspec.MountSpec) ([]st
 }
 
 func appendSystemMountArgs(args []string, layout SessionMountLayout) ([]string, error) {
+	if err := layout.validateDualRootConfig(); err != nil {
+		return nil, err
+	}
+	if layout.isDualRoot() {
+		return appendDualRootSystemMountArgs(args, layout)
+	}
 	appendSystemMount := func(hostDir, target string, readOnly bool) error {
 		trimmed := strings.TrimSpace(hostDir)
 		if trimmed == "" {
@@ -890,6 +939,31 @@ func appendSystemMountArgs(args []string, layout SessionMountLayout) ([]string, 
 	return args, nil
 }
 
+// appendDualRootSystemMountArgs renders only the two dual security-domain root mounts. Every
+// legacy per-subtree /.sofa/* mount is represented inside those roots on the host.
+func appendDualRootSystemMountArgs(args []string, layout SessionMountLayout) ([]string, error) {
+	roots := []struct {
+		hostDir  string
+		target   string
+		readOnly bool
+	}{
+		{layout.SofaRORootDir, ContainerSofaRORoot, true},
+		{layout.SofaRWRootDir, ContainerSofaRWRoot, false},
+	}
+	for _, root := range roots {
+		absDir, err := filepath.Abs(strings.TrimSpace(root.hostDir))
+		if err != nil {
+			return nil, fmt.Errorf("resolve dual-root mount %q for %s: %w", root.hostDir, root.target, err)
+		}
+		args = append(args, "-v", BindMount{
+			Source:   filepath.Clean(absDir),
+			Target:   root.target,
+			ReadOnly: root.readOnly,
+		}.FlagValue())
+	}
+	return args, nil
+}
+
 func appendRoleMountArgs(args []string, mounts []BindMount) ([]string, error) {
 	// Role mounts carry the shared node container's work+qc trees; they must precede the
 	// workspace mounts so /workspace/.git:ro stays last.
@@ -926,14 +1000,18 @@ func appendSidecarVolumeArgs(
 	}
 	// The mTLS client PKI and the shared /tmp volume must also precede the workspace mounts.
 	if iso != nil {
-		absTLSClientDir, err := filepath.Abs(strings.TrimSpace(iso.tlsClientHostDir))
-		if err != nil {
-			return nil, fmt.Errorf("resolve sidecar TLS client directory %q: %w", iso.tlsClientHostDir, err)
+		if !iso.tlsClientInSofaRO {
+			absTLSClientDir, err := filepath.Abs(strings.TrimSpace(iso.tlsClientHostDir))
+			if err != nil {
+				return nil, fmt.Errorf("resolve sidecar TLS client directory %q: %w", iso.tlsClientHostDir, err)
+			}
+			args = append(args, "-v", BindMount{
+				Source:   filepath.Clean(absTLSClientDir),
+				Target:   ContainerNestingTLSClientDir,
+				ReadOnly: true,
+			}.FlagValue())
 		}
-		args = append(args,
-			"-v", BindMount{Source: filepath.Clean(absTLSClientDir), Target: ContainerNestingTLSClientDir, ReadOnly: true}.FlagValue(),
-			"-v", BindMount{Source: iso.tmpVol, Target: "/tmp", ReadOnly: false}.FlagValue(),
-		)
+		args = append(args, "-v", BindMount{Source: iso.tmpVol, Target: "/tmp", ReadOnly: false}.FlagValue())
 	}
 	return args, nil
 }
@@ -941,12 +1019,16 @@ func appendSidecarVolumeArgs(
 // isolatedNestingEnvEntries renders the mutual-TLS client plumbing of an isolated-kernel primary
 // container. Every entry points at the sidecar bridge address; no unix socket crosses the kernel
 // boundary.
-func isolatedNestingEnvEntries(sidecarIP string) []string {
+func isolatedNestingEnvEntries(sidecarIP string, tlsClientInSofaRO bool) []string {
 	endpoint := "tcp://" + sidecarIP + ":" + strconv.Itoa(ContainerNestingTCPPort)
+	certPath := ContainerNestingTLSClientDir
+	if tlsClientInSofaRO {
+		certPath = ContainerROEngineTLSDir
+	}
 	return []string{
 		"DOCKER_HOST=" + endpoint,
 		"DOCKER_TLS_VERIFY=1",
-		"DOCKER_CERT_PATH=" + ContainerNestingTLSClientDir,
+		"DOCKER_CERT_PATH=" + certPath,
 		"SOFA_NESTING_HOST=" + sidecarIP,
 		"TESTCONTAINERS_HOST_OVERRIDE=" + sidecarIP,
 		"TESTCONTAINERS_RYUK_DISABLED=true",
