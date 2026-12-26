@@ -500,7 +500,7 @@ func prepareDuoExpertSkills(
 ) (resolvedDuoReviewExpert, error) {
 	containerSkillsRoot := ""
 	if !isHost {
-		containerSkillsRoot = dirJoin(sandboxruntime.ContainerSkillsDir, expert.Role)
+		containerSkillsRoot = dirJoin(sandboxruntime.ContainerROSkillsDir, expert.Role)
 	}
 	skills, err := prepareSessionSkills(sessionSkillsInput{
 		SkillDirectories:    expert.Config.SkillDirectories,
@@ -586,10 +586,8 @@ func (r *WorkerRunner) buildDuoExpertToolExecutor(
 	switch {
 	case isHost:
 		containerIPCDir = ""
-	case expert.Role == sandboxruntime.NodeExpert1Role:
-		containerIPCDir = sandboxruntime.NodeExpert1ToolIPCDir
 	default:
-		containerIPCDir = sandboxruntime.NodeExpert2ToolIPCDir
+		containerIPCDir = dirJoin(sandboxruntime.ContainerRWToolIPCDir, expert.Role)
 	}
 	return toolruntime.NewExecutor(toolruntime.ExecutorOptions{
 		Validator:           ctyvalidator.New(),
@@ -600,7 +598,7 @@ func (r *WorkerRunner) buildDuoExpertToolExecutor(
 		LookupEnv:           p.LookupEnv,
 		HostMode:            isHost,
 		HostToolsDir:        expert.Paths.ToolsDir,
-		ContainerToolsDir:   dirJoin(sandboxruntime.ContainerToolsDir, expert.Role),
+		ContainerToolsDir:   dirJoin(sandboxruntime.ContainerROToolsDir, expert.Role),
 		SkillDirs:           absoluteSkillDirs(expert.Skills.SkillDirectories),
 		HostToolIPCDir:      expert.Paths.ToolIPCDir,
 		ContainerToolIPCDir: containerIPCDir,
@@ -610,7 +608,7 @@ func (r *WorkerRunner) buildDuoExpertToolExecutor(
 
 func duoExpertWorkingDirs(expert resolvedDuoReviewExpert, workspaceDir string, isHost bool) (string, string) {
 	workingDir := sandboxruntime.DefaultContainerWorkingDir
-	sessionStoreDir := dirJoin(sandboxruntime.ContainerSessionStoreDir, expert.Role)
+	sessionStoreDir := dirJoin(sandboxruntime.ContainerRWSessionStoreDir, expert.Role)
 	if isHost {
 		workingDir = workspaceDir
 		sessionStoreDir = expert.Paths.StoreDir

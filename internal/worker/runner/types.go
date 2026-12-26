@@ -84,6 +84,14 @@ type NodeContainerTarget struct {
 	// ExtraHostPluginPorts maps each extra container plugin port (19501/19502) to the host port the
 	// runtime published for it. It is only populated for hosts that publish plugin ports.
 	ExtraHostPluginPorts map[int]int
+	// HarnessMountByRole maps each node role to the deduplicated read-only harness mount
+	// directory inside the shared node container (for example /.sofa/harness/h0). It is
+	// populated for the dual-root node container layout.
+	HarnessMountByRole map[string]string
+	// ContainerPluginDir is the in-container directory holding the per-round plugin unix
+	// socket. The dual-root node container sets it to /.sofa/rw/plugin; an empty value
+	// preserves the legacy /.sofa/plugin default.
+	ContainerPluginDir string
 }
 
 // Role reports the harness role the container path belongs to: "work" for Work and Work
@@ -100,6 +108,19 @@ func (t *NodeContainerTarget) Role(phase string) string {
 	default:
 		return sandboxruntime.NodeWorkRole
 	}
+}
+
+// HarnessDirForRole returns the in-container directory where the harness of one node role is
+// mounted. Minimal test constructions that do not populate HarnessMountByRole fall back to the
+// legacy per-role directory so existing launchers keep working.
+func (t *NodeContainerTarget) HarnessDirForRole(role string) string {
+	role = strings.TrimSpace(role)
+	if t != nil && t.HarnessMountByRole != nil {
+		if dir := strings.TrimSpace(t.HarnessMountByRole[role]); dir != "" {
+			return path.Clean(strings.ReplaceAll(dir, `\`, "/"))
+		}
+	}
+	return path.Join("/", sandboxruntime.ContainerHarnessDir, role)
 }
 
 // SessionHandle represents an active launched harness plugin session container.
@@ -165,9 +186,11 @@ func sessionMountLayoutFor(req SessionLaunchRequest, prepared harnessinstaller.P
 	layout.ForAgentSession = true
 	layout.NestingStorageVolume = req.NestingStorageVolume
 	if req.NodeContainer != nil {
-		// The shared node container mounts one harness tree per role, so the entrypoint moves under
-		// the role directory and no per-session harness mount is created.
-		layout.Entrypoint = NodeRoleHarnessEntrypoint(req.NodeContainer.Role(req.Phase), prepared.ContainerPath)
+		// The shared node container mounts one harness tree per role (or one deduplicated slot per
+		// distinct host directory), so the entrypoint moves under that role's harness mount and no
+		// per-session harness mount is created.
+		role := req.NodeContainer.Role(req.Phase)
+		layout.Entrypoint = NodeHarnessEntrypoint(req.NodeContainer.HarnessDirForRole(role), prepared.ContainerPath)
 	}
 	return layout
 }
@@ -186,11 +209,17 @@ func execContainerWorkingDir(layout sandboxruntime.SessionMountLayout) string {
 // NodeRoleHarnessEntrypoint maps a prepared harness container path to its role-scoped path inside
 // the shared node container, e.g. /.sofa/harness/qc/sofa-harness-copilot.
 func NodeRoleHarnessEntrypoint(role, containerPath string) string {
+	return NodeHarnessEntrypoint(path.Join("/", sandboxruntime.ContainerHarnessDir, role), containerPath)
+}
+
+// NodeHarnessEntrypoint maps a prepared harness container path to the executable under a
+// specific in-container harness directory (legacy role tree or deduplicated dual-root slot).
+func NodeHarnessEntrypoint(harnessDir, containerPath string) string {
 	base := path.Base(strings.TrimSpace(containerPath))
 	if base == "" || base == "." || base == "/" {
 		base = "harness"
 	}
-	return path.Join("/", sandboxruntime.ContainerHarnessDir, role, base)
+	return path.Join(harnessDir, base)
 }
 
 // Launch prepares the harness plugin, compiles any go_tools, and starts the container opener.
@@ -274,6 +303,7 @@ func openNodeContainerLauncher(req SessionLaunchRequest, layout sandboxruntime.S
 		Entrypoint:          layout.Entrypoint,
 		WorkingDir:          execContainerWorkingDir(layout),
 		PluginSocketDir:     req.NodeContainer.PluginSocketDir,
+		ContainerPluginDir:  req.NodeContainer.ContainerPluginDir,
 		HostPluginPort:      roleHostPort,
 		ContainerPluginPort: containerPort,
 		UseTCPPlugin:        req.NodeContainer.UseTCPPlugin || backend.IsolatedKernel,

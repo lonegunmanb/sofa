@@ -105,6 +105,8 @@ func (tc *qc275NerdctlCase) prepareRootsAndParams(t *testing.T) {
 	require.NoError(t, stageRunBundle(tc.st))
 	tc.staged = tc.st.nodeContainerStartParams(&harnessspec.HarnessConfig{Name: "qc"}, nil, nil)
 	tc.legacy = tc.staged
+	tc.legacy.SofaRORootDir = ""
+	tc.legacy.SofaRWRootDir = ""
 	tc.legacy.BundleDir = tc.req.BundleDir
 	tc.legacy.ImportsDir = filepath.Join(tc.roots.execRoot, "imports")
 	tc.legacy.ArtifactsDir = filepath.Join(tc.roots.execRoot, "artifacts")
@@ -125,9 +127,13 @@ func TestQC275NerdctlStagedMountLayoutFitsAndReachesLauncher(t *testing.T) {
 	legacyBytes := issue167RenderedMountBytes(t, tc.legacy, tc.workHarness, tc.qcHarness)
 	stagedBytes := issue167RenderedMountBytes(t, tc.staged, tc.workHarness, tc.qcHarness)
 	require.Equal(t, 3976, legacyBytes)
+	require.NotEmpty(t, tc.staged.SofaRORootDir)
+	require.NotEmpty(t, tc.staged.SofaRWRootDir)
+	require.LessOrEqual(t, stagedBytes, 2100, "dual-root staged nerdctl layout must be far below the legacy 4096-byte ceiling")
+	require.Less(t, stagedBytes, legacyBytes)
 	require.LessOrEqualf(t, stagedBytes, sandboxspec.ContainerdMountLabelByteLimit,
 		"staged nerdctl layout must keep the legacy plan within budget: legacy=%d staged=%d", legacyBytes, stagedBytes)
-	assertQC275MountsMatchLegacyIsolation(t, tc)
+	assertQC275DualRootMountIsolation(t, tc)
 	assertQC275ShortMountAliasesResolve(t, tc)
 
 	target, err := (&WorkerRunner{}).startNodeContainerForEpoch(t.Context(), tc.staged)
@@ -141,6 +147,8 @@ func TestQC275NerdctlStagedMountLayoutFitsAndReachesLauncher(t *testing.T) {
 	assert.Equal(t, tc.staged.BundleDir, tc.captured[0].BundleDir)
 	assert.Equal(t, tc.staged.WorkStoreDir, tc.captured[0].WorkSessionStoreDir)
 	assert.Equal(t, tc.staged.PluginSocketDir, tc.captured[0].PluginSocketDir)
+	assert.Equal(t, tc.staged.SofaRORootDir, tc.captured[0].SofaRORootDir)
+	assert.Equal(t, tc.staged.SofaRWRootDir, tc.captured[0].SofaRWRootDir)
 
 	aliasDir := tc.roots.mountSourceDir
 	tc.roots.clearContainerMountSources()
@@ -148,36 +156,54 @@ func TestQC275NerdctlStagedMountLayoutFitsAndReachesLauncher(t *testing.T) {
 	assert.ErrorIs(t, statErr, os.ErrNotExist, "epoch cleanup must remove the short mount-source symlink directory")
 }
 
-func assertQC275MountsMatchLegacyIsolation(t *testing.T, tc *qc275NerdctlCase) {
+func assertQC275DualRootMountIsolation(t *testing.T, tc *qc275NerdctlCase) {
 	t.Helper()
-	legacySpec := newNodeContainerSpec(tc.legacy, tc.workHarness, tc.qcHarness, tc.legacy.PluginSocketDir, false, "", "")
 	stagedSpec := newNodeContainerSpec(tc.staged, tc.workHarness, tc.qcHarness, tc.staged.PluginSocketDir, false, "", "")
-	legacyDescriptors, err := sandboxruntime.NodeContainerMountDescriptors(legacySpec, "")
-	require.NoError(t, err)
 	stagedDescriptors, err := sandboxruntime.NodeContainerMountDescriptors(stagedSpec, "")
 	require.NoError(t, err)
-	require.Len(t, stagedDescriptors, len(legacyDescriptors), "staged layout must keep the legacy mount count")
+	var sawRO, sawRW, sawHarness bool
 	aliased := 0
-	for i := range legacyDescriptors {
-		assert.Equal(t, legacyDescriptors[i].Target, stagedDescriptors[i].Target, "mount %d target", i)
-		assert.Equal(t, legacyDescriptors[i].ReadOnly, stagedDescriptors[i].ReadOnly, "mount %d isolation", i)
-		assert.Equal(t, legacyDescriptors[i].Volume, stagedDescriptors[i].Volume, "mount %d volume", i)
-		assert.Equal(t, legacyDescriptors[i].VolumeName, stagedDescriptors[i].VolumeName, "mount %d volume name", i)
-		target := legacyDescriptors[i].Target
-		if strings.HasPrefix(target, "/workspace") || strings.HasPrefix(target, "/.sofa/harness/") {
+	for i, descriptor := range stagedDescriptors {
+		target := descriptor.Target
+		for _, legacy := range []string{
+			"/.sofa/bundle", "/.sofa/imports", "/.sofa/artifacts", "/.sofa/skills",
+			"/.sofa/tools", "/.sofa/session-store", "/.sofa/tool-ipc", "/.sofa/plugin",
+			"/.sofa/qc-repros", "/.sofa/prev_epoch", "/.sofa/harness/work", "/.sofa/harness/qc",
+		} {
+			assert.NotEqual(t, legacy, target, "dual-root layout must not mount legacy target %s", legacy)
+		}
+		switch target {
+		case sandboxruntime.ContainerSofaRORoot:
+			sawRO = true
+			assert.True(t, descriptor.ReadOnly)
+		case sandboxruntime.ContainerSofaRWRoot:
+			sawRW = true
+			assert.False(t, descriptor.ReadOnly)
+		case sandboxruntime.ContainerHarnessSlotDir(0), sandboxruntime.ContainerHarnessSlotDir(1):
+			sawHarness = true
+			assert.True(t, descriptor.ReadOnly)
+		}
+		if strings.HasPrefix(target, "/workspace") {
 			continue
 		}
-		assert.True(t, strings.HasPrefix(stagedDescriptors[i].Source, tc.roots.mountSourceDir+string(filepath.Separator)),
-			"target %s must bind through a short staged alias, got %q", target, stagedDescriptors[i].Source)
-		resolved, evalErr := filepath.EvalSymlinks(stagedDescriptors[i].Source)
-		require.NoError(t, evalErr, "mount %d source %q", i, stagedDescriptors[i].Source)
-		assert.True(t, strings.HasPrefix(resolved, tc.roots.sofaRORoot+string(filepath.Separator)) ||
-			strings.HasPrefix(resolved, tc.roots.sofaRWRoot+string(filepath.Separator)) ||
-			resolved == tc.roots.sofaRORoot || resolved == tc.roots.sofaRWRoot,
-			"mount %d alias %q resolved outside staged dual roots: %q", i, stagedDescriptors[i].Source, resolved)
-		aliased++
+		if strings.HasPrefix(target, sandboxruntime.ContainerHarnessDir+"/") {
+			assert.Contains(t, []string{filepath.Clean(tc.workHarness), filepath.Clean(tc.qcHarness)}, filepath.Clean(descriptor.Source))
+			continue
+		}
+		if strings.HasPrefix(target, sandboxruntime.ContainerSofaRORoot) || strings.HasPrefix(target, sandboxruntime.ContainerSofaRWRoot) {
+			resolved, evalErr := filepath.EvalSymlinks(descriptor.Source)
+			require.NoError(t, evalErr, "mount %d source %q", i, descriptor.Source)
+			assert.True(t, strings.HasPrefix(resolved, tc.roots.sofaRORoot+string(filepath.Separator)) ||
+				strings.HasPrefix(resolved, tc.roots.sofaRWRoot+string(filepath.Separator)) ||
+				resolved == tc.roots.sofaRORoot || resolved == tc.roots.sofaRWRoot,
+				"mount %d source %q resolved outside staged dual roots: %q", i, descriptor.Source, resolved)
+			aliased++
+		}
 	}
-	assert.GreaterOrEqual(t, aliased, 10, "system and consolidated role mounts must bind through the short staged aliases")
+	assert.True(t, sawRO, "dual-root layout must mount /.sofa/ro read-only")
+	assert.True(t, sawRW, "dual-root layout must mount /.sofa/rw read-write")
+	assert.True(t, sawHarness, "dual-root layout must mount deduplicated harness slots")
+	assert.GreaterOrEqual(t, aliased, 2, "both dual-root mounts must bind through short staged aliases")
 }
 
 func assertQC275ShortMountAliasesResolve(t *testing.T, tc *qc275NerdctlCase) {
@@ -266,7 +292,7 @@ func assertQC275ContainerQCSkillsRoot(t *testing.T) {
 	params := st.qcRoundParams(nil, "", qcRoundConvergence{})
 	wantSkillsRoot := filepath.Join(roots.sofaRORoot, "skills", sandboxruntime.NodeQCRole)
 	require.Equal(t, wantSkillsRoot, params.QCSkillsRoot)
-	require.Equal(t, sandboxruntime.ContainerSkillsDir+"/"+sandboxruntime.NodeQCRole, params.ContainerSkillsRoot)
+	require.Equal(t, sandboxruntime.ContainerROSkillsDir+"/"+sandboxruntime.NodeQCRole, params.ContainerSkillsRoot)
 	qc := &workerspec.QCConfig{SkillDirectories: []string{"config/skills"}, DisabledSkills: []string{"alpha"}}
 	skills, err := prepareQCRoundSkills(req, params, qc, cfg.qcSandbox)
 	require.NoError(t, err)
@@ -489,11 +515,13 @@ func assertQC275PluginSocketTransport(t *testing.T, hostOS, runtimeName string, 
 	spec := newNodeContainerSpec(params, t.TempDir(), t.TempDir(), params.PluginSocketDir, wantTCP, "", "")
 	descriptors, err := sandboxruntime.NodeContainerMountDescriptors(spec, "")
 	require.NoError(t, err)
-	hasPluginMount := false
+	hasRWRoot := false
 	for _, descriptor := range descriptors {
-		if descriptor.Target == "/.sofa/plugin" {
-			hasPluginMount = true
+		assert.NotEqual(t, "/.sofa/plugin", descriptor.Target, "dual-root layout must not mount the legacy plugin directory")
+		if descriptor.Target == sandboxruntime.ContainerSofaRWRoot {
+			hasRWRoot = true
+			assert.False(t, descriptor.ReadOnly)
 		}
 	}
-	assert.Equal(t, wantMount, hasPluginMount)
+	assert.True(t, hasRWRoot, "dual-root layout must always mount /.sofa/rw")
 }
