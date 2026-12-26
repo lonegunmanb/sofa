@@ -53,7 +53,6 @@ func TestIssue182AdversarialFrozenQCPrompts(t *testing.T) {
 					assertIssue182FrozenDiscipline(t, prompt.text)
 					lead := issue182FrozenLead(prompt.text)
 					if tc.lockedFile != "" {
-						t.Skip("PENDING_IMPL: require execution of the attached locked repro for its blocker")
 						assertIssue182LockedExecution(t, lead)
 					}
 					if !tc.hasStatic {
@@ -63,7 +62,6 @@ func TestIssue182AdversarialFrozenQCPrompts(t *testing.T) {
 						require.Regexp(t, issue182LegacyReproOnly, lead,
 							"the pre-fix prompt limits verification to locked repros even for blockers without files")
 					}
-					t.Skip("PENDING_IMPL: verify a blocker without a repro_file using its repair_hint and resolve it if satisfied")
 					assertIssue182HintClosure(t, prompt.text, lead)
 				})
 			}
