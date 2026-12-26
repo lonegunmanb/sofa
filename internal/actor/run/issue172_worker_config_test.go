@@ -115,7 +115,6 @@ func requireIssue172DispatchedConfig(t *testing.T, cfg *run.WorkerConfigSummary)
 	if cfg.Source == "plan" && cfg.Model == "gpt-5" {
 		require.Equal(t, "harness.copilot", cfg.Harness.Address)
 		require.Equal(t, "model_provider.original", cfg.ModelProvider.Address)
-		t.Skip("PENDING_IMPL: running diverged node projects the submitted worker config with source dispatch")
 	}
 	require.Equal(t, "dispatch", cfg.Source)
 	require.Equal(t, "gpt-5.4", cfg.Model)

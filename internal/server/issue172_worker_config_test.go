@@ -92,7 +92,6 @@ model_provider "alt" {
 				got := read.get(t, srv, child, run.StatusPending)
 				if got != nil && got.Model == plan.model {
 					requireIssue172Config(t, got, plan)
-					t.Skip("PENDING_IMPL: pending diverged node projects all five effective HCL overrides with source plan")
 				}
 				requireIssue172Config(t, got, overridden)
 			})

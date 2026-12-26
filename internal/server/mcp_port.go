@@ -167,6 +167,7 @@ func (s *Server) MCPNodeDetail(ctx context.Context, q mcpserver.NodeDetailQuery)
 			}
 		}
 	}
+	s.applyRetainedTaskWorkerConfig(ctx, summary, projection)
 	// An undispatched node has no authoritative DispatchSpec yet, so the control plane projects the
 	// compiled plan instead — the same fallback the REST node detail view uses.
 	if projection.WorkerConfig == nil && (summary.Kind == "worker" || strings.TrimSpace(summary.ParentDynamicAddr) != "") {
@@ -185,6 +186,28 @@ func (s *Server) MCPNodeDetail(ctx context.Context, q mcpserver.NodeDetailQuery)
 		}
 	}
 	return projection, nil
+}
+
+// applyRetainedTaskWorkerConfig projects the dispatched worker config carried by a retained nib
+// task when no legacy NodeActor DispatchSpec is available.
+func (s *Server) applyRetainedTaskWorkerConfig(ctx context.Context, summary *run.NodeRunSummary, projection *mcpserver.NodeProjection) {
+	if summary == nil || projection == nil || projection.WorkerConfig != nil {
+		return
+	}
+	if summary.Kind != "worker" && strings.TrimSpace(summary.ParentDynamicAddr) == "" {
+		return
+	}
+	if strings.TrimSpace(summary.TaskID) == "" || !s.nibProxy().hasClient() {
+		return
+	}
+	resp, apiErr := s.nibProxy().getTask(ctx, summary.TaskID, summary.Generation)
+	if apiErr != nil || resp == nil || !resp.Found {
+		return
+	}
+	projection.WorkerConfig = dispatchedWorkerConfigFromTask(resp)
+	if projection.WorkerProcessID == "" {
+		projection.WorkerProcessID = strings.TrimSpace(resp.ProcessID)
+	}
 }
 
 // sanitizeMCPCards strips the agent-authored widget payload from a card projection.
