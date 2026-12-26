@@ -52,3 +52,7 @@ func DetectRuntime(look func(string) (string, error)) (ContainerRuntime, error) 
 
 // FileSHA256 returns the plain hex SHA-256 of a file's bytes.
 func FileSHA256(path string) (string, error) { return nib.FileSHA256(path) }
+
+// ResolveJarPath returns the repo-local tools/tla/tla2tools.jar if present, or
+// an existing pre-baked jar referenced by TLA2TOOLS_JAR.
+func ResolveJarPath(repoRoot string) string { return nib.ResolveJarPath(repoRoot) }

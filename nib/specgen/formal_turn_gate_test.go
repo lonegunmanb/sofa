@@ -105,7 +105,7 @@ func requireSpecgenFormalPrereqs(t *testing.T) string {
 	if err != nil {
 		t.Fatalf("FindRepoRoot: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(tlcrunner.JarRelPath))); err != nil {
+	if _, err := os.Stat(tlcrunner.ResolveJarPath(root)); err != nil {
 		t.Skipf("pinned TLC jar is missing; run scripts/fetch-tla2tools first: %v", err)
 	}
 	if _, err := tlcrunner.DetectRuntime(nil); err != nil {
@@ -210,7 +210,7 @@ func specgenProofMatchesLock(root, name string, tla, cfg []byte) (int64, bool) {
 	if err != nil || lock == nil {
 		return 0, false
 	}
-	jarSHA, err := tlcrunner.FileSHA256(filepath.Join(root, filepath.FromSlash(tlcrunner.JarRelPath)))
+	jarSHA, err := tlcrunner.FileSHA256(tlcrunner.ResolveJarPath(root))
 	if err != nil || jarSHA == "" || jarSHA != lock.TLA2ToolsSHA256 {
 		return 0, false
 	}

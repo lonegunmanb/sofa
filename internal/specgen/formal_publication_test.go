@@ -64,7 +64,7 @@ func publicationProofMatchesLock(root, name string, tla, cfg []byte) (int64, boo
 	if err != nil || lock == nil {
 		return 0, false
 	}
-	jarSHA, err := tlcrunner.FileSHA256(filepath.Join(root, filepath.FromSlash(tlcrunner.JarRelPath)))
+	jarSHA, err := tlcrunner.FileSHA256(tlcrunner.ResolveJarPath(root))
 	if err != nil || jarSHA == "" || jarSHA != lock.TLA2ToolsSHA256 {
 		return 0, false
 	}

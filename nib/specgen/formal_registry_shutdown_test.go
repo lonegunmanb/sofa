@@ -133,6 +133,7 @@ func TestFormalRegistryShutdown_NegativeControlPrerequisiteErrors(t *testing.T) 
 	root := t.TempDir()
 	t.Setenv(rootEnv, root)
 	t.Setenv(tlcrunner.RuntimeEnv, "java")
+	t.Setenv("TLA2TOOLS_JAR", "")
 	t.Setenv("PATH", t.TempDir())
 	requireFailure := func(message string) {
 		t.Helper()

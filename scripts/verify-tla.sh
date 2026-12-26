@@ -75,7 +75,9 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-if [ ! -f "tools/tla/tla2tools.jar" ]; then
+if [ -n "${TLA2TOOLS_JAR:-}" ] && [ -f "${TLA2TOOLS_JAR}" ]; then
+  : # Use pre-baked TLC jar from TLA2TOOLS_JAR (e.g. /usr/local/share/tla/tla2tools.jar).
+elif [ ! -f "tools/tla/tla2tools.jar" ]; then
   echo "Pinned TLC jar missing; fetching it now" >&2
   # Invoke through bash so the gate never depends on the helper's executable bit.
   bash "${repo_root}/scripts/fetch-tla2tools.sh"

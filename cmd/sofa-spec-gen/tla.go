@@ -197,7 +197,7 @@ func verifyModels(root, outDir string, models []tlcrunner.ModelArtifact, opts tl
 			}
 		}
 	}
-	jarRel := filepath.Join(root, filepath.FromSlash(tlcrunner.JarRelPath))
+	jarRel := tlcrunner.ResolveJarPath(root)
 	jarSHA, err := tlcrunner.FileSHA256(jarRel)
 	if err != nil {
 		return fmt.Errorf("hash %s (run scripts/fetch-tla2tools): %w", tlcrunner.JarRelPath, err)

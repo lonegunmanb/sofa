@@ -213,6 +213,25 @@ type Result struct {
 	Duration       time.Duration
 }
 
+// ResolveJarPath returns the pinned tla2tools.jar path: the repo-local
+// tools/tla/tla2tools.jar is preferred when present; otherwise an existing
+// file referenced by TLA2TOOLS_JAR (for example pre-baked in a sandbox image)
+// is used.
+func ResolveJarPath(repoRoot string) string {
+	local := filepath.Join(repoRoot, filepath.FromSlash(JarRelPath))
+	if _, err := os.Stat(local); err == nil {
+		return local
+	}
+	if envJar := strings.TrimSpace(os.Getenv("TLA2TOOLS_JAR")); envJar != "" {
+		clean := filepath.Clean(envJar)
+		//nolint:gosec // TLA2TOOLS_JAR is an explicit operator/image path for the pinned TLC jar.
+		if _, err := os.Stat(clean); err == nil {
+			return clean
+		}
+	}
+	return local
+}
+
 // Verify runs tlc2.TLC for one generated model. A non-zero TLC exit code is
 // reported through Result.ExitCode with a nil error so callers can distinguish
 // "the model is wrong" from "the runner is broken".
@@ -222,7 +241,7 @@ func (r *Runner) Verify(ctx context.Context, model ModelArtifact) (Result, error
 	if r.RepoRoot == "" {
 		return res, errors.New("tlcrunner: Runner.RepoRoot is empty")
 	}
-	jar := filepath.Join(r.RepoRoot, filepath.FromSlash(JarRelPath))
+	jar := ResolveJarPath(r.RepoRoot)
 	if _, err := os.Stat(jar); err != nil {
 		return res, fmt.Errorf("tlcrunner: pinned jar %s is missing (run scripts/fetch-tla2tools): %w", JarRelPath, err)
 	}

@@ -27,7 +27,7 @@ func requireFormalPrereqs(t *testing.T) string {
 	if err != nil {
 		t.Fatalf("FindRepoRoot: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(tlcrunner.JarRelPath))); err != nil {
+	if _, err := os.Stat(tlcrunner.ResolveJarPath(root)); err != nil {
 		t.Skipf("pinned TLC jar is missing; run scripts/fetch-tla2tools first: %v", err)
 	}
 	if _, err := tlcrunner.DetectRuntime(nil); err != nil {

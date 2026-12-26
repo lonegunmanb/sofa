@@ -33,7 +33,7 @@ func requireWorkerStateFormalPrereqs(t *testing.T) string {
 // must never report a green result without actually checking the model.
 func requireWorkerStateFormalPrereqsAt(t *testing.T, root string) {
 	t.Helper()
-	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(tlcrunner.JarRelPath))); err != nil {
+	if _, err := os.Stat(tlcrunner.ResolveJarPath(root)); err != nil {
 		t.Fatalf("pinned TLC jar is missing; run scripts/fetch-tla2tools first: %v", err)
 	}
 	if _, err := tlcrunner.DetectRuntime(nil); err != nil {
@@ -137,6 +137,9 @@ func TestFormalWorkerState_PrerequisiteFailuresAreFatal(t *testing.T) {
 		t.Helper()
 		cmd := exec.CommandContext(t.Context(), binary, "-test.run=^TestFormalWorkerState_PrerequisiteFailuresAreFatal$")
 		cmd.Env = append(os.Environ(), modeEnv+"="+mode)
+		if mode == "missing_jar" {
+			cmd.Env = append(cmd.Env, "TLA2TOOLS_JAR=")
+		}
 		output, runErr := cmd.CombinedOutput()
 		return string(output), runErr
 	}
