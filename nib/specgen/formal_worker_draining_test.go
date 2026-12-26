@@ -18,7 +18,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/tlcrunner"
 )
 
-func TestFormalWorkerDraining_ReserveWhileDraining(t *testing.T) {
+func TestFormalWorkerDraining_NegativeControlReserveWhileDraining(t *testing.T) {
 	root, model, cfg := stage16RenderWorkerModel(t)
 	mutant := stage16MutateWorkerAction(t, model, "OnBeginReserve", `state.active_count + 1`, func(branch string) string {
 		guard := regexp.MustCompile(`~\(state\.draining\)|~state\.draining|\(state\.draining = FALSE\)`)
@@ -29,7 +29,7 @@ func TestFormalWorkerDraining_ReserveWhileDraining(t *testing.T) {
 	stage16RequireWorkerViolation(t, cfg, result, "Inv_NoNewReserveWhileDraining", "OnBeginReserve")
 }
 
-func TestFormalWorkerDraining_ShutdownAbortsRunningSlot(t *testing.T) {
+func TestFormalWorkerDraining_NegativeControlShutdownAbortsRunningSlot(t *testing.T) {
 	root, model, cfg := stage16RenderWorkerModel(t)
 	mutant := stage16MutateWorkerAction(t, model, "OnBeginShutdown", "!.draining = TRUE", func(branch string) string {
 		const stateWrite = `state' = CanonicalizeState([state EXCEPT `

@@ -10,7 +10,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/specgen"
 )
 
-const taskWorkerFormalStateBudget = 400000
+const taskWorkerFormalStateBudget = 200000
 
 func renderTaskWorkerFormalModel(t *testing.T) ([]byte, []byte) {
 	t.Helper()
@@ -162,7 +162,7 @@ func TestFormalTaskWorkerCluster_DrainingMigrationNegativeControl(t *testing.T) 
 		t.Fatalf("baseline TaskWorkerCluster trigger failed (exit=%d):\n%s", result.ExitCode, combined)
 	}
 	if !strings.Contains(string(tla), "worker_draining") {
-		t.Skip("pending implementation in next worker")
+		t.Fatalf("TaskWorkerCluster model is missing worker_draining support")
 	}
 	const stage16Budget = 200000
 	if result.DistinctStates < 1 || result.DistinctStates > stage16Budget {
@@ -171,9 +171,103 @@ func TestFormalTaskWorkerCluster_DrainingMigrationNegativeControl(t *testing.T) 
 	t.Run("busy_drain_checkpoint_pause_release", func(t *testing.T) {
 		testTaskWorkerDrainWitness(t, root, string(tla))
 	})
+	t.Run("reserved_start_before_execution_settles", func(t *testing.T) {
+		testTaskWorkerReservedStartWitness(t, root, string(tla))
+	})
 	t.Run("in_flight_start_after_drain_entry", func(t *testing.T) {
 		testTaskWorkerDrainMutant(t, root, string(tla), cfg)
 	})
+}
+
+// QC-004 regression: the cancel-vs-completion interleaving must stay reachable
+// through the unmodified production actions while completion is still in flight.
+func TestFormalTaskWorkerCluster_CancelWithCompletionInFlightReachable(t *testing.T) {
+	root := requireSpecgenFormalPrereqs(t)
+	tla, _ := renderTaskWorkerFormalModel(t)
+	const witness = "Stage16CancelWithCompletionInFlight"
+	end := strings.LastIndex(string(tla), "====")
+	if end < 0 {
+		t.Fatal("missing TaskWorkerCluster module terminator")
+	}
+	module := injectTaskWorkerInvariant(t,
+		string(tla)[:end]+taskWorkerCancelCompletionWitnessSchedule+string(tla)[end:], witness, `
+        /\ stage16CancelStep = 9
+        /\ task_status = "CANCELED"
+        /\ terminal_status = "CANCELED"
+        /\ CompleteTaskPkt("a1") \in rpc_inflight`)
+	cfg := []byte("SPECIFICATION Stage16CancelSpec\nINVARIANTS\n  TypeOK\n  " + witness + "\nCHECK_DEADLOCK FALSE\n")
+	result := runSpecgenFormalModel(t, root, "TaskWorkerCluster", module, cfg)
+	trace := taskWorkerDrainTrace(t, result.ExitCode, result.Stdout+result.Stderr, witness)
+	for _, want := range []string{`task_status = "CANCELED"`, `terminal_status = "CANCELED"`, `op |-> "CompleteTask"`} {
+		if !strings.Contains(trace, want) {
+			t.Fatalf("cancel-vs-completion witness trace is missing %q:\n%s", want, trace)
+		}
+	}
+}
+
+const taskWorkerCancelCompletionWitnessSchedule = `
+VARIABLE stage16CancelStep
+Stage16CancelInit == Init /\ stage16CancelStep = 0
+Stage16CancelNext ==
+    \/ /\ stage16CancelStep = 0 /\ TaskBindAndDispatch("p1") /\ stage16CancelStep' = 1
+    \/ /\ stage16CancelStep = 1 /\ WorkerAcceptStartTask("a1", "p1") /\ stage16CancelStep' = 2
+    \/ /\ stage16CancelStep = 2 /\ WorkerEmitStartExecution("a1", "p1") /\ stage16CancelStep' = 3
+    \/ /\ stage16CancelStep = 3 /\ TaskHandleStartExecution("a1") /\ stage16CancelStep' = 4
+    \/ /\ stage16CancelStep = 4 /\ ControllerRequestGracefulPause /\ stage16CancelStep' = 5
+    \/ /\ stage16CancelStep = 5 /\ WorkerEmitComplete("a1", "p1") /\ stage16CancelStep' = 6
+    \/ /\ stage16CancelStep = 6 /\ TaskRequestPauseImmediate /\ stage16CancelStep' = 7
+    \/ /\ stage16CancelStep = 7 /\ CancelStart /\ stage16CancelStep' = 8
+    \/ /\ stage16CancelStep = 8 /\ CancelBindCommit /\ stage16CancelStep' = 9
+Stage16CancelSpec == Stage16CancelInit /\ [][Stage16CancelNext]_<<vars, stage16CancelStep>>
+`
+
+// QC-005 regression: drain entry after a pre-execution reservation must retain
+// that slot and allow it to settle to zero active reservations.
+const taskWorkerReservedStartWitnessSchedule = `
+VARIABLE stage16ReserveStep
+Stage16ReserveInit == Init /\ stage16ReserveStep = 0
+Stage16ReserveNext ==
+    \/ /\ stage16ReserveStep = 0 /\ TaskBindAndDispatch("p1") /\ stage16ReserveStep' = 1
+    \/ /\ stage16ReserveStep = 1 /\ WorkerAcceptStartTask("a1", "p1") /\ stage16ReserveStep' = 2
+    \/ /\ stage16ReserveStep = 2 /\ WorkerBeginShutdown
+       /\ worker_draining'
+       /\ drain_entry_reservation' = [attempt |-> "a1", proc |-> "p1"]
+       /\ Cardinality(worker_active') = 1
+       /\ stage16ReserveStep' = 3
+    \/ /\ stage16ReserveStep = 3 /\ WorkerEmitStartExecution("a1", "p1") /\ stage16ReserveStep' = 4
+    \/ /\ stage16ReserveStep = 4 /\ TaskHandleStartExecution("a1") /\ stage16ReserveStep' = 5
+    \/ /\ stage16ReserveStep = 5 /\ WorkerEmitComplete("a1", "p1") /\ stage16ReserveStep' = 6
+    \/ /\ stage16ReserveStep = 6 /\ TaskHandleComplete("a1") /\ stage16ReserveStep' = 7
+    \/ /\ stage16ReserveStep = 7 /\ TaskConfirmRelease("a1") /\ stage16ReserveStep' = 8
+Stage16ReserveSpec == Stage16ReserveInit /\ [][Stage16ReserveNext]_<<vars, stage16ReserveStep>>
+`
+
+func testTaskWorkerReservedStartWitness(t *testing.T, root, model string) {
+	t.Helper()
+	const witness = "Stage16ReservedStartDrained"
+	end := strings.LastIndex(model, "====")
+	if end < 0 {
+		t.Fatal("missing TaskWorkerCluster module terminator")
+	}
+	module := injectTaskWorkerInvariant(t,
+		model[:end]+taskWorkerReservedStartWitnessSchedule+model[end:], witness, `
+        /\ stage16ReserveStep = 8
+        /\ worker_draining
+        /\ drain_entry_reservation = [attempt |-> "a1", proc |-> "p1"]
+        /\ worker_active = {}
+        /\ task_status = "SUCCEEDED"
+        /\ terminal_status = "SUCCEEDED"
+        /\ pending_releases = {}
+        /\ active_attempt = NONE
+        /\ harnessAlive = FALSE`)
+	cfg := []byte("SPECIFICATION Stage16ReserveSpec\nINVARIANTS\n  TypeOK\n  " + witness + "\nCHECK_DEADLOCK FALSE\n")
+	result := runSpecgenFormalModel(t, root, "TaskWorkerCluster", module, cfg)
+	trace := taskWorkerDrainTrace(t, result.ExitCode, result.Stdout+result.Stderr, witness)
+	for _, want := range []string{`worker_draining = TRUE`, `task_status = "SUCCEEDED"`, `worker_active = {}`} {
+		if !strings.Contains(trace, want) {
+			t.Fatalf("reserved-start drain witness trace is missing %q:\n%s", want, trace)
+		}
+	}
 }
 
 // The witness schedules original actions and constrains their inputs. The

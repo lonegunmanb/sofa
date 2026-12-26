@@ -303,6 +303,9 @@ func (s *Server) handleResumeTask(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusConflict, "RESUME_REJECTED", reasonOrDefault(resp.Reason, "resume rejected"))
 		return
 	}
+	if req.Source != task.PauseSourceEvacuation && s.cfg.Dispatcher != nil {
+		s.cfg.Dispatcher.ClearEvacuationIntent(r.Context(), req.TaskID)
+	}
 	s.recordResumeCommit(&req)
 	s.completeResumeAcceptance(w, r, &req, resp.Status)
 }

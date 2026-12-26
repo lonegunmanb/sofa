@@ -193,8 +193,8 @@
       ],
       "tla_file": "verification/tla/generated/TaskWorkerCluster.tla",
       "cfg_file": "verification/tla/generated/TaskWorkerCluster.cfg",
-      "artifact_sha256": "39ecf903bb970bd2f022a34907c00ef5c4518a2250039b39949c98e86bb3e198",
-      "distinct_states": 352149
+      "artifact_sha256": "8c6dc4b018933610c88cd69acd1c2124060ecef902306e65a7625670769d4e4a",
+      "distinct_states": 137837
     },
     "TurnGate": {
       "kind": "single",

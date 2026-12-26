@@ -165,6 +165,9 @@ func (s *Server) wireDispatcher() {
 	if d.Workers == nil {
 		d.Workers = s.cfg.Workers
 	}
+	if d.BlobStore == nil {
+		d.BlobStore = s.cfg.BlobStore
+	}
 	if d.Clock == nil {
 		d.Clock = s.cfg.Clock
 	}

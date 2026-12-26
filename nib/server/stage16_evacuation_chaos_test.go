@@ -118,7 +118,7 @@ func (f *stage16MigrationRig) newServer(t *testing.T) (*server.Server, *server.D
 	t.Helper()
 	disp := &server.Dispatcher{Clock: f.clock.Now, Interval: 10 * time.Millisecond}
 	srv := newTestServer(t, server.Config{Tasks: f.router, Registry: f.regActor, Workers: f.invoker,
-		AppAPIToken: stage15WorkerToken, Dispatcher: disp, Clock: f.clock.Now})
+		BlobStore: f.store, AppAPIToken: stage15WorkerToken, Dispatcher: disp, Clock: f.clock.Now})
 	t.Cleanup(func() { require.NoError(t, srv.Stop(context.Background())) })
 	return srv, disp
 }

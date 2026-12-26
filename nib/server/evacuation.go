@@ -504,24 +504,157 @@ func (c *EvacuationCoordinator) handleShutdownCompleted(ctx context.Context, eve
 	if err != nil {
 		return true, err
 	}
+	if archiveResp != nil && archiveResp.Reason == registry.ArchiveRejectedActiveSlots {
+		// An acknowledged shutdown request may have been accepted by a previous
+		// server instance whose in-flight pause handoff never finished. Rebuild
+		// the pending handoff from durable state and drive evacuation pause.
+		if err := c.recoverPendingHandoff(ctx, processID, event.ActiveTasks); err != nil {
+			return true, err
+		}
+		archiveResp, err = c.registry.ArchiveShutdownWorker(ctx, &registry.ArchiveShutdownWorkerReq{ProcessID: processID})
+		if err != nil {
+			return true, err
+		}
+	}
 	if archiveResp != nil && (archiveResp.Reason == registry.ArchiveRejectedActiveSlots ||
 		archiveResp.Reason == registry.ArchiveRejectedNotShuttingDown) {
 		return true, nil
 	}
-	latches, err := c.registry.GetAutoResumeBlocked(ctx, &registry.GetAutoResumeBlockedReq{})
+	blocked, err := c.autoResumeBlocked(ctx)
 	if err != nil {
 		return true, err
 	}
-	if latches != nil && (latches.Blocked || latches.EmergencyStop) {
+	if blocked {
 		c.clearProcess(processID)
 		return false, nil
 	}
 	refs := c.collectCompletionRefs(processID, event.ActiveTasks)
-	if err := c.resumeEvacuatedTasks(ctx, processID, refs); err != nil {
+	blocked, err = c.resumeEvacuatedTasks(ctx, processID, refs)
+	if err != nil {
 		return true, err
+	}
+	if blocked {
+		c.clearProcess(processID)
+		return false, nil
 	}
 	c.clearProcess(processID)
 	return false, nil
+}
+
+func (c *EvacuationCoordinator) autoResumeBlocked(ctx context.Context) (bool, error) {
+	latches, err := c.registry.GetAutoResumeBlocked(ctx, &registry.GetAutoResumeBlockedReq{})
+	if err != nil {
+		return false, err
+	}
+	return latches != nil && (latches.Blocked || latches.EmergencyStop), nil
+}
+
+func (c *EvacuationCoordinator) recoverPendingHandoff(ctx context.Context, processID string, activeTasks []registry.ShutdownTaskRef) error {
+	refs := c.collectCompletionRefs(processID, activeTasks)
+	view, err := c.registry.ListProcesses(ctx, &registry.ListProcessesReq{})
+	if err != nil {
+		return err
+	}
+	durableRefs, _ := mergeShutdownRequestRefs(registry.WorkerShutdownEvent{
+		ProcessID:   processID,
+		ActiveTasks: activeTasks,
+	}, view)
+	refs = mergeTaskRefs(refs, durableRefs)
+	for _, ref := range refs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := c.pauseRecoveredTask(ctx, processID, ref); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func mergeTaskRefs(groups ...[]registry.ShutdownTaskRef) []registry.ShutdownTaskRef {
+	merged := make(map[string]registry.ShutdownTaskRef)
+	for _, group := range groups {
+		for _, ref := range group {
+			taskID := strings.TrimSpace(ref.TaskID)
+			if taskID == "" {
+				continue
+			}
+			ref.TaskID = taskID
+			existing, ok := merged[taskID]
+			if !ok || ref.Generation > existing.Generation {
+				if ok {
+					ref = mergeTaskRefFields(ref, existing)
+				}
+				merged[taskID] = ref
+				continue
+			}
+			merged[taskID] = mergeTaskRefFields(existing, ref)
+		}
+	}
+	refs := make([]registry.ShutdownTaskRef, 0, len(merged))
+	for _, ref := range merged {
+		refs = append(refs, ref)
+	}
+	sort.Slice(refs, func(i, j int) bool { return refs[i].TaskID < refs[j].TaskID })
+	return refs
+}
+
+func mergeTaskRefFields(primary, secondary registry.ShutdownTaskRef) registry.ShutdownTaskRef {
+	if primary.Generation == 0 {
+		primary.Generation = secondary.Generation
+	}
+	if primary.Attempt == 0 {
+		primary.Attempt = secondary.Attempt
+	}
+	if primary.LeaseID == "" {
+		primary.LeaseID = secondary.LeaseID
+	}
+	if primary.LeaseKey == "" {
+		primary.LeaseKey = secondary.LeaseKey
+	}
+	return primary
+}
+
+func (c *EvacuationCoordinator) pauseRecoveredTask(ctx context.Context, processID string, ref registry.ShutdownTaskRef) error {
+	resp, err := c.tasks.GetTask(ctx, &task.GetTaskReq{TaskID: ref.TaskID, Generation: ref.Generation})
+	if err != nil {
+		return err
+	}
+	if resp == nil || !resp.Found {
+		return nil
+	}
+	if ref.Generation != 0 && resp.Generation != ref.Generation {
+		return nil
+	}
+	if resp.Status.IsTerminal() {
+		return nil
+	}
+	if strings.TrimSpace(resp.ProcessID) != processID {
+		return nil
+	}
+	if resp.ManualPaused || resp.EstopGeneration > 0 {
+		return nil
+	}
+	if resp.PauseSource != "" && resp.PauseSource != task.PauseSourceEvacuation {
+		return nil
+	}
+	switch resp.Status {
+	case model.TaskStatusLaunching, model.TaskStatusRunning:
+	case model.TaskStatusPausing:
+		if resp.PauseSource != task.PauseSourceEvacuation {
+			return nil
+		}
+	default:
+		return nil
+	}
+	_, err = c.tasks.PauseTask(ctx, &task.PauseTaskReq{
+		TaskID:            ref.TaskID,
+		Generation:        resp.Generation,
+		Source:            task.PauseSourceEvacuation,
+		ExpectedProcessID: processID,
+		Reason:            "worker graceful shutdown evacuation recovery",
+	})
+	return err
 }
 
 func (c *EvacuationCoordinator) collectCompletionRefs(processID string, activeTasks []registry.ShutdownTaskRef) []registry.ShutdownTaskRef {
@@ -550,15 +683,22 @@ func (c *EvacuationCoordinator) collectCompletionRefs(processID string, activeTa
 	return refs
 }
 
-func (c *EvacuationCoordinator) resumeEvacuatedTasks(ctx context.Context, processID string, refs []registry.ShutdownTaskRef) error {
+func (c *EvacuationCoordinator) resumeEvacuatedTasks(ctx context.Context, processID string, refs []registry.ShutdownTaskRef) (bool, error) {
 	pending := false
 	for _, ref := range refs {
 		if err := ctx.Err(); err != nil {
-			return err
+			return false, err
 		}
 		resp, err := c.tasks.GetTask(ctx, &task.GetTaskReq{TaskID: ref.TaskID, Generation: ref.Generation})
 		if err != nil {
-			return err
+			return false, err
+		}
+		if isQueuedResumedEvacuation(resp, ref) {
+			blocked, err := c.admitQueuedEvacuation(ctx, ref, resp)
+			if err != nil || blocked {
+				return blocked, err
+			}
+			continue
 		}
 		generation, disposition := classifyEvacuationTask(resp, processID, ref.Generation)
 		switch disposition {
@@ -568,6 +708,16 @@ func (c *EvacuationCoordinator) resumeEvacuatedTasks(ctx context.Context, proces
 			pending = true
 			continue
 		}
+		// Re-check the operator pause latch after the task lookup so a latch
+		// committed between the initial completion admission check and resume
+		// fences replacement dispatch.
+		blocked, err := c.autoResumeBlocked(ctx)
+		if err != nil {
+			return false, err
+		}
+		if blocked {
+			return true, nil
+		}
 		resumed, err := c.tasks.ResumeTask(ctx, &task.ResumeTaskReq{
 			TaskID:              ref.TaskID,
 			Generation:          generation,
@@ -576,20 +726,88 @@ func (c *EvacuationCoordinator) resumeEvacuatedTasks(ctx context.Context, proces
 			ResumedAt:           c.now(),
 		})
 		if err != nil {
-			return err
+			return false, err
 		}
 		if resumed == nil || !resumed.Accepted {
 			continue
 		}
-		if c.dispatcher != nil {
-			c.dispatcher.TrackTask(ref.TaskID, generation)
-			c.dispatcher.Wake()
+		if err := c.trackEvacuationResume(ctx, ref.TaskID, generation, resp.Attempt+1); err != nil {
+			return false, err
 		}
 	}
 	if pending {
-		return errEvacuationPausing
+		return false, errEvacuationPausing
 	}
+	return false, nil
+}
+
+func (c *EvacuationCoordinator) admitQueuedEvacuation(
+	ctx context.Context,
+	ref registry.ShutdownTaskRef,
+	resp *task.GetTaskResp,
+) (bool, error) {
+	blocked, err := c.autoResumeBlocked(ctx)
+	if err != nil {
+		return false, err
+	}
+	if blocked {
+		return true, nil
+	}
+	if c.dispatcher == nil {
+		return false, nil
+	}
+	if err := c.dispatcher.RecordEvacuationIntent(ctx, ref.TaskID, resp.Generation, resp.Attempt); err != nil {
+		return false, err
+	}
+	c.dispatcher.TrackResumedTask(ref.TaskID, resp.Generation)
+	return false, nil
+}
+
+func (c *EvacuationCoordinator) trackEvacuationResume(
+	ctx context.Context,
+	taskID string,
+	generation, attempt uint64,
+) error {
+	if c.dispatcher == nil {
+		return nil
+	}
+	if err := c.dispatcher.RecordEvacuationIntent(ctx, taskID, generation, attempt); err != nil {
+		return err
+	}
+	c.dispatcher.TrackResumedTask(taskID, generation)
 	return nil
+}
+
+// isQueuedResumedEvacuation recognizes a TaskActor whose evacuation ResumeTask
+// committed but whose RPC reply was lost, leaving the task QUEUED at the
+// expected next attempt. Completion replay can then idempotently register the
+// queued attempt with the dispatcher without resuming unrelated work.
+func isQueuedResumedEvacuation(resp *task.GetTaskResp, ref registry.ShutdownTaskRef) bool {
+	if resp == nil || !resp.Found {
+		return false
+	}
+	if resp.Status != model.TaskStatusQueued {
+		return false
+	}
+	if resp.Generation == 0 || resp.Generation != ref.Generation {
+		return false
+	}
+	if resp.Attempt == 0 {
+		return false
+	}
+	if ref.Attempt != 0 && resp.Attempt != ref.Attempt+1 {
+		return false
+	}
+	if resp.PauseSource != "" || resp.EvacuationProcessID != "" {
+		return false
+	}
+	if resp.ManualPaused || resp.EstopGeneration > 0 {
+		return false
+	}
+	if resp.LeaseID != "" || resp.LeaseKey != "" {
+		return false
+	}
+	return strings.TrimSpace(resp.ProcessID) == ""
 }
 
 type evacuationTaskDisposition int

@@ -33,6 +33,7 @@ internal/actor/run/node_control_plane_client.go RemoteNodeControlPlane.WithDomai
 internal/actor/run/node_control_plane_client.go RemoteNodeControlPlane.refDomain # Stage-2 sofa runtime/API surface retained for tests and embedded callers
 internal/actor/run/node_control_plane_client.go cloneCheckpointRecords # Stage-2 sofa runtime/API surface retained for tests and embedded callers
 internal/actor/run/node_control_plane_client.go decodeFencedResp # Stage-2 sofa runtime/API surface retained for tests and embedded callers
+internal/actor/run/node_control_plane_client.go RemoteNodeControlPlane.CompleteCheckpointWithQCRepros # Stage-2 sofa runtime/API surface retained for tests and embedded callers
 internal/actor/run/node_domain.go DomainError.Error # Stage-2 sofa runtime/API surface retained for tests and embedded callers
 internal/actor/run/node_domain.go DomainError.Unwrap # Stage-2 sofa runtime/API surface retained for tests and embedded callers
 internal/actor/run/node_domain.go NewDomainError # Stage-2 sofa runtime/API surface retained for tests and embedded callers
@@ -46,6 +47,7 @@ internal/actor/run/node_types.go NodeOutboxMessageID # Stage-2 sofa runtime/API 
 internal/actor/run/sofahooks/config_summary.go WithPromptFallbacks # Stage-2 sofa runtime/API surface retained for tests and embedded callers
 internal/actor/run/sofahooks/config_summary.go WithPromptMasks # Stage-2 sofa runtime/API surface retained for tests and embedded callers
 internal/actor/run/sofahooks/config_summary.go WithRequiredArch # Stage-2 sofa runtime/API surface retained for tests and embedded callers
+internal/actor/run/sofahooks/config_summary.go WithGrantedWritablePaths # Stage-2 sofa runtime/API surface retained for tests and embedded callers
 internal/actor/run/sofahooks/node_domain.go Hooks.BuildStartDomainPayload # Stage-2 sofa runtime/API surface retained for tests and embedded callers
 internal/actor/run/sofahooks/node_domain.go Hooks.ClassifyError # Stage-2 sofa runtime/API surface retained for tests and embedded callers
 internal/actor/run/sofahooks/node_domain.go Hooks.IsCandidateRef # Stage-2 sofa runtime/API surface retained for tests and embedded callers
@@ -141,6 +143,7 @@ internal/worker/runner/daemon_sidecar_types.go NewSidecarError # Stage-2 sofa ru
 internal/worker/runner/executor_control.go NewScrubbingNodeControlPlane # Stage-2 sofa runtime/API surface retained for tests and embedded callers
 internal/worker/runner/executor_control.go scrubbingNodeControlPlane.MarkCheckpointGatekeeperVerified # forwards optional gatekeeper marker through the redaction wrapper via runtime interface assertion
 internal/worker/runner/executor_control.go scrubbingNodeControlPlane.PostBoardMessage # Stage-2 sofa runtime/API surface retained for tests and embedded callers
+internal/worker/runner/executor_control.go scrubbingNodeControlPlane.CompleteCheckpointWithQCRepros # forwards optional checkpoint marker through the redaction wrapper via runtime interface assertion
 internal/worker/runner/executor_ctx.go TaskBlobStoreFromContext # Stage-2 sofa runtime/API surface retained for tests and embedded callers
 internal/worker/runner/executor_ctx.go WithTaskBlobStore # Stage-2 sofa runtime/API surface retained for tests and embedded callers
 internal/worker/runner/sofa_merge_executor.go NewSofaMergeExecutor # Stage-2 sofa runtime/API surface retained for tests and embedded callers
@@ -362,7 +365,6 @@ nib/sandbox/runtime/capped_buffer.go EnsureCapturedStdioBuffer # nib substrate A
 nib/sandbox/runtime/devices.go ApplyHostDeviceVisibility # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/sandbox/runtime/devices.go HostDeviceVisibilityEnv # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/sandbox/runtime/devices.go NormalizeAllocatedDevices # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
-nib/sandbox/runtime/podman.go PodmanEngine.tlsRoot # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/sandbox/runtime/test_seams.go IsolatedNestingBackingImagePath # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/sandbox/runtime/test_seams.go NodeContainerBlockingScriptBody # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/sandbox/runtime/test_seams.go NodeReapScript # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
@@ -387,14 +389,6 @@ nib/sched/device_accounter.go DeviceAccounter.Allocated # nib substrate API/help
 nib/sched/scoring.go SelectCandidate # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/sched/scoring.go betterCandidate # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/server/decision_store_file.go NewFileDecisionStore # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
-nib/server/server.go Server.Hub # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
-nib/server/server.go Server.InternalHandler # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
-nib/server/server.go Server.InternalService # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
-nib/server/server.go Server.PublicHandler # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
-nib/server/server.go Server.RelayBus # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
-nib/server/server.go Server.SetAppAPIToken # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
-nib/server/server.go Server.Start # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
-nib/server/server.go Server.StopPublic # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/session/gen/turngate/domain/manifest.go CheckPauseGate # pure TurnGate domain public API retained for downstream embedders and domain tests
 nib/session/gen/turngate/domain/manifest.go EffectiveCategory # pure TurnGate domain compatibility alias retained for downstream embedders and domain tests
 nib/session/gen/turngate/domain/manifest.go EvaluateReadOnlyEscalation # pure TurnGate domain public API retained for downstream embedders and domain tests
@@ -433,3 +427,14 @@ nib/actor/registry/domain/logic.go AdjudicateProbe # legacy outcome-only domain 
 nib/actor/registry/domain/logic.go Sweep # legacy outcome-only domain API retained for domain tests and downstream callers; production uses SweepWithProjection
 nib/actorrt/envelope.go CloneValue # codegen target for generated read-only memory-machine response detach retained for tests and downstream specs
 nib/actorrt/envelope.go cloneReflectValue # helper for CloneValue used by generated read-only response detach
+internal/cli/server_cmd.go newEmbeddedNibWorkerWithRoutes # Stage-16 embedded worker seam retained for shutdown wiring tests
+internal/cli/server_cmd.go shutdownDevServer # Stage-16 graceful-shutdown helper retained for CLI shutdown tests
+internal/worker/runner/prompt_contract.go newPromptPathLayout # prompt layout helper retained for worker runner tests
+internal/worker/runner/prompt_contract.go criticalQCReworkContract # QC rework prompt contract helper retained for worker runner tests
+internal/worker/runner/revise_triage.go projectReviseTriageIssuesForPrompt # QC triage prompt projection helper retained for worker runner tests
+internal/worker/runner/worker_runner.go formatQCNegotiationReworkPrompt # QC rework prompt formatter retained for worker runner tests
+internal/worker/runner/worker_runner.go formatQCRevisePrompt # QC revise prompt formatter retained for worker runner tests
+internal/worker/runner/worker_runner.go formatRecoveredQCPrompt # recovered QC prompt formatter retained for worker runner tests
+internal/worker/runner/worker_runner.go buildQCPrompt # QC prompt builder retained for worker runner tests
+nib/sandbox/spec/mount_budget.go NerdctlNamedVolumeMountPath # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/worker/worker.go TaskWorker.isDraining # drain-state accessor retained for worker tests and draining diagnostics

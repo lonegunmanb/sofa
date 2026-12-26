@@ -3,6 +3,7 @@ package specgen_test
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -22,7 +23,7 @@ var (
 		"worker_completed", "exec_count", "failed_pause_settled", "dispatched",
 		"dup_sent", "start_exec_emitted", "ckpt_emitted", "rpc_inflight",
 		"abortTarget", "harnessAlive", "containerAlive", "containerCleanupBlocked",
-		"estopIssued", "cancelCommitted",
+		"estopIssued", "cancelCommitted", "worker_draining", "drain_entry_reservation",
 	}
 	taskWorkerActions = []string{
 		"TaskBindAndDispatch",
@@ -56,6 +57,7 @@ var (
 		"SendWorkerAbort",
 		"TaskConfirmRelease",
 		"WorkerFinishCleanup",
+		"WorkerBeginShutdown",
 	}
 	taskWorkerForbiddenFairness = []string{
 		"CancelStart",
@@ -111,7 +113,7 @@ func taskWorkerComposeError(t *testing.T, path string) error {
 }
 
 // TestGenerateCompose_TaskWorkerClusterRendersAllActionsAndObligations covers
-// the happy path: all 31 actions, 25 lanes, and 11 cfg obligations render and
+// the happy path: all 32 actions, 27 lanes, and 12 cfg obligations render and
 // stay byte-stable across runs.
 func TestGenerateCompose_TaskWorkerClusterRendersAllActionsAndObligations(t *testing.T) {
 	t.Parallel()
@@ -163,6 +165,7 @@ func TestGenerateCompose_TaskWorkerClusterRendersAllActionsAndObligations(t *tes
 		"ClusterInv_CanceledTerminalNeverOverwritten ==",
 		"ClusterInv_EStopHarnessFirst ==",
 		"ClusterInv_EStopCleanupAfterHarness ==",
+		"ClusterInv_NoNewReserveWhileDraining ==",
 		"ClusterLive_PauseAndTerminalConverge ==",
 		"ClusterLive_CanceledWorkerEventuallyAborted ==",
 	} {
@@ -183,6 +186,7 @@ func TestGenerateCompose_TaskWorkerClusterRendersAllActionsAndObligations(t *tes
 		"  ClusterInv_CanceledTerminalNeverOverwritten\n" +
 		"  ClusterInv_EStopHarnessFirst\n" +
 		"  ClusterInv_EStopCleanupAfterHarness\n" +
+		"  ClusterInv_NoNewReserveWhileDraining\n" +
 		"PROPERTIES\n" +
 		"  ClusterLive_PauseAndTerminalConverge\n" +
 		"  ClusterLive_CanceledWorkerEventuallyAborted\n"
@@ -267,7 +271,7 @@ func assertTaskWorkerCanonicalChannelPolicy(t *testing.T, module string) {
 }
 
 // TestGenerateCompose_TaskWorkerClusterEveryActionConstrainsEveryLane reuses
-// the repository's unconstrained-variable contract over all 30 actions and
+// the repository's unconstrained-variable contract over all 32 actions and
 // enforces the three Next/assignment formatting invariants.
 func TestGenerateCompose_TaskWorkerClusterEveryActionConstrainsEveryLane(t *testing.T) {
 	t.Parallel()
@@ -937,7 +941,7 @@ func TestGenerateCompose_TaskWorkerTwoPhaseGracefulPausePreservesRunningForCheck
 		}
 		if !strings.Contains(release, `/\ a \in pending_releases`) ||
 			!strings.Contains(release, `/\ pending_releases' = pending_releases \ {a}`) ||
-			!strings.Contains(release, "rpc_inflight, cancelCommitted>>") {
+			!strings.Contains(release, "rpc_inflight, cancelCommitted, worker_draining>>") {
 			t.Fatalf("TaskConfirmRelease must drain pending_releases without waiting for stale pause packets:\n%s", release)
 		}
 	})
@@ -1025,7 +1029,7 @@ func TestGenerateCompose_TaskWorkerCompletionDuringGracefulPauseRace(t *testing.
 	release := actionBody(t, module, "TaskConfirmRelease")
 	if !strings.Contains(release, `/\ a \in pending_releases`) ||
 		!strings.Contains(release, `/\ pending_releases' = pending_releases \ {a}`) ||
-		!strings.Contains(release, "rpc_inflight, cancelCommitted>>") {
+		!strings.Contains(release, "rpc_inflight, cancelCommitted, worker_draining>>") {
 		t.Fatalf("TaskConfirmRelease must drain the completion release while a pause packet remains:\n%s", release)
 	}
 	workerPause := actionBody(t, module, "WorkerHandlePauseTask")
@@ -1276,6 +1280,7 @@ type taskWorkerAdmissionState struct {
 	execCount         int
 	pendingLiveCancel bool
 	estopped          bool
+	draining          bool
 }
 
 func taskWorkerAdmissionAllows(t *testing.T, body string, state taskWorkerAdmissionState) bool {
@@ -1308,6 +1313,8 @@ func taskWorkerAdmissionAllows(t *testing.T, body string, state taskWorkerAdmiss
 			ok = !state.pendingLiveCancel
 		case `estopIssued = FALSE`:
 			ok = !state.estopped
+		case `~worker_draining`:
+			ok = !state.draining
 		case `(([attempt |-> a, proc |-> p] \in failed_pause_settled) => (exec_count[a] = 1))`:
 			ok = !state.settled || state.execCount == 1
 		default:
@@ -1542,6 +1549,90 @@ func TestGenerateCompose_TaskWorkerSymbolCollisionAndIdentifierInjectionBlocked(
 			err := taskWorkerComposeError(t, path)
 			if !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error = %v, want it to mention %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// TestGenerateTLA_SingleFlightPinArgumentLimitCovers64And65Boundary locks in
+// the explicit single-flight TLA argument-slot ceiling: 64 PinID bindings are
+// representable, while 65 fails closed with the method name, actual pin count
+// and supported limit instead of silently truncating generated slots.
+func TestGenerateTLA_SingleFlightPinArgumentLimitCovers64And65Boundary(t *testing.T) {
+	t.Parallel()
+
+	buildSpec := func(pins int) string {
+		var b strings.Builder
+		b.WriteString("package pins\n\nimport \"github.com/lonegunmanb/sofa/nib/actorspec\"\n\n")
+		b.WriteString("//sofa:actor name=PinsActor type=PinsActor package=pins domain_type=PinsDomain\n")
+		b.WriteString("//tla:model_set Tickets = {t1, t2}\n")
+		b.WriteString("//tla:bound MaxQueue = 2\n\n")
+		b.WriteString("type PinRequest struct{}\n")
+		b.WriteString("type PinResponse struct{ OK bool }\n")
+		b.WriteString("type PinCtrl struct {\n")
+		b.WriteString("\tQueue []string `tla:\"kind=Seq, elem=TicketID, desc=queue\" json:\"queue,omitempty\"`\n")
+		b.WriteString("}\n")
+		b.WriteString("type PinsDomain interface{ actorspec.Domain }\n")
+		b.WriteString("type PinsEffects interface{ actorspec.Effects }\n\n")
+		b.WriteString("//sofa:rpc method=PinAll req=PinRequest resp=PinResponse\n")
+		b.WriteString("func OnPinAll(s *actorspec.Ctx, ctrl *PinCtrl, dom PinsDomain, fx PinsEffects, req PinRequest) PinResponse {\n")
+		b.WriteString("\ts.SingleFlight()\n")
+		b.WriteString("\ts.Require(len(ctrl.Queue) > 0)\n")
+		for i := 0; i < pins; i++ {
+			b.WriteString("\tp")
+			b.WriteString(strconv.Itoa(i))
+			b.WriteString(" := actorspec.PinID(actorspec.SeqHead(ctrl.Queue))\n")
+		}
+		for i := 0; i < pins; i++ {
+			b.WriteString("\t_ = p")
+			b.WriteString(strconv.Itoa(i))
+			b.WriteString("\n")
+		}
+		b.WriteString("\treturn PinResponse{OK: true}\n")
+		b.WriteString("}\n")
+		return b.String()
+	}
+
+	for _, tc := range []struct {
+		name    string
+		pins    int
+		wantErr bool
+	}{
+		{name: "64 slots accepted", pins: 64},
+		{name: "65 slots rejected", pins: 65, wantErr: true},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := newTempGoModule(t)
+			if err := os.WriteFile(filepath.Join(dir, "spec.go"), []byte(buildSpec(tc.pins)), 0o600); err != nil {
+				t.Fatalf("write spec: %v", err)
+			}
+			ir, issues, err := specgen.Check(dir)
+			if err != nil {
+				t.Fatalf("specgen.Check: %v", err)
+			}
+			if len(issues) != 0 {
+				t.Fatalf("pin fixture must be finding-free, got %v", issues)
+			}
+			module, _, err := specgen.GenerateTLA(ir)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("GenerateTLA accepted %d pins; want explicit limit error", tc.pins)
+				}
+				for _, want := range []string{"PinAll", strconv.Itoa(tc.pins), "64"} {
+					if !strings.Contains(err.Error(), want) {
+						t.Fatalf("error %q must mention %q", err.Error(), want)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("GenerateTLA(%d pins): %v", tc.pins, err)
+			}
+			text := string(module)
+			if !strings.Contains(text, "sf_pin_all_arg64") || strings.Contains(text, "sf_pin_all_arg65") {
+				t.Fatalf("64-pin module must emit slots 1..64 and no slot 65")
 			}
 		})
 	}

@@ -1,10 +1,14 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"sync"
@@ -15,10 +19,13 @@ import (
 
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
+	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/lonegunmanb/sofa/nib/worker"
 )
+
+const evacuationIntentPrefix = "server/evacuation-intent/"
 
 const (
 	defaultDispatcherInterval = 200 * time.Millisecond
@@ -53,6 +60,7 @@ type Dispatcher struct {
 	Tasks         TaskClient
 	Registry      RegistryClient
 	Workers       WorkerInvoker
+	BlobStore     blob.Store
 	Hub           *WSHub
 	Clock         func() time.Time
 	Interval      time.Duration
@@ -71,19 +79,21 @@ type Dispatcher struct {
 }
 
 type trackedTask struct {
-	taskID           string
-	generation       uint64
-	seq              uint64
-	holdsLease       bool
-	promoteSeq       uint64
-	claimSeq         uint64
-	attempt          uint64
-	leaseKey         string
-	issuedAt         time.Time
-	pending          bool
-	nextEligible     time.Time
-	launchingLeaseID string
-	launchingSince   time.Time
+	taskID            string
+	generation        uint64
+	seq               uint64
+	holdsLease        bool
+	promoteSeq        uint64
+	claimSeq          uint64
+	attempt           uint64
+	leaseKey          string
+	issuedAt          time.Time
+	pending           bool
+	nextEligible      time.Time
+	launchingLeaseID  string
+	launchingSince    time.Time
+	confirmStart      bool
+	evacuationResumed bool
 }
 
 func (d *Dispatcher) clock() time.Time {
@@ -107,6 +117,85 @@ func (d *Dispatcher) launchTimeout() time.Duration {
 	return defaultLaunchTimeout
 }
 
+// evacuationIntent is the durable dispatch-intent marker written by the
+// evacuation coordinator for one exact replacement attempt. Matching on all
+// three keys prevents an explicit resume from inheriting evacuation fencing.
+type evacuationIntent struct {
+	TaskID     string `json:"task_id"`
+	Generation uint64 `json:"generation"`
+	Attempt    uint64 `json:"attempt"`
+}
+
+func evacuationIntentKey(taskID string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(taskID)))
+	return evacuationIntentPrefix + hex.EncodeToString(sum[:]) + ".json"
+}
+
+// RecordEvacuationIntent durably marks an automatic evacuation replacement
+// attempt before shutdown completion is acknowledged. It is a no-op when no
+// blob store is configured; the in-memory TrackResumedTask marker still applies.
+func (d *Dispatcher) RecordEvacuationIntent(ctx context.Context, taskID string, generation, attempt uint64) error {
+	if d == nil || d.BlobStore == nil {
+		return nil
+	}
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return errors.New("nib server: evacuation intent task id is empty")
+	}
+	payload, err := json.Marshal(evacuationIntent{TaskID: taskID, Generation: generation, Attempt: attempt})
+	if err != nil {
+		return fmt.Errorf("nib server: encode evacuation intent: %w", err)
+	}
+	if _, err := d.BlobStore.Put(ctx, evacuationIntentKey(taskID), bytes.NewReader(payload), ""); err != nil {
+		return fmt.Errorf("nib server: persist evacuation intent: %w", err)
+	}
+	return nil
+}
+
+// HasEvacuationIntent reports whether the exact task, generation, and attempt
+// carries a durable automatic evacuation dispatch intent.
+func (d *Dispatcher) HasEvacuationIntent(ctx context.Context, taskID string, generation, attempt uint64) (bool, error) {
+	if d == nil || d.BlobStore == nil {
+		return false, nil
+	}
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" || generation == 0 || attempt == 0 {
+		return false, nil
+	}
+	rc, _, err := d.BlobStore.Get(ctx, evacuationIntentKey(taskID), "")
+	if err != nil {
+		if errors.Is(err, blob.ErrNotFound) {
+			return false, nil
+		}
+		return false, fmt.Errorf("nib server: load evacuation intent: %w", err)
+	}
+	defer func() { _ = rc.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(rc, 4096))
+	if err != nil {
+		return false, fmt.Errorf("nib server: read evacuation intent: %w", err)
+	}
+	var intent evacuationIntent
+	if err := json.Unmarshal(raw, &intent); err != nil {
+		return false, fmt.Errorf("nib server: decode evacuation intent: %w", err)
+	}
+	return intent.TaskID == taskID && intent.Generation == generation && intent.Attempt == attempt, nil
+}
+
+// ClearEvacuationIntent removes any durable evacuation marker for a task, so an
+// explicit resume cannot retain stale automatic-evacuation provenance. The
+// marker is keyed by exact attempt, so even a failed cleanup cannot fence a
+// newly committed explicit attempt.
+func (d *Dispatcher) ClearEvacuationIntent(ctx context.Context, taskID string) {
+	if d == nil || d.BlobStore == nil {
+		return
+	}
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return
+	}
+	_ = d.BlobStore.Delete(ctx, evacuationIntentKey(taskID))
+}
+
 // TrackTask registers a task id for placement. Repeated calls with the same
 // generation are idempotent; a new generation resets the claim sequence.
 func (d *Dispatcher) TrackTask(taskID string, generation uint64) {
@@ -121,6 +210,36 @@ func (d *Dispatcher) TrackTask(taskID string, generation uint64) {
 	d.trackLocked(taskID, generation)
 	d.mu.Unlock()
 	d.Wake()
+}
+
+// TrackResumedTask registers a queued evacuation attempt recovered from a
+// completion replay. The dispatcher confirms the worker's StartExecution
+// transition before reporting the step complete so replay callers observe the
+// admitted attempt as RUNNING.
+func (d *Dispatcher) TrackResumedTask(taskID string, generation uint64) {
+	if d == nil {
+		return
+	}
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return
+	}
+	d.mu.Lock()
+	changed := d.trackLocked(taskID, generation)
+	if tracked, ok := d.tracked[taskID]; ok && (generation == 0 || tracked.generation == generation) {
+		if !tracked.confirmStart {
+			tracked.confirmStart = true
+			changed = true
+		}
+		if !tracked.evacuationResumed {
+			tracked.evacuationResumed = true
+			changed = true
+		}
+	}
+	d.mu.Unlock()
+	if changed {
+		d.Wake()
+	}
 }
 
 func (d *Dispatcher) trackLocked(taskID string, generation uint64) bool {
@@ -143,6 +262,8 @@ func (d *Dispatcher) trackLocked(taskID string, generation uint64) bool {
 		existing.promoteSeq = 0
 		existing.launchingLeaseID = ""
 		existing.launchingSince = time.Time{}
+		existing.confirmStart = false
+		existing.evacuationResumed = false
 		return true
 	}
 	d.nextSeq++
@@ -789,7 +910,59 @@ func (d *Dispatcher) isDispatchable(ctx context.Context, probe *leaseProbe, task
 		d.deferTask(taskID, d.interval())
 		return false, released, nil
 	}
+	evacuationAttempt := d.isEvacuationResumed(taskID, generation)
+	if !evacuationAttempt {
+		durable, err := d.HasEvacuationIntent(ctx, taskID, resp.Generation, resp.Attempt)
+		if err != nil {
+			d.deferTask(taskID, d.interval())
+			return false, released, err
+		}
+		evacuationAttempt = durable
+	}
+	if evacuationAttempt {
+		blocked, err := d.autoResumeBlocked(ctx)
+		if err != nil {
+			d.deferTask(taskID, d.interval())
+			return false, released, err
+		}
+		if blocked {
+			d.deferTask(taskID, d.interval())
+			return false, released, nil
+		}
+	}
 	return true, released, nil
+}
+
+// isEvacuationResumed reports whether the tracked task is an evacuation-origin
+// attempt. Only those replacement attempts are fenced by the auto-resume latch;
+// ordinary fresh tasks remain governed by EmergencyStop and scheduler limits.
+func (d *Dispatcher) isEvacuationResumed(taskID string, generation uint64) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	tracked, ok := d.tracked[taskID]
+	if !ok || !tracked.evacuationResumed {
+		return false
+	}
+	return generation == 0 || tracked.generation == generation
+}
+
+// autoResumeBlocked reads the operator pause latch so replacement dispatch is
+// fenced even if the latch commits after evacuation resume admission.
+func (d *Dispatcher) autoResumeBlocked(ctx context.Context) (bool, error) {
+	if d == nil || d.Registry == nil {
+		return false, nil
+	}
+	blocker, ok := d.Registry.(interface {
+		GetAutoResumeBlocked(context.Context, *registry.GetAutoResumeBlockedReq) (*registry.GetAutoResumeBlockedResp, error)
+	})
+	if !ok {
+		return false, nil
+	}
+	resp, err := blocker.GetAutoResumeBlocked(ctx, &registry.GetAutoResumeBlockedReq{})
+	if err != nil {
+		return false, err
+	}
+	return resp != nil && (resp.Blocked || resp.EmergencyStop), nil
 }
 
 func (d *Dispatcher) finishHeldTask(probe *leaseProbe, taskID string, generation uint64, resp *task.GetTaskResp) (bool, bool, error) {
@@ -1066,7 +1239,47 @@ func (d *Dispatcher) dispatchGranted(
 	d.rotateClaim(snap.taskID, 0)
 	d.markLeaseHeld(snap.taskID, true)
 	d.publishDispatched(snap, taskResp, claimResp, claimReq.LeaseKey, bindResp.Attempt)
+	if d.consumeStartConfirmation(snap.taskID, snap.generation) {
+		d.awaitStartConfirmation(ctx, snap.taskID, snap.generation)
+	}
 	return false, nil
+}
+
+const (
+	startConfirmationTimeout = 2 * time.Second
+	startConfirmationPoll    = 2 * time.Millisecond
+)
+
+func (d *Dispatcher) consumeStartConfirmation(taskID string, generation uint64) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	tracked, ok := d.tracked[taskID]
+	if !ok || !tracked.confirmStart {
+		return false
+	}
+	if generation != 0 && tracked.generation != generation {
+		return false
+	}
+	tracked.confirmStart = false
+	return true
+}
+
+func (d *Dispatcher) awaitStartConfirmation(ctx context.Context, taskID string, generation uint64) {
+	probeCtx, cancel := context.WithTimeout(ctx, startConfirmationTimeout)
+	defer cancel()
+	ticker := time.NewTicker(startConfirmationPoll)
+	defer ticker.Stop()
+	for {
+		resp, err := d.Tasks.GetTask(probeCtx, &task.GetTaskReq{TaskID: taskID, Generation: generation})
+		if err != nil || resp == nil || !resp.Found || resp.Status != model.TaskStatusLaunching {
+			return
+		}
+		select {
+		case <-probeCtx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 // handleBindRejection distinguishes a duplicate dispatcher replaying an
