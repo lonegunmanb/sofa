@@ -858,7 +858,7 @@ func (watch stallWatchdog) abortAndWait(claim func() bool) {
 		abortTimeout = watch.abortGrace
 	}
 	abortCtx, cancelAbort := context.WithTimeout(watch.ctx, abortTimeout)
-	_ = watch.sess.Abort(abortCtx)
+	_ = watch.sess.Abort(abortCtx) //nolint:tmgocheck // abortMu intentionally serializes Abort RPC against turn-completion publication
 	cancelAbort()
 	watch.abortMu.Unlock()
 	watch.waitForTurnCompletion(start)

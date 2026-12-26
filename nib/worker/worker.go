@@ -429,7 +429,7 @@ func (w *TaskWorker) BeginGracefulShutdown(forceCtx context.Context) error {
 	if w.drainedCh == nil {
 		w.drainedCh = make(chan struct{})
 	}
-	if _, err := w.stateMachine.OnBeginShutdown(context.Background(), &domain.BeginShutdownReq{}); err != nil {
+	if _, err := w.stateMachine.OnBeginShutdown(context.Background(), &domain.BeginShutdownReq{}); err != nil { //nolint:tmgocheck // in-memory actor serialized atomically with w.active under w.mu
 		w.mu.Unlock()
 		return err
 	}
@@ -587,7 +587,7 @@ func (w *TaskWorker) closeExecutors() {
 func (w *TaskWorker) selfFence(ctx context.Context, authoritativeTaints []string, known bool) error {
 	newID := uuid.NewString()
 	w.mu.Lock()
-	resp, err := w.stateMachine.OnSelfFenceRotate(context.Background(), &domain.SelfFenceRotateReq{NewProcessID: newID})
+	resp, err := w.stateMachine.OnSelfFenceRotate(context.Background(), &domain.SelfFenceRotateReq{NewProcessID: newID}) //nolint:tmgocheck // in-memory actor serialized atomically with w.active under w.mu
 	if err != nil || resp == nil || resp.Outcome != domain.RotateApplied {
 		w.mu.Unlock()
 		return err
@@ -655,7 +655,7 @@ func (w *TaskWorker) stopActive() {
 	for _, act := range w.active {
 		act.aborted = true
 		if w.stateMachine != nil {
-			_, _ = w.stateMachine.OnRequestAbort(context.Background(), &domain.ControlReq{
+			_, _ = w.stateMachine.OnRequestAbort(context.Background(), &domain.ControlReq{ //nolint:tmgocheck // in-memory actor serialized atomically with w.active under w.mu
 				ProcessID:  act.assign.ProcessID,
 				LeaseID:    act.assign.LeaseID,
 				TaskID:     act.assign.TaskID,
@@ -667,7 +667,7 @@ func (w *TaskWorker) stopActive() {
 		// launch path; only RUNNING entries are settled here (generated
 		// OnSettleActive adjusts the slot/ActiveCount maps for phase 2 only).
 		if w.stateMachine != nil && act.phase == domain.PhaseRunning {
-			_, _ = w.stateMachine.OnSettleActive(context.Background(), &domain.SettleActiveReq{
+			_, _ = w.stateMachine.OnSettleActive(context.Background(), &domain.SettleActiveReq{ //nolint:tmgocheck // in-memory actor serialized atomically with w.active under w.mu
 				ProcessID:          act.assign.ProcessID,
 				Key:                act.key,
 				MarkFenced:         act.fenced,

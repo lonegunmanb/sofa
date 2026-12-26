@@ -368,7 +368,8 @@ func findNibTrapHost(st *persistedRunState, decision client.Decision) (string, *
 			return canon, rec
 		}
 	}
-	for canon, rec := range st.Nodes {
+	for _, canon := range sortedMapKeys(st.Nodes) {
+		rec := st.Nodes[canon]
 		if rec == nil {
 			continue
 		}

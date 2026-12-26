@@ -249,7 +249,8 @@ func validateAcyclic(nodes []NodeSpec) error {
 }
 
 func validateTools(tools map[string]ToolSpec) error {
-	for id, tool := range tools {
+	for _, id := range slices.Sorted(maps.Keys(tools)) {
+		tool := tools[id]
 		if id == "" || tool.ID == "" {
 			return fmt.Errorf("tool id is required")
 		}

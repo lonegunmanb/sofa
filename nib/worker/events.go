@@ -229,12 +229,15 @@ func buildTailValue(path []pathElement, tail string) any {
 	return node
 }
 
+const maxTailSliceIndex = 1 << 16
+
 func wrapTailElement(element pathElement, node any) any {
 	if !element.isIndex {
 		return map[string]any{element.outputKey(): node}
 	}
-	values := make([]any, element.index+1)
-	values[element.index] = node
+	idx := min(max(element.index, 0), maxTailSliceIndex)
+	values := make([]any, idx+1)
+	values[idx] = node
 	return values
 }
 

@@ -2,6 +2,7 @@ package spec
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -366,7 +367,7 @@ func (b *ExternalToolBlock) ExecuteDuringPlan() error {
 }
 
 func validateToolBlockSchema(block *golden.HclBlock, allowedAttributes map[string]struct{}) error {
-	for name := range block.Attributes() {
+	for _, name := range slices.Sorted(maps.Keys(block.Attributes())) {
 		if _, ok := allowedAttributes[name]; ok || golden.MetaAttributeNames.Contains(name) {
 			continue
 		}
@@ -559,7 +560,7 @@ func decodeDynamicPostconditions(
 }
 
 func dynamicForEachValue(dynamicBlock *golden.HclBlock, evalCtx *hcl.EvalContext) (cty.Value, error) {
-	for name := range dynamicBlock.Attributes() {
+	for _, name := range slices.Sorted(maps.Keys(dynamicBlock.Attributes())) {
 		if name != "for_each" && name != "iterator" {
 			return cty.NilVal, fmt.Errorf("unsupported dynamic postcondition argument %q", name)
 		}
@@ -659,7 +660,7 @@ func decodeSinglePostcondition(
 	output cty.Value,
 	evalFuncs map[string]function.Function,
 ) (corespec.Condition, error) {
-	for name := range postBlock.Attributes() {
+	for _, name := range slices.Sorted(maps.Keys(postBlock.Attributes())) {
 		if name != "condition" && name != "error_message" {
 			return corespec.Condition{}, fmt.Errorf("unsupported postcondition argument %q", name)
 		}

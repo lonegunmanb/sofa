@@ -56,7 +56,7 @@ type issue167DaprHTTPClient struct {
 // serialized wire shape instead of stubbing the methods directly.
 func (c *issue167DaprHTTPClient) ImplActorClientStub(stub actor.Client, _ ...actorconfig.Option) {
 	v := reflect.ValueOf(stub)
-	if !v.IsValid() || v.Kind() != reflect.Ptr || v.IsNil() {
+	if !v.IsValid() || v.Kind() != reflect.Pointer || v.IsNil() {
 		return
 	}
 	elem := v.Elem()
@@ -71,7 +71,7 @@ func (c *issue167DaprHTTPClient) ImplActorClientStub(stub actor.Client, _ ...act
 			continue
 		}
 		ft := field.Type()
-		if ft.NumIn() != 2 || ft.NumOut() != 2 || !ft.In(0).Implements(ctxType) || ft.Out(0).Kind() != reflect.Ptr {
+		if ft.NumIn() != 2 || ft.NumOut() != 2 || !ft.In(0).Implements(ctxType) || ft.Out(0).Kind() != reflect.Pointer {
 			continue
 		}
 		methodName := fieldType.Name
@@ -119,7 +119,7 @@ func (c *issue167DaprHTTPClient) InvokeActor(ctx context.Context, req *daprclien
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("dapr actor invoke failed: status %d body %s", resp.StatusCode, string(body))

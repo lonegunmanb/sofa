@@ -113,7 +113,7 @@ func (w *TaskWorker) handleEnqueueDecision(wr http.ResponseWriter, r *http.Reque
 		writeError(wr, http.StatusServiceUnavailable, "WORKER_STOPPING", "worker is stopping")
 		return
 	}
-	resp, err := w.stateMachine.OnCheckDecisionTarget(context.Background(), &domain.DecisionTargetReq{
+	resp, err := w.stateMachine.OnCheckDecisionTarget(context.Background(), &domain.DecisionTargetReq{ //nolint:tmgocheck // in-memory actor serialized atomically with w.active under w.mu
 		ProcessID:  req.ProcessID,
 		LeaseID:    req.LeaseID,
 		TaskID:     req.TaskID,
@@ -157,7 +157,7 @@ func (w *TaskWorker) handlePing(wr http.ResponseWriter, r *http.Request) {
 		writeError(wr, http.StatusServiceUnavailable, "WORKER_STOPPING", "worker is stopping")
 		return
 	}
-	resp, err := w.stateMachine.OnCheckPing(context.Background(), &domain.CheckPingReq{ProcessID: req.ProcessID})
+	resp, err := w.stateMachine.OnCheckPing(context.Background(), &domain.CheckPingReq{ProcessID: req.ProcessID}) //nolint:tmgocheck // in-memory actor serialized atomically with w.active under w.mu
 	if err != nil || resp == nil {
 		w.mu.Unlock()
 		writeError(wr, http.StatusServiceUnavailable, "WORKER_STOPPING", "worker is stopping")
@@ -235,7 +235,7 @@ func (w *TaskWorker) beginStartReserve(req StartTaskReq) (*activeTask, *StartTas
 		return nil, nil, ErrWorkerDraining
 	}
 	_, execOK := w.executors.Lookup(req.Spec.Executor)
-	resp, err := w.stateMachine.OnBeginReserve(context.Background(), &domain.BeginReserveReq{
+	resp, err := w.stateMachine.OnBeginReserve(context.Background(), &domain.BeginReserveReq{ //nolint:tmgocheck // in-memory actor serialized atomically with w.active under w.mu
 		ProcessID:         req.ProcessID,
 		LeaseID:           req.LeaseID,
 		TaskID:            req.TaskID,
@@ -296,7 +296,7 @@ func (w *TaskWorker) checkReservationAdmitting(handle *activeTask) error {
 func (w *TaskWorker) rollbackStartReserve(pid, key string, handle *activeTask, resolved *secrets.ResolvedSecrets, proxyAttempt *llmproxy.Attempt) {
 	w.mu.Lock()
 	if handle != nil && w.active[key] == handle && handle.phase == domain.PhaseReserving && w.stateMachine != nil {
-		_, _ = w.stateMachine.OnRollbackReserve(context.Background(), &domain.RollbackReserveReq{ProcessID: pid, Key: key})
+		_, _ = w.stateMachine.OnRollbackReserve(context.Background(), &domain.RollbackReserveReq{ProcessID: pid, Key: key}) //nolint:tmgocheck // in-memory actor serialized atomically with w.active under w.mu
 	}
 	if handle != nil && w.active[key] == handle {
 		delete(w.active, key)
@@ -364,7 +364,7 @@ func (w *TaskWorker) commitStartLaunch(pid string, handle *activeTask, resolved 
 		cleanupReservedHandle(handle, resolved, proxyAttempt)
 		return StartTaskResp{}, http.StatusConflict, ErrStaleProcess
 	}
-	resp, err := w.stateMachine.OnCommitLaunch(context.Background(), &domain.CommitLaunchReq{
+	resp, err := w.stateMachine.OnCommitLaunch(context.Background(), &domain.CommitLaunchReq{ //nolint:tmgocheck // in-memory actor serialized atomically with w.active under w.mu
 		ProcessID: pid, Key: handle.key,
 	})
 	if err != nil || resp == nil || resp.Outcome == domain.CommitFenced || resp.Outcome == domain.CommitMissing {
@@ -435,7 +435,7 @@ func (w *TaskWorker) handleAbortTask(wr http.ResponseWriter, r *http.Request) {
 		writeError(wr, http.StatusServiceUnavailable, "WORKER_STOPPING", "worker is stopping")
 		return
 	}
-	resp, err := w.stateMachine.OnRequestAbort(context.Background(), &domain.ControlReq{
+	resp, err := w.stateMachine.OnRequestAbort(context.Background(), &domain.ControlReq{ //nolint:tmgocheck // in-memory actor serialized atomically with w.active under w.mu
 		ProcessID:  req.ProcessID,
 		LeaseID:    req.LeaseID,
 		TaskID:     req.TaskID,
@@ -488,7 +488,7 @@ func (w *TaskWorker) requestPauseState(req ControlTaskReq) (pauseRequestState, e
 	if w.stopping || w.stateMachine == nil {
 		return pauseRequestState{}, turnrt.ErrClosed
 	}
-	resp, err := w.stateMachine.OnRequestPause(context.Background(), &domain.ControlReq{
+	resp, err := w.stateMachine.OnRequestPause(context.Background(), &domain.ControlReq{ //nolint:tmgocheck // in-memory actor serialized atomically with w.active under w.mu
 		ProcessID:  req.ProcessID,
 		LeaseID:    req.LeaseID,
 		TaskID:     req.TaskID,
@@ -693,10 +693,26 @@ func secretErrorStatus(code secrets.ErrorCode) int {
 	}
 }
 
+func decodeSingleJSONStream(body io.Reader, dst any, optional bool) error {
+	decoder := json.NewDecoder(body)
+	if err := decoder.Decode(dst); err != nil {
+		if optional && errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return err
+		}
+		return errors.New("trailing JSON data")
+	}
+	return nil
+}
+
 func decodeJSON(wr http.ResponseWriter, r *http.Request, dst any) bool {
 	r.Body = http.MaxBytesReader(wr, r.Body, maxControlBodyBytes)
-	decoder := json.NewDecoder(r.Body)
-	if err := decoder.Decode(dst); err != nil {
+	if err := decodeSingleJSONStream(r.Body, dst, false); err != nil {
 		writeError(wr, http.StatusBadRequest, "INVALID_INPUT", "invalid JSON body")
 		return false
 	}
@@ -708,12 +724,11 @@ func decodeOptionalJSON(wr http.ResponseWriter, r *http.Request, dst any) bool {
 		return true
 	}
 	r.Body = http.MaxBytesReader(wr, r.Body, maxControlBodyBytes)
-	err := json.NewDecoder(r.Body).Decode(dst)
-	if err == nil || errors.Is(err, io.EOF) {
-		return true
+	if err := decodeSingleJSONStream(r.Body, dst, true); err != nil {
+		writeError(wr, http.StatusBadRequest, "INVALID_INPUT", "invalid JSON body")
+		return false
 	}
-	writeError(wr, http.StatusBadRequest, "INVALID_INPUT", "invalid JSON body")
-	return false
+	return true
 }
 
 func writeJSON(wr http.ResponseWriter, status int, body any) {

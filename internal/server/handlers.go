@@ -1198,7 +1198,13 @@ func formatRunOutputs(raw map[string]run.EvaluatedOutput, reveal bool) (map[stri
 		return nil, nil
 	}
 	out := make(map[string]RunOutputView, len(raw))
-	for name, eo := range raw {
+	rawNames := make([]string, 0, len(raw))
+	for name := range raw {
+		rawNames = append(rawNames, name)
+	}
+	sort.Strings(rawNames)
+	for _, name := range rawNames {
+		eo := raw[name]
 		val, err := eo.DecodeValue()
 		if err != nil {
 			return nil, fmt.Errorf("decode output %q: %w", name, err)
@@ -1302,9 +1308,7 @@ func (s *Server) handlePauseRun(w http.ResponseWriter, r *http.Request) {
 		Immediate    bool   `json:"immediate"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
-		decoder := json.NewDecoder(r.Body)
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		if err := decodeOptionalStrictJSON(r.Body, &body); err != nil {
 			message := fmt.Sprintf("invalid json body: %v", err)
 			if strings.Contains(err.Error(), `unknown field "mode"`) {
 				message = unsupportedMode
@@ -1397,10 +1401,61 @@ func (s *Server) handleDeleteRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func decodeSingleJSON(r io.Reader, dst any) error {
+	dec := json.NewDecoder(r)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return err
+		}
+		return errors.New("trailing JSON data")
+	}
+	return nil
+}
+
+func decodeOptionalSingleJSON(r io.Reader, dst any) error {
+	dec := json.NewDecoder(r)
+	if err := dec.Decode(dst); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return err
+		}
+		return errors.New("trailing JSON data")
+	}
+	return nil
+}
+
+func decodeOptionalStrictJSON(r io.Reader, dst any) error {
+	dec := json.NewDecoder(r)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return err
+		}
+		return errors.New("trailing JSON data")
+	}
+	return nil
+}
+
 func decodeNodeIDParam(r *http.Request) string {
 	raw := chi.URLParam(r, "node_id")
-	if unescaped, err := url.PathUnescape(raw); err == nil {
-		return unescaped
+	if r != nil && r.URL != nil && r.URL.RawPath != "" {
+		if unescaped, err := url.PathUnescape(raw); err == nil { //nolint:tmgocheck // chi.URLParam preserves raw percent-encoding when r.URL.RawPath is set (e.g. %2F in node addresses)
+			return unescaped
+		}
 	}
 	return raw
 }
@@ -1526,7 +1581,7 @@ func (s *Server) handleGrantNodeWritablePaths(w http.ResponseWriter, r *http.Req
 		Paths  []string `json:"paths"`
 		Reason string   `json:"reason"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeSingleJSON(r.Body, &body); err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json body: %v", err))
 		return
 	}
@@ -1597,10 +1652,7 @@ func (s *Server) grantNodeWritablePaths(
 	}
 	grantBackend, ok := s.cfg.Backend.(WritablePathGrantBackend)
 	if !ok {
-		return nil, &apiError{
-			Status:  http.StatusServiceUnavailable,
-			Payload: errorPayload("backend does not support writable_paths grants"),
-		}
+		return nil, serviceUnavailableAPIError("backend does not support writable_paths grants")
 	}
 	resp, err := grantBackend.GrantNodeWritablePaths(ctx, runID, &run.GrantNodeWritablePathsReq{
 		RunID:     runID,
@@ -1621,26 +1673,32 @@ func (s *Server) grantNodeWritablePaths(
 	}
 	s.invalidateRunCache(runID)
 	if resp.RefreshNeeded {
-		// A worker may have already cooperatively handed in and settled the run in PAUSED;
-		// issuing another manual PauseRun would overwrite the refresh pause provenance and clear
-		// the grant-owned resume marker needed for replay convergence.
-		alreadyPaused := st.Status == run.RunStatusPaused
-		if !alreadyPaused {
-			if latest, latestErr := s.cfg.Backend.GetRunState(ctx, runID); latestErr == nil && latest != nil {
-				alreadyPaused = latest.Status == run.RunStatusPaused
-			}
+		if refreshErr := s.refreshNodeWritablePaths(ctx, runID, st.Status == run.RunStatusPaused); refreshErr != nil {
+			return nil, refreshErr
 		}
-		if !alreadyPaused {
-			if _, err := s.cfg.Backend.PauseRun(ctx, runID, &run.PauseRunReq{}); err != nil {
-				return nil, &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(fmt.Sprintf("writable_paths grant persisted, but cooperative pause failed: %v", err))}
-			}
-		}
-		if _, err := s.cfg.Backend.ResumeRun(ctx, runID); err != nil {
-			return nil, &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(fmt.Sprintf("writable_paths grant persisted, but resume failed: %v", err))}
-		}
-		s.invalidateRunCache(runID)
 	}
 	return resp, nil
+}
+
+func (s *Server) refreshNodeWritablePaths(ctx context.Context, runID string, alreadyPaused bool) *apiError {
+	// A worker may have already cooperatively handed in and settled the run in PAUSED;
+	// issuing another manual PauseRun would overwrite the refresh pause provenance and clear
+	// the grant-owned resume marker needed for replay convergence.
+	if !alreadyPaused {
+		if latest, latestErr := s.cfg.Backend.GetRunState(ctx, runID); latestErr == nil && latest != nil {
+			alreadyPaused = latest.Status == run.RunStatusPaused
+		}
+	}
+	if !alreadyPaused {
+		if _, err := s.cfg.Backend.PauseRun(ctx, runID, &run.PauseRunReq{}); err != nil {
+			return &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(fmt.Sprintf("writable_paths grant persisted, but cooperative pause failed: %v", err))}
+		}
+	}
+	if _, err := s.cfg.Backend.ResumeRun(ctx, runID); err != nil {
+		return &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(fmt.Sprintf("writable_paths grant persisted, but resume failed: %v", err))}
+	}
+	s.invalidateRunCache(runID)
+	return nil
 }
 
 // mapGrantNodeWritablePathsError classifies RunActor.GrantNodeWritablePaths errors using typed
@@ -2591,7 +2649,7 @@ func (s *Server) handleResumeNode(w http.ResponseWriter, r *http.Request) {
 		Message       string `json:"message"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		if err := decodeOptionalSingleJSON(r.Body, &body); err != nil {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json body: %v", err))
 			return
 		}
@@ -2778,7 +2836,7 @@ func (s *Server) handleForceSucceedNode(w http.ResponseWriter, r *http.Request) 
 		ExpectedCheckpointSHA     string `json:"expected_checkpoint_sha"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		if err := decodeOptionalSingleJSON(r.Body, &body); err != nil {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json body: %v", err))
 			return
 		}
@@ -2889,7 +2947,7 @@ func (s *Server) handleRerunNode(w http.ResponseWriter, r *http.Request) {
 		ClearConversation bool   `json:"clear_conversation"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		if err := decodeOptionalSingleJSON(r.Body, &body); err != nil {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json body: %v", err))
 			return
 		}
@@ -3005,7 +3063,7 @@ func (s *Server) handlePostBoardMessage(w http.ResponseWriter, r *http.Request) 
 	runID := chi.URLParam(r, "run_id")
 	nodeAddr := decodeNodeIDParam(r)
 	var req run.EnqueueInterjectionReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeSingleJSON(r.Body, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json body: %v", err))
 		return
 	}
@@ -3685,7 +3743,7 @@ func (s *Server) handleRespondDecision(w http.ResponseWriter, r *http.Request) {
 		Answers            map[string]run.DecisionAnswer `json:"answers,omitempty"`
 		GrantWritablePaths []string                      `json:"grant_writable_paths,omitempty"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeSingleJSON(r.Body, &body); err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json body: %v", err))
 		return
 	}
@@ -3903,21 +3961,8 @@ func (s *Server) answerNibDecision(ctx context.Context, req RespondDecisionReque
 	if err := validateNibDecisionResponse(card, req); err != nil {
 		return nil, true, wrapNibProxyError(badRequestAPIError(err.Error()))
 	}
-	if len(req.GrantWritablePaths) > 0 {
-		if isTrapDecisionCard(card, *decision) {
-			return nil, true, wrapNibProxyError(badRequestAPIError("trap decision cards do not accept writable path grants"))
-		}
-		normalized, err := session.ValidateWritablePathGrant(req.GrantWritablePaths)
-		if err != nil {
-			return nil, true, wrapNibProxyError(badRequestAPIError(err.Error()))
-		}
-		if err := s.persistDecisionWritablePaths(ctx, *decision, &req, normalized); err != nil {
-			return nil, true, err
-		}
-	} else if !isTrapDecisionCard(card, *decision) {
-		if grants := decisionCumulativeWritablePaths(*decision, st); len(grants) > 0 {
-			req.cumulativeGrantedWritablePaths = grants
-		}
+	if err := s.applyNibDecisionWritablePaths(ctx, card, *decision, st, &req); err != nil {
+		return nil, true, err
 	}
 	resp, apiErr := proxy.submitDecisionAnswer(ctx, *decision, card, req)
 	if apiErr != nil {
@@ -3949,6 +3994,31 @@ func (s *Server) answerNibDecision(ctx context.Context, req RespondDecisionReque
 	resolution := buildNibDecisionResolution(ctx, proxy, resolved, answered, req, st, resp.Accepted, autoResumed, resumedStatus)
 	s.publishNibDecisionTransition(resolution, req, *decision, autoResumed)
 	return resolution, true, nil
+}
+
+func (s *Server) applyNibDecisionWritablePaths(
+	ctx context.Context,
+	card run.DecisionCard,
+	decision nibclient.Decision,
+	st *run.GetRunStateResp,
+	req *RespondDecisionRequest,
+) error {
+	if len(req.GrantWritablePaths) > 0 {
+		if isTrapDecisionCard(card, decision) {
+			return wrapNibProxyError(badRequestAPIError("trap decision cards do not accept writable path grants"))
+		}
+		normalized, err := session.ValidateWritablePathGrant(req.GrantWritablePaths)
+		if err != nil {
+			return wrapNibProxyError(badRequestAPIError(err.Error()))
+		}
+		return s.persistDecisionWritablePaths(ctx, decision, req, normalized)
+	}
+	if !isTrapDecisionCard(card, decision) {
+		if grants := decisionCumulativeWritablePaths(decision, st); len(grants) > 0 {
+			req.cumulativeGrantedWritablePaths = grants
+		}
+	}
+	return nil
 }
 
 // isTrapDecisionCard reports whether a decision card belongs to a RunActor-owned trap rather than
@@ -4875,7 +4945,7 @@ func (s *Server) handleUpsertSecrets(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpsertConfigKind(w http.ResponseWriter, r *http.Request, isSecret bool) {
 	var body configUpsertPayload
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeSingleJSON(r.Body, &body); err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json body: %v", err))
 		return
 	}
@@ -4940,7 +5010,7 @@ func (s *Server) handleDeleteConfigKind(w http.ResponseWriter, r *http.Request, 
 		Name      string `json:"name,omitempty"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		if err := decodeOptionalSingleJSON(r.Body, &body); err != nil {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json body: %v", err))
 			return
 		}

@@ -2,6 +2,8 @@ package spec
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/lonegunmanb/golden"
 	"github.com/zclconf/go-cty/cty"
@@ -50,8 +52,9 @@ func ValidateType(valueType cty.Type) error {
 		}
 		return nil
 	case valueType.IsObjectType():
-		for name, attributeType := range valueType.AttributeTypes() {
-			if err := ValidateType(attributeType); err != nil {
+		attrTypes := valueType.AttributeTypes()
+		for _, name := range slices.Sorted(maps.Keys(attrTypes)) {
+			if err := ValidateType(attrTypes[name]); err != nil {
 				return fmt.Errorf("object attribute %q: %w", name, err)
 			}
 		}

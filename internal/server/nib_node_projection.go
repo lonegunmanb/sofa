@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"weak"
 
 	"github.com/google/uuid"
 
@@ -839,20 +841,28 @@ type nibBoardStore struct {
 
 var nibBoardStores = struct {
 	mu       sync.Mutex
-	byServer map[*Server]*nibBoardStore
-}{byServer: map[*Server]*nibBoardStore{}}
+	byServer map[weak.Pointer[Server]]*nibBoardStore
+}{byServer: map[weak.Pointer[Server]]*nibBoardStore{}}
 
 func (s *Server) boardStore() *nibBoardStore {
+	wp := weak.Make(s)
 	nibBoardStores.mu.Lock()
 	defer nibBoardStores.mu.Unlock()
-	store := nibBoardStores.byServer[s]
+	store := nibBoardStores.byServer[wp]
 	if store == nil {
 		var b blob.Store
 		if s != nil && s.cfg.BlobStore != nil {
 			b = s.cfg.BlobStore
 		}
 		store = &nibBoardStore{blob: b, mem: map[string]*nibBoardNodeState{}}
-		nibBoardStores.byServer[s] = store
+		nibBoardStores.byServer[wp] = store
+		if s != nil {
+			runtime.AddCleanup(s, func(key weak.Pointer[Server]) {
+				nibBoardStores.mu.Lock()
+				delete(nibBoardStores.byServer, key)
+				nibBoardStores.mu.Unlock()
+			}, wp)
+		}
 	}
 	return store
 }

@@ -599,7 +599,11 @@ func writeAll(file *os.File, data []byte) error {
 }
 
 func randomHex(byteCount int) string {
-	raw := make([]byte, byteCount)
+	if byteCount <= 0 {
+		return ""
+	}
+	const maxRandomHexBytes = 64
+	raw := make([]byte, min(byteCount, maxRandomHexBytes))
 	if _, err := rand.Read(raw); err != nil {
 		return fmt.Sprintf("%x", os.Getpid())
 	}

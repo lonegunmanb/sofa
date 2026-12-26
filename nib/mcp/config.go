@@ -2,8 +2,10 @@ package mcp
 
 import (
 	"fmt"
+	"maps"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -148,7 +150,8 @@ func (c HTTPConfig) Validate() error {
 	if parsed.User != nil {
 		return fmt.Errorf("mcp http url must not contain user information")
 	}
-	for name, value := range c.Headers {
+	for _, name := range slices.Sorted(maps.Keys(c.Headers)) {
+		value := c.Headers[name]
 		if strings.EqualFold(name, "Authorization") {
 			return fmt.Errorf("mcp http headers must not contain authorization")
 		}
@@ -172,7 +175,8 @@ func (c StdioConfig) Validate() error {
 	if strings.TrimSpace(c.Command) == "" {
 		return fmt.Errorf("mcp stdio command is required")
 	}
-	for name, reference := range c.EnvRefs {
+	for _, name := range slices.Sorted(maps.Keys(c.EnvRefs)) {
+		reference := c.EnvRefs[name]
 		if strings.TrimSpace(name) == "" || !envNamePattern.MatchString(reference) {
 			return fmt.Errorf("mcp stdio env_refs must contain valid names and references")
 		}

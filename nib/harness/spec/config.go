@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -113,7 +114,8 @@ func (c *HarnessConfig) validateRemoteMode() error {
 }
 
 func validateEnvRefs(refs map[string]string) error {
-	for key, value := range refs {
+	for _, key := range slices.Sorted(maps.Keys(refs)) {
+		value := refs[key]
 		if !envVarPattern.MatchString(key) {
 			return fmt.Errorf("harness env_refs key %q is not a valid environment variable name", key)
 		}

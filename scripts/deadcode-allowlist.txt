@@ -429,7 +429,6 @@ nib/actor/registry/domain/logic.go Sweep # legacy outcome-only domain API retain
 nib/actorrt/envelope.go CloneValue # codegen target for generated read-only memory-machine response detach retained for tests and downstream specs
 nib/actorrt/envelope.go cloneReflectValue # helper for CloneValue used by generated read-only response detach
 internal/cli/server_cmd.go newEmbeddedNibWorkerWithRoutes # Stage-16 embedded worker seam retained for shutdown wiring tests
-internal/cli/server_cmd.go shutdownDevServer # Stage-16 graceful-shutdown helper retained for CLI shutdown tests
 internal/worker/runner/prompt_contract.go newPromptPathLayout # prompt layout helper retained for worker runner tests
 internal/worker/runner/prompt_contract.go criticalQCReworkContract # QC rework prompt contract helper retained for worker runner tests
 internal/worker/runner/revise_triage.go projectReviseTriageIssuesForPrompt # QC triage prompt projection helper retained for worker runner tests

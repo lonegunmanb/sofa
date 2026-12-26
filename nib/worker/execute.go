@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -216,7 +218,8 @@ func (w *TaskWorker) SessionsForTask(taskID string) *executor.SessionRegistry {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	for _, act := range w.active {
+	for _, key := range slices.Sorted(maps.Keys(w.active)) {
+		act := w.active[key]
 		if act == nil || act.phase != domain.PhaseRunning || act.fenced {
 			continue
 		}
@@ -415,7 +418,7 @@ func (w *TaskWorker) settleActive(act *activeTask) {
 	}
 	w.mu.Lock()
 	if w.stateMachine != nil {
-		_, _ = w.stateMachine.OnSettleActive(context.Background(), &domain.SettleActiveReq{
+		_, _ = w.stateMachine.OnSettleActive(context.Background(), &domain.SettleActiveReq{ //nolint:tmgocheck // in-memory actor serialized atomically with w.active under w.mu
 			ProcessID:          act.assign.ProcessID,
 			Key:                act.key,
 			MarkFenced:         act.fenced,
@@ -462,7 +465,7 @@ func (w *TaskWorker) recordPauseCheckpoint(act *activeTask, epoch uint64, err er
 	if w.stateMachine == nil {
 		return
 	}
-	_, _ = w.stateMachine.OnRecordPauseCheckpoint(context.Background(), &domain.RecordPauseCheckpointReq{
+	_, _ = w.stateMachine.OnRecordPauseCheckpoint(context.Background(), &domain.RecordPauseCheckpointReq{ //nolint:tmgocheck // in-memory actor serialized atomically with w.active under w.mu
 		ProcessID:  act.assign.ProcessID,
 		Key:        act.key,
 		PauseEpoch: epoch,
@@ -615,7 +618,7 @@ func (w *TaskWorker) EnqueueDecision(taskID string, decision executor.Decision) 
 	if w.stateMachine == nil {
 		return false
 	}
-	resp, err := w.stateMachine.OnCheckDecisionTarget(context.Background(), &domain.DecisionTargetReq{
+	resp, err := w.stateMachine.OnCheckDecisionTarget(context.Background(), &domain.DecisionTargetReq{ //nolint:tmgocheck // in-memory actor serialized atomically with w.active under w.mu
 		TaskID: strings.TrimSpace(taskID),
 	})
 	if err != nil || resp == nil || resp.Outcome != domain.ControlMatched {
@@ -790,14 +793,15 @@ func (s *taskCheckpointStore) PutMarker(ctx context.Context, key string, data []
 		return fmt.Errorf("%w: invalid gatekeeper marker", ErrCheckpointRejected)
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.worker != nil && s.act != nil && s.worker.stopRequested(s.act) {
+		s.mu.Unlock()
 		return fmt.Errorf("%w: task is fenced or aborted", ErrCheckpointRejected)
 	}
 	store := s.store
 	if store == nil && s.worker != nil {
 		store = s.worker.opts.BlobStore
 	}
+	s.mu.Unlock()
 	if store == nil {
 		return ErrNoBlobStore
 	}

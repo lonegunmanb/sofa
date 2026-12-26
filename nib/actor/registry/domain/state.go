@@ -175,7 +175,7 @@ func (s State) Clone() State {
 		PublishedDeadAcks:       slices.Clone(s.PublishedDeadAcks),
 		ProbeTargets:            slices.Clone(s.ProbeTargets),
 		NextEventSeq:            s.NextEventSeq,
-		PendingEvents:           slices.Clone(s.PendingEvents),
+		PendingEvents:           cloneWorkerLifecycleEvents(s.PendingEvents),
 		EmergencyStop:           s.EmergencyStop,
 		EmergencyStopReason:     s.EmergencyStopReason,
 		EmergencyStopGeneration: s.EmergencyStopGeneration,
@@ -186,12 +186,29 @@ func (s State) Clone() State {
 		proc.Devices = devicehealth.Clone(proc.Devices)
 		proc.Taints = cloneStrings(proc.Taints)
 		proc.SupportedExecutors = cloneStrings(proc.SupportedExecutors)
+		if proc.DeadAt != nil {
+			deadAt := *proc.DeadAt
+			proc.DeadAt = &deadAt
+		}
 		out.Processes[id] = proc
 	}
 	for id, lease := range s.Leases {
 		lease.DeviceIDs = cloneStrings(lease.DeviceIDs)
 		lease.AllocatedDevices = slices.Clone(lease.AllocatedDevices)
 		out.Leases[id] = lease
+	}
+	return out
+}
+
+func cloneWorkerLifecycleEvents(in []regtypes.WorkerLifecycleEvent) []regtypes.WorkerLifecycleEvent {
+	if in == nil {
+		return nil
+	}
+	out := make([]regtypes.WorkerLifecycleEvent, len(in))
+	for i, ev := range in {
+		ev.Taints = cloneStrings(ev.Taints)
+		ev.PreviousTaints = cloneStrings(ev.PreviousTaints)
+		out[i] = ev
 	}
 	return out
 }

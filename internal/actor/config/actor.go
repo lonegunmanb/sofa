@@ -378,7 +378,12 @@ func (a *ConfigActor) ResolveForNode(ctx context.Context, req *ResolveForNodeReq
 }
 
 func validateOverridesAndKeys(overrides map[string]string, keys []string) error {
+	overrideKeys := make([]string, 0, len(overrides))
 	for k := range overrides {
+		overrideKeys = append(overrideKeys, k)
+	}
+	sort.Strings(overrideKeys)
+	for _, k := range overrideKeys {
 		if err := ValidateKeyName(k); err != nil {
 			return err
 		}

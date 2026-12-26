@@ -3,6 +3,7 @@ package spec
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -75,11 +76,9 @@ type Config struct {
 func (c Config) Clone() Config {
 	cloned := c
 	cloned.Tolerations = slices.Clone(c.Tolerations)
-	if c.Gatekeepers != nil {
-		cloned.Gatekeepers = make([]workerspec.GatekeeperConfig, len(c.Gatekeepers))
-		for i, g := range c.Gatekeepers {
-			cloned.Gatekeepers[i] = g.Clone()
-		}
+	cloned.Gatekeepers = slices.Clone(c.Gatekeepers)
+	for i, g := range cloned.Gatekeepers {
+		cloned.Gatekeepers[i] = g.Clone()
 	}
 	return cloned
 }
@@ -689,7 +688,7 @@ func mergeUniqueSourceURL(name string, upstreamURLs, sourceURLs map[string]struc
 }
 
 func validateMergeSchema(block *golden.HclBlock) error {
-	for name := range block.Attributes() {
+	for _, name := range slices.Sorted(maps.Keys(block.Attributes())) {
 		if _, ok := mergeAttributes[name]; ok || golden.MetaAttributeNames.Contains(name) {
 			continue
 		}

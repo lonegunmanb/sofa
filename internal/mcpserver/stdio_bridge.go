@@ -578,7 +578,7 @@ func (b *StdioBridge) ensureRemote(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("encode remote initialize: %w", err)
 	}
-	req, err := http.NewRequestWithContext(connectCtx, http.MethodPost, b.endpoint, bytes.NewReader(frame))
+	req, err := http.NewRequestWithContext(connectCtx, http.MethodPost, b.endpoint, bytes.NewReader(frame)) //nolint:tmgocheck // remoteMu intentionally serializes one-shot MCP session initialization handshake
 	if err != nil {
 		return fmt.Errorf("build remote initialize: %w", err)
 	}
@@ -605,7 +605,7 @@ func (b *StdioBridge) ensureRemote(ctx context.Context) error {
 		return fmt.Errorf("remote MCP initialize returned no %s header", sessionIDHeader)
 	}
 	initialized := []byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
-	req, err = http.NewRequestWithContext(connectCtx, http.MethodPost, b.endpoint, bytes.NewReader(initialized))
+	req, err = http.NewRequestWithContext(connectCtx, http.MethodPost, b.endpoint, bytes.NewReader(initialized)) //nolint:tmgocheck // remoteMu intentionally serializes one-shot MCP session initialization handshake
 	if err != nil {
 		return fmt.Errorf("build remote initialized notification: %w", err)
 	}

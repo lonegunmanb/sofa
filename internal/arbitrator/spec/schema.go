@@ -2,6 +2,7 @@ package spec
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"math/big"
 	"slices"
@@ -57,13 +58,7 @@ func (e ExpertConfig) Clone() ExpertConfig {
 	result.SkillDirectories = slices.Clone(e.SkillDirectories)
 	result.Skills = slices.Clone(e.Skills)
 	result.DisabledSkills = slices.Clone(e.DisabledSkills)
-	if e.ToolCallQuota != nil {
-		quota := make(map[string]int, len(e.ToolCallQuota))
-		for name, limit := range e.ToolCallQuota {
-			quota[name] = limit
-		}
-		result.ToolCallQuota = quota
-	}
+	result.ToolCallQuota = maps.Clone(e.ToolCallQuota)
 	result.Retry = cloneRetryOverride(e.Retry)
 	return result
 }

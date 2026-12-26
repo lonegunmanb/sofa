@@ -1,6 +1,8 @@
 package domain
 
 import (
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -280,7 +282,8 @@ func locateReleaseOwner(st *State, req *regtypes.ReleaseSlotReq) (string, string
 		}
 	}
 	if leaseKey != "" {
-		for _, lease := range st.Leases {
+		for _, id := range slices.Sorted(maps.Keys(st.Leases)) {
+			lease := st.Leases[id]
 			if lease.LeaseKey == leaseKey {
 				return lease.OwnerNamespace, lease.OwnerKind, lease.RunID, lease.NodeAddr
 			}

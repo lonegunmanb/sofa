@@ -36,8 +36,8 @@ func (e *APIError) Error() string {
 
 // SubmitTaskOptions carries optional submission timestamps.
 type SubmitTaskOptions struct {
-	IssuedAt       time.Time `json:"issued_at,omitempty"`
-	SubmitDeadline time.Time `json:"submit_deadline,omitempty"`
+	IssuedAt       time.Time `json:"issued_at,omitzero"`
+	SubmitDeadline time.Time `json:"submit_deadline,omitzero"`
 }
 
 // WorkerView is the public projection of one registered worker process.
@@ -61,8 +61,8 @@ type WorkerView struct {
 	UsedMemoryBytes        uint64                  `json:"used_memory_bytes"`
 	ActiveLeases           []WorkerLeaseView       `json:"active_leases"`
 	ReservedForDrain       *WorkerReservedForDrain `json:"reserved_for_drain,omitempty"`
-	RegisteredAt           time.Time               `json:"registered_at,omitempty"`
-	LastHeartbeatAt        time.Time               `json:"last_heartbeat_at,omitempty"`
+	RegisteredAt           time.Time               `json:"registered_at,omitzero"`
+	LastHeartbeatAt        time.Time               `json:"last_heartbeat_at,omitzero"`
 }
 
 // WorkerLeaseView is the read-only allocation projection attached to one worker.
@@ -106,7 +106,7 @@ type WorkerPendingClaimView struct {
 	RequestedGPUCount  int                       `json:"requested_gpu_count"`
 	RequiredArch       string                    `json:"required_arch,omitempty"`
 	RequireHostSandbox bool                      `json:"require_host_sandbox"`
-	RequestedAt        time.Time                 `json:"requested_at,omitempty"`
+	RequestedAt        time.Time                 `json:"requested_at,omitzero"`
 	Attempts           int                       `json:"attempts"`
 	LastRejections     WorkerPlacementRejections `json:"last_rejections"`
 }
@@ -120,7 +120,7 @@ type WorkerActiveDrainView struct {
 	MilliCPU          int64     `json:"milli_cpu"`
 	MemoryBytes       uint64    `json:"memory_bytes"`
 	RequestedGPUCount int       `json:"requested_gpu_count"`
-	ReservedAt        time.Time `json:"reserved_at,omitempty"`
+	ReservedAt        time.Time `json:"reserved_at,omitzero"`
 }
 
 // WorkersResponse is the GET /api/v1/workers payload.
@@ -157,8 +157,8 @@ type Decision struct {
 	Prompt     string          `json:"prompt,omitempty"`
 	Metadata   json.RawMessage `json:"metadata,omitempty"`
 	Answer     json.RawMessage `json:"answer,omitempty"`
-	CreatedAt  time.Time       `json:"created_at,omitempty"`
-	AnsweredAt time.Time       `json:"answered_at,omitempty"`
+	CreatedAt  time.Time       `json:"created_at,omitzero"`
+	AnsweredAt time.Time       `json:"answered_at,omitzero"`
 }
 
 // CreateDecisionRequest is the POST /api/v1/decisions body. When TaskID is
@@ -194,7 +194,7 @@ type AnswerDecisionRequest struct {
 	TaskID     string          `json:"task_id,omitempty"`
 	Generation uint64          `json:"generation,omitempty"`
 	Answer     json.RawMessage `json:"answer"`
-	AnsweredAt time.Time       `json:"answered_at,omitempty"`
+	AnsweredAt time.Time       `json:"answered_at,omitzero"`
 }
 
 // AnswerDecisionResponse reports the persisted decision answer.

@@ -30,7 +30,7 @@ type TaskRecord struct {
 	IssuedAt                 time.Time                 `json:"issued_at"`
 	SubmitDeadline           time.Time                 `json:"submit_deadline"`
 	UpdatedAt                time.Time                 `json:"updated_at"`
-	FinishedAt               time.Time                 `json:"finished_at,omitempty"`
+	FinishedAt               time.Time                 `json:"finished_at,omitzero"`
 	ArtifactPin              tasktypes.ArtifactPin     `json:"artifact_pin"`
 	TerminalStatus           model.TaskStatus          `json:"terminal_status,omitempty"`
 	ResultUnknown            bool                      `json:"result_unknown,omitempty"`

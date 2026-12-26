@@ -66,8 +66,14 @@ func validateValueShape(value cty.Value, target cty.Type, path string, nullable 
 	case target.IsObjectType() && (sourceType.IsObjectType() || sourceType.IsMapType()):
 		return validateObjectShape(value, target, path)
 	case target.IsMapType() && (sourceType.IsObjectType() || sourceType.IsMapType()):
-		for name, element := range value.AsValueMap() {
-			if err := validateValueShape(element, target.ElementType(), path+"."+name, false); err != nil {
+		entries := value.AsValueMap()
+		keys := make([]string, 0, len(entries))
+		for name := range entries {
+			keys = append(keys, name)
+		}
+		sort.Strings(keys)
+		for _, name := range keys {
+			if err := validateValueShape(entries[name], target.ElementType(), path+"."+name, false); err != nil {
 				return err
 			}
 		}
@@ -90,12 +96,23 @@ func validateValueShape(value cty.Value, target cty.Type, path string, nullable 
 func validateObjectShape(value cty.Value, target cty.Type, path string) error {
 	attributes := value.AsValueMap()
 	targetAttributes := target.AttributeTypes()
+	attrNames := make([]string, 0, len(attributes))
 	for name := range attributes {
+		attrNames = append(attrNames, name)
+	}
+	sort.Strings(attrNames)
+	for _, name := range attrNames {
 		if _, ok := targetAttributes[name]; !ok {
 			return fmt.Errorf("undeclared attribute at %s.%s", path, name)
 		}
 	}
-	for name, attributeType := range targetAttributes {
+	targetNames := make([]string, 0, len(targetAttributes))
+	for name := range targetAttributes {
+		targetNames = append(targetNames, name)
+	}
+	sort.Strings(targetNames)
+	for _, name := range targetNames {
+		attributeType := targetAttributes[name]
 		attribute, ok := attributes[name]
 		if !ok {
 			continue

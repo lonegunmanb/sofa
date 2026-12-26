@@ -146,15 +146,16 @@ func (r *recordRing) push(record []byte) {
 }
 
 func (r *recordRing) records() []string {
-	if r.count == 0 {
+	count := min(r.count, len(r.slots))
+	if count <= 0 {
 		return nil
 	}
-	out := make([]string, 0, r.count)
+	out := make([]string, 0, count)
 	start := 0
 	if len(r.slots) == r.max {
 		start = r.next
 	}
-	for i := 0; i < r.count; i++ {
+	for i := 0; i < count; i++ {
 		out = append(out, string(r.slots[(start+i)%len(r.slots)]))
 	}
 	return out

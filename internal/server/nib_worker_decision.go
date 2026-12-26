@@ -39,7 +39,7 @@ type nibWorkerDecisionMetadata struct {
 	Category               session.DecisionCategory        `json:"category,omitempty"`
 	Tags                   []string                        `json:"tags,omitempty"`
 	PauseReason            string                          `json:"pause_reason,omitempty"`
-	RequestedWritablePaths []string                        `json:"requested_writable_paths,omitempty"` //nolint:tmgocheck // optional decision field omitted when empty
+	RequestedWritablePaths []string                        `json:"requested_writable_paths,omitempty"`
 	Questions              []session.DecisionQuestion      `json:"questions,omitempty"`
 	Arbitration            *run.ArbitrationDecisionContext `json:"arbitration,omitempty"`
 	WidgetHTML             string                          `json:"widget_html,omitempty"`

@@ -550,14 +550,14 @@ func (r *reminderAdapter) UnregisterReminder(ctx context.Context, actorType, act
 	if sm == nil {
 		return nil
 	}
-	env, err := a.rt.LoadEnvelope(ctx, sm)
+	env, err := a.rt.LoadEnvelope(ctx, sm) //nolint:tmgocheck // turnMu intentionally serializes reminder unregistration with actor turns
 	if err != nil {
 		return err
 	}
 	if mergeReminderRequired(env.Control, env.Domain, len(env.Outbox) > 0, reminderName) {
 		return nil
 	}
-	return r.inner.UnregisterSlotRetryReminder(ctx, actorType, actorID, reminderName)
+	return r.inner.UnregisterSlotRetryReminder(ctx, actorType, actorID, reminderName) //nolint:tmgocheck // turnMu intentionally serializes reminder unregistration with actor turns
 }
 
 func (r *reminderAdapter) periods(reminderName string, dueTime, period time.Duration) (time.Duration, time.Duration) {

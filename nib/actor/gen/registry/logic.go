@@ -483,7 +483,8 @@ func verifyOwnerPendingParity(ctrl RegistryCtrl, dom RegistryDomain, legacy bool
 }
 
 func verifyOwnerGenMap(name string, got map[string]uint64, expected map[string]struct{}, legacy bool) error {
-	for owner, gen := range got {
+	for _, owner := range slices.Sorted(maps.Keys(got)) {
+		gen := got[owner]
 		if owner == "" || gen == 0 {
 			return fmt.Errorf("ProcessRegistryActor: domain parity: %s has invalid entry %q=%d", name, owner, gen)
 		}
@@ -491,7 +492,7 @@ func verifyOwnerGenMap(name string, got map[string]uint64, expected map[string]s
 			return fmt.Errorf("ProcessRegistryActor: domain parity: %s leaked owner %q with no matching domain record", name, owner)
 		}
 	}
-	for owner := range expected {
+	for _, owner := range slices.Sorted(maps.Keys(expected)) {
 		gen, ok := got[owner]
 		if !ok {
 			if legacy {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -415,9 +416,9 @@ func lookupJSONField(fields map[string]any, key string) (any, bool) {
 	if value, ok := fields[key]; ok {
 		return value, true
 	}
-	for fieldKey, value := range fields {
+	for _, fieldKey := range slices.Sorted(maps.Keys(fields)) {
 		if strings.EqualFold(fieldKey, key) {
-			return value, true
+			return fields[fieldKey], true
 		}
 	}
 	return nil, false

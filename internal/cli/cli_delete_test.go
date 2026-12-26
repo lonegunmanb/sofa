@@ -106,9 +106,7 @@ func TestDeleteCommandTimeoutFlagOverridesDefault(t *testing.T) {
 	t.Parallel()
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(250 * time.Millisecond)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"deleted": true, "status": "DELETED"})
+		<-r.Context().Done()
 	}))
 	defer srv.Close()
 

@@ -508,9 +508,14 @@ func (s *Store) s3Prefix(prefix string) string {
 }
 
 func extractStoredSHA256(metadata map[string]string) string {
-	for k, v := range metadata {
+	keys := make([]string, 0, len(metadata))
+	for k := range metadata {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
 		if strings.EqualFold(k, metadataSHA256Key) {
-			return v
+			return metadata[k]
 		}
 	}
 	return ""

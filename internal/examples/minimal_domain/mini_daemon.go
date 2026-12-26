@@ -65,14 +65,17 @@ func (d *workerDaemon) RegisterHandlers(svc common.Service) error {
 	if svc == nil {
 		return errors.New("minimal domain: Dapr service is required")
 	}
-	routes := map[string]common.ServiceInvocationHandler{
-		"start_node": d.handleStartNode,
-		"abort_node": d.handleAbortNode,
-		"pause_node": d.handlePauseNode,
+	routes := []struct {
+		route   string
+		handler common.ServiceInvocationHandler
+	}{
+		{route: "start_node", handler: d.handleStartNode},
+		{route: "abort_node", handler: d.handleAbortNode},
+		{route: "pause_node", handler: d.handlePauseNode},
 	}
-	for route, handler := range routes {
-		if err := svc.AddServiceInvocationHandler(route, handler); err != nil {
-			return fmt.Errorf("register handler %q: %w", route, err)
+	for _, r := range routes {
+		if err := svc.AddServiceInvocationHandler(r.route, r.handler); err != nil {
+			return fmt.Errorf("register handler %q: %w", r.route, err)
 		}
 	}
 	return nil

@@ -123,7 +123,7 @@ func (s *Server) persistDurableQCVerdictRecord(ctx context.Context, record durab
 	if err != nil {
 		return
 	}
-	_, _ = s.cfg.BlobStore.Put(ctx, durableQCVerdictKey(record.RunID, record.NodeAddr), bytes.NewReader(encoded), "")
+	_, _ = s.cfg.BlobStore.Put(ctx, durableQCVerdictKey(record.RunID, record.NodeAddr), bytes.NewReader(encoded), "") //nolint:tmgocheck // qcVerdictPersistMu intentionally serializes read-modify-write of durable QC verdict blob
 }
 
 // durableQCVerdictFenceOlder reports whether candidate belongs to an older or conflicting

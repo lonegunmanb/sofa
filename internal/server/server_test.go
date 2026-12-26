@@ -1511,11 +1511,14 @@ func TestSecurity_BearerAndWSSubprotocolAuthAndPreviewTicket(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, crossResp.StatusCode)
 
 	// Wait for ticket expiry -> 401
-	time.Sleep(260 * time.Millisecond)
-	expResp, err := http.Get(ts.URL + "/api/v1/runs/run-art/artifacts/art-1/content?ticket=" + url.QueryEscape(ticketBody.Ticket))
-	require.NoError(t, err)
-	_ = expResp.Body.Close()
-	assert.Equal(t, http.StatusUnauthorized, expResp.StatusCode)
+	require.Eventually(t, func() bool {
+		expResp, err := http.Get(ts.URL + "/api/v1/runs/run-art/artifacts/art-1/content?ticket=" + url.QueryEscape(ticketBody.Ticket))
+		if err != nil {
+			return false
+		}
+		_ = expResp.Body.Close()
+		return expResp.StatusCode == http.StatusUnauthorized
+	}, 2*time.Second, 20*time.Millisecond)
 
 	// WebSocket auth: query string token rejected, subprotocol accepted and echoed as "sofa.v1"
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/ws"

@@ -33,7 +33,7 @@ type persistedOperatorState struct {
 	StatusRevision uint64 `json:"status_revision,omitempty"`
 	// StatusUpdatedAt is the last authoritative status mutation timestamp. It survives resume (when
 	// SystemPause is cleared) so same-generation GET snapshots remain orderable by clients.
-	StatusUpdatedAt time.Time `json:"status_updated_at,omitempty"`
+	StatusUpdatedAt time.Time `json:"status_updated_at,omitzero"`
 	// PendingSystemPause is a Pause All that is effectively active for admission purposes but waits
 	// for active scheduling leases to drain before the durable lock is committed.
 	PendingSystemPause *PendingSystemPauseState `json:"pending_system_pause,omitempty"`

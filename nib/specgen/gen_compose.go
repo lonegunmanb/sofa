@@ -627,7 +627,12 @@ func (t *ComposeTopology) validateWires(spec composePatternSpec) error {
 			}
 		}
 	}
+	wiredOps := make([]string, 0, len(wired))
 	for op := range wired {
+		wiredOps = append(wiredOps, op)
+	}
+	sort.Strings(wiredOps)
+	for _, op := range wiredOps {
 		if !containsString(spec.allowedOps, op) {
 			return fmt.Errorf("actorspec.WireRPC declares the %s edge, which the cluster model does not describe", op)
 		}

@@ -25,6 +25,9 @@ func lockHostGitignoreTrust(t *testing.T) {
 func resetHostGitignoreTrustForTests() {
 	hostGitignoreTrust.mu.Lock()
 	hostGitignoreTrust.digests = make(map[string]struct{})
+	hostGitignoreTrust.order = nil
+	hostGitignoreTrust.workspaces = make(map[string]string)
+	hostGitignoreTrust.workspaceOrder = nil
 	hostGitignoreTrust.mu.Unlock()
 }
 

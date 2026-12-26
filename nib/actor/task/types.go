@@ -94,7 +94,7 @@ type CheckpointRef struct {
 	Attempt       uint64    `json:"attempt,omitempty"`
 	BlobKey       string    `json:"blob_key,omitempty"`
 	OutcomeDigest string    `json:"outcome_digest,omitempty"`
-	SavedAt       time.Time `json:"saved_at,omitempty"`
+	SavedAt       time.Time `json:"saved_at,omitzero"`
 }
 
 // StartExecutionReq reports that the active attempt has begun executing. The

@@ -92,14 +92,15 @@ func TestIssue167_BuildWorkerConfigSummary_PreservesWritablePathsTriState(t *tes
 			require.NoError(t, json.Unmarshal(raw, &decoded))
 			var initPaths []string
 			require.NoError(t, json.Unmarshal(decoded["initial_writable_paths"], &initPaths))
-			if tc.initial == nil {
+			switch {
+			case tc.initial == nil:
 				assert.Nil(t, initPaths)
 				assert.Nil(t, summary.InitialWritablePaths)
-			} else if len(tc.initial) == 0 {
+			case len(tc.initial) == 0:
 				assert.NotNil(t, initPaths)
 				assert.Empty(t, initPaths)
 				assert.NotNil(t, summary.InitialWritablePaths)
-			} else {
+			default:
 				assert.Equal(t, tc.initial, initPaths)
 			}
 		})

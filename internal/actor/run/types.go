@@ -255,15 +255,15 @@ type AfterStepRecord struct {
 	// Outcome records the human answer that resolved a `trap "human"` step.
 	Outcome string `json:"outcome,omitempty"`
 	// ArmedAt is the wall-clock origin of a polling trap's outer timeout.
-	ArmedAt time.Time `json:"armed_at,omitempty"`
+	ArmedAt time.Time `json:"armed_at,omitzero"`
 	// PollInterval is the normalized poll cadence of a polling trap step.
 	PollInterval time.Duration `json:"poll_interval,omitempty"`
 	// PollLastAt is the time of the last accepted poll result.
-	PollLastAt time.Time `json:"poll_last_at,omitempty"`
+	PollLastAt time.Time `json:"poll_last_at,omitzero"`
 	// PollInFlight reports whether a dispatched poll has not been applied yet.
 	PollInFlight bool `json:"poll_in_flight,omitempty"`
 	// PollStartedAt is the in-flight token of the outstanding poll dispatch.
-	PollStartedAt time.Time `json:"poll_started_at,omitempty"`
+	PollStartedAt time.Time `json:"poll_started_at,omitzero"`
 	// PollReminderName is the periodic Dapr reminder that drives polling.
 	PollReminderName string `json:"poll_reminder_name,omitempty"`
 	// ExpectedHeadSHA fences poll results and reworks against the pre-arm commit.
@@ -276,7 +276,7 @@ type AfterStepRecord struct {
 	DispatchInFlight bool `json:"dispatch_in_flight,omitempty"`
 	// DispatchStartedAt is the token of the outstanding dispatch attempt. It lets a lost callback
 	// be detected instead of wedging the chain forever.
-	DispatchStartedAt time.Time `json:"dispatch_started_at,omitempty"`
+	DispatchStartedAt time.Time `json:"dispatch_started_at,omitzero"`
 }
 
 // WirePathStep serializes one step of a cty.Path for lossless sensitivity mark transport.
@@ -850,7 +850,7 @@ type WebhookTrapObservationReq struct {
 	UpdatedBranch   string                 `json:"updated_branch,omitempty"`
 	UpdatedSHA      string                 `json:"updated_sha,omitempty"`
 	Details         map[string]string      `json:"details,omitempty"`
-	ObservedAt      time.Time              `json:"observed_at,omitempty"`
+	ObservedAt      time.Time              `json:"observed_at,omitzero"`
 }
 
 // WebhookTrapObservationResp acknowledges a control-plane trap observation.
@@ -956,7 +956,7 @@ type SystemPauseTarget struct {
 	// can be distinguished from a superseded pause that never paused the Run.
 	PreviouslyGloballyPaused bool      `json:"previously_globally_paused,omitempty"`
 	Error                    string    `json:"error,omitempty"`
-	UpdatedAt                time.Time `json:"updated_at,omitempty"`
+	UpdatedAt                time.Time `json:"updated_at,omitzero"`
 }
 
 // SystemPauseTransition is the durable, generation-fenced record of the latest global pause or
@@ -968,14 +968,14 @@ type SystemPauseTransition struct {
 	Reason        string    `json:"reason,omitempty"`
 	GraceSeconds  *int      `json:"grace_seconds,omitempty"`
 	Immediate     bool      `json:"immediate,omitempty"`
-	PausedAt      time.Time `json:"paused_at,omitempty"`
-	StartedAt     time.Time `json:"started_at,omitempty"`
-	CompletedAt   time.Time `json:"completed_at,omitempty"`
+	PausedAt      time.Time `json:"paused_at,omitzero"`
+	StartedAt     time.Time `json:"started_at,omitzero"`
+	CompletedAt   time.Time `json:"completed_at,omitzero"`
 	// RetryAttempt counts consecutive transient result-write failures for this generation so the
 	// durable retry wake uses a bounded exponential backoff. It survives restarts with the rest of
 	// the transition record.
 	RetryAttempt int                 `json:"retry_attempt,omitempty"`
-	RetryDueAt   time.Time           `json:"retry_due_at,omitempty"`
+	RetryDueAt   time.Time           `json:"retry_due_at,omitzero"`
 	Targets      []SystemPauseTarget `json:"targets,omitempty"`
 }
 
@@ -986,8 +986,8 @@ type SystemPauseState struct {
 	Reason       string    `json:"reason,omitempty"`
 	GraceSeconds *int      `json:"grace_seconds,omitempty"`
 	Immediate    bool      `json:"immediate,omitempty"`
-	PausedAt     time.Time `json:"paused_at,omitempty"`
-	UpdatedAt    time.Time `json:"updated_at,omitempty"`
+	PausedAt     time.Time `json:"paused_at,omitzero"`
+	UpdatedAt    time.Time `json:"updated_at,omitzero"`
 	// Generation is the monotonic system intent generation; every global pause/resume bumps it.
 	Generation uint64 `json:"generation,omitempty"`
 	// Revision is the monotonic progress revision within this generation. Every recorded target
@@ -1017,7 +1017,7 @@ type WorkerEstopOutcomes struct {
 	WorkerAcks         []WorkerEstopAck `json:"worker_acks,omitempty"`
 	UnreachableWorkers []string         `json:"unreachable_workers,omitempty"`
 	KilledLeases       int              `json:"killed_leases,omitempty"`
-	ReportedAt         time.Time        `json:"reported_at,omitempty"`
+	ReportedAt         time.Time        `json:"reported_at,omitzero"`
 }
 
 // RecordWorkerEstopOutcomesReq reports the generation-scoped worker fan-out outcome to the
@@ -1069,7 +1069,7 @@ type PendingSystemPauseState struct {
 	Reason       string    `json:"reason,omitempty"`
 	GraceSeconds *int      `json:"grace_seconds,omitempty"`
 	Immediate    bool      `json:"immediate,omitempty"`
-	RequestedAt  time.Time `json:"requested_at,omitempty"`
+	RequestedAt  time.Time `json:"requested_at,omitzero"`
 	TargetRunIDs []string  `json:"target_run_ids,omitempty"`
 }
 
@@ -1078,7 +1078,7 @@ type PendingSystemPauseState struct {
 type SchedulingAdmissionLease struct {
 	LeaseID   string    `json:"lease_id"`
 	RunID     string    `json:"run_id,omitempty"`
-	ExpiresAt time.Time `json:"expires_at,omitempty"`
+	ExpiresAt time.Time `json:"expires_at,omitzero"`
 }
 
 // BeginSchedulingAdmissionReq asks OperatorActor for a side-effect admission lease.
@@ -1157,7 +1157,7 @@ type SystemPauseResp struct {
 	GraceSeconds       *int              `json:"grace_seconds,omitempty"`
 	Immediate          bool              `json:"immediate,omitempty"`
 	PausedAt           *time.Time        `json:"paused_at,omitempty"`
-	UpdatedAt          time.Time         `json:"updated_at,omitempty"`
+	UpdatedAt          time.Time         `json:"updated_at,omitzero"`
 	GlobalPausedCount  int               `json:"global_paused_count"`
 	ManualPausedCount  int               `json:"manual_paused_count"`
 	AffectedRunIDs     []string          `json:"affected_run_ids"`

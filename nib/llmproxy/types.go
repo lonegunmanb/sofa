@@ -7,8 +7,10 @@ package llmproxy
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -184,7 +186,8 @@ func validateUpstreamAuth(up Upstream) error {
 }
 
 func validateExtraHeaders(headers map[string]string) error {
-	for name, value := range headers {
+	for _, name := range slices.Sorted(maps.Keys(headers)) {
+		value := headers[name]
 		if !validHeaderName(name) {
 			return fmt.Errorf("extra header %q is not a valid HTTP header name", name)
 		}

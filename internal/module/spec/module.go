@@ -5,6 +5,7 @@ import (
 	"maps"
 	"math"
 	"math/big"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -155,7 +156,9 @@ func decodeModuleInputs(
 	inputs := make(map[string]cty.Value)
 	inputExprs := make(map[string]string)
 	inputAttrs := make(map[string]*golden.HclAttribute)
-	for attrName, attr := range block.Attributes() {
+	attrs := block.Attributes()
+	for _, attrName := range slices.Sorted(maps.Keys(attrs)) {
+		attr := attrs[attrName]
 		if isModuleFixedAttribute(attrName) || golden.MetaAttributeNames.Contains(attrName) {
 			continue
 		}

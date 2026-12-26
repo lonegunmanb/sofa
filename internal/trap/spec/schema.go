@@ -2,6 +2,7 @@ package spec
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"math/big"
 	"regexp"
@@ -124,19 +125,11 @@ func (c TrapConfig) Clone() TrapConfig {
 	cloned.PassOn = slices.Clone(c.PassOn)
 	cloned.Options = slices.Clone(c.Options)
 	cloned.Tolerations = slices.Clone(c.Tolerations)
-	if c.Reworks != nil {
-		cloned.Reworks = make([]ReworkConfig, len(c.Reworks))
-		for i, rework := range c.Reworks {
-			cloned.Reworks[i] = rework.Clone()
-		}
+	cloned.Reworks = slices.Clone(c.Reworks)
+	for i, rework := range cloned.Reworks {
+		cloned.Reworks[i] = rework.Clone()
 	}
-	if c.EnvRefs != nil {
-		refs := make(map[string]string, len(c.EnvRefs))
-		for name, target := range c.EnvRefs {
-			refs[name] = target
-		}
-		cloned.EnvRefs = refs
-	}
+	cloned.EnvRefs = maps.Clone(c.EnvRefs)
 	return cloned
 }
 

@@ -607,6 +607,7 @@ func (s *Server) RunTurn(stream harnessv2.AgentHarness_RunTurnServer) error {
 	go readTurnFrames(stream, turn)
 
 	waitCtx, cancelWait := ensureTurnDeadline(turn.ctx)
+	//nolint:tmgocheck // managed.turnMu intentionally serializes RunTurn executions on this session
 	finalEv, sendErr := sdkSess.SendAndWait(waitCtx, sdk.MessageOptions{Prompt: startReq.GetPrompt()})
 	cancelWait()
 

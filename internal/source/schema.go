@@ -3,8 +3,10 @@ package source
 
 import (
 	"fmt"
+	"maps"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -250,7 +252,7 @@ func (p *PreserveBlock) reset() {
 }
 
 func validatePreserveShape(block *golden.HclBlock, name string) error {
-	for attrName := range block.Body.Attributes {
+	for _, attrName := range slices.Sorted(maps.Keys(block.Body.Attributes)) {
 		if attrName != "url" && attrName != "branch" && attrName != "upstream" && !golden.MetaAttributeNames.Contains(attrName) {
 			return fmt.Errorf("preserve %q contains unknown attribute %q", name, attrName)
 		}

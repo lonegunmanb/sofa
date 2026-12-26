@@ -819,12 +819,26 @@ func (p *parsedSpec) effectsTarget(ref callRef) (MethodSignatureIR, bool) {
 			return signature, true
 		}
 	}
-	for _, signature := range p.effectsTargets {
-		if signature.Name == ref.method {
-			return signature, true
+	var (
+		bestKey string
+		best    MethodSignatureIR
+		found   bool
+	)
+	for fn, signature := range p.effectsTargets {
+		if signature.Name != ref.method {
+			continue
+		}
+		key := ""
+		if fn != nil {
+			key = fn.FullName()
+		}
+		if !found || key < bestKey {
+			bestKey = key
+			best = signature
+			found = true
 		}
 	}
-	return MethodSignatureIR{}, false
+	return best, found
 }
 
 // ---------------------------------------------------------------------------

@@ -195,6 +195,7 @@ func NewState(processID string, maxConcurrency, ledgerLimit int) State {
 // Clone returns a deep copy, tolerating the zero State value.
 func (s State) Clone() State {
 	out := s
+	out.tx = nil
 	out.Active = maps.Clone(s.Active)
 	out.Completed = s.Completed.Clone()
 	out.ExecCount = maps.Clone(s.ExecCount)

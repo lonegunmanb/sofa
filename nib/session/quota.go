@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -23,7 +24,8 @@ type QuotaTracker struct {
 func NewQuotaTracker(limits map[string]int) (*QuotaTracker, error) {
 	lim := make(map[string]int, len(limits))
 	rem := make(map[string]int, len(limits))
-	for k, v := range limits {
+	for _, k := range slices.Sorted(maps.Keys(limits)) {
+		v := limits[k]
 		if strings.TrimSpace(k) == "" {
 			return nil, fmt.Errorf("tool_call_quota must not contain an empty tool name")
 		}

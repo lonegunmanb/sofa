@@ -156,7 +156,10 @@ func TestNewHostSubprocessOpenerHandshakeAndCapabilities(t *testing.T) {
 
 func TestNewHostSubprocessOpenerRejectsEmptyBinary(t *testing.T) {
 	t.Parallel()
-	_, err := runtime.NewHostSubprocessOpener("  ", t.TempDir(), nil, runtime.OpenerOptions{})
+	opener, err := runtime.NewHostSubprocessOpener("  ", t.TempDir(), nil, runtime.OpenerOptions{})
+	if opener != nil {
+		t.Cleanup(func() { _ = opener.Close() })
+	}
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "path")
 }

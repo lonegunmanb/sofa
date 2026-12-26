@@ -37,7 +37,7 @@ type Entry struct {
 var (
 	registerOnce sync.Once
 	registryMu   sync.RWMutex
-	registry     = map[string]Entry{}
+	registry     = map[string]Entry{} //nolint:tmgocheck // bounded static built-in action type registry populated once via sync.Once
 	builtinTypes = []Entry{
 		{Type: TypeTool, New: func() golden.Block { return &ToolAction{} }},
 		{Type: TypeGitPush, New: func() golden.Block { return &GitPushAction{} }},

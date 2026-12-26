@@ -206,6 +206,7 @@ func runFakeAppServer() {
 								if releasePath != "" {
 									waitForFakeGate(releasePath)
 								} else {
+									//nolint:tmgocheck // fake codex subprocess intentionally holds initialize when no release gate is configured
 									time.Sleep(10 * time.Second)
 								}
 								state.logEvent("initialize-released")
@@ -800,7 +801,7 @@ func scriptWedgedTurn(notify func(string, any), state *fakeAppState, turn *fakeT
 		},
 	})
 	state.logEvent("turn/wedged:" + turn.turnID)
-	time.Sleep(60 * time.Second)
+	select {}
 }
 
 func scriptIssue82Turn(notify func(string, any), state *fakeAppState, turn *fakeTurn) {
@@ -935,6 +936,7 @@ func scriptClassicTurn(notify func(string, any), state *fakeAppState, turn *fake
 		})
 		return
 	case "slow":
+		//nolint:tmgocheck // fake codex subprocess intentionally delays turn/completed to keep turn active during concurrent tool tests
 		time.Sleep(1500 * time.Millisecond)
 		notify("turn/completed", map[string]any{
 			"threadId": turn.threadID,

@@ -3,9 +3,11 @@ package sysinfo
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/lonegunmanb/sofa/nib/sched"
@@ -168,9 +170,9 @@ func lookupCDIKey(doc map[string]any, key string) (any, bool) {
 			return value, true
 		}
 	}
-	for name, value := range doc {
+	for _, name := range slices.Sorted(maps.Keys(doc)) {
 		if strings.EqualFold(name, key) {
-			return value, true
+			return doc[name], true
 		}
 	}
 	return nil, false

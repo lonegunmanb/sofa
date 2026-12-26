@@ -498,7 +498,13 @@ func validateDecisionOptionHints(field string, hints map[string]string, options 
 	for _, option := range options {
 		declared[option] = struct{}{}
 	}
-	for key, value := range hints {
+	keys := make([]string, 0, len(hints))
+	for key := range hints {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		value := hints[key]
 		if _, ok := declared[key]; !ok {
 			return fmt.Errorf("%s key %q is not a declared option", field, key)
 		}
@@ -563,7 +569,13 @@ func scrubDecisionHintMap(fn func(string) string, hints map[string]string) map[s
 		return nil
 	}
 	out := make(map[string]string, len(hints))
-	for key, value := range hints {
+	keys := make([]string, 0, len(hints))
+	for key := range hints {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		value := hints[key]
 		out[fn(key)] = fn(value)
 	}
 	return out

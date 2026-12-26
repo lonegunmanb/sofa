@@ -434,7 +434,13 @@ func validateNibStructuredAnswers(
 		required = append(required, question.ID)
 	}
 	answered := false
-	for id, answer := range answers {
+	answerIDs := make([]string, 0, len(answers))
+	for id := range answers {
+		answerIDs = append(answerIDs, id)
+	}
+	sort.Strings(answerIDs)
+	for _, id := range answerIDs {
+		answer := answers[id]
 		question, ok := byID[id]
 		if !ok {
 			return fmt.Errorf("unknown question ID %q", id)

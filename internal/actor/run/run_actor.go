@@ -218,17 +218,17 @@ type nodeStateRecord struct {
 	ControlVersion uint64 `json:"control_version,omitempty"`
 	// IssuedAt is the original persisted nib submission issuance time. It is never extended on
 	// retries and drives the 7d - 2*MaxClockSkew RESULT_UNKNOWN cutoff for missing tasks.
-	IssuedAt time.Time `json:"issued_at,omitempty"`
+	IssuedAt time.Time `json:"issued_at,omitzero"`
 	// ResultUnknown marks a missing nib task beyond the unacked terminal retention window.
 	ResultUnknown bool `json:"result_unknown,omitempty"`
 	// TerminalAckPending marks a terminal receipt whose adoption was persisted and whose
 	// AckTaskTerminal has not yet been confirmed. A crash only retries the final ACK step.
 	TerminalAckPending    bool      `json:"terminal_ack_pending,omitempty"`
 	TerminalAdoptedGen    uint64    `json:"terminal_adopted_generation,omitempty"`
-	TerminalFinishedAt    time.Time `json:"terminal_finished_at,omitempty"`
+	TerminalFinishedAt    time.Time `json:"terminal_finished_at,omitzero"`
 	TerminalOutcomeDigest string    `json:"terminal_outcome_digest,omitempty"`
 	TerminalArtifactPin   string    `json:"terminal_artifact_pin,omitempty"`
-	ReauthorizedAt        time.Time `json:"reauthorized_at,omitempty"`
+	ReauthorizedAt        time.Time `json:"reauthorized_at,omitzero"`
 	PendingDecisionID     string    `json:"pending_decision_id,omitempty"`
 	// DecisionAnswered distinguishes a card answered in the Decision Center from the pending
 	// card of the same ID. The ID is retained until an accepted nib ResumeTask consumes it.
@@ -430,12 +430,12 @@ type persistedRunState struct {
 	Status             RunStatus `json:"status"`
 	ManualPaused       bool      `json:"manual_paused"`
 	PauseSource        string    `json:"pause_source,omitempty"`
-	PauseGraceDeadline time.Time `json:"pause_grace_deadline,omitempty"`
+	PauseGraceDeadline time.Time `json:"pause_grace_deadline,omitzero"`
 	// ForcePause records an immediate or grace-expired cancellation intent until every
 	// in-flight nod task is confirmed canceled. It keeps the run reconcilable after a
 	// failed cancellation RPC instead of settling prematurely into PAUSED.
 	ForcePause bool      `json:"force_pause,omitempty"`
-	PausedAt   time.Time `json:"paused_at,omitempty"`
+	PausedAt   time.Time `json:"paused_at,omitzero"`
 	// ResumeQueued records a ResumeRun that arrived while the run was still PAUSING. The resume is
 	// applied by the reconcile turn that observes the settle into PAUSED, so a cooperative hand-in
 	// is never raced by an immediate restart.
@@ -564,6 +564,9 @@ type RunActor struct {
 	gitDispatchTrackers map[string]*gitDispatchRunTracker
 	// deletingGitRuns fences new Git dispatch admission once deletion begins. Guarded by mu.
 	deletingGitRuns map[string]struct{}
+	// pubCursor tracks the last attempted pending publication address for deterministic
+	// round-robin fairness across capped publication batches. Guarded by mu.
+	pubCursor string
 	// deleteCanceledGitOps records exact pending Git tokens canceled by deletion so a late
 	// callback still settles safely after a run-level fence rollback. Guarded by mu.
 	deleteCanceledGitOps map[gitDeleteCancelKey]struct{}
@@ -818,9 +821,19 @@ func (a *RunActor) prepareTrapPollReminder(ctx context.Context, st persistedRunS
 	}
 }
 
+func sortedMapKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 // findTrapPollStepByReminder locates the parked polling step a reminder name belongs to.
 func findTrapPollStepByReminder(st persistedRunState, reminderName string) (string, int, AfterStepRecord, bool) {
-	for canon, rec := range st.Nodes {
+	for _, canon := range sortedMapKeys(st.Nodes) {
+		rec := st.Nodes[canon]
 		if rec == nil {
 			continue
 		}
@@ -1651,6 +1664,8 @@ func (a *RunActor) registerFreshRunAdmission(ctx context.Context, st persistedRu
 	}, nil
 }
 
+var rejectedAdmissionCleanupTimeout = protocol.DefaultFastActorRPCTimeout
+
 // cleanupRejectedRunAdmission removes the persisted Run state installed by a StartRun whose
 // OperatorActor admission was refused, so a retry is not treated as an existing Run.
 func (a *RunActor) cleanupRejectedRunAdmission(ctx context.Context) {
@@ -1662,10 +1677,10 @@ func (a *RunActor) cleanupRejectedRunAdmission(ctx context.Context) {
 	if sm == nil {
 		return
 	}
-	remCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
+	remCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), rejectedAdmissionCleanupTimeout) //nolint:tmgocheck // fresh bounded persistence budget must start after acquiring a.mu
 	defer cancel()
-	_ = sm.Remove(remCtx, runStateKey)
-	_ = sm.Save(remCtx)
+	_ = sm.Remove(remCtx, runStateKey) //nolint:tmgocheck // a.mu intentionally serializes actor state removal with cache invalidation
+	_ = sm.Save(remCtx)                //nolint:tmgocheck // a.mu intentionally serializes actor state removal with cache invalidation
 }
 
 // StartRun initializes a Run from its .sofaplan archive, pins source SHAs, seeds gitx.Ledger,
@@ -3126,7 +3141,7 @@ func (a *RunActor) resumePendingSupersededNibCancels(ctx context.Context) (bool,
 		}
 		if err := a.cancelSupersededNibTaskWithReason(ctx, action, "writable_paths_refresh:"+action.NodeAddr); err != nil {
 			a.ensureReconcileReminder(ctx)
-			return true, &ReconcileResp{RunID: runID, ErrorMessage: err.Error()}, nil
+			return true, &ReconcileResp{RunID: runID, ErrorMessage: err.Error()}, nil //nolint:nilerr // error is intentionally surfaced via ReconcileResp.ErrorMessage
 		}
 		if err := a.consumePendingSupersededNibCancel(ctx, action); err != nil {
 			a.ensureReconcileReminder(ctx)
@@ -3442,6 +3457,86 @@ func (a *RunActor) loadReconcileLoopState(ctx context.Context) (persistedRunStat
 	return st, nil, nil
 }
 
+func (a *RunActor) recheckQueuedResumeGateLocked(ctx context.Context, cur *persistedRunState) (proceed, cont bool, err error) {
+	a.mu.Unlock()
+	gateResp, gateErr := a.systemPauseGate(ctx)
+	if gateErr != nil {
+		return false, false, gateErr
+	}
+	if gateResp != nil && gateResp.Paused {
+		return false, false, nil
+	}
+	a.mu.Lock()
+	reloaded, ok, lErr := a.loadStateLocked(ctx)
+	if lErr != nil {
+		a.mu.Unlock()
+		return false, false, lErr
+	}
+	if !ok || reloaded.Status != RunStatusPaused || !reloaded.ResumeQueued {
+		a.mu.Unlock()
+		return false, false, nil
+	}
+	if reloaded.ResumeQueuedSource == PauseSourceGlobal && reloaded.ResumeQueuedGeneration > 0 {
+		a.mu.Unlock()
+		return false, true, nil
+	}
+	*cur = reloaded
+	return true, false, nil
+}
+
+func (a *RunActor) refreshQueuedResumeTargetsLocked(
+	ctx context.Context,
+	cur *persistedRunState,
+	refreshTargets []writablePathsRefreshTarget,
+	queuedGlobal bool,
+	queuedSource string,
+	queuedGeneration uint64,
+) (proceed, cont bool, err error) {
+	a.mu.Unlock()
+	resolved, rErr := a.resolveWritablePathsRefreshCheckpoints(ctx, refreshTargets)
+	if rErr != nil {
+		a.ensureReconcileReminder(ctx)
+		return false, false, rErr
+	}
+	// Recheck the durable manual gate after the fallible lookup: an operator can commit a
+	// system pause while this turn is outside a.mu, and the queued intent must stay parked.
+	if !queuedGlobal {
+		gateResp, gateErr := a.systemPauseGate(ctx)
+		if gateErr != nil {
+			return false, false, gateErr
+		}
+		if gateResp != nil && gateResp.Paused {
+			return false, false, nil
+		}
+	}
+	a.mu.Lock()
+	reloaded, ok, lErr := a.loadStateLocked(ctx)
+	if lErr != nil {
+		a.mu.Unlock()
+		return false, false, lErr
+	}
+	if !ok || reloaded.Status != RunStatusPaused || !reloaded.ResumeQueued ||
+		reloaded.ResumeQueuedSource != queuedSource || reloaded.ResumeQueuedGeneration != queuedGeneration {
+		a.mu.Unlock()
+		return false, false, nil
+	}
+	if reloaded.ResumeQueuedSource == PauseSourceGlobal && reloaded.ResumeQueuedGeneration > 0 &&
+		reloaded.ResumeQueuedGeneration < reloaded.AppliedSystemGeneration {
+		reloaded.ResumeQueued = false
+		reloaded.ResumeQueuedSource = ""
+		reloaded.ResumeQueuedGeneration = 0
+		if sErr := a.saveStateLocked(ctx, reloaded); sErr != nil {
+			a.mu.Unlock()
+			return false, false, sErr
+		}
+		a.mu.Unlock()
+		return false, true, nil
+	}
+	applyWritablePathsRefreshTargetsLocked(&reloaded, resolved)
+	*cur = reloaded
+	return true, false, nil
+}
+
 // applyQueuedResume applies a ResumeRun that arrived while the run was still PAUSING. It reports
 // whether the reconcile loop should continue. A manual queued resume is fenced by the durable
 // global pause lock and stays queued (preserving manual provenance) until SystemResume.
@@ -3468,79 +3563,19 @@ func (a *RunActor) applyQueuedResume(ctx context.Context) (bool, error) {
 		a.mu.Unlock()
 		return true, nil
 	}
+	if !queuedGlobal {
+		proceed, cont, err := a.recheckQueuedResumeGateLocked(ctx, &cur)
+		if !proceed {
+			return cont, err
+		}
+	}
 	queuedSource := cur.ResumeQueuedSource
 	queuedGeneration := cur.ResumeQueuedGeneration
-	if !queuedGlobal {
-		a.mu.Unlock()
-		gateResp, gateErr := a.systemPauseGate(ctx)
-		if gateErr != nil {
-			return false, gateErr
-		}
-		if gateResp != nil && gateResp.Paused {
-			return false, nil
-		}
-		a.mu.Lock()
-		cur, ok, lErr = a.loadStateLocked(ctx)
-		if lErr != nil {
-			a.mu.Unlock()
-			return false, lErr
-		}
-		if !ok || cur.Status != RunStatusPaused || !cur.ResumeQueued {
-			a.mu.Unlock()
-			return false, nil
-		}
-		if cur.ResumeQueuedSource == PauseSourceGlobal && cur.ResumeQueuedGeneration > 0 {
-			a.mu.Unlock()
-			return true, nil
-		}
-		queuedSource = cur.ResumeQueuedSource
-		queuedGeneration = cur.ResumeQueuedGeneration
-	}
 	if refreshTargets := collectWritablePathsRefreshTargetsLocked(cur); len(refreshTargets) > 0 {
-		a.mu.Unlock()
-		resolved, rErr := a.resolveWritablePathsRefreshCheckpoints(ctx, refreshTargets)
-		if rErr != nil {
-			a.ensureReconcileReminder(ctx)
-			return false, rErr
+		proceed, cont, err := a.refreshQueuedResumeTargetsLocked(ctx, &cur, refreshTargets, queuedGlobal, queuedSource, queuedGeneration)
+		if !proceed {
+			return cont, err
 		}
-		// Recheck the durable manual gate after the fallible lookup: an operator can commit a
-		// system pause while this turn is outside a.mu, and the queued intent must stay parked.
-		if !queuedGlobal {
-			gateResp, gateErr := a.systemPauseGate(ctx)
-			if gateErr != nil {
-				return false, gateErr
-			}
-			if gateResp != nil && gateResp.Paused {
-				return false, nil
-			}
-		}
-		a.mu.Lock()
-		cur, ok, lErr = a.loadStateLocked(ctx)
-		if lErr != nil {
-			a.mu.Unlock()
-			return false, lErr
-		}
-		if !ok || cur.Status != RunStatusPaused || !cur.ResumeQueued {
-			a.mu.Unlock()
-			return false, nil
-		}
-		if cur.ResumeQueuedSource != queuedSource || cur.ResumeQueuedGeneration != queuedGeneration {
-			a.mu.Unlock()
-			return false, nil
-		}
-		if cur.ResumeQueuedSource == PauseSourceGlobal && cur.ResumeQueuedGeneration > 0 &&
-			cur.ResumeQueuedGeneration < cur.AppliedSystemGeneration {
-			cur.ResumeQueued = false
-			cur.ResumeQueuedSource = ""
-			cur.ResumeQueuedGeneration = 0
-			if sErr := a.saveStateLocked(ctx, cur); sErr != nil {
-				a.mu.Unlock()
-				return false, sErr
-			}
-			a.mu.Unlock()
-			return true, nil
-		}
-		applyWritablePathsRefreshTargetsLocked(&cur, resolved)
 	}
 	waitingWorkers := a.applyResumeReducerLockedWithMode(&cur, cur.ResumeQueuedSource == PauseSourceGlobal)
 	if !runHasPendingWritablePathsRefresh(cur) {
@@ -5677,7 +5712,8 @@ func applyModuleBoundInputs(rec *nodeStateRecord, inputs map[string]cty.Value, r
 		return nil
 	}
 	rec.BoundInputs = make(map[string]WireValue, len(inputs))
-	for k, v := range inputs {
+	for _, k := range sortedMapKeys(inputs) {
+		v := inputs[k]
 		wv, wErr := EncodeWireValue(v)
 		if wErr != nil {
 			return wErr
@@ -7166,12 +7202,7 @@ func (a *RunActor) newWorkerDispatchAction(
 	generation := nibNodeGeneration(rec)
 	taskID := nibTaskID(st.RunID, rec.CanonicalAddress, NibTaskRoleWorker, generation)
 	prepareNibWorkerIdentity(rec, taskID, generation, a.nibClock())
-	if cfg, decodeErr := decodeNibWorkerConfig(matJSON); decodeErr == nil {
-		rec.InitialWritablePathsRestricted = cfg.WritablePaths != nil
-		rec.InitialWritablePaths = nilPreservingCloneStrings(cfg.WritablePaths)
-		rec.InitialWritablePathsResolved = true
-	}
-	rec.WritablePathsRefreshNeeded = false
+	syncInitialWritablePaths(rec, matJSON)
 	action := dispatchNodeAction{
 		canonAddr:      rec.CanonicalAddress,
 		taskID:         taskID,
@@ -7226,6 +7257,15 @@ func (a *RunActor) newWorkerDispatchAction(
 	}
 	rec.SubmitUnconfirmed = true
 	return action
+}
+
+func syncInitialWritablePaths(rec *nodeStateRecord, matJSON []byte) {
+	if cfg, decodeErr := decodeNibWorkerConfig(matJSON); decodeErr == nil {
+		rec.InitialWritablePathsRestricted = cfg.WritablePaths != nil
+		rec.InitialWritablePaths = nilPreservingCloneStrings(cfg.WritablePaths)
+		rec.InitialWritablePathsResolved = true
+	}
+	rec.WritablePathsRefreshNeeded = false
 }
 
 // applyResumeDispatchFields copies transient checkpoint-resume context only into the generation
@@ -9496,6 +9536,82 @@ func (a *RunActor) forcePauseMerges(ctx context.Context, toCancel []cancelMergeA
 	}
 }
 
+func (a *RunActor) resolveResumeRefreshTargetsLocked(
+	ctx context.Context,
+	st *persistedRunState,
+	refreshTargets []writablePathsRefreshTarget,
+	source string,
+	reqGen uint64,
+	globalGen bool,
+) (earlyResp *ResumeRunResp, err error) {
+	// Persist the resume intent before the fallible checkpoint lookup so a transient nib/blob
+	// failure cannot strand the grant-triggered mount refresh: reconcile retries it, and an
+	// identical grant replay converges. A newer operator pause clears the queued intent.
+	ownedRefreshResume := st.Status == RunStatusPaused
+	ownedRefreshSource := ""
+	ownedRefreshGeneration := uint64(0)
+	if ownedRefreshResume {
+		if err := a.persistOwnedRefreshResumeLocked(ctx, st, source, reqGen, globalGen); err != nil {
+			a.mu.Unlock()
+			return nil, err
+		}
+		ownedRefreshSource = st.ResumeQueuedSource
+		ownedRefreshGeneration = st.ResumeQueuedGeneration
+	}
+	a.mu.Unlock()
+	resolved, rErr := a.resolveWritablePathsRefreshCheckpoints(ctx, refreshTargets)
+	if rErr != nil {
+		a.ensureReconcileReminder(ctx)
+		return nil, rErr
+	}
+	// Re-check the durable manual gate after the lookup: an operator can commit a system pause
+	// while this turn is outside a.mu.
+	if blocked, gateErr := a.rejectManualResumeWhilePaused(ctx, source); gateErr != nil || blocked != nil {
+		return blocked, gateErr
+	}
+	a.mu.Lock()
+	reloaded, badResp, err := a.loadResumeStateLocked(ctx)
+	if err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	if badResp != nil {
+		a.mu.Unlock()
+		return badResp, nil
+	}
+	// Revalidate the resume intent against the reloaded state and reapply global preparation
+	// so AppliedSystemGeneration advances on the state that will actually be saved.
+	skipResp, nextGlobalGen, prepErr := a.prepareGlobalResumeLocked(ctx, &reloaded, source, reqGen)
+	if prepErr != nil {
+		a.mu.Unlock()
+		return nil, prepErr
+	}
+	if skipResp != nil {
+		a.mu.Unlock()
+		return skipResp, nil
+	}
+	if ownedRefreshResume && reloaded.Status != RunStatusRunning &&
+		(!reloaded.PendingWritablePathsRefreshResume || !reloaded.ResumeQueued ||
+			reloaded.ResumeQueuedSource != ownedRefreshSource ||
+			reloaded.ResumeQueuedGeneration != ownedRefreshGeneration) {
+		a.mu.Unlock()
+		return skippedResumeResp(reloaded), nil
+	}
+	if reloaded.Status == RunStatusPausing {
+		queuedResp, qErr := a.queueResumeWhilePausing(ctx, &reloaded, source, reqGen, nextGlobalGen)
+		if qErr != nil {
+			a.mu.Unlock()
+			return nil, qErr
+		}
+		a.mu.Unlock()
+		a.syncOperatorAndEvents(ctx, reloaded)
+		return queuedResp, nil
+	}
+	applyWritablePathsRefreshTargetsLocked(&reloaded, resolved)
+	*st = reloaded
+	return nil, nil
+}
+
 // ResumeRun clears manual pause, resets paused/failed workers back to PENDING (leaving checkpoints intact),
 // and triggers reconciliation. A run that is still PAUSING cannot be resumed on this turn: the queued
 // intent is persisted instead and applied by the reconcile pass that observes the settle into PAUSED.
@@ -9538,73 +9654,10 @@ func (a *RunActor) ResumeRun(ctx context.Context, req *ResumeRunReq) (*ResumeRun
 	}
 
 	if refreshTargets := collectWritablePathsRefreshTargetsLocked(st); len(refreshTargets) > 0 {
-		// Persist the resume intent before the fallible checkpoint lookup so a transient nib/blob
-		// failure cannot strand the grant-triggered mount refresh: reconcile retries it, and an
-		// identical grant replay converges. A newer operator pause clears the queued intent.
-		ownedRefreshResume := st.Status == RunStatusPaused
-		ownedRefreshSource := ""
-		ownedRefreshGeneration := uint64(0)
-		if ownedRefreshResume {
-			if err := a.persistOwnedRefreshResumeLocked(ctx, &st, source, req.Generation, globalGen); err != nil {
-				a.mu.Unlock()
-				return nil, err
-			}
-			ownedRefreshSource = st.ResumeQueuedSource
-			ownedRefreshGeneration = st.ResumeQueuedGeneration
+		earlyResp, rErr := a.resolveResumeRefreshTargetsLocked(ctx, &st, refreshTargets, source, req.Generation, globalGen)
+		if rErr != nil || earlyResp != nil {
+			return earlyResp, rErr
 		}
-		a.mu.Unlock()
-		resolved, rErr := a.resolveWritablePathsRefreshCheckpoints(ctx, refreshTargets)
-		if rErr != nil {
-			a.ensureReconcileReminder(ctx)
-			return nil, rErr
-		}
-		// Re-check the durable manual gate after the lookup: an operator can commit a system pause
-		// while this turn is outside a.mu.
-		if blocked, gateErr := a.rejectManualResumeWhilePaused(ctx, source); gateErr != nil || blocked != nil {
-			return blocked, gateErr
-		}
-		a.mu.Lock()
-		st, badResp, err = a.loadResumeStateLocked(ctx)
-		if err != nil {
-			a.mu.Unlock()
-			return nil, err
-		}
-		if badResp != nil {
-			a.mu.Unlock()
-			return badResp, nil
-		}
-		// Revalidate the resume intent against the reloaded state and reapply global preparation
-		// so AppliedSystemGeneration advances on the state that will actually be saved.
-		skipResp, globalGen, prepErr = a.prepareGlobalResumeLocked(ctx, &st, source, req.Generation)
-		if prepErr != nil {
-			a.mu.Unlock()
-			return nil, prepErr
-		}
-		if skipResp != nil {
-			a.mu.Unlock()
-			return skipResp, nil
-		}
-		if ownedRefreshResume && st.Status != RunStatusRunning &&
-			(!st.PendingWritablePathsRefreshResume || !st.ResumeQueued ||
-				st.ResumeQueuedSource != ownedRefreshSource ||
-				st.ResumeQueuedGeneration != ownedRefreshGeneration) {
-			// A newer operator pause superseded the grant-owned refresh intent while the fallible
-			// checkpoint lookup was in flight. Leave the parked run untouched instead of
-			// resurrecting it from a stale lookup result.
-			a.mu.Unlock()
-			return skippedResumeResp(st), nil
-		}
-		if st.Status == RunStatusPausing {
-			queuedResp, qErr := a.queueResumeWhilePausing(ctx, &st, source, req.Generation, globalGen)
-			if qErr != nil {
-				a.mu.Unlock()
-				return nil, qErr
-			}
-			a.mu.Unlock()
-			a.syncOperatorAndEvents(ctx, st)
-			return queuedResp, nil
-		}
-		applyWritablePathsRefreshTargetsLocked(&st, resolved)
 	}
 
 	waitingWorkers := a.applyResumeReducerLockedWithMode(&st, source == PauseSourceGlobal || source == PauseSourceEstop)
@@ -9617,6 +9670,10 @@ func (a *RunActor) ResumeRun(ctx context.Context, req *ResumeRunReq) (*ResumeRun
 	}
 	a.mu.Unlock()
 
+	return a.finalizeResumePostUnlock(ctx, st, waitingWorkers)
+}
+
+func (a *RunActor) finalizeResumePostUnlock(ctx context.Context, st persistedRunState, waitingWorkers []string) (*ResumeRunResp, error) {
 	wakeErr := a.wakeAnsweredWaitingWorkers(ctx, st.RunID, waitingWorkers)
 	a.mu.Lock()
 	if cur, ok, lErr := a.loadStateLocked(ctx); lErr == nil && ok {
@@ -9625,9 +9682,7 @@ func (a *RunActor) ResumeRun(ctx context.Context, req *ResumeRunReq) (*ResumeRun
 	a.mu.Unlock()
 
 	a.syncOperatorAndEvents(ctx, st)
-	if a.opts.ReminderScheduler != nil && a.ID() != "" {
-		_ = a.opts.ReminderScheduler.EnsureReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder, a.opts.ReconcileInterval, a.opts.ReconcileInterval)
-	}
+	a.ensureReconcileReminder(ctx)
 	// Reconcile is the idempotent convergence point: it re-attempts any parked resume and
 	// dispatches freshly bumped FAILED workers, so a transient wake RPC failure does not
 	// strand a FAILED worker. The wake error is still surfaced for the existing lost-reply
@@ -12678,13 +12733,15 @@ func (a *RunActor) tryResolveBranchBaseSHALocked(
 		return "", false, nil
 	}
 	// 1. Pinned source branches.
-	for _, s := range st.Sources {
+	for _, key := range sortedMapKeys(st.Sources) {
+		s := st.Sources[key]
 		if s.Branch == branch && (repoURL == "" || gitx.NormalizeRepoURL(s.URL) == gitx.NormalizeRepoURL(repoURL)) {
 			return s.CommitSHA, false, nil
 		}
 	}
 	// 2. Completed upstream worker or merge nodes producing work_branch == branch.
-	for _, other := range st.Nodes {
+	for _, key := range sortedMapKeys(st.Nodes) {
+		other := st.Nodes[key]
 		if other.WorkBranch == branch && other.CommitSHA != "" &&
 			(repoURL == "" || other.RepoURL == "" || gitx.NormalizeRepoURL(other.RepoURL) == gitx.NormalizeRepoURL(repoURL)) {
 			return other.CommitSHA, false, nil
@@ -12710,13 +12767,15 @@ func (a *RunActor) resolveBranchBaseSHA(
 	repoURL, branch string,
 ) (string, error) {
 	// 1. Pinned source branches.
-	for _, s := range st.Sources {
+	for _, key := range sortedMapKeys(st.Sources) {
+		s := st.Sources[key]
 		if s.Branch == branch && (repoURL == "" || gitx.NormalizeRepoURL(s.URL) == gitx.NormalizeRepoURL(repoURL)) {
 			return s.CommitSHA, nil
 		}
 	}
 	// 2. Completed upstream worker or merge nodes producing work_branch == branch.
-	for _, rec := range st.Nodes {
+	for _, key := range sortedMapKeys(st.Nodes) {
+		rec := st.Nodes[key]
 		if rec.WorkBranch == branch && rec.CommitSHA != "" &&
 			(repoURL == "" || rec.RepoURL == "" || gitx.NormalizeRepoURL(rec.RepoURL) == gitx.NormalizeRepoURL(repoURL)) {
 			return rec.CommitSHA, nil
@@ -12856,7 +12915,8 @@ func (a *RunActor) scopedPlanForEval(st *persistedRunState, p *plan.Plan, module
 			varMap = existingVar.AsValueMap()
 		}
 	}
-	for k, wv := range modRec.BoundInputs {
+	for _, k := range sortedMapKeys(modRec.BoundInputs) {
+		wv := modRec.BoundInputs[k]
 		v, err := wv.DecodeWireValue()
 		if err != nil {
 			return nil, err
@@ -12969,7 +13029,8 @@ func addModuleRuntimeResult(rt *RuntimeState, st *persistedRunState, n plan.Node
 		return nil
 	}
 	outs := make(map[string]cty.Value, len(rec.ModuleOutputs))
-	for k, eo := range rec.ModuleOutputs {
+	for _, k := range sortedMapKeys(rec.ModuleOutputs) {
+		eo := rec.ModuleOutputs[k]
 		v, err := eo.DecodeValue()
 		if err != nil {
 			return err
@@ -13052,7 +13113,8 @@ func (a *RunActor) evaluatePlanOutputsMap(p *plan.Plan, evalCtx *hcl.EvalContext
 	}
 	specs := p.Outputs()
 	out := make(map[string]EvaluatedOutput, len(vals))
-	for name, val := range vals {
+	for _, name := range sortedMapKeys(vals) {
+		val := vals[name]
 		spec := specs[name]
 		wv, err := EncodeWireValue(val)
 		if err != nil {
@@ -13496,7 +13558,8 @@ func allDAGNodesSucceeded(st *persistedRunState) bool {
 }
 
 func hasInFlightExecution(st *persistedRunState) bool {
-	for _, rec := range st.Nodes {
+	for _, key := range sortedMapKeys(st.Nodes) {
+		rec := st.Nodes[key]
 		if hasActiveAfterStep(rec) {
 			return true
 		}
@@ -14446,7 +14509,9 @@ func extractMergeSandboxConfig(
 	if !ok || sbObj == cty.NilVal || sbObj.IsNull() || !sbObj.IsKnown() || !sbObj.Type().IsObjectType() {
 		return sandboxspec.SandboxConfig{}, nil
 	}
-	for _, v := range sbObj.AsValueMap() {
+	sbMap := sbObj.AsValueMap()
+	for _, key := range sortedMapKeys(sbMap) {
+		v := sbMap[key]
 		if addr := readCtyStringAttr(v, "address"); addr != "" {
 			if cfg, ok, err := lookupSandboxByAddr(plans, addr); ok {
 				return cfg, err
@@ -14846,7 +14911,8 @@ func authRefsForRepo(byRepo map[string]git.AuthConfig, repoURL string) (git.Auth
 
 func findSourceCredentialRefs(st *persistedRunState, repoURL string) (*string, *string) {
 	norm := gitx.NormalizeRepoURL(repoURL)
-	for _, s := range st.Sources {
+	for _, key := range sortedMapKeys(st.Sources) {
+		s := st.Sources[key]
 		if norm == "" || gitx.NormalizeRepoURL(s.URL) == norm {
 			return s.TokenRef, s.SSHKeyRef
 		}
@@ -16265,7 +16331,8 @@ func lookupNodeRecordLocked(st *persistedRunState, addr string) *nodeStateRecord
 	if rec := st.Nodes[trimmed]; rec != nil {
 		return rec
 	}
-	for _, rec := range st.Nodes {
+	for _, key := range sortedMapKeys(st.Nodes) {
+		rec := st.Nodes[key]
 		if rec == nil {
 			continue
 		}

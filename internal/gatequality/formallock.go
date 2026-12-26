@@ -77,7 +77,13 @@ func CheckFormalLockGuard(root string) ([]FormalLockViolation, error) {
 	}
 
 	var violations []FormalLockViolation
-	for _, files := range dirFiles {
+	dirs := make([]string, 0, len(dirFiles))
+	for dir := range dirFiles {
+		dirs = append(dirs, dir)
+	}
+	sort.Strings(dirs)
+	for _, dir := range dirs {
+		files := dirFiles[dir]
 		sort.Strings(files)
 		v, err := analyzeFormalPackageFiles(root, files)
 		if err != nil {
@@ -164,30 +170,8 @@ func analyzeFormalPackageFiles(root string, files []string) ([]FormalLockViolati
 	funcs := make(map[string]*formalFuncInfo)
 
 	for _, path := range files {
-		file, err := parser.ParseFile(fset, path, nil, 0)
-		if err != nil {
-			return nil, fmt.Errorf("parse %s: %w", path, err)
-		}
-		rel, relErr := filepath.Rel(root, path)
-		if relErr != nil {
-			rel = path
-		}
-		rel = filepath.ToSlash(rel)
-
-		for _, decl := range file.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Recv != nil || fn.Body == nil || fn.Name == nil {
-				continue
-			}
-			info := &formalFuncInfo{
-				name:        fn.Name.Name,
-				file:        rel,
-				line:        fset.Position(fn.Pos()).Line,
-				isTest:      isFormalTestFunc(fn),
-				directCalls: make(map[string]struct{}),
-			}
-			inspectFormalFuncBody(fn.Body, info)
-			funcs[info.name] = info
+		if err := collectFormalFuncsFromFile(fset, root, path, funcs); err != nil {
+			return nil, err
 		}
 	}
 
@@ -207,6 +191,35 @@ func analyzeFormalPackageFiles(root string, files []string) ([]FormalLockViolati
 		}
 	}
 	return violations, nil
+}
+
+func collectFormalFuncsFromFile(fset *token.FileSet, root, path string, funcs map[string]*formalFuncInfo) error {
+	file, err := parser.ParseFile(fset, path, nil, 0)
+	if err != nil {
+		return fmt.Errorf("parse %s: %w", path, err)
+	}
+	rel, relErr := filepath.Rel(root, path)
+	if relErr != nil {
+		rel = path
+	}
+	rel = filepath.ToSlash(rel)
+
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Recv != nil || fn.Body == nil || fn.Name == nil {
+			continue
+		}
+		info := &formalFuncInfo{
+			name:        fn.Name.Name,
+			file:        rel,
+			line:        fset.Position(fn.Pos()).Line,
+			isTest:      isFormalTestFunc(fn),
+			directCalls: make(map[string]struct{}),
+		}
+		inspectFormalFuncBody(fn.Body, info)
+		funcs[info.name] = info
+	}
+	return nil
 }
 
 func isFormalTestFunc(fn *ast.FuncDecl) bool {

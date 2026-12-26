@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -106,7 +108,7 @@ func New(opts Options) (*Store, error) {
 	}
 	if opts.ReadKeys != nil {
 		store.readKeys = make(map[string]struct{}, len(opts.ReadKeys))
-		for key := range opts.ReadKeys {
+		for _, key := range slices.Sorted(maps.Keys(opts.ReadKeys)) {
 			if err := blob.ValidateKey(key); err != nil {
 				return nil, err
 			}
@@ -114,7 +116,8 @@ func New(opts Options) (*Store, error) {
 		}
 	}
 
-	for key, cached := range opts.InitialGet {
+	for _, key := range slices.Sorted(maps.Keys(opts.InitialGet)) {
+		cached := opts.InitialGet[key]
 		if err := blob.ValidateKey(key); err != nil {
 			return nil, err
 		}

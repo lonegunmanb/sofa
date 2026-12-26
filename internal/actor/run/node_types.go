@@ -258,10 +258,10 @@ type DecisionCard struct {
 	Answers           map[string]DecisionAnswer  `json:"answers,omitempty"`
 	// RequestedWritablePaths lists workspace-relative paths the node requested temporary write
 	// access to (Issue #167). The host validates and grants them; the worker never self-grants.
-	RequestedWritablePaths []string `json:"requested_writable_paths,omitempty"` //nolint:tmgocheck // optional decision field omitted when empty
+	RequestedWritablePaths []string `json:"requested_writable_paths,omitempty"`
 	// GrantedWritablePaths records the temporary writable_paths grants the host approved for this
 	// decision (Issue #167).
-	GrantedWritablePaths []string `json:"granted_writable_paths,omitempty"` //nolint:tmgocheck // optional decision field omitted when empty
+	GrantedWritablePaths []string `json:"granted_writable_paths,omitempty"`
 	HasWidget            bool     `json:"has_widget,omitempty"`
 	// WidgetBlobKey/WidgetSHA256 locate the offloaded widget HTML; WidgetHTML is the in-memory
 	// fallback used only when the actor has no BlobStore or the upload failed.
@@ -356,7 +356,7 @@ type TrapAnswer struct {
 	CommitSHA      string    `json:"commit_sha,omitempty"`
 	ArtifactIDs    []string  `json:"artifact_ids,omitempty"`
 	Epoch          uint64    `json:"epoch"`
-	AnsweredAt     time.Time `json:"answered_at,omitempty"`
+	AnsweredAt     time.Time `json:"answered_at,omitzero"`
 }
 
 // NodeOutboxMessageID returns the deterministic outbox identity of one node event, so an
@@ -432,7 +432,7 @@ type DispatchSpec struct {
 	RequiredArch  string          `json:"required_arch,omitempty"`
 	Worker        json.RawMessage `json:"worker"`
 	// GrantedWritablePaths carries the node's accumulated temporary writable_paths grants (Issue #167).
-	GrantedWritablePaths []string `json:"granted_writable_paths,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	GrantedWritablePaths []string `json:"granted_writable_paths,omitempty"`
 	SystemPrompt         string   `json:"system_prompt,omitempty"`
 	Prompt               string   `json:"prompt,omitempty"`
 	QCPrompt             string   `json:"qc_prompt,omitempty"`
@@ -511,7 +511,7 @@ type StartOrResumeReq struct {
 	SensitiveVarValues []string `json:"sensitive_var_values,omitempty"`
 	// GrantedWritablePaths carries the node's accumulated temporary writable_paths grants
 	// (Issue #167) so a resumed or refreshed dispatch re-applies them to the worker session.
-	GrantedWritablePaths  []string                   `json:"granted_writable_paths,omitempty"` //nolint:tmgocheck // optional dispatch field omitted when empty
+	GrantedWritablePaths  []string                   `json:"granted_writable_paths,omitempty"`
 	BundlePath            string                     `json:"bundle_path,omitempty"`
 	TargetPlatform        *harnessinstaller.Platform `json:"target_platform,omitempty"`
 	MaxGatekeeperReworks  int                        `json:"max_gatekeeper_reworks,omitempty"`
@@ -641,7 +641,7 @@ type SubmitDecisionReq struct {
 	// GrantWritablePaths carries the operator-approved temporary writable_paths grants attached to
 	// a decision answer (Issue #167). The host validates and applies them; the worker never
 	// self-grants.
-	GrantWritablePaths []string `json:"grant_writable_paths,omitempty"` //nolint:tmgocheck // optional decision field omitted when empty
+	GrantWritablePaths []string `json:"grant_writable_paths,omitempty"`
 }
 
 // SubmitDecisionResp returns the updated DecisionCard and whether execution auto-resumed.
@@ -653,7 +653,7 @@ type SubmitDecisionResp struct {
 	AutoResumed bool          `json:"auto_resumed"`
 	// GrantedWritablePaths echoes the node's accumulated temporary writable_paths grants after the
 	// decision was applied (Issue #167).
-	GrantedWritablePaths []string `json:"granted_writable_paths,omitempty"` //nolint:tmgocheck // optional decision field omitted when empty
+	GrantedWritablePaths []string `json:"granted_writable_paths,omitempty"` //nolint:tmgocheck // optional decision response field omitted when empty by contract
 }
 
 // GrantNodeWritablePathsReq appends temporary writable_paths grants to a running node
@@ -871,7 +871,7 @@ type MintScopedBlobURLResp struct {
 	ErrorMessage string            `json:"error_message,omitempty"`
 	URL          string            `json:"url,omitempty"`
 	Method       string            `json:"method,omitempty"`
-	ExpiresAt    time.Time         `json:"expires_at,omitempty"`
+	ExpiresAt    time.Time         `json:"expires_at,omitzero"`
 	Headers      map[string]string `json:"headers,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 }
 

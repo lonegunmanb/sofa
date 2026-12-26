@@ -184,7 +184,7 @@ func (w *TaskWorker) fenceActiveForEmergencyStop(generation uint64) ([]handleSto
 			taskIDs = append(taskIDs, act.assign.TaskID)
 		}
 		if w.stateMachine != nil {
-			_, _ = w.stateMachine.OnRequestAbort(context.Background(), &domain.ControlReq{
+			_, _ = w.stateMachine.OnRequestAbort(context.Background(), &domain.ControlReq{ //nolint:tmgocheck // in-memory actor serialized atomically with w.active under w.mu
 				ProcessID:  act.assign.ProcessID,
 				LeaseID:    act.assign.LeaseID,
 				TaskID:     act.assign.TaskID,
@@ -193,12 +193,12 @@ func (w *TaskWorker) fenceActiveForEmergencyStop(generation uint64) ([]handleSto
 			})
 			switch act.phase {
 			case domain.PhaseReserving:
-				_, _ = w.stateMachine.OnRollbackReserve(context.Background(), &domain.RollbackReserveReq{
+				_, _ = w.stateMachine.OnRollbackReserve(context.Background(), &domain.RollbackReserveReq{ //nolint:tmgocheck // in-memory actor serialized atomically with w.active under w.mu
 					ProcessID: act.assign.ProcessID,
 					Key:       act.key,
 				})
 			case domain.PhaseRunning:
-				_, _ = w.stateMachine.OnSettleActive(context.Background(), &domain.SettleActiveReq{
+				_, _ = w.stateMachine.OnSettleActive(context.Background(), &domain.SettleActiveReq{ //nolint:tmgocheck // in-memory actor serialized atomically with w.active under w.mu
 					ProcessID:          act.assign.ProcessID,
 					Key:                act.key,
 					MarkFenced:         true,

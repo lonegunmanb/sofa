@@ -3,6 +3,8 @@ package plan
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/lonegunmanb/golden"
@@ -178,7 +180,8 @@ func encodeWireModule(node NodeSpec) (*wireModule, error) {
 		return nil, fmt.Errorf("module %q: %w", node.Address, err)
 	}
 	inputs := make(map[string]wireValue, len(node.Module.Inputs))
-	for k, v := range node.Module.Inputs {
+	for _, k := range slices.Sorted(maps.Keys(node.Module.Inputs)) {
+		v := node.Module.Inputs[k]
 		encodedInput, err := encodeValue(v)
 		if err != nil {
 			return nil, fmt.Errorf("module %q input %q: %w", node.Address, k, err)
@@ -206,7 +209,8 @@ func encodeWireModule(node NodeSpec) (*wireModule, error) {
 
 func encodeWireOutputs(outputs map[string]OutputSpec) (map[string]wireOutput, error) {
 	result := make(map[string]wireOutput, len(outputs))
-	for name, output := range outputs {
+	for _, name := range slices.Sorted(maps.Keys(outputs)) {
+		output := outputs[name]
 		value, err := encodeValue(output.Value)
 		if err != nil {
 			return nil, fmt.Errorf("output %q: %w", name, err)
@@ -224,7 +228,8 @@ func encodeWireOutputs(outputs map[string]OutputSpec) (map[string]wireOutput, er
 
 func encodeWireContext(contextValues map[string]cty.Value) (map[string]wireValue, error) {
 	result := make(map[string]wireValue, len(contextValues))
-	for name, value := range contextValues {
+	for _, name := range slices.Sorted(maps.Keys(contextValues)) {
+		value := contextValues[name]
 		encoded, err := encodeValue(value)
 		if err != nil {
 			return nil, fmt.Errorf("context %q: %w", name, err)
@@ -308,7 +313,8 @@ func decodeWireModule(node wireNode) (*ModuleSpec, error) {
 	var inputs map[string]cty.Value
 	if len(node.Module.Inputs) > 0 {
 		inputs = make(map[string]cty.Value, len(node.Module.Inputs))
-		for k, v := range node.Module.Inputs {
+		for _, k := range slices.Sorted(maps.Keys(node.Module.Inputs)) {
+			v := node.Module.Inputs[k]
 			decodedInput, err := decodeValue(v)
 			if err != nil {
 				return nil, fmt.Errorf("module %q input %q: %w", node.Address, k, err)
@@ -337,7 +343,8 @@ func decodeWireModule(node wireNode) (*ModuleSpec, error) {
 
 func decodeWireOutputs(outputs map[string]wireOutput) (map[string]OutputSpec, error) {
 	result := make(map[string]OutputSpec, len(outputs))
-	for name, output := range outputs {
+	for _, name := range slices.Sorted(maps.Keys(outputs)) {
+		output := outputs[name]
 		value, err := decodeValue(output.Value)
 		if err != nil {
 			return nil, fmt.Errorf("output %q: %w", name, err)
@@ -358,7 +365,8 @@ func decodeWireContext(contextValues map[string]wireValue) (map[string]cty.Value
 		return nil, nil
 	}
 	result := make(map[string]cty.Value, len(contextValues))
-	for name, encoded := range contextValues {
+	for _, name := range slices.Sorted(maps.Keys(contextValues)) {
+		encoded := contextValues[name]
 		value, err := decodeValue(encoded)
 		if err != nil {
 			return nil, fmt.Errorf("context %q: %w", name, err)

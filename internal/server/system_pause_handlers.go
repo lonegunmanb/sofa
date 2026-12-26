@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -204,9 +203,7 @@ func parseSystemPauseRequest(w http.ResponseWriter, r *http.Request) (run.System
 		Immediate    bool   `json:"immediate"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
-		decoder := json.NewDecoder(r.Body)
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		if err := decodeOptionalStrictJSON(r.Body, &body); err != nil {
 			message := fmt.Sprintf("invalid json body: %v", err)
 			if strings.Contains(err.Error(), `unknown field "mode"`) {
 				message = unsupportedMode

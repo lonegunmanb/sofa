@@ -217,7 +217,7 @@ func (s State) Clone() State {
 	for i := range s.History {
 		out.History[i] = cloneCandidate(s.History[i])
 	}
-	out.Notices = slices.Clone(s.Notices)
+	out.Notices = cloneNotices(s.Notices)
 	out.RegisteredMergeBranches = maps.Clone(s.RegisteredMergeBranches)
 	if out.RegisteredMergeBranches == nil {
 		out.RegisteredMergeBranches = make(map[string]bool)
@@ -409,6 +409,24 @@ func cloneCandidate(t mergetypes.CandidateTicket) mergetypes.CandidateTicket {
 	out.Gatekeepers = slices.Clone(t.Gatekeepers)
 	out.AllocatedDevices = slices.Clone(t.AllocatedDevices)
 	out.Tolerations = slices.Clone(t.Tolerations)
+	return out
+}
+
+func cloneNotices(in []Notice) []Notice {
+	if in == nil {
+		return nil
+	}
+	out := make([]Notice, len(in))
+	for i, n := range in {
+		n.Result.ConflictFiles = slices.Clone(n.Result.ConflictFiles)
+		if n.Result.GatekeeperFailure != nil {
+			gf := *n.Result.GatekeeperFailure
+			gf.Command = slices.Clone(gf.Command)
+			gf.DirtyFiles = slices.Clone(gf.DirtyFiles)
+			n.Result.GatekeeperFailure = &gf
+		}
+		out[i] = n
+	}
 	return out
 }
 

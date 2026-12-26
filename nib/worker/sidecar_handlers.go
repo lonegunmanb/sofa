@@ -2,7 +2,9 @@ package worker
 
 import (
 	"errors"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -87,7 +89,8 @@ func (w *TaskWorker) sidecarRegistryFor(runID, nodeAddr string, epoch int64) (*e
 	nodeAddr = strings.TrimSpace(nodeAddr)
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	for _, act := range w.active {
+	for _, key := range slices.Sorted(maps.Keys(w.active)) {
+		act := w.active[key]
 		if act == nil || act.phase != domain.PhaseRunning || act.fenced {
 			continue
 		}

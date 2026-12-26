@@ -195,5 +195,5 @@ type Outcome struct {
 	OutcomeDigest string              `json:"outcome_digest,omitempty"`
 	ErrorMessage  string              `json:"error_message,omitempty"`
 	ArtifactRefs  []model.ArtifactRef `json:"artifact_refs,omitempty"`
-	FinishedAt    time.Time           `json:"finished_at,omitempty"`
+	FinishedAt    time.Time           `json:"finished_at,omitzero"`
 }

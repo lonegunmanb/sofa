@@ -44,7 +44,7 @@ type Entry struct {
 var (
 	registerOnce sync.Once
 	registryMu   sync.RWMutex
-	registry     = map[string]Entry{}
+	registry     = map[string]Entry{} //nolint:tmgocheck // bounded static built-in trap type registry populated once via sync.Once
 	orderedTypes []string
 	builtinTypes = []Entry{
 		{Type: TypeHuman, New: func() golden.Block { return &HumanTrap{} }},

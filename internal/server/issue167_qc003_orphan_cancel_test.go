@@ -481,7 +481,7 @@ func TestIssue167QC003_SupersededPausedTaskRetiredAfterLostReplyAndReload(t *tes
 	require.NoError(t, err)
 	require.True(t, started.Accepted, "%+v", started)
 
-	state, err := actor.GetRunState(t.Context(), &run.GetRunStateReq{})
+	_, err = actor.GetRunState(t.Context(), &run.GetRunStateReq{})
 	require.NoError(t, err)
 	submitted := client.submittedSpecs()
 	require.Len(t, submitted, 2, "both independent workers must dispatch")
@@ -508,7 +508,7 @@ func TestIssue167QC003_SupersededPausedTaskRetiredAfterLostReplyAndReload(t *tes
 	}
 	client.mu.Unlock()
 
-	state, err = actor.GetRunState(t.Context(), &run.GetRunStateReq{})
+	state, err := actor.GetRunState(t.Context(), &run.GetRunStateReq{})
 	require.NoError(t, err)
 	for _, addr := range []string{issue167RefreshNode, issue167QC003SiblingNode} {
 		node := findNodeSummary(state, addr)

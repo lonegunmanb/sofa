@@ -81,12 +81,8 @@ func (l CompletedLedger) Clone() CompletedLedger {
 	out := l
 	out.tx = nil
 	out.Records = slices.Clone(l.Records)
-	if l.byLease != nil {
-		out.byLease = maps.Clone(l.byLease)
-	}
-	if l.byAttempt != nil {
-		out.byAttempt = maps.Clone(l.byAttempt)
-	}
+	out.byLease = maps.Clone(l.byLease)
+	out.byAttempt = maps.Clone(l.byAttempt)
 	return out
 }
 
@@ -281,7 +277,7 @@ func (l PauseHandoffLedger) snapshotEntries() []PauseHandoffEntry {
 	if l.liveCount <= 0 {
 		return nil
 	}
-	out := make([]PauseHandoffEntry, 0, l.liveCount)
+	out := make([]PauseHandoffEntry, 0, min(l.liveCount, len(l.nodes)))
 	for slot := l.head; slot != pauseNoSlot && slot >= 0 && slot < len(l.nodes); slot = l.nodes[slot].next {
 		out = append(out, l.nodes[slot].entry)
 	}
@@ -358,22 +354,17 @@ func (l PauseHandoffLedger) pauseSpanResult(span pauseIndexSpan, ok bool) (Pause
 func (l PauseHandoffLedger) Clone() PauseHandoffLedger {
 	out := l
 	out.tx = nil
-	out.Entries = l.snapshotEntries()
+	out.SliceBody = jsoncodec.SliceBody[PauseHandoffEntry]{ //nolint:tmgocheck // snapshotEntries returns a freshly cloned slice
+		Limit:   l.Limit,
+		Entries: l.snapshotEntries(),
+	}
 	if len(out.Entries) > 0 || l.Entries != nil || !l.hydrated {
 		out.hydrated = false
 	}
-	if l.byKey != nil {
-		out.byKey = maps.Clone(l.byKey)
-	}
-	if l.leaseIndex != nil {
-		out.leaseIndex = maps.Clone(l.leaseIndex)
-	}
-	if l.attemptIndex != nil {
-		out.attemptIndex = maps.Clone(l.attemptIndex)
-	}
-	if l.nodes != nil {
-		out.nodes = slices.Clone(l.nodes)
-	}
+	out.byKey = maps.Clone(l.byKey)
+	out.leaseIndex = maps.Clone(l.leaseIndex)
+	out.attemptIndex = maps.Clone(l.attemptIndex)
+	out.nodes = slices.Clone(l.nodes)
 	return out
 }
 

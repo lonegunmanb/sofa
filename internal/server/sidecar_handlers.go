@@ -2,10 +2,8 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"strings"
@@ -240,7 +238,7 @@ func (s *Server) handleSidecarAsk(w http.ResponseWriter, r *http.Request) {
 
 	var body sidecarAskBody
 	if r.Body != nil && r.ContentLength != 0 {
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		if err := decodeOptionalSingleJSON(r.Body, &body); err != nil {
 			writeCodedJSONError(w, http.StatusBadRequest, codeInvalidArgument, fmt.Sprintf("invalid json body: %v", err))
 			return
 		}

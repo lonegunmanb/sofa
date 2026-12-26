@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"sync"
@@ -192,7 +193,8 @@ func (s *cachedStateManager) Save(ctx context.Context) error {
 
 	operations := make([]*client.ActorStateOperation, 0, len(s.entries))
 	keys := make([]string, 0, len(s.entries))
-	for stateName, entry := range s.entries {
+	for _, stateName := range slices.Sorted(maps.Keys(s.entries)) {
+		entry := s.entries[stateName]
 		switch entry.kind {
 		case opAdd, opUpdate:
 			data, err := json.Marshal(entry.value)
@@ -218,7 +220,7 @@ func (s *cachedStateManager) Save(ctx context.Context) error {
 	if len(operations) == 0 {
 		return nil
 	}
-	if err := s.client.SaveStateTransactionally(ctx, s.actorType, s.actorID, operations); err != nil {
+	if err := s.client.SaveStateTransactionally(ctx, s.actorType, s.actorID, operations); err != nil { //nolint:tmgocheck // s.mu intentionally serializes transactional state flush with post-commit cache update
 		return fmt.Errorf("save actor state %s/%s: %w", s.actorType, s.actorID, err)
 	}
 	for i, stateName := range keys {
@@ -251,7 +253,8 @@ func (s *cachedStateManager) stagedSnapshot() map[string]opKind {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make(map[string]opKind, len(s.entries))
-	for stateName, entry := range s.entries {
+	for _, stateName := range slices.Sorted(maps.Keys(s.entries)) {
+		entry := s.entries[stateName]
 		out[stateName] = entry.kind
 	}
 	return out

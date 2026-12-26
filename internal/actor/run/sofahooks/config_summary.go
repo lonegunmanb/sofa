@@ -477,9 +477,14 @@ func lookupResource[T any](resources map[string]T, address string) (T, bool) {
 	if cfg, ok := resources[address]; ok {
 		return cfg, true
 	}
-	for key, cfg := range resources {
+	keys := make([]string, 0, len(resources))
+	for key := range resources {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
 		if strings.HasSuffix(key, "."+address) || planBlockAddress(key) == address {
-			return cfg, true
+			return resources[key], true
 		}
 	}
 	return *new(T), false

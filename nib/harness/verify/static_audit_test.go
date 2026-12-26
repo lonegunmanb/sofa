@@ -193,7 +193,13 @@ func (s *auditStubHarness) RunTurn(stream harnessv2.AgentHarness_RunTurnServer) 
 		case "no_flush_ack":
 			continue
 		case "slow_flush_ack":
-			time.Sleep(2200 * time.Millisecond)
+			timer := time.NewTimer(2200 * time.Millisecond)
+			select {
+			case <-stream.Context().Done():
+				timer.Stop()
+				return nil
+			case <-timer.C:
+			}
 			_ = stream.Send(&harnessv2.PluginTurnFrame{Payload: &harnessv2.PluginTurnFrame_FlushAck{
 				FlushAck: &harnessv2.FlushAck{FlushId: req.GetFlushId()},
 			}})

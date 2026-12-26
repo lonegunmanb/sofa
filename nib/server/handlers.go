@@ -1217,13 +1217,24 @@ func (s *Server) publishTaskEvent(eventType string, payload any) {
 	})
 }
 
+func decodeJSONStream(body io.Reader, dst any) (trailing bool, err error) {
+	dec := json.NewDecoder(body)
+	if err := dec.Decode(dst); err != nil {
+		return false, err
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return true, err
+	}
+	return false, nil
+}
+
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any, limit int64) bool {
 	if r.Body == nil {
 		writeAPIError(w, http.StatusBadRequest, "INVALID_INPUT", "request body is required")
 		return false
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
-	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+	if trailing, err := decodeJSONStream(r.Body, dst); err != nil || trailing {
 		writeAPIError(w, http.StatusBadRequest, "INVALID_INPUT", "invalid JSON body")
 		return false
 	}
@@ -1231,23 +1242,40 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any, limit int64
 }
 
 // decodeSingleJSONObject decodes exactly one JSON value and rejects trailing
-// non-whitespace tokens, unlike decodeJSONBody which stops after the first value.
+// non-whitespace tokens.
 func decodeSingleJSONObject(w http.ResponseWriter, r *http.Request, dst any, limit int64) bool {
 	if r.Body == nil {
 		writeAPIError(w, http.StatusBadRequest, "INVALID_INPUT", "request body is required")
 		return false
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
-	dec := json.NewDecoder(r.Body)
-	if err := dec.Decode(dst); err != nil {
-		writeAPIError(w, http.StatusBadRequest, "INVALID_INPUT", "invalid JSON body")
-		return false
-	}
-	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+	trailing, err := decodeJSONStream(r.Body, dst)
+	if trailing {
 		writeAPIError(w, http.StatusBadRequest, "INVALID_INPUT", "request body must be a single JSON object")
 		return false
 	}
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_INPUT", "invalid JSON body")
+		return false
+	}
 	return true
+}
+
+func decodeOptionalJSONStream(body io.Reader, dst any) error {
+	dec := json.NewDecoder(body)
+	if err := dec.Decode(dst); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return err
+		}
+		return errors.New("trailing JSON data")
+	}
+	return nil
 }
 
 func decodeOptionalJSONBody(w http.ResponseWriter, r *http.Request, dst any, limit int64) bool {
@@ -1255,12 +1283,11 @@ func decodeOptionalJSONBody(w http.ResponseWriter, r *http.Request, dst any, lim
 		return true
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
-	err := json.NewDecoder(r.Body).Decode(dst)
-	if err == nil || errors.Is(err, io.EOF) {
-		return true
+	if err := decodeOptionalJSONStream(r.Body, dst); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_INPUT", "invalid JSON body")
+		return false
 	}
-	writeAPIError(w, http.StatusBadRequest, "INVALID_INPUT", "invalid JSON body")
-	return false
+	return true
 }
 
 func parseUintQuery(r *http.Request, name string) (uint64, error) {

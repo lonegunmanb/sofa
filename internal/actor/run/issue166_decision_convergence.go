@@ -34,7 +34,8 @@ func findNodeRecord(st *persistedRunState, nodeAddr string) *nodeStateRecord {
 	if rec := st.Nodes[nodeAddr]; rec != nil {
 		return rec
 	}
-	for _, rec := range st.Nodes {
+	for _, key := range sortedMapKeys(st.Nodes) {
+		rec := st.Nodes[key]
 		if rec != nil && (rec.Address == nodeAddr || rec.CanonicalAddress == nodeAddr) {
 			return rec
 		}

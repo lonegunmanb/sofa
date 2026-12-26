@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -320,7 +322,8 @@ func encodeVariableOverrides(in map[string]any) (map[string]json.RawMessage, err
 		return nil, nil
 	}
 	out := make(map[string]json.RawMessage, len(in))
-	for name, value := range in {
+	for _, name := range slices.Sorted(maps.Keys(in)) {
+		value := in[name]
 		trimmed := strings.TrimSpace(name)
 		if trimmed == "" {
 			return nil, invalidParams("variable name must not be empty")

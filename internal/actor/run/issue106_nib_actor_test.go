@@ -471,7 +471,7 @@ type issue106PersistedPromotion struct {
 	InFlightSHA   string    `json:"in_flight_sha,omitempty"`
 	PromotedSHA   string    `json:"promoted_sha,omitempty"`
 	InFlightEpoch uint64    `json:"in_flight_epoch,omitempty"`
-	StartedAt     time.Time `json:"started_at,omitempty"`
+	StartedAt     time.Time `json:"started_at,omitzero"`
 	LastError     string    `json:"last_error,omitempty"`
 }
 

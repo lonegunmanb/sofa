@@ -522,10 +522,13 @@ type deliveryInbox struct {
 	next     int
 }
 
+const maxInboxCapacity = 1 << 20
+
 func newDeliveryInbox(capacity int) *deliveryInbox {
 	if capacity <= 0 {
 		capacity = defaultInboxCapacity
 	}
+	capacity = min(capacity, maxInboxCapacity)
 	return &deliveryInbox{
 		capacity: capacity,
 		seen:     make(map[string]struct{}, capacity),

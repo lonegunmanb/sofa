@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"runtime"
@@ -89,13 +90,27 @@ func (r *workerOneShotRoutes) processID() string {
 	return r.worker.ProcessID()
 }
 
+func decodeOneShotJSON(body io.Reader, dst any) error {
+	dec := json.NewDecoder(body)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return err
+		}
+		return errors.New("trailing JSON data")
+	}
+	return nil
+}
+
 func (r *workerOneShotRoutes) handleExecuteAction(wr http.ResponseWriter, req *http.Request) {
 	if req == nil || req.Body == nil {
 		http.Error(wr, "daemon: execute_action request is required", http.StatusBadRequest)
 		return
 	}
 	var payload runner.ExecuteActionRequest
-	if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+	if err := decodeOneShotJSON(req.Body, &payload); err != nil {
 		http.Error(wr, fmt.Sprintf("daemon: decode execute_action request: %v", err), http.StatusBadRequest)
 		return
 	}
@@ -276,7 +291,7 @@ func (r *workerOneShotRoutes) handlePollTrap(wr http.ResponseWriter, req *http.R
 		return
 	}
 	var payload runner.PollTrapRequest
-	if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+	if err := decodeOneShotJSON(req.Body, &payload); err != nil {
 		http.Error(wr, fmt.Sprintf("daemon: decode poll_trap request: %v", err), http.StatusBadRequest)
 		return
 	}

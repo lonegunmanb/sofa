@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -269,7 +270,8 @@ func validateLockedAssets(pluginName string, assets map[string]PluginAsset, pref
 	if len(assets) == 0 {
 		return fmt.Errorf("assets must not be empty")
 	}
-	for key, asset := range assets {
+	for _, key := range slices.Sorted(maps.Keys(assets)) {
+		asset := assets[key]
 		parts := strings.Split(key, "_")
 		if len(parts) != 2 || !assetTokenPattern.MatchString(parts[0]) || !assetTokenPattern.MatchString(parts[1]) {
 			return fmt.Errorf("invalid asset platform key %q", key)

@@ -388,7 +388,7 @@ func TestIssue168ActorLeaseCoversDispatcherRetryWindow(t *testing.T) {
 		}
 		leaseCh := make(chan leaseResult, 1)
 		go func() {
-			time.Sleep(35 * time.Second)
+			time.Sleep(35 * time.Second) //nolint:tmgocheck // advances synthetic testing/synctest bubble clock instantaneously
 			actor.mu.Lock()
 			st, exists, err := actor.loadStateLocked(ctx)
 			if err != nil || !exists {
@@ -524,7 +524,7 @@ func TestIssue168ActorLeaseUsesPersistedDeadlineAcrossAdmissionDelay(t *testing.
 
 		// Pre-admission work consumes 140s of the 142s operation budget, leaving only 2s for the
 		// Git attempt and less than the 5s callback margin before the persisted operation deadline.
-		time.Sleep(140 * time.Second)
+		time.Sleep(140 * time.Second) //nolint:tmgocheck // advances synthetic testing/synctest bubble clock instantaneously
 		actor.dispatchGitTasks(ctx, []gitTaskAction{task})
 		<-callbackEntered
 
@@ -534,7 +534,7 @@ func TestIssue168ActorLeaseUsesPersistedDeadlineAcrossAdmissionDelay(t *testing.
 
 		// Reconcile near the lease expiry (t0+144s of the 147s lease) while the callback is still
 		// being delivered: the live token must be preserved, not replaced by a duplicate task.
-		time.Sleep(4 * time.Second)
+		time.Sleep(4 * time.Second) //nolint:tmgocheck // advances synthetic testing/synctest bubble clock instantaneously
 		actor.mu.Lock()
 		liveSt, liveExists, loadErr := actor.loadStateLocked(ctx)
 		require.NoError(t, loadErr)

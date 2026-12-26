@@ -1053,6 +1053,7 @@ func shortHash(value string) string {
 }
 
 func randomHex(size int) string {
+	size = min(max(size, 0), 256)
 	buf := make([]byte, size)
 	if _, err := rand.Read(buf); err != nil {
 		// crypto/rand failing is unrecoverable; a monotonic fallback keeps ids unique enough for

@@ -446,6 +446,7 @@ func testStage16EmbeddedShutdownProducer(t *testing.T) {
 	startResp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
 	startBody, err := io.ReadAll(startResp.Body)
+	require.NoError(t, err)
 	require.NoError(t, startResp.Body.Close())
 	require.Equal(t, http.StatusOK, startResp.StatusCode, string(startBody))
 	select {

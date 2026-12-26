@@ -318,13 +318,13 @@ func (c *Controller) startEpoch(ctx context.Context, previous publicationRecords
 func (c *Controller) resetGeneration(ctx context.Context, records publicationRecords) error {
 	c.storeMu.Lock()
 	defer c.storeMu.Unlock()
-	if err := c.opts.StateManager.Remove(ctx, actorrt.KeyActorEnvelope); err != nil {
+	if err := c.opts.StateManager.Remove(ctx, actorrt.KeyActorEnvelope); err != nil { //nolint:tmgocheck // storeMu intentionally serializes transactional StateManager operations
 		return err
 	}
-	if err := c.opts.StateManager.Set(ctx, publicationRecordsKey, records); err != nil {
+	if err := c.opts.StateManager.Set(ctx, publicationRecordsKey, records); err != nil { //nolint:tmgocheck // storeMu intentionally serializes transactional StateManager operations
 		return err
 	}
-	return c.opts.StateManager.Save(ctx)
+	return c.opts.StateManager.Save(ctx) //nolint:tmgocheck // storeMu intentionally serializes transactional StateManager operations
 }
 
 func (c *Controller) drive(ctx context.Context, cand Candidate, model modelCoords, record candidateRecord) (Result, error) {
@@ -589,7 +589,7 @@ func (c *Controller) control(ctx context.Context) (PublicationCtrl, error) {
 func (c *Controller) loadRecords(ctx context.Context) (publicationRecords, error) {
 	c.storeMu.Lock()
 	defer c.storeMu.Unlock()
-	ok, err := c.opts.StateManager.Contains(ctx, publicationRecordsKey)
+	ok, err := c.opts.StateManager.Contains(ctx, publicationRecordsKey) //nolint:tmgocheck // storeMu intentionally serializes transactional StateManager operations
 	if err != nil {
 		return publicationRecords{}, err
 	}
@@ -597,7 +597,7 @@ func (c *Controller) loadRecords(ctx context.Context) (publicationRecords, error
 		return publicationRecords{Candidates: map[string]candidateRecord{}}, nil
 	}
 	var records publicationRecords
-	if err := c.opts.StateManager.Get(ctx, publicationRecordsKey, &records); err != nil {
+	if err := c.opts.StateManager.Get(ctx, publicationRecordsKey, &records); err != nil { //nolint:tmgocheck // storeMu intentionally serializes transactional StateManager operations
 		return publicationRecords{}, err
 	}
 	if records.Candidates == nil {
@@ -609,10 +609,10 @@ func (c *Controller) loadRecords(ctx context.Context) (publicationRecords, error
 func (c *Controller) saveRecords(ctx context.Context, records publicationRecords) error {
 	c.storeMu.Lock()
 	defer c.storeMu.Unlock()
-	if err := c.opts.StateManager.Set(ctx, publicationRecordsKey, records); err != nil {
+	if err := c.opts.StateManager.Set(ctx, publicationRecordsKey, records); err != nil { //nolint:tmgocheck // storeMu intentionally serializes transactional StateManager operations
 		return err
 	}
-	return c.opts.StateManager.Save(ctx)
+	return c.opts.StateManager.Save(ctx) //nolint:tmgocheck // storeMu intentionally serializes transactional StateManager operations
 }
 
 func (c *Controller) issuePush(_ string, epoch uint64, targetVersion, expectedOldVersion string, expectedGeneration uint64, lease string) (PushOutcome, error) {

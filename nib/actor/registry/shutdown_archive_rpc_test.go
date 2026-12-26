@@ -21,7 +21,7 @@ const (
 	archiveRPCDrainKey = "queued-sibling-claim"
 )
 
-type archiveRPCEnvelope = actorrt.PersistedEnvelope[genregistry.RegistryCtrl, genregistry.RegistryDomain]
+type archiveRPCEnvelope = actorrt.PersistedEnvelope[genregistry.RegistryCtrl, genregistry.RegistryDomain] //nolint:tmgocheck // test alias for actorrt.PersistedEnvelope whose Outbox uses omitempty
 
 // ShutdownArchiveActorWithMemStore changes only SDK state manager injection. All
 // RPC methods, turn logic and serialization are the real production path.

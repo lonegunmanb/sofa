@@ -449,7 +449,13 @@ func branchRegistrationKey(repoURL, cleanBranch string) string {
 // though InitialSHA advances checkpoint to checkpoint. When a resumed attempt imported prior
 // records without re-registering the branch, fall back to the imported record's BaseSHA.
 func checkpointBranchBaseSHA(branches map[string]registeredBranchEntry, records []CheckpointRecord, epoch uint64, branch string) string {
-	for _, entry := range branches {
+	branchKeys := make([]string, 0, len(branches))
+	for k := range branches {
+		branchKeys = append(branchKeys, k)
+	}
+	sort.Strings(branchKeys)
+	for _, k := range branchKeys {
+		entry := branches[k]
 		if entry.Epoch == epoch && entry.Branch == branch {
 			return entry.BaseSHA
 		}

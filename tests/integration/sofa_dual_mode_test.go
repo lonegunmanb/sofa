@@ -168,7 +168,11 @@ func prepareTestHome(t *testing.T) (string, string) {
 	}
 	pluginBin := filepath.Join(pluginDir, "sofa-harness-scripted", platformKey(), binName)
 	require.NoError(t, os.MkdirAll(filepath.Dir(pluginBin), 0o755))
-	realPlugin := pluginBin + ".real"
+	realName := "sofa-harness-scripted-real"
+	if runtime.GOOS == "windows" {
+		realName += ".exe"
+	}
+	realPlugin := filepath.Join(filepath.Dir(pluginBin), realName)
 	cmd := exec.Command("go", "build", "-trimpath", "-o", realPlugin, "./internal/worker/runner/testdata/scriptedplugin")
 	cmd.Dir = repoRoot(t)
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")

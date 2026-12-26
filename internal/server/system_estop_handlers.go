@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"sort"
 	"strings"
@@ -168,9 +167,7 @@ func parseSystemEmergencyStopRequest(w http.ResponseWriter, r *http.Request) (ru
 		Reason string `json:"reason"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
-		decoder := json.NewDecoder(r.Body)
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		if err := decodeOptionalStrictJSON(r.Body, &body); err != nil {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json body: %v", err))
 			return req, false
 		}

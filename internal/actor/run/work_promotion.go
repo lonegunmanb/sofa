@@ -47,7 +47,7 @@ type workPromotionRecord struct {
 	CandidateRef  string    `json:"candidate_ref,omitempty"`
 	CandidateSHA  string    `json:"candidate_sha,omitempty"`
 	InFlightEpoch uint64    `json:"in_flight_epoch,omitempty"`
-	StartedAt     time.Time `json:"started_at,omitempty"`
+	StartedAt     time.Time `json:"started_at,omitzero"`
 	LastError     string    `json:"last_error,omitempty"`
 }
 
@@ -222,6 +222,26 @@ func workPromotionRef(st *persistedRunState, rec *nodeStateRecord) string {
 
 // workPromotionPublished reports whether rec's authoritative commit is confirmed on its shared
 // work ref. Nodes that never publish a shared commit (merge nodes, empty rolling chains) are true.
+func pendingWorkPromotionPublished(st *persistedRunState, rec *nodeStateRecord) bool {
+	desired := strings.TrimSpace(rec.CommitSHA)
+	if !gitx.IsValidCommitSHA(desired) {
+		return false
+	}
+	if strings.TrimSpace(rec.ExternalMergedSHA) != "" && rec.Kind == "worker" {
+		return true
+	}
+	ref := workPromotionRef(st, rec)
+	repo := strings.TrimSpace(rec.RepoURL)
+	if ref == "" || repo == "" || !strings.HasPrefix(canonicalBranchName(ref), "sofa/work/") {
+		return false
+	}
+	promo, ok := st.WorkPromotions[workPromotionKey(repo, ref)]
+	if !ok || promo.PromotedSHA != desired || promo.InFlightSHA != "" {
+		return false
+	}
+	return forceAcceptCandidateConfirmed(rec, promo, forceAcceptCandidateRef(st, rec), desired)
+}
+
 func workPromotionPublished(st *persistedRunState, rec *nodeStateRecord) bool {
 	if st == nil || rec == nil {
 		return true
@@ -235,23 +255,7 @@ func workPromotionPublished(st *persistedRunState, rec *nodeStateRecord) bool {
 		}
 	}
 	if rec.WorkPromotionPending {
-		desired := strings.TrimSpace(rec.CommitSHA)
-		if !gitx.IsValidCommitSHA(desired) {
-			return false
-		}
-		if strings.TrimSpace(rec.ExternalMergedSHA) != "" && rec.Kind == "worker" {
-			return true
-		}
-		ref := workPromotionRef(st, rec)
-		repo := strings.TrimSpace(rec.RepoURL)
-		if ref == "" || repo == "" || !strings.HasPrefix(canonicalBranchName(ref), "sofa/work/") {
-			return false
-		}
-		promo, ok := st.WorkPromotions[workPromotionKey(repo, ref)]
-		if !ok || promo.PromotedSHA != desired || promo.InFlightSHA != "" {
-			return false
-		}
-		return forceAcceptCandidateConfirmed(rec, promo, forceAcceptCandidateRef(st, rec), desired)
+		return pendingWorkPromotionPublished(st, rec)
 	}
 	if strings.TrimSpace(rec.CommitSHA) == "" {
 		return true
@@ -747,6 +751,36 @@ type workPromotionReconcileAction struct {
 	sshKeyRef    *string
 }
 
+func (a *RunActor) reconcileWorkPromotion(ctx context.Context, promoter promotionCapableGit, rec workPromotionReconcileAction) error {
+	auth, err := a.resolveWorkPromotionAuth(ctx, rec.tokenRef, rec.sshKeyRef)
+	if err != nil {
+		// The remote outcome is still uncertain: preserve InFlightSHA so the next pass
+		// resolves credentials and retries the probe instead of pushing on a stale lease.
+		return a.failWorkPromotion(ctx, rec.repoURL, rec.targetRef, rec.inFlightSHA,
+			fmt.Errorf("reconcile work promotion %s: resolve credentials: %w", rec.targetRef, err))
+	}
+	stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+	tip, _, err := promoter.BranchContainsSHA(stepCtx, rec.repoURL, rec.targetRef, rec.inFlightSHA, auth)
+	cancel()
+	if err != nil {
+		// Preserve InFlightSHA so the next pass probes the remote tip again instead of
+		// dropping the only marker and pushing with a stale cached lease.
+		return a.failWorkPromotion(ctx, rec.repoURL, rec.targetRef, rec.inFlightSHA,
+			fmt.Errorf("reconcile work promotion %s: %w", rec.targetRef, err))
+	}
+	candidateTip := ""
+	if candidate := canonicalBranchName(rec.candidateRef); candidate != "" && candidate != canonicalBranchName(rec.targetRef) {
+		candCtx, candCancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		candidateTip, _, err = promoter.BranchContainsSHA(candCtx, rec.repoURL, candidate, rec.inFlightSHA, auth)
+		candCancel()
+		if err != nil {
+			return a.failWorkPromotion(ctx, rec.repoURL, rec.targetRef, rec.inFlightSHA,
+				fmt.Errorf("reconcile force-accept candidate %s: %w", candidate, err))
+		}
+	}
+	return a.foldWorkPromotionReconcile(ctx, rec.repoURL, rec.targetRef, tip, rec.candidateRef, candidateTip)
+}
+
 // publishWorkPromotions executes the synchronous promotion actions and records the confirmed tips.
 func (a *RunActor) publishWorkPromotions(ctx context.Context, actions []workPromotionAction, reconciles []workPromotionReconcileAction) error {
 	if len(actions) == 0 && len(reconciles) == 0 {
@@ -763,33 +797,7 @@ func (a *RunActor) publishWorkPromotions(ctx context.Context, actions []workProm
 		return a.failWorkPromotionDefinite(ctx, actions[0].repoURL, actions[0].targetRef, actions[0].sha, cause)
 	}
 	for _, rec := range reconciles {
-		auth, err := a.resolveWorkPromotionAuth(ctx, rec.tokenRef, rec.sshKeyRef)
-		if err != nil {
-			// The remote outcome is still uncertain: preserve InFlightSHA so the next pass
-			// resolves credentials and retries the probe instead of pushing on a stale lease.
-			return a.failWorkPromotion(ctx, rec.repoURL, rec.targetRef, rec.inFlightSHA,
-				fmt.Errorf("reconcile work promotion %s: resolve credentials: %w", rec.targetRef, err))
-		}
-		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-		tip, _, err := promoter.BranchContainsSHA(stepCtx, rec.repoURL, rec.targetRef, rec.inFlightSHA, auth)
-		cancel()
-		if err != nil {
-			// Preserve InFlightSHA so the next pass probes the remote tip again instead of
-			// dropping the only marker and pushing with a stale cached lease.
-			return a.failWorkPromotion(ctx, rec.repoURL, rec.targetRef, rec.inFlightSHA,
-				fmt.Errorf("reconcile work promotion %s: %w", rec.targetRef, err))
-		}
-		candidateTip := ""
-		if candidate := canonicalBranchName(rec.candidateRef); candidate != "" && candidate != canonicalBranchName(rec.targetRef) {
-			candCtx, candCancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-			candidateTip, _, err = promoter.BranchContainsSHA(candCtx, rec.repoURL, candidate, rec.inFlightSHA, auth)
-			candCancel()
-			if err != nil {
-				return a.failWorkPromotion(ctx, rec.repoURL, rec.targetRef, rec.inFlightSHA,
-					fmt.Errorf("reconcile force-accept candidate %s: %w", candidate, err))
-			}
-		}
-		if err := a.foldWorkPromotionReconcile(ctx, rec.repoURL, rec.targetRef, tip, rec.candidateRef, candidateTip); err != nil {
+		if err := a.reconcileWorkPromotion(ctx, promoter, rec); err != nil {
 			return err
 		}
 	}

@@ -189,7 +189,13 @@ func inspectVariable(block *golden.HclBlock) (Variable, error) {
 }
 
 func validateVariableBlock(name string, block *golden.HclBlock) error {
-	for attrName := range block.Attributes() {
+	attrs := block.Attributes()
+	attrNames := make([]string, 0, len(attrs))
+	for attrName := range attrs {
+		attrNames = append(attrNames, attrName)
+	}
+	sort.Strings(attrNames)
+	for _, attrName := range attrNames {
 		if _, allowed := allowedAttributes[attrName]; !allowed {
 			return fmt.Errorf("variable %q has unsupported argument %q", name, attrName)
 		}

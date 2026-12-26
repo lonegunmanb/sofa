@@ -173,8 +173,13 @@ func displayPlanModule(node NodeSpec) (map[string]any, error) {
 
 func displayPlanInputs(node NodeSpec) (map[string]any, error) {
 	inputsView := make(map[string]any, len(node.Module.Inputs))
-	for k, v := range node.Module.Inputs {
-		iv, err := displayValue(v)
+	keys := make([]string, 0, len(node.Module.Inputs))
+	for k := range node.Module.Inputs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		iv, err := displayValue(node.Module.Inputs[k])
 		if err != nil {
 			return nil, fmt.Errorf("display module %q input %q: %w", node.Address, k, err)
 		}
@@ -185,7 +190,13 @@ func displayPlanInputs(node NodeSpec) (map[string]any, error) {
 
 func displayPlanOutputs(outputs map[string]OutputSpec) (map[string]any, error) {
 	result := make(map[string]any, len(outputs))
-	for name, output := range outputs {
+	names := make([]string, 0, len(outputs))
+	for name := range outputs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		output := outputs[name]
 		var valView any = sensitivePlaceholder
 		if !output.Sensitive {
 			var err error
@@ -292,9 +303,15 @@ func displayValue(value cty.Value) (any, error) {
 	typeValue := unmarked.Type()
 	switch {
 	case typeValue.IsObjectType(), typeValue.IsMapType():
-		result := make(map[string]any, unmarked.LengthInt())
-		for name, element := range unmarked.AsValueMap() {
-			view, err := displayValue(element)
+		entries := unmarked.AsValueMap()
+		names := make([]string, 0, len(entries))
+		for name := range entries {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		result := make(map[string]any, len(entries))
+		for _, name := range names {
+			view, err := displayValue(entries[name])
 			if err != nil {
 				return nil, err
 			}

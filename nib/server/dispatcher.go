@@ -337,7 +337,7 @@ func (d *Dispatcher) EnsureQueuedDurable(ctx context.Context, taskID string, gen
 	if d.Tasks == nil || d.Registry == nil {
 		return nil
 	}
-	resp, err := d.Tasks.GetTask(ctx, &task.GetTaskReq{TaskID: taskID, Generation: generation})
+	resp, err := d.Tasks.GetTask(ctx, &task.GetTaskReq{TaskID: taskID, Generation: generation}) //nolint:tmgocheck // stepMu intentionally serializes dispatcher admission turns
 	if err != nil {
 		return fmt.Errorf("nib server: dispatcher preclaim GetTask %q: %w", taskID, err)
 	}

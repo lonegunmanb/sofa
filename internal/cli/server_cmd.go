@@ -1717,17 +1717,6 @@ func recoverActiveRuns(ctx context.Context, cmd *cobra.Command, client daprclien
 	}
 }
 
-func shutdownDevServer(
-	srv *server.Server,
-	plane *nibWorkPlane,
-	taskDispatcher *drainableTaskDispatcher,
-	probeDispatcher *daprProbeDispatcher,
-	relayBus *relay.DaprRelayBus,
-	mgr *daprhost.Manager,
-) error {
-	return shutdownDevServerWithDrain(srv, plane, taskDispatcher, probeDispatcher, relayBus, mgr, true)
-}
-
 func shutdownDevServerWithDrain(
 	srv *server.Server,
 	plane *nibWorkPlane,
@@ -2728,7 +2717,7 @@ func (d *drainableTaskDispatcher) DispatchGitOp(ctx context.Context, req run.Git
 	if d.closed {
 		return
 	}
-	d.inner.DispatchGitOp(ctx, req)
+	d.inner.DispatchGitOp(ctx, req) //nolint:tmgocheck // RLock intentionally gates async dispatch enqueue against Shutdown()
 }
 
 func (d *drainableTaskDispatcher) DispatchAfterStep(ctx context.Context, req run.AfterStepTaskRequest) {
@@ -2752,10 +2741,10 @@ func (d *drainableTaskDispatcher) DispatchAfterStepAdmitted(ctx context.Context,
 		return
 	}
 	if admitted, ok := d.inner.(run.AfterStepAdmissionDispatcher); ok {
-		admitted.DispatchAfterStepAdmitted(ctx, req, release)
+		admitted.DispatchAfterStepAdmitted(ctx, req, release) //nolint:tmgocheck // RLock intentionally gates async dispatch enqueue against Shutdown()
 		return
 	}
-	d.inner.DispatchAfterStep(ctx, req)
+	d.inner.DispatchAfterStep(ctx, req) //nolint:tmgocheck // RLock intentionally gates async dispatch enqueue against Shutdown()
 	releaseOnce()
 }
 
@@ -2780,10 +2769,10 @@ func (d *drainableTaskDispatcher) DispatchTrapPollAdmitted(ctx context.Context, 
 		return
 	}
 	if admitted, ok := d.inner.(run.TrapPollAdmissionDispatcher); ok {
-		admitted.DispatchTrapPollAdmitted(ctx, req, release)
+		admitted.DispatchTrapPollAdmitted(ctx, req, release) //nolint:tmgocheck // RLock intentionally gates async dispatch enqueue against Shutdown()
 		return
 	}
-	d.inner.DispatchTrapPoll(ctx, req)
+	d.inner.DispatchTrapPoll(ctx, req) //nolint:tmgocheck // RLock intentionally gates async dispatch enqueue against Shutdown()
 	releaseOnce()
 }
 

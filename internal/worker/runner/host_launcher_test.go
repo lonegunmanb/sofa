@@ -112,6 +112,9 @@ func TestHostSessionLauncherValidatesHarnessOptionsBeforePluginLookup(t *testing
 		MountLayout: sandboxruntime.SessionMountLayout{HostWorkspaceDir: t.TempDir()},
 		ResolveOpts: harnessinstaller.ResolveOptions{PluginDir: t.TempDir()},
 	})
+	if handle != nil {
+		t.Cleanup(func() { _ = handle.Close() })
+	}
 	assert.Nil(t, handle)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "harness options must be an object or map")
@@ -125,6 +128,9 @@ func TestContainerSessionLauncherValidatesHarnessOptionsBeforePluginLookup(t *te
 		Platform:    harnessinstaller.Platform{OS: "linux", Arch: "amd64"},
 		ResolveOpts: harnessinstaller.ResolveOptions{PluginDir: t.TempDir()},
 	})
+	if handle != nil {
+		t.Cleanup(func() { _ = handle.Close() })
+	}
 	assert.Nil(t, handle)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "harness options must be an object or map")
@@ -297,6 +303,9 @@ func TestContainerSessionLauncherForwardsPluginStderrAndLogger(t *testing.T) {
 		PluginLogger: logger,
 		PluginStderr: stderrBuf,
 	})
+	if handle != nil {
+		t.Cleanup(func() { _ = handle.Close() })
+	}
 	assert.Nil(t, handle)
 	require.Error(t, err, "the seam aborts the launch")
 	require.Equal(t, 1, calls, "the launcher must reach the runtime opener exactly once")
@@ -371,6 +380,9 @@ func TestContainerSessionLauncherExecsIntoSharedNodeContainer(t *testing.T) {
 			HostPluginPort:  0,
 		},
 	})
+	if handle != nil {
+		t.Cleanup(func() { _ = handle.Close() })
+	}
 	assert.Nil(t, handle)
 	require.Error(t, err, "the exec seam aborts the launch")
 	require.Equal(t, 1, execCalls, "the launcher must reach the exec opener exactly once")
@@ -454,6 +466,9 @@ func TestHostSessionLauncherIsolatesCUDADevices(t *testing.T) {
 					WorkingDir:  t.TempDir(),
 				},
 			})
+			if handle != nil {
+				t.Cleanup(func() { _ = handle.Close() })
+			}
 			assert.Nil(t, handle)
 			require.Error(t, err, "the seam aborts the launch")
 			require.Equal(t, 1, calls, "the launcher must reach the host opener exactly once")
@@ -555,6 +570,9 @@ func TestContainerSessionLauncherRoutesExpertRolePorts(t *testing.T) {
 				},
 				NodeContainer: target,
 			})
+			if handle != nil {
+				t.Cleanup(func() { _ = handle.Close() })
+			}
 			assert.Nil(t, handle)
 			require.Error(t, err)
 			require.Equal(t, 1, execCalls)

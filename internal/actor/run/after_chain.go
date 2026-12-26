@@ -252,7 +252,8 @@ func (a *RunActor) seedAfterChainsLocked(st *persistedRunState, loaded *plan.Loa
 		return false, nil
 	}
 	mutated := false
-	for _, rec := range st.Nodes {
+	for _, key := range sortedMapKeys(st.Nodes) {
+		rec := st.Nodes[key]
 		if rec == nil || !afterStepHostKind(rec.Kind) {
 			continue
 		}
@@ -916,14 +917,9 @@ func (a *RunActor) settleAfterStepResult(ctx context.Context, st persistedRunSta
 }
 
 // applyFinalAfterStepOutcome promotes the host after the last chain step succeeds and adopts the
-// last confirmed (branch, sha) pair produced by the chain.
-func applyFinalAfterStepOutcome(st *persistedRunState, rec *nodeStateRecord) {
-	priorWorkBranch := strings.TrimSpace(rec.WorkBranch)
-	priorCommit := strings.TrimSpace(rec.CommitSHA)
-	var adopted *AfterStepRecord
-	var publishing *AfterStepRecord
-	for i := len(rec.AfterSteps) - 1; i >= 0; i-- {
-		step := &rec.AfterSteps[i]
+func latestAfterStepPairs(steps []AfterStepRecord) (adopted, publishing *AfterStepRecord) {
+	for i := len(steps) - 1; i >= 0; i-- {
+		step := &steps[i]
 		if strings.TrimSpace(step.UpdatedBranch) == "" && strings.TrimSpace(step.UpdatedSHA) == "" {
 			continue
 		}
@@ -937,6 +933,14 @@ func applyFinalAfterStepOutcome(st *persistedRunState, rec *nodeStateRecord) {
 			break
 		}
 	}
+	return adopted, publishing
+}
+
+// last confirmed (branch, sha) pair produced by the chain.
+func applyFinalAfterStepOutcome(st *persistedRunState, rec *nodeStateRecord) {
+	priorWorkBranch := strings.TrimSpace(rec.WorkBranch)
+	priorCommit := strings.TrimSpace(rec.CommitSHA)
+	adopted, publishing := latestAfterStepPairs(rec.AfterSteps)
 	rec.Status = StatusSucceeded
 	rec.ErrorMessage = ""
 	// A `github_pr` trap only reports PASS once its pull request was merged upstream, so the pair

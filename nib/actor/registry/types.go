@@ -194,7 +194,7 @@ type ProcessRecord struct {
 	// probe report can never double-count a failure.
 	ProbeNonce uint64 `json:"probe_nonce,omitempty"`
 	// ProbeDispatchedAt marks an in-flight out-of-turn probe; zero means no probe is in flight.
-	ProbeDispatchedAt time.Time `json:"probe_dispatched_at,omitempty"`
+	ProbeDispatchedAt time.Time `json:"probe_dispatched_at,omitzero"`
 	// DeadAt records when the process transitioned to DEAD so bounded eviction can reason
 	// about retention. Legacy records fall back to LastHeartbeatAt.
 	DeadAt *time.Time `json:"dead_at,omitempty"`
@@ -221,8 +221,8 @@ type SlotLease struct {
 	AllocatedDevices []model.AllocatedDevice `json:"allocated_devices,omitempty"`
 	// ClaimIssuedAt and ClaimDeadline are the first-admission timestamps fixed when the claim was
 	// created. They are persisted for forensics and never extended by a retry.
-	ClaimIssuedAt time.Time `json:"claim_issued_at,omitempty"`
-	ClaimDeadline time.Time `json:"claim_deadline,omitempty"`
+	ClaimIssuedAt time.Time `json:"claim_issued_at,omitzero"`
+	ClaimDeadline time.Time `json:"claim_deadline,omitzero"`
 	AcquiredAt    time.Time `json:"acquired_at"`
 }
 
@@ -401,7 +401,7 @@ type ClaimSlotReq struct {
 	// still accepted from the pre-Slice-202 request format: the registry stamps it once, marks the
 	// fence LegacyIssuedAt, and retains that witness permanently so an unchanged replay can never
 	// be re-admitted as a brand-new claim.
-	IssuedAt time.Time `json:"issued_at,omitempty"`
+	IssuedAt time.Time `json:"issued_at,omitzero"`
 
 	// Multi-dimensional demand (slice 066). All fields are additive and optional: a zero
 	// MilliCPU/MemoryBytes resolves through the sandbox resources or the wontonsched floor.
@@ -727,8 +727,8 @@ type PendingClaim struct {
 	TaskKind           string                        `json:"task_kind,omitempty"`
 	// IssuedAt and Deadline are fixed at first admission. A queued claim keeps them unchanged
 	// across retries, which is why a long GPU wait never expires.
-	IssuedAt       time.Time           `json:"issued_at,omitempty"`
-	Deadline       time.Time           `json:"deadline,omitempty"`
+	IssuedAt       time.Time           `json:"issued_at,omitzero"`
+	Deadline       time.Time           `json:"deadline,omitzero"`
 	RequestedAt    time.Time           `json:"requested_at"`
 	LastAttemptAt  time.Time           `json:"last_attempt_at"`
 	Attempts       int                 `json:"attempts"`
@@ -768,11 +768,11 @@ type ClaimIssuanceFence struct {
 	// ReleasedAt is the durable closure witness. A fence carrying it is never re-admitted,
 	// never evicted while it is still inside its retention window, and is only collected well
 	// after the ClosedClaims tombstone it outlives.
-	ReleasedAt time.Time `json:"released_at,omitempty"`
+	ReleasedAt time.Time `json:"released_at,omitzero"`
 	// RetiredAt marks a fence whose lease was purged after its worker died. It keeps the
 	// owner identity recoverable for a bounded window so the later ReleaseClosed can clean
 	// the control projection, without tombstoning the key against a fresh admission.
-	RetiredAt      time.Time `json:"retired_at,omitempty"`
+	RetiredAt      time.Time `json:"retired_at,omitzero"`
 	OwnerNamespace string    `json:"owner_namespace,omitempty"`
 	OwnerKind      string    `json:"owner_kind,omitempty"`
 	RunID          string    `json:"run_id,omitempty"`
@@ -917,7 +917,7 @@ type WorkerShutdownEvent struct {
 	Kind        string            `json:"kind"`
 	ProcessID   string            `json:"process_id"`
 	AppID       string            `json:"app_id"`
-	ActiveTasks []ShutdownTaskRef `json:"active_tasks,omitempty"`
+	ActiveTasks []ShutdownTaskRef `json:"active_tasks,omitempty"` //nolint:tmgocheck // optional Stage 16 wire event field omitted when empty by contract
 	Timestamp   time.Time         `json:"timestamp"`
 }
 

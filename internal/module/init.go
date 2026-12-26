@@ -345,7 +345,7 @@ func moduleCalls(ctx context.Context, directory string) ([]moduleCall, error) {
 		return nil, diagnostics
 	}
 	calls := make([]moduleCall, 0)
-	seen := make(map[string]struct{})
+	seen := make([]string, 0)
 	for _, block := range loaded.Blocks {
 		if block.Type != "module" {
 			continue
@@ -354,7 +354,7 @@ func moduleCalls(ctx context.Context, directory string) ([]moduleCall, error) {
 		if !ok || !validPathLabel(label) {
 			return nil, fmt.Errorf("module label is invalid")
 		}
-		for previous := range seen {
+		for _, previous := range seen {
 			if !strings.EqualFold(previous, label) {
 				continue
 			}
@@ -363,7 +363,7 @@ func moduleCalls(ctx context.Context, directory string) ([]moduleCall, error) {
 			}
 			return nil, fmt.Errorf("module %q conflicts with module %q", label, previous)
 		}
-		seen[label] = struct{}{}
+		seen = append(seen, label)
 		attribute, ok := block.Attributes()["source"]
 		if !ok || len(attribute.Expr.Variables()) != 0 {
 			return nil, fmt.Errorf("module source must be a literal string")

@@ -415,10 +415,11 @@ func TestSystemEmergencyStop_OverlappingResumeFencesStaleLatchWrite(t *testing.T
 	calls := len(backend.registryEstopCalls)
 	backend.mu.Unlock()
 
-	time.Sleep(300 * time.Millisecond)
-	backend.mu.Lock()
-	assert.Equal(t, calls, len(backend.registryEstopCalls), "a stale latch write must not be retried forever after the registry fences it")
-	assert.Equal(t, resumed.Generation, backend.registryEstopAppliedGen)
-	assert.False(t, backend.registryEstopAppliedOn)
-	backend.mu.Unlock()
+	require.Never(t, func() bool {
+		backend.mu.Lock()
+		defer backend.mu.Unlock()
+		return len(backend.registryEstopCalls) != calls ||
+			backend.registryEstopAppliedGen != resumed.Generation ||
+			backend.registryEstopAppliedOn
+	}, 200*time.Millisecond, 20*time.Millisecond, "a stale latch write must not be retried forever after the registry fences it")
 }

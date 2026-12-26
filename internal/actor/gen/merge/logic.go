@@ -2,6 +2,8 @@ package merge
 
 import (
 	"errors"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -182,7 +184,8 @@ func (s *staging) takeAnyAck() (stagedAck, bool) {
 	if len(s.acks) == 0 {
 		return stagedAck{}, false
 	}
-	for ticketID, value := range s.acks {
+	for _, ticketID := range slices.Sorted(maps.Keys(s.acks)) {
+		value := s.acks[ticketID]
 		delete(s.acks, ticketID)
 		return value, true
 	}
@@ -200,8 +203,9 @@ func (s *staging) clearAcks() {
 func (s *staging) takeAckIn(ctrl MergeCtrl) (stagedAck, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for ticketID, value := range s.acks {
+	for _, ticketID := range slices.Sorted(maps.Keys(s.acks)) {
 		if actorrt.SetHas(ctrl.PendingAcks, ticketID) {
+			value := s.acks[ticketID]
 			delete(s.acks, ticketID)
 			return value, true
 		}

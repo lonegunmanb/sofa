@@ -292,7 +292,7 @@ func (s *Server) handleUpsertVars(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body upsertVarsRequest
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeSingleJSON(r.Body, &body); err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid request body: %v", err))
 		return
 	}
@@ -534,7 +534,7 @@ func (s *Server) handleForkRun(w http.ResponseWriter, r *http.Request) {
 	}
 	runID := chi.URLParam(r, "run_id")
 	var body ForkRunRequest
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+	if err := decodeOptionalSingleJSON(r.Body, &body); err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid request body: %v", err))
 		return
 	}
@@ -917,14 +917,8 @@ func mergeForkVariables(entry *planVarsEntry, resolved *config.ResolveVarsForPla
 			merged[name] = raw
 		}
 	}
-	for name, raw := range body.Vars {
-		if err := config.ValidateKeyName(name); err != nil {
-			return nil, err
-		}
-		if len(strings.TrimSpace(string(raw))) == 0 {
-			return nil, fmt.Errorf("%w: %s", config.ErrInvalidVarValue, name)
-		}
-		merged[name] = append(json.RawMessage(nil), raw...)
+	if err := mergeForkExplicitVars(merged, body.Vars); err != nil {
+		return nil, err
 	}
 	for _, input := range body.NewCustom {
 		if err := config.ValidateKeyName(input.Name); err != nil {
@@ -936,6 +930,25 @@ func mergeForkVariables(entry *planVarsEntry, resolved *config.ResolveVarsForPla
 		merged[input.Name] = append(json.RawMessage(nil), input.Value...)
 	}
 	return merged, nil
+}
+
+func mergeForkExplicitVars(merged, vars map[string]json.RawMessage) error {
+	varNames := make([]string, 0, len(vars))
+	for name := range vars {
+		varNames = append(varNames, name)
+	}
+	sort.Strings(varNames)
+	for _, name := range varNames {
+		raw := vars[name]
+		if err := config.ValidateKeyName(name); err != nil {
+			return err
+		}
+		if len(strings.TrimSpace(string(raw))) == 0 {
+			return fmt.Errorf("%w: %s", config.ErrInvalidVarValue, name)
+		}
+		merged[name] = append(json.RawMessage(nil), raw...)
+	}
+	return nil
 }
 
 // forkSensitiveValues collects the plaintext values that must be scrubbed from any fork error text.

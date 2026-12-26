@@ -138,8 +138,7 @@ func (s *Server) handlePresignBlob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req nibclient.PresignBlobRequest
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBlobRequestSize))
-	if err := decoder.Decode(&req); err != nil {
+	if err := decodeSingleJSON(http.MaxBytesReader(w, r.Body, maxBlobRequestSize), &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}

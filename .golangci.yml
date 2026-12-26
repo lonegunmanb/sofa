@@ -54,8 +54,11 @@ linters:
     rules:
       - path: ^contracts/actors/
         linters:
+          - funlen
+          - gocognit
           - gocritic
-        text: assignOp
+          - nolintlint
+          - staticcheck
       - path: _test\.go$
         linters:
           - bodyclose

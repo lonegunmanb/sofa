@@ -162,17 +162,20 @@ func (a *RunActor) armPublicationForSuccess(st *persistedRunState, rec *nodeStat
 }
 
 // advancePendingPublications drives every durable pending publication outside
-// the actor lock. A transient unreadable/unknown outcome leaves the record
-// pending for the next reconcile pass.
+// the actor lock. Each eligible candidate is attempted at most once per pass in
+// deterministic round-robin order so a soft unconfirmed remote never starves
+// healthy siblings, while still being retried on subsequent reconcile passes.
 func (a *RunActor) advancePendingPublications(ctx context.Context) {
 	if !a.publicationEnabled() {
 		return
 	}
+	attempted := make(map[string]struct{})
 	for attempt := 0; attempt < 16; attempt++ {
-		st, addr, pending, sm, ok := a.nextPendingPublicationLocked(ctx)
+		st, addr, pending, sm, ok := a.nextPendingPublicationLocked(ctx, attempted)
 		if !ok {
 			return
 		}
+		attempted[addr] = struct{}{}
 
 		ctrl, ferr := a.opts.PublicationFactory(sm, "publication:"+addr)
 		var res PublicationResult
@@ -195,20 +198,22 @@ func (a *RunActor) advancePendingPublications(ctx context.Context) {
 	}
 }
 
-// nextPendingPublicationLocked picks the next durable pending publication and the state manager the
-// controller must be bound to. It takes and releases a.mu itself.
-func (a *RunActor) nextPendingPublicationLocked(ctx context.Context) (persistedRunState, string, *publicationPendingRecord, actor.StateManagerContext, bool) {
+// nextPendingPublicationLocked picks the next durable pending publication not yet
+// attempted in this pass and the state manager the controller must be bound to.
+// It takes and releases a.mu itself.
+func (a *RunActor) nextPendingPublicationLocked(ctx context.Context, attempted map[string]struct{}) (persistedRunState, string, *publicationPendingRecord, actor.StateManagerContext, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	st, exists, err := a.loadStateLocked(ctx)
 	if err != nil || !exists {
 		return persistedRunState{}, "", nil, nil, false
 	}
-	addr, pending := nextPendingPublication(&st)
+	addr, pending := nextPendingPublication(&st, attempted, a.pubCursor)
 	sm := a.GetStateManager()
 	if pending == nil || sm == nil {
 		return persistedRunState{}, "", nil, nil, false
 	}
+	a.pubCursor = addr
 	return st, addr, pending, sm, true
 }
 
@@ -254,16 +259,38 @@ func (a *RunActor) recordPublicationAttemptLocked(ctx context.Context, addr stri
 		}
 	}
 	a.mu.Unlock()
-	return ferr == nil && res.Confirmed
+	return ferr == nil
 }
 
-func nextPendingPublication(st *persistedRunState) (string, *publicationPendingRecord) {
+func nextPendingPublication(st *persistedRunState, attempted map[string]struct{}, cursor string) (string, *publicationPendingRecord) {
 	if st == nil {
 		return "", nil
 	}
-	for addr, rec := range st.Nodes {
+	keys := sortedMapKeys(st.Nodes)
+	eligible := func(addr string) (*publicationPendingRecord, bool) {
+		if _, tried := attempted[addr]; tried {
+			return nil, false
+		}
+		rec := st.Nodes[addr]
 		if rec != nil && rec.PublicationPending != nil && !rec.AfterChainUnverified && workPromotionPublished(st, rec) {
-			return addr, rec.PublicationPending
+			return rec.PublicationPending, true
+		}
+		return nil, false
+	}
+	for _, addr := range keys {
+		if cursor != "" && addr <= cursor {
+			continue
+		}
+		if pending, ok := eligible(addr); ok {
+			return addr, pending
+		}
+	}
+	for _, addr := range keys {
+		if cursor != "" && addr > cursor {
+			break
+		}
+		if pending, ok := eligible(addr); ok {
+			return addr, pending
 		}
 	}
 	return "", nil

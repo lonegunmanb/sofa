@@ -73,13 +73,13 @@ func issue170Start(ctx context.Context, store *domainTaskStore, id string, gen u
 	const lease = "issue170-lease"
 	bound, err := store.BindLease(ctx, &task.BindLeaseReq{TaskID: id, Generation: gen, LeaseID: lease, LeaseKey: lease})
 	if err != nil || bound == nil || !bound.Accepted {
-		return fmt.Errorf("bind resumed task: response=%+v, err=%v", bound, err)
+		return fmt.Errorf("bind resumed task: response=%+v, err=%w", bound, err)
 	}
 	started, err := store.StartExecution(ctx, &task.StartExecutionReq{
 		TaskID: id, Generation: gen, Attempt: bound.Attempt, LeaseID: lease,
 	})
 	if err != nil || started == nil || !started.Accepted {
-		return fmt.Errorf("start resumed task: response=%+v, err=%v", started, err)
+		return fmt.Errorf("start resumed task: response=%+v, err=%w", started, err)
 	}
 	return nil
 }
@@ -92,7 +92,7 @@ func issue170Complete(ctx context.Context, store *domainTaskStore, id string) er
 		FinishedAt: realNibNow(),
 	})
 	if err != nil || completed == nil || !completed.Accepted {
-		return fmt.Errorf("settle resumed task: response=%+v, err=%v", completed, err)
+		return fmt.Errorf("settle resumed task: response=%+v, err=%w", completed, err)
 	}
 	return nil
 }

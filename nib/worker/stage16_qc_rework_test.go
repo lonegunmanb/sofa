@@ -152,7 +152,7 @@ func TestStage16GracefulShutdown_ForcedStopInterruptsAcceptedCheckpoint(t *testi
 	f.w.Stop()
 	release()
 	response := stage16Receive(t, pause, "interrupted pause response")
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 	require.Equal(t, http.StatusConflict, response.StatusCode, "Stop must retain the interrupted handoff even during drain")
 	f.requireNoPublication(t)
 }
@@ -235,6 +235,7 @@ func TestStage16GracefulShutdown_HeartbeatExecutorRefreshSuppressedDuringDrain(t
 	require.NoError(t, w.heartbeatOnce(t.Context()))
 	require.True(t, w.isDraining())
 	reg.mu.Lock()
-	defer reg.mu.Unlock()
-	require.Len(t, reg.regs, 1, "drain must suppress heartbeat executor refresh registration")
+	regCount := len(reg.regs)
+	reg.mu.Unlock()
+	require.Equal(t, 1, regCount, "drain must suppress heartbeat executor refresh registration")
 }

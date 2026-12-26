@@ -2,6 +2,8 @@ package spec
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/hashicorp/hcl/v2"
@@ -43,8 +45,9 @@ func validateOptionsValue(value cty.Value) error {
 	}
 	switch {
 	case value.Type().IsObjectType():
-		for name, attr := range value.AsValueMap() {
-			if err := validateOptionsValue(attr); err != nil {
+		attrs := value.AsValueMap()
+		for _, name := range slices.Sorted(maps.Keys(attrs)) {
+			if err := validateOptionsValue(attrs[name]); err != nil {
 				return fmt.Errorf("attribute %q: %w", name, err)
 			}
 		}
@@ -88,8 +91,9 @@ func validateOptionsType(valueType cty.Type) error {
 		}
 		return nil
 	case valueType.IsObjectType():
-		for name, attrType := range valueType.AttributeTypes() {
-			if err := validateOptionsType(attrType); err != nil {
+		attrTypes := valueType.AttributeTypes()
+		for _, name := range slices.Sorted(maps.Keys(attrTypes)) {
+			if err := validateOptionsType(attrTypes[name]); err != nil {
 				return fmt.Errorf("object attribute %q: %w", name, err)
 			}
 		}

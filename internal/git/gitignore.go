@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -44,21 +45,97 @@ type GitignoreReadResult = nibspec.GitignoreReadResult
 // Deprecated: use nib/spec.GitignoreUpdateResult instead.
 type GitignoreUpdateResult = nibspec.GitignoreUpdateResult //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 
-// hostGitignoreTrust records the SHA-256 of every .gitignore the host itself wrote. The registry is
-// process memory only: it is never persisted, so a restarted epoch falls back to "not trusted" and
-// re-checks writable_paths until the Agent calls sofa_gitignore again.
+const (
+	maxHostGitignoreDigests    = 4096
+	maxHostGitignoreWorkspaces = 4096
+)
+
+// hostGitignoreTrust records the SHA-256 of every .gitignore the host itself wrote. Active
+// workspaces retain their latest host-written digest keyed by workspace path so peer digest churn
+// cannot revoke an unchanged host-managed file; completed/removed workspaces are pruned when the
+// workspace table reaches its bound. The registry is process memory only: it is never persisted, so
+// a restarted epoch falls back to "not trusted" and re-checks writable_paths until the Agent calls
+// sofa_gitignore again.
 var hostGitignoreTrust = struct {
-	mu      sync.Mutex
-	digests map[string]struct{}
-}{digests: make(map[string]struct{})}
+	mu             sync.Mutex
+	digests        map[string]struct{}
+	order          []string
+	workspaces     map[string]string
+	workspaceOrder []string
+}{
+	digests:    make(map[string]struct{}),
+	workspaces: make(map[string]string),
+}
+
+func canonicalGitignoreWorkspace(workspaceDir string) string {
+	trimmed := strings.TrimSpace(workspaceDir)
+	if trimmed == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(trimmed); err == nil {
+		trimmed = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(trimmed); err == nil {
+		trimmed = resolved
+	}
+	return filepath.Clean(trimmed)
+}
 
 func recordHostGitignoreDigest(digest string) {
 	if digest == "" {
 		return
 	}
 	hostGitignoreTrust.mu.Lock()
+	defer hostGitignoreTrust.mu.Unlock()
+	if _, exists := hostGitignoreTrust.digests[digest]; exists {
+		return
+	}
+	if len(hostGitignoreTrust.order) >= maxHostGitignoreDigests {
+		evict := hostGitignoreTrust.order[0]
+		delete(hostGitignoreTrust.digests, evict)
+		hostGitignoreTrust.order = hostGitignoreTrust.order[1:]
+	}
 	hostGitignoreTrust.digests[digest] = struct{}{}
-	hostGitignoreTrust.mu.Unlock()
+	hostGitignoreTrust.order = append(hostGitignoreTrust.order, digest)
+}
+
+func recordHostGitignoreWorkspaceDigest(workspaceDir, digest string) {
+	if digest == "" {
+		return
+	}
+	recordHostGitignoreDigest(digest)
+	wsKey := canonicalGitignoreWorkspace(workspaceDir)
+	if wsKey == "" {
+		return
+	}
+	hostGitignoreTrust.mu.Lock()
+	defer hostGitignoreTrust.mu.Unlock()
+	if _, exists := hostGitignoreTrust.workspaces[wsKey]; exists {
+		hostGitignoreTrust.workspaces[wsKey] = digest
+		return
+	}
+	if len(hostGitignoreTrust.workspaces) >= maxHostGitignoreWorkspaces {
+		pruneInactiveGitignoreWorkspacesLocked()
+	}
+	if len(hostGitignoreTrust.workspaces) >= maxHostGitignoreWorkspaces && len(hostGitignoreTrust.workspaceOrder) > 0 {
+		evict := hostGitignoreTrust.workspaceOrder[0]
+		delete(hostGitignoreTrust.workspaces, evict)
+		hostGitignoreTrust.workspaceOrder = hostGitignoreTrust.workspaceOrder[1:]
+	}
+	hostGitignoreTrust.workspaces[wsKey] = digest
+	hostGitignoreTrust.workspaceOrder = append(hostGitignoreTrust.workspaceOrder, wsKey)
+}
+
+func pruneInactiveGitignoreWorkspacesLocked() {
+	kept := hostGitignoreTrust.workspaceOrder[:0]
+	for _, wsKey := range hostGitignoreTrust.workspaceOrder {
+		if _, err := os.Stat(filepath.Join(wsKey, GitignoreFileName)); err != nil {
+			delete(hostGitignoreTrust.workspaces, wsKey)
+			continue
+		}
+		kept = append(kept, wsKey)
+	}
+	hostGitignoreTrust.workspaceOrder = kept
 }
 
 func hostWroteGitignoreDigest(digest string) bool {
@@ -71,6 +148,21 @@ func hostWroteGitignoreDigest(digest string) bool {
 	return ok
 }
 
+func hostWroteGitignoreForWorkspace(workspaceDir, digest string) bool {
+	if digest == "" {
+		return false
+	}
+	if wsKey := canonicalGitignoreWorkspace(workspaceDir); wsKey != "" {
+		hostGitignoreTrust.mu.Lock()
+		recorded, ok := hostGitignoreTrust.workspaces[wsKey]
+		hostGitignoreTrust.mu.Unlock()
+		if ok {
+			return recorded == digest
+		}
+	}
+	return hostWroteGitignoreDigest(digest)
+}
+
 // GitignoreTrusted reports whether the on-disk .gitignore of workspaceDir is byte-for-byte the file a
 // host tool last wrote. A missing file, a symlink, an unreadable file, or any direct Agent edit
 // (bash/edit/chmod) hashes differently and is therefore not trusted.
@@ -79,7 +171,7 @@ func GitignoreTrusted(workspaceDir string) bool {
 	if err != nil {
 		return false
 	}
-	return hostWroteGitignoreDigest(gitignoreDigest(content))
+	return hostWroteGitignoreForWorkspace(workspaceDir, gitignoreDigest(content))
 }
 
 // FilterTrustedGitignore removes ".gitignore" from unauthorized paths only when the workspace file
@@ -119,7 +211,7 @@ func (a *CLIAdapter) ReadGitignore(ctx context.Context, workspaceDir string) (Gi
 		Path:     GitignoreFileName,
 		Content:  string(content),
 		Patterns: gitignorePatterns(content),
-		Trusted:  hostWroteGitignoreDigest(gitignoreDigest(content)),
+		Trusted:  hostWroteGitignoreForWorkspace(workspaceDir, gitignoreDigest(content)),
 	}, nil
 }
 
@@ -178,7 +270,7 @@ func (a *CLIAdapter) UpdateGitignore(ctx context.Context, workspaceDir, action s
 		return GitignoreUpdateResult{}, err
 	}
 	digest := gitignoreDigest(content)
-	recordHostGitignoreDigest(digest)
+	recordHostGitignoreWorkspaceDigest(workspaceDir, digest)
 	result.SHA256 = digest
 	result.Trusted = true
 	result.Patterns = gitignorePatterns(content)

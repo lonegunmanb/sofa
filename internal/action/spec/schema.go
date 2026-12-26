@@ -2,6 +2,7 @@ package spec
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"math/big"
 	"regexp"
@@ -62,12 +63,7 @@ func (c ActionConfig) Clone() ActionConfig {
 		timeout := *c.Timeout
 		cloned.Timeout = &timeout
 	}
-	if c.EnvRefs != nil {
-		cloned.EnvRefs = make(map[string]string, len(c.EnvRefs))
-		for name, target := range c.EnvRefs {
-			cloned.EnvRefs[name] = target
-		}
-	}
+	cloned.EnvRefs = maps.Clone(c.EnvRefs)
 	cloned.Retry = cloneRetryOverride(c.Retry)
 	cloned.Tolerations = slices.Clone(c.Tolerations)
 	return cloned
@@ -152,7 +148,7 @@ func allowedActionAttributes(actionType string) map[string]struct{} {
 
 func validateActionSchema(block *golden.HclBlock, actionType string) error {
 	allowed := allowedActionAttributes(actionType)
-	for name := range block.Attributes() {
+	for _, name := range slices.Sorted(maps.Keys(block.Attributes())) {
 		if _, ok := allowed[name]; ok {
 			continue
 		}
@@ -408,7 +404,7 @@ func decodeRetryBlock(block *golden.HclBlock, ctx *hcl.EvalContext) (provider.Re
 	if len(nested.NestedBlocks()) != 0 {
 		return provider.RetryOverride{}, false, fmt.Errorf("retry block does not allow nested blocks")
 	}
-	for name := range nested.Attributes() {
+	for _, name := range slices.Sorted(maps.Keys(nested.Attributes())) {
 		if _, ok := retryAttributes[name]; !ok {
 			return provider.RetryOverride{}, false, fmt.Errorf("unsupported argument %q in retry block", name)
 		}
