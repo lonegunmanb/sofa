@@ -2687,7 +2687,7 @@ func TestWorkerRunnerSkillRelocationFilteringAndStaging(t *testing.T) {
 			assert.NotZero(t, stagedRunMode.Perm()&0o111, "staged run.sh must keep +x executable bit")
 		}
 		assert.Equal(t, []string{
-			"/.sofa/skills/work/dir-00",
+			"/.sofa/ro/skills/work/dir-00",
 			"/.sofa/bundle/modules/sub/skills",
 			"/.sofa/bundle/external_skills/abcd1234",
 			"/workspace/.agents/skills",
@@ -2700,7 +2700,7 @@ func TestWorkerRunnerSkillRelocationFilteringAndStaging(t *testing.T) {
 		assert.NotEqual(t, workSkillsDir, qcSkillsDir)
 		assert.True(t, qcStagedKeepExists)
 		assert.True(t, qcStagedDropGone)
-		assert.Equal(t, []string{"/.sofa/skills/qc/dir-00", "/workspace/optional-missing"}, qcSessionCfg.SkillDirectories)
+		assert.Equal(t, []string{"/.sofa/ro/skills/qc/dir-00", "/workspace/optional-missing"}, qcSessionCfg.SkillDirectories)
 		assert.Equal(t, []string{"qc-audit"}, qcSessionCfg.Skills)
 		assert.Equal(t, []string{"qc-drop"}, qcSessionCfg.DisabledSkills)
 	})

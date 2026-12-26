@@ -171,7 +171,7 @@ func loadChildModuleBlocks(c *SofaConfig, req modulespec.ModulePlanRequest, chil
 	if err != nil {
 		return nil, nil, err
 	}
-	for inputName := range req.Inputs {
+	for _, inputName := range slices.Sorted(maps.Keys(req.Inputs)) {
 		if _, declared := varDecls[inputName]; !declared {
 			return nil, nil, fmt.Errorf("module %s: input %q is not declared as a variable", canonicalAddr, inputName)
 		}
@@ -347,7 +347,7 @@ func childVariableName(block *golden.HclBlock, canonicalAddr string) (string, er
 }
 
 func inspectChildVariable(block *golden.HclBlock, canonicalAddr, name string) (childVariableDecl, error) {
-	for attrName := range block.Attributes() {
+	for _, attrName := range slices.Sorted(maps.Keys(block.Attributes())) {
 		if _, allowed := allowedVariableAttrs[attrName]; !allowed {
 			return childVariableDecl{}, fmt.Errorf("module %s variable %q has unsupported argument %q", canonicalAddr, name, attrName)
 		}
@@ -598,7 +598,7 @@ func checkDeferredVariableValidations(
 		if len(vb.NestedBlocks()) > 0 {
 			return nil, fmt.Errorf("module %s variable %q validation does not support nested blocks", canonicalAddr, decl.name)
 		}
-		for attrName := range vb.Attributes() {
+		for _, attrName := range slices.Sorted(maps.Keys(vb.Attributes())) {
 			if attrName != "condition" && attrName != "error_message" {
 				return nil, fmt.Errorf("module %s variable %q validation has unsupported argument %q", canonicalAddr, decl.name, attrName)
 			}

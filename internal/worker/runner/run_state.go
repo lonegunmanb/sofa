@@ -1304,6 +1304,8 @@ func (s *runState) nodeContainerStartParams(qcHarness *harnessspec.HarnessConfig
 		WorkHarness:          s.cfg.workHarness,
 		QCHarness:            qcHarness,
 		NestingStorageVolume: s.workStoreVolume,
+		SofaRORootDir:        s.roots.sofaRORoot,
+		SofaRWRootDir:        s.roots.sofaRWRoot,
 	}
 	if s.cfg.duo != nil && expert1 != nil && expert2 != nil {
 		params.Expert1Harness = &expert1.Harness
@@ -1324,9 +1326,9 @@ func (s *runState) initContainerDirs() {
 	if s.nodeContainer == nil {
 		return
 	}
-	s.workContainerToolsDir = dirJoin(sandboxruntime.ContainerToolsDir, sandboxruntime.NodeWorkRole)
-	s.qcContainerToolsDir = dirJoin(sandboxruntime.ContainerToolsDir, sandboxruntime.NodeQCRole)
-	s.qcContainerSkillsRoot = dirJoin(sandboxruntime.ContainerSkillsDir, sandboxruntime.NodeQCRole)
+	s.workContainerToolsDir = dirJoin(sandboxruntime.ContainerROToolsDir, sandboxruntime.NodeWorkRole)
+	s.qcContainerToolsDir = dirJoin(sandboxruntime.ContainerROToolsDir, sandboxruntime.NodeQCRole)
+	s.qcContainerSkillsRoot = dirJoin(sandboxruntime.ContainerROSkillsDir, sandboxruntime.NodeQCRole)
 }
 
 func (r *WorkerRunner) finalizeRun(ctx context.Context, req NodeExecutionRequest, st *runState) (NodeOutcome, error) {

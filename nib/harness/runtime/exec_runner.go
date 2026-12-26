@@ -41,6 +41,10 @@ type ExecRunnerSpec struct {
 	WorkingDir string
 	// PluginSocketDir is the host directory bind-mounted at /.sofa/plugin on Linux.
 	PluginSocketDir string
+	// ContainerPluginDir is the in-container directory holding the per-round plugin unix
+	// socket on Linux. It defaults to sandboxruntime.ContainerPluginDir when empty; the
+	// dual-root node container overrides it with /.sofa/rw/plugin.
+	ContainerPluginDir string
 	// HostPluginPort is the discovered host port published for ContainerPluginPort.
 	HostPluginPort int
 	// ContainerPluginPort is the loopback listener port inside the container. A zero value falls
@@ -63,16 +67,17 @@ func (s ExecRunnerSpec) tcpMode() bool {
 // ExecContainerRunner implements hashicorp/go-plugin's runner.Runner and runner.AddrTranslator to
 // execute an AgentHarness plugin inside an already running container through `exec`.
 type ExecContainerRunner struct {
-	runtimeBin    string
-	containerName string
-	useTCP        bool
-	hostSocketDir string
-	hostPort      int
-	containerPort int
-	entrypoint    string
-	args          []string
-	pidFile       string
-	logger        hclog.Logger
+	runtimeBin         string
+	containerName      string
+	useTCP             bool
+	hostSocketDir      string
+	containerPluginDir string
+	hostPort           int
+	containerPort      int
+	entrypoint         string
+	args               []string
+	pidFile            string
+	logger             hclog.Logger
 
 	cmd        *exec.Cmd
 	stdout     io.ReadCloser
@@ -125,6 +130,11 @@ func (s ExecRunnerSpec) normalize() (ExecRunnerSpec, error) {
 	if !out.tcpMode() && out.PluginSocketDir == "" {
 		return ExecRunnerSpec{}, errors.New("plugin socket directory is required for exec launch on linux hosts")
 	}
+	out.ContainerPluginDir = strings.TrimSpace(s.ContainerPluginDir)
+	if out.ContainerPluginDir == "" {
+		out.ContainerPluginDir = sandboxruntime.ContainerPluginDir
+	}
+	out.ContainerPluginDir = path.Clean(strings.ReplaceAll(out.ContainerPluginDir, `\`, "/"))
 	if out.tcpMode() && out.HostPluginPort <= 0 {
 		return ExecRunnerSpec{}, fmt.Errorf("published plugin port is required for exec launch on %s hosts", out.HostOS)
 	}
@@ -144,8 +154,8 @@ func newExecContainerRunner(logger hclog.Logger, cmd *exec.Cmd, spec ExecRunnerS
 		srcEnv = cmd.Env
 	}
 	handshakeEnv := buildContainerHandshakeEnv(srcEnv, norm.tcpMode(), norm.ContainerPluginPort)
-	if !norm.tcpMode() && !hasEnvKey(handshakeEnv, "PLUGIN_UNIX_SOCKET_DIR") {
-		handshakeEnv = append(handshakeEnv, "PLUGIN_UNIX_SOCKET_DIR="+sandboxruntime.ContainerPluginDir)
+	if !norm.tcpMode() {
+		handshakeEnv = setHandshakeEnv(handshakeEnv, "PLUGIN_UNIX_SOCKET_DIR", norm.ContainerPluginDir)
 	}
 
 	args, err := execContainerArgs(norm, handshakeEnv)
@@ -157,17 +167,18 @@ func newExecContainerRunner(logger hclog.Logger, cmd *exec.Cmd, spec ExecRunnerS
 		logger = hclog.NewNullLogger()
 	}
 	return &ExecContainerRunner{
-		runtimeBin:    norm.RuntimeBin,
-		containerName: norm.ContainerName,
-		useTCP:        norm.tcpMode(),
-		hostSocketDir: norm.PluginSocketDir,
-		hostPort:      norm.HostPluginPort,
-		containerPort: norm.ContainerPluginPort,
-		entrypoint:    norm.Entrypoint,
-		args:          args,
-		pidFile:       newPluginPIDFile(),
-		logger:        logger,
-		waitDone:      make(chan struct{}),
+		runtimeBin:         norm.RuntimeBin,
+		containerName:      norm.ContainerName,
+		useTCP:             norm.tcpMode(),
+		hostSocketDir:      norm.PluginSocketDir,
+		containerPluginDir: norm.ContainerPluginDir,
+		hostPort:           norm.HostPluginPort,
+		containerPort:      norm.ContainerPluginPort,
+		entrypoint:         norm.Entrypoint,
+		args:               args,
+		pidFile:            newPluginPIDFile(),
+		logger:             logger,
+		waitDone:           make(chan struct{}),
 	}, nil
 }
 
@@ -193,13 +204,27 @@ func execContainerArgs(spec ExecRunnerSpec, handshakeEnv []string) ([]string, er
 	return args, nil
 }
 
-func hasEnvKey(env []string, key string) bool {
+// setHandshakeEnv replaces every existing key=value entry and appends the value when the key is
+// absent. The exec launcher uses it to pin PLUGIN_UNIX_SOCKET_DIR to the dual-root plugin directory
+// after buildContainerHandshakeEnv has rewritten go-plugin's host-side socket directory.
+func setHandshakeEnv(env []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	replaced := false
 	for _, entry := range env {
-		if k, _, ok := strings.Cut(entry, "="); ok && k == key {
-			return true
+		if strings.HasPrefix(entry, prefix) {
+			if !replaced {
+				out = append(out, prefix+value)
+				replaced = true
+			}
+			continue
 		}
+		out = append(out, entry)
 	}
-	return false
+	if !replaced {
+		out = append(out, prefix+value)
+	}
+	return out
 }
 
 // Args returns the full argv (runtime binary first) used to launch the plugin, including the
@@ -391,7 +416,7 @@ func (r *ExecContainerRunner) PluginToHost(pluginNet, pluginAddr string) (string
 		if pluginNet != "unix" {
 			return pluginNet, pluginAddr, nil
 		}
-		rel, ok := containerPluginSocketRel(pluginAddr)
+		rel, ok := containerPluginSocketRel(pluginAddr, r.containerPluginDir)
 		if !ok || strings.TrimSpace(r.hostSocketDir) == "" {
 			return pluginNet, pluginAddr, nil
 		}
@@ -433,7 +458,7 @@ func (r *ExecContainerRunner) HostToPlugin(hostNet, hostAddr string) (string, st
 		if !validPluginSocketName(name) {
 			return hostNet, hostAddr, nil
 		}
-		return "unix", sandboxruntime.ContainerPluginDir + "/" + name, nil
+		return "unix", path.Join(r.containerPluginDirOrFallback(), name), nil
 	}
 	if hostNet != "tcp" || r.hostPort <= 0 {
 		return hostNet, hostAddr, nil
@@ -454,9 +479,19 @@ func containerPluginTCPAddrFor(containerPort int) string {
 
 // containerPluginSocketRel extracts the socket file name of a container-side unix address that
 // lives directly under the mounted plugin directory.
-func containerPluginSocketRel(pluginAddr string) (string, bool) {
+func (r *ExecContainerRunner) containerPluginDirOrFallback() string {
+	if strings.TrimSpace(r.containerPluginDir) != "" {
+		return r.containerPluginDir
+	}
+	return sandboxruntime.ContainerPluginDir
+}
+
+func containerPluginSocketRel(pluginAddr, pluginDir string) (string, bool) {
+	if strings.TrimSpace(pluginDir) == "" {
+		pluginDir = sandboxruntime.ContainerPluginDir
+	}
 	cleaned := path.Clean(strings.ReplaceAll(strings.TrimSpace(pluginAddr), `\`, "/"))
-	prefix := sandboxruntime.ContainerPluginDir + "/"
+	prefix := path.Clean(strings.ReplaceAll(strings.TrimSpace(pluginDir), `\`, "/")) + "/"
 	if !strings.HasPrefix(cleaned, prefix) {
 		return "", false
 	}

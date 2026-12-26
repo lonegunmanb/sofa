@@ -80,7 +80,7 @@ func (s *runState) workSkillsRoots() (string, string) {
 	containerRoot := ""
 	if s.nodeContainer != nil {
 		stageRoot = s.roots.workSkillsRoot
-		containerRoot = dirJoin(sandboxruntime.ContainerSkillsDir, sandboxruntime.NodeWorkRole)
+		containerRoot = dirJoin(sandboxruntime.ContainerROSkillsDir, sandboxruntime.NodeWorkRole)
 	}
 	return stageRoot, containerRoot
 }
@@ -113,7 +113,7 @@ func (s *runState) workBaseSession(effectiveSysPrompt string, skills preparedSes
 	workingDir := sandboxruntime.DefaultContainerWorkingDir
 	sessionStoreDir := sandboxruntime.ContainerSessionStoreDir
 	if s.nodeContainer != nil {
-		sessionStoreDir = dirJoin(sandboxruntime.ContainerSessionStoreDir, sandboxruntime.NodeWorkRole)
+		sessionStoreDir = dirJoin(sandboxruntime.ContainerRWSessionStoreDir, sandboxruntime.NodeWorkRole)
 	}
 	if s.cfg.workIsHost {
 		workingDir = s.workWorkspaceDir
@@ -251,7 +251,7 @@ func (r *WorkerRunner) workAttemptToolExecutor(ctx context.Context, p workAttemp
 	if scrubErr := toolruntime.ScrubToolIPCDir(p.ToolIPCDir, p.HostMode); scrubErr != nil {
 		return nil, scrubErr
 	}
-	containerIPCDir := sandboxruntime.NodeWorkToolIPCDir
+	containerIPCDir := dirJoin(sandboxruntime.ContainerRWToolIPCDir, sandboxruntime.NodeWorkRole)
 	if p.HostMode {
 		containerIPCDir = ""
 	}
@@ -469,7 +469,7 @@ func (r *WorkerRunner) qcRoundToolExecutor(ctx context.Context, req NodeExecutio
 	if scrubErr := toolruntime.ScrubToolIPCDir(p.ToolIPCDir, qcIsHost); scrubErr != nil {
 		return nil, scrubErr
 	}
-	containerIPCDir := sandboxruntime.NodeQCToolIPCDir
+	containerIPCDir := dirJoin(sandboxruntime.ContainerRWToolIPCDir, sandboxruntime.NodeQCRole)
 	if qcIsHost {
 		containerIPCDir = ""
 	}
@@ -505,7 +505,7 @@ func qcRoundBaseSession(req NodeExecutionRequest, p qcRoundParams, qc *workerspe
 	qcWorkingDir := sandboxruntime.DefaultContainerWorkingDir
 	qcSessionStoreDir := sandboxruntime.ContainerSessionStoreDir
 	if strings.TrimSpace(p.ContainerSkillsRoot) != "" {
-		qcSessionStoreDir = dirJoin(sandboxruntime.ContainerSessionStoreDir, sandboxruntime.NodeQCRole)
+		qcSessionStoreDir = dirJoin(sandboxruntime.ContainerRWSessionStoreDir, sandboxruntime.NodeQCRole)
 	}
 	if sandboxspec.HostRuntime == p.QCSandbox.Runtime {
 		qcWorkingDir = p.WorkspaceDir

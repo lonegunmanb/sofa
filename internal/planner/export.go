@@ -128,7 +128,8 @@ func (c *SofaConfig) collectExportNodes(
 	exportedAddrs := make(map[string]struct{})
 	nodeBlocks := make([]golden.Block, 0, len(vertices))
 	tools := make(map[string]plan.ToolSpec)
-	for addr, vertex := range vertices {
+	for _, addr := range slices.Sorted(maps.Keys(vertices)) {
+		vertex := vertices[addr]
 		switch b := vertex.(type) {
 		case *sourcespec.SourceBlock,
 			*sourcespec.PreserveBlock,
@@ -187,7 +188,7 @@ func checkHarnessLock(opts ExportOptions, b *harnessspec.HarnessBlock, lockFile 
 
 func (c *SofaConfig) exportDependencyMap(exportedAddrs map[string]struct{}) (map[string][]string, error) {
 	depsByAddr := make(map[string][]string, len(exportedAddrs))
-	for addr := range exportedAddrs {
+	for _, addr := range slices.Sorted(maps.Keys(exportedAddrs)) {
 		ancestors, err := c.GetAncestors(addr)
 		if err != nil {
 			return nil, fmt.Errorf("read ancestors for %s: %w", addr, err)

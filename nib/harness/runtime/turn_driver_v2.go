@@ -33,7 +33,7 @@ type v2GRPCSession struct {
 	postToolUseContextHook PostToolUseContextHook
 	toolHandlers           map[string]ToolHandler
 
-	turnMu       sync.Mutex
+	turnGate     chan struct{}
 	activeTurnMu sync.Mutex
 	activeTurnID string
 	activeState  *v2TurnState
@@ -58,6 +58,7 @@ func newV2GRPCSession(sessionID string, client harnessv2.AgentHarnessClient, gen
 		postToolUseHook:        cfg.PostToolUseHook,
 		postToolUseContextHook: cfg.PostToolUseContextHook,
 		toolHandlers:           handlers,
+		turnGate:               make(chan struct{}, 1),
 	}
 }
 
@@ -107,8 +108,12 @@ func (s *v2GRPCSession) RunTurn(ctx context.Context, prompt string, onEvent func
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	s.turnMu.Lock()
-	defer s.turnMu.Unlock()
+	select {
+	case s.turnGate <- struct{}{}:
+		defer func() { <-s.turnGate }()
+	case <-ctx.Done():
+		return TurnSummary{}, ctx.Err()
+	}
 
 	turnID := "turn-" + uuid.NewString()
 	s.setActiveTurnID(turnID)

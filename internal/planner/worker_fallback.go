@@ -2,6 +2,8 @@ package planner
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 
@@ -56,12 +58,14 @@ func validateWorkerFallbacks(blocks []*golden.HclBlock) error {
 		}
 	}
 
-	for address, block := range workers {
+	for _, address := range slices.Sorted(maps.Keys(workers)) {
+		block := workers[address]
 		if err := validateBlockFallbacks(address, block, dependencies); err != nil {
 			return err
 		}
 	}
-	for address, block := range dynamicWorkers {
+	for _, address := range slices.Sorted(maps.Keys(dynamicWorkers)) {
+		block := dynamicWorkers[address]
 		workersAttr, ok := block.Attributes()["workers"]
 		if !ok {
 			continue
