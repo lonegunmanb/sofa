@@ -534,14 +534,28 @@ type reminderAdapter struct {
 	inner mergetypes.ReminderScheduler
 }
 
+// mergeReminderContext detaches a durable reminder operation from the caller's
+// cancellation and bounds it, so an expired turn can never strand a pending
+// outbox head or recovery reminder.
+func mergeReminderContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
+}
+
 func (r *reminderAdapter) RegisterReminder(ctx context.Context, actorType, actorID, reminderName string, dueTime, period time.Duration) error {
+	callCtx, cancel := mergeReminderContext(ctx)
+	defer cancel()
 	due, per := r.periods(reminderName, dueTime, period)
-	return r.inner.RegisterSlotRetryReminder(ctx, actorType, actorID, reminderName, due, per)
+	return r.inner.RegisterSlotRetryReminder(callCtx, actorType, actorID, reminderName, due, per)
 }
 
 func (r *reminderAdapter) UnregisterReminder(ctx context.Context, actorType, actorID, reminderName string) error {
+	callCtx, cancel := mergeReminderContext(ctx)
+	defer cancel()
 	if r.deps == nil || r.deps.actor == nil || reminderName == DefaultAckRetryReminderName {
-		return r.inner.UnregisterSlotRetryReminder(ctx, actorType, actorID, reminderName)
+		return r.inner.UnregisterSlotRetryReminder(callCtx, actorType, actorID, reminderName)
 	}
 	a := r.deps.actor
 	a.turnMu.Lock()
@@ -550,14 +564,14 @@ func (r *reminderAdapter) UnregisterReminder(ctx context.Context, actorType, act
 	if sm == nil {
 		return nil
 	}
-	env, err := a.rt.LoadEnvelope(ctx, sm) //nolint:tmgocheck // turnMu intentionally serializes reminder unregistration with actor turns
+	env, err := a.rt.LoadEnvelope(callCtx, sm) //nolint:tmgocheck // turnMu intentionally serializes reminder unregistration with actor turns
 	if err != nil {
 		return err
 	}
 	if mergeReminderRequired(env.Control, env.Domain, len(env.Outbox) > 0, reminderName) {
 		return nil
 	}
-	return r.inner.UnregisterSlotRetryReminder(ctx, actorType, actorID, reminderName) //nolint:tmgocheck // turnMu intentionally serializes reminder unregistration with actor turns
+	return r.inner.UnregisterSlotRetryReminder(callCtx, actorType, actorID, reminderName) //nolint:tmgocheck // turnMu intentionally serializes reminder unregistration with actor turns
 }
 
 func (r *reminderAdapter) periods(reminderName string, dueTime, period time.Duration) (time.Duration, time.Duration) {

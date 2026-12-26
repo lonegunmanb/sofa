@@ -617,6 +617,20 @@ func (r *Runtime[TCtrl, TDom]) ackRetryPeriod() time.Duration {
 	return OutboxRetryBaseFromEnv()
 }
 
+// ackReminderCallTimeout bounds one retry-reminder registration or cancellation.
+const ackReminderCallTimeout = protocol.DefaultFastActorRPCTimeout
+
+// detachedReminderContext bounds a reminder side call without inheriting the
+// caller's cancellation. The retry timer is a durable obligation of the outbox:
+// an expired or canceled turn must never prevent the timer from being armed or
+// cleared, which would strand a durable head forever.
+func detachedReminderContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), ackReminderCallTimeout)
+}
+
 // registerAckReminder arms the ack timer for the effective actor instance. An
 // empty AckReminderName disables both registration and cancellation
 // (process-registry style actors drive FlushHeadOutbox from their own periodic
@@ -626,8 +640,10 @@ func (r *Runtime[TCtrl, TDom]) registerAckReminder(ctx context.Context, actorID 
 		return
 	}
 	period := r.ackRetryPeriod()
+	callCtx, cancel := detachedReminderContext(ctx)
+	defer cancel()
 	_ = r.cfg.ReminderScheduler.RegisterReminder(
-		ctx, r.cfg.ActorType, actorID, r.cfg.AckReminderName, period, period,
+		callCtx, r.cfg.ActorType, actorID, r.cfg.AckReminderName, period, period,
 	)
 }
 
@@ -636,5 +652,7 @@ func (r *Runtime[TCtrl, TDom]) unregisterAckReminder(ctx context.Context, actorI
 	if r.cfg.AckReminderName == "" || r.cfg.ReminderScheduler == nil || actorID == "" {
 		return
 	}
-	_ = r.cfg.ReminderScheduler.UnregisterReminder(ctx, r.cfg.ActorType, actorID, r.cfg.AckReminderName)
+	callCtx, cancel := detachedReminderContext(ctx)
+	defer cancel()
+	_ = r.cfg.ReminderScheduler.UnregisterReminder(callCtx, r.cfg.ActorType, actorID, r.cfg.AckReminderName)
 }

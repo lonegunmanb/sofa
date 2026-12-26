@@ -209,11 +209,10 @@ func TestIssue180_MergeRecoverRelayDeadlineReplaysDurableHead(t *testing.T) {
 	require.Equal(t, []protocol.OutboxEnvelope{row}, loaded.Outbox, "relay timeout must retain the same durable head")
 
 	regErr, hasDeadline := scheduler.registration()
-	if regErr != nil || !hasDeadline || !slices.Contains(scheduler.activeNames(), genmerge.DefaultAckRetryReminderName) {
-		t.Skip("PENDING_IMPL: MergeActor relay recovery must arm a live bounded ack reminder")
-	}
 	require.NoError(t, regErr)
 	require.True(t, hasDeadline, "retry registration must carry a finite deadline")
+	require.True(t, slices.Contains(scheduler.activeNames(), genmerge.DefaultAckRetryReminderName),
+		"relay deadline recovery must arm a live ack reminder")
 	actor.ReminderCall(genmerge.DefaultAckRetryReminderName, nil, "", "")
 	published = publisher.snapshot()
 	require.Len(t, published, 2, "the active reminder must replay the head")

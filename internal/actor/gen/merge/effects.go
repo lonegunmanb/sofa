@@ -58,9 +58,12 @@ func (e *mergeEffects) beforeSave(ctx context.Context, env *actorrt.PersistedEnv
 	}
 	required := mergeRequiredReminders(env.Control, env.Domain, len(env.Outbox) > 0, e.retryInterval())
 	for _, item := range required {
-		if err := e.reminderScheduler.RegisterSlotRetryReminder(
-			ctx, ActorType, actorID, item.name, item.ttl, item.ttl,
-		); err != nil {
+		callCtx, cancel := mergeReminderContext(ctx)
+		err := e.reminderScheduler.RegisterSlotRetryReminder(
+			callCtx, ActorType, actorID, item.name, item.ttl, item.ttl,
+		)
+		cancel()
+		if err != nil {
 			return err
 		}
 	}

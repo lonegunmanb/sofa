@@ -118,10 +118,8 @@ func TestIssue180_AdversarialOutboxDeadlineRecovery(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, env.Outbox, 1, "retryable delivery must retain the durable head")
 		registered, hasDeadline, regErr := scheduler.registration()
-		if regErr != nil || !registered || !hasDeadline || !scheduler.armed() {
-			t.Skip("PENDING_IMPL: retry reminder registration must use a live bounded context after caller cancellation")
-		}
 		require.NoError(t, regErr)
+		require.True(t, registered, "retryable delivery must attempt reminder registration")
 		require.True(t, hasDeadline, "expired caller must receive a finite registration deadline")
 		require.True(t, scheduler.armed(), "retryable delivery must arm a live reminder")
 		require.NoError(t, rt.FlushHeadOutbox(context.Background(), newLock(), sm, "merge-1", testCtrl{}, testDom{}))
