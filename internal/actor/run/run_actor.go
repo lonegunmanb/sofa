@@ -2029,12 +2029,36 @@ func restoreSeededLedger(st *persistedRunState, entries []gitx.BranchEntry) erro
 		if err := validateSeededLedgerEntryRun(st.RunID, entry); err != nil {
 			return err
 		}
+		entry = normalizeSeededMergeBranchKind(st, entry)
 		if err := ledger.Register(entry.RepoURL, entry.Branch, entry.BaseSHA, entry.Kind, entry.OwnerNode, entry.Epoch); err != nil {
 			return fmt.Errorf("restore seeded ledger entry %q: %w", entry.Branch, err)
 		}
 	}
 	st.Ledger = ledger.Snapshot()
 	return nil
+}
+
+// normalizeSeededMergeBranchKind corrects a seeded merge node's work ref to its authoritative
+// merge_branch ownership kind. Older diverge callers seeded every node's work ref as work_branch,
+// which later collided with the merge node's own merge_branch pre-registration. Workers and
+// mismatched owners keep their seeded kind so ownership conflicts stay enforced.
+func normalizeSeededMergeBranchKind(st *persistedRunState, entry gitx.BranchEntry) gitx.BranchEntry {
+	if st == nil || entry.Kind != gitx.KindWorkBranch {
+		return entry
+	}
+	owner := strings.TrimSpace(entry.OwnerNode)
+	if owner == "" {
+		return entry
+	}
+	rec := st.Nodes[owner]
+	if rec == nil || rec.Kind != "merge" {
+		return entry
+	}
+	if entry.Branch != git.WorkBranchName(st.RunID, owner) {
+		return entry
+	}
+	entry.Kind = gitx.KindMergeBranch
+	return entry
 }
 
 func applySeededNodes(st *persistedRunState, seeded map[string]SeededNodeSpec) error {

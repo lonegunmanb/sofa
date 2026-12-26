@@ -1425,7 +1425,7 @@ func buildDivergeAnchors(in divergeCloneInput, reused []run.NodeRunSummary) (map
 			RepoURL:    repoURL,
 			Branch:     workBranch,
 			BaseSHA:    commitSHA,
-			Kind:       git.KindWorkBranch,
+			Kind:       divergeNodeBranchKind(summary.Kind),
 			OwnerNode:  addr,
 			Epoch:      1,
 			Registered: true,
@@ -1445,7 +1445,7 @@ func buildDivergeAnchors(in divergeCloneInput, reused []run.NodeRunSummary) (map
 				kind   git.BranchKind
 			}{
 				{git.BaseBranchName(in.newRunID, in.targetAddr), git.KindBaseBranch},
-				{git.WorkBranchName(in.newRunID, in.targetAddr), git.KindWorkBranch},
+				{git.WorkBranchName(in.newRunID, in.targetAddr), divergeNodeBranchKind(targetSummary.Kind)},
 			} {
 				anchors[repoURL] = append(anchors[repoURL], git.BranchAnchorSpec{
 					CommitSHA:    baseline,
@@ -1471,6 +1471,15 @@ func buildDivergeAnchors(in divergeCloneInput, reused []run.NodeRunSummary) (map
 	return anchors, ledger, nil
 }
 
+// divergeNodeBranchKind maps a DAG node kind onto the ownership kind of the branch the clone
+// seeds for it. Merge hosts own a Run-exclusive merge branch; every other node owns a work branch.
+func divergeNodeBranchKind(nodeKind string) git.BranchKind {
+	if strings.TrimSpace(nodeKind) == "merge" {
+		return git.KindMergeBranch
+	}
+	return git.KindWorkBranch
+}
+
 // buildSeededNodes projects the reused subgraph into the clone's seed payload.
 func buildSeededNodes(in divergeCloneInput, reused []run.NodeRunSummary) map[string]run.SeededNodeSpec {
 	if len(reused) == 0 {
@@ -1482,12 +1491,16 @@ func buildSeededNodes(in divergeCloneInput, reused []run.NodeRunSummary) map[str
 		if addr == "" {
 			addr = strings.TrimSpace(summary.Address)
 		}
+		workBranch := summary.WorkBranch
+		if addr != "" && strings.TrimSpace(summary.RepoURL) != "" && strings.TrimSpace(summary.CommitSHA) != "" {
+			workBranch = git.WorkBranchName(in.newRunID, addr)
+		}
 		seeded[addr] = run.SeededNodeSpec{
 			Status:      summary.Status,
 			Kind:        summary.Kind,
 			BaseSHA:     summary.BaseSHA,
 			RepoURL:     summary.RepoURL,
-			WorkBranch:  summary.WorkBranch,
+			WorkBranch:  workBranch,
 			CommitSHA:   summary.CommitSHA,
 			Artifacts:   slices.Clone(summary.Artifacts),
 			DynamicKeys: slices.Clone(summary.DynamicKeys),

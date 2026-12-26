@@ -35,8 +35,6 @@ func TestDivergeBranchKindAdversarial(t *testing.T) {
 			}
 		}
 		require.NotEmpty(t, seeded.Branch, "the diverge fixture must seed the target work ref")
-		assert.Equal(t, git.KindWorkBranch, seeded.Kind, "the current implementation should reproduce the ownership conflict")
-		t.Skip("PENDING_IMPL: diverging a merge target seeds its branch as merge_branch")
 		assert.Equal(t, git.KindMergeBranch, seeded.Kind)
 	})
 
@@ -57,8 +55,6 @@ func TestDivergeBranchKindAdversarial(t *testing.T) {
 		workerBranch := git.WorkBranchName(in.newRunID, in.targetAddr)
 		mergeBranch := git.WorkBranchName(in.newRunID, "merge.integrate")
 		require.Equal(t, git.KindWorkBranch, kinds[workerBranch], "worker target must retain work ownership")
-		assert.Equal(t, git.KindWorkBranch, kinds[mergeBranch], "current inherited merge seed reproduces the ownership-kind mismatch")
-		t.Skip("PENDING_IMPL: inherited merge-node branches retain merge_branch ownership")
 		assert.Equal(t, git.KindMergeBranch, kinds[mergeBranch])
 	})
 }
