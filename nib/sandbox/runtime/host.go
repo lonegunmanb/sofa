@@ -499,7 +499,22 @@ func hostGatekeeperOutcome(
 	timedOut bool,
 	dirtyFiles []string,
 ) *GatekeeperFailure {
-	if timedOut || exitCode != gk.ExpectExitCode || len(dirtyFiles) > 0 {
+	if timedOut || exitCode != gk.ExpectExitCode {
+		return newGatekeeperFailure(GatekeeperFailure{
+			Name:             gk.Name,
+			Command:          slices.Clone(cmd),
+			ExitCode:         exitCode,
+			ExpectedExitCode: gk.ExpectExitCode,
+			TimedOut:         timedOut,
+			DirtyFiles:       dirtyFiles,
+			Stdout:           stdout,
+			Stderr:           stderr,
+		})
+	}
+	if gatekeeperGoTestMatchedZeroTests(gk, stdout, stderr) {
+		return newGoTestRunZeroMatchFailure(gk, cmd, exitCode, stdout, stderr, dirtyFiles)
+	}
+	if len(dirtyFiles) > 0 {
 		return newGatekeeperFailure(GatekeeperFailure{
 			Name:             gk.Name,
 			Command:          slices.Clone(cmd),

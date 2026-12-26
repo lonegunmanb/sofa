@@ -1681,6 +1681,9 @@ func (e *PodmanEngine) execGatekeeper(ctx context.Context, spec GatekeeperRunSpe
 			Stderr:           result.Stderr,
 		}), nil
 	}
+	if gatekeeperGoTestMatchedZeroTests(gk, result.Stdout, result.Stderr) {
+		return newGoTestRunZeroMatchFailure(gk, cmd, result.ExitCode, result.Stdout, result.Stderr, nil), nil
+	}
 
 	appendGatekeeperResult(spec, gk.Name, result.ExitCode, result.Stdout, result.Stderr)
 	return nil, nil

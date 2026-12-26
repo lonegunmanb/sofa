@@ -190,8 +190,8 @@ type NodeContainerSpec struct {
 	QCToolIPCDir   string
 	// QCReprosDir is the per-node host directory mounted at /.sofa/qc-repros for QC-to-Worker
 	// reproducible test handoff.
-	QCReprosDir       string
-	PublishPluginPort bool
+	QCReprosDir          string
+	PublishPluginPort    bool
 	Entrypoint           string
 	NestingStorageVolume string
 	// NestingEnv carries the dispatch-resolved container_nesting env_refs values that are
@@ -280,6 +280,10 @@ type GatekeeperFailure struct {
 	DirtyFiles       []string
 	Stdout           string
 	Stderr           string
+	// Message carries an actionable explanation for synthetic failures that exit as expected
+	// (for example, `go test -run` matching zero tests). It is empty for ordinary exit-code,
+	// timeout, and clean-tree failures.
+	Message string
 }
 
 // Engine abstracts container platform detection, in-container exec, and deterministic gatekeepers.
