@@ -21,13 +21,12 @@ import (
 
 const issue172DispatchedNode = "worker.impl"
 
-// issue172ProjectionBackend exposes RunActor state with a board-only legacy node response.
-// The retained nib TaskSpec, rather than this node response, carries the dispatch config.
+// issue172ProjectionBackend exposes RunActor state without a registered legacy NodeActor.
+// The retained nib TaskSpec carries the dispatch config.
 type issue172ProjectionBackend struct {
 	server.Backend
-	actor    *run.RunActor
-	runID    string
-	dispatch model.TaskSpec
+	actor *run.RunActor
+	runID string
 }
 
 func (b issue172ProjectionBackend) GetRunState(ctx context.Context, runID string) (*run.GetRunStateResp, error) {
@@ -37,11 +36,8 @@ func (b issue172ProjectionBackend) GetRunState(ctx context.Context, runID string
 	return b.actor.GetRunState(ctx, &run.GetRunStateReq{})
 }
 
-func (b issue172ProjectionBackend) GetNodeState(_ context.Context, runID, addr string) (*run.GetNodeStateResp, error) {
-	if runID != b.runID || addr != issue172DispatchedNode {
-		return nil, run.ErrNodeNotFound
-	}
-	return &run.GetNodeStateResp{RunID: runID, NodeAddr: addr, Status: run.StatusRunning, CurrentEpoch: b.dispatch.Generation}, nil
+func (issue172ProjectionBackend) GetNodeState(context.Context, string, string) (*run.GetNodeStateResp, error) {
+	return nil, run.ErrNodeNotFound
 }
 
 // The server reads the opaque task bytes that the production RunActor submitted.
@@ -87,7 +83,7 @@ func TestIssue172AdversarialRunningDivergeConfig(t *testing.T) {
 
 	srv, err := server.New(server.Config{
 		PublicAddr: "127.0.0.1:0", DevMode: true, BlobStore: h.blobStore,
-		Backend:   issue172ProjectionBackend{actor: h.runActor, runID: h.runID, dispatch: spec},
+		Backend:   issue172ProjectionBackend{actor: h.runActor, runID: h.runID},
 		NibClient: issue172TaskReader{spec: spec},
 	})
 	require.NoError(t, err)

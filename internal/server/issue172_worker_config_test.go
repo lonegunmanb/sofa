@@ -67,11 +67,12 @@ model_provider "alt" {
 	child := createIssue172Diverge(t, srv, backend)
 
 	const plainRun, plainDispatched = "issue172-plain", "issue172-plain-dispatched"
+	const plainDispatchModel = "gpt-5-mini"
 	seedRun(t, store, backend, plainRun, "default", archive, true)
 	seedIssue172Node(backend, plainRun, run.StatusPending, nil, nil)
 	seedRun(t, store, backend, plainDispatched, "default", archive, true)
 	seedIssue172Node(backend, plainDispatched, run.StatusRunning, nil, &run.WorkerConfigSummary{
-		Source: "dispatch", Model: "gpt-5", ReasoningEffort: "low", WritablePaths: []string{"legacy/"},
+		Source: "dispatch", Model: plainDispatchModel, ReasoningEffort: "low", WritablePaths: []string{"legacy/"},
 		Harness:       &run.ResolvedHarnessSummary{Address: "harness.copilot"},
 		ModelProvider: &run.ResolvedProviderSummary{Address: "model_provider.gemini"},
 	})
@@ -79,6 +80,7 @@ model_provider "alt" {
 	plan := issue172Config{"plan", "gpt-5", "harness.copilot", "model_provider.gemini", "low", []string{"legacy/"}}
 	dispatched := plan
 	dispatched.source = "dispatch"
+	dispatched.model = plainDispatchModel
 	overridden := issue172Config{"plan", "gpt-5.4", "harness.codex", "model_provider.alt", "high", []string{"src/", "docs with spaces/"}}
 
 	for _, read := range []struct {
@@ -129,8 +131,11 @@ func createIssue172Diverge(t *testing.T, srv *server.Server, backend *memBackend
 	require.Contains(t, start.NodeOverrides, issue172Node)
 	require.Equal(t, issue172PendingOverlay, start.NodeOverrides[issue172Node].OverlayHCL)
 	require.NotEmpty(t, start.NodeOverrides[issue172Node].MergedHCL)
-	// The memBackend doesn't reconcile. Publish the PENDING read model and the real diverge seed.
+	// Publish the PENDING RunActor read model and the real diverge seed. There is no legacy NodeActor.
 	seedIssue172Node(backend, created.RunID, run.StatusPending, &start, nil)
+	legacy, err := backend.GetNodeState(t.Context(), created.RunID, issue172Node)
+	require.ErrorIs(t, err, run.ErrNodeNotFound)
+	require.Nil(t, legacy)
 	return created.RunID
 }
 
@@ -142,8 +147,10 @@ func seedIssue172Node(backend *memBackend, runID string, status run.NodeStatus, 
 		state.Lineage, state.NodeOverrides = start.Lineage, start.NodeOverrides
 	}
 	state.Nodes = []run.NodeRunSummary{{Address: issue172Node, CanonicalAddress: issue172Node, Kind: "worker", Status: status}}
-	backend.nodes[runID+"\x00"+issue172Node] = &run.GetNodeStateResp{
-		RunID: runID, NodeAddr: issue172Node, Status: status, WorkerConfig: cfg,
+	if start == nil {
+		backend.nodes[runID+"\x00"+issue172Node] = &run.GetNodeStateResp{
+			RunID: runID, NodeAddr: issue172Node, Status: status, WorkerConfig: cfg,
+		}
 	}
 }
 
