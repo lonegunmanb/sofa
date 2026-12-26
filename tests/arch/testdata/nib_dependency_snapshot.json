@@ -282,6 +282,9 @@
         "github.com/lonegunmanb/sofa/nib/sched"
       ]
     },
+    "github.com/lonegunmanb/sofa/nib/testutil": {
+      "imports": []
+    },
     "github.com/lonegunmanb/sofa/nib/tlcrunner": {
       "imports": []
     },
