@@ -158,7 +158,7 @@ harness "claude" {
 | `mount {}` | 不允许，报错 `sandbox with runtime "host" must not declare mount blocks` |
 | `resources {}` | 允许；与容器 sandbox 复用同一套 `cpus` / `memory` / `device` 与 `constraint` / `affinity` 校验（见下方「sandbox 调度契约」），至多 1 个 |
 | `network` | 可省略，默认 `"host"`；显式非 `"host"` 值报错 `sandbox with runtime "host" only supports network = "host"` |
-| 工件路径 | `artifact("<name>").path` 为相对路径 `.sofa/artifacts/<rel_path>`，其中 `<rel_path>` 是 `artifact` 的 `path`（如 `path = "logs/summary.md"` → `.sofa/artifacts/logs/summary.md`）；`import_artifact("<name>").path` 为 `.sofa/imports/<rel_path>`，`<rel_path>` 是 `import_artifact` 的 `path`，省略时默认取导入名 `<name>`（容器 runtime 仍为绝对路径 `/.sofa/artifacts/<rel_path>`、`/.sofa/imports/<rel_path>`） |
+| 工件路径 | `artifact("<name>").path` 为相对路径 `.sofa/artifacts/<rel_path>`，其中 `<rel_path>` 是 `artifact` 的 `path`（如 `path = "logs/summary.md"` → `.sofa/artifacts/logs/summary.md`）；`import_artifact("<name>").path` 为 `.sofa/imports/<rel_path>`，`<rel_path>` 是 `import_artifact` 的 `path`，省略时默认取导入名 `<name>`。容器 runtime 的规范绝对路径为 `/.sofa/rw/artifacts/<rel_path>` 与 `/.sofa/ro/imports/<rel_path>`（Hybrid `2+K` 双安全域：`/.sofa/ro:ro` + `/.sofa/rw:rw` + 按 `HostDir` 去重的 `/.sofa/harness/h<i>:ro`）；历史 `/.sofa/artifacts/<rel_path>`、`/.sofa/imports/<rel_path>` 路径保持向后兼容（校验器双前缀放行；root 镜像启动时 best-effort 创建 `/.sofa/{artifacts,imports,bundle,qc-repros,prev_epoch}` 兼容软链，`USER nonroot` 镜像静默跳过并由规范路径兜底） |
 | 允许范围（双侧闸门） | 需要**控制面**与**执行 worker** 双侧显式授权。<br>**控制面**：`sofa server --dev` 恒为允许（单节点行为 100% 向后兼容，`--dev` 最后生效、覆盖 `--allow-host-sandbox` 与环境变量）；分布式服务端必须 `--allow-host-sandbox` 或 `SOFA_ALLOW_HOST_SANDBOX=true`，否则 `POST /api/v1/runs`（含 `fork` 派生运行）返回 `422 sandbox runtime "host" requires "sofa server --dev" or "--allow-host-sandbox"`。取值优先级：`--dev` > `--allow-host-sandbox` > `SOFA_ALLOW_HOST_SANDBOX` > `false`（fail closed；环境变量非法值直接报错并指明变量名）。<br>**Worker**：`sofa worker --allow-host-sandbox`（或 dev worker）才允许执行宿主 sandbox，否则 `start_node` / `run_merge_candidate` / `execute_action` 工具 / `poll_trap` 探测一致拒绝。`sofa worker` **不读取** `SOFA_ALLOW_HOST_SANDBOX`：每台机器的授权必须由该机器操作者显式给出。 |
 | 能力广播 | 仅当 worker 被授权时才在注册的 `runtime` 属性中附带 `host`（例如 `docker,host,podman`）；registry 持久化该 `allow_host_sandbox` 能力，`RequireHostSandbox` 的槽位申领只匹配具备该能力的 worker，若池内无此类 worker 则返回 `Granted:false` 与 `no healthy worker allows host sandbox execution (requires --allow-host-sandbox)`（保持 `QUEUED_SLOT` 重试，绝不回退到仅容器 worker） |
 | 平台匹配 | 宿主 sandbox 的槽位申领会清空容器 `RequiredArch`：任务直接跑在 worker 机器上，起决定作用的是该 worker 自身的 `GOOS/GOARCH`（如 `darwin/arm64` 原生 worker），而非容器平台；非宿主申领的 `RequiredArch` 语义不变 |
@@ -166,13 +166,13 @@ harness "claude" {
 | 执行引擎 | `sandbox.runtime = "host"` 的 `Exec` 与 `gatekeeper` 由宿主引擎执行（无容器、`detect` 返回宿主 `GOOS`/`GOARCH`）；`gatekeeper.working_dir` 相对宿主工作目录解析，绝对路径与 `..` 越界一律拒绝；参数中指向仅存在于 bundle 的 `config/...` / `modules/...` 路径会重写为宿主 bundle 路径 |
 | 宿主工作区 | 宿主 phase 的工作区为 `<execRoot>/workspace`；`imports` / `artifacts` 位于工作区内 `.sofa/imports`、`.sofa/artifacts`（均 `0700`）；初始化后幂等写入 `<workspace>/.git/info/exclude` 的 `/.sofa/` 行（保留既有行、去重、按 CRLF 归一化、临时文件 + rename 原子写入、`0644`，绝不改 `.gitignore`），使 `.sofa/**` 永不可提交 |
 | `.sofa/**` 授权 | 宿主 phase 的每次 `StatusPaths` 校验（`post-freeze`、`ValidateWorkspaceForHandoff`、`rollbackUnauthorizedIfPresent`）都额外传入 `.sofa/` 禁用前缀：即使 `writable_paths = ["**"]` 或 agent 使用 `git add -f`，进入索引的 `.sofa/**` 仍判定为未授权并被回滚。同一个禁用前缀闸门也在**每一次 checkpoint 写入之前**执行（`CheckpointFn` 的常规摘要、等待人类决策的暂停 checkpoint、以及升级 checkpoint）：`writable_paths` 省略（`nil`，即不限制）时同样生效，因此 `.sofa` 不会进入 `sofa/ckpt/*` 或 `sofa/work/*` |
-| QC 隔离（宿主） | QC 在 `<execRoot>/qc-workspace-r<n>` 中执行：`git clone --depth=1 --no-local <file://...>`（必须存在 `.git/shallow`，否则报错；路径按段 `url.PathEscape` 转义后再拼成 `file://` URL），再同步未提交的增/改/删；随后把**本 phase Work 实际使用的 artifact / import 目录**复制进克隆（宿主 Work 为 `<workspace>/.sofa/{artifacts,imports}`，容器 Work 为 `<execRoot>/{artifacts,imports}`，源目录缺失直接报错而不是当作空目录），并把 `/.sofa/` 追加到克隆的 `.git/info/exclude`；`qc.gatekeeper` 与只读 LLM QC 都只看到克隆，主工作区从不交给 QC |
+| QC 隔离（宿主） | QC 在 `<execRoot>/qc-workspace-r<n>` 中执行：`git clone --depth=1 --no-local <file://...>`（必须存在 `.git/shallow`，否则报错；路径按段 `url.PathEscape` 转义后再拼成 `file://` URL），再同步未提交的增/改/删；随后把**本 phase Work 实际使用的 artifact / import 目录**复制进克隆（宿主 Work 为 `<workspace>/.sofa/{artifacts,imports}`，容器 Work 为 `<execRoot>/sofa-rw/artifacts` 与 `<execRoot>/sofa-ro/imports`，源目录缺失直接报错而不是当作空目录）；宿主机权限链固定为 `<execRoot>` `0700`、`<execRoot>/sofa-ro` 与 `<execRoot>/sofa-rw` `0755`（严禁 `0700` 导致非 root 容器 UID 无法 traverse，也严禁 `0777`）、`<execRoot>/sofa-rw/tool-ipc` 及各角色子目录 `0711`、`<execRoot>/sofa-rw/qc-repros` `0777`、`<execRoot>/sofa-ro/engine-tls` `0711`（仅 `ca.pem`/`cert.pem`/`key.pem`），并把 `/.sofa/` 追加到克隆的 `.git/info/exclude`；`qc.gatekeeper` 与只读 LLM QC 都只看到克隆，主工作区从不交给 QC |
 | QC 快照 | 克隆基线快照在 **gatekeeper 之前**采集，并在 `RunGatekeepers` 返回后**立刻**校验（先于 `error` / `failure` / `rework` / gatekeeper 耗尽的 `fallback` 任一出路被处理），以及每轮只读 LLM QC 之后再次校验，因此 gatekeeper 对克隆的任何改动同样判定为篡改；快照覆盖常规文件（SHA-256 + 权限位）、目录（存在性与权限位）、符号链接（记录链接目标字符串，不解引用、不拒绝）与其他类型，仅排除克隆根下的 `.git` 元数据目录（嵌套 `.git` 目录仍在覆盖范围）；任一新增加/修改/删除/改权限/链接重定向都导致 `worker runner: qc workspace tampered during read-only QC round <n>: <path>`（按路径字典序取首个）并判定本轮失败 |
 | QC 不可回写（宿主） | `git clone` 会原样检出被跟踪的符号链接，而宿主 QC 克隆与主工作区是 `<execRoot>` 下的兄弟目录，故形如 `../workspace/...` 的链接可以解析回被发布的工作区；宿主模式不使用 jail，因此改为**双重基线**：克隆之前先用同一快照规则记录 `<workspace>`、artifact 目录与 import 目录（去重、固定 `workspace`→`artifacts`→`imports` 顺序）的基线，在 gatekeeper 之后、每轮 LLM QC 之后以及无 gatekeeper 的轮次中与克隆基线一起校验；任何写入都导致 `worker runner: qc mutated the work workspace during read-only QC round <n>: <label>: <path>`，在写 checkpoint 或发布 artifact 之前失败 |
-| skill 目录（宿主） | `hostMode` 下 `config/...`、`modules/...`、`external_skills/...` 解析为 `<BundleDir>/...` 绝对路径，`.sofa/imports/...` 与 `/.sofa/imports/...` 解析为 `<ImportsDir>/...` 绝对路径，其余相对路径解析为 `<workspace>/...`；`disabled_skills` 裁剪后仍复制到 `<StageRootDir>/dir-<n>`（保留 `+x`），宿主模式把该绝对目录放入 `SkillDirectories`（不加 `/.sofa/skills/` 前缀），容器模式行为不变；兼容路径重定位之后，仍然落在所有允许根（`BundleDir`、工作区、`imports`、或某个 sandbox mount 源目录）之外的**绝对** skill 目录直接报错 `worker runner: skill_directories entry %q is outside the permitted host roots (bundle, workspace, imports, or a sandbox mount source)`，不会被当作宽容缺失 |
-| 引用路径校验（宿主） | 宿主模式 `QuotePaths` 接受工作区相对路径、`.sofa/imports/<rel>`、`.sofa/artifacts/<rel>`，以及位于 `BundleDir` 或任一宿主 skill 目录内的绝对路径（`filepath.Rel` 判定不越界）；其余绝对路径、`..`、`.git` 段、符号链接、目录、以及容器前缀 `/workspace/`、`/.sofa/bundle/` 一律拒绝；容器模式解析保持不变 |
+| skill 目录（宿主） | `hostMode` 下 `config/...`、`modules/...`、`external_skills/...` 解析为 `<BundleDir>/...` 绝对路径，`.sofa/imports/...`、`/.sofa/imports/...`（历史）与 `/.sofa/ro/imports/...`（规范双安全域前缀）解析为 `<ImportsDir>/...` 绝对路径，其余相对路径解析为 `<workspace>/...`；`disabled_skills` 裁剪后仍复制到 `<StageRootDir>/dir-<n>`（保留 `+x`），宿主模式把该绝对目录放入 `SkillDirectories`（不加 `/.sofa/skills/` 前缀），容器模式行为不变；兼容路径重定位之后，仍然落在所有允许根（`BundleDir`、工作区、`imports`、或某个 sandbox mount 源目录）之外的**绝对** skill 目录直接报错 `worker runner: skill_directories entry %q is outside the permitted host roots (bundle, workspace, imports, or a sandbox mount source)`，不会被当作宽容缺失 |
+| 引用路径校验（宿主） | 宿主模式 `QuotePaths` 接受工作区相对路径、`.sofa/imports/<rel>`、`.sofa/artifacts/<rel>`，以及位于 `BundleDir` 或任一宿主 skill 目录内的绝对路径（`filepath.Rel` 判定不越界）；其余绝对路径、`..`、`.git` 段、符号链接、目录、以及容器前缀 `/workspace/`、`/.sofa/bundle/`、`/.sofa/ro/bundle/`、`/.sofa/ro/imports/`、`/.sofa/imports/` 一律拒绝；容器模式同时接受规范 `/.sofa/ro/{imports,bundle}/...` 与历史 `/.sofa/{imports,bundle}/...` 前缀，并拒绝前缀边界逃逸（如 `/.sofa/ro/imports-evil/...`、`/.sofa/rw/artifacts-evil/...`） |
 | 宿主环境 | harness 子进程与宿主命令继承净化后的宿主环境：精确剔除 `APP_API_TOKEN`、`SOFA_API_TOKEN`、`SOFA_HARNESS_PLUGIN`、`PLUGIN_*`、`GIT_DIR`、`GIT_WORK_TREE`、`GIT_INDEX_FILE`、`GIT_TERMINAL_PROMPT`（键名大小写不敏感），再叠加显式 `env` / `env_refs` / `api_key_ref`；`PATH`、`SYSTEMROOT`、`USERPROFILE`、`HOME` 永不剔除 |
-| Windows 入口 | Windows 宿主插件按 `sofa-harness-<name>.exe` → `.cmd` → 裸名 顺序探测（必须为常规文件，拒绝符号链接）；安装布局为 `<plugin-dir>/sofa-harness-<name>/<os>_<arch>/`，容器路径仍为 `/.sofa/harness/<file>`，宿主路径为解析出的绝对路径 |
+| Windows 入口 | Windows 宿主插件按 `sofa-harness-<name>.exe` → `.cmd` → 裸名 顺序探测（必须为常规文件，拒绝符号链接）；安装布局为 `<plugin-dir>/sofa-harness-<name>/<os>_<arch>/`，共享节点容器内插件入口按宿主机 `HostDir` 去重为 `/.sofa/harness/h<i>/<file>`（`i ∈ [0, K-1]`，`1 <= K <= 4`，全部 `:ro`；保留 `/.sofa/harness` 前缀以维持 `sofa-harness-codex` / `sofa-harness-claude` 在无 `/.dockerenv` 的 containerd 运行时下的容器检测守卫），宿主路径为解析出的绝对路径 |
 
 `runtime` 为容器 runtime（`podman` / `docker` / `nerdctl` / `katacontainer` / `kirk`）时，`image` 必填、非空且不含空白字符，`network` 默认 `"bridge"`。
 
@@ -310,13 +310,13 @@ sandbox "kata_nested" {
 | Sidecar 存储 | Kata 无 `NestingStorageVolume` 时用 `--tmpfs /var/lib/docker:exec`，有 `NestingStorageVolume` 时挂到 `/.sofa/docker-backing:rw` 并在 Guest 内用 64G 稀疏 `ext4` loop 镜像挂到 `/var/lib/docker`（`/dev/loop-control`+`/dev/loop0..7` 按需 `mknod`，脏日志先 `e2fsck -pf`，loop 失败向 `stderr` 告警后回退 `tmpfs`）。**绝不允许**把宿主机卷直挂到 `/var/lib/docker`：Kata 的 virtiofs 会让 `overlay2` 报 `EINVAL` |
 | TLS 材料 | `internal/sandbox/runtime` 两阶段 RSA-4096 PKI：`PrepareSidecarTLSBundle` 先在宿主机 `0700` 目录一次性生成 CA/服务端/0600 探针凭据，Sidecar IP 探测到后 `ActivateServerCert(ip)` 只做 `< 2ms` 的服务端证书落盘与 `ready` 标记（全仓零 ECDSA P-256） |
 | dockerd | `--host=tcp://0.0.0.0:2376 --tlsverify`（`--tlscacert` / `--tlscert` / `--tlskey` 指向 `/.sofa/engine-tls-server`）；Kata 保留 Guest 内完整桥接网络 |
-| 主容器注入 | 零特权、`--network sofa-net-<hash>`、保留 `-p 127.0.0.1::19500`，并注入 `DOCKER_HOST=tcp://<sidecarIP>:2376`、`DOCKER_TLS_VERIFY=1`、`DOCKER_CERT_PATH=/.sofa/engine-tls`、`SOFA_NESTING_HOST=<sidecarIP>`、`TESTCONTAINERS_HOST_OVERRIDE=<sidecarIP>`、`TESTCONTAINERS_RYUK_DISABLED=true` |
+| 主容器注入 | 零特权、`--network sofa-net-<hash>`、保留 `-p 127.0.0.1::19500`，并注入 `DOCKER_HOST=tcp://<sidecarIP>:2376`、`DOCKER_TLS_VERIFY=1`、`DOCKER_CERT_PATH=/.sofa/ro/engine-tls`（只读挂载 `<execRoot>/sofa-ro/engine-tls`，`0711`，仅 `ca.pem`/`cert.pem`/`key.pem`；`server-key.pem`/`probe-key.pem` 严禁进入 `sofa-ro`）、`SOFA_NESTING_HOST=<sidecarIP>`、`TESTCONTAINERS_HOST_OVERRIDE=<sidecarIP>`、`TESTCONTAINERS_RYUK_DISABLED=true` |
 | 端口路由 | `Port(ctx, <main>, 19500)` 只查主容器（Sidecar 不持有插件端口） |
 | 清理 | 五步严格逆序：销毁主容器 → Sidecar 内 `chmod -R u+rwX,go+rX /workspace`（归还 UID 0 权限）后销毁 Sidecar → 删除 `sofa-tmp-*` 临时卷（过滤空卷名）→ `network rm sofa-net-<hash>` → 删除宿主机 `sofa-etls-*` PKI 目录；任一启动步骤失败都走同一条回滚，零残留 |
 
 `ContainerNesting != nil` 时，Work 与 QC 的系统提示词在运行时契约章节内自动注入确定性的嵌套引擎说明：预连接的 `unix:///.sofa/engine/engine.sock`（`podman` 模式 `CONTAINER_HOST` 与 `DOCKER_HOST` 同时指向；`docker` 模式仅 `DOCKER_HOST`）、`/workspace` 与 `/tmp` 与嵌套引擎共享、以及嵌套引擎内服务可在 `127.0.0.1:<port>` 直通；同时明确禁止 agent 自行启动常驻后台容器引擎守护进程。
 
-外层 `runtime` 为隔离内核 runtime（`katacontainer`）时，Work 与 QC 提示词统一改为硬件/内核隔离 Sidecar 契约：预连接的 `DOCKER_HOST=tcp://$SOFA_NESTING_HOST:2376`、`DOCKER_TLS_VERIFY=1`、`DOCKER_CERT_PATH=/.sofa/engine-tls`、`TESTCONTAINERS_HOST_OVERRIDE=$SOFA_NESTING_HOST`，`/workspace` 与 `/tmp` 与嵌套引擎共享，嵌套引擎内服务需通过 `$SOFA_NESTING_HOST:<published_port>`（或内层容器 `--network=host` + `$SOFA_NESTING_HOST:<port>`）访问；提示词**不再**出现 `unix:///.sofa/engine/engine.sock`，因为 AF_UNIX `connect()` 无法跨越 Kata virtiofs 边界。
+外层 `runtime` 为隔离内核 runtime（`katacontainer`）时，Work 与 QC 提示词统一改为硬件/内核隔离 Sidecar 契约：预连接的 `DOCKER_HOST=tcp://$SOFA_NESTING_HOST:2376`、`DOCKER_TLS_VERIFY=1`、`DOCKER_CERT_PATH=/.sofa/ro/engine-tls`、`TESTCONTAINERS_HOST_OVERRIDE=$SOFA_NESTING_HOST`，`/workspace` 与 `/tmp` 与嵌套引擎共享，嵌套引擎内服务需通过 `$SOFA_NESTING_HOST:<published_port>`（或内层容器 `--network=host` + `$SOFA_NESTING_HOST:<port>`）访问；提示词**不再**出现 `unix:///.sofa/engine/engine.sock`，因为 AF_UNIX `connect()` 无法跨越 Kata virtiofs 边界。
 
 ##### `sandbox` 调度契约：`constraint` / `affinity` / `resources.device`
 
@@ -429,12 +429,12 @@ worker "implement" {
   import_artifact "design" {
     desc    = "上游获批的技术设计方案"
     sources = [worker.plan.artifact.design]
-    path    = "design.md" # 可选：挂载于 /.sofa/imports/design.md（${import_artifact.design.path} 返回该容器内绝对路径）
+    path    = "design.md" # 可选：挂载于 /.sofa/ro/imports/design.md（历史 /.sofa/imports/design.md 兼容；${import_artifact.design.path} 返回该容器内绝对路径）
   }
 
   artifact "test_report" {
     type        = "file"
-    path        = "reports/test-summary.json" # 挂载于 /.sofa/artifacts/reports/test-summary.json（${artifact("test_report").path} 返回该容器内绝对路径，.rel_path 返回相对路径）
+    path        = "reports/test-summary.json" # 挂载于 /.sofa/rw/artifacts/reports/test-summary.json（历史 /.sofa/artifacts/reports/test-summary.json 兼容；${artifact("test_report").path} 返回该容器内绝对路径，.rel_path 返回相对路径）
     description = "测试摘要"
     required    = true
     non_empty   = true
@@ -524,9 +524,9 @@ QC 意见使用 `severity` 分级：`blocker` 仅用于真实工程缺陷（逻�
 
 **`skill_directories` 三类路径与 Plan/Archive 期 Fail-Fast 校验**：
 `worker`、`dynamic_worker`（Plan 期已知时）与 `qc` 中的 `skill_directories` 在打包 `.sofaplan` 时按以下规则分类校验并改写：
-1. **容器内路径**：以 `/workspace`（`/workspace` 或 `/workspace/...`）或 `/.sofa/imports/` 开头的路径代表克隆仓库或导入产物中的运行时目录；客户端不打包、不校验是否存在，在导出计划中保持原样。
+1. **容器内路径**：以 `/workspace`（`/workspace` 或 `/workspace/...`）、`/.sofa/imports/`（历史）或 `/.sofa/ro/imports/`（规范双安全域前缀）开头的路径代表克隆仓库或导入产物中的运行时目录；客户端不打包、不校验是否存在，在导出计划中保持原样（`/.sofa/ro/imports/../...` 等前缀边界逃逸立即报错）。
 2. **Bundle 内路径**：`${path.module}/...` 求值结果（`config/...`、`modules/<name>/...`）或相对当前模块源目录且解析后仍位于模块/根 Bundle 树内的路径（如 `./skills`、`skills`、`../shared-skills`）；校验对应目录在 Bundle 中真实存在，缺失则立即报错（包含节点地址与路径），并将计划内路径规范化为 `config/...` 或 `modules/<name>/...`。
-3. **外部本地路径**：逃逸当前 Bundle 树的相对路径（如 `../agent-skills`）、`~/...`（展开用户主目录）及非 `/workspace` / `/.sofa/imports/` 的宿主机绝对路径（如 `D:/x`、`C:\x`、`/home/u/x`）；打包前必须在客户端存在且为目录（不允许符号链接，缺失或非法则 Fail-Fast 报错并指明节点地址与原始路径），整个目录树按权限规则打包进归档 `bundle/external_skills/<hash>/`（`<hash>` 为规范化绝对路径 SHA-256 前 16 位十六进制），并将计划内条目改写为 `external_skills/<hash>`。
+3. **外部本地路径**：逃逸当前 Bundle 树的相对路径（如 `../agent-skills`）、`~/...`（展开用户主目录）及非 `/workspace` / `/.sofa/imports/` / `/.sofa/ro/imports/` 的宿主机绝对路径（如 `D:/x`、`C:\x`、`/home/u/x`）；打包前必须在客户端存在且为目录（不允许符号链接，缺失或非法则 Fail-Fast 报错并指明节点地址与原始路径），整个目录树按权限规则打包进归档 `bundle/external_skills/<hash>/`（`<hash>` 为规范化绝对路径 SHA-256 前 16 位十六进制），并将计划内条目改写为 `external_skills/<hash>`。
 
 > 该块的 `after = [...]` 契约（元素类型、串行执行语义、Plan 期顺序与只读校验）见下方「#### 7) `worker` / `dynamic_worker` / `merge` 的 `after = [...]` 契约」。
 
