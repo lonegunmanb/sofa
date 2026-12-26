@@ -817,7 +817,12 @@ func resolveBinaryWithExecDir(explicit, name, execDir, homeDir string, lookPath 
 	return resolved, nil
 }
 
+const maxReservedLoopbackPorts = 16
+
 func reserveLoopbackPorts(count int) ([]int, error) {
+	if count <= 0 || count > maxReservedLoopbackPorts {
+		return nil, fmt.Errorf("reserve loopback ports: count %d out of range [1,%d]", count, maxReservedLoopbackPorts)
+	}
 	listeners := make([]net.Listener, 0, count)
 	ports := make([]int, 0, count)
 	closeAll := func() {
@@ -866,6 +871,7 @@ func startManagedProcess(name, bin string, args, env []string, nativeLogPath, ra
 	nativeLogStart := logFileSize(nativeLogPath)
 	//nolint:gosec // G204: bin is a vetted Dapr runtime binary resolved from configured/installed paths
 	cmd := exec.CommandContext(context.Background(), bin, args...)
+	configureManagedProcess(cmd)
 	if env != nil {
 		cmd.Env = env
 	}

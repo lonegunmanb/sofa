@@ -194,7 +194,12 @@ func newTLAGen(ir *ActorSpecIR) (*tlaGen, error) {
 		return nil, err
 	}
 	for i := range ir.Actions {
-		g.pinCounts[ir.Actions[i].Method] = countPins(&ir.Actions[i])
+		method := ir.Actions[i].Method
+		pins := countPins(&ir.Actions[i])
+		if pins > maxSingleFlightArgPins {
+			return nil, fmt.Errorf("action %s has %d actorspec.PinID slots, exceeding the single-flight TLA argument-slot limit of %d", method, pins, maxSingleFlightArgPins)
+		}
+		g.pinCounts[method] = pins
 	}
 	return g, nil
 }
@@ -222,8 +227,10 @@ func countPins(a *ActionIR) int {
 // sfArgVars lists the argument slot variables of one single-flight action. A
 // single pin keeps the unnumbered name the earlier slices emitted; two or more
 // pins are numbered from one.
+const maxSingleFlightArgPins = 64
+
 func (g *tlaGen) sfArgVars(method, sfName string) []string {
-	n := g.pinCounts[method]
+	n := min(g.pinCounts[method], maxSingleFlightArgPins)
 	if n <= 1 {
 		return []string{sfName + "_arg"}
 	}

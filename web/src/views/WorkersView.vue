@@ -234,6 +234,13 @@ function isDrainingWorker(worker: WorkerView): boolean {
   return !isDeadWorker(worker) && worker.resources.active_slots > 0 && workerTaints(worker).length > 0
 }
 
+const SHUTTING_DOWN_TAINT = 'nib.system/shutting-down'
+
+/** Graceful shutdown status comes only from the exact system taint, never a prefix match. */
+function isShuttingDownWorker(worker: WorkerView): boolean {
+  return !isDeadWorker(worker) && workerTaints(worker).includes(SHUTTING_DOWN_TAINT)
+}
+
 function isTaintBusy(worker: WorkerView): boolean {
   return taintActionInFlight.value[worker.process_id] === true
 }
@@ -817,6 +824,12 @@ function formatDeviceMemory(bytes: number | undefined): string {
               data-testid="worker-draining-badge"
               >Draining ({{ worker.resources.active_slots }} active)</span
             >
+            <span
+              v-if="isShuttingDownWorker(worker)"
+              class="pill taint-shutdown"
+              data-testid="worker-shutting-down-badge"
+              >Shutting Down</span
+            >
           </div>
           <div v-if="!isDeadWorker(worker)" class="taint-actions">
             <button
@@ -1355,6 +1368,13 @@ function formatDeviceMemory(bytes: number | undefined): string {
   border-color: var(--warn);
   color: var(--warn);
   background: transparent;
+}
+
+.taint-shutdown {
+  border-color: var(--warn);
+  color: var(--warn);
+  background: transparent;
+  font-weight: 600;
 }
 
 .taint-actions {

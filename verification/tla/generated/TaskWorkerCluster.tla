@@ -12,7 +12,8 @@ VARIABLES task_status, active_attempt, next_attempt, bound_process,
           worker_completed, exec_count, failed_pause_settled, dispatched,
           dup_sent, start_exec_emitted, ckpt_emitted, rpc_inflight,
           abortTarget, harnessAlive, containerAlive, containerCleanupBlocked,
-          estopIssued, cancelCommitted
+          estopIssued, cancelCommitted, worker_draining,
+          drain_entry_reservation
 
 vars == <<task_status, active_attempt, next_attempt, bound_process,
           pending_releases, post_release, graceful_pause_pending,
@@ -20,7 +21,8 @@ vars == <<task_status, active_attempt, next_attempt, bound_process,
           worker_completed, exec_count, failed_pause_settled, dispatched,
           dup_sent, start_exec_emitted, ckpt_emitted, rpc_inflight,
           abortTarget, harnessAlive, containerAlive, containerCleanupBlocked,
-          estopIssued, cancelCommitted>>
+          estopIssued, cancelCommitted, worker_draining,
+          drain_entry_reservation>>
 
 NONE == "none"
 IDLE == "idle"
@@ -103,6 +105,8 @@ TypeOK ==
     /\ containerCleanupBlocked \in BOOLEAN
     /\ estopIssued \in BOOLEAN
     /\ cancelCommitted \in BOOLEAN
+    /\ worker_draining \in BOOLEAN
+    /\ drain_entry_reservation \in WorkerRec \cup {IdleAbort}
     /\ start_exec_emitted \in SUBSET Attempts
     /\ ckpt_emitted \in SUBSET Attempts
     /\ rpc_inflight \in SUBSET PacketSet
@@ -133,6 +137,8 @@ Init ==
     /\ containerCleanupBlocked = TRUE
     /\ estopIssued = FALSE
     /\ cancelCommitted = FALSE
+    /\ worker_draining = FALSE
+    /\ drain_entry_reservation = IdleAbort
 
 CancelLivePending == terminal_status = "none" /\ abortTarget # IdleAbort /\ abortTarget.attempt # NONE
 CancelAnyPending == terminal_status = "none" /\ abortTarget # IdleAbort
@@ -143,10 +149,12 @@ TaskBindAndDispatch(p) ==
     /\ NotLiveCancelPending
     /\ task_status = "QUEUED"
     /\ next_attempt \in Attempts
+    /\ (next_attempt # "a2" \/ (worker_active = {} /\ failed_pause_settled = {}))
     /\ pending_releases = {}
     /\ rpc_inflight = {}
     /\ estopIssued = FALSE
-    /\ (p = worker_process \/ p = "p1")
+    /\ ~worker_draining
+    /\ p = worker_process
     /\ task_status' = "LAUNCHING"
     /\ active_attempt' = next_attempt
     /\ next_attempt' = NextAttempt(next_attempt)
@@ -157,17 +165,20 @@ TaskBindAndDispatch(p) ==
                    worker_process, worker_active, worker_fenced, worker_completed,
                    exec_count, dup_sent, start_exec_emitted, ckpt_emitted,
                    pending_releases, abortTarget, harnessAlive, containerAlive,
-                   containerCleanupBlocked, estopIssued, cancelCommitted>>
+                   containerCleanupBlocked, estopIssued, cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 NetworkDuplicateStartTask(a, p) ==
     /\ NotAnyCancelPending
     /\ estopIssued = FALSE
     /\ [attempt |-> a, proc |-> p] \in dispatched
     /\ a \notin dup_sent
+    /\ worker_active = {}
     /\ task_status \in {"LAUNCHING", "RUNNING", "SUCCEEDED"}
     /\ StartTaskPkt(a, p) \notin rpc_inflight
     /\ rpc_inflight = {}
     /\ abortTarget = IdleAbort
+    /\ ~worker_draining
     /\ dup_sent' = dup_sent \cup {a}
     /\ rpc_inflight' = rpc_inflight \cup {StartTaskPkt(a, p)}
     /\ UNCHANGED <<failed_pause_settled, task_status, active_attempt, next_attempt, bound_process,
@@ -175,7 +186,8 @@ NetworkDuplicateStartTask(a, p) ==
                    terminal_status, worker_process, worker_active, worker_fenced,
                    worker_completed, exec_count, dispatched, start_exec_emitted,
                    ckpt_emitted, abortTarget, harnessAlive, containerAlive,
-                   containerCleanupBlocked, estopIssued, cancelCommitted>>
+                   containerCleanupBlocked, estopIssued, cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 WorkerAcceptStartTask(a, p) ==
     /\ NotLiveCancelPending
@@ -183,6 +195,7 @@ WorkerAcceptStartTask(a, p) ==
     /\ p = worker_process
     /\ [attempt |-> a, proc |-> p] \notin worker_active
     /\ [attempt |-> a, proc |-> p] \notin worker_completed
+    /\ ~worker_draining
     /\ estopIssued = FALSE
     /\ Cardinality(worker_active) = 0
     /\ (([attempt |-> a, proc |-> p] \in failed_pause_settled) => (exec_count[a] = 1))
@@ -194,7 +207,8 @@ WorkerAcceptStartTask(a, p) ==
                    terminal_status, worker_process, worker_fenced,
                    worker_completed, dispatched, dup_sent, start_exec_emitted,
                    ckpt_emitted, abortTarget, harnessAlive, containerAlive,
-                   containerCleanupBlocked, estopIssued, cancelCommitted>>
+                   containerCleanupBlocked, estopIssued, cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 WorkerDedupeStartTask(a, p) ==
     /\ NotAnyCancelPending
@@ -207,7 +221,8 @@ WorkerDedupeStartTask(a, p) ==
                    terminal_status, worker_process, worker_active, worker_fenced,
                    worker_completed, exec_count, dispatched, dup_sent,
                    start_exec_emitted, ckpt_emitted, abortTarget, harnessAlive,
-                   containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
+                   containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 WorkerRejectStaleStartTask(a, p) ==
     /\ NotAnyCancelPending
@@ -219,7 +234,8 @@ WorkerRejectStaleStartTask(a, p) ==
                    terminal_status, worker_process, worker_active, worker_fenced,
                    worker_completed, exec_count, dispatched, dup_sent,
                    start_exec_emitted, ckpt_emitted, abortTarget, harnessAlive,
-                   containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
+                   containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 WorkerEmitStartExecution(a, p) ==
     /\ NotLiveCancelPending
@@ -238,7 +254,8 @@ WorkerEmitStartExecution(a, p) ==
                    pending_releases, post_release, graceful_pause_pending,
                    terminal_status, worker_process, worker_active, worker_completed,
                    exec_count, dispatched, dup_sent, ckpt_emitted, harnessAlive,
-                   containerAlive, containerCleanupBlocked, estopIssued, abortTarget, cancelCommitted>>
+                   containerAlive, containerCleanupBlocked, estopIssued, abortTarget, cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 WorkerEmitCheckpoint(a, p) ==
     /\ NotAnyCancelPending
@@ -259,7 +276,8 @@ WorkerEmitCheckpoint(a, p) ==
                    terminal_status, worker_process, worker_active, worker_completed,
                    exec_count, dispatched, dup_sent, start_exec_emitted,
                    abortTarget, harnessAlive, containerAlive, containerCleanupBlocked,
-                   estopIssued, cancelCommitted>>
+                   estopIssued, cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 \* Completion is sent on an execution-independent RPC context, so an active
 \* worker execution may emit CompleteTask while a same-attempt graceful-pause
@@ -293,7 +311,8 @@ WorkerEmitComplete(a, p) ==
                    pending_releases, post_release, graceful_pause_pending,
                    terminal_status, worker_process, exec_count, dispatched,
                    dup_sent, start_exec_emitted, ckpt_emitted, abortTarget,
-                   containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
+                   containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 WorkerEmitWaitHuman(a, p) ==
     /\ NotAnyCancelPending
@@ -315,11 +334,13 @@ WorkerEmitWaitHuman(a, p) ==
                    pending_releases, post_release, graceful_pause_pending,
                    terminal_status, worker_process, exec_count, dispatched,
                    dup_sent, start_exec_emitted, ckpt_emitted, abortTarget,
-                   containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
+                   containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 WorkerSelfFenceRotate ==
     /\ NotAnyCancelPending
     /\ estopIssued = FALSE
+    /\ ~worker_draining
     /\ worker_process = "p1"
     /\ task_status \in {"LAUNCHING", "RUNNING", "PAUSING"}
     /\ worker_active # {}
@@ -332,7 +353,8 @@ WorkerSelfFenceRotate ==
                    pending_releases, post_release, graceful_pause_pending,
                    terminal_status, exec_count, dispatched, dup_sent,
                    start_exec_emitted, ckpt_emitted, rpc_inflight,
-                   abortTarget, containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
+                   abortTarget, containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 TaskOnWorkerDead ==
     /\ NotAnyCancelPending
@@ -349,7 +371,8 @@ TaskOnWorkerDead ==
                    worker_active, worker_fenced, worker_completed, exec_count, dispatched,
                    dup_sent, start_exec_emitted, ckpt_emitted, rpc_inflight,
                    abortTarget, harnessAlive, containerAlive, containerCleanupBlocked,
-                   estopIssued, cancelCommitted>>
+                   estopIssued, cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 ControllerRequestGracefulPause ==
     /\ NotAnyCancelPending
@@ -361,6 +384,7 @@ ControllerRequestGracefulPause ==
     /\ (rpc_inflight = {} \/
         (Cardinality(rpc_inflight) = 1 /\ \A pkt \in rpc_inflight :
             pkt.op = "StartTask" /\ pkt.attempt = active_attempt /\ pkt.proc = bound_process))
+    /\ UNCHANGED <<worker_draining>>
     /\ graceful_pause_pending' = TRUE
     /\ rpc_inflight' = rpc_inflight \cup {PauseTaskPkt(active_attempt, bound_process)}
     /\ UNCHANGED <<failed_pause_settled, task_status, active_attempt, next_attempt, bound_process,
@@ -369,6 +393,7 @@ ControllerRequestGracefulPause ==
                    dispatched, dup_sent, start_exec_emitted, ckpt_emitted,
                    abortTarget, harnessAlive, containerAlive, containerCleanupBlocked,
                    estopIssued, cancelCommitted>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 \* Worker-first pause handling: an active reservation hands off through a
 \* checkpoint; a bound lease with no active handle (including LAUNCHING before
@@ -388,7 +413,8 @@ WorkerHandlePauseTask(a, p) ==
                    terminal_status, worker_process, worker_active, worker_fenced,
                    worker_completed, exec_count, dispatched, dup_sent,
                    start_exec_emitted, ckpt_emitted, abortTarget, harnessAlive,
-                   containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
+                   containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 \* Failure settles the failed execution without completion dedupe, keeps
 \* exec_count as retained execution history, and records the settled handle in
@@ -441,7 +467,8 @@ TaskHandlePauseCheckpoint(a, p) ==
     /\ UNCHANGED <<active_attempt, next_attempt, bound_process, pending_releases,
                    post_release, graceful_pause_pending, terminal_status,
                    worker_process, worker_fenced, dispatched, dup_sent,
-                   abortTarget, containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
+                   abortTarget, containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 WorkerCompletePauseHandoff(a, p) ==
     /\ NotAnyCancelPending
@@ -463,7 +490,8 @@ WorkerCompletePauseHandoff(a, p) ==
                    pending_releases, post_release, graceful_pause_pending,
                    terminal_status, worker_process, worker_fenced, exec_count,
                    dispatched, dup_sent, start_exec_emitted, ckpt_emitted,
-                   abortTarget, containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
+                   abortTarget, containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 TaskPauseAfterHandoff(a) ==
     /\ NotAnyCancelPending
@@ -492,7 +520,8 @@ TaskPauseAfterHandoff(a) ==
                    worker_fenced, worker_completed, exec_count, dispatched,
                    dup_sent, start_exec_emitted, ckpt_emitted,
                    abortTarget, harnessAlive, containerAlive,
-                   containerCleanupBlocked, estopIssued, cancelCommitted>>
+                   containerCleanupBlocked, estopIssued, cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 TaskPauseHandoffFailed(a) ==
     /\ NotAnyCancelPending
@@ -507,7 +536,8 @@ TaskPauseHandoffFailed(a) ==
                    worker_active, worker_fenced, worker_completed, exec_count,
                    dispatched, dup_sent, start_exec_emitted, ckpt_emitted,
                    abortTarget, harnessAlive, containerAlive, containerCleanupBlocked,
-                   estopIssued, cancelCommitted>>
+                   estopIssued, cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 TaskRequestPauseImmediate ==
     /\ NotAnyCancelPending
@@ -563,7 +593,8 @@ TaskRequestPauseImmediate ==
     /\ UNCHANGED <<failed_pause_settled, next_attempt, terminal_status, worker_process, worker_active,
                    worker_fenced, worker_completed, exec_count, dispatched,
                    dup_sent, start_exec_emitted, ckpt_emitted, abortTarget,
-                   harnessAlive, containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
+                   harnessAlive, containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 WorkerHandleAbort(a, p) ==
     /\ AbortTaskPkt(a, p) \in rpc_inflight
@@ -580,9 +611,10 @@ WorkerHandleAbort(a, p) ==
         ELSE harnessAlive
     /\ UNCHANGED <<failed_pause_settled, task_status, active_attempt, next_attempt, bound_process,
                    pending_releases, post_release, graceful_pause_pending,
-                   terminal_status, worker_process, worker_fenced, exec_count,
+                   terminal_status, worker_process, worker_fenced, exec_count, worker_draining,
                    dispatched, dup_sent, start_exec_emitted, ckpt_emitted,
                    abortTarget, containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 WorkerEmergencyStop ==
     /\ estopIssued = FALSE
@@ -597,7 +629,8 @@ WorkerEmergencyStop ==
                    pending_releases, post_release, terminal_status, worker_process,
                    worker_fenced, worker_completed, exec_count, dispatched, dup_sent,
                    start_exec_emitted, ckpt_emitted, abortTarget, containerCleanupBlocked,
-                   cancelCommitted>>
+                   cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 WorkerFinishCleanup ==
     /\ estopIssued = TRUE
@@ -610,7 +643,60 @@ WorkerFinishCleanup ==
                    terminal_status, worker_process, worker_active, worker_fenced,
                    worker_completed, exec_count, dispatched, dup_sent,
                    start_exec_emitted, ckpt_emitted, rpc_inflight, abortTarget,
-                   harnessAlive, estopIssued, cancelCommitted>>
+                   harnessAlive, estopIssued, cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
+
+WorkerBeginShutdown ==
+    /\ NotAnyCancelPending
+    /\ estopIssued = FALSE
+    /\ ~worker_draining
+    /\ terminal_status = "none"
+    /\ task_status \in {"LAUNCHING", "RUNNING"}
+    /\ active_attempt # NONE
+    /\ bound_process # NONE
+    /\ ~graceful_pause_pending
+    /\ worker_completed = {}
+    /\ ckpt_emitted = {}
+    /\ dispatched = {[attempt |-> active_attempt, proc |-> bound_process]}
+    /\ (\/ (task_status = "LAUNCHING"
+            /\ start_exec_emitted = {}
+            /\ worker_active = {}
+            /\ worker_fenced = {}
+            /\ failed_pause_settled = {}
+            /\ dup_sent = {}
+            /\ exec_count[active_attempt] = 0
+            /\ rpc_inflight = {StartTaskPkt(active_attempt, bound_process)}
+            /\ abortTarget = IdleAbort
+            /\ harnessAlive = FALSE)
+        \/ (task_status = "LAUNCHING"
+            /\ start_exec_emitted = {}
+            /\ worker_active = {[attempt |-> active_attempt, proc |-> bound_process]}
+            /\ worker_fenced = {}
+            /\ failed_pause_settled = {}
+            /\ dup_sent = {}
+            /\ exec_count[active_attempt] = 1
+            /\ rpc_inflight = {}
+            /\ abortTarget = IdleAbort
+            /\ harnessAlive = FALSE)
+        \/ (task_status = "RUNNING"
+            /\ active_attempt \in start_exec_emitted
+            /\ worker_active = {[attempt |-> active_attempt, proc |-> bound_process]}
+            /\ exec_count[active_attempt] = 1
+            /\ rpc_inflight = {}
+            /\ abortTarget = IdleAbort
+            /\ harnessAlive = TRUE))
+    /\ worker_draining' = TRUE
+    /\ drain_entry_reservation' =
+        IF task_status = "LAUNCHING" /\ worker_active # {}
+        THEN [attempt |-> active_attempt, proc |-> bound_process]
+        ELSE IdleAbort
+    /\ UNCHANGED <<failed_pause_settled, task_status, active_attempt, next_attempt, bound_process,
+                   pending_releases, post_release, graceful_pause_pending,
+                   terminal_status, worker_process, worker_active, worker_fenced,
+                   worker_completed, exec_count, dispatched, dup_sent,
+                   start_exec_emitted, ckpt_emitted, rpc_inflight, abortTarget,
+                   harnessAlive, containerAlive, containerCleanupBlocked,
+                   estopIssued, cancelCommitted>>
 
 TaskHandleStartExecution(a) ==
     /\ NotLiveCancelPending
@@ -636,7 +722,8 @@ TaskHandleStartExecution(a) ==
                    worker_process, worker_fenced,
                    exec_count, dispatched, dup_sent, start_exec_emitted,
                    ckpt_emitted, abortTarget, containerAlive,
-                   containerCleanupBlocked, estopIssued, cancelCommitted>>
+                   containerCleanupBlocked, estopIssued, cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 TaskHandleCheckpoint(a) ==
     /\ NotAnyCancelPending
@@ -651,7 +738,8 @@ TaskHandleCheckpoint(a) ==
                    worker_process, worker_active, worker_fenced, worker_completed,
                    exec_count, dispatched, dup_sent, start_exec_emitted,
                    ckpt_emitted, abortTarget, harnessAlive, containerAlive,
-                   containerCleanupBlocked, estopIssued, cancelCommitted>>
+                   containerCleanupBlocked, estopIssued, cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 TaskHandleComplete(a) ==
     /\ NotAnyCancelPending
@@ -679,7 +767,8 @@ TaskHandleComplete(a) ==
     /\ UNCHANGED <<failed_pause_settled, next_attempt, post_release, worker_process, worker_active,
                    worker_fenced, worker_completed, exec_count, dispatched,
                    dup_sent, start_exec_emitted, ckpt_emitted, abortTarget,
-                   harnessAlive, containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
+                   harnessAlive, containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 TaskHandleWaitHuman(a) ==
     /\ NotAnyCancelPending
@@ -707,7 +796,8 @@ TaskHandleWaitHuman(a) ==
     /\ UNCHANGED <<failed_pause_settled, next_attempt, terminal_status, worker_process, worker_active,
                    worker_fenced, worker_completed, exec_count, dispatched,
                    dup_sent, start_exec_emitted, ckpt_emitted, abortTarget,
-                   harnessAlive, containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
+                   harnessAlive, containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 TaskSubmitDecision ==
     /\ NotAnyCancelPending
@@ -719,11 +809,13 @@ TaskSubmitDecision ==
                    worker_process, worker_active, worker_fenced, worker_completed,
                    exec_count, dispatched, dup_sent, start_exec_emitted,
                    ckpt_emitted, rpc_inflight, abortTarget, harnessAlive,
-                   containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
+                   containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 TaskResume ==
     /\ NotAnyCancelPending
     /\ estopIssued = FALSE
+    /\ ~worker_draining
     /\ task_status \in {"PAUSED", "DECISION_ANSWERED"}
     /\ pending_releases = {}
     /\ task_status' = "QUEUED"
@@ -732,7 +824,8 @@ TaskResume ==
                    worker_process, worker_active, worker_fenced, worker_completed,
                    exec_count, dispatched, dup_sent, start_exec_emitted,
                    ckpt_emitted, rpc_inflight, abortTarget, harnessAlive,
-                   containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
+                   containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 CancelActiveChannelOK ==
     /\ (rpc_inflight = {}
@@ -765,8 +858,8 @@ CancelIdleChannelOK ==
                     pkt.op \in {"PauseTask", "PauseCheckpoint", "PauseCheckpointAck",
                                 "PauseHandoffDone", "PauseHandoffFailed"}
                     /\ pkt.attempt = a }) = 1
-                /\ ((\/ StartTaskPkt(a, p) \in rpc_inflight)
-                    \/ (CompleteTaskPkt(a) \in rpc_inflight)))
+                /\ (StartTaskPkt(a, p) \in rpc_inflight
+                    \/ CompleteTaskPkt(a) \in rpc_inflight))
         \/ (Cardinality(rpc_inflight) = 2
             /\ \E a \in Attempts, p \in Processes :
                 AbortTaskPkt(a, p) \in rpc_inflight
@@ -778,8 +871,8 @@ CancelIdleChannelOK ==
                     pkt.op \in {"PauseTask", "PauseCheckpoint", "PauseCheckpointAck",
                                 "PauseHandoffDone", "PauseHandoffFailed"}
                     /\ pkt.attempt = a }) = 1
-                /\ ((\/ StartTaskPkt(a, p) \in rpc_inflight)
-                    \/ (CompleteTaskPkt(a) \in rpc_inflight))))
+                /\ (StartTaskPkt(a, p) \in rpc_inflight
+                    \/ CompleteTaskPkt(a) \in rpc_inflight)))
 
 CancelWorkerCovered ==
     /\ (worker_active = {}
@@ -807,7 +900,8 @@ CancelStart ==
                    terminal_status, worker_process, worker_active, worker_fenced,
                    worker_completed, exec_count, dispatched, dup_sent,
                    start_exec_emitted, ckpt_emitted, rpc_inflight,
-                   harnessAlive, containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
+                   harnessAlive, containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 CancelBindCommit ==
     /\ estopIssued = FALSE
@@ -834,7 +928,8 @@ CancelBindCommit ==
     /\ UNCHANGED <<failed_pause_settled, next_attempt, worker_process, worker_active, worker_fenced,
                    worker_completed, exec_count, dispatched, dup_sent,
                    start_exec_emitted, ckpt_emitted, rpc_inflight, harnessAlive,
-                   containerAlive, containerCleanupBlocked, estopIssued>>
+                   containerAlive, containerCleanupBlocked, estopIssued, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 SendWorkerAbort ==
     /\ estopIssued = FALSE
@@ -848,7 +943,8 @@ SendWorkerAbort ==
                    terminal_status, worker_process, worker_active, worker_fenced,
                    worker_completed, exec_count, dispatched, dup_sent,
                    start_exec_emitted, ckpt_emitted, abortTarget, harnessAlive,
-                   containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted>>
+                   containerAlive, containerCleanupBlocked, estopIssued, cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 TaskConfirmRelease(a) ==
     /\ a \in pending_releases
@@ -867,7 +963,8 @@ TaskConfirmRelease(a) ==
                    worker_active, worker_fenced, worker_completed, exec_count,
                    dispatched, dup_sent, start_exec_emitted, ckpt_emitted,
                    abortTarget, harnessAlive, containerAlive, containerCleanupBlocked,
-                   estopIssued, rpc_inflight, cancelCommitted>>
+                   estopIssued, rpc_inflight, cancelCommitted, worker_draining>>
+    /\ UNCHANGED <<drain_entry_reservation>>
 
 Next ==
     \/ \E p \in Processes : TaskBindAndDispatch(p)
@@ -891,6 +988,7 @@ Next ==
     \/ \E a \in Attempts, p \in Processes : WorkerHandleAbort(a, p)
     \/ WorkerEmergencyStop
     \/ WorkerFinishCleanup
+    \/ WorkerBeginShutdown
     \/ \E a \in Attempts : TaskHandleStartExecution(a)
     \/ \E a \in Attempts : TaskHandleCheckpoint(a)
     \/ \E a \in Attempts : TaskHandleComplete(a)
@@ -988,6 +1086,16 @@ ClusterInv_EStopHarnessFirst ==
 \*    the harness kill.
 ClusterInv_EStopCleanupAfterHarness ==
     (containerCleanupBlocked = FALSE \/ containerAlive = FALSE) => (harnessAlive = FALSE)
+
+\* 10. Draining safety: while worker_draining is TRUE, every active
+\*     reservation must either already have emitted StartExecution or be the
+\*     reservation recorded at drain entry (drain_entry_reservation). Fresh
+\*     admission after drain entry is excluded. This invariant is a safety
+\*     check; the scheduled migration trace separately witnesses reachability
+\*     of drain entry with an accepted reservation and its settlement to zero.
+ClusterInv_NoNewReserveWhileDraining ==
+    worker_draining => (\A r \in worker_active :
+        r.attempt \in start_exec_emitted \/ r = drain_entry_reservation)
 
 \* 8. Cross-actor liveness: every graceful pause handshake eventually resolves
 \*    (never wedged), and every PAUSING or terminal task drains all releases.

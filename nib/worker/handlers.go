@@ -231,6 +231,9 @@ func (w *TaskWorker) beginStartReserve(req StartTaskReq) (*activeTask, *StartTas
 	if w.estopActive {
 		return nil, nil, ErrEmergencyStop
 	}
+	if w.draining {
+		return nil, nil, ErrWorkerDraining
+	}
 	_, execOK := w.executors.Lookup(req.Spec.Executor)
 	resp, err := w.stateMachine.OnBeginReserve(context.Background(), &domain.BeginReserveReq{
 		ProcessID:         req.ProcessID,
@@ -271,6 +274,8 @@ func (w *TaskWorker) beginStartReserve(req StartTaskReq) (*activeTask, *StartTas
 		return nil, nil, ErrUnsupportedExecutor
 	case domain.ReserveInvalidInput:
 		return nil, nil, errInvalidTaskID
+	case domain.ReserveDraining:
+		return nil, nil, ErrWorkerDraining
 	default:
 		return nil, nil, errors.New("nib worker: unexpected begin reserve outcome")
 	}
@@ -295,6 +300,7 @@ func (w *TaskWorker) rollbackStartReserve(pid, key string, handle *activeTask, r
 	}
 	if handle != nil && w.active[key] == handle {
 		delete(w.active, key)
+		w.notifyDrainedLocked()
 	}
 	w.mu.Unlock()
 	cleanupReservedHandle(handle, resolved, proxyAttempt)
@@ -324,6 +330,7 @@ func (w *TaskWorker) rollbackStoppingLaunchLocked(pid string, handle *activeTask
 	}
 	if w.active[handle.key] == handle {
 		delete(w.active, handle.key)
+		w.notifyDrainedLocked()
 	}
 }
 
@@ -337,6 +344,7 @@ func (w *TaskWorker) fenceCommittedLaunchLocked(pid string, handle *activeTask) 
 		})
 	}
 	delete(w.active, handle.key)
+	w.notifyDrainedLocked()
 }
 
 func (w *TaskWorker) commitStartLaunch(pid string, handle *activeTask, resolved *secrets.ResolvedSecrets, proxyAttempt *llmproxy.Attempt) (StartTaskResp, int, error) {
@@ -350,6 +358,7 @@ func (w *TaskWorker) commitStartLaunch(pid string, handle *activeTask, resolved 
 	if handle == nil || w.active[handle.key] != handle || handle.phase != domain.PhaseReserving {
 		if handle != nil && w.active[handle.key] == handle {
 			delete(w.active, handle.key)
+			w.notifyDrainedLocked()
 		}
 		w.mu.Unlock()
 		cleanupReservedHandle(handle, resolved, proxyAttempt)
@@ -361,6 +370,7 @@ func (w *TaskWorker) commitStartLaunch(pid string, handle *activeTask, resolved 
 	if err != nil || resp == nil || resp.Outcome == domain.CommitFenced || resp.Outcome == domain.CommitMissing {
 		if w.active[handle.key] == handle {
 			delete(w.active, handle.key)
+			w.notifyDrainedLocked()
 		}
 		w.mu.Unlock()
 		cleanupReservedHandle(handle, resolved, proxyAttempt)
@@ -373,6 +383,7 @@ func (w *TaskWorker) commitStartLaunch(pid string, handle *activeTask, resolved 
 	if resp.Outcome == domain.CommitAborted {
 		if w.active[handle.key] == handle {
 			delete(w.active, handle.key)
+			w.notifyDrainedLocked()
 		}
 		w.mu.Unlock()
 		cleanupReservedHandle(handle, resolved, proxyAttempt)
@@ -660,6 +671,8 @@ func writeReserveError(wr http.ResponseWriter, err error) {
 		writeError(wr, http.StatusUnprocessableEntity, "UNSUPPORTED_EXECUTOR", err.Error())
 	case errors.Is(err, ErrEmergencyStop):
 		writeError(wr, http.StatusConflict, "EMERGENCY_STOP", err.Error())
+	case errors.Is(err, ErrWorkerDraining):
+		writeError(wr, http.StatusServiceUnavailable, "WORKER_DRAINING", err.Error())
 	default:
 		writeError(wr, http.StatusInternalServerError, "INTERNAL", err.Error())
 	}

@@ -276,3 +276,18 @@ func firstNonEmpty(values ...string) string {
 	}
 	return ""
 }
+
+// SetAutoResumeBlockedResponse is returned by PUT /api/v1/system/auto-resume-blocked.
+type SetAutoResumeBlockedResponse struct {
+	Blocked bool `json:"blocked"`
+}
+
+// SetAutoResumeBlocked sets the persisted auto-resume-blocked flag.
+func (c *Client) SetAutoResumeBlocked(ctx context.Context, blocked bool) (*SetAutoResumeBlockedResponse, error) {
+	var resp SetAutoResumeBlockedResponse
+	body := map[string]bool{"blocked": blocked}
+	if err := c.doJSON(ctx, http.MethodPut, "/api/v1/system/auto-resume-blocked", body, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}

@@ -633,14 +633,14 @@ func writeFakeChildOutput(role string) {
 }
 
 func waitForTrigger(trigger string) {
-	for {
-		if trigger != "" {
-			if _, err := os.Stat(trigger); err == nil {
-				return
-			}
-			time.Sleep(10 * time.Millisecond)
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for range ticker.C {
+		if trigger == "" {
 			continue
 		}
-		time.Sleep(time.Second)
+		if _, err := os.Stat(trigger); err == nil {
+			return
+		}
 	}
 }

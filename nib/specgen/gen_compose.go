@@ -270,6 +270,7 @@ var composePatternSpecs = map[ComposePattern]composePatternSpec{
 			"ClusterInv_CanceledTerminalNeverOverwritten",
 			"ClusterInv_EStopHarnessFirst",
 			"ClusterInv_EStopCleanupAfterHarness",
+			"ClusterInv_NoNewReserveWhileDraining",
 		},
 		properties: []string{
 			"ClusterLive_PauseAndTerminalConverge",

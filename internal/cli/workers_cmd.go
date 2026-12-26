@@ -240,6 +240,20 @@ func listWorkers(command *cobra.Command, opts Options, cf clientFlags, includeDe
 	return writeWorkersTable(writer, resp)
 }
 
+const shutdown272Taint = "nib.system/shutting-down"
+
+func workerDisplayStatus(worker workerListEntry) string {
+	if strings.EqualFold(strings.TrimSpace(worker.Status), "DEAD") {
+		return worker.Status
+	}
+	for _, taint := range worker.Taints {
+		if taint == shutdown272Taint {
+			return "SHUTTING_DOWN"
+		}
+	}
+	return worker.Status
+}
+
 func writeWorkersTable(w io.Writer, resp workersListResponse) error {
 	tw := tabwriter.NewWriter(w, 0, 8, 2, ' ', 0)
 	_, _ = fmt.Fprintln(tw, "PROCESS_ID\tHOST/OS\tIP\tSTATUS\tRUNTIMES\tNESTED_VIRT\tTAINTS\tCPU (USED/ALLOC)\tMEMORY (USED/ALLOC)\tGPUS (USED/HEALTHY/TOTAL)\tNOTES")
@@ -248,7 +262,7 @@ func writeWorkersTable(w io.Writer, resp workersListResponse) error {
 			worker.ProcessID,
 			workerHostOS(worker),
 			workerIP(worker),
-			worker.Status,
+			workerDisplayStatus(worker),
 			workerRuntimes(worker),
 			workerNestedVirt(worker),
 			formatWorkerTaints(worker.Taints),

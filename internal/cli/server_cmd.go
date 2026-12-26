@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -22,6 +23,7 @@ import (
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/dapr/go-sdk/service/common"
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
 	genmerge "github.com/lonegunmanb/sofa/internal/actor/gen/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
@@ -649,7 +651,7 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 	}
 
 	var sidecarMgr atomic.Pointer[daprhost.Manager]
-	srv, err := newDevServer(cfg, opts, env, cpClientProvider, adapter, gitAdapter, relayBus, &sidecarMgr, wiring, plane.client, plane.worker, plane.oneShot)
+	srv, err := newDevServer(cfg, opts, env, cpClientProvider, adapter, gitAdapter, relayBus, &sidecarMgr, wiring, plane)
 	if err != nil {
 		_ = plane.stop(context.Background())
 		return err
@@ -671,7 +673,7 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "sofa server --dev listening on http://%s\n", srv.PublicAddr())
 	runErr := waitDevServer(ctx, mgr.Watch(), plane)
-	shutErr := shutdownDevServer(srv, plane, taskDispatcher, probeDispatcher, relayBus, mgr)
+	shutErr := shutdownDevServerWithDrain(srv, plane, taskDispatcher, probeDispatcher, relayBus, mgr, runErr == nil)
 	return errors.Join(runErr, shutErr)
 }
 
@@ -780,13 +782,17 @@ func newEmbeddedNibWorkPlane(
 	env *devEnvironment,
 	cpClientProvider func() daprclient.Client,
 ) (*nibWorkPlane, error) {
-	nibSrv, dispatcher, err := newEmbeddedNibServer(ctx, cfg, env, cpClientProvider)
+	evacuations := newEmbeddedEvacuationTracker()
+	nibSrv, dispatcher, err := newEmbeddedNibServer(ctx, cfg, env, cpClientProvider, evacuations)
 	if err != nil {
 		return nil, err
 	}
 	client := nibclient.New("http://"+nibSrv.PublicAddr(), cfg.APIToken)
 	registration := newWorkerStartupSignal()
-	worker, oneShot, err := newEmbeddedNibWorkerWithRoutes(cfg, env, cpClientProvider, registration, client)
+	worker, oneShot, err := newEmbeddedNibWorkerWithShutdownRoutes(
+		cfg, env, cpClientProvider, registration,
+		embeddedShutdownPublisher{server: nibSrv, clientProvider: cpClientProvider, tracker: evacuations}, client,
+	)
 	if err != nil {
 		_ = nibSrv.Stop(context.Background())
 		return nil, err
@@ -801,6 +807,7 @@ func newEmbeddedNibServer(
 	cfg devServerConfig,
 	env *devEnvironment,
 	cpClientProvider func() daprclient.Client,
+	evacuations *embeddedEvacuationTracker,
 ) (*nibserver.Server, *nibserver.Dispatcher, error) {
 	clock := func() time.Time { return time.Now().UTC() }
 	stateDir := strings.TrimSpace(cfg.StateDir)
@@ -812,11 +819,15 @@ func newEmbeddedNibServer(
 		return nil, nil, fmt.Errorf("initialize embedded nib decision store: %w", err)
 	}
 	dispatcher := &nibserver.Dispatcher{Interval: 200 * time.Millisecond, Clock: clock}
+	var tasks nibserver.TaskClient = nibserver.DaprTaskClient{ClientProvider: cpClientProvider}
+	if evacuations != nil {
+		tasks = embeddedTrackedTaskClient{TaskClient: tasks, tracker: evacuations}
+	}
 	nibSrv, err := nibserver.New(nibserver.Config{
 		PublicAddr: "127.0.0.1:0",
 		APIToken:   cfg.APIToken,
 		DevMode:    true,
-		Tasks:      nibserver.DaprTaskClient{ClientProvider: cpClientProvider},
+		Tasks:      tasks,
 		Registry:   nibserver.DaprRegistryClient{ClientProvider: cpClientProvider},
 		Workers:    nibserver.DaprWorkerInvoker{ClientProvider: cpClientProvider},
 		Dispatcher: dispatcher,
@@ -834,11 +845,214 @@ func newEmbeddedNibServer(
 	return nibSrv, dispatcher, nil
 }
 
+// embeddedEvacuationSettleTimeout bounds how long delivery of worker.shutdown_completed waits for
+// the coordinator's in-flight evacuation goroutines to pause their task actors.
+const embeddedEvacuationSettleTimeout = 5 * time.Second
+
+// embeddedEvacuationTracker sequences the embedded graceful-shutdown publisher with the
+// in-process nib EvacuationCoordinator. Receipt of worker.shutdown_requested spawns per-task
+// evacuation goroutines that first drive the worker pause handoff and then call Tasks.PauseTask.
+// The worker's drained signal fires before that handoff response reaches the coordinator, so
+// worker.shutdown_completed must not be delivered until those in-flight evacuations have invoked
+// Tasks.PauseTask; otherwise the coordinator classifies the still-running task as skipped and
+// clears its bookkeeping before the pause commits.
+type embeddedEvacuationTracker struct {
+	mu      sync.Mutex
+	pending map[string]struct{}
+	changed chan struct{}
+}
+
+func newEmbeddedEvacuationTracker() *embeddedEvacuationTracker {
+	return &embeddedEvacuationTracker{
+		pending: make(map[string]struct{}),
+		changed: make(chan struct{}),
+	}
+}
+
+func (t *embeddedEvacuationTracker) broadcastLocked() {
+	close(t.changed)
+	t.changed = make(chan struct{})
+}
+
+func (t *embeddedEvacuationTracker) expect(refs []registry.ShutdownTaskRef) {
+	if t == nil || len(refs) == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	changed := false
+	for _, ref := range refs {
+		taskID := strings.TrimSpace(ref.TaskID)
+		if taskID == "" {
+			continue
+		}
+		if _, ok := t.pending[taskID]; !ok {
+			t.pending[taskID] = struct{}{}
+			changed = true
+		}
+	}
+	if changed {
+		t.broadcastLocked()
+	}
+}
+
+func (t *embeddedEvacuationTracker) forget(refs []registry.ShutdownTaskRef) {
+	if t == nil || len(refs) == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	changed := false
+	for _, ref := range refs {
+		taskID := strings.TrimSpace(ref.TaskID)
+		if taskID == "" {
+			continue
+		}
+		if _, ok := t.pending[taskID]; ok {
+			delete(t.pending, taskID)
+			changed = true
+		}
+	}
+	if changed {
+		t.broadcastLocked()
+	}
+}
+
+func (t *embeddedEvacuationTracker) resolved(taskID string) {
+	if t == nil {
+		return
+	}
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if _, ok := t.pending[taskID]; ok {
+		delete(t.pending, taskID)
+		t.broadcastLocked()
+	}
+}
+
+func (t *embeddedEvacuationTracker) wait(ctx context.Context) error {
+	if t == nil {
+		return nil
+	}
+	for {
+		t.mu.Lock()
+		if len(t.pending) == 0 {
+			t.mu.Unlock()
+			return nil
+		}
+		changed := t.changed
+		t.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// embeddedTrackedTaskClient marks a pending coordinator evacuation as settled once the
+// coordinator's Tasks.PauseTask call has committed the paused task state.
+type embeddedTrackedTaskClient struct {
+	nibserver.TaskClient
+	tracker *embeddedEvacuationTracker
+}
+
+func (c embeddedTrackedTaskClient) PauseTask(ctx context.Context, req *tasktypes.PauseTaskReq) (*tasktypes.PauseTaskResp, error) {
+	resp, err := c.TaskClient.PauseTask(ctx, req)
+	if err == nil && req != nil {
+		c.tracker.resolved(req.TaskID)
+	}
+	return resp, err
+}
+
+// embeddedShutdownPublisher delivers graceful-shutdown lifecycle events from the co-located
+// embedded worker straight to the in-process nib server receiver. External --nib-endpoint
+// deployments never construct an embedded worker, so they never install a local subscription or
+// publisher; external nib owns worker shutdown end-to-end.
+type embeddedShutdownPublisher struct {
+	server         *nibserver.Server
+	clientProvider func() daprclient.Client
+	tracker        *embeddedEvacuationTracker
+}
+
+// PublishShutdownEvent implements nibworker.WorkerShutdownPublisher.
+func (p embeddedShutdownPublisher) PublishShutdownEvent(ctx context.Context, event registry.WorkerShutdownEvent) error {
+	if p.server == nil {
+		return errors.New("embedded nib worker: shutdown receiver is not configured")
+	}
+	if event.Kind == registry.WorkerEventShutdownCompleted && p.tracker != nil {
+		settleCtx, cancel := context.WithTimeout(ctx, embeddedEvacuationSettleTimeout)
+		err := p.tracker.wait(settleCtx)
+		cancel()
+		if err != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	if event.Kind == registry.WorkerEventShutdownRequested {
+		p.tracker.expect(event.ActiveTasks)
+	}
+	raw, err := json.Marshal(event)
+	if err != nil {
+		return err
+	}
+	retry, err := p.server.HandleWorkerShutdownEvent(ctx, raw)
+	if event.Kind == registry.WorkerEventShutdownRequested && (err != nil || retry) {
+		p.tracker.forget(event.ActiveTasks)
+	}
+	if err != nil {
+		return err
+	}
+	if retry {
+		return errors.New("embedded nib worker: shutdown receiver requested retry")
+	}
+	return nil
+}
+
+// embeddedWorkerDefaultConstructor captures the stock workerDaemonNew implementation at package
+// initialization. Production embedded dev servers must attach the graceful-shutdown publisher
+// while constructing their co-located worker, but startup tests replace workerDaemonNew to inspect
+// resolved runtime options without a live Dapr sidecar. When the seam has been replaced, route
+// construction through it so those tests still intercept before any Dapr binary resolution.
+var embeddedWorkerDefaultConstructor = workerDaemonNew
+
+func embeddedWorkerConstructorOverridden() bool {
+	if workerDaemonNew == nil || embeddedWorkerDefaultConstructor == nil {
+		return false
+	}
+	return reflect.ValueOf(workerDaemonNew).Pointer() != reflect.ValueOf(embeddedWorkerDefaultConstructor).Pointer()
+}
+
 func newEmbeddedNibWorkerWithRoutes(
 	cfg devServerConfig,
 	env *devEnvironment,
 	cpClientProvider func() daprclient.Client,
 	registration *workerStartupSignal,
+	nibClients ...*nibclient.Client,
+) (*nibworker.TaskWorker, *workerOneShotRoutes, error) {
+	return newEmbeddedNibWorkerWithPublisher(cfg, env, cpClientProvider, registration, nil, nibClients...)
+}
+
+func newEmbeddedNibWorkerWithShutdownRoutes(
+	cfg devServerConfig,
+	env *devEnvironment,
+	cpClientProvider func() daprclient.Client,
+	registration *workerStartupSignal,
+	publisher nibworker.WorkerShutdownPublisher,
+	nibClients ...*nibclient.Client,
+) (*nibworker.TaskWorker, *workerOneShotRoutes, error) {
+	return newEmbeddedNibWorkerWithPublisher(cfg, env, cpClientProvider, registration, publisher, nibClients...)
+}
+
+func newEmbeddedNibWorkerWithPublisher(
+	cfg devServerConfig,
+	env *devEnvironment,
+	cpClientProvider func() daprclient.Client,
+	registration *workerStartupSignal,
+	publisher nibworker.WorkerShutdownPublisher,
 	nibClients ...*nibclient.Client,
 ) (*nibworker.TaskWorker, *workerOneShotRoutes, error) {
 	executors, err := newEmbeddedSofaExecutors(cfg, env)
@@ -882,11 +1096,86 @@ func newEmbeddedNibWorkerWithRoutes(
 		},
 		HostHelpers: defaultWorkerHostHelpers(),
 	}
-	worker, err := workerDaemonNew(runtimeOpts)
+	var worker *nibworker.TaskWorker
+	if publisher == nil || embeddedWorkerConstructorOverridden() {
+		worker, err = workerDaemonNew(runtimeOpts)
+	} else {
+		worker, err = newEmbeddedTaskWorkerWithShutdownPublisher(runtimeOpts, publisher)
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("create co-located nib worker: %w", err)
 	}
 	return worker, newWorkerOneShotRoutes(runtimeOpts, worker), nil
+}
+
+// newEmbeddedTaskWorkerWithShutdownPublisher mirrors newTaskWorkerFromRuntimeOptions while
+// installing the graceful-shutdown publisher required for the co-located embedded worker.
+func newEmbeddedTaskWorkerWithShutdownPublisher(
+	opts workerRuntimeOptions,
+	publisher nibworker.WorkerShutdownPublisher,
+) (*nibworker.TaskWorker, error) {
+	executors := opts.Executors
+	if executors == nil {
+		var err error
+		executors, err = buildSofaRuntimeExecutors(opts.SandboxEngine, opts.PluginDir, opts.TempDir, opts.ToolCacheDir)
+		if err != nil {
+			return nil, err
+		}
+	}
+	sidecarOpener := opts.SidecarOpener
+	if sidecarOpener == nil {
+		sidecarOpener = buildWorkerSidecarOpener(executors, opts.ToolCacheDir)
+	}
+	processID := strings.TrimSpace(opts.ProcessID)
+	if processID == "" {
+		processID = uuid.NewString()
+	}
+	appID := strings.TrimSpace(opts.AppID)
+	if appID == "" {
+		appID = "sofa-worker-" + processID
+	}
+	taskBlobStore := opts.TaskBlobStore
+	if taskBlobStore == nil {
+		taskBlobStore = newEnvTaskBlobStoreResolver(os.LookupEnv)
+	}
+	worker, err := nibworker.NewTaskWorker(nibworker.Options{
+		ProcessID:        processID,
+		AppID:            appID,
+		Executors:        executors,
+		SidecarOpener:    sidecarOpener,
+		SidecarEventSink: opts.SidecarEventSink,
+		Capacity: nibworker.Capacity{
+			MaxConcurrency:         opts.MaxConcurrency,
+			Arch:                   opts.Arch,
+			TotalMilliCPU:          opts.TotalMilliCPU,
+			AllocatableMilliCPU:    opts.AllocatableMilliCPU,
+			TotalMemoryBytes:       opts.TotalMemoryBytes,
+			AllocatableMemoryBytes: opts.AllocatableMemoryBytes,
+			Attributes:             opts.Attributes,
+			Devices:                opts.Devices,
+			AllowHostSandbox:       opts.AllowHostSandbox,
+		},
+		Taints:                       slices.Clone(opts.InitialTaints),
+		Registry:                     opts.Registry,
+		Tasks:                        opts.Tasks,
+		BlobStore:                    opts.BlobStore,
+		TaskBlobStore:                taskBlobStore,
+		SofaTaskAdapter:              true,
+		SecretResolver:               opts.SecretResolver,
+		HostHelpers:                  opts.HostHelpers,
+		DeviceProbe:                  opts.DeviceProbe,
+		DeviceHealthInterval:         opts.DeviceHealthInterval,
+		Warnf:                        opts.Warnf,
+		ShutdownPublisher:            publisher,
+		EmergencyWorkloadCleanupPlan: newEmergencyWorkloadCleanupPlan(executors, opts.SandboxEngine),
+	})
+	if err != nil {
+		return nil, err
+	}
+	resolvedOpts := opts
+	resolvedOpts.TaskBlobStore = taskBlobStore
+	RegisterCanonicalWorkerRoutes(worker, resolvedOpts)
+	return worker, nil
 }
 
 func newEmbeddedSofaExecutors(cfg devServerConfig, env *devEnvironment) (*nibexecutor.BuiltinExecutor, error) {
@@ -1179,7 +1468,9 @@ func (p *nibWorkPlane) start(ctx context.Context) error {
 	if p.registration == nil {
 		return errors.New("embedded nib worker registration signal is not configured")
 	}
-	workerCtx, cancel := context.WithCancel(ctx)
+	// The co-located worker and dispatcher lifetimes are decoupled from the command context so
+	// graceful shutdown can drain active tasks before teardown cancels them.
+	workerCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	done := make(chan error, 1)
 	p.workerCancel = cancel
 	p.workerDone = done
@@ -1211,6 +1502,13 @@ func workerStartupError(err error) error {
 	return fmt.Errorf("register co-located nib worker: %w", err)
 }
 
+func (p *nibWorkPlane) gracefulDrain(ctx context.Context) error {
+	if p == nil || p.worker == nil || p.server == nil {
+		return nil
+	}
+	return p.worker.BeginGracefulShutdown(ctx)
+}
+
 func (p *nibWorkPlane) stop(ctx context.Context) error {
 	if p == nil {
 		return nil
@@ -1237,7 +1535,7 @@ func mountNibWorkerHandlers(srv *server.Server, w *nibworker.TaskWorker, oneShot
 	}
 	handler := w.Mux()
 	for _, route := range []string{
-		"/ping", "/start_task", "/abort_task", "/pause_task",
+		"/ping", "/start_task", "/abort_task", "/pause_task", "/emergency_stop",
 		"/sidecar_ask", "/sidecar_get", "/sidecar_reset",
 	} {
 		mux.Handle(route, handler)
@@ -1258,13 +1556,11 @@ func newDevServer(
 	relayBus *relay.DaprRelayBus,
 	sidecarMgr *atomic.Pointer[daprhost.Manager],
 	wiring controlPlaneWiring,
-	nibClient *nibclient.Client,
-	nibWorker *nibworker.TaskWorker,
-	oneShot ...*workerOneShotRoutes,
+	plane *nibWorkPlane,
 ) (*server.Server, error) {
 	var nibControlClient server.NibClient
-	if nibClient != nil {
-		nibControlClient = nibClient
+	if plane.client != nil {
+		nibControlClient = plane.client
 	}
 	srv, err := server.New(server.Config{
 		PublicAddr:               cfg.PublicAddr,
@@ -1279,8 +1575,9 @@ func newDevServer(
 		Backend:                  server.NewCachingBackend(server.NewDaprBackend(cpClientProvider), server.StateCacheOptions{}),
 		MCPJournal:               mcpjournal.NewDaprClient(cpClientProvider),
 		RelayBus:                 relayBus,
-		Workers:                  configuredWorkerLister(nibClient, adapter),
+		Workers:                  configuredWorkerLister(plane.client, adapter),
 		NibClient:                nibControlClient,
+		WorkerShutdownHandler:    embeddedWorkerShutdownHandler(plane),
 		BlobStore:                env.blobStore,
 		BranchAnchorer:           gitAdapter,
 		UIHandler:                resolveUIHandler(opts.UIHandler),
@@ -1298,8 +1595,8 @@ func newDevServer(
 				schedulerAlg:    cfg.SchedulerAlg,
 				gitAdapter:      gitAdapter,
 				wiring:          wiring,
-				nibClient:       nibClient,
-				embeddedNib:     nibWorker != nil,
+				nibClient:       plane.client,
+				embeddedNib:     plane.worker != nil,
 				pinStore:        env.pinStore,
 			})
 			return nil
@@ -1309,7 +1606,7 @@ func newDevServer(
 		return nil, fmt.Errorf("create server: %w", err)
 	}
 	wireQCVerdictIngestion(srv)
-	if err := mountNibWorkerHandlers(srv, nibWorker, oneShot...); err != nil {
+	if err := mountNibWorkerHandlers(srv, plane.worker, plane.oneShot); err != nil {
 		return nil, err
 	}
 	return srv, nil
@@ -1428,11 +1725,28 @@ func shutdownDevServer(
 	relayBus *relay.DaprRelayBus,
 	mgr *daprhost.Manager,
 ) error {
+	return shutdownDevServerWithDrain(srv, plane, taskDispatcher, probeDispatcher, relayBus, mgr, true)
+}
+
+func shutdownDevServerWithDrain(
+	srv *server.Server,
+	plane *nibWorkPlane,
+	taskDispatcher *drainableTaskDispatcher,
+	probeDispatcher *daprProbeDispatcher,
+	relayBus *relay.DaprRelayBus,
+	mgr *daprhost.Manager,
+	drain bool,
+) error {
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer shutCancel()
 	var shutErrs []error
 	// Stage 1: close the public port first so no new request observes a half-torn control plane.
 	shutErrs = appendIfErr(shutErrs, srv.StopPublic(shutCtx))
+	// Stage 2a: on normal shutdown, run the graceful-shutdown protocol while the worker,
+	// dispatcher, embedded nib server, Dapr host, and internal callbacks are all still alive.
+	if drain {
+		shutErrs = appendIfErr(shutErrs, plane.gracefulDrain(shutCtx))
+	}
 	// Stage 2: stop the co-located nib worker/server so no new node work starts.
 	shutErrs = appendIfErr(shutErrs, plane.stop(shutCtx))
 	// Stage 3: drain detached work and the relay bus before the actor host goes away.
@@ -1778,6 +2092,15 @@ type controlPlaneActorOptions struct {
 	pinStore        artifact.PinStore
 }
 
+// embeddedWorkerShutdownHandler forwards worker shutdown events to the embedded nib server.
+// External nib deployments own their own shutdown subscription and must not be wired here.
+func embeddedWorkerShutdownHandler(plane *nibWorkPlane) func(context.Context, json.RawMessage) (bool, error) {
+	if plane == nil || plane.server == nil {
+		return nil
+	}
+	return plane.server.HandleWorkerShutdownEvent
+}
+
 func registerControlPlaneActors(svc common.Service, opts controlPlaneActorOptions) {
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 		return actorcfg.NewConfigActor(opts.clientProvider)
@@ -1800,6 +2123,7 @@ func registerControlPlaneActors(svc common.Service, opts controlPlaneActorOption
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 		return run.NewOperatorActor(run.OperatorOptions{
+			NibClient:         opts.nibClient,
 			ClientProvider:    opts.clientProvider,
 			RelayPublisher:    opts.wiring.relayPublisher,
 			ReminderScheduler: run.NewDaprReminderScheduler(opts.clientProvider),

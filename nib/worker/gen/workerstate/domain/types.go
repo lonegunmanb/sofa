@@ -52,6 +52,7 @@ const (
 	ReserveCapacityFull        ReserveOutcome = "capacity_full"
 	ReserveUnsupportedExecutor ReserveOutcome = "unsupported_executor"
 	ReserveInvalidInput        ReserveOutcome = "invalid_input"
+	ReserveDraining            ReserveOutcome = "draining"
 )
 
 // CommitOutcome enumerates CommitLaunch transition outcomes.
@@ -109,6 +110,14 @@ const (
 	RotateRejected RotateOutcome = "rejected"
 )
 
+// ShutdownOutcome enumerates BeginShutdown outcomes.
+type ShutdownOutcome string
+
+const (
+	ShutdownApplied  ShutdownOutcome = "applied"
+	ShutdownRejected ShutdownOutcome = "rejected"
+)
+
 // AttemptIdentity identifies one dispatch attempt of a task.
 type AttemptIdentity struct {
 	TaskID     string `json:"task_id"`
@@ -138,6 +147,7 @@ type State struct {
 	ProcessID      string                 `json:"process_id"`
 	ProcessEpoch   uint64                 `json:"process_epoch"`
 	MaxConcurrency int                    `json:"max_concurrency"`
+	Draining       bool                   `json:"draining,omitempty"`
 	Active         map[string]ActiveEntry `json:"active,omitempty"`
 	Completed      CompletedLedger        `json:"completed"`
 	ExecCount      map[string]int         `json:"exec_count,omitempty"`
@@ -353,4 +363,12 @@ type SettleActiveResp struct {
 	Outcome SettleOutcome       `json:"outcome"`
 	Removed bool                `json:"removed,omitempty"`
 	Handoff *PauseHandoffResult `json:"handoff,omitempty"`
+}
+
+// BeginShutdownReq requests entry into the draining state for graceful shutdown.
+type BeginShutdownReq struct{}
+
+// BeginShutdownResp reports the BeginShutdown outcome.
+type BeginShutdownResp struct {
+	Outcome ShutdownOutcome `json:"outcome"`
 }

@@ -226,11 +226,13 @@ type WaitHumanResp struct {
 // requires ControlVersion to increase strictly and, from DECISION_ANSWERED, the
 // DecisionID to match exactly.
 type ResumeTaskReq struct {
-	TaskID         string    `json:"task_id"`
-	Generation     uint64    `json:"generation"`
-	ControlVersion uint64    `json:"control_version"`
-	DecisionID     string    `json:"decision_id,omitempty"`
-	ResumedAt      time.Time `json:"resumed_at"`
+	TaskID              string      `json:"task_id"`
+	Generation          uint64      `json:"generation"`
+	ControlVersion      uint64      `json:"control_version"`
+	DecisionID          string      `json:"decision_id,omitempty"`
+	ResumedAt           time.Time   `json:"resumed_at"`
+	Source              PauseSource `json:"source,omitempty"`
+	EvacuationProcessID string      `json:"evacuation_process_id,omitempty"`
 }
 
 // ResumeTaskResp reports the resume fence verdict.
@@ -245,11 +247,13 @@ type ResumeTaskResp struct {
 // durable fence that rejects late checkpoint/completion writes from the attempt
 // that was active when the stop committed.
 type PauseTaskReq struct {
-	TaskID          string `json:"task_id"`
-	Generation      uint64 `json:"generation"`
-	ControlVersion  uint64 `json:"control_version"`
-	Reason          string `json:"reason,omitempty"`
-	EstopGeneration uint64 `json:"estop_generation,omitempty"`
+	TaskID            string      `json:"task_id"`
+	Generation        uint64      `json:"generation"`
+	ControlVersion    uint64      `json:"control_version"`
+	Reason            string      `json:"reason,omitempty"`
+	EstopGeneration   uint64      `json:"estop_generation,omitempty"`
+	Source            PauseSource `json:"source,omitempty"`
+	ExpectedProcessID string      `json:"expected_process_id,omitempty"`
 }
 
 // PauseTaskResp reports the pause convergence verdict.
@@ -348,27 +352,29 @@ type GetTaskReq struct {
 
 // GetTaskResp reports the durable task snapshot.
 type GetTaskResp struct {
-	Found             bool             `json:"found"`
-	Spec              model.TaskSpec   `json:"spec,omitempty"`
-	Status            model.TaskStatus `json:"status,omitempty"`
-	Generation        uint64           `json:"generation,omitempty"`
-	Attempt           uint64           `json:"attempt,omitempty"`
-	LeaseID           string           `json:"lease_id,omitempty"`
-	LeaseKey          string           `json:"lease_key,omitempty"`
-	PendingClaimKey   string           `json:"pending_claim_key,omitempty"`
-	ProcessID         string           `json:"process_id,omitempty"`
-	AppID             string           `json:"app_id,omitempty"`
-	ManualPaused      bool             `json:"manual_paused,omitempty"`
-	EstopGeneration   uint64           `json:"estop_generation,omitempty"`
-	CheckpointSeq     uint64           `json:"checkpoint_seq,omitempty"`
-	CheckpointDigest  string           `json:"checkpoint_digest,omitempty"`
-	CheckpointBlobKey string           `json:"checkpoint_blob_key,omitempty"`
-	CheckpointHistory []CheckpointRef  `json:"checkpoint_history,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	ControlVersion    uint64           `json:"control_version,omitempty"`
-	PendingDecisionID string           `json:"pending_decision_id,omitempty"`
-	DecisionAnswer    json.RawMessage  `json:"decision_answer,omitempty"`
-	Terminal          *TerminalReceipt `json:"terminal,omitempty"`
-	Reason            string           `json:"reason,omitempty"`
+	Found               bool             `json:"found"`
+	Spec                model.TaskSpec   `json:"spec,omitempty"`
+	Status              model.TaskStatus `json:"status,omitempty"`
+	Generation          uint64           `json:"generation,omitempty"`
+	Attempt             uint64           `json:"attempt,omitempty"`
+	LeaseID             string           `json:"lease_id,omitempty"`
+	LeaseKey            string           `json:"lease_key,omitempty"`
+	PendingClaimKey     string           `json:"pending_claim_key,omitempty"`
+	ProcessID           string           `json:"process_id,omitempty"`
+	AppID               string           `json:"app_id,omitempty"`
+	ManualPaused        bool             `json:"manual_paused,omitempty"`
+	EstopGeneration     uint64           `json:"estop_generation,omitempty"`
+	PauseSource         PauseSource      `json:"pause_source,omitempty"`
+	EvacuationProcessID string           `json:"evacuation_process_id,omitempty"`
+	CheckpointSeq       uint64           `json:"checkpoint_seq,omitempty"`
+	CheckpointDigest    string           `json:"checkpoint_digest,omitempty"`
+	CheckpointBlobKey   string           `json:"checkpoint_blob_key,omitempty"`
+	CheckpointHistory   []CheckpointRef  `json:"checkpoint_history,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	ControlVersion      uint64           `json:"control_version,omitempty"`
+	PendingDecisionID   string           `json:"pending_decision_id,omitempty"`
+	DecisionAnswer      json.RawMessage  `json:"decision_answer,omitempty"`
+	Terminal            *TerminalReceipt `json:"terminal,omitempty"`
+	Reason              string           `json:"reason,omitempty"`
 }
 
 // TerminalReceipt is the hundred-byte terminal adoption record. It survives
@@ -465,3 +471,12 @@ type ArtifactPinner interface {
 
 // TerminalPinHolder returns the deterministic holder of a task's terminal pin.
 func TerminalPinHolder(taskID string) string { return TerminalPinHolderPrefix + taskID }
+
+// PauseSource identifies why a task was paused.
+type PauseSource string
+
+const (
+	PauseSourceManual     PauseSource = "manual"
+	PauseSourceEvacuation PauseSource = "evacuation"
+	PauseSourceEstop      PauseSource = "estop"
+)

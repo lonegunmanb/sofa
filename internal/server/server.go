@@ -21,8 +21,10 @@ import (
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
 	"github.com/lonegunmanb/sofa/internal/version"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/daprhost"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 )
 
@@ -103,8 +105,10 @@ type Config struct {
 	NibClient        NibClient
 	UIHandler        http.Handler
 	RegisterInternal func(svc common.Service) error
-	RunDefaults      RunStartDefaults
-	Clock            func() time.Time
+	// WorkerShutdownHandler forwards raw Dapr events to the embedded nib server.
+	WorkerShutdownHandler func(context.Context, json.RawMessage) (bool, error)
+	RunDefaults           RunStartDefaults
+	Clock                 func() time.Time
 	// RelayBus subscribes the internal listener to the actor outbox/wake topics. A nil bus keeps the
 	// legacy single-hop behaviour: no relay routes are registered at all.
 	RelayBus RelaySubscriber
@@ -695,6 +699,20 @@ func (s *Server) initInternalService() error {
 	svc := daprhttp.NewServiceWithMux(addr, internalMux)
 	if err := s.registerPubSubHandlers(svc); err != nil {
 		return err
+	}
+	if s.cfg.WorkerShutdownHandler != nil {
+		if err := svc.AddTopicEventHandler(&common.Subscription{
+			PubsubName: daprhost.PubSubComponentName,
+			Topic:      registry.TopicWorkerShutdown,
+			Route:      "/pubsub/nib-worker-shutdown",
+		}, func(ctx context.Context, e *common.TopicEvent) (bool, error) {
+			if e == nil {
+				return false, nil
+			}
+			return s.cfg.WorkerShutdownHandler(ctx, e.RawData)
+		}); err != nil {
+			return fmt.Errorf("server: subscribe topic %q: %w", registry.TopicWorkerShutdown, err)
+		}
 	}
 	if s.cfg.RegisterInternal != nil {
 		if err := s.cfg.RegisterInternal(svc); err != nil {

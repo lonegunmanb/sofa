@@ -12,6 +12,7 @@ import (
 	"github.com/dapr/go-sdk/actor"
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/lonegunmanb/sofa/nib/actor/relay"
+	nibclient "github.com/lonegunmanb/sofa/nib/client"
 	"github.com/lonegunmanb/sofa/nib/daprhost"
 	"github.com/lonegunmanb/sofa/nib/protocol"
 )
@@ -36,13 +37,31 @@ type persistedOperatorState struct {
 	// PendingSystemPause is a Pause All that is effectively active for admission purposes but waits
 	// for active scheduling leases to drain before the durable lock is committed.
 	PendingSystemPause *PendingSystemPauseState `json:"pending_system_pause,omitempty"`
+	// PendingSystemEstop is an E-Stop whose work-plane evacuation latch has not yet been
+	// acknowledged. It is not effective and publishes no E-Stop status until the latch write
+	// succeeds; recovery reconciles it automatically once the endpoint recovers.
+	PendingSystemEstop *PendingSystemEstopState `json:"pending_system_estop,omitempty"`
 	// SchedulingLeases tracks in-flight RunActor side-effect admissions that serialize with Pause
 	// All. Leases carry a bounded TTL so a crashed RunActor cannot strand a pending pause.
 	SchedulingLeases map[string]SchedulingAdmissionLease `json:"scheduling_leases,omitempty"`
+	// WorkPlaneLatch is the durable generation-scoped auto-resume-blocked intent for the
+	// work-plane registry. It is persisted before a pause becomes effective and reconciled on
+	// recovery when the HTTP write is uncertain.
+	WorkPlaneLatch *WorkPlaneLatchState `json:"work_plane_latch,omitempty"`
+}
+
+// PendingSystemEstopState is an E-Stop whose work-plane evacuation latch write has not yet been
+// acknowledged. It is not effective until the latch succeeds; recovery reconciles it.
+type PendingSystemEstopState struct {
+	Generation  uint64    `json:"generation"`
+	Reason      string    `json:"reason,omitempty"`
+	RequestedAt time.Time `json:"requested_at,omitzero"`
 }
 
 // OperatorOptions configures OperatorActor("global") dependencies.
 type OperatorOptions struct {
+	// NibClient is the work-plane HTTP client for global pause coordination.
+	NibClient      *nibclient.Client
 	ClientProvider func() daprclient.Client
 	// RelayPublisher publishes the wake envelope that replaces the blocking recovery Reconcile RPC.
 	RelayPublisher relay.Publisher

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -51,6 +52,9 @@ type Config struct {
 	RegisterInternal    func(common.Service) error
 	RelayBus            RelaySubscriber
 	ActorHost           *ActorHostConfig
+	// WorkerShutdownReceiver handles a decoded nib.worker.shutdown event and
+	// returns the Dapr retry decision (true = RETRY, false + error = DROP).
+	WorkerShutdownReceiver func(context.Context, registry.WorkerShutdownEvent) (bool, error)
 }
 
 // Server manages isolated public REST/WebSocket and internal Dapr callback listeners.
@@ -59,6 +63,7 @@ type Server struct {
 	hub           *WSHub
 	blobSigner    *blobCapabilitySigner
 	actorBus      *relay.DaprRelayBus
+	evacuation    *EvacuationCoordinator
 	publicRouter  *chi.Mux
 	internalMux   *chi.Mux
 	internalSvc   common.Service
@@ -98,6 +103,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	s.appTokenValue.Store(cfg.AppAPIToken)
 	s.wireDispatcher()
+	s.mountEvacuationCoordinator()
 	s.publicRouter = s.buildPublicRouter()
 	if err := s.initInternalService(); err != nil {
 		return nil, err
@@ -126,6 +132,25 @@ func applyServerDefaults(cfg *Config) {
 	}
 }
 
+func (s *Server) mountEvacuationCoordinator() {
+	if s.cfg.WorkerShutdownReceiver != nil {
+		return
+	}
+	reg, ok := s.cfg.Registry.(ShutdownRegistryClient)
+	if !ok || reg == nil || s.cfg.Tasks == nil || s.cfg.Workers == nil || s.cfg.Dispatcher == nil {
+		return
+	}
+	coord := NewEvacuationCoordinator(EvacuationCoordinatorConfig{
+		Registry:   reg,
+		Tasks:      s.cfg.Tasks,
+		Workers:    s.cfg.Workers,
+		Dispatcher: s.cfg.Dispatcher,
+		Clock:      s.cfg.Clock,
+	})
+	s.evacuation = coord
+	s.cfg.WorkerShutdownReceiver = coord.HandleShutdownEvent
+}
+
 func (s *Server) wireDispatcher() {
 	d := s.cfg.Dispatcher
 	if d == nil {
@@ -139,6 +164,9 @@ func (s *Server) wireDispatcher() {
 	}
 	if d.Workers == nil {
 		d.Workers = s.cfg.Workers
+	}
+	if d.BlobStore == nil {
+		d.BlobStore = s.cfg.BlobStore
 	}
 	if d.Clock == nil {
 		d.Clock = s.cfg.Clock
@@ -179,6 +207,7 @@ func (s *Server) mountAuthedRoutes(api chi.Router) {
 		authed.Get("/workers", s.handleListWorkers)
 		authed.Put("/workers/{process_id}/taints", s.handleUpdateWorkerTaints)
 		authed.Patch("/workers/{process_id}/taints", s.handleUpdateWorkerTaints)
+		authed.Put("/system/auto-resume-blocked", s.handleSetAutoResumeBlocked)
 		authed.Get("/decisions", s.handleListDecisions)
 		authed.Post("/decisions", s.handleCreateDecision)
 		authed.Post("/decisions/{id}/answer", s.handleAnswerDecision)
@@ -281,6 +310,16 @@ func (s *Server) pubSubSubscriptions() []pubSubSubscription {
 			},
 		},
 		{
+			topic: registry.TopicWorkerShutdown,
+			route: "/pubsub/nib-worker-shutdown",
+			handle: func(ctx context.Context, event *common.TopicEvent) (bool, error) {
+				if event == nil {
+					return false, nil
+				}
+				return s.HandleWorkerShutdownEvent(ctx, event.RawData)
+			},
+		},
+		{
 			topic: TopicTaskLogs,
 			route: "/pubsub/nib-task-logs",
 			handle: func(ctx context.Context, event *common.TopicEvent) (bool, error) {
@@ -298,6 +337,35 @@ func (s *Server) pubSubSubscriptions() []pubSubSubscription {
 		)
 	}
 	return subs
+}
+
+// errShutdownRetryRequested carries the receiver's explicit retry decision to
+// the Dapr SDK, which only considers the retry flag alongside a non-nil error.
+var errShutdownRetryRequested = errors.New("nib server: worker shutdown receiver requested retry")
+
+// errShutdownMalformed marks a structurally incomplete shutdown event; the
+// error yields DROP at the Dapr boundary so the payload is never redelivered.
+var errShutdownMalformed = errors.New("nib server: malformed worker shutdown event")
+
+// HandleWorkerShutdownEvent decodes one nib.worker.shutdown raw payload and
+// forwards it to the configured receiver. Malformed or structurally incomplete
+// payloads never reach the receiver and are dropped by the caller.
+func (s *Server) HandleWorkerShutdownEvent(ctx context.Context, raw json.RawMessage) (bool, error) {
+	var event registry.WorkerShutdownEvent
+	if err := json.Unmarshal(raw, &event); err != nil {
+		return false, err
+	}
+	if strings.TrimSpace(event.EventID) == "" || strings.TrimSpace(event.Kind) == "" || strings.TrimSpace(event.ProcessID) == "" {
+		return false, errShutdownMalformed
+	}
+	if s.cfg.WorkerShutdownReceiver == nil {
+		return false, nil
+	}
+	retry, err := s.cfg.WorkerShutdownReceiver(ctx, event)
+	if retry && err == nil {
+		return true, errShutdownRetryRequested
+	}
+	return retry, err
 }
 
 // SetAppAPIToken updates the expected dapr-api-token on the internal callback listener.
@@ -528,6 +596,11 @@ func (s *Server) Stop(ctx context.Context) error {
 
 	s.hub.Close()
 	var errs []error
+	if s.evacuation != nil {
+		if err := s.evacuation.stop(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("stop evacuation coordinator: %w", err))
+		}
+	}
 	if !notStarted {
 		if pubHTTP != nil {
 			errs = append(errs, shutdownPublicHTTP(ctx, pubHTTP, pubErr)...)

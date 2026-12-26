@@ -3412,9 +3412,16 @@ func (g *goActorGen) domainSig(method string, line int) (domainProdSig, error) {
 	return sig, nil
 }
 
+const maxEffectsResultArity = 64
+
 // hoistMultiResult lowers one multi-result Effects call into one temp per result
 // at a single cut point, so the positional target list stays well typed.
 func (g *goActorGen) hoistMultiResult(e *ExprIR, arity int) ([]ExprIR, error) {
+	if arity < 0 || arity > maxEffectsResultArity {
+		return nil, fmt.Errorf("specgen: Effects call result arity %d at %s line %d exceeds limit %d",
+			arity, g.methodName(), e.Line, maxEffectsResultArity)
+	}
+	bounded := min(arity, maxEffectsResultArity)
 	for i := range e.Args {
 		if g.exprHasEffects(e.Args[i]) {
 			return nil, fmt.Errorf("specgen: nested Effects call inside the arguments of a %d-result Effects call at %s line %d",
@@ -3426,7 +3433,7 @@ func (g *goActorGen) hoistMultiResult(e *ExprIR, arity int) ([]ExprIR, error) {
 		results := g.effectsResults(e.X.Name)
 		g.cuts++
 		base := fmt.Sprintf("sfTmp%d", g.cuts)
-		names := make([]string, arity)
+		names := make([]string, bounded)
 		for i := range names {
 			names[i] = fmt.Sprintf("%s_%d", base, i)
 		}
@@ -3449,7 +3456,7 @@ func (g *goActorGen) hoistMultiResult(e *ExprIR, arity int) ([]ExprIR, error) {
 		g.depth--
 		g.linef("}")
 		g.emitMemoryReload()
-		out := make([]ExprIR, arity)
+		out := make([]ExprIR, bounded)
 		for i, name := range names {
 			out[i] = ExprIR{Kind: ExprIdent, Name: name}
 		}
@@ -3457,14 +3464,14 @@ func (g *goActorGen) hoistMultiResult(e *ExprIR, arity int) ([]ExprIR, error) {
 	}
 	g.cuts++
 	base := fmt.Sprintf("sfTmp%d", g.cuts)
-	names := make([]string, arity)
+	names := make([]string, bounded)
 	for i := range names {
 		names[i] = fmt.Sprintf("%s_%d", base, i)
 	}
 	g.emitCut()
 	g.linef("%s := %s", strings.Join(names, ", "), text)
 	g.emitReload()
-	out := make([]ExprIR, arity)
+	out := make([]ExprIR, bounded)
 	for i, name := range names {
 		out[i] = ExprIR{Kind: ExprIdent, Name: name}
 	}

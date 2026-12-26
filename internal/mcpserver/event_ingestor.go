@@ -31,14 +31,16 @@ const (
 	EventClusterCapacity   = "sofa.cluster.capacity_alert"
 	// The four first-class worker lifecycle events of Stage 9 Track E. They are published to
 	// registry.DefaultWorkerEventsTopic and projected here without touching the journal actor.
-	EventWorkerTaskStarted     = "sofa.worker.task_started"
-	EventWorkerDrained         = "sofa.worker.drained"
-	EventWorkerTaintsCleared   = "sofa.worker.taints_cleared"
-	EventWorkerLivenessChanged = "sofa.worker.liveness_changed"
-	EventQCVerdict             = "sofa.qc.verdict"
-	EventControlAggregate      = "sofa.control.event"
-	DefaultCapacityInterval    = 15 * time.Second
-	DefaultCapacityCooldown    = 5 * time.Minute
+	EventWorkerTaskStarted       = "sofa.worker.task_started"
+	EventWorkerDrained           = "sofa.worker.drained"
+	EventWorkerTaintsCleared     = "sofa.worker.taints_cleared"
+	EventWorkerLivenessChanged   = "sofa.worker.liveness_changed"
+	EventWorkerShutdownRequested = "sofa.worker.shutdown_requested"
+	EventWorkerShutdownCompleted = "sofa.worker.shutdown_completed"
+	EventQCVerdict               = "sofa.qc.verdict"
+	EventControlAggregate        = "sofa.control.event"
+	DefaultCapacityInterval      = 15 * time.Second
+	DefaultCapacityCooldown      = 5 * time.Minute
 	// GlobalCapacityProcessID is the fixed process id used for cluster-wide queue blockage.
 	GlobalCapacityProcessID = "global"
 )
@@ -195,6 +197,9 @@ type EventIngestorOptions struct {
 	Now              func() time.Time
 	CapacityCooldown time.Duration
 	CapacityInterval time.Duration
+	// ShutdownJournalTimeout bounds one asynchronous shutdown-event append and its mirror absorb.
+	// Zero falls back to the production default so a slow journal can never pin the worker bridge.
+	ShutdownJournalTimeout time.Duration
 }
 
 // EventIngestor converts control-plane state changes into the bounded journal, keeps the
@@ -203,8 +208,9 @@ type EventIngestor struct {
 	journal JournalPort
 	now     func() time.Time
 
-	capacityCooldown time.Duration
-	capacityInterval time.Duration
+	capacityCooldown       time.Duration
+	capacityInterval       time.Duration
+	shutdownJournalTimeout time.Duration
 
 	mu         sync.Mutex
 	runs       map[string]*observedRun
@@ -214,8 +220,18 @@ type EventIngestor struct {
 	// never takes mu, so a poll can never block behind journal I/O or a producer.
 	mirror atomic.Pointer[mirrorSnapshot]
 
+	// Shutdown lifecycle observations are queued before taking mu so the shared nib bridge and
+	// public WebSocket fan-out never wait on the journal. A single drainer preserves arrival order.
+	shutdownQueue chan mcpjournal.AppendEntry
+	shutdownOnce  sync.Once
+
 	capacitySeen map[string]time.Time
 }
+
+const (
+	shutdownJournalQueueSize   = 64
+	defaultShutdownJournalTime = 5 * time.Second
+)
 
 // maxMirrorCatchUpPages bounds how many ledger pages one rebuild may read; the window is at most
 // MaxJournalEntries records, so this always covers it.
@@ -342,14 +358,20 @@ func NewEventIngestor(opts EventIngestorOptions) *EventIngestor {
 	if interval <= 0 {
 		interval = DefaultCapacityInterval
 	}
+	shutdownTimeout := opts.ShutdownJournalTimeout
+	if shutdownTimeout <= 0 {
+		shutdownTimeout = defaultShutdownJournalTime
+	}
 	return &EventIngestor{
-		journal:          journal,
-		now:              now,
-		capacityCooldown: cooldown,
-		capacityInterval: interval,
-		runs:             make(map[string]*observedRun),
-		namespaces:       make(map[string]string),
-		capacitySeen:     make(map[string]time.Time),
+		journal:                journal,
+		now:                    now,
+		capacityCooldown:       cooldown,
+		capacityInterval:       interval,
+		shutdownJournalTimeout: shutdownTimeout,
+		runs:                   make(map[string]*observedRun),
+		namespaces:             make(map[string]string),
+		shutdownQueue:          make(chan mcpjournal.AppendEntry, shutdownJournalQueueSize),
+		capacitySeen:           make(map[string]time.Time),
 	}
 }
 
@@ -1211,6 +1233,10 @@ func workerEventProjection(kind string) (name, prefix string, ok bool) {
 		return EventWorkerTaintsCleared, "evt_wtclear", true
 	case registry.WorkerEventLivenessChanged:
 		return EventWorkerLivenessChanged, "evt_wlive", true
+	case registry.WorkerEventShutdownRequested:
+		return EventWorkerShutdownRequested, "evt_wshutreq", true
+	case registry.WorkerEventShutdownCompleted:
+		return EventWorkerShutdownCompleted, "evt_wshutdone", true
 	default:
 		return "", "", false
 	}
@@ -1225,8 +1251,6 @@ func (i *EventIngestor) ObserveWorkerEvent(ctx context.Context, ev registry.Work
 	if !ok || processID == "" {
 		return nil
 	}
-	i.mu.Lock()
-	defer i.mu.Unlock()
 
 	// The registry id is the dedup key of a redelivery. Rebuilding it from (kind, process, seq)
 	// keeps the journal contract intact for a producer that omitted it.
@@ -1273,9 +1297,65 @@ func (i *EventIngestor) ObserveWorkerEvent(ctx context.Context, ev registry.Work
 		data["status"] = ev.Status
 		data["reason"] = ev.Reason
 		data["purged_leases"] = ev.PurgedLeases
+	case EventWorkerShutdownRequested, EventWorkerShutdownCompleted:
+		// Graceful shutdown is cluster-scoped operator telemetry: never inherit run provenance
+		// from a producer payload that happens to carry stray run_id/node_addr fields. The nib
+		// bridge decodes WorkerShutdownEvent into this lifecycle DTO, where active_tasks is not
+		// represented, so an absent/zero active_slots is unknown rather than a truthful idle
+		// worker. Only emit a positive count when the producer actually supplied one.
+		data = map[string]any{
+			"process_id": processID,
+			"event_id":   eventID,
+		}
+		if ev.ActiveSlots > 0 {
+			data["active_slots"] = ev.ActiveSlots
+		}
+		entry.RunID = ""
+		entry.NodeAddr = ""
 	}
 	entry.Data = mustJSON(data)
+
+	// Enqueue shutdown observations before touching i.mu: a slow journal append must never block
+	// the single nib bridge reader or public WebSocket fan-out for the shutdown frame itself.
+	if name == EventWorkerShutdownRequested || name == EventWorkerShutdownCompleted {
+		i.enqueueShutdownEntry(entry)
+		return nil
+	}
+
+	i.mu.Lock()
+	defer i.mu.Unlock()
 	return i.appendLocked(ctx, []mcpjournal.AppendEntry{entry})
+}
+
+func (i *EventIngestor) enqueueShutdownEntry(entry mcpjournal.AppendEntry) {
+	i.shutdownOnce.Do(func() {
+		go i.drainShutdownQueue()
+	})
+	select {
+	case i.shutdownQueue <- entry:
+	default:
+		// Bounded best-effort queue: drop the newest observation instead of stalling the bridge.
+	}
+}
+
+func (i *EventIngestor) drainShutdownQueue() {
+	for entry := range i.shutdownQueue {
+		i.appendShutdownEntry(entry)
+	}
+}
+
+func (i *EventIngestor) appendShutdownEntry(entry mcpjournal.AppendEntry) {
+	ctx, cancel := context.WithTimeout(context.Background(), i.shutdownJournalTimeout)
+	resp, err := i.journal.Append(ctx, &mcpjournal.AppendReq{Entries: []mcpjournal.AppendEntry{entry}})
+	cancel()
+	if err != nil || resp == nil {
+		return
+	}
+	absorbCtx, absorbCancel := context.WithTimeout(context.Background(), i.shutdownJournalTimeout)
+	defer absorbCancel()
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	_ = i.absorbAppendLocked(absorbCtx, resp)
 }
 
 // ObserveCapacity compares one worker snapshot and emits cooldown-suppressed capacity alerts.

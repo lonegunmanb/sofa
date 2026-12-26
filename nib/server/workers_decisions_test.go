@@ -344,7 +344,7 @@ func TestDecisionCreateTasklessHumanTrapAndFilter(t *testing.T) {
 	rec := doJSONRequest(t, h, http.MethodPost, "/api/v1/decisions", testAPIToken,
 		client.CreateDecisionRequest{OwnerRef: owner, Prompt: "approve?"}, nil)
 	require.Equal(t, http.StatusOK, rec.Code)
-	created := decodeResponse[client.Decision](t, rec)
+	created := decodeResponse[client.Decision](t, rec) //nolint:tmgocheck // imported frozen client DTO field omitted when empty by wire contract
 	assert.NotEmpty(t, created.ID)
 	assert.Equal(t, owner, created.OwnerRef)
 	assert.Equal(t, server.DecisionStatusPending, created.Status)
@@ -411,7 +411,7 @@ func TestDecisionCreateLinkedTaskParksViaWaitHumanOnly(t *testing.T) {
 			OwnerRef: owner, TaskID: "task-1", Generation: 3, Prompt: "choose",
 		}, nil)
 	require.Equal(t, http.StatusOK, rec.Code)
-	created := decodeResponse[client.Decision](t, rec)
+	created := decodeResponse[client.Decision](t, rec) //nolint:tmgocheck // imported frozen client DTO field omitted when empty by wire contract
 	require.Len(t, tasks.waits, 1)
 	assert.Equal(t, "task-1", tasks.waits[0].TaskID)
 	assert.Equal(t, uint64(3), tasks.waits[0].Generation)
@@ -450,7 +450,7 @@ func TestDecisionCreateLinkedTaskDerivesOwnerAndGeneration(t *testing.T) {
 	rec := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, "/api/v1/decisions", testAPIToken,
 		client.CreateDecisionRequest{TaskID: "task-9"}, nil)
 	require.Equal(t, http.StatusOK, rec.Code)
-	created := decodeResponse[client.Decision](t, rec)
+	created := decodeResponse[client.Decision](t, rec) //nolint:tmgocheck // imported frozen client DTO field omitted when empty by wire contract
 	assert.Equal(t, owner, created.OwnerRef)
 	assert.Equal(t, uint64(5), created.Generation)
 	require.Len(t, tasks.gets, 1)

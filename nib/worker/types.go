@@ -42,6 +42,8 @@ var (
 	ErrNoBlobStore = errors.New("nib worker: blob store is required to persist checkpoint data")
 	// ErrEmergencyStop rejects new work admission while the global E-Stop latch is active.
 	ErrEmergencyStop = errors.New("nib worker: global emergency stop active")
+	// ErrWorkerDraining rejects new work admission while the worker drains for shutdown.
+	ErrWorkerDraining = errors.New("nib worker: draining for graceful shutdown")
 )
 
 // RegistryClient is the worker-side boundary over ProcessRegistryActor.
@@ -99,6 +101,7 @@ type Options struct {
 	LLMProxy           *LLMProxyOptions
 	EventSink          executor.EventSink
 	TaskEventSink      TaskEventSink
+	ShutdownPublisher  WorkerShutdownPublisher
 	Clock              func() time.Time
 	OnProcessIDChanged func(oldID, newID string)
 	// DeviceProbe re-probes the host GPUs on a background cadence. Nil disables
@@ -326,6 +329,9 @@ type TaskWorker struct {
 	cancelRun           context.CancelFunc
 	stopCh              chan struct{}
 	stopping            bool
+	draining            bool
+	drainedCh           chan struct{}
+	drainedOnce         sync.Once
 	stopOnce            sync.Once
 	closeExecOnce       sync.Once
 	llmProxy            *llmproxy.Manager
@@ -338,4 +344,16 @@ type TaskWorker struct {
 	estopAck            emergencyStopAckCache
 	oneShotSeq          uint64
 	oneShots            map[uint64]context.CancelFunc
+	// registrationInFlight counts registry registrations admitted before drain.
+	// registrationIdle is closed once the count returns to zero so graceful
+	// shutdown can coordinate an already-admitted registration before it
+	// publishes drain events. Both are guarded by mu.
+	registrationInFlight int
+	registrationIdle     chan struct{}
+}
+
+// WorkerShutdownPublisher publishes graceful-shutdown lifecycle events to the
+// nib.worker.shutdown PubSub topic. It is optional; nil disables publishing.
+type WorkerShutdownPublisher interface {
+	PublishShutdownEvent(ctx context.Context, event registry.WorkerShutdownEvent) error
 }

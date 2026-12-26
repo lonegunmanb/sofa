@@ -152,6 +152,28 @@ func (h *WSHub) Close() {
 	}
 }
 
+// PublishShutdownEvent fans one accepted worker shutdown lifecycle event out to WS clients.
+// It is best-effort and never blocks the PubSub ACK path.
+func (h *WSHub) PublishShutdownEvent(topic string, event registry.WorkerShutdownEvent) {
+	if h == nil {
+		return
+	}
+	raw, err := json.Marshal(event)
+	if err != nil {
+		return
+	}
+	ts := event.Timestamp
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	h.Publish(WSEvent{
+		Topic:     topic,
+		Type:      event.Kind,
+		Timestamp: ts.UTC(),
+		Payload:   json.RawMessage(raw),
+	})
+}
+
 // HandleWorkerLifecycle fans one sofa.worker.events payload out to WS clients.
 func (h *WSHub) HandleWorkerLifecycle(topic string, rawData []byte) error {
 	trimmed := strings.TrimSpace(string(rawData))

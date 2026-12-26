@@ -77,9 +77,10 @@ const (
 
 // Probe verdicts.
 const (
-	ProbeHealed Verdict = "healed"
-	ProbeFailed Verdict = "failed"
-	ProbeStale  Verdict = "stale"
+	ProbeArchived Verdict = "archived"
+	ProbeHealed   Verdict = "healed"
+	ProbeFailed   Verdict = "failed"
+	ProbeStale    Verdict = "stale"
 )
 
 // UpdateTaints verdicts.
@@ -91,8 +92,9 @@ const (
 
 // Sweep verdicts.
 const (
-	SweepApplied Verdict = "applied"
-	SweepSkipped Verdict = "skipped"
+	SweepArchived Verdict = "archived"
+	SweepApplied  Verdict = "applied"
+	SweepSkipped  Verdict = "skipped"
 )
 
 // State is the persisted registry domain: every booking is derivable from it,
@@ -139,6 +141,10 @@ type State struct {
 	EmergencyStop           bool   `json:"emergency_stop,omitempty"`
 	EmergencyStopReason     string `json:"emergency_stop_reason,omitempty"`
 	EmergencyStopGeneration uint64 `json:"emergency_stop_generation,omitempty"`
+	// AutoResumeBlocked latches the control-plane SystemPause auto-resume
+	// fence so the evacuation coordinator denies automatic recovery while set.
+	// It is pure domain state and never enters RegistryCtrl or the TLA+ model.
+	AutoResumeBlocked bool `json:"auto_resume_blocked,omitempty"`
 }
 
 // NewState returns an empty registry domain.
@@ -173,6 +179,7 @@ func (s State) Clone() State {
 		EmergencyStop:           s.EmergencyStop,
 		EmergencyStopReason:     s.EmergencyStopReason,
 		EmergencyStopGeneration: s.EmergencyStopGeneration,
+		AutoResumeBlocked:       s.AutoResumeBlocked,
 	}
 	for id, proc := range s.Processes {
 		proc.Attributes = cloneAttributes(proc.Attributes)

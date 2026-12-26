@@ -146,6 +146,9 @@ echo "Running the formal TLC test suite"
 if [ "${force}" = "1" ]; then
   export SOFA_TLA_FORCE=1
 fi
-go test -tags formal ./internal/specgen/... -run TestFormal -count=1 -v -timeout 180m
-go test -tags formal ./nib/specgen/... -run TestFormal -count=1 -v -timeout 180m
-go test -tags formal ./verification/tla/... -run TestFormal -count=1 -v -timeout 180m
+# Cap parallel TLC invocations: each formal test may spawn a multi-worker JVM
+# (up to 4 GiB heap), and running them all at once thrashes the host and trips
+# the fixed per-test TLC timeouts.
+go test -tags formal -parallel 2 ./internal/specgen/... -run TestFormal -count=1 -v -timeout 180m
+go test -tags formal -parallel 2 ./nib/specgen/... -run TestFormal -count=1 -v -timeout 180m
+go test -tags formal -parallel 2 ./verification/tla/... -run TestFormal -count=1 -v -timeout 180m

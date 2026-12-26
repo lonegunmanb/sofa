@@ -108,6 +108,7 @@ func NewProcessRegistryActor(opts Options) *ProcessRegistryActor {
 		// A NoQueue short probe (or any turn that changed nothing) must not pay a
 		// StateStore round-trip: the runtime skips a byte-identical envelope.
 		SkipUnchangedSave: true,
+		BeforeSave:        projectWorkerBatch,
 		InvariantHook: func(ctrl RegistryCtrl, dom RegistryDomain) error {
 			if err := CheckInvariants(ctrl); err != nil {
 				return err

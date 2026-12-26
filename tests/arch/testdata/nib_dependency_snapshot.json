@@ -912,8 +912,12 @@
     "github.com/lonegunmanb/sofa/internal/session": {
       "imports": [
         "github.com/lonegunmanb/sofa/internal/git",
+        "github.com/lonegunmanb/sofa/nib/blob",
         "github.com/lonegunmanb/sofa/nib/harness/runtime",
-        "github.com/lonegunmanb/sofa/nib/session"
+        "github.com/lonegunmanb/sofa/nib/provider",
+        "github.com/lonegunmanb/sofa/nib/session",
+        "github.com/lonegunmanb/sofa/nib/session/gen/turngate/domain",
+        "github.com/lonegunmanb/sofa/nib/tool/runtime"
       ]
     },
     "github.com/lonegunmanb/sofa/internal/source": {
@@ -1069,6 +1073,7 @@
         "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/redact",
         "github.com/lonegunmanb/sofa/nib/sandbox/runtime",
+        "github.com/lonegunmanb/sofa/nib/sandbox/spec",
         "github.com/lonegunmanb/sofa/nib/session",
         "github.com/lonegunmanb/sofa/nib/spec",
         "github.com/lonegunmanb/sofa/nib/tool/runtime",
