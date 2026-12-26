@@ -164,13 +164,16 @@ RUN set -eux; \
     command -v deadcode
 
 # 10. Build custom golangci-lint with github.com/lonegunmanb/tmgocheck module plugin baked in
-#     so `golangci-lint run` executes tmgocheck rules directly without runtime plugin compilation.
-ARG TMGOCHECK_VERSION=bcbc7fc154181da193fce8796c7e7a1cca3b46be0394728573a6356099d3efb1
+#     and install standalone tmgocheck CLI so both `golangci-lint run` and `tmgocheck ./...` work directly.
+ARG TMGOCHECK_VERSION=bcfb7a3bb3709e6b9b67b1f2604e3508eccbad73b4ff43e7c45fd3e84a912220
 RUN set -eux; \
     gcl_ver="v$(golangci-lint --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)"; \
     mkdir -p /tmp/gcl-custom; \
     git clone https://github.com/lonegunmanb/tmgocheck.git /tmp/tmgocheck; \
     git -C /tmp/tmgocheck checkout "${TMGOCHECK_VERSION}"; \
+    (cd /tmp/tmgocheck && go build -o /go/bin/tmgocheck ./cmd/tmgocheck); \
+    chmod 0755 /go/bin/tmgocheck; \
+    ln -sf /go/bin/tmgocheck /usr/local/bin/tmgocheck; \
     printf 'version: %s\ndestination: /tmp/gcl-custom/bin\nname: golangci-lint\nplugins:\n  - module: github.com/lonegunmanb/tmgocheck\n    path: /tmp/tmgocheck\n' "${gcl_ver}" > /tmp/gcl-custom/.custom-gcl.yml; \
     cd /tmp/gcl-custom; \
     golangci-lint custom; \
@@ -179,7 +182,8 @@ RUN set -eux; \
     chmod 0755 /go/bin/golangci-lint; \
     ln -sf /go/bin/golangci-lint /usr/local/bin/golangci-lint; \
     rm -rf /tmp/gcl-custom /tmp/tmgocheck /root/.cache/go-build /go/pkg/mod; \
-    golangci-lint --version
+    golangci-lint --version; \
+    command -v tmgocheck
 
 # 11. Pre-bake pinned TLA+ v1.7.1 tla2tools.jar so local Java TLC verification works
 #     offline and on read-only checkouts without creating tools/tla/tla2tools.jar.

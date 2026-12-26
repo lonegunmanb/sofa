@@ -1120,6 +1120,7 @@ class AgyACPSession:
                 raw_input.get("server")
                 or raw_input.get("server_name")
                 or raw_input.get("serverName")
+                or raw_input.get("ServerName")
                 or ""
             )
             return srv == namespace and srv not in external

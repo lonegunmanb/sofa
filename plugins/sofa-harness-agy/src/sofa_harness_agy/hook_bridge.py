@@ -148,7 +148,7 @@ def _is_host_tool(name: str, args: dict[str, Any]) -> bool:
     if _is_external_mcp_tool(name, external):
         return False
     if name == "call_mcp_tool":
-        server = _first_str(args.get("server"), args.get("server_name"), args.get("serverName"))
+        server = _first_str(args.get("server"), args.get("server_name"), args.get("serverName"), args.get("ServerName"))
         return server == namespace and server not in external
     for prefix in (f"mcp__{namespace}__", f"mcp_{namespace}_"):
         if name.startswith(prefix):
