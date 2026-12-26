@@ -6,6 +6,7 @@ import (
 
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/zclconf/go-cty/cty"
 )
 
 // plannedSandboxWorker is one planned worker-like unit whose sandbox is known at Plan time.
@@ -13,6 +14,41 @@ type plannedSandboxWorker struct {
 	blockType string
 	name      string
 	config    workerspec.Config
+}
+
+// plannedWorkerMountBudgetOptions derives the dual-root budget dimensions from a planned worker
+// configuration: the number of distinct harnesses across its work, QC and duo-review expert roles
+// plus whether container nesting adds named volumes. LLM proxy sockets and resolved workspace or
+// proxy socket paths are runtime-only, so the planner leaves HasLLMProxy false and the resolved
+// path overrides empty; the budget then applies its documented default models.
+func (c *SofaConfig) plannedWorkerMountBudgetOptions(config workerspec.Config, sandbox sandboxspec.SandboxConfig) sandboxspec.DualRootMountBudgetOptions {
+	harnesses := make(map[string]struct{}, 4)
+	addHarness := func(value cty.Value) {
+		if address := workerspec.BlockAddress(value); address != "" {
+			harnesses[address] = struct{}{}
+		}
+	}
+	addHarness(config.Harness)
+	if config.QC != nil {
+		addHarness(config.QC.Harness)
+		arbitrator := config.QC.ArbitratorConfig
+		if arbitrator == nil && c != nil {
+			arbitrator, _ = c.LookupArbitrator(config.QC.ArbitratorAddr)
+		}
+		if arbitrator != nil && arbitrator.DuoReview != nil {
+			addHarness(arbitrator.DuoReview.Expert1.Harness)
+			addHarness(arbitrator.DuoReview.Expert2.Harness)
+		}
+	}
+	distinct := len(harnesses)
+	if distinct < 1 {
+		distinct = 1
+	}
+	return sandboxspec.DualRootMountBudgetOptions{
+		DistinctHarnesses:   distinct,
+		HasContainerNesting: sandbox.ContainerNesting != nil,
+		HasLLMProxy:         false,
+	}
 }
 
 // validateMountBudgets fails the plan when a nerdctl-backed sandbox would overflow containerd's

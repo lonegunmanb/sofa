@@ -313,17 +313,22 @@ func TestWatchdog_CompletionBeforeGraceExpiryIsNotCancelled(t *testing.T) {
 	const grace = 300 * time.Millisecond
 	exec := newCancelTestExecutor(t, 1)
 
+	aborted := make(chan struct{})
 	turn1Outcome := make(chan turnObservation, 1)
 	sess := &cancelFakeSession{
 		turn1: func(turnCtx context.Context) (runtime.TurnSummary, error) {
 			// Return late in the window, after Abort was attempted but before expiry.
-			time.Sleep(grace * 5 / 6)
+			<-aborted
+			time.Sleep(grace / 2)
 			summary := runtime.TurnSummary{TurnID: "turn-1", FinalContent: "finished before expiry"}
 			turn1Outcome <- turnObservation{summary: summary, ctxErr: turnCtx.Err()}
 			return summary, nil
 		},
-		turn2:   turnTwoSucceeds("recovered after boundary completion"),
-		abortFn: func(context.Context) error { return errors.New("abort rpc timeout") },
+		turn2: turnTwoSucceeds("recovered after boundary completion"),
+		abortFn: func(context.Context) error {
+			close(aborted)
+			return errors.New("abort rpc timeout")
+		},
 	}
 
 	summary, elapsed, err := runTurnWithTestGuard(t, context.Background(), exec, sess, "start", WatchdogTurnOptions{

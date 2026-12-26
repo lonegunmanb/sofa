@@ -26,7 +26,11 @@ import (
 
 func buildIssue121LoopbackPlugin(t *testing.T) string {
 	t.Helper()
-	outPath := filepath.Join(t.TempDir(), "loopback")
+	binName := "loopback"
+	if goruntime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	outPath := filepath.Join(t.TempDir(), binName)
 	cmd := exec.Command("go", "build", "-o", outPath, "github.com/lonegunmanb/sofa/nib/harness/runtime/testdata/loopbackplugin")
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "build loopback plugin: %s", string(out))

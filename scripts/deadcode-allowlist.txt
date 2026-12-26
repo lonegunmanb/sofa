@@ -93,6 +93,7 @@ internal/git/workspace_guard.go IsRemediableWorkspaceFailure # workspace failure
 internal/planner/defaults.go RootDefaults.ResolveDefaultHarness # root-defaults inspection helper used by planner tests and embedding shells
 internal/planner/defaults.go RootDefaults.ResolveDefaultModelProvider # root-defaults inspection helper used by planner tests and embedding shells
 internal/planner/defaults.go RootDefaults.ResolveDefaultSandbox # root-defaults inspection helper used by planner tests and embedding shells
+internal/planner/mount_budget.go SofaConfig.plannedWorkerMountBudgetOptions # Stage-16 dual-root planner budget option derivation helper wired by slices 274-276 and covered by planner tests
 internal/project/project.go Open # project open helper retained for embedding and project tests
 internal/project/state.go ReadOutputs # project outputs helper retained for embedding and project tests
 internal/project/state.go SaveOutputs # project outputs helper retained for embedding and project tests
@@ -365,6 +366,7 @@ nib/sandbox/runtime/capped_buffer.go EnsureCapturedStdioBuffer # nib substrate A
 nib/sandbox/runtime/devices.go ApplyHostDeviceVisibility # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/sandbox/runtime/devices.go HostDeviceVisibilityEnv # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/sandbox/runtime/devices.go NormalizeAllocatedDevices # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sandbox/runtime/spec.go ContainerHarnessSlotDir # Stage-16 dual-root deduplicated harness slot path helper wired by slices 274-276 and covered by runtime tests
 nib/sandbox/runtime/test_seams.go IsolatedNestingBackingImagePath # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/sandbox/runtime/test_seams.go NodeContainerBlockingScriptBody # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/sandbox/runtime/test_seams.go NodeReapScript # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
@@ -436,5 +438,4 @@ internal/worker/runner/worker_runner.go formatQCNegotiationReworkPrompt # QC rew
 internal/worker/runner/worker_runner.go formatQCRevisePrompt # QC revise prompt formatter retained for worker runner tests
 internal/worker/runner/worker_runner.go formatRecoveredQCPrompt # recovered QC prompt formatter retained for worker runner tests
 internal/worker/runner/worker_runner.go buildQCPrompt # QC prompt builder retained for worker runner tests
-nib/sandbox/spec/mount_budget.go NerdctlNamedVolumeMountPath # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/worker/worker.go TaskWorker.isDraining # drain-state accessor retained for worker tests and draining diagnostics

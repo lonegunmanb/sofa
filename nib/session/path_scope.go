@@ -9,10 +9,13 @@ import (
 )
 
 const (
-	qcDefaultWorkspaceRoot     = "/workspace"
-	qcDefaultArtifactsRoot     = "/.sofa/artifacts"
-	qcRelativeArtifactsPrefix  = ".sofa/artifacts/"
-	qcRelativeArtifactsDirName = ".sofa/artifacts"
+	qcDefaultWorkspaceRoot              = "/workspace"
+	qcDefaultArtifactsRoot              = "/.sofa/artifacts"
+	qcCanonicalArtifactsRoot            = "/.sofa/rw/artifacts"
+	qcRelativeArtifactsPrefix           = ".sofa/artifacts/"
+	qcRelativeArtifactsDirName          = ".sofa/artifacts"
+	qcRelativeCanonicalArtifactsPrefix  = ".sofa/rw/artifacts/"
+	qcRelativeCanonicalArtifactsDirName = ".sofa/rw/artifacts"
 
 	// QCCanonicalArtifactsTarget is the root-independent canonical repair target recorded for
 	// QC issues whose reported path resolves under the declared artifacts root.
@@ -33,7 +36,8 @@ var (
 
 // PathScopeRoots identifies the absolute workspace and artifacts roots reported QC paths may
 // reference. Empty fields fall back to the standard container mount roots (/workspace and
-// /.sofa/artifacts), which are always recognized.
+// /.sofa/artifacts); the canonical dual-root artifacts root (/.sofa/rw/artifacts) is always
+// recognized.
 type PathScopeRoots struct {
 	WorkspaceRoot string
 	ArtifactsRoot string
@@ -41,9 +45,11 @@ type PathScopeRoots struct {
 
 // ResolveQCPathScope maps a reported QC issue path (optionally carrying a :line suffix) into a
 // workspace-relative path or an artifact indicator. Relative artifact paths under
-// `.sofa/artifacts/` and absolute paths under the configured or standard workspace/artifact
-// roots are accepted; absolute paths outside those roots report ok=false so they stay out of
-// scope.
+// `.sofa/artifacts/` or `.sofa/rw/artifacts/` and absolute paths under the configured or standard
+// workspace/artifact roots (including the canonical `/.sofa/rw/artifacts` root) are accepted.
+// Explicit absolute workspace paths under `.sofa/rw/artifacts` remain workspace paths; only the
+// legacy `.sofa/artifacts` spelling keeps its historical compatibility classification under a
+// workspace root. Absolute paths outside those roots report ok=false so they stay out of scope.
 func ResolveQCPathScope(rawPath string, roots PathScopeRoots) (relPath string, artifact bool, ok bool) {
 	trimmed := TrimPathLineSuffix(rawPath)
 	if trimmed == "" {
@@ -52,7 +58,8 @@ func ResolveQCPathScope(rawPath string, roots PathScopeRoots) (relPath string, a
 	normalized := strings.ReplaceAll(trimmed, "\\", "/")
 	if isAbsoluteQCPath(normalized) {
 		cleaned := path.Clean(normalized)
-		if isQCAbsoluteUnderAnyRoot(cleaned, roots.ArtifactsRoot, qcDefaultArtifactsRoot) {
+		if isQCAbsoluteUnderAnyRoot(cleaned, roots.ArtifactsRoot, qcDefaultArtifactsRoot) ||
+			isQCAbsoluteUnderAnyRoot(cleaned, "", qcCanonicalArtifactsRoot) {
 			return "", true, true
 		}
 		for _, root := range qcRootCandidates(roots.WorkspaceRoot, qcDefaultWorkspaceRoot) {
@@ -60,7 +67,7 @@ func ResolveQCPathScope(rawPath string, roots PathScopeRoots) (relPath string, a
 			if !matched {
 				continue
 			}
-			if isQCRelativeArtifactPath(rel) {
+			if isQCRelativeLegacyArtifactPath(rel) {
 				return "", true, true
 			}
 			return rel, false, true
@@ -137,8 +144,19 @@ func qcRelativeUnderRoot(p, root string) (string, bool) {
 }
 
 func isQCRelativeArtifactPath(rel string) bool {
+	return isQCRelativeLegacyArtifactPath(rel) || isQCRelativeCanonicalArtifactPath(rel)
+}
+
+func isQCRelativeLegacyArtifactPath(rel string) bool {
 	cleaned := cleanRelPath(rel)
-	return cleaned == qcRelativeArtifactsDirName || strings.HasPrefix(cleaned, qcRelativeArtifactsPrefix)
+	return cleaned == qcRelativeArtifactsDirName ||
+		strings.HasPrefix(cleaned, qcRelativeArtifactsPrefix)
+}
+
+func isQCRelativeCanonicalArtifactPath(rel string) bool {
+	cleaned := cleanRelPath(rel)
+	return cleaned == qcRelativeCanonicalArtifactsDirName ||
+		strings.HasPrefix(cleaned, qcRelativeCanonicalArtifactsPrefix)
 }
 
 // WritablePathsUnrestricted reports whether the configured writable_paths allowlist

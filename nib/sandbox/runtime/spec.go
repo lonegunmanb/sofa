@@ -52,6 +52,24 @@ const (
 	ContainerSkillsDir       = "/.sofa/skills"
 	ContainerToolsDir        = "/.sofa/tools"
 	ContainerSessionStoreDir = "/.sofa/session-store"
+	// ContainerSofaRORoot and ContainerSofaRWRoot are the two dual security-domain roots of the
+	// shared node container. Read-only runtime inputs live under /.sofa/ro and writable state
+	// lives under /.sofa/rw; the legacy /.sofa/* constants above remain unchanged for compatibility.
+	ContainerSofaRORoot = "/.sofa/ro"
+	ContainerSofaRWRoot = "/.sofa/rw"
+	// Canonical read-only subtree paths under ContainerSofaRORoot.
+	ContainerROBundleDir        = ContainerSofaRORoot + "/bundle"
+	ContainerROImportsDir       = ContainerSofaRORoot + "/imports"
+	ContainerROSkillsDir        = ContainerSofaRORoot + "/skills"
+	ContainerROToolsDir         = ContainerSofaRORoot + "/tools"
+	ContainerROPreviousEpochDir = ContainerSofaRORoot + "/prev_epoch"
+	ContainerROEngineTLSDir     = ContainerSofaRORoot + "/engine-tls"
+	// Canonical writable subtree paths under ContainerSofaRWRoot.
+	ContainerRWArtifactsDir    = ContainerSofaRWRoot + "/artifacts"
+	ContainerRWQCReprosDir     = ContainerSofaRWRoot + "/qc-repros"
+	ContainerRWSessionStoreDir = ContainerSofaRWRoot + "/session-store"
+	ContainerRWToolIPCDir      = ContainerSofaRWRoot + "/tool-ipc"
+	ContainerRWPluginDir       = ContainerSofaRWRoot + "/plugin"
 	// ContainerToolIPCDir is the workspace-external root of the out-of-band tool result channel.
 	// It is mounted writable but never part of the workspace, so a tool can hand a structured
 	// result back without it ever entering a commit or a QC diff.
@@ -74,6 +92,11 @@ const (
 	// GatekeeperResultOutputLimit bounds the trailing output captured for a passed gatekeeper.
 	GatekeeperResultOutputLimit = 8 << 10
 )
+
+// ContainerHarnessSlotDir returns the deduplicated read-only harness mount path for slot index.
+func ContainerHarnessSlotDir(index int) string {
+	return ContainerHarnessDir + "/h" + strconv.Itoa(index)
+}
 
 // NodeContainerBlockingScript is the long-lived PID 1 of a node container: it traps
 // TERM/INT so a runtime stop/remove returns promptly, and otherwise sleeps forever.

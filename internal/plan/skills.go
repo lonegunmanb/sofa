@@ -524,13 +524,15 @@ func (n *skillNormalizer) classifyAndCollectSkillDir(
 
 func classifyContainerSkillPath(slash, nodeAddr, raw string) (string, bool, error) {
 	isContainer := slash == "/workspace" || strings.HasPrefix(slash, "/workspace/") ||
-		slash == "/.sofa/imports" || strings.HasPrefix(slash, "/.sofa/imports/")
+		slash == "/.sofa/imports" || strings.HasPrefix(slash, "/.sofa/imports/") ||
+		slash == "/.sofa/ro/imports" || strings.HasPrefix(slash, "/.sofa/ro/imports/")
 	if !isContainer {
 		return "", false, nil
 	}
 	cleaned := path.Clean(slash)
 	if cleaned != "/workspace" && !strings.HasPrefix(cleaned, "/workspace/") &&
-		cleaned != "/.sofa/imports" && !strings.HasPrefix(cleaned, "/.sofa/imports/") {
+		cleaned != "/.sofa/imports" && !strings.HasPrefix(cleaned, "/.sofa/imports/") &&
+		cleaned != "/.sofa/ro/imports" && !strings.HasPrefix(cleaned, "/.sofa/ro/imports/") {
 		return "", true, fmt.Errorf("%s skill_directories entry %q escapes container path", nodeAddr, raw)
 	}
 	return raw, true, nil
