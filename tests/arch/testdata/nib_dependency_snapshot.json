@@ -361,6 +361,13 @@
         "github.com/lonegunmanb/sofa/nib/model"
       ]
     },
+    "github.com/lonegunmanb/sofa/nib/worker/executor/container": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/blob",
+        "github.com/lonegunmanb/sofa/nib/model",
+        "github.com/lonegunmanb/sofa/nib/worker/executor"
+      ]
+    },
     "github.com/lonegunmanb/sofa/nib/worker/executor/grpccontrol": {
       "imports": []
     },

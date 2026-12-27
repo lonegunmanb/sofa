@@ -387,3 +387,13 @@ func TestNewTaskWorkerInjectsNamespaceSecretPolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildWorkerExecutorsRegistersContainer(t *testing.T) {
+	t.Setenv(envWorkerExecutorPlugins, "")
+	registry, err := buildWorkerExecutors(t.Context(), newWorkerCommand(), workerConfig{}, &workerPrepared{})
+	require.NoError(t, err)
+	require.NotNil(t, registry)
+	require.Contains(t, registry.SupportedExecutors(), checkpointfailover.DemoExecutorName)
+
+	require.Contains(t, registry.SupportedExecutors(), "sandbox.container")
+}
