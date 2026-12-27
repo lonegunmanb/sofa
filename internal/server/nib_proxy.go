@@ -37,6 +37,12 @@ type NibClient interface {
 	GetTask(ctx context.Context, taskID string, generation uint64) (*task.GetTaskResp, error)
 }
 
+// NibInteractClient is the optional side-channel extension to NibClient.
+type NibInteractClient interface {
+	InteractTask(ctx context.Context, taskID string, req *nibclient.InteractTaskRequest) (*nibclient.InteractTaskResponse, error)
+	InteractTaskStream(ctx context.Context, taskID string, req *nibclient.InteractTaskRequest, onEvent func(nibclient.InteractEvent) error) error
+}
+
 // NewNibClient builds the standard nib HTTP client used by both the embedded
 // --dev work plane and an external --nib-endpoint cluster.
 func NewNibClient(baseURL, token string) NibClient {
