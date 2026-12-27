@@ -198,13 +198,17 @@ func (h *WSHub) HandleWorkerLifecycle(topic string, rawData []byte) error {
 }
 
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
-	q, ok := parseRequestQuery(w, r)
-	if !ok {
-		return
-	}
-	subprotocols, ok := s.websocketSubprotocols(r)
+	principal, subprotocols, ok := s.authenticateWebSocket(r)
 	if !ok {
 		writeAPIError(w, http.StatusUnauthorized, "UNAUTHORIZED", "unauthorized")
+		return
+	}
+	if !principal.IsWildcard() {
+		writeAPIError(w, http.StatusForbidden, "FORBIDDEN_NAMESPACE", "namespace-scoped WebSocket streaming is not yet available")
+		return
+	}
+	q, ok := parseRequestQuery(w, r)
+	if !ok {
 		return
 	}
 	connCtx, cancel := context.WithCancel(r.Context())
@@ -227,18 +231,29 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	writeWebSocketLoop(conn, connCtx, ch)
 }
 
-func (s *Server) websocketSubprotocols(r *http.Request) ([]string, bool) {
-	var subprotocols []string
+func (s *Server) authenticateWebSocket(r *http.Request) (*AuthPrincipal, []string, bool) {
+	if s == nil || s.auth == nil {
+		return nil, nil, false
+	}
 	tok, offerSofaV1, hasToken := extractWebSocketAuth(r)
-	if s.cfg.APIToken != "" {
-		if !hasToken || !constantTimeEqual(tok, s.cfg.APIToken) {
-			return nil, false
+	var principal *AuthPrincipal
+	if s.auth.tokenlessDev {
+		principal = s.auth.devPrincipal()
+	} else {
+		if !hasToken {
+			return nil, nil, false
+		}
+		var ok bool
+		principal, ok = s.auth.authenticateToken(tok)
+		if !ok {
+			return nil, nil, false
 		}
 	}
+	var subprotocols []string
 	if offerSofaV1 {
 		subprotocols = []string{WebSocketSubprotocol}
 	}
-	return subprotocols, true
+	return principal, subprotocols, true
 }
 
 func drainWebSocket(conn *websocket.Conn, ctx context.Context, cancel context.CancelFunc) {

@@ -115,10 +115,12 @@ func (s *blobCapabilitySigner) verify(token string) (blobCapability, error) {
 
 func (s *Server) handleBlobPath(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == blobPresignPath && r.Method == http.MethodPost {
-		if !s.authorizeBearer(r) {
+		principal, ok := s.authenticateBearer(r)
+		if !ok {
 			writeAPIError(w, http.StatusUnauthorized, "UNAUTHORIZED", "unauthorized")
 			return
 		}
+		r = r.WithContext(withAuthPrincipal(r.Context(), principal))
 		s.handlePresignBlob(w, r)
 		return
 	}
@@ -136,6 +138,9 @@ func (s *Server) handlePresignBlob(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := normalizePresignRequest(&req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "INVALID_BLOB_REQUEST", err.Error())
+		return
+	}
+	if req.Method == http.MethodPut && !s.requireMutateRole(w, r) {
 		return
 	}
 	ttl := s.resolveBlobPresignTTL(req.TTL)

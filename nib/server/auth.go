@@ -32,7 +32,15 @@ var (
 // ValidateListenSecurity enforces that tokenless mode is restricted to dev mode
 // on loopback and that the internal Dapr callback listener is loopback-only.
 func ValidateListenSecurity(publicAddr, internalAddr, apiToken string, devMode bool) error {
-	if strings.TrimSpace(apiToken) == "" {
+	return ValidateListenSecurityWithPrincipals(publicAddr, internalAddr, apiToken, 0, devMode)
+}
+
+// ValidateListenSecurityWithPrincipals validates listen addresses with optional
+// bearer principals. Any configured API token or principal satisfies the
+// public listener authentication requirement; the internal callback listener
+// must always remain loopback-only.
+func ValidateListenSecurityWithPrincipals(publicAddr, internalAddr, apiToken string, principalCount int, devMode bool) error {
+	if strings.TrimSpace(apiToken) == "" && principalCount <= 0 {
 		if !devMode || !isLoopbackListenAddr(publicAddr) {
 			return fmt.Errorf("%w: public_addr=%q dev_mode=%v", ErrInsecureListenAddr, publicAddr, devMode)
 		}
@@ -41,12 +49,6 @@ func ValidateListenSecurity(publicAddr, internalAddr, apiToken string, devMode b
 		return fmt.Errorf("nib server: internal dapr callback addr %q must be a loopback IP (127.0.0.1 or ::1)", internalAddr)
 	}
 	return nil
-}
-
-// ValidateListenSecurityWithPrincipals validates listen addresses with optional
-// bearer principals. Multi-principal validation is pending.
-func ValidateListenSecurityWithPrincipals(publicAddr, internalAddr, apiToken string, principalCount int, devMode bool) error {
-	return ValidateListenSecurity(publicAddr, internalAddr, apiToken, devMode)
 }
 
 func isLoopbackListenAddr(addr string) bool {
@@ -120,17 +122,15 @@ func decodeBase64URLToken(encoded string) (string, error) {
 	return string(raw), nil
 }
 
-func bearerAuthMiddleware(apiToken string) func(http.Handler) http.Handler {
+func bearerAuthMiddleware(registry *authRegistry) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if apiToken != "" {
-				tok, ok := extractBearerToken(r)
-				if !ok || !constantTimeEqual(tok, apiToken) {
-					writeAPIError(w, http.StatusUnauthorized, "UNAUTHORIZED", "unauthorized")
-					return
-				}
+			principal, ok := registry.authenticateRequest(r)
+			if !ok {
+				writeAPIError(w, http.StatusUnauthorized, "UNAUTHORIZED", "unauthorized")
+				return
 			}
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(w, r.WithContext(withAuthPrincipal(r.Context(), principal)))
 		})
 	}
 }

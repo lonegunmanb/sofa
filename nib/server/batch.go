@@ -31,6 +31,9 @@ type validatedBatch struct {
 }
 
 func (s *Server) handleSubmitTasks(w http.ResponseWriter, r *http.Request) {
+	if !s.requireMutateRole(w, r) {
+		return
+	}
 	if !s.requireTaskClient(w) {
 		return
 	}
@@ -49,6 +52,9 @@ func (s *Server) handleSubmitTasks(w http.ResponseWriter, r *http.Request) {
 	batch, err := s.validateBatchRequest(&req)
 	if err != nil {
 		writeBatchError(w, err)
+		return
+	}
+	if !s.requireNamespace(w, r, batch.namespace) {
 		return
 	}
 	known, err := s.resolveKnownUpstreams(r.Context(), batch)

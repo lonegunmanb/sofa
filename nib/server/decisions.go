@@ -131,6 +131,19 @@ func filterDecisions(items []client.Decision, filter client.DecisionFilter) []cl
 	return out
 }
 
+func filterDecisionsForPrincipal(items []client.Decision, principal *AuthPrincipal) []client.Decision {
+	if principal == nil {
+		return nil
+	}
+	out := make([]client.Decision, 0, len(items))
+	for _, item := range items {
+		if principal.AllowsNamespace(item.OwnerRef.Namespace) {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
 func matchesDecisionFilter(item client.Decision, filter client.DecisionFilter) bool {
 	if filter.OwnerNamespace != "" && item.OwnerRef.Namespace != filter.OwnerNamespace {
 		return false

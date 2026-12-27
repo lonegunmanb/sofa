@@ -47,8 +47,6 @@ func TestLoadAuthPrincipalsFile(t *testing.T) {
 			if err != nil {
 				require.Empty(t, principals, "failed loading must not return partial credentials")
 			}
-			// PENDING_IMPL: decode the complete file without changing fields and accept the exact size limit.
-			t.Skip("pending implementation in next worker")
 			require.NoError(t, err)
 			require.Len(t, principals, 2)
 			require.Equal(t, "first", principals[0].ID)
@@ -80,10 +78,64 @@ func TestLoadAuthPrincipalsFileRejectsInvalidInput(t *testing.T) {
 			if err != nil {
 				require.Empty(t, principals, "failed loading must not return partial credentials")
 			}
-			// PENDING_IMPL: invalid explicit config fails closed without exposing token text.
-			t.Skip("pending implementation in next worker")
 			require.Error(t, err)
 			require.Empty(t, principals)
+		})
+	}
+}
+
+func TestAuthPrincipalsFileErrorsDoNotEchoCredentials(t *testing.T) {
+	const fixtureCredential = "fixture-secret-credential-291a"
+	for _, tc := range []struct{ name, content string }{
+		{"credential as unknown member name", `[{"id":"first","token":"` + fixtureCredential + `","role":"controller","namespaces":["team-a"],"` + fixtureCredential + `":true}]`},
+		{"credential as invalid role", `[{"id":"first","token":"` + fixtureCredential + `","role":"` + fixtureCredential + `","namespaces":["team-a"]}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeAuthPrincipalFixture(t, tc.content)
+			principals, err := loadAuthPrincipalsFile(path)
+			require.Error(t, err)
+			require.Empty(t, principals)
+			require.False(t, strings.Contains(err.Error(), fixtureCredential), "load error exposed a credential")
+			require.NotContains(t, err.Error(), `unknown field "`, "unknown field errors must not quote member names")
+			root := t.TempDir()
+			blocked := filepath.Join(root, "blocked-blob-dir")
+			require.NoError(t, os.WriteFile(blocked, nil, 0o600))
+			var stdout, stderr bytes.Buffer
+			cmd := newServerCommand()
+			cmd.SetArgs([]string{"--state-dir", filepath.Join(root, "state"), "--blob-dir", blocked, "--auth-principals-file", path})
+			cmd.SetOut(&stdout)
+			cmd.SetErr(&stderr)
+			cmdErr := cmd.ExecuteContext(t.Context())
+			require.Error(t, cmdErr)
+			require.False(t, strings.Contains(cmdErr.Error()+stderr.String()+stdout.String(), fixtureCredential), "CLI output exposed a credential")
+		})
+	}
+}
+
+func TestServerCommandCombinedAuthValidationBeforeBlobStore(t *testing.T) {
+	const legacyToken = "fixture-legacy-combined-291a"
+	for _, tc := range []struct{ name, contents string }{
+		{"duplicate legacy token", `[{"id":"first","token":"` + legacyToken + `","role":"controller","namespaces":["team-a"]}]`},
+		{"reserved synthetic id", `[{"id":"legacy-api-token","token":"` + authFileFixtureToken + `","role":"admin","namespaces":["*"]}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeAuthPrincipalFixture(t, tc.contents)
+			root := t.TempDir()
+			blocked := filepath.Join(root, "blocked-blob-dir")
+			require.NoError(t, os.WriteFile(blocked, nil, 0o600))
+			var stdout, stderr bytes.Buffer
+			cmd := newServerCommand()
+			cmd.SetArgs([]string{
+				"--state-dir", filepath.Join(root, "state"), "--blob-dir", blocked,
+				"--api-token", legacyToken, "--auth-principals-file", path,
+			})
+			cmd.SetOut(&stdout)
+			cmd.SetErr(&stderr)
+			err := cmd.ExecuteContext(t.Context())
+			requireAuthFileRedacted(t, err, stdout.String()+stderr.String())
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), legacyToken, "auth validation error exposed the legacy token")
+			require.NotContains(t, err.Error(), "initialize BlobStore", "combined validation must precede BlobStore setup")
 		})
 	}
 }
@@ -122,8 +174,6 @@ func TestServerCommandAuthPrincipalsFileWiring(t *testing.T) {
 			cmd.SetErr(&stderr)
 			err := cmd.ExecuteContext(t.Context())
 			requireAuthFileRedacted(t, err, stdout.String()+stderr.String())
-			// PENDING_IMPL: flag/env are wired and file validation happens before BlobStore initialization.
-			t.Skip("pending implementation in next worker")
 			require.Error(t, err)
 			require.NotContains(t, err.Error(), "unknown flag")
 			if tc.wantLoaded {
@@ -182,10 +232,6 @@ func TestServerCommandAuthPrincipalsReachPublicHandler(t *testing.T) {
 			}
 			statuses, err := authCommandDecisionStatuses(t, args, tokens)
 			requireAuthFileRedacted(t, err, "")
-			if source != "legacy control" {
-				// PENDING_IMPL: both principals from each CLI source authenticate on the real listener.
-				t.Skip("pending implementation in next worker")
-			}
 			require.NoError(t, err)
 			want := []int{http.StatusOK, http.StatusUnauthorized, http.StatusUnauthorized}
 			if source != "legacy control" {

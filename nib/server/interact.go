@@ -20,6 +20,9 @@ import (
 const maxInteractRequestBodyBytes = 1 << 20
 
 func (s *Server) handleInteractTask(w http.ResponseWriter, r *http.Request) {
+	if !s.requireMutateRole(w, r) {
+		return
+	}
 	if !s.requireTaskClient(w) {
 		return
 	}
@@ -113,6 +116,9 @@ func (s *Server) lookupInteractTask(
 	}
 	if lookup == nil || !lookup.Found {
 		writeAPIError(w, http.StatusNotFound, "TASK_NOT_FOUND", "task not found")
+		return nil, false
+	}
+	if !s.requireNamespace(w, r, lookup.Spec.Owner.Namespace) {
 		return nil, false
 	}
 	if lookup.Status != model.TaskStatusRunning || lookup.AppID == "" || lookup.LeaseID == "" ||

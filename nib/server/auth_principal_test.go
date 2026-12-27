@@ -1,14 +1,18 @@
 package server_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -92,8 +96,6 @@ func assertPrincipalStartup(t *testing.T, legacy string, principals []server.Aut
 	t.Helper()
 	srv, err := server.New(server.Config{DevMode: true, APIToken: legacy, AuthPrincipals: principals})
 	require.Equal(t, err == nil, srv != nil, "constructor must return either a server or an error")
-	// PENDING_IMPL: startup validates all principal fields and collisions.
-	t.Skip("pending implementation in next worker")
 	if wantErr {
 		require.Error(t, err)
 		require.Nil(t, srv)
@@ -126,8 +128,6 @@ func TestValidateListenSecurityWithPrincipals(t *testing.T) {
 				require.Equal(t, tc.allowed, err == nil, "principal-aware validator must preserve legacy behavior")
 				return
 			}
-			// PENDING_IMPL: configured principals satisfy the public listener auth requirement.
-			t.Skip("pending implementation in next worker")
 			if tc.allowed {
 				require.NoError(t, err)
 			} else {
@@ -143,8 +143,6 @@ func TestServerNewAcceptsPrincipalOnlyOutsideDevMode(t *testing.T) {
 		AuthPrincipals: []server.AuthPrincipal{principalFixture(server.RoleController, principalHome)},
 	})
 	require.Equal(t, err == nil, srv != nil, "constructor must return either a server or an error")
-	// PENDING_IMPL: server construction uses the principal-aware listener validation.
-	t.Skip("pending implementation in next worker")
 	require.NoError(t, err)
 	require.NotNil(t, srv)
 }
@@ -187,10 +185,6 @@ func TestAuthPrincipalHelpers(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got := [4]bool{tc.p.AllowsNamespace(tc.ns), tc.p.IsWildcard(), tc.p.CanMutate(), tc.p.IsAdmin()}
 			want := [4]bool{tc.allows, tc.wildcard, tc.mutates, tc.admin}
-			if tc.p != nil {
-				// PENDING_IMPL: non-nil principals report effective roles and exact namespace matches.
-				t.Skip("pending implementation in next worker")
-			}
 			require.Equal(t, want, got)
 		})
 	}
@@ -213,10 +207,6 @@ func TestAuthPrincipalDevModeStillRequiresBearer(t *testing.T) {
 			invalid := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, singlePath, "unregistered-fixture", req, nil)
 			beforeValid := len(tasks.submits)
 			valid := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, singlePath, tc.token, req, nil)
-			if len(tc.principals) != 0 {
-				// PENDING_IMPL: principal-only configuration disables tokenless dev mode.
-				t.Skip("pending implementation in next worker")
-			}
 			requirePrincipalError(t, missing, http.StatusUnauthorized, "UNAUTHORIZED")
 			requirePrincipalError(t, invalid, http.StatusUnauthorized, "UNAUTHORIZED")
 			require.Zero(t, beforeValid)
@@ -362,8 +352,6 @@ func TestAuthPrincipalReadOnlyRejectsMutations(t *testing.T) {
 			srv := newTestServer(t, f.cfg)
 			rec := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, tc.path, principalToken, tc.body, nil)
 			requirePrincipalResponseRedacted(t, rec)
-			// PENDING_IMPL: even a wildcard reader cannot mutate, before any backend writes.
-			t.Skip("pending implementation in next worker")
 			requirePrincipalError(t, rec, http.StatusForbidden, "FORBIDDEN_ROLE")
 			require.Empty(t, f.tasks.gets, "role check must precede task lookups")
 			require.Zero(t, f.decisions.gets, "role check must precede decision lookups")
@@ -391,8 +379,6 @@ func TestAuthPrincipalReadOnlyPresignNormalizesBeforeAuthz(t *testing.T) {
 			req := client.PresignBlobRequest{Key: "fixture/data", Method: tc.method, SHA256: sha256Hex([]byte("data")), SizeBytes: 4}
 			rec := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, "/api/v1/blobs/presign", principalToken, req, nil)
 			requirePrincipalResponseRedacted(t, rec)
-			// PENDING_IMPL: PUT needs a write role after request normalization.
-			t.Skip("pending implementation in next worker")
 			require.Empty(t, store.putCalls)
 			if tc.status == http.StatusOK {
 				require.Equal(t, http.StatusOK, rec.Code)
@@ -447,8 +433,6 @@ func testPrincipalSubmitNamespace(t *testing.T) {
 			srv := newTestServer(t, f.cfg)
 			rec := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, tc.path, principalToken, tc.body, nil)
 			requirePrincipalResponseRedacted(t, rec)
-			// PENDING_IMPL: forbidden submissions do not inspect upstreams or publish state.
-			t.Skip("pending implementation in next worker")
 			requirePrincipalError(t, rec, http.StatusForbidden, "FORBIDDEN_NAMESPACE")
 			require.Empty(t, f.tasks.gets, "upstream GetTask must not run")
 			f.requireNoWrites(t)
@@ -484,8 +468,6 @@ func testPrincipalGetNamespace(t *testing.T) {
 			require.NotZero(t, readsAfterStep, "the task fixture must serve at least the HTTP lookup")
 			requirePrincipalResponseRedacted(t, rec)
 			requirePrincipalResponseRedacted(t, allowed)
-			// PENDING_IMPL: authorize the authoritative namespace before validating or tracking the task.
-			t.Skip("pending implementation in next worker")
 			requirePrincipalError(t, rec, http.StatusForbidden, "FORBIDDEN_NAMESPACE")
 			require.Equal(t, 1, readsAfterStep, "only the HTTP lookup may reach GetTask")
 			if invalidSecret {
@@ -526,8 +508,6 @@ func testPrincipalControlNamespace(t *testing.T) {
 			srv := newTestServer(t, f.cfg)
 			rec := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, principalTaskPath+"/"+tc.suffix, principalToken, tc.body, nil)
 			requirePrincipalResponseRedacted(t, rec)
-			// PENDING_IMPL: authoritative task namespace is checked before status, replay or forwarding.
-			t.Skip("pending implementation in next worker")
 			requirePrincipalError(t, rec, http.StatusForbidden, "FORBIDDEN_NAMESPACE")
 			require.Len(t, f.tasks.gets, 1)
 			require.Equal(t, "fixture-task", f.tasks.gets[0].TaskID)
@@ -563,8 +543,6 @@ func testPrincipalMissingSnapshot(t *testing.T) {
 			scoped := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, path, principalToken, nil, nil)
 			requirePrincipalResponseRedacted(t, scoped)
 			t.Logf("task lookups before scoped request: %d", reads)
-			// PENDING_IMPL: scoped callers need an authoritative snapshot even for legacy fallback paths.
-			t.Skip("pending implementation in next worker")
 			requirePrincipalError(t, scoped, http.StatusNotFound, "TASK_NOT_FOUND")
 			require.Len(t, f.tasks.gets, reads+1)
 			require.Equal(t, tc.wildcardWrites, f.tasks.writes(), "scoped request must not write")
@@ -596,8 +574,6 @@ func TestAuthPrincipalDecisionListFiltersByNamespace(t *testing.T) {
 			rec := doJSONRequest(t, srv.PublicHandler(), http.MethodGet, principalDecisionPath+tc.query, principalToken, nil, nil)
 			requirePrincipalResponseRedacted(t, rec)
 			require.LessOrEqual(t, f.decisions.lists-before, 1, "one request must not duplicate decision store reads")
-			// PENDING_IMPL: filtered reads retain only decisions in the caller's namespace.
-			t.Skip("pending implementation in next worker")
 			if tc.forbidden {
 				requirePrincipalError(t, rec, http.StatusForbidden, "FORBIDDEN_NAMESPACE")
 			} else {
@@ -646,8 +622,6 @@ func TestAuthPrincipalDecisionCreateNamespace(t *testing.T) {
 			srv := newTestServer(t, f.cfg)
 			rec := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, principalDecisionPath, principalToken, req, nil)
 			requirePrincipalResponseRedacted(t, rec)
-			// PENDING_IMPL: scope checks precede duplicate lookups, task parking and persistence.
-			t.Skip("pending implementation in next worker")
 			requirePrincipalError(t, rec, tc.status, tc.code)
 			require.Zero(t, f.decisions.gets, "denied request must not probe decision IDs")
 			if tc.taskNS == "" {
@@ -700,8 +674,6 @@ func TestAuthPrincipalDecisionAnswerNamespace(t *testing.T) {
 			srv := newTestServer(t, f.cfg)
 			rec := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, principalDecisionPath+"/"+pending.ID+"/answer", principalToken, req, nil)
 			requirePrincipalResponseRedacted(t, rec)
-			// PENDING_IMPL: stored and linked authoritative owners must agree before replay or writes.
-			t.Skip("pending implementation in next worker")
 			requirePrincipalError(t, rec, tc.status, tc.code)
 			require.Equal(t, 1, f.decisions.gets)
 			if tc.taskNS == "" {
@@ -733,8 +705,6 @@ func TestAuthPrincipalWebSocketHandshakeFailsClosed(t *testing.T) {
 			}
 			rec := doJSONRequest(t, srv.PublicHandler(), http.MethodGet, "/api/v1/ws", tc.bearer, nil, headers)
 			requirePrincipalResponseRedacted(t, rec)
-			// PENDING_IMPL: auth rejects missing or scoped credentials before attempting upgrade.
-			t.Skip("pending implementation in next worker")
 			requirePrincipalError(t, rec, tc.status, tc.code)
 			require.Empty(t, rec.Header().Get("Sec-WebSocket-Protocol"))
 		})
@@ -766,8 +736,6 @@ func TestAuthPrincipalPresignRequiresBearer(t *testing.T) {
 			store.getCalls, store.headCalls, store.putCalls = nil, nil, nil
 			rec := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, "/api/v1/blobs/presign", tc.bearer, req, nil)
 			requirePrincipalResponseRedacted(t, rec)
-			// PENDING_IMPL: the separately mounted presign route requires a configured bearer before signing.
-			t.Skip("pending implementation in next worker")
 			require.Empty(t, store.headCalls)
 			require.Empty(t, store.putCalls)
 			if !tc.valid {
@@ -810,8 +778,6 @@ func TestAuthPrincipalWebSocketWildcardUpgrades(t *testing.T) {
 			} else {
 				require.NotNil(t, resp)
 			}
-			// PENDING_IMPL: both wildcard credential transports upgrade and select only the application subprotocol.
-			t.Skip("pending implementation in next worker")
 			require.NoError(t, err)
 			require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
 			require.Equal(t, []string{server.WebSocketSubprotocol}, resp.Header.Values("Sec-WebSocket-Protocol"))
@@ -836,8 +802,6 @@ func testPrincipalResumeReplayNamespace(t *testing.T) {
 
 	rec := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, path, principalToken, req, nil)
 	requirePrincipalResponseRedacted(t, rec)
-	// PENDING_IMPL: a qualifying replay still checks namespace before accepting.
-	t.Skip("pending implementation in next worker")
 	requirePrincipalError(t, rec, http.StatusForbidden, "FORBIDDEN_NAMESPACE")
 	require.Equal(t, []task.GetTaskReq{{TaskID: snap.Spec.TaskID, Generation: 7}}, f.tasks.gets)
 	f.requireNoWrites(t)
@@ -852,8 +816,6 @@ func testPrincipalAckLookupError(t *testing.T) {
 	req := task.AckTaskTerminalReq{Generation: 7}
 	rec := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, principalTaskPath+"/ack", principalToken, req, nil)
 	requirePrincipalResponseRedacted(t, rec)
-	// PENDING_IMPL: ACK fails with the generation-specific snapshot error before writing.
-	t.Skip("pending implementation in next worker")
 	requirePrincipalError(t, rec, http.StatusBadGateway, "TASK_SERVICE_ERROR")
 	require.Equal(t, []task.GetTaskReq{{TaskID: "fixture-task", Generation: 7}}, f.tasks.gets)
 	f.requireNoWrites(t)
@@ -870,8 +832,6 @@ func testPrincipalBatchSuccess(t *testing.T) {
 	srv := newTestServer(t, f.cfg)
 	rec := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, batchPath, principalToken, client.SubmitTasksRequest{Tasks: specs}, nil)
 	requirePrincipalResponseRedacted(t, rec)
-	// PENDING_IMPL: a same-namespace batch registers and submits both tasks.
-	t.Skip("pending implementation in next worker")
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, []string{principalHome}, f.trace.ids("register"))
 	require.Len(t, f.tasks.submits, 2)
@@ -895,8 +855,6 @@ func testPrincipalInteractSuccess(t *testing.T) {
 	req := client.InteractTaskRequest{Method: "query", Generation: snap.Generation}
 	rec := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, principalTaskPath+"/interact", principalToken, req, nil)
 	requirePrincipalResponseRedacted(t, rec)
-	// PENDING_IMPL: same-namespace Interact reaches the running task's worker exactly once.
-	t.Skip("pending implementation in next worker")
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, "fixture-interaction", decodeResponse[client.InteractTaskResponse](t, rec).InteractionID)
 	require.Equal(t, 1, f.workers.calls)
@@ -913,8 +871,6 @@ func testPrincipalAckSuccess(t *testing.T) {
 	req := task.AckTaskTerminalReq{Generation: 7}
 	rec := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, principalTaskPath+"/ack", principalToken, req, nil)
 	requirePrincipalResponseRedacted(t, rec)
-	// PENDING_IMPL: a scoped controller can ACK its terminal task after lookup.
-	t.Skip("pending implementation in next worker")
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.True(t, decodeResponse[task.AckTaskTerminalResp](t, rec).Accepted)
 	require.Equal(t, []task.GetTaskReq{{TaskID: snap.Spec.TaskID, Generation: 7}}, f.tasks.gets)
@@ -934,8 +890,6 @@ func TestAuthPrincipalDecisionAnswerStoredLinkReplay(t *testing.T) {
 	rec := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, principalDecisionPath+"/"+stored.ID+"/answer", principalToken,
 		client.AnswerDecisionRequest{Answer: stored.Answer}, nil)
 	requirePrincipalResponseRedacted(t, rec)
-	// PENDING_IMPL: an answer replay checks the stored link and generation before returning the stored answer.
-	t.Skip("pending implementation in next worker")
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, []task.GetTaskReq{{TaskID: stored.TaskID, Generation: 7}}, f.tasks.gets)
 	resp := decodeResponse[client.AnswerDecisionResponse](t, rec)
@@ -957,8 +911,6 @@ func TestAuthPrincipalDecisionAnswerPersistsTaskOwner(t *testing.T) {
 	list := doJSONRequest(t, srv.PublicHandler(), http.MethodGet, principalDecisionPath, principalToken, nil, nil)
 	requirePrincipalResponseRedacted(t, rec)
 	requirePrincipalResponseRedacted(t, list)
-	// PENDING_IMPL: a first answer backfills and persists the full task owner, visible to a scoped list.
-	t.Skip("pending implementation in next worker")
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, []task.GetTaskReq{{TaskID: req.TaskID, Generation: 7}}, f.tasks.gets)
 	require.Len(t, f.tasks.decisions, 1)
@@ -1010,8 +962,6 @@ func TestAuthPrincipalDecisionLinkedLookupFailures(t *testing.T) {
 				srv := newTestServer(t, f.cfg)
 				rec := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, endpoint.path, principalToken, endpoint.body, nil)
 				requirePrincipalResponseRedacted(t, rec)
-				// PENDING_IMPL: neither endpoint can write without a snapshot; create cannot probe the store first.
-				t.Skip("pending implementation in next worker")
 				requirePrincipalError(t, rec, tc.status, tc.code)
 				require.Equal(t, endpoint.storeGets, f.decisions.gets)
 				if tc.get == nil {
@@ -1023,4 +973,448 @@ func TestAuthPrincipalDecisionLinkedLookupFailures(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestAuthPrincipalDecisionCreateForeignDuplicate(t *testing.T) {
+	home := batchSpec(principalHome, "fixture-owner").Owner
+	other := batchSpec(principalOther, "fixture-owner").Owner
+	for _, tc := range []struct {
+		name, taskID string
+		linked       bool
+	}{
+		{"unlinked foreign duplicate", "", false},
+		{"linked foreign duplicate", "fixture-task", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPrincipalHTTPFixture(server.RoleController, principalHome)
+			stored := f.decisions.Put(client.Decision{ID: "fixture-decision", OwnerRef: other, Prompt: "foreign private fixture prompt"})
+			req := client.CreateDecisionRequest{ID: stored.ID, OwnerRef: home, Prompt: "tenant-a decision"}
+			if tc.linked {
+				req.TaskID, req.Generation = tc.taskID, 1
+				f.snapshot(principalHome, model.TaskStatusRunning)
+			}
+			srv := newTestServer(t, f.cfg)
+			rec := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, principalDecisionPath, principalToken, req, nil)
+			requirePrincipalResponseRedacted(t, rec)
+			requirePrincipalError(t, rec, http.StatusForbidden, "FORBIDDEN_NAMESPACE")
+			require.NotContains(t, rec.Body.String(), "foreign private fixture prompt")
+			require.Equal(t, 1, f.decisions.gets)
+			require.Empty(t, f.tasks.waits, "foreign duplicate must not park the task")
+			require.Zero(t, f.decisions.saves, "foreign duplicate must not overwrite the stored record")
+			current, found, err := f.decisions.MemoryDecisionStore.Get(t.Context(), stored.ID)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, stored, current)
+		})
+	}
+	t.Run("in-tenant duplicate still conflicts", func(t *testing.T) {
+		f := newPrincipalHTTPFixture(server.RoleController, principalHome)
+		stored := f.decisions.Put(client.Decision{ID: "fixture-decision", OwnerRef: home, Prompt: "home decision"})
+		srv := newTestServer(t, f.cfg)
+		req := client.CreateDecisionRequest{ID: stored.ID, OwnerRef: home, Prompt: "duplicate"}
+		rec := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, principalDecisionPath, principalToken, req, nil)
+		requirePrincipalResponseRedacted(t, rec)
+		requirePrincipalError(t, rec, http.StatusConflict, "DECISION_ALREADY_EXISTS")
+		require.Empty(t, f.tasks.waits)
+		require.Zero(t, f.decisions.saves)
+		current, found, err := f.decisions.MemoryDecisionStore.Get(t.Context(), stored.ID)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, stored, current)
+	})
+}
+
+type principalDecisionRaceFixture struct {
+	f       *principalHTTPFixture
+	srv     *server.Server
+	entered chan struct{}
+	release chan struct{}
+}
+
+func newPrincipalDecisionRaceFixture(t *testing.T) *principalDecisionRaceFixture {
+	t.Helper()
+	f := newPrincipalHTTPFixture(server.RoleController, principalHome)
+	f.cfg.AuthPrincipals = append(f.cfg.AuthPrincipals, server.AuthPrincipal{
+		ID: "fixture-principal-b", Token: principalSecondToken, Role: server.RoleController, Namespaces: []string{principalOther},
+	})
+	f.snapshot(principalHome, model.TaskStatusRunning)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	f.tasks.waitFn = func(context.Context, *task.WaitHumanReq) (*task.WaitHumanResp, error) {
+		once.Do(func() { close(entered) })
+		<-release
+		return &task.WaitHumanResp{Accepted: true, Status: model.TaskStatusWaitingHuman}, nil
+	}
+	return &principalDecisionRaceFixture{f: f, srv: newTestServer(t, f.cfg), entered: entered, release: release}
+}
+
+func startPrincipalRequest(handler http.Handler, method, path, token string, body []byte) <-chan *httptest.ResponseRecorder {
+	ch := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		var reader io.Reader
+		if body != nil {
+			reader = bytes.NewReader(body)
+		}
+		req := httptest.NewRequest(method, path, reader)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		ch <- rec
+	}()
+	return ch
+}
+
+func principalDecisionRaceWrites(f *principalTaskSpy) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.decisions)
+}
+
+func principalDecisionRaceWaits(f *principalTaskSpy) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.waits)
+}
+
+func TestAuthPrincipalDecisionOwnerWriteRace(t *testing.T) {
+	home := batchSpec(principalHome, "fixture-owner").Owner
+	other := batchSpec(principalOther, "fixture-owner").Owner
+	t.Run("overlapping create/create", func(t *testing.T) {
+		rf := newPrincipalDecisionRaceFixture(t)
+		createA, err := json.Marshal(client.CreateDecisionRequest{
+			ID: "fixture-decision", TaskID: "fixture-task", Generation: 1, OwnerRef: home, Prompt: "tenant-a winner",
+		})
+		require.NoError(t, err)
+		createB, err := json.Marshal(client.CreateDecisionRequest{ID: "fixture-decision", OwnerRef: other, Prompt: "tenant-b loser"})
+		require.NoError(t, err)
+		resA := startPrincipalRequest(rf.srv.PublicHandler(), http.MethodPost, principalDecisionPath, principalToken, createA)
+		<-rf.entered
+		resB := startPrincipalRequest(rf.srv.PublicHandler(), http.MethodPost, principalDecisionPath, principalSecondToken, createB)
+		time.Sleep(50 * time.Millisecond)
+		require.Equal(t, 1, rf.f.decisions.gets, "losing create must wait for the owner check-and-write guard")
+		require.Zero(t, rf.f.decisions.saves)
+		require.Equal(t, 1, principalDecisionRaceWaits(rf.f.tasks))
+		close(rf.release)
+		recA, recB := <-resA, <-resB
+		requirePrincipalResponseRedacted(t, recA)
+		requirePrincipalResponseRedacted(t, recB)
+		require.Equal(t, http.StatusOK, recA.Code)
+		requirePrincipalError(t, recB, http.StatusForbidden, "FORBIDDEN_NAMESPACE")
+		require.Equal(t, 1, principalDecisionRaceWaits(rf.f.tasks), "losing create must not park a task")
+		require.Equal(t, 1, rf.f.decisions.saves, "only the winner may save")
+		stored, found, err := rf.f.decisions.MemoryDecisionStore.Get(t.Context(), "fixture-decision")
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, home, stored.OwnerRef)
+		require.Equal(t, "tenant-a winner", stored.Prompt)
+		require.Equal(t, server.DecisionStatusPending, stored.Status)
+	})
+	t.Run("overlapping create/answer", func(t *testing.T) {
+		rf := newPrincipalDecisionRaceFixture(t)
+		createA, err := json.Marshal(client.CreateDecisionRequest{
+			ID: "fixture-decision", TaskID: "fixture-task", Generation: 1, OwnerRef: home, Prompt: "tenant-a winner",
+		})
+		require.NoError(t, err)
+		answerB, err := json.Marshal(client.AnswerDecisionRequest{OwnerRef: &other, Answer: json.RawMessage(`true`)})
+		require.NoError(t, err)
+		resA := startPrincipalRequest(rf.srv.PublicHandler(), http.MethodPost, principalDecisionPath, principalToken, createA)
+		<-rf.entered
+		resB := startPrincipalRequest(rf.srv.PublicHandler(), http.MethodPost, principalDecisionPath+"/fixture-decision/answer", principalSecondToken, answerB)
+		time.Sleep(50 * time.Millisecond)
+		require.Equal(t, 1, rf.f.decisions.gets, "losing answer must wait for the owner check-and-write guard")
+		require.Zero(t, rf.f.decisions.saves)
+		require.Zero(t, principalDecisionRaceWrites(rf.f.tasks))
+		close(rf.release)
+		recA, recB := <-resA, <-resB
+		requirePrincipalResponseRedacted(t, recA)
+		requirePrincipalResponseRedacted(t, recB)
+		require.Equal(t, http.StatusOK, recA.Code)
+		requirePrincipalError(t, recB, http.StatusForbidden, "FORBIDDEN_NAMESPACE")
+		require.Zero(t, principalDecisionRaceWrites(rf.f.tasks), "losing answer must not submit a decision")
+		require.Equal(t, 1, rf.f.decisions.saves, "only the winner may save")
+		stored, found, err := rf.f.decisions.MemoryDecisionStore.Get(t.Context(), "fixture-decision")
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, home, stored.OwnerRef)
+		require.Equal(t, server.DecisionStatusPending, stored.Status)
+	})
+	t.Run("answer wins then create loses", func(t *testing.T) {
+		f := newPrincipalHTTPFixture(server.RoleController, principalHome)
+		f.cfg.AuthPrincipals = append(f.cfg.AuthPrincipals, server.AuthPrincipal{
+			ID: "fixture-principal-b", Token: principalSecondToken, Role: server.RoleController, Namespaces: []string{principalOther},
+		})
+		f.snapshot(principalHome, model.TaskStatusRunning)
+		srv := newTestServer(t, f.cfg)
+		recB := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, principalDecisionPath+"/fixture-decision/answer",
+			principalSecondToken, client.AnswerDecisionRequest{OwnerRef: &other, Answer: json.RawMessage(`true`)}, nil)
+		requirePrincipalResponseRedacted(t, recB)
+		require.Equal(t, http.StatusOK, recB.Code)
+		storedB, found, err := f.decisions.MemoryDecisionStore.Get(t.Context(), "fixture-decision")
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, other, storedB.OwnerRef)
+		require.Equal(t, server.DecisionStatusAnswered, storedB.Status)
+		savesBefore := f.decisions.saves
+		recA := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, principalDecisionPath, principalToken,
+			client.CreateDecisionRequest{ID: "fixture-decision", TaskID: "fixture-task", Generation: 1, OwnerRef: home, Prompt: "tenant-a loser"}, nil)
+		requirePrincipalResponseRedacted(t, recA)
+		requirePrincipalError(t, recA, http.StatusForbidden, "FORBIDDEN_NAMESPACE")
+		require.Equal(t, savesBefore, f.decisions.saves, "losing create must not save")
+		require.Empty(t, f.tasks.waits, "losing create must not park the task")
+		storedAfter, found, err := f.decisions.MemoryDecisionStore.Get(t.Context(), "fixture-decision")
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, storedB, storedAfter)
+	})
+}
+
+type decisionResponseBarrier struct {
+	header      http.Header
+	body        bytes.Buffer
+	status      int
+	entered     chan struct{}
+	release     chan struct{}
+	enteredOnce sync.Once
+	releaseOnce sync.Once
+}
+
+func newDecisionResponseBarrier() *decisionResponseBarrier {
+	return &decisionResponseBarrier{
+		header:  make(http.Header),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+}
+
+func (w *decisionResponseBarrier) Header() http.Header {
+	return w.header
+}
+
+func (w *decisionResponseBarrier) WriteHeader(status int) {
+	w.status = status
+}
+
+func (w *decisionResponseBarrier) Write(p []byte) (int, error) {
+	w.enteredOnce.Do(func() { close(w.entered) })
+	<-w.release
+	return w.body.Write(p)
+}
+
+func (w *decisionResponseBarrier) unblock() {
+	w.releaseOnce.Do(func() { close(w.release) })
+}
+
+type decisionResponseBoundaryCase struct {
+	path            string
+	body            []byte
+	wantStatus      string
+	probePath       string
+	probeBody       []byte
+	wantProbeStatus int
+}
+
+func exerciseDecisionResponseBoundary(
+	t *testing.T,
+	handler http.Handler,
+	store *server.MemoryDecisionStore,
+	tc decisionResponseBoundaryCase,
+) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, tc.path, bytes.NewReader(tc.body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+principalToken)
+	writer := newDecisionResponseBarrier()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handler.ServeHTTP(writer, req)
+	}()
+	defer func() {
+		writer.unblock()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+		}
+	}()
+	select {
+	case <-writer.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("decision handler did not reach the response write boundary")
+	}
+	current, found, err := store.Get(t.Context(), "fixture-decision")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, tc.wantStatus, current.Status)
+	probe := startPrincipalRequest(handler, http.MethodPost, tc.probePath, principalToken, tc.probeBody)
+	select {
+	case rec := <-probe:
+		require.Equal(t, tc.wantProbeStatus, rec.Code)
+	case <-time.After(2 * time.Second):
+		writer.unblock()
+		t.Fatal("decision ownership guard remained held at the response write boundary")
+	}
+	writer.unblock()
+	<-done
+	require.Equal(t, http.StatusOK, writer.status)
+}
+
+func TestAuthPrincipalDecisionResponseReleasesOwnershipGuard(t *testing.T) {
+	f := newPrincipalHTTPFixture(server.RoleController, principalHome)
+	store := server.NewMemoryDecisionStore(batchClock)
+	f.cfg.Decisions = store
+	handler := newTestServer(t, f.cfg).PublicHandler()
+	owner := batchSpec(principalHome, "fixture-owner").Owner
+	createBody, err := json.Marshal(client.CreateDecisionRequest{
+		ID: "fixture-decision", OwnerRef: owner, Prompt: "Pick a value",
+	})
+	require.NoError(t, err)
+	answerBody, err := json.Marshal(client.AnswerDecisionRequest{Answer: json.RawMessage(`true`)})
+	require.NoError(t, err)
+	answerPath := principalDecisionPath + "/fixture-decision/answer"
+	for _, tc := range []decisionResponseBoundaryCase{
+		{
+			path: principalDecisionPath, body: createBody, wantStatus: server.DecisionStatusPending,
+			probePath: principalDecisionPath, probeBody: createBody, wantProbeStatus: http.StatusConflict,
+		},
+		{
+			path: answerPath, body: answerBody, wantStatus: server.DecisionStatusAnswered,
+			probePath: answerPath, probeBody: answerBody, wantProbeStatus: http.StatusOK,
+		},
+		{
+			path: answerPath, body: answerBody, wantStatus: server.DecisionStatusAnswered,
+			probePath: answerPath, probeBody: answerBody, wantProbeStatus: http.StatusOK,
+		},
+	} {
+		exerciseDecisionResponseBoundary(t, handler, store, tc)
+	}
+}
+
+type principalLatchRegistrySpy struct {
+	*fakeRegistryClient
+	mu    sync.Mutex
+	calls []registry.SetAutoResumeBlockedReq
+}
+
+func (s *principalLatchRegistrySpy) SetAutoResumeBlocked(_ context.Context, req *registry.SetAutoResumeBlockedReq) (*registry.SetAutoResumeBlockedResp, error) {
+	s.mu.Lock()
+	s.calls = append(s.calls, *req)
+	s.mu.Unlock()
+	return &registry.SetAutoResumeBlockedResp{Blocked: req.Blocked}, nil
+}
+
+func (s *principalLatchRegistrySpy) writeCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.calls)
+}
+
+func TestAuthPrincipalGlobalControlRequiresWildcardAdmin(t *testing.T) {
+	const (
+		scopedAdminToken   = "fixture-scoped-admin-291a"
+		wildcardAdminToken = "fixture-wildcard-admin-291a"
+	)
+	spy := &principalLatchRegistrySpy{fakeRegistryClient: &fakeRegistryClient{}}
+	srv := newTestServer(t, server.Config{
+		AuthPrincipals: []server.AuthPrincipal{
+			{ID: "wildcard-reader", Token: principalToken, Role: server.RoleReadOnly, Namespaces: []string{"*"}},
+			{ID: "scoped-controller", Token: principalSecondToken, Role: server.RoleController, Namespaces: []string{principalHome}},
+			{ID: "scoped-admin", Token: scopedAdminToken, Role: server.RoleAdmin, Namespaces: []string{principalHome}},
+			{ID: "wildcard-admin", Token: wildcardAdminToken, Role: server.RoleAdmin, Namespaces: []string{"*"}},
+		},
+		Registry: spy,
+	})
+	body := json.RawMessage(`{"blocked":true}`)
+	for _, tc := range []struct {
+		name, token, code string
+		status            int
+	}{
+		{"wildcard reader", principalToken, "FORBIDDEN_ROLE", http.StatusForbidden},
+		{"scoped controller", principalSecondToken, "FORBIDDEN_ROLE", http.StatusForbidden},
+		{"scoped admin", scopedAdminToken, "FORBIDDEN_NAMESPACE", http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doJSONRequest(t, srv.PublicHandler(), http.MethodPut, "/api/v1/system/auto-resume-blocked", tc.token, body, nil)
+			requirePrincipalResponseRedacted(t, rec)
+			requirePrincipalError(t, rec, tc.status, tc.code)
+			require.Zero(t, spy.writeCount(), "denied caller must not write the global latch")
+		})
+	}
+	allowed := doJSONRequest(t, srv.PublicHandler(), http.MethodPut, "/api/v1/system/auto-resume-blocked", wildcardAdminToken, body, nil)
+	require.Equal(t, http.StatusOK, allowed.Code)
+	require.Equal(t, 1, spy.writeCount(), "wildcard admin must write the global latch once")
+}
+
+func TestServerRetainedConfigDropsPublicCredentials(t *testing.T) {
+	const legacyFixture = "fixture-legacy-server-291a"
+	principals := []server.AuthPrincipal{
+		{ID: "fixture-a", Token: principalToken, Role: server.RoleController, Namespaces: []string{principalHome}},
+		{ID: "fixture-b", Token: principalSecondToken, Role: server.RoleReadOnly, Namespaces: []string{principalOther}},
+	}
+	original := append([]server.AuthPrincipal(nil), principals...)
+	srv := newTestServer(t, server.Config{APIToken: legacyFixture, AuthPrincipals: principals})
+	retained := reflect.ValueOf(srv).Elem().FieldByName("cfg")
+	require.Empty(t, retained.FieldByName("APIToken").String(), "retained config must not keep the legacy token")
+	require.Zero(t, retained.FieldByName("AuthPrincipals").Len(), "retained config must not keep principals")
+	require.Equal(t, original, principals, "caller principals must not be mutated")
+	for _, tc := range []struct{ name, token string }{
+		{"legacy token", legacyFixture},
+		{"first principal", principalToken},
+		{"second principal", principalSecondToken},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doJSONRequest(t, srv.PublicHandler(), http.MethodGet, principalDecisionPath, tc.token, nil, nil)
+			requirePrincipalResponseRedacted(t, rec)
+			require.Equal(t, http.StatusOK, rec.Code)
+		})
+	}
+}
+
+func TestAuthPrincipalReadOnlyBeforeTaskClientCheck(t *testing.T) {
+	submit := batchSpec(principalHome, "submit")
+	for _, tc := range []struct {
+		name, path string
+		body       any
+	}{
+		{"submit", singlePath, task.SubmitTaskReq{Spec: submit}},
+		{"pause", principalTaskPath + "/pause", task.PauseTaskReq{}},
+		{"resume", principalTaskPath + "/resume", task.ResumeTaskReq{}},
+		{"cancel", principalTaskPath + "/cancel", task.CancelTaskReq{}},
+		{"ack", principalTaskPath + "/ack", task.AckTaskTerminalReq{}},
+		{"enqueue decision", principalTaskPath + "/decisions", worker.EnqueueDecisionReq{}},
+		{"interact", principalTaskPath + "/interact", client.InteractTaskRequest{Method: "query"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPrincipalHTTPFixture(server.RoleReadOnly, principalHome)
+			f.cfg.Tasks = nil
+			srv := newTestServer(t, f.cfg)
+			rec := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, tc.path, principalToken, tc.body, nil)
+			requirePrincipalResponseRedacted(t, rec)
+			requirePrincipalError(t, rec, http.StatusForbidden, "FORBIDDEN_ROLE")
+			require.Zero(t, len(f.workers.starts)+len(f.workers.pauses)+len(f.workers.aborts)+f.workers.calls+f.workers.decisionWrites)
+		})
+	}
+}
+
+func TestAuthPrincipalWebSocketAuthPrecedesQueryValidation(t *testing.T) {
+	srv := newTestServer(t, server.Config{DevMode: true, AuthPrincipals: []server.AuthPrincipal{principalFixture(server.RoleAdmin, "*")}})
+	headers := map[string]string{
+		"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13",
+		"Sec-WebSocket-Key":      base64.StdEncoding.EncodeToString([]byte("fixture-ws-key00")),
+		"Sec-WebSocket-Protocol": server.WebSocketSubprotocol,
+	}
+	malformed := "/api/v1/ws?topics=%zz"
+	missing := doJSONRequest(t, srv.PublicHandler(), http.MethodGet, malformed, "", nil, headers)
+	requirePrincipalResponseRedacted(t, missing)
+	requirePrincipalError(t, missing, http.StatusUnauthorized, "UNAUTHORIZED")
+	invalid := doJSONRequest(t, srv.PublicHandler(), http.MethodGet, malformed, "unregistered-fixture", nil, headers)
+	requirePrincipalResponseRedacted(t, invalid)
+	requirePrincipalError(t, invalid, http.StatusUnauthorized, "UNAUTHORIZED")
+	valid := doJSONRequest(t, srv.PublicHandler(), http.MethodGet, malformed, principalToken, nil, headers)
+	requirePrincipalResponseRedacted(t, valid)
+	require.Equal(t, http.StatusBadRequest, valid.Code)
 }
