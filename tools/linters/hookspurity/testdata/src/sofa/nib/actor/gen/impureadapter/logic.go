@@ -9,6 +9,15 @@ import (
 
 var generation int // want `\[HP003\].*"generation"`
 
+var (
+	_ = (*Logic).Decide
+	_ = generation
+	_ = func(l *Logic) map[string]int { return l.cache }
+	_ = schedule
+	_ = readClock
+	_ = load
+)
+
 type Logic struct {
 	cache map[string]int // want `\[HP005\].*"cache"`
 	count int
@@ -34,8 +43,8 @@ func readClock() time.Time {
 }
 
 func load(req *http.Request, path string) (*http.Response, error) {
-	if _, err := os.ReadFile(path); err != nil {
+	if _, err := os.ReadFile(path); err != nil { // #nosec G304 -- this is an analyzer fixture for forbidden OS imports
 		return nil, err
 	}
-	return http.DefaultClient.Do(req)
+	return http.DefaultClient.Do(req) // #nosec G704 -- this is an analyzer fixture for forbidden HTTP imports
 }

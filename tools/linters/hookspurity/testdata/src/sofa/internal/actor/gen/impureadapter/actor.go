@@ -8,6 +8,9 @@ import (
 
 var actorStarts int
 
+var _ = (*Actor).start
+var _ = actorStarts
+
 type Actor struct {
 	mu      sync.Mutex
 	started time.Time
