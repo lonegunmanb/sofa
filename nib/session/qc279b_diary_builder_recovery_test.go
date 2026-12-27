@@ -12,7 +12,7 @@ func TestQC279bDiaryBuilderRecovery(t *testing.T) {
 	const detail = "raw checkpoint detail"
 	const summary = "custom checkpoint summary"
 	initial := newIssue82Session("initial", func(ctx context.Context, s *issue82Session, _ string) (runtime.TurnSummary, error) {
-		out := issue82CallHost(t, ctx, s.cfg, "save", ToolSofaCheckpoint, map[string]any{"completed": []string{detail}, "next_steps": []string{"continue"}})
+		out := issue82CallHost(t, ctx, s.cfg, "save", DefaultProtocolToolNames().Checkpoint, map[string]any{"completed": []string{detail}, "next_steps": []string{"continue"}})
 		if out.ResultType != runtime.HostToolResultSuccess {
 			return runtime.TurnSummary{}, fmt.Errorf("checkpoint failed: %s", out.TextResultForLLM)
 		}

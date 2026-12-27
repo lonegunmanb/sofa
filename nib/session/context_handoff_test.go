@@ -421,7 +421,7 @@ func TestWatermarkHandoff_80PercentDrainsToCheckpointAndOpensFreshSession(t *tes
 		if !strings.Contains(strings.ToLower(pre.DenyReason), "checkpoint") {
 			return runtime.TurnSummary{}, handoffTestFailure("deny reason must instruct sofa_checkpoint: %q", pre.DenyReason)
 		}
-		out, err := handoffInvokeHost(tctx, cfg, "ckpt-1", ToolSofaCheckpoint, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "ckpt-1", DefaultProtocolToolNames().Checkpoint, map[string]any{
 			"completed":  []string{"mapped bar.go"},
 			"next_steps": []string{diaryEntry},
 		})
@@ -441,7 +441,7 @@ func TestWatermarkHandoff_80PercentDrainsToCheckpointAndOpensFreshSession(t *tes
 		_ string,
 		_ func(runtime.Event),
 	) (runtime.TurnSummary, error) {
-		reply, err := handoffInvokeHost(tctx, cfg, "reply-1", ToolSofaPostMessage, map[string]any{
+		reply, err := handoffInvokeHost(tctx, cfg, "reply-1", DefaultProtocolToolNames().PostMessage, map[string]any{
 			"message": "Acknowledged API stability.",
 		})
 		if err != nil {
@@ -450,7 +450,7 @@ func TestWatermarkHandoff_80PercentDrainsToCheckpointAndOpensFreshSession(t *tes
 		if reply.ResultType != runtime.HostToolResultSuccess {
 			return runtime.TurnSummary{}, handoffTestFailure("board reply failed: %s", reply.TextResultForLLM)
 		}
-		out, err := handoffInvokeHost(tctx, cfg, "complete-1", ToolSofaCompleteWork, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "complete-1", DefaultProtocolToolNames().Complete, map[string]any{
 			"summary": "handoff complete",
 		})
 		if err != nil {
@@ -560,7 +560,7 @@ func TestWatermarkHandoff_InjectedStructuredPolicyAllowsReadOnlyAndUsesPromptGui
 		if strings.Contains(prompt, graceReason) {
 			return runtime.TurnSummary{}, handoffTestFailure("structured prompt must not report exhausted grace before the checkpoint: %q", prompt)
 		}
-		out, err := handoffInvokeHost(tctx, cfg, "structured-ckpt", ToolSofaCheckpoint, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "structured-ckpt", DefaultProtocolToolNames().Checkpoint, map[string]any{
 			"completed":  []string{"structured handoff checkpoint"},
 			"next_steps": []string{"continue after structured handoff"},
 		})
@@ -579,7 +579,7 @@ func TestWatermarkHandoff_InjectedStructuredPolicyAllowsReadOnlyAndUsesPromptGui
 		_ string,
 		_ func(runtime.Event),
 	) (runtime.TurnSummary, error) {
-		out, err := handoffInvokeHost(tctx, cfg, "structured-complete", ToolSofaCompleteWork, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "structured-complete", DefaultProtocolToolNames().Complete, map[string]any{
 			"summary": "done after structured handoff",
 		})
 		if err != nil {
@@ -632,7 +632,7 @@ func TestWatermarkHandoff_CleanWorktreeCheckpointSucceedsWithoutNoChangePenalty(
 			onEvent func(runtime.Event),
 		) (runtime.TurnSummary, error) {
 			onEvent(handoffPressureEvent(164000, 200000, 0.82))
-			out, err := handoffInvokeHost(tctx, cfg, s.id+"-ckpt", ToolSofaCheckpoint, map[string]any{
+			out, err := handoffInvokeHost(tctx, cfg, s.id+"-ckpt", DefaultProtocolToolNames().Checkpoint, map[string]any{
 				"completed":  []string{"rotation checkpoint"},
 				"next_steps": []string{"continue after handoff"},
 			})
@@ -667,7 +667,7 @@ func TestWatermarkHandoff_CleanWorktreeCheckpointSucceedsWithoutNoChangePenalty(
 		if _, err := handoffInvokePostTool(tctx, cfg, "final-read", "shell", true, "rg foo"); err != nil {
 			return runtime.TurnSummary{}, err
 		}
-		out, err := handoffInvokeHost(tctx, cfg, "final-complete", ToolSofaCompleteWork, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "final-complete", DefaultProtocolToolNames().Complete, map[string]any{
 			"summary": "done after rotation cap",
 		})
 		if err != nil {
@@ -709,7 +709,7 @@ func TestWatermarkHandoff_CompleteWorkDuringDrainingExitsWithoutExtraSession(t *
 		onEvent func(runtime.Event),
 	) (runtime.TurnSummary, error) {
 		onEvent(handoffPressureEvent(164000, 200000, 0.82))
-		out, err := handoffInvokeHost(tctx, cfg, "complete-drain", ToolSofaCompleteWork, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "complete-drain", DefaultProtocolToolNames().Complete, map[string]any{
 			"summary": "finished while draining",
 		})
 		if err != nil {
@@ -750,7 +750,7 @@ func TestWatermarkHandoff_StaleGenerationHighWatermarkIgnoredAfterRotation(t *te
 	) (runtime.TurnSummary, error) {
 		oldEmitters <- onEvent
 		onEvent(handoffPressureEvent(164000, 200000, 0.82))
-		out, err := handoffInvokeHost(tctx, cfg, "stale-ckpt", ToolSofaCheckpoint, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "stale-ckpt", DefaultProtocolToolNames().Checkpoint, map[string]any{
 			"completed":  []string{"checkpoint before generation fence"},
 			"next_steps": []string{"verify stale pressure is ignored"},
 		})
@@ -781,7 +781,7 @@ func TestWatermarkHandoff_StaleGenerationHighWatermarkIgnoredAfterRotation(t *te
 		if _, err := handoffInvokePostTool(tctx, cfg, "fresh-read", "shell", true, "cat main.go"); err != nil {
 			return runtime.TurnSummary{}, err
 		}
-		out, err := handoffInvokeHost(tctx, cfg, "stale-complete", ToolSofaCompleteWork, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "stale-complete", DefaultProtocolToolNames().Complete, map[string]any{
 			"summary": "fresh session stays active",
 		})
 		if err != nil {
@@ -885,7 +885,7 @@ func TestBlindDenyFeedback_TwoStrikesPreemptsTurnAndDeliversDeduplicatedPrompt(t
 		if s.turns() == 1 {
 			return runBlindFirstTurn(tctx, s, cfg)
 		}
-		out, err := handoffInvokeHost(tctx, cfg, "blind-complete", ToolSofaCompleteWork, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "blind-complete", DefaultProtocolToolNames().Complete, map[string]any{
 			"summary": "completed after blind feedback",
 		})
 		if err != nil {
@@ -985,7 +985,7 @@ func TestContextHandoff_ForcedGracePrefersCurrentLedgerOverOlderDiary(t *testing
 		_ string,
 		_ func(runtime.Event),
 	) (runtime.TurnSummary, error) {
-		out, err := handoffInvokeHost(tctx, cfg, "forced-complete", ToolSofaCompleteWork, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "forced-complete", DefaultProtocolToolNames().Complete, map[string]any{
 			"summary": "forced handoff complete",
 		})
 		if err != nil {
@@ -1044,7 +1044,7 @@ func TestContextHandoff_FastCheckpointRotatesBeforeNextOldTurn(t *testing.T) {
 			return s.waitAborted(tctx)
 		}
 		onEvent(handoffPressureEvent(164000, 200000, 0.82))
-		out, err := handoffInvokeHost(tctx, cfg, "fast-checkpoint", ToolSofaCheckpoint, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "fast-checkpoint", DefaultProtocolToolNames().Checkpoint, map[string]any{
 			"completed":  []string{"saved"},
 			"next_steps": []string{"continue in fresh session"},
 		})
@@ -1064,7 +1064,7 @@ func TestContextHandoff_FastCheckpointRotatesBeforeNextOldTurn(t *testing.T) {
 		_ func(runtime.Event),
 	) (runtime.TurnSummary, error) {
 		time.Sleep(25 * time.Millisecond)
-		out, err := handoffInvokeHost(tctx, cfg, "fast-complete", ToolSofaCompleteWork, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "fast-complete", DefaultProtocolToolNames().Complete, map[string]any{
 			"summary": "fast checkpoint complete",
 		})
 		if err != nil {
@@ -1120,7 +1120,7 @@ func TestContextHandoff_Issue97IncidentAFlushReclaimImmediatePreempt(t *testing.
 		}
 		onEvent(runtime.Event{Kind: runtime.EventModelStepStarted})
 		onEvent(handoffPressureEvent(164000, 200000, 0.82))
-		out, err := handoffInvokeHost(tctx, cfg, "issue97-checkpoint", ToolSofaCheckpoint, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "issue97-checkpoint", DefaultProtocolToolNames().Checkpoint, map[string]any{
 			"completed":  []string{"saved orphan flush"},
 			"next_steps": []string{"continue in fresh session"},
 		})
@@ -1139,7 +1139,7 @@ func TestContextHandoff_Issue97IncidentAFlushReclaimImmediatePreempt(t *testing.
 		_ string,
 		_ func(runtime.Event),
 	) (runtime.TurnSummary, error) {
-		out, err := handoffInvokeHost(tctx, cfg, "issue97-complete", ToolSofaCompleteWork, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "issue97-complete", DefaultProtocolToolNames().Complete, map[string]any{
 			"summary": "issue 97 incident A complete",
 		})
 		if err != nil {
@@ -1195,7 +1195,7 @@ func TestContextHandoff_BlindDenyAfterCheckpointPrefersReadyHandoff(t *testing.T
 			return runtime.TurnSummary{}, handoffTestFailure("old session received a second turn after a persisted draining checkpoint")
 		}
 		onEvent(handoffPressureEvent(164000, 200000, 0.82))
-		out, err := handoffInvokeHost(tctx, cfg, "blind-handoff-ckpt", ToolSofaCheckpoint, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "blind-handoff-ckpt", DefaultProtocolToolNames().Checkpoint, map[string]any{
 			"completed":  []string{"saved before blind denial"},
 			"next_steps": []string{"continue in fresh session"},
 		})
@@ -1221,7 +1221,7 @@ func TestContextHandoff_BlindDenyAfterCheckpointPrefersReadyHandoff(t *testing.T
 		_ string,
 		_ func(runtime.Event),
 	) (runtime.TurnSummary, error) {
-		out, err := handoffInvokeHost(tctx, cfg, "blind-handoff-complete", ToolSofaCompleteWork, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "blind-handoff-complete", DefaultProtocolToolNames().Complete, map[string]any{
 			"summary": "fresh session completed after blind denial",
 		})
 		if err != nil {

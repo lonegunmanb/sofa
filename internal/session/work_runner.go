@@ -159,6 +159,7 @@ func buildWorkGenericPhaseConfig(cfg WorkSessionConfig) nibsession.GenericPhaseC
 		OnSessionOpened:                 cfg.OnSessionOpened,
 		SessionRole:                     cfg.SessionRole,
 		Policy:                          cfg.Policy,
+		ToolNames:                       SofaProtocolToolNames(),
 		HandoffPolicy:                   resolveWorkHandoffPolicy(cfg.Policy, cfg.SessionRole),
 		ForbiddenControlDirs:            SofaForbiddenControlDirs,
 		Round:                           cfg.Round,

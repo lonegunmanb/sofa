@@ -254,7 +254,7 @@ func (r *sessionRecovery) recoveryPrompt() string {
 	parts = append(parts, sessionRecoveryHandoffNote)
 	if r.gates != nil {
 		if pending := r.gates.PendingTurnInterjections(); len(pending) > 0 {
-			parts = append(parts, "## Pending Interjections From Interrupted Turn\n\n"+formatInterjectionsContext(pending))
+			parts = append(parts, "## Pending Interjections From Interrupted Turn\n\n"+FormatInterjectionsContext(pending, r.gates.ToolNames().PauseForHuman))
 		}
 	}
 	return strings.Join(parts, "\n\n")

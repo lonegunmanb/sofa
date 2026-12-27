@@ -51,8 +51,10 @@ const (
 
 // unansweredHumanBoardMessageRejection is the deterministic hard-gate message returned when the
 // Agent tries to complete or terminate with human board messages still awaiting a reply.
-const unansweredHumanBoardMessageRejection = "unanswered human board message(s) pending: call " +
-	ToolSofaPostMessage + " to reply to the human operator on the node board before completing work"
+func (g *GateController) unansweredHumanBoardMessageRejection() string {
+	return "unanswered human board message(s) pending: call " +
+		g.ToolNames().PostMessage + " to reply to the human operator on the node board before completing work"
+}
 
 const (
 	handoffReadOnlyDenyReason        = "HANDOFF_DRAINING: read-only exploration is locked at the 80% context watermark; save pending edits and record a handoff checkpoint now with exact file:line:function coordinates, verified hypotheses, and the next edit."
@@ -82,6 +84,9 @@ type GateControllerConfig struct {
 	OnActivity            func()
 	// Policy injects domain-specific roles, protocol tools, handoff, and locked-phase behavior.
 	Policy SessionPolicy
+	// ToolNames names the protocol control tools exposed by this phase. Empty fields use
+	// neutral defaults.
+	ToolNames ProtocolToolNames
 	// HandoffPolicy injects context-watermark handoff behavior. A non-zero policy overrides
 	// Policy.Handoff/HandoffForRole for every role.
 	HandoffPolicy HandoffPolicy
@@ -169,6 +174,7 @@ type GateController struct {
 	onActivity                     func()
 	lockedPhaseActive              bool
 	policy                         SessionPolicy
+	toolNames                      ProtocolToolNames
 	handoffPolicy                  HandoffPolicy
 	handoffPolicyExplicit          bool
 	lockedPhasePolicy              *LockedPhasePolicy
@@ -302,20 +308,9 @@ func newClosedSignalChan() chan struct{} {
 func NewGateController(cfg GateControllerConfig) *GateController {
 	hooks, boardHooks, now := resolveGateDefaults(cfg)
 	initialNow := now()
-	policy := cfg.Policy.Resolve()
-	if len(cfg.ExemptProtocolTools) > 0 {
-		policy.ExemptProtocolTools = append(append([]string(nil), policy.ExemptProtocolTools...), cfg.ExemptProtocolTools...)
-	}
-	handoffPolicy := policy.HandoffFor(cfg.SessionRole)
-	handoffExplicit := handoffPolicyIsExplicit(cfg.HandoffPolicy)
-	if handoffExplicit {
-		handoffPolicy = resolveHandoffPolicy(&cfg.HandoffPolicy)
-	}
-	lockedPhasePolicy := cfg.LockedPhasePolicy.Clone()
-	if lockedPhasePolicy == nil {
-		lockedPhasePolicy = policy.LockedPhasePolicy()
-	}
+	policy, handoffPolicy, handoffExplicit, lockedPhasePolicy, toolNames := resolveGatePolicies(cfg)
 	readOnlyCheckpointRole, readOnlyBudgetExempt, readOnlySession, readBucket := newGateReadOnlyState(cfg, policy)
+	readBucket.SetToolNames(toolNames)
 	softThreshold, hardThreshold := resolveNoChangeThresholds(cfg.NoChangeCheckpointSoftThreshold, cfg.NoChangeCheckpointHardThreshold)
 	postCommitSoft, postCommitHard := resolvePostCommitStallThresholds(cfg.PostCommitStallSoftThreshold, cfg.PostCommitStallHardThreshold)
 	controller := &GateController{
@@ -330,6 +325,7 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 		onActivity:                     cfg.OnActivity,
 		lockedPhaseActive:              lockedPhasePolicy != nil,
 		policy:                         policy,
+		toolNames:                      toolNames,
 		handoffPolicy:                  handoffPolicy,
 		handoffPolicyExplicit:          handoffExplicit,
 		lockedPhasePolicy:              lockedPhasePolicy,
@@ -365,7 +361,6 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 			ProtocolVersion:  cfg.ProtocolVersion,
 			ReadOnly:         readOnlySession,
 			ReadOnlyExecMode: cfg.ReadOnlyExecMode,
-			Policy:           policy,
 			FlushHook:        cfg.FlushHook,
 		}),
 		fallbackQuotaByCall:          make(map[string]*fallbackQuotaReservation),
@@ -380,6 +375,38 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 		controller.recentDiaries, controller.recentDiarySeq = seedRecentDiaryWindow(cfg.InitialRecentDiaries)
 	}
 	return controller
+}
+
+func resolveGatePolicies(cfg GateControllerConfig) (
+	policy SessionPolicy,
+	handoffPolicy HandoffPolicy,
+	handoffExplicit bool,
+	lockedPhasePolicy *LockedPhasePolicy,
+	toolNames ProtocolToolNames,
+) {
+	policy = cfg.Policy.Resolve()
+	if len(cfg.ExemptProtocolTools) > 0 {
+		policy.ExemptProtocolTools = append(append([]string(nil), policy.ExemptProtocolTools...), cfg.ExemptProtocolTools...)
+	}
+	handoffPolicy = policy.HandoffFor(cfg.SessionRole)
+	handoffExplicit = handoffPolicyIsExplicit(cfg.HandoffPolicy)
+	if handoffExplicit {
+		handoffPolicy = resolveHandoffPolicy(&cfg.HandoffPolicy)
+	}
+	lockedPhasePolicy = cfg.LockedPhasePolicy.Clone()
+	if lockedPhasePolicy == nil {
+		lockedPhasePolicy = policy.LockedPhasePolicy()
+	}
+	toolNames = cfg.ToolNames.WithDefaults()
+	return policy, handoffPolicy, handoffExplicit, lockedPhasePolicy, toolNames
+}
+
+// ToolNames returns the normalized protocol tool names for this controller.
+func (g *GateController) ToolNames() ProtocolToolNames {
+	if g == nil {
+		return DefaultProtocolToolNames()
+	}
+	return g.toolNames.WithDefaults()
 }
 
 func newGateReadOnlyState(
@@ -1467,7 +1494,7 @@ func (g *GateController) drainPreToolInterjections(ctx context.Context, toolCall
 	if deferred {
 		return "", nil
 	}
-	return formatInterjectionsContext(items), nil
+	return FormatInterjectionsContext(items, g.ToolNames().PauseForHuman), nil
 }
 
 // drainHostToolInterjections records and emits interjections drained by a host
@@ -1482,7 +1509,7 @@ func (g *GateController) drainHostToolInterjections(ctx context.Context) (string
 	g.recordMidTurnInterjectionsLocked(items, false)
 	g.mu.Unlock()
 	g.emitEvents(events)
-	return formatInterjectionsContext(items), nil
+	return FormatInterjectionsContext(items, g.ToolNames().PauseForHuman), nil
 }
 
 // emitEvents forwards already-recorded events outside the controller mutex.
@@ -1581,7 +1608,7 @@ func (g *GateController) PreToolUse(
 	if g.turnGate != nil {
 		existingSlot, existingMerge = g.turnGate.preToolExistingSlot(input)
 	}
-	if !existingMerge && !g.isExemptProtocolTool(input.ToolName) &&
+	if !existingMerge && !g.isExemptProtocolToolLocked(input.ToolName) &&
 		g.maxNonHostToolCalls > 0 && g.nonHostToolCalls >= g.maxNonHostToolCalls {
 		return *g.preToolReadDenyLocked(
 			fmt.Sprintf("non-host tool call cap (%d) reached for this session; stop exploring and submit your final verdict/response now", g.maxNonHostToolCalls),
@@ -1603,7 +1630,7 @@ func (g *GateController) PreToolUse(
 	if handoffGrace && g.governor != nil {
 		g.governor.ConsumeHandoffGrace()
 	}
-	if !existingMerge && !g.isExemptProtocolTool(input.ToolName) {
+	if !existingMerge && !g.isExemptProtocolToolLocked(input.ToolName) {
 		g.nonHostToolCalls++
 	}
 	g.recordAllowedPreToolLocked(ctx, input, quotaReserved, exemptScratchpad)
@@ -1681,20 +1708,20 @@ func (g *GateController) preToolRemainingGatesLocked(
 	// stuck checkpoint can still reach the human operator instead of dead-looping, and except the
 	// bounded remediation grace budget granted after a remediable workspace rejection. Gate 2 is
 	// pre-empted while a pause is requested: the pause gate below would otherwise deny the very
-	// sofa_checkpoint Gate 2 asks for and the two gates would chase each other.
+	// checkpoint tool Gate 2 asks for and the two gates would chase each other.
 	g.checkCheckpointDueLocked(g.now())
 	if output, ctx := g.preToolCheckpointGateLocked(input, additionalCtx); output != nil {
 		return output, ctx
 	} else {
 		additionalCtx = ctx
 	}
-	// Gate 2b: a requested pause locks every tool except sofa_pause and the human-escalation tools.
+	// Gate 2b: a requested pause locks every tool except the pause tool and the human-escalation tools.
 	if output, ctx := g.preToolPauseGateLocked(input, additionalCtx); output != nil {
 		return output, ctx
 	} else {
 		additionalCtx = ctx
 	}
-	// Gate 1: mustPauseForHuman locks mutating tools until sofa_pause_for_human is called.
+	// Gate 1: mustPauseForHuman locks mutating tools until the human-pause tool is called.
 	if output := g.preToolHumanGateLocked(input, additionalCtx); output != nil {
 		return output, additionalCtx
 	}
@@ -1822,7 +1849,7 @@ func (g *GateController) preToolCheckpointGateLocked(
 	input runtime.PreToolUseInput,
 	additionalCtx string,
 ) (*runtime.PreToolUseOutput, string) {
-	if g.PauseRequested() || !g.checkpointPending || input.ToolName == ToolSofaCheckpoint || isExemptFromCheckpointGate(input.ToolName) {
+	if g.PauseRequested() || !g.checkpointPending || input.ToolName == g.ToolNames().Checkpoint || g.isExemptFromCheckpointGateLocked(input.ToolName) {
 		return nil, additionalCtx
 	}
 	allowed, remaining := g.consumeRemediationGraceLocked()
@@ -1840,7 +1867,7 @@ func (g *GateController) preToolPauseGateLocked(
 	input runtime.PreToolUseInput,
 	additionalCtx string,
 ) (*runtime.PreToolUseOutput, string) {
-	if !g.PauseRequested() || input.ToolName == ToolSofaPause || isExemptFromCheckpointGate(input.ToolName) {
+	if !g.PauseRequested() || input.ToolName == g.ToolNames().Pause || g.isExemptFromCheckpointGateLocked(input.ToolName) {
 		return nil, additionalCtx
 	}
 	allowed, remaining := g.consumeRemediationGraceLocked()
@@ -1873,7 +1900,7 @@ func (g *GateController) preToolHumanGateLocked(
 	}
 	return &runtime.PreToolUseOutput{
 		Allow:             false,
-		DenyReason:        "human confirmation required: answer the human's question and call sofa_pause_for_human before making changes",
+		DenyReason:        "human confirmation required: answer the human's question and call " + g.ToolNames().PauseForHuman + " before making changes",
 		AdditionalContext: additionalCtx,
 	}
 }
@@ -1902,7 +1929,8 @@ func (g *GateController) recordAllowedPreToolLocked(
 	quotaReserved, exemptScratchpad bool,
 ) {
 	if g.turnGate != nil {
-		g.turnGate.addPreToolSlot(ctx, input, quotaReserved, exemptScratchpad)
+		exemptProtocol := g.isExemptProtocolToolLocked(input.ToolName)
+		g.turnGate.addPreToolSlot(ctx, input, quotaReserved, exemptScratchpad, exemptProtocol)
 	}
 	g.syncToolsIdleLocked()
 	g.lastActivityUnixNano = g.now().UnixNano()
@@ -2151,25 +2179,62 @@ func (g *GateController) lockedPhaseHostToolDenial(toolName string, kind HostToo
 	return policy.HostDenyReason(toolName), true
 }
 
-func (g *GateController) isExemptProtocolTool(toolName string) bool {
-	if g == nil {
-		return isExemptProtocolTool(toolName)
-	}
-	return g.policy.IsExemptProtocolTool(toolName)
-}
-
 func (g *GateController) isExemptProtocolToolLocked(toolName string) bool {
 	if g == nil {
 		return isExemptProtocolTool(toolName)
 	}
-	return isExemptProtocolTool(toolName) || toolInSet(toolName, g.exemptProtocolTools)
+	return isExemptProtocolToolWithNames(toolName, g.toolNames.WithDefaults()) || toolInSet(toolName, g.exemptProtocolTools)
+}
+
+func isProtocolHostToolKind(kind HostToolKind) bool {
+	switch kind {
+	case HostToolCheckpoint, HostToolHandoff, HostToolCompleteWork, HostToolCustomTerminate,
+		HostToolBoardReply, HostToolLockedPhase:
+		return true
+	default:
+		return false
+	}
+}
+
+// isExemptProtocolHostToolLocked reports whether a host invocation is exempt from protocol
+// accounting. Explicitly injected exemptions always apply; implicit neutral protocol names apply
+// only to protocol control kinds so ordinary business/read-only tools never inherit exemptions
+// from a name collision.
+func (g *GateController) isExemptProtocolHostToolLocked(toolName string, kind HostToolKind) bool {
+	if g == nil {
+		return isProtocolHostToolKind(kind) && isExemptProtocolTool(toolName)
+	}
+	if toolInSet(toolName, g.exemptProtocolTools) {
+		return true
+	}
+	if !isProtocolHostToolKind(kind) {
+		return false
+	}
+	return isExemptProtocolToolWithNames(toolName, g.toolNames.WithDefaults())
+}
+
+func (g *GateController) isPauseHostToolLocked(toolName string, kind HostToolKind) bool {
+	return kind == HostToolHandoff && strings.TrimSpace(toolName) == g.ToolNames().Pause
 }
 
 // WrapHostTool wraps any host-managed tool (protocol, typed tool, or MCP resource reader)
 // with active tool accounting and Gates 1-4.
 func (g *GateController) WrapHostTool(toolName string, kind HostToolKind, quotaKey string, handler runtime.ToolHandler) runtime.ToolHandler {
+	return g.wrapHostTool(toolName, toolName, kind, quotaKey, handler)
+}
+
+// wrapHostTool wraps a host tool while keeping the protocol gate identity (roleName) separate
+// from the advertised tool name. Barrier/drain lookup, locked-phase denials, and read accounting
+// use the advertised name so a renamed protocol tool follows its own registered drain policy,
+// while protocol admission gates use the role identity.
+func (g *GateController) wrapHostTool(
+	roleName, advertisedName string,
+	kind HostToolKind,
+	quotaKey string,
+	handler runtime.ToolHandler,
+) runtime.ToolHandler {
 	return func(ctx context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
-		if reason, denied := g.lockedPhaseHostToolDenial(toolName, kind); denied {
+		if reason, denied := g.lockedPhaseHostToolDenial(advertisedName, kind); denied {
 			return gateDenyFailure(reason), nil
 		}
 
@@ -2198,7 +2263,7 @@ func (g *GateController) WrapHostTool(toolName string, kind HostToolKind, quotaK
 			return gateDenyFailure(fmt.Sprintf("drain human interjections: %v", err)), nil
 		}
 
-		requiresDrain := g.hostRequiresDrain(toolName, kind)
+		requiresDrain := g.hostRequiresDrain(advertisedName, kind)
 		if requiresDrain && g.turnGate != nil {
 			reclaimed, ack := g.turnGate.flushAndReclaim(ctx)
 			g.rollbackReclaimedQuota(reclaimed)
@@ -2214,7 +2279,7 @@ func (g *GateController) WrapHostTool(toolName string, kind HostToolKind, quotaK
 			}
 		}
 		denial, interjectionCtx, quotaReserved, admitted := g.admitHostToolCall(
-			toolName, call.ArgumentsJSON, kind, quotaKey, interjectionCtx, requiresDrain,
+			roleName, advertisedName, call.ArgumentsJSON, kind, quotaKey, interjectionCtx, requiresDrain,
 		)
 		if !admitted {
 			g.appendPendingAdvisoryToToolOutput(denial)
@@ -2224,12 +2289,12 @@ func (g *GateController) WrapHostTool(toolName string, kind HostToolKind, quotaK
 		var out runtime.ToolOutput
 		var callErr error
 		if g.turnGate != nil {
-			out, callErr = g.turnGate.executeHostTool(ctx, toolName, call, handler)
+			out, callErr = g.turnGate.executeHostTool(ctx, advertisedName, call, handler)
 		} else {
 			out, callErr = handler(ctx, call)
 		}
 		g.finishHostToolCall(
-			ctx, toolName, call.ArgumentsJSON, kind, quotaKey, quotaReserved, interjectionCtx, &out, callErr,
+			ctx, advertisedName, call.ArgumentsJSON, kind, quotaKey, quotaReserved, interjectionCtx, &out, callErr,
 		)
 		return out, callErr
 	}
@@ -2247,7 +2312,7 @@ func (g *GateController) rollbackReclaimedQuota(reclaimed []*adapterSlot) {
 }
 
 func (g *GateController) admitHostToolCall(
-	toolName string,
+	roleName, advertisedName string,
 	argsJSON []byte,
 	kind HostToolKind,
 	quotaKey, interjectionCtx string,
@@ -2261,24 +2326,24 @@ func (g *GateController) admitHostToolCall(
 	} else {
 		interjectionCtx = ctx
 	}
-	handoffOut, handoffCtx, consumeGrace := g.hostToolHandoffGateLocked(toolName, kind, interjectionCtx)
+	handoffOut, handoffCtx, consumeGrace := g.hostToolHandoffGateLocked(advertisedName, kind, interjectionCtx)
 	if handoffOut != nil {
 		return handoffOut, handoffCtx, false, false
 	}
 	interjectionCtx = handoffCtx
 	// Gate 2 is pre-empted by a requested pause so the pause gate is the only gate that fires.
 	g.checkCheckpointDueLocked(g.now())
-	if out, ctx := g.hostToolCheckpointGateLocked(toolName, kind, interjectionCtx); out != nil {
+	if out, ctx := g.hostToolCheckpointGateLocked(roleName, kind, interjectionCtx); out != nil {
 		return out, ctx, false, false
 	} else {
 		interjectionCtx = ctx
 	}
-	if out, ctx := g.hostToolPauseGateLocked(toolName, kind, interjectionCtx); out != nil {
+	if out, ctx := g.hostToolPauseGateLocked(roleName, kind, interjectionCtx); out != nil {
 		return out, ctx, false, false
 	} else {
 		interjectionCtx = ctx
 	}
-	if out := g.hostToolHumanGateLocked(toolName, kind, interjectionCtx); out != nil {
+	if out := g.hostToolHumanGateLocked(roleName, kind, interjectionCtx); out != nil {
 		return out, interjectionCtx, false, false
 	}
 	if out := g.hostToolCompletionGateLocked(kind, requiresDrain, interjectionCtx); out != nil {
@@ -2290,7 +2355,7 @@ func (g *GateController) admitHostToolCall(
 	} else {
 		reserved = quotaReserved
 	}
-	if out := g.hostToolReadGuardLocked(toolName, argsJSON, kind, interjectionCtx); out != nil {
+	if out := g.hostToolReadGuardLocked(advertisedName, argsJSON, kind, interjectionCtx); out != nil {
 		if reserved {
 			g.quota.Rollback(quotaKey)
 		}
@@ -2334,16 +2399,10 @@ func (g *GateController) handoffExemptToolLocked(toolName string) bool {
 }
 
 func (g *GateController) isHostToolExemptFromHandoffLocked(toolName string, kind HostToolKind) bool {
-	if g.handoffExemptToolLocked(toolName) {
+	if g.resolvedHandoffPolicyLocked().ExemptTool(toolName) || isProtocolHostToolKind(kind) {
 		return true
 	}
-	switch kind {
-	case HostToolCheckpoint, HostToolHandoff, HostToolCompleteWork, HostToolCustomTerminate,
-		HostToolBoardReply, HostToolLockedPhase:
-		return true
-	default:
-		return false
-	}
+	return g.isExemptProtocolHostToolLocked(toolName, kind)
 }
 
 func (g *GateController) hostToolRoundGateLocked(interjectionCtx string) (*runtime.ToolOutput, string) {
@@ -2360,9 +2419,9 @@ func (g *GateController) hostToolCheckpointGateLocked(
 	kind HostToolKind,
 	interjectionCtx string,
 ) (*runtime.ToolOutput, string) {
-	// Gate 2: checkpointPending blocks all host tools except sofa_checkpoint, human-escalation tools,
+	// Gate 2: checkpointPending blocks all host tools except the checkpoint tool, human-escalation tools,
 	// and the bounded remediation grace budget. Completion/terminate kinds never consume grace.
-	if g.PauseRequested() || !g.checkpointPending || kind == HostToolCheckpoint || isExemptFromCheckpointGate(toolName) {
+	if g.PauseRequested() || !g.checkpointPending || kind == HostToolCheckpoint || g.isExemptFromCheckpointGateHostLocked(toolName, kind) {
 		return nil, interjectionCtx
 	}
 	allowed, remaining := false, 0
@@ -2381,8 +2440,8 @@ func (g *GateController) hostToolPauseGateLocked(
 	kind HostToolKind,
 	interjectionCtx string,
 ) (*runtime.ToolOutput, string) {
-	// Gate 2b: a requested pause locks every host tool except sofa_pause and human-escalation tools.
-	if !g.PauseRequested() || toolName == ToolSofaPause || isExemptFromCheckpointGate(toolName) {
+	// Gate 2b: a requested pause locks every host tool except the pause tool and human-escalation tools.
+	if !g.PauseRequested() || g.isPauseHostToolLocked(toolName, kind) || g.isExemptFromCheckpointGateHostLocked(toolName, kind) {
 		return nil, interjectionCtx
 	}
 	allowed, remaining := false, 0
@@ -2398,10 +2457,10 @@ func (g *GateController) hostToolPauseGateLocked(
 
 func (g *GateController) hostToolHumanGateLocked(toolName string, kind HostToolKind, interjectionCtx string) *runtime.ToolOutput {
 	// Gate 1: mustPauseForHuman locks mutating/completion/decision/escalate tools.
-	if !g.mustPauseForHuman || isAllowedDuringHumanPause(toolName, kind) {
+	if !g.mustPauseForHuman || g.isAllowedDuringHumanPauseLocked(toolName, kind) {
 		return nil
 	}
-	out := gateDenyFailure(appendContext("human confirmation required: answer the human's question and call sofa_pause_for_human before making changes", interjectionCtx))
+	out := gateDenyFailure(appendContext("human confirmation required: answer the human's question and call "+g.ToolNames().PauseForHuman+" before making changes", interjectionCtx))
 	return &out
 }
 
@@ -2409,7 +2468,7 @@ func (g *GateController) hostToolCompletionGateLocked(kind HostToolKind, require
 	// Completion and termination stay blocked until every human board message has a reply.
 	if isCompletionKind(kind) && g.unrepliedHumanMessages > 0 {
 		g.turnRejectedHandoffs++
-		out := modelProtocolRejection(appendContext(unansweredHumanBoardMessageRejection, interjectionCtx))
+		out := modelProtocolRejection(appendContext(g.unansweredHumanBoardMessageRejection(), interjectionCtx))
 		return &out
 	}
 	// Barrier host tools wait for a Flush plus zero in-flight non-host calls;
@@ -2459,7 +2518,7 @@ func (g *GateController) finishHostToolCall(
 ) {
 	succeeded := callErr == nil && out.HandlerError == ""
 	_, nonProtocol := hostToolReadCategory(kind)
-	if nonProtocol && g.isExemptProtocolToolLocked(toolName) {
+	if nonProtocol && g.isExemptProtocolHostToolLocked(toolName, kind) {
 		nonProtocol = false
 	}
 	var sampled sampledWorkspaceSnapshot
@@ -2551,7 +2610,7 @@ func (g *GateController) resetCheckpointCountersLocked(diary DiaryInput) {
 }
 
 // completePause ends the Work session after the Agent answered a controller pause request with
-// sofa_pause: the accepted diary is treated exactly like a checkpoint, then the phase completes with
+// the pause tool: the accepted diary is treated exactly like a checkpoint, then the phase completes with
 // OutcomePaused so the controller regains control and can release the node's slot claim.
 func (g *GateController) completePause(diary DiaryInput) {
 	g.mu.Lock()
@@ -2610,18 +2669,25 @@ func (g *GateController) completeRound(outcome PhaseOutcome) {
 	g.mu.Unlock()
 }
 
-// isExemptFromCheckpointGate reports whether toolName may run while Gate 2 (checkpointPending) is
+// isExemptFromCheckpointGateLocked reports whether toolName may run while Gate 2 (checkpointPending) is
 // still locking every other tool. The human-decision, pause, escalation, and board-reply tools stay
 // callable so an Agent whose checkpoint is stuck on a host-side issue can ask the human operator for
-// help immediately instead of dead-looping on sofa_checkpoint. Mutating, completion, and terminate
+// help immediately instead of dead-looping on the checkpoint tool. Mutating, completion, and terminate
 // tools deliberately stay blocked.
-func isExemptFromCheckpointGate(toolName string) bool {
+func (g *GateController) isExemptFromCheckpointGateLocked(toolName string) bool {
+	names := g.ToolNames()
 	switch strings.TrimSpace(toolName) {
-	case ToolSofaRequestDecision, ToolSofaPauseForHuman, ToolSofaEscalate, ToolSofaPostMessage:
+	case names.RequestDecision, names.PauseForHuman, names.Escalate, names.PostMessage:
 		return true
 	default:
 		return false
 	}
+}
+
+// isExemptFromCheckpointGateHostLocked qualifies the name-based checkpoint-gate exemptions with
+// the explicit host role so ordinary business/read-only host tools never inherit them by name.
+func (g *GateController) isExemptFromCheckpointGateHostLocked(toolName string, kind HostToolKind) bool {
+	return isProtocolHostToolKind(kind) && g.isExemptFromCheckpointGateLocked(toolName)
 }
 
 func isHandoffKind(kind HostToolKind) bool {
@@ -2632,12 +2698,16 @@ func isCompletionKind(kind HostToolKind) bool {
 	return kind == HostToolCompleteWork || kind == HostToolCustomTerminate
 }
 
-func isAllowedDuringHumanPause(toolName string, kind HostToolKind) bool {
+func (g *GateController) isAllowedDuringHumanPauseLocked(toolName string, kind HostToolKind) bool {
 	if kind == HostToolCheckpoint || kind == HostToolReadOnly || kind == HostToolBoardReply {
 		return true
 	}
-	return toolName == ToolSofaPauseForHuman || toolName == ToolSofaCheckpoint ||
-		toolName == ToolSofaPause || toolName == ToolSofaPostMessage || toolName == "sofa_read_mcp_resource"
+	if !isProtocolHostToolKind(kind) {
+		return false
+	}
+	names := g.ToolNames()
+	return toolName == names.PauseForHuman || toolName == names.Checkpoint ||
+		toolName == names.Pause || toolName == names.PostMessage
 }
 
 // WrapReadOnlyHostTool wraps a read-only host tool handler under HostToolReadOnly gating.
@@ -2681,10 +2751,14 @@ func correlationKey(toolCallID string) string {
 	return ""
 }
 
-func formatInterjectionsContext(items []HumanInterjection) string {
+// FormatInterjectionsContext renders drained human interjections as model-facing context.
+// pauseForHumanTool names the tool the model should call to answer a confirmation request;
+// an empty name falls back to DefaultProtocolToolNames().PauseForHuman.
+func FormatInterjectionsContext(items []HumanInterjection, pauseForHumanTool string) string {
 	if len(items) == 0 {
 		return ""
 	}
+	pauseForHumanTool = protocolToolNameOrDefault(pauseForHumanTool, DefaultProtocolToolNames().PauseForHuman)
 	header := "[Human Interjection]"
 	for _, item := range items {
 		if item.Source.EffectiveKind() == CallerKindMCP {
@@ -2701,7 +2775,7 @@ func formatInterjectionsContext(items []HumanInterjection) string {
 		}
 		b.WriteString(FormatInterjectionForLLM(item))
 		if item.WaitForConfirmation {
-			b.WriteString(" [WAIT_FOR_CONFIRMATION: answer the human and call sofa_pause_for_human]")
+			b.WriteString(" [WAIT_FOR_CONFIRMATION: answer the human and call " + pauseForHumanTool + "]")
 		}
 	}
 	return b.String()

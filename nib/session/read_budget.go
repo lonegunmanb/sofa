@@ -35,6 +35,7 @@ type CappedReadOnlyBucket struct {
 	permissionMode           string
 	readOnlyBudgetExempt     bool
 	exemptProtocolTools      map[string]struct{}
+	toolNames                ProtocolToolNames
 }
 
 // NewCappedReadOnlyBucket creates a bucket with the given cap and optional session role
@@ -84,6 +85,14 @@ func (b *CappedReadOnlyBucket) SetExemptProtocolTools(names []string) {
 	b.exemptProtocolTools = normalizeToolSet(names)
 }
 
+// SetToolNames configures the protocol tool names used for read-budget exemptions
+// and denial guidance.
+func (b *CappedReadOnlyBucket) SetToolNames(names ProtocolToolNames) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.toolNames = names.WithDefaults()
+}
+
 // SeedInitialDigest establishes the initial workspace fingerprint baseline.
 func (b *CappedReadOnlyBucket) SeedInitialDigest(digest string) {
 	if digest == "" {
@@ -117,7 +126,7 @@ func (b *CappedReadOnlyBucket) isExemptSessionLocked() bool {
 // IsExemptProtocolTool reports whether toolName is a protocol control tool that must never
 // consume read-only exploration budget.
 func IsExemptProtocolTool(toolName string) bool {
-	return isExemptProtocolTool(toolName)
+	return isExemptProtocolToolWithNames(toolName, DefaultProtocolToolNames())
 }
 
 // IsExemptProtocolTool mirrors the package helper for callers holding a bucket.
@@ -128,13 +137,22 @@ func (b *CappedReadOnlyBucket) IsExemptProtocolTool(toolName string) bool {
 }
 
 func (b *CappedReadOnlyBucket) isExemptProtocolToolLocked(toolName string) bool {
-	return isExemptProtocolTool(toolName) || toolInSet(toolName, b.exemptProtocolTools)
+	return isExemptProtocolToolWithNames(toolName, b.toolNames.WithDefaults()) || toolInSet(toolName, b.exemptProtocolTools)
 }
 
 func isExemptProtocolTool(toolName string) bool {
-	switch strings.TrimSpace(toolName) {
-	case ToolSofaCheckpoint, ToolSofaCompleteWork, ToolSofaRequestDecision,
-		ToolSofaPostMessage, ToolSofaPause, ToolSofaPauseForHuman, ToolSofaEscalate:
+	return isExemptProtocolToolWithNames(toolName, DefaultProtocolToolNames())
+}
+
+func isExemptProtocolToolWithNames(toolName string, names ProtocolToolNames) bool {
+	trimmed := strings.TrimSpace(toolName)
+	if trimmed == "" {
+		return false
+	}
+	names = names.WithDefaults()
+	switch trimmed {
+	case names.Checkpoint, names.Complete, names.RequestDecision,
+		names.PostMessage, names.Pause, names.PauseForHuman, names.Escalate:
 		return true
 	default:
 		return false
@@ -156,10 +174,40 @@ func (b *CappedReadOnlyBucket) AdmitWithScratchpad(
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.ensureDefaultsLocked()
-	if b.isExemptSessionLocked() || b.isExemptProtocolToolLocked(toolName) {
+	return b.admitWithScratchpadLocked(cat, toolName, commandPreview, b.isExemptProtocolToolLocked(toolName))
+}
+
+// AdmitHostTool admits a host tool call using the host-role-qualified protocol exemption
+// decision so ordinary host tools whose names match protocol defaults still consume budget.
+func (b *CappedReadOnlyBucket) AdmitHostTool(
+	cat runtime.ToolCategory,
+	toolName, commandPreview string,
+	protocolExempt bool,
+) (bool, string, bool) {
+	allow, deny, probation, _ := b.admitHostToolWithScratchpad(cat, toolName, commandPreview, protocolExempt)
+	return allow, deny, probation
+}
+
+func (b *CappedReadOnlyBucket) admitHostToolWithScratchpad(
+	cat runtime.ToolCategory,
+	toolName, commandPreview string,
+	protocolExempt bool,
+) (bool, string, bool, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.ensureDefaultsLocked()
+	return b.admitWithScratchpadLocked(cat, toolName, commandPreview, protocolExempt)
+}
+
+func (b *CappedReadOnlyBucket) admitWithScratchpadLocked(
+	cat runtime.ToolCategory,
+	toolName, commandPreview string,
+	protocolExempt bool,
+) (bool, string, bool, bool) {
+	if b.isExemptSessionLocked() || protocolExempt {
 		return true, "", false, false
 	}
-	if b.scratchpadExemptionAllowedLocked(toolName) {
+	if b.scratchpadExemptionAllowedWithProtocolLocked(toolName, protocolExempt) {
 		b.scratchpadExemptionCount++
 		return true, "", false, true
 	}
@@ -181,7 +229,11 @@ func (b *CappedReadOnlyBucket) scratchpadExemptAvailable(toolName string) bool {
 }
 
 func (b *CappedReadOnlyBucket) scratchpadExemptionAllowedLocked(toolName string) bool {
-	if b.isExemptSessionLocked() || b.isExemptProtocolToolLocked(toolName) {
+	return b.scratchpadExemptionAllowedWithProtocolLocked(toolName, b.isExemptProtocolToolLocked(toolName))
+}
+
+func (b *CappedReadOnlyBucket) scratchpadExemptionAllowedWithProtocolLocked(toolName string, protocolExempt bool) bool {
+	if b.isExemptSessionLocked() || protocolExempt {
 		return false
 	}
 	return isScratchpadExemptTool(toolName) && b.scratchpadExemptionCount < scratchpadExemptionCap
@@ -216,7 +268,7 @@ func (b *CappedReadOnlyBucket) admitAtZeroLocked(cat runtime.ToolCategory, toolN
 	if isExec && shellClass == ShellCommandVerifier && b.currentDigest != "" && b.verifierUsedAtDigest != b.currentDigest {
 		return true, "", false
 	}
-	return false, formatProbationLockedDeny(b.cap), false
+	return false, b.formatProbationLockedDeny(b.cap), false
 }
 
 func isKnownWriteTool(toolName string) bool {
@@ -407,7 +459,8 @@ func formatQuotaExhaustedDeny(cap int) string {
 	)
 }
 
-func formatProbationLockedDeny(cap int) string {
+func (b *CappedReadOnlyBucket) formatProbationLockedDeny(cap int) string {
+	names := b.toolNames.WithDefaults()
 	return fmt.Sprintf(
 		"BLOCKED: Read-only exploration quota exhausted (0/%d) and all %d probation passes are spent "+
 			"at this unchanged workspace snapshot. Structured write tools "+
@@ -416,8 +469,8 @@ func formatProbationLockedDeny(cap int) string {
 			"execute a concrete file write now to advance the workspace snapshot, or call a protocol tool such as %s or %s.",
 		cap,
 		DefaultProbationPassesPerDigest,
-		ToolSofaCheckpoint,
-		ToolSofaRequestDecision,
+		names.Checkpoint,
+		names.RequestDecision,
 	)
 }
 

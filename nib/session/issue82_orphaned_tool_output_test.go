@@ -187,12 +187,12 @@ func issue82CallHost(t *testing.T, ctx context.Context, cfg runtime.SessionConfi
 
 func issue82CompleteWork(t *testing.T, ctx context.Context, s *issue82Session) (runtime.TurnSummary, error) {
 	t.Helper()
-	posted := issue82CallHost(t, ctx, s.cfg, "tc-post-board", ToolSofaPostMessage, map[string]any{
+	posted := issue82CallHost(t, ctx, s.cfg, "tc-post-board", DefaultProtocolToolNames().PostMessage, map[string]any{
 		"message": "acknowledged interjections",
 	})
 	require.Equal(t, runtime.HostToolResultSuccess, posted.ResultType)
 	require.Contains(t, posted.TextResultForLLM, `"accepted":true`)
-	completed := issue82CallHost(t, ctx, s.cfg, "tc-complete-work", ToolSofaCompleteWork, map[string]any{
+	completed := issue82CallHost(t, ctx, s.cfg, "tc-complete-work", DefaultProtocolToolNames().Complete, map[string]any{
 		"summary": "completed after orphaned-tool recovery",
 	})
 	require.Equal(t, runtime.HostToolResultSuccess, completed.ResultType)
@@ -270,7 +270,7 @@ func TestIssue82_MidFlightInterjectionDeferredAndRecoveredWithFreshSession(t *te
 			require.NoError(t, issue82PostTool(tctx, s.cfg, "tc-inflight-1", "view", true))
 			require.NoError(t, issue82PostTool(tctx, s.cfg, "tc-inflight-2", "view", true))
 
-			checkpoint := issue82CallHost(t, tctx, s.cfg, "tc-ckpt", ToolSofaCheckpoint, map[string]any{
+			checkpoint := issue82CallHost(t, tctx, s.cfg, "tc-ckpt", DefaultProtocolToolNames().Checkpoint, map[string]any{
 				"completed":  []string{"CHECKPOINT_ISSUE82_COMPLETED"},
 				"next_steps": []string{"CHECKPOINT_ISSUE82_NEXT"},
 			})
@@ -629,7 +629,7 @@ func TestIssue82_RepeatedFreshSessionRecoveryPreservesPendingInterjections(t *te
 func TestIssue82TurnGateStreamStartedCallNotReclaimedAsOrphan(t *testing.T) {
 	ctx := context.Background()
 	gates := newSlice238Gate(GateControllerConfig{})
-	_, completeWork := NewCompleteTool(ToolSofaCompleteWork, "", gates, nil)
+	_, completeWork := NewCompleteTool(DefaultProtocolToolNames().Complete, "", gates, nil)
 	require.NotNil(t, completeWork)
 
 	pre, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
@@ -650,7 +650,7 @@ func TestIssue82TurnGateStreamStartedCallNotReclaimedAsOrphan(t *testing.T) {
 
 	out, err := completeWork(ctx, runtime.ToolInvocation{
 		ToolCallID:    "done-live",
-		ToolName:      ToolSofaCompleteWork,
+		ToolName:      DefaultProtocolToolNames().Complete,
 		ArgumentsJSON: []byte(`{"summary":"done"}`),
 	})
 	require.NoError(t, err)

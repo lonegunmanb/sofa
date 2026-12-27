@@ -140,9 +140,9 @@ func TestTurnGateRegression_92ToolDriftAndSubagentLeak(t *testing.T) {
 			Kind: runtime.EventSubagentStarted, SubagentName: "sub-1",
 		})
 
-		_, invoke := NewCompleteTool(ToolSofaCompleteWork, "", gate, nil)
+		_, invoke := NewCompleteTool(DefaultProtocolToolNames().Complete, "", gate, nil)
 		out, err := invoke(ctx, runtime.ToolInvocation{
-			ToolCallID: "complete", ToolName: ToolSofaCompleteWork,
+			ToolCallID: "complete", ToolName: DefaultProtocolToolNames().Complete,
 			ArgumentsJSON: []byte(`{"summary":"done"}`),
 		})
 		require.NoError(t, err)
@@ -160,7 +160,7 @@ func TestTurnGateRegression_92ToolDriftAndSubagentLeak(t *testing.T) {
 		assert.Equal(t, 0, gate.ActiveToolCalls())
 
 		after, err := invoke(ctx, runtime.ToolInvocation{
-			ToolCallID: "complete-after", ToolName: ToolSofaCompleteWork,
+			ToolCallID: "complete-after", ToolName: DefaultProtocolToolNames().Complete,
 			ArgumentsJSON: []byte(`{"summary":"done"}`),
 		})
 		require.NoError(t, err)
@@ -440,9 +440,9 @@ func TestTurnGateRegression_97PrecheckBrokenChainCrossPipelineAndHandoff(t *test
 		})
 		require.Equal(t, 1, gate.ActiveToolCalls())
 
-		_, invoke := NewCompleteTool(ToolSofaCompleteWork, "", gate, nil)
+		_, invoke := NewCompleteTool(DefaultProtocolToolNames().Complete, "", gate, nil)
 		out, err := invoke(ctx, runtime.ToolInvocation{
-			ToolCallID: "complete-live", ToolName: ToolSofaCompleteWork,
+			ToolCallID: "complete-live", ToolName: DefaultProtocolToolNames().Complete,
 			ArgumentsJSON: []byte(`{"summary":"premature"}`),
 		})
 		require.NoError(t, err)
@@ -501,9 +501,9 @@ func TestTurnGateRegression_97PrecheckBrokenChainCrossPipelineAndHandoff(t *test
 
 		gate.ObserveSessionEvent(gate.SessionGeneration(), runtime.Event{Kind: runtime.EventModelStepStarted})
 		gate.ObserveSessionEvent(gate.SessionGeneration(), handoffPressureEvent(164000, 200000, 0.82))
-		_, invoke := NewCheckpointTool(ToolSofaCheckpoint, "", gate, nil)
+		_, invoke := NewCheckpointTool(DefaultProtocolToolNames().Checkpoint, "", gate, nil)
 		out, err := invoke(ctx, runtime.ToolInvocation{
-			ToolCallID: "checkpoint-97", ToolName: ToolSofaCheckpoint,
+			ToolCallID: "checkpoint-97", ToolName: DefaultProtocolToolNames().Checkpoint,
 			ArgumentsJSON: []byte(`{"completed":["saved orphan flush"],"next_steps":["continue in fresh session"]}`),
 		})
 		require.NoError(t, err)
@@ -544,7 +544,7 @@ func TestTurnGateRegression_97PrecheckBrokenChainCrossPipelineAndHandoff(t *test
 			}
 			onEvent(runtime.Event{Kind: runtime.EventModelStepStarted})
 			onEvent(handoffPressureEvent(164000, 200000, 0.82))
-			out, err := handoffInvokeHost(tctx, cfg, "tg97-checkpoint", ToolSofaCheckpoint, map[string]any{
+			out, err := handoffInvokeHost(tctx, cfg, "tg97-checkpoint", DefaultProtocolToolNames().Checkpoint, map[string]any{
 				"completed":  []string{"saved turn gate handoff"},
 				"next_steps": []string{"continue in fresh session"},
 			})
@@ -560,7 +560,7 @@ func TestTurnGateRegression_97PrecheckBrokenChainCrossPipelineAndHandoff(t *test
 			tctx context.Context, _ *handoffTestSession, cfg runtime.SessionConfig,
 			_ string, _ func(runtime.Event),
 		) (runtime.TurnSummary, error) {
-			out, err := handoffInvokeHost(tctx, cfg, "tg97-complete", ToolSofaCompleteWork, map[string]any{
+			out, err := handoffInvokeHost(tctx, cfg, "tg97-complete", DefaultProtocolToolNames().Complete, map[string]any{
 				"summary": "turn gate issue 97 complete",
 			})
 			if err != nil {

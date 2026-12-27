@@ -23,7 +23,7 @@ const HostToolNegotiation = nibsession.HostToolLockedPhase
 const HostToolReadOnly = nibsession.HostToolReadOnly
 const OutcomeAgentEscalated = nibsession.OutcomeAgentEscalated
 const OutcomePaused = nibsession.OutcomePaused
-const OutcomeQCCompleted nibsession.OutcomeStatus = "qc_completed"
+const OutcomeQCCompleted OutcomeStatus = "qc_completed"
 const OutcomeSucceeded = nibsession.OutcomeSucceeded
 const OutcomeWaitingHuman = nibsession.OutcomeWaitingHuman
 
@@ -108,8 +108,24 @@ type TurnAccounting = nibsession.TurnAccounting
 
 var IsReadOnlyBuiltInTool = nibsession.IsReadOnlyBuiltInTool
 
+// SofaProtocolToolNames returns the sofa protocol tool names for a GateController or phase.
+func SofaProtocolToolNames() nibsession.ProtocolToolNames {
+	return nibsession.ProtocolToolNames{
+		Checkpoint:      ToolSofaCheckpoint,
+		Pause:           ToolSofaPause,
+		Complete:        ToolSofaCompleteWork,
+		RequestDecision: ToolSofaRequestDecision,
+		PauseForHuman:   ToolSofaPauseForHuman,
+		Escalate:        ToolSofaEscalate,
+		PostMessage:     ToolSofaPostMessage,
+	}
+}
+
 // NewGateController constructs a sofa-aware GateController, defaulting to sofa's session policy.
 var NewGateController = func(cfg GateControllerConfig) *GateController {
 	cfg.Policy = withSofaPolicy(cfg.Policy)
+	if cfg.ToolNames == (nibsession.ProtocolToolNames{}) {
+		cfg.ToolNames = SofaProtocolToolNames()
+	}
 	return nibsession.NewGateController(cfg)
 }

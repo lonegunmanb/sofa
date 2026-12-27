@@ -664,7 +664,8 @@ func (g *GateController) hostToolReadGuardLocked(
 	interjectionCtx string,
 ) *runtime.ToolOutput {
 	cat, ok := hostToolReadCategory(kind)
-	if !ok || g.isExemptProtocolToolLocked(toolName) {
+	protocolExempt := g.isExemptProtocolHostToolLocked(toolName, kind)
+	if !ok || protocolExempt {
 		return nil
 	}
 	readKey, isPureRead := BuildCanonicalReadKey(cat, toolName, argsJSON, "")
@@ -675,7 +676,7 @@ func (g *GateController) hostToolReadGuardLocked(
 		}
 	}
 	if g.readBucket != nil {
-		if allow, reason, _ := g.readBucket.Admit(cat, toolName, ""); !allow {
+		if allow, reason, _ := g.readBucket.AdmitHostTool(cat, toolName, "", protocolExempt); !allow {
 			out := gateDenyFailure(appendContext(reason, interjectionCtx))
 			return &out
 		}
@@ -702,7 +703,7 @@ func (g *GateController) settleHostReadBudgetLocked(
 	sampled sampledWorkspaceSnapshot,
 ) string {
 	cat, nonProtocol := hostToolReadCategory(kind)
-	if !nonProtocol || g.isExemptProtocolToolLocked(toolName) {
+	if !nonProtocol || g.isExemptProtocolHostToolLocked(toolName, kind) {
 		return ""
 	}
 	readKey, _ := BuildCanonicalReadKey(cat, toolName, argsJSON, "")
@@ -732,10 +733,10 @@ func (g *GateController) postCommitStallAdvisoryLocked() string {
 	calls := g.callsSinceLastMutationLocked()
 	soft, hard := g.resolvedPostCommitStallThresholdsLocked()
 	if calls >= hard {
-		return postCommitStallHardWarning(calls)
+		return g.postCommitStallHardWarning(calls)
 	}
 	if calls >= soft {
-		return postCommitStallSoftWarning(calls)
+		return g.postCommitStallSoftWarning(calls)
 	}
 	return ""
 }

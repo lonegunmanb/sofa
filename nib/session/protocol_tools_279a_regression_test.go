@@ -210,8 +210,9 @@ func TestProtocolToolConstructorsIncludeConfiguredNameInSemanticRejections(t *te
 }
 
 type protocolPauseRegressionHooks struct {
-	mu          sync.Mutex
-	checkpoints int
+	mu           sync.Mutex
+	checkpoints  int
+	onCheckpoint func()
 }
 
 func (h *protocolPauseRegressionHooks) DrainInterjections(context.Context) ([]session.HumanInterjection, error) {
@@ -221,7 +222,11 @@ func (h *protocolPauseRegressionHooks) DrainInterjections(context.Context) ([]se
 func (h *protocolPauseRegressionHooks) OnCheckpointRequested(context.Context, session.DiaryInput) error {
 	h.mu.Lock()
 	h.checkpoints++
+	onCheckpoint := h.onCheckpoint
 	h.mu.Unlock()
+	if onCheckpoint != nil {
+		onCheckpoint()
+	}
 	return nil
 }
 
@@ -237,7 +242,7 @@ func (h *protocolPauseRegressionHooks) checkpointCount() int {
 
 func TestNamedCooperativePauseRegression(t *testing.T) {
 	diary := `{"completed":["saved work"],"next_steps":["continue"]}`
-	for _, name := range []string{session.ToolSofaPause, "pause_task"} {
+	for _, name := range []string{session.DefaultProtocolToolNames().Pause, "pause_task"} {
 		t.Run(name, func(t *testing.T) {
 			var paused atomic.Bool
 			var flushes atomic.Int32
@@ -258,8 +263,7 @@ func TestNamedCooperativePauseRegression(t *testing.T) {
 				t.Fatalf("pre-pause call returned error: %v", err)
 			}
 			if !strings.Contains(before.TextResultForLLM, `"accepted":false`) ||
-				!strings.Contains(before.TextResultForLLM, name) ||
-				!strings.Contains(before.TextResultForLLM, "only available after the controller requested a pause") {
+				!strings.Contains(before.TextResultForLLM, name+": only available after the controller requested a pause") {
 				t.Fatalf("pre-pause call must be rejected with the configured name, got %s", before.TextResultForLLM)
 			}
 			if _, done := gates.Outcome(); done {

@@ -95,6 +95,7 @@ func RunArbitratorPhase(ctx context.Context, cfg ArbitratorSessionConfig) (Arbit
 		Now:                    cfg.Now,
 		SessionCloseTimeout:    cfg.SessionCloseTimeout,
 		Policy:                 sofaArbitratorSessionPolicy(),
+		ToolNames:              SofaProtocolToolNames(),
 		ReadOnlyCheckpointRole: true,
 		ReadOnlyBudgetExempt:   true,
 		ExemptProtocolTools:    []string{ArbitratorOpinionToolName},

@@ -15,12 +15,12 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/git"
+	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	nibcheckpoint "github.com/lonegunmanb/sofa/nib/checkpoint"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/lonegunmanb/sofa/nib/model"
-	"github.com/lonegunmanb/sofa/nib/session"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 

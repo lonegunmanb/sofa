@@ -92,6 +92,9 @@ type GenericPhaseConfig struct {
 	SessionCloseTimeout time.Duration
 	// Policy injects domain-specific roles, protocol tools, handoff, and locked-phase behavior.
 	Policy SessionPolicy
+	// ToolNames names the protocol control tools exposed by this phase. Empty fields use
+	// neutral defaults.
+	ToolNames ProtocolToolNames
 	// HandoffPolicy injects context-watermark handoff behavior for this phase. A non-zero
 	// policy overrides Policy.Handoff/HandoffForRole for every role.
 	HandoffPolicy HandoffPolicy
@@ -300,7 +303,7 @@ func handoffStatusSection(gates *GateController, snap WorkspaceSnapshot) string 
 	if gates != nil {
 		if pending := gates.PendingTurnInterjections(); len(pending) > 0 {
 			b.WriteString("\n\n")
-			b.WriteString(formatInterjectionsContext(pending))
+			b.WriteString(FormatInterjectionsContext(pending, gates.ToolNames().PauseForHuman))
 		}
 		gates.MarkRecoveryInterjectionsDelivered()
 	}
@@ -493,6 +496,7 @@ func genericGateControllerConfig(
 		WritablePaths:                   cfg.WritablePaths,
 		OnEvent:                         relay.forward,
 		Policy:                          gatePolicy,
+		ToolNames:                       cfg.ToolNames,
 		HandoffPolicy:                   cfg.HandoffPolicy,
 		LockedPhasePolicy:               cfg.LockedPhasePolicy,
 		ReadOnlyCheckpointRole:          cfg.ReadOnlyCheckpointRole,
@@ -592,7 +596,7 @@ func openGenericPhaseSession(
 	maxProto, maxTurns := resolvePhaseTurnLimits(cfg.MaxProtocolAttempts, cfg.MaxTurns)
 	terminalTool := cfg.NativeTerminalTool
 	if setup.hasTerminate {
-		terminalTool = customTerminateToolName(cfg.ToolBindings)
+		terminalTool = customTerminateToolName(cfg.ToolBindings, setup.gates.ToolNames().Complete)
 	}
 	return &openedPhaseSession{
 		session: sess, emit: emit, closeCurrent: closeCurrent, recover: recoverSession,
@@ -886,7 +890,7 @@ func outputTruncationContinuationPrompt(p turnLoopParams, consecutive int, cause
 	prompt = appendOutputTruncationGateReminders(prompt, p.Gates)
 	if p.Gates != nil {
 		if deferred := p.Gates.DrainDeferredInterjections(); len(deferred) > 0 {
-			prompt = mergePreTurnInterjections(prompt, deferred, p.Gates.MustPauseForHuman(), p.InterjectionPolicy)
+			prompt = mergePreTurnInterjections(prompt, deferred, p.Gates.MustPauseForHuman(), p.InterjectionPolicy, p.Gates.ToolNames())
 		}
 	}
 	return prompt
@@ -915,13 +919,13 @@ func appendOutputTruncationGateReminders(prompt string, gates *GateController) s
 		return prompt
 	}
 	if gates.PauseRequested() {
-		prompt = appendPromptSection(prompt, pauseReminderPrompt)
+		prompt = appendPromptSection(prompt, pauseReminderPrompt(gates.ToolNames()))
 	}
 	if gates.CheckpointPending() {
-		prompt = appendPromptSection(prompt, checkpointReminderPrompt())
+		prompt = appendPromptSection(prompt, checkpointReminderPrompt(gates.ToolNames()))
 	}
 	if gates.MustPauseForHuman() {
-		prompt = appendPromptSection(prompt, humanPauseReminderPrompt())
+		prompt = appendPromptSection(prompt, humanPauseReminderPrompt(gates.ToolNames()))
 	}
 	return prompt
 }
@@ -934,10 +938,10 @@ func rebuildPromptAfterTurnZeroTruncation(p turnLoopParams, initialTaskPrompt st
 		return prompt
 	}
 	if p.Gates.PauseRequested() {
-		prompt = appendPromptSection(prompt, pauseReminderPrompt)
+		prompt = appendPromptSection(prompt, pauseReminderPrompt(p.Gates.ToolNames()))
 	}
 	if p.Gates.MustPauseForHuman() {
-		prompt = appendPromptSection(prompt, humanPauseReminderPrompt())
+		prompt = appendPromptSection(prompt, humanPauseReminderPrompt(p.Gates.ToolNames()))
 	}
 	return prompt
 }
@@ -1022,13 +1026,13 @@ func firstTurnPrompt(ctx context.Context, p turnLoopParams) (string, string, err
 	}
 	initialTaskPrompt := p.InitialPrompt
 	if len(drained) > 0 {
-		initialTaskPrompt = mergePreTurnInterjections(p.InitialPrompt, drained, p.Gates.MustPauseForHuman(), p.InterjectionPolicy)
+		initialTaskPrompt = mergePreTurnInterjections(p.InitialPrompt, drained, p.Gates.MustPauseForHuman(), p.InterjectionPolicy, p.Gates.ToolNames())
 	}
 	prompt := initialTaskPrompt
 	// A pause requested before the first turn still needs the task prompt, so the reminder is
 	// appended instead of replacing it.
 	if p.Gates.PauseRequested() {
-		prompt = appendPromptSection(prompt, pauseReminderPrompt)
+		prompt = appendPromptSection(prompt, pauseReminderPrompt(p.Gates.ToolNames()))
 	}
 	if !p.diarySummarySuppressed() && !p.DiarySummaryInSystemPrompt {
 		prompt = appendGateRecentDiarySummary(prompt, p.Gates)
@@ -1049,10 +1053,10 @@ func nextTurnPromptAfterResult(
 	// A turn that printed pseudo tool-call syntax without a native call gets a targeted correction
 	// while still consuming a protocol attempt.
 	if pseudoTrigger != pseudoToolCallNone && acc.BusinessToolCalls == 0 && acc.CheckpointCalls == 0 {
-		nextPrompt = pseudoToolCallNudgePrompt(pseudoTrigger, p.NativeTerminalTool)
+		nextPrompt = pseudoToolCallNudgePrompt(pseudoTrigger, p.NativeTerminalTool, p.Gates.ToolNames())
 	}
 	if len(acc.DeferredInterjections) > 0 {
-		nextPrompt = mergePreTurnInterjections(nextPrompt, acc.DeferredInterjections, p.Gates.MustPauseForHuman(), p.InterjectionPolicy)
+		nextPrompt = mergePreTurnInterjections(nextPrompt, acc.DeferredInterjections, p.Gates.MustPauseForHuman(), p.InterjectionPolicy, p.Gates.ToolNames())
 	}
 	return nextPrompt, attempts, nil
 }
@@ -1069,12 +1073,12 @@ func continuationPromptForGateState(
 		if before.pauseRequested {
 			protocolAttempts++
 		}
-		return pauseReminderPrompt, protocolAttempts
+		return pauseReminderPrompt(p.Gates.ToolNames()), protocolAttempts
 	case p.Gates.CheckpointPending():
 		if before.checkpointPending && acc.CheckpointCalls == 0 {
 			protocolAttempts++
 		}
-		prompt := checkpointReminderPrompt()
+		prompt := checkpointReminderPrompt(p.Gates.ToolNames())
 		if !p.diarySummarySuppressed() {
 			prompt = appendGateRecentDiarySummary(prompt, p.Gates)
 		}
@@ -1083,7 +1087,7 @@ func continuationPromptForGateState(
 		if before.mustPause && acc.BusinessToolCalls == 0 && acc.CheckpointCalls == 0 {
 			protocolAttempts++
 		}
-		return humanPauseReminderPrompt(), protocolAttempts
+		return humanPauseReminderPrompt(p.Gates.ToolNames()), protocolAttempts
 	default:
 		if acc.RejectedHandoffs > 0 || (acc.BusinessToolCalls == 0 && acc.CheckpointCalls == 0) {
 			protocolAttempts++
@@ -1501,7 +1505,7 @@ func assembleSessionConfig(
 	return cfg
 }
 
-func customTerminateToolName(bindings []toolruntime.ToolBinding) string {
+func customTerminateToolName(bindings []toolruntime.ToolBinding, fallback string) string {
 	for _, b := range bindings {
 		if b.Terminate {
 			if name := b.EffectiveName(); name != "" {
@@ -1509,7 +1513,7 @@ func customTerminateToolName(bindings []toolruntime.ToolBinding) string {
 			}
 		}
 	}
-	return ToolSofaCompleteWork
+	return protocolToolNameOrDefault(fallback, DefaultProtocolToolNames().Complete)
 }
 
 // mergePreTurnInterjections appends every drained board message to the scheduled prompt and
@@ -1521,7 +1525,9 @@ func mergePreTurnInterjections(
 	items []HumanInterjection,
 	waitForConfirmation bool,
 	policy InterjectionPolicy,
+	names ProtocolToolNames,
 ) string {
+	names = names.WithDefaults()
 	header := "## Latest Human Board Messages"
 	for _, item := range items {
 		if item.Source.EffectiveKind() == CallerKindMCP {
@@ -1541,7 +1547,7 @@ func mergePreTurnInterjections(
 		}
 		b.WriteString(FormatInterjectionForLLM(item))
 		if item.WaitForConfirmation && !policy.SuppressWaitForConfirmation {
-			b.WriteString(" [WAIT_FOR_CONFIRMATION: answer the human and call sofa_pause_for_human]")
+			b.WriteString(" [WAIT_FOR_CONFIRMATION: answer the human and call " + names.PauseForHuman + "]")
 		}
 		b.WriteString("\n")
 	}
@@ -1552,9 +1558,9 @@ func mergePreTurnInterjections(
 			b.WriteString(policy.ScopeGuidance)
 		}
 	case waitForConfirmation:
-		b.WriteString("\nConfirmation is required: answer the human using read-only inspection only and then call sofa_pause_for_human. Do not modify files or complete work yet.")
+		b.WriteString("\nConfirmation is required: answer the human using read-only inspection only and then call " + names.PauseForHuman + ". Do not modify files or complete work yet.")
 	default:
-		b.WriteString("\nRespond to each message with sofa_post_message before completing work.")
+		b.WriteString("\nRespond to each message with " + names.PostMessage + " before completing work.")
 	}
 	return b.String()
 }
@@ -1562,10 +1568,13 @@ func mergePreTurnInterjections(
 // pauseReminderPrompt is the single instruction repeated while the controller waits for the pause
 // hand-off. It forbids every other tool so the Agent cannot keep editing the workspace with tools the
 // pause gate would deny anyway.
-const pauseReminderPrompt = "The run controller has requested a pause. Do not call any other tool. " +
-	"Call " + ToolSofaPause + " now with a structured diary entry (completed and next_steps) so your progress " +
-	"is saved and control returns to the controller. If you have not started yet, pass an empty completed " +
-	"array and describe your planned first steps in next_steps."
+func pauseReminderPrompt(names ProtocolToolNames) string {
+	names = names.WithDefaults()
+	return "The run controller has requested a pause. Do not call any other tool. " +
+		"Call " + names.Pause + " now with a structured diary entry (completed and next_steps) so your progress " +
+		"is saved and control returns to the controller. If you have not started yet, pass an empty completed " +
+		"array and describe your planned first steps in next_steps."
+}
 
 // appendPromptSection appends a protocol instruction to a prompt without dropping the original task.
 func appendPromptSection(prompt, section string) string {
@@ -1578,12 +1587,14 @@ func appendPromptSection(prompt, section string) string {
 	return prompt + "\n\n" + section
 }
 
-func checkpointReminderPrompt() string {
-	return "A periodic checkpoint is required before any further tool calls. Call sofa_checkpoint with a structured diary entry (completed, next_steps, and relevant evidence) now."
+func checkpointReminderPrompt(names ProtocolToolNames) string {
+	names = names.WithDefaults()
+	return "A periodic checkpoint is required before any further tool calls. Call " + names.Checkpoint + " with a structured diary entry (completed, next_steps, and relevant evidence) now."
 }
 
-func humanPauseReminderPrompt() string {
-	return "Human confirmation is required before proceeding. Provide your answer to the operator and call sofa_pause_for_human with a clear reason."
+func humanPauseReminderPrompt(names ProtocolToolNames) string {
+	names = names.WithDefaults()
+	return "Human confirmation is required before proceeding. Provide your answer to the operator and call " + names.PauseForHuman + " with a clear reason."
 }
 
 // effectiveDiarySummary resolves the recent-diary summary injected into prompts and recovery

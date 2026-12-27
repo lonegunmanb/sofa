@@ -47,9 +47,9 @@ func TestIssue74MismatchedPostToolUseIDReleasesUniqueReservation(t *testing.T) {
 	}))
 	assert.Equal(t, 0, gates.ActiveToolCalls(), "mismatched terminal id must release the unique reservation")
 
-	_, complete := NewCompleteTool(ToolSofaCompleteWork, "", gates, nil)
+	_, complete := NewCompleteTool(DefaultProtocolToolNames().Complete, "", gates, nil)
 	require.NotNil(t, complete)
-	out := invokeIssue74Tool(t, complete, ToolSofaCompleteWork, map[string]any{"summary": "done"})
+	out := invokeIssue74Tool(t, complete, DefaultProtocolToolNames().Complete, map[string]any{"summary": "done"})
 	assert.Contains(t, out.TextResultForLLM, `"accepted":true`)
 	assert.True(t, gates.RoundComplete())
 }
@@ -132,7 +132,7 @@ func TestIssue74TurnGateFlushReclaimsOrphanButKeepsConcurrentCallBlocking(t *tes
 			return nil
 		},
 	})
-	_, completeWork := NewCompleteTool(ToolSofaCompleteWork, "", gates, nil)
+	_, completeWork := NewCompleteTool(DefaultProtocolToolNames().Complete, "", gates, nil)
 	require.NotNil(t, completeWork)
 
 	orphan, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
@@ -159,7 +159,7 @@ func TestIssue74TurnGateFlushReclaimsOrphanButKeepsConcurrentCallBlocking(t *tes
 
 	out, err := completeWork(ctx, runtime.ToolInvocation{
 		ToolCallID:    "done-blocked",
-		ToolName:      ToolSofaCompleteWork,
+		ToolName:      DefaultProtocolToolNames().Complete,
 		ArgumentsJSON: []byte(`{"summary":"done"}`),
 	})
 	require.NoError(t, err)
@@ -182,7 +182,7 @@ func TestIssue74TurnGateFlushReclaimsOrphanButKeepsConcurrentCallBlocking(t *tes
 	require.NoError(t, err)
 	out, err = completeWork(ctx, runtime.ToolInvocation{
 		ToolCallID:    "done-ok",
-		ToolName:      ToolSofaCompleteWork,
+		ToolName:      DefaultProtocolToolNames().Complete,
 		ArgumentsJSON: []byte(`{"summary":"done"}`),
 	})
 	require.NoError(t, err)

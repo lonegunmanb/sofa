@@ -42,7 +42,7 @@ func newWatchdogCheckpointHandler(t *testing.T, cfg GateControllerConfig, opts w
 	if strings.TrimSpace(opts.SessionRole) != "" {
 		gates.SetSessionRole(opts.SessionRole)
 	}
-	_, handler := NewCheckpointTool(ToolSofaCheckpoint, "", gates, opts.WritablePaths)
+	_, handler := NewCheckpointTool(DefaultProtocolToolNames().Checkpoint, "", gates, opts.WritablePaths)
 	require.NotNil(t, handler)
 	return handler
 }
@@ -51,7 +51,7 @@ func invokeWatchdogCheckpoint(t *testing.T, handler runtime.ToolHandler, callID 
 	t.Helper()
 	out, err := handler(context.Background(), runtime.ToolInvocation{
 		ToolCallID:    callID,
-		ToolName:      ToolSofaCheckpoint,
+		ToolName:      DefaultProtocolToolNames().Checkpoint,
 		ArgumentsJSON: []byte(`{"completed":["reviewed files"],"next_steps":["continue"]}`),
 	})
 	require.NoError(t, err)
@@ -137,7 +137,7 @@ func TestCheckpointWatchdogHardEscalationAtEight(t *testing.T) {
 		if i >= DefaultNoChangeCheckpointSoftThreshold {
 			warning, guidance := watchdogGuidance(payload)
 			combined := strings.ToLower(warning + " " + guidance)
-			assert.NotContains(t, combined, ToolSofaRequestDecision)
+			assert.NotContains(t, combined, DefaultProtocolToolNames().RequestDecision)
 		}
 	}
 
@@ -148,7 +148,7 @@ func TestCheckpointWatchdogHardEscalationAtEight(t *testing.T) {
 	require.NotEmpty(t, guidance)
 	combined := strings.ToLower(warning + " " + guidance)
 	assert.Contains(t, combined, "concrete file progress")
-	assert.Contains(t, combined, ToolSofaRequestDecision)
+	assert.Contains(t, combined, DefaultProtocolToolNames().RequestDecision)
 }
 
 func TestCheckpointWatchdogResetsWhenCheckpointHasChanges(t *testing.T) {
@@ -309,11 +309,11 @@ func TestCheckpointWatchdogHonorsConfiguredThresholds(t *testing.T) {
 	soft := invokeWatchdogCheckpoint(t, handler, "custom-2")
 	warning, guidance := watchdogGuidance(soft)
 	assert.Contains(t, strings.ToLower(warning+" "+guidance), "stop re-reading")
-	assert.NotContains(t, strings.ToLower(warning+" "+guidance), ToolSofaRequestDecision)
+	assert.NotContains(t, strings.ToLower(warning+" "+guidance), DefaultProtocolToolNames().RequestDecision)
 
 	hard := invokeWatchdogCheckpoint(t, handler, "custom-3")
 	warning, guidance = watchdogGuidance(hard)
-	assert.Contains(t, strings.ToLower(warning+" "+guidance), ToolSofaRequestDecision)
+	assert.Contains(t, strings.ToLower(warning+" "+guidance), DefaultProtocolToolNames().RequestDecision)
 }
 
 func watchdogCallsSinceLastMutation(t *testing.T, payload map[string]any) int {
@@ -342,7 +342,7 @@ func TestCheckpointWatchdogPostCommitStallAfterChangedCheckpoint(t *testing.T) {
 		SupportsPostToolContext: true,
 	})
 	gates.SeedWorkspaceBaseline(ctx)
-	_, checkpoint := NewCheckpointTool(ToolSofaCheckpoint, "", gates, nil)
+	_, checkpoint := NewCheckpointTool(DefaultProtocolToolNames().Checkpoint, "", gates, nil)
 	require.NotNil(t, checkpoint)
 
 	progress := invokeWatchdogCheckpoint(t, checkpoint, "ckpt-progress")
@@ -367,7 +367,7 @@ func TestCheckpointWatchdogPostCommitStallAfterChangedCheckpoint(t *testing.T) {
 	combinedSoft := strings.ToLower(softWarning + " " + softGuidance)
 	assert.Contains(t, combinedSoft, "stall")
 	assert.Contains(t, combinedSoft, "no workspace file changes")
-	assert.NotContains(t, combinedSoft, ToolSofaRequestDecision)
+	assert.NotContains(t, combinedSoft, DefaultProtocolToolNames().RequestDecision)
 
 	for i := 46; i <= 60; i++ {
 		pre, _ := runReadToolViaGates(t, gates, fmt.Sprintf("stall-read-%d", i),
@@ -382,7 +382,7 @@ func TestCheckpointWatchdogPostCommitStallAfterChangedCheckpoint(t *testing.T) {
 	combinedHard := strings.ToLower(hardWarning + " " + hardGuidance)
 	assert.Contains(t, combinedHard, "stall")
 	assert.Contains(t, combinedHard, "concrete file progress")
-	assert.Contains(t, combinedHard, ToolSofaRequestDecision)
+	assert.Contains(t, combinedHard, DefaultProtocolToolNames().RequestDecision)
 }
 
 func TestGateController_ContinuousMarkdownOrArtifactEditsZeroFalsePositive(t *testing.T) {
@@ -421,7 +421,7 @@ func TestCheckpointWatchdogHandoffDrainingSkipsNoChangeIncrement(t *testing.T) {
 	gates.handoffDraining = true
 	gates.mu.Unlock()
 
-	_, checkpoint := NewCheckpointTool(ToolSofaCheckpoint, "", gates, nil)
+	_, checkpoint := NewCheckpointTool(DefaultProtocolToolNames().Checkpoint, "", gates, nil)
 	require.NotNil(t, checkpoint)
 	for i := 1; i <= 9; i++ {
 		payload := invokeWatchdogCheckpoint(t, checkpoint, fmt.Sprintf("handoff-ckpt-%d", i))

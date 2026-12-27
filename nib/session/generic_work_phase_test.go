@@ -19,7 +19,7 @@ func genericWorkPhaseConfig(cfg GenericPhaseConfig) GenericPhaseConfig {
 	cfg.SeedWorkspaceBaseline = true
 	cfg.EnablePassiveCompactionRecovery = true
 	if cfg.NativeTerminalTool == "" {
-		cfg.NativeTerminalTool = ToolSofaCompleteWork
+		cfg.NativeTerminalTool = DefaultProtocolToolNames().Complete
 	}
 	if cfg.BuildProtocolTools == nil && cfg.BuildProtocolToolsWithContext == nil {
 		cfg.BuildProtocolToolsWithContext = func(gates *GateController, ptCtx ProtocolToolsContext) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
@@ -53,25 +53,25 @@ func genericWorkProtocolTools(
 		specs = append(specs, spec)
 		handlers[spec.Name] = handler
 	}
-	spec, handler := NewCheckpointTool(ToolSofaCheckpoint, "", gates, writablePaths)
+	spec, handler := NewCheckpointTool(DefaultProtocolToolNames().Checkpoint, "", gates, writablePaths)
 	add(spec, handler)
-	spec, handler = NewPauseTool(ToolSofaPause, "", gates, writablePaths)
+	spec, handler = NewPauseTool(DefaultProtocolToolNames().Pause, "", gates, writablePaths)
 	add(spec, handler)
 	if !hasCustomTerminate {
-		spec, handler = NewCompleteTool(ToolSofaCompleteWork, "", gates, writablePaths)
+		spec, handler = NewCompleteTool(DefaultProtocolToolNames().Complete, "", gates, writablePaths)
 		add(spec, handler)
 	}
-	spec, handler = NewRequestDecisionTool(ToolSofaRequestDecision, "", gates)
+	spec, handler = NewRequestDecisionTool(DefaultProtocolToolNames().RequestDecision, "", gates)
 	add(spec, handler)
-	spec, handler = NewPauseForHumanTool(ToolSofaPauseForHuman, "", gates)
+	spec, handler = NewPauseForHumanTool(DefaultProtocolToolNames().PauseForHuman, "", gates)
 	add(spec, handler)
-	spec, handler = NewPostMessageTool(ToolSofaPostMessage, "", gates)
+	spec, handler = NewPostMessageTool(DefaultProtocolToolNames().PostMessage, "", gates)
 	add(spec, handler)
 	return specs, handlers
 }
 
 func genericWorkContinuationPrompt(_ *GateController, acc TurnAccounting, hasCustomTerminate bool) string {
-	completeTool := ToolSofaCompleteWork
+	completeTool := DefaultProtocolToolNames().Complete
 	if hasCustomTerminate {
 		completeTool = "your configured terminate tool"
 	}

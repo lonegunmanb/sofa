@@ -12,7 +12,7 @@ import (
 	nibcheckpoint "github.com/lonegunmanb/sofa/nib/checkpoint"
 )
 
-// DiaryInput captures the structured checkpoint diary submitted by the Agent via sofa_checkpoint.
+// DiaryInput captures the structured checkpoint diary submitted by the Agent via the checkpoint tool.
 //
 // Deprecated: use nib/checkpoint.DiaryInput instead.
 type DiaryInput = nibcheckpoint.DiaryInput
@@ -183,7 +183,7 @@ type DecisionQuestion struct {
 	MultiSelect bool              `json:"multi_select,omitempty"`
 }
 
-// DecisionRequest captures the payload submitted via sofa_request_decision.
+// DecisionRequest captures the payload submitted via the decision-request tool.
 type DecisionRequest struct {
 	Question    string   `json:"question"`
 	Context     string   `json:"context,omitempty"`
@@ -506,7 +506,7 @@ func scrubDecisionHintMap(fn func(string) string, hints map[string]string) map[s
 	return out
 }
 
-// EscalationRequest captures the payload submitted via sofa_escalate.
+// EscalationRequest captures the payload submitted via the escalation tool.
 type EscalationRequest struct {
 	FallbackName string `json:"fallback,omitempty"`
 	Summary      string `json:"summary"`

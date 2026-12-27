@@ -165,7 +165,7 @@ func TestGateController_PostCommitStall93ShellCallsBlockedAndWarned(t *testing.T
 	require.Equal(t, "sha1", gates.readDedup.Digest())
 	runWriteToolViaGates(t, gates, probe, "write-progress", "sha2")
 
-	_, checkpoint := NewCheckpointTool(ToolSofaCheckpoint, "", gates, nil)
+	_, checkpoint := NewCheckpointTool(DefaultProtocolToolNames().Checkpoint, "", gates, nil)
 	require.NotNil(t, checkpoint)
 	payload := invokeWatchdogCheckpoint(t, checkpoint, "ckpt-progress")
 	assert.Equal(t, 0, watchdogCount(t, payload))
@@ -201,7 +201,7 @@ func TestGateController_PostCommitStall93ShellCallsBlockedAndWarned(t *testing.T
 			assert.NotContains(t, post.AdditionalContext, "post-commit stall")
 		case i >= 10:
 			assert.Contains(t, post.AdditionalContext, "post-commit stall")
-			assert.NotContains(t, post.AdditionalContext, ToolSofaRequestDecision)
+			assert.NotContains(t, post.AdditionalContext, DefaultProtocolToolNames().RequestDecision)
 		}
 	}
 
@@ -221,7 +221,7 @@ func TestGateController_PostCommitStall93ShellCallsBlockedAndWarned(t *testing.T
 		require.NoError(t, err)
 		if i == 10 {
 			assert.Contains(t, post.AdditionalContext, "post-commit stall")
-			assert.Contains(t, post.AdditionalContext, ToolSofaRequestDecision)
+			assert.Contains(t, post.AdditionalContext, DefaultProtocolToolNames().RequestDecision)
 		}
 	}
 }
@@ -345,18 +345,18 @@ func TestGateController_HostReadOnlyToolConsumesReadBucket(t *testing.T) {
 	require.Equal(t, runtime.HostToolResultFailure, overCap.ResultType)
 	assert.Contains(t, overCap.TextResultForLLM, "Read-only exploration quota exhausted")
 
-	checkpoint := gates.WrapHostTool(ToolSofaCheckpoint, HostToolCheckpoint, "", func(context.Context, runtime.ToolInvocation) (runtime.ToolOutput, error) {
+	checkpoint := gates.WrapHostTool(DefaultProtocolToolNames().Checkpoint, HostToolCheckpoint, "", func(context.Context, runtime.ToolInvocation) (runtime.ToolOutput, error) {
 		return runtime.ToolOutput{ResultType: runtime.HostToolResultSuccess, TextResultForLLM: "checkpoint-ok"}, nil
 	})
-	cpOut, err := checkpoint(ctx, runtime.ToolInvocation{ToolCallID: "cp-zero", ToolName: ToolSofaCheckpoint})
+	cpOut, err := checkpoint(ctx, runtime.ToolInvocation{ToolCallID: "cp-zero", ToolName: DefaultProtocolToolNames().Checkpoint})
 	require.NoError(t, err)
 	assert.Equal(t, runtime.HostToolResultSuccess, cpOut.ResultType)
 	assert.Contains(t, cpOut.TextResultForLLM, "checkpoint-ok")
 
-	decision := gates.WrapHostTool(ToolSofaRequestDecision, HostToolHandoff, "", func(context.Context, runtime.ToolInvocation) (runtime.ToolOutput, error) {
+	decision := gates.WrapHostTool(DefaultProtocolToolNames().RequestDecision, HostToolHandoff, "", func(context.Context, runtime.ToolInvocation) (runtime.ToolOutput, error) {
 		return runtime.ToolOutput{ResultType: runtime.HostToolResultSuccess, TextResultForLLM: "decision-ok"}, nil
 	})
-	decOut, err := decision(ctx, runtime.ToolInvocation{ToolCallID: "decision-zero", ToolName: ToolSofaRequestDecision})
+	decOut, err := decision(ctx, runtime.ToolInvocation{ToolCallID: "decision-zero", ToolName: DefaultProtocolToolNames().RequestDecision})
 	require.NoError(t, err)
 	assert.Equal(t, runtime.HostToolResultSuccess, decOut.ResultType)
 	assert.Contains(t, decOut.TextResultForLLM, "decision-ok")
@@ -819,7 +819,7 @@ func TestGateController_EventFirstFailedVerifierUpgradesStallWarning(t *testing.
 			if tc.wantSoftPrior != "" {
 				assert.NotContains(t, delivered, tc.wantSoftPrior,
 					"the provisional 59-call warning must be replaced at the hard threshold")
-				assert.Contains(t, delivered, ToolSofaRequestDecision)
+				assert.Contains(t, delivered, DefaultProtocolToolNames().RequestDecision)
 			}
 		})
 	}
@@ -2349,7 +2349,7 @@ func assertAnonymousTerminalAccepted(t *testing.T, ctx context.Context, gates *G
 	t.Helper()
 	ran := false
 	finish := gates.WrapHostTool(
-		ToolSofaCompleteWork,
+		DefaultProtocolToolNames().Complete,
 		HostToolCompleteWork,
 		"",
 		func(context.Context, runtime.ToolInvocation) (runtime.ToolOutput, error) {
@@ -2357,7 +2357,7 @@ func assertAnonymousTerminalAccepted(t *testing.T, ctx context.Context, gates *G
 			return runtime.ToolOutput{ResultType: runtime.HostToolResultSuccess, TextResultForLLM: "finished"}, nil
 		},
 	)
-	out, err := finish(ctx, runtime.ToolInvocation{ToolName: ToolSofaCompleteWork, ArgumentsJSON: []byte(`{}`)})
+	out, err := finish(ctx, runtime.ToolInvocation{ToolName: DefaultProtocolToolNames().Complete, ArgumentsJSON: []byte(`{}`)})
 	require.NoError(t, err)
 	assert.True(t, ran, "terminal host handler must run once admission drained: %s", out.TextResultForLLM)
 }

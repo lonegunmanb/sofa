@@ -182,7 +182,7 @@ func issue100CallHost(t *testing.T, ctx context.Context, cfg runtime.SessionConf
 
 func issue100CompleteWork(t *testing.T, ctx context.Context, cfg runtime.SessionConfig) (runtime.TurnSummary, error) {
 	t.Helper()
-	completed := issue100CallHost(t, ctx, cfg, "tc-complete", ToolSofaCompleteWork, map[string]any{
+	completed := issue100CallHost(t, ctx, cfg, "tc-complete", DefaultProtocolToolNames().Complete, map[string]any{
 		"summary": "completed after issue 100 recovery",
 	})
 	require.Equal(t, runtime.HostToolResultSuccess, completed.ResultType, completed.TextResultForLLM)
@@ -465,8 +465,8 @@ func TestIssue100_NudgeMergesDeferredInterjections(t *testing.T) {
 		},
 		func(tctx context.Context, s *issue100Session, prompt string, _ func(runtime.Event)) (runtime.TurnSummary, error) {
 			assert.Contains(t, prompt, "DEFERRED_INTO_NUDGE_100")
-			assert.Contains(t, prompt, "Respond to each message with sofa_post_message")
-			posted := issue100CallHost(t, tctx, s.cfg, "tc-post-deferred", ToolSofaPostMessage, map[string]any{
+			assert.Contains(t, prompt, "Respond to each message with "+DefaultProtocolToolNames().PostMessage)
+			posted := issue100CallHost(t, tctx, s.cfg, "tc-post-deferred", DefaultProtocolToolNames().PostMessage, map[string]any{
 				"message": "acknowledged deferred message",
 			})
 			require.Equal(t, runtime.HostToolResultSuccess, posted.ResultType, posted.TextResultForLLM)
@@ -559,7 +559,7 @@ func TestIssue100_TurnZeroTruncationThenIssue82RecoveryPreservesBoardMessage(t *
 		assert.Contains(t, prompt, "smaller incremental steps")
 		assert.NotContains(t, prompt, "PRETURN_DIARY_SECRET", "recovery prompt rebuild must exclude RecentDiarySummary")
 
-		posted := issue100CallHost(t, tctx, cfg, "tc-100-post", ToolSofaPostMessage, map[string]any{
+		posted := issue100CallHost(t, tctx, cfg, "tc-100-post", DefaultProtocolToolNames().PostMessage, map[string]any{
 			"message": "acknowledging the pre-turn board message",
 		})
 		require.Equal(t, runtime.HostToolResultSuccess, posted.ResultType, posted.TextResultForLLM)
@@ -625,7 +625,7 @@ func TestIssue100_TurnPreemptContextHandoffRotatesBeforeNudge(t *testing.T) {
 		onEvent func(runtime.Event),
 	) (runtime.TurnSummary, error) {
 		onEvent(handoffPressureEvent(164000, 200000, 0.82))
-		out, err := handoffInvokeHost(tctx, cfg, "issue100-ckpt", ToolSofaCheckpoint, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "issue100-ckpt", DefaultProtocolToolNames().Checkpoint, map[string]any{
 			"completed":  []string{"saved work before handoff"},
 			"next_steps": []string{"continue in fresh session"},
 		})
@@ -646,7 +646,7 @@ func TestIssue100_TurnPreemptContextHandoffRotatesBeforeNudge(t *testing.T) {
 	) (runtime.TurnSummary, error) {
 		assert.Contains(t, prompt, "[HARNESS CONTEXT HANDOFF]")
 		assert.NotContains(t, prompt, "oversized patches", "a rotated session must receive the handoff prompt, not a truncation nudge")
-		out, err := handoffInvokeHost(tctx, cfg, "issue100-handoff-complete", ToolSofaCompleteWork, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "issue100-handoff-complete", DefaultProtocolToolNames().Complete, map[string]any{
 			"summary": "handoff complete",
 		})
 		if err != nil {

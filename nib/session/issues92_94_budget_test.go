@@ -239,7 +239,8 @@ func TestAdmitAtZeroKnownWriteFallbackRestrictedByCategory(t *testing.T) {
 }
 
 func TestFormatProbationLockedDenyMentionsStructuredWriters(t *testing.T) {
-	reason := formatProbationLockedDeny(DefaultReadOnlyCallCap)
+	bucket := NewCappedReadOnlyBucket(DefaultReadOnlyCallCap)
+	reason := bucket.formatProbationLockedDeny(DefaultReadOnlyCallCap)
 	assert.Contains(t, reason, "Explicit file-writing shell commands")
 	for _, name := range []string{"Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"} {
 		assert.Contains(t, reason, name)

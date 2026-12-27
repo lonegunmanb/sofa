@@ -14,15 +14,53 @@ import (
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
 )
 
-const (
-	ToolSofaCheckpoint      = "sofa_checkpoint"
-	ToolSofaPause           = "sofa_pause"
-	ToolSofaCompleteWork    = "sofa_complete_work"
-	ToolSofaRequestDecision = "sofa_request_decision"
-	ToolSofaPauseForHuman   = "sofa_pause_for_human"
-	ToolSofaEscalate        = "sofa_escalate"
-	ToolSofaPostMessage     = "sofa_post_message"
-)
+// ProtocolToolNames names the protocol control tools exposed by a session phase.
+// Empty fields are normalized to neutral defaults by WithDefaults so a zero value
+// never matches an empty tool name.
+type ProtocolToolNames struct {
+	Checkpoint      string // default "checkpoint"
+	Pause           string // default "pause"
+	Complete        string // default "complete"
+	RequestDecision string // default "request_decision"
+	PauseForHuman   string // default "pause_for_human"
+	Escalate        string // default "escalate"
+	PostMessage     string // default "post_message"
+}
+
+// DefaultProtocolToolNames returns the neutral default protocol tool names.
+func DefaultProtocolToolNames() ProtocolToolNames {
+	return ProtocolToolNames{
+		Checkpoint:      "checkpoint",
+		Pause:           "pause",
+		Complete:        "complete",
+		RequestDecision: "request_decision",
+		PauseForHuman:   "pause_for_human",
+		Escalate:        "escalate",
+		PostMessage:     "post_message",
+	}
+}
+
+// WithDefaults returns a copy with every empty or whitespace-only field replaced by
+// its neutral default so blank tool names can never escape.
+func (n ProtocolToolNames) WithDefaults() ProtocolToolNames {
+	defaults := DefaultProtocolToolNames()
+	n.Checkpoint = protocolToolNameOrDefault(n.Checkpoint, defaults.Checkpoint)
+	n.Pause = protocolToolNameOrDefault(n.Pause, defaults.Pause)
+	n.Complete = protocolToolNameOrDefault(n.Complete, defaults.Complete)
+	n.RequestDecision = protocolToolNameOrDefault(n.RequestDecision, defaults.RequestDecision)
+	n.PauseForHuman = protocolToolNameOrDefault(n.PauseForHuman, defaults.PauseForHuman)
+	n.Escalate = protocolToolNameOrDefault(n.Escalate, defaults.Escalate)
+	n.PostMessage = protocolToolNameOrDefault(n.PostMessage, defaults.PostMessage)
+	return n
+}
+
+func protocolToolNameOrDefault(value, fallback string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return fallback
+	}
+	return trimmed
+}
 
 // DecodeStrictJSONObject forwards to the protocol decoder for domain extensions.
 func DecodeStrictJSONObject(raw []byte, dst any) error { return decodeStrictJSONObject(raw, dst) }
@@ -59,7 +97,8 @@ func wrapNewProtocolTool(gates *GateController, spec runtime.HostToolSpec, kind 
 
 // wrapNewProtocolToolAs wraps a protocol tool while registering its advertised spec under
 // spec.Name. gateIdentity lets a renamed tool bind to an existing gate role (for example the
-// cooperative-pause role) without broadening the legacy gate policy.
+// cooperative-pause role) without broadening the legacy gate policy. The advertised spec name
+// stays separate so barrier-policy lookup follows the tool's own registered drain policy.
 func wrapNewProtocolToolAs(
 	gates *GateController,
 	spec runtime.HostToolSpec,
@@ -71,7 +110,7 @@ func wrapNewProtocolToolAs(
 		return handler
 	}
 	gates.RegisterHostToolSpec(spec)
-	return gates.WrapHostTool(gateIdentity, kind, "", handler)
+	return gates.wrapHostTool(gateIdentity, spec.Name, kind, "", handler)
 }
 
 // NewCheckpointTool builds a parameterized progress-diary checkpoint host tool.
@@ -95,7 +134,7 @@ func NewPauseTool(name, description string, gates *GateController, writablePaths
 		RequiresNonHostDrain: true,
 	}
 	handler := pauseHandler(gates, name, writablePaths)
-	return spec, wrapNewProtocolToolAs(gates, spec, ToolSofaPause, HostToolHandoff, handler)
+	return spec, wrapNewProtocolToolAs(gates, spec, gates.ToolNames().Pause, HostToolHandoff, handler)
 }
 
 // NewCompleteTool builds a parameterized terminal completion host tool.
@@ -303,7 +342,7 @@ func pauseHandler(gates *GateController, name string, writablePaths []string) ru
 			return protocolUnavailable(name), nil
 		}
 		if !gates.PauseRequested() {
-			return modelProtocolRejection(fmt.Sprintf("%s is only available after the controller requested a pause", name)), nil
+			return namedProtocolRejection(name, "only available after the controller requested a pause"), nil
 		}
 
 		unauth, err := gates.hooks.ValidateWorkspaceForHandoff(ctx)

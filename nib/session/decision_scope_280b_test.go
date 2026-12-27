@@ -71,7 +71,7 @@ func mount280bDecisionTool(t *testing.T, dirs []string) (*GateController, runtim
 	cfg := GenericPhaseConfig{
 		ForbiddenControlDirs: dirs,
 		BuildProtocolTools: func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
-			spec, call := NewRequestDecisionTool(ToolSofaRequestDecision, "", gates)
+			spec, call := NewRequestDecisionTool(DefaultProtocolToolNames().RequestDecision, "", gates)
 			return []runtime.HostToolSpec{spec}, map[string]runtime.ToolHandler{spec.Name: call}
 		},
 	}
@@ -80,7 +80,7 @@ func mount280bDecisionTool(t *testing.T, dirs []string) (*GateController, runtim
 	setup.gates.BindSession(newCloseTestSession("decision-scope"), withV2TestCapabilities(runtime.Capabilities{}), "")
 	require.Len(t, setup.sessionCfg.HostTools, 1)
 	spec := setup.sessionCfg.HostTools[0]
-	require.Equal(t, ToolSofaRequestDecision, spec.Name)
+	require.Equal(t, DefaultProtocolToolNames().RequestDecision, spec.Name)
 	call := setup.sessionCfg.ToolHandlers[spec.Name]
 	require.NotNil(t, call)
 	return setup.gates, spec, call

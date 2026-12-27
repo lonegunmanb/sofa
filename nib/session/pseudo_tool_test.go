@@ -70,15 +70,18 @@ func TestDetectPseudoToolCall(t *testing.T) {
 func TestPseudoToolCallNudgePrompt(t *testing.T) {
 	t.Parallel()
 
-	prompt := pseudoToolCallNudgePrompt(pseudoToolCallUse, "sofa_qc_submit_verdict")
+	names := DefaultProtocolToolNames()
+	prompt := pseudoToolCallNudgePrompt(pseudoToolCallUse, "sofa_qc_submit_verdict", names)
 	for _, want := range []string{
 		"<tool_use>",
 		"<tool_call>",
 		"<function=",
 		"ToolSearch",
 		"native tool-calling API",
-		"sofa_qc_submit_verdict",
-		ToolSofaCheckpoint,
+		"`sofa_qc_submit_verdict`",
+		"`" + names.Checkpoint + "`",
+		"`" + names.PauseForHuman + "`",
+		"`" + names.RequestDecision + "`",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("nudge prompt missing %q:\n%s", want, prompt)
@@ -92,8 +95,10 @@ func TestPseudoToolCallNudgePrompt(t *testing.T) {
 func TestPseudoToolCallNudgePromptDefaultsTerminalTool(t *testing.T) {
 	t.Parallel()
 
-	prompt := pseudoToolCallNudgePrompt(pseudoToolCallFunction, "   ")
-	if !strings.Contains(prompt, ToolSofaCompleteWork) {
-		t.Fatalf("nudge prompt should default to %s:\n%s", ToolSofaCompleteWork, prompt)
+	names := DefaultProtocolToolNames()
+	prompt := pseudoToolCallNudgePrompt(pseudoToolCallFunction, "   ", names)
+	wantTerminal := "`" + names.Complete + "`"
+	if !strings.Contains(prompt, wantTerminal) {
+		t.Fatalf("nudge prompt should default to %s:\n%s", wantTerminal, prompt)
 	}
 }

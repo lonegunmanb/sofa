@@ -198,7 +198,7 @@ func TestCappedReadOnlyBucket_PythonReadBypassLockedAfterTwoProbationPasses(t *t
 	if allow, deny, _ := bucket.Admit(runtime.ToolCategoryWrite, "apply_patch", ""); !allow || deny != "" {
 		t.Fatalf("write must remain allowed under probation lock, got allow=%v deny=%q", allow, deny)
 	}
-	if allow, deny, _ := bucket.Admit(runtime.ToolCategoryUnspecified, ToolSofaCheckpoint, ""); !allow || deny != "" {
+	if allow, deny, _ := bucket.Admit(runtime.ToolCategoryUnspecified, DefaultProtocolToolNames().Checkpoint, ""); !allow || deny != "" {
 		t.Fatalf("protocol tool must remain allowed under probation lock, got allow=%v deny=%q", allow, deny)
 	}
 }
@@ -259,14 +259,15 @@ func TestCappedReadOnlyBucket_ReadOnlyRolesAndProtocolToolsExempt(t *testing.T) 
 	}, "worker", "")
 	bucket.SeedInitialDigest("snap-1")
 	drainReadOnlyTokens(t, bucket, "snap-1")
+	names := DefaultProtocolToolNames()
 	protocolTools := []string{
-		ToolSofaCheckpoint,
-		ToolSofaCompleteWork,
-		ToolSofaRequestDecision,
-		ToolSofaPostMessage,
-		ToolSofaPause,
-		ToolSofaPauseForHuman,
-		ToolSofaEscalate,
+		names.Checkpoint,
+		names.Complete,
+		names.RequestDecision,
+		names.PostMessage,
+		names.Pause,
+		names.PauseForHuman,
+		names.Escalate,
 	}
 	for _, tool := range protocolTools {
 		if !IsExemptProtocolTool(tool) || !bucket.IsExemptProtocolTool(tool) {
@@ -1038,5 +1039,145 @@ func TestCappedReadOnlyBucket_NullSinkReadsAndWrappedWrites(t *testing.T) {
 		if !allow || deny != "" || consumed {
 			t.Fatalf("wrapped explicit write %q must bypass probation lock: allow=%v deny=%q consumed=%v", cmd, allow, deny, consumed)
 		}
+	}
+}
+
+func TestProtocolToolNamesWithDefaults(t *testing.T) {
+	defaults := DefaultProtocolToolNames()
+	if got := (ProtocolToolNames{}).WithDefaults(); got != defaults {
+		t.Fatalf("zero ProtocolToolNames.WithDefaults() = %+v, want %+v", got, defaults)
+	}
+	custom := ProtocolToolNames{
+		Checkpoint:      " phase_ckpt ",
+		Pause:           "phase_stop",
+		Complete:        "",
+		RequestDecision: "phase_ask",
+		PauseForHuman:   "   ",
+		Escalate:        "phase_escalate",
+		PostMessage:     "",
+	}
+	want := defaults
+	want.Checkpoint = "phase_ckpt"
+	want.Pause = "phase_stop"
+	want.RequestDecision = "phase_ask"
+	want.Escalate = "phase_escalate"
+	if got := custom.WithDefaults(); got != want {
+		t.Fatalf("custom ProtocolToolNames.WithDefaults() = %+v, want %+v", got, want)
+	}
+}
+
+func TestCappedReadOnlyBucketSetToolNamesAndCustomDenial(t *testing.T) {
+	names := ProtocolToolNames{
+		Checkpoint:      "phase_ckpt",
+		Pause:           "phase_stop",
+		Complete:        "phase_done",
+		RequestDecision: "phase_ask",
+		PauseForHuman:   "phase_human",
+		Escalate:        "phase_escalate",
+		PostMessage:     "phase_reply",
+	}
+	bucket := NewCappedReadOnlyBucket(DefaultReadOnlyCallCap, "worker", "")
+	bucket.SetToolNames(names)
+	if !bucket.IsExemptProtocolTool(names.Checkpoint) {
+		t.Fatal("configured protocol tool must be exempt")
+	}
+	if bucket.IsExemptProtocolTool(DefaultProtocolToolNames().Checkpoint) {
+		t.Fatal("default protocol name must not be exempt after custom configuration")
+	}
+	if IsExemptProtocolTool(names.Checkpoint) {
+		t.Fatal("package-level helper must only match neutral defaults")
+	}
+
+	zero := &CappedReadOnlyBucket{}
+	if zero.isExemptProtocolToolLocked("") {
+		t.Fatal("blank tool name must never match a protocol exemption")
+	}
+	if !zero.isExemptProtocolToolLocked(DefaultProtocolToolNames().Checkpoint) {
+		t.Fatal("zero-value bucket must normalize empty tool names to defaults")
+	}
+	zeroReason := zero.formatProbationLockedDeny(DefaultReadOnlyCallCap)
+	if !strings.Contains(zeroReason, DefaultProtocolToolNames().Checkpoint) {
+		t.Fatalf("zero-value bucket denial must mention the default checkpoint tool: %q", zeroReason)
+	}
+
+	bucket.SeedInitialDigest("snap-1")
+	drainReadOnlyTokens(t, bucket, "snap-1")
+	if allow, deny, consumed := bucket.Admit(runtime.ToolCategoryUnspecified, names.Checkpoint, ""); !allow || deny != "" || consumed {
+		t.Fatalf("custom protocol tool must stay allowed at zero tokens: allow=%v deny=%q consumed=%v", allow, deny, consumed)
+	}
+	bucket.mu.Lock()
+	reason := bucket.formatProbationLockedDeny(DefaultReadOnlyCallCap)
+	bucket.mu.Unlock()
+	if !strings.Contains(reason, names.Checkpoint) || !strings.Contains(reason, names.RequestDecision) {
+		t.Fatalf("custom probation denial must mention configured tools: %q", reason)
+	}
+	if strings.Contains(reason, "such as "+DefaultProtocolToolNames().Checkpoint+" or ") {
+		t.Fatalf("custom probation denial must not fall back to neutral defaults: %q", reason)
+	}
+}
+
+func TestGateControllerToolNamesNilSafeAndConfigured(t *testing.T) {
+	var nilGates *GateController
+	if got := nilGates.ToolNames(); got != DefaultProtocolToolNames() {
+		t.Fatalf("nil GateController.ToolNames() = %+v, want defaults", got)
+	}
+	names := ProtocolToolNames{
+		Checkpoint:      "phase_ckpt",
+		Pause:           "phase_stop",
+		Complete:        "phase_done",
+		RequestDecision: "phase_ask",
+		PauseForHuman:   "phase_human",
+		Escalate:        "phase_escalate",
+		PostMessage:     "phase_reply",
+	}
+	gates := NewGateController(GateControllerConfig{ToolNames: names})
+	if got := gates.ToolNames(); got != names {
+		t.Fatalf("configured GateController.ToolNames() = %+v, want %+v", got, names)
+	}
+	if !gates.readBucket.IsExemptProtocolTool(names.Checkpoint) {
+		t.Fatal("GateController read bucket must receive configured protocol tool names")
+	}
+	if gates.readBucket.IsExemptProtocolTool(DefaultProtocolToolNames().Checkpoint) {
+		t.Fatal("GateController read bucket must not exempt neutral defaults when custom names are configured")
+	}
+}
+
+func TestGateControllerCustomProtocolNamesInDenialsAndGuidance(t *testing.T) {
+	names := ProtocolToolNames{
+		Checkpoint:      "phase_ckpt",
+		Pause:           "phase_stop",
+		Complete:        "phase_done",
+		RequestDecision: "phase_ask",
+		PauseForHuman:   "phase_human",
+		Escalate:        "phase_escalate",
+		PostMessage:     "phase_reply",
+	}
+	gates := NewGateController(GateControllerConfig{ToolNames: names})
+	gates.mu.Lock()
+	gates.checkpointPending = true
+	checkpointDeny, _ := gates.preToolCheckpointGateLocked(runtime.PreToolUseInput{ToolName: "write_file"}, "")
+	gates.mustPauseForHuman = true
+	humanDeny := gates.hostToolHumanGateLocked("write_file", HostToolBusiness, "")
+	gates.unrepliedHumanMessages = 1
+	boardDeny := gates.hostToolCompletionGateLocked(HostToolCompleteWork, false, "")
+	gates.mu.Unlock()
+	if checkpointDeny == nil || !strings.Contains(checkpointDeny.DenyReason, names.Checkpoint) {
+		t.Fatalf("checkpoint denial must mention %s: %+v", names.Checkpoint, checkpointDeny)
+	}
+	if humanDeny == nil || !strings.Contains(humanDeny.TextResultForLLM, names.PauseForHuman) {
+		t.Fatalf("human denial must mention %s: %+v", names.PauseForHuman, humanDeny)
+	}
+	if boardDeny == nil || !strings.Contains(boardDeny.TextResultForLLM, names.PostMessage) {
+		t.Fatalf("board denial must mention %s: %+v", names.PostMessage, boardDeny)
+	}
+	if got := gates.postCommitStallHardWarning(10); !strings.Contains(got, names.RequestDecision) {
+		t.Fatalf("stall hard warning must mention %s: %q", names.RequestDecision, got)
+	}
+	if got := gates.postCommitStallSoftWarning(10); !strings.Contains(got, names.Checkpoint) {
+		t.Fatalf("stall soft warning must mention %s: %q", names.Checkpoint, got)
+	}
+	guidance := (RemediationOutcome{Escalate: true}).GuidanceWithToolNames(names)
+	if !strings.Contains(guidance, names.RequestDecision) {
+		t.Fatalf("remediation guidance must mention %s: %q", names.RequestDecision, guidance)
 	}
 }

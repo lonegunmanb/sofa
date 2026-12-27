@@ -13,8 +13,8 @@ import (
 )
 
 func issue167DecisionTools(gates *GateController, _ bool) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
-	spec, handler := NewRequestDecisionTool(ToolSofaRequestDecision, "", gates)
-	return []runtime.HostToolSpec{spec}, map[string]runtime.ToolHandler{ToolSofaRequestDecision: handler}
+	spec, handler := NewRequestDecisionTool(DefaultProtocolToolNames().RequestDecision, "", gates)
+	return []runtime.HostToolSpec{spec}, map[string]runtime.ToolHandler{DefaultProtocolToolNames().RequestDecision: handler}
 }
 
 func TestIssue167_RequestDecisionPrefillSchema(t *testing.T) {
@@ -24,12 +24,12 @@ func TestIssue167_RequestDecisionPrefillSchema(t *testing.T) {
 			t.Parallel()
 			cfg := GateControllerConfig{}
 			if negotiation {
-				cfg.Policy = testLockedPhasePolicy("locked phase active", ToolSofaRequestDecision)
+				cfg.Policy = testLockedPhasePolicy("locked phase active", DefaultProtocolToolNames().RequestDecision)
 			}
 			gates := NewGateController(cfg)
 			specs, _ := issue167DecisionTools(gates, negotiation)
 			for _, spec := range specs {
-				if spec.Name != ToolSofaRequestDecision {
+				if spec.Name != DefaultProtocolToolNames().RequestDecision {
 					continue
 				}
 				var schema struct {
@@ -102,12 +102,12 @@ func checkIssue167DecisionPrefill(t *testing.T, negotiation bool, args, wantIssu
 	t.Helper()
 	cfg := GateControllerConfig{FlushHook: func(context.Context) error { return nil }}
 	if negotiation {
-		cfg.Policy = testLockedPhasePolicy("locked phase active", ToolSofaRequestDecision)
+		cfg.Policy = testLockedPhasePolicy("locked phase active", DefaultProtocolToolNames().RequestDecision)
 	}
 	gates := NewGateController(cfg)
 	_, handlers := issue167DecisionTools(gates, negotiation)
-	out, err := handlers[ToolSofaRequestDecision](t.Context(), runtime.ToolInvocation{
-		ToolCallID: "scope-request", ToolName: ToolSofaRequestDecision,
+	out, err := handlers[DefaultProtocolToolNames().RequestDecision](t.Context(), runtime.ToolInvocation{
+		ToolCallID: "scope-request", ToolName: DefaultProtocolToolNames().RequestDecision,
 		ArgumentsJSON: []byte(`{"question":"Allow editing the docs?","context":"The API docs still describe the old contract.","category":"architecture"` + args + `}`),
 	})
 	require.NoError(t, err)

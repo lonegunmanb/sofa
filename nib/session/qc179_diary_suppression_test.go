@@ -54,7 +54,7 @@ func TestSuppressDiarySummaryOnSessionNotFoundFallback(t *testing.T) {
 
 func TestSuppressDiarySummaryOnCorruptedHistoryRecovery(t *testing.T) {
 	poisoned := newIssue82Session("poisoned-suppressed", func(ctx context.Context, s *issue82Session, _ string) (runtime.TurnSummary, error) {
-		out := issue82CallHost(t, ctx, s.cfg, "tc-suppressed-ckpt", ToolSofaCheckpoint, map[string]any{
+		out := issue82CallHost(t, ctx, s.cfg, "tc-suppressed-ckpt", DefaultProtocolToolNames().Checkpoint, map[string]any{
 			"completed":  []string{qc179CheckpointDiaryMarker},
 			"next_steps": []string{"continue after recovery"},
 		})
@@ -126,7 +126,7 @@ func TestSuppressDiarySummaryOnContextHandoffCompaction(t *testing.T) {
 		onEvent func(runtime.Event),
 	) (runtime.TurnSummary, error) {
 		onEvent(handoffPressureEvent(164000, 200000, 0.82))
-		out, err := handoffInvokeHost(ctx, cfg, "qc179-ckpt", ToolSofaCheckpoint, map[string]any{
+		out, err := handoffInvokeHost(ctx, cfg, "qc179-ckpt", DefaultProtocolToolNames().Checkpoint, map[string]any{
 			"completed":  []string{qc179CheckpointDiaryMarker},
 			"next_steps": []string{"continue in fresh session"},
 		})
@@ -145,7 +145,7 @@ func TestSuppressDiarySummaryOnContextHandoffCompaction(t *testing.T) {
 		_ string,
 		_ func(runtime.Event),
 	) (runtime.TurnSummary, error) {
-		out, err := handoffInvokeHost(ctx, cfg, "qc179-complete", ToolSofaCompleteWork, map[string]any{
+		out, err := handoffInvokeHost(ctx, cfg, "qc179-complete", DefaultProtocolToolNames().Complete, map[string]any{
 			"summary": "handoff complete",
 		})
 		if err != nil {

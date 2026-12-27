@@ -191,12 +191,12 @@ func TestGate2RemediationCountersResetAfterSuccessfulCheckpoint(t *testing.T) {
 
 func TestRemediationOutcomeGuidanceMessages(t *testing.T) {
 	t.Parallel()
-	assert.Contains(t, session.RemediationOutcome{Escalate: true}.Guidance(), session.ToolSofaRequestDecision)
+	assert.Contains(t, session.RemediationOutcome{Escalate: true}.GuidanceWithToolNames(session.SofaProtocolToolNames()), session.ToolSofaRequestDecision)
 	grace := session.RemediationOutcome{Remediable: true, ConsecutiveFailures: 1, GraceCallsGranted: 10}
-	assert.Contains(t, grace.Guidance(), "10 non-checkpoint tool calls")
-	assert.Contains(t, grace.Guidance(), session.ToolSofaCompleteWork)
+	assert.Contains(t, grace.GuidanceWithToolNames(session.SofaProtocolToolNames()), "10 non-checkpoint tool calls")
+	assert.Contains(t, grace.GuidanceWithToolNames(session.SofaProtocolToolNames()), session.ToolSofaCompleteWork)
 	plain := session.RemediationOutcome{Remediable: true, ConsecutiveFailures: 1}
-	assert.NotContains(t, plain.Guidance(), session.ToolSofaRequestDecision)
+	assert.NotContains(t, plain.GuidanceWithToolNames(session.SofaProtocolToolNames()), session.ToolSofaRequestDecision)
 }
 
 // guardHooks returns a hosted workspace-validation error, mirroring what the worker control hooks do

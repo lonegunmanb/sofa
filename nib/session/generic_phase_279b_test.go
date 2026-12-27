@@ -50,8 +50,8 @@ func TestGenericPhase279bCheckpointBeforeTurnError(t *testing.T) {
 
 // genericRecoveryTestTools preserves the existing wire names used by recovery fixtures.
 func genericRecoveryTestTools(g *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
-	complete, completeHandler := NewCompleteTool(ToolSofaCompleteWork, "", g, nil)
-	reply, replyHandler := NewPostMessageTool(ToolSofaPostMessage, "", g)
+	complete, completeHandler := NewCompleteTool(DefaultProtocolToolNames().Complete, "", g, nil)
+	reply, replyHandler := NewPostMessageTool(DefaultProtocolToolNames().PostMessage, "", g)
 	return []runtime.HostToolSpec{complete, reply}, map[string]runtime.ToolHandler{
 		complete.Name: completeHandler, reply.Name: replyHandler,
 	}

@@ -144,14 +144,14 @@ func (g *GateController) noChangeWatchdogReportLocked() checkpointWatchdogReport
 	report := checkpointWatchdogReport{Count: count, CallsSinceLastMutation: callsStalled}
 	switch {
 	case callsStalled >= hardStall:
-		report.Warning = postCommitStallHardWarning(callsStalled)
-		report.Guidance = g.noChangeGuidance(postCommitStallHardGuidance())
+		report.Warning = g.postCommitStallHardWarning(callsStalled)
+		report.Guidance = g.noChangeGuidance(g.postCommitStallHardGuidance())
 	case count >= g.noChangeHardThreshold:
-		report.Warning = noChangeHardWarning(count)
-		report.Guidance = g.noChangeGuidance(noChangeHardGuidance())
+		report.Warning = g.noChangeHardWarning(count)
+		report.Guidance = g.noChangeGuidance(g.noChangeHardGuidance())
 	case callsStalled >= softStall:
-		report.Warning = postCommitStallSoftWarning(callsStalled)
-		report.Guidance = g.noChangeGuidance(postCommitStallSoftGuidance())
+		report.Warning = g.postCommitStallSoftWarning(callsStalled)
+		report.Guidance = g.noChangeGuidance(g.postCommitStallSoftGuidance())
 	case count >= g.noChangeSoftThreshold:
 		report.Warning = noChangeSoftWarning(count)
 		report.Guidance = g.noChangeGuidance(noChangeSoftGuidance())
@@ -184,45 +184,45 @@ func noChangeSoftGuidance() string {
 	return "Stop re-reading files or repeating broad exploration. Immediately persist your confirmed findings into a spec, research, or plan file on disk, then begin implementing the first task."
 }
 
-func noChangeHardWarning(count int) string {
+func (g *GateController) noChangeHardWarning(count int) string {
 	return fmt.Sprintf(
 		"no-progress loop detected (%d consecutive no-change checkpoints): make concrete file progress immediately or call %s",
 		count,
-		ToolSofaRequestDecision,
+		g.ToolNames().RequestDecision,
 	)
 }
 
-func noChangeHardGuidance() string {
+func (g *GateController) noChangeHardGuidance() string {
 	return fmt.Sprintf(
 		"You have reached the hard no-progress threshold. Either make concrete file progress immediately by writing or modifying the required spec, implementation, or test files on disk, or call %s to report exactly what is blocking you instead of looping.",
-		ToolSofaRequestDecision,
+		g.ToolNames().RequestDecision,
 	)
 }
 
-func postCommitStallSoftWarning(calls int) string {
+func (g *GateController) postCommitStallSoftWarning(calls int) string {
 	return fmt.Sprintf(
 		"post-commit stall detected (%d consecutive tool calls with no workspace file changes): stop re-reading files, edit workspace files or run a verification test, then call %s",
 		calls,
-		ToolSofaCheckpoint,
+		g.ToolNames().Checkpoint,
 	)
 }
 
-func postCommitStallSoftGuidance() string {
-	return "Stop read-only looping. Persist a concrete file change or run a verification command, then call " + ToolSofaCheckpoint + "."
+func (g *GateController) postCommitStallSoftGuidance() string {
+	return "Stop read-only looping. Persist a concrete file change or run a verification command, then call " + g.ToolNames().Checkpoint + "."
 }
 
-func postCommitStallHardWarning(calls int) string {
+func (g *GateController) postCommitStallHardWarning(calls int) string {
 	return fmt.Sprintf(
 		"post-commit stall loop detected (%d consecutive tool calls with no workspace file changes): make concrete file progress immediately or call %s",
 		calls,
-		ToolSofaRequestDecision,
+		g.ToolNames().RequestDecision,
 	)
 }
 
-func postCommitStallHardGuidance() string {
+func (g *GateController) postCommitStallHardGuidance() string {
 	return fmt.Sprintf(
 		"You have crossed the post-commit stall threshold without changing any workspace file. Make concrete file progress immediately or call %s to report what is blocking you instead of looping.",
-		ToolSofaRequestDecision,
+		g.ToolNames().RequestDecision,
 	)
 }
 

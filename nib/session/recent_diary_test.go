@@ -261,7 +261,7 @@ func TestCheckpointWatchdogGuidanceIncludesBoundedRecentDiaries(t *testing.T) {
 		NextSteps: []string{"WATCHDOG_NEXT_THREE"},
 	}, CheckpointResult{NoChanges: true})
 	require.NotEmpty(t, hard.Warning)
-	assert.Contains(t, hard.Guidance, noChangeHardGuidance())
+	assert.Contains(t, hard.Guidance, gates.noChangeHardGuidance())
 	assert.Contains(t, hard.Guidance, "WATCHDOG_TWO")
 	assert.Contains(t, hard.Guidance, "WATCHDOG_THREE")
 	assert.NotContains(t, hard.Guidance, "WATCHDOG_ONE")
@@ -289,7 +289,7 @@ func TestWorkSessionContinuationReinjectsLatestTwoDiaries(t *testing.T) {
 	sess.turns = []issue82Turn{
 		func(tctx context.Context, s *issue82Session, _ string) (runtime.TurnSummary, error) {
 			for i := 1; i <= 3; i++ {
-				out := issue82CallHost(t, tctx, s.cfg, fmt.Sprintf("tc-ckpt-%d", i), ToolSofaCheckpoint, map[string]any{
+				out := issue82CallHost(t, tctx, s.cfg, fmt.Sprintf("tc-ckpt-%d", i), DefaultProtocolToolNames().Checkpoint, map[string]any{
 					"completed":  []string{fmt.Sprintf("CONT_COMPLETED_%d", i)},
 					"next_steps": []string{fmt.Sprintf("CONT_NEXT_%d", i)},
 				})
@@ -335,7 +335,7 @@ func TestWorkCorruptedHistoryRecoveryReinjectsBoundedLatestTwoDiaries(t *testing
 			}
 			diaries[2]["completed"] = []string{huge}
 			for i, payload := range diaries {
-				out := issue82CallHost(t, tctx, s.cfg, fmt.Sprintf("tc-rec-ckpt-%d", i), ToolSofaCheckpoint, payload)
+				out := issue82CallHost(t, tctx, s.cfg, fmt.Sprintf("tc-rec-ckpt-%d", i), DefaultProtocolToolNames().Checkpoint, payload)
 				require.Equal(t, runtime.HostToolResultSuccess, out.ResultType)
 			}
 			return runtime.TurnSummary{}, issue82HarnessError(400, runtime.ErrorCategoryInternal,
@@ -520,7 +520,7 @@ func TestReadOnlyRolesNeverReceiveRecentDiarySummaries(t *testing.T) {
 			sess := newIssue82Session("readonly-" + strings.TrimSpace(role))
 			sess.turns = []issue82Turn{
 				func(tctx context.Context, s *issue82Session, _ string) (runtime.TurnSummary, error) {
-					out := issue82CallHost(t, tctx, s.cfg, "tc-ro-ckpt", ToolSofaCheckpoint, map[string]any{
+					out := issue82CallHost(t, tctx, s.cfg, "tc-ro-ckpt", DefaultProtocolToolNames().Checkpoint, map[string]any{
 						"completed":  []string{"READONLY_SUBMITTED_COMPLETED"},
 						"next_steps": []string{"READONLY_SUBMITTED_NEXT"},
 					})

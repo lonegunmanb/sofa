@@ -159,9 +159,9 @@ func TestSlice238Round2CorrelationRegression(t *testing.T) {
 						tc.factContains, tc.factExcludes, fact)
 				}
 			}
-			_, completeWork := NewCompleteTool(ToolSofaCompleteWork, "", g, nil)
+			_, completeWork := NewCompleteTool(DefaultProtocolToolNames().Complete, "", g, nil)
 			out, err := completeWork(ctx, runtime.ToolInvocation{
-				ToolCallID: "complete", ToolName: ToolSofaCompleteWork,
+				ToolCallID: "complete", ToolName: DefaultProtocolToolNames().Complete,
 				ArgumentsJSON: []byte(`{"summary":"done"}`),
 			})
 			if err != nil {
