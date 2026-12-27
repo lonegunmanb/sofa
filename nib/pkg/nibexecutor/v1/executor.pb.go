@@ -165,6 +165,7 @@ type AssignedTask struct {
 	CheckpointDigest   string                 `protobuf:"bytes,10,opt,name=checkpoint_digest,json=checkpointDigest,proto3" json:"checkpoint_digest,omitempty"`
 	CheckpointBlobKey  string                 `protobuf:"bytes,11,opt,name=checkpoint_blob_key,json=checkpointBlobKey,proto3" json:"checkpoint_blob_key,omitempty"`
 	DecisionAnswerJson []byte                 `protobuf:"bytes,12,opt,name=decision_answer_json,json=decisionAnswerJson,proto3" json:"decision_answer_json,omitempty"`
+	LastAttemptReason  string                 `protobuf:"bytes,13,opt,name=last_attempt_reason,json=lastAttemptReason,proto3" json:"last_attempt_reason,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
@@ -281,6 +282,13 @@ func (x *AssignedTask) GetDecisionAnswerJson() []byte {
 		return x.DecisionAnswerJson
 	}
 	return nil
+}
+
+func (x *AssignedTask) GetLastAttemptReason() string {
+	if x != nil {
+		return x.LastAttemptReason
+	}
+	return ""
 }
 
 type ExecuteRequest struct {
@@ -607,6 +615,7 @@ type ExecuteEvent struct {
 	//	*ExecuteEvent_Heartbeat
 	//	*ExecuteEvent_Progress
 	//	*ExecuteEvent_Outcome
+	//	*ExecuteEvent_StatusReport
 	Kind          isExecuteEvent_Kind `protobuf_oneof:"kind"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -676,6 +685,15 @@ func (x *ExecuteEvent) GetOutcome() *Outcome {
 	return nil
 }
 
+func (x *ExecuteEvent) GetStatusReport() *StatusReport {
+	if x != nil {
+		if x, ok := x.Kind.(*ExecuteEvent_StatusReport); ok {
+			return x.StatusReport
+		}
+	}
+	return nil
+}
+
 type isExecuteEvent_Kind interface {
 	isExecuteEvent_Kind()
 }
@@ -692,11 +710,101 @@ type ExecuteEvent_Outcome struct {
 	Outcome *Outcome `protobuf:"bytes,3,opt,name=outcome,proto3,oneof"`
 }
 
+type ExecuteEvent_StatusReport struct {
+	StatusReport *StatusReport `protobuf:"bytes,4,opt,name=status_report,json=statusReport,proto3,oneof"`
+}
+
 func (*ExecuteEvent_Heartbeat) isExecuteEvent_Kind() {}
 
 func (*ExecuteEvent_Progress) isExecuteEvent_Kind() {}
 
 func (*ExecuteEvent_Outcome) isExecuteEvent_Kind() {}
+
+func (*ExecuteEvent_StatusReport) isExecuteEvent_Kind() {}
+
+type StatusReport struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TaskId        string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
+	Generation    uint64                 `protobuf:"varint,2,opt,name=generation,proto3" json:"generation,omitempty"`
+	Attempt       uint64                 `protobuf:"varint,3,opt,name=attempt,proto3" json:"attempt,omitempty"`
+	Ready         bool                   `protobuf:"varint,4,opt,name=ready,proto3" json:"ready,omitempty"`
+	Message       string                 `protobuf:"bytes,5,opt,name=message,proto3" json:"message,omitempty"`
+	Annotations   map[string]string      `protobuf:"bytes,6,rep,name=annotations,proto3" json:"annotations,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StatusReport) Reset() {
+	*x = StatusReport{}
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StatusReport) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StatusReport) ProtoMessage() {}
+
+func (x *StatusReport) ProtoReflect() protoreflect.Message {
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StatusReport.ProtoReflect.Descriptor instead.
+func (*StatusReport) Descriptor() ([]byte, []int) {
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *StatusReport) GetTaskId() string {
+	if x != nil {
+		return x.TaskId
+	}
+	return ""
+}
+
+func (x *StatusReport) GetGeneration() uint64 {
+	if x != nil {
+		return x.Generation
+	}
+	return 0
+}
+
+func (x *StatusReport) GetAttempt() uint64 {
+	if x != nil {
+		return x.Attempt
+	}
+	return 0
+}
+
+func (x *StatusReport) GetReady() bool {
+	if x != nil {
+		return x.Ready
+	}
+	return false
+}
+
+func (x *StatusReport) GetMessage() string {
+	if x != nil {
+		return x.Message
+	}
+	return ""
+}
+
+func (x *StatusReport) GetAnnotations() map[string]string {
+	if x != nil {
+		return x.Annotations
+	}
+	return nil
+}
 
 type CancelRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -709,7 +817,7 @@ type CancelRequest struct {
 
 func (x *CancelRequest) Reset() {
 	*x = CancelRequest{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[9]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -721,7 +829,7 @@ func (x *CancelRequest) String() string {
 func (*CancelRequest) ProtoMessage() {}
 
 func (x *CancelRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[9]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -734,7 +842,7 @@ func (x *CancelRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelRequest.ProtoReflect.Descriptor instead.
 func (*CancelRequest) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{9}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *CancelRequest) GetTaskId() string {
@@ -768,7 +876,7 @@ type CancelResponse struct {
 
 func (x *CancelResponse) Reset() {
 	*x = CancelResponse{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[10]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -780,7 +888,7 @@ func (x *CancelResponse) String() string {
 func (*CancelResponse) ProtoMessage() {}
 
 func (x *CancelResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[10]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -793,7 +901,7 @@ func (x *CancelResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelResponse.ProtoReflect.Descriptor instead.
 func (*CancelResponse) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{10}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *CancelResponse) GetAccepted() bool {
@@ -821,7 +929,7 @@ type PauseRequest struct {
 
 func (x *PauseRequest) Reset() {
 	*x = PauseRequest{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[11]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -833,7 +941,7 @@ func (x *PauseRequest) String() string {
 func (*PauseRequest) ProtoMessage() {}
 
 func (x *PauseRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[11]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -846,7 +954,7 @@ func (x *PauseRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PauseRequest.ProtoReflect.Descriptor instead.
 func (*PauseRequest) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{11}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *PauseRequest) GetTaskId() string {
@@ -880,7 +988,7 @@ type PauseResponse struct {
 
 func (x *PauseResponse) Reset() {
 	*x = PauseResponse{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[12]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -892,7 +1000,7 @@ func (x *PauseResponse) String() string {
 func (*PauseResponse) ProtoMessage() {}
 
 func (x *PauseResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[12]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -905,7 +1013,7 @@ func (x *PauseResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PauseResponse.ProtoReflect.Descriptor instead.
 func (*PauseResponse) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{12}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *PauseResponse) GetAccepted() bool {
@@ -936,7 +1044,7 @@ type InteractRequest struct {
 
 func (x *InteractRequest) Reset() {
 	*x = InteractRequest{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[13]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -948,7 +1056,7 @@ func (x *InteractRequest) String() string {
 func (*InteractRequest) ProtoMessage() {}
 
 func (x *InteractRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[13]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -961,7 +1069,7 @@ func (x *InteractRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InteractRequest.ProtoReflect.Descriptor instead.
 func (*InteractRequest) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{13}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *InteractRequest) GetTaskId() string {
@@ -1020,7 +1128,7 @@ type InteractEvent struct {
 
 func (x *InteractEvent) Reset() {
 	*x = InteractEvent{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[14]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1032,7 +1140,7 @@ func (x *InteractEvent) String() string {
 func (*InteractEvent) ProtoMessage() {}
 
 func (x *InteractEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[14]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1045,7 +1153,7 @@ func (x *InteractEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InteractEvent.ProtoReflect.Descriptor instead.
 func (*InteractEvent) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{14}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *InteractEvent) GetInteractionId() string {
@@ -1098,7 +1206,7 @@ type DescribeRuntimeRequest struct {
 
 func (x *DescribeRuntimeRequest) Reset() {
 	*x = DescribeRuntimeRequest{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[15]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1110,7 +1218,7 @@ func (x *DescribeRuntimeRequest) String() string {
 func (*DescribeRuntimeRequest) ProtoMessage() {}
 
 func (x *DescribeRuntimeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[15]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1123,7 +1231,7 @@ func (x *DescribeRuntimeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DescribeRuntimeRequest.ProtoReflect.Descriptor instead.
 func (*DescribeRuntimeRequest) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{15}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{16}
 }
 
 type SandboxCapability struct {
@@ -1140,7 +1248,7 @@ type SandboxCapability struct {
 
 func (x *SandboxCapability) Reset() {
 	*x = SandboxCapability{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[16]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1152,7 +1260,7 @@ func (x *SandboxCapability) String() string {
 func (*SandboxCapability) ProtoMessage() {}
 
 func (x *SandboxCapability) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[16]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1165,7 +1273,7 @@ func (x *SandboxCapability) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxCapability.ProtoReflect.Descriptor instead.
 func (*SandboxCapability) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{16}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *SandboxCapability) GetAvailable() bool {
@@ -1225,7 +1333,7 @@ type LLMProxyCapability struct {
 
 func (x *LLMProxyCapability) Reset() {
 	*x = LLMProxyCapability{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[17]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1237,7 +1345,7 @@ func (x *LLMProxyCapability) String() string {
 func (*LLMProxyCapability) ProtoMessage() {}
 
 func (x *LLMProxyCapability) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[17]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1250,7 +1358,7 @@ func (x *LLMProxyCapability) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LLMProxyCapability.ProtoReflect.Descriptor instead.
 func (*LLMProxyCapability) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{17}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *LLMProxyCapability) GetAvailable() bool {
@@ -1311,7 +1419,7 @@ type RuntimeCapabilities struct {
 
 func (x *RuntimeCapabilities) Reset() {
 	*x = RuntimeCapabilities{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[18]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1323,7 +1431,7 @@ func (x *RuntimeCapabilities) String() string {
 func (*RuntimeCapabilities) ProtoMessage() {}
 
 func (x *RuntimeCapabilities) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[18]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1336,7 +1444,7 @@ func (x *RuntimeCapabilities) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RuntimeCapabilities.ProtoReflect.Descriptor instead.
 func (*RuntimeCapabilities) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{18}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *RuntimeCapabilities) GetSandboxes() *SandboxCapability {
@@ -1406,7 +1514,7 @@ type DescribeRuntimeResponse struct {
 
 func (x *DescribeRuntimeResponse) Reset() {
 	*x = DescribeRuntimeResponse{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[19]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1418,7 +1526,7 @@ func (x *DescribeRuntimeResponse) String() string {
 func (*DescribeRuntimeResponse) ProtoMessage() {}
 
 func (x *DescribeRuntimeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[19]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1431,7 +1539,7 @@ func (x *DescribeRuntimeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DescribeRuntimeResponse.ProtoReflect.Descriptor instead.
 func (*DescribeRuntimeResponse) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{19}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *DescribeRuntimeResponse) GetTaskId() string {
@@ -1468,7 +1576,7 @@ type SaveCheckpointRequest struct {
 
 func (x *SaveCheckpointRequest) Reset() {
 	*x = SaveCheckpointRequest{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[20]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1480,7 +1588,7 @@ func (x *SaveCheckpointRequest) String() string {
 func (*SaveCheckpointRequest) ProtoMessage() {}
 
 func (x *SaveCheckpointRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[20]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1493,7 +1601,7 @@ func (x *SaveCheckpointRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SaveCheckpointRequest.ProtoReflect.Descriptor instead.
 func (*SaveCheckpointRequest) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{20}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *SaveCheckpointRequest) GetSeq() uint64 {
@@ -1540,7 +1648,7 @@ type SaveCheckpointResponse struct {
 
 func (x *SaveCheckpointResponse) Reset() {
 	*x = SaveCheckpointResponse{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[21]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1552,7 +1660,7 @@ func (x *SaveCheckpointResponse) String() string {
 func (*SaveCheckpointResponse) ProtoMessage() {}
 
 func (x *SaveCheckpointResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[21]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1565,7 +1673,7 @@ func (x *SaveCheckpointResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SaveCheckpointResponse.ProtoReflect.Descriptor instead.
 func (*SaveCheckpointResponse) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{21}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *SaveCheckpointResponse) GetSeq() uint64 {
@@ -1586,7 +1694,7 @@ type EmitEventRequest struct {
 
 func (x *EmitEventRequest) Reset() {
 	*x = EmitEventRequest{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[22]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1598,7 +1706,7 @@ func (x *EmitEventRequest) String() string {
 func (*EmitEventRequest) ProtoMessage() {}
 
 func (x *EmitEventRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[22]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1611,7 +1719,7 @@ func (x *EmitEventRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EmitEventRequest.ProtoReflect.Descriptor instead.
 func (*EmitEventRequest) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{22}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *EmitEventRequest) GetType() string {
@@ -1643,7 +1751,7 @@ type EmitEventResponse struct {
 
 func (x *EmitEventResponse) Reset() {
 	*x = EmitEventResponse{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[23]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1655,7 +1763,7 @@ func (x *EmitEventResponse) String() string {
 func (*EmitEventResponse) ProtoMessage() {}
 
 func (x *EmitEventResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[23]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1668,7 +1776,7 @@ func (x *EmitEventResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EmitEventResponse.ProtoReflect.Descriptor instead.
 func (*EmitEventResponse) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{23}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{24}
 }
 
 type PutArtifactRequest struct {
@@ -1683,7 +1791,7 @@ type PutArtifactRequest struct {
 
 func (x *PutArtifactRequest) Reset() {
 	*x = PutArtifactRequest{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[24]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1695,7 +1803,7 @@ func (x *PutArtifactRequest) String() string {
 func (*PutArtifactRequest) ProtoMessage() {}
 
 func (x *PutArtifactRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[24]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1708,7 +1816,7 @@ func (x *PutArtifactRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutArtifactRequest.ProtoReflect.Descriptor instead.
 func (*PutArtifactRequest) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{24}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *PutArtifactRequest) GetKey() string {
@@ -1750,7 +1858,7 @@ type PutArtifactResponse struct {
 
 func (x *PutArtifactResponse) Reset() {
 	*x = PutArtifactResponse{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[25]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1762,7 +1870,7 @@ func (x *PutArtifactResponse) String() string {
 func (*PutArtifactResponse) ProtoMessage() {}
 
 func (x *PutArtifactResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[25]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1775,7 +1883,7 @@ func (x *PutArtifactResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutArtifactResponse.ProtoReflect.Descriptor instead.
 func (*PutArtifactResponse) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{25}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *PutArtifactResponse) GetKey() string {
@@ -1809,7 +1917,7 @@ type GetArtifactRequest struct {
 
 func (x *GetArtifactRequest) Reset() {
 	*x = GetArtifactRequest{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[26]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1821,7 +1929,7 @@ func (x *GetArtifactRequest) String() string {
 func (*GetArtifactRequest) ProtoMessage() {}
 
 func (x *GetArtifactRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[26]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1834,7 +1942,7 @@ func (x *GetArtifactRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetArtifactRequest.ProtoReflect.Descriptor instead.
 func (*GetArtifactRequest) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{26}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *GetArtifactRequest) GetKey() string {
@@ -1862,7 +1970,7 @@ type ArtifactMeta struct {
 
 func (x *ArtifactMeta) Reset() {
 	*x = ArtifactMeta{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[27]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1874,7 +1982,7 @@ func (x *ArtifactMeta) String() string {
 func (*ArtifactMeta) ProtoMessage() {}
 
 func (x *ArtifactMeta) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[27]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1887,7 +1995,7 @@ func (x *ArtifactMeta) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ArtifactMeta.ProtoReflect.Descriptor instead.
 func (*ArtifactMeta) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{27}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *ArtifactMeta) GetKey() string {
@@ -1924,7 +2032,7 @@ type GetArtifactResponse struct {
 
 func (x *GetArtifactResponse) Reset() {
 	*x = GetArtifactResponse{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[28]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1936,7 +2044,7 @@ func (x *GetArtifactResponse) String() string {
 func (*GetArtifactResponse) ProtoMessage() {}
 
 func (x *GetArtifactResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[28]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1949,7 +2057,7 @@ func (x *GetArtifactResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetArtifactResponse.ProtoReflect.Descriptor instead.
 func (*GetArtifactResponse) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{28}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *GetArtifactResponse) GetKind() isGetArtifactResponse_Kind {
@@ -2004,7 +2112,7 @@ type AnswerDecisionRequest struct {
 
 func (x *AnswerDecisionRequest) Reset() {
 	*x = AnswerDecisionRequest{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[29]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2016,7 +2124,7 @@ func (x *AnswerDecisionRequest) String() string {
 func (*AnswerDecisionRequest) ProtoMessage() {}
 
 func (x *AnswerDecisionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[29]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2029,7 +2137,7 @@ func (x *AnswerDecisionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AnswerDecisionRequest.ProtoReflect.Descriptor instead.
 func (*AnswerDecisionRequest) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{29}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *AnswerDecisionRequest) GetId() string {
@@ -2061,7 +2169,7 @@ type AnswerDecisionResponse struct {
 
 func (x *AnswerDecisionResponse) Reset() {
 	*x = AnswerDecisionResponse{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[30]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2073,7 +2181,7 @@ func (x *AnswerDecisionResponse) String() string {
 func (*AnswerDecisionResponse) ProtoMessage() {}
 
 func (x *AnswerDecisionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[30]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2086,7 +2194,7 @@ func (x *AnswerDecisionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AnswerDecisionResponse.ProtoReflect.Descriptor instead.
 func (*AnswerDecisionResponse) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{30}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{31}
 }
 
 type Decision struct {
@@ -2103,7 +2211,7 @@ type Decision struct {
 
 func (x *Decision) Reset() {
 	*x = Decision{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[31]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2115,7 +2223,7 @@ func (x *Decision) String() string {
 func (*Decision) ProtoMessage() {}
 
 func (x *Decision) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[31]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2128,7 +2236,7 @@ func (x *Decision) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Decision.ProtoReflect.Descriptor instead.
 func (*Decision) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{31}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *Decision) GetId() string {
@@ -2181,7 +2289,7 @@ type DrainDecisionsRequest struct {
 
 func (x *DrainDecisionsRequest) Reset() {
 	*x = DrainDecisionsRequest{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[32]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2193,7 +2301,7 @@ func (x *DrainDecisionsRequest) String() string {
 func (*DrainDecisionsRequest) ProtoMessage() {}
 
 func (x *DrainDecisionsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[32]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2206,7 +2314,7 @@ func (x *DrainDecisionsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DrainDecisionsRequest.ProtoReflect.Descriptor instead.
 func (*DrainDecisionsRequest) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{32}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{33}
 }
 
 type DrainDecisionsResponse struct {
@@ -2218,7 +2326,7 @@ type DrainDecisionsResponse struct {
 
 func (x *DrainDecisionsResponse) Reset() {
 	*x = DrainDecisionsResponse{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[33]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2230,7 +2338,7 @@ func (x *DrainDecisionsResponse) String() string {
 func (*DrainDecisionsResponse) ProtoMessage() {}
 
 func (x *DrainDecisionsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[33]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2243,7 +2351,7 @@ func (x *DrainDecisionsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DrainDecisionsResponse.ProtoReflect.Descriptor instead.
 func (*DrainDecisionsResponse) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{33}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *DrainDecisionsResponse) GetDecisions() []*Decision {
@@ -2263,7 +2371,7 @@ type WatchPauseRequest struct {
 
 func (x *WatchPauseRequest) Reset() {
 	*x = WatchPauseRequest{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[34]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2275,7 +2383,7 @@ func (x *WatchPauseRequest) String() string {
 func (*WatchPauseRequest) ProtoMessage() {}
 
 func (x *WatchPauseRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[34]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2288,7 +2396,7 @@ func (x *WatchPauseRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WatchPauseRequest.ProtoReflect.Descriptor instead.
 func (*WatchPauseRequest) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{34}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *WatchPauseRequest) GetTaskId() string {
@@ -2315,7 +2423,7 @@ type PauseEvent struct {
 
 func (x *PauseEvent) Reset() {
 	*x = PauseEvent{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[35]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2327,7 +2435,7 @@ func (x *PauseEvent) String() string {
 func (*PauseEvent) ProtoMessage() {}
 
 func (x *PauseEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[35]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2340,7 +2448,7 @@ func (x *PauseEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PauseEvent.ProtoReflect.Descriptor instead.
 func (*PauseEvent) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{35}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *PauseEvent) GetPaused() bool {
@@ -2369,7 +2477,7 @@ type PrepareHostHelperRequest struct {
 
 func (x *PrepareHostHelperRequest) Reset() {
 	*x = PrepareHostHelperRequest{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[36]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2381,7 +2489,7 @@ func (x *PrepareHostHelperRequest) String() string {
 func (*PrepareHostHelperRequest) ProtoMessage() {}
 
 func (x *PrepareHostHelperRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[36]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2394,7 +2502,7 @@ func (x *PrepareHostHelperRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PrepareHostHelperRequest.ProtoReflect.Descriptor instead.
 func (*PrepareHostHelperRequest) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{36}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *PrepareHostHelperRequest) GetHelper() string {
@@ -2434,7 +2542,7 @@ type PrepareHostHelperResponse struct {
 
 func (x *PrepareHostHelperResponse) Reset() {
 	*x = PrepareHostHelperResponse{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[37]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2446,7 +2554,7 @@ func (x *PrepareHostHelperResponse) String() string {
 func (*PrepareHostHelperResponse) ProtoMessage() {}
 
 func (x *PrepareHostHelperResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[37]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2459,7 +2567,7 @@ func (x *PrepareHostHelperResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PrepareHostHelperResponse.ProtoReflect.Descriptor instead.
 func (*PrepareHostHelperResponse) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{37}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *PrepareHostHelperResponse) GetEnv() []string {
@@ -2480,7 +2588,7 @@ type SandboxResources struct {
 
 func (x *SandboxResources) Reset() {
 	*x = SandboxResources{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[38]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2492,7 +2600,7 @@ func (x *SandboxResources) String() string {
 func (*SandboxResources) ProtoMessage() {}
 
 func (x *SandboxResources) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[38]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2505,7 +2613,7 @@ func (x *SandboxResources) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SandboxResources.ProtoReflect.Descriptor instead.
 func (*SandboxResources) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{38}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *SandboxResources) GetMilliCpu() int64 {
@@ -2543,7 +2651,7 @@ type CreateSandboxRequest struct {
 
 func (x *CreateSandboxRequest) Reset() {
 	*x = CreateSandboxRequest{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[39]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2555,7 +2663,7 @@ func (x *CreateSandboxRequest) String() string {
 func (*CreateSandboxRequest) ProtoMessage() {}
 
 func (x *CreateSandboxRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[39]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2568,7 +2676,7 @@ func (x *CreateSandboxRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateSandboxRequest.ProtoReflect.Descriptor instead.
 func (*CreateSandboxRequest) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{39}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *CreateSandboxRequest) GetRuntime() string {
@@ -2625,7 +2733,7 @@ type CreateSandboxResponse struct {
 
 func (x *CreateSandboxResponse) Reset() {
 	*x = CreateSandboxResponse{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[40]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2637,7 +2745,7 @@ func (x *CreateSandboxResponse) String() string {
 func (*CreateSandboxResponse) ProtoMessage() {}
 
 func (x *CreateSandboxResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[40]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2650,7 +2758,7 @@ func (x *CreateSandboxResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateSandboxResponse.ProtoReflect.Descriptor instead.
 func (*CreateSandboxResponse) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{40}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *CreateSandboxResponse) GetSandboxId() string {
@@ -2693,7 +2801,7 @@ type ContainerMount struct {
 
 func (x *ContainerMount) Reset() {
 	*x = ContainerMount{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[41]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2705,7 +2813,7 @@ func (x *ContainerMount) String() string {
 func (*ContainerMount) ProtoMessage() {}
 
 func (x *ContainerMount) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[41]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2718,7 +2826,7 @@ func (x *ContainerMount) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ContainerMount.ProtoReflect.Descriptor instead.
 func (*ContainerMount) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{41}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *ContainerMount) GetHostSubpath() string {
@@ -2767,7 +2875,7 @@ type CreateContainerRequest struct {
 
 func (x *CreateContainerRequest) Reset() {
 	*x = CreateContainerRequest{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[42]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2779,7 +2887,7 @@ func (x *CreateContainerRequest) String() string {
 func (*CreateContainerRequest) ProtoMessage() {}
 
 func (x *CreateContainerRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[42]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2792,7 +2900,7 @@ func (x *CreateContainerRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateContainerRequest.ProtoReflect.Descriptor instead.
 func (*CreateContainerRequest) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{42}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *CreateContainerRequest) GetSandboxId() string {
@@ -2875,7 +2983,7 @@ type CreateContainerResponse struct {
 
 func (x *CreateContainerResponse) Reset() {
 	*x = CreateContainerResponse{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[43]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2887,7 +2995,7 @@ func (x *CreateContainerResponse) String() string {
 func (*CreateContainerResponse) ProtoMessage() {}
 
 func (x *CreateContainerResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[43]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2900,7 +3008,7 @@ func (x *CreateContainerResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateContainerResponse.ProtoReflect.Descriptor instead.
 func (*CreateContainerResponse) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{43}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *CreateContainerResponse) GetContainerId() string {
@@ -2926,7 +3034,7 @@ type StartContainerRequest struct {
 
 func (x *StartContainerRequest) Reset() {
 	*x = StartContainerRequest{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[44]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2938,7 +3046,7 @@ func (x *StartContainerRequest) String() string {
 func (*StartContainerRequest) ProtoMessage() {}
 
 func (x *StartContainerRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[44]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2951,7 +3059,7 @@ func (x *StartContainerRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartContainerRequest.ProtoReflect.Descriptor instead.
 func (*StartContainerRequest) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{44}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *StartContainerRequest) GetContainerId() string {
@@ -2972,7 +3080,7 @@ type StartContainerResponse struct {
 
 func (x *StartContainerResponse) Reset() {
 	*x = StartContainerResponse{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[45]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2984,7 +3092,7 @@ func (x *StartContainerResponse) String() string {
 func (*StartContainerResponse) ProtoMessage() {}
 
 func (x *StartContainerResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[45]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2997,7 +3105,7 @@ func (x *StartContainerResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartContainerResponse.ProtoReflect.Descriptor instead.
 func (*StartContainerResponse) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{45}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *StartContainerResponse) GetContainerId() string {
@@ -3035,7 +3143,7 @@ type ExecStreamRequest struct {
 
 func (x *ExecStreamRequest) Reset() {
 	*x = ExecStreamRequest{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[46]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3047,7 +3155,7 @@ func (x *ExecStreamRequest) String() string {
 func (*ExecStreamRequest) ProtoMessage() {}
 
 func (x *ExecStreamRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[46]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3060,7 +3168,7 @@ func (x *ExecStreamRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecStreamRequest.ProtoReflect.Descriptor instead.
 func (*ExecStreamRequest) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{46}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *ExecStreamRequest) GetContainerId() string {
@@ -3118,7 +3226,7 @@ type ExecStreamChunk struct {
 
 func (x *ExecStreamChunk) Reset() {
 	*x = ExecStreamChunk{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[47]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3130,7 +3238,7 @@ func (x *ExecStreamChunk) String() string {
 func (*ExecStreamChunk) ProtoMessage() {}
 
 func (x *ExecStreamChunk) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[47]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3143,7 +3251,7 @@ func (x *ExecStreamChunk) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecStreamChunk.ProtoReflect.Descriptor instead.
 func (*ExecStreamChunk) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{47}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *ExecStreamChunk) GetStream() string {
@@ -3193,7 +3301,7 @@ type ForwardEndpointRequest struct {
 
 func (x *ForwardEndpointRequest) Reset() {
 	*x = ForwardEndpointRequest{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[48]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3205,7 +3313,7 @@ func (x *ForwardEndpointRequest) String() string {
 func (*ForwardEndpointRequest) ProtoMessage() {}
 
 func (x *ForwardEndpointRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[48]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3218,7 +3326,7 @@ func (x *ForwardEndpointRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ForwardEndpointRequest.ProtoReflect.Descriptor instead.
 func (*ForwardEndpointRequest) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{48}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *ForwardEndpointRequest) GetSandboxId() string {
@@ -3259,7 +3367,7 @@ type ForwardEndpointResponse struct {
 
 func (x *ForwardEndpointResponse) Reset() {
 	*x = ForwardEndpointResponse{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[49]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3271,7 +3379,7 @@ func (x *ForwardEndpointResponse) String() string {
 func (*ForwardEndpointResponse) ProtoMessage() {}
 
 func (x *ForwardEndpointResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[49]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3284,7 +3392,7 @@ func (x *ForwardEndpointResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ForwardEndpointResponse.ProtoReflect.Descriptor instead.
 func (*ForwardEndpointResponse) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{49}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *ForwardEndpointResponse) GetHostEndpoint() string {
@@ -3310,7 +3418,7 @@ type RemoveContainerRequest struct {
 
 func (x *RemoveContainerRequest) Reset() {
 	*x = RemoveContainerRequest{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[50]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3322,7 +3430,7 @@ func (x *RemoveContainerRequest) String() string {
 func (*RemoveContainerRequest) ProtoMessage() {}
 
 func (x *RemoveContainerRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[50]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3335,7 +3443,7 @@ func (x *RemoveContainerRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoveContainerRequest.ProtoReflect.Descriptor instead.
 func (*RemoveContainerRequest) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{50}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *RemoveContainerRequest) GetContainerId() string {
@@ -3354,7 +3462,7 @@ type RemoveContainerResponse struct {
 
 func (x *RemoveContainerResponse) Reset() {
 	*x = RemoveContainerResponse{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[51]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3366,7 +3474,7 @@ func (x *RemoveContainerResponse) String() string {
 func (*RemoveContainerResponse) ProtoMessage() {}
 
 func (x *RemoveContainerResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[51]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3379,7 +3487,7 @@ func (x *RemoveContainerResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoveContainerResponse.ProtoReflect.Descriptor instead.
 func (*RemoveContainerResponse) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{51}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *RemoveContainerResponse) GetRemoved() bool {
@@ -3398,7 +3506,7 @@ type DestroySandboxRequest struct {
 
 func (x *DestroySandboxRequest) Reset() {
 	*x = DestroySandboxRequest{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[52]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3410,7 +3518,7 @@ func (x *DestroySandboxRequest) String() string {
 func (*DestroySandboxRequest) ProtoMessage() {}
 
 func (x *DestroySandboxRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[52]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3423,7 +3531,7 @@ func (x *DestroySandboxRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DestroySandboxRequest.ProtoReflect.Descriptor instead.
 func (*DestroySandboxRequest) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{52}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *DestroySandboxRequest) GetSandboxId() string {
@@ -3442,7 +3550,7 @@ type DestroySandboxResponse struct {
 
 func (x *DestroySandboxResponse) Reset() {
 	*x = DestroySandboxResponse{}
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[53]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3454,7 +3562,7 @@ func (x *DestroySandboxResponse) String() string {
 func (*DestroySandboxResponse) ProtoMessage() {}
 
 func (x *DestroySandboxResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nib_executor_v1_executor_proto_msgTypes[53]
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3467,7 +3575,7 @@ func (x *DestroySandboxResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DestroySandboxResponse.ProtoReflect.Descriptor instead.
 func (*DestroySandboxResponse) Descriptor() ([]byte, []int) {
-	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{53}
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *DestroySandboxResponse) GetDestroyed() bool {
@@ -3491,7 +3599,7 @@ const file_nib_executor_v1_executor_proto_rawDesc = "" +
 	"pluginName\x12%\n" +
 	"\x0eplugin_version\x18\x02 \x01(\tR\rpluginVersion\x12)\n" +
 	"\x10protocol_version\x18\x03 \x01(\rR\x0fprotocolVersion\x12/\n" +
-	"\x13supported_executors\x18\x04 \x03(\tR\x12supportedExecutors\"\xa2\x03\n" +
+	"\x13supported_executors\x18\x04 \x03(\tR\x12supportedExecutors\"\xd2\x03\n" +
 	"\fAssignedTask\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x1b\n" +
 	"\tspec_json\x18\x02 \x01(\fR\bspecJson\x12\x1e\n" +
@@ -3508,7 +3616,8 @@ const file_nib_executor_v1_executor_proto_rawDesc = "" +
 	"\x11checkpoint_digest\x18\n" +
 	" \x01(\tR\x10checkpointDigest\x12.\n" +
 	"\x13checkpoint_blob_key\x18\v \x01(\tR\x11checkpointBlobKey\x120\n" +
-	"\x14decision_answer_json\x18\f \x01(\fR\x12decisionAnswerJson\"n\n" +
+	"\x14decision_answer_json\x18\f \x01(\fR\x12decisionAnswerJson\x12.\n" +
+	"\x13last_attempt_reason\x18\r \x01(\tR\x11lastAttemptReason\"n\n" +
 	"\x0eExecuteRequest\x121\n" +
 	"\x04task\x18\x01 \x01(\v2\x1d.nib.executor.v1.AssignedTaskR\x04task\x12)\n" +
 	"\x10runtime_endpoint\x18\x02 \x01(\tR\x0fruntimeEndpoint\"s\n" +
@@ -3533,12 +3642,25 @@ const file_nib_executor_v1_executor_proto_rawDesc = "" +
 	"\bProgress\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12%\n" +
 	"\x0echeckpoint_seq\x18\x02 \x01(\x04R\rcheckpointSeq\x12\x18\n" +
-	"\amessage\x18\x03 \x01(\tR\amessage\"\xc1\x01\n" +
+	"\amessage\x18\x03 \x01(\tR\amessage\"\x87\x02\n" +
 	"\fExecuteEvent\x12:\n" +
 	"\theartbeat\x18\x01 \x01(\v2\x1a.nib.executor.v1.HeartbeatH\x00R\theartbeat\x127\n" +
 	"\bprogress\x18\x02 \x01(\v2\x19.nib.executor.v1.ProgressH\x00R\bprogress\x124\n" +
-	"\aoutcome\x18\x03 \x01(\v2\x18.nib.executor.v1.OutcomeH\x00R\aoutcomeB\x06\n" +
-	"\x04kind\"[\n" +
+	"\aoutcome\x18\x03 \x01(\v2\x18.nib.executor.v1.OutcomeH\x00R\aoutcome\x12D\n" +
+	"\rstatus_report\x18\x04 \x01(\v2\x1d.nib.executor.v1.StatusReportH\x00R\fstatusReportB\x06\n" +
+	"\x04kind\"\xa3\x02\n" +
+	"\fStatusReport\x12\x17\n" +
+	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x1e\n" +
+	"\n" +
+	"generation\x18\x02 \x01(\x04R\n" +
+	"generation\x12\x18\n" +
+	"\aattempt\x18\x03 \x01(\x04R\aattempt\x12\x14\n" +
+	"\x05ready\x18\x04 \x01(\bR\x05ready\x12\x18\n" +
+	"\amessage\x18\x05 \x01(\tR\amessage\x12P\n" +
+	"\vannotations\x18\x06 \x03(\v2..nib.executor.v1.StatusReport.AnnotationsEntryR\vannotations\x1a>\n" +
+	"\x10AnnotationsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"[\n" +
 	"\rCancelRequest\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x19\n" +
 	"\blease_id\x18\x02 \x01(\tR\aleaseId\x12\x16\n" +
@@ -3803,7 +3925,7 @@ func file_nib_executor_v1_executor_proto_rawDescGZIP() []byte {
 	return file_nib_executor_v1_executor_proto_rawDescData
 }
 
-var file_nib_executor_v1_executor_proto_msgTypes = make([]protoimpl.MessageInfo, 59)
+var file_nib_executor_v1_executor_proto_msgTypes = make([]protoimpl.MessageInfo, 61)
 var file_nib_executor_v1_executor_proto_goTypes = []any{
 	(*HandshakeRequest)(nil),          // 0: nib.executor.v1.HandshakeRequest
 	(*HandshakeResponse)(nil),         // 1: nib.executor.v1.HandshakeResponse
@@ -3814,56 +3936,58 @@ var file_nib_executor_v1_executor_proto_goTypes = []any{
 	(*Heartbeat)(nil),                 // 6: nib.executor.v1.Heartbeat
 	(*Progress)(nil),                  // 7: nib.executor.v1.Progress
 	(*ExecuteEvent)(nil),              // 8: nib.executor.v1.ExecuteEvent
-	(*CancelRequest)(nil),             // 9: nib.executor.v1.CancelRequest
-	(*CancelResponse)(nil),            // 10: nib.executor.v1.CancelResponse
-	(*PauseRequest)(nil),              // 11: nib.executor.v1.PauseRequest
-	(*PauseResponse)(nil),             // 12: nib.executor.v1.PauseResponse
-	(*InteractRequest)(nil),           // 13: nib.executor.v1.InteractRequest
-	(*InteractEvent)(nil),             // 14: nib.executor.v1.InteractEvent
-	(*DescribeRuntimeRequest)(nil),    // 15: nib.executor.v1.DescribeRuntimeRequest
-	(*SandboxCapability)(nil),         // 16: nib.executor.v1.SandboxCapability
-	(*LLMProxyCapability)(nil),        // 17: nib.executor.v1.LLMProxyCapability
-	(*RuntimeCapabilities)(nil),       // 18: nib.executor.v1.RuntimeCapabilities
-	(*DescribeRuntimeResponse)(nil),   // 19: nib.executor.v1.DescribeRuntimeResponse
-	(*SaveCheckpointRequest)(nil),     // 20: nib.executor.v1.SaveCheckpointRequest
-	(*SaveCheckpointResponse)(nil),    // 21: nib.executor.v1.SaveCheckpointResponse
-	(*EmitEventRequest)(nil),          // 22: nib.executor.v1.EmitEventRequest
-	(*EmitEventResponse)(nil),         // 23: nib.executor.v1.EmitEventResponse
-	(*PutArtifactRequest)(nil),        // 24: nib.executor.v1.PutArtifactRequest
-	(*PutArtifactResponse)(nil),       // 25: nib.executor.v1.PutArtifactResponse
-	(*GetArtifactRequest)(nil),        // 26: nib.executor.v1.GetArtifactRequest
-	(*ArtifactMeta)(nil),              // 27: nib.executor.v1.ArtifactMeta
-	(*GetArtifactResponse)(nil),       // 28: nib.executor.v1.GetArtifactResponse
-	(*AnswerDecisionRequest)(nil),     // 29: nib.executor.v1.AnswerDecisionRequest
-	(*AnswerDecisionResponse)(nil),    // 30: nib.executor.v1.AnswerDecisionResponse
-	(*Decision)(nil),                  // 31: nib.executor.v1.Decision
-	(*DrainDecisionsRequest)(nil),     // 32: nib.executor.v1.DrainDecisionsRequest
-	(*DrainDecisionsResponse)(nil),    // 33: nib.executor.v1.DrainDecisionsResponse
-	(*WatchPauseRequest)(nil),         // 34: nib.executor.v1.WatchPauseRequest
-	(*PauseEvent)(nil),                // 35: nib.executor.v1.PauseEvent
-	(*PrepareHostHelperRequest)(nil),  // 36: nib.executor.v1.PrepareHostHelperRequest
-	(*PrepareHostHelperResponse)(nil), // 37: nib.executor.v1.PrepareHostHelperResponse
-	(*SandboxResources)(nil),          // 38: nib.executor.v1.SandboxResources
-	(*CreateSandboxRequest)(nil),      // 39: nib.executor.v1.CreateSandboxRequest
-	(*CreateSandboxResponse)(nil),     // 40: nib.executor.v1.CreateSandboxResponse
-	(*ContainerMount)(nil),            // 41: nib.executor.v1.ContainerMount
-	(*CreateContainerRequest)(nil),    // 42: nib.executor.v1.CreateContainerRequest
-	(*CreateContainerResponse)(nil),   // 43: nib.executor.v1.CreateContainerResponse
-	(*StartContainerRequest)(nil),     // 44: nib.executor.v1.StartContainerRequest
-	(*StartContainerResponse)(nil),    // 45: nib.executor.v1.StartContainerResponse
-	(*ExecStreamRequest)(nil),         // 46: nib.executor.v1.ExecStreamRequest
-	(*ExecStreamChunk)(nil),           // 47: nib.executor.v1.ExecStreamChunk
-	(*ForwardEndpointRequest)(nil),    // 48: nib.executor.v1.ForwardEndpointRequest
-	(*ForwardEndpointResponse)(nil),   // 49: nib.executor.v1.ForwardEndpointResponse
-	(*RemoveContainerRequest)(nil),    // 50: nib.executor.v1.RemoveContainerRequest
-	(*RemoveContainerResponse)(nil),   // 51: nib.executor.v1.RemoveContainerResponse
-	(*DestroySandboxRequest)(nil),     // 52: nib.executor.v1.DestroySandboxRequest
-	(*DestroySandboxResponse)(nil),    // 53: nib.executor.v1.DestroySandboxResponse
-	nil,                               // 54: nib.executor.v1.PrepareHostHelperRequest.ParametersEntry
-	nil,                               // 55: nib.executor.v1.CreateSandboxRequest.LabelsEntry
-	nil,                               // 56: nib.executor.v1.CreateContainerRequest.EnvEntry
-	nil,                               // 57: nib.executor.v1.StartContainerResponse.ForwardedPortsEntry
-	nil,                               // 58: nib.executor.v1.ExecStreamRequest.EnvEntry
+	(*StatusReport)(nil),              // 9: nib.executor.v1.StatusReport
+	(*CancelRequest)(nil),             // 10: nib.executor.v1.CancelRequest
+	(*CancelResponse)(nil),            // 11: nib.executor.v1.CancelResponse
+	(*PauseRequest)(nil),              // 12: nib.executor.v1.PauseRequest
+	(*PauseResponse)(nil),             // 13: nib.executor.v1.PauseResponse
+	(*InteractRequest)(nil),           // 14: nib.executor.v1.InteractRequest
+	(*InteractEvent)(nil),             // 15: nib.executor.v1.InteractEvent
+	(*DescribeRuntimeRequest)(nil),    // 16: nib.executor.v1.DescribeRuntimeRequest
+	(*SandboxCapability)(nil),         // 17: nib.executor.v1.SandboxCapability
+	(*LLMProxyCapability)(nil),        // 18: nib.executor.v1.LLMProxyCapability
+	(*RuntimeCapabilities)(nil),       // 19: nib.executor.v1.RuntimeCapabilities
+	(*DescribeRuntimeResponse)(nil),   // 20: nib.executor.v1.DescribeRuntimeResponse
+	(*SaveCheckpointRequest)(nil),     // 21: nib.executor.v1.SaveCheckpointRequest
+	(*SaveCheckpointResponse)(nil),    // 22: nib.executor.v1.SaveCheckpointResponse
+	(*EmitEventRequest)(nil),          // 23: nib.executor.v1.EmitEventRequest
+	(*EmitEventResponse)(nil),         // 24: nib.executor.v1.EmitEventResponse
+	(*PutArtifactRequest)(nil),        // 25: nib.executor.v1.PutArtifactRequest
+	(*PutArtifactResponse)(nil),       // 26: nib.executor.v1.PutArtifactResponse
+	(*GetArtifactRequest)(nil),        // 27: nib.executor.v1.GetArtifactRequest
+	(*ArtifactMeta)(nil),              // 28: nib.executor.v1.ArtifactMeta
+	(*GetArtifactResponse)(nil),       // 29: nib.executor.v1.GetArtifactResponse
+	(*AnswerDecisionRequest)(nil),     // 30: nib.executor.v1.AnswerDecisionRequest
+	(*AnswerDecisionResponse)(nil),    // 31: nib.executor.v1.AnswerDecisionResponse
+	(*Decision)(nil),                  // 32: nib.executor.v1.Decision
+	(*DrainDecisionsRequest)(nil),     // 33: nib.executor.v1.DrainDecisionsRequest
+	(*DrainDecisionsResponse)(nil),    // 34: nib.executor.v1.DrainDecisionsResponse
+	(*WatchPauseRequest)(nil),         // 35: nib.executor.v1.WatchPauseRequest
+	(*PauseEvent)(nil),                // 36: nib.executor.v1.PauseEvent
+	(*PrepareHostHelperRequest)(nil),  // 37: nib.executor.v1.PrepareHostHelperRequest
+	(*PrepareHostHelperResponse)(nil), // 38: nib.executor.v1.PrepareHostHelperResponse
+	(*SandboxResources)(nil),          // 39: nib.executor.v1.SandboxResources
+	(*CreateSandboxRequest)(nil),      // 40: nib.executor.v1.CreateSandboxRequest
+	(*CreateSandboxResponse)(nil),     // 41: nib.executor.v1.CreateSandboxResponse
+	(*ContainerMount)(nil),            // 42: nib.executor.v1.ContainerMount
+	(*CreateContainerRequest)(nil),    // 43: nib.executor.v1.CreateContainerRequest
+	(*CreateContainerResponse)(nil),   // 44: nib.executor.v1.CreateContainerResponse
+	(*StartContainerRequest)(nil),     // 45: nib.executor.v1.StartContainerRequest
+	(*StartContainerResponse)(nil),    // 46: nib.executor.v1.StartContainerResponse
+	(*ExecStreamRequest)(nil),         // 47: nib.executor.v1.ExecStreamRequest
+	(*ExecStreamChunk)(nil),           // 48: nib.executor.v1.ExecStreamChunk
+	(*ForwardEndpointRequest)(nil),    // 49: nib.executor.v1.ForwardEndpointRequest
+	(*ForwardEndpointResponse)(nil),   // 50: nib.executor.v1.ForwardEndpointResponse
+	(*RemoveContainerRequest)(nil),    // 51: nib.executor.v1.RemoveContainerRequest
+	(*RemoveContainerResponse)(nil),   // 52: nib.executor.v1.RemoveContainerResponse
+	(*DestroySandboxRequest)(nil),     // 53: nib.executor.v1.DestroySandboxRequest
+	(*DestroySandboxResponse)(nil),    // 54: nib.executor.v1.DestroySandboxResponse
+	nil,                               // 55: nib.executor.v1.StatusReport.AnnotationsEntry
+	nil,                               // 56: nib.executor.v1.PrepareHostHelperRequest.ParametersEntry
+	nil,                               // 57: nib.executor.v1.CreateSandboxRequest.LabelsEntry
+	nil,                               // 58: nib.executor.v1.CreateContainerRequest.EnvEntry
+	nil,                               // 59: nib.executor.v1.StartContainerResponse.ForwardedPortsEntry
+	nil,                               // 60: nib.executor.v1.ExecStreamRequest.EnvEntry
 }
 var file_nib_executor_v1_executor_proto_depIdxs = []int32{
 	2,  // 0: nib.executor.v1.ExecuteRequest.task:type_name -> nib.executor.v1.AssignedTask
@@ -3871,65 +3995,67 @@ var file_nib_executor_v1_executor_proto_depIdxs = []int32{
 	6,  // 2: nib.executor.v1.ExecuteEvent.heartbeat:type_name -> nib.executor.v1.Heartbeat
 	7,  // 3: nib.executor.v1.ExecuteEvent.progress:type_name -> nib.executor.v1.Progress
 	5,  // 4: nib.executor.v1.ExecuteEvent.outcome:type_name -> nib.executor.v1.Outcome
-	16, // 5: nib.executor.v1.RuntimeCapabilities.sandboxes:type_name -> nib.executor.v1.SandboxCapability
-	17, // 6: nib.executor.v1.RuntimeCapabilities.llm_proxy:type_name -> nib.executor.v1.LLMProxyCapability
-	18, // 7: nib.executor.v1.DescribeRuntimeResponse.capabilities:type_name -> nib.executor.v1.RuntimeCapabilities
-	27, // 8: nib.executor.v1.GetArtifactResponse.meta:type_name -> nib.executor.v1.ArtifactMeta
-	31, // 9: nib.executor.v1.DrainDecisionsResponse.decisions:type_name -> nib.executor.v1.Decision
-	54, // 10: nib.executor.v1.PrepareHostHelperRequest.parameters:type_name -> nib.executor.v1.PrepareHostHelperRequest.ParametersEntry
-	38, // 11: nib.executor.v1.CreateSandboxRequest.resources:type_name -> nib.executor.v1.SandboxResources
-	55, // 12: nib.executor.v1.CreateSandboxRequest.labels:type_name -> nib.executor.v1.CreateSandboxRequest.LabelsEntry
-	56, // 13: nib.executor.v1.CreateContainerRequest.env:type_name -> nib.executor.v1.CreateContainerRequest.EnvEntry
-	41, // 14: nib.executor.v1.CreateContainerRequest.mounts:type_name -> nib.executor.v1.ContainerMount
-	57, // 15: nib.executor.v1.StartContainerResponse.forwarded_ports:type_name -> nib.executor.v1.StartContainerResponse.ForwardedPortsEntry
-	58, // 16: nib.executor.v1.ExecStreamRequest.env:type_name -> nib.executor.v1.ExecStreamRequest.EnvEntry
-	0,  // 17: nib.executor.v1.ExecutorPlugin.Handshake:input_type -> nib.executor.v1.HandshakeRequest
-	3,  // 18: nib.executor.v1.ExecutorPlugin.Execute:input_type -> nib.executor.v1.ExecuteRequest
-	9,  // 19: nib.executor.v1.ExecutorPlugin.Cancel:input_type -> nib.executor.v1.CancelRequest
-	11, // 20: nib.executor.v1.ExecutorPlugin.Pause:input_type -> nib.executor.v1.PauseRequest
-	13, // 21: nib.executor.v1.ExecutorPlugin.Interact:input_type -> nib.executor.v1.InteractRequest
-	15, // 22: nib.executor.v1.RuntimeService.Describe:input_type -> nib.executor.v1.DescribeRuntimeRequest
-	20, // 23: nib.executor.v1.RuntimeService.SaveCheckpoint:input_type -> nib.executor.v1.SaveCheckpointRequest
-	22, // 24: nib.executor.v1.RuntimeService.EmitEvent:input_type -> nib.executor.v1.EmitEventRequest
-	24, // 25: nib.executor.v1.RuntimeService.PutArtifact:input_type -> nib.executor.v1.PutArtifactRequest
-	26, // 26: nib.executor.v1.RuntimeService.GetArtifact:input_type -> nib.executor.v1.GetArtifactRequest
-	29, // 27: nib.executor.v1.RuntimeService.AnswerDecision:input_type -> nib.executor.v1.AnswerDecisionRequest
-	32, // 28: nib.executor.v1.RuntimeService.DrainDecisions:input_type -> nib.executor.v1.DrainDecisionsRequest
-	36, // 29: nib.executor.v1.RuntimeService.PrepareHostHelper:input_type -> nib.executor.v1.PrepareHostHelperRequest
-	34, // 30: nib.executor.v1.RuntimeService.WatchPause:input_type -> nib.executor.v1.WatchPauseRequest
-	39, // 31: nib.executor.v1.RuntimeService.CreateSandbox:input_type -> nib.executor.v1.CreateSandboxRequest
-	42, // 32: nib.executor.v1.RuntimeService.CreateContainer:input_type -> nib.executor.v1.CreateContainerRequest
-	44, // 33: nib.executor.v1.RuntimeService.StartContainer:input_type -> nib.executor.v1.StartContainerRequest
-	46, // 34: nib.executor.v1.RuntimeService.ExecStream:input_type -> nib.executor.v1.ExecStreamRequest
-	48, // 35: nib.executor.v1.RuntimeService.ForwardEndpoint:input_type -> nib.executor.v1.ForwardEndpointRequest
-	50, // 36: nib.executor.v1.RuntimeService.RemoveContainer:input_type -> nib.executor.v1.RemoveContainerRequest
-	52, // 37: nib.executor.v1.RuntimeService.DestroySandbox:input_type -> nib.executor.v1.DestroySandboxRequest
-	1,  // 38: nib.executor.v1.ExecutorPlugin.Handshake:output_type -> nib.executor.v1.HandshakeResponse
-	8,  // 39: nib.executor.v1.ExecutorPlugin.Execute:output_type -> nib.executor.v1.ExecuteEvent
-	10, // 40: nib.executor.v1.ExecutorPlugin.Cancel:output_type -> nib.executor.v1.CancelResponse
-	12, // 41: nib.executor.v1.ExecutorPlugin.Pause:output_type -> nib.executor.v1.PauseResponse
-	14, // 42: nib.executor.v1.ExecutorPlugin.Interact:output_type -> nib.executor.v1.InteractEvent
-	19, // 43: nib.executor.v1.RuntimeService.Describe:output_type -> nib.executor.v1.DescribeRuntimeResponse
-	21, // 44: nib.executor.v1.RuntimeService.SaveCheckpoint:output_type -> nib.executor.v1.SaveCheckpointResponse
-	23, // 45: nib.executor.v1.RuntimeService.EmitEvent:output_type -> nib.executor.v1.EmitEventResponse
-	25, // 46: nib.executor.v1.RuntimeService.PutArtifact:output_type -> nib.executor.v1.PutArtifactResponse
-	28, // 47: nib.executor.v1.RuntimeService.GetArtifact:output_type -> nib.executor.v1.GetArtifactResponse
-	30, // 48: nib.executor.v1.RuntimeService.AnswerDecision:output_type -> nib.executor.v1.AnswerDecisionResponse
-	33, // 49: nib.executor.v1.RuntimeService.DrainDecisions:output_type -> nib.executor.v1.DrainDecisionsResponse
-	37, // 50: nib.executor.v1.RuntimeService.PrepareHostHelper:output_type -> nib.executor.v1.PrepareHostHelperResponse
-	35, // 51: nib.executor.v1.RuntimeService.WatchPause:output_type -> nib.executor.v1.PauseEvent
-	40, // 52: nib.executor.v1.RuntimeService.CreateSandbox:output_type -> nib.executor.v1.CreateSandboxResponse
-	43, // 53: nib.executor.v1.RuntimeService.CreateContainer:output_type -> nib.executor.v1.CreateContainerResponse
-	45, // 54: nib.executor.v1.RuntimeService.StartContainer:output_type -> nib.executor.v1.StartContainerResponse
-	47, // 55: nib.executor.v1.RuntimeService.ExecStream:output_type -> nib.executor.v1.ExecStreamChunk
-	49, // 56: nib.executor.v1.RuntimeService.ForwardEndpoint:output_type -> nib.executor.v1.ForwardEndpointResponse
-	51, // 57: nib.executor.v1.RuntimeService.RemoveContainer:output_type -> nib.executor.v1.RemoveContainerResponse
-	53, // 58: nib.executor.v1.RuntimeService.DestroySandbox:output_type -> nib.executor.v1.DestroySandboxResponse
-	38, // [38:59] is the sub-list for method output_type
-	17, // [17:38] is the sub-list for method input_type
-	17, // [17:17] is the sub-list for extension type_name
-	17, // [17:17] is the sub-list for extension extendee
-	0,  // [0:17] is the sub-list for field type_name
+	9,  // 5: nib.executor.v1.ExecuteEvent.status_report:type_name -> nib.executor.v1.StatusReport
+	55, // 6: nib.executor.v1.StatusReport.annotations:type_name -> nib.executor.v1.StatusReport.AnnotationsEntry
+	17, // 7: nib.executor.v1.RuntimeCapabilities.sandboxes:type_name -> nib.executor.v1.SandboxCapability
+	18, // 8: nib.executor.v1.RuntimeCapabilities.llm_proxy:type_name -> nib.executor.v1.LLMProxyCapability
+	19, // 9: nib.executor.v1.DescribeRuntimeResponse.capabilities:type_name -> nib.executor.v1.RuntimeCapabilities
+	28, // 10: nib.executor.v1.GetArtifactResponse.meta:type_name -> nib.executor.v1.ArtifactMeta
+	32, // 11: nib.executor.v1.DrainDecisionsResponse.decisions:type_name -> nib.executor.v1.Decision
+	56, // 12: nib.executor.v1.PrepareHostHelperRequest.parameters:type_name -> nib.executor.v1.PrepareHostHelperRequest.ParametersEntry
+	39, // 13: nib.executor.v1.CreateSandboxRequest.resources:type_name -> nib.executor.v1.SandboxResources
+	57, // 14: nib.executor.v1.CreateSandboxRequest.labels:type_name -> nib.executor.v1.CreateSandboxRequest.LabelsEntry
+	58, // 15: nib.executor.v1.CreateContainerRequest.env:type_name -> nib.executor.v1.CreateContainerRequest.EnvEntry
+	42, // 16: nib.executor.v1.CreateContainerRequest.mounts:type_name -> nib.executor.v1.ContainerMount
+	59, // 17: nib.executor.v1.StartContainerResponse.forwarded_ports:type_name -> nib.executor.v1.StartContainerResponse.ForwardedPortsEntry
+	60, // 18: nib.executor.v1.ExecStreamRequest.env:type_name -> nib.executor.v1.ExecStreamRequest.EnvEntry
+	0,  // 19: nib.executor.v1.ExecutorPlugin.Handshake:input_type -> nib.executor.v1.HandshakeRequest
+	3,  // 20: nib.executor.v1.ExecutorPlugin.Execute:input_type -> nib.executor.v1.ExecuteRequest
+	10, // 21: nib.executor.v1.ExecutorPlugin.Cancel:input_type -> nib.executor.v1.CancelRequest
+	12, // 22: nib.executor.v1.ExecutorPlugin.Pause:input_type -> nib.executor.v1.PauseRequest
+	14, // 23: nib.executor.v1.ExecutorPlugin.Interact:input_type -> nib.executor.v1.InteractRequest
+	16, // 24: nib.executor.v1.RuntimeService.Describe:input_type -> nib.executor.v1.DescribeRuntimeRequest
+	21, // 25: nib.executor.v1.RuntimeService.SaveCheckpoint:input_type -> nib.executor.v1.SaveCheckpointRequest
+	23, // 26: nib.executor.v1.RuntimeService.EmitEvent:input_type -> nib.executor.v1.EmitEventRequest
+	25, // 27: nib.executor.v1.RuntimeService.PutArtifact:input_type -> nib.executor.v1.PutArtifactRequest
+	27, // 28: nib.executor.v1.RuntimeService.GetArtifact:input_type -> nib.executor.v1.GetArtifactRequest
+	30, // 29: nib.executor.v1.RuntimeService.AnswerDecision:input_type -> nib.executor.v1.AnswerDecisionRequest
+	33, // 30: nib.executor.v1.RuntimeService.DrainDecisions:input_type -> nib.executor.v1.DrainDecisionsRequest
+	37, // 31: nib.executor.v1.RuntimeService.PrepareHostHelper:input_type -> nib.executor.v1.PrepareHostHelperRequest
+	35, // 32: nib.executor.v1.RuntimeService.WatchPause:input_type -> nib.executor.v1.WatchPauseRequest
+	40, // 33: nib.executor.v1.RuntimeService.CreateSandbox:input_type -> nib.executor.v1.CreateSandboxRequest
+	43, // 34: nib.executor.v1.RuntimeService.CreateContainer:input_type -> nib.executor.v1.CreateContainerRequest
+	45, // 35: nib.executor.v1.RuntimeService.StartContainer:input_type -> nib.executor.v1.StartContainerRequest
+	47, // 36: nib.executor.v1.RuntimeService.ExecStream:input_type -> nib.executor.v1.ExecStreamRequest
+	49, // 37: nib.executor.v1.RuntimeService.ForwardEndpoint:input_type -> nib.executor.v1.ForwardEndpointRequest
+	51, // 38: nib.executor.v1.RuntimeService.RemoveContainer:input_type -> nib.executor.v1.RemoveContainerRequest
+	53, // 39: nib.executor.v1.RuntimeService.DestroySandbox:input_type -> nib.executor.v1.DestroySandboxRequest
+	1,  // 40: nib.executor.v1.ExecutorPlugin.Handshake:output_type -> nib.executor.v1.HandshakeResponse
+	8,  // 41: nib.executor.v1.ExecutorPlugin.Execute:output_type -> nib.executor.v1.ExecuteEvent
+	11, // 42: nib.executor.v1.ExecutorPlugin.Cancel:output_type -> nib.executor.v1.CancelResponse
+	13, // 43: nib.executor.v1.ExecutorPlugin.Pause:output_type -> nib.executor.v1.PauseResponse
+	15, // 44: nib.executor.v1.ExecutorPlugin.Interact:output_type -> nib.executor.v1.InteractEvent
+	20, // 45: nib.executor.v1.RuntimeService.Describe:output_type -> nib.executor.v1.DescribeRuntimeResponse
+	22, // 46: nib.executor.v1.RuntimeService.SaveCheckpoint:output_type -> nib.executor.v1.SaveCheckpointResponse
+	24, // 47: nib.executor.v1.RuntimeService.EmitEvent:output_type -> nib.executor.v1.EmitEventResponse
+	26, // 48: nib.executor.v1.RuntimeService.PutArtifact:output_type -> nib.executor.v1.PutArtifactResponse
+	29, // 49: nib.executor.v1.RuntimeService.GetArtifact:output_type -> nib.executor.v1.GetArtifactResponse
+	31, // 50: nib.executor.v1.RuntimeService.AnswerDecision:output_type -> nib.executor.v1.AnswerDecisionResponse
+	34, // 51: nib.executor.v1.RuntimeService.DrainDecisions:output_type -> nib.executor.v1.DrainDecisionsResponse
+	38, // 52: nib.executor.v1.RuntimeService.PrepareHostHelper:output_type -> nib.executor.v1.PrepareHostHelperResponse
+	36, // 53: nib.executor.v1.RuntimeService.WatchPause:output_type -> nib.executor.v1.PauseEvent
+	41, // 54: nib.executor.v1.RuntimeService.CreateSandbox:output_type -> nib.executor.v1.CreateSandboxResponse
+	44, // 55: nib.executor.v1.RuntimeService.CreateContainer:output_type -> nib.executor.v1.CreateContainerResponse
+	46, // 56: nib.executor.v1.RuntimeService.StartContainer:output_type -> nib.executor.v1.StartContainerResponse
+	48, // 57: nib.executor.v1.RuntimeService.ExecStream:output_type -> nib.executor.v1.ExecStreamChunk
+	50, // 58: nib.executor.v1.RuntimeService.ForwardEndpoint:output_type -> nib.executor.v1.ForwardEndpointResponse
+	52, // 59: nib.executor.v1.RuntimeService.RemoveContainer:output_type -> nib.executor.v1.RemoveContainerResponse
+	54, // 60: nib.executor.v1.RuntimeService.DestroySandbox:output_type -> nib.executor.v1.DestroySandboxResponse
+	40, // [40:61] is the sub-list for method output_type
+	19, // [19:40] is the sub-list for method input_type
+	19, // [19:19] is the sub-list for extension type_name
+	19, // [19:19] is the sub-list for extension extendee
+	0,  // [0:19] is the sub-list for field type_name
 }
 
 func init() { file_nib_executor_v1_executor_proto_init() }
@@ -3941,8 +4067,9 @@ func file_nib_executor_v1_executor_proto_init() {
 		(*ExecuteEvent_Heartbeat)(nil),
 		(*ExecuteEvent_Progress)(nil),
 		(*ExecuteEvent_Outcome)(nil),
+		(*ExecuteEvent_StatusReport)(nil),
 	}
-	file_nib_executor_v1_executor_proto_msgTypes[28].OneofWrappers = []any{
+	file_nib_executor_v1_executor_proto_msgTypes[29].OneofWrappers = []any{
 		(*GetArtifactResponse_Meta)(nil),
 		(*GetArtifactResponse_Chunk)(nil),
 	}
@@ -3952,7 +4079,7 @@ func file_nib_executor_v1_executor_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_nib_executor_v1_executor_proto_rawDesc), len(file_nib_executor_v1_executor_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   59,
+			NumMessages:   61,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

@@ -295,6 +295,11 @@ type Runtime interface {
 	PauseRequested() <-chan struct{}
 }
 
+// ReadinessRuntime is the optional runtime capability for reporting task readiness.
+type ReadinessRuntime interface {
+	ReportReadiness(ctx context.Context, ready bool, message string, annotations map[string]string) error
+}
+
 // AssignedTask is the immutable task assignment delivered to an executor.
 type AssignedTask struct {
 	TaskID            string          `json:"task_id"`
@@ -309,6 +314,7 @@ type AssignedTask struct {
 	CheckpointDigest  string          `json:"checkpoint_digest,omitempty"`
 	CheckpointBlobKey string          `json:"checkpoint_blob_key,omitempty"`
 	DecisionAnswer    json.RawMessage `json:"decision_answer,omitempty"`
+	LastAttemptReason string          `json:"last_attempt_reason,omitempty"`
 }
 
 // Outcome is the terminal settlement produced by an executor.

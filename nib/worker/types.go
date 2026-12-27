@@ -65,6 +65,11 @@ type TaskClient interface {
 	GetTask(ctx context.Context, req *task.GetTaskReq) (*task.GetTaskResp, error)
 }
 
+// TaskReadinessClient is the optional TaskActor boundary for readiness reports.
+type TaskReadinessClient interface {
+	ReportReadiness(ctx context.Context, req *task.ReportReadinessReq) (*task.ReportReadinessResp, error)
+}
+
 // Capacity is the host capacity advertised on worker registration.
 type Capacity struct {
 	MaxConcurrency         int
@@ -223,6 +228,7 @@ type StartTaskReq struct {
 	CheckpointBlobKey string                  `json:"checkpoint_blob_key,omitempty"`
 	DecisionAnswer    json.RawMessage         `json:"decision_answer,omitempty"`
 	AllocatedDevices  []model.AllocatedDevice `json:"allocated_devices,omitempty"`
+	LastAttemptReason string                  `json:"last_attempt_reason,omitempty"`
 }
 
 // StartTaskResp reports whether the worker accepted the dispatch.

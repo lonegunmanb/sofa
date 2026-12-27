@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	daprclient "github.com/dapr/go-sdk/client"
 	nibexecutorv1 "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -22,7 +24,11 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/model"
+	"github.com/lonegunmanb/sofa/nib/protocol"
+	"github.com/lonegunmanb/sofa/nib/server"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 
@@ -728,4 +734,235 @@ func unsupportedInteractReference(t *testing.T) error {
 	require.Empty(t, events)
 	require.ErrorIs(t, err, executor.ErrUnsupportedCapability)
 	return executor.ErrUnsupportedCapability
+}
+
+type readinessContextKey struct{}
+
+type processReadinessCall struct {
+	ready       bool
+	message     string
+	annotations map[string]string
+	parent      any
+	deadline    time.Time
+	observedAt  time.Time
+}
+
+type processReadinessRuntime struct {
+	fakeRuntime
+	calls []processReadinessCall
+}
+
+var _ executor.ReadinessRuntime = (*processReadinessRuntime)(nil)
+
+func (r *processReadinessRuntime) ReportReadiness(ctx context.Context, ready bool, message string, annotations map[string]string) error {
+	deadline, _ := ctx.Deadline()
+	r.calls = append(r.calls, processReadinessCall{ready, message, annotations, ctx.Value(readinessContextKey{}), deadline, time.Now()})
+	return status.Error(codes.Unavailable, "test readiness sink unavailable")
+}
+
+func TestProcessExecutorStatusReportAndLastAttemptReason(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.WithValue(t.Context(), readinessContextKey{}, "execution"), protocol.DefaultStepRPCTimeout+10*time.Second)
+	defer cancel()
+	pe := startTestProcessExecutor(t, helperPluginConfig(t, "status-report", nil))
+	defer func() { _ = pe.Close(context.Background()) }()
+	raw := "worker lost \xff"
+	task := helperTask(helperPayload{Mode: "status_report", StatusReport: &helperStatusReport{TaskID: "task-1", Generation: 2, Attempt: 1, Ready: true, Message: "ready 雪", Annotations: map[string]string{"probe": "ok"}}}, "sofa.worker.v1")
+	task.LastAttemptReason = raw
+	rt := &processReadinessRuntime{}
+	outcome, err := pe.Execute(ctx, task, rt)
+	require.NoError(t, err)
+	require.Equal(t, model.TaskStatusSucceeded, outcome.Status)
+	// PENDING_IMPL: ExecuteEvent_StatusReport is forwarded to the optional readiness runtime and assignment reason is repaired on the wire.
+	t.Skip("pending implementation in next worker")
+	require.Equal(t, "reason:worker lost �", outcome.OutcomeDigest, "reason echoed by the plugin")
+	require.Len(t, rt.calls, 2)
+	first, second := rt.calls[0], rt.calls[1]
+	require.True(t, first.ready)
+	require.Equal(t, "ready 雪", first.message)
+	require.Equal(t, map[string]string{"probe": "ok"}, first.annotations)
+	require.False(t, second.ready)
+	require.Equal(t, "follow-up", second.message)
+	parentDeadline, _ := ctx.Deadline()
+	for _, call := range rt.calls {
+		require.Equal(t, "execution", call.parent)
+		require.False(t, call.deadline.IsZero())
+		require.False(t, call.deadline.After(parentDeadline))
+		require.False(t, call.deadline.After(call.observedAt.Add(protocol.DefaultStepRPCTimeout)), "readiness RPC must be bounded independently of Execute")
+	}
+}
+
+func TestProcessExecutorIgnoresMismatchedStatusReport(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	pe := startTestProcessExecutor(t, helperPluginConfig(t, "status-report-mismatch", nil))
+	defer func() { _ = pe.Close(context.Background()) }()
+	for _, tc := range []struct {
+		name   string
+		report *helperStatusReport
+	}{
+		{"task_id", &helperStatusReport{TaskID: "other", Generation: 2, Attempt: 1, Ready: true}},
+		{"generation", &helperStatusReport{TaskID: "task-1", Generation: 99, Attempt: 1, Ready: true}},
+		{"attempt", &helperStatusReport{TaskID: "task-1", Generation: 2, Attempt: 99, Ready: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := helperTask(helperPayload{Mode: "status_report", StatusReport: tc.report}, "sofa.worker.v1")
+			rt := &processReadinessRuntime{}
+			outcome, err := pe.Execute(ctx, task, rt)
+			require.NoError(t, err)
+			require.Equal(t, model.TaskStatusSucceeded, outcome.Status)
+			// PENDING_IMPL: this stale report is ignored without cancelling the Execute stream.
+			t.Skip("pending implementation in next worker")
+			require.Len(t, rt.calls, 1, "only the valid follow-up may reach the runtime")
+			require.Equal(t, "follow-up", rt.calls[0].message)
+		})
+	}
+}
+
+type cancelingReadinessRuntime struct {
+	fakeRuntime
+	cancelParent func()
+	causes       []error
+}
+
+var _ executor.ReadinessRuntime = (*cancelingReadinessRuntime)(nil)
+
+func (r *cancelingReadinessRuntime) ReportReadiness(ctx context.Context, _ bool, _ string, _ map[string]string) error {
+	r.cancelParent()
+	// Check synchronously so a detached context fails without waiting for its timeout.
+	cause := context.Cause(ctx)
+	r.causes = append(r.causes, cause)
+	return cause
+}
+
+func matchingStatusReportTask() executor.AssignedTask {
+	return helperTask(helperPayload{Mode: "status_report", StatusReport: &helperStatusReport{
+		TaskID: "task-1", Generation: 2, Attempt: 1, Ready: true, Message: "ready",
+	}}, "sofa.worker.v1")
+}
+
+func TestProcessExecutorStatusReportInheritsCancellation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	execCtx, cancelExecute := context.WithCancelCause(ctx)
+	defer cancelExecute(nil)
+	pe := startTestProcessExecutor(t, helperPluginConfig(t, "status-report-cancel", nil))
+	defer func() { _ = pe.Close(context.Background()) }()
+	cause := errors.New("test canceled the running execution")
+	rt := &cancelingReadinessRuntime{cancelParent: func() { cancelExecute(cause) }}
+	outcome, err := pe.Execute(execCtx, matchingStatusReportTask(), rt)
+	if !errors.Is(context.Cause(execCtx), cause) {
+		require.NoError(t, err)
+		require.Equal(t, model.TaskStatusSucceeded, outcome.Status)
+	}
+	// PENDING_IMPL: cancel Execute from inside the real readiness callback and observe its cause there.
+	t.Skip("pending implementation in next worker")
+	require.NotEmpty(t, rt.causes, "readiness callback did not run")
+	for _, observed := range rt.causes {
+		require.ErrorIs(t, observed, cause)
+	}
+}
+
+func TestProcessExecutorStatusReportWithLegacyRuntime(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	pe := startTestProcessExecutor(t, helperPluginConfig(t, "status-report-legacy", nil))
+	defer func() { _ = pe.Close(context.Background()) }()
+	var rt executor.Runtime = &fakeRuntime{}
+	_, hasReadiness := rt.(executor.ReadinessRuntime)
+	require.False(t, hasReadiness, "fixture must use a runtime without the optional capability")
+	outcome, err := pe.Execute(ctx, matchingStatusReportTask(), rt)
+	require.NoError(t, err)
+	require.Equal(t, model.TaskStatusSucceeded, outcome.Status)
+}
+
+func TestTaskToProtoNormalizesLastAttemptReason(t *testing.T) {
+	assignment := matchingStatusReportTask()
+	assignment.LastAttemptReason = "worker lost \xff"
+	wire, err := taskToProto(assignment)
+	require.NoError(t, err)
+	require.Equal(t, assignment.TaskID, wire.GetTaskId())
+	// PENDING_IMPL: normalize the reason before the gRPC interceptor can repair it.
+	t.Skip("pending implementation in next worker")
+	require.Equal(t, "worker lost �", wire.GetLastAttemptReason())
+}
+
+// Keep dispatch coverage here because the server test files are outside this slice's test-author scope.
+func TestDispatcherSendsLastAttemptReasonOnReplacement(t *testing.T) {
+	t.Parallel()
+	assignment := matchingStatusReportTask()
+	tasks := &replacementDispatchTasks{queued: task.GetTaskResp{
+		Found: true, Spec: assignment.Spec, Generation: assignment.Generation,
+		Status: model.TaskStatusQueued, Attempt: 1, LastAttemptReason: model.AttemptReasonWorkerLost,
+	}}
+	grant := registry.ClaimSlotResp{Granted: true, LeaseID: "replacement-lease", ProcessID: "replacement-process", AppID: "replacement-app"}
+	transport := &replacementDispatchTransport{t: t, appID: grant.AppID}
+	dispatcher := &server.Dispatcher{
+		Tasks: tasks, Registry: replacementDispatchRegistry{grant: grant},
+		Workers: server.DaprWorkerInvoker{ClientProvider: func() daprclient.Client { return transport }},
+	}
+	dispatcher.TrackTask(assignment.TaskID, assignment.Generation)
+	require.NoError(t, dispatcher.Step(t.Context()))
+	require.NotNil(t, tasks.bound)
+	require.Equal(t, uint64(1), tasks.bound.Attempt)
+	require.Equal(t, grant.LeaseID, tasks.bound.LeaseID)
+	require.Len(t, transport.bodies, 1)
+	var start struct {
+		TaskID     string `json:"task_id"`
+		Generation uint64 `json:"generation"`
+		Attempt    uint64 `json:"attempt"`
+		LeaseID    string `json:"lease_id"`
+		Reason     string `json:"last_attempt_reason"`
+	}
+	require.NoError(t, json.Unmarshal(transport.bodies[0], &start))
+	require.Equal(t, assignment.TaskID, start.TaskID)
+	require.Equal(t, assignment.Generation, start.Generation)
+	require.Equal(t, uint64(2), start.Attempt)
+	require.Equal(t, grant.LeaseID, start.LeaseID)
+	// PENDING_IMPL: copy the actor's worker-loss reason into the serialized start_task request.
+	t.Skip("pending implementation in next worker")
+	require.Equal(t, "WORKER_LOST", start.Reason)
+}
+
+type replacementDispatchTasks struct {
+	server.TaskClient
+	queued task.GetTaskResp
+	bound  *task.BindLeaseReq
+}
+
+func (f *replacementDispatchTasks) GetTask(context.Context, *task.GetTaskReq) (*task.GetTaskResp, error) {
+	return &f.queued, nil
+}
+
+func (f *replacementDispatchTasks) RecordPendingClaim(context.Context, *task.RecordPendingClaimReq) (*task.RecordPendingClaimResp, error) {
+	return &task.RecordPendingClaimResp{Accepted: true}, nil
+}
+
+func (f *replacementDispatchTasks) BindLease(_ context.Context, req *task.BindLeaseReq) (*task.BindLeaseResp, error) {
+	f.bound = req
+	return &task.BindLeaseResp{Accepted: true, Attempt: 2}, nil
+}
+
+type replacementDispatchRegistry struct {
+	server.RegistryClient
+	grant registry.ClaimSlotResp
+}
+
+func (f replacementDispatchRegistry) ClaimSlot(context.Context, *registry.ClaimSlotReq) (*registry.ClaimSlotResp, error) {
+	return &f.grant, nil
+}
+
+type replacementDispatchTransport struct {
+	daprclient.Client
+	t      *testing.T
+	appID  string
+	bodies [][]byte
+}
+
+func (f *replacementDispatchTransport) InvokeMethodWithContent(_ context.Context, appID, method, verb string, content *daprclient.DataContent) ([]byte, error) {
+	require.Equal(f.t, f.appID, appID)
+	require.Equal(f.t, "start_task", method)
+	require.Equal(f.t, http.MethodPost, verb)
+	require.Equal(f.t, "application/json", content.ContentType)
+	f.bodies = append(f.bodies, append([]byte(nil), content.Data...))
+	return []byte(`{"accepted":true}`), nil
 }
