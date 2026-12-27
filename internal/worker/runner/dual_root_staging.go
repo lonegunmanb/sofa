@@ -141,8 +141,8 @@ func linkRoleMountRoots(roots *runRoots, aliasRoot string) error {
 	}
 	if skillsRoot != "" {
 		mounts.skillsRoot = skillsRoot
-		mounts.expert1Paths.SkillsDir = filepath.Join(skillsRoot, sandboxruntime.NodeExpert1Role)
-		mounts.expert2Paths.SkillsDir = filepath.Join(skillsRoot, sandboxruntime.NodeExpert2Role)
+		mounts.expert1Paths.SkillsDir = filepath.Join(skillsRoot, NodeExpert1Role)
+		mounts.expert2Paths.SkillsDir = filepath.Join(skillsRoot, NodeExpert2Role)
 	}
 	toolsTarget := ""
 	if trimmed := strings.TrimSpace(roots.workToolsDir); trimmed != "" {
@@ -153,20 +153,20 @@ func linkRoleMountRoots(roots *runRoots, aliasRoot string) error {
 		return err
 	}
 	if toolsRoot != "" {
-		mounts.workToolsDir = filepath.Join(toolsRoot, sandboxruntime.NodeWorkRole)
-		mounts.qcToolsDir = filepath.Join(toolsRoot, sandboxruntime.NodeQCRole)
-		mounts.expert1Paths.ToolsDir = filepath.Join(toolsRoot, sandboxruntime.NodeExpert1Role)
-		mounts.expert2Paths.ToolsDir = filepath.Join(toolsRoot, sandboxruntime.NodeExpert2Role)
+		mounts.workToolsDir = filepath.Join(toolsRoot, NodeWorkRole)
+		mounts.qcToolsDir = filepath.Join(toolsRoot, NodeQCRole)
+		mounts.expert1Paths.ToolsDir = filepath.Join(toolsRoot, NodeExpert1Role)
+		mounts.expert2Paths.ToolsDir = filepath.Join(toolsRoot, NodeExpert2Role)
 	}
 	toolIPCRoot, err := linkMountAlias(aliasRoot, mountAliasToolIPC, roots.toolIPCRoot)
 	if err != nil {
 		return err
 	}
 	if toolIPCRoot != "" {
-		mounts.workToolIPCDir = filepath.Join(toolIPCRoot, sandboxruntime.NodeWorkRole)
-		mounts.qcToolIPCDir = filepath.Join(toolIPCRoot, sandboxruntime.NodeQCRole)
-		mounts.expert1Paths.ToolIPCDir = filepath.Join(toolIPCRoot, sandboxruntime.NodeExpert1Role)
-		mounts.expert2Paths.ToolIPCDir = filepath.Join(toolIPCRoot, sandboxruntime.NodeExpert2Role)
+		mounts.workToolIPCDir = filepath.Join(toolIPCRoot, NodeWorkRole)
+		mounts.qcToolIPCDir = filepath.Join(toolIPCRoot, NodeQCRole)
+		mounts.expert1Paths.ToolIPCDir = filepath.Join(toolIPCRoot, NodeExpert1Role)
+		mounts.expert2Paths.ToolIPCDir = filepath.Join(toolIPCRoot, NodeExpert2Role)
 	}
 	return nil
 }

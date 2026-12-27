@@ -47,9 +47,9 @@ func TestIssue167_ResumedGrantExpansionExactRenderedMountBudget(t *testing.T) {
 	startNodeContainerFnOriginal := startNodeContainerFn
 	t.Cleanup(func() { startNodeContainerFn = startNodeContainerFnOriginal })
 	starts := 0
-	startNodeContainerFn = func(_ context.Context, _ sandboxruntime.Engine, _ sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
+	startNodeContainerFn = func(_ context.Context, _ sandboxruntime.Engine, _ sandboxruntime.ManagedContainerSpec) (sandboxruntime.ManagedContainerHandle, error) {
 		starts++
-		return sandboxruntime.NodeContainerHandle{ContainerName: "issue167-node"}, nil
+		return sandboxruntime.ManagedContainerHandle{ContainerName: "issue167-node"}, nil
 	}
 
 	params := nodeContainerStartParams{
@@ -74,11 +74,11 @@ func TestIssue167_ResumedGrantExpansionExactRenderedMountBudget(t *testing.T) {
 		QCHarness:        &harnessspec.HarnessConfig{Name: "qc"},
 	}
 
-	require.Equal(t, 4006, issue167RenderedMountBytes(t, params, workHarnessDir, qcHarnessDir))
+	require.Equal(t, 3991, issue167RenderedMountBytes(t, params, workHarnessDir, qcHarnessDir))
 
 	expanded := params
 	expanded.WritablePaths = []string{"src/**", "generated/report.txt"}
-	require.Equal(t, 4303, issue167RenderedMountBytes(t, expanded, workHarnessDir, qcHarnessDir))
+	require.Equal(t, 4288, issue167RenderedMountBytes(t, expanded, workHarnessDir, qcHarnessDir))
 
 	_, err = (&WorkerRunner{}).startNodeContainerForEpoch(t.Context(), expanded)
 	require.Error(t, err)
@@ -96,7 +96,7 @@ func TestIssue167_ResumedGrantExpansionExactRenderedMountBudget(t *testing.T) {
 	ordered := params
 	ordered.WritablePaths = []string{"src/**", "generated/report.txt", "generated"}
 	orderedBytes := issue167RenderedMountBytes(t, ordered, workHarnessDir, qcHarnessDir)
-	require.Equal(t, 4303, orderedBytes)
+	require.Equal(t, 4288, orderedBytes)
 	require.NoDirExists(t, generatedDir, "preflight must not mutate the workspace")
 	_, err = (&WorkerRunner{}).startNodeContainerForEpoch(t.Context(), ordered)
 	require.Error(t, err)
@@ -152,9 +152,9 @@ func TestIssue167_RenderedMountBudgetCountsNerdctlNestingVolumes(t *testing.T) {
 	startNodeContainerFnOriginal := startNodeContainerFn
 	t.Cleanup(func() { startNodeContainerFn = startNodeContainerFnOriginal })
 	starts := 0
-	startNodeContainerFn = func(_ context.Context, _ sandboxruntime.Engine, _ sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
+	startNodeContainerFn = func(_ context.Context, _ sandboxruntime.Engine, _ sandboxruntime.ManagedContainerSpec) (sandboxruntime.ManagedContainerHandle, error) {
 		starts++
-		return sandboxruntime.NodeContainerHandle{ContainerName: "issue167-nest-node"}, nil
+		return sandboxruntime.ManagedContainerHandle{ContainerName: "issue167-nest-node"}, nil
 	}
 
 	params := nodeContainerStartParams{
@@ -191,10 +191,10 @@ func TestIssue167_RenderedMountBudgetCountsNerdctlNestingVolumes(t *testing.T) {
 
 	// Default rootful store: src/** control fits at 3981 and the approved extra mount overflows.
 	defaultControlBytes := issue167RenderedMountBytes(t, params, workHarnessDir, qcHarnessDir)
-	require.Equal(t, 4011, defaultControlBytes, "default rootful named-volume backing paths and Driver=local must be charged")
+	require.Equal(t, 3996, defaultControlBytes, "default rootful named-volume backing paths and Driver=local must be charged")
 	defaultExpanded := params
 	defaultExpanded.WritablePaths = []string{"src/**", "generated/report.txt"}
-	require.Equal(t, 4273, issue167RenderedMountBytes(t, defaultExpanded, workHarnessDir, qcHarnessDir))
+	require.Equal(t, 4258, issue167RenderedMountBytes(t, defaultExpanded, workHarnessDir, qcHarnessDir))
 
 	// Configured nerdctl volume store: the two nesting backing paths add 152 bytes. An explicit
 	// empty static scope still fits at 3630, but approving src/** moves the rendered label to 4133.
@@ -209,12 +209,12 @@ func TestIssue167_RenderedMountBudgetCountsNerdctlNestingVolumes(t *testing.T) {
 	control := params
 	control.WritablePaths = []string{}
 	controlBytes := issue167RenderedMountBytes(t, control, workHarnessDir, qcHarnessDir)
-	require.Equal(t, 3660, controlBytes, "configured data_root and namespace must widen both named-volume backing paths")
+	require.Equal(t, 3645, controlBytes, "configured data_root and namespace must widen both named-volume backing paths")
 
 	expanded := params
 	expanded.WritablePaths = []string{"src/**"}
 	expandedBytes := issue167RenderedMountBytes(t, expanded, workHarnessDir, qcHarnessDir)
-	require.Equal(t, 4163, expandedBytes)
+	require.Equal(t, 4148, expandedBytes)
 	require.Greater(t, expandedBytes, sandboxspec.ContainerdMountLabelByteLimit)
 
 	_, err = (&WorkerRunner{}).startNodeContainerForEpoch(t.Context(), expanded)
@@ -240,9 +240,9 @@ func TestIssue167_RenderedMountBudgetCountsNerdctlNestingVolumes(t *testing.T) {
 	t.Setenv("NERDCTL_TOML", quotedNerdctlTOML)
 
 	quotedControlBytes := issue167RenderedMountBytes(t, control, workHarnessDir, qcHarnessDir)
-	require.Equal(t, 3660, quotedControlBytes, "quoted-key configured data_root and namespace must widen both named-volume backing paths")
+	require.Equal(t, 3645, quotedControlBytes, "quoted-key configured data_root and namespace must widen both named-volume backing paths")
 	quotedExpandedBytes := issue167RenderedMountBytes(t, expanded, workHarnessDir, qcHarnessDir)
-	require.Equal(t, 4163, quotedExpandedBytes)
+	require.Equal(t, 4148, quotedExpandedBytes)
 	require.Greater(t, quotedExpandedBytes, sandboxspec.ContainerdMountLabelByteLimit)
 
 	_, err = (&WorkerRunner{}).startNodeContainerForEpoch(t.Context(), expanded)
@@ -299,7 +299,7 @@ func issue167ExactLengthDir(t *testing.T, prefix string, length int) string {
 func issue167RenderedMountBytes(t *testing.T, params nodeContainerStartParams, workHarnessDir, qcHarnessDir string) int {
 	t.Helper()
 	spec := newNodeContainerSpec(params, workHarnessDir, qcHarnessDir, params.PluginSocketDir, false, "", "")
-	descriptors, err := sandboxruntime.NodeContainerMountDescriptors(spec, "")
+	descriptors, err := sandboxruntime.ManagedContainerMountDescriptors(spec, "")
 	require.NoError(t, err)
 	budget := sandboxspec.RenderedNerdctlMountBudgetForDriver(params.Sandbox.Runtime, params.Sandbox.Driver, descriptors)
 	return budget.LabelBytes
@@ -307,9 +307,9 @@ func issue167RenderedMountBytes(t *testing.T, params nodeContainerStartParams, w
 
 // issue167LauncherMountLabelBytes renders the real launcher run arguments and maps them through
 // nerdctl's dockercompat.MountPoint encoding, independent of the descriptor encoder under test.
-func issue167LauncherMountLabelBytes(t *testing.T, spec sandboxruntime.NodeContainerSpec) int {
+func issue167LauncherMountLabelBytes(t *testing.T, spec sandboxruntime.ManagedContainerSpec) int {
 	t.Helper()
-	layout, err := sandboxruntime.NodeContainerLayout(spec)
+	layout, err := sandboxruntime.ManagedContainerLayout(spec)
 	require.NoError(t, err)
 	args, err := sandboxruntime.BuildRunArgs(layout)
 	require.NoError(t, err)
@@ -407,9 +407,9 @@ func TestIssue167_RenderedMountBudgetIncludesOptionalRoleAndPreviousEpochMounts(
 	startNodeContainerFnOriginal := startNodeContainerFn
 	t.Cleanup(func() { startNodeContainerFn = startNodeContainerFnOriginal })
 	starts := 0
-	startNodeContainerFn = func(_ context.Context, _ sandboxruntime.Engine, _ sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
+	startNodeContainerFn = func(_ context.Context, _ sandboxruntime.Engine, _ sandboxruntime.ManagedContainerSpec) (sandboxruntime.ManagedContainerHandle, error) {
 		starts++
-		return sandboxruntime.NodeContainerHandle{ContainerName: "issue167-opt-node"}, nil
+		return sandboxruntime.ManagedContainerHandle{ContainerName: "issue167-opt-node"}, nil
 	}
 
 	expert1 := harnessspec.HarnessConfig{Name: "expert1"}
@@ -486,7 +486,7 @@ func issue167RenderedMountBytesWithExperts(t *testing.T, params nodeContainerSta
 	t.Helper()
 	publishPluginPort := sandboxruntime.RequiresTCPPluginTransport(params.HostOS, params.Sandbox.Runtime)
 	spec := newNodeContainerSpec(params, workHarnessDir, qcHarnessDir, params.PluginSocketDir, publishPluginPort, expert1HarnessDir, expert2HarnessDir)
-	descriptors, err := sandboxruntime.NodeContainerMountDescriptors(spec, "")
+	descriptors, err := sandboxruntime.ManagedContainerMountDescriptors(spec, "")
 	require.NoError(t, err)
 	budget := sandboxspec.RenderedNerdctlMountBudgetForDriver(params.Sandbox.Runtime, params.Sandbox.Driver, descriptors)
 	return budget.LabelBytes
@@ -508,14 +508,14 @@ func TestIssue167_DualRootKataDuoPrevEpochNestingBudget(t *testing.T) {
 		sofaRW,
 		filepath.Join(sofaRO, "prev_epoch"),
 		filepath.Join(sofaRW, "plugin"),
-		filepath.Join(sofaRO, "skills", sandboxruntime.NodeExpert1Role),
-		filepath.Join(sofaRO, "tools", sandboxruntime.NodeExpert1Role),
-		filepath.Join(sofaRW, "session-store", sandboxruntime.NodeExpert1Role),
-		filepath.Join(sofaRW, "tool-ipc", sandboxruntime.NodeExpert1Role),
-		filepath.Join(sofaRO, "skills", sandboxruntime.NodeExpert2Role),
-		filepath.Join(sofaRO, "tools", sandboxruntime.NodeExpert2Role),
-		filepath.Join(sofaRW, "session-store", sandboxruntime.NodeExpert2Role),
-		filepath.Join(sofaRW, "tool-ipc", sandboxruntime.NodeExpert2Role),
+		filepath.Join(sofaRO, "skills", NodeExpert1Role),
+		filepath.Join(sofaRO, "tools", NodeExpert1Role),
+		filepath.Join(sofaRW, "session-store", NodeExpert1Role),
+		filepath.Join(sofaRW, "tool-ipc", NodeExpert1Role),
+		filepath.Join(sofaRO, "skills", NodeExpert2Role),
+		filepath.Join(sofaRO, "tools", NodeExpert2Role),
+		filepath.Join(sofaRW, "session-store", NodeExpert2Role),
+		filepath.Join(sofaRW, "tool-ipc", NodeExpert2Role),
 	} {
 		require.NoError(t, os.MkdirAll(dir, 0o755))
 	}
@@ -528,9 +528,9 @@ func TestIssue167_DualRootKataDuoPrevEpochNestingBudget(t *testing.T) {
 	t.Cleanup(func() { prepareNodeHarnessDir = prepareNodeHarnessDirOriginal })
 	prepareNodeHarnessDir = func(_ context.Context, cfg harnessspec.HarnessConfig, _ harnessinstaller.Platform, _ harnessinstaller.ResolveOptions) (string, error) {
 		switch cfg.Name {
-		case sandboxruntime.NodeExpert1Role:
+		case NodeExpert1Role:
 			return expert1HarnessDir, nil
-		case sandboxruntime.NodeExpert2Role:
+		case NodeExpert2Role:
 			return expert2HarnessDir, nil
 		default:
 			// work and qc share one harness plugin, giving the typical duo_review K=3 layout.
@@ -541,13 +541,13 @@ func TestIssue167_DualRootKataDuoPrevEpochNestingBudget(t *testing.T) {
 	startNodeContainerFnOriginal := startNodeContainerFn
 	t.Cleanup(func() { startNodeContainerFn = startNodeContainerFnOriginal })
 	starts := 0
-	startNodeContainerFn = func(_ context.Context, _ sandboxruntime.Engine, _ sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
+	startNodeContainerFn = func(_ context.Context, _ sandboxruntime.Engine, _ sandboxruntime.ManagedContainerSpec) (sandboxruntime.ManagedContainerHandle, error) {
 		starts++
-		return sandboxruntime.NodeContainerHandle{ContainerName: "issue167-dual-root-node"}, nil
+		return sandboxruntime.ManagedContainerHandle{ContainerName: "issue167-dual-root-node"}, nil
 	}
 
-	expert1 := harnessspec.HarnessConfig{Name: sandboxruntime.NodeExpert1Role}
-	expert2 := harnessspec.HarnessConfig{Name: sandboxruntime.NodeExpert2Role}
+	expert1 := harnessspec.HarnessConfig{Name: NodeExpert1Role}
+	expert2 := harnessspec.HarnessConfig{Name: NodeExpert2Role}
 	params := nodeContainerStartParams{
 		Sandbox: sandboxspec.SandboxConfig{
 			Runtime:          "katacontainer",
@@ -562,27 +562,27 @@ func TestIssue167_DualRootKataDuoPrevEpochNestingBudget(t *testing.T) {
 		ImportsDir:        filepath.Join(sofaRO, "imports"),
 		ArtifactsDir:      filepath.Join(sofaRW, "artifacts"),
 		SkillsRootDir:     filepath.Join(sofaRO, "skills"),
-		WorkToolsDir:      filepath.Join(sofaRO, "tools", sandboxruntime.NodeWorkRole),
-		QCToolsDir:        filepath.Join(sofaRO, "tools", sandboxruntime.NodeQCRole),
-		WorkStoreDir:      filepath.Join(sofaRW, "session-store", sandboxruntime.NodeWorkRole),
-		QCStoreDir:        filepath.Join(sofaRW, "session-store", sandboxruntime.NodeQCRole),
-		WorkToolIPCDir:    filepath.Join(sofaRW, "tool-ipc", sandboxruntime.NodeWorkRole),
-		QCToolIPCDir:      filepath.Join(sofaRW, "tool-ipc", sandboxruntime.NodeQCRole),
+		WorkToolsDir:      filepath.Join(sofaRO, "tools", NodeWorkRole),
+		QCToolsDir:        filepath.Join(sofaRO, "tools", NodeQCRole),
+		WorkStoreDir:      filepath.Join(sofaRW, "session-store", NodeWorkRole),
+		QCStoreDir:        filepath.Join(sofaRW, "session-store", NodeQCRole),
+		WorkToolIPCDir:    filepath.Join(sofaRW, "tool-ipc", NodeWorkRole),
+		QCToolIPCDir:      filepath.Join(sofaRW, "tool-ipc", NodeQCRole),
 		QCReprosDir:       filepath.Join(sofaRW, "qc-repros"),
 		PluginSocketDir:   filepath.Join(sofaRW, "plugin"),
 		PreviousEpochDir:  filepath.Join(sofaRO, "prev_epoch"),
 		WorkHarness:       harnessspec.HarnessConfig{Name: "work"},
 		QCHarness:         &harnessspec.HarnessConfig{Name: "qc"},
 		Expert1Harness:    &expert1,
-		Expert1SkillsDir:  filepath.Join(sofaRO, "skills", sandboxruntime.NodeExpert1Role),
-		Expert1ToolsDir:   filepath.Join(sofaRO, "tools", sandboxruntime.NodeExpert1Role),
-		Expert1StoreDir:   filepath.Join(sofaRW, "session-store", sandboxruntime.NodeExpert1Role),
-		Expert1ToolIPCDir: filepath.Join(sofaRW, "tool-ipc", sandboxruntime.NodeExpert1Role),
+		Expert1SkillsDir:  filepath.Join(sofaRO, "skills", NodeExpert1Role),
+		Expert1ToolsDir:   filepath.Join(sofaRO, "tools", NodeExpert1Role),
+		Expert1StoreDir:   filepath.Join(sofaRW, "session-store", NodeExpert1Role),
+		Expert1ToolIPCDir: filepath.Join(sofaRW, "tool-ipc", NodeExpert1Role),
 		Expert2Harness:    &expert2,
-		Expert2SkillsDir:  filepath.Join(sofaRO, "skills", sandboxruntime.NodeExpert2Role),
-		Expert2ToolsDir:   filepath.Join(sofaRO, "tools", sandboxruntime.NodeExpert2Role),
-		Expert2StoreDir:   filepath.Join(sofaRW, "session-store", sandboxruntime.NodeExpert2Role),
-		Expert2ToolIPCDir: filepath.Join(sofaRW, "tool-ipc", sandboxruntime.NodeExpert2Role),
+		Expert2SkillsDir:  filepath.Join(sofaRO, "skills", NodeExpert2Role),
+		Expert2ToolsDir:   filepath.Join(sofaRO, "tools", NodeExpert2Role),
+		Expert2StoreDir:   filepath.Join(sofaRW, "session-store", NodeExpert2Role),
+		Expert2ToolIPCDir: filepath.Join(sofaRW, "tool-ipc", NodeExpert2Role),
 		SofaRORootDir:     sofaRO,
 		SofaRWRootDir:     sofaRW,
 	}
@@ -606,8 +606,8 @@ func TestIssue167_DualRootKataDuoPrevEpochNestingBudget(t *testing.T) {
 	require.NotNil(t, target)
 	require.Equal(t, 1, starts)
 	require.Equal(t, sandboxruntime.ContainerRWPluginDir, target.ContainerPluginDir)
-	assert.Equal(t, "/.sofa/harness/h0", target.HarnessDirForRole(sandboxruntime.NodeWorkRole))
-	assert.Equal(t, "/.sofa/harness/h0", target.HarnessDirForRole(sandboxruntime.NodeQCRole))
-	assert.Equal(t, "/.sofa/harness/h1", target.HarnessDirForRole(sandboxruntime.NodeExpert1Role))
-	assert.Equal(t, "/.sofa/harness/h2", target.HarnessDirForRole(sandboxruntime.NodeExpert2Role))
+	assert.Equal(t, "/.sofa/harness/h0", target.HarnessDirForRole(NodeWorkRole))
+	assert.Equal(t, "/.sofa/harness/h0", target.HarnessDirForRole(NodeQCRole))
+	assert.Equal(t, "/.sofa/harness/h1", target.HarnessDirForRole(NodeExpert1Role))
+	assert.Equal(t, "/.sofa/harness/h2", target.HarnessDirForRole(NodeExpert2Role))
 }

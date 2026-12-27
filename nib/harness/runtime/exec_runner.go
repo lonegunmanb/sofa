@@ -48,9 +48,8 @@ type ExecRunnerSpec struct {
 	// HostPluginPort is the discovered host port published for ContainerPluginPort.
 	HostPluginPort int
 	// ContainerPluginPort is the loopback listener port inside the container. A zero value falls
-	// back to sandboxruntime.ContainerPluginPort (19500); the expert roles of duo_review
-	// arbitration use ContainerExpert1PluginPort (19501) and ContainerExpert2PluginPort (19502) so
-	// three harnesses can run concurrently without colliding.
+	// back to sandboxruntime.ContainerPluginPort (19500); additional concurrent harnesses may set
+	// distinct ports so they can run at the same time without colliding.
 	ContainerPluginPort int
 	// UseTCPPlugin forces the loopback TCP plugin transport on a Linux host. It is set for
 	// isolated-kernel runtimes (Kata MicroVM, gVisor Sentry), which cannot forward a host
@@ -153,7 +152,7 @@ func newExecContainerRunner(logger hclog.Logger, cmd *exec.Cmd, spec ExecRunnerS
 	if cmd != nil {
 		srcEnv = cmd.Env
 	}
-	handshakeEnv := buildContainerHandshakeEnv(srcEnv, norm.tcpMode(), norm.ContainerPluginPort)
+	handshakeEnv := buildContainerHandshakeEnv(srcEnv, norm.tcpMode(), norm.ContainerPluginPort, norm.ContainerPluginDir)
 	if !norm.tcpMode() {
 		handshakeEnv = setHandshakeEnv(handshakeEnv, "PLUGIN_UNIX_SOCKET_DIR", norm.ContainerPluginDir)
 	}

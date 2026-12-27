@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/lonegunmanb/sofa/nib/harness/installer"
 	"github.com/lonegunmanb/sofa/nib/model"
@@ -24,28 +25,24 @@ import (
 const (
 	// DefaultContainerWorkingDir is the container workspace mount and default working directory.
 	DefaultContainerWorkingDir = "/workspace"
+	// DefaultContainerRoot is the domain-neutral workspace-external container system root.
+	DefaultContainerRoot = "/.nib"
+	// DefaultContainerHomeDir is the default HOME directory rendered into managed containers.
+	DefaultContainerHomeDir = "/tmp/nib-home"
 	// ContainerPluginPort is the fixed TCP port listened on inside containers on non-Linux hosts.
 	ContainerPluginPort = 19500
+	// compat: legacy /.sofa runtime path retained for nested-engine callers.
 	// ContainerNestingSocketDir is the directory shared by the sidecar engine and its clients.
 	ContainerNestingSocketDir = "/.sofa/engine"
 	// ContainerNestingSocketPath is the nested engine daemon socket path inside containers.
 	ContainerNestingSocketPath = "/.sofa/engine/engine.sock"
 	// ContainerNestingSocketURI is the nested engine daemon socket URI exposed to clients.
 	ContainerNestingSocketURI = "unix:///.sofa/engine/engine.sock"
-	// ContainerPluginDir is the shared go-plugin socket directory mounted into node containers
-	// on Linux hosts so every Work/QC round can create a fresh socket without a restart.
+	// compat: legacy /.sofa runtime path retained for Stage 16 dual-root plugin callers.
+	// ContainerPluginDir is the shared go-plugin socket directory mounted into managed containers
+	// on Linux hosts so every session can create a fresh socket without a restart.
 	ContainerPluginDir = "/.sofa/rw/plugin"
-	// ContainerExpert1PluginPort and ContainerExpert2PluginPort are the extra loopback ports the
-	// expert1 and expert2 harnesses listen on inside a shared node container, so both experts can
-	// run concurrently with the work/qc roles instead of colliding on ContainerPluginPort.
-	ContainerExpert1PluginPort = 19501
-	ContainerExpert2PluginPort = 19502
-	// NodeWorkRole, NodeQCRole, NodeExpert1Role and NodeExpert2Role are the role directory names of
-	// the shared node container. The two expert roles exist only for duo_review arbitration.
-	NodeWorkRole    = "work"
-	NodeQCRole      = "qc"
-	NodeExpert1Role = "expert1"
-	NodeExpert2Role = "expert2"
+	// compat: legacy Stage 16 dual-root paths retained for sofa role-mount callers.
 	// ContainerHarnessDir, ContainerSkillsDir, ContainerToolsDir and ContainerSessionStoreDir are
 	// the in-container roots of the per-role trees mounted into a shared node container.
 	ContainerHarnessDir      = "/.sofa/harness"
@@ -70,25 +67,15 @@ const (
 	ContainerRWSessionStoreDir = ContainerSofaRWRoot + "/session-store"
 	ContainerRWToolIPCDir      = ContainerSofaRWRoot + "/tool-ipc"
 	ContainerRWPluginDir       = ContainerSofaRWRoot + "/plugin"
+	// compat: legacy Stage 16 dual-root path retained for sofa role-mount callers.
 	// ContainerToolIPCDir is the workspace-external root of the out-of-band tool result channel.
 	// It is mounted writable but never part of the workspace, so a tool can hand a structured
 	// result back without it ever entering a commit or a QC diff.
 	ContainerToolIPCDir = "/.sofa/rw/tool-ipc"
-	// ContainerQCReprosDir is the workspace-external root where QC saves minimal runnable
-	// reproduction tests/scripts for the Worker to inspect read-only without touching /workspace.
-	ContainerQCReprosDir = "/.sofa/rw/qc-repros"
-	// QCReprosEnvVar is the environment variable exposing the node's qc-repros directory path
-	// to both container and host-mode QC/Worker/Expert sessions.
-	QCReprosEnvVar = "SOFA_QC_REPROS_DIR"
+	// compat: legacy Stage 16 dual-root path retained for sofa role-mount callers.
 	// ContainerPreviousEpochDir is the read-only previous-baseline reference root mounted into a
 	// shared node container. It contains workspace/ and artifacts/ for the rework's prior attempt.
 	ContainerPreviousEpochDir = "/.sofa/ro/prev_epoch"
-	// NodeWorkToolIPCDir, NodeQCToolIPCDir, NodeExpert1ToolIPCDir and NodeExpert2ToolIPCDir are the
-	// per-role channels of a shared node container. They are never role-shared.
-	NodeWorkToolIPCDir    = ContainerToolIPCDir + "/" + NodeWorkRole
-	NodeQCToolIPCDir      = ContainerToolIPCDir + "/" + NodeQCRole
-	NodeExpert1ToolIPCDir = ContainerToolIPCDir + "/" + NodeExpert1Role
-	NodeExpert2ToolIPCDir = ContainerToolIPCDir + "/" + NodeExpert2Role
 	// GatekeeperResultOutputLimit bounds the trailing output captured for a passed gatekeeper.
 	GatekeeperResultOutputLimit = 8 << 10
 )
@@ -127,6 +114,20 @@ func (m BindMount) FlagValue() string {
 	return m.Source + ":" + m.Target + ":" + mode
 }
 
+// appendBindMountArg renders one bind mount using -v when the target can be represented by
+// the colon-delimited volume grammar and falls back to Docker/Podman/nerdctl's structured
+// --mount form when a valid POSIX target (or source) contains a colon.
+func appendBindMountArg(args []string, mount BindMount) []string {
+	if !strings.Contains(mount.Target, ":") && !strings.Contains(mount.Source, ":") {
+		return append(args, "-v", mount.FlagValue())
+	}
+	spec := "type=bind,source=" + mount.Source + ",target=" + mount.Target
+	if mount.ReadOnly {
+		spec += ",readonly"
+	}
+	return append(args, "--mount", spec)
+}
+
 // SessionMountLayout describes all non-secret container runtime flags and bind mounts.
 // By design it never derives environment from the host process and exposes no arbitrary
 // secret env map: only fixed non-sensitive variables, the validated ephemeral LLM proxy
@@ -139,7 +140,7 @@ type SessionMountLayout struct {
 	Detached          bool
 	PublishPluginPort bool
 	// ExtraPluginPorts are additional container ports published to a random loopback host port
-	// when PublishPluginPort is true (the expert1/expert2 harnesses of duo_review arbitration).
+	// when PublishPluginPort is true.
 	ExtraPluginPorts  []int
 	ForAgentSession   bool
 	Entrypoint        string
@@ -169,10 +170,14 @@ type SessionMountLayout struct {
 	// ToolIPCDir is the host directory mounted at ContainerToolIPCDir: the workspace-external
 	// per-call result channel. It is deliberately excluded from ReadOnlyWorkspace handling.
 	ToolIPCDir string
-	// QCReprosDir is the host directory mounted at ContainerQCReprosDir for QC-to-Worker
-	// reproducible test handoff. ReadOnlyQCRepros controls :ro (Worker/Experts) vs :rw (QC).
-	QCReprosDir          string
-	ReadOnlyQCRepros     bool
+	// ContainerRoot is the in-container root under which runtime system mounts are derived.
+	// Empty defaults to DefaultContainerRoot.
+	ContainerRoot string
+	// HomeDir is the in-container HOME directory. Empty defaults to DefaultContainerHomeDir.
+	HomeDir string
+	// ExtraMounts are runtime-managed additional bind mounts rendered after the system mounts
+	// and before the LLM proxy mount.
+	ExtraMounts          []BindMount
 	NestingStorageVolume string
 	// NestingEnv carries the dispatch-resolved container_nesting env_refs values. It is
 	// forwarded only to the nesting Sidecar container, never to the primary container.
@@ -183,8 +188,8 @@ type SessionMountLayout struct {
 	// unconstrained behaviour; each NVIDIA GPU becomes one CDI --device flag.
 	AllocatedDevices []model.AllocatedDevice
 	// RoleMounts are additional non-role-scoped bind mounts rendered after the single-role
-	// system mounts and before the workspace mounts. The shared node container uses them to
-	// carry both the work and the qc harness/skills/tools/session-store trees at once.
+	// system mounts and before the workspace mounts. A shared node container uses them to carry
+	// multiple role-scoped harness/skills/tools/session-store trees at once.
 	RoleMounts []BindMount
 	// SharedNodeContainer marks the single long-lived node container whose PID 1 must be the
 	// NodeContainerBlockingScript itself: --init is omitted so catatonit never pushes the keeper
@@ -218,75 +223,270 @@ func validateDualRootDirs(sofaRORootDir, sofaRWRootDir string) error {
 	return nil
 }
 
-// NodeContainerSpec describes the single long-lived container that serves every Work round,
-// Gatekeeper command and QC round of one (node, epoch) execution.
-type NodeContainerSpec struct {
-	Sandbox             sandboxspec.SandboxConfig
-	HostOS              string
-	ContainerName       string
-	HostWorkspaceDir    string
-	WritablePaths       []string
-	BundleDir           string
-	ImportsDir          string
-	ArtifactsDir        string
-	WorkToolsDir        string
-	QCToolsDir          string
-	WorkSkillsDir       string
-	QCSkillsDir         string
-	WorkSessionStoreDir string
-	QCSessionStoreDir   string
-	WorkHarnessDir      string
-	QCHarnessDir        string
-	PluginSocketDir     string
-	PreviousEpochDir    string
-	// WorkToolIPCDir and QCToolIPCDir are the per-role out-of-band tool result roots. They are
-	// never role-shared: a work call must not be able to read a qc result directory.
-	WorkToolIPCDir string
-	QCToolIPCDir   string
-	// QCReprosDir is the per-node host directory mounted at /.sofa/qc-repros for QC-to-Worker
-	// reproducible test handoff.
-	QCReprosDir          string
+// NormalizeContainerRoot validates and cleans a workspace-external container system root.
+// An empty value selects DefaultContainerRoot. Non-empty values must be clean POSIX absolute
+// paths that cannot escape through traversal or collide with the workspace mount.
+func NormalizeContainerRoot(raw string) (string, error) {
+	if raw == "" {
+		return DefaultContainerRoot, nil
+	}
+	if containsPathControlOrSpace(raw) {
+		return "", fmt.Errorf("container root %q must not contain control characters or whitespace", raw)
+	}
+	if strings.Contains(raw, `\`) {
+		return "", fmt.Errorf("container root %q must use '/' separators", raw)
+	}
+	if !strings.HasPrefix(raw, "/") {
+		return "", fmt.Errorf("container root %q must be an absolute POSIX path", raw)
+	}
+	for _, segment := range strings.Split(raw, "/") {
+		if segment == ".." {
+			return "", fmt.Errorf("container root %q must not contain traversal segments", raw)
+		}
+	}
+	cleaned := path.Clean(raw)
+	if cleaned == "/" {
+		return "", fmt.Errorf("container root %q must not be the filesystem root", raw)
+	}
+	if cleaned == DefaultContainerWorkingDir || strings.HasPrefix(cleaned, DefaultContainerWorkingDir+"/") {
+		return "", fmt.Errorf("container root %q must not collide with %s", raw, DefaultContainerWorkingDir)
+	}
+	return cleaned, nil
+}
+
+// ContainerPluginDirForRoot returns the in-container go-plugin socket directory for containerRoot.
+// An empty root selects DefaultContainerRoot; an invalid root fails closed to the default.
+func ContainerPluginDirForRoot(containerRoot string) string {
+	root, err := NormalizeContainerRoot(containerRoot)
+	if err != nil {
+		root = DefaultContainerRoot
+	}
+	return path.Join(root, "plugin")
+}
+
+// normalizeHomeDir validates and cleans the in-container HOME directory. An empty value selects
+// DefaultContainerHomeDir. Non-empty values must be clean POSIX absolute paths without control
+// characters or whitespace.
+func normalizeHomeDir(raw string) (string, error) {
+	if raw == "" {
+		return DefaultContainerHomeDir, nil
+	}
+	if containsPathControlOrSpace(raw) {
+		return "", fmt.Errorf("container home directory %q must not contain control characters or whitespace", raw)
+	}
+	if strings.Contains(raw, `\`) {
+		return "", fmt.Errorf("container home directory %q must use '/' separators", raw)
+	}
+	if !strings.HasPrefix(raw, "/") {
+		return "", fmt.Errorf("container home directory %q must be an absolute POSIX path", raw)
+	}
+	if path.Clean(raw) != raw || raw == "/" {
+		return "", fmt.Errorf("container home directory %q must be a clean absolute path", raw)
+	}
+	return raw, nil
+}
+
+func containsPathControlOrSpace(value string) bool {
+	for _, r := range value {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// ManagedContainerSpec describes a single long-lived managed container owned by the runtime.
+type ManagedContainerSpec struct {
+	ContainerName     string
+	Sandbox           sandboxspec.SandboxConfig
+	HostOS            string
+	HostWorkspaceDir  string
+	WorkingDir        string
+	Entrypoint        string // empty defaults to "/bin/sh"
+	ReadOnlyWorkspace bool
+	WritablePaths     []string
+	ContainerRoot     string // empty defaults to DefaultContainerRoot ("/.nib"); sofa passes "/.sofa"
+	HomeDir           string // empty defaults to DefaultContainerHomeDir ("/tmp/nib-home")
+	PluginSocketDir   string // used on non-isolated Linux containers when !PublishPluginPort
+	SystemMounts      []BindMount
+	// DualRootLayout explicitly selects the dual security-domain root layout. When true,
+	// SystemMounts must include one read-only mount at ContainerSofaRORoot and one read-write
+	// mount at ContainerSofaRWRoot; the generic path never infers this mode from bind targets.
+	DualRootLayout       bool
+	RoleMounts           []BindMount
+	ExtraPluginPorts     []int
 	PublishPluginPort    bool
-	Entrypoint           string
-	NestingStorageVolume string
-	// NestingEnv carries the dispatch-resolved container_nesting env_refs values that are
-	// forwarded exclusively to the nesting Sidecar container.
-	NestingEnv       map[string]string
-	AllocatedDevices []model.AllocatedDevice
-	// LLMProxySocketPath, LLMProxyToken, and LLMProxyUpstreamHost configure the optional
-	// per-Attempt host UDS model egress gateway for every role in the node container.
 	LLMProxySocketPath   string
 	LLMProxyToken        string
 	LLMProxyUpstreamHost string
-	// The Expert1*/Expert2* fields describe the optional duo_review arbitration roles. Every field
-	// is optional: when all of them are empty the container argv is unchanged.
-	Expert1HarnessDir      string
-	Expert1SkillsDir       string
-	Expert1ToolsDir        string
-	Expert1SessionStoreDir string
-	Expert1ToolIPCDir      string
-	Expert2HarnessDir      string
-	Expert2SkillsDir       string
-	Expert2ToolsDir        string
-	Expert2SessionStoreDir string
-	Expert2ToolIPCDir      string
-	// ExtraPluginPorts are the extra loopback ports published for the expert roles. They are only
-	// forwarded when the container publishes the plugin port at all.
-	ExtraPluginPorts []int
-	// SofaRORootDir and SofaRWRootDir enable the dual security-domain root mount model when both
-	// are non-empty. Setting only one is rejected by NodeContainerLayout.
-	SofaRORootDir string
-	SofaRWRootDir string
+	NestingStorageVolume string
+	NestingEnv           map[string]string
+	AllocatedDevices     []model.AllocatedDevice
+	Env                  map[string]string // rendered as KEY=VALUE sorted by key
 }
 
-// NodeContainerHandle exposes the started node container plus the optional nesting sidecar.
-type NodeContainerHandle struct {
+// ManagedContainerHandle exposes the started managed container plus the optional nesting sidecar.
+type ManagedContainerHandle struct {
 	ContainerName        string
 	HostPluginPort       int
 	SidecarContainerName string
 	// ExtraHostPluginPorts maps each extra container plugin port to the random host port the
 	// runtime published for it. It is empty when no extra port was requested.
 	ExtraHostPluginPorts map[int]int
+}
+
+// validateManagedPluginChannel enforces the go-plugin transport constraints for a managed
+// container. An explicit PublishPluginPort request always selects TCP, while a host/runtime that
+// requires TCP still rejects a UDS-only request. Returning false with no error means the
+// container is pluginless or uses the bind-mounted unix socket directory on Linux.
+func validateManagedPluginChannel(spec ManagedContainerSpec, hostOS string) (bool, error) {
+	tcpRequired := RequiresTCPPluginTransport(hostOS, spec.Sandbox.Runtime)
+	if spec.PublishPluginPort {
+		return true, nil
+	}
+	if strings.TrimSpace(spec.PluginSocketDir) == "" {
+		return false, nil
+	}
+	if tcpRequired {
+		return false, fmt.Errorf(
+			"managed container on host OS %q with runtime %q must publish the plugin port %d (the go-plugin channel is required)",
+			hostOS, spec.Sandbox.Runtime, ContainerPluginPort)
+	}
+	return false, nil
+}
+
+// applyManagedSystemMounts validates the caller-supplied system bind mounts and maps them onto
+// the layout. The generic path preserves every mount in order as an ExtraMount. Only an explicit
+// DualRootLayout request promotes the canonical read-only and read-write roots to the dual-root
+// fields so the existing 2+K mount planner and isolated-kernel TLS staging keep working.
+func applyManagedSystemMounts(layout *SessionMountLayout, mounts []BindMount, dualRoot bool) error {
+	extra := make([]BindMount, 0, len(mounts))
+	for _, mount := range mounts {
+		normalized, err := normalizeManagedSystemMount(mount)
+		if err != nil {
+			return err
+		}
+		extra = append(extra, normalized)
+	}
+	if !dualRoot {
+		layout.ExtraMounts = extra
+		return nil
+	}
+	roIndex, rwIndex := dualRootSystemMountIndexes(extra)
+	if roIndex < 0 || rwIndex < 0 {
+		return errors.New("dual-root mount layout requires both read-only and read-write security roots")
+	}
+	layout.SofaRORootDir = extra[roIndex].Source
+	layout.SofaRWRootDir = extra[rwIndex].Source
+	layout.Args = []string{"-c", NodeContainerDualRootBlockingScript}
+	layout.PluginSocketDir = ""
+	layout.ExtraMounts = removeBindMountIndexes(extra, roIndex, rwIndex)
+	return nil
+}
+
+func normalizeManagedSystemMount(mount BindMount) (BindMount, error) {
+	if strings.TrimSpace(mount.Source) == "" {
+		return BindMount{}, fmt.Errorf("system mount source for %s is required", mount.Target)
+	}
+	target, err := normalizeContainerMountTarget(mount.Target)
+	if err != nil {
+		return BindMount{}, fmt.Errorf("system mount: %w", err)
+	}
+	if isReservedLLMProxyExactMount(target) {
+		return BindMount{}, fmt.Errorf("mount target %q is reserved for the llm proxy", target)
+	}
+	return BindMount{
+		Source:   mount.Source,
+		Target:   target,
+		ReadOnly: mount.ReadOnly,
+	}, nil
+}
+
+// normalizeManagedRoleMounts validates and normalizes role mount targets identically to the
+// launcher so mount descriptors and rendered argv always agree.
+func normalizeManagedRoleMounts(mounts []BindMount) ([]BindMount, error) {
+	if len(mounts) == 0 {
+		return nil, nil
+	}
+	normalized := make([]BindMount, 0, len(mounts))
+	for _, mount := range mounts {
+		target, err := normalizeContainerMountTarget(mount.Target)
+		if err != nil {
+			return nil, fmt.Errorf("role mount: %w", err)
+		}
+		normalized = append(normalized, BindMount{
+			Source:   mount.Source,
+			Target:   target,
+			ReadOnly: mount.ReadOnly,
+		})
+	}
+	return normalized, nil
+}
+
+func dualRootSystemMountIndexes(mounts []BindMount) (int, int) {
+	roIndex, rwIndex := -1, -1
+	for index, mount := range mounts {
+		switch {
+		case mount.Target == ContainerSofaRORoot && mount.ReadOnly:
+			roIndex = index
+		case mount.Target == ContainerSofaRWRoot && !mount.ReadOnly:
+			rwIndex = index
+		}
+	}
+	return roIndex, rwIndex
+}
+
+func removeBindMountIndexes(mounts []BindMount, indexes ...int) []BindMount {
+	drop := make(map[int]struct{}, len(indexes))
+	for _, index := range indexes {
+		drop[index] = struct{}{}
+	}
+	out := make([]BindMount, 0, len(mounts)-len(indexes))
+	for index, mount := range mounts {
+		if _, skip := drop[index]; skip {
+			continue
+		}
+		out = append(out, mount)
+	}
+	return out
+}
+
+// renderManagedContainerEnv validates and deterministically renders Env as KEY=VALUE entries
+// sorted by key so the container argv is stable across map iteration order.
+func renderManagedContainerEnv(env map[string]string) ([]string, error) {
+	if len(env) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(env))
+	for key := range env {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	for _, key := range keys {
+		if err := validateManagedEnvKey(key); err != nil {
+			return nil, err
+		}
+	}
+	rendered := make([]string, 0, len(keys))
+	for _, key := range keys {
+		rendered = append(rendered, key+"="+env[key])
+	}
+	if err := validateLLMProxyReservedEnv(rendered); err != nil {
+		return nil, err
+	}
+	return rendered, nil
+}
+
+func validateManagedEnvKey(key string) error {
+	if key == "" {
+		return errors.New("managed container env key must not be empty")
+	}
+	for _, r := range key {
+		if r == '=' || r == 0 || unicode.IsControl(r) {
+			return fmt.Errorf("managed container env key %q must not contain '=', NUL, or control characters", key)
+		}
+	}
+	return nil
 }
 
 // ExecResult captures the stdout, stderr, and exit code of a container exec invocation.
@@ -350,15 +550,15 @@ type Engine interface {
 	DetectPlatform(ctx context.Context) (Platform, error)
 	Exec(ctx context.Context, containerName, workDir string, command []string, env map[string]string, stdin io.Reader) (ExecResult, error)
 	RunGatekeepers(ctx context.Context, spec GatekeeperRunSpec, gatekeepers []corespec.GatekeeperConfig) (*GatekeeperFailure, error)
-	// StartNodeContainer starts the single long-lived node container of one (node, epoch)
-	// execution. It is called at most once per execution and never for host-runtime workers.
-	StartNodeContainer(ctx context.Context, spec NodeContainerSpec) (NodeContainerHandle, error)
+	// StartManagedContainer starts a single long-lived managed container. It is called at most
+	// once per execution and never for host-runtime workers.
+	StartManagedContainer(ctx context.Context, spec ManagedContainerSpec) (ManagedContainerHandle, error)
 	// ReapProcesses SIGKILLs every process inside the container except PID 1 and the reap
 	// command itself (own PID and its ancestor chain).
 	ReapProcesses(ctx context.Context, containerName string) error
-	// StopNodeContainer removes the container and releases its optional nesting sidecar and
+	// StopManagedContainer removes the container and releases its optional nesting sidecar and
 	// temporary volumes. Stopping an absent container is not an error.
-	StopNodeContainer(ctx context.Context, containerName string) error
+	StopManagedContainer(ctx context.Context, containerName string) error
 }
 
 // VolumeManager manages runtime-native named volumes used by nested container sidecars.
@@ -602,9 +802,17 @@ func buildRunArgsWithNesting(layout SessionMountLayout, sidecarName string, iso 
 	if err != nil {
 		return nil, err
 	}
+	containerRoot, err := NormalizeContainerRoot(layout.ContainerRoot)
+	if err != nil {
+		return nil, err
+	}
+	homeDir, err := normalizeHomeDir(layout.HomeDir)
+	if err != nil {
+		return nil, err
+	}
 
-	args := appendRunModeArgs(nil, layout, sidecarName, iso, backend, workDir)
-	args, err = appendNestingEnvironmentArgs(args, layout, sidecarName, iso)
+	args := appendRunModeArgs(nil, layout, sidecarName, iso, backend, workDir, homeDir)
+	args, err = appendNestingEnvironmentArgs(args, layout, sidecarName, iso, containerRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -623,7 +831,7 @@ func buildRunArgsWithNesting(layout SessionMountLayout, sidecarName string, iso 
 	if err != nil {
 		return nil, err
 	}
-	args, err = appendSystemMountArgs(args, layout)
+	args, err = appendSystemMountArgs(args, layout, containerRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -635,12 +843,12 @@ func buildRunArgsWithNesting(layout SessionMountLayout, sidecarName string, iso 
 	if err != nil {
 		return nil, err
 	}
-	args, err = appendSidecarVolumeArgs(args, layout, sidecarName, iso)
+	args, err = appendSidecarVolumeArgs(args, layout, sidecarName, iso, containerRoot)
 	if err != nil {
 		return nil, err
 	}
 	for _, wm := range workspaceMounts {
-		args = append(args, "-v", wm.FlagValue())
+		args = appendBindMountArg(args, wm)
 	}
 	deviceArgs, err := deviceRunArgs(layout.AllocatedDevices)
 	if err != nil {
@@ -660,10 +868,10 @@ func prepareRunArgsContext(
 	if err := layout.validateDualRootConfig(); err != nil {
 		return ContainerBackend{}, "", nil, err
 	}
-	if err := layout.Sandbox.Validate(); err != nil {
+	if err := validateLLMProxyConfig(layout); err != nil {
 		return ContainerBackend{}, "", nil, err
 	}
-	if err := validateLLMProxyConfig(layout); err != nil {
+	if err := layout.Sandbox.Validate(); err != nil {
 		return ContainerBackend{}, "", nil, err
 	}
 	sidecarName = strings.TrimSpace(sidecarName)
@@ -745,7 +953,7 @@ func appendRunModeArgs(
 	sidecarName string,
 	iso *isolatedNestingAttach,
 	backend ContainerBackend,
-	workDir string,
+	workDir, homeDir string,
 ) []string {
 	args = append(args, "run")
 	// nerdctl rejects combining -d with --rm ("flags -d and --rm cannot be specified together");
@@ -776,7 +984,7 @@ func appendRunModeArgs(
 		args = append(args, "--network", layout.Sandbox.Network)
 	}
 	args = append(args,
-		"-e", "HOME=/tmp/sofa-home",
+		"-e", "HOME="+homeDir,
 		"-e", "TMPDIR=/tmp",
 		"-e", "GIT_OPTIONAL_LOCKS=0",
 	)
@@ -796,12 +1004,13 @@ func appendNestingEnvironmentArgs(
 	layout SessionMountLayout,
 	sidecarName string,
 	iso *isolatedNestingAttach,
+	containerRoot string,
 ) ([]string, error) {
 	// Nested engine plumbing is injected before HandshakeEnv/Env so explicit entries still win.
 	if sidecarName != "" || iso != nil {
 		var envEntries []string
 		if iso != nil {
-			envEntries = isolatedNestingEnvEntries(strings.TrimSpace(iso.sidecarIP), iso.tlsClientInSofaRO)
+			envEntries = isolatedNestingEnvEntries(strings.TrimSpace(iso.sidecarIP), iso.tlsClientInSofaRO, containerRoot)
 		} else {
 			var err error
 			envEntries, err = nestingEnvEntries(layout.Sandbox.ContainerNesting)
@@ -880,61 +1089,69 @@ func appendSandboxMountArgs(args []string, mounts []sandboxspec.MountSpec) ([]st
 		if err != nil {
 			return nil, fmt.Errorf("resolve sandbox mount source %q: %w", m.Source, err)
 		}
-		args = append(args, "-v", BindMount{
+		args = appendBindMountArg(args, BindMount{
 			Source:   filepath.Clean(absSource),
 			Target:   path.Clean(m.Target),
 			ReadOnly: true,
-		}.FlagValue())
+		})
 	}
 	return args, nil
 }
 
-func appendSystemMountArgs(args []string, layout SessionMountLayout) ([]string, error) {
+func appendSystemMountArgs(args []string, layout SessionMountLayout, containerRoot string) ([]string, error) {
 	if err := layout.validateDualRootConfig(); err != nil {
 		return nil, err
 	}
+	var err error
 	if layout.isDualRoot() {
-		return appendDualRootSystemMountArgs(args, layout)
+		args, err = appendDualRootSystemMountArgs(args, layout)
+	} else {
+		args, err = appendLegacySystemMountArgs(args, layout, containerRoot)
 	}
-	appendSystemMount := func(hostDir, target string, readOnly bool) error {
-		trimmed := strings.TrimSpace(hostDir)
+	if err != nil {
+		return nil, err
+	}
+	return appendBindMountArgs(args, layout.ExtraMounts, "extra")
+}
+
+type systemMountEntry struct {
+	hostDir  string
+	target   string
+	readOnly bool
+}
+
+func appendLegacySystemMountArgs(args []string, layout SessionMountLayout, containerRoot string) ([]string, error) {
+	artifactsRO := layout.ReadOnlyWorkspace || layout.ReadOnlyArtifacts
+	systemMounts := []systemMountEntry{
+		{layout.BundleDir, path.Join(containerRoot, "bundle"), true},
+		{layout.SkillsDir, path.Join(containerRoot, "skills"), true},
+		{layout.ImportsDir, path.Join(containerRoot, "imports"), true},
+		{layout.ArtifactsDir, path.Join(containerRoot, "artifacts"), artifactsRO},
+		{layout.PreviousEpochDir, path.Join(containerRoot, "prev_epoch"), true},
+		{layout.ToolsDir, path.Join(containerRoot, "tools"), true},
+		{layout.ToolIPCDir, path.Join(containerRoot, "tool-ipc"), false},
+		{layout.HarnessDir, path.Join(containerRoot, "harness"), true},
+		{layout.SessionStoreDir, path.Join(containerRoot, "session-store"), false},
+		{layout.PluginSocketDir, path.Join(containerRoot, "plugin"), false},
+	}
+	return appendSystemMountEntries(args, systemMounts)
+}
+
+func appendSystemMountEntries(args []string, mounts []systemMountEntry) ([]string, error) {
+	for _, mount := range mounts {
+		trimmed := strings.TrimSpace(mount.hostDir)
 		if trimmed == "" {
-			return nil
+			continue
 		}
 		absDir, err := filepath.Abs(trimmed)
 		if err != nil {
-			return fmt.Errorf("resolve mount %q for %s: %w", trimmed, target, err)
+			return nil, fmt.Errorf("resolve mount %q for %s: %w", trimmed, mount.target, err)
 		}
-		args = append(args, "-v", BindMount{
+		args = appendBindMountArg(args, BindMount{
 			Source:   filepath.Clean(absDir),
-			Target:   target,
-			ReadOnly: readOnly,
-		}.FlagValue())
-		return nil
-	}
-
-	artifactsRO := layout.ReadOnlyWorkspace || layout.ReadOnlyArtifacts
-	systemMounts := []struct {
-		hostDir  string
-		target   string
-		readOnly bool
-	}{
-		{layout.BundleDir, ContainerROBundleDir, true},
-		{layout.SkillsDir, ContainerROSkillsDir, true},
-		{layout.ImportsDir, ContainerROImportsDir, true},
-		{layout.ArtifactsDir, ContainerRWArtifactsDir, artifactsRO},
-		{layout.PreviousEpochDir, ContainerPreviousEpochDir, true},
-		{layout.ToolsDir, ContainerROToolsDir, true},
-		{layout.ToolIPCDir, ContainerToolIPCDir, false},
-		{layout.QCReprosDir, ContainerQCReprosDir, layout.ReadOnlyQCRepros},
-		{layout.HarnessDir, ContainerHarnessDir, true},
-		{layout.SessionStoreDir, ContainerSessionStoreDir, false},
-		{layout.PluginSocketDir, ContainerPluginDir, false},
-	}
-	for _, sm := range systemMounts {
-		if err := appendSystemMount(sm.hostDir, sm.target, sm.readOnly); err != nil {
-			return nil, err
-		}
+			Target:   mount.target,
+			ReadOnly: mount.readOnly,
+		})
 	}
 	return args, nil
 }
@@ -955,11 +1172,11 @@ func appendDualRootSystemMountArgs(args []string, layout SessionMountLayout) ([]
 		if err != nil {
 			return nil, fmt.Errorf("resolve dual-root mount %q for %s: %w", root.hostDir, root.target, err)
 		}
-		args = append(args, "-v", BindMount{
+		args = appendBindMountArg(args, BindMount{
 			Source:   filepath.Clean(absDir),
 			Target:   root.target,
 			ReadOnly: root.readOnly,
-		}.FlagValue())
+		})
 	}
 	return args, nil
 }
@@ -967,21 +1184,49 @@ func appendDualRootSystemMountArgs(args []string, layout SessionMountLayout) ([]
 func appendRoleMountArgs(args []string, mounts []BindMount) ([]string, error) {
 	// Role mounts carry the shared node container's work+qc trees; they must precede the
 	// workspace mounts so /workspace/.git:ro stays last.
-	for _, rm := range mounts {
-		if strings.TrimSpace(rm.Source) == "" {
-			return nil, fmt.Errorf("role mount source for %s is required", rm.Target)
+	return appendBindMountArgs(args, mounts, "role")
+}
+
+func appendBindMountArgs(args []string, mounts []BindMount, kind string) ([]string, error) {
+	for _, mount := range mounts {
+		if strings.TrimSpace(mount.Source) == "" {
+			return nil, fmt.Errorf("%s mount source for %s is required", kind, mount.Target)
 		}
-		absSource, err := filepath.Abs(rm.Source)
+		target, err := normalizeContainerMountTarget(mount.Target)
 		if err != nil {
-			return nil, fmt.Errorf("resolve role mount source %q: %w", rm.Source, err)
+			return nil, fmt.Errorf("%s mount: %w", kind, err)
 		}
-		args = append(args, "-v", BindMount{
+		absSource, err := filepath.Abs(mount.Source)
+		if err != nil {
+			return nil, fmt.Errorf("resolve %s mount source %q: %w", kind, mount.Source, err)
+		}
+		args = appendBindMountArg(args, BindMount{
 			Source:   filepath.Clean(absSource),
-			Target:   path.Clean(rm.Target),
-			ReadOnly: rm.ReadOnly,
-		}.FlagValue())
+			Target:   target,
+			ReadOnly: mount.ReadOnly,
+		})
 	}
 	return args, nil
+}
+
+func normalizeContainerMountTarget(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("container mount target is required")
+	}
+	if containsPathControlOrSpace(trimmed) || strings.Contains(trimmed, `\`) || !strings.HasPrefix(trimmed, "/") {
+		return "", fmt.Errorf("container mount target %q must be an absolute POSIX path", raw)
+	}
+	for _, segment := range strings.Split(trimmed, "/") {
+		if segment == ".." {
+			return "", fmt.Errorf("container mount target %q must not contain traversal segments", raw)
+		}
+	}
+	cleaned := path.Clean(trimmed)
+	if cleaned == "/" {
+		return "", fmt.Errorf("container mount target %q must not be the container root", raw)
+	}
+	return cleaned, nil
 }
 
 func appendSidecarVolumeArgs(
@@ -989,14 +1234,13 @@ func appendSidecarVolumeArgs(
 	layout SessionMountLayout,
 	sidecarName string,
 	iso *isolatedNestingAttach,
+	containerRoot string,
 ) ([]string, error) {
 	// Shared socket/tmp volumes must precede the workspace mounts so /workspace/.git:ro stays last.
 	if sidecarName != "" {
 		sockVol, tmpVol := nestingVolumeNames(layout.ContainerName)
-		args = append(args,
-			"-v", BindMount{Source: sockVol, Target: ContainerNestingSocketDir, ReadOnly: false}.FlagValue(),
-			"-v", BindMount{Source: tmpVol, Target: "/tmp", ReadOnly: false}.FlagValue(),
-		)
+		args = appendBindMountArg(args, BindMount{Source: sockVol, Target: ContainerNestingSocketDir, ReadOnly: false})
+		args = appendBindMountArg(args, BindMount{Source: tmpVol, Target: "/tmp", ReadOnly: false})
 	}
 	// The mTLS client PKI and the shared /tmp volume must also precede the workspace mounts.
 	if iso != nil {
@@ -1005,13 +1249,13 @@ func appendSidecarVolumeArgs(
 			if err != nil {
 				return nil, fmt.Errorf("resolve sidecar TLS client directory %q: %w", iso.tlsClientHostDir, err)
 			}
-			args = append(args, "-v", BindMount{
+			args = appendBindMountArg(args, BindMount{
 				Source:   filepath.Clean(absTLSClientDir),
-				Target:   ContainerNestingTLSClientDir,
+				Target:   NestingTLSClientDir(containerRoot),
 				ReadOnly: true,
-			}.FlagValue())
+			})
 		}
-		args = append(args, "-v", BindMount{Source: iso.tmpVol, Target: "/tmp", ReadOnly: false}.FlagValue())
+		args = appendBindMountArg(args, BindMount{Source: iso.tmpVol, Target: "/tmp", ReadOnly: false})
 	}
 	return args, nil
 }
@@ -1019,9 +1263,9 @@ func appendSidecarVolumeArgs(
 // isolatedNestingEnvEntries renders the mutual-TLS client plumbing of an isolated-kernel primary
 // container. Every entry points at the sidecar bridge address; no unix socket crosses the kernel
 // boundary.
-func isolatedNestingEnvEntries(sidecarIP string, tlsClientInSofaRO bool) []string {
+func isolatedNestingEnvEntries(sidecarIP string, tlsClientInSofaRO bool, containerRoot string) []string {
 	endpoint := "tcp://" + sidecarIP + ":" + strconv.Itoa(ContainerNestingTCPPort)
-	certPath := ContainerNestingTLSClientDir
+	certPath := NestingTLSClientDir(containerRoot)
 	if tlsClientInSofaRO {
 		certPath = ContainerROEngineTLSDir
 	}
@@ -1203,26 +1447,53 @@ type ContainerCommandDirs struct {
 	ArtifactsDir string
 }
 
-// commandContainerRoot maps a retired container system root to its canonical dual-root target and
-// the host staging directory backing it for one execution.
+// ContainerCommandTargets selects the in-container destination roots for backed legacy and
+// canonical system paths. An empty field keeps the canonical dual-root destination for that root.
+type ContainerCommandTargets struct {
+	BundleRoot    string
+	ImportsRoot   string
+	ArtifactsRoot string
+}
+
+// containerCommandTargetsForRoot returns flat in-container system roots under containerRoot.
+func containerCommandTargetsForRoot(containerRoot string) ContainerCommandTargets {
+	root, err := NormalizeContainerRoot(containerRoot)
+	if err != nil {
+		root = DefaultContainerRoot
+	}
+	return ContainerCommandTargets{
+		BundleRoot:    path.Join(root, "bundle"),
+		ImportsRoot:   path.Join(root, "imports"),
+		ArtifactsRoot: path.Join(root, "artifacts"),
+	}
+}
+
+// commandContainerRoot maps legacy and canonical container spellings of one backed system root to
+// the host staging directory and the destination root selected for the current layout.
 type commandContainerRoot struct {
 	legacy    string
 	canonical string
+	target    string
 	hostDir   string
 }
 
-// containerCommandRoots builds the runtime-backed legacy-root table from the staged host
-// directories available to the caller. Unconfigured roots are omitted so legacy argv tokens
+func (r commandContainerRoot) aliases() []string {
+	return []string{r.legacy, r.canonical}
+}
+
+// containerCommandRootsWithTargets builds the runtime-backed system-root table from the staged
+// host directories available to the caller. Unconfigured roots are omitted so legacy argv tokens
 // naming them are never rewritten unconditionally.
-func containerCommandRoots(bundleDir, importsDir, artifactsDir string) []commandContainerRoot {
+func containerCommandRootsWithTargets(dirs ContainerCommandDirs, targets ContainerCommandTargets) []commandContainerRoot {
 	candidates := []struct {
 		legacy    string
 		canonical string
 		hostDir   string
+		target    string
 	}{
-		{"/.sofa/bundle", ContainerROBundleDir, bundleDir},
-		{"/.sofa/imports", ContainerROImportsDir, importsDir},
-		{"/.sofa/artifacts", ContainerRWArtifactsDir, artifactsDir},
+		{"/.sofa/bundle", ContainerROBundleDir, dirs.BundleDir, targetOrCanonical(targets.BundleRoot, ContainerROBundleDir)},
+		{"/.sofa/imports", ContainerROImportsDir, dirs.ImportsDir, targetOrCanonical(targets.ImportsRoot, ContainerROImportsDir)},
+		{"/.sofa/artifacts", ContainerRWArtifactsDir, dirs.ArtifactsDir, targetOrCanonical(targets.ArtifactsRoot, ContainerRWArtifactsDir)},
 	}
 	roots := make([]commandContainerRoot, 0, len(candidates))
 	for _, candidate := range candidates {
@@ -1233,85 +1504,123 @@ func containerCommandRoots(bundleDir, importsDir, artifactsDir string) []command
 		roots = append(roots, commandContainerRoot{
 			legacy:    candidate.legacy,
 			canonical: candidate.canonical,
+			target:    candidate.target,
 			hostDir:   hostDir,
 		})
 	}
 	return roots
 }
 
+func containerCommandRoots(bundleDir, importsDir, artifactsDir string) []commandContainerRoot {
+	return containerCommandRootsWithTargets(ContainerCommandDirs{
+		BundleDir:    bundleDir,
+		ImportsDir:   importsDir,
+		ArtifactsDir: artifactsDir,
+	}, ContainerCommandTargets{})
+}
+
 // hostCommandRoots extends runtime-backed roots with their canonical spellings so host execution
 // maps both legacy and canonical container references to the real host staging directory.
 func hostCommandRoots(bundleDir, importsDir, artifactsDir string) []commandContainerRoot {
-	legacyRoots := containerCommandRoots(bundleDir, importsDir, artifactsDir)
-	roots := make([]commandContainerRoot, 0, len(legacyRoots)*2)
-	for _, root := range legacyRoots {
-		roots = append(roots, root, commandContainerRoot{
-			legacy:    root.canonical,
-			canonical: root.canonical,
-			hostDir:   root.hostDir,
-		})
-	}
-	return roots
+	return containerCommandRoots(bundleDir, importsDir, artifactsDir)
 }
 
-// RelocateContainerCommandArgs rewrites runtime-backed legacy container system paths
+// RelocateContainerCommandArgs rewrites runtime-backed legacy and canonical container system paths
 // (/.sofa/bundle/..., /.sofa/imports/..., /.sofa/artifacts/...) and clean bundle-relative
-// arguments to their canonical container paths. A legacy path is rewritten only when its backing
-// host directory is configured and the referenced child exists there; only the legacy root prefix
+// arguments to their canonical dual-root container paths. A path is rewritten only when its
+// backing host directory is configured and the referenced child exists there; only the root prefix
 // is substituted so command-visible suffixes such as "/." keep their filesystem semantics.
 func RelocateContainerCommandArgs(args []string, dirs ContainerCommandDirs, hostWorkspaceDir string) []string {
-	out := RelocateBundleCommandArgs(args, dirs.BundleDir, hostWorkspaceDir)
-	if len(out) == 0 {
-		return out
+	return RelocateContainerCommandArgsWithTargets(args, dirs, ContainerCommandTargets{}, hostWorkspaceDir)
+}
+
+// RelocateContainerCommandArgsWithTargets behaves like RelocateContainerCommandArgs but writes
+// matched paths under the in-container roots selected by targets. Empty target fields keep the
+// canonical dual-root destinations.
+func RelocateContainerCommandArgsWithTargets(
+	args []string,
+	dirs ContainerCommandDirs,
+	targets ContainerCommandTargets,
+	hostWorkspaceDir string,
+) []string {
+	bundleRoot := targetOrCanonical(targets.BundleRoot, ContainerROBundleDir)
+	var out []string
+	if bundleRoot == "/.sofa/bundle" {
+		out = RelocateBundleCommandArgs(args, dirs.BundleDir, hostWorkspaceDir)
+	} else {
+		out = RelocateBundleCommandArgsWithRoot(args, dirs.BundleDir, hostWorkspaceDir, bundleRoot)
 	}
-	extraRoots := containerCommandRoots("", dirs.ImportsDir, dirs.ArtifactsDir)
+	extraRoots := containerCommandRootsWithTargets(ContainerCommandDirs{
+		ImportsDir:   dirs.ImportsDir,
+		ArtifactsDir: dirs.ArtifactsDir,
+	}, ContainerCommandTargets{
+		ImportsRoot:   targets.ImportsRoot,
+		ArtifactsRoot: targets.ArtifactsRoot,
+	})
 	if len(extraRoots) == 0 {
 		return out
 	}
 	return relocateLegacyCommandArgs(out, extraRoots, containerRootRewrite)
 }
 
+// RelocateBundleCommandArgs rewrites bundle paths for the legacy sofa container layout. It
+// delegates to RelocateBundleCommandArgsWithRoot with the transitional "/.sofa/bundle" root until
+// gatekeeper relocation is retired.
+func RelocateBundleCommandArgs(args []string, bundleDir, hostWorkspaceDir string) []string {
+	return RelocateBundleCommandArgsWithRoot(args, bundleDir, hostWorkspaceDir, "/.sofa/bundle")
+}
+
+// RelocateBundleCommandArgsWithRoot rewrites backed legacy bundle paths and clean bundle-relative
+// arguments to containerBundleRoot while preserving workspace precedence and path suffixes. An
+// empty containerBundleRoot selects the neutral DefaultContainerRoot + "/bundle" destination.
+func RelocateBundleCommandArgsWithRoot(args []string, bundleDir, hostWorkspaceDir, containerBundleRoot string) []string {
+	targetRoot := targetOrCanonical(containerBundleRoot, path.Join(DefaultContainerRoot, "bundle"))
+	roots := containerCommandRootsWithTargets(
+		ContainerCommandDirs{BundleDir: bundleDir},
+		ContainerCommandTargets{BundleRoot: targetRoot},
+	)
+	rewriteRoot := func(_ commandContainerRoot, suffix string) string {
+		return targetRoot + suffix
+	}
+	rewriteBundle := func(cleaned string) string {
+		return targetRoot + "/" + cleaned
+	}
+	return relocateCommandArgs(args, roots, bundleDir, hostWorkspaceDir, rewriteRoot, rewriteBundle)
+}
+
 // RelocateContainerCommandArgsForHost behaves like RelocateContainerCommandArgs but maps matched
 // paths to their real host locations for execution without a container mount.
 func RelocateContainerCommandArgsForHost(args []string, dirs ContainerCommandDirs, hostWorkspaceDir string) []string {
-	out := RelocateBundleCommandArgsForHost(args, dirs.BundleDir, hostWorkspaceDir)
-	if len(out) == 0 {
-		return out
-	}
-	extraRoots := hostCommandRoots("", dirs.ImportsDir, dirs.ArtifactsDir)
-	if len(extraRoots) == 0 {
-		return out
-	}
-	return relocateLegacyCommandArgs(out, extraRoots, hostRootRewrite)
-}
-
-// RelocateBundleCommandArgs rewrites clean bundle-relative slash arguments ("config/..." or
-// "modules/...") to "/.sofa/ro/bundle/<cleaned>" when present under bundleDir and absent under
-// hostWorkspaceDir, ensuring workspace files are never shadowed. A retired absolute bundle path
-// (/.sofa/bundle...) is rewritten to "/.sofa/ro/bundle..." only when bundleDir is mounted and the
-// referenced child exists in its staging source; suffixes such as "/." are preserved verbatim.
-func RelocateBundleCommandArgs(args []string, bundleDir, hostWorkspaceDir string) []string {
-	roots := containerCommandRoots(bundleDir, "", "")
-	return relocateCommandArgs(args, roots, bundleDir, hostWorkspaceDir, containerRootRewrite, containerBundleRewrite)
-}
-
-// RelocateBundleCommandArgsForHost behaves like RelocateBundleCommandArgs but rewrites matching
-// arguments to their real host path under bundleDir, for execution without a container mount.
-func RelocateBundleCommandArgsForHost(args []string, bundleDir, hostWorkspaceDir string) []string {
-	roots := hostCommandRoots(bundleDir, "", "")
-	bundleHostDir := strings.TrimSpace(bundleDir)
+	roots := hostCommandRoots(dirs.BundleDir, dirs.ImportsDir, dirs.ArtifactsDir)
+	bundleHostDir := strings.TrimSpace(dirs.BundleDir)
 	rewriteBundle := func(cleaned string) string {
 		return filepath.Join(filepath.Clean(bundleHostDir), filepath.FromSlash(cleaned))
 	}
-	return relocateCommandArgs(args, roots, bundleDir, hostWorkspaceDir, hostRootRewrite, rewriteBundle)
+	return relocateCommandArgs(args, roots, dirs.BundleDir, hostWorkspaceDir, hostRootRewrite, rewriteBundle)
+}
+
+func targetOrCanonical(raw, fallback string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fallback
+	}
+	if containsPathControlOrSpace(trimmed) || strings.Contains(trimmed, `\`) || !strings.HasPrefix(trimmed, "/") {
+		return fallback
+	}
+	for _, segment := range strings.Split(trimmed, "/") {
+		if segment == ".." {
+			return fallback
+		}
+	}
+	cleaned := path.Clean(trimmed)
+	if cleaned == "/" {
+		return fallback
+	}
+	return cleaned
 }
 
 func containerRootRewrite(root commandContainerRoot, suffix string) string {
-	return root.canonical + suffix
-}
-
-func containerBundleRewrite(cleaned string) string {
-	return ContainerROBundleDir + "/" + cleaned
+	return root.target + suffix
 }
 
 func hostRootRewrite(root commandContainerRoot, suffix string) string {
@@ -1347,9 +1656,10 @@ func relocateLegacyCommandArgs(args []string, roots []commandContainerRoot, rewr
 	return out
 }
 
-// matchCommandContainerRoot reports the runtime-backed legacy root matching raw and the verbatim
-// suffix after that root. Only exact roots and slash-delimited children match; lookalike prefixes,
-// backslashes, traversal segments, unbacked roots and missing staging children never match.
+// matchCommandContainerRoot reports the runtime-backed root matching raw and the verbatim suffix
+// after that root. Both legacy and canonical spellings are matched. Only exact roots and
+// slash-delimited children match; lookalike prefixes, backslashes, traversal segments, unbacked
+// roots and missing staging children never match.
 func matchCommandContainerRoot(raw string, roots []commandContainerRoot) (commandContainerRoot, string, bool) {
 	if raw == "" || strings.Contains(raw, `\`) || !strings.HasPrefix(raw, "/") {
 		return commandContainerRoot{}, "", false
@@ -1360,14 +1670,16 @@ func matchCommandContainerRoot(raw string, roots []commandContainerRoot) (comman
 		}
 	}
 	for _, root := range roots {
-		suffix, ok := trimLegacyRootPrefix(raw, root.legacy)
-		if !ok {
-			continue
+		for _, alias := range root.aliases() {
+			suffix, ok := trimLegacyRootPrefix(raw, alias)
+			if !ok {
+				continue
+			}
+			if !commandRootChildExists(root, suffix) {
+				continue
+			}
+			return root, suffix, true
 		}
-		if !commandRootChildExists(root, raw) {
-			continue
-		}
-		return root, suffix, true
 	}
 	return commandContainerRoot{}, "", false
 }
@@ -1382,10 +1694,12 @@ func trimLegacyRootPrefix(raw, legacyRoot string) (string, bool) {
 	return "", false
 }
 
-func commandRootChildExists(root commandContainerRoot, raw string) bool {
-	cleaned := path.Clean(raw)
-	rel := strings.TrimPrefix(cleaned, root.legacy)
-	rel = strings.TrimPrefix(rel, "/")
+func commandRootChildExists(root commandContainerRoot, suffix string) bool {
+	cleaned := path.Clean(suffix)
+	rel := strings.TrimPrefix(cleaned, "/")
+	if rel == "." {
+		rel = ""
+	}
 	_, err := os.Stat(filepath.Join(root.hostDir, filepath.FromSlash(rel)))
 	return err == nil
 }

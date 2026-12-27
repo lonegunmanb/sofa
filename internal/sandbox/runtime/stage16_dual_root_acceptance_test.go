@@ -54,7 +54,7 @@ func TestStage16DualRootKataProbeAndLabelLayoutsRenderWithoutDaemon(t *testing.T
 
 	for _, tc := range []struct {
 		name   string
-		layout func(sandboxruntime.NodeContainerSpec) (sandboxruntime.SessionMountLayout, error)
+		layout func(sandboxruntime.ManagedContainerSpec) (sandboxruntime.SessionMountLayout, error)
 	}{
 		{name: "probe", layout: dualRootITProbeLayout},
 		{name: "detached label check", layout: dualRootITLabelCheckLayout},

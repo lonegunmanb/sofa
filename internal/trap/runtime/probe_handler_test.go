@@ -131,7 +131,7 @@ func (c *probeTestCompiler) Compile(
 		ToolID:        spec.ID,
 		CacheKey:      "probeTest",
 		BinaryPath:    binaryPath,
-		ContainerPath: "/.sofa/ro/tools/" + spec.ID,
+		ContainerPath: "/.nib/tools/" + spec.ID,
 		TargetOS:      c.targetOS,
 		TargetArch:    c.targetArch,
 	}, nil
@@ -186,8 +186,8 @@ func (e *probeTestHostEngine) RunGatekeepers(
 	return nil, nil
 }
 
-func (e *probeTestHostEngine) StartNodeContainer(context.Context, sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
-	return sandboxruntime.NodeContainerHandle{}, errors.New("node containers are not supported by the fake host engine")
+func (e *probeTestHostEngine) StartManagedContainer(context.Context, sandboxruntime.ManagedContainerSpec) (sandboxruntime.ManagedContainerHandle, error) {
+	return sandboxruntime.ManagedContainerHandle{}, errors.New("managed containers are not supported by the fake host engine")
 }
 
 func (e *probeTestHostEngine) ReapProcesses(_ context.Context, containerName string) error {
@@ -197,7 +197,7 @@ func (e *probeTestHostEngine) ReapProcesses(_ context.Context, containerName str
 	return nil
 }
 
-func (e *probeTestHostEngine) StopNodeContainer(_ context.Context, containerName string) error {
+func (e *probeTestHostEngine) StopManagedContainer(_ context.Context, containerName string) error {
 	if strings.TrimSpace(containerName) == "" {
 		return errors.New("container name is required")
 	}
@@ -208,6 +208,22 @@ func (e *probeTestHostEngine) snapshot() []probeTestHostCall {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return append([]probeTestHostCall{}, e.calls...)
+}
+
+type probeTestContainerRunner struct {
+	runs []actionruntime.ContainerRunRequest
+	fn   func(actionruntime.ContainerRunRequest) (actionruntime.ContainerRunResult, error)
+}
+
+func (r *probeTestContainerRunner) RunOnce(
+	_ context.Context,
+	req actionruntime.ContainerRunRequest,
+) (actionruntime.ContainerRunResult, error) {
+	r.runs = append(r.runs, req)
+	if r.fn != nil {
+		return r.fn(req)
+	}
+	return actionruntime.ContainerRunResult{}, nil
 }
 
 var (
@@ -1064,6 +1080,85 @@ func TestActionToolProbeRunnerInvokesToolHandlerAndCleansTempDir(t *testing.T) {
 	require.True(t, os.IsNotExist(statErr), "temp work dir must be removed after Invoke")
 }
 
+func TestQC283AOneShotProbeToolPathsMatchContainerBinds(t *testing.T) {
+	tool := probeTestGoSpec(t, "list_files")
+	sandbox := sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"}
+	compiler := &probeTestCompiler{targetOS: "linux", targetArch: "amd64", binDir: t.TempDir()}
+	container := &probeTestContainerRunner{}
+	container.fn = func(run actionruntime.ContainerRunRequest) (actionruntime.ContainerRunResult, error) {
+		require.Equal(t, "/.nib/tools/list_files", run.Command[0])
+		require.NotEmpty(t, run.ToolsDir)
+		require.NotEmpty(t, run.ToolIPCDir)
+		resultPath := run.Env[toolruntime.ToolResultPathEnv]
+		require.True(t, strings.HasPrefix(resultPath, toolruntime.ContainerToolIPCDir+"/"), resultPath)
+		args, err := sandboxruntime.BuildRunArgs(sandboxruntime.SessionMountLayout{
+			Sandbox:          run.Sandbox,
+			HostOS:           "linux",
+			HostWorkspaceDir: run.HostWorkspaceDir,
+			BundleDir:        run.BundleDir,
+			ImportsDir:       run.ImportsDir,
+			ToolsDir:         run.ToolsDir,
+			ToolIPCDir:       run.ToolIPCDir,
+			Entrypoint:       run.Command[0],
+			Args:             run.Command[1:],
+		})
+		require.NoError(t, err)
+		mounts := probeTestMountSources(t, args)
+		require.Equal(t, run.ToolsDir, mounts["/.nib/tools"])
+		require.Equal(t, run.ToolIPCDir, mounts["/.nib/tool-ipc"])
+		hostResult := filepath.Join(run.ToolIPCDir, filepath.FromSlash(
+			strings.TrimPrefix(resultPath, toolruntime.ContainerToolIPCDir+"/"),
+		))
+		require.NoError(t, os.WriteFile(hostResult, []byte(`{"accepted":true,"output":{"count":9}}`), 0o600))
+		return actionruntime.ContainerRunResult{}, nil
+	}
+	runner, err := NewActionToolProbeRunner(ActionToolProbeRunnerOptions{
+		Tools: func(id string) (plan.ToolSpec, bool) {
+			if id != tool.ID {
+				return plan.ToolSpec{}, false
+			}
+			return tool, true
+		},
+		Sandboxes: func(address string) (sandboxspec.SandboxConfig, bool) {
+			if address != "sandbox.probe" {
+				return sandboxspec.SandboxConfig{}, false
+			}
+			return sandbox, true
+		},
+		Compiler:     compiler,
+		Container:    container,
+		BundleDir:    t.TempDir(),
+		ImportsDir:   t.TempDir(),
+		WorkspaceDir: t.TempDir(),
+		LookupEnv:    func(string) (string, bool) { return "", false },
+	})
+	require.NoError(t, err)
+
+	result, err := runner.Invoke(context.Background(), ProbeInvocation{
+		Address:        "trap.probe.check",
+		TrapName:       "check",
+		ToolID:         tool.ID,
+		SandboxAddress: "sandbox.probe",
+		Input:          cty.ObjectVal(map[string]cty.Value{"pattern": cty.StringVal(".go")}),
+	})
+	require.NoError(t, err)
+	require.True(t, result.GetAttr("count").RawEquals(cty.NumberIntVal(9)))
+}
+
+func probeTestMountSources(t *testing.T, args []string) map[string]string {
+	t.Helper()
+	mounts := make(map[string]string)
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] != "-v" {
+			continue
+		}
+		parts := strings.Split(args[i+1], ":")
+		require.Len(t, parts, 3, "unexpected volume flag %q", args[i+1])
+		mounts[parts[1]] = parts[0]
+	}
+	return mounts
+}
+
 func TestActionToolProbeRunnerCleansTempDirOnError(t *testing.T) {
 	boom := errors.New("tool failed")
 	tempDirCalls := 0
@@ -1726,13 +1821,13 @@ func (e *probeMalformedOutputEngine) RunGatekeepers(
 	return nil, nil
 }
 
-func (e *probeMalformedOutputEngine) StartNodeContainer(context.Context, sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
-	return sandboxruntime.NodeContainerHandle{}, errors.New("node containers are not supported by the fake host engine")
+func (e *probeMalformedOutputEngine) StartManagedContainer(context.Context, sandboxruntime.ManagedContainerSpec) (sandboxruntime.ManagedContainerHandle, error) {
+	return sandboxruntime.ManagedContainerHandle{}, errors.New("managed containers are not supported by the fake host engine")
 }
 
 func (e *probeMalformedOutputEngine) ReapProcesses(context.Context, string) error { return nil }
 
-func (e *probeMalformedOutputEngine) StopNodeContainer(context.Context, string) error { return nil }
+func (e *probeMalformedOutputEngine) StopManagedContainer(context.Context, string) error { return nil }
 
 // newProbeRealToolRunner wires ActionToolProbeRunner to the real `action "tool"` handler
 // for tool `check_tool` / sandbox `sandbox.work`.
@@ -1951,13 +2046,13 @@ func (e *probeScriptedEngine) RunGatekeepers(
 	return nil, nil
 }
 
-func (e *probeScriptedEngine) StartNodeContainer(context.Context, sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
-	return sandboxruntime.NodeContainerHandle{}, errors.New("node containers are not supported by the fake host engine")
+func (e *probeScriptedEngine) StartManagedContainer(context.Context, sandboxruntime.ManagedContainerSpec) (sandboxruntime.ManagedContainerHandle, error) {
+	return sandboxruntime.ManagedContainerHandle{}, errors.New("managed containers are not supported by the fake host engine")
 }
 
 func (e *probeScriptedEngine) ReapProcesses(context.Context, string) error { return nil }
 
-func (e *probeScriptedEngine) StopNodeContainer(context.Context, string) error { return nil }
+func (e *probeScriptedEngine) StopManagedContainer(context.Context, string) error { return nil }
 
 func TestProbeHandlerDoesNotClassifySpoofedOutputMarkerAsOutputViolation(t *testing.T) {
 	const (

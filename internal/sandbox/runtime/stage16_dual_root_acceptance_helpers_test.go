@@ -79,26 +79,30 @@ func dualRootITPrepareFixture(t *testing.T) dualRootITFixture {
 	return fixture
 }
 
-func dualRootITSpec(fixture dualRootITFixture, runtimeName, containerName string) sandboxruntime.NodeContainerSpec {
+func dualRootITSpec(fixture dualRootITFixture, runtimeName, containerName string) sandboxruntime.ManagedContainerSpec {
 	network := "none"
 	if sandboxspec.IsIsolatedKernelRuntime(runtimeName) {
 		network = "bridge"
 	}
-	return sandboxruntime.NodeContainerSpec{
-		Sandbox:           sandboxspec.SandboxConfig{Runtime: runtimeName, Image: dualRootITImage, Network: network},
-		HostOS:            "linux",
-		ContainerName:     containerName,
-		HostWorkspaceDir:  fixture.workspace,
-		WorkHarnessDir:    fixture.harness,
-		QCHarnessDir:      fixture.harness,
-		SofaRORootDir:     fixture.sofaRO,
-		SofaRWRootDir:     fixture.sofaRW,
+	return sandboxruntime.ManagedContainerSpec{
+		Sandbox:          sandboxspec.SandboxConfig{Runtime: runtimeName, Image: dualRootITImage, Network: network},
+		HostOS:           "linux",
+		ContainerName:    containerName,
+		HostWorkspaceDir: fixture.workspace,
+		DualRootLayout:   true,
+		SystemMounts: []sandboxruntime.BindMount{
+			{Source: fixture.sofaRO, Target: sandboxruntime.ContainerSofaRORoot, ReadOnly: true},
+			{Source: fixture.sofaRW, Target: sandboxruntime.ContainerSofaRWRoot, ReadOnly: false},
+		},
+		RoleMounts: []sandboxruntime.BindMount{
+			{Source: fixture.harness, Target: sandboxruntime.ContainerHarnessSlotDir(0), ReadOnly: true},
+		},
 		PublishPluginPort: sandboxruntime.RequiresTCPPluginTransport("linux", runtimeName),
 	}
 }
 
-func dualRootITProbeLayout(spec sandboxruntime.NodeContainerSpec) (sandboxruntime.SessionMountLayout, error) {
-	layout, err := sandboxruntime.NodeContainerLayout(spec)
+func dualRootITProbeLayout(spec sandboxruntime.ManagedContainerSpec) (sandboxruntime.SessionMountLayout, error) {
+	layout, err := sandboxruntime.ManagedContainerLayout(spec)
 	if err != nil {
 		return layout, err
 	}
@@ -108,8 +112,8 @@ func dualRootITProbeLayout(spec sandboxruntime.NodeContainerSpec) (sandboxruntim
 	return layout, nil
 }
 
-func dualRootITLabelCheckLayout(spec sandboxruntime.NodeContainerSpec) (sandboxruntime.SessionMountLayout, error) {
-	return sandboxruntime.NodeContainerLayout(spec)
+func dualRootITLabelCheckLayout(spec sandboxruntime.ManagedContainerSpec) (sandboxruntime.SessionMountLayout, error) {
+	return sandboxruntime.ManagedContainerLayout(spec)
 }
 
 type dualRootITCLIFunc func(ctx context.Context, bin string, args ...string) (string, error)
@@ -122,7 +126,7 @@ type dualRootITLabelOutcome struct {
 func dualRootITExecuteLabelCheck(
 	ctx context.Context,
 	runtimeName string,
-	spec sandboxruntime.NodeContainerSpec,
+	spec sandboxruntime.ManagedContainerSpec,
 	runCLI dualRootITCLIFunc,
 	registerCleanup func(func()),
 ) (dualRootITLabelOutcome, error) {
@@ -164,7 +168,7 @@ func dualRootITExecuteLabelCheck(
 			"actual nerdctl/mounts label is %d bytes, exceeds %d",
 			actualBytes, sandboxspec.ContainerdMountLabelByteLimit)
 	}
-	descriptors, err := sandboxruntime.NodeContainerMountDescriptors(spec, "")
+	descriptors, err := sandboxruntime.ManagedContainerMountDescriptors(spec, "")
 	if err != nil {
 		return dualRootITLabelOutcome{}, err
 	}

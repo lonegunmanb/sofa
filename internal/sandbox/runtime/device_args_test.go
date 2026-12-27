@@ -108,7 +108,7 @@ func TestBuildRunArgsEmptyAllocationIsByteIdenticalToHEAD(t *testing.T) {
 	ws := newFakeGitDir(t)
 	want := []string{
 		"run", "--rm", "--init", "-w", "/workspace", "--network", "bridge",
-		"-e", "HOME=/tmp/sofa-home", "-e", "TMPDIR=/tmp", "-e", "GIT_OPTIONAL_LOCKS=0",
+		"-e", "HOME=/tmp/nib-home", "-e", "TMPDIR=/tmp", "-e", "GIT_OPTIONAL_LOCKS=0",
 		"--http-proxy=false", "--name", "sofa-worker-1", "-d",
 		"-v", ws + ":/workspace:rw",
 		"-v", ws + "/.git:/workspace/.git:ro",

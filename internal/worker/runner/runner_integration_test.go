@@ -286,7 +286,7 @@ type sharedEpochOptions struct {
 	harnessEnvRefs map[string]string
 	gatekeepers    []workerspec.GatekeeperConfig
 	// wrapEngine decorates the real podman engine, so a test can observe or interrupt lifecycle
-	// calls such as StartNodeContainer without replacing the runtime.
+	// calls such as StartManagedContainer without replacing the runtime.
 	wrapEngine func(sandboxruntime.Engine) sandboxruntime.Engine
 }
 
@@ -467,8 +467,8 @@ type cancelOnStartEngine struct {
 	cancel context.CancelFunc
 }
 
-func (e *cancelOnStartEngine) StartNodeContainer(ctx context.Context, spec sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
-	handle, err := e.Engine.StartNodeContainer(ctx, spec)
+func (e *cancelOnStartEngine) StartManagedContainer(ctx context.Context, spec sandboxruntime.ManagedContainerSpec) (sandboxruntime.ManagedContainerHandle, error) {
+	handle, err := e.Engine.StartManagedContainer(ctx, spec)
 	if err == nil {
 		e.cancel()
 	}

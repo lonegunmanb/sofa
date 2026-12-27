@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -57,6 +58,13 @@ func TestSidecarTLSBundleTwoPhaseUsesRSA4096Strictly(t *testing.T) {
 	require.DirExists(t, bundle.OuterHostDir)
 	require.NotEmpty(t, bundle.ServerHostDir)
 	require.NotEmpty(t, bundle.ClientHostDir)
+	require.True(t, strings.HasPrefix(filepath.Base(bundle.OuterHostDir), "nib-etls-"),
+		"sidecar TLS bundle root must use the neutral nib-etls- prefix, got %q", bundle.OuterHostDir)
+
+	require.Equal(t, "/.nib/engine-tls", sandboxruntime.NestingTLSClientDir(""))
+	require.Equal(t, "/.nib/engine-tls-server", sandboxruntime.NestingTLSServerDir(""))
+	require.Equal(t, "/.sofa/engine-tls", sandboxruntime.NestingTLSClientDir("/.sofa"))
+	require.Equal(t, "/.sofa/engine-tls-server", sandboxruntime.NestingTLSServerDir("/.sofa"))
 
 	// Phase one materializes every private key but must not guess the unknown sidecar IP.
 	for _, rel := range []string{
@@ -90,6 +98,17 @@ func TestSidecarTLSBundleTwoPhaseUsesRSA4096Strictly(t *testing.T) {
 	}
 
 	serverCert := requireRSA4096Cert(t, filepath.Join(bundle.OuterHostDir, "server/server-cert.pem"))
+	require.Equal(t, "nib-container-nesting-server", serverCert.Subject.CommonName)
+	require.Equal(t, []string{"nib"}, serverCert.Subject.Organization)
+	caCert := requireRSA4096Cert(t, filepath.Join(bundle.OuterHostDir, "server/ca.pem"))
+	require.Equal(t, "nib-container-nesting-ca", caCert.Subject.CommonName)
+	require.Equal(t, []string{"nib"}, caCert.Subject.Organization)
+	clientCert := requireRSA4096Cert(t, filepath.Join(bundle.OuterHostDir, "client/cert.pem"))
+	require.Equal(t, "nib-container-nesting-client", clientCert.Subject.CommonName)
+	require.Equal(t, []string{"nib"}, clientCert.Subject.Organization)
+	probeCert := requireRSA4096Cert(t, filepath.Join(bundle.OuterHostDir, "server/probe-cert.pem"))
+	require.Equal(t, "nib-container-nesting-probe", probeCert.Subject.CommonName)
+	require.Equal(t, []string{"nib"}, probeCert.Subject.Organization)
 	var sanIPs []string
 	for _, ip := range serverCert.IPAddresses {
 		sanIPs = append(sanIPs, ip.String())

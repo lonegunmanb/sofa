@@ -43,7 +43,7 @@ func TestNormalizeLegacyContainerSystemPath(t *testing.T) {
 	}
 }
 
-func TestRelocateBundleCommandArgsNormalizesLegacySystemPaths(t *testing.T) {
+func TestRelocateContainerCommandArgsWithFlatBundleTargetNormalizesLegacySystemPaths(t *testing.T) {
 	t.Parallel()
 	bundle := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(bundle, "check.sh"), []byte("#!/bin/sh\n"), 0o755))
@@ -57,18 +57,23 @@ func TestRelocateBundleCommandArgsNormalizesLegacySystemPaths(t *testing.T) {
 		in   []string
 		want []string
 	}{
-		{"legacy bundle argv", []string{"sh", "/.sofa/bundle/check.sh"}, []string{"sh", "/.sofa/ro/bundle/check.sh"}},
+		{"legacy bundle argv", []string{"sh", "/.sofa/bundle/check.sh"}, []string{"sh", "/.sofa/bundle/check.sh"}},
 		{"legacy bundle missing child unchanged", []string{"grep", "-Fx", "/.sofa/bundle/missing.sh", "doc.txt"}, []string{"grep", "-Fx", "/.sofa/bundle/missing.sh", "doc.txt"}},
 		{"legacy unbacked imports unchanged", []string{"sh", "/.sofa/imports/in/run.sh"}, []string{"sh", "/.sofa/imports/in/run.sh"}},
 		{"legacy unbacked artifacts unchanged", []string{"cat", "/.sofa/artifacts/report.md"}, []string{"cat", "/.sofa/artifacts/report.md"}},
-		{"legacy copy contents suffix preserved", []string{"cp", "-R", "/.sofa/bundle/config/.", "generated"}, []string{"cp", "-R", "/.sofa/ro/bundle/config/.", "generated"}},
+		{"legacy copy contents suffix preserved", []string{"cp", "-R", "/.sofa/bundle/config/.", "generated"}, []string{"cp", "-R", "/.sofa/bundle/config/.", "generated"}},
 		{"lookalike prefix unchanged", []string{"sh", "/.sofa/bundle-evil/check.sh"}, []string{"sh", "/.sofa/bundle-evil/check.sh"}},
-		{"relative bundle arg relocated", []string{"sh", "config/tool.sh"}, []string{"sh", "/.sofa/ro/bundle/config/tool.sh"}},
+		{"relative bundle arg relocated", []string{"sh", "config/tool.sh"}, []string{"sh", "/.sofa/bundle/config/tool.sh"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, tc.want, RelocateBundleCommandArgs(tc.in, bundle, ws))
+			assert.Equal(t, tc.want, RelocateContainerCommandArgsWithTargets(
+				tc.in,
+				ContainerCommandDirs{BundleDir: bundle},
+				ContainerCommandTargets{BundleRoot: "/.sofa/bundle"},
+				ws,
+			))
 		})
 	}
 }
@@ -110,22 +115,51 @@ func TestRelocateContainerCommandArgsUsesRuntimeBacking(t *testing.T) {
 	assert.Equal(t, []string{"sh", "/.sofa/bundle/check.sh", "/.sofa/imports/in/run.sh"}, unchanged)
 }
 
-func TestRelocateBundleCommandArgsForHostNormalizesLegacyBundlePath(t *testing.T) {
+func TestRelocateBundleCommandArgsCompatibilityEntryPoints(t *testing.T) {
+	t.Parallel()
+	bundle, ws := t.TempDir(), t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, "check.sh"), []byte("#!/bin/sh\n"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(bundle, "config"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, "config", "tool.sh"), []byte("#!/bin/sh\n"), 0o755))
+	args := []string{
+		"sh", "/.sofa/bundle/check.sh", "/.sofa/ro/bundle/config/tool.sh",
+		"config/tool.sh", "/.sofa/bundle/missing.sh",
+	}
+
+	assert.Equal(t, []string{
+		"sh", "/.sofa/bundle/check.sh", "/.sofa/bundle/config/tool.sh",
+		"/.sofa/bundle/config/tool.sh", "/.sofa/bundle/missing.sh",
+	}, RelocateBundleCommandArgs(args, bundle, ws))
+	assert.Equal(t, []string{
+		"sh", "/.nib/bundle/check.sh", "/.nib/bundle/config/tool.sh",
+		"/.nib/bundle/config/tool.sh", "/.sofa/bundle/missing.sh",
+	}, RelocateBundleCommandArgsWithRoot(args, bundle, ws, ""))
+	assert.Equal(t, []string{
+		"sh", "/opt/team:v2/bundle/check.sh", "/opt/team:v2/bundle/config/tool.sh",
+		"/opt/team:v2/bundle/config/tool.sh", "/.sofa/bundle/missing.sh",
+	}, RelocateBundleCommandArgsWithRoot(args, bundle, ws, "/opt/team:v2/bundle"))
+
+	require.NoError(t, os.MkdirAll(filepath.Join(ws, "config"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(ws, "config", "tool.sh"), []byte("workspace\n"), 0o644))
+	assert.Equal(t, []string{"sh", "config/tool.sh"}, RelocateBundleCommandArgs([]string{"sh", "config/tool.sh"}, bundle, ws))
+}
+
+func TestRelocateContainerCommandArgsForHostNormalizesLegacyBundlePath(t *testing.T) {
 	t.Parallel()
 	bundle := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(bundle, "config"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(bundle, "config", "tool.sh"), []byte("#!/bin/sh\n"), 0o755))
 	ws := t.TempDir()
-	got := RelocateBundleCommandArgsForHost([]string{"sh", "/.sofa/bundle/config/tool.sh"}, bundle, ws)
+	got := RelocateContainerCommandArgsForHost([]string{"sh", "/.sofa/bundle/config/tool.sh"}, ContainerCommandDirs{BundleDir: bundle}, ws)
 	assert.Equal(t, []string{"sh", filepath.Join(bundle, "config", "tool.sh")}, got)
 
-	missing := RelocateBundleCommandArgsForHost([]string{"grep", "-Fx", "/.sofa/bundle/missing.sh", "doc.txt"}, bundle, ws)
+	missing := RelocateContainerCommandArgsForHost([]string{"grep", "-Fx", "/.sofa/bundle/missing.sh", "doc.txt"}, ContainerCommandDirs{BundleDir: bundle}, ws)
 	assert.Equal(t, []string{"grep", "-Fx", "/.sofa/bundle/missing.sh", "doc.txt"}, missing)
 
-	copyContents := RelocateBundleCommandArgsForHost([]string{"cp", "-R", "/.sofa/bundle/config/.", "generated"}, bundle, ws)
+	copyContents := RelocateContainerCommandArgsForHost([]string{"cp", "-R", "/.sofa/bundle/config/.", "generated"}, ContainerCommandDirs{BundleDir: bundle}, ws)
 	assert.Equal(t, []string{"cp", "-R", filepath.Clean(bundle) + filepath.FromSlash("/config/."), "generated"}, copyContents)
 
-	canonical := RelocateBundleCommandArgsForHost([]string{"sh", "/.sofa/ro/bundle/config/tool.sh"}, bundle, ws)
+	canonical := RelocateContainerCommandArgsForHost([]string{"sh", "/.sofa/ro/bundle/config/tool.sh"}, ContainerCommandDirs{BundleDir: bundle}, ws)
 	assert.Equal(t, []string{"sh", filepath.Join(bundle, "config", "tool.sh")}, canonical)
 }
 
@@ -141,12 +175,12 @@ func TestPreparePodmanGatekeeperLegacyBundleArgv(t *testing.T) {
 		BundleDir:        bundle,
 	}, corespec.GatekeeperConfig{Name: "smoke", Timeout: "10s", Command: []string{"sh", "/.sofa/bundle/check.sh"}})
 	require.NoError(t, err)
-	assert.Equal(t, []string{"sh", "/.sofa/ro/bundle/check.sh"}, cmd)
+	assert.Equal(t, []string{"sh", "/.sofa/bundle/check.sh"}, cmd)
 
 	args, err := BuildRunArgs(layout)
 	require.NoError(t, err)
 	mounts := extractVolumeFlags(t, args)
-	assert.Contains(t, mounts, bundle+":/.sofa/ro/bundle:ro")
+	assert.Contains(t, mounts, bundle+":/.sofa/bundle:ro")
 	assert.False(t, slices.ContainsFunc(mounts, func(m string) bool {
 		return strings.Contains(m, "sofa-rw") || strings.Contains(m, "/.sofa/rw:")
 	}), "one-shot gatekeeper must not mount the whole sofa-rw root: %v", mounts)
@@ -185,7 +219,7 @@ func TestGatekeeperRelocationKeepsUnbackedLegacyLiteral(t *testing.T) {
 		BundleDir:        bundleWithScript,
 	}, corespec.GatekeeperConfig{Name: "mounted-script", Timeout: "10s", Command: []string{"sh", "/.sofa/bundle/check.sh"}})
 	require.NoError(t, err)
-	assert.Equal(t, []string{"sh", "/.sofa/ro/bundle/check.sh"}, mapped)
+	assert.Equal(t, []string{"sh", "/.sofa/bundle/check.sh"}, mapped)
 }
 
 func TestGatekeeperRelocationPreservesBundleCopyContentsSuffix(t *testing.T) {
@@ -210,8 +244,11 @@ func TestGatekeeperRelocationPreservesBundleCopyContentsSuffix(t *testing.T) {
 	assert.True(t, strings.HasSuffix(argv[2], "/config/."), "prepared argv must preserve cp directory-contents suffix: %q", argv[2])
 
 	source := argv[2]
-	if strings.HasPrefix(source, ContainerROBundleDir+"/") {
-		source = bundle + string(filepath.Separator) + filepath.FromSlash(strings.TrimPrefix(source, ContainerROBundleDir+"/"))
+	for _, root := range []string{ContainerROBundleDir, "/.sofa/bundle"} {
+		if strings.HasPrefix(source, root+"/") {
+			source = bundle + string(filepath.Separator) + filepath.FromSlash(strings.TrimPrefix(source, root+"/"))
+			break
+		}
 	}
 	cmd := exec.Command(cpPath, argv[1], source, argv[3])
 	cmd.Dir = ws

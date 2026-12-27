@@ -24,11 +24,11 @@ import (
 // start/stop/reap call counts without a container runtime; production code always routes through
 // the injected Engine.
 var (
-	startNodeContainerFn = func(ctx context.Context, engine sandboxruntime.Engine, spec sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
-		return engine.StartNodeContainer(ctx, spec)
+	startNodeContainerFn = func(ctx context.Context, engine sandboxruntime.Engine, spec sandboxruntime.ManagedContainerSpec) (sandboxruntime.ManagedContainerHandle, error) {
+		return engine.StartManagedContainer(ctx, spec)
 	}
 	stopNodeContainerFn = func(ctx context.Context, engine sandboxruntime.Engine, containerName string) error {
-		return engine.StopNodeContainer(ctx, containerName)
+		return engine.StopManagedContainer(ctx, containerName)
 	}
 	reapNodeProcessesFn = func(ctx context.Context, engine sandboxruntime.Engine, containerName string) error {
 		return engine.ReapProcesses(ctx, containerName)
@@ -108,13 +108,13 @@ func (t *NodeContainerTarget) PluginPortForRole(role string) (containerPort int,
 		return 0, 0, false
 	}
 	switch role {
-	case sandboxruntime.NodeExpert1Role:
-		containerPort = sandboxruntime.ContainerExpert1PluginPort
+	case NodeExpert1Role:
+		containerPort = ContainerExpert1PluginPort
 		hostPort = t.ExtraHostPluginPorts[containerPort]
-	case sandboxruntime.NodeExpert2Role:
-		containerPort = sandboxruntime.ContainerExpert2PluginPort
+	case NodeExpert2Role:
+		containerPort = ContainerExpert2PluginPort
 		hostPort = t.ExtraHostPluginPorts[containerPort]
-	case sandboxruntime.NodeWorkRole, sandboxruntime.NodeQCRole:
+	case NodeWorkRole, NodeQCRole:
 		containerPort = sandboxruntime.ContainerPluginPort
 		hostPort = t.HostPluginPort
 	default:
@@ -151,22 +151,22 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 		return nil, err
 	}
 
-	expert1HarnessDir, err := r.prepareExpertNodeRole(ctx, p, p.Expert1Harness, sandboxruntime.NodeExpert1Role,
+	expert1HarnessDir, err := r.prepareExpertNodeRole(ctx, p, p.Expert1Harness, NodeExpert1Role,
 		p.Expert1SkillsDir, p.Expert1ToolsDir, p.Expert1StoreDir, p.Expert1ToolIPCDir)
 	if err != nil {
 		return nil, err
 	}
-	expert2HarnessDir, err := r.prepareExpertNodeRole(ctx, p, p.Expert2Harness, sandboxruntime.NodeExpert2Role,
+	expert2HarnessDir, err := r.prepareExpertNodeRole(ctx, p, p.Expert2Harness, NodeExpert2Role,
 		p.Expert2SkillsDir, p.Expert2ToolsDir, p.Expert2StoreDir, p.Expert2ToolIPCDir)
 	if err != nil {
 		return nil, err
 	}
 
 	harnessMounts, harnessMountByRole, err := sandboxruntime.DeduplicateHarnessMounts([]sandboxruntime.RoleHarnessInput{
-		{Role: sandboxruntime.NodeWorkRole, HostDir: workHarnessDir},
-		{Role: sandboxruntime.NodeQCRole, HostDir: qcHarnessDir},
-		{Role: sandboxruntime.NodeExpert1Role, HostDir: expert1HarnessDir},
-		{Role: sandboxruntime.NodeExpert2Role, HostDir: expert2HarnessDir},
+		{Role: NodeWorkRole, HostDir: workHarnessDir},
+		{Role: NodeQCRole, HostDir: qcHarnessDir},
+		{Role: NodeExpert1Role, HostDir: expert1HarnessDir},
+		{Role: NodeExpert2Role, HostDir: expert2HarnessDir},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("worker runner: deduplicate harness mounts: %w", err)
@@ -183,7 +183,7 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 
 	spec := newNodeContainerSpec(p, workHarnessDir, qcHarnessDir, pluginSocketDir, publishPluginPort, expert1HarnessDir, expert2HarnessDir)
 	applyLLMProxyToNodeContainer(&spec, nodeContainerProxyInfo(engine))
-	descriptors, err := sandboxruntime.NodeContainerMountDescriptors(spec, nodeContainerTLSRoot(engine))
+	descriptors, err := sandboxruntime.ManagedContainerMountDescriptors(spec, nodeContainerTLSRoot(engine))
 	if err != nil {
 		return nil, fmt.Errorf("worker runner: resolve shared node container mounts: %w", err)
 	}
@@ -212,6 +212,9 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 	if strings.TrimSpace(p.SofaRORootDir) != "" && strings.TrimSpace(p.SofaRWRootDir) != "" {
 		target.HarnessMountByRole = harnessMountByRole
 		target.ContainerPluginDir = sandboxruntime.ContainerRWPluginDir
+		target.DualRoot = true
+	} else {
+		target.ContainerPluginDir = sandboxruntime.ContainerPluginDirForRoot("/.sofa")
 	}
 	return target, nil
 }
@@ -268,8 +271,8 @@ func newNodeContainerSpec(
 	workHarnessDir, qcHarnessDir, pluginSocketDir string,
 	publishPluginPort bool,
 	expert1HarnessDir, expert2HarnessDir string,
-) sandboxruntime.NodeContainerSpec {
-	spec := sandboxruntime.NodeContainerSpec{
+) sandboxruntime.ManagedContainerSpec {
+	sofaSpec := SofaNodeContainerSpec{
 		Sandbox:              p.Sandbox,
 		HostOS:               p.HostOS,
 		ContainerName:        "sofa-node-" + uuid.NewString()[:12],
@@ -280,8 +283,8 @@ func newNodeContainerSpec(
 		ArtifactsDir:         p.ArtifactsDir,
 		WorkToolsDir:         p.WorkToolsDir,
 		QCToolsDir:           p.QCToolsDir,
-		WorkSkillsDir:        dirJoin(p.SkillsRootDir, sandboxruntime.NodeWorkRole),
-		QCSkillsDir:          dirJoin(p.SkillsRootDir, sandboxruntime.NodeQCRole),
+		WorkSkillsDir:        dirJoin(p.SkillsRootDir, NodeWorkRole),
+		QCSkillsDir:          dirJoin(p.SkillsRootDir, NodeQCRole),
 		WorkSessionStoreDir:  p.WorkStoreDir,
 		QCSessionStoreDir:    p.QCStoreDir,
 		WorkToolIPCDir:       p.WorkToolIPCDir,
@@ -311,12 +314,12 @@ func newNodeContainerSpec(
 	}
 	if publishPluginPort && (p.Expert1Harness != nil || p.Expert2Harness != nil) {
 		// The experts run concurrently with work/qc, so each needs its own loopback port.
-		spec.ExtraPluginPorts = []int{
-			sandboxruntime.ContainerExpert1PluginPort,
-			sandboxruntime.ContainerExpert2PluginPort,
+		sofaSpec.ExtraPluginPorts = []int{
+			ContainerExpert1PluginPort,
+			ContainerExpert2PluginPort,
 		}
 	}
-	return spec
+	return BuildManagedContainerSpec(sofaSpec)
 }
 
 // prepareExpertNodeRole prepares the optional harness of one duo_review expert and makes sure its

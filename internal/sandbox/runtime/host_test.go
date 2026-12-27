@@ -462,16 +462,20 @@ func TestSanitizeHostBaseEnvParityBetweenPackages(t *testing.T) {
 // TestHostEngineStopNodeContainerBlankIsANoOp pins the frozen Engine precondition split (QC-009):
 // the host engine owns no container, so a blank target is a no-op, while any real name must fail
 // because the host engine can never stop one.
-func TestHostEngineStopNodeContainerBlankIsANoOp(t *testing.T) {
+func TestHostEngineStopManagedContainerBlankIsANoOp(t *testing.T) {
 	t.Parallel()
 
 	engine := runtime.NewHostEngine(runtime.HostEngineOptions{})
-	require.NoError(t, engine.StopNodeContainer(context.Background(), ""))
-	require.NoError(t, engine.StopNodeContainer(context.Background(), "   "))
+	require.NoError(t, engine.StopManagedContainer(context.Background(), ""))
+	require.NoError(t, engine.StopManagedContainer(context.Background(), "   "))
 
-	err := engine.StopNodeContainer(context.Background(), "sofa-node-1-abcdef")
+	err := engine.StopManagedContainer(context.Background(), "sofa-node-1-abcdef")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "host engine cannot stop container")
+
+	_, err = engine.StartManagedContainer(context.Background(), runtime.ManagedContainerSpec{ContainerName: "sofa-node-1-abcdef"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "host engine cannot start a managed container")
 }
 
 // --- Slice 065: host-runtime GPU isolation ---------------------------------

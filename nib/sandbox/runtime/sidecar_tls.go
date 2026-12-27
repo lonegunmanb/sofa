@@ -11,16 +11,14 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
-	// ContainerNestingTLSClientDir is where the main container finds its engine credentials.
-	ContainerNestingTLSClientDir = "/.sofa/engine-tls"
-	// ContainerNestingTLSServerDir is where the DinD sidecar finds its server credentials.
-	ContainerNestingTLSServerDir = "/.sofa/engine-tls-server"
 	// ContainerNestingTCPPort is the TLS-only Docker API port exposed by the sidecar.
 	ContainerNestingTCPPort = 2376
 	// NestingTLSKeyBits is the RSA modulus size for every sidecar PKI key.
@@ -40,8 +38,32 @@ const (
 
 	sidecarTLSServerDirName = "server"
 	sidecarTLSClientDirName = "client"
-	sidecarTLSBundlePrefix  = "sofa-etls-*"
+	sidecarTLSBundlePrefix  = "nib-etls-*"
 )
+
+// NestingTLSClientDir returns the in-container directory where the primary container finds its
+// engine credentials under containerRoot. An empty root selects DefaultContainerRoot; an invalid
+// root fails closed to the default.
+func NestingTLSClientDir(containerRoot string) string {
+	root := normalizedNestingTLSRoot(containerRoot)
+	return path.Join(root, "engine-tls")
+}
+
+// NestingTLSServerDir returns the in-container directory where the isolated-kernel engine sidecar
+// finds its server credentials under containerRoot. An empty root selects DefaultContainerRoot;
+// an invalid root fails closed to the default.
+func NestingTLSServerDir(containerRoot string) string {
+	root := normalizedNestingTLSRoot(containerRoot)
+	return path.Join(root, "engine-tls-server")
+}
+
+func normalizedNestingTLSRoot(containerRoot string) string {
+	root, err := NormalizeContainerRoot(containerRoot)
+	if err != nil {
+		return DefaultContainerRoot
+	}
+	return root
+}
 
 // SidecarTLSBundle is the two-phase RSA-4096 PKI for an isolated-kernel container_nesting
 // sidecar. Phase one (PrepareSidecarTLSBundle) mints every private key before the sidecar
@@ -49,8 +71,8 @@ const (
 // known, so key generation never sits on the readiness critical path.
 type SidecarTLSBundle struct {
 	OuterHostDir  string // 0700 host-private root; os.RemoveAll cleans everything
-	ServerHostDir string // 0711 mounted :ro at /.sofa/engine-tls-server in sidecar
-	ClientHostDir string // 0711 mounted :ro at /.sofa/engine-tls in main container
+	ServerHostDir string // 0711 mounted :ro at NestingTLSServerDir in sidecar
+	ClientHostDir string // 0711 mounted :ro at NestingTLSClientDir in main container
 
 	caCert    *x509.Certificate
 	caKey     *rsa.PrivateKey
@@ -129,24 +151,30 @@ type sidecarTLSKeys struct {
 }
 
 func generateSidecarTLSKeys() (sidecarTLSKeys, error) {
-	var keys sidecarTLSKeys
-	keyFields := []struct {
-		name string
-		dst  **rsa.PrivateKey
-	}{
-		{"CA", &keys.caKey},
-		{"server", &keys.serverKey},
-		{"probe", &keys.probeKey},
-		{"client", &keys.clientKey},
+	const keyCount = 4
+	generated := make([]*rsa.PrivateKey, keyCount)
+	errs := make([]error, keyCount)
+	var wg sync.WaitGroup
+	wg.Add(keyCount)
+	for i := range keyCount {
+		go func(index int) {
+			defer wg.Done()
+			generated[index], errs[index] = generateSidecarRSAKey()
+		}(i)
 	}
-	for _, field := range keyFields {
-		key, err := generateSidecarRSAKey()
+	wg.Wait()
+	names := []string{"CA", "server", "probe", "client"}
+	for i, err := range errs {
 		if err != nil {
-			return sidecarTLSKeys{}, fmt.Errorf("generate sidecar TLS %s key: %w", field.name, err)
+			return sidecarTLSKeys{}, fmt.Errorf("generate sidecar TLS %s key: %w", names[i], err)
 		}
-		*field.dst = key
 	}
-	return keys, nil
+	return sidecarTLSKeys{
+		caKey:     generated[0],
+		serverKey: generated[1],
+		probeKey:  generated[2],
+		clientKey: generated[3],
+	}, nil
 }
 
 func createSidecarCACert(caKey *rsa.PrivateKey, notBefore, notAfter time.Time) ([]byte, *x509.Certificate, error) {
@@ -156,7 +184,7 @@ func createSidecarCACert(caKey *rsa.PrivateKey, notBefore, notAfter time.Time) (
 	}
 	caTmpl := &x509.Certificate{
 		SerialNumber:          caSerial,
-		Subject:               pkix.Name{CommonName: "sofa-container-nesting-ca", Organization: []string{"sofa"}},
+		Subject:               pkix.Name{CommonName: "nib-container-nesting-ca", Organization: []string{"nib"}},
 		NotBefore:             notBefore,
 		NotAfter:              notAfter,
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
@@ -181,15 +209,15 @@ func signSidecarClientCertificates(
 	notBefore, notAfter time.Time,
 ) ([]byte, []byte, error) {
 	clientDER, err := signSidecarLeaf(caCert, keys.caKey, &keys.clientKey.PublicKey, pkix.Name{
-		CommonName:   "sofa-container-nesting-client",
-		Organization: []string{"sofa"},
+		CommonName:   "nib-container-nesting-client",
+		Organization: []string{"nib"},
 	}, notBefore, notAfter, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
 	if err != nil {
 		return nil, nil, fmt.Errorf("sign sidecar TLS client certificate: %w", err)
 	}
 	probeDER, err := signSidecarLeaf(caCert, keys.caKey, &keys.probeKey.PublicKey, pkix.Name{
-		CommonName:   "sofa-container-nesting-probe",
-		Organization: []string{"sofa"},
+		CommonName:   "nib-container-nesting-probe",
+		Organization: []string{"nib"},
 	}, notBefore, notAfter, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
 	if err != nil {
 		return nil, nil, fmt.Errorf("sign sidecar TLS probe certificate: %w", err)
@@ -265,7 +293,7 @@ func (b *SidecarTLSBundle) ActivateServerCert(sidecarIP string) error {
 	now := time.Now()
 	tmpl := &x509.Certificate{
 		SerialNumber:          serial,
-		Subject:               pkix.Name{CommonName: "sofa-container-nesting-server", Organization: []string{"sofa"}},
+		Subject:               pkix.Name{CommonName: "nib-container-nesting-server", Organization: []string{"nib"}},
 		NotBefore:             now.Add(-5 * time.Minute),
 		NotAfter:              now.Add(24 * time.Hour),
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,

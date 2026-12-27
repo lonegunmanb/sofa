@@ -121,11 +121,11 @@ func (e *itSandboxEngine) RunGatekeepers(_ context.Context, _ sandboxruntime.Gat
 	return nil, nil
 }
 
-func (e *itSandboxEngine) StartNodeContainer(_ context.Context, spec sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
+func (e *itSandboxEngine) StartManagedContainer(_ context.Context, spec sandboxruntime.ManagedContainerSpec) (sandboxruntime.ManagedContainerHandle, error) {
 	if strings.TrimSpace(spec.ContainerName) == "" {
-		return sandboxruntime.NodeContainerHandle{}, errors.New("container name is required")
+		return sandboxruntime.ManagedContainerHandle{}, errors.New("container name is required")
 	}
-	return sandboxruntime.NodeContainerHandle{ContainerName: spec.ContainerName}, nil
+	return sandboxruntime.ManagedContainerHandle{ContainerName: spec.ContainerName}, nil
 }
 
 func (e *itSandboxEngine) ReapProcesses(_ context.Context, containerName string) error {
@@ -135,7 +135,7 @@ func (e *itSandboxEngine) ReapProcesses(_ context.Context, containerName string)
 	return nil
 }
 
-func (e *itSandboxEngine) StopNodeContainer(_ context.Context, containerName string) error {
+func (e *itSandboxEngine) StopManagedContainer(_ context.Context, containerName string) error {
 	if strings.TrimSpace(containerName) == "" {
 		return errors.New("container name is required")
 	}

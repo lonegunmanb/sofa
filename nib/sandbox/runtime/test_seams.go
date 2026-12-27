@@ -20,5 +20,5 @@ func NodeContainerBlockingScriptBody() string {
 // IsolatedNestingBackingImagePath returns the sidecar-visible path of the Kata
 // sparse ext4 backing image.
 func IsolatedNestingBackingImagePath() string {
-	return isolatedNestingBackingDir + "/docker.ext4"
+	return nestingBackingDir("/.sofa") + "/docker.ext4"
 }

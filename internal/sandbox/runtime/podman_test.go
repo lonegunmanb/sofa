@@ -222,7 +222,7 @@ func TestBuildRunArgsMatrixAndGuards(t *testing.T) {
 
 	envVars := collectFlagValues(args, "-e")
 	assert.Equal(t, []string{
-		"HOME=/tmp/sofa-home",
+		"HOME=/tmp/nib-home",
 		"TMPDIR=/tmp",
 		"GIT_OPTIONAL_LOCKS=0",
 	}, envVars)
@@ -239,14 +239,14 @@ func TestBuildRunArgsMatrixAndGuards(t *testing.T) {
 	require.NotEmpty(t, mounts)
 	assert.Equal(t, filepath.Join(ws, ".git")+":/workspace/.git:ro", mounts[len(mounts)-1], "/workspace/.git:ro must be final mount")
 	assert.Contains(t, mounts, userMountDir+":/opt/cache:ro")
-	assert.Contains(t, mounts, bundleDir+":/.sofa/ro/bundle:ro")
-	assert.Contains(t, mounts, skillsDir+":/.sofa/ro/skills:ro")
-	assert.Contains(t, mounts, importsDir+":/.sofa/ro/imports:ro")
-	assert.Contains(t, mounts, artifactsDir+":/.sofa/rw/artifacts:rw")
-	assert.Contains(t, mounts, toolsDir+":/.sofa/ro/tools:ro")
-	assert.Contains(t, mounts, harnessDir+":/.sofa/harness:ro")
-	assert.Contains(t, mounts, sessionStoreDir+":/.sofa/rw/session-store:rw")
-	assert.Contains(t, mounts, pluginSockDir+":/.sofa/rw/plugin:rw")
+	assert.Contains(t, mounts, bundleDir+":/.nib/bundle:ro")
+	assert.Contains(t, mounts, skillsDir+":/.nib/skills:ro")
+	assert.Contains(t, mounts, importsDir+":/.nib/imports:ro")
+	assert.Contains(t, mounts, artifactsDir+":/.nib/artifacts:rw")
+	assert.Contains(t, mounts, toolsDir+":/.nib/tools:ro")
+	assert.Contains(t, mounts, harnessDir+":/.nib/harness:ro")
+	assert.Contains(t, mounts, sessionStoreDir+":/.nib/session-store:rw")
+	assert.Contains(t, mounts, pluginSockDir+":/.nib/plugin:rw")
 	assert.Contains(t, mounts, ws+":/workspace:ro")
 	assert.Contains(t, mounts, filepath.Join(ws, "docs")+":/workspace/docs:rw")
 	assert.Contains(t, mounts, filepath.Join(ws, "internal")+":/workspace/internal:rw")
@@ -265,7 +265,7 @@ func TestBuildRunArgsMatrixAndGuards(t *testing.T) {
 		ReadOnlyArtifacts: true,
 	})
 	require.NoError(t, err)
-	assert.Contains(t, collectFlagValues(gkArgs, "-v"), artifactsDir+":/.sofa/rw/artifacts:ro")
+	assert.Contains(t, collectFlagValues(gkArgs, "-v"), artifactsDir+":/.nib/artifacts:ro")
 
 	// Cross-platform Agent network guard: Windows & macOS reject network = "none" for Agent sessions.
 	for _, hostOS := range []string{"windows", "darwin"} {
@@ -419,7 +419,7 @@ func TestBuildRunArgsDisablesPodmanHTTPProxyInjection(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, args, "--http-proxy=false")
 	assert.Equal(t, []string{
-		"HOME=/tmp/sofa-home",
+		"HOME=/tmp/nib-home",
 		"TMPDIR=/tmp",
 		"GIT_OPTIONAL_LOCKS=0",
 		"HTTP_PROXY=http://proxy.example:8080",
@@ -670,10 +670,10 @@ func TestPodmanEngineRunGatekeepersRelocatesBundleScripts(t *testing.T) {
 	ws := newFakeGitDir(t)
 	bundleDir := t.TempDir()
 
-	// config/check.sh exists ONLY in bundleDir -> must relocate to /.sofa/ro/bundle/config/check.sh.
+	// config/check.sh exists ONLY in bundleDir -> must relocate to /.sofa/bundle/config/check.sh.
 	require.NoError(t, os.MkdirAll(filepath.Join(bundleDir, "config"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(bundleDir, "config", "check.sh"), []byte("#!/bin/sh\nexit 0\n"), 0o755))
-	// modules/sub/check.sh exists ONLY in bundleDir -> must relocate to /.sofa/ro/bundle/modules/sub/check.sh.
+	// modules/sub/check.sh exists ONLY in bundleDir -> must relocate to /.sofa/bundle/modules/sub/check.sh.
 	require.NoError(t, os.MkdirAll(filepath.Join(bundleDir, "modules", "sub"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(bundleDir, "modules", "sub", "check.sh"), []byte("#!/bin/sh\nexit 0\n"), 0o755))
 	// config/ws_check.sh exists in BOTH bundleDir and workspace -> must NOT shadow workspace file!
@@ -713,12 +713,12 @@ func TestPodmanEngineRunGatekeepersRelocatesBundleScripts(t *testing.T) {
 	require.Nil(t, failure)
 	require.Len(t, runner.recorded, 3)
 
-	// 1. sh config/check.sh -> --entrypoint sh ... /.sofa/ro/bundle/config/check.sh
+	// 1. sh config/check.sh -> --entrypoint sh ... /.sofa/bundle/config/check.sh
 	assertFlagPair(t, runner.recorded[0].args, "--entrypoint", "sh")
-	assert.Equal(t, []string{"alpine:latest", "/.sofa/ro/bundle/config/check.sh"}, runner.recorded[0].args[len(runner.recorded[0].args)-2:])
+	assert.Equal(t, []string{"alpine:latest", "/.sofa/bundle/config/check.sh"}, runner.recorded[0].args[len(runner.recorded[0].args)-2:])
 
-	// 2. modules/sub/check.sh --strict -> --entrypoint /.sofa/ro/bundle/modules/sub/check.sh ... --strict
-	assertFlagPair(t, runner.recorded[1].args, "--entrypoint", "/.sofa/ro/bundle/modules/sub/check.sh")
+	// 2. modules/sub/check.sh --strict -> --entrypoint /.sofa/bundle/modules/sub/check.sh ... --strict
+	assertFlagPair(t, runner.recorded[1].args, "--entrypoint", "/.sofa/bundle/modules/sub/check.sh")
 	assert.Equal(t, []string{"alpine:latest", "--strict"}, runner.recorded[1].args[len(runner.recorded[1].args)-2:])
 
 	// 3. sh config/ws_check.sh -> NOT relocated because /workspace/config/ws_check.sh exists
@@ -860,7 +860,9 @@ func TestBuildSidecarRunArgsForwardsContainerNestingEnv(t *testing.T) {
 		"outer podman must keep its default guard against unintended host loopback proxy injection")
 	envValues := collectFlagValues(args, "-e")
 	assert.Equal(t, []string{
-		"HOME=/tmp/sofa-home",
+		"HOME=/tmp/nib-home",
+		"NIB_SIDECAR_HOME=/tmp/nib-home",
+		"NIB_SIDECAR_XDG_RUNTIME_DIR=/tmp/nib-xdg",
 		"TMPDIR=/tmp",
 		"HTTPS_PROXY=http://resolved-proxy.internal:3128",
 		"HTTP_PROXY=http://proxy.internal:8080",
@@ -900,7 +902,9 @@ func TestBuildIsolatedSidecarRunArgsForwardsContainerNestingEnv(t *testing.T) {
 
 	envValues := collectFlagValues(args, "-e")
 	assert.Equal(t, []string{
-		"HOME=/tmp/sofa-home",
+		"HOME=/tmp/nib-home",
+		"NIB_SIDECAR_TLS_SERVER_DIR=/.nib/engine-tls-server",
+		"NIB_SIDECAR_BACKING_DIR=/.nib/docker-backing",
 		"TMPDIR=/tmp",
 		"HTTPS_PROXY=http://resolved-proxy.internal:3128",
 		"HTTP_PROXY=http://proxy.internal:8080",
@@ -935,11 +939,13 @@ func TestBuildSidecarRunArgsUnprivilegedAndDocker(t *testing.T) {
 		"the mirror must reach the daemon through a quoted positional argument")
 	assert.NotContains(t, script, "mirror.example.com",
 		"the mirror URL must never be interpolated into script source")
-	assert.Contains(t, script, `export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/sofa-xdg}"`,
+	assert.Contains(t, script, `export XDG_RUNTIME_DIR="${NIB_SIDECAR_XDG_RUNTIME_DIR:?}"`,
 		"the overridden entrypoint must initialize a writable rootless runtime directory")
-	assert.Contains(t, script, `export HOME="${HOME:-/tmp/sofa-home}"`)
+	assert.Contains(t, script, `export HOME="${NIB_SIDECAR_HOME:?}"`)
 	assert.Contains(t, script, "command -v dockerd-rootless.sh")
 	assert.Equal(t, "https://mirror.example.com", args[len(args)-1])
+	assert.Contains(t, collectFlagValues(args, "-e"), "NIB_SIDECAR_HOME=/tmp/nib-home")
+	assert.Contains(t, collectFlagValues(args, "-e"), "NIB_SIDECAR_XDG_RUNTIME_DIR=/tmp/nib-xdg")
 
 	// Inner docker stores images under the rootless docker data root.
 	assert.Contains(t, collectFlagValues(args, "-v"), "sofa-store-work:/home/rootless/.local/share/docker:rw")
@@ -1215,7 +1221,7 @@ func TestPodmanEngineStartDetachedSidecarLifecycle(t *testing.T) {
 
 	// Injected plumbing precedes explicit env so callers can still override it.
 	assert.Equal(t, []string{
-		"HOME=/tmp/sofa-home",
+		"HOME=/tmp/nib-home",
 		"TMPDIR=/tmp",
 		"GIT_OPTIONAL_LOCKS=0",
 		"CONTAINER_HOST=unix:///.sofa/engine/engine.sock",
@@ -1441,40 +1447,37 @@ func TestPodmanEngineRunGatekeepersWithoutNestingIsUnchanged(t *testing.T) {
 // Slice 057 — shared epoch node container, exec gatekeepers and process reaping
 // ---------------------------------------------------------------------------
 
-// nodeContainerSpecForTest builds the two-role node container spec shared by every round of one
-// (node, epoch) execution.
-func nodeContainerSpecForTest(t *testing.T, hostOS string) runtime.NodeContainerSpec {
+// nodeContainerSpecForTest builds a domain-neutral managed container spec with custom system and
+// role mounts.
+func nodeContainerSpecForTest(t *testing.T, hostOS string) runtime.ManagedContainerSpec {
 	t.Helper()
 	ws := newFakeGitDir(t)
-	spec := runtime.NodeContainerSpec{
-		Sandbox:             sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
-		HostOS:              hostOS,
-		ContainerName:       "sofa-node-1-abcdef",
-		HostWorkspaceDir:    ws,
-		BundleDir:           filepath.Join(t.TempDir(), "bundle"),
-		ImportsDir:          filepath.Join(t.TempDir(), "imports"),
-		ArtifactsDir:        filepath.Join(t.TempDir(), "artifacts"),
-		WorkToolsDir:        filepath.Join(t.TempDir(), "tools-work"),
-		QCToolsDir:          filepath.Join(t.TempDir(), "tools-qc"),
-		WorkSkillsDir:       filepath.Join(t.TempDir(), "skills-work"),
-		QCSkillsDir:         filepath.Join(t.TempDir(), "skills-qc"),
-		WorkSessionStoreDir: filepath.Join(t.TempDir(), "store-work"),
-		QCSessionStoreDir:   filepath.Join(t.TempDir(), "store-qc"),
-		WorkHarnessDir:      filepath.Join(t.TempDir(), "harness-work"),
-		QCHarnessDir:        filepath.Join(t.TempDir(), "harness-qc"),
-		PluginSocketDir:     filepath.Join(t.TempDir(), "plugin-sock"),
+	return runtime.ManagedContainerSpec{
+		Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
+		HostOS:           hostOS,
+		ContainerName:    "nib-managed-1-abcdef",
+		HostWorkspaceDir: ws,
+		SystemMounts: []runtime.BindMount{
+			{Source: filepath.Join(t.TempDir(), "bundle"), Target: "/.nib/bundle", ReadOnly: true},
+			{Source: filepath.Join(t.TempDir(), "imports"), Target: "/.nib/imports", ReadOnly: true},
+			{Source: filepath.Join(t.TempDir(), "artifacts"), Target: "/.nib/artifacts", ReadOnly: false},
+		},
+		RoleMounts: []runtime.BindMount{
+			{Source: filepath.Join(t.TempDir(), "role-a"), Target: "/.nib/roles/a", ReadOnly: true},
+			{Source: filepath.Join(t.TempDir(), "role-b"), Target: "/.nib/roles/b", ReadOnly: false},
+		},
+		PluginSocketDir: filepath.Join(t.TempDir(), "plugin-sock"),
 	}
-	return spec
 }
 
-func TestPodmanEngineStartNodeContainerDualRoleMounts(t *testing.T) {
+func TestPodmanEngineStartManagedContainerCustomMounts(t *testing.T) {
 	t.Parallel()
 
 	spec := nodeContainerSpecForTest(t, "linux")
 	runner := &scriptedCmdRunner{}
 	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
 
-	handle, err := engine.StartNodeContainer(context.Background(), spec)
+	handle, err := engine.StartManagedContainer(context.Background(), spec)
 	require.NoError(t, err)
 	assert.Equal(t, spec.ContainerName, handle.ContainerName)
 	assert.Zero(t, handle.HostPluginPort, "linux publishes no TCP port")
@@ -1492,30 +1495,18 @@ func TestPodmanEngineStartNodeContainerDualRoleMounts(t *testing.T) {
 	assert.Equal(t, "alpine:latest", args[len(args)-3])
 
 	mounts := collectFlagValues(args, "-v")
-	for _, want := range []string{
-		spec.BundleDir + ":/.sofa/ro/bundle:ro",
-		spec.ImportsDir + ":/.sofa/ro/imports:ro",
-		spec.ArtifactsDir + ":/.sofa/rw/artifacts:rw",
-		spec.WorkHarnessDir + ":/.sofa/harness/work:ro",
-		spec.QCHarnessDir + ":/.sofa/harness/qc:ro",
-		spec.WorkSkillsDir + ":/.sofa/ro/skills/work:ro",
-		spec.QCSkillsDir + ":/.sofa/ro/skills/qc:ro",
-		spec.WorkToolsDir + ":/.sofa/ro/tools/work:ro",
-		spec.QCToolsDir + ":/.sofa/ro/tools/qc:ro",
-		spec.WorkSessionStoreDir + ":/.sofa/rw/session-store/work:rw",
-		spec.QCSessionStoreDir + ":/.sofa/rw/session-store/qc:rw",
-		spec.PluginSocketDir + ":/.sofa/rw/plugin:rw",
-		spec.HostWorkspaceDir + ":/workspace:rw",
-		filepath.Join(spec.HostWorkspaceDir, ".git") + ":/workspace/.git:ro",
-	} {
-		assert.Contains(t, mounts, want)
+	for _, custom := range append(append([]runtime.BindMount{}, spec.SystemMounts...), spec.RoleMounts...) {
+		assert.Contains(t, mounts, custom.FlagValue())
 	}
+	assert.Contains(t, mounts, spec.PluginSocketDir+":/.nib/plugin:rw")
+	assert.Contains(t, mounts, spec.HostWorkspaceDir+":/workspace:rw")
+	assert.Contains(t, mounts, filepath.Join(spec.HostWorkspaceDir, ".git")+":/workspace/.git:ro")
 	assert.Equal(t, filepath.Join(spec.HostWorkspaceDir, ".git")+":/workspace/.git:ro", mounts[len(mounts)-1],
 		"the .git protection mount must stay last")
 	assert.Empty(t, collectFlagValues(args, "-p"), "linux uses the bind-mounted plugin socket")
 }
 
-func TestPodmanEngineStartNodeContainerPluginChannel(t *testing.T) {
+func TestPodmanEngineStartManagedContainerPluginChannel(t *testing.T) {
 	t.Parallel()
 
 	t.Run("non-linux publishes one loopback plugin port and reports it", func(t *testing.T) {
@@ -1532,17 +1523,17 @@ func TestPodmanEngineStartNodeContainerPluginChannel(t *testing.T) {
 		}
 		engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
 
-		handle, err := engine.StartNodeContainer(context.Background(), spec)
+		handle, err := engine.StartManagedContainer(context.Background(), spec)
 		require.NoError(t, err)
 		assert.Equal(t, 41234, handle.HostPluginPort)
 		require.Len(t, runner.recorded, 2)
 		assertFlagPair(t, runner.recorded[0].args, "-p", "127.0.0.1::19500")
-		assert.NotContains(t, collectFlagValues(runner.recorded[0].args, "-v"), spec.PluginSocketDir+":/.sofa/rw/plugin:rw",
+		assert.NotContains(t, collectFlagValues(runner.recorded[0].args, "-v"), spec.PluginSocketDir+":/.nib/plugin:rw",
 			"non-linux hosts cannot share a unix socket directory with the container")
 	})
 }
 
-func TestPodmanEngineStartNodeContainerSingleNestingSidecar(t *testing.T) {
+func TestPodmanEngineStartManagedContainerSingleNestingSidecar(t *testing.T) {
 	t.Parallel()
 
 	spec := nodeContainerSpecForTest(t, "linux")
@@ -1553,7 +1544,7 @@ func TestPodmanEngineStartNodeContainerSingleNestingSidecar(t *testing.T) {
 	runner := &scriptedCmdRunner{}
 	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
 
-	handle, err := engine.StartNodeContainer(context.Background(), spec)
+	handle, err := engine.StartManagedContainer(context.Background(), spec)
 	require.NoError(t, err)
 	require.NotEmpty(t, handle.SidecarContainerName)
 
@@ -1585,7 +1576,7 @@ func TestPodmanEngineStartNodeContainerSingleNestingSidecar(t *testing.T) {
 	}
 	assert.Equal(t, 2, varied, "the shared socket and tmp volumes are created exactly once")
 
-	require.NoError(t, engine.StopNodeContainer(context.Background(), spec.ContainerName))
+	require.NoError(t, engine.StopManagedContainer(context.Background(), spec.ContainerName))
 	var removed []string
 	for _, rec := range runner.recorded {
 		if rec.args[0] == "rm" {
@@ -1596,7 +1587,7 @@ func TestPodmanEngineStartNodeContainerSingleNestingSidecar(t *testing.T) {
 		"teardown must release the container and its sidecar exactly once")
 }
 
-func TestPodmanEngineStopNodeContainerIsIdempotent(t *testing.T) {
+func TestPodmanEngineStopManagedContainerIsIdempotent(t *testing.T) {
 	t.Parallel()
 
 	runner := &scriptedCmdRunner{
@@ -1609,17 +1600,17 @@ func TestPodmanEngineStopNodeContainerIsIdempotent(t *testing.T) {
 	}
 	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
 
-	require.NoError(t, engine.StopNodeContainer(context.Background(), "already-gone"),
+	require.NoError(t, engine.StopManagedContainer(context.Background(), "already-gone"),
 		"idempotence covers an absent NAMED container only")
-	require.NoError(t, engine.StopNodeContainer(context.Background(), "already-gone"))
+	require.NoError(t, engine.StopManagedContainer(context.Background(), "already-gone"))
 	require.Len(t, runner.recorded, 2)
 
 	// A blank target is a caller bug on the container engine: unlike the host engine, which has no
 	// container to name, the container engine must fail closed instead of silently doing nothing.
-	err := engine.StopNodeContainer(context.Background(), "")
+	err := engine.StopManagedContainer(context.Background(), "")
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "node container name is required to stop")
-	require.Error(t, engine.StopNodeContainer(context.Background(), "   \t "))
+	assert.Contains(t, err.Error(), "managed container name is required to stop")
+	require.Error(t, engine.StopManagedContainer(context.Background(), "   \t "))
 	require.Len(t, runner.recorded, 2, "a blank target must never reach the runtime")
 }
 
@@ -1798,11 +1789,11 @@ func TestPodmanEngineExecGatekeeperIgnoresWorkspaceWrites(t *testing.T) {
 	assert.Empty(t, failure.DirtyFiles)
 }
 
-// TestPodmanEngineStartNodeContainerRollsBackStartedContainer pins QC-001: once `run` has created
+// TestPodmanEngineStartManagedContainerRollsBackStartedContainer pins QC-001: once `run` has created
 // the detached container, every later failure in the start path must remove it again. cleanup() only
 // owns the nesting sidecar, so a non-nested start that fails during port discovery would otherwise
 // leave a running container behind.
-func TestPodmanEngineStartNodeContainerRollsBackStartedContainer(t *testing.T) {
+func TestPodmanEngineStartManagedContainerRollsBackStartedContainer(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
@@ -1859,7 +1850,7 @@ func TestPodmanEngineStartNodeContainerRollsBackStartedContainer(t *testing.T) {
 			}
 			engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
 
-			_, err := engine.StartNodeContainer(context.Background(), spec)
+			_, err := engine.StartManagedContainer(context.Background(), spec)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.wantErrText)
 
@@ -1880,9 +1871,9 @@ func TestPodmanEngineStartNodeContainerRollsBackStartedContainer(t *testing.T) {
 	}
 }
 
-// TestPodmanEngineStartNodeContainerRunFailureLeavesNothingBehind pins the other half of QC-001: a
+// TestPodmanEngineStartManagedContainerRunFailureLeavesNothingBehind pins the other half of QC-001: a
 // failed `run` never created a container, so the rollback must not attempt to remove anything.
-func TestPodmanEngineStartNodeContainerRunFailureLeavesNothingBehind(t *testing.T) {
+func TestPodmanEngineStartManagedContainerRunFailureLeavesNothingBehind(t *testing.T) {
 	t.Parallel()
 
 	spec := nodeContainerSpecForTest(t, "linux")
@@ -1896,9 +1887,9 @@ func TestPodmanEngineStartNodeContainerRunFailureLeavesNothingBehind(t *testing.
 	}
 	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
 
-	_, err := engine.StartNodeContainer(context.Background(), spec)
+	_, err := engine.StartManagedContainer(context.Background(), spec)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "start node container")
+	assert.Contains(t, err.Error(), "start managed container")
 
 	for _, rec := range runner.recorded {
 		assert.NotEqual(t, "rm", rec.args[0], "a container that never started must not be removed")
@@ -1976,9 +1967,9 @@ func TestPodmanEngineMultiRuntimeDispatch(t *testing.T) {
 			spec := nodeContainerSpecForTest(t, "linux")
 			spec.Sandbox = sandboxspec.SandboxConfig{Runtime: tc.runtimeName, Driver: tc.driver, Image: "alpine:latest", Network: "bridge"}
 			spec.ContainerName = "sofa-mr-" + tc.name
-			spec.PublishPluginPort = true
+			spec.PublishPluginPort = tc.wantPortPublish
 
-			handle, err := engine.StartNodeContainer(t.Context(), spec)
+			handle, err := engine.StartManagedContainer(t.Context(), spec)
 			require.NoError(t, err)
 			require.NotEmpty(t, runner.calls)
 
@@ -1993,9 +1984,9 @@ func TestPodmanEngineMultiRuntimeDispatch(t *testing.T) {
 			assert.Equal(t, tc.wantHTTPProxy, slices.Contains(run.args, "--http-proxy=false"))
 
 			pluginMounted := slices.ContainsFunc(collectFlagValues(run.args, "-v"), func(mount string) bool {
-				return strings.Contains(mount, "/.sofa/rw/plugin")
+				return strings.Contains(mount, "/.nib/plugin")
 			})
-			assert.Equal(t, tc.wantPluginMount, pluginMounted, "only runtimes sharing a bind-mounted UDS carry /.sofa/rw/plugin")
+			assert.Equal(t, tc.wantPluginMount, pluginMounted, "only runtimes sharing a bind-mounted UDS carry /.sofa/plugin")
 			if tc.wantPortPublish {
 				assertFlagPair(t, run.args, "-p", "127.0.0.1::19500")
 				assert.Equal(t, 55001, handle.HostPluginPort)
@@ -2015,7 +2006,7 @@ func TestPodmanEngineMultiRuntimeDispatch(t *testing.T) {
 			assert.Equal(t, "exec", runner.calls[start].args[0])
 
 			start = len(runner.calls)
-			require.NoError(t, engine.StopNodeContainer(t.Context(), spec.ContainerName))
+			require.NoError(t, engine.StopManagedContainer(t.Context(), spec.ContainerName))
 			assert.Equal(t, tc.wantBin, runner.calls[start].bin)
 			wantRm := []string{"rm", "-f", "-v", spec.ContainerName}
 			if tc.wantBin == "podman" {
@@ -2047,7 +2038,7 @@ func TestPodmanEngineCrossInstanceRemoveContainerNeverSilentlyLeaks(t *testing.T
 	spec.PublishPluginPort = true
 
 	first := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{Runner: runner})
-	_, err := first.StartNodeContainer(t.Context(), spec)
+	_, err := first.StartManagedContainer(t.Context(), spec)
 	require.NoError(t, err)
 
 	second := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{Runner: runner})
@@ -2194,27 +2185,29 @@ func TestIsolatedKernelContainerNestingLifecycleAndRollback(t *testing.T) {
 			assertFlagPair(t, sidecarArgs, "--security-opt", "seccomp=unconfined")
 			assert.NotContains(t, sidecarArgs, "--privileged", "hard red line: Kata/gVisor crash on privileged")
 			assert.NotContains(t, sidecarArgs, "/dev/fuse", "no host FUSE node may cross the kernel boundary")
-			assertFlagPair(t, sidecarArgs, "-e", "HOME=/tmp/sofa-home")
+			assertFlagPair(t, sidecarArgs, "-e", "HOME=/tmp/nib-home")
+			assertFlagPair(t, sidecarArgs, "-e", "NIB_SIDECAR_TLS_SERVER_DIR=/.nib/engine-tls-server")
+			assertFlagPair(t, sidecarArgs, "-e", "NIB_SIDECAR_BACKING_DIR=/.nib/docker-backing")
 			assertFlagPair(t, sidecarArgs, "-e", "TMPDIR=/tmp")
 			assert.Contains(t, sidecarArgs, sandboxspec.DefaultNestedIsolatedDockerImg)
 
-			tlsServerMount := collectMountTarget(t, sidecarArgs, "/.sofa/engine-tls-server")
-			assert.True(t, strings.HasSuffix(tlsServerMount, ":/.sofa/engine-tls-server:ro"))
-			assert.Contains(t, tlsServerMount, "sofa-etls-")
+			tlsServerMount := collectMountTarget(t, sidecarArgs, "/.nib/engine-tls-server")
+			assert.True(t, strings.HasSuffix(tlsServerMount, ":/.nib/engine-tls-server:ro"))
+			assert.Contains(t, tlsServerMount, "nib-etls-")
 			assert.Contains(t, collectFlagValues(sidecarArgs, "-v"), tmpVol+":/tmp:rw")
 
 			mounts := collectFlagValues(sidecarArgs, "-v")
 			script := sidecarScriptArg(t, sidecarArgs)
 			assert.Contains(t, script, "sleep 0.05")
-			assert.Contains(t, script, "/.sofa/engine-tls-server/ready")
+			assert.Contains(t, script, "${NIB_SIDECAR_TLS_SERVER_DIR}/ready")
 			assert.Contains(t, script, "--host=tcp://0.0.0.0:2376")
 			assert.Contains(t, script, "--tlsverify")
-			assert.Contains(t, script, "--tlscacert=/.sofa/engine-tls-server/ca.pem")
-			assert.Contains(t, script, "--tlscert=/.sofa/engine-tls-server/server-cert.pem")
-			assert.Contains(t, script, "--tlskey=/.sofa/engine-tls-server/server-key.pem")
+			assert.Contains(t, script, `--tlscacert="${NIB_SIDECAR_TLS_SERVER_DIR}/ca.pem"`)
+			assert.Contains(t, script, `--tlscert="${NIB_SIDECAR_TLS_SERVER_DIR}/server-cert.pem"`)
+			assert.Contains(t, script, `--tlskey="${NIB_SIDECAR_TLS_SERVER_DIR}/server-key.pem"`)
 
-			assert.Contains(t, mounts, "sofa-work-store-abc:/.sofa/docker-backing:rw",
-				"the backing volume is mounted under /.sofa, never on /var/lib/docker")
+			assert.Contains(t, mounts, "sofa-work-store-abc:/.nib/docker-backing:rw",
+				"the backing volume is mounted under /.nib, never on /var/lib/docker")
 			assert.False(t, slices.ContainsFunc(mounts, func(m string) bool {
 				return strings.Contains(m, ":/var/lib/docker")
 			}), "virtiofs cannot host overlay2")
@@ -2257,9 +2250,9 @@ func TestIsolatedKernelContainerNestingLifecycleAndRollback(t *testing.T) {
 				"docker",
 				"--host=tcp://127.0.0.1:2376",
 				"--tlsverify",
-				"--tlscacert=/.sofa/engine-tls-server/ca.pem",
-				"--tlscert=/.sofa/engine-tls-server/probe-cert.pem",
-				"--tlskey=/.sofa/engine-tls-server/probe-key.pem",
+				"--tlscacert=/.nib/engine-tls-server/ca.pem",
+				"--tlscert=/.nib/engine-tls-server/probe-cert.pem",
+				"--tlskey=/.nib/engine-tls-server/probe-key.pem",
 				"info",
 			}, runner.calls[probeIdx].args)
 
@@ -2283,16 +2276,16 @@ func TestIsolatedKernelContainerNestingLifecycleAndRollback(t *testing.T) {
 			envEntries := collectFlagValues(primaryArgs, "-e")
 			assert.Contains(t, envEntries, "DOCKER_HOST=tcp://10.89.0.2:2376")
 			assert.Contains(t, envEntries, "DOCKER_TLS_VERIFY=1")
-			assert.Contains(t, envEntries, "DOCKER_CERT_PATH=/.sofa/engine-tls")
+			assert.Contains(t, envEntries, "DOCKER_CERT_PATH=/.nib/engine-tls")
 			assert.Contains(t, envEntries, "SOFA_NESTING_HOST=10.89.0.2")
 			assert.Contains(t, envEntries, "TESTCONTAINERS_HOST_OVERRIDE=10.89.0.2")
 			assert.Contains(t, envEntries, "TESTCONTAINERS_RYUK_DISABLED=true")
 			assert.NotContains(t, envEntries, "DOCKER_HOST=unix:///.sofa/engine/engine.sock")
 
 			primaryMounts := collectFlagValues(primaryArgs, "-v")
-			clientMount := collectMountTarget(t, primaryArgs, "/.sofa/engine-tls")
-			assert.True(t, strings.HasSuffix(clientMount, ":/.sofa/engine-tls:ro"))
-			assert.Contains(t, clientMount, "sofa-etls-")
+			clientMount := collectMountTarget(t, primaryArgs, "/.nib/engine-tls")
+			assert.True(t, strings.HasSuffix(clientMount, ":/.nib/engine-tls:ro"))
+			assert.Contains(t, clientMount, "nib-etls-")
 			assert.Contains(t, primaryMounts, tmpVol+":/tmp:rw")
 			assert.Equal(t, filepath.Join(ws, ".git")+":/workspace/.git:ro", primaryMounts[len(primaryMounts)-1],
 				"the /workspace/.git:ro mask must stay the final mount")
@@ -2309,7 +2302,7 @@ func TestIsolatedKernelContainerNestingLifecycleAndRollback(t *testing.T) {
 
 			// Five-step reverse teardown with the /workspace permission hand-back.
 			teardownStart := len(runner.calls)
-			require.NoError(t, engine.StopNodeContainer(t.Context(), mainName))
+			require.NoError(t, engine.StopManagedContainer(t.Context(), mainName))
 			teardown := runner.calls[teardownStart:]
 
 			findIn := func(predicate func(multiRuntimeCall) bool) int {
@@ -2350,7 +2343,7 @@ func TestIsolatedKernelContainerNestingLifecycleAndRollback(t *testing.T) {
 
 			entries, err := os.ReadDir(tlsRoot)
 			require.NoError(t, err)
-			assert.Empty(t, entries, "the host-side sofa-etls-* PKI directory must be removed")
+			assert.Empty(t, entries, "the host-side nib-etls-* PKI directory must be removed")
 		})
 
 		t.Run(tc.name+" primary run failure rolls back every resource", func(t *testing.T) {
@@ -2531,7 +2524,7 @@ func (r *concurrentPortFakeRunner) Run(ctx context.Context, bin string, args []s
 	}
 }
 
-func TestStartNodeContainer_NerdctlPortAllocationIsConcurrencySafe(t *testing.T) {
+func TestStartManagedContainer_NerdctlPortAllocationIsConcurrencySafe(t *testing.T) {
 	ws := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(ws, ".git"), 0o755))
 
@@ -2551,14 +2544,14 @@ func TestStartNodeContainer_NerdctlPortAllocationIsConcurrencySafe(t *testing.T)
 	}
 
 	var wg sync.WaitGroup
-	handles := make([]runtime.NodeContainerHandle, len(runtimes))
+	handles := make([]runtime.ManagedContainerHandle, len(runtimes))
 	errs := make([]error, len(runtimes))
 
 	for i, rt := range runtimes {
 		wg.Add(1)
 		go func(idx int, runtimeName string) {
 			defer wg.Done()
-			handles[idx], errs[idx] = eng.StartNodeContainer(context.Background(), runtime.NodeContainerSpec{
+			handles[idx], errs[idx] = eng.StartManagedContainer(context.Background(), runtime.ManagedContainerSpec{
 				ContainerName:     fmt.Sprintf("sofa-node-conc-%d", idx),
 				Sandbox:           sandboxspec.SandboxConfig{Runtime: runtimeName, Image: "alpine:latest", Network: "bridge"},
 				HostWorkspaceDir:  ws,
@@ -2584,12 +2577,12 @@ func TestStartNodeContainer_NerdctlPortAllocationIsConcurrencySafe(t *testing.T)
 
 	// Stopping containers must release their claimed ports so subsequent containers can reuse them.
 	for _, h := range handles {
-		require.NoError(t, eng.StopNodeContainer(context.Background(), h.ContainerName))
+		require.NoError(t, eng.StopManagedContainer(context.Background(), h.ContainerName))
 	}
 	runner.mu.Lock()
 	runner.nextPort = 49153
 	runner.mu.Unlock()
-	reused, err := eng.StartNodeContainer(context.Background(), runtime.NodeContainerSpec{
+	reused, err := eng.StartManagedContainer(context.Background(), runtime.ManagedContainerSpec{
 		ContainerName:     "sofa-node-reuse",
 		Sandbox:           sandboxspec.SandboxConfig{Runtime: sandboxspec.KataRuntime, Image: "alpine:latest", Network: "bridge"},
 		HostWorkspaceDir:  ws,
@@ -2600,7 +2593,7 @@ func TestStartNodeContainer_NerdctlPortAllocationIsConcurrencySafe(t *testing.T)
 	assert.Equal(t, 49153, reused.HostPluginPort)
 }
 
-func TestStartNodeContainer_RejectsCollidingPublishedPluginPortAndRollsBack(t *testing.T) {
+func TestStartManagedContainer_RejectsCollidingPublishedPluginPortAndRollsBack(t *testing.T) {
 	ws := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(ws, ".git"), 0o755))
 
@@ -2610,7 +2603,7 @@ func TestStartNodeContainer_RejectsCollidingPublishedPluginPortAndRollsBack(t *t
 	}
 	eng := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{Runner: runner})
 
-	first, err := eng.StartNodeContainer(context.Background(), runtime.NodeContainerSpec{
+	first, err := eng.StartManagedContainer(context.Background(), runtime.ManagedContainerSpec{
 		ContainerName:     "sofa-node-first",
 		Sandbox:           sandboxspec.SandboxConfig{Runtime: sandboxspec.KataRuntime, Image: "alpine:latest", Network: "bridge"},
 		HostWorkspaceDir:  ws,
@@ -2620,7 +2613,7 @@ func TestStartNodeContainer_RejectsCollidingPublishedPluginPortAndRollsBack(t *t
 	require.NoError(t, err)
 	assert.Equal(t, 49153, first.HostPluginPort)
 
-	_, err = eng.StartNodeContainer(context.Background(), runtime.NodeContainerSpec{
+	_, err = eng.StartManagedContainer(context.Background(), runtime.ManagedContainerSpec{
 		ContainerName:     "sofa-node-second",
 		Sandbox:           sandboxspec.SandboxConfig{Runtime: sandboxspec.KataRuntime, Image: "alpine:latest", Network: "bridge"},
 		HostWorkspaceDir:  ws,
@@ -2637,86 +2630,10 @@ func TestStartNodeContainer_RejectsCollidingPublishedPluginPortAndRollsBack(t *t
 // Slice 155 — expert role mounts, concurrent plugin ports and gatekeeper results
 // ---------------------------------------------------------------------------
 
-// TestNodeContainerExpertRoleMounts pins the byte-for-byte compatibility of an unconfigured node
-// container plus the symmetric expert1/expert2 mount tree required by duo_review arbitration.
-func TestNodeContainerExpertRoleMounts(t *testing.T) {
-	t.Parallel()
-
-	withIPC := func(spec runtime.NodeContainerSpec) runtime.NodeContainerSpec {
-		root := t.TempDir()
-		spec.WorkToolIPCDir = filepath.Join(root, "ipc-work")
-		spec.QCToolIPCDir = filepath.Join(root, "ipc-qc")
-		return spec
-	}
-	base, err := runtime.NodeContainerLayout(withIPC(nodeContainerSpecForTest(t, "linux")))
-	require.NoError(t, err)
-	require.Len(t, base.RoleMounts, 10, "a node container without experts keeps exactly the work/qc mounts")
-
-	type expertDirs struct {
-		harness, skills, tools, store, ipc string
-	}
-	newDirs := func(t *testing.T) expertDirs {
-		t.Helper()
-		root := t.TempDir()
-		return expertDirs{
-			harness: filepath.Join(root, "harness"),
-			skills:  filepath.Join(root, "skills"),
-			tools:   filepath.Join(root, "tools"),
-			store:   filepath.Join(root, "store"),
-			ipc:     filepath.Join(root, "ipc"),
-		}
-	}
-	e1, e2 := newDirs(t), newDirs(t)
-
-	spec := withIPC(nodeContainerSpecForTest(t, "linux"))
-	spec.Expert1HarnessDir = e1.harness
-	spec.Expert1SkillsDir = e1.skills
-	spec.Expert1ToolsDir = e1.tools
-	spec.Expert1SessionStoreDir = e1.store
-	spec.Expert1ToolIPCDir = e1.ipc
-	spec.Expert2HarnessDir = e2.harness
-	spec.Expert2SkillsDir = e2.skills
-	spec.Expert2ToolsDir = e2.tools
-	spec.Expert2SessionStoreDir = e2.store
-	spec.Expert2ToolIPCDir = e2.ipc
-
-	layout, err := runtime.NodeContainerLayout(spec)
-	require.NoError(t, err)
-	require.Len(t, layout.RoleMounts, 20, "each expert adds five mounts after the work/qc pairs")
-
-	expertMounts := layout.RoleMounts[10:]
-	want := []runtime.BindMount{
-		{Source: e1.harness, Target: "/.sofa/harness/expert1", ReadOnly: true},
-		{Source: e1.skills, Target: "/.sofa/ro/skills/expert1", ReadOnly: true},
-		{Source: e1.tools, Target: "/.sofa/ro/tools/expert1", ReadOnly: true},
-		{Source: e1.store, Target: "/.sofa/rw/session-store/expert1", ReadOnly: false},
-		{Source: e1.ipc, Target: "/.sofa/rw/tool-ipc/expert1", ReadOnly: false},
-		{Source: e2.harness, Target: "/.sofa/harness/expert2", ReadOnly: true},
-		{Source: e2.skills, Target: "/.sofa/ro/skills/expert2", ReadOnly: true},
-		{Source: e2.tools, Target: "/.sofa/ro/tools/expert2", ReadOnly: true},
-		{Source: e2.store, Target: "/.sofa/rw/session-store/expert2", ReadOnly: false},
-		{Source: e2.ipc, Target: "/.sofa/rw/tool-ipc/expert2", ReadOnly: false},
-	}
-	require.Equal(t, want, expertMounts)
-
-	// The role directory names are part of the frozen contract with the harness entrypoint.
-	assert.Equal(t, "expert1", runtime.NodeExpert1Role)
-	assert.Equal(t, "expert2", runtime.NodeExpert2Role)
-	assert.Equal(t, "/.sofa/rw/tool-ipc/expert1", runtime.NodeExpert1ToolIPCDir)
-	assert.Equal(t, "/.sofa/rw/tool-ipc/expert2", runtime.NodeExpert2ToolIPCDir)
-
-	runArgs, err := runtime.BuildRunArgs(layout)
-	require.NoError(t, err)
-	volumes := collectFlagValues(runArgs, "-v")
-	for _, m := range want {
-		assert.Contains(t, volumes, m.FlagValue(), "the expert mount must reach the container argv")
-	}
-}
-
-// TestPodmanEngineStartNodeContainerExpertPluginPorts pins the concurrent loopback publication of
-// the expert plugin ports on non-Linux hosts, both for a regular container and for the shared-netns
+// TestPodmanEngineStartManagedContainerExtraPluginPorts pins the concurrent loopback publication of
+// extra plugin ports on non-Linux hosts, both for a regular container and for the shared-netns
 // nesting sidecar that owns the publication.
-func TestPodmanEngineStartNodeContainerExpertPluginPorts(t *testing.T) {
+func TestPodmanEngineStartManagedContainerExtraPluginPorts(t *testing.T) {
 	t.Parallel()
 
 	hostPort := func(port string) string {
@@ -2745,14 +2662,11 @@ func TestPodmanEngineStartNodeContainerExpertPluginPorts(t *testing.T) {
 			return "", "", 0, nil
 		}}
 	}
-	expertSpec := func(t *testing.T, hostOS string) runtime.NodeContainerSpec {
+	expertSpec := func(t *testing.T, hostOS string) runtime.ManagedContainerSpec {
 		t.Helper()
 		spec := nodeContainerSpecForTest(t, hostOS)
 		spec.PublishPluginPort = true
-		root := t.TempDir()
-		spec.Expert1HarnessDir = filepath.Join(root, "h1")
-		spec.Expert2HarnessDir = filepath.Join(root, "h2")
-		spec.ExtraPluginPorts = []int{runtime.ContainerExpert1PluginPort, runtime.ContainerExpert2PluginPort}
+		spec.ExtraPluginPorts = []int{19501, 19502}
 		return spec
 	}
 
@@ -2761,7 +2675,7 @@ func TestPodmanEngineStartNodeContainerExpertPluginPorts(t *testing.T) {
 
 		runner := newRunner()
 		engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
-		handle, err := engine.StartNodeContainer(context.Background(), expertSpec(t, "darwin"))
+		handle, err := engine.StartManagedContainer(context.Background(), expertSpec(t, "darwin"))
 		require.NoError(t, err)
 
 		require.Len(t, runner.recorded, 4, "one run plus one port query per published port")
@@ -2778,7 +2692,7 @@ func TestPodmanEngineStartNodeContainerExpertPluginPorts(t *testing.T) {
 		spec.PublishPluginPort = true
 		runner := newRunner()
 		engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
-		handle, err := engine.StartNodeContainer(context.Background(), spec)
+		handle, err := engine.StartManagedContainer(context.Background(), spec)
 		require.NoError(t, err)
 
 		require.Len(t, runner.recorded, 2)
@@ -2796,7 +2710,7 @@ func TestPodmanEngineStartNodeContainerExpertPluginPorts(t *testing.T) {
 		spec.NestingStorageVolume = "sofa-store-work"
 		runner := newRunner()
 		engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
-		handle, err := engine.StartNodeContainer(context.Background(), spec)
+		handle, err := engine.StartManagedContainer(context.Background(), spec)
 		require.NoError(t, err)
 
 		var sidecarArgs, mainArgs []string
@@ -2827,7 +2741,7 @@ func TestPodmanEngineStartNodeContainerExpertPluginPorts(t *testing.T) {
 			spec.ExtraPluginPorts = []int{port}
 			runner := newRunner()
 			engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
-			_, err := engine.StartNodeContainer(context.Background(), spec)
+			_, err := engine.StartManagedContainer(context.Background(), spec)
 			require.Error(t, err, "extra plugin port %d must be rejected", port)
 			assert.Contains(t, err.Error(), "plugin port")
 			assert.Empty(t, runner.recorded, "a rejected spec must never reach the container runtime")

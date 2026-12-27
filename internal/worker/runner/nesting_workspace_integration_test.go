@@ -110,18 +110,18 @@ func (e *volumeHostEngine) RemoveVolume(_ context.Context, _ sandboxspec.Sandbox
 	return nil
 }
 
-// StartNodeContainer returns a synthetic handle: these tests drive scripted sessions in-process, so
+// StartManagedContainer returns a synthetic handle: these tests drive scripted sessions in-process, so
 // the shared epoch container is a naming contract rather than a real runtime object. The Git and
 // tamper-guard contracts under test do not depend on which engine backs the container.
-func (e *volumeHostEngine) StartNodeContainer(_ context.Context, spec sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
-	return sandboxruntime.NodeContainerHandle{ContainerName: spec.ContainerName}, nil
+func (e *volumeHostEngine) StartManagedContainer(_ context.Context, spec sandboxruntime.ManagedContainerSpec) (sandboxruntime.ManagedContainerHandle, error) {
+	return sandboxruntime.ManagedContainerHandle{ContainerName: spec.ContainerName}, nil
 }
 
-// ReapProcesses and StopNodeContainer are no-ops because no process ever runs in the synthetic
+// ReapProcesses and StopManagedContainer are no-ops because no process ever runs in the synthetic
 // container owned by this engine.
 func (e *volumeHostEngine) ReapProcesses(_ context.Context, _ string) error { return nil }
 
-func (e *volumeHostEngine) StopNodeContainer(_ context.Context, _ string) error { return nil }
+func (e *volumeHostEngine) StopManagedContainer(_ context.Context, _ string) error { return nil }
 
 func (e *volumeHostEngine) volumes() (created, removed []string) {
 	e.mu.Lock()

@@ -105,12 +105,12 @@ func TestStage16SidecarExecutorReadOnlyIsolation(t *testing.T) {
 		assert.NotEqual(t, sandboxruntime.ContainerSofaRORoot, volume.target, "sidecar must not bind the whole sofa-ro root")
 		if volume.source == filepath.Clean(rec.HostSessionStoreDir) {
 			sawStore = true
-			assert.Equal(t, sandboxruntime.ContainerRWSessionStoreDir, volume.target)
+			assert.Equal(t, "/.sofa/session-store", volume.target)
 			assert.Equal(t, "rw", volume.mode)
 		}
 		if volume.source == filepath.Clean(rec.ArtifactsDir) {
 			sawArtifacts = true
-			assert.Equal(t, sandboxruntime.ContainerRWArtifactsDir, volume.target)
+			assert.Equal(t, "/.sofa/artifacts", volume.target)
 			assert.Equal(t, "ro", volume.mode)
 		}
 	}

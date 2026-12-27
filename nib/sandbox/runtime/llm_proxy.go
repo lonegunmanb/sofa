@@ -44,7 +44,12 @@ func validateLLMProxyReservedMounts(layout SessionMountLayout) error {
 		}
 	}
 	for _, mount := range layout.RoleMounts {
-		if isReservedLLMProxyMount(mount.Target) {
+		if isReservedLLMProxyExactMount(mount.Target) {
+			return fmt.Errorf("mount target %q is reserved for the llm proxy", mount.Target)
+		}
+	}
+	for _, mount := range layout.ExtraMounts {
+		if isReservedLLMProxyExactMount(mount.Target) {
 			return fmt.Errorf("mount target %q is reserved for the llm proxy", mount.Target)
 		}
 	}
@@ -56,6 +61,15 @@ func isReservedLLMProxyMount(target string) bool {
 	return cleaned == ContainerLLMProxySocketDir ||
 		cleaned == ContainerLLMProxySocketPath ||
 		strings.HasPrefix(cleaned, ContainerLLMProxySocketDir+"/")
+}
+
+// isReservedLLMProxyExactMount guards runtime-managed mounts that may coexist with sibling
+// subdirectories under ContainerLLMProxySocketDir (for example /.nib/harness or /.nib/bundle).
+// Only the exact socket directory (which would shadow the whole directory) and the exact socket
+// path (which would overwrite the active socket) are reserved.
+func isReservedLLMProxyExactMount(target string) bool {
+	cleaned := path.Clean(target)
+	return cleaned == ContainerLLMProxySocketDir || cleaned == ContainerLLMProxySocketPath
 }
 
 func validateLLMProxyReservedEnv(entries []string) error {
@@ -186,9 +200,9 @@ func appendLLMProxyMountArgs(args []string, layout SessionMountLayout) ([]string
 	if err != nil {
 		return nil, fmt.Errorf("resolve llm proxy socket path %q: %w", layout.LLMProxySocketPath, err)
 	}
-	return append(args, "-v", BindMount{
+	return appendBindMountArg(args, BindMount{
 		Source:   filepath.Clean(absSocket),
 		Target:   ContainerLLMProxySocketPath,
 		ReadOnly: true,
-	}.FlagValue()), nil
+	}), nil
 }

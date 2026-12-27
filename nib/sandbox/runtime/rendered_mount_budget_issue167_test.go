@@ -66,7 +66,7 @@ func TestIssue167_RenderedNestingMountLabelMatchesLauncherArgs(t *testing.T) {
 	workspace := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(workspace, ".git"), 0o700))
 	require.NoError(t, os.MkdirAll(filepath.Join(workspace, "src"), 0o700))
-	spec := NodeContainerSpec{
+	spec := ManagedContainerSpec{
 		Sandbox: sandboxspec.SandboxConfig{
 			Runtime: sandboxspec.NerdctlRuntime,
 			Image:   "golang:1.27",
@@ -79,13 +79,13 @@ func TestIssue167_RenderedNestingMountLabelMatchesLauncherArgs(t *testing.T) {
 			},
 		},
 		HostOS:           "linux",
-		ContainerName:    "sofa-node-issue16701",
+		ContainerName:    "nib-managed-issue16701",
 		HostWorkspaceDir: workspace,
 		WritablePaths:    []string{"src/**"},
-		BundleDir:        t.TempDir(),
 		PluginSocketDir:  t.TempDir(),
+		SystemMounts:     []BindMount{{Source: t.TempDir(), Target: "/.sofa/bundle", ReadOnly: true}},
 	}
-	layout, err := NodeContainerLayout(spec)
+	layout, err := ManagedContainerLayout(spec)
 	require.NoError(t, err)
 	args, err := buildRunArgsWithNesting(layout, nestingSidecarName(layout.ContainerName), nil)
 	require.NoError(t, err)
@@ -137,7 +137,7 @@ func TestIssue167_RenderedNestingMountLabelMatchesLauncherArgs(t *testing.T) {
 	require.NoError(t, err)
 	launcherBytes := len(sandboxspec.ContainerdNerdctlMountsLabelKey) + len(encoded)
 
-	descriptors, err := NodeContainerMountDescriptors(spec, "")
+	descriptors, err := ManagedContainerMountDescriptors(spec, "")
 	require.NoError(t, err)
 	budget := sandboxspec.RenderedNerdctlMountBudgetForDriver(sandboxspec.NerdctlRuntime, "", descriptors)
 	assert.Equal(t, len(points), budget.MountCount)

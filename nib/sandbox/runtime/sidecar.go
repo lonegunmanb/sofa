@@ -38,9 +38,10 @@ const (
 
 	containerNestingSocketURL = ContainerNestingSocketURI
 
-	// isolatedNestingBackingDir is where an isolated-kernel sidecar mounts the workspace backing
-	// volume before turning it into a loop-mounted ext4 image.
-	isolatedNestingBackingDir = "/.sofa/docker-backing"
+	sidecarHomeEnv         = "NIB_SIDECAR_HOME"
+	sidecarXDGRuntimeEnv   = "NIB_SIDECAR_XDG_RUNTIME_DIR"
+	sidecarTLSServerDirEnv = "NIB_SIDECAR_TLS_SERVER_DIR"
+	sidecarBackingDirEnv   = "NIB_SIDECAR_BACKING_DIR"
 )
 
 // registryMirrorTOMLFormat renders a podman mirror without transport security options.
@@ -258,8 +259,8 @@ func buildDockerSidecarScript(hasMirror bool) string {
 	}
 	steps := []string{
 		"chmod 0777 " + ContainerNestingSocketDir + " /tmp",
-		`export HOME="${HOME:-/tmp/sofa-home}"`,
-		`export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/sofa-xdg}"`,
+		`export HOME="${` + sidecarHomeEnv + `:?}` + `"`,
+		`export XDG_RUNTIME_DIR="${` + sidecarXDGRuntimeEnv + `:?}` + `"`,
 		`mkdir -p "$HOME" "$XDG_RUNTIME_DIR"`,
 		`chmod 0700 "$XDG_RUNTIME_DIR"`,
 		`if command -v dockerd-rootless.sh >/dev/null 2>&1; then exec dockerd-rootless.sh --host=` +
@@ -279,26 +280,37 @@ func BuildSidecarRunArgs(layout SessionMountLayout, sidecarName, sockVol, tmpVol
 	if err != nil {
 		return nil, err
 	}
+	if _, err := NormalizeContainerRoot(layout.ContainerRoot); err != nil {
+		return nil, err
+	}
+	homeDir, err := normalizeHomeDir(layout.HomeDir)
+	if err != nil {
+		return nil, err
+	}
 
+	xdgRuntimeDir := nestingXDGRuntimeDir(homeDir)
 	args := []string{"run", "-d", "--name", cfg.name, "--network", layout.Sandbox.Network}
 	if cfg.outerRuntime == "podman" {
 		args = append(args, "--http-proxy=false")
 	}
-	args = append(args, "-e", "HOME=/tmp/sofa-home", "-e", "TMPDIR=/tmp")
+	args = append(args,
+		"-e", "HOME="+homeDir,
+		"-e", sidecarHomeEnv+"="+homeDir,
+		"-e", sidecarXDGRuntimeEnv+"="+xdgRuntimeDir,
+		"-e", "TMPDIR=/tmp",
+	)
 	args = appendSidecarNestingEnvArgs(args, layout)
 	args = appendSidecarPortArgs(args, layout)
 	args = appendSidecarSecurityArgs(args, cfg.nesting)
 	args = appendSidecarResourceArgs(args, cfg.nesting.Resources)
-	args = append(args,
-		"-v", BindMount{Source: cfg.sock, Target: ContainerNestingSocketDir}.FlagValue(),
-		"-v", BindMount{Source: cfg.tmp, Target: "/tmp"}.FlagValue(),
-	)
+	args = appendBindMountArg(args, BindMount{Source: cfg.sock, Target: ContainerNestingSocketDir})
+	args = appendBindMountArg(args, BindMount{Source: cfg.tmp, Target: "/tmp"})
 	args, err = appendNestingStorageVolume(args, layout.NestingStorageVolume, nestingStoragePath(cfg.nestedRuntime))
 	if err != nil {
 		return nil, err
 	}
 	for _, wm := range cfg.workspaceMounts {
-		args = append(args, "-v", wm.FlagValue())
+		args = appendBindMountArg(args, wm)
 	}
 
 	deviceArgs, err := deviceRunArgs(layout.AllocatedDevices)
@@ -440,9 +452,19 @@ func appendNestingStorageVolume(args []string, raw, target string) ([]string, er
 		if err != nil {
 			return nil, err
 		}
-		args = append(args, "-v", BindMount{Source: storeVol, Target: target}.FlagValue())
+		args = appendNamedVolumeArg(args, storeVol, target)
 	}
 	return args, nil
+}
+
+func appendNamedVolumeArg(args []string, name, target string) []string {
+	// Docker/Podman treat a non-absolute -v source as a named volume, but the colon-delimited
+	// grammar cannot represent a target containing a colon. Keep the legacy form for ordinary
+	// roots and switch to the structured volume form only when required.
+	if strings.Contains(target, ":") {
+		return append(args, "--mount", "type=volume,source="+name+",target="+target)
+	}
+	return append(args, "-v", name+":"+target+":rw")
 }
 
 func sidecarEntrypointScript(nestedRuntime, mirror string) (string, string, error) {
@@ -493,8 +515,8 @@ func buildIsolatedSidecarScript(hasBackingVol, hasMirror bool, waitTicks int) st
 		waitTicks = 300
 	}
 	waitTLS := fmt.Sprintf(
-		`chmod 0777 /tmp && i=0 && while [ ! -s %s/%s ]; do i=$((i+1)); if [ "$i" -ge %d ]; then echo "sofa: timed out waiting for sidecar mTLS bundle" >&2; exit 1; fi; sleep 0.05; done`,
-		ContainerNestingTLSServerDir, sidecarTLSReadyFile, waitTicks,
+		`chmod 0777 /tmp && i=0 && while [ ! -s "${%s}/%s" ]; do i=$((i+1)); if [ "$i" -ge %d ]; then echo "sofa: timed out waiting for sidecar mTLS bundle" >&2; exit 1; fi; sleep 0.05; done`,
+		sidecarTLSServerDirEnv, sidecarTLSReadyFile, waitTicks,
 	)
 	// A kata guest without --privileged boots with /proc/sys, /sys and /sys/fs/cgroup read-only,
 	// and moby#43093 wedges dockerd on a non-empty root cgroup.
@@ -511,21 +533,21 @@ func buildIsolatedSidecarScript(hasBackingVol, hasMirror bool, waitTicks int) st
 	prepStorage := `mkdir -p /var/lib/docker && (` +
 		`[ -e /dev/loop-control ] || mknod -m 0660 /dev/loop-control c 10 237 2>/dev/null || true; ` +
 		`for n in 0 1 2 3 4 5 6 7; do [ -b "/dev/loop$n" ] || mknod -m 0660 "/dev/loop$n" b 7 "$n" 2>/dev/null || true; done; ` +
-		`img=/.sofa/docker-backing/docker.ext4; ` +
+		`img="${` + sidecarBackingDirEnv + `}/docker.ext4"; ` +
 		`if [ ! -f "$img" ]; then truncate -s 64G "$img" && mkfs.ext4 -F -q "$img"; ` +
 		`else e2fsck -pf "$img" >/dev/null 2>&1 || [ "$?" -le 2 ]; fi && ` +
 		`mount -o loop "$img" /var/lib/docker` +
-		`) || { echo "sofa: warning: failed to loop-mount /.sofa/docker-backing/docker.ext4; falling back to volatile tmpfs for /var/lib/docker" >&2; mount -t tmpfs -o exec tmpfs /var/lib/docker; }`
+		`) || { echo "sofa: warning: failed to loop-mount ${` + sidecarBackingDirEnv + `}/docker.ext4; falling back to volatile tmpfs for /var/lib/docker" >&2; mount -t tmpfs -o exec tmpfs /var/lib/docker; }`
 
 	mirrorFlag := ""
 	if hasMirror {
 		mirrorFlag = ` --registry-mirror="$1"`
 	}
 	tlsFlags := " --host=tcp://0.0.0.0:" + strconv.Itoa(ContainerNestingTCPPort) +
-		" --tlsverify" +
-		" --tlscacert=" + ContainerNestingTLSServerDir + "/" + sidecarTLSCAFile +
-		" --tlscert=" + ContainerNestingTLSServerDir + "/" + sidecarTLSServerCert +
-		" --tlskey=" + ContainerNestingTLSServerDir + "/" + sidecarTLSServerKey
+		` --tlsverify` +
+		` --tlscacert="${` + sidecarTLSServerDirEnv + `}/` + sidecarTLSCAFile + `"` +
+		` --tlscert="${` + sidecarTLSServerDirEnv + `}/` + sidecarTLSServerCert + `"` +
+		` --tlskey="${` + sidecarTLSServerDirEnv + `}/` + sidecarTLSServerKey + `"`
 
 	steps := make([]string, 0, 4)
 	steps = append(steps, prepKataKernel)
@@ -547,6 +569,14 @@ func BuildIsolatedSidecarRunArgs(layout SessionMountLayout, sidecarName, network
 	if err != nil {
 		return nil, err
 	}
+	containerRoot, err := NormalizeContainerRoot(layout.ContainerRoot)
+	if err != nil {
+		return nil, err
+	}
+	homeDir, err := normalizeHomeDir(layout.HomeDir)
+	if err != nil {
+		return nil, err
+	}
 
 	args := []string{"run", "-d"}
 	// --runtime must precede --name so the OCI runtime selector scopes the whole command.
@@ -554,7 +584,9 @@ func BuildIsolatedSidecarRunArgs(layout SessionMountLayout, sidecarName, network
 		"--runtime", cfg.backend.OCIRuntime,
 		"--name", cfg.name,
 		"--network", cfg.network,
-		"-e", "HOME=/tmp/sofa-home",
+		"-e", "HOME="+homeDir,
+		"-e", sidecarTLSServerDirEnv+"="+NestingTLSServerDir(containerRoot),
+		"-e", sidecarBackingDirEnv+"="+nestingBackingDir(containerRoot),
 		"-e", "TMPDIR=/tmp",
 		// A privileged Kata MicroVM crashes the shim; these two flags grant the guest kernel
 		// everything dockerd needs without inheriting the host device view.
@@ -563,13 +595,11 @@ func BuildIsolatedSidecarRunArgs(layout SessionMountLayout, sidecarName, network
 	)
 	args = appendSidecarNestingEnvArgs(args, layout)
 	args = appendSidecarResourceArgs(args, cfg.nesting.Resources)
-	args = append(args,
-		"-v", BindMount{Source: cfg.absTLSServerDir, Target: ContainerNestingTLSServerDir, ReadOnly: true}.FlagValue(),
-		"-v", BindMount{Source: cfg.tmp, Target: "/tmp", ReadOnly: false}.FlagValue(),
-	)
+	args = appendBindMountArg(args, BindMount{Source: cfg.absTLSServerDir, Target: NestingTLSServerDir(containerRoot), ReadOnly: true})
+	args = appendBindMountArg(args, BindMount{Source: cfg.tmp, Target: "/tmp", ReadOnly: false})
 
 	store := strings.TrimSpace(layout.NestingStorageVolume)
-	args, err = appendNestingStorageVolume(args, store, isolatedNestingBackingDir)
+	args, err = appendNestingStorageVolume(args, store, nestingBackingDir(containerRoot))
 	if err != nil {
 		return nil, err
 	}
@@ -577,7 +607,7 @@ func BuildIsolatedSidecarRunArgs(layout SessionMountLayout, sidecarName, network
 		args = append(args, "--tmpfs", "/var/lib/docker:exec")
 	}
 	for _, wm := range cfg.workspaceMounts {
-		args = append(args, "-v", wm.FlagValue())
+		args = appendBindMountArg(args, wm)
 	}
 
 	script := buildIsolatedSidecarScript(
@@ -697,16 +727,31 @@ func validateIsolatedSidecarRunArgs(
 // isolatedSidecarProbeArgs renders the readiness probe for an isolated-kernel engine sidecar. The
 // sidecar runs as UID 0 in its own kernel, so it can read the 0600 probe credentials staged by
 // PrepareSidecarTLSBundle.
-func isolatedSidecarProbeArgs(sidecarName string) []string {
+func isolatedSidecarProbeArgs(sidecarName, containerRoot string) []string {
+	serverDir := NestingTLSServerDir(containerRoot)
 	return []string{
 		"exec",
 		sidecarName,
 		"docker",
 		"--host=tcp://127.0.0.1:" + strconv.Itoa(ContainerNestingTCPPort),
 		"--tlsverify",
-		"--tlscacert=" + ContainerNestingTLSServerDir + "/" + sidecarTLSCAFile,
-		"--tlscert=" + ContainerNestingTLSServerDir + "/" + sidecarTLSProbeCert,
-		"--tlskey=" + ContainerNestingTLSServerDir + "/" + sidecarTLSProbeKey,
+		"--tlscacert=" + serverDir + "/" + sidecarTLSCAFile,
+		"--tlscert=" + serverDir + "/" + sidecarTLSProbeCert,
+		"--tlskey=" + serverDir + "/" + sidecarTLSProbeKey,
 		"info",
 	}
+}
+
+func nestingBackingDir(containerRoot string) string {
+	return path.Join(normalizedNestingTLSRoot(containerRoot), "docker-backing")
+}
+
+// nestingXDGRuntimeDir derives the rootless-docker sidecar runtime directory next to the
+// configured HOME so a custom HomeDir never shares the default /tmp/nib-xdg path.
+func nestingXDGRuntimeDir(homeDir string) string {
+	parent := path.Dir(homeDir)
+	if parent == "/" || parent == "." {
+		return "/tmp/nib-xdg"
+	}
+	return path.Join(parent, "nib-xdg")
 }

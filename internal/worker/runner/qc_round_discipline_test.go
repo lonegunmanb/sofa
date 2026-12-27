@@ -131,7 +131,7 @@ func TestBuildQCPromptWithPrevSHA_ScopedVerificationMandate(t *testing.T) {
 		assert.Contains(t, prompt, "`git diff "+prevSHA+"..HEAD`")
 		assert.Contains(t, prompt, "repro_file: r1_nil_test.go")
 		assert.Contains(t, prompt, "sofa_qc_open_issues")
-		assert.Contains(t, prompt, "/.sofa/rw/qc-repros/")
+		assert.Contains(t, prompt, "/.sofa/qc-repros/")
 	})
 
 	t.Run("malformed prevSHA is never interpolated into git diff", func(t *testing.T) {
@@ -336,8 +336,15 @@ func TestQCRoundDiscipline_RunnerIntegration_Adversarial(t *testing.T) {
 							id: "qc-sess-r1", cfg: cfg,
 							onTurn: func(prompt string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
 								qcPrompts = append(qcPrompts, prompt)
-								require.NoError(t, os.WriteFile(filepath.Join(req.MountLayout.QCReprosDir, "r1_bug_test.go"), []byte("package p\n"), 0o644))
-								require.NoError(t, os.WriteFile(filepath.Join(req.MountLayout.QCReprosDir, "r2_swap_test.go"), []byte("package p\n"), 0o644))
+								reprosDir := ""
+								for _, mount := range req.MountLayout.ExtraMounts {
+									if mount.Target == ContainerQCReprosDir {
+										reprosDir = mount.Source
+									}
+								}
+								require.NotEmpty(t, reprosDir)
+								require.NoError(t, os.WriteFile(filepath.Join(reprosDir, "r1_bug_test.go"), []byte("package p\n"), 0o644))
+								require.NoError(t, os.WriteFile(filepath.Join(reprosDir, "r2_swap_test.go"), []byte("package p\n"), 0o644))
 								out := invokeTool(t, cfg, session.ToolSofaQCOpenIssues, map[string]any{
 									"issues": []map[string]any{{
 										"criterion":         "correctness",

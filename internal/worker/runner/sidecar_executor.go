@@ -268,6 +268,7 @@ func (e *SidecarExecutor) launchRequest(rec LiveSessionRecord, hostMode bool) Se
 	req.MountLayout = sandboxruntime.SessionMountLayout{
 		Sandbox:           sandbox,
 		HostOS:            e.hostOS(rec),
+		ContainerRoot:     "/.sofa",
 		WorkingDir:        sandboxruntime.DefaultContainerWorkingDir,
 		HostWorkspaceDir:  rec.HostWorkspaceDir,
 		ReadOnlyWorkspace: true,
@@ -342,7 +343,7 @@ func sidecarForkSessionConfig(rec LiveSessionRecord, hostMode bool) harnessrunti
 	// The container sidecar mounts every source directory read-only and owns a single writable
 	// session store, so it needs no host tool hook.
 	cfg.WorkingDirectory = sandboxruntime.DefaultContainerWorkingDir
-	cfg.SessionStoreDirectory = sandboxruntime.ContainerSessionStoreDir
+	cfg.SessionStoreDirectory = "/.sofa/session-store"
 	cfg.PreToolUseHook = nil
 	return cfg
 }

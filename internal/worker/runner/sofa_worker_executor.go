@@ -818,7 +818,7 @@ func applyLLMProxyToLayout(layout *sandboxruntime.SessionMountLayout, proxy *llm
 	layout.LLMProxySocketPath, layout.LLMProxyToken, layout.LLMProxyUpstreamHost = proxy.mountTriple()
 }
 
-func applyLLMProxyToNodeContainer(spec *sandboxruntime.NodeContainerSpec, proxy *llmProxyInfo) {
+func applyLLMProxyToNodeContainer(spec *sandboxruntime.ManagedContainerSpec, proxy *llmProxyInfo) {
 	if spec == nil || proxy == nil {
 		return
 	}
@@ -831,9 +831,9 @@ type llmProxySandboxEngine struct {
 	proxy *llmProxyInfo
 }
 
-func (e *llmProxySandboxEngine) StartNodeContainer(ctx context.Context, spec sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
+func (e *llmProxySandboxEngine) StartManagedContainer(ctx context.Context, spec sandboxruntime.ManagedContainerSpec) (sandboxruntime.ManagedContainerHandle, error) {
 	applyLLMProxyToNodeContainer(&spec, e.proxy)
-	return e.Engine.StartNodeContainer(ctx, spec)
+	return e.Engine.StartManagedContainer(ctx, spec)
 }
 
 func (e *llmProxySandboxEngine) ExecStream(ctx context.Context, containerName, workDir string, command []string, env map[string]string, stdin io.Reader, stdout, stderr io.Writer) (sandboxruntime.ExecResult, error) {

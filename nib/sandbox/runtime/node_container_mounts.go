@@ -10,12 +10,12 @@ import (
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 )
 
-// NodeContainerMountDescriptors returns the resolved mount descriptors rendered by
-// buildRunArgsWithNesting for one shared node container, in launcher order. It mirrors the same
+// ManagedContainerMountDescriptors returns the resolved mount descriptors rendered by
+// buildRunArgsWithNesting for one managed container, in launcher order. It mirrors the same
 // system, proxy, role, nesting-sidecar, and workspace mount branches so the executor can validate
 // the exact containerd nerdctl/mounts label before starting the container.
-func NodeContainerMountDescriptors(spec NodeContainerSpec, tlsTempRoot string) ([]sandboxspec.MountDescriptor, error) {
-	layout, err := NodeContainerLayout(spec)
+func ManagedContainerMountDescriptors(spec ManagedContainerSpec, tlsTempRoot string) ([]sandboxspec.MountDescriptor, error) {
+	layout, err := ManagedContainerLayout(spec)
 	if err != nil {
 		return nil, err
 	}
@@ -50,6 +50,10 @@ func appendSandboxAndSystemMountDescriptors(descriptors []sandboxspec.MountDescr
 	if err := layout.validateDualRootConfig(); err != nil {
 		return nil, err
 	}
+	containerRoot, err := NormalizeContainerRoot(layout.ContainerRoot)
+	if err != nil {
+		return nil, err
+	}
 	for _, mount := range layout.Sandbox.Mounts {
 		absSource, err := filepath.Abs(mount.Source)
 		if err != nil {
@@ -61,27 +65,35 @@ func appendSandboxAndSystemMountDescriptors(descriptors []sandboxspec.MountDescr
 			ReadOnly: true,
 		})
 	}
+	var mountErr error
 	if layout.isDualRoot() {
-		return appendDualRootSystemMountDescriptors(descriptors, layout)
+		descriptors, mountErr = appendDualRootSystemMountDescriptors(descriptors, layout)
+	} else {
+		descriptors, mountErr = appendLegacySystemMountDescriptors(descriptors, layout, containerRoot)
 	}
+	if mountErr != nil {
+		return nil, mountErr
+	}
+	return appendExtraMountDescriptors(descriptors, layout.ExtraMounts)
+}
 
+func appendLegacySystemMountDescriptors(descriptors []sandboxspec.MountDescriptor, layout SessionMountLayout, containerRoot string) ([]sandboxspec.MountDescriptor, error) {
 	artifactsRO := layout.ReadOnlyWorkspace || layout.ReadOnlyArtifacts
 	systemMounts := []struct {
 		hostDir  string
 		target   string
 		readOnly bool
 	}{
-		{layout.BundleDir, ContainerROBundleDir, true},
-		{layout.SkillsDir, ContainerROSkillsDir, true},
-		{layout.ImportsDir, ContainerROImportsDir, true},
-		{layout.ArtifactsDir, ContainerRWArtifactsDir, artifactsRO},
-		{layout.PreviousEpochDir, ContainerPreviousEpochDir, true},
-		{layout.ToolsDir, ContainerROToolsDir, true},
-		{layout.ToolIPCDir, ContainerToolIPCDir, false},
-		{layout.QCReprosDir, ContainerQCReprosDir, layout.ReadOnlyQCRepros},
-		{layout.HarnessDir, ContainerHarnessDir, true},
-		{layout.SessionStoreDir, ContainerSessionStoreDir, false},
-		{layout.PluginSocketDir, ContainerPluginDir, false},
+		{layout.BundleDir, path.Join(containerRoot, "bundle"), true},
+		{layout.SkillsDir, path.Join(containerRoot, "skills"), true},
+		{layout.ImportsDir, path.Join(containerRoot, "imports"), true},
+		{layout.ArtifactsDir, path.Join(containerRoot, "artifacts"), artifactsRO},
+		{layout.PreviousEpochDir, path.Join(containerRoot, "prev_epoch"), true},
+		{layout.ToolsDir, path.Join(containerRoot, "tools"), true},
+		{layout.ToolIPCDir, path.Join(containerRoot, "tool-ipc"), false},
+		{layout.HarnessDir, path.Join(containerRoot, "harness"), true},
+		{layout.SessionStoreDir, path.Join(containerRoot, "session-store"), false},
+		{layout.PluginSocketDir, path.Join(containerRoot, "plugin"), false},
 	}
 	for _, mount := range systemMounts {
 		trimmed := strings.TrimSpace(mount.hostDir)
@@ -96,6 +108,28 @@ func appendSandboxAndSystemMountDescriptors(descriptors []sandboxspec.MountDescr
 			Source:   filepath.Clean(absDir),
 			Target:   mount.target,
 			ReadOnly: mount.readOnly,
+		})
+	}
+	return descriptors, nil
+}
+
+func appendExtraMountDescriptors(descriptors []sandboxspec.MountDescriptor, mounts []BindMount) ([]sandboxspec.MountDescriptor, error) {
+	for _, mount := range mounts {
+		if strings.TrimSpace(mount.Source) == "" {
+			return nil, fmt.Errorf("extra mount source for %s is required", mount.Target)
+		}
+		target, err := normalizeContainerMountTarget(mount.Target)
+		if err != nil {
+			return nil, fmt.Errorf("extra mount: %w", err)
+		}
+		absSource, err := filepath.Abs(mount.Source)
+		if err != nil {
+			return nil, fmt.Errorf("resolve extra mount source %q: %w", mount.Source, err)
+		}
+		descriptors = append(descriptors, sandboxspec.MountDescriptor{
+			Source:   filepath.Clean(absSource),
+			Target:   target,
+			ReadOnly: mount.ReadOnly,
 		})
 	}
 	return descriptors, nil
@@ -142,13 +176,17 @@ func appendProxyAndRoleMountDescriptors(descriptors []sandboxspec.MountDescripto
 		if strings.TrimSpace(mount.Source) == "" {
 			return nil, fmt.Errorf("role mount source for %s is required", mount.Target)
 		}
+		target, err := normalizeContainerMountTarget(mount.Target)
+		if err != nil {
+			return nil, fmt.Errorf("role mount: %w", err)
+		}
 		absSource, err := filepath.Abs(mount.Source)
 		if err != nil {
 			return nil, fmt.Errorf("resolve role mount source %q: %w", mount.Source, err)
 		}
 		descriptors = append(descriptors, sandboxspec.MountDescriptor{
 			Source:   filepath.Clean(absSource),
-			Target:   path.Clean(mount.Target),
+			Target:   target,
 			ReadOnly: mount.ReadOnly,
 		})
 	}
@@ -159,18 +197,22 @@ func appendNestingMountDescriptors(descriptors []sandboxspec.MountDescriptor, la
 	if layout.Sandbox.ContainerNesting == nil {
 		return descriptors, nil
 	}
+	containerRoot, err := NormalizeContainerRoot(layout.ContainerRoot)
+	if err != nil {
+		return nil, err
+	}
 	if sandboxspec.IsIsolatedKernelRuntime(layout.Sandbox.Runtime) {
 		_, tmpVol := nestingVolumeNames(layout.ContainerName)
 		tmpDescriptor := nerdctlNamedVolumeDescriptor(tmpVol, "/tmp", volumeCfg)
 		if layout.isDualRoot() {
 			// The mTLS client PKI is staged into <SofaRORootDir>/engine-tls and reaches the primary
-			// container through /.sofa/ro, so only the shared /tmp volume is added.
+			// container through ContainerSofaRORoot, so only the shared /tmp volume is added.
 			return append(descriptors, tmpDescriptor), nil
 		}
 		return append(descriptors,
 			sandboxspec.MountDescriptor{
 				Source:   isolatedSidecarTLSClientDir(tlsTempRoot),
-				Target:   ContainerNestingTLSClientDir,
+				Target:   NestingTLSClientDir(containerRoot),
 				ReadOnly: true,
 			},
 			tmpDescriptor,
@@ -197,8 +239,8 @@ func isolatedSidecarTLSClientDir(tlsTempRoot string) string {
 	if root == "" {
 		root = os.TempDir()
 	}
-	// os.MkdirTemp("sofa-etls-*") appends at most ten decimal digits to the pattern.
-	return filepath.Join(root, "sofa-etls-"+strings.Repeat("0", 10), "client")
+	// os.MkdirTemp("nib-etls-*") appends at most ten decimal digits to the pattern.
+	return filepath.Join(root, "nib-etls-"+strings.Repeat("0", 10), "client")
 }
 
 // nodeContainerWorkspaceMountDescriptors mirrors ComputeWorkspaceMounts without mutating the

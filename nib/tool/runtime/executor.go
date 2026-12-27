@@ -90,8 +90,15 @@ type ExecutorOptions struct {
 	WorkspaceDir string
 	ImportsDir   string
 	BundleDir    string
-	Exec         ContainerExecFunc
-	LookupEnv    func(string) (string, bool)
+	// ContainerBundleRoot is the in-container path of the bundle tree used when relocating
+	// external_tool program arguments. Empty defaults to "/.nib/bundle".
+	ContainerBundleRoot string
+	// ContainerImportsRoot is the in-container path of the imports tree used when relocating
+	// external_tool program arguments. Empty selects "/.sofa/ro/imports" for a shared
+	// container layout and "/.nib/imports" for the neutral one-shot layout.
+	ContainerImportsRoot string
+	Exec                 ContainerExecFunc
+	LookupEnv            func(string) (string, bool)
 	// Validator interprets cty input/output types and postconditions. When nil a
 	// structural JSON-only fallback is used.
 	Validator PayloadValidator
@@ -102,8 +109,8 @@ type ExecutorOptions struct {
 	// HostToolsDir is the absolute host directory holding staged <toolID>[.exe] go_tool binaries.
 	HostToolsDir string
 	// ContainerToolsDir overrides the container directory holding staged go_tool binaries. The shared
-	// node container mounts one tool tree per role (/.sofa/tools/work, /.sofa/tools/qc), so it must be
-	// set there; an empty value keeps the legacy "/.sofa/tools".
+	// node container mounts one tool tree per role (/.sofa/ro/tools/work, /.sofa/ro/tools/qc), so it
+	// must be set there; an empty value keeps the neutral "/.nib/tools" one-shot layout.
 	ContainerToolsDir string
 	// SkillDirs lists absolute host directories that may contain skills (the bundle skill dirs plus
 	// any absolute <StageRootDir>/dir-NN staged by disabled_skills handling). Only consulted when
@@ -112,7 +119,9 @@ type ExecutorOptions struct {
 	// HostToolIPCDir is the host root of the out-of-band result channel. In HostMode it is the
 	// directory the tool writes into; in container modes it is mounted at ContainerToolIPCDir.
 	HostToolIPCDir string
-	// ContainerToolIPCDir overrides the in-container channel root; empty keeps /.sofa/tool-ipc.
+	// ContainerToolIPCDir overrides the in-container channel root used to derive
+	// SOFA_TOOL_RESULT_PATH. Empty keeps the host-side result path; one-shot action/probe
+	// callers explicitly pass the exported ContainerToolIPCDir constant.
 	ContainerToolIPCDir string
 	// MaxToolResultBytes caps one out-of-band payload; zero keeps DefaultMaxToolResultBytes.
 	MaxToolResultBytes int64
@@ -123,20 +132,22 @@ type ExecutorOptions struct {
 // Executor validates inputs, executes go_tool/external_tool inside containers,
 // verifies QuotePaths against host files, and evaluates HCL postconditions.
 type Executor struct {
-	workspaceDir      string
-	importsDir        string
-	bundleDir         string
-	execFn            ContainerExecFunc
-	lookupEnv         func(string) (string, bool)
-	validator         PayloadValidator
-	hostMode          bool
-	hostToolsDir      string
-	containerToolsDir string
-	skillDirs         []string
-	hostToolIPCDir    string
-	containerIPCDir   string
-	maxResultBytes    int64
-	redactor          *redact.Redactor
+	workspaceDir         string
+	importsDir           string
+	bundleDir            string
+	containerBundleRoot  string
+	containerImportsRoot string
+	execFn               ContainerExecFunc
+	lookupEnv            func(string) (string, bool)
+	validator            PayloadValidator
+	hostMode             bool
+	hostToolsDir         string
+	containerToolsDir    string
+	skillDirs            []string
+	hostToolIPCDir       string
+	containerIPCDir      string
+	maxResultBytes       int64
+	redactor             *redact.Redactor
 }
 
 // NewExecutor constructs an Executor with defaults for LookupEnv and config.Functions.
@@ -149,22 +160,41 @@ func NewExecutor(opts ExecutorOptions) *Executor {
 	if validator == nil {
 		validator = defaultJSONValidator{}
 	}
-	return &Executor{
-		workspaceDir:      opts.WorkspaceDir,
-		importsDir:        opts.ImportsDir,
-		bundleDir:         opts.BundleDir,
-		execFn:            opts.Exec,
-		lookupEnv:         lookupEnv,
-		validator:         validator,
-		hostMode:          opts.HostMode,
-		hostToolsDir:      opts.HostToolsDir,
-		containerToolsDir: opts.ContainerToolsDir,
-		skillDirs:         opts.SkillDirs,
-		hostToolIPCDir:    opts.HostToolIPCDir,
-		containerIPCDir:   opts.ContainerToolIPCDir,
-		maxResultBytes:    opts.MaxToolResultBytes,
-		redactor:          opts.Redactor,
+	containerBundleRoot := strings.TrimSpace(opts.ContainerBundleRoot)
+	if containerBundleRoot == "" {
+		containerBundleRoot = sandboxruntime.DefaultContainerRoot + "/bundle"
 	}
+	containerImportsRoot := strings.TrimSpace(opts.ContainerImportsRoot)
+	if containerImportsRoot == "" {
+		containerImportsRoot = defaultContainerImportsRoot(containerBundleRoot)
+	}
+	containerIPCDir := strings.TrimSpace(opts.ContainerToolIPCDir)
+	return &Executor{
+		workspaceDir:         opts.WorkspaceDir,
+		importsDir:           opts.ImportsDir,
+		bundleDir:            opts.BundleDir,
+		containerBundleRoot:  containerBundleRoot,
+		containerImportsRoot: containerImportsRoot,
+		execFn:               opts.Exec,
+		lookupEnv:            lookupEnv,
+		validator:            validator,
+		hostMode:             opts.HostMode,
+		hostToolsDir:         opts.HostToolsDir,
+		containerToolsDir:    opts.ContainerToolsDir,
+		skillDirs:            opts.SkillDirs,
+		hostToolIPCDir:       opts.HostToolIPCDir,
+		containerIPCDir:      containerIPCDir,
+		maxResultBytes:       opts.MaxToolResultBytes,
+		redactor:             opts.Redactor,
+	}
+}
+
+func defaultContainerImportsRoot(containerBundleRoot string) string {
+	cleaned := strings.TrimRight(strings.TrimSpace(containerBundleRoot), "/")
+	if cleaned == "/.sofa" || strings.HasPrefix(cleaned, "/.sofa/") {
+		return sandboxruntime.ContainerROImportsDir
+	}
+	return sandboxruntime.DefaultContainerRoot + "/imports"
 }
 
 // HostToolSpec builds the HostToolSpec exposed to the LLM, stripping any top-level
@@ -484,11 +514,19 @@ func (e *Executor) invokeExternalTool(runtimeState invocationRuntime, binding To
 }
 
 func (e *Executor) relocateProgramArgs(program []string) []string {
-	dirs := sandboxruntime.ContainerCommandDirs{BundleDir: e.bundleDir, ImportsDir: e.importsDir}
 	if e.hostMode {
+		dirs := sandboxruntime.ContainerCommandDirs{BundleDir: e.bundleDir, ImportsDir: e.importsDir}
 		return sandboxruntime.RelocateContainerCommandArgsForHost(program, dirs, e.workspaceDir)
 	}
-	return sandboxruntime.RelocateContainerCommandArgs(program, dirs, e.workspaceDir)
+	return sandboxruntime.RelocateContainerCommandArgsWithTargets(
+		program,
+		sandboxruntime.ContainerCommandDirs{BundleDir: e.bundleDir, ImportsDir: e.importsDir},
+		sandboxruntime.ContainerCommandTargets{
+			BundleRoot:  e.containerBundleRoot,
+			ImportsRoot: e.containerImportsRoot,
+		},
+		e.workspaceDir,
+	)
 }
 
 func (e *Executor) quoteContext() QuoteContext {

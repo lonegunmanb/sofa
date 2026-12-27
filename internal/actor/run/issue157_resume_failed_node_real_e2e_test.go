@@ -285,8 +285,8 @@ func (issue157SandboxEngine) Exec(context.Context, string, string, []string, map
 	return sandboxruntime.ExecResult{}, nil
 }
 
-func (issue157SandboxEngine) StartNodeContainer(_ context.Context, spec sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
-	return sandboxruntime.NodeContainerHandle{
+func (issue157SandboxEngine) StartManagedContainer(_ context.Context, spec sandboxruntime.ManagedContainerSpec) (sandboxruntime.ManagedContainerHandle, error) {
+	return sandboxruntime.ManagedContainerHandle{
 		ContainerName:        spec.ContainerName,
 		SidecarContainerName: "sidecar-" + spec.ContainerName,
 	}, nil
@@ -294,7 +294,7 @@ func (issue157SandboxEngine) StartNodeContainer(_ context.Context, spec sandboxr
 
 func (issue157SandboxEngine) ReapProcesses(context.Context, string) error { return nil }
 
-func (issue157SandboxEngine) StopNodeContainer(context.Context, string) error { return nil }
+func (issue157SandboxEngine) StopManagedContainer(context.Context, string) error { return nil }
 
 func (issue157SandboxEngine) RunGatekeepers(context.Context, sandboxruntime.GatekeeperRunSpec, []workerspec.GatekeeperConfig) (*sandboxruntime.GatekeeperFailure, error) {
 	return nil, nil

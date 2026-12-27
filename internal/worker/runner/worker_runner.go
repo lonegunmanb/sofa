@@ -320,6 +320,7 @@ type qcNegotiationParams struct {
 	SessionStoreDir string
 	ToolIPCDir      string
 	QCReprosDir     string
+	DualRoot        bool
 	HostQC          *hostQCWorkspace
 	RetryPolicy     provider.RetryPolicy
 	HostOS          string
@@ -450,7 +451,7 @@ func filterOpenBlockers(issues []session.QCIssue, wanted map[string]bool) []sess
 }
 
 func formatQCNegotiationReworkPrompt(issues []session.QCIssue) string {
-	return formatQCNegotiationReworkPromptWithReprosRoot(issues, sandboxruntime.ContainerQCReprosDir)
+	return formatQCNegotiationReworkPromptWithReprosRoot(issues, ContainerQCReprosDir)
 }
 
 func formatQCNegotiationReworkPromptWithReprosRoot(issues []session.QCIssue, qcReprosRoot string) string {
@@ -775,8 +776,10 @@ type qcRoundParams struct {
 	QCSkillsRoot string
 	// ToolIPCDir is the host root of the QC role's out-of-band tool result channel.
 	ToolIPCDir string
-	// QCReprosDir is the per-node host directory backing /.sofa/rw/qc-repros for QC-to-Worker repro handoff.
+	// QCReprosDir is the per-node host directory backing /.sofa/qc-repros for QC-to-Worker repro handoff.
 	QCReprosDir string
+	// DualRoot selects the canonical /.sofa/rw/qc-repros path inside a shared dual-root node container.
+	DualRoot bool
 	// Req carries the node execution request so a container-mode QC session can exec into the shared
 	// epoch container and reap its orphans.
 	Req NodeExecutionRequest
@@ -1521,7 +1524,7 @@ func formatGatekeeperFailurePrompt(f *sandboxruntime.GatekeeperFailure) string {
 }
 
 func formatQCRevisePrompt(verdict session.QCVerdict, openIssues []session.QCIssue) string {
-	return formatQCRevisePromptWithReprosRoot(verdict, openIssues, sandboxruntime.ContainerQCReprosDir)
+	return formatQCRevisePromptWithReprosRoot(verdict, openIssues, ContainerQCReprosDir)
 }
 
 func formatQCRevisePromptWithReprosRoot(verdict session.QCVerdict, openIssues []session.QCIssue, qcReprosRoot string) string {
@@ -1561,7 +1564,7 @@ func formatQCRevisePromptWithReprosRoot(verdict session.QCVerdict, openIssues []
 func formatQCReproFilePath(qcReprosRoot, rel string) string {
 	root := strings.TrimSpace(qcReprosRoot)
 	if root == "" {
-		root = sandboxruntime.ContainerQCReprosDir
+		root = ContainerQCReprosDir
 	}
 	return strings.TrimRight(root, `/\`) + "/" + strings.TrimLeft(rel, "/")
 }
@@ -1575,7 +1578,7 @@ func appendQCListIssuesRecoveryHint(prompt string) string {
 }
 
 func formatRecoveredQCPrompt(ledger *session.QCLedger, stripRepairHints bool) string {
-	return formatRecoveredQCPromptWithReprosRoot(ledger, stripRepairHints, sandboxruntime.ContainerQCReprosDir)
+	return formatRecoveredQCPromptWithReprosRoot(ledger, stripRepairHints, ContainerQCReprosDir)
 }
 
 func formatRecoveredQCPromptWithReprosRoot(ledger *session.QCLedger, stripRepairHints bool, qcReprosRoot string) string {
@@ -1606,7 +1609,7 @@ func qcDeltaLineSet(spans *session.UnifiedDiffDeltaSpans) session.DeltaLineSet {
 }
 
 func buildQCPromptForRound(redactor *redact.Redactor, explicit string, p qcRoundParams) string {
-	layout := newPromptPathLayoutWithQCRepros(p.QCSandbox.Runtime, p.WorkspaceDir, p.QCReprosDir)
+	layout := newPromptPathLayoutWithQCRepros(p.QCSandbox.Runtime, p.WorkspaceDir, p.QCReprosDir, p.DualRoot)
 	if p.Frozen {
 		return buildFrozenQCPrompt(p.Round, p.Ledger, layout)
 	}

@@ -1011,7 +1011,11 @@ func (e *PodmanEngine) awaitIsolatedNestingSidecar(
 	if err := tlsBundle.ActivateServerCert(sidecarIP); err != nil {
 		return "", rollback(err)
 	}
-	probeArgs := isolatedSidecarProbeArgs(res.sidecarName)
+	containerRoot, err := NormalizeContainerRoot(layout.ContainerRoot)
+	if err != nil {
+		return "", rollback(err)
+	}
+	probeArgs := isolatedSidecarProbeArgs(res.sidecarName, containerRoot)
 	if _, err := e.pollIsolatedSidecar(ctx, probeCtx, res.sidecarName, "did not become ready",
 		func(pc context.Context) (string, bool, string) {
 			_, stderr, exitCode, probeErr := e.cmdRunner().Run(pc, backend.CLIBin, probeArgs, nil)
@@ -1531,11 +1535,11 @@ func (e *PodmanEngine) preparePodmanGatekeeper(
 		return 0, nil, nil, "", ContainerBackend{}, SessionMountLayout{}, fmt.Errorf("gatekeeper %q timeout %q must be a positive duration", gk.Name, gk.Timeout)
 	}
 	ga := e.gitAdapter()
-	cmd := RelocateContainerCommandArgs(gk.Command, ContainerCommandDirs{
+	cmd := RelocateContainerCommandArgsWithTargets(gk.Command, ContainerCommandDirs{
 		BundleDir:    spec.BundleDir,
 		ImportsDir:   spec.ImportsDir,
 		ArtifactsDir: spec.ArtifactsDir,
-	}, spec.HostWorkspaceDir)
+	}, containerCommandTargetsForRoot("/.sofa"), spec.HostWorkspaceDir)
 	containerName := "sofa-gk-" + uuid.NewString()[:12]
 	backend, err := e.backendForSandbox(spec.Sandbox)
 	if err != nil {
@@ -1557,6 +1561,7 @@ func podmanGatekeeperLayout(
 		ContainerName:     containerName,
 		Detached:          false,
 		ForAgentSession:   false,
+		ContainerRoot:     "/.sofa",
 		WorkingDir:        gk.WorkingDir,
 		HostWorkspaceDir:  spec.HostWorkspaceDir,
 		ReadOnlyWorkspace: false,
@@ -2085,41 +2090,6 @@ func normalizeSlashPath(raw string) string {
 	return cleaned
 }
 
-type roleMountEntry struct {
-	role   string
-	source string
-}
-
-// canConsolidateRoleGroup reports whether all non-empty entries in a role group (at least 2) are
-// direct sibling directories under one shared parent whose basenames equal their role names
-// (work, qc, expert1, expert2). When true, mounting that single parent at the group root preserves
-// every in-container role path while trimming nerdctl/mounts label bytes.
-func canConsolidateRoleGroup(entries []roleMountEntry) (string, bool) {
-	parent := ""
-	count := 0
-	for _, entry := range entries {
-		src := strings.TrimSpace(entry.source)
-		if src == "" {
-			continue
-		}
-		cleaned := filepath.Clean(src)
-		if filepath.Base(cleaned) != entry.role {
-			return "", false
-		}
-		dir := filepath.Dir(cleaned)
-		if dir == "." || dir == cleaned {
-			return "", false
-		}
-		if parent == "" {
-			parent = dir
-		} else if dir != parent {
-			return "", false
-		}
-		count++
-	}
-	return parent, count >= 2
-}
-
 // RoleHarnessInput pairs a node role with the host directory of the verified harness plugin
 // cache that role uses.
 type RoleHarnessInput struct {
@@ -2161,94 +2131,14 @@ func DeduplicateHarnessMounts(roles []RoleHarnessInput) ([]BindMount, map[string
 	return mounts, byRole, nil
 }
 
-// BuildNodeContainerMounts renders the role bind mounts of a shared node container: the work and qc
-// harness/skills/tools/session-store trees are mounted at distinct container paths so the two roles
-// never share state, and the optional expert1/expert2 trees of duo_review arbitration follow the
-// exact same shape when configured. When sibling skills/tools/tool-ipc role directories share a
-// common host parent (<parent>/{work,qc,expert1,expert2}), each group is consolidated into one
-// mount at /.sofa/{skills,tools,tool-ipc} so containerd's 4096-byte nerdctl/mounts label stays
-// within budget across all runtimes including katacontainer.
-func BuildNodeContainerMounts(spec NodeContainerSpec) []BindMount {
-	skillsParent, consolidateSkills := canConsolidateRoleGroup([]roleMountEntry{
-		{NodeWorkRole, spec.WorkSkillsDir},
-		{NodeQCRole, spec.QCSkillsDir},
-		{NodeExpert1Role, spec.Expert1SkillsDir},
-		{NodeExpert2Role, spec.Expert2SkillsDir},
-	})
-	toolsParent, consolidateTools := canConsolidateRoleGroup([]roleMountEntry{
-		{NodeWorkRole, spec.WorkToolsDir},
-		{NodeQCRole, spec.QCToolsDir},
-		{NodeExpert1Role, spec.Expert1ToolsDir},
-		{NodeExpert2Role, spec.Expert2ToolsDir},
-	})
-	ipcParent, consolidateIPC := canConsolidateRoleGroup([]roleMountEntry{
-		{NodeWorkRole, spec.WorkToolIPCDir},
-		{NodeQCRole, spec.QCToolIPCDir},
-		{NodeExpert1Role, spec.Expert1ToolIPCDir},
-		{NodeExpert2Role, spec.Expert2ToolIPCDir},
-	})
-
-	mounts := make([]BindMount, 0, 20)
-	add := func(source, target string, readOnly bool) {
-		if strings.TrimSpace(source) == "" {
-			return
-		}
-		mounts = append(mounts, BindMount{Source: source, Target: target, ReadOnly: readOnly})
+// ManagedContainerLayout renders the SessionMountLayout of one long-lived managed container.
+func ManagedContainerLayout(spec ManagedContainerSpec) (SessionMountLayout, error) {
+	containerRoot, err := NormalizeContainerRoot(spec.ContainerRoot)
+	if err != nil {
+		return SessionMountLayout{}, err
 	}
-
-	add(spec.WorkHarnessDir, "/.sofa/harness/"+NodeWorkRole, true)
-	add(spec.QCHarnessDir, "/.sofa/harness/"+NodeQCRole, true)
-	if consolidateSkills {
-		add(skillsParent, ContainerSkillsDir, true)
-	} else {
-		add(spec.WorkSkillsDir, ContainerSkillsDir+"/"+NodeWorkRole, true)
-		add(spec.QCSkillsDir, ContainerSkillsDir+"/"+NodeQCRole, true)
-	}
-	if consolidateTools {
-		add(toolsParent, ContainerToolsDir, true)
-	} else {
-		add(spec.WorkToolsDir, ContainerToolsDir+"/"+NodeWorkRole, true)
-		add(spec.QCToolsDir, ContainerToolsDir+"/"+NodeQCRole, true)
-	}
-	add(spec.WorkSessionStoreDir, ContainerSessionStoreDir+"/"+NodeWorkRole, false)
-	add(spec.QCSessionStoreDir, ContainerSessionStoreDir+"/"+NodeQCRole, false)
-	if consolidateIPC {
-		add(ipcParent, ContainerToolIPCDir, false)
-	} else {
-		add(spec.WorkToolIPCDir, NodeWorkToolIPCDir, false)
-		add(spec.QCToolIPCDir, NodeQCToolIPCDir, false)
-	}
-
-	add(spec.Expert1HarnessDir, "/.sofa/harness/"+NodeExpert1Role, true)
-	if !consolidateSkills {
-		add(spec.Expert1SkillsDir, ContainerSkillsDir+"/"+NodeExpert1Role, true)
-	}
-	if !consolidateTools {
-		add(spec.Expert1ToolsDir, ContainerToolsDir+"/"+NodeExpert1Role, true)
-	}
-	add(spec.Expert1SessionStoreDir, ContainerSessionStoreDir+"/"+NodeExpert1Role, false)
-	if !consolidateIPC {
-		add(spec.Expert1ToolIPCDir, NodeExpert1ToolIPCDir, false)
-	}
-
-	add(spec.Expert2HarnessDir, "/.sofa/harness/"+NodeExpert2Role, true)
-	if !consolidateSkills {
-		add(spec.Expert2SkillsDir, ContainerSkillsDir+"/"+NodeExpert2Role, true)
-	}
-	if !consolidateTools {
-		add(spec.Expert2ToolsDir, ContainerToolsDir+"/"+NodeExpert2Role, true)
-	}
-	add(spec.Expert2SessionStoreDir, ContainerSessionStoreDir+"/"+NodeExpert2Role, false)
-	if !consolidateIPC {
-		add(spec.Expert2ToolIPCDir, NodeExpert2ToolIPCDir, false)
-	}
-
-	return mounts
-}
-
-// NodeContainerLayout renders the SessionMountLayout of the single long-lived node container.
-func NodeContainerLayout(spec NodeContainerSpec) (SessionMountLayout, error) {
-	if err := validateDualRootDirs(spec.SofaRORootDir, spec.SofaRWRootDir); err != nil {
+	homeDir, err := normalizeHomeDir(spec.HomeDir)
+	if err != nil {
 		return SessionMountLayout{}, err
 	}
 	hostOS := strings.TrimSpace(spec.HostOS)
@@ -2259,95 +2149,11 @@ func NodeContainerLayout(spec NodeContainerSpec) (SessionMountLayout, error) {
 	if entrypoint == "" {
 		entrypoint = "/bin/sh"
 	}
-	// The cross-round go-plugin channel is mandatory: non-Linux hosts and isolated-kernel runtimes
-	// publish the loopback port once for the whole container, every other Linux runtime bind-mounts
-	// a shared socket directory (AF_UNIX cannot cross a Kata virtiofs or gVisor Sentry boundary).
-	publishPort := RequiresTCPPluginTransport(hostOS, spec.Sandbox.Runtime)
-	if publishPort && !spec.PublishPluginPort {
-		return SessionMountLayout{}, fmt.Errorf(
-			"node container on host OS %q with runtime %q must publish the plugin port %d (the go-plugin channel is required)",
-			hostOS, spec.Sandbox.Runtime, ContainerPluginPort)
-	}
-	dualRoot := strings.TrimSpace(spec.SofaRORootDir) != "" && strings.TrimSpace(spec.SofaRWRootDir) != ""
-	if !publishPort && !dualRoot && strings.TrimSpace(spec.PluginSocketDir) == "" {
-		return SessionMountLayout{}, fmt.Errorf(
-			"node container plugin socket directory is required for host OS %q with runtime %q",
-			hostOS, spec.Sandbox.Runtime)
-	}
-	// Validated on both paths so a bogus extra port can never reach the runtime, but only
-	// forwarded when the container publishes ports at all: a linux unix-socket container binds the
-	// shared socket directory, where an extra TCP listener has no meaning.
 	extraPorts, err := normalizeExtraPluginPorts(spec.ExtraPluginPorts)
 	if err != nil {
 		return SessionMountLayout{}, err
 	}
-	if dualRoot {
-		return buildDualRootNodeContainerLayout(spec, hostOS, entrypoint, publishPort, extraPorts)
-	}
-	return buildLegacyNodeContainerLayout(spec, hostOS, entrypoint, publishPort, extraPorts)
-}
-
-// buildLegacyNodeContainerLayout renders the pre-dual-root per-subtree layout.
-func buildLegacyNodeContainerLayout(
-	spec NodeContainerSpec,
-	hostOS, entrypoint string,
-	publishPort bool,
-	extraPorts []int,
-) (SessionMountLayout, error) {
-	layout := SessionMountLayout{
-		Sandbox:              spec.Sandbox,
-		HostOS:               hostOS,
-		ContainerName:        spec.ContainerName,
-		Detached:             true,
-		SharedNodeContainer:  true,
-		PublishPluginPort:    publishPort,
-		ForAgentSession:      publishPort,
-		Entrypoint:           entrypoint,
-		Args:                 []string{"-c", NodeContainerBlockingScript},
-		NestingEnv:           spec.NestingEnv,
-		HostWorkspaceDir:     spec.HostWorkspaceDir,
-		ReadOnlyWorkspace:    false,
-		WritablePaths:        spec.WritablePaths,
-		BundleDir:            spec.BundleDir,
-		ImportsDir:           spec.ImportsDir,
-		ArtifactsDir:         spec.ArtifactsDir,
-		ReadOnlyArtifacts:    false,
-		QCReprosDir:          spec.QCReprosDir,
-		ReadOnlyQCRepros:     false,
-		PreviousEpochDir:     spec.PreviousEpochDir,
-		NestingStorageVolume: spec.NestingStorageVolume,
-		LLMProxySocketPath:   spec.LLMProxySocketPath,
-		LLMProxyToken:        spec.LLMProxyToken,
-		LLMProxyUpstreamHost: spec.LLMProxyUpstreamHost,
-		RoleMounts:           BuildNodeContainerMounts(spec),
-		AllocatedDevices:     spec.AllocatedDevices,
-	}
-	if publishPort {
-		layout.ExtraPluginPorts = extraPorts
-	}
-	// When the port is published the container cannot see the host socket directory, so the mount
-	// is dropped; every other runtime bind-mounts it and creates a fresh unix socket per round.
-	if !publishPort {
-		layout.PluginSocketDir = spec.PluginSocketDir
-	}
-	return layout, nil
-}
-
-// buildDualRootNodeContainerLayout renders the Hybrid 2+K dual-root layout: only /.sofa/ro:ro,
-// /.sofa/rw:rw, and the deduplicated /.sofa/harness/h<i>:ro mounts are added, while the legacy
-// per-subtree host fields stay empty because those trees live inside the two roots.
-func buildDualRootNodeContainerLayout(
-	spec NodeContainerSpec,
-	hostOS, entrypoint string,
-	publishPort bool,
-	extraPorts []int,
-) (SessionMountLayout, error) {
-	roleMounts, _, err := DeduplicateHarnessMounts([]RoleHarnessInput{
-		{Role: NodeWorkRole, HostDir: spec.WorkHarnessDir},
-		{Role: NodeQCRole, HostDir: spec.QCHarnessDir},
-		{Role: NodeExpert1Role, HostDir: spec.Expert1HarnessDir},
-		{Role: NodeExpert2Role, HostDir: spec.Expert2HarnessDir},
-	})
+	roleMounts, err := normalizeManagedRoleMounts(spec.RoleMounts)
 	if err != nil {
 		return SessionMountLayout{}, err
 	}
@@ -2357,15 +2163,15 @@ func buildDualRootNodeContainerLayout(
 		ContainerName:        spec.ContainerName,
 		Detached:             true,
 		SharedNodeContainer:  true,
-		PublishPluginPort:    publishPort,
-		ForAgentSession:      publishPort,
 		Entrypoint:           entrypoint,
-		Args:                 []string{"-c", NodeContainerDualRootBlockingScript},
+		WorkingDir:           spec.WorkingDir,
+		Args:                 []string{"-c", NodeContainerBlockingScript},
 		NestingEnv:           spec.NestingEnv,
 		HostWorkspaceDir:     spec.HostWorkspaceDir,
+		ReadOnlyWorkspace:    spec.ReadOnlyWorkspace,
 		WritablePaths:        spec.WritablePaths,
-		SofaRORootDir:        spec.SofaRORootDir,
-		SofaRWRootDir:        spec.SofaRWRootDir,
+		ContainerRoot:        containerRoot,
+		HomeDir:              homeDir,
 		NestingStorageVolume: spec.NestingStorageVolume,
 		LLMProxySocketPath:   spec.LLMProxySocketPath,
 		LLMProxyToken:        spec.LLMProxyToken,
@@ -2373,29 +2179,45 @@ func buildDualRootNodeContainerLayout(
 		RoleMounts:           roleMounts,
 		AllocatedDevices:     spec.AllocatedDevices,
 	}
+	if err := applyManagedSystemMounts(&layout, spec.SystemMounts, spec.DualRootLayout); err != nil {
+		return SessionMountLayout{}, err
+	}
+	publishPort, err := validateManagedPluginChannel(spec, hostOS)
+	if err != nil {
+		return SessionMountLayout{}, err
+	}
+	layout.PublishPluginPort = publishPort
+	layout.ForAgentSession = publishPort
 	if publishPort {
 		layout.ExtraPluginPorts = extraPorts
+	} else if !layout.isDualRoot() && strings.TrimSpace(spec.PluginSocketDir) != "" {
+		layout.PluginSocketDir = spec.PluginSocketDir
 	}
+	env, err := renderManagedContainerEnv(spec.Env)
+	if err != nil {
+		return SessionMountLayout{}, err
+	}
+	layout.Env = env
 	return layout, nil
 }
 
-// StartNodeContainer starts the single long-lived node container of one (node, epoch) execution.
-// With container nesting enabled it first starts the (at most one) sidecar that owns the shared
-// network namespace and the published plugin port.
-func (e *PodmanEngine) StartNodeContainer(ctx context.Context, spec NodeContainerSpec) (handle NodeContainerHandle, err error) {
+// StartManagedContainer starts one long-lived managed container. With container nesting enabled
+// it first starts the (at most one) sidecar that owns the shared network namespace and the
+// published plugin port.
+func (e *PodmanEngine) StartManagedContainer(ctx context.Context, spec ManagedContainerSpec) (handle ManagedContainerHandle, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	name, layout, backend, err := e.prepareNodeContainer(spec)
+	name, layout, backend, err := e.prepareManagedContainer(spec)
 	if err != nil {
-		return NodeContainerHandle{}, err
+		return ManagedContainerHandle{}, err
 	}
 	unlockPort := lockNerdctlNodeStart(layout, backend)
 	defer unlockPort()
 
 	runArgs, cleanup, err := e.prepareNestingRunArgs(ctx, layout)
 	if err != nil {
-		return NodeContainerHandle{}, fmt.Errorf("prepare node container %q: %w", name, err)
+		return ManagedContainerHandle{}, fmt.Errorf("prepare managed container %q: %w", name, err)
 	}
 	// started records that `run` created the main container; committed records that the caller owns
 	// it. A started-but-uncommitted container must be rolled back through the container engine,
@@ -2409,30 +2231,30 @@ func (e *PodmanEngine) StartNodeContainer(ctx context.Context, spec NodeContaine
 		if committed {
 			return
 		}
-		err = joinNodeContainerRollbackErr(err, e.rollbackNodeContainer(name, started, cleanup))
+		err = joinManagedContainerRollbackErr(err, e.rollbackManagedContainer(name, started, cleanup))
 	}()
 
-	if err := e.runNodeContainer(ctx, name, backend, runArgs); err != nil {
-		return NodeContainerHandle{}, err
+	if err := e.runManagedContainer(ctx, name, backend, runArgs); err != nil {
+		return ManagedContainerHandle{}, err
 	}
 	started = true
-	handle, err = e.populateNodeContainerHandle(ctx, name, layout)
+	handle, err = e.populateManagedContainerHandle(ctx, name, layout)
 	if err != nil {
-		return NodeContainerHandle{}, err
+		return ManagedContainerHandle{}, err
 	}
 	committed = true
 	return handle, nil
 }
 
-func (e *PodmanEngine) prepareNodeContainer(spec NodeContainerSpec) (string, SessionMountLayout, ContainerBackend, error) {
+func (e *PodmanEngine) prepareManagedContainer(spec ManagedContainerSpec) (string, SessionMountLayout, ContainerBackend, error) {
 	name := strings.TrimSpace(spec.ContainerName)
 	if name == "" {
-		return "", SessionMountLayout{}, ContainerBackend{}, errors.New("node container name is required")
+		return "", SessionMountLayout{}, ContainerBackend{}, errors.New("managed container name is required")
 	}
 	if err := spec.Sandbox.Validate(); err != nil {
 		return "", SessionMountLayout{}, ContainerBackend{}, err
 	}
-	layout, err := NodeContainerLayout(spec)
+	layout, err := ManagedContainerLayout(spec)
 	if err != nil {
 		return "", SessionMountLayout{}, ContainerBackend{}, err
 	}
@@ -2455,7 +2277,7 @@ func lockNerdctlNodeStart(layout SessionMountLayout, backend ContainerBackend) f
 	return func() { once.Do(nerdctlPortAllocMu.Unlock) }
 }
 
-func (e *PodmanEngine) runNodeContainer(
+func (e *PodmanEngine) runManagedContainer(
 	ctx context.Context,
 	name string,
 	backend ContainerBackend,
@@ -2466,17 +2288,17 @@ func (e *PodmanEngine) runNodeContainer(
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		return fmt.Errorf("start node container %q: %w (%s)", name, runErr, strings.TrimSpace(stderr))
+		return fmt.Errorf("start managed container %q: %w (%s)", name, runErr, strings.TrimSpace(stderr))
 	}
 	return nil
 }
 
-func (e *PodmanEngine) populateNodeContainerHandle(
+func (e *PodmanEngine) populateManagedContainerHandle(
 	ctx context.Context,
 	name string,
 	layout SessionMountLayout,
-) (NodeContainerHandle, error) {
-	handle := NodeContainerHandle{ContainerName: name}
+) (ManagedContainerHandle, error) {
+	handle := ManagedContainerHandle{ContainerName: name}
 	if res, ok := e.lookupSidecar(name); ok {
 		handle.SidecarContainerName = res.sidecarName
 	}
@@ -2485,25 +2307,25 @@ func (e *PodmanEngine) populateNodeContainerHandle(
 	}
 	addr, err := e.Port(ctx, name, ContainerPluginPort)
 	if err != nil {
-		return NodeContainerHandle{}, err
+		return ManagedContainerHandle{}, err
 	}
 	_, port, err := NormalizePublishedLoopbackAddr(addr)
 	if err != nil {
-		return NodeContainerHandle{}, err
+		return ManagedContainerHandle{}, err
 	}
 	if err := e.claimPluginPort(name, port); err != nil {
-		return NodeContainerHandle{}, err
+		return ManagedContainerHandle{}, err
 	}
 	handle.HostPluginPort = port
-	extraPorts, err := e.nodeContainerExtraPorts(ctx, name, layout.ExtraPluginPorts)
+	extraPorts, err := e.managedContainerExtraPorts(ctx, name, layout.ExtraPluginPorts)
 	if err != nil {
-		return NodeContainerHandle{}, err
+		return ManagedContainerHandle{}, err
 	}
 	handle.ExtraHostPluginPorts = extraPorts
 	return handle, nil
 }
 
-func (e *PodmanEngine) nodeContainerExtraPorts(
+func (e *PodmanEngine) managedContainerExtraPorts(
 	ctx context.Context,
 	name string,
 	containerPorts []int,
@@ -2526,22 +2348,22 @@ func (e *PodmanEngine) nodeContainerExtraPorts(
 	return extraPorts, nil
 }
 
-func (e *PodmanEngine) rollbackNodeContainer(name string, started bool, cleanup func() error) error {
+func (e *PodmanEngine) rollbackManagedContainer(name string, started bool, cleanup func() error) error {
 	var err error
 	if started {
 		cleanupCtx, cancel := e.cleanupContext()
-		err = e.StopNodeContainer(cleanupCtx, name)
+		err = e.StopManagedContainer(cleanupCtx, name)
 		cancel()
 	} else {
 		err = cleanup()
 	}
 	if err != nil {
-		return fmt.Errorf("roll back node container %q: %w", name, err)
+		return fmt.Errorf("roll back managed container %q: %w", name, err)
 	}
 	return nil
 }
 
-func joinNodeContainerRollbackErr(err, rollbackErr error) error {
+func joinManagedContainerRollbackErr(err, rollbackErr error) error {
 	if rollbackErr == nil {
 		return err
 	}
@@ -2551,16 +2373,16 @@ func joinNodeContainerRollbackErr(err, rollbackErr error) error {
 	return errors.Join(err, rollbackErr)
 }
 
-// StopNodeContainer removes the node container together with its nesting sidecar and temporary
-// volumes. Stopping an absent *named* container is not an error, so teardown is safe to retry; a
-// blank target is rejected because it can only be a caller bug.
-func (e *PodmanEngine) StopNodeContainer(ctx context.Context, containerName string) error {
+// StopManagedContainer removes the managed container together with its nesting sidecar and
+// temporary volumes. Stopping an absent *named* container is not an error, so teardown is safe to
+// retry; a blank target is rejected because it can only be a caller bug.
+func (e *PodmanEngine) StopManagedContainer(ctx context.Context, containerName string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	name := strings.TrimSpace(containerName)
 	if name == "" {
-		return errors.New("node container name is required to stop")
+		return errors.New("managed container name is required to stop")
 	}
 	return e.RemoveContainer(ctx, name)
 }
