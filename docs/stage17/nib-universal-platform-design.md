@@ -1,6 +1,6 @@
 # Stage 17 总体设计：`nib` 通用长任务调度平台、宿主托管沙箱与多负载统一控制台
 
-> **文档角色**：Stage 17（`279a`–`298`，4 个 Track 共 29 个微切片）的架构、协议与边界唯一真源。
+> **文档角色**：Stage 17（`279a`–`298b`，4 个 Track 共 49 个微切片）的架构、协议与边界唯一真源。
 > **适用范围**：`nib/` 全栈（`model`、`actor/{task,registry,gen}`、`contracts/`、`server`、`client`、`blob`、`checkpoint`、`spec`、`specgen`、`sandbox`、`session`、`worker`、`proto/nib/executor/v1`、`pkg/nibexecutor/v1`、`web/`、`webui/`）、`contracts/actors/` 形式化规约，以及 `sofa` 适配侧（`internal/session`、`internal/checkpoint`、`internal/spec`、`internal/worker/runner`、`cmd/sofa-executor`、`internal/server`）。
 > **核心目标**：彻底剥离 `nib/` 中残余的 `sofa` 领域知识（`work`/`qc`/`arbitrator`/`gatekeeper`/`merge`/`trap`），将 `nib` 演进为可独立拆仓（`github.com/lonegunmanb/nib`）的**通用有状态长任务调度平台**，以零领域硬编码承载 `sofa`、`r42`、`nerv` 以及类 Kubernetes `Job` / `Deployment` 工作负载，并提供插件 Schema 驱动的统一 Web GUI。
 
@@ -69,7 +69,7 @@
 
 ---
 
-## 2. Track A：存量 `sofa` 领域残留清零清单（`279a`–`285`）
+## 2. Track A：存量 `sofa` 领域残留清零清单（`279a`–`285e`）
 
 经对仓库逐文件源码核验与真实非测试行数（LOC）测量，当前 `nib/` 生产代码中仍残留以下 `sofa` 领域耦合，在 Track A 分 16 个独立微切片（`279a`–`285e`）彻底清零并保持 `sofa` 端到端零回归：
 
@@ -94,7 +94,7 @@
 
 ---
 
-## 3. Track B：宿主托管通用 Sandbox 原语与内置 `sandbox.container` 执行器（`286`–`288`）
+## 3. Track B：宿主托管通用 Sandbox 原语与内置 `sandbox.container` 执行器（`286a`–`288c`）
 
 ### 3.1 为什么 Sandbox 必须由 `nib worker` 宿主托管（而非插件直连容器引擎）
 
@@ -125,8 +125,8 @@ Worker 节点是 `nib` 管理的共享虚拟机池（混部 `sofa`、`r42`、`ne
 ### 3.3 `nib/proto/nib/executor/v1/executor.proto` v2 契约与包路径收口
 
 1. **规范包路径与协议版本协商**：
-   - 唯一规范 Go 生成包为 **`github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1`**（`cmd/sofa-executor/main.go:37` 现有的重复导入 `.../pkg/nibexecutor/v1` 在 Slice `288` 一并切齐并删除冗余包装）；
-   - `protocol_version` 升级至 **`2`**（`nib/worker/executor/process` 握手优先尝试 `v2`，在 Slice `285`–`288` 过渡期内兼容 `v1` 握手但拒绝 `Interact`/`Sandbox` RPC，Slice `288` 切流完成后 `sofa-executor` 全面升至 `v2`）。
+   - 唯一规范 Go 生成包为 **`github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1`**（`cmd/sofa-executor/main.go:37` 现有的重复导入 `.../pkg/nibexecutor/v1` 在 Slice `288a` 一并切齐并删除冗余包装）；
+   - `protocol_version` 升级至 **`2`**（`nib/worker/executor/process` 握手优先尝试 `v2`，在 Slice `285b`–`288a` 过渡期内兼容 `v1` 握手但拒绝 `Interact`/`Sandbox` RPC，Slice `288a` 切流完成后 `sofa-executor` 全面升至 `v2`）。
 2. **`ExecutorPlugin` 服务契约（新增 `Interact`、`HandshakeResponse.schemas`、`StatusReport`；移除 `RegisterSession`）**：
    ```protobuf
    service ExecutorPlugin {
@@ -249,7 +249,7 @@ type ReadinessProbe struct {
 
 ---
 
-## 4. Track C：通用长任务控制面原语与形式化边界（`289`–`293`）
+## 4. Track C：通用长任务控制面原语与形式化边界（`289a`–`293c`）
 
 ### 4.1 `TaskSpec` 与 `TaskActor` 扩展（`RequeueOnWorkerLoss` + `Ready`）
 
@@ -282,7 +282,8 @@ type ReadinessProbe struct {
 
   type RunRef struct {
       RunID       string `json:"run_id"`
-      Service     string `json:"service"`
+      Service     string `json:"service,omitempty"`
+      RunKind     string `json:"run_kind,omitempty"`
       DisplayName string `json:"display_name,omitempty"`
   }
 
@@ -355,9 +356,10 @@ type ReadinessProbe struct {
 
 ### 4.4 外部控制器可靠游标事件日志（`EventJournal`）与 `WSHub` 解耦
 
-- **零 SQLite 外部依赖**：`go.mod` 不引入 CGo 或 SQLite；实现纯 Go `EventJournalStore` 接口，提供两套与既有 `DecisionStore` / `MCPEventJournalActor` 一致的后端：
-  1. `FileEventJournalStore`（`--dev`/单机默认）：本地追加写 JSONL + 内存索引，支持进程重启完整恢复；
-  2. `DaprEventJournalStore`（分布式模式）：基于 Dapr StateStore / 专用有界日志 Actor 持久化。
+- **零 SQLite 外部依赖**：`go.mod` 不引入 CGo 或 SQLite；实现纯 Go `EventJournalStore` 接口，提供三套与既有 `DecisionStore` / `MCPEventJournalActor` 一致的后端：
+  1. `MemoryEventJournalStore`（进程内单测与默认内存回落）：线程安全环形/有界内存实现；
+  2. `FileEventJournalStore`（`--dev`/单机默认）：本地追加写 JSONL + 内存索引，支持进程重启完整恢复；
+  3. `DaprEventJournalStore`（分布式模式）：基于 Dapr StateStore 乐观并发 ETag 持久化。
 - **持久化事件来源与幂等去重**：
   - 在 `TaskDomain` 增设 `PendingJournalEvents` 持久化 Outbox（受 `MaxPendingOutboxEvents` 上限保护，零 `TaskCtrl`/TLA+ 改动）：将 `task.status_changed`、`task.readiness_changed`、`task.decision_requested` 与 `task.terminal` 随业务状态在 `SaveAtomic` 中原子持久化，并由 `afterCommit` + `RetryReminder` 锁外按序排空；`ProcessRegistryActor` 复用既有 `s.workerEventsTopic()`（`sofa.worker.events` / `nib.worker.events`）事件入库（`worker.task_started` 标记 `AdminOnly: true`）；高频日志流继续走 `WSHub` 不进 Journal；
   - `EventJournalStore.Append` 强制按 **`EventID` 幂等去重**，确保 Outbox 重试投递绝不会分配重复 `Cursor`。
@@ -367,7 +369,7 @@ type ReadinessProbe struct {
 
 ---
 
-## 5. Track D：统一 `nib` GUI —— `Run` 分组、插件 Schema 注册表与通用前端（`294`–`298`）
+## 5. Track D：统一 `nib` GUI —— `Run` 分组、插件 Schema 注册表与通用前端（`294a`–`298b`）
 
 ### 5.1 轻量 `Run` 分组与混合拓扑 API
 
@@ -395,9 +397,9 @@ type ReadinessProbe struct {
 
 ---
 
-## 6. Stage 17 全量切片路线图与 SWU 量化预算总表（`279a`–`298`）
+## 6. Stage 17 全量切片路线图与 SWU 量化预算总表（`279a`–`298b`，共 49 片）
 
-严格遵循 `.agents/skills/slice-sizing/SKILL.md`（`L ∈ {0, 1, 3, 6}` 离散档位，每片 `SWU <= 12`，单文件行子能力 `<= 2`，禁止 `*.go` 通配，TLA+ 模型切片与 HTTP/UI 切片彻底解耦；Track A–C 共 37 片均已获独立审查 `VERDICT: APPROVED`，Track D 待续）：
+严格遵循 `.agents/skills/slice-sizing/SKILL.md`（`L ∈ {0, 1, 3, 6}` 离散档位，每片 `SWU <= 12`，单文件行子能力 `<= 2`，禁止 `*.go` 通配，TLA+ 模型切片与 HTTP/UI 切片彻底解耦；Track A–D 全部 **49 片**均已获独立审查 `VERDICT: APPROVED`）：
 
 | 切片 | Track | 唯一目标摘要 | C | B | L | S | G | SWU | 前置依赖 |
 | :---: | :---: | :--- | :-: | :-: | :-: | :-: | :-: | :-: | :---: |
@@ -415,20 +417,20 @@ type ReadinessProbe struct {
 | **`285a`** | A | `nib/worker` 去 `SofaTaskAdapter`/`PutMarker`/`qc_verdict_summary` 并迁出 `nib/checkpoint/gatekeeper.go` | 3 | 2 | 3 | 2 | 0 | **10** | `281a`, `281b` |
 | **`285b`** | A | 增量新增 `ExecutorPlugin.Interact` v2 协议、`v2->v1` 降级与 `nib/worker` `/interact_task` | 3 | 2 | 1 | 2 | 2 | **10** | `285a` |
 | **`285c`** | A | `nib/server` 与 `nib/client` 流式 `POST /api/v1/tasks/{task_id}/interact`（Dapr HTTP 流） | 3 | 2 | 1 | 2 | 0 | **8** | `285b` |
-| **`285d`** | A | `sofa` Sidecar 迁回 `internal/worker/runner`、`embeddedTempRootExecutor` 透传与 Stage-11 `Interact` 桥接 | 3 | 2 | 3 | 2 | 0 | **11** | `285c` |
-| **`285e`** | A | 彻底删除 `RegisterSession`、`nib/worker/sidecar*.go`、`sessions.go` 并完成 Track A 零命中验收 | 2 | 2 | 3 | 2 | 2 | **11** | `285d` |
-| **`286a`** | B | 宿主托管 Sandbox SPI 契约与 `RuntimeService` 4-RPC 原语（Proto + Go SDK + UDS 桥接） | 3 | 2 | 1 | 1 | 2 | **9** | `284`, `285e` |
-| **`286b`** | B | `nib/sandbox/runtime` 通用托管容器与受控 DinD Sidecar 能力扩展 | 3 | 2 | 3 | 1 | 0 | **9** | `286a` |
-| **`286c`** | B | Worker `SandboxPolicy`、`scratch_dir` 牢笼与跨平台路径安全校验 | 2 | 1 | 1 | 3 | 0 | **7** | `286b` |
-| **`286d`** | B | `TaskSandboxManager` 实现、E-Stop 清理绑定与 `nib/worker` 双模式接线 | 3 | 2 | 3 | 3 | 0 | **11** | `286c` |
-| **`287`** | B | 官方内置 `sandbox.container` 执行器（`oneshot`/`service`、Readiness 探针与产物安全边界） | 3 | 2 | 1 | 3 | 0 | **9** | `286d` |
-| **`288a`** | B | `cmd/sofa-executor` 切流至 `nib/pkg/nibexecutor/v1` 权威 Proto 与 `Interact` 旁路协议 | 2 | 2 | 3 | 1 | 2 | **10** | `285e`, `286a` |
-| **`288b`** | B | `sofa` `WorkerRunner` 切流至宿主托管 `SandboxManager` 原语 | 3 | 2 | 3 | 2 | 2 | **12** | `286d`, `288a` |
-| **`288c`** | B | `sofa` `SessionLauncher` 与进程执行路径切流至宿主托管 Sandbox 并清除遗留直调路径 | 3 | 2 | 3 | 1 | 2 | **11** | `288b` |
+| **`285d`** | A | `sofa` Sidecar 迁回 `internal/worker/runner`、`embeddedTempRootExecutor` 透传与 Stage-11 `Interact` 桥接 | 3 | 2 | 3 | 3 | 0 | **11** | `285c` |
+| **`285e`** | A | 彻底删除 `RegisterSession`、`nib/worker/sidecar*.go`、`sessions.go` 并完成 Track A 零命中验收 | 2 | 3 | 3 | 1 | 2 | **11** | `285d` |
+| **`286a`** | B | 宿主托管 Sandbox SPI 契约与 `RuntimeService` 7-RPC 原语（Proto + Go SDK + UDS 桥接） | 2 | 2 | 1 | 2 | 2 | **9** | `285e` |
+| **`286b`** | B | `nib/sandbox/runtime` 通用托管容器与受控 DinD Sidecar 能力扩展 | 3 | 1 | 3 | 2 | 0 | **9** | `283a`, `283b`, `286a` |
+| **`286c`** | B | Worker `SandboxPolicy`、`scratch_dir` 牢笼与跨平台路径安全校验 | 3 | 1 | 1 | 2 | 0 | **7** | `286a`, `286b` |
+| **`286d`** | B | `TaskSandboxManager` 实现、E-Stop 清理绑定与 `nib/worker` 双模式接线 | 3 | 2 | 3 | 3 | 0 | **11** | `286a`, `286b`, `286c` |
+| **`287`** | B | 官方内置 `sandbox.container` 执行器（`oneshot`/`service`、Readiness 探针与产物安全边界） | 3 | 2 | 1 | 3 | 0 | **9** | `286a`, `286c`, `286d` |
+| **`288a`** | B | `cmd/sofa-executor` 切流至 `nib/pkg/nibexecutor/v1` 权威 Proto 与 `Interact` 旁路协议 | 3 | 2 | 1 | 2 | 2 | **10** | `285e`, `286a` |
+| **`288b`** | B | `sofa` `WorkerRunner` 切流至宿主托管 `SandboxManager` 原语 | 4 | 2 | 3 | 3 | 0 | **12** | `283b`, `284`, `286d`, `288a` |
+| **`288c`** | B | `sofa` `SessionLauncher` 与进程执行路径切流至宿主托管 Sandbox 并清除遗留直调路径 | 3 | 2 | 3 | 3 | 0 | **11** | `285d`, `286d`, `288a`, `288b` |
 | **`289a`** | C | `TaskSpec`/`TaskActor` `RequeueOnWorkerLoss`、`ReportReadiness` 与 TLA+ 形式化证明 | 3 | 2 | 3 | 2 | 2 | **12** | `285e` |
-| **`289b`** | C | `RuntimeService.ReportStatus`、`AssignedTask.LastAttemptReason` 与 Worker/Container 执行器打通 | 3 | 2 | 3 | 1 | 2 | **11** | `287`, `289a` |
-| **`290a`** | C | `TaskSpec.DependsOn`、`TaskActor` `WAITING_DEPS` 状态机与 TLA+ 形式化证明 | 3 | 2 | 3 | 1 | 2 | **11** | `289a` |
-| **`290b`** | C | `DependencyGate` 纯状态图引擎、`nib/contracts/depgate` TLA+ 与手写 Dapr Actor 运行时 | 3 | 2 | 0 | 3 | 2 | **10** | `290a` |
+| **`289b`** | C | `ExecuteEvent.status_report (StatusReport)`、`AssignedTask.LastAttemptReason` 与 Worker/Container 执行器打通 | 2 | 2 | 3 | 2 | 2 | **11** | `287`, `288a`, `289a` |
+| **`290a`** | C | `TaskSpec.DependsOn`、`TaskActor` `WAITING_DEPS` 状态机与 TLA+ 形式化证明 | 2 | 2 | 3 | 2 | 2 | **11** | `289a` |
+| **`290b`** | C | `DependencyGate` 纯状态图引擎、`nib/contracts/depgate` TLA+ 与手写 Dapr Actor 运行时 | 3 | 1 | 1 | 3 | 2 | **10** | `290a` |
 | **`290c`** | C | `POST /api/v1/tasks:batch` 批量提交、Subscribe-Before-Snapshot 接线与 `nib/client.SubmitTasks` | 3 | 2 | 3 | 2 | 0 | **10** | `290a`, `290b` |
 | **`291a`** | C | Namespace 级多主体鉴权与 Task/Interact/Batch/Decision 端点及 WS 握手隔离 | 3 | 2 | 3 | 2 | 0 | **10** | `281b`, `285c`, `290c` |
 | **`291b`** | C | 跨 Namespace 读视图与实时流隔离（`Workers` 脱敏、`WSHub` 三态过滤与 `TaskEvents` 归属核验） | 3 | 2 | 3 | 2 | 0 | **10** | `290c`, `291a` |
@@ -438,20 +440,27 @@ type ReadinessProbe struct {
 | **`293a`** | C | 纯 Go 零 SQLite `EventJournalStore` 存储引擎（`Memory` / `File` JSONL / `Dapr` ETag） | 3 | 1 | 0 | 3 | 0 | **7** | `291a`, `291b` |
 | **`293b`** | C | `GET /api/v1/events`（JSON/SSE/Origin 防护）、双 WS 协议头、`nib/client` 事件 SDK 与服务端 CLI 接线 | 3 | 2 | 3 | 2 | 0 | **10** | `285c`, `291a`, `291b`, `293a` |
 | **`293c`** | C | `TaskActor` 防崩溃持久化日志 Outbox 与 `ProcessRegistry` 生命周期事件入库 | 2 | 2 | 3 | 2 | 0 | **9** | `281b`, `289a`, `290c`, `291b`, `293a`, `293b` |
-| **`294`** | D | 轻量 `Run` 分组存储与混合拓扑导出 API（`POST/GET /api/v1/runs` + `/topology`） | 3 | 2 | 1 | 2 | 0 | **8** | `290c`, `291a` |
-| **`295`** | D | 插件 `TaskTypeSchema` 注册表（`Handshake` 自动发现 + `PUT /api/v1/schemas`）与 `nib.task.stage` 聚合 | 3 | 2 | 1 | 2 | 0 | **8** | `285e`, `294` |
-| **`296`** | D | 领域无关 `nib` WebUI 工程骨架（`nib/web` + `nib/webui`）与 `RunsView` / `CatalogView` / `WorkersView` | 3 | 2 | 0 | 2 | 0 | **7** | `294`, `295` |
-| **`297`** | D | `nib` WebUI `RunDetailView` 通用 DAG 画布与 `TaskInspectorDrawer`（Schema/Payload、阶段日志、交互控件） | 3 | 2 | 0 | 3 | 0 | **8** | `296` |
-| **`298`** | D | Stage 17 四类负载全栈 E2E、`nib/contracts` 迁移与独立 `github.com/lonegunmanb/nib` 拆仓总门禁 | 3 | 2 | 1 | 2 | 2 | **10** | `287`, `288c`, `292b`, `293c`, `297` |
+| **`294a`** | D | `TaskSpec.Run`/`TaskKind`/`DisplayName`/`ParentTaskIDs` 与零 SQLite `RunStore` 三后端 | 3 | 1 | 1 | 2 | 0 | **7** | `290a`, `293a` |
+| **`294b`** | D | `POST/GET /api/v1/runs`、混合拓扑 `/topology`、隐式建组与 `nib/client` SDK | 3 | 2 | 3 | 2 | 0 | **10** | `290c`, `291a`, `293b`, `294a` |
+| **`295a`** | D | `ExecutorSchema` DTO、Draft 2020-12 校验与三后端 `SchemaStore` | 3 | 1 | 0 | 2 | 0 | **6** | `293a`, `294a` |
+| **`295b`** | D | `PUT /api/v1/schemas/{service}/{executor}`、`GET /api/v1/catalog`、`nib/client` 与 CLI 接线 | 3 | 2 | 1 | 2 | 0 | **8** | `291a`, `291b`, `294b`, `295a` |
+| **`295c`** | D | `nib.task.stage` 防幽灵只读阶段聚合器（`TaskStageAggregator`）与 `/topology` 快照接线 | 2 | 1 | 1 | 2 | 0 | **6** | `294b`, `295a` |
+| **`295d`** | D | `HandshakeResponse.schemas` 自动发现、`sandbox.container` 内置 Schema 与 Worker 同步 | 3 | 2 | 3 | 1 | 2 | **11** | `287`, `289b`, `292b`, `295b` |
+| **`296a`** | D | `nib/webui` 嵌入式 SPA 安全挂载、独立构建脚本与 `nib/web` 骨架及认证 REST/SSE/WS SDK | 4 | 2 | 1 | 3 | 0 | **10** | `285c`, `289a`, `290a`, `291a`, `291b`, `293b`, `294b`, `295b`, `295c` |
+| **`296b`** | D | `nib` WebUI 全局多服务视图（`RunsView` / `CatalogView` + `JsonSchemaViewer` / `WorkersView`） | 4 | 1 | 0 | 3 | 0 | **8** | `281b`, `291b`, `294b`, `295a`, `295b`, `296a` |
+| **`297a`** | D | `nib` WebUI `RunDetailView` 确定性防环混合 DAG 画布与 `?task=` 双向深度链接 | 3 | 1 | 0 | 3 | 0 | **7** | `294a`, `294b`, `295a`, `295b`, `295c`, `296a`, `296b` |
+| **`297b`** | D | `nib` WebUI `TaskInspectorDrawer`（阶段时间线、Schema/Payload、分阶段日志、决策表单与 `Interact`） | 5 | 1 | 0 | 3 | 0 | **9** | `285c`, `289a`, `291b`, `294b`, `295a`, `295c`, `296a`, `296b`, `297a` |
+| **`298a`** | D | `nib` 所属 7 组形式化规约迁入 `nib/contracts/*`、`.golangci.yml` 对齐与 TLA+ 证明锁刷新 | 2 | 1 | 3 | 1 | 2 | **9** | `282`, `289a`, `290a`, `290b` |
+| **`298b`** | D | Stage 17 四类负载全栈 E2E、AST 领域残留零命中门禁与独立 `github.com/lonegunmanb/nib` 拆仓烟测 | 3 | 2 | 0 | 3 | 2 | **10** | `280c`, `287`, `288c`, `290c`, `291b`, `291c`, `292b`, `293c`, `294b`, `295d`, `296a`, `296b`, `297a`, `297b`, `298a` |
 
 ---
 
 ## 7. 独立仓库拆库检查表（`github.com/lonegunmanb/nib` 就绪门禁）
 
-Slice `298` 必须自动化验证以下全部条件，确保后续拆仓为**零代码修改的纯目录迁出**：
+Slice `298a` 与 `298b` 必须自动化验证以下全部条件，确保后续拆仓为**零代码修改的纯目录迁出**：
 1. **`nibboundary` 零违规**：`go run ./cmd/nibboundary ./nib/...` 全绿（零 `sofa/{internal,cmd,tools,pkg}` 与 HCL/DAG 导入）；
-2. **形式化规约内聚**：将 `nib` 自身的核心规约（`task_spec.go`、`registry_spec.go`、`task_registry_compose.go`、`task_worker_compose.go`、`controller_task_compose.go`）迁入 `nib/contracts/` 与 `nib/contracts/{turngate,workerstate,depgate}` 并列，由 `scripts/verify-tla.sh` 统一扫描（`sofa` 专属 `merge_spec.go`、`run_intervention_git_spec.go` 等保留在 `contracts/actors/`）；
-3. **领域残留 grep 零命中门禁**：`nib/` 生产代码审计禁止出现 `qc`、`arbitrator`、`duo_review`、`gatekeeper`、`merge_actor`、`trap_poll`、`SofaTaskAdapter`（显式白名单仅允许 `nib/brand.DefaultSofa()`、`SecretScopeGitCredHelper` 兼容常量、`X-Sofa-Sha256` / `sofa.v1` 兼容别名及带 `// compat:` 标记的反序列化兼容字段）；
+2. **形式化规约内聚**：将 `nib` 自身拥有的全部 7 组形式化规约（`task_spec.go`、`registry_spec.go`、`claim_gc_spec.go`、`dispatcher_registry_spec.go`、`task_registry_compose.go`、`task_worker_compose.go`、`controller_task_compose.go` + `controller_participant.go`）迁入 `nib/contracts/*` 与 `nib/contracts/{turngate,workerstate,depgate}` 并列，由 `scripts/verify-tla.sh` / `verify-tla.ps1` 统一扫描（`sofa` 专属 `merge_spec.go`、`merge_registry_compose.go`、`merge_claim_timing_spec.go`、`operator_run_global_spec.go`、`publication_spec.go`、`run_intervention_git_spec.go` 保留在 `contracts/actors/`）；
+3. **AST 级领域残留零命中与冻结兼容白名单门禁**：`tests/arch/stage17_nib_purity_test.go` 基于 `go/parser` + `go/ast` 扫描 `nib/` 非测试生产 Go 代码标识符与字符串字面量，禁止出现词/驼峰边界 `qc`（含 `qc_*`/`QCLedger`/`QCRepros`/`IsQC`/`QCHandoff`/`qc_verdict`）、`arbitrator`、`duo_review`、`gatekeeper`、`merge_actor`、`trap_poll`、`SofaTaskAdapter`，并将既有过渡 `sofa` 兼容项严格锁死在 `298b` 冻结白名单内（`nib/brand`、`SecretScopeGitCredHelper`、`X-Sofa-Sha256`、`sofa.v1`/`sofa.bearer.`、`sofa.worker.events`/`sofa.actor.*`、`/pubsub/sofa-*`、`nib/daprhost/components.go`、`nib/tlcrunner/runner.go`、`nib/harness/{lock,installer}`、`nib/specgen`/`nib/contracts`/`*.gen.go` 指令、`github.com/lonegunmanb/sofa/nib` 及 `// compat:` 行）；**`nib/web/src/` 实行零白名单，严禁出现任何 `sofa` 字面量**；
 4. **纯度与质量门禁**：`go run ./cmd/hookspurity ./internal/... ./nib/...` 与 `go run ./scripts/check-go-quality.go` 全绿；
-5. **独立模块编译与测试烟测**：在临时目录生成仅包含 `nib/` 的独立 `go.mod`（`module github.com/lonegunmanb/nib`），执行全包 `go test -race ./...` 与 `npm --prefix nib/web test` 全绿；
-6. **全量 TLA+ 锁刷新**：`bash scripts/verify-tla.sh` 全绿且 `verification/tla/generated/proofs.lock.json` 处于最新一致状态。
+5. **独立模块离线拆仓与测试烟测**：运行 `go run ./scripts/verify-nib-standalone.go`，在临时目录生成独立 `module github.com/lonegunmanb/nib`（`GOPROXY=off`、`replace ./sdk/go` 并剔除全部 HCL/Git/sofa 依赖），验证 `go list -deps` 零违规、主模块与 `sdk/go` 全包 `go test -race ./...`、`npm --prefix web run typecheck && test` 及独立 `go run ./scripts/build-webui.go` 全绿；
+6. **全量 TLA+ 锁刷新**：`bash scripts/verify-tla.sh --ci`（Windows 等价 `./scripts/verify-tla.ps1`）全绿且 `verification/tla/generated/proofs.lock.json` 处于最新一致状态。
