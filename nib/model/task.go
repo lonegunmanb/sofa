@@ -299,15 +299,28 @@ func isASCIIAlpha(b byte) bool {
 
 // TaskSpec is the opaque, secret-reference-only task submitted to nib.
 type TaskSpec struct {
-	TaskID     string          `json:"task_id"`
-	Owner      OwnerRef        `json:"owner"`
-	Executor   string          `json:"executor"`
-	Generation uint64          `json:"generation"`
-	Priority   int32           `json:"priority"`
-	Resources  ResourceRequest `json:"resources"`
-	Payload    json.RawMessage `json:"payload"`
-	Inputs     []ArtifactRef   `json:"inputs,omitempty"`
-	SecretRefs []SecretRef     `json:"secret_refs,omitempty"`
+	TaskID              string          `json:"task_id"`
+	Owner               OwnerRef        `json:"owner"`
+	Executor            string          `json:"executor"`
+	Generation          uint64          `json:"generation"`
+	Priority            int32           `json:"priority"`
+	Resources           ResourceRequest `json:"resources"`
+	Payload             json.RawMessage `json:"payload"`
+	Inputs              []ArtifactRef   `json:"inputs,omitempty"`
+	SecretRefs          []SecretRef     `json:"secret_refs,omitempty"`
+	RequeueOnWorkerLoss *bool           `json:"requeue_on_worker_loss,omitempty"`
+}
+
+const (
+	TerminationReasonWorkerLost = "WORKER_LOST"
+	AttemptReasonWorkerLost     = "WORKER_LOST"
+	AttemptReasonEvacuated      = "EVACUATED"
+)
+
+// EffectiveRequeueOnWorkerLoss reports whether a started attempt can be replayed.
+func (t TaskSpec) EffectiveRequeueOnWorkerLoss() bool {
+	// Pending implementation in the next worker. Retain the legacy default.
+	return true
 }
 
 // Validate checks the identity, executor, payload, resources, inputs, and secret
