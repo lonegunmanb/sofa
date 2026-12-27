@@ -298,14 +298,16 @@ func TestIssue100_SingleTruncationRecoversInSession(t *testing.T) {
 	opener := &issue100Opener{sessions: []*issue100Session{sess}}
 	var events []runtime.Event
 
-	res, err := RunWorkPhase(ctx, WorkSessionConfig{
-		Opener:      opener,
-		Prompt:      "continue the fix",
-		Hooks:       &issue100Hooks{},
-		SessionRole: "work",
-		Round:       1,
-		Model:       "issue100-model",
-		OnEvent:     func(ev runtime.Event) { events = append(events, ev) },
+	res, err := RunGenericPhase(ctx, GenericPhaseConfig{
+		EnableRecovery:     true,
+		BuildProtocolTools: genericRecoveryTestTools,
+		Opener:             opener,
+		Prompt:             "continue the fix",
+		Hooks:              &issue100Hooks{},
+		SessionRole:        "work",
+		Round:              1,
+		Model:              "issue100-model",
+		OnEvent:            func(ev runtime.Event) { events = append(events, ev) },
 	})
 
 	require.NoError(t, err)
@@ -342,11 +344,13 @@ func TestIssue100_ConsecutiveTruncationBoundSurfacesOriginalError(t *testing.T) 
 	opener := &issue100Opener{sessions: []*issue100Session{sess}}
 	var events []runtime.Event
 
-	_, err := RunWorkPhase(ctx, WorkSessionConfig{
-		Opener:  opener,
-		Prompt:  "keep truncating",
-		Hooks:   &issue100Hooks{},
-		OnEvent: func(ev runtime.Event) { events = append(events, ev) },
+	_, err := RunGenericPhase(ctx, GenericPhaseConfig{
+		EnableRecovery:     true,
+		BuildProtocolTools: genericRecoveryTestTools,
+		Opener:             opener,
+		Prompt:             "keep truncating",
+		Hooks:              &issue100Hooks{},
+		OnEvent:            func(ev runtime.Event) { events = append(events, ev) },
 	})
 
 	require.Error(t, err)
@@ -387,7 +391,9 @@ func TestIssue100_PerPhaseTruncationBoundStopsAtEight(t *testing.T) {
 	opener := &issue100Opener{sessions: []*issue100Session{sess}}
 	var events []runtime.Event
 
-	_, err := RunWorkPhase(ctx, WorkSessionConfig{
+	_, err := RunGenericPhase(ctx, GenericPhaseConfig{
+		EnableRecovery:      true,
+		BuildProtocolTools:  genericRecoveryTestTools,
 		Opener:              opener,
 		Prompt:              "alternate truncation and empty turns",
 		Hooks:               &issue100Hooks{},
@@ -469,10 +475,12 @@ func TestIssue100_NudgeMergesDeferredInterjections(t *testing.T) {
 	}
 	opener := &issue100Opener{sessions: []*issue100Session{sess}}
 
-	res, err := RunWorkPhase(ctx, WorkSessionConfig{
-		Opener: opener,
-		Prompt: "task with deferred message",
-		Hooks:  hooks,
+	res, err := RunGenericPhase(ctx, GenericPhaseConfig{
+		EnableRecovery:     true,
+		BuildProtocolTools: genericRecoveryTestTools,
+		Opener:             opener,
+		Prompt:             "task with deferred message",
+		Hooks:              hooks,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, OutcomeSucceeded, res.Outcome.Status)

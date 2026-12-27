@@ -139,8 +139,8 @@ func TestTurnGateRegression_92ToolDriftAndSubagentLeak(t *testing.T) {
 			Kind: runtime.EventSubagentStarted, SubagentName: "sub-1",
 		})
 
-		_, handlers := WorkProtocolTools(gate, WorkProtocolOptions{})
-		out, err := handlers[ToolSofaCompleteWork](ctx, runtime.ToolInvocation{
+		_, invoke := NewCompleteTool(ToolSofaCompleteWork, "", gate, nil)
+		out, err := invoke(ctx, runtime.ToolInvocation{
 			ToolCallID: "complete", ToolName: ToolSofaCompleteWork,
 			ArgumentsJSON: []byte(`{"summary":"done"}`),
 		})
@@ -158,7 +158,7 @@ func TestTurnGateRegression_92ToolDriftAndSubagentLeak(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 0, gate.ActiveToolCalls())
 
-		after, err := handlers[ToolSofaCompleteWork](ctx, runtime.ToolInvocation{
+		after, err := invoke(ctx, runtime.ToolInvocation{
 			ToolCallID: "complete-after", ToolName: ToolSofaCompleteWork,
 			ArgumentsJSON: []byte(`{"summary":"done"}`),
 		})
@@ -437,8 +437,8 @@ func TestTurnGateRegression_97PrecheckBrokenChainCrossPipelineAndHandoff(t *test
 		})
 		require.Equal(t, 1, gate.ActiveToolCalls())
 
-		_, handlers := WorkProtocolTools(gate, WorkProtocolOptions{})
-		out, err := handlers[ToolSofaCompleteWork](ctx, runtime.ToolInvocation{
+		_, invoke := NewCompleteTool(ToolSofaCompleteWork, "", gate, nil)
+		out, err := invoke(ctx, runtime.ToolInvocation{
 			ToolCallID: "complete-live", ToolName: ToolSofaCompleteWork,
 			ArgumentsJSON: []byte(`{"summary":"premature"}`),
 		})
@@ -498,8 +498,8 @@ func TestTurnGateRegression_97PrecheckBrokenChainCrossPipelineAndHandoff(t *test
 
 		gate.ObserveSessionEvent(gate.SessionGeneration(), runtime.Event{Kind: runtime.EventModelStepStarted})
 		gate.ObserveSessionEvent(gate.SessionGeneration(), handoffPressureEvent(164000, 200000, 0.82))
-		_, handlers := WorkProtocolTools(gate, WorkProtocolOptions{})
-		out, err := handlers[ToolSofaCheckpoint](ctx, runtime.ToolInvocation{
+		_, invoke := NewCheckpointTool(ToolSofaCheckpoint, "", gate, nil)
+		out, err := invoke(ctx, runtime.ToolInvocation{
 			ToolCallID: "checkpoint-97", ToolName: ToolSofaCheckpoint,
 			ArgumentsJSON: []byte(`{"completed":["saved orphan flush"],"next_steps":["continue in fresh session"]}`),
 		})

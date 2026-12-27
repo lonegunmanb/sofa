@@ -165,8 +165,7 @@ func TestGateController_PostCommitStall93ShellCallsBlockedAndWarned(t *testing.T
 	require.Equal(t, "sha1", gates.readDedup.Digest())
 	runWriteToolViaGates(t, gates, probe, "write-progress", "sha2")
 
-	_, handlers := WorkProtocolTools(gates, WorkProtocolOptions{HasCustomTerminate: true})
-	checkpoint := handlers[ToolSofaCheckpoint]
+	_, checkpoint := NewCheckpointTool(ToolSofaCheckpoint, "", gates, nil)
 	require.NotNil(t, checkpoint)
 	payload := invokeWatchdogCheckpoint(t, checkpoint, "ckpt-progress")
 	assert.Equal(t, 0, watchdogCount(t, payload))
