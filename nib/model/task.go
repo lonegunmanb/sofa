@@ -22,6 +22,7 @@ import (
 const (
 	SecretScopeLLMProxy      = "llm_proxy"
 	SecretScopeGitCredHelper = "git_cred_helper" //nolint:gosec // G101: secret scope identifier, not a credential
+	SecretScopeHostHelper    = "host_helper"     //nolint:gosec // G101: secret scope identifier, not a credential
 	SecretScopeHarnessEnv    = "harness_env"
 	SecretScopeRedactOnly    = "redact_only"
 
@@ -150,7 +151,7 @@ func validateSecretRefSource(source string) error {
 
 func validateSecretRefScope(scope string) error {
 	switch scope {
-	case SecretScopeLLMProxy, SecretScopeGitCredHelper, SecretScopeHarnessEnv, SecretScopeRedactOnly:
+	case SecretScopeLLMProxy, SecretScopeGitCredHelper, SecretScopeHostHelper, SecretScopeHarnessEnv, SecretScopeRedactOnly:
 		return nil
 	case "":
 		return fmt.Errorf("secret ref scope is required")

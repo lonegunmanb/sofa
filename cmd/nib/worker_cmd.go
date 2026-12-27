@@ -28,14 +28,17 @@ import (
 	"github.com/lonegunmanb/sofa/nib/worker"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
 	processexecutor "github.com/lonegunmanb/sofa/nib/worker/executor/process"
+	"github.com/lonegunmanb/sofa/nib/worker/secrets"
 	githosthelper "github.com/lonegunmanb/sofa/pkg/hosthelper/git"
 )
 
 const (
-	envWorkerTaints          = "SOFA_WORKER_TAINTS"
-	envWorkerExecutorPlugins = "SOFA_WORKER_EXECUTOR_PLUGINS"
-	defaultExecutorHandshake = 5 * time.Second
-	executorCloseTimeout     = 5 * time.Second
+	envWorkerTaints                  = "SOFA_WORKER_TAINTS"
+	envWorkerExecutorPlugins         = "SOFA_WORKER_EXECUTOR_PLUGINS"
+	envWorkerSecretAllowedNamespaces = "NIB_SECRET_ALLOWED_NAMESPACES"
+	envWorkerSecretSharedSources     = "NIB_SECRET_SHARED_SOURCES"
+	defaultExecutorHandshake         = 5 * time.Second
+	executorCloseTimeout             = 5 * time.Second
 )
 
 type workerConfig struct {
@@ -64,17 +67,21 @@ type workerConfig struct {
 	redisHost         string
 	redisPassword     string
 	redisTLS          bool
+	secretAllowed     []string
+	secretShared      []string
 	blob              blobFlags
 }
 
 type workerPrepared struct {
-	stateDir         string
-	nameResolutionDB string
-	processID        string
-	appID            string
-	taints           []string
-	capacity         worker.Capacity
-	blobStore        blob.Store
+	stateDir                string
+	nameResolutionDB        string
+	processID               string
+	appID                   string
+	taints                  []string
+	secretAllowedNamespaces []string
+	secretSharedSources     []string
+	capacity                worker.Capacity
+	blobStore               blob.Store
 }
 
 func newWorkerCommand() *cobra.Command {
@@ -114,6 +121,10 @@ func newWorkerCommand() *cobra.Command {
 	cmd.Flags().StringVar(&cfg.redisHost, "redis-host", envDefault("NIB_REDIS_HOST"), "Redis host:port for cluster pubsub.redis (env: NIB_REDIS_HOST; empty keeps pubsub.in-memory)")
 	cmd.Flags().StringVar(&cfg.redisPassword, "redis-password", envDefault("NIB_REDIS_PASSWORD"), "Redis password for cluster pubsub.redis (env: NIB_REDIS_PASSWORD)")
 	cmd.Flags().BoolVar(&cfg.redisTLS, "redis-tls", false, "enable TLS for cluster pubsub.redis")
+	cmd.Flags().StringArrayVar(&cfg.secretAllowed, "secret-allowed-namespaces", nil,
+		"allowed Owner.Namespace values for host secret resolution (repeatable or comma-separated; env: NIB_SECRET_ALLOWED_NAMESPACES)")
+	cmd.Flags().StringArrayVar(&cfg.secretShared, "secret-shared-sources", nil,
+		"host secret source names shared across namespaces (repeatable or comma-separated; env: NIB_SECRET_SHARED_SOURCES)")
 	bindBlobFlags(cmd, &cfg.blob)
 	return cmd
 }
@@ -136,6 +147,14 @@ func prepareWorker(ctx context.Context, cmd *cobra.Command, cfg workerConfig) (*
 		return nil, err
 	}
 	taints, err := resolveWorkerTaints(cfg.taintFlags, cmd.Flags().Changed("taint"))
+	if err != nil {
+		return nil, err
+	}
+	allowedNamespaces, err := resolveWorkerSecretAllowedNamespaces(cfg.secretAllowed, cmd.Flags().Changed("secret-allowed-namespaces"))
+	if err != nil {
+		return nil, err
+	}
+	sharedSources, err := resolveWorkerSecretSharedSources(cfg.secretShared, cmd.Flags().Changed("secret-shared-sources"))
 	if err != nil {
 		return nil, err
 	}
@@ -173,13 +192,15 @@ func prepareWorker(ctx context.Context, cmd *cobra.Command, cfg workerConfig) (*
 		appID = "nib-worker-" + processID
 	}
 	return &workerPrepared{
-		stateDir:         stateDir,
-		nameResolutionDB: resolveNameResolutionDB(cfg.nameResolutionDB, stateDir),
-		processID:        processID,
-		appID:            appID,
-		taints:           taints,
-		capacity:         capacity,
-		blobStore:        blobStore,
+		stateDir:                stateDir,
+		nameResolutionDB:        resolveNameResolutionDB(cfg.nameResolutionDB, stateDir),
+		processID:               processID,
+		appID:                   appID,
+		taints:                  taints,
+		secretAllowedNamespaces: allowedNamespaces,
+		secretSharedSources:     sharedSources,
+		capacity:                capacity,
+		blobStore:               blobStore,
 	}, nil
 }
 
@@ -213,6 +234,90 @@ func parseWorkerTaints(values []string, source string) ([]string, error) {
 		return nil, fmt.Errorf("%s: %w", source, err)
 	}
 	return normalized, nil
+}
+
+func resolveWorkerSecretAllowedNamespaces(flagValues []string, flagChanged bool) ([]string, error) {
+	if flagChanged {
+		if len(flagValues) == 0 {
+			return nil, errors.New("--secret-allowed-namespaces requires at least one namespace")
+		}
+		return parseSecretAllowedNamespaces(flagValues, "--secret-allowed-namespaces")
+	}
+	raw, ok := lookupWorkerSecretAllowedNamespacesEnv()
+	if !ok || strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	return parseSecretAllowedNamespaces([]string{raw}, envWorkerSecretAllowedNamespaces)
+}
+
+func parseSecretAllowedNamespaces(values []string, source string) ([]string, error) {
+	namespaces := make([]string, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		for _, part := range strings.Split(value, ",") {
+			namespace := strings.TrimSpace(part)
+			if namespace == "" {
+				return nil, fmt.Errorf("%s contains an empty namespace", source)
+			}
+			if _, duplicate := seen[namespace]; duplicate {
+				continue
+			}
+			seen[namespace] = struct{}{}
+			namespaces = append(namespaces, namespace)
+		}
+	}
+	if len(namespaces) == 0 {
+		return nil, fmt.Errorf("%s requires at least one namespace", source)
+	}
+	return namespaces, nil
+}
+
+func resolveWorkerSecretSharedSources(flagValues []string, flagChanged bool) ([]string, error) {
+	if flagChanged {
+		if len(flagValues) == 0 {
+			return nil, errors.New("--secret-shared-sources requires at least one source name")
+		}
+		return parseSecretSharedSources(flagValues, "--secret-shared-sources")
+	}
+	raw, ok := lookupWorkerSecretSharedSourcesEnv()
+	if !ok || strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	return parseSecretSharedSources([]string{raw}, envWorkerSecretSharedSources)
+}
+
+func parseSecretSharedSources(values []string, source string) ([]string, error) {
+	sources := make([]string, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		for _, part := range strings.Split(value, ",") {
+			token := strings.TrimSpace(part)
+			if token == "" {
+				return nil, fmt.Errorf("%s contains an empty secret source", source)
+			}
+			ref := model.SecretRef{Name: "shared", Source: token, Scope: model.SecretScopeRedactOnly}
+			if err := ref.Validate(); err != nil {
+				return nil, fmt.Errorf("%s: %w", source, err)
+			}
+			if _, duplicate := seen[token]; duplicate {
+				continue
+			}
+			seen[token] = struct{}{}
+			sources = append(sources, token)
+		}
+	}
+	if len(sources) == 0 {
+		return nil, fmt.Errorf("%s requires at least one secret source", source)
+	}
+	return sources, nil
+}
+
+func lookupWorkerSecretAllowedNamespacesEnv() (string, bool) {
+	return os.LookupEnv(envWorkerSecretAllowedNamespaces)
+}
+
+func lookupWorkerSecretSharedSourcesEnv() (string, bool) {
+	return os.LookupEnv(envWorkerSecretSharedSources)
 }
 
 func buildWorkerCapacity(cfg workerConfig, info sysinfo.HostInfo, opts sysinfo.ReserveOptions, probeErr error) (worker.Capacity, error) {
@@ -367,18 +472,32 @@ func newTaskWorker(
 		Tasks:             worker.DaprTaskClient{ClientProvider: provider},
 		ShutdownPublisher: worker.DaprShutdownPublisher{ClientProvider: provider},
 		BlobStore:         prep.blobStore,
-		HostHelpers: map[string]worker.HostHelperRegistration{
-			githosthelper.HelperName: {
-				Scopes: []string{model.SecretScopeGitCredHelper},
-				Helper: githosthelper.New(),
-			},
-		},
+		SecretResolver:    newWorkerSecretResolver(prep),
+		HostHelpers:       workerHostHelpers(),
 	})
 	if err != nil {
 		closeWorkerExecutors(executors)
 		return nil, err
 	}
 	return w, nil
+}
+
+func newWorkerSecretResolver(prep *workerPrepared) secrets.SecretResolver {
+	return secrets.NewHostResolver(secrets.HostResolverOptions{
+		Authorizer: secrets.NewNamespacePolicy(secrets.PolicyConfig{
+			AllowedNamespaces: prep.secretAllowedNamespaces,
+			SharedSources:     prep.secretSharedSources,
+		}),
+	})
+}
+
+func workerHostHelpers() map[string]worker.HostHelperRegistration {
+	return map[string]worker.HostHelperRegistration{
+		githosthelper.HelperName: {
+			Scopes: []string{model.SecretScopeGitCredHelper, model.SecretScopeHostHelper},
+			Helper: githosthelper.New(),
+		},
+	}
 }
 
 func buildWorkerExecutors(

@@ -282,6 +282,97 @@ func TestNamespacePolicySharedSourcesAndPrefixNormalization(t *testing.T) {
 	require.ErrorIs(t, err, secrets.ErrOwnerUnauthorized)
 }
 
+func TestHostResolverResolvesHostHelperScopeAndRedacts(t *testing.T) {
+	t.Parallel()
+
+	const (
+		hostHelperSecret = "host-helper-secret-0123456789"
+		auditSecret      = "audit-redact-9876543210"
+	)
+	require.Equal(t, model.SecretScopeHostHelper, secrets.ScopeHostHelper)
+	require.True(t, secrets.IsKnownScope(secrets.ScopeHostHelper))
+
+	resolver := secrets.NewHostResolver(secrets.HostResolverOptions{
+		LookupEnv: envLookup(map[string]string{
+			"SOFA_HOST_HELPER_TOKEN": hostHelperSecret,
+			"SOFA_AUDIT_TOKEN":       auditSecret,
+		}),
+	})
+	resolved, err := resolver.Resolve(context.Background(),
+		model.OwnerRef{Namespace: "sofa", Kind: "sofa.node", ID: "run-host-helper"},
+		[]model.SecretRef{
+			{Name: "host", Source: "SOFA_HOST_HELPER_TOKEN", Scope: model.SecretScopeHostHelper},
+			{Name: "audit", Source: "SOFA_AUDIT_TOKEN", Scope: model.SecretScopeRedactOnly},
+		},
+	)
+	require.NoError(t, err)
+	require.NotNil(t, resolved)
+
+	assert.Equal(t, map[string]string{"host": hostHelperSecret}, resolved.ValuesForScope(secrets.ScopeHostHelper))
+	assert.Nil(t, resolved.ValuesForScope(secrets.ScopeRedactOnly), "redact_only values must never be exposed")
+	assert.Nil(t, resolved.ValuesForScope("host_helper_admin"), "unknown scopes must never expose values")
+
+	redactionValues := resolved.RedactionValues()
+	assert.Contains(t, redactionValues, hostHelperSecret)
+	assert.Contains(t, redactionValues, auditSecret)
+
+	scrubbed := resolved.Scrub("host=" + hostHelperSecret + " audit=" + auditSecret)
+	assert.NotContains(t, scrubbed, hostHelperSecret)
+	assert.NotContains(t, scrubbed, auditSecret)
+	assert.Equal(t, 2, strings.Count(scrubbed, redact.Placeholder))
+
+	strict := resolved.ScrubStrict("host=" + hostHelperSecret + " audit=" + auditSecret)
+	assert.NotContains(t, strict, hostHelperSecret)
+	assert.NotContains(t, strict, auditSecret)
+	assert.Equal(t, 2, strings.Count(strict, redact.Placeholder))
+}
+
+func TestNamespacePolicyHostHelperBlocksCrossNamespaceAndAllowsSharedSources(t *testing.T) {
+	t.Parallel()
+
+	const (
+		sofaSecret   = "sofa-helper-secret-0123456789"
+		otherSecret  = "other-helper-secret-0123456789"
+		sharedSecret = "shared-helper-secret-0123456789"
+	)
+	policy := secrets.NewNamespacePolicy(secrets.PolicyConfig{
+		AllowedNamespaces: []string{"sofa"},
+		SharedSources:     []string{"SHARED_HELPER_TOKEN"},
+	})
+	resolver := secrets.NewHostResolver(secrets.HostResolverOptions{
+		LookupEnv: envLookup(map[string]string{
+			"SOFA_HELPER_TOKEN":   sofaSecret,
+			"OTHER_HELPER_TOKEN":  otherSecret,
+			"SHARED_HELPER_TOKEN": sharedSecret,
+		}),
+		Authorizer: policy,
+	})
+	sofaOwner := model.OwnerRef{Namespace: "sofa", Kind: "sofa.node", ID: "run-1"}
+	otherOwner := model.OwnerRef{Namespace: "other", Kind: "other.unit", ID: "run-2"}
+
+	resolved, err := resolver.Resolve(context.Background(), sofaOwner, []model.SecretRef{
+		{Name: "own", Source: "SOFA_HELPER_TOKEN", Scope: model.SecretScopeHostHelper},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"own": sofaSecret}, resolved.ValuesForScope(secrets.ScopeHostHelper))
+
+	_, err = resolver.Resolve(context.Background(), sofaOwner, []model.SecretRef{
+		{Name: "other", Source: "OTHER_HELPER_TOKEN", Scope: model.SecretScopeHostHelper},
+	})
+	require.ErrorIs(t, err, secrets.ErrOwnerUnauthorized)
+
+	resolved, err = resolver.Resolve(context.Background(), sofaOwner, []model.SecretRef{
+		{Name: "shared", Source: "SHARED_HELPER_TOKEN", Scope: model.SecretScopeHostHelper},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"shared": sharedSecret}, resolved.ValuesForScope(secrets.ScopeHostHelper))
+
+	_, err = resolver.Resolve(context.Background(), otherOwner, []model.SecretRef{
+		{Name: "shared", Source: "SHARED_HELPER_TOKEN", Scope: model.SecretScopeHostHelper},
+	})
+	require.ErrorIs(t, err, secrets.ErrOwnerUnauthorized, "shared sources must not bypass AllowedNamespaces")
+}
+
 func TestResolvedSecretsScrubsSecretSplitAcross8KiBBoundary(t *testing.T) {
 	t.Parallel()
 

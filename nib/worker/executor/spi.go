@@ -24,6 +24,7 @@ type TaskExecutor interface {
 const (
 	SecretScopeLLMProxy      = model.SecretScopeLLMProxy
 	SecretScopeGitCredHelper = model.SecretScopeGitCredHelper
+	SecretScopeHostHelper    = model.SecretScopeHostHelper
 	SecretScopeHarnessEnv    = model.SecretScopeHarnessEnv
 	SecretScopeRedactOnly    = model.SecretScopeRedactOnly
 )

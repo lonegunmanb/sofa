@@ -262,3 +262,142 @@ func errorText(err error) string {
 	}
 	return err.Error()
 }
+
+func hostHelperResolverFor(source, secret string) secrets.SecretResolver {
+	return secrets.NewHostResolver(secrets.HostResolverOptions{
+		LookupEnv: func(key string) (string, bool) {
+			if key == source {
+				return secret, true
+			}
+			return "", false
+		},
+	})
+}
+
+func hostHelperRequestWithScope(source, scope string) StartTaskReq {
+	req := hostHelperStartRequest()
+	req.Spec.SecretRefs = []model.SecretRef{{
+		Name:   "helper",
+		Source: source,
+		Scope:  scope,
+	}}
+	return req
+}
+
+func TestHostHelperAcceptsHostHelperScope(t *testing.T) {
+	const (
+		rawSecret  = "host-helper-secret-0123456789"
+		helperName = "opaque-helper"
+		source     = "SOFA_HOST_HELPER_TOKEN"
+	)
+	require.Equal(t, model.SecretScopeHostHelper, executor.SecretScopeHostHelper)
+	helper := &recordingHostHelper{}
+	executed := make(chan error, 1)
+	exec := testExec(func(ctx context.Context, _ executor.AssignedTask, rt executor.Runtime) (executor.Outcome, error) {
+		execErr := func() error {
+			helperRuntime, ok := rt.(executor.HostHelperRuntime)
+			if !ok {
+				return errors.New("runtime does not expose host helper capability")
+			}
+			result, err := helperRuntime.PrepareHostHelper(ctx, executor.HostHelperRequest{
+				Helper:      helperName,
+				SecretName:  "helper",
+				SecretScope: model.SecretScopeHostHelper,
+			})
+			if err != nil {
+				return err
+			}
+			if strings.Contains(strings.Join(result.Env, "\n"), rawSecret) {
+				return errors.New("raw secret leaked into helper environment")
+			}
+			return nil
+		}()
+		executed <- execErr
+		if execErr != nil {
+			return executor.Outcome{}, execErr
+		}
+		return executor.Outcome{Status: model.TaskStatusSucceeded}, nil
+	})
+	w, tasks := newHostHelperTestWorker(t, hostHelperResolverFor(source, rawSecret), map[string]HostHelperRegistration{
+		helperName: {Scopes: []string{model.SecretScopeGitCredHelper, model.SecretScopeHostHelper}, Helper: helper},
+	}, exec)
+
+	rec := postJSON(t, w.Handler(), "/start_task", hostHelperRequestWithScope(source, model.SecretScopeHostHelper))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	select {
+	case err := <-executed:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("executor did not finish host helper call")
+	}
+	require.Eventually(t, func() bool {
+		return w.ActiveTasks() == 0 && tasks.completeCount() == 1
+	}, 3*time.Second, 10*time.Millisecond)
+	assert.Equal(t, 1, helper.callCount())
+	assert.Equal(t, []string{rawSecret}, helper.secretValues())
+}
+
+func TestHostHelperRejectsScopeMismatch(t *testing.T) {
+	const helperName = "opaque-helper"
+	cases := []struct {
+		name         string
+		registration []string
+		requestScope string
+		taskRefScope string
+		source       string
+	}{
+		{
+			name:         "host_helper request on git-only registration",
+			registration: []string{model.SecretScopeGitCredHelper},
+			requestScope: model.SecretScopeHostHelper,
+			taskRefScope: model.SecretScopeHostHelper,
+			source:       "SOFA_HOST_HELPER_TOKEN",
+		},
+		{
+			name:         "git_cred_helper request on host-only registration",
+			registration: []string{model.SecretScopeHostHelper},
+			requestScope: model.SecretScopeGitCredHelper,
+			taskRefScope: model.SecretScopeGitCredHelper,
+			source:       "SOFA_GIT_TOKEN",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			helper := &recordingHostHelper{}
+			executed := make(chan error, 1)
+			exec := testExec(func(ctx context.Context, _ executor.AssignedTask, rt executor.Runtime) (executor.Outcome, error) {
+				execErr := func() error {
+					helperRuntime, ok := rt.(executor.HostHelperRuntime)
+					if !ok {
+						return errors.New("runtime does not expose host helper capability")
+					}
+					_, err := helperRuntime.PrepareHostHelper(ctx, executor.HostHelperRequest{
+						Helper: helperName, SecretName: "helper", SecretScope: tc.requestScope,
+					})
+					if err == nil || !strings.Contains(err.Error(), "not authorized") {
+						return errors.New("unexpected error: " + errorText(err))
+					}
+					return nil
+				}()
+				executed <- execErr
+				if execErr != nil {
+					return executor.Outcome{}, execErr
+				}
+				return executor.Outcome{Status: model.TaskStatusSucceeded}, nil
+			})
+			w, _ := newHostHelperTestWorker(t, hostHelperResolverFor(tc.source, "host-only-secret"), map[string]HostHelperRegistration{
+				helperName: {Scopes: tc.registration, Helper: helper},
+			}, exec)
+
+			rec := postJSON(t, w.Handler(), "/start_task", hostHelperRequestWithScope(tc.source, tc.taskRefScope))
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			select {
+			case err := <-executed:
+				require.NoError(t, err)
+			case <-time.After(2 * time.Second):
+				t.Fatal("executor did not finish host helper mismatch check")
+			}
+			assert.Equal(t, 0, helper.callCount())
+		})
+	}
+}

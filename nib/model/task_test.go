@@ -270,6 +270,33 @@ func TestTaskSpecValidateRejectsUnknownSecretScope(t *testing.T) {
 	require.Error(t, spec.Validate())
 }
 
+func TestSecretRefValidateAcceptsHostHelperScopeAndKeepsSourceRules(t *testing.T) {
+	require.Equal(t, "host_helper", model.SecretScopeHostHelper)
+	require.Equal(t, "git_cred_helper", model.SecretScopeGitCredHelper)
+
+	ref := model.SecretRef{Name: "host", Source: "SOFA_HOST_HELPER_TOKEN", Scope: model.SecretScopeHostHelper}
+	require.NoError(t, ref.Validate())
+	require.NoError(t, model.SecretRef{
+		Name: "git", Source: "SOFA_GIT_TOKEN", Scope: model.SecretScopeGitCredHelper,
+	}.Validate())
+
+	invalidSource := ref
+	invalidSource.Source = "sofa/host-helper"
+	require.Error(t, invalidSource.Validate(), "host_helper must not relax source charset validation")
+
+	lowercaseSource := ref
+	lowercaseSource.Source = "sofa_host_helper_token"
+	require.Error(t, lowercaseSource.Validate())
+
+	invalidScope := ref
+	invalidScope.Scope = "host_helper_admin"
+	require.Error(t, invalidScope.Validate())
+
+	spec := validTaskSpec()
+	spec.SecretRefs[0] = ref
+	require.NoError(t, spec.Validate())
+}
+
 func TestTaskStatusClosedEnum(t *testing.T) {
 	statuses := []model.TaskStatus{
 		model.TaskStatusQueued,

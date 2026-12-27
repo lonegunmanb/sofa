@@ -24,6 +24,7 @@ import (
 const (
 	ScopeLLMProxy      = model.SecretScopeLLMProxy
 	ScopeGitCredHelper = model.SecretScopeGitCredHelper
+	ScopeHostHelper    = model.SecretScopeHostHelper
 	ScopeHarnessEnv    = model.SecretScopeHarnessEnv
 	ScopeRedactOnly    = model.SecretScopeRedactOnly
 
@@ -177,7 +178,7 @@ func (p *NamespacePolicy) sourceAllowed(namespace, source string) bool {
 // IsKnownScope reports whether scope is one of the closed authorized scopes.
 func IsKnownScope(scope string) bool {
 	switch scope {
-	case ScopeLLMProxy, ScopeGitCredHelper, ScopeHarnessEnv, ScopeRedactOnly:
+	case ScopeLLMProxy, ScopeGitCredHelper, ScopeHostHelper, ScopeHarnessEnv, ScopeRedactOnly:
 		return true
 	default:
 		return false
@@ -349,7 +350,7 @@ func newResolvedSecrets(entries []resolvedEntry, values []string) *ResolvedSecre
 // ValuesForScope returns copies of secrets authorized for one consumer scope.
 // redact_only and unknown scopes never expose values.
 func (r *ResolvedSecrets) ValuesForScope(scope string) map[string]string {
-	if r == nil || (scope != ScopeLLMProxy && scope != ScopeGitCredHelper && scope != ScopeHarnessEnv) {
+	if r == nil || (scope != ScopeLLMProxy && scope != ScopeGitCredHelper && scope != ScopeHostHelper && scope != ScopeHarnessEnv) {
 		return nil
 	}
 	r.mu.RLock()
