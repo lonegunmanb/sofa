@@ -99,7 +99,6 @@ func issue178PauseMerge(t *testing.T, state protocol.MergeTrackState) {
 		require.True(t, ctrl.atCall.ForcePause)
 		require.Equal(t, StatusSucceeded, ctrl.atCall.Nodes[issue178Worker].Status)
 		require.Equal(t, state, ctrl.atCall.Nodes[issue178Merge].MergeCandidates[issue178Worker].State)
-		t.Skip("PENDING_IMPL: immediate pause with only merge candidates commits PAUSED before cancellation")
 	}
 	assert.Equal(t, RunStatusPaused, ctrl.atCall.Status)
 	assert.Equal(t, RunStatusPaused, resp.Status)
@@ -168,7 +167,6 @@ func issue178PauseGit(t *testing.T, immediate, retry bool) {
 				require.Equal(t, RunStatusFailed, after.Status, "late Git error overwrote PAUSED")
 			}
 		}
-		t.Skip("PENDING_IMPL: pause settles with bounded revision and fences the outstanding Git result across restart")
 	}
 	require.Equal(t, RunStatusPaused, last.Status)
 	assert.Equal(t, RunStatusPaused, first.Status, "pause must settle by the first reminder")
@@ -209,7 +207,6 @@ func issue178PauseGitAtReturn(t *testing.T) {
 			require.Equal(t, result.ResolvedSHA, after.Nodes[issue178Worker].CommitSHA)
 			require.Equal(t, append(wakes, "git_task_done"), relay.wakeReasons())
 		}
-		t.Skip("PENDING_IMPL: immediate pause parks the run and fences the replacement result before any reminder")
 	}
 	assert.Equal(t, RunStatusPaused, resp.Status)
 	issue178AssertFencedGit(t, late, paused, after, wakes, relay)
@@ -235,7 +232,6 @@ func issue178PauseGitRetryError(t *testing.T) {
 		require.Nil(t, after.Nodes[issue178Worker].PendingGitOp)
 		require.True(t, after.Nodes[issue178Worker].WorkPromotionPending)
 		require.Equal(t, append(wakes, "work_promotion_retry"), relay.wakeReasons())
-		t.Skip("PENDING_IMPL: a replacement read timing out after pause must not queue another retry")
 	}
 	assert.Equal(t, RunStatusPaused, resp.Status)
 	issue178AssertFencedGit(t, late, paused, after, wakes, relay)

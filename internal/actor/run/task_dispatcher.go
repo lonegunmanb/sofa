@@ -1182,6 +1182,11 @@ func (a *RunActor) loadGitTaskTargetLocked(ctx context.Context, req *GitTaskResu
 		(isTerminalRunStatus(st.Status) && !hasPendingForceAccept(st)) {
 		return st, nil, PendingGitOpRecord{}, stale(st.Status), nil
 	}
+	// A parked run never accepts an out-of-turn Git answer: pause fences every outstanding
+	// suspension, and a late callback must stay inert until an explicit resume re-queues it.
+	if st.Status == RunStatusPaused && !hasPendingForceAccept(st) {
+		return st, nil, PendingGitOpRecord{}, stale(st.Status), nil
+	}
 	rec := st.Nodes[req.NodeAddr]
 	if rec == nil || rec.PendingGitOp == nil {
 		return st, nil, PendingGitOpRecord{}, stale(st.Status), nil
