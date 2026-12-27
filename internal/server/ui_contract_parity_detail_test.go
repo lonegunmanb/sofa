@@ -174,15 +174,17 @@ func uiStartCheckpointWorker(t *testing.T, h *uiContractHarness, exec *uiCheckpo
 	t.Helper()
 	builtin := nibexecutor.NewBuiltinExecutor()
 	require.NoError(t, builtin.Register("test.checkpoint", exec))
-	worker, err := nibworker.NewTaskWorker(nibworker.Options{
+	workerOpts := nibworker.Options{
 		ProcessID: "proc-1", AppID: "app-1", Executors: builtin,
 		Capacity: nibworker.Capacity{
 			MaxConcurrency: 1, Arch: "amd64", TotalMilliCPU: 4000,
 			AllocatableMilliCPU: 4000, TotalMemoryBytes: 8 << 30, AllocatableMemoryBytes: 8 << 30,
 		},
 		Registry: uiWorkerRegistry{}, Tasks: tasks, BlobStore: h.local,
-		SofaTaskAdapter: true, Clock: func() time.Time { return h.fixed },
-	})
+		Clock: func() time.Time { return h.fixed },
+	}
+	runner.ApplySofaWorkerOptions(&workerOpts, nil)
+	worker, err := nibworker.NewTaskWorker(workerOpts)
 	require.NoError(t, err)
 	return worker
 }

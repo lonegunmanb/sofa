@@ -491,7 +491,7 @@ func (a *RunActor) forceSucceedGatekeeperVerified(ctx context.Context, blobKey s
 	if a.opts.BlobStore == nil || strings.TrimSpace(blobKey) == "" || seq == 0 || sha == "" {
 		return false
 	}
-	reader, _, err := a.opts.BlobStore.Get(ctx, nibcheckpoint.GatekeeperMarkerKey(blobKey), "")
+	reader, _, err := a.opts.BlobStore.Get(ctx, checkpoint.GatekeeperMarkerKey(blobKey), "")
 	if err != nil {
 		return false
 	}
@@ -500,7 +500,7 @@ func (a *RunActor) forceSucceedGatekeeperVerified(ctx context.Context, blobKey s
 	if readErr != nil {
 		return false
 	}
-	return nibcheckpoint.GatekeeperVerificationMatches(data, seq, sha)
+	return checkpoint.GatekeeperVerificationMatches(data, seq, sha)
 }
 
 func (a *RunActor) prepareForceSucceedNode(

@@ -14,9 +14,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
-	nibcheckpoint "github.com/lonegunmanb/sofa/nib/checkpoint"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/lonegunmanb/sofa/nib/model"
@@ -211,13 +211,13 @@ func TestIssue158RealForceSucceedFailedNodePromotesCheckpointToDownstream(t *tes
 
 	// The real worker must have created the gatekeeper verification marker itself; the test must not
 	// forge gatekeeper evidence.
-	markerKey := nibcheckpoint.GatekeeperMarkerKey(snap1.CheckpointBlobKey)
+	markerKey := checkpoint.GatekeeperMarkerKey(snap1.CheckpointBlobKey)
 	rc, _, getErr := h.blobStore.Get(h.ctx, markerKey, "")
 	require.NoError(t, getErr, "worker must persist a gatekeeper marker for its verified checkpoint")
 	rawMarker, readErr := io.ReadAll(rc)
 	require.NoError(t, rc.Close())
 	require.NoError(t, readErr)
-	marker, ok := nibcheckpoint.DecodeGatekeeperVerification(rawMarker)
+	marker, ok := checkpoint.DecodeGatekeeperVerification(rawMarker)
 	require.True(t, ok, "worker marker must decode as verified gatekeeper evidence: %s", string(rawMarker))
 	assert.Equal(t, rec1.Seq, marker.CheckpointSeq)
 	assert.Equal(t, checkpointSHA, marker.CheckpointSHA)

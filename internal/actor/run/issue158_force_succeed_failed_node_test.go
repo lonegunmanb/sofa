@@ -9,7 +9,6 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
-	nibcheckpoint "github.com/lonegunmanb/sofa/nib/checkpoint"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/session"
 	"github.com/stretchr/testify/assert"
@@ -44,14 +43,14 @@ func issue158PutCheckpoint(
 
 func issue158PutVerifiedMarker(t *testing.T, h *runHarness, blobKey string, seq uint64, sha string) {
 	t.Helper()
-	raw, err := nibcheckpoint.EncodeGatekeeperVerification(nibcheckpoint.GatekeeperVerification{
+	raw, err := checkpoint.EncodeGatekeeperVerification(checkpoint.GatekeeperVerification{
 		Verified:      true,
 		CheckpointSeq: seq,
 		CheckpointSHA: sha,
 		TreeSHA:       issue158TestTreeSHA,
 	})
 	require.NoError(t, err)
-	putIssue157RawBlob(t, h, nibcheckpoint.GatekeeperMarkerKey(blobKey), raw)
+	putIssue157RawBlob(t, h, checkpoint.GatekeeperMarkerKey(blobKey), raw)
 }
 
 func issue158Anchors(g *fakeGitAdapter) []string {

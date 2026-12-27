@@ -1,4 +1,4 @@
-package worker
+package runner
 
 import (
 	"context"
@@ -29,5 +29,5 @@ func TestSlice215cArchiveNilStoreRetainsNoRecords(t *testing.T) {
 	assert.Zero(t, sink.primaryBytes)
 	assert.Zero(t, sink.reasoningBytes)
 	assert.Zero(t, sink.suppressed)
-	require.NoError(t, sink.finalize(ctx))
+	require.NoError(t, sink.Finalize(ctx))
 }

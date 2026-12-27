@@ -112,22 +112,24 @@ func TestQC215cGenericNibWorkerDoesNotArchiveSofaObject(t *testing.T) {
 	assert.Equal(t, model.TaskStatusSucceeded, completes[0].Status)
 }
 
-// QC-003: a task-scoped store configured through TaskBlobStore (without a
-// global BlobStore) must persist nonempty checkpoints under the canonical key
-// and report the matching digest.
+// QC-003: a task-scoped store configured through TaskBlobStoreForTask (without
+// a global BlobStore) must persist nonempty checkpoints under the configured
+// key and report the matching digest.
 func TestQC215cRuntimeCheckpointUsesConfiguredScopedTaskStore(t *testing.T) {
 	base, err := blob.NewLocalStore(t.TempDir())
 	require.NoError(t, err)
 	scoped := &qcRecordingBlobStore{Store: base}
 	tasks := &fakeTasks{}
 	w, err := NewTaskWorker(Options{
-		ProcessID:       "proc-1",
-		AppID:           "app",
-		Registry:        &fakeRegistry{},
-		Tasks:           tasks,
-		SofaTaskAdapter: true,
-		TaskBlobStore: func(context.Context, string, string, uint64) (blob.Store, error) {
+		ProcessID: "proc-1",
+		AppID:     "app",
+		Registry:  &fakeRegistry{},
+		Tasks:     tasks,
+		TaskBlobStoreForTask: func(context.Context, executor.AssignedTask) (blob.Store, error) {
 			return scoped, nil
+		},
+		CheckpointKeyFunc: func(executor.AssignedTask, uint64) string {
+			return "runs/r/checkpoints/worker.a/seq-000001.json"
 		},
 	})
 	require.NoError(t, err)
@@ -151,7 +153,7 @@ func TestQC215cRuntimeCheckpointUsesConfiguredScopedTaskStore(t *testing.T) {
 	assert.Equal(t, uint64(1), seq)
 	require.Len(t, tasks.checkpoints, 1)
 	cp := tasks.checkpoints[0]
-	assert.Equal(t, "runs/r/checkpoints/worker_a_51dc5787/seq-000001-e2-artifacts.zip", cp.BlobKey)
+	assert.Equal(t, "runs/r/checkpoints/worker.a/seq-000001.json", cp.BlobKey)
 	wantDigest := sha256.Sum256(payload)
 	assert.Equal(t, hex.EncodeToString(wantDigest[:]), cp.OutcomeDigest)
 	assert.Equal(t, []string{cp.BlobKey}, scoped.putKeys())
@@ -160,7 +162,7 @@ func TestQC215cRuntimeCheckpointUsesConfiguredScopedTaskStore(t *testing.T) {
 	defer func() { _ = rc.Close() }()
 	assert.Equal(t, cp.OutcomeDigest, meta.SHA256)
 
-	differentKey := "runs/r/checkpoints/worker_a_51dc5787/seq-000001-e3-artifacts.zip"
+	differentKey := "runs/r/checkpoints/worker.a/seq-000002.json"
 	_, err = rt.Checkpoints().Save(context.Background(), executor.Checkpoint{Data: []byte("second"), BlobKey: differentKey})
 	require.NoError(t, err)
 	assert.Equal(t, []string{cp.BlobKey, differentKey}, scoped.putKeys())
@@ -202,7 +204,7 @@ func TestQC215cGenericCheckpointUsesNeutralKey(t *testing.T) {
 		},
 		Registry: &fakeRegistry{},
 		Tasks:    tasks,
-		TaskBlobStore: func(context.Context, string, string, uint64) (blob.Store, error) {
+		TaskBlobStoreForTask: func(context.Context, executor.AssignedTask) (blob.Store, error) {
 			return scoped, nil
 		},
 		EventSink: events,

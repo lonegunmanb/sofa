@@ -16,7 +16,6 @@ import (
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/actorrt"
 	"github.com/lonegunmanb/sofa/nib/blob"
-	nibcheckpoint "github.com/lonegunmanb/sofa/nib/checkpoint"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/session"
 	"github.com/lonegunmanb/sofa/nib/worker"
@@ -212,14 +211,14 @@ func TestIssue171CheckpointSequence_GatekeeperMarkerMatchesMirroredActorRef(t *t
 	require.Equal(t, uint64(8), rec.Seq, "diary keeps its local sequence")
 	require.Equal(t, []string{"gatekeeper checkpoint"}, rec.Diary.Completed)
 
-	reader, _, err := f.store.Get(t.Context(), nibcheckpoint.GatekeeperMarkerKey(ref.BlobKey), "")
+	reader, _, err := f.store.Get(t.Context(), checkpoint.GatekeeperMarkerKey(ref.BlobKey), "")
 	require.NoError(t, err)
 	marker, err := io.ReadAll(reader)
 	require.NoError(t, err)
 	require.NoError(t, reader.Close())
-	require.True(t, nibcheckpoint.GatekeeperVerificationMatches(marker, ref.Seq, issue171SHA),
+	require.True(t, checkpoint.GatekeeperVerificationMatches(marker, ref.Seq, issue171SHA),
 		"marker must match the accepted actor ref sequence and checkpoint SHA")
-	require.False(t, nibcheckpoint.GatekeeperVerificationMatches(marker, rec.Seq, issue171SHA),
+	require.False(t, checkpoint.GatekeeperVerificationMatches(marker, rec.Seq, issue171SHA),
 		"marker must not carry the local diary sequence")
 }
 
@@ -398,11 +397,13 @@ func (f issue171Fixture) runScenario(t *testing.T, actor *gentask.TaskActor, req
 		}
 		return executor.Outcome{Status: model.TaskStatusSucceeded}, nil
 	})))
-	taskWorker, err := worker.NewTaskWorker(worker.Options{
+	workerOpts := worker.Options{
 		ProcessID: req.ProcessID, AppID: "issue171-worker", Executors: executors,
-		Registry: issue171Registry{}, Tasks: actor, BlobStore: f.store, SofaTaskAdapter: true,
+		Registry: issue171Registry{}, Tasks: actor, BlobStore: f.store,
 		Clock: func() time.Time { return f.now },
-	})
+	}
+	ApplySofaWorkerOptions(&workerOpts, nil)
+	taskWorker, err := worker.NewTaskWorker(workerOpts)
 	require.NoError(t, err)
 	t.Cleanup(taskWorker.Stop)
 	body, err := json.Marshal(req)

@@ -31,7 +31,6 @@ import (
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
-	nibcheckpoint "github.com/lonegunmanb/sofa/nib/checkpoint"
 	nibharness "github.com/lonegunmanb/sofa/nib/harness"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
@@ -1741,7 +1740,7 @@ func (c *attemptScopedControlPlane) MarkCheckpointGatekeeperVerified(ctx context
 			}
 		}
 	}
-	data, err := nibcheckpoint.EncodeGatekeeperVerification(nibcheckpoint.GatekeeperVerification{
+	data, err := checkpoint.EncodeGatekeeperVerification(checkpoint.GatekeeperVerification{
 		Version:       1,
 		Verified:      true,
 		CheckpointSeq: actorSeq,
@@ -1752,7 +1751,7 @@ func (c *attemptScopedControlPlane) MarkCheckpointGatekeeperVerified(ctx context
 	if err != nil {
 		return fmt.Errorf("sofa executor: encode gatekeeper marker: %w", err)
 	}
-	if err := markerStore.PutMarker(ctx, nibcheckpoint.GatekeeperMarkerKey(blobKey), data); err != nil {
+	if err := markerStore.PutMarker(ctx, checkpoint.GatekeeperMarkerKey(blobKey), data); err != nil {
 		return fmt.Errorf("sofa executor: persist gatekeeper marker: %w", err)
 	}
 	return nil

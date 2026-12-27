@@ -523,17 +523,18 @@ func issue157NewTaskWorker(t *testing.T, processID string, blobStore *blob.Local
 	resolver := secrets.NewHostResolver(secrets.HostResolverOptions{
 		LookupEnv: func(string) (string, bool) { return "", false },
 	})
-	taskWorker, err := worker.NewTaskWorker(worker.Options{
-		ProcessID:       processID,
-		AppID:           "worker-" + processID,
-		Executors:       builtin,
-		Capacity:        worker.Capacity{MaxConcurrency: 1},
-		Registry:        noopWorkerRegistry{},
-		Tasks:           taskClient,
-		BlobStore:       blobStore,
-		SofaTaskAdapter: true,
-		SecretResolver:  resolver,
-	})
+	workerOpts := worker.Options{
+		ProcessID:      processID,
+		AppID:          "worker-" + processID,
+		Executors:      builtin,
+		Capacity:       worker.Capacity{MaxConcurrency: 1},
+		Registry:       noopWorkerRegistry{},
+		Tasks:          taskClient,
+		BlobStore:      blobStore,
+		SecretResolver: resolver,
+	}
+	runner.ApplySofaWorkerOptions(&workerOpts, nil)
+	taskWorker, err := worker.NewTaskWorker(workerOpts)
 	require.NoError(t, err)
 	t.Cleanup(taskWorker.Stop)
 	return taskWorker

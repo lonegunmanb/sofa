@@ -167,17 +167,18 @@ func matrixExecuteScenario06ThroughTaskWorker(
 			return "", false
 		},
 	})
-	worker, err := nibworker.NewTaskWorker(nibworker.Options{
-		ProcessID:       matrixScenario6ProcessID,
-		AppID:           "sofa-worker-" + matrixScenario6ProcessID,
-		Executors:       registryExec,
-		Capacity:        nibworker.Capacity{MaxConcurrency: 1, Arch: runtime.GOOS + "/" + runtime.GOARCH},
-		Registry:        &matrixLogRegistry{},
-		Tasks:           tasks,
-		BlobStore:       store,
-		SofaTaskAdapter: true,
-		SecretResolver:  resolver,
-	})
+	workerOpts := nibworker.Options{
+		ProcessID:      matrixScenario6ProcessID,
+		AppID:          "sofa-worker-" + matrixScenario6ProcessID,
+		Executors:      registryExec,
+		Capacity:       nibworker.Capacity{MaxConcurrency: 1, Arch: runtime.GOOS + "/" + runtime.GOARCH},
+		Registry:       &matrixLogRegistry{},
+		Tasks:          tasks,
+		BlobStore:      store,
+		SecretResolver: resolver,
+	}
+	runner.ApplySofaWorkerOptions(&workerOpts, nil)
+	worker, err := nibworker.NewTaskWorker(workerOpts)
 	require.NoError(t, err)
 	t.Cleanup(worker.Stop)
 

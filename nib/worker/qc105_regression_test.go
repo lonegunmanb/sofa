@@ -54,7 +54,7 @@ func TestQC105EventSinkPreservesSuccessfulResultJSONSchemaWithTokenSecrets(t *te
 
 	payload := json.RawMessage(`{"kind":"sofa.worker.outcome","status":"SUCCEEDED","task_id":"t1","result_json":{"count7":7,"ok":true,"nothing":null,"nested":{"note":"braces { } colons : commas , seven 7"},"items":[7,false,null,{"label":"seven 7"}],"diagnostic":"braces { } colons : commas , seven 7"}}`)
 	sink := &qc105EventSink{}
-	scrubbing := newScrubbingEventSink(sink, resolved)
+	scrubbing := newScrubbingEventSinkWithOptions(sink, resolved, "sofa.worker.outcome", nil)
 	require.NoError(t, scrubbing.Emit(context.Background(), executor.Event{Type: "sofa.worker.outcome", Payload: payload}))
 	require.Len(t, sink.events, 1)
 
@@ -98,7 +98,7 @@ func TestQC105EventSinkStrictlyScrubsEventTypeWithShortSecret(t *testing.T) {
 	defer resolved.Clear()
 
 	sink := &qc105EventSink{}
-	scrubbing := newScrubbingEventSink(sink, resolved)
+	scrubbing := newScrubbingEventSinkWithOptions(sink, resolved, "sofa.worker.outcome", nil)
 	require.NoError(t, scrubbing.Emit(context.Background(), executor.Event{
 		Type:    "diag-q9-event",
 		Payload: json.RawMessage(`{"message":"safe"}`),
@@ -160,7 +160,7 @@ func TestQC105FiniteOutcomePayloadScrubsWithoutTypeCollisionOrTailLoss(t *testin
 			defer resolved.Clear()
 
 			sink := &qc105EventSink{}
-			scrubbing := newScrubbingEventSink(sink, resolved)
+			scrubbing := newScrubbingEventSinkWithOptions(sink, resolved, "sofa.worker.outcome", nil)
 			require.NoError(t, scrubbing.Emit(context.Background(), executor.Event{
 				Type:    "sofa.worker.outcome",
 				Payload: json.RawMessage(tc.payload),

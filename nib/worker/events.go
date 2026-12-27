@@ -116,18 +116,56 @@ func isStreamingEventType(eventType string) bool {
 // ScrubStrict and never flush or clear an open stream's ambiguous holdback;
 // stream tails are emitted only when Finalize closes the sink.
 type scrubbingEventSink struct {
-	mu      sync.Mutex
-	sink    executor.EventSink
-	secrets *secrets.ResolvedSecrets
-	streams map[string]*eventStream
-	closed  bool
+	mu               sync.Mutex
+	sink             executor.EventSink
+	secrets          *secrets.ResolvedSecrets
+	outcomeEventType string
+	customScrubber   eventPayloadScrubber
+	preservedTypes   map[string]struct{}
+	streams          map[string]*eventStream
+	closed           bool
 }
 
+type eventPayloadScrubber func(originalType string, raw json.RawMessage, scrubStrict func(string) string) (scrubbed json.RawMessage, handled bool)
+
 func newScrubbingEventSink(sink executor.EventSink, sec *secrets.ResolvedSecrets) *scrubbingEventSink {
+	return newScrubbingEventSinkWithOptions(sink, sec, "", nil)
+}
+
+func newScrubbingEventSinkWithOptions(
+	sink executor.EventSink,
+	sec *secrets.ResolvedSecrets,
+	outcomeEventType string,
+	customScrubber eventPayloadScrubber,
+	eventTypeAllowlist ...string,
+) *scrubbingEventSink {
 	if sink == nil {
 		return nil
 	}
-	return &scrubbingEventSink{sink: sink, secrets: sec}
+	if strings.TrimSpace(outcomeEventType) == "" {
+		outcomeEventType = "nib.worker.outcome"
+	}
+	preservedTypes := make(map[string]struct{}, len(eventTypeAllowlist))
+	for _, eventType := range eventTypeAllowlist {
+		if trimmed := strings.TrimSpace(eventType); trimmed != "" {
+			preservedTypes[trimmed] = struct{}{}
+		}
+	}
+	return &scrubbingEventSink{
+		sink:             sink,
+		secrets:          sec,
+		outcomeEventType: outcomeEventType,
+		customScrubber:   customScrubber,
+		preservedTypes:   preservedTypes,
+	}
+}
+
+func (s *scrubbingEventSink) preservesEventType(eventType string) bool {
+	if s == nil || len(s.preservedTypes) == 0 {
+		return false
+	}
+	_, ok := s.preservedTypes[eventType]
+	return ok
 }
 
 // Finalize scrubs and emits any remaining buffered stream tails, then zeroes
@@ -252,7 +290,7 @@ func (s *scrubbingEventSink) Emit(ctx context.Context, event executor.Event) err
 	}
 	if s.secrets != nil {
 		originalType := event.Type
-		if !isQCVerdictSummaryEvent(originalType) {
+		if !s.preservesEventType(originalType) {
 			event.Type = s.secrets.ScrubStrict(event.Type)
 		}
 		event.Payload = s.scrubPayload(originalType, event.Type, event.Payload)
@@ -264,6 +302,11 @@ func (s *scrubbingEventSink) Emit(ctx context.Context, event executor.Event) err
 func (s *scrubbingEventSink) scrubPayload(originalType, eventType string, raw json.RawMessage) json.RawMessage {
 	if len(raw) == 0 {
 		return raw
+	}
+	if s.customScrubber != nil {
+		if scrubbed, handled := s.customScrubber(originalType, raw, s.secrets.ScrubStrict); handled {
+			return scrubbed
+		}
 	}
 	streaming := isStreamingEventType(originalType) && !isFiniteHarnessSnapshotEvent(originalType)
 	if !json.Valid(raw) {
@@ -278,10 +321,7 @@ func (s *scrubbingEventSink) scrubPayload(originalType, eventType string, raw js
 	if text, ok := value.(string); ok {
 		return s.scrubJSONTextPayload(eventType, raw, text, streaming)
 	}
-	if isQCVerdictSummaryPayload(originalType, value) {
-		return s.scrubQCVerdictSummaryPayload(eventType, raw, value)
-	}
-	if isSuccessfulOutcomePayload(originalType, value) {
+	if s.isSuccessfulOutcomePayload(originalType, value) {
 		return s.scrubFiniteJSONPayload(eventType, raw, value)
 	}
 	scrubbed, changed := s.scrubJSONValue(eventType, nil, value, true, !streaming)
@@ -291,100 +331,8 @@ func (s *scrubbingEventSink) scrubPayload(originalType, eventType string, raw js
 	return s.marshalScrubbedPayload(eventType, raw, scrubbed, streaming)
 }
 
-const (
-	harnessQCVerdictSummaryType = "harness.qc_verdict_summary"
-	qcVerdictSummaryKind        = "qc_verdict_summary"
-)
-
-func isQCVerdictSummaryEvent(eventType string) bool {
-	return eventType == harnessQCVerdictSummaryType || eventType == qcVerdictSummaryKind
-}
-
-func isQCVerdictSummaryPayload(originalType string, value any) bool {
-	if isQCVerdictSummaryEvent(originalType) {
-		return true
-	}
-	payload, ok := value.(map[string]any)
-	if !ok {
-		return false
-	}
-	kind, _ := payload["kind"].(string)
-	return kind == qcVerdictSummaryKind
-}
-
-// scrubQCVerdictSummaryPayload preserves the finite verdict schema keys, the enum decision and
-// issue severity while redacting only the free-text fields during redaction.
-func (s *scrubbingEventSink) scrubQCVerdictSummaryPayload(
-	eventType string,
-	raw json.RawMessage,
-	value any,
-) json.RawMessage {
-	payload, ok := value.(map[string]any)
-	if !ok {
-		return s.scrubFiniteJSONPayload(eventType, raw, value)
-	}
-	changed := false
-	for key, rawValue := range payload {
-		if key == "kind" || key == "session_role" || key == "result" {
-			continue
-		}
-		text, ok := rawValue.(string)
-		if !ok {
-			continue
-		}
-		if scrubbed := s.secrets.ScrubStrict(text); scrubbed != text {
-			payload[key] = scrubbed
-			changed = true
-		}
-	}
-	if result, ok := payload["result"].(map[string]any); ok {
-		if s.scrubQCVerdictSummaryResult(result) {
-			changed = true
-		}
-	}
-	if !changed {
-		return raw
-	}
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		return raw
-	}
-	return encoded
-}
-
-func (s *scrubbingEventSink) scrubQCVerdictSummaryResult(result map[string]any) bool {
-	changed := false
-	if summary, ok := result["summary"].(string); ok {
-		if scrubbed := s.secrets.ScrubStrict(summary); scrubbed != summary {
-			result["summary"] = scrubbed
-			changed = true
-		}
-	}
-	issues, ok := result["issues"].([]any)
-	if !ok {
-		return changed
-	}
-	for _, rawIssue := range issues {
-		issue, ok := rawIssue.(map[string]any)
-		if !ok {
-			continue
-		}
-		for _, field := range []string{"message", "path"} {
-			value, ok := issue[field].(string)
-			if !ok {
-				continue
-			}
-			if scrubbed := s.secrets.ScrubStrict(value); scrubbed != value {
-				issue[field] = scrubbed
-				changed = true
-			}
-		}
-	}
-	return changed
-}
-
-func isSuccessfulOutcomePayload(originalType string, value any) bool {
-	if originalType != "sofa.worker.outcome" {
+func (s *scrubbingEventSink) isSuccessfulOutcomePayload(originalType string, value any) bool {
+	if originalType != s.outcomeEventType {
 		return false
 	}
 	payload, ok := value.(map[string]any)

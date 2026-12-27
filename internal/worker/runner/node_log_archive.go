@@ -1,4 +1,4 @@
-package worker
+package runner
 
 import (
 	"bytes"
@@ -53,6 +53,7 @@ type nodeLogArchivePayload struct {
 	ToolCallID  string                     `json:"tool_call_id"`
 	ToolName    string                     `json:"tool_name"`
 	Text        string                     `json:"text"`
+	Result      json.RawMessage            `json:"result"`
 	Error       string                     `json:"error"`
 	Usage       *harnessruntime.TokenUsage `json:"usage"`
 	SessionRole string                     `json:"session_role"`
@@ -101,7 +102,7 @@ func (s *nodeLogArchiveSink) Emit(_ context.Context, event executor.Event) error
 		return nil
 	}
 	eventType := strings.TrimSpace(event.Type)
-	if !strings.HasPrefix(eventType, "harness.") {
+	if !strings.HasPrefix(eventType, "harness.") && eventType != QCVerdictSummaryKind {
 		return nil
 	}
 	record, tail, ok := s.recordForEvent(event)
@@ -277,6 +278,10 @@ func (s *nodeLogArchiveSink) recordForEvent(event executor.Event) (nodeLogArchiv
 	if kind == "" {
 		kind = strings.TrimPrefix(strings.TrimSpace(event.Type), "harness.")
 	}
+	text := payload.Text
+	if text == "" && kind == QCVerdictSummaryKind && len(payload.Result) > 0 {
+		text = strings.TrimSpace(string(payload.Result))
+	}
 	ts := event.CreatedAt
 	if ts.IsZero() {
 		ts = s.clock()
@@ -291,7 +296,7 @@ func (s *nodeLogArchiveSink) recordForEvent(event executor.Event) (nodeLogArchiv
 		Kind:        kind,
 		ToolCallID:  payload.ToolCallID,
 		ToolName:    payload.ToolName,
-		Text:        payload.Text,
+		Text:        text,
 		Error:       payload.Error,
 		Usage:       payload.Usage,
 		SessionRole: payload.SessionRole,
@@ -346,7 +351,7 @@ func appendStreamTailText(builder *strings.Builder, value any) {
 	}
 }
 
-func (s *nodeLogArchiveSink) finalize(ctx context.Context) error {
+func (s *nodeLogArchiveSink) Finalize(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}

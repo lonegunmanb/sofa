@@ -4,7 +4,7 @@ import "context"
 
 // TaskAssignmentScope identifies the active task assignment a per-task blob
 // store is bound to. Host adapters use it to reject stale generation/attempt
-// object keys without changing the TaskBlobStore resolver signature.
+// object keys.
 type TaskAssignmentScope struct {
 	Generation uint64
 	Attempt    uint64

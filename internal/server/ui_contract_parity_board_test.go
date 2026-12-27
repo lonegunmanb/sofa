@@ -154,15 +154,17 @@ func uiStartBoardWorkerAttempt(t *testing.T, h *uiContractHarness, spec uiBoardW
 	}
 	builtin := nibexecutor.NewBuiltinExecutor()
 	require.NoError(t, builtin.Register("ui.board.exec", exec))
-	worker, err := nibworker.NewTaskWorker(nibworker.Options{
+	workerOpts := nibworker.Options{
 		ProcessID: spec.processID, AppID: spec.appID, Executors: builtin,
 		Capacity: nibworker.Capacity{
 			MaxConcurrency: 1, Arch: "amd64", TotalMilliCPU: 4000,
 			AllocatableMilliCPU: 4000, TotalMemoryBytes: 8 << 30, AllocatableMemoryBytes: 8 << 30,
 		},
 		Registry: uiWorkerRegistry{}, Tasks: h.tasks, BlobStore: h.local,
-		SofaTaskAdapter: true, Clock: func() time.Time { return h.fixed },
-	})
+		Clock: func() time.Time { return h.fixed },
+	}
+	runner.ApplySofaWorkerOptions(&workerOpts, nil)
+	worker, err := nibworker.NewTaskWorker(workerOpts)
 	require.NoError(t, err)
 	h.workers.setHandler(worker.Handler())
 	t.Cleanup(worker.Stop)

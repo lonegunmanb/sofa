@@ -88,14 +88,33 @@ type Options struct {
 	Registry          RegistryClient
 	Tasks             TaskClient
 	BlobStore         blob.Store
-	// SofaTaskAdapter opts a host into the Sofa run/node task adaptation:
-	// routing-derived log archiving and canonical task-scoped checkpoint keys.
-	// Generic nib workers leave this false.
-	SofaTaskAdapter bool
-	// TaskBlobStore resolves an authorized per-task blob store when no global
-	// BlobStore is configured. The resolver must return a store scoped to the
-	// exact task shard; nil leaves archival disabled.
-	TaskBlobStore      func(ctx context.Context, runID, nodeAddr string, epoch uint64) (blob.Store, error)
+	// TaskBlobStoreForTask resolves an authorized per-task blob store when no
+	// global BlobStore is configured. The resolver receives the active task
+	// assignment (with TaskAssignmentScope attached to ctx) and must return a
+	// store scoped to that exact task shard; nil leaves archival disabled.
+	TaskBlobStoreForTask func(ctx context.Context, task executor.AssignedTask) (blob.Store, error)
+	// TaskEventArchiverFactory builds an optional event archiver for one task
+	// assignment. It returns nil when store is nil or host routing keys are
+	// unavailable. The archiver is wired into newTaskRuntimeEventSink and its
+	// Finalize runs after the scrubbing sink flushes stream tails.
+	TaskEventArchiverFactory func(store blob.Store, clock func() time.Time, task executor.AssignedTask) TaskEventArchiver
+	// CheckpointKeyFunc optionally overrides the default checkpoint blob key.
+	// Returning a blank key falls back to the neutral default key.
+	CheckpointKeyFunc func(task executor.AssignedTask, seq uint64) string
+	// CheckpointMarkerValidator optionally validates a checkpoint marker after
+	// the runtime's unconditional key and size checks pass.
+	CheckpointMarkerValidator func(key string, data []byte) error
+	// EventPayloadScrubber optionally handles a domain-specific event payload
+	// before generic secret scrubbing runs. handled=false falls through.
+	EventPayloadScrubber func(originalType string, raw json.RawMessage, scrubStrict func(string) string) (scrubbed json.RawMessage, handled bool)
+	// OutcomeEventType names the successful outcome event whose finite JSON
+	// payload is scrubbed in one shot. Empty defaults to "nib.worker.outcome".
+	OutcomeEventType string
+	// EventTypeAllowlist lists exact event types whose envelope Type is
+	// protocol metadata and must reach downstream sinks unchanged. Matching is
+	// exact and is never inferred from payload contents; event payloads are
+	// still scrubbed.
+	EventTypeAllowlist []string
 	SecretResolver     secrets.SecretResolver
 	HostHelpers        map[string]HostHelperRegistration
 	LLMProxy           *LLMProxyOptions
@@ -156,6 +175,14 @@ type EmergencyStopResp struct {
 // TaskEventSink accepts fenced work-plane task events for one assignment.
 type TaskEventSink interface {
 	EmitTaskEvent(ctx context.Context, event task.TaskEvent) error
+}
+
+// TaskEventArchiver embeds executor.EventSink and is wired directly into
+// newTaskRuntimeEventSink. After r.events.Finalize(ctx) flushes stream tails,
+// r.archive.Finalize(ctx) completes the archive upload.
+type TaskEventArchiver interface {
+	executor.EventSink
+	Finalize(ctx context.Context) error
 }
 
 // StartTaskReq is the dispatch payload sent to a worker's start_task endpoint.

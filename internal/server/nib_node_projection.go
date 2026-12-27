@@ -630,7 +630,7 @@ func (s *Server) nibGatekeeperMarkerVerified(
 	if s == nil || s.cfg.BlobStore == nil || strings.TrimSpace(checkpointBlobKey) == "" {
 		return false
 	}
-	reader, _, err := s.cfg.BlobStore.Get(ctx, nibcheckpoint.GatekeeperMarkerKey(checkpointBlobKey), "")
+	reader, _, err := s.cfg.BlobStore.Get(ctx, checkpoint.GatekeeperMarkerKey(checkpointBlobKey), "")
 	if err != nil || reader == nil {
 		return false
 	}
@@ -639,7 +639,7 @@ func (s *Server) nibGatekeeperMarkerVerified(
 	if err != nil {
 		return false
 	}
-	return nibcheckpoint.GatekeeperVerificationMatches(raw, seq, sha)
+	return checkpoint.GatekeeperVerificationMatches(raw, seq, sha)
 }
 
 func publicCheckpointRecords(in []checkpoint.CheckpointRecord) []checkpoint.CheckpointRecord {

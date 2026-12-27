@@ -483,7 +483,7 @@ type taskRuntime struct {
 	cp         *taskCheckpointStore
 	secrets    *secrets.ResolvedSecrets
 	events     *scrubbingEventSink
-	archive    *nodeLogArchiveSink
+	archive    TaskEventArchiver
 	proxy      *llmproxy.Attempt
 	sessions   *executor.SessionRegistry
 	hostHelper *hostHelperState
@@ -491,33 +491,37 @@ type taskRuntime struct {
 }
 
 func newTaskRuntime(w *TaskWorker, act *activeTask) *taskRuntime {
-	var archive *nodeLogArchiveSink
-	runID, nodeAddr, epoch := assignmentRouting(act.assign)
+	var archive TaskEventArchiver
 	store := w.opts.BlobStore
-	if store == nil && w.opts.TaskBlobStore != nil && runID != "" && nodeAddr != "" {
+	if store == nil && w.opts.TaskBlobStoreForTask != nil {
 		ctx := act.ctx
 		if ctx == nil {
 			ctx = context.Background()
 		}
 		resolveCtx := contextWithTaskAssignmentScope(ctx, act.assign.Generation, act.assign.Attempt, act.assign.LeaseID)
-		resolved, err := w.opts.TaskBlobStore(resolveCtx, runID, nodeAddr, epoch)
+		resolved, err := w.opts.TaskBlobStoreForTask(resolveCtx, act.assign)
 		if err != nil {
 			w.warnf("resolve task blob store: %v", err)
 		} else {
 			store = resolved
 		}
 	}
-	sofaAdapter := w.opts.SofaTaskAdapter
-	if sofaAdapter && runID != "" && nodeAddr != "" {
-		archive = newNodeLogArchiveSink(store, w.opts.Clock, act.assign.ProcessID, runID, nodeAddr, epoch)
+	if w.opts.TaskEventArchiverFactory != nil && store != nil {
+		archive = w.opts.TaskEventArchiverFactory(store, w.opts.Clock, act.assign)
 	}
 	rt := &taskRuntime{
-		worker:     w,
-		active:     act,
-		assign:     act.assign,
-		pauseCh:    act.pauseCh,
-		secrets:    act.secrets,
-		events:     newScrubbingEventSink(newTaskRuntimeEventSink(w, act, archive), act.secrets),
+		worker:  w,
+		active:  act,
+		assign:  act.assign,
+		pauseCh: act.pauseCh,
+		secrets: act.secrets,
+		events: newScrubbingEventSinkWithOptions(
+			newTaskRuntimeEventSink(w, act, archive),
+			act.secrets,
+			w.opts.OutcomeEventType,
+			w.opts.EventPayloadScrubber,
+			w.opts.EventTypeAllowlist...,
+		),
 		archive:    archive,
 		proxy:      act.proxy,
 		sessions:   act.sessions,
@@ -525,16 +529,12 @@ func newTaskRuntime(w *TaskWorker, act *activeTask) *taskRuntime {
 		blobStore:  store,
 	}
 	rt.cp = &taskCheckpointStore{
-		worker:       w,
-		act:          act,
-		assign:       act.assign,
-		store:        store,
-		runID:        runID,
-		nodeAddr:     nodeAddr,
-		epoch:        epoch,
-		canonicalKey: sofaAdapter && runID != "" && nodeAddr != "",
-		lastSeq:      act.assign.CheckpointSeq,
-		secrets:      act.secrets,
+		worker:  w,
+		act:     act,
+		assign:  act.assign,
+		store:   store,
+		lastSeq: act.assign.CheckpointSeq,
+		secrets: act.secrets,
 	}
 	return rt
 }
@@ -649,7 +649,7 @@ func (r *taskRuntime) finalizeEvents() {
 		_ = r.events.Finalize(ctx)
 	}
 	if r.archive != nil {
-		if err := r.archive.finalize(ctx); err != nil {
+		if err := r.archive.Finalize(ctx); err != nil {
 			r.worker.warnf("node log archive failed: %v", err)
 		}
 	}
@@ -674,18 +674,14 @@ type blobArtifactStore struct {
 }
 
 type taskCheckpointStore struct {
-	worker       *TaskWorker
-	act          *activeTask
-	assign       executor.AssignedTask
-	store        blob.Store
-	runID        string
-	nodeAddr     string
-	epoch        uint64
-	canonicalKey bool
-	mu           sync.Mutex
-	lastSeq      uint64
-	lastBlobKey  string
-	secrets      *secrets.ResolvedSecrets
+	worker      *TaskWorker
+	act         *activeTask
+	assign      executor.AssignedTask
+	store       blob.Store
+	mu          sync.Mutex
+	lastSeq     uint64
+	lastBlobKey string
+	secrets     *secrets.ResolvedSecrets
 }
 
 func (s *taskCheckpointStore) Save(ctx context.Context, cp executor.Checkpoint) (uint64, error) {
@@ -786,11 +782,21 @@ func (s *taskCheckpointStore) LastCheckpointBlobKey() string {
 	return s.lastBlobKey
 }
 
+// maxCheckpointMarkerBytes caps sidecar checkpoint markers before any custom
+// validator runs so a hostile payload cannot exhaust memory.
+const maxCheckpointMarkerBytes = 64 << 10
+
 // PutMarker persists a small sidecar blob bound to the task attempt without allocating a checkpoint
 // sequence number or invoking the task actor.
 func (s *taskCheckpointStore) PutMarker(ctx context.Context, key string, data []byte) error {
-	if s == nil || strings.TrimSpace(key) == "" || len(data) == 0 {
-		return fmt.Errorf("%w: invalid gatekeeper marker", ErrCheckpointRejected)
+	if s == nil || strings.TrimSpace(key) == "" || blob.ValidateKey(key) != nil ||
+		len(data) == 0 || len(data) > maxCheckpointMarkerBytes {
+		return fmt.Errorf("%w: invalid checkpoint marker", ErrCheckpointRejected)
+	}
+	if s.worker != nil && s.worker.opts.CheckpointMarkerValidator != nil {
+		if err := s.worker.opts.CheckpointMarkerValidator(key, data); err != nil {
+			return fmt.Errorf("%w: invalid checkpoint marker: %w", ErrCheckpointRejected, err)
+		}
 	}
 	s.mu.Lock()
 	if s.worker != nil && s.act != nil && s.worker.stopRequested(s.act) {
@@ -812,7 +818,7 @@ func (s *taskCheckpointStore) PutMarker(ctx context.Context, key string, data []
 		return err
 	}
 	if strings.TrimSpace(meta.Key) == "" {
-		return fmt.Errorf("%w: gatekeeper marker missing persisted key", ErrCheckpointRejected)
+		return fmt.Errorf("%w: invalid checkpoint marker", ErrCheckpointRejected)
 	}
 	return nil
 }
@@ -842,9 +848,10 @@ func (s *taskCheckpointStore) persistBlob(ctx context.Context, cp executor.Check
 		return "", "", ErrNoBlobStore
 	}
 	if key == "" {
-		if s.canonicalKey {
-			key = checkpointBlobKey(s.runID, s.nodeAddr, s.epoch, seq)
-		} else {
+		if s.worker != nil && s.worker.opts.CheckpointKeyFunc != nil {
+			key = strings.TrimSpace(s.worker.opts.CheckpointKeyFunc(s.assign, seq))
+		}
+		if key == "" {
 			key = fmt.Sprintf("%s/g%d-a%d/checkpoints/%d.json", s.assign.TaskID, s.assign.Generation, s.assign.Attempt, seq)
 		}
 	}

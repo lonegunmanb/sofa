@@ -637,7 +637,7 @@ func newTaskWorkerFromRuntimeOptions(opts workerRuntimeOptions) (*nibworker.Task
 	if taskBlobStore == nil {
 		taskBlobStore = newEnvTaskBlobStoreResolver(os.LookupEnv)
 	}
-	worker, err := nibworker.NewTaskWorker(nibworker.Options{
+	workerOpts := nibworker.Options{
 		ProcessID:        processID,
 		AppID:            appID,
 		Executors:        executors,
@@ -658,15 +658,15 @@ func newTaskWorkerFromRuntimeOptions(opts workerRuntimeOptions) (*nibworker.Task
 		Registry:                     opts.Registry,
 		Tasks:                        opts.Tasks,
 		BlobStore:                    opts.BlobStore,
-		TaskBlobStore:                taskBlobStore,
-		SofaTaskAdapter:              true,
 		SecretResolver:               opts.SecretResolver,
 		HostHelpers:                  opts.HostHelpers,
 		DeviceProbe:                  opts.DeviceProbe,
 		DeviceHealthInterval:         opts.DeviceHealthInterval,
 		Warnf:                        opts.Warnf,
 		EmergencyWorkloadCleanupPlan: newEmergencyWorkloadCleanupPlan(executors, opts.SandboxEngine),
-	})
+	}
+	runner.ApplySofaWorkerOptions(&workerOpts, taskBlobStore)
+	worker, err := nibworker.NewTaskWorker(workerOpts)
 	if err != nil {
 		return nil, err
 	}

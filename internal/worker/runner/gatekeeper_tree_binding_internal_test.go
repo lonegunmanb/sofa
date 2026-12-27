@@ -17,7 +17,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/session"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/blob"
-	nibcheckpoint "github.com/lonegunmanb/sofa/nib/checkpoint"
 	nibworker "github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 
@@ -55,13 +54,13 @@ func (s *recordingCheckpointStore) PutMarker(_ context.Context, key string, data
 	return nil
 }
 
-func (s *recordingCheckpointStore) decodedMarkers(t *testing.T) []nibcheckpoint.GatekeeperVerification {
+func (s *recordingCheckpointStore) decodedMarkers(t *testing.T) []checkpoint.GatekeeperVerification {
 	t.Helper()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]nibcheckpoint.GatekeeperVerification, 0, len(s.markers))
+	out := make([]checkpoint.GatekeeperVerification, 0, len(s.markers))
 	for key, data := range s.markers {
-		v, ok := nibcheckpoint.DecodeGatekeeperVerification(data)
+		v, ok := checkpoint.DecodeGatekeeperVerification(data)
 		require.True(t, ok, "marker %q must decode", key)
 		out = append(out, v)
 	}
@@ -183,7 +182,7 @@ func TestWorkerGatekeeperMarkerBindsExactTestedTree(t *testing.T) {
 	_, _, err = rig.runner.handleGatekeeperResult(rig.ctx, rig.state, nil, nil, nil, treeB)
 	require.NoError(t, err)
 
-	bySeq := map[uint64]nibcheckpoint.GatekeeperVerification{}
+	bySeq := map[uint64]checkpoint.GatekeeperVerification{}
 	for _, m := range rig.store.decodedMarkers(t) {
 		bySeq[m.CheckpointSeq] = m
 	}
@@ -226,7 +225,7 @@ func TestWorkerGatekeeperMarkerSkipsUntestedCheckpointTree(t *testing.T) {
 
 func TestGatekeeperVerificationDecodeFailsClosedWithoutValidTree(t *testing.T) {
 	sha := strings.Repeat("a", 40)
-	raw, err := nibcheckpoint.EncodeGatekeeperVerification(nibcheckpoint.GatekeeperVerification{
+	raw, err := checkpoint.EncodeGatekeeperVerification(checkpoint.GatekeeperVerification{
 		Version:       1,
 		Verified:      true,
 		CheckpointSeq: 1,
@@ -234,10 +233,10 @@ func TestGatekeeperVerificationDecodeFailsClosedWithoutValidTree(t *testing.T) {
 		Epoch:         1,
 	})
 	require.NoError(t, err)
-	_, ok := nibcheckpoint.DecodeGatekeeperVerification(raw)
+	_, ok := checkpoint.DecodeGatekeeperVerification(raw)
 	assert.False(t, ok, "a marker without a tested tree SHA must be rejected")
 
-	raw, err = nibcheckpoint.EncodeGatekeeperVerification(nibcheckpoint.GatekeeperVerification{
+	raw, err = checkpoint.EncodeGatekeeperVerification(checkpoint.GatekeeperVerification{
 		Version:       1,
 		Verified:      true,
 		CheckpointSeq: 1,
@@ -246,6 +245,6 @@ func TestGatekeeperVerificationDecodeFailsClosedWithoutValidTree(t *testing.T) {
 		Epoch:         1,
 	})
 	require.NoError(t, err)
-	_, ok = nibcheckpoint.DecodeGatekeeperVerification(raw)
+	_, ok = checkpoint.DecodeGatekeeperVerification(raw)
 	assert.False(t, ok, "a marker with an invalid tree SHA must be rejected")
 }
