@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -179,7 +180,7 @@ func TestServerCommandAuthPrincipalsFileWiring(t *testing.T) {
 			if tc.wantLoaded {
 				require.ErrorContains(t, err, "initialize BlobStore")
 			} else {
-				require.ErrorContains(t, err, path)
+				require.ErrorContains(t, err, strconv.Quote(path))
 				require.NotContains(t, err.Error(), "initialize BlobStore")
 			}
 		})
