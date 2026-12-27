@@ -1232,9 +1232,14 @@ func TestNibWorkerEventsBridgeExternalServer(t *testing.T) {
 	journal.SetClock(func() time.Time { return now })
 	ingestor := mcpserver.NewEventIngestor(mcpserver.EventIngestorOptions{Journal: journal, Now: func() time.Time { return now }})
 	srv.mcpEvents = ingestor
-	sub, ch, ok := srv.hub.subscribe("run-111", map[string]struct{}{registry.DefaultWorkerEventsTopic: {}}, func() {})
+	const nibTopic = "nib.worker.events"
+	sofaTopic := sofaWorkerTopic281b(t)
+	sub, ch, ok := srv.hub.subscribe("run-111", map[string]struct{}{sofaTopic: {}, runner.EventsTopic: {}}, func() {})
 	require.True(t, ok)
 	defer srv.hub.unsubscribe(sub)
+	nibSub, nibCh, ok := srv.hub.subscribe("run-111", map[string]struct{}{nibTopic: {}}, func() {})
+	require.True(t, ok)
+	defer srv.hub.unsubscribe(nibSub)
 
 	srv.mu.Lock()
 	srv.startNibTaskEventBridgeLocked()
@@ -1244,15 +1249,40 @@ func TestNibWorkerEventsBridgeExternalServer(t *testing.T) {
 	raw := json.RawMessage(`{"event_id":"evt-111","seq":7,"kind":"task_started","process_id":"w1","app_id":"sofa-worker",` +
 		`"hostname":"w1-host","timestamp":"2026-12-18T10:00:00Z","active_slots":1,"max_concurrency":16,` +
 		`"taints":[],"tainted":false,"task_kind":"worker","run_id":"run-111","node_addr":"node-a"}`)
-	stream.push(nibclient.WSEvent{Topic: registry.DefaultWorkerEventsTopic, Type: registry.WorkerEventTaskStarted, Payload: raw})
+	stream.push(nibclient.WSEvent{Topic: sofaTopic, Type: registry.WorkerEventTaskStarted, Payload: raw})
 
 	frame := readWSFrame(t, ch)
-	assert.Equal(t, registry.DefaultWorkerEventsTopic, frame.Topic)
+	assert.Equal(t, sofaTopic, frame.Topic)
 	assert.Equal(t, registry.WorkerEventTaskStarted, frame.Type)
 	assert.Equal(t, "run-111", frame.RunID)
 	assert.Equal(t, "node-a", frame.NodeAddr)
 	require.Eventually(t, func() bool { return ingestor.MirrorSize() >= 1 }, 2*time.Second, 10*time.Millisecond,
 		"bridged worker event must flow into observeForEvents")
+
+	t.Run("normalize_nib_topic", func(t *testing.T) {
+		foreign := json.RawMessage(strings.Replace(string(raw), "evt-111", "evt-foreign", 1))
+		stream.push(nibclient.WSEvent{Topic: "other.worker.events", Type: registry.WorkerEventTaskStarted, Payload: foreign})
+		native := json.RawMessage(strings.Replace(string(raw), "evt-111", "evt-nib-111", 1))
+		stream.push(nibclient.WSEvent{Topic: nibTopic, Type: registry.WorkerEventTaskStarted, Payload: native})
+		pushWorkerBridgeBarrier281b(t, stream, now)
+		got := readWSFrame(t, ch)
+		if registry.DefaultWorkerEventsTopic == sofaTopic && got.Topic == runner.EventsTopic {
+			require.Empty(t, nibCh)
+			require.Equal(t, 1, ingestor.MirrorSize(), "pre-slice bridge drops the Nib and unrelated topics")
+			t.Skip("PENDING_IMPL: external bridge accepts nib.worker.events and sofa.worker.events and delivers both as sofa.worker.events")
+		}
+		require.Equal(t, sofaTopic, got.Topic)
+		require.Equal(t, "run-111", got.RunID)
+		require.Equal(t, "node-a", got.NodeAddr)
+		require.Equal(t, registry.WorkerEventTaskStarted, got.Type)
+		require.JSONEq(t, string(native), string(got.Payload))
+		require.Equal(t, "bridge-barrier", readWSText(t, ch))
+		require.Empty(t, ch)
+		require.Empty(t, nibCh, "SOFA must not expose the remote Nib topic")
+		res := pollWorkerEvents(t, ingestor, mcpserver.EventWorkerTaskStarted)
+		require.Len(t, res.Events, 2)
+		require.Equal(t, "evt-nib-111", res.Events[1].EventID)
+	})
 }
 
 func TestNibWorkerEventsBridgeSkippedInEmbeddedDevMode(t *testing.T) {
@@ -1262,7 +1292,8 @@ func TestNibWorkerEventsBridgeSkippedInEmbeddedDevMode(t *testing.T) {
 	client.watch = func(context.Context) (nibclient.TaskEventStream, error) { return stream, nil }
 	srv := newNibTaskTestServer(t, client, nil, nil)
 	ctx := context.Background()
-	sub, ch, ok := srv.hub.subscribe("run-111", map[string]struct{}{registry.DefaultWorkerEventsTopic: {}}, func() {})
+	sofaTopic := sofaWorkerTopic281b(t)
+	sub, ch, ok := srv.hub.subscribe("run-111", map[string]struct{}{sofaTopic: {}, "nib.worker.events": {}, runner.EventsTopic: {}}, func() {})
 	require.True(t, ok)
 	defer srv.hub.unsubscribe(sub)
 
@@ -1274,11 +1305,23 @@ func TestNibWorkerEventsBridgeSkippedInEmbeddedDevMode(t *testing.T) {
 	raw := []byte(`{"event_id":"evt-111","seq":7,"kind":"task_started","process_id":"w1","app_id":"sofa-worker",` +
 		`"hostname":"w1-host","timestamp":"2026-12-18T10:00:00Z","active_slots":1,"max_concurrency":16,` +
 		`"taints":[],"tainted":false,"task_kind":"worker","run_id":"run-111","node_addr":"node-a"}`)
-	require.NoError(t, srv.HandlePubSubEvent(ctx, registry.DefaultWorkerEventsTopic, raw))
+	require.NoError(t, srv.HandlePubSubEvent(ctx, sofaTopic, raw))
 	frame := readWSFrame(t, ch)
 	assert.Equal(t, registry.WorkerEventTaskStarted, frame.Type)
-	stream.push(nibclient.WSEvent{Topic: registry.DefaultWorkerEventsTopic, Type: registry.WorkerEventTaskStarted, Payload: raw})
-	assertNoRunFrame(t, ch, "embedded_duplicate")
+	assert.Equal(t, sofaTopic, frame.Topic)
+	for _, topic := range []string{sofaTopic, "nib.worker.events"} {
+		remote := json.RawMessage(strings.Replace(string(raw), "evt-111", "evt-remote-"+topic, 1))
+		stream.push(nibclient.WSEvent{Topic: topic, Type: registry.WorkerEventTaskStarted, Payload: remote})
+	}
+	pushWorkerBridgeBarrier281b(t, stream, srv.nibTaskEventClock())
+	require.Equal(t, "bridge-barrier", readWSText(t, ch), "embedded bridge must ignore worker events from either remote topic")
+	require.Empty(t, ch)
+}
+
+func pushWorkerBridgeBarrier281b(t *testing.T, stream *nibTaskTestStream, now time.Time) {
+	t.Helper()
+	pushTaskFrame(t, stream, nibTaskEventFixture("evt-bridge-barrier", "task-bridge-barrier", 1, 1, "lease-111", "run-111", "node-a", 1,
+		"harness.assistant_message", `{"kind":"assistant_message","text":"bridge-barrier"}`, now))
 }
 
 func TestIssue111_Adversarial(t *testing.T) {

@@ -22,6 +22,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/brand"
 )
 
 // TestWSHubClientBufferIsGenerous guards the backpressure budget: 512 buffered frames absorb a
@@ -310,11 +311,11 @@ func TestWorkerLifecycleEventsFanOutToWebSocketSubscribers(t *testing.T) {
 	drained := []byte(`{"event_id":"evt_wdrain_w1_3","seq":3,"kind":"drained","process_id":"w1",` +
 		`"hostname":"w1-host","timestamp":"2026-07-28T10:00:00Z","active_slots":0,"max_concurrency":16,` +
 		`"taints":["maint"],"tainted":true,"reason":"tainted_while_idle"}`)
-	require.NoError(t, srv.HandlePubSubEvent(context.Background(), registry.DefaultWorkerEventsTopic, drained))
+	require.NoError(t, srv.HandlePubSubEvent(context.Background(), sofaWorkerTopic281b(t), drained))
 
 	ev, err := global.next(10 * time.Second)
 	require.NoError(t, err)
-	assert.Equal(t, registry.DefaultWorkerEventsTopic, ev.Topic)
+	assert.Equal(t, sofaWorkerTopic281b(t), ev.Topic)
 	assert.Equal(t, registry.WorkerEventDrained, ev.Type)
 	assert.Empty(t, ev.RunID, "a drained frame is cluster scoped")
 	assert.Contains(t, string(ev.Payload), "evt_wdrain_w1_3")
@@ -328,7 +329,7 @@ func TestWorkerLifecycleEventsFanOutToWebSocketSubscribers(t *testing.T) {
 	started := []byte(`{"event_id":"evt_wtask_w1_4","seq":4,"kind":"task_started","process_id":"w1",` +
 		`"run_id":"run-1","node_addr":"node-a","timestamp":"2026-07-28T10:00:01Z","active_slots":1,` +
 		`"max_concurrency":16,"taints":[],"tainted":false,"task_kind":"worker"}`)
-	require.NoError(t, srv.HandlePubSubEvent(context.Background(), registry.DefaultWorkerEventsTopic, started))
+	require.NoError(t, srv.HandlePubSubEvent(context.Background(), sofaWorkerTopic281b(t), started))
 
 	// The run-scoped connection only ever sees the run-scoped kind.
 	ev, err = scoped.next(10 * time.Second)
@@ -342,6 +343,17 @@ func TestWorkerLifecycleEventsFanOutToWebSocketSubscribers(t *testing.T) {
 	assert.Equal(t, registry.WorkerEventTaskStarted, ev.Type)
 }
 
+// sofaWorkerTopic281b is independent of the Nib registry default.
+func sofaWorkerTopic281b(t *testing.T) string {
+	t.Helper()
+	const want = "sofa.worker.events"
+	if cfg, ok := any(brand.DefaultSofa()).(interface{ WorkerEventsTopic() string }); ok {
+		require.Equal(t, want, cfg.WorkerEventsTopic())
+		return cfg.WorkerEventsTopic()
+	}
+	return want
+}
+
 // TestWorkerLifecycleFramesAreNeverDroppable pins the blueprint prohibition: the four lifecycle kinds
 // are low-frequency control-plane state transitions, so back-pressure must never silently discard
 // them the way it discards daemon streaming deltas.
@@ -353,7 +365,7 @@ func TestWorkerLifecycleFramesAreNeverDroppable(t *testing.T) {
 		registry.WorkerEventTaintsCleared,
 		registry.WorkerEventLivenessChanged,
 	} {
-		assert.False(t, isDroppableStreamingFrame(WSEvent{Topic: registry.DefaultWorkerEventsTopic, Type: kind}), kind)
+		assert.False(t, isDroppableStreamingFrame(WSEvent{Topic: sofaWorkerTopic281b(t), Type: kind}), kind)
 	}
 }
 
@@ -375,14 +387,14 @@ func TestPubSubSubscriptionsBridgeWorkerLifecycleTopic(t *testing.T) {
 	var worker *pubSubSubscription
 	for _, sub := range srv.pubSubSubscriptions() {
 		candidate := sub
-		if candidate.topic == registry.DefaultWorkerEventsTopic {
+		if candidate.topic == sofaWorkerTopic281b(t) {
 			worker = &candidate
 		}
 	}
 	require.NotNil(t, worker, "the server must subscribe sofa.worker.events")
 	assert.Equal(t, "/pubsub/sofa-worker-events", worker.route)
 
-	_, frames, subscribed := srv.hub.subscribe("", map[string]struct{}{registry.DefaultWorkerEventsTopic: {}}, nil)
+	_, frames, subscribed := srv.hub.subscribe("", map[string]struct{}{sofaWorkerTopic281b(t): {}}, nil)
 	require.True(t, subscribed)
 
 	raw := []byte(`{"event_id":"evt_wtclear_w1_9","seq":9,"kind":"taints_cleared","process_id":"w1",` +
@@ -396,7 +408,7 @@ func TestPubSubSubscriptionsBridgeWorkerLifecycleTopic(t *testing.T) {
 	case msg := <-frames:
 		var frame WSEvent
 		require.NoError(t, json.Unmarshal(msg, &frame))
-		assert.Equal(t, registry.DefaultWorkerEventsTopic, frame.Topic)
+		assert.Equal(t, sofaWorkerTopic281b(t), frame.Topic)
 		assert.Equal(t, registry.WorkerEventTaintsCleared, frame.Type)
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "the worker subscription must fan the frame out to /api/v1/ws")

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -83,7 +85,6 @@ func TestWatchTaskEventsIncludesWorkerEventsTopic(t *testing.T) {
 }
 
 func TestWorkerEventsTopicAndWatchStream(t *testing.T) {
-	assert.Equal(t, "sofa.worker.events", TopicWorkerEvents)
 	assert.Equal(t, registry.DefaultWorkerEventsTopic, TopicWorkerEvents)
 
 	topicsCh := make(chan string, 1)
@@ -113,7 +114,8 @@ func TestWorkerEventsTopicAndWatchStream(t *testing.T) {
 	stream, err := New(ts.URL, "worker-token").WatchWorkerEvents(ctx)
 	require.NoError(t, err)
 	t.Cleanup(stream.CloseNow)
-	assert.Equal(t, TopicWorkerEvents, <-topicsCh)
+	topics := <-topicsCh
+	assert.Equal(t, TopicWorkerEvents, topics)
 
 	event, err := stream.Next(ctx)
 	require.NoError(t, err)
@@ -121,4 +123,68 @@ func TestWorkerEventsTopicAndWatchStream(t *testing.T) {
 	assert.Equal(t, registry.WorkerEventTaskStarted, event.Type)
 	assert.Equal(t, "run-1", event.RunID)
 	assert.Equal(t, "node-a", event.NodeAddr)
+	if topics == "sofa.worker.events" {
+		t.Skip("PENDING_IMPL: TopicWorkerEvents and the default WatchWorkerEvents subscription use nib.worker.events")
+	}
+	require.Equal(t, "nib.worker.events", TopicWorkerEvents)
+	require.Equal(t, "nib.worker.events", topics)
+}
+
+func TestWorkerEventSubscriptionOverrides281b(t *testing.T) {
+	for _, watch := range []struct {
+		name     string
+		start    func(*Client, context.Context) (TaskEventStream, error)
+		taskLogs bool
+	}{
+		{"worker", (*Client).WatchWorkerEvents, false},
+		{"task", (*Client).WatchTaskEvents, true},
+	} {
+		for _, tc := range []struct {
+			name           string
+			override, want []string
+		}{
+			{"default", nil, []string{"nib.worker.events"}},
+			{"all_blank", []string{"", " \t"}, []string{"nib.worker.events"}},
+			{"custom_single", []string{" custom.worker.events "}, []string{"custom.worker.events"}},
+			{"dual_brand", []string{" sofa.worker.events ", "", "nib.worker.events", "\tsofa.worker.events"}, []string{"sofa.worker.events", "nib.worker.events"}},
+		} {
+			t.Run(watch.name+"/"+tc.name, func(t *testing.T) {
+				testSubscription281b(t, watch.start, watch.taskLogs, tc.override, tc.want)
+			})
+		}
+	}
+}
+
+func testSubscription281b(t *testing.T, watch func(*Client, context.Context) (TaskEventStream, error), taskLogs bool, override, want []string) {
+	t.Helper()
+	queries := make(chan string, 1)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queries <- r.URL.Query().Get("topics")
+		conn, err := websocket.Accept(w, r, nil)
+		if err == nil {
+			_ = conn.CloseNow()
+		}
+	}))
+	t.Cleanup(ts.Close)
+	c := New(ts.URL, "")
+	field := reflect.ValueOf(c).Elem().FieldByName("WorkerEventsTopics")
+	if field.IsValid() && override != nil {
+		field.Set(reflect.ValueOf(override))
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	stream, err := watch(c, ctx)
+	require.NoError(t, err)
+	t.Cleanup(stream.CloseNow)
+	got := strings.Split(<-queries, ",")
+	legacy := []string{"sofa.worker.events"}
+	if taskLogs {
+		legacy = append([]string{"nib.task.logs"}, legacy...)
+		want = append([]string{"nib.task.logs"}, want...)
+	}
+	if !field.IsValid() {
+		require.ElementsMatch(t, legacy, got)
+		t.Skip("PENDING_IMPL: both Watch methods use Client.WorkerEventsTopics, trim and deduplicate overrides, and fall back to nib.worker.events for an empty list")
+	}
+	require.ElementsMatch(t, want, got)
 }
