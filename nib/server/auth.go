@@ -43,6 +43,12 @@ func ValidateListenSecurity(publicAddr, internalAddr, apiToken string, devMode b
 	return nil
 }
 
+// ValidateListenSecurityWithPrincipals validates listen addresses with optional
+// bearer principals. Multi-principal validation is pending.
+func ValidateListenSecurityWithPrincipals(publicAddr, internalAddr, apiToken string, principalCount int, devMode bool) error {
+	return ValidateListenSecurity(publicAddr, internalAddr, apiToken, devMode)
+}
+
 func isLoopbackListenAddr(addr string) bool {
 	trimmed := strings.TrimSpace(addr)
 	if trimmed == "" {

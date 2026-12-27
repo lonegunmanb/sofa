@@ -141,6 +141,10 @@ func runServerCommand(ctx context.Context, cmd *cobra.Command, cfg serverConfig)
 	return runManagedServer(ctx, cmd, cfg, base)
 }
 
+func loadAuthPrincipalsFile(path string) ([]server.AuthPrincipal, error) {
+	return nil, errors.New("auth principals file loading is pending")
+}
+
 func redisPubSubOptions(host, password string, tls bool) daprhost.PubSubOptions {
 	return daprhost.PubSubOptions{
 		RedisHost:     strings.TrimSpace(host),

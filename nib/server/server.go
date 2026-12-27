@@ -37,6 +37,7 @@ type Config struct {
 	PublicAddr          string
 	InternalAddr        string
 	APIToken            string
+	AuthPrincipals      []AuthPrincipal
 	AppAPIToken         string
 	AppAPITokenProvider func() string
 	DevMode             bool
