@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -69,10 +70,6 @@ func runTestTime() time.Time {
 
 func useRunStore(t *testing.T, s RunStore) RunStore {
 	t.Helper()
-	// PENDING_IMPL: the constructor must return a backend to exercise its public methods.
-	if s == nil {
-		t.Skip("pending implementation in next worker")
-	}
 	require.NotNil(t, s)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
 	return s
@@ -1137,4 +1134,426 @@ func TestRunTopologyDTOJSON(t *testing.T) {
 	wire, err = json.Marshal(client.ListRunsResponse{Runs: []client.RunSummary{}})
 	require.NoError(t, err)
 	require.JSONEq(t, `{"runs":[]}`, string(wire))
+}
+
+type runStoreObservation struct {
+	snapshot func() []byte
+	saves    func() int
+}
+
+func runStoreSnapshotBytes(obs runStoreObservation) []byte {
+	if obs.snapshot == nil {
+		return nil
+	}
+	return obs.snapshot()
+}
+
+func runStoreSaveCount(obs runStoreObservation) int {
+	if obs.saves == nil {
+		return 0
+	}
+	return obs.saves()
+}
+
+func TestRunStoreEmptyAttachReplayIsNoOp(t *testing.T) {
+	t.Run("memory", func(t *testing.T) {
+		now := runTestTime()
+		s := useRunStore(t, NewMemoryRunStore(RunStoreConfig{Clock: func() time.Time { return now }}))
+		assertEmptyAttachReplayNoOp(t, s, &now, runStoreObservation{})
+		assertEmptyAttachCreatesAndBackfillsOnce(t, s, &now, runStoreObservation{})
+	})
+	t.Run("file", func(t *testing.T) {
+		now := runTestTime()
+		path := filepath.Join(t.TempDir(), "runs.json")
+		s := openTestFileRunStore(t, path, RunStoreConfig{Clock: func() time.Time { return now }})
+		obs := runStoreObservation{snapshot: func() []byte {
+			raw, err := os.ReadFile(path)
+			require.NoError(t, err)
+			return raw
+		}}
+		assertEmptyAttachReplayNoOp(t, s, &now, obs)
+		assertEmptyAttachCreatesAndBackfillsOnce(t, s, &now, obs)
+	})
+	t.Run("dapr", func(t *testing.T) {
+		now := runTestTime()
+		spy := &runStateSpy{}
+		s := useRunStore(t, NewDaprRunStore(spy, RunStoreConfig{Clock: func() time.Time { return now }}))
+		obs := runStoreObservation{
+			snapshot: func() []byte {
+				spy.mu.Lock()
+				defer spy.mu.Unlock()
+				if spy.item == nil {
+					return nil
+				}
+				return bytes.Clone(spy.item.Value)
+			},
+			saves: func() int {
+				spy.mu.Lock()
+				defer spy.mu.Unlock()
+				return len(spy.writes)
+			},
+		}
+		assertEmptyAttachReplayNoOp(t, s, &now, obs)
+		assertEmptyAttachCreatesAndBackfillsOnce(t, s, &now, obs)
+	})
+}
+
+func assertEmptyAttachReplayNoOp(t *testing.T, s RunStore, now *time.Time, obs runStoreObservation) {
+	t.Helper()
+	refA := model.RunRef{RunID: "run-a", Service: "compute"}
+	refB := model.RunRef{RunID: "run-b"}
+	beforeA := mustAttachRun(t, s, refA, "team-a", nil)
+	*now = now.Add(time.Minute)
+	mustAttachRun(t, s, refB, "team-a", nil)
+	*now = now.Add(time.Minute)
+	snapBefore := runStoreSnapshotBytes(obs)
+	savesBefore := runStoreSaveCount(obs)
+	for _, tasks := range [][]string{nil, []string{}} {
+		got := mustAttachRun(t, s, refA, "team-a", tasks)
+		require.Equal(t, beforeA, got)
+	}
+	runs := mustListRuns(t, s)
+	require.Equal(t, []string{"run-b", "run-a"}, listedRunIDs(runs))
+	require.Equal(t, beforeA, runs[1])
+	if obs.snapshot != nil {
+		require.Equal(t, snapBefore, obs.snapshot(), "no-op replay must not rewrite snapshot")
+	}
+	if obs.saves != nil {
+		require.Equal(t, savesBefore, obs.saves(), "no-op replay must not save")
+	}
+	got := mustAttachRun(t, s, refA, "team-a", nil)
+	got.Service = "mutated-return"
+	require.Equal(t, beforeA, mustGetRun(t, s, "run-a"), "no-op replay must return an isolated copy")
+}
+
+func assertEmptyAttachCreatesAndBackfillsOnce(t *testing.T, s RunStore, now *time.Time, obs runStoreObservation) {
+	t.Helper()
+	created := mustAttachRun(t, s, model.RunRef{RunID: "created-empty", Service: "compute"}, "team-a", nil)
+	require.Equal(t, "created-empty", created.RunID)
+	require.Equal(t, "compute", created.Service)
+	require.Empty(t, created.TaskIDs)
+	require.True(t, now.Equal(created.CreatedAt))
+	requireRunClock(t, *now, created.UpdatedAt)
+	require.Equal(t, created, mustGetRun(t, s, "created-empty"))
+
+	*now = now.Add(time.Minute)
+	bare := mustAttachRun(t, s, model.RunRef{RunID: "bare"}, "team-a", []string{})
+	require.Empty(t, bare.Service)
+	require.Empty(t, bare.RunKind)
+	require.Empty(t, bare.DisplayName)
+
+	*now = now.Add(time.Minute)
+	backfilled := mustAttachRun(t, s, model.RunRef{RunID: "bare", Service: "compute", RunKind: "batch", DisplayName: "Bare Run"}, "team-a", nil)
+	require.Equal(t, "compute", backfilled.Service)
+	require.Equal(t, "batch", backfilled.RunKind)
+	require.Equal(t, "Bare Run", backfilled.DisplayName)
+	require.True(t, now.Equal(backfilled.UpdatedAt))
+	require.True(t, bare.CreatedAt.Equal(backfilled.CreatedAt))
+
+	*now = now.Add(time.Minute)
+	snapBefore := runStoreSnapshotBytes(obs)
+	savesBefore := runStoreSaveCount(obs)
+	replay := mustAttachRun(t, s, model.RunRef{RunID: "bare", Service: "ignored", RunKind: "ignored", DisplayName: "ignored"}, "team-a", []string{})
+	require.Equal(t, backfilled, replay)
+	require.Equal(t, backfilled, mustGetRun(t, s, "bare"))
+	if obs.snapshot != nil {
+		require.Equal(t, snapBefore, obs.snapshot(), "backfilled replay must not rewrite snapshot")
+	}
+	if obs.saves != nil {
+		require.Equal(t, savesBefore, obs.saves(), "backfilled replay must not save")
+	}
+}
+
+func TestFileRunStoreRejectsBlankSnapshot(t *testing.T) {
+	for _, tc := range []struct{ name, contents string }{
+		{"zero bytes", ""},
+		{"whitespace only", " \r\n\t"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "runs.json")
+			fixture := []byte(tc.contents)
+			require.NoError(t, os.WriteFile(path, fixture, 0o600))
+			s, err := NewFileRunStore(path, RunStoreConfig{})
+			if s != nil {
+				t.Cleanup(func() { require.NoError(t, s.Close()) })
+			}
+			require.Error(t, err)
+			require.Nil(t, s)
+			remaining, readErr := os.ReadFile(path)
+			require.NoError(t, readErr)
+			require.Equal(t, fixture, remaining, "a failed load must not rewrite the file")
+		})
+	}
+	t.Run("missing path initializes empty store", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "missing.json")
+		s, err := NewFileRunStore(path, RunStoreConfig{})
+		require.NoError(t, err)
+		require.NotNil(t, s)
+		t.Cleanup(func() { require.NoError(t, s.Close()) })
+		list, err := s.List(t.Context())
+		require.NoError(t, err)
+		require.NotNil(t, list)
+		require.Empty(t, list)
+	})
+}
+
+func TestDaprRunStoreRejectsWhitespaceSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value []byte
+	}{
+		{"whitespace only", []byte(" \r\n\t")},
+		{"unversioned object", []byte("{}")},
+		{"truncated json", []byte("{")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spy := &runStateSpy{item: runStateItem("seed", bytes.Clone(tc.value))}
+			s := useRunStore(t, NewDaprRunStore(spy, RunStoreConfig{}))
+			_, found, err := s.Get(t.Context(), "run-1")
+			require.Error(t, err)
+			require.False(t, found)
+			_, err = s.List(t.Context())
+			require.Error(t, err)
+			_, err = s.Upsert(t.Context(), richRunRequest("run-1"), true)
+			require.Error(t, err)
+			_, err = s.AttachTasks(t.Context(), model.RunRef{RunID: "run-1"}, "team-a", nil)
+			require.Error(t, err)
+			require.Empty(t, spy.writes, "corrupt state must not be overwritten")
+			require.Equal(t, tc.value, spy.item.Value)
+		})
+	}
+	t.Run("zero-length value initializes empty", func(t *testing.T) {
+		spy := &runStateSpy{item: runStateItem("seed", nil)}
+		s := useRunStore(t, NewDaprRunStore(spy, RunStoreConfig{}))
+		require.Empty(t, mustListRuns(t, s))
+		created := mustUpsertRun(t, s, richRunRequest("fresh"), true)
+		require.Equal(t, "fresh", created.RunID)
+		require.Len(t, spy.writes, 1)
+	})
+}
+
+func TestDaprRunStoreBoundedEncodingMatchesSharedSnapshotEncoder(t *testing.T) {
+	store := &DaprRunStore{cfg: normalizeRunStoreConfig(RunStoreConfig{})}
+	now := runTestTime().UTC()
+	items := map[string]client.RunRecord{
+		"a": {RunID: "a", Namespace: "team-a", CreatedAt: now, UpdatedAt: now, Labels: map[string]string{"k": "v"}, TaskIDs: []string{"t1"}},
+		"b": {RunID: "b", Namespace: "team-a", CreatedAt: now.Add(time.Minute), UpdatedAt: now.Add(time.Minute)},
+	}
+	for _, tc := range []struct {
+		name  string
+		items map[string]client.RunRecord
+	}{
+		{"empty", nil},
+		{"multiple", items},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := store.encodeBoundedRunState(tc.items, "a")
+			require.NoError(t, err)
+			want, err := encodeRunSnapshot(tc.items)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+	}
+}
+
+func TestDaprRunStorePruningAllocationBudget(t *testing.T) {
+	at := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	old := make([]client.RunRecord, defaultRunStoreMaxRuns)
+	for i := range old {
+		old[i] = client.RunRecord{
+			RunID:     fmt.Sprintf("run-%04d", i),
+			Namespace: "team-a",
+			Labels:    map[string]string{"description": strings.Repeat("x", 2000)},
+			CreatedAt: at,
+			UpdatedAt: at.Add(time.Duration(i) * time.Second),
+		}
+	}
+	payload := runSnapshotBytes(t, 1, old...)
+	require.LessOrEqual(t, len(payload), defaultRunStoreMaxPayloadBytes)
+	dep, parents := make([]string, runStoreMaxTaskLinkItems), make([]string, runStoreMaxTaskLinkItems)
+	for i := range dep {
+		dep[i] = fmt.Sprintf("dependency-%02d-%s", i, strings.Repeat("d", 70))
+		parents[i] = fmt.Sprintf("parent-%02d-%s", i, strings.Repeat("p", 74))
+	}
+	plan := make([]client.PlannedNode, runStoreMaxPlannedNodes)
+	for i := range plan {
+		plan[i] = client.PlannedNode{TaskID: fmt.Sprintf("planned-%03d", i), DependsOn: dep, ParentTaskIDs: parents}
+	}
+	spy := &runStateSpy{item: runStateItem("seed", payload)}
+	store := useRunStore(t, NewDaprRunStore(spy, RunStoreConfig{Clock: func() time.Time { return at.Add(time.Hour) }}))
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	created, err := store.Upsert(t.Context(), client.UpsertRunRequest{
+		RunID:        "planned-run",
+		Namespace:    "team-a",
+		PlannedNodes: plan,
+	}, true)
+	runtime.ReadMemStats(&after)
+	require.NoError(t, err)
+	require.Len(t, spy.writes, 1, "pruning must persist exactly one snapshot")
+	require.LessOrEqual(t, len(spy.writes[0].Value), defaultRunStoreMaxPayloadBytes)
+	allocated := after.TotalAlloc - before.TotalAlloc
+	require.Less(t, allocated, uint64(128<<20), "allocated %.1f MiB to save %.2f MiB",
+		float64(allocated)/(1<<20), float64(len(spy.writes[0].Value))/(1<<20))
+	stored := decodeRunStateWrite(t, spy.writes[0])
+	require.NotEmpty(t, stored)
+	require.Equal(t, created, stored[0])
+	require.Equal(t, plan, stored[0].PlannedNodes)
+	require.Equal(t, expectedPrunedRunIDs(t, created, old, defaultRunStoreMaxPayloadBytes), listedRunIDs(stored))
+	require.Equal(t, listedRunIDs(stored), listedRunIDs(mustListRuns(t, store)))
+}
+
+func expectedPrunedRunIDs(t *testing.T, current client.RunRecord, old []client.RunRecord, limit int) []string {
+	t.Helper()
+	ordered := make([]client.RunRecord, 0, len(old)+1)
+	ordered = append(ordered, current)
+	for i := len(old) - 1; i >= 0; i-- {
+		ordered = append(ordered, old[i])
+	}
+	empty, err := encodeRunRecords([]client.RunRecord{})
+	require.NoError(t, err)
+	encoded := make([][]byte, len(ordered))
+	for i := range ordered {
+		raw, err := json.Marshal(ordered[i])
+		require.NoError(t, err)
+		encoded[i] = raw
+	}
+	total := len(empty) + len(encoded[0])
+	keep := 1
+	for keep < len(encoded) {
+		next := total + len(encoded[keep]) + 1
+		if next > limit {
+			break
+		}
+		total = next
+		keep++
+	}
+	raw, err := encodeRunRecords(ordered[:keep])
+	require.NoError(t, err)
+	require.Len(t, raw, total)
+	require.LessOrEqual(t, len(raw), limit)
+	if keep < len(encoded) {
+		rawNext, err := encodeRunRecords(ordered[:keep+1])
+		require.NoError(t, err)
+		require.Greater(t, len(rawNext), limit)
+	}
+	ids := make([]string, keep)
+	for i := 0; i < keep; i++ {
+		ids[i] = ordered[i].RunID
+	}
+	return ids
+}
+
+func TestRunStoreRejectsInvalidUTF8Identifiers(t *testing.T) {
+	backends := []struct {
+		name string
+		open func(*testing.T, *time.Time) RunStore
+	}{
+		{"memory", func(t *testing.T, now *time.Time) RunStore {
+			return useRunStore(t, NewMemoryRunStore(RunStoreConfig{Clock: func() time.Time { return *now }}))
+		}},
+		{"file", func(t *testing.T, now *time.Time) RunStore {
+			return openTestFileRunStore(t, filepath.Join(t.TempDir(), "runs.json"), RunStoreConfig{Clock: func() time.Time { return *now }})
+		}},
+		{"dapr", func(t *testing.T, now *time.Time) RunStore {
+			return useRunStore(t, NewDaprRunStore(&runStateSpy{}, RunStoreConfig{Clock: func() time.Time { return *now }}))
+		}},
+	}
+	badIDs := []string{"file-\xf6", "file-\xf8"}
+	for _, backend := range backends {
+		t.Run(backend.name, func(t *testing.T) {
+			now := runTestTime()
+			s := backend.open(t, &now)
+			seed := richRunRequest("utf8-seed")
+			mustUpsertRun(t, s, seed, true)
+			before := mustGetRun(t, s, seed.RunID)
+			for _, badID := range badIDs {
+				cases := []struct {
+					name string
+					run  func() error
+				}{
+					{"planned task_id", func() error {
+						req := client.UpsertRunRequest{RunID: seed.RunID, Namespace: seed.Namespace, PlannedNodes: []client.PlannedNode{{TaskID: badID}}}
+						_, err := s.Upsert(t.Context(), req, false)
+						return err
+					}},
+					{"planned depends_on", func() error {
+						req := client.UpsertRunRequest{RunID: seed.RunID, Namespace: seed.Namespace, PlannedNodes: []client.PlannedNode{{TaskID: "planned", DependsOn: []string{badID}}}}
+						_, err := s.Upsert(t.Context(), req, false)
+						return err
+					}},
+					{"planned parent_task_ids", func() error {
+						req := client.UpsertRunRequest{RunID: seed.RunID, Namespace: seed.Namespace, PlannedNodes: []client.PlannedNode{{TaskID: "planned", ParentTaskIDs: []string{badID}}}}
+						_, err := s.Upsert(t.Context(), req, false)
+						return err
+					}},
+					{"attached task_id", func() error {
+						_, err := s.AttachTasks(t.Context(), model.RunRef{RunID: seed.RunID}, seed.Namespace, []string{badID})
+						return err
+					}},
+				}
+				for _, tc := range cases {
+					t.Run(tc.name+"/"+fmt.Sprintf("%x", badID[len(badID)-1]), func(t *testing.T) {
+						requireInvalidRun(t, tc.run())
+						require.Equal(t, before, mustGetRun(t, s, seed.RunID))
+						require.Equal(t, []client.RunRecord{before}, mustListRuns(t, s))
+					})
+				}
+			}
+			t.Run("distinct invalid IDs rejected as a batch", func(t *testing.T) {
+				req := client.UpsertRunRequest{RunID: seed.RunID, Namespace: seed.Namespace, PlannedNodes: []client.PlannedNode{{TaskID: badIDs[0]}, {TaskID: badIDs[1]}}}
+				_, err := s.Upsert(t.Context(), req, false)
+				requireInvalidRun(t, err)
+				_, err = s.AttachTasks(t.Context(), model.RunRef{RunID: seed.RunID}, seed.Namespace, badIDs)
+				requireInvalidRun(t, err)
+				require.Equal(t, before, mustGetRun(t, s, seed.RunID))
+				require.Equal(t, []client.RunRecord{before}, mustListRuns(t, s))
+			})
+		})
+	}
+}
+
+func TestRunStoreValidUnicodeIdentifiersRoundTrip(t *testing.T) {
+	now := runTestTime()
+	cfg := RunStoreConfig{Clock: func() time.Time { return now }}
+	plannedID := "计划-�-file"
+	depID := "依赖-�-upstream"
+	parentID := "父-�-parent"
+	taskID := "任务-�-attached"
+	req := client.UpsertRunRequest{
+		RunID:     "unicode-run",
+		Namespace: "team-a",
+		PlannedNodes: []client.PlannedNode{{
+			TaskID:        plannedID,
+			DependsOn:     []string{depID},
+			ParentTaskIDs: []string{parentID},
+		}},
+	}
+	want := func(s RunStore) {
+		t.Helper()
+		got := mustGetRun(t, s, req.RunID)
+		require.Equal(t, req.PlannedNodes, got.PlannedNodes)
+		require.Equal(t, []string{taskID}, got.TaskIDs)
+		require.Equal(t, []string{req.RunID}, listedRunIDs(mustListRuns(t, s)))
+	}
+	t.Run("file reopen", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "runs.json")
+		first, err := NewFileRunStore(path, cfg)
+		require.NoError(t, err)
+		mustUpsertRun(t, first, req, true)
+		mustAttachRun(t, first, model.RunRef{RunID: req.RunID}, req.Namespace, []string{taskID})
+		require.NoError(t, first.Close())
+		second, err := NewFileRunStore(path, cfg)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, second.Close()) })
+		want(second)
+	})
+	t.Run("fresh dapr store", func(t *testing.T) {
+		spy := &runStateSpy{}
+		first := useRunStore(t, NewDaprRunStore(spy, cfg))
+		mustUpsertRun(t, first, req, true)
+		mustAttachRun(t, first, model.RunRef{RunID: req.RunID}, req.Namespace, []string{taskID})
+		second := useRunStore(t, NewDaprRunStore(spy, cfg))
+		want(second)
+	})
 }

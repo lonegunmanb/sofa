@@ -127,8 +127,6 @@ func TestTaskSpecValidateRunAndParents(t *testing.T) {
 
 func assertPendingRunValidation(t *testing.T, err error, valid bool) {
 	t.Helper()
-	// PENDING_IMPL: the validator accepts exactly the metadata allowed above.
-	t.Skip("pending implementation in next worker")
 	if valid {
 		require.NoError(t, err)
 	} else {

@@ -37,8 +37,6 @@ func TestTaskStateRunMetadataIsolation(t *testing.T) {
 
 			copied.Run.DisplayName = "mutated copy"
 			copied.ParentTaskIDs[0] = "mutated first parent"
-			// PENDING_IMPL: edits to a snapshot or candidate cannot leak into the source.
-			t.Skip("pending implementation in next worker")
 			require.Equal(t, "Import 1", st.Task.Spec.Run.DisplayName)
 			require.Equal(t, []string{"parent-1", "parent-2"}, st.Task.Spec.ParentTaskIDs)
 

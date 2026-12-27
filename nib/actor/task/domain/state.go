@@ -192,6 +192,11 @@ func cloneSpec(in model.TaskSpec) model.TaskSpec {
 	out.Inputs = cloneRefs(in.Inputs)
 	out.SecretRefs = append([]model.SecretRef(nil), in.SecretRefs...)
 	out.DependsOn = append([]model.TaskDependency(nil), in.DependsOn...)
+	out.ParentTaskIDs = append([]string(nil), in.ParentTaskIDs...)
+	if in.Run != nil {
+		run := *in.Run
+		out.Run = &run
+	}
 	out.Resources.Affinities = append([]model.Affinity(nil), in.Resources.Affinities...)
 	out.Resources.Tolerations = append([]string(nil), in.Resources.Tolerations...)
 	if in.RequeueOnWorkerLoss != nil {
