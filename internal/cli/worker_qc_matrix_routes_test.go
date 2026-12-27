@@ -294,35 +294,21 @@ func TestQC215cEmbeddedProductionMuxSidecarRoutes(t *testing.T) {
 	require.NoError(t, mountNibWorkerHandlers(srv, wd))
 	handler := srv.InternalHandler()
 
-	askBody := `{"run_id":"qc-run","node_addr":"worker.a","epoch":1,"question":"status?"}`
-	targetBody := `{"run_id":"qc-run","node_addr":"worker.a","epoch":1}`
+	interactBody := `{"task_id":"missing","method":"ask"}`
 
 	for _, path := range []string{"/sidecar_ask", "/sidecar_get", "/sidecar_reset"} {
-		rec := qcPostMuxRoute(t, handler, path, "", askBody)
-		assert.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
+		rec := qcPostMuxRoute(t, handler, path, "worker-token", interactBody)
+		assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
 	}
 
-	askRec := qcPostMuxRoute(t, handler, "/sidecar_ask", "worker-token", askBody)
-	require.Equal(t, http.StatusOK, askRec.Code, askRec.Body.String())
-	var askResp struct {
-		ErrorCode string `json:"error_code"`
-	}
-	require.NoError(t, json.Unmarshal(askRec.Body.Bytes(), &askResp))
-	assert.Equal(t, "NODE_NOT_RUNNING", askResp.ErrorCode)
+	noToken := qcPostMuxRoute(t, handler, "/interact_task", "", interactBody)
+	assert.Equal(t, http.StatusUnauthorized, noToken.Code, noToken.Body.String())
 
-	getRec := qcPostMuxRoute(t, handler, "/sidecar_get", "worker-token", targetBody)
-	require.Equal(t, http.StatusOK, getRec.Code, getRec.Body.String())
-	var getResp struct {
-		Running bool `json:"running"`
+	interactRec := qcPostMuxRoute(t, handler, "/interact_task", "worker-token", interactBody)
+	require.Equal(t, http.StatusConflict, interactRec.Code, interactRec.Body.String())
+	var interactResp struct {
+		Code string `json:"code"`
 	}
-	require.NoError(t, json.Unmarshal(getRec.Body.Bytes(), &getResp))
-	assert.False(t, getResp.Running)
-
-	resetRec := qcPostMuxRoute(t, handler, "/sidecar_reset", "worker-token", targetBody)
-	require.Equal(t, http.StatusOK, resetRec.Code, resetRec.Body.String())
-	var resetResp struct {
-		Closed bool `json:"closed"`
-	}
-	require.NoError(t, json.Unmarshal(resetRec.Body.Bytes(), &resetResp))
-	assert.False(t, resetResp.Closed)
+	require.NoError(t, json.Unmarshal(interactRec.Body.Bytes(), &interactResp))
+	assert.Equal(t, "TASK_NOT_RUNNING", interactResp.Code)
 }

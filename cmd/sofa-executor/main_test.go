@@ -265,14 +265,12 @@ func TestGRPCRuntimePauseRequestedReconnectsWatchPause(t *testing.T) {
 type recordingControlRuntimeServer struct {
 	nibexecutorv1.UnimplementedRuntimeServiceServer
 
-	mu         sync.Mutex
-	saves      []*nibexecutorv1.SaveCheckpointRequest
-	gets       []*nibexecutorv1.GetArtifactRequest
-	puts       []*nibexecutorv1.PutArtifactRequest
-	answers    []*nibexecutorv1.AnswerDecisionRequest
-	registers  []*nibexecutorv1.RegisterSessionRequest
-	decisions  []*nibexecutorv1.Decision
-	registered *nibexecutorv1.RegisterSessionResponse
+	mu        sync.Mutex
+	saves     []*nibexecutorv1.SaveCheckpointRequest
+	gets      []*nibexecutorv1.GetArtifactRequest
+	puts      []*nibexecutorv1.PutArtifactRequest
+	answers   []*nibexecutorv1.AnswerDecisionRequest
+	decisions []*nibexecutorv1.Decision
 }
 
 func (s *recordingControlRuntimeServer) Describe(context.Context, *nibexecutorv1.DescribeRuntimeRequest) (*nibexecutorv1.DescribeRuntimeResponse, error) {
@@ -333,17 +331,6 @@ func (s *recordingControlRuntimeServer) DrainDecisions(context.Context, *nibexec
 	return &nibexecutorv1.DrainDecisionsResponse{Decisions: decisions}, nil
 }
 
-func (s *recordingControlRuntimeServer) RegisterSession(_ context.Context, req *nibexecutorv1.RegisterSessionRequest) (*nibexecutorv1.RegisterSessionResponse, error) {
-	s.mu.Lock()
-	s.registers = append(s.registers, req)
-	reply := s.registered
-	s.mu.Unlock()
-	if reply != nil {
-		return reply, nil
-	}
-	return &nibexecutorv1.RegisterSessionResponse{Accepted: true}, nil
-}
-
 func startExecutorControlRuntimeServer(t *testing.T, srv nibexecutorv1.RuntimeServiceServer) string {
 	t.Helper()
 	listener, err := net.Listen("unix", filepath.Join(t.TempDir(), "runtime.sock"))
@@ -372,8 +359,7 @@ func TestDialExecutorRuntimeRejectsMalformedControlBeforeSanitization(t *testing
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	srv := &recordingControlRuntimeServer{
-		decisions:  []*nibexecutorv1.Decision{{Id: "decision-1", Prompt: "drain \xff", Target: "qc"}},
-		registered: &nibexecutorv1.RegisterSessionResponse{Accepted: false, Reason: "rejected \xff"},
+		decisions: []*nibexecutorv1.Decision{{Id: "decision-1", Prompt: "drain \xff", Target: "qc"}},
 	}
 	path := startExecutorControlRuntimeServer(t, srv)
 	rt, err := dialExecutorRuntime(ctx, sofaexecutor.AssignedTask{TaskID: "task-1", LeaseID: "lease-1"}, "unix://"+path)
@@ -415,13 +401,6 @@ func TestDialExecutorRuntimeRejectsMalformedControlBeforeSanitization(t *testing
 	require.Len(t, drained.GetDecisions(), 1)
 	assert.True(t, utf8.ValidString(drained.GetDecisions()[0].GetPrompt()))
 	assert.Equal(t, "drain \uFFFD", drained.GetDecisions()[0].GetPrompt())
-	registered, err := rt.client.RegisterSession(ctx, &nibexecutorv1.RegisterSessionRequest{
-		Session: &nibexecutorv1.SessionRecord{Role: "work", SessionId: "session-1"},
-	})
-	require.NoError(t, err)
-	assert.True(t, utf8.ValidString(registered.GetReason()))
-	assert.Equal(t, "rejected \uFFFD", registered.GetReason())
-
 	srv.mu.Lock()
 	require.Len(t, srv.answers, 1)
 	assert.True(t, utf8.ValidString(srv.answers[0].GetPrompt()))
@@ -623,7 +602,6 @@ type fakeRuntimeDecisionServer struct {
 	nibexecutorv1.UnimplementedRuntimeServiceServer
 	decisions         []*nibexecutorv1.Decision
 	answered          []*nibexecutorv1.AnswerDecisionRequest
-	registered        []*nibexecutorv1.SessionRecord
 	hostHelperEnv     []string
 	hostHelperErr     error
 	hostHelperRequest *nibexecutorv1.PrepareHostHelperRequest
@@ -644,11 +622,6 @@ func (s *fakeRuntimeDecisionServer) DrainDecisions(context.Context, *nibexecutor
 func (s *fakeRuntimeDecisionServer) AnswerDecision(_ context.Context, req *nibexecutorv1.AnswerDecisionRequest) (*nibexecutorv1.AnswerDecisionResponse, error) {
 	s.answered = append(s.answered, req)
 	return &nibexecutorv1.AnswerDecisionResponse{}, nil
-}
-
-func (s *fakeRuntimeDecisionServer) RegisterSession(_ context.Context, req *nibexecutorv1.RegisterSessionRequest) (*nibexecutorv1.RegisterSessionResponse, error) {
-	s.registered = append(s.registered, req.GetSession())
-	return &nibexecutorv1.RegisterSessionResponse{Accepted: true}, nil
 }
 
 func TestGRPCDecisionClientDrainDecisions(t *testing.T) {
@@ -686,14 +659,6 @@ func TestGRPCDecisionClientDrainDecisions(t *testing.T) {
 	assert.Equal(t, "mcp-client", decisions[0].SourceClientName)
 	assert.JSONEq(t, `"yes"`, string(decisions[0].Answer))
 
-	sessionClient := grpcSessionManager{client: nibexecutorv1.NewRuntimeServiceClient(conn)}
-	err = sessionClient.RegisterSession(ctx, sofaexecutor.SessionRegistration{
-		Role: "work", SessionID: "grpc-work-session", SupportsSessionFork: true, HarnessName: "codex",
-	})
-	require.NoError(t, err)
-	require.Len(t, fakeServer.registered, 1)
-	assert.Equal(t, "grpc-work-session", fakeServer.registered[0].GetSessionId())
-	assert.Equal(t, "work", fakeServer.registered[0].GetRole())
 }
 
 func TestGRPCDecisionClientSanitizesFreeFormPrompts(t *testing.T) {

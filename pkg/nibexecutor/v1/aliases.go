@@ -21,7 +21,6 @@ const (
 	RuntimeService_GetArtifact_FullMethodName       = "/nib.executor.v1.RuntimeService/GetArtifact"
 	RuntimeService_AnswerDecision_FullMethodName    = "/nib.executor.v1.RuntimeService/AnswerDecision"
 	RuntimeService_DrainDecisions_FullMethodName    = "/nib.executor.v1.RuntimeService/DrainDecisions"
-	RuntimeService_RegisterSession_FullMethodName   = "/nib.executor.v1.RuntimeService/RegisterSession"
 	RuntimeService_PrepareHostHelper_FullMethodName = "/nib.executor.v1.RuntimeService/PrepareHostHelper"
 	RuntimeService_WatchPause_FullMethodName        = "/nib.executor.v1.RuntimeService/WatchPause"
 )
@@ -48,10 +47,6 @@ type (
 	DescribeRuntimeRequest            = nib.DescribeRuntimeRequest
 	SandboxCapability                 = nib.SandboxCapability
 	LLMProxyCapability                = nib.LLMProxyCapability
-	SessionCapability                 = nib.SessionCapability
-	SessionRecord                     = nib.SessionRecord
-	RegisterSessionRequest            = nib.RegisterSessionRequest
-	RegisterSessionResponse           = nib.RegisterSessionResponse
 	RuntimeCapabilities               = nib.RuntimeCapabilities
 	DescribeRuntimeResponse           = nib.DescribeRuntimeResponse
 	SaveCheckpointRequest             = nib.SaveCheckpointRequest

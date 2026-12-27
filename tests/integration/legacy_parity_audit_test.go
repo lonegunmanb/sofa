@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	genregistry "github.com/lonegunmanb/sofa/nib/actor/gen/registry"
 	gentask "github.com/lonegunmanb/sofa/nib/actor/gen/task"
 	regtypes "github.com/lonegunmanb/sofa/nib/actor/registry"
@@ -34,7 +35,6 @@ import (
 	"github.com/lonegunmanb/sofa/nib/model"
 	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/lonegunmanb/sofa/nib/session"
-	"github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 
 type parityTestRef struct {
@@ -91,8 +91,10 @@ var parityRows = []parityRow{
 	{
 		Name: "Sidecar Ask native-session fork registration and quota/stall watchdog",
 		Tests: []parityTestRef{
-			{Name: "TestWorkerExposesLiveSessionRegistryWhileExecuting", File: "nib/worker/worker_test.go"},
-			{Name: "TestSofaWorkerExecutorRegistersLiveSessionsInRuntimeManager", File: "internal/worker/runner/sofa_executors_test.go"},
+			{Name: "TestSlice285eProductionFactoriesInjectSidecarOpener", File: "internal/cli/sidecar_events_qc_test.go"},
+			{Name: "TestSlice285eInteractTaskStreamsNDJSON", File: "internal/cli/sidecar_events_qc_test.go"},
+			{Name: "TestSlice285eFactoryInteractTaskStreamsProductionSidecar", File: "internal/cli/sidecar_events_qc_test.go"},
+			{Name: "TestLiveSessionRegistrationFromWorkAndQCMountLayouts", File: "internal/worker/runner/sidecar_executor_test.go"},
 			{Name: "TestSidecarExecutorContainerReadOnlyLayoutAndForkConfig", File: "internal/worker/runner/sidecar_executor_test.go"},
 			{Name: "TestLiveSessionRegistryRegisterResolveSnapshot", File: "internal/worker/runner/sidecar_executor_test.go"},
 			{Name: "TestLiveSessionRegistryRejectsArbitrationExperts", File: "internal/worker/runner/sidecar_executor_test.go"},
@@ -833,7 +835,6 @@ func auditHumanWaitAndInterjection(t *testing.T) {
 
 func auditSessionForkAndQuota(t *testing.T) {
 	t.Helper()
-	ctx := context.Background()
 	quota, err := session.NewQuotaTracker(map[string]int{"shell": 1})
 	require.NoError(t, err)
 	require.NoError(t, quota.Reserve("shell"))
@@ -841,9 +842,9 @@ func auditSessionForkAndQuota(t *testing.T) {
 	quota.Rollback("shell")
 	require.NoError(t, quota.Reserve("shell"))
 
-	sessions := executor.NewSessionRegistry()
-	require.NoError(t, sessions.RegisterSession(ctx, executor.SessionRegistration{
-		Role: "work", SessionID: "native-work-session", SupportsSessionFork: true, HarnessName: "codex",
+	sessions := runner.NewLiveSessionRegistry()
+	require.True(t, sessions.Register(runner.LiveSessionRecord{
+		Role: runner.SidecarRoleWork, SessionID: "native-work-session", SupportsSessionFork: true, HarnessName: "codex",
 	}))
 	record, err := sessions.Resolve("work")
 	require.NoError(t, err)

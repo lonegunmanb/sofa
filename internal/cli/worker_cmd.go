@@ -188,11 +188,11 @@ func startStandaloneWorker(
 		BlobStore:              blobStore,
 		TaskBlobStore:          newEnvTaskBlobStoreResolverWithProvider(os.LookupEnv, cpClientProvider),
 		SandboxEngine:          eng,
+		SidecarEventSink:       runner.NewDaprSidecarEventSink(cpClientProvider),
 		TempDir:                startup.tempDir,
 		PluginDir:              strings.TrimSpace(cfg.pluginDir),
 		Registry:               nibworker.DaprRegistryClient{ClientProvider: cpClientProvider},
 		Tasks:                  nibworker.DaprTaskClient{ClientProvider: cpClientProvider},
-		SidecarEventSink:       nibworker.DaprSidecarEventSink{ClientProvider: cpClientProvider},
 		SecretResolver: configBackedSecretResolver{
 			clientProvider: cpClientProvider,
 			lookupEnv:      os.LookupEnv,
@@ -580,6 +580,7 @@ type workerRuntimeOptions struct {
 	BlobStore              blob.Store
 	TaskBlobStore          func(ctx context.Context, runID, nodeAddr string, epoch uint64) (blob.Store, error)
 	SandboxEngine          sandboxruntime.Engine
+	SidecarEventSink       runner.SidecarEventSink
 	TempDir                string
 	PluginDir              string
 	Executors              nibexecutor.ExecutorRegistry
@@ -587,8 +588,6 @@ type workerRuntimeOptions struct {
 	Tasks                  nibworker.TaskClient
 	SecretResolver         secrets.SecretResolver
 	HostHelpers            map[string]nibworker.HostHelperRegistration
-	SidecarOpener          nibworker.SidecarOpener
-	SidecarEventSink       nibworker.SidecarEventSink
 	ActionGitHubAPIBase    string
 	ActionHTTPClient       *http.Client
 }
@@ -621,15 +620,11 @@ func newTaskWorkerFromRuntimeOptions(opts workerRuntimeOptions) (*nibworker.Task
 			opts.PluginDir,
 			opts.TempDir,
 			opts.ToolCacheDir,
-			runner.NibSidecarEventSink{Sink: opts.SidecarEventSink},
+			opts.SidecarEventSink,
 		)
 		if err != nil {
 			return nil, err
 		}
-	}
-	sidecarOpener := opts.SidecarOpener
-	if sidecarOpener == nil {
-		sidecarOpener = buildWorkerSidecarOpener(executors, opts.ToolCacheDir)
 	}
 	processID := strings.TrimSpace(opts.ProcessID)
 	if processID == "" {
@@ -644,11 +639,9 @@ func newTaskWorkerFromRuntimeOptions(opts workerRuntimeOptions) (*nibworker.Task
 		taskBlobStore = newEnvTaskBlobStoreResolver(os.LookupEnv)
 	}
 	workerOpts := nibworker.Options{
-		ProcessID:        processID,
-		AppID:            appID,
-		Executors:        executors,
-		SidecarOpener:    sidecarOpener,
-		SidecarEventSink: opts.SidecarEventSink,
+		ProcessID: processID,
+		AppID:     appID,
+		Executors: executors,
 		Capacity: nibworker.Capacity{
 			MaxConcurrency:         opts.MaxConcurrency,
 			Arch:                   opts.Arch,
@@ -736,42 +729,6 @@ func newSofaSidecarOpener(sessionLauncher runner.SessionLauncher) *runner.SofaSi
 
 func newWorkerSessionLauncher(toolCacheDir string, startTimeout time.Duration) runner.SessionLauncher {
 	return devSessionLauncher(harnessinstaller.NewInstaller(), toolCacheDir, startTimeout)
-}
-
-func buildWorkerSidecarOpener(executors nibexecutor.ExecutorRegistry, toolCacheDir string) nibworker.SidecarOpener {
-	launcher := workerSidecarLauncher(executors, toolCacheDir)
-	sidecarExecutor := &runner.SidecarExecutor{
-		ContainerLauncher: launcher,
-		HostLauncher:      launcher,
-		Installer:         harnessinstaller.NewInstaller(),
-		StartTimeout:      2 * time.Minute,
-	}
-	return &runner.SofaSidecarBridge{Opener: &runner.SofaSidecarOpener{Executor: sidecarExecutor}}
-}
-
-func workerSidecarLauncher(executors nibexecutor.ExecutorRegistry, toolCacheDir string) runner.SessionLauncher {
-	if executors != nil {
-		if exec, ok := executors.Lookup(runner.SofaWorkerExecutorName); ok {
-			if workerExecutor, found := unwrapSofaWorkerExecutor(exec); found && workerExecutor.SessionLauncher != nil {
-				return workerExecutor.SessionLauncher
-			}
-		}
-	}
-	return newWorkerSessionLauncher(toolCacheDir, 2*time.Minute)
-}
-
-func unwrapSofaWorkerExecutor(exec nibexecutor.TaskExecutor) (*runner.SofaWorkerExecutor, bool) {
-	switch typed := exec.(type) {
-	case *runner.SofaWorkerExecutor:
-		return typed, typed != nil
-	case *embeddedTempRootExecutor:
-		if typed == nil {
-			return nil, false
-		}
-		return unwrapSofaWorkerExecutor(typed.inner)
-	default:
-		return nil, false
-	}
 }
 
 // workerDaemonNew makes TaskWorker construction injectable so startup tests can capture the

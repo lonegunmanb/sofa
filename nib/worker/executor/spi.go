@@ -174,9 +174,6 @@ type SandboxManager interface{}
 // executors.
 type LLMProxyManager interface{}
 
-// SessionManager is the opaque session capability handle exposed to executors.
-type SessionManager interface{}
-
 // ArtifactStore is the blob capability exposed to executors.
 type ArtifactStore interface {
 	Put(ctx context.Context, key string, r io.Reader, expectedSHA256 string) (blob.ObjectMeta, error)
@@ -262,7 +259,6 @@ type DecisionDrainer interface {
 type Runtime interface {
 	Sandboxes() SandboxManager
 	LLMProxy() LLMProxyManager
-	Sessions() SessionManager
 	Artifacts() ArtifactStore
 	Checkpoints() CheckpointStore
 	Events() EventSink

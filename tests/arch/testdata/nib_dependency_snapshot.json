@@ -11,6 +11,24 @@
     "sofa_internal": "github.com/lonegunmanb/sofa/internal"
   },
   "nib_packages": {
+    "github.com/lonegunmanb/sofa/nib/actor/depgate": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/model"
+      ]
+    },
+    "github.com/lonegunmanb/sofa/nib/actor/depgate/domain": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/actor/depgate",
+        "github.com/lonegunmanb/sofa/nib/model"
+      ]
+    },
+    "github.com/lonegunmanb/sofa/nib/actor/depgate/runtime": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/actor/depgate",
+        "github.com/lonegunmanb/sofa/nib/actor/depgate/domain",
+        "github.com/lonegunmanb/sofa/nib/actorrt"
+      ]
+    },
     "github.com/lonegunmanb/sofa/nib/actor/gen/registry": {
       "imports": [
         "github.com/lonegunmanb/sofa/nib/actor/registry",
@@ -116,6 +134,11 @@
         "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/sched",
         "github.com/lonegunmanb/sofa/nib/worker"
+      ]
+    },
+    "github.com/lonegunmanb/sofa/nib/contracts/depgate": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/actorspec"
       ]
     },
     "github.com/lonegunmanb/sofa/nib/contracts/turngate": {
@@ -318,7 +341,6 @@
         "github.com/lonegunmanb/sofa/nib/llmproxy",
         "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/protocol",
-        "github.com/lonegunmanb/sofa/nib/redact",
         "github.com/lonegunmanb/sofa/nib/sched",
         "github.com/lonegunmanb/sofa/nib/turnrt",
         "github.com/lonegunmanb/sofa/nib/worker/executor",
@@ -699,7 +721,6 @@
         "github.com/lonegunmanb/sofa/nib/daprhost",
         "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/protocol",
-        "github.com/lonegunmanb/sofa/nib/session",
         "github.com/zclconf/go-cty/cty"
       ]
     },
@@ -936,6 +957,7 @@
         "github.com/lonegunmanb/sofa/nib/provider",
         "github.com/lonegunmanb/sofa/nib/session",
         "github.com/lonegunmanb/sofa/nib/session/gen/turngate/domain",
+        "github.com/lonegunmanb/sofa/nib/spec",
         "github.com/lonegunmanb/sofa/nib/tool/runtime"
       ]
     },
@@ -1085,6 +1107,7 @@
         "github.com/lonegunmanb/sofa/nib/actor/registry",
         "github.com/lonegunmanb/sofa/nib/artifact",
         "github.com/lonegunmanb/sofa/nib/blob",
+        "github.com/lonegunmanb/sofa/nib/daprhost",
         "github.com/lonegunmanb/sofa/nib/harness",
         "github.com/lonegunmanb/sofa/nib/harness/installer",
         "github.com/lonegunmanb/sofa/nib/harness/runtime",
@@ -1099,6 +1122,7 @@
         "github.com/lonegunmanb/sofa/nib/worker",
         "github.com/lonegunmanb/sofa/nib/worker/daemon",
         "github.com/lonegunmanb/sofa/nib/worker/executor",
+        "github.com/lonegunmanb/sofa/nib/worker/secrets",
         "github.com/lonegunmanb/sofa/pkg/hosthelper/git",
         "github.com/zclconf/go-cty/cty",
         "github.com/zclconf/go-cty/cty/json"

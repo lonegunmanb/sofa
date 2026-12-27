@@ -9,7 +9,6 @@ import (
 
 	"github.com/google/uuid"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
-	nibworker "github.com/lonegunmanb/sofa/nib/worker"
 	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/lonegunmanb/sofa/nib/worker/secrets"
 )
@@ -83,36 +82,6 @@ type sidecarTask struct {
 // E-Stop cleanup) on the lifetime-independent sofa.node.sidecar PubSub topic.
 type SidecarEventSink interface {
 	EmitSidecarEvent(ctx context.Context, event SidecarEvent) error
-}
-
-// NibSidecarEventSink adapts the runner sidecar event type to the nib worker event sink used by
-// the production Dapr PubSub publisher.
-type NibSidecarEventSink struct {
-	Sink nibworker.SidecarEventSink
-}
-
-// EmitSidecarEvent converts and forwards one runner sidecar event to the wrapped nib sink.
-func (s NibSidecarEventSink) EmitSidecarEvent(ctx context.Context, event SidecarEvent) error {
-	if s.Sink == nil {
-		return nil
-	}
-	return s.Sink.EmitSidecarEvent(ctx, nibworker.SidecarEvent{
-		RunID:            event.RunID,
-		NodeAddr:         event.NodeAddr,
-		Epoch:            event.Epoch,
-		Kind:             event.Kind,
-		TurnID:           event.TurnID,
-		SidecarSessionID: event.SidecarSessionID,
-		SourceRole:       event.SourceRole,
-		SourceSessionID:  event.SourceSessionID,
-		SessionRole:      event.SourceRole,
-		SessionID:        event.SourceSessionID,
-		ToolCallID:       event.ToolCallID,
-		ToolName:         event.ToolName,
-		Text:             event.Text,
-		Error:            event.Error,
-		Timestamp:        event.Timestamp,
-	})
 }
 
 // SidecarManager owns the read-only sidecar sessions of every running task, indexed by task ID.

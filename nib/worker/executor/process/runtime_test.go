@@ -29,13 +29,6 @@ type fakeSandboxCapability struct {
 
 func (f fakeSandboxCapability) Endpoint() string { return f.endpoint }
 
-type fakeSessionCapability struct {
-	*executor.SessionRegistry
-	endpoint string
-}
-
-func (f fakeSessionCapability) Endpoint() string { return f.endpoint }
-
 type fakeLLMProxyCapability struct {
 	socket          string
 	containerSocket string
@@ -65,7 +58,6 @@ func (f fakeSecretAccess) ScrubStreamChunk(raw []byte) (string, []byte) {
 type fakeRuntime struct {
 	sandboxes   executor.SandboxManager
 	proxy       executor.LLMProxyManager
-	sessions    executor.SessionManager
 	artifacts   executor.ArtifactStore
 	checkpoints executor.CheckpointStore
 	events      executor.EventSink
@@ -76,7 +68,6 @@ type fakeRuntime struct {
 
 func (f *fakeRuntime) Sandboxes() executor.SandboxManager    { return f.sandboxes }
 func (f *fakeRuntime) LLMProxy() executor.LLMProxyManager    { return f.proxy }
-func (f *fakeRuntime) Sessions() executor.SessionManager     { return f.sessions }
 func (f *fakeRuntime) Artifacts() executor.ArtifactStore     { return f.artifacts }
 func (f *fakeRuntime) Checkpoints() executor.CheckpointStore { return f.checkpoints }
 func (f *fakeRuntime) Events() executor.EventSink            { return f.events }
@@ -242,11 +233,9 @@ func TestRuntimeServiceDescribeAndReverseOperations(t *testing.T) {
 		Target: "qc",
 	}}}
 	artifacts := newFakeArtifactStore()
-	sessions := fakeSessionCapability{SessionRegistry: executor.NewSessionRegistry(), endpoint: "unix:///tmp/session.sock"}
 	rt := &fakeRuntime{
 		sandboxes:   fakeSandboxCapability{endpoint: "unix:///tmp/sandbox.sock"},
 		proxy:       fakeLLMProxyCapability{socket: "/tmp/llm-proxy.sock", containerSocket: "/.nib/llm-proxy.sock", virtualToken: "vir-ephemeral", upstream: "api.openai.com", env: []string{"LLM_PROXY=/.nib/llm-proxy.sock"}},
-		sessions:    sessions,
 		artifacts:   artifacts,
 		checkpoints: checkpoints,
 		events:      events,
@@ -277,8 +266,6 @@ func TestRuntimeServiceDescribeAndReverseOperations(t *testing.T) {
 	assert.Equal(t, "vir-ephemeral", capabilities.GetLlmProxy().GetVirtualToken())
 	assert.Equal(t, "api.openai.com", capabilities.GetLlmProxy().GetPrimaryUpstreamHost())
 	assert.Equal(t, []string{"LLM_PROXY=/.nib/llm-proxy.sock"}, capabilities.GetLlmProxy().GetEnv())
-	assert.True(t, capabilities.GetSessions().GetAvailable())
-	assert.Equal(t, "unix:///tmp/session.sock", capabilities.GetSessions().GetEndpoint())
 	assert.True(t, capabilities.GetArtifacts())
 	assert.True(t, capabilities.GetCheckpoints())
 	assert.True(t, capabilities.GetEvents())
@@ -365,18 +352,6 @@ func TestRuntimeServiceDescribeAndReverseOperations(t *testing.T) {
 	assert.Equal(t, "decision-late", drained.GetDecisions()[0].GetId())
 	assert.Equal(t, "qc", drained.GetDecisions()[0].GetTarget())
 	assert.JSONEq(t, `"keep going"`, string(drained.GetDecisions()[0].GetAnswerJson()))
-
-	registerResp, err := client.RegisterSession(ctx, &nibexecutorv1.RegisterSessionRequest{
-		Session: &nibexecutorv1.SessionRecord{
-			Role: "work", SessionId: "rt-work-session", SupportsSessionFork: true, HarnessName: "codex",
-		},
-	})
-	require.NoError(t, err)
-	assert.True(t, registerResp.GetAccepted())
-	registered, err := sessions.Resolve("work")
-	require.NoError(t, err)
-	assert.Equal(t, "rt-work-session", registered.SessionID)
-	assert.True(t, registered.SupportsSessionFork)
 
 	watchStream, err := client.WatchPause(ctx, &nibexecutorv1.WatchPauseRequest{TaskId: "task-runtime", LeaseId: "lease-runtime"})
 	require.NoError(t, err)

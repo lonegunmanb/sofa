@@ -31,7 +31,6 @@ type outcomeEventRuntime struct {
 
 func (r *outcomeEventRuntime) Sandboxes() nibworker.SandboxManager    { return nil }
 func (r *outcomeEventRuntime) LLMProxy() nibworker.LLMProxyManager    { return nil }
-func (r *outcomeEventRuntime) Sessions() nibworker.SessionManager     { return nil }
 func (r *outcomeEventRuntime) Artifacts() nibworker.ArtifactStore     { return nil }
 func (r *outcomeEventRuntime) Checkpoints() nibworker.CheckpointStore { return nil }
 func (r *outcomeEventRuntime) Events() nibworker.EventSink            { return r.events }

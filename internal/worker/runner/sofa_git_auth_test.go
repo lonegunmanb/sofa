@@ -22,7 +22,6 @@ type gitAuthTestRuntime struct {
 
 func (r *gitAuthTestRuntime) Sandboxes() nibworker.SandboxManager    { return nil }
 func (r *gitAuthTestRuntime) LLMProxy() nibworker.LLMProxyManager    { return nil }
-func (r *gitAuthTestRuntime) Sessions() nibworker.SessionManager     { return nil }
 func (r *gitAuthTestRuntime) Artifacts() nibworker.ArtifactStore     { return nil }
 func (r *gitAuthTestRuntime) Checkpoints() nibworker.CheckpointStore { return nil }
 func (r *gitAuthTestRuntime) Events() nibworker.EventSink            { return nil }
@@ -41,7 +40,6 @@ type plainTestRuntime struct{}
 
 func (plainTestRuntime) Sandboxes() nibworker.SandboxManager    { return nil }
 func (plainTestRuntime) LLMProxy() nibworker.LLMProxyManager    { return nil }
-func (plainTestRuntime) Sessions() nibworker.SessionManager     { return nil }
 func (plainTestRuntime) Artifacts() nibworker.ArtifactStore     { return nil }
 func (plainTestRuntime) Checkpoints() nibworker.CheckpointStore { return nil }
 func (plainTestRuntime) Events() nibworker.EventSink            { return nil }

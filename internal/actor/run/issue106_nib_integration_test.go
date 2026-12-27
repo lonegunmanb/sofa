@@ -336,7 +336,6 @@ type issue106MergeRuntime struct {
 
 func (r *issue106MergeRuntime) Sandboxes() nibworker.SandboxManager    { return nil }
 func (r *issue106MergeRuntime) LLMProxy() nibworker.LLMProxyManager    { return nil }
-func (r *issue106MergeRuntime) Sessions() nibworker.SessionManager     { return nil }
 func (r *issue106MergeRuntime) Artifacts() nibworker.ArtifactStore     { return nil }
 func (r *issue106MergeRuntime) Checkpoints() nibworker.CheckpointStore { return r.store }
 func (r *issue106MergeRuntime) Events() nibworker.EventSink            { return nil }

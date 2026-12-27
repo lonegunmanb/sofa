@@ -71,9 +71,6 @@ func (w *TaskWorker) MuxWithAppToken(appToken string) *chi.Mux {
 	mux.Post("/pause_task", w.handlePauseTask)
 	mux.Post("/enqueue_decision", w.handleEnqueueDecision)
 	mux.Post("/interact_task", w.handleInteractTask)
-	mux.Post("/sidecar_ask", w.handleSidecarAsk)
-	mux.Post("/sidecar_get", w.handleSidecarGet)
-	mux.Post("/sidecar_reset", w.handleSidecarReset)
 	w.mu.Lock()
 	hooks := append([]workerRouteHook(nil), w.routeHooks...)
 	w.mu.Unlock()
@@ -254,15 +251,14 @@ func (w *TaskWorker) beginStartReserve(req StartTaskReq) (*activeTask, *StartTas
 	case domain.ReserveAccepted:
 		ctx, cancel := context.WithCancel(w.epochCtx)
 		handle := &activeTask{
-			key:      resp.Key,
-			phase:    domain.PhaseReserving,
-			ctx:      ctx,
-			assign:   assignedTaskFromReq(req, resp.ProcessID, w.appID),
-			cancel:   cancel,
-			done:     make(chan struct{}),
-			pauseCh:  make(chan struct{}),
-			sessions: executor.NewSessionRegistry(),
-			exec:     resolvedExec,
+			key:     resp.Key,
+			phase:   domain.PhaseReserving,
+			ctx:     ctx,
+			assign:  assignedTaskFromReq(req, resp.ProcessID, w.appID),
+			cancel:  cancel,
+			done:    make(chan struct{}),
+			pauseCh: make(chan struct{}),
+			exec:    resolvedExec,
 		}
 		w.active[resp.Key] = handle
 		return handle, nil, nil

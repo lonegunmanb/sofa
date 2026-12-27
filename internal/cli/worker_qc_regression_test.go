@@ -295,31 +295,22 @@ func TestSlice215cQCCLISidecarIdleCallbacksAndTokenFence(t *testing.T) {
 		return rec
 	}
 
-	identity := map[string]any{"run_id": "r", "node_addr": "worker.a", "epoch": 1}
-	askBody := map[string]any{"run_id": "r", "node_addr": "worker.a", "epoch": 1, "question": "status?"}
-	ask := doPost("/sidecar_ask", "local-fixture-token", askBody)
-	require.Equal(t, http.StatusOK, ask.Code, ask.Body.String())
-	var askPayload map[string]any
-	require.NoError(t, json.Unmarshal(ask.Body.Bytes(), &askPayload))
-	assert.NotEmpty(t, askPayload["error_code"])
+	interactBody := map[string]any{"task_id": "missing", "method": "ask"}
+	for _, path := range []string{"/sidecar_ask", "/sidecar_get", "/sidecar_reset"} {
+		rec := doPost(path, "local-fixture-token", interactBody)
+		assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	}
 
-	getRec := doPost("/sidecar_get", "local-fixture-token", identity)
-	require.Equal(t, http.StatusOK, getRec.Code, getRec.Body.String())
-	var getRaw map[string]json.RawMessage
-	require.NoError(t, json.Unmarshal(getRec.Body.Bytes(), &getRaw))
-	assert.Equal(t, "false", string(getRaw["running"]))
-	assert.Equal(t, "[]", string(getRaw["roles"]))
-
-	resetRec := doPost("/sidecar_reset", "local-fixture-token", identity)
-	require.Equal(t, http.StatusOK, resetRec.Code, resetRec.Body.String())
-	var resetPayload map[string]any
-	require.NoError(t, json.Unmarshal(resetRec.Body.Bytes(), &resetPayload))
-	assert.Equal(t, false, resetPayload["closed"])
-
-	noToken := doPost("/sidecar_get", "", identity)
+	noToken := doPost("/interact_task", "", interactBody)
 	assert.Equal(t, http.StatusUnauthorized, noToken.Code)
-	wrongToken := doPost("/sidecar_ask", "wrong-token", askBody)
+	wrongToken := doPost("/interact_task", "wrong-token", interactBody)
 	assert.Equal(t, http.StatusUnauthorized, wrongToken.Code)
+
+	interact := doPost("/interact_task", "local-fixture-token", interactBody)
+	require.Equal(t, http.StatusConflict, interact.Code, interact.Body.String())
+	var interactPayload map[string]any
+	require.NoError(t, json.Unmarshal(interact.Body.Bytes(), &interactPayload))
+	assert.Equal(t, "TASK_NOT_RUNNING", interactPayload["code"])
 
 	pingOK := doPost("/ping", "local-fixture-token", map[string]any{"process_id": "qc-worker"})
 	assert.Equal(t, http.StatusOK, pingOK.Code)

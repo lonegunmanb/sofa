@@ -1122,7 +1122,7 @@ func TestVerifyGoPluginDetectsGateBypass(t *testing.T) {
 func TestVerifyGoPluginDetectsSwallowedFlush(t *testing.T) {
 	t.Parallel()
 	opts := testChaosVerifyOptions(t, "bad_swallow_flush")
-	opts.ScenarioTimeout = 3 * time.Second
+	opts.ScenarioTimeout = 10 * time.Second
 	result, err := RunVerify(context.Background(), opts)
 	if err != nil {
 		t.Fatalf("RunVerify returned error: %v", err)

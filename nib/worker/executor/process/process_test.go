@@ -219,13 +219,11 @@ func TestProcessExecutorReverseRuntimeRoundTripAndSecretIsolation(t *testing.T) 
 	checkpoints := &fakeCheckpointStore{}
 	decisions := &fakeDecisionClient{}
 	artifacts := newFakeArtifactStore()
-	sessions := executor.NewSessionRegistry()
 	rt := &fakeRuntime{
 		checkpoints: checkpoints,
 		events:      events,
 		decisions:   decisions,
 		artifacts:   artifacts,
-		sessions:    sessions,
 		pause:       make(chan struct{}),
 		rawSecret:   rawSecret,
 	}
@@ -242,7 +240,6 @@ func TestProcessExecutorReverseRuntimeRoundTripAndSecretIsolation(t *testing.T) 
 		ArtifactData:   "artifact-body",
 		DecisionID:     "decision-1",
 		DecisionAnswer: `{"approved":true}`,
-		SessionID:      "helper-work-session",
 	}
 	task := helperTask(payload, "sofa.worker.v1")
 	task.Spec.SecretRefs = []model.SecretRef{{
@@ -261,12 +258,6 @@ func TestProcessExecutorReverseRuntimeRoundTripAndSecretIsolation(t *testing.T) 
 	require.Len(t, answered, 1)
 	assert.JSONEq(t, `{"approved":true}`, string(answered[0].Answer))
 	assert.Equal(t, []byte("artifact-body"), artifacts.objects["artifacts/result.bin"])
-	registered, err := sessions.Resolve("work")
-	require.NoError(t, err, "host must resolve the external plugin's registered session")
-	assert.Equal(t, "helper-work-session", registered.SessionID)
-	assert.Equal(t, "helper", registered.HarnessName)
-	assert.True(t, registered.SupportsSessionFork)
-
 	var specPayload, envPayload string
 	for _, event := range events.snapshots() {
 		assert.NotContains(t, string(event.Payload), rawSecret)

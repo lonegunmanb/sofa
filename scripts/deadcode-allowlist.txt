@@ -496,7 +496,6 @@ nib/turnrt/tx.go TxSetInsert # codegen target for memory-machine transactional s
 nib/turnrt/tx.go TxSetRemove # codegen target for memory-machine transactional set ops retained for tests and downstream specs
 nib/worker/daemon/logarchive.go FinalizeNodeOutcome # public nib daemon archive-finalization helper used by daemon archive tests
 nib/worker/daemon/logarchive.go NodeLogArchive.Finalize # public nib daemon archive-finalization helper used by daemon archive tests
-nib/worker/sidecar.go SidecarErrorCode # exported sidecar wire error-code helper used by worker sidecar tests
 nib/worker/events.go newScrubbingEventSink # compatibility wrapper retained for worker event-sink tests; production uses newScrubbingEventSinkWithOptions
 nib/actor/registry/domain/scheduler.go OwnerScopeKey # legacy owner scope key kept for generated-registry tests and full-scope compatibility
 nib/actor/registry/domain/scheduler.go OwnerGenerationSnapshot # legacy owner snapshot helper kept for generated-registry tests and full-scope compatibility

@@ -41,13 +41,6 @@ func NewTaskWorker(opts Options) (*TaskWorker, error) {
 	if err != nil {
 		return nil, err
 	}
-	sidecar := opts.SidecarManager
-	if sidecar == nil {
-		sidecar = NewSidecarManager(SidecarManagerOptions{
-			Opener:    opts.SidecarOpener,
-			EventSink: opts.SidecarEventSink,
-		})
-	}
 	runCtx, cancelRun := context.WithCancel(context.Background())
 	epochCtx, epochCancel := context.WithCancel(runCtx)
 	sm, err := workerstate.NewMachine(processID, opts.Capacity.MaxConcurrency, opts.LedgerLimit)
@@ -74,7 +67,6 @@ func NewTaskWorker(opts Options) (*TaskWorker, error) {
 		llmProxy:     llmProxy,
 		devices:      devicehealth.Clone(opts.Capacity.Devices),
 		registered:   make(chan struct{}),
-		sidecar:      sidecar,
 	}, nil
 }
 
@@ -336,9 +328,6 @@ func (w *TaskWorker) Stop() {
 		w.cancelRun()
 		close(w.stopCh)
 		w.stopActive()
-		if w.sidecar != nil {
-			w.sidecar.CleanupAll()
-		}
 		w.closeLLMProxy()
 		w.closeExecutors()
 		w.closeStateMachine()
@@ -625,9 +614,6 @@ func (w *TaskWorker) selfFence(ctx context.Context, authoritativeTaints []string
 		if snap.reserving {
 			snap.act.closeDone()
 		}
-	}
-	if w.sidecar != nil {
-		w.sidecar.CleanupAll()
 	}
 	if w.opts.OnProcessIDChanged != nil {
 		w.opts.OnProcessIDChanged(oldID, newID)

@@ -47,7 +47,6 @@ func TestValidateMessageStrictControlAndFreeTextFields(t *testing.T) {
 		{name: "execute nested lease id", msg: &nibexecutorv1.ExecuteRequest{Task: &nibexecutorv1.AssignedTask{TaskId: "task-1", LeaseId: "lease\xff"}}},
 		{name: "cancel task id", msg: &nibexecutorv1.CancelRequest{TaskId: "task\xff", LeaseId: "lease-1"}},
 		{name: "pause lease id", msg: &nibexecutorv1.PauseRequest{TaskId: "task-1", LeaseId: "lease\xff"}},
-		{name: "session id", msg: &nibexecutorv1.RegisterSessionRequest{Session: &nibexecutorv1.SessionRecord{Role: "work", SessionId: "session\xff"}}},
 		{name: "answer id", msg: &nibexecutorv1.AnswerDecisionRequest{Id: "answer\xff"}},
 		{name: "heartbeat task id", msg: &nibexecutorv1.Heartbeat{TaskId: "task\xff"}},
 		{name: "progress task id", msg: &nibexecutorv1.Progress{TaskId: "task\xff"}},
@@ -77,7 +76,6 @@ func TestValidateMessageStrictControlAndFreeTextFields(t *testing.T) {
 		{name: "pause request reason", msg: &nibexecutorv1.PauseRequest{TaskId: "task-1", LeaseId: "lease-1", Reason: "pause \xff"}},
 		{name: "pause response reason", msg: &nibexecutorv1.PauseResponse{Accepted: true, Reason: "pause \xff"}},
 		{name: "pause event reason", msg: &nibexecutorv1.PauseEvent{Paused: true, Reason: "paused \xff"}},
-		{name: "register session response reason", msg: &nibexecutorv1.RegisterSessionResponse{Accepted: false, Reason: "rejected \xff"}},
 		{name: "decision prompt", msg: &nibexecutorv1.Decision{Id: "d-1", Prompt: "prompt \xff", Target: "qc"}},
 		{name: "answer decision prompt", msg: &nibexecutorv1.AnswerDecisionRequest{Id: "answer-1", Prompt: "prompt \xff"}},
 	}
@@ -98,11 +96,9 @@ type recordingRuntimeServer struct {
 	getArtifacts       []*nibexecutorv1.GetArtifactRequest
 	putArtifacts       []*nibexecutorv1.PutArtifactRequest
 	answerDecisions    []*nibexecutorv1.AnswerDecisionRequest
-	registerSessions   []*nibexecutorv1.RegisterSessionRequest
 	prepareHelpers     []*nibexecutorv1.PrepareHostHelperRequest
 	watchPauseRequests []*nibexecutorv1.WatchPauseRequest
 	getArtifactReply   func(*nibexecutorv1.GetArtifactRequest) *nibexecutorv1.GetArtifactResponse
-	registerReply      *nibexecutorv1.RegisterSessionResponse
 	drainDecisions     []*nibexecutorv1.Decision
 	pauseEvents        []*nibexecutorv1.PauseEvent
 	putStarted         chan struct{}
@@ -180,17 +176,6 @@ func (s *recordingRuntimeServer) DrainDecisions(context.Context, *nibexecutorv1.
 	}
 	s.mu.Unlock()
 	return &nibexecutorv1.DrainDecisionsResponse{Decisions: decisions}, nil
-}
-
-func (s *recordingRuntimeServer) RegisterSession(_ context.Context, req *nibexecutorv1.RegisterSessionRequest) (*nibexecutorv1.RegisterSessionResponse, error) {
-	s.mu.Lock()
-	s.registerSessions = append(s.registerSessions, proto.Clone(req).(*nibexecutorv1.RegisterSessionRequest))
-	reply := s.registerReply
-	s.mu.Unlock()
-	if reply != nil {
-		return proto.Clone(reply).(*nibexecutorv1.RegisterSessionResponse), nil
-	}
-	return &nibexecutorv1.RegisterSessionResponse{Accepted: true}, nil
 }
 
 func (s *recordingRuntimeServer) PrepareHostHelper(_ context.Context, req *nibexecutorv1.PrepareHostHelperRequest) (*nibexecutorv1.PrepareHostHelperResponse, error) {
@@ -318,7 +303,6 @@ func TestExecutorRuntimeChainsRejectMalformedControlBeforeSanitization(t *testin
 	defer cancel()
 
 	runtimeSrv := &recordingRuntimeServer{
-		registerReply: &nibexecutorv1.RegisterSessionResponse{Accepted: false, Reason: "rejected \xff"},
 		drainDecisions: []*nibexecutorv1.Decision{{
 			Id:     "decision-1",
 			Prompt: "decision prompt \xff",
@@ -346,8 +330,6 @@ func TestExecutorRuntimeChainsRejectMalformedControlBeforeSanitization(t *testin
 	requireInvalidArgument(t, err)
 	_, err = rt.AnswerDecision(ctx, &nibexecutorv1.AnswerDecisionRequest{Id: "answer\xff", Prompt: "prompt"})
 	requireInvalidArgument(t, err)
-	_, err = rt.RegisterSession(ctx, &nibexecutorv1.RegisterSessionRequest{Session: &nibexecutorv1.SessionRecord{Role: "work", SessionId: "session\xff"}})
-	requireInvalidArgument(t, err)
 	_, err = rt.PrepareHostHelper(ctx, &nibexecutorv1.PrepareHostHelperRequest{Helper: "h", Parameters: map[string]string{"k": "v\xff"}})
 	requireInvalidArgument(t, err)
 
@@ -374,7 +356,6 @@ func TestExecutorRuntimeChainsRejectMalformedControlBeforeSanitization(t *testin
 	assert.Empty(t, runtimeSrv.getArtifacts, "malformed artifact keys must never reach a handler")
 	assert.Empty(t, runtimeSrv.putArtifacts, "malformed put-artifact keys must never reach a handler")
 	assert.Empty(t, runtimeSrv.answerDecisions, "malformed decision ids must never reach a handler")
-	assert.Empty(t, runtimeSrv.registerSessions, "malformed session ids must never reach a handler")
 	assert.Empty(t, runtimeSrv.prepareHelpers, "malformed helper parameters must never reach a handler")
 	assert.Empty(t, runtimeSrv.watchPauseRequests, "malformed watch-pause ids must never reach a handler")
 	runtimeSrv.mu.Unlock()
@@ -400,11 +381,6 @@ func TestExecutorRuntimeChainsRejectMalformedControlBeforeSanitization(t *testin
 	require.Len(t, drained.GetDecisions(), 1)
 	assert.True(t, utf8.ValidString(drained.GetDecisions()[0].GetPrompt()))
 	assert.Equal(t, "decision prompt \uFFFD", drained.GetDecisions()[0].GetPrompt())
-	registered, err := rt.RegisterSession(ctx, &nibexecutorv1.RegisterSessionRequest{Session: &nibexecutorv1.SessionRecord{Role: "work", SessionId: "session-1"}})
-	require.NoError(t, err)
-	assert.True(t, utf8.ValidString(registered.GetReason()))
-	assert.Equal(t, "rejected \uFFFD", registered.GetReason())
-
 	watch, err := rt.WatchPause(ctx, &nibexecutorv1.WatchPauseRequest{TaskId: "task-1", LeaseId: "lease-1"})
 	require.NoError(t, err)
 	event, err := watch.Recv()
@@ -478,11 +454,11 @@ func TestServerInterceptorsRejectControlWithoutClientInterceptors(t *testing.T) 
 	})
 	requireInvalidArgument(t, err)
 
-	resp, err := unary(ctx, &nibexecutorv1.RegisterSessionRequest{}, &grpc.UnaryServerInfo{}, func(context.Context, any) (any, error) {
-		return &nibexecutorv1.RegisterSessionResponse{Accepted: false, Reason: "reason\xff"}, nil
+	resp, err := unary(ctx, &nibexecutorv1.PauseRequest{}, &grpc.UnaryServerInfo{}, func(context.Context, any) (any, error) {
+		return &nibexecutorv1.PauseResponse{Accepted: false, Reason: "reason\xff"}, nil
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "reason\xff", resp.(*nibexecutorv1.RegisterSessionResponse).GetReason(), "free text passes grpccontrol for the outer sanitizer")
+	assert.Equal(t, "reason\xff", resp.(*nibexecutorv1.PauseResponse).GetReason(), "free text passes grpccontrol for the outer sanitizer")
 
 	streamInterceptor := StreamServerInterceptor()
 	recvErr := streamInterceptor(nil, &fakeServerStream{

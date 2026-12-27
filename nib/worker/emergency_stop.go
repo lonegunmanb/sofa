@@ -49,8 +49,8 @@ func (w *TaskWorker) EmergencyStop(ctx context.Context, req EmergencyStopReq) Em
 	resp.KilledLeases = len(snaps)
 	resp.KilledHarness = w.killLLMProxyAndHarness(ctx, snaps)
 	// Capture exact resource handles before cancellation can let ordinary teardown mutate the
-	// engine/sidecar ledgers. Only these generation-scoped handles may be removed in phase two.
-	workloadPlan, sidecarPlan := w.captureEmergencyCleanupPlan()
+	// engine ledger. Only these generation-scoped handles may be removed in phase two.
+	workloadPlan := w.captureEmergencyCleanupPlan()
 	// One-shot action/probe executors and task contexts are cancelled only after the harness
 	// tree kill and cleanup snapshot; cancellation is non-blocking and wakes ordinary teardown.
 	w.cancelStoppedWork(snaps, oneShotCancels)
@@ -67,7 +67,7 @@ func (w *TaskWorker) EmergencyStop(ctx context.Context, req EmergencyStopReq) Em
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), emergencyCleanupTimeout)
 	go func() {
 		defer cancel()
-		w.runEmergencyCleanup(cleanupCtx, workloadPlan, sidecarPlan, snaps)
+		w.runEmergencyCleanup(cleanupCtx, workloadPlan, snaps)
 	}()
 	return resp
 }
@@ -258,19 +258,15 @@ func (w *TaskWorker) cancelStoppedWork(snaps []handleStopSnapshot, oneShotCancel
 	}
 }
 
-func (w *TaskWorker) captureEmergencyCleanupPlan() (func(context.Context) int, func()) {
+func (w *TaskWorker) captureEmergencyCleanupPlan() func(context.Context) int {
 	var workloadPlan func(context.Context) int
 	if w.opts.EmergencyWorkloadCleanupPlan != nil {
 		workloadPlan = w.opts.EmergencyWorkloadCleanupPlan()
 	}
-	var sidecarPlan func()
-	if w.sidecar != nil {
-		sidecarPlan = w.sidecar.SnapshotCleanup()
-	}
-	return workloadPlan, sidecarPlan
+	return workloadPlan
 }
 
-func (w *TaskWorker) runEmergencyCleanup(ctx context.Context, workloadPlan func(context.Context) int, sidecarPlan func(), snaps []handleStopSnapshot) {
+func (w *TaskWorker) runEmergencyCleanup(ctx context.Context, workloadPlan func(context.Context) int, snaps []handleStopSnapshot) {
 	if workloadPlan != nil {
 		_ = workloadPlan(ctx)
 	} else {
@@ -281,15 +277,7 @@ func (w *TaskWorker) runEmergencyCleanup(ctx context.Context, workloadPlan func(
 			_ = cleaner.EmergencyCleanup(ctx)
 		}
 	}
-	if sidecarPlan != nil {
-		sidecarPlan()
-	} else if w.sidecar != nil {
-		w.sidecar.CleanupAll()
-	}
 	for _, snap := range snaps {
 		snap.act.closeProxy()
-		if sidecarPlan == nil {
-			w.cleanupSidecarNode(snap.act)
-		}
 	}
 }

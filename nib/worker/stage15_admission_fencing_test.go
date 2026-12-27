@@ -186,10 +186,6 @@ func TestTaskWorker_SelfFenceRotatesProcessIDAndRestoresFullCapacity(t *testing.
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	<-oldStarted
 	oldAttempt := <-attemptCh
-	w.sidecar.RegisterNode(SidecarNodeRegistration{
-		RunID: "run-fence", NodeAddr: "node-fence", Epoch: 1, Sessions: executor.NewSessionRegistry(),
-	})
-	require.NotNil(t, w.sidecar.slot("run-fence", "node-fence", 1))
 
 	require.NoError(t, w.applyHeartbeatResponse(context.Background(), &registry.HeartbeatResp{FenceRequired: true}))
 	newID := w.ProcessID()
@@ -201,7 +197,6 @@ func TestTaskWorker_SelfFenceRotatesProcessIDAndRestoresFullCapacity(t *testing.
 	assert.Equal(t, "proc-1", reg.regs[0].ProcessID)
 	assert.Equal(t, newID, reg.regs[1].ProcessID)
 	reg.mu.Unlock()
-	assert.Nil(t, w.sidecar.slot("run-fence", "node-fence", 1))
 	require.Eventually(t, func() bool { return oldAttempt.VirtualToken() == "" }, 2*time.Second, 5*time.Millisecond)
 
 	next := startTaskRequest(newID, "task-fence-new", "lease-fence")
@@ -842,46 +837,6 @@ func TestTaskWorker_LateP1ExitAndStopConcurrentSettleAreSafe(t *testing.T) {
 		assert.Empty(t, resolvedResolving.RedactionValues())
 		require.Eventually(t, func() bool { return w.ActiveTasks() == 0 }, 2*time.Second, 5*time.Millisecond)
 	})
-}
-
-func TestTaskWorker_SidecarAndSessionsIgnoreReservingAndFencedTasks(t *testing.T) {
-	started := make(chan struct{})
-	entered := make(chan struct{}, 1)
-	gate := make(chan struct{})
-	resolver := &stage15SecretResolver{fn: func(context.Context, model.OwnerRef, []model.SecretRef) (*secrets.ResolvedSecrets, error) {
-		select {
-		case entered <- struct{}{}:
-		default:
-		}
-		<-gate
-		return secrets.NewEmpty(), nil
-	}}
-	exec := testExec(func(ctx context.Context, _ executor.AssignedTask, _ executor.Runtime) (executor.Outcome, error) {
-		close(started)
-		<-ctx.Done()
-		return executor.Outcome{Status: model.TaskStatusCanceled}, ctx.Err()
-	})
-	w := newTestWorkerWithOptions(t, &fakeRegistry{}, &fakeTasks{}, exec, func(opts *Options) {
-		opts.SecretResolver = resolver
-	})
-	req := startTaskRequest("proc-1", "task-sidecar-filter", "lease-sidecar-filter")
-	req.Spec.Owner = model.OwnerRef{Namespace: "sofa", Kind: "sofa.node", ID: "run-1", SubID: "worker.a"}
-	result := make(chan *httptest.ResponseRecorder, 1)
-	go func() { result <- postJSON(t, w.Handler(), "/start_task", req) }()
-	<-entered
-	assert.Nil(t, w.SessionsForTask(req.TaskID))
-	_, ok := w.sidecarRegistryFor("run-1", "worker.a", 1)
-	assert.False(t, ok)
-	close(gate)
-	require.Equal(t, http.StatusOK, (<-result).Code)
-	<-started
-	assert.NotNil(t, w.SessionsForTask(req.TaskID))
-	_, ok = w.sidecarRegistryFor("run-1", "worker.a", 1)
-	assert.True(t, ok)
-	require.NoError(t, w.selfFence(context.Background(), nil, false))
-	assert.Nil(t, w.SessionsForTask(req.TaskID))
-	_, ok = w.sidecarRegistryFor("run-1", "worker.a", 1)
-	assert.False(t, ok)
 }
 
 type stage15BlockingExecutorRegistry struct {
