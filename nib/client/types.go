@@ -220,6 +220,50 @@ type PresignBlobResponse struct {
 	Headers   map[string]string `json:"headers,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 }
 
+// JournalEvent is one durable cursor-ordered event in the event journal.
+type JournalEvent struct {
+	Cursor     uint64          `json:"cursor"`
+	EventID    string          `json:"event_id"`
+	Type       string          `json:"type"`
+	Namespace  string          `json:"namespace,omitempty"`
+	Service    string          `json:"service,omitempty"`
+	OwnerKind  string          `json:"owner_kind,omitempty"`
+	OwnerID    string          `json:"owner_id,omitempty"`
+	RunID      string          `json:"run_id,omitempty"`
+	TaskID     string          `json:"task_id,omitempty"`
+	Generation uint64          `json:"generation,omitempty"`
+	AdminOnly  bool            `json:"admin_only,omitempty"`
+	Timestamp  time.Time       `json:"timestamp"`
+	Payload    json.RawMessage `json:"payload,omitempty"`
+}
+
+// EventFilter selects a cursor range and optional event dimensions.
+type EventFilter struct {
+	AfterCursor uint64
+	Limit       int
+	Namespace   string
+	Service     string
+	OwnerKind   string
+	OwnerID     string
+	RunID       string
+	TaskID      string
+	Types       []string
+}
+
+// EventGap reports the earliest retained cursor and the caller's cursor.
+type EventGap struct {
+	EarliestCursor       uint64 `json:"earliest_cursor"`
+	RequestedAfterCursor uint64 `json:"requested_after_cursor"`
+}
+
+// EventPage is a filtered journal page and its continuation watermark.
+type EventPage struct {
+	Events         []JournalEvent `json:"events"`
+	NextCursor     uint64         `json:"next_cursor"`
+	EarliestCursor uint64         `json:"earliest_cursor"`
+	Gap            bool           `json:"gap"`
+}
+
 // WSEvent is the unified live event envelope streamed over /api/v1/ws.
 type WSEvent struct {
 	Topic     string          `json:"topic"`
