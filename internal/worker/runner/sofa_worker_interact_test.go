@@ -295,22 +295,25 @@ func testSidecar285dSnapshot(t *testing.T) {
 }
 
 func testSidecar285dActiveSnapshot(t *testing.T) {
-	ctx := sidecar285dContext(t)
-	entered, cancelled := make(chan struct{}), make(chan struct{})
+	caller := t.Context()
+	watchdog := sidecar285dContext(t)
+	entered := make(chan struct{})
+	cancelled := make(chan error, 1)
 	fork := &sidecar285dSession{id: "active-fork", turn: func(turnCtx context.Context, _ string, _ func(runtime.Event)) (runtime.TurnSummary, error) {
 		close(entered)
 		<-turnCtx.Done()
-		close(cancelled)
-		return runtime.TurnSummary{}, turnCtx.Err()
+		err := turnCtx.Err()
+		cancelled <- err
+		return runtime.TurnSummary{}, err
 	}}
 	m := &SidecarManager{opener: sidecar285dOpenFunc(func(context.Context, LiveSessionRecord) (SidecarSessionHandle, error) { return fork, nil })}
 	reg := sidecar285dRoles(t)
-	sidecar285dRegister(m, ctx, sidecar285dTask, 71, reg, secrets.NewEmpty())
+	sidecar285dRegister(m, caller, sidecar285dTask, 71, reg, secrets.NewEmpty())
 	t.Cleanup(func() { m.UnregisterTask(sidecar285dTask) })
 	req := sidecar285dAsk(SidecarRoleWork)
 	done := make(chan error, 1)
 	go func() {
-		_, err := m.AskStream(ctx, sidecar285dTask, req, func(SidecarEvent) error { return nil })
+		_, err := m.AskStream(caller, sidecar285dTask, req, func(SidecarEvent) error { return nil })
 		done <- err
 	}()
 	select {
@@ -318,20 +321,22 @@ func testSidecar285dActiveSnapshot(t *testing.T) {
 		sidecar285dPending(t, err)
 		t.Fatalf("active turn returned before entering the harness: %v", err)
 	case <-entered:
-	case <-ctx.Done():
+	case <-watchdog.Done():
 		t.Fatal("active turn never entered the harness")
 	}
 	cleanup := m.SnapshotCleanup()
 	require.NotNil(t, cleanup)
-	assert.Equal(t, 1, cleanup(ctx), "matching cleanup cancels an active turn")
-	assert.Zero(t, cleanup(ctx), "replaying cleanup is idempotent")
-	select {
-	case <-cancelled:
-	case <-ctx.Done():
-		t.Fatal("snapshot cleanup did not cancel the active turn")
+	runCleanup := func() int {
+		closed := make(chan int, 1)
+		go func() { closed <- cleanup(watchdog) }()
+		return sidecar285dReceive(t, watchdog, closed)
 	}
-	err := sidecar285dReceive(t, ctx, done)
-	sidecar285dPending(t, err)
+	require.Equal(t, 1, runCleanup(), "matching snapshot must close the active fork")
+	require.ErrorIs(t, sidecar285dReceive(t, watchdog, cancelled), context.Canceled, "snapshot must cancel RunTurn")
+	_ = sidecar285dReceive(t, watchdog, done) // AskStream must exit before replay or unregister.
+	require.NoError(t, caller.Err(), "the task and ask caller must still be live")
+	require.NoError(t, watchdog.Err(), "the ask must exit before the watchdog expires")
+	assert.Zero(t, runCleanup(), "replaying cleanup is idempotent")
 	assert.EqualValues(t, 1, fork.closes.Load())
 	m.UnregisterTask(sidecar285dTask)
 	assert.EqualValues(t, 1, fork.closes.Load(), "unregister must not close an already cleaned fork")
@@ -865,6 +870,7 @@ type sidecar285dExecuteRuntime struct {
 }
 
 func (r *sidecar285dExecuteRuntime) Sessions() nibexecutor.SessionManager { return r.sessions }
+func (*sidecar285dExecuteRuntime) Events() nibexecutor.EventSink          { return nil }
 
 func sidecar285dExecuteFixture(t *testing.T, entered chan<- struct{}) *SofaWorkerExecutor {
 	t.Helper()
