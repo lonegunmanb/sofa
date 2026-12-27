@@ -561,7 +561,7 @@ func TestSEP3415WorkerLifecycleCatalogueFiltersAndPoll(t *testing.T) {
 	started.ActiveSlots = 1
 	started.LeaseID = "lease-1"
 	started.LeaseKey = "lease-key-1"
-	started.TaskKind = registry.TaskKindMerge
+	started.TaskKind = "merge"
 	started.RunID = "run_1"
 	started.NodeAddr = "node-a"
 	require.NoError(t, ing.ObserveWorkerEvent(ctx, started))
@@ -604,7 +604,7 @@ func TestSEP3415WorkerLifecycleCatalogueFiltersAndPoll(t *testing.T) {
 	taskStarted := pollAll(t, ing, mcpserver.EventWorkerTaskStarted, map[string]any{"run_id": "run_1"})
 	require.Len(t, taskStarted.Events, 1)
 	startedData := eventData(t, taskStarted.Events[0])
-	assert.Equal(t, registry.TaskKindMerge, startedData["task_kind"])
+	assert.Equal(t, "merge", startedData["task_kind"])
 	assert.Equal(t, "lease-1", startedData["lease_id"])
 	assert.Equal(t, "lease-key-1", startedData["lease_key"])
 	assert.Equal(t, "node-a", startedData["node_addr"])

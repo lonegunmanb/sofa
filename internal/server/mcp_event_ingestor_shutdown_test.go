@@ -165,7 +165,7 @@ func TestQC272ShutdownWSIndependentOfJournal(t *testing.T) {
 	})
 	srv := &Server{hub: NewWSHub(8), mcpEvents: ing}
 	topic := registry.DefaultWorkerEventsTopic
-	sub, frames, ok := srv.hub.subscribe("", map[string]struct{}{topic: {}}, nil)
+	sub, frames, ok := srv.hub.subscribe("", map[string]struct{}{shutdown272WorkerTopic: {}}, nil)
 	require.True(t, ok)
 	defer srv.hub.unsubscribe(sub)
 

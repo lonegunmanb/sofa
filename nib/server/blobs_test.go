@@ -133,6 +133,7 @@ func TestLocalBlobPresignPutGetHeadAndBindings(t *testing.T) {
 	resp, raw = mustHTTPRequest(t, http.MethodGet, getPresign.URL, nil, nil, false)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Equal(t, data, raw)
+	assert.Equal(t, digest, resp.Header.Get("X-Nib-Sha256"))
 	assert.Equal(t, digest, resp.Header.Get("X-Sofa-Sha256"))
 	getHeaders := resp.Header
 
@@ -152,6 +153,7 @@ func TestLocalBlobPresignPutGetHeadAndBindings(t *testing.T) {
 	resp, raw = mustHTTPRequest(t, http.MethodHead, headPresign.URL, nil, nil, false)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Empty(t, raw)
+	assert.Equal(t, digest, resp.Header.Get("X-Nib-Sha256"))
 	assert.Equal(t, digest, resp.Header.Get("X-Sofa-Sha256"))
 	headHeaders := resp.Header
 
@@ -166,10 +168,6 @@ func TestLocalBlobPresignPutGetHeadAndBindings(t *testing.T) {
 		{http.MethodGet, getHeaders}, {http.MethodHead, headHeaders},
 	} {
 		t.Run(probe.method+"_digest_headers", func(t *testing.T) {
-			if len(probe.headers.Values("X-Nib-Sha256")) == 0 {
-				require.Equal(t, []string{digest}, probe.headers.Values("X-Sofa-Sha256"))
-				t.Skip("PENDING_IMPL: successful GET and HEAD both emit X-Nib-Sha256 alongside X-Sofa-Sha256")
-			}
 			require.Equal(t, []string{digest}, probe.headers.Values("X-Nib-Sha256"))
 			require.Equal(t, []string{digest}, probe.headers.Values("X-Sofa-Sha256"))
 		})

@@ -14,7 +14,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
-	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/brand"
 )
 
 // observationBackend is the smallest Backend that can answer the two reads the event projection
@@ -160,14 +160,14 @@ func TestObserveForEventsProjectsWorkerLifecycleEvent(t *testing.T) {
 	raw := []byte(`{"event_id":"evt_wdrain_w1_7","seq":7,"kind":"drained","process_id":"w1",` +
 		`"hostname":"w1-host","timestamp":"2026-12-06T12:00:00Z","active_slots":0,"max_concurrency":16,` +
 		`"taints":["maint"],"tainted":true,"reason":"tainted_while_idle"}`)
-	srv.observeForEvents(ctx, registry.DefaultWorkerEventsTopic, raw)
+	srv.observeForEvents(ctx, brand.DefaultSofa().WorkerEventsTopic(), raw)
 
 	res := pollWorkerEvents(t, ingestor, mcpserver.EventWorkerDrained)
 	require.Len(t, res.Events, 1, "the worker topic must reach the journal")
 	assert.Equal(t, "evt_wdrain_w1_7", res.Events[0].EventID)
 	assert.Contains(t, string(res.Events[0].Data), `"reason":"tainted_while_idle"`)
 
-	srv.observeForEvents(ctx, registry.DefaultWorkerEventsTopic, []byte(`{"kind":"who_knows","process_id":"w1","seq":8}`))
+	srv.observeForEvents(ctx, brand.DefaultSofa().WorkerEventsTopic(), []byte(`{"kind":"who_knows","process_id":"w1","seq":8}`))
 	assert.Equal(t, 1, ingestor.MirrorSize(), "an unknown kind must never append a journal entry")
 }
 

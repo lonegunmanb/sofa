@@ -320,6 +320,7 @@ nib/actorrt/mem_harness.go NewMemStateManager # nib substrate API/helper retaine
 nib/actorrt/mem_harness.go newMemStateManager # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actorrt/mem_harness.go reminderKey.String # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/artifact/pin.go SystemPinHolder # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/brand/config.go DefaultNib # nib substrate brand API retained for standalone nib deployments, tests and downstream products
 nib/checkpoint/record.go CloneRecords # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/checkpoint/snapshot.go NewSnapshotStore # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/daprhost/components.go WriteComponents # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products

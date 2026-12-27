@@ -43,6 +43,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	s3blob "github.com/lonegunmanb/sofa/nib/blob/s3"
+	"github.com/lonegunmanb/sofa/nib/brand"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
 	"github.com/lonegunmanb/sofa/nib/daprhost"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
@@ -764,6 +765,15 @@ type nibWorkPlane struct {
 	workerCancel context.CancelFunc
 }
 
+// newSofaNibClient builds a nib client subscribed to both the generic nib
+// worker topic and the SOFA brand topic so a remote standalone nib server and
+// a SOFA-branded server are both observed without topic-filter drops.
+func newSofaNibClient(baseURL, token string) *nibclient.Client {
+	client := nibclient.New(baseURL, token)
+	client.WorkerEventsTopics = []string{registry.DefaultWorkerEventsTopic, brand.DefaultSofa().WorkerEventsTopic()}
+	return client
+}
+
 func newDevNibWorkPlane(
 	ctx context.Context,
 	cfg devServerConfig,
@@ -771,7 +781,7 @@ func newDevNibWorkPlane(
 	cpClientProvider func() daprclient.Client,
 ) (*nibWorkPlane, error) {
 	if endpoint := strings.TrimSpace(cfg.NibEndpoint); endpoint != "" {
-		return &nibWorkPlane{client: nibclient.New(endpoint, cfg.NibToken)}, nil
+		return &nibWorkPlane{client: newSofaNibClient(endpoint, cfg.NibToken)}, nil
 	}
 	return newEmbeddedNibWorkPlane(ctx, cfg, env, cpClientProvider)
 }
@@ -787,7 +797,7 @@ func newEmbeddedNibWorkPlane(
 	if err != nil {
 		return nil, err
 	}
-	client := nibclient.New("http://"+nibSrv.PublicAddr(), cfg.APIToken)
+	client := newSofaNibClient("http://"+nibSrv.PublicAddr(), cfg.APIToken)
 	registration := newWorkerStartupSignal()
 	worker, oneShot, err := newEmbeddedNibWorkerWithShutdownRoutes(
 		cfg, env, cpClientProvider, registration,
@@ -824,16 +834,17 @@ func newEmbeddedNibServer(
 		tasks = embeddedTrackedTaskClient{TaskClient: tasks, tracker: evacuations}
 	}
 	nibSrv, err := nibserver.New(nibserver.Config{
-		PublicAddr: "127.0.0.1:0",
-		APIToken:   cfg.APIToken,
-		DevMode:    true,
-		Tasks:      tasks,
-		Registry:   nibserver.DaprRegistryClient{ClientProvider: cpClientProvider},
-		Workers:    nibserver.DaprWorkerInvoker{ClientProvider: cpClientProvider},
-		Dispatcher: dispatcher,
-		BlobStore:  env.blobStore,
-		Decisions:  decisionStore,
-		Clock:      clock,
+		PublicAddr:        "127.0.0.1:0",
+		APIToken:          cfg.APIToken,
+		DevMode:           true,
+		WorkerEventsTopic: brand.DefaultSofa().WorkerEventsTopic(),
+		Tasks:             tasks,
+		Registry:          nibserver.DaprRegistryClient{ClientProvider: cpClientProvider},
+		Workers:           nibserver.DaprWorkerInvoker{ClientProvider: cpClientProvider},
+		Dispatcher:        dispatcher,
+		BlobStore:         env.blobStore,
+		Decisions:         decisionStore,
+		Clock:             clock,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("create embedded nib server: %w", err)
@@ -1810,7 +1821,7 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 	cpClientProvider := newWorkerCPClientProvider(&daprClient)
 	var nibClient *nibclient.Client
 	if endpoint := strings.TrimSpace(cfg.NibEndpoint); endpoint != "" {
-		nibClient = nibclient.New(endpoint, cfg.NibToken)
+		nibClient = newSofaNibClient(endpoint, cfg.NibToken)
 	}
 
 	gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: lookupEnvFunc(opts)})
@@ -2154,7 +2165,7 @@ func registerEmbeddedNibActors(svc common.Service, opts controlPlaneActorOptions
 			DeadThreshold:     deadThreshold,
 			EventPublisher:    publisher,
 			PubSubName:        daprhost.PubSubComponentName,
-			WorkerEventsTopic: registry.DefaultWorkerEventsTopic,
+			WorkerEventsTopic: brand.DefaultSofa().WorkerEventsTopic(),
 		})
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {

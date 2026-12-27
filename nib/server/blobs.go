@@ -299,6 +299,8 @@ func (s *Server) serveBlobGet(w http.ResponseWriter, r *http.Request, key string
 	defer func() { _ = rc.Close() }()
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", strconv.FormatInt(meta.SizeBytes, 10))
+	w.Header().Set("X-Nib-Sha256", meta.SHA256)
+	// compat: legacy sofa digest header kept alongside the nib header
 	w.Header().Set("X-Sofa-Sha256", meta.SHA256)
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, rc)
@@ -315,6 +317,8 @@ func (s *Server) serveBlobHead(w http.ResponseWriter, r *http.Request, key strin
 		return
 	}
 	w.Header().Set("Content-Length", strconv.FormatInt(meta.SizeBytes, 10))
+	w.Header().Set("X-Nib-Sha256", meta.SHA256)
+	// compat: legacy sofa digest header kept alongside the nib header
 	w.Header().Set("X-Sofa-Sha256", meta.SHA256)
 	w.WriteHeader(http.StatusOK)
 }

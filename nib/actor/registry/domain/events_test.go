@@ -18,10 +18,6 @@ func TestNormalizeTaskKind281b(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := normalizeTaskKind(tc.input)
-			if tc.want != "worker" && normalizeTaskKind("") == "worker" {
-				require.Equal(t, "worker", got, "the pre-slice whitelist collapses this input")
-				t.Skip("PENDING_IMPL: normalizeTaskKind trims whitespace, defaults empty to task, and preserves arbitrary opaque task kinds")
-			}
 			require.Equal(t, tc.want, got)
 		})
 	}

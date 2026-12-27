@@ -100,12 +100,7 @@ func TestBrandDefaults281b(t *testing.T) {
 	require.Equal(t, wantSofa, brand.DefaultSofa())
 	require.Equal(t, wantSofa, (brand.Config{}).WithDefaults())
 
-	// Bind this to DefaultNib when the package-level constructor is added.
-	var defaultNib func() brand.Config
-	if defaultNib == nil {
-		t.Skip("PENDING_IMPL: DefaultNib() supplies all seven Nib brand defaults")
-	}
-	got := defaultNib()
+	got := brand.DefaultNib()
 	require.Equal(t, brand.Config{
 		AppName: "nib", PubSubName: "nib-pubsub", EventTopicPrefix: "nib",
 		EnvVarPrefix: "NIB_VAR_", PlanExtension: ".nibplan", ToolPrefix: "nib_", ContainerRootDir: "/.nib",
@@ -134,9 +129,5 @@ func TestBrandWorkerEventsTopic281b(t *testing.T) {
 
 func assertBrandWorkerTopic281b(t *testing.T, cfg brand.Config, want string) {
 	t.Helper()
-	topic, ok := any(cfg).(interface{ WorkerEventsTopic() string })
-	if !ok {
-		t.Skip("PENDING_IMPL: Config.WorkerEventsTopic() trims the defaulted prefix and appends .worker.events; zero Config keeps the SOFA topic")
-	}
-	require.Equal(t, want, topic.WorkerEventsTopic())
+	require.Equal(t, want, cfg.WorkerEventsTopic())
 }

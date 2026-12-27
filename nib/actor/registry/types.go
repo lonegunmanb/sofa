@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/lonegunmanb/sofa/nib/model"
@@ -105,19 +106,12 @@ const (
 	DefaultSchedulerAlg = wontonsched.ScoringSpread
 
 	// DefaultWorkerEventsTopic is the PubSub topic worker lifecycle events are published to.
-	DefaultWorkerEventsTopic = "sofa.worker.events"
+	DefaultWorkerEventsTopic = "nib.worker.events"
 
 	// EphemeralSyncOwnerActorType marks a short synchronous control-plane lease owner that has
 	// no OnWorkerDead Actor method. Its leases release their slots when a worker turns DEAD but
 	// never produce a durable PendingDeadAcks notice.
 	EphemeralSyncOwnerActorType = "TaskDispatcher"
-
-	// TaskKindWorker, TaskKindMerge, TaskKindAction and TaskKindTrapPoll classify a claimed slot
-	// so lifecycle events and toleration policies can reason about the work being admitted.
-	TaskKindWorker   = "worker"
-	TaskKindMerge    = "merge"
-	TaskKindAction   = "action"
-	TaskKindTrapPoll = "trap_poll"
 )
 
 // EffectiveMaxConcurrency resolves a requested per-worker concurrency limit to
@@ -205,16 +199,19 @@ type ProcessRecord struct {
 
 // SlotLease tracks an allocated execution slot leased to a NodeActor or MergeActor.
 type SlotLease struct {
-	LeaseID          string                  `json:"lease_id"`
-	LeaseKey         string                  `json:"lease_key"`
-	ProcessID        string                  `json:"process_id"`
-	AppID            string                  `json:"app_id"`
-	OwnerActorType   string                  `json:"owner_actor_type"`
-	OwnerActorID     string                  `json:"owner_actor_id"`
-	OwnerNamespace   string                  `json:"owner_namespace,omitempty"`
-	OwnerKind        string                  `json:"owner_kind,omitempty"`
+	LeaseID        string `json:"lease_id"`
+	LeaseKey       string `json:"lease_key"`
+	ProcessID      string `json:"process_id"`
+	AppID          string `json:"app_id"`
+	OwnerActorType string `json:"owner_actor_type"`
+	OwnerActorID   string `json:"owner_actor_id"`
+	OwnerNamespace string `json:"owner_namespace,omitempty"`
+	OwnerKind      string `json:"owner_kind,omitempty"`
+	// compat: legacy sofa JSON tags
 	RunID            string                  `json:"run_id,omitempty"`
 	NodeAddr         string                  `json:"node_addr,omitempty"`
+	GroupID          string                  `json:"group_id,omitempty"`
+	SlotLabel        string                  `json:"slot_label,omitempty"`
 	MilliCPU         int64                   `json:"milli_cpu,omitempty"`
 	MemoryBytes      uint64                  `json:"memory_bytes,omitempty"`
 	DeviceIDs        []string                `json:"device_ids,omitempty"`
@@ -224,6 +221,24 @@ type SlotLease struct {
 	ClaimIssuedAt time.Time `json:"claim_issued_at,omitzero"`
 	ClaimDeadline time.Time `json:"claim_deadline,omitzero"`
 	AcquiredAt    time.Time `json:"acquired_at"`
+}
+
+// EffectiveGroupID returns the trimmed generic group id, falling back to the
+// legacy run id when the generic projection is empty.
+func (l SlotLease) EffectiveGroupID() string {
+	if groupID := strings.TrimSpace(l.GroupID); groupID != "" {
+		return groupID
+	}
+	return strings.TrimSpace(l.RunID)
+}
+
+// EffectiveSlotLabel returns the trimmed generic slot label, falling back to
+// the legacy node address when the generic projection is empty.
+func (l SlotLease) EffectiveSlotLabel() string {
+	if label := strings.TrimSpace(l.SlotLabel); label != "" {
+		return label
+	}
+	return strings.TrimSpace(l.NodeAddr)
 }
 
 // WorkerDeadNotification is sent to each affected lease owner's OnWorkerDead Actor method.
@@ -415,7 +430,7 @@ type ClaimSlotReq struct {
 	// Tolerations is the set of taints this claim tolerates. A worker whose taints are not a
 	// subset of it is rejected by the tainted funnel dimension.
 	Tolerations []string `json:"tolerations,omitempty"`
-	// TaskKind classifies the work being admitted. Empty defaults to TaskKindWorker.
+	// TaskKind classifies the work being admitted. Empty defaults to "task".
 	TaskKind string `json:"task_kind,omitempty"`
 	// NoQueue turns the claim into a short probe: a miss never queues and never opens a drain
 	// reservation, so a polling trap cannot amplify StateStore writes.
@@ -708,13 +723,16 @@ func (r PlacementRejections) Summary() string {
 
 // PendingClaim is a queued multi-dimensional claim awaiting cluster capacity.
 type PendingClaim struct {
-	LeaseKey           string                        `json:"lease_key"`
-	OwnerActorType     string                        `json:"owner_actor_type"`
-	OwnerActorID       string                        `json:"owner_actor_id"`
-	OwnerNamespace     string                        `json:"owner_namespace,omitempty"`
-	OwnerKind          string                        `json:"owner_kind,omitempty"`
+	LeaseKey       string `json:"lease_key"`
+	OwnerActorType string `json:"owner_actor_type"`
+	OwnerActorID   string `json:"owner_actor_id"`
+	OwnerNamespace string `json:"owner_namespace,omitempty"`
+	OwnerKind      string `json:"owner_kind,omitempty"`
+	// compat: legacy sofa JSON tags
 	RunID              string                        `json:"run_id,omitempty"`
 	NodeAddr           string                        `json:"node_addr,omitempty"`
+	GroupID            string                        `json:"group_id,omitempty"`
+	SlotLabel          string                        `json:"slot_label,omitempty"`
 	MilliCPU           int64                         `json:"milli_cpu"`
 	MemoryBytes        uint64                        `json:"memory_bytes"`
 	RequestedDevices   []wontonsched.RequestedDevice `json:"requested_devices,omitempty"`
@@ -735,14 +753,35 @@ type PendingClaim struct {
 	LastRejections PlacementRejections `json:"last_rejections,omitempty"`
 }
 
+// EffectiveGroupID returns the trimmed generic group id, falling back to the
+// legacy run id when the generic projection is empty.
+func (c PendingClaim) EffectiveGroupID() string {
+	if groupID := strings.TrimSpace(c.GroupID); groupID != "" {
+		return groupID
+	}
+	return strings.TrimSpace(c.RunID)
+}
+
+// EffectiveSlotLabel returns the trimmed generic slot label, falling back to
+// the legacy node address when the generic projection is empty.
+func (c PendingClaim) EffectiveSlotLabel() string {
+	if label := strings.TrimSpace(c.SlotLabel); label != "" {
+		return label
+	}
+	return strings.TrimSpace(c.NodeAddr)
+}
+
 // DrainReservation is the single head-of-line reservation that keeps one worker from
 // admitting conflicting leases until the queued head claim can be honoured.
 type DrainReservation struct {
-	LeaseKey         string                        `json:"lease_key"`
-	OwnerNamespace   string                        `json:"owner_namespace,omitempty"`
-	OwnerKind        string                        `json:"owner_kind,omitempty"`
+	LeaseKey       string `json:"lease_key"`
+	OwnerNamespace string `json:"owner_namespace,omitempty"`
+	OwnerKind      string `json:"owner_kind,omitempty"`
+	// compat: legacy sofa JSON tags
 	RunID            string                        `json:"run_id,omitempty"`
 	NodeAddr         string                        `json:"node_addr,omitempty"`
+	GroupID          string                        `json:"group_id,omitempty"`
+	SlotLabel        string                        `json:"slot_label,omitempty"`
 	TargetProcessID  string                        `json:"target_process_id"`
 	MilliCPU         int64                         `json:"milli_cpu"`
 	MemoryBytes      uint64                        `json:"memory_bytes"`
@@ -752,6 +791,32 @@ type DrainReservation struct {
 	// projection must expose. It is persisted with the domain so parity can
 	// compare the control fence exactly instead of checking loose bounds.
 	Generation uint64 `json:"generation,omitempty"`
+}
+
+// EffectiveGroupID returns the trimmed generic group id, falling back to the
+// legacy run id when the generic projection is empty. A nil reservation yields
+// an empty string.
+func (r *DrainReservation) EffectiveGroupID() string {
+	if r == nil {
+		return ""
+	}
+	if groupID := strings.TrimSpace(r.GroupID); groupID != "" {
+		return groupID
+	}
+	return strings.TrimSpace(r.RunID)
+}
+
+// EffectiveSlotLabel returns the trimmed generic slot label, falling back to
+// the legacy node address when the generic projection is empty. A nil
+// reservation yields an empty string.
+func (r *DrainReservation) EffectiveSlotLabel() string {
+	if r == nil {
+		return ""
+	}
+	if label := strings.TrimSpace(r.SlotLabel); label != "" {
+		return label
+	}
+	return strings.TrimSpace(r.NodeAddr)
 }
 
 // ClaimIssuanceFence is the immutable first-admission timing of one ClaimKey plus the

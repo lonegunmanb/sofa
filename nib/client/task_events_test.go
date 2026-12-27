@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -123,9 +122,6 @@ func TestWorkerEventsTopicAndWatchStream(t *testing.T) {
 	assert.Equal(t, registry.WorkerEventTaskStarted, event.Type)
 	assert.Equal(t, "run-1", event.RunID)
 	assert.Equal(t, "node-a", event.NodeAddr)
-	if topics == "sofa.worker.events" {
-		t.Skip("PENDING_IMPL: TopicWorkerEvents and the default WatchWorkerEvents subscription use nib.worker.events")
-	}
 	require.Equal(t, "nib.worker.events", TopicWorkerEvents)
 	require.Equal(t, "nib.worker.events", topics)
 }
@@ -167,9 +163,8 @@ func testSubscription281b(t *testing.T, watch func(*Client, context.Context) (Ta
 	}))
 	t.Cleanup(ts.Close)
 	c := New(ts.URL, "")
-	field := reflect.ValueOf(c).Elem().FieldByName("WorkerEventsTopics")
-	if field.IsValid() && override != nil {
-		field.Set(reflect.ValueOf(override))
+	if override != nil {
+		c.WorkerEventsTopics = override
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -177,14 +172,8 @@ func testSubscription281b(t *testing.T, watch func(*Client, context.Context) (Ta
 	require.NoError(t, err)
 	t.Cleanup(stream.CloseNow)
 	got := strings.Split(<-queries, ",")
-	legacy := []string{"sofa.worker.events"}
 	if taskLogs {
-		legacy = append([]string{"nib.task.logs"}, legacy...)
 		want = append([]string{"nib.task.logs"}, want...)
-	}
-	if !field.IsValid() {
-		require.ElementsMatch(t, legacy, got)
-		t.Skip("PENDING_IMPL: both Watch methods use Client.WorkerEventsTopics, trim and deduplicate overrides, and fall back to nib.worker.events for an empty list")
 	}
 	require.ElementsMatch(t, want, got)
 }

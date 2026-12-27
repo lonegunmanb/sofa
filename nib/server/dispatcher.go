@@ -1003,7 +1003,7 @@ func buildClaimRequest(snap trackedTask, resp *task.GetTaskResp) *registry.Claim
 		MilliCPU:           spec.Resources.MilliCPU,
 		MemoryBytes:        nonNegativeUint64(spec.Resources.MemoryBytes),
 		Tolerations:        append([]string(nil), spec.Resources.Tolerations...),
-		TaskKind:           registry.TaskKindWorker,
+		TaskKind:           "task",
 	}
 	if spec.Resources.GPUCount > 0 {
 		req.RequestedDevices = []sched.RequestedDevice{{Name: "gpu", Count: spec.Resources.GPUCount}}

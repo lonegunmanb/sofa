@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -211,12 +213,13 @@ func (s *nibTaskTestStream) CloseNow() {
 func newNibTaskTestServer(t *testing.T, client *nibTaskTestClient, backend Backend, store blob.Store) *Server {
 	t.Helper()
 	srv, err := New(Config{
-		PublicAddr: "127.0.0.1:0",
-		DevMode:    true,
-		NibClient:  client,
-		Backend:    backend,
-		BlobStore:  store,
-		Clock:      func() time.Time { return time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC) },
+		PublicAddr:            "127.0.0.1:0",
+		DevMode:               true,
+		NibClient:             client,
+		Backend:               backend,
+		BlobStore:             store,
+		WorkerShutdownHandler: func(context.Context, json.RawMessage) (bool, error) { return false, nil },
+		Clock:                 func() time.Time { return time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC) },
 	})
 	require.NoError(t, err)
 	return srv
@@ -1104,6 +1107,82 @@ var _ NibClient = (*nibTaskTestClient)(nil)
 var _ NibTaskEventReader = (*nibTaskTestClient)(nil)
 var _ NibTaskEventWatcher = (*nibTaskTestClient)(nil)
 
+func TestNibWorkerEventsBridgeExternalDevMode(t *testing.T) {
+	t.Parallel()
+	const eventID = "worker-1/drained/1"
+	sofaTopic := sofaWorkerTopic281b(t)
+	for _, topic := range []string{registry.DefaultWorkerEventsTopic, sofaTopic} {
+		t.Run(topic, func(t *testing.T) {
+			t.Parallel()
+			barrier := nibTaskEventFixture("evt-bridge-barrier", "task-1", 1, 1, "lease-1", "run-1", "node-a", 1,
+				"harness.assistant_message", `{"kind":"assistant_message","text":"bridge barrier"}`, time.Now())
+			payload, err := json.Marshal(barrier)
+			require.NoError(t, err)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer func() { _ = conn.CloseNow() }()
+				for _, frame := range []nibclient.WSEvent{
+					{Topic: topic, Payload: json.RawMessage(fmt.Sprintf(`{"event_id":%q,"kind":"drained","process_id":"worker-1"}`, eventID))},
+					{Topic: task.TopicTaskLogs, Payload: payload},
+				} {
+					data, err := json.Marshal(frame)
+					if err != nil || conn.Write(r.Context(), websocket.MessageText, data) != nil {
+						return
+					}
+				}
+				<-conn.CloseRead(r.Context()).Done()
+			}))
+			defer upstream.Close()
+			client := nibclient.New(upstream.URL, "")
+			client.WorkerEventsTopics = []string{registry.DefaultWorkerEventsTopic, sofaTopic}
+			srv, err := New(Config{
+				PublicAddr: "127.0.0.1:0",
+				DevMode:    true,
+				Backend:    &observationBackend{},
+				NibClient:  client,
+			})
+			require.NoError(t, err)
+			defer func() {
+				stopCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+				defer cancel()
+				_ = srv.Stop(stopCtx)
+			}()
+			sub, frames, ok := srv.hub.subscribe("", map[string]struct{}{
+				sofaTopic:                         {},
+				registry.DefaultWorkerEventsTopic: {},
+				runner.EventsTopic:                {},
+			}, nil)
+			require.True(t, ok)
+			defer srv.hub.unsubscribe(sub)
+			require.NoError(t, srv.StartPublic(t.Context()))
+
+			first := readWSFrame(t, frames)
+			require.Equal(t, sofaTopic, first.Topic, "worker event must be normalized onto the SOFA topic")
+			require.Equal(t, registry.WorkerEventDrained, first.Type)
+			barrierFrame := readWSFrame(t, frames)
+			require.Equal(t, runner.EventsTopic, barrierFrame.Topic)
+			var logEvent runner.LogEvent
+			require.NoError(t, json.Unmarshal(barrierFrame.Payload, &logEvent))
+			require.Equal(t, "bridge barrier", logEvent.Text)
+			select {
+			case raw := <-frames:
+				t.Fatalf("unexpected extra frame after barrier: %s", string(raw))
+			case <-time.After(150 * time.Millisecond):
+			}
+
+			ingestor := srv.MCPEventIngestor()
+			require.NotNil(t, ingestor)
+			polled := pollWorkerEvents(t, ingestor, mcpserver.EventWorkerDrained)
+			require.Len(t, polled.Events, 1)
+			require.Equal(t, eventID, polled.Events[0].EventID)
+			require.Equal(t, mcpserver.EventWorkerDrained, polled.Events[0].Name)
+		})
+	}
+}
+
 func newNibTaskExternalTestServer(t *testing.T, client *nibTaskTestClient) *Server {
 	t.Helper()
 	srv, err := New(Config{
@@ -1266,11 +1345,6 @@ func TestNibWorkerEventsBridgeExternalServer(t *testing.T) {
 		stream.push(nibclient.WSEvent{Topic: nibTopic, Type: registry.WorkerEventTaskStarted, Payload: native})
 		pushWorkerBridgeBarrier281b(t, stream, now)
 		got := readWSFrame(t, ch)
-		if registry.DefaultWorkerEventsTopic == sofaTopic && got.Topic == runner.EventsTopic {
-			require.Empty(t, nibCh)
-			require.Equal(t, 1, ingestor.MirrorSize(), "pre-slice bridge drops the Nib and unrelated topics")
-			t.Skip("PENDING_IMPL: external bridge accepts nib.worker.events and sofa.worker.events and delivers both as sofa.worker.events")
-		}
 		require.Equal(t, sofaTopic, got.Topic)
 		require.Equal(t, "run-111", got.RunID)
 		require.Equal(t, "node-a", got.NodeAddr)

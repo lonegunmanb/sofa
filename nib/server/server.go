@@ -52,6 +52,10 @@ type Config struct {
 	RegisterInternal    func(common.Service) error
 	RelayBus            RelaySubscriber
 	ActorHost           *ActorHostConfig
+	// WorkerEventsTopic overrides the PubSub topic worker lifecycle events are
+	// published to. Blank falls back to ActorHost.WorkerEventsTopic and then to
+	// registry.DefaultWorkerEventsTopic.
+	WorkerEventsTopic string
 	// WorkerShutdownReceiver handles a decoded nib.worker.shutdown event and
 	// returns the Dapr retry decision (true = RETRY, false + error = DROP).
 	WorkerShutdownReceiver func(context.Context, registry.WorkerShutdownEvent) (bool, error)
@@ -90,6 +94,9 @@ func New(cfg Config) (*Server, error) {
 	if err := ValidateListenSecurity(cfg.PublicAddr, cfg.InternalAddr, cfg.APIToken, cfg.DevMode); err != nil {
 		return nil, err
 	}
+	if err := validateWorkerEventsTopic(cfg); err != nil {
+		return nil, err
+	}
 	signer, err := newBlobCapabilitySigner(cfg.BlobSigningKey, cfg.APIToken, cfg.Clock)
 	if err != nil {
 		return nil, err
@@ -109,6 +116,36 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// validateWorkerEventsTopic rejects a silent split between an explicit server
+// topic and an explicit actor-host topic.
+func validateWorkerEventsTopic(cfg Config) error {
+	serverTopic := strings.TrimSpace(cfg.WorkerEventsTopic)
+	actorTopic := ""
+	if cfg.ActorHost != nil {
+		actorTopic = strings.TrimSpace(cfg.ActorHost.WorkerEventsTopic)
+	}
+	if serverTopic != "" && actorTopic != "" && serverTopic != actorTopic {
+		return fmt.Errorf("nib server: worker events topic mismatch: server %q != actor host %q", serverTopic, actorTopic)
+	}
+	return nil
+}
+
+// workerEventsTopic resolves the single authoritative worker lifecycle topic.
+func (s *Server) workerEventsTopic() string {
+	if s == nil {
+		return registry.DefaultWorkerEventsTopic
+	}
+	if topic := strings.TrimSpace(s.cfg.WorkerEventsTopic); topic != "" {
+		return topic
+	}
+	if s.cfg.ActorHost != nil {
+		if topic := strings.TrimSpace(s.cfg.ActorHost.WorkerEventsTopic); topic != "" {
+			return topic
+		}
+	}
+	return registry.DefaultWorkerEventsTopic
 }
 
 func applyServerDefaults(cfg *Config) {
@@ -141,11 +178,12 @@ func (s *Server) mountEvacuationCoordinator() {
 		return
 	}
 	coord := NewEvacuationCoordinator(EvacuationCoordinatorConfig{
-		Registry:   reg,
-		Tasks:      s.cfg.Tasks,
-		Workers:    s.cfg.Workers,
-		Dispatcher: s.cfg.Dispatcher,
-		Clock:      s.cfg.Clock,
+		Registry:          reg,
+		Tasks:             s.cfg.Tasks,
+		Workers:           s.cfg.Workers,
+		Dispatcher:        s.cfg.Dispatcher,
+		WorkerEventsTopic: s.workerEventsTopic(),
+		Clock:             s.cfg.Clock,
 	})
 	s.evacuation = coord
 	s.cfg.WorkerShutdownReceiver = coord.HandleShutdownEvent
@@ -262,6 +300,7 @@ func (s *Server) registerActorHost(svc common.Service) error {
 		return nil
 	}
 	actorCfg := *s.cfg.ActorHost
+	actorCfg.WorkerEventsTopic = s.workerEventsTopic()
 	actorCfg.TerminalNotifier = s.withTaskTerminalEvents(actorCfg.TerminalNotifier)
 	bus, err := RegisterActors(svc, actorCfg)
 	if err != nil {
@@ -301,12 +340,13 @@ func (s *Server) registerPubSubHandlers(svc common.Service) error {
 }
 
 func (s *Server) pubSubSubscriptions() []pubSubSubscription {
+	workerTopic := s.workerEventsTopic()
 	subs := []pubSubSubscription{
 		{
-			topic: registry.DefaultWorkerEventsTopic,
-			route: "/pubsub/sofa-worker-events",
+			topic: workerTopic,
+			route: "/pubsub/nib-worker-events",
 			handle: func(_ context.Context, event *common.TopicEvent) (bool, error) {
-				return false, s.hub.HandleWorkerLifecycle(registry.DefaultWorkerEventsTopic, event.RawData)
+				return false, s.hub.HandleWorkerLifecycle(workerTopic, event.RawData)
 			},
 		},
 		{

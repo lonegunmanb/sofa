@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"reflect"
 	"slices"
 	"sync"
 	"testing"
@@ -26,9 +25,8 @@ import (
 )
 
 const (
-	legacyWorkerTopic281b = "sofa.worker.events"
-	legacyWorkerRoute281b = "/pubsub/sofa-worker-events"
-	workerRoute281b       = "/pubsub/nib-worker-events"
+	workerRoute281b        = "/pubsub/nib-worker-events"
+	retiredWorkerRoute281b = "/pubsub/sofa-worker-events"
 )
 
 func TestWorkerTopic281bAdversarial(t *testing.T) {
@@ -51,18 +49,13 @@ func TestWorkerTopic281bAdversarial(t *testing.T) {
 			cfg := Config{DevMode: true, ActorHost: &ActorHostConfig{
 				ClientProvider: func() daprclient.Client { return sidecar },
 			}}
-			serverField := setWorkerTopic281b(&cfg, tc.serverTopic)
-			actorField := setWorkerTopic281b(cfg.ActorHost, tc.actorTopic)
+			cfg.WorkerEventsTopic = tc.serverTopic
+			cfg.ActorHost.WorkerEventsTopic = tc.actorTopic
 			srv, client := startWorkerTopicServer281b(t, cfg)
 			grantWorkerSlotViaCallback281b(t, srv, client)
 			published := sidecar.startedEvent(t)
-			if !serverField && !actorField {
-				require.Equal(t, legacyWorkerTopic281b, published.topic)
-				checkWorkerTopicCallback281b(t, srv, client, legacyWorkerTopic281b, legacyWorkerRoute281b, published.body)
-				t.Skip("PENDING_IMPL: one resolved worker topic reaches the registry publisher, Dapr discovery and WebSocket fan-out on /pubsub/nib-worker-events")
-			}
 			require.Equal(t, tc.want, published.topic)
-			checkWorkerTopicCallback281b(t, srv, client, tc.want, workerRoute281b, published.body)
+			checkWorkerTopicCallback281b(t, srv, client, tc.want, published.body)
 		})
 	}
 }
@@ -79,16 +72,10 @@ func TestWorkerTopicWithoutActorHost281b(t *testing.T) {
 		{"blank_defaults_to_nib", " 	", "nib.worker.events"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := Config{DevMode: true}
-			hasField := setWorkerTopic281b(&cfg, tc.setting)
+			cfg := Config{DevMode: true, WorkerEventsTopic: tc.setting}
 			srv, client := startWorkerTopicServer281b(t, cfg)
-			if !hasField {
-				body := []byte(fmt.Sprintf(cloudEvent, legacyWorkerTopic281b))
-				checkWorkerTopicCallback281b(t, srv, client, legacyWorkerTopic281b, legacyWorkerRoute281b, body)
-				t.Skip("PENDING_IMPL: with no ActorHost, Config.WorkerEventsTopic is trimmed or defaults to nib.worker.events for discovery and /pubsub/nib-worker-events fan-out")
-			}
 			body := []byte(fmt.Sprintf(cloudEvent, tc.want))
-			checkWorkerTopicCallback281b(t, srv, client, tc.want, workerRoute281b, body)
+			checkWorkerTopicCallback281b(t, srv, client, tc.want, body)
 		})
 	}
 }
@@ -104,7 +91,7 @@ func startWorkerTopicServer281b(t *testing.T, cfg Config) (*Server, *http.Client
 	return srv, client
 }
 
-func checkWorkerTopicCallback281b(t *testing.T, srv *Server, client *http.Client, topic, route string, body []byte) {
+func checkWorkerTopicCallback281b(t *testing.T, srv *Server, client *http.Client, topic string, body []byte) {
 	t.Helper()
 	base := "http://" + srv.InternalAddr()
 	discovery := requestWorkerCallback281b(t, client, http.MethodGet, base+"/dapr/subscribe", nil)
@@ -115,12 +102,8 @@ func checkWorkerTopicCallback281b(t *testing.T, srv *Server, client *http.Client
 	sub, frames, ok := srv.hub.subscribe(parseWSTopics(topic), nil)
 	require.True(t, ok)
 	t.Cleanup(func() { srv.hub.unsubscribe(sub) })
-	if route == legacyWorkerRoute281b {
-		missing := requestWorkerCallback281b(t, client, http.MethodPost, base+workerRoute281b, body)
-		require.Equal(t, http.StatusNotFound, missing.status)
-	}
-	callback := requestWorkerCallback281b(t, client, http.MethodPost, base+route, body)
-	requireWorkerDelivery281b(t, callback, frames, subscriptions, topic, route)
+	callback := requestWorkerCallback281b(t, client, http.MethodPost, base+workerRoute281b, body)
+	requireWorkerDelivery281b(t, callback, frames, subscriptions, topic)
 }
 
 func TestActorHostWorkerTopic281b(t *testing.T) {
@@ -129,13 +112,8 @@ func TestActorHostWorkerTopic281b(t *testing.T) {
 		{" \tstandalone.worker.events ", "standalone.worker.events"},
 	} {
 		t.Run(tc.want, func(t *testing.T) {
-			cfg := Config{ActorHost: &ActorHostConfig{}}
-			hasField := setWorkerTopic281b(cfg.ActorHost, tc.setting)
+			cfg := Config{ActorHost: &ActorHostConfig{WorkerEventsTopic: tc.setting}}
 			published := publishDirectRegistryWorkerEvent281b(t, *cfg.ActorHost)
-			if !hasField {
-				require.Equal(t, legacyWorkerTopic281b, published.topic)
-				t.Skip("PENDING_IMPL: RegisterActors trims ActorHostConfig.WorkerEventsTopic and defaults blank values to nib.worker.events")
-			}
 			require.Equal(t, tc.want, published.topic)
 		})
 	}
@@ -143,34 +121,22 @@ func TestActorHostWorkerTopic281b(t *testing.T) {
 
 func TestWorkerTopicMismatch281b(t *testing.T) {
 	registrations := 0
-	cfg := Config{DevMode: true, ActorHost: &ActorHostConfig{}, RegisterInternal: func(common.Service) error {
-		registrations++
-		return nil
-	}}
-	serverField := setWorkerTopic281b(&cfg, " custom.worker.events ")
-	actorField := setWorkerTopic281b(cfg.ActorHost, "sofa.worker.events")
+	cfg := Config{
+		DevMode:           true,
+		WorkerEventsTopic: " custom.worker.events ",
+		ActorHost:         &ActorHostConfig{WorkerEventsTopic: "sofa.worker.events"},
+		RegisterInternal: func(common.Service) error {
+			registrations++
+			return nil
+		},
+	}
 	srv, err := New(cfg)
 	if srv != nil {
 		t.Cleanup(func() { require.NoError(t, srv.Stop(context.Background())) })
 	}
-	if !serverField && !actorField {
-		require.NoError(t, err)
-		require.NotNil(t, srv.RelayBus())
-		require.Equal(t, 1, registrations)
-		t.Skip("PENDING_IMPL: server.New rejects mismatched non-blank server and actor-host worker topics")
-	}
 	require.Error(t, err)
 	require.Nil(t, srv)
 	require.Zero(t, registrations)
-}
-
-func setWorkerTopic281b(cfg any, topic string) bool {
-	field := reflect.ValueOf(cfg).Elem().FieldByName("WorkerEventsTopic")
-	if !field.IsValid() {
-		return false
-	}
-	field.SetString(topic)
-	return true
 }
 
 type workerCallbackResponse281b struct {
@@ -195,17 +161,19 @@ func requestWorkerCallback281b(t *testing.T, client *http.Client, method, url st
 	return workerCallbackResponse281b{status: resp.StatusCode, body: raw}
 }
 
-func requireWorkerDelivery281b(t *testing.T, callback workerCallbackResponse281b, frames <-chan []byte, subs []common.Subscription, topic, route string) {
+func requireWorkerDelivery281b(t *testing.T, callback workerCallbackResponse281b, frames <-chan []byte, subs []common.Subscription, topic string) {
 	t.Helper()
-	var workerTopics []string
+	canonical := 0
 	for _, sub := range subs {
-		if sub.Route == legacyWorkerRoute281b || sub.Route == workerRoute281b {
-			require.Equal(t, route, sub.Route)
+		require.NotEqual(t, retiredWorkerRoute281b, sub.Route,
+			"discovery must not advertise the retired SOFA worker callback route")
+		if sub.Route == workerRoute281b {
 			require.Equal(t, daprhost.PubSubComponentName, sub.PubsubName)
-			workerTopics = append(workerTopics, sub.Topic)
+			require.Equal(t, topic, sub.Topic)
+			canonical++
 		}
 	}
-	require.Equal(t, []string{topic}, workerTopics)
+	require.Equal(t, 1, canonical, "discovery must advertise the canonical worker callback exactly once")
 	require.Equal(t, http.StatusOK, callback.status, string(callback.body))
 	var response common.SubscriptionResponse
 	require.NoError(t, json.Unmarshal(callback.body, &response))

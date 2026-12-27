@@ -1976,7 +1976,7 @@ func TestSchedulerNoQueueProbeNeverQueuesOrPersists(t *testing.T) {
 		NodeAddr:    "node.b",
 		MilliCPU:    1000,
 		MemoryBytes: testGiB,
-		TaskKind:    registry.TaskKindTrapPoll,
+		TaskKind:    "probe",
 		NoQueue:     true,
 	})
 	require.False(t, probe.Granted, "%+v", probe)

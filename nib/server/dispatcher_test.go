@@ -88,7 +88,7 @@ func TestDispatcherPendingClaimKeyStableAndFreshAfterRejection(t *testing.T) {
 		assert.Equal(t, "demo.exec", claim.Executor)
 		assert.Equal(t, "run-1", claim.RunID)
 		assert.Equal(t, "node-1", claim.NodeAddr)
-		assert.Equal(t, registry.TaskKindWorker, claim.TaskKind)
+		assert.Equal(t, "task", claim.TaskKind)
 	}
 }
 
@@ -266,7 +266,7 @@ func TestDispatcherDispatchesWithClaimMappingAndBindAttempt(t *testing.T) {
 	assert.Equal(t, int64(1500), claim.MilliCPU)
 	assert.Equal(t, uint64(2<<30), claim.MemoryBytes)
 	assert.Equal(t, []string{"gpu:a100"}, claim.Tolerations)
-	assert.Equal(t, registry.TaskKindWorker, claim.TaskKind)
+	assert.Equal(t, "task", claim.TaskKind)
 	require.Len(t, claim.RequestedDevices, 1)
 	assert.Equal(t, "gpu", claim.RequestedDevices[0].Name)
 	assert.Equal(t, 1, claim.RequestedDevices[0].Count)

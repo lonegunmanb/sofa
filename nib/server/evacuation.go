@@ -26,11 +26,12 @@ var (
 
 // EvacuationCoordinatorConfig wires the stateless worker shutdown coordinator.
 type EvacuationCoordinatorConfig struct {
-	Registry   ShutdownRegistryClient
-	Tasks      TaskClient
-	Workers    WorkerInvoker
-	Dispatcher *Dispatcher
-	Clock      func() time.Time
+	Registry          ShutdownRegistryClient
+	Tasks             TaskClient
+	Workers           WorkerInvoker
+	Dispatcher        *Dispatcher
+	WorkerEventsTopic string
+	Clock             func() time.Time
 }
 
 // EvacuationCoordinator handles nib.worker.shutdown events. The request path
@@ -45,6 +46,7 @@ type EvacuationCoordinator struct {
 	dispatcher *Dispatcher
 	hub        *WSHub
 	clock      func() time.Time
+	topic      string
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -68,6 +70,10 @@ func NewEvacuationCoordinator(cfg EvacuationCoordinatorConfig) *EvacuationCoordi
 	if cfg.Dispatcher != nil {
 		hub = cfg.Dispatcher.Hub
 	}
+	topic := strings.TrimSpace(cfg.WorkerEventsTopic)
+	if topic == "" {
+		topic = registry.DefaultWorkerEventsTopic
+	}
 	return &EvacuationCoordinator{
 		registry:   cfg.Registry,
 		tasks:      cfg.Tasks,
@@ -75,6 +81,7 @@ func NewEvacuationCoordinator(cfg EvacuationCoordinatorConfig) *EvacuationCoordi
 		dispatcher: cfg.Dispatcher,
 		hub:        hub,
 		clock:      clock,
+		topic:      topic,
 		ctx:        ctx,
 		cancel:     cancel,
 		inFlight:   make(map[string]struct{}),
@@ -140,7 +147,7 @@ func (c *EvacuationCoordinator) HandleShutdownEvent(ctx context.Context, event r
 	}
 	if !retry && err == nil && strings.TrimSpace(event.ProcessID) != "" {
 		if c.hub != nil {
-			c.hub.PublishShutdownEvent(registry.DefaultWorkerEventsTopic, event)
+			c.hub.PublishShutdownEvent(c.topic, event)
 		}
 	}
 	return retry, err

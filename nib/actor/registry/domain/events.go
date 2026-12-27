@@ -3,6 +3,7 @@ package domain
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	regtypes "github.com/lonegunmanb/sofa/nib/actor/registry"
@@ -115,12 +116,12 @@ func DrainPendingEvents(s *State) []regtypes.WorkerLifecycleEvent {
 	return events
 }
 
-// normalizeTaskKind maps an empty or unknown kind onto the worker default.
+// normalizeTaskKind trims an opaque caller-supplied task kind and defaults a
+// blank value to "task". Any non-blank kind is preserved verbatim.
 func normalizeTaskKind(kind string) string {
-	switch kind {
-	case regtypes.TaskKindMerge, regtypes.TaskKindAction, regtypes.TaskKindTrapPoll, regtypes.TaskKindWorker:
-		return kind
-	default:
-		return regtypes.TaskKindWorker
+	trimmed := strings.TrimSpace(kind)
+	if trimmed == "" {
+		return "task"
 	}
+	return trimmed
 }

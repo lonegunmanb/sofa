@@ -34,12 +34,8 @@ func TestRegistrySlotProjection281bAdversarial(t *testing.T) {
 		raw, err := json.Marshal(reservation)
 		require.NoError(t, err)
 		require.Equal(t, "null", string(raw))
-		projection, ok := any(reservation).(slotProjection281b)
-		if !ok {
-			t.Skip("PENDING_IMPL: EffectiveGroupID and EffectiveSlotLabel return empty strings on a nil *DrainReservation")
-		}
-		require.Empty(t, projection.EffectiveGroupID())
-		require.Empty(t, projection.EffectiveSlotLabel())
+		require.Empty(t, reservation.EffectiveGroupID())
+		require.Empty(t, reservation.EffectiveSlotLabel())
 	})
 }
 
@@ -73,12 +69,7 @@ func testSlotProjectionWire281b(t *testing.T, newDTO func() any) {
 			for _, key := range []string{"run_id", "node_addr"} {
 				assertOptionalProjectionKey281b(t, input, got, key)
 			}
-			projection, ok := slotProjectionReceiver281b(reloaded).(slotProjection281b)
-			if !ok {
-				require.NotContains(t, got, "group_id")
-				require.NotContains(t, got, "slot_label")
-				t.Skip("PENDING_IMPL: group_id and slot_label round-trip with omitempty; EffectiveGroupID and EffectiveSlotLabel prefer trimmed generic fields and fall back independently to the legacy tags")
-			}
+			projection := slotProjectionReceiver281b(reloaded).(slotProjection281b)
 			for _, key := range []string{"group_id", "slot_label"} {
 				assertOptionalProjectionKey281b(t, input, got, key)
 			}

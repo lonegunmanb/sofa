@@ -51,6 +51,28 @@ func DefaultSofa() Config {
 	}
 }
 
+// DefaultNib returns the nib product-prefix defaults for a standalone nib
+// deployment that carries no sofa domain naming.
+func DefaultNib() Config {
+	return Config{
+		AppName:          "nib",
+		PubSubName:       "nib-pubsub",
+		EventTopicPrefix: "nib",
+		EnvVarPrefix:     "NIB_VAR_",
+		PlanExtension:    ".nibplan",
+		ToolPrefix:       "nib_",
+		ContainerRootDir: "/.nib",
+	}
+}
+
+// WorkerEventsTopic returns the PubSub topic worker lifecycle events are
+// published to. The event topic prefix is trimmed and defaulted first, so a
+// zero Config keeps the historical sofa topic while DefaultNib yields the nib
+// topic.
+func (c Config) WorkerEventsTopic() string {
+	return strings.TrimSpace(c.WithDefaults().EventTopicPrefix) + ".worker.events"
+}
+
 // WithDefaults returns a copy of c with every blank field replaced by the
 // corresponding DefaultSofa value. Non-blank fields are preserved verbatim so a
 // caller can override a single prefix without restating the whole table.

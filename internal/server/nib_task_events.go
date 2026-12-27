@@ -15,6 +15,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
+	"github.com/lonegunmanb/sofa/nib/brand"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 )
@@ -269,23 +270,34 @@ func (s *Server) publishNibTaskStatus(event task.TaskEvent, status run.NodeStatu
 }
 
 func (s *Server) consumeNibWorkerClientFrame(frame nibclient.WSEvent) {
-	if frame.Topic != "" && frame.Topic != registry.DefaultWorkerEventsTopic {
+	topic := strings.TrimSpace(frame.Topic)
+	sofaTopic := brand.DefaultSofa().WorkerEventsTopic()
+	if topic != "" && topic != registry.DefaultWorkerEventsTopic && topic != sofaTopic {
 		return
 	}
 	if len(frame.Payload) == 0 {
 		return
 	}
-	_ = s.HandlePubSubEvent(context.Background(), registry.DefaultWorkerEventsTopic, frame.Payload)
+	_ = s.HandlePubSubEvent(context.Background(), sofaTopic, frame.Payload)
+}
+
+// hasEmbeddedWorkerPublisher reports whether this process co-locates the nib worker that
+// publishes worker lifecycle events directly to SOFA PubSub. The CLI wires WorkerShutdownHandler
+// only for the embedded work plane; external --nib-endpoint and distributed deployments leave it
+// nil, so their remote worker events must be forwarded through the nib client bridge.
+func (s *Server) hasEmbeddedWorkerPublisher() bool {
+	return s != nil && s.cfg.WorkerShutdownHandler != nil
 }
 
 func (s *Server) consumeNibClientFrame(frame nibclient.WSEvent) {
-	if frame.Topic == registry.DefaultWorkerEventsTopic {
-		if !s.cfg.DevMode {
+	topic := strings.TrimSpace(frame.Topic)
+	if topic == registry.DefaultWorkerEventsTopic || topic == brand.DefaultSofa().WorkerEventsTopic() {
+		if !s.hasEmbeddedWorkerPublisher() {
 			s.consumeNibWorkerClientFrame(frame)
 		}
 		return
 	}
-	if frame.Topic != "" && frame.Topic != task.TopicTaskLogs {
+	if topic != "" && topic != task.TopicTaskLogs {
 		return
 	}
 	var event task.TaskEvent

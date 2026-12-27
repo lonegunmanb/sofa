@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/dapr/go-sdk/actor"
 	"github.com/dapr/go-sdk/service/common"
@@ -26,6 +27,9 @@ type ActorHostConfig struct {
 	SchedulerAlg     sched.ScoringStrategy
 	PinStore         artifact.PinStore
 	TerminalNotifier gentask.TerminalNotifier
+	// WorkerEventsTopic overrides the PubSub topic worker lifecycle events are
+	// published to. Blank falls back to registry.DefaultWorkerEventsTopic.
+	WorkerEventsTopic string
 }
 
 // RegisterActors mounts TaskActor and ProcessRegistryActor on svc and returns the
@@ -46,6 +50,10 @@ func RegisterActors(svc common.Service, cfg ActorHostConfig) (*relay.DaprRelayBu
 		pinner = taskPinAdapter{store: cfg.PinStore}
 	}
 	beat, suspect, probe, deadThreshold := registry.LivenessDefaultsFromEnv()
+	workerEventsTopic := strings.TrimSpace(cfg.WorkerEventsTopic)
+	if workerEventsTopic == "" {
+		workerEventsTopic = registry.DefaultWorkerEventsTopic
+	}
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 		return genregistry.NewProcessRegistryActor(genregistry.Options{
 			ClientProvider:    cfg.ClientProvider,
@@ -59,7 +67,7 @@ func RegisterActors(svc common.Service, cfg ActorHostConfig) (*relay.DaprRelayBu
 			BaseContext:       cfg.BaseContext,
 			EventPublisher:    publisher,
 			PubSubName:        daprhost.PubSubComponentName,
-			WorkerEventsTopic: registry.DefaultWorkerEventsTopic,
+			WorkerEventsTopic: workerEventsTopic,
 		})
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {

@@ -2440,7 +2440,7 @@ func TestRegistryEventsTaskStartedOncePerGrant(t *testing.T) {
 		NodeAddr:       "node.a",
 		MilliCPU:       1000,
 		MemoryBytes:    testGiB,
-		TaskKind:       registry.TaskKindTrapPoll,
+		TaskKind:       "probe",
 	}
 	granted := rig.claim(t, req)
 	require.True(t, granted.Granted, "%+v", granted)
@@ -2453,7 +2453,7 @@ func TestRegistryEventsTaskStartedOncePerGrant(t *testing.T) {
 	assert.Equal(t, "worker-one", event.Hostname, "hostname must come from the worker attributes")
 	assert.Equal(t, granted.LeaseID, event.LeaseID)
 	assert.Equal(t, "run-1/node.a/e1", event.LeaseKey)
-	assert.Equal(t, registry.TaskKindTrapPoll, event.TaskKind)
+	assert.Equal(t, "probe", event.TaskKind)
 	assert.Equal(t, "run-1", event.RunID)
 	assert.Equal(t, "node.a", event.NodeAddr)
 	assert.Equal(t, 1, event.ActiveSlots)

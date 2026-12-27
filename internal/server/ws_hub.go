@@ -17,6 +17,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
+	"github.com/lonegunmanb/sofa/nib/brand"
 	"github.com/lonegunmanb/sofa/nib/daprhost"
 	"github.com/lonegunmanb/sofa/nib/protocol"
 )
@@ -266,7 +267,7 @@ func (h *WSHub) HandlePubSubEvent(_ context.Context, topic string, rawData []byt
 	if trimmed == "" {
 		return nil
 	}
-	if topic == registry.DefaultWorkerEventsTopic {
+	if topic == brand.DefaultSofa().WorkerEventsTopic() {
 		return h.handleWorkerLifecycleEvent(topic, trimmed)
 	}
 	if topic == runner.SidecarEventsTopic {
@@ -479,7 +480,7 @@ func (s *Server) observeForEvents(ctx context.Context, topic string, rawData []b
 			obs.Timestamp = frame.Timestamp.UTC()
 		}
 		_ = s.mcpEvents.ObserveBoardMessage(ctx, obs)
-	case registry.DefaultWorkerEventsTopic:
+	case brand.DefaultSofa().WorkerEventsTopic():
 		var frame registry.WorkerLifecycleEvent
 		if err := json.Unmarshal(rawData, &frame); err != nil {
 			return
@@ -679,11 +680,12 @@ func (s *Server) pubSubSubscriptions() []pubSubSubscription {
 		{topic: run.DefaultRunEventsTopic, route: "/pubsub/sofa-run-events", handle: func(ctx context.Context, e *common.TopicEvent) (bool, error) {
 			return false, s.HandlePubSubEvent(ctx, run.DefaultRunEventsTopic, e.RawData)
 		}},
-		// One handler serves both sinks: HandlePubSubEvent fans the frame out to /api/v1/ws and
-		// journals it through observeForEvents, so a WebSocket subscriber and a SEP-3415 poller see
-		// the same worker transition.
-		{topic: registry.DefaultWorkerEventsTopic, route: "/pubsub/sofa-worker-events", handle: func(ctx context.Context, e *common.TopicEvent) (bool, error) {
-			return false, s.HandlePubSubEvent(ctx, registry.DefaultWorkerEventsTopic, e.RawData)
+		// One handler serves both sinks on the SOFA brand worker topic: HandlePubSubEvent fans the
+		// frame out to /api/v1/ws and journals it through observeForEvents, so a WebSocket
+		// subscriber and a SEP-3415 poller see the same worker transition. The nib client bridge
+		// normalizes a remote nib.worker.events frame onto this SOFA topic before delivery.
+		{topic: brand.DefaultSofa().WorkerEventsTopic(), route: "/pubsub/sofa-worker-events", handle: func(ctx context.Context, e *common.TopicEvent) (bool, error) {
+			return false, s.HandlePubSubEvent(ctx, brand.DefaultSofa().WorkerEventsTopic(), e.RawData)
 		}},
 		// The read-only sidecar conversation rides its own topic: it is delta-granular, lossy by
 		// design and never shares the node log topic.

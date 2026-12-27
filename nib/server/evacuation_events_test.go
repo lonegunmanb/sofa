@@ -16,7 +16,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 )
 
-const shutdown272Topic = "sofa.worker.events"
+const shutdown272Topic = registry.DefaultWorkerEventsTopic
 
 func TestSlice272EvacuationEventsAdversarial(t *testing.T) {
 	// Probe 1: Rejected completion, shutdown request, and archive share the live hub.

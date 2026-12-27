@@ -25,12 +25,12 @@ type TaskEventStream interface {
 
 // WatchTaskEvents subscribes to the high-volume nib task and worker event topics.
 func (c *Client) WatchTaskEvents(ctx context.Context) (TaskEventStream, error) {
-	return c.WatchEvents(ctx, []string{TopicTaskLogs, TopicWorkerEvents})
+	return c.WatchEvents(ctx, append([]string{TopicTaskLogs}, c.workerEventsTopics()...))
 }
 
 // WatchWorkerEvents subscribes to the worker lifecycle event topic.
 func (c *Client) WatchWorkerEvents(ctx context.Context) (TaskEventStream, error) {
-	return c.WatchEvents(ctx, []string{TopicWorkerEvents})
+	return c.WatchEvents(ctx, c.workerEventsTopics())
 }
 
 // ListTaskEvents returns the retained event history for one nib task.

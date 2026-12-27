@@ -30,6 +30,34 @@ type Client struct {
 	BaseURL    string
 	HTTPClient *http.Client
 	Token      string
+	// WorkerEventsTopics overrides the WebSocket worker lifecycle topics both
+	// Watch methods subscribe to. Blank or empty falls back to TopicWorkerEvents.
+	WorkerEventsTopics []string
+}
+
+// workerEventsTopics returns the trimmed, deduplicated worker lifecycle topics
+// to subscribe to, defaulting to TopicWorkerEvents when nothing is configured.
+func (c *Client) workerEventsTopics() []string {
+	if c == nil {
+		return []string{TopicWorkerEvents}
+	}
+	topics := make([]string, 0, len(c.WorkerEventsTopics))
+	seen := make(map[string]struct{}, len(c.WorkerEventsTopics))
+	for _, topic := range c.WorkerEventsTopics {
+		trimmed := strings.TrimSpace(topic)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := seen[trimmed]; ok {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		topics = append(topics, trimmed)
+	}
+	if len(topics) == 0 {
+		return []string{TopicWorkerEvents}
+	}
+	return topics
 }
 
 // New constructs a Client with a default HTTP timeout.

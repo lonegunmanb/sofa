@@ -174,7 +174,7 @@ func (h *WSHub) PublishShutdownEvent(topic string, event registry.WorkerShutdown
 	})
 }
 
-// HandleWorkerLifecycle fans one sofa.worker.events payload out to WS clients.
+// HandleWorkerLifecycle fans one worker lifecycle payload out to WS clients on topic.
 func (h *WSHub) HandleWorkerLifecycle(topic string, rawData []byte) error {
 	trimmed := strings.TrimSpace(string(rawData))
 	if trimmed == "" {

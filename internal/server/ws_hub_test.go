@@ -347,11 +347,8 @@ func TestWorkerLifecycleEventsFanOutToWebSocketSubscribers(t *testing.T) {
 func sofaWorkerTopic281b(t *testing.T) string {
 	t.Helper()
 	const want = "sofa.worker.events"
-	if cfg, ok := any(brand.DefaultSofa()).(interface{ WorkerEventsTopic() string }); ok {
-		require.Equal(t, want, cfg.WorkerEventsTopic())
-		return cfg.WorkerEventsTopic()
-	}
-	return want
+	require.Equal(t, want, brand.DefaultSofa().WorkerEventsTopic())
+	return brand.DefaultSofa().WorkerEventsTopic()
 }
 
 // TestWorkerLifecycleFramesAreNeverDroppable pins the blueprint prohibition: the four lifecycle kinds
