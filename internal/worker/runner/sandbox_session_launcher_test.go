@@ -29,12 +29,18 @@ func TestSandboxSessionLauncherAdversarial(t *testing.T) {
 		t.Skip("pending implementation in next worker")
 	})
 
-	t.Run("start context is detached and wait reports exit failure", func(t *testing.T) {
+	t.Run("start context is detached after cancellation", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		r := &sandboxPluginRunner{waitDone: make(chan struct{})}
 		require.NoError(t, r.Start(ctx))
 		cancel()
 		<-ctx.Done()
+		t.Skip("pending implementation in next worker")
+	})
+
+	t.Run("wait returns nonzero plugin exit error", func(t *testing.T) {
+		r := &sandboxPluginRunner{waitDone: make(chan struct{})}
+		_ = r.Wait(context.Background())
 		t.Skip("pending implementation in next worker")
 	})
 
@@ -115,15 +121,28 @@ func TestSandboxSessionLauncherAdversarial(t *testing.T) {
 		t.Skip("pending implementation in next worker")
 	})
 
-	t.Run("external sidecar opener ignores host proxy socket", func(t *testing.T) {
+	t.Run("standalone sidecar ignores host proxy socket and enables host proxy", func(t *testing.T) {
 		launcher := &sandboxRPCSessionLauncher{useLLMProxy: true}
 		_, err := launcher.Launch(context.Background(), SessionLaunchRequest{})
 		_ = err
 		t.Skip("pending implementation in next worker")
 	})
 
-	t.Run("external executor routes sessions through runtime sandbox manager", func(t *testing.T) {
+	t.Run("NewOpenerFromClientConfig does not own a runner socket", func(t *testing.T) {
+		cfg := harnessruntime.NewClientConfig(harnessruntime.OpenerOptions{})
+		require.NotNil(t, cfg)
+		t.Skip("pending implementation in next worker")
+	})
+
+	t.Run("external executor routes sessions and task sidecars through runtime sandbox manager", func(t *testing.T) {
 		executor := &SofaWorkerExecutor{}
+		launcher := executor.resolveSessionLauncher(nil)
+		require.NotNil(t, launcher)
+		t.Skip("pending implementation in next worker")
+	})
+
+	t.Run("embedded executor keeps configured sandbox engine path", func(t *testing.T) {
+		executor := &SofaWorkerExecutor{SandboxEngine: newSandboxRPCEngine(newRecordingSandboxRPC(t), nil, false, sandboxRPCEngineOptions{})}
 		launcher := executor.resolveSessionLauncher(nil)
 		require.NotNil(t, launcher)
 		t.Skip("pending implementation in next worker")
