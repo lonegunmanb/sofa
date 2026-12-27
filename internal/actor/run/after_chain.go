@@ -742,20 +742,60 @@ func afterStepsMirrorOf(rec *nodeStateRecord) *RecordAfterStepsReq {
 	return req
 }
 
-// recordAfterStepsMirror best-effort publishes a rendered chain to the host NodeActor read model.
-// It is never called with a.mu held: the callback re-enters this very actor (or its host) and the
-// mirror is only a convenience, so a failure must never fail the run.
-func (a *RunActor) recordAfterStepsMirror(ctx context.Context, runID, canon string, req *RecordAfterStepsReq) {
+// recordAfterStepsMirror best-effort publishes the latest authoritative chain to the host
+// NodeActor read model. It is never called with a.mu held: the callback re-enters this very actor
+// (or its host) and the mirror is only a convenience, so a failure must never fail the run.
+// mirrorMu serializes mirror writes against clearAfterStepsMirror and is always acquired outside
+// a.mu. The chain is re-rendered under a.mu after the run/epoch fence so a same-epoch Reconcile
+// that advanced another step is still included in the publication.
+func (a *RunActor) recordAfterStepsMirror(ctx context.Context, runID, canon string, epoch uint64, req *RecordAfterStepsReq) {
 	if req == nil || a.opts.NodeController == nil || canon == "" {
 		return
 	}
-	stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultFastActorRPCTimeout)
+	a.mirrorMu.Lock()
+	defer a.mirrorMu.Unlock()
+	latest, ok := a.afterStepsMirrorLatest(ctx, runID, canon, epoch)
+	if !ok {
+		return
+	}
+	if latest == nil {
+		// The same-epoch chain was emptied after the commit; publish the empty chain so the
+		// mirror cannot retain stale steps.
+		latest = &RecordAfterStepsReq{}
+	}
+	stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultFastActorRPCTimeout) //nolint:tmgocheck // mirrorMu intentionally serializes mirror writes against rerun clears
 	defer cancel()
-	_, _ = a.opts.NodeController.RecordAfterSteps(stepCtx, runID, canon, req)
+	_, _ = a.opts.NodeController.RecordAfterSteps(stepCtx, runID, canon, latest) //nolint:tmgocheck // mirrorMu intentionally serializes mirror writes against rerun clears
 }
 
-// clearAfterStepsMirror best-effort clears the NodeActor read model of a host whose chain
-// was dropped by a rerun/rework reset.
+// afterStepsMirrorLatest re-reads the authoritative chain under a.mu and returns it only when the
+// run and the node execution identity (runID, canon, epoch) still match. A rerun that advanced the
+// node epoch fences the stale write out. Caller holds mirrorMu, so the lock order is always
+// mirrorMu -> a.mu.
+func (a *RunActor) afterStepsMirrorLatest(ctx context.Context, runID, canon string, epoch uint64) (*RecordAfterStepsReq, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil || !exists || st.RunID != runID {
+		return nil, false
+	}
+	rec := st.Nodes[canon]
+	if rec == nil || rec.CurrentEpoch != epoch || !afterStepsMirrorHost(rec) {
+		return nil, false
+	}
+	return afterStepsMirrorOf(rec), true
+}
+
+// afterStepsMirrorHost reports whether the host kind has a NodeActor read-model mirror.
+func afterStepsMirrorHost(rec *nodeStateRecord) bool {
+	return rec != nil && rec.Kind != "merge" && rec.Kind != "dynamic_worker"
+}
+
+// clearAfterStepsMirror best-effort reconciles the NodeActor read model after a rerun/rework
+// reset. It is serialized with recordAfterStepsMirror through mirrorMu, which is always acquired
+// outside a.mu. A delayed clear re-reads the current authoritative chain and republishes it (or
+// publishes an empty chain when the current chain is empty), so it neither leaves previous-epoch
+// steps visible nor erases a newer epoch's mirror.
 func (a *RunActor) clearAfterStepsMirror(ctx context.Context, st persistedRunState, canon string) {
 	if a.opts.NodeController == nil || canon == "" {
 		return
@@ -764,10 +804,37 @@ func (a *RunActor) clearAfterStepsMirror(ctx context.Context, st persistedRunSta
 	if rec == nil || rec.Kind != "worker" {
 		return
 	}
-	stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+	a.mirrorMu.Lock()
+	defer a.mirrorMu.Unlock()
+	latest, ok := a.afterStepsMirrorCurrent(ctx, st.RunID, canon)
+	if !ok {
+		return
+	}
+	if latest == nil {
+		latest = &RecordAfterStepsReq{}
+	}
+	stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout) //nolint:tmgocheck // mirrorMu intentionally serializes mirror clears against stale writes
 	defer cancel()
 	// Clearing the mirror is cosmetic; a NodeActor failure must never fail the run.
-	_, _ = a.opts.NodeController.RecordAfterSteps(stepCtx, st.RunID, canon, &RecordAfterStepsReq{})
+	_, _ = a.opts.NodeController.RecordAfterSteps(stepCtx, st.RunID, canon, latest) //nolint:tmgocheck // mirrorMu intentionally serializes mirror clears against stale writes
+}
+
+// afterStepsMirrorCurrent re-reads the authoritative worker chain for a delayed clear. It returns
+// the current chain (nil when empty) so the caller can republish it instead of skipping the clear
+// or erasing a newer epoch's mirror. Caller holds mirrorMu, so the lock order is always
+// mirrorMu -> a.mu.
+func (a *RunActor) afterStepsMirrorCurrent(ctx context.Context, runID, canon string) (*RecordAfterStepsReq, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil || !exists || st.RunID != runID {
+		return nil, false
+	}
+	rec := st.Nodes[canon]
+	if rec == nil || rec.Kind != "worker" {
+		return nil, false
+	}
+	return afterStepsMirrorOf(rec), true
 }
 
 // OnAfterStepResult records the outcome of one after chain step. The fencing token is
@@ -857,13 +924,14 @@ func applyAfterStepOutcome(st *persistedRunState, rec *nodeStateRecord, step *Af
 // failAfterStepResult persists a failed chain step, then unlocks and publishes the failure.
 func (a *RunActor) failAfterStepResult(ctx context.Context, st persistedRunState, rec *nodeStateRecord, hostPrevStatus NodeStatus, hostPrevErr string) (*OnAfterStepResultResp, error) {
 	mirrorReq := afterStepsMirrorOf(rec)
+	mirrorEpoch := rec.CurrentEpoch
 	hostRecCopy := snapshotNodeState(rec)
 	if err := a.saveStateLocked(ctx, st); err != nil {
 		a.mu.Unlock()
 		return nil, err
 	}
 	a.mu.Unlock()
-	a.recordAfterStepsMirror(ctx, st.RunID, hostRecCopy.CanonicalAddress, mirrorReq)
+	a.recordAfterStepsMirror(ctx, st.RunID, hostRecCopy.CanonicalAddress, mirrorEpoch, mirrorReq)
 	a.syncOperatorAndEvents(ctx, st)
 	a.publishNodeStateEvent(ctx, st.RunID, hostRecCopy, hostRecCopy.Status, hostPrevStatus, hostPrevErr, hostRecCopy.ErrorMessage)
 	if a.opts.ReminderScheduler != nil && a.ID() != "" {
@@ -886,6 +954,7 @@ func (a *RunActor) settleAfterStepResult(ctx context.Context, st persistedRunSta
 		}
 	}
 	mirrorReq := afterStepsMirrorOf(rec)
+	mirrorEpoch := rec.CurrentEpoch
 	hostRecCopy := snapshotNodeState(rec)
 	mirrorCanon := hostRecCopy.CanonicalAddress
 	mirrorRunID := st.RunID
@@ -898,7 +967,7 @@ func (a *RunActor) settleAfterStepResult(ctx context.Context, st persistedRunSta
 
 	// The mirror runs after the unlock: RecordAfterSteps re-enters the host NodeActor, which can
 	// synchronously call back into this RunActor, so it must never hold a.mu.
-	a.recordAfterStepsMirror(ctx, mirrorRunID, mirrorCanon, mirrorReq)
+	a.recordAfterStepsMirror(ctx, mirrorRunID, mirrorCanon, mirrorEpoch, mirrorReq)
 	if statusChanged && (st.Status != RunStatusPaused || !st.ResumeQueued) {
 		a.syncOperatorAndEvents(ctx, st)
 	} else {
