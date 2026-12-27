@@ -4,8 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-
-	nibsession "github.com/lonegunmanb/sofa/nib/session"
 )
 
 // ArbitratorOpinionToolName is the single protocol tool an arbitration expert may terminate with.
@@ -13,16 +11,28 @@ const ArbitratorOpinionToolName = "sofa_arbitrator_submit_opinion"
 
 const (
 	// ArbitratorVerdictOverruleQC tells the host that the original QC verdict was wrong.
-	ArbitratorVerdictOverruleQC = nibsession.ArbitratorVerdictOverruleQC
+	ArbitratorVerdictOverruleQC = "overrule_qc"
 	// ArbitratorVerdictUpholdQC tells the host that the original QC verdict was right.
-	ArbitratorVerdictUpholdQC = nibsession.ArbitratorVerdictUpholdQC
+	ArbitratorVerdictUpholdQC = "uphold_qc"
 )
 
 // ArbitratorEvidence pins an expert claim to a concrete file:line.
-type ArbitratorEvidence = nibsession.ArbitratorEvidence
+type ArbitratorEvidence struct {
+	File  string `json:"file"`
+	Line  int    `json:"line"`
+	Quote string `json:"quote,omitempty"`
+}
 
 // ArbitratorOpinion is the structured, read-only conclusion submitted by one expert.
-type ArbitratorOpinion = nibsession.ArbitratorOpinion
+type ArbitratorOpinion struct {
+	ExpertRole      string               `json:"expert_role"`
+	Verdict         string               `json:"verdict"`
+	FailedCriteria  []string             `json:"failed_criteria,omitempty"`
+	Evidence        []ArbitratorEvidence `json:"evidence,omitempty"`
+	RootCause       string               `json:"root_cause,omitempty"`
+	RemediationPlan string               `json:"remediation_plan,omitempty"`
+	Summary         string               `json:"summary"`
+}
 
 // ValidateArbitratorOpinion enforces the frozen opinion contract and returns the normalized
 // opinion (trimmed fields, deduplicated ascending failed criteria).

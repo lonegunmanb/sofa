@@ -935,20 +935,8 @@ func TestSlice238NonBarrierHostToolNotBlocked(t *testing.T) {
 	gates := newSlice238Gate(GateControllerConfig{})
 	readCount := 0
 	const readToolName = "test_read_only_host_tool"
-	_, handlers := WorkProtocolTools(gates, WorkProtocolOptions{
-		ExtraTools: func(g *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
-			specs := []runtime.HostToolSpec{{Name: readToolName, RequiresNonHostDrain: false}}
-			h := map[string]runtime.ToolHandler{
-				readToolName: g.WrapReadOnlyHostTool(readToolName, func(_ context.Context, _ runtime.ToolInvocation) (runtime.ToolOutput, error) {
-					readCount++
-					return modelAcceptedJSON(map[string]any{"ok": true}), nil
-				}),
-			}
-			return specs, h
-		},
-	})
-	listIssues := handlers[readToolName]
-	completeWork := handlers[ToolSofaCompleteWork]
+	listIssues := registerNonBarrierReadOnlyTestTool(gates, readToolName, func() { readCount++ })
+	_, completeWork := NewCompleteTool(ToolSofaCompleteWork, "", gates, nil)
 	require.NotNil(t, listIssues)
 	require.NotNil(t, completeWork)
 
@@ -997,17 +985,7 @@ func TestSlice238NonBarrierHostToolKeepsFrontGates(t *testing.T) {
 	ctx := context.Background()
 	gates := newSlice238Gate(GateControllerConfig{})
 	const readToolName = "test_read_only_host_tool"
-	extra := func(g *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
-		specs := []runtime.HostToolSpec{{Name: readToolName, RequiresNonHostDrain: false}}
-		h := map[string]runtime.ToolHandler{
-			readToolName: g.WrapReadOnlyHostTool(readToolName, func(_ context.Context, _ runtime.ToolInvocation) (runtime.ToolOutput, error) {
-				return modelAcceptedJSON(map[string]any{"ok": true}), nil
-			}),
-		}
-		return specs, h
-	}
-	_, handlers := WorkProtocolTools(gates, WorkProtocolOptions{ExtraTools: extra})
-	listIssues := handlers[readToolName]
+	listIssues := registerNonBarrierReadOnlyTestTool(gates, readToolName, nil)
 	require.NotNil(t, listIssues)
 
 	gates.mu.Lock()
@@ -1026,8 +1004,7 @@ func TestSlice238NonBarrierHostToolKeepsFrontGates(t *testing.T) {
 	pausedGates := newSlice238Gate(GateControllerConfig{
 		PauseRequested: func() bool { return paused },
 	})
-	_, pausedHandlers := WorkProtocolTools(pausedGates, WorkProtocolOptions{ExtraTools: extra})
-	pausedList := pausedHandlers[readToolName]
+	pausedList := registerNonBarrierReadOnlyTestTool(pausedGates, readToolName, nil)
 	paused = true
 	out, err = pausedList(ctx, runtime.ToolInvocation{
 		ToolCallID:    "list-paused",
@@ -1037,4 +1014,14 @@ func TestSlice238NonBarrierHostToolKeepsFrontGates(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, runtime.HostToolResultFailure, out.ResultType)
 	assert.Contains(t, out.TextResultForLLM, "pause")
+}
+
+func registerNonBarrierReadOnlyTestTool(gates *GateController, name string, onCall func()) runtime.ToolHandler {
+	gates.RegisterHostToolSpec(runtime.HostToolSpec{Name: name, RequiresNonHostDrain: false})
+	return gates.WrapReadOnlyHostTool(name, func(context.Context, runtime.ToolInvocation) (runtime.ToolOutput, error) {
+		if onCall != nil {
+			onCall()
+		}
+		return modelAcceptedJSON(map[string]any{"ok": true}), nil
+	})
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
+	internalsession "github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/blob"
@@ -483,15 +484,15 @@ func TestIssue112_DuoReviewSplitOptionsAndDirectives(t *testing.T) {
 		SplitReason:    "expert1 overrules QC while expert2 upholds QC",
 		FailedCriteria: []string{"tests"},
 		QCSummary:      "QC flagged missing regression coverage",
-		Expert1: &session.ArbitratorOpinion{
+		Expert1: &internalsession.ArbitratorOpinion{
 			ExpertRole:      "expert1",
-			Verdict:         session.ArbitratorVerdictOverruleQC,
+			Verdict:         internalsession.ArbitratorVerdictOverruleQC,
 			Summary:         "existing tests are enough",
 			RemediationPlan: "keep the current plan",
 		},
-		Expert2: &session.ArbitratorOpinion{
+		Expert2: &internalsession.ArbitratorOpinion{
 			ExpertRole:      "expert2",
-			Verdict:         session.ArbitratorVerdictUpholdQC,
+			Verdict:         internalsession.ArbitratorVerdictUpholdQC,
 			Summary:         "add a focused regression test",
 			RemediationPlan: "add regression test for the split path",
 		},
@@ -543,14 +544,14 @@ func TestIssue112_DuoReviewOverrideConfirmation(t *testing.T) {
 		RouteReason:       "duo_review both experts overrule QC",
 		QCSummary:         "QC finding was a false positive",
 		IsOverrideConfirm: true,
-		Expert1: &session.ArbitratorOpinion{
+		Expert1: &internalsession.ArbitratorOpinion{
 			ExpertRole: "expert1",
-			Verdict:    session.ArbitratorVerdictOverruleQC,
+			Verdict:    internalsession.ArbitratorVerdictOverruleQC,
 			Summary:    "QC finding is invalid",
 		},
-		Expert2: &session.ArbitratorOpinion{
+		Expert2: &internalsession.ArbitratorOpinion{
 			ExpertRole: "expert2",
-			Verdict:    session.ArbitratorVerdictOverruleQC,
+			Verdict:    internalsession.ArbitratorVerdictOverruleQC,
 			Summary:    "confirmed false positive",
 		},
 		ResultJSON:    json.RawMessage(`{"scope":"ok"}`),
@@ -590,9 +591,9 @@ func TestIssue112_DuoReviewBudgetExhaustionFailDirective(t *testing.T) {
 		IsBudgetExhausted: true,
 		ArbitrationsUsed:  2,
 		MaxArbitrations:   2,
-		Expert1: &session.ArbitratorOpinion{
+		Expert1: &internalsession.ArbitratorOpinion{
 			ExpertRole: "expert1",
-			Verdict:    session.ArbitratorVerdictUpholdQC,
+			Verdict:    internalsession.ArbitratorVerdictUpholdQC,
 			Summary:    "issue remains",
 		},
 		ResultJSON:    json.RawMessage(`{"ok":true}`),

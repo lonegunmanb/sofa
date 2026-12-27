@@ -28,7 +28,7 @@ func TestDetectPseudoToolCall(t *testing.T) {
 		},
 		{
 			name:  "function tag",
-			text:  `<function=sofa_arbitrator_submit_opinion>{"summary":"ok"}</function>`,
+			text:  `<function=test_submit_opinion>{"summary":"ok"}</function>`,
 			want:  pseudoToolCallFunction,
 			found: true,
 		},

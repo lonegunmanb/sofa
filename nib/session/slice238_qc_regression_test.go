@@ -127,8 +127,8 @@ func runSlice238QCCase(t *testing.T, tc slice238QCCase) {
 				tc.factContains, tc.factExcludes, fact)
 		}
 	}
-	_, handlers := WorkProtocolTools(g, WorkProtocolOptions{})
-	out, err := handlers[ToolSofaCompleteWork](ctx, runtime.ToolInvocation{
+	_, completeWork := NewCompleteTool(ToolSofaCompleteWork, "", g, nil)
+	out, err := completeWork(ctx, runtime.ToolInvocation{
 		ToolCallID: "complete", ToolName: ToolSofaCompleteWork,
 		ArgumentsJSON: []byte(`{"summary":"done"}`),
 	})

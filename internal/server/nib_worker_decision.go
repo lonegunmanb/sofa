@@ -16,6 +16,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
+	internalsession "github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/blob"
@@ -496,7 +497,7 @@ func populateNibArbitrationMetadata(meta *nibWorkerDecisionMetadata, payload nib
 	}
 }
 
-func cloneSessionArbitratorOpinion(in *session.ArbitratorOpinion) *session.ArbitratorOpinion {
+func cloneSessionArbitratorOpinion(in *internalsession.ArbitratorOpinion) *internalsession.ArbitratorOpinion {
 	if in == nil {
 		return nil
 	}

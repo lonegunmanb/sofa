@@ -430,7 +430,7 @@ func TestSofaPostMessage_HookFailureKeepsHardGateActive(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, runtime.HostToolResultFailure, failed.ResultType, "a failed board hook must surface as a host tool failure")
-	assert.Equal(t, "board store unavailable", failed.HandlerError)
+	assert.Equal(t, session.ToolSofaPostMessage+": board store unavailable", failed.HandlerError)
 	assert.Contains(t, failed.TextResultForLLM, "board reply failed")
 
 	// The failure must not clear the unreplied counter: completion stays hard-gated.

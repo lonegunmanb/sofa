@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
+	internalsession "github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/spec"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
@@ -2374,11 +2375,11 @@ func TestNibProxyArbitrationAnswerRequiresSelectedContext(t *testing.T) {
 		"dec-arb-bad-artifacts": {TriggerRound: 2, CheckpointSeq: 4, FinalSHA: validSHA, HasArtifacts: true, ArtifactsSHA256: "bad"},
 		"dec-arb-ok-expert1": {
 			TriggerRound: 2,
-			Expert1:      &nibsession.ArbitratorOpinion{ExpertRole: "expert1", Verdict: "overrule_qc", Summary: "fix", RemediationPlan: "plan 1"},
+			Expert1:      &internalsession.ArbitratorOpinion{ExpertRole: "expert1", Verdict: "overrule_qc", Summary: "fix", RemediationPlan: "plan 1"},
 		},
 		"dec-arb-ok-expert2": {
 			TriggerRound: 2,
-			Expert2:      &nibsession.ArbitratorOpinion{ExpertRole: "expert2", Verdict: "uphold_qc", Summary: "hold", RemediationPlan: "plan 2"},
+			Expert2:      &internalsession.ArbitratorOpinion{ExpertRole: "expert2", Verdict: "uphold_qc", Summary: "hold", RemediationPlan: "plan 2"},
 		},
 		"dec-arb-ok-approve": {TriggerRound: 2, CheckpointSeq: 4, FinalSHA: validSHA},
 	}

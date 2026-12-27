@@ -152,6 +152,48 @@ func TestWorkNegotiationProtocolRequiresExactPendingBlockerSetAndCompletes(t *te
 	assert.Equal(t, "dispute", issues[1].NegotiationHistory[0].Action)
 }
 
+func TestWorkNegotiationProtocolAssembledDecisionHandlerCompletes(t *testing.T) {
+	ctx := context.Background()
+	flushes := 0
+	gates := newTestGateController(session.GateControllerConfig{
+		Policy: session.SofaWorkNegotiationPolicy(),
+		FlushHook: func(context.Context) error {
+			flushes++
+			return nil
+		},
+	})
+	gates.SetLockedPhaseActive(true)
+	require.True(t, gates.LockedPhaseActive(), "negotiation policy must lock the phase")
+
+	ledger := newNegotiationLedger(t, 1)
+	_, handlers, _ := session.WorkNegotiationProtocolTools(gates, ledger, []string{"QC-001"}, 1)
+	handler := handlers[session.ToolSofaRequestDecision]
+	require.NotNil(t, handler)
+
+	raw, err := json.Marshal(map[string]any{
+		"question": "May we expand the frozen repair scope?",
+		"context":  "The remaining QC blocker requires editing a file outside the frozen writable scope.",
+		"category": "architecture",
+	})
+	require.NoError(t, err)
+
+	out, err := handler(ctx, runtime.ToolInvocation{
+		ToolCallID:    "negotiation-decision-1",
+		ToolName:      session.ToolSofaRequestDecision,
+		ArgumentsJSON: raw,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, runtime.HostToolResultSuccess, out.ResultType, out.TextResultForLLM)
+	assert.Contains(t, out.TextResultForLLM, `"accepted":true`)
+	assert.GreaterOrEqual(t, flushes, 1, "handoff must execute an acknowledged drain flush")
+
+	outcome, ok := gates.Outcome()
+	require.True(t, ok, "assembled decision handler must complete instead of deadlocking on double wrapping")
+	assert.Equal(t, session.OutcomeWaitingHuman, outcome.Status)
+	require.NotNil(t, outcome.DecisionRequest)
+	assert.Equal(t, "architecture", string(outcome.DecisionRequest.Category))
+}
+
 func TestQCDisputeNegotiationProtocolRequiresExactSetAndAppliesEveryRuling(t *testing.T) {
 	ledger := newNegotiationLedger(t, 3)
 	for _, id := range []string{"QC-001", "QC-002", "QC-003"} {

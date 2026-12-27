@@ -2343,7 +2343,7 @@ func TestGateController_AnonymousStreamCompletionSettlement(t *testing.T) {
 	}{
 		{name: "work stream before post", phase: "work", streamFirst: true},
 		{name: "qc stream before post", phase: "qc", streamFirst: true},
-		{name: "arbitrator stream before post", phase: "arbitrator", streamFirst: true},
+		{name: "readonly stream before post", phase: "readonly", streamFirst: true},
 		{name: "qc post before stream control", phase: "qc"},
 		{name: "qc native id stream fallback control", phase: "qc", nativeID: "native-1", streamFirst: true},
 	}
@@ -2365,8 +2365,8 @@ func openWiredPhaseForCompletion(t *testing.T, ctx context.Context, phase string
 		wired = openWiredWorkPhase(t, ctx, "")
 	case "qc":
 		wired = openWiredQCPhase(t, ctx, "")
-	case "arbitrator":
-		wired = openWiredArbitratorPhase(t, ctx, "")
+	case "readonly":
+		wired = openWiredReadOnlyPhase(t, ctx, "")
 	default:
 		t.Fatalf("unknown phase %q", phase)
 	}

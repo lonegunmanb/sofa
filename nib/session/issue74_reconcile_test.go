@@ -47,8 +47,7 @@ func TestIssue74MismatchedPostToolUseIDReleasesUniqueReservation(t *testing.T) {
 	}))
 	assert.Equal(t, 0, gates.ActiveToolCalls(), "mismatched terminal id must release the unique reservation")
 
-	_, handlers := WorkProtocolTools(gates, WorkProtocolOptions{})
-	complete := handlers[ToolSofaCompleteWork]
+	_, complete := NewCompleteTool(ToolSofaCompleteWork, "", gates, nil)
 	require.NotNil(t, complete)
 	out := invokeIssue74Tool(t, complete, ToolSofaCompleteWork, map[string]any{"summary": "done"})
 	assert.Contains(t, out.TextResultForLLM, `"accepted":true`)
@@ -133,8 +132,7 @@ func TestIssue74TurnGateFlushReclaimsOrphanButKeepsConcurrentCallBlocking(t *tes
 			return nil
 		},
 	})
-	_, handlers := WorkProtocolTools(gates, WorkProtocolOptions{})
-	completeWork := handlers[ToolSofaCompleteWork]
+	_, completeWork := NewCompleteTool(ToolSofaCompleteWork, "", gates, nil)
 	require.NotNil(t, completeWork)
 
 	orphan, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{

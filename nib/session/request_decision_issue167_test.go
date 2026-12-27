@@ -12,16 +12,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func issue167DecisionTools(gates *GateController, negotiation bool) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
-	if negotiation {
-		specs := []runtime.HostToolSpec{RequestDecisionToolSpec()}
-		handlers := map[string]runtime.ToolHandler{
-			ToolSofaRequestDecision: gates.WrapHostTool(ToolSofaRequestDecision, HostToolHandoff, "", RequestDecisionHandler(gates)),
-		}
-		gates.RegisterHostToolSpecs(specs)
-		return specs, handlers
-	}
-	return WorkProtocolTools(gates, WorkProtocolOptions{})
+func issue167DecisionTools(gates *GateController, _ bool) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
+	spec, handler := NewRequestDecisionTool(ToolSofaRequestDecision, "", gates)
+	return []runtime.HostToolSpec{spec}, map[string]runtime.ToolHandler{ToolSofaRequestDecision: handler}
 }
 
 func TestIssue167_RequestDecisionPrefillSchema(t *testing.T) {

@@ -94,8 +94,8 @@ func TestGateController_ApplyPatchMoveCompletionReleasesHookReservation(t *testi
 				t.Fatalf("active calls after item completion=%d want 0", active)
 			}
 
-			_, handlers := WorkProtocolTools(g, WorkProtocolOptions{})
-			out, err := handlers[ToolSofaCompleteWork](ctx, runtime.ToolInvocation{
+			_, completeWork := NewCompleteTool(ToolSofaCompleteWork, "", g, nil)
+			out, err := completeWork(ctx, runtime.ToolInvocation{
 				ToolCallID:    "complete-move",
 				ToolName:      ToolSofaCompleteWork,
 				ArgumentsJSON: []byte(`{"summary":"move completed"}`),

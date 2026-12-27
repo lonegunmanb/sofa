@@ -33,8 +33,10 @@ func (h *watchdogResultHooks) OnCheckpointRequestedWithResult(context.Context, D
 func newWatchdogCheckpointHandler(t *testing.T, cfg GateControllerConfig, opts WorkProtocolOptions) runtime.ToolHandler {
 	t.Helper()
 	gates := newTestGateController(cfg)
-	_, handlers := WorkProtocolTools(gates, opts)
-	handler := handlers[ToolSofaCheckpoint]
+	if strings.TrimSpace(opts.SessionRole) != "" {
+		gates.SetSessionRole(opts.SessionRole)
+	}
+	_, handler := NewCheckpointTool(ToolSofaCheckpoint, "", gates, opts.WritablePaths)
 	require.NotNil(t, handler)
 	return handler
 }
@@ -320,8 +322,7 @@ func TestCheckpointWatchdogPostCommitStallAfterChangedCheckpoint(t *testing.T) {
 		SupportsPostToolContext: true,
 	})
 	gates.SeedWorkspaceBaseline(ctx)
-	_, handlers := WorkProtocolTools(gates, WorkProtocolOptions{HasCustomTerminate: true})
-	checkpoint := handlers[ToolSofaCheckpoint]
+	_, checkpoint := NewCheckpointTool(ToolSofaCheckpoint, "", gates, nil)
 	require.NotNil(t, checkpoint)
 
 	progress := invokeWatchdogCheckpoint(t, checkpoint, "ckpt-progress")
@@ -400,8 +401,7 @@ func TestCheckpointWatchdogHandoffDrainingSkipsNoChangeIncrement(t *testing.T) {
 	gates.handoffDraining = true
 	gates.mu.Unlock()
 
-	_, handlers := WorkProtocolTools(gates, WorkProtocolOptions{HasCustomTerminate: true})
-	checkpoint := handlers[ToolSofaCheckpoint]
+	_, checkpoint := NewCheckpointTool(ToolSofaCheckpoint, "", gates, nil)
 	require.NotNil(t, checkpoint)
 	for i := 1; i <= 9; i++ {
 		payload := invokeWatchdogCheckpoint(t, checkpoint, fmt.Sprintf("handoff-ckpt-%d", i))

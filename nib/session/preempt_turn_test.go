@@ -282,7 +282,7 @@ func openWiredQCPhase(t *testing.T, ctx context.Context, namespace string) wired
 	return wiredPhase{opened: opened, gates: setup.gates, session: sess}
 }
 
-func openWiredArbitratorPhase(t *testing.T, ctx context.Context, namespace string) wiredPhase {
+func openWiredReadOnlyPhase(t *testing.T, ctx context.Context, namespace string) wiredPhase {
 	t.Helper()
 	sess := newWiringSession("arb-wired")
 	cfg := GenericPhaseConfig{
@@ -425,8 +425,8 @@ func TestRunner_FivePhaseTurnGateWiring(t *testing.T) {
 		phase := openWiredQCPhase(t, ctx, namespace)
 		assertPhaseTurnGateWiring(t, ctx, phase, namespace, true)
 	})
-	t.Run("arbitrator", func(t *testing.T) {
-		phase := openWiredArbitratorPhase(t, ctx, namespace)
+	t.Run("readonly", func(t *testing.T) {
+		phase := openWiredReadOnlyPhase(t, ctx, namespace)
 		assertPhaseTurnGateWiring(t, ctx, phase, namespace, true)
 	})
 	t.Run("work_negotiation", func(t *testing.T) {

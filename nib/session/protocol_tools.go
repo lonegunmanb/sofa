@@ -122,13 +122,9 @@ func WorkProtocolTools(gates *GateController, opts WorkProtocolOptions) ([]runti
 	specs, handlers := baseWorkProtocolTools(gates, opts)
 
 	if len(opts.AgentEscalatedFallbacks) > 0 {
-		specs = append(specs, runtime.HostToolSpec{
-			Name:                 ToolSofaEscalate,
-			Description:          "Escalate to a declared upstream fallback worker when the current task cannot proceed without upstream changes.",
-			ParametersJSONSchema: escalateSchemaJSON(),
-			RequiresNonHostDrain: true,
-		})
-		handlers[ToolSofaEscalate] = gates.WrapHostTool(ToolSofaEscalate, HostToolHandoff, "", escalateHandler(gates, opts.AgentEscalatedFallbacks))
+		spec, handler := NewEscalateTool(ToolSofaEscalate, "", gates, opts.AgentEscalatedFallbacks)
+		specs = append(specs, spec)
+		handlers[spec.Name] = handler
 	}
 
 	for _, ext := range registeredWorkProtocolExtensions() {
@@ -156,73 +152,140 @@ func WorkProtocolTools(gates *GateController, opts WorkProtocolOptions) ([]runti
 func baseWorkProtocolTools(gates *GateController, opts WorkProtocolOptions) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
 	specs := make([]runtime.HostToolSpec, 0, 10)
 	handlers := make(map[string]runtime.ToolHandler, 10)
-
-	specs = append(specs, runtime.HostToolSpec{
-		Name:                 ToolSofaCheckpoint,
-		Description:          "Persist a structured progress diary and workspace checkpoint before continuing or handing off.",
-		ParametersJSONSchema: checkpointSchemaJSON(),
-		RequiresNonHostDrain: true,
-	})
-	handlers[ToolSofaCheckpoint] = gates.WrapHostTool(ToolSofaCheckpoint, HostToolCheckpoint, "", checkpointHandler(gates, opts.WritablePaths))
-
-	specs = append(specs, runtime.HostToolSpec{
-		Name:                 ToolSofaPause,
-		Description:          "Hand control back to the run controller after it requested a pause: persist a structured progress diary and workspace checkpoint, then stop.",
-		ParametersJSONSchema: checkpointSchemaJSON(),
-		RequiresNonHostDrain: true,
-	})
-	handlers[ToolSofaPause] = gates.WrapHostTool(ToolSofaPause, HostToolHandoff, "", pauseHandler(gates, opts.WritablePaths))
-
-	if !opts.HasCustomTerminate {
-		specs = append(specs, runtime.HostToolSpec{
-			Name:                 ToolSofaCompleteWork,
-			Description:          "Signal that all requested work is complete and ready for host verification.",
-			ParametersJSONSchema: completeWorkSchemaJSON(),
-			RequiresNonHostDrain: true,
-		})
-		handlers[ToolSofaCompleteWork] = gates.WrapHostTool(ToolSofaCompleteWork, HostToolCompleteWork, "", completeWorkHandler(gates, opts.WritablePaths))
+	add := func(spec runtime.HostToolSpec, handler runtime.ToolHandler) {
+		specs = append(specs, spec)
+		handlers[spec.Name] = handler
 	}
 
-	specs = append(specs, runtime.HostToolSpec{
-		Name:                 ToolSofaRequestDecision,
-		Description:          "Pause execution to ask the human operator a structured decision question.",
-		ParametersJSONSchema: requestDecisionSchemaJSON(),
-		RequiresNonHostDrain: true,
-	})
-	handlers[ToolSofaRequestDecision] = gates.WrapHostTool(ToolSofaRequestDecision, HostToolHandoff, "", requestDecisionHandler(gates))
+	spec, handler := NewCheckpointTool(ToolSofaCheckpoint, "", gates, opts.WritablePaths)
+	add(spec, handler)
+	spec, handler = NewPauseTool(ToolSofaPause, "", gates, opts.WritablePaths)
+	add(spec, handler)
 
-	specs = append(specs, runtime.HostToolSpec{
-		Name:                 ToolSofaPauseForHuman,
-		Description:          "Pause execution and hand control back to the human operator after addressing their interjection.",
-		ParametersJSONSchema: pauseForHumanSchemaJSON(),
-		RequiresNonHostDrain: true,
-	})
-	handlers[ToolSofaPauseForHuman] = gates.WrapHostTool(ToolSofaPauseForHuman, HostToolHandoff, "", pauseForHumanHandler(gates))
+	if !opts.HasCustomTerminate {
+		spec, handler = NewCompleteTool(ToolSofaCompleteWork, "", gates, opts.WritablePaths)
+		add(spec, handler)
+	}
 
-	specs = append(specs, runtime.HostToolSpec{
-		Name:                 ToolSofaPostMessage,
-		Description:          "Reply to the human operator on the node board without ending the turn. Use this to answer human messages before completing work.",
-		ParametersJSONSchema: postMessageSchemaJSON(),
-	})
-	handlers[ToolSofaPostMessage] = gates.WrapHostTool(ToolSofaPostMessage, HostToolBoardReply, "", postMessageHandler(gates))
+	spec, handler = NewRequestDecisionTool(ToolSofaRequestDecision, "", gates)
+	add(spec, handler)
+	spec, handler = NewPauseForHumanTool(ToolSofaPauseForHuman, "", gates)
+	add(spec, handler)
+	spec, handler = NewPostMessageTool(ToolSofaPostMessage, "", gates)
+	add(spec, handler)
 
 	return specs, handlers
 }
 
-// RequestDecisionToolSpec returns the HostToolSpec for sofa_request_decision so locked-phase or
-// custom phases can mount it alongside their own protocol tools.
-func RequestDecisionToolSpec() runtime.HostToolSpec {
-	return runtime.HostToolSpec{
-		Name:                 ToolSofaRequestDecision,
-		Description:          "Pause execution to ask the human operator a structured decision question.",
+func protocolToolDescription(description, fallback string) string {
+	if strings.TrimSpace(description) != "" {
+		return description
+	}
+	return fallback
+}
+
+func wrapNewProtocolTool(gates *GateController, spec runtime.HostToolSpec, kind HostToolKind, handler runtime.ToolHandler) runtime.ToolHandler {
+	return wrapNewProtocolToolAs(gates, spec, spec.Name, kind, handler)
+}
+
+// wrapNewProtocolToolAs wraps a protocol tool while registering its advertised spec under
+// spec.Name. gateIdentity lets a renamed tool bind to an existing gate role (for example the
+// cooperative-pause role) without broadening the legacy gate policy.
+func wrapNewProtocolToolAs(
+	gates *GateController,
+	spec runtime.HostToolSpec,
+	gateIdentity string,
+	kind HostToolKind,
+	handler runtime.ToolHandler,
+) runtime.ToolHandler {
+	if gates == nil {
+		return handler
+	}
+	gates.RegisterHostToolSpec(spec)
+	return gates.WrapHostTool(gateIdentity, kind, "", handler)
+}
+
+// NewCheckpointTool builds a parameterized progress-diary checkpoint host tool.
+func NewCheckpointTool(name, description string, gates *GateController, writablePaths []string) (runtime.HostToolSpec, runtime.ToolHandler) {
+	spec := runtime.HostToolSpec{
+		Name:                 name,
+		Description:          protocolToolDescription(description, "Persist a structured progress diary and workspace checkpoint before continuing or handing off."),
+		ParametersJSONSchema: checkpointSchemaJSON(),
+		RequiresNonHostDrain: true,
+	}
+	handler := checkpointHandler(gates, name, writablePaths)
+	return spec, wrapNewProtocolTool(gates, spec, HostToolCheckpoint, handler)
+}
+
+// NewPauseTool builds a parameterized cooperative-pause host tool.
+func NewPauseTool(name, description string, gates *GateController, writablePaths []string) (runtime.HostToolSpec, runtime.ToolHandler) {
+	spec := runtime.HostToolSpec{
+		Name:                 name,
+		Description:          protocolToolDescription(description, "Hand control back to the run controller after it requested a pause: persist a structured progress diary and workspace checkpoint, then stop."),
+		ParametersJSONSchema: checkpointSchemaJSON(),
+		RequiresNonHostDrain: true,
+	}
+	handler := pauseHandler(gates, name, writablePaths)
+	return spec, wrapNewProtocolToolAs(gates, spec, ToolSofaPause, HostToolHandoff, handler)
+}
+
+// NewCompleteTool builds a parameterized terminal completion host tool.
+func NewCompleteTool(name, description string, gates *GateController, writablePaths []string) (runtime.HostToolSpec, runtime.ToolHandler) {
+	spec := runtime.HostToolSpec{
+		Name:                 name,
+		Description:          protocolToolDescription(description, "Signal that all requested work is complete and ready for host verification."),
+		ParametersJSONSchema: completeWorkSchemaJSON(),
+		RequiresNonHostDrain: true,
+	}
+	handler := completeWorkHandler(gates, name, writablePaths)
+	return spec, wrapNewProtocolTool(gates, spec, HostToolCompleteWork, handler)
+}
+
+// NewRequestDecisionTool builds a parameterized structured human-decision host tool.
+func NewRequestDecisionTool(name, description string, gates *GateController) (runtime.HostToolSpec, runtime.ToolHandler) {
+	spec := runtime.HostToolSpec{
+		Name:                 name,
+		Description:          protocolToolDescription(description, "Pause execution to ask the human operator a structured decision question."),
 		ParametersJSONSchema: requestDecisionSchemaJSON(),
 		RequiresNonHostDrain: true,
 	}
+	handler := requestDecisionHandler(gates, name)
+	return spec, wrapNewProtocolTool(gates, spec, HostToolHandoff, handler)
 }
 
-// RequestDecisionHandler returns the ungated handler for sofa_request_decision.
-func RequestDecisionHandler(gates *GateController) runtime.ToolHandler {
-	return requestDecisionHandler(gates)
+// NewPauseForHumanTool builds a parameterized human-handoff pause host tool.
+func NewPauseForHumanTool(name, description string, gates *GateController) (runtime.HostToolSpec, runtime.ToolHandler) {
+	spec := runtime.HostToolSpec{
+		Name:                 name,
+		Description:          protocolToolDescription(description, "Pause execution and hand control back to the human operator after addressing their interjection."),
+		ParametersJSONSchema: pauseForHumanSchemaJSON(),
+		RequiresNonHostDrain: true,
+	}
+	handler := pauseForHumanHandler(gates, name)
+	return spec, wrapNewProtocolTool(gates, spec, HostToolHandoff, handler)
+}
+
+// NewPostMessageTool builds a parameterized node-board reply host tool.
+func NewPostMessageTool(name, description string, gates *GateController) (runtime.HostToolSpec, runtime.ToolHandler) {
+	spec := runtime.HostToolSpec{
+		Name:                 name,
+		Description:          protocolToolDescription(description, "Reply to the human operator on the node board without ending the turn. Use this to answer human messages before completing work."),
+		ParametersJSONSchema: postMessageSchemaJSON(),
+	}
+	handler := postMessageHandler(gates, name)
+	return spec, wrapNewProtocolTool(gates, spec, HostToolBoardReply, handler)
+}
+
+// NewEscalateTool builds a parameterized upstream-escalation host tool.
+func NewEscalateTool(name, description string, gates *GateController, allowedFallbacks []string) (runtime.HostToolSpec, runtime.ToolHandler) {
+	spec := runtime.HostToolSpec{
+		Name:                 name,
+		Description:          protocolToolDescription(description, "Escalate to a declared upstream fallback worker when the current task cannot proceed without upstream changes."),
+		ParametersJSONSchema: escalateSchemaJSON(),
+		RequiresNonHostDrain: true,
+	}
+	handler := escalateHandler(gates, name, allowedFallbacks)
+	return spec, wrapNewProtocolTool(gates, spec, HostToolHandoff, handler)
 }
 
 // WrapCustomTerminateHandler wraps a custom terminate tool binding so Executor.Invoke's
@@ -282,17 +345,39 @@ func WrapCustomTerminateHandler(gates *GateController, exec *toolruntime.Executo
 	})
 }
 
-func checkpointHandler(gates *GateController, writablePaths []string) runtime.ToolHandler {
+func recordProtocolRejection(gates *GateController) {
+	if gates != nil {
+		gates.recordRejectedHandoff()
+	}
+}
+
+func namedProtocolRejection(name, reason string) runtime.ToolOutput {
+	return modelProtocolRejection(fmt.Sprintf("%s: %s", name, reason))
+}
+
+func protocolUnavailable(name string) runtime.ToolOutput {
+	msg := fmt.Sprintf("%s is unavailable: no gate controller is configured", name)
+	return runtime.ToolOutput{
+		ResultType:       runtime.HostToolResultFailure,
+		TextResultForLLM: msg,
+		HandlerError:     msg,
+	}
+}
+
+func checkpointHandler(gates *GateController, name string, writablePaths []string) runtime.ToolHandler {
 	return func(ctx context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
 		var diary DiaryInput
 		if err := decodeStrictJSONObject(call.ArgumentsJSON, &diary); err != nil {
-			return modelProtocolRejection(fmt.Sprintf("invalid %s arguments: %v", ToolSofaCheckpoint, err)), nil
+			return modelProtocolRejection(fmt.Sprintf("invalid %s arguments: %v", name, err)), nil
 		}
 		if diary.Completed == nil || diary.NextSteps == nil {
-			return modelProtocolRejection(fmt.Sprintf("%s requires both completed and next_steps arrays", ToolSofaCheckpoint)), nil
+			return modelProtocolRejection(fmt.Sprintf("%s requires both completed and next_steps arrays", name)), nil
 		}
 		if err := diary.Validate(); err != nil {
-			return modelProtocolRejection(err.Error()), nil
+			return namedProtocolRejection(name, err.Error()), nil
+		}
+		if gates == nil {
+			return protocolUnavailable(name), nil
 		}
 
 		unauth, err := gates.hooks.ValidateWorkspaceForHandoff(ctx)
@@ -302,13 +387,13 @@ func checkpointHandler(gates *GateController, writablePaths []string) runtime.To
 			guidance := gates.RecordRemediableWorkspaceFailure(isRemediableWorkspaceFailure(err)).Guidance()
 			return runtime.ToolOutput{
 				ResultType:       runtime.HostToolResultFailure,
-				TextResultForLLM: appendRemediationGuidance(fmt.Sprintf("workspace validation error: %v", err), guidance),
-				HandlerError:     err.Error(),
+				TextResultForLLM: appendRemediationGuidance(fmt.Sprintf("%s: workspace validation error: %v", name, err), guidance),
+				HandlerError:     fmt.Sprintf("%s: %v", name, err),
 			}, nil
 		}
 		if len(unauth) > 0 {
 			guidance := gates.RecordRemediableWorkspaceFailure(true).Guidance()
-			return modelProtocolRejection(appendRemediationGuidance(formatUnauthorizedPathsMsg(unauth, writablePaths), guidance)), nil
+			return modelProtocolRejection(appendRemediationGuidance(fmt.Sprintf("%s: %s", name, formatUnauthorizedPathsMsg(unauth, writablePaths)), guidance)), nil
 		}
 
 		result, err := requestCheckpoint(ctx, gates.hooks, diary)
@@ -318,8 +403,8 @@ func checkpointHandler(gates *GateController, writablePaths []string) runtime.To
 			guidance := gates.RecordRemediableWorkspaceFailure(isRemediableWorkspaceFailure(err)).Guidance()
 			return runtime.ToolOutput{
 				ResultType:       runtime.HostToolResultFailure,
-				TextResultForLLM: appendRemediationGuidance(fmt.Sprintf("checkpoint failed: %v", err), guidance),
-				HandlerError:     err.Error(),
+				TextResultForLLM: appendRemediationGuidance(fmt.Sprintf("%s: checkpoint failed: %v", name, err), guidance),
+				HandlerError:     fmt.Sprintf("%s: %v", name, err),
 			}, nil
 		}
 
@@ -330,24 +415,26 @@ func checkpointHandler(gates *GateController, writablePaths []string) runtime.To
 }
 
 // pauseHandler implements the cooperative pause hand-off. It is the pause-gate escape hatch, so it
-// must persist exactly what sofa_checkpoint would (the same workspace validation, the same diary
+// must persist exactly what the checkpoint tool would (the same workspace validation, the same diary
 // accounting) but it only runs while the controller is actually waiting for the pause; otherwise it
 // would let the Agent abandon a run it was never asked to abandon.
-func pauseHandler(gates *GateController, writablePaths []string) runtime.ToolHandler {
+func pauseHandler(gates *GateController, name string, writablePaths []string) runtime.ToolHandler {
 	return func(ctx context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
-		if !gates.PauseRequested() {
-			return modelProtocolRejection(fmt.Sprintf("%s is only available after the controller requested a pause", ToolSofaPause)), nil
-		}
-
 		var diary DiaryInput
 		if err := decodeStrictJSONObject(call.ArgumentsJSON, &diary); err != nil {
-			return modelProtocolRejection(fmt.Sprintf("invalid %s arguments: %v", ToolSofaPause, err)), nil
+			return modelProtocolRejection(fmt.Sprintf("invalid %s arguments: %v", name, err)), nil
 		}
 		if diary.Completed == nil || diary.NextSteps == nil {
-			return modelProtocolRejection(fmt.Sprintf("%s requires both completed and next_steps arrays", ToolSofaPause)), nil
+			return modelProtocolRejection(fmt.Sprintf("%s requires both completed and next_steps arrays", name)), nil
 		}
 		if err := diary.Validate(); err != nil {
-			return modelProtocolRejection(err.Error()), nil
+			return namedProtocolRejection(name, err.Error()), nil
+		}
+		if gates == nil {
+			return protocolUnavailable(name), nil
+		}
+		if !gates.PauseRequested() {
+			return modelProtocolRejection(fmt.Sprintf("%s is only available after the controller requested a pause", name)), nil
 		}
 
 		unauth, err := gates.hooks.ValidateWorkspaceForHandoff(ctx)
@@ -357,21 +444,21 @@ func pauseHandler(gates *GateController, writablePaths []string) runtime.ToolHan
 			guidance := gates.RecordRemediableWorkspaceFailure(isRemediableWorkspaceFailure(err)).Guidance()
 			return runtime.ToolOutput{
 				ResultType:       runtime.HostToolResultFailure,
-				TextResultForLLM: appendRemediationGuidance(fmt.Sprintf("workspace validation error: %v", err), guidance),
-				HandlerError:     err.Error(),
+				TextResultForLLM: appendRemediationGuidance(fmt.Sprintf("%s: workspace validation error: %v", name, err), guidance),
+				HandlerError:     fmt.Sprintf("%s: %v", name, err),
 			}, nil
 		}
 		if len(unauth) > 0 {
 			guidance := gates.RecordRemediableWorkspaceFailure(true).Guidance()
-			return modelProtocolRejection(appendRemediationGuidance(formatUnauthorizedPathsMsg(unauth, writablePaths), guidance)), nil
+			return modelProtocolRejection(appendRemediationGuidance(fmt.Sprintf("%s: %s", name, formatUnauthorizedPathsMsg(unauth, writablePaths)), guidance)), nil
 		}
 
 		if _, err := requestCheckpoint(ctx, gates.hooks, diary); err != nil {
 			guidance := gates.RecordRemediableWorkspaceFailure(isRemediableWorkspaceFailure(err)).Guidance()
 			return runtime.ToolOutput{
 				ResultType:       runtime.HostToolResultFailure,
-				TextResultForLLM: appendRemediationGuidance(fmt.Sprintf("checkpoint failed: %v", err), guidance),
-				HandlerError:     err.Error(),
+				TextResultForLLM: appendRemediationGuidance(fmt.Sprintf("%s: checkpoint failed: %v", name, err), guidance),
+				HandlerError:     fmt.Sprintf("%s: %v", name, err),
 			}, nil
 		}
 
@@ -380,18 +467,21 @@ func pauseHandler(gates *GateController, writablePaths []string) runtime.ToolHan
 	}
 }
 
-func completeWorkHandler(gates *GateController, writablePaths []string) runtime.ToolHandler {
+func completeWorkHandler(gates *GateController, name string, writablePaths []string) runtime.ToolHandler {
 	return func(ctx context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
 		var req struct {
 			Summary string `json:"summary"`
 		}
 		if err := decodeStrictJSONObject(call.ArgumentsJSON, &req); err != nil {
-			gates.recordRejectedHandoff()
-			return modelProtocolRejection(fmt.Sprintf("invalid %s arguments: %v", ToolSofaCompleteWork, err)), nil
+			recordProtocolRejection(gates)
+			return modelProtocolRejection(fmt.Sprintf("invalid %s arguments: %v", name, err)), nil
 		}
 		if strings.TrimSpace(req.Summary) == "" {
-			gates.recordRejectedHandoff()
-			return modelProtocolRejection("summary is required"), nil
+			recordProtocolRejection(gates)
+			return namedProtocolRejection(name, "summary is required"), nil
+		}
+		if gates == nil {
+			return protocolUnavailable(name), nil
 		}
 
 		unauth, err := gates.hooks.ValidateWorkspaceForHandoff(ctx)
@@ -399,14 +489,14 @@ func completeWorkHandler(gates *GateController, writablePaths []string) runtime.
 			guidance := gates.RecordRemediableWorkspaceFailure(isRemediableWorkspaceFailure(err)).Guidance()
 			return runtime.ToolOutput{
 				ResultType:       runtime.HostToolResultFailure,
-				TextResultForLLM: appendRemediationGuidance(fmt.Sprintf("workspace validation error: %v", err), guidance),
-				HandlerError:     err.Error(),
+				TextResultForLLM: appendRemediationGuidance(fmt.Sprintf("%s: workspace validation error: %v", name, err), guidance),
+				HandlerError:     fmt.Sprintf("%s: %v", name, err),
 			}, nil
 		}
 		if len(unauth) > 0 {
-			gates.recordRejectedHandoff()
+			recordProtocolRejection(gates)
 			guidance := gates.RecordRemediableWorkspaceFailure(true).Guidance()
-			return modelProtocolRejection(appendRemediationGuidance(formatUnauthorizedPathsMsg(unauth, writablePaths), guidance)), nil
+			return modelProtocolRejection(appendRemediationGuidance(fmt.Sprintf("%s: %s", name, formatUnauthorizedPathsMsg(unauth, writablePaths)), guidance)), nil
 		}
 
 		summary := strings.TrimSpace(req.Summary)
@@ -421,16 +511,19 @@ func completeWorkHandler(gates *GateController, writablePaths []string) runtime.
 	}
 }
 
-func requestDecisionHandler(gates *GateController) runtime.ToolHandler {
+func requestDecisionHandler(gates *GateController, name string) runtime.ToolHandler {
 	return func(_ context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
 		var req DecisionRequest
 		if err := decodeStrictJSONObject(call.ArgumentsJSON, &req); err != nil {
-			gates.recordRejectedHandoff()
-			return modelProtocolRejection(fmt.Sprintf("invalid %s arguments: %v", ToolSofaRequestDecision, err)), nil
+			recordProtocolRejection(gates)
+			return modelProtocolRejection(fmt.Sprintf("invalid %s arguments: %v", name, err)), nil
 		}
 		if err := req.NormalizeAndValidate(true, false); err != nil {
-			gates.recordRejectedHandoff()
-			return modelProtocolRejection(err.Error()), nil
+			recordProtocolRejection(gates)
+			return namedProtocolRejection(name, err.Error()), nil
+		}
+		if gates == nil {
+			return protocolUnavailable(name), nil
 		}
 		copied := req
 		gates.completeRound(PhaseOutcome{
@@ -444,19 +537,22 @@ func requestDecisionHandler(gates *GateController) runtime.ToolHandler {
 	}
 }
 
-func pauseForHumanHandler(gates *GateController) runtime.ToolHandler {
+func pauseForHumanHandler(gates *GateController, name string) runtime.ToolHandler {
 	return func(_ context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
 		var req struct {
 			Reason string `json:"reason"`
 		}
 		if err := decodeStrictJSONObject(call.ArgumentsJSON, &req); err != nil {
-			gates.recordRejectedHandoff()
-			return modelProtocolRejection(fmt.Sprintf("invalid %s arguments: %v", ToolSofaPauseForHuman, err)), nil
+			recordProtocolRejection(gates)
+			return modelProtocolRejection(fmt.Sprintf("invalid %s arguments: %v", name, err)), nil
 		}
 		reason := strings.TrimSpace(req.Reason)
 		if reason == "" {
-			gates.recordRejectedHandoff()
-			return modelProtocolRejection("reason is required"), nil
+			recordProtocolRejection(gates)
+			return namedProtocolRejection(name, "reason is required"), nil
+		}
+		if gates == nil {
+			return protocolUnavailable(name), nil
 		}
 		gates.completeRound(PhaseOutcome{
 			Status:      OutcomeWaitingHuman,
@@ -472,17 +568,20 @@ func pauseForHumanHandler(gates *GateController) runtime.ToolHandler {
 // postMessageHandler replies to the human operator on the node board. It persists through the board
 // hooks, clears the unreplied-message hard gate, and returns a normal success output so the turn
 // keeps going.
-func postMessageHandler(gates *GateController) runtime.ToolHandler {
+func postMessageHandler(gates *GateController, name string) runtime.ToolHandler {
 	return func(ctx context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
 		var req struct {
 			Message string `json:"message"`
 		}
 		if err := decodeStrictJSONObject(call.ArgumentsJSON, &req); err != nil {
-			return modelProtocolRejection(fmt.Sprintf("invalid %s arguments: %v", ToolSofaPostMessage, err)), nil
+			return modelProtocolRejection(fmt.Sprintf("invalid %s arguments: %v", name, err)), nil
 		}
 		message := strings.TrimSpace(req.Message)
 		if message == "" {
-			return modelProtocolRejection("message is required"), nil
+			return namedProtocolRejection(name, "message is required"), nil
+		}
+		if gates == nil {
+			return protocolUnavailable(name), nil
 		}
 		// Snapshot the acknowledgement boundary before persistence: concurrent drains may deliver a
 		// newer human message while the board hook is in flight, and this reply cannot answer it.
@@ -490,8 +589,8 @@ func postMessageHandler(gates *GateController) runtime.ToolHandler {
 		if err := gates.boardHooks.PostBoardMessage(ctx, message); err != nil {
 			return runtime.ToolOutput{
 				ResultType:       runtime.HostToolResultFailure,
-				TextResultForLLM: fmt.Sprintf("board reply failed: %v", err),
-				HandlerError:     err.Error(),
+				TextResultForLLM: fmt.Sprintf("%s: board reply failed: %v", name, err),
+				HandlerError:     fmt.Sprintf("%s: %v", name, err),
 			}, nil
 		}
 		gates.acceptBoardReply(ack)
@@ -503,16 +602,16 @@ func postMessageHandler(gates *GateController) runtime.ToolHandler {
 	}
 }
 
-func escalateHandler(gates *GateController, allowedFallbacks []string) runtime.ToolHandler {
+func escalateHandler(gates *GateController, name string, allowedFallbacks []string) runtime.ToolHandler {
 	return func(_ context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
 		var req EscalationRequest
 		if err := decodeStrictJSONObject(call.ArgumentsJSON, &req); err != nil {
-			gates.recordRejectedHandoff()
-			return modelProtocolRejection(fmt.Sprintf("invalid %s arguments: %v", ToolSofaEscalate, err)), nil
+			recordProtocolRejection(gates)
+			return modelProtocolRejection(fmt.Sprintf("invalid %s arguments: %v", name, err)), nil
 		}
 		if err := req.Validate(); err != nil {
-			gates.recordRejectedHandoff()
-			return modelProtocolRejection(err.Error()), nil
+			recordProtocolRejection(gates)
+			return namedProtocolRejection(name, err.Error()), nil
 		}
 		req.FallbackName = strings.TrimSpace(req.FallbackName)
 		req.Summary = strings.TrimSpace(req.Summary)
@@ -521,12 +620,15 @@ func escalateHandler(gates *GateController, allowedFallbacks []string) runtime.T
 			if len(allowedFallbacks) == 1 {
 				req.FallbackName = allowedFallbacks[0]
 			} else {
-				gates.recordRejectedHandoff()
-				return modelProtocolRejection(fmt.Sprintf("fallback name is required when multiple agent_escalated fallbacks exist (%s)", strings.Join(allowedFallbacks, ", "))), nil
+				recordProtocolRejection(gates)
+				return namedProtocolRejection(name, fmt.Sprintf("fallback name is required when multiple agent_escalated fallbacks exist (%s)", strings.Join(allowedFallbacks, ", "))), nil
 			}
 		} else if !slices.Contains(allowedFallbacks, req.FallbackName) {
-			gates.recordRejectedHandoff()
-			return modelProtocolRejection(fmt.Sprintf("unknown agent_escalated fallback %q (allowed: %s)", req.FallbackName, strings.Join(allowedFallbacks, ", "))), nil
+			recordProtocolRejection(gates)
+			return namedProtocolRejection(name, fmt.Sprintf("unknown agent_escalated fallback %q (allowed: %s)", req.FallbackName, strings.Join(allowedFallbacks, ", "))), nil
+		}
+		if gates == nil {
+			return protocolUnavailable(name), nil
 		}
 
 		copied := req

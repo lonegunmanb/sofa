@@ -134,24 +134,24 @@ func (p SessionPolicy) IsReadOnlyRole(role string) bool { return role == "review
 	}
 }
 
-func TestDomainLeakageGuardAllowsGenericArbitratorWireContract(t *testing.T) {
+func TestDomainLeakageGuardAllowsGenericOpinionWireContract(t *testing.T) {
 	source := `package session
 
-type ArbitratorOpinion struct {
+type Opinion struct {
 	Verdict string
 }
 
 const (
-	ArbitratorVerdictOverruleQC = "overrule_qc"
-	ArbitratorVerdictUpholdQC   = "uphold_qc"
+	VerdictOverruleQC = "overrule_qc"
+	VerdictUpholdQC   = "uphold_qc"
 )
 `
-	findings, err := scanDomainLeakageSource("arbitration_opinion.go", []byte(source))
+	findings, err := scanDomainLeakageSource("opinion_contract.go", []byte(source))
 	if err != nil {
-		t.Fatalf("scan arbitrator wire contract: %v", err)
+		t.Fatalf("scan opinion wire contract: %v", err)
 	}
 	if len(findings) != 0 {
-		t.Fatalf("generic arbitrator wire contract triggered domain leakage guard: %s", joinLeakageFindings(findings))
+		t.Fatalf("generic opinion wire contract triggered domain leakage guard: %s", joinLeakageFindings(findings))
 	}
 }
 
