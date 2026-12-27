@@ -79,8 +79,6 @@ func checkEnvelopeRecovery(t *testing.T) {
 	require.Empty(t, sm.Keys())
 	req := wireRoundTrip(t, batch("consumer", "producer", model.TaskStatusSucceeded))
 	result, err := first.RegisterBatch(t.Context(), req)
-	// PENDING_IMPL: recover graph and reverse edges from a fresh actor and store cache.
-	t.Skip("pending implementation in next worker")
 	require.NoError(t, err)
 	require.True(t, result.Accepted)
 	require.Equal(t, []string{"producer"}, result.UpstreamToProbe)
@@ -118,8 +116,6 @@ func checkConcurrentTurns(t *testing.T) {
 	require.Equal(t, firstReq.Tasks[0].TaskID, secondReq.Tasks[0].DependsOn[0].TaskID)
 	require.Equal(t, secondReq.Tasks[0].TaskID, firstReq.Tasks[0].DependsOn[0].TaskID)
 	require.Empty(t, readEnvelope(t, store.MemStateManager).Domain.Nodes)
-	// PENDING_IMPL: the stub never reaches the state manager barriers.
-	t.Skip("pending implementation in next worker")
 
 	var first, second *depgate.RegisterBatchResp
 	got := observeTurnOverlap(t, store, lock, func(ctx context.Context) (err error) {
@@ -383,8 +379,6 @@ func checkSaveRollback(t *testing.T) {
 	require.Empty(t, sm.Keys())
 	sm.FailNextSave = true
 	_, err := gate.RegisterBatch(t.Context(), req)
-	// PENDING_IMPL: failed atomic save must flush staged graph and allow an independent batch.
-	t.Skip("pending implementation in next worker")
 	require.Error(t, err)
 	require.Empty(t, sm.Keys(), "the active manager must not expose dirty staging")
 	require.Empty(t, sm.SimulateDeactivate().Keys(), "the durable store must remain empty")
@@ -405,8 +399,6 @@ func checkEvaluateSaveRollback(t *testing.T) {
 	registered, err := gate.RegisterBatch(t.Context(), req)
 	require.NoError(t, err)
 	require.NotNil(t, registered)
-	// PENDING_IMPL: an evaluation whose save fails cannot publish or consume a release.
-	t.Skip("pending implementation in next worker")
 	require.True(t, registered.Accepted)
 	before := readEnvelope(t, sm)
 	require.Equal(t, "waiting", before.Domain.Nodes["consumer"].GateState)

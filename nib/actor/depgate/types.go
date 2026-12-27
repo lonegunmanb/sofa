@@ -40,13 +40,15 @@ type RegisterBatchReq struct {
 }
 
 type RegisterBatchResp struct {
-	Accepted        bool     `json:"accepted"`
-	ErrorCode       string   `json:"error_code,omitempty"`
-	CyclePath       []string `json:"cycle_path,omitempty"`
+	Accepted  bool     `json:"accepted"`
+	ErrorCode string   `json:"error_code,omitempty"`
+	CyclePath []string `json:"cycle_path,omitempty"` //nolint:tmgocheck // optional frozen wire DTO field omitted when empty by contract
+
 	UnknownTaskID   string   `json:"unknown_task_id,omitempty"`
 	Reason          string   `json:"reason,omitempty"`
 	EdgesRegistered int      `json:"edges_registered,omitempty"`
-	UpstreamToProbe []string `json:"upstream_to_probe,omitempty"`
+	UpstreamToProbe []string `json:"upstream_to_probe,omitempty"` //nolint:tmgocheck // optional frozen wire DTO field omitted when empty by contract
+
 }
 
 type EvaluateUpstreamReq struct {
@@ -65,5 +67,6 @@ type GateAction struct {
 
 type EvaluateUpstreamResp struct {
 	Accepted bool         `json:"accepted"`
-	Actions  []GateAction `json:"actions,omitempty"`
+	Actions  []GateAction `json:"actions,omitempty"` //nolint:tmgocheck // optional frozen wire DTO field omitted when empty by contract
+
 }

@@ -92,8 +92,6 @@ func TestRegisterBatchElementaryCycleAvoidsDownstreamDeadEnds(t *testing.T) {
 			}
 			require.Equal(t, []string{"old-child"}, st.ReverseEdges["old-root"])
 			result := register(&st, tasks, snapshot("unrelated", 3, model.TaskStatusRunning, true))
-			// PENDING_IMPL: only the elementary cycle is returned and staged seeds roll back.
-			t.Skip("pending implementation in next worker")
 			require.False(t, result.Accepted)
 			require.Equal(t, depgate.ErrorCodeCycle, result.ErrorCode)
 			require.Equal(t, []string{"A", "B", "D", "A"}, result.CyclePath)
@@ -110,8 +108,6 @@ func TestRegisterBatchRejectsCrossBatchBackEdge(t *testing.T) {
 	require.Equal(t, []string{"B"}, st.ReverseEdges["A"])
 	before := jsonGraph(t, st)
 	result := register(&st, []depgate.BatchTaskNode{node("A", 1, success("B"))})
-	// PENDING_IMPL: a later turn cannot replace the root and close the cycle.
-	t.Skip("pending implementation in next worker")
 	require.False(t, result.Accepted)
 	// Adding the back edge also changes A's frozen dependencies. The blueprint
 	// checks for conflicting replay before Kahn; either check must reject.
@@ -130,8 +126,6 @@ func TestRegisterBatchUnknownDependencyIsAtomic(t *testing.T) {
 	before := jsonGraph(t, st)
 	tasks := []depgate.BatchTaskNode{node("new", 4, success("external"), success("missing"))}
 	result := register(&st, tasks, snapshot("external", 3, model.TaskStatusRunning, true))
-	// PENDING_IMPL: unknown IDs roll back both tasks and speculative roots.
-	t.Skip("pending implementation in next worker")
 	require.False(t, result.Accepted)
 	require.Equal(t, depgate.ErrorCodeUnknownDep, result.ErrorCode)
 	require.Equal(t, "missing", result.UnknownTaskID)
@@ -148,8 +142,6 @@ func TestRegisterBatchKnownUpstreamsSeedWithoutClobbering(t *testing.T) {
 	tasks := []depgate.BatchTaskNode{node("child", 5, success("existing"), success("external"), success("terminal"))}
 	result := register(&st, tasks, snapshot("existing", 2, model.TaskStatusRunning, false),
 		snapshot("external", 3, model.TaskStatusRunning, true), snapshot("terminal", 4, model.TaskStatusSucceeded, true))
-	// PENDING_IMPL: external roots are staged safely and cannot replace live records.
-	t.Skip("pending implementation in next worker")
 	require.True(t, result.Accepted)
 	require.Equal(t, 3, result.EdgesRegistered)
 	require.Equal(t, []string{"existing", "external", "terminal"}, result.UpstreamToProbe)
@@ -181,8 +173,6 @@ func TestRegisterBatchReplayReturnsSameSortedProbes(t *testing.T) {
 	known := []depgate.UpstreamSnapshot{snapshot("z", 8, model.TaskStatusQueued, false), snapshot("a", 9, model.TaskStatusQueued, false)}
 	require.Empty(t, st.Nodes)
 	initial := register(&st, tasks, known...)
-	// PENDING_IMPL: replay repeats the probe list without changing any graph data.
-	t.Skip("pending implementation in next worker")
 	require.True(t, initial.Accepted)
 	require.Equal(t, 3, initial.EdgesRegistered)
 	require.Equal(t, []string{"a", "z"}, initial.UpstreamToProbe)
@@ -220,8 +210,6 @@ func TestSubscribeBeforeSnapshotProbesUnchangedUpstream(t *testing.T) {
 			require.Equal(t, unchanged.Status, up.Status)
 			require.Equal(t, unchanged.Ready, up.Ready)
 			result := register(&st, tasks)
-			// PENDING_IMPL: registration leaves the task waiting until a snapshot turn.
-			t.Skip("pending implementation in next worker")
 			require.True(t, result.Accepted)
 			require.Equal(t, []string{"up"}, result.UpstreamToProbe)
 			require.NotContains(t, string(jsonGraph(t, result)), `"actions"`)
@@ -241,8 +229,6 @@ func TestEvaluateReadyLatchSurvivesNotReadyAndTerminal(t *testing.T) {
 	require.False(t, st.Nodes["u-ready"].EverReady)
 	require.False(t, st.Nodes["down"].Deps[0].Satisfied)
 	result := evaluate(&st, gateNow, snapshot("u-ready", 2, model.TaskStatusRunning, true))
-	// PENDING_IMPL: readiness latches while the other condition stays unsatisfied.
-	t.Skip("pending implementation in next worker")
 	assertReleased(t, &st, result, "ready-only", 8)
 	require.Equal(t, "waiting", st.Nodes["down"].GateState)
 	require.True(t, st.Nodes["u-ready"].EverReady)
@@ -277,8 +263,6 @@ func TestEvaluateCompletedWaitsForSuccessfulTermination(t *testing.T) {
 	require.NotNil(t, registered)
 	live := evaluate(&st, gateNow.Add(time.Minute), snapshot("producer", 4, model.TaskStatusRunning, true))
 	require.NotNil(t, live)
-	// PENDING_IMPL: readiness alone cannot satisfy on_completed, but success must.
-	t.Skip("pending implementation in next worker")
 	require.True(t, registered.Accepted)
 	require.True(t, live.Accepted)
 	require.Empty(t, live.Actions)
@@ -317,8 +301,6 @@ func TestEvaluateTerminalFailureCascadesToCompletedDependents(t *testing.T) {
 			addFixture(st, node("m-done", 6, dep("middle", model.DepOnCompleted, "")), "waiting", model.TaskStatusWaitingDeps)
 			require.False(t, st.Nodes["up"].EverReady)
 			result := evaluate(&st, gateNow, snapshot("up", 1, tc.upstream, false))
-			// PENDING_IMPL: projection is terminal in the same turn and gives completed edges a release.
-			t.Skip("pending implementation in next worker")
 			require.True(t, result.Accepted)
 			require.Len(t, result.Actions, 4)
 			assertAction(t, result.Actions[0], depgate.ActionKindFail, "middle", 4, tc.wantPolicy)
@@ -350,8 +332,6 @@ func TestEvaluateExternalWaitingCancellationHasNoSelfAction(t *testing.T) {
 	addFixture(st, node("success-child", 4, success("waiting")), "waiting", model.TaskStatusWaitingDeps)
 	require.Equal(t, model.TaskStatusWaitingDeps, st.Nodes["waiting"].Status)
 	result := evaluate(&st, gateNow, snapshot("waiting", 2, model.TaskStatusCanceled, false))
-	// PENDING_IMPL: only the dependents receive actions.
-	t.Skip("pending implementation in next worker")
 	require.True(t, result.Accepted)
 	require.Len(t, result.Actions, 2)
 	assertAction(t, result.Actions[0], depgate.ActionKindRelease, "completed-child", 3, "")
@@ -379,8 +359,6 @@ func TestEvaluatePrunesExpiredTerminalsButKeepsWaitingReferences(t *testing.T) {
 	waiting.Deps[0].Satisfied = true
 	require.Equal(t, []string{"expired"}, st.ReverseEdges["source"])
 	result := evaluate(&st, gateNow, snapshot("live", 5, model.TaskStatusRunning, false))
-	// PENDING_IMPL: expire over-age terminal history only when no waiter still needs it.
-	t.Skip("pending implementation in next worker")
 	require.True(t, result.Accepted)
 	require.Empty(t, result.Actions)
 	require.NotContains(t, st.Nodes, "expired")
@@ -410,8 +388,6 @@ func TestEvaluatePrunesCapacityInTimestampThenTaskIDOrder(t *testing.T) {
 	addFixture(st, node("waiting", 1, success("keep"), success("live")), "waiting", model.TaskStatusWaitingDeps)
 	require.Len(t, st.Nodes, depgate.MaxRetainedTerminalNodes+4)
 	result := evaluate(&st, gateNow, snapshot("live", 1, model.TaskStatusRunning, false))
-	// PENDING_IMPL: capacity pruning skips pinned history and breaks ties by ID.
-	t.Skip("pending implementation in next worker")
 	require.True(t, result.Accepted)
 	require.Empty(t, result.Actions)
 	require.Len(t, st.Nodes, depgate.MaxRetainedTerminalNodes+2)
@@ -441,8 +417,6 @@ func TestCheckInvariantsRejectsCorruptGraph(t *testing.T) {
 			tc.corrupt(st)
 			before := jsonGraph(t, st)
 			invalid := domain.CheckInvariants(st)
-			// PENDING_IMPL: full graph validation detects corruption without changing state.
-			t.Skip("pending implementation in next worker")
 			require.NoError(t, valid)
 			require.Error(t, invalid)
 			require.Equal(t, before, jsonGraph(t, st))
@@ -482,8 +456,6 @@ func TestRegisterBatchRejectsInvalidInputAtomically(t *testing.T) {
 			addFixture(st, node("old", 1), "root", model.TaskStatusQueued)
 			before := jsonGraph(t, st)
 			result := domain.RegisterBatch(&st, &depgate.RegisterBatchReq{Namespace: tc.namespace, Tasks: tc.tasks, RegisteredAt: gateNow}, gateNow)
-			// PENDING_IMPL: input validation precedes graph mutation.
-			t.Skip("pending implementation in next worker")
 			require.False(t, result.Accepted)
 			require.Equal(t, depgate.ErrorCodeInvalidInput, result.ErrorCode)
 			require.Equal(t, before, jsonGraph(t, st))
@@ -497,8 +469,6 @@ func TestStateCloneDetachesMutableGraph(t *testing.T) {
 	addFixture(st, node("down", 2, success("up")), "waiting", model.TaskStatusWaitingDeps)
 	before := jsonGraph(t, st)
 	cloned := st.Clone()
-	// PENDING_IMPL: an abandoned turn cannot mutate the committed graph via aliases.
-	t.Skip("pending implementation in next worker")
 	require.Equal(t, before, jsonGraph(t, cloned))
 	cloned.Nodes["up"].EverReady = true
 	cloned.Nodes["down"].Deps[0].Satisfied = true

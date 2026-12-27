@@ -27,8 +27,6 @@ func TestFormalDependencyGateNegativeControls(t *testing.T) {
 	root, err := tlcrunner.FindRepoRoot()
 	require.NoError(t, err)
 	specFile := filepath.Join(root, "nib", "contracts", "depgate", "dependency_gate_spec.go")
-	// PENDING_IMPL: the next worker creates the production TLA-only spec.
-	t.Skip("pending implementation in next worker")
 	ir, issues, err := specgen.Check(specFile)
 	require.NoError(t, err)
 	require.Empty(t, issues)
@@ -198,6 +196,9 @@ func redirectDependencyGateTerminalFailure(t *testing.T, model string) string {
 func TestFormalDependencyGateFailureFirstMutation(t *testing.T) {
 	root, err := tlcrunner.FindRepoRoot()
 	require.NoError(t, err)
+	lockBytes, err := os.ReadFile(filepath.Join(root, "verification", "tla", "generated", "proofs.lock.json"))
+	require.NoError(t, err)
+	require.Contains(t, string(lockBytes), `"DependencyGate"`)
 	dir := t.TempDir()
 	const fixtureModule = `module depgatefixture
 
