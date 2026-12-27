@@ -378,7 +378,7 @@ func TestDispatcherStartTaskFailureUnbindsLaunchingTaskAndRequeues(t *testing.T)
 		return resp, nil
 	}
 	tasks.deadFn = func(_ context.Context, _ string, req *task.WorkerDeadReq) (*task.WorkerDeadResp, error) {
-		_, resp := taskdomain.WorkerDead(&st, req, now)
+		_, resp, _ := taskdomain.WorkerDead(&st, req, now)
 		return resp, nil
 	}
 

@@ -319,8 +319,10 @@ const (
 
 // EffectiveRequeueOnWorkerLoss reports whether a started attempt can be replayed.
 func (t TaskSpec) EffectiveRequeueOnWorkerLoss() bool {
-	// Pending implementation in the next worker. Retain the legacy default.
-	return true
+	if t.RequeueOnWorkerLoss == nil {
+		return true
+	}
+	return *t.RequeueOnWorkerLoss
 }
 
 // Validate checks the identity, executor, payload, resources, inputs, and secret

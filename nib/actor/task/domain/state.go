@@ -2,6 +2,7 @@ package domain
 
 import (
 	"encoding/json"
+	"maps"
 	"time"
 
 	tasktypes "github.com/lonegunmanb/sofa/nib/actor/task"
@@ -59,6 +60,19 @@ type TaskRecord struct {
 	// control plane's Cancel rather than by a worker completion. A late in-flight
 	// worker outcome must never be mistaken for a duplicate of that cancellation.
 	TerminalFromCancel bool `json:"terminal_from_cancel,omitempty"`
+	// LastAttemptReason records why the previous attempt ended (for example
+	// WORKER_LOST or EVACUATED) so idempotent plugins can reconcile attempts.
+	LastAttemptReason string `json:"last_attempt_reason,omitempty"`
+	// AttemptStarted witnesses that StartExecution or a first Checkpoint was
+	// accepted for the current attempt.
+	AttemptStarted bool `json:"attempt_started,omitempty"`
+	// Ready reports the fenced readiness of the active RUNNING attempt.
+	Ready bool `json:"ready,omitempty"`
+	// ReadinessMessage is the normalized human-readable readiness message.
+	ReadinessMessage string `json:"readiness_message,omitempty"`
+	// StatusAnnotations carries bounded ASCII-keyed diagnostics for the active
+	// attempt; terminal states retain the last map for troubleshooting.
+	StatusAnnotations map[string]string `json:"status_annotations,omitempty"` //nolint:tmgocheck // optional diagnostics map omitted when empty by contract
 	// CancelAbort* retain the fenced assignment that was active when Cancel
 	// committed. clearTaskLease drops the live lease identity, but a retried
 	// CancelTask must still replay the idempotent abort if the first actor
@@ -89,6 +103,8 @@ func clearTaskLease(rec *TaskRecord) {
 	rec.LeaseID, rec.LeaseKey = "", ""
 	rec.ProcessID, rec.AppID = "", ""
 	rec.PendingClaimKey = ""
+	rec.Ready = false
+	rec.ReadinessMessage = ""
 }
 
 // enqueueRelease appends one deduplicated durable release obligation.
@@ -149,6 +165,7 @@ func (s State) Clone() State {
 		task.DecisionAnswer = cloneRaw(s.Task.DecisionAnswer)
 		task.CheckpointHistory = append([]tasktypes.CheckpointRef(nil), s.Task.CheckpointHistory...)
 		task.ArtifactPin.Refs = cloneRefs(s.Task.ArtifactPin.Refs)
+		task.StatusAnnotations = maps.Clone(s.Task.StatusAnnotations)
 		out.Task = &task
 	}
 	if s.Tombstone != nil {
@@ -176,6 +193,10 @@ func cloneSpec(in model.TaskSpec) model.TaskSpec {
 	out.SecretRefs = append([]model.SecretRef(nil), in.SecretRefs...)
 	out.Resources.Affinities = append([]model.Affinity(nil), in.Resources.Affinities...)
 	out.Resources.Tolerations = append([]string(nil), in.Resources.Tolerations...)
+	if in.RequeueOnWorkerLoss != nil {
+		policy := *in.RequeueOnWorkerLoss
+		out.RequeueOnWorkerLoss = &policy
+	}
 	return out
 }
 

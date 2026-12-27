@@ -33,10 +33,6 @@ func TestEffectiveRequeueOnWorkerLoss(t *testing.T) {
 			require.Equal(t, input["requeue_on_worker_loss"], encoded["requeue_on_worker_loss"])
 			t.Run("effective policy", func(t *testing.T) {
 				got := spec.EffectiveRequeueOnWorkerLoss()
-				if !tc.want {
-					// PENDING_IMPL: explicit false disables replay.
-					t.Skip("pending implementation in next worker")
-				}
 				require.Equal(t, tc.want, got)
 			})
 		})
@@ -123,8 +119,6 @@ func testWorkerLossRequeue(t *testing.T) {
 			id, attempt := st.Task.TaskID, st.Task.Attempt
 			now := testNow().Add(time.Second)
 			verdict, resp, err := slice289aWorkerDead(st, &dead, now)
-			// PENDING_IMPL: retain the attempt-loss cause while converging through ClosedClaims.
-			t.Skip("pending implementation in next worker")
 			require.NoError(t, err)
 			require.Equal(t, WorkerDeadRequeued, verdict)
 			require.True(t, resp.Accepted && resp.Requeued)
@@ -164,6 +158,43 @@ func testWorkerLossRequeue(t *testing.T) {
 	}
 }
 
+func TestWorkerDeadNormalizesStoredAttemptReason(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		notice     string
+		wantReason string
+	}{
+		{
+			name:       "probe diagnostic normalizes to WORKER_LOST",
+			notice:     "probe threshold exceeded (3): connection refused",
+			wantReason: model.AttemptReasonWorkerLost,
+		},
+		{
+			name:       "explicit EVACUATED is preserved",
+			notice:     model.AttemptReasonEvacuated,
+			wantReason: model.AttemptReasonEvacuated,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, dead := slice289aBound(t, nil, true)
+			dead.Reason = tc.notice
+			now := testNow().Add(time.Second)
+			verdict, resp, err := WorkerDead(st, &dead, now)
+			require.NoError(t, err)
+			require.Equal(t, WorkerDeadRequeued, verdict)
+			require.Equal(t, tc.notice, resp.Reason, "response must retain the original diagnostic")
+			id := st.Task.TaskID
+			release, _ := ConfirmRelease(st, &tasktypes.ConfirmReleaseReq{
+				TaskID: id, Generation: 1, LeaseID: dead.LeaseID, LeaseKey: dead.LeaseKey, Closed: true,
+			}, now.Add(time.Second))
+			require.Equal(t, ReleaseRequeued, release)
+			got := Project(*st, tasktypes.GetTaskReq{TaskID: id, Generation: 1})
+			require.Equal(t, model.TaskStatusQueued, got.Status)
+			require.Equal(t, tc.wantReason, got.LastAttemptReason)
+		})
+	}
+}
+
 func testWorkerLossAfterCheckpoint(t *testing.T) {
 	st, dead := slice289aBound(t, new(false), false)
 	require.Equal(t, uint64(1), st.Task.Attempt)
@@ -179,8 +210,6 @@ func testWorkerLossAfterCheckpoint(t *testing.T) {
 	started := slice289aRecord(t, st)["attempt_started"]
 
 	verdict, resp, err := slice289aWorkerDead(st, &dead, now.Add(time.Second))
-	// PENDING_IMPL: the first accepted checkpoint witnesses execution even without StartExecution.
-	t.Skip("pending implementation in next worker")
 	require.Equal(t, "true", started)
 	require.NoError(t, err)
 	require.Equal(t, WorkerDeadFailed, verdict)
@@ -224,8 +253,6 @@ func testReadinessControlRelease(t *testing.T) {
 			before := slice289aRecord(t, st)
 			now := testNow().Add(time.Second)
 			accepted := tc.apply(st, now)
-			// PENDING_IMPL: drop readiness with the lease while registry release is still pending.
-			t.Skip("pending implementation in next worker")
 			require.True(t, accepted)
 			require.Equal(t, "true", before["ready"])
 			require.Equal(t, `"booted"`, before["readiness_message"])
@@ -278,8 +305,6 @@ func testWorkerLossFailed(t *testing.T) {
 	require.Equal(t, WorkerDeadIgnored, ignored)
 	require.Equal(t, before, slice289aJSON(t, st))
 	verdict, resp, err := slice289aWorkerDead(st, &dead, now)
-	// PENDING_IMPL: terminalize and write the receipt, release, pin, and event together.
-	t.Skip("pending implementation in next worker")
 	require.NoError(t, err)
 	require.Equal(t, WorkerDeadFailed, verdict)
 	require.True(t, resp.Accepted && resp.Failed)
@@ -338,8 +363,6 @@ func testWorkerLossRollback(t *testing.T) {
 	before := slice289aJSON(t, st)
 	now := testNow().Add(time.Second)
 	_, _, err := slice289aWorkerDead(st, &dead, now)
-	// PENDING_IMPL: a full outbox must preserve the RUNNING lease and all durable state.
-	t.Skip("pending implementation in next worker")
 	require.ErrorIs(t, err, tasktypes.ErrOutboxBackpressure)
 	require.Equal(t, before, slice289aJSON(t, st))
 	st.PendingEvents = st.PendingEvents[1:]
@@ -371,8 +394,6 @@ func testWorkerLossZombie(t *testing.T) {
 	require.False(t, st.Task.TerminalFromCancel)
 	before := slice289aJSON(t, st)
 	verdict, resp, err := Complete(st, req, now.Add(time.Second))
-	// PENDING_IMPL: a control-plane receipt never accepts a duplicate worker settlement.
-	t.Skip("pending implementation in next worker")
 	require.NoError(t, err)
 	require.Equal(t, CompleteStale, verdict)
 	require.False(t, resp.Accepted)
@@ -409,8 +430,6 @@ func testReadinessFences(t *testing.T) {
 			}
 			before := slice289aJSON(t, st)
 			verdict, resp, err := ReportReadiness(st, &req, req.ReportedAt)
-			// PENDING_IMPL: only the active RUNNING attempt can report readiness.
-			t.Skip("pending implementation in next worker")
 			require.NoError(t, err)
 			if tc.stale {
 				require.Equal(t, ReadinessStale, verdict)
@@ -464,8 +483,6 @@ func testReadinessAnnotations(t *testing.T) {
 			req.Annotations = tc.annotations
 			before := slice289aJSON(t, st)
 			verdict, resp, err := ReportReadiness(st, &req, req.ReportedAt)
-			// PENDING_IMPL: validate annotations before updating state or allocating an event.
-			t.Skip("pending implementation in next worker")
 			require.NoError(t, err)
 			if tc.valid {
 				require.Equal(t, ReadinessAccepted, verdict)
@@ -486,8 +503,6 @@ func testReadinessEvents(t *testing.T) {
 	st.NextEventSeq = 17
 	req := slice289aReport(st, true)
 	verdict, resp, err := ReportReadiness(st, &req, req.ReportedAt)
-	// PENDING_IMPL: each flip gets a distinct event; same-value updates replace metadata without one.
-	t.Skip("pending implementation in next worker")
 	slice289aReadinessAccepted(t, verdict, resp, err, true, true)
 	require.Len(t, st.PendingEvents, 1)
 	slice289aCheckReadinessEvent(t, st, 0, 18, req.ReportedAt, true, "serving", map[string]string{"stage": "serving"})
@@ -564,8 +579,6 @@ func testReadinessRollback(t *testing.T) {
 	flip := slice289aReport(st, false)
 	before := slice289aJSON(t, st)
 	_, _, err := ReportReadiness(st, &flip, flip.ReportedAt)
-	// PENDING_IMPL: backpressure cannot consume a sequence, alter metadata, or block a no-op flip.
-	t.Skip("pending implementation in next worker")
 	require.ErrorIs(t, err, tasktypes.ErrOutboxBackpressure)
 	require.Equal(t, before, slice289aJSON(t, st))
 
@@ -592,8 +605,6 @@ func testReadinessClone(t *testing.T) {
 	slice289aSeedReadiness(t, st)
 	require.NotNil(t, st.Task.Spec.RequeueOnWorkerLoss)
 	clone := st.Clone()
-	// PENDING_IMPL: mutating a failed turn's working state must not touch its source.
-	t.Skip("pending implementation in next worker")
 	require.JSONEq(t, `{"stage":"boot"}`, slice289aRecord(t, &clone)["status_annotations"])
 	require.NotNil(t, clone.Task.Spec.RequeueOnWorkerLoss)
 	require.False(t, *clone.Task.Spec.RequeueOnWorkerLoss)

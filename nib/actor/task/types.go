@@ -136,8 +136,9 @@ type BindLeaseResp struct {
 }
 
 // WorkerDeadReq is delivered by ProcessRegistryActor when the worker holding
-// a lease transitions to DEAD. Matching the active lease requeues the task;
-// stale or unrelated notices are accepted and ignored.
+// a lease transitions to DEAD. A matching LAUNCHING or replayable notice
+// requeues the task, while a matching RUNNING non-replayable notice fails it
+// with WORKER_LOST; stale or unrelated notices are accepted and ignored.
 type WorkerDeadReq struct {
 	LeaseID   string `json:"lease_id"`
 	LeaseKey  string `json:"lease_key"`
@@ -183,7 +184,7 @@ type ReadinessChangedPayload struct {
 	Owner             model.OwnerRef    `json:"owner"`
 	Ready             bool              `json:"ready"`
 	ReadinessMessage  string            `json:"readiness_message,omitempty"`
-	StatusAnnotations map[string]string `json:"status_annotations,omitempty"`
+	StatusAnnotations map[string]string `json:"status_annotations,omitempty"` //nolint:tmgocheck // optional diagnostics map omitted when empty by contract
 	ChangedAt         time.Time         `json:"changed_at"`
 }
 
@@ -410,7 +411,7 @@ type GetTaskResp struct {
 	LastAttemptReason   string            `json:"last_attempt_reason,omitempty"`
 	Ready               bool              `json:"ready,omitempty"`
 	ReadinessMessage    string            `json:"readiness_message,omitempty"`
-	StatusAnnotations   map[string]string `json:"status_annotations,omitempty"`
+	StatusAnnotations   map[string]string `json:"status_annotations,omitempty"` //nolint:tmgocheck // optional diagnostics map omitted when empty by contract
 	Terminal            *TerminalReceipt  `json:"terminal,omitempty"`
 	Reason              string            `json:"reason,omitempty"`
 }

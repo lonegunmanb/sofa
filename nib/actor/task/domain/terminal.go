@@ -43,9 +43,9 @@ func completeDuplicate(st *State, req *tasktypes.CompleteTaskReq) (CompleteVerdi
 	if rec == nil || receipt == nil || !rec.Status.IsTerminal() {
 		return "", nil
 	}
-	if rec.TerminalFromCancel {
+	if rec.TerminalFromCancel || receipt.TerminationReason != "" {
 		return CompleteStale, &tasktypes.CompleteTaskResp{
-			Reason: "terminal state was written by controller cancellation; a worker completion cannot rewrite it",
+			Reason: "terminal state was written by the control plane; a worker completion cannot rewrite it",
 		}
 	}
 	if (req.TaskID != "" && rec.TaskID != req.TaskID) ||
@@ -60,7 +60,7 @@ func completeDuplicate(st *State, req *tasktypes.CompleteTaskReq) (CompleteVerdi
 }
 
 func settleTerminal(st *State, req *tasktypes.CompleteTaskReq, now time.Time) (CompleteVerdict, *tasktypes.CompleteTaskResp, error) {
-	if _, err := finalizeTerminal(st, req.Status, req.OutcomeDigest, req.ArtifactRefs, req.ErrorMessage, req.FinishedAt, now); err != nil {
+	if _, err := finalizeTerminal(st, req.Status, req.OutcomeDigest, req.ArtifactRefs, req.ErrorMessage, "", req.FinishedAt, now); err != nil {
 		return CompleteRejected, &tasktypes.CompleteTaskResp{Reason: err.Error()}, err
 	}
 	return CompleteAccepted, &tasktypes.CompleteTaskResp{Accepted: true, Terminal: true, Pinned: true}, nil
@@ -68,7 +68,7 @@ func settleTerminal(st *State, req *tasktypes.CompleteTaskReq, now time.Time) (C
 
 // finalizeTerminal applies the shared terminal settlement: pin, receipt,
 // lease-release obligation and one durable owner notification.
-func finalizeTerminal(st *State, status model.TaskStatus, digest string, refs []model.ArtifactRef, errorMessage string, finishedAt, now time.Time) (*tasktypes.TerminalReceipt, error) {
+func finalizeTerminal(st *State, status model.TaskStatus, digest string, refs []model.ArtifactRef, errorMessage, terminationReason string, finishedAt, now time.Time) (*tasktypes.TerminalReceipt, error) {
 	rec := st.Task
 	refs = cloneRefs(refs)
 	holder := tasktypes.TerminalPinHolder(rec.TaskID)
@@ -80,7 +80,8 @@ func finalizeTerminal(st *State, status model.TaskStatus, digest string, refs []
 	}
 	receipt := &tasktypes.TerminalReceipt{
 		TaskID: rec.TaskID, Generation: rec.Generation, Status: status,
-		OutcomeDigest: digest, ErrorMessage: tasktypes.NormalizeErrorMessage(errorMessage),
+		TerminationReason: terminationReason,
+		OutcomeDigest:     digest, ErrorMessage: tasktypes.NormalizeErrorMessage(errorMessage),
 		ArtifactRefs: refs, FinishedAt: finishedAt.UTC(),
 	}
 	st.Terminal = receipt
@@ -89,6 +90,7 @@ func finalizeTerminal(st *State, status model.TaskStatus, digest string, refs []
 	rec.FinishedAt = finishedAt.UTC()
 	rec.UpdatedAt = now.UTC()
 	clearTaskLease(rec)
+	rec.AttemptStarted = false
 	rec.RequeueAfterRelease = false
 	rec.WaitForHumanAfterRelease = false
 	rec.ManualPaused = false

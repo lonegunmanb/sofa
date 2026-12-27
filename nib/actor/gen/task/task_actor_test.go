@@ -1025,8 +1025,6 @@ func TestTaskActor_ReportReadinessPersistsAcrossReload(t *testing.T) {
 	if implemented {
 		response, err = rpc.ReportReadiness(ctx, &req)
 	}
-	// PENDING_IMPL: the generated RPC commits readiness and its event in one durable envelope.
-	t.Skip("pending implementation in next worker")
 	require.True(t, implemented, "the generated actor must expose ReportReadiness")
 	require.NoError(t, err)
 	require.NotNil(t, response)
@@ -1089,8 +1087,6 @@ func TestTaskActor_ReportReadinessSaveFailureRollsBack(t *testing.T) {
 	if implemented {
 		_, err = rpc.ReportReadiness(ctx, &flip)
 	}
-	// PENDING_IMPL: a failed save exposes neither the staged report nor its readiness event.
-	t.Skip("pending implementation in next worker")
 	require.True(t, implemented, "the generated actor must expose ReportReadiness")
 	require.ErrorIs(t, err, saveErr)
 	require.Equal(t, before, readTaskEnvelope289a(t, sm), "failed save must discard staged envelope bytes")
@@ -1158,8 +1154,6 @@ func TestTaskActor_WorkerDeadFailed(t *testing.T) {
 	a := newTaskActorWithPinHooks(t, sm, recordingScheduler{sink: &logSink{}}, nil, pinner, nil)
 	taskID, attempt, dead := startTaskActor289a(t, a, new(false))
 	response, err := a.OnWorkerDead(ctx, &dead)
-	// PENDING_IMPL: persist FAILED in both projections and fence the old worker after reload.
-	t.Skip("pending implementation in next worker")
 	require.NoError(t, err)
 	require.NotNil(t, response)
 	require.True(t, response.Accepted && response.Failed)
@@ -1228,8 +1222,6 @@ func TestTaskActor_LegacyEnvelopeWorkerLossDefaultsToRequeue(t *testing.T) {
 	releaser := &closedClaimsReleaser{unconfirmed: 1}
 	restarted := newTaskActorWithReleaser(t, sm, recordingScheduler{sink: &logSink{}}, releaser)
 	response, err := restarted.OnWorkerDead(ctx, &dead)
-	// PENDING_IMPL: OnLoad restores the legacy policy and witness before the first guarded turn.
-	t.Skip("pending implementation in next worker")
 	require.NoError(t, err)
 	require.NotNil(t, response)
 	require.True(t, response.Accepted && response.Requeued)

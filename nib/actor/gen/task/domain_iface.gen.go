@@ -23,6 +23,9 @@ type TaskCtrl struct {
 	PendingReleases          []string `tla:"kind=Set, elem=Leases, desc=Lease releases awaiting ClosedClaims confirmation" json:"pending_releases,omitempty"`
 	RequeueAfterRelease      bool     `tla:"kind=Scalar, desc=Whether a dead-worker release requeues the task" json:"requeue_after_release,omitempty"`
 	WaitForHumanAfterRelease bool     `tla:"kind=Scalar, desc=Whether a confirmed release parks the task in WAITING_HUMAN" json:"wait_for_human_after_release,omitempty"`
+	RequeueOnWorkerLoss      bool     `tla:"kind=Scalar, desc=Whether a started attempt may be replayed after worker loss" json:"requeue_on_worker_loss,omitempty"`
+	AttemptStarted           bool     `tla:"kind=Scalar, desc=Whether the current attempt started execution" json:"attempt_started,omitempty"`
+	Ready                    bool     `tla:"kind=Scalar, desc=Whether the active running attempt reports ready" json:"ready,omitempty"`
 }
 
 // defaultTaskCtrl returns the seeded control state of a fresh actor.
@@ -39,9 +42,10 @@ func defaultTaskCtrl() TaskCtrl {
 type SubmitOutcome string
 
 const (
-	SubmitAccepted  SubmitOutcome = "accepted"
-	SubmitDuplicate SubmitOutcome = "duplicate"
-	SubmitRejected  SubmitOutcome = "rejected"
+	SubmitAccepted          SubmitOutcome = "accepted"
+	SubmitAcceptedNoRequeue SubmitOutcome = "accepted_no_requeue"
+	SubmitDuplicate         SubmitOutcome = "duplicate"
+	SubmitRejected          SubmitOutcome = "rejected"
 )
 
 // CheckpointOutcome is the generated spec-local outcome enum.
@@ -102,7 +106,17 @@ type WorkerDeadOutcome string
 
 const (
 	WorkerDeadRequeued WorkerDeadOutcome = "requeued"
+	WorkerDeadFailed   WorkerDeadOutcome = "failed"
 	WorkerDeadIgnored  WorkerDeadOutcome = "ignored"
+)
+
+// ReportReadinessOutcome is the generated spec-local outcome enum.
+type ReportReadinessOutcome string
+
+const (
+	ReportReadinessAccepted ReportReadinessOutcome = "accepted"
+	ReportReadinessStale    ReportReadinessOutcome = "stale"
+	ReportReadinessRejected ReportReadinessOutcome = "rejected"
 )
 
 // DecisionOutcome is the generated spec-local outcome enum.
@@ -196,6 +210,7 @@ type TaskDomainLogic interface {
 	RecordPendingClaim(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.RecordPendingClaimReq) (TaskDomain, RecordPendingClaimOutcome, *tasktypes.RecordPendingClaimResp, error)
 	ClearPendingClaim(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.ClearPendingClaimReq) (TaskDomain, ClearPendingClaimOutcome, *tasktypes.ClearPendingClaimResp, error)
 	WorkerDead(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.WorkerDeadReq) (TaskDomain, WorkerDeadOutcome, *tasktypes.WorkerDeadResp, error)
+	ReportReadiness(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.ReportReadinessReq) (TaskDomain, ReportReadinessOutcome, *tasktypes.ReportReadinessResp, error)
 	CompleteTask(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.CompleteTaskReq) (TaskDomain, CompleteOutcome, *tasktypes.CompleteTaskResp, error)
 	SubmitDecision(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.SubmitDecisionReq) (TaskDomain, DecisionOutcome, *tasktypes.SubmitDecisionResp, error)
 	ResumeTask(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.ResumeTaskReq) (TaskDomain, ResumeOutcome, *tasktypes.ResumeTaskResp, error)

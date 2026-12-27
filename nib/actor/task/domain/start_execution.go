@@ -44,9 +44,11 @@ func StartExecution(st *State, req *tasktypes.StartExecutionReq, now time.Time) 
 	switch rec.Status {
 	case model.TaskStatusLaunching:
 		rec.Status = model.TaskStatusRunning
+		rec.AttemptStarted = true
 		rec.UpdatedAt = now.UTC()
 		return StartExecutionAccepted, &tasktypes.StartExecutionResp{Accepted: true, Status: rec.Status}
 	case model.TaskStatusRunning:
+		rec.AttemptStarted = true
 		return StartExecutionAccepted, &tasktypes.StartExecutionResp{Accepted: true, Status: rec.Status}
 	default:
 		return StartExecutionRejected, &tasktypes.StartExecutionResp{

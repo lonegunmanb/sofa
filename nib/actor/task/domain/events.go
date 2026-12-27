@@ -9,6 +9,14 @@ import (
 	"github.com/lonegunmanb/sofa/nib/protocol"
 )
 
+const (
+	// EventJournalTargetActorType is the logical event-journal route key. It is
+	// dotted so RelayBus settles the row without a Dapr actor invocation.
+	EventJournalTargetActorType = "nib.event_journal"
+	// ReadinessChangedEventMethod is the event-journal method for readiness flips.
+	ReadinessChangedEventMethod = "task.readiness_changed"
+)
+
 // AppendEvent stages one business outbox row. Independent EventIDs are never
 // merged; only the durable retry wake may coalesce. The cap is checked before
 // the event becomes part of the next atomic save.
@@ -47,5 +55,24 @@ func TerminalEvent(rec *TaskRecord, receipt *tasktypes.TerminalReceipt) tasktype
 		TargetMethod:    "OnTaskTerminal",
 		Payload:         payload,
 		CreatedAt:       receipt.FinishedAt.UTC(),
+	}
+}
+
+// ReadinessChangedEvent builds the durable event-journal notification for a
+// readiness flip. The dotted TargetActorType routes the event to the event
+// journal instead of a business actor, so RelayBus can never poison itself on
+// an actor that does not implement task.readiness_changed.
+func ReadinessChangedEvent(rec *TaskRecord, seq uint64, payload []byte, changedAt time.Time) tasktypes.PendingEvent {
+	if rec == nil {
+		return tasktypes.PendingEvent{}
+	}
+	return tasktypes.PendingEvent{
+		EventID:         fmt.Sprintf("%s/readiness/%d/%d/%d", rec.TaskID, rec.Generation, rec.Attempt, seq),
+		Boundary:        string(protocol.BoundaryWorkerToActor),
+		TargetActorType: EventJournalTargetActorType,
+		TargetActorID:   rec.TaskID,
+		TargetMethod:    ReadinessChangedEventMethod,
+		Payload:         payload,
+		CreatedAt:       changedAt.UTC(),
 	}
 }

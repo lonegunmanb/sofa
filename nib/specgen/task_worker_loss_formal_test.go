@@ -26,8 +26,6 @@ func TestFormalTaskWorkerLossNegativeControls(t *testing.T) {
 	require.NoError(t, err)
 	model := string(tla)
 	require.Contains(t, model, "\nOnWorkerDead ==\n")
-	// PENDING_IMPL: run the production Task model with each wrong WorkerDead transition in isolation.
-	t.Skip("pending implementation in next worker")
 
 	const (
 		requeueBranch = `!.requeue_after_release = TRUE`

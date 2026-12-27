@@ -85,6 +85,9 @@ func WaitHuman(st *State, req *tasktypes.WaitHumanReq, now time.Time) (WaitHuman
 	rec.PendingDecisionID = req.DecisionID
 	rec.DecisionAnswer = nil
 	rec.RequeueAfterRelease = false
+	rec.AttemptStarted = false
+	rec.Ready = false
+	rec.ReadinessMessage = ""
 	rec.UpdatedAt = now.UTC()
 	return WaitHumanAccepted, &tasktypes.WaitHumanResp{Accepted: true, Status: rec.Status}
 }
@@ -145,9 +148,11 @@ func resumeEvacuation(rec *TaskRecord, req *tasktypes.ResumeTaskReq, now time.Ti
 		return ResumeRejected, &tasktypes.ResumeTaskResp{Status: rec.Status, Reason: "task pause was escalated"}
 	}
 	rec.Attempt++
+	rec.LastAttemptReason = model.AttemptReasonEvacuated
 	rec.Status = model.TaskStatusQueued
 	rec.PendingDecisionID = ""
 	clearTaskLease(rec)
+	rec.AttemptStarted = false
 	rec.RequeueAfterRelease = false
 	rec.WaitForHumanAfterRelease = false
 	rec.ManualPaused = false
@@ -174,6 +179,7 @@ func resumeStatus(rec *TaskRecord, req *tasktypes.ResumeTaskReq, now time.Time) 
 	rec.Status = model.TaskStatusQueued
 	rec.PendingDecisionID = ""
 	clearTaskLease(rec)
+	rec.AttemptStarted = false
 	rec.RequeueAfterRelease = false
 	rec.WaitForHumanAfterRelease = false
 	rec.ManualPaused = false
@@ -217,6 +223,7 @@ func WaitForHuman(st *State, req *tasktypes.WaitForHumanReq, now time.Time) (Wai
 	rec.RequeueAfterRelease = false
 	rec.WaitForHumanAfterRelease = true
 	rec.ManualPaused = false
+	rec.AttemptStarted = false
 	rec.UpdatedAt = now.UTC()
 	return WaitHumanAccepted, &tasktypes.WaitForHumanResp{Accepted: true, Status: rec.Status}
 }
@@ -291,6 +298,9 @@ func pauseEvacuation(st *State, rec *TaskRecord, req *tasktypes.PauseTaskReq, no
 	rec.RequeueAfterRelease = false
 	rec.WaitForHumanAfterRelease = false
 	rec.PendingDecisionID = ""
+	rec.AttemptStarted = false
+	rec.Ready = false
+	rec.ReadinessMessage = ""
 	rec.UpdatedAt = now.UTC()
 	if rec.LeaseID != "" || rec.LeaseKey != "" || rec.PendingClaimKey != "" {
 		releaseActiveClaim(st, rec, now)
@@ -342,6 +352,7 @@ func pauseAlreadyPausingOrPaused(
 	if rec.Status == model.TaskStatusPausing && len(st.PendingReleases) == 0 {
 		rec.Status = model.TaskStatusPaused
 	}
+	rec.AttemptStarted = false
 	return PausePaused, &tasktypes.PauseTaskResp{Accepted: true, Status: rec.Status}
 }
 
@@ -365,6 +376,9 @@ func applyPause(rec *TaskRecord, st *State, req *tasktypes.PauseTaskReq, now tim
 	if isWaiting(rec.Status) {
 		rec.DecisionAnswer = nil
 	}
+	rec.AttemptStarted = false
+	rec.Ready = false
+	rec.ReadinessMessage = ""
 	if rec.LeaseID != "" || rec.LeaseKey != "" || rec.PendingClaimKey != "" {
 		// A queued pending claim is still an outstanding registry obligation:
 		// enqueue its release and converge through PAUSING until ClosedClaims is
@@ -403,7 +417,7 @@ func Cancel(st *State, req *tasktypes.CancelTaskReq, now time.Time) (CancelVerdi
 	resp := &tasktypes.CancelTaskResp{Accepted: true, Status: model.TaskStatusCanceled}
 	captureCancelAbortTarget(rec)
 	copyCancelAbortTargetToResp(resp, rec)
-	if _, err := finalizeTerminal(st, model.TaskStatusCanceled, "", nil, "", now, now); err != nil {
+	if _, err := finalizeTerminal(st, model.TaskStatusCanceled, "", nil, "", "", now, now); err != nil {
 		return CancelRejected, &tasktypes.CancelTaskResp{Reason: err.Error()}, err
 	}
 	rec.TerminalFromCancel = true
@@ -458,17 +472,20 @@ func ConfirmRelease(st *State, req *tasktypes.ConfirmReleaseReq, now time.Time) 
 			st.Task.WaitForHumanAfterRelease = false
 			st.Task.RequeueAfterRelease = false
 			st.Task.Status = model.TaskStatusWaitingHuman
+			st.Task.AttemptStarted = false
 			st.Task.UpdatedAt = now.UTC()
 			return ReleaseWaitingHuman, &tasktypes.ConfirmReleaseResp{Released: true, Status: model.TaskStatusWaitingHuman}
 		}
 		if st.Task.RequeueAfterRelease {
 			st.Task.RequeueAfterRelease = false
 			st.Task.Status = model.TaskStatusQueued
+			st.Task.AttemptStarted = false
 			st.Task.UpdatedAt = now.UTC()
 			return ReleaseRequeued, &tasktypes.ConfirmReleaseResp{Released: true, Status: model.TaskStatusQueued}
 		}
 		st.Task.RequeueAfterRelease = false
 		st.Task.Status = model.TaskStatusPaused
+		st.Task.AttemptStarted = false
 		st.Task.UpdatedAt = now.UTC()
 		return ReleasePaused, &tasktypes.ConfirmReleaseResp{Released: true, Status: model.TaskStatusPaused}
 	}

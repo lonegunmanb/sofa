@@ -83,27 +83,27 @@ func TestIssue163_VerifyDomainParityNegativeControls(t *testing.T) {
 	domAnswered := issue163Domain(model.TaskStatusDecisionAnswered, "dec-1", `{"approved":true}`)
 	domPaused := issue163Domain(model.TaskStatusPaused, "", "")
 	require.NoError(t, logic.VerifyDomainParity(gentask.TaskCtrl{
-		Status: "WAITING_HUMAN", DecisionID: "d1", TerminalStatus: "none",
+		Status: "WAITING_HUMAN", DecisionID: "d1", TerminalStatus: "none", RequeueOnWorkerLoss: true,
 	}, domWait))
 	require.NoError(t, logic.VerifyDomainParity(gentask.TaskCtrl{
-		Status: "DECISION_ANSWERED", DecisionID: "dec-1", DecisionPresent: true, DecisionAnswered: true, TerminalStatus: "none",
+		Status: "DECISION_ANSWERED", DecisionID: "dec-1", DecisionPresent: true, DecisionAnswered: true, TerminalStatus: "none", RequeueOnWorkerLoss: true,
 	}, domAnswered))
 	require.NoError(t, logic.VerifyDomainParity(gentask.TaskCtrl{
-		Status: "DECISION_ANSWERED", DecisionID: "none", DecisionPresent: true, DecisionAnswered: true, TerminalStatus: "none",
+		Status: "DECISION_ANSWERED", DecisionID: "none", DecisionPresent: true, DecisionAnswered: true, TerminalStatus: "none", RequeueOnWorkerLoss: true,
 	}, issue163Domain(model.TaskStatusDecisionAnswered, "none", `{"approved":true}`)))
 	require.NoError(t, logic.VerifyDomainParity(gentask.TaskCtrl{
-		Status: "PAUSED", DecisionID: "none", TerminalStatus: "none",
+		Status: "PAUSED", DecisionID: "none", TerminalStatus: "none", RequeueOnWorkerLoss: true,
 	}, domPaused))
 	require.NoError(t, logic.VerifyDomainParity(gentask.TaskCtrl{
-		Status: "PAUSING", DecisionID: "d1", PendingReleases: []string{"l1"}, TerminalStatus: "none",
+		Status: "PAUSING", DecisionID: "d1", PendingReleases: []string{"l1"}, TerminalStatus: "none", RequeueOnWorkerLoss: true,
 	}, issue163Domain(model.TaskStatusDecisionAnswered, "dec-1", `{"approved":true}`)))
 	pausingWait := issue163Domain(model.TaskStatusPausing, "", "")
 	pausingWait.Task.WaitForHumanAfterRelease = true
 	require.NoError(t, logic.VerifyDomainParity(gentask.TaskCtrl{
-		Status: "PAUSING", DecisionID: "d1", PendingReleases: []string{"l1"}, TerminalStatus: "none",
+		Status: "PAUSING", DecisionID: "d1", PendingReleases: []string{"l1"}, TerminalStatus: "none", RequeueOnWorkerLoss: true,
 	}, pausingWait))
 	require.NoError(t, logic.VerifyDomainParity(gentask.TaskCtrl{
-		Status: "PAUSING", DecisionID: "none", PendingReleases: []string{"l1"}, TerminalStatus: "none",
+		Status: "PAUSING", DecisionID: "none", PendingReleases: []string{"l1"}, TerminalStatus: "none", RequeueOnWorkerLoss: true,
 	}, domPaused))
 
 	cases := []struct {
@@ -113,37 +113,37 @@ func TestIssue163_VerifyDomainParityNegativeControls(t *testing.T) {
 	}{
 		{
 			name: "answered_flag_on_waiting_domain",
-			ctrl: gentask.TaskCtrl{Status: "WAITING_HUMAN", DecisionID: "d1", DecisionAnswered: true, TerminalStatus: "none"},
+			ctrl: gentask.TaskCtrl{Status: "WAITING_HUMAN", DecisionID: "d1", DecisionAnswered: true, TerminalStatus: "none", RequeueOnWorkerLoss: true},
 			dom:  domWait,
 		},
 		{
 			name: "mismatched_answered_decision_id",
-			ctrl: gentask.TaskCtrl{Status: "DECISION_ANSWERED", DecisionID: "dec-other", DecisionPresent: true, DecisionAnswered: true, TerminalStatus: "none"},
+			ctrl: gentask.TaskCtrl{Status: "DECISION_ANSWERED", DecisionID: "dec-other", DecisionPresent: true, DecisionAnswered: true, TerminalStatus: "none", RequeueOnWorkerLoss: true},
 			dom:  domAnswered,
 		},
 		{
 			name: "answered_without_presence",
-			ctrl: gentask.TaskCtrl{Status: "DECISION_ANSWERED", DecisionID: "dec-1", DecisionAnswered: true, TerminalStatus: "none"},
+			ctrl: gentask.TaskCtrl{Status: "DECISION_ANSWERED", DecisionID: "dec-1", DecisionAnswered: true, TerminalStatus: "none", RequeueOnWorkerLoss: true},
 			dom:  domAnswered,
 		},
 		{
 			name: "paused_domain_with_bound_decision_overlay",
-			ctrl: gentask.TaskCtrl{Status: "PAUSING", DecisionID: "dec-1", DecisionPresent: true, PendingReleases: []string{"l1"}, TerminalStatus: "none"},
+			ctrl: gentask.TaskCtrl{Status: "PAUSING", DecisionID: "dec-1", DecisionPresent: true, PendingReleases: []string{"l1"}, TerminalStatus: "none", RequeueOnWorkerLoss: true},
 			dom:  domPaused,
 		},
 		{
 			name: "paused_control_with_decision_id",
-			ctrl: gentask.TaskCtrl{Status: "PAUSED", DecisionID: "d1", TerminalStatus: "none"},
+			ctrl: gentask.TaskCtrl{Status: "PAUSED", DecisionID: "d1", TerminalStatus: "none", RequeueOnWorkerLoss: true},
 			dom:  domPaused,
 		},
 		{
 			name: "paused_domain_retains_unanswered_pending_id",
-			ctrl: gentask.TaskCtrl{Status: "PAUSED", DecisionID: "none", TerminalStatus: "none"},
+			ctrl: gentask.TaskCtrl{Status: "PAUSED", DecisionID: "none", TerminalStatus: "none", RequeueOnWorkerLoss: true},
 			dom:  issue163Domain(model.TaskStatusPaused, "dec-1", ""),
 		},
 		{
 			name: "empty_domain_with_decision_id",
-			ctrl: gentask.TaskCtrl{Status: "QUEUED", DecisionID: "d1", TerminalStatus: "none"},
+			ctrl: gentask.TaskCtrl{Status: "QUEUED", DecisionID: "d1", TerminalStatus: "none", RequeueOnWorkerLoss: true},
 			dom:  gentask.NewTaskDomain(),
 		},
 	}
@@ -151,9 +151,22 @@ func TestIssue163_VerifyDomainParityNegativeControls(t *testing.T) {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			require.Error(t, logic.VerifyDomainParity(tc.ctrl, tc.dom))
+			require.ErrorContains(t, logic.VerifyDomainParity(tc.ctrl, tc.dom), "control decision")
 		})
 	}
+}
+
+func TestIssue163_VerifyDomainParityDecisionControlRequiresMatchingPolicyAndID(t *testing.T) {
+	t.Parallel()
+	logic := gentask.NewTaskLogic()
+	dom := issue163Domain(model.TaskStatusDecisionAnswered, "dec-1", `{"approved":true}`)
+	ctrl := gentask.TaskCtrl{
+		Status: "DECISION_ANSWERED", DecisionID: "dec-other", DecisionPresent: true,
+		DecisionAnswered: true, TerminalStatus: "none", RequeueOnWorkerLoss: true,
+	}
+	require.ErrorContains(t, logic.VerifyDomainParity(ctrl, dom), "control decision")
+	ctrl.DecisionID = "dec-1"
+	require.NoError(t, logic.VerifyDomainParity(ctrl, dom))
 }
 
 func issue163LoadState(t *testing.T, sm *actorrt.MemStateManager) (gentask.TaskCtrl, gentask.TaskDomain) {

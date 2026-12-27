@@ -32,6 +32,9 @@ func (l *TaskLogic) SubmitTask(_ TaskCtrl, dom TaskDomain, req *tasktypes.Submit
 	verdict, resp := taskdomain.Submit(&dom, req, l.clock())
 	switch verdict {
 	case taskdomain.SubmitAccepted:
+		if !req.Spec.EffectiveRequeueOnWorkerLoss() {
+			return dom, SubmitAcceptedNoRequeue, resp, nil
+		}
 		return dom, SubmitAccepted, resp, nil
 	case taskdomain.SubmitDuplicate:
 		return dom, SubmitDuplicate, resp, nil
@@ -99,13 +102,37 @@ func (l *TaskLogic) ClearPendingClaim(_ TaskCtrl, dom TaskDomain, req *tasktypes
 	return dom, ClearPendingClaimRejected, resp, nil
 }
 
-// WorkerDead requeues a task whose active worker lease was declared DEAD.
+// WorkerDead requeues a LAUNCHING or replayable task whose active worker lease
+// was declared DEAD, and fails a RUNNING non-replayable task with WORKER_LOST.
 func (l *TaskLogic) WorkerDead(_ TaskCtrl, dom TaskDomain, req *tasktypes.WorkerDeadReq) (TaskDomain, WorkerDeadOutcome, *tasktypes.WorkerDeadResp, error) {
-	verdict, resp := taskdomain.WorkerDead(&dom, req, l.clock())
-	if verdict == taskdomain.WorkerDeadRequeued {
-		return dom, WorkerDeadRequeued, resp, nil
+	verdict, resp, err := taskdomain.WorkerDead(&dom, req, l.clock())
+	if err != nil {
+		return dom, WorkerDeadIgnored, resp, err
 	}
-	return dom, WorkerDeadIgnored, resp, nil
+	switch verdict {
+	case taskdomain.WorkerDeadRequeued:
+		return dom, WorkerDeadRequeued, resp, nil
+	case taskdomain.WorkerDeadFailed:
+		return dom, WorkerDeadFailed, resp, nil
+	default:
+		return dom, WorkerDeadIgnored, resp, nil
+	}
+}
+
+// ReportReadiness applies a fenced readiness update to the active attempt.
+func (l *TaskLogic) ReportReadiness(_ TaskCtrl, dom TaskDomain, req *tasktypes.ReportReadinessReq) (TaskDomain, ReportReadinessOutcome, *tasktypes.ReportReadinessResp, error) {
+	verdict, resp, err := taskdomain.ReportReadiness(&dom, req, l.clock())
+	if err != nil {
+		return dom, ReportReadinessRejected, resp, err
+	}
+	switch verdict {
+	case taskdomain.ReadinessAccepted:
+		return dom, ReportReadinessAccepted, resp, nil
+	case taskdomain.ReadinessStale:
+		return dom, ReportReadinessStale, resp, nil
+	default:
+		return dom, ReportReadinessRejected, resp, nil
+	}
 }
 
 // CompleteTask delegates to the terminal settlement decision.
@@ -257,12 +284,22 @@ func (l *TaskLogic) QueryProjectTask(_ TaskCtrl, dom TaskDomain, req *tasktypes.
 // domain decision record on pending/answered human decisions.
 func (l *TaskLogic) VerifyDomainParity(ctrl TaskCtrl, dom TaskDomain) error {
 	if dom.Task == nil {
+		if ctrl.Ready {
+			return fmt.Errorf("TaskActor: control ready=true disagrees with empty domain task")
+		}
 		if !decisionAbsent(ctrl) {
 			return domainDecisionMismatch(ctrl, nil)
 		}
 		return nil
 	}
 	rec := dom.Task
+	if ctrl.Ready != rec.Ready {
+		return fmt.Errorf("TaskActor: control ready=%v disagrees with domain ready=%v", ctrl.Ready, rec.Ready)
+	}
+	if ctrl.RequeueOnWorkerLoss != rec.Spec.EffectiveRequeueOnWorkerLoss() {
+		return fmt.Errorf("TaskActor: control requeue_on_worker_loss=%v disagrees with domain policy=%v",
+			ctrl.RequeueOnWorkerLoss, rec.Spec.EffectiveRequeueOnWorkerLoss())
+	}
 	switch rec.Status {
 	case model.TaskStatusDecisionAnswered:
 		return verifyDecisionAnsweredParity(ctrl, rec)

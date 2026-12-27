@@ -1,6 +1,8 @@
 package domain
 
 import (
+	"maps"
+
 	tasktypes "github.com/lonegunmanb/sofa/nib/actor/task"
 )
 
@@ -32,6 +34,10 @@ func Project(st State, req tasktypes.GetTaskReq) *tasktypes.GetTaskResp {
 		ControlVersion:      rec.AppliedControlVersion,
 		PendingDecisionID:   rec.PendingDecisionID,
 		DecisionAnswer:      cloneRaw(rec.DecisionAnswer),
+		LastAttemptReason:   rec.LastAttemptReason,
+		Ready:               rec.Ready,
+		ReadinessMessage:    rec.ReadinessMessage,
+		StatusAnnotations:   maps.Clone(rec.StatusAnnotations),
 	}
 	if len(rec.CheckpointHistory) > 0 {
 		resp.CheckpointHistory = append([]tasktypes.CheckpointRef(nil), rec.CheckpointHistory...)
