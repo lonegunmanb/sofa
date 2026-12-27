@@ -65,9 +65,6 @@ func testSpyStoreConcurrentAccounting(t *testing.T) {
 	}
 	require.EqualValues(t, workers, downstream.gets.Load())
 	require.EqualValues(t, workers, downstream.saves.Load())
-	if testing.Testing() {
-		t.Skip("PENDING_IMPL: count successful Get and Save calls and exact raw bytes read under concurrency")
-	}
 	require.Equal(t, downstream.gets.Load(), spy.Reads.Load())
 	require.Equal(t, downstream.saves.Load(), spy.Writes.Load())
 	require.Equal(t, expectedBytes, spy.BytesRead.Load())
@@ -84,9 +81,6 @@ func testSpyStoreBinaryReadBytes(t *testing.T) {
 	var loaded []byte
 	require.NoError(t, spy.Get(ctx, key, &loaded))
 	require.Equal(t, payload, loaded)
-	if testing.Testing() {
-		t.Skip("PENDING_IMPL: count one successful binary read and its four raw bytes")
-	}
 	require.EqualValues(t, 1, spy.Reads.Load())
 	require.EqualValues(t, 4, spy.BytesRead.Load())
 }
@@ -111,9 +105,6 @@ func testSpyStoreCompetingCalls(t *testing.T) {
 		gets[i] = spy.Get(ctx, key, &loaded[i])
 		saves[i] = spy.Save(ctx)
 	})
-	if testing.Testing() {
-		t.Skip("PENDING_IMPL: each fault fires exactly once on its own operation without touching the downstream store")
-	}
 	requireOneSpyFault(t, gets, getFault)
 	requireOneSpyFault(t, saves, saveFault)
 	require.NoError(t, containsErr)
@@ -165,9 +156,6 @@ func testSpyStoreSaveRollback(t *testing.T) {
 	var sibling string
 	siblingReadErr := reopened.Get(ctx, "sibling", &sibling)
 
-	if testing.Testing() {
-		t.Skip("PENDING_IMPL: failed actor save must not leak staged state into reads or a later sibling commit")
-	}
 	require.ErrorIs(t, saveErr, fault)
 	require.Zero(t, delegatedSaves, "an injected failure must bypass downstream Save")
 	require.NoError(t, warmErr)
@@ -219,9 +207,6 @@ func testSpyStoreResetWithIO(t *testing.T) {
 	readErr := spy.Get(ctx, "key", &after)
 	saveErr := spy.Save(ctx)
 
-	if testing.Testing() {
-		t.Skip("PENDING_IMPL: reset zeroes all counters, clears pending faults, and preserves committed data")
-	}
 	require.NoError(t, primeReadErr)
 	require.NoError(t, primeSaveErr)
 	require.Equal(t, "persisted", primed)

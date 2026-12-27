@@ -12,6 +12,17 @@
 // `go test -count=1` on affected packages and all their transitive dependents.
 // Set SOFA_FULL_QUALITY=1 (or SOFA_NO_TEST_CACHE=1) to force a full-repo run.
 //
+// Set SOFA_ENFORCE_PENDING_IMPL=1 (or pass -enforce-pending-impl) to reject
+// leftover PENDING_IMPL markers in *_test.go files and unexpected skip events
+// in the go test -json streams, including the nested nib/sdk/go module. The
+// gate is opt-in so test-authoring workers can leave PENDING_IMPL skips while
+// implementation and CI enforce zero skips. The skip allowlist file
+// (SOFA_SKIP_ALLOWLIST_FILE, default scripts/skip-allowlist.txt) accepts one
+// exact "<package>" or "<package> <test>" key per line; blank lines and
+// full-line "#" comments are ignored, and keys are kept verbatim so legal Go
+// subtest names containing "#" or "," work. SOFA_SKIP_ALLOWLIST is a separate
+// comma-separated inline list and cannot express keys containing commas.
+//
 // The module-source policy (see specs/096-quality-gate-module-proxy-fallback) is
 // implemented in internal/gatequality so that it is covered by `go test ./...`;
 // this file only wires it in. It affects which proxy the child `go` commands use
@@ -21,6 +32,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"flag"
 	"fmt"
 	"go/format"
 	"io"
@@ -105,11 +117,16 @@ type qualityScope struct {
 }
 
 func main() {
+	flag.BoolVar(&enforcePendingImpl, "enforce-pending-impl", isTruthyEnv("SOFA_ENFORCE_PENDING_IMPL"),
+		"reject PENDING_IMPL markers in *_test.go and unexpected go test -json skip events")
+	flag.Parse()
 	if err := run(); err != nil {
 		fmt.Fprintf(os.Stderr, "check-go-quality: %v\n", err)
 		os.Exit(1)
 	}
 }
+
+var enforcePendingImpl bool
 
 func sanitizedEnv() []string {
 	raw := os.Environ()
@@ -390,7 +407,11 @@ func nearestGoPackageDir(relPath string) (string, bool) {
 }
 
 func readModulePath() string {
-	data, err := os.ReadFile("go.mod")
+	return readModulePathFrom("go.mod")
+}
+
+func readModulePathFrom(path string) string {
+	data, err := os.ReadFile(filepath.FromSlash(path))
 	if err != nil {
 		return ""
 	}
@@ -587,6 +608,28 @@ func runGoInDir(out io.Writer, env []string, dir string, args ...string) error {
 	return nil
 }
 
+func captureGoTestJSON(env []string, dir string, args []string) ([]byte, []byte, error) {
+	cmd := exec.Command("go", args...)
+	if dir != "" {
+		cmd.Dir = filepath.FromSlash(dir)
+	}
+	cmd.Env = env
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	runErr := cmd.Run()
+	return bytes.Clone(stdout.Bytes()), bytes.Clone(stderr.Bytes()), runErr
+}
+
+func writeGoTestFailure(out io.Writer, stderr []byte, failureOutput string) {
+	if len(stderr) > 0 {
+		_, _ = out.Write(stderr)
+	}
+	if failureOutput != "" {
+		_, _ = io.WriteString(out, failureOutput)
+	}
+}
+
 func runGoVet(out io.Writer, env []string, pkgs []string) error {
 	if len(pkgs) == 0 {
 		return nil
@@ -764,6 +807,15 @@ func buildStaticGates(env []string, scope qualityScope) ([]namedGate, error) {
 		},
 	})
 
+	if enforcePendingImpl {
+		gates = append(gates, namedGate{
+			name: "pending-impl guard",
+			fn: func(io.Writer) error {
+				return gatequality.RejectPendingImpl(".")
+			},
+		})
+	}
+
 	gates = append(gates, namedGate{
 		name: "go build ./...",
 		fn: func(out io.Writer) error {
@@ -847,12 +899,33 @@ func buildTestGates(env []string, scope qualityScope) []namedGate {
 			gates = append(gates, namedGate{
 				name: "go test (nib/sdk/go)",
 				fn: func(out io.Writer) error {
-					return runGoInDir(out, env, "nib/sdk/go", "test", "-count=1", "./...")
+					return runSDKGoTest(out, env)
 				},
 			})
 		}
 	}
 	return gates
+}
+
+func runSDKGoTest(out io.Writer, env []string) error {
+	if !enforcePendingImpl {
+		return runGoInDir(out, env, "nib/sdk/go", "test", "-count=1", "./...")
+	}
+	args := []string{"test", "-json", "-count=1", "./..."}
+	rawJSON, stderr, runErr := captureGoTestJSON(env, "nib/sdk/go", args)
+	summary, parseErr := gatequality.ParseGoTestJSON(bytes.NewReader(rawJSON), readModulePathFrom("nib/sdk/go/go.mod"))
+	if runErr != nil {
+		writeGoTestFailure(out, stderr, summary.FailureOutput)
+		return fmt.Errorf("go test %s (nib/sdk/go): %w", strings.Join(args, " "), runErr)
+	}
+	if parseErr != nil {
+		return parseErr
+	}
+	skipAllowlist, loadErr := loadSkipAllowlist()
+	if loadErr != nil {
+		return loadErr
+	}
+	return gatequality.RejectUnexpectedSkips(bytes.NewReader(rawJSON), skipAllowlist)
 }
 
 func loadSlowTestAllowlist() ([]gatequality.SlowTestAllowlistEntry, error) {
@@ -866,6 +939,32 @@ func loadSlowTestAllowlist() ([]gatequality.SlowTestAllowlistEntry, error) {
 	return gatequality.ParseSlowTestAllowlist(string(raw))
 }
 
+func loadSkipAllowlist() (map[string]struct{}, error) {
+	allowlist := make(map[string]struct{})
+	explicitPath := strings.TrimSpace(os.Getenv("SOFA_SKIP_ALLOWLIST_FILE"))
+	filePath := explicitPath
+	if filePath == "" {
+		filePath = "scripts/skip-allowlist.txt"
+	}
+	//nolint:gosec // G304: the opt-in skip gate reads an operator-supplied allowlist path.
+	raw, err := os.ReadFile(filepath.FromSlash(filePath))
+	switch {
+	case err == nil:
+		for key := range gatequality.ParseSkipAllowlistFile(string(raw)) {
+			allowlist[key] = struct{}{}
+		}
+	case os.IsNotExist(err) && explicitPath == "":
+	default:
+		return nil, fmt.Errorf("read skip allowlist %s: %w", filePath, err)
+	}
+	if inline := os.Getenv("SOFA_SKIP_ALLOWLIST"); strings.TrimSpace(inline) != "" {
+		for key := range gatequality.ParseSkipAllowlistInline(inline) {
+			allowlist[key] = struct{}{}
+		}
+	}
+	return allowlist, nil
+}
+
 func runRootGoTestWithBudget(out io.Writer, env []string, pFlag string, orderedPkgs []string) error {
 	budget, err := gatequality.ResolveSlowTestBudget(os.Getenv("SOFA_SLOW_TEST_BUDGET"), gatequality.DefaultSlowTestBudget)
 	if err != nil {
@@ -877,25 +976,24 @@ func runRootGoTestWithBudget(out io.Writer, env []string, pFlag string, orderedP
 	}
 
 	args := append([]string{"test", "-json", "-count=1", "-p", pFlag}, orderedPkgs...)
-	cmd := exec.Command("go", args...)
-	cmd.Env = env
-	var jsonBuf, stderrBuf bytes.Buffer
-	cmd.Stdout = &jsonBuf
-	cmd.Stderr = &stderrBuf
-	runErr := cmd.Run()
-
-	summary, parseErr := gatequality.ParseGoTestJSON(&jsonBuf, readModulePath())
+	rawJSON, stderr, runErr := captureGoTestJSON(env, "", args)
+	summary, parseErr := gatequality.ParseGoTestJSON(bytes.NewReader(rawJSON), readModulePath())
 	if runErr != nil {
-		if stderrBuf.Len() > 0 {
-			_, _ = out.Write(stderrBuf.Bytes())
-		}
-		if summary.FailureOutput != "" {
-			_, _ = io.WriteString(out, summary.FailureOutput)
-		}
+		writeGoTestFailure(out, stderr, summary.FailureOutput)
 		return fmt.Errorf("go test -count=1: %w", runErr)
 	}
 	if parseErr != nil {
 		return parseErr
+	}
+
+	if enforcePendingImpl {
+		skipAllowlist, loadErr := loadSkipAllowlist()
+		if loadErr != nil {
+			return loadErr
+		}
+		if skipErr := gatequality.RejectUnexpectedSkips(bytes.NewReader(rawJSON), skipAllowlist); skipErr != nil {
+			return skipErr
+		}
 	}
 
 	report := gatequality.CheckSlowTests(summary.Timings, budget, allowlist)

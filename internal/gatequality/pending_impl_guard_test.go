@@ -44,9 +44,6 @@ func testPendingImplSourceLocation(t *testing.T) {
 	reason := "PENDING_" + "IMPL: failed saves must not commit"
 	writeGoTestFixture(t, root, rel, reason)
 	err := gatequality.RejectPendingImpl(root)
-	if testing.Testing() {
-		t.Skip("PENDING_IMPL: reject a remaining skip marker with its source file and line")
-	}
 	require.Error(t, err)
 	require.Contains(t, filepath.ToSlash(err.Error()), filepath.ToSlash(rel)+":6")
 	require.Contains(t, err.Error(), "PENDING_"+"IMPL")
@@ -67,9 +64,6 @@ func testPendingImplDirectoryExclusion(t *testing.T) {
 	rel := "testdata-live/sample_test.go"
 	writeGoTestFixture(t, testdataRoot, rel, reason)
 	err := gatequality.RejectPendingImpl(testdataRoot, "testdata")
-	if testing.Testing() {
-		t.Skip("PENDING_IMPL: exclude only the configured directory, not similarly named live tests")
-	}
 	require.NoError(t, excludedErr)
 	require.Error(t, unexcludedErr)
 	require.Contains(t, filepath.ToSlash(unexcludedErr.Error()), generated+":6")
@@ -125,9 +119,6 @@ func testUnexpectedSkipsExactAllowlist(t *testing.T) {
 				unexpected,
 			)
 			err := gatequality.RejectUnexpectedSkips(stream, allowlist)
-			if testing.Testing() {
-				t.Skip("PENDING_IMPL: a skip allowlist entry applies only to its exact package and test")
-			}
 			require.Error(t, err)
 			require.Contains(t, err.Error(), unexpected.Package)
 			require.Contains(t, err.Error(), unexpected.Test)
@@ -140,9 +131,6 @@ func testUnexpectedSkipsPackage(t *testing.T) {
 	event := skipTestEvent{Action: "skip", Package: skipPkgA}
 	require.NoError(t, gatequality.RejectUnexpectedSkips(skipEventStream(t, event), map[string]struct{}{skipPkgA: {}}))
 	err := gatequality.RejectUnexpectedSkips(skipEventStream(t, event), nil)
-	if testing.Testing() {
-		t.Skip("PENDING_IMPL: reject unallowlisted package-level skip events")
-	}
 	require.Error(t, err)
 	require.Contains(t, err.Error(), skipPkgA)
 }
@@ -158,9 +146,6 @@ func testUnexpectedSkipsTopLevel(t *testing.T) {
 	err := gatequality.RejectUnexpectedSkips(skipEventStream(t, events...), nil)
 	allowlist := map[string]struct{}{skipPkgA + " " + testName: {}}
 	allowedErr := gatequality.RejectUnexpectedSkips(skipEventStream(t, events...), allowlist)
-	if testing.Testing() {
-		t.Skip("PENDING_IMPL: reject top-level test skips unless their exact package and test are allowlisted")
-	}
 	require.Error(t, err)
 	require.Contains(t, err.Error(), skipPkgA)
 	require.Contains(t, err.Error(), testName)
