@@ -13,35 +13,103 @@ import (
 
 func TestHooksPurity_GeneratedAdapterAdversarial(t *testing.T) {
 	// Probe 1: same-package effects.go and actor.go must stay exempt.
-	// Probe 2: file scope must distinguish declarations in a shared Go package.
-	// Probe 3: line-specific want comments check every diagnostic and reject extras.
+	// Probe 2: matching filenames in different package paths have different scope.
+	// Probe 3: exact missing wants prove the baseline; pure logic is a negative control.
 	// Probe 4: N/A (the analyzer does not persist state or execute fixture code).
 	// Probe 5: analysistest loads on-disk Go files and runs the production analyzer.
-	t.Run("internal actor with effectful siblings", func(t *testing.T) {
-		checkAdapterDiagnostics(t, "sofa/internal/actor/gen/impureadapter", "actor.go", "effects.go", "logic.go")
-	})
-	t.Run("nib actor", func(t *testing.T) {
-		checkAdapterDiagnostics(t, "sofa/nib/actor/gen/impureadapter", "logic.go")
-	})
+	actorWants := []adapterWant{
+		{4, `\[HP002\].*"net/http"`},
+		{5, `\[HP002\].*"os"`},
+		{6, `\[HP001\].*import "sync"`},
+		{10, `\[HP003\].*"generation"`},
+		{22, `\[HP005\].*"cache"`},
+		{27, `\[HP005\].*"count"`},
+		{34, `\[HP001\].*channel type`},
+		{35, `\[HP001\].*goroutine`},
+		{36, `\[HP001\].*channel send`},
+		{38, `\[HP001\].*channel receive`},
+		{42, `\[HP004\].*time\.Now`},
+	}
+	clockWants := []adapterWant{{6, `\[HP004\].*time\.Now`}}
+	for _, tc := range []struct {
+		name  string
+		pkg   string
+		files []string
+		wants []adapterWant
+	}{
+		{"internal actor with effectful siblings", "sofa/internal/actor/gen/impureadapter", []string{"actor.go", "effects.go", "logic.go"}, actorWants},
+		{"nib actor", "sofa/nib/actor/gen/impureadapter", []string{"logic.go"}, actorWants},
+		{"nib worker", "sofa/nib/worker/gen/workerstate", []string{"logic.go"}, clockWants},
+		{"nib session", "sofa/nib/session/gen/turngate", []string{"logic.go"}, clockWants},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkAdapterDiagnostics(t, tc.pkg, tc.wants, tc.files...)
+		})
+	}
 	t.Run("pure logic", func(t *testing.T) {
-		analysistest.Run(t, analysistest.TestData(), hookspurity.Analyzer, "sofa/nib/actor/gen/pureadapter")
+		const pkg = "sofa/nib/actor/gen/pureadapter"
+		reports := runAdapterFixture(t, pkg, "logic.go")
+		if len(reports) != 0 {
+			t.Fatalf("pure logic produced analysistest errors: %v", reports)
+		}
+		if matchesMissingAdapterWants(pkg, reports, actorWants) {
+			t.Fatal("pure logic with no want comments reproduced the missing-diagnostic baseline")
+		}
+	})
+	t.Run("effectful logic outside generated tree", func(t *testing.T) {
+		analysistest.Run(t, analysistest.TestData(), hookspurity.Analyzer, "sofa/nib/worker/workerstate")
 	})
 }
 
-// adapterReports defers analysistest's want-comment failures until the pending
-// assertion. Analyzer execution and file-scope checks still run before it.
+type adapterWant struct {
+	line    int
+	pattern string
+}
+
+// adapterReports captures analysistest errors so the test can distinguish the
+// exact missing wants from loading failures, malformed wants, or extra reports.
 type adapterReports []string
 
 func (r *adapterReports) Errorf(format string, args ...any) {
 	*r = append(*r, fmt.Sprintf(format, args...))
 }
 
-func checkAdapterDiagnostics(t *testing.T, pkg string, wantFiles ...string) {
+func checkAdapterDiagnostics(t *testing.T, pkg string, wants []adapterWant, wantFiles ...string) {
 	t.Helper()
-	var mismatches adapterReports
-	results := analysistest.Run(&mismatches, analysistest.TestData(), hookspurity.Analyzer, pkg)
+	reports := runAdapterFixture(t, pkg, wantFiles...)
+
+	// Remove this baseline block when the analyzer starts checking adapter logic.
+	if !matchesMissingAdapterWants(pkg, reports, wants) {
+		t.Fatalf("%s: baseline did not reproduce the expected missing diagnostics:\ngot: %q\nwant: %q",
+			pkg, reports, missingAdapterReports(pkg, wants))
+	}
+	t.Logf("verified %d expected missing diagnostics", len(reports))
+	t.Skip("PENDING_IMPL: generated adapter logic.go reports the expected rules at the marked lines")
+
+	for _, report := range reports {
+		t.Error(report)
+	}
+}
+
+func matchesMissingAdapterWants(pkg string, reports adapterReports, wants []adapterWant) bool {
+	return len(wants) > 0 && slices.Equal(reports, missingAdapterReports(pkg, wants))
+}
+
+func missingAdapterReports(pkg string, wants []adapterWant) adapterReports {
+	reports := make(adapterReports, 0, len(wants))
+	for _, want := range wants {
+		reports = append(reports, fmt.Sprintf("%s/logic.go:%d: no diagnostic was reported matching %#q", pkg, want.line, want.pattern))
+	}
+	slices.Sort(reports) // analysistest sorts unfulfilled wants before reporting.
+	return reports
+}
+
+func runAdapterFixture(t *testing.T, pkg string, wantFiles ...string) adapterReports {
+	t.Helper()
+	var reports adapterReports
+	results := analysistest.Run(&reports, analysistest.TestData(), hookspurity.Analyzer, pkg)
 	if len(results) != 1 {
-		t.Fatalf("%s: got %d analysis results, want one: %v", pkg, len(results), mismatches)
+		t.Fatalf("%s: got %d analysis results, want one: %v", pkg, len(results), reports)
 	}
 	action := results[0].Action
 	if action.Err != nil {
@@ -61,12 +129,5 @@ func checkAdapterDiagnostics(t *testing.T, pkg string, wantFiles ...string) {
 			t.Errorf("unexpected diagnostic outside logic.go at %s: %s", pos, diag.Message)
 		}
 	}
-
-	if len(mismatches) > 0 {
-		t.Logf("baseline expected failures: %v", mismatches)
-	}
-	t.Skip("PENDING_IMPL: generated actor logic.go reports HP001–HP005 at the marked lines")
-	for _, mismatch := range mismatches {
-		t.Error(mismatch)
-	}
+	return reports
 }
