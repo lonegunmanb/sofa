@@ -576,6 +576,7 @@ func normalizeTaskEnvelopeOnLoad(ctrl *TaskCtrl, dom *TaskDomain) error {
 	if dom.Task == nil {
 		ctrl.Ready = false
 		ctrl.AttemptStarted = false
+		ctrl.DepsPending = false
 		clearControlDecision(ctrl)
 		return nil
 	}
@@ -583,7 +584,10 @@ func normalizeTaskEnvelopeOnLoad(ctrl *TaskCtrl, dom *TaskDomain) error {
 	ctrl.RequeueOnWorkerLoss = rec.Spec.EffectiveRequeueOnWorkerLoss()
 	ctrl.Ready = rec.Ready
 	ctrl.AttemptStarted = rec.AttemptStarted || rec.Status == model.TaskStatusRunning
+	ctrl.DepsPending = rec.Status == model.TaskStatusWaitingDeps
 	switch rec.Status {
+	case model.TaskStatusWaitingDeps:
+		normalizeWaitingDepsOnLoad(ctrl)
 	case model.TaskStatusDecisionAnswered:
 		normalizeAnsweredOnLoad(ctrl, rec)
 	case model.TaskStatusWaitingHuman:
@@ -596,6 +600,25 @@ func normalizeTaskEnvelopeOnLoad(ctrl *TaskCtrl, dom *TaskDomain) error {
 		normalizeDefaultOnLoad(ctrl, rec, dom)
 	}
 	return nil
+}
+
+func normalizeWaitingDepsOnLoad(ctrl *TaskCtrl) {
+	ctrl.Status = "WAITING_DEPS"
+	ctrl.DepsPending = true
+	ctrl.Attempt = 0
+	ctrl.LeaseHeld = false
+	ctrl.ClaimPending = false
+	ctrl.CheckpointSeq = 0
+	ctrl.ControlVersion = 0
+	ctrl.TerminalStatus = "none"
+	ctrl.TerminalAcked = false
+	ctrl.ArtifactPinned = false
+	ctrl.PendingReleases = nil
+	ctrl.RequeueAfterRelease = false
+	ctrl.WaitForHumanAfterRelease = false
+	ctrl.AttemptStarted = false
+	ctrl.Ready = false
+	clearControlDecision(ctrl)
 }
 
 func normalizeAnsweredOnLoad(ctrl *TaskCtrl, rec *taskdomain.TaskRecord) {

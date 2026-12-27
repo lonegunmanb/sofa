@@ -12,9 +12,6 @@ import (
 	"github.com/lonegunmanb/sofa/nib/model"
 )
 
-// Use a function so the pending assertions remain visible to static analysis.
-func waitingDepsImplementationPending290a() bool { return true }
-
 func TestTaskSpecDependencyValidation(t *testing.T) {
 	base := testSpec(1)
 	require.NoError(t, base.Validate())
@@ -47,10 +44,6 @@ func TestTaskSpecDependencyValidation(t *testing.T) {
 			spec := base
 			spec.DependsOn = tc.edges
 			err := spec.Validate()
-			// PENDING_IMPL: Validate enforces the bounded edge contract.
-			if waitingDepsImplementationPending290a() {
-				t.Skip("pending implementation in next worker")
-			}
 			if tc.valid {
 				require.NoError(t, err)
 			} else {
@@ -71,10 +64,6 @@ func TestTaskDependencyEffectiveFailurePolicy(t *testing.T) {
 			require.NoError(t, json.Unmarshal([]byte(tc.wire), &edge))
 			require.Equal(t, "upstream", edge.TaskID)
 			got := edge.EffectiveOnUpstreamFail()
-			// PENDING_IMPL: an omitted policy defaults to cancel.
-			if waitingDepsImplementationPending290a() {
-				t.Skip("pending implementation in next worker")
-			}
 			require.Equal(t, tc.want, string(got))
 		})
 	}
@@ -84,10 +73,6 @@ func TestTaskStatusWaitingDepsIsValidAndNonterminal(t *testing.T) {
 	status := model.TaskStatusWaitingDeps
 	require.Equal(t, model.TaskStatus("WAITING_DEPS"), status)
 	valid := status.Valid()
-	// PENDING_IMPL: WAITING_DEPS joins the valid, nonterminal state set.
-	if waitingDepsImplementationPending290a() {
-		t.Skip("pending implementation in next worker")
-	}
 	require.True(t, valid)
 	require.False(t, status.IsTerminal())
 }
@@ -109,10 +94,6 @@ func TestSubmitWaitingDepsCopiesDependencyEdges(t *testing.T) {
 			require.True(t, resp.Accepted, "%+v", resp)
 			require.NotNil(t, st.Task)
 			req.Spec.DependsOn[0] = model.TaskDependency{TaskID: "mutated input"}
-			// PENDING_IMPL: submit enters a clean waiting state and does not alias the caller.
-			if waitingDepsImplementationPending290a() {
-				t.Skip("pending implementation in next worker")
-			}
 			require.Equal(t, model.TaskStatusWaitingDeps, resp.Status)
 			require.Equal(t, model.TaskStatusWaitingDeps, st.Task.Status)
 			require.Equal(t, []model.TaskDependency{edge}, st.Task.Spec.DependsOn)
@@ -152,10 +133,6 @@ func TestDependenciesSatisfiedReleasesOnce(t *testing.T) {
 	now := testNow().Add(time.Minute).In(time.FixedZone("fixture offset", 3600))
 	req := &tasktypes.DependenciesSatisfiedReq{TaskID: rec.TaskID, Generation: rec.Generation, SatisfiedAt: now.Add(-time.Second)}
 	verdict, resp := DependenciesSatisfied(st, req, now)
-	// PENDING_IMPL: release uses actor time and touches no worker obligations.
-	if waitingDepsImplementationPending290a() {
-		t.Skip("pending implementation in next worker")
-	}
 	require.Equal(t, DepsSatisfiedReleased, verdict)
 	require.True(t, resp.Accepted)
 	require.False(t, resp.AlreadyReleased)
@@ -218,10 +195,6 @@ func TestDependencyFailedTerminalEventAndDuplicate(t *testing.T) {
 			st := waitingDepsFixture(t)
 			req := &tasktypes.DependencyFailedReq{TaskID: st.Task.TaskID, Generation: st.Task.Generation, Policy: tc.policy, Reason: tc.reason, FailedAt: tc.failedAt}
 			verdict, resp, err := DependencyFailed(st, req, now)
-			// PENDING_IMPL: settle once with dependency provenance in the wire event.
-			if waitingDepsImplementationPending290a() {
-				t.Skip("pending implementation in next worker")
-			}
 			require.NoError(t, err)
 			require.Equal(t, tc.verdict, verdict)
 			require.True(t, resp.Accepted)
@@ -276,10 +249,6 @@ func TestDependencyFailureRejectsAfterRelease(t *testing.T) {
 			req := &tasktypes.DependencyFailedReq{TaskID: st.Task.TaskID, Generation: st.Task.Generation, Policy: model.UpstreamFailCancel}
 			before := waitingDepsSnapshot(t, st)
 			verdict, resp, err := DependencyFailed(st, req, testNow().Add(time.Minute))
-			// PENDING_IMPL: a late failure cannot undo the readiness latch or reclassify a terminal receipt.
-			if waitingDepsImplementationPending290a() {
-				t.Skip("pending implementation in next worker")
-			}
 			require.NoError(t, err)
 			require.Equal(t, DepsFailedRejected, verdict)
 			require.False(t, resp.Accepted || resp.Duplicate)
@@ -311,10 +280,6 @@ func TestDependencyNotificationsRejectWrongIdentityOrPolicy(t *testing.T) {
 				_, released = DependenciesSatisfied(st, &tasktypes.DependenciesSatisfiedReq{TaskID: id, Generation: gen}, testNow())
 			}
 			verdict, failed, err := DependencyFailed(st, &tasktypes.DependencyFailedReq{TaskID: id, Generation: gen, Policy: policy}, testNow())
-			// PENDING_IMPL: identity and policy failures cannot change persisted task state.
-			if waitingDepsImplementationPending290a() {
-				t.Skip("pending implementation in next worker")
-			}
 			if name != "policy" {
 				require.NotNil(t, released)
 				require.False(t, released.Accepted || released.AlreadyReleased)
@@ -338,10 +303,6 @@ func TestDependencyFailedOutboxBackpressureRollsBack(t *testing.T) {
 			before := waitingDepsSnapshot(t, st)
 			req := &tasktypes.DependencyFailedReq{TaskID: st.Task.TaskID, Generation: st.Task.Generation, Policy: policy}
 			_, _, err := DependencyFailed(st, req, testNow().Add(time.Minute))
-			// PENDING_IMPL: hitting the cap leaves the full waiting snapshot intact.
-			if waitingDepsImplementationPending290a() {
-				t.Skip("pending implementation in next worker")
-			}
 			require.ErrorIs(t, err, tasktypes.ErrOutboxBackpressure)
 			require.Equal(t, before, waitingDepsSnapshot(t, st))
 			st.PendingEvents = st.PendingEvents[1:]
@@ -367,10 +328,6 @@ func TestWaitingDepsAdversarialRejections(t *testing.T) {
 				st := waitingDepsFixture(t)
 				before := waitingDepsSnapshot(t, st)
 				accepted, verdict, err := op.call(st, testNow().Add(time.Minute))
-				// PENDING_IMPL: rejected operations never change the waiting snapshot.
-				if waitingDepsImplementationPending290a() {
-					t.Skip("pending implementation in next worker")
-				}
 				require.NoError(t, err)
 				require.False(t, accepted)
 				if op.want != "" {
@@ -457,10 +414,6 @@ func TestWaitingDepsWorkerStateGuardsWithMatchingLeaseFence(t *testing.T) {
 			st.Task.LeaseID, st.Task.LeaseKey, st.Task.Attempt = "lease", "claim", 1
 			before := waitingDepsSnapshot(t, st)
 			accepted, verdict, err := op.call(st, testNow())
-			// PENDING_IMPL: matching lease metadata cannot bypass the status guard.
-			if waitingDepsImplementationPending290a() {
-				t.Skip("pending implementation in next worker")
-			}
 			require.NoError(t, err)
 			require.False(t, accepted)
 			require.Equal(t, deny[op.name], verdict)
@@ -473,10 +426,6 @@ func TestCancelWaitingDepsSettlesWithoutLeaseRelease(t *testing.T) {
 	st := waitingDepsFixture(t)
 	req := &tasktypes.CancelTaskReq{TaskID: st.Task.TaskID, Generation: st.Task.Generation, ControlVersion: 1, Reason: "operator canceled"}
 	verdict, resp, err := Cancel(st, req, testNow())
-	// PENDING_IMPL: cancellation remains legal from WAITING_DEPS.
-	if waitingDepsImplementationPending290a() {
-		t.Skip("pending implementation in next worker")
-	}
 	require.NoError(t, err)
 	require.Equal(t, CancelAccepted, verdict)
 	require.True(t, resp.Accepted)

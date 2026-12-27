@@ -321,8 +321,14 @@ type TaskDependency struct {
 	OnUpstreamFail UpstreamFailurePolicy   `json:"on_upstream_fail,omitempty"`
 }
 
-// EffectiveOnUpstreamFail is a compile-only stub for Slice 290a.
-func (d TaskDependency) EffectiveOnUpstreamFail() UpstreamFailurePolicy { return d.OnUpstreamFail }
+// EffectiveOnUpstreamFail returns the normalized failure policy, defaulting
+// an omitted policy to cancel.
+func (d TaskDependency) EffectiveOnUpstreamFail() UpstreamFailurePolicy {
+	if d.OnUpstreamFail == "" {
+		return UpstreamFailCancel
+	}
+	return d.OnUpstreamFail
+}
 
 // TaskSpec is the opaque, secret-reference-only task submitted to nib.
 type TaskSpec struct {
@@ -382,6 +388,46 @@ func (t TaskSpec) Validate() error {
 			return fmt.Errorf("task secret_ref %d: %w", index, err)
 		}
 	}
+	if err := t.validateDependencies(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (t TaskSpec) validateDependencies() error {
+	if len(t.DependsOn) > 64 {
+		return fmt.Errorf("task depends_on exceeds 64 edges")
+	}
+	seen := make(map[string]struct{}, len(t.DependsOn))
+	for index, dep := range t.DependsOn {
+		if err := validateDependency(index, t.TaskID, dep); err != nil {
+			return err
+		}
+		if _, exists := seen[dep.TaskID]; exists {
+			return fmt.Errorf("task depends_on[%d]: duplicate dependency %q", index, dep.TaskID)
+		}
+		seen[dep.TaskID] = struct{}{}
+	}
+	return nil
+}
+
+func validateDependency(index int, self string, dep TaskDependency) error {
+	if dep.TaskID == "" || strings.TrimSpace(dep.TaskID) != dep.TaskID {
+		return fmt.Errorf("task depends_on[%d]: task_id must be non-empty without surrounding whitespace", index)
+	}
+	if dep.TaskID == self {
+		return fmt.Errorf("task depends_on[%d]: task cannot depend on itself", index)
+	}
+	switch dep.Condition {
+	case DepOnSucceeded, DepOnReady, DepOnCompleted:
+	default:
+		return fmt.Errorf("task depends_on[%d]: unsupported condition %q", index, dep.Condition)
+	}
+	switch dep.OnUpstreamFail {
+	case "", UpstreamFailCancel, UpstreamFailFail:
+	default:
+		return fmt.Errorf("task depends_on[%d]: unsupported on_upstream_fail %q", index, dep.OnUpstreamFail)
+	}
 	return nil
 }
 
@@ -407,7 +453,7 @@ const (
 // Valid reports whether s belongs to the closed task status enumeration.
 func (s TaskStatus) Valid() bool {
 	switch s {
-	case TaskStatusQueued, TaskStatusClaiming, TaskStatusLaunching, TaskStatusRunning,
+	case TaskStatusWaitingDeps, TaskStatusQueued, TaskStatusClaiming, TaskStatusLaunching, TaskStatusRunning,
 		TaskStatusWaitingHuman, TaskStatusDecisionAnswered, TaskStatusPausing, TaskStatusPaused,
 		TaskStatusSucceeded, TaskStatusFailed, TaskStatusCanceled:
 		return true

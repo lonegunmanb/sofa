@@ -79,11 +79,15 @@ func blockedByTombstone(st *State, taskID string, generation uint64, now time.Ti
 }
 
 func newRecord(spec model.TaskSpec, req *tasktypes.SubmitTaskReq, now time.Time) *TaskRecord {
+	status := model.TaskStatusQueued
+	if len(spec.DependsOn) > 0 {
+		status = model.TaskStatusWaitingDeps
+	}
 	return &TaskRecord{
 		TaskID:         spec.TaskID,
-		Spec:           spec,
+		Spec:           cloneSpec(spec),
 		Generation:     spec.Generation,
-		Status:         model.TaskStatusQueued,
+		Status:         status,
 		IssuedAt:       req.IssuedAt.UTC(),
 		SubmitDeadline: req.SubmitDeadline.UTC(),
 		UpdatedAt:      now.UTC(),

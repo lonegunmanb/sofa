@@ -13,9 +13,6 @@ import (
 	"github.com/lonegunmanb/sofa/nib/tlcrunner"
 )
 
-// Use a variable so the pending assertions remain visible to static analysis.
-var waitingDepsImplementationPending290a = true
-
 func renderTaskWaitingDeps290a(t *testing.T) (root, model string, cfg []byte) {
 	t.Helper()
 	root, err := tlcrunner.FindRepoRoot()
@@ -32,11 +29,6 @@ func TestFormalTaskWaitingDepsNegativeControls(t *testing.T) {
 	root, model, cfg := renderTaskWaitingDeps290a(t)
 	require.Contains(t, model, "\nBindLease ==\n")
 	require.Contains(t, model, "\nPauseTask ==\n")
-	// PENDING_IMPL: generate the new waiting edges and run isolated TLC mutations.
-	if waitingDepsImplementationPending290a {
-		t.Skip("pending implementation in next worker")
-	}
-
 	before := []string{`status |-> "WAITING_DEPS"`, `deps_pending |-> TRUE`, `lease_held |-> FALSE`, `artifact_pinned |-> FALSE`, `terminal_status |-> "none"`}
 	t.Run("pause before release", func(t *testing.T) {
 		runTaskWaitingDepsPauseMutant290a(t, root, model, cfg)
@@ -124,7 +116,16 @@ func runTaskWaitingDepsPauseMutant290a(t *testing.T, root, model string, cfg []b
 // Use the real generated action in a small fixture so the mutation can be
 // verified before the full WAITING_DEPS model is available.
 func TestFormalTaskWaitingDepsPauseMutationIsolation(t *testing.T) {
-	root, model, _ := renderTaskWaitingDeps290a(t)
+	root, model, generatedCfg := renderTaskWaitingDeps290a(t)
+	if states, ok := specgenProofMatchesLock(root, "Task", []byte(model), generatedCfg); ok {
+		require.Greater(t, states, int64(0))
+		require.LessOrEqual(t, states, int64(50000))
+	} else {
+		result := runTaskWorkerLossModel(t, root, model, generatedCfg)
+		require.Zero(t, result.ExitCode, "full Task model must satisfy all invariants:\n%s\n%s", result.Stdout, result.Stderr)
+		require.Greater(t, result.DistinctStates, int64(1), "TLC must explore the full Task model")
+		require.LessOrEqual(t, result.DistinctStates, int64(50000), "Task model exceeded the 50,000-state budget")
+	}
 	_, branches, _ := taskPauseBranches290a(t, model)
 	const zeroLeaseAccepted = `     /\ (state.status # "PAUSING")`
 	target := -1
@@ -146,11 +147,11 @@ func TestFormalTaskWaitingDepsPauseMutationIsolation(t *testing.T) {
 	require.Equal(t, before+strings.Join(generated, taskPauseDisjunct290a)+after, mutantTaskWaitingDepsPause290a(t, fixture),
 		"only the accepted pause guard may change; PausePaused convergence must stay intact")
 
-	cfg := []byte("INIT Init\nNEXT Next\nINVARIANT Inv_WaitingDepsClean\n")
-	baseline := runTaskWorkerLossModel(t, root, fixture, cfg)
+	fixtureCfg := []byte("INIT Init\nNEXT Next\nINVARIANT Inv_WaitingDepsClean\n")
+	baseline := runTaskWorkerLossModel(t, root, fixture, fixtureCfg)
 	require.Zero(t, baseline.ExitCode, "guarded fixture must satisfy the invariant:\n%s\n%s", baseline.Stdout, baseline.Stderr)
 	require.Greater(t, baseline.DistinctStates, int64(1), "fixture must reach WAITING_DEPS")
-	runTaskWaitingDepsPauseMutant290a(t, root, fixture, cfg)
+	runTaskWaitingDepsPauseMutant290a(t, root, fixture, fixtureCfg)
 }
 
 func taskWaitingDepsPauseFixture290a(t *testing.T, model, pauseBranches string) string {

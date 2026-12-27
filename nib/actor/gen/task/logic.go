@@ -32,6 +32,12 @@ func (l *TaskLogic) SubmitTask(_ TaskCtrl, dom TaskDomain, req *tasktypes.Submit
 	verdict, resp := taskdomain.Submit(&dom, req, l.clock())
 	switch verdict {
 	case taskdomain.SubmitAccepted:
+		if len(req.Spec.DependsOn) > 0 {
+			if !req.Spec.EffectiveRequeueOnWorkerLoss() {
+				return dom, SubmitAcceptedWaitingDepsNoRequeue, resp, nil
+			}
+			return dom, SubmitAcceptedWaitingDeps, resp, nil
+		}
 		if !req.Spec.EffectiveRequeueOnWorkerLoss() {
 			return dom, SubmitAcceptedNoRequeue, resp, nil
 		}
@@ -40,6 +46,37 @@ func (l *TaskLogic) SubmitTask(_ TaskCtrl, dom TaskDomain, req *tasktypes.Submit
 		return dom, SubmitDuplicate, resp, nil
 	default:
 		return dom, SubmitRejected, resp, nil
+	}
+}
+
+// DependenciesSatisfied releases a waiting task after all upstream conditions hold.
+func (l *TaskLogic) DependenciesSatisfied(_ TaskCtrl, dom TaskDomain, req *tasktypes.DependenciesSatisfiedReq) (TaskDomain, DepsSatisfiedOutcome, *tasktypes.DependenciesSatisfiedResp, error) {
+	verdict, resp := taskdomain.DependenciesSatisfied(&dom, req, l.clock())
+	switch verdict {
+	case taskdomain.DepsSatisfiedReleased:
+		return dom, DepsSatisfiedReleased, resp, nil
+	case taskdomain.DepsSatisfiedAlreadyPast:
+		return dom, DepsSatisfiedAlreadyPast, resp, nil
+	default:
+		return dom, DepsSatisfiedRejected, resp, nil
+	}
+}
+
+// DependencyFailed settles a waiting task whose upstream condition cannot hold.
+func (l *TaskLogic) DependencyFailed(_ TaskCtrl, dom TaskDomain, req *tasktypes.DependencyFailedReq) (TaskDomain, DepsFailedOutcome, *tasktypes.DependencyFailedResp, error) {
+	verdict, resp, err := taskdomain.DependencyFailed(&dom, req, l.clock())
+	if err != nil {
+		return dom, DepsFailedRejected, resp, err
+	}
+	switch verdict {
+	case taskdomain.DepsFailedCanceled:
+		return dom, DepsFailedCanceled, resp, nil
+	case taskdomain.DepsFailedFailed:
+		return dom, DepsFailedFailed, resp, nil
+	case taskdomain.DepsFailedDuplicate:
+		return dom, DepsFailedDuplicate, resp, nil
+	default:
+		return dom, DepsFailedRejected, resp, nil
 	}
 }
 
@@ -287,6 +324,10 @@ func (l *TaskLogic) VerifyDomainParity(ctrl TaskCtrl, dom TaskDomain) error {
 		if ctrl.Ready {
 			return fmt.Errorf("TaskActor: control ready=true disagrees with empty domain task")
 		}
+		if ctrl.DepsPending || ctrl.Status == "WAITING_DEPS" {
+			return fmt.Errorf("TaskActor: control deps_pending=%v status=%q disagrees with empty domain task",
+				ctrl.DepsPending, ctrl.Status)
+		}
 		if !decisionAbsent(ctrl) {
 			return domainDecisionMismatch(ctrl, nil)
 		}
@@ -300,7 +341,13 @@ func (l *TaskLogic) VerifyDomainParity(ctrl TaskCtrl, dom TaskDomain) error {
 		return fmt.Errorf("TaskActor: control requeue_on_worker_loss=%v disagrees with domain policy=%v",
 			ctrl.RequeueOnWorkerLoss, rec.Spec.EffectiveRequeueOnWorkerLoss())
 	}
+	if ctrl.DepsPending != (rec.Status == model.TaskStatusWaitingDeps) {
+		return fmt.Errorf("TaskActor: control deps_pending=%v disagrees with domain status=%q",
+			ctrl.DepsPending, rec.Status)
+	}
 	switch rec.Status {
+	case model.TaskStatusWaitingDeps:
+		return verifyWaitingDepsParity(ctrl)
 	case model.TaskStatusDecisionAnswered:
 		return verifyDecisionAnsweredParity(ctrl, rec)
 	case model.TaskStatusWaitingHuman:
@@ -312,6 +359,15 @@ func (l *TaskLogic) VerifyDomainParity(ctrl TaskCtrl, dom TaskDomain) error {
 	default:
 		return verifyInactiveParity(ctrl, rec)
 	}
+}
+
+func verifyWaitingDepsParity(ctrl TaskCtrl) error {
+	if ctrl.Status != "WAITING_DEPS" || !ctrl.DepsPending || ctrl.LeaseHeld || ctrl.ClaimPending ||
+		ctrl.Ready || ctrl.AttemptStarted || ctrl.Attempt != 0 || ctrl.CheckpointSeq != 0 ||
+		ctrl.TerminalStatus != "none" || len(ctrl.PendingReleases) != 0 {
+		return fmt.Errorf("TaskActor: waiting-deps control projection is not clean: %+v", ctrl)
+	}
+	return nil
 }
 
 func decisionAbsent(ctrl TaskCtrl) bool {

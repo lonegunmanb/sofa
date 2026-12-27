@@ -247,6 +247,11 @@ func Pause(st *State, req *tasktypes.PauseTaskReq, now time.Time) (PauseVerdict,
 	if rec.Generation != req.Generation {
 		return PauseRejected, &tasktypes.PauseTaskResp{Reason: "generation mismatch"}
 	}
+	if rec.Status == model.TaskStatusWaitingDeps {
+		return PauseRejected, &tasktypes.PauseTaskResp{
+			Status: rec.Status, Reason: "task is waiting on dependencies",
+		}
+	}
 	if req.Source == tasktypes.PauseSourceEvacuation {
 		return pauseEvacuation(st, rec, req, now)
 	}
