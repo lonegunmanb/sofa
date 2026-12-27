@@ -865,6 +865,7 @@ func newEmbeddedNibServer(
 		DevMode:           true,
 		WorkerEventsTopic: brand.DefaultSofa().WorkerEventsTopic(),
 		Tasks:             tasks,
+		DepGate:           nibserver.DaprDepGateClient{ClientProvider: cpClientProvider},
 		Registry:          nibserver.DaprRegistryClient{ClientProvider: cpClientProvider},
 		Workers: nibserver.DaprWorkerInvoker{
 			ClientProvider:   cpClientProvider,
@@ -1002,12 +1003,36 @@ type embeddedTrackedTaskClient struct {
 	tracker *embeddedEvacuationTracker
 }
 
+var _ nibserver.TaskDepsClient = embeddedTrackedTaskClient{}
+
 func (c embeddedTrackedTaskClient) PauseTask(ctx context.Context, req *tasktypes.PauseTaskReq) (*tasktypes.PauseTaskResp, error) {
 	resp, err := c.TaskClient.PauseTask(ctx, req)
 	if err == nil && req != nil {
 		c.tracker.resolved(req.TaskID)
 	}
 	return resp, err
+}
+
+func (c embeddedTrackedTaskClient) DependenciesSatisfied(
+	ctx context.Context,
+	req *tasktypes.DependenciesSatisfiedReq,
+) (*tasktypes.DependenciesSatisfiedResp, error) {
+	deps, ok := c.TaskClient.(nibserver.TaskDepsClient)
+	if !ok {
+		return nil, errors.New("embedded nib: task client does not support dependency transitions")
+	}
+	return deps.DependenciesSatisfied(ctx, req)
+}
+
+func (c embeddedTrackedTaskClient) DependencyFailed(
+	ctx context.Context,
+	req *tasktypes.DependencyFailedReq,
+) (*tasktypes.DependencyFailedResp, error) {
+	deps, ok := c.TaskClient.(nibserver.TaskDepsClient)
+	if !ok {
+		return nil, errors.New("embedded nib: task client does not support dependency transitions")
+	}
+	return deps.DependencyFailed(ctx, req)
 }
 
 // embeddedShutdownPublisher delivers graceful-shutdown lifecycle events from the co-located
@@ -1667,6 +1692,7 @@ func newDevServer(
 	if plane.client != nil {
 		nibControlClient = plane.client
 	}
+	terminalNotifier, readinessNotifier := nibPlaneNotifiers(plane)
 	srv, err := server.New(server.Config{
 		PublicAddr:               cfg.PublicAddr,
 		InternalAddr:             cfg.InternalAddr,
@@ -1694,15 +1720,17 @@ func newDevServer(
 		},
 		RegisterInternal: func(svc common.Service) error {
 			registerControlPlaneActors(svc, controlPlaneActorOptions{
-				clientProvider:  cpClientProvider,
-				blobStore:       env.blobStore,
-				bundleCacheRoot: filepath.Join(env.absStateDir, "bundle-cache"),
-				schedulerAlg:    cfg.SchedulerAlg,
-				gitAdapter:      gitAdapter,
-				wiring:          wiring,
-				nibClient:       plane.client,
-				embeddedNib:     plane.worker != nil,
-				pinStore:        env.pinStore,
+				clientProvider:    cpClientProvider,
+				blobStore:         env.blobStore,
+				bundleCacheRoot:   filepath.Join(env.absStateDir, "bundle-cache"),
+				schedulerAlg:      cfg.SchedulerAlg,
+				gitAdapter:        gitAdapter,
+				wiring:            wiring,
+				nibClient:         plane.client,
+				embeddedNib:       plane.worker != nil,
+				pinStore:          env.pinStore,
+				terminalNotifier:  terminalNotifier,
+				readinessNotifier: readinessNotifier,
 			})
 			return nil
 		},
@@ -2175,15 +2203,17 @@ type controlPlaneWiring struct {
 }
 
 type controlPlaneActorOptions struct {
-	clientProvider  func() daprclient.Client
-	blobStore       blob.Store
-	bundleCacheRoot string
-	schedulerAlg    string
-	gitAdapter      git.Adapter
-	wiring          controlPlaneWiring
-	nibClient       *nibclient.Client
-	embeddedNib     bool
-	pinStore        artifact.PinStore
+	clientProvider    func() daprclient.Client
+	blobStore         blob.Store
+	bundleCacheRoot   string
+	schedulerAlg      string
+	gitAdapter        git.Adapter
+	wiring            controlPlaneWiring
+	nibClient         *nibclient.Client
+	embeddedNib       bool
+	pinStore          artifact.PinStore
+	terminalNotifier  gentask.TerminalNotifier
+	readinessNotifier gentask.ReadinessNotifier
 }
 
 // embeddedWorkerShutdownHandler forwards worker shutdown events to the embedded nib server.
@@ -2238,6 +2268,13 @@ func registerControlPlaneActors(svc common.Service, opts controlPlaneActorOption
 	}
 }
 
+func nibPlaneNotifiers(plane *nibWorkPlane) (gentask.TerminalNotifier, gentask.ReadinessNotifier) {
+	if plane == nil || plane.server == nil {
+		return nil, nil
+	}
+	return plane.server.TaskTerminalNotifier(), plane.server.TaskReadinessNotifier()
+}
+
 func registerEmbeddedNibActors(svc common.Service, opts controlPlaneActorOptions) {
 	reminders := &nibserver.DaprReminderScheduler{ClientProvider: opts.clientProvider}
 	publisher := &nibserver.DaprEventPublisher{ClientProvider: opts.clientProvider}
@@ -2269,9 +2306,14 @@ func registerEmbeddedNibActors(svc common.Service, opts controlPlaneActorOptions
 			Pinner:                pinner,
 			Releaser:              gentask.InvokerClaimReleaser{Invoker: invoker},
 			RelayPublisher:        opts.wiring.relayPublisher,
+			TerminalNotifier:      opts.terminalNotifier,
+			ReadinessNotifier:     opts.readinessNotifier,
 			HasDaprClient:         opts.clientProvider != nil,
 			SuppressNonDaprOutbox: true,
 		})
+	})
+	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
+		return nibserver.NewHostedDependencyGateActor(opts.clientProvider)
 	})
 }
 

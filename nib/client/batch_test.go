@@ -61,8 +61,6 @@ func TestSubmitTasksSDKWireContract(t *testing.T) {
 	specs := []model.TaskSpec{root, child}
 	resp, err := sdk.SubmitTasks(t.Context(), specs, client.SubmitTaskOptions{})
 	require.NotEmpty(t, specs)
-	// PENDING_IMPL: SubmitTasks sends and decodes the batch request.
-	t.Skip("pending implementation in next worker")
 	require.NoError(t, err)
 	require.Len(t, x.requests, 1)
 	req := x.requests[0]
@@ -104,8 +102,6 @@ func TestSubmitTasksSDKSubmissionWindow(t *testing.T) {
 			before := time.Now()
 			_, err := sdk.SubmitTasks(t.Context(), specs, tc.opts)
 			after := time.Now()
-			// PENDING_IMPL: the SDK fills only missing timestamp options.
-			t.Skip("pending implementation in next worker")
 			require.NoError(t, err)
 			wire := batchSDKPayload(t, x)
 			var gotIssued, gotDeadline time.Time
@@ -146,8 +142,6 @@ func TestSubmitTasksSDKStructuredAPIErrors(t *testing.T) {
 			require.ErrorAs(t, baselineErr, &baseline)
 			require.Equal(t, tc.code, baseline.Code)
 			resp, err := sdk.SubmitTasks(t.Context(), []model.TaskSpec{batchSDKSpec("err", 1)}, client.SubmitTaskOptions{})
-			// PENDING_IMPL: preserve the structured error through the batch SDK method.
-			t.Skip("pending implementation in next worker")
 			var apiErr *client.APIError
 			require.Nil(t, resp)
 			require.ErrorAs(t, err, &apiErr)

@@ -18,7 +18,7 @@ type APIError struct {
 	StatusCode    int      `json:"status_code"`
 	Code          string   `json:"code,omitempty"`
 	Message       string   `json:"message,omitempty"`
-	CyclePath     []string `json:"cycle_path,omitempty"` //nolint:tmgocheck // optional structured error field omitted by contract
+	CyclePath     []string `json:"cycle_path,omitempty"`
 	UnknownTaskID string   `json:"unknown_task_id,omitempty"`
 }
 

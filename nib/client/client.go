@@ -281,14 +281,18 @@ func decodeAPIError(resp *http.Response) error {
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 	apiErr := &APIError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(raw))}
 	var envelope struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-		Error   string `json:"error"`
-		Reason  string `json:"reason"`
+		Code          string   `json:"code"`
+		Message       string   `json:"message"`
+		Error         string   `json:"error"`
+		Reason        string   `json:"reason"`
+		CyclePath     []string `json:"cycle_path"`
+		UnknownTaskID string   `json:"unknown_task_id"`
 	}
 	if json.Unmarshal(raw, &envelope) == nil {
 		apiErr.Code = firstNonEmpty(envelope.Code, apiErr.Code)
 		apiErr.Message = firstNonEmpty(envelope.Message, envelope.Error, envelope.Reason, apiErr.Message)
+		apiErr.CyclePath = envelope.CyclePath
+		apiErr.UnknownTaskID = envelope.UnknownTaskID
 	}
 	if apiErr.Message == "" {
 		apiErr.Message = http.StatusText(resp.StatusCode)

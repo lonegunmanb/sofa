@@ -41,6 +41,7 @@ type Config struct {
 	AppAPITokenProvider func() string
 	DevMode             bool
 	Tasks               TaskClient
+	DepGate             DepGateClient
 	Registry            RegistryClient
 	Workers             WorkerInvoker
 	Dispatcher          *Dispatcher
@@ -86,6 +87,22 @@ type Server struct {
 	taskEvents      *task.TaskEventBuffer
 	taskEventsOnce  sync.Once
 	resumeReplays   map[resumeReplayKey]resumeReplayEntry
+
+	gateMu             sync.Mutex
+	gateActionMu       sync.Mutex
+	gateQueue          chan struct{}
+	gateStopCh         chan struct{}
+	gateDone           chan struct{}
+	gateDrainCtx       context.Context
+	gateCancel         context.CancelFunc
+	gateStarted        bool
+	gateStopped        bool
+	gateClosed         bool
+	gateEvents         []depGateEvent
+	gateSpool          *depGateSpool
+	gateInFlight       depGateEventSource
+	gatePendingActions []pendingGateAction
+	gateReadyWitness   map[readyWitnessKey]struct{}
 }
 
 // New validates security invariants and builds the dual-listener server without binding sockets.
@@ -235,6 +252,7 @@ func (s *Server) mountAuthedRoutes(api chi.Router) {
 	api.Group(func(authed chi.Router) {
 		authed.Use(bearerAuthMiddleware(s.cfg.APIToken))
 		authed.Post("/tasks", s.handleSubmitTask)
+		authed.Post("/tasks:batch", s.handleSubmitTasks)
 		authed.Get("/tasks/{task_id}", s.handleGetTask)
 		authed.Get("/tasks/{task_id}/events", s.handleListTaskEvents)
 		authed.Post("/tasks/{task_id}/pause", s.handlePauseTask)
@@ -302,7 +320,14 @@ func (s *Server) registerActorHost(svc common.Service) error {
 	}
 	actorCfg := *s.cfg.ActorHost
 	actorCfg.WorkerEventsTopic = s.workerEventsTopic()
-	actorCfg.TerminalNotifier = s.withTaskTerminalEvents(actorCfg.TerminalNotifier)
+	actorCfg.TerminalNotifier = s.combineTerminalNotifiers(
+		s.withTaskTerminalEvents(actorCfg.TerminalNotifier),
+		s.TaskTerminalNotifier(),
+	)
+	actorCfg.ReadinessNotifier = s.combineReadinessNotifiers(
+		actorCfg.ReadinessNotifier,
+		s.TaskReadinessNotifier(),
+	)
 	bus, err := RegisterActors(svc, actorCfg)
 	if err != nil {
 		return err
@@ -642,10 +667,13 @@ func (s *Server) Stop(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("stop evacuation coordinator: %w", err))
 		}
 	}
+	if pubHTTP != nil {
+		errs = append(errs, shutdownPublicHTTP(ctx, pubHTTP, pubErr)...)
+	}
+	if err := s.stopDepGateForwarder(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("stop dependency gate forwarder: %w", err))
+	}
 	if !notStarted {
-		if pubHTTP != nil {
-			errs = append(errs, shutdownPublicHTTP(ctx, pubHTTP, pubErr)...)
-		}
 		if hasInternal && internalSvc != nil {
 			if err := internalSvc.Stop(); err != nil {
 				errs = append(errs, fmt.Errorf("stop internal dapr service: %w", err))
