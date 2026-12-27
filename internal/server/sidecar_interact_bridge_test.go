@@ -116,6 +116,22 @@ func bridge285dReceive[T any](t *testing.T, ctx context.Context, ch <-chan T) T 
 	return zero
 }
 
+func bridge285dNetworkRequest(ctx context.Context, srv *Server, method, path, body string) (int, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, "http://"+srv.PublicAddr()+path, strings.NewReader(body))
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+sidecarTestToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, readErr := io.ReadAll(resp.Body)
+	return resp.StatusCode, raw, readErr
+}
+
 func bridge285dRequest(ctx context.Context, srv *Server, method, path, body string) *httptest.ResponseRecorder {
 	req := httptest.NewRequestWithContext(ctx, method, path, strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+sidecarTestToken)
@@ -319,15 +335,6 @@ func testBridge285dGetReset(t *testing.T, surface, method, unavailable string) {
 	}
 }
 
-func bridge285dAwait(t *testing.T, ctx context.Context, ch <-chan struct{}) {
-	t.Helper()
-	select {
-	case <-ch:
-	case <-ctx.Done():
-		t.Fatal("timed out waiting for stream lifecycle")
-	}
-}
-
 func TestSidecar285dBridgeAdversarialStream(t *testing.T) {
 	// Probe 1: close either public or full server while the ask stream is active.
 	// Probe 2: session_closed belongs to the old turn; tail frames belong to the new turn.
@@ -478,6 +485,7 @@ func bridge285dAssertMetadata(t *testing.T, got runner.SidecarEvent, kind string
 func testBridge285dStop(t *testing.T, stop func(*Server, context.Context) error) {
 	ctx := bridge285dContext(t)
 	srv, backend, client := bridge285dServer(t)
+	require.NoError(t, srv.Start(ctx), "shutdown regression must exercise the serving branch")
 	const active = 2
 	cancelling, exited := make(chan struct{}, active), make(chan struct{}, active)
 	release := make(chan struct{})
@@ -500,9 +508,10 @@ func testBridge285dStop(t *testing.T, stop func(*Server, context.Context) error)
 		return streamCtx.Err()
 	}
 	for range active {
-		rec := bridge285dRequest(ctx, srv, http.MethodPost, workerSidecarPath, `{"question":"hello"}`)
+		status, body, err := bridge285dNetworkRequest(ctx, srv, http.MethodPost, workerSidecarPath, `{"question":"hello"}`)
+		require.NoError(t, err)
 		bridge285dPending(t, backend, "ask")
-		require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+		require.Equal(t, http.StatusAccepted, status, string(body))
 		bridge285dReceive(t, ctx, client.calls)
 	}
 	type shutdownResult struct {
@@ -530,6 +539,7 @@ func testBridge285dStop(t *testing.T, stop func(*Server, context.Context) error)
 	require.NoError(t, result.err)
 	assert.Equal(t, active, result.drained)
 	require.NoError(t, stop(srv, ctx), "repeat shutdown must be safe")
+	// The retained handler must reject new streams after the real listener has drained.
 	rec := bridge285dRequest(ctx, srv, http.MethodPost, workerSidecarPath, `{"question":"after stop"}`)
 	assert.NotEqual(t, http.StatusAccepted, rec.Code)
 	select {
@@ -586,7 +596,9 @@ func TestSidecar285dBridgeStage11ErrorCodes(t *testing.T) {
 		{"busy_interact", "/api", "INTERACT_BUSY", "SIDECAR_BUSY", 409},
 		{"busy_sidecar", "rejected", "SIDECAR_BUSY", "SIDECAR_BUSY", 409},
 		{"no_capability", "rejected", "UNSUPPORTED_CAPABILITY", "UNSUPPORTED_CAPABILITY", 422},
+		{"http_no_capability", "http_422", "UNSUPPORTED_CAPABILITY", "UNSUPPORTED_CAPABILITY", 422},
 		{"timeout", "failed", "INTERACT_TIMEOUT", "WORKER_UNAVAILABLE", 503},
+		{"http_timeout", "http_504", "INTERACT_TIMEOUT", "WORKER_UNAVAILABLE", 503},
 		{"worker_stopping", "/api", "WORKER_STOPPING", "WORKER_UNAVAILABLE", 503},
 		{"task_service_unavailable", "/api", "TASK_SERVICE_UNAVAILABLE", "WORKER_UNAVAILABLE", 503},
 		{"task_service_error", "/api", "TASK_SERVICE_ERROR", "WORKER_UNAVAILABLE", 503},
@@ -619,6 +631,10 @@ func (tc bridge285dErrorCase) stream(_ context.Context, req nibclient.InteractTa
 			status = http.StatusBadGateway
 		}
 		return &nibclient.APIError{StatusCode: status, Code: tc.code, Message: message}
+	case "http_422":
+		return &nibclient.APIError{StatusCode: http.StatusUnprocessableEntity, Code: "UNSUPPORTED_CAPABILITY", Message: message}
+	case "http_504":
+		return &nibclient.APIError{StatusCode: http.StatusGatewayTimeout, Code: "INTERACT_TIMEOUT", Message: message}
 	case "transport":
 		return io.ErrUnexpectedEOF
 	case "eof":

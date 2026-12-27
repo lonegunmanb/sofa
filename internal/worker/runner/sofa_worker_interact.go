@@ -18,5 +18,3 @@ var _ nibexecutor.InteractiveExecutor = (*SofaWorkerExecutor)(nil)
 func (*SofaWorkerExecutor) Interact(context.Context, nibexecutor.InteractRequest, func(nibexecutor.InteractEvent) error) error {
 	return errSidecarPendingImplementation
 }
-
-func (*SofaWorkerExecutor) ensureSidecarManager() *SidecarManager { return nil }
