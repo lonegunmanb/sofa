@@ -1628,7 +1628,7 @@ func (s *Server) grantNodeWritablePaths(
 	if len(rawPaths) == 0 {
 		return nil, badRequestAPIError("paths must not be empty")
 	}
-	normalized, err := session.ValidateWritablePathGrant(rawPaths)
+	normalized, err := sofasession.ValidateWritablePathGrant(rawPaths)
 	if err != nil {
 		return nil, badRequestAPIError(err.Error())
 	}
@@ -2784,7 +2784,7 @@ func (s *Server) resumeFailedNodeAndRecordBoard(
 		_, _, err := s.boardStore().appendInterjection(ctx, runID, nodeAddr, nibBoardAppendInput{
 			ID:      guidanceID,
 			Message: req.Message,
-			Target:  session.InterjectionTargetBoth,
+			Target:  sofasession.InterjectionTargetBoth,
 			Epoch:   resp.Generation,
 			Floor:   req.BoardNextTimelineSeq,
 			Now:     s.cfg.Clock().UTC(),
@@ -3011,7 +3011,7 @@ func decodeBoardMessageError(w http.ResponseWriter, err error) {
 	switch {
 	case matchesSentinel(err, msg, run.ErrRunNotFound), matchesSentinel(err, msg, run.ErrNodeNotFound):
 		writeJSONError(w, http.StatusNotFound, err.Error())
-	case matchesSentinel(err, msg, session.ErrInvalidInterjectionTarget):
+	case matchesSentinel(err, msg, sofasession.ErrInvalidInterjectionTarget):
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 	case matchesSentinel(err, msg, run.ErrInvalidState),
 		matchesSentinel(err, msg, run.ErrInvalidDecision),
@@ -3913,7 +3913,7 @@ func (s *Server) RespondDecision(ctx context.Context, req RespondDecisionRequest
 	if st, err := s.cfg.Backend.GetRunState(ctx, runID); err == nil && st != nil {
 		runPaused = st.ManualPaused || st.Status == run.RunStatusPaused || st.Status == run.RunStatusPausing
 	}
-	normalizedGrants, err := session.ValidateWritablePathGrant(req.GrantWritablePaths)
+	normalizedGrants, err := sofasession.ValidateWritablePathGrant(req.GrantWritablePaths)
 	if err != nil {
 		return nil, wrapNibProxyError(badRequestAPIError(err.Error()))
 	}
@@ -4026,7 +4026,7 @@ func (s *Server) applyNibDecisionWritablePaths(
 		if isTrapDecisionCard(card, decision) {
 			return wrapNibProxyError(badRequestAPIError("trap decision cards do not accept writable path grants"))
 		}
-		normalized, err := session.ValidateWritablePathGrant(req.GrantWritablePaths)
+		normalized, err := sofasession.ValidateWritablePathGrant(req.GrantWritablePaths)
 		if err != nil {
 			return wrapNibProxyError(badRequestAPIError(err.Error()))
 		}

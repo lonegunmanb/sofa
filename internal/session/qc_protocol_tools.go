@@ -112,9 +112,9 @@ func QCListIssuesWorkExtraTools(ledger QCLedgerStore, stripRepairHints bool) fun
 	return func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
 		if gates != nil {
 			if ledger != nil {
-				gates.SetNoChangeExtraGuidance(qcNoChangeExtraGuidance)
+				gates.SetNoChangeGuidanceNote(qcNoChangeExtraGuidance)
 			} else {
-				gates.SetNoChangeExtraGuidance("")
+				gates.SetNoChangeGuidanceNote("")
 			}
 		}
 		if ledger == nil {
@@ -201,8 +201,11 @@ func WorkNegotiationProtocolTools(
 	round int,
 ) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler, *NegotiationTurnState) {
 	state := &NegotiationTurnState{}
-	reqDecisionSpec := nibsession.RequestDecisionToolSpec()
-	reqDecisionSpec.Description = "Pause execution to ask the human operator a structured decision question, for example scope approval when a QC blocker cannot be soundly repaired inside the frozen scope."
+	reqDecisionSpec, reqDecisionHandler := nibsession.NewRequestDecisionTool(
+		ToolSofaRequestDecision,
+		"Pause execution to ask the human operator a structured decision question, for example scope approval when a QC blocker cannot be soundly repaired inside the frozen scope.",
+		gates,
+	)
 	specs := []runtime.HostToolSpec{
 		{
 			Name:                 ToolSofaQCRespondReview,
@@ -219,12 +222,7 @@ func WorkNegotiationProtocolTools(
 			"",
 			qcRespondReviewHandler(gates, ledger, pendingIDs, round, state),
 		),
-		ToolSofaRequestDecision: gates.WrapHostTool(
-			ToolSofaRequestDecision,
-			HostToolHandoff,
-			"",
-			nibsession.RequestDecisionHandler(gates),
-		),
+		ToolSofaRequestDecision: reqDecisionHandler,
 	}
 	if gates != nil {
 		gates.RegisterHostToolSpecs(specs)

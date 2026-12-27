@@ -79,9 +79,10 @@ func TestTurnGateRegression_92ToolDriftAndSubagentLeak(t *testing.T) {
 
 	t.Run("drift_denied_in_read_only", func(t *testing.T) {
 		gate := newTurnGateRegressionController(t, GateControllerConfig{
-			SessionRole:      "qc",
-			Policy:           testReadOnlyPolicy("qc"),
-			ReadOnlyExecMode: turngatedomain.ReadOnlyExecDeny,
+			SessionRole:            "qc",
+			Policy:                 testReadOnlyPolicy("qc"),
+			ReadOnlyCheckpointRole: true,
+			ReadOnlyExecMode:       turngatedomain.ReadOnlyExecDeny,
 		})
 		unknown, err := gate.PreToolUse(ctx, runtime.PreToolUseInput{
 			ToolCallID: "drift-unknown", ToolName: "mystery_probe",
@@ -139,9 +140,9 @@ func TestTurnGateRegression_92ToolDriftAndSubagentLeak(t *testing.T) {
 			Kind: runtime.EventSubagentStarted, SubagentName: "sub-1",
 		})
 
-		_, handlers := WorkProtocolTools(gate, WorkProtocolOptions{})
-		out, err := handlers[ToolSofaCompleteWork](ctx, runtime.ToolInvocation{
-			ToolCallID: "complete", ToolName: ToolSofaCompleteWork,
+		_, invoke := NewCompleteTool(DefaultProtocolToolNames().Complete, "", gate, nil)
+		out, err := invoke(ctx, runtime.ToolInvocation{
+			ToolCallID: "complete", ToolName: DefaultProtocolToolNames().Complete,
 			ArgumentsJSON: []byte(`{"summary":"done"}`),
 		})
 		require.NoError(t, err)
@@ -158,8 +159,8 @@ func TestTurnGateRegression_92ToolDriftAndSubagentLeak(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 0, gate.ActiveToolCalls())
 
-		after, err := handlers[ToolSofaCompleteWork](ctx, runtime.ToolInvocation{
-			ToolCallID: "complete-after", ToolName: ToolSofaCompleteWork,
+		after, err := invoke(ctx, runtime.ToolInvocation{
+			ToolCallID: "complete-after", ToolName: DefaultProtocolToolNames().Complete,
 			ArgumentsJSON: []byte(`{"summary":"done"}`),
 		})
 		require.NoError(t, err)
@@ -244,10 +245,11 @@ func TestTurnGateRegression_94DualObserverOrderAndReadOnlyPoisoning(t *testing.T
 	quota, err := NewQuotaTracker(map[string]int{"read_probe": 3})
 	require.NoError(t, err)
 	gate := newTurnGateRegressionController(t, GateControllerConfig{
-		SessionRole:      "qc",
-		Policy:           testReadOnlyPolicy("qc"),
-		Quota:            quota,
-		ReadOnlyExecMode: turngatedomain.ReadOnlyExecDeny,
+		SessionRole:            "qc",
+		Policy:                 testReadOnlyPolicy("qc"),
+		ReadOnlyCheckpointRole: true,
+		Quota:                  quota,
+		ReadOnlyExecMode:       turngatedomain.ReadOnlyExecDeny,
 	})
 	remainingAfter := func(t *testing.T, want int) {
 		t.Helper()
@@ -327,9 +329,10 @@ func TestTurnGateRegression_94DeniedCallLifecycleScopedToTurn(t *testing.T) {
 	newGate := func(t *testing.T) *GateController {
 		t.Helper()
 		return newTurnGateRegressionController(t, GateControllerConfig{
-			SessionRole:      "qc",
-			Policy:           testReadOnlyPolicy("qc"),
-			ReadOnlyExecMode: turngatedomain.ReadOnlyExecDeny,
+			SessionRole:            "qc",
+			Policy:                 testReadOnlyPolicy("qc"),
+			ReadOnlyCheckpointRole: true,
+			ReadOnlyExecMode:       turngatedomain.ReadOnlyExecDeny,
 		})
 	}
 	denyWrite := func(t *testing.T, gate *GateController, callID string) {
@@ -437,9 +440,9 @@ func TestTurnGateRegression_97PrecheckBrokenChainCrossPipelineAndHandoff(t *test
 		})
 		require.Equal(t, 1, gate.ActiveToolCalls())
 
-		_, handlers := WorkProtocolTools(gate, WorkProtocolOptions{})
-		out, err := handlers[ToolSofaCompleteWork](ctx, runtime.ToolInvocation{
-			ToolCallID: "complete-live", ToolName: ToolSofaCompleteWork,
+		_, invoke := NewCompleteTool(DefaultProtocolToolNames().Complete, "", gate, nil)
+		out, err := invoke(ctx, runtime.ToolInvocation{
+			ToolCallID: "complete-live", ToolName: DefaultProtocolToolNames().Complete,
 			ArgumentsJSON: []byte(`{"summary":"premature"}`),
 		})
 		require.NoError(t, err)
@@ -498,9 +501,9 @@ func TestTurnGateRegression_97PrecheckBrokenChainCrossPipelineAndHandoff(t *test
 
 		gate.ObserveSessionEvent(gate.SessionGeneration(), runtime.Event{Kind: runtime.EventModelStepStarted})
 		gate.ObserveSessionEvent(gate.SessionGeneration(), handoffPressureEvent(164000, 200000, 0.82))
-		_, handlers := WorkProtocolTools(gate, WorkProtocolOptions{})
-		out, err := handlers[ToolSofaCheckpoint](ctx, runtime.ToolInvocation{
-			ToolCallID: "checkpoint-97", ToolName: ToolSofaCheckpoint,
+		_, invoke := NewCheckpointTool(DefaultProtocolToolNames().Checkpoint, "", gate, nil)
+		out, err := invoke(ctx, runtime.ToolInvocation{
+			ToolCallID: "checkpoint-97", ToolName: DefaultProtocolToolNames().Checkpoint,
 			ArgumentsJSON: []byte(`{"completed":["saved orphan flush"],"next_steps":["continue in fresh session"]}`),
 		})
 		require.NoError(t, err)
@@ -541,7 +544,7 @@ func TestTurnGateRegression_97PrecheckBrokenChainCrossPipelineAndHandoff(t *test
 			}
 			onEvent(runtime.Event{Kind: runtime.EventModelStepStarted})
 			onEvent(handoffPressureEvent(164000, 200000, 0.82))
-			out, err := handoffInvokeHost(tctx, cfg, "tg97-checkpoint", ToolSofaCheckpoint, map[string]any{
+			out, err := handoffInvokeHost(tctx, cfg, "tg97-checkpoint", DefaultProtocolToolNames().Checkpoint, map[string]any{
 				"completed":  []string{"saved turn gate handoff"},
 				"next_steps": []string{"continue in fresh session"},
 			})
@@ -557,7 +560,7 @@ func TestTurnGateRegression_97PrecheckBrokenChainCrossPipelineAndHandoff(t *test
 			tctx context.Context, _ *handoffTestSession, cfg runtime.SessionConfig,
 			_ string, _ func(runtime.Event),
 		) (runtime.TurnSummary, error) {
-			out, err := handoffInvokeHost(tctx, cfg, "tg97-complete", ToolSofaCompleteWork, map[string]any{
+			out, err := handoffInvokeHost(tctx, cfg, "tg97-complete", DefaultProtocolToolNames().Complete, map[string]any{
 				"summary": "turn gate issue 97 complete",
 			})
 			if err != nil {
@@ -581,7 +584,7 @@ func TestTurnGateRegression_97PrecheckBrokenChainCrossPipelineAndHandoff(t *test
 			}),
 			sessions: []*handoffTestSession{sess1, sess2},
 		}
-		result, gates, err := runWorkPhaseWithGates(ctx, WorkSessionConfig{
+		result, gates, err := runGenericPhaseWithGates(ctx, GenericPhaseConfig{
 			Opener:              opener,
 			Prompt:              "turn gate issue 97 handoff",
 			Hooks:               hooks,

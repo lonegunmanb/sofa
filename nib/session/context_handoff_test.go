@@ -377,22 +377,6 @@ func requireNoPreemptSignal(t *testing.T, gates *GateController) {
 	}
 }
 
-func runWorkPhaseWithGates(ctx context.Context, cfg WorkSessionConfig) (WorkResult, *GateController, error) {
-	holder := &sessionHolder{}
-	setup, err := prepareWorkPhase(cfg, holder)
-	if err != nil {
-		return WorkResult{}, nil, err
-	}
-	opened, err := openWorkPhaseSession(ctx, cfg, setup, holder)
-	if err != nil {
-		return WorkResult{}, setup.gates, err
-	}
-	defer func() { opened.closeCurrent(holder.current()) }()
-	outcome, err := driveWorkPhase(ctx, cfg, setup, opened)
-	res, resErr := workPhaseResult(holder, setup, outcome, err)
-	return res, setup.gates, resErr
-}
-
 func TestWatermarkHandoff_80PercentDrainsToCheckpointAndOpensFreshSession(t *testing.T) {
 	ctx := context.Background()
 	hooks := &handoffTestHooks{checkpointResult: CheckpointResult{NoChanges: true}}
@@ -431,10 +415,13 @@ func TestWatermarkHandoff_80PercentDrainsToCheckpointAndOpensFreshSession(t *tes
 		if pre.Allow {
 			return runtime.TurnSummary{}, handoffTestFailure("read-only call must be denied during handoff draining")
 		}
+		if !strings.Contains(pre.DenyReason, "custom read deny") {
+			return runtime.TurnSummary{}, handoffTestFailure("deny reason must use injected HandoffPolicy: %q", pre.DenyReason)
+		}
 		if !strings.Contains(strings.ToLower(pre.DenyReason), "checkpoint") {
 			return runtime.TurnSummary{}, handoffTestFailure("deny reason must instruct sofa_checkpoint: %q", pre.DenyReason)
 		}
-		out, err := handoffInvokeHost(tctx, cfg, "ckpt-1", ToolSofaCheckpoint, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "ckpt-1", DefaultProtocolToolNames().Checkpoint, map[string]any{
 			"completed":  []string{"mapped bar.go"},
 			"next_steps": []string{diaryEntry},
 		})
@@ -454,7 +441,7 @@ func TestWatermarkHandoff_80PercentDrainsToCheckpointAndOpensFreshSession(t *tes
 		_ string,
 		_ func(runtime.Event),
 	) (runtime.TurnSummary, error) {
-		reply, err := handoffInvokeHost(tctx, cfg, "reply-1", ToolSofaPostMessage, map[string]any{
+		reply, err := handoffInvokeHost(tctx, cfg, "reply-1", DefaultProtocolToolNames().PostMessage, map[string]any{
 			"message": "Acknowledged API stability.",
 		})
 		if err != nil {
@@ -463,7 +450,7 @@ func TestWatermarkHandoff_80PercentDrainsToCheckpointAndOpensFreshSession(t *tes
 		if reply.ResultType != runtime.HostToolResultSuccess {
 			return runtime.TurnSummary{}, handoffTestFailure("board reply failed: %s", reply.TextResultForLLM)
 		}
-		out, err := handoffInvokeHost(tctx, cfg, "complete-1", ToolSofaCompleteWork, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "complete-1", DefaultProtocolToolNames().Complete, map[string]any{
 			"summary": "handoff complete",
 		})
 		if err != nil {
@@ -483,7 +470,7 @@ func TestWatermarkHandoff_80PercentDrainsToCheckpointAndOpensFreshSession(t *tes
 		}),
 		sessions: []*handoffTestSession{sess1, sess2},
 	}
-	res, err := RunWorkPhase(ctx, WorkSessionConfig{
+	res, err := runGenericWorkPhase(ctx, GenericPhaseConfig{
 		Opener:              opener,
 		Prompt:              "Original task goal: fix internal/foo/bar.go",
 		WorkspaceProbe:      probe,
@@ -491,6 +478,13 @@ func TestWatermarkHandoff_80PercentDrainsToCheckpointAndOpensFreshSession(t *tes
 		SessionRole:         "worker",
 		OnSessionOpened:     onOpened,
 		SessionCloseTimeout: time.Second,
+		HandoffPolicy: HandoffPolicy{
+			MaxRotations:              DefaultMaxHandoffRotations,
+			DrainingAdvisory:          "custom drain advisory: record a checkpoint now",
+			ReadOnlyDenyReason:        "custom read deny: record a checkpoint now",
+			GraceExhaustedDenyReason:  "custom grace exhausted: record a checkpoint now",
+			CheckpointReadyDenyReason: "custom checkpoint ready",
+		},
 	})
 	require.NoError(t, err)
 	assert.Equal(t, OutcomeSucceeded, res.Outcome.Status)
@@ -515,6 +509,116 @@ func TestWatermarkHandoff_80PercentDrainsToCheckpointAndOpensFreshSession(t *tes
 	assert.Contains(t, handoffPrompt, "Keep the public API stable")
 }
 
+func TestWatermarkHandoff_InjectedStructuredPolicyAllowsReadOnlyAndUsesPromptGuidance(t *testing.T) {
+	ctx := context.Background()
+	hooks := &handoffTestHooks{checkpointResult: CheckpointResult{NoChanges: true}}
+	probe := &handoffWorkspaceProbe{snapshot: WorkspaceSnapshot{
+		Digest:        "structured-handoff-snapshot",
+		DiffStat:      "internal/foo/bar.go | 4 ++--",
+		RecentCommits: "def5678 structured handoff",
+		StatusShort:   " M internal/foo/bar.go",
+	}}
+	const (
+		turnGuidance = "structured turn guidance"
+		graceReason  = "structured grace exhausted"
+	)
+	policy := HandoffPolicy{
+		StructuredHandoffOnly:     true,
+		MaxRotations:              1,
+		DrainingAdvisory:          "structured drain advisory",
+		TurnPromptGuidance:        turnGuidance,
+		ReadOnlyDenyReason:        "structured read deny",
+		GraceExhaustedDenyReason:  graceReason,
+		CheckpointReadyDenyReason: "structured checkpoint ready",
+	}
+	turns := 0
+	sess1 := newHandoffTestSession("structured-1", func(
+		tctx context.Context,
+		s *handoffTestSession,
+		cfg runtime.SessionConfig,
+		prompt string,
+		onEvent func(runtime.Event),
+	) (runtime.TurnSummary, error) {
+		turns++
+		if turns == 1 {
+			onEvent(handoffPressureEvent(164000, 200000, 0.82))
+			pre, err := handoffInvokePreTool(tctx, cfg, "structured-read", "read_file", runtime.ToolCategoryRead, "foo.go")
+			if err != nil {
+				return runtime.TurnSummary{}, err
+			}
+			if !pre.Allow {
+				return runtime.TurnSummary{}, handoffTestFailure("structured handoff must keep read-only tools allowed: %s", pre.DenyReason)
+			}
+			if _, err := handoffInvokePostTool(tctx, cfg, "structured-read", "read_file", true, "foo.go"); err != nil {
+				return runtime.TurnSummary{}, err
+			}
+			return runtime.TurnSummary{TurnID: "structured-turn-1", FinalContent: "draining"}, nil
+		}
+		if !strings.Contains(prompt, turnGuidance) {
+			return runtime.TurnSummary{}, handoffTestFailure("structured turn prompt missing guidance: %q", prompt)
+		}
+		if strings.Contains(prompt, graceReason) {
+			return runtime.TurnSummary{}, handoffTestFailure("structured prompt must not report exhausted grace before the checkpoint: %q", prompt)
+		}
+		out, err := handoffInvokeHost(tctx, cfg, "structured-ckpt", DefaultProtocolToolNames().Checkpoint, map[string]any{
+			"completed":  []string{"structured handoff checkpoint"},
+			"next_steps": []string{"continue after structured handoff"},
+		})
+		if err != nil {
+			return runtime.TurnSummary{}, err
+		}
+		if out.ResultType != runtime.HostToolResultSuccess {
+			return runtime.TurnSummary{}, handoffTestFailure("checkpoint failed: %s", out.TextResultForLLM)
+		}
+		return s.waitAborted(tctx)
+	})
+	sess2 := newHandoffTestSession("structured-2", func(
+		tctx context.Context,
+		_ *handoffTestSession,
+		cfg runtime.SessionConfig,
+		_ string,
+		_ func(runtime.Event),
+	) (runtime.TurnSummary, error) {
+		out, err := handoffInvokeHost(tctx, cfg, "structured-complete", DefaultProtocolToolNames().Complete, map[string]any{
+			"summary": "done after structured handoff",
+		})
+		if err != nil {
+			return runtime.TurnSummary{}, err
+		}
+		if out.ResultType != runtime.HostToolResultSuccess {
+			return runtime.TurnSummary{}, handoffTestFailure("complete work failed: %s", out.TextResultForLLM)
+		}
+		return runtime.TurnSummary{TurnID: "structured-turn-2", FinalContent: "done"}, nil
+	})
+	opener := &handoffTestOpener{
+		caps: withV2TestCapabilities(runtime.Capabilities{
+			HarnessName:             "structured-handoff-test",
+			DenyFeedbackMode:        runtime.DenyFeedbackInline,
+			SupportsPostToolContext: true,
+		}),
+		sessions: []*handoffTestSession{sess1, sess2},
+	}
+	res, gates, err := runGenericPhaseWithGates(ctx, GenericPhaseConfig{
+		Opener:                 opener,
+		BaseSession:            runtime.SessionConfig{PermissionMode: readOnlyPermissionMode},
+		Prompt:                 "Structured handoff task",
+		WorkspaceProbe:         probe,
+		Hooks:                  hooks,
+		SessionRole:            "reviewer",
+		ReadOnlyCheckpointRole: true,
+		HandoffPolicy:          policy,
+		SessionCloseTimeout:    time.Second,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, OutcomeSucceeded, res.Outcome.Status)
+	assert.Equal(t, 2, opener.openCount())
+	assert.True(t, gates.StructuredHandoffOnly())
+	assert.Equal(t, 1, gates.HandoffRotations())
+	assert.Equal(t, 1, gates.governor.MaxHandoffRotations())
+	assert.True(t, probe.sawHandoffDetails())
+	assert.Contains(t, sess1.promptAt(1), turnGuidance)
+}
+
 func TestWatermarkHandoff_CleanWorktreeCheckpointSucceedsWithoutNoChangePenalty(t *testing.T) {
 	ctx := context.Background()
 	hooks := &handoffTestHooks{checkpointResult: CheckpointResult{NoChanges: true}}
@@ -528,7 +632,7 @@ func TestWatermarkHandoff_CleanWorktreeCheckpointSucceedsWithoutNoChangePenalty(
 			onEvent func(runtime.Event),
 		) (runtime.TurnSummary, error) {
 			onEvent(handoffPressureEvent(164000, 200000, 0.82))
-			out, err := handoffInvokeHost(tctx, cfg, s.id+"-ckpt", ToolSofaCheckpoint, map[string]any{
+			out, err := handoffInvokeHost(tctx, cfg, s.id+"-ckpt", DefaultProtocolToolNames().Checkpoint, map[string]any{
 				"completed":  []string{"rotation checkpoint"},
 				"next_steps": []string{"continue after handoff"},
 			})
@@ -563,7 +667,7 @@ func TestWatermarkHandoff_CleanWorktreeCheckpointSucceedsWithoutNoChangePenalty(
 		if _, err := handoffInvokePostTool(tctx, cfg, "final-read", "shell", true, "rg foo"); err != nil {
 			return runtime.TurnSummary{}, err
 		}
-		out, err := handoffInvokeHost(tctx, cfg, "final-complete", ToolSofaCompleteWork, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "final-complete", DefaultProtocolToolNames().Complete, map[string]any{
 			"summary": "done after rotation cap",
 		})
 		if err != nil {
@@ -576,7 +680,7 @@ func TestWatermarkHandoff_CleanWorktreeCheckpointSucceedsWithoutNoChangePenalty(
 	})
 	sessions = append(sessions, final)
 
-	result, gates, err := runWorkPhaseWithGates(ctx, WorkSessionConfig{
+	result, gates, err := runGenericPhaseWithGates(ctx, GenericPhaseConfig{
 		Opener: &handoffTestOpener{
 			caps:     withV2TestCapabilities(runtime.Capabilities{SupportsPostToolContext: true}),
 			sessions: sessions,
@@ -605,7 +709,7 @@ func TestWatermarkHandoff_CompleteWorkDuringDrainingExitsWithoutExtraSession(t *
 		onEvent func(runtime.Event),
 	) (runtime.TurnSummary, error) {
 		onEvent(handoffPressureEvent(164000, 200000, 0.82))
-		out, err := handoffInvokeHost(tctx, cfg, "complete-drain", ToolSofaCompleteWork, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "complete-drain", DefaultProtocolToolNames().Complete, map[string]any{
 			"summary": "finished while draining",
 		})
 		if err != nil {
@@ -620,7 +724,7 @@ func TestWatermarkHandoff_CompleteWorkDuringDrainingExitsWithoutExtraSession(t *
 		caps:     withV2TestCapabilities(runtime.Capabilities{SupportsPostToolContext: true}),
 		sessions: []*handoffTestSession{sess},
 	}
-	result, err := RunWorkPhase(ctx, WorkSessionConfig{
+	result, err := runGenericWorkPhase(ctx, GenericPhaseConfig{
 		Opener:      opener,
 		Prompt:      "complete during drain",
 		SessionRole: "worker",
@@ -646,7 +750,7 @@ func TestWatermarkHandoff_StaleGenerationHighWatermarkIgnoredAfterRotation(t *te
 	) (runtime.TurnSummary, error) {
 		oldEmitters <- onEvent
 		onEvent(handoffPressureEvent(164000, 200000, 0.82))
-		out, err := handoffInvokeHost(tctx, cfg, "stale-ckpt", ToolSofaCheckpoint, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "stale-ckpt", DefaultProtocolToolNames().Checkpoint, map[string]any{
 			"completed":  []string{"checkpoint before generation fence"},
 			"next_steps": []string{"verify stale pressure is ignored"},
 		})
@@ -677,7 +781,7 @@ func TestWatermarkHandoff_StaleGenerationHighWatermarkIgnoredAfterRotation(t *te
 		if _, err := handoffInvokePostTool(tctx, cfg, "fresh-read", "shell", true, "cat main.go"); err != nil {
 			return runtime.TurnSummary{}, err
 		}
-		out, err := handoffInvokeHost(tctx, cfg, "stale-complete", ToolSofaCompleteWork, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "stale-complete", DefaultProtocolToolNames().Complete, map[string]any{
 			"summary": "fresh session stays active",
 		})
 		if err != nil {
@@ -692,7 +796,7 @@ func TestWatermarkHandoff_StaleGenerationHighWatermarkIgnoredAfterRotation(t *te
 		caps:     withV2TestCapabilities(runtime.Capabilities{SupportsPostToolContext: true}),
 		sessions: []*handoffTestSession{sess1, sess2},
 	}
-	result, gates, err := runWorkPhaseWithGates(ctx, WorkSessionConfig{
+	result, gates, err := runGenericPhaseWithGates(ctx, GenericPhaseConfig{
 		Opener:              opener,
 		Prompt:              "Ignore stale generation pressure",
 		WorkspaceProbe:      probe,
@@ -781,7 +885,7 @@ func TestBlindDenyFeedback_TwoStrikesPreemptsTurnAndDeliversDeduplicatedPrompt(t
 		if s.turns() == 1 {
 			return runBlindFirstTurn(tctx, s, cfg)
 		}
-		out, err := handoffInvokeHost(tctx, cfg, "blind-complete", ToolSofaCompleteWork, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "blind-complete", DefaultProtocolToolNames().Complete, map[string]any{
 			"summary": "completed after blind feedback",
 		})
 		if err != nil {
@@ -799,7 +903,7 @@ func TestBlindDenyFeedback_TwoStrikesPreemptsTurnAndDeliversDeduplicatedPrompt(t
 		}),
 		sessions: []*handoffTestSession{sess},
 	}
-	result, err := RunWorkPhase(ctx, WorkSessionConfig{
+	result, err := runGenericWorkPhase(ctx, GenericPhaseConfig{
 		Opener:          opener,
 		Prompt:          "blind deny test",
 		ReadOnlyCallCap: 1,
@@ -881,7 +985,7 @@ func TestContextHandoff_ForcedGracePrefersCurrentLedgerOverOlderDiary(t *testing
 		_ string,
 		_ func(runtime.Event),
 	) (runtime.TurnSummary, error) {
-		out, err := handoffInvokeHost(tctx, cfg, "forced-complete", ToolSofaCompleteWork, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "forced-complete", DefaultProtocolToolNames().Complete, map[string]any{
 			"summary": "forced handoff complete",
 		})
 		if err != nil {
@@ -899,7 +1003,7 @@ func TestContextHandoff_ForcedGracePrefersCurrentLedgerOverOlderDiary(t *testing
 		}),
 		sessions: []*handoffTestSession{sess1, sess2},
 	}
-	result, err := RunWorkPhase(ctx, WorkSessionConfig{
+	result, err := runGenericWorkPhase(ctx, GenericPhaseConfig{
 		Opener:         opener,
 		Prompt:         "finish without checkpointing",
 		WorkspaceProbe: probe,
@@ -940,7 +1044,7 @@ func TestContextHandoff_FastCheckpointRotatesBeforeNextOldTurn(t *testing.T) {
 			return s.waitAborted(tctx)
 		}
 		onEvent(handoffPressureEvent(164000, 200000, 0.82))
-		out, err := handoffInvokeHost(tctx, cfg, "fast-checkpoint", ToolSofaCheckpoint, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "fast-checkpoint", DefaultProtocolToolNames().Checkpoint, map[string]any{
 			"completed":  []string{"saved"},
 			"next_steps": []string{"continue in fresh session"},
 		})
@@ -960,7 +1064,7 @@ func TestContextHandoff_FastCheckpointRotatesBeforeNextOldTurn(t *testing.T) {
 		_ func(runtime.Event),
 	) (runtime.TurnSummary, error) {
 		time.Sleep(25 * time.Millisecond)
-		out, err := handoffInvokeHost(tctx, cfg, "fast-complete", ToolSofaCompleteWork, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "fast-complete", DefaultProtocolToolNames().Complete, map[string]any{
 			"summary": "fast checkpoint complete",
 		})
 		if err != nil {
@@ -978,7 +1082,7 @@ func TestContextHandoff_FastCheckpointRotatesBeforeNextOldTurn(t *testing.T) {
 		}),
 		sessions: []*handoffTestSession{sess1, sess2},
 	}
-	result, err := RunWorkPhase(ctx, WorkSessionConfig{
+	result, err := runGenericWorkPhase(ctx, GenericPhaseConfig{
 		Opener:              opener,
 		Prompt:              "fast checkpoint race",
 		Hooks:               hooks,
@@ -1016,7 +1120,7 @@ func TestContextHandoff_Issue97IncidentAFlushReclaimImmediatePreempt(t *testing.
 		}
 		onEvent(runtime.Event{Kind: runtime.EventModelStepStarted})
 		onEvent(handoffPressureEvent(164000, 200000, 0.82))
-		out, err := handoffInvokeHost(tctx, cfg, "issue97-checkpoint", ToolSofaCheckpoint, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "issue97-checkpoint", DefaultProtocolToolNames().Checkpoint, map[string]any{
 			"completed":  []string{"saved orphan flush"},
 			"next_steps": []string{"continue in fresh session"},
 		})
@@ -1035,7 +1139,7 @@ func TestContextHandoff_Issue97IncidentAFlushReclaimImmediatePreempt(t *testing.
 		_ string,
 		_ func(runtime.Event),
 	) (runtime.TurnSummary, error) {
-		out, err := handoffInvokeHost(tctx, cfg, "issue97-complete", ToolSofaCompleteWork, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "issue97-complete", DefaultProtocolToolNames().Complete, map[string]any{
 			"summary": "issue 97 incident A complete",
 		})
 		if err != nil {
@@ -1059,7 +1163,7 @@ func TestContextHandoff_Issue97IncidentAFlushReclaimImmediatePreempt(t *testing.
 		}),
 		sessions: []*handoffTestSession{sess1, sess2},
 	}
-	result, gates, err := runWorkPhaseWithGates(ctx, WorkSessionConfig{
+	result, gates, err := runGenericPhaseWithGates(ctx, GenericPhaseConfig{
 		Opener:              opener,
 		Prompt:              "issue 97 incident A",
 		Hooks:               hooks,
@@ -1091,7 +1195,7 @@ func TestContextHandoff_BlindDenyAfterCheckpointPrefersReadyHandoff(t *testing.T
 			return runtime.TurnSummary{}, handoffTestFailure("old session received a second turn after a persisted draining checkpoint")
 		}
 		onEvent(handoffPressureEvent(164000, 200000, 0.82))
-		out, err := handoffInvokeHost(tctx, cfg, "blind-handoff-ckpt", ToolSofaCheckpoint, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "blind-handoff-ckpt", DefaultProtocolToolNames().Checkpoint, map[string]any{
 			"completed":  []string{"saved before blind denial"},
 			"next_steps": []string{"continue in fresh session"},
 		})
@@ -1117,7 +1221,7 @@ func TestContextHandoff_BlindDenyAfterCheckpointPrefersReadyHandoff(t *testing.T
 		_ string,
 		_ func(runtime.Event),
 	) (runtime.TurnSummary, error) {
-		out, err := handoffInvokeHost(tctx, cfg, "blind-handoff-complete", ToolSofaCompleteWork, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "blind-handoff-complete", DefaultProtocolToolNames().Complete, map[string]any{
 			"summary": "fresh session completed after blind denial",
 		})
 		if err != nil {
@@ -1136,7 +1240,7 @@ func TestContextHandoff_BlindDenyAfterCheckpointPrefersReadyHandoff(t *testing.T
 		}),
 		sessions: []*handoffTestSession{sess1, sess2},
 	}
-	result, err := RunWorkPhase(ctx, WorkSessionConfig{
+	result, err := runGenericWorkPhase(ctx, GenericPhaseConfig{
 		Opener:              opener,
 		Prompt:              "blind denial after draining checkpoint",
 		Hooks:               hooks,

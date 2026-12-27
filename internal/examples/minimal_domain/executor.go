@@ -14,11 +14,11 @@ import (
 	runpkg "github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	gitx "github.com/lonegunmanb/sofa/internal/git/substrate"
+	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/brand"
-	"github.com/lonegunmanb/sofa/nib/session"
 )
 
 // miniExecutor is the example's complete domain seam. It receives one already-fenced execution

@@ -54,17 +54,18 @@ func (t pseudoToolCallTrigger) describe() string {
 // turn that printed pseudo tool-call syntax without making any structured call.
 // terminalTool names the phase's native terminal tool so the model knows which
 // real call ends the phase.
-func pseudoToolCallNudgePrompt(trigger pseudoToolCallTrigger, terminalTool string) string {
+func pseudoToolCallNudgePrompt(trigger pseudoToolCallTrigger, terminalTool string, names ProtocolToolNames) string {
+	names = names.WithDefaults()
 	terminalTool = strings.TrimSpace(terminalTool)
 	if terminalTool == "" {
-		terminalTool = ToolSofaCompleteWork
+		terminalTool = names.Complete
 	}
 	return fmt.Sprintf(
 		"Your previous message printed %s as plain text instead of invoking a tool. Do NOT print `<tool_use>`, `<tool_call>`, or `<function=...>` XML, and do NOT call `ToolSearch`: this harness already exposes every tool natively. Invoke the tool directly through the native tool-calling API with structured JSON arguments. Use `%s` for periodic checkpoints, `%s` / `%s` when human input is required, and `%s` to finish this phase.",
 		trigger.describe(),
-		ToolSofaCheckpoint,
-		ToolSofaPauseForHuman,
-		ToolSofaRequestDecision,
+		names.Checkpoint,
+		names.PauseForHuman,
+		names.RequestDecision,
 		terminalTool,
 	)
 }

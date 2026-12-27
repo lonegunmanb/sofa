@@ -182,7 +182,7 @@ func issue100CallHost(t *testing.T, ctx context.Context, cfg runtime.SessionConf
 
 func issue100CompleteWork(t *testing.T, ctx context.Context, cfg runtime.SessionConfig) (runtime.TurnSummary, error) {
 	t.Helper()
-	completed := issue100CallHost(t, ctx, cfg, "tc-complete", ToolSofaCompleteWork, map[string]any{
+	completed := issue100CallHost(t, ctx, cfg, "tc-complete", DefaultProtocolToolNames().Complete, map[string]any{
 		"summary": "completed after issue 100 recovery",
 	})
 	require.Equal(t, runtime.HostToolResultSuccess, completed.ResultType, completed.TextResultForLLM)
@@ -298,14 +298,16 @@ func TestIssue100_SingleTruncationRecoversInSession(t *testing.T) {
 	opener := &issue100Opener{sessions: []*issue100Session{sess}}
 	var events []runtime.Event
 
-	res, err := RunWorkPhase(ctx, WorkSessionConfig{
-		Opener:      opener,
-		Prompt:      "continue the fix",
-		Hooks:       &issue100Hooks{},
-		SessionRole: "work",
-		Round:       1,
-		Model:       "issue100-model",
-		OnEvent:     func(ev runtime.Event) { events = append(events, ev) },
+	res, err := RunGenericPhase(ctx, GenericPhaseConfig{
+		EnableRecovery:     true,
+		BuildProtocolTools: genericRecoveryTestTools,
+		Opener:             opener,
+		Prompt:             "continue the fix",
+		Hooks:              &issue100Hooks{},
+		SessionRole:        "work",
+		Round:              1,
+		Model:              "issue100-model",
+		OnEvent:            func(ev runtime.Event) { events = append(events, ev) },
 	})
 
 	require.NoError(t, err)
@@ -342,11 +344,13 @@ func TestIssue100_ConsecutiveTruncationBoundSurfacesOriginalError(t *testing.T) 
 	opener := &issue100Opener{sessions: []*issue100Session{sess}}
 	var events []runtime.Event
 
-	_, err := RunWorkPhase(ctx, WorkSessionConfig{
-		Opener:  opener,
-		Prompt:  "keep truncating",
-		Hooks:   &issue100Hooks{},
-		OnEvent: func(ev runtime.Event) { events = append(events, ev) },
+	_, err := RunGenericPhase(ctx, GenericPhaseConfig{
+		EnableRecovery:     true,
+		BuildProtocolTools: genericRecoveryTestTools,
+		Opener:             opener,
+		Prompt:             "keep truncating",
+		Hooks:              &issue100Hooks{},
+		OnEvent:            func(ev runtime.Event) { events = append(events, ev) },
 	})
 
 	require.Error(t, err)
@@ -387,7 +391,9 @@ func TestIssue100_PerPhaseTruncationBoundStopsAtEight(t *testing.T) {
 	opener := &issue100Opener{sessions: []*issue100Session{sess}}
 	var events []runtime.Event
 
-	_, err := RunWorkPhase(ctx, WorkSessionConfig{
+	_, err := RunGenericPhase(ctx, GenericPhaseConfig{
+		EnableRecovery:      true,
+		BuildProtocolTools:  genericRecoveryTestTools,
 		Opener:              opener,
 		Prompt:              "alternate truncation and empty turns",
 		Hooks:               &issue100Hooks{},
@@ -459,8 +465,8 @@ func TestIssue100_NudgeMergesDeferredInterjections(t *testing.T) {
 		},
 		func(tctx context.Context, s *issue100Session, prompt string, _ func(runtime.Event)) (runtime.TurnSummary, error) {
 			assert.Contains(t, prompt, "DEFERRED_INTO_NUDGE_100")
-			assert.Contains(t, prompt, "Respond to each message with sofa_post_message")
-			posted := issue100CallHost(t, tctx, s.cfg, "tc-post-deferred", ToolSofaPostMessage, map[string]any{
+			assert.Contains(t, prompt, "Respond to each message with "+DefaultProtocolToolNames().PostMessage)
+			posted := issue100CallHost(t, tctx, s.cfg, "tc-post-deferred", DefaultProtocolToolNames().PostMessage, map[string]any{
 				"message": "acknowledged deferred message",
 			})
 			require.Equal(t, runtime.HostToolResultSuccess, posted.ResultType, posted.TextResultForLLM)
@@ -469,10 +475,12 @@ func TestIssue100_NudgeMergesDeferredInterjections(t *testing.T) {
 	}
 	opener := &issue100Opener{sessions: []*issue100Session{sess}}
 
-	res, err := RunWorkPhase(ctx, WorkSessionConfig{
-		Opener: opener,
-		Prompt: "task with deferred message",
-		Hooks:  hooks,
+	res, err := RunGenericPhase(ctx, GenericPhaseConfig{
+		EnableRecovery:     true,
+		BuildProtocolTools: genericRecoveryTestTools,
+		Opener:             opener,
+		Prompt:             "task with deferred message",
+		Hooks:              hooks,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, OutcomeSucceeded, res.Outcome.Status)
@@ -551,7 +559,7 @@ func TestIssue100_TurnZeroTruncationThenIssue82RecoveryPreservesBoardMessage(t *
 		assert.Contains(t, prompt, "smaller incremental steps")
 		assert.NotContains(t, prompt, "PRETURN_DIARY_SECRET", "recovery prompt rebuild must exclude RecentDiarySummary")
 
-		posted := issue100CallHost(t, tctx, cfg, "tc-100-post", ToolSofaPostMessage, map[string]any{
+		posted := issue100CallHost(t, tctx, cfg, "tc-100-post", DefaultProtocolToolNames().PostMessage, map[string]any{
 			"message": "acknowledging the pre-turn board message",
 		})
 		require.Equal(t, runtime.HostToolResultSuccess, posted.ResultType, posted.TextResultForLLM)
@@ -561,7 +569,7 @@ func TestIssue100_TurnZeroTruncationThenIssue82RecoveryPreservesBoardMessage(t *
 	opener := &issue100Opener{sessions: []*issue100Session{poisoned, fresh}}
 	var events []runtime.Event
 
-	res, err := RunWorkPhase(ctx, WorkSessionConfig{
+	res, err := runGenericWorkPhase(ctx, GenericPhaseConfig{
 		Opener: opener,
 		BaseSession: runtime.SessionConfig{
 			SessionID:       "stale-session-id",
@@ -617,7 +625,7 @@ func TestIssue100_TurnPreemptContextHandoffRotatesBeforeNudge(t *testing.T) {
 		onEvent func(runtime.Event),
 	) (runtime.TurnSummary, error) {
 		onEvent(handoffPressureEvent(164000, 200000, 0.82))
-		out, err := handoffInvokeHost(tctx, cfg, "issue100-ckpt", ToolSofaCheckpoint, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "issue100-ckpt", DefaultProtocolToolNames().Checkpoint, map[string]any{
 			"completed":  []string{"saved work before handoff"},
 			"next_steps": []string{"continue in fresh session"},
 		})
@@ -638,7 +646,7 @@ func TestIssue100_TurnPreemptContextHandoffRotatesBeforeNudge(t *testing.T) {
 	) (runtime.TurnSummary, error) {
 		assert.Contains(t, prompt, "[HARNESS CONTEXT HANDOFF]")
 		assert.NotContains(t, prompt, "oversized patches", "a rotated session must receive the handoff prompt, not a truncation nudge")
-		out, err := handoffInvokeHost(tctx, cfg, "issue100-handoff-complete", ToolSofaCompleteWork, map[string]any{
+		out, err := handoffInvokeHost(tctx, cfg, "issue100-handoff-complete", DefaultProtocolToolNames().Complete, map[string]any{
 			"summary": "handoff complete",
 		})
 		if err != nil {
@@ -658,7 +666,7 @@ func TestIssue100_TurnPreemptContextHandoffRotatesBeforeNudge(t *testing.T) {
 		sessions: []*handoffTestSession{sess1, sess2},
 	}
 
-	res, err := RunWorkPhase(ctx, WorkSessionConfig{
+	res, err := runGenericWorkPhase(ctx, GenericPhaseConfig{
 		Opener:         opener,
 		Prompt:         "handoff original goal",
 		Hooks:          hooks,
@@ -699,18 +707,14 @@ func TestIssue100_CrossPhaseRecovery(t *testing.T) {
 		var events []runtime.Event
 
 		res, err := RunGenericPhase(ctx, GenericPhaseConfig{
-			Opener:   opener,
-			Prompt:   "audit the change",
-			ReadOnly: true,
+			Opener:                   opener,
+			Prompt:                   "audit the change",
+			ReadOnly:                 true,
+			ReadOnlyCheckpointRole:   true,
+			OutputTruncationGuidance: "Continue the read-only audit in smaller inspection steps, keep your output concise, record minor non-blocking observations as severity nit or suggestion, include realistic_trigger for any blocker, and finish the audit by calling sofa_qc_submit_verdict (pass requires zero open blockers; revise requires at least one open blocker).",
 			Policy: SessionPolicy{
 				ReviewOnly:           true,
 				SuppressDiarySummary: true,
-				OutputTruncationGuidance: func(terminalTool string) string {
-					if terminalTool == "" {
-						terminalTool = "sofa_qc_submit_verdict"
-					}
-					return "Continue the read-only audit in smaller inspection steps, keep your output concise, record minor non-blocking observations as severity nit or suggestion, include realistic_trigger for any blocker, and finish the audit by calling " + terminalTool + " (pass requires zero open blockers; revise requires at least one open blocker)."
-				},
 			},
 			NativeTerminalTool: "sofa_qc_submit_verdict",
 			OnEvent:            func(ev runtime.Event) { events = append(events, ev) },

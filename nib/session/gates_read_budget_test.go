@@ -165,8 +165,7 @@ func TestGateController_PostCommitStall93ShellCallsBlockedAndWarned(t *testing.T
 	require.Equal(t, "sha1", gates.readDedup.Digest())
 	runWriteToolViaGates(t, gates, probe, "write-progress", "sha2")
 
-	_, handlers := WorkProtocolTools(gates, WorkProtocolOptions{HasCustomTerminate: true})
-	checkpoint := handlers[ToolSofaCheckpoint]
+	_, checkpoint := NewCheckpointTool(DefaultProtocolToolNames().Checkpoint, "", gates, nil)
 	require.NotNil(t, checkpoint)
 	payload := invokeWatchdogCheckpoint(t, checkpoint, "ckpt-progress")
 	assert.Equal(t, 0, watchdogCount(t, payload))
@@ -202,7 +201,7 @@ func TestGateController_PostCommitStall93ShellCallsBlockedAndWarned(t *testing.T
 			assert.NotContains(t, post.AdditionalContext, "post-commit stall")
 		case i >= 10:
 			assert.Contains(t, post.AdditionalContext, "post-commit stall")
-			assert.NotContains(t, post.AdditionalContext, ToolSofaRequestDecision)
+			assert.NotContains(t, post.AdditionalContext, DefaultProtocolToolNames().RequestDecision)
 		}
 	}
 
@@ -222,7 +221,7 @@ func TestGateController_PostCommitStall93ShellCallsBlockedAndWarned(t *testing.T
 		require.NoError(t, err)
 		if i == 10 {
 			assert.Contains(t, post.AdditionalContext, "post-commit stall")
-			assert.Contains(t, post.AdditionalContext, ToolSofaRequestDecision)
+			assert.Contains(t, post.AdditionalContext, DefaultProtocolToolNames().RequestDecision)
 		}
 	}
 }
@@ -346,18 +345,18 @@ func TestGateController_HostReadOnlyToolConsumesReadBucket(t *testing.T) {
 	require.Equal(t, runtime.HostToolResultFailure, overCap.ResultType)
 	assert.Contains(t, overCap.TextResultForLLM, "Read-only exploration quota exhausted")
 
-	checkpoint := gates.WrapHostTool(ToolSofaCheckpoint, HostToolCheckpoint, "", func(context.Context, runtime.ToolInvocation) (runtime.ToolOutput, error) {
+	checkpoint := gates.WrapHostTool(DefaultProtocolToolNames().Checkpoint, HostToolCheckpoint, "", func(context.Context, runtime.ToolInvocation) (runtime.ToolOutput, error) {
 		return runtime.ToolOutput{ResultType: runtime.HostToolResultSuccess, TextResultForLLM: "checkpoint-ok"}, nil
 	})
-	cpOut, err := checkpoint(ctx, runtime.ToolInvocation{ToolCallID: "cp-zero", ToolName: ToolSofaCheckpoint})
+	cpOut, err := checkpoint(ctx, runtime.ToolInvocation{ToolCallID: "cp-zero", ToolName: DefaultProtocolToolNames().Checkpoint})
 	require.NoError(t, err)
 	assert.Equal(t, runtime.HostToolResultSuccess, cpOut.ResultType)
 	assert.Contains(t, cpOut.TextResultForLLM, "checkpoint-ok")
 
-	decision := gates.WrapHostTool(ToolSofaRequestDecision, HostToolHandoff, "", func(context.Context, runtime.ToolInvocation) (runtime.ToolOutput, error) {
+	decision := gates.WrapHostTool(DefaultProtocolToolNames().RequestDecision, HostToolHandoff, "", func(context.Context, runtime.ToolInvocation) (runtime.ToolOutput, error) {
 		return runtime.ToolOutput{ResultType: runtime.HostToolResultSuccess, TextResultForLLM: "decision-ok"}, nil
 	})
-	decOut, err := decision(ctx, runtime.ToolInvocation{ToolCallID: "decision-zero", ToolName: ToolSofaRequestDecision})
+	decOut, err := decision(ctx, runtime.ToolInvocation{ToolCallID: "decision-zero", ToolName: DefaultProtocolToolNames().RequestDecision})
 	require.NoError(t, err)
 	assert.Equal(t, runtime.HostToolResultSuccess, decOut.ResultType)
 	assert.Contains(t, decOut.TextResultForLLM, "decision-ok")
@@ -412,11 +411,11 @@ func runtimePrecedencePostHook(
 }
 
 func TestWorkSessionAssembledConfigBindsPostToolUseContextHook(t *testing.T) {
-	setup, err := prepareWorkPhase(WorkSessionConfig{
+	setup, err := prepareGenericPhase(genericWorkPhaseConfig(GenericPhaseConfig{
 		BaseSession:     runtime.SessionConfig{},
 		ReadOnlyCallCap: 2,
 		SessionRole:     "worker",
-	}, &sessionHolder{})
+	}), &sessionHolder{})
 	require.NoError(t, err)
 	require.NotNil(t, setup.sessionCfg.PostToolUseHook)
 	require.NotNil(t, setup.sessionCfg.PostToolUseContextHook)
@@ -820,7 +819,7 @@ func TestGateController_EventFirstFailedVerifierUpgradesStallWarning(t *testing.
 			if tc.wantSoftPrior != "" {
 				assert.NotContains(t, delivered, tc.wantSoftPrior,
 					"the provisional 59-call warning must be replaced at the hard threshold")
-				assert.Contains(t, delivered, ToolSofaRequestDecision)
+				assert.Contains(t, delivered, DefaultProtocolToolNames().RequestDecision)
 			}
 		})
 	}
@@ -1024,8 +1023,9 @@ func TestPolicyExemptPhaseDefaultsExemptReadCap(t *testing.T) {
 			setup: func(t *testing.T) *GateController {
 				t.Helper()
 				setup, err := prepareGenericPhase(GenericPhaseConfig{
-					SessionRole: "reviewer",
-					Policy:      testReadOnlyPolicy("reviewer"),
+					SessionRole:          "reviewer",
+					Policy:               testReadOnlyPolicy("reviewer"),
+					ReadOnlyBudgetExempt: true,
 				}, &sessionHolder{})
 				require.NoError(t, err)
 				require.NotNil(t, setup.sessionCfg.PostToolUseContextHook)
@@ -1037,8 +1037,9 @@ func TestPolicyExemptPhaseDefaultsExemptReadCap(t *testing.T) {
 			setup: func(t *testing.T) *GateController {
 				t.Helper()
 				setup, err := prepareGenericPhase(GenericPhaseConfig{
-					SessionRole: "auditor",
-					Policy:      SessionPolicy{ReadBudgetExemptRoles: []string{"auditor"}},
+					SessionRole:          "auditor",
+					Policy:               SessionPolicy{ReadBudgetExemptRoles: []string{"auditor"}},
+					ReadOnlyBudgetExempt: true,
 				}, &sessionHolder{})
 				require.NoError(t, err)
 				require.NotNil(t, setup.sessionCfg.PostToolUseContextHook)
@@ -1170,6 +1171,25 @@ func TestQCNegotiationAssembledHooksExemptReadCapButKeepDedup(t *testing.T) {
 	}
 }
 
+func TestPolicy280aLockedPhaseDenialAndHandoffAdvisoryUseInjectedConfig(t *testing.T) {
+	gates := newTestGateController(GateControllerConfig{
+		LockedPhasePolicy: &LockedPhasePolicy{ToolLockDenialReason: "custom lock denial"},
+		HandoffPolicy:     HandoffPolicy{DrainingAdvisory: "custom draining advisory"},
+	})
+	out, err := invokeGatePreTool(context.Background(), gates, "locked-custom", "shell", runtime.ToolCategoryExec, "echo hi")
+	require.NoError(t, err)
+	assert.False(t, out.Allow)
+	assert.Equal(t, "custom lock denial", out.DenyReason)
+
+	gates.mu.Lock()
+	gates.queuePendingAdvisoryLocked("custom draining advisory")
+	gates.queuePendingAdvisoryLocked(handoffDrainingAdvisory)
+	gates.removePendingHandoffAdvisoryLocked()
+	assert.NotContains(t, gates.pendingAdvisoryContext, "custom draining advisory")
+	assert.NotContains(t, gates.pendingAdvisoryContext, handoffDrainingAdvisory)
+	gates.mu.Unlock()
+}
+
 type failingDrainHooks struct {
 	NoopControlHooks
 	err error
@@ -1227,13 +1247,14 @@ func TestGateController_PendingAdvisoryConsumedOnEarlyPreToolReturns(t *testing.
 func TestGateController_AnonymousReadDedup(t *testing.T) {
 	ctx := context.Background()
 	cases := []struct {
-		name   string
-		role   string
-		mode   string
-		policy SessionPolicy
+		name                 string
+		role                 string
+		mode                 string
+		policy               SessionPolicy
+		readOnlyBudgetExempt bool
 	}{
 		{name: "writable"},
-		{name: "read-only-role-exempt", role: "reviewer", policy: testReadOnlyPolicy("reviewer")},
+		{name: "read-only-role-exempt", role: "reviewer", policy: testReadOnlyPolicy("reviewer"), readOnlyBudgetExempt: true},
 		{name: "read-only-permission-exempt", mode: "read_only"},
 	}
 	for _, tc := range cases {
@@ -1242,6 +1263,7 @@ func TestGateController_AnonymousReadDedup(t *testing.T) {
 				SessionRole:             tc.role,
 				PermissionMode:          tc.mode,
 				Policy:                  tc.policy,
+				ReadOnlyBudgetExempt:    tc.readOnlyBudgetExempt,
 				ReadOnlyCallCap:         10,
 				SupportsPostToolContext: true,
 			})
@@ -1823,7 +1845,7 @@ func TestRunWorkPhaseBaselineProbeWarningReachesOnEvent(t *testing.T) {
 		return issue82CompleteWork(t, tctx, s)
 	})
 	var recorder closeEventRecorder
-	res, err := RunWorkPhase(ctx, WorkSessionConfig{
+	res, err := runGenericWorkPhase(ctx, GenericPhaseConfig{
 		Opener:         &workTestOpener{sess: sess},
 		Prompt:         "finish work",
 		WorkspaceProbe: probe,
@@ -2196,7 +2218,10 @@ func TestGateController_DualChannelSingleChargeAndEscalationRollback(t *testing.
 	t.Run("permission escalation rolls back once", func(t *testing.T) {
 		quota, err := NewQuotaTracker(map[string]int{"Read": 3})
 		require.NoError(t, err)
-		gates := newSlice238Gate(GateControllerConfig{SessionRole: "qc", Policy: testReadOnlyPolicy("qc"), Quota: quota, BuiltinTools: tools})
+		gates := newSlice238Gate(GateControllerConfig{
+			SessionRole: "qc", Policy: testReadOnlyPolicy("qc"), ReadOnlyCheckpointRole: true,
+			Quota: quota, BuiltinTools: tools,
+		})
 		first, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
 			ToolCallID:    "dual-1",
 			ToolName:      "Read",
@@ -2251,9 +2276,10 @@ func runAnonymousEscalationCase(t *testing.T, hookID, permissionID string, limit
 	quota, err := NewQuotaTracker(map[string]int{"file_tool": limit})
 	require.NoError(t, err)
 	gates := newSlice238Gate(GateControllerConfig{
-		SessionRole: "qc",
-		Policy:      testReadOnlyPolicy("qc"),
-		Quota:       quota,
+		SessionRole:            "qc",
+		Policy:                 testReadOnlyPolicy("qc"),
+		ReadOnlyCheckpointRole: true,
+		Quota:                  quota,
 		BuiltinTools: []runtime.BuiltinToolSpec{
 			{Name: "file_tool", Category: runtime.ToolCategoryRead, PathArgKeys: []string{"path"}},
 		},
@@ -2288,9 +2314,10 @@ func TestGateController_AnonymousPermissionEscalationAmbiguityFailsClosed(t *tes
 	quota, err := NewQuotaTracker(map[string]int{"file_tool": 3})
 	require.NoError(t, err)
 	gates := newSlice238Gate(GateControllerConfig{
-		SessionRole: "qc",
-		Policy:      testReadOnlyPolicy("qc"),
-		Quota:       quota,
+		SessionRole:            "qc",
+		Policy:                 testReadOnlyPolicy("qc"),
+		ReadOnlyCheckpointRole: true,
+		Quota:                  quota,
 		BuiltinTools: []runtime.BuiltinToolSpec{
 			{Name: "file_tool", Category: runtime.ToolCategoryRead, PathArgKeys: []string{"path"}},
 		},
@@ -2322,7 +2349,7 @@ func assertAnonymousTerminalAccepted(t *testing.T, ctx context.Context, gates *G
 	t.Helper()
 	ran := false
 	finish := gates.WrapHostTool(
-		ToolSofaCompleteWork,
+		DefaultProtocolToolNames().Complete,
 		HostToolCompleteWork,
 		"",
 		func(context.Context, runtime.ToolInvocation) (runtime.ToolOutput, error) {
@@ -2330,7 +2357,7 @@ func assertAnonymousTerminalAccepted(t *testing.T, ctx context.Context, gates *G
 			return runtime.ToolOutput{ResultType: runtime.HostToolResultSuccess, TextResultForLLM: "finished"}, nil
 		},
 	)
-	out, err := finish(ctx, runtime.ToolInvocation{ToolName: ToolSofaCompleteWork, ArgumentsJSON: []byte(`{}`)})
+	out, err := finish(ctx, runtime.ToolInvocation{ToolName: DefaultProtocolToolNames().Complete, ArgumentsJSON: []byte(`{}`)})
 	require.NoError(t, err)
 	assert.True(t, ran, "terminal host handler must run once admission drained: %s", out.TextResultForLLM)
 }
@@ -2343,7 +2370,7 @@ func TestGateController_AnonymousStreamCompletionSettlement(t *testing.T) {
 	}{
 		{name: "work stream before post", phase: "work", streamFirst: true},
 		{name: "qc stream before post", phase: "qc", streamFirst: true},
-		{name: "arbitrator stream before post", phase: "arbitrator", streamFirst: true},
+		{name: "readonly stream before post", phase: "readonly", streamFirst: true},
 		{name: "qc post before stream control", phase: "qc"},
 		{name: "qc native id stream fallback control", phase: "qc", nativeID: "native-1", streamFirst: true},
 	}
@@ -2365,8 +2392,8 @@ func openWiredPhaseForCompletion(t *testing.T, ctx context.Context, phase string
 		wired = openWiredWorkPhase(t, ctx, "")
 	case "qc":
 		wired = openWiredQCPhase(t, ctx, "")
-	case "arbitrator":
-		wired = openWiredArbitratorPhase(t, ctx, "")
+	case "readonly":
+		wired = openWiredReadOnlyPhase(t, ctx, "")
 	default:
 		t.Fatalf("unknown phase %q", phase)
 	}

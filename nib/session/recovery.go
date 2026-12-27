@@ -172,7 +172,7 @@ func isCorruptedHistoryMessage(message string) bool {
 type sessionRecovery struct {
 	opener          runtime.Opener
 	cleanConfig     runtime.SessionConfig
-	diarySummary    string
+	diarySummary    func() string
 	sessionRole     string
 	retryExec       *RetryExecutor
 	gates           *GateController
@@ -185,7 +185,7 @@ type sessionRecovery struct {
 func newSessionRecovery(
 	opener runtime.Opener,
 	cleanConfig runtime.SessionConfig,
-	diarySummary string,
+	diarySummary func() string,
 	retryExec *RetryExecutor,
 	gates *GateController,
 	resumed bool,
@@ -254,25 +254,23 @@ func (r *sessionRecovery) recoveryPrompt() string {
 	parts = append(parts, sessionRecoveryHandoffNote)
 	if r.gates != nil {
 		if pending := r.gates.PendingTurnInterjections(); len(pending) > 0 {
-			parts = append(parts, "## Pending Interjections From Interrupted Turn\n\n"+formatInterjectionsContext(pending))
+			parts = append(parts, "## Pending Interjections From Interrupted Turn\n\n"+FormatInterjectionsContext(pending, r.gates.ToolNames().PauseForHuman))
 		}
 	}
 	return strings.Join(parts, "\n\n")
 }
 
 func (r *sessionRecovery) latestDiarySummary() string {
-	if r.gates != nil && r.gates.policy.SuppressDiarySummary {
+	if r.gates != nil && r.gates.IsReadOnlyCheckpointRole() {
 		return ""
 	}
-	if (r.gates != nil && r.gates.policy.IsReadOnlyRole(r.sessionRole)) || r.gates.isReadOnlyRole() {
+	if diarySummarySuppressedRole(r.gates, r.sessionRole) {
 		return ""
 	}
-	if r.gates != nil {
-		if summary := r.gates.RecentDiarySummary(); summary != "" {
-			return summary
-		}
+	if r.diarySummary != nil {
+		return strings.TrimSpace(r.diarySummary())
 	}
-	return strings.TrimSpace(r.diarySummary)
+	return ""
 }
 
 func notifySessionOpened(ctx context.Context, opener runtime.Opener, callback func(string, runtime.Capabilities), sessionID string) {

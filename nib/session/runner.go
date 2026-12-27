@@ -23,8 +23,20 @@ const (
 	maxOutputTruncationsPerPhase    = 8
 )
 
-// WorkSessionConfig configures a single Work session execution loop.
-type WorkSessionConfig struct {
+// ProtocolToolsContext carries phase facts discovered before protocol tools are built.
+type ProtocolToolsContext struct {
+	HasCustomTerminate bool
+}
+
+// InterjectionPolicy controls how drained board messages are merged into prompts.
+// The zero value keeps the confirmation gate enabled by default.
+type InterjectionPolicy struct {
+	SuppressWaitForConfirmation bool
+	ScopeGuidance               string
+}
+
+// GenericPhaseConfig configures a generic domain-owned session phase executed by RunGenericPhase.
+type GenericPhaseConfig struct {
 	Opener       runtime.Opener
 	BaseSession  runtime.SessionConfig
 	Prompt       string
@@ -36,134 +48,113 @@ type WorkSessionConfig struct {
 	ToolBindings         []toolruntime.ToolBinding
 	MCPResources         []toolruntime.MCPResourceSpec
 	WritablePaths        []string
-	// WorkspaceProbe supplies physical workspace fingerprints for read-budget settlement.
-	WorkspaceProbe WorkspaceProbe
+	WorkspaceProbe       WorkspaceProbe
+	Scrub                func(string) string
 	// ReadOnlyCallCap bounds read-only exploration without a workspace change.
 	ReadOnlyCallCap int
 	// PostCommitStallSoftThreshold and PostCommitStallHardThreshold configure the post-commit
 	// stall watchdog. Values <= 0 use the package defaults.
 	PostCommitStallSoftThreshold int
 	PostCommitStallHardThreshold int
-	// HostWorkspaceDir is the host-side Git workspace used by the Windows-only sofa_git_chmod tool.
-	// It is empty for container sessions, which disables the tool.
-	HostWorkspaceDir string
-	// HostOS overrides runtime.GOOS when resolving the sofa_git_chmod host-platform gate in tests.
-	HostOS func() string
-	// GitExecutableMode records executable bits in the host Git index. Nil disables sofa_git_chmod.
-	GitExecutableMode GitExecutableModeSetter
-	// GitignoreHost edits the workspace .gitignore on the host side. Nil disables sofa_gitignore.
-	GitignoreHost GitignoreHost
-	// GitignoreWorkspaceDir is the host-side workspace whose .gitignore may be edited.
-	GitignoreWorkspaceDir string
-	// PreviousEpoch mounts the read-only previous-baseline inspection tools when non-nil.
-	PreviousEpoch *PreviousEpochReference
-	// ExtraTools optionally mounts domain-specific host tools into the Work session.
-	ExtraTools            func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler)
-	CheckpointEveryRounds int
-	CheckpointToolCalls   int
-	CheckpointInterval    time.Duration
+	CheckpointEveryRounds        int
+	CheckpointToolCalls          int
+	CheckpointInterval           time.Duration
 	// NoChangeCheckpointSoftThreshold and NoChangeCheckpointHardThreshold configure the consecutive
 	// no-change checkpoint watchdog. Values <= 0 use the package defaults.
 	NoChangeCheckpointSoftThreshold int
 	NoChangeCheckpointHardThreshold int
-	Now                             func() time.Time
 	MaxProtocolAttempts             int
 	MaxTurns                        int
+	MaxNonHostToolCalls             int
 	ToolCallQuota                   map[string]int
-	Fallbacks                       []nibspec.FallbackConfig
 	RetryPolicy                     provider.RetryPolicy
 	StallTimeout                    time.Duration
 	WatchdogCheckInterval           time.Duration
 	Hooks                           ControlHooks
-	// BoardHooks persists Agent replies posted with sofa_post_message. When nil the session falls
-	// back to Hooks (if it implements BoardMessageHooks) and then to a no-op implementation.
+	// BoardHooks persists Agent replies posted with the board reply tool. When nil the session
+	// falls back to Hooks (if it implements BoardMessageHooks) and then to a no-op implementation.
 	BoardHooks BoardMessageHooks
 	// InitialUnrepliedHumanCount seeds the hard gate that blocks completion while human board
 	// messages remain unanswered, so a restarted epoch cannot silently skip them.
 	InitialUnrepliedHumanCount int
 	// PauseRequested reports whether the run controller is waiting for this session to hand its
-	// progress back through sofa_pause. It is polled, so the controller can request a pause while a
-	// turn is already in flight.
-	PauseRequested func() bool
-	OnEvent        func(runtime.Event)
-	// OnSessionOpened reports each successfully opened session, including a replacement opened
-	// after corrupted conversation history is discarded.
-	OnSessionOpened func(sessionID string, caps runtime.Capabilities)
-	// SessionRole/Round/Model attribute every forwarded event to its emitting session. Zero values
-	// preserve legacy unattributed events.
-	SessionRole string
+	// progress back through the cooperative pause tool. It is polled, so the controller can request
+	// a pause while a turn is already in flight.
+	PauseRequested      func() bool
+	OnEvent             func(runtime.Event)
+	OnSessionOpened     func(sessionID string, caps runtime.Capabilities)
+	SessionRole         string
+	Round               int
+	Model               string
+	Sleep               func(ctx context.Context, d time.Duration) error
+	Jitter              func(d time.Duration) time.Duration
+	Now                 func() time.Time
+	SessionCloseTimeout time.Duration
 	// Policy injects domain-specific roles, protocol tools, handoff, and locked-phase behavior.
 	Policy SessionPolicy
-	Round  int
-	Model  string
-	Sleep  func(ctx context.Context, d time.Duration) error
-	Jitter func(d time.Duration) time.Duration
-	// SessionCloseTimeout bounds the deferred session Close at the end of the phase.
-	// Values <= 0 fall back to defaultSessionCloseTimeout.
-	SessionCloseTimeout time.Duration
-}
-
-// WorkResult summarizes the completed Work phase outcome, diaries, and quota state.
-type WorkResult struct {
-	SessionID      string
-	Outcome        PhaseOutcome
-	Diaries        []DiaryInput
-	QuotaRemaining map[string]int
-}
-
-// GenericPhaseConfig configures a generic domain-owned session phase executed by RunGenericPhase.
-type GenericPhaseConfig struct {
-	Opener                runtime.Opener
-	BaseSession           runtime.SessionConfig
-	Prompt                string
-	ToolExecutor          *toolruntime.Executor
-	ToolBindings          []toolruntime.ToolBinding
-	MCPResources          []toolruntime.MCPResourceSpec
-	WorkspaceProbe        WorkspaceProbe
-	Scrub                 func(string) string
-	MaxProtocolAttempts   int
-	MaxTurns              int
-	MaxNonHostToolCalls   int
-	ToolCallQuota         map[string]int
-	RetryPolicy           provider.RetryPolicy
-	StallTimeout          time.Duration
-	WatchdogCheckInterval time.Duration
-	Hooks                 ControlHooks
-	OnEvent               func(runtime.Event)
-	OnSessionOpened       func(sessionID string, caps runtime.Capabilities)
-	SessionRole           string
-	Round                 int
-	Model                 string
-	Sleep                 func(ctx context.Context, d time.Duration) error
-	Jitter                func(d time.Duration) time.Duration
-	Now                   func() time.Time
-	SessionCloseTimeout   time.Duration
-	// Policy injects domain-specific roles, protocol tools, handoff, and locked-phase behavior.
-	Policy                 SessionPolicy
-	SuppressHumanBoardGate bool
-	ReadOnly               bool
-	ReadOnlyExecMode       turngatedomain.ReadOnlyExecMode
+	// ToolNames names the protocol control tools exposed by this phase. Empty fields use
+	// neutral defaults.
+	ToolNames ProtocolToolNames
+	// HandoffPolicy injects context-watermark handoff behavior for this phase. A non-zero
+	// policy overrides Policy.Handoff/HandoffForRole for every role.
+	HandoffPolicy HandoffPolicy
+	// LockedPhasePolicy injects strict locked-phase tool locking for this phase.
+	LockedPhasePolicy *LockedPhasePolicy
+	// ReadOnlyCheckpointRole marks this phase as a read-only checkpoint role.
+	ReadOnlyCheckpointRole bool
+	// ReadOnlyBudgetExempt exempts this phase from the read-only exploration budget.
+	ReadOnlyBudgetExempt bool
+	// ExemptProtocolTools lists explicit protocol tool names that never consume the read budget.
+	ExemptProtocolTools []string
+	// ForbiddenControlDirs lists workspace-relative control directories rejected by decision
+	// writable-path grants. Empty falls back to .git and .nib.
+	ForbiddenControlDirs []string
+	// NoChangeGuidanceNote is appended to no-change checkpoint watchdog guidance.
+	NoChangeGuidanceNote string
+	// PreTurnPrompt optionally transforms each turn prompt before it is sent (for example
+	// to append context-watermark handoff guidance). The runner handles seedPrompt replay
+	// before consulting this hook.
+	PreTurnPrompt func(gates *GateController, prompt string) string
+	// OutputTruncationGuidance overrides the continuation guidance after a per-turn
+	// output token truncation. Empty falls back to Policy.OutputTruncationGuidance and
+	// then the domain-neutral default.
+	OutputTruncationGuidance string
+	InterjectionPolicy       InterjectionPolicy
+	SuppressHumanBoardGate   bool
+	ReadOnly                 bool
+	ReadOnlyExecMode         turngatedomain.ReadOnlyExecMode
 	// EnableRecovery enables corrupted-history fresh-session recovery.
-	EnableRecovery     bool
-	RecoveryRole       string
-	ProtocolReminder   string
-	NativeTerminalTool string
+	EnableRecovery                  bool
+	RecoveryRole                    string
+	ProtocolReminder                string
+	NativeTerminalTool              string
+	SeedWorkspaceBaseline           bool
+	EnablePassiveCompactionRecovery bool
+	AllowHumanPause                 bool
+	// BuildDiarySummary overrides the domain-neutral recent-diary summary resolution.
+	BuildDiarySummary func(gates *GateController, role, fallback string) string
 	// BuildProtocolTools constructs the domain protocol host tools for the phase.
 	BuildProtocolTools func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler)
+	// BuildProtocolToolsWithContext, when set, takes precedence over BuildProtocolTools and
+	// receives phase facts discovered before protocol tools are built.
+	BuildProtocolToolsWithContext func(gates *GateController, ptCtx ProtocolToolsContext) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler)
+	// BuildContinuationPrompt builds the generic continuation prompt after a turn that did not
+	// finish the phase. When nil, a domain-neutral default is used.
+	BuildContinuationPrompt func(gates *GateController, acc TurnAccounting, hasCustomTerminate bool) string
 	// BuildHandoffPrompt builds the continuation prompt after a context-watermark rotation.
 	// When nil, context-watermark rotation is disabled for this phase.
 	BuildHandoffPrompt func(gates *GateController, initialPrompt string, forcedLedgerHandoff bool) string
+	// BuildHandoffPromptWithContext, when set, takes precedence over BuildHandoffPrompt.
+	BuildHandoffPromptWithContext func(ctx context.Context, gates *GateController, forcedLedgerHandoff bool) string
 }
 
 // GenericPhaseResult summarizes the completed generic phase outcome and quota state.
 type GenericPhaseResult struct {
 	SessionID      string
 	Outcome        PhaseOutcome
+	Diaries        []DiaryInput
 	QuotaRemaining map[string]int
 }
-
-// RunWorkPhase executes the full Work session lifecycle with protocol tools, four host gates,
-// quota tracking/rollback, retry policy, and dual-barrier stall watchdog.
 type eventRelay struct {
 	mu   sync.Mutex
 	sink func(runtime.Event)
@@ -220,15 +211,6 @@ func (h *sessionHolder) readMCP(ctx context.Context, serverName, uri string) ([]
 	return sess.ReadMCPResource(ctx, serverName, uri)
 }
 
-type workPhaseSetup struct {
-	quota        *QuotaTracker
-	gates        *GateController
-	retryExec    *RetryExecutor
-	sessionCfg   runtime.SessionConfig
-	hasTerminate bool
-	relay        *eventRelay
-}
-
 type openedPhaseSession struct {
 	session                    runtime.Session
 	emit                       func(runtime.Event)
@@ -252,257 +234,9 @@ func resolvePhaseTurnLimits(maxProtocol, maxTurns int) (int, int) {
 	return maxProtocol, maxTurns
 }
 
-func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if cfg.Opener == nil {
-		return WorkResult{}, errors.New("work session opener is required")
-	}
-	holder := &sessionHolder{}
-	setup, err := prepareWorkPhase(cfg, holder)
-	if err != nil {
-		return WorkResult{}, err
-	}
-	opened, err := openWorkPhaseSession(ctx, cfg, setup, holder)
-	if err != nil {
-		return WorkResult{}, err
-	}
-	defer func() { opened.closeCurrent(holder.current()) }()
-	outcome, err := driveWorkPhase(ctx, cfg, setup, opened)
-	return workPhaseResult(holder, setup, outcome, err)
-}
-
-func driveWorkPhase(
-	ctx context.Context,
-	cfg WorkSessionConfig,
-	setup *workPhaseSetup,
-	opened *openedPhaseSession,
-) (PhaseOutcome, error) {
-	return driveTurnLoop(ctx, turnLoopParams{
-		Session:                    opened.session,
-		RecoverSession:             opened.recover,
-		ReopenSession:              opened.reopen,
-		CloseSession:               opened.closeCurrent,
-		Gates:                      setup.gates,
-		RetryExec:                  setup.retryExec,
-		InitialPrompt:              cfg.Prompt,
-		MaxProtocolAttempts:        opened.maxProtocol,
-		MaxTurns:                   opened.maxTurns,
-		StallTimeout:               cfg.StallTimeout,
-		CheckInterval:              cfg.WatchdogCheckInterval,
-		OnEvent:                    opened.emit,
-		AllowHumanPause:            true,
-		HasCustomTerminate:         setup.hasTerminate,
-		Policy:                     cfg.Policy.Resolve(),
-		NativeTerminalTool:         opened.terminalTool,
-		DiarySummaryInSystemPrompt: opened.diarySummaryInSystemPrompt,
-		RotateForContextHandoff: func(rctx context.Context) (runtime.Session, func(runtime.Event), string, error) {
-			return rotateSessionForContextHandoff(rctx, cfg, setup, opened)
-		},
-	})
-}
-
-func prepareWorkPhase(cfg WorkSessionConfig, holder *sessionHolder) (*workPhaseSetup, error) {
-	quota, err := NewQuotaTracker(cfg.ToolCallQuota)
-	if err != nil {
-		return nil, err
-	}
-	relay := &eventRelay{}
-	gates := NewGateController(GateControllerConfig{
-		Hooks:                           cfg.Hooks,
-		Quota:                           quota,
-		CheckpointEveryRounds:           cfg.CheckpointEveryRounds,
-		CheckpointToolCalls:             cfg.CheckpointToolCalls,
-		CheckpointInterval:              cfg.CheckpointInterval,
-		NoChangeCheckpointSoftThreshold: cfg.NoChangeCheckpointSoftThreshold,
-		NoChangeCheckpointHardThreshold: cfg.NoChangeCheckpointHardThreshold,
-		WorkspaceProbe:                  cfg.WorkspaceProbe,
-		PermissionMode:                  cfg.BaseSession.PermissionMode,
-		ReadOnlyCallCap:                 cfg.ReadOnlyCallCap,
-		PostCommitStallSoftThreshold:    cfg.PostCommitStallSoftThreshold,
-		PostCommitStallHardThreshold:    cfg.PostCommitStallHardThreshold,
-		Now:                             cfg.Now,
-		WritablePaths:                   cfg.WritablePaths,
-		SessionRole:                     cfg.SessionRole,
-		Policy:                          cfg.Policy,
-		InitialRecentDiaries:            cfg.InitialRecentDiaries,
-		InitialUnrepliedHumanCount:      cfg.InitialUnrepliedHumanCount,
-		BoardHooks:                      cfg.BoardHooks,
-		PauseRequested:                  cfg.PauseRequested,
-		OnEvent:                         relay.forward,
-	})
-	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
-	if err != nil {
-		return nil, err
-	}
-	hasTerminate, customSpecs, customHandlers, err := buildCustomAndMCPTools(
-		gates, cfg.ToolExecutor, cfg.ToolBindings, cfg.MCPResources, cfg.ToolCallQuota, cfg.WritablePaths, holder.readMCP,
-	)
-	if err != nil {
-		return nil, err
-	}
-	protoSpecs, protoHandlers := WorkProtocolTools(gates, WorkProtocolOptions{
-		HasCustomTerminate:      hasTerminate,
-		AgentEscalatedFallbacks: collectAgentEscalatedFallbacks(cfg.Fallbacks),
-		WritablePaths:           cfg.WritablePaths,
-		HostWorkspaceDir:        cfg.HostWorkspaceDir,
-		SessionRole:             cfg.SessionRole,
-		HostOS:                  cfg.HostOS,
-		GitExecutableMode:       cfg.GitExecutableMode,
-		GitignoreHost:           cfg.GitignoreHost,
-		GitignoreWorkspaceDir:   cfg.GitignoreWorkspaceDir,
-		PreviousEpoch:           cfg.PreviousEpoch,
-		ExtraTools:              cfg.ExtraTools,
-	})
-	sessionCfg := assembleSessionConfig(cfg.BaseSession, gates, protoSpecs, protoHandlers, customSpecs, customHandlers)
-	return &workPhaseSetup{
-		quota:        quota,
-		gates:        gates,
-		retryExec:    retryExec,
-		sessionCfg:   sessionCfg,
-		hasTerminate: hasTerminate,
-		relay:        relay,
-	}, nil
-}
-
-func openWorkPhaseSession(
-	ctx context.Context,
-	cfg WorkSessionConfig,
-	setup *workPhaseSetup,
-	holder *sessionHolder,
-) (*openedPhaseSession, error) {
-	initialDiarySummary := effectiveWorkDiarySummary(setup.gates, cfg.SessionRole, cfg.DiarySummary)
-	sess, effectiveCfg, err := setup.retryExec.OpenWithRetry(ctx, cfg.Opener, setup.sessionCfg, initialDiarySummary)
-	if err != nil {
-		return nil, err
-	}
-	namespace := effectiveHostToolNamespace(effectiveCfg.HostToolNamespace, setup.sessionCfg.HostToolNamespace)
-	if err := bindOpenedSessionGates(ctx, cfg.Opener, setup.gates, sess, namespace); err != nil {
-		closeSessionBounded(sess, cfg.SessionCloseTimeout, nil, cfg.SessionRole, cfg.Round, cfg.Model)
-		return nil, err
-	}
-	diaryInSystemPrompt := initialDiarySummary != "" && strings.Contains(effectiveCfg.SystemPrompt, initialDiarySummary)
-	holder.set(sess)
-	emit := newWorkSessionEmitter(cfg, setup, holder, setup.gates.SessionGeneration())
-	setup.relay.set(emit)
-	setup.gates.SeedWorkspaceBaseline(ctx)
-	notifySessionOpened(ctx, cfg.Opener, cfg.OnSessionOpened, sess.ID())
-	relayEmit := setup.relay.forward
-	closeCurrent := func(current runtime.Session) {
-		closeSessionBounded(current, cfg.SessionCloseTimeout, relayEmit, cfg.SessionRole, cfg.Round, cfg.Model)
-	}
-	recovery := newSessionRecovery(
-		cfg.Opener, setup.sessionCfg, initialDiarySummary, setup.retryExec, setup.gates,
-		strings.TrimSpace(cfg.BaseSession.ResumeSessionID) != "", relayEmit, cfg.OnSessionOpened,
-	)
-	recovery.sessionRole = cfg.SessionRole
-	recoverSession := func(rctx context.Context, current runtime.Session, cause error, completedTurns int) (runtime.Session, bool, error) {
-		fresh, recovered, recoverErr := recovery.recover(rctx, current, cause, completedTurns, closeCurrent)
-		if recovered && recoverErr == nil {
-			if bindErr := bindOpenedSessionGates(rctx, cfg.Opener, setup.gates, fresh, namespace); bindErr != nil {
-				closeCurrent(fresh)
-				return nil, true, bindErr
-			}
-			holder.set(fresh)
-		}
-		return fresh, recovered, recoverErr
-	}
-	setActive := func(next runtime.Session) error {
-		if err := bindOpenedSessionGates(ctx, cfg.Opener, setup.gates, next, namespace); err != nil {
-			return err
-		}
-		holder.set(next)
-		return nil
-	}
-	reopenSession := newSessionReopenerWithSummary(
-		setup.retryExec, cfg.Opener, setup.sessionCfg,
-		func() string { return effectiveWorkDiarySummary(setup.gates, cfg.SessionRole, cfg.DiarySummary) },
-		cfg.OnSessionOpened, setActive,
-	)
-	maxProto, maxTurns := resolvePhaseTurnLimits(cfg.MaxProtocolAttempts, cfg.MaxTurns)
-	terminalTool := ToolSofaCompleteWork
-	if setup.hasTerminate {
-		terminalTool = customTerminateToolName(cfg.ToolBindings)
-	}
-	return &openedPhaseSession{
-		session:                    sess,
-		emit:                       emit,
-		closeCurrent:               closeCurrent,
-		recover:                    recoverSession,
-		reopen:                     reopenSession,
-		holder:                     holder,
-		maxProtocol:                maxProto,
-		maxTurns:                   maxTurns,
-		terminalTool:               terminalTool,
-		diarySummaryInSystemPrompt: diaryInSystemPrompt,
-	}, nil
-}
-
-func newWorkSessionEmitter(
-	cfg WorkSessionConfig,
-	setup *workPhaseSetup,
-	holder *sessionHolder,
-	gen uint64,
-) func(runtime.Event) {
-	return func(ev runtime.Event) {
-		if setup.gates != nil && setup.gates.ObserveSessionEvent(gen, ev) {
-			setup.gates.EnqueueCompactionRecoverySnapshot()
-		}
-		if stamped := stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, holder.sessionID(), cfg.Model); stamped != nil {
-			stamped(ev)
-		}
-	}
-}
-
-func rotateSessionForContextHandoff(
-	ctx context.Context,
-	cfg WorkSessionConfig,
-	setup *workPhaseSetup,
-	opened *openedPhaseSession,
-) (runtime.Session, func(runtime.Event), string, error) {
-	if opened.holder == nil || opened.holder.current() == nil {
-		return nil, nil, "", errors.New("context handoff rotation requires an active session holder")
-	}
-	forcedLedgerHandoff := setup.gates.ForcedLedgerHandoff()
-	opened.closeCurrent(opened.holder.current())
-	setup.gates.AdvanceGeneration()
-	nextEmit := newWorkSessionEmitter(cfg, setup, opened.holder, setup.gates.SessionGeneration())
-	setup.relay.set(nextEmit)
-	snap := setup.gates.SampleHandoffWorkspaceSnapshot(ctx)
-	fresh, err := openFreshHandoffSession(ctx, cfg, setup)
-	if err != nil {
-		return nil, nil, "", err
-	}
-	opened.holder.set(fresh)
-	notifySessionOpened(ctx, cfg.Opener, cfg.OnSessionOpened, fresh.ID())
-	prompt := buildWatermarkHandoffPrompt(cfg.Prompt, setup.gates, snap, forcedLedgerHandoff)
-	opened.session = fresh
-	opened.emit = nextEmit
-	return fresh, nextEmit, prompt, nil
-}
-
-func openFreshHandoffSession(
-	ctx context.Context,
-	cfg WorkSessionConfig,
-	setup *workPhaseSetup,
-) (runtime.Session, error) {
-	freshCfg := setup.sessionCfg
-	freshCfg.SessionID = ""
-	freshCfg.ResumeSessionID = ""
-	fresh, effectiveCfg, err := setup.retryExec.OpenWithRetry(ctx, cfg.Opener, freshCfg, "")
-	if err != nil {
-		return nil, fmt.Errorf("open fresh session after context handoff: %w", err)
-	}
-	namespace := effectiveHostToolNamespace(effectiveCfg.HostToolNamespace, setup.sessionCfg.HostToolNamespace)
-	if err := bindOpenedSessionGates(ctx, cfg.Opener, setup.gates, fresh, namespace); err != nil {
-		closeSessionBounded(fresh, 0, nil, "", 0, "")
-		return nil, fmt.Errorf("bind fresh session after context handoff: %w", err)
-	}
-	return fresh, nil
-}
-
-func buildWatermarkHandoffPrompt(
+// BuildWatermarkHandoffPrompt assembles the continuation prompt for a fresh session opened after
+// the context-watermark rotation. It is domain-neutral and safe for host phases to reuse.
+func BuildWatermarkHandoffPrompt(
 	initialPrompt string,
 	gates *GateController,
 	snap WorkspaceSnapshot,
@@ -529,7 +263,7 @@ func handoffFactsSection(gates *GateController, forcedLedgerHandoff bool) string
 		}
 		return "(no execution fact ledger recorded; inspect only targeted files as needed)"
 	}
-	if diary := strings.TrimSpace(FormatHandoffDiarySummary(gates.RecentDiaries())); diary != "" {
+	if diary := strings.TrimSpace(FormatHandoffDiarySummary(recentDiariesForPrompt(gates))); diary != "" {
 		return diary
 	}
 	if ledger := strings.TrimSpace(gates.FactLedgerSnapshot()); ledger != "" {
@@ -569,7 +303,7 @@ func handoffStatusSection(gates *GateController, snap WorkspaceSnapshot) string 
 	if gates != nil {
 		if pending := gates.PendingTurnInterjections(); len(pending) > 0 {
 			b.WriteString("\n\n")
-			b.WriteString(formatInterjectionsContext(pending))
+			b.WriteString(FormatInterjectionsContext(pending, gates.ToolNames().PauseForHuman))
 		}
 		gates.MarkRecoveryInterjectionsDelivered()
 	}
@@ -596,34 +330,6 @@ func buildBlindDenyFeedbackPrompt(reasons []string) string {
 	return b.String()
 }
 
-func effectiveWorkDiarySummary(gates *GateController, role, fallback string) string {
-	if gates != nil && gates.policy.SuppressDiarySummary {
-		return ""
-	}
-	if (gates != nil && gates.policy.IsReadOnlyRole(role)) || gates.isReadOnlyRole() {
-		return ""
-	}
-	if gates != nil {
-		if summary := gates.RecentDiarySummary(); summary != "" {
-			return summary
-		}
-	}
-	return strings.TrimSpace(fallback)
-}
-
-func workPhaseResult(holder *sessionHolder, setup *workPhaseSetup, outcome PhaseOutcome, err error) (WorkResult, error) {
-	result := WorkResult{
-		SessionID:      holder.sessionID(),
-		Diaries:        setup.gates.Diaries(),
-		QuotaRemaining: setup.quota.Snapshot(),
-	}
-	if err != nil {
-		return result, err
-	}
-	result.Outcome = outcome
-	return result, nil
-}
-
 // RunGenericPhase executes a domain-configured session lifecycle with generic gate enforcement,
 // quota tracking, retry policy, stall watchdog, and optional context-watermark handoff rotation.
 func RunGenericPhase(ctx context.Context, cfg GenericPhaseConfig) (GenericPhaseResult, error) {
@@ -640,37 +346,11 @@ func RunGenericPhase(ctx context.Context, cfg GenericPhaseConfig) (GenericPhaseR
 	}
 	opened, err := openGenericPhaseSession(ctx, cfg, setup, holder)
 	if err != nil {
-		return GenericPhaseResult{}, err
+		return genericPhaseResultSnapshot(setup, holder), err
 	}
 	defer func() { opened.closeCurrent(holder.current()) }()
-	loopParams := turnLoopParams{
-		Session:             opened.session,
-		RecoverSession:      opened.recover,
-		ReopenSession:       opened.reopen,
-		CloseSession:        opened.closeCurrent,
-		Gates:               setup.gates,
-		RetryExec:           setup.retryExec,
-		InitialPrompt:       cfg.Prompt,
-		MaxProtocolAttempts: opened.maxProtocol,
-		MaxTurns:            opened.maxTurns,
-		StallTimeout:        cfg.StallTimeout,
-		CheckInterval:       cfg.WatchdogCheckInterval,
-		OnEvent:             opened.emit,
-		AllowHumanPause:     false,
-		Policy:              cfg.Policy.Resolve(),
-		ProtocolReminder:    cfg.ProtocolReminder,
-		NativeTerminalTool:  cfg.NativeTerminalTool,
-	}
-	if cfg.BuildHandoffPrompt != nil {
-		loopParams.RotateForContextHandoff = func(rctx context.Context) (runtime.Session, func(runtime.Event), string, error) {
-			return rotateGenericSessionForContextHandoff(rctx, cfg, setup, opened, cfg.Prompt)
-		}
-	}
-	outcome, err := driveTurnLoop(ctx, loopParams)
-	result := GenericPhaseResult{
-		SessionID:      holder.sessionID(),
-		QuotaRemaining: setup.quota.Snapshot(),
-	}
+	outcome, err := driveTurnLoop(ctx, buildGenericTurnLoopParams(cfg, setup, opened))
+	result := genericPhaseResultSnapshot(setup, holder)
 	if err != nil {
 		return result, err
 	}
@@ -678,12 +358,72 @@ func RunGenericPhase(ctx context.Context, cfg GenericPhaseConfig) (GenericPhaseR
 	return result, nil
 }
 
+func genericPhaseResultSnapshot(setup *genericPhaseSetup, holder *sessionHolder) GenericPhaseResult {
+	return GenericPhaseResult{
+		SessionID:      holder.sessionID(),
+		Diaries:        setup.gates.Diaries(),
+		QuotaRemaining: setup.quota.Snapshot(),
+	}
+}
+
+func buildGenericTurnLoopParams(
+	cfg GenericPhaseConfig,
+	setup *genericPhaseSetup,
+	opened *openedPhaseSession,
+) turnLoopParams {
+	loopParams := turnLoopParams{
+		Session:                    opened.session,
+		RecoverSession:             opened.recover,
+		ReopenSession:              opened.reopen,
+		CloseSession:               opened.closeCurrent,
+		Gates:                      setup.gates,
+		RetryExec:                  setup.retryExec,
+		InitialPrompt:              cfg.Prompt,
+		MaxProtocolAttempts:        opened.maxProtocol,
+		MaxTurns:                   opened.maxTurns,
+		StallTimeout:               cfg.StallTimeout,
+		CheckInterval:              cfg.WatchdogCheckInterval,
+		OnEvent:                    opened.emit,
+		AllowHumanPause:            cfg.AllowHumanPause,
+		HasCustomTerminate:         setup.hasTerminate,
+		Policy:                     cfg.Policy.Resolve(),
+		PreTurnPrompt:              cfg.PreTurnPrompt,
+		OutputTruncationGuidance:   cfg.OutputTruncationGuidance,
+		ProtocolReminder:           cfg.ProtocolReminder,
+		NativeTerminalTool:         opened.terminalTool,
+		DiarySummaryInSystemPrompt: opened.diarySummaryInSystemPrompt,
+		SuppressDiarySummary:       diarySummarySuppressed(cfg, setup.gates),
+		InterjectionPolicy:         resolveInterjectionPolicy(cfg),
+		BuildContinuationPrompt:    cfg.BuildContinuationPrompt,
+	}
+	if cfg.BuildHandoffPromptWithContext != nil || cfg.BuildHandoffPrompt != nil {
+		loopParams.RotateForContextHandoff = func(rctx context.Context) (runtime.Session, func(runtime.Event), string, error) {
+			return rotateGenericSessionForContextHandoff(rctx, cfg, setup, opened, cfg.Prompt)
+		}
+	}
+	return loopParams
+}
+
+// resolveInterjectionPolicy keeps review-only sessions (for example read-only audits) free of the
+// confirmation gate and scoped to their own guidance without requiring domain-specific config.
+func resolveInterjectionPolicy(cfg GenericPhaseConfig) InterjectionPolicy {
+	policy := cfg.InterjectionPolicy
+	if cfg.Policy.ReviewOnly {
+		policy.SuppressWaitForConfirmation = true
+		if strings.TrimSpace(policy.ScopeGuidance) == "" {
+			policy.ScopeGuidance = cfg.Policy.ReviewOnlyBoardGuidance
+		}
+	}
+	return policy
+}
+
 type genericPhaseSetup struct {
-	quota      *QuotaTracker
-	gates      *GateController
-	retryExec  *RetryExecutor
-	sessionCfg runtime.SessionConfig
-	relay      *eventRelay
+	quota        *QuotaTracker
+	gates        *GateController
+	retryExec    *RetryExecutor
+	sessionCfg   runtime.SessionConfig
+	hasTerminate bool
+	relay        *eventRelay
 }
 
 func prepareGenericPhase(cfg GenericPhaseConfig, holder *sessionHolder) (*genericPhaseSetup, error) {
@@ -691,48 +431,99 @@ func prepareGenericPhase(cfg GenericPhaseConfig, holder *sessionHolder) (*generi
 	if err != nil {
 		return nil, err
 	}
+	gatePolicy := cfg.Policy
+	if diarySummarySuppressed(cfg, nil) {
+		gatePolicy.SuppressDiarySummary = true
+	}
+	initialRecentDiaries := cfg.InitialRecentDiaries
+	if gatePolicy.SuppressDiarySummary || gatePolicy.IsReadOnlyRole(cfg.SessionRole) || cfg.ReadOnlyCheckpointRole {
+		initialRecentDiaries = nil
+	}
 	relay := &eventRelay{}
-	gateCfg := GateControllerConfig{
-		Hooks:                  cfg.Hooks,
-		Quota:                  quota,
-		Now:                    cfg.Now,
-		OnEvent:                relay.forward,
-		Policy:                 cfg.Policy,
-		SuppressHumanBoardGate: cfg.SuppressHumanBoardGate,
-		SessionRole:            cfg.SessionRole,
-		WorkspaceProbe:         cfg.WorkspaceProbe,
-		Scrub:                  cfg.Scrub,
-		MaxNonHostToolCalls:    cfg.MaxNonHostToolCalls,
-	}
-	if cfg.ReadOnly {
-		gateCfg.PermissionMode = readOnlyPermissionMode
-		gateCfg.ReadOnlyExecMode = cfg.ReadOnlyExecMode
-	}
+	gateCfg := genericGateControllerConfig(cfg, quota, relay, gatePolicy, initialRecentDiaries)
 	gates := NewGateController(gateCfg)
 	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
 	if err != nil {
 		return nil, err
 	}
+	lockedPhaseEnabled := cfg.Policy.LockedPhaseEnabled() || cfg.LockedPhasePolicy != nil
+	var customSpecs []runtime.HostToolSpec
+	var customHandlers map[string]runtime.ToolHandler
+	var hasTerminate bool
+	if !lockedPhaseEnabled {
+		hasTerminate, customSpecs, customHandlers, err = buildCustomAndMCPTools(
+			gates, cfg.ToolExecutor, cfg.ToolBindings, cfg.MCPResources, cfg.ToolCallQuota, cfg.WritablePaths, holder.readMCP,
+		)
+		if err != nil {
+			return nil, err
+		}
+	}
 	var protoSpecs []runtime.HostToolSpec
 	var protoHandlers map[string]runtime.ToolHandler
-	if cfg.BuildProtocolTools != nil {
+	if cfg.BuildProtocolToolsWithContext != nil {
+		protoSpecs, protoHandlers = cfg.BuildProtocolToolsWithContext(gates, ProtocolToolsContext{HasCustomTerminate: hasTerminate})
+	} else if cfg.BuildProtocolTools != nil {
 		protoSpecs, protoHandlers = cfg.BuildProtocolTools(gates)
 	}
 	var sessionCfg runtime.SessionConfig
-	if cfg.Policy.LockedPhaseEnabled() {
+	if lockedPhaseEnabled {
 		sessionCfg = assembleLockedPhaseSessionConfig(cfg.BaseSession, gates, protoSpecs, protoHandlers)
 	} else {
-		_, customSpecs, customHandlers, toolErr := buildCustomAndMCPTools(
-			gates, cfg.ToolExecutor, cfg.ToolBindings, cfg.MCPResources, cfg.ToolCallQuota, nil, holder.readMCP,
-		)
-		if toolErr != nil {
-			return nil, toolErr
-		}
 		sessionCfg = assembleSessionConfig(cfg.BaseSession, gates, protoSpecs, protoHandlers, customSpecs, customHandlers)
 	}
 	return &genericPhaseSetup{
-		quota: quota, gates: gates, retryExec: retryExec, sessionCfg: sessionCfg, relay: relay,
+		quota: quota, gates: gates, retryExec: retryExec, sessionCfg: sessionCfg,
+		hasTerminate: hasTerminate, relay: relay,
 	}, nil
+}
+
+func genericGateControllerConfig(
+	cfg GenericPhaseConfig,
+	quota *QuotaTracker,
+	relay *eventRelay,
+	gatePolicy SessionPolicy,
+	initialRecentDiaries []TimelineCheckpoint,
+) GateControllerConfig {
+	gateCfg := GateControllerConfig{
+		Hooks:                           cfg.Hooks,
+		Quota:                           quota,
+		CheckpointEveryRounds:           cfg.CheckpointEveryRounds,
+		CheckpointToolCalls:             cfg.CheckpointToolCalls,
+		CheckpointInterval:              cfg.CheckpointInterval,
+		NoChangeCheckpointSoftThreshold: cfg.NoChangeCheckpointSoftThreshold,
+		NoChangeCheckpointHardThreshold: cfg.NoChangeCheckpointHardThreshold,
+		Now:                             cfg.Now,
+		WritablePaths:                   cfg.WritablePaths,
+		OnEvent:                         relay.forward,
+		Policy:                          gatePolicy,
+		ToolNames:                       cfg.ToolNames,
+		HandoffPolicy:                   cfg.HandoffPolicy,
+		LockedPhasePolicy:               cfg.LockedPhasePolicy,
+		ReadOnlyCheckpointRole:          cfg.ReadOnlyCheckpointRole,
+		ReadOnlyBudgetExempt:            cfg.ReadOnlyBudgetExempt,
+		ExemptProtocolTools:             cfg.ExemptProtocolTools,
+		ForbiddenControlDirs:            cfg.ForbiddenControlDirs,
+		NoChangeGuidanceNote:            cfg.NoChangeGuidanceNote,
+		SuppressHumanBoardGate:          cfg.SuppressHumanBoardGate,
+		SessionRole:                     cfg.SessionRole,
+		WorkspaceProbe:                  cfg.WorkspaceProbe,
+		Scrub:                           cfg.Scrub,
+		MaxNonHostToolCalls:             cfg.MaxNonHostToolCalls,
+		ReadOnlyCallCap:                 cfg.ReadOnlyCallCap,
+		PostCommitStallSoftThreshold:    cfg.PostCommitStallSoftThreshold,
+		PostCommitStallHardThreshold:    cfg.PostCommitStallHardThreshold,
+		InitialRecentDiaries:            initialRecentDiaries,
+		InitialUnrepliedHumanCount:      cfg.InitialUnrepliedHumanCount,
+		BoardHooks:                      cfg.BoardHooks,
+		PauseRequested:                  cfg.PauseRequested,
+	}
+	if cfg.ReadOnly {
+		gateCfg.PermissionMode = readOnlyPermissionMode
+		gateCfg.ReadOnlyExecMode = cfg.ReadOnlyExecMode
+	} else {
+		gateCfg.PermissionMode = cfg.BaseSession.PermissionMode
+	}
+	return gateCfg
 }
 
 func openGenericPhaseSession(
@@ -741,7 +532,9 @@ func openGenericPhaseSession(
 	setup *genericPhaseSetup,
 	holder *sessionHolder,
 ) (*openedPhaseSession, error) {
-	sess, effectiveCfg, err := setup.retryExec.OpenWithRetry(ctx, cfg.Opener, setup.sessionCfg, "")
+	resolveDiarySummary := func() string { return resolveGenericDiarySummary(cfg, setup.gates) }
+	initialDiarySummary := resolveDiarySummary()
+	sess, effectiveCfg, err := setup.retryExec.OpenWithRetry(ctx, cfg.Opener, setup.sessionCfg, initialDiarySummary)
 	if err != nil {
 		return nil, err
 	}
@@ -750,27 +543,31 @@ func openGenericPhaseSession(
 		closeSessionBounded(sess, cfg.SessionCloseTimeout, nil, cfg.SessionRole, cfg.Round, cfg.Model)
 		return nil, err
 	}
+	diaryInSystemPrompt := initialDiarySummary != "" && strings.Contains(effectiveCfg.SystemPrompt, initialDiarySummary)
 	holder.set(sess)
-	notifySessionOpened(ctx, cfg.Opener, cfg.OnSessionOpened, sess.ID())
 	emit := newPhaseSessionEmitter(
 		cfg.OnEvent, setup.gates, setup.gates.SessionGeneration(),
-		cfg.SessionRole, cfg.Round, holder, cfg.Model,
+		cfg.SessionRole, cfg.Round, holder, cfg.Model, cfg.EnablePassiveCompactionRecovery,
 	)
 	setup.relay.set(emit)
+	if cfg.SeedWorkspaceBaseline {
+		setup.gates.SeedWorkspaceBaseline(ctx)
+	}
+	notifySessionOpened(ctx, cfg.Opener, cfg.OnSessionOpened, sess.ID())
 	relayEmit := setup.relay.forward
 	closeCurrent := func(current runtime.Session) {
 		closeSessionBounded(current, cfg.SessionCloseTimeout, relayEmit, cfg.SessionRole, cfg.Round, cfg.Model)
 	}
 	var recoverSession func(context.Context, runtime.Session, error, int) (runtime.Session, bool, error)
 	if cfg.EnableRecovery {
-		recovery := newSessionRecovery(
-			cfg.Opener, setup.sessionCfg, "", setup.retryExec, setup.gates,
-			strings.TrimSpace(cfg.BaseSession.ResumeSessionID) != "", relayEmit, cfg.OnSessionOpened,
-		)
 		recoveryRole := strings.TrimSpace(cfg.RecoveryRole)
 		if recoveryRole == "" {
 			recoveryRole = cfg.SessionRole
 		}
+		recovery := newSessionRecovery(
+			cfg.Opener, setup.sessionCfg, resolveDiarySummary, setup.retryExec, setup.gates,
+			strings.TrimSpace(cfg.BaseSession.ResumeSessionID) != "", relayEmit, cfg.OnSessionOpened,
+		)
 		recovery.sessionRole = recoveryRole
 		recoverSession = func(rctx context.Context, current runtime.Session, cause error, completedTurns int) (runtime.Session, bool, error) {
 			fresh, recovered, recoverErr := recovery.recover(rctx, current, cause, completedTurns, closeCurrent)
@@ -791,12 +588,31 @@ func openGenericPhaseSession(
 		holder.set(next)
 		return nil
 	}
-	reopenSession := newSessionReopener(setup.retryExec, cfg.Opener, setup.sessionCfg, "", cfg.OnSessionOpened, setActive)
+	reopenSession := newSessionReopenerWithSummary(
+		setup.retryExec, cfg.Opener, setup.sessionCfg,
+		resolveDiarySummary,
+		cfg.OnSessionOpened, setActive,
+	)
 	maxProto, maxTurns := resolvePhaseTurnLimits(cfg.MaxProtocolAttempts, cfg.MaxTurns)
+	terminalTool := cfg.NativeTerminalTool
+	if setup.hasTerminate {
+		terminalTool = customTerminateToolName(cfg.ToolBindings, setup.gates.ToolNames().Complete)
+	}
 	return &openedPhaseSession{
 		session: sess, emit: emit, closeCurrent: closeCurrent, recover: recoverSession,
 		reopen: reopenSession, holder: holder, maxProtocol: maxProto, maxTurns: maxTurns,
+		terminalTool: terminalTool, diarySummaryInSystemPrompt: diaryInSystemPrompt,
 	}, nil
+}
+
+func resolveGenericDiarySummary(cfg GenericPhaseConfig, gates *GateController) string {
+	if diarySummarySuppressed(cfg, gates) {
+		return ""
+	}
+	if cfg.BuildDiarySummary != nil {
+		return cfg.BuildDiarySummary(gates, cfg.SessionRole, cfg.DiarySummary)
+	}
+	return effectiveDiarySummary(gates, cfg.SessionRole, cfg.DiarySummary)
 }
 
 func rotateGenericSessionForContextHandoff(
@@ -814,7 +630,7 @@ func rotateGenericSessionForContextHandoff(
 	setup.gates.AdvanceGeneration()
 	nextEmit := newPhaseSessionEmitter(
 		cfg.OnEvent, setup.gates, setup.gates.SessionGeneration(),
-		cfg.SessionRole, cfg.Round, opened.holder, cfg.Model,
+		cfg.SessionRole, cfg.Round, opened.holder, cfg.Model, cfg.EnablePassiveCompactionRecovery,
 	)
 	setup.relay.set(nextEmit)
 	freshCfg := setup.sessionCfg
@@ -831,7 +647,12 @@ func rotateGenericSessionForContextHandoff(
 	}
 	opened.holder.set(fresh)
 	notifySessionOpened(ctx, cfg.Opener, cfg.OnSessionOpened, fresh.ID())
-	prompt := cfg.BuildHandoffPrompt(setup.gates, initialPrompt, forcedLedgerHandoff)
+	var prompt string
+	if cfg.BuildHandoffPromptWithContext != nil {
+		prompt = cfg.BuildHandoffPromptWithContext(ctx, setup.gates, forcedLedgerHandoff)
+	} else {
+		prompt = cfg.BuildHandoffPrompt(setup.gates, initialPrompt, forcedLedgerHandoff)
+	}
 	if scrub := setup.gates.scrub; scrub != nil {
 		prompt = scrub(prompt)
 	}
@@ -856,14 +677,26 @@ type turnLoopParams struct {
 	AllowHumanPause     bool
 	HasCustomTerminate  bool
 	Policy              SessionPolicy
-	ProtocolReminder    string
+	InterjectionPolicy  InterjectionPolicy
+	// PreTurnPrompt optionally transforms each turn prompt before it is sent.
+	PreTurnPrompt func(gates *GateController, prompt string) string
+	// OutputTruncationGuidance overrides the continuation guidance after a per-turn
+	// output token truncation.
+	OutputTruncationGuidance string
+	ProtocolReminder         string
 	// DiarySummaryInSystemPrompt records that the first opened session already received the recent
 	// diary summary in its SystemPrompt (SESSION_NOT_FOUND fallback), so the first turn must not
 	// append it again.
 	DiarySummaryInSystemPrompt bool
+	// SuppressDiarySummary withholds recent checkpoint diaries and fallback summaries from every
+	// turn prompt, including read-only and explicitly suppressed phases.
+	SuppressDiarySummary bool
 	// NativeTerminalTool names the phase's native terminal tool so the
 	// pseudo-XML corrective nudge can point at the real call.
 	NativeTerminalTool string
+	// BuildContinuationPrompt builds the generic continuation prompt after a turn that did not
+	// finish the phase. When nil, a domain-neutral default is used.
+	BuildContinuationPrompt func(gates *GateController, acc TurnAccounting, hasCustomTerminate bool) string
 	// RotateForContextHandoff is set by Work phases to perform the serialized
 	// CloseSession -> AdvanceGeneration -> WorkspaceProbe -> OpenFreshSession handoff.
 	RotateForContextHandoff func(ctx context.Context) (runtime.Session, func(runtime.Event), string, error)
@@ -1057,13 +890,16 @@ func outputTruncationContinuationPrompt(p turnLoopParams, consecutive int, cause
 	prompt = appendOutputTruncationGateReminders(prompt, p.Gates)
 	if p.Gates != nil {
 		if deferred := p.Gates.DrainDeferredInterjections(); len(deferred) > 0 {
-			prompt = mergePreTurnInterjections(prompt, deferred, p.Gates.MustPauseForHuman(), p.Policy)
+			prompt = mergePreTurnInterjections(prompt, deferred, p.Gates.MustPauseForHuman(), p.InterjectionPolicy, p.Gates.ToolNames())
 		}
 	}
 	return prompt
 }
 
 func outputTruncationPhaseGuidance(p turnLoopParams) string {
+	if p.OutputTruncationGuidance != "" {
+		return p.OutputTruncationGuidance
+	}
 	switch {
 	case (p.Gates != nil && p.Gates.LockedPhaseActive()) || p.ProtocolReminder != "":
 		tool := p.NativeTerminalTool
@@ -1083,13 +919,13 @@ func appendOutputTruncationGateReminders(prompt string, gates *GateController) s
 		return prompt
 	}
 	if gates.PauseRequested() {
-		prompt = appendPromptSection(prompt, pauseReminderPrompt)
+		prompt = appendPromptSection(prompt, pauseReminderPrompt(gates.ToolNames()))
 	}
 	if gates.CheckpointPending() {
-		prompt = appendPromptSection(prompt, checkpointReminderPrompt())
+		prompt = appendPromptSection(prompt, checkpointReminderPrompt(gates.ToolNames()))
 	}
 	if gates.MustPauseForHuman() {
-		prompt = appendPromptSection(prompt, humanPauseReminderPrompt())
+		prompt = appendPromptSection(prompt, humanPauseReminderPrompt(gates.ToolNames()))
 	}
 	return prompt
 }
@@ -1102,10 +938,10 @@ func rebuildPromptAfterTurnZeroTruncation(p turnLoopParams, initialTaskPrompt st
 		return prompt
 	}
 	if p.Gates.PauseRequested() {
-		prompt = appendPromptSection(prompt, pauseReminderPrompt)
+		prompt = appendPromptSection(prompt, pauseReminderPrompt(p.Gates.ToolNames()))
 	}
 	if p.Gates.MustPauseForHuman() {
-		prompt = appendPromptSection(prompt, humanPauseReminderPrompt())
+		prompt = appendPromptSection(prompt, humanPauseReminderPrompt(p.Gates.ToolNames()))
 	}
 	return prompt
 }
@@ -1164,9 +1000,7 @@ func handleTurnPreemption(
 		}
 		p.Session = fresh
 		p.OnEvent = freshEmit
-		if p.Gates.RetainHandoffPromptOnRetry() {
-			p.seedPrompt = prompt
-		}
+		p.seedPrompt = prompt
 		return true, prompt, nil
 	case TurnPreemptBlindGateDeny:
 		reasons := p.Gates.DrainBlindDenyReasons()
@@ -1192,15 +1026,15 @@ func firstTurnPrompt(ctx context.Context, p turnLoopParams) (string, string, err
 	}
 	initialTaskPrompt := p.InitialPrompt
 	if len(drained) > 0 {
-		initialTaskPrompt = mergePreTurnInterjections(p.InitialPrompt, drained, p.Gates.MustPauseForHuman(), p.Policy)
+		initialTaskPrompt = mergePreTurnInterjections(p.InitialPrompt, drained, p.Gates.MustPauseForHuman(), p.InterjectionPolicy, p.Gates.ToolNames())
 	}
 	prompt := initialTaskPrompt
 	// A pause requested before the first turn still needs the task prompt, so the reminder is
 	// appended instead of replacing it.
 	if p.Gates.PauseRequested() {
-		prompt = appendPromptSection(prompt, pauseReminderPrompt)
+		prompt = appendPromptSection(prompt, pauseReminderPrompt(p.Gates.ToolNames()))
 	}
-	if !p.Policy.SuppressDiarySummary && !p.DiarySummaryInSystemPrompt {
+	if !p.diarySummarySuppressed() && !p.DiarySummaryInSystemPrompt {
 		prompt = appendGateRecentDiarySummary(prompt, p.Gates)
 	}
 	return prompt, initialTaskPrompt, nil
@@ -1219,10 +1053,10 @@ func nextTurnPromptAfterResult(
 	// A turn that printed pseudo tool-call syntax without a native call gets a targeted correction
 	// while still consuming a protocol attempt.
 	if pseudoTrigger != pseudoToolCallNone && acc.BusinessToolCalls == 0 && acc.CheckpointCalls == 0 {
-		nextPrompt = pseudoToolCallNudgePrompt(pseudoTrigger, p.NativeTerminalTool)
+		nextPrompt = pseudoToolCallNudgePrompt(pseudoTrigger, p.NativeTerminalTool, p.Gates.ToolNames())
 	}
 	if len(acc.DeferredInterjections) > 0 {
-		nextPrompt = mergePreTurnInterjections(nextPrompt, acc.DeferredInterjections, p.Gates.MustPauseForHuman(), p.Policy)
+		nextPrompt = mergePreTurnInterjections(nextPrompt, acc.DeferredInterjections, p.Gates.MustPauseForHuman(), p.InterjectionPolicy, p.Gates.ToolNames())
 	}
 	return nextPrompt, attempts, nil
 }
@@ -1239,13 +1073,13 @@ func continuationPromptForGateState(
 		if before.pauseRequested {
 			protocolAttempts++
 		}
-		return pauseReminderPrompt, protocolAttempts
+		return pauseReminderPrompt(p.Gates.ToolNames()), protocolAttempts
 	case p.Gates.CheckpointPending():
 		if before.checkpointPending && acc.CheckpointCalls == 0 {
 			protocolAttempts++
 		}
-		prompt := checkpointReminderPrompt()
-		if !p.Policy.SuppressDiarySummary {
+		prompt := checkpointReminderPrompt(p.Gates.ToolNames())
+		if !p.diarySummarySuppressed() {
 			prompt = appendGateRecentDiarySummary(prompt, p.Gates)
 		}
 		return prompt, protocolAttempts
@@ -1253,7 +1087,7 @@ func continuationPromptForGateState(
 		if before.mustPause && acc.BusinessToolCalls == 0 && acc.CheckpointCalls == 0 {
 			protocolAttempts++
 		}
-		return humanPauseReminderPrompt(), protocolAttempts
+		return humanPauseReminderPrompt(p.Gates.ToolNames()), protocolAttempts
 	default:
 		if acc.RejectedHandoffs > 0 || (acc.BusinessToolCalls == 0 && acc.CheckpointCalls == 0) {
 			protocolAttempts++
@@ -1266,11 +1100,32 @@ func defaultContinuationPromptForTurn(p turnLoopParams, acc TurnAccounting) stri
 	if p.ProtocolReminder != "" {
 		return p.ProtocolReminder
 	}
-	prompt := workContinuationPrompt(p.HasCustomTerminate, acc.RejectedHandoffs > 0)
-	if p.Policy.SuppressDiarySummary {
+	var prompt string
+	if p.BuildContinuationPrompt != nil {
+		prompt = p.BuildContinuationPrompt(p.Gates, acc, p.HasCustomTerminate)
+	} else {
+		prompt = genericContinuationPrompt(p.HasCustomTerminate, acc.RejectedHandoffs > 0)
+	}
+	if p.diarySummarySuppressed() {
 		return prompt
 	}
 	return appendGateRecentDiarySummary(prompt, p.Gates)
+}
+
+func (p turnLoopParams) diarySummarySuppressed() bool {
+	return p.SuppressDiarySummary || p.Policy.SuppressDiarySummary ||
+		(p.Gates != nil && p.Gates.IsReadOnlyCheckpointRole())
+}
+
+func genericContinuationPrompt(hasCustomTerminate, rejectedHandoff bool) string {
+	completeTool := "the terminal tool"
+	if hasCustomTerminate {
+		completeTool = "your configured terminate tool"
+	}
+	if rejectedHandoff {
+		return fmt.Sprintf("Your previous handoff attempt was rejected. Resolve all reported issues and call %s to finish.", completeTool)
+	}
+	return fmt.Sprintf("Continue working on the task. When all work is verified and ready, call %s to finish.", completeTool)
 }
 
 func assembleLockedPhaseSessionConfig(
@@ -1346,10 +1201,11 @@ func newPhaseSessionEmitter(
 	round int,
 	holder *sessionHolder,
 	model string,
+	enablePassiveCompaction bool,
 ) func(runtime.Event) {
 	return func(ev runtime.Event) {
-		if gates != nil {
-			gates.ObserveSessionEvent(gen, ev)
+		if gates != nil && gates.ObserveSessionEvent(gen, ev) && enablePassiveCompaction {
+			gates.EnqueueCompactionRecoverySnapshot()
 		}
 		if stamped := stampSessionEvent(onEvent, role, round, holder.sessionID(), model); stamped != nil {
 			stamped(ev)
@@ -1460,6 +1316,9 @@ func turnPromptWithHandoffGuidance(p *turnLoopParams, nextPrompt string) string 
 	if p.seedPrompt != "" {
 		return p.seedPrompt
 	}
+	if p.PreTurnPrompt != nil {
+		return p.PreTurnPrompt(p.Gates, nextPrompt)
+	}
 	if p.Gates == nil {
 		return nextPrompt
 	}
@@ -1484,24 +1343,6 @@ func turnEventObserver(turnText *strings.Builder, emitter func(runtime.Event)) f
 			emitter(ev)
 		}
 	}
-}
-
-// newSessionReopener reopens a dead harness session through the phase Opener. The latest session ID
-// is passed as ResumeSessionID; a changed ID updates the caller's active pointer and reports
-// OnSessionOpened.
-func newSessionReopener(
-	retryExec *RetryExecutor,
-	opener runtime.Opener,
-	base runtime.SessionConfig,
-	diarySummary string,
-	onSessionOpened func(sessionID string, caps runtime.Capabilities),
-	setActive func(runtime.Session) error,
-) func(ctx context.Context, resumeSessionID string) (runtime.Session, error) {
-	return newSessionReopenerWithSummary(
-		retryExec, opener, base,
-		func() string { return diarySummary },
-		onSessionOpened, setActive,
-	)
 }
 
 func newSessionReopenerWithSummary(
@@ -1664,7 +1505,7 @@ func assembleSessionConfig(
 	return cfg
 }
 
-func customTerminateToolName(bindings []toolruntime.ToolBinding) string {
+func customTerminateToolName(bindings []toolruntime.ToolBinding, fallback string) string {
 	for _, b := range bindings {
 		if b.Terminate {
 			if name := b.EffectiveName(); name != "" {
@@ -1672,17 +1513,7 @@ func customTerminateToolName(bindings []toolruntime.ToolBinding) string {
 			}
 		}
 	}
-	return ToolSofaCompleteWork
-}
-
-func collectAgentEscalatedFallbacks(fallbacks []nibspec.FallbackConfig) []string {
-	var names []string
-	for _, fb := range fallbacks {
-		if slices.Contains(fb.On, "agent_escalated") {
-			names = append(names, fb.Name)
-		}
-	}
-	return names
+	return protocolToolNameOrDefault(fallback, DefaultProtocolToolNames().Complete)
 }
 
 // mergePreTurnInterjections appends every drained board message to the scheduled prompt and
@@ -1693,8 +1524,10 @@ func mergePreTurnInterjections(
 	initialPrompt string,
 	items []HumanInterjection,
 	waitForConfirmation bool,
-	policy SessionPolicy,
+	policy InterjectionPolicy,
+	names ProtocolToolNames,
 ) string {
+	names = names.WithDefaults()
 	header := "## Latest Human Board Messages"
 	for _, item := range items {
 		if item.Source.EffectiveKind() == CallerKindMCP {
@@ -1713,21 +1546,21 @@ func mergePreTurnInterjections(
 			fmt.Fprintf(&b, "(%s) ", item.ID)
 		}
 		b.WriteString(FormatInterjectionForLLM(item))
-		if item.WaitForConfirmation && !policy.ReviewOnly {
-			b.WriteString(" [WAIT_FOR_CONFIRMATION: answer the human and call sofa_pause_for_human]")
+		if item.WaitForConfirmation && !policy.SuppressWaitForConfirmation {
+			b.WriteString(" [WAIT_FOR_CONFIRMATION: answer the human and call " + names.PauseForHuman + "]")
 		}
 		b.WriteString("\n")
 	}
 	switch {
-	case policy.ReviewOnly:
-		if strings.TrimSpace(policy.ReviewOnlyBoardGuidance) != "" {
+	case policy.SuppressWaitForConfirmation:
+		if strings.TrimSpace(policy.ScopeGuidance) != "" {
 			b.WriteString("\n")
-			b.WriteString(policy.ReviewOnlyBoardGuidance)
+			b.WriteString(policy.ScopeGuidance)
 		}
 	case waitForConfirmation:
-		b.WriteString("\nConfirmation is required: answer the human using read-only inspection only and then call sofa_pause_for_human. Do not modify files or complete work yet.")
+		b.WriteString("\nConfirmation is required: answer the human using read-only inspection only and then call " + names.PauseForHuman + ". Do not modify files or complete work yet.")
 	default:
-		b.WriteString("\nRespond to each message with sofa_post_message before completing work.")
+		b.WriteString("\nRespond to each message with " + names.PostMessage + " before completing work.")
 	}
 	return b.String()
 }
@@ -1735,10 +1568,13 @@ func mergePreTurnInterjections(
 // pauseReminderPrompt is the single instruction repeated while the controller waits for the pause
 // hand-off. It forbids every other tool so the Agent cannot keep editing the workspace with tools the
 // pause gate would deny anyway.
-const pauseReminderPrompt = "The run controller has requested a pause. Do not call any other tool. " +
-	"Call " + ToolSofaPause + " now with a structured diary entry (completed and next_steps) so your progress " +
-	"is saved and control returns to the controller. If you have not started yet, pass an empty completed " +
-	"array and describe your planned first steps in next_steps."
+func pauseReminderPrompt(names ProtocolToolNames) string {
+	names = names.WithDefaults()
+	return "The run controller has requested a pause. Do not call any other tool. " +
+		"Call " + names.Pause + " now with a structured diary entry (completed and next_steps) so your progress " +
+		"is saved and control returns to the controller. If you have not started yet, pass an empty completed " +
+		"array and describe your planned first steps in next_steps."
+}
 
 // appendPromptSection appends a protocol instruction to a prompt without dropping the original task.
 func appendPromptSection(prompt, section string) string {
@@ -1751,21 +1587,55 @@ func appendPromptSection(prompt, section string) string {
 	return prompt + "\n\n" + section
 }
 
-func checkpointReminderPrompt() string {
-	return "A periodic checkpoint is required before any further tool calls. Call sofa_checkpoint with a structured diary entry (completed, next_steps, and relevant evidence) now."
+func checkpointReminderPrompt(names ProtocolToolNames) string {
+	names = names.WithDefaults()
+	return "A periodic checkpoint is required before any further tool calls. Call " + names.Checkpoint + " with a structured diary entry (completed, next_steps, and relevant evidence) now."
 }
 
-func humanPauseReminderPrompt() string {
-	return "Human confirmation is required before proceeding. Provide your answer to the operator and call sofa_pause_for_human with a clear reason."
+func humanPauseReminderPrompt(names ProtocolToolNames) string {
+	names = names.WithDefaults()
+	return "Human confirmation is required before proceeding. Provide your answer to the operator and call " + names.PauseForHuman + " with a clear reason."
 }
 
-func workContinuationPrompt(hasCustomTerminate, rejectedHandoff bool) string {
-	completeTool := ToolSofaCompleteWork
-	if hasCustomTerminate {
-		completeTool = "your configured terminate tool"
+// effectiveDiarySummary resolves the recent-diary summary injected into prompts and recovery
+// handoffs. Read-only roles and suppressed sessions never receive a fallback summary.
+func effectiveDiarySummary(gates *GateController, role, fallback string) string {
+	if gates != nil && gates.IsReadOnlyCheckpointRole() {
+		return ""
 	}
-	if rejectedHandoff {
-		return fmt.Sprintf("Your previous handoff attempt was rejected. Resolve all reported issues and call %s (or sofa_request_decision / sofa_pause_for_human / sofa_escalate if applicable).", completeTool)
+	if gates != nil {
+		if summary := gates.RecentDiarySummary(); summary != "" {
+			return summary
+		}
 	}
-	return fmt.Sprintf("Continue working on the task. When all work is verified and ready, call %s (or sofa_request_decision / sofa_pause_for_human if human input is required).", completeTool)
+	return strings.TrimSpace(fallback)
+}
+
+// diarySummarySuppressed reports whether a generic phase must withhold recent checkpoint diaries
+// and fallback diary summaries. Read-only phases and explicitly suppressed phases are both covered.
+func diarySummarySuppressed(cfg GenericPhaseConfig, gates *GateController) bool {
+	if cfg.ReadOnly || cfg.ReadOnlyCheckpointRole || cfg.Policy.SuppressDiarySummary || cfg.Policy.IsReadOnlyRole(cfg.SessionRole) ||
+		IsExemptSession(cfg.BaseSession.PermissionMode, cfg.ReadOnlyBudgetExempt) {
+		return true
+	}
+	return diarySummarySuppressedRole(gates, cfg.SessionRole)
+}
+
+// diarySummarySuppressedRole is the single suppression predicate shared by prompt construction,
+// diary seeding, recovery handoffs, and effectiveDiarySummary.
+func diarySummarySuppressedRole(gates *GateController, role string) bool {
+	if gates == nil {
+		return false
+	}
+	return gates.policy.SuppressDiarySummary ||
+		gates.IsReadOnlyCheckpointRole() ||
+		gates.policy.IsReadOnlyRole(role) ||
+		IsExemptSession(gates.permissionMode, gates.readOnlyBudgetExempt)
+}
+
+func recentDiariesForPrompt(gates *GateController) []CheckpointDiary {
+	if diarySummarySuppressedRole(gates, "") {
+		return nil
+	}
+	return gates.RecentDiaries()
 }

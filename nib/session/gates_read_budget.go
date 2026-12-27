@@ -150,7 +150,7 @@ func (g *GateController) preToolReadGuardLocked(
 	if deny := g.readOnlyPreToolDenyLocked(input, existingReservation, additionalCtx); deny != nil {
 		return false, deny
 	}
-	if existingReservation || g.isExemptProtocolTool(input.ToolName) {
+	if existingReservation || g.isExemptProtocolToolLocked(input.ToolName) {
 		return false, nil
 	}
 	readKey, isPureRead := BuildCanonicalReadKey(
@@ -188,7 +188,10 @@ func (g *GateController) preToolReadDenyLocked(reason, additionalCtx string) *ru
 }
 
 func (g *GateController) preToolLockedPhaseDenial() runtime.PreToolUseOutput {
-	return g.denyPreToolUse(g.lockedPhaseDenyReason(), "")
+	g.mu.Lock()
+	reason := g.lockedPhaseToolLockDenialReasonLocked()
+	g.mu.Unlock()
+	return g.denyPreToolUse(reason, "")
 }
 
 // PostToolUseContext releases post-tool reservations, settles the read-only budget against a
@@ -438,7 +441,7 @@ func (g *GateController) settleNonHostReadBudgetLocked(
 	sampled sampledWorkspaceSnapshot,
 	provisional bool,
 ) (string, string, *provisionalVerifierRefill, *pendingFactRead, uint64) {
-	isProtocol := g.isExemptProtocolTool(input.ToolName)
+	isProtocol := g.isExemptProtocolToolLocked(input.ToolName)
 	digest, obsolete := g.resolveWorkspaceSnapshotLocked(sampled)
 	if obsolete {
 		return "", "", nil, nil, 0
@@ -535,7 +538,7 @@ func (g *GateController) recordFactActionLocked(
 	meta inFlightReadRecord,
 	provisional bool,
 ) uint64 {
-	if g.isExemptProtocolTool(input.ToolName) || g.factLedger == nil {
+	if g.isExemptProtocolToolLocked(input.ToolName) || g.factLedger == nil {
 		return 0
 	}
 	commandPreview := meta.commandPreview
@@ -582,7 +585,7 @@ func (b *CappedReadOnlyBucket) settleTracked(
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.ensureDefaultsLocked()
-	if isProtocol || b.policy.IsReadBudgetExemptRole(b.sessionRole, b.permissionMode) {
+	if isProtocol || b.isExemptSessionLocked() {
 		return "", nil
 	}
 	if b.applyDigestMutationLocked(newDigest) {
@@ -661,7 +664,8 @@ func (g *GateController) hostToolReadGuardLocked(
 	interjectionCtx string,
 ) *runtime.ToolOutput {
 	cat, ok := hostToolReadCategory(kind)
-	if !ok {
+	protocolExempt := g.isExemptProtocolHostToolLocked(toolName, kind)
+	if !ok || protocolExempt {
 		return nil
 	}
 	readKey, isPureRead := BuildCanonicalReadKey(cat, toolName, argsJSON, "")
@@ -672,7 +676,7 @@ func (g *GateController) hostToolReadGuardLocked(
 		}
 	}
 	if g.readBucket != nil {
-		if allow, reason, _ := g.readBucket.Admit(cat, toolName, ""); !allow {
+		if allow, reason, _ := g.readBucket.AdmitHostTool(cat, toolName, "", protocolExempt); !allow {
 			out := gateDenyFailure(appendContext(reason, interjectionCtx))
 			return &out
 		}
@@ -699,7 +703,7 @@ func (g *GateController) settleHostReadBudgetLocked(
 	sampled sampledWorkspaceSnapshot,
 ) string {
 	cat, nonProtocol := hostToolReadCategory(kind)
-	if !nonProtocol {
+	if !nonProtocol || g.isExemptProtocolHostToolLocked(toolName, kind) {
 		return ""
 	}
 	readKey, _ := BuildCanonicalReadKey(cat, toolName, argsJSON, "")
@@ -729,10 +733,10 @@ func (g *GateController) postCommitStallAdvisoryLocked() string {
 	calls := g.callsSinceLastMutationLocked()
 	soft, hard := g.resolvedPostCommitStallThresholdsLocked()
 	if calls >= hard {
-		return postCommitStallHardWarning(calls)
+		return g.postCommitStallHardWarning(calls)
 	}
 	if calls >= soft {
-		return postCommitStallSoftWarning(calls)
+		return g.postCommitStallSoftWarning(calls)
 	}
 	return ""
 }
@@ -764,7 +768,7 @@ func (g *GateController) removePendingAdvisoryLocked(advisory string) {
 }
 
 func (g *GateController) removePendingHandoffAdvisoryLocked() {
-	advisories := []string{handoffDrainingAdvisory, g.policy.HandoffFor(g.sessionRole).DrainingAdvisory}
+	advisories := []string{handoffDrainingAdvisory, g.handoffDrainingAdvisoryLocked()}
 	for _, advisory := range advisories {
 		if strings.TrimSpace(advisory) == "" {
 			continue

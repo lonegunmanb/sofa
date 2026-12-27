@@ -420,5 +420,5 @@ func appendGateRecentDiarySummary(prompt string, gates *GateController) string {
 	if gates == nil {
 		return prompt
 	}
-	return AppendRecentDiarySummaryIfMissing(prompt, gates.RecentDiaries())
+	return AppendRecentDiarySummaryIfMissing(prompt, recentDiariesForPrompt(gates))
 }

@@ -146,7 +146,7 @@ func TestHostToolCompletionGate_InFlightRejectionIncludesToolDiagnostic(t *testi
 		ToolCallID: "call-shell",
 		ToolName:   "shell",
 		Category:   runtime.ToolCategoryExec,
-	}, false, false)
+	}, false, false, false)
 	gates.activeHostTools = 1
 	gates.mu.Lock()
 	out := gates.hostToolCompletionGateLocked(HostToolCompleteWork, true, "")
@@ -189,11 +189,11 @@ func TestGateControllerAdvisoryPreservedWithoutPostToolContext(t *testing.T) {
 	handler := func(context.Context, runtime.ToolInvocation) (runtime.ToolOutput, error) {
 		return runtime.ToolOutput{ResultType: runtime.HostToolResultSuccess, TextResultForLLM: "ok"}, nil
 	}
-	hostTool := gates.WrapHostTool(ToolSofaCheckpoint, HostToolCheckpoint, "", handler)
-	first, err := hostTool(ctx, runtime.ToolInvocation{ToolCallID: "host-1", ToolName: ToolSofaCheckpoint})
+	hostTool := gates.WrapHostTool(DefaultProtocolToolNames().Checkpoint, HostToolCheckpoint, "", handler)
+	first, err := hostTool(ctx, runtime.ToolInvocation{ToolCallID: "host-1", ToolName: DefaultProtocolToolNames().Checkpoint})
 	require.NoError(t, err)
 	assert.Contains(t, first.TextResultForLLM, "preserve me")
-	second, err := hostTool(ctx, runtime.ToolInvocation{ToolCallID: "host-2", ToolName: ToolSofaCheckpoint})
+	second, err := hostTool(ctx, runtime.ToolInvocation{ToolCallID: "host-2", ToolName: DefaultProtocolToolNames().Checkpoint})
 	require.NoError(t, err)
 	assert.NotContains(t, second.TextResultForLLM, "preserve me", "advisory must be delivered once")
 	gates.mu.Lock()
@@ -265,7 +265,7 @@ func TestGateControllerDenyFoldsAdditionalContextAfterBlindDenyRecording(t *test
 func TestGateControllerDenyFoldDeduplicatesExistingContext(t *testing.T) {
 	ctx := context.Background()
 	item := HumanInterjection{Message: "same human question"}
-	interjectionCtx := formatInterjectionsContext([]HumanInterjection{item})
+	interjectionCtx := FormatInterjectionsContext([]HumanInterjection{item}, DefaultProtocolToolNames().PauseForHuman)
 	gates := newTestGateController(GateControllerConfig{
 		Hooks:            &scriptedInterjectionHooks{items: []HumanInterjection{item}},
 		DenyFeedbackMode: runtime.DenyFeedbackInline,
@@ -832,9 +832,10 @@ func TestSlice238ReadOnlyExecModes(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			gates := newSlice238Gate(GateControllerConfig{
-				SessionRole:      "qc",
-				Policy:           testReadOnlyPolicy("qc"),
-				ReadOnlyExecMode: tc.mode,
+				SessionRole:            "qc",
+				Policy:                 testReadOnlyPolicy("qc"),
+				ReadOnlyCheckpointRole: true,
+				ReadOnlyExecMode:       tc.mode,
 			})
 			ctx := context.Background()
 			pre, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
@@ -861,9 +862,10 @@ func TestSlice238ReadOnlyExecModes(t *testing.T) {
 func TestSlice238V2UnregisteredToolDeniedInReadOnly(t *testing.T) {
 	ctx := context.Background()
 	gates := newSlice238Gate(GateControllerConfig{
-		SessionRole:      "qc",
-		Policy:           testReadOnlyPolicy("qc"),
-		ReadOnlyExecMode: turngatedomain.ReadOnlyExecAllow,
+		SessionRole:            "qc",
+		Policy:                 testReadOnlyPolicy("qc"),
+		ReadOnlyCheckpointRole: true,
+		ReadOnlyExecMode:       turngatedomain.ReadOnlyExecAllow,
 	})
 	pre, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
 		ToolCallID: "unknown-1",
@@ -897,9 +899,10 @@ func TestSlice238DualObserverEscalationFlip(t *testing.T) {
 	quota, err := NewQuotaTracker(map[string]int{"read_probe": 3})
 	require.NoError(t, err)
 	gates := newSlice238Gate(GateControllerConfig{
-		SessionRole: "qc",
-		Policy:      testReadOnlyPolicy("qc"),
-		Quota:       quota,
+		SessionRole:            "qc",
+		Policy:                 testReadOnlyPolicy("qc"),
+		ReadOnlyCheckpointRole: true,
+		Quota:                  quota,
 	})
 	first, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
 		ToolCallID:    "dual-1",
@@ -935,20 +938,8 @@ func TestSlice238NonBarrierHostToolNotBlocked(t *testing.T) {
 	gates := newSlice238Gate(GateControllerConfig{})
 	readCount := 0
 	const readToolName = "test_read_only_host_tool"
-	_, handlers := WorkProtocolTools(gates, WorkProtocolOptions{
-		ExtraTools: func(g *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
-			specs := []runtime.HostToolSpec{{Name: readToolName, RequiresNonHostDrain: false}}
-			h := map[string]runtime.ToolHandler{
-				readToolName: g.WrapReadOnlyHostTool(readToolName, func(_ context.Context, _ runtime.ToolInvocation) (runtime.ToolOutput, error) {
-					readCount++
-					return modelAcceptedJSON(map[string]any{"ok": true}), nil
-				}),
-			}
-			return specs, h
-		},
-	})
-	listIssues := handlers[readToolName]
-	completeWork := handlers[ToolSofaCompleteWork]
+	listIssues := registerNonBarrierReadOnlyTestTool(gates, readToolName, func() { readCount++ })
+	_, completeWork := NewCompleteTool(DefaultProtocolToolNames().Complete, "", gates, nil)
 	require.NotNil(t, listIssues)
 	require.NotNil(t, completeWork)
 
@@ -971,7 +962,7 @@ func TestSlice238NonBarrierHostToolNotBlocked(t *testing.T) {
 
 	blocked, err := completeWork(ctx, runtime.ToolInvocation{
 		ToolCallID:    "host-done",
-		ToolName:      ToolSofaCompleteWork,
+		ToolName:      DefaultProtocolToolNames().Complete,
 		ArgumentsJSON: []byte(`{"summary":"done"}`),
 	})
 	require.NoError(t, err)
@@ -986,7 +977,7 @@ func TestSlice238NonBarrierHostToolNotBlocked(t *testing.T) {
 	require.NoError(t, err)
 	out, err = completeWork(ctx, runtime.ToolInvocation{
 		ToolCallID:    "host-done-2",
-		ToolName:      ToolSofaCompleteWork,
+		ToolName:      DefaultProtocolToolNames().Complete,
 		ArgumentsJSON: []byte(`{"summary":"done"}`),
 	})
 	require.NoError(t, err)
@@ -997,17 +988,7 @@ func TestSlice238NonBarrierHostToolKeepsFrontGates(t *testing.T) {
 	ctx := context.Background()
 	gates := newSlice238Gate(GateControllerConfig{})
 	const readToolName = "test_read_only_host_tool"
-	extra := func(g *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
-		specs := []runtime.HostToolSpec{{Name: readToolName, RequiresNonHostDrain: false}}
-		h := map[string]runtime.ToolHandler{
-			readToolName: g.WrapReadOnlyHostTool(readToolName, func(_ context.Context, _ runtime.ToolInvocation) (runtime.ToolOutput, error) {
-				return modelAcceptedJSON(map[string]any{"ok": true}), nil
-			}),
-		}
-		return specs, h
-	}
-	_, handlers := WorkProtocolTools(gates, WorkProtocolOptions{ExtraTools: extra})
-	listIssues := handlers[readToolName]
+	listIssues := registerNonBarrierReadOnlyTestTool(gates, readToolName, nil)
 	require.NotNil(t, listIssues)
 
 	gates.mu.Lock()
@@ -1026,8 +1007,7 @@ func TestSlice238NonBarrierHostToolKeepsFrontGates(t *testing.T) {
 	pausedGates := newSlice238Gate(GateControllerConfig{
 		PauseRequested: func() bool { return paused },
 	})
-	_, pausedHandlers := WorkProtocolTools(pausedGates, WorkProtocolOptions{ExtraTools: extra})
-	pausedList := pausedHandlers[readToolName]
+	pausedList := registerNonBarrierReadOnlyTestTool(pausedGates, readToolName, nil)
 	paused = true
 	out, err = pausedList(ctx, runtime.ToolInvocation{
 		ToolCallID:    "list-paused",
@@ -1037,4 +1017,24 @@ func TestSlice238NonBarrierHostToolKeepsFrontGates(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, runtime.HostToolResultFailure, out.ResultType)
 	assert.Contains(t, out.TextResultForLLM, "pause")
+}
+
+func registerNonBarrierReadOnlyTestTool(gates *GateController, name string, onCall func()) runtime.ToolHandler {
+	gates.RegisterHostToolSpec(runtime.HostToolSpec{Name: name, RequiresNonHostDrain: false})
+	return gates.WrapReadOnlyHostTool(name, func(context.Context, runtime.ToolInvocation) (runtime.ToolOutput, error) {
+		if onCall != nil {
+			onCall()
+		}
+		return modelAcceptedJSON(map[string]any{"ok": true}), nil
+	})
+}
+
+func TestFormatInterjectionsContextUsesConfiguredPauseTool(t *testing.T) {
+	items := []HumanInterjection{{Message: "confirm before proceeding", WaitForConfirmation: true}}
+	if got := FormatInterjectionsContext(items, ""); !strings.Contains(got, "call "+DefaultProtocolToolNames().PauseForHuman) {
+		t.Fatalf("empty pause tool must fall back to default: %q", got)
+	}
+	if got := FormatInterjectionsContext(items, "phase_human"); !strings.Contains(got, "call phase_human") {
+		t.Fatalf("custom pause tool must be rendered: %q", got)
+	}
 }

@@ -113,11 +113,11 @@ func TestRunWorkPhaseReturnsResultWhenCloseBlocks(t *testing.T) {
 	sess := newCloseTestSession("work-blocked")
 	sess.closeFn = func(context.Context) error { <-release; return nil }
 	sess.turnFn = func(ctx context.Context, cfg runtime.SessionConfig) (runtime.TurnSummary, error) {
-		require.Equal(t, runtime.HostToolResultSuccess, invokeHostTool(t, cfg, ToolSofaCheckpoint, map[string]any{
+		require.Equal(t, runtime.HostToolResultSuccess, invokeHostTool(t, cfg, DefaultProtocolToolNames().Checkpoint, map[string]any{
 			"completed":  []string{"implemented feature"},
 			"next_steps": []string{"hand off to QC"},
 		}).ResultType)
-		require.Equal(t, runtime.HostToolResultSuccess, invokeHostTool(t, cfg, ToolSofaCompleteWork, map[string]any{
+		require.Equal(t, runtime.HostToolResultSuccess, invokeHostTool(t, cfg, DefaultProtocolToolNames().Complete, map[string]any{
 			"summary": "all done",
 		}).ResultType)
 		return runtime.TurnSummary{TurnID: "turn-1", FinalContent: "work complete"}, nil
@@ -125,7 +125,7 @@ func TestRunWorkPhaseReturnsResultWhenCloseBlocks(t *testing.T) {
 
 	rec := &closeEventRecorder{}
 	start := time.Now()
-	res, err := RunWorkPhase(context.Background(), WorkSessionConfig{
+	res, err := runGenericWorkPhase(context.Background(), GenericPhaseConfig{
 		Opener:              &closeTestOpener{sess: sess},
 		Prompt:              "implement feature",
 		SessionCloseTimeout: 50 * time.Millisecond,
@@ -170,16 +170,17 @@ func TestRunGenericPhaseReturnsOutcomeWhenCloseBlocks(t *testing.T) {
 	rec := &closeEventRecorder{}
 	start := time.Now()
 	res, err := RunGenericPhase(context.Background(), GenericPhaseConfig{
-		Opener:              &closeTestOpener{sess: sess},
-		Prompt:              "audit the change",
-		SessionCloseTimeout: 50 * time.Millisecond,
-		OnEvent:             rec.onEvent,
-		SessionRole:         "qc",
-		Round:               2,
-		Model:               "qc-model",
-		ReadOnly:            true,
-		Policy:              SessionPolicy{ReviewOnly: true, SuppressDiarySummary: true},
-		NativeTerminalTool:  "test_submit_verdict",
+		Opener:                 &closeTestOpener{sess: sess},
+		Prompt:                 "audit the change",
+		SessionCloseTimeout:    50 * time.Millisecond,
+		OnEvent:                rec.onEvent,
+		SessionRole:            "qc",
+		Round:                  2,
+		Model:                  "qc-model",
+		ReadOnly:               true,
+		ReadOnlyCheckpointRole: true,
+		Policy:                 SessionPolicy{ReviewOnly: true, SuppressDiarySummary: true},
+		NativeTerminalTool:     "test_submit_verdict",
 		BuildProtocolTools: func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
 			specs := []runtime.HostToolSpec{{Name: "test_submit_verdict", RequiresNonHostDrain: true}}
 			handlers := map[string]runtime.ToolHandler{
@@ -210,7 +211,7 @@ func TestRunGenericPhaseReturnsOutcomeWhenCloseBlocks(t *testing.T) {
 func TestRunWorkPhaseDefaultCloseTimeoutIsTenSeconds(t *testing.T) {
 	sess := newCloseTestSession("work-fast")
 	sess.turnFn = func(ctx context.Context, cfg runtime.SessionConfig) (runtime.TurnSummary, error) {
-		require.Equal(t, runtime.HostToolResultSuccess, invokeHostTool(t, cfg, ToolSofaCompleteWork, map[string]any{
+		require.Equal(t, runtime.HostToolResultSuccess, invokeHostTool(t, cfg, DefaultProtocolToolNames().Complete, map[string]any{
 			"summary": "done",
 		}).ResultType)
 		return runtime.TurnSummary{FinalContent: "done"}, nil
@@ -218,7 +219,7 @@ func TestRunWorkPhaseDefaultCloseTimeoutIsTenSeconds(t *testing.T) {
 
 	rec := &closeEventRecorder{}
 	start := time.Now()
-	res, err := RunWorkPhase(context.Background(), WorkSessionConfig{
+	res, err := runGenericWorkPhase(context.Background(), GenericPhaseConfig{
 		Opener:              &closeTestOpener{sess: sess},
 		Prompt:              "quick work",
 		SessionCloseTimeout: 0, // must fall back to the 10s default, not "unbounded"
@@ -240,14 +241,14 @@ func TestRunWorkPhaseNilOnEventIsSafeWithBlockedClose(t *testing.T) {
 	sess := newCloseTestSession("work-nil-callback")
 	sess.closeFn = func(context.Context) error { <-release; return nil }
 	sess.turnFn = func(ctx context.Context, cfg runtime.SessionConfig) (runtime.TurnSummary, error) {
-		require.Equal(t, runtime.HostToolResultSuccess, invokeHostTool(t, cfg, ToolSofaCompleteWork, map[string]any{
+		require.Equal(t, runtime.HostToolResultSuccess, invokeHostTool(t, cfg, DefaultProtocolToolNames().Complete, map[string]any{
 			"summary": "done",
 		}).ResultType)
 		return runtime.TurnSummary{FinalContent: "done"}, nil
 	}
 
 	start := time.Now()
-	res, err := RunWorkPhase(context.Background(), WorkSessionConfig{
+	res, err := runGenericWorkPhase(context.Background(), GenericPhaseConfig{
 		Opener:              &closeTestOpener{sess: sess},
 		Prompt:              "work",
 		SessionCloseTimeout: 30 * time.Millisecond,
@@ -360,14 +361,14 @@ func TestRunWorkPhaseCloseErrorEmitsSingleWarningAndKeepsResult(t *testing.T) {
 	sess := newCloseTestSession("work-close-error")
 	sess.closeFn = func(context.Context) error { return errors.New("close boom") }
 	sess.turnFn = func(ctx context.Context, cfg runtime.SessionConfig) (runtime.TurnSummary, error) {
-		require.Equal(t, runtime.HostToolResultSuccess, invokeHostTool(t, cfg, ToolSofaCompleteWork, map[string]any{
+		require.Equal(t, runtime.HostToolResultSuccess, invokeHostTool(t, cfg, DefaultProtocolToolNames().Complete, map[string]any{
 			"summary": "done",
 		}).ResultType)
 		return runtime.TurnSummary{FinalContent: "done"}, nil
 	}
 
 	rec := &closeEventRecorder{}
-	res, err := RunWorkPhase(context.Background(), WorkSessionConfig{
+	res, err := runGenericWorkPhase(context.Background(), GenericPhaseConfig{
 		Opener:      &closeTestOpener{sess: sess},
 		Prompt:      "work",
 		OnEvent:     rec.onEvent,
@@ -402,12 +403,13 @@ func TestRunGenericPhaseCloseErrorKeepsOutcome(t *testing.T) {
 
 	rec := &closeEventRecorder{}
 	res, err := RunGenericPhase(context.Background(), GenericPhaseConfig{
-		Opener:             &closeTestOpener{sess: sess},
-		Prompt:             "audit",
-		OnEvent:            rec.onEvent,
-		ReadOnly:           true,
-		Policy:             SessionPolicy{ReviewOnly: true, SuppressDiarySummary: true},
-		NativeTerminalTool: "test_submit_verdict",
+		Opener:                 &closeTestOpener{sess: sess},
+		Prompt:                 "audit",
+		OnEvent:                rec.onEvent,
+		ReadOnly:               true,
+		ReadOnlyCheckpointRole: true,
+		Policy:                 SessionPolicy{ReviewOnly: true, SuppressDiarySummary: true},
+		NativeTerminalTool:     "test_submit_verdict",
 		BuildProtocolTools: func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
 			specs := []runtime.HostToolSpec{{Name: "test_submit_verdict", RequiresNonHostDrain: true}}
 			handlers := map[string]runtime.ToolHandler{

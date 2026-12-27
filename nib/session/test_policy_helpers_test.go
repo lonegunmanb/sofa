@@ -6,7 +6,7 @@ func testReadOnlyPolicy(roles ...string) SessionPolicy {
 
 func testLockedPhasePolicy(denialReason string, allowedHostTools ...string) SessionPolicy {
 	return SessionPolicy{LockedPhase: &LockedPhasePolicy{
-		AllowedHostTools: append([]string(nil), allowedHostTools...),
-		DenialReason:     denialReason,
+		AllowedHostTools:     append([]string(nil), allowedHostTools...),
+		ToolLockDenialReason: denialReason,
 	}}
 }

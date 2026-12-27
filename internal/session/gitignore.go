@@ -19,7 +19,7 @@ func gitignoreMountable(opts WorkProtocolOptions) bool {
 	if opts.GitignoreHost == nil || strings.TrimSpace(opts.GitignoreWorkspaceDir) == "" {
 		return false
 	}
-	return !isReadOnlyQCSessionRole(opts.SessionRole)
+	return !IsReadOnlyQCSessionRole(opts.SessionRole)
 }
 
 func gitignoreSchemaJSON() []byte {
@@ -47,7 +47,7 @@ func gitignoreSchemaJSON() []byte {
 // the edit tool, so the host can still detect direct tampering by comparing SHA-256 digests.
 func gitignoreHandler(opts WorkProtocolOptions) runtime.ToolHandler {
 	return func(ctx context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
-		if isReadOnlyQCSessionRole(opts.SessionRole) {
+		if IsReadOnlyQCSessionRole(opts.SessionRole) {
 			return nibsession.ModelProtocolRejection(fmt.Sprintf("%s is forbidden in read-only QC sessions", ToolSofaGitignore)), nil
 		}
 		if opts.GitignoreHost == nil || strings.TrimSpace(opts.GitignoreWorkspaceDir) == "" {

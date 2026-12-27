@@ -10,7 +10,7 @@ import (
 // non-checkpoint tool calls to repair the workspace before re-locking. After
 // maxConsecutiveRemediableWorkspaceFailures consecutive rejections — or on any non-remediable
 // failure such as a rejected `git push` — the budget stays at zero and the Agent is told to escalate
-// to the human operator through sofa_request_decision instead of dead-looping on sofa_checkpoint.
+// to the human operator through the decision-request tool instead of dead-looping on the checkpoint tool.
 const (
 	// RemediationGraceCalls is the number of non-checkpoint tool calls granted after one remediable
 	// workspace rejection while Gate 2 is pending.
@@ -21,36 +21,51 @@ const (
 )
 
 // remediationEscalationGuidance instructs the Agent to stop retrying and ask the human operator.
-const remediationEscalationGuidance = "stop retrying sofa_checkpoint: the workspace problem was rejected " +
-	"more times than the remediation budget allows, or it cannot be fixed from inside the workspace " +
-	"(for example a rejected git push). Call " + ToolSofaRequestDecision +
-	" with the concrete blocker so the human operator can decide how to proceed."
+func remediationEscalationGuidance(names ProtocolToolNames) string {
+	names = names.WithDefaults()
+	return "stop retrying " + names.Checkpoint + ": the workspace problem was rejected " +
+		"more times than the remediation budget allows, or it cannot be fixed from inside the workspace " +
+		"(for example a rejected git push). Call " + names.RequestDecision +
+		" with the concrete blocker so the human operator can decide how to proceed."
+}
 
 // remediationGraceDenialReason is the Gate 2 denial once the grace budget is consumed: the Agent must
-// either call sofa_checkpoint again or escalate to the human operator.
-const remediationGraceDenialReason = "remediation grace exhausted: call sofa_checkpoint again after " +
-	"fixing the workspace, or call " + ToolSofaRequestDecision + " if the blocker cannot be fixed from inside the workspace"
+// either call the checkpoint tool again or escalate to the human operator.
+func remediationGraceDenialReason(names ProtocolToolNames) string {
+	names = names.WithDefaults()
+	return "remediation grace exhausted: call " + names.Checkpoint + " again after " +
+		"fixing the workspace, or call " + names.RequestDecision + " if the blocker cannot be fixed from inside the workspace"
+}
 
-// pauseEscalationGuidance instructs the Agent to stop retrying sofa_pause and ask the human operator.
-const pauseEscalationGuidance = "stop retrying " + ToolSofaPause + ": the workspace problem was rejected " +
-	"more times than the remediation budget allows, or it cannot be fixed from inside the workspace " +
-	"(for example a rejected git push). Call " + ToolSofaRequestDecision +
-	" with the concrete blocker so the human operator can decide how to proceed."
+// pauseEscalationGuidance instructs the Agent to stop retrying the pause tool and ask the human operator.
+func pauseEscalationGuidance(names ProtocolToolNames) string {
+	names = names.WithDefaults()
+	return "stop retrying " + names.Pause + ": the workspace problem was rejected " +
+		"more times than the remediation budget allows, or it cannot be fixed from inside the workspace " +
+		"(for example a rejected git push). Call " + names.RequestDecision +
+		" with the concrete blocker so the human operator can decide how to proceed."
+}
 
 // pauseRequestedDenialReason is the Gate 2b denial while the controller is waiting for the Agent to
-// hand in its progress through sofa_pause.
-const pauseRequestedDenialReason = "pause requested: call " + ToolSofaPause + " with a structured diary " +
-	"entry (completed, next_steps) to hand control back to the controller before continuing"
+// hand in its progress through the pause tool.
+func pauseRequestedDenialReason(names ProtocolToolNames) string {
+	names = names.WithDefaults()
+	return "pause requested: call " + names.Pause + " with a structured diary " +
+		"entry (completed, next_steps) to hand control back to the controller before continuing"
+}
 
 // pauseRemediationGraceDenialReason is the Gate 2b denial once the pause grace budget is consumed.
-const pauseRemediationGraceDenialReason = "remediation grace exhausted: call " + ToolSofaPause + " again " +
-	"after fixing the workspace, or call " + ToolSofaRequestDecision +
-	" if the blocker cannot be fixed from inside the workspace"
+func pauseRemediationGraceDenialReason(names ProtocolToolNames) string {
+	names = names.WithDefaults()
+	return "remediation grace exhausted: call " + names.Pause + " again " +
+		"after fixing the workspace, or call " + names.RequestDecision +
+		" if the blocker cannot be fixed from inside the workspace"
+}
 
 // IgnoreRuleToolName is the host tool the remediation guidance tells the Agent
-// to use for adding ignore rules. Sofa keeps its historical name; a domain that
-// exposes a different tool can override this before running sessions.
-var IgnoreRuleToolName = "sofa_gitignore"
+// to use for adding ignore rules. Domains that expose a different tool can
+// override this before running sessions.
+var IgnoreRuleToolName = "gitignore"
 
 // RemediationOutcome reports how Gate 2 accounted one workspace rejection.
 type RemediationOutcome struct {
@@ -62,20 +77,27 @@ type RemediationOutcome struct {
 	GraceCallsGranted int
 	// GraceCallsRemaining is the remaining grace budget after this rejection.
 	GraceCallsRemaining int
-	// Escalate is true when the Agent must call sofa_request_decision instead of retrying.
+	// Escalate is true when the Agent must call the decision-request tool instead of retrying.
 	Escalate bool
 	// PauseRequested reports whether the rejection happened while the controller was waiting for a
 	// pause hand-off, which changes the tool the Agent is told to retry.
 	PauseRequested bool
+	toolNames      ProtocolToolNames
 }
 
 // Guidance returns the host instruction appended to the rejected checkpoint/complete tool result.
 func (o RemediationOutcome) Guidance() string {
+	return o.GuidanceWithToolNames(o.toolNames)
+}
+
+// GuidanceWithToolNames returns the host instruction rendered with the given protocol tool names.
+func (o RemediationOutcome) GuidanceWithToolNames(names ProtocolToolNames) string {
+	names = names.WithDefaults()
 	if o.Escalate {
 		if o.PauseRequested {
-			return pauseEscalationGuidance
+			return pauseEscalationGuidance(names)
 		}
-		return remediationEscalationGuidance
+		return remediationEscalationGuidance(names)
 	}
 	if o.GraceCallsGranted > 0 {
 		if o.PauseRequested {
@@ -83,23 +105,23 @@ func (o RemediationOutcome) Guidance() string {
 				"(remediable rejection %d of %d before escalation). Fix the workspace — delete generated output or "+
 				"add ignore rules with %s — then call %s again. %s and the board tools stay available.",
 				o.GraceCallsGranted, o.ConsecutiveFailures, maxConsecutiveRemediableWorkspaceFailures,
-				IgnoreRuleToolName, ToolSofaPause, ToolSofaRequestDecision)
+				IgnoreRuleToolName, names.Pause, names.RequestDecision)
 		}
 		return fmt.Sprintf("Gate 2 granted a remediation grace budget of %d non-checkpoint tool calls "+
 			"(remediable rejection %d of %d before escalation). Fix the workspace — delete generated output or "+
 			"add ignore rules with %s — then call %s again. %s and terminate tools stay blocked.",
 			o.GraceCallsGranted, o.ConsecutiveFailures, maxConsecutiveRemediableWorkspaceFailures,
-			IgnoreRuleToolName, ToolSofaCheckpoint, ToolSofaCompleteWork)
+			IgnoreRuleToolName, names.Checkpoint, names.Complete)
 	}
 	if o.PauseRequested {
 		return fmt.Sprintf("remediation needed: fix the workspace, then call %s again. %s stays blocked until the "+
-			"workspace passes validation.", ToolSofaPause, ToolSofaCompleteWork)
+			"workspace passes validation.", names.Pause, names.Complete)
 	}
 	return fmt.Sprintf("remediation needed: fix the workspace, then call %s again. %s stays blocked until the "+
-		"workspace passes validation.", ToolSofaCheckpoint, ToolSofaCompleteWork)
+		"workspace passes validation.", names.Checkpoint, names.Complete)
 }
 
-// RecordRemediableWorkspaceFailure accounts one rejected sofa_checkpoint/sofa_complete_work attempt.
+// RecordRemediableWorkspaceFailure accounts one rejected checkpoint/complete attempt.
 // It is called for every rejection, whether or not Gate 2 is currently pending, so the consecutive
 // counter reflects the Agent's real retry behavior. Grace calls are only granted while Gate 2 is
 // pending, because that is the only state in which the Agent is otherwise locked out of the tools
@@ -108,7 +130,7 @@ func (g *GateController) RecordRemediableWorkspaceFailure(remediable bool) Remed
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	out := RemediationOutcome{Remediable: remediable, PauseRequested: g.PauseRequested()}
+	out := RemediationOutcome{Remediable: remediable, PauseRequested: g.PauseRequested(), toolNames: g.ToolNames()}
 	if !remediable {
 		g.remediationGraceRemaining = 0
 		g.remediationExhausted = true
@@ -148,41 +170,47 @@ func (g *GateController) consumeRemediationGraceLocked() (bool, int) {
 // remediationGraceContextLocked renders the grace notice appended to an allowed tool's context,
 // naming the retry tool of whichever gate granted the budget.
 func (g *GateController) remediationGraceContextLocked(remaining int) string {
+	names := g.ToolNames()
 	if g.PauseRequested() {
 		return fmt.Sprintf("remediation grace: %d of %d non-pause calls remain before Pause gate re-locks; "+
-			"fix the workspace and call %s", remaining, RemediationGraceCalls, ToolSofaPause)
+			"fix the workspace and call %s", remaining, RemediationGraceCalls, names.Pause)
 	}
 	return fmt.Sprintf("remediation grace: %d of %d non-checkpoint calls remain before Gate 2 re-locks; "+
-		"fix the workspace and call %s", remaining, RemediationGraceCalls, ToolSofaCheckpoint)
+		"fix the workspace and call %s", remaining, RemediationGraceCalls, names.Checkpoint)
 }
 
 // checkpointGateDenialLocked renders the Gate 2 denial reason, switching to the escalation
 // instruction once the remediation budget is exhausted.
 func (g *GateController) checkpointGateDenialLocked() string {
+	names := g.ToolNames()
 	if g.remediationExhausted {
-		return "checkpoint required: " + remediationEscalationGuidance
+		return "checkpoint required: " + remediationEscalationGuidance(names)
 	}
 	if g.consecutiveRemediableFailures > 0 && g.remediationGraceRemaining == 0 {
-		return remediationGraceDenialReason
+		return remediationGraceDenialReason(names)
 	}
-	return checkpointRequiredDenialReason
+	return checkpointRequiredDenialReason(names)
 }
 
 // pauseGateDenialLocked renders the Gate 2b denial reason, switching to the escalation instruction
 // once the remediation budget is exhausted. The two gates share one budget because they lock the same
 // tools for the same reason: the Agent must hand in a validated diary before it continues.
 func (g *GateController) pauseGateDenialLocked() string {
+	names := g.ToolNames()
 	if g.remediationExhausted {
-		return "pause requested: " + pauseEscalationGuidance
+		return "pause requested: " + pauseEscalationGuidance(names)
 	}
 	if g.consecutiveRemediableFailures > 0 && g.remediationGraceRemaining == 0 {
-		return pauseRemediationGraceDenialReason
+		return pauseRemediationGraceDenialReason(names)
 	}
-	return pauseRequestedDenialReason
+	return pauseRequestedDenialReason(names)
 }
 
 // checkpointRequiredDenialReason is the original Gate 2 denial used when no remediation has failed.
-const checkpointRequiredDenialReason = "checkpoint required: call sofa_checkpoint with a structured diary entry before continuing"
+func checkpointRequiredDenialReason(names ProtocolToolNames) string {
+	names = names.WithDefaults()
+	return "checkpoint required: call " + names.Checkpoint + " with a structured diary entry before continuing"
+}
 
 // appendRemediationGuidance appends guidance to a rejection/failure message without duplicating it.
 func appendRemediationGuidance(message, guidance string) string {

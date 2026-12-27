@@ -31,8 +31,18 @@ type chaosStubHarness struct {
 	mode     string
 	mu       sync.Mutex
 	sessions map[string]*chaosStubSession
-	cancels  map[string]context.CancelFunc
+	turns    map[string]*chaosActiveTurn
 	orphans  []*exec.Cmd
+}
+
+type chaosActiveTurn struct {
+	cancel   context.CancelFunc
+	finished chan struct{}
+}
+
+type chaosScriptedTurn struct {
+	done     chan error
+	finished <-chan struct{}
 }
 
 type chaosStubSession struct {
@@ -73,7 +83,9 @@ func TestVerifyChaosHelperPlugin(t *testing.T) {
 	if mode == "" {
 		return
 	}
-	sdk.Serve(newChaosStubHarness(mode))
+	harness := newChaosStubHarness(mode)
+	sdk.Serve(harness)
+	harness.waitAllTurns()
 	os.Exit(0)
 }
 
@@ -81,7 +93,7 @@ func newChaosStubHarness(mode string) *chaosStubHarness {
 	return &chaosStubHarness{
 		mode:     mode,
 		sessions: make(map[string]*chaosStubSession),
-		cancels:  make(map[string]context.CancelFunc),
+		turns:    make(map[string]*chaosActiveTurn),
 	}
 }
 
@@ -155,38 +167,71 @@ func (h *chaosStubHarness) OpenSession(_ context.Context, req *harnessv2.OpenSes
 	return &harnessv2.OpenSessionResponse{SessionId: id}, nil
 }
 
-func (h *chaosStubHarness) CloseSession(_ context.Context, req *harnessv2.CloseSessionRequest) (*harnessv2.CloseSessionResponse, error) {
-	h.cancelSession(req.GetSessionId())
+func (h *chaosStubHarness) CloseSession(ctx context.Context, req *harnessv2.CloseSessionRequest) (*harnessv2.CloseSessionResponse, error) {
+	h.abortSession(ctx, req.GetSessionId())
 	h.mu.Lock()
 	delete(h.sessions, req.GetSessionId())
 	h.mu.Unlock()
 	return &harnessv2.CloseSessionResponse{}, nil
 }
 
-func (h *chaosStubHarness) AbortTurn(_ context.Context, req *harnessv2.AbortTurnRequest) (*harnessv2.AbortTurnResponse, error) {
-	h.cancelSession(req.GetSessionId())
+func (h *chaosStubHarness) AbortTurn(ctx context.Context, req *harnessv2.AbortTurnRequest) (*harnessv2.AbortTurnResponse, error) {
+	h.abortSession(ctx, req.GetSessionId())
 	return &harnessv2.AbortTurnResponse{}, nil
 }
 
-func (h *chaosStubHarness) cancelSession(sessionID string) {
+func (h *chaosStubHarness) abortSession(ctx context.Context, sessionID string) {
 	h.mu.Lock()
-	cancel := h.cancels[sessionID]
+	active := h.turns[sessionID]
 	h.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	if active == nil {
+		return
+	}
+	active.cancel()
+	if ctx == nil {
+		<-active.finished
+		return
+	}
+	select {
+	case <-active.finished:
+	case <-ctx.Done():
 	}
 }
 
-func (h *chaosStubHarness) registerTurn(sessionID string, cancel context.CancelFunc) {
+func (h *chaosStubHarness) registerTurn(sessionID string, cancel context.CancelFunc) *chaosActiveTurn {
+	active := &chaosActiveTurn{
+		cancel:   cancel,
+		finished: make(chan struct{}),
+	}
 	h.mu.Lock()
-	h.cancels[sessionID] = cancel
+	h.turns[sessionID] = active
+	h.mu.Unlock()
+	return active
+}
+
+func (h *chaosStubHarness) unregisterTurn(sessionID string, active *chaosActiveTurn) {
+	h.mu.Lock()
+	if h.turns[sessionID] == active {
+		delete(h.turns, sessionID)
+	}
 	h.mu.Unlock()
 }
 
-func (h *chaosStubHarness) unregisterTurn(sessionID string) {
-	h.mu.Lock()
-	delete(h.cancels, sessionID)
-	h.mu.Unlock()
+func (h *chaosStubHarness) waitAllTurns() {
+	for {
+		h.mu.Lock()
+		pending := make([]*chaosActiveTurn, 0, len(h.turns))
+		for _, active := range h.turns {
+			pending = append(pending, active)
+		}
+		h.mu.Unlock()
+		if len(pending) == 0 {
+			return
+		}
+		for _, active := range pending {
+			<-active.finished
+		}
+	}
 }
 
 func (h *chaosStubHarness) session(sessionID string) *chaosStubSession {
@@ -203,24 +248,30 @@ func (h *chaosStubHarness) RunTurn(stream grpc.BidiStreamingServer[harnessv2.Hos
 	frames := make(chan *harnessv2.HostTurnFrame, 16)
 	recvDone := make(chan struct{}, 1)
 	go receiveChaosFrames(ctx, stream, frames, recvDone)
-	var turnDone chan error
+	var activeTurn *chaosScriptedTurn
 	var prompt string
 	for {
+		var turnDone <-chan error
+		var turnFinished <-chan struct{}
+		if activeTurn != nil {
+			turnDone = activeTurn.done
+			turnFinished = activeTurn.finished
+		}
 		select {
 		case frame := <-frames:
-			prompt, turnDone = h.handleRunFrame(ctx, fwd, frame, prompt, turnDone)
+			prompt, activeTurn = h.handleRunFrame(ctx, fwd, frame, prompt, activeTurn)
 		case err := <-turnDone:
-			turnDone = nil
+			activeTurn = nil
 			if err != nil {
 				cancel()
 				return nil
 			}
 		case <-recvDone:
 			cancel()
-			waitChaosTurn(turnDone)
+			waitChaosTurn(turnFinished)
 			return nil
 		case <-ctx.Done():
-			waitChaosTurn(turnDone)
+			waitChaosTurn(turnFinished)
 			return nil
 		}
 	}
@@ -246,15 +297,11 @@ func receiveChaosFrames(
 	}
 }
 
-func waitChaosTurn(turnDone <-chan error) {
-	if turnDone == nil {
+func waitChaosTurn(turnFinished <-chan struct{}) {
+	if turnFinished == nil {
 		return
 	}
-	select {
-	case turnErr := <-turnDone:
-		_ = turnErr
-	case <-time.After(2 * time.Second):
-	}
+	<-turnFinished
 }
 
 func (h *chaosStubHarness) handleRunFrame(
@@ -262,19 +309,19 @@ func (h *chaosStubHarness) handleRunFrame(
 	fwd *sdk.TurnForwarder,
 	frame *harnessv2.HostTurnFrame,
 	prompt string,
-	turnDone chan error,
-) (string, chan error) {
+	activeTurn *chaosScriptedTurn,
+) (string, *chaosScriptedTurn) {
 	if start := frame.GetStartTurn(); start != nil {
-		if turnDone != nil {
-			return prompt, turnDone
+		if activeTurn != nil {
+			return prompt, activeTurn
 		}
 		return start.GetPrompt(), h.startScriptedTurn(ctx, fwd, start)
 	}
 	if flush := frame.GetFlushRequest(); flush != nil && h.swallowFlush(prompt) {
-		return prompt, turnDone
+		return prompt, activeTurn
 	}
 	_ = fwd.HandleHostFrame(ctx, frame)
-	return prompt, turnDone
+	return prompt, activeTurn
 }
 
 func (h *chaosStubHarness) swallowFlush(prompt string) bool {
@@ -285,19 +332,22 @@ func (h *chaosStubHarness) startScriptedTurn(
 	ctx context.Context,
 	fwd *sdk.TurnForwarder,
 	start *harnessv2.StartTurnRequest,
-) chan error {
+) *chaosScriptedTurn {
 	sessionID := start.GetSessionId()
 	turnCtx, cancel := context.WithCancel(ctx)
-	h.registerTurn(sessionID, cancel)
+	active := h.registerTurn(sessionID, cancel)
 	done := make(chan error, 1)
 	go func() {
+		defer func() {
+			cancel()
+			h.unregisterTurn(sessionID, active)
+			close(active.finished)
+		}()
 		session := h.session(sessionID)
 		err := h.executeTurn(turnCtx, fwd, start, session)
-		cancel()
-		h.unregisterTurn(sessionID)
 		done <- err
 	}()
-	return done
+	return &chaosScriptedTurn{done: done, finished: active.finished}
 }
 
 func (h *chaosStubHarness) executeTurn(

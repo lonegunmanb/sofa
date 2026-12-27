@@ -10,10 +10,10 @@ import (
 	"testing"
 
 	plan "github.com/lonegunmanb/sofa/internal/plan"
+	session "github.com/lonegunmanb/sofa/internal/session"
 	ctyvalidator "github.com/lonegunmanb/sofa/internal/tool/ctyvalidator"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
-	session "github.com/lonegunmanb/sofa/nib/session"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -139,7 +139,7 @@ func stage16AssertQCPathScopeCompatibility(t *testing.T) {
 		".sofa/rw/artifacts/logs/summary.txt",
 		".sofa/artifacts/logs/summary.txt",
 	} {
-		_, artifact, ok := session.ResolvePathScope(raw, roots)
+		_, artifact, ok := session.ResolveQCPathScope(raw, roots)
 		assert.True(t, ok, raw)
 		assert.True(t, artifact, raw)
 	}
@@ -148,10 +148,10 @@ func stage16AssertQCPathScopeCompatibility(t *testing.T) {
 		"/.sofa/artifacts-evil/logs/summary.txt",
 		"/etc/passwd",
 	} {
-		_, _, ok := session.ResolvePathScope(raw, roots)
+		_, _, ok := session.ResolveQCPathScope(raw, roots)
 		assert.False(t, ok, raw)
 	}
-	rel, artifact, ok := session.ResolvePathScope("/workspace/src/main.go:12", roots)
+	rel, artifact, ok := session.ResolveQCPathScope("/workspace/src/main.go:12", roots)
 	require.True(t, ok)
 	assert.False(t, artifact)
 	assert.Equal(t, "src/main.go", rel)

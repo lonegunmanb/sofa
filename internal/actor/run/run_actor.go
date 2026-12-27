@@ -16253,7 +16253,7 @@ func (a *RunActor) GrantNodeWritablePaths(ctx context.Context, req *GrantNodeWri
 	if req == nil || strings.TrimSpace(req.NodeAddr) == "" {
 		return nil, fmt.Errorf("%w: grant writable paths: node_addr is required", ErrInvalidInput)
 	}
-	paths, err := session.ValidateWritablePathGrant(req.Paths)
+	paths, err := coresession.ValidateWritablePathGrant(req.Paths)
 	if err != nil {
 		return nil, fmt.Errorf("%w: grant writable paths: %w", ErrInvalidInput, err)
 	}

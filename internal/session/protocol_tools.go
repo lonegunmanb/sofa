@@ -8,15 +8,13 @@ package session
 
 import nibsession "github.com/lonegunmanb/sofa/nib/session"
 
-const ToolSofaCheckpoint = nibsession.ToolSofaCheckpoint
-const ToolSofaCompleteWork = nibsession.ToolSofaCompleteWork
-const ToolSofaEscalate = nibsession.ToolSofaEscalate
-const ToolSofaPause = nibsession.ToolSofaPause
-const ToolSofaPauseForHuman = nibsession.ToolSofaPauseForHuman
-const ToolSofaPostMessage = nibsession.ToolSofaPostMessage
-const ToolSofaRequestDecision = nibsession.ToolSofaRequestDecision
-
-type WorkProtocolOptions = nibsession.WorkProtocolOptions
+const ToolSofaCheckpoint = "sofa_checkpoint"
+const ToolSofaCompleteWork = "sofa_complete_work"
+const ToolSofaEscalate = "sofa_escalate"
+const ToolSofaPause = "sofa_pause"
+const ToolSofaPauseForHuman = "sofa_pause_for_human"
+const ToolSofaPostMessage = "sofa_post_message"
+const ToolSofaRequestDecision = "sofa_request_decision"
 
 var WritablePathsUnrestricted = nibsession.WritablePathsUnrestricted
 var CompactWritablePaths = nibsession.CompactWritablePaths
@@ -26,12 +24,6 @@ var PathWithinWritablePaths = nibsession.PathWithinWritablePaths
 const MaxWritablePathGrants = nibsession.MaxWritablePathGrants
 const MaxWritablePathEntryBytes = nibsession.MaxWritablePathEntryBytes
 
-var ValidateWritablePathGrant = nibsession.ValidateWritablePathGrant
 var ComputeEffectiveWritablePaths = nibsession.ComputeEffectiveWritablePaths
 
-type PathScopeRoots = nibsession.PathScopeRoots
-
-var ResolveQCPathScope = nibsession.ResolvePathScope
-var CanonicalQCPath = nibsession.CanonicalPath
-var WorkProtocolTools = nibsession.WorkProtocolTools
 var WrapCustomTerminateHandler = nibsession.WrapCustomTerminateHandler

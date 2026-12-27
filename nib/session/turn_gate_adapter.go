@@ -122,7 +122,6 @@ type turnGateAdapter struct {
 	hostSpecs         map[string]runtime.HostToolSpec
 	readOnly          bool
 	readOnlyExecMode  domain.ReadOnlyExecMode
-	policy            SessionPolicy
 	protocolVersion   uint32
 	hostToolNamespace string
 	flushHook         runtime.FlushFunc
@@ -167,7 +166,6 @@ type turnGateAdapterConfig struct {
 	ProtocolVersion  uint32
 	ReadOnly         bool
 	ReadOnlyExecMode domain.ReadOnlyExecMode
-	Policy           SessionPolicy
 	FlushHook        runtime.FlushFunc
 }
 
@@ -177,7 +175,6 @@ func newTurnGateAdapter(cfg turnGateAdapterConfig) *turnGateAdapter {
 		hostSpecs:        make(map[string]runtime.HostToolSpec),
 		readOnly:         cfg.ReadOnly,
 		readOnlyExecMode: mode,
-		policy:           cfg.Policy.Resolve(),
 		protocolVersion:  cfg.ProtocolVersion,
 		flushHook:        cfg.FlushHook,
 		slots:            make(map[string]*adapterSlot),
@@ -409,7 +406,7 @@ func observationArguments(toolName string, args []byte, preview string) []byte {
 	return payload
 }
 
-func buildPreToolMeta(input runtime.PreToolUseInput, exemptScratchpad bool, policy SessionPolicy) inFlightReadRecord {
+func buildPreToolMeta(input runtime.PreToolUseInput, exemptScratchpad, exemptProtocol bool) inFlightReadRecord {
 	readKey, _ := BuildCanonicalReadKey(
 		input.Category, input.ToolName, input.ArgumentsJSON, input.CommandPreview,
 	)
@@ -419,7 +416,7 @@ func buildPreToolMeta(input runtime.PreToolUseInput, exemptScratchpad bool, poli
 		toolName:         input.ToolName,
 		category:         input.Category,
 		argsJSON:         append([]byte(nil), input.ArgumentsJSON...),
-		recordFactRead:   !policy.IsExemptProtocolTool(input.ToolName) && isFactReadCandidate(input),
+		recordFactRead:   !exemptProtocol && isFactReadCandidate(input),
 		exemptScratchpad: exemptScratchpad,
 	}
 }
@@ -935,9 +932,9 @@ func (a *turnGateAdapter) preToolObservationLocked(
 func (a *turnGateAdapter) addPreToolSlot(
 	ctx context.Context,
 	input runtime.PreToolUseInput,
-	quotaReserved, exemptScratchpad bool,
+	quotaReserved, exemptScratchpad, exemptProtocol bool,
 ) *adapterSlot {
-	meta := buildPreToolMeta(input, exemptScratchpad, a.policy)
+	meta := buildPreToolMeta(input, exemptScratchpad, exemptProtocol)
 	a.mu.Lock()
 	obs := a.preToolObservationLocked(input, quotaReserved)
 	_, res := domain.CorrelateObservation(a.domainConfigLocked(), a.preCorrelationSlotsLocked(obs), obs)

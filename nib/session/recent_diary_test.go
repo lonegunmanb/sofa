@@ -206,8 +206,8 @@ func TestGateControllerTracksLatestTwoWorkDiariesAndExemptsReadOnlyRoles(t *test
 	for _, role := range []string{"qc", " QC ", "expert1", "EXPERT2"} {
 		t.Run(role, func(t *testing.T) {
 			readOnly := newTestGateController(GateControllerConfig{
-				SessionRole: role,
-				Policy:      testReadOnlyPolicy(role),
+				SessionRole:            role,
+				ReadOnlyCheckpointRole: true,
 				InitialRecentDiaries: []TimelineCheckpoint{
 					{Seq: 1, Diary: DiaryInput{Completed: []string{"ROLE_SEEDED_SECRET"}}},
 				},
@@ -223,11 +223,10 @@ func TestGateControllerTracksLatestTwoWorkDiariesAndExemptsReadOnlyRoles(t *test
 	}
 
 	switched := newTestGateController(GateControllerConfig{
-		Policy:               testReadOnlyPolicy("qc"),
 		InitialRecentDiaries: []TimelineCheckpoint{{Seq: 1, Diary: DiaryInput{Completed: []string{"SWITCH_SECRET"}}}},
 	})
 	require.NotEmpty(t, switched.RecentDiarySummary())
-	switched.SetSessionRole("qc")
+	switched.SetReadOnlyCheckpointRole(true)
 	assert.Empty(t, switched.RecentDiarySummary())
 }
 
@@ -262,14 +261,14 @@ func TestCheckpointWatchdogGuidanceIncludesBoundedRecentDiaries(t *testing.T) {
 		NextSteps: []string{"WATCHDOG_NEXT_THREE"},
 	}, CheckpointResult{NoChanges: true})
 	require.NotEmpty(t, hard.Warning)
-	assert.Contains(t, hard.Guidance, noChangeHardGuidance())
+	assert.Contains(t, hard.Guidance, gates.noChangeHardGuidance())
 	assert.Contains(t, hard.Guidance, "WATCHDOG_TWO")
 	assert.Contains(t, hard.Guidance, "WATCHDOG_THREE")
 	assert.NotContains(t, hard.Guidance, "WATCHDOG_ONE")
 
 	readOnly := newTestGateController(GateControllerConfig{
 		SessionRole:                     "expert1",
-		Policy:                          testReadOnlyPolicy("expert1"),
+		ReadOnlyCheckpointRole:          true,
 		NoChangeCheckpointSoftThreshold: 1,
 		NoChangeCheckpointHardThreshold: 1,
 	})
@@ -290,7 +289,7 @@ func TestWorkSessionContinuationReinjectsLatestTwoDiaries(t *testing.T) {
 	sess.turns = []issue82Turn{
 		func(tctx context.Context, s *issue82Session, _ string) (runtime.TurnSummary, error) {
 			for i := 1; i <= 3; i++ {
-				out := issue82CallHost(t, tctx, s.cfg, fmt.Sprintf("tc-ckpt-%d", i), ToolSofaCheckpoint, map[string]any{
+				out := issue82CallHost(t, tctx, s.cfg, fmt.Sprintf("tc-ckpt-%d", i), DefaultProtocolToolNames().Checkpoint, map[string]any{
 					"completed":  []string{fmt.Sprintf("CONT_COMPLETED_%d", i)},
 					"next_steps": []string{fmt.Sprintf("CONT_NEXT_%d", i)},
 				})
@@ -305,7 +304,7 @@ func TestWorkSessionContinuationReinjectsLatestTwoDiaries(t *testing.T) {
 	}
 	opener := &issue82Opener{sessions: []*issue82Session{sess}}
 
-	res, err := RunWorkPhase(ctx, WorkSessionConfig{
+	res, err := runGenericWorkPhase(ctx, GenericPhaseConfig{
 		Opener:                opener,
 		Prompt:                "start work",
 		Hooks:                 hooks,
@@ -336,7 +335,7 @@ func TestWorkCorruptedHistoryRecoveryReinjectsBoundedLatestTwoDiaries(t *testing
 			}
 			diaries[2]["completed"] = []string{huge}
 			for i, payload := range diaries {
-				out := issue82CallHost(t, tctx, s.cfg, fmt.Sprintf("tc-rec-ckpt-%d", i), ToolSofaCheckpoint, payload)
+				out := issue82CallHost(t, tctx, s.cfg, fmt.Sprintf("tc-rec-ckpt-%d", i), DefaultProtocolToolNames().Checkpoint, payload)
 				require.Equal(t, runtime.HostToolResultSuccess, out.ResultType)
 			}
 			return runtime.TurnSummary{}, issue82HarnessError(400, runtime.ErrorCategoryInternal,
@@ -348,7 +347,7 @@ func TestWorkCorruptedHistoryRecoveryReinjectsBoundedLatestTwoDiaries(t *testing
 	})
 	opener := &issue82Opener{sessions: []*issue82Session{poisoned, replacement}}
 
-	_, err := RunWorkPhase(ctx, WorkSessionConfig{
+	_, err := runGenericWorkPhase(ctx, GenericPhaseConfig{
 		Opener:       opener,
 		BaseSession:  runtime.SessionConfig{SessionID: "stale", ResumeSessionID: "resumed-history", SystemPrompt: "BASE_SYSTEM_PROMPT"},
 		Prompt:       "finish the task",
@@ -407,7 +406,7 @@ func TestWorkSessionNotFoundFallbackInjectsRecentDiarySummary(t *testing.T) {
 	})
 	opener := &recentDiaryFallbackOpener{sessions: []*issue82Session{sess}}
 
-	res, err := RunWorkPhase(ctx, WorkSessionConfig{
+	res, err := runGenericWorkPhase(ctx, GenericPhaseConfig{
 		Opener:       opener,
 		BaseSession:  runtime.SessionConfig{ResumeSessionID: "missing-session", SystemPrompt: "BASE_SYSTEM_PROMPT"},
 		Prompt:       "continue work",
@@ -501,8 +500,8 @@ func TestReadOnlyRolesNeverReceiveRecentDiarySummaries(t *testing.T) {
 	for _, role := range []string{"qc", "expert1", "expert2", " EXPERT1 "} {
 		t.Run(role, func(t *testing.T) {
 			gates := newTestGateController(GateControllerConfig{
-				SessionRole: role,
-				Policy:      testReadOnlyPolicy(role),
+				SessionRole:            role,
+				ReadOnlyCheckpointRole: true,
 				InitialRecentDiaries: []TimelineCheckpoint{{
 					Seq: 1,
 					Diary: DiaryInput{
@@ -511,7 +510,7 @@ func TestReadOnlyRolesNeverReceiveRecentDiarySummaries(t *testing.T) {
 					},
 				}},
 			})
-			recovery := newSessionRecovery(nil, runtime.SessionConfig{}, "READONLY_FALLBACK_SECRET", nil, gates, false, nil, nil)
+			recovery := newSessionRecovery(nil, runtime.SessionConfig{}, func() string { return "READONLY_FALLBACK_SECRET" }, nil, gates, false, nil, nil)
 			recovery.sessionRole = role
 			prompt := recovery.recoveryPrompt()
 			assert.NotContains(t, prompt, "READONLY_SECRET_COMPLETED")
@@ -521,7 +520,7 @@ func TestReadOnlyRolesNeverReceiveRecentDiarySummaries(t *testing.T) {
 			sess := newIssue82Session("readonly-" + strings.TrimSpace(role))
 			sess.turns = []issue82Turn{
 				func(tctx context.Context, s *issue82Session, _ string) (runtime.TurnSummary, error) {
-					out := issue82CallHost(t, tctx, s.cfg, "tc-ro-ckpt", ToolSofaCheckpoint, map[string]any{
+					out := issue82CallHost(t, tctx, s.cfg, "tc-ro-ckpt", DefaultProtocolToolNames().Checkpoint, map[string]any{
 						"completed":  []string{"READONLY_SUBMITTED_COMPLETED"},
 						"next_steps": []string{"READONLY_SUBMITTED_NEXT"},
 					})
@@ -536,13 +535,13 @@ func TestReadOnlyRolesNeverReceiveRecentDiarySummaries(t *testing.T) {
 				},
 			}
 			opener := &issue82Opener{sessions: []*issue82Session{sess}}
-			_, err := RunWorkPhase(context.Background(), WorkSessionConfig{
-				Opener:       opener,
-				Prompt:       "start",
-				DiarySummary: "READONLY_FALLBACK_SECRET",
-				Hooks:        &issue82Hooks{},
-				SessionRole:  role,
-				Policy:       testReadOnlyPolicy(role),
+			_, err := runGenericWorkPhase(context.Background(), GenericPhaseConfig{
+				Opener:                 opener,
+				Prompt:                 "start",
+				DiarySummary:           "READONLY_FALLBACK_SECRET",
+				Hooks:                  &issue82Hooks{},
+				SessionRole:            role,
+				ReadOnlyCheckpointRole: true,
 				InitialRecentDiaries: []TimelineCheckpoint{{
 					Seq: 1,
 					Diary: DiaryInput{

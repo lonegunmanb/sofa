@@ -17,6 +17,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/provider"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	internalsession "github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/artifact"
@@ -166,18 +167,18 @@ const (
 // ArbitrationDecisionContext is the durable duo_review evidence attached to an arbitration card so
 // the dashboard can render both expert opinions and the exact e2 result awaiting approval.
 type ArbitrationDecisionContext struct {
-	TriggerRound      int                        `json:"trigger_round"`
-	RouteReason       string                     `json:"route_reason,omitempty"`
-	SplitReason       string                     `json:"split_reason,omitempty"`
-	FailedCriteria    []string                   `json:"failed_criteria,omitempty"`
-	QCSummary         string                     `json:"qc_summary,omitempty"`
-	Expert1           *session.ArbitratorOpinion `json:"expert1,omitempty"`
-	Expert2           *session.ArbitratorOpinion `json:"expert2,omitempty"`
-	IsOverrideConfirm bool                       `json:"is_override_confirm,omitempty"`
-	IsBudgetExhausted bool                       `json:"is_budget_exhausted,omitempty"`
-	ArbitrationsUsed  int                        `json:"arbitrations_used,omitempty"`
-	MaxArbitrations   int                        `json:"max_arbitrations,omitempty"`
-	ResultJSON        json.RawMessage            `json:"result_json,omitempty"`
+	TriggerRound      int                                `json:"trigger_round"`
+	RouteReason       string                             `json:"route_reason,omitempty"`
+	SplitReason       string                             `json:"split_reason,omitempty"`
+	FailedCriteria    []string                           `json:"failed_criteria,omitempty"`
+	QCSummary         string                             `json:"qc_summary,omitempty"`
+	Expert1           *internalsession.ArbitratorOpinion `json:"expert1,omitempty"`
+	Expert2           *internalsession.ArbitratorOpinion `json:"expert2,omitempty"`
+	IsOverrideConfirm bool                               `json:"is_override_confirm,omitempty"`
+	IsBudgetExhausted bool                               `json:"is_budget_exhausted,omitempty"`
+	ArbitrationsUsed  int                                `json:"arbitrations_used,omitempty"`
+	MaxArbitrations   int                                `json:"max_arbitrations,omitempty"`
+	ResultJSON        json.RawMessage                    `json:"result_json,omitempty"`
 	// The exact arbitration pause checkpoint fingerprint carried into approve_e2.
 	CheckpointSeq   uint64 `json:"checkpoint_seq,omitempty"`
 	FinalSHA        string `json:"final_sha,omitempty"`

@@ -187,12 +187,12 @@ func issue82CallHost(t *testing.T, ctx context.Context, cfg runtime.SessionConfi
 
 func issue82CompleteWork(t *testing.T, ctx context.Context, s *issue82Session) (runtime.TurnSummary, error) {
 	t.Helper()
-	posted := issue82CallHost(t, ctx, s.cfg, "tc-post-board", ToolSofaPostMessage, map[string]any{
+	posted := issue82CallHost(t, ctx, s.cfg, "tc-post-board", DefaultProtocolToolNames().PostMessage, map[string]any{
 		"message": "acknowledged interjections",
 	})
 	require.Equal(t, runtime.HostToolResultSuccess, posted.ResultType)
 	require.Contains(t, posted.TextResultForLLM, `"accepted":true`)
-	completed := issue82CallHost(t, ctx, s.cfg, "tc-complete-work", ToolSofaCompleteWork, map[string]any{
+	completed := issue82CallHost(t, ctx, s.cfg, "tc-complete-work", DefaultProtocolToolNames().Complete, map[string]any{
 		"summary": "completed after orphaned-tool recovery",
 	})
 	require.Equal(t, runtime.HostToolResultSuccess, completed.ResultType)
@@ -270,7 +270,7 @@ func TestIssue82_MidFlightInterjectionDeferredAndRecoveredWithFreshSession(t *te
 			require.NoError(t, issue82PostTool(tctx, s.cfg, "tc-inflight-1", "view", true))
 			require.NoError(t, issue82PostTool(tctx, s.cfg, "tc-inflight-2", "view", true))
 
-			checkpoint := issue82CallHost(t, tctx, s.cfg, "tc-ckpt", ToolSofaCheckpoint, map[string]any{
+			checkpoint := issue82CallHost(t, tctx, s.cfg, "tc-ckpt", DefaultProtocolToolNames().Checkpoint, map[string]any{
 				"completed":  []string{"CHECKPOINT_ISSUE82_COMPLETED"},
 				"next_steps": []string{"CHECKPOINT_ISSUE82_NEXT"},
 			})
@@ -298,7 +298,7 @@ func TestIssue82_MidFlightInterjectionDeferredAndRecoveredWithFreshSession(t *te
 	})
 	opener := &issue82Opener{sessions: []*issue82Session{poisoned, replacement}}
 
-	res, err := RunWorkPhase(ctx, WorkSessionConfig{
+	res, err := runGenericWorkPhase(ctx, GenericPhaseConfig{
 		Opener: opener,
 		BaseSession: runtime.SessionConfig{
 			SessionID:             "stale-session-id",
@@ -360,9 +360,11 @@ func TestIssue82_TurnZeroOrphanedToolOutputOfFreshSessionRecovers(t *testing.T) 
 				return issue82CompleteWork(t, ctx, s)
 			}),
 		}}
-		res, err := RunWorkPhase(context.Background(), WorkSessionConfig{
-			Opener: opener,
-			Prompt: "first ever turn",
+		res, err := RunGenericPhase(context.Background(), GenericPhaseConfig{
+			EnableRecovery:     true,
+			BuildProtocolTools: genericRecoveryTestTools,
+			Opener:             opener,
+			Prompt:             "first ever turn",
 		})
 		require.NoError(t, err)
 		assert.Equal(t, OutcomeSucceeded, res.Outcome.Status)
@@ -381,7 +383,9 @@ func TestIssue82_TurnZeroOrphanedToolOutputOfFreshSessionRecovers(t *testing.T) 
 					return runtime.TurnSummary{}, turnErr
 				}),
 			}}
-			_, err := RunWorkPhase(context.Background(), WorkSessionConfig{Opener: opener, Prompt: "first turn"})
+			_, err := RunGenericPhase(context.Background(), GenericPhaseConfig{
+				Opener: opener, Prompt: "first turn", EnableRecovery: true,
+			})
 			require.Error(t, err)
 			assert.Len(t, opener.opened, 1, "non-orphaned turn-zero errors must not open a replacement")
 		}
@@ -399,11 +403,12 @@ func TestIssue82_PersistentOrphanedToolOutputStopsAtBound(t *testing.T) {
 	opener := &issue82Opener{sessions: sessions}
 	var events []runtime.Event
 
-	res, err := RunWorkPhase(context.Background(), WorkSessionConfig{
-		Opener:      opener,
-		BaseSession: runtime.SessionConfig{ResumeSessionID: "resumed-history"},
-		Prompt:      "keep trying",
-		OnEvent:     func(ev runtime.Event) { events = append(events, ev) },
+	res, err := RunGenericPhase(context.Background(), GenericPhaseConfig{
+		EnableRecovery: true,
+		Opener:         opener,
+		BaseSession:    runtime.SessionConfig{ResumeSessionID: "resumed-history"},
+		Prompt:         "keep trying",
+		OnEvent:        func(ev runtime.Event) { events = append(events, ev) },
 	})
 
 	require.Error(t, err)
@@ -440,10 +445,11 @@ func TestIssue82_PermanentFailuresNeverReset(t *testing.T) {
 				return runtime.TurnSummary{}, tc.err
 			})
 			opener := &issue82Opener{sessions: []*issue82Session{poisoned}}
-			res, err := RunWorkPhase(context.Background(), WorkSessionConfig{
-				Opener:      opener,
-				BaseSession: runtime.SessionConfig{ResumeSessionID: "resumed-history"},
-				Prompt:      "continue",
+			res, err := RunGenericPhase(context.Background(), GenericPhaseConfig{
+				EnableRecovery: true,
+				Opener:         opener,
+				BaseSession:    runtime.SessionConfig{ResumeSessionID: "resumed-history"},
+				Prompt:         "continue",
 			})
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.err.Message)
@@ -589,7 +595,7 @@ func TestIssue82_RepeatedFreshSessionRecoveryPreservesPendingInterjections(t *te
 	})
 	opener := &issue82Opener{sessions: []*issue82Session{poisoned, freshFirst, freshSecond}}
 
-	res, err := RunWorkPhase(context.Background(), WorkSessionConfig{
+	res, err := runGenericWorkPhase(context.Background(), GenericPhaseConfig{
 		Opener: opener,
 		Hooks:  hooks,
 		Prompt: "retry until fresh",
@@ -623,8 +629,7 @@ func TestIssue82_RepeatedFreshSessionRecoveryPreservesPendingInterjections(t *te
 func TestIssue82TurnGateStreamStartedCallNotReclaimedAsOrphan(t *testing.T) {
 	ctx := context.Background()
 	gates := newSlice238Gate(GateControllerConfig{})
-	_, handlers := WorkProtocolTools(gates, WorkProtocolOptions{})
-	completeWork := handlers[ToolSofaCompleteWork]
+	_, completeWork := NewCompleteTool(DefaultProtocolToolNames().Complete, "", gates, nil)
 	require.NotNil(t, completeWork)
 
 	pre, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
@@ -645,7 +650,7 @@ func TestIssue82TurnGateStreamStartedCallNotReclaimedAsOrphan(t *testing.T) {
 
 	out, err := completeWork(ctx, runtime.ToolInvocation{
 		ToolCallID:    "done-live",
-		ToolName:      ToolSofaCompleteWork,
+		ToolName:      DefaultProtocolToolNames().Complete,
 		ArgumentsJSON: []byte(`{"summary":"done"}`),
 	})
 	require.NoError(t, err)

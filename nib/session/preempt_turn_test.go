@@ -246,16 +246,16 @@ func newWiringOpener(sess *handoffTestSession) *handoffTestOpener {
 func openWiredWorkPhase(t *testing.T, ctx context.Context, namespace string) wiredPhase {
 	t.Helper()
 	sess := newWiringSession("work-wired")
-	cfg := WorkSessionConfig{
+	cfg := genericWorkPhaseConfig(GenericPhaseConfig{
 		Opener:              newWiringOpener(sess),
 		BaseSession:         runtime.SessionConfig{HostToolNamespace: namespace},
 		SessionRole:         "worker",
 		SessionCloseTimeout: time.Second,
-	}
+	})
 	holder := &sessionHolder{}
-	setup, err := prepareWorkPhase(cfg, holder)
+	setup, err := prepareGenericPhase(cfg, holder)
 	require.NoError(t, err)
-	opened, err := openWorkPhaseSession(ctx, cfg, setup, holder)
+	opened, err := openGenericPhaseSession(ctx, cfg, setup, holder)
 	require.NoError(t, err)
 	t.Cleanup(func() { opened.closeCurrent(opened.session) })
 	return wiredPhase{opened: opened, gates: setup.gates, session: sess}
@@ -265,11 +265,16 @@ func openWiredQCPhase(t *testing.T, ctx context.Context, namespace string) wired
 	t.Helper()
 	sess := newWiringSession("qc-wired")
 	cfg := GenericPhaseConfig{
-		Opener:              newWiringOpener(sess),
-		BaseSession:         runtime.SessionConfig{PermissionMode: readOnlyPermissionMode, HostToolNamespace: namespace},
-		SessionRole:         "qc",
-		ReadOnly:            true,
-		ReadOnlyExecMode:    turngatedomain.ReadOnlyExecAllow,
+		Opener:                 newWiringOpener(sess),
+		BaseSession:            runtime.SessionConfig{PermissionMode: readOnlyPermissionMode, HostToolNamespace: namespace},
+		SessionRole:            "qc",
+		ReadOnly:               true,
+		ReadOnlyCheckpointRole: true,
+		ReadOnlyExecMode:       turngatedomain.ReadOnlyExecAllow,
+		HandoffPolicy: HandoffPolicy{
+			StructuredHandoffOnly: true,
+			MaxRotations:          2,
+		},
 		Policy:              SessionPolicy{ReviewOnly: true, SuppressDiarySummary: true},
 		SessionCloseTimeout: time.Second,
 	}
@@ -282,7 +287,7 @@ func openWiredQCPhase(t *testing.T, ctx context.Context, namespace string) wired
 	return wiredPhase{opened: opened, gates: setup.gates, session: sess}
 }
 
-func openWiredArbitratorPhase(t *testing.T, ctx context.Context, namespace string) wiredPhase {
+func openWiredReadOnlyPhase(t *testing.T, ctx context.Context, namespace string) wiredPhase {
 	t.Helper()
 	sess := newWiringSession("arb-wired")
 	cfg := GenericPhaseConfig{
@@ -425,8 +430,8 @@ func TestRunner_FivePhaseTurnGateWiring(t *testing.T) {
 		phase := openWiredQCPhase(t, ctx, namespace)
 		assertPhaseTurnGateWiring(t, ctx, phase, namespace, true)
 	})
-	t.Run("arbitrator", func(t *testing.T) {
-		phase := openWiredArbitratorPhase(t, ctx, namespace)
+	t.Run("readonly", func(t *testing.T) {
+		phase := openWiredReadOnlyPhase(t, ctx, namespace)
 		assertPhaseTurnGateWiring(t, ctx, phase, namespace, true)
 	})
 	t.Run("work_negotiation", func(t *testing.T) {

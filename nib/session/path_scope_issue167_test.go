@@ -70,6 +70,22 @@ func TestIssue167_ValidateWritablePathGrant_AcceptsBoundaryValues(t *testing.T) 
 	assert.Len(t, got, MaxWritablePathGrants)
 }
 
+func TestIssue167_ValidateWritablePathGrantWithControlDirs(t *testing.T) {
+	t.Parallel()
+
+	got, err := ValidateWritablePathGrantWithControlDirs([]string{"docs/.sofa/state"}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"docs/.sofa/state"}, got)
+
+	got, err = ValidateWritablePathGrantWithControlDirs([]string{"docs/.sofa/state"}, []string{".git", ".sofa"})
+	require.ErrorContains(t, err, "control paths")
+	assert.Nil(t, got)
+
+	got, err = ValidateWritablePathGrantWithControlDirs([]string{"docs/.nib/state"}, nil)
+	require.ErrorContains(t, err, "control paths")
+	assert.Nil(t, got)
+}
+
 func TestIssue167_ValidateWritablePathGrant_RejectsInvalidEntries(t *testing.T) {
 	t.Parallel()
 
@@ -91,13 +107,13 @@ func TestIssue167_ValidateWritablePathGrant_RejectsInvalidEntries(t *testing.T) 
 		{name: "dotdot traversal", paths: []string{"src/../secret"}, wantErr: "traversal"},
 		{name: "dotdot prefix", paths: []string{"../secret"}, wantErr: "traversal"},
 		{name: "dotdot alone", paths: []string{".."}, wantErr: "traversal"},
-		{name: "git root", paths: []string{".git"}, wantErr: ".git or .sofa"},
-		{name: "git child", paths: []string{".git/config"}, wantErr: ".git or .sofa"},
-		{name: "nested git", paths: []string{"sub/.git/hooks"}, wantErr: ".git or .sofa"},
-		{name: "git case insensitive", paths: []string{"src/.GIT/config"}, wantErr: ".git or .sofa"},
-		{name: "sofa root", paths: []string{".sofa"}, wantErr: ".git or .sofa"},
-		{name: "sofa child", paths: []string{".sofa/recipes/x.hcl"}, wantErr: ".git or .sofa"},
-		{name: "nested sofa case insensitive", paths: []string{"a/.Sofa/state"}, wantErr: ".git or .sofa"},
+		{name: "git root", paths: []string{".git"}, wantErr: ".git or .nib"},
+		{name: "git child", paths: []string{".git/config"}, wantErr: ".git or .nib"},
+		{name: "nested git", paths: []string{"sub/.git/hooks"}, wantErr: ".git or .nib"},
+		{name: "git case insensitive", paths: []string{"src/.GIT/config"}, wantErr: ".git or .nib"},
+		{name: "nib root", paths: []string{".nib"}, wantErr: ".git or .nib"},
+		{name: "nib child", paths: []string{".nib/artifacts/x"}, wantErr: ".git or .nib"},
+		{name: "nested nib case insensitive", paths: []string{"a/.Nib/state"}, wantErr: ".git or .nib"},
 		{name: "nul byte", paths: []string{"src/\x00file"}, wantErr: "control"},
 		{name: "newline", paths: []string{"src/\nfile"}, wantErr: "control"},
 		{name: "tab", paths: []string{"src/\tfile"}, wantErr: "control"},
@@ -192,7 +208,7 @@ func TestIssue167_DecisionRequest_RequestedWritablePathsValidation(t *testing.T)
 		{name: "absolute", paths: []string{"/etc"}},
 		{name: "traversal", paths: []string{"src/../.git"}},
 		{name: "git", paths: []string{".git/config"}},
-		{name: "sofa", paths: []string{".sofa/state"}},
+		{name: "nib", paths: []string{".nib/state"}},
 	}
 	for _, tc := range invalid {
 		t.Run(tc.name, func(t *testing.T) {
