@@ -28,6 +28,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/sysinfo"
 	"github.com/lonegunmanb/sofa/nib/worker"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
+	"github.com/lonegunmanb/sofa/nib/worker/executor/container"
 	processexecutor "github.com/lonegunmanb/sofa/nib/worker/executor/process"
 	"github.com/lonegunmanb/sofa/nib/worker/secrets"
 	githosthelper "github.com/lonegunmanb/sofa/pkg/hosthelper/git"
@@ -528,6 +529,9 @@ func buildWorkerExecutors(
 	builtin := executor.NewBuiltinExecutor()
 	if err := builtin.Register(checkpointfailover.DemoExecutorName, checkpointfailover.NewDemoExecutor()); err != nil {
 		return nil, fmt.Errorf("register %s executor: %w", checkpointfailover.DemoExecutorName, err)
+	}
+	if err := builtin.Register(container.ExecutorName, container.New()); err != nil {
+		return nil, fmt.Errorf("register %s executor: %w", container.ExecutorName, err)
 	}
 	paths, err := resolveWorkerExecutorPlugins(cfg.executorPlugins, cmd.Flags().Changed("executor-plugin"))
 	if err != nil {

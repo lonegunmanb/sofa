@@ -395,7 +395,5 @@ func TestBuildWorkerExecutorsRegistersContainer(t *testing.T) {
 	require.NotNil(t, registry)
 	require.Contains(t, registry.SupportedExecutors(), checkpointfailover.DemoExecutorName)
 
-	// PENDING_IMPL: the built-in container executor is registered and advertised.
-	t.Skip("pending implementation in next worker")
 	require.Contains(t, registry.SupportedExecutors(), "sandbox.container")
 }

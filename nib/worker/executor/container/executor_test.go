@@ -28,9 +28,6 @@ const (
 	containerID = "test-container"
 )
 
-// The next worker can enable all contract assertions while implementing the executor.
-var containerImplementationPending = true
-
 type testRuntime struct {
 	executor.Runtime // Unused capabilities must not be called.
 	sandbox          *sandboxSpy
@@ -179,10 +176,6 @@ func rejectPayloads(t *testing.T, cases map[string]string) {
 			rt.sandbox.caps.SupportedRuntimes = []string{"podman", "docker", "host", "kirk", "gvisor"}
 			out, err := New().Execute(t.Context(), task, rt)
 
-			// PENDING_IMPL: reject invalid wire payloads before mutating the sandbox.
-			if containerImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			failed(t, out, err)
 			check(t, "sandbox calls", len(rt.sandbox.trace()), 0)
 		})
@@ -276,10 +269,6 @@ func TestContainerRuntimeSelectionAndNilCapabilities(t *testing.T) {
 			rt.sandbox.caps.SupportedRuntimes = tc.caps
 			out, err := New().Execute(t.Context(), task, rt) // No event or artifact capability.
 
-			// PENDING_IMPL: select a supported runtime and accept trailing whitespace with optional sinks unset.
-			if containerImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			if tc.want == "" {
 				failed(t, out, err)
 				check(t, "sandbox calls", len(rt.sandbox.trace()), 0)
@@ -492,10 +481,6 @@ func TestContainerOneshotStagesInputsAndPublishesOutputs(t *testing.T) {
 	}
 	out, err := New().Execute(t.Context(), task, rt)
 
-	// PENDING_IMPL: enforce sandbox requests, staged bytes, rewind-before-Put, and event wire contracts.
-	if containerImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	mustOK(t, err)
 	check(t, "status", out.Status, model.TaskStatusSucceeded)
 	check(t, "input Get requests", gets, []string{inputKey + "@" + hashHex(inputBody), inputKey + "@" + hashHex(inputBody)})
@@ -546,10 +531,6 @@ func TestContainerOneshotMountsOutputsWithoutInputs(t *testing.T) {
 	}
 	out, err := New().Execute(t.Context(), task, rt)
 
-	// PENDING_IMPL: mount /outputs on a no-input task and upload the report written through it.
-	if containerImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	check(t, "mounts without inputs", rt.sandbox.container.Mounts, wantMounts)
 	mustOK(t, err)
 	check(t, "status", out.Status, model.TaskStatusSucceeded)
@@ -676,10 +657,6 @@ func testInputFailures(t *testing.T) {
 			}
 			out, err := New().Execute(t.Context(), task, rt)
 
-			// PENDING_IMPL: reject invalid input without executing or publishing a failed file.
-			if containerImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			failed(t, out, err)
 			for _, call := range rt.sandbox.trace() {
 				if strings.HasPrefix(call, "exec:") {
@@ -762,10 +739,6 @@ func testOutputLimits(t *testing.T) {
 			}
 			out, err := New().Execute(t.Context(), task, rt)
 
-			// PENDING_IMPL: fail the attempt without uploading the offending output.
-			if containerImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			failed(t, out, err)
 			if len(puts) > tc.maxPuts {
 				t.Errorf("attempted excess uploads: %v", puts)
@@ -810,10 +783,7 @@ func testJailedPaths(t *testing.T) {
 			}
 			mustOK(t, os.MkdirAll(filepath.Dir(link), 0o700))
 			if err := os.Symlink(target, link); err != nil {
-				if errors.Is(err, os.ErrPermission) {
-					t.Skipf("symlink fixture unavailable: %v", err)
-				}
-				t.Fatal(err)
+				t.Fatalf("symlink fixture unavailable: %v", err)
 			}
 			gets, puts := 0, 0
 			rt.artifacts = artifactSpy{
@@ -838,10 +808,6 @@ func testJailedPaths(t *testing.T) {
 			}
 			out, err := New().Execute(t.Context(), task, rt)
 
-			// PENDING_IMPL: refuse symlinked roots and descendants before reading or writing artifacts.
-			if containerImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			failed(t, out, err)
 			check(t, "artifact IO", []int{gets, puts}, []int{0, 0})
 			data, err := os.ReadFile(existing)
@@ -877,14 +843,7 @@ func testInRootOutputAlias(t *testing.T) {
 	}
 	out, err := New().Execute(t.Context(), task, rt)
 
-	// PENDING_IMPL: reject an output symlink even when it resolves inside /outputs.
-	if containerImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	check(t, "main ExecStream reached", execCalled, true)
-	if errors.Is(symlinkErr, os.ErrPermission) {
-		t.Skipf("symlink fixture unavailable: %v", symlinkErr)
-	}
 	mustOK(t, symlinkErr)
 	failed(t, out, err)
 	check(t, "upload calls for in-root alias", puts, 0)
@@ -919,10 +878,6 @@ func testOutputKeys(t *testing.T) {
 		attempts = append(attempts, result{out, err, tc.namespace, tc.attempt, tc.body})
 	}
 
-	// PENDING_IMPL: normalized keys are deterministic and isolate owners and attempts.
-	if containerImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	var keys []string
 	for _, a := range attempts {
 		mustOK(t, a.err)
@@ -962,10 +917,6 @@ func TestContainerRejectsInvalidOutputNamespace(t *testing.T) {
 	}}
 	out, err := New().Execute(t.Context(), task, rt)
 
-	// PENDING_IMPL: invalid namespaces must not reach Put even if the store accepts the key.
-	if containerImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	failed(t, out, err)
 	check(t, "Put calls", puts, 0)
 }
@@ -1002,10 +953,6 @@ func TestContainerExitSettlement(t *testing.T) {
 			}
 			out, err := New().Execute(t.Context(), task, rt)
 
-			// PENDING_IMPL: service exit and oneshot/transport failures never publish outputs.
-			if containerImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			failed(t, out, err)
 			check(t, "upload calls", uploaded, 0)
 			check(t, "lifecycle", rt.sandbox.trace(), []string{"create sandbox", "create container: " + sandboxID, "start: " + containerID, "exec: " + containerID + " work", "remove: " + containerID, "destroy: " + sandboxID})
@@ -1048,10 +995,6 @@ func testTeardown(t *testing.T) {
 			}
 			out, err := New().Execute(ctx, task, rt)
 
-			// PENDING_IMPL: reverse only acquired resources, and destroy even if removal errors.
-			if containerImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			if tc.cancel {
 				if !errors.Is(err, context.Canceled) {
 					t.Fatalf("Execute error = %v; want context.Canceled", err)
@@ -1119,10 +1062,6 @@ func TestCappedChunkCollectorSilentlyTruncates(t *testing.T) {
 	err3 := accept(executor.ExecStreamChunk{Stream: "stdout", Data: []byte("discarded tail")})
 	got := capture()
 
-	// PENDING_IMPL: keep the ordered first 4 KiB across chunks and never abort ExecStream.
-	if containerImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	mustOK(t, errors.Join(err1, err2, err3))
 	check(t, "capture size", len(got), 4096)
 	check(t, "retained bytes", got, prefix+"b")
@@ -1174,10 +1113,6 @@ func TestContainerReadinessThresholds(t *testing.T) {
 		out, execErr = New().Execute(ctx, task, reporter)
 	})
 
-	// PENDING_IMPL: emit exactly the three threshold transitions through both runtime seams.
-	if containerImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	mustOK(t, execErr)
 	check(t, "status", out.Status, model.TaskStatusSucceeded)
 	check(t, "observed transitions before each sample", priorTransitions, []int{0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 3})
@@ -1265,10 +1200,6 @@ func testProbeDrain(t *testing.T) {
 				finalTrace = spy.trace()
 			})
 
-			// PENDING_IMPL: await in-flight probe exit before collection, cleanup, or return.
-			if containerImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			check(t, "probe default timeout", probeTimeout, int32(3))
 			check(t, "returned while probe held", finishedWhileHeld, false)
 			if indexOf(heldTrace, "probe canceled") < 0 {
@@ -1310,4 +1241,401 @@ func indexOf(xs []string, want string) int {
 		}
 	}
 	return -1
+}
+
+type emissionRecord struct {
+	event       executor.Event
+	ctxErr      error
+	hasDeadline bool
+	remaining   time.Duration
+}
+
+type contextAwareEventSink struct {
+	mu      sync.Mutex
+	records []emissionRecord
+}
+
+func (s *contextAwareEventSink) Emit(ctx context.Context, event executor.Event) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	deadline, hasDeadline := ctx.Deadline()
+	remaining := time.Duration(0)
+	if hasDeadline {
+		remaining = time.Until(deadline)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	event.Payload = append(json.RawMessage(nil), event.Payload...)
+	s.records = append(s.records, emissionRecord{
+		event:       event,
+		ctxErr:      ctx.Err(),
+		hasDeadline: hasDeadline,
+		remaining:   remaining,
+	})
+	return nil
+}
+
+func (s *contextAwareEventSink) snapshot() []emissionRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]emissionRecord(nil), s.records...)
+}
+
+func TestContainerCanceledStageEmitsTerminalEventWithBoundedContext(t *testing.T) {
+	task, rt := setup(t, goodPayload)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	sink := &contextAwareEventSink{}
+	rt.events = sink
+	rt.sandbox.exec = func(execCtx context.Context, _ executor.ExecStreamRequest, _ func(executor.ExecStreamChunk) error) (executor.ExecStreamResult, error) {
+		cancel()
+		return executor.ExecStreamResult{}, execCtx.Err()
+	}
+	out, err := New().Execute(ctx, task, rt)
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Execute error = %v; want context.Canceled", err)
+	}
+	check(t, "canceled outcome", out, executor.Outcome{})
+	records := sink.snapshot()
+	events := make([]executor.Event, len(records))
+	for i, record := range records {
+		events[i] = record.event
+	}
+	checkStages(t, events, []string{"prepare", "pull", "run"}, "failed")
+	terminal := terminalStageRecord(t, records, "run", "failed")
+	check(t, "terminal context error", terminal.ctxErr, nil)
+	check(t, "terminal context has deadline", terminal.hasDeadline, true)
+	if terminal.remaining <= 0 || terminal.remaining > stageTerminalEventTimeout {
+		t.Errorf("terminal emission remaining = %v; want (0, %v]", terminal.remaining, stageTerminalEventTimeout)
+	}
+	check(t, "cleanup trace", rt.sandbox.trace(), []string{
+		"create sandbox", "create container: " + sandboxID, "start: " + containerID,
+		"exec: " + containerID + " work", "remove: " + containerID, "destroy: " + sandboxID,
+	})
+}
+
+func terminalStageRecord(t *testing.T, records []emissionRecord, id, status string) emissionRecord {
+	t.Helper()
+	for _, record := range records {
+		if record.event.Type != "nib.task.stage" {
+			continue
+		}
+		var stage stageWire
+		if err := json.Unmarshal(record.event.Payload, &stage); err != nil {
+			continue
+		}
+		if stage.ID == id && stage.Status == status {
+			return record
+		}
+	}
+	t.Fatalf("missing %s/%s stage event in %+v", id, status, records)
+	return emissionRecord{}
+}
+
+type cancelScenario struct {
+	name             string
+	wantSandboxCalls bool
+	setup            func(t *testing.T, task *executor.AssignedTask, rt *testRuntime, cancel context.CancelFunc)
+}
+
+func TestContainerCancellationPrecedence(t *testing.T) {
+	scenarios := []cancelScenario{
+		{
+			name: "prepare get error",
+			setup: func(t *testing.T, task *executor.AssignedTask, rt *testRuntime, cancel context.CancelFunc) {
+				task.Spec.Inputs = []model.ArtifactRef{{Name: "src", RelPath: "src.txt", BlobKey: "ns/blue.team/src"}}
+				rt.artifacts = artifactSpy{get: func(ctx context.Context, key, _ string) (io.ReadCloser, blob.ObjectMeta, error) {
+					cancel()
+					return nil, blob.ObjectMeta{}, fmt.Errorf("get failed: %w", ctx.Err())
+				}}
+			},
+		},
+		{
+			name: "prepare get success",
+			setup: func(t *testing.T, task *executor.AssignedTask, rt *testRuntime, cancel context.CancelFunc) {
+				task.Spec.Inputs = []model.ArtifactRef{{Name: "src", RelPath: "src.txt", BlobKey: "ns/blue.team/src"}}
+				rt.artifacts = artifactSpy{get: func(_ context.Context, key, _ string) (io.ReadCloser, blob.ObjectMeta, error) {
+					cancel()
+					return io.NopCloser(strings.NewReader("input bytes")), blob.ObjectMeta{Key: key}, nil
+				}}
+			},
+		},
+		{
+			name:             "collect put error",
+			wantSandboxCalls: true,
+			setup: func(t *testing.T, task *executor.AssignedTask, rt *testRuntime, cancel context.CancelFunc) {
+				task.Spec.Payload = json.RawMessage(outputPayload(t, []OutputArtifact{{Name: "out", RelPath: "out.txt"}}))
+				writeFile(t, filepath.Join(rt.sandbox.caps.ScratchDir, "outputs", "out.txt"), "output bytes")
+				rt.artifacts = artifactSpy{put: func(ctx context.Context, key string, r io.Reader, sha string) (blob.ObjectMeta, error) {
+					cancel()
+					return blob.ObjectMeta{}, fmt.Errorf("put failed: %w", ctx.Err())
+				}}
+			},
+		},
+		{
+			name:             "collect final put success",
+			wantSandboxCalls: true,
+			setup: func(t *testing.T, task *executor.AssignedTask, rt *testRuntime, cancel context.CancelFunc) {
+				task.Spec.Payload = json.RawMessage(outputPayload(t, []OutputArtifact{{Name: "out", RelPath: "out.txt"}}))
+				writeFile(t, filepath.Join(rt.sandbox.caps.ScratchDir, "outputs", "out.txt"), "output bytes")
+				rt.artifacts = artifactSpy{put: func(_ context.Context, key string, r io.Reader, sha string) (blob.ObjectMeta, error) {
+					n, err := io.Copy(io.Discard, r)
+					cancel()
+					return blob.ObjectMeta{Key: key, SHA256: sha, SizeBytes: n}, err
+				}}
+			},
+		},
+	}
+	for _, tc := range scenarios {
+		t.Run(tc.name, func(t *testing.T) {
+			runCancelScenario(t, tc)
+		})
+	}
+}
+
+func runCancelScenario(t *testing.T, tc cancelScenario) {
+	task, rt := setup(t, goodPayload)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	events := &eventSpy{}
+	rt.events = events
+	tc.setup(t, &task, rt, cancel)
+	out, err := New().Execute(ctx, task, rt)
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Execute error = %v; want context.Canceled", err)
+	}
+	check(t, "canceled outcome", out, executor.Outcome{})
+	if tc.wantSandboxCalls {
+		check(t, "cleanup trace", rt.sandbox.trace(), []string{
+			"create sandbox", "create container: " + sandboxID, "start: " + containerID,
+			"exec: " + containerID + " work", "remove: " + containerID, "destroy: " + sandboxID,
+		})
+		check(t, "cleanup calls", len(rt.sandbox.cleanup), 2)
+		for _, c := range rt.sandbox.cleanup {
+			check(t, "cleanup context error", c.err, nil)
+			if c.deadline.IsZero() {
+				t.Errorf("cleanup context has no deadline: %+v", c)
+			}
+		}
+		checkStages(t, events.snapshot(), []string{"prepare", "pull", "run", "collect_outputs"}, "failed")
+	} else {
+		check(t, "sandbox calls", len(rt.sandbox.trace()), 0)
+		checkStages(t, events.snapshot(), []string{"prepare"}, "failed")
+	}
+}
+
+func TestContainerSliceHasNoSkippedCases(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	mustOK(t, err)
+	skipToken := "t." + "Skip"
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") {
+			continue
+		}
+		data, err := os.ReadFile(entry.Name())
+		mustOK(t, err)
+		if strings.Contains(string(data), skipToken) {
+			t.Errorf("%s contains %s", entry.Name(), skipToken)
+		}
+	}
+}
+
+func TestContainerRejectsDuplicateOutputBlobKeys(t *testing.T) {
+	const displayRel = "report copy.txt"
+	firstTask, firstRT := setup(t, outputPayload(t, []OutputArtifact{{Name: "display", RelPath: displayRel}}))
+	writeFile(t, filepath.Join(firstRT.sandbox.caps.ScratchDir, "outputs", displayRel), "first body")
+	firstRT.artifacts = artifactSpy{put: func(_ context.Context, key string, r io.Reader, sha string) (blob.ObjectMeta, error) {
+		n, err := io.Copy(io.Discard, r)
+		return blob.ObjectMeta{Key: key, SHA256: sha, SizeBytes: n}, err
+	}}
+	firstOut, err := New().Execute(t.Context(), firstTask, firstRT)
+	mustOK(t, err)
+	if firstOut.Status != model.TaskStatusSucceeded || len(firstOut.ArtifactRefs) != 1 {
+		t.Fatalf("first export failed: %+v", firstOut)
+	}
+	safeRel := strings.TrimPrefix(firstOut.ArtifactRefs[0].BlobKey, "ns/blue.team/build-7/g3-a2/outputs/")
+	if safeRel == displayRel || blob.ValidateKey(safeRel) != nil {
+		t.Fatalf("unexpected safe basename %q from %q", safeRel, firstOut.ArtifactRefs[0].BlobKey)
+	}
+
+	task, rt := setup(t, outputPayload(t, []OutputArtifact{
+		{Name: "display", RelPath: displayRel},
+		{Name: "safe", RelPath: safeRel},
+	}))
+	writeFile(t, filepath.Join(rt.sandbox.caps.ScratchDir, "outputs", displayRel), "first body")
+	writeFile(t, filepath.Join(rt.sandbox.caps.ScratchDir, "outputs", safeRel), "second body")
+	puts := 0
+	rt.artifacts = artifactSpy{put: func(_ context.Context, key string, r io.Reader, sha string) (blob.ObjectMeta, error) {
+		puts++
+		n, err := io.Copy(io.Discard, r)
+		return blob.ObjectMeta{Key: key, SHA256: sha, SizeBytes: n}, err
+	}}
+	out, err := New().Execute(t.Context(), task, rt)
+
+	failed(t, out, err)
+	check(t, "Put calls before duplicate rejection", puts, 0)
+	if !strings.Contains(out.ErrorMessage, "same blob key") {
+		t.Errorf("error does not explain duplicate output key: %q", out.ErrorMessage)
+	}
+}
+
+type aliasOnCloseReader struct {
+	reader    io.Reader
+	inputsDir string
+	alias     string
+}
+
+func (r *aliasOnCloseReader) Read(p []byte) (int, error) { return r.reader.Read(p) }
+
+func (r *aliasOnCloseReader) Close() error {
+	entries, err := os.ReadDir(r.inputsDir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".stage-") && strings.HasSuffix(entry.Name(), ".tmp") {
+			return os.Link(filepath.Join(r.inputsDir, entry.Name()), filepath.Join(r.inputsDir, r.alias))
+		}
+	}
+	return errors.New("no staged temporary file found for alias fixture")
+}
+
+type inputAliasScenario struct {
+	name       string
+	inputs     []model.ArtifactRef
+	aliasAt    int
+	aliasName  string
+	wantGets   int
+	wantStatus model.TaskStatus
+	caseFold   bool
+}
+
+func TestContainerRejectsInputDestinationAlias(t *testing.T) {
+	scenarios := []inputAliasScenario{
+		{
+			name: "case-insensitive alias exists before fetch",
+			inputs: []model.ArtifactRef{
+				{Name: "first", RelPath: "Report.txt", BlobKey: "ns/blue.team/first"},
+				{Name: "second", RelPath: "report.txt", BlobKey: "ns/blue.team/second"},
+			},
+			aliasAt:    0,
+			aliasName:  "report.txt",
+			wantGets:   1,
+			wantStatus: model.TaskStatusFailed,
+		},
+		{
+			name: "case-folded alias exists before fetch",
+			inputs: []model.ArtifactRef{
+				{Name: "first", RelPath: "Report.txt", BlobKey: "ns/blue.team/first"},
+				{Name: "second", RelPath: "report.txt", BlobKey: "ns/blue.team/second"},
+			},
+			aliasAt:    -1,
+			wantGets:   1,
+			wantStatus: model.TaskStatusFailed,
+			caseFold:   true,
+		},
+		{
+			name: "alias appears during fetch",
+			inputs: []model.ArtifactRef{
+				{Name: "first", RelPath: "Report.txt", BlobKey: "ns/blue.team/first"},
+				{Name: "second", RelPath: "second.txt", BlobKey: "ns/blue.team/second"},
+			},
+			aliasAt:    1,
+			aliasName:  "second.txt",
+			wantGets:   2,
+			wantStatus: model.TaskStatusFailed,
+		},
+		{
+			name: "distinct destinations succeed",
+			inputs: []model.ArtifactRef{
+				{Name: "first", RelPath: "Report.txt", BlobKey: "ns/blue.team/first"},
+				{Name: "second", RelPath: "other.txt", BlobKey: "ns/blue.team/second"},
+			},
+			aliasAt:    -1,
+			wantGets:   2,
+			wantStatus: model.TaskStatusSucceeded,
+		},
+	}
+	for _, tc := range scenarios {
+		t.Run(tc.name, func(t *testing.T) {
+			runInputAliasScenario(t, tc)
+		})
+	}
+}
+
+func runInputAliasScenario(t *testing.T, tc inputAliasScenario) {
+	task, rt := setup(t, goodPayload)
+	task.Spec.Inputs = tc.inputs
+	wantGets, wantStatus := tc.wantGets, tc.wantStatus
+	if tc.caseFold && !scratchIsCaseInsensitive(t, rt.sandbox.caps.ScratchDir) {
+		wantGets = len(tc.inputs)
+		wantStatus = model.TaskStatusSucceeded
+	}
+	inputsDir := filepath.Join(rt.sandbox.caps.ScratchDir, "inputs")
+	gets := 0
+	rt.artifacts = artifactSpy{get: func(_ context.Context, key, _ string) (io.ReadCloser, blob.ObjectMeta, error) {
+		index := gets
+		gets++
+		body := "first bytes"
+		if index > 0 {
+			body = "second bytes"
+		}
+		if index == tc.aliasAt {
+			return &aliasOnCloseReader{reader: strings.NewReader(body), inputsDir: inputsDir, alias: tc.aliasName}, blob.ObjectMeta{Key: key}, nil
+		}
+		return io.NopCloser(strings.NewReader(body)), blob.ObjectMeta{Key: key}, nil
+	}}
+	events := &eventSpy{}
+	rt.events = events
+	out, err := New().Execute(t.Context(), task, rt)
+
+	if wantStatus == model.TaskStatusFailed {
+		failed(t, out, err)
+		check(t, "sandbox calls before alias rejection", len(rt.sandbox.trace()), 0)
+		checkStages(t, events.snapshot(), []string{"prepare"}, "failed")
+	} else {
+		mustOK(t, err)
+		check(t, "status", out.Status, model.TaskStatusSucceeded)
+		check(t, "sandbox trace", rt.sandbox.trace(), []string{
+			"create sandbox", "create container: " + sandboxID, "start: " + containerID,
+			"exec: " + containerID + " work", "remove: " + containerID, "destroy: " + sandboxID,
+		})
+		checkStages(t, events.snapshot(), []string{"prepare", "pull", "run", "collect_outputs"}, "succeeded")
+	}
+	check(t, "Get calls", gets, wantGets)
+	staged, err := os.ReadFile(filepath.Join(inputsDir, "Report.txt"))
+	mustOK(t, err)
+	check(t, "first staged bytes", string(staged), "first bytes")
+	entries, err := os.ReadDir(inputsDir)
+	mustOK(t, err)
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".stage-") {
+			t.Errorf("temporary input file remains: %s", entry.Name())
+		}
+	}
+	if wantStatus == model.TaskStatusSucceeded {
+		other, err := os.ReadFile(filepath.Join(inputsDir, tc.inputs[1].RelPath))
+		mustOK(t, err)
+		check(t, "second staged bytes", string(other), "second bytes")
+	}
+}
+
+func scratchIsCaseInsensitive(t *testing.T, dir string) bool {
+	t.Helper()
+	probe := filepath.Join(dir, ".casefold-probe")
+	alternate := filepath.Join(dir, ".CASEFOLD-PROBE")
+	mustOK(t, os.WriteFile(probe, []byte("probe"), 0o600))
+	_, statErr := os.Lstat(alternate)
+	mustOK(t, os.Remove(probe))
+	if statErr == nil {
+		return true
+	}
+	if errors.Is(statErr, os.ErrNotExist) {
+		return false
+	}
+	t.Fatalf("probe scratch case sensitivity: %v", statErr)
+	return false
 }
