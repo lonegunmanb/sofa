@@ -15,6 +15,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // SecretRef scopes authorize the only trusted host components permitted to
@@ -330,6 +331,126 @@ func (d TaskDependency) EffectiveOnUpstreamFail() UpstreamFailurePolicy {
 	return d.OnUpstreamFail
 }
 
+// RunRef identifies a run and carries optional grouping metadata.
+type RunRef struct {
+	RunID       string `json:"run_id"`
+	Service     string `json:"service,omitempty"`
+	RunKind     string `json:"run_kind,omitempty"`
+	DisplayName string `json:"display_name,omitempty"`
+}
+
+const (
+	maxRunIDLength       = 128
+	maxRunSegmentLength  = 64
+	maxDisplayNameLength = 256
+	maxParentTaskIDs     = 64
+)
+
+// Validate checks the run metadata for path safety and bounded display fields.
+func (r RunRef) Validate() error {
+	if err := validateRunPathSegment("run_id", r.RunID, maxRunIDLength, false, true); err != nil {
+		return err
+	}
+	if err := validateRunPathSegment("service", r.Service, maxRunSegmentLength, true, false); err != nil {
+		return err
+	}
+	if err := validateRunPathSegment("run_kind", r.RunKind, maxRunSegmentLength, true, false); err != nil {
+		return err
+	}
+	return validateDisplayName("display_name", r.DisplayName)
+}
+
+func validateRunPathSegment(name, value string, maxLen int, optional, allowColonAt bool) error {
+	if value == "" {
+		if optional {
+			return nil
+		}
+		return fmt.Errorf("%s is required", name)
+	}
+	if strings.TrimSpace(value) != value {
+		return fmt.Errorf("%s must not contain surrounding whitespace", name)
+	}
+	if len(value) > maxLen {
+		return fmt.Errorf("%s exceeds %d bytes", name, maxLen)
+	}
+	if value == "." || value == ".." {
+		return fmt.Errorf("%s must not be a dot segment", name)
+	}
+	for index := 0; index < len(value); index++ {
+		if !isRunPathSegmentByte(value[index], allowColonAt) {
+			return fmt.Errorf("%s contains an unsupported character", name)
+		}
+	}
+	return nil
+}
+
+func isRunPathSegmentByte(value byte, allowColonAt bool) bool {
+	if isASCIIAlphaNumeric(value) || value == '.' || value == '_' || value == '-' {
+		return true
+	}
+	return allowColonAt && (value == ':' || value == '@')
+}
+
+func validateDisplayName(name, value string) error {
+	if value == "" {
+		return nil
+	}
+	if len(value) > maxDisplayNameLength {
+		return fmt.Errorf("%s exceeds %d bytes", name, maxDisplayNameLength)
+	}
+	if !utf8.ValidString(value) {
+		return fmt.Errorf("%s must be valid UTF-8", name)
+	}
+	for index := 0; index < len(value); index++ {
+		if value[index] < 0x20 || value[index] == 0x7f {
+			return fmt.Errorf("%s must not contain control characters", name)
+		}
+	}
+	return nil
+}
+
+func validateTaskKind(value string) error {
+	if value == "" {
+		return nil
+	}
+	if strings.TrimSpace(value) != value {
+		return fmt.Errorf("task_kind must not contain surrounding whitespace")
+	}
+	if len(value) > maxRunSegmentLength {
+		return fmt.Errorf("task_kind exceeds %d bytes", maxRunSegmentLength)
+	}
+	for index := 0; index < len(value); index++ {
+		if !isTaskKindByte(value[index]) {
+			return fmt.Errorf("task_kind contains an unsupported character")
+		}
+	}
+	return nil
+}
+
+func isTaskKindByte(value byte) bool {
+	return isASCIIAlphaNumeric(value) || value == '.' || value == '_' || value == ':' || value == '/' || value == '-'
+}
+
+func validateParentTaskIDs(self string, ids []string) error {
+	if len(ids) > maxParentTaskIDs {
+		return fmt.Errorf("parent_task_ids exceeds %d entries", maxParentTaskIDs)
+	}
+	seen := make(map[string]struct{}, len(ids))
+	for index, id := range ids {
+		if id == "" || strings.TrimSpace(id) != id {
+			return fmt.Errorf("parent_task_ids[%d]: task_id must be non-empty without surrounding whitespace", index)
+		}
+		if id == self {
+			return fmt.Errorf("parent_task_ids[%d]: task cannot reference itself", index)
+		}
+		if _, exists := seen[id]; exists {
+			return fmt.Errorf("parent_task_ids[%d]: duplicate parent %q", index, id)
+		}
+		seen[id] = struct{}{}
+	}
+	return nil
+}
+
 // TaskSpec is the opaque, secret-reference-only task submitted to nib.
 type TaskSpec struct {
 	TaskID              string           `json:"task_id"`
@@ -343,6 +464,10 @@ type TaskSpec struct {
 	SecretRefs          []SecretRef      `json:"secret_refs,omitempty"`
 	DependsOn           []TaskDependency `json:"depends_on,omitempty"`
 	RequeueOnWorkerLoss *bool            `json:"requeue_on_worker_loss,omitempty"`
+	Run                 *RunRef          `json:"run,omitempty"`
+	TaskKind            string           `json:"task_kind,omitempty"`
+	DisplayName         string           `json:"display_name,omitempty"`
+	ParentTaskIDs       []string         `json:"parent_task_ids,omitempty"`
 }
 
 const (
@@ -391,7 +516,25 @@ func (t TaskSpec) Validate() error {
 	if err := t.validateDependencies(); err != nil {
 		return err
 	}
+	if err := t.validateRunMetadata(); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (t TaskSpec) validateRunMetadata() error {
+	if t.Run != nil {
+		if err := t.Run.Validate(); err != nil {
+			return fmt.Errorf("task run: %w", err)
+		}
+	}
+	if err := validateTaskKind(t.TaskKind); err != nil {
+		return err
+	}
+	if err := validateDisplayName("display_name", t.DisplayName); err != nil {
+		return err
+	}
+	return validateParentTaskIDs(t.TaskID, t.ParentTaskIDs)
 }
 
 func (t TaskSpec) validateDependencies() error {
