@@ -47,11 +47,17 @@ func (s *Server) requireRegistryClient(w http.ResponseWriter) bool {
 }
 
 func (s *Server) handleSubmitTask(w http.ResponseWriter, r *http.Request) {
-	if !s.requireTaskClient(w) {
-		return
-	}
 	var req task.SubmitTaskReq
 	if !decodeJSONBody(w, r, &req, maxJSONBodyBytes) {
+		return
+	}
+	if !s.requireMutateRole(w, r) {
+		return
+	}
+	if !s.requireNamespace(w, r, req.Spec.Owner.Namespace) {
+		return
+	}
+	if !s.requireTaskClient(w) {
 		return
 	}
 	if len(req.Spec.DependsOn) > 0 {
@@ -112,6 +118,9 @@ func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusNotFound, "TASK_NOT_FOUND", "task not found")
 		return
 	}
+	if !s.requireNamespace(w, r, resp.Spec.Owner.Namespace) {
+		return
+	}
 	if err := validateTaskSecretRefs(resp.Spec.SecretRefs); err != nil {
 		writeAPIError(w, http.StatusBadGateway, "TASK_STATE_INVALID", "task state contains invalid secret_refs")
 		return
@@ -124,6 +133,9 @@ func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePauseTask(w http.ResponseWriter, r *http.Request) {
+	if !s.requireMutateRole(w, r) {
+		return
+	}
 	if !s.requireTaskClient(w) {
 		return
 	}
@@ -138,6 +150,9 @@ func (s *Server) handlePauseTask(w http.ResponseWriter, r *http.Request) {
 	}
 	snap, ok := s.prepareControlSnapshot(r.Context(), w, req.TaskID, &req.Generation, &req.ControlVersion)
 	if !ok {
+		return
+	}
+	if !s.requireTaskSnapshotNamespace(w, r, snap) {
 		return
 	}
 	if snap != nil && snap.Status == clientTaskStatusDecisionAnswered {
@@ -190,6 +205,9 @@ func (s *Server) wakeDispatcher() {
 }
 
 func (s *Server) handleEnqueueTaskDecision(w http.ResponseWriter, r *http.Request) {
+	if !s.requireMutateRole(w, r) {
+		return
+	}
 	if !s.requireTaskClient(w) {
 		return
 	}
@@ -205,6 +223,9 @@ func (s *Server) handleEnqueueTaskDecision(w http.ResponseWriter, r *http.Reques
 	snap, err := s.controlSnapshot(r.Context(), req.TaskID, req.Generation)
 	if err != nil {
 		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
+		return
+	}
+	if !s.requireTaskSnapshotNamespace(w, r, snap) {
 		return
 	}
 	if snap == nil {
@@ -256,6 +277,9 @@ func isPauseReplay(req *task.PauseTaskReq, snap *task.GetTaskResp) bool {
 }
 
 func (s *Server) handleResumeTask(w http.ResponseWriter, r *http.Request) {
+	if !s.requireMutateRole(w, r) {
+		return
+	}
 	if !s.requireTaskClient(w) {
 		return
 	}
@@ -270,6 +294,9 @@ func (s *Server) handleResumeTask(w http.ResponseWriter, r *http.Request) {
 	}
 	snap, ok := s.fetchTaskSnapshot(w, r.Context(), req.TaskID, req.Generation)
 	if !ok {
+		return
+	}
+	if !s.requireNamespace(w, r, snap.Spec.Owner.Namespace) {
 		return
 	}
 	if req.Generation == 0 {
@@ -333,6 +360,9 @@ func (s *Server) completeResumeAcceptance(
 }
 
 func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
+	if !s.requireMutateRole(w, r) {
+		return
+	}
 	if !s.requireTaskClient(w) {
 		return
 	}
@@ -347,6 +377,9 @@ func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 	}
 	snap, ok := s.prepareControlSnapshot(r.Context(), w, req.TaskID, &req.Generation, &req.ControlVersion)
 	if !ok {
+		return
+	}
+	if !s.requireTaskSnapshotNamespace(w, r, snap) {
 		return
 	}
 	resp, err := s.cfg.Tasks.CancelTask(r.Context(), &req)
@@ -374,6 +407,9 @@ func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAckTask(w http.ResponseWriter, r *http.Request) {
+	if !s.requireMutateRole(w, r) {
+		return
+	}
 	if !s.requireTaskClient(w) {
 		return
 	}
@@ -388,6 +424,14 @@ func (s *Server) handleAckTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.AckedAt.IsZero() {
 		req.AckedAt = s.now()
+	}
+	snap, err := s.controlSnapshot(r.Context(), req.TaskID, req.Generation)
+	if err != nil {
+		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
+		return
+	}
+	if !s.requireTaskSnapshotNamespace(w, r, snap) {
+		return
 	}
 	resp, err := s.cfg.Tasks.AckTaskTerminal(r.Context(), &req)
 	if err != nil {
@@ -906,6 +950,9 @@ type autoResumeBlocker interface {
 }
 
 func (s *Server) handleSetAutoResumeBlocked(w http.ResponseWriter, r *http.Request) {
+	if !s.requireGlobalAdmin(w, r) {
+		return
+	}
 	if !s.requireRegistryClient(w) {
 		return
 	}
@@ -950,19 +997,63 @@ func (s *Server) handleListDecisions(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusServiceUnavailable, "DECISION_STORE_UNAVAILABLE", "decision store is not configured")
 		return
 	}
+	principal := principalFromContext(r.Context())
+	if principal == nil {
+		writeAPIError(w, http.StatusUnauthorized, "UNAUTHORIZED", "unauthorized")
+		return
+	}
+	filter := parseDecisionFilter(r)
+	if filter.OwnerNamespace != "" && !principal.AllowsNamespace(filter.OwnerNamespace) {
+		writeAPIError(w, http.StatusForbidden, "FORBIDDEN_NAMESPACE", "principal cannot access the requested namespace")
+		return
+	}
 	items, err := store.List(r.Context())
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "DECISION_STORE_ERROR", err.Error())
 		return
 	}
-	items = filterDecisions(items, parseDecisionFilter(r))
+	items = filterDecisions(items, filter)
+	items = filterDecisionsForPrincipal(items, principal)
 	if items == nil {
 		items = []client.Decision{}
 	}
 	writeJSON(w, http.StatusOK, client.ListDecisionsResponse{Decisions: items})
 }
 
+type decisionHTTPResult struct {
+	status  int
+	code    string
+	message string
+	body    any
+}
+
+func decisionFailure(status int, code, message string) *decisionHTTPResult {
+	return &decisionHTTPResult{status: status, code: code, message: message}
+}
+
+func decisionSuccess(body any) decisionHTTPResult {
+	return decisionHTTPResult{status: http.StatusOK, body: body}
+}
+
+func (r decisionHTTPResult) write(w http.ResponseWriter) {
+	if r.code != "" {
+		writeAPIError(w, r.status, r.code, r.message)
+		return
+	}
+	writeJSON(w, r.status, r.body)
+}
+
+func decisionNamespaceFailure(r *http.Request, ns string) *decisionHTTPResult {
+	if denial := checkNamespaceAccess(r, ns); denial != nil {
+		return decisionFailure(denial.status, denial.code, denial.message)
+	}
+	return nil
+}
+
 func (s *Server) handleCreateDecision(w http.ResponseWriter, r *http.Request) {
+	if !s.requireMutateRole(w, r) {
+		return
+	}
 	store := s.cfg.Decisions
 	if store == nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "DECISION_STORE_UNAVAILABLE", "decision store is not configured")
@@ -978,20 +1069,34 @@ func (s *Server) handleCreateDecision(w http.ResponseWriter, r *http.Request) {
 	if req.ID == "" {
 		req.ID = newDecisionID()
 	}
-	if _, exists, err := store.Get(r.Context(), req.ID); err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "DECISION_STORE_ERROR", err.Error())
+	linkedResolved, ok := s.authorizeDecisionCreateNamespace(w, r, &req)
+	if !ok {
 		return
-	} else if exists {
-		writeAPIError(w, http.StatusConflict, "DECISION_ALREADY_EXISTS", "decision already exists")
-		return
+	}
+	s.createDecisionOwned(r, store, req, linkedResolved).write(w)
+}
+
+func (s *Server) createDecisionOwned(
+	r *http.Request,
+	store DecisionStore,
+	req client.CreateDecisionRequest,
+	linkedResolved bool,
+) decisionHTTPResult {
+	unlock := s.decisionGuard.lock(req.ID)
+	defer unlock()
+	existing, exists, err := store.Get(r.Context(), req.ID)
+	if err != nil {
+		return *decisionFailure(http.StatusInternalServerError, "DECISION_STORE_ERROR", err.Error())
+	}
+	if exists {
+		return rejectExistingDecision(r, existing)
 	}
 	if req.TaskID == "" {
 		if err := req.OwnerRef.Validate(); err != nil {
-			writeAPIError(w, http.StatusBadRequest, "INVALID_OWNER", err.Error())
-			return
+			return *decisionFailure(http.StatusBadRequest, "INVALID_OWNER", err.Error())
 		}
-	} else if !s.parkLinkedTask(w, r, &req) {
-		return
+	} else if failure := s.parkLinkedTask(r.Context(), &req, linkedResolved); failure != nil {
+		return *failure
 	}
 	decision := client.Decision{
 		ID: req.ID, OwnerRef: req.OwnerRef, TaskID: req.TaskID, Generation: req.Generation,
@@ -1000,8 +1105,7 @@ func (s *Server) handleCreateDecision(w http.ResponseWriter, r *http.Request) {
 		CreatedAt: s.now(),
 	}
 	if err := store.Save(r.Context(), decision); err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "DECISION_STORE_ERROR", err.Error())
-		return
+		return *decisionFailure(http.StatusInternalServerError, "DECISION_STORE_ERROR", err.Error())
 	}
 	s.publishTaskEvent("decision_created", map[string]any{
 		"decision_id": decision.ID,
@@ -1009,29 +1113,90 @@ func (s *Server) handleCreateDecision(w http.ResponseWriter, r *http.Request) {
 		"task_id":     decision.TaskID,
 		"generation":  decision.Generation,
 	})
-	writeJSON(w, http.StatusOK, decision)
+	return decisionSuccess(decision)
 }
 
-func (s *Server) parkLinkedTask(w http.ResponseWriter, r *http.Request, req *client.CreateDecisionRequest) bool {
+// rejectExistingDecision authorizes the stored decision owner before revealing
+// a duplicate so scoped principals cannot probe foreign decision IDs.
+func rejectExistingDecision(r *http.Request, existing client.Decision) decisionHTTPResult {
+	if failure := decisionNamespaceFailure(r, existing.OwnerRef.Namespace); failure != nil {
+		return *failure
+	}
+	return *decisionFailure(http.StatusConflict, "DECISION_ALREADY_EXISTS", "decision already exists")
+}
+
+func (s *Server) authorizeDecisionCreateNamespace(
+	w http.ResponseWriter,
+	r *http.Request,
+	req *client.CreateDecisionRequest,
+) (bool, bool) {
+	principal := principalFromContext(r.Context())
+	if principal == nil {
+		writeAPIError(w, http.StatusUnauthorized, "UNAUTHORIZED", "unauthorized")
+		return false, false
+	}
+	if req.TaskID == "" {
+		return false, s.requireNamespace(w, r, req.OwnerRef.Namespace)
+	}
+	if principal.IsWildcard() {
+		return false, true
+	}
 	if !s.requireTaskClient(w) {
-		return false
+		return false, false
 	}
-	if err := s.fillLinkedDecisionMetadata(r.Context(), req); err != nil {
+	snap, err := s.cfg.Tasks.GetTask(r.Context(), &task.GetTaskReq{TaskID: req.TaskID, Generation: req.Generation})
+	if err != nil {
 		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
-		return false
+		return false, false
 	}
-	resp, err := s.cfg.Tasks.WaitHuman(r.Context(), &task.WaitHumanReq{
+	if snap == nil || !snap.Found {
+		writeAPIError(w, http.StatusNotFound, "TASK_NOT_FOUND", "task not found")
+		return false, false
+	}
+	if !s.requireNamespace(w, r, snap.Spec.Owner.Namespace) {
+		return false, false
+	}
+	if req.OwnerRef.Namespace != "" {
+		if !s.requireNamespace(w, r, req.OwnerRef.Namespace) {
+			return false, false
+		}
+		if req.OwnerRef.Namespace != snap.Spec.Owner.Namespace {
+			writeAPIError(w, http.StatusConflict, "DECISION_CONFLICT", "owner_ref namespace does not match the linked task")
+			return false, false
+		}
+	}
+	if req.Generation == 0 {
+		req.Generation = snap.Generation
+	}
+	if req.OwnerRef.Validate() != nil {
+		req.OwnerRef = snap.Spec.Owner
+	}
+	return true, true
+}
+
+func (s *Server) parkLinkedTask(
+	ctx context.Context,
+	req *client.CreateDecisionRequest,
+	linkedResolved bool,
+) *decisionHTTPResult {
+	if s.cfg.Tasks == nil {
+		return decisionFailure(http.StatusServiceUnavailable, "TASK_SERVICE_UNAVAILABLE", "task actor client is not configured")
+	}
+	if !linkedResolved {
+		if err := s.fillLinkedDecisionMetadata(ctx, req); err != nil {
+			return decisionFailure(http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
+		}
+	}
+	resp, err := s.cfg.Tasks.WaitHuman(ctx, &task.WaitHumanReq{
 		TaskID: req.TaskID, Generation: req.Generation, DecisionID: req.ID,
 	})
 	if err != nil {
-		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
-		return false
+		return decisionFailure(http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
 	}
 	if resp == nil || !resp.Accepted {
-		writeAPIError(w, http.StatusConflict, "DECISION_REJECTED", reasonOrDefault(reasonOfWait(resp), "task cannot wait for a human decision"))
-		return false
+		return decisionFailure(http.StatusConflict, "DECISION_REJECTED", reasonOrDefault(reasonOfWait(resp), "task cannot wait for a human decision"))
 	}
-	return true
+	return nil
 }
 
 func (s *Server) fillLinkedDecisionMetadata(ctx context.Context, req *client.CreateDecisionRequest) error {
@@ -1062,6 +1227,9 @@ func reasonOfWait(resp *task.WaitHumanResp) string {
 }
 
 func (s *Server) handleAnswerDecision(w http.ResponseWriter, r *http.Request) {
+	if !s.requireMutateRole(w, r) {
+		return
+	}
 	store := s.cfg.Decisions
 	if store == nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "DECISION_STORE_UNAVAILABLE", "decision store is not configured")
@@ -1076,35 +1244,46 @@ func (s *Server) handleAnswerDecision(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &req, maxJSONBodyBytes) {
 		return
 	}
+	req.TaskID = strings.TrimSpace(req.TaskID)
 	if len(bytes.TrimSpace(req.Answer)) == 0 || !json.Valid(req.Answer) {
 		writeAPIError(w, http.StatusBadRequest, "INVALID_ANSWER", "answer must be valid JSON")
 		return
 	}
+	s.answerDecisionOwned(r, store, decisionID, req).write(w)
+}
+
+func (s *Server) answerDecisionOwned(
+	r *http.Request,
+	store DecisionStore,
+	decisionID string,
+	req client.AnswerDecisionRequest,
+) decisionHTTPResult {
+	unlock := s.decisionGuard.lock(decisionID)
+	defer unlock()
 	existing, exists, err := store.Get(r.Context(), decisionID)
 	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "DECISION_STORE_ERROR", err.Error())
-		return
+		return *decisionFailure(http.StatusInternalServerError, "DECISION_STORE_ERROR", err.Error())
+	}
+	if failure := s.authorizeAnswerDecisionNamespace(r, &req, existing, exists); failure != nil {
+		return *failure
 	}
 	if exists {
 		if conflictErr := validateAnswerConflict(existing, req); conflictErr != nil {
-			writeAPIError(w, http.StatusConflict, "DECISION_CONFLICT", conflictErr.Error())
-			return
+			return *decisionFailure(http.StatusConflict, "DECISION_CONFLICT", conflictErr.Error())
 		}
 	}
 	if exists && existing.Status == DecisionStatusAnswered {
 		if decisionsEqualAnswer(existing.Answer, req.Answer) {
-			writeJSON(w, http.StatusOK, client.AnswerDecisionResponse{Accepted: true, Decision: existing})
-			return
+			return decisionSuccess(client.AnswerDecisionResponse{Accepted: true, Decision: existing})
 		}
-		writeAPIError(w, http.StatusConflict, "DECISION_ALREADY_ANSWERED", "decision has already been answered")
-		return
+		return *decisionFailure(http.StatusConflict, "DECISION_ALREADY_ANSWERED", "decision has already been answered")
 	}
-	if !s.answerLinkedTask(w, r, decisionID, &req, existing, exists) {
-		return
+	if failure := s.answerLinkedTask(r.Context(), decisionID, &req, existing, exists); failure != nil {
+		return *failure
 	}
-	saved := persistDecisionAnswer(store, r.Context(), w, decisionID, existing, exists, req, s.now())
-	if saved == nil {
-		return
+	saved, err := persistDecisionAnswer(store, r.Context(), decisionID, existing, exists, req, s.now())
+	if err != nil {
+		return *decisionFailure(http.StatusInternalServerError, "DECISION_STORE_ERROR", err.Error())
 	}
 	s.publishTaskEvent("decision_answered", map[string]any{
 		"decision_id": decisionID,
@@ -1112,29 +1291,126 @@ func (s *Server) handleAnswerDecision(w http.ResponseWriter, r *http.Request) {
 		"task_id":     saved.TaskID,
 		"generation":  saved.Generation,
 	})
-	writeJSON(w, http.StatusOK, client.AnswerDecisionResponse{Accepted: true, Decision: *saved})
+	return decisionSuccess(client.AnswerDecisionResponse{Accepted: true, Decision: saved})
+}
+
+func (s *Server) authorizeAnswerDecisionNamespace(
+	r *http.Request,
+	req *client.AnswerDecisionRequest,
+	existing client.Decision,
+	exists bool,
+) *decisionHTTPResult {
+	principal := principalFromContext(r.Context())
+	if principal == nil {
+		return decisionFailure(http.StatusUnauthorized, "UNAUTHORIZED", "unauthorized")
+	}
+	if principal.IsWildcard() {
+		return nil
+	}
+	if failure := s.authorizeAnswerStoredScope(r, req, existing, exists); failure != nil {
+		return failure
+	}
+	return s.authorizeAnswerLinkedTask(r, req, existing, exists)
+}
+
+func (s *Server) authorizeAnswerStoredScope(
+	r *http.Request,
+	req *client.AnswerDecisionRequest,
+	existing client.Decision,
+	exists bool,
+) *decisionHTTPResult {
+	if !exists {
+		return nil
+	}
+	if failure := decisionNamespaceFailure(r, existing.OwnerRef.Namespace); failure != nil {
+		return failure
+	}
+	if req.OwnerRef != nil && strings.TrimSpace(req.OwnerRef.Namespace) != "" {
+		return decisionNamespaceFailure(r, req.OwnerRef.Namespace)
+	}
+	return nil
+}
+
+func (s *Server) authorizeAnswerLinkedTask(
+	r *http.Request,
+	req *client.AnswerDecisionRequest,
+	existing client.Decision,
+	exists bool,
+) *decisionHTTPResult {
+	linkedTaskID := firstNonEmpty(req.TaskID, existing.TaskID)
+	if linkedTaskID == "" {
+		if exists {
+			return nil
+		}
+		if req.OwnerRef == nil {
+			return decisionFailure(http.StatusForbidden, "FORBIDDEN_NAMESPACE", "principal cannot answer a decision outside its namespaces")
+		}
+		return decisionNamespaceFailure(r, req.OwnerRef.Namespace)
+	}
+	snap, failure := s.fetchAnswerLinkedTask(r, req, existing, exists, linkedTaskID)
+	if failure != nil {
+		return failure
+	}
+	taskNamespace := snap.Spec.Owner.Namespace
+	if existing.OwnerRef.Namespace != "" && existing.OwnerRef.Namespace != taskNamespace {
+		return decisionFailure(http.StatusConflict, "DECISION_CONFLICT", "decision owner namespace does not match the linked task")
+	}
+	if req.OwnerRef != nil && req.OwnerRef.Namespace != "" && req.OwnerRef.Namespace != taskNamespace {
+		return decisionFailure(http.StatusConflict, "DECISION_CONFLICT", "owner_ref namespace does not match the linked task")
+	}
+	if !exists && (req.OwnerRef == nil || req.OwnerRef.Validate() != nil) {
+		owner := snap.Spec.Owner
+		req.OwnerRef = &owner
+	}
+	return nil
+}
+
+func (s *Server) fetchAnswerLinkedTask(
+	r *http.Request,
+	req *client.AnswerDecisionRequest,
+	existing client.Decision,
+	exists bool,
+	linkedTaskID string,
+) (*task.GetTaskResp, *decisionHTTPResult) {
+	generation := req.Generation
+	if generation == 0 && exists {
+		generation = existing.Generation
+	}
+	if s.cfg.Tasks == nil {
+		return nil, decisionFailure(http.StatusServiceUnavailable, "TASK_SERVICE_UNAVAILABLE", "task actor client is not configured")
+	}
+	snap, err := s.cfg.Tasks.GetTask(r.Context(), &task.GetTaskReq{TaskID: linkedTaskID, Generation: generation})
+	if err != nil {
+		return nil, decisionFailure(http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
+	}
+	if snap == nil || !snap.Found {
+		return nil, decisionFailure(http.StatusNotFound, "TASK_NOT_FOUND", "task not found")
+	}
+	if failure := decisionNamespaceFailure(r, snap.Spec.Owner.Namespace); failure != nil {
+		return nil, failure
+	}
+	return snap, nil
 }
 
 func (s *Server) answerLinkedTask(
-	w http.ResponseWriter,
-	r *http.Request,
+	ctx context.Context,
 	decisionID string,
 	req *client.AnswerDecisionRequest,
 	existing client.Decision,
 	exists bool,
-) bool {
+) *decisionHTTPResult {
 	taskID := firstNonEmpty(req.TaskID, existing.TaskID)
 	generation := req.Generation
 	if generation == 0 && exists {
 		generation = existing.Generation
 	}
 	if taskID == "" {
-		return true
+		return nil
 	}
-	if !s.requireTaskClient(w) {
-		return false
+	if s.cfg.Tasks == nil {
+		return decisionFailure(http.StatusServiceUnavailable, "TASK_SERVICE_UNAVAILABLE", "task actor client is not configured")
 	}
-	resp, err := s.cfg.Tasks.SubmitDecision(r.Context(), &task.SubmitDecisionReq{
+	resp, err := s.cfg.Tasks.SubmitDecision(ctx, &task.SubmitDecisionReq{
 		TaskID:     taskID,
 		Generation: generation,
 		DecisionID: decisionID,
@@ -1142,14 +1418,12 @@ func (s *Server) answerLinkedTask(
 		AnsweredAt: s.answeredAt(req.AnsweredAt),
 	})
 	if err != nil {
-		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
-		return false
+		return decisionFailure(http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
 	}
 	if resp == nil || !resp.Accepted {
-		writeAPIError(w, http.StatusConflict, "DECISION_REJECTED", reasonOrDefault(reasonOf(resp), "decision rejected"))
-		return false
+		return decisionFailure(http.StatusConflict, "DECISION_REJECTED", reasonOrDefault(reasonOf(resp), "decision rejected"))
 	}
-	return true
+	return nil
 }
 
 func reasonOf(resp *task.SubmitDecisionResp) string {
@@ -1162,13 +1436,12 @@ func reasonOf(resp *task.SubmitDecisionResp) string {
 func persistDecisionAnswer(
 	store DecisionStore,
 	ctx context.Context,
-	w http.ResponseWriter,
 	decisionID string,
 	existing client.Decision,
 	exists bool,
 	req client.AnswerDecisionRequest,
 	now time.Time,
-) *client.Decision {
+) (client.Decision, error) {
 	saved := existing
 	if !exists {
 		saved = client.Decision{ID: decisionID, CreatedAt: now}
@@ -1192,10 +1465,9 @@ func persistDecisionAnswer(
 		saved.AnsweredAt = saved.AnsweredAt.UTC()
 	}
 	if err := store.Save(ctx, saved); err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "DECISION_STORE_ERROR", err.Error())
-		return nil
+		return client.Decision{}, err
 	}
-	return &saved
+	return saved, nil
 }
 
 func (s *Server) answeredAt(value time.Time) time.Time {

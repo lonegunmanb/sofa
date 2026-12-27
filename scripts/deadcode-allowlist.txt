@@ -390,6 +390,7 @@ nib/sched/device_accounter.go DeviceAccounter.Allocated # nib substrate API/help
 nib/sched/scoring.go SelectCandidate # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/sched/scoring.go betterCandidate # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/server/decision_store_file.go NewFileDecisionStore # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/server/auth.go ValidateListenSecurity # public API surface retained for tests and downstream callers; New uses ValidateListenSecurityWithPrincipals
 nib/server/event_journal.go normalizeEventJournalConfig # Stage 17 293a journal store backends wired by 293b/293c
 nib/server/event_journal.go newJournalRing # Stage 17 293a journal store backends wired by 293b/293c
 nib/server/event_journal.go journalRing.clone # Stage 17 293a journal store backends wired by 293b/293c

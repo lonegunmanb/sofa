@@ -37,6 +37,7 @@ type Config struct {
 	PublicAddr          string
 	InternalAddr        string
 	APIToken            string
+	AuthPrincipals      []AuthPrincipal
 	AppAPIToken         string
 	AppAPITokenProvider func() string
 	DevMode             bool
@@ -65,6 +66,7 @@ type Config struct {
 // Server manages isolated public REST/WebSocket and internal Dapr callback listeners.
 type Server struct {
 	cfg           Config
+	auth          *authRegistry
 	hub           *WSHub
 	blobSigner    *blobCapabilitySigner
 	actorBus      *relay.DaprRelayBus
@@ -73,6 +75,7 @@ type Server struct {
 	internalMux   *chi.Mux
 	internalSvc   common.Service
 	appTokenValue atomic.Value
+	decisionGuard decisionIDGuard
 
 	mu              sync.Mutex
 	started         bool
@@ -108,7 +111,11 @@ type Server struct {
 // New validates security invariants and builds the dual-listener server without binding sockets.
 func New(cfg Config) (*Server, error) {
 	applyServerDefaults(&cfg)
-	if err := ValidateListenSecurity(cfg.PublicAddr, cfg.InternalAddr, cfg.APIToken, cfg.DevMode); err != nil {
+	if err := ValidateListenSecurityWithPrincipals(cfg.PublicAddr, cfg.InternalAddr, cfg.APIToken, len(cfg.AuthPrincipals), cfg.DevMode); err != nil {
+		return nil, err
+	}
+	registry, err := newAuthRegistry(cfg.APIToken, cfg.AuthPrincipals, cfg.DevMode)
+	if err != nil {
 		return nil, err
 	}
 	if err := validateWorkerEventsTopic(cfg); err != nil {
@@ -118,8 +125,13 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The registry and blob signer now own the only copies of public bearer
+	// credentials; drop them from the long-lived config retained by Server.
+	cfg.APIToken = ""
+	cfg.AuthPrincipals = nil
 	s := &Server{
 		cfg:          cfg,
+		auth:         registry,
 		hub:          NewWSHub(0),
 		blobSigner:   signer,
 		internalAddr: strings.TrimSpace(cfg.InternalAddr),
@@ -250,7 +262,7 @@ func (s *Server) buildPublicRouter() *chi.Mux {
 
 func (s *Server) mountAuthedRoutes(api chi.Router) {
 	api.Group(func(authed chi.Router) {
-		authed.Use(bearerAuthMiddleware(s.cfg.APIToken))
+		authed.Use(bearerAuthMiddleware(s.auth))
 		authed.Post("/tasks", s.handleSubmitTask)
 		authed.Post("/tasks:batch", s.handleSubmitTasks)
 		authed.Get("/tasks/{task_id}", s.handleGetTask)
@@ -456,12 +468,13 @@ func (s *Server) now() time.Time {
 	return time.Now().UTC()
 }
 
-func (s *Server) authorizeBearer(r *http.Request) bool {
-	if s.cfg.APIToken == "" {
-		return true
+// authenticateBearer resolves the bearer credential on r into a tokenless
+// principal. It fails closed when no registry is configured.
+func (s *Server) authenticateBearer(r *http.Request) (*AuthPrincipal, bool) {
+	if s == nil || s.auth == nil {
+		return nil, false
 	}
-	token, ok := extractBearerToken(r)
-	return ok && constantTimeEqual(token, s.cfg.APIToken)
+	return s.auth.authenticateRequest(r)
 }
 
 // PublicHandler returns the public HTTP/WebSocket router.

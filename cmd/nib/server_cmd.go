@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -27,6 +31,8 @@ type serverConfig struct {
 	stateDir           string
 	appID              string
 	apiToken           string
+	authPrincipalsFile string
+	authPrincipals     []server.AuthPrincipal
 	appAPIToken        string
 	daprAPIToken       string
 	daprGRPCPort       string
@@ -71,6 +77,7 @@ func newServerCommand() *cobra.Command {
 	cmd.Flags().StringVar(&cfg.stateDir, "state-dir", "./nib-state", "persistent state directory")
 	cmd.Flags().StringVar(&cfg.appID, "app-id", "nib-server", "Dapr App ID")
 	cmd.Flags().StringVar(&cfg.apiToken, "api-token", envDefault("NIB_API_TOKEN"), "public API bearer token (env: NIB_API_TOKEN)")
+	cmd.Flags().StringVar(&cfg.authPrincipalsFile, "auth-principals-file", envDefault("NIB_AUTH_PRINCIPALS_FILE"), "JSON file of public API bearer principals (env: NIB_AUTH_PRINCIPALS_FILE)")
 	cmd.Flags().StringVar(&cfg.appAPIToken, "app-api-token", envDefault("APP_API_TOKEN"), "Dapr internal callback token (env: APP_API_TOKEN)")
 	cmd.Flags().StringVar(&cfg.daprAPIToken, "dapr-api-token", envDefault("DAPR_API_TOKEN"), "Dapr sidecar API token (env: DAPR_API_TOKEN)")
 	cmd.Flags().StringVar(&cfg.daprGRPCPort, "dapr-grpc-port", envDefault("DAPR_GRPC_PORT"), "external Dapr sidecar gRPC port (env: DAPR_GRPC_PORT)")
@@ -117,6 +124,16 @@ func startServerBlobGC(
 }
 
 func runServerCommand(ctx context.Context, cmd *cobra.Command, cfg serverConfig) error {
+	if path := strings.TrimSpace(cfg.authPrincipalsFile); path != "" {
+		principals, err := loadAuthPrincipalsFile(path)
+		if err != nil {
+			return err
+		}
+		cfg.authPrincipals = principals
+	}
+	if err := server.ValidateAuthPrincipalsWithAPIToken(cfg.apiToken, cfg.authPrincipals); err != nil {
+		return fmt.Errorf("auth principals: %w", err)
+	}
 	stateDir, err := ensureStateDir(cfg.stateDir)
 	if err != nil {
 		return err
@@ -139,6 +156,81 @@ func runServerCommand(ctx context.Context, cmd *cobra.Command, cfg serverConfig)
 		return runExternalServer(ctx, cmd, cfg, base)
 	}
 	return runManagedServer(ctx, cmd, cfg, base)
+}
+
+const maxAuthPrincipalsFileBytes = 1 << 20
+
+func loadAuthPrincipalsFile(path string) ([]server.AuthPrincipal, error) {
+	raw, err := readAuthPrincipalsFile(path)
+	if err != nil {
+		return nil, err
+	}
+	principals, err := decodeAuthPrincipals(raw)
+	if err != nil {
+		return nil, fmt.Errorf("auth principals file %q: %w", path, err)
+	}
+	if err := server.ValidateAuthPrincipals(principals); err != nil {
+		return nil, fmt.Errorf("auth principals file %q: %w", path, err)
+	}
+	return principals, nil
+}
+
+func readAuthPrincipalsFile(path string) ([]byte, error) {
+	file, err := os.Open(path) // #nosec G304 -- operator-supplied --auth-principals-file path is intentionally read
+	if err != nil {
+		return nil, fmt.Errorf("auth principals file %q: %w", path, err)
+	}
+	defer func() { _ = file.Close() }()
+	if info, statErr := file.Stat(); statErr == nil && info.Size() > maxAuthPrincipalsFileBytes {
+		return nil, fmt.Errorf("auth principals file %q exceeds 1 MiB limit", path)
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, maxAuthPrincipalsFileBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("auth principals file %q: %w", path, err)
+	}
+	if len(raw) > maxAuthPrincipalsFileBytes {
+		return nil, fmt.Errorf("auth principals file %q exceeds 1 MiB limit", path)
+	}
+	return raw, nil
+}
+
+func decodeAuthPrincipals(raw []byte) ([]server.AuthPrincipal, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var principals []server.AuthPrincipal
+	if err := dec.Decode(&principals); err != nil {
+		return nil, fmt.Errorf("decode: %s", classifyAuthPrincipalsDecodeError(err))
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return nil, errors.New("must contain a single JSON array")
+	}
+	if len(principals) == 0 {
+		return nil, errors.New("must contain at least one principal")
+	}
+	return principals, nil
+}
+
+// classifyAuthPrincipalsDecodeError reports only safe metadata so raw input
+// (including unknown member names) never reaches startup diagnostics.
+func classifyAuthPrincipalsDecodeError(err error) string {
+	var syntaxErr *json.SyntaxError
+	if errors.As(err, &syntaxErr) {
+		return fmt.Sprintf("invalid JSON at offset %d", syntaxErr.Offset)
+	}
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &typeErr) {
+		if typeErr.Field != "" {
+			return fmt.Sprintf("invalid value type for field %s at offset %d", typeErr.Field, typeErr.Offset)
+		}
+		return fmt.Sprintf("invalid value type at offset %d", typeErr.Offset)
+	}
+	if strings.HasPrefix(err.Error(), "json: unknown field ") {
+		return "unknown field in principal object"
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return "unexpected end of JSON input"
+	}
+	return "invalid principal JSON"
 }
 
 func redisPubSubOptions(host, password string, tls bool) daprhost.PubSubOptions {
@@ -277,14 +369,15 @@ func newServerBundle(
 	}
 	dispatcher := &server.Dispatcher{Interval: cfg.dispatcherInterval, Clock: base.clock}
 	srv, err := server.New(server.Config{
-		PublicAddr:   cfg.listen,
-		InternalAddr: base.internalAddr,
-		APIToken:     cfg.apiToken,
-		AppAPIToken:  base.appToken,
-		DevMode:      cfg.dev,
-		Tasks:        server.DaprTaskClient{ClientProvider: provider},
-		DepGate:      server.DaprDepGateClient{ClientProvider: provider},
-		Registry:     server.DaprRegistryClient{ClientProvider: provider},
+		PublicAddr:     cfg.listen,
+		InternalAddr:   base.internalAddr,
+		APIToken:       cfg.apiToken,
+		AuthPrincipals: cfg.authPrincipals,
+		AppAPIToken:    base.appToken,
+		DevMode:        cfg.dev,
+		Tasks:          server.DaprTaskClient{ClientProvider: provider},
+		DepGate:        server.DaprDepGateClient{ClientProvider: provider},
+		Registry:       server.DaprRegistryClient{ClientProvider: provider},
 		Workers: server.DaprWorkerInvoker{
 			ClientProvider:   provider,
 			HTTPPortProvider: httpPortProvider,
