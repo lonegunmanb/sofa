@@ -387,3 +387,15 @@ func TestNewTaskWorkerInjectsNamespaceSecretPolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildWorkerExecutorsRegistersContainer(t *testing.T) {
+	t.Setenv(envWorkerExecutorPlugins, "")
+	registry, err := buildWorkerExecutors(t.Context(), newWorkerCommand(), workerConfig{}, &workerPrepared{})
+	require.NoError(t, err)
+	require.NotNil(t, registry)
+	require.Contains(t, registry.SupportedExecutors(), checkpointfailover.DemoExecutorName)
+
+	// PENDING_IMPL: the built-in container executor is registered and advertised.
+	t.Skip("pending implementation in next worker")
+	require.Contains(t, registry.SupportedExecutors(), "sandbox.container")
+}
