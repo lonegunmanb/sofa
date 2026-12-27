@@ -138,8 +138,8 @@ func (e *toolActionTestHostEngine) RunGatekeepers(
 	return nil, nil
 }
 
-func (e *toolActionTestHostEngine) StartNodeContainer(context.Context, sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
-	return sandboxruntime.NodeContainerHandle{}, errors.New("node containers are not supported by the host engine")
+func (e *toolActionTestHostEngine) StartManagedContainer(context.Context, sandboxruntime.ManagedContainerSpec) (sandboxruntime.ManagedContainerHandle, error) {
+	return sandboxruntime.ManagedContainerHandle{}, errors.New("managed containers are not supported by the host engine")
 }
 
 func (e *toolActionTestHostEngine) ReapProcesses(_ context.Context, containerName string) error {
@@ -149,7 +149,7 @@ func (e *toolActionTestHostEngine) ReapProcesses(_ context.Context, containerNam
 	return nil
 }
 
-func (e *toolActionTestHostEngine) StopNodeContainer(_ context.Context, containerName string) error {
+func (e *toolActionTestHostEngine) StopManagedContainer(_ context.Context, containerName string) error {
 	if strings.TrimSpace(containerName) == "" {
 		return errors.New("container name is required")
 	}

@@ -11,6 +11,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const (
+	testWorkRole    = "work"
+	testQCRole      = "qc"
+	testExpert1Role = "expert1"
+	testExpert2Role = "expert2"
+)
+
 func dualRootTestSandbox(runtimeName string) sandboxspec.SandboxConfig {
 	return sandboxspec.SandboxConfig{
 		Runtime: runtimeName,
@@ -66,10 +73,10 @@ func TestDeduplicateHarnessMountsDeterministicSlots(t *testing.T) {
 
 	allRoles := func(a, b, c, d string) []RoleHarnessInput {
 		return []RoleHarnessInput{
-			{Role: NodeWorkRole, HostDir: a},
-			{Role: NodeQCRole, HostDir: b},
-			{Role: NodeExpert1Role, HostDir: c},
-			{Role: NodeExpert2Role, HostDir: d},
+			{Role: testWorkRole, HostDir: a},
+			{Role: testQCRole, HostDir: b},
+			{Role: testExpert1Role, HostDir: c},
+			{Role: testExpert2Role, HostDir: d},
 		}
 	}
 
@@ -78,10 +85,10 @@ func TestDeduplicateHarnessMountsDeterministicSlots(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []BindMount{{Source: dirA, Target: "/.sofa/harness/h0", ReadOnly: true}}, mounts)
 		assert.Equal(t, map[string]string{
-			NodeWorkRole:    "/.sofa/harness/h0",
-			NodeQCRole:      "/.sofa/harness/h0",
-			NodeExpert1Role: "/.sofa/harness/h0",
-			NodeExpert2Role: "/.sofa/harness/h0",
+			testWorkRole:    "/.sofa/harness/h0",
+			testQCRole:      "/.sofa/harness/h0",
+			testExpert1Role: "/.sofa/harness/h0",
+			testExpert2Role: "/.sofa/harness/h0",
 		}, byRole)
 	})
 
@@ -92,17 +99,17 @@ func TestDeduplicateHarnessMountsDeterministicSlots(t *testing.T) {
 			{Source: dirA, Target: "/.sofa/harness/h0", ReadOnly: true},
 			{Source: dirB, Target: "/.sofa/harness/h1", ReadOnly: true},
 		}, mounts)
-		assert.Equal(t, "/.sofa/harness/h0", byRole[NodeWorkRole])
-		assert.Equal(t, "/.sofa/harness/h1", byRole[NodeQCRole])
-		assert.Equal(t, "/.sofa/harness/h0", byRole[NodeExpert1Role])
-		assert.Equal(t, "/.sofa/harness/h1", byRole[NodeExpert2Role])
+		assert.Equal(t, "/.sofa/harness/h0", byRole[testWorkRole])
+		assert.Equal(t, "/.sofa/harness/h1", byRole[testQCRole])
+		assert.Equal(t, "/.sofa/harness/h0", byRole[testExpert1Role])
+		assert.Equal(t, "/.sofa/harness/h1", byRole[testExpert2Role])
 	})
 
 	t.Run("K=3 and K=4 assign distinct slots", func(t *testing.T) {
 		mounts3, byRole3, err := DeduplicateHarnessMounts(allRoles(dirA, dirB, dirA, dirC))
 		require.NoError(t, err)
 		require.Len(t, mounts3, 3)
-		assert.Equal(t, "/.sofa/harness/h2", byRole3[NodeExpert2Role])
+		assert.Equal(t, "/.sofa/harness/h2", byRole3[testExpert2Role])
 
 		mounts4, byRole4, err := DeduplicateHarnessMounts(allRoles(dirA, dirB, dirC, dirD))
 		require.NoError(t, err)
@@ -112,7 +119,7 @@ func TestDeduplicateHarnessMountsDeterministicSlots(t *testing.T) {
 			assert.Equal(t, ContainerHarnessSlotDir(index), mounts4[index].Target)
 			assert.True(t, mounts4[index].ReadOnly)
 		}
-		assert.Equal(t, "/.sofa/harness/h3", byRole4[NodeExpert2Role])
+		assert.Equal(t, "/.sofa/harness/h3", byRole4[testExpert2Role])
 	})
 
 	t.Run("normalizes paths and skips empty host dirs", func(t *testing.T) {
@@ -121,10 +128,10 @@ func TestDeduplicateHarnessMountsDeterministicSlots(t *testing.T) {
 		mounts, byRole, err := DeduplicateHarnessMounts(allRoles(weirdA, weirdB, "", ""))
 		require.NoError(t, err)
 		require.Equal(t, []BindMount{{Source: dirA, Target: "/.sofa/harness/h0", ReadOnly: true}}, mounts)
-		assert.Equal(t, "/.sofa/harness/h0", byRole[NodeWorkRole])
-		assert.Equal(t, "/.sofa/harness/h0", byRole[NodeQCRole])
-		assert.NotContains(t, byRole, NodeExpert1Role)
-		assert.NotContains(t, byRole, NodeExpert2Role)
+		assert.Equal(t, "/.sofa/harness/h0", byRole[testWorkRole])
+		assert.Equal(t, "/.sofa/harness/h0", byRole[testQCRole])
+		assert.NotContains(t, byRole, testExpert1Role)
+		assert.NotContains(t, byRole, testExpert2Role)
 	})
 
 	t.Run("rejects non-empty host dir without role", func(t *testing.T) {
@@ -157,19 +164,23 @@ func TestDualRootHalfConfigurationFailsClosed(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			spec := NodeContainerSpec{
+			systemMounts := []BindMount{{Source: roRoot, Target: ContainerSofaRORoot, ReadOnly: true}}
+			if tc.ro == "" {
+				systemMounts = []BindMount{{Source: rwRoot, Target: ContainerSofaRWRoot, ReadOnly: false}}
+			}
+			spec := ManagedContainerSpec{
 				Sandbox:          dualRootTestSandbox("docker"),
 				HostOS:           "linux",
-				ContainerName:    "sofa-node-half-" + strings.ReplaceAll(tc.name, " ", "-"),
+				ContainerName:    "nib-node-half-" + strings.ReplaceAll(tc.name, " ", "-"),
 				HostWorkspaceDir: workspace,
 				PluginSocketDir:  t.TempDir(),
-				SofaRORootDir:    tc.ro,
-				SofaRWRootDir:    tc.rw,
+				SystemMounts:     systemMounts,
+				DualRootLayout:   true,
 			}
-			_, err := NodeContainerLayout(spec)
+			_, err := ManagedContainerLayout(spec)
 			require.ErrorContains(t, err, "dual-root")
 
-			_, err = NodeContainerMountDescriptors(spec, "")
+			_, err = ManagedContainerMountDescriptors(spec, "")
 			require.ErrorContains(t, err, "dual-root")
 
 			layout := SessionMountLayout{
@@ -206,25 +217,33 @@ func TestDualRootBuildRunArgsMatchesMountDescriptors(t *testing.T) {
 		require.NoError(t, os.MkdirAll(dir, 0o700))
 	}
 
-	spec := NodeContainerSpec{
+	harnessMounts, _, err := DeduplicateHarnessMounts([]RoleHarnessInput{
+		{Role: testWorkRole, HostDir: harnessA},
+		{Role: testQCRole, HostDir: harnessA},
+		{Role: testExpert1Role, HostDir: harnessB},
+		{Role: testExpert2Role, HostDir: harnessA},
+	})
+	require.NoError(t, err)
+	spec := ManagedContainerSpec{
 		Sandbox: sandboxspec.SandboxConfig{
 			Runtime: "docker",
 			Image:   "golang:1.27",
 			Network: "bridge",
 			Mounts:  []sandboxspec.MountSpec{{Source: sandboxMountDir, Target: "/opt/sofa-extra", ReadOnly: true}},
 		},
-		HostOS:            "linux",
-		ContainerName:     "sofa-node-dual-consistency",
-		HostWorkspaceDir:  workspace,
-		WritablePaths:     []string{"src/**"},
-		WorkHarnessDir:    harnessA,
-		QCHarnessDir:      harnessA,
-		Expert1HarnessDir: harnessB,
-		Expert2HarnessDir: harnessA,
-		SofaRORootDir:     roRoot,
-		SofaRWRootDir:     rwRoot,
+		HostOS:           "linux",
+		ContainerName:    "nib-node-dual-consistency",
+		HostWorkspaceDir: workspace,
+		WritablePaths:    []string{"src/**"},
+		PluginSocketDir:  filepath.Join(rwRoot, "plugin"),
+		DualRootLayout:   true,
+		SystemMounts: []BindMount{
+			{Source: roRoot, Target: ContainerSofaRORoot, ReadOnly: true},
+			{Source: rwRoot, Target: ContainerSofaRWRoot, ReadOnly: false},
+		},
+		RoleMounts: harnessMounts,
 	}
-	layout, err := NodeContainerLayout(spec)
+	layout, err := ManagedContainerLayout(spec)
 	require.NoError(t, err)
 
 	assert.Equal(t, []string{"-c", NodeContainerDualRootBlockingScript}, layout.Args)
@@ -247,7 +266,7 @@ func TestDualRootBuildRunArgsMatchesMountDescriptors(t *testing.T) {
 	require.NoError(t, err)
 	argMounts := extractVolumeFlags(t, args)
 
-	descriptors, err := NodeContainerMountDescriptors(spec, "")
+	descriptors, err := ManagedContainerMountDescriptors(spec, "")
 	require.NoError(t, err)
 	require.Len(t, argMounts, len(descriptors))
 	for index, descriptor := range descriptors {
@@ -358,7 +377,12 @@ func TestDualRootIsolatedNestingUsesROEngineTLSAndOmitsTLSMount(t *testing.T) {
 		require.NoError(t, os.MkdirAll(dir, 0o700))
 	}
 
-	spec := NodeContainerSpec{
+	harnessMounts, _, err := DeduplicateHarnessMounts([]RoleHarnessInput{
+		{Role: testWorkRole, HostDir: harnessDir},
+		{Role: testQCRole, HostDir: harnessDir},
+	})
+	require.NoError(t, err)
+	spec := ManagedContainerSpec{
 		Sandbox: sandboxspec.SandboxConfig{
 			Runtime: sandboxspec.KataRuntime,
 			Image:   "golang:1.27",
@@ -371,15 +395,17 @@ func TestDualRootIsolatedNestingUsesROEngineTLSAndOmitsTLSMount(t *testing.T) {
 			},
 		},
 		HostOS:            "linux",
-		ContainerName:     "sofa-node-dual-isolated",
+		ContainerName:     "nib-node-dual-isolated",
 		HostWorkspaceDir:  workspace,
 		PublishPluginPort: true,
-		WorkHarnessDir:    harnessDir,
-		QCHarnessDir:      harnessDir,
-		SofaRORootDir:     roRoot,
-		SofaRWRootDir:     rwRoot,
+		DualRootLayout:    true,
+		SystemMounts: []BindMount{
+			{Source: roRoot, Target: ContainerSofaRORoot, ReadOnly: true},
+			{Source: rwRoot, Target: ContainerSofaRWRoot, ReadOnly: false},
+		},
+		RoleMounts: harnessMounts,
 	}
-	layout, err := NodeContainerLayout(spec)
+	layout, err := ManagedContainerLayout(spec)
 	require.NoError(t, err)
 
 	_, tmpVol := nestingVolumeNames(spec.ContainerName)
@@ -406,7 +432,7 @@ func TestDualRootIsolatedNestingUsesROEngineTLSAndOmitsTLSMount(t *testing.T) {
 	})
 	require.ErrorContains(t, err, "sidecar TLS client directory")
 
-	descriptors, err := NodeContainerMountDescriptors(spec, "")
+	descriptors, err := ManagedContainerMountDescriptors(spec, "")
 	require.NoError(t, err)
 	for _, descriptor := range descriptors {
 		assert.NotEqual(t, legacyTLSClientDir, descriptor.Target,

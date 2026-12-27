@@ -123,7 +123,7 @@ func multiRuntimeResidue(t *testing.T, cliBin string, baseline map[string]struct
 
 // newMultiRuntimeNodeSpec builds a two-role node container spec whose every bind-mounted source
 // directory exists, exactly like WorkerRunner does for one (node, epoch) execution.
-func newMultiRuntimeNodeSpec(t *testing.T, sandboxRuntime, containerName string, nesting *sandboxspec.ContainerNestingSpec) sandboxruntime.NodeContainerSpec {
+func newMultiRuntimeNodeSpec(t *testing.T, sandboxRuntime, containerName string, nesting *sandboxspec.ContainerNestingSpec) sandboxruntime.ManagedContainerSpec {
 	t.Helper()
 	root := t.TempDir()
 	dir := func(name string) string {
@@ -131,29 +131,24 @@ func newMultiRuntimeNodeSpec(t *testing.T, sandboxRuntime, containerName string,
 		require.NoError(t, os.MkdirAll(path, 0o755))
 		return path
 	}
-	return sandboxruntime.NodeContainerSpec{
+	return sandboxruntime.ManagedContainerSpec{
 		Sandbox: sandboxspec.SandboxConfig{
 			Runtime:          sandboxRuntime,
 			Image:            multiRuntimeNodeImage,
 			Network:          "bridge",
 			ContainerNesting: nesting,
 		},
-		HostOS:              "linux",
-		ContainerName:       containerName,
-		HostWorkspaceDir:    initIntegrationGitRepo(t),
-		BundleDir:           dir("bundle"),
-		ImportsDir:          dir("imports"),
-		ArtifactsDir:        dir("artifacts"),
-		WorkToolsDir:        dir("tools-work"),
-		QCToolsDir:          dir("tools-qc"),
-		WorkSkillsDir:       dir("skills-work"),
-		QCSkillsDir:         dir("skills-qc"),
-		WorkSessionStoreDir: dir("store-work"),
-		QCSessionStoreDir:   dir("store-qc"),
-		WorkHarnessDir:      dir("harness-work"),
-		QCHarnessDir:        dir("harness-qc"),
-		PluginSocketDir:     dir("plugin-sock"),
-		PublishPluginPort:   true,
+		HostOS:           "linux",
+		ContainerName:    containerName,
+		HostWorkspaceDir: initIntegrationGitRepo(t),
+		SystemMounts: []sandboxruntime.BindMount{
+			{Source: dir("bundle"), Target: "/.nib/bundle", ReadOnly: true},
+			{Source: dir("imports"), Target: "/.nib/imports", ReadOnly: true},
+			{Source: dir("artifacts"), Target: "/.nib/artifacts", ReadOnly: false},
+		},
+		RoleMounts:        []sandboxruntime.BindMount{{Source: dir("harness-work"), Target: "/.nib/harness/work", ReadOnly: true}},
+		PluginSocketDir:   dir("plugin-sock"),
+		PublishPluginPort: true,
 	}
 }
 
@@ -163,14 +158,14 @@ func multiRuntimeContainerName(sandboxRuntime string) string {
 }
 
 // startMultiRuntimeNode starts the shared node container and registers deterministic teardown.
-func startMultiRuntimeNode(t *testing.T, eng *sandboxruntime.PodmanEngine, spec sandboxruntime.NodeContainerSpec) sandboxruntime.NodeContainerHandle {
+func startMultiRuntimeNode(t *testing.T, eng *sandboxruntime.PodmanEngine, spec sandboxruntime.ManagedContainerSpec) sandboxruntime.ManagedContainerHandle {
 	t.Helper()
-	handle, err := eng.StartNodeContainer(t.Context(), spec)
+	handle, err := eng.StartManagedContainer(t.Context(), spec)
 	require.NoError(t, err, "start %s node container", spec.Sandbox.Runtime)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		_ = eng.StopNodeContainer(ctx, handle.ContainerName)
+		_ = eng.StopManagedContainer(ctx, handle.ContainerName)
 	})
 	return handle
 }
@@ -259,7 +254,7 @@ func TestMultiRuntimeNodeContainerLifecycle(t *testing.T) {
 			require.NoError(t, err)
 			assert.Nil(t, failure, "gatekeeper inside the live node container must pass: %+v", failure)
 
-			require.NoError(t, eng.StopNodeContainer(t.Context(), handle.ContainerName))
+			require.NoError(t, eng.StopManagedContainer(t.Context(), handle.ContainerName))
 			leaked := map[string]struct{}{
 				"container:" + handle.ContainerName: {},
 			}
@@ -288,7 +283,7 @@ func TestMultiRuntimeIsolatedKernelHarnessPluginRoundTrip(t *testing.T) {
 
 			eng := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{RuntimeBin: backend.CLIBin})
 			spec := newMultiRuntimeNodeSpec(t, sandboxRuntime, multiRuntimeContainerName(sandboxRuntime+"-plugin"), nil)
-			spec.WorkHarnessDir = harnessDir
+			spec.RoleMounts = []sandboxruntime.BindMount{{Source: harnessDir, Target: "/.nib/harness/work", ReadOnly: true}}
 			handle := startMultiRuntimeNode(t, eng, spec)
 			require.NotZero(t, handle.HostPluginPort)
 
@@ -296,7 +291,7 @@ func TestMultiRuntimeIsolatedKernelHarnessPluginRoundTrip(t *testing.T) {
 				RuntimeBin:     backend.CLIBin,
 				HostOS:         "linux",
 				ContainerName:  handle.ContainerName,
-				Entrypoint:     "/.sofa/harness/work/sofa-harness-capprobe",
+				Entrypoint:     "/.nib/harness/work/sofa-harness-capprobe",
 				WorkingDir:     "/workspace",
 				HostPluginPort: handle.HostPluginPort,
 				UseTCPPlugin:   true,
@@ -398,13 +393,13 @@ func TestMultiRuntimeIsolatedKernelNestedDockerGrandchild(t *testing.T) {
 			require.Zero(t, grandchild.ExitCode, "grandchild docker run failed: %s", grandchild.Stderr)
 			assert.Contains(t, grandchild.Stdout, "nested-ok")
 
-			require.NoError(t, eng.StopNodeContainer(t.Context(), handle.ContainerName))
+			require.NoError(t, eng.StopManagedContainer(t.Context(), handle.ContainerName))
 		})
 	}
 }
 
 // crossCompileCapProbePlugin builds testdata/capprobeplugin for linux/<arch> into a directory that
-// can be mounted read-only at /.sofa/harness/work.
+// can be mounted read-only inside the managed container.
 func crossCompileCapProbePlugin(t *testing.T, arch string) string {
 	t.Helper()
 	harnessDir := t.TempDir()

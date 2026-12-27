@@ -127,10 +127,10 @@ func TestBuildRunArgsRejectsMalformedLLMProxyConfig(t *testing.T) {
 	}
 }
 
-func TestNodeContainerLayoutPropagatesLLMProxyConfig(t *testing.T) {
+func TestManagedContainerLayoutPropagatesLLMProxyConfig(t *testing.T) {
 	ws := t.TempDir()
 	sockDir := t.TempDir()
-	spec := runtime.NodeContainerSpec{
+	spec := runtime.ManagedContainerSpec{
 		Sandbox: sandboxspec.SandboxConfig{
 			Runtime: "podman",
 			Image:   "alpine:latest",
@@ -144,7 +144,7 @@ func TestNodeContainerLayoutPropagatesLLMProxyConfig(t *testing.T) {
 		LLMProxyToken:        testLLMProxyVirtualToken,
 		LLMProxyUpstreamHost: "api.openai.com",
 	}
-	layout, err := runtime.NodeContainerLayout(spec)
+	layout, err := runtime.ManagedContainerLayout(spec)
 	require.NoError(t, err)
 	assert.Equal(t, spec.LLMProxySocketPath, layout.LLMProxySocketPath)
 	assert.Equal(t, spec.LLMProxyToken, layout.LLMProxyToken)

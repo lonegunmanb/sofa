@@ -400,21 +400,21 @@ func computeContainerRunRoots(roots *runRoots, cfg *runConfig) {
 	roots.previousEpochDir = filepath.Join(sofaRO, "prev_epoch")
 	roots.importsDir = filepath.Join(sofaRO, "imports")
 	roots.artifactsDir = filepath.Join(sofaRW, "artifacts")
-	roots.workStoreDir = filepath.Join(sofaRW, "session-store", sandboxruntime.NodeWorkRole)
-	roots.qcStoreDir = filepath.Join(sofaRW, "session-store", sandboxruntime.NodeQCRole)
-	roots.workToolsDir = filepath.Join(sofaRO, "tools", sandboxruntime.NodeWorkRole)
-	roots.qcToolsDir = filepath.Join(sofaRO, "tools", sandboxruntime.NodeQCRole)
+	roots.workStoreDir = filepath.Join(sofaRW, "session-store", NodeWorkRole)
+	roots.qcStoreDir = filepath.Join(sofaRW, "session-store", NodeQCRole)
+	roots.workToolsDir = filepath.Join(sofaRO, "tools", NodeWorkRole)
+	roots.qcToolsDir = filepath.Join(sofaRO, "tools", NodeQCRole)
 	roots.skillsRoot = filepath.Join(sofaRO, "skills")
-	roots.workSkillsRoot = filepath.Join(roots.skillsRoot, sandboxruntime.NodeWorkRole)
-	roots.qcSkillsRoot = filepath.Join(roots.skillsRoot, sandboxruntime.NodeQCRole)
+	roots.workSkillsRoot = filepath.Join(roots.skillsRoot, NodeWorkRole)
+	roots.qcSkillsRoot = filepath.Join(roots.skillsRoot, NodeQCRole)
 	roots.pluginSocketDir = filepath.Join(sofaRW, "plugin")
 	roots.toolIPCRoot = toolIPCRoot
-	roots.workToolIPCDir = filepath.Join(toolIPCRoot, sandboxruntime.NodeWorkRole)
-	roots.qcToolIPCDir = filepath.Join(toolIPCRoot, sandboxruntime.NodeQCRole)
+	roots.workToolIPCDir = filepath.Join(toolIPCRoot, NodeWorkRole)
+	roots.qcToolIPCDir = filepath.Join(toolIPCRoot, NodeQCRole)
 	roots.qcReprosDir = filepath.Join(sofaRW, "qc-repros")
 	if cfg.duo != nil {
-		roots.expert1Paths = expertRolePathsForDualRoot(sofaRO, sofaRW, sandboxruntime.NodeExpert1Role)
-		roots.expert2Paths = expertRolePathsForDualRoot(sofaRO, sofaRW, sandboxruntime.NodeExpert2Role)
+		roots.expert1Paths = expertRolePathsForDualRoot(sofaRO, sofaRW, NodeExpert1Role)
+		roots.expert2Paths = expertRolePathsForDualRoot(sofaRO, sofaRW, NodeExpert2Role)
 	}
 }
 
@@ -431,19 +431,19 @@ func computeHostRunRoots(roots *runRoots, req NodeExecutionRequest, cfg *runConf
 	roots.artifactsDir = filepath.Join(hostSofaRoot, workerspec.HostArtifactsRoot)
 	roots.workStoreDir = filepath.Join(execRoot, "work-session-store")
 	roots.qcStoreDir = filepath.Join(execRoot, "qc-session-store")
-	roots.workToolsDir = filepath.Join(execRoot, "tools", sandboxruntime.NodeWorkRole)
-	roots.qcToolsDir = filepath.Join(execRoot, "tools", sandboxruntime.NodeQCRole)
+	roots.workToolsDir = filepath.Join(execRoot, "tools", NodeWorkRole)
+	roots.qcToolsDir = filepath.Join(execRoot, "tools", NodeQCRole)
 	roots.skillsRoot = filepath.Join(execRoot, "skills")
-	roots.workSkillsRoot = filepath.Join(roots.skillsRoot, sandboxruntime.NodeWorkRole)
-	roots.qcSkillsRoot = filepath.Join(roots.skillsRoot, sandboxruntime.NodeQCRole)
+	roots.workSkillsRoot = filepath.Join(roots.skillsRoot, NodeWorkRole)
+	roots.qcSkillsRoot = filepath.Join(roots.skillsRoot, NodeQCRole)
 	roots.pluginSocketDir = filepath.Join(execRoot, "plugin-sock")
 	roots.toolIPCRoot = toolIPCRoot
-	roots.workToolIPCDir = filepath.Join(toolIPCRoot, sandboxruntime.NodeWorkRole)
-	roots.qcToolIPCDir = filepath.Join(toolIPCRoot, sandboxruntime.NodeQCRole)
+	roots.workToolIPCDir = filepath.Join(toolIPCRoot, NodeWorkRole)
+	roots.qcToolIPCDir = filepath.Join(toolIPCRoot, NodeQCRole)
 	roots.qcReprosDir = filepath.Join(execRoot, "qc-repros")
 	if cfg.duo != nil {
-		roots.expert1Paths = expertRolePathsFor(execRoot, sandboxruntime.NodeExpert1Role)
-		roots.expert2Paths = expertRolePathsFor(execRoot, sandboxruntime.NodeExpert2Role)
+		roots.expert1Paths = expertRolePathsFor(execRoot, NodeExpert1Role)
+		roots.expert2Paths = expertRolePathsFor(execRoot, NodeExpert2Role)
 	}
 }
 
@@ -1281,11 +1281,11 @@ func (r *WorkerRunner) resolveRunExperts(ctx context.Context, st *runState) (*re
 		HasWorkProvider: st.cfg.hasWorkProvider,
 		WorkProvider:    st.cfg.workProvider,
 	}
-	e1, err := r.resolveDuoReviewExpert(base, sandboxruntime.NodeExpert1Role, st.cfg.duo.Expert1)
+	e1, err := r.resolveDuoReviewExpert(base, NodeExpert1Role, st.cfg.duo.Expert1)
 	if err != nil {
 		return nil, nil, err
 	}
-	e2, err := r.resolveDuoReviewExpert(base, sandboxruntime.NodeExpert2Role, st.cfg.duo.Expert2)
+	e2, err := r.resolveDuoReviewExpert(base, NodeExpert2Role, st.cfg.duo.Expert2)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1353,9 +1353,9 @@ func (s *runState) initContainerDirs() {
 	if s.nodeContainer == nil {
 		return
 	}
-	s.workContainerToolsDir = dirJoin(sandboxruntime.ContainerROToolsDir, sandboxruntime.NodeWorkRole)
-	s.qcContainerToolsDir = dirJoin(sandboxruntime.ContainerROToolsDir, sandboxruntime.NodeQCRole)
-	s.qcContainerSkillsRoot = dirJoin(sandboxruntime.ContainerROSkillsDir, sandboxruntime.NodeQCRole)
+	s.workContainerToolsDir = dirJoin(sandboxruntime.ContainerROToolsDir, NodeWorkRole)
+	s.qcContainerToolsDir = dirJoin(sandboxruntime.ContainerROToolsDir, NodeQCRole)
+	s.qcContainerSkillsRoot = dirJoin(sandboxruntime.ContainerROSkillsDir, NodeQCRole)
 }
 
 func (r *WorkerRunner) finalizeRun(ctx context.Context, req NodeExecutionRequest, st *runState) (NodeOutcome, error) {

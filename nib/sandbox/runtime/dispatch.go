@@ -81,10 +81,10 @@ func (d *DispatchEngine) RunGatekeepers(ctx context.Context, spec GatekeeperRunS
 	return d.container.RunGatekeepers(ctx, spec, gatekeepers)
 }
 
-// StartNodeContainer always routes to the container engine: a shared long-lived node container
-// only exists for container runtimes.
-func (d *DispatchEngine) StartNodeContainer(ctx context.Context, spec NodeContainerSpec) (NodeContainerHandle, error) {
-	return d.container.StartNodeContainer(ctx, spec)
+// StartManagedContainer always routes to the container engine: a shared long-lived managed
+// container only exists for container runtimes.
+func (d *DispatchEngine) StartManagedContainer(ctx context.Context, spec ManagedContainerSpec) (ManagedContainerHandle, error) {
+	return d.container.StartManagedContainer(ctx, spec)
 }
 
 // ReapProcesses routes blank container names to the host engine (a no-op) and everything else to
@@ -96,11 +96,11 @@ func (d *DispatchEngine) ReapProcesses(ctx context.Context, containerName string
 	return d.container.ReapProcesses(ctx, containerName)
 }
 
-// StopNodeContainer routes blank container names to the host engine (a no-op) and everything else
-// to the container engine.
-func (d *DispatchEngine) StopNodeContainer(ctx context.Context, containerName string) error {
+// StopManagedContainer routes blank container names to the host engine (a no-op) and everything
+// else to the container engine.
+func (d *DispatchEngine) StopManagedContainer(ctx context.Context, containerName string) error {
 	if strings.TrimSpace(containerName) == "" {
-		return d.host.StopNodeContainer(ctx, containerName)
+		return d.host.StopManagedContainer(ctx, containerName)
 	}
-	return d.container.StopNodeContainer(ctx, containerName)
+	return d.container.StopManagedContainer(ctx, containerName)
 }

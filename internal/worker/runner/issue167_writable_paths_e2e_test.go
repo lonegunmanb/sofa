@@ -148,9 +148,9 @@ func issue167E2EWorkOpener(t *testing.T, rig *sofaExecRig, want []string) func(s
 	})
 }
 
-func assertIssue167E2EDocsMount(t *testing.T, spec sandboxruntime.NodeContainerSpec) {
+func assertIssue167E2EDocsMount(t *testing.T, spec sandboxruntime.ManagedContainerSpec) {
 	t.Helper()
-	layout, err := sandboxruntime.NodeContainerLayout(spec)
+	layout, err := sandboxruntime.ManagedContainerLayout(spec)
 	if !assert.NoError(t, err) {
 		return
 	}

@@ -14,8 +14,8 @@ import (
 
 // TestExecRunnerContainerPluginPort pins the per-role container listener of a shared node container:
 // the exec launcher must hand the plugin its own PLUGIN_MIN_PORT/PLUGIN_MAX_PORT pair and translate
-// that container port to the host port published for it, so expert1 (19501) and expert2 (19502) can
-// run concurrently with work/qc (19500) without an EADDRINUSE collision.
+// that container port to the host port published for it, so multiple role ports can run
+// concurrently without an EADDRINUSE collision.
 func TestExecRunnerContainerPluginPort(t *testing.T) {
 	t.Parallel()
 
@@ -25,9 +25,9 @@ func TestExecRunnerContainerPluginPort(t *testing.T) {
 		wantPort      int
 	}{
 		{name: "zero value falls back to the shared plugin port", containerPort: 0, wantPort: sandboxruntime.ContainerPluginPort},
-		{name: "work and qc keep port 19500", containerPort: sandboxruntime.ContainerPluginPort, wantPort: 19500},
-		{name: "expert1 uses port 19501", containerPort: sandboxruntime.ContainerExpert1PluginPort, wantPort: 19501},
-		{name: "expert2 uses port 19502", containerPort: sandboxruntime.ContainerExpert2PluginPort, wantPort: 19502},
+		{name: "primary role keeps port 19500", containerPort: sandboxruntime.ContainerPluginPort, wantPort: 19500},
+		{name: "extra role uses port 19501", containerPort: 19501, wantPort: 19501},
+		{name: "second extra role uses port 19502", containerPort: 19502, wantPort: 19502},
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
@@ -37,7 +37,7 @@ func TestExecRunnerContainerPluginPort(t *testing.T) {
 				RuntimeBin:          "podman",
 				HostOS:              "darwin",
 				ContainerName:       "sofa-node-1-abc",
-				Entrypoint:          "/.sofa/harness/expert1/sofa-harness-copilot",
+				Entrypoint:          "/.sofa/harness/role/sofa-harness-copilot",
 				WorkingDir:          "/workspace",
 				HostPluginPort:      49161,
 				ContainerPluginPort: tc.containerPort,

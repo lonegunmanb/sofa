@@ -31,7 +31,7 @@ type qc283aNearLimitFixture struct {
 	roots       *runRoots
 	params      nodeContainerStartParams
 	workHarness string
-	captured    []sandboxruntime.NodeContainerSpec
+	captured    []sandboxruntime.ManagedContainerSpec
 }
 
 func qc283aStageNearLimitFixture(t *testing.T, runtimeName, base string) *qc283aNearLimitFixture {
@@ -79,9 +79,9 @@ func qc283aStageNearLimitFixture(t *testing.T, runtimeName, base string) *qc283a
 	}
 	origStart := startNodeContainerFn
 	t.Cleanup(func() { startNodeContainerFn = origStart })
-	startNodeContainerFn = func(_ context.Context, _ sandboxruntime.Engine, spec sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
+	startNodeContainerFn = func(_ context.Context, _ sandboxruntime.Engine, spec sandboxruntime.ManagedContainerSpec) (sandboxruntime.ManagedContainerHandle, error) {
 		f.captured = append(f.captured, spec)
-		return sandboxruntime.NodeContainerHandle{ContainerName: "qc283a-node"}, nil
+		return sandboxruntime.ManagedContainerHandle{ContainerName: "qc283a-node"}, nil
 	}
 	st := &runState{
 		cfg:              cfg,
@@ -119,7 +119,7 @@ func TestQC283ADualRootNearLimitBudgetAndQCRepros(t *testing.T) {
 			require.Len(t, f.captured, 1)
 			spec := f.captured[0]
 			assert.Equal(t, qc283aNonRootImage, spec.Sandbox.Image)
-			descriptors, err := sandboxruntime.NodeContainerMountDescriptors(spec, "")
+			descriptors, err := sandboxruntime.ManagedContainerMountDescriptors(spec, "")
 			require.NoError(t, err)
 			runtimeBudget := sandboxspec.RenderedNerdctlMountBudgetForDriver(runtimeName, spec.Sandbox.Driver, descriptors)
 			opts := sandboxspec.DualRootMountBudgetOptions{
@@ -267,9 +267,9 @@ func TestQC283ASharedGatekeeperAndToolBundleResolution(t *testing.T) {
 
 	calls := make([]qc283aToolCall, 0, 8)
 	workerRunner := &WorkerRunner{deps: WorkerRunnerDeps{ToolExecFactory: qc283aToolRecorder(&calls)}}
-	workIPC := filepath.Join(sofaRW, "tool-ipc", sandboxruntime.NodeWorkRole)
-	qcIPC := filepath.Join(sofaRW, "tool-ipc", sandboxruntime.NodeQCRole)
-	expertPaths := expertRolePathsForDualRoot(sofaRO, sofaRW, sandboxruntime.NodeExpert1Role)
+	workIPC := filepath.Join(sofaRW, "tool-ipc", NodeWorkRole)
+	qcIPC := filepath.Join(sofaRW, "tool-ipc", NodeQCRole)
+	expertPaths := expertRolePathsForDualRoot(sofaRO, sofaRW, NodeExpert1Role)
 	for _, dir := range []string{workIPC, qcIPC, expertPaths.ToolIPCDir} {
 		require.NoError(t, os.MkdirAll(dir, 0o755))
 	}
@@ -279,7 +279,7 @@ func TestQC283ASharedGatekeeperAndToolBundleResolution(t *testing.T) {
 		ImportsDir:        imports,
 		ToolBindings:      []toolruntime.ToolBinding{qc283aExternalBinding([]string{"sh", "config/check.sh"})},
 		ToolIPCDir:        workIPC,
-		ContainerToolsDir: sandboxruntime.ContainerROToolsDir + "/" + sandboxruntime.NodeWorkRole,
+		ContainerToolsDir: sandboxruntime.ContainerROToolsDir + "/" + NodeWorkRole,
 	}, "qc283a-shared-node")
 	require.NoError(t, err)
 	qcReq := NodeExecutionRequest{BundleDir: bundle}
@@ -288,7 +288,7 @@ func TestQC283ASharedGatekeeperAndToolBundleResolution(t *testing.T) {
 		WorkspaceDir:      ws,
 		ImportsDir:        imports,
 		ToolIPCDir:        qcIPC,
-		ContainerToolsDir: sandboxruntime.ContainerROToolsDir + "/" + sandboxruntime.NodeQCRole,
+		ContainerToolsDir: sandboxruntime.ContainerROToolsDir + "/" + NodeQCRole,
 		Req:               qcReq,
 	}, "qc283a-shared-node", []toolruntime.ToolBinding{qc283aExternalBinding([]string{"sh", "config/check.sh"})}, preparedSessionSkills{})
 	require.NoError(t, err)
@@ -301,7 +301,7 @@ func TestQC283ASharedGatekeeperAndToolBundleResolution(t *testing.T) {
 		SofaRORoot:   sofaRO,
 		SofaRWRoot:   sofaRW,
 	}, resolvedDuoReviewExpert{
-		Role:     sandboxruntime.NodeExpert1Role,
+		Role:     NodeExpert1Role,
 		Bindings: []toolruntime.ToolBinding{qc283aExternalBinding([]string{"sh", "config/check.sh"})},
 		Paths:    expertPaths,
 	}, qc283aSessionHandle{containerID: "qc283a-shared-node"}, ws, false)
@@ -327,7 +327,7 @@ func TestQC283ASharedGatekeeperAndToolBundleResolution(t *testing.T) {
 
 	harnessDir := filepath.Join(base, "harness")
 	require.NoError(t, os.MkdirAll(harnessDir, 0o755))
-	descriptors, err := sandboxruntime.NodeContainerMountDescriptors(sandboxruntime.NodeContainerSpec{
+	descriptors, err := sandboxruntime.ManagedContainerMountDescriptors(BuildManagedContainerSpec(SofaNodeContainerSpec{
 		Sandbox:          gatekeeperSpec.Sandbox,
 		HostOS:           "linux",
 		HostWorkspaceDir: ws,
@@ -338,7 +338,7 @@ func TestQC283ASharedGatekeeperAndToolBundleResolution(t *testing.T) {
 		QCHarnessDir:     harnessDir,
 		SofaRORootDir:    sofaRO,
 		SofaRWRootDir:    sofaRW,
-	}, "")
+	}), "")
 	require.NoError(t, err)
 	var roSource string
 	for _, descriptor := range descriptors {

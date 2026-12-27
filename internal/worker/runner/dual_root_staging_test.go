@@ -97,8 +97,8 @@ func TestDualRootContainerLayoutAndPermissions(t *testing.T) {
 	assert.Equal(t, roots.artifactsDir, params.ArtifactsDir)
 	assert.Equal(t, roots.workStoreDir, params.WorkStoreDir)
 	assert.Equal(t, roots.qcStoreDir, params.QCStoreDir)
-	assert.Equal(t, roots.workSkillsRoot, filepath.Join(params.SkillsRootDir, sandboxruntime.NodeWorkRole))
-	assert.Equal(t, roots.qcSkillsRoot, filepath.Join(params.SkillsRootDir, sandboxruntime.NodeQCRole))
+	assert.Equal(t, roots.workSkillsRoot, filepath.Join(params.SkillsRootDir, NodeWorkRole))
+	assert.Equal(t, roots.qcSkillsRoot, filepath.Join(params.SkillsRootDir, NodeQCRole))
 }
 
 func TestStageBundleDirRejectsSymlinks(t *testing.T) {
@@ -340,24 +340,24 @@ func TestExpertRolePathsAndPrepareQCRoundSkillsDualRoot(t *testing.T) {
 	execRoot := t.TempDir()
 	sofaRO := filepath.Join(execRoot, "sofa-ro")
 	sofaRW := filepath.Join(execRoot, "sofa-rw")
-	dual := expertRolePathsForDualRoot(sofaRO, sofaRW, sandboxruntime.NodeExpert1Role)
+	dual := expertRolePathsForDualRoot(sofaRO, sofaRW, NodeExpert1Role)
 	assert.Equal(t, filepath.Join(sofaRW, "session-store", "expert1"), dual.StoreDir)
 	assert.Equal(t, filepath.Join(sofaRO, "tools", "expert1"), dual.ToolsDir)
 	assert.Equal(t, filepath.Join(sofaRO, "skills", "expert1"), dual.SkillsDir)
 	assert.Equal(t, filepath.Join(sofaRW, "tool-ipc", "expert1"), dual.ToolIPCDir)
 
-	legacy := expertRolePathsFor(execRoot, sandboxruntime.NodeExpert1Role)
+	legacy := expertRolePathsFor(execRoot, NodeExpert1Role)
 	assert.Equal(t, filepath.Join(execRoot, "expert1-session-store"), legacy.StoreDir)
 	assert.Equal(t, filepath.Join(execRoot, "tools", "expert1"), legacy.ToolsDir)
 	assert.Equal(t, filepath.Join(execRoot, "skills", "expert1"), legacy.SkillsDir)
 	assert.Equal(t, filepath.Join(execRoot, "tool-ipc", "expert1"), legacy.ToolIPCDir)
 
 	params := duoReviewArbitrationParams{ExecRoot: execRoot, Expert1Paths: dual}
-	assert.Equal(t, dual, params.expertPathsFor(sandboxruntime.NodeExpert1Role))
+	assert.Equal(t, dual, params.expertPathsFor(NodeExpert1Role))
 	params = duoReviewArbitrationParams{ExecRoot: execRoot}
-	assert.Equal(t, legacy, params.expertPathsFor(sandboxruntime.NodeExpert1Role))
+	assert.Equal(t, legacy, params.expertPathsFor(NodeExpert1Role))
 	params = duoReviewArbitrationParams{ExecRoot: execRoot, SofaRORoot: sofaRO, SofaRWRoot: sofaRW}
-	assert.Equal(t, dual, params.expertPathsFor(sandboxruntime.NodeExpert1Role))
+	assert.Equal(t, dual, params.expertPathsFor(NodeExpert1Role))
 
 	bundleDir := filepath.Join(t.TempDir(), "bundle")
 	writeSkill := func(name string) {
@@ -379,7 +379,7 @@ func TestExpertRolePathsAndPrepareQCRoundSkillsDualRoot(t *testing.T) {
 		WorkspaceDir:        filepath.Join(execRoot, "workspace"),
 		ImportsDir:          filepath.Join(sofaRO, "imports"),
 		QCSkillsRoot:        qcSkillsRoot,
-		ContainerSkillsRoot: sandboxruntime.ContainerROSkillsDir + "/" + sandboxruntime.NodeQCRole,
+		ContainerSkillsRoot: sandboxruntime.ContainerROSkillsDir + "/" + NodeQCRole,
 	}
 	qcSandbox := sandboxspec.SandboxConfig{Runtime: "docker", Image: "alpine", Network: "bridge"}
 	prepared, err := prepareQCRoundSkills(req, qcParams, qcCfg, qcSandbox)

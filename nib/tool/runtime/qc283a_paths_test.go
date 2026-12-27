@@ -149,7 +149,7 @@ func TestQC283AExplicitSharedToolPathsWin(t *testing.T) {
 	exec := NewExecutor(ExecutorOptions{
 		WorkspaceDir:         ws,
 		HostToolIPCDir:       ipcRoot,
-		ContainerToolIPCDir:  sandboxruntime.NodeWorkToolIPCDir,
+		ContainerToolIPCDir:  sandboxruntime.ContainerToolIPCDir + "/work",
 		ContainerToolsDir:    sandboxruntime.ContainerROToolsDir + "/work",
 		ContainerBundleRoot:  sandboxruntime.ContainerROBundleDir,
 		ContainerImportsRoot: sandboxruntime.ContainerROImportsDir,
@@ -163,7 +163,7 @@ func TestQC283AExplicitSharedToolPathsWin(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, res.Accepted, res.ToolOutput.HandlerError)
 	require.Equal(t, []string{sandboxruntime.ContainerROToolsDir + "/work/list_files"}, gotCommand)
-	assert.True(t, strings.HasPrefix(gotResultPath, sandboxruntime.NodeWorkToolIPCDir+"/"), gotResultPath)
+	assert.True(t, strings.HasPrefix(gotResultPath, sandboxruntime.ContainerToolIPCDir+"/work/"), gotResultPath)
 }
 
 func TestQC283AHostModeToolPathsRemainHostAbsolute(t *testing.T) {

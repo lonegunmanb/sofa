@@ -229,7 +229,7 @@ func (r *WorkerRunner) prepareQCWorkspaceForRound(ctx context.Context, st *runSt
 	st.hostQC = nil
 	qc := st.req.Worker.QC
 	if st.cfg.qcIsHost && qc != nil && (len(qc.Gatekeepers) > 0 || len(st.qcCriteria) > 0) {
-		hostQC, err := r.prepareHostQCWorkspace(ctx, st.roots.execRoot, sandboxruntime.NodeQCRole, st.roots.workspaceDir,
+		hostQC, err := r.prepareHostQCWorkspace(ctx, st.roots.execRoot, NodeQCRole, st.roots.workspaceDir,
 			hostQCStateDirs{ArtifactsDir: st.roots.artifactsDir, ImportsDir: st.roots.importsDir}, st.qcRound+1)
 		if err != nil {
 			return err

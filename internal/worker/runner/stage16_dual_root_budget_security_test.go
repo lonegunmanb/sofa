@@ -273,7 +273,7 @@ type stage16BudgetCase struct {
 	qcHarness   string
 	expert1     string
 	expert2     string
-	captured    []sandboxruntime.NodeContainerSpec
+	captured    []sandboxruntime.ManagedContainerSpec
 }
 
 func stage16FixtureDir(t *testing.T, path string) string {
@@ -345,9 +345,9 @@ func (tc *stage16BudgetCase) installStubs(t *testing.T) {
 	}
 	origStart := startNodeContainerFn
 	t.Cleanup(func() { startNodeContainerFn = origStart })
-	startNodeContainerFn = func(_ context.Context, _ sandboxruntime.Engine, spec sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
+	startNodeContainerFn = func(_ context.Context, _ sandboxruntime.Engine, spec sandboxruntime.ManagedContainerSpec) (sandboxruntime.ManagedContainerHandle, error) {
 		tc.captured = append(tc.captured, spec)
-		return sandboxruntime.NodeContainerHandle{ContainerName: "stage16-node"}, nil
+		return sandboxruntime.ManagedContainerHandle{ContainerName: "stage16-node"}, nil
 	}
 }
 
@@ -400,14 +400,14 @@ func stage16AssertPreviousEpochMount(t *testing.T, mountedDir, stagedDir string)
 	assert.Equal(t, stage16PrevEpochContent, string(content))
 }
 
-func stage16LaunchDescriptors(t *testing.T, tc *stage16BudgetCase, runtimeName string) (sandboxruntime.NodeContainerSpec, []sandboxspec.MountDescriptor, sandboxspec.MountBudget) {
+func stage16LaunchDescriptors(t *testing.T, tc *stage16BudgetCase, runtimeName string) (sandboxruntime.ManagedContainerSpec, []sandboxspec.MountDescriptor, sandboxspec.MountBudget) {
 	t.Helper()
 	target, err := (&WorkerRunner{}).startNodeContainerForEpoch(t.Context(), tc.params)
 	require.NoError(t, err)
 	require.NotNil(t, target)
 	require.Len(t, tc.captured, 1)
 	spec := tc.captured[0]
-	descriptors, err := sandboxruntime.NodeContainerMountDescriptors(spec, "")
+	descriptors, err := sandboxruntime.ManagedContainerMountDescriptors(spec, "")
 	require.NoError(t, err)
 	require.NoError(t, sandboxspec.ValidateRenderedNerdctlMountBudgetForDriver(runtimeName, spec.Sandbox.Driver, descriptors))
 	budget := sandboxspec.RenderedNerdctlMountBudgetForDriver(runtimeName, spec.Sandbox.Driver, descriptors)
@@ -518,8 +518,9 @@ func stage16AssertBudgetClosure(t *testing.T, runtimeName string) {
 	tc := newStage16BudgetCase(t, runtimeName, base)
 	planBudget := stage16PlanBudget(t, runtimeName, tc.params.Sandbox.Driver, exported)
 	spec, descriptors, runtimeBudget := stage16LaunchDescriptors(t, tc, runtimeName)
-	assert.Equal(t, tc.roots.sofaRORoot, spec.SofaRORootDir)
-	stage16AssertPreviousEpochMount(t, spec.PreviousEpochDir, tc.roots.previousEpochDir)
+	require.Len(t, spec.SystemMounts, 2)
+	assert.Equal(t, tc.roots.sofaRORoot, spec.SystemMounts[0].Source)
+	stage16AssertPreviousEpochMount(t, filepath.Join(spec.SystemMounts[0].Source, "prev_epoch"), tc.roots.previousEpochDir)
 	stagedContent, err := os.ReadFile(filepath.Join(tc.roots.sofaRORoot, "prev_epoch", "workspace", "prev-epoch.txt"))
 	require.NoError(t, err)
 	assert.Equal(t, stage16PrevEpochContent, string(stagedContent))
@@ -683,10 +684,10 @@ func TestStage16DualRootDeduplicatedHarnessMountsAndPluginGuard(t *testing.T) {
 	}
 
 	mounts, byRole, err := sandboxruntime.DeduplicateHarnessMounts([]sandboxruntime.RoleHarnessInput{
-		{Role: sandboxruntime.NodeWorkRole, HostDir: dirA},
-		{Role: sandboxruntime.NodeQCRole, HostDir: dirA + string(filepath.Separator) + "."},
-		{Role: sandboxruntime.NodeExpert1Role, HostDir: dirB},
-		{Role: sandboxruntime.NodeExpert2Role, HostDir: dirC},
+		{Role: NodeWorkRole, HostDir: dirA},
+		{Role: NodeQCRole, HostDir: dirA + string(filepath.Separator) + "."},
+		{Role: NodeExpert1Role, HostDir: dirB},
+		{Role: NodeExpert2Role, HostDir: dirC},
 	})
 	require.NoError(t, err)
 	require.Len(t, mounts, 3)
@@ -700,12 +701,12 @@ func TestStage16DualRootDeduplicatedHarnessMountsAndPluginGuard(t *testing.T) {
 		assert.Equal(t, item.target, mounts[index].Target)
 		assert.True(t, mounts[index].ReadOnly, item.target)
 	}
-	assert.Equal(t, "/.sofa/harness/h0", byRole[sandboxruntime.NodeWorkRole])
-	assert.Equal(t, "/.sofa/harness/h0", byRole[sandboxruntime.NodeQCRole])
-	assert.Equal(t, "/.sofa/harness/h1", byRole[sandboxruntime.NodeExpert1Role])
-	assert.Equal(t, "/.sofa/harness/h2", byRole[sandboxruntime.NodeExpert2Role])
+	assert.Equal(t, "/.sofa/harness/h0", byRole[NodeWorkRole])
+	assert.Equal(t, "/.sofa/harness/h0", byRole[NodeQCRole])
+	assert.Equal(t, "/.sofa/harness/h1", byRole[NodeExpert1Role])
+	assert.Equal(t, "/.sofa/harness/h2", byRole[NodeExpert2Role])
 
-	spec := sandboxruntime.NodeContainerSpec{
+	spec := BuildManagedContainerSpec(SofaNodeContainerSpec{
 		Sandbox:           sandboxspec.SandboxConfig{Runtime: sandboxspec.DockerRuntime, Image: "golang:1.27", Network: "bridge"},
 		HostOS:            "linux",
 		ContainerName:     "stage16-harness-node",
@@ -716,8 +717,8 @@ func TestStage16DualRootDeduplicatedHarnessMountsAndPluginGuard(t *testing.T) {
 		Expert2HarnessDir: dirC,
 		SofaRORootDir:     filepath.Join(root, "sofa-ro"),
 		SofaRWRootDir:     filepath.Join(root, "sofa-rw"),
-	}
-	layout, err := sandboxruntime.NodeContainerLayout(spec)
+	})
+	layout, err := sandboxruntime.ManagedContainerLayout(spec)
 	require.NoError(t, err)
 	require.Len(t, layout.RoleMounts, 3)
 	for index, item := range want {
@@ -727,7 +728,7 @@ func TestStage16DualRootDeduplicatedHarnessMountsAndPluginGuard(t *testing.T) {
 	}
 	assert.Equal(t, []string{"-c", sandboxruntime.NodeContainerDualRootBlockingScript}, layout.Args)
 
-	descriptors, err := sandboxruntime.NodeContainerMountDescriptors(spec, "")
+	descriptors, err := sandboxruntime.ManagedContainerMountDescriptors(spec, "")
 	require.NoError(t, err)
 	stage16AssertRenderedHarnessDescriptors(t, descriptors, dirA, dirB, dirC)
 	stage16AssertPluginHarnessDetectors(t)

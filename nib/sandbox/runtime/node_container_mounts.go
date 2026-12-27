@@ -10,12 +10,12 @@ import (
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 )
 
-// NodeContainerMountDescriptors returns the resolved mount descriptors rendered by
-// buildRunArgsWithNesting for one shared node container, in launcher order. It mirrors the same
+// ManagedContainerMountDescriptors returns the resolved mount descriptors rendered by
+// buildRunArgsWithNesting for one managed container, in launcher order. It mirrors the same
 // system, proxy, role, nesting-sidecar, and workspace mount branches so the executor can validate
 // the exact containerd nerdctl/mounts label before starting the container.
-func NodeContainerMountDescriptors(spec NodeContainerSpec, tlsTempRoot string) ([]sandboxspec.MountDescriptor, error) {
-	layout, err := NodeContainerLayout(spec)
+func ManagedContainerMountDescriptors(spec ManagedContainerSpec, tlsTempRoot string) ([]sandboxspec.MountDescriptor, error) {
+	layout, err := ManagedContainerLayout(spec)
 	if err != nil {
 		return nil, err
 	}
@@ -176,13 +176,17 @@ func appendProxyAndRoleMountDescriptors(descriptors []sandboxspec.MountDescripto
 		if strings.TrimSpace(mount.Source) == "" {
 			return nil, fmt.Errorf("role mount source for %s is required", mount.Target)
 		}
+		target, err := normalizeContainerMountTarget(mount.Target)
+		if err != nil {
+			return nil, fmt.Errorf("role mount: %w", err)
+		}
 		absSource, err := filepath.Abs(mount.Source)
 		if err != nil {
 			return nil, fmt.Errorf("resolve role mount source %q: %w", mount.Source, err)
 		}
 		descriptors = append(descriptors, sandboxspec.MountDescriptor{
 			Source:   filepath.Clean(absSource),
-			Target:   path.Clean(mount.Target),
+			Target:   target,
 			ReadOnly: mount.ReadOnly,
 		})
 	}

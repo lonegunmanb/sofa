@@ -196,7 +196,7 @@ func TestIssue176_DefaultOnPromptsAndRoleMounts(t *testing.T) {
 			QCReprosDir: reproDir,
 		}
 		expert := resolvedDuoReviewExpert{
-			Role:    sandboxruntime.NodeExpert1Role,
+			Role:    NodeExpert1Role,
 			Harness: harnessspec.HarnessConfig{Name: "codex"},
 			Config:  arbitratorspec.ExpertConfig{},
 		}

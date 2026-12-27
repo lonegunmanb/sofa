@@ -31,7 +31,7 @@ type qc275NerdctlCase struct {
 	workHarness string
 	qcHarness   string
 	starts      int
-	captured    []sandboxruntime.NodeContainerSpec
+	captured    []sandboxruntime.ManagedContainerSpec
 }
 
 func newQC275NerdctlCase(t *testing.T) *qc275NerdctlCase {
@@ -80,10 +80,10 @@ func (tc *qc275NerdctlCase) installStubs(t *testing.T) {
 	}
 	origStart := startNodeContainerFn
 	t.Cleanup(func() { startNodeContainerFn = origStart })
-	startNodeContainerFn = func(_ context.Context, _ sandboxruntime.Engine, spec sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
+	startNodeContainerFn = func(_ context.Context, _ sandboxruntime.Engine, spec sandboxruntime.ManagedContainerSpec) (sandboxruntime.ManagedContainerHandle, error) {
 		tc.starts++
 		tc.captured = append(tc.captured, spec)
-		return sandboxruntime.NodeContainerHandle{ContainerName: "s275-node"}, nil
+		return sandboxruntime.ManagedContainerHandle{ContainerName: "s275-node"}, nil
 	}
 }
 
@@ -144,11 +144,10 @@ func TestQC275NerdctlStagedMountLayoutFitsAndReachesLauncher(t *testing.T) {
 	launcherBytes := issue167LauncherMountLabelBytes(t, tc.captured[0])
 	require.Equal(t, stagedBytes, launcherBytes, "launcher rendered mount label must match the preflight budget")
 	require.LessOrEqual(t, launcherBytes, sandboxspec.ContainerdMountLabelByteLimit)
-	assert.Equal(t, tc.staged.BundleDir, tc.captured[0].BundleDir)
-	assert.Equal(t, tc.staged.WorkStoreDir, tc.captured[0].WorkSessionStoreDir)
-	assert.Equal(t, tc.staged.PluginSocketDir, tc.captured[0].PluginSocketDir)
-	assert.Equal(t, tc.staged.SofaRORootDir, tc.captured[0].SofaRORootDir)
-	assert.Equal(t, tc.staged.SofaRWRootDir, tc.captured[0].SofaRWRootDir)
+	require.Len(t, tc.captured[0].SystemMounts, 2)
+	assert.Equal(t, tc.staged.SofaRORootDir, tc.captured[0].SystemMounts[0].Source)
+	assert.Equal(t, tc.staged.SofaRWRootDir, tc.captured[0].SystemMounts[1].Source)
+	assert.Empty(t, tc.captured[0].PluginSocketDir, "dual-root mode owns the plugin socket inside the RW root")
 
 	aliasDir := tc.roots.mountSourceDir
 	tc.roots.clearContainerMountSources()
@@ -159,7 +158,7 @@ func TestQC275NerdctlStagedMountLayoutFitsAndReachesLauncher(t *testing.T) {
 func assertQC275DualRootMountIsolation(t *testing.T, tc *qc275NerdctlCase) {
 	t.Helper()
 	stagedSpec := newNodeContainerSpec(tc.staged, tc.workHarness, tc.qcHarness, tc.staged.PluginSocketDir, false, "", "")
-	stagedDescriptors, err := sandboxruntime.NodeContainerMountDescriptors(stagedSpec, "")
+	stagedDescriptors, err := sandboxruntime.ManagedContainerMountDescriptors(stagedSpec, "")
 	require.NoError(t, err)
 	var sawRO, sawRW, sawHarness bool
 	aliased := 0
@@ -290,9 +289,9 @@ func assertQC275ContainerQCSkillsRoot(t *testing.T) {
 	st.initContainerDirs()
 	st.qcRound = 1
 	params := st.qcRoundParams(nil, "", qcRoundConvergence{})
-	wantSkillsRoot := filepath.Join(roots.sofaRORoot, "skills", sandboxruntime.NodeQCRole)
+	wantSkillsRoot := filepath.Join(roots.sofaRORoot, "skills", NodeQCRole)
 	require.Equal(t, wantSkillsRoot, params.QCSkillsRoot)
-	require.Equal(t, sandboxruntime.ContainerROSkillsDir+"/"+sandboxruntime.NodeQCRole, params.ContainerSkillsRoot)
+	require.Equal(t, sandboxruntime.ContainerROSkillsDir+"/"+NodeQCRole, params.ContainerSkillsRoot)
 	qc := &workerspec.QCConfig{SkillDirectories: []string{"config/skills"}, DisabledSkills: []string{"alpha"}}
 	skills, err := prepareQCRoundSkills(req, params, qc, cfg.qcSandbox)
 	require.NoError(t, err)
@@ -513,7 +512,7 @@ func assertQC275PluginSocketTransport(t *testing.T, hostOS, runtimeName string, 
 	}
 
 	spec := newNodeContainerSpec(params, t.TempDir(), t.TempDir(), params.PluginSocketDir, wantTCP, "", "")
-	descriptors, err := sandboxruntime.NodeContainerMountDescriptors(spec, "")
+	descriptors, err := sandboxruntime.ManagedContainerMountDescriptors(spec, "")
 	require.NoError(t, err)
 	hasRWRoot := false
 	for _, descriptor := range descriptors {

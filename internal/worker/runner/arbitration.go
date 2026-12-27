@@ -158,9 +158,9 @@ type duoReviewArbitrationParams struct {
 func (p duoReviewArbitrationParams) expertPathsFor(role string) expertRolePaths {
 	var paths expertRolePaths
 	switch role {
-	case sandboxruntime.NodeExpert1Role:
+	case NodeExpert1Role:
 		paths = p.Expert1Paths
-	case sandboxruntime.NodeExpert2Role:
+	case NodeExpert2Role:
 		paths = p.Expert2Paths
 	}
 	if paths != (expertRolePaths{}) {
@@ -260,11 +260,11 @@ func (r *WorkerRunner) resolveDuoReviewExperts(
 	duo *arbitratorspec.DuoReviewConfig,
 ) ([2]resolvedDuoReviewExpert, error) {
 	var experts [2]resolvedDuoReviewExpert
-	expert1, err := r.resolveDuoReviewExpert(p, sandboxruntime.NodeExpert1Role, duo.Expert1)
+	expert1, err := r.resolveDuoReviewExpert(p, NodeExpert1Role, duo.Expert1)
 	if err != nil {
 		return experts, err
 	}
-	expert2, err := r.resolveDuoReviewExpert(p, sandboxruntime.NodeExpert2Role, duo.Expert2)
+	expert2, err := r.resolveDuoReviewExpert(p, NodeExpert2Role, duo.Expert2)
 	if err != nil {
 		return experts, err
 	}
@@ -389,7 +389,7 @@ func buildArbitrationDecisionPayload(
 		QCSummary:         p.QCSummary,
 		ResultJSON:        append(json.RawMessage(nil), p.ResultJSON...),
 	}
-	for i, role := range []string{sandboxruntime.NodeExpert1Role, sandboxruntime.NodeExpert2Role} {
+	for i, role := range []string{NodeExpert1Role, NodeExpert2Role} {
 		op := opinions[i]
 		op.ExpertRole = role
 		if i == 0 {

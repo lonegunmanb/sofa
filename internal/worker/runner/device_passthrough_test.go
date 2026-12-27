@@ -35,10 +35,10 @@ func TestRunnerForwardsAllocatedDevicesToEverySandboxBoundary(t *testing.T) {
 
 	require.NotEmpty(t, h.engine.nodeContainers, "the container path must start a node container")
 	spec := h.engine.nodeContainers[0]
-	assert.Equal(t, devices, spec.AllocatedDevices, "NodeContainerSpec must receive the forwarded devices")
+	assert.Equal(t, devices, spec.AllocatedDevices, "ManagedContainerSpec must receive the forwarded devices")
 
 	layout, args := nodeContainerArgs(t, spec)
-	assert.Equal(t, devices, layout.AllocatedDevices, "NodeContainerLayout must preserve the allocation")
+	assert.Equal(t, devices, layout.AllocatedDevices, "ManagedContainerLayout must preserve the allocation")
 	assert.Equal(t,
 		[]string{"nvidia.com/gpu=GPU-111", "nvidia.com/gpu=MIG-222"},
 		deviceFlagValues(args),
@@ -85,10 +85,10 @@ func TestRunnerWithoutAllocationKeepsDevicelessBehaviour(t *testing.T) {
 // nodeContainerArgs renders the argv the container runtime would receive for the started node
 // container. The runner never materializes the bind-mount source on the control-plane host (real
 // runtimes create missing bind sources), so the test supplies it before arg building validates it.
-func nodeContainerArgs(t *testing.T, spec sandboxruntime.NodeContainerSpec) (sandboxruntime.SessionMountLayout, []string) {
+func nodeContainerArgs(t *testing.T, spec sandboxruntime.ManagedContainerSpec) (sandboxruntime.SessionMountLayout, []string) {
 	t.Helper()
 	require.NoError(t, os.MkdirAll(spec.HostWorkspaceDir, 0o755))
-	layout, err := sandboxruntime.NodeContainerLayout(spec)
+	layout, err := sandboxruntime.ManagedContainerLayout(spec)
 	require.NoError(t, err)
 	args, err := sandboxruntime.BuildRunArgs(layout)
 	require.NoError(t, err)

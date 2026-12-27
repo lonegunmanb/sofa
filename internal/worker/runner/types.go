@@ -109,14 +109,14 @@ type NodeContainerTarget struct {
 // for the read-only expert reviews of duo_review arbitration.
 func (t *NodeContainerTarget) Role(phase string) string {
 	switch {
-	case strings.HasPrefix(phase, sandboxruntime.NodeExpert1Role):
-		return sandboxruntime.NodeExpert1Role
-	case strings.HasPrefix(phase, sandboxruntime.NodeExpert2Role):
-		return sandboxruntime.NodeExpert2Role
+	case strings.HasPrefix(phase, NodeExpert1Role):
+		return NodeExpert1Role
+	case strings.HasPrefix(phase, NodeExpert2Role):
+		return NodeExpert2Role
 	case strings.HasPrefix(phase, "qc"):
-		return sandboxruntime.NodeQCRole
+		return NodeQCRole
 	default:
-		return sandboxruntime.NodeWorkRole
+		return NodeWorkRole
 	}
 }
 

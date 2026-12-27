@@ -468,9 +468,9 @@ type mockSandboxEngine struct {
 	createVolumeErrs      []error
 	// Node container lifecycle recorders (057). The timeline is deliberately untouched so
 	// container-mode lifecycle assertions stay separate from the session phase timeline.
-	nodeContainers    []sandboxruntime.NodeContainerSpec
+	nodeContainers    []sandboxruntime.ManagedContainerSpec
 	startNodeErrs     []error
-	onStartNode       func(sandboxruntime.NodeContainerSpec)
+	onStartNode       func(sandboxruntime.ManagedContainerSpec)
 	nodePluginPort    int
 	stoppedContainers []string
 	stopNodeErrs      []error
@@ -505,7 +505,7 @@ func (e *mockSandboxEngine) Exec(_ context.Context, containerName, workDir strin
 	return sandboxruntime.ExecResult{}, nil
 }
 
-func (e *mockSandboxEngine) StartNodeContainer(_ context.Context, spec sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
+func (e *mockSandboxEngine) StartManagedContainer(_ context.Context, spec sandboxruntime.ManagedContainerSpec) (sandboxruntime.ManagedContainerHandle, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.nodeContainers = append(e.nodeContainers, spec)
@@ -513,12 +513,12 @@ func (e *mockSandboxEngine) StartNodeContainer(_ context.Context, spec sandboxru
 	if len(e.startNodeErrs) > 0 {
 		err := e.startNodeErrs[0]
 		e.startNodeErrs = e.startNodeErrs[1:]
-		return sandboxruntime.NodeContainerHandle{}, err
+		return sandboxruntime.ManagedContainerHandle{}, err
 	}
 	if onStart != nil {
 		onStart(spec)
 	}
-	return sandboxruntime.NodeContainerHandle{
+	return sandboxruntime.ManagedContainerHandle{
 		ContainerName:        spec.ContainerName,
 		HostPluginPort:       e.nodePluginPort,
 		SidecarContainerName: "sidecar-" + spec.ContainerName,
@@ -537,7 +537,7 @@ func (e *mockSandboxEngine) ReapProcesses(_ context.Context, containerName strin
 	return nil
 }
 
-func (e *mockSandboxEngine) StopNodeContainer(ctx context.Context, containerName string) error {
+func (e *mockSandboxEngine) StopManagedContainer(ctx context.Context, containerName string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.stoppedContainers = append(e.stoppedContainers, containerName)
@@ -624,13 +624,13 @@ func (engineWithoutVolumes) RunGatekeepers(_ context.Context, _ sandboxruntime.G
 	return nil, nil
 }
 
-func (engineWithoutVolumes) StartNodeContainer(context.Context, sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
-	return sandboxruntime.NodeContainerHandle{}, errors.New("node containers are not supported")
+func (engineWithoutVolumes) StartManagedContainer(context.Context, sandboxruntime.ManagedContainerSpec) (sandboxruntime.ManagedContainerHandle, error) {
+	return sandboxruntime.ManagedContainerHandle{}, errors.New("node containers are not supported")
 }
 
 func (engineWithoutVolumes) ReapProcesses(context.Context, string) error { return nil }
 
-func (engineWithoutVolumes) StopNodeContainer(context.Context, string) error { return nil }
+func (engineWithoutVolumes) StopManagedContainer(context.Context, string) error { return nil }
 
 type scriptedSessionLauncher struct {
 	mu       sync.Mutex

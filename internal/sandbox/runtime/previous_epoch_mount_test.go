@@ -23,25 +23,33 @@ func TestBuildRunArgsMountsPreviousEpochReferenceReadOnly(t *testing.T) {
 	assertFlagPair(t, args, "-v", abs+":/.nib/prev_epoch:ro")
 }
 
-func TestNodeContainerLayoutCarriesPreviousEpochReference(t *testing.T) {
+func TestManagedContainerLayoutCarriesPreviousEpochReference(t *testing.T) {
 	prev := t.TempDir()
-	layout, err := sandboxruntime.NodeContainerLayout(sandboxruntime.NodeContainerSpec{
+	layout, err := sandboxruntime.ManagedContainerLayout(sandboxruntime.ManagedContainerSpec{
 		Sandbox:          spec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
 		HostOS:           "linux",
-		ContainerName:    "sofa-node-test",
+		ContainerName:    "nib-managed-test",
 		HostWorkspaceDir: newFakeGitDir(t),
 		PluginSocketDir:  t.TempDir(),
-		PreviousEpochDir: prev,
+		SystemMounts: []sandboxruntime.BindMount{{
+			Source:   prev,
+			Target:   "/.nib/prev_epoch",
+			ReadOnly: true,
+		}},
 	})
 	require.NoError(t, err)
-	assert.Equal(t, prev, layout.PreviousEpochDir)
+	assert.Equal(t, []sandboxruntime.BindMount{{
+		Source:   prev,
+		Target:   "/.nib/prev_epoch",
+		ReadOnly: true,
+	}}, layout.ExtraMounts)
 }
 
-func TestNodeContainerLayoutCarriesSidecarOnlyNestingEnv(t *testing.T) {
-	layout, err := sandboxruntime.NodeContainerLayout(sandboxruntime.NodeContainerSpec{
+func TestManagedContainerLayoutCarriesSidecarOnlyNestingEnv(t *testing.T) {
+	layout, err := sandboxruntime.ManagedContainerLayout(sandboxruntime.ManagedContainerSpec{
 		Sandbox:          spec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
 		HostOS:           "linux",
-		ContainerName:    "sofa-node-env-test",
+		ContainerName:    "nib-managed-env-test",
 		HostWorkspaceDir: newFakeGitDir(t),
 		PluginSocketDir:  t.TempDir(),
 		NestingEnv:       map[string]string{"HTTPS_PROXY": "http://resolved-proxy.internal:3128"},

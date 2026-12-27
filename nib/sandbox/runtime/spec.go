@@ -31,26 +31,18 @@ const (
 	DefaultContainerHomeDir = "/tmp/nib-home"
 	// ContainerPluginPort is the fixed TCP port listened on inside containers on non-Linux hosts.
 	ContainerPluginPort = 19500
+	// compat: legacy /.sofa runtime path retained for nested-engine callers.
 	// ContainerNestingSocketDir is the directory shared by the sidecar engine and its clients.
 	ContainerNestingSocketDir = "/.sofa/engine"
 	// ContainerNestingSocketPath is the nested engine daemon socket path inside containers.
 	ContainerNestingSocketPath = "/.sofa/engine/engine.sock"
 	// ContainerNestingSocketURI is the nested engine daemon socket URI exposed to clients.
 	ContainerNestingSocketURI = "unix:///.sofa/engine/engine.sock"
-	// ContainerPluginDir is the shared go-plugin socket directory mounted into node containers
-	// on Linux hosts so every Work/QC round can create a fresh socket without a restart.
+	// compat: legacy /.sofa runtime path retained for Stage 16 dual-root plugin callers.
+	// ContainerPluginDir is the shared go-plugin socket directory mounted into managed containers
+	// on Linux hosts so every session can create a fresh socket without a restart.
 	ContainerPluginDir = "/.sofa/rw/plugin"
-	// ContainerExpert1PluginPort and ContainerExpert2PluginPort are the extra loopback ports the
-	// expert1 and expert2 harnesses listen on inside a shared node container, so both experts can
-	// run concurrently with the work/qc roles instead of colliding on ContainerPluginPort.
-	ContainerExpert1PluginPort = 19501
-	ContainerExpert2PluginPort = 19502
-	// NodeWorkRole, NodeQCRole, NodeExpert1Role and NodeExpert2Role are the role directory names of
-	// the shared node container. The two expert roles exist only for duo_review arbitration.
-	NodeWorkRole    = "work"
-	NodeQCRole      = "qc"
-	NodeExpert1Role = "expert1"
-	NodeExpert2Role = "expert2"
+	// compat: legacy Stage 16 dual-root paths retained for sofa role-mount callers.
 	// ContainerHarnessDir, ContainerSkillsDir, ContainerToolsDir and ContainerSessionStoreDir are
 	// the in-container roots of the per-role trees mounted into a shared node container.
 	ContainerHarnessDir      = "/.sofa/harness"
@@ -75,19 +67,15 @@ const (
 	ContainerRWSessionStoreDir = ContainerSofaRWRoot + "/session-store"
 	ContainerRWToolIPCDir      = ContainerSofaRWRoot + "/tool-ipc"
 	ContainerRWPluginDir       = ContainerSofaRWRoot + "/plugin"
+	// compat: legacy Stage 16 dual-root path retained for sofa role-mount callers.
 	// ContainerToolIPCDir is the workspace-external root of the out-of-band tool result channel.
 	// It is mounted writable but never part of the workspace, so a tool can hand a structured
 	// result back without it ever entering a commit or a QC diff.
 	ContainerToolIPCDir = "/.sofa/rw/tool-ipc"
+	// compat: legacy Stage 16 dual-root path retained for sofa role-mount callers.
 	// ContainerPreviousEpochDir is the read-only previous-baseline reference root mounted into a
 	// shared node container. It contains workspace/ and artifacts/ for the rework's prior attempt.
 	ContainerPreviousEpochDir = "/.sofa/ro/prev_epoch"
-	// NodeWorkToolIPCDir, NodeQCToolIPCDir, NodeExpert1ToolIPCDir and NodeExpert2ToolIPCDir are the
-	// per-role channels of a shared node container. They are never role-shared.
-	NodeWorkToolIPCDir    = ContainerToolIPCDir + "/" + NodeWorkRole
-	NodeQCToolIPCDir      = ContainerToolIPCDir + "/" + NodeQCRole
-	NodeExpert1ToolIPCDir = ContainerToolIPCDir + "/" + NodeExpert1Role
-	NodeExpert2ToolIPCDir = ContainerToolIPCDir + "/" + NodeExpert2Role
 	// GatekeeperResultOutputLimit bounds the trailing output captured for a passed gatekeeper.
 	GatekeeperResultOutputLimit = 8 << 10
 )
@@ -152,7 +140,7 @@ type SessionMountLayout struct {
 	Detached          bool
 	PublishPluginPort bool
 	// ExtraPluginPorts are additional container ports published to a random loopback host port
-	// when PublishPluginPort is true (the expert1/expert2 harnesses of duo_review arbitration).
+	// when PublishPluginPort is true.
 	ExtraPluginPorts  []int
 	ForAgentSession   bool
 	Entrypoint        string
@@ -200,8 +188,8 @@ type SessionMountLayout struct {
 	// unconstrained behaviour; each NVIDIA GPU becomes one CDI --device flag.
 	AllocatedDevices []model.AllocatedDevice
 	// RoleMounts are additional non-role-scoped bind mounts rendered after the single-role
-	// system mounts and before the workspace mounts. The shared node container uses them to
-	// carry both the work and the qc harness/skills/tools/session-store trees at once.
+	// system mounts and before the workspace mounts. A shared node container uses them to carry
+	// multiple role-scoped harness/skills/tools/session-store trees at once.
 	RoleMounts []BindMount
 	// SharedNodeContainer marks the single long-lived node container whose PID 1 must be the
 	// NodeContainerBlockingScript itself: --init is omitted so catatonit never pushes the keeper
@@ -307,75 +295,198 @@ func containsPathControlOrSpace(value string) bool {
 	return false
 }
 
-// NodeContainerSpec describes the single long-lived container that serves every Work round,
-// Gatekeeper command and QC round of one (node, epoch) execution.
-type NodeContainerSpec struct {
-	Sandbox             sandboxspec.SandboxConfig
-	HostOS              string
-	ContainerName       string
-	HostWorkspaceDir    string
-	WritablePaths       []string
-	BundleDir           string
-	ImportsDir          string
-	ArtifactsDir        string
-	WorkToolsDir        string
-	QCToolsDir          string
-	WorkSkillsDir       string
-	QCSkillsDir         string
-	WorkSessionStoreDir string
-	QCSessionStoreDir   string
-	WorkHarnessDir      string
-	QCHarnessDir        string
-	PluginSocketDir     string
-	PreviousEpochDir    string
-	// WorkToolIPCDir and QCToolIPCDir are the per-role out-of-band tool result roots. They are
-	// never role-shared: a work call must not be able to read a qc result directory.
-	WorkToolIPCDir string
-	QCToolIPCDir   string
-	// QCReprosDir is the per-node host directory mounted at /.sofa/qc-repros for QC-to-Worker
-	// reproducible test handoff.
-	QCReprosDir          string
+// ManagedContainerSpec describes a single long-lived managed container owned by the runtime.
+type ManagedContainerSpec struct {
+	ContainerName     string
+	Sandbox           sandboxspec.SandboxConfig
+	HostOS            string
+	HostWorkspaceDir  string
+	WorkingDir        string
+	Entrypoint        string // empty defaults to "/bin/sh"
+	ReadOnlyWorkspace bool
+	WritablePaths     []string
+	ContainerRoot     string // empty defaults to DefaultContainerRoot ("/.nib"); sofa passes "/.sofa"
+	HomeDir           string // empty defaults to DefaultContainerHomeDir ("/tmp/nib-home")
+	PluginSocketDir   string // used on non-isolated Linux containers when !PublishPluginPort
+	SystemMounts      []BindMount
+	// DualRootLayout explicitly selects the dual security-domain root layout. When true,
+	// SystemMounts must include one read-only mount at ContainerSofaRORoot and one read-write
+	// mount at ContainerSofaRWRoot; the generic path never infers this mode from bind targets.
+	DualRootLayout       bool
+	RoleMounts           []BindMount
+	ExtraPluginPorts     []int
 	PublishPluginPort    bool
-	Entrypoint           string
-	NestingStorageVolume string
-	// NestingEnv carries the dispatch-resolved container_nesting env_refs values that are
-	// forwarded exclusively to the nesting Sidecar container.
-	NestingEnv       map[string]string
-	AllocatedDevices []model.AllocatedDevice
-	// LLMProxySocketPath, LLMProxyToken, and LLMProxyUpstreamHost configure the optional
-	// per-Attempt host UDS model egress gateway for every role in the node container.
 	LLMProxySocketPath   string
 	LLMProxyToken        string
 	LLMProxyUpstreamHost string
-	// The Expert1*/Expert2* fields describe the optional duo_review arbitration roles. Every field
-	// is optional: when all of them are empty the container argv is unchanged.
-	Expert1HarnessDir      string
-	Expert1SkillsDir       string
-	Expert1ToolsDir        string
-	Expert1SessionStoreDir string
-	Expert1ToolIPCDir      string
-	Expert2HarnessDir      string
-	Expert2SkillsDir       string
-	Expert2ToolsDir        string
-	Expert2SessionStoreDir string
-	Expert2ToolIPCDir      string
-	// ExtraPluginPorts are the extra loopback ports published for the expert roles. They are only
-	// forwarded when the container publishes the plugin port at all.
-	ExtraPluginPorts []int
-	// SofaRORootDir and SofaRWRootDir enable the dual security-domain root mount model when both
-	// are non-empty. Setting only one is rejected by NodeContainerLayout.
-	SofaRORootDir string
-	SofaRWRootDir string
+	NestingStorageVolume string
+	NestingEnv           map[string]string
+	AllocatedDevices     []model.AllocatedDevice
+	Env                  map[string]string // rendered as KEY=VALUE sorted by key
 }
 
-// NodeContainerHandle exposes the started node container plus the optional nesting sidecar.
-type NodeContainerHandle struct {
+// ManagedContainerHandle exposes the started managed container plus the optional nesting sidecar.
+type ManagedContainerHandle struct {
 	ContainerName        string
 	HostPluginPort       int
 	SidecarContainerName string
 	// ExtraHostPluginPorts maps each extra container plugin port to the random host port the
 	// runtime published for it. It is empty when no extra port was requested.
 	ExtraHostPluginPorts map[int]int
+}
+
+// validateManagedPluginChannel enforces the go-plugin transport constraints for a managed
+// container. An explicit PublishPluginPort request always selects TCP, while a host/runtime that
+// requires TCP still rejects a UDS-only request. Returning false with no error means the
+// container is pluginless or uses the bind-mounted unix socket directory on Linux.
+func validateManagedPluginChannel(spec ManagedContainerSpec, hostOS string) (bool, error) {
+	tcpRequired := RequiresTCPPluginTransport(hostOS, spec.Sandbox.Runtime)
+	if spec.PublishPluginPort {
+		return true, nil
+	}
+	if strings.TrimSpace(spec.PluginSocketDir) == "" {
+		return false, nil
+	}
+	if tcpRequired {
+		return false, fmt.Errorf(
+			"managed container on host OS %q with runtime %q must publish the plugin port %d (the go-plugin channel is required)",
+			hostOS, spec.Sandbox.Runtime, ContainerPluginPort)
+	}
+	return false, nil
+}
+
+// applyManagedSystemMounts validates the caller-supplied system bind mounts and maps them onto
+// the layout. The generic path preserves every mount in order as an ExtraMount. Only an explicit
+// DualRootLayout request promotes the canonical read-only and read-write roots to the dual-root
+// fields so the existing 2+K mount planner and isolated-kernel TLS staging keep working.
+func applyManagedSystemMounts(layout *SessionMountLayout, mounts []BindMount, dualRoot bool) error {
+	extra := make([]BindMount, 0, len(mounts))
+	for _, mount := range mounts {
+		normalized, err := normalizeManagedSystemMount(mount)
+		if err != nil {
+			return err
+		}
+		extra = append(extra, normalized)
+	}
+	if !dualRoot {
+		layout.ExtraMounts = extra
+		return nil
+	}
+	roIndex, rwIndex := dualRootSystemMountIndexes(extra)
+	if roIndex < 0 || rwIndex < 0 {
+		return errors.New("dual-root mount layout requires both read-only and read-write security roots")
+	}
+	layout.SofaRORootDir = extra[roIndex].Source
+	layout.SofaRWRootDir = extra[rwIndex].Source
+	layout.Args = []string{"-c", NodeContainerDualRootBlockingScript}
+	layout.PluginSocketDir = ""
+	layout.ExtraMounts = removeBindMountIndexes(extra, roIndex, rwIndex)
+	return nil
+}
+
+func normalizeManagedSystemMount(mount BindMount) (BindMount, error) {
+	if strings.TrimSpace(mount.Source) == "" {
+		return BindMount{}, fmt.Errorf("system mount source for %s is required", mount.Target)
+	}
+	target, err := normalizeContainerMountTarget(mount.Target)
+	if err != nil {
+		return BindMount{}, fmt.Errorf("system mount: %w", err)
+	}
+	if isReservedLLMProxyExactMount(target) {
+		return BindMount{}, fmt.Errorf("mount target %q is reserved for the llm proxy", target)
+	}
+	return BindMount{
+		Source:   mount.Source,
+		Target:   target,
+		ReadOnly: mount.ReadOnly,
+	}, nil
+}
+
+// normalizeManagedRoleMounts validates and normalizes role mount targets identically to the
+// launcher so mount descriptors and rendered argv always agree.
+func normalizeManagedRoleMounts(mounts []BindMount) ([]BindMount, error) {
+	if len(mounts) == 0 {
+		return nil, nil
+	}
+	normalized := make([]BindMount, 0, len(mounts))
+	for _, mount := range mounts {
+		target, err := normalizeContainerMountTarget(mount.Target)
+		if err != nil {
+			return nil, fmt.Errorf("role mount: %w", err)
+		}
+		normalized = append(normalized, BindMount{
+			Source:   mount.Source,
+			Target:   target,
+			ReadOnly: mount.ReadOnly,
+		})
+	}
+	return normalized, nil
+}
+
+func dualRootSystemMountIndexes(mounts []BindMount) (int, int) {
+	roIndex, rwIndex := -1, -1
+	for index, mount := range mounts {
+		switch {
+		case mount.Target == ContainerSofaRORoot && mount.ReadOnly:
+			roIndex = index
+		case mount.Target == ContainerSofaRWRoot && !mount.ReadOnly:
+			rwIndex = index
+		}
+	}
+	return roIndex, rwIndex
+}
+
+func removeBindMountIndexes(mounts []BindMount, indexes ...int) []BindMount {
+	drop := make(map[int]struct{}, len(indexes))
+	for _, index := range indexes {
+		drop[index] = struct{}{}
+	}
+	out := make([]BindMount, 0, len(mounts)-len(indexes))
+	for index, mount := range mounts {
+		if _, skip := drop[index]; skip {
+			continue
+		}
+		out = append(out, mount)
+	}
+	return out
+}
+
+// renderManagedContainerEnv validates and deterministically renders Env as KEY=VALUE entries
+// sorted by key so the container argv is stable across map iteration order.
+func renderManagedContainerEnv(env map[string]string) ([]string, error) {
+	if len(env) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(env))
+	for key := range env {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	for _, key := range keys {
+		if err := validateManagedEnvKey(key); err != nil {
+			return nil, err
+		}
+	}
+	rendered := make([]string, 0, len(keys))
+	for _, key := range keys {
+		rendered = append(rendered, key+"="+env[key])
+	}
+	if err := validateLLMProxyReservedEnv(rendered); err != nil {
+		return nil, err
+	}
+	return rendered, nil
+}
+
+func validateManagedEnvKey(key string) error {
+	if key == "" {
+		return errors.New("managed container env key must not be empty")
+	}
+	for _, r := range key {
+		if r == '=' || r == 0 || unicode.IsControl(r) {
+			return fmt.Errorf("managed container env key %q must not contain '=', NUL, or control characters", key)
+		}
+	}
+	return nil
 }
 
 // ExecResult captures the stdout, stderr, and exit code of a container exec invocation.
@@ -439,15 +550,15 @@ type Engine interface {
 	DetectPlatform(ctx context.Context) (Platform, error)
 	Exec(ctx context.Context, containerName, workDir string, command []string, env map[string]string, stdin io.Reader) (ExecResult, error)
 	RunGatekeepers(ctx context.Context, spec GatekeeperRunSpec, gatekeepers []corespec.GatekeeperConfig) (*GatekeeperFailure, error)
-	// StartNodeContainer starts the single long-lived node container of one (node, epoch)
-	// execution. It is called at most once per execution and never for host-runtime workers.
-	StartNodeContainer(ctx context.Context, spec NodeContainerSpec) (NodeContainerHandle, error)
+	// StartManagedContainer starts a single long-lived managed container. It is called at most
+	// once per execution and never for host-runtime workers.
+	StartManagedContainer(ctx context.Context, spec ManagedContainerSpec) (ManagedContainerHandle, error)
 	// ReapProcesses SIGKILLs every process inside the container except PID 1 and the reap
 	// command itself (own PID and its ancestor chain).
 	ReapProcesses(ctx context.Context, containerName string) error
-	// StopNodeContainer removes the container and releases its optional nesting sidecar and
+	// StopManagedContainer removes the container and releases its optional nesting sidecar and
 	// temporary volumes. Stopping an absent container is not an error.
-	StopNodeContainer(ctx context.Context, containerName string) error
+	StopManagedContainer(ctx context.Context, containerName string) error
 }
 
 // VolumeManager manages runtime-native named volumes used by nested container sidecars.

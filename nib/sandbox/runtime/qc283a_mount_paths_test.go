@@ -225,13 +225,16 @@ func TestQC283ASharedGatekeeperUsesCanonicalROBundle(t *testing.T) {
 	require.NoError(t, os.MkdirAll(rw, 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(bundle, "config", "check.sh"), []byte("exit 0\n"), 0o644))
 
-	descriptors, err := NodeContainerMountDescriptors(NodeContainerSpec{
+	descriptors, err := ManagedContainerMountDescriptors(ManagedContainerSpec{
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "nonroot:1", Network: "bridge"},
 		HostOS:           "linux",
 		ContainerName:    "shared-node",
 		HostWorkspaceDir: ws,
-		SofaRORootDir:    ro,
-		SofaRWRootDir:    rw,
+		DualRootLayout:   true,
+		SystemMounts: []BindMount{
+			{Source: ro, Target: ContainerSofaRORoot, ReadOnly: true},
+			{Source: rw, Target: ContainerSofaRWRoot, ReadOnly: false},
+		},
 	}, "")
 	require.NoError(t, err)
 	argv := qc283aRunSharedGatekeeper(t, ws, bundle, []string{"sh", "config/check.sh", "/.sofa/bundle/config/check.sh"})

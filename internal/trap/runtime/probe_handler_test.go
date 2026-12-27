@@ -186,8 +186,8 @@ func (e *probeTestHostEngine) RunGatekeepers(
 	return nil, nil
 }
 
-func (e *probeTestHostEngine) StartNodeContainer(context.Context, sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
-	return sandboxruntime.NodeContainerHandle{}, errors.New("node containers are not supported by the fake host engine")
+func (e *probeTestHostEngine) StartManagedContainer(context.Context, sandboxruntime.ManagedContainerSpec) (sandboxruntime.ManagedContainerHandle, error) {
+	return sandboxruntime.ManagedContainerHandle{}, errors.New("managed containers are not supported by the fake host engine")
 }
 
 func (e *probeTestHostEngine) ReapProcesses(_ context.Context, containerName string) error {
@@ -197,7 +197,7 @@ func (e *probeTestHostEngine) ReapProcesses(_ context.Context, containerName str
 	return nil
 }
 
-func (e *probeTestHostEngine) StopNodeContainer(_ context.Context, containerName string) error {
+func (e *probeTestHostEngine) StopManagedContainer(_ context.Context, containerName string) error {
 	if strings.TrimSpace(containerName) == "" {
 		return errors.New("container name is required")
 	}
@@ -1821,13 +1821,13 @@ func (e *probeMalformedOutputEngine) RunGatekeepers(
 	return nil, nil
 }
 
-func (e *probeMalformedOutputEngine) StartNodeContainer(context.Context, sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
-	return sandboxruntime.NodeContainerHandle{}, errors.New("node containers are not supported by the fake host engine")
+func (e *probeMalformedOutputEngine) StartManagedContainer(context.Context, sandboxruntime.ManagedContainerSpec) (sandboxruntime.ManagedContainerHandle, error) {
+	return sandboxruntime.ManagedContainerHandle{}, errors.New("managed containers are not supported by the fake host engine")
 }
 
 func (e *probeMalformedOutputEngine) ReapProcesses(context.Context, string) error { return nil }
 
-func (e *probeMalformedOutputEngine) StopNodeContainer(context.Context, string) error { return nil }
+func (e *probeMalformedOutputEngine) StopManagedContainer(context.Context, string) error { return nil }
 
 // newProbeRealToolRunner wires ActionToolProbeRunner to the real `action "tool"` handler
 // for tool `check_tool` / sandbox `sandbox.work`.
@@ -2046,13 +2046,13 @@ func (e *probeScriptedEngine) RunGatekeepers(
 	return nil, nil
 }
 
-func (e *probeScriptedEngine) StartNodeContainer(context.Context, sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
-	return sandboxruntime.NodeContainerHandle{}, errors.New("node containers are not supported by the fake host engine")
+func (e *probeScriptedEngine) StartManagedContainer(context.Context, sandboxruntime.ManagedContainerSpec) (sandboxruntime.ManagedContainerHandle, error) {
+	return sandboxruntime.ManagedContainerHandle{}, errors.New("managed containers are not supported by the fake host engine")
 }
 
 func (e *probeScriptedEngine) ReapProcesses(context.Context, string) error { return nil }
 
-func (e *probeScriptedEngine) StopNodeContainer(context.Context, string) error { return nil }
+func (e *probeScriptedEngine) StopManagedContainer(context.Context, string) error { return nil }
 
 func TestProbeHandlerDoesNotClassifySpoofedOutputMarkerAsOutputViolation(t *testing.T) {
 	const (

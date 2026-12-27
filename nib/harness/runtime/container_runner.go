@@ -128,7 +128,7 @@ func newContainerRunner(
 // buildContainerHandshakeEnv rewrites the go-plugin handshake variables for the container: unix
 // socket mode pins the mounted plugin directory, TCP mode strips the socket variables and pins the
 // published container port. useTCP is true for non-Linux hosts and isolated kernels; containerPort
-// is the loopback listener of the role (19500 for work/qc, 19501/19502 for duo_review experts).
+// is the loopback listener assigned to the session role.
 func buildContainerHandshakeEnv(cmdEnv []string, useTCP bool, containerPort int, containerPluginUnixDir string) []string {
 	if containerPluginUnixDir == "" {
 		containerPluginUnixDir = sandboxruntime.DefaultContainerRoot + "/plugin"

@@ -77,7 +77,7 @@ func TestWorkerRunnerSharedEpochContainerLifecycle(t *testing.T) {
 		workScript:   workScript,
 		qcScript:     qcScript,
 	})
-	h.engine.onStartNode = func(spec sandboxruntime.NodeContainerSpec) {
+	h.engine.onStartNode = func(spec sandboxruntime.ManagedContainerSpec) {
 		containerName = spec.ContainerName
 	}
 	h.engine.onRun = func(spec sandboxruntime.GatekeeperRunSpec) {
@@ -483,7 +483,7 @@ func TestWorkerRunnerSharedEpochContainerStopsOnCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	// Cancel deterministically right after the container started, before any session can reuse it.
-	h.engine.onStartNode = func(sandboxruntime.NodeContainerSpec) { cancel() }
+	h.engine.onStartNode = func(sandboxruntime.ManagedContainerSpec) { cancel() }
 
 	_, err := h.runner.Run(ctx, h.request)
 	require.Error(t, err)
@@ -676,11 +676,11 @@ func TestNodeContainerTargetRoleAndPluginPortForRole(t *testing.T) {
 
 	// A missing publication (linux unix-socket mode or an undiscovered expert port) is never "ok".
 	unixTarget := &runner.NodeContainerTarget{HostOS: "linux"}
-	containerPort, hostPort, ok := unixTarget.PluginPortForRole(sandboxruntime.NodeWorkRole)
+	containerPort, hostPort, ok := unixTarget.PluginPortForRole(runner.NodeWorkRole)
 	assert.Equal(t, sandboxruntime.ContainerPluginPort, containerPort)
 	assert.Zero(t, hostPort)
 	assert.False(t, ok)
-	_, _, ok = unixTarget.PluginPortForRole(sandboxruntime.NodeExpert1Role)
+	_, _, ok = unixTarget.PluginPortForRole(runner.NodeExpert1Role)
 	assert.False(t, ok)
 	_, _, ok = unixTarget.PluginPortForRole("unknown-role")
 	assert.False(t, ok)
