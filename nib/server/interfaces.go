@@ -5,6 +5,7 @@ package server
 import (
 	"context"
 
+	"github.com/lonegunmanb/sofa/nib/actor/depgate"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/worker"
@@ -25,6 +26,18 @@ type TaskClient interface {
 	RecordPendingClaim(ctx context.Context, req *task.RecordPendingClaimReq) (*task.RecordPendingClaimResp, error)
 	ClearPendingClaim(ctx context.Context, req *task.ClearPendingClaimReq) (*task.ClearPendingClaimResp, error)
 	WorkerDead(ctx context.Context, taskID string, req *task.WorkerDeadReq) (*task.WorkerDeadResp, error)
+}
+
+// TaskDepsClient is the optional dependency-transition boundary over TaskActor.
+type TaskDepsClient interface {
+	DependenciesSatisfied(ctx context.Context, req *task.DependenciesSatisfiedReq) (*task.DependenciesSatisfiedResp, error)
+	DependencyFailed(ctx context.Context, req *task.DependencyFailedReq) (*task.DependencyFailedResp, error)
+}
+
+// DepGateClient is the namespace-scoped dependency gate boundary.
+type DepGateClient interface {
+	RegisterBatch(ctx context.Context, req *depgate.RegisterBatchReq) (*depgate.RegisterBatchResp, error)
+	EvaluateUpstream(ctx context.Context, req *depgate.EvaluateUpstreamReq) (*depgate.EvaluateUpstreamResp, error)
 }
 
 // RegistryClient is the consumer-side boundary over ProcessRegistryActor.
