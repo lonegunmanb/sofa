@@ -309,6 +309,7 @@ func workAttemptPhaseConfig(r *WorkerRunner, p workAttemptParams, verdictDir, ho
 			}
 		},
 		SessionRole:                "worker",
+		Policy:                     session.SofaSessionPolicy(),
 		Round:                      p.Round,
 		PauseRequested:             p.Req.PauseRequested,
 		Model:                      p.Req.Worker.Model,

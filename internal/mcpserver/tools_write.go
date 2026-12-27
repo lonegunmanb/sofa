@@ -13,6 +13,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
+	sofasession "github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/spec"
 	"github.com/lonegunmanb/sofa/nib/session"
 )
@@ -634,7 +635,7 @@ func (h *Handler) postBoardMessageTool(ctx context.Context, request *mcp.CallToo
 	if message == "" {
 		return nil, BoardMessageResult{}, invalidParams("message is required")
 	}
-	target, err := session.NormalizeInterjectionTarget(in.Target)
+	target, err := sofasession.NormalizeInterjectionTarget(in.Target)
 	if err != nil {
 		return nil, BoardMessageResult{}, invalidParams("%s", err.Error())
 	}

@@ -14,7 +14,7 @@ import (
 
 func TestNegotiationOnlyGateLocksWorkspaceShellAndNonNegotiationHostTools(t *testing.T) {
 	ctx := context.Background()
-	gates := newTestGateController(session.GateControllerConfig{NegotiationOnly: true})
+	gates := newTestGateController(session.GateControllerConfig{Policy: session.SofaWorkNegotiationPolicy()})
 
 	for _, toolName := range []string{"bash", "powershell", "edit", "create", "view", "grep", "glob", "mcp__repo__search"} {
 		out, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
@@ -68,7 +68,7 @@ func TestNegotiationOnlyGateLocksWorkspaceShellAndNonNegotiationHostTools(t *tes
 	assert.Equal(t, runtime.HostToolResultSuccess, decisionOut.ResultType)
 	assert.Equal(t, "scope-request", decisionOut.TextResultForLLM)
 
-	gates.SetNegotiationOnly(false)
+	gates.SetLockedPhaseActive(false)
 	preOut, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
 		HookCallID: "hook-bash-after",
 		ToolCallID: "call-bash-after",
@@ -81,7 +81,7 @@ func TestNegotiationOnlyGateLocksWorkspaceShellAndNonNegotiationHostTools(t *tes
 
 func TestWorkNegotiationProtocolRequiresExactPendingBlockerSetAndCompletes(t *testing.T) {
 	ledger := newNegotiationLedger(t, 2)
-	gates := newTestGateController(session.GateControllerConfig{NegotiationOnly: true})
+	gates := newTestGateController(session.GateControllerConfig{Policy: session.SofaWorkNegotiationPolicy()})
 	specs, handlers, state := session.WorkNegotiationProtocolTools(
 		gates,
 		ledger,

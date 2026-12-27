@@ -1507,20 +1507,21 @@ func TestBlindDenyFeedback_EarlyPreToolDenialIsAccounted(t *testing.T) {
 		assert.Contains(t, reasons[0], "hook unavailable")
 	})
 
-	t.Run("negotiation lock", func(t *testing.T) {
+	t.Run("locked phase", func(t *testing.T) {
 		gates := newTestGateController(GateControllerConfig{
 			SessionRole:      "worker",
 			DenyFeedbackMode: runtime.DenyFeedbackBlind,
+			Policy:           testLockedPhasePolicy("locked phase active: call test_review_tool", "test_review_tool"),
 		})
-		gates.SetNegotiationOnly(true)
+		gates.SetLockedPhaseActive(true)
 		gates.BeginTurn()
 		gen := gates.SessionGeneration()
 		require.False(t, gates.ObserveSessionEvent(gen, handoffPressureEvent(164000, 200000, 0.82)))
 
-		out, err := invokeGatePreTool(context.Background(), gates, "negotiation-deny", "shell", runtime.ToolCategoryExec, "rg foo")
+		out, err := invokeGatePreTool(context.Background(), gates, "locked-phase-deny", "shell", runtime.ToolCategoryExec, "rg foo")
 		require.NoError(t, err)
 		require.False(t, out.Allow)
-		assert.Contains(t, out.DenyReason, "negotiation phase active")
+		assert.Contains(t, out.DenyReason, "locked phase active")
 		assert.Equal(t, TurnPreemptBlindGateDeny, requirePreemptSignal(t, gates))
 		require.NotEmpty(t, gates.DrainBlindDenyReasons())
 	})

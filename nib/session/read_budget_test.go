@@ -207,21 +207,22 @@ func TestCappedReadOnlyBucket_ReadOnlyRolesAndProtocolToolsExempt(t *testing.T) 
 	sessions := []struct {
 		role           string
 		permissionMode string
+		policy         SessionPolicy
 	}{
-		{role: "qc"},
-		{role: "expert1"},
-		{role: "EXPERT2"},
-		{role: "qc-negotiation"},
+		{role: "reviewer", policy: testReadOnlyPolicy("reviewer")},
+		{role: "expert1", policy: testReadOnlyPolicy("expert1")},
+		{role: "EXPERT2", policy: testReadOnlyPolicy("expert2")},
+		{role: "reviewer-negotiation", policy: SessionPolicy{ReadBudgetExemptRoles: []string{"reviewer-negotiation"}}},
 		{role: "worker", permissionMode: "read_only"},
 		{role: "worker", permissionMode: "READ_ONLY"},
 	}
 	for _, tc := range sessions {
-		if !IsExemptSession(tc.role, tc.permissionMode) {
-			t.Fatalf("expected role=%q permissionMode=%q to be exempt", tc.role, tc.permissionMode)
-		}
-		bucket := NewCappedReadOnlyBucket(DefaultReadOnlyCallCap, tc.role, tc.permissionMode)
+		bucket := NewCappedReadOnlyBucketWithPolicy(DefaultReadOnlyCallCap, tc.policy, tc.role, tc.permissionMode)
 		if !bucket.IsExemptSession(tc.role, tc.permissionMode) {
 			t.Fatalf("bucket method must report exemption for role=%q permissionMode=%q", tc.role, tc.permissionMode)
+		}
+		if tc.permissionMode != "" && !IsExemptSession(tc.role, tc.permissionMode) {
+			t.Fatalf("permission mode %q must be exempt without a policy", tc.permissionMode)
 		}
 		for i := 0; i < 200; i++ {
 			allow, deny, consumed := bucket.Admit(runtime.ToolCategoryRead, "Read", "")
@@ -240,8 +241,14 @@ func TestCappedReadOnlyBucket_ReadOnlyRolesAndProtocolToolsExempt(t *testing.T) 
 	if IsExemptSession("worker", "") {
 		t.Fatal("writable worker session must not be exempt")
 	}
+	if IsExemptSession("reviewer", "") {
+		t.Fatal("domain roles must only be exempt through SessionPolicy")
+	}
 
-	bucket := NewCappedReadOnlyBucket(DefaultReadOnlyCallCap, "worker", "")
+	const injectedProtocolTool = "test_domain_protocol_tool"
+	bucket := NewCappedReadOnlyBucketWithPolicy(DefaultReadOnlyCallCap, SessionPolicy{
+		ExemptProtocolTools: []string{injectedProtocolTool},
+	}, "worker", "")
 	bucket.SeedInitialDigest("snap-1")
 	drainReadOnlyTokens(t, bucket, "snap-1")
 	protocolTools := []string{
@@ -252,16 +259,20 @@ func TestCappedReadOnlyBucket_ReadOnlyRolesAndProtocolToolsExempt(t *testing.T) 
 		ToolSofaPause,
 		ToolSofaPauseForHuman,
 		ToolSofaEscalate,
-		"sofa_qc_submit_verdict",
-		"sofa_qc_report_issue",
-		"sofa_qc_respond_review",
-		"sofa_qc_resolve_disputes",
-		ArbitratorOpinionToolName,
 	}
 	for _, tool := range protocolTools {
 		if !IsExemptProtocolTool(tool) || !bucket.IsExemptProtocolTool(tool) {
-			t.Fatalf("protocol tool %q must be exempt", tool)
+			t.Fatalf("base protocol tool %q must be exempt", tool)
 		}
+	}
+	if IsExemptProtocolTool(injectedProtocolTool) {
+		t.Fatalf("domain protocol tool %q must not be globally exempt", injectedProtocolTool)
+	}
+	if !bucket.IsExemptProtocolTool(injectedProtocolTool) {
+		t.Fatalf("domain protocol tool %q must be exempt through SessionPolicy", injectedProtocolTool)
+	}
+	protocolTools = append(protocolTools, injectedProtocolTool)
+	for _, tool := range protocolTools {
 		for i := 0; i < 3; i++ {
 			allow, deny, consumed := bucket.Admit(runtime.ToolCategoryUnspecified, tool, "")
 			if !allow || deny != "" || consumed {
@@ -396,8 +407,8 @@ func TestSnapshotReadDedup_WarnsOnSecondBlocksOnThirdResetsOnMutation(t *testing
 	if notice := dedup.RecordAfter(keyA); !strings.Contains(notice, "[HARNESS NOTICE]") {
 		t.Fatalf("second read must emit notice, got %q", notice)
 	}
-	if !IsExemptSession("qc", "") {
-		t.Fatal("qc must be a read-only exempt session for the bucket cap")
+	if !IsExemptSession("worker", readOnlyPermissionMode) {
+		t.Fatal("read-only permission mode must be exempt for the bucket cap")
 	}
 	if allow, deny := dedup.CheckBefore(keyA); allow || !strings.Contains(deny, "BLOCKED: Duplicate read of unchanged workspace state") {
 		t.Fatalf("third read must be blocked even for read-only roles, got allow=%v deny=%q", allow, deny)

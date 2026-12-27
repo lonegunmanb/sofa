@@ -6,7 +6,11 @@ package session
 // only exists so that not-yet-migrated sofa callers keep compiling; it will be
 // removed once the import rewrite lands.
 
-import nibsession "github.com/lonegunmanb/sofa/nib/session"
+import (
+	"fmt"
+
+	nibsession "github.com/lonegunmanb/sofa/nib/session"
+)
 
 const CallerKindHuman = nibsession.CallerKindHuman
 const CallerKindMCP = nibsession.CallerKindMCP
@@ -24,7 +28,7 @@ const DecisionCategorySecurity = nibsession.DecisionCategorySecurity
 const DecisionQuestionIDPattern = nibsession.DecisionQuestionIDPattern
 const DecisionTagPattern = nibsession.DecisionTagPattern
 const InterjectionTargetBoth = nibsession.InterjectionTargetBoth
-const InterjectionTargetQC = nibsession.InterjectionTargetQC
+const InterjectionTargetQC = "qc"
 const InterjectionTargetWorker = nibsession.InterjectionTargetWorker
 const MaxDecisionAnswerTextBytes = nibsession.MaxDecisionAnswerTextBytes
 const MaxDecisionContextBytes = nibsession.MaxDecisionContextBytes
@@ -61,9 +65,48 @@ var FormatDiarySummary = nibsession.FormatDiarySummary
 var FormatInterjectionForLLM = nibsession.FormatInterjectionForLLM
 var FormatInterleavedTimeline = nibsession.FormatInterleavedTimeline
 var FormatSidecarQuestionForLLM = nibsession.FormatSidecarQuestionForLLM
-var InterjectionDeliveryRoles = nibsession.InterjectionDeliveryRoles
-var InterjectionTargetIncludesRole = nibsession.InterjectionTargetIncludesRole
-var InterjectionTargetsFullyDelivered = nibsession.InterjectionTargetsFullyDelivered
 var NormalizeDecisionTags = nibsession.NormalizeDecisionTags
-var NormalizeInterjectionTarget = nibsession.NormalizeInterjectionTarget
 var SanitizeClientName = nibsession.SanitizeClientName
+
+// NormalizeInterjectionTarget restricts generic role targets to the sofa session roles.
+func NormalizeInterjectionTarget(raw string) (string, error) {
+	target, err := nibsession.NormalizeInterjectionTarget(raw)
+	if err == nil {
+		switch target {
+		case InterjectionTargetWorker, InterjectionTargetQC, InterjectionTargetBoth:
+			return target, nil
+		}
+	}
+	return "", fmt.Errorf("%w: %q (want worker, qc, or both)", ErrInvalidInterjectionTarget, raw)
+}
+
+// InterjectionDeliveryRoles reports the sofa roles reached by target; "both" reaches worker and qc.
+var InterjectionDeliveryRoles = func(target string) []string {
+	normalized, err := NormalizeInterjectionTarget(target)
+	if err != nil {
+		normalized = InterjectionTargetWorker
+	}
+	return nibsession.InterjectionDeliveryRoles(normalized, InterjectionTargetQC)
+}
+
+// InterjectionTargetIncludesRole reports whether target delivers to role.
+func InterjectionTargetIncludesRole(target, role string) bool {
+	normalizedTarget, err := NormalizeInterjectionTarget(target)
+	if err != nil {
+		normalizedTarget = InterjectionTargetWorker
+	}
+	normalizedRole, err := NormalizeInterjectionTarget(role)
+	if err != nil || normalizedRole == InterjectionTargetBoth {
+		normalizedRole = InterjectionTargetWorker
+	}
+	return normalizedTarget == InterjectionTargetBoth || normalizedTarget == normalizedRole
+}
+
+// InterjectionTargetsFullyDelivered reports whether delivered covers every role the target reaches.
+func InterjectionTargetsFullyDelivered(target string, delivered []string) bool {
+	normalized, err := NormalizeInterjectionTarget(target)
+	if err != nil {
+		normalized = InterjectionTargetWorker
+	}
+	return nibsession.InterjectionTargetsFullyDelivered(normalized, delivered, InterjectionTargetQC)
+}

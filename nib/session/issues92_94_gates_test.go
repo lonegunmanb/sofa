@@ -699,17 +699,19 @@ func TestGateControllerScratchpadDoesNotBypassHardGates(t *testing.T) {
 		assert.False(t, out.Allow)
 		assert.Contains(t, out.DenyReason, "round already complete")
 	})
-	t.Run("negotiation lock", func(t *testing.T) {
-		gates := newTestGateController(GateControllerConfig{})
-		gates.SetNegotiationOnly(true)
+	t.Run("locked phase", func(t *testing.T) {
+		gates := newTestGateController(GateControllerConfig{
+			Policy: testLockedPhasePolicy("locked phase active: workspace tools are locked", "test_review_tool"),
+		})
+		gates.SetLockedPhaseActive(true)
 		out, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
-			ToolCallID: "scratch-negotiation",
+			ToolCallID: "scratch-locked-phase",
 			ToolName:   "todowrite",
 			Category:   runtime.ToolCategoryUnspecified,
 		})
 		require.NoError(t, err)
 		assert.False(t, out.Allow)
-		assert.Contains(t, out.DenyReason, "negotiation phase active")
+		assert.Contains(t, out.DenyReason, "locked phase active")
 	})
 }
 
@@ -831,6 +833,7 @@ func TestSlice238ReadOnlyExecModes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			gates := newSlice238Gate(GateControllerConfig{
 				SessionRole:      "qc",
+				Policy:           testReadOnlyPolicy("qc"),
 				ReadOnlyExecMode: tc.mode,
 			})
 			ctx := context.Background()
@@ -859,6 +862,7 @@ func TestSlice238V2UnregisteredToolDeniedInReadOnly(t *testing.T) {
 	ctx := context.Background()
 	gates := newSlice238Gate(GateControllerConfig{
 		SessionRole:      "qc",
+		Policy:           testReadOnlyPolicy("qc"),
 		ReadOnlyExecMode: turngatedomain.ReadOnlyExecAllow,
 	})
 	pre, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
@@ -894,6 +898,7 @@ func TestSlice238DualObserverEscalationFlip(t *testing.T) {
 	require.NoError(t, err)
 	gates := newSlice238Gate(GateControllerConfig{
 		SessionRole: "qc",
+		Policy:      testReadOnlyPolicy("qc"),
 		Quota:       quota,
 	})
 	first, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{

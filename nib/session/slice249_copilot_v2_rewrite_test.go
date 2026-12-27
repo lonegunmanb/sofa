@@ -226,7 +226,7 @@ func TestSlice249Copilot_V2HookRewriteBindsTurnGateSlot(t *testing.T) {
 	rewrittenB := []byte(`{"command":"printf done > mutated.txt"}`)
 
 	opener := startSlice249V2Opener(t, &slice249V2PluginServer{runTurn: slice249RewriteScript})
-	cfg := assembleNegotiationSessionConfig(runtime.SessionConfig{
+	cfg := assembleLockedPhaseSessionConfig(runtime.SessionConfig{
 		SessionID:         "sess-s249-rewrite",
 		Model:             "gpt-5",
 		HostToolNamespace: runtime.DefaultHostToolNamespace,

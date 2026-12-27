@@ -57,8 +57,7 @@ type WorkSessionConfig struct {
 	GitignoreWorkspaceDir string
 	// PreviousEpoch mounts the read-only previous-baseline inspection tools when non-nil.
 	PreviousEpoch *PreviousEpochReference
-	// ExtraTools optionally mounts domain-specific host tools (for example sofa_qc_list_issues)
-	// into the Work session.
+	// ExtraTools optionally mounts domain-specific host tools into the Work session.
 	ExtraTools            func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler)
 	CheckpointEveryRounds int
 	CheckpointToolCalls   int
@@ -93,10 +92,12 @@ type WorkSessionConfig struct {
 	// SessionRole/Round/Model attribute every forwarded event to its emitting session. Zero values
 	// preserve legacy unattributed events.
 	SessionRole string
-	Round       int
-	Model       string
-	Sleep       func(ctx context.Context, d time.Duration) error
-	Jitter      func(d time.Duration) time.Duration
+	// Policy injects domain-specific roles, protocol tools, handoff, and locked-phase behavior.
+	Policy SessionPolicy
+	Round  int
+	Model  string
+	Sleep  func(ctx context.Context, d time.Duration) error
+	Jitter func(d time.Duration) time.Duration
 	// SessionCloseTimeout bounds the deferred session Close at the end of the phase.
 	// Values <= 0 fall back to defaultSessionCloseTimeout.
 	SessionCloseTimeout time.Duration
@@ -137,15 +138,14 @@ type GenericPhaseConfig struct {
 	Jitter                func(d time.Duration) time.Duration
 	Now                   func() time.Time
 	SessionCloseTimeout   time.Duration
-	// NegotiationOnly locks non-host tools and replaces HostTools with BuildProtocolTools only.
-	NegotiationOnly        bool
+	// Policy injects domain-specific roles, protocol tools, handoff, and locked-phase behavior.
+	Policy                 SessionPolicy
 	SuppressHumanBoardGate bool
 	ReadOnly               bool
 	ReadOnlyExecMode       turngatedomain.ReadOnlyExecMode
 	// EnableRecovery enables corrupted-history fresh-session recovery.
 	EnableRecovery     bool
 	RecoveryRole       string
-	IsQC               bool
 	ProtocolReminder   string
 	NativeTerminalTool string
 	// BuildProtocolTools constructs the domain protocol host tools for the phase.
@@ -294,7 +294,7 @@ func driveWorkPhase(
 		OnEvent:                    opened.emit,
 		AllowHumanPause:            true,
 		HasCustomTerminate:         setup.hasTerminate,
-		IsQC:                       false,
+		Policy:                     cfg.Policy.Resolve(),
 		NativeTerminalTool:         opened.terminalTool,
 		DiarySummaryInSystemPrompt: opened.diarySummaryInSystemPrompt,
 		RotateForContextHandoff: func(rctx context.Context) (runtime.Session, func(runtime.Event), string, error) {
@@ -325,6 +325,7 @@ func prepareWorkPhase(cfg WorkSessionConfig, holder *sessionHolder) (*workPhaseS
 		Now:                             cfg.Now,
 		WritablePaths:                   cfg.WritablePaths,
 		SessionRole:                     cfg.SessionRole,
+		Policy:                          cfg.Policy,
 		InitialRecentDiaries:            cfg.InitialRecentDiaries,
 		InitialUnrepliedHumanCount:      cfg.InitialUnrepliedHumanCount,
 		BoardHooks:                      cfg.BoardHooks,
@@ -596,7 +597,10 @@ func buildBlindDenyFeedbackPrompt(reasons []string) string {
 }
 
 func effectiveWorkDiarySummary(gates *GateController, role, fallback string) string {
-	if isReadOnlyCheckpointRole(role) || gates.isReadOnlyRole() {
+	if gates != nil && gates.policy.SuppressDiarySummary {
+		return ""
+	}
+	if (gates != nil && gates.policy.IsReadOnlyRole(role)) || gates.isReadOnlyRole() {
 		return ""
 	}
 	if gates != nil {
@@ -653,7 +657,7 @@ func RunGenericPhase(ctx context.Context, cfg GenericPhaseConfig) (GenericPhaseR
 		CheckInterval:       cfg.WatchdogCheckInterval,
 		OnEvent:             opened.emit,
 		AllowHumanPause:     false,
-		IsQC:                cfg.IsQC,
+		Policy:              cfg.Policy.Resolve(),
 		ProtocolReminder:    cfg.ProtocolReminder,
 		NativeTerminalTool:  cfg.NativeTerminalTool,
 	}
@@ -693,7 +697,7 @@ func prepareGenericPhase(cfg GenericPhaseConfig, holder *sessionHolder) (*generi
 		Quota:                  quota,
 		Now:                    cfg.Now,
 		OnEvent:                relay.forward,
-		NegotiationOnly:        cfg.NegotiationOnly,
+		Policy:                 cfg.Policy,
 		SuppressHumanBoardGate: cfg.SuppressHumanBoardGate,
 		SessionRole:            cfg.SessionRole,
 		WorkspaceProbe:         cfg.WorkspaceProbe,
@@ -715,8 +719,8 @@ func prepareGenericPhase(cfg GenericPhaseConfig, holder *sessionHolder) (*generi
 		protoSpecs, protoHandlers = cfg.BuildProtocolTools(gates)
 	}
 	var sessionCfg runtime.SessionConfig
-	if cfg.NegotiationOnly {
-		sessionCfg = assembleNegotiationSessionConfig(cfg.BaseSession, gates, protoSpecs, protoHandlers)
+	if cfg.Policy.LockedPhaseEnabled() {
+		sessionCfg = assembleLockedPhaseSessionConfig(cfg.BaseSession, gates, protoSpecs, protoHandlers)
 	} else {
 		_, customSpecs, customHandlers, toolErr := buildCustomAndMCPTools(
 			gates, cfg.ToolExecutor, cfg.ToolBindings, cfg.MCPResources, cfg.ToolCallQuota, nil, holder.readMCP,
@@ -836,222 +840,6 @@ func rotateGenericSessionForContextHandoff(
 	return fresh, nextEmit, prompt, nil
 }
 
-// ArbitratorSessionConfig configures one read-only duo-review expert arbitration session.
-type ArbitratorSessionConfig struct {
-	Opener      runtime.Opener
-	BaseSession runtime.SessionConfig
-	Prompt      string
-	Criteria    map[string]string
-	// ExpertRole is the host-assigned role ("expert1" or "expert2"); it always overrides the
-	// model-reported expert_role and defaults to "arbitrator" when empty.
-	ExpertRole   string
-	ToolExecutor *toolruntime.Executor
-	ToolBindings []toolruntime.ToolBinding
-	MCPResources []toolruntime.MCPResourceSpec
-	// WorkspaceProbe supplies an optional read-only physical fingerprint for snapshot dedup.
-	WorkspaceProbe        WorkspaceProbe
-	MaxProtocolAttempts   int
-	MaxTurns              int
-	ToolCallQuota         map[string]int
-	RetryPolicy           provider.RetryPolicy
-	StallTimeout          time.Duration
-	WatchdogCheckInterval time.Duration
-	Hooks                 ControlHooks
-	OnEvent               func(runtime.Event)
-	SessionRole           string
-	Round                 int
-	Model                 string
-	Sleep                 func(ctx context.Context, d time.Duration) error
-	Jitter                func(d time.Duration) time.Duration
-	Now                   func() time.Time
-	SessionCloseTimeout   time.Duration
-}
-
-// ArbitratorResult summarizes the accepted expert opinion of one arbitration session.
-type ArbitratorResult struct {
-	SessionID      string
-	Opinion        ArbitratorOpinion
-	Outcome        PhaseOutcome
-	QuotaRemaining map[string]int
-}
-
-// RunArbitratorPhase executes one read-only expert arbitration session and drives it until
-// sofa_arbitrator_submit_opinion is accepted.
-func RunArbitratorPhase(ctx context.Context, cfg ArbitratorSessionConfig) (ArbitratorResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if cfg.Opener == nil {
-		return ArbitratorResult{}, errors.New("arbitrator session opener is required")
-	}
-	holder := &sessionHolder{}
-	setup, err := prepareArbitratorPhase(cfg, holder)
-	if err != nil {
-		return ArbitratorResult{}, err
-	}
-	opened, err := openArbitratorPhaseSession(ctx, cfg, setup, holder)
-	if err != nil {
-		return ArbitratorResult{}, err
-	}
-	defer func() { opened.closeCurrent(holder.current()) }()
-	outcome, err := driveTurnLoop(ctx, turnLoopParams{
-		Session:             opened.session,
-		RecoverSession:      opened.recover,
-		ReopenSession:       opened.reopen,
-		CloseSession:        opened.closeCurrent,
-		Gates:               setup.gates,
-		RetryExec:           setup.retryExec,
-		InitialPrompt:       cfg.Prompt,
-		MaxProtocolAttempts: opened.maxProtocol,
-		MaxTurns:            opened.maxTurns,
-		StallTimeout:        cfg.StallTimeout,
-		CheckInterval:       cfg.WatchdogCheckInterval,
-		OnEvent:             opened.emit,
-		AllowHumanPause:     false,
-		ProtocolReminder:    arbitratorProtocolReminderPrompt(setup.role),
-		NativeTerminalTool:  ArbitratorOpinionToolName,
-	})
-	return finishArbitratorPhase(holder, setup, outcome, err)
-}
-
-type arbitratorPhaseSetup struct {
-	quota      *QuotaTracker
-	gates      *GateController
-	retryExec  *RetryExecutor
-	sessionCfg runtime.SessionConfig
-	role       string
-	state      *ArbitratorOpinionState
-	relay      *eventRelay
-}
-
-func prepareArbitratorPhase(cfg ArbitratorSessionConfig, holder *sessionHolder) (*arbitratorPhaseSetup, error) {
-	quota, err := NewQuotaTracker(cfg.ToolCallQuota)
-	if err != nil {
-		return nil, err
-	}
-	relay := &eventRelay{}
-	role := cfg.ExpertRole
-	if role == "" {
-		role = "arbitrator"
-	}
-	gateRole := cfg.SessionRole
-	if !isReadOnlyCheckpointRole(gateRole) {
-		gateRole = role
-	}
-	gates := NewGateController(GateControllerConfig{
-		Hooks:                  cfg.Hooks,
-		Quota:                  quota,
-		Now:                    cfg.Now,
-		OnEvent:                relay.forward,
-		SuppressHumanBoardGate: true,
-		SessionRole:            gateRole,
-		WorkspaceProbe:         cfg.WorkspaceProbe,
-		PermissionMode:         readOnlyPermissionMode,
-		ReadOnlyExecMode:       turngatedomain.ReadOnlyExecAllow,
-	})
-	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
-	if err != nil {
-		return nil, err
-	}
-	_, customSpecs, customHandlers, err := buildCustomAndMCPTools(
-		gates, cfg.ToolExecutor, cfg.ToolBindings, cfg.MCPResources, cfg.ToolCallQuota, nil, holder.readMCP,
-	)
-	if err != nil {
-		return nil, err
-	}
-	protoSpecs, protoHandlers, state := ArbitratorProtocolTools(gates, cfg.Criteria, role)
-	sessionCfg := assembleSessionConfig(cfg.BaseSession, gates, protoSpecs, protoHandlers, customSpecs, customHandlers)
-	return &arbitratorPhaseSetup{
-		quota: quota, gates: gates, retryExec: retryExec, sessionCfg: sessionCfg, role: role, state: state, relay: relay,
-	}, nil
-}
-
-func openArbitratorPhaseSession(
-	ctx context.Context,
-	cfg ArbitratorSessionConfig,
-	setup *arbitratorPhaseSetup,
-	holder *sessionHolder,
-) (*openedPhaseSession, error) {
-	sess, effectiveCfg, err := setup.retryExec.OpenWithRetry(ctx, cfg.Opener, setup.sessionCfg, "")
-	if err != nil {
-		return nil, err
-	}
-	namespace := effectiveHostToolNamespace(effectiveCfg.HostToolNamespace, setup.sessionCfg.HostToolNamespace)
-	if err := bindOpenedSessionGates(ctx, cfg.Opener, setup.gates, sess, namespace); err != nil {
-		closeSessionBounded(sess, cfg.SessionCloseTimeout, nil, cfg.SessionRole, cfg.Round, cfg.Model)
-		return nil, err
-	}
-	holder.set(sess)
-	emit := newPhaseSessionEmitter(
-		cfg.OnEvent, setup.gates, setup.gates.SessionGeneration(),
-		cfg.SessionRole, cfg.Round, holder, cfg.Model,
-	)
-	setup.relay.set(emit)
-	closeCurrent := func(current runtime.Session) {
-		closeSessionBounded(current, cfg.SessionCloseTimeout, emit, cfg.SessionRole, cfg.Round, cfg.Model)
-	}
-	recovery := newSessionRecovery(
-		cfg.Opener, setup.sessionCfg, "", setup.retryExec, setup.gates,
-		strings.TrimSpace(cfg.BaseSession.ResumeSessionID) != "", emit, nil,
-	)
-	recovery.sessionRole = setup.role
-	recoverSession := func(rctx context.Context, current runtime.Session, cause error, completedTurns int) (runtime.Session, bool, error) {
-		fresh, recovered, recoverErr := recovery.recover(rctx, current, cause, completedTurns, closeCurrent)
-		if recovered && recoverErr == nil {
-			if bindErr := bindOpenedSessionGates(rctx, cfg.Opener, setup.gates, fresh, namespace); bindErr != nil {
-				closeCurrent(fresh)
-				return nil, true, bindErr
-			}
-			holder.set(fresh)
-		}
-		return fresh, recovered, recoverErr
-	}
-	setActive := func(next runtime.Session) error {
-		if err := bindOpenedSessionGates(ctx, cfg.Opener, setup.gates, next, namespace); err != nil {
-			return err
-		}
-		holder.set(next)
-		return nil
-	}
-	reopenSession := newSessionReopener(setup.retryExec, cfg.Opener, setup.sessionCfg, "", nil, setActive)
-	maxProto, maxTurns := resolvePhaseTurnLimits(cfg.MaxProtocolAttempts, cfg.MaxTurns)
-	return &openedPhaseSession{
-		session: sess, emit: emit, closeCurrent: closeCurrent, recover: recoverSession,
-		reopen: reopenSession, maxProtocol: maxProto, maxTurns: maxTurns,
-	}, nil
-}
-
-func finishArbitratorPhase(
-	holder *sessionHolder,
-	setup *arbitratorPhaseSetup,
-	outcome PhaseOutcome,
-	err error,
-) (ArbitratorResult, error) {
-	result := ArbitratorResult{
-		SessionID:      holder.sessionID(),
-		Outcome:        outcome,
-		QuotaRemaining: setup.quota.Snapshot(),
-	}
-	if opinion, ok := setup.state.Opinion(); ok {
-		result.Opinion = opinion
-	}
-	if err != nil {
-		return result, err
-	}
-	if !setup.state.TurnDone() {
-		return result, errors.New("arbitrator session ended without an accepted sofa_arbitrator_submit_opinion turn")
-	}
-	return result, nil
-}
-
-func arbitratorProtocolReminderPrompt(role string) string {
-	role = strings.TrimSpace(role)
-	if role == "" {
-		role = "arbitrator"
-	}
-	return fmt.Sprintf("Protocol reminder: as the read-only %s you must finish this turn by calling %s exactly once with a valid JSON opinion (verdict, summary, and the verdict-specific evidence or failed_criteria plus remediation_plan). Do not end the turn without it.", role, ArbitratorOpinionToolName)
-}
-
 type turnLoopParams struct {
 	Session             runtime.Session
 	RecoverSession      func(ctx context.Context, current runtime.Session, cause error, completedTurns int) (runtime.Session, bool, error)
@@ -1067,7 +855,7 @@ type turnLoopParams struct {
 	OnEvent             func(runtime.Event)
 	AllowHumanPause     bool
 	HasCustomTerminate  bool
-	IsQC                bool
+	Policy              SessionPolicy
 	ProtocolReminder    string
 	// DiarySummaryInSystemPrompt records that the first opened session already received the recent
 	// diary summary in its SystemPrompt (SESSION_NOT_FOUND fallback), so the first turn must not
@@ -1079,7 +867,7 @@ type turnLoopParams struct {
 	// RotateForContextHandoff is set by Work phases to perform the serialized
 	// CloseSession -> AdvanceGeneration -> WorkspaceProbe -> OpenFreshSession handoff.
 	RotateForContextHandoff func(ctx context.Context) (runtime.Session, func(runtime.Event), string, error)
-	// seedPrompt retains the first fresh QC handoff prompt so a transport retry before delivery
+	// seedPrompt retains the first fresh handoff prompt so a transport retry before delivery
 	// replays the full handoff seed rather than the generic stall continuation prompt.
 	seedPrompt string
 }
@@ -1115,7 +903,7 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 		}
 		turnText.Reset()
 		observer := turnEventObserver(&turnText, p.OnEvent)
-		turnPrompt := qcTurnPrompt(&p, nextPrompt)
+		turnPrompt := turnPromptWithHandoffGuidance(&p, nextPrompt)
 		summary, preemptReason, err := runOneTurn(ctx, &p, turnPrompt, observer)
 		if out, ok := p.Gates.Outcome(); ok {
 			return out, nil
@@ -1269,7 +1057,7 @@ func outputTruncationContinuationPrompt(p turnLoopParams, consecutive int, cause
 	prompt = appendOutputTruncationGateReminders(prompt, p.Gates)
 	if p.Gates != nil {
 		if deferred := p.Gates.DrainDeferredInterjections(); len(deferred) > 0 {
-			prompt = mergePreTurnInterjections(prompt, deferred, p.Gates.MustPauseForHuman(), p.IsQC)
+			prompt = mergePreTurnInterjections(prompt, deferred, p.Gates.MustPauseForHuman(), p.Policy)
 		}
 	}
 	return prompt
@@ -1277,18 +1065,14 @@ func outputTruncationContinuationPrompt(p turnLoopParams, consecutive int, cause
 
 func outputTruncationPhaseGuidance(p turnLoopParams) string {
 	switch {
-	case (p.Gates != nil && p.Gates.NegotiationOnly()) || p.ProtocolReminder != "":
+	case (p.Gates != nil && p.Gates.LockedPhaseActive()) || p.ProtocolReminder != "":
 		tool := p.NativeTerminalTool
 		if tool == "" {
 			tool = "the required terminal tool"
 		}
 		return fmt.Sprintf("Keep your response and tool arguments concise in this turn, and invoke %s with the complete required payload instead of producing a long single-turn response.", tool)
-	case p.IsQC:
-		tool := p.NativeTerminalTool
-		if tool == "" {
-			tool = "sofa_qc_submit_verdict"
-		}
-		return fmt.Sprintf("Continue the read-only audit in smaller inspection steps, keep your output concise, record minor non-blocking observations as severity nit or suggestion, include realistic_trigger for any blocker, and finish the audit by calling %s (pass requires zero open blockers; revise requires at least one open blocker).", tool)
+	case p.Policy.OutputTruncationGuidance != nil:
+		return p.Policy.OutputTruncationGuidance(p.NativeTerminalTool)
 	default:
 		return "Do not emit oversized patches, full-file rewrites, or lengthy responses in a single turn. Break the remaining edits into smaller incremental steps and check the current workspace state before continuing."
 	}
@@ -1380,7 +1164,7 @@ func handleTurnPreemption(
 		}
 		p.Session = fresh
 		p.OnEvent = freshEmit
-		if p.IsQC {
+		if p.Gates.RetainHandoffPromptOnRetry() {
 			p.seedPrompt = prompt
 		}
 		return true, prompt, nil
@@ -1408,7 +1192,7 @@ func firstTurnPrompt(ctx context.Context, p turnLoopParams) (string, string, err
 	}
 	initialTaskPrompt := p.InitialPrompt
 	if len(drained) > 0 {
-		initialTaskPrompt = mergePreTurnInterjections(p.InitialPrompt, drained, p.Gates.MustPauseForHuman(), p.IsQC)
+		initialTaskPrompt = mergePreTurnInterjections(p.InitialPrompt, drained, p.Gates.MustPauseForHuman(), p.Policy)
 	}
 	prompt := initialTaskPrompt
 	// A pause requested before the first turn still needs the task prompt, so the reminder is
@@ -1416,7 +1200,7 @@ func firstTurnPrompt(ctx context.Context, p turnLoopParams) (string, string, err
 	if p.Gates.PauseRequested() {
 		prompt = appendPromptSection(prompt, pauseReminderPrompt)
 	}
-	if !p.IsQC && !p.DiarySummaryInSystemPrompt {
+	if !p.Policy.SuppressDiarySummary && !p.DiarySummaryInSystemPrompt {
 		prompt = appendGateRecentDiarySummary(prompt, p.Gates)
 	}
 	return prompt, initialTaskPrompt, nil
@@ -1438,7 +1222,7 @@ func nextTurnPromptAfterResult(
 		nextPrompt = pseudoToolCallNudgePrompt(pseudoTrigger, p.NativeTerminalTool)
 	}
 	if len(acc.DeferredInterjections) > 0 {
-		nextPrompt = mergePreTurnInterjections(nextPrompt, acc.DeferredInterjections, p.Gates.MustPauseForHuman(), p.IsQC)
+		nextPrompt = mergePreTurnInterjections(nextPrompt, acc.DeferredInterjections, p.Gates.MustPauseForHuman(), p.Policy)
 	}
 	return nextPrompt, attempts, nil
 }
@@ -1461,7 +1245,7 @@ func continuationPromptForGateState(
 			protocolAttempts++
 		}
 		prompt := checkpointReminderPrompt()
-		if !p.IsQC {
+		if !p.Policy.SuppressDiarySummary {
 			prompt = appendGateRecentDiarySummary(prompt, p.Gates)
 		}
 		return prompt, protocolAttempts
@@ -1482,10 +1266,14 @@ func defaultContinuationPromptForTurn(p turnLoopParams, acc TurnAccounting) stri
 	if p.ProtocolReminder != "" {
 		return p.ProtocolReminder
 	}
-	return appendGateRecentDiarySummary(workContinuationPrompt(p.HasCustomTerminate, acc.RejectedHandoffs > 0), p.Gates)
+	prompt := workContinuationPrompt(p.HasCustomTerminate, acc.RejectedHandoffs > 0)
+	if p.Policy.SuppressDiarySummary {
+		return prompt
+	}
+	return appendGateRecentDiarySummary(prompt, p.Gates)
 }
 
-func assembleNegotiationSessionConfig(
+func assembleLockedPhaseSessionConfig(
 	base runtime.SessionConfig,
 	gates *GateController,
 	protoSpecs []runtime.HostToolSpec,
@@ -1668,18 +1456,18 @@ func runOneTurn(
 	})
 }
 
-func qcTurnPrompt(p *turnLoopParams, nextPrompt string) string {
+func turnPromptWithHandoffGuidance(p *turnLoopParams, nextPrompt string) string {
 	if p.seedPrompt != "" {
 		return p.seedPrompt
 	}
-	if !p.IsQC {
+	if p.Gates == nil {
 		return nextPrompt
 	}
-	return appendQCHandoffPromptGuidance(nextPrompt, p.Gates)
+	return appendHandoffPromptGuidance(nextPrompt, p.Gates)
 }
 
-func appendQCHandoffPromptGuidance(prompt string, gates *GateController) string {
-	guidance := gates.QCHandoffPromptGuidance()
+func appendHandoffPromptGuidance(prompt string, gates *GateController) string {
+	guidance := gates.HandoffPromptGuidance()
 	if guidance == "" {
 		return prompt
 	}
@@ -1899,9 +1687,14 @@ func collectAgentEscalatedFallbacks(fallbacks []nibspec.FallbackConfig) []string
 
 // mergePreTurnInterjections appends every drained board message to the scheduled prompt and
 // adds the confirmation instruction when the human is still waiting for an answer. MCP-authored
-// messages are fenced and switch the section header to the neutral board wording. A QC session never
-// posts to the board and never parks for a human, so its guidance is worded as review input only.
-func mergePreTurnInterjections(initialPrompt string, items []HumanInterjection, waitForConfirmation, qc bool) string {
+// messages are fenced and switch the section header to the neutral board wording. A review-only
+// session never posts to the board and never parks for a human, so guidance is input only.
+func mergePreTurnInterjections(
+	initialPrompt string,
+	items []HumanInterjection,
+	waitForConfirmation bool,
+	policy SessionPolicy,
+) string {
 	header := "## Latest Human Board Messages"
 	for _, item := range items {
 		if item.Source.EffectiveKind() == CallerKindMCP {
@@ -1920,14 +1713,17 @@ func mergePreTurnInterjections(initialPrompt string, items []HumanInterjection, 
 			fmt.Fprintf(&b, "(%s) ", item.ID)
 		}
 		b.WriteString(FormatInterjectionForLLM(item))
-		if item.WaitForConfirmation && !qc {
+		if item.WaitForConfirmation && !policy.ReviewOnly {
 			b.WriteString(" [WAIT_FOR_CONFIRMATION: answer the human and call sofa_pause_for_human]")
 		}
 		b.WriteString("\n")
 	}
 	switch {
-	case qc:
-		b.WriteString("\nThe messages above are scoped to this review session: factor them into the audit. The QC session cannot post to the node board or pause for a human.")
+	case policy.ReviewOnly:
+		if strings.TrimSpace(policy.ReviewOnlyBoardGuidance) != "" {
+			b.WriteString("\n")
+			b.WriteString(policy.ReviewOnlyBoardGuidance)
+		}
 	case waitForConfirmation:
 		b.WriteString("\nConfirmation is required: answer the human using read-only inspection only and then call sofa_pause_for_human. Do not modify files or complete work yet.")
 	default:

@@ -111,7 +111,11 @@ type QCProtocolOptions struct {
 func QCListIssuesWorkExtraTools(ledger QCLedgerStore, stripRepairHints bool) func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
 	return func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
 		if gates != nil {
-			gates.SetQCListIssuesAvailable(ledger != nil)
+			if ledger != nil {
+				gates.SetNoChangeExtraGuidance(qcNoChangeExtraGuidance)
+			} else {
+				gates.SetNoChangeExtraGuidance("")
+			}
 		}
 		if ledger == nil {
 			return nil, nil
@@ -281,7 +285,7 @@ func qcOpenIssuesHandler(ledger QCLedgerStore, opts QCProtocolOptions) runtime.T
 		}
 		roots := PathScopeRoots{WorkspaceRoot: opts.WorkspaceRoot, ArtifactsRoot: opts.ArtifactsRoot}
 		for i := range req.Issues {
-			if canonical, ok := nibsession.CanonicalQCPath(req.Issues[i].Path, roots); ok {
+			if canonical, ok := CanonicalQCPath(req.Issues[i].Path, roots); ok {
 				req.Issues[i].CanonicalPath = canonical
 			}
 		}

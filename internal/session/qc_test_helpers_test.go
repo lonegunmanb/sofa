@@ -15,11 +15,8 @@ import (
 
 const (
 	DefaultHandoffGraceToolCalls = nibsession.DefaultHandoffGraceToolCalls
-	DefaultMaxQCHandoffRotations = nibsession.DefaultMaxQCHandoffRotations
 	defaultContinuationPrompt    = "Continue from your previous state."
 )
-
-var CanonicalQCPath = nibsession.CanonicalQCPath
 
 type CheckpointResult = nibsession.CheckpointResult
 

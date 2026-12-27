@@ -34,8 +34,7 @@ type WorkProtocolOptions struct {
 	// HostWorkspaceDir is the host-side Git workspace root. It is non-empty only for host-mode
 	// sessions, where the Windows-only sofa_git_chmod tool can stage index modes.
 	HostWorkspaceDir string
-	// SessionRole is the phase role ("worker" for Work, "qc" for read-only QC). The executable-mode
-	// tool refuses to mount in a QC role.
+	// SessionRole is the phase role. Policy ReadOnlyRoles control which roles are read-only.
 	SessionRole string
 	// HostOS overrides runtime.GOOS so host-platform gating is deterministic in unit tests.
 	HostOS func() string
@@ -48,8 +47,7 @@ type WorkProtocolOptions struct {
 	// PreviousEpoch is the read-only previous-baseline descriptor. The sofa host extension mounts
 	// the inspection tools when it is non-nil; the substrate itself stays Git-agnostic.
 	PreviousEpoch *PreviousEpochReference
-	// ExtraTools optionally mounts domain-specific host tools (for example sofa_qc_list_issues)
-	// into the Work session.
+	// ExtraTools optionally mounts domain-specific host tools into the Work session.
 	ExtraTools func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler)
 }
 
@@ -93,9 +91,6 @@ func registeredWorkProtocolExtensions() []WorkProtocolExtension {
 	defer workProtocolExtensionMu.RUnlock()
 	return append([]WorkProtocolExtension(nil), workProtocolExtensions...)
 }
-
-// IsReadOnlyQCSessionRole reports whether role denotes the read-only QC phase.
-func IsReadOnlyQCSessionRole(role string) bool { return isReadOnlyQCSessionRole(role) }
 
 // DecodeStrictJSONObject forwards to the protocol decoder for domain extensions.
 func DecodeStrictJSONObject(raw []byte, dst any) error { return decodeStrictJSONObject(raw, dst) }
@@ -181,7 +176,7 @@ func baseWorkProtocolTools(gates *GateController, opts WorkProtocolOptions) ([]r
 	if !opts.HasCustomTerminate {
 		specs = append(specs, runtime.HostToolSpec{
 			Name:                 ToolSofaCompleteWork,
-			Description:          "Signal that all requested work is complete and ready for gatekeeper/QC verification.",
+			Description:          "Signal that all requested work is complete and ready for host verification.",
 			ParametersJSONSchema: completeWorkSchemaJSON(),
 			RequiresNonHostDrain: true,
 		})
@@ -214,8 +209,8 @@ func baseWorkProtocolTools(gates *GateController, opts WorkProtocolOptions) ([]r
 	return specs, handlers
 }
 
-// RequestDecisionToolSpec returns the HostToolSpec for sofa_request_decision so domain
-// negotiation or custom phases can mount it alongside their own protocol tools.
+// RequestDecisionToolSpec returns the HostToolSpec for sofa_request_decision so locked-phase or
+// custom phases can mount it alongside their own protocol tools.
 func RequestDecisionToolSpec() runtime.HostToolSpec {
 	return runtime.HostToolSpec{
 		Name:                 ToolSofaRequestDecision,
@@ -228,101 +223,6 @@ func RequestDecisionToolSpec() runtime.HostToolSpec {
 // RequestDecisionHandler returns the ungated handler for sofa_request_decision.
 func RequestDecisionHandler(gates *GateController) runtime.ToolHandler {
 	return requestDecisionHandler(gates)
-}
-
-// ArbitratorOpinionState records the single normalized opinion accepted in an arbitration turn.
-type ArbitratorOpinionState struct {
-	mu         sync.Mutex
-	opinion    ArbitratorOpinion
-	hasOpinion bool
-	turnDone   bool
-}
-
-// Opinion returns a defensive copy of the accepted expert opinion.
-func (s *ArbitratorOpinionState) Opinion() (ArbitratorOpinion, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.hasOpinion {
-		return ArbitratorOpinion{}, false
-	}
-	op := s.opinion
-	op.FailedCriteria = slices.Clone(s.opinion.FailedCriteria)
-	op.Evidence = slices.Clone(s.opinion.Evidence)
-	return op, true
-}
-
-// TurnDone reports whether a valid opinion was accepted.
-func (s *ArbitratorOpinionState) TurnDone() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.turnDone
-}
-
-// ArbitratorProtocolTools mounts the single read-only expert opinion tool. The host-assigned
-// expertRole always overrides whatever the model reports for expert_role.
-func ArbitratorProtocolTools(
-	gates *GateController,
-	criteria map[string]string,
-	expertRole string,
-) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler, *ArbitratorOpinionState) {
-	state := &ArbitratorOpinionState{}
-	specs := []runtime.HostToolSpec{{
-		Name:                 ArbitratorOpinionToolName,
-		Description:          "Submit your structured, read-only expert opinion on the disputed QC verdict. verdict must be overrule_qc (with file:line evidence and no failed_criteria) or uphold_qc (with failed_criteria and a remediation_plan).",
-		ParametersJSONSchema: arbitratorOpinionSchemaJSON(),
-		RequiresNonHostDrain: true,
-	}}
-	handlers := map[string]runtime.ToolHandler{
-		ArbitratorOpinionToolName: gates.WrapHostTool(
-			ArbitratorOpinionToolName,
-			HostToolHandoff,
-			"",
-			arbitratorOpinionHandler(gates, criteria, expertRole, state),
-		),
-	}
-	if gates != nil {
-		gates.RegisterHostToolSpecs(specs)
-	}
-	return specs, handlers, state
-}
-
-func arbitratorOpinionHandler(
-	gates *GateController,
-	criteria map[string]string,
-	expertRole string,
-	state *ArbitratorOpinionState,
-) runtime.ToolHandler {
-	return func(_ context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
-		var req ArbitratorOpinion
-		if err := decodeStrictJSONObject(call.ArgumentsJSON, &req); err != nil {
-			gates.recordRejectedHandoff()
-			return modelProtocolRejection(fmt.Sprintf("invalid %s arguments: %v", ArbitratorOpinionToolName, err)), nil
-		}
-		req.ExpertRole = expertRole
-		op, err := ValidateArbitratorOpinion(req, criteria)
-		if err != nil {
-			gates.recordRejectedHandoff()
-			return modelProtocolRejection(err.Error()), nil
-		}
-		op.ExpertRole = expertRole
-
-		state.mu.Lock()
-		state.opinion = op
-		state.hasOpinion = true
-		state.turnDone = true
-		state.mu.Unlock()
-
-		gates.completeRound(PhaseOutcome{
-			Status:  OutcomeSucceeded,
-			Summary: op.Summary,
-		})
-		return modelAcceptedJSON(map[string]any{
-			"accepted":        true,
-			"expert_role":     op.ExpertRole,
-			"verdict":         op.Verdict,
-			"failed_criteria": op.FailedCriteria,
-		}), nil
-	}
 }
 
 // WrapCustomTerminateHandler wraps a custom terminate tool binding so Executor.Invoke's
@@ -827,44 +727,5 @@ func escalateSchemaJSON() []byte {
 		},
 		"required":             []string{"summary"},
 		"additionalProperties": false,
-	})
-}
-
-func arbitratorOpinionSchemaJSON() []byte {
-	return mustMarshalSchema(map[string]any{
-		"type":                 "object",
-		"additionalProperties": false,
-		"required":             []string{"verdict", "summary"},
-		"properties": map[string]any{
-			"verdict": map[string]any{
-				"type": "string",
-				"enum": []string{ArbitratorVerdictOverruleQC, ArbitratorVerdictUpholdQC},
-			},
-			"failed_criteria": map[string]any{
-				"type":        "array",
-				"items":       map[string]any{"type": "string"},
-				"description": "Required for uphold_qc, forbidden for overrule_qc. Every key must exist in qc.criteria.",
-			},
-			"evidence": map[string]any{
-				"type":        "array",
-				"description": "Required for overrule_qc: at least one real file:line entry.",
-				"items": map[string]any{
-					"type":                 "object",
-					"additionalProperties": false,
-					"required":             []string{"file", "line"},
-					"properties": map[string]any{
-						"file":  map[string]any{"type": "string"},
-						"line":  map[string]any{"type": "integer", "minimum": 1},
-						"quote": map[string]any{"type": "string"},
-					},
-				},
-			},
-			"root_cause": map[string]any{"type": "string"},
-			"remediation_plan": map[string]any{
-				"type":        "string",
-				"description": "Required for uphold_qc: a concrete plan for the Worker.",
-			},
-			"summary": map[string]any{"type": "string"},
-		},
 	})
 }

@@ -261,7 +261,10 @@ func (r *sessionRecovery) recoveryPrompt() string {
 }
 
 func (r *sessionRecovery) latestDiarySummary() string {
-	if isReadOnlyCheckpointRole(r.sessionRole) || r.gates.isReadOnlyRole() {
+	if r.gates != nil && r.gates.policy.SuppressDiarySummary {
+		return ""
+	}
+	if (r.gates != nil && r.gates.policy.IsReadOnlyRole(r.sessionRole)) || r.gates.isReadOnlyRole() {
 		return ""
 	}
 	if r.gates != nil {

@@ -6,7 +6,7 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestDualRootResolveQCPathScope(t *testing.T) {
+func TestDualRootResolvePathScope(t *testing.T) {
 	t.Parallel()
 
 	hostRoots := PathScopeRoots{WorkspaceRoot: "/host/ws", ArtifactsRoot: "/host/ws/.sofa/artifacts"}
@@ -39,7 +39,7 @@ func TestDualRootResolveQCPathScope(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			rel, artifact, ok := ResolveQCPathScope(tc.path, tc.roots)
+			rel, artifact, ok := ResolvePathScope(tc.path, tc.roots)
 			assert.Equal(t, tc.wantOK, ok)
 			assert.Equal(t, tc.wantArtifact, artifact)
 			assert.Equal(t, tc.wantRel, rel)
@@ -56,11 +56,11 @@ func TestDualRootWorkspaceArtifactAliasCompatibility(t *testing.T) {
 	}
 	const rel = ".sofa/rw/artifacts/config.md"
 	for _, raw := range []string{roots.WorkspaceRoot + "/" + rel, "/workspace/" + rel} {
-		got, artifact, ok := ResolveQCPathScope(raw, roots)
+		got, artifact, ok := ResolvePathScope(raw, roots)
 		assert.True(t, ok, raw)
 		assert.False(t, artifact, raw)
 		assert.Equal(t, rel, got, raw)
-		canonical, ok := CanonicalQCPath(raw, roots)
+		canonical, ok := CanonicalPath(raw, roots)
 		assert.True(t, ok, raw)
 		assert.Equal(t, rel, canonical, raw)
 	}
@@ -71,35 +71,35 @@ func TestDualRootWorkspaceArtifactAliasCompatibility(t *testing.T) {
 		"/workspace/.sofa/artifacts/config.md",
 		roots.WorkspaceRoot + "/.sofa/artifacts/config.md",
 	} {
-		_, artifact, ok := ResolveQCPathScope(raw, roots)
+		_, artifact, ok := ResolvePathScope(raw, roots)
 		assert.True(t, ok, raw)
 		assert.True(t, artifact, raw)
-		canonical, ok := CanonicalQCPath(raw, roots)
+		canonical, ok := CanonicalPath(raw, roots)
 		assert.True(t, ok, raw)
-		assert.Equal(t, QCCanonicalArtifactsTarget, canonical, raw)
+		assert.Equal(t, CanonicalArtifactsTarget, canonical, raw)
 	}
 }
 
-func TestDualRootCanonicalQCPath(t *testing.T) {
+func TestDualRootCanonicalPath(t *testing.T) {
 	t.Parallel()
 
-	assert.Equal(t, ".sofa/artifacts", QCCanonicalArtifactsTarget)
+	assert.Equal(t, ".sofa/artifacts", CanonicalArtifactsTarget)
 	for _, raw := range []string{
 		"/.sofa/rw/artifacts/summary.md",
 		".sofa/rw/artifacts/summary.md",
 		"/.sofa/artifacts/summary.md",
 		".sofa/artifacts/summary.md",
 	} {
-		got, ok := CanonicalQCPath(raw, PathScopeRoots{})
+		got, ok := CanonicalPath(raw, PathScopeRoots{})
 		assert.True(t, ok, raw)
-		assert.Equal(t, QCCanonicalArtifactsTarget, got, raw)
+		assert.Equal(t, CanonicalArtifactsTarget, got, raw)
 	}
 
-	got, ok := CanonicalQCPath("/.sofa/rw/artifacts-evil/x.md", PathScopeRoots{})
+	got, ok := CanonicalPath("/.sofa/rw/artifacts-evil/x.md", PathScopeRoots{})
 	assert.False(t, ok)
 	assert.Empty(t, got)
 
-	got, ok = CanonicalQCPath("internal/session/x.go:42", PathScopeRoots{})
+	got, ok = CanonicalPath("internal/session/x.go:42", PathScopeRoots{})
 	assert.True(t, ok)
 	assert.Equal(t, "internal/session/x.go", got)
 }

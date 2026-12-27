@@ -270,7 +270,7 @@ func openWiredQCPhase(t *testing.T, ctx context.Context, namespace string) wired
 		SessionRole:         "qc",
 		ReadOnly:            true,
 		ReadOnlyExecMode:    turngatedomain.ReadOnlyExecAllow,
-		IsQC:                true,
+		Policy:              SessionPolicy{ReviewOnly: true, SuppressDiarySummary: true},
 		SessionCloseTimeout: time.Second,
 	}
 	holder := &sessionHolder{}
@@ -285,17 +285,19 @@ func openWiredQCPhase(t *testing.T, ctx context.Context, namespace string) wired
 func openWiredArbitratorPhase(t *testing.T, ctx context.Context, namespace string) wiredPhase {
 	t.Helper()
 	sess := newWiringSession("arb-wired")
-	cfg := ArbitratorSessionConfig{
+	cfg := GenericPhaseConfig{
 		Opener:              newWiringOpener(sess),
 		BaseSession:         runtime.SessionConfig{PermissionMode: readOnlyPermissionMode, HostToolNamespace: namespace},
-		ExpertRole:          "expert1",
 		SessionRole:         "expert1",
+		ReadOnly:            true,
+		ReadOnlyExecMode:    turngatedomain.ReadOnlyExecAllow,
+		Policy:              testReadOnlyPolicy("expert1"),
 		SessionCloseTimeout: time.Second,
 	}
 	holder := &sessionHolder{}
-	setup, err := prepareArbitratorPhase(cfg, holder)
+	setup, err := prepareGenericPhase(cfg, holder)
 	require.NoError(t, err)
-	opened, err := openArbitratorPhaseSession(ctx, cfg, setup, holder)
+	opened, err := openGenericPhaseSession(ctx, cfg, setup, holder)
 	require.NoError(t, err)
 	t.Cleanup(func() { opened.closeCurrent(opened.session) })
 	return wiredPhase{opened: opened, gates: setup.gates, session: sess}
@@ -323,7 +325,7 @@ func openWiredNegotiation(t *testing.T, ctx context.Context, qc bool, namespace 
 			BaseSession:         runtime.SessionConfig{HostToolNamespace: namespace},
 			Round:               1,
 			SessionRole:         "worker-negotiation",
-			NegotiationOnly:     true,
+			Policy:              testLockedPhasePolicy("locked phase active", "test_review_tool"),
 			SessionCloseTimeout: time.Second,
 		}
 	}

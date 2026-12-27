@@ -178,13 +178,13 @@ func TestRunGenericPhaseReturnsOutcomeWhenCloseBlocks(t *testing.T) {
 		Round:               2,
 		Model:               "qc-model",
 		ReadOnly:            true,
-		IsQC:                true,
+		Policy:              SessionPolicy{ReviewOnly: true, SuppressDiarySummary: true},
 		NativeTerminalTool:  "test_submit_verdict",
 		BuildProtocolTools: func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
 			specs := []runtime.HostToolSpec{{Name: "test_submit_verdict", RequiresNonHostDrain: true}}
 			handlers := map[string]runtime.ToolHandler{
 				"test_submit_verdict": gates.WrapHostTool("test_submit_verdict", HostToolHandoff, "", func(_ context.Context, _ runtime.ToolInvocation) (runtime.ToolOutput, error) {
-					gates.CompleteRound(PhaseOutcome{Status: OutcomeQCCompleted, Summary: "no issues found", Payload: "pass"})
+					gates.CompleteRound(PhaseOutcome{Status: OutcomeSucceeded, Summary: "no issues found", Payload: "pass"})
 					return modelAcceptedJSON(map[string]any{"accepted": true}), nil
 				}),
 			}
@@ -406,13 +406,13 @@ func TestRunGenericPhaseCloseErrorKeepsOutcome(t *testing.T) {
 		Prompt:             "audit",
 		OnEvent:            rec.onEvent,
 		ReadOnly:           true,
-		IsQC:               true,
+		Policy:             SessionPolicy{ReviewOnly: true, SuppressDiarySummary: true},
 		NativeTerminalTool: "test_submit_verdict",
 		BuildProtocolTools: func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
 			specs := []runtime.HostToolSpec{{Name: "test_submit_verdict", RequiresNonHostDrain: true}}
 			handlers := map[string]runtime.ToolHandler{
 				"test_submit_verdict": gates.WrapHostTool("test_submit_verdict", HostToolHandoff, "", func(_ context.Context, _ runtime.ToolInvocation) (runtime.ToolOutput, error) {
-					gates.CompleteRound(PhaseOutcome{Status: OutcomeQCCompleted, Summary: "clean", Payload: "pass"})
+					gates.CompleteRound(PhaseOutcome{Status: OutcomeSucceeded, Summary: "clean", Payload: "pass"})
 					return modelAcceptedJSON(map[string]any{"accepted": true}), nil
 				}),
 			}

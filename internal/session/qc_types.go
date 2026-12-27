@@ -13,7 +13,7 @@ const (
 const QCSupersededByArbitrationReason = "superseded_by_arbitration"
 
 // QCCanonicalArtifactsTarget is the root-independent canonical repair target for artifact issues.
-const QCCanonicalArtifactsTarget = nibsession.QCCanonicalArtifactsTarget
+const QCCanonicalArtifactsTarget = nibsession.CanonicalArtifactsTarget
 
 // QCIssueInput describes a single issue opened by the QC agent without a model-chosen ID.
 type QCIssueInput struct {
