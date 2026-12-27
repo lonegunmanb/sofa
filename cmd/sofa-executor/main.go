@@ -30,16 +30,17 @@ import (
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/grpcutf8"
+	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	"github.com/lonegunmanb/sofa/nib/model"
+	nibexecutorv1 "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1"
 	sofaexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/lonegunmanb/sofa/nib/worker/executor/grpccontrol"
-	nibexecutorv1 "github.com/lonegunmanb/sofa/pkg/nibexecutor/v1"
 )
 
 const (
 	pluginName                    = "sofa-executor"
 	pluginVersion                 = "0.1.0-stage13-skeleton"
-	protocolVersion        uint32 = 1
+	protocolVersion        uint32 = 2
 	shutdownTimeout               = 3 * time.Second
 	runtimeRPCTimeout             = 5 * time.Second
 	heartbeatInterval             = 10 * time.Second
@@ -62,6 +63,8 @@ type executionHandler func(ctx context.Context, request *executionRequest, strea
 type activeExecution struct {
 	taskID    string
 	leaseID   string
+	ctx       context.Context
+	exec      sofaexecutor.TaskExecutor
 	cancel    context.CancelFunc
 	pauseCh   chan struct{}
 	pauseOnce sync.Once
@@ -69,19 +72,33 @@ type activeExecution struct {
 
 type executorServer struct {
 	nibexecutorv1.UnimplementedExecutorPluginServer
-	handlers map[string]executionHandler
-	mu       sync.Mutex
-	active   []*activeExecution
+	handlers  map[string]executionHandler
+	executors map[string]sofaexecutor.TaskExecutor
+	mu        sync.Mutex
+	active    []*activeExecution
 }
 
 func newExecutorServer(handlers map[string]executionHandler) *executorServer {
-	copied := make(map[string]executionHandler, len(handlers))
+	return newExecutorServerWithExecutors(handlers, nil)
+}
+
+func newExecutorServerWithExecutors(
+	handlers map[string]executionHandler,
+	executors map[string]sofaexecutor.TaskExecutor,
+) *executorServer {
+	copiedHandlers := make(map[string]executionHandler, len(handlers))
 	for name, handler := range handlers {
 		if handler != nil {
-			copied[name] = handler
+			copiedHandlers[name] = handler
 		}
 	}
-	return &executorServer{handlers: copied}
+	copiedExecutors := make(map[string]sofaexecutor.TaskExecutor, len(executors))
+	for name, exec := range executors {
+		if exec != nil {
+			copiedExecutors[name] = exec
+		}
+	}
+	return &executorServer{handlers: copiedHandlers, executors: copiedExecutors}
 }
 
 func (s *executorServer) Handshake(_ context.Context, req *nibexecutorv1.HandshakeRequest) (*nibexecutorv1.HandshakeResponse, error) {
@@ -132,6 +149,8 @@ func (s *executorServer) runExecution(
 	active := &activeExecution{
 		taskID:  task.GetTaskId(),
 		leaseID: task.GetLeaseId(),
+		ctx:     ctx,
+		exec:    s.executors[spec.Executor],
 		cancel:  cancel,
 		pauseCh: make(chan struct{}),
 	}
@@ -365,11 +384,11 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	defer listener.close()
-	handlers, err := newRuntimeExecutorHandlers()
+	handlers, executors, err := newRuntimeExecutorHandlers()
 	if err != nil {
 		return err
 	}
-	server := newExecutorGRPCServer(handlers)
+	server := newExecutorGRPCServerWithExecutors(handlers, executors)
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- server.Serve(listener.listener) }()
 	select {
@@ -384,6 +403,13 @@ func run(ctx context.Context, args []string) error {
 }
 
 func newExecutorGRPCServer(handlers map[string]executionHandler) *grpc.Server {
+	return newExecutorGRPCServerWithExecutors(handlers, nil)
+}
+
+func newExecutorGRPCServerWithExecutors(
+	handlers map[string]executionHandler,
+	executors map[string]sofaexecutor.TaskExecutor,
+) *grpc.Server {
 	server := grpc.NewServer(
 		grpc.ChainUnaryInterceptor(
 			grpcutf8.UnaryServerInterceptor(),
@@ -394,26 +420,36 @@ func newExecutorGRPCServer(handlers map[string]executionHandler) *grpc.Server {
 			grpccontrol.StreamServerInterceptor(),
 		),
 	)
-	nibexecutorv1.RegisterExecutorPluginServer(server, newExecutorServer(handlers))
+	nibexecutorv1.RegisterExecutorPluginServer(server, newExecutorServerWithExecutors(handlers, executors))
 	return server
 }
 
 var errRuntimeIdentityMismatch = errors.New("runtime identity mismatch")
 
-func newRuntimeExecutorHandlers() (map[string]executionHandler, error) {
-	builtins, err := runner.NewSofaBuiltinExecutors()
+func newRuntimeExecutorHandlers() (map[string]executionHandler, map[string]sofaexecutor.TaskExecutor, error) {
+	worker := &runner.SofaWorkerExecutor{
+		SidecarOpener: &runner.SofaSidecarOpener{
+			Executor: &runner.SidecarExecutor{
+				Installer:    harnessinstaller.NewInstaller(),
+				StartTimeout: 2 * time.Minute,
+			},
+		},
+	}
+	builtins, err := runner.NewSofaBuiltinExecutorsWith(worker, &runner.SofaMergeTaskExecutor{})
 	if err != nil {
-		return nil, fmt.Errorf("register sofa executors: %w", err)
+		return nil, nil, fmt.Errorf("register sofa executors: %w", err)
 	}
 	handlers := make(map[string]executionHandler, len(supportedExecutors))
+	executors := make(map[string]sofaexecutor.TaskExecutor, len(supportedExecutors))
 	for _, name := range supportedExecutors {
 		exec, ok := builtins.Lookup(name)
 		if !ok {
-			return nil, fmt.Errorf("sofa executor %q is not registered", name)
+			return nil, nil, fmt.Errorf("sofa executor %q is not registered", name)
 		}
 		handlers[name] = newTaskExecutionHandler(exec)
+		executors[name] = exec
 	}
-	return handlers, nil
+	return handlers, executors, nil
 }
 
 func newTaskExecutionHandler(exec sofaexecutor.TaskExecutor) executionHandler {
@@ -576,7 +612,12 @@ func (r *grpcRuntime) verify(ctx context.Context) error {
 	return nil
 }
 
-func (r *grpcRuntime) Sandboxes() sofaexecutor.SandboxManager { return nil }
+func (r *grpcRuntime) Sandboxes() sofaexecutor.SandboxManager {
+	if r == nil || r.client == nil || !r.capabilities.GetSandboxes().GetAvailable() {
+		return nil
+	}
+	return &grpcSandboxManager{client: r.client, caps: r.capabilities.GetSandboxes()}
+}
 
 func (r *grpcRuntime) LLMProxy() sofaexecutor.LLMProxyManager {
 	capability := r.capabilities.GetLlmProxy()
