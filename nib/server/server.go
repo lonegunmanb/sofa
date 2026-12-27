@@ -34,26 +34,27 @@ type RelaySubscriber interface {
 
 // Config configures the standalone nib work-plane HTTP/WebSocket server.
 type Config struct {
-	PublicAddr          string
-	InternalAddr        string
-	APIToken            string
-	AuthPrincipals      []AuthPrincipal
-	AppAPIToken         string
-	AppAPITokenProvider func() string
-	DevMode             bool
-	Tasks               TaskClient
-	DepGate             DepGateClient
-	Registry            RegistryClient
-	Workers             WorkerInvoker
-	Dispatcher          *Dispatcher
-	BlobStore           blob.Store
-	BlobSigningKey      []byte
-	BlobPresignTTL      time.Duration
-	Decisions           DecisionStore
-	Clock               func() time.Time
-	RegisterInternal    func(common.Service) error
-	RelayBus            RelaySubscriber
-	ActorHost           *ActorHostConfig
+	PublicAddr             string
+	InternalAddr           string
+	APIToken               string
+	AuthPrincipals         []AuthPrincipal
+	AppAPIToken            string
+	AppAPITokenProvider    func() string
+	DevMode                bool
+	Tasks                  TaskClient
+	DepGate                DepGateClient
+	Registry               RegistryClient
+	Workers                WorkerInvoker
+	Dispatcher             *Dispatcher
+	BlobStore              blob.Store
+	BlobLegacyReadPrefixes map[string][]string
+	BlobSigningKey         []byte
+	BlobPresignTTL         time.Duration
+	Decisions              DecisionStore
+	Clock                  func() time.Time
+	RegisterInternal       func(common.Service) error
+	RelayBus               RelaySubscriber
+	ActorHost              *ActorHostConfig
 	// WorkerEventsTopic overrides the PubSub topic worker lifecycle events are
 	// published to. Blank falls back to ActorHost.WorkerEventsTopic and then to
 	// registry.DefaultWorkerEventsTopic.
@@ -476,6 +477,9 @@ func (s *Server) authenticateBearer(r *http.Request) (*AuthPrincipal, bool) {
 	}
 	return s.auth.authenticateRequest(r)
 }
+
+// BlobGrantSigner returns the signer used for blob grants.
+func (s *Server) BlobGrantSigner() *blob.GrantSigner { return nil }
 
 // PublicHandler returns the public HTTP/WebSocket router.
 func (s *Server) PublicHandler() http.Handler { return s.publicRouter }
