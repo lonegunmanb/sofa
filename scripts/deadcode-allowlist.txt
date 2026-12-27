@@ -140,7 +140,6 @@ internal/worker/runner/daemon_clients.go stubRegistryClient.Heartbeat # legacy/t
 internal/worker/runner/daemon_clients.go stubRegistryClient.ListProcesses # legacy/test registry and publisher seam retained for worker runner tests
 internal/worker/runner/daemon_clients.go stubRegistryClient.RegisterProcess # legacy/test registry and publisher seam retained for worker runner tests
 internal/worker/runner/daemon_clients.go stubRegistryClient.ReleaseSlot # legacy/test registry and publisher seam retained for worker runner tests
-internal/worker/runner/daemon_sidecar_types.go NewSidecarError # Stage-2 sofa runtime/API surface retained for tests and embedded callers
 internal/worker/runner/executor_control.go NewScrubbingNodeControlPlane # Stage-2 sofa runtime/API surface retained for tests and embedded callers
 internal/worker/runner/executor_control.go scrubbingNodeControlPlane.MarkCheckpointGatekeeperVerified # forwards optional gatekeeper marker through the redaction wrapper via runtime interface assertion
 internal/worker/runner/executor_control.go scrubbingNodeControlPlane.PostBoardMessage # Stage-2 sofa runtime/API surface retained for tests and embedded callers

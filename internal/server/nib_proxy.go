@@ -37,6 +37,12 @@ type NibClient interface {
 	GetTask(ctx context.Context, taskID string, generation uint64) (*task.GetTaskResp, error)
 }
 
+// NibInteractClient is the optional side-channel extension to NibClient.
+type NibInteractClient interface {
+	InteractTask(ctx context.Context, taskID string, req *nibclient.InteractTaskRequest) (*nibclient.InteractTaskResponse, error)
+	InteractTaskStream(ctx context.Context, taskID string, req *nibclient.InteractTaskRequest, onEvent func(nibclient.InteractEvent) error) error
+}
+
 // NewNibClient builds the standard nib HTTP client used by both the embedded
 // --dev work plane and an external --nib-endpoint cluster.
 func NewNibClient(baseURL, token string) NibClient {
@@ -259,6 +265,45 @@ func (p *nibProxy) invalidateTask(taskID string) {
 	if p != nil && p.tasks != nil {
 		p.tasks.InvalidateTask(taskID)
 	}
+}
+
+func (p *nibProxy) supportsInteract() bool {
+	if p == nil || p.client == nil {
+		return false
+	}
+	_, ok := p.client.(NibInteractClient)
+	return ok
+}
+
+func (p *nibProxy) interactTask(
+	ctx context.Context,
+	taskID string,
+	req *nibclient.InteractTaskRequest,
+) (*nibclient.InteractTaskResponse, error) {
+	if p == nil || p.client == nil {
+		return nil, errors.New("nib client is not configured")
+	}
+	client, ok := p.client.(NibInteractClient)
+	if !ok {
+		return nil, errors.New("nib client does not support interact")
+	}
+	return client.InteractTask(ctx, taskID, req)
+}
+
+func (p *nibProxy) interactTaskStream(
+	ctx context.Context,
+	taskID string,
+	req *nibclient.InteractTaskRequest,
+	onEvent func(nibclient.InteractEvent) error,
+) error {
+	if p == nil || p.client == nil {
+		return errors.New("nib client is not configured")
+	}
+	client, ok := p.client.(NibInteractClient)
+	if !ok {
+		return errors.New("nib client does not support interact")
+	}
+	return client.InteractTaskStream(ctx, taskID, req, onEvent)
 }
 
 // nibTaskStatusToNodeStatus projects nib's closed task lifecycle onto the legacy node status
