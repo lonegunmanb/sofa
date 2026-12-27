@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
-	corespec "github.com/lonegunmanb/sofa/nib/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -125,14 +124,16 @@ func qc283aRunOneShotGatekeeper(t *testing.T, root string, command []string) ([]
 	t.Helper()
 	runner := &qc283aCommandRunner{}
 	engine := NewPodmanEngine(PodmanEngineOptions{Runner: runner})
-	failure, err := engine.RunGatekeepers(context.Background(), GatekeeperRunSpec{
+	failure, err := engine.RunCommands(context.Background(), CommandBatchSpec{
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:3.20", Network: "bridge"},
+		Commands:         []CommandSpec{{Name: "qc-283a", Command: command, Timeout: "3s"}},
 		HostOS:           "linux",
 		HostWorkspaceDir: filepath.Join(root, "workspace"),
 		ImportsDir:       filepath.Join(root, "imports"),
 		ArtifactsDir:     filepath.Join(root, "artifacts"),
 		BundleDir:        filepath.Join(root, "bundle"),
-	}, []corespec.GatekeeperConfig{{Name: "qc-283a", Command: command, Timeout: "3s"}})
+		ContainerRoot:    "/.sofa",
+	})
 	require.NoError(t, err)
 	require.Nil(t, failure)
 	for _, args := range runner.runs {
@@ -140,7 +141,7 @@ func qc283aRunOneShotGatekeeper(t *testing.T, root string, command []string) ([]
 			return qc283aGatekeeperArgv(t, args, "alpine:3.20"), qc283aParseRunMounts(t, args)
 		}
 	}
-	t.Fatal("RunGatekeepers did not invoke a one-shot container")
+	t.Fatal("RunCommands did not invoke a one-shot container")
 	return nil, nil
 }
 
@@ -196,13 +197,16 @@ func qc283aRunSharedGatekeeper(t *testing.T, ws, bundle string, command []string
 	t.Helper()
 	runner := &qc283aCommandRunner{}
 	engine := NewPodmanEngine(PodmanEngineOptions{Runner: runner})
-	failure, err := engine.RunGatekeepers(context.Background(), GatekeeperRunSpec{
-		Sandbox:               sandboxspec.SandboxConfig{Runtime: "podman", Image: "nonroot:1", Network: "bridge"},
-		HostOS:                "linux",
-		HostWorkspaceDir:      ws,
-		ExistingContainerName: "shared-node",
-		BundleDir:             bundle,
-	}, []corespec.GatekeeperConfig{{Name: "shared", Command: command, Timeout: "3s"}})
+	failure, err := engine.RunCommands(context.Background(), CommandBatchSpec{
+		Sandbox:             sandboxspec.SandboxConfig{Runtime: "podman", Image: "nonroot:1", Network: "bridge"},
+		Commands:            []CommandSpec{{Name: "shared", Command: command, Timeout: "3s"}},
+		HostOS:              "linux",
+		HostWorkspaceDir:    ws,
+		ContainerName:       "shared-node",
+		ContainerRoot:       "/.sofa",
+		ContainerBundleRoot: ContainerROBundleDir,
+		BundleDir:           bundle,
+	})
 	require.NoError(t, err)
 	require.Nil(t, failure)
 	for _, args := range runner.runs {
@@ -211,7 +215,7 @@ func qc283aRunSharedGatekeeper(t *testing.T, ws, bundle string, command []string
 			return args[len(args)-len(command):]
 		}
 	}
-	t.Fatal("shared RunGatekeepers did not invoke exec")
+	t.Fatal("shared RunCommands did not invoke exec")
 	return nil
 }
 
@@ -250,6 +254,60 @@ func TestQC283ASharedGatekeeperUsesCanonicalROBundle(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(ws, "config"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(ws, "config", "check.sh"), []byte("workspace\n"), 0o644))
 	assert.Equal(t, []string{"sh", "config/check.sh"}, qc283aRunSharedGatekeeper(t, ws, bundle, []string{"sh", "config/check.sh"}))
+}
+
+func TestQC283ASharedCommandsUseCanonicalDualRootTargets(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	ws := filepath.Join(root, "ws")
+	ro := filepath.Join(root, "ro")
+	rw := filepath.Join(root, "rw")
+	bundle := filepath.Join(ro, "bundle")
+	imports := filepath.Join(ro, "imports")
+	artifacts := filepath.Join(rw, "artifacts")
+	for _, dir := range []string{ws, filepath.Join(bundle, "config"), imports, artifacts} {
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+	}
+	for _, path := range []string{
+		filepath.Join(bundle, "config", "check.sh"),
+		filepath.Join(imports, "check.sh"),
+		filepath.Join(artifacts, "result.json"),
+	} {
+		require.NoError(t, os.WriteFile(path, []byte("staged\n"), 0o644))
+	}
+
+	command := []string{
+		"sh",
+		"/.sofa/bundle/config/check.sh",
+		"/.sofa/imports/check.sh",
+		"/.sofa/artifacts/result.json",
+	}
+	runner := &qc283aCommandRunner{}
+	engine := NewPodmanEngine(PodmanEngineOptions{Runner: runner})
+	failure, err := engine.RunCommands(context.Background(), CommandBatchSpec{
+		Sandbox:             sandboxspec.SandboxConfig{Runtime: "podman", Image: "nonroot:1", Network: "bridge"},
+		Commands:            []CommandSpec{{Name: "shared", Command: command, Timeout: "3s"}},
+		HostOS:              "linux",
+		HostWorkspaceDir:    ws,
+		ContainerName:       "shared-node",
+		ContainerRoot:       "/.sofa",
+		ContainerBundleRoot: ContainerROBundleDir,
+		BundleDir:           bundle,
+		ImportsDir:          imports,
+		ArtifactsDir:        artifacts,
+	})
+	require.NoError(t, err)
+	require.Nil(t, failure)
+	require.Len(t, runner.runs, 1)
+	args := runner.runs[0]
+	require.Equal(t, "exec", args[0])
+	require.GreaterOrEqual(t, len(args), len(command))
+	assert.Equal(t, []string{
+		"sh",
+		ContainerROBundleDir + "/config/check.sh",
+		ContainerROImportsDir + "/check.sh",
+		ContainerRWArtifactsDir + "/result.json",
+	}, args[len(args)-len(command):])
 }
 
 func qc283aDescriptorMounts(descriptors []sandboxspec.MountDescriptor) []qc283aMount {

@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -161,12 +160,12 @@ func TestRunGatekeeperIgnoresWorkImageStore(t *testing.T) {
 	runner := &nestingToggleRunner{}
 	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
 
-	failure, err := engine.RunGatekeepers(context.Background(), runtime.GatekeeperRunSpec{
+	failure, err := runCommands(engine, context.Background(), runtime.CommandBatchSpec{
 		Sandbox:              cfg,
 		HostWorkspaceDir:     ws,
 		HostOS:               "linux",
 		NestingStorageVolume: "sofa-store-work",
-	}, []workerspec.GatekeeperConfig{{
+	}, []runtime.CommandSpec{{
 		Name:           "unit",
 		Command:        []string{"sh", "-c", "true"},
 		Timeout:        "30s",
@@ -266,11 +265,11 @@ func TestRunGatekeepersReportsCleanupFailure(t *testing.T) {
 	runner.setFailures(true, true, true)
 	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
 
-	_, err := engine.RunGatekeepers(context.Background(), runtime.GatekeeperRunSpec{
+	_, err := runCommands(engine, context.Background(), runtime.CommandBatchSpec{
 		Sandbox:          cfg,
 		HostWorkspaceDir: ws,
 		HostOS:           "linux",
-	}, []workerspec.GatekeeperConfig{{
+	}, []runtime.CommandSpec{{
 		Name:           "unit",
 		Command:        []string{"sh", "-c", "true"},
 		Timeout:        "30s",

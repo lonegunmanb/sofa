@@ -227,7 +227,7 @@ type runState struct {
 	resultJSON        json.RawMessage
 	reworkPrompt      string
 	stripRepairHints  bool
-	gatekeeperResults []sandboxruntime.GatekeeperRunResult
+	gatekeeperResults []GatekeeperRunResult
 	// gatekeeperVerifiedTree is the Git tree object SHA of the exact trusted worktree the last
 	// passing gatekeeper run tested. Empty means no proven tree hashes; markers are never written.
 	gatekeeperVerifiedTree string

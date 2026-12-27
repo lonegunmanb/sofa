@@ -26,7 +26,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
@@ -138,7 +137,7 @@ func (e *itSandboxEngine) Exec(_ context.Context, _, _ string, _ []string, _ map
 	return sandboxruntime.ExecResult{}, nil
 }
 
-func (e *itSandboxEngine) RunGatekeepers(_ context.Context, _ sandboxruntime.GatekeeperRunSpec, _ []workerspec.GatekeeperConfig) (*sandboxruntime.GatekeeperFailure, error) {
+func (e *itSandboxEngine) RunCommands(_ context.Context, _ sandboxruntime.CommandBatchSpec) (*sandboxruntime.CommandFailure, error) {
 	return nil, nil
 }
 

@@ -368,6 +368,7 @@ nib/sandbox/runtime/devices.go ApplyHostDeviceVisibility # nib substrate API/hel
 nib/sandbox/runtime/devices.go HostDeviceVisibilityEnv # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/sandbox/runtime/devices.go NormalizeAllocatedDevices # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/sandbox/runtime/spec.go ContainerHarnessSlotDir # Stage-16 dual-root deduplicated harness slot path helper wired by slices 274-276 and covered by runtime tests
+nib/sandbox/runtime/spec.go RelocateContainerCommandArgs # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/sandbox/runtime/test_seams.go IsolatedNestingBackingImagePath # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/sandbox/runtime/test_seams.go NodeContainerBlockingScriptBody # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/sandbox/runtime/test_seams.go NodeReapScript # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products

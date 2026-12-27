@@ -14,7 +14,6 @@ import (
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
-	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
@@ -121,14 +120,14 @@ func TestWorkerRunnerReworkPromptCarriesRecentDiariesAndQCStaysExempt(t *testing
 		qcPrompt    string
 		qcSysPrompt string
 	)
-	gatekeeperFailure := &sandboxruntime.GatekeeperFailure{
+	gatekeeperFailure := &runner.GatekeeperFailure{
 		Name:             "unit",
 		Command:          []string{"go", "test", "./..."},
 		ExitCode:         1,
 		ExpectedExitCode: 0,
 		Stderr:           "FAIL: TestRecentDiary",
 	}
-	engine := &mockSandboxEngine{failures: []*sandboxruntime.GatekeeperFailure{gatekeeperFailure, nil}}
+	engine := &mockSandboxEngine{failures: []*runner.GatekeeperFailure{gatekeeperFailure, nil}}
 	launcher := &scriptedSessionLauncher{
 		openers: []func(string, runner.SessionLaunchRequest) harnessruntime.Opener{
 			func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {

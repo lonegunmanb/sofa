@@ -16,6 +16,7 @@ import (
 
 	"github.com/hashicorp/go-hclog"
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
+	"github.com/lonegunmanb/sofa/internal/sandbox"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
@@ -235,7 +236,7 @@ func TestHostSessionLauncherForwardsPluginStderrAndLogger(t *testing.T) {
 
 	launcher := &HostSessionLauncher{
 		BaseEnv: func() []string {
-			return append(sandboxruntime.SanitizeHostBaseEnv(os.Environ()), stderrHelperEnv+"=1")
+			return append(sandbox.SanitizeSofaHostBaseEnv(os.Environ()), stderrHelperEnv+"=1")
 		},
 		StartTimeout: 20 * time.Second,
 	}

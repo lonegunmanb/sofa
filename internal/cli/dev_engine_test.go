@@ -10,7 +10,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 )
 
@@ -33,13 +32,14 @@ func TestDevSandboxEngineRoutesHostGatekeepersWithoutPodman(t *testing.T) {
 	workspaceDir := t.TempDir()
 	require.NoError(t, os.WriteFile(workspaceDir+"/README.md", []byte("x"), 0o644))
 
-	failure, err := engine.RunGatekeepers(ctx, sandboxruntime.GatekeeperRunSpec{
+	failure, err := engine.RunCommands(ctx, sandboxruntime.CommandBatchSpec{
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"},
 		HostWorkspaceDir: workspaceDir,
 		ImportsDir:       workspaceDir + "/.sofa/imports",
 		ArtifactsDir:     workspaceDir + "/.sofa/artifacts",
 		HostOS:           goruntime.GOOS,
-	}, []workerspec.GatekeeperConfig{{Name: "host", Command: []string{"git", "--version"}, WorkingDir: ".", Timeout: "60s"}})
+		Commands:         []sandboxruntime.CommandSpec{{Name: "host", Command: []string{"git", "--version"}, WorkingDir: ".", Timeout: "60s"}},
+	})
 	require.NoError(t, err, "host gatekeepers must not require a container runtime")
 	assert.Nil(t, failure)
 }
@@ -62,9 +62,10 @@ func TestDevSandboxEngineKeepsContainerGatekeepersOnPodman(t *testing.T) {
 		RuntimeBin: "podman-definitely-not-installed",
 	}))
 
-	_, err := engine.RunGatekeepers(ctx, sandboxruntime.GatekeeperRunSpec{
+	_, err := engine.RunCommands(ctx, sandboxruntime.CommandBatchSpec{
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest"},
 		HostWorkspaceDir: t.TempDir(),
-	}, []workerspec.GatekeeperConfig{{Name: "container", Command: []string{"true"}, WorkingDir: ".", Timeout: "60s"}})
+		Commands:         []sandboxruntime.CommandSpec{{Name: "container", Command: []string{"true"}, WorkingDir: ".", Timeout: "60s"}},
+	})
 	require.Error(t, err, "container gatekeepers must still go through podman")
 }

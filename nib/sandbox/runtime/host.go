@@ -17,16 +17,14 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/nib/model"
-	corespec "github.com/lonegunmanb/sofa/nib/spec"
 )
 
 // hostEnvStripKeys are the exact, case-insensitive environment keys removed before launching a
-// host subprocess (harness plugin, gatekeeper, or tool). They either carry sofa credentials,
+// host subprocess (harness plugin, command, or tool). They either carry control-plane credentials,
 // select plugin binaries, or redirect git away from the workspace repository.
 var hostEnvStripKeys = map[string]struct{}{
 	"APP_API_TOKEN":       {},
-	"SOFA_API_TOKEN":      {},
-	"SOFA_HARNESS_PLUGIN": {},
+	"NIB_API_TOKEN":       {},
 	"NIB_HARNESS_PLUGIN":  {},
 	"GIT_DIR":             {},
 	"GIT_WORK_TREE":       {},
@@ -34,14 +32,39 @@ var hostEnvStripKeys = map[string]struct{}{
 	"GIT_TERMINAL_PROMPT": {},
 }
 
-// SanitizeHostBaseEnv returns environ minus sofa/git control tokens, preserving order and values.
+// hostEnvStripPrefixes are reserved environment prefixes removed before launching a host subprocess.
+var hostEnvStripPrefixes = []string{"NIB_TOOL_", "PLUGIN_"}
+
+// SanitizeHostBaseEnv returns environ minus control-plane and git tokens, preserving order and
+// values.
 // Keys are compared case-insensitively because Windows environment variables are case-insensitive.
 // PATH, SYSTEMROOT, USERPROFILE, and HOME are never removed. Entries without "=" are preserved.
 func SanitizeHostBaseEnv(environ []string) []string {
+	return SanitizeHostBaseEnvWithPolicy(environ, nil, nil)
+}
+
+// SanitizeHostBaseEnvWithPolicy returns environ minus the default control-plane/git tokens plus
+// any caller-supplied extra keys and prefixes. Extra keys and prefixes are compared
+// case-insensitively and never remove PATH, SYSTEMROOT, USERPROFILE, or HOME.
+func SanitizeHostBaseEnvWithPolicy(environ, extraKeys, extraPrefixes []string) []string {
+	extraKeySet := make(map[string]struct{}, len(extraKeys))
+	for _, key := range extraKeys {
+		upper := strings.ToUpper(strings.TrimSpace(key))
+		if upper != "" {
+			extraKeySet[upper] = struct{}{}
+		}
+	}
+	extraPrefixesUpper := make([]string, 0, len(extraPrefixes))
+	for _, prefix := range extraPrefixes {
+		upper := strings.ToUpper(prefix)
+		if upper != "" {
+			extraPrefixesUpper = append(extraPrefixesUpper, upper)
+		}
+	}
 	out := make([]string, 0, len(environ))
 	for _, entry := range environ {
 		key, _, hasValue := strings.Cut(entry, "=")
-		if hasValue && shouldStripHostEnvKey(key) {
+		if hasValue && shouldStripHostEnvKey(key, extraKeySet, extraPrefixesUpper) {
 			continue
 		}
 		out = append(out, entry)
@@ -49,20 +72,28 @@ func SanitizeHostBaseEnv(environ []string) []string {
 	return out
 }
 
-func shouldStripHostEnvKey(key string) bool {
+func shouldStripHostEnvKey(key string, extraKeys map[string]struct{}, extraPrefixes []string) bool {
 	upper := strings.ToUpper(key)
 	if _, found := hostEnvStripKeys[upper]; found {
 		return true
 	}
-	// SOFA_TOOL_* is a reserved namespace: a workflow-declared variable must never be able to
-	// forge the out-of-band result path.
-	if strings.HasPrefix(upper, "SOFA_TOOL_") {
+	if _, found := extraKeys[upper]; found {
 		return true
 	}
-	return strings.HasPrefix(upper, "PLUGIN_")
+	for _, prefix := range hostEnvStripPrefixes {
+		if strings.HasPrefix(upper, prefix) {
+			return true
+		}
+	}
+	for _, prefix := range extraPrefixes {
+		if strings.HasPrefix(upper, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
-// ResolveHostWorkingDir resolves a gatekeeper/tool working_dir under hostWorkspaceDir. Absolute
+// ResolveHostWorkingDir resolves a command/tool working_dir under hostWorkspaceDir. Absolute
 // paths, drive prefixes, backslash separators, and ".." escapes are rejected. An empty value maps
 // to the workspace root.
 func ResolveHostWorkingDir(hostWorkspaceDir, relOrAbs string) (string, error) {
@@ -95,15 +126,20 @@ func ResolveHostWorkingDir(hostWorkspaceDir, relOrAbs string) (string, error) {
 
 // HostEngineOptions configures a HostEngine.
 type HostEngineOptions struct {
-	GitAdapter     GitAdapter
-	BaseEnv        func() []string
-	DefaultTimeout time.Duration
+	GitAdapter            GitAdapter
+	BaseEnv               func() []string
+	DefaultTimeout        time.Duration
+	ExtraStripEnvKeys     []string
+	ExtraStripEnvPrefixes []string
 }
 
 // HostEngine implements Engine by running commands directly on the host without a container.
 type HostEngine struct {
 	GitAdapter GitAdapter
 	BaseEnv    func() []string
+	// extraStripEnvKeys/extraStripEnvPrefixes extend the default host environment strip policy.
+	extraStripEnvKeys     []string
+	extraStripEnvPrefixes []string
 	// allocatedDevices/deviceScoped carry the lease this engine executes under (see
 	// WithAllocatedDevices). They stay unexported so a scoped engine is only ever produced through
 	// the builder, which keeps value clones made by callers scoped too.
@@ -123,6 +159,8 @@ func (e *HostEngine) WithAllocatedDevices(devices []model.AllocatedDevice) *Host
 	}
 	clone := *e
 	clone.allocatedDevices = append([]model.AllocatedDevice(nil), devices...)
+	clone.extraStripEnvKeys = append([]string(nil), e.extraStripEnvKeys...)
+	clone.extraStripEnvPrefixes = append([]string(nil), e.extraStripEnvPrefixes...)
 	clone.deviceScoped = true
 	return &clone
 }
@@ -138,9 +176,11 @@ func NewHostEngine(opts HostEngineOptions) *HostEngine {
 		baseEnv = os.Environ
 	}
 	return &HostEngine{
-		GitAdapter:     ga,
-		BaseEnv:        baseEnv,
-		DefaultTimeout: opts.DefaultTimeout,
+		GitAdapter:            ga,
+		BaseEnv:               baseEnv,
+		extraStripEnvKeys:     append([]string(nil), opts.ExtraStripEnvKeys...),
+		extraStripEnvPrefixes: append([]string(nil), opts.ExtraStripEnvPrefixes...),
+		DefaultTimeout:        opts.DefaultTimeout,
 	}
 }
 
@@ -158,6 +198,13 @@ func (e *HostEngine) baseEnv() []string {
 		return e.BaseEnv()
 	}
 	return os.Environ()
+}
+
+func (e *HostEngine) sanitizeBaseEnv(environ []string) []string {
+	if e == nil {
+		return SanitizeHostBaseEnv(environ)
+	}
+	return SanitizeHostBaseEnvWithPolicy(environ, e.extraStripEnvKeys, e.extraStripEnvPrefixes)
 }
 
 func (e *HostEngine) defaultTimeout() time.Duration {
@@ -219,7 +266,7 @@ func (e *HostEngine) ExecStream(ctx context.Context, containerName, workDir stri
 
 	cmd := exec.CommandContext(runCtx, command[0], command[1:]...) //nolint:gosec // G204: host runtime intentionally executes the workflow-declared command argv
 	cmd.Dir = dir
-	cmd.Env = mergeHostEnv(mergeHostEnv(SanitizeHostBaseEnv(e.baseEnv()), env), e.deviceEnv())
+	cmd.Env = mergeHostEnv(mergeHostEnv(e.sanitizeBaseEnv(e.baseEnv()), env), e.deviceEnv())
 	cmd.WaitDelay = 2 * time.Second
 	if stdin != nil {
 		cmd.Stdin = stdin
@@ -343,9 +390,9 @@ func (e *HostEngine) deviceEnv() map[string]string {
 	return HostDeviceEnv(e.allocatedDevices, goruntime.GOOS)
 }
 
-// RunGatekeepers sequentially executes each gatekeeper directly on the host. Semantics mirror
-// PodmanEngine.RunGatekeepers: per-gatekeeper timeout and ExpectExitCode, and for
-// RequireCleanTree a pre/post snapshot that rejects and restores any introduced workspace change.
+// RunCommands sequentially executes each command directly on the host. Semantics mirror
+// PodmanEngine.RunCommands: per-command timeout and ExpectExitCode, and for
+// RequireCleanWorktree a pre/post snapshot that rejects and restores any introduced workspace change.
 // StartManagedContainer always fails on the host engine: a shared long-lived managed container is
 // a container-runtime concept, so a host worker must never silently pretend one exists.
 func (e *HostEngine) StartManagedContainer(ctx context.Context, spec ManagedContainerSpec) (ManagedContainerHandle, error) {
@@ -368,24 +415,27 @@ func (e *HostEngine) StopManagedContainer(ctx context.Context, containerName str
 	return nil
 }
 
-func (e *HostEngine) RunGatekeepers(ctx context.Context, spec GatekeeperRunSpec, gatekeepers []corespec.GatekeeperConfig) (*GatekeeperFailure, error) {
+func (e *HostEngine) RunCommands(ctx context.Context, spec CommandBatchSpec) (*CommandFailure, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if len(gatekeepers) == 0 {
+	if len(spec.Commands) == 0 {
 		return nil, nil
 	}
 	if err := spec.Sandbox.Validate(); err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(spec.HostWorkspaceDir) == "" {
-		return nil, errors.New("gatekeeper host workspace directory is required")
+		return nil, errors.New("command host workspace directory is required")
+	}
+	if _, err := ResolveCommandContainerPrefix(spec.ContainerPrefix); err != nil {
+		return nil, err
 	}
 
 	ga := e.gitAdapter()
-	baseEnv := WithHostDeviceEnv(SanitizeHostBaseEnv(e.baseEnv()), spec.AllocatedDevices, goruntime.GOOS)
-	for _, gk := range gatekeepers {
-		failure, err := e.runHostGatekeeper(ctx, spec, gk, ga, baseEnv)
+	baseEnv := WithHostDeviceEnv(e.sanitizeBaseEnv(e.baseEnv()), spec.AllocatedDevices, goruntime.GOOS)
+	for _, command := range spec.Commands {
+		failure, err := e.runHostCommandSpec(ctx, spec, command, ga, baseEnv)
 		if err != nil || failure != nil {
 			return failure, err
 		}
@@ -394,55 +444,55 @@ func (e *HostEngine) RunGatekeepers(ctx context.Context, spec GatekeeperRunSpec,
 	return nil, nil
 }
 
-func (e *HostEngine) runHostGatekeeper(
+func (e *HostEngine) runHostCommandSpec(
 	ctx context.Context,
-	spec GatekeeperRunSpec,
-	gk corespec.GatekeeperConfig,
+	spec CommandBatchSpec,
+	command CommandSpec,
 	ga GitAdapter,
 	baseEnv []string,
-) (*GatekeeperFailure, error) {
-	timeout, workDir, cmd, err := validateHostGatekeeper(spec, gk)
+) (*CommandFailure, error) {
+	timeout, workDir, cmd, err := validateHostCommand(spec, command)
 	if err != nil {
 		return nil, err
 	}
-	snap, err := captureHostGatekeeperSnapshot(ctx, ga, spec, gk)
+	snap, err := captureHostCommandSnapshot(ctx, ga, spec, command)
 	if err != nil {
 		return nil, err
 	}
 
-	gkCtx, cancel := context.WithTimeout(ctx, timeout)
-	stdout, stderr, exitCode, runErr := runHostCommand(gkCtx, workDir, cmd, baseEnv)
-	timedOut := errors.Is(gkCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+	commandCtx, cancel := context.WithTimeout(ctx, timeout)
+	stdout, stderr, exitCode, runErr := runHostCommand(commandCtx, workDir, cmd, baseEnv)
+	timedOut := errors.Is(commandCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 	cancel()
 	if ctx.Err() != nil {
-		discardHostGatekeeperSnapshot(context.Background(), snap, ga)
+		discardHostCommandSnapshot(context.Background(), snap, ga)
 		return nil, ctx.Err()
 	}
 	if isNonExitCommandFailure(runErr, timedOut, exitCode) {
-		discardHostGatekeeperSnapshot(ctx, snap, ga)
-		return nil, fmt.Errorf("run gatekeeper %q: %w", gk.Name, runErr)
+		discardHostCommandSnapshot(ctx, snap, ga)
+		return nil, fmt.Errorf("run command %q: %w", command.Name, runErr)
 	}
 
-	dirtyFiles, err := reconcileHostGatekeeperSnapshot(ctx, snap, ga)
+	dirtyFiles, err := reconcileHostCommandSnapshot(ctx, snap, ga)
 	if err != nil {
-		return nil, fmt.Errorf("verify/restore clean worktree after gatekeeper %q: %w", gk.Name, err)
+		return nil, fmt.Errorf("verify/restore clean worktree after command %q: %w", command.Name, err)
 	}
-	return hostGatekeeperOutcome(spec, gk, cmd, stdout, stderr, exitCode, timedOut, dirtyFiles), nil
+	return hostCommandOutcome(spec, command, cmd, stdout, stderr, exitCode, timedOut, dirtyFiles), nil
 }
 
-func validateHostGatekeeper(spec GatekeeperRunSpec, gk corespec.GatekeeperConfig) (time.Duration, string, []string, error) {
-	if len(gk.Command) == 0 || strings.TrimSpace(gk.Command[0]) == "" {
-		return 0, "", nil, fmt.Errorf("gatekeeper %q command must not be empty", gk.Name)
+func validateHostCommand(spec CommandBatchSpec, command CommandSpec) (time.Duration, string, []string, error) {
+	if len(command.Command) == 0 || strings.TrimSpace(command.Command[0]) == "" {
+		return 0, "", nil, fmt.Errorf("command %q command must not be empty", command.Name)
 	}
-	timeout, err := time.ParseDuration(gk.Timeout)
+	timeout, err := time.ParseDuration(command.Timeout)
 	if err != nil || timeout <= 0 {
-		return 0, "", nil, fmt.Errorf("gatekeeper %q timeout %q must be a positive duration", gk.Name, gk.Timeout)
+		return 0, "", nil, fmt.Errorf("command %q timeout %q must be a positive duration", command.Name, command.Timeout)
 	}
-	workDir, err := ResolveHostWorkingDir(spec.HostWorkspaceDir, gk.WorkingDir)
+	workDir, err := ResolveHostWorkingDir(spec.HostWorkspaceDir, command.WorkingDir)
 	if err != nil {
-		return 0, "", nil, fmt.Errorf("gatekeeper %q working_dir: %w", gk.Name, err)
+		return 0, "", nil, fmt.Errorf("command %q working_dir: %w", command.Name, err)
 	}
-	cmd := RelocateContainerCommandArgsForHost(gk.Command, ContainerCommandDirs{
+	cmd := RelocateContainerCommandArgsForHost(command.Command, ContainerCommandDirs{
 		BundleDir:    spec.BundleDir,
 		ImportsDir:   spec.ImportsDir,
 		ArtifactsDir: spec.ArtifactsDir,
@@ -450,21 +500,21 @@ func validateHostGatekeeper(spec GatekeeperRunSpec, gk corespec.GatekeeperConfig
 	return timeout, workDir, cmd, nil
 }
 
-func captureHostGatekeeperSnapshot(
+func captureHostCommandSnapshot(
 	ctx context.Context,
 	ga GitAdapter,
-	spec GatekeeperRunSpec,
-	gk corespec.GatekeeperConfig,
+	spec CommandBatchSpec,
+	command CommandSpec,
 ) (*workspaceSnapshot, error) {
-	if !gk.RequireCleanTree {
+	if !command.RequireCleanWorktree {
 		return nil, nil
 	}
 	if ga == nil {
-		return nil, fmt.Errorf("gatekeeper %q requires a git adapter for require_clean_worktree", gk.Name)
+		return nil, fmt.Errorf("command %q requires a git adapter for require_clean_worktree", command.Name)
 	}
 	snap, err := captureWorkspaceSnapshot(ctx, ga, spec.HostWorkspaceDir)
 	if err != nil {
-		return nil, fmt.Errorf("snapshot pre-gatekeeper workspace for %q: %w", gk.Name, err)
+		return nil, fmt.Errorf("snapshot pre-command workspace for %q: %w", command.Name, err)
 	}
 	return snap, nil
 }
@@ -477,7 +527,7 @@ func isNonExitCommandFailure(runErr error, timedOut bool, exitCode int) bool {
 	return !errors.As(runErr, &exitErr) && exitCode < 0
 }
 
-func discardHostGatekeeperSnapshot(ctx context.Context, snap *workspaceSnapshot, ga GitAdapter) {
+func discardHostCommandSnapshot(ctx context.Context, snap *workspaceSnapshot, ga GitAdapter) {
 	if snap == nil {
 		return
 	}
@@ -485,7 +535,7 @@ func discardHostGatekeeperSnapshot(ctx context.Context, snap *workspaceSnapshot,
 	snap.cleanup()
 }
 
-func reconcileHostGatekeeperSnapshot(ctx context.Context, snap *workspaceSnapshot, ga GitAdapter) ([]string, error) {
+func reconcileHostCommandSnapshot(ctx context.Context, snap *workspaceSnapshot, ga GitAdapter) ([]string, error) {
 	if snap == nil {
 		return nil, nil
 	}
@@ -494,43 +544,43 @@ func reconcileHostGatekeeperSnapshot(ctx context.Context, snap *workspaceSnapsho
 	return dirtyFiles, err
 }
 
-func hostGatekeeperOutcome(
-	spec GatekeeperRunSpec,
-	gk corespec.GatekeeperConfig,
+func hostCommandOutcome(
+	spec CommandBatchSpec,
+	command CommandSpec,
 	cmd []string,
 	stdout, stderr string,
 	exitCode int,
 	timedOut bool,
 	dirtyFiles []string,
-) *GatekeeperFailure {
-	if timedOut || exitCode != gk.ExpectExitCode {
-		return newGatekeeperFailure(GatekeeperFailure{
-			Name:             gk.Name,
-			Command:          slices.Clone(cmd),
-			ExitCode:         exitCode,
-			ExpectedExitCode: gk.ExpectExitCode,
-			TimedOut:         timedOut,
-			DirtyFiles:       dirtyFiles,
-			Stdout:           stdout,
-			Stderr:           stderr,
+) *CommandFailure {
+	if timedOut || exitCode != command.ExpectExitCode {
+		return newCommandFailure(CommandFailure{
+			CommandName: command.Name,
+			Command:     slices.Clone(cmd),
+			ExitCode:    exitCode,
+			Expected:    command.ExpectExitCode,
+			TimedOut:    timedOut,
+			DirtyPaths:  dirtyFiles,
+			Stdout:      stdout,
+			Stderr:      stderr,
 		})
 	}
-	if gatekeeperGoTestMatchedZeroTests(gk, stdout, stderr) {
-		return newGoTestRunZeroMatchFailure(gk, cmd, exitCode, stdout, stderr, dirtyFiles)
+	if commandGoTestMatchedZeroTests(command, stdout, stderr) {
+		return newGoTestRunZeroMatchFailure(command, cmd, exitCode, stdout, stderr, dirtyFiles)
 	}
 	if len(dirtyFiles) > 0 {
-		return newGatekeeperFailure(GatekeeperFailure{
-			Name:             gk.Name,
-			Command:          slices.Clone(cmd),
-			ExitCode:         exitCode,
-			ExpectedExitCode: gk.ExpectExitCode,
-			TimedOut:         timedOut,
-			DirtyFiles:       dirtyFiles,
-			Stdout:           stdout,
-			Stderr:           stderr,
+		return newCommandFailure(CommandFailure{
+			CommandName: command.Name,
+			Command:     slices.Clone(cmd),
+			ExitCode:    exitCode,
+			Expected:    command.ExpectExitCode,
+			TimedOut:    timedOut,
+			DirtyPaths:  dirtyFiles,
+			Stdout:      stdout,
+			Stderr:      stderr,
 		})
 	}
-	appendGatekeeperResult(spec, gk.Name, exitCode, stdout, stderr)
+	appendCommandResult(spec, command.Name, exitCode, stdout, stderr)
 	return nil
 }
 

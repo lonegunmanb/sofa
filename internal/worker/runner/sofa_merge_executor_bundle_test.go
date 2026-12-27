@@ -15,7 +15,6 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/plan"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/model"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
@@ -28,19 +27,18 @@ type bundleInspectSandboxEngine struct {
 	calls           int
 }
 
-func (e *bundleInspectSandboxEngine) RunGatekeepers(
+func (e *bundleInspectSandboxEngine) RunCommands(
 	ctx context.Context,
-	spec sandboxruntime.GatekeeperRunSpec,
-	gatekeepers []workerspec.GatekeeperConfig,
-) (*sandboxruntime.GatekeeperFailure, error) {
+	batch sandboxruntime.CommandBatchSpec,
+) (*sandboxruntime.CommandFailure, error) {
 	e.calls++
-	e.seenBundleDir = spec.BundleDir
-	if spec.BundleDir != "" && filepath.IsAbs(spec.BundleDir) {
-		if _, err := os.Stat(filepath.Join(spec.BundleDir, "config", "check.sh")); err == nil {
+	e.seenBundleDir = batch.BundleDir
+	if batch.BundleDir != "" && filepath.IsAbs(batch.BundleDir) {
+		if _, err := os.Stat(filepath.Join(batch.BundleDir, "config", "check.sh")); err == nil {
 			e.sawConfigScript = true
 		}
 	}
-	return e.mockSandboxEngine.RunGatekeepers(ctx, spec, gatekeepers)
+	return e.mockSandboxEngine.RunCommands(ctx, batch)
 }
 
 func buildTestMergePlanArchive(t *testing.T, ctx context.Context, store *blob.LocalStore, key string) string {

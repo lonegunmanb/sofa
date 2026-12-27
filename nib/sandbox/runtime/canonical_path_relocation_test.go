@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
-	corespec "github.com/lonegunmanb/sofa/nib/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -115,7 +114,7 @@ func TestRelocateContainerCommandArgsUsesRuntimeBacking(t *testing.T) {
 	assert.Equal(t, []string{"sh", "/.sofa/bundle/check.sh", "/.sofa/imports/in/run.sh"}, unchanged)
 }
 
-func TestRelocateBundleCommandArgsCompatibilityEntryPoints(t *testing.T) {
+func TestRelocateBundleCommandArgsWithRootEntryPoints(t *testing.T) {
 	t.Parallel()
 	bundle, ws := t.TempDir(), t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(bundle, "check.sh"), []byte("#!/bin/sh\n"), 0o755))
@@ -127,10 +126,6 @@ func TestRelocateBundleCommandArgsCompatibilityEntryPoints(t *testing.T) {
 	}
 
 	assert.Equal(t, []string{
-		"sh", "/.sofa/bundle/check.sh", "/.sofa/bundle/config/tool.sh",
-		"/.sofa/bundle/config/tool.sh", "/.sofa/bundle/missing.sh",
-	}, RelocateBundleCommandArgs(args, bundle, ws))
-	assert.Equal(t, []string{
 		"sh", "/.nib/bundle/check.sh", "/.nib/bundle/config/tool.sh",
 		"/.nib/bundle/config/tool.sh", "/.sofa/bundle/missing.sh",
 	}, RelocateBundleCommandArgsWithRoot(args, bundle, ws, ""))
@@ -141,7 +136,7 @@ func TestRelocateBundleCommandArgsCompatibilityEntryPoints(t *testing.T) {
 
 	require.NoError(t, os.MkdirAll(filepath.Join(ws, "config"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(ws, "config", "tool.sh"), []byte("workspace\n"), 0o644))
-	assert.Equal(t, []string{"sh", "config/tool.sh"}, RelocateBundleCommandArgs([]string{"sh", "config/tool.sh"}, bundle, ws))
+	assert.Equal(t, []string{"sh", "config/tool.sh"}, RelocateBundleCommandArgsWithRoot([]string{"sh", "config/tool.sh"}, bundle, ws, ""))
 }
 
 func TestRelocateContainerCommandArgsForHostNormalizesLegacyBundlePath(t *testing.T) {
@@ -168,12 +163,13 @@ func TestPreparePodmanGatekeeperLegacyBundleArgv(t *testing.T) {
 	bundle := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(bundle, "check.sh"), []byte("exit 0\n"), 0o600))
 	engine := &PodmanEngine{}
-	_, _, cmd, _, _, layout, err := engine.preparePodmanGatekeeper(GatekeeperRunSpec{
+	_, _, cmd, _, _, layout, err := engine.preparePodmanCommand(CommandBatchSpec{
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
 		HostOS:           "linux",
 		HostWorkspaceDir: t.TempDir(),
 		BundleDir:        bundle,
-	}, corespec.GatekeeperConfig{Name: "smoke", Timeout: "10s", Command: []string{"sh", "/.sofa/bundle/check.sh"}})
+		ContainerRoot:    "/.sofa",
+	}, CommandSpec{Name: "smoke", Timeout: "10s", Command: []string{"sh", "/.sofa/bundle/check.sh"}})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"sh", "/.sofa/bundle/check.sh"}, cmd)
 
@@ -196,12 +192,13 @@ func TestGatekeeperRelocationKeepsUnbackedLegacyLiteral(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(ws, "documented-paths.txt"), []byte("/.sofa/bundle/check.sh\n"), 0o600))
 	engine := &PodmanEngine{}
 	original := []string{"grep", "-Fx", "/.sofa/bundle/check.sh", "documented-paths.txt"}
-	_, _, argv, _, _, _, err := engine.preparePodmanGatekeeper(GatekeeperRunSpec{
+	_, _, argv, _, _, _, err := engine.preparePodmanCommand(CommandBatchSpec{
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
 		HostOS:           "linux",
 		HostWorkspaceDir: ws,
 		BundleDir:        bundle,
-	}, corespec.GatekeeperConfig{Name: "check-legacy-documentation", Timeout: "10s", Command: original})
+		ContainerRoot:    "/.sofa",
+	}, CommandSpec{Name: "check-legacy-documentation", Timeout: "10s", Command: original})
 	require.NoError(t, err)
 	assert.Equal(t, original, argv)
 
@@ -212,12 +209,13 @@ func TestGatekeeperRelocationKeepsUnbackedLegacyLiteral(t *testing.T) {
 
 	bundleWithScript := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(bundleWithScript, "check.sh"), []byte("exit 0\n"), 0o755))
-	_, _, mapped, _, _, _, err := engine.preparePodmanGatekeeper(GatekeeperRunSpec{
+	_, _, mapped, _, _, _, err := engine.preparePodmanCommand(CommandBatchSpec{
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
 		HostOS:           "linux",
 		HostWorkspaceDir: ws,
 		BundleDir:        bundleWithScript,
-	}, corespec.GatekeeperConfig{Name: "mounted-script", Timeout: "10s", Command: []string{"sh", "/.sofa/bundle/check.sh"}})
+		ContainerRoot:    "/.sofa",
+	}, CommandSpec{Name: "mounted-script", Timeout: "10s", Command: []string{"sh", "/.sofa/bundle/check.sh"}})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"sh", "/.sofa/bundle/check.sh"}, mapped)
 }
@@ -233,12 +231,13 @@ func TestGatekeeperRelocationPreservesBundleCopyContentsSuffix(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(bundle, "config", "settings.txt"), []byte("settings\n"), 0o600))
 	require.NoError(t, os.Mkdir(filepath.Join(ws, "generated"), 0o700))
 	engine := &PodmanEngine{}
-	_, _, argv, _, _, _, err := engine.preparePodmanGatekeeper(GatekeeperRunSpec{
+	_, _, argv, _, _, _, err := engine.preparePodmanCommand(CommandBatchSpec{
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
 		HostOS:           "linux",
 		HostWorkspaceDir: ws,
 		BundleDir:        bundle,
-	}, corespec.GatekeeperConfig{Name: "stage-config-fixtures", Timeout: "10s", Command: []string{"cp", "-R", "/.sofa/bundle/config/.", "generated"}})
+		ContainerRoot:    "/.sofa",
+	}, CommandSpec{Name: "stage-config-fixtures", Timeout: "10s", Command: []string{"cp", "-R", "/.sofa/bundle/config/.", "generated"}})
 	require.NoError(t, err)
 	require.Len(t, argv, 4)
 	assert.True(t, strings.HasSuffix(argv[2], "/config/."), "prepared argv must preserve cp directory-contents suffix: %q", argv[2])

@@ -16,7 +16,6 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/git"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -288,14 +287,14 @@ func TestBuildRunArgsMatrixAndGuards(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// HandshakeEnv allows only SOFA_HARNESS_PLUGIN and PLUGIN_* keys.
+	// HandshakeEnv allows only NIB_HARNESS_PLUGIN and PLUGIN_* keys.
 	hsArgs, err := runtime.BuildRunArgs(runtime.SessionMountLayout{
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
 		HostOS:           "windows",
 		ForAgentSession:  true,
 		HostWorkspaceDir: ws,
 		HandshakeEnv: []string{
-			"SOFA_HARNESS_PLUGIN=sofa-harness-v1",
+			"NIB_HARNESS_PLUGIN=nib-harness-v1",
 			"PLUGIN_MIN_PORT=19500",
 			"PLUGIN_MAX_PORT=19500",
 			"PLUGIN_CLIENT_CERT=-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----\n",
@@ -303,7 +302,7 @@ func TestBuildRunArgsMatrixAndGuards(t *testing.T) {
 	})
 	require.NoError(t, err)
 	hsEnv := collectFlagValues(hsArgs, "-e")
-	assert.Contains(t, hsEnv, "SOFA_HARNESS_PLUGIN=sofa-harness-v1")
+	assert.Contains(t, hsEnv, "NIB_HARNESS_PLUGIN=nib-harness-v1")
 	assert.Contains(t, hsEnv, "PLUGIN_MIN_PORT=19500")
 	assert.Contains(t, hsEnv, "PLUGIN_MAX_PORT=19500")
 
@@ -609,33 +608,33 @@ func TestPodmanEngineRunGatekeepersSnapshotAndRestore(t *testing.T) {
 		GitAdapter: git.NewCLIAdapter(git.CLIAdapterOptions{}),
 	})
 
-	gks := []workerspec.GatekeeperConfig{
+	commands := []runtime.CommandSpec{
 		{
-			Name:             "lint",
-			Command:          []string{"sh", "-c", "echo ok"},
-			WorkingDir:       ".",
-			Timeout:          "30s",
-			ExpectExitCode:   0,
-			RequireCleanTree: true,
+			Name:                 "lint",
+			Command:              []string{"sh", "-c", "echo ok"},
+			WorkingDir:           ".",
+			Timeout:              "30s",
+			ExpectExitCode:       0,
+			RequireCleanWorktree: true,
 		},
 		{
-			Name:             "second-should-not-run",
-			Command:          []string{"echo", "never"},
-			WorkingDir:       ".",
-			Timeout:          "30s",
-			ExpectExitCode:   0,
-			RequireCleanTree: true,
+			Name:                 "second-should-not-run",
+			Command:              []string{"echo", "never"},
+			WorkingDir:           ".",
+			Timeout:              "30s",
+			ExpectExitCode:       0,
+			RequireCleanWorktree: true,
 		},
 	}
 
-	failure, err := eng.RunGatekeepers(t.Context(), runtime.GatekeeperRunSpec{
+	failure, err := runCommands(eng, t.Context(), runtime.CommandBatchSpec{
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
 		HostWorkspaceDir: ws,
 		HostOS:           "windows",
-	}, gks)
+	}, commands)
 	require.NoError(t, err)
 	require.NotNil(t, failure)
-	assert.Equal(t, "lint", failure.Name)
+	assert.Equal(t, "lint", failure.CommandName)
 	assert.Len(t, runner.recorded, 1, "subsequent gatekeeper must not execute after failure")
 	assert.Equal(t, []string{
 		"allowed/new_worker.txt",
@@ -643,7 +642,7 @@ func TestPodmanEngineRunGatekeepersSnapshotAndRestore(t *testing.T) {
 		"clean.txt",
 		"deleted.txt",
 		"garbage.txt",
-	}, failure.DirtyFiles)
+	}, failure.DirtyPaths)
 
 	// Verify exact restoration of pre-gatekeeper workspace state!
 	_, statGarbage := os.Stat(filepath.Join(ws, "garbage.txt"))
@@ -670,10 +669,10 @@ func TestPodmanEngineRunGatekeepersRelocatesBundleScripts(t *testing.T) {
 	ws := newFakeGitDir(t)
 	bundleDir := t.TempDir()
 
-	// config/check.sh exists ONLY in bundleDir -> must relocate to /.sofa/bundle/config/check.sh.
+	// config/check.sh exists ONLY in bundleDir -> must relocate to /.nib/bundle/config/check.sh.
 	require.NoError(t, os.MkdirAll(filepath.Join(bundleDir, "config"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(bundleDir, "config", "check.sh"), []byte("#!/bin/sh\nexit 0\n"), 0o755))
-	// modules/sub/check.sh exists ONLY in bundleDir -> must relocate to /.sofa/bundle/modules/sub/check.sh.
+	// modules/sub/check.sh exists ONLY in bundleDir -> must relocate to /.nib/bundle/modules/sub/check.sh.
 	require.NoError(t, os.MkdirAll(filepath.Join(bundleDir, "modules", "sub"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(bundleDir, "modules", "sub", "check.sh"), []byte("#!/bin/sh\nexit 0\n"), 0o755))
 	// config/ws_check.sh exists in BOTH bundleDir and workspace -> must NOT shadow workspace file!
@@ -684,12 +683,12 @@ func TestPodmanEngineRunGatekeepersRelocatesBundleScripts(t *testing.T) {
 	runner := &scriptedCmdRunner{}
 	eng := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{Runner: runner})
 
-	failure, err := eng.RunGatekeepers(t.Context(), runtime.GatekeeperRunSpec{
+	failure, err := runCommands(eng, t.Context(), runtime.CommandBatchSpec{
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
 		HostWorkspaceDir: ws,
 		BundleDir:        bundleDir,
 		HostOS:           "linux",
-	}, []workerspec.GatekeeperConfig{
+	}, []runtime.CommandSpec{
 		{
 			Name:       "bundle_sh",
 			Command:    []string{"sh", "config/check.sh"},
@@ -713,12 +712,12 @@ func TestPodmanEngineRunGatekeepersRelocatesBundleScripts(t *testing.T) {
 	require.Nil(t, failure)
 	require.Len(t, runner.recorded, 3)
 
-	// 1. sh config/check.sh -> --entrypoint sh ... /.sofa/bundle/config/check.sh
+	// 1. sh config/check.sh -> --entrypoint sh ... /.nib/bundle/config/check.sh
 	assertFlagPair(t, runner.recorded[0].args, "--entrypoint", "sh")
-	assert.Equal(t, []string{"alpine:latest", "/.sofa/bundle/config/check.sh"}, runner.recorded[0].args[len(runner.recorded[0].args)-2:])
+	assert.Equal(t, []string{"alpine:latest", "/.nib/bundle/config/check.sh"}, runner.recorded[0].args[len(runner.recorded[0].args)-2:])
 
-	// 2. modules/sub/check.sh --strict -> --entrypoint /.sofa/bundle/modules/sub/check.sh ... --strict
-	assertFlagPair(t, runner.recorded[1].args, "--entrypoint", "/.sofa/bundle/modules/sub/check.sh")
+	// 2. modules/sub/check.sh --strict -> --entrypoint /.nib/bundle/modules/sub/check.sh ... --strict
+	assertFlagPair(t, runner.recorded[1].args, "--entrypoint", "/.nib/bundle/modules/sub/check.sh")
 	assert.Equal(t, []string{"alpine:latest", "--strict"}, runner.recorded[1].args[len(runner.recorded[1].args)-2:])
 
 	// 3. sh config/ws_check.sh -> NOT relocated because /workspace/config/ws_check.sh exists
@@ -1372,12 +1371,12 @@ func TestPodmanEngineRunGatekeepersSidecarLifecycle(t *testing.T) {
 	runner := nestingLifecycleRunner(func(int) (string, string, int) { return "ok", "", 0 })
 	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
 
-	failure, err := engine.RunGatekeepers(context.Background(), runtime.GatekeeperRunSpec{
+	failure, err := runCommands(engine, context.Background(), runtime.CommandBatchSpec{
 		Sandbox:              cfg,
 		HostWorkspaceDir:     ws,
 		HostOS:               "linux",
 		NestingStorageVolume: "sofa-store-work",
-	}, []workerspec.GatekeeperConfig{{
+	}, []runtime.CommandSpec{{
 		Name:           "unit",
 		Command:        []string{"sh", "-c", "true"},
 		Timeout:        "30s",
@@ -1405,7 +1404,7 @@ func TestPodmanEngineRunGatekeepersSidecarLifecycle(t *testing.T) {
 
 	sockVol, tmpVol := nestingVolumeNamesFrom(t, runner, len(runner.recorded))
 	mainRmIdx := findRecordedIndex(t, runner, mainIdx+1, func(args []string) bool {
-		return len(args) >= 4 && args[0] == "rm" && strings.HasPrefix(args[len(args)-1], "sofa-gk-")
+		return len(args) >= 4 && args[0] == "rm" && strings.HasPrefix(args[len(args)-1], "nib-cmd-")
 	})
 	sidecarRmIdx := findRecordedIndex(t, runner, mainRmIdx, isContainerRemoveArgs(sidecarName))
 	volumeRmIdx := findRecordedIndex(t, runner, sidecarRmIdx, func(args []string) bool {
@@ -1424,11 +1423,11 @@ func TestPodmanEngineRunGatekeepersWithoutNestingIsUnchanged(t *testing.T) {
 	runner := nestingLifecycleRunner(func(int) (string, string, int) { return "ok", "", 0 })
 	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
 
-	failure, err := engine.RunGatekeepers(context.Background(), runtime.GatekeeperRunSpec{
+	failure, err := runCommands(engine, context.Background(), runtime.CommandBatchSpec{
 		Sandbox:          cfg,
 		HostWorkspaceDir: ws,
 		HostOS:           "linux",
-	}, []workerspec.GatekeeperConfig{{
+	}, []runtime.CommandSpec{{
 		Name:           "unit",
 		Command:        []string{"sh", "-c", "true"},
 		Timeout:        "30s",
@@ -1677,12 +1676,12 @@ func TestPodmanEngineExecGatekeeperRunsInExistingContainer(t *testing.T) {
 	runner := &scriptedCmdRunner{}
 	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
 
-	failure, err := engine.RunGatekeepers(context.Background(), runtime.GatekeeperRunSpec{
-		Sandbox:               sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
-		HostWorkspaceDir:      ws,
-		HostOS:                "linux",
-		ExistingContainerName: "sofa-node-1-abcdef",
-	}, []workerspec.GatekeeperConfig{{
+	failure, err := runCommands(engine, context.Background(), runtime.CommandBatchSpec{
+		Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
+		HostWorkspaceDir: ws,
+		HostOS:           "linux",
+		ContainerName:    "sofa-node-1-abcdef",
+	}, []runtime.CommandSpec{{
 		Name:           "unit",
 		Command:        []string{"sh", "-c", "true"},
 		WorkingDir:     "sub",
@@ -1708,12 +1707,12 @@ func TestPodmanEngineExecGatekeeperRunsInExistingContainer(t *testing.T) {
 		},
 	}
 	engine2 := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner2})
-	failure, err = engine2.RunGatekeepers(context.Background(), runtime.GatekeeperRunSpec{
-		Sandbox:               sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
-		HostWorkspaceDir:      ws,
-		HostOS:                "linux",
-		ExistingContainerName: "sofa-node-1-abcdef",
-	}, []workerspec.GatekeeperConfig{{
+	failure, err = runCommands(engine2, context.Background(), runtime.CommandBatchSpec{
+		Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
+		HostWorkspaceDir: ws,
+		HostOS:           "linux",
+		ContainerName:    "sofa-node-1-abcdef",
+	}, []runtime.CommandSpec{{
 		Name:           "unit",
 		Command:        []string{"sh", "-c", "false"},
 		Timeout:        "30s",
@@ -1746,17 +1745,17 @@ func TestPodmanEngineExecGatekeeperIgnoresWorkspaceWrites(t *testing.T) {
 	}
 	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
 
-	failure, err := engine.RunGatekeepers(context.Background(), runtime.GatekeeperRunSpec{
-		Sandbox:               sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
-		HostWorkspaceDir:      ws,
-		HostOS:                "linux",
-		ExistingContainerName: "sofa-node-1-abcdef",
-	}, []workerspec.GatekeeperConfig{{
-		Name:             "unit",
-		Command:          []string{"sh", "-c", "true"},
-		Timeout:          "30s",
-		ExpectExitCode:   0,
-		RequireCleanTree: true,
+	failure, err := runCommands(engine, context.Background(), runtime.CommandBatchSpec{
+		Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
+		HostWorkspaceDir: ws,
+		HostOS:           "linux",
+		ContainerName:    "sofa-node-1-abcdef",
+	}, []runtime.CommandSpec{{
+		Name:                 "unit",
+		Command:              []string{"sh", "-c", "true"},
+		Timeout:              "30s",
+		ExpectExitCode:       0,
+		RequireCleanWorktree: true,
 	}})
 	require.NoError(t, err)
 	require.Nil(t, failure, "a workspace-only write must never be a container gatekeeper failure")
@@ -1771,22 +1770,22 @@ func TestPodmanEngineExecGatekeeperIgnoresWorkspaceWrites(t *testing.T) {
 		},
 	}
 	engine2 := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner2})
-	failure, err = engine2.RunGatekeepers(context.Background(), runtime.GatekeeperRunSpec{
-		Sandbox:               sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
-		HostWorkspaceDir:      ws,
-		HostOS:                "linux",
-		ExistingContainerName: "sofa-node-1-abcdef",
-	}, []workerspec.GatekeeperConfig{{
-		Name:             "unit",
-		Command:          []string{"sh", "-c", "false"},
-		Timeout:          "30s",
-		ExpectExitCode:   0,
-		RequireCleanTree: true,
+	failure, err = runCommands(engine2, context.Background(), runtime.CommandBatchSpec{
+		Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
+		HostWorkspaceDir: ws,
+		HostOS:           "linux",
+		ContainerName:    "sofa-node-1-abcdef",
+	}, []runtime.CommandSpec{{
+		Name:                 "unit",
+		Command:              []string{"sh", "-c", "false"},
+		Timeout:              "30s",
+		ExpectExitCode:       0,
+		RequireCleanWorktree: true,
 	}})
 	require.NoError(t, err)
 	require.NotNil(t, failure)
 	assert.Equal(t, 2, failure.ExitCode)
-	assert.Empty(t, failure.DirtyFiles)
+	assert.Empty(t, failure.DirtyPaths)
 }
 
 // TestPodmanEngineStartManagedContainerRollsBackStartedContainer pins QC-001: once `run` has created
@@ -2755,8 +2754,8 @@ func TestPodmanEngineRunGatekeepersCapturesPassOutputTails(t *testing.T) {
 	t.Parallel()
 
 	longOutput := strings.Repeat("0123456789", 900) // 9000 bytes, above the 8 KiB cap
-	spec := func(results *[]runtime.GatekeeperRunResult) runtime.GatekeeperRunSpec {
-		return runtime.GatekeeperRunSpec{
+	spec := func(results *[]runtime.CommandRunResult) runtime.CommandBatchSpec {
+		return runtime.CommandBatchSpec{
 			Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
 			HostWorkspaceDir: newFakeGitDir(t),
 			HostOS:           "linux",
@@ -2771,15 +2770,15 @@ func TestPodmanEngineRunGatekeepersCapturesPassOutputTails(t *testing.T) {
 			return "all good\n", "warning: slow\n", 0, nil
 		}}
 		engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
-		runSpec := spec(&[]runtime.GatekeeperRunResult{})
-		runSpec.ExistingContainerName = "sofa-node-1-abcdef"
-		failure, err := engine.RunGatekeepers(context.Background(), runSpec, []workerspec.GatekeeperConfig{{
+		runSpec := spec(&[]runtime.CommandRunResult{})
+		runSpec.ContainerName = "sofa-node-1-abcdef"
+		failure, err := runCommands(engine, context.Background(), runSpec, []runtime.CommandSpec{{
 			Name: "unit", Command: []string{"sh", "-c", "true"}, Timeout: "30s", ExpectExitCode: 0,
 		}})
 		require.NoError(t, err)
 		require.Nil(t, failure)
 		require.Len(t, *runSpec.Results, 1)
-		assert.Equal(t, runtime.GatekeeperRunResult{
+		assert.Equal(t, runtime.CommandRunResult{
 			Name:       "unit",
 			ExitCode:   0,
 			OutputTail: "all good\nwarning: slow\n",
@@ -2796,8 +2795,8 @@ func TestPodmanEngineRunGatekeepersCapturesPassOutputTails(t *testing.T) {
 			return "", "", 0, nil
 		}}
 		engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
-		runSpec := spec(&[]runtime.GatekeeperRunResult{})
-		failure, err := engine.RunGatekeepers(context.Background(), runSpec, []workerspec.GatekeeperConfig{{
+		runSpec := spec(&[]runtime.CommandRunResult{})
+		failure, err := runCommands(engine, context.Background(), runSpec, []runtime.CommandSpec{{
 			Name: "lint", Command: []string{"sh", "-c", "true"}, Timeout: "30s", ExpectExitCode: 0,
 		}})
 		require.NoError(t, err)
@@ -2815,23 +2814,23 @@ func TestPodmanEngineRunGatekeepersCapturesPassOutputTails(t *testing.T) {
 			return "", "boom", 2, nil
 		}}
 		engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
-		results := []runtime.GatekeeperRunResult{}
+		results := []runtime.CommandRunResult{}
 		runSpec := spec(&results)
-		runSpec.ExistingContainerName = "sofa-node-1-abcdef"
-		failure, err := engine.RunGatekeepers(context.Background(), runSpec, []workerspec.GatekeeperConfig{{
+		runSpec.ContainerName = "sofa-node-1-abcdef"
+		failure, err := runCommands(engine, context.Background(), runSpec, []runtime.CommandSpec{{
 			Name: "unit", Command: []string{"sh", "-c", "false"}, Timeout: "30s", ExpectExitCode: 0,
 		}})
 		require.NoError(t, err)
 		require.NotNil(t, failure)
-		assert.Empty(t, results, "a failed gatekeeper is reported through GatekeeperFailure, not Results")
+		assert.Empty(t, results, "a failed command is reported through CommandFailure, not Results")
 
 		nilSpec := spec(nil)
-		nilSpec.ExistingContainerName = "sofa-node-1-abcdef"
+		nilSpec.ContainerName = "sofa-node-1-abcdef"
 		runner2 := &scriptedCmdRunner{handler: func(_ context.Context, _ string, _ []string, _ io.Reader) (string, string, int, error) {
 			return "fine\n", "", 0, nil
 		}}
 		engine2 := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner2})
-		failure, err = engine2.RunGatekeepers(context.Background(), nilSpec, []workerspec.GatekeeperConfig{{
+		failure, err = runCommands(engine2, context.Background(), nilSpec, []runtime.CommandSpec{{
 			Name: "unit", Command: []string{"sh", "-c", "true"}, Timeout: "30s", ExpectExitCode: 0,
 		}})
 		require.NoError(t, err)

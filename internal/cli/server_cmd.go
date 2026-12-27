@@ -33,6 +33,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
 	"github.com/lonegunmanb/sofa/internal/server"
+	"github.com/lonegunmanb/sofa/internal/sandbox"
 	"github.com/lonegunmanb/sofa/internal/webui"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	genregistry "github.com/lonegunmanb/sofa/nib/actor/gen/registry"
@@ -2261,7 +2262,7 @@ func normalizeHostArch(arch string) string {
 // keep their unchanged podman behaviour.
 func devSandboxEngine(container *sandboxruntime.PodmanEngine) sandboxruntime.Engine {
 	return sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{
-		Host:      sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{}),
+		Host:      sandboxruntime.NewHostEngine(sandbox.ApplySofaHostEnvPolicy(sandboxruntime.HostEngineOptions{})),
 		Container: container,
 	})
 }

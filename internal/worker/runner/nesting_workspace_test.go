@@ -41,7 +41,7 @@ type nestingOptions struct {
 	workNesting          bool
 	engine               sandboxruntime.Engine
 	statusPaths          []git.ChangedPath
-	gatekeeperFailures   []*sandboxruntime.GatekeeperFailure
+	gatekeeperFailures   []*runner.GatekeeperFailure
 	maxGatekeeperReworks int
 	maxQCReworks         int
 	workScript           nestingSessionScript
@@ -294,7 +294,7 @@ func TestRunnerNestingDisabledKeepsSingleWorkspaceNoVolumeAndNoClone(t *testing.
 func TestRunnerWorkReworkReusesSameNestingStorageVolume(t *testing.T) {
 	h := newNestingHarness(t, nestingOptions{
 		workNesting: true,
-		gatekeeperFailures: []*sandboxruntime.GatekeeperFailure{
+		gatekeeperFailures: []*runner.GatekeeperFailure{
 			{Name: "unit", Command: []string{"go", "test", "./..."}, ExitCode: 1, ExpectedExitCode: 0, Stderr: "FAIL"},
 		},
 	})
@@ -515,7 +515,7 @@ func TestRunnerContainerQCGatekeeperWritesAreRestored(t *testing.T) {
 		},
 	})
 	h.engine.calls = nil
-	h.engine.onRun = func(spec sandboxruntime.GatekeeperRunSpec) {
+	h.engine.onRun = func(spec runner.GatekeeperRunSpec) {
 		// The gatekeeper execs inside the epoch container, so its write lands on the host-mounted
 		// workspace the guard snapshotted.
 		require.NoError(t, os.WriteFile(filepath.Join(spec.HostWorkspaceDir, "forged.txt"), []byte("x"), 0o644))

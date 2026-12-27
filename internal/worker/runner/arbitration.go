@@ -134,7 +134,7 @@ type duoReviewArbitrationParams struct {
 	Ledger            *session.QCLedger
 	QCSummary         string
 	ResultJSON        json.RawMessage
-	GatekeeperResults []sandboxruntime.GatekeeperRunResult
+	GatekeeperResults []GatekeeperRunResult
 	QCSandbox         sandboxspec.SandboxConfig
 	Platform          harnessinstaller.Platform
 	HostOS            string
@@ -723,7 +723,7 @@ func buildDuoReviewExpertSystemPrompt(role, workspaceDir string, expert resolved
 	return b.String()
 }
 
-func formatGatekeeperPassSummary(results []sandboxruntime.GatekeeperRunResult) string {
+func formatGatekeeperPassSummary(results []GatekeeperRunResult) string {
 	if len(results) == 0 {
 		return ""
 	}

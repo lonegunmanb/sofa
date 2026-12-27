@@ -606,6 +606,7 @@
         "github.com/lonegunmanb/sofa/internal/plan",
         "github.com/lonegunmanb/sofa/internal/planner",
         "github.com/lonegunmanb/sofa/internal/project",
+        "github.com/lonegunmanb/sofa/internal/sandbox",
         "github.com/lonegunmanb/sofa/internal/sandbox/runtime",
         "github.com/lonegunmanb/sofa/internal/sandbox/spec",
         "github.com/lonegunmanb/sofa/internal/server",
@@ -862,6 +863,11 @@
         "github.com/zclconf/go-cty/cty/json"
       ]
     },
+    "github.com/lonegunmanb/sofa/internal/sandbox": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
+      ]
+    },
     "github.com/lonegunmanb/sofa/internal/sandbox/runtime": {
       "imports": [
         "github.com/lonegunmanb/sofa/internal/git",
@@ -1066,6 +1072,7 @@
         "github.com/lonegunmanb/sofa/internal/llmclient",
         "github.com/lonegunmanb/sofa/internal/plan",
         "github.com/lonegunmanb/sofa/internal/provider",
+        "github.com/lonegunmanb/sofa/internal/sandbox",
         "github.com/lonegunmanb/sofa/internal/sandbox/runtime",
         "github.com/lonegunmanb/sofa/internal/sandbox/spec",
         "github.com/lonegunmanb/sofa/internal/session",

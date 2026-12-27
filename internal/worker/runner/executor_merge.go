@@ -2,8 +2,6 @@ package runner
 
 import (
 	"context"
-
-	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 )
 
 // MergeStatus classifies the outcome of ExecuteMergeCandidate.
@@ -23,7 +21,7 @@ type MergeCandidateResult struct {
 	LatestTargetSHA   string
 	MergedCommitSHA   string
 	ConflictFiles     []string
-	GatekeeperFailure *sandboxruntime.GatekeeperFailure
+	GatekeeperFailure *GatekeeperFailure
 	FailureReport     string
 }
 

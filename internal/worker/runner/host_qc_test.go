@@ -22,7 +22,6 @@ import (
 	"github.com/lonegunmanb/sofa/nib/blob"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
-	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 )
 
 // hostQCFakeGitAdapter builds a realistic shallow clone so QC isolation assertions can inspect it.
@@ -555,7 +554,7 @@ func TestWorkerRunnerHostQCGatekeeperMutationIsTamper(t *testing.T) {
 			}
 
 			engine := &mockSandboxEngine{
-				onRun: func(spec sandboxruntime.GatekeeperRunSpec) {
+				onRun: func(spec runner.GatekeeperRunSpec) {
 					// Simulate a gatekeeper that rewrites an artifact and ignores the clean-tree rule.
 					require.NoError(t, os.WriteFile(filepath.Join(spec.ArtifactsDir, "report.json"), []byte(`{"status":"forged"}`), 0o644))
 				},
@@ -603,8 +602,8 @@ func TestWorkerRunnerHostQCGatekeeperMutationIsTamper(t *testing.T) {
 // already covered; the error, rework, exhausted-fallback and plain-failure exits returned or
 // published before the baseline was verified, so the tamper was silently ignored.
 func TestWorkerRunnerHostQCGatekeeperTamperPrecedesGatekeeperOutcome(t *testing.T) {
-	failure := func() *sandboxruntime.GatekeeperFailure {
-		return &sandboxruntime.GatekeeperFailure{
+	failure := func() *runner.GatekeeperFailure {
+		return &runner.GatekeeperFailure{
 			Name:             "mutator",
 			Command:          []string{"false"},
 			ExitCode:         1,
@@ -614,16 +613,16 @@ func TestWorkerRunnerHostQCGatekeeperTamperPrecedesGatekeeperOutcome(t *testing.
 	cases := []struct {
 		name       string
 		errs       []error
-		failures   []*sandboxruntime.GatekeeperFailure
+		failures   []*runner.GatekeeperFailure
 		reworks    int
 		reworksSet bool
 		fallback   *workerspec.FallbackConfig
 	}{
 		{name: "gatekeeper error", errs: []error{errors.New("gatekeeper runtime exploded")}},
-		{name: "gatekeeper rework", failures: []*sandboxruntime.GatekeeperFailure{failure()}, reworks: 1, reworksSet: true},
+		{name: "gatekeeper rework", failures: []*runner.GatekeeperFailure{failure()}, reworks: 1, reworksSet: true},
 		{
 			name:       "gatekeeper exhausted fallback",
-			failures:   []*sandboxruntime.GatekeeperFailure{failure()},
+			failures:   []*runner.GatekeeperFailure{failure()},
 			reworksSet: true,
 			fallback: &workerspec.FallbackConfig{
 				Name:      "degraded",
@@ -632,7 +631,7 @@ func TestWorkerRunnerHostQCGatekeeperTamperPrecedesGatekeeperOutcome(t *testing.
 				Artifacts: []string{"report"},
 			},
 		},
-		{name: "gatekeeper plain failure", failures: []*sandboxruntime.GatekeeperFailure{failure()}},
+		{name: "gatekeeper plain failure", failures: []*runner.GatekeeperFailure{failure()}},
 	}
 
 	for _, tc := range cases {
@@ -679,7 +678,7 @@ func TestWorkerRunnerHostQCGatekeeperTamperPrecedesGatekeeperOutcome(t *testing.
 			engine := &mockSandboxEngine{
 				errs:     tc.errs,
 				failures: tc.failures,
-				onRun: func(spec sandboxruntime.GatekeeperRunSpec) {
+				onRun: func(spec runner.GatekeeperRunSpec) {
 					require.NoError(t, os.WriteFile(filepath.Join(spec.ArtifactsDir, "report.json"), []byte(`{"status":"forged"}`), 0o644))
 				},
 			}

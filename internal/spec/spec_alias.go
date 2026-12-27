@@ -38,8 +38,6 @@ type (
 	ChangedPath = nibspec.ChangedPath
 	// FallbackConfig is the resolved form of one worker fallback block.
 	FallbackConfig = nibspec.FallbackConfig
-	// GatekeeperConfig is the fully resolved form of one gatekeeper block.
-	GatekeeperConfig = nibspec.GatekeeperConfig
 	// GitignoreReadResult is the host-side view of a workspace .gitignore.
 	GitignoreReadResult = nibspec.GitignoreReadResult
 	// GitignoreUpdateResult describes one .gitignore mutation.

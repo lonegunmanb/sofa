@@ -25,7 +25,6 @@ import (
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
@@ -296,7 +295,7 @@ func (issue157SandboxEngine) ReapProcesses(context.Context, string) error { retu
 
 func (issue157SandboxEngine) StopManagedContainer(context.Context, string) error { return nil }
 
-func (issue157SandboxEngine) RunGatekeepers(context.Context, sandboxruntime.GatekeeperRunSpec, []workerspec.GatekeeperConfig) (*sandboxruntime.GatekeeperFailure, error) {
+func (issue157SandboxEngine) RunCommands(context.Context, sandboxruntime.CommandBatchSpec) (*sandboxruntime.CommandFailure, error) {
 	return nil, nil
 }
 

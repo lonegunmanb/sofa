@@ -37,7 +37,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/server"
 	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	genregistry "github.com/lonegunmanb/sofa/nib/actor/gen/registry"
 	gentask "github.com/lonegunmanb/sofa/nib/actor/gen/task"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
@@ -117,7 +116,7 @@ func (e *itSandboxEngine) DetectPlatform(_ context.Context) (sandboxruntime.Plat
 func (e *itSandboxEngine) Exec(_ context.Context, _, _ string, _ []string, _ map[string]string, _ io.Reader) (sandboxruntime.ExecResult, error) {
 	return sandboxruntime.ExecResult{}, nil
 }
-func (e *itSandboxEngine) RunGatekeepers(_ context.Context, _ sandboxruntime.GatekeeperRunSpec, _ []workerspec.GatekeeperConfig) (*sandboxruntime.GatekeeperFailure, error) {
+func (e *itSandboxEngine) RunCommands(_ context.Context, _ sandboxruntime.CommandBatchSpec) (*sandboxruntime.CommandFailure, error) {
 	return nil, nil
 }
 

@@ -272,14 +272,14 @@ func (r *WorkerRunner) runGatekeeperPhase(ctx context.Context, st *runState) (No
 	return r.handleGatekeeperResult(ctx, st, results, gkFail, gkErr, testedTree)
 }
 
-func (r *WorkerRunner) executeGatekeepers(ctx context.Context, st *runState) ([]sandboxruntime.GatekeeperRunResult, *sandboxruntime.GatekeeperFailure, error, error) {
+func (r *WorkerRunner) executeGatekeepers(ctx context.Context, st *runState) ([]GatekeeperRunResult, *GatekeeperFailure, error, error) {
 	nestingEnv, envErr := materializeContainerNestingEnv(st.cfg.qcSandbox.ContainerNesting, st.cfg.lookupEnv)
 	if envErr != nil {
 		return nil, nil, nil, envErr
 	}
-	var gkFail *sandboxruntime.GatekeeperFailure
+	var gkFail *GatekeeperFailure
 	var gkErr error
-	var roundResults []sandboxruntime.GatekeeperRunResult
+	var roundResults []GatekeeperRunResult
 	for _, gatekeeper := range st.req.Worker.QC.Gatekeepers {
 		guard, guardErr := captureContainerQCGuard(st.nodeContainer, st.workWorkspaceDir,
 			hostQCStateDirs{ArtifactsDir: st.roots.artifactsDir, ImportsDir: st.roots.importsDir, QCReprosDir: st.roots.qcReprosDir},
@@ -291,7 +291,7 @@ func (r *WorkerRunner) executeGatekeepers(ctx context.Context, st *runState) ([]
 		if reprosGuardErr != nil {
 			return nil, nil, nil, reprosGuardErr
 		}
-		gkFail, gkErr = r.sandboxEngine().RunGatekeepers(ctx, sandboxruntime.GatekeeperRunSpec{
+		gkFail, gkErr = RunGatekeepers(ctx, r.sandboxEngine(), GatekeeperRunSpec{
 			Sandbox:               st.cfg.qcSandbox,
 			HostWorkspaceDir:      st.qcWorkspaceDir,
 			BundleDir:             st.req.BundleDir,
@@ -324,7 +324,7 @@ func (r *WorkerRunner) executeGatekeepers(ctx context.Context, st *runState) ([]
 	return roundResults, gkFail, gkErr, nil
 }
 
-func (r *WorkerRunner) handleGatekeeperResult(ctx context.Context, st *runState, results []sandboxruntime.GatekeeperRunResult, gkFail *sandboxruntime.GatekeeperFailure, gkErr error, testedTree string) (NodeOutcome, loopAction, error) {
+func (r *WorkerRunner) handleGatekeeperResult(ctx context.Context, st *runState, results []GatekeeperRunResult, gkFail *GatekeeperFailure, gkErr error, testedTree string) (NodeOutcome, loopAction, error) {
 	if gkErr != nil {
 		st.emitGatekeeper(harnessruntime.EventGatekeeperFailure, st.gatekeeperAttempt, gkErr.Error())
 		outcome, failErr := failedOutcome(gkErr)
