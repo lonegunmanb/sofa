@@ -64,11 +64,15 @@ var nibSessionDomainLeakRules = []domainLeakRule{
 // sofa-private package (internal/..., cmd/..., or tools/...).
 var Analyzer = &analysis.Analyzer{
 	Name: "nibboundary",
-	Doc:  "checks that nib/... packages never import sofa/internal/..., sofa/cmd/..., sofa/tools/... (NIB001), outer sofa non-nib packages such as sofa/pkg/... (NIB003), or HCL/DAG packages (NIB002)",
+	Doc:  "checks that nib/... packages never import sofa/internal/..., sofa/cmd/..., sofa/tools/... (NIB001), outer sofa non-nib packages such as sofa/pkg/... (NIB003), or HCL/DAG packages (NIB002), and that nib/... production files do not leak sofa-specific domain strings (SOFA_* env prefixes, sofa.* topics, sofa/ refs, /.sofa/ mount paths) or exported Sofa-branded identifiers (NIB004)",
 	Run:  run,
 }
 
 func run(pass *analysis.Pass) (any, error) {
+	return runWithAllowlist(pass, defaultNIB004Allowlist())
+}
+
+func runWithAllowlist(pass *analysis.Pass, allowlist map[string]struct{}) (any, error) {
 	if !isTargetNibPkg(pass.Pkg) {
 		return nil, nil
 	}
@@ -82,6 +86,7 @@ func run(pass *analysis.Pass) (any, error) {
 		}
 	}
 	reportNibSessionDomainLeakage(pass)
+	reportNIB004DomainLeakage(pass, allowlist)
 	return nil, nil
 }
 
