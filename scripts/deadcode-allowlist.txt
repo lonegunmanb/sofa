@@ -370,7 +370,6 @@ nib/sandbox/runtime/spec.go ContainerHarnessSlotDir # Stage-16 dual-root dedupli
 nib/sandbox/runtime/spec.go RelocateContainerCommandArgs # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/sandbox/runtime/test_seams.go IsolatedNestingBackingImagePath # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/sandbox/runtime/test_seams.go NodeContainerBlockingScriptBody # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
-nib/sandbox/runtime/test_seams.go NodeReapScript # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/sched/cpuset.go CPUSet.Add # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/sched/cpuset.go CPUSet.Clone # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/sched/cpuset.go CPUSet.Contains # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
@@ -544,4 +543,5 @@ internal/worker/runner/worker_runner.go formatQCNegotiationReworkPrompt # QC rew
 internal/worker/runner/worker_runner.go formatQCRevisePrompt # QC revise prompt formatter retained for worker runner tests
 internal/worker/runner/worker_runner.go formatRecoveredQCPrompt # recovered QC prompt formatter retained for worker runner tests
 internal/worker/runner/worker_runner.go buildQCPrompt # QC prompt builder retained for worker runner tests
+internal/worker/runner/sofa_worker_executor.go materializeTaskBundle # compatibility helper retained for plan-bundle tests; production calls materializePlanBundle with the scratch temp root
 nib/worker/worker.go TaskWorker.isDraining # drain-state accessor retained for worker tests and draining diagnostics

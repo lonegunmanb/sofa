@@ -2045,6 +2045,7 @@ type workerRunBundle struct {
 	secrets      nibworker.SecretAccess
 	proxy        *llmProxyInfo
 	flushEvents  func()
+	rpcScratch   string
 	cleanup      func()
 }
 
@@ -2102,6 +2103,9 @@ func (e *SofaWorkerExecutor) Execute(ctx context.Context, task nibworker.Assigne
 		return failedExecutorOutcome("sofa worker runner", err)
 	}
 	runCtx := withExecutorRedactor(ctx, bundle.secrets, bundle.proxy)
+	if bundle.rpcScratch != "" {
+		runCtx = withRPCHarnessScratch(runCtx, bundle.rpcScratch)
+	}
 	outcome, runErr := workerRunner.Run(runCtx, bundle.request)
 	bundle.flushEventStream()
 	return e.settleRun(ctx, task, rt, bundle, outcome, runErr)
@@ -2242,12 +2246,8 @@ func runtimeSecretAccess(rt nibworker.Runtime) nibworker.SecretAccess {
 }
 
 func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.AssignedTask, payload SofaWorkerTaskPayload, rt nibworker.Runtime, scope attemptScope) (*workerRunBundle, error) {
-	effectivePaths, err := effectiveWritablePathsForRun(task, payload)
+	rpcPrep, err := e.prepareRunPayload(task, &payload, rt)
 	if err != nil {
-		return nil, err
-	}
-	payload.Worker.WritablePaths = effectivePaths
-	if err := validateEffectiveWritablePathMountBudget(payload); err != nil {
 		return nil, err
 	}
 	secretAccess := runtimeSecretAccess(rt)
@@ -2260,7 +2260,7 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 	if err != nil {
 		return nil, err
 	}
-	bundleDir, verifiedPlan, cleanup, err := materializeTaskBundle(ctx, task, payload, blobStore)
+	bundleDir, verifiedPlan, cleanup, err := materializePlanBundle(ctx, task.Spec.Inputs, payload.BundleDir, blobStore, rpcPrep.bundleTempRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -2274,8 +2274,6 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 		override:     e.LookupEnv,
 	}
 	gitAdapter := e.resolveGitAdapter(lookup.gitLookup, scope, runtimePrepareGitAuth(rt))
-	baseEngine := e.baseSandboxEngine(gitAdapter)
-	sandboxEngine := e.resolveSandboxEngine(baseEngine, proxy)
 	launcher := e.resolveSessionLauncher(proxy)
 	if directive := extractArbitrationDirective(task.DecisionAnswer); directive != nil {
 		payload.ArbitrationDirective = directive
@@ -2301,6 +2299,8 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 	applyResumeExecutionOverrides(&request, payload)
 	emitEvent, flushEvents := forwardHarnessEvents(ctx, rt.Events(), secretAccess)
 	request.OnEvent = emitEvent
+	baseEngine, sandboxEngine, rpcEngine := e.resolveRunSandboxEngines(gitAdapter, rpcPrep, proxy)
+	cleanup = rpcPrep.finishCleanup(cleanup, rpcEngine, ctx)
 	return &workerRunBundle{
 		payload:      payload,
 		scope:        scope,
@@ -2308,6 +2308,7 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 		secrets:      secretAccess,
 		proxy:        proxy,
 		flushEvents:  flushEvents,
+		rpcScratch:   rpcPrep.scratchDir,
 		cleanup:      cleanup,
 		controlPlane: controlPlane,
 		deps: WorkerRunnerDeps{
@@ -2322,13 +2323,29 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 	}, nil
 }
 
+func (e *SofaWorkerExecutor) prepareRunPayload(task nibworker.AssignedTask, payload *SofaWorkerTaskPayload, rt nibworker.Runtime) (rpcRunPreparation, error) {
+	effectivePaths, err := effectiveWritablePathsForRun(task, *payload)
+	if err != nil {
+		return rpcRunPreparation{}, err
+	}
+	payload.Worker.WritablePaths = effectivePaths
+	if err := validateEffectiveWritablePathMountBudget(*payload); err != nil {
+		return rpcRunPreparation{}, err
+	}
+	rpcPrep := rpcRunPreparationFor(e.SandboxEngine, rt)
+	if err := rpcPrep.applyPayloadDefaults(payload); err != nil {
+		return rpcRunPreparation{}, err
+	}
+	return rpcPrep, nil
+}
+
 // materializeTaskBundle resolves the plan archive input into a verified extracted bundle directory.
 // When no plan input is present, the payload's pre-resolved bundle directory is preserved.
 func materializeTaskBundle(ctx context.Context, task nibworker.AssignedTask, payload SofaWorkerTaskPayload, store blob.Store) (string, *plan.Plan, func(), error) {
-	return materializePlanBundle(ctx, task.Spec.Inputs, payload.BundleDir, store)
+	return materializePlanBundle(ctx, task.Spec.Inputs, payload.BundleDir, store, "")
 }
 
-func materializePlanBundle(ctx context.Context, inputs []model.ArtifactRef, bundleDir string, store blob.Store) (string, *plan.Plan, func(), error) {
+func materializePlanBundle(ctx context.Context, inputs []model.ArtifactRef, bundleDir string, store blob.Store, tempRoot string) (string, *plan.Plan, func(), error) {
 	if err := validateTaskBundlePath(bundleDir); err != nil {
 		return "", nil, nil, err
 	}
@@ -2344,7 +2361,7 @@ func materializePlanBundle(ctx context.Context, inputs []model.ArtifactRef, bund
 	if inputStore == nil {
 		return "", nil, nil, errors.New("sofa executor: runtime artifact store or injected blob store is required for plan input")
 	}
-	root, err := os.MkdirTemp("", "sofa-bundle-*")
+	root, err := os.MkdirTemp(tempRoot, "sofa-bundle-*")
 	if err != nil {
 		return "", nil, nil, fmt.Errorf("sofa executor: create bundle root: %w", err)
 	}
@@ -2512,6 +2529,250 @@ func (e *SofaWorkerExecutor) baseSandboxEngine(gitAdapter git.Adapter) sandboxru
 	return sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{Host: host, Container: container})
 }
 
+type rpcRunPreparation struct {
+	manager        nibworker.SandboxManager
+	scratchDir     string
+	bundleTempRoot string
+}
+
+func init() {
+	prepareNodeHarnessDir = dispatchRPCPrepareNodeHarnessDir
+}
+
+func rpcRunPreparationFor(explicit sandboxruntime.Engine, rt nibworker.Runtime) rpcRunPreparation {
+	if explicit != nil || rt == nil {
+		return rpcRunPreparation{}
+	}
+	manager := rt.Sandboxes()
+	if nibworker.IsNilCapability(manager) {
+		return rpcRunPreparation{}
+	}
+	scratchDir := strings.TrimSpace(manager.Capabilities().ScratchDir)
+	return rpcRunPreparation{manager: manager, scratchDir: scratchDir, bundleTempRoot: scratchDir}
+}
+
+func (p rpcRunPreparation) applyPayloadDefaults(payload *SofaWorkerTaskPayload) error {
+	if p.manager == nil || payload == nil || p.scratchDir == "" {
+		return nil
+	}
+	if strings.TrimSpace(payload.TempRoot) == "" {
+		payload.TempRoot = p.scratchDir
+	}
+	if strings.TrimSpace(payload.PluginResolve.CacheRoot) == "" {
+		payload.PluginResolve.CacheRoot = filepath.Join(p.scratchDir, "plugin-cache")
+	}
+	staged, err := stageRPCPluginDir(p.scratchDir, payload.PluginResolve.PluginDir)
+	if err != nil {
+		return err
+	}
+	payload.PluginResolve.PluginDir = staged
+	return nil
+}
+
+func (p rpcRunPreparation) finishCleanup(cleanup func(), rpcEngine *sandboxRPCEngine, ctx context.Context) func() {
+	return combineRunCleanup(cleanup, rpcEngine, ctx)
+}
+
+func dispatchRPCPrepareNodeHarnessDir(
+	ctx context.Context,
+	cfg harnessspec.HarnessConfig,
+	platform harnessinstaller.Platform,
+	opts harnessinstaller.ResolveOptions,
+) (string, error) {
+	prepared, err := prepareHarnessPlugin(ctx, harnessinstaller.NewInstaller(), cfg, platform, opts)
+	if err != nil {
+		return "", fmt.Errorf("prepare harness %q: %w", cfg.Name, err)
+	}
+	scratchDir, staged := rpcHarnessScratchFromContext(ctx)
+	if !staged {
+		return prepared.HostDir, nil
+	}
+	if rpcPathWithinScratch(scratchDir, prepared.HostDir) {
+		return prepared.HostDir, nil
+	}
+	target := filepath.Join(scratchDir, "harness", sanitizePathSegment(cfg.Name, "harness"))
+	if err := os.RemoveAll(target); err != nil {
+		return "", fmt.Errorf("sofa executor: reset staged harness dir: %w", err)
+	}
+	if err := copyRPCPluginTree(prepared.HostDir, target); err != nil {
+		return "", fmt.Errorf("sofa executor: stage harness %q under scratch_dir: %w", cfg.Name, err)
+	}
+	return target, nil
+}
+
+type rpcHarnessScratchKey struct{}
+
+func withRPCHarnessScratch(ctx context.Context, scratchDir string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	scratchDir = strings.TrimSpace(scratchDir)
+	if scratchDir == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, rpcHarnessScratchKey{}, filepath.Clean(scratchDir))
+}
+
+func rpcHarnessScratchFromContext(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	scratchDir, ok := ctx.Value(rpcHarnessScratchKey{}).(string)
+	if !ok || strings.TrimSpace(scratchDir) == "" {
+		return "", false
+	}
+	return scratchDir, true
+}
+
+func stageRPCPluginDir(scratchDir, pluginDir string) (string, error) {
+	pluginDir = strings.TrimSpace(pluginDir)
+	if pluginDir == "" {
+		return "", nil
+	}
+	if rpcPathWithinScratch(scratchDir, pluginDir) {
+		return filepath.Clean(pluginDir), nil
+	}
+	target := filepath.Join(scratchDir, "plugins")
+	if err := os.RemoveAll(target); err != nil {
+		return "", fmt.Errorf("sofa executor: reset staged plugin dir: %w", err)
+	}
+	if err := copyRPCPluginTree(pluginDir, target); err != nil {
+		return "", fmt.Errorf("sofa executor: stage plugin dir under scratch_dir: %w", err)
+	}
+	return target, nil
+}
+
+func rpcPathWithinScratch(scratchDir, candidate string) bool {
+	absScratch, err := filepath.Abs(scratchDir)
+	if err != nil {
+		return false
+	}
+	absCandidate, err := filepath.Abs(candidate)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absScratch, absCandidate)
+	if err != nil {
+		return false
+	}
+	return rel == "." || filepath.IsLocal(rel)
+}
+
+func copyRPCPluginTree(src, dst string) error {
+	info, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("plugin dir %q is not a directory", src)
+	}
+	if err := os.MkdirAll(dst, info.Mode().Perm()); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if err := copyRPCPluginEntry(src, dst, entry); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func copyRPCPluginEntry(srcRoot, dstRoot string, entry os.DirEntry) error {
+	src := filepath.Join(srcRoot, entry.Name())
+	dst := filepath.Join(dstRoot, entry.Name())
+	info, err := entry.Info()
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		target, linkErr := os.Readlink(src)
+		if linkErr != nil {
+			return linkErr
+		}
+		return os.Symlink(target, dst)
+	}
+	if info.IsDir() {
+		if mkErr := os.MkdirAll(dst, info.Mode().Perm()); mkErr != nil {
+			return mkErr
+		}
+		entries, readErr := os.ReadDir(src)
+		if readErr != nil {
+			return readErr
+		}
+		for _, child := range entries {
+			if copyErr := copyRPCPluginEntry(src, dst, child); copyErr != nil {
+				return copyErr
+			}
+		}
+		return nil
+	}
+	if !info.Mode().IsRegular() {
+		return nil
+	}
+	return copyRPCPluginFile(src, dst, info.Mode().Perm())
+}
+
+func copyRPCPluginFile(src, dst string, mode os.FileMode) error {
+	in, err := os.Open(src) //nolint:gosec // G304: source is a host-configured plugin directory
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode) //nolint:gosec // G304: destination is inside host scratch_dir
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(out, in)
+	closeErr := out.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Chmod(dst, mode)
+}
+
+func (e *SofaWorkerExecutor) resolveRunSandboxEngines(
+	gitAdapter git.Adapter,
+	prep rpcRunPreparation,
+	proxy *llmProxyInfo,
+) (sandboxruntime.Engine, sandboxruntime.Engine, *sandboxRPCEngine) {
+	if e.SandboxEngine != nil {
+		return e.SandboxEngine, e.resolveSandboxEngine(e.SandboxEngine, proxy), nil
+	}
+	if prep.manager != nil {
+		rpcEngine := newSandboxRPCEngine(prep.manager, gitAdapter, proxy != nil, sandboxRPCEngineOptions{})
+		return rpcEngine, rpcEngine, rpcEngine
+	}
+	base := e.baseSandboxEngine(gitAdapter)
+	return base, e.resolveSandboxEngine(base, proxy), nil
+}
+
+func combineRunCleanup(cleanup func(), rpcEngine *sandboxRPCEngine, ctx context.Context) func() {
+	if rpcEngine == nil {
+		return cleanup
+	}
+	closeEngine := func() {
+		closeCtx := ctx
+		if closeCtx == nil {
+			closeCtx = context.Background()
+		}
+		_ = rpcEngine.Close(closeCtx)
+	}
+	if cleanup == nil {
+		return closeEngine
+	}
+	return func() {
+		cleanup()
+		closeEngine()
+	}
+}
+
 func (e *SofaWorkerExecutor) resolveSandboxEngine(engine sandboxruntime.Engine, proxy *llmProxyInfo) sandboxruntime.Engine {
 	if proxy == nil {
 		return engine
@@ -2522,7 +2783,9 @@ func (e *SofaWorkerExecutor) resolveSandboxEngine(engine sandboxruntime.Engine, 
 func toolExecFactoryFor(base, resolved sandboxruntime.Engine) func(string) toolruntime.ContainerExecFunc {
 	return func(containerID string) toolruntime.ContainerExecFunc {
 		if strings.TrimSpace(containerID) == "" {
-			if _, ok := base.(*sandboxruntime.DispatchEngine); !ok {
+			switch base.(type) {
+			case *sandboxruntime.DispatchEngine, *sandboxRPCEngine:
+			default:
 				return nil
 			}
 			return toolruntime.NewPodmanContainerExec(base, "")

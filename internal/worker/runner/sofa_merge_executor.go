@@ -157,7 +157,11 @@ func (e *SofaMergeTaskExecutor) Execute(ctx context.Context, task nibworker.Assi
 	if rt == nil {
 		return failedExecutorOutcome("sofa merge runtime", errors.New("runtime is required"))
 	}
-	bundleDir, cleanupBundle, err := e.materializeBundle(ctx, task, payload, rt)
+	rpcPrep := rpcRunPreparationFor(e.SandboxEngine, rt)
+	if rpcPrep.scratchDir != "" && strings.TrimSpace(payload.TempRoot) == "" {
+		payload.TempRoot = rpcPrep.scratchDir
+	}
+	bundleDir, cleanupBundle, err := e.materializeBundle(ctx, task, payload, rt, rpcPrep.bundleTempRoot)
 	if err != nil {
 		return failedExecutorOutcome("sofa merge bundle", err)
 	}
@@ -172,6 +176,10 @@ func (e *SofaMergeTaskExecutor) Execute(ctx context.Context, task nibworker.Assi
 	lookup := &executorSecretLookup{secrets: secretAccess, override: e.LookupEnv}
 	ledger := e.mergeLedger(payload)
 	gitAdapter := e.mergeGitAdapter(lookup.gitLookup, scope, ledger, runtimePrepareGitAuth(rt))
+	engine, cleanupEngine := e.mergeSandboxEngine(ctx, gitAdapter, rpcPrep)
+	if cleanupEngine != nil {
+		defer cleanupEngine()
+	}
 	result, runErr := ExecuteMergeCandidate(ctx, MergeCandidateRequest{
 		RunID:              payload.RunID,
 		MergeNodeAddr:      payload.MergeNodeAddr,
@@ -188,7 +196,7 @@ func (e *SofaMergeTaskExecutor) Execute(ctx context.Context, task nibworker.Assi
 		GitAdapter:         gitAdapter,
 		Ledger:             ledger,
 		AttemptScope:       &scope,
-		SandboxEngine:      e.mergeSandboxEngine(gitAdapter),
+		SandboxEngine:      engine,
 		BundleDir:          bundleDir,
 		ImportsDir:         payload.ImportsDir,
 		HostOS:             payload.HostOS,
@@ -204,12 +212,13 @@ func (e *SofaMergeTaskExecutor) materializeBundle(
 	task nibworker.AssignedTask,
 	payload SofaMergeTaskPayload,
 	rt nibworker.Runtime,
+	tempRoot string,
 ) (string, func(), error) {
 	store := e.BlobStore
 	if store == nil && rt != nil && rt.Artifacts() != nil {
 		store = runtimeBlobStore{artifacts: rt.Artifacts()}
 	}
-	bundleDir, _, cleanup, err := materializePlanBundle(ctx, task.Spec.Inputs, payload.BundleDir, store)
+	bundleDir, _, cleanup, err := materializePlanBundle(ctx, task.Spec.Inputs, payload.BundleDir, store, tempRoot)
 	if err != nil {
 		return "", nil, err
 	}
@@ -244,13 +253,21 @@ func (e *SofaMergeTaskExecutor) mergeGitAdapter(
 	return &attemptScopedGitAdapter{inner: base, scope: scope}
 }
 
-func (e *SofaMergeTaskExecutor) mergeSandboxEngine(gitAdapter git.Adapter) sandboxruntime.Engine {
+func (e *SofaMergeTaskExecutor) mergeSandboxEngine(
+	ctx context.Context,
+	gitAdapter git.Adapter,
+	prep rpcRunPreparation,
+) (sandboxruntime.Engine, func()) {
 	if e.SandboxEngine != nil {
-		return e.SandboxEngine
+		return e.SandboxEngine, nil
+	}
+	if prep.manager != nil {
+		rpcEngine := newSandboxRPCEngine(prep.manager, gitAdapter, false, sandboxRPCEngineOptions{})
+		return rpcEngine, combineRunCleanup(nil, rpcEngine, ctx)
 	}
 	container := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{GitAdapter: gitAdapter})
 	host := sandboxruntime.NewHostEngine(sandbox.ApplySofaHostEnvPolicy(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}))
-	return sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{Host: host, Container: container})
+	return sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{Host: host, Container: container}), nil
 }
 
 type mergeDigestInput struct {
