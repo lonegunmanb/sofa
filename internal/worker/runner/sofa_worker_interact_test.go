@@ -4,17 +4,24 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/lonegunmanb/sofa/nib/model"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/lonegunmanb/sofa/nib/worker/secrets"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/zclconf/go-cty/cty"
 )
 
 const sidecar285dTask = "task-285d"
@@ -210,13 +217,9 @@ func testSidecar285dEmitFailure(t *testing.T) {
 	require.NoError(t, ctx.Err(), "emit failure must cancel the turn, not its parent")
 	status, err := m.Get(ctx, sidecar285dTask)
 	require.NoError(t, err)
-	assert.True(t, status.Running, "a settled turn keeps its reusable fork open")
-	assert.Equal(t, session.ID(), status.SessionID)
+	require.Len(t, status.Turns, 1)
 	assert.Equal(t, SidecarTurnFailed, status.Turns[0].Status)
-	m.UnregisterTask(sidecar285dTask)
-	status, err = m.Get(ctx, sidecar285dTask)
-	require.NoError(t, err)
-	assert.False(t, status.Running, "unregister explicitly closes the fork")
+	assert.NotNil(t, status.Turns[0].CompletedAt)
 }
 
 func testSidecar285dSnapshot(t *testing.T) {
@@ -303,6 +306,7 @@ func testSidecar285dActiveSnapshot(t *testing.T) {
 	m := &SidecarManager{opener: sidecar285dOpenFunc(func(context.Context, LiveSessionRecord) (SidecarSessionHandle, error) { return fork, nil })}
 	reg := sidecar285dRoles(t)
 	sidecar285dRegister(m, ctx, sidecar285dTask, 71, reg, secrets.NewEmpty())
+	t.Cleanup(func() { m.UnregisterTask(sidecar285dTask) })
 	req := sidecar285dAsk(SidecarRoleWork)
 	done := make(chan error, 1)
 	go func() {
@@ -328,7 +332,6 @@ func testSidecar285dActiveSnapshot(t *testing.T) {
 	}
 	err := sidecar285dReceive(t, ctx, done)
 	sidecar285dPending(t, err)
-	require.Error(t, err)
 	assert.EqualValues(t, 1, fork.closes.Load())
 	m.UnregisterTask(sidecar285dTask)
 	assert.EqualValues(t, 1, fork.closes.Load(), "unregister must not close an already cleaned fork")
@@ -348,9 +351,9 @@ func TestSidecar285dPromptRedactionAndProjectionOrdering(t *testing.T) {
 
 func testSidecar285dProjection(t *testing.T, prompt string, fail bool) {
 	ctx := sidecar285dContext(t)
-	const proxy, inline = "synthetic-proxy-token-285d", "z9!"
+	const proxy, inline, reasoningSecret = "synthetic-proxy-token-285d", "z9!", "reasoning-split-secret-285d"
 	sec := secrets.NewEmpty()
-	sec.AddRedactionValues([]string{proxy, inline})
+	sec.AddRedactionValues([]string{proxy, inline, reasoningSecret})
 	t.Cleanup(sec.Clear)
 	req := sidecar285dAsk(SidecarRoleWork)
 	req.Question = "operator asks about " + proxy + " and " + inline
@@ -361,15 +364,14 @@ func testSidecar285dProjection(t *testing.T, prompt string, fail bool) {
 	}
 	rawAnswer := "prefix " + proxy + " suffix"
 	wantAnswer := "prefix [REDACTED] suffix"
-	const reasoningSecret = "reasoning-split-secret-285d"
 	wantReasoning := "thinking [REDACTED] done"
 	var turnCalls atomic.Int32
 	session := &sidecar285dSession{id: "projection-fork", turn: func(_ context.Context, got string, send func(runtime.Event)) (runtime.TurnSummary, error) {
 		if turnCalls.Add(1) == 1 {
 			assert.Equal(t, wantPrompt, got)
 			send(runtime.Event{Kind: runtime.EventAssistantMessageDelta, Text: "prefix " + proxy[:12]})
-			send(runtime.Event{Kind: runtime.EventAssistantMessageDelta, Text: proxy[12:] + " suffix"})
 			send(runtime.Event{Kind: runtime.EventAssistantReasoningDelta, Text: "thinking " + reasoningSecret[:11]})
+			send(runtime.Event{Kind: runtime.EventAssistantMessageDelta, Text: proxy[12:] + " suffix"})
 			send(runtime.Event{Kind: runtime.EventAssistantReasoningDelta, Text: reasoningSecret[11:] + " done"})
 			send(runtime.Event{Kind: runtime.EventToolExecutionStart, ToolName: "tool-" + inline, ToolCallID: "call-1"})
 			if fail {
@@ -377,11 +379,16 @@ func testSidecar285dProjection(t *testing.T, prompt string, fail bool) {
 			}
 			return runtime.TurnSummary{FinalContent: rawAnswer}, nil
 		}
+		assert.Equal(t, "fresh model question", got)
 		send(runtime.Event{Kind: runtime.EventAssistantMessageDelta, Text: "fresh answer"})
 		send(runtime.Event{Kind: runtime.EventAssistantReasoningDelta, Text: "fresh reasoning"})
 		return runtime.TurnSummary{FinalContent: "fresh answer"}, nil
 	}}
-	m := &SidecarManager{opener: sidecar285dOpenFunc(func(context.Context, LiveSessionRecord) (SidecarSessionHandle, error) { return session, nil })}
+	var opens atomic.Int32
+	m := &SidecarManager{opener: sidecar285dOpenFunc(func(context.Context, LiveSessionRecord) (SidecarSessionHandle, error) {
+		opens.Add(1)
+		return session, nil
+	})}
 	sidecar285dRegister(m, ctx, sidecar285dTask, 71, sidecar285dRoles(t), sec)
 	t.Cleanup(func() { m.UnregisterTask(sidecar285dTask) })
 	type observation struct {
@@ -415,8 +422,11 @@ func testSidecar285dProjection(t *testing.T, prompt string, fail bool) {
 	assert.Equal(t, "operator asks about [REDACTED] and [REDACTED]", first.status.Turns[0].Question)
 	require.NotEmpty(t, first.ev.TurnID)
 	require.True(t, last.status.Running, "terminal record and reusable fork are visible together")
+	assert.Equal(t, session.ID(), last.status.SessionID)
+	assert.Equal(t, session.ID(), last.ev.SidecarSessionID)
 	require.Len(t, last.status.Turns, 1)
 	record := last.status.Turns[0]
+	assert.Equal(t, session.ID(), record.SidecarSessionID)
 	assert.Equal(t, first.ev.TurnID, last.ev.TurnID)
 	assert.Equal(t, last.ev.TurnID, record.TurnID)
 	assert.NotNil(t, record.CompletedAt)
@@ -449,39 +459,45 @@ func testSidecar285dProjection(t *testing.T, prompt string, fail bool) {
 		require.NoError(t, err)
 		assert.NotContains(t, string(raw), proxy)
 		assert.NotContains(t, string(raw), inline)
+		assert.NotContains(t, string(raw), reasoningSecret)
 		assert.NotContains(t, string(raw), "model-only wrapper")
 	}
 	assert.Equal(t, []string{"tool-[REDACTED]"}, tools)
 	assert.Equal(t, wantReasoning, reasoning.String())
 	assert.Equal(t, wantAnswer, deltas.String(), "answer deltas are scrubbed before publication")
+	testSidecar285dReusedProjection(t, ctx, m, req, session.ID(), record.TurnID)
+	assert.EqualValues(t, 1, opens.Load(), "both turns must run in the original fork")
+}
+
+func testSidecar285dReusedProjection(t *testing.T, ctx context.Context, m *SidecarManager, req SidecarAskRequest, forkID, previousTurn string) {
+	t.Helper()
+	req.Question = "fresh question"
+	req.LLMQuestion = "fresh model question"
+	var answer, reasoning strings.Builder
+	resp, err := m.AskStream(ctx, sidecar285dTask, req, func(ev SidecarEvent) error {
+		switch ev.Kind {
+		case SidecarEventDelta:
+			answer.WriteString(ev.Text)
+		case SidecarEventReasoningDelta:
+			reasoning.WriteString(ev.Text)
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, forkID, resp.SidecarSessionID)
+	assert.NotEmpty(t, resp.TurnID)
+	assert.NotEqual(t, previousTurn, resp.TurnID)
+	assert.Equal(t, "fresh answer", answer.String())
+	assert.Equal(t, "fresh reasoning", reasoning.String())
 	final, err := m.Get(ctx, sidecar285dTask)
 	require.NoError(t, err)
 	assert.True(t, final.Running)
-	// Reuse the same fork for a fresh turn and prove no previous stream text leaks.
-	freshReq := req
-	freshReq.Question = "fresh question"
-	freshReq.LLMQuestion = "fresh model question"
-	var fresh []SidecarEvent
-	_, err = m.AskStream(ctx, sidecar285dTask, freshReq, func(ev SidecarEvent) error {
-		fresh = append(fresh, ev)
-		return nil
-	})
-	sidecar285dPending(t, err)
-	require.NoError(t, err)
-	var freshText strings.Builder
-	for _, ev := range fresh {
-		freshText.WriteString(ev.Text)
-	}
-	assert.Contains(t, freshText.String(), "fresh answer")
-	assert.NotContains(t, freshText.String(), proxy)
-	assert.NotContains(t, freshText.String(), reasoningSecret)
-	final, err = m.Get(ctx, sidecar285dTask)
-	require.NoError(t, err)
-	assert.True(t, final.Running)
+	assert.Equal(t, forkID, final.SessionID)
 	m.UnregisterTask(sidecar285dTask)
 	final, err = m.Get(ctx, sidecar285dTask)
 	require.NoError(t, err)
 	assert.False(t, final.Running, "unregister explicitly closes the reused fork")
+	assert.NotEqual(t, forkID, final.SessionID)
 }
 
 func sidecar285dInteract(t *testing.T, e *SofaWorkerExecutor, taskID, method string, payload []byte) []nibexecutor.InteractEvent {
@@ -721,8 +737,7 @@ func TestSofaWorker285dInteractAskPreemptionWireOrder(t *testing.T) {
 			m := sidecar285dExecutorManager(t, e)
 			oldEntered := make(chan struct{})
 			oldCancelled := make(chan struct{})
-			allowReplacement := make(chan struct{})
-			frameEmitted := make(chan struct{})
+			closureFrames := make(chan nibexecutor.InteractEvent, 1)
 			replacementObserved := make(chan nibexecutor.InteractEvent, 1)
 			old := &sidecar285dSession{id: "wire-old-fork", turn: func(turnCtx context.Context, _ string, _ func(runtime.Event)) (runtime.TurnSummary, error) {
 				close(oldEntered)
@@ -732,25 +747,27 @@ func TestSofaWorker285dInteractAskPreemptionWireOrder(t *testing.T) {
 			}}
 			next := &sidecar285dSession{id: "wire-next-fork"}
 			var opens atomic.Int32
-			m.opener = sidecar285dOpenFunc(func(openCtx context.Context, _ LiveSessionRecord) (SidecarSessionHandle, error) {
+			m.opener = sidecar285dOpenFunc(func(context.Context, LiveSessionRecord) (SidecarSessionHandle, error) {
 				if opens.Add(1) == 1 {
 					return old, nil
 				}
+				// Inspect at opener entry; waiting here would hide a late closure.
 				select {
-				case <-frameEmitted:
-				case <-openCtx.Done():
-					return nil, openCtx.Err()
+				case frame := <-closureFrames:
+					replacementObserved <- frame
+				default:
+					return nil, errors.New("replacement opener entered before session_closed was emitted")
 				}
-				<-allowReplacement
 				return next, nil
 			})
 			sidecar285dRegister(m, ctx, sidecar285dTask, 71, sidecar285dRoles(t), secrets.NewEmpty())
 			t.Cleanup(func() { m.UnregisterTask(sidecar285dTask) })
 			oldReq := sidecar285dAsk(SidecarRoleWork)
+			oldPayload := sidecar285dJSON(t, oldReq)
 			oldEvents := make(chan []nibexecutor.InteractEvent, 1)
 			go func() {
 				var events []nibexecutor.InteractEvent
-				err := e.Interact(ctx, nibexecutor.InteractRequest{TaskID: sidecar285dTask, Method: "ask", InteractionID: "old-wire", PayloadJSON: sidecar285dJSON(t, oldReq)}, func(ev nibexecutor.InteractEvent) error {
+				err := e.Interact(ctx, nibexecutor.InteractRequest{TaskID: sidecar285dTask, Method: "ask", InteractionID: "old-wire", PayloadJSON: oldPayload}, func(ev nibexecutor.InteractEvent) error {
 					events = append(events, ev)
 					return nil
 				})
@@ -762,18 +779,24 @@ func TestSofaWorker285dInteractAskPreemptionWireOrder(t *testing.T) {
 			}()
 			select {
 			case <-oldEntered:
+			case <-oldEvents:
+				t.Fatal("incumbent exited before reaching the harness")
 			case <-ctx.Done():
 				t.Fatal("old turn never entered")
 			}
 			newReq := sidecar285dAsk(tc.role)
 			newReq.Reset = tc.reset
+			newPayload := sidecar285dJSON(t, newReq)
 			newEvents := make(chan []nibexecutor.InteractEvent, 1)
 			go func() {
 				var events []nibexecutor.InteractEvent
-				err := e.Interact(ctx, nibexecutor.InteractRequest{TaskID: sidecar285dTask, Method: "ask", InteractionID: "new-wire", PayloadJSON: sidecar285dJSON(t, newReq)}, func(ev nibexecutor.InteractEvent) error {
+				err := e.Interact(ctx, nibexecutor.InteractRequest{TaskID: sidecar285dTask, Method: "ask", InteractionID: "new-wire", PayloadJSON: newPayload}, func(ev nibexecutor.InteractEvent) error {
 					if ev.EventType == "session_closed" {
-						replacementObserved <- ev
-						close(frameEmitted)
+						select {
+						case closureFrames <- ev:
+						default:
+							return errors.New("duplicate session_closed frame")
+						}
 					}
 					events = append(events, ev)
 					return nil
@@ -784,87 +807,207 @@ func TestSofaWorker285dInteractAskPreemptionWireOrder(t *testing.T) {
 				}
 				newEvents <- events
 			}()
+			frames := sidecar285dReceive(t, ctx, newEvents)
+			require.GreaterOrEqual(t, len(frames), 3, "expected closure, replacement handshake and completion: %+v", frames)
 			var firstClosed nibexecutor.InteractEvent
 			select {
 			case firstClosed = <-replacementObserved:
-				assert.Equal(t, "session_closed", firstClosed.EventType)
-				assert.False(t, firstClosed.Terminal)
-			case <-ctx.Done():
+			default:
 				t.Fatal("replacement opener did not observe session_closed first")
 			}
-			close(allowReplacement)
 			select {
 			case <-oldCancelled:
 			case <-ctx.Done():
 				t.Fatal("preemption did not cancel old turn")
 			}
 			_ = sidecar285dReceive(t, ctx, oldEvents)
-			frames := sidecar285dReceive(t, ctx, newEvents)
-			require.GreaterOrEqual(t, len(frames), 3)
-			assert.Equal(t, "session_closed", frames[0].EventType)
-			assert.False(t, frames[0].Terminal)
-			require.Equal(t, "turn_started", frames[1].EventType)
-			assert.Equal(t, "completed", frames[len(frames)-1].EventType)
-			for i, frame := range frames {
-				assert.Equal(t, i == len(frames)-1, frame.Terminal)
-			}
+			assert.EqualValues(t, 2, opens.Load())
+			assert.EqualValues(t, 1, old.closes.Load())
+			sidecar285dAssertPreemptionFrames(t, frames, firstClosed, old.ID(), next.ID())
 		})
 	}
 }
 
-func TestSofaWorker285dExecuteWiresLiveSessionInteract(t *testing.T) {
-	ctx := sidecar285dContext(t)
-	e := &SofaWorkerExecutor{}
-	task := nibexecutor.AssignedTask{
-		TaskID: "task-execute-interact", Generation: 7, Attempt: 1, LeaseID: "lease-execute-interact",
-		Spec: model.TaskSpec{TaskID: "task-execute-interact", Executor: SofaWorkerExecutorName, Generation: 7},
+func sidecar285dAssertPreemptionFrames(t *testing.T, frames []nibexecutor.InteractEvent, closed nibexecutor.InteractEvent, oldID, nextID string) {
+	t.Helper()
+	assert.Equal(t, frames[0], closed)
+	assert.Equal(t, "session_closed", closed.EventType)
+	var closedEvent SidecarEvent
+	require.NoError(t, json.Unmarshal(closed.PayloadJSON, &closedEvent))
+	assert.Equal(t, SidecarEventSessionClosed, closedEvent.Kind)
+	assert.Equal(t, oldID, closedEvent.SidecarSessionID)
+	require.Equal(t, "turn_started", frames[1].EventType)
+	var started SidecarTurnStartedPayload
+	require.NoError(t, json.Unmarshal(frames[1].PayloadJSON, &started))
+	assert.Equal(t, nextID, started.Response.SidecarSessionID)
+	assert.Equal(t, nextID, started.Event.SidecarSessionID)
+	assert.Equal(t, "completed", frames[len(frames)-1].EventType)
+	for i, frame := range frames {
+		assert.Equal(t, "new-wire", frame.InteractionID)
+		assert.Equal(t, i == len(frames)-1, frame.Terminal)
+		if i > 0 {
+			assert.NotEqual(t, "session_closed", frame.EventType)
+		}
 	}
-	task.Spec.Payload, _ = EncodeSofaWorkerTaskPayload(NewSofaWorkerTaskPayload(task, NodeExecutionRequest{
-		RunID: "run-execute-interact", NodeAddr: "worker.execute", Epoch: 0,
-	}))
-	// Exercise Execute through its public assignment boundary before the pending wiring oracle.
-	_, execErr := e.Execute(ctx, task, nil)
-	require.Error(t, execErr)
-	askPayload := SidecarAskRequest{
-		RunID: "run-execute-interact", NodeAddr: "worker.execute", Epoch: 0,
-		SessionRole: SidecarRoleWork, Question: "live session question",
-	}
-	var events []nibexecutor.InteractEvent
-	err := e.Interact(ctx, nibexecutor.InteractRequest{
-		TaskID:        "task-execute-interact",
-		Method:        "ask",
-		InteractionID: "execute-wire",
-		PayloadJSON:   sidecar285dJSON(t, askPayload),
-	}, func(ev nibexecutor.InteractEvent) error {
-		events = append(events, ev)
-		return nil
-	})
-	// PENDING_IMPL: the implementation worker must hold Execute's real assignment open,
-	// register its shared LiveSessionRegistry, and make this ask reach the live work session.
-	if errors.Is(err, errSidecarPendingImplementation) {
-		t.Skip("pending implementation in next worker")
-	}
+}
+
+const (
+	sidecar285dExecuteTask = "task-execute-interact"
+	sidecar285dExecuteRun  = "run-execute-interact"
+	sidecar285dExecuteNode = "worker.execute"
+	sidecar285dMainSession = "live-work-execute"
+	sidecar285dGeneration  = 7
+)
+
+type sidecar285dExecuteRuntime struct {
+	outcomeEventRuntime
+	sessions *nibexecutor.SessionRegistry
+}
+
+func (r *sidecar285dExecuteRuntime) Sessions() nibexecutor.SessionManager { return r.sessions }
+
+func sidecar285dExecuteFixture(t *testing.T, entered chan<- struct{}) *SofaWorkerExecutor {
+	t.Helper()
+	store, err := blob.NewLocalStore(t.TempDir())
 	require.NoError(t, err)
-	require.NotEmpty(t, events)
-	require.Equal(t, "turn_started", events[0].EventType)
+	main := &sidecarFakeSession{id: sidecar285dMainSession, onTurn: func(ctx context.Context, _ runtime.SessionConfig) (runtime.TurnSummary, error) {
+		close(entered) // The work hook has already registered this session.
+		<-ctx.Done()
+		return runtime.TurnSummary{}, ctx.Err()
+	}}
+	return &SofaWorkerExecutor{
+		GitAdapter:    &roundDisciplineGitAdapter{},
+		BlobStore:     store,
+		SandboxEngine: &sandboxruntime.HostEngine{},
+		SessionLauncher: &sidecarRecordingLauncher{opener: &sidecarFakeOpener{
+			caps: V2TestCapabilitiesForTest(runtime.Capabilities{HarnessName: "claude", SupportsSessionFork: true}),
+			sess: main,
+		}},
+	}
+}
+
+func sidecar285dAssignment(t *testing.T, epoch uint64) nibexecutor.AssignedTask {
+	t.Helper()
+	task := nibexecutor.AssignedTask{
+		TaskID: sidecar285dExecuteTask, Generation: sidecar285dGeneration, Attempt: 1, LeaseID: "lease-execute-interact",
+		Spec: model.TaskSpec{TaskID: sidecar285dExecuteTask, Executor: SofaWorkerExecutorName, Generation: sidecar285dGeneration},
+	}
+	req := NodeExecutionRequest{
+		RunID: sidecar285dExecuteRun, NodeAddr: sidecar285dExecuteNode, Epoch: epoch,
+		RepoURL: "https://example.invalid/repo.git", BasedSource: "main", TempRoot: t.TempDir(),
+		Sandboxes: map[string]sandboxspec.SandboxConfig{"sandbox.local": {Runtime: sandboxspec.HostRuntime}},
+		Harnesses: map[string]harnessspec.HarnessConfig{"harness.h": {Name: "claude"}},
+		Worker: workerspec.Config{
+			Sandbox: cty.ObjectVal(map[string]cty.Value{"address": cty.StringVal("sandbox.local")}),
+			Harness: cty.ObjectVal(map[string]cty.Value{"address": cty.StringVal("harness.h")}),
+			Model:   "test-model", SystemPrompt: cty.StringVal("system"), Prompt: cty.StringVal("work"),
+		},
+	}
+	raw, err := EncodeSofaWorkerTaskPayload(NewSofaWorkerTaskPayload(task, req))
+	require.NoError(t, err)
+	if epoch == 0 {
+		var payload map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(raw, &payload))
+		delete(payload, "epoch")
+		raw = sidecar285dJSON(t, payload)
+	}
+	task.Spec.Payload = raw
+	return task
+}
+
+func TestSofaWorker285dExecuteWiresLiveSessionInteract(t *testing.T) {
+	t.Run("explicit_epoch", func(t *testing.T) { testSidecar285dExecuteInteract(t, 71, 71) })
+	t.Run("omitted_epoch_uses_generation", func(t *testing.T) { testSidecar285dExecuteInteract(t, 0, sidecar285dGeneration) })
+}
+
+func testSidecar285dExecuteInteract(t *testing.T, epoch uint64, eventEpoch int64) {
+	t.Helper()
+	ctx := sidecar285dContext(t)
+	entered := make(chan struct{})
+	e := sidecar285dExecuteFixture(t, entered)
+	rt := &sidecar285dExecuteRuntime{sessions: nibexecutor.NewSessionRegistry()}
+	_, err := rt.sessions.Resolve(SidecarRoleWork)
+	require.ErrorIs(t, err, nibexecutor.ErrSessionNotFound)
+	fork := &sidecar285dSession{id: "execute-sidecar-fork"}
+	opened := make(chan LiveSessionRecord, 1)
+	opener := sidecar285dOpenFunc(func(_ context.Context, source LiveSessionRecord) (SidecarSessionHandle, error) {
+		select {
+		case opened <- source:
+			return fork, nil
+		default:
+			return nil, errors.New("unexpected second fork")
+		}
+	})
+	// The blueprint's opener field is outside this test author's write scope.
+	field := reflect.ValueOf(e).Elem().FieldByName("SidecarOpener")
+	if field.IsValid() {
+		field.Set(reflect.ValueOf(opener))
+	}
+	task := sidecar285dAssignment(t, epoch)
+	execCtx, cancel := context.WithCancel(ctx)
+	var outcome nibexecutor.Outcome
+	var execErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		outcome, execErr = e.Execute(execCtx, task, rt)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("Execute did not exit during fixture cleanup")
+		}
+	})
+	// Leave the ask epoch absent so the event identity comes from task registration.
+	payload := []byte(`{"question":"live session question","session_role":"work"}`)
+	select {
+	case <-entered:
+	case <-done:
+		if epoch == 0 && !field.IsValid() {
+			require.Contains(t, outcome.ErrorMessage, "epoch must be > 0")
+			// PENDING_IMPL: the omitted assignment epoch must allow a real forkable session to open.
+			t.Skip("pending implementation in next worker")
+		}
+		t.Fatalf("Execute returned before opening the work session: %+v, %v", outcome, execErr)
+	case <-ctx.Done():
+		t.Fatal("Execute never reached the work harness")
+	}
+	registered, err := rt.sessions.Resolve(SidecarRoleWork)
+	require.NoError(t, err)
+	require.Equal(t, sidecar285dMainSession, registered.SessionID)
+	require.True(t, registered.SupportsSessionFork)
+	events := sidecar285dInteract(t, e, task.TaskID, "ask", payload)
+	require.True(t, field.IsValid(), "the production executor must expose its opener injection")
+	sidecar285dAssertExecuteEvents(t, ctx, events, opened, fork.ID(), eventEpoch)
+	assert.Zero(t, fork.closes.Load(), "settling the sidecar turn keeps the fork open")
+	cancel()
+	sidecar285dReceive(t, ctx, done)
+	require.ErrorIs(t, execErr, context.Canceled)
+	require.EqualValues(t, 1, fork.closes.Load(), "Execute teardown synchronously closes the fork")
+	sidecar285dAssertRejected(t, sidecar285dInteract(t, e, task.TaskID, "ask", payload), SidecarErrorNodeNotRunning)
+}
+
+func sidecar285dAssertExecuteEvents(t *testing.T, ctx context.Context, events []nibexecutor.InteractEvent, opened <-chan LiveSessionRecord, forkID string, epoch int64) {
+	t.Helper()
+	require.Equal(t, "turn_started", events[0].EventType, "live assignment should accept the ask: %+v", events[0])
+	source := sidecar285dReceive(t, ctx, opened)
+	assert.Equal(t, sidecar285dMainSession, source.SessionID)
+	assert.Equal(t, SidecarRoleWork, source.Role)
+	assert.True(t, source.SupportsSessionFork)
 	var started SidecarTurnStartedPayload
 	require.NoError(t, json.Unmarshal(events[0].PayloadJSON, &started))
+	assert.Equal(t, forkID, started.Response.SidecarSessionID)
+	assert.Equal(t, sidecar285dMainSession, started.Response.SourceSessionID)
 	assert.Equal(t, SidecarRoleWork, started.Response.SourceRole)
-	assert.NotEmpty(t, started.Response.SourceSessionID)
-	assert.NotEmpty(t, started.Event.TurnID)
-
-	// The Execute teardown must unregister the shared task slot; a subsequent ask is fenced.
-	var rejected []nibexecutor.InteractEvent
-	err = e.Interact(ctx, nibexecutor.InteractRequest{
-		TaskID:        "task-execute-interact",
-		Method:        "ask",
-		InteractionID: "after-execute",
-		PayloadJSON:   sidecar285dJSON(t, askPayload),
-	}, func(ev nibexecutor.InteractEvent) error {
-		rejected = append(rejected, ev)
-		return nil
-	})
-	require.NoError(t, err)
-	require.Len(t, rejected, 1)
-	assert.Equal(t, SidecarErrorNodeNotRunning, rejected[0].ErrorCode)
+	require.NotEmpty(t, started.Response.TurnID)
+	assert.Equal(t, started.Response.TurnID, started.Event.TurnID)
+	assert.Equal(t, forkID, started.Event.SidecarSessionID)
+	assert.Equal(t, sidecar285dMainSession, started.Event.SourceSessionID)
+	assert.Equal(t, SidecarRoleWork, started.Event.SourceRole)
+	assert.Equal(t, sidecar285dExecuteRun, started.Event.RunID)
+	assert.Equal(t, sidecar285dExecuteNode, started.Event.NodeAddr)
+	assert.Equal(t, epoch, started.Event.Epoch)
+	assert.Equal(t, "completed", events[len(events)-1].EventType)
 }

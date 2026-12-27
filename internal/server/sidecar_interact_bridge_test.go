@@ -133,11 +133,15 @@ func bridge285dNetworkRequest(ctx context.Context, srv *Server, method, path, bo
 }
 
 func bridge285dRequest(ctx context.Context, srv *Server, method, path, body string) *httptest.ResponseRecorder {
+	return bridge285dHandlerRequest(ctx, srv.PublicHandler(), method, path, body)
+}
+
+func bridge285dHandlerRequest(ctx context.Context, handler http.Handler, method, path, body string) *httptest.ResponseRecorder {
 	req := httptest.NewRequestWithContext(ctx, method, path, strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+sidecarTestToken)
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
-	srv.PublicHandler().ServeHTTP(rec, req)
+	handler.ServeHTTP(rec, req)
 	return rec
 }
 
@@ -486,6 +490,7 @@ func testBridge285dStop(t *testing.T, stop func(*Server, context.Context) error)
 	ctx := bridge285dContext(t)
 	srv, backend, client := bridge285dServer(t)
 	require.NoError(t, srv.Start(ctx), "shutdown regression must exercise the serving branch")
+	handler := srv.PublicHandler()
 	const active = 2
 	cancelling, exited := make(chan struct{}, active), make(chan struct{}, active)
 	release := make(chan struct{})
@@ -538,15 +543,15 @@ func testBridge285dStop(t *testing.T, stop func(*Server, context.Context) error)
 	result := bridge285dReceive(t, ctx, stopped)
 	require.NoError(t, result.err)
 	assert.Equal(t, active, result.drained)
-	require.NoError(t, stop(srv, ctx), "repeat shutdown must be safe")
-	// The retained handler must reject new streams after the real listener has drained.
-	rec := bridge285dRequest(ctx, srv, http.MethodPost, workerSidecarPath, `{"question":"after stop"}`)
+	// The handler captured before shutdown must reject new streams after the first stop.
+	rec := bridge285dHandlerRequest(ctx, handler, http.MethodPost, workerSidecarPath, `{"question":"after stop"}`)
 	assert.NotEqual(t, http.StatusAccepted, rec.Code)
 	select {
 	case call := <-client.calls:
 		t.Fatalf("shutdown admitted a new stream: %+v", call)
 	default:
 	}
+	require.NoError(t, stop(srv, ctx), "repeat shutdown must be safe")
 }
 
 func TestSidecar285dBridgeZeroValueStop(t *testing.T) {
