@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 
+	internalsession "github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/session"
@@ -53,18 +54,18 @@ type NodeOutcome struct {
 // carries both expert opinions plus the exact e2 ResultJSON so a later epoch can publish the
 // approved work without rerunning the terminated session.
 type ArbitrationDecisionPayload struct {
-	TriggerRound      int                        `json:"trigger_round"`
-	RouteReason       string                     `json:"route_reason,omitempty"`
-	SplitReason       string                     `json:"split_reason,omitempty"`
-	IsOverrideConfirm bool                       `json:"is_override_confirm,omitempty"`
-	IsBudgetExhausted bool                       `json:"is_budget_exhausted,omitempty"`
-	ArbitrationsUsed  int                        `json:"arbitrations_used,omitempty"`
-	MaxArbitrations   int                        `json:"max_arbitrations,omitempty"`
-	FailedCriteria    []string                   `json:"failed_criteria,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	QCSummary         string                     `json:"qc_summary,omitempty"`
-	Expert1           *session.ArbitratorOpinion `json:"expert1,omitempty"`
-	Expert2           *session.ArbitratorOpinion `json:"expert2,omitempty"`
-	ResultJSON        json.RawMessage            `json:"result_json,omitempty"`
+	TriggerRound      int                                `json:"trigger_round"`
+	RouteReason       string                             `json:"route_reason,omitempty"`
+	SplitReason       string                             `json:"split_reason,omitempty"`
+	IsOverrideConfirm bool                               `json:"is_override_confirm,omitempty"`
+	IsBudgetExhausted bool                               `json:"is_budget_exhausted,omitempty"`
+	ArbitrationsUsed  int                                `json:"arbitrations_used,omitempty"`
+	MaxArbitrations   int                                `json:"max_arbitrations,omitempty"`
+	FailedCriteria    []string                           `json:"failed_criteria,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	QCSummary         string                             `json:"qc_summary,omitempty"`
+	Expert1           *internalsession.ArbitratorOpinion `json:"expert1,omitempty"`
+	Expert2           *internalsession.ArbitratorOpinion `json:"expert2,omitempty"`
+	ResultJSON        json.RawMessage                    `json:"result_json,omitempty"`
 	// CheckpointSeq/FinalSHA/HasArtifacts/ArtifactsSHA256 bind an approve_e2 ruling to the exact
 	// arbitration pause checkpoint. They are immutable evidence, never re-derived on resume.
 	CheckpointSeq   uint64 `json:"checkpoint_seq,omitempty"`

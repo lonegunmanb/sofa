@@ -19,8 +19,10 @@ package nibboundary
 
 import (
 	"go/ast"
+	"go/token"
 	"go/types"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -33,7 +35,30 @@ const (
 	msgNIB001    = "[NIB001] nib package must not import sofa-private package %q | FIX: move shared types/helpers into nib/ or inject sofa-specific behavior via an interface."
 	msgNIB002    = "[NIB002] nib package must remain HCL/DAG-agnostic and must not import %q | FIX: move HCL/cty schema or evaluation logic to sofa/internal/ and pass pure Go DTOs or json.RawMessage into nib/."
 	msgNIB003    = "[NIB003] nib package must be standalone and must not import non-nib sofa package %q | FIX: move shared types/helpers into nib/ (including nib/pkg/...); nib/ may only import packages under github.com/lonegunmanb/sofa/nib/."
+	msgNIB004    = "[NIB004] nib/session must remain sofa-QC-domain agnostic: forbidden %s %q | FIX: move sofa QC/negotiation policy to internal/session and inject it through SessionPolicy, LockedPhasePolicy, HandoffPolicy, or ExemptProtocolTools."
 )
+
+type domainLeakRule struct {
+	name string
+	re   *regexp.Regexp
+}
+
+var nibSessionDomainLeakRules = []domainLeakRule{
+	{name: "sofa QC tool namespace", re: regexp.MustCompile(`(?i)sofa_qc`)},
+	{name: "sofa arbitration tool namespace", re: regexp.MustCompile(`(?i)sofa_arbitrator`)},
+	{name: "expert role literal", re: regexp.MustCompile(`(?i)^expert[12]$`)},
+	{name: "negotiation domain identifier", re: regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:negotiation[_-]?(?:tool|phase|round|state|gate|lock|policy|role|mode|budget|ledger|reason|only)|(?:hosttool|sofa|qc|worker)[_-]?negotiation|set[_-]?negotiation[_-]?only)`)},
+	{name: "QC handoff symbol", re: regexp.MustCompile(`(?i)qchandoff`)},
+	{name: "QC list-issues symbol", re: regexp.MustCompile(`(?i)qclist`)},
+	{name: "QC completed outcome", re: regexp.MustCompile(`(?i)(outcomeqc|qc_completed|qccompleted)`)},
+	{name: "QC canonical path symbol", re: regexp.MustCompile(`(?i)(qccanonical|canonicalqc|qcpath|resolveqcpath)`)},
+	{name: "QC role helper", re: regexp.MustCompile(`(?i)(isreadonlyqc|isqchandoffrole|isqc)`)},
+	{name: "QC boolean flag", re: regexp.MustCompile(`\bIsQC\b`)},
+	{name: "QC namespace token", re: regexp.MustCompile(`(?i)sofa_qc_|/qc/|_qc_`)},
+	{name: "QC-prefixed identifier", re: regexp.MustCompile(`(?i)\bqc[a-z0-9_]`)},
+	{name: "standalone QC token", re: regexp.MustCompile(`(?i)\bqc\b`)},
+	{name: "embedded QC identifier", re: regexp.MustCompile(`(?i)[a-z0-9]qc[a-z0-9]`)},
+}
 
 // Analyzer reports NIB001 violations when any nib/... package imports a
 // sofa-private package (internal/..., cmd/..., or tools/...).
@@ -56,7 +81,56 @@ func run(pass *analysis.Pass) (any, error) {
 			reportImport(pass, spec, importPath)
 		}
 	}
+	reportNibSessionDomainLeakage(pass)
 	return nil, nil
+}
+
+func reportNibSessionDomainLeakage(pass *analysis.Pass) {
+	if !isNibSessionPkg(pass.Pkg) {
+		return
+	}
+	for _, file := range pass.Files {
+		if strings.HasSuffix(pass.Fset.Position(file.Pos()).Filename, "_test.go") {
+			continue
+		}
+		scanNibSessionDomainFile(pass, file)
+	}
+}
+
+func scanNibSessionDomainFile(pass *analysis.Pass, file *ast.File) {
+	for _, group := range file.Comments {
+		reportDomainLeakValue(pass, group.Pos(), "comment", group.Text())
+	}
+	ast.Inspect(file, func(node ast.Node) bool {
+		switch typed := node.(type) {
+		case *ast.Ident:
+			reportDomainLeakValue(pass, typed.NamePos, "identifier", typed.Name)
+		case *ast.BasicLit:
+			if typed.Kind != token.STRING {
+				return true
+			}
+			value := typed.Value
+			if unquoted, err := strconv.Unquote(typed.Value); err == nil {
+				value = unquoted
+			}
+			reportDomainLeakValue(pass, typed.ValuePos, "string literal", value)
+		}
+		return true
+	})
+}
+
+func reportDomainLeakValue(pass *analysis.Pass, pos token.Pos, kind, value string) {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return
+	}
+	for _, rule := range nibSessionDomainLeakRules {
+		if !rule.re.MatchString(trimmed) {
+			continue
+		}
+		pass.Reportf(pos, msgNIB004, kind, rule.name)
+		return
+	}
 }
 
 // reportImport applies each boundary rule independently so a file that mixes
@@ -80,8 +154,18 @@ func reportImport(pass *analysis.Pass, spec *ast.ImportSpec, importPath string) 
 // "github.com/lonegunmanb/sofa/nib_test") are included because nib tests must
 // also stay decoupled from sofa/internal/... for future repo extraction.
 func isTargetNibPkg(pkg *types.Package) bool {
+	rel := nibRelativePath(pkg)
+	return rel == "nib" || strings.HasPrefix(rel, "nib/")
+}
+
+func isNibSessionPkg(pkg *types.Package) bool {
+	rel := nibRelativePath(pkg)
+	return rel == "nib/session" || strings.HasPrefix(rel, "nib/session/")
+}
+
+func nibRelativePath(pkg *types.Package) string {
 	if pkg == nil {
-		return false
+		return ""
 	}
 	p := filepath.ToSlash(pkg.Path())
 	rel, ok := strings.CutPrefix(p, modulePrefix)
@@ -93,8 +177,7 @@ func isTargetNibPkg(pkg *types.Package) bool {
 			rel = p
 		}
 	}
-	rel = strings.TrimSuffix(rel, "_test")
-	return rel == "nib" || strings.HasPrefix(rel, "nib/")
+	return strings.TrimSuffix(rel, "_test")
 }
 
 var forbiddenRoots = []string{

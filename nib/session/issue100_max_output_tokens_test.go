@@ -11,6 +11,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/lonegunmanb/sofa/nib/provider"
+	turngatedomain "github.com/lonegunmanb/sofa/nib/session/gen/turngate/domain"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -698,17 +699,26 @@ func TestIssue100_CrossPhaseRecovery(t *testing.T) {
 		var events []runtime.Event
 
 		res, err := RunGenericPhase(ctx, GenericPhaseConfig{
-			Opener:             opener,
-			Prompt:             "audit the change",
-			ReadOnly:           true,
-			IsQC:               true,
+			Opener:   opener,
+			Prompt:   "audit the change",
+			ReadOnly: true,
+			Policy: SessionPolicy{
+				ReviewOnly:           true,
+				SuppressDiarySummary: true,
+				OutputTruncationGuidance: func(terminalTool string) string {
+					if terminalTool == "" {
+						terminalTool = "sofa_qc_submit_verdict"
+					}
+					return "Continue the read-only audit in smaller inspection steps, keep your output concise, record minor non-blocking observations as severity nit or suggestion, include realistic_trigger for any blocker, and finish the audit by calling " + terminalTool + " (pass requires zero open blockers; revise requires at least one open blocker)."
+				},
+			},
 			NativeTerminalTool: "sofa_qc_submit_verdict",
 			OnEvent:            func(ev runtime.Event) { events = append(events, ev) },
 			BuildProtocolTools: func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
 				specs := []runtime.HostToolSpec{{Name: "sofa_qc_submit_verdict", RequiresNonHostDrain: true}}
 				handlers := map[string]runtime.ToolHandler{
 					"sofa_qc_submit_verdict": gates.WrapHostTool("sofa_qc_submit_verdict", HostToolHandoff, "", func(_ context.Context, _ runtime.ToolInvocation) (runtime.ToolOutput, error) {
-						gates.CompleteRound(PhaseOutcome{Status: OutcomeQCCompleted, Summary: "audit completed after truncation recovery", Payload: "pass"})
+						gates.CompleteRound(PhaseOutcome{Status: OutcomeSucceeded, Summary: "audit completed after truncation recovery", Payload: "pass"})
 						return modelAcceptedJSON(map[string]any{"accepted": true}), nil
 					}),
 				}
@@ -717,7 +727,7 @@ func TestIssue100_CrossPhaseRecovery(t *testing.T) {
 			},
 		})
 		require.NoError(t, err)
-		assert.Equal(t, OutcomeQCCompleted, res.Outcome.Status)
+		assert.Equal(t, OutcomeSucceeded, res.Outcome.Status)
 		assert.Equal(t, "pass", res.Outcome.Payload)
 		assert.Len(t, opener.opened, 1)
 		assert.Equal(t, 2, sess.promptCount())
@@ -726,7 +736,7 @@ func TestIssue100_CrossPhaseRecovery(t *testing.T) {
 		assert.Contains(t, warnings[0].Text, "1/3")
 	})
 
-	t.Run("RunArbitratorPhase", func(t *testing.T) {
+	t.Run("RunGenericPhase_ProtocolReminderFreshRecovery", func(t *testing.T) {
 		ctx := context.Background()
 		poisoned := newIssue100Session("issue100-arb-poisoned")
 		poisoned.turns = []issue100Turn{
@@ -734,7 +744,7 @@ func TestIssue100_CrossPhaseRecovery(t *testing.T) {
 				return runtime.TurnSummary{}, issue100TruncationError()
 			},
 			func(_ context.Context, _ *issue100Session, prompt string, _ func(runtime.Event)) (runtime.TurnSummary, error) {
-				assert.Contains(t, prompt, ArbitratorOpinionToolName)
+				assert.Contains(t, prompt, "test_submit_opinion")
 				assert.NotContains(t, strings.ToLower(prompt), "workspace")
 				assert.NotContains(t, strings.ToLower(prompt), "patch")
 				return runtime.TurnSummary{}, issue100OrphanError()
@@ -747,33 +757,47 @@ func TestIssue100_CrossPhaseRecovery(t *testing.T) {
 			assert.Empty(t, cfg.SessionID)
 			assert.Empty(t, cfg.ResumeSessionID)
 			assert.Contains(t, prompt, "arbitrate issue 100")
-			assert.Contains(t, prompt, ArbitratorOpinionToolName)
-			out := issue100CallHost(t, tctx, cfg, "tc-arb-opinion", ArbitratorOpinionToolName, map[string]any{
-				"verdict": ArbitratorVerdictOverruleQC,
-				"summary": "QC neglected the passing integration test",
-				"evidence": []map[string]any{
-					{"file": "nib/session/runner.go", "line": 1, "quote": "verified"},
-				},
+			assert.Contains(t, prompt, "test_submit_opinion")
+			out := issue100CallHost(t, tctx, cfg, "tc-arb-opinion", "test_submit_opinion", map[string]any{
+				"verdict": "approve",
+				"summary": "verified the integration test",
 			})
 			require.Equal(t, runtime.HostToolResultSuccess, out.ResultType, out.TextResultForLLM)
 			return runtime.TurnSummary{TurnID: "arb-turn-1", FinalContent: "opinion submitted"}, nil
 		})
 		opener := &issue100Opener{sessions: []*issue100Session{poisoned, fresh}}
 		var events []runtime.Event
-		criteria := map[string]string{"tests": "must pass"}
 
-		res, err := RunArbitratorPhase(ctx, ArbitratorSessionConfig{
-			Opener:     opener,
-			Prompt:     "arbitrate issue 100",
-			Criteria:   criteria,
-			ExpertRole: "expert1",
-			OnEvent:    func(ev runtime.Event) { events = append(events, ev) },
+		res, err := RunGenericPhase(ctx, GenericPhaseConfig{
+			Opener:                 opener,
+			Prompt:                 "arbitrate issue 100",
+			EnableRecovery:         true,
+			RecoveryRole:           "reviewer",
+			SessionRole:            "reviewer",
+			ReadOnly:               true,
+			ReadOnlyExecMode:       turngatedomain.ReadOnlyExecAllow,
+			SuppressHumanBoardGate: true,
+			ProtocolReminder:       "Protocol reminder: finish by calling test_submit_opinion.",
+			NativeTerminalTool:     "test_submit_opinion",
+			Policy:                 testReadOnlyPolicy("reviewer"),
+			OnEvent:                func(ev runtime.Event) { events = append(events, ev) },
+			BuildProtocolTools: func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
+				specs := []runtime.HostToolSpec{{Name: "test_submit_opinion", RequiresNonHostDrain: true}}
+				handlers := map[string]runtime.ToolHandler{
+					"test_submit_opinion": gates.WrapHostTool("test_submit_opinion", HostToolHandoff, "", func(_ context.Context, _ runtime.ToolInvocation) (runtime.ToolOutput, error) {
+						gates.CompleteRound(PhaseOutcome{Status: OutcomeSucceeded, Summary: "opinion submitted", Payload: "approve"})
+						return modelAcceptedJSON(map[string]any{"accepted": true}), nil
+					}),
+				}
+				gates.RegisterHostToolSpecs(specs)
+				return specs, handlers
+			},
 		})
 		require.NoError(t, err)
-		assert.Equal(t, ArbitratorVerdictOverruleQC, res.Opinion.Verdict)
-		assert.Equal(t, "expert1", res.Opinion.ExpertRole)
+		assert.Equal(t, OutcomeSucceeded, res.Outcome.Status)
+		assert.Equal(t, "approve", res.Outcome.Payload)
 		assert.Equal(t, "issue100-arb-fresh", res.SessionID)
-		assert.Len(t, opener.opened, 2, "arbitrator must use Issue #82 fresh-session recovery parity")
+		assert.Len(t, opener.opened, 2, "generic phase protocol reminder must use Issue #82 fresh-session recovery parity")
 		assert.Empty(t, opener.opened[1].SessionID)
 		assert.Empty(t, opener.opened[1].ResumeSessionID)
 		assert.Contains(t, opener.opened[1].SystemPrompt, "workspace edits from prior turns remain on disk")
@@ -789,7 +813,7 @@ func TestIssue100_CrossPhaseRecovery(t *testing.T) {
 		assert.True(t, sawRecovery)
 	})
 
-	t.Run("RunGenericPhase_Negotiation", func(t *testing.T) {
+	t.Run("RunGenericPhase_LockedPhase", func(t *testing.T) {
 		ctx := context.Background()
 		sess := newIssue100Session("issue100-negotiation")
 		sess.turns = []issue100Turn{
@@ -797,13 +821,13 @@ func TestIssue100_CrossPhaseRecovery(t *testing.T) {
 				return runtime.TurnSummary{}, issue100TruncationError()
 			},
 			func(tctx context.Context, s *issue100Session, prompt string, _ func(runtime.Event)) (runtime.TurnSummary, error) {
-				assert.Contains(t, prompt, "sofa_qc_respond_review")
+				assert.Contains(t, prompt, "test_review_tool")
 				lower := strings.ToLower(prompt)
 				assert.NotContains(t, lower, "workspace")
 				assert.NotContains(t, lower, "patch")
-				out := issue100CallHost(t, tctx, s.cfg, "tc-negotiation", "sofa_qc_respond_review", map[string]any{
+				out := issue100CallHost(t, tctx, s.cfg, "tc-locked-phase", "test_review_tool", map[string]any{
 					"decisions": []map[string]any{
-						{"issue_id": "QC-001", "action": "accept", "rationale": "failing test was fixed"},
+						{"issue_id": "BLOCK-001", "action": "accept", "rationale": "failing test was fixed"},
 					},
 				})
 				require.Equal(t, runtime.HostToolResultSuccess, out.ResultType, out.TextResultForLLM)
@@ -815,14 +839,14 @@ func TestIssue100_CrossPhaseRecovery(t *testing.T) {
 
 		res, err := RunGenericPhase(ctx, GenericPhaseConfig{
 			Opener:             opener,
-			Prompt:             "negotiate QC-001",
-			NegotiationOnly:    true,
-			NativeTerminalTool: "sofa_qc_respond_review",
+			Prompt:             "resolve blocker BLOCK-001",
+			Policy:             testLockedPhasePolicy("locked phase active: call test_review_tool", "test_review_tool"),
+			NativeTerminalTool: "test_review_tool",
 			OnEvent:            func(ev runtime.Event) { events = append(events, ev) },
 			BuildProtocolTools: func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
-				specs := []runtime.HostToolSpec{{Name: "sofa_qc_respond_review", RequiresNonHostDrain: true}}
+				specs := []runtime.HostToolSpec{{Name: "test_review_tool", RequiresNonHostDrain: true}}
 				handlers := map[string]runtime.ToolHandler{
-					"sofa_qc_respond_review": gates.WrapHostTool("sofa_qc_respond_review", HostToolNegotiation, "", func(_ context.Context, _ runtime.ToolInvocation) (runtime.ToolOutput, error) {
+					"test_review_tool": gates.WrapHostTool("test_review_tool", HostToolLockedPhase, "", func(_ context.Context, _ runtime.ToolInvocation) (runtime.ToolOutput, error) {
 						gates.CompleteRound(PhaseOutcome{Status: OutcomeSucceeded, Summary: "accepted"})
 						return modelAcceptedJSON(map[string]any{"accepted": true}), nil
 					}),

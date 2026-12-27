@@ -9,17 +9,17 @@ import (
 )
 
 const (
-	qcDefaultWorkspaceRoot              = "/workspace"
-	qcDefaultArtifactsRoot              = "/.sofa/artifacts"
-	qcCanonicalArtifactsRoot            = "/.sofa/rw/artifacts"
-	qcRelativeArtifactsPrefix           = ".sofa/artifacts/"
-	qcRelativeArtifactsDirName          = ".sofa/artifacts"
-	qcRelativeCanonicalArtifactsPrefix  = ".sofa/rw/artifacts/"
-	qcRelativeCanonicalArtifactsDirName = ".sofa/rw/artifacts"
+	defaultWorkspaceRoot              = "/workspace"
+	defaultArtifactsRoot              = "/.sofa/artifacts"
+	canonicalArtifactsRoot            = "/.sofa/rw/artifacts"
+	relativeArtifactsPrefix           = ".sofa/artifacts/"
+	relativeArtifactsDirName          = ".sofa/artifacts"
+	relativeCanonicalArtifactsPrefix  = ".sofa/rw/artifacts/"
+	relativeCanonicalArtifactsDirName = ".sofa/rw/artifacts"
 
-	// QCCanonicalArtifactsTarget is the root-independent canonical repair target recorded for
-	// QC issues whose reported path resolves under the declared artifacts root.
-	QCCanonicalArtifactsTarget = qcRelativeArtifactsDirName
+	// CanonicalArtifactsTarget is the root-independent canonical repair target recorded for
+	// issues whose reported path resolves under the declared artifacts root.
+	CanonicalArtifactsTarget = relativeArtifactsDirName
 
 	// MaxWritablePathGrants is the maximum number of temporary writable path grants accepted for
 	// a single node execution (Issue #167).
@@ -29,12 +29,12 @@ const (
 )
 
 var (
-	qcPathLineSuffixPattern = regexp.MustCompile(`:\d+(?::\d+)?(?:-\d+)?$`)
+	pathLineSuffixPattern   = regexp.MustCompile(`:\d+(?::\d+)?(?:-\d+)?$`)
 	windowsAbsPathPattern   = regexp.MustCompile(`^[A-Za-z]:/`)
 	windowsDrivePathPattern = regexp.MustCompile(`^[A-Za-z]:`)
 )
 
-// PathScopeRoots identifies the absolute workspace and artifacts roots reported QC paths may
+// PathScopeRoots identifies the absolute workspace and artifacts roots scoped paths may
 // reference. Empty fields fall back to the standard container mount roots (/workspace and
 // /.sofa/artifacts); the canonical dual-root artifacts root (/.sofa/rw/artifacts) is always
 // recognized.
@@ -43,31 +43,31 @@ type PathScopeRoots struct {
 	ArtifactsRoot string
 }
 
-// ResolveQCPathScope maps a reported QC issue path (optionally carrying a :line suffix) into a
+// ResolvePathScope maps a reported path (optionally carrying a :line suffix) into a
 // workspace-relative path or an artifact indicator. Relative artifact paths under
 // `.sofa/artifacts/` or `.sofa/rw/artifacts/` and absolute paths under the configured or standard
 // workspace/artifact roots (including the canonical `/.sofa/rw/artifacts` root) are accepted.
 // Explicit absolute workspace paths under `.sofa/rw/artifacts` remain workspace paths; only the
 // legacy `.sofa/artifacts` spelling keeps its historical compatibility classification under a
 // workspace root. Absolute paths outside those roots report ok=false so they stay out of scope.
-func ResolveQCPathScope(rawPath string, roots PathScopeRoots) (relPath string, artifact bool, ok bool) {
+func ResolvePathScope(rawPath string, roots PathScopeRoots) (relPath string, artifact bool, ok bool) {
 	trimmed := TrimPathLineSuffix(rawPath)
 	if trimmed == "" {
 		return "", false, true
 	}
 	normalized := strings.ReplaceAll(trimmed, "\\", "/")
-	if isAbsoluteQCPath(normalized) {
+	if isAbsoluteScopePath(normalized) {
 		cleaned := path.Clean(normalized)
-		if isQCAbsoluteUnderAnyRoot(cleaned, roots.ArtifactsRoot, qcDefaultArtifactsRoot) ||
-			isQCAbsoluteUnderAnyRoot(cleaned, "", qcCanonicalArtifactsRoot) {
+		if isAbsoluteUnderAnyRoot(cleaned, roots.ArtifactsRoot, defaultArtifactsRoot) ||
+			isAbsoluteUnderAnyRoot(cleaned, "", canonicalArtifactsRoot) {
 			return "", true, true
 		}
-		for _, root := range qcRootCandidates(roots.WorkspaceRoot, qcDefaultWorkspaceRoot) {
-			rel, matched := qcRelativeUnderRoot(cleaned, root)
+		for _, root := range rootCandidates(roots.WorkspaceRoot, defaultWorkspaceRoot) {
+			rel, matched := relativeUnderRoot(cleaned, root)
 			if !matched {
 				continue
 			}
-			if isQCRelativeLegacyArtifactPath(rel) {
+			if isRelativeLegacyArtifactPath(rel) {
 				return "", true, true
 			}
 			return rel, false, true
@@ -81,32 +81,32 @@ func ResolveQCPathScope(rawPath string, roots PathScopeRoots) (relPath string, a
 	if cleaned == ".." || strings.HasPrefix(cleaned, "../") {
 		return "", false, false
 	}
-	if isQCRelativeArtifactPath(cleaned) {
+	if isRelativeArtifactPath(cleaned) {
 		return "", true, true
 	}
 	return cleaned, false, true
 }
 
-func isAbsoluteQCPath(p string) bool {
+func isAbsoluteScopePath(p string) bool {
 	return strings.HasPrefix(p, "/") || windowsAbsPathPattern.MatchString(p)
 }
 
-// CanonicalQCPath maps an accepted QC issue path into a root-independent repair target that
-// remains valid when a host QC workspace rotates to a new round. Workspace paths become
-// workspace-relative paths; artifact paths become QCCanonicalArtifactsTarget; pathless issues
+// CanonicalPath maps an accepted scoped path into a root-independent repair target that remains
+// valid when a host workspace rotates to a new execution round. Workspace paths become
+// workspace-relative paths; artifact paths become CanonicalArtifactsTarget; pathless targets
 // return an empty target. Unresolvable paths report ok=false.
-func CanonicalQCPath(rawPath string, roots PathScopeRoots) (string, bool) {
-	relPath, artifact, ok := ResolveQCPathScope(rawPath, roots)
+func CanonicalPath(rawPath string, roots PathScopeRoots) (string, bool) {
+	relPath, artifact, ok := ResolvePathScope(rawPath, roots)
 	if !ok {
 		return "", false
 	}
 	if artifact {
-		return QCCanonicalArtifactsTarget, true
+		return CanonicalArtifactsTarget, true
 	}
 	return relPath, true
 }
 
-func qcRootCandidates(configured, fallback string) []string {
+func rootCandidates(configured, fallback string) []string {
 	cleanedFallback := path.Clean(strings.ReplaceAll(strings.TrimSpace(fallback), "\\", "/"))
 	cleanedConfigured := path.Clean(strings.ReplaceAll(strings.TrimSpace(configured), "\\", "/"))
 	if strings.TrimSpace(configured) == "" || cleanedConfigured == "." {
@@ -118,8 +118,8 @@ func qcRootCandidates(configured, fallback string) []string {
 	return []string{cleanedConfigured, cleanedFallback}
 }
 
-func isQCAbsoluteUnderAnyRoot(p, configured, fallback string) bool {
-	for _, root := range qcRootCandidates(configured, fallback) {
+func isAbsoluteUnderAnyRoot(p, configured, fallback string) bool {
+	for _, root := range rootCandidates(configured, fallback) {
 		if root == "" || root == "." {
 			continue
 		}
@@ -130,7 +130,7 @@ func isQCAbsoluteUnderAnyRoot(p, configured, fallback string) bool {
 	return false
 }
 
-func qcRelativeUnderRoot(p, root string) (string, bool) {
+func relativeUnderRoot(p, root string) (string, bool) {
 	if root == "" || root == "." {
 		return "", false
 	}
@@ -143,20 +143,20 @@ func qcRelativeUnderRoot(p, root string) (string, bool) {
 	return "", false
 }
 
-func isQCRelativeArtifactPath(rel string) bool {
-	return isQCRelativeLegacyArtifactPath(rel) || isQCRelativeCanonicalArtifactPath(rel)
+func isRelativeArtifactPath(rel string) bool {
+	return isRelativeLegacyArtifactPath(rel) || isRelativeCanonicalArtifactPath(rel)
 }
 
-func isQCRelativeLegacyArtifactPath(rel string) bool {
+func isRelativeLegacyArtifactPath(rel string) bool {
 	cleaned := cleanRelPath(rel)
-	return cleaned == qcRelativeArtifactsDirName ||
-		strings.HasPrefix(cleaned, qcRelativeArtifactsPrefix)
+	return cleaned == relativeArtifactsDirName ||
+		strings.HasPrefix(cleaned, relativeArtifactsPrefix)
 }
 
-func isQCRelativeCanonicalArtifactPath(rel string) bool {
+func isRelativeCanonicalArtifactPath(rel string) bool {
 	cleaned := cleanRelPath(rel)
-	return cleaned == qcRelativeCanonicalArtifactsDirName ||
-		strings.HasPrefix(cleaned, qcRelativeCanonicalArtifactsPrefix)
+	return cleaned == relativeCanonicalArtifactsDirName ||
+		strings.HasPrefix(cleaned, relativeCanonicalArtifactsPrefix)
 }
 
 // WritablePathsUnrestricted reports whether the configured writable_paths allowlist
@@ -311,13 +311,13 @@ func ComputeEffectiveWritablePaths(initial, granted []string) []string {
 }
 
 // TrimPathLineSuffix removes a trailing ":line", ":line-line", or ":line:col" suffix from a
-// reported QC issue path so scope checks operate on the file path itself.
+// reported path so scope checks operate on the file path itself.
 func TrimPathLineSuffix(rawPath string) string {
 	trimmed := strings.TrimSpace(rawPath)
 	if trimmed == "" {
 		return ""
 	}
-	return qcPathLineSuffixPattern.ReplaceAllString(trimmed, "")
+	return pathLineSuffixPattern.ReplaceAllString(trimmed, "")
 }
 
 // PathWithinWritablePaths reports whether relPath matches at least one configured

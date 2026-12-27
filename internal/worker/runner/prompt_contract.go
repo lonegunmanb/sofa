@@ -504,7 +504,7 @@ func qcLedgerHasSupersededIssue(ledger *session.QCLedger) bool {
 }
 
 // frozenQCAuditSystemPrompt is the narrowed lead instruction for frozen verification rounds (relRound > F).
-const frozenQCAuditSystemPrompt = "This is a frozen verification round. ONLY run the locked /.sofa/rw/qc-repros/* repros to verify whether existing open blockers are fixed, and inspect the latest micro-patch for hardcoded test-literal cheating. Opening new blockers and updating repair_hint are disabled in frozen rounds: if you detect test-literal hardcoding or cheating on an open blocker, do NOT resolve that blocker—submit a `revise` verdict explaining the cheating evidence in `summary`."
+const frozenQCAuditSystemPrompt = "This is a frozen verification round. Inspect the latest micro-patch for hardcoded test-literal cheating, and treat the locked repros under /.sofa/rw/qc-repros/* as the only executable repro artifacts. For an open blocker with a repro_file, run its locked repro file and verify whether that blocker is fixed. For an open blocker without a repro_file, verify its repair_hint closure condition against the latest diff or an exact named test; once the condition is satisfied, resolve the blocker. Opening new blockers and updating repair_hint are disabled in frozen rounds: if you detect test-literal hardcoding or cheating on an open blocker, do NOT resolve that blocker—submit a `revise` verdict explaining the cheating evidence in `summary`."
 
 // frozenQCAuditSystemPromptFor renders the frozen-round lead against the selected path layout.
 // Container layouts keep the exact frozenQCAuditSystemPrompt text; host layouts advertise the
@@ -601,7 +601,7 @@ func buildQCRuntimeContractPrompt(in qcRuntimeContractInput) string {
 
 	b.WriteString("\n### QC protocol tools\n")
 	if in.Frozen {
-		fmt.Fprintf(&b, "- Verify previously opened blockers against their locked repro files under `%s` and close fixed ones with `%s`.\n", layout.qcReprosRoot, session.ToolSofaQCResolveIssues)
+		fmt.Fprintf(&b, "- Verify previously opened blockers: when a blocker has a `repro_file`, run the locked repro under `%s`; when a blocker has no `repro_file`, verify its `repair_hint` closure condition against the latest diff or an exact named test. Close each verified blocker with `%s`.\n", layout.qcReprosRoot, session.ToolSofaQCResolveIssues)
 		fmt.Fprintf(&b, "- You may only record non-blocking `nit` or `suggestion` observations with `%s` (blockers are forbidden in frozen verification rounds).\n", session.ToolSofaQCOpenIssues)
 		fmt.Fprintf(&b, "- You MUST call `%s` to end the round: `pass` requires zero open `blocker` issues (`nit`/`suggestion` issues may remain open); `revise` requires at least one open `blocker` issue.\n", session.ToolSofaQCSubmitVerdict)
 	} else {

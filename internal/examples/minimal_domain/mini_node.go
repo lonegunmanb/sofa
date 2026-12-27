@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/checkpoint"
-	"github.com/lonegunmanb/sofa/nib/session"
 )
 
 // nodeActor is the example's local canonical NodeActor adapter. It owns the epoch-fenced node

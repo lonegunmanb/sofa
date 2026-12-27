@@ -28,8 +28,13 @@ func (fakeImporter) Import(path string) (*types.Package, error) {
 
 func runOnSource(t *testing.T, pkgPath, src string) []string {
 	t.Helper()
+	return runOnNamedSource(t, "sample.go", pkgPath, src)
+}
+
+func runOnNamedSource(t *testing.T, filename, pkgPath, src string) []string {
+	t.Helper()
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "sample.go", src, 0)
+	file, err := parser.ParseFile(fset, filename, src, parser.ParseComments)
 	if err != nil {
 		t.Fatalf("parse source: %v", err)
 	}
@@ -61,6 +66,8 @@ func runOnSource(t *testing.T, pkgPath, src string) []string {
 	}
 	return diags
 }
+
+const nib004MessageFormat = "[NIB004] nib/session must remain sofa-QC-domain agnostic: forbidden %s %q | FIX: move sofa QC/negotiation policy to internal/session and inject it through SessionPolicy, LockedPhasePolicy, HandoffPolicy, or ExemptProtocolTools."
 
 func TestNibBoundary_RejectsForbiddenImports(t *testing.T) {
 	cases := []struct {
@@ -413,5 +420,161 @@ func TestNibBoundary_NIB002TestdataFixtures(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestNibBoundary_NIB004RejectsSofaQCDomainLeakageInNibSession(t *testing.T) {
+	cases := []struct {
+		name   string
+		source string
+		kind   string
+		rule   string
+	}{
+		{
+			name:   "hardcoded sofa_qc tool name",
+			source: `package session; const tool = "sofa_qc_respond_review"`,
+			kind:   "string literal",
+			rule:   "sofa QC tool namespace",
+		},
+		{
+			name:   "sofa arbitrator tool name",
+			source: `package session; const tool = "sofa_arbitrator_submit_opinion"`,
+			kind:   "string literal",
+			rule:   "sofa arbitration tool namespace",
+		},
+		{
+			name:   "expert1 role literal",
+			source: `package session; const role = "expert1"`,
+			kind:   "string literal",
+			rule:   "expert role literal",
+		},
+		{
+			name:   "expert2 role literal",
+			source: `package session; const role = "expert2"`,
+			kind:   "string literal",
+			rule:   "expert role literal",
+		},
+		{
+			name:   "negotiation denial reason identifier",
+			source: `package session; func NegotiationToolLockDenialReason() string { return "" }`,
+			kind:   "identifier",
+			rule:   "negotiation domain identifier",
+		},
+		{
+			name:   "host tool negotiation identifier",
+			source: `package session; type Config struct { HostToolNegotiation bool }`,
+			kind:   "identifier",
+			rule:   "negotiation domain identifier",
+		},
+		{
+			name:   "negotiation only config flag",
+			source: `package session; type Config struct { NegotiationOnly bool }`,
+			kind:   "identifier",
+			rule:   "negotiation domain identifier",
+		},
+		{
+			name:   "set negotiation only setter",
+			source: `package session; func SetNegotiationOnly(bool) {}`,
+			kind:   "identifier",
+			rule:   "negotiation domain identifier",
+		},
+		{
+			name:   "qc handoff identifier",
+			source: `package session; func qcHandoffGraceExhausted() {}`,
+			kind:   "identifier",
+			rule:   "QC handoff symbol",
+		},
+		{
+			name:   "qc list issues identifier",
+			source: `package session; func SetQCListIssuesAvailable(string) {}`,
+			kind:   "identifier",
+			rule:   "QC list-issues symbol",
+		},
+		{
+			name:   "qc completed literal",
+			source: `package session; const status = "qc_completed"`,
+			kind:   "string literal",
+			rule:   "QC completed outcome",
+		},
+		{
+			name:   "qc canonical target identifier",
+			source: `package session; const QCCanonicalArtifactsTarget = ".sofa/artifacts"`,
+			kind:   "identifier",
+			rule:   "QC canonical path symbol",
+		},
+		{
+			name:   "qc role helper identifier",
+			source: `package session; func isReadOnlyQCSessionRole(string) bool { return false }`,
+			kind:   "identifier",
+			rule:   "QC role helper",
+		},
+		{
+			name:   "qc comment",
+			source: `package session; // QC handoff guidance`,
+			kind:   "comment",
+			rule:   "standalone QC token",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			diags := runOnSource(t, "github.com/lonegunmanb/sofa/nib/session", tc.source)
+			if len(diags) != 1 {
+				t.Fatalf("expected 1 diagnostic, got %d: %v", len(diags), diags)
+			}
+			want := fmt.Sprintf(nib004MessageFormat, tc.kind, tc.rule)
+			if diags[0] != want {
+				t.Fatalf("unexpected diagnostic:\n got: %s\nwant: %s", diags[0], want)
+			}
+		})
+	}
+}
+
+func TestNibBoundary_NIB004AllowsGenericSessionPolicyAndArbitratorWireContract(t *testing.T) {
+	src := `package session
+
+type SessionPolicy struct {
+	ExemptProtocolTools []string
+	LockedPhase         *LockedPhasePolicy
+	Handoff             *HandoffPolicy
+}
+
+type LockedPhasePolicy struct {
+	AllowedHostTools []string
+	DenialReason     string
+}
+
+type HandoffPolicy struct {
+	GraceExhaustedReason  string
+	CheckpointReadyReason string
+}
+
+type ArbitratorOpinion struct {
+	Verdict string
+}
+
+// protocol negotiation is a transport concern, not a sofa domain term.
+const handshakePhase = "protocol negotiation"
+
+const CanonicalArtifactsTarget = ".sofa/artifacts"
+
+const (
+	ArbitratorVerdictOverruleQC = "overrule_qc"
+	ArbitratorVerdictUpholdQC   = "uphold_qc"
+)
+`
+	diags := runOnSource(t, "github.com/lonegunmanb/sofa/nib/session", src)
+	if len(diags) != 0 {
+		t.Fatalf("expected 0 diagnostics, got %d: %v", len(diags), diags)
+	}
+}
+
+func TestNibBoundary_NIB004SkipsNibSessionTestFiles(t *testing.T) {
+	src := `package session
+
+const tool = "sofa_qc_respond_review"
+`
+	diags := runOnNamedSource(t, "domain_agnostic_test.go", "github.com/lonegunmanb/sofa/nib/session", src)
+	if len(diags) != 0 {
+		t.Fatalf("expected 0 diagnostics for _test.go, got %d: %v", len(diags), diags)
 	}
 }

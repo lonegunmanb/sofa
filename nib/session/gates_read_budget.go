@@ -150,7 +150,7 @@ func (g *GateController) preToolReadGuardLocked(
 	if deny := g.readOnlyPreToolDenyLocked(input, existingReservation, additionalCtx); deny != nil {
 		return false, deny
 	}
-	if existingReservation || isExemptProtocolTool(input.ToolName) {
+	if existingReservation || g.isExemptProtocolTool(input.ToolName) {
 		return false, nil
 	}
 	readKey, isPureRead := BuildCanonicalReadKey(
@@ -187,8 +187,8 @@ func (g *GateController) preToolReadDenyLocked(reason, additionalCtx string) *ru
 	return &out
 }
 
-func (g *GateController) preToolNegotiationDenial() runtime.PreToolUseOutput {
-	return g.denyPreToolUse(NegotiationToolLockDenialReason, "")
+func (g *GateController) preToolLockedPhaseDenial() runtime.PreToolUseOutput {
+	return g.denyPreToolUse(g.lockedPhaseDenyReason(), "")
 }
 
 // PostToolUseContext releases post-tool reservations, settles the read-only budget against a
@@ -438,7 +438,7 @@ func (g *GateController) settleNonHostReadBudgetLocked(
 	sampled sampledWorkspaceSnapshot,
 	provisional bool,
 ) (string, string, *provisionalVerifierRefill, *pendingFactRead, uint64) {
-	isProtocol := isExemptProtocolTool(input.ToolName)
+	isProtocol := g.isExemptProtocolTool(input.ToolName)
 	digest, obsolete := g.resolveWorkspaceSnapshotLocked(sampled)
 	if obsolete {
 		return "", "", nil, nil, 0
@@ -535,7 +535,7 @@ func (g *GateController) recordFactActionLocked(
 	meta inFlightReadRecord,
 	provisional bool,
 ) uint64 {
-	if isExemptProtocolTool(input.ToolName) || g.factLedger == nil {
+	if g.isExemptProtocolTool(input.ToolName) || g.factLedger == nil {
 		return 0
 	}
 	commandPreview := meta.commandPreview
@@ -582,7 +582,7 @@ func (b *CappedReadOnlyBucket) settleTracked(
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.ensureDefaultsLocked()
-	if isProtocol || isExemptSessionRole(b.sessionRole, b.permissionMode) {
+	if isProtocol || b.policy.IsReadBudgetExemptRole(b.sessionRole, b.permissionMode) {
 		return "", nil
 	}
 	if b.applyDigestMutationLocked(newDigest) {
@@ -764,7 +764,11 @@ func (g *GateController) removePendingAdvisoryLocked(advisory string) {
 }
 
 func (g *GateController) removePendingHandoffAdvisoryLocked() {
-	for _, advisory := range []string{handoffDrainingAdvisory, qcHandoffDrainingAdvisory} {
+	advisories := []string{handoffDrainingAdvisory, g.policy.HandoffFor(g.sessionRole).DrainingAdvisory}
+	for _, advisory := range advisories {
+		if strings.TrimSpace(advisory) == "" {
+			continue
+		}
 		g.removePendingAdvisoryLocked(advisory)
 		for _, entry := range g.pendingPostCompletions {
 			if entry == nil || entry.advisory == "" {

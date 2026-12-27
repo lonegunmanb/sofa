@@ -170,7 +170,7 @@ func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
 
 func buildQCGenericPhaseConfig(cfg QCSessionConfig, ledger QCLedgerStore) nibsession.GenericPhaseConfig {
 	gateRole := cfg.SessionRole
-	if !nibsession.IsReadOnlyQCSessionRole(gateRole) {
+	if !isReadOnlyQCSessionRole(gateRole) {
 		gateRole = "qc"
 	}
 	baseSession := cfg.BaseSession
@@ -210,7 +210,7 @@ func buildQCGenericPhaseConfig(cfg QCSessionConfig, ledger QCLedgerStore) nibses
 		ReadOnlyExecMode:       turngatedomain.ReadOnlyExecAllow,
 		EnableRecovery:         true,
 		RecoveryRole:           "qc",
-		IsQC:                   true,
+		Policy:                 sofaQCSessionPolicy(),
 		ProtocolReminder:       qcProtocolReminderPrompt(cfg.Frozen),
 		NativeTerminalTool:     ToolSofaQCSubmitVerdict,
 		BuildProtocolTools: func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
@@ -271,7 +271,7 @@ func RunWorkNegotiationTurn(ctx context.Context, cfg WorkNegotiationConfig) (Neg
 		Sleep:                 cfg.Sleep,
 		Jitter:                cfg.Jitter,
 		SessionCloseTimeout:   cfg.SessionCloseTimeout,
-		NegotiationOnly:       true,
+		Policy:                SofaWorkNegotiationPolicy(),
 		ProtocolReminder:      workNegotiationReminderPrompt(),
 		NativeTerminalTool:    ToolSofaQCRespondReview,
 		BuildProtocolTools: func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
@@ -330,6 +330,7 @@ func RunQCNegotiationTurn(ctx context.Context, cfg QCNegotiationConfig) (Negotia
 		SessionCloseTimeout:   cfg.SessionCloseTimeout,
 		ReadOnly:              true,
 		ReadOnlyExecMode:      turngatedomain.ReadOnlyExecAllow,
+		Policy:                sofaQCNegotiationPolicy(),
 		ProtocolReminder:      qcNegotiationReminderPrompt(cfg.DisputedIssueIDs),
 		NativeTerminalTool:    ToolSofaQCResolveDisputes,
 		BuildProtocolTools: func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {

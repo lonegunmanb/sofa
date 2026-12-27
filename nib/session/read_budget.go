@@ -33,6 +33,7 @@ type CappedReadOnlyBucket struct {
 	scratchpadExemptionCount int
 	sessionRole              string
 	permissionMode           string
+	policy                   SessionPolicy
 }
 
 // NewCappedReadOnlyBucket creates a bucket with the given cap and optional session role
@@ -48,6 +49,14 @@ func NewCappedReadOnlyBucket(cap int, session ...string) *CappedReadOnlyBucket {
 	if len(session) > 1 {
 		bucket.permissionMode = session[1]
 	}
+	return bucket
+}
+
+// NewCappedReadOnlyBucketWithPolicy creates a bucket whose role and protocol-tool exemptions
+// come from policy. A non-positive cap uses DefaultReadOnlyCallCap.
+func NewCappedReadOnlyBucketWithPolicy(cap int, policy SessionPolicy, session ...string) *CappedReadOnlyBucket {
+	bucket := NewCappedReadOnlyBucket(cap, session...)
+	bucket.policy = policy.Resolve()
 	return bucket
 }
 
@@ -75,23 +84,19 @@ func (b *CappedReadOnlyBucket) SeedInitialDigest(digest string) {
 	}
 }
 
-// IsExemptSession reports whether role and permissionMode denote a read-only session.
+// IsExemptSession reports whether permissionMode denotes a read-only session. Domain-specific
+// exempt roles are supplied through SessionPolicy.
 func IsExemptSession(role, permissionMode string) bool {
-	return isExemptSessionRole(role, permissionMode)
+	_ = role
+	return isExemptSessionRole(permissionMode)
 }
 
 // IsExemptSession mirrors the package helper for callers holding a bucket.
 func (b *CappedReadOnlyBucket) IsExemptSession(role, permissionMode string) bool {
-	return isExemptSessionRole(role, permissionMode)
+	return b.policy.IsReadBudgetExemptRole(role, permissionMode)
 }
 
-func isExemptSessionRole(role, permissionMode string) bool {
-	if isReadOnlyCheckpointRole(role) {
-		return true
-	}
-	if strings.EqualFold(strings.TrimSpace(role), "qc-negotiation") {
-		return true
-	}
+func isExemptSessionRole(permissionMode string) bool {
 	return strings.EqualFold(strings.TrimSpace(permissionMode), readOnlyPermissionMode)
 }
 
@@ -103,16 +108,13 @@ func IsExemptProtocolTool(toolName string) bool {
 
 // IsExemptProtocolTool mirrors the package helper for callers holding a bucket.
 func (b *CappedReadOnlyBucket) IsExemptProtocolTool(toolName string) bool {
-	return isExemptProtocolTool(toolName)
+	return b.policy.IsExemptProtocolTool(toolName)
 }
 
 func isExemptProtocolTool(toolName string) bool {
 	switch strings.TrimSpace(toolName) {
 	case ToolSofaCheckpoint, ToolSofaCompleteWork, ToolSofaRequestDecision,
-		ToolSofaPostMessage, ToolSofaPause, ToolSofaPauseForHuman, ToolSofaEscalate,
-		"sofa_qc_submit_verdict", "sofa_qc_handoff", "sofa_qc_list_issues",
-		"sofa_qc_open_issues", "sofa_qc_update_issue_hint", "sofa_qc_resolve_issues", "sofa_qc_report_issue", "sofa_qc_respond_review",
-		"sofa_qc_resolve_disputes", ArbitratorOpinionToolName:
+		ToolSofaPostMessage, ToolSofaPause, ToolSofaPauseForHuman, ToolSofaEscalate:
 		return true
 	default:
 		return false
@@ -134,7 +136,7 @@ func (b *CappedReadOnlyBucket) AdmitWithScratchpad(
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.ensureDefaultsLocked()
-	if isExemptSessionRole(b.sessionRole, b.permissionMode) || isExemptProtocolTool(toolName) {
+	if b.policy.IsReadBudgetExemptRole(b.sessionRole, b.permissionMode) || b.policy.IsExemptProtocolTool(toolName) {
 		return true, "", false, false
 	}
 	if b.scratchpadExemptionAllowedLocked(toolName) {
@@ -159,7 +161,7 @@ func (b *CappedReadOnlyBucket) scratchpadExemptAvailable(toolName string) bool {
 }
 
 func (b *CappedReadOnlyBucket) scratchpadExemptionAllowedLocked(toolName string) bool {
-	if isExemptSessionRole(b.sessionRole, b.permissionMode) || isExemptProtocolTool(toolName) {
+	if b.policy.IsReadBudgetExemptRole(b.sessionRole, b.permissionMode) || b.policy.IsExemptProtocolTool(toolName) {
 		return false
 	}
 	return isScratchpadExemptTool(toolName) && b.scratchpadExemptionCount < scratchpadExemptionCap
@@ -249,7 +251,7 @@ func (b *CappedReadOnlyBucket) SettleWithExitCode(
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.ensureDefaultsLocked()
-	if isProtocol || isExemptSessionRole(b.sessionRole, b.permissionMode) {
+	if isProtocol || b.policy.IsReadBudgetExemptRole(b.sessionRole, b.permissionMode) {
 		return "", false
 	}
 	if b.applyDigestMutationLocked(newDigest) {

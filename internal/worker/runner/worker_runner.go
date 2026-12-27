@@ -1652,7 +1652,7 @@ func buildFrozenQCPrompt(round int, ledger *session.QCLedger, layout promptPathL
 			b.WriteString("No open blockers remain in the ledger.\n")
 		}
 	}
-	fmt.Fprintf(&b, "\nRun each locked repro file, resolve every passing blocker via `%s`, and finish by calling `%s` (`pass` when 0 open blockers remain; `revise` if any open blocker still fails).",
+	fmt.Fprintf(&b, "\nFor blockers with a locked repro_file, run the locked repro file. For blockers without a repro_file, verify the repair_hint closure condition against the latest diff or an exact named test. Resolve every verified blocker via `%s`, and finish by calling `%s` (`pass` when 0 open blockers remain; `revise` if any open blocker still fails).",
 		session.ToolSofaQCResolveIssues, session.ToolSofaQCSubmitVerdict)
 	return strings.TrimSpace(b.String())
 }

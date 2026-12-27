@@ -94,12 +94,11 @@ type HumanInterjection struct {
 	Idempotent bool `json:"idempotent,omitempty"`
 }
 
-// Interjection target roles select which session of a node consumes an operator message. The Worker
-// session owns code changes and the QC session owns review, so an operator often needs to steer only
-// one of them.
+// Interjection target roles select which session of a node consumes an operator message. A domain
+// may name its own session roles; "both" targets the primary worker role and every configured
+// secondary role.
 const (
 	InterjectionTargetWorker = "worker"
-	InterjectionTargetQC     = "qc"
 	InterjectionTargetBoth   = "both"
 )
 
@@ -107,27 +106,54 @@ const (
 var ErrInvalidInterjectionTarget = errors.New("invalid interjection target role")
 
 // NormalizeInterjectionTarget canonicalizes an interjection target role. An empty value means the
-// Worker session, because that is the historical (and least surprising) behaviour for operators.
+// primary worker role, because that is the historical behaviour for operators.
 func NormalizeInterjectionTarget(raw string) (string, error) {
-	switch target := strings.ToLower(strings.TrimSpace(raw)); target {
-	case "":
+	target := strings.ToLower(strings.TrimSpace(raw))
+	if target == "" {
 		return InterjectionTargetWorker, nil
-	case InterjectionTargetWorker, InterjectionTargetQC, InterjectionTargetBoth:
-		return target, nil
-	default:
-		return "", fmt.Errorf("%w: %q (want worker, qc, or both)", ErrInvalidInterjectionTarget, raw)
 	}
+	if isValidInterjectionTarget(target) {
+		return target, nil
+	}
+	return "", fmt.Errorf("%w: %q", ErrInvalidInterjectionTarget, raw)
+}
+
+func isValidInterjectionTarget(target string) bool {
+	if target == "" {
+		return false
+	}
+	if target == InterjectionTargetWorker || target == InterjectionTargetBoth {
+		return true
+	}
+	for _, r := range target {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // InterjectionDeliveryRoles lists the session roles an interjection must reach before it can leave
-// the pending queue.
-func InterjectionDeliveryRoles(target string) []string {
+// the pending queue. Secondary roles expand the "both" target; when none are provided, "both"
+// reaches only the primary worker role.
+func InterjectionDeliveryRoles(target string, secondaryRoles ...string) []string {
 	normalized, err := NormalizeInterjectionTarget(target)
 	if err != nil {
 		normalized = InterjectionTargetWorker
 	}
 	if normalized == InterjectionTargetBoth {
-		return []string{InterjectionTargetWorker, InterjectionTargetQC}
+		roles := []string{InterjectionTargetWorker}
+		for _, secondary := range secondaryRoles {
+			secondary = strings.ToLower(strings.TrimSpace(secondary))
+			if secondary == "" || secondary == InterjectionTargetWorker || secondary == InterjectionTargetBoth {
+				continue
+			}
+			if !slices.Contains(roles, secondary) {
+				roles = append(roles, secondary)
+			}
+		}
+		return roles
 	}
 	return []string{normalized}
 }
@@ -147,8 +173,8 @@ func InterjectionTargetIncludesRole(target, role string) bool {
 }
 
 // InterjectionTargetsFullyDelivered reports whether delivered covers every role the target reaches.
-func InterjectionTargetsFullyDelivered(target string, delivered []string) bool {
-	for _, role := range InterjectionDeliveryRoles(target) {
+func InterjectionTargetsFullyDelivered(target string, delivered []string, secondaryRoles ...string) bool {
+	for _, role := range InterjectionDeliveryRoles(target, secondaryRoles...) {
 		if !slices.Contains(delivered, role) {
 			return false
 		}

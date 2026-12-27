@@ -246,7 +246,7 @@ func TestCheckpointWatchdogExemptsReadOnlyRoles(t *testing.T) {
 		t.Run(strings.TrimSpace(role), func(t *testing.T) {
 			hooks := &watchdogResultHooks{results: []CheckpointResult{{NoChanges: true}}}
 			handler := newWatchdogCheckpointHandler(t,
-				GateControllerConfig{Hooks: hooks, SessionRole: role},
+				GateControllerConfig{Hooks: hooks, SessionRole: role, Policy: testReadOnlyPolicy(role)},
 				WorkProtocolOptions{HasCustomTerminate: true},
 			)
 			for i := 1; i <= 9; i++ {
@@ -261,7 +261,7 @@ func TestCheckpointWatchdogExemptsReadOnlyRoles(t *testing.T) {
 	t.Run("work protocol option role", func(t *testing.T) {
 		hooks := &watchdogResultHooks{results: []CheckpointResult{{NoChanges: true}}}
 		handler := newWatchdogCheckpointHandler(t,
-			GateControllerConfig{Hooks: hooks},
+			GateControllerConfig{Hooks: hooks, Policy: testReadOnlyPolicy("expert2")},
 			WorkProtocolOptions{HasCustomTerminate: true, SessionRole: "expert2"},
 		)
 		for i := 1; i <= 9; i++ {

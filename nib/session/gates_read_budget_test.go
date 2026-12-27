@@ -1013,46 +1013,46 @@ func TestGateController_AliasAndCanonicalReportsSettleOnce(t *testing.T) {
 	assert.Equal(t, 1, gates.readBucket.CallsSinceLastMutation())
 }
 
-func TestQCAndArbitratorPhaseDefaultsExemptReadCap(t *testing.T) {
+func TestPolicyExemptPhaseDefaultsExemptReadCap(t *testing.T) {
 	ctx := context.Background()
 	cases := []struct {
 		name  string
 		setup func(t *testing.T) *GateController
 	}{
 		{
-			name: "qc-default",
+			name: "read-only-role-policy",
 			setup: func(t *testing.T) *GateController {
 				t.Helper()
 				setup, err := prepareGenericPhase(GenericPhaseConfig{
-					SessionRole:      "qc",
+					SessionRole: "reviewer",
+					Policy:      testReadOnlyPolicy("reviewer"),
+				}, &sessionHolder{})
+				require.NoError(t, err)
+				require.NotNil(t, setup.sessionCfg.PostToolUseContextHook)
+				return setup.gates
+			},
+		},
+		{
+			name: "read-budget-exempt-role-policy",
+			setup: func(t *testing.T) *GateController {
+				t.Helper()
+				setup, err := prepareGenericPhase(GenericPhaseConfig{
+					SessionRole: "auditor",
+					Policy:      SessionPolicy{ReadBudgetExemptRoles: []string{"auditor"}},
+				}, &sessionHolder{})
+				require.NoError(t, err)
+				require.NotNil(t, setup.sessionCfg.PostToolUseContextHook)
+				return setup.gates
+			},
+		},
+		{
+			name: "read-only-permission-mode",
+			setup: func(t *testing.T) *GateController {
+				t.Helper()
+				setup, err := prepareGenericPhase(GenericPhaseConfig{
+					SessionRole:      "worker",
 					ReadOnly:         true,
 					ReadOnlyExecMode: turngatedomain.ReadOnlyExecAllow,
-					IsQC:             true,
-				}, &sessionHolder{})
-				require.NoError(t, err)
-				require.NotNil(t, setup.sessionCfg.PostToolUseContextHook)
-				return setup.gates
-			},
-		},
-		{
-			name: "arbitrator-expert1-default",
-			setup: func(t *testing.T) *GateController {
-				t.Helper()
-				setup, err := prepareArbitratorPhase(ArbitratorSessionConfig{
-					Criteria:   map[string]string{"c1": "must pass"},
-					ExpertRole: "expert1",
-				}, &sessionHolder{})
-				require.NoError(t, err)
-				require.NotNil(t, setup.sessionCfg.PostToolUseContextHook)
-				return setup.gates
-			},
-		},
-		{
-			name: "arbitrator-default-role",
-			setup: func(t *testing.T) *GateController {
-				t.Helper()
-				setup, err := prepareArbitratorPhase(ArbitratorSessionConfig{
-					Criteria: map[string]string{"c1": "must pass"},
 				}, &sessionHolder{})
 				require.NoError(t, err)
 				require.NotNil(t, setup.sessionCfg.PostToolUseContextHook)
@@ -1227,12 +1227,13 @@ func TestGateController_PendingAdvisoryConsumedOnEarlyPreToolReturns(t *testing.
 func TestGateController_AnonymousReadDedup(t *testing.T) {
 	ctx := context.Background()
 	cases := []struct {
-		name string
-		role string
-		mode string
+		name   string
+		role   string
+		mode   string
+		policy SessionPolicy
 	}{
 		{name: "writable"},
-		{name: "read-only-role-exempt", role: "qc"},
+		{name: "read-only-role-exempt", role: "reviewer", policy: testReadOnlyPolicy("reviewer")},
 		{name: "read-only-permission-exempt", mode: "read_only"},
 	}
 	for _, tc := range cases {
@@ -1240,6 +1241,7 @@ func TestGateController_AnonymousReadDedup(t *testing.T) {
 			gates := newTestGateController(GateControllerConfig{
 				SessionRole:             tc.role,
 				PermissionMode:          tc.mode,
+				Policy:                  tc.policy,
 				ReadOnlyCallCap:         10,
 				SupportsPostToolContext: true,
 			})
@@ -2194,7 +2196,7 @@ func TestGateController_DualChannelSingleChargeAndEscalationRollback(t *testing.
 	t.Run("permission escalation rolls back once", func(t *testing.T) {
 		quota, err := NewQuotaTracker(map[string]int{"Read": 3})
 		require.NoError(t, err)
-		gates := newSlice238Gate(GateControllerConfig{SessionRole: "qc", Quota: quota, BuiltinTools: tools})
+		gates := newSlice238Gate(GateControllerConfig{SessionRole: "qc", Policy: testReadOnlyPolicy("qc"), Quota: quota, BuiltinTools: tools})
 		first, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
 			ToolCallID:    "dual-1",
 			ToolName:      "Read",
@@ -2250,6 +2252,7 @@ func runAnonymousEscalationCase(t *testing.T, hookID, permissionID string, limit
 	require.NoError(t, err)
 	gates := newSlice238Gate(GateControllerConfig{
 		SessionRole: "qc",
+		Policy:      testReadOnlyPolicy("qc"),
 		Quota:       quota,
 		BuiltinTools: []runtime.BuiltinToolSpec{
 			{Name: "file_tool", Category: runtime.ToolCategoryRead, PathArgKeys: []string{"path"}},
@@ -2286,6 +2289,7 @@ func TestGateController_AnonymousPermissionEscalationAmbiguityFailsClosed(t *tes
 	require.NoError(t, err)
 	gates := newSlice238Gate(GateControllerConfig{
 		SessionRole: "qc",
+		Policy:      testReadOnlyPolicy("qc"),
 		Quota:       quota,
 		BuiltinTools: []runtime.BuiltinToolSpec{
 			{Name: "file_tool", Category: runtime.ToolCategoryRead, PathArgKeys: []string{"path"}},

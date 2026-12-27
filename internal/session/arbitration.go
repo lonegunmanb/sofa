@@ -5,36 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
-
-	nibsession "github.com/lonegunmanb/sofa/nib/session"
 )
-
-// ArbitratorOpinionToolName is the MCP tool used to submit an expert opinion.
-//
-// Deprecated: use nib/session.ArbitratorOpinionToolName instead.
-const ArbitratorOpinionToolName = nibsession.ArbitratorOpinionToolName
-
-const (
-	// Deprecated: use nib/session.ArbitratorVerdictOverruleQC instead.
-	ArbitratorVerdictOverruleQC = nibsession.ArbitratorVerdictOverruleQC
-	// Deprecated: use nib/session.ArbitratorVerdictUpholdQC instead.
-	ArbitratorVerdictUpholdQC = nibsession.ArbitratorVerdictUpholdQC
-)
-
-// ArbitratorEvidence is the evidence payload attached to an expert opinion.
-//
-// Deprecated: use nib/session.ArbitratorEvidence instead.
-type ArbitratorEvidence = nibsession.ArbitratorEvidence
-
-// ArbitratorOpinion is a validated expert opinion submitted during duo review.
-//
-// Deprecated: use nib/session.ArbitratorOpinion instead.
-type ArbitratorOpinion = nibsession.ArbitratorOpinion
-
-// ValidateArbitratorOpinion validates an expert opinion payload.
-//
-// Deprecated: use nib/session.ValidateArbitratorOpinion instead.
-var ValidateArbitratorOpinion = nibsession.ValidateArbitratorOpinion
 
 // Arbitration actions produced by the deterministic duo-review router.
 const (

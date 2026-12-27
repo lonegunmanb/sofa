@@ -29,7 +29,11 @@ func TestIssue167_RequestDecisionPrefillSchema(t *testing.T) {
 	for _, negotiation := range []bool{false, true} {
 		t.Run(fmt.Sprintf("negotiation=%t", negotiation), func(t *testing.T) {
 			t.Parallel()
-			gates := NewGateController(GateControllerConfig{NegotiationOnly: negotiation})
+			cfg := GateControllerConfig{}
+			if negotiation {
+				cfg.Policy = testLockedPhasePolicy("locked phase active", ToolSofaRequestDecision)
+			}
+			gates := NewGateController(cfg)
 			specs, _ := issue167DecisionTools(gates, negotiation)
 			for _, spec := range specs {
 				if spec.Name != ToolSofaRequestDecision {
@@ -103,10 +107,11 @@ func TestIssue167_RequestDecisionPrefill_Adversarial(t *testing.T) {
 
 func checkIssue167DecisionPrefill(t *testing.T, negotiation bool, args, wantIssue string, wantPaths []string) {
 	t.Helper()
-	gates := NewGateController(GateControllerConfig{
-		NegotiationOnly: negotiation,
-		FlushHook:       func(context.Context) error { return nil },
-	})
+	cfg := GateControllerConfig{FlushHook: func(context.Context) error { return nil }}
+	if negotiation {
+		cfg.Policy = testLockedPhasePolicy("locked phase active", ToolSofaRequestDecision)
+	}
+	gates := NewGateController(cfg)
 	_, handlers := issue167DecisionTools(gates, negotiation)
 	out, err := handlers[ToolSofaRequestDecision](t.Context(), runtime.ToolInvocation{
 		ToolCallID: "scope-request", ToolName: ToolSofaRequestDecision,

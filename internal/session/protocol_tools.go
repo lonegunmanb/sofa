@@ -16,10 +16,8 @@ const ToolSofaPauseForHuman = nibsession.ToolSofaPauseForHuman
 const ToolSofaPostMessage = nibsession.ToolSofaPostMessage
 const ToolSofaRequestDecision = nibsession.ToolSofaRequestDecision
 
-type ArbitratorOpinionState = nibsession.ArbitratorOpinionState
 type WorkProtocolOptions = nibsession.WorkProtocolOptions
 
-var ArbitratorProtocolTools = nibsession.ArbitratorProtocolTools
 var WritablePathsUnrestricted = nibsession.WritablePathsUnrestricted
 var CompactWritablePaths = nibsession.CompactWritablePaths
 var TrimPathLineSuffix = nibsession.TrimPathLineSuffix
@@ -33,6 +31,7 @@ var ComputeEffectiveWritablePaths = nibsession.ComputeEffectiveWritablePaths
 
 type PathScopeRoots = nibsession.PathScopeRoots
 
-var ResolveQCPathScope = nibsession.ResolveQCPathScope
+var ResolveQCPathScope = nibsession.ResolvePathScope
+var CanonicalQCPath = nibsession.CanonicalPath
 var WorkProtocolTools = nibsession.WorkProtocolTools
 var WrapCustomTerminateHandler = nibsession.WrapCustomTerminateHandler

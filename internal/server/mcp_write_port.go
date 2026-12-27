@@ -13,6 +13,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
+	sofasession "github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/session"
 )
@@ -582,7 +583,7 @@ func (s *Server) MCPPostBoardMessage(ctx context.Context, q mcpserver.BoardMessa
 	if message == "" {
 		return nil, invalidParamsError("message is required")
 	}
-	target, err := session.NormalizeInterjectionTarget(q.Target)
+	target, err := sofasession.NormalizeInterjectionTarget(q.Target)
 	if err != nil {
 		return nil, invalidParamsError(err.Error())
 	}

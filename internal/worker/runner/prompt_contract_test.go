@@ -703,7 +703,7 @@ func TestHostPromptsUseLayoutRoots(t *testing.T) {
 		QCReprosDir:    "/tmp/host-repros",
 		Frozen:         true,
 	})
-	assert.Contains(t, frozen, "ONLY run the locked /tmp/host-repros/* repros")
+	assert.Contains(t, frozen, "/tmp/host-repros")
 	assert.NotContains(t, frozen, "/.sofa/rw/qc-repros")
 
 	container := buildQCSystemPrompt(qcRuntimeContractInput{

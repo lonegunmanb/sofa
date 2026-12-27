@@ -14,12 +14,11 @@ const HostToolCheckpoint = nibsession.HostToolCheckpoint
 const HostToolCompleteWork = nibsession.HostToolCompleteWork
 const HostToolCustomTerminate = nibsession.HostToolCustomTerminate
 const HostToolHandoff = nibsession.HostToolHandoff
-const HostToolNegotiation = nibsession.HostToolNegotiation
+const HostToolNegotiation = nibsession.HostToolLockedPhase
 const HostToolReadOnly = nibsession.HostToolReadOnly
-const NegotiationToolLockDenialReason = nibsession.NegotiationToolLockDenialReason
 const OutcomeAgentEscalated = nibsession.OutcomeAgentEscalated
 const OutcomePaused = nibsession.OutcomePaused
-const OutcomeQCCompleted = nibsession.OutcomeQCCompleted
+const OutcomeQCCompleted nibsession.OutcomeStatus = "qc_completed"
 const OutcomeSucceeded = nibsession.OutcomeSucceeded
 const OutcomeWaitingHuman = nibsession.OutcomeWaitingHuman
 
@@ -31,4 +30,9 @@ type PhaseOutcome = nibsession.PhaseOutcome
 type TurnAccounting = nibsession.TurnAccounting
 
 var IsReadOnlyBuiltInTool = nibsession.IsReadOnlyBuiltInTool
-var NewGateController = nibsession.NewGateController
+
+// NewGateController constructs a sofa-aware GateController, defaulting to sofa's session policy.
+var NewGateController = func(cfg GateControllerConfig) *GateController {
+	cfg.Policy = withSofaPolicy(cfg.Policy)
+	return nibsession.NewGateController(cfg)
+}

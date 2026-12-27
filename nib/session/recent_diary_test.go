@@ -207,6 +207,7 @@ func TestGateControllerTracksLatestTwoWorkDiariesAndExemptsReadOnlyRoles(t *test
 		t.Run(role, func(t *testing.T) {
 			readOnly := newTestGateController(GateControllerConfig{
 				SessionRole: role,
+				Policy:      testReadOnlyPolicy(role),
 				InitialRecentDiaries: []TimelineCheckpoint{
 					{Seq: 1, Diary: DiaryInput{Completed: []string{"ROLE_SEEDED_SECRET"}}},
 				},
@@ -222,6 +223,7 @@ func TestGateControllerTracksLatestTwoWorkDiariesAndExemptsReadOnlyRoles(t *test
 	}
 
 	switched := newTestGateController(GateControllerConfig{
+		Policy:               testReadOnlyPolicy("qc"),
 		InitialRecentDiaries: []TimelineCheckpoint{{Seq: 1, Diary: DiaryInput{Completed: []string{"SWITCH_SECRET"}}}},
 	})
 	require.NotEmpty(t, switched.RecentDiarySummary())
@@ -267,6 +269,7 @@ func TestCheckpointWatchdogGuidanceIncludesBoundedRecentDiaries(t *testing.T) {
 
 	readOnly := newTestGateController(GateControllerConfig{
 		SessionRole:                     "expert1",
+		Policy:                          testReadOnlyPolicy("expert1"),
 		NoChangeCheckpointSoftThreshold: 1,
 		NoChangeCheckpointHardThreshold: 1,
 	})
@@ -499,6 +502,7 @@ func TestReadOnlyRolesNeverReceiveRecentDiarySummaries(t *testing.T) {
 		t.Run(role, func(t *testing.T) {
 			gates := newTestGateController(GateControllerConfig{
 				SessionRole: role,
+				Policy:      testReadOnlyPolicy(role),
 				InitialRecentDiaries: []TimelineCheckpoint{{
 					Seq: 1,
 					Diary: DiaryInput{
@@ -538,6 +542,7 @@ func TestReadOnlyRolesNeverReceiveRecentDiarySummaries(t *testing.T) {
 				DiarySummary: "READONLY_FALLBACK_SECRET",
 				Hooks:        &issue82Hooks{},
 				SessionRole:  role,
+				Policy:       testReadOnlyPolicy(role),
 				InitialRecentDiaries: []TimelineCheckpoint{{
 					Seq: 1,
 					Diary: DiaryInput{

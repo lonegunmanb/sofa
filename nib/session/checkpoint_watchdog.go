@@ -68,15 +68,6 @@ func requestCheckpoint(
 	return CheckpointResult{}, hooks.OnCheckpointRequested(ctx, diary)
 }
 
-func isReadOnlyCheckpointRole(role string) bool {
-	switch strings.ToLower(strings.TrimSpace(role)) {
-	case "qc", "expert1", "expert2":
-		return true
-	default:
-		return false
-	}
-}
-
 func resolveNoChangeThresholds(soft, hard int) (int, int) {
 	if soft <= 0 {
 		soft = DefaultNoChangeCheckpointSoftThreshold
@@ -107,7 +98,7 @@ func (g *GateController) updateNoChangeWatchdogLocked(result CheckpointResult) {
 	if g.handoffDraining {
 		return
 	}
-	if isReadOnlyCheckpointRole(g.sessionRole) {
+	if g.policy.IsReadOnlyRole(g.sessionRole) {
 		g.consecutiveNoChangeCheckpoints = 0
 		return
 	}
@@ -175,10 +166,11 @@ func (g *GateController) resolvedPostCommitStallThresholdsLocked() (int, int) {
 }
 
 func (g *GateController) noChangeGuidance(base string) string {
-	if !g.qcListIssuesAvailable {
+	extra := strings.TrimSpace(g.noChangeExtraGuidance)
+	if extra == "" {
 		return base
 	}
-	return base + " If you are reworking QC findings, call `sofa_qc_list_issues` to re-fetch the current issue list instead of re-reading files."
+	return base + " " + extra
 }
 
 func noChangeSoftWarning(count int) string {

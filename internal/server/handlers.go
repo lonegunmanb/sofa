@@ -31,6 +31,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	git "github.com/lonegunmanb/sofa/internal/git/substrate"
 	"github.com/lonegunmanb/sofa/internal/plan"
+	sofasession "github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/spec"
 	runnerpkg "github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
@@ -3074,7 +3075,7 @@ func (s *Server) handlePostBoardMessage(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, http.StatusBadRequest, "message is required")
 		return
 	}
-	target, err := session.NormalizeInterjectionTarget(req.Target)
+	target, err := sofasession.NormalizeInterjectionTarget(req.Target)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
