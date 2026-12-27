@@ -207,9 +207,10 @@ func (w *TaskWorker) fenceActiveForEmergencyStop(generation uint64) ([]handleSto
 			}
 		}
 		snaps = append(snaps, handleStopSnapshot{
-			act:       act,
-			proxy:     act.proxy,
-			reserving: act.phase == domain.PhaseReserving,
+			act:            act,
+			proxy:          act.proxy,
+			reserving:      act.phase == domain.PhaseReserving,
+			sandboxCleanup: act.snapshotSandboxCleanup(),
 		})
 	}
 	clear(w.active)
@@ -278,6 +279,15 @@ func (w *TaskWorker) runEmergencyCleanup(ctx context.Context, workloadPlan func(
 		}
 	}
 	for _, snap := range snaps {
+		if snap.sandboxCleanup != nil {
+			base := context.Background()
+			if ctx != nil {
+				base = context.WithoutCancel(ctx)
+			}
+			cleanupCtx, cancel := context.WithTimeout(base, emergencyCleanupTimeout)
+			_ = snap.sandboxCleanup(cleanupCtx)
+			cancel()
+		}
 		snap.act.closeProxy()
 	}
 }

@@ -378,9 +378,10 @@ func (a *activeTask) closeDone() {
 // handleStopSnapshot captures protected activeTask fields under w.mu so
 // later I/O and cancellation run strictly outside the control lock.
 type handleStopSnapshot struct {
-	act       *activeTask
-	proxy     *llmproxy.Attempt
-	reserving bool
+	act            *activeTask
+	proxy          *llmproxy.Attempt
+	reserving      bool
+	sandboxCleanup func(context.Context) int
 }
 
 // emergencyStopAckCache retains the first acknowledgement for an active E-Stop

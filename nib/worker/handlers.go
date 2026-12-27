@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/dapr/go-sdk/service/common"
@@ -194,12 +195,12 @@ func (w *TaskWorker) handleStartTask(wr http.ResponseWriter, r *http.Request) {
 	}
 	resolved, err := w.resolveSecrets(r.Context(), req)
 	if err != nil {
-		w.rollbackStartReserve(req.ProcessID, handle.key, handle, nil, nil)
+		w.rollbackStartReserve(req.ProcessID, handle.key, handle, nil, nil, nil)
 		writeReserveError(wr, err)
 		return
 	}
 	if admitErr := w.checkReservationAdmitting(handle); admitErr != nil {
-		w.rollbackStartReserve(req.ProcessID, handle.key, handle, resolved, nil)
+		w.rollbackStartReserve(req.ProcessID, handle.key, handle, resolved, nil, nil)
 		writeReserveError(wr, admitErr)
 		return
 	}
@@ -208,16 +209,32 @@ func (w *TaskWorker) handleStartTask(wr http.ResponseWriter, r *http.Request) {
 		if admitErr := w.checkReservationAdmitting(handle); admitErr != nil {
 			err = admitErr
 		}
-		w.rollbackStartReserve(req.ProcessID, handle.key, handle, resolved, nil)
+		w.rollbackStartReserve(req.ProcessID, handle.key, handle, resolved, nil, nil)
 		writeReserveError(wr, err)
 		return
 	}
-	resp, status, err := w.commitStartLaunch(req.ProcessID, handle, resolved, proxyAttempt)
+	sandboxMgr, err := w.admitTaskSandbox(handle, resolved, proxyAttempt)
+	if err != nil {
+		w.rollbackStartReserve(req.ProcessID, handle.key, handle, resolved, proxyAttempt, nil)
+		writeReserveError(wr, err)
+		return
+	}
+	resp, status, err := w.commitStartLaunch(req.ProcessID, handle, resolved, proxyAttempt, sandboxMgr)
 	if err != nil {
 		writeReserveError(wr, err)
 		return
 	}
 	writeJSON(wr, status, resp)
+}
+
+func (w *TaskWorker) admitTaskSandbox(handle *activeTask, resolved *secrets.ResolvedSecrets, proxyAttempt *llmproxy.Attempt) (*taskSandboxManager, error) {
+	if w.opts.SandboxEngine == nil {
+		return nil, nil
+	}
+	if err := w.checkReservationAdmitting(handle); err != nil {
+		return nil, err
+	}
+	return w.prepareTaskSandbox(handle, resolved, proxyAttempt)
 }
 
 func (w *TaskWorker) beginStartReserve(req StartTaskReq) (*activeTask, *StartTaskResp, error) {
@@ -251,14 +268,15 @@ func (w *TaskWorker) beginStartReserve(req StartTaskReq) (*activeTask, *StartTas
 	case domain.ReserveAccepted:
 		ctx, cancel := context.WithCancel(w.epochCtx)
 		handle := &activeTask{
-			key:     resp.Key,
-			phase:   domain.PhaseReserving,
-			ctx:     ctx,
-			assign:  assignedTaskFromReq(req, resp.ProcessID, w.appID),
-			cancel:  cancel,
-			done:    make(chan struct{}),
-			pauseCh: make(chan struct{}),
-			exec:    resolvedExec,
+			key:              resp.Key,
+			phase:            domain.PhaseReserving,
+			ctx:              ctx,
+			assign:           assignedTaskFromReq(req, resp.ProcessID, w.appID),
+			cancel:           cancel,
+			done:             make(chan struct{}),
+			pauseCh:          make(chan struct{}),
+			exec:             resolvedExec,
+			allocatedDevices: slices.Clone(req.AllocatedDevices),
 		}
 		w.active[resp.Key] = handle
 		return handle, nil, nil
@@ -291,7 +309,7 @@ func (w *TaskWorker) checkReservationAdmitting(handle *activeTask) error {
 	return nil
 }
 
-func (w *TaskWorker) rollbackStartReserve(pid, key string, handle *activeTask, resolved *secrets.ResolvedSecrets, proxyAttempt *llmproxy.Attempt) {
+func (w *TaskWorker) rollbackStartReserve(pid, key string, handle *activeTask, resolved *secrets.ResolvedSecrets, proxyAttempt *llmproxy.Attempt, sandboxMgr *taskSandboxManager) {
 	w.mu.Lock()
 	if handle != nil && w.active[key] == handle && handle.phase == domain.PhaseReserving && w.stateMachine != nil {
 		_, _ = w.stateMachine.OnRollbackReserve(context.Background(), &domain.RollbackReserveReq{ProcessID: pid, Key: key}) //nolint:tmgocheck // in-memory actor serialized atomically with w.active under w.mu
@@ -301,16 +319,17 @@ func (w *TaskWorker) rollbackStartReserve(pid, key string, handle *activeTask, r
 		w.notifyDrainedLocked()
 	}
 	w.mu.Unlock()
-	cleanupReservedHandle(handle, resolved, proxyAttempt)
+	cleanupReservedHandle(handle, resolved, proxyAttempt, sandboxMgr)
 }
 
-func cleanupReservedHandle(handle *activeTask, resolved *secrets.ResolvedSecrets, proxyAttempt *llmproxy.Attempt) {
+func cleanupReservedHandle(handle *activeTask, resolved *secrets.ResolvedSecrets, proxyAttempt *llmproxy.Attempt, sandboxMgr *taskSandboxManager) {
 	if handle != nil {
 		handle.closeDone()
 		if handle.cancel != nil {
 			handle.cancel()
 		}
 	}
+	closeSandboxManager(sandboxMgr)
 	if resolved != nil {
 		resolved.Clear()
 	}
@@ -345,12 +364,12 @@ func (w *TaskWorker) fenceCommittedLaunchLocked(pid string, handle *activeTask) 
 	w.notifyDrainedLocked()
 }
 
-func (w *TaskWorker) commitStartLaunch(pid string, handle *activeTask, resolved *secrets.ResolvedSecrets, proxyAttempt *llmproxy.Attempt) (StartTaskResp, int, error) {
+func (w *TaskWorker) commitStartLaunch(pid string, handle *activeTask, resolved *secrets.ResolvedSecrets, proxyAttempt *llmproxy.Attempt, sandboxMgr *taskSandboxManager) (StartTaskResp, int, error) {
 	w.mu.Lock()
 	if w.stopping || w.stateMachine == nil || (w.runCtx != nil && w.runCtx.Err() != nil) {
 		w.rollbackStoppingLaunchLocked(pid, handle)
 		w.mu.Unlock()
-		cleanupReservedHandle(handle, resolved, proxyAttempt)
+		cleanupReservedHandle(handle, resolved, proxyAttempt, sandboxMgr)
 		return StartTaskResp{}, http.StatusServiceUnavailable, turnrt.ErrClosed
 	}
 	if handle == nil || w.active[handle.key] != handle || handle.phase != domain.PhaseReserving {
@@ -359,7 +378,7 @@ func (w *TaskWorker) commitStartLaunch(pid string, handle *activeTask, resolved 
 			w.notifyDrainedLocked()
 		}
 		w.mu.Unlock()
-		cleanupReservedHandle(handle, resolved, proxyAttempt)
+		cleanupReservedHandle(handle, resolved, proxyAttempt, sandboxMgr)
 		return StartTaskResp{}, http.StatusConflict, ErrStaleProcess
 	}
 	resp, err := w.stateMachine.OnCommitLaunch(context.Background(), &domain.CommitLaunchReq{ //nolint:tmgocheck // in-memory actor serialized atomically with w.active under w.mu
@@ -371,7 +390,7 @@ func (w *TaskWorker) commitStartLaunch(pid string, handle *activeTask, resolved 
 			w.notifyDrainedLocked()
 		}
 		w.mu.Unlock()
-		cleanupReservedHandle(handle, resolved, proxyAttempt)
+		cleanupReservedHandle(handle, resolved, proxyAttempt, sandboxMgr)
 		if errors.Is(err, turnrt.ErrClosed) {
 			return StartTaskResp{}, http.StatusServiceUnavailable, err
 		}
@@ -384,13 +403,13 @@ func (w *TaskWorker) commitStartLaunch(pid string, handle *activeTask, resolved 
 			w.notifyDrainedLocked()
 		}
 		w.mu.Unlock()
-		cleanupReservedHandle(handle, resolved, proxyAttempt)
+		cleanupReservedHandle(handle, resolved, proxyAttempt, sandboxMgr)
 		return StartTaskResp{Accepted: true, ProcessID: processID}, http.StatusOK, nil
 	}
 	if w.active[handle.key] != handle || handle.phase != domain.PhaseReserving {
 		w.fenceCommittedLaunchLocked(pid, handle)
 		w.mu.Unlock()
-		cleanupReservedHandle(handle, resolved, proxyAttempt)
+		cleanupReservedHandle(handle, resolved, proxyAttempt, sandboxMgr)
 		return StartTaskResp{}, http.StatusConflict, ErrStaleProcess
 	}
 	var previousProxy *llmproxy.Attempt
@@ -399,12 +418,13 @@ func (w *TaskWorker) commitStartLaunch(pid string, handle *activeTask, resolved 
 		if err != nil {
 			w.fenceCommittedLaunchLocked(pid, handle)
 			w.mu.Unlock()
-			cleanupReservedHandle(handle, resolved, proxyAttempt)
+			cleanupReservedHandle(handle, resolved, proxyAttempt, sandboxMgr)
 			return StartTaskResp{}, http.StatusInternalServerError, fmt.Errorf("nib worker: start llm proxy: %w", err)
 		}
 	}
 	handle.secrets = resolved
 	handle.proxy = proxyAttempt
+	handle.sandboxes = sandboxMgr
 	handle.phase = domain.PhaseRunning
 	w.mu.Unlock()
 	if previousProxy != nil {
@@ -674,6 +694,10 @@ func writeReserveError(wr http.ResponseWriter, err error) {
 		writeError(wr, http.StatusConflict, "EMERGENCY_STOP", err.Error())
 	case errors.Is(err, ErrWorkerDraining):
 		writeError(wr, http.StatusServiceUnavailable, "WORKER_DRAINING", err.Error())
+	case errors.Is(err, executor.ErrSandboxPermissionDenied):
+		writeError(wr, http.StatusForbidden, "SANDBOX_PERMISSION_DENIED", err.Error())
+	case errors.Is(err, executor.ErrSandboxInvalidArgument):
+		writeError(wr, http.StatusBadRequest, "SANDBOX_INVALID_ARGUMENT", err.Error())
 	default:
 		writeError(wr, http.StatusInternalServerError, "INTERNAL", err.Error())
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -170,18 +171,9 @@ func prepareSandboxFixtureWithHostSupport(t *testing.T, engine *sandboxEngineSpy
 	return w, act, m
 }
 
-func skipPendingSandbox(t *testing.T, err error) {
-	t.Helper()
-	if errors.Is(err, errTaskSandboxPending) {
-		// PENDING_IMPL: remove the sentinel and this skip when the manager is wired.
-		t.Skip("pending implementation in next worker")
-	}
-}
-
 func createSandboxFixture(t *testing.T, m executor.SandboxManager, req executor.SandboxCreateRequest) executor.SandboxHandle {
 	t.Helper()
 	sb, err := m.CreateSandbox(t.Context(), req)
-	skipPendingSandbox(t, err)
 	require.NoError(t, err)
 	require.NotEmpty(t, sb.SandboxID)
 	return sb
@@ -190,7 +182,6 @@ func createSandboxFixture(t *testing.T, m executor.SandboxManager, req executor.
 func createSandboxContainer(t *testing.T, m executor.SandboxManager, req executor.ContainerCreateRequest) executor.ContainerHandle {
 	t.Helper()
 	ctr, err := m.CreateContainer(t.Context(), req)
-	skipPendingSandbox(t, err)
 	require.NoError(t, err)
 	require.NotEmpty(t, ctr.ContainerID)
 	return ctr
@@ -199,7 +190,6 @@ func createSandboxContainer(t *testing.T, m executor.SandboxManager, req executo
 func startSandboxContainer(t *testing.T, m executor.SandboxManager, ctr executor.ContainerHandle) executor.ContainerStartResult {
 	t.Helper()
 	res, err := m.StartContainer(t.Context(), ctr.ContainerID)
-	skipPendingSandbox(t, err)
 	require.NoError(t, err)
 	require.Equal(t, ctr.ContainerID, res.ContainerID)
 	return res
@@ -240,7 +230,6 @@ func TestTaskSandboxManagerRuntimeAndNetworkPolicy(t *testing.T) {
 			_, _, m := prepareSandboxFixture(t, engine, policy, model.ResourceRequest{}, nil, nil, nil)
 			scratch := m.Capabilities().ScratchDir
 			sb, err := m.CreateSandbox(t.Context(), executor.SandboxCreateRequest{Runtime: tc.runtime, Network: tc.network, DockerNesting: tc.nesting})
-			skipPendingSandbox(t, err)
 			if tc.want != nil {
 				require.ErrorIs(t, err, tc.want)
 				require.Empty(t, sb.SandboxID)
@@ -269,7 +258,6 @@ func TestTaskSandboxManagerHostRuntimeMatchesWorkerAdvertisement(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, m := prepareSandboxFixtureWithHostSupport(t, &sandboxEngineSpy{}, policy, model.ResourceRequest{}, nil, nil, nil, tc.allowHost)
 			sb, err := m.CreateSandbox(t.Context(), executor.SandboxCreateRequest{Runtime: "host"})
-			skipPendingSandbox(t, err)
 			if !tc.allowHost {
 				require.ErrorIs(t, err, executor.ErrSandboxPermissionDenied)
 				require.Empty(t, sb.SandboxID)
@@ -335,7 +323,6 @@ func TestTaskSandboxManagerResourceFences(t *testing.T) {
 			engine := &sandboxEngineSpy{}
 			_, _, m := prepareSandboxFixture(t, engine, NamespaceSandboxPolicy{}, limits, grant, nil, nil)
 			sb, err := m.CreateSandbox(t.Context(), executor.SandboxCreateRequest{Runtime: "docker", Network: "none", Resources: tc.req})
-			skipPendingSandbox(t, err)
 			if tc.want != nil {
 				require.ErrorIs(t, err, tc.want)
 				require.Empty(t, sb.SandboxID)
@@ -359,7 +346,6 @@ func TestTaskSandboxManagerNestingRollback(t *testing.T) {
 	_, _, m := prepareSandboxFixture(t, engine, NamespaceSandboxPolicy{AllowDockerNesting: true}, model.ResourceRequest{}, nil, nil, nil)
 	req := executor.SandboxCreateRequest{Runtime: "docker", Network: "bridge", DockerNesting: true}
 	sb, err := m.CreateSandbox(t.Context(), req)
-	skipPendingSandbox(t, err)
 	require.ErrorIs(t, err, sidecarErr)
 	require.Empty(t, sb.SandboxID)
 	calls := engine.snapshot()
@@ -410,7 +396,6 @@ func TestTaskSandboxManagerContainerPolicy(t *testing.T) {
 			req.RoleName = "fixture"
 			before := engine.snapshot()
 			ctr, err := m.CreateContainer(t.Context(), req)
-			skipPendingSandbox(t, err)
 			require.ErrorIs(t, err, tc.want)
 			require.Empty(t, ctr.ContainerID)
 			require.Equal(t, before, engine.snapshot())
@@ -482,7 +467,6 @@ func awaitSandboxIO(t *testing.T, entered <-chan struct{}, done <-chan error) {
 	select {
 	case <-entered:
 	case err := <-done:
-		skipPendingSandbox(t, err)
 		t.Fatalf("operation returned before reaching engine: %v", err)
 	case <-time.After(5 * time.Second):
 		t.Fatal("operation did not reach engine")
@@ -586,7 +570,6 @@ func TestTaskSandboxManagerDestroyOrderAndIdempotence(t *testing.T) {
 func assertSandboxRemoval(t *testing.T, remove func(context.Context, string) (bool, error), id string, changed bool, want error) {
 	t.Helper()
 	got, err := remove(t.Context(), id)
-	skipPendingSandbox(t, err)
 	require.ErrorIs(t, err, want)
 	require.Equal(t, changed, got)
 }
@@ -615,7 +598,6 @@ func testTaskSandboxForwardingOwnership(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := m.ForwardEndpoint(t.Context(), tc.req)
-			skipPendingSandbox(t, err)
 			if tc.req.ContainerPort == 8081 {
 				require.Error(t, err) // blueprint does not prescribe a sentinel for an unpublished port
 			} else {
@@ -638,7 +620,6 @@ func TestTaskSandboxManagerForwardUDS(t *testing.T) {
 			sb := createSandboxFixture(t, m, executor.SandboxCreateRequest{Runtime: mode, Network: "bridge"})
 			req := executor.ForwardEndpointRequest{SandboxID: sb.SandboxID, ScratchUDSSubpath: "sockets/plugin.sock", ContainerPort: 8080}
 			_, err := m.ForwardEndpoint(t.Context(), req)
-			skipPendingSandbox(t, err)
 			require.ErrorIs(t, err, executor.ErrSandboxInvalidArgument)
 			req.ContainerPort = 0
 			endpoint, err := m.ForwardEndpoint(t.Context(), req)
@@ -708,7 +689,6 @@ func TestTaskSandboxManagerExecIndependentStrictStreamsAndFlush(t *testing.T) {
 		streams[chunk.Stream] += string(chunk.Data)
 		return nil
 	})
-	skipPendingSandbox(t, err)
 	require.NoError(t, err)
 	require.EqualValues(t, 7, res.ExitCode)
 	require.Equal(t, map[string]string{
@@ -740,7 +720,6 @@ func TestTaskSandboxManagerExecSanitizesDiagnostic(t *testing.T) {
 	_, _, m := prepareSandboxFixture(t, engine, NamespaceSandboxPolicy{}, model.ResourceRequest{}, nil, resolved, nil)
 	ctr := sandboxExecContainer(t, m)
 	res, err := m.ExecStream(t.Context(), executor.ExecStreamRequest{ContainerID: ctr.ContainerID, Command: []string{"fixture"}}, nil)
-	skipPendingSandbox(t, err)
 	require.NotContains(t, res.ErrorMessage, value)
 	require.True(t, utf8.ValidString(res.ErrorMessage))
 	if err != nil {
@@ -759,7 +738,6 @@ func TestTaskSandboxManagerExecValidationAndNilCallback(t *testing.T) {
 	ctr := createSandboxContainer(t, m, executor.ContainerCreateRequest{SandboxID: sb.SandboxID, RoleName: "fixture", Image: sandboxFixtureImage})
 	req := executor.ExecStreamRequest{ContainerID: ctr.ContainerID, Command: []string{"fixture"}}
 	_, err := m.ExecStream(t.Context(), req, nil)
-	skipPendingSandbox(t, err)
 	require.ErrorIs(t, err, executor.ErrSandboxInvalidArgument)
 	startSandboxContainer(t, m, ctr)
 	before := engine.snapshot()
@@ -791,7 +769,6 @@ func TestTaskSandboxManagerExecRejectingCallbackCancelsEngine(t *testing.T) {
 	req := executor.ExecStreamRequest{ContainerID: ctr.ContainerID, Command: []string{"fixture"}}
 	calls := 0
 	_, err := m.ExecStream(t.Context(), req, func(executor.ExecStreamChunk) error { calls++; return stop })
-	skipPendingSandbox(t, err)
 	require.Error(t, err)
 	require.Equal(t, 1, calls)
 	require.True(t, awaitInteract(t, writeSucceeded), "engine writer must acknowledge the callback write")
@@ -858,7 +835,6 @@ func assertSandboxHostCWD(t *testing.T, m executor.SandboxManager, req executor.
 		}
 		return nil
 	})
-	skipPendingSandbox(t, err)
 	require.NoError(t, err)
 	require.Zero(t, res.ExitCode)
 	info, err := os.Stat(strings.TrimSpace(stdout.String()))
@@ -1013,20 +989,6 @@ func testTaskSandboxWorkerLIFO(t *testing.T) {
 	grant := []model.AllocatedDevice{{ID: "worker-fixture-device", Type: "gpu", Vendor: "fixture"}}
 	w, act, rt, finish := startSandboxWorkerTask(t, engine, grant)
 	m := rt.Sandboxes()
-	if m == nil {
-		// The handler has already delivered a real runtime to the executor. Only the
-		// explicit compile-only constructor permits missing wiring in test-author mode.
-		stub, err := w.prepareTaskSandbox(act, act.secrets, act.proxy)
-		require.NoError(t, err)
-		require.NotNil(t, stub)
-		defer func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			_ = stub.Close(ctx)
-		}()
-		_, err = stub.CreateSandbox(t.Context(), executor.SandboxCreateRequest{Runtime: "docker", Network: "none"})
-		skipPendingSandbox(t, err)
-	}
 	require.NotNil(t, m, "real executor runtime must expose the sandbox manager")
 	scratch := m.Capabilities().ScratchDir
 	assertSandboxScratch(t, scratch)
@@ -1168,4 +1130,777 @@ func newSandboxProxyAttempt(t *testing.T, syntheticValue string) *llmproxy.Attem
 	require.NoError(t, err)
 	require.NotEmpty(t, attempt.SocketPath())
 	return attempt
+}
+
+type s286dTeardownEngine struct {
+	*sandboxEngineSpy
+	mu                sync.Mutex
+	failSidecar       int
+	failNetwork       int
+	removedContainers int
+}
+
+func (e *s286dTeardownEngine) RemoveContainer(ctx context.Context, name string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.removedContainers++
+	e.mu.Unlock()
+	return e.sandboxEngineSpy.RemoveContainer(ctx, name)
+}
+
+func (e *s286dTeardownEngine) StopSandboxDinDSidecar(ctx context.Context, handle sandboxruntime.GenericDinDHandle) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err := e.sandboxEngineSpy.StopSandboxDinDSidecar(ctx, handle)
+	e.mu.Lock()
+	fail := e.failSidecar > 0
+	if fail {
+		e.failSidecar--
+	}
+	e.mu.Unlock()
+	if fail {
+		return errors.New("one-shot sidecar removal failure")
+	}
+	return err
+}
+
+func (e *s286dTeardownEngine) RemoveSandboxNetwork(ctx context.Context, backend sandboxruntime.ContainerBackend, name string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err := e.sandboxEngineSpy.RemoveSandboxNetwork(ctx, backend, name)
+	e.mu.Lock()
+	fail := e.failNetwork > 0
+	if fail {
+		e.failNetwork--
+	}
+	e.mu.Unlock()
+	if fail {
+		return errors.New("one-shot network removal failure")
+	}
+	return err
+}
+
+func (e *s286dTeardownEngine) removedCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.removedContainers
+}
+
+func TestS286dRemoveContainerRetriesAfterCanceledContext(t *testing.T) {
+	engine := &s286dTeardownEngine{sandboxEngineSpy: &sandboxEngineSpy{}}
+	_, _, m := prepareSandboxFixture(t, engine.sandboxEngineSpy, NamespaceSandboxPolicy{}, model.ResourceRequest{}, nil, nil, nil)
+	m.engine = engine
+	sb := createSandboxFixture(t, m, executor.SandboxCreateRequest{Runtime: "docker", Network: "none"})
+	ctr := startedSandboxContainer(t, m, sb, sandboxFixtureImage)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	removed, err := m.RemoveContainer(ctx, ctr.ContainerID)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, removed)
+	require.Zero(t, engine.removedCount())
+	removed, err = m.RemoveContainer(t.Context(), ctr.ContainerID)
+	require.NoError(t, err)
+	require.True(t, removed)
+	require.Equal(t, 1, engine.removedCount())
+}
+
+func TestS286dTeardownRetriesOnlyUnfinishedResources(t *testing.T) {
+	t.Run("sidecar", func(t *testing.T) { testS286dPartialTeardown(t, true) })
+	t.Run("network", func(t *testing.T) { testS286dPartialTeardown(t, false) })
+}
+
+func testS286dPartialTeardown(t *testing.T, failSidecar bool) {
+	engine := &s286dTeardownEngine{sandboxEngineSpy: &sandboxEngineSpy{}}
+	if failSidecar {
+		engine.failSidecar = 1
+	} else {
+		engine.failNetwork = 1
+	}
+	_, _, m := prepareSandboxFixture(t, engine.sandboxEngineSpy, NamespaceSandboxPolicy{AllowDockerNesting: true}, model.ResourceRequest{}, nil, nil, nil)
+	m.engine = engine
+	sb := createSandboxFixture(t, m, executor.SandboxCreateRequest{Runtime: "docker", Network: "bridge", DockerNesting: true})
+	startedSandboxContainer(t, m, sb, sandboxFixtureImage)
+	before := len(engine.snapshot())
+	_, err := m.DestroySandbox(t.Context(), sb.SandboxID)
+	require.Error(t, err)
+	first := engine.snapshot()[before:]
+	require.Equal(t, 1, s286dCountCalls(first, "remove-container"))
+	require.Equal(t, 1, s286dCountCalls(first, "stop-dind"))
+	if failSidecar {
+		require.Zero(t, s286dCountCalls(first, "remove-network"))
+	} else {
+		require.Equal(t, 1, s286dCountCalls(first, "remove-network"))
+	}
+	require.NoError(t, m.Close(t.Context()))
+	all := engine.snapshot()[before:]
+	require.Equal(t, 1, s286dCountCalls(all, "remove-container"))
+	require.Equal(t, 1, engine.removedCount())
+	if failSidecar {
+		require.Equal(t, 2, s286dCountCalls(all, "stop-dind"))
+		require.Equal(t, 1, s286dCountCalls(all, "remove-network"))
+	} else {
+		require.Equal(t, 1, s286dCountCalls(all, "stop-dind"))
+		require.Equal(t, 2, s286dCountCalls(all, "remove-network"))
+	}
+}
+
+func s286dCountCalls(calls []sandboxEngineCall, op string) int {
+	count := 0
+	for _, call := range calls {
+		if call.op == op {
+			count++
+		}
+	}
+	return count
+}
+
+type s286dOrderedStartEngine struct {
+	*sandboxEngineSpy
+	mu          sync.Mutex
+	attached    bool
+	liveNetwork bool
+	order       []string
+	attachedCh  chan struct{}
+	releaseCh   chan struct{}
+}
+
+func (e *s286dOrderedStartEngine) CreateSandboxNetwork(ctx context.Context, backend sandboxruntime.ContainerBackend, name string) error {
+	if err := e.sandboxEngineSpy.CreateSandboxNetwork(ctx, backend, name); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.liveNetwork = true
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *s286dOrderedStartEngine) StartGenericContainer(ctx context.Context, spec sandboxruntime.GenericContainerSpec) (sandboxruntime.GenericContainerResult, error) {
+	e.mu.Lock()
+	e.attached = true
+	e.order = append(e.order, "attach")
+	e.mu.Unlock()
+	close(e.attachedCh)
+	<-e.releaseCh
+	return e.sandboxEngineSpy.StartGenericContainer(ctx, spec)
+}
+
+func (e *s286dOrderedStartEngine) RemoveContainer(context.Context, string) error {
+	e.mu.Lock()
+	e.attached = false
+	e.order = append(e.order, "remove-container")
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *s286dOrderedStartEngine) StopSandboxDinDSidecar(context.Context, sandboxruntime.GenericDinDHandle) error {
+	e.mu.Lock()
+	e.order = append(e.order, "stop-dind")
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *s286dOrderedStartEngine) RemoveSandboxNetwork(context.Context, sandboxruntime.ContainerBackend, string) error {
+	e.mu.Lock()
+	e.order = append(e.order, "remove-network")
+	attached := e.attached
+	if !attached {
+		e.liveNetwork = false
+	}
+	e.mu.Unlock()
+	if attached {
+		return errors.New("network has an active endpoint")
+	}
+	return nil
+}
+
+func (e *s286dOrderedStartEngine) snapshotOrder() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]string(nil), e.order...)
+}
+
+func (e *s286dOrderedStartEngine) networkLive() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.liveNetwork
+}
+
+func TestS286dDestroyWaitsForAttachedStartingContainer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		spy := &sandboxEngineSpy{}
+		_, _, m := prepareSandboxFixture(t, spy, NamespaceSandboxPolicy{AllowDockerNesting: true}, model.ResourceRequest{}, nil, nil, nil)
+		engine := &s286dOrderedStartEngine{
+			sandboxEngineSpy: spy, attachedCh: make(chan struct{}), releaseCh: make(chan struct{}),
+		}
+		m.engine = engine
+		sb := createSandboxFixture(t, m, executor.SandboxCreateRequest{Runtime: "docker", Network: "bridge", DockerNesting: true})
+		ctr := createSandboxContainer(t, m, executor.ContainerCreateRequest{SandboxID: sb.SandboxID, Image: sandboxFixtureImage})
+		startErr := make(chan error, 1)
+		go func() {
+			_, err := m.StartContainer(t.Context(), ctr.ContainerID)
+			startErr <- err
+		}()
+		<-engine.attachedCh
+		destroyErr := make(chan error, 1)
+		go func() {
+			_, err := m.DestroySandbox(t.Context(), sb.SandboxID)
+			destroyErr <- err
+		}()
+		synctest.Wait()
+		close(engine.releaseCh)
+		require.ErrorIs(t, <-startErr, context.Canceled)
+		require.NoError(t, <-destroyErr)
+		require.NoError(t, m.Close(t.Context()))
+		require.False(t, engine.networkLive())
+		require.Equal(t, []string{"attach", "remove-container", "stop-dind", "remove-network"}, engine.snapshotOrder())
+	})
+}
+
+type s286dLiveCtxEngine struct {
+	*sandboxEngineSpy
+	mu         sync.Mutex
+	removed    int
+	lastCtxErr error
+	removedCh  chan struct{}
+}
+
+func (e *s286dLiveCtxEngine) RemoveContainer(ctx context.Context, name string) error {
+	e.mu.Lock()
+	e.lastCtxErr = ctx.Err()
+	e.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := e.sandboxEngineSpy.RemoveContainer(ctx, name); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.removed++
+	e.mu.Unlock()
+	select {
+	case e.removedCh <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (e *s286dLiveCtxEngine) counts() (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.removed, e.lastCtxErr
+}
+
+func TestS286dEStopSandboxCleanupGetsIndependentBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		spy := &sandboxEngineSpy{}
+		w, act, m := prepareSandboxFixture(t, spy, NamespaceSandboxPolicy{AllowDockerNesting: true}, model.ResourceRequest{}, nil, nil, nil)
+		engine := &s286dLiveCtxEngine{sandboxEngineSpy: spy, removedCh: make(chan struct{}, 1)}
+		m.engine = engine
+		sb := createSandboxFixture(t, m, executor.SandboxCreateRequest{Runtime: "docker", Network: "bridge", DockerNesting: true})
+		startedSandboxContainer(t, m, sb, sandboxFixtureImage)
+		scratch := m.Capabilities().ScratchDir
+		before := len(engine.snapshot())
+		w.opts.EmergencyHarnessKiller = func(context.Context) int { return 0 }
+		cleanupStarted := make(chan struct{})
+		workloadDeadlineReached := make(chan struct{})
+		w.opts.EmergencyWorkloadCleanupPlan = func() func(context.Context) int {
+			return func(ctx context.Context) int {
+				close(cleanupStarted)
+				<-ctx.Done()
+				close(workloadDeadlineReached)
+				return 0
+			}
+		}
+		w.mu.Lock()
+		act.key = "s286d-estop-budget"
+		w.active[act.key] = act
+		w.mu.Unlock()
+		defer act.closeDone()
+		ack := make(chan EmergencyStopResp, 1)
+		go func() { ack <- w.EmergencyStop(t.Context(), EmergencyStopReq{Generation: 1}) }()
+		select {
+		case resp := <-ack:
+			require.True(t, resp.Accepted)
+		case <-time.After(time.Second):
+			t.Fatal("E-Stop acknowledgment waited for workload cleanup")
+		}
+		<-cleanupStarted
+		<-workloadDeadlineReached
+		select {
+		case <-engine.removedCh:
+		case <-time.After(2 * emergencyCleanupTimeout):
+			t.Fatal("sandbox cleanup did not remove container after shared budget expired")
+		}
+		removed, ctxErr := engine.counts()
+		require.Equal(t, 1, removed)
+		require.NoError(t, ctxErr)
+		calls := engine.snapshot()[before:]
+		require.Equal(t, 1, s286dCountCalls(calls, "remove-container"))
+		require.Equal(t, 1, s286dCountCalls(calls, "stop-dind"))
+		require.Equal(t, 1, s286dCountCalls(calls, "remove-network"))
+		require.NoError(t, m.Close(t.Context()))
+		require.NoDirExists(t, scratch)
+		require.Len(t, engine.snapshot(), before+3, "ordinary Close must not duplicate successful E-Stop cleanup")
+	})
+}
+
+func TestS286dSnapshotCleanupOrdersScratchAfterExecDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		engine := &sandboxEngineSpy{}
+		_, _, m := prepareSandboxFixture(t, engine, NamespaceSandboxPolicy{}, model.ResourceRequest{}, nil, nil, nil)
+		sb := createSandboxFixture(t, m, executor.SandboxCreateRequest{Runtime: "docker", Network: "none"})
+		ctr := startedSandboxContainer(t, m, sb, sandboxFixtureImage)
+		scratch := m.Capabilities().ScratchDir
+		execStarted := make(chan struct{})
+		execRelease := make(chan struct{})
+		engine.execHook = func(context.Context, io.Reader, io.Writer, io.Writer) (sandboxruntime.ExecResult, error) {
+			close(execStarted)
+			<-execRelease
+			return sandboxruntime.ExecResult{}, nil
+		}
+		observed := make(chan error, 1)
+		removals := 0
+		engine.removeHook = func(context.Context) {
+			removals++
+			_, err := os.Stat(scratch)
+			observed <- err
+		}
+		execDone := make(chan error, 1)
+		go func() {
+			_, err := m.ExecStream(t.Context(), executor.ExecStreamRequest{ContainerID: ctr.ContainerID, Command: []string{"fixture"}}, nil)
+			execDone <- err
+		}()
+		<-execStarted
+		cleanup := m.SnapshotCleanup()
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- m.Close(t.Context()) }()
+		synctest.Wait()
+		cleanupDone := make(chan struct{})
+		go func() {
+			defer close(cleanupDone)
+			cleanup(t.Context())
+		}()
+		synctest.Wait()
+		select {
+		case err := <-closeDone:
+			t.Fatalf("Close returned before snapshot cleanup and exec drain: %v", err)
+		default:
+		}
+		select {
+		case <-cleanupDone:
+			t.Fatal("snapshot cleanup returned while exec was still active")
+		default:
+		}
+		close(execRelease)
+		require.ErrorIs(t, <-execDone, context.Canceled)
+		require.NoError(t, <-closeDone)
+		<-cleanupDone
+		require.Equal(t, 1, removals)
+		require.NoError(t, <-observed, "scratch must exist at container removal")
+		require.NoDirExists(t, scratch)
+		require.NoError(t, m.Close(t.Context()))
+		require.Equal(t, 1, removals, "second Close must not duplicate removal")
+	})
+}
+
+type s286dNetworkAckEngine struct {
+	*sandboxEngineSpy
+	mu            sync.Mutex
+	cancel        context.CancelFunc
+	live          string
+	createdName   string
+	removals      []string
+	removeCtxErrs []error
+	failRemovals  int
+	dindStarts    int
+}
+
+func (e *s286dNetworkAckEngine) CreateSandboxNetwork(_ context.Context, _ sandboxruntime.ContainerBackend, name string) error {
+	e.mu.Lock()
+	e.createdName = name
+	e.live = name
+	cancel := e.cancel
+	e.mu.Unlock()
+	cancel()
+	return context.Canceled
+}
+
+func (e *s286dNetworkAckEngine) StartSandboxDinDSidecar(ctx context.Context, spec sandboxruntime.GenericDinDSpec) (sandboxruntime.GenericDinDHandle, error) {
+	e.mu.Lock()
+	e.dindStarts++
+	e.mu.Unlock()
+	return e.sandboxEngineSpy.StartSandboxDinDSidecar(ctx, spec)
+}
+
+func (e *s286dNetworkAckEngine) RemoveSandboxNetwork(ctx context.Context, _ sandboxruntime.ContainerBackend, name string) error {
+	e.mu.Lock()
+	e.removals = append(e.removals, name)
+	e.removeCtxErrs = append(e.removeCtxErrs, ctx.Err())
+	fail := e.failRemovals > 0
+	if fail {
+		e.failRemovals--
+	}
+	e.mu.Unlock()
+	if fail {
+		return errors.New("network removal failed")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	if e.live == name {
+		e.live = ""
+	}
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *s286dNetworkAckEngine) snapshotNetwork() (string, string, []string, []error, int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.live, e.createdName, append([]string(nil), e.removals...), append([]error(nil), e.removeCtxErrs...), e.dindStarts
+}
+
+func TestS286dNetworkCreateAmbiguousAckReconcilesExactBridge(t *testing.T) {
+	spy := &sandboxEngineSpy{}
+	_, _, m := prepareSandboxFixture(t, spy, NamespaceSandboxPolicy{AllowDockerNesting: true}, model.ResourceRequest{}, nil, nil, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	engine := &s286dNetworkAckEngine{sandboxEngineSpy: spy, cancel: cancel}
+	m.engine = engine
+	_, err := m.CreateSandbox(ctx, executor.SandboxCreateRequest{Runtime: "docker", DockerNesting: true})
+	require.ErrorIs(t, err, context.Canceled)
+	live, created, removals, ctxErrs, dindStarts := engine.snapshotNetwork()
+	require.Empty(t, live)
+	require.Equal(t, []string{created}, removals)
+	require.Len(t, ctxErrs, 1)
+	require.NoError(t, ctxErrs[0])
+	require.Zero(t, dindStarts, "sidecar must not launch after network creation failure")
+	require.NoError(t, m.Close(t.Context()))
+	_, _, removals, _, _ = engine.snapshotNetwork()
+	require.Equal(t, []string{created}, removals)
+}
+
+func TestS286dNetworkCreateAmbiguousAckRetainsFailedCleanup(t *testing.T) {
+	spy := &sandboxEngineSpy{}
+	_, _, m := prepareSandboxFixture(t, spy, NamespaceSandboxPolicy{AllowDockerNesting: true}, model.ResourceRequest{}, nil, nil, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	engine := &s286dNetworkAckEngine{sandboxEngineSpy: spy, cancel: cancel, failRemovals: 1}
+	m.engine = engine
+	_, err := m.CreateSandbox(ctx, executor.SandboxCreateRequest{Runtime: "docker", DockerNesting: true})
+	require.ErrorIs(t, err, context.Canceled)
+	live, created, removals, _, dindStarts := engine.snapshotNetwork()
+	require.Equal(t, created, live)
+	require.Equal(t, []string{created}, removals)
+	require.Zero(t, dindStarts)
+	require.NoError(t, m.Close(t.Context()))
+	live, _, removals, ctxErrs, dindStarts := engine.snapshotNetwork()
+	require.Empty(t, live)
+	require.Equal(t, []string{created, created}, removals)
+	require.Len(t, ctxErrs, 2)
+	require.NoError(t, ctxErrs[0])
+	require.NoError(t, ctxErrs[1])
+	require.Zero(t, dindStarts)
+}
+
+func TestS286dHostHandleCleanupNeverCallsContainerEngine(t *testing.T) {
+	engine := &sandboxEngineSpy{}
+	_, _, m := prepareSandboxFixture(t, engine, NamespaceSandboxPolicy{}, model.ResourceRequest{}, nil, nil, nil)
+	createStartedHost := func() (executor.SandboxHandle, executor.ContainerHandle) {
+		sb := createSandboxFixture(t, m, executor.SandboxCreateRequest{Runtime: "host"})
+		ctr := createSandboxContainer(t, m, executor.ContainerCreateRequest{SandboxID: sb.SandboxID})
+		startSandboxContainer(t, m, ctr)
+		return sb, ctr
+	}
+	_, ctrRemoved := createStartedHost()
+	sbDestroyed, _ := createStartedHost()
+	_, ctrClosed := createStartedHost()
+	removed, err := m.RemoveContainer(t.Context(), ctrRemoved.ContainerID)
+	require.NoError(t, err)
+	require.True(t, removed)
+	removed, err = m.RemoveContainer(t.Context(), ctrRemoved.ContainerID)
+	require.NoError(t, err)
+	require.False(t, removed)
+	destroyed, err := m.DestroySandbox(t.Context(), sbDestroyed.SandboxID)
+	require.NoError(t, err)
+	require.True(t, destroyed)
+	destroyed, err = m.DestroySandbox(t.Context(), sbDestroyed.SandboxID)
+	require.NoError(t, err)
+	require.False(t, destroyed)
+	require.NoError(t, m.Close(t.Context()))
+	removed, err = m.RemoveContainer(t.Context(), ctrClosed.ContainerID)
+	require.NoError(t, err)
+	require.False(t, removed)
+	require.Empty(t, engine.snapshot())
+}
+
+func TestS286dHostExecCleanupCancelsOnlyRemovedHandle(t *testing.T) {
+	engine := &sandboxEngineSpy{}
+	_, _, m := prepareSandboxFixture(t, engine, NamespaceSandboxPolicy{}, model.ResourceRequest{}, nil, nil, nil)
+	sb := createSandboxFixture(t, m, executor.SandboxCreateRequest{Runtime: "host"})
+	ctrA := createSandboxContainer(t, m, executor.ContainerCreateRequest{SandboxID: sb.SandboxID})
+	ctrB := createSandboxContainer(t, m, executor.ContainerCreateRequest{SandboxID: sb.SandboxID})
+	startSandboxContainer(t, m, ctrA)
+	startSandboxContainer(t, m, ctrB)
+	scratch := m.Capabilities().ScratchDir
+	readyA, readyB := filepath.Join(scratch, "host-a.ready"), filepath.Join(scratch, "host-b.ready")
+	startExec := func(ctr executor.ContainerHandle, ready string) <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := m.ExecStream(t.Context(), executor.ExecStreamRequest{
+				ContainerID: ctr.ContainerID,
+				Command:     []string{os.Args[0], "-test.run=^TestS286dSandboxHostExecHelper$"},
+				Env: map[string]string{
+					"S286D_HOST_EXEC_HELPER": "1", "S286D_HOST_EXEC_READY": ready,
+				},
+			}, nil)
+			done <- err
+		}()
+		return done
+	}
+	doneA := startExec(ctrA, readyA)
+	doneB := startExec(ctrB, readyB)
+	require.Eventually(t, func() bool {
+		_, errA := os.Stat(readyA)
+		_, errB := os.Stat(readyB)
+		return errA == nil && errB == nil
+	}, 10*time.Second, 10*time.Millisecond)
+	removed, err := m.RemoveContainer(t.Context(), ctrA.ContainerID)
+	require.NoError(t, err)
+	require.True(t, removed)
+	require.ErrorIs(t, awaitInteract(t, doneA), context.Canceled)
+	select {
+	case err := <-doneB:
+		t.Fatalf("removing one host handle canceled its sibling exec: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	removed, err = m.RemoveContainer(t.Context(), ctrB.ContainerID)
+	require.NoError(t, err)
+	require.True(t, removed)
+	require.ErrorIs(t, awaitInteract(t, doneB), context.Canceled)
+	require.NoError(t, m.Close(t.Context()))
+	require.Empty(t, engine.snapshot())
+}
+
+func TestS286dSandboxEnvValidationAtBothEntryPoints(t *testing.T) {
+	for _, tc := range []struct{ name, key string }{
+		{name: "empty", key: ""},
+		{name: "equals", key: "A=B"},
+		{name: "nul", key: "A\x00B"},
+		{name: "newline", key: "A\nB"},
+		{name: "malformed reserved", key: "sOfA_lLm_pRoXy_bad=key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := &sandboxEngineSpy{}
+			_, _, m := prepareSandboxFixture(t, engine, NamespaceSandboxPolicy{}, model.ResourceRequest{}, nil, nil, nil)
+			sb := createSandboxFixture(t, m, executor.SandboxCreateRequest{Runtime: "docker", Network: "none"})
+			_, err := m.CreateContainer(t.Context(), executor.ContainerCreateRequest{
+				SandboxID: sb.SandboxID, RoleName: "fixture", Image: sandboxFixtureImage,
+				Env: map[string]string{tc.key: "fixture"},
+			})
+			require.ErrorIs(t, err, executor.ErrSandboxInvalidArgument)
+			require.Empty(t, engine.snapshot())
+		})
+	}
+	for _, runtimeName := range []string{"docker", "host"} {
+		t.Run("exec "+runtimeName, func(t *testing.T) {
+			engine := &sandboxEngineSpy{}
+			_, _, m := prepareSandboxFixture(t, engine, NamespaceSandboxPolicy{}, model.ResourceRequest{}, nil, nil, nil)
+			network := "none"
+			if runtimeName == "host" {
+				network = "host"
+			}
+			sb := createSandboxFixture(t, m, executor.SandboxCreateRequest{Runtime: runtimeName, Network: network})
+			req := executor.ContainerCreateRequest{SandboxID: sb.SandboxID, RoleName: "fixture", Image: sandboxFixtureImage}
+			if runtimeName == "host" {
+				req.Image = ""
+			}
+			ctr := createSandboxContainer(t, m, req)
+			startSandboxContainer(t, m, ctr)
+			before := len(engine.snapshot())
+			_, err := m.ExecStream(t.Context(), executor.ExecStreamRequest{
+				ContainerID: ctr.ContainerID, Command: []string{"fixture"},
+				Env: map[string]string{"A=B": "fixture"},
+			}, nil)
+			require.ErrorIs(t, err, executor.ErrSandboxInvalidArgument)
+			_, err = m.ExecStream(t.Context(), executor.ExecStreamRequest{
+				ContainerID: ctr.ContainerID, Command: []string{"fixture"},
+				Env: map[string]string{"nIb_LlM_pRoXy_token": "fixture"},
+			}, nil)
+			require.ErrorIs(t, err, executor.ErrSandboxPermissionDenied)
+			require.Len(t, engine.snapshot(), before)
+		})
+	}
+}
+
+func TestS286dHostExecEnvOverrideIsCaseInsensitive(t *testing.T) {
+	got := mergeHostEnvMap(map[string]string{"Path": "default"}, map[string]string{"PATH": "override"})
+	require.Equal(t, map[string]string{"PATH": "override"}, got)
+	engine := &sandboxEngineSpy{}
+	_, _, m := prepareSandboxFixture(t, engine, NamespaceSandboxPolicy{}, model.ResourceRequest{}, nil, nil, nil)
+	sb := createSandboxFixture(t, m, executor.SandboxCreateRequest{Runtime: "host"})
+	ctr := createSandboxContainer(t, m, executor.ContainerCreateRequest{
+		SandboxID: sb.SandboxID,
+		Env:       map[string]string{"Host_Case_Precedence_Fixture": "default"},
+	})
+	startSandboxContainer(t, m, ctr)
+	var stdout strings.Builder
+	res, err := m.ExecStream(t.Context(), executor.ExecStreamRequest{
+		ContainerID: ctr.ContainerID,
+		Command:     []string{os.Args[0], "-test.run=^TestS286dSandboxHostExecHelper$"},
+		Env: map[string]string{
+			"S286D_HOST_EXEC_HELPER":       "1",
+			"S286D_HOST_EXEC_ENV_KEY":      "HOST_CASE_PRECEDENCE_FIXTURE",
+			"HOST_CASE_PRECEDENCE_FIXTURE": "override",
+		},
+	}, func(chunk executor.ExecStreamChunk) error {
+		if chunk.Stream == "stdout" {
+			_, _ = stdout.Write(chunk.Data)
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	require.Zero(t, res.ExitCode)
+	require.Contains(t, stdout.String(), "HOST_ENV_COUNT=1 VALUE=override")
+}
+
+func TestS286dSandboxHostExecHelper(t *testing.T) {
+	if os.Getenv("S286D_HOST_EXEC_HELPER") != "1" {
+		return
+	}
+	if ready := os.Getenv("S286D_HOST_EXEC_READY"); ready != "" {
+		if err := os.WriteFile(ready, []byte("ready"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if key := os.Getenv("S286D_HOST_EXEC_ENV_KEY"); key != "" {
+		var values []string
+		for _, entry := range os.Environ() {
+			name, value, ok := strings.Cut(entry, "=")
+			if ok && strings.EqualFold(name, key) {
+				values = append(values, value)
+			}
+		}
+		if _, err := fmt.Fprintf(os.Stdout, "HOST_ENV_COUNT=%d VALUE=%s\n", len(values), strings.Join(values, ",")); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	<-time.After(time.Hour)
+}
+
+var errS286dRemoveFailure = errors.New("transient backend remove failure")
+
+type s286dOneShotRemoveFailEngine struct {
+	*sandboxEngineSpy
+	mu     sync.Mutex
+	failed bool
+}
+
+func (e *s286dOneShotRemoveFailEngine) RemoveContainer(ctx context.Context, name string) error {
+	e.mu.Lock()
+	fail := !e.failed
+	e.failed = true
+	e.mu.Unlock()
+	if fail {
+		return errS286dRemoveFailure
+	}
+	return e.sandboxEngineSpy.RemoveContainer(ctx, name)
+}
+
+func s286dRemovedNames(calls []sandboxEngineCall) []string {
+	var names []string
+	for _, call := range calls {
+		if call.op == "remove-container" {
+			names = append(names, call.name)
+		}
+	}
+	return names
+}
+
+func TestS286dLateStartDoesNotPreemptPendingSnapshot(t *testing.T) {
+	engine := &sandboxEngineSpy{}
+	_, _, m := prepareSandboxFixture(t, engine, NamespaceSandboxPolicy{}, model.ResourceRequest{}, nil, nil, nil)
+	readySB := createSandboxFixture(t, m, executor.SandboxCreateRequest{Runtime: "docker", Network: "none"})
+	ready := createSandboxContainer(t, m, executor.ContainerCreateRequest{SandboxID: readySB.SandboxID, Image: sandboxFixtureImage})
+	startSandboxContainer(t, m, ready)
+	lateSB := createSandboxFixture(t, m, executor.SandboxCreateRequest{Runtime: "docker", Network: "none"})
+	late := createSandboxContainer(t, m, executor.ContainerCreateRequest{SandboxID: lateSB.SandboxID, Image: sandboxFixtureImage})
+	entered, complete := make(chan struct{}), make(chan struct{})
+	startFailed := errors.New("runtime could not pull image")
+	engine.startHook = func(ctx context.Context) error {
+		close(entered)
+		select {
+		case <-complete:
+			return startFailed
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	startDone := make(chan error, 1)
+	go func() {
+		_, err := m.StartContainer(t.Context(), late.ContainerID)
+		startDone <- err
+	}()
+	<-entered
+	cleanup := m.SnapshotCleanup()
+	require.NotNil(t, cleanup)
+	close(complete)
+	require.ErrorIs(t, <-startDone, startFailed)
+	require.Empty(t, s286dRemovedNames(engine.snapshot()), "late start must not tear down sibling before Priority #2")
+	count := cleanup(t.Context())
+	require.GreaterOrEqual(t, count, 1)
+	require.Equal(t, []string{ready.ContainerName}, s286dRemovedNames(engine.snapshot()))
+	require.NoError(t, m.Close(t.Context()))
+	require.Equal(t, []string{ready.ContainerName}, s286dRemovedNames(engine.snapshot()))
+}
+
+func TestS286dCloseDrainsExecOnTeardownError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		entered, canceled, reap := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		spy := &sandboxEngineSpy{execHook: func(ctx context.Context, _ io.Reader, _ io.Writer, _ io.Writer) (sandboxruntime.ExecResult, error) {
+			close(entered)
+			<-ctx.Done()
+			close(canceled)
+			<-reap
+			return sandboxruntime.ExecResult{}, ctx.Err()
+		}}
+		_, _, m := prepareSandboxFixture(t, spy, NamespaceSandboxPolicy{}, model.ResourceRequest{}, nil, nil, nil)
+		engine := &s286dOneShotRemoveFailEngine{sandboxEngineSpy: spy}
+		m.engine = engine
+		sb := createSandboxFixture(t, m, executor.SandboxCreateRequest{Runtime: "docker", Network: "none"})
+		ctr := startedSandboxContainer(t, m, sb, sandboxFixtureImage)
+		scratch := m.Capabilities().ScratchDir
+		execDone, closeDone := make(chan error, 1), make(chan error, 1)
+		go func() {
+			_, err := m.ExecStream(t.Context(), executor.ExecStreamRequest{ContainerID: ctr.ContainerID, Command: []string{"fixture"}}, nil)
+			execDone <- err
+		}()
+		<-entered
+		go func() { closeDone <- m.Close(t.Context()) }()
+		<-canceled
+		synctest.Wait()
+		select {
+		case err := <-closeDone:
+			close(reap)
+			require.ErrorIs(t, <-execDone, context.Canceled)
+			t.Fatalf("Close returned before exec reaped: %v", err)
+		default:
+		}
+		close(reap)
+		require.ErrorIs(t, <-execDone, context.Canceled)
+		require.ErrorIs(t, <-closeDone, errS286dRemoveFailure)
+		require.DirExists(t, scratch)
+		removed, err := m.RemoveContainer(t.Context(), ctr.ContainerID)
+		require.NoError(t, err)
+		require.True(t, removed)
+		require.Equal(t, []string{ctr.ContainerName}, s286dRemovedNames(engine.snapshot()))
+		require.NoError(t, m.Close(t.Context()))
+		require.NoDirExists(t, scratch)
+	})
 }

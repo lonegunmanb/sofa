@@ -23,6 +23,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/daprhost"
 	checkpointfailover "github.com/lonegunmanb/sofa/nib/examples/checkpoint_failover"
 	"github.com/lonegunmanb/sofa/nib/model"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	"github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/lonegunmanb/sofa/nib/sysinfo"
 	"github.com/lonegunmanb/sofa/nib/worker"
@@ -461,6 +462,11 @@ func newTaskWorker(
 	if err != nil {
 		return nil, err
 	}
+	sandboxPolicy, err := workerSandboxPolicy(prep)
+	if err != nil {
+		closeWorkerExecutors(executors)
+		return nil, err
+	}
 	w, err := worker.NewTaskWorker(worker.Options{
 		ProcessID:         prep.processID,
 		AppID:             prep.appID,
@@ -474,12 +480,25 @@ func newTaskWorker(
 		BlobStore:         prep.blobStore,
 		SecretResolver:    newWorkerSecretResolver(prep),
 		HostHelpers:       workerHostHelpers(),
+		SandboxEngine:     sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{}),
+		SandboxPolicy:     sandboxPolicy,
 	})
 	if err != nil {
 		closeWorkerExecutors(executors)
 		return nil, err
 	}
 	return w, nil
+}
+
+func workerSandboxPolicy(prep *workerPrepared) (worker.WorkerSandboxPolicy, error) {
+	if prep == nil || strings.TrimSpace(prep.stateDir) == "" {
+		return worker.WorkerSandboxPolicy{}, nil
+	}
+	scratchRoot := filepath.Join(prep.stateDir, "scratch")
+	if err := os.MkdirAll(scratchRoot, 0o700); err != nil {
+		return worker.WorkerSandboxPolicy{}, fmt.Errorf("create worker sandbox scratch dir: %w", err)
+	}
+	return worker.WorkerSandboxPolicy{ScratchRoot: scratchRoot}, nil
 }
 
 func newWorkerSecretResolver(prep *workerPrepared) secrets.SecretResolver {
