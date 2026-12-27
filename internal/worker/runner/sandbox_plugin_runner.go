@@ -6,6 +6,7 @@ import (
 	"os/exec"
 
 	pluginrunner "github.com/hashicorp/go-plugin/runner"
+ sb "github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 
 // sandboxPluginRunner is the compile-time seam for the host-mediated plugin runner.
@@ -17,6 +18,13 @@ type sandboxPluginRunner struct {
 	stderrR  *io.PipeReader
 	waitDone chan struct{}
 	waitErr  error
+
+ // Configuration seams for the pending runner contract.
+ manager sb.SandboxManager
+ containerID, pidFile string
+ useTCP bool
+ containerPort, hostPort int
+ containerPluginDir, dialSocketDir string
 }
 
 var (

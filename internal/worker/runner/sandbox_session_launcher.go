@@ -3,7 +3,9 @@ package runner
 import (
 	"context"
 
-	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	"github.com/hashicorp/go-plugin"
+
+ harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 )
 
 // sandboxRPCSessionLauncher is the compile-time seam for SandboxManager-backed sessions.
@@ -19,6 +21,6 @@ func (l *sandboxRPCSessionLauncher) Launch(context.Context, SessionLaunchRequest
 	return nil, nil
 }
 
-func (l *sandboxRPCSessionLauncher) clientConfig(opts harnessruntime.OpenerOptions) *harnessruntime.GRPCClientOpener {
-	return nil
+func (l *sandboxRPCSessionLauncher) clientConfig(req SessionLaunchRequest, opts harnessruntime.OpenerOptions) (*plugin.ClientConfig, error) {
+	return nil, nil
 }
