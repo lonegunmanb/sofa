@@ -2,7 +2,7 @@
 // versions:
 // - protoc-gen-go-grpc v1.6.2
 // - protoc             v6.30.2
-// source: nib/proto/nib/executor/v1/executor.proto
+// source: nib/executor/v1/executor.proto
 
 package nibexecutorv1
 
@@ -23,6 +23,7 @@ const (
 	ExecutorPlugin_Execute_FullMethodName   = "/nib.executor.v1.ExecutorPlugin/Execute"
 	ExecutorPlugin_Cancel_FullMethodName    = "/nib.executor.v1.ExecutorPlugin/Cancel"
 	ExecutorPlugin_Pause_FullMethodName     = "/nib.executor.v1.ExecutorPlugin/Pause"
+	ExecutorPlugin_Interact_FullMethodName  = "/nib.executor.v1.ExecutorPlugin/Interact"
 )
 
 // ExecutorPluginClient is the client API for ExecutorPlugin service.
@@ -46,6 +47,10 @@ type ExecutorPluginClient interface {
 	Cancel(ctx context.Context, in *CancelRequest, opts ...grpc.CallOption) (*CancelResponse, error)
 	// Pause asks the plugin to pause an in-flight execution cooperatively.
 	Pause(ctx context.Context, in *PauseRequest, opts ...grpc.CallOption) (*PauseResponse, error)
+	// Interact opens a generic real-time side-channel interaction for an active
+	// execution. Plugins that do not support interaction return
+	// codes.Unimplemented.
+	Interact(ctx context.Context, in *InteractRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[InteractEvent], error)
 }
 
 type executorPluginClient struct {
@@ -105,6 +110,25 @@ func (c *executorPluginClient) Pause(ctx context.Context, in *PauseRequest, opts
 	return out, nil
 }
 
+func (c *executorPluginClient) Interact(ctx context.Context, in *InteractRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[InteractEvent], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &ExecutorPlugin_ServiceDesc.Streams[1], ExecutorPlugin_Interact_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[InteractRequest, InteractEvent]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type ExecutorPlugin_InteractClient = grpc.ServerStreamingClient[InteractEvent]
+
 // ExecutorPluginServer is the server API for ExecutorPlugin service.
 // All implementations must embed UnimplementedExecutorPluginServer
 // for forward compatibility.
@@ -126,6 +150,10 @@ type ExecutorPluginServer interface {
 	Cancel(context.Context, *CancelRequest) (*CancelResponse, error)
 	// Pause asks the plugin to pause an in-flight execution cooperatively.
 	Pause(context.Context, *PauseRequest) (*PauseResponse, error)
+	// Interact opens a generic real-time side-channel interaction for an active
+	// execution. Plugins that do not support interaction return
+	// codes.Unimplemented.
+	Interact(*InteractRequest, grpc.ServerStreamingServer[InteractEvent]) error
 	mustEmbedUnimplementedExecutorPluginServer()
 }
 
@@ -147,6 +175,9 @@ func (UnimplementedExecutorPluginServer) Cancel(context.Context, *CancelRequest)
 }
 func (UnimplementedExecutorPluginServer) Pause(context.Context, *PauseRequest) (*PauseResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Pause not implemented")
+}
+func (UnimplementedExecutorPluginServer) Interact(*InteractRequest, grpc.ServerStreamingServer[InteractEvent]) error {
+	return status.Error(codes.Unimplemented, "method Interact not implemented")
 }
 func (UnimplementedExecutorPluginServer) mustEmbedUnimplementedExecutorPluginServer() {}
 func (UnimplementedExecutorPluginServer) testEmbeddedByValue()                        {}
@@ -234,6 +265,17 @@ func _ExecutorPlugin_Pause_Handler(srv interface{}, ctx context.Context, dec fun
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ExecutorPlugin_Interact_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(InteractRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(ExecutorPluginServer).Interact(m, &grpc.GenericServerStream[InteractRequest, InteractEvent]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type ExecutorPlugin_InteractServer = grpc.ServerStreamingServer[InteractEvent]
+
 // ExecutorPlugin_ServiceDesc is the grpc.ServiceDesc for ExecutorPlugin service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -258,6 +300,11 @@ var ExecutorPlugin_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "Execute",
 			Handler:       _ExecutorPlugin_Execute_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "Interact",
+			Handler:       _ExecutorPlugin_Interact_Handler,
 			ServerStreams: true,
 		},
 	},

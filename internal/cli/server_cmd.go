@@ -647,12 +647,12 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 		probeDispatcher: probeDispatcher.dispatch,
 		artifactPinner:  env.artifactPinner,
 	}
-	plane, err := newDevNibWorkPlane(ctx, cfg, env, cpClientProvider)
+	var sidecarMgr atomic.Pointer[daprhost.Manager]
+	plane, err := newDevNibWorkPlane(ctx, cfg, env, cpClientProvider, &sidecarMgr)
 	if err != nil {
 		return err
 	}
 
-	var sidecarMgr atomic.Pointer[daprhost.Manager]
 	srv, err := newDevServer(cfg, opts, env, cpClientProvider, adapter, gitAdapter, relayBus, &sidecarMgr, wiring, plane)
 	if err != nil {
 		_ = plane.stop(context.Background())
@@ -780,11 +780,16 @@ func newDevNibWorkPlane(
 	cfg devServerConfig,
 	env *devEnvironment,
 	cpClientProvider func() daprclient.Client,
+	sidecarMgrRef ...*atomic.Pointer[daprhost.Manager],
 ) (*nibWorkPlane, error) {
 	if endpoint := strings.TrimSpace(cfg.NibEndpoint); endpoint != "" {
 		return &nibWorkPlane{client: newSofaNibClient(endpoint, cfg.NibToken)}, nil
 	}
-	return newEmbeddedNibWorkPlane(ctx, cfg, env, cpClientProvider)
+	var sidecarMgr *atomic.Pointer[daprhost.Manager]
+	if len(sidecarMgrRef) > 0 {
+		sidecarMgr = sidecarMgrRef[0]
+	}
+	return newEmbeddedNibWorkPlane(ctx, cfg, env, cpClientProvider, sidecarMgr)
 }
 
 func newEmbeddedNibWorkPlane(
@@ -792,9 +797,10 @@ func newEmbeddedNibWorkPlane(
 	cfg devServerConfig,
 	env *devEnvironment,
 	cpClientProvider func() daprclient.Client,
+	sidecarMgr *atomic.Pointer[daprhost.Manager],
 ) (*nibWorkPlane, error) {
 	evacuations := newEmbeddedEvacuationTracker()
-	nibSrv, dispatcher, err := newEmbeddedNibServer(ctx, cfg, env, cpClientProvider, evacuations)
+	nibSrv, dispatcher, err := newEmbeddedNibServer(ctx, cfg, env, cpClientProvider, evacuations, sidecarMgr)
 	if err != nil {
 		return nil, err
 	}
@@ -819,6 +825,7 @@ func newEmbeddedNibServer(
 	env *devEnvironment,
 	cpClientProvider func() daprclient.Client,
 	evacuations *embeddedEvacuationTracker,
+	sidecarMgr *atomic.Pointer[daprhost.Manager],
 ) (*nibserver.Server, *nibserver.Dispatcher, error) {
 	clock := func() time.Time { return time.Now().UTC() }
 	stateDir := strings.TrimSpace(cfg.StateDir)
@@ -834,6 +841,24 @@ func newEmbeddedNibServer(
 	if evacuations != nil {
 		tasks = embeddedTrackedTaskClient{TaskClient: tasks, tracker: evacuations}
 	}
+	httpPortProvider := func() int {
+		if sidecarMgr == nil {
+			return 0
+		}
+		if mgr := sidecarMgr.Load(); mgr != nil {
+			return mgr.HTTPPort()
+		}
+		return 0
+	}
+	apiTokenProvider := func() string {
+		if sidecarMgr == nil {
+			return ""
+		}
+		if mgr := sidecarMgr.Load(); mgr != nil {
+			return mgr.DaprAPIToken()
+		}
+		return ""
+	}
 	nibSrv, err := nibserver.New(nibserver.Config{
 		PublicAddr:        "127.0.0.1:0",
 		APIToken:          cfg.APIToken,
@@ -841,11 +866,15 @@ func newEmbeddedNibServer(
 		WorkerEventsTopic: brand.DefaultSofa().WorkerEventsTopic(),
 		Tasks:             tasks,
 		Registry:          nibserver.DaprRegistryClient{ClientProvider: cpClientProvider},
-		Workers:           nibserver.DaprWorkerInvoker{ClientProvider: cpClientProvider},
-		Dispatcher:        dispatcher,
-		BlobStore:         env.blobStore,
-		Decisions:         decisionStore,
-		Clock:             clock,
+		Workers: nibserver.DaprWorkerInvoker{
+			ClientProvider:   cpClientProvider,
+			HTTPPortProvider: httpPortProvider,
+			APITokenProvider: apiTokenProvider,
+		},
+		Dispatcher: dispatcher,
+		BlobStore:  env.blobStore,
+		Decisions:  decisionStore,
+		Clock:      clock,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("create embedded nib server: %w", err)
@@ -1548,7 +1577,7 @@ func mountNibWorkerHandlers(srv *server.Server, w *nibworker.TaskWorker, oneShot
 	handler := w.Mux()
 	for _, route := range []string{
 		"/ping", "/start_task", "/abort_task", "/pause_task", "/emergency_stop",
-		"/sidecar_ask", "/sidecar_get", "/sidecar_reset",
+		"/interact_task", "/sidecar_ask", "/sidecar_get", "/sidecar_reset",
 	} {
 		mux.Handle(route, handler)
 	}

@@ -621,6 +621,7 @@ func (w *TaskWorker) selfFence(ctx context.Context, authoritativeTaints []string
 			_ = snap.proxy.Revoke()
 		}
 		snap.act.cancel()
+		snap.act.cancelInteracts()
 		if snap.reserving {
 			snap.act.closeDone()
 		}
@@ -686,6 +687,7 @@ func (w *TaskWorker) stopActive() {
 			_ = snap.proxy.Revoke()
 		}
 		snap.act.cancel()
+		snap.act.cancelInteracts()
 		if snap.reserving {
 			snap.act.closeDone()
 		}

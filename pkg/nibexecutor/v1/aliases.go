@@ -13,6 +13,7 @@ const (
 	ExecutorPlugin_Execute_FullMethodName           = "/nib.executor.v1.ExecutorPlugin/Execute"
 	ExecutorPlugin_Cancel_FullMethodName            = "/nib.executor.v1.ExecutorPlugin/Cancel"
 	ExecutorPlugin_Pause_FullMethodName             = "/nib.executor.v1.ExecutorPlugin/Pause"
+	ExecutorPlugin_Interact_FullMethodName          = "/nib.executor.v1.ExecutorPlugin/Interact"
 	RuntimeService_Describe_FullMethodName          = "/nib.executor.v1.RuntimeService/Describe"
 	RuntimeService_SaveCheckpoint_FullMethodName    = "/nib.executor.v1.RuntimeService/SaveCheckpoint"
 	RuntimeService_EmitEvent_FullMethodName         = "/nib.executor.v1.RuntimeService/EmitEvent"
@@ -42,6 +43,8 @@ type (
 	CancelResponse                    = nib.CancelResponse
 	PauseRequest                      = nib.PauseRequest
 	PauseResponse                     = nib.PauseResponse
+	InteractRequest                   = nib.InteractRequest
+	InteractEvent                     = nib.InteractEvent
 	DescribeRuntimeRequest            = nib.DescribeRuntimeRequest
 	SandboxCapability                 = nib.SandboxCapability
 	LLMProxyCapability                = nib.LLMProxyCapability
@@ -77,6 +80,8 @@ type (
 	UnsafeExecutorPluginServer        = nib.UnsafeExecutorPluginServer
 	ExecutorPlugin_ExecuteClient      = nib.ExecutorPlugin_ExecuteClient
 	ExecutorPlugin_ExecuteServer      = nib.ExecutorPlugin_ExecuteServer
+	ExecutorPlugin_InteractClient     = nib.ExecutorPlugin_InteractClient
+	ExecutorPlugin_InteractServer     = nib.ExecutorPlugin_InteractServer
 	RuntimeServiceClient              = nib.RuntimeServiceClient
 	RuntimeServiceServer              = nib.RuntimeServiceServer
 	UnimplementedRuntimeServiceServer = nib.UnimplementedRuntimeServiceServer

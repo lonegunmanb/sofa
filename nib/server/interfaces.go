@@ -8,6 +8,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/worker"
+	"github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 
 // TaskClient is the consumer-side boundary over TaskActor.
@@ -54,6 +55,18 @@ type WorkerInvoker interface {
 	PauseTask(ctx context.Context, appID string, req *worker.ControlTaskReq) (*worker.ControlTaskResp, error)
 	AbortTask(ctx context.Context, appID string, req *worker.ControlTaskReq) (*worker.ControlTaskResp, error)
 	EnqueueDecision(ctx context.Context, appID string, req *worker.EnqueueDecisionReq) (*worker.EnqueueDecisionResp, error)
+}
+
+// WorkerInteractInvoker is the optional streaming extension of WorkerInvoker
+// for real-time side-channel interactions. It is kept separate so existing
+// WorkerInvoker test doubles remain source-compatible.
+type WorkerInteractInvoker interface {
+	InteractTask(
+		ctx context.Context,
+		appID string,
+		req *worker.InteractTaskReq,
+		onEvent func(executor.InteractEvent) error,
+	) (*worker.InteractTaskResp, error)
 }
 
 // TaskTracker receives task ids that became claimable so a dispatcher can

@@ -20,6 +20,10 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/dynamicpb"
 )
 
 func TestValidateMessageStrictControlAndFreeTextFields(t *testing.T) {
@@ -638,4 +642,53 @@ func (s *fakeClientStream) SendMsg(any) error {
 
 func (s *fakeClientStream) RecvMsg(any) error {
 	return nil
+}
+
+func TestInteractEventErrorMessageUTF8(t *testing.T) {
+	t.Parallel()
+	// The minimal descriptor keeps the real interceptor and protobuf encoder
+	// testable before the proto is regenerated.
+	md := nibexecutorv1.File_nib_executor_v1_executor_proto.Messages().ByName("InteractEvent")
+	if md == nil {
+		file, err := protodesc.NewFile(&descriptorpb.FileDescriptorProto{
+			Name: proto.String("interact_fixture.proto"), Package: proto.String("nib.executor.v1"), Syntax: proto.String("proto3"),
+			MessageType: []*descriptorpb.DescriptorProto{{Name: proto.String("InteractEvent"), Field: []*descriptorpb.FieldDescriptorProto{
+				{Name: proto.String("interaction_id"), Number: proto.Int32(1), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()},
+				{Name: proto.String("error_message"), Number: proto.Int32(6), Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum()},
+			}}},
+		}, nil)
+		require.NoError(t, err)
+		md = file.Messages().ByName("InteractEvent")
+	}
+	id, message := md.Fields().ByName("interaction_id"), md.Fields().ByName("error_message")
+	require.NotNil(t, id)
+	require.NotNil(t, message)
+	require.Equal(t, protoreflect.FieldNumber(6), message.Number())
+
+	var wire []byte
+	stream := &fakeServerStream{send: func(value any) error {
+		var err error
+		wire, err = proto.Marshal(value.(proto.Message))
+		return err
+	}}
+	send := func(event *dynamicpb.Message) error {
+		info := &grpc.StreamServerInfo{FullMethod: "/nib.executor.v1.ExecutorPlugin/Interact", IsServerStream: true}
+		return grpcutf8.StreamServerInterceptor()(nil, stream, info, func(s any, wrapped grpc.ServerStream) error {
+			return StreamServerInterceptor()(s, wrapped, info, func(_ any, guarded grpc.ServerStream) error {
+				return guarded.SendMsg(event)
+			})
+		})
+	}
+	event := dynamicpb.NewMessage(md)
+	event.Set(id, protoreflect.ValueOfString("interaction\xff"))
+	requireInvalidArgument(t, send(event))
+	require.Empty(t, wire, "invalid control ID must be rejected before encoding")
+	event.Set(id, protoreflect.ValueOfString("interaction-1"))
+	event.Set(message, protoreflect.ValueOfString("before \xff after 雪"))
+	err := send(event)
+	require.NoError(t, err)
+	decoded := dynamicpb.NewMessage(md)
+	require.NoError(t, proto.Unmarshal(wire, decoded))
+	require.Equal(t, "before \uFFFD after 雪", decoded.Get(message).String())
+	require.Equal(t, "interaction-1", decoded.Get(id).String())
 }

@@ -179,7 +179,7 @@ func runManagedServer(ctx context.Context, cmd *cobra.Command, cfg serverConfig,
 	base.appToken = mgr.AppAPIToken()
 	var clientRef atomic.Pointer[daprclient.Client]
 	provider := clientProvider(&clientRef)
-	srv, dispatcher, pinStore, err := newServerBundle(cfg, base, provider)
+	srv, dispatcher, pinStore, err := newServerBundle(cfg, base, provider, mgr.HTTPPort, mgr.DaprAPIToken)
 	if err != nil {
 		return err
 	}
@@ -229,7 +229,9 @@ func runExternalServer(ctx context.Context, cmd *cobra.Command, cfg serverConfig
 	clientRef.Store(&client)
 	base.internalAddr = internalAddr
 	base.appToken = cfg.appAPIToken
-	srv, dispatcher, pinStore, err := newServerBundle(cfg, base, clientProvider(&clientRef))
+	srv, dispatcher, pinStore, err := newServerBundle(cfg, base, clientProvider(&clientRef), nil, func() string {
+		return cfg.daprAPIToken
+	})
 	if err != nil {
 		client.Close()
 		return err
@@ -253,7 +255,13 @@ func runExternalServer(ctx context.Context, cmd *cobra.Command, cfg serverConfig
 	return stopServer(srv, nil, client)
 }
 
-func newServerBundle(cfg serverConfig, base serverBase, provider server.DaprClientProvider) (*server.Server, *server.Dispatcher, artifact.PinStore, error) {
+func newServerBundle(
+	cfg serverConfig,
+	base serverBase,
+	provider server.DaprClientProvider,
+	httpPortProvider func() int,
+	apiTokenProvider func() string,
+) (*server.Server, *server.Dispatcher, artifact.PinStore, error) {
 	pinStore, err := artifact.NewFilePinStore(filepath.Join(base.stateDir, "artifact-pins.json"))
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("initialize artifact pin store: %w", err)
@@ -269,14 +277,18 @@ func newServerBundle(cfg serverConfig, base serverBase, provider server.DaprClie
 	}
 	dispatcher := &server.Dispatcher{Interval: cfg.dispatcherInterval, Clock: base.clock}
 	srv, err := server.New(server.Config{
-		PublicAddr:     cfg.listen,
-		InternalAddr:   base.internalAddr,
-		APIToken:       cfg.apiToken,
-		AppAPIToken:    base.appToken,
-		DevMode:        cfg.dev,
-		Tasks:          server.DaprTaskClient{ClientProvider: provider},
-		Registry:       server.DaprRegistryClient{ClientProvider: provider},
-		Workers:        server.DaprWorkerInvoker{ClientProvider: provider},
+		PublicAddr:   cfg.listen,
+		InternalAddr: base.internalAddr,
+		APIToken:     cfg.apiToken,
+		AppAPIToken:  base.appToken,
+		DevMode:      cfg.dev,
+		Tasks:        server.DaprTaskClient{ClientProvider: provider},
+		Registry:     server.DaprRegistryClient{ClientProvider: provider},
+		Workers: server.DaprWorkerInvoker{
+			ClientProvider:   provider,
+			HTTPPortProvider: httpPortProvider,
+			APITokenProvider: apiTokenProvider,
+		},
 		Dispatcher:     dispatcher,
 		BlobStore:      base.blobStore,
 		BlobSigningKey: base.blobSigningKey,

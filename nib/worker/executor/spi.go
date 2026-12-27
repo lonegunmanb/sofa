@@ -3,8 +3,10 @@
 package executor
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"time"
 
@@ -16,6 +18,100 @@ import (
 // built-in or externally hosted executor.
 type TaskExecutor interface {
 	Execute(ctx context.Context, task AssignedTask, rt Runtime) (Outcome, error)
+}
+
+// ErrUnsupportedCapability reports that an executor does not implement a
+// requested optional capability such as Interact.
+var ErrUnsupportedCapability = errors.New("nib worker: executor does not support capability")
+
+// InteractRequest is one real-time side-channel interaction addressed to an
+// active execution. PayloadJSON is carried verbatim; callers must not assume a
+// particular schema.
+type InteractRequest struct {
+	TaskID        string `json:"task_id"`
+	LeaseID       string `json:"lease_id,omitempty"`
+	InteractionID string `json:"interaction_id,omitempty"`
+	Channel       string `json:"channel,omitempty"`
+	Method        string `json:"method"`
+	PayloadJSON   []byte `json:"payload_json,omitempty"`
+}
+
+// InteractEvent is one event emitted by an executor while handling an
+// InteractRequest. A terminal event closes the interaction stream.
+type InteractEvent struct {
+	InteractionID string `json:"interaction_id"`
+	EventType     string `json:"event_type"`
+	PayloadJSON   []byte `json:"payload_json,omitempty"`
+	Terminal      bool   `json:"terminal,omitempty"`
+	ErrorCode     string `json:"error_code,omitempty"`
+	ErrorMessage  string `json:"error_message,omitempty"`
+}
+
+// MarshalJSON emits PayloadJSON as a raw JSON payload rather than base64 so
+// NDJSON and synchronous HTTP envelopes preserve the executor's JSON payload.
+func (e InteractEvent) MarshalJSON() ([]byte, error) {
+	type wireEvent struct {
+		InteractionID string          `json:"interaction_id"`
+		EventType     string          `json:"event_type"`
+		Payload       json.RawMessage `json:"payload,omitempty"`
+		Terminal      bool            `json:"terminal"`
+		ErrorCode     string          `json:"error_code,omitempty"`
+		ErrorMessage  string          `json:"error_message,omitempty"`
+	}
+	wire := wireEvent{
+		InteractionID: e.InteractionID,
+		EventType:     e.EventType,
+		Terminal:      e.Terminal,
+		ErrorCode:     e.ErrorCode,
+		ErrorMessage:  e.ErrorMessage,
+	}
+	if len(e.PayloadJSON) > 0 {
+		if json.Valid(e.PayloadJSON) {
+			wire.Payload = json.RawMessage(e.PayloadJSON)
+		} else {
+			encoded, err := json.Marshal(string(e.PayloadJSON))
+			if err != nil {
+				return nil, err
+			}
+			wire.Payload = encoded
+		}
+	}
+	return json.Marshal(wire)
+}
+
+// UnmarshalJSON decodes the raw JSON payload field back into PayloadJSON.
+func (e *InteractEvent) UnmarshalJSON(data []byte) error {
+	type wireEvent struct {
+		InteractionID string          `json:"interaction_id"`
+		EventType     string          `json:"event_type"`
+		Payload       json.RawMessage `json:"payload"`
+		Terminal      bool            `json:"terminal"`
+		ErrorCode     string          `json:"error_code"`
+		ErrorMessage  string          `json:"error_message"`
+	}
+	var wire wireEvent
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	e.InteractionID = wire.InteractionID
+	e.EventType = wire.EventType
+	e.Terminal = wire.Terminal
+	e.ErrorCode = wire.ErrorCode
+	e.ErrorMessage = wire.ErrorMessage
+	if len(wire.Payload) == 0 || bytes.Equal(bytes.TrimSpace(wire.Payload), []byte("null")) {
+		e.PayloadJSON = nil
+		return nil
+	}
+	e.PayloadJSON = append([]byte(nil), wire.Payload...)
+	return nil
+}
+
+// InteractiveExecutor is the optional execution capability for real-time
+// side-channel interactions. Executors that do not support interaction leave
+// this interface unimplemented; callers must treat that as
+// ErrUnsupportedCapability.
+type InteractiveExecutor interface {
+	Interact(ctx context.Context, req InteractRequest, emit func(InteractEvent) error) error
 }
 
 // Secret scopes authorize the trusted host components that may consume a

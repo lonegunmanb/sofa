@@ -24,6 +24,11 @@ service ExecutorPlugin {
 
   // Pause asks the plugin to pause an in-flight execution cooperatively.
   rpc Pause(PauseRequest) returns (PauseResponse);
+
+  // Interact opens a generic real-time side-channel interaction for an active
+  // execution. Plugins that do not support interaction return
+  // codes.Unimplemented.
+  rpc Interact(InteractRequest) returns (stream InteractEvent);
 }
 
 // RuntimeService is the reverse capability service exposed by the nib worker
@@ -165,6 +170,24 @@ message PauseRequest {
 message PauseResponse {
   bool accepted = 1;
   string reason = 2;
+}
+
+message InteractRequest {
+  string task_id = 1;
+  string lease_id = 2;
+  string interaction_id = 3;
+  string channel = 4; // opaque channel name
+  string method = 5;  // "ask" | "get" | "reset" or a plugin-defined method
+  bytes payload_json = 6;
+}
+
+message InteractEvent {
+  string interaction_id = 1;
+  string event_type = 2; // "delta" | "reasoning_delta" | "tool_event" | "completed" | "failed"
+  bytes payload_json = 3;
+  bool terminal = 4;
+  string error_code = 5;
+  string error_message = 6;
 }
 
 message DescribeRuntimeRequest {}

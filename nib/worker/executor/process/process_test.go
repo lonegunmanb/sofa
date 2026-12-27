@@ -4,18 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	goruntime "runtime"
 	"strings"
 	"testing"
 	"time"
 
+	nibexecutorv1 "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
@@ -532,4 +537,204 @@ func repositoryRoot(t *testing.T) string {
 		require.NotEqual(t, parent, dir, "go.mod not found above %s", file)
 		dir = parent
 	}
+}
+
+func TestProcessExecutorV2NegotiationAndInteractCompatibility(t *testing.T) {
+	// Probe 1: exercise Lookup after plugin startup and rejection.
+	// Probe 2: v1 cannot dispatch the v2 RPC, even to a child that implements it.
+	// Probe 3: record exact attempts and dispatches in the child, outside the code under test.
+	// Probe 4: distinguish retryable rejection, nonretryable rejection, and failed fallback.
+	// Probe 5: negotiate and stream over the actual subprocess gRPC connection.
+	for _, tc := range []struct {
+		mode     string
+		versions []uint32
+		routed   bool
+	}{
+		{"v1-only", []uint32{2, 1}, true},
+		{"non-retryable", []uint32{2}, false},
+		{"error", []uint32{2, 1}, false},
+		{"zero", []uint32{2}, false},
+		{"version", []uint32{2}, false},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			impl, log, err := startInteractPlugin(t, tc.mode, "stream")
+			versions, dispatches := readHelperRPCs(t, log)
+			require.Empty(t, dispatches)
+			require.Equal(t, tc.routed, impl != nil)
+			if tc.routed {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+			require.Equal(t, tc.versions, versions)
+			if tc.routed {
+				frames, err := callPluginInteract(t, impl, pluginInteractInput())
+				require.Empty(t, frames)
+				require.ErrorIs(t, err, unsupportedInteractReference(t))
+				versions, dispatches = readHelperRPCs(t, log)
+				require.Equal(t, tc.versions, versions)
+				require.Empty(t, dispatches, "negotiated v1 must never send an Interact RPC")
+			}
+		})
+	}
+	for _, mode := range []string{"stream", "unimplemented"} {
+		t.Run(mode, func(t *testing.T) { verifyPluginInteractStream(t, mode) })
+	}
+}
+
+func startInteractPlugin(t *testing.T, mode, interact string) (*pluginInstance, string, error) {
+	t.Helper()
+	dir := t.TempDir()
+	log := filepath.Join(dir, "calls.jsonl")
+	plugin := helperPluginConfig(t, "interact", map[string]string{helperHandshakeEnv: mode, helperRPCLogEnv: log, helperInteractEnv: interact})
+	pe, err := New(Config{Plugins: []PluginConfig{plugin}, SocketDir: filepath.Join(dir, "sock"), ShutdownTimeout: 250 * time.Millisecond})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, pe.Close(context.Background())) })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	startErr := pe.Start(ctx)
+	resolved, ok := pe.Lookup(helperWorkerExecutor)
+	if !ok {
+		require.Empty(t, pe.SupportedExecutors())
+		return nil, log, startErr
+	}
+	return resolved.(*pluginInstance), log, startErr
+}
+
+func readHelperRPCs(t *testing.T, file string) ([]uint32, []helperInteractRequest) {
+	t.Helper()
+	f, err := os.Open(file)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, f.Close()) }()
+	decoder := json.NewDecoder(f)
+	var versions []uint32
+	var dispatches []helperInteractRequest
+	for {
+		var entry helperRPC
+		err := decoder.Decode(&entry)
+		if err == io.EOF {
+			return versions, dispatches
+		}
+		require.NoError(t, err)
+		if entry.Interact == nil {
+			versions = append(versions, entry.Version)
+		} else {
+			dispatches = append(dispatches, *entry.Interact)
+		}
+	}
+}
+
+func pluginInteractInput() helperInteractRequest {
+	return helperInteractRequest{"task-7", "lease-3", "interaction-9", "workspace", "ask", []byte(`{"prompt":"status?","limit":2}`)}
+}
+
+func verifyPluginInteractStream(t *testing.T, mode string) {
+	t.Helper()
+	impl, log, err := startInteractPlugin(t, "mirror", mode)
+	require.NoError(t, err)
+	require.NotNil(t, impl)
+	req := pluginInteractInput()
+	want := []helperInteractEvent{
+		{req.InteractionID, "delta", []byte(`{"text":"chunk α"}`), false},
+		{req.InteractionID, "completed", []byte(`{"count":1}`), true},
+	}
+	frames, err := callPluginInteract(t, impl, req)
+	versions, dispatches := readHelperRPCs(t, log)
+	require.Equal(t, []uint32{2}, versions)
+	require.Equal(t, []helperInteractRequest{req}, dispatches)
+	if mode == "unimplemented" {
+		require.Empty(t, frames)
+		require.ErrorIs(t, err, unsupportedInteractReference(t))
+		verifyRawHelperInteract(t, impl, req, mode, want)
+		return
+	}
+	require.NoError(t, err)
+	require.Equal(t, want, frames)
+	verifyRawHelperInteract(t, impl, req, mode, want)
+}
+
+func verifyRawHelperInteract(t *testing.T, impl *pluginInstance, req helperInteractRequest, mode string, want []helperInteractEvent) {
+	t.Helper()
+	frames, err := callRawHelperInteract(t, impl, req)
+	if mode == "stream" {
+		require.NoError(t, err)
+		require.Equal(t, want, frames)
+		return
+	}
+	require.Equal(t, codes.Unimplemented, status.Code(err))
+	require.Empty(t, frames)
+}
+
+func callRawHelperInteract(t *testing.T, impl *pluginInstance, req helperInteractRequest) ([]helperInteractEvent, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	hs, err := impl.client.Handshake(ctx, &nibexecutorv1.HandshakeRequest{ProtocolVersion: 2})
+	require.NoError(t, err)
+	require.Equal(t, uint32(2), hs.GetProtocolVersion())
+	stream, err := impl.conn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true}, helperInteractMethod)
+	require.NoError(t, err)
+	msg := helperInteractMessage(false)
+	for i, field := range []string{req.TaskID, req.LeaseID, req.InteractionID, req.Channel, req.Method} {
+		msg.Set(helperField(msg, protoreflect.FieldNumber(i+1)), protoreflect.ValueOfString(field))
+	}
+	msg.Set(helperField(msg, 6), protoreflect.ValueOfBytes(req.PayloadJSON))
+	require.NoError(t, stream.SendMsg(msg))
+	require.NoError(t, stream.CloseSend())
+	var frames []helperInteractEvent
+	for {
+		frame := helperInteractMessage(true)
+		if err := stream.RecvMsg(frame); err != nil {
+			if errors.Is(err, io.EOF) {
+				return frames, nil
+			}
+			return frames, err
+		}
+		frames = append(frames, helperInteractEvent{frame.Get(helperField(frame, 1)).String(), frame.Get(helperField(frame, 2)).String(), frame.Get(helperField(frame, 3)).Bytes(), frame.Get(helperField(frame, 4)).Bool()})
+	}
+}
+
+func callPluginInteract(t *testing.T, impl *pluginInstance, input helperInteractRequest) ([]helperInteractEvent, error) {
+	t.Helper()
+	interact := reflect.ValueOf(impl).MethodByName("Interact")
+	require.True(t, interact.IsValid(), "plugin must implement the Interact SPI")
+	request := reflect.New(interact.Type().In(1)).Elem()
+	for field, value := range map[string]string{
+		"TaskID": input.TaskID, "LeaseID": input.LeaseID, "InteractionID": input.InteractionID, "Channel": input.Channel, "Method": input.Method,
+	} {
+		request.FieldByName(field).SetString(value)
+	}
+	interactPayload(request).SetBytes(input.PayloadJSON)
+	var frames []helperInteractEvent
+	cbType := interact.Type().In(2)
+	callback := reflect.MakeFunc(cbType, func(args []reflect.Value) []reflect.Value {
+		event := args[0]
+		frames = append(frames, helperInteractEvent{
+			event.FieldByName("InteractionID").String(), event.FieldByName("EventType").String(),
+			append([]byte(nil), interactPayload(event).Bytes()...), event.FieldByName("Terminal").Bool(),
+		})
+		return []reflect.Value{reflect.Zero(cbType.Out(0))}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	result := interact.Call([]reflect.Value{reflect.ValueOf(ctx), request, callback})
+	if result[0].IsNil() {
+		return frames, nil
+	}
+	return frames, result[0].Interface().(error)
+}
+
+func interactPayload(value reflect.Value) reflect.Value {
+	if field := value.FieldByName("PayloadJSON"); field.IsValid() {
+		return field
+	}
+	return value.FieldByName("Payload")
+}
+
+func unsupportedInteractReference(t *testing.T) error {
+	t.Helper()
+	events, err := callPluginInteract(t, &pluginInstance{}, pluginInteractInput())
+	require.Empty(t, events)
+	require.ErrorIs(t, err, executor.ErrUnsupportedCapability)
+	return executor.ErrUnsupportedCapability
 }
