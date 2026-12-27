@@ -79,6 +79,9 @@ func TestGenerateCompose_MergeRegistryClusterGolden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateCompose: %v", err)
 	}
+	if bytes.ContainsRune(tla, '%') {
+		t.Fatal("MergeRegistryCluster.tla contains an unresolved % placeholder")
+	}
 	for name, got := range map[string][]byte{
 		"MergeRegistryCluster.tla": tla,
 		"MergeRegistryCluster.cfg": cfg,

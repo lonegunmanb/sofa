@@ -6,17 +6,17 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // ComposePattern identifies one frozen cross-actor interaction skeleton. A
 // declaration selects a pattern with `pattern=`, and a declaration without the
-// attribute falls back to the module-name mapping so the original
-// MergeRegistryCluster file keeps rendering exactly as before.
+// attribute falls back to the module-name mapping of the built-in clusters.
 type ComposePattern string
 
 // Supported composition patterns.
 const (
-	ComposePatternMergeRegistry  ComposePattern = "merge_registry"
+	ComposePatternOwnerRegistry  ComposePattern = "owner_registry"
 	ComposePatternTaskRegistry   ComposePattern = "task_registry"
 	ComposePatternControllerTask ComposePattern = "controller_task"
 	ComposePatternTaskWorker     ComposePattern = "task_worker"
@@ -56,6 +56,10 @@ type ComposeChannel struct {
 type ComposeTopology struct {
 	Name         string               `json:"name"`
 	Pattern      ComposePattern       `json:"pattern"`
+	Owner        string               `json:"owner,omitempty"`
+	OwnerOutbox  string               `json:"owner_outbox,omitempty"`
+	ResultOp     string               `json:"result_op,omitempty"`
+	OwnerPrefix  string               `json:"owner_prefix,omitempty"`
 	Participants []ComposeParticipant `json:"participants"`
 	Channels     []ComposeChannel     `json:"channels"`
 	Wires        []ComposeWire        `json:"wires"`
@@ -69,42 +73,45 @@ type ComposeTopology struct {
 	Properties   []string             `json:"properties,omitempty"`
 }
 
-// composeClockPolicy says whether a pattern models a logical clock at all.
-type composeClockPolicy int
+// ComposeClockPolicy says whether a pattern models a logical clock at all.
+type ComposeClockPolicy int
 
 const (
-	composeClockForbidden composeClockPolicy = iota
-	composeClockRequired
+	ComposeClockForbidden ComposeClockPolicy = iota
+	ComposeClockRequired
 )
 
-// composePatternSpec is the data-driven contract one pattern template needs.
-type composePatternSpec struct {
-	template           string
-	ownerOutbox        string
-	registryOutbox     string
-	resultOp           string
-	noticeOp           string
-	requiredOps        []string
-	allowedOps         []string
-	requiredDirections map[string]composeEdge
-	transientPolicy    map[string]bool
-	requiredReplies    map[string][]string
-	requiredSets       []string
-	exactSets          map[string][]string
-	requiredBounds     []string
-	requiresTickets    bool
-	requiresTicketSet  bool
-	requiredOutbox     *ComposeOutbox
-	exactOutbox        bool
-	clockPolicy        composeClockPolicy
-	invariants         []string
-	properties         []string
+// ComposePatternSpec is the data-driven contract one pattern template needs.
+type ComposePatternSpec struct {
+	Template           string
+	ParticipantCount   int
+	OwnerActorDefault  string
+	OwnerPrefix        string
+	OwnerOutbox        string
+	RegistryOutbox     string
+	ResultOp           string
+	NoticeOp           string
+	RequiredOps        []string
+	AllowedOps         []string
+	RequiredDirections map[string]ComposeEdge
+	TransientPolicy    map[string]bool
+	RequiredReplies    map[string][]string
+	RequiredSets       []string
+	ExactSets          map[string][]string
+	RequiredBounds     []string
+	RequiresTickets    bool
+	RequiresTicketSet  bool
+	RequiredOutbox     *ComposeOutbox
+	ExactOutbox        bool
+	ClockPolicy        ComposeClockPolicy
+	Invariants         []string
+	Properties         []string
 }
 
-// composeEdge is the declared participant direction of one modelled channel.
+// ComposeEdge is the declared participant direction of one modelled channel.
 // Both names are resolved //sofa:actor types, never compose-function receiver
 // identifiers, so a reversed edge fails closed instead of rendering unchanged.
-type composeEdge struct {
+type ComposeEdge struct {
 	From string
 	To   string
 }
@@ -112,28 +119,53 @@ type composeEdge struct {
 // composePatternNames maps the historical module names to their pattern, so the
 // pre-slice declarations keep working without editing contracts/actors.
 var composePatternNames = map[string]ComposePattern{
-	"MergeRegistryCluster": ComposePatternMergeRegistry,
-	"TaskRegistryCluster":  ComposePatternTaskRegistry,
-	"ControllerTask":       ComposePatternControllerTask,
-	"TaskWorkerCluster":    ComposePatternTaskWorker,
+	"TaskRegistryCluster": ComposePatternTaskRegistry,
+	"ControllerTask":      ComposePatternControllerTask,
+	"TaskWorkerCluster":   ComposePatternTaskWorker,
 }
+
+var composePatternIdentifier = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 
 var (
 	tlaIdentifier   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	tlaDefinitionRE = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s*==`)
 	tlaVarsTupleRE  = regexp.MustCompile(`(?s)vars\s*==\s*<<(.*?)>>`)
 	tlaExtendsRE    = regexp.MustCompile(`(?m)^EXTENDS\s+(.+)$`)
-	// tlaModuleKeywords are reserved TLA+ words and cannot identify a module or
-	// variable.
+	// composeTemplatePlaceholderRE matches the %UPPER_CASE% placeholder shape
+	// used by every compose pattern template.
+	composeTemplatePlaceholderRE = regexp.MustCompile(`%[A-Z][A-Z0-9_]*%`)
+	// tlaModuleKeywords are reserved TLA+ words and built-in symbols that
+	// cannot identify a module or variable. The set mirrors the pinned SANY
+	// lexer's keyword tokens plus built-in constants SANY rejects semantically;
+	// TLA+/TLC terminology such as FAIR, ALWAYS, EVENTUALLY and SYMMETRY is
+	// valid as an identifier and must not be rejected.
 	tlaModuleKeywords = map[string]bool{
-		"MODULE": true, "EXTENDS": true, "CONSTANTS": true, "VARIABLES": true,
-		"ASSUME": true, "THEOREM": true, "INSTANCE": true, "LOCAL": true,
+		"MODULE": true, "EXTENDS": true, "CONSTANT": true, "CONSTANTS": true,
+		"VARIABLE": true, "VARIABLES": true, "ASSUME": true, "ASSUMPTION": true,
+		"AXIOM": true, "THEOREM": true, "INSTANCE": true, "LOCAL": true,
 		"LET": true, "IN": true, "IF": true, "THEN": true, "ELSE": true,
 		"CASE": true, "CHOOSE": true, "DOMAIN": true, "SUBSET": true,
-		"UNION": true, "ENABLED": true, "UNCHANGED": true, "TRUE": true,
-		"FALSE": true, "BOOLEAN": true, "STRING": true,
+		"UNION": true, "EXCEPT": true, "ENABLED": true, "UNCHANGED": true,
+		"TRUE": true, "FALSE": true, "BOOLEAN": true, "STRING": true,
+		"LAMBDA": true, "NEW": true, "ONLY": true, "OTHER": true, "PICK": true,
+		"PROOF": true, "PROVE": true, "QED": true, "RECURSIVE": true,
+		"SF_": true, "STATE": true, "SUFFICES": true, "TEMPORAL": true,
+		"USE": true, "WF_": true, "WITH": true, "BY": true, "ACTION": true,
+		"OBVIOUS": true, "OMITTED": true, "DEF": true, "DEFINE": true,
+		"HIDE": true, "HAVE": true, "TAKE": true, "WITNESS": true,
+		"PROPOSITION": true,
 	}
 )
+
+// composeTemplatePlaceholders is the closed set of placeholders the compose
+// renderer substitutes.
+var composeTemplatePlaceholders = map[string]bool{
+	"%MODULE%": true, "%DIRECTIVES%": true, "%OPS%": true,
+	"%REPLY_VALUES%": true, "%TICKET_CLAIM%": true, "%INIT_QUEUE%": true,
+	"%REPLY_DOMAINS%": true, "%OWNER_ACTOR%": true, "%OWNER_PREFIX%": true,
+	"%OWNER_OUTBOX%": true, "%REGISTRY_OUTBOX%": true, "%RESULT_OP%": true,
+	"%NOTICE_OP%": true, "%CLOCK_NAME%": true, "%CLOCK_MAX%": true,
+}
 
 // composeClockReserved names every lane and operator the controller template
 // generates in its own scope. A clock must never shadow one of them, because
@@ -159,131 +191,437 @@ var composeClockReserved = map[string]bool{
 	"ClusterInv_NoDuplicateExecutionOnReauthorization": true,
 }
 
-var composePatternSpecs = map[ComposePattern]composePatternSpec{
-	ComposePatternMergeRegistry: {
-		template:       composeModuleTemplate,
-		ownerOutbox:    "merge_outbox",
-		registryOutbox: "registry_outbox",
-		resultOp:       "MergeResult",
-		noticeOp:       "OnWorkerDead",
-		requiredOps:    composeRequiredOps,
-		allowedOps:     composeRequiredOps,
-		requiredDirections: map[string]composeEdge{
-			"ClaimSlot":     {From: "MergeActor", To: "ProcessRegistryActor"},
-			"ReleaseSlot":   {From: "MergeActor", To: "ProcessRegistryActor"},
-			"ReportSuspect": {From: "MergeActor", To: "ProcessRegistryActor"},
+var (
+	composePatternMu    sync.RWMutex
+	composePatternSpecs = []composePatternEntry{
+		{
+			pattern: ComposePatternOwnerRegistry,
+			spec: ComposePatternSpec{
+				Template:       composeModuleTemplate,
+				OwnerOutbox:    "owner_outbox",
+				RegistryOutbox: "registry_outbox",
+				ResultOp:       "OwnerResult",
+				OwnerPrefix:    "Owner",
+				NoticeOp:       "OnWorkerDead",
+				RequiredOps:    composeRequiredOps,
+				AllowedOps:     composeRequiredOps,
+				RequiredDirections: map[string]ComposeEdge{
+					"ClaimSlot":     {From: composeRoleOwner, To: "ProcessRegistryActor"},
+					"ReleaseSlot":   {From: composeRoleOwner, To: "ProcessRegistryActor"},
+					"ReportSuspect": {From: composeRoleOwner, To: "ProcessRegistryActor"},
+				},
+				TransientPolicy:   map[string]bool{"ClaimSlot": false, "ReleaseSlot": true, "ReportSuspect": true},
+				RequiredReplies:   composeRequiredReplyDomains,
+				RequiredSets:      []string{"Workers", "Tickets", "Claims"},
+				RequiredBounds:    []string{"MaxQueue", "MaxOutbox", "MaxFaults"},
+				RequiresTickets:   true,
+				RequiresTicketSet: true,
+				RequiredOutbox:    &composeRequiredOutbox,
+				ExactOutbox:       true,
+				ClockPolicy:       ComposeClockForbidden,
+				Invariants:        []string{"TypeOK", "ClusterInv_InFlightClaimConsistent"},
+				Properties:        []string{"ClusterLive_NoLeakedClaimWhenIdle"},
+			},
 		},
-		transientPolicy:   map[string]bool{"ClaimSlot": false, "ReleaseSlot": true, "ReportSuspect": true},
-		requiredReplies:   composeRequiredReplyDomains,
-		requiredSets:      []string{"Workers", "Tickets", "Claims"},
-		requiredBounds:    []string{"MaxQueue", "MaxOutbox", "MaxFaults"},
-		requiresTickets:   true,
-		requiresTicketSet: true,
-		requiredOutbox:    &composeRequiredOutbox,
-		exactOutbox:       true,
-		clockPolicy:       composeClockForbidden,
-		invariants:        []string{"TypeOK", "ClusterInv_InFlightClaimConsistent"},
-		properties:        []string{"ClusterLive_NoLeakedClaimWhenIdle"},
-	},
-	ComposePatternTaskRegistry: {
-		template:    taskRegistryModuleTemplate,
-		requiredOps: []string{"ClaimSlot", "ReleaseSlot"},
-		allowedOps:  []string{"ClaimSlot", "ReleaseSlot"},
-		requiredDirections: map[string]composeEdge{
-			"ClaimSlot":   {From: "TaskActor", To: "ProcessRegistryActor"},
-			"ReleaseSlot": {From: "TaskActor", To: "ProcessRegistryActor"},
+		{
+			pattern: ComposePatternTaskRegistry,
+			spec: ComposePatternSpec{
+				Template:    taskRegistryModuleTemplate,
+				RequiredOps: []string{"ClaimSlot", "ReleaseSlot"},
+				AllowedOps:  []string{"ClaimSlot", "ReleaseSlot"},
+				RequiredDirections: map[string]ComposeEdge{
+					"ClaimSlot":   {From: "TaskActor", To: "ProcessRegistryActor"},
+					"ReleaseSlot": {From: "TaskActor", To: "ProcessRegistryActor"},
+				},
+				TransientPolicy: map[string]bool{"ClaimSlot": false, "ReleaseSlot": false},
+				RequiredReplies: map[string][]string{"ClaimSlot": {"Granted"}, "ReleaseSlot": {"Freed"}},
+				RequiredSets:    []string{"Workers", "Claims"},
+				ClockPolicy:     ComposeClockForbidden,
+				Invariants: []string{
+					"TypeOK",
+					"ClusterInv_UniqueLease",
+					"ClusterInv_ClosedNeverReopened",
+					"ClusterInv_ReleaseConsistent",
+					"ClusterInv_DrainOwnership",
+					"ClusterInv_SupersededStaysClosed",
+					"ClusterInv_NoSupersededPendingOrDrain",
+				},
+				Properties: []string{
+					"ClusterLive_NoLeaseAfterCancel",
+					"ClusterLive_DrainEventuallyClears",
+					"ClusterLive_NoGhostDrainStarvation",
+				},
+			},
 		},
-		transientPolicy: map[string]bool{"ClaimSlot": false, "ReleaseSlot": false},
-		requiredReplies: map[string][]string{"ClaimSlot": {"Granted"}, "ReleaseSlot": {"Freed"}},
-		requiredSets:    []string{"Workers", "Claims"},
-		clockPolicy:     composeClockForbidden,
-		invariants: []string{
-			"TypeOK",
-			"ClusterInv_UniqueLease",
-			"ClusterInv_ClosedNeverReopened",
-			"ClusterInv_ReleaseConsistent",
-			"ClusterInv_DrainOwnership",
-			"ClusterInv_SupersededStaysClosed",
-			"ClusterInv_NoSupersededPendingOrDrain",
+		{
+			pattern: ComposePatternControllerTask,
+			spec: ComposePatternSpec{
+				Template:    controllerTaskModuleTemplate,
+				RequiredOps: []string{"SubmitTask", "AckTerminal"},
+				AllowedOps:  []string{"AckTerminal", "CancelTask", "GetTask", "ReauthorizeSubmit", "SubmitTask"},
+				RequiredDirections: map[string]ComposeEdge{
+					"AckTerminal":       {From: "Controller", To: "TaskActor"},
+					"CancelTask":        {From: "Controller", To: "TaskActor"},
+					"GetTask":           {From: "Controller", To: "TaskActor"},
+					"ReauthorizeSubmit": {From: "Controller", To: "TaskActor"},
+					"SubmitTask":        {From: "Controller", To: "TaskActor"},
+				},
+				TransientPolicy: map[string]bool{
+					"AckTerminal": false, "CancelTask": false, "GetTask": false,
+					"ReauthorizeSubmit": false, "SubmitTask": false,
+				},
+				RequiredSets:   []string{"Tasks"},
+				RequiredBounds: []string{"MaxTime", "MaxExecutions", "SubmitDeadline", "ResultHorizon"},
+				RequiredOutbox: &ComposeOutbox{From: "TaskActor", Boundary: "TASK_TO_CONTROLLER", To: "Controller", Handler: "OnTaskComplete"},
+				ExactOutbox:    true,
+				ClockPolicy:    ComposeClockRequired,
+				Invariants:     []string{"TypeOK", "ClusterInv_NoResurrectionAfterCancel", "ClusterInv_NoDuplicateExecutionOnReauthorization"},
+			},
 		},
-		properties: []string{
-			"ClusterLive_NoLeaseAfterCancel",
-			"ClusterLive_DrainEventuallyClears",
-			"ClusterLive_NoGhostDrainStarvation",
+		{
+			pattern: ComposePatternTaskWorker,
+			spec: ComposePatternSpec{
+				Template:    taskWorkerModuleTemplate,
+				RequiredOps: []string{"StartTask", "PauseTask", "AbortTask", "StartExecution", "Checkpoint", "CompleteTask", "WaitForHuman"},
+				AllowedOps:  []string{"StartTask", "PauseTask", "AbortTask", "StartExecution", "Checkpoint", "CompleteTask", "WaitForHuman"},
+				RequiredDirections: map[string]ComposeEdge{
+					"StartTask":      {From: "TaskActor", To: "TaskWorkerActor"},
+					"PauseTask":      {From: "TaskActor", To: "TaskWorkerActor"},
+					"AbortTask":      {From: "TaskActor", To: "TaskWorkerActor"},
+					"StartExecution": {From: "TaskWorkerActor", To: "TaskActor"},
+					"Checkpoint":     {From: "TaskWorkerActor", To: "TaskActor"},
+					"CompleteTask":   {From: "TaskWorkerActor", To: "TaskActor"},
+					"WaitForHuman":   {From: "TaskWorkerActor", To: "TaskActor"},
+				},
+				TransientPolicy: map[string]bool{
+					"StartTask": false, "PauseTask": false, "AbortTask": false,
+					"StartExecution": false, "Checkpoint": false, "CompleteTask": false, "WaitForHuman": false,
+				},
+				RequiredReplies: map[string][]string{
+					"StartTask": {"Accepted", "Duplicate", "Stale"},
+				},
+				RequiredSets: []string{"Attempts", "Processes"},
+				ExactSets: map[string][]string{
+					"Attempts":  {"a1", "a2"},
+					"Processes": {"p1", "p2"},
+				},
+				ClockPolicy: ComposeClockForbidden,
+				Invariants: []string{
+					"TypeOK",
+					"ClusterInv_AtMostOneLiveAttempt",
+					"ClusterInv_TerminalImmutable",
+					"ClusterInv_WaitingAndPausedProtected",
+					"ClusterInv_ReleaseObligationPreserved",
+					"ClusterInv_CanceledTaskNeverLeaksUnabortedWorker",
+					"ClusterInv_CanceledTerminalNeverOverwritten",
+					"ClusterInv_EStopHarnessFirst",
+					"ClusterInv_EStopCleanupAfterHarness",
+					"ClusterInv_NoNewReserveWhileDraining",
+				},
+				Properties: []string{
+					"ClusterLive_PauseAndTerminalConverge",
+					"ClusterLive_CanceledWorkerEventuallyAborted",
+				},
+			},
 		},
-	},
-	ComposePatternControllerTask: {
-		template:    controllerTaskModuleTemplate,
-		requiredOps: []string{"SubmitTask", "AckTerminal"},
-		allowedOps:  []string{"AckTerminal", "CancelTask", "GetTask", "ReauthorizeSubmit", "SubmitTask"},
-		requiredDirections: map[string]composeEdge{
-			"AckTerminal":       {From: "Controller", To: "TaskActor"},
-			"CancelTask":        {From: "Controller", To: "TaskActor"},
-			"GetTask":           {From: "Controller", To: "TaskActor"},
-			"ReauthorizeSubmit": {From: "Controller", To: "TaskActor"},
-			"SubmitTask":        {From: "Controller", To: "TaskActor"},
-		},
-		transientPolicy: map[string]bool{
-			"AckTerminal": false, "CancelTask": false, "GetTask": false,
-			"ReauthorizeSubmit": false, "SubmitTask": false,
-		},
-		requiredSets:   []string{"Tasks"},
-		requiredBounds: []string{"MaxTime", "MaxExecutions", "SubmitDeadline", "ResultHorizon"},
-		requiredOutbox: &ComposeOutbox{From: "TaskActor", Boundary: "TASK_TO_CONTROLLER", To: "Controller", Handler: "OnTaskComplete"},
-		exactOutbox:    true,
-		clockPolicy:    composeClockRequired,
-		invariants:     []string{"TypeOK", "ClusterInv_NoResurrectionAfterCancel", "ClusterInv_NoDuplicateExecutionOnReauthorization"},
-	},
-	ComposePatternTaskWorker: {
-		template:    taskWorkerModuleTemplate,
-		requiredOps: []string{"StartTask", "PauseTask", "AbortTask", "StartExecution", "Checkpoint", "CompleteTask", "WaitForHuman"},
-		allowedOps:  []string{"StartTask", "PauseTask", "AbortTask", "StartExecution", "Checkpoint", "CompleteTask", "WaitForHuman"},
-		requiredDirections: map[string]composeEdge{
-			"StartTask":      {From: "TaskActor", To: "TaskWorkerActor"},
-			"PauseTask":      {From: "TaskActor", To: "TaskWorkerActor"},
-			"AbortTask":      {From: "TaskActor", To: "TaskWorkerActor"},
-			"StartExecution": {From: "TaskWorkerActor", To: "TaskActor"},
-			"Checkpoint":     {From: "TaskWorkerActor", To: "TaskActor"},
-			"CompleteTask":   {From: "TaskWorkerActor", To: "TaskActor"},
-			"WaitForHuman":   {From: "TaskWorkerActor", To: "TaskActor"},
-		},
-		transientPolicy: map[string]bool{
-			"StartTask": false, "PauseTask": false, "AbortTask": false,
-			"StartExecution": false, "Checkpoint": false, "CompleteTask": false, "WaitForHuman": false,
-		},
-		requiredReplies: map[string][]string{
-			"StartTask": {"Accepted", "Duplicate", "Stale"},
-		},
-		requiredSets: []string{"Attempts", "Processes"},
-		exactSets: map[string][]string{
-			"Attempts":  {"a1", "a2"},
-			"Processes": {"p1", "p2"},
-		},
-		clockPolicy: composeClockForbidden,
-		invariants: []string{
-			"TypeOK",
-			"ClusterInv_AtMostOneLiveAttempt",
-			"ClusterInv_TerminalImmutable",
-			"ClusterInv_WaitingAndPausedProtected",
-			"ClusterInv_ReleaseObligationPreserved",
-			"ClusterInv_CanceledTaskNeverLeaksUnabortedWorker",
-			"ClusterInv_CanceledTerminalNeverOverwritten",
-			"ClusterInv_EStopHarnessFirst",
-			"ClusterInv_EStopCleanupAfterHarness",
-			"ClusterInv_NoNewReserveWhileDraining",
-		},
-		properties: []string{
-			"ClusterLive_PauseAndTerminalConverge",
-			"ClusterLive_CanceledWorkerEventuallyAborted",
-		},
-	},
+	}
+)
+
+type composePatternEntry struct {
+	pattern ComposePattern
+	spec    ComposePatternSpec
+}
+
+// lookupComposePattern returns a registered pattern contract under the read
+// lock. Registered specs are immutable after insertion, so the returned value
+// is safe to read concurrently.
+func lookupComposePattern(pattern ComposePattern) (ComposePatternSpec, bool) {
+	composePatternMu.RLock()
+	defer composePatternMu.RUnlock()
+	for _, entry := range composePatternSpecs {
+		if entry.pattern == pattern {
+			return entry.spec, true
+		}
+	}
+	return ComposePatternSpec{}, false
+}
+
+// composePatternNamesList returns the registered pattern names in sorted order
+// for deterministic diagnostics.
+func composePatternNamesList() []string {
+	composePatternMu.RLock()
+	defer composePatternMu.RUnlock()
+	names := make([]string, 0, len(composePatternSpecs))
+	for _, entry := range composePatternSpecs {
+		names = append(names, string(entry.pattern))
+	}
+	sort.Strings(names)
+	return names
+}
+
+// RegisterComposePattern registers a custom cross-actor interaction pattern.
+// Built-in and already registered names cannot be overwritten, and the spec is
+// deep-copied so later caller mutations cannot race with generation.
+func RegisterComposePattern(pattern ComposePattern, spec ComposePatternSpec) error {
+	if !composePatternIdentifier.MatchString(string(pattern)) {
+		return fmt.Errorf("specgen: compose pattern %q is invalid: names must match ^[a-z][a-z0-9_]*$", pattern)
+	}
+	if err := validateComposePatternSpec(spec); err != nil {
+		return fmt.Errorf("specgen: compose pattern %q: %w", pattern, err)
+	}
+	clone := cloneComposePatternSpec(spec)
+	composePatternMu.Lock()
+	defer composePatternMu.Unlock()
+	for _, entry := range composePatternSpecs {
+		if entry.pattern == pattern {
+			return fmt.Errorf("specgen: compose pattern %q is already registered and cannot be overwritten", pattern)
+		}
+	}
+	composePatternSpecs = append(composePatternSpecs, composePatternEntry{pattern: pattern, spec: clone})
+	return nil
+}
+
+func validateComposePatternSpec(spec ComposePatternSpec) error {
+	if spec.Template == "" {
+		return fmt.Errorf("templates cannot be empty")
+	}
+	if err := validateComposeTemplatePlaceholders(spec.Template); err != nil {
+		return err
+	}
+	if spec.ClockPolicy != ComposeClockForbidden && spec.ClockPolicy != ComposeClockRequired {
+		return fmt.Errorf("clock policy must be ComposeClockForbidden or ComposeClockRequired")
+	}
+	allowed := spec.AllowedOps
+	if len(allowed) == 0 {
+		allowed = spec.RequiredOps
+	}
+	for _, required := range spec.RequiredOps {
+		if !containsString(allowed, required) {
+			return fmt.Errorf("RequiredOps must be a subset of AllowedOps: %s is not allowed", required)
+		}
+		if _, ok := spec.RequiredDirections[required]; !ok {
+			return fmt.Errorf("every AllowedOps entry requires a direction: %s has none", required)
+		}
+	}
+	for _, op := range allowed {
+		edge, ok := spec.RequiredDirections[op]
+		if !ok {
+			return fmt.Errorf("every AllowedOps entry requires a direction: %s has none", op)
+		}
+		if edge.From == "" || edge.To == "" {
+			return fmt.Errorf("direction for %s must name both endpoints", op)
+		}
+	}
+	return nil
+}
+
+// validateComposeTemplatePlaceholders rejects placeholder-shaped tokens the
+// renderer cannot substitute, so a misspelled key never reaches an emitted
+// module.
+func validateComposeTemplatePlaceholders(template string) error {
+	for _, token := range composeTemplatePlaceholderRE.FindAllString(template, -1) {
+		if !composeTemplatePlaceholders[token] {
+			return fmt.Errorf("template uses unsupported placeholder %s", token)
+		}
+	}
+	return nil
+}
+
+// unresolvedComposePlaceholder returns the first placeholder-shaped token left
+// after rendering, or the empty string when the module is complete.
+func unresolvedComposePlaceholder(text string) string {
+	return composeTemplatePlaceholderRE.FindString(text)
+}
+
+func cloneComposePatternSpec(spec ComposePatternSpec) ComposePatternSpec {
+	clone := spec
+	clone.RequiredOps = append([]string(nil), spec.RequiredOps...)
+	clone.AllowedOps = append([]string(nil), spec.AllowedOps...)
+	if len(clone.AllowedOps) == 0 {
+		clone.AllowedOps = append([]string(nil), spec.RequiredOps...)
+	}
+	clone.RequiredSets = append([]string(nil), spec.RequiredSets...)
+	clone.RequiredBounds = append([]string(nil), spec.RequiredBounds...)
+	clone.Invariants = append([]string(nil), spec.Invariants...)
+	clone.Properties = append([]string(nil), spec.Properties...)
+	clone.RequiredDirections = cloneComposeEdges(spec.RequiredDirections)
+	clone.TransientPolicy = cloneBoolMap(spec.TransientPolicy)
+	clone.RequiredReplies = cloneReplyDomains(spec.RequiredReplies)
+	clone.ExactSets = cloneReplyDomains(spec.ExactSets)
+	if spec.RequiredOutbox != nil {
+		outbox := *spec.RequiredOutbox
+		clone.RequiredOutbox = &outbox
+	}
+	return clone
+}
+
+func cloneComposeEdges(in map[string]ComposeEdge) map[string]ComposeEdge {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]ComposeEdge, len(in))
+	for key, edge := range in {
+		out[key] = edge
+	}
+	return out
+}
+
+func cloneBoolMap(in map[string]bool) map[string]bool {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]bool, len(in))
+	for key, value := range in {
+		out[key] = value
+	}
+	return out
+}
+
+// resolveOwnerActor resolves the participant that fills a pattern's `$owner`
+// sentinel or its direct %OWNER_ACTOR% reference.
+func (u *ComposeUnit) resolveOwnerActor(spec ComposePatternSpec) (string, error) {
+	if patternUsesOwner(spec) {
+		return u.resolveSentinelOwner(spec)
+	}
+	owner := firstNonEmpty(u.Owner, spec.OwnerActorDefault)
+	if strings.Contains(spec.Template, "%OWNER_ACTOR%") && owner == "" {
+		return "", fmt.Errorf("pattern %s uses %%OWNER_ACTOR%% but no owner= or default is set", u.Pattern)
+	}
+	if owner != "" && !u.hasParticipant(owner) {
+		return "", fmt.Errorf("//sofa:compose owner=%q is not a declared participant for pattern %s", owner, u.Pattern)
+	}
+	return owner, nil
+}
+
+func (u *ComposeUnit) hasParticipant(actor string) bool {
+	for _, participant := range u.Participants {
+		if participant.Actor == actor {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveSentinelOwner resolves a `$owner` sentinel. Fixed peers come from
+// every direction and the required outbox; the remaining participants are the
+// candidates, narrowed by an explicit owner=.
+func (u *ComposeUnit) resolveSentinelOwner(spec ComposePatternSpec) (string, error) {
+	fixed := patternFixedPeers(spec)
+	participants := make(map[string]bool, len(u.Participants))
+	for _, participant := range u.Participants {
+		participants[participant.Actor] = true
+	}
+	fixedSet := make(map[string]bool, len(fixed))
+	for _, peer := range fixed {
+		if !participants[peer] {
+			return "", fmt.Errorf("%s is a fixed peer of pattern %s but is not a declared participant", peer, u.Pattern)
+		}
+		fixedSet[peer] = true
+	}
+	candidates := make([]string, 0, len(u.Participants))
+	for _, participant := range u.Participants {
+		if !fixedSet[participant.Actor] {
+			candidates = append(candidates, participant.Actor)
+		}
+	}
+	if u.Owner != "" {
+		if !containsString(candidates, u.Owner) {
+			if fixedSet[u.Owner] {
+				return "", fmt.Errorf("//sofa:compose owner=%q is a fixed peer of pattern %s and cannot be the $owner", u.Owner, u.Pattern)
+			}
+			return "", fmt.Errorf("//sofa:compose owner=%q is not a candidate $owner for pattern %s", u.Owner, u.Pattern)
+		}
+		return u.Owner, nil
+	}
+	switch len(candidates) {
+	case 1:
+		return candidates[0], nil
+	case 0:
+		return "", fmt.Errorf("pattern %s $owner has no candidate participants: every participant is a fixed peer", u.Pattern)
+	default:
+		return "", fmt.Errorf("pattern %s $owner is ambiguous: found %d candidate participants (%s); set owner=", u.Pattern, len(candidates), strings.Join(candidates, ", "))
+	}
+}
+
+func patternUsesOwner(spec ComposePatternSpec) bool {
+	for _, edge := range spec.RequiredDirections {
+		if edge.From == composeRoleOwner || edge.To == composeRoleOwner {
+			return true
+		}
+	}
+	if spec.RequiredOutbox == nil {
+		return false
+	}
+	return spec.RequiredOutbox.From == composeRoleOwner || spec.RequiredOutbox.To == composeRoleOwner
+}
+
+func patternFixedPeers(spec ComposePatternSpec) []string {
+	seen := map[string]bool{}
+	add := func(actor string) {
+		if actor != "" && actor != composeRoleOwner {
+			seen[actor] = true
+		}
+	}
+	ops := make([]string, 0, len(spec.RequiredDirections))
+	for op := range spec.RequiredDirections {
+		ops = append(ops, op)
+	}
+	sort.Strings(ops)
+	for _, op := range ops {
+		edge := spec.RequiredDirections[op]
+		add(edge.From)
+		add(edge.To)
+	}
+	if spec.RequiredOutbox != nil {
+		add(spec.RequiredOutbox.From)
+		add(spec.RequiredOutbox.To)
+	}
+	peers := make([]string, 0, len(seen))
+	for peer := range seen {
+		peers = append(peers, peer)
+	}
+	sort.Strings(peers)
+	return peers
+}
+
+// resolveOwnerParams applies the declaration's owner-role overrides on top of
+// the pattern defaults and rejects overrides a template cannot render.
+func resolveOwnerParams(u *ComposeUnit, spec ComposePatternSpec, pattern ComposePattern) (string, string, string, error) {
+	if u.OwnerOutbox != "" && !strings.Contains(spec.Template, "%OWNER_OUTBOX%") {
+		return "", "", "", fmt.Errorf("//sofa:compose owner_outbox is not used by pattern %s", pattern)
+	}
+	if u.ResultOp != "" && !strings.Contains(spec.Template, "%RESULT_OP%") {
+		return "", "", "", fmt.Errorf("//sofa:compose result_op is not used by pattern %s", pattern)
+	}
+	if u.OwnerPrefix != "" && !strings.Contains(spec.Template, "%OWNER_PREFIX%") {
+		return "", "", "", fmt.Errorf("//sofa:compose owner_prefix is not used by pattern %s", pattern)
+	}
+	return firstNonEmpty(u.OwnerOutbox, spec.OwnerOutbox),
+		firstNonEmpty(u.ResultOp, spec.ResultOp),
+		firstNonEmpty(u.OwnerPrefix, spec.OwnerPrefix), nil
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+// resolveRole expands the `$owner` sentinel to the resolved owner actor.
+func (t *ComposeTopology) resolveRole(role string) string {
+	if role == composeRoleOwner {
+		return t.Owner
+	}
+	return role
 }
 
 // GenerateCompose renders one cross-actor cluster module from the generic
 // topology IR. It selects the frozen pattern template, validates that the
 // declaration matches the pattern, substitutes every derived value and renders
-// the cfg obligations. The merge pattern is intentionally byte-stable with the
-// pre-slice output (slice 198 acceptance criterion 1).
+// the cfg obligations.
 func GenerateCompose(unit *ComposeUnit) (tla, cfg []byte, err error) {
 	if unit == nil {
 		return nil, nil, fmt.Errorf("specgen: compose: nil unit")
@@ -295,16 +633,22 @@ func GenerateCompose(unit *ComposeUnit) (tla, cfg []byte, err error) {
 	if err := topology.validate(); err != nil {
 		return nil, nil, fmt.Errorf("specgen: compose %s: %w", unit.Name, err)
 	}
-	spec := composePatternSpecs[topology.Pattern]
+	spec, ok := lookupComposePattern(topology.Pattern)
+	if !ok {
+		return nil, nil, fmt.Errorf("specgen: compose %s: pattern %q is not registered", unit.Name, topology.Pattern)
+	}
 	text := topology.renderModule(spec)
+	if token := unresolvedComposePlaceholder(text); token != "" {
+		return nil, nil, fmt.Errorf("specgen: compose %s: unresolved template placeholder %s", unit.Name, token)
+	}
 	return []byte(text), []byte(topology.renderConfig()), nil
 }
 
 // renderModule substitutes every derived value into the selected pattern's
 // template. Validation and rendering share this function so an obligation can
 // only name an operator the emitted module actually defines.
-func (t *ComposeTopology) renderModule(spec composePatternSpec) string {
-	return strings.NewReplacer(t.replacer(spec)...).Replace(spec.template)
+func (t *ComposeTopology) renderModule(spec ComposePatternSpec) string {
+	return strings.NewReplacer(t.replacer(spec)...).Replace(spec.Template)
 }
 
 // Topology projects one parsed declaration into the generic composition IR.
@@ -316,10 +660,25 @@ func (u *ComposeUnit) Topology() (*ComposeTopology, error) {
 	if err != nil {
 		return nil, err
 	}
-	spec := composePatternSpecs[pattern]
+	spec, ok := lookupComposePattern(pattern)
+	if !ok {
+		return nil, fmt.Errorf("//sofa:compose pattern=%q is not registered", pattern)
+	}
+	owner, err := u.resolveOwnerActor(spec)
+	if err != nil {
+		return nil, err
+	}
+	ownerOutbox, resultOp, ownerPrefix, err := resolveOwnerParams(u, spec, pattern)
+	if err != nil {
+		return nil, err
+	}
 	topology := &ComposeTopology{
 		Name:         u.Name,
 		Pattern:      pattern,
+		Owner:        owner,
+		OwnerOutbox:  ownerOutbox,
+		ResultOp:     resultOp,
+		OwnerPrefix:  ownerPrefix,
 		Participants: append([]ComposeParticipant(nil), u.Participants...),
 		Wires:        append([]ComposeWire(nil), u.Wires...),
 		Outboxes:     append([]ComposeOutbox(nil), u.Outboxes...),
@@ -328,8 +687,8 @@ func (u *ComposeUnit) Topology() (*ComposeTopology, error) {
 		ReplyDomains: cloneReplyDomains(u.ReplyDomains),
 		TicketClaims: append([]TicketClaimPair(nil), u.TicketClaims...),
 		Clock:        cloneClock(u.Clock),
-		Invariants:   mergeObligations(spec.invariants, u.Invariants),
-		Properties:   mergeObligations(spec.properties, u.Properties),
+		Invariants:   mergeObligations(spec.Invariants, u.Invariants),
+		Properties:   mergeObligations(spec.Properties, u.Properties),
 	}
 	for _, wire := range u.Wires {
 		topology.Channels = append(topology.Channels, ComposeChannel{
@@ -351,22 +710,33 @@ func (u *ComposeUnit) Topology() (*ComposeTopology, error) {
 func (u *ComposeUnit) resolveComposePattern() (ComposePattern, error) {
 	if raw := strings.TrimSpace(u.Pattern); raw != "" {
 		pattern := ComposePattern(raw)
-		if _, ok := composePatternSpecs[pattern]; !ok {
-			return "", fmt.Errorf("//sofa:compose pattern=%q is not supported (want merge_registry, task_registry, controller_task, task_worker)", raw)
+		if _, ok := lookupComposePattern(pattern); !ok {
+			return "", fmt.Errorf("//sofa:compose pattern=%q is not supported (want %s)", raw, strings.Join(composePatternNamesList(), ", "))
 		}
 		return pattern, nil
 	}
 	pattern, ok := composePatternNames[u.Name]
 	if !ok {
-		return "", fmt.Errorf("//sofa:compose name=%q does not map to a supported composition pattern (want MergeRegistryCluster, TaskRegistryCluster, ControllerTask, TaskWorkerCluster or an explicit pattern=)", u.Name)
+		names := make([]string, 0, len(composePatternNames))
+		for name := range composePatternNames {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		return "", fmt.Errorf("//sofa:compose name=%q does not map to a supported composition pattern (want %s or an explicit pattern=)", u.Name, strings.Join(names, ", "))
 	}
 	return pattern, nil
 }
 
 // validate enforces the selected pattern's contract.
 func (t *ComposeTopology) validate() error {
-	spec := composePatternSpecs[t.Pattern]
-	if err := t.validateHeader(); err != nil {
+	spec, ok := lookupComposePattern(t.Pattern)
+	if !ok {
+		return fmt.Errorf("//sofa:compose pattern=%q is not registered", t.Pattern)
+	}
+	if err := t.validateHeader(spec); err != nil {
+		return err
+	}
+	if err := t.validateOwnerParams(spec); err != nil {
 		return err
 	}
 	if err := t.validateProjection(spec); err != nil {
@@ -387,7 +757,7 @@ func (t *ComposeTopology) validate() error {
 	return t.validateObligations(spec)
 }
 
-func (t *ComposeTopology) validateHeader() error {
+func (t *ComposeTopology) validateHeader(spec ComposePatternSpec) error {
 	if t.Name == "" {
 		return fmt.Errorf("//sofa:compose is missing the name= field")
 	}
@@ -397,17 +767,64 @@ func (t *ComposeTopology) validateHeader() error {
 	if len(t.Participants) == 0 {
 		return fmt.Errorf("//sofa:compose is missing the specs= field")
 	}
-	if len(t.Participants) != 2 {
-		return fmt.Errorf("pattern %s composes exactly two participant specs, got %d", t.Pattern, len(t.Participants))
+	expected := spec.ParticipantCount
+	if expected <= 0 {
+		expected = 2
+	}
+	if len(t.Participants) != expected {
+		return fmt.Errorf("pattern %s composes exactly %d participant specs, got %d", t.Pattern, expected, len(t.Participants))
 	}
 	return nil
 }
 
-func (t *ComposeTopology) validateProjection(spec composePatternSpec) error {
+// validateOwnerParams enforces the owner-role overrides that are substituted
+// directly into TLA+ identifiers or quoted operator names.
+func (t *ComposeTopology) validateOwnerParams(spec ComposePatternSpec) error {
+	if strings.Contains(spec.Template, "%OWNER_OUTBOX%") && t.OwnerOutbox == "" {
+		return fmt.Errorf("//sofa:compose owner_outbox is required by pattern %s", t.Pattern)
+	}
+	if t.OwnerOutbox != "" {
+		if !tlaIdentifier.MatchString(t.OwnerOutbox) {
+			return fmt.Errorf("//sofa:compose owner_outbox=%q is not a valid TLA+ identifier", t.OwnerOutbox)
+		}
+		if tlaModuleKeywords[t.OwnerOutbox] {
+			return fmt.Errorf("//sofa:compose owner_outbox=%q is a reserved TLA+ keyword", t.OwnerOutbox)
+		}
+		if t.OwnerOutbox == t.Name {
+			return fmt.Errorf("//sofa:compose owner_outbox=%q collides with the module name", t.OwnerOutbox)
+		}
+		if t.OwnerOutbox == spec.RegistryOutbox {
+			return fmt.Errorf("//sofa:compose owner_outbox=%q collides with registry_outbox", t.OwnerOutbox)
+		}
+		if t.ownerOutboxTemplateSymbols(spec)[t.OwnerOutbox] {
+			return fmt.Errorf("//sofa:compose owner_outbox=%q collides with a generated module symbol", t.OwnerOutbox)
+		}
+	}
+	if strings.Contains(spec.Template, "%RESULT_OP%") && t.ResultOp == "" {
+		return fmt.Errorf("//sofa:compose result_op is required by pattern %s", t.Pattern)
+	}
+	if t.ResultOp != "" && !tlaIdentifier.MatchString(t.ResultOp) {
+		return fmt.Errorf("//sofa:compose result_op=%q is not a valid TLA+ identifier", t.ResultOp)
+	}
+	if strings.Contains(spec.Template, "%OWNER_PREFIX%") && t.OwnerPrefix == "" {
+		return fmt.Errorf("//sofa:compose owner_prefix is required by pattern %s", t.Pattern)
+	}
+	if t.OwnerPrefix != "" {
+		if !tlaIdentifier.MatchString(t.OwnerPrefix) {
+			return fmt.Errorf("//sofa:compose owner_prefix=%q is not a valid TLA+ identifier", t.OwnerPrefix)
+		}
+		if tlaModuleKeywords[t.OwnerPrefix] {
+			return fmt.Errorf("//sofa:compose owner_prefix=%q is a reserved TLA+ keyword", t.OwnerPrefix)
+		}
+	}
+	return nil
+}
+
+func (t *ComposeTopology) validateProjection(spec ComposePatternSpec) error {
 	if err := t.validateProjectionSymbols(spec); err != nil {
 		return err
 	}
-	for _, name := range spec.requiredSets {
+	for _, name := range spec.RequiredSets {
 		if _, err := t.modelSet(name); err != nil {
 			return err
 		}
@@ -415,12 +832,12 @@ func (t *ComposeTopology) validateProjection(spec composePatternSpec) error {
 	if err := t.validateExactSets(spec); err != nil {
 		return err
 	}
-	for _, name := range spec.requiredBounds {
+	for _, name := range spec.RequiredBounds {
 		if _, err := t.modelBound(name); err != nil {
 			return err
 		}
 	}
-	if !spec.requiresTickets {
+	if !spec.RequiresTickets {
 		return nil
 	}
 	tickets, err := t.modelSet("Tickets")
@@ -440,9 +857,9 @@ func (t *ComposeTopology) validateProjection(spec composePatternSpec) error {
 // validateExactSets pins patterns whose template hardcodes canonical elements
 // to the exact declared finite-set values, order-insensitively. Other patterns
 // leave their set projections free within the template's symbolic ranges.
-func (t *ComposeTopology) validateExactSets(spec composePatternSpec) error {
-	names := make([]string, 0, len(spec.exactSets))
-	for name := range spec.exactSets {
+func (t *ComposeTopology) validateExactSets(spec ComposePatternSpec) error {
+	names := make([]string, 0, len(spec.ExactSets))
+	for name := range spec.ExactSets {
 		names = append(names, name)
 	}
 	sort.Strings(names)
@@ -451,7 +868,7 @@ func (t *ComposeTopology) validateExactSets(spec composePatternSpec) error {
 		if err != nil {
 			return err
 		}
-		want := spec.exactSets[name]
+		want := spec.ExactSets[name]
 		if !sameStringMembers(set.Values, want) {
 			return fmt.Errorf("//tla:model_set %s for pattern %s must declare exactly {%s}, got {%s}",
 				name, t.Pattern, strings.Join(want, ", "), strings.Join(set.Values, ", "))
@@ -481,8 +898,8 @@ func sameStringMembers(got, want []string) bool {
 // is not a TLA+ identifier, is declared twice, or shadows a name the selected
 // template already generates. Rendering an `Init == 1` bound next to the
 // generated `Init ==` state predicate would otherwise create a duplicate.
-func (t *ComposeTopology) validateProjectionSymbols(spec composePatternSpec) error {
-	generated := templateSymbols(spec.template)
+func (t *ComposeTopology) validateProjectionSymbols(spec ComposePatternSpec) error {
+	generated := t.resolvedTemplateSymbols(spec)
 	declared := map[string]string{}
 	for _, set := range t.Projection {
 		if err := validateProjectionName("model_set", set.Name, generated, declared); err != nil {
@@ -515,20 +932,24 @@ func validateProjectionName(directive, name string, generated map[string]bool, d
 // Projection names and the logical clock are validated against this set so a
 // directive can never emit a duplicate definition.
 func templateSymbols(template string) map[string]bool {
+	masked := maskTLAComments(template)
 	symbols := map[string]bool{}
-	for _, line := range strings.Split(template, "\n") {
+	for _, line := range strings.Split(masked, "\n") {
 		if match := tlaDefinitionRE.FindStringSubmatch(strings.TrimSpace(line)); match != nil {
 			symbols[match[1]] = true
 		}
 	}
-	if match := tlaVarsTupleRE.FindStringSubmatch(template); match != nil {
+	for _, name := range tlaDeclaredVariables(masked) {
+		symbols[name] = true
+	}
+	if match := tlaVarsTupleRE.FindStringSubmatch(masked); match != nil {
 		for _, name := range strings.Split(match[1], ",") {
 			if name = strings.TrimSpace(name); name != "" && !strings.Contains(name, "%") {
 				symbols[name] = true
 			}
 		}
 	}
-	if match := tlaExtendsRE.FindStringSubmatch(template); match != nil {
+	if match := tlaExtendsRE.FindStringSubmatch(masked); match != nil {
 		for _, name := range strings.Split(match[1], ",") {
 			if name = strings.TrimSpace(name); name != "" {
 				symbols[name] = true
@@ -538,13 +959,167 @@ func templateSymbols(template string) map[string]bool {
 	return symbols
 }
 
-func (t *ComposeTopology) validateClock(spec composePatternSpec) error {
-	switch spec.clockPolicy {
-	case composeClockRequired:
+// tlaDeclaredVariables extracts the names from standard VARIABLE/VARIABLES
+// declarations, including continuation lines. Unresolved placeholders are
+// skipped so the clock's own %CLOCK_NAME% slot is never treated as a symbol.
+func tlaDeclaredVariables(template string) []string {
+	lines := strings.Split(maskTLAComments(template), "\n")
+	var names []string
+	for i := 0; i < len(lines); i++ {
+		rest, ok := tlaVariableDeclRest(lines[i])
+		if !ok {
+			continue
+		}
+		for i+1 < len(lines) && tlaVariableDeclContinues(rest, lines[i+1]) {
+			i++
+			rest += " " + strings.TrimSpace(lines[i])
+		}
+		names = append(names, tlaVariableTokens(rest)...)
+	}
+	return names
+}
+
+func tlaVariableDeclRest(line string) (string, bool) {
+	trimmed := strings.TrimSpace(line)
+	for _, keyword := range []string{"VARIABLES", "VARIABLE"} {
+		if trimmed == keyword {
+			return "", true
+		}
+		if strings.HasPrefix(trimmed, keyword) {
+			rest := trimmed[len(keyword):]
+			if rest != "" && (rest[0] == ' ' || rest[0] == '\t') {
+				return strings.TrimSpace(rest), true
+			}
+		}
+	}
+	return "", false
+}
+
+func tlaVariableDeclContinues(rest, nextLine string) bool {
+	trimmed := strings.TrimSpace(rest)
+	if trimmed != "" && !strings.HasSuffix(trimmed, ",") {
+		return false
+	}
+	return isIndented(nextLine) && strings.TrimSpace(nextLine) != ""
+}
+
+func tlaVariableTokens(rest string) []string {
+	var names []string
+	for _, token := range strings.Split(rest, ",") {
+		token = strings.TrimSpace(token)
+		if token != "" && tlaIdentifier.MatchString(token) && !strings.Contains(token, "%") {
+			names = append(names, token)
+		}
+	}
+	return names
+}
+
+// maskTLAComments blanks TLA+ block and line comments while preserving line
+// breaks and quoted strings, so declaration scanning sees only active text.
+func maskTLAComments(src string) string {
+	out := []byte(src)
+	for i := 0; i < len(src); {
+		switch {
+		case src[i] == '"':
+			i = skipTLAString(src, i)
+		case i+1 < len(src) && src[i] == '\\' && src[i+1] == '*':
+			i = maskTLALineComment(src, out, i)
+		case i+1 < len(src) && src[i] == '(' && src[i+1] == '*':
+			i = maskTLABlockComment(src, out, i)
+		default:
+			i++
+		}
+	}
+	return string(out)
+}
+
+func skipTLAString(src string, start int) int {
+	i := start + 1
+	for i < len(src) {
+		if src[i] == '\\' && i+1 < len(src) {
+			i += 2
+			continue
+		}
+		if src[i] == '"' {
+			return i + 1
+		}
+		i++
+	}
+	return i
+}
+
+func maskTLALineComment(src string, out []byte, start int) int {
+	i := start
+	for i < len(src) && src[i] != '\n' {
+		out[i] = ' '
+		i++
+	}
+	return i
+}
+
+func maskTLABlockComment(src string, out []byte, start int) int {
+	depth := 0
+	i := start
+	for i < len(src) {
+		if i+1 < len(src) && src[i] == '(' && src[i+1] == '*' {
+			depth++
+			out[i], out[i+1] = ' ', ' '
+			i += 2
+			continue
+		}
+		if i+1 < len(src) && src[i] == '*' && src[i+1] == ')' {
+			depth--
+			out[i], out[i+1] = ' ', ' '
+			i += 2
+			if depth == 0 {
+				return i
+			}
+			continue
+		}
+		if src[i] != '\n' {
+			out[i] = ' '
+		}
+		i++
+	}
+	return i
+}
+
+func isIndented(line string) bool {
+	return len(line) > 0 && (line[0] == ' ' || line[0] == '\t')
+}
+
+// ownerOutboxTemplateSymbols extracts template symbols with the owner outbox
+// slot replaced by an unresolvable marker, so an override can be compared
+// against every other generated symbol without colliding with itself.
+func (t *ComposeTopology) ownerOutboxTemplateSymbols(spec ComposePatternSpec) map[string]bool {
+	const outboxMarker = "%OWNER_OUTBOX_SYMBOL%"
+	resolved := strings.NewReplacer(
+		"%OWNER_OUTBOX%", outboxMarker,
+		"%REGISTRY_OUTBOX%", spec.RegistryOutbox,
+		"%OWNER_PREFIX%", t.OwnerPrefix,
+	).Replace(spec.Template)
+	return templateSymbols(resolved)
+}
+
+// resolvedTemplateSymbols substitutes the identifier-valued owner placeholders
+// before extracting symbols, so a projection or clock directive cannot shadow a
+// resolved state variable or action name.
+func (t *ComposeTopology) resolvedTemplateSymbols(spec ComposePatternSpec) map[string]bool {
+	resolved := strings.NewReplacer(
+		"%OWNER_OUTBOX%", t.OwnerOutbox,
+		"%REGISTRY_OUTBOX%", spec.RegistryOutbox,
+		"%OWNER_PREFIX%", t.OwnerPrefix,
+	).Replace(spec.Template)
+	return templateSymbols(resolved)
+}
+
+func (t *ComposeTopology) validateClock(spec ComposePatternSpec) error {
+	switch spec.ClockPolicy {
+	case ComposeClockRequired:
 		if t.Clock == nil {
 			return fmt.Errorf("pattern %s requires //tla:logical_clock", t.Pattern)
 		}
-	case composeClockForbidden:
+	case ComposeClockForbidden:
 		if t.Clock != nil {
 			return fmt.Errorf("pattern %s does not model a logical clock", t.Pattern)
 		}
@@ -563,7 +1138,7 @@ func (t *ComposeTopology) validateClock(spec composePatternSpec) error {
 	if tlaModuleKeywords[name] {
 		return fmt.Errorf("//tla:logical_clock name=%q is a reserved TLA+ keyword", name)
 	}
-	if composeClockReserved[name] || templateSymbols(spec.template)[name] {
+	if composeClockReserved[name] || t.resolvedTemplateSymbols(spec)[name] {
 		return fmt.Errorf("//tla:logical_clock name=%q collides with a generated variable or operator", name)
 	}
 	if name == t.Name {
@@ -601,7 +1176,7 @@ func (t *ComposeTopology) clockLimit() (int, error) {
 	return limit, nil
 }
 
-func (t *ComposeTopology) validateWires(spec composePatternSpec) error {
+func (t *ComposeTopology) validateWires(spec ComposePatternSpec) error {
 	wired := map[string]bool{}
 	for _, wire := range t.Wires {
 		if wired[wire.Op] {
@@ -609,22 +1184,9 @@ func (t *ComposeTopology) validateWires(spec composePatternSpec) error {
 		}
 		wired[wire.Op] = true
 	}
-	for _, op := range spec.requiredOps {
+	for _, op := range spec.RequiredOps {
 		if !wired[op] {
 			return fmt.Errorf("actorspec.WireRPC is missing the %s edge", op)
-		}
-		required := spec.requiredReplies[op]
-		if len(required) == 0 {
-			continue
-		}
-		declared := t.ReplyDomains[op]
-		if len(declared) == 0 {
-			return fmt.Errorf("//tla:wire_reply is missing the %s reply domain", op)
-		}
-		for _, outcome := range required {
-			if !containsString(declared, outcome) {
-				return fmt.Errorf("//tla:wire_reply %s does not declare the %q reply the cluster model handles", op, outcome)
-			}
 		}
 	}
 	wiredOps := make([]string, 0, len(wired))
@@ -633,29 +1195,50 @@ func (t *ComposeTopology) validateWires(spec composePatternSpec) error {
 	}
 	sort.Strings(wiredOps)
 	for _, op := range wiredOps {
-		if !containsString(spec.allowedOps, op) {
+		if err := t.validateReplyDomain(op, spec.RequiredReplies[op]); err != nil {
+			return err
+		}
+		if !containsString(spec.AllowedOps, op) {
 			return fmt.Errorf("actorspec.WireRPC declares the %s edge, which the cluster model does not describe", op)
 		}
 	}
 	for _, wire := range t.Wires {
-		want, ok := spec.requiredDirections[wire.Op]
+		want, ok := spec.RequiredDirections[wire.Op]
 		if !ok {
 			return fmt.Errorf("actorspec.WireRPC %s has no declared participant direction", wire.Op)
 		}
+		want.From = t.resolveRole(want.From)
+		want.To = t.resolveRole(want.To)
 		if wire.CallerParticipant != want.From || wire.CalleeParticipant != want.To {
 			return fmt.Errorf("actorspec.WireRPC %s must run %s -> %s, got %s -> %s",
 				wire.Op, want.From, want.To, wire.CallerParticipant, wire.CalleeParticipant)
 		}
-		if wire.AllowTransientError != spec.transientPolicy[wire.Op] {
+		if wire.AllowTransientError != spec.TransientPolicy[wire.Op] {
 			return fmt.Errorf("actorspec.WireRPC %s has the wrong transient-error policy: got %t, want %t",
-				wire.Op, wire.AllowTransientError, spec.transientPolicy[wire.Op])
+				wire.Op, wire.AllowTransientError, spec.TransientPolicy[wire.Op])
 		}
 	}
 	return nil
 }
 
-func (t *ComposeTopology) validateOutboxes(spec composePatternSpec) error {
-	if spec.requiredOutbox == nil {
+func (t *ComposeTopology) validateReplyDomain(op string, required []string) error {
+	if len(required) == 0 {
+		return nil
+	}
+	declared := t.ReplyDomains[op]
+	if len(declared) == 0 {
+		return fmt.Errorf("//tla:wire_reply is missing the %s reply domain", op)
+	}
+	for _, outcome := range required {
+		if !containsString(declared, outcome) {
+			return fmt.Errorf("//tla:wire_reply %s does not declare the %q reply the cluster model handles", op, outcome)
+		}
+	}
+	return nil
+}
+
+func (t *ComposeTopology) validateOutboxes(spec ComposePatternSpec) error {
+	if spec.RequiredOutbox == nil {
 		if len(t.Outboxes) != 0 {
 			return fmt.Errorf("the %s cluster model has no consuming outbox, got %d", t.Pattern, len(t.Outboxes))
 		}
@@ -667,8 +1250,10 @@ func (t *ComposeTopology) validateOutboxes(spec composePatternSpec) error {
 	if len(t.Outboxes) > 1 {
 		return fmt.Errorf("the cluster model describes exactly one consuming outbox, got %d", len(t.Outboxes))
 	}
-	want, got := *spec.requiredOutbox, t.Outboxes[0]
-	if !spec.exactOutbox {
+	want, got := *spec.RequiredOutbox, t.Outboxes[0]
+	want.From = t.resolveRole(want.From)
+	want.To = t.resolveRole(want.To)
+	if !spec.ExactOutbox {
 		if got.Boundary != want.Boundary || got.Handler != want.Handler {
 			return fmt.Errorf("actorspec.WireOutbox must route %s to %s, got {%s, %s}", want.Boundary, want.Handler, got.Boundary, got.Handler)
 		}
@@ -681,8 +1266,8 @@ func (t *ComposeTopology) validateOutboxes(spec composePatternSpec) error {
 	return nil
 }
 
-func (t *ComposeTopology) validateTicketClaims(spec composePatternSpec) error {
-	if !spec.requiresTicketSet {
+func (t *ComposeTopology) validateTicketClaims(spec ComposePatternSpec) error {
+	if !spec.RequiresTicketSet {
 		return nil
 	}
 	tickets, err := t.modelSet("Tickets")
@@ -721,7 +1306,7 @@ func (t *ComposeTopology) validateTicketClaims(spec composePatternSpec) error {
 // define or that cannot serve in its requested role. Pattern defaults are
 // always retained by mergeObligations, so a custom directive can add checks but
 // never silently drop the blueprint's checks.
-func (t *ComposeTopology) validateObligations(spec composePatternSpec) error {
+func (t *ComposeTopology) validateObligations(spec ComposePatternSpec) error {
 	module := t.renderModule(spec)
 	if err := t.validateObligationNames(module, t.Invariants, "invariant"); err != nil {
 		return err
@@ -876,7 +1461,7 @@ func tlaBooleanBody(body string) bool {
 
 // replacer renders every placeholder the selected template uses. Keys are
 // sorted so the replacement is deterministic.
-func (t *ComposeTopology) replacer(spec composePatternSpec) []string {
+func (t *ComposeTopology) replacer(spec ComposePatternSpec) []string {
 	replacements := map[string]string{
 		"%MODULE%":          t.Name,
 		"%DIRECTIVES%":      t.directiveDefinitions(),
@@ -885,10 +1470,12 @@ func (t *ComposeTopology) replacer(spec composePatternSpec) []string {
 		"%TICKET_CLAIM%":    t.ticketClaimCases(),
 		"%INIT_QUEUE%":      t.initQueue(),
 		"%REPLY_DOMAINS%":   t.replyDomainComment(),
-		"%OWNER_OUTBOX%":    spec.ownerOutbox,
-		"%REGISTRY_OUTBOX%": spec.registryOutbox,
-		"%RESULT_OP%":       spec.resultOp,
-		"%NOTICE_OP%":       spec.noticeOp,
+		"%OWNER_ACTOR%":     t.Owner,
+		"%OWNER_PREFIX%":    t.OwnerPrefix,
+		"%OWNER_OUTBOX%":    t.OwnerOutbox,
+		"%REGISTRY_OUTBOX%": spec.RegistryOutbox,
+		"%RESULT_OP%":       t.ResultOp,
+		"%NOTICE_OP%":       spec.NoticeOp,
 		"%CLOCK_NAME%":      t.clockName(),
 		"%CLOCK_MAX%":       t.clockMax(),
 	}
