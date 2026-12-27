@@ -134,8 +134,6 @@ func requireSandboxRequest288a(t *testing.T, ctx context.Context, srv *sandboxRu
 func checkSandboxRPC288a[R any](t *testing.T, ctx context.Context, srv *sandboxRuntime288a, wantReq proto.Message, want R, call func() (R, error)) {
 	t.Helper()
 	got, err := call()
-	// PENDING_IMPL: verify both sides of the protobuf round trip.
-	pending288a(t, got, err)
 	require.NoError(t, err)
 	require.Equal(t, want, got)
 	requireSandboxRequest288a(t, ctx, srv, wantReq)
@@ -150,10 +148,6 @@ func TestSandboxRPCsRoundTrip(t *testing.T) {
 	t.Run("CreateSandbox", func(t *testing.T) {
 		require.True(t, rt.capabilities.GetSandboxes().GetAvailable(), "Describe must advertise Sandbox support")
 		advertisedMgr := rt.Sandboxes()
-		if advertisedMgr == nil {
-			// PENDING_IMPL: the available capability must return an operational manager.
-			pending288a(t, advertisedMgr)
-		}
 		require.NotNil(t, advertisedMgr)
 		req := sofaexecutor.SandboxCreateRequest{Runtime: "katacontainer", Driver: "nerdctl", Network: "bridge", DockerNesting: true,
 			Resources: sofaexecutor.SandboxResources{MilliCPU: 1500, MemoryBytes: 1 << 32, Devices: []string{"vendor.test/device=one"}},
@@ -186,8 +180,6 @@ func TestSandboxRPCsRoundTrip(t *testing.T) {
 			chunks = append(chunks, chunk)
 			return nil
 		})
-		// PENDING_IMPL: nonterminal chunks reach the callback; terminal status is returned separately.
-		pending288a(t, got, err)
 		require.NoError(t, err)
 		require.Equal(t, sofaexecutor.ExecStreamResult{ExitCode: 17, ErrorMessage: "command failed"}, got)
 		require.Equal(t, []sofaexecutor.ExecStreamChunk{{Stream: "stdout", Data: []byte("out")}, {Stream: "stderr", Data: []byte("err")}}, chunks)
@@ -243,8 +235,6 @@ func TestSandboxExecStreamAdversarial(t *testing.T) {
 			chunks = append(chunks, chunk)
 			return stop
 		})
-		// PENDING_IMPL: preserve the exact callback error and cancel only the stream.
-		pending288a(t, err)
 		require.Same(t, stop, err, "return the original callback error")
 		require.Equal(t, []sofaexecutor.ExecStreamChunk{{Stream: "stdout", Data: []byte("out")}}, chunks)
 		requireSandboxRequest288a(t, ctx, srv, &nibexecutorv1.ExecStreamRequest{ContainerId: "callback-stop"})
@@ -258,16 +248,12 @@ func TestSandboxExecStreamAdversarial(t *testing.T) {
 	})
 	t.Run("nil callback", func(t *testing.T) {
 		got, err := mgr.ExecStream(ctx, sofaexecutor.ExecStreamRequest{ContainerID: "container-1"}, nil)
-		// PENDING_IMPL: consume through terminal even when no callback is installed.
-		pending288a(t, got, err)
 		require.NoError(t, err)
 		require.Equal(t, sofaexecutor.ExecStreamResult{ExitCode: 17, ErrorMessage: "command failed"}, got)
 		requireSandboxRequest288a(t, ctx, srv, &nibexecutorv1.ExecStreamRequest{ContainerId: "container-1"})
 	})
 	t.Run("premature EOF", func(t *testing.T) {
 		got, err := mgr.ExecStream(ctx, sofaexecutor.ExecStreamRequest{ContainerID: "truncated"}, nil)
-		// PENDING_IMPL: a successful gRPC close without a terminal frame is not command success.
-		pending288a(t, got, err)
 		require.ErrorContains(t, err, "exec stream closed without terminal chunk", "result = %+v", got)
 		requireSandboxRequest288a(t, ctx, srv, &nibexecutorv1.ExecStreamRequest{ContainerId: "truncated"})
 	})
@@ -279,10 +265,6 @@ func awaitSandboxSignal288a[T any](t *testing.T, ctx context.Context, signal <-c
 	select {
 	case got = <-signal:
 	case err := <-earlyResult:
-		if status.Code(err) == codes.Unimplemented {
-			// PENDING_IMPL: the compile-only stub returns before reaching the host.
-			pending288a(t, err)
-		}
 		t.Fatalf(`Sandbox RPC returned before %s: %v`, waitingFor, err)
 	case <-ctx.Done():
 		t.Fatalf(`timed out waiting for %s: %v`, waitingFor, ctx.Err())
@@ -343,8 +325,6 @@ func TestSandboxRPCCallerCancellation(t *testing.T) {
 			cancelCaller()
 			remoteErr := awaitSandboxSignal288a(t, waitCtx, srv.rpcCanceled, nil, "host cancellation")
 			clientErr := awaitSandboxSignal288a(t, waitCtx, result, nil, "the client RPC to return")
-			// PENDING_IMPL: cancellation reaches the host and is mapped back to context.Canceled.
-			pending288a(t, remoteErr, clientErr)
 			require.ErrorIs(t, remoteErr, context.Canceled)
 			require.ErrorIs(t, clientErr, context.Canceled)
 		})
@@ -374,8 +354,6 @@ func TestSandboxRPCErrorMapping(t *testing.T) {
 			id := tc.code.String()
 			_, unaryErr := mgr.RemoveContainer(ctx, id)
 			_, streamErr := mgr.ExecStream(ctx, sofaexecutor.ExecStreamRequest{ContainerID: id}, nil)
-			// PENDING_IMPL: preserve errors.Is and status text across both unary and streaming RPCs.
-			pending288a(t, unaryErr, streamErr)
 			require.ErrorIs(t, unaryErr, tc.want)
 			require.ErrorContains(t, unaryErr, "runtime refused operation")
 			require.ErrorIs(t, streamErr, tc.want)
@@ -395,8 +373,6 @@ func TestGRPCRuntimeSandboxCapabilities(t *testing.T) {
 		advertised := rt.capabilities.GetSandboxes()
 		require.True(t, advertised.GetAvailable(), "Describe must have advertised Sandboxes")
 		mgr := rt.Sandboxes()
-		// PENDING_IMPL: Sandboxes assembles a live adapter and capabilities do not alias it.
-		pending288a(t, mgr)
 		require.IsType(t, &grpcSandboxManager{}, mgr)
 		require.NotNil(t, mgr)
 		want := sofaexecutor.SandboxCapabilities{Endpoint: "unix:///runtime.sock", ScratchDir: "/scratch",
@@ -421,8 +397,6 @@ func TestGRPCRuntimeSandboxCapabilities(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := tc.runtime.Sandboxes()
-			// PENDING_IMPL: only the combination of a live client and available Sandboxes enables the SPI.
-			pending288a(t, got)
 			require.True(t, got == nil, "expected nil interface; got %T", got)
 		})
 	}

@@ -764,20 +764,12 @@ func TestGRPCRuntimePrepareHostHelper(t *testing.T) {
 	assert.Contains(t, err.Error(), "secret missing")
 }
 
-func pending288a(t *testing.T, observed ...any) {
-	t.Helper()
-	t.Log("observed before implementation:", observed)
-	t.Skip("pending implementation in next worker")
-}
-
 func TestExecutorServerHandshakeV2(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	client := executorClient288a(t, newExecutorServer(nil))
 	v2, v2Err := client.Handshake(ctx, &nibexecutorv1.HandshakeRequest{ProtocolVersion: 2})
 	_, v1Err := client.Handshake(ctx, &nibexecutorv1.HandshakeRequest{ProtocolVersion: 1})
-	// PENDING_IMPL: negotiate v2 exclusively.
-	pending288a(t, v2, v2Err, v1Err)
 	require.Equal(t, uint32(2), protocolVersion)
 	require.NoError(t, v2Err)
 	require.Equal(t, uint32(2), v2.GetProtocolVersion())
@@ -852,8 +844,6 @@ func TestExecutorServerInteractStreamsEvents(t *testing.T) {
 	stream, err := client.Interact(ctx, interactRequest288a())
 	require.NoError(t, err)
 	delta, err := stream.Recv()
-	// PENDING_IMPL: forward request fields and both frames on the wire.
-	pending288a(t, delta, err)
 	require.NoError(t, err)
 	require.True(t, proto.Equal(&nibexecutorv1.InteractEvent{InteractionId: "ask-1", EventType: "delta", PayloadJson: []byte(`{"text":"café"}`)}, delta), "delta = %v", delta)
 	terminal, err := stream.Recv()
@@ -906,8 +896,6 @@ func TestExecutorServerInteractAdversarial(t *testing.T) {
 			require.NoError(t, err)
 			_, err = stream.Recv()
 			require.Zero(t, calls.Load(), "rejected input reached the executor")
-			// PENDING_IMPL: validate identity and method before dispatch.
-			pending288a(t, err)
 			require.Equal(t, tc.code, status.Code(err), "%v", err)
 		})
 	}
@@ -917,8 +905,6 @@ func TestExecutorServerInteractAdversarial(t *testing.T) {
 		require.NoError(t, err)
 		_, err = stream.Recv()
 		require.Zero(t, calls.Load(), "canceled execution received an interaction")
-		// PENDING_IMPL: a canceled execution is ineligible before Execute returns.
-		pending288a(t, err)
 		require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
 	})
 }
@@ -930,8 +916,6 @@ func TestExecutorServerInteractRejectsMerge(t *testing.T) {
 	stream, err := client.Interact(ctx, interactRequest288a())
 	require.NoError(t, err)
 	_, err = stream.Recv()
-	// PENDING_IMPL: reject an active executor without the optional SPI.
-	pending288a(t, err)
 	require.Equal(t, codes.Unimplemented, status.Code(err), "%v", err)
 }
 
@@ -959,8 +943,6 @@ func TestExecutorServerCancelStopsInFlightInteract(t *testing.T) {
 	require.NoError(t, err)
 	first, firstErr := stream.Recv() // The frame proves Interact entered before Cancel.
 	cancelActive288a(t, ctx, client)
-	// PENDING_IMPL: Cancel propagates while Execute and the caller context are still live.
-	pending288a(t, first, firstErr)
 	require.NoError(t, firstErr)
 	require.Equal(t, "delta", first.GetEventType())
 	_, err = stream.Recv()
@@ -989,8 +971,6 @@ func TestRuntimeExecutorHandlersInjectActiveSidecarOpener(t *testing.T) {
 	}
 	require.NoError(t, err)
 	require.NotNil(t, handlers[runner.SofaWorkerExecutorName])
-	// PENDING_IMPL: inspect the worker instance bound by the production factory.
-	pending288a(t, len(executors))
 	worker, ok := executors[runner.SofaWorkerExecutorName].(*runner.SofaWorkerExecutor)
 	require.True(t, ok, "worker executor = %T", executors[runner.SofaWorkerExecutorName])
 	require.NotNil(t, worker)
@@ -1032,8 +1012,6 @@ func TestExecutorServerInteractErrorMapping(t *testing.T) {
 			stream, err := client.Interact(ctx, req)
 			require.NoError(t, err)
 			_, err = stream.Recv()
-			// PENDING_IMPL: errors map to their contract statuses; existing statuses are preserved.
-			pending288a(t, err)
 			require.Equal(t, tc.code, status.Code(err), "%v", err)
 			if want, ok := status.FromError(tc.err); ok {
 				require.Equal(t, want.Message(), status.Convert(err).Message())
@@ -1073,8 +1051,6 @@ func TestExecutorServerInteractCopiesPayloadAndPropagatesSendError(t *testing.T)
 		}
 		return nil
 	}})
-	// PENDING_IMPL: preserve the status from Send and isolate the previously forwarded buffer.
-	pending288a(t, err)
 	require.True(t, proto.Equal(status.Convert(blocked).Proto(), status.Convert(err).Proto()), "send error = %v", err)
 	require.Len(t, sent, 2)
 	require.Equal(t, []byte(`{"value":1}`), sent[0].GetPayloadJson())
@@ -1105,8 +1081,6 @@ func TestExecutorServerInteractSerializesConcurrentEmits(t *testing.T) {
 	stream, err := client.Interact(ctx, interactRequest288a())
 	require.NoError(t, err)
 	first, err := stream.Recv()
-	// PENDING_IMPL: concurrent callbacks must send each distinct frame once without a transport race.
-	pending288a(t, first, err)
 	require.NoError(t, err)
 	got := []string{first.GetInteractionId()}
 	for range len(ids) - 1 {

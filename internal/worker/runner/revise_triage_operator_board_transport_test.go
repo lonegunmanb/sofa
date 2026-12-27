@@ -14,8 +14,8 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/session"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	nibexecutorv1 "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1"
 	nibworker "github.com/lonegunmanb/sofa/nib/worker/executor"
-	nibexecutorv1 "github.com/lonegunmanb/sofa/pkg/nibexecutor/v1"
 )
 
 type grpcOperatorBoardRuntimeServer struct {
