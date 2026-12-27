@@ -143,3 +143,22 @@ const (
 	SweepApplied SweepVerdict = "applied"
 	SweepIdle    SweepVerdict = "idle"
 )
+
+// DepsSatisfiedVerdict reports whether a dependency release was applied.
+type DepsSatisfiedVerdict string
+
+const (
+	DepsSatisfiedReleased    DepsSatisfiedVerdict = "released"
+	DepsSatisfiedAlreadyPast DepsSatisfiedVerdict = "already_past"
+	DepsSatisfiedRejected    DepsSatisfiedVerdict = "rejected"
+)
+
+// DepsFailedVerdict reports how an upstream failure was handled.
+type DepsFailedVerdict string
+
+const (
+	DepsFailedCanceled  DepsFailedVerdict = "canceled"
+	DepsFailedFailed    DepsFailedVerdict = "failed"
+	DepsFailedDuplicate DepsFailedVerdict = "duplicate"
+	DepsFailedRejected  DepsFailedVerdict = "rejected"
+)

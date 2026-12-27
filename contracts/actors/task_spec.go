@@ -3,7 +3,7 @@
 // nib/actor/gen/task and the TLA+ TaskActor model.
 //
 // The generated TaskActor owns the distributed protocol surface: the
-// (Generation, Attempt, LeaseID, CheckpointSeq) fence, the eleven-state task
+// (Generation, Attempt, LeaseID, CheckpointSeq) fence, the twelve-state task
 // lifecycle, the (ControlVersion, DecisionID) two-key resume handshake, the
 // terminal ArtifactPin/TerminalReceipt adoption protocol and the durable
 // PendingReleases obligation. The rich transitions live in
@@ -27,10 +27,31 @@ import (
 type SubmitOutcome string
 
 const (
-	SubmitAccepted          SubmitOutcome = "accepted"
-	SubmitAcceptedNoRequeue SubmitOutcome = "accepted_no_requeue"
-	SubmitDuplicate         SubmitOutcome = "duplicate"
-	SubmitRejected          SubmitOutcome = "rejected"
+	SubmitAccepted                     SubmitOutcome = "accepted"
+	SubmitAcceptedNoRequeue            SubmitOutcome = "accepted_no_requeue"
+	SubmitAcceptedWaitingDeps          SubmitOutcome = "accepted_waiting_deps"
+	SubmitAcceptedWaitingDepsNoRequeue SubmitOutcome = "accepted_waiting_deps_no_requeue"
+	SubmitDuplicate                    SubmitOutcome = "duplicate"
+	SubmitRejected                     SubmitOutcome = "rejected"
+)
+
+// DepsSatisfiedOutcome is the total dependency-release verdict.
+type DepsSatisfiedOutcome string
+
+const (
+	DepsSatisfiedReleased    DepsSatisfiedOutcome = "released"
+	DepsSatisfiedAlreadyPast DepsSatisfiedOutcome = "already_past"
+	DepsSatisfiedRejected    DepsSatisfiedOutcome = "rejected"
+)
+
+// DepsFailedOutcome is the total upstream-failure verdict.
+type DepsFailedOutcome string
+
+const (
+	DepsFailedCanceled  DepsFailedOutcome = "canceled"
+	DepsFailedFailed    DepsFailedOutcome = "failed"
+	DepsFailedDuplicate DepsFailedOutcome = "duplicate"
+	DepsFailedRejected  DepsFailedOutcome = "rejected"
 )
 
 // CheckpointOutcome is the total checkpoint fence verdict.
@@ -180,7 +201,8 @@ const (
 // TaskCtrl is the finite control projection. It keeps only the shape TLC can
 // exhaust; the rich receipt, tombstone and release records stay in TaskDomain.
 type TaskCtrl struct {
-	Status                   string   `tla:"kind=Scalar, values={QUEUED,CLAIMING,LAUNCHING,RUNNING,WAITING_HUMAN,DECISION_ANSWERED,PAUSING,PAUSED,SUCCEEDED,FAILED,CANCELED}, desc=Closed task lifecycle" json:"status,omitempty"`
+	Status                   string   `tla:"kind=Scalar, values={QUEUED,WAITING_DEPS,CLAIMING,LAUNCHING,RUNNING,WAITING_HUMAN,DECISION_ANSWERED,PAUSING,PAUSED,SUCCEEDED,FAILED,CANCELED}, desc=Closed task lifecycle" json:"status,omitempty"`
+	DepsPending              bool     `tla:"kind=Scalar, desc=Whether the task is waiting for upstream dependencies" json:"deps_pending,omitempty"`
 	Attempt                  uint64   `tla:"kind=Scalar, desc=Monotonic attempt generation" json:"attempt,omitempty"`
 	LeaseHeld                bool     `tla:"kind=Scalar, desc=Whether the active attempt holds a lease" json:"lease_held,omitempty"`
 	ClaimPending             bool     `tla:"kind=Scalar, desc=Whether a queued registry claim awaits a lease grant" json:"claim_pending,omitempty"`
@@ -221,6 +243,8 @@ type TaskDomain interface {
 	AckTaskTerminal(req *tasktypes.AckTaskTerminalReq) TaskAckOutcome
 	ConfirmRelease(req *tasktypes.ConfirmReleaseReq) TaskReleaseOutcome
 	RetryQueues(req *tasktypes.RetryQueuesReq) TaskSweepOutcome
+	DependenciesSatisfied(req *tasktypes.DependenciesSatisfiedReq) DepsSatisfiedOutcome
+	DependencyFailed(req *tasktypes.DependencyFailedReq) DepsFailedOutcome
 	ProjectTask(req *tasktypes.GetTaskReq) *tasktypes.GetTaskResp
 }
 
@@ -232,6 +256,7 @@ func OnSubmitTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktyp
 	switch outcome {
 	case SubmitAccepted:
 		ctrl.Status = "QUEUED"
+		ctrl.DepsPending = false
 		ctrl.Attempt = 0
 		ctrl.LeaseHeld = false
 		ctrl.ClaimPending = false
@@ -252,6 +277,49 @@ func OnSubmitTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktyp
 		actorspec.SetDel(&ctrl.PendingReleases, "l2")
 	case SubmitAcceptedNoRequeue:
 		ctrl.Status = "QUEUED"
+		ctrl.DepsPending = false
+		ctrl.Attempt = 0
+		ctrl.LeaseHeld = false
+		ctrl.ClaimPending = false
+		ctrl.CheckpointSeq = 0
+		ctrl.ControlVersion = 0
+		ctrl.DecisionID = "none"
+		ctrl.DecisionPresent = false
+		ctrl.DecisionAnswered = false
+		ctrl.TerminalStatus = "none"
+		ctrl.TerminalAcked = false
+		ctrl.ArtifactPinned = false
+		ctrl.RequeueAfterRelease = false
+		ctrl.WaitForHumanAfterRelease = false
+		ctrl.RequeueOnWorkerLoss = false
+		ctrl.AttemptStarted = false
+		ctrl.Ready = false
+		actorspec.SetDel(&ctrl.PendingReleases, "l1")
+		actorspec.SetDel(&ctrl.PendingReleases, "l2")
+	case SubmitAcceptedWaitingDeps:
+		ctrl.Status = "WAITING_DEPS"
+		ctrl.DepsPending = true
+		ctrl.Attempt = 0
+		ctrl.LeaseHeld = false
+		ctrl.ClaimPending = false
+		ctrl.CheckpointSeq = 0
+		ctrl.ControlVersion = 0
+		ctrl.DecisionID = "none"
+		ctrl.DecisionPresent = false
+		ctrl.DecisionAnswered = false
+		ctrl.TerminalStatus = "none"
+		ctrl.TerminalAcked = false
+		ctrl.ArtifactPinned = false
+		ctrl.RequeueAfterRelease = false
+		ctrl.WaitForHumanAfterRelease = false
+		ctrl.RequeueOnWorkerLoss = true
+		ctrl.AttemptStarted = false
+		ctrl.Ready = false
+		actorspec.SetDel(&ctrl.PendingReleases, "l1")
+		actorspec.SetDel(&ctrl.PendingReleases, "l2")
+	case SubmitAcceptedWaitingDepsNoRequeue:
+		ctrl.Status = "WAITING_DEPS"
+		ctrl.DepsPending = true
 		ctrl.Attempt = 0
 		ctrl.LeaseHeld = false
 		ctrl.ClaimPending = false
@@ -284,7 +352,7 @@ func OnCheckpoint(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktyp
 	switch outcome {
 	case CheckpointAccepted:
 		if ctrl.TerminalStatus == "none" && ctrl.LeaseHeld && ctrl.Status != "PAUSING" && ctrl.Status != "PAUSED" &&
-			ctrl.Status != "WAITING_HUMAN" && ctrl.Status != "DECISION_ANSWERED" {
+			ctrl.Status != "WAITING_HUMAN" && ctrl.Status != "DECISION_ANSWERED" && ctrl.Status != "WAITING_DEPS" {
 			ctrl.Status = "RUNNING"
 			ctrl.LeaseHeld = true
 			ctrl.CheckpointSeq = ctrl.CheckpointSeq + 1
@@ -438,7 +506,7 @@ func OnCompleteTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *taskt
 	outcome := actorspec.Eval[CompleteOutcome](dom.CompleteTask(req))
 	switch outcome {
 	case CompleteAccepted:
-		if ctrl.TerminalStatus == "none" {
+		if ctrl.TerminalStatus == "none" && ctrl.Status != "WAITING_DEPS" {
 			ctrl.Status = "SUCCEEDED"
 			ctrl.TerminalStatus = "SUCCEEDED"
 			ctrl.TerminalAcked = false
@@ -452,13 +520,6 @@ func OnCompleteTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *taskt
 			actorspec.SetAdd(&ctrl.PendingReleases, "l1")
 		}
 	case CompleteDuplicate:
-		ctrl.Status = "SUCCEEDED"
-		ctrl.TerminalStatus = "SUCCEEDED"
-		ctrl.ArtifactPinned = true
-		ctrl.LeaseHeld = false
-		ctrl.ClaimPending = false
-		ctrl.Ready = false
-		ctrl.AttemptStarted = false
 	case CompleteStale:
 	case CompleteRejected:
 	}
@@ -535,7 +596,8 @@ func OnWaitForHuman(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *taskt
 	switch outcome {
 	case WaitHumanAccepted:
 		if ctrl.TerminalStatus == "none" && (ctrl.LeaseHeld || ctrl.ClaimPending) &&
-			ctrl.Status != "PAUSING" && ctrl.Status != "WAITING_HUMAN" && ctrl.Status != "PAUSED" {
+			ctrl.Status != "PAUSING" && ctrl.Status != "WAITING_HUMAN" && ctrl.Status != "PAUSED" &&
+			ctrl.Status != "WAITING_DEPS" {
 			ctrl.Status = "PAUSING"
 			actorspec.SetAdd(&ctrl.PendingReleases, "l1")
 			ctrl.LeaseHeld = false
@@ -564,6 +626,7 @@ func OnWaitHuman(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktype
 		if ctrl.TerminalStatus == "none" &&
 			ctrl.Status != "PAUSED" && ctrl.Status != "DECISION_ANSWERED" &&
 			ctrl.Status != "SUCCEEDED" && ctrl.Status != "FAILED" && ctrl.Status != "CANCELED" &&
+			ctrl.Status != "WAITING_DEPS" &&
 			(ctrl.Status != "PAUSING" || ctrl.WaitForHumanAfterRelease || ctrl.RequeueAfterRelease) &&
 			(ctrl.Status != "WAITING_HUMAN" || !ctrl.DecisionPresent) {
 			if ctrl.LeaseHeld || ctrl.ClaimPending || ctrl.Status == "PAUSING" {
@@ -599,6 +662,7 @@ func OnPauseTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktype
 		if ctrl.TerminalStatus == "none" &&
 			ctrl.Status != "PAUSED" && ctrl.Status != "DECISION_ANSWERED" &&
 			ctrl.Status != "SUCCEEDED" && ctrl.Status != "FAILED" && ctrl.Status != "CANCELED" &&
+			ctrl.Status != "WAITING_DEPS" &&
 			!ctrl.DecisionAnswered {
 			if ctrl.LeaseHeld || ctrl.ClaimPending {
 				ctrl.Status = "PAUSING"
@@ -661,23 +725,9 @@ func OnCancelTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktyp
 			ctrl.DecisionID = "none"
 			ctrl.DecisionPresent = false
 			ctrl.DecisionAnswered = false
+			ctrl.DepsPending = false
 		}
 	case CancelTerminal:
-		ctrl.Status = "CANCELED"
-		ctrl.TerminalStatus = "CANCELED"
-		ctrl.ArtifactPinned = true
-		if ctrl.LeaseHeld || ctrl.ClaimPending {
-			actorspec.SetAdd(&ctrl.PendingReleases, "l1")
-		}
-		ctrl.LeaseHeld = false
-		ctrl.ClaimPending = false
-		ctrl.RequeueAfterRelease = false
-		ctrl.WaitForHumanAfterRelease = false
-		ctrl.Ready = false
-		ctrl.AttemptStarted = false
-		ctrl.DecisionID = "none"
-		ctrl.DecisionPresent = false
-		ctrl.DecisionAnswered = false
 	case CancelRejected:
 	}
 	return actorspec.DomainResp[*tasktypes.CancelTaskResp]()
@@ -794,6 +844,69 @@ func OnRetryQueues(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *taskty
 	return actorspec.DomainResp[*tasktypes.RetryQueuesResp]()
 }
 
+// OnDependenciesSatisfied releases a WAITING_DEPS task into the dispatch queue.
+//
+//sofa:rpc method=DependenciesSatisfied req=*tasktypes.DependenciesSatisfiedReq resp=*tasktypes.DependenciesSatisfiedResp
+func OnDependenciesSatisfied(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktypes.DependenciesSatisfiedReq) *tasktypes.DependenciesSatisfiedResp {
+	outcome := actorspec.Eval[DepsSatisfiedOutcome](dom.DependenciesSatisfied(req))
+	switch outcome {
+	case DepsSatisfiedReleased:
+		if ctrl.Status == "WAITING_DEPS" && ctrl.TerminalStatus == "none" {
+			ctrl.Status = "QUEUED"
+			ctrl.DepsPending = false
+		}
+	case DepsSatisfiedAlreadyPast:
+	case DepsSatisfiedRejected:
+	}
+	return actorspec.DomainResp[*tasktypes.DependenciesSatisfiedResp]()
+}
+
+// OnDependencyFailed settles a WAITING_DEPS task from an upstream failure.
+//
+//sofa:rpc method=DependencyFailed req=*tasktypes.DependencyFailedReq resp=*tasktypes.DependencyFailedResp
+func OnDependencyFailed(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktypes.DependencyFailedReq) *tasktypes.DependencyFailedResp {
+	outcome := actorspec.Eval[DepsFailedOutcome](dom.DependencyFailed(req))
+	switch outcome {
+	case DepsFailedCanceled:
+		if ctrl.Status == "WAITING_DEPS" && ctrl.TerminalStatus == "none" {
+			ctrl.Status = "CANCELED"
+			ctrl.TerminalStatus = "CANCELED"
+			ctrl.TerminalAcked = false
+			ctrl.ArtifactPinned = true
+			ctrl.LeaseHeld = false
+			ctrl.ClaimPending = false
+			ctrl.Ready = false
+			ctrl.AttemptStarted = false
+			ctrl.DepsPending = false
+			ctrl.RequeueAfterRelease = false
+			ctrl.WaitForHumanAfterRelease = false
+			ctrl.DecisionID = "none"
+			ctrl.DecisionPresent = false
+			ctrl.DecisionAnswered = false
+		}
+	case DepsFailedFailed:
+		if ctrl.Status == "WAITING_DEPS" && ctrl.TerminalStatus == "none" {
+			ctrl.Status = "FAILED"
+			ctrl.TerminalStatus = "FAILED"
+			ctrl.TerminalAcked = false
+			ctrl.ArtifactPinned = true
+			ctrl.LeaseHeld = false
+			ctrl.ClaimPending = false
+			ctrl.Ready = false
+			ctrl.AttemptStarted = false
+			ctrl.DepsPending = false
+			ctrl.RequeueAfterRelease = false
+			ctrl.WaitForHumanAfterRelease = false
+			ctrl.DecisionID = "none"
+			ctrl.DecisionPresent = false
+			ctrl.DecisionAnswered = false
+		}
+	case DepsFailedDuplicate:
+	case DepsFailedRejected:
+	}
+	return actorspec.DomainResp[*tasktypes.DependencyFailedResp]()
+}
+
 // Query_GetTask projects the durable task snapshot.
 //
 //sofa:rpc method=GetTask req=*tasktypes.GetTaskReq resp=*tasktypes.GetTaskResp
@@ -809,7 +922,18 @@ func Inv_TerminalZeroLease(ctrl *TaskCtrl) bool {
 // Inv_WaitingZeroLease asserts waiting and paused states hold zero leases.
 func Inv_WaitingZeroLease(ctrl *TaskCtrl) bool {
 	return actorspec.Implies(ctrl.Status == "WAITING_HUMAN" || ctrl.Status == "DECISION_ANSWERED" ||
-		ctrl.Status == "PAUSED", !ctrl.LeaseHeld)
+		ctrl.Status == "PAUSED", !ctrl.LeaseHeld) &&
+		actorspec.Implies(ctrl.Status == "WAITING_DEPS", !ctrl.LeaseHeld && !ctrl.ClaimPending &&
+			actorspec.SetLen(ctrl.PendingReleases) == 0)
+}
+
+// Inv_WaitingDepsClean asserts the dependency-wait witness and zero-lease shape
+// remain locked together across every transition.
+func Inv_WaitingDepsClean(ctrl *TaskCtrl) bool {
+	return ctrl.DepsPending == (ctrl.Status == "WAITING_DEPS") &&
+		actorspec.Implies(ctrl.DepsPending, !ctrl.LeaseHeld && !ctrl.ClaimPending && !ctrl.Ready &&
+			!ctrl.AttemptStarted && ctrl.Attempt == 0 && ctrl.CheckpointSeq == 0 &&
+			ctrl.TerminalStatus == "none" && actorspec.SetLen(ctrl.PendingReleases) == 0)
 }
 
 // Inv_PinnedUntilAck asserts an unacknowledged terminal receipt keeps its pin.

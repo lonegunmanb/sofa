@@ -65,5 +65,6 @@ func requireActiveFence(rec *TaskRecord, generation, attempt uint64, leaseID str
 }
 
 func isWaiting(status model.TaskStatus) bool {
-	return status == model.TaskStatusWaitingHuman || status == model.TaskStatusDecisionAnswered
+	return status == model.TaskStatusWaitingDeps ||
+		status == model.TaskStatusWaitingHuman || status == model.TaskStatusDecisionAnswered
 }

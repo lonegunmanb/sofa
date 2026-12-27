@@ -1302,3 +1302,351 @@ func taskJSON289a(t *testing.T, value any) json.RawMessage {
 	require.NoError(t, err)
 	return data
 }
+
+// These interfaces resolve against the real generated RPCs after regeneration.
+type depsReleaseActor290a interface {
+	DependenciesSatisfied(context.Context, *tasktypes.DependenciesSatisfiedReq) (*tasktypes.DependenciesSatisfiedResp, error)
+}
+
+type depsFailureActor290a interface {
+	DependencyFailed(context.Context, *tasktypes.DependencyFailedReq) (*tasktypes.DependencyFailedResp, error)
+}
+
+func submitWaitingDepsActor290a(t *testing.T, a *gentask.TaskActor) *tasktypes.SubmitTaskResp {
+	t.Helper()
+	req := submitReq(1)
+	req.Spec.DependsOn = []model.TaskDependency{{TaskID: "upstream", Condition: model.DepOnReady}}
+	got, err := a.SubmitTask(t.Context(), req)
+	require.NoError(t, err)
+	require.True(t, got.Accepted, "%+v", got)
+	return got
+}
+
+// Decode only the persisted fields under test so this compiles before actor regeneration.
+type waitingDepsControl290a struct {
+	Status      model.TaskStatus `json:"status"`
+	DepsPending bool             `json:"deps_pending"`
+	LeaseHeld   bool             `json:"lease_held"`
+}
+
+func readWaitingDepsControl290a(t *testing.T, sm *actorrt.MemStateManager) waitingDepsControl290a {
+	t.Helper()
+	var saved struct {
+		Control *waitingDepsControl290a `json:"control"`
+	}
+	require.NoError(t, sm.SimulateDeactivate().Get(t.Context(), actorrt.KeyActorEnvelope, &saved))
+	require.NotNil(t, saved.Control)
+	return *saved.Control
+}
+
+func assertWaitingDepsControl290a(t *testing.T, saved waitingDepsControl290a, status model.TaskStatus) {
+	t.Helper()
+	require.Equal(t, status, saved.Status)
+	require.Equal(t, status == model.TaskStatusWaitingDeps, saved.DepsPending)
+	require.False(t, saved.LeaseHeld)
+}
+
+func TestTaskActorWaitingDepsControlFalseEncodings(t *testing.T) {
+	for _, tc := range []struct {
+		name, control string
+		status        model.TaskStatus
+	}{
+		{"waiting with omitted lease", `{"status":"WAITING_DEPS","deps_pending":true}`, model.TaskStatusWaitingDeps},
+		{"waiting with explicit zero lease", `{"status":"WAITING_DEPS","deps_pending":true,"lease_held":false}`, model.TaskStatusWaitingDeps},
+		{"released with omitted false fields", `{"status":"QUEUED"}`, model.TaskStatusQueued},
+		{"released with explicit false fields", `{"status":"QUEUED","deps_pending":false,"lease_held":false}`, model.TaskStatusQueued},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sm := actorrt.NewMemStateManager()
+			require.NoError(t, sm.Set(t.Context(), actorrt.KeyActorEnvelope, json.RawMessage(`{"control":`+tc.control+`}`)))
+			require.NoError(t, sm.Save(t.Context()))
+			assertWaitingDepsControl290a(t, readWaitingDepsControl290a(t, sm), tc.status)
+		})
+	}
+}
+
+func TestTaskActorWaitingDepsRelease(t *testing.T) {
+	ctx := t.Context()
+	sm := actorrt.NewMemStateManager()
+	sched := recordingScheduler{sink: &logSink{}}
+	submitted := submitWaitingDepsActor290a(t, newTaskActor(t, sm, sched))
+	before := readWaitingDepsControl290a(t, sm)
+	a := newTaskActor(t, sm, sched)
+	req := &tasktypes.DependenciesSatisfiedReq{TaskID: submitted.TaskID, Generation: submitted.Generation, SatisfiedAt: testNow}
+	rpc, implemented := any(a).(depsReleaseActor290a)
+	var released *tasktypes.DependenciesSatisfiedResp
+	var err error
+	if implemented {
+		released, err = rpc.DependenciesSatisfied(ctx, req)
+	}
+	require.Equal(t, model.TaskStatusWaitingDeps, submitted.Status)
+	assertWaitingDepsControl290a(t, before, model.TaskStatusWaitingDeps)
+	require.True(t, implemented, "regenerate DependenciesSatisfied RPC")
+	require.NoError(t, err)
+	require.NotNil(t, released)
+	require.True(t, released.Accepted)
+	require.False(t, released.AlreadyReleased)
+	require.Equal(t, model.TaskStatusQueued, released.Status)
+
+	restarted := newTaskActor(t, sm, sched)
+	got, err := restarted.GetTask(ctx, &tasktypes.GetTaskReq{TaskID: req.TaskID, Generation: req.Generation})
+	require.NoError(t, err)
+	require.True(t, got.Found)
+	require.Equal(t, model.TaskStatusQueued, got.Status)
+	assertWaitingDepsControl290a(t, readWaitingDepsControl290a(t, sm), model.TaskStatusQueued)
+	bind, err := restarted.BindLease(ctx, &tasktypes.BindLeaseReq{TaskID: req.TaskID, Generation: req.Generation, LeaseID: "lease-290a", LeaseKey: "claim-290a"})
+	require.NoError(t, err)
+	require.True(t, bind.Accepted, "%+v", bind)
+}
+
+func TestTaskActorWaitingDepsFailurePersistsPinAndEvent(t *testing.T) {
+	for _, tc := range []struct {
+		policy model.UpstreamFailurePolicy
+		want   model.TaskStatus
+	}{
+		{model.UpstreamFailCancel, model.TaskStatusCanceled}, {model.UpstreamFailFail, model.TaskStatusFailed},
+	} {
+		t.Run(string(tc.policy), func(t *testing.T) {
+			sm := actorrt.NewMemStateManager()
+			sched := recordingScheduler{sink: &logSink{}}
+			pinner := &recordingPinner{}
+			a := newTaskActorWithPinHooks(t, sm, sched, nil, pinner, nil)
+			submitted := submitWaitingDepsActor290a(t, a)
+			entry := readWaitingDepsControl290a(t, sm)
+			req := &tasktypes.DependencyFailedReq{TaskID: submitted.TaskID, Generation: submitted.Generation, Policy: tc.policy, Reason: "upstream stopped"}
+			rpc, implemented := any(a).(depsFailureActor290a)
+			var result *tasktypes.DependencyFailedResp
+			var err error
+			if implemented {
+				result, err = rpc.DependencyFailed(t.Context(), req)
+			}
+			require.Equal(t, model.TaskStatusWaitingDeps, submitted.Status)
+			assertWaitingDepsControl290a(t, entry, model.TaskStatusWaitingDeps)
+			require.True(t, implemented, "regenerate DependencyFailed RPC")
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.True(t, result.Accepted)
+			require.False(t, result.Duplicate)
+			require.Equal(t, tc.want, result.Status)
+			payload := assertWaitingDepsActorTerminal290a(t, sm, tc.want, model.TerminationReasonDependencyFailed, tc.want == model.TaskStatusCanceled)
+			require.Equal(t, req.TaskID, payload.TaskID)
+			require.Equal(t, req.Generation, payload.Generation)
+			pins, unpins := pinner.snapshot()
+			require.Len(t, pins, 1)
+			require.Equal(t, tasktypes.TerminalPinHolder(req.TaskID), pins[0].Holder)
+			require.Empty(t, unpins)
+
+			restarted := newTaskActorWithPinHooks(t, sm, sched, nil, pinner, nil)
+			got, err := restarted.GetTask(t.Context(), &tasktypes.GetTaskReq{TaskID: req.TaskID, Generation: req.Generation})
+			require.NoError(t, err)
+			require.True(t, got.Found)
+			require.Equal(t, &payload, got.Terminal)
+			before := readTaskEnvelope289a(t, sm)
+			replay, ok := any(restarted).(depsFailureActor290a)
+			require.True(t, ok)
+			duplicate, err := replay.DependencyFailed(t.Context(), req)
+			require.NoError(t, err)
+			require.True(t, duplicate.Accepted && duplicate.Duplicate)
+			require.Equal(t, tc.want, duplicate.Status)
+			require.JSONEq(t, string(before), string(readTaskEnvelope289a(t, sm)))
+		})
+	}
+}
+
+func assertWaitingDepsActorTerminal290a(t *testing.T, sm *actorrt.MemStateManager, status model.TaskStatus, reason string, fromCancel bool) tasktypes.TerminalReceipt {
+	t.Helper()
+	env, err := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](t.Context(), sm)
+	require.NoError(t, err)
+	require.NoError(t, gentask.CheckInvariants(env.Control))
+	require.Equal(t, string(status), env.Control.Status)
+	require.Equal(t, string(status), env.Control.TerminalStatus)
+	require.False(t, env.Control.LeaseHeld)
+	require.False(t, env.Control.ClaimPending)
+	require.True(t, env.Control.ArtifactPinned)
+	assertWaitingDepsControl290a(t, readWaitingDepsControl290a(t, sm), status)
+	require.Empty(t, env.Domain.PendingReleases)
+	require.True(t, env.Domain.Task != nil)
+	require.Equal(t, fromCancel, env.Domain.Task.TerminalFromCancel)
+	require.Len(t, env.Outbox, 1)
+	require.Equal(t, "OnTaskTerminal", env.Outbox[0].TargetMethod)
+	var payload tasktypes.TerminalReceipt
+	require.NoError(t, json.Unmarshal(env.Outbox[0].Payload, &payload))
+	require.Equal(t, status, payload.Status)
+	require.Equal(t, reason, payload.TerminationReason)
+	require.Equal(t, &payload, env.Domain.Terminal)
+	return payload
+}
+
+func TestTaskActorWaitingDepsCancel(t *testing.T) {
+	sm := actorrt.NewMemStateManager()
+	sched := recordingScheduler{sink: &logSink{}}
+	releaser := &closedClaimsReleaser{}
+	a := newTaskActorWithReleaser(t, sm, sched, releaser)
+	submitted := submitWaitingDepsActor290a(t, a)
+	entry := readWaitingDepsControl290a(t, sm)
+	req := &tasktypes.CancelTaskReq{TaskID: submitted.TaskID, Generation: submitted.Generation, ControlVersion: 1}
+	canceled, err := a.CancelTask(t.Context(), req)
+	require.Equal(t, model.TaskStatusWaitingDeps, submitted.Status)
+	assertWaitingDepsControl290a(t, entry, model.TaskStatusWaitingDeps)
+	require.NoError(t, err)
+	require.True(t, canceled.Accepted)
+	require.Equal(t, model.TaskStatusCanceled, canceled.Status)
+	require.Empty(t, canceled.CanceledLeaseID)
+	require.Empty(t, releaser.snapshot())
+	payload := assertWaitingDepsActorTerminal290a(t, sm, model.TaskStatusCanceled, "", true)
+	got, err := newTaskActor(t, sm, sched).GetTask(t.Context(), &tasktypes.GetTaskReq{TaskID: req.TaskID, Generation: req.Generation})
+	require.NoError(t, err)
+	require.True(t, got.Found)
+	require.Equal(t, &payload, got.Terminal)
+}
+
+func TestTaskActorDependencyFailureSurvivesLateCancel(t *testing.T) {
+	ctx := t.Context()
+	sm := actorrt.NewMemStateManager()
+	sched := recordingScheduler{sink: &logSink{}}
+	a := newTaskActor(t, sm, sched)
+	req := submitReq(1)
+	req.Spec.DependsOn = []model.TaskDependency{{
+		TaskID: "upstream", Condition: model.DepOnSucceeded, OnUpstreamFail: model.UpstreamFailFail,
+	}}
+	submitted, err := a.SubmitTask(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, model.TaskStatusWaitingDeps, submitted.Status)
+	failed, err := a.DependencyFailed(ctx, &tasktypes.DependencyFailedReq{
+		TaskID: submitted.TaskID, Generation: submitted.Generation, Policy: model.UpstreamFailFail,
+	})
+	require.NoError(t, err)
+	require.True(t, failed.Accepted)
+	require.Equal(t, model.TaskStatusFailed, failed.Status)
+	before, err := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, sm.SimulateDeactivate())
+	require.NoError(t, err)
+	require.Equal(t, string(model.TaskStatusFailed), before.Control.Status)
+	require.Equal(t, string(model.TaskStatusFailed), before.Control.TerminalStatus)
+	require.NotNil(t, before.Domain.Terminal)
+	require.Equal(t, model.TerminationReasonDependencyFailed, before.Domain.Terminal.TerminationReason)
+	require.Len(t, before.Outbox, 1)
+
+	// Late cancellation before AckTaskTerminal preserves the committed FAILED
+	// projection, DEPENDENCY_FAILED receipt, artifact pin, and terminal event.
+	a = newTaskActor(t, sm, sched)
+	canceled, err := a.CancelTask(ctx, &tasktypes.CancelTaskReq{
+		TaskID: submitted.TaskID, Generation: submitted.Generation, ControlVersion: 1,
+	})
+	require.NoError(t, err)
+	require.True(t, canceled.Accepted)
+	require.Equal(t, model.TaskStatusFailed, canceled.Status)
+	afterCancel, err := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, sm.SimulateDeactivate())
+	require.NoError(t, err)
+	require.Equal(t, before.Control, afterCancel.Control)
+	require.Equal(t, before.Domain.Terminal, afterCancel.Domain.Terminal)
+	require.Equal(t, before.Outbox, afterCancel.Outbox)
+	require.True(t, afterCancel.Control.ArtifactPinned)
+	require.False(t, afterCancel.Control.TerminalAcked)
+
+	// The same late cancellation after AckTaskTerminal keeps the ack and the
+	// released pin intact and never appends another terminal event.
+	a = newTaskActor(t, sm, sched)
+	ack, err := a.AckTaskTerminal(ctx, &tasktypes.AckTaskTerminalReq{
+		TaskID: submitted.TaskID, Generation: submitted.Generation, AckedAt: testNow.Add(time.Minute),
+	})
+	require.NoError(t, err)
+	require.True(t, ack.Accepted)
+	acked, err := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, sm.SimulateDeactivate())
+	require.NoError(t, err)
+	require.True(t, acked.Control.TerminalAcked)
+	require.False(t, acked.Control.ArtifactPinned)
+	require.Equal(t, before.Outbox, acked.Outbox)
+
+	a = newTaskActor(t, sm, sched)
+	canceledAfterAck, err := a.CancelTask(ctx, &tasktypes.CancelTaskReq{
+		TaskID: submitted.TaskID, Generation: submitted.Generation, ControlVersion: 1,
+	})
+	require.NoError(t, err)
+	require.True(t, canceledAfterAck.Accepted)
+	require.Equal(t, model.TaskStatusFailed, canceledAfterAck.Status)
+	afterAckCancel, err := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, sm.SimulateDeactivate())
+	require.NoError(t, err)
+	require.Equal(t, acked.Control, afterAckCancel.Control)
+	require.Equal(t, acked.Domain.Terminal, afterAckCancel.Domain.Terminal)
+	require.Equal(t, acked.Outbox, afterAckCancel.Outbox)
+	require.True(t, afterAckCancel.Control.TerminalAcked)
+	require.False(t, afterAckCancel.Control.ArtifactPinned)
+
+	got, err := newTaskActor(t, sm, sched).GetTask(ctx, &tasktypes.GetTaskReq{
+		TaskID: submitted.TaskID, Generation: submitted.Generation,
+	})
+	require.NoError(t, err)
+	require.True(t, got.Found)
+	require.Equal(t, model.TaskStatusFailed, got.Status)
+	require.NotNil(t, got.Terminal)
+	require.Equal(t, model.TaskStatusFailed, got.Terminal.Status)
+	require.Equal(t, model.TerminationReasonDependencyFailed, got.Terminal.TerminationReason)
+}
+
+func TestTaskActorDuplicateWorkerCompletionPreservesTerminalControl(t *testing.T) {
+	for _, status := range []model.TaskStatus{model.TaskStatusFailed, model.TaskStatusCanceled} {
+		t.Run(string(status), func(t *testing.T) {
+			ctx := t.Context()
+			sm := actorrt.NewMemStateManager()
+			sched := recordingScheduler{sink: &logSink{}}
+			a := newTaskActor(t, sm, sched)
+			req := submitReq(1)
+			submitted, err := a.SubmitTask(ctx, req)
+			require.NoError(t, err)
+			require.True(t, submitted.Accepted)
+			bound, err := a.BindLease(ctx, &tasktypes.BindLeaseReq{
+				TaskID: req.Spec.TaskID, Generation: 1, LeaseID: "lease-dup", LeaseKey: "claim-dup", ProcessID: "worker-dup",
+			})
+			require.NoError(t, err)
+			require.True(t, bound.Accepted)
+			started, err := a.StartExecution(ctx, &tasktypes.StartExecutionReq{
+				TaskID: req.Spec.TaskID, Generation: 1, Attempt: bound.Attempt, LeaseID: "lease-dup",
+			})
+			require.NoError(t, err)
+			require.True(t, started.Accepted)
+			seed, err := a.CompleteTask(ctx, &tasktypes.CompleteTaskReq{
+				TaskID: req.Spec.TaskID, Generation: 1, Attempt: bound.Attempt, LeaseID: "lease-dup",
+				Status: model.TaskStatusSucceeded, OutcomeDigest: "digest-dup", FinishedAt: testNow,
+			})
+			require.NoError(t, err)
+			require.True(t, seed.Accepted)
+
+			// Re-project the committed worker receipt to FAILED or CANCELED so
+			// the duplicate path is exercised without relying on CompleteAccepted.
+			env, err := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, sm)
+			require.NoError(t, err)
+			require.NotNil(t, env.Domain.Task)
+			require.NotNil(t, env.Domain.Terminal)
+			env.Domain.Task.Status = status
+			env.Domain.Task.TerminalStatus = status
+			env.Domain.Task.TerminalFromCancel = false
+			env.Domain.Terminal.Status = status
+			env.Domain.Terminal.TerminationReason = ""
+			env.Control.Status = string(status)
+			env.Control.TerminalStatus = string(status)
+			require.NoError(t, actorrt.SaveAtomic[gentask.TaskCtrl, gentask.TaskDomain](
+				ctx, sm, gentask.ActorType, testActorID, env))
+
+			before, err := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, sm.SimulateDeactivate())
+			require.NoError(t, err)
+			require.Equal(t, string(status), before.Control.Status)
+			require.Equal(t, string(status), before.Control.TerminalStatus)
+			require.True(t, before.Control.ArtifactPinned)
+			require.Len(t, before.Outbox, 1)
+
+			restarted := newTaskActor(t, sm, sched)
+			duplicate, err := restarted.CompleteTask(ctx, &tasktypes.CompleteTaskReq{
+				TaskID: req.Spec.TaskID, Generation: 1, Attempt: bound.Attempt, LeaseID: "lease-dup",
+				Status: status, OutcomeDigest: "digest-dup", FinishedAt: testNow,
+			})
+			require.NoError(t, err)
+			require.True(t, duplicate.Accepted)
+			require.True(t, duplicate.Terminal)
+			after, err := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, sm.SimulateDeactivate())
+			require.NoError(t, err)
+			require.Equal(t, before.Control, after.Control, "duplicate completion must preserve terminal status and pin state")
+			require.Equal(t, before.Domain.Terminal, after.Domain.Terminal)
+			require.Equal(t, before.Outbox, after.Outbox)
+		})
+	}
+}

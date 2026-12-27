@@ -21,7 +21,7 @@ VARIABLES state, outbox, network, reminders, probes
 
 vars == <<state, outbox, network, reminders, probes>>
 
-StateSet == [status : {"QUEUED", "CLAIMING", "LAUNCHING", "RUNNING", "WAITING_HUMAN", "DECISION_ANSWERED", "PAUSING", "PAUSED", "SUCCEEDED", "FAILED", "CANCELED"}, attempt : 0..MaxAttempt, lease_held : BOOLEAN, claim_pending : BOOLEAN, checkpoint_seq : 0..MaxCheckpointSeq, control_version : 0..MaxControlVersion, decision_id : {"none", "d1"}, decision_present : BOOLEAN, decision_answered : BOOLEAN, terminal_status : {"none", "SUCCEEDED", "FAILED", "CANCELED"}, terminal_acked : BOOLEAN, artifact_pinned : BOOLEAN, pending_releases : SUBSET Leases, requeue_after_release : BOOLEAN, wait_for_human_after_release : BOOLEAN, requeue_on_worker_loss : BOOLEAN, attempt_started : BOOLEAN, ready : BOOLEAN]
+StateSet == [status : {"QUEUED", "WAITING_DEPS", "CLAIMING", "LAUNCHING", "RUNNING", "WAITING_HUMAN", "DECISION_ANSWERED", "PAUSING", "PAUSED", "SUCCEEDED", "FAILED", "CANCELED"}, deps_pending : BOOLEAN, attempt : 0..MaxAttempt, lease_held : BOOLEAN, claim_pending : BOOLEAN, checkpoint_seq : 0..MaxCheckpointSeq, control_version : 0..MaxControlVersion, decision_id : {"none", "d1"}, decision_present : BOOLEAN, decision_answered : BOOLEAN, terminal_status : {"none", "SUCCEEDED", "FAILED", "CANCELED"}, terminal_acked : BOOLEAN, artifact_pinned : BOOLEAN, pending_releases : SUBSET Leases, requeue_after_release : BOOLEAN, wait_for_human_after_release : BOOLEAN, requeue_on_worker_loss : BOOLEAN, attempt_started : BOOLEAN, ready : BOOLEAN]
 
 TypeOK ==
   /\ state \in StateSet
@@ -31,7 +31,7 @@ TypeOK ==
   /\ probes = {}
 
 Init ==
-  /\ state = [status |-> "QUEUED", attempt |-> 0, lease_held |-> FALSE, claim_pending |-> FALSE, checkpoint_seq |-> 0, control_version |-> 0, decision_id |-> "none", decision_present |-> FALSE, decision_answered |-> FALSE, terminal_status |-> "none", terminal_acked |-> FALSE, artifact_pinned |-> FALSE, pending_releases |-> {}, requeue_after_release |-> FALSE, wait_for_human_after_release |-> FALSE, requeue_on_worker_loss |-> FALSE, attempt_started |-> FALSE, ready |-> FALSE]
+  /\ state = [status |-> "QUEUED", deps_pending |-> FALSE, attempt |-> 0, lease_held |-> FALSE, claim_pending |-> FALSE, checkpoint_seq |-> 0, control_version |-> 0, decision_id |-> "none", decision_present |-> FALSE, decision_answered |-> FALSE, terminal_status |-> "none", terminal_acked |-> FALSE, artifact_pinned |-> FALSE, pending_releases |-> {}, requeue_after_release |-> FALSE, wait_for_human_after_release |-> FALSE, requeue_on_worker_loss |-> FALSE, attempt_started |-> FALSE, ready |-> FALSE]
   /\ outbox = <<>>
   /\ network = {}
   /\ reminders = {}
@@ -41,12 +41,22 @@ CanonicalizeState(raw, nextProbes, nextReminders) ==
   raw
 
 SubmitTask ==
-  \/ /\ state' = CanonicalizeState([state EXCEPT !.artifact_pinned = FALSE, !.attempt = ClampMaxAttempt(0), !.attempt_started = FALSE, !.checkpoint_seq = ClampMaxCheckpointSeq(0), !.claim_pending = FALSE, !.control_version = ClampMaxControlVersion(0), !.decision_answered = FALSE, !.decision_id = "none", !.decision_present = FALSE, !.lease_held = FALSE, !.pending_releases = ((state.pending_releases \ {"l1"}) \ {"l2"}), !.ready = FALSE, !.requeue_after_release = FALSE, !.requeue_on_worker_loss = TRUE, !.status = "QUEUED", !.terminal_acked = FALSE, !.terminal_status = "none", !.wait_for_human_after_release = FALSE], probes, reminders)
+  \/ /\ state' = CanonicalizeState([state EXCEPT !.artifact_pinned = FALSE, !.attempt = ClampMaxAttempt(0), !.attempt_started = FALSE, !.checkpoint_seq = ClampMaxCheckpointSeq(0), !.claim_pending = FALSE, !.control_version = ClampMaxControlVersion(0), !.decision_answered = FALSE, !.decision_id = "none", !.decision_present = FALSE, !.deps_pending = FALSE, !.lease_held = FALSE, !.pending_releases = ((state.pending_releases \ {"l1"}) \ {"l2"}), !.ready = FALSE, !.requeue_after_release = FALSE, !.requeue_on_worker_loss = TRUE, !.status = "QUEUED", !.terminal_acked = FALSE, !.terminal_status = "none", !.wait_for_human_after_release = FALSE], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
-  \/ /\ state' = CanonicalizeState([state EXCEPT !.artifact_pinned = FALSE, !.attempt = ClampMaxAttempt(0), !.attempt_started = FALSE, !.checkpoint_seq = ClampMaxCheckpointSeq(0), !.claim_pending = FALSE, !.control_version = ClampMaxControlVersion(0), !.decision_answered = FALSE, !.decision_id = "none", !.decision_present = FALSE, !.lease_held = FALSE, !.pending_releases = ((state.pending_releases \ {"l1"}) \ {"l2"}), !.ready = FALSE, !.requeue_after_release = FALSE, !.requeue_on_worker_loss = FALSE, !.status = "QUEUED", !.terminal_acked = FALSE, !.terminal_status = "none", !.wait_for_human_after_release = FALSE], probes, reminders)
+  \/ /\ state' = CanonicalizeState([state EXCEPT !.artifact_pinned = FALSE, !.attempt = ClampMaxAttempt(0), !.attempt_started = FALSE, !.checkpoint_seq = ClampMaxCheckpointSeq(0), !.claim_pending = FALSE, !.control_version = ClampMaxControlVersion(0), !.decision_answered = FALSE, !.decision_id = "none", !.decision_present = FALSE, !.deps_pending = FALSE, !.lease_held = FALSE, !.pending_releases = ((state.pending_releases \ {"l1"}) \ {"l2"}), !.ready = FALSE, !.requeue_after_release = FALSE, !.requeue_on_worker_loss = FALSE, !.status = "QUEUED", !.terminal_acked = FALSE, !.terminal_status = "none", !.wait_for_human_after_release = FALSE], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ /\ state' = CanonicalizeState([state EXCEPT !.artifact_pinned = FALSE, !.attempt = ClampMaxAttempt(0), !.attempt_started = FALSE, !.checkpoint_seq = ClampMaxCheckpointSeq(0), !.claim_pending = FALSE, !.control_version = ClampMaxControlVersion(0), !.decision_answered = FALSE, !.decision_id = "none", !.decision_present = FALSE, !.deps_pending = TRUE, !.lease_held = FALSE, !.pending_releases = ((state.pending_releases \ {"l1"}) \ {"l2"}), !.ready = FALSE, !.requeue_after_release = FALSE, !.requeue_on_worker_loss = TRUE, !.status = "WAITING_DEPS", !.terminal_acked = FALSE, !.terminal_status = "none", !.wait_for_human_after_release = FALSE], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ /\ state' = CanonicalizeState([state EXCEPT !.artifact_pinned = FALSE, !.attempt = ClampMaxAttempt(0), !.attempt_started = FALSE, !.checkpoint_seq = ClampMaxCheckpointSeq(0), !.claim_pending = FALSE, !.control_version = ClampMaxControlVersion(0), !.decision_answered = FALSE, !.decision_id = "none", !.decision_present = FALSE, !.deps_pending = TRUE, !.lease_held = FALSE, !.pending_releases = ((state.pending_releases \ {"l1"}) \ {"l2"}), !.ready = FALSE, !.requeue_after_release = FALSE, !.requeue_on_worker_loss = FALSE, !.status = "WAITING_DEPS", !.terminal_acked = FALSE, !.terminal_status = "none", !.wait_for_human_after_release = FALSE], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
@@ -63,13 +73,13 @@ SubmitTask ==
      /\ UNCHANGED network
 
 Checkpoint ==
-  \/ /\ ((((((state.terminal_status = "none") /\ state.lease_held) /\ (state.status # "PAUSING")) /\ (state.status # "PAUSED")) /\ (state.status # "WAITING_HUMAN")) /\ (state.status # "DECISION_ANSWERED"))
+  \/ /\ (((((((state.terminal_status = "none") /\ state.lease_held) /\ (state.status # "PAUSING")) /\ (state.status # "PAUSED")) /\ (state.status # "WAITING_HUMAN")) /\ (state.status # "DECISION_ANSWERED")) /\ (state.status # "WAITING_DEPS"))
      /\ state' = CanonicalizeState([state EXCEPT !.attempt_started = TRUE, !.checkpoint_seq = ClampMaxCheckpointSeq((state.checkpoint_seq + 1)), !.lease_held = TRUE, !.status = "RUNNING"], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
-  \/ /\ ~(((((((state.terminal_status = "none") /\ state.lease_held) /\ (state.status # "PAUSING")) /\ (state.status # "PAUSED")) /\ (state.status # "WAITING_HUMAN")) /\ (state.status # "DECISION_ANSWERED")))
+  \/ /\ ~((((((((state.terminal_status = "none") /\ state.lease_held) /\ (state.status # "PAUSING")) /\ (state.status # "PAUSED")) /\ (state.status # "WAITING_HUMAN")) /\ (state.status # "DECISION_ANSWERED")) /\ (state.status # "WAITING_DEPS")))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
@@ -240,19 +250,19 @@ ReportReadiness ==
      /\ UNCHANGED network
 
 CompleteTask ==
-  \/ /\ (state.terminal_status = "none")
+  \/ /\ ((state.terminal_status = "none") /\ (state.status # "WAITING_DEPS"))
      /\ state' = CanonicalizeState([state EXCEPT !.artifact_pinned = TRUE, !.attempt_started = FALSE, !.claim_pending = FALSE, !.lease_held = FALSE, !.pending_releases = (state.pending_releases \cup {"l1"}), !.ready = FALSE, !.requeue_after_release = FALSE, !.status = "SUCCEEDED", !.terminal_acked = FALSE, !.terminal_status = "SUCCEEDED", !.wait_for_human_after_release = FALSE], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
-  \/ /\ ~((state.terminal_status = "none"))
+  \/ /\ ~(((state.terminal_status = "none") /\ (state.status # "WAITING_DEPS")))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
-  \/ /\ state' = CanonicalizeState([state EXCEPT !.artifact_pinned = TRUE, !.attempt_started = FALSE, !.claim_pending = FALSE, !.lease_held = FALSE, !.ready = FALSE, !.status = "SUCCEEDED", !.terminal_status = "SUCCEEDED"], probes, reminders)
+  \/ /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
@@ -337,13 +347,13 @@ ResumeTask ==
      /\ UNCHANGED network
 
 WaitForHuman ==
-  \/ /\ (((((state.terminal_status = "none") /\ ((state.lease_held \/ state.claim_pending))) /\ (state.status # "PAUSING")) /\ (state.status # "WAITING_HUMAN")) /\ (state.status # "PAUSED"))
+  \/ /\ ((((((state.terminal_status = "none") /\ ((state.lease_held \/ state.claim_pending))) /\ (state.status # "PAUSING")) /\ (state.status # "WAITING_HUMAN")) /\ (state.status # "PAUSED")) /\ (state.status # "WAITING_DEPS"))
      /\ state' = CanonicalizeState([state EXCEPT !.attempt_started = FALSE, !.claim_pending = FALSE, !.decision_answered = FALSE, !.decision_id = "none", !.decision_present = FALSE, !.lease_held = FALSE, !.pending_releases = (state.pending_releases \cup {"l1"}), !.ready = FALSE, !.requeue_after_release = FALSE, !.status = "PAUSING", !.wait_for_human_after_release = TRUE], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
-  \/ /\ ~((((((state.terminal_status = "none") /\ ((state.lease_held \/ state.claim_pending))) /\ (state.status # "PAUSING")) /\ (state.status # "WAITING_HUMAN")) /\ (state.status # "PAUSED")))
+  \/ /\ ~(((((((state.terminal_status = "none") /\ ((state.lease_held \/ state.claim_pending))) /\ (state.status # "PAUSING")) /\ (state.status # "WAITING_HUMAN")) /\ (state.status # "PAUSED")) /\ (state.status # "WAITING_DEPS")))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
@@ -362,7 +372,7 @@ WaitForHuman ==
 
 WaitHuman ==
   \/ \E req_decision_id \in DecisionIDs :
-     /\ ((((((((state.terminal_status = "none") /\ (state.status # "PAUSED")) /\ (state.status # "DECISION_ANSWERED")) /\ (state.status # "SUCCEEDED")) /\ (state.status # "FAILED")) /\ (state.status # "CANCELED")) /\ ((((state.status # "PAUSING") \/ state.wait_for_human_after_release) \/ state.requeue_after_release))) /\ (((state.status # "WAITING_HUMAN") \/ ~(state.decision_present))))
+     /\ (((((((((state.terminal_status = "none") /\ (state.status # "PAUSED")) /\ (state.status # "DECISION_ANSWERED")) /\ (state.status # "SUCCEEDED")) /\ (state.status # "FAILED")) /\ (state.status # "CANCELED")) /\ (state.status # "WAITING_DEPS")) /\ ((((state.status # "PAUSING") \/ state.wait_for_human_after_release) \/ state.requeue_after_release))) /\ (((state.status # "WAITING_HUMAN") \/ ~(state.decision_present))))
      /\ ((state.lease_held \/ state.claim_pending) \/ (state.status = "PAUSING"))
      /\ state' = CanonicalizeState([state EXCEPT !.attempt_started = FALSE, !.claim_pending = FALSE, !.decision_answered = FALSE, !.decision_id = req_decision_id, !.decision_present = TRUE, !.lease_held = FALSE, !.pending_releases = (state.pending_releases \cup {"l1"}), !.ready = FALSE, !.requeue_after_release = FALSE, !.status = "PAUSING", !.wait_for_human_after_release = TRUE], probes, reminders)
      /\ probes' = probes
@@ -370,7 +380,7 @@ WaitHuman ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_decision_id \in DecisionIDs :
-     /\ ((((((((state.terminal_status = "none") /\ (state.status # "PAUSED")) /\ (state.status # "DECISION_ANSWERED")) /\ (state.status # "SUCCEEDED")) /\ (state.status # "FAILED")) /\ (state.status # "CANCELED")) /\ ((((state.status # "PAUSING") \/ state.wait_for_human_after_release) \/ state.requeue_after_release))) /\ (((state.status # "WAITING_HUMAN") \/ ~(state.decision_present))))
+     /\ (((((((((state.terminal_status = "none") /\ (state.status # "PAUSED")) /\ (state.status # "DECISION_ANSWERED")) /\ (state.status # "SUCCEEDED")) /\ (state.status # "FAILED")) /\ (state.status # "CANCELED")) /\ (state.status # "WAITING_DEPS")) /\ ((((state.status # "PAUSING") \/ state.wait_for_human_after_release) \/ state.requeue_after_release))) /\ (((state.status # "WAITING_HUMAN") \/ ~(state.decision_present))))
      /\ ~(((state.lease_held \/ state.claim_pending) \/ (state.status = "PAUSING")))
      /\ state' = CanonicalizeState([state EXCEPT !.attempt_started = FALSE, !.claim_pending = FALSE, !.decision_answered = FALSE, !.decision_id = req_decision_id, !.decision_present = TRUE, !.lease_held = FALSE, !.ready = FALSE, !.requeue_after_release = FALSE, !.status = "WAITING_HUMAN", !.wait_for_human_after_release = FALSE], probes, reminders)
      /\ probes' = probes
@@ -378,7 +388,7 @@ WaitHuman ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_decision_id \in DecisionIDs :
-     /\ ~(((((((((state.terminal_status = "none") /\ (state.status # "PAUSED")) /\ (state.status # "DECISION_ANSWERED")) /\ (state.status # "SUCCEEDED")) /\ (state.status # "FAILED")) /\ (state.status # "CANCELED")) /\ ((((state.status # "PAUSING") \/ state.wait_for_human_after_release) \/ state.requeue_after_release))) /\ (((state.status # "WAITING_HUMAN") \/ ~(state.decision_present)))))
+     /\ ~((((((((((state.terminal_status = "none") /\ (state.status # "PAUSED")) /\ (state.status # "DECISION_ANSWERED")) /\ (state.status # "SUCCEEDED")) /\ (state.status # "FAILED")) /\ (state.status # "CANCELED")) /\ (state.status # "WAITING_DEPS")) /\ ((((state.status # "PAUSING") \/ state.wait_for_human_after_release) \/ state.requeue_after_release))) /\ (((state.status # "WAITING_HUMAN") \/ ~(state.decision_present)))))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
@@ -398,14 +408,14 @@ WaitHuman ==
      /\ UNCHANGED network
 
 PauseTask ==
-  \/ /\ (((((((state.terminal_status = "none") /\ (state.status # "PAUSED")) /\ (state.status # "DECISION_ANSWERED")) /\ (state.status # "SUCCEEDED")) /\ (state.status # "FAILED")) /\ (state.status # "CANCELED")) /\ ~(state.decision_answered))
+  \/ /\ ((((((((state.terminal_status = "none") /\ (state.status # "PAUSED")) /\ (state.status # "DECISION_ANSWERED")) /\ (state.status # "SUCCEEDED")) /\ (state.status # "FAILED")) /\ (state.status # "CANCELED")) /\ (state.status # "WAITING_DEPS")) /\ ~(state.decision_answered))
      /\ (state.lease_held \/ state.claim_pending)
      /\ state' = CanonicalizeState([state EXCEPT !.attempt_started = FALSE, !.claim_pending = FALSE, !.decision_answered = FALSE, !.decision_id = "none", !.decision_present = FALSE, !.lease_held = FALSE, !.pending_releases = (state.pending_releases \cup {"l1"}), !.ready = FALSE, !.requeue_after_release = FALSE, !.status = "PAUSING", !.wait_for_human_after_release = FALSE], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
-  \/ /\ (((((((state.terminal_status = "none") /\ (state.status # "PAUSED")) /\ (state.status # "DECISION_ANSWERED")) /\ (state.status # "SUCCEEDED")) /\ (state.status # "FAILED")) /\ (state.status # "CANCELED")) /\ ~(state.decision_answered))
+  \/ /\ ((((((((state.terminal_status = "none") /\ (state.status # "PAUSED")) /\ (state.status # "DECISION_ANSWERED")) /\ (state.status # "SUCCEEDED")) /\ (state.status # "FAILED")) /\ (state.status # "CANCELED")) /\ (state.status # "WAITING_DEPS")) /\ ~(state.decision_answered))
      /\ ~((state.lease_held \/ state.claim_pending))
      /\ (state.status # "PAUSING")
      /\ state' = CanonicalizeState([state EXCEPT !.attempt_started = FALSE, !.claim_pending = FALSE, !.decision_answered = FALSE, !.decision_id = "none", !.decision_present = FALSE, !.ready = FALSE, !.requeue_after_release = FALSE, !.status = "PAUSED", !.wait_for_human_after_release = FALSE], probes, reminders)
@@ -413,7 +423,7 @@ PauseTask ==
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
-  \/ /\ (((((((state.terminal_status = "none") /\ (state.status # "PAUSED")) /\ (state.status # "DECISION_ANSWERED")) /\ (state.status # "SUCCEEDED")) /\ (state.status # "FAILED")) /\ (state.status # "CANCELED")) /\ ~(state.decision_answered))
+  \/ /\ ((((((((state.terminal_status = "none") /\ (state.status # "PAUSED")) /\ (state.status # "DECISION_ANSWERED")) /\ (state.status # "SUCCEEDED")) /\ (state.status # "FAILED")) /\ (state.status # "CANCELED")) /\ (state.status # "WAITING_DEPS")) /\ ~(state.decision_answered))
      /\ ~((state.lease_held \/ state.claim_pending))
      /\ ~((state.status # "PAUSING"))
      /\ state' = CanonicalizeState([state EXCEPT !.attempt_started = FALSE, !.decision_answered = FALSE, !.decision_id = "none", !.decision_present = FALSE, !.ready = FALSE, !.requeue_after_release = FALSE, !.wait_for_human_after_release = FALSE], probes, reminders)
@@ -421,7 +431,7 @@ PauseTask ==
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
-  \/ /\ ~((((((((state.terminal_status = "none") /\ (state.status # "PAUSED")) /\ (state.status # "DECISION_ANSWERED")) /\ (state.status # "SUCCEEDED")) /\ (state.status # "FAILED")) /\ (state.status # "CANCELED")) /\ ~(state.decision_answered)))
+  \/ /\ ~(((((((((state.terminal_status = "none") /\ (state.status # "PAUSED")) /\ (state.status # "DECISION_ANSWERED")) /\ (state.status # "SUCCEEDED")) /\ (state.status # "FAILED")) /\ (state.status # "CANCELED")) /\ (state.status # "WAITING_DEPS")) /\ ~(state.decision_answered)))
      /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
@@ -456,14 +466,14 @@ PauseTask ==
 CancelTask ==
   \/ /\ (state.terminal_status = "none")
      /\ (state.lease_held \/ state.claim_pending)
-     /\ state' = CanonicalizeState([state EXCEPT !.artifact_pinned = TRUE, !.attempt_started = FALSE, !.claim_pending = FALSE, !.decision_answered = FALSE, !.decision_id = "none", !.decision_present = FALSE, !.lease_held = FALSE, !.pending_releases = (state.pending_releases \cup {"l1"}), !.ready = FALSE, !.requeue_after_release = FALSE, !.status = "CANCELED", !.terminal_acked = FALSE, !.terminal_status = "CANCELED", !.wait_for_human_after_release = FALSE], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.artifact_pinned = TRUE, !.attempt_started = FALSE, !.claim_pending = FALSE, !.decision_answered = FALSE, !.decision_id = "none", !.decision_present = FALSE, !.deps_pending = FALSE, !.lease_held = FALSE, !.pending_releases = (state.pending_releases \cup {"l1"}), !.ready = FALSE, !.requeue_after_release = FALSE, !.status = "CANCELED", !.terminal_acked = FALSE, !.terminal_status = "CANCELED", !.wait_for_human_after_release = FALSE], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ /\ (state.terminal_status = "none")
      /\ ~((state.lease_held \/ state.claim_pending))
-     /\ state' = CanonicalizeState([state EXCEPT !.artifact_pinned = TRUE, !.attempt_started = FALSE, !.claim_pending = FALSE, !.decision_answered = FALSE, !.decision_id = "none", !.decision_present = FALSE, !.lease_held = FALSE, !.ready = FALSE, !.requeue_after_release = FALSE, !.status = "CANCELED", !.terminal_acked = FALSE, !.terminal_status = "CANCELED", !.wait_for_human_after_release = FALSE], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.artifact_pinned = TRUE, !.attempt_started = FALSE, !.claim_pending = FALSE, !.decision_answered = FALSE, !.decision_id = "none", !.decision_present = FALSE, !.deps_pending = FALSE, !.lease_held = FALSE, !.ready = FALSE, !.requeue_after_release = FALSE, !.status = "CANCELED", !.terminal_acked = FALSE, !.terminal_status = "CANCELED", !.wait_for_human_after_release = FALSE], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
@@ -474,14 +484,7 @@ CancelTask ==
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
-  \/ /\ (state.lease_held \/ state.claim_pending)
-     /\ state' = CanonicalizeState([state EXCEPT !.artifact_pinned = TRUE, !.attempt_started = FALSE, !.claim_pending = FALSE, !.decision_answered = FALSE, !.decision_id = "none", !.decision_present = FALSE, !.lease_held = FALSE, !.pending_releases = (state.pending_releases \cup {"l1"}), !.ready = FALSE, !.requeue_after_release = FALSE, !.status = "CANCELED", !.terminal_status = "CANCELED", !.wait_for_human_after_release = FALSE], probes, reminders)
-     /\ probes' = probes
-     /\ reminders' = reminders
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-  \/ /\ ~((state.lease_held \/ state.claim_pending))
-     /\ state' = CanonicalizeState([state EXCEPT !.artifact_pinned = TRUE, !.attempt_started = FALSE, !.claim_pending = FALSE, !.decision_answered = FALSE, !.decision_id = "none", !.decision_present = FALSE, !.lease_held = FALSE, !.ready = FALSE, !.requeue_after_release = FALSE, !.status = "CANCELED", !.terminal_status = "CANCELED", !.wait_for_human_after_release = FALSE], probes, reminders)
+  \/ /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
@@ -633,6 +636,66 @@ RetryQueues ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
 
+DependenciesSatisfied ==
+  \/ /\ ((state.status = "WAITING_DEPS") /\ (state.terminal_status = "none"))
+     /\ state' = CanonicalizeState([state EXCEPT !.deps_pending = FALSE, !.status = "QUEUED"], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ /\ ~(((state.status = "WAITING_DEPS") /\ (state.terminal_status = "none")))
+     /\ state' = CanonicalizeState(state, probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ /\ state' = CanonicalizeState(state, probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ /\ state' = CanonicalizeState(state, probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+
+DependencyFailed ==
+  \/ /\ ((state.status = "WAITING_DEPS") /\ (state.terminal_status = "none"))
+     /\ state' = CanonicalizeState([state EXCEPT !.artifact_pinned = TRUE, !.attempt_started = FALSE, !.claim_pending = FALSE, !.decision_answered = FALSE, !.decision_id = "none", !.decision_present = FALSE, !.deps_pending = FALSE, !.lease_held = FALSE, !.ready = FALSE, !.requeue_after_release = FALSE, !.status = "CANCELED", !.terminal_acked = FALSE, !.terminal_status = "CANCELED", !.wait_for_human_after_release = FALSE], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ /\ ~(((state.status = "WAITING_DEPS") /\ (state.terminal_status = "none")))
+     /\ state' = CanonicalizeState(state, probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ /\ ((state.status = "WAITING_DEPS") /\ (state.terminal_status = "none"))
+     /\ state' = CanonicalizeState([state EXCEPT !.artifact_pinned = TRUE, !.attempt_started = FALSE, !.claim_pending = FALSE, !.decision_answered = FALSE, !.decision_id = "none", !.decision_present = FALSE, !.deps_pending = FALSE, !.lease_held = FALSE, !.ready = FALSE, !.requeue_after_release = FALSE, !.status = "FAILED", !.terminal_acked = FALSE, !.terminal_status = "FAILED", !.wait_for_human_after_release = FALSE], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ /\ ~(((state.status = "WAITING_DEPS") /\ (state.terminal_status = "none")))
+     /\ state' = CanonicalizeState(state, probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ /\ state' = CanonicalizeState(state, probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ /\ state' = CanonicalizeState(state, probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+
 GetTask ==
   \/ /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
@@ -686,6 +749,8 @@ Next ==
   \/ AckTaskTerminal
   \/ ConfirmRelease
   \/ RetryQueues
+  \/ DependenciesSatisfied
+  \/ DependencyFailed
   \/ GetTask
   \/ PublishHeadOutbox
   \/ \E m \in network : SettleNetworkMsg(m)
@@ -696,7 +761,9 @@ Spec == Init /\ [][Next]_vars
 
 Inv_TerminalZeroLease == (((state.terminal_status # "none")) => (~(state.lease_held)))
 
-Inv_WaitingZeroLease == (((((state.status = "WAITING_HUMAN") \/ (state.status = "DECISION_ANSWERED")) \/ (state.status = "PAUSED"))) => (~(state.lease_held)))
+Inv_WaitingZeroLease == ((((((state.status = "WAITING_HUMAN") \/ (state.status = "DECISION_ANSWERED")) \/ (state.status = "PAUSED"))) => (~(state.lease_held))) /\ (((state.status = "WAITING_DEPS")) => (((~(state.lease_held) /\ ~(state.claim_pending)) /\ (Cardinality(state.pending_releases) = 0)))))
+
+Inv_WaitingDepsClean == ((state.deps_pending = ((state.status = "WAITING_DEPS"))) /\ ((state.deps_pending) => ((((((((~(state.lease_held) /\ ~(state.claim_pending)) /\ ~(state.ready)) /\ ~(state.attempt_started)) /\ (state.attempt = 0)) /\ (state.checkpoint_seq = 0)) /\ (state.terminal_status = "none")) /\ (Cardinality(state.pending_releases) = 0)))))
 
 Inv_PinnedUntilAck == ((((state.terminal_status # "none") /\ ~(state.terminal_acked))) => (state.artifact_pinned))
 

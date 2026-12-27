@@ -8,7 +8,8 @@ import (
 
 // TaskCtrl is the generated control state persisted for TaskActor.
 type TaskCtrl struct {
-	Status                   string   `tla:"kind=Scalar, values={QUEUED,CLAIMING,LAUNCHING,RUNNING,WAITING_HUMAN,DECISION_ANSWERED,PAUSING,PAUSED,SUCCEEDED,FAILED,CANCELED}, desc=Closed task lifecycle" json:"status,omitempty"`
+	Status                   string   `tla:"kind=Scalar, values={QUEUED,WAITING_DEPS,CLAIMING,LAUNCHING,RUNNING,WAITING_HUMAN,DECISION_ANSWERED,PAUSING,PAUSED,SUCCEEDED,FAILED,CANCELED}, desc=Closed task lifecycle" json:"status,omitempty"`
+	DepsPending              bool     `tla:"kind=Scalar, desc=Whether the task is waiting for upstream dependencies" json:"deps_pending,omitempty"`
 	Attempt                  uint64   `tla:"kind=Scalar, desc=Monotonic attempt generation" json:"attempt,omitempty"`
 	LeaseHeld                bool     `tla:"kind=Scalar, desc=Whether the active attempt holds a lease" json:"lease_held,omitempty"`
 	ClaimPending             bool     `tla:"kind=Scalar, desc=Whether a queued registry claim awaits a lease grant" json:"claim_pending,omitempty"`
@@ -42,10 +43,31 @@ func defaultTaskCtrl() TaskCtrl {
 type SubmitOutcome string
 
 const (
-	SubmitAccepted          SubmitOutcome = "accepted"
-	SubmitAcceptedNoRequeue SubmitOutcome = "accepted_no_requeue"
-	SubmitDuplicate         SubmitOutcome = "duplicate"
-	SubmitRejected          SubmitOutcome = "rejected"
+	SubmitAccepted                     SubmitOutcome = "accepted"
+	SubmitAcceptedNoRequeue            SubmitOutcome = "accepted_no_requeue"
+	SubmitAcceptedWaitingDeps          SubmitOutcome = "accepted_waiting_deps"
+	SubmitAcceptedWaitingDepsNoRequeue SubmitOutcome = "accepted_waiting_deps_no_requeue"
+	SubmitDuplicate                    SubmitOutcome = "duplicate"
+	SubmitRejected                     SubmitOutcome = "rejected"
+)
+
+// DepsSatisfiedOutcome is the generated spec-local outcome enum.
+type DepsSatisfiedOutcome string
+
+const (
+	DepsSatisfiedReleased    DepsSatisfiedOutcome = "released"
+	DepsSatisfiedAlreadyPast DepsSatisfiedOutcome = "already_past"
+	DepsSatisfiedRejected    DepsSatisfiedOutcome = "rejected"
+)
+
+// DepsFailedOutcome is the generated spec-local outcome enum.
+type DepsFailedOutcome string
+
+const (
+	DepsFailedCanceled  DepsFailedOutcome = "canceled"
+	DepsFailedFailed    DepsFailedOutcome = "failed"
+	DepsFailedDuplicate DepsFailedOutcome = "duplicate"
+	DepsFailedRejected  DepsFailedOutcome = "rejected"
 )
 
 // CheckpointOutcome is the generated spec-local outcome enum.
@@ -221,6 +243,8 @@ type TaskDomainLogic interface {
 	AckTaskTerminal(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.AckTaskTerminalReq) (TaskDomain, TaskAckOutcome, *tasktypes.AckTaskTerminalResp, error)
 	ConfirmRelease(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.ConfirmReleaseReq) (TaskDomain, TaskReleaseOutcome, *tasktypes.ConfirmReleaseResp, error)
 	RetryQueues(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.RetryQueuesReq) (TaskDomain, TaskSweepOutcome, *tasktypes.RetryQueuesResp, error)
+	DependenciesSatisfied(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.DependenciesSatisfiedReq) (TaskDomain, DepsSatisfiedOutcome, *tasktypes.DependenciesSatisfiedResp, error)
+	DependencyFailed(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.DependencyFailedReq) (TaskDomain, DepsFailedOutcome, *tasktypes.DependencyFailedResp, error)
 	QueryProjectTask(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.GetTaskReq) (*tasktypes.GetTaskResp, error)
 }
 

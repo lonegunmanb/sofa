@@ -38,8 +38,11 @@ func CheckInvariants(ctrl TaskCtrl) error {
 	if !(!(ctrl.TerminalStatus != "none") || (!(ctrl.LeaseHeld))) {
 		return errors.New("TaskActor: invariant Inv_TerminalZeroLease violated")
 	}
-	if !(!(((ctrl.Status == "WAITING_HUMAN") || (ctrl.Status == "DECISION_ANSWERED")) || (ctrl.Status == "PAUSED")) || (!(ctrl.LeaseHeld))) {
+	if !((!(((ctrl.Status == "WAITING_HUMAN") || (ctrl.Status == "DECISION_ANSWERED")) || (ctrl.Status == "PAUSED")) || (!(ctrl.LeaseHeld))) && (!(ctrl.Status == "WAITING_DEPS") || (((!(ctrl.LeaseHeld)) && (!(ctrl.ClaimPending))) && (actorrt.SetLen(ctrl.PendingReleases) == 0)))) {
 		return errors.New("TaskActor: invariant Inv_WaitingZeroLease violated")
+	}
+	if !((ctrl.DepsPending == (ctrl.Status == "WAITING_DEPS")) && (!(ctrl.DepsPending) || ((((((((!(ctrl.LeaseHeld)) && (!(ctrl.ClaimPending))) && (!(ctrl.Ready))) && (!(ctrl.AttemptStarted))) && (ctrl.Attempt == 0)) && (ctrl.CheckpointSeq == 0)) && (ctrl.TerminalStatus == "none")) && (actorrt.SetLen(ctrl.PendingReleases) == 0)))) {
+		return errors.New("TaskActor: invariant Inv_WaitingDepsClean violated")
 	}
 	if !(!((ctrl.TerminalStatus != "none") && (!(ctrl.TerminalAcked))) || (ctrl.ArtifactPinned)) {
 		return errors.New("TaskActor: invariant Inv_PinnedUntilAck violated")
@@ -190,6 +193,8 @@ func (a *TaskActor) SubmitTask(ctx context.Context, req *tasktypes.SubmitTaskReq
 	case SubmitAccepted:
 		nextCtrl.Status = "QUEUED"
 		dirty = true
+		nextCtrl.DepsPending = false
+		dirty = true
 		nextCtrl.Attempt = 0
 		dirty = true
 		nextCtrl.LeaseHeld = false
@@ -228,6 +233,90 @@ func (a *TaskActor) SubmitTask(ctx context.Context, req *tasktypes.SubmitTaskReq
 		dirty = true
 	case SubmitAcceptedNoRequeue:
 		nextCtrl.Status = "QUEUED"
+		dirty = true
+		nextCtrl.DepsPending = false
+		dirty = true
+		nextCtrl.Attempt = 0
+		dirty = true
+		nextCtrl.LeaseHeld = false
+		dirty = true
+		nextCtrl.ClaimPending = false
+		dirty = true
+		nextCtrl.CheckpointSeq = 0
+		dirty = true
+		nextCtrl.ControlVersion = 0
+		dirty = true
+		nextCtrl.DecisionID = "none"
+		dirty = true
+		nextCtrl.DecisionPresent = false
+		dirty = true
+		nextCtrl.DecisionAnswered = false
+		dirty = true
+		nextCtrl.TerminalStatus = "none"
+		dirty = true
+		nextCtrl.TerminalAcked = false
+		dirty = true
+		nextCtrl.ArtifactPinned = false
+		dirty = true
+		nextCtrl.RequeueAfterRelease = false
+		dirty = true
+		nextCtrl.WaitForHumanAfterRelease = false
+		dirty = true
+		nextCtrl.RequeueOnWorkerLoss = false
+		dirty = true
+		nextCtrl.AttemptStarted = false
+		dirty = true
+		nextCtrl.Ready = false
+		dirty = true
+		nextCtrl.PendingReleases = actorrt.SetRemove(nextCtrl.PendingReleases, "l1")
+		dirty = true
+		nextCtrl.PendingReleases = actorrt.SetRemove(nextCtrl.PendingReleases, "l2")
+		dirty = true
+	case SubmitAcceptedWaitingDeps:
+		nextCtrl.Status = "WAITING_DEPS"
+		dirty = true
+		nextCtrl.DepsPending = true
+		dirty = true
+		nextCtrl.Attempt = 0
+		dirty = true
+		nextCtrl.LeaseHeld = false
+		dirty = true
+		nextCtrl.ClaimPending = false
+		dirty = true
+		nextCtrl.CheckpointSeq = 0
+		dirty = true
+		nextCtrl.ControlVersion = 0
+		dirty = true
+		nextCtrl.DecisionID = "none"
+		dirty = true
+		nextCtrl.DecisionPresent = false
+		dirty = true
+		nextCtrl.DecisionAnswered = false
+		dirty = true
+		nextCtrl.TerminalStatus = "none"
+		dirty = true
+		nextCtrl.TerminalAcked = false
+		dirty = true
+		nextCtrl.ArtifactPinned = false
+		dirty = true
+		nextCtrl.RequeueAfterRelease = false
+		dirty = true
+		nextCtrl.WaitForHumanAfterRelease = false
+		dirty = true
+		nextCtrl.RequeueOnWorkerLoss = true
+		dirty = true
+		nextCtrl.AttemptStarted = false
+		dirty = true
+		nextCtrl.Ready = false
+		dirty = true
+		nextCtrl.PendingReleases = actorrt.SetRemove(nextCtrl.PendingReleases, "l1")
+		dirty = true
+		nextCtrl.PendingReleases = actorrt.SetRemove(nextCtrl.PendingReleases, "l2")
+		dirty = true
+	case SubmitAcceptedWaitingDepsNoRequeue:
+		nextCtrl.Status = "WAITING_DEPS"
+		dirty = true
+		nextCtrl.DepsPending = true
 		dirty = true
 		nextCtrl.Attempt = 0
 		dirty = true
@@ -335,7 +424,11 @@ func (a *TaskActor) Checkpoint(ctx context.Context, req *tasktypes.CheckpointReq
 		if sfBool5 {
 			sfBool5 = prevCtrl.Status != "DECISION_ANSWERED"
 		}
-		if sfBool5 {
+		sfBool6 := sfBool5
+		if sfBool6 {
+			sfBool6 = prevCtrl.Status != "WAITING_DEPS"
+		}
+		if sfBool6 {
 			nextCtrl.Status = "RUNNING"
 			dirty = true
 			nextCtrl.LeaseHeld = true
@@ -857,7 +950,11 @@ func (a *TaskActor) CompleteTask(ctx context.Context, req *tasktypes.CompleteTas
 	outcome := sfOut9
 	switch outcome {
 	case CompleteAccepted:
-		if prevCtrl.TerminalStatus == "none" {
+		sfBool1 := prevCtrl.TerminalStatus == "none"
+		if sfBool1 {
+			sfBool1 = prevCtrl.Status != "WAITING_DEPS"
+		}
+		if sfBool1 {
 			nextCtrl.Status = "SUCCEEDED"
 			dirty = true
 			nextCtrl.TerminalStatus = "SUCCEEDED"
@@ -882,20 +979,6 @@ func (a *TaskActor) CompleteTask(ctx context.Context, req *tasktypes.CompleteTas
 			dirty = true
 		}
 	case CompleteDuplicate:
-		nextCtrl.Status = "SUCCEEDED"
-		dirty = true
-		nextCtrl.TerminalStatus = "SUCCEEDED"
-		dirty = true
-		nextCtrl.ArtifactPinned = true
-		dirty = true
-		nextCtrl.LeaseHeld = false
-		dirty = true
-		nextCtrl.ClaimPending = false
-		dirty = true
-		nextCtrl.Ready = false
-		dirty = true
-		nextCtrl.AttemptStarted = false
-		dirty = true
 	case CompleteStale:
 	case CompleteRejected:
 	}
@@ -1182,7 +1265,11 @@ func (a *TaskActor) WaitForHuman(ctx context.Context, req *tasktypes.WaitForHuma
 		if sfBool5 {
 			sfBool5 = prevCtrl.Status != "PAUSED"
 		}
-		if sfBool5 {
+		sfBool6 := sfBool5
+		if sfBool6 {
+			sfBool6 = prevCtrl.Status != "WAITING_DEPS"
+		}
+		if sfBool6 {
 			nextCtrl.Status = "PAUSING"
 			dirty = true
 			nextCtrl.PendingReleases = actorrt.SetInsert(nextCtrl.PendingReleases, "l1")
@@ -1278,34 +1365,38 @@ func (a *TaskActor) WaitHuman(ctx context.Context, req *tasktypes.WaitHumanReq) 
 		}
 		sfBool6 := sfBool5
 		if sfBool6 {
-			sfBool7 := prevCtrl.Status != "PAUSING"
-			if !sfBool7 {
-				sfBool7 = prevCtrl.WaitForHumanAfterRelease
-			}
-			sfBool8 := sfBool7
+			sfBool6 = prevCtrl.Status != "WAITING_DEPS"
+		}
+		sfBool7 := sfBool6
+		if sfBool7 {
+			sfBool8 := prevCtrl.Status != "PAUSING"
 			if !sfBool8 {
-				sfBool8 = prevCtrl.RequeueAfterRelease
+				sfBool8 = prevCtrl.WaitForHumanAfterRelease
 			}
-			sfBool6 = sfBool8
-		}
-		sfBool9 := sfBool6
-		if sfBool9 {
-			sfBool10 := prevCtrl.Status != "WAITING_HUMAN"
-			if !sfBool10 {
-				sfBool10 = !(prevCtrl.DecisionPresent)
+			sfBool9 := sfBool8
+			if !sfBool9 {
+				sfBool9 = prevCtrl.RequeueAfterRelease
 			}
-			sfBool9 = sfBool10
+			sfBool7 = sfBool9
 		}
-		if sfBool9 {
-			sfBool11 := prevCtrl.LeaseHeld
+		sfBool10 := sfBool7
+		if sfBool10 {
+			sfBool11 := prevCtrl.Status != "WAITING_HUMAN"
 			if !sfBool11 {
-				sfBool11 = prevCtrl.ClaimPending
+				sfBool11 = !(prevCtrl.DecisionPresent)
 			}
-			sfBool12 := sfBool11
+			sfBool10 = sfBool11
+		}
+		if sfBool10 {
+			sfBool12 := prevCtrl.LeaseHeld
 			if !sfBool12 {
-				sfBool12 = prevCtrl.Status == "PAUSING"
+				sfBool12 = prevCtrl.ClaimPending
 			}
-			if sfBool12 {
+			sfBool13 := sfBool12
+			if !sfBool13 {
+				sfBool13 = prevCtrl.Status == "PAUSING"
+			}
+			if sfBool13 {
 				nextCtrl.Status = "PAUSING"
 				dirty = true
 				nextCtrl.PendingReleases = actorrt.SetInsert(nextCtrl.PendingReleases, "l1")
@@ -1407,14 +1498,18 @@ func (a *TaskActor) PauseTask(ctx context.Context, req *tasktypes.PauseTaskReq) 
 		}
 		sfBool6 := sfBool5
 		if sfBool6 {
-			sfBool6 = !(prevCtrl.DecisionAnswered)
+			sfBool6 = prevCtrl.Status != "WAITING_DEPS"
 		}
-		if sfBool6 {
-			sfBool7 := prevCtrl.LeaseHeld
-			if !sfBool7 {
-				sfBool7 = prevCtrl.ClaimPending
+		sfBool7 := sfBool6
+		if sfBool7 {
+			sfBool7 = !(prevCtrl.DecisionAnswered)
+		}
+		if sfBool7 {
+			sfBool8 := prevCtrl.LeaseHeld
+			if !sfBool8 {
+				sfBool8 = prevCtrl.ClaimPending
 			}
-			if sfBool7 {
+			if sfBool8 {
 				nextCtrl.Status = "PAUSING"
 				dirty = true
 				nextCtrl.PendingReleases = actorrt.SetInsert(nextCtrl.PendingReleases, "l1")
@@ -1447,15 +1542,15 @@ func (a *TaskActor) PauseTask(ctx context.Context, req *tasktypes.PauseTaskReq) 
 			dirty = true
 		}
 	case PausePaused:
-		sfBool8 := nextCtrl.Status == "PAUSING"
-		if !sfBool8 {
-			sfBool8 = nextCtrl.Status == "PAUSED"
+		sfBool9 := nextCtrl.Status == "PAUSING"
+		if !sfBool9 {
+			sfBool9 = nextCtrl.Status == "PAUSED"
 		}
-		sfBool9 := sfBool8
-		if sfBool9 {
-			sfBool9 = !(nextCtrl.DecisionAnswered)
+		sfBool10 := sfBool9
+		if sfBool10 {
+			sfBool10 = !(nextCtrl.DecisionAnswered)
 		}
-		if sfBool9 {
+		if sfBool10 {
 			nextCtrl.LeaseHeld = false
 			dirty = true
 			nextCtrl.ClaimPending = false
@@ -1563,40 +1658,10 @@ func (a *TaskActor) CancelTask(ctx context.Context, req *tasktypes.CancelTaskReq
 			dirty = true
 			nextCtrl.DecisionAnswered = false
 			dirty = true
-		}
-	case CancelTerminal:
-		nextCtrl.Status = "CANCELED"
-		dirty = true
-		nextCtrl.TerminalStatus = "CANCELED"
-		dirty = true
-		nextCtrl.ArtifactPinned = true
-		dirty = true
-		sfBool2 := nextCtrl.LeaseHeld
-		if !sfBool2 {
-			sfBool2 = nextCtrl.ClaimPending
-		}
-		if sfBool2 {
-			nextCtrl.PendingReleases = actorrt.SetInsert(nextCtrl.PendingReleases, "l1")
+			nextCtrl.DepsPending = false
 			dirty = true
 		}
-		nextCtrl.LeaseHeld = false
-		dirty = true
-		nextCtrl.ClaimPending = false
-		dirty = true
-		nextCtrl.RequeueAfterRelease = false
-		dirty = true
-		nextCtrl.WaitForHumanAfterRelease = false
-		dirty = true
-		nextCtrl.Ready = false
-		dirty = true
-		nextCtrl.AttemptStarted = false
-		dirty = true
-		nextCtrl.DecisionID = "none"
-		dirty = true
-		nextCtrl.DecisionPresent = false
-		dirty = true
-		nextCtrl.DecisionAnswered = false
-		dirty = true
+	case CancelTerminal:
 	case CancelRejected:
 	}
 	if dirty {
@@ -1957,6 +2022,185 @@ func (a *TaskActor) RetryQueues(ctx context.Context, req *tasktypes.RetryQueuesR
 		return nil, err
 	}
 	return sfResp18, nil
+}
+
+// DependenciesSatisfied handles one DependenciesSatisfied turn on this actor instance.
+func (a *TaskActor) DependenciesSatisfied(ctx context.Context, req *tasktypes.DependenciesSatisfiedReq) (*tasktypes.DependenciesSatisfiedResp, error) {
+	if req == nil {
+		return nil, errors.New("TaskActor: DependenciesSatisfied request is nil")
+	}
+	a.turnMu.Lock()
+	sm := a.GetStateManager()
+	env0, err := a.loadEnvelope(ctx)
+	if err != nil {
+		a.turnMu.Unlock()
+		return nil, err
+	}
+	prevCtrl := env0.Control
+	nextCtrl := cloneTaskCtrl(prevCtrl)
+	nextDom := env0.Domain
+	nextOutbox := env0.Outbox
+	nextOutboxSeq := env0.NextOutboxSeq
+	dirty := false
+	sfDomIn19, sfCloneErr19 := actorrt.CloneDomain(nextDom)
+	if sfCloneErr19 != nil {
+		a.turnMu.Unlock()
+		return nil, sfCloneErr19
+	}
+	sfDom19, sfOut19, sfResp19, sfErr19 := a.logic.DependenciesSatisfied(prevCtrl, sfDomIn19, req)
+	if sfErr19 != nil {
+		a.turnMu.Unlock()
+		return nil, sfErr19
+	}
+	nextDom = sfDom19
+	dirty = true
+	outcome := sfOut19
+	switch outcome {
+	case DepsSatisfiedReleased:
+		sfBool1 := prevCtrl.Status == "WAITING_DEPS"
+		if sfBool1 {
+			sfBool1 = prevCtrl.TerminalStatus == "none"
+		}
+		if sfBool1 {
+			nextCtrl.Status = "QUEUED"
+			dirty = true
+			nextCtrl.DepsPending = false
+			dirty = true
+		}
+	case DepsSatisfiedAlreadyPast:
+	case DepsSatisfiedRejected:
+	}
+	if dirty {
+		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+			a.turnMu.Unlock()
+			return nil, err
+		}
+		dirty = false
+	}
+	a.turnMu.Unlock()
+	if err := a.flushOutbox(ctx, sm); err != nil {
+		return nil, err
+	}
+	return sfResp19, nil
+}
+
+// DependencyFailed handles one DependencyFailed turn on this actor instance.
+func (a *TaskActor) DependencyFailed(ctx context.Context, req *tasktypes.DependencyFailedReq) (*tasktypes.DependencyFailedResp, error) {
+	if req == nil {
+		return nil, errors.New("TaskActor: DependencyFailed request is nil")
+	}
+	a.turnMu.Lock()
+	sm := a.GetStateManager()
+	env0, err := a.loadEnvelope(ctx)
+	if err != nil {
+		a.turnMu.Unlock()
+		return nil, err
+	}
+	prevCtrl := env0.Control
+	nextCtrl := cloneTaskCtrl(prevCtrl)
+	nextDom := env0.Domain
+	nextOutbox := env0.Outbox
+	nextOutboxSeq := env0.NextOutboxSeq
+	dirty := false
+	sfDomIn20, sfCloneErr20 := actorrt.CloneDomain(nextDom)
+	if sfCloneErr20 != nil {
+		a.turnMu.Unlock()
+		return nil, sfCloneErr20
+	}
+	sfDom20, sfOut20, sfResp20, sfErr20 := a.logic.DependencyFailed(prevCtrl, sfDomIn20, req)
+	if sfErr20 != nil {
+		a.turnMu.Unlock()
+		return nil, sfErr20
+	}
+	nextDom = sfDom20
+	dirty = true
+	outcome := sfOut20
+	switch outcome {
+	case DepsFailedCanceled:
+		sfBool1 := prevCtrl.Status == "WAITING_DEPS"
+		if sfBool1 {
+			sfBool1 = prevCtrl.TerminalStatus == "none"
+		}
+		if sfBool1 {
+			nextCtrl.Status = "CANCELED"
+			dirty = true
+			nextCtrl.TerminalStatus = "CANCELED"
+			dirty = true
+			nextCtrl.TerminalAcked = false
+			dirty = true
+			nextCtrl.ArtifactPinned = true
+			dirty = true
+			nextCtrl.LeaseHeld = false
+			dirty = true
+			nextCtrl.ClaimPending = false
+			dirty = true
+			nextCtrl.Ready = false
+			dirty = true
+			nextCtrl.AttemptStarted = false
+			dirty = true
+			nextCtrl.DepsPending = false
+			dirty = true
+			nextCtrl.RequeueAfterRelease = false
+			dirty = true
+			nextCtrl.WaitForHumanAfterRelease = false
+			dirty = true
+			nextCtrl.DecisionID = "none"
+			dirty = true
+			nextCtrl.DecisionPresent = false
+			dirty = true
+			nextCtrl.DecisionAnswered = false
+			dirty = true
+		}
+	case DepsFailedFailed:
+		sfBool2 := nextCtrl.Status == "WAITING_DEPS"
+		if sfBool2 {
+			sfBool2 = nextCtrl.TerminalStatus == "none"
+		}
+		if sfBool2 {
+			nextCtrl.Status = "FAILED"
+			dirty = true
+			nextCtrl.TerminalStatus = "FAILED"
+			dirty = true
+			nextCtrl.TerminalAcked = false
+			dirty = true
+			nextCtrl.ArtifactPinned = true
+			dirty = true
+			nextCtrl.LeaseHeld = false
+			dirty = true
+			nextCtrl.ClaimPending = false
+			dirty = true
+			nextCtrl.Ready = false
+			dirty = true
+			nextCtrl.AttemptStarted = false
+			dirty = true
+			nextCtrl.DepsPending = false
+			dirty = true
+			nextCtrl.RequeueAfterRelease = false
+			dirty = true
+			nextCtrl.WaitForHumanAfterRelease = false
+			dirty = true
+			nextCtrl.DecisionID = "none"
+			dirty = true
+			nextCtrl.DecisionPresent = false
+			dirty = true
+			nextCtrl.DecisionAnswered = false
+			dirty = true
+		}
+	case DepsFailedDuplicate:
+	case DepsFailedRejected:
+	}
+	if dirty {
+		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+			a.turnMu.Unlock()
+			return nil, err
+		}
+		dirty = false
+	}
+	a.turnMu.Unlock()
+	if err := a.flushOutbox(ctx, sm); err != nil {
+		return nil, err
+	}
+	return sfResp20, nil
 }
 
 // GetTask handles one GetTask turn on this actor instance.

@@ -297,24 +297,59 @@ func isASCIIAlpha(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
+// TaskDependencyCondition is the upstream state that satisfies a dependency.
+type TaskDependencyCondition string
+
+const (
+	DepOnSucceeded TaskDependencyCondition = "on_succeeded"
+	DepOnReady     TaskDependencyCondition = "on_ready"
+	DepOnCompleted TaskDependencyCondition = "on_completed"
+)
+
+// UpstreamFailurePolicy determines how an unsatisfied dependency settles a task.
+type UpstreamFailurePolicy string
+
+const (
+	UpstreamFailCancel UpstreamFailurePolicy = "cancel"
+	UpstreamFailFail   UpstreamFailurePolicy = "fail"
+)
+
+// TaskDependency describes one upstream task and its release condition.
+type TaskDependency struct {
+	TaskID         string                  `json:"task_id"`
+	Condition      TaskDependencyCondition `json:"condition"`
+	OnUpstreamFail UpstreamFailurePolicy   `json:"on_upstream_fail,omitempty"`
+}
+
+// EffectiveOnUpstreamFail returns the normalized failure policy, defaulting
+// an omitted policy to cancel.
+func (d TaskDependency) EffectiveOnUpstreamFail() UpstreamFailurePolicy {
+	if d.OnUpstreamFail == "" {
+		return UpstreamFailCancel
+	}
+	return d.OnUpstreamFail
+}
+
 // TaskSpec is the opaque, secret-reference-only task submitted to nib.
 type TaskSpec struct {
-	TaskID              string          `json:"task_id"`
-	Owner               OwnerRef        `json:"owner"`
-	Executor            string          `json:"executor"`
-	Generation          uint64          `json:"generation"`
-	Priority            int32           `json:"priority"`
-	Resources           ResourceRequest `json:"resources"`
-	Payload             json.RawMessage `json:"payload"`
-	Inputs              []ArtifactRef   `json:"inputs,omitempty"`
-	SecretRefs          []SecretRef     `json:"secret_refs,omitempty"`
-	RequeueOnWorkerLoss *bool           `json:"requeue_on_worker_loss,omitempty"`
+	TaskID              string           `json:"task_id"`
+	Owner               OwnerRef         `json:"owner"`
+	Executor            string           `json:"executor"`
+	Generation          uint64           `json:"generation"`
+	Priority            int32            `json:"priority"`
+	Resources           ResourceRequest  `json:"resources"`
+	Payload             json.RawMessage  `json:"payload"`
+	Inputs              []ArtifactRef    `json:"inputs,omitempty"`
+	SecretRefs          []SecretRef      `json:"secret_refs,omitempty"`
+	DependsOn           []TaskDependency `json:"depends_on,omitempty"`
+	RequeueOnWorkerLoss *bool            `json:"requeue_on_worker_loss,omitempty"`
 }
 
 const (
-	TerminationReasonWorkerLost = "WORKER_LOST"
-	AttemptReasonWorkerLost     = "WORKER_LOST"
-	AttemptReasonEvacuated      = "EVACUATED"
+	TerminationReasonDependencyFailed = "DEPENDENCY_FAILED"
+	TerminationReasonWorkerLost       = "WORKER_LOST"
+	AttemptReasonWorkerLost           = "WORKER_LOST"
+	AttemptReasonEvacuated            = "EVACUATED"
 )
 
 // EffectiveRequeueOnWorkerLoss reports whether a started attempt can be replayed.
@@ -353,6 +388,46 @@ func (t TaskSpec) Validate() error {
 			return fmt.Errorf("task secret_ref %d: %w", index, err)
 		}
 	}
+	if err := t.validateDependencies(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (t TaskSpec) validateDependencies() error {
+	if len(t.DependsOn) > 64 {
+		return fmt.Errorf("task depends_on exceeds 64 edges")
+	}
+	seen := make(map[string]struct{}, len(t.DependsOn))
+	for index, dep := range t.DependsOn {
+		if err := validateDependency(index, t.TaskID, dep); err != nil {
+			return err
+		}
+		if _, exists := seen[dep.TaskID]; exists {
+			return fmt.Errorf("task depends_on[%d]: duplicate dependency %q", index, dep.TaskID)
+		}
+		seen[dep.TaskID] = struct{}{}
+	}
+	return nil
+}
+
+func validateDependency(index int, self string, dep TaskDependency) error {
+	if dep.TaskID == "" || strings.TrimSpace(dep.TaskID) != dep.TaskID {
+		return fmt.Errorf("task depends_on[%d]: task_id must be non-empty without surrounding whitespace", index)
+	}
+	if dep.TaskID == self {
+		return fmt.Errorf("task depends_on[%d]: task cannot depend on itself", index)
+	}
+	switch dep.Condition {
+	case DepOnSucceeded, DepOnReady, DepOnCompleted:
+	default:
+		return fmt.Errorf("task depends_on[%d]: unsupported condition %q", index, dep.Condition)
+	}
+	switch dep.OnUpstreamFail {
+	case "", UpstreamFailCancel, UpstreamFailFail:
+	default:
+		return fmt.Errorf("task depends_on[%d]: unsupported on_upstream_fail %q", index, dep.OnUpstreamFail)
+	}
 	return nil
 }
 
@@ -361,6 +436,7 @@ type TaskStatus string
 
 // The closed set of task statuses. Waiting and paused states hold zero leases.
 const (
+	TaskStatusWaitingDeps      TaskStatus = "WAITING_DEPS"
 	TaskStatusQueued           TaskStatus = "QUEUED"
 	TaskStatusClaiming         TaskStatus = "CLAIMING"
 	TaskStatusLaunching        TaskStatus = "LAUNCHING"
@@ -377,7 +453,7 @@ const (
 // Valid reports whether s belongs to the closed task status enumeration.
 func (s TaskStatus) Valid() bool {
 	switch s {
-	case TaskStatusQueued, TaskStatusClaiming, TaskStatusLaunching, TaskStatusRunning,
+	case TaskStatusWaitingDeps, TaskStatusQueued, TaskStatusClaiming, TaskStatusLaunching, TaskStatusRunning,
 		TaskStatusWaitingHuman, TaskStatusDecisionAnswered, TaskStatusPausing, TaskStatusPaused,
 		TaskStatusSucceeded, TaskStatusFailed, TaskStatusCanceled:
 		return true
