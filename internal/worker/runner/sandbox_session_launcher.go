@@ -5,7 +5,7 @@ import (
 
 	"github.com/hashicorp/go-plugin"
 
- harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 )
 
 // sandboxRPCSessionLauncher is the compile-time seam for SandboxManager-backed sessions.
