@@ -54,6 +54,10 @@ func (s *Server) handleSubmitTask(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &req, maxJSONBodyBytes) {
 		return
 	}
+	if len(req.Spec.DependsOn) > 0 {
+		s.submitDependentTask(w, r, &req)
+		return
+	}
 	if err := validateTaskSecretRefs(req.Spec.SecretRefs); err != nil {
 		writeAPIError(w, http.StatusUnprocessableEntity, "INVALID_SECRET_REF", "task secret_refs are invalid")
 		return

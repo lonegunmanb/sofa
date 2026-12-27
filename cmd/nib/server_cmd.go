@@ -283,6 +283,7 @@ func newServerBundle(
 		AppAPIToken:  base.appToken,
 		DevMode:      cfg.dev,
 		Tasks:        server.DaprTaskClient{ClientProvider: provider},
+		DepGate:      server.DaprDepGateClient{ClientProvider: provider},
 		Registry:     server.DaprRegistryClient{ClientProvider: provider},
 		Workers: server.DaprWorkerInvoker{
 			ClientProvider:   provider,

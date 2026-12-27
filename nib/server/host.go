@@ -9,6 +9,8 @@ import (
 	"github.com/dapr/go-sdk/actor"
 	"github.com/dapr/go-sdk/service/common"
 
+	"github.com/lonegunmanb/sofa/nib/actor/depgate"
+	depgatert "github.com/lonegunmanb/sofa/nib/actor/depgate/runtime"
 	genregistry "github.com/lonegunmanb/sofa/nib/actor/gen/registry"
 	gentask "github.com/lonegunmanb/sofa/nib/actor/gen/task"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
@@ -19,21 +21,24 @@ import (
 	"github.com/lonegunmanb/sofa/nib/sched"
 )
 
-// ActorHostConfig configures the generated TaskActor and ProcessRegistryActor
-// registration on the internal Dapr callback service.
+// ActorHostConfig configures the generated TaskActor, ProcessRegistryActor, and
+// (when configured) DependencyGateActor registration on the internal Dapr
+// callback service.
 type ActorHostConfig struct {
-	ClientProvider   DaprClientProvider
-	BaseContext      func() context.Context
-	SchedulerAlg     sched.ScoringStrategy
-	PinStore         artifact.PinStore
-	TerminalNotifier gentask.TerminalNotifier
+	ClientProvider    DaprClientProvider
+	BaseContext       func() context.Context
+	SchedulerAlg      sched.ScoringStrategy
+	PinStore          artifact.PinStore
+	TerminalNotifier  gentask.TerminalNotifier
+	ReadinessNotifier gentask.ReadinessNotifier
 	// WorkerEventsTopic overrides the PubSub topic worker lifecycle events are
 	// published to. Blank falls back to registry.DefaultWorkerEventsTopic.
 	WorkerEventsTopic string
 }
 
-// RegisterActors mounts TaskActor and ProcessRegistryActor on svc and returns the
-// Dapr relay bus bound to the same client provider.
+// RegisterActors mounts TaskActor and ProcessRegistryActor on svc, registers
+// DependencyGateActor when a client provider or notifier is configured, and
+// returns the Dapr relay bus bound to the same client provider.
 func RegisterActors(svc common.Service, cfg ActorHostConfig) (*relay.DaprRelayBus, error) {
 	if svc == nil {
 		return nil, errors.New("nib server: dapr service is required to register actors")
@@ -78,12 +83,59 @@ func RegisterActors(svc common.Service, cfg ActorHostConfig) (*relay.DaprRelayBu
 			Releaser:              gentask.InvokerClaimReleaser{Invoker: invoker},
 			RelayPublisher:        bus,
 			TerminalNotifier:      cfg.TerminalNotifier,
+			ReadinessNotifier:     cfg.ReadinessNotifier,
 			HasDaprClient:         cfg.ClientProvider != nil,
 			SuppressNonDaprOutbox: true,
 			BaseContext:           cfg.BaseContext,
 		})
 	})
+	if cfg.ClientProvider != nil || cfg.TerminalNotifier != nil || cfg.ReadinessNotifier != nil {
+		svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
+			return NewHostedDependencyGateActor(cfg.ClientProvider)
+		})
+	}
 	return bus, nil
+}
+
+// NewHostedDependencyGateActor returns the hosted dependency gate factory used
+// by both standalone and embedded actor registrations. It binds the rollback-safe
+// daprhost state manager whenever a Dapr client is available, preventing failed
+// transactions from leaking staged graph mutations into later turns.
+func NewHostedDependencyGateActor(provider DaprClientProvider) actor.ServerContext {
+	return &hostedDependencyGateActor{
+		DependencyGateActor: depgatert.NewDependencyGateActor(depgatert.Options{}),
+		provider:            provider,
+	}
+}
+
+type hostedDependencyGateActor struct {
+	*depgatert.DependencyGateActor
+	provider DaprClientProvider
+	fallback actor.StateManagerContext
+}
+
+func (a *hostedDependencyGateActor) SetID(id string) {
+	a.DependencyGateActor.SetID(id)
+	if a.fallback != nil {
+		a.installStateManager(a.fallback)
+	}
+}
+
+func (a *hostedDependencyGateActor) SetStateManager(sm actor.StateManagerContext) {
+	a.fallback = sm
+	a.installStateManager(sm)
+}
+
+func (a *hostedDependencyGateActor) installStateManager(sm actor.StateManagerContext) {
+	if a.provider != nil && a.ID() != "" {
+		if c := a.provider(); c != nil {
+			if bound := daprhost.NewActorStateManager(depgate.ActorType, a.ID(), c); bound != nil {
+				a.DependencyGateActor.SetStateManager(bound)
+				return
+			}
+		}
+	}
+	a.DependencyGateActor.SetStateManager(sm)
 }
 
 func relayEventProvider(provider DaprClientProvider, publisher relay.EventPublisher) func() relay.EventPublisher {

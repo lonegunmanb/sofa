@@ -17,6 +17,7 @@ import (
 
 	daprclient "github.com/dapr/go-sdk/client"
 
+	"github.com/lonegunmanb/sofa/nib/actor/depgate"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/relay"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
@@ -229,7 +230,80 @@ func (c DaprTaskClient) WorkerDead(ctx context.Context, taskID string, req *task
 	return &resp, nil
 }
 
+// DependenciesSatisfied implements TaskDepsClient.
+func (c DaprTaskClient) DependenciesSatisfied(
+	ctx context.Context, req *task.DependenciesSatisfiedReq,
+) (*task.DependenciesSatisfiedResp, error) {
+	if req == nil {
+		return nil, errors.New("nib server: DependenciesSatisfied request is nil")
+	}
+	var resp task.DependenciesSatisfiedResp
+	if err := c.invoke(ctx, req.TaskID, "DependenciesSatisfied", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// DependencyFailed implements TaskDepsClient.
+func (c DaprTaskClient) DependencyFailed(
+	ctx context.Context, req *task.DependencyFailedReq,
+) (*task.DependencyFailedResp, error) {
+	if req == nil {
+		return nil, errors.New("nib server: DependencyFailed request is nil")
+	}
+	var resp task.DependencyFailedResp
+	if err := c.invoke(ctx, req.TaskID, "DependencyFailed", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 var _ TaskClient = DaprTaskClient{}
+var _ TaskDepsClient = DaprTaskClient{}
+
+// DaprDepGateClient adapts a Dapr client to the namespace-scoped
+// DependencyGateActor boundary.
+type DaprDepGateClient struct {
+	ClientProvider DaprClientProvider
+}
+
+func (c DaprDepGateClient) invoke(ctx context.Context, namespace, method string, req, resp any) error {
+	namespace = strings.TrimSpace(namespace)
+	if namespace == "" {
+		return fmt.Errorf("nib server: namespace is required for DependencyGateActor/%s", method)
+	}
+	return invokeActorJSON(ctx, c.ClientProvider, depgate.ActorType, namespace, method, req, resp)
+}
+
+// RegisterBatch implements DepGateClient.
+func (c DaprDepGateClient) RegisterBatch(
+	ctx context.Context, req *depgate.RegisterBatchReq,
+) (*depgate.RegisterBatchResp, error) {
+	if req == nil {
+		return nil, errors.New("nib server: RegisterBatch request is nil")
+	}
+	var resp depgate.RegisterBatchResp
+	if err := c.invoke(ctx, req.Namespace, "RegisterBatch", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// EvaluateUpstream implements DepGateClient.
+func (c DaprDepGateClient) EvaluateUpstream(
+	ctx context.Context, req *depgate.EvaluateUpstreamReq,
+) (*depgate.EvaluateUpstreamResp, error) {
+	if req == nil {
+		return nil, errors.New("nib server: EvaluateUpstream request is nil")
+	}
+	var resp depgate.EvaluateUpstreamResp
+	if err := c.invoke(ctx, req.Namespace, "EvaluateUpstream", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+var _ DepGateClient = DaprDepGateClient{}
 
 // DaprRegistryClient adapts a Dapr client to the ProcessRegistryActor boundary.
 type DaprRegistryClient struct {

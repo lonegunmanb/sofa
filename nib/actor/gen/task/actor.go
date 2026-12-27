@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -24,6 +25,10 @@ import (
 // lock. It must not fail the committed turn.
 type TerminalNotifier func(receipt tasktypes.TerminalReceipt, owner model.OwnerRef)
 
+// ReadinessNotifier observes one committed readiness flip outside the turn
+// lock. It must not fail the committed turn.
+type ReadinessNotifier func(payload tasktypes.ReadinessChangedPayload)
+
 // Options configures the generated TaskActor boundaries.
 type Options struct {
 	ClientProvider        func() daprclient.Client
@@ -33,6 +38,7 @@ type Options struct {
 	Releaser              tasktypes.ClaimReleaser
 	RelayPublisher        relay.Publisher
 	TerminalNotifier      TerminalNotifier
+	ReadinessNotifier     ReadinessNotifier
 	HasDaprClient         bool
 	SuppressNonDaprOutbox bool
 	Fallback              actorrt.FallbackHandler
@@ -55,6 +61,7 @@ type taskDeps struct {
 	clientProvider        func() daprclient.Client
 	releasing             atomic.Bool
 	terminalNotifier      TerminalNotifier
+	readinessNotifier     ReadinessNotifier
 	suppressNonDaprOutbox bool
 	mirroring             atomic.Bool
 	mirrorMu              sync.Mutex
@@ -63,6 +70,8 @@ type taskDeps struct {
 	lastReleasedKey       string
 	pendingPin            tasktypes.ArtifactPin
 	hasPendingPin         bool
+	stagedReadiness       []tasktypes.ReadinessChangedPayload
+	committedReadiness    []tasktypes.ReadinessChangedPayload
 }
 
 // TaskLogic is the hand-written decision boundary of the generated actor.
@@ -114,6 +123,7 @@ func NewTaskActor(opts Options) *TaskActor {
 		baseContext:           opts.BaseContext,
 		clientProvider:        opts.ClientProvider,
 		terminalNotifier:      opts.TerminalNotifier,
+		readinessNotifier:     opts.ReadinessNotifier,
 		suppressNonDaprOutbox: opts.SuppressNonDaprOutbox,
 	}
 	logic := NewTaskLogicWithClock(clock)
@@ -203,6 +213,7 @@ func (a *TaskActor) ensureRetryReminder(ctx context.Context) {
 
 func (d *taskDeps) beforeSave(ctx context.Context, env *actorrt.PersistedEnvelope[TaskCtrl, TaskDomain]) error {
 	d.clearPendingPin()
+	d.stagePendingReadiness(env)
 	if err := d.materializeOutbox(env); err != nil {
 		return err
 	}
@@ -260,6 +271,47 @@ func hasUnackedTerminal(dom TaskDomain) bool {
 	return dom.Terminal != nil && dom.Terminal.AckedAt == nil && dom.Task != nil && dom.Task.ArtifactPin.Holder != ""
 }
 
+func (d *taskDeps) stagePendingReadiness(env *actorrt.PersistedEnvelope[TaskCtrl, TaskDomain]) {
+	var staged []tasktypes.ReadinessChangedPayload
+	for _, event := range env.Domain.PendingEvents {
+		if event.TargetMethod != taskdomain.ReadinessChangedEventMethod {
+			continue
+		}
+		var payload tasktypes.ReadinessChangedPayload
+		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+			continue
+		}
+		staged = append(staged, payload)
+	}
+	d.mirrorMu.Lock()
+	if len(d.stagedReadiness) > 0 {
+		d.committedReadiness = append(d.committedReadiness, d.stagedReadiness...)
+	}
+	d.stagedReadiness = staged
+	d.mirrorMu.Unlock()
+}
+
+func (d *taskDeps) promoteAndDrainReadiness() {
+	locked := d.actor != nil && d.actor.turnMu.TryLock()
+	d.mirrorMu.Lock()
+	if locked && len(d.stagedReadiness) > 0 {
+		d.committedReadiness = append(d.committedReadiness, d.stagedReadiness...)
+		d.stagedReadiness = nil
+	}
+	pending := d.committedReadiness
+	d.committedReadiness = nil
+	d.mirrorMu.Unlock()
+	if locked {
+		d.actor.turnMu.Unlock()
+	}
+	if d.readinessNotifier == nil {
+		return
+	}
+	for _, payload := range pending {
+		d.readinessNotifier(payload)
+	}
+}
+
 func (d *taskDeps) afterSaveError(
 	ctx context.Context,
 	_ *actorrt.PersistedEnvelope[TaskCtrl, TaskDomain],
@@ -270,6 +322,7 @@ func (d *taskDeps) afterSaveError(
 	pin := d.pendingPin
 	d.pendingPin = tasktypes.ArtifactPin{}
 	d.hasPendingPin = false
+	d.stagedReadiness = nil
 	d.mirrorMu.Unlock()
 	if !hasPending || d.pinner == nil || pin.Holder == "" {
 		return
@@ -338,7 +391,11 @@ func (d *taskDeps) unregisterRetry(ctx context.Context) {
 // the retry reminder re-drives it on the next turn. The atomic guard makes a
 // nested post-commit call from the same actor a no-op.
 func (d *taskDeps) afterCommit(ctx context.Context) {
-	if d == nil || d.actor == nil || d.actor.ID() == "" {
+	if d == nil {
+		return
+	}
+	d.promoteAndDrainReadiness()
+	if d.actor == nil || d.actor.ID() == "" {
 		return
 	}
 	d.processPendingReleases(ctx)
