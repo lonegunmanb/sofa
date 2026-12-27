@@ -4,10 +4,11 @@ name: Formal actor specs
 #
 # Every path that can change a verified artefact re-runs the gate. That includes
 # the generator, the runtime primitives, the domain packages under each actor
-# (both the legacy internal/actor tree and the extracted nib/actor tree) and the
-# committed verification tree itself, so hand-editing a generated *.gen.go or
-# silently rewriting proofs.lock.json cannot slip through with a "docs only"
-# change set.
+# (both the legacy internal/actor tree and the extracted nib/actor tree), every
+# first-party generated gen/<actor>/logic.go adapter anywhere in the root module
+# and the committed verification tree itself, so hand-editing a generated
+# *.gen.go or silently rewriting proofs.lock.json cannot slip through with a
+# "docs only" change set.
 on:
   push:
     branches: [main]
@@ -20,6 +21,7 @@ on:
       - 'cmd/sofa-spec-gen/**'
       - 'tools/linters/hookspurity/**'
       - 'cmd/hookspurity/**'
+      - '**/gen/*/logic.go'
       - 'internal/actor/merge/**'
       - 'internal/actor/registry/**'
       - 'internal/actor/gen/**'
@@ -49,6 +51,7 @@ on:
       - 'cmd/sofa-spec-gen/**'
       - 'tools/linters/hookspurity/**'
       - 'cmd/hookspurity/**'
+      - '**/gen/*/logic.go'
       - 'internal/actor/merge/**'
       - 'internal/actor/registry/**'
       - 'internal/actor/gen/**'
@@ -103,11 +106,14 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      # Domain purity gate: milliseconds, and it fails before any container work.
-      # The extracted nib/actor/*/domain packages are gated exactly like the
+      # Purity gate: milliseconds, and it fails before any container work.
+      # Covers actor domain packages plus every first-party
+      # gen/<actor>/logic.go adapter anywhere in the root module; sibling
+      # actor.go/effects.go files stay free to perform side effects. The
+      # extracted nib/actor/*/domain packages are gated exactly like the
       # internal/actor/*/domain ones they came from.
       - name: Hook purity
-        run: go run ./cmd/hookspurity ./internal/actor/... ./nib/...
+        run: go run ./cmd/hookspurity ./...
 
       - name: Fetch pinned TLC jar
         run: bash scripts/fetch-tla2tools.sh

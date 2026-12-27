@@ -1,7 +1,8 @@
 //go:build ignore
 
 // Command check-go-quality runs a portable gofmt check, go vet, golangci-lint,
-// deadcode reachability (diffed against scripts/deadcode-allowlist.txt),
+// hookspurity (actor domain packages and generated gen/<actor>/logic.go
+// adapters), deadcode reachability (diffed against scripts/deadcode-allowlist.txt),
 // nibboundary (when nib/ is affected), and go test -count=1 across Windows,
 // macOS, and Linux (both host and container sandboxes) without requiring POSIX
 // sh or tripping on Windows core.autocrlf CRLF checkouts or .sofa* runtime
@@ -100,6 +101,29 @@ func runDeadcodeCheck(env []string) error {
 	}
 	fmt.Fprintf(os.Stderr, "check-go-quality: deadcode gate passed (%d allowlisted unreachable function(s))\n", len(findings))
 	return nil
+}
+
+// runHookspurityCheck runs the actor domain and generated-adapter purity
+// analyzer over every package in the root module, so generated logic.go files
+// under any **/gen/<actor>/ tree are gated without a directory allowlist.
+func runHookspurityCheck(out io.Writer, env []string) error {
+	cmd := exec.Command("go", "run", "./cmd/hookspurity", "./...")
+	cmd.Env = env
+	cmd.Stdout = out
+	cmd.Stderr = out
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("hookspurity: %w", err)
+	}
+	return nil
+}
+
+// shouldRunHookspurity selects the purity gate for full runs and for incremental
+// changes that can affect actor domain packages or gen/<actor>/logic.go adapters.
+func shouldRunHookspurity(scope qualityScope) bool {
+	if scope.full || scope.lintAll {
+		return true
+	}
+	return gatequality.HookspurityAffected(scope.changedFiles)
 }
 
 type qualityScope struct {
@@ -806,6 +830,15 @@ func buildStaticGates(env []string, scope qualityScope) ([]namedGate, error) {
 			return gatequality.FormatFormalLockViolations(violations)
 		},
 	})
+
+	if shouldRunHookspurity(scope) {
+		gates = append(gates, namedGate{
+			name: "hookspurity",
+			fn: func(out io.Writer) error {
+				return runHookspurityCheck(out, env)
+			},
+		})
+	}
 
 	if enforcePendingImpl {
 		gates = append(gates, namedGate{

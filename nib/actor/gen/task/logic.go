@@ -2,11 +2,9 @@ package task
 
 import (
 	"fmt"
-	"time"
 
 	tasktypes "github.com/lonegunmanb/sofa/nib/actor/task"
 	taskdomain "github.com/lonegunmanb/sofa/nib/actor/task/domain"
-	"github.com/lonegunmanb/sofa/nib/actorrt"
 	"github.com/lonegunmanb/sofa/nib/model"
 )
 
@@ -16,17 +14,8 @@ type TaskDomain = taskdomain.State
 // ActorType is the Dapr actor type served by the generated state machine.
 const ActorType = tasktypes.ActorType
 
-// Config is the runtime configuration specialised to this actor's states.
-type Config = actorrt.Config[TaskCtrl, TaskDomain]
-
 // NewTaskDomain returns an empty task domain.
 func NewTaskDomain() TaskDomain { return taskdomain.NewState() }
-
-// TaskLogic is the hand-written decision boundary of the generated actor.
-type TaskLogic struct {
-	now  func() time.Time
-	deps *taskDeps
-}
 
 var _ TaskDomainLogic = (*TaskLogic)(nil)
 
@@ -35,24 +24,8 @@ func NewTaskLogic() *TaskLogic {
 	return NewTaskLogicWithClock(nil)
 }
 
-// NewTaskLogicWithClock returns logic with an injected clock for deterministic
-// tests.
-func NewTaskLogicWithClock(now func() time.Time) *TaskLogic {
-	if now == nil {
-		now = func() time.Time { return time.Now().UTC() }
-	}
-	return &TaskLogic{now: now}
-}
-
 // IsActorDomainLogic marks the type as generated-actor domain logic.
 func (l *TaskLogic) IsActorDomainLogic() {}
-
-func (l *TaskLogic) clock() time.Time {
-	if l == nil || l.now == nil {
-		return time.Time{}
-	}
-	return l.now()
-}
 
 // SubmitTask delegates to the pure submission decision.
 func (l *TaskLogic) SubmitTask(_ TaskCtrl, dom TaskDomain, req *tasktypes.SubmitTaskReq) (TaskDomain, SubmitOutcome, *tasktypes.SubmitTaskResp, error) {

@@ -39,6 +39,9 @@ type Options struct {
 	BaseContext           func() context.Context
 }
 
+// Config is the runtime configuration specialised to this actor's states.
+type Config = actorrt.Config[TaskCtrl, TaskDomain]
+
 // taskDeps holds the per-instance boundaries of the generated actor. It lives
 // on the hand-written TaskLogic because a spec without Effects generates no fx
 // field on the actor struct.
@@ -60,6 +63,28 @@ type taskDeps struct {
 	lastReleasedKey       string
 	pendingPin            tasktypes.ArtifactPin
 	hasPendingPin         bool
+}
+
+// TaskLogic is the hand-written decision boundary of the generated actor.
+type TaskLogic struct {
+	now  func() time.Time
+	deps *taskDeps
+}
+
+// NewTaskLogicWithClock returns logic with an injected clock for deterministic
+// tests.
+func NewTaskLogicWithClock(now func() time.Time) *TaskLogic {
+	if now == nil {
+		now = func() time.Time { return time.Now().UTC() }
+	}
+	return &TaskLogic{now: now}
+}
+
+func (l *TaskLogic) clock() time.Time {
+	if l == nil || l.now == nil {
+		return time.Time{}
+	}
+	return l.now()
 }
 
 var _ actor.ReminderCallee = (*TaskActor)(nil)

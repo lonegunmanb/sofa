@@ -52,6 +52,9 @@ type Options struct {
 	BaseContext       func() context.Context
 }
 
+// Config is the runtime configuration specialised to this actor's states.
+type Config = actorrt.Config[MergeCtrl, MergeDomain]
+
 // NewMergeActor constructs the generated MergeActor state machine.
 func NewMergeActor(opts Options) *MergeActor {
 	clock := opts.Clock

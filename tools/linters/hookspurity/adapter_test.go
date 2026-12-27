@@ -39,6 +39,7 @@ func TestHooksPurity_GeneratedAdapterAdversarial(t *testing.T) {
 	}{
 		{"internal actor with effectful siblings", "sofa/internal/actor/gen/impureadapter", []string{"actor.go", "effects.go", "logic.go"}, actorWants},
 		{"nib actor", "sofa/nib/actor/gen/impureadapter", []string{"logic.go"}, actorWants},
+		{"internal worker adapter outside domain roots", "sofa/internal/worker/gen/admission", []string{"effects.go", "logic.go"}, clockWants},
 		{"nib worker", "sofa/nib/worker/gen/workerstate", []string{"logic.go"}, clockWants},
 		{"nib session", "sofa/nib/session/gen/turngate", []string{"logic.go"}, clockWants},
 	} {
@@ -61,6 +62,23 @@ func TestHooksPurity_GeneratedAdapterAdversarial(t *testing.T) {
 	})
 }
 
+func TestHooksPurity_HP005AdapterFieldOwnership(t *testing.T) {
+	t.Run("effect-side field declared outside logic.go is exempt", func(t *testing.T) {
+		const pkg = "sofa/internal/worker/gen/effectboundary"
+		reports := runAdapterFixture(t, pkg, "effects.go", "logic.go")
+		if len(reports) != 0 {
+			t.Fatalf("expected zero diagnostics, got %v", reports)
+		}
+	})
+	t.Run("logic-side mutable field is checked regardless of defined type location", func(t *testing.T) {
+		const pkg = "sofa/internal/worker/gen/fieldboundary"
+		reports := runAdapterFixture(t, pkg, "effects.go", "logic.go")
+		if len(reports) != 0 {
+			t.Fatalf("expected the single wanted HP005 diagnostic, got %v", reports)
+		}
+	})
+}
+
 type adapterWant struct {
 	line    int
 	pattern string
@@ -77,15 +95,6 @@ func (r *adapterReports) Errorf(format string, args ...any) {
 func checkAdapterDiagnostics(t *testing.T, pkg string, wants []adapterWant, wantFiles ...string) {
 	t.Helper()
 	reports := runAdapterFixture(t, pkg, wantFiles...)
-
-	// Remove this baseline block when the analyzer starts checking adapter logic.
-	if !matchesMissingAdapterWants(pkg, reports, wants) {
-		t.Fatalf("%s: baseline did not reproduce the expected missing diagnostics:\ngot: %q\nwant: %q",
-			pkg, reports, missingAdapterReports(pkg, wants))
-	}
-	t.Logf("verified %d expected missing diagnostics", len(reports))
-	t.Skip("PENDING_IMPL: generated adapter logic.go reports the expected rules at the marked lines")
-
 	for _, report := range reports {
 		t.Error(report)
 	}

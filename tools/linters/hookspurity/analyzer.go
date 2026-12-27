@@ -2,7 +2,9 @@
 // enforces the HP001-HP005 purity rules on actor, turn, harness, and worker
 // domain packages: legacy internal/actor/*/domain plus the extracted
 // nib/actor/*/domain, nib/session/*/domain, nib/harness/*/domain, and
-// nib/worker/*/domain trees.
+// nib/worker/*/domain trees. It also checks the hand-written logic.go adapter
+// file inside every first-party gen/<actor> package while leaving the sibling
+// actor.go and effects.go files free to perform side effects.
 //
 // Actor domain packages are compiled twice: into production Go actor code and
 // into a TLA+ model. Any concurrency, wall-clock, random or mutable-service-state
@@ -30,19 +32,21 @@ const (
 	msgHP005 = "[HP005] mutating or holding mutable receiver field %q in domain service creates unpersisted state lost on Actor deactivation | FIX: keep service receiver fields strictly read-only scalars (or *slog.Logger); store all mutable maps/slices/pointers in the Domain state struct."
 )
 
-// Analyzer reports HP001-HP005 violations in actor domain packages.
+// Analyzer reports HP001-HP005 violations in actor domain packages and
+// generated actor logic.go adapters.
 var Analyzer = &analysis.Analyzer{
 	Name: "hookspurity",
-	Doc:  "checks that actor, turn, harness, and worker domain packages (internal/actor/*/domain, nib/actor/*/domain, nib/session/*/domain, nib/harness/*/domain, and nib/worker/*/domain) stay deterministic and free of concurrency, external I/O and mutable service state (HP001-HP005)",
+	Doc:  "checks that actor, turn, harness, and worker domain packages (internal/actor/*/domain, nib/actor/*/domain, nib/session/*/domain, nib/harness/*/domain, and nib/worker/*/domain) and generated gen/<actor>/logic.go adapters stay deterministic and free of concurrency, external I/O and mutable service state (HP001-HP005)",
 	Run:  run,
 }
 
 func run(pass *analysis.Pass) (any, error) {
-	if !isTargetDomainPkg(pass.Pkg) {
+	targets, ok := targetFiles(pass)
+	if !ok {
 		return nil, nil
 	}
 	services := collectServiceTypes(pass)
-	for _, file := range pass.Files {
+	for _, file := range targets {
 		checkConcurrencyImports(pass, file)
 		checkForbiddenImports(pass, file)
 		checkPackageVars(pass, file)
@@ -50,8 +54,31 @@ func run(pass *analysis.Pass) (any, error) {
 		checkConcurrencyNodes(pass, file)
 		checkReceiverWrites(pass, file, services)
 	}
-	checkServiceFields(pass, services)
+	checkServiceFields(pass, services, targets)
 	return nil, nil
+}
+
+// targetFiles selects the files the analyzer must inspect. Domain packages are
+// checked as a whole; generated gen/<actor> packages are checked through their
+// logic.go adapter only, so sibling actor.go and effects.go files stay exempt.
+func targetFiles(pass *analysis.Pass) ([]*ast.File, bool) {
+	if isTargetDomainPkg(pass.Pkg) {
+		return pass.Files, true
+	}
+	if !isTargetAdapterPkg(pass.Pkg) {
+		return nil, false
+	}
+	files := make([]*ast.File, 0, 1)
+	for _, file := range pass.Files {
+		if pass.Fset.File(file.Pos()) != nil &&
+			filepath.Base(pass.Fset.Position(file.Pos()).Filename) == "logic.go" {
+			files = append(files, file)
+		}
+	}
+	if len(files) == 0 {
+		return nil, false
+	}
+	return files, true
 }
 
 // isTargetDomainPkg matches both real module paths and analysistest GOPATH
@@ -79,6 +106,29 @@ var targetDomainScopes = []string{
 	"/nib/session/",
 	"/nib/harness/",
 	"/nib/worker/",
+}
+
+// isTargetAdapterPkg matches any first-party package directly below a gen
+// directory, for example .../internal/worker/gen/admission or
+// .../nib/worker/gen/workerstate. This is intentionally independent of the
+// legacy domain allowlist so generated adapters placed anywhere in the root
+// module reach the same gate. Deeper generated trees such as .../gen/merge/domain
+// keep their existing domain package scope instead.
+func isTargetAdapterPkg(pkg *types.Package) bool {
+	if pkg == nil {
+		return false
+	}
+	path := filepath.ToSlash(pkg.Path())
+	parts := strings.Split(path, "/")
+	if len(parts) < 2 || parts[len(parts)-2] != "gen" {
+		return false
+	}
+	for _, part := range parts {
+		if part == "vendor" {
+			return false
+		}
+	}
+	return parts[len(parts)-1] != ""
 }
 
 // HP001: concurrency primitives.
@@ -420,9 +470,15 @@ func hasPointerReceiverMethod(named *types.Named) bool {
 	return false
 }
 
-func checkServiceFields(pass *analysis.Pass, services serviceTypes) {
+func checkServiceFields(pass *analysis.Pass, services serviceTypes, targets []*ast.File) {
 	if services.empty() {
 		return
+	}
+	targetSet := map[*token.File]bool{}
+	for _, file := range targets {
+		if tf := pass.Fset.File(file.Pos()); tf != nil {
+			targetSet[tf] = true
+		}
 	}
 	// Deduplicate by field *object* identity rather than token.Pos. A named
 	// underlying struct can be reached through several service types, and
@@ -441,11 +497,18 @@ func checkServiceFields(pass *analysis.Pass, services serviceTypes) {
 			if isPureFieldType(field.Type(), map[types.Type]bool{}) {
 				continue
 			}
+			pos := serviceFieldPosition(pass, tn, field)
+			if len(targetSet) > 0 {
+				tf := pass.Fset.File(pos)
+				if tf == nil || !targetSet[tf] {
+					continue
+				}
+			}
 			if reported[field] {
 				continue
 			}
 			reported[field] = true
-			pass.Reportf(serviceFieldPosition(pass, tn, field), msgHP005, field.Name())
+			pass.Reportf(pos, msgHP005, field.Name())
 		}
 	}
 }
