@@ -276,3 +276,101 @@ type WSEvent struct {
 	Timestamp time.Time       `json:"timestamp"`
 	Payload   json.RawMessage `json:"payload"`
 }
+
+const (
+	TopologyEdgeScheduling = "scheduling"
+	TopologyEdgeLogical    = "logical"
+	RunNodeStatusPlanned   = "PLANNED"
+)
+
+// PlannedNode describes a node expected in a run before task submission.
+type PlannedNode struct {
+	TaskID        string   `json:"task_id"`
+	TaskKind      string   `json:"task_kind,omitempty"`
+	Executor      string   `json:"executor,omitempty"`
+	DisplayName   string   `json:"display_name,omitempty"`
+	DependsOn     []string `json:"depends_on,omitempty"`      //nolint:tmgocheck,nolintlint // keep the omission convention for nested response fields
+	ParentTaskIDs []string `json:"parent_task_ids,omitempty"` //nolint:tmgocheck,nolintlint // keep the omission convention for nested response fields
+}
+
+// RunRecord contains the persisted metadata and task membership of a run.
+type RunRecord struct {
+	RunID        string            `json:"run_id"`
+	Namespace    string            `json:"namespace"`
+	Service      string            `json:"service,omitempty"`
+	RunKind      string            `json:"run_kind,omitempty"`
+	DisplayName  string            `json:"display_name,omitempty"`
+	Labels       map[string]string `json:"labels,omitempty"`        //nolint:tmgocheck // optional frozen wire field omitted when empty by contract
+	PlannedNodes []PlannedNode     `json:"planned_nodes,omitempty"` //nolint:tmgocheck // optional frozen wire field omitted when empty by contract
+	TaskIDs      []string          `json:"task_ids,omitempty"`      //nolint:tmgocheck // optional frozen wire field omitted when empty by contract
+	CreatedAt    time.Time         `json:"created_at"`
+	UpdatedAt    time.Time         `json:"updated_at"`
+}
+
+// UpsertRunRequest carries run metadata without server managed fields.
+type UpsertRunRequest struct {
+	RunID        string            `json:"run_id"`
+	Namespace    string            `json:"namespace"`
+	Service      string            `json:"service,omitempty"`
+	RunKind      string            `json:"run_kind,omitempty"`
+	DisplayName  string            `json:"display_name,omitempty"`
+	Labels       map[string]string `json:"labels,omitempty"`
+	PlannedNodes []PlannedNode     `json:"planned_nodes,omitempty"`
+}
+
+// RunSummary adds derived status and task counts to a run record.
+type RunSummary struct {
+	RunRecord
+	Status     string         `json:"status"`
+	TaskCounts map[string]int `json:"task_counts,omitempty"` //nolint:tmgocheck // optional frozen wire field omitted when empty by contract
+}
+
+// RunFilter selects runs to list.
+type RunFilter struct {
+	Namespace string
+	Service   string
+	RunKind   string
+	Status    string
+	Limit     int
+}
+
+// ListRunsResponse carries the selected run summaries.
+type ListRunsResponse struct {
+	Runs []RunSummary `json:"runs"`
+}
+
+// TopologyNode represents a planned or submitted task in a run.
+type TopologyNode struct {
+	TaskID            string            `json:"task_id"`
+	Generation        uint64            `json:"generation,omitempty"`
+	Attempt           uint64            `json:"attempt,omitempty"`
+	Planned           bool              `json:"planned"`
+	Executor          string            `json:"executor,omitempty"`
+	TaskKind          string            `json:"task_kind,omitempty"`
+	DisplayName       string            `json:"display_name,omitempty"`
+	Status            string            `json:"status"`
+	Ready             bool              `json:"ready,omitempty"`
+	ReadinessMessage  string            `json:"readiness_message,omitempty"`
+	TerminationReason string            `json:"termination_reason,omitempty"`
+	LastAttemptReason string            `json:"last_attempt_reason,omitempty"`
+	StatusAnnotations map[string]string `json:"status_annotations,omitempty"` //nolint:tmgocheck,nolintlint // keep the omission convention for nested response fields
+	SchemaRef         string            `json:"schema_ref,omitempty"`
+	StageSnapshot     json.RawMessage   `json:"stage_snapshot,omitempty"`
+	CreatedAt         time.Time         `json:"created_at,omitempty"` //nolint:tmgocheck // preserve the frozen timestamp wire tag
+	UpdatedAt         time.Time         `json:"updated_at,omitempty"` //nolint:tmgocheck // preserve the frozen timestamp wire tag
+}
+
+// TopologyEdge describes a scheduling or logical relationship between tasks.
+type TopologyEdge struct {
+	From      string `json:"from"`
+	To        string `json:"to"`
+	EdgeKind  string `json:"edge_kind"`
+	Condition string `json:"condition,omitempty"`
+}
+
+// RunTopologyResponse carries a run and its task graph.
+type RunTopologyResponse struct {
+	Run   RunSummary     `json:"run"`
+	Nodes []TopologyNode `json:"nodes"`
+	Edges []TopologyEdge `json:"edges"`
+}

@@ -330,6 +330,17 @@ func (d TaskDependency) EffectiveOnUpstreamFail() UpstreamFailurePolicy {
 	return d.OnUpstreamFail
 }
 
+// RunRef identifies a run and carries optional grouping metadata.
+type RunRef struct {
+	RunID       string `json:"run_id"`
+	Service     string `json:"service,omitempty"`
+	RunKind     string `json:"run_kind,omitempty"`
+	DisplayName string `json:"display_name,omitempty"`
+}
+
+// Validate checks the run metadata.
+func (RunRef) Validate() error { return nil } // TODO: implement in Slice 294a.
+
 // TaskSpec is the opaque, secret-reference-only task submitted to nib.
 type TaskSpec struct {
 	TaskID              string           `json:"task_id"`
@@ -343,6 +354,10 @@ type TaskSpec struct {
 	SecretRefs          []SecretRef      `json:"secret_refs,omitempty"`
 	DependsOn           []TaskDependency `json:"depends_on,omitempty"`
 	RequeueOnWorkerLoss *bool            `json:"requeue_on_worker_loss,omitempty"`
+	Run                 *RunRef          `json:"run,omitempty"`
+	TaskKind            string           `json:"task_kind,omitempty"`
+	DisplayName         string           `json:"display_name,omitempty"`
+	ParentTaskIDs       []string         `json:"parent_task_ids,omitempty"`
 }
 
 const (
