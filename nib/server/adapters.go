@@ -1,11 +1,17 @@
 package server
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +22,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/actorrt"
 	"github.com/lonegunmanb/sofa/nib/worker"
+	"github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 
 // DaprClientProvider returns the authenticated Dapr client for the current
@@ -310,7 +317,44 @@ var _ ShutdownRegistryClient = DaprRegistryClient{}
 
 // DaprWorkerInvoker delivers control-plane service invocations to workers.
 type DaprWorkerInvoker struct {
-	ClientProvider DaprClientProvider
+	ClientProvider   DaprClientProvider
+	HTTPPort         int
+	HTTPPortProvider func() int
+	APIToken         string
+	APITokenProvider func() string
+	HTTPClient       *http.Client
+}
+
+// defaultStreamingHTTPClient is shared by streaming worker invocations so a
+// per-request http.Client never leaks its own Transport. Requests are bounded
+// solely by the caller context.
+var defaultStreamingHTTPClient = &http.Client{Timeout: 0}
+
+const (
+	maxWorkerInteractLineBytes = 4 << 20
+	maxWorkerErrorBodyBytes    = 1 << 20
+)
+
+// WorkerHTTPStatusError carries a non-200 worker or Dapr HTTP response. Code is
+// populated from either the worker {"code"} or Dapr {"errorCode"} envelope.
+type WorkerHTTPStatusError struct {
+	StatusCode int
+	Code       string
+	Message    string
+}
+
+// Error implements error.
+func (e *WorkerHTTPStatusError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Code != "" && e.Message != "" {
+		return fmt.Sprintf("worker http %d (%s): %s", e.StatusCode, e.Code, e.Message)
+	}
+	if e.Message != "" {
+		return fmt.Sprintf("worker http %d: %s", e.StatusCode, e.Message)
+	}
+	return fmt.Sprintf("worker http %d", e.StatusCode)
 }
 
 func (i DaprWorkerInvoker) invoke(ctx context.Context, appID, method string, req, resp any) error {
@@ -378,7 +422,145 @@ func (i DaprWorkerInvoker) EnqueueDecision(ctx context.Context, appID string, re
 	return &resp, nil
 }
 
+// InteractTask implements WorkerInteractInvoker over Dapr HTTP service
+// invocation so long-lived interaction streams are not buffered by unary gRPC.
+func (i DaprWorkerInvoker) InteractTask(
+	ctx context.Context,
+	appID string,
+	req *worker.InteractTaskReq,
+	onEvent func(executor.InteractEvent) error,
+) (*worker.InteractTaskResp, error) {
+	appID = strings.TrimSpace(appID)
+	if appID == "" {
+		return nil, errors.New("nib server: app_id is required for worker interact_task")
+	}
+	if req == nil {
+		return nil, errors.New("nib server: InteractTask request is nil")
+	}
+	port := i.resolveHTTPPort()
+	if port <= 0 {
+		return nil, errors.New("nib server: dapr http port is unavailable for worker interact_task")
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("nib server: encode worker interact_task request: %w", err)
+	}
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d/v1.0/invoke/%s/method/interact_task", port, url.PathEscape(appID))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body)) //nolint:gosec // G704: loopback Dapr sidecar with url.PathEscape'd appID
+	if err != nil {
+		return nil, fmt.Errorf("nib server: build worker interact_task request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if req.Stream {
+		httpReq.Header.Set("Accept", "application/x-ndjson")
+	}
+	if token := i.resolveAPIToken(); token != "" {
+		httpReq.Header.Set("dapr-api-token", token)
+	}
+	resp, err := i.streamingHTTPClient().Do(httpReq) //nolint:gosec // G704: request targets the local Dapr sidecar over loopback only
+	if err != nil {
+		return nil, fmt.Errorf("nib server: invoke worker interact_task %s: %w", appID, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, decodeWorkerHTTPStatusError(resp)
+	}
+	if req.Stream {
+		return decodeWorkerInteractNDJSON(resp.Body, onEvent)
+	}
+	var out worker.InteractTaskResp
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, fmt.Errorf("nib server: decode worker interact_task response: %w", err)
+	}
+	return &out, nil
+}
+
+func (i DaprWorkerInvoker) resolveHTTPPort() int {
+	if i.HTTPPortProvider != nil {
+		if port := i.HTTPPortProvider(); port > 0 {
+			return port
+		}
+	}
+	if i.HTTPPort > 0 {
+		return i.HTTPPort
+	}
+	raw := strings.TrimSpace(os.Getenv("DAPR_HTTP_PORT"))
+	if raw == "" {
+		return 0
+	}
+	port, err := strconv.Atoi(raw)
+	if err != nil || port <= 0 {
+		return 0
+	}
+	return port
+}
+
+func (i DaprWorkerInvoker) resolveAPIToken() string {
+	if i.APITokenProvider != nil {
+		if token := strings.TrimSpace(i.APITokenProvider()); token != "" {
+			return token
+		}
+	}
+	return strings.TrimSpace(i.APIToken)
+}
+
+func (i DaprWorkerInvoker) streamingHTTPClient() *http.Client {
+	if i.HTTPClient == nil {
+		return defaultStreamingHTTPClient
+	}
+	clone := *i.HTTPClient
+	clone.Timeout = 0
+	return &clone
+}
+
+func decodeWorkerHTTPStatusError(resp *http.Response) error {
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxWorkerErrorBodyBytes))
+	var envelope struct {
+		Code      string `json:"code"`
+		Message   string `json:"message"`
+		ErrorCode string `json:"errorCode"`
+	}
+	_ = json.Unmarshal(raw, &envelope)
+	message := strings.TrimSpace(envelope.Message)
+	if message == "" {
+		message = strings.TrimSpace(string(raw))
+	}
+	if message == "" {
+		message = http.StatusText(resp.StatusCode)
+	}
+	return &WorkerHTTPStatusError{
+		StatusCode: resp.StatusCode,
+		Code:       firstNonEmpty(envelope.Code, envelope.ErrorCode),
+		Message:    message,
+	}
+}
+
+func decodeWorkerInteractNDJSON(body io.Reader, onEvent func(executor.InteractEvent) error) (*worker.InteractTaskResp, error) {
+	scanner := bufio.NewScanner(body)
+	scanner.Buffer(make([]byte, 64*1024), maxWorkerInteractLineBytes)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var event executor.InteractEvent
+		if err := json.Unmarshal(line, &event); err != nil {
+			return nil, fmt.Errorf("nib server: decode worker interact event: %w", err)
+		}
+		if onEvent != nil {
+			if err := onEvent(event); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return &worker.InteractTaskResp{}, nil
+}
+
 var _ WorkerInvoker = DaprWorkerInvoker{}
+var _ WorkerInteractInvoker = DaprWorkerInvoker{}
 
 // DaprActorInvoker adapts Dapr actor invocation to the relay bridge.
 type DaprActorInvoker struct {

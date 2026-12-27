@@ -7,16 +7,22 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/stretchr/testify/require"
 
 	"github.com/lonegunmanb/sofa/nib/actor/task"
+	"github.com/lonegunmanb/sofa/nib/client"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/server"
 	"github.com/lonegunmanb/sofa/nib/worker"
@@ -40,6 +46,160 @@ func TestPublicInteractAdversarial(t *testing.T) {
 	t.Run("worker errors", testPublicInteractWorkerErrors)
 	t.Run("response modes", testPublicInteractResponseModes)
 	t.Run("SSE after first delta", testPublicInteractAfterDelta)
+}
+
+func TestPublicInteractSSEWorkerDisconnect(t *testing.T) {
+	t.Run("delta then clean EOF emits one failure terminal", func(t *testing.T) {
+		sidecar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			_, _ = fmt.Fprintln(w, `{"interaction_id":"i1","event_type":"delta"}`)
+			w.(http.Flusher).Flush()
+		}))
+		defer sidecar.Close()
+		w := &interactResponseSpy{ResponseRecorder: httptest.NewRecorder()}
+		servePublicInteract(t, server.Config{
+			Tasks:   runningInteractTasks(),
+			Workers: server.DaprWorkerInvoker{HTTPPort: loopbackInteractPort(t, sidecar)},
+		}, w, newPublicInteractRequest(interactAsk, interactSSE))
+		got := decodeInteractSSE(t, w.Body.String())
+		require.Len(t, got, 2)
+		require.Equal(t, executor.InteractEvent{InteractionID: "i1", EventType: "delta"}, got[0])
+		require.True(t, got[1].Terminal)
+		require.Equal(t, "i1", got[1].InteractionID)
+		require.Equal(t, "failed", got[1].EventType)
+		require.Equal(t, "WORKER_UNAVAILABLE", got[1].ErrorCode)
+	})
+
+	t.Run("terminal then truncated body emits no second terminal", func(t *testing.T) {
+		sidecar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.Header().Set("Content-Length", "512")
+			_, _ = fmt.Fprintln(w, `{"interaction_id":"i1","event_type":"completed","terminal":true}`)
+			w.(http.Flusher).Flush()
+		}))
+		defer sidecar.Close()
+		w := &interactResponseSpy{ResponseRecorder: httptest.NewRecorder()}
+		servePublicInteract(t, server.Config{
+			Tasks:   runningInteractTasks(),
+			Workers: server.DaprWorkerInvoker{HTTPPort: loopbackInteractPort(t, sidecar)},
+		}, w, newPublicInteractRequest(interactAsk, interactSSE))
+		got := decodeInteractSSE(t, w.Body.String())
+		require.Len(t, got, 1)
+		require.True(t, got[0].Terminal)
+		require.Equal(t, "i1", got[0].InteractionID)
+		require.Equal(t, "completed", got[0].EventType)
+	})
+
+	t.Run("zero-event clean EOF is an empty SSE success", func(t *testing.T) {
+		sidecar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer sidecar.Close()
+		w := &interactResponseSpy{ResponseRecorder: httptest.NewRecorder()}
+		servePublicInteract(t, server.Config{
+			Tasks:   runningInteractTasks(),
+			Workers: server.DaprWorkerInvoker{HTTPPort: loopbackInteractPort(t, sidecar)},
+		}, w, newPublicInteractRequest(interactAsk, interactSSE))
+		requireInteractSSEHeaders(t, w)
+		require.Empty(t, w.Body.String())
+		require.Len(t, w.flushedBodies, 1)
+	})
+
+	t.Run("events after a forwarded terminal are ignored", func(t *testing.T) {
+		spy := &interactWorkerSpy{invoke: func(_ context.Context, _ *worker.InteractTaskReq, emit func(executor.InteractEvent) error) (*worker.InteractTaskResp, error) {
+			require.NoError(t, emit(executor.InteractEvent{InteractionID: "i1", EventType: "completed", Terminal: true}))
+			require.NoError(t, emit(executor.InteractEvent{InteractionID: "i1", EventType: "failed", Terminal: true, ErrorCode: "INTERNAL"}))
+			return nil, nil
+		}}
+		w := &interactResponseSpy{ResponseRecorder: httptest.NewRecorder()}
+		servePublicInteract(t, server.Config{Tasks: runningInteractTasks(), Workers: spy}, w,
+			newPublicInteractRequest(interactAsk, interactSSE))
+		got := decodeInteractSSE(t, w.Body.String())
+		require.Len(t, got, 1)
+		require.Equal(t, "completed", got[0].EventType)
+		require.True(t, got[0].Terminal)
+	})
+}
+
+func TestPublicInteractSSERepeatedAccept(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		headers []string
+	}{
+		{name: "repeated fields", headers: []string{"application/json", interactSSE}},
+		{name: "combined field", headers: []string{"application/json, " + interactSSE}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spy := &interactWorkerSpy{invoke: func(_ context.Context, req *worker.InteractTaskReq, emit func(executor.InteractEvent) error) (*worker.InteractTaskResp, error) {
+				require.True(t, req.Stream)
+				return nil, emit(executor.InteractEvent{InteractionID: "i1", EventType: "completed", Terminal: true})
+			}}
+			w := &interactResponseSpy{ResponseRecorder: httptest.NewRecorder()}
+			req := newPublicInteractRequest(interactAsk, "")
+			for _, header := range tc.headers {
+				req.Header.Add("Accept", header)
+			}
+			servePublicInteract(t, server.Config{Tasks: runningInteractTasks(), Workers: spy}, w, req)
+			requireInteractSSEHeaders(t, w)
+			got := decodeInteractSSE(t, w.Body.String())
+			require.Len(t, got, 1)
+			require.True(t, got[0].Terminal)
+		})
+	}
+}
+
+func TestPublicInteractSSEBridgeLimit(t *testing.T) {
+	const (
+		limit = 4 << 20
+		start = `{"interaction_id":"i1","event_type":"completed","payload":"`
+		end   = `","terminal":true}`
+	)
+	for _, tc := range []struct {
+		name      string
+		lineBytes int
+	}{
+		{name: "QC repro line", lineBytes: limit - 1},
+		{name: "exact NDJSON scanner maximum", lineBytes: limit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := strings.Repeat("x", tc.lineBytes-1-len(start)-len(end))
+			line := start + payload + end + "\n"
+			require.Len(t, line, tc.lineBytes)
+			sidecar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/x-ndjson")
+				_, _ = io.WriteString(w, line)
+			}))
+			defer sidecar.Close()
+			public := httptest.NewServer(newTestServer(t, server.Config{
+				Tasks:   runningInteractTasks(),
+				Workers: server.DaprWorkerInvoker{HTTPPort: loopbackInteractPort(t, sidecar)},
+			}).PublicHandler())
+			defer public.Close()
+			var events []client.InteractEvent
+			err := client.New(public.URL, testAPIToken).InteractTaskStream(
+				context.Background(), "t1", &client.InteractTaskRequest{Method: "ask"},
+				func(event client.InteractEvent) error {
+					events = append(events, event)
+					return nil
+				},
+			)
+			require.NoError(t, err)
+			require.Len(t, events, 1)
+			require.True(t, events[0].Terminal)
+			require.Equal(t, "completed", events[0].EventType)
+			require.Equal(t, `"`+payload+`"`, string(events[0].Payload))
+		})
+	}
+}
+
+func loopbackInteractPort(t *testing.T, srv *httptest.Server) int {
+	t.Helper()
+	_, rawPort, err := net.SplitHostPort(srv.Listener.Addr().String())
+	require.NoError(t, err)
+	port, err := strconv.Atoi(rawPort)
+	require.NoError(t, err)
+	return port
 }
 
 func testPublicInteractValidation(t *testing.T) {
@@ -260,11 +420,8 @@ func servePublicInteract(t *testing.T, cfg server.Config, w *interactResponseSpy
 	routes, ok := h.(chi.Routes)
 	require.True(t, ok, "the public handler must expose its Chi route registration")
 	h.ServeHTTP(w, r)
-	if !routes.Match(chi.NewRouteContext(), r.Method, r.URL.Path) {
-		require.Equal(t, http.StatusNotFound, w.Code)
-		require.Equal(t, "NOT_FOUND", decodeResponse[map[string]string](t, w.ResponseRecorder)["code"])
-		t.Skip("PENDING_IMPL: mount authenticated POST /api/v1/tasks/{task_id}/interact")
-	}
+	require.True(t, routes.Match(chi.NewRouteContext(), r.Method, r.URL.Path),
+		"POST /api/v1/tasks/{task_id}/interact must be mounted")
 }
 
 type interactResponseSpy struct {
@@ -344,6 +501,64 @@ func interactWorkerReply() *worker.InteractTaskResp {
 		Events:        []executor.InteractEvent{{InteractionID: "i1", EventType: "delta", PayloadJSON: []byte(`{"n":1}`)}},
 		Terminal:      &executor.InteractEvent{InteractionID: "i1", EventType: "failed", PayloadJSON: []byte(`{"partial":true}`), Terminal: true, ErrorCode: "INTERNAL", ErrorMessage: "incomplete"},
 	}
+}
+
+func TestDaprInteractCallerDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	wantDeadline, _ := ctx.Deadline()
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			var seen time.Time
+			transport := interactDaprTransport(func(r *http.Request) (*http.Response, error) {
+				seen, _ = r.Context().Deadline()
+				body := `{"interaction_id":"i1"}`
+				if stream {
+					body = ""
+				}
+				return daprInteractResponse(http.StatusOK, io.NopCloser(strings.NewReader(body))), nil
+			})
+			original := &http.Client{Timeout: 5 * time.Second, Transport: transport}
+			inv := server.DaprWorkerInvoker{HTTPPort: 3500, HTTPClient: original}
+			req := &worker.InteractTaskReq{TaskID: "t1", Method: "ask", Stream: stream}
+			resp, err := inv.InteractTask(ctx, "worker", req, nil)
+			require.NoError(t, err)
+			require.Equal(t, wantDeadline, seen)
+			require.Equal(t, 5*time.Second, original.Timeout)
+			require.Equal(t, reflect.ValueOf(transport).Pointer(), reflect.ValueOf(original.Transport).Pointer())
+			if !stream {
+				require.Equal(t, "i1", resp.InteractionID)
+			}
+		})
+	}
+	t.Run("preserves redirect policy and cookie jar", func(t *testing.T) {
+		jar, err := cookiejar.New(nil)
+		require.NoError(t, err)
+		redirectCalled := false
+		transport := interactDaprTransport(func(*http.Request) (*http.Response, error) {
+			resp := daprInteractResponse(http.StatusFound, io.NopCloser(strings.NewReader("")))
+			resp.Header.Set("Location", "http://127.0.0.1:3500/redirected")
+			resp.Header.Add("Set-Cookie", "sid=abc; Path=/")
+			return resp, nil
+		})
+		original := &http.Client{
+			Timeout:   5 * time.Second,
+			Transport: transport,
+			Jar:       jar,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				redirectCalled = true
+				return http.ErrUseLastResponse
+			},
+		}
+		inv := server.DaprWorkerInvoker{HTTPPort: 3500, HTTPClient: original}
+		_, err = inv.InteractTask(context.Background(), "worker", &worker.InteractTaskReq{TaskID: "t1", Method: "get"}, nil)
+		require.Error(t, err)
+		require.True(t, redirectCalled, "injected CheckRedirect must be preserved")
+		target, err := url.Parse("http://127.0.0.1:3500/")
+		require.NoError(t, err)
+		require.Len(t, jar.Cookies(target), 1, "injected cookie jar must be preserved")
+		require.Equal(t, 5*time.Second, original.Timeout)
+	})
 }
 
 func TestDaprInteractAdversarial(t *testing.T) {
@@ -579,9 +794,6 @@ type interactWorkerAPI interface {
 
 func requireDaprInteract(t *testing.T, inv server.DaprWorkerInvoker) interactWorkerAPI {
 	t.Helper()
-	if _, present := reflect.TypeOf(inv).MethodByName("InteractTask"); !present {
-		t.Skip("PENDING_IMPL: DaprWorkerInvoker.InteractTask performs streaming Dapr HTTP service invocation with the caller context")
-	}
 	api, ok := any(inv).(interactWorkerAPI)
 	require.True(t, ok, "DaprWorkerInvoker.InteractTask must match WorkerInteractInvoker")
 	return api
@@ -598,9 +810,6 @@ type daprInteractConfig struct {
 func daprInteractInvoker(t *testing.T, cfg daprInteractConfig) server.DaprWorkerInvoker {
 	t.Helper()
 	var inv server.DaprWorkerInvoker
-	if _, present := reflect.TypeOf(inv).MethodByName("InteractTask"); !present {
-		return inv // The public route test can still issue its request before gating on registration.
-	}
 	v := reflect.ValueOf(&inv).Elem()
 	for name, value := range map[string]any{
 		"HTTPPort": cfg.port, "HTTPPortProvider": cfg.portProvider, "APIToken": cfg.token,

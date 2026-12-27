@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -40,7 +41,7 @@ func (m clientInteractMode) request() string {
 
 func TestClientInteractAdversarial(t *testing.T) {
 	// Probe 1: both SDK methods must preserve the client configuration used by sibling operations.
-	// Probe 2: SSE scanner tests cover the line limit including the data prefix and delimiter.
+	// Probe 2: SSE tests cover the bounded data value separately from framing and the aggregate event bound.
 	// Probe 3: the independent HTTP transport captures serialized requests and caller deadlines.
 	// Probe 4: cancellation while the transport is blocked and early stream stop cover cleanup.
 	// Probe 5: both SDK methods cross the HTTP seam for success and structured non-200 responses.
@@ -52,8 +53,45 @@ func TestClientInteractAdversarial(t *testing.T) {
 		})
 	}
 	t.Run("SSE comments multiline and EOF", testClientInteractSSEParser)
+	t.Run("SSE standard lines", testClientInteractSSEStandardLines)
 	t.Run("SSE scanner limit", testClientInteractSSELimit)
+	t.Run("SSE aggregate limit", testClientInteractSSEAggregateLimit)
 	t.Run("SSE early stop and body close", testClientInteractSSEEarlyStop)
+}
+
+func TestClientInteractSSEHTTPStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		wantError  bool
+		wantStatus int
+	}{
+		{name: "no content is not SSE success", status: http.StatusNoContent, wantError: true, wantStatus: http.StatusNoContent},
+		{name: "empty 200 SSE is success", status: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.status == http.StatusOK {
+					w.Header().Set("Content-Type", "text/event-stream")
+				}
+				w.WriteHeader(tc.status)
+			}))
+			defer srv.Close()
+			calls := 0
+			err := client.New(srv.URL, "").InteractTaskStream(
+				context.Background(), "t1", &client.InteractTaskRequest{Method: "ask"},
+				func(client.InteractEvent) error { calls++; return nil },
+			)
+			require.Zero(t, calls)
+			if !tc.wantError {
+				require.NoError(t, err)
+				return
+			}
+			var apiErr *client.APIError
+			require.ErrorAs(t, err, &apiErr)
+			require.Equal(t, tc.wantStatus, apiErr.StatusCode)
+		})
+	}
 }
 
 func testClientInteractWire(t *testing.T, mode clientInteractMode) {
@@ -184,23 +222,24 @@ func testClientInteractSSEParser(t *testing.T) {
 
 func testClientInteractSSELimit(t *testing.T) {
 	const limit = 4 << 20
-	const head = `data: {"interaction_id":"i1","event_type":"delta","payload":` + `"`
-	const suffix = "\"}\n"
+	const head = `{"interaction_id":"i1","event_type":"delta","payload":"`
+	const suffix = `"}`
 	for _, tc := range []struct {
 		name      string
-		lineSize  int // includes the data prefix and first newline
+		dataSize  int // length of the SSE data field value, excluding "data: " and delimiter
 		wantError bool
 	}{
-		{"just under 4 MiB", limit - 1, false},
-		{"over 4 MiB", limit + 1, true},
+		{"max worker NDJSON payload", limit - 1, false},
+		{"full 4 MiB payload", limit, false},
+		{"over 4 MiB payload", limit + 1, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			payload := strings.Repeat("x", tc.lineSize-len(head)-len(suffix))
-			line := head + payload + suffix
-			require.Len(t, line, tc.lineSize)
-			want := strings.TrimSpace(strings.TrimPrefix(line, "data: "))
-			require.True(t, json.Valid([]byte(want)))
-			c := clientWithSSEBody(io.NopCloser(strings.NewReader("event: interact\n" + line + "\n")))
+			payload := strings.Repeat("x", tc.dataSize-len(head)-len(suffix))
+			dataValue := head + payload + suffix
+			require.Len(t, dataValue, tc.dataSize)
+			require.True(t, json.Valid([]byte(dataValue)))
+			wire := "event: interact\ndata: " + dataValue + "\n\n"
+			c := clientWithSSEBody(io.NopCloser(strings.NewReader(wire)))
 			var seen []reflect.Value
 			call := prepareClientInteract(t, c, clientInteractStream, func(ev reflect.Value) error { seen = append(seen, ev); return nil })
 			_, err := call(context.Background())
@@ -224,6 +263,54 @@ func testClientInteractSSELimit(t *testing.T) {
 			require.Equal(t, "delta", event.EventType)
 		})
 	}
+}
+
+func testClientInteractSSEStandardLines(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wire string
+	}{
+		{
+			name: "bare CR line endings",
+			wire: strings.Join([]string{"event: interact", "data: " + clientInteractTerminal, "", ""}, "\r"),
+		},
+		{
+			name: "CRLF line endings",
+			wire: strings.Join([]string{"event: interact", "data: " + clientInteractTerminal, "", ""}, "\r\n"),
+		},
+		{
+			name: "leading BOM before first data field",
+			wire: "\uFEFFdata: " + clientInteractTerminal + "\n\n",
+		},
+		{
+			name: "leading BOM before comment",
+			wire: "\uFEFF: keepalive\n\ndata: " + clientInteractTerminal + "\n\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := clientWithSSEBody(io.NopCloser(strings.NewReader(tc.wire)))
+			var events []client.InteractEvent
+			err := c.InteractTaskStream(
+				context.Background(), "t1", &client.InteractTaskRequest{Method: "ask"},
+				func(ev client.InteractEvent) error { events = append(events, ev); return nil },
+			)
+			require.NoError(t, err)
+			require.Len(t, events, 1)
+			require.True(t, events[0].Terminal)
+			require.Equal(t, "failed", events[0].EventType)
+		})
+	}
+}
+
+func testClientInteractSSEAggregateLimit(t *testing.T) {
+	const limit = 4 << 20
+	line := "data: " + strings.Repeat("x", (limit/2)+1) + "\n"
+	c := clientWithSSEBody(io.NopCloser(strings.NewReader(line + line + "\n")))
+	var seen []reflect.Value
+	call := prepareClientInteract(t, c, clientInteractStream, func(ev reflect.Value) error { seen = append(seen, ev); return nil })
+	_, err := call(context.Background())
+	require.ErrorIs(t, err, bufio.ErrTooLong)
+	require.Empty(t, seen)
 }
 
 func testClientInteractSSEEarlyStop(t *testing.T) {
@@ -333,12 +420,7 @@ func prepareClientInteract(t *testing.T, c *client.Client, mode clientInteractMo
 	require.True(t, json.Valid([]byte(mode.request())))
 	method := reflect.ValueOf(c).MethodByName(mode.method)
 	stream := mode.accept == "text/event-stream"
-	if !method.IsValid() {
-		if stream {
-			t.Skip("PENDING_IMPL: Client.InteractTaskStream posts with Accept: text/event-stream and dispatches SSE frames under the caller context")
-		}
-		t.Skip("PENDING_IMPL: Client.InteractTask posts the synchronous JSON request and decodes InteractTaskResponse under the caller context")
-	}
+	require.True(t, method.IsValid(), "Client.%s must be implemented", mode.method)
 	typ := method.Type()
 	wantIn, wantOut := 3, 2
 	if stream {
