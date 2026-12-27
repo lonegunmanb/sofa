@@ -20,7 +20,7 @@ func TestBuildRunArgsMountsPreviousEpochReferenceReadOnly(t *testing.T) {
 
 	abs, err := filepath.Abs(prev)
 	require.NoError(t, err)
-	assertFlagPair(t, args, "-v", abs+":"+sandboxruntime.ContainerPreviousEpochDir+":ro")
+	assertFlagPair(t, args, "-v", abs+":/.nib/prev_epoch:ro")
 }
 
 func TestNodeContainerLayoutCarriesPreviousEpochReference(t *testing.T) {

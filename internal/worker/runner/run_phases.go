@@ -635,6 +635,7 @@ func (s *runState) qcRoundParams(containerQC *containerQCWorkspace, promptOverri
 		QCSkillsRoot:        qcSkillsRoot,
 		ToolIPCDir:          s.roots.qcToolIPCDir,
 		QCReprosDir:         s.roots.qcReprosDir,
+		DualRoot:            s.usesDualRootNodeContainer(),
 		OnSessionConfig: func(cfg harnessruntime.SessionConfig) {
 			s.lastQCBase = cfg
 		},
@@ -757,6 +758,7 @@ func (s *runState) duoReviewParams(qcRes session.QCResult) duoReviewArbitrationP
 		ArtifactsDir:      s.qcArtifactsDir,
 		ImportsDir:        s.qcImportsDir,
 		QCReprosDir:       s.roots.qcReprosDir,
+		DualRoot:          s.usesDualRootNodeContainer(),
 		NodeContainer:     s.nodeContainer,
 	}
 }
@@ -853,6 +855,7 @@ func (r *WorkerRunner) runNegotiationRework(ctx context.Context, st *runState) (
 				SessionStoreDir:  st.roots.qcStoreDir,
 				ToolIPCDir:       st.roots.qcToolIPCDir,
 				QCReprosDir:      st.roots.qcReprosDir,
+				DualRoot:         st.usesDualRootNodeContainer(),
 				HostQC:           st.hostQC,
 				RetryPolicy:      st.lastQCRetry,
 				HostOS:           st.cfg.hostOS,

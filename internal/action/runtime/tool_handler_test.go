@@ -67,7 +67,7 @@ func (c *toolActionTestCompiler) Compile(ctx context.Context, spec plan.ToolSpec
 		ToolID:        spec.ID,
 		CacheKey:      "toolActionTest",
 		BinaryPath:    binaryPath,
-		ContainerPath: "/.sofa/ro/tools/" + spec.ID,
+		ContainerPath: "/.nib/tools/" + spec.ID,
 		TargetOS:      c.targetOS,
 		TargetArch:    c.targetArch,
 	}, nil
@@ -619,7 +619,7 @@ func TestToolActionContainerGoTool(t *testing.T) {
 	require.Len(t, h.runner.runs, 1)
 
 	run := h.runner.runs[0]
-	require.Equal(t, "/.sofa/ro/tools/list_files", run.Command[0])
+	require.Equal(t, "/.nib/tools/list_files", run.Command[0])
 	require.Equal(t, "/workspace", run.WorkingDir)
 	require.Equal(t, req.WorkDir, run.HostWorkspaceDir)
 	require.Equal(t, filepath.Join(req.WorkDir, ".sofa-tools"), run.ToolsDir)
@@ -648,6 +648,57 @@ func TestToolActionContainerGoTool(t *testing.T) {
 	})
 }
 
+func TestQC283AOneShotActionToolPathsMatchContainerBinds(t *testing.T) {
+	tool := toolActionTestGoSpec(t, "list_files")
+	h := newToolActionTestHarness(t, tool, toolActionTestContainerSandbox())
+	h.useLinuxCompiler(t)
+	h.runner.fn = func(_ int, run ContainerRunRequest) (ContainerRunResult, error) {
+		require.Equal(t, "/.nib/tools/list_files", run.Command[0])
+		require.NotEmpty(t, run.ToolsDir)
+		require.NotEmpty(t, run.ToolIPCDir)
+		resultPath := run.Env[toolruntime.ToolResultPathEnv]
+		require.True(t, strings.HasPrefix(resultPath, toolruntime.ContainerToolIPCDir+"/"), resultPath)
+		args, err := sandboxruntime.BuildRunArgs(sandboxruntime.SessionMountLayout{
+			Sandbox:          run.Sandbox,
+			HostOS:           "linux",
+			HostWorkspaceDir: run.HostWorkspaceDir,
+			BundleDir:        run.BundleDir,
+			ImportsDir:       run.ImportsDir,
+			ToolsDir:         run.ToolsDir,
+			ToolIPCDir:       run.ToolIPCDir,
+			Entrypoint:       run.Command[0],
+			Args:             run.Command[1:],
+		})
+		require.NoError(t, err)
+		mounts := toolActionTestMountSources(t, args)
+		require.Equal(t, run.ToolsDir, mounts["/.nib/tools"])
+		require.Equal(t, run.ToolIPCDir, mounts["/.nib/tool-ipc"])
+		hostResult := filepath.Join(run.ToolIPCDir, filepath.FromSlash(
+			strings.TrimPrefix(resultPath, toolruntime.ContainerToolIPCDir+"/"),
+		))
+		require.NoError(t, os.WriteFile(hostResult, []byte(`{"accepted":true,"output":{"count":7}}`), 0o600))
+		return ContainerRunResult{}, nil
+	}
+
+	res, err := h.handler().Execute(context.Background(), h.request(t, toolActionTestConfig(".go")))
+	require.NoError(t, err)
+	require.Equal(t, int64(7), toolActionTestInt(t, res.Output.GetAttr("count")))
+}
+
+func toolActionTestMountSources(t *testing.T, args []string) map[string]string {
+	t.Helper()
+	mounts := make(map[string]string)
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] != "-v" {
+			continue
+		}
+		parts := strings.Split(args[i+1], ":")
+		require.Len(t, parts, 3, "unexpected volume flag %q", args[i+1])
+		mounts[parts[1]] = parts[0]
+	}
+	return mounts
+}
+
 // ---------------------------------------------------------------------------
 // T009 — container external_tool
 // ---------------------------------------------------------------------------
@@ -670,7 +721,7 @@ func TestToolActionContainerExternalTool(t *testing.T) {
 
 	require.Len(t, h.runner.runs, 1)
 	run := h.runner.runs[0]
-	require.Equal(t, "/.sofa/ro/bundle/config/run.sh", run.Command[0])
+	require.Equal(t, "/.nib/bundle/config/run.sh", run.Command[0])
 	require.Equal(t, "/workspace/sub", run.WorkingDir)
 	require.Empty(t, run.ToolsDir, "external tools never stage a tools dir")
 	require.Empty(t, h.compiler.calls)

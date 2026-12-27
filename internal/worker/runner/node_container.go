@@ -212,6 +212,9 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 	if strings.TrimSpace(p.SofaRORootDir) != "" && strings.TrimSpace(p.SofaRWRootDir) != "" {
 		target.HarnessMountByRole = harnessMountByRole
 		target.ContainerPluginDir = sandboxruntime.ContainerRWPluginDir
+		target.DualRoot = true
+	} else {
+		target.ContainerPluginDir = sandboxruntime.ContainerPluginDirForRoot("/.sofa")
 	}
 	return target, nil
 }

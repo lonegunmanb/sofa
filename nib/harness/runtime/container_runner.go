@@ -21,19 +21,18 @@ import (
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 )
 
-const containerPluginUnixDir = "/.sofa/rw/plugin"
-
 // ContainerRunner implements hashicorp/go-plugin's runner.Runner and runner.AddrTranslator
 // to execute an external AgentHarness plugin as the primary PID inside a Podman/OCI container.
 type ContainerRunner struct {
-	runtimeBin        string
-	containerName     string
-	hostOS            string
-	hostTmpDir        string
-	runArgs           []string
-	useTCP            bool
-	supportsRmTimeout bool
-	logger            hclog.Logger
+	runtimeBin         string
+	containerName      string
+	hostOS             string
+	hostTmpDir         string
+	containerPluginDir string
+	runArgs            []string
+	useTCP             bool
+	supportsRmTimeout  bool
+	logger             hclog.Logger
 
 	cmd        *exec.Cmd
 	stdout     io.ReadCloser
@@ -95,7 +94,8 @@ func newContainerRunner(
 	if cmd != nil {
 		srcEnv = cmd.Env
 	}
-	handshakeEnv := buildContainerHandshakeEnv(srcEnv, useTCP, sandboxruntime.ContainerPluginPort)
+	containerPluginDir := sandboxruntime.ContainerPluginDirForRoot(baseLayout.ContainerRoot)
+	handshakeEnv := buildContainerHandshakeEnv(srcEnv, useTCP, sandboxruntime.ContainerPluginPort, containerPluginDir)
 	layout.HandshakeEnv = handshakeEnv
 
 	if !useTCP {
@@ -112,15 +112,16 @@ func newContainerRunner(
 	}
 
 	return &ContainerRunner{
-		runtimeBin:        backend.CLIBin,
-		containerName:     layout.ContainerName,
-		hostOS:            hostOS,
-		hostTmpDir:        tmpDir,
-		runArgs:           runArgs,
-		useTCP:            useTCP,
-		supportsRmTimeout: backend.SupportsRmTimeout,
-		logger:            logger,
-		waitDone:          make(chan struct{}),
+		runtimeBin:         backend.CLIBin,
+		containerName:      layout.ContainerName,
+		hostOS:             hostOS,
+		hostTmpDir:         tmpDir,
+		containerPluginDir: containerPluginDir,
+		runArgs:            runArgs,
+		useTCP:             useTCP,
+		supportsRmTimeout:  backend.SupportsRmTimeout,
+		logger:             logger,
+		waitDone:           make(chan struct{}),
 	}, nil
 }
 
@@ -128,7 +129,10 @@ func newContainerRunner(
 // socket mode pins the mounted plugin directory, TCP mode strips the socket variables and pins the
 // published container port. useTCP is true for non-Linux hosts and isolated kernels; containerPort
 // is the loopback listener of the role (19500 for work/qc, 19501/19502 for duo_review experts).
-func buildContainerHandshakeEnv(cmdEnv []string, useTCP bool, containerPort int) []string {
+func buildContainerHandshakeEnv(cmdEnv []string, useTCP bool, containerPort int, containerPluginUnixDir string) []string {
+	if containerPluginUnixDir == "" {
+		containerPluginUnixDir = sandboxruntime.DefaultContainerRoot + "/plugin"
+	}
 	var out []string
 	for _, entry := range cmdEnv {
 		key, _, ok := strings.Cut(entry, "=")
@@ -320,9 +324,9 @@ func (r *ContainerRunner) PluginToHost(pluginNet, pluginAddr string) (string, st
 			return "", "", fmt.Errorf("expected unix network on linux host, got %q (%q)", pluginNet, pluginAddr)
 		}
 		cleaned := path.Clean(pluginAddr)
-		prefix := containerPluginUnixDir + "/"
+		prefix := r.containerPluginDir + "/"
 		if !strings.HasPrefix(cleaned, prefix) {
-			return "", "", fmt.Errorf("plugin unix socket %q must live under %s", pluginAddr, containerPluginUnixDir)
+			return "", "", fmt.Errorf("plugin unix socket %q must live under %s", pluginAddr, r.containerPluginDir)
 		}
 		rel := strings.TrimPrefix(cleaned, prefix)
 		if rel == "" || strings.Contains(rel, "/") || rel == "." || rel == ".." {

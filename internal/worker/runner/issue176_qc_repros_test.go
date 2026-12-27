@@ -22,13 +22,13 @@ import (
 )
 
 func TestIssue176_DefaultOnPromptsAndRoleMounts(t *testing.T) {
-	t.Run("container QC prompt advertises /.sofa/rw/qc-repros and repro_file by default", func(t *testing.T) {
+	t.Run("container QC prompt advertises /.sofa/qc-repros and repro_file by default", func(t *testing.T) {
 		prompt := buildQCSystemPrompt(qcRuntimeContractInput{
 			SandboxRuntime: "docker",
 			WorkingDir:     "/workspace",
 		})
-		assert.Contains(t, prompt, sandboxruntime.ContainerQCReprosDir)
-		assert.Contains(t, prompt, sandboxruntime.QCReprosEnvVar)
+		assert.Contains(t, prompt, ContainerQCReprosDir)
+		assert.Contains(t, prompt, QCReprosEnvVar)
 		assert.Contains(t, prompt, "repro_file")
 		assert.Contains(t, prompt, "Keep `/workspace` untouched")
 	})
@@ -41,7 +41,7 @@ func TestIssue176_DefaultOnPromptsAndRoleMounts(t *testing.T) {
 			QCReprosDir:    hostRepros,
 		})
 		assert.Contains(t, prompt, hostRepros)
-		assert.Contains(t, prompt, sandboxruntime.QCReprosEnvVar)
+		assert.Contains(t, prompt, QCReprosEnvVar)
 		assert.Contains(t, prompt, "repro_file")
 	})
 
@@ -66,7 +66,7 @@ func TestIssue176_DefaultOnPromptsAndRoleMounts(t *testing.T) {
 		}
 		verdict := session.QCVerdict{Decision: "revise", Summary: "2 blockers"}
 		rework := formatQCRevisePrompt(verdict, issues)
-		assert.Contains(t, rework, "Repro test file (read-only): /.sofa/rw/qc-repros/r1_nil_deref_test.go")
+		assert.Contains(t, rework, "Repro test file (read-only): /.sofa/qc-repros/r1_nil_deref_test.go")
 		assert.Contains(t, rework, "confirm it fails (red)")
 		assert.Contains(t, rework, "passes (green)")
 
@@ -101,11 +101,11 @@ func TestIssue176_DefaultOnPromptsAndRoleMounts(t *testing.T) {
 			QCLedger:       ledger,
 		})
 		assert.Contains(t, workPrompt, "repro_file")
-		assert.Contains(t, workPrompt, "/.sofa/rw/qc-repros")
+		assert.Contains(t, workPrompt, "/.sofa/qc-repros")
 		assert.Contains(t, workPrompt, "- Repro file: r1_bug_test.go")
 
-		recovered := formatRecoveredQCPromptWithReprosRoot(ledger, false, "/.sofa/rw/qc-repros")
-		assert.Contains(t, recovered, "Repro test file (read-only): /.sofa/rw/qc-repros/r1_bug_test.go")
+		recovered := formatRecoveredQCPromptWithReprosRoot(ledger, false, "/.sofa/qc-repros")
+		assert.Contains(t, recovered, "Repro test file (read-only): /.sofa/qc-repros/r1_bug_test.go")
 	})
 
 	t.Run("revise triage and arbitration prompts include repro_file and scrub secrets", func(t *testing.T) {
@@ -166,12 +166,11 @@ func TestIssue176_DefaultOnPromptsAndRoleMounts(t *testing.T) {
 			matWorkHarnessEnv: origEnv,
 		}
 		workLayout := st.workMountLayout(preparedSessionSkills{})
-		assert.Equal(t, reproDir, workLayout.QCReprosDir)
-		assert.True(t, workLayout.ReadOnlyQCRepros)
+		assert.Contains(t, workLayout.ExtraMounts, sandboxruntime.BindMount{Source: reproDir, Target: ContainerQCReprosDir, ReadOnly: true})
 
 		workSess := st.workBaseSession("sys", preparedSessionSkills{})
-		assert.Equal(t, sandboxruntime.ContainerQCReprosDir, workSess.HarnessEnv[sandboxruntime.QCReprosEnvVar])
-		_, mutated := origEnv[sandboxruntime.QCReprosEnvVar]
+		assert.Equal(t, ContainerQCReprosDir, workSess.HarnessEnv[QCReprosEnvVar])
+		_, mutated := origEnv[QCReprosEnvVar]
 		assert.False(t, mutated, "withQCReprosEnv must not mutate caller map")
 
 		qcParams := qcRoundParams{
@@ -180,19 +179,17 @@ func TestIssue176_DefaultOnPromptsAndRoleMounts(t *testing.T) {
 			HostOS:      "linux",
 		}
 		qcLayout := qcRoundMountLayout(NodeExecutionRequest{}, qcParams, harnessspec.HarnessConfig{Name: "codex"}, preparedSessionSkills{})
-		assert.Equal(t, reproDir, qcLayout.QCReprosDir)
-		assert.False(t, qcLayout.ReadOnlyQCRepros)
+		assert.Contains(t, qcLayout.ExtraMounts, sandboxruntime.BindMount{Source: reproDir, Target: ContainerQCReprosDir, ReadOnly: false})
 
 		qcSess := qcRoundBaseSession(NodeExecutionRequest{}, qcParams, &workerspec.QCConfig{}, qcRoundSettings{}, qcMaterializedSettings{HarnessEnv: origEnv}, preparedSessionSkills{})
-		assert.Equal(t, sandboxruntime.ContainerQCReprosDir, qcSess.HarnessEnv[sandboxruntime.QCReprosEnvVar])
+		assert.Equal(t, ContainerQCReprosDir, qcSess.HarnessEnv[QCReprosEnvVar])
 
 		negLayout := qcNegotiationMountLayout(qcNegotiationParams{
 			Sandbox:     sandboxspec.SandboxConfig{Runtime: "docker", Image: "alpine", Network: "bridge"},
 			Harness:     harnessspec.HarnessConfig{Name: "codex"},
 			QCReprosDir: reproDir,
 		})
-		assert.Equal(t, reproDir, negLayout.QCReprosDir)
-		assert.True(t, negLayout.ReadOnlyQCRepros)
+		assert.Contains(t, negLayout.ExtraMounts, sandboxruntime.BindMount{Source: reproDir, Target: ContainerQCReprosDir, ReadOnly: true})
 
 		arbParams := duoReviewArbitrationParams{
 			QCSandbox:   sandboxspec.SandboxConfig{Runtime: "docker", Image: "alpine", Network: "bridge"},
@@ -204,11 +201,10 @@ func TestIssue176_DefaultOnPromptsAndRoleMounts(t *testing.T) {
 			Config:  arbitratorspec.ExpertConfig{},
 		}
 		expLayout := duoExpertMountLayout(arbParams, expert, "/ws")
-		assert.Equal(t, reproDir, expLayout.QCReprosDir)
-		assert.True(t, expLayout.ReadOnlyQCRepros)
+		assert.Contains(t, expLayout.ExtraMounts, sandboxruntime.BindMount{Source: reproDir, Target: ContainerQCReprosDir, ReadOnly: true})
 
 		expSess := duoExpertBaseSession(arbParams, expert, "/ws", false, "/workspace", "/store", nil, origEnv, nil)
-		assert.Equal(t, sandboxruntime.ContainerQCReprosDir, expSess.HarnessEnv[sandboxruntime.QCReprosEnvVar])
+		assert.Equal(t, ContainerQCReprosDir, expSess.HarnessEnv[QCReprosEnvVar])
 	})
 }
 
@@ -444,7 +440,7 @@ func TestIssue176_QC003_HostModeArbitrationAndNegotiationReworkPrompts(t *testin
 	assert.Contains(t, arbHost, "- Repro test file (read-only): /tmp/exec-host/qc-repros/r1_bug_test.go")
 
 	negDefault := formatQCNegotiationReworkPrompt(issues)
-	assert.Contains(t, negDefault, "Repro test file (read-only): /.sofa/rw/qc-repros/r1_bug_test.go")
+	assert.Contains(t, negDefault, "Repro test file (read-only): /.sofa/qc-repros/r1_bug_test.go")
 
 	negHost := formatQCNegotiationReworkPromptWithReprosRoot(issues, hostRoot)
 	assert.Contains(t, negHost, "Repro test file (read-only): /tmp/exec-host/qc-repros/r1_bug_test.go")

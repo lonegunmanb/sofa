@@ -19,7 +19,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/tool/gotool"
 )
 
-const containerToolsDir = "/.sofa/ro/tools"
+const containerToolsDir = "/.nib/tools"
 
 // CompiledTool describes a host-compiled and cached static binary for a go_tool.
 type CompiledTool struct {
@@ -876,7 +876,7 @@ func executableSuffix(targetOS string) string {
 }
 
 // StageToolsDir materializes compiled binaries at <destToolsDir>/<toolID>[.exe] with 0755 permissions
-// so the directory can be mounted read-only at /.sofa/tools inside the container (or used directly when the
+// so the directory can be mounted read-only at /.nib/tools inside the container (or used directly when the
 // sandbox runtime is host).
 func StageToolsDir(ctx context.Context, destToolsDir string, compiled []CompiledTool) error {
 	if ctx == nil {

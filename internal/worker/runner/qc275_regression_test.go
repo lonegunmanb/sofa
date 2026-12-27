@@ -126,7 +126,7 @@ func TestQC275NerdctlStagedMountLayoutFitsAndReachesLauncher(t *testing.T) {
 	require.NotEmpty(t, tc.roots.mountSourceDir, "nerdctl mount sources must use short worker-private symlinks")
 	legacyBytes := issue167RenderedMountBytes(t, tc.legacy, tc.workHarness, tc.qcHarness)
 	stagedBytes := issue167RenderedMountBytes(t, tc.staged, tc.workHarness, tc.qcHarness)
-	require.Equal(t, 4006, legacyBytes)
+	require.Equal(t, 3991, legacyBytes)
 	require.NotEmpty(t, tc.staged.SofaRORootDir)
 	require.NotEmpty(t, tc.staged.SofaRWRootDir)
 	require.LessOrEqual(t, stagedBytes, 2100, "dual-root staged nerdctl layout must be far below the legacy 4096-byte ceiling")
@@ -168,7 +168,7 @@ func assertQC275DualRootMountIsolation(t *testing.T, tc *qc275NerdctlCase) {
 		for _, legacy := range []string{
 			"/.sofa/bundle", "/.sofa/imports", "/.sofa/artifacts", "/.sofa/skills",
 			"/.sofa/tools", "/.sofa/session-store", "/.sofa/tool-ipc", "/.sofa/plugin",
-			"/.sofa/qc-repros", "/.sofa/prev_epoch", "/.sofa/harness/work", "/.sofa/harness/qc",
+			"/.sofa/prev_epoch", "/.sofa/harness/work", "/.sofa/harness/qc", "/.sofa/qc-repros",
 		} {
 			assert.NotEqual(t, legacy, target, "dual-root layout must not mount legacy target %s", legacy)
 		}

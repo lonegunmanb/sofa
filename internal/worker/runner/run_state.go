@@ -822,12 +822,35 @@ func (s *runState) initRecoveredQCPrompt() {
 	s.recoveredQCPrompt = formatRecoveredQCPromptWithReprosRoot(s.qcLedger, s.stripRepairHints, s.qcReprosPromptRoot())
 }
 
+func (s *runState) currentRecoveredQCPrompt() string {
+	if s.qcLedger == nil {
+		return s.recoveredQCPrompt
+	}
+	return formatRecoveredQCPromptWithReprosRoot(s.qcLedger, s.stripRepairHints, s.qcReprosPromptRoot())
+}
+
+func (s *runState) currentArbitrationResumeWorkPrompt() string {
+	if s.resumeArbitrationWorkPrompt == "" || s.directive == nil || s.directive.Action == ArbitrationDirectiveFail {
+		return s.resumeArbitrationWorkPrompt
+	}
+	if prompt := formatArbitrationResumeWorkPromptWithReprosRoot(
+		s.req, s.qcCriteria, s.qcLedger, s.directive, s.qcReprosPromptRoot(),
+	); prompt != "" {
+		return prompt
+	}
+	return s.resumeArbitrationWorkPrompt
+}
+
 func (s *runState) qcReprosPromptRoot() string {
-	return qcReprosPromptRootFor(s.cfg.workSandbox.Runtime, s.roots.qcReprosDir)
+	return qcReprosPromptRootFor(s.cfg.workSandbox.Runtime, s.roots.qcReprosDir, s.usesDualRootNodeContainer())
 }
 
 func (s *runState) promptPathLayout() promptPathLayout {
-	return newPromptPathLayoutWithQCRepros(s.cfg.workSandbox.Runtime, s.roots.workspaceDir, s.roots.qcReprosDir)
+	return newPromptPathLayoutWithQCRepros(s.cfg.workSandbox.Runtime, s.roots.workspaceDir, s.roots.qcReprosDir, s.usesDualRootNodeContainer())
+}
+
+func (s *runState) usesDualRootNodeContainer() bool {
+	return s != nil && s.nodeContainer != nil && s.nodeContainer.DualRoot
 }
 
 func (s *runState) effectiveQCAuditRound() int {

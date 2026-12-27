@@ -151,6 +151,7 @@ type duoReviewArbitrationParams struct {
 	ArtifactsDir      string
 	ImportsDir        string
 	QCReprosDir       string
+	DualRoot          bool
 	NodeContainer     *NodeContainerTarget
 }
 
@@ -548,6 +549,7 @@ func duoExpertMountLayout(p duoReviewArbitrationParams, expert resolvedDuoReview
 	return sandboxruntime.SessionMountLayout{
 		Sandbox:              p.QCSandbox,
 		HostOS:               p.HostOS,
+		ContainerRoot:        "/.sofa",
 		ForAgentSession:      true,
 		Entrypoint:           "/.sofa/harness/sofa-harness-" + expert.Harness.Name,
 		WorkingDir:           ".",
@@ -561,8 +563,7 @@ func duoExpertMountLayout(p duoReviewArbitrationParams, expert resolvedDuoReview
 		ToolsDir:             expert.Paths.ToolsDir,
 		SessionStoreDir:      expert.Paths.StoreDir,
 		ToolIPCDir:           expert.Paths.ToolIPCDir,
-		QCReprosDir:          p.QCReprosDir,
-		ReadOnlyQCRepros:     true,
+		ExtraMounts:          qcReprosExtraMountsFor(p.QCReprosDir, true, p.DualRoot),
 		NestingStorageVolume: "",
 		AllocatedDevices:     p.Req.AllocatedDevices,
 	}
@@ -590,19 +591,21 @@ func (r *WorkerRunner) buildDuoExpertToolExecutor(
 		containerIPCDir = dirJoin(sandboxruntime.ContainerRWToolIPCDir, expert.Role)
 	}
 	return toolruntime.NewExecutor(toolruntime.ExecutorOptions{
-		Validator:           ctyvalidator.New(),
-		WorkspaceDir:        workspaceDir,
-		ImportsDir:          p.ImportsDir,
-		BundleDir:           p.Req.BundleDir,
-		Exec:                r.toolExecForContainer(handle.ContainerID(), p.Req.AllocatedDevices),
-		LookupEnv:           p.LookupEnv,
-		HostMode:            isHost,
-		HostToolsDir:        expert.Paths.ToolsDir,
-		ContainerToolsDir:   dirJoin(sandboxruntime.ContainerROToolsDir, expert.Role),
-		SkillDirs:           absoluteSkillDirs(expert.Skills.SkillDirectories),
-		HostToolIPCDir:      expert.Paths.ToolIPCDir,
-		ContainerToolIPCDir: containerIPCDir,
-		Redactor:            SecretRedactorFromContext(ctx),
+		Validator:            ctyvalidator.New(),
+		WorkspaceDir:         workspaceDir,
+		ImportsDir:           p.ImportsDir,
+		BundleDir:            p.Req.BundleDir,
+		ContainerBundleRoot:  sandboxruntime.ContainerROBundleDir,
+		ContainerImportsRoot: sandboxruntime.ContainerROImportsDir,
+		Exec:                 r.toolExecForContainer(handle.ContainerID(), p.Req.AllocatedDevices),
+		LookupEnv:            p.LookupEnv,
+		HostMode:             isHost,
+		HostToolsDir:         expert.Paths.ToolsDir,
+		ContainerToolsDir:    dirJoin(sandboxruntime.ContainerROToolsDir, expert.Role),
+		SkillDirs:            absoluteSkillDirs(expert.Skills.SkillDirectories),
+		HostToolIPCDir:       expert.Paths.ToolIPCDir,
+		ContainerToolIPCDir:  containerIPCDir,
+		Redactor:             SecretRedactorFromContext(ctx),
 	}), nil
 }
 
@@ -635,7 +638,7 @@ func duoExpertBaseSession(
 		SessionStoreDirectory: sessionStoreDir,
 		PermissionMode:        expert.Permission,
 		Provider:              matProvider,
-		HarnessEnv:            withQCReprosEnv(matHarnessEnv, qcReprosPromptRootFor(p.QCSandbox.Runtime, p.QCReprosDir)),
+		HarnessEnv:            withQCReprosEnv(matHarnessEnv, qcReprosPromptRootFor(p.QCSandbox.Runtime, p.QCReprosDir, p.DualRoot)),
 		HarnessOptionsJSON:    harnessOpts,
 		AvailableTools:        toToolFilter(expert.Config.AllowedTools),
 		ExcludedTools:         toToolFilter(expert.Config.DisallowedTools),

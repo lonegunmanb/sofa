@@ -9,6 +9,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const testQCReprosTarget = "/.sofa/qc-repros"
+
 func TestQCReprosContainerMounts(t *testing.T) {
 	root := t.TempDir()
 	wsDir := filepath.Join(root, "workspace")
@@ -26,12 +28,11 @@ func TestQCReprosContainerMounts(t *testing.T) {
 			HostOS:            "linux",
 			HostWorkspaceDir:  wsDir,
 			ReadOnlyWorkspace: true,
-			QCReprosDir:       reproDir,
-			ReadOnlyQCRepros:  false,
+			ExtraMounts:       []BindMount{{Source: reproDir, Target: testQCReprosTarget, ReadOnly: false}},
 		})
 		require.NoError(t, err)
 		assert.Contains(t, args, filepath.Clean(wsDir)+":"+DefaultContainerWorkingDir+":ro")
-		assert.Contains(t, args, filepath.Clean(reproDir)+":"+ContainerQCReprosDir+":rw")
+		assert.Contains(t, args, filepath.Clean(reproDir)+":"+testQCReprosTarget+":rw")
 	})
 
 	t.Run("Worker layout mounts qc-repros ro", func(t *testing.T) {
@@ -40,11 +41,10 @@ func TestQCReprosContainerMounts(t *testing.T) {
 			HostOS:            "linux",
 			HostWorkspaceDir:  wsDir,
 			ReadOnlyWorkspace: false,
-			QCReprosDir:       reproDir,
-			ReadOnlyQCRepros:  true,
+			ExtraMounts:       []BindMount{{Source: reproDir, Target: testQCReprosTarget, ReadOnly: true}},
 		})
 		require.NoError(t, err)
-		assert.Contains(t, args, filepath.Clean(reproDir)+":"+ContainerQCReprosDir+":ro")
+		assert.Contains(t, args, filepath.Clean(reproDir)+":"+testQCReprosTarget+":ro")
 	})
 
 	t.Run("DuoReview expert layout mounts workspace ro and qc-repros ro", func(t *testing.T) {
@@ -53,12 +53,11 @@ func TestQCReprosContainerMounts(t *testing.T) {
 			HostOS:            "linux",
 			HostWorkspaceDir:  wsDir,
 			ReadOnlyWorkspace: true,
-			QCReprosDir:       reproDir,
-			ReadOnlyQCRepros:  true,
+			ExtraMounts:       []BindMount{{Source: reproDir, Target: testQCReprosTarget, ReadOnly: true}},
 		})
 		require.NoError(t, err)
 		assert.Contains(t, args, filepath.Clean(wsDir)+":"+DefaultContainerWorkingDir+":ro")
-		assert.Contains(t, args, filepath.Clean(reproDir)+":"+ContainerQCReprosDir+":ro")
+		assert.Contains(t, args, filepath.Clean(reproDir)+":"+testQCReprosTarget+":ro")
 	})
 
 	t.Run("Empty QCReprosDir omits qc-repros mount", func(t *testing.T) {
@@ -69,7 +68,7 @@ func TestQCReprosContainerMounts(t *testing.T) {
 		})
 		require.NoError(t, err)
 		for _, arg := range args {
-			assert.NotContains(t, arg, ContainerQCReprosDir)
+			assert.NotContains(t, arg, testQCReprosTarget)
 		}
 	})
 
@@ -85,20 +84,19 @@ func TestQCReprosContainerMounts(t *testing.T) {
 		}
 		layout, err := NodeContainerLayout(spec)
 		require.NoError(t, err)
-		assert.Equal(t, reproDir, layout.QCReprosDir)
-		assert.False(t, layout.ReadOnlyQCRepros)
+		assert.Contains(t, layout.ExtraMounts, BindMount{Source: reproDir, Target: testQCReprosTarget, ReadOnly: false})
 
 		descs, err := NodeContainerMountDescriptors(spec, "")
 		require.NoError(t, err)
 		var found bool
 		for _, d := range descs {
-			if d.Target == ContainerQCReprosDir {
+			if d.Target == testQCReprosTarget {
 				found = true
 				assert.Equal(t, filepath.Clean(reproDir), d.Source)
 				assert.False(t, d.ReadOnly)
 			}
 		}
-		assert.True(t, found, "expected %s in NodeContainerMountDescriptors", ContainerQCReprosDir)
+		assert.True(t, found, "expected %s in NodeContainerMountDescriptors", testQCReprosTarget)
 	})
 
 	t.Run("Sibling role mounts consolidate skills tools and tool-ipc to preserve nerdctl label budget", func(t *testing.T) {

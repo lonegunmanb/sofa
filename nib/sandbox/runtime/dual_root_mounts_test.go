@@ -182,7 +182,7 @@ func TestDualRootHalfConfigurationFailsClosed(t *testing.T) {
 			_, err = BuildRunArgs(layout)
 			require.ErrorContains(t, err, "dual-root")
 
-			_, err = appendSystemMountArgs(nil, layout)
+			_, err = appendSystemMountArgs(nil, layout, layout.ContainerRoot)
 			require.ErrorContains(t, err, "dual-root")
 
 			_, err = appendSandboxAndSystemMountDescriptors(nil, layout)
@@ -233,7 +233,7 @@ func TestDualRootBuildRunArgsMatchesMountDescriptors(t *testing.T) {
 	assert.Empty(t, layout.BundleDir)
 	assert.Empty(t, layout.ImportsDir)
 	assert.Empty(t, layout.ArtifactsDir)
-	assert.Empty(t, layout.QCReprosDir)
+	assert.Empty(t, layout.ExtraMounts)
 	assert.Empty(t, layout.PreviousEpochDir)
 	assert.Empty(t, layout.PluginSocketDir)
 	assert.Empty(t, layout.HarnessDir)
@@ -392,8 +392,9 @@ func TestDualRootIsolatedNestingUsesROEngineTLSAndOmitsTLSMount(t *testing.T) {
 	args, err := buildRunArgsWithNesting(layout, "", iso)
 	require.NoError(t, err)
 	assert.Contains(t, args, "DOCKER_CERT_PATH="+ContainerROEngineTLSDir)
+	legacyTLSClientDir := NestingTLSClientDir(layout.ContainerRoot)
 	for _, arg := range args {
-		assert.NotContains(t, arg, ContainerNestingTLSClientDir,
+		assert.NotContains(t, arg, legacyTLSClientDir,
 			"dual-root isolated attach must not mount the legacy TLS directory")
 	}
 
@@ -408,7 +409,7 @@ func TestDualRootIsolatedNestingUsesROEngineTLSAndOmitsTLSMount(t *testing.T) {
 	descriptors, err := NodeContainerMountDescriptors(spec, "")
 	require.NoError(t, err)
 	for _, descriptor := range descriptors {
-		assert.NotEqual(t, ContainerNestingTLSClientDir, descriptor.Target,
+		assert.NotEqual(t, legacyTLSClientDir, descriptor.Target,
 			"dual-root isolated descriptors must omit the legacy TLS mount")
 	}
 	var tmpVolumeFound bool

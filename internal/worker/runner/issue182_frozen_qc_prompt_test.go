@@ -47,7 +47,7 @@ func TestIssue182AdversarialFrozenQCPrompts(t *testing.T) {
 			p := issue182FrozenRound(t, tc.inputs, tc.lockedFile)
 			system := qcRoundBaseSession(NodeExecutionRequest{}, p, &workerspec.QCConfig{}, qcRoundSettings{}, qcMaterializedSettings{}, preparedSessionSkills{}).SystemPrompt
 			turn := buildQCPromptForRound(nil, "", p)
-			assertIssue182BlockerRows(t, turn, p.Ledger.OpenBlockerIssuesSnapshot(), "/.sofa/rw/qc-repros")
+			assertIssue182BlockerRows(t, turn, p.Ledger.OpenBlockerIssuesSnapshot(), "/.sofa/qc-repros")
 			for _, prompt := range []struct{ name, text string }{{"system", system}, {"turn", turn}} {
 				t.Run(prompt.name, func(t *testing.T) {
 					assertIssue182FrozenDiscipline(t, prompt.text)

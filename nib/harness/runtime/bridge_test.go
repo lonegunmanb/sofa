@@ -476,7 +476,7 @@ func TestContainerRunnerLinuxUDSAndWindowsTCPConfig(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, strings.HasPrefix(rLinux.ID(), "sofa-harness-"))
 
-	netType, hostAddr, err := rLinux.PluginToHost("unix", sandboxruntime.ContainerPluginDir+"/plugin123")
+	netType, hostAddr, err := rLinux.PluginToHost("unix", sandboxruntime.ContainerPluginDirForRoot("")+"/plugin123")
 	require.NoError(t, err)
 	assert.Equal(t, "unix", netType)
 	assert.Equal(t, filepath.Join(tmpDir, "plugin123"), hostAddr)

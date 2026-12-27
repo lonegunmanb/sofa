@@ -159,7 +159,7 @@ func Invoke(ctx context.Context, in Input) (ToolResponse[Output], error) {
 	for i := 0; i < workers; i++ {
 		require.NoError(t, errs[i])
 		assert.Equal(t, spec.ID, results[i].ToolID)
-		assert.Equal(t, "/.sofa/ro/tools/"+spec.ID+ext, results[i].ContainerPath)
+		assert.Equal(t, "/.nib/tools/"+spec.ID+ext, results[i].ContainerPath)
 		assert.FileExists(t, results[i].BinaryPath)
 	}
 	assert.Equal(t, int32(1), buildInvocations.Load(), "concurrent compiles should invoke go build once")
@@ -467,7 +467,7 @@ func Invoke(ctx context.Context, in Input) (ToolResponse[Output], error) {
 		WorkspaceDir: ws,
 		Exec: func(ctx context.Context, workDir string, command []string, env map[string]string, stdin []byte) (string, string, int, error) {
 			assert.Equal(t, "/workspace", workDir)
-			assert.Equal(t, []string{"/.sofa/ro/tools/" + spec.ID}, command)
+			assert.Equal(t, []string{"/.nib/tools/" + spec.ID}, command)
 			assert.Empty(t, env)
 			return runNativeCompiledBinary(ctx, compiled.BinaryPath, stdin)
 		},
@@ -781,12 +781,12 @@ func TestExecutorExternalToolRelocatesBundleProgram(t *testing.T) {
 		{
 			name:    "config script relocated",
 			program: []string{"sh", "config/tool.sh"},
-			want:    []string{"sh", "/.sofa/ro/bundle/config/tool.sh"},
+			want:    []string{"sh", "/.nib/bundle/config/tool.sh"},
 		},
 		{
 			name:    "module entrypoint relocated",
 			program: []string{"modules/sub/run.sh", "--flag"},
-			want:    []string{"/.sofa/ro/bundle/modules/sub/run.sh", "--flag"},
+			want:    []string{"/.nib/bundle/modules/sub/run.sh", "--flag"},
 		},
 		{
 			name:    "workspace file takes precedence over bundle",
@@ -796,7 +796,7 @@ func TestExecutorExternalToolRelocatesBundleProgram(t *testing.T) {
 		{
 			name:    "legacy absolute bundle path normalized",
 			program: []string{"sh", "/.sofa/bundle/config/tool.sh"},
-			want:    []string{"sh", "/.sofa/ro/bundle/config/tool.sh"},
+			want:    []string{"sh", "/.nib/bundle/config/tool.sh"},
 		},
 	}
 

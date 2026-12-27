@@ -51,14 +51,14 @@ func TestScrubToolIPCDirRemovesEveryLeftover(t *testing.T) {
 func TestPerCallResultChannelRoundTrip(t *testing.T) {
 	t.Parallel()
 
-	assert.Equal(t, "/.sofa/rw/tool-ipc", ContainerToolIPCDir)
+	assert.Equal(t, "/.nib/tool-ipc", ContainerToolIPCDir)
 	root := t.TempDir()
 	channel, err := openPerCallResultChannel(root, ContainerToolIPCDir, false, DefaultMaxToolResultBytes)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = channel.Close() })
 
 	assert.True(t, filepath.IsAbs(channel.TargetPath()))
-	assert.Contains(t, channel.TargetPath(), "/.sofa/rw/tool-ipc/call-")
+	assert.Contains(t, channel.TargetPath(), "/.nib/tool-ipc/call-")
 	assert.Len(t, filepath.Base(filepath.Dir(channel.TargetPath())), len("call-")+32)
 
 	payload, used, err := channel.ReadResult()

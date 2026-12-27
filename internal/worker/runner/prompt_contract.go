@@ -54,10 +54,10 @@ type promptPathLayout struct {
 }
 
 func newPromptPathLayout(sandboxRuntime, hostWorkingDir string) promptPathLayout {
-	return newPromptPathLayoutWithQCRepros(sandboxRuntime, hostWorkingDir, "")
+	return newPromptPathLayoutWithQCRepros(sandboxRuntime, hostWorkingDir, "", false)
 }
 
-func newPromptPathLayoutWithQCRepros(sandboxRuntime, hostWorkingDir, hostQCReprosDir string) promptPathLayout {
+func newPromptPathLayoutWithQCRepros(sandboxRuntime, hostWorkingDir, hostQCReprosDir string, dualRoot bool) promptPathLayout {
 	if strings.EqualFold(strings.TrimSpace(sandboxRuntime), HostSandboxRuntime) {
 		workingDir := strings.TrimSpace(hostWorkingDir)
 		if workingDir == "" {
@@ -65,7 +65,7 @@ func newPromptPathLayoutWithQCRepros(sandboxRuntime, hostWorkingDir, hostQCRepro
 		}
 		qcReprosRoot := strings.TrimSpace(hostQCReprosDir)
 		if qcReprosRoot == "" {
-			qcReprosRoot = "$" + sandboxruntime.QCReprosEnvVar
+			qcReprosRoot = "$" + QCReprosEnvVar
 		}
 		return promptPathLayout{
 			workingDir:    workingDir,
@@ -74,11 +74,15 @@ func newPromptPathLayoutWithQCRepros(sandboxRuntime, hostWorkingDir, hostQCRepro
 			qcReprosRoot:  qcReprosRoot,
 		}
 	}
+	qcReprosRoot := ContainerQCReprosDir
+	if dualRoot {
+		qcReprosRoot = sandboxruntime.ContainerRWQCReprosDir
+	}
 	return promptPathLayout{
 		workingDir:    sandboxruntime.DefaultContainerWorkingDir,
 		artifactsRoot: workerspec.ContainerArtifactsRoot,
 		importsRoot:   workerspec.ContainerImportsRoot,
-		qcReprosRoot:  sandboxruntime.ContainerQCReprosDir,
+		qcReprosRoot:  qcReprosRoot,
 	}
 }
 
@@ -132,8 +136,10 @@ type workRuntimeContractInput struct {
 	// contradict a decision the human already made.
 	BoardConversation []session.ConversationEntry
 	// QCReprosDir is the host qc-repros directory path (used in host mode to advertise the exact
-	// read-only repro handoff path; container mode always uses /.sofa/rw/qc-repros).
+	// read-only repro handoff path; container mode always uses /.sofa/qc-repros).
 	QCReprosDir string
+	// DualRoot selects the canonical /.sofa/rw/qc-repros path of a shared dual-root node container.
+	DualRoot bool
 }
 
 // qcRuntimeContractInput captures the host-owned runtime facts rendered into
@@ -149,8 +155,10 @@ type qcRuntimeContractInput struct {
 	// contradict a decision the human already made.
 	BoardConversation []session.ConversationEntry
 	// QCReprosDir is the host qc-repros directory path (used in host mode to advertise the exact
-	// writable repro handoff path; container mode always uses /.sofa/rw/qc-repros).
+	// writable repro handoff path; container mode always uses /.sofa/qc-repros).
 	QCReprosDir string
+	// DualRoot selects the canonical /.sofa/rw/qc-repros path of a shared dual-root node container.
+	DualRoot bool
 	// Frozen narrows the QC system prompt to verification-only mode for relRound > F.
 	Frozen bool
 	// PriorTriageCalibration injects prior revise_triage downgrade rulings into Round 2..F system prompts.
@@ -160,7 +168,7 @@ type qcRuntimeContractInput struct {
 // buildWorkRuntimeContractPrompt renders the host-owned runtime environment and
 // protocol tool contract appended to the Work system prompt.
 func buildWorkRuntimeContractPrompt(in workRuntimeContractInput) string {
-	layout := newPromptPathLayoutWithQCRepros(in.SandboxRuntime, in.WorkingDir, in.QCReprosDir)
+	layout := newPromptPathLayoutWithQCRepros(in.SandboxRuntime, in.WorkingDir, in.QCReprosDir, in.DualRoot)
 	terminateTool := strings.TrimSpace(in.TerminateTool)
 	if terminateTool == "" {
 		terminateTool = session.ToolSofaCompleteWork
@@ -414,7 +422,7 @@ func buildQCNegotiationPrompt(disputed []session.QCIssue, ledger *session.QCLedg
 }
 
 func criticalQCReworkContract(ledger *session.QCLedger, stripRepairHints bool) string {
-	return criticalQCReworkContractWithReprosRoot(ledger, stripRepairHints, sandboxruntime.ContainerQCReprosDir)
+	return criticalQCReworkContractWithReprosRoot(ledger, stripRepairHints, ContainerQCReprosDir)
 }
 
 func criticalQCReworkContractWithReprosRoot(ledger *session.QCLedger, stripRepairHints bool, qcReprosRoot string) string {
@@ -504,19 +512,19 @@ func qcLedgerHasSupersededIssue(ledger *session.QCLedger) bool {
 }
 
 // frozenQCAuditSystemPrompt is the narrowed lead instruction for frozen verification rounds (relRound > F).
-const frozenQCAuditSystemPrompt = "This is a frozen verification round. Inspect the latest micro-patch for hardcoded test-literal cheating, and treat the locked repros under /.sofa/rw/qc-repros/* as the only executable repro artifacts. For an open blocker with a repro_file, run its locked repro file and verify whether that blocker is fixed. For an open blocker without a repro_file, verify its repair_hint closure condition against the latest diff or an exact named test; once the condition is satisfied, resolve the blocker. Opening new blockers and updating repair_hint are disabled in frozen rounds: if you detect test-literal hardcoding or cheating on an open blocker, do NOT resolve that blocker—submit a `revise` verdict explaining the cheating evidence in `summary`."
+const frozenQCAuditSystemPrompt = "This is a frozen verification round. Inspect the latest micro-patch for hardcoded test-literal cheating, and treat the locked repros under /.sofa/qc-repros/* as the only executable repro artifacts. For an open blocker with a repro_file, run its locked repro file and verify whether that blocker is fixed. For an open blocker without a repro_file, verify its repair_hint closure condition against the latest diff or an exact named test; once the condition is satisfied, resolve the blocker. Opening new blockers and updating repair_hint are disabled in frozen rounds: if you detect test-literal hardcoding or cheating on an open blocker, do NOT resolve that blocker—submit a `revise` verdict explaining the cheating evidence in `summary`."
 
 // frozenQCAuditSystemPromptFor renders the frozen-round lead against the selected path layout.
 // Container layouts keep the exact frozenQCAuditSystemPrompt text; host layouts advertise the
-// host QC repros directory instead of the container-only /.sofa/rw/qc-repros path.
+// host QC repros directory instead of the container-only /.sofa/qc-repros path.
 func frozenQCAuditSystemPromptFor(layout promptPathLayout) string {
 	root := strings.TrimSpace(layout.qcReprosRoot)
-	if root == "" || root == sandboxruntime.ContainerQCReprosDir {
+	if root == "" || root == ContainerQCReprosDir {
 		return frozenQCAuditSystemPrompt
 	}
 	return strings.Replace(
 		frozenQCAuditSystemPrompt,
-		sandboxruntime.ContainerQCReprosDir+"/*",
+		ContainerQCReprosDir+"/*",
 		strings.TrimRight(root, "/")+"/*",
 		1,
 	)
@@ -527,7 +535,7 @@ func frozenQCAuditSystemPromptFor(layout promptPathLayout) string {
 func qcReprosDisplayRoot(layout promptPathLayout) string {
 	root := strings.TrimSpace(layout.qcReprosRoot)
 	if root == "" {
-		root = "$" + sandboxruntime.QCReprosEnvVar
+		root = "$" + QCReprosEnvVar
 	}
 	return strings.TrimRight(root, "/")
 }
@@ -535,7 +543,7 @@ func qcReprosDisplayRoot(layout promptPathLayout) string {
 // buildQCSystemPrompt composes the full QC system prompt: the layout-aware lead
 // audit sentence followed by the host-owned read-only environment contract.
 func buildQCSystemPrompt(in qcRuntimeContractInput) string {
-	layout := newPromptPathLayoutWithQCRepros(in.SandboxRuntime, in.WorkingDir, in.QCReprosDir)
+	layout := newPromptPathLayoutWithQCRepros(in.SandboxRuntime, in.WorkingDir, in.QCReprosDir, in.DualRoot)
 	lead := qcAuditSystemPrompt(layout)
 	if in.Frozen {
 		lead = frozenQCAuditSystemPromptFor(layout)
@@ -546,7 +554,7 @@ func buildQCSystemPrompt(in qcRuntimeContractInput) string {
 // buildQCRuntimeContractPrompt renders the host-owned read-only audit environment
 // and QC protocol tool contract appended to the QC system prompt.
 func buildQCRuntimeContractPrompt(in qcRuntimeContractInput) string {
-	layout := newPromptPathLayoutWithQCRepros(in.SandboxRuntime, in.WorkingDir, in.QCReprosDir)
+	layout := newPromptPathLayoutWithQCRepros(in.SandboxRuntime, in.WorkingDir, in.QCReprosDir, in.DualRoot)
 	readOnlySuffix := "(mounted read-only)"
 	if layout.isHost() {
 		readOnlySuffix = "(read-only)"
@@ -557,7 +565,7 @@ func buildQCRuntimeContractPrompt(in qcRuntimeContractInput) string {
 	fmt.Fprintf(&b, "- Working directory: %s %s\n", layout.workingDir, readOnlySuffix)
 	fmt.Fprintf(&b, "- Artifacts root: %s (read-only)\n", layout.artifactsRoot)
 	if layout.qcReprosRoot != "" {
-		fmt.Fprintf(&b, "- QC repros directory: %s (writable for QC, read-only for the Worker; also exposed as `%s`)\n", layout.qcReprosRoot, sandboxruntime.QCReprosEnvVar)
+		fmt.Fprintf(&b, "- QC repros directory: %s (writable for QC, read-only for the Worker; also exposed as `%s`)\n", layout.qcReprosRoot, QCReprosEnvVar)
 	}
 	b.WriteString("- Do not modify any workspace or artifact file and never run Git write commands. " +
 		"Use `git status` and `git diff` to inspect the delivered changes.\n")

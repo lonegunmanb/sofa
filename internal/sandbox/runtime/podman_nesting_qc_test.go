@@ -442,11 +442,13 @@ func TestDockerSidecarScriptInitializesRootlessEnvironment(t *testing.T) {
 	require.NoError(t, err)
 
 	script := args[len(args)-3]
-	assert.Contains(t, script, `export HOME="${HOME:-/tmp/sofa-home}"`)
-	assert.Contains(t, script, `export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/sofa-xdg}"`)
+	assert.Contains(t, script, `export HOME="${NIB_SIDECAR_HOME:?}"`)
+	assert.Contains(t, script, `export XDG_RUNTIME_DIR="${NIB_SIDECAR_XDG_RUNTIME_DIR:?}"`)
 	assert.Contains(t, script, `mkdir -p "$HOME" "$XDG_RUNTIME_DIR"`)
 	assert.Contains(t, script, `chmod 0700 "$XDG_RUNTIME_DIR"`)
 	assert.Contains(t, script, "chmod 0777 /.sofa/engine /tmp")
+	assert.Contains(t, collectFlagValues(args, "-e"), "NIB_SIDECAR_HOME=/tmp/nib-home")
+	assert.Contains(t, collectFlagValues(args, "-e"), "NIB_SIDECAR_XDG_RUNTIME_DIR=/tmp/nib-xdg")
 
 	assert.Contains(t, script, "command -v dockerd-rootless.sh",
 		"the image-provided launcher must be probed before use")

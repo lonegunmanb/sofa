@@ -42,6 +42,12 @@ const DefaultMaxGatekeeperReworks = workerspec.DefaultMaxGatekeeperReworks
 // DefaultMaxArtifactReworks bounds post-freeze artifact validation rework loops.
 const DefaultMaxArtifactReworks = 3
 
+// ContainerQCReprosDir is the in-container QC repros directory for sofa container sessions.
+const ContainerQCReprosDir = "/.sofa/qc-repros"
+
+// QCReprosEnvVar advertises the QC repros directory to harness plugins.
+const QCReprosEnvVar = "SOFA_QC_REPROS_DIR"
+
 // SessionLaunchRequest describes the container and plugin parameters for launching a Work or QC session.
 type SessionLaunchRequest struct {
 	Phase        string
@@ -89,9 +95,13 @@ type NodeContainerTarget struct {
 	// populated for the dual-root node container layout.
 	HarnessMountByRole map[string]string
 	// ContainerPluginDir is the in-container directory holding the per-round plugin unix
-	// socket. The dual-root node container sets it to /.sofa/rw/plugin; an empty value
-	// preserves the legacy /.sofa/plugin default.
+	// socket. The dual-root node container sets it to /.sofa/rw/plugin, while the legacy
+	// layout sets it to /.sofa/plugin.
 	ContainerPluginDir string
+	// DualRoot reports whether this target is a shared dual security-domain node container.
+	// Its QC repros directory is already inside the writable /.sofa/rw mount, so sessions must
+	// address it canonically instead of adding a separate /.sofa/qc-repros bind.
+	DualRoot bool
 }
 
 // Role reports the harness role the container path belongs to: "work" for Work and Work

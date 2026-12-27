@@ -51,13 +51,14 @@ func (s *runState) buildWorkTurn() (*workAttemptParams, error) {
 func (s *runState) workTurnPrompts() (string, string) {
 	effectiveSysPrompt := s.cfg.systemPrompt
 	var turnPrompt string
+	resumeArbitrationPrompt := s.currentArbitrationResumeWorkPrompt()
 	switch {
 	case s.lastWorkSessionID != "":
 		turnPrompt = s.reworkPrompt
-	case s.resumeArbitrationWorkPrompt != "":
-		turnPrompt = appendPromptSection(s.resumeArbitrationWorkPrompt, s.diaryContext)
+	case resumeArbitrationPrompt != "":
+		turnPrompt = appendPromptSection(resumeArbitrationPrompt, s.diaryContext)
 	default:
-		turnPrompt = appendPromptSection(appendPromptSection(appendPromptSection(s.cfg.initialPrompt, s.recoveredQCPrompt), s.diaryContext), s.migrationContext)
+		turnPrompt = appendPromptSection(appendPromptSection(appendPromptSection(s.cfg.initialPrompt, s.currentRecoveredQCPrompt()), s.diaryContext), s.migrationContext)
 	}
 	effectiveSysPrompt = composeWorkSystemPrompt(effectiveSysPrompt, "", buildWorkRuntimeContractPrompt(workRuntimeContractInput{
 		SandboxRuntime:   s.cfg.workSandbox.Runtime,
@@ -71,6 +72,7 @@ func (s *runState) workTurnPrompts() (string, string) {
 		QCLedger:         s.qcLedger,
 		StripRepairHints: s.stripRepairHints,
 		QCReprosDir:      s.roots.qcReprosDir,
+		DualRoot:         s.usesDualRootNodeContainer(),
 	}))
 	return effectiveSysPrompt, turnPrompt
 }
@@ -89,6 +91,7 @@ func (s *runState) workMountLayout(skills preparedSessionSkills) sandboxruntime.
 	return sandboxruntime.SessionMountLayout{
 		Sandbox:           s.cfg.workSandbox,
 		HostOS:            s.cfg.hostOS,
+		ContainerRoot:     "/.sofa",
 		ForAgentSession:   true,
 		Entrypoint:        "/.sofa/harness/sofa-harness-" + s.cfg.workHarness.Name,
 		WorkingDir:        ".",
@@ -103,8 +106,7 @@ func (s *runState) workMountLayout(skills preparedSessionSkills) sandboxruntime.
 		ToolsDir:          s.roots.workToolsDir,
 		SessionStoreDir:   s.roots.workStoreDir,
 		ToolIPCDir:        s.roots.workToolIPCDir,
-		QCReprosDir:       s.roots.qcReprosDir,
-		ReadOnlyQCRepros:  true,
+		ExtraMounts:       qcReprosExtraMountsFor(s.roots.qcReprosDir, true, s.usesDualRootNodeContainer()),
 		AllocatedDevices:  s.req.AllocatedDevices,
 	}
 }
@@ -256,19 +258,21 @@ func (r *WorkerRunner) workAttemptToolExecutor(ctx context.Context, p workAttemp
 		containerIPCDir = ""
 	}
 	return toolruntime.NewExecutor(toolruntime.ExecutorOptions{
-		Validator:           ctyvalidator.New(),
-		WorkspaceDir:        p.WorkspaceDir,
-		ImportsDir:          p.ImportsDir,
-		BundleDir:           p.Req.BundleDir,
-		Exec:                r.toolExecForContainer(containerID, p.Req.AllocatedDevices),
-		LookupEnv:           p.Req.LookupEnv,
-		HostMode:            p.HostMode,
-		HostToolsDir:        p.HostToolsDir,
-		ContainerToolsDir:   p.ContainerToolsDir,
-		SkillDirs:           p.SkillDirs,
-		HostToolIPCDir:      p.ToolIPCDir,
-		ContainerToolIPCDir: containerIPCDir,
-		Redactor:            SecretRedactorFromContext(ctx),
+		Validator:            ctyvalidator.New(),
+		WorkspaceDir:         p.WorkspaceDir,
+		ImportsDir:           p.ImportsDir,
+		BundleDir:            p.Req.BundleDir,
+		ContainerBundleRoot:  sandboxruntime.ContainerROBundleDir,
+		ContainerImportsRoot: sandboxruntime.ContainerROImportsDir,
+		Exec:                 r.toolExecForContainer(containerID, p.Req.AllocatedDevices),
+		LookupEnv:            p.Req.LookupEnv,
+		HostMode:             p.HostMode,
+		HostToolsDir:         p.HostToolsDir,
+		ContainerToolsDir:    p.ContainerToolsDir,
+		SkillDirs:            p.SkillDirs,
+		HostToolIPCDir:       p.ToolIPCDir,
+		ContainerToolIPCDir:  containerIPCDir,
+		Redactor:             SecretRedactorFromContext(ctx),
 	}), nil
 }
 
@@ -441,6 +445,7 @@ func qcRoundMountLayout(req NodeExecutionRequest, p qcRoundParams, harness harne
 	return sandboxruntime.SessionMountLayout{
 		Sandbox:              p.QCSandbox,
 		HostOS:               p.HostOS,
+		ContainerRoot:        "/.sofa",
 		ForAgentSession:      true,
 		Entrypoint:           "/.sofa/harness/sofa-harness-" + harness.Name,
 		WorkingDir:           ".",
@@ -455,8 +460,7 @@ func qcRoundMountLayout(req NodeExecutionRequest, p qcRoundParams, harness harne
 		ToolsDir:             p.ToolsDir,
 		SessionStoreDir:      p.SessionStoreDir,
 		ToolIPCDir:           p.ToolIPCDir,
-		QCReprosDir:          p.QCReprosDir,
-		ReadOnlyQCRepros:     false,
+		ExtraMounts:          qcReprosExtraMountsFor(p.QCReprosDir, false, p.DualRoot),
 		NestingStorageVolume: "",
 		AllocatedDevices:     req.AllocatedDevices,
 	}
@@ -475,19 +479,21 @@ func (r *WorkerRunner) qcRoundToolExecutor(ctx context.Context, req NodeExecutio
 		containerIPCDir = ""
 	}
 	return toolruntime.NewExecutor(toolruntime.ExecutorOptions{
-		Validator:           ctyvalidator.New(),
-		WorkspaceDir:        p.WorkspaceDir,
-		ImportsDir:          p.ImportsDir,
-		BundleDir:           req.BundleDir,
-		Exec:                r.toolExecForContainer(containerID, p.Req.AllocatedDevices),
-		LookupEnv:           p.LookupEnv,
-		HostMode:            qcIsHost,
-		HostToolsDir:        p.ToolsDir,
-		ContainerToolsDir:   p.ContainerToolsDir,
-		SkillDirs:           absoluteSkillDirs(skills.SkillDirectories),
-		HostToolIPCDir:      p.ToolIPCDir,
-		ContainerToolIPCDir: containerIPCDir,
-		Redactor:            SecretRedactorFromContext(ctx),
+		Validator:            ctyvalidator.New(),
+		WorkspaceDir:         p.WorkspaceDir,
+		ImportsDir:           p.ImportsDir,
+		BundleDir:            req.BundleDir,
+		ContainerBundleRoot:  sandboxruntime.ContainerROBundleDir,
+		ContainerImportsRoot: sandboxruntime.ContainerROImportsDir,
+		Exec:                 r.toolExecForContainer(containerID, p.Req.AllocatedDevices),
+		LookupEnv:            p.LookupEnv,
+		HostMode:             qcIsHost,
+		HostToolsDir:         p.ToolsDir,
+		ContainerToolsDir:    p.ContainerToolsDir,
+		SkillDirs:            absoluteSkillDirs(skills.SkillDirectories),
+		HostToolIPCDir:       p.ToolIPCDir,
+		ContainerToolIPCDir:  containerIPCDir,
+		Redactor:             SecretRedactorFromContext(ctx),
 	}), nil
 }
 
@@ -527,6 +533,7 @@ func qcRoundBaseSession(req NodeExecutionRequest, p qcRoundParams, qc *workerspe
 			QCLedger:               p.Ledger,
 			BoardConversation:      session.FilterConversationForRole(p.BoardConversation, session.InterjectionTargetQC),
 			QCReprosDir:            p.QCReprosDir,
+			DualRoot:               p.DualRoot,
 			Frozen:                 p.Frozen,
 			PriorTriageCalibration: p.PriorTriageCalibration,
 		}),
@@ -536,7 +543,7 @@ func qcRoundBaseSession(req NodeExecutionRequest, p qcRoundParams, qc *workerspe
 		ContextWindowTokens:   settings.ContextWindow,
 		AutoCompactTokenLimit: settings.AutoCompactTokenLimit,
 		Provider:              materialized.Provider,
-		HarnessEnv:            withQCReprosEnv(materialized.HarnessEnv, qcReprosPromptRootFor(p.QCSandbox.Runtime, p.QCReprosDir)),
+		HarnessEnv:            withQCReprosEnv(materialized.HarnessEnv, qcReprosPromptRootFor(p.QCSandbox.Runtime, p.QCReprosDir, p.DualRoot)),
 		HarnessOptionsJSON:    materialized.HarnessOptions,
 		AvailableTools:        toToolFilter(qc.AllowedTools),
 		ExcludedTools:         toToolFilter(qc.DisallowedTools),
@@ -599,6 +606,7 @@ func qcNegotiationMountLayout(p qcNegotiationParams) sandboxruntime.SessionMount
 	return sandboxruntime.SessionMountLayout{
 		Sandbox:           p.Sandbox,
 		HostOS:            p.HostOS,
+		ContainerRoot:     "/.sofa",
 		ForAgentSession:   true,
 		Entrypoint:        "/.sofa/harness/sofa-harness-" + p.Harness.Name,
 		WorkingDir:        ".",
@@ -612,17 +620,19 @@ func qcNegotiationMountLayout(p qcNegotiationParams) sandboxruntime.SessionMount
 		ToolsDir:          p.ToolsDir,
 		SessionStoreDir:   p.SessionStoreDir,
 		ToolIPCDir:        p.ToolIPCDir,
-		QCReprosDir:       p.QCReprosDir,
-		ReadOnlyQCRepros:  true,
+		ExtraMounts:       qcReprosExtraMountsFor(p.QCReprosDir, true, p.DualRoot),
 		AllocatedDevices:  p.Req.AllocatedDevices,
 	}
 }
 
-func qcReprosPromptRootFor(sandboxRuntime, hostQCReprosDir string) string {
+func qcReprosPromptRootFor(sandboxRuntime, hostQCReprosDir string, dualRoot bool) string {
 	if strings.EqualFold(strings.TrimSpace(sandboxRuntime), HostSandboxRuntime) {
 		return strings.TrimSpace(hostQCReprosDir)
 	}
-	return sandboxruntime.ContainerQCReprosDir
+	if dualRoot {
+		return sandboxruntime.ContainerRWQCReprosDir
+	}
+	return ContainerQCReprosDir
 }
 
 func withQCReprosEnv(env map[string]string, reprosDir string) map[string]string {
@@ -634,8 +644,27 @@ func withQCReprosEnv(env map[string]string, reprosDir string) map[string]string 
 	for k, v := range env {
 		cloned[k] = v
 	}
-	cloned[sandboxruntime.QCReprosEnvVar] = dir
+	cloned[QCReprosEnvVar] = dir
 	return cloned
+}
+
+func qcReprosExtraMounts(hostDir string, readOnly bool) []sandboxruntime.BindMount {
+	trimmed := strings.TrimSpace(hostDir)
+	if trimmed == "" {
+		return nil
+	}
+	return []sandboxruntime.BindMount{{
+		Source:   trimmed,
+		Target:   ContainerQCReprosDir,
+		ReadOnly: readOnly,
+	}}
+}
+
+func qcReprosExtraMountsFor(hostDir string, readOnly, dualRoot bool) []sandboxruntime.BindMount {
+	if dualRoot {
+		return nil
+	}
+	return qcReprosExtraMounts(hostDir, readOnly)
 }
 
 func (r *WorkerRunner) executeQCNegotiationTurn(ctx context.Context, p qcNegotiationParams, layout sandboxruntime.SessionMountLayout) (session.NegotiationResult, error) {

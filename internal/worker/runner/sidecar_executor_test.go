@@ -164,10 +164,10 @@ func TestSidecarExecutorContainerReadOnlyLayoutAndForkConfig(t *testing.T) {
 	args, err := sandboxruntime.BuildRunArgs(layout)
 	require.NoError(t, err)
 	assert.Contains(t, sidecarMounts(args), "/workspace:ro")
-	for _, target := range []string{"/.sofa/rw/artifacts", "/.sofa/ro/imports", "/.sofa/ro/bundle", "/.sofa/harness"} {
+	for _, target := range []string{"/.sofa/artifacts", "/.sofa/imports", "/.sofa/bundle", "/.sofa/harness"} {
 		assert.Contains(t, sidecarMounts(args), target+":ro", "%s must be mounted read-only", target)
 	}
-	assert.Contains(t, sidecarMounts(args), "/.sofa/rw/session-store:rw",
+	assert.Contains(t, sidecarMounts(args), "/.sofa/session-store:rw",
 		"the session store must stay writable so the fork can persist its own transcript")
 	assert.Empty(t, layout.SofaRORootDir, "the sidecar must not mount the whole sofa-ro root")
 	assert.Empty(t, layout.SofaRWRootDir, "the sidecar must not mount the whole sofa-rw root")
@@ -179,8 +179,8 @@ func TestSidecarExecutorContainerReadOnlyLayoutAndForkConfig(t *testing.T) {
 	forkCfg := opener.config(0)
 	assert.Equal(t, rec.SessionID, forkCfg.ForkFromSessionID)
 	assert.Empty(t, forkCfg.ResumeSessionID)
-	assert.Equal(t, sandboxruntime.ContainerSessionStoreDir, forkCfg.SessionStoreDirectory,
-		"the sidecar session store must be /.sofa/rw/session-store, never the shared container's work/QC subtree")
+	assert.Equal(t, "/.sofa/session-store", forkCfg.SessionStoreDirectory,
+		"the sidecar session store must be /.sofa/session-store, never the shared container's work/QC subtree")
 	assert.Equal(t, sandboxruntime.DefaultContainerWorkingDir, forkCfg.WorkingDirectory)
 	assert.Equal(t, "read_only", forkCfg.PermissionMode)
 	assert.Empty(t, forkCfg.HostTools, "the read-only sidecar must expose zero host tools")

@@ -524,10 +524,12 @@ func stage16AssertBudgetClosure(t *testing.T, runtimeName string) {
 	require.NoError(t, err)
 	assert.Equal(t, stage16PrevEpochContent, string(stagedContent))
 	stage16AssertLaunchDescriptors(t, runtimeName, tc, descriptors)
-	assert.Equal(t, planBudget.MountCount, runtimeBudget.MountCount, "plan/runtime mount closure")
+	assert.Equal(t, planBudget.MountCount, runtimeBudget.MountCount,
+		"plan/runtime mount closure (QC repros live inside the RW root)")
 	assert.LessOrEqual(t, planBudget.LabelBytes, sandboxspec.ContainerdMountLabelByteLimit)
 	assert.LessOrEqual(t, runtimeBudget.LabelBytes, sandboxspec.ContainerdMountLabelByteLimit)
-	assert.GreaterOrEqual(t, planBudget.LabelBytes, runtimeBudget.LabelBytes)
+	assert.GreaterOrEqual(t, planBudget.LabelBytes, runtimeBudget.LabelBytes,
+		"planner model must conservatively bound the rendered mount label")
 }
 
 func TestStage16DualRootBudgetClosureKataDuoPrevEpochNesting(t *testing.T) {

@@ -1011,7 +1011,11 @@ func (e *PodmanEngine) awaitIsolatedNestingSidecar(
 	if err := tlsBundle.ActivateServerCert(sidecarIP); err != nil {
 		return "", rollback(err)
 	}
-	probeArgs := isolatedSidecarProbeArgs(res.sidecarName)
+	containerRoot, err := NormalizeContainerRoot(layout.ContainerRoot)
+	if err != nil {
+		return "", rollback(err)
+	}
+	probeArgs := isolatedSidecarProbeArgs(res.sidecarName, containerRoot)
 	if _, err := e.pollIsolatedSidecar(ctx, probeCtx, res.sidecarName, "did not become ready",
 		func(pc context.Context) (string, bool, string) {
 			_, stderr, exitCode, probeErr := e.cmdRunner().Run(pc, backend.CLIBin, probeArgs, nil)
@@ -1531,11 +1535,11 @@ func (e *PodmanEngine) preparePodmanGatekeeper(
 		return 0, nil, nil, "", ContainerBackend{}, SessionMountLayout{}, fmt.Errorf("gatekeeper %q timeout %q must be a positive duration", gk.Name, gk.Timeout)
 	}
 	ga := e.gitAdapter()
-	cmd := RelocateContainerCommandArgs(gk.Command, ContainerCommandDirs{
+	cmd := RelocateContainerCommandArgsWithTargets(gk.Command, ContainerCommandDirs{
 		BundleDir:    spec.BundleDir,
 		ImportsDir:   spec.ImportsDir,
 		ArtifactsDir: spec.ArtifactsDir,
-	}, spec.HostWorkspaceDir)
+	}, containerCommandTargetsForRoot("/.sofa"), spec.HostWorkspaceDir)
 	containerName := "sofa-gk-" + uuid.NewString()[:12]
 	backend, err := e.backendForSandbox(spec.Sandbox)
 	if err != nil {
@@ -1557,6 +1561,7 @@ func podmanGatekeeperLayout(
 		ContainerName:     containerName,
 		Detached:          false,
 		ForAgentSession:   false,
+		ContainerRoot:     "/.sofa",
 		WorkingDir:        gk.WorkingDir,
 		HostWorkspaceDir:  spec.HostWorkspaceDir,
 		ReadOnlyWorkspace: false,
@@ -2312,8 +2317,7 @@ func buildLegacyNodeContainerLayout(
 		ImportsDir:           spec.ImportsDir,
 		ArtifactsDir:         spec.ArtifactsDir,
 		ReadOnlyArtifacts:    false,
-		QCReprosDir:          spec.QCReprosDir,
-		ReadOnlyQCRepros:     false,
+		ContainerRoot:        "/.sofa",
 		PreviousEpochDir:     spec.PreviousEpochDir,
 		NestingStorageVolume: spec.NestingStorageVolume,
 		LLMProxySocketPath:   spec.LLMProxySocketPath,
@@ -2324,6 +2328,13 @@ func buildLegacyNodeContainerLayout(
 	}
 	if publishPort {
 		layout.ExtraPluginPorts = extraPorts
+	}
+	if strings.TrimSpace(spec.QCReprosDir) != "" {
+		layout.ExtraMounts = append(layout.ExtraMounts, BindMount{
+			Source:   spec.QCReprosDir,
+			Target:   "/.sofa/qc-repros",
+			ReadOnly: false,
+		})
 	}
 	// When the port is published the container cannot see the host socket directory, so the mount
 	// is dropped; every other runtime bind-mounts it and creates a fresh unix socket per round.
@@ -2357,6 +2368,7 @@ func buildDualRootNodeContainerLayout(
 		ContainerName:        spec.ContainerName,
 		Detached:             true,
 		SharedNodeContainer:  true,
+		ContainerRoot:        "/.sofa",
 		PublishPluginPort:    publishPort,
 		ForAgentSession:      publishPort,
 		Entrypoint:           entrypoint,
@@ -2373,6 +2385,9 @@ func buildDualRootNodeContainerLayout(
 		RoleMounts:           roleMounts,
 		AllocatedDevices:     spec.AllocatedDevices,
 	}
+	// A dual-root node container already mounts spec.QCReprosDir at /.sofa/rw/qc-repros through
+	// SofaRWRootDir. Adding a separate bind would break the planner's 2+K mount budget and is
+	// unnecessary; standalone layouts keep their ExtraMounts.
 	if publishPort {
 		layout.ExtraPluginPorts = extraPorts
 	}

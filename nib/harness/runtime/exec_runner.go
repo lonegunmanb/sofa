@@ -153,7 +153,7 @@ func newExecContainerRunner(logger hclog.Logger, cmd *exec.Cmd, spec ExecRunnerS
 	if cmd != nil {
 		srcEnv = cmd.Env
 	}
-	handshakeEnv := buildContainerHandshakeEnv(srcEnv, norm.tcpMode(), norm.ContainerPluginPort)
+	handshakeEnv := buildContainerHandshakeEnv(srcEnv, norm.tcpMode(), norm.ContainerPluginPort, norm.ContainerPluginDir)
 	if !norm.tcpMode() {
 		handshakeEnv = setHandshakeEnv(handshakeEnv, "PLUGIN_UNIX_SOCKET_DIR", norm.ContainerPluginDir)
 	}
