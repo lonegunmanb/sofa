@@ -22,12 +22,14 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/grpcutf8"
 	"github.com/lonegunmanb/sofa/nib/model"
+	nibexecutorv1 "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1"
 	sofaexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/lonegunmanb/sofa/nib/worker/executor/grpccontrol"
-	nibexecutorv1 "github.com/lonegunmanb/sofa/pkg/nibexecutor/v1"
 )
 
 type fakeExecuteServer struct {
@@ -760,4 +762,359 @@ func TestGRPCRuntimePrepareHostHelper(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "secret missing")
+}
+
+func pending288a(t *testing.T, observed ...any) {
+	t.Helper()
+	t.Log("observed before implementation:", observed)
+	t.Skip("pending implementation in next worker")
+}
+
+func TestExecutorServerHandshakeV2(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	client := executorClient288a(t, newExecutorServer(nil))
+	v2, v2Err := client.Handshake(ctx, &nibexecutorv1.HandshakeRequest{ProtocolVersion: 2})
+	_, v1Err := client.Handshake(ctx, &nibexecutorv1.HandshakeRequest{ProtocolVersion: 1})
+	// PENDING_IMPL: negotiate v2 exclusively.
+	pending288a(t, v2, v2Err, v1Err)
+	require.Equal(t, uint32(2), protocolVersion)
+	require.NoError(t, v2Err)
+	require.Equal(t, uint32(2), v2.GetProtocolVersion())
+	require.Equal(t, codes.FailedPrecondition, status.Code(v1Err))
+}
+
+type interactiveExecutor288a struct {
+	sofaexecutor.TaskExecutor
+	interact func(context.Context, sofaexecutor.InteractRequest, func(sofaexecutor.InteractEvent) error) error
+}
+
+func (e interactiveExecutor288a) Interact(ctx context.Context, req sofaexecutor.InteractRequest, emit func(sofaexecutor.InteractEvent) error) error {
+	return e.interact(ctx, req, emit)
+}
+
+func executorClient288a(t *testing.T, srv *executorServer) nibexecutorv1.ExecutorPluginClient {
+	t.Helper()
+	listener := bufconn.Listen(1 << 20)
+	server := grpc.NewServer()
+	nibexecutorv1.RegisterExecutorPluginServer(server, srv)
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+	conn, err := grpc.NewClient("passthrough:///executor-288a", grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	return nibexecutorv1.NewExecutorPluginClient(conn)
+}
+
+// Start a real Execute RPC and leave its handler active until cleanup, even if Cancel is called.
+func startActive288a(t *testing.T, ctx context.Context, name string, exec sofaexecutor.TaskExecutor) (nibexecutorv1.ExecutorPluginClient, *executorServer) {
+	t.Helper()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	handler := func(ctx context.Context, _ *executionRequest, _ nibexecutorv1.ExecutorPlugin_ExecuteServer) error {
+		close(started)
+		<-release
+		return ctx.Err()
+	}
+	srv := newExecutorServerWithExecutors(map[string]executionHandler{name: handler}, map[string]sofaexecutor.TaskExecutor{name: exec})
+	client := executorClient288a(t, srv)
+	t.Cleanup(func() { close(release) })
+	_, err := client.Execute(ctx, executeRequestFor(t, name))
+	require.NoError(t, err)
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatalf("Execute did not start: %v", ctx.Err())
+	}
+	require.NotNil(t, srv.findActive("task-1", "lease-1"))
+	return client, srv
+}
+
+func interactRequest288a() *nibexecutorv1.InteractRequest {
+	return &nibexecutorv1.InteractRequest{TaskId: "task-1", LeaseId: "lease-1", InteractionId: "ask-1",
+		Channel: "work", Method: "ask", PayloadJson: []byte(`{"question":"café?"}`)}
+}
+
+func TestExecutorServerInteractStreamsEvents(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	received := make(chan sofaexecutor.InteractRequest, 1)
+	exec := interactiveExecutor288a{interact: func(_ context.Context, req sofaexecutor.InteractRequest, emit func(sofaexecutor.InteractEvent) error) error {
+		received <- req
+		if err := emit(sofaexecutor.InteractEvent{EventType: "delta", PayloadJSON: []byte(`{"text":"café"}`)}); err != nil {
+			return err
+		}
+		return emit(sofaexecutor.InteractEvent{InteractionID: "terminal-1", EventType: "failed", Terminal: true,
+			ErrorCode: "SIDECAR_FAILED", ErrorMessage: "bad byte \xff"})
+	}}
+	client, _ := startActive288a(t, ctx, "sofa.worker.v1", exec)
+	stream, err := client.Interact(ctx, interactRequest288a())
+	require.NoError(t, err)
+	delta, err := stream.Recv()
+	// PENDING_IMPL: forward request fields and both frames on the wire.
+	pending288a(t, delta, err)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(&nibexecutorv1.InteractEvent{InteractionId: "ask-1", EventType: "delta", PayloadJson: []byte(`{"text":"café"}`)}, delta), "delta = %v", delta)
+	terminal, err := stream.Recv()
+	require.NoError(t, err)
+	require.True(t, proto.Equal(&nibexecutorv1.InteractEvent{InteractionId: "terminal-1", EventType: "failed", Terminal: true,
+		ErrorCode: "SIDECAR_FAILED", ErrorMessage: "bad byte �"}, terminal), "terminal = %v", terminal)
+	_, err = stream.Recv()
+	require.ErrorIs(t, err, io.EOF)
+	select {
+	case got := <-received:
+		require.Equal(t, sofaexecutor.InteractRequest{TaskID: "task-1", LeaseID: "lease-1", InteractionID: "ask-1",
+			Channel: "work", Method: "ask", PayloadJSON: []byte(`{"question":"café?"}`)}, got)
+	default:
+		t.Fatal("executor never received the interaction")
+	}
+}
+
+func TestExecutorServerInteractAdversarial(t *testing.T) {
+	// Probe 1: sibling Cancel while Execute and Interact are running (separate test below).
+	// Probe 2: wrong task with live lease and wrong lease with live task.
+	// Probe 3: executor call counter and stream status are independent oracles.
+	// Probe 4: reject the canceled execution even while it is still registered.
+	// Probe 5: all requests cross the real gRPC serialization boundary.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var calls atomic.Int32
+	exec := interactiveExecutor288a{interact: func(context.Context, sofaexecutor.InteractRequest, func(sofaexecutor.InteractEvent) error) error {
+		calls.Add(1)
+		return nil
+	}}
+	client, _ := startActive288a(t, ctx, "sofa.worker.v1", exec)
+	for _, tc := range []struct {
+		name                string
+		task, lease, method string
+		code                codes.Code
+	}{
+		{"missing task", "", "lease-1", "ask", codes.InvalidArgument},
+		{"missing lease", "task-1", "", "ask", codes.InvalidArgument},
+		{"missing method", "task-1", "lease-1", "", codes.InvalidArgument},
+		{"blank task", " \t", "lease-1", "ask", codes.InvalidArgument},
+		{"blank lease", "task-1", " \t", "ask", codes.InvalidArgument},
+		{"blank method", "task-1", "lease-1", " \t", codes.InvalidArgument},
+		{"unknown task", "task-2", "lease-1", "ask", codes.FailedPrecondition},
+		{"unknown lease", "task-1", "lease-2", "ask", codes.FailedPrecondition},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := interactRequest288a()
+			req.TaskId, req.LeaseId, req.Method = tc.task, tc.lease, tc.method
+			stream, err := client.Interact(ctx, req)
+			require.NoError(t, err)
+			_, err = stream.Recv()
+			require.Zero(t, calls.Load(), "rejected input reached the executor")
+			// PENDING_IMPL: validate identity and method before dispatch.
+			pending288a(t, err)
+			require.Equal(t, tc.code, status.Code(err), "%v", err)
+		})
+	}
+	t.Run("canceled execution", func(t *testing.T) {
+		cancelActive288a(t, ctx, client)
+		stream, err := client.Interact(ctx, interactRequest288a())
+		require.NoError(t, err)
+		_, err = stream.Recv()
+		require.Zero(t, calls.Load(), "canceled execution received an interaction")
+		// PENDING_IMPL: a canceled execution is ineligible before Execute returns.
+		pending288a(t, err)
+		require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+	})
+}
+
+func TestExecutorServerInteractRejectsMerge(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	client, _ := startActive288a(t, ctx, "sofa.merge.v1", &runner.SofaMergeTaskExecutor{})
+	stream, err := client.Interact(ctx, interactRequest288a())
+	require.NoError(t, err)
+	_, err = stream.Recv()
+	// PENDING_IMPL: reject an active executor without the optional SPI.
+	pending288a(t, err)
+	require.Equal(t, codes.Unimplemented, status.Code(err), "%v", err)
+}
+
+func cancelActive288a(t *testing.T, ctx context.Context, client nibexecutorv1.ExecutorPluginClient) {
+	t.Helper()
+	resp, err := client.Cancel(ctx, &nibexecutorv1.CancelRequest{TaskId: "task-1", LeaseId: "lease-1"})
+	require.NoError(t, err)
+	require.True(t, resp.GetAccepted(), "%v", resp)
+}
+
+func TestExecutorServerCancelStopsInFlightInteract(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	observed := make(chan error, 1)
+	exec := interactiveExecutor288a{interact: func(ctx context.Context, _ sofaexecutor.InteractRequest, emit func(sofaexecutor.InteractEvent) error) error {
+		if err := emit(sofaexecutor.InteractEvent{EventType: "delta"}); err != nil {
+			return err
+		}
+		<-ctx.Done()
+		observed <- ctx.Err()
+		return ctx.Err()
+	}}
+	client, _ := startActive288a(t, ctx, "sofa.worker.v1", exec)
+	stream, err := client.Interact(ctx, interactRequest288a())
+	require.NoError(t, err)
+	first, firstErr := stream.Recv() // The frame proves Interact entered before Cancel.
+	cancelActive288a(t, ctx, client)
+	// PENDING_IMPL: Cancel propagates while Execute and the caller context are still live.
+	pending288a(t, first, firstErr)
+	require.NoError(t, firstErr)
+	require.Equal(t, "delta", first.GetEventType())
+	_, err = stream.Recv()
+	require.Equal(t, codes.Canceled, status.Code(err), "%v", err)
+	require.NoError(t, ctx.Err(), "caller context canceled or timed out")
+	select {
+	case err := <-observed:
+		require.ErrorIs(t, err, context.Canceled)
+	default:
+		t.Fatal("interaction executor did not observe cancellation")
+	}
+}
+
+func TestRuntimeExecutorHandlersInjectActiveSidecarOpener(t *testing.T) {
+	var handlers map[string]executionHandler
+	var executors map[string]sofaexecutor.TaskExecutor
+	var err error
+	// The legacy factory exposes closures only. The implementation adds the executor bindings.
+	switch factory := any(newRuntimeExecutorHandlers).(type) {
+	case func() (map[string]executionHandler, error):
+		handlers, err = factory()
+	case func() (map[string]executionHandler, map[string]sofaexecutor.TaskExecutor, error):
+		handlers, executors, err = factory()
+	default:
+		t.Fatal("unexpected runtime handler factory signature")
+	}
+	require.NoError(t, err)
+	require.NotNil(t, handlers[runner.SofaWorkerExecutorName])
+	// PENDING_IMPL: inspect the worker instance bound by the production factory.
+	pending288a(t, len(executors))
+	worker, ok := executors[runner.SofaWorkerExecutorName].(*runner.SofaWorkerExecutor)
+	require.True(t, ok, "worker executor = %T", executors[runner.SofaWorkerExecutorName])
+	require.NotNil(t, worker)
+	opener, ok := worker.SidecarOpener.(*runner.SofaSidecarOpener)
+	require.True(t, ok, "sidecar opener = %T", worker.SidecarOpener)
+	require.NotNil(t, opener)
+	require.NotNil(t, opener.Executor)
+	require.NotNil(t, opener.Executor.Installer)
+	require.Equal(t, 2*time.Minute, opener.Executor.StartTimeout)
+}
+
+func TestExecutorServerInteractErrorMapping(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cases := []struct {
+		method string
+		err    error
+		code   codes.Code
+	}{
+		{"unsupported", errors.Join(errors.New("not available"), sofaexecutor.ErrUnsupportedCapability), codes.Unimplemented},
+		{"status", status.Error(codes.Aborted, "executor rejected request"), codes.Aborted},
+		{"canceled", context.Canceled, codes.Canceled},
+		{"deadline", context.DeadlineExceeded, codes.DeadlineExceeded},
+		{"other", errors.New("unexpected executor failure"), codes.Internal},
+	}
+	exec := interactiveExecutor288a{interact: func(_ context.Context, req sofaexecutor.InteractRequest, _ func(sofaexecutor.InteractEvent) error) error {
+		for _, tc := range cases {
+			if tc.method == req.Method {
+				return tc.err
+			}
+		}
+		return status.Error(codes.NotFound, "test method not found")
+	}}
+	client, _ := startActive288a(t, ctx, "sofa.worker.v1", exec)
+	for _, tc := range cases {
+		t.Run(tc.method, func(t *testing.T) {
+			req := interactRequest288a()
+			req.Method = tc.method
+			stream, err := client.Interact(ctx, req)
+			require.NoError(t, err)
+			_, err = stream.Recv()
+			// PENDING_IMPL: errors map to their contract statuses; existing statuses are preserved.
+			pending288a(t, err)
+			require.Equal(t, tc.code, status.Code(err), "%v", err)
+			if want, ok := status.FromError(tc.err); ok {
+				require.Equal(t, want.Message(), status.Convert(err).Message())
+			}
+			require.NoError(t, ctx.Err())
+		})
+	}
+}
+
+type interactSendSpy288a struct {
+	nibexecutorv1.ExecutorPlugin_InteractServer
+	ctx  context.Context
+	send func(*nibexecutorv1.InteractEvent) error
+}
+
+func (s interactSendSpy288a) Context() context.Context                   { return s.ctx }
+func (s interactSendSpy288a) Send(ev *nibexecutorv1.InteractEvent) error { return s.send(ev) }
+
+func TestExecutorServerInteractCopiesPayloadAndPropagatesSendError(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	blocked := status.Error(codes.ResourceExhausted, "stream send failed")
+	exec := interactiveExecutor288a{interact: func(_ context.Context, _ sofaexecutor.InteractRequest, emit func(sofaexecutor.InteractEvent) error) error {
+		payload := []byte(`{"value":1}`)
+		if err := emit(sofaexecutor.InteractEvent{PayloadJSON: payload, EventType: "delta"}); err != nil {
+			return err
+		}
+		payload[len(payload)-2] = '2'
+		return emit(sofaexecutor.InteractEvent{PayloadJSON: payload, EventType: "delta"})
+	}}
+	_, srv := startActive288a(t, ctx, "sofa.worker.v1", exec)
+	var sent []*nibexecutorv1.InteractEvent
+	err := srv.Interact(interactRequest288a(), interactSendSpy288a{ctx: ctx, send: func(ev *nibexecutorv1.InteractEvent) error {
+		sent = append(sent, ev) // The spy deliberately does not copy the payload.
+		if len(sent) == 2 {
+			return blocked
+		}
+		return nil
+	}})
+	// PENDING_IMPL: preserve the status from Send and isolate the previously forwarded buffer.
+	pending288a(t, err)
+	require.True(t, proto.Equal(status.Convert(blocked).Proto(), status.Convert(err).Proto()), "send error = %v", err)
+	require.Len(t, sent, 2)
+	require.Equal(t, []byte(`{"value":1}`), sent[0].GetPayloadJson())
+	require.Equal(t, []byte(`{"value":2}`), sent[1].GetPayloadJson())
+}
+
+func TestExecutorServerInteractSerializesConcurrentEmits(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	ids := []string{"alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"}
+	exec := interactiveExecutor288a{interact: func(_ context.Context, _ sofaexecutor.InteractRequest, emit func(sofaexecutor.InteractEvent) error) error {
+		start := make(chan struct{})
+		results := make(chan error, len(ids))
+		for _, id := range ids {
+			go func() {
+				<-start
+				results <- emit(sofaexecutor.InteractEvent{InteractionID: id, EventType: "delta"})
+			}()
+		}
+		close(start)
+		var err error
+		for range ids {
+			err = errors.Join(err, <-results)
+		}
+		return err
+	}}
+	client, _ := startActive288a(t, ctx, "sofa.worker.v1", exec)
+	stream, err := client.Interact(ctx, interactRequest288a())
+	require.NoError(t, err)
+	first, err := stream.Recv()
+	// PENDING_IMPL: concurrent callbacks must send each distinct frame once without a transport race.
+	pending288a(t, first, err)
+	require.NoError(t, err)
+	got := []string{first.GetInteractionId()}
+	for range len(ids) - 1 {
+		frame, err := stream.Recv()
+		require.NoError(t, err)
+		got = append(got, frame.GetInteractionId())
+	}
+	require.ElementsMatch(t, ids, got)
+	_, err = stream.Recv()
+	require.ErrorIs(t, err, io.EOF)
 }
