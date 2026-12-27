@@ -25,9 +25,41 @@ import (
 
 type fakeSandboxCapability struct {
 	endpoint string
+	caps     executor.SandboxCapabilities
 }
 
-func (f fakeSandboxCapability) Endpoint() string { return f.endpoint }
+var _ executor.SandboxManager = fakeSandboxCapability{}
+
+func (f fakeSandboxCapability) Endpoint() string                           { return f.endpoint }
+func (f fakeSandboxCapability) Capabilities() executor.SandboxCapabilities { return f.caps }
+
+func (fakeSandboxCapability) CreateSandbox(context.Context, executor.SandboxCreateRequest) (executor.SandboxHandle, error) {
+	panic("unexpected CreateSandbox call")
+}
+
+func (fakeSandboxCapability) CreateContainer(context.Context, executor.ContainerCreateRequest) (executor.ContainerHandle, error) {
+	panic("unexpected CreateContainer call")
+}
+
+func (fakeSandboxCapability) StartContainer(context.Context, string) (executor.ContainerStartResult, error) {
+	panic("unexpected StartContainer call")
+}
+
+func (fakeSandboxCapability) ExecStream(context.Context, executor.ExecStreamRequest, func(executor.ExecStreamChunk) error) (executor.ExecStreamResult, error) {
+	panic("unexpected ExecStream call")
+}
+
+func (fakeSandboxCapability) ForwardEndpoint(context.Context, executor.ForwardEndpointRequest) (executor.ForwardEndpointResult, error) {
+	panic("unexpected ForwardEndpoint call")
+}
+
+func (fakeSandboxCapability) RemoveContainer(context.Context, string) (bool, error) {
+	panic("unexpected RemoveContainer call")
+}
+
+func (fakeSandboxCapability) DestroySandbox(context.Context, string) (bool, error) {
+	panic("unexpected DestroySandbox call")
+}
 
 type fakeLLMProxyCapability struct {
 	socket          string

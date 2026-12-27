@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"reflect"
 	"time"
 
 	"github.com/lonegunmanb/sofa/nib/blob"
@@ -166,9 +167,37 @@ type SecretRuntime interface {
 	Secrets() SecretAccess
 }
 
-// SandboxManager is the opaque execution-sandbox capability handle exposed to
-// executors. Later stages define its concrete surface.
-type SandboxManager interface{}
+// SandboxManager exposes host-managed sandbox operations for the current task.
+type SandboxManager interface {
+	Capabilities() SandboxCapabilities
+	CreateSandbox(ctx context.Context, req SandboxCreateRequest) (SandboxHandle, error)
+	CreateContainer(ctx context.Context, req ContainerCreateRequest) (ContainerHandle, error)
+	StartContainer(ctx context.Context, containerID string) (ContainerStartResult, error)
+	// ExecStream may invoke onChunk concurrently for stdout and stderr.
+	ExecStream(ctx context.Context, req ExecStreamRequest, onChunk func(ExecStreamChunk) error) (ExecStreamResult, error)
+	ForwardEndpoint(ctx context.Context, req ForwardEndpointRequest) (ForwardEndpointResult, error)
+	RemoveContainer(ctx context.Context, containerID string) (bool, error)
+	DestroySandbox(ctx context.Context, sandboxID string) (bool, error)
+}
+
+// IsNilCapability reports whether capability is nil or holds a nil-able typed
+// nil value. Optional capability handles must be checked with this helper
+// before invoking methods so a typed-nil implementation is treated as
+// unavailable instead of panicking.
+func IsNilCapability(capability any) bool {
+	if capability == nil {
+		return true
+	}
+	value := reflect.ValueOf(capability)
+	switch value.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return value.IsNil()
+	case reflect.UnsafePointer:
+		return value.Pointer() == 0
+	default:
+		return false
+	}
+}
 
 // LLMProxyManager is the opaque model-proxy capability handle exposed to
 // executors.

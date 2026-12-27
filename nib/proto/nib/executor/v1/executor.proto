@@ -72,6 +72,32 @@ service RuntimeService {
   // WatchPause streams a pause notification when the host requests a
   // cooperative pause for this execution.
   rpc WatchPause(WatchPauseRequest) returns (stream PauseEvent);
+
+  // CreateSandbox allocates a task-owned sandbox (network, optional Docker
+  // nesting sidecar and scratch directory) under host policy enforcement.
+  rpc CreateSandbox(CreateSandboxRequest) returns (CreateSandboxResponse);
+
+  // CreateContainer creates one container inside an existing sandbox.
+  rpc CreateContainer(CreateContainerRequest) returns (CreateContainerResponse);
+
+  // StartContainer starts a created container and returns forwarded loopback
+  // ports and the container IP address.
+  rpc StartContainer(StartContainerRequest) returns (StartContainerResponse);
+
+  // ExecStream runs one command inside a container and streams stdout/stderr
+  // chunks followed by a single terminal frame.
+  rpc ExecStream(ExecStreamRequest) returns (stream ExecStreamChunk);
+
+  // ForwardEndpoint resolves a reachable host endpoint for a container port or
+  // a scratch Unix domain socket.
+  rpc ForwardEndpoint(ForwardEndpointRequest) returns (ForwardEndpointResponse);
+
+  // RemoveContainer removes one container from its sandbox.
+  rpc RemoveContainer(RemoveContainerRequest) returns (RemoveContainerResponse);
+
+  // DestroySandbox tears down a sandbox, its containers, network and scratch
+  // directory.
+  rpc DestroySandbox(DestroySandboxRequest) returns (DestroySandboxResponse);
 }
 
 message HandshakeRequest {
@@ -190,6 +216,10 @@ message DescribeRuntimeRequest {}
 message SandboxCapability {
   bool available = 1;
   string endpoint = 2;
+  string scratch_dir = 3;
+  repeated string supported_runtimes = 4;
+  bool docker_nesting_allowed = 5;
+  repeated string named_host_mounts = 6;
 }
 
 message LLMProxyCapability {
@@ -315,4 +345,106 @@ message PrepareHostHelperRequest {
 
 message PrepareHostHelperResponse {
   repeated string env = 1;
+}
+
+message SandboxResources {
+  int64 milli_cpu = 1;
+  uint64 memory_bytes = 2;
+  repeated string devices = 3;
+}
+
+message CreateSandboxRequest {
+  string runtime = 1;          // "podman"|"docker"|"nerdctl"|"katacontainer"|"host"
+  string driver = 2;           // optional (e.g. katacontainer's "nerdctl"|"docker")
+  string network = 3;          // "none" (default) | "bridge"
+  bool docker_nesting = 4;     // must match the host WorkerSandboxPolicy allowlist
+  SandboxResources resources = 5;
+  map<string, string> labels = 6;
+}
+
+message CreateSandboxResponse {
+  string sandbox_id = 1;
+  string network_name = 2;
+  string docker_host = 3;
+  string docker_tls_cert_subpath = 4; // read-only client cert subpath relative to scratch_dir
+}
+
+message ContainerMount {
+  string host_subpath = 1;     // mutually exclusive with named_mount (relative to scratch_dir)
+  string named_mount = 2;      // mutually exclusive with host_subpath (host allowlisted read-only named mount)
+  string container_path = 3;   // valid POSIX absolute path inside the container
+  bool read_only = 4;
+}
+
+message CreateContainerRequest {
+  string sandbox_id = 1;
+  string role_name = 2;
+  string image = 3;
+  repeated string command = 4;
+  repeated string args = 5;
+  string working_dir = 6;
+  map<string, string> env = 7;
+  repeated ContainerMount mounts = 8;
+  repeated uint32 expose_ports = 9;
+  bool use_llm_proxy = 10;
+}
+
+message CreateContainerResponse {
+  string container_id = 1;
+  string container_name = 2;
+}
+
+message StartContainerRequest {
+  string container_id = 1;
+}
+
+message StartContainerResponse {
+  string container_id = 1;
+  map<uint32, uint32> forwarded_ports = 2; // container_port -> loopback host_port
+  string container_ip = 3;
+}
+
+message ExecStreamRequest {
+  string container_id = 1;
+  string working_dir = 2;
+  repeated string command = 3;
+  map<string, string> env = 4;
+  bytes stdin = 5;
+  int32 timeout_seconds = 6;
+}
+
+message ExecStreamChunk {
+  string stream = 1;        // "stdout" | "stderr"
+  bytes data = 2;
+  bool terminal = 3;
+  int32 exit_code = 4;
+  string error_message = 5; // matches grpccontrol freeTextFields field 5
+}
+
+message ForwardEndpointRequest {
+  string sandbox_id = 1;
+  string container_id = 2;       // mutually exclusive with scratch_uds_subpath
+  uint32 container_port = 3;     // must be positive and exposed when container_id is set
+  string scratch_uds_subpath = 4; // mutually exclusive with container_id (relative to scratch_dir)
+}
+
+message ForwardEndpointResponse {
+  string host_endpoint = 1;
+  string container_endpoint = 2;
+}
+
+message RemoveContainerRequest {
+  string container_id = 1;
+}
+
+message RemoveContainerResponse {
+  bool removed = 1;
+}
+
+message DestroySandboxRequest {
+  string sandbox_id = 1;
+}
+
+message DestroySandboxResponse {
+  bool destroyed = 1;
 }

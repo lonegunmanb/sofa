@@ -668,3 +668,125 @@ func TestInteractEventErrorMessageUTF8(t *testing.T) {
 	require.Equal(t, "before \uFFFD after 雪", decoded.Get(message).String())
 	require.Equal(t, "interaction-1", decoded.Get(id).String())
 }
+
+func TestExecStreamChunkErrorMessageUTF8(t *testing.T) {
+	t.Parallel()
+	var wire []byte
+	transport := &fakeServerStream{send: func(value any) error {
+		var err error
+		wire, err = proto.Marshal(value.(proto.Message))
+		return err
+	}}
+	send := func(chunk proto.Message) error {
+		info := &grpc.StreamServerInfo{FullMethod: "/nib.executor.v1.RuntimeService/ExecStream", IsServerStream: true}
+		return grpcutf8.StreamServerInterceptor()(nil, transport, info, func(s any, wrapped grpc.ServerStream) error {
+			return StreamServerInterceptor()(s, wrapped, info, func(_ any, guarded grpc.ServerStream) error {
+				return guarded.SendMsg(chunk)
+			})
+		})
+	}
+	require.NoError(t, send(&nibexecutorv1.PauseEvent{Paused: true}))
+	require.NotEmpty(t, wire, "existing free-text-capable stream message must reach the encoder")
+	wire = nil
+	md := execStreamTestMessage(t, "ExecStreamChunk")
+	fields := md.Fields()
+	errorMessage := fields.ByName("error_message")
+	require.NotNil(t, errorMessage)
+	require.Equal(t, protoreflect.FieldNumber(5), errorMessage.Number())
+	stream, terminal := fields.ByName("stream"), fields.ByName("terminal")
+	chunk := dynamicpb.NewMessage(md)
+	chunk.Set(stream, protoreflect.ValueOfString("stdout"+string([]byte{0xff})))
+	requireInvalidArgument(t, send(chunk))
+	require.Empty(t, wire, "invalid stream name must not reach the encoder")
+	chunk.Clear(stream)
+	chunk.Set(terminal, protoreflect.ValueOfBool(true))
+	chunk.Set(errorMessage, protoreflect.ValueOfString("before "+string([]byte{0xff})+" after 雪"))
+	require.NoError(t, send(chunk))
+	decoded := dynamicpb.NewMessage(md)
+	require.NoError(t, proto.Unmarshal(wire, decoded))
+	require.Equal(t, "before � after 雪", decoded.Get(errorMessage).String())
+	require.True(t, decoded.Get(terminal).Bool())
+}
+
+func TestExecStreamRequestRejectsInvalidUTF8(t *testing.T) {
+	t.Parallel()
+	sent := 0
+	open := func(t *testing.T) grpc.ClientStream {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		client, err := StreamClientInterceptor()(ctx, &grpc.StreamDesc{StreamName: "ExecStream", ServerStreams: true}, nil,
+			"/nib.executor.v1.RuntimeService/ExecStream", func(context.Context, *grpc.StreamDesc, *grpc.ClientConn, string, ...grpc.CallOption) (grpc.ClientStream, error) {
+				return &countingExecClientStream{send: func(value any) error {
+					sent++
+					_, err := proto.Marshal(value.(proto.Message))
+					return err
+				}}, nil
+			})
+		require.NoError(t, err)
+		return client
+	}
+	client := open(t)
+	require.NoError(t, client.SendMsg(&nibexecutorv1.WatchPauseRequest{TaskId: "task-1"}))
+	require.Equal(t, 1, sent, "valid baseline message must reach the encoder")
+	md := execStreamTestMessage(t, "ExecStreamRequest")
+	fields := md.Fields()
+	bad := protoreflect.ValueOfString("x" + string([]byte{0xff}))
+	for _, tc := range []struct {
+		name   string
+		mutate func(*dynamicpb.Message)
+	}{
+		{"container ID", func(m *dynamicpb.Message) { m.Set(fields.ByName("container_id"), bad) }},
+		{"working directory", func(m *dynamicpb.Message) { m.Set(fields.ByName("working_dir"), bad) }},
+		{"command element", func(m *dynamicpb.Message) { m.Mutable(fields.ByName("command")).List().Append(bad) }},
+		{"environment key", func(m *dynamicpb.Message) {
+			m.Mutable(fields.ByName("env")).Map().Set(bad.MapKey(), protoreflect.ValueOfString("value"))
+		}},
+		{"environment value", func(m *dynamicpb.Message) {
+			m.Mutable(fields.ByName("env")).Map().Set(protoreflect.ValueOfString("KEY").MapKey(), bad)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := dynamicpb.NewMessage(md)
+			req.Set(fields.ByName("container_id"), protoreflect.ValueOfString("ctr-4"))
+			tc.mutate(req)
+			sentBefore := sent
+			requireInvalidArgument(t, open(t).SendMsg(req))
+			require.Equal(t, sentBefore, sent, "invalid control field must not reach the encoder")
+			requireServerRejectsExecRequest(t, req)
+		})
+	}
+	valid := dynamicpb.NewMessage(md)
+	valid.Set(fields.ByName("container_id"), protoreflect.ValueOfString("ctr-4"))
+	valid.Set(fields.ByName("stdin"), protoreflect.ValueOfBytes([]byte{0xff, 0x00}))
+	require.NoError(t, client.SendMsg(valid))
+	require.Equal(t, 2, sent, "binary stdin must reach the encoder")
+}
+
+func requireServerRejectsExecRequest(t *testing.T, req *dynamicpb.Message) {
+	t.Helper()
+	md := req.Descriptor()
+	stream := &fakeServerStream{recv: func(value any) error {
+		proto.Merge(value.(proto.Message), req)
+		return nil
+	}}
+	err := StreamServerInterceptor()(nil, stream, &grpc.StreamServerInfo{IsServerStream: true}, func(_ any, guarded grpc.ServerStream) error {
+		return guarded.RecvMsg(dynamicpb.NewMessage(md))
+	})
+	requireInvalidArgument(t, err)
+}
+
+func execStreamTestMessage(t *testing.T, name protoreflect.Name) protoreflect.MessageDescriptor {
+	t.Helper()
+	messages := nibexecutorv1.File_nib_executor_v1_executor_proto.Messages()
+	desc := messages.ByName(name)
+	require.NotNil(t, desc, "missing executor message %s", name)
+	return desc
+}
+
+type countingExecClientStream struct {
+	fakeClientStream
+	send func(any) error
+}
+
+func (s countingExecClientStream) SendMsg(value any) error { return s.send(value) }

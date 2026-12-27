@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -45,7 +44,7 @@ func (b *BuiltinExecutor) Register(name string, exec TaskExecutor) error {
 	if normalized == "" {
 		return ErrBlankExecutorName
 	}
-	if isNilTaskExecutor(exec) {
+	if IsNilCapability(exec) {
 		return fmt.Errorf("%w: %s", ErrNilExecutor, normalized)
 	}
 	b.mu.Lock()
@@ -55,21 +54,6 @@ func (b *BuiltinExecutor) Register(name string, exec TaskExecutor) error {
 	}
 	b.executors[normalized] = exec
 	return nil
-}
-
-func isNilTaskExecutor(exec TaskExecutor) bool {
-	if exec == nil {
-		return true
-	}
-	value := reflect.ValueOf(exec)
-	switch value.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
-		return value.IsNil()
-	case reflect.UnsafePointer:
-		return value.Pointer() == 0
-	default:
-		return false
-	}
 }
 
 // SupportedExecutors returns the sorted names of executors that actually
