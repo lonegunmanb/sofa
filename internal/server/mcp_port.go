@@ -513,39 +513,26 @@ func degradedWorkerCapacity(reason string) json.RawMessage {
 // sofa_sidecar_get display, while LLMQuestion is the fenced prompt the worker hands to RunTurn. A
 // sidecar fork can never mutate main-line node state, so no MCP fuse gates this call.
 func (s *Server) MCPSidecarAsk(ctx context.Context, q mcpserver.SidecarAskQuery) (*mcpserver.SidecarAskResult, error) {
-	question := strings.TrimSpace(q.Question)
-	if question == "" {
-		return nil, invalidParamsError("question is required")
-	}
-	role := strings.ToLower(strings.TrimSpace(q.SessionRole))
-	if role != "" && role != runnerpkg.SidecarRoleWork && role != runnerpkg.SidecarRoleQC {
-		return nil, invalidParamsError(fmt.Sprintf("session_role must be empty, %q or %q", runnerpkg.SidecarRoleWork, runnerpkg.SidecarRoleQC))
+	question, role, err := validateSidecarAskInput(q.Question, q.SessionRole)
+	if err != nil {
+		return nil, invalidParamsError(err.Error())
 	}
 	if s.cfg.Backend == nil {
 		return nil, mcpSidecarError(codeWorkerUnavailable, errMCPBackendUnavailable.Error())
 	}
-
 	res := s.resolveSidecarTarget(ctx, q.RunID, q.NodeAddr)
-	if res.code != "" {
-		return nil, mcpSidecarError(res.code, res.msg)
-	}
-	if !res.servable {
-		if res.nonWorker {
-			return nil, mcpSidecarError(codeUnsupportedCapability, "sidecar ask is only available on a worker node")
-		}
-		return nil, mcpSidecarError(codeNodeNotRunning,
-			"node is not running with a live worker lease, so it cannot serve a sidecar turn")
-	}
-
-	resp, err := s.cfg.Backend.SidecarAsk(ctx, res.target.workerAppID, runnerpkg.SidecarAskRequest{
-		RunID:       res.target.runID,
-		NodeAddr:    res.target.nodeAddr,
-		Epoch:       res.target.epoch,
+	req := runnerpkg.SidecarAskRequest{
 		Question:    question,
 		LLMQuestion: strings.TrimSpace(q.LLMQuestion),
 		SessionRole: role,
 		Reset:       q.Reset,
-	})
+	}
+	if res.target != nil {
+		req.RunID = res.target.runID
+		req.NodeAddr = res.target.nodeAddr
+		req.Epoch = res.target.epoch
+	}
+	resp, err := s.sidecarAsk(ctx, res, req)
 	if err != nil {
 		return nil, mcpSidecarBackendError(err)
 	}
@@ -565,27 +552,15 @@ func (s *Server) MCPSidecarGet(ctx context.Context, q mcpserver.SidecarGetQuery)
 		return nil, mcpSidecarError(codeWorkerUnavailable, errMCPBackendUnavailable.Error())
 	}
 	res := s.resolveSidecarTarget(ctx, q.RunID, q.NodeAddr)
-	if res.code != "" {
-		return nil, mcpSidecarError(res.code, res.msg)
-	}
-	if !res.servable {
-		return &mcpserver.SidecarStatusView{
-			RunID:    strings.TrimSpace(q.RunID),
-			NodeAddr: strings.TrimSpace(q.NodeAddr),
-			Roles:    []mcpserver.SidecarRoleView{},
-			Turns:    []mcpserver.SidecarTurnView{},
-		}, nil
-	}
-
-	resp, err := s.cfg.Backend.SidecarGet(ctx, res.target.workerAppID, runnerpkg.SidecarGetRequest{
-		RunID:    res.target.runID,
-		NodeAddr: res.target.nodeAddr,
-		Epoch:    res.target.epoch,
-	})
+	resp, err := s.sidecarGet(ctx, res)
 	if err != nil {
 		return nil, mcpSidecarBackendError(err)
 	}
-	return toMCPSidecarStatusView(res.target, resp), nil
+	target := res.target
+	if target == nil {
+		target = &sidecarTarget{runID: strings.TrimSpace(q.RunID), nodeAddr: strings.TrimSpace(q.NodeAddr)}
+	}
+	return toMCPSidecarStatusView(target, resp), nil
 }
 
 // MCPSidecarReset tears one node's live sidecar session down. It is idempotent: a dead node, a
@@ -595,18 +570,7 @@ func (s *Server) MCPSidecarReset(ctx context.Context, q mcpserver.SidecarResetQu
 		return nil, mcpSidecarError(codeWorkerUnavailable, errMCPBackendUnavailable.Error())
 	}
 	res := s.resolveSidecarTarget(ctx, q.RunID, q.NodeAddr)
-	if res.code != "" {
-		return nil, mcpSidecarError(res.code, res.msg)
-	}
-	if !res.servable {
-		return &mcpserver.SidecarResetResult{Closed: false}, nil
-	}
-
-	resp, err := s.cfg.Backend.SidecarReset(ctx, res.target.workerAppID, runnerpkg.SidecarResetRequest{
-		RunID:    res.target.runID,
-		NodeAddr: res.target.nodeAddr,
-		Epoch:    res.target.epoch,
-	})
+	resp, err := s.sidecarReset(ctx, res)
 	if err != nil {
 		return nil, mcpSidecarBackendError(err)
 	}
@@ -655,32 +619,12 @@ func mcpSidecarError(code, message string) error {
 	return mcpserver.NewSidecarError(code, message)
 }
 
-// mcpSidecarBackendError maps a worker rejection onto the frozen REST codes. A *SidecarRPCError is a
-// business rejection carried inside a successful RPC; anything else is a transport failure.
+// mcpSidecarBackendError maps a sidecar rejection onto the frozen REST codes. Nib API errors,
+// detached interact failures and legacy worker RPC errors all converge on the same eight codes.
 func mcpSidecarBackendError(err error) error {
-	if err == nil {
-		return nil
+	mapped := mapSidecarInteractError(err)
+	if mapped == nil {
+		mapped = freshSidecarError(codeWorkerUnavailable, "sidecar request failed")
 	}
-	var rpcErr *runnerpkg.SidecarRPCError
-	if !errors.As(err, &rpcErr) {
-		return mcpSidecarError(codeWorkerUnavailable, err.Error())
-	}
-	msg := strings.TrimSpace(rpcErr.Message)
-	if msg == "" {
-		msg = rpcErr.Error()
-	}
-	code := codeWorkerUnavailable
-	switch rpcErr.Code {
-	case runnerpkg.SidecarErrorInvalidArgument:
-		code = codeInvalidArgument
-	case runnerpkg.SidecarErrorSessionNotFound:
-		code = codeSessionNotFound
-	case runnerpkg.SidecarErrorNodeNotRunning:
-		code = codeNodeNotRunning
-	case runnerpkg.SidecarErrorBusy:
-		code = codeSidecarBusy
-	case runnerpkg.SidecarErrorUnsupported:
-		code = codeUnsupportedCapability
-	}
-	return mcpSidecarError(code, msg)
+	return mcpSidecarError(mapped.code, mapped.message)
 }

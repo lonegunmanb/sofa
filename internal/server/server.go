@@ -248,6 +248,12 @@ type Server struct {
 	boardDeliveryState  *nibBoardDeliveryState
 	boardDeliveryClosed bool
 
+	sidecarStreamMu     sync.Mutex
+	sidecarStreamCtx    context.Context
+	sidecarStreamCancel context.CancelFunc
+	sidecarStreamsWG    sync.WaitGroup
+	sidecarStreamClosed bool
+
 	mu              sync.Mutex
 	started         bool
 	publicStarted   bool
@@ -916,6 +922,66 @@ func (s *Server) startInternalLocked(ctx context.Context) error {
 	return nil
 }
 
+// beginSidecarStream registers a detached sidecar ask stream with the server lifetime. It fails
+// once the server has begun draining so a handler captured before shutdown cannot open new work.
+func (s *Server) beginSidecarStream() (context.Context, func(), bool) {
+	if s == nil {
+		return nil, nil, false
+	}
+	s.sidecarStreamMu.Lock()
+	defer s.sidecarStreamMu.Unlock()
+	if s.sidecarStreamClosed {
+		return nil, nil, false
+	}
+	if s.sidecarStreamCtx == nil {
+		s.sidecarStreamCtx, s.sidecarStreamCancel = context.WithCancel(context.Background())
+	}
+	s.sidecarStreamsWG.Add(1)
+	var once sync.Once
+	release := func() { once.Do(s.sidecarStreamsWG.Done) }
+	return s.sidecarStreamCtx, release, true
+}
+
+func (s *Server) sidecarStreamsClosed() bool {
+	if s == nil {
+		return true
+	}
+	s.sidecarStreamMu.Lock()
+	defer s.sidecarStreamMu.Unlock()
+	return s.sidecarStreamClosed
+}
+
+// stopSidecarStreams cancels every detached sidecar ask stream and waits for their callbacks to
+// exit. It is idempotent and safe on a zero-value Server.
+func (s *Server) stopSidecarStreams() {
+	if s == nil {
+		return
+	}
+	s.sidecarStreamMu.Lock()
+	s.sidecarStreamClosed = true
+	cancel := s.sidecarStreamCancel
+	s.sidecarStreamMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	s.sidecarStreamsWG.Wait()
+}
+
+func (s *Server) closeSidecarStreamsAndHub() {
+	s.stopSidecarStreams()
+	if s.hub != nil {
+		s.hub.Close()
+	}
+}
+
+func (s *Server) stopIdleResources() {
+	s.stopNibTaskEventBridge()
+	s.closeSidecarStreamsAndHub()
+	s.closeMCP()
+	s.stopNibBoardDeliveryRetries()
+	s.stopRegistryLatchReconciler()
+}
+
 // StopPublic gracefully closes only the public REST/WebSocket listener and its subscribers. The
 // internal Dapr callback listener keeps running so late actor callbacks (Git results, outbox acks,
 // probe reports) can still land during an ordered shutdown. Calling it repeatedly is safe.
@@ -936,7 +1002,7 @@ func (s *Server) StopPublic(ctx context.Context) error {
 	s.mu.Unlock()
 
 	s.stopNibTaskEventBridge()
-	s.hub.Close()
+	s.closeSidecarStreamsAndHub()
 	// MCP sessions are pinned to the public listener's lifetime: closing them here guarantees that a
 	// StopPublic drain also terminates every in-flight Streamable HTTP session instead of leaking it.
 	s.closeMCP()
@@ -971,11 +1037,7 @@ func (s *Server) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	if !s.started && !s.publicStarted && !s.internalStarted {
 		s.mu.Unlock()
-		s.stopNibTaskEventBridge()
-		s.hub.Close()
-		s.closeMCP()
-		s.stopNibBoardDeliveryRetries()
-		s.stopRegistryLatchReconciler()
+		s.stopIdleResources()
 		return nil
 	}
 	pubHTTP := s.publicHTTP
@@ -991,7 +1053,7 @@ func (s *Server) Stop(ctx context.Context) error {
 	s.mu.Unlock()
 
 	s.stopNibTaskEventBridge()
-	s.hub.Close()
+	s.closeSidecarStreamsAndHub()
 	s.closeMCP()
 
 	var errs []error

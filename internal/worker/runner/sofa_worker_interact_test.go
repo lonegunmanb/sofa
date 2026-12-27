@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -90,14 +92,6 @@ func sidecar285dRegister(m *SidecarManager, ctx context.Context, taskID string, 
 	m.RegisterTask(taskID, "run-285d", "worker.test", epoch, ctx, reg, sec)
 }
 
-func sidecar285dPending(t *testing.T, err error) {
-	t.Helper()
-	// PENDING_IMPL: remove once the manager and executor replace their compile stubs.
-	if errors.Is(err, errSidecarPendingImplementation) {
-		t.Skip("pending implementation in next worker")
-	}
-}
-
 func TestSidecar285dAdversarialLifecycle(t *testing.T) {
 	// Probe 1: active ask interleaved with Get and a competing ask.
 	// Probe 2: identical task ID reused at a later generation; another task shares run/node identity.
@@ -140,7 +134,6 @@ func testSidecar285dCompetingAsk(t *testing.T, role string, reset bool) {
 	}()
 	select {
 	case err := <-oldDone:
-		sidecar285dPending(t, err)
 		t.Fatalf("first turn returned before entering the harness: %v", err)
 	case <-entered:
 	case <-ctx.Done():
@@ -211,8 +204,7 @@ func testSidecar285dEmitFailure(t *testing.T) {
 		})
 		done <- err
 	}()
-	err := sidecar285dReceive(t, ctx, done)
-	sidecar285dPending(t, err)
+	_ = sidecar285dReceive(t, ctx, done)
 	require.ErrorIs(t, sidecar285dReceive(t, ctx, cancelled), context.Canceled)
 	require.NoError(t, ctx.Err(), "emit failure must cancel the turn, not its parent")
 	status, err := m.Get(ctx, sidecar285dTask)
@@ -250,7 +242,6 @@ func testSidecar285dSnapshot(t *testing.T) {
 	}()
 	select {
 	case err := <-oldDone:
-		sidecar285dPending(t, err)
 		t.Fatalf("old turn returned before snapshot: %v", err)
 	case <-entered:
 	case <-ctx.Done():
@@ -318,7 +309,6 @@ func testSidecar285dActiveSnapshot(t *testing.T) {
 	}()
 	select {
 	case err := <-done:
-		sidecar285dPending(t, err)
 		t.Fatalf("active turn returned before entering the harness: %v", err)
 	case <-entered:
 	case <-watchdog.Done():
@@ -412,7 +402,6 @@ func testSidecar285dProjection(t *testing.T, prompt string, fail bool) {
 		done <- err
 	}()
 	err := sidecar285dReceive(t, ctx, done)
-	sidecar285dPending(t, err)
 	if !fail {
 		require.NoError(t, err)
 	}
@@ -512,7 +501,6 @@ func sidecar285dInteract(t *testing.T, e *SofaWorkerExecutor, taskID, method str
 		events = append(events, ev)
 		return nil
 	})
-	sidecar285dPending(t, err)
 	require.NoError(t, err)
 	require.NotEmpty(t, events)
 	for i, ev := range events {
@@ -736,7 +724,6 @@ func TestSofaWorker285dInteractAskPreemptionWireOrder(t *testing.T) {
 				probe = append(probe, ev)
 				return nil
 			})
-			sidecar285dPending(t, err)
 			require.NoError(t, err)
 			sidecar285dAssertRejected(t, probe, SidecarErrorInvalidArgument)
 			m := sidecar285dExecutorManager(t, e)
@@ -951,12 +938,11 @@ func testSidecar285dExecuteInteract(t *testing.T, epoch uint64, eventEpoch int64
 	}
 	task := sidecar285dAssignment(t, epoch)
 	execCtx, cancel := context.WithCancel(ctx)
-	var outcome nibexecutor.Outcome
 	var execErr error
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		outcome, execErr = e.Execute(execCtx, task, rt)
+		_, execErr = e.Execute(execCtx, task, rt)
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -971,12 +957,7 @@ func testSidecar285dExecuteInteract(t *testing.T, epoch uint64, eventEpoch int64
 	select {
 	case <-entered:
 	case <-done:
-		if epoch == 0 && !field.IsValid() {
-			require.Contains(t, outcome.ErrorMessage, "epoch must be > 0")
-			// PENDING_IMPL: the omitted assignment epoch must allow a real forkable session to open.
-			t.Skip("pending implementation in next worker")
-		}
-		t.Fatalf("Execute returned before opening the work session: %+v, %v", outcome, execErr)
+		t.Fatalf("Execute returned before opening the work session: %v", execErr)
 	case <-ctx.Done():
 		t.Fatal("Execute never reached the work harness")
 	}
@@ -1016,4 +997,690 @@ func sidecar285dAssertExecuteEvents(t *testing.T, ctx context.Context, events []
 	assert.Equal(t, sidecar285dExecuteNode, started.Event.NodeAddr)
 	assert.Equal(t, epoch, started.Event.Epoch)
 	assert.Equal(t, "completed", events[len(events)-1].EventType)
+}
+
+type sidecar285dEventSink struct {
+	mu     sync.Mutex
+	events []SidecarEvent
+}
+
+func (s *sidecar285dEventSink) EmitSidecarEvent(_ context.Context, event SidecarEvent) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events = append(s.events, event)
+	return nil
+}
+
+func (s *sidecar285dEventSink) snapshot() []SidecarEvent {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]SidecarEvent(nil), s.events...)
+}
+
+func TestSidecar285dQC001ForkWindowPreemptible(t *testing.T) {
+	t.Run("second_work_ask_busy", testQC001BusyDuringFork)
+	t.Run("reset_ask_cancels_fork", func(t *testing.T) { testQC001PreemptDuringFork(t, "reset_ask") })
+	t.Run("role_switch_cancels_fork", func(t *testing.T) { testQC001PreemptDuringFork(t, "role_switch") })
+	t.Run("delete_cancels_fork", func(t *testing.T) { testQC001PreemptDuringFork(t, "delete") })
+}
+
+func testQC001BusyDuringFork(t *testing.T) {
+	ctx := sidecar285dContext(t)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	first := &sidecar285dSession{id: "qc001-first"}
+	var opens atomic.Int32
+	m := &SidecarManager{opener: sidecar285dOpenFunc(func(openCtx context.Context, _ LiveSessionRecord) (SidecarSessionHandle, error) {
+		if opens.Add(1) == 1 {
+			close(entered)
+			select {
+			case <-openCtx.Done():
+				return nil, openCtx.Err()
+			case <-release:
+				return first, nil
+			}
+		}
+		return nil, errors.New("unexpected second open")
+	})}
+	sidecar285dRegister(m, ctx, sidecar285dTask, 71, sidecar285dRoles(t), secrets.NewEmpty())
+	t.Cleanup(func() { m.UnregisterTask(sidecar285dTask) })
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := m.AskStream(ctx, sidecar285dTask, sidecar285dAsk(SidecarRoleWork), func(SidecarEvent) error { return nil })
+		firstDone <- err
+	}()
+	sidecar285dReceive(t, ctx, entered)
+	_, err := m.AskStream(ctx, sidecar285dTask, sidecar285dAsk(SidecarRoleWork), func(SidecarEvent) error { return nil })
+	code, ok := SidecarErrorCode(err)
+	require.True(t, ok, "expected coded busy error while the first fork is in flight: %v", err)
+	assert.Equal(t, SidecarErrorBusy, code)
+	close(release)
+	require.NoError(t, sidecar285dReceive(t, ctx, firstDone))
+	status, err := m.Get(ctx, sidecar285dTask)
+	require.NoError(t, err)
+	assert.True(t, status.Running)
+	assert.Equal(t, first.ID(), status.SessionID)
+	assert.EqualValues(t, 1, opens.Load())
+	assert.Zero(t, first.closes.Load())
+}
+
+func testQC001PreemptDuringFork(t *testing.T, mode string) {
+	ctx := sidecar285dContext(t)
+	entered := make(chan struct{})
+	openCanceled := make(chan error, 1)
+	release := make(chan struct{})
+	first := &sidecar285dSession{id: "qc001-stale"}
+	next := &sidecar285dSession{id: "qc001-winner"}
+	var opens atomic.Int32
+	var firstStarted atomic.Bool
+	m := &SidecarManager{opener: sidecar285dOpenFunc(func(openCtx context.Context, _ LiveSessionRecord) (SidecarSessionHandle, error) {
+		if opens.Add(1) == 1 {
+			close(entered)
+			select {
+			case <-openCtx.Done():
+				openCanceled <- openCtx.Err()
+				return nil, openCtx.Err()
+			case <-release:
+				return first, nil
+			}
+		}
+		return next, nil
+	})}
+	sidecar285dRegister(m, ctx, sidecar285dTask, 71, sidecar285dRoles(t), secrets.NewEmpty())
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		m.UnregisterTask(sidecar285dTask)
+	})
+	firstFrames := make(chan []SidecarEvent, 1)
+	firstDone := make(chan error, 1)
+	go func() {
+		var frames []SidecarEvent
+		_, err := m.AskStream(ctx, sidecar285dTask, sidecar285dAsk(SidecarRoleWork), func(ev SidecarEvent) error {
+			if ev.Kind == SidecarEventTurnStarted {
+				firstStarted.Store(true)
+			}
+			frames = append(frames, ev)
+			return nil
+		})
+		firstFrames <- frames
+		firstDone <- err
+	}()
+	sidecar285dReceive(t, ctx, entered)
+	switch mode {
+	case "reset_ask":
+		req := sidecar285dAsk(SidecarRoleWork)
+		req.Reset = true
+		_, err := m.AskStream(ctx, sidecar285dTask, req, func(SidecarEvent) error { return nil })
+		require.NoError(t, err)
+	case "role_switch":
+		_, err := m.AskStream(ctx, sidecar285dTask, sidecar285dAsk(SidecarRoleQC), func(SidecarEvent) error { return nil })
+		require.NoError(t, err)
+	case "delete":
+		resp, err := m.Reset(ctx, sidecar285dTask)
+		require.NoError(t, err)
+		assert.False(t, resp.Closed)
+	}
+	select {
+	case err := <-openCanceled:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-ctx.Done():
+		t.Fatal("preemption did not cancel the in-flight fork")
+	}
+	firstErr := sidecar285dReceive(t, ctx, firstDone)
+	require.Error(t, firstErr)
+	assert.False(t, firstStarted.Load(), "a canceled in-flight fork must not emit turn_started")
+	assert.Empty(t, sidecar285dReceive(t, ctx, firstFrames))
+	assert.Zero(t, first.closes.Load(), "the stale fork was never attached")
+	status, err := m.Get(ctx, sidecar285dTask)
+	require.NoError(t, err)
+	if mode == "delete" {
+		assert.False(t, status.Running)
+		_, err = m.AskStream(ctx, sidecar285dTask, sidecar285dAsk(SidecarRoleWork), func(SidecarEvent) error { return nil })
+		require.NoError(t, err)
+		status, err = m.Get(ctx, sidecar285dTask)
+		require.NoError(t, err)
+	}
+	assert.True(t, status.Running)
+	assert.Equal(t, next.ID(), status.SessionID)
+	assert.EqualValues(t, 2, opens.Load())
+	assert.Zero(t, next.closes.Load())
+}
+
+func TestSidecar285dQC002InteractionContextCancellation(t *testing.T) {
+	t.Run("cancel_during_fork", testQC002CancelDuringFork)
+	t.Run("cancel_during_turn", testQC002CancelDuringTurn)
+}
+
+func testQC002CancelDuringFork(t *testing.T) {
+	watchdog := sidecar285dContext(t)
+	taskCtx, taskCancel := context.WithCancel(t.Context())
+	defer taskCancel()
+	askCtx, askCancel := context.WithCancel(t.Context())
+	defer askCancel()
+	entered := make(chan struct{})
+	openCanceled := make(chan error, 1)
+	next := &sidecar285dSession{id: "qc002-next"}
+	var opens atomic.Int32
+	m := &SidecarManager{opener: sidecar285dOpenFunc(func(openCtx context.Context, _ LiveSessionRecord) (SidecarSessionHandle, error) {
+		if opens.Add(1) == 1 {
+			close(entered)
+			<-openCtx.Done()
+			openCanceled <- openCtx.Err()
+			return nil, openCtx.Err()
+		}
+		return next, nil
+	})}
+	sidecar285dRegister(m, taskCtx, sidecar285dTask, 71, sidecar285dRoles(t), secrets.NewEmpty())
+	t.Cleanup(func() { m.UnregisterTask(sidecar285dTask) })
+	var frames []SidecarEvent
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.AskStream(askCtx, sidecar285dTask, sidecar285dAsk(SidecarRoleWork), func(ev SidecarEvent) error {
+			frames = append(frames, ev)
+			return nil
+		})
+		done <- err
+	}()
+	sidecar285dReceive(t, watchdog, entered)
+	askCancel()
+	require.ErrorIs(t, sidecar285dReceive(t, watchdog, openCanceled), context.Canceled)
+	require.Error(t, sidecar285dReceive(t, watchdog, done))
+	assert.Empty(t, frames, "cancelled fork must not emit turn_started")
+	require.NoError(t, taskCtx.Err(), "task context must remain live")
+	status, err := m.Get(t.Context(), sidecar285dTask)
+	require.NoError(t, err)
+	assert.False(t, status.Running)
+	_, err = m.AskStream(t.Context(), sidecar285dTask, sidecar285dAsk(SidecarRoleWork), func(SidecarEvent) error { return nil })
+	require.NoError(t, err)
+	status, err = m.Get(t.Context(), sidecar285dTask)
+	require.NoError(t, err)
+	assert.True(t, status.Running)
+	assert.Equal(t, next.ID(), status.SessionID)
+}
+
+func testQC002CancelDuringTurn(t *testing.T) {
+	watchdog := sidecar285dContext(t)
+	taskCtx, taskCancel := context.WithCancel(t.Context())
+	defer taskCancel()
+	askCtx, askCancel := context.WithCancel(t.Context())
+	defer askCancel()
+	turnEntered := make(chan struct{})
+	turnCanceled := make(chan error, 1)
+	var turns atomic.Int32
+	fork := &sidecar285dSession{id: "qc002-turn-fork", turn: func(turnCtx context.Context, _ string, _ func(runtime.Event)) (runtime.TurnSummary, error) {
+		if turns.Add(1) == 1 {
+			close(turnEntered)
+			<-turnCtx.Done()
+			turnCanceled <- turnCtx.Err()
+			return runtime.TurnSummary{}, turnCtx.Err()
+		}
+		return runtime.TurnSummary{FinalContent: "after cancel"}, nil
+	}}
+	m := &SidecarManager{opener: sidecar285dOpenFunc(func(context.Context, LiveSessionRecord) (SidecarSessionHandle, error) { return fork, nil })}
+	sidecar285dRegister(m, taskCtx, sidecar285dTask, 71, sidecar285dRoles(t), secrets.NewEmpty())
+	t.Cleanup(func() { m.UnregisterTask(sidecar285dTask) })
+	var started atomic.Bool
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.AskStream(askCtx, sidecar285dTask, sidecar285dAsk(SidecarRoleWork), func(ev SidecarEvent) error {
+			if ev.Kind == SidecarEventTurnStarted {
+				started.Store(true)
+			}
+			return nil
+		})
+		done <- err
+	}()
+	sidecar285dReceive(t, watchdog, turnEntered)
+	require.True(t, started.Load())
+	askCancel()
+	require.ErrorIs(t, sidecar285dReceive(t, watchdog, turnCanceled), context.Canceled)
+	_ = sidecar285dReceive(t, watchdog, done)
+	require.NoError(t, taskCtx.Err(), "task context must remain live")
+	_, err := m.AskStream(t.Context(), sidecar285dTask, sidecar285dAsk(SidecarRoleWork), func(SidecarEvent) error { return nil })
+	require.NoError(t, err)
+}
+
+func TestSidecar285dQC004ProxyWrapperRedaction(t *testing.T) {
+	t.Run("stream_and_history", testQC004StreamAndHistory)
+	t.Run("opener_diagnostic", testQC004OpenerDiagnostic)
+}
+
+func testQC004StreamAndHistory(t *testing.T) {
+	ctx := sidecar285dContext(t)
+	const baseSecret = "synthetic-base-secret-qc004"
+	const proxySecret = "synthetic-proxy-token-qc004"
+	base := secrets.NewEmpty()
+	base.AddRedactionValues([]string{baseSecret})
+	t.Cleanup(base.Clear)
+	wrapped := wrapSecretAccessWithProxy(base, &llmProxyInfo{virtualToken: proxySecret})
+	_, isProxyWrapper := wrapped.(*proxyScrubbingSecrets)
+	require.True(t, isProxyWrapper, "regression must exercise the production proxy wrapper")
+	strict, ok := wrapped.(nibexecutor.SecretStrictScrubber)
+	require.True(t, ok, "proxy wrapper must implement strict scrubbing")
+	scrubbed := normalizeSidecarRedaction(strict.ScrubStrict("prefix " + proxySecret + " suffix"))
+	assert.NotContains(t, scrubbed, proxySecret)
+	assert.Contains(t, scrubbed, "[REDACTED]")
+	fork := &sidecar285dSession{id: "qc004-fork", turn: func(_ context.Context, _ string, send func(runtime.Event)) (runtime.TurnSummary, error) {
+		send(runtime.Event{Kind: runtime.EventAssistantMessageDelta, Text: "unrelated prefix " + proxySecret[:9]})
+		send(runtime.Event{Kind: runtime.EventAssistantMessageDelta, Text: proxySecret[9:] + " unrelated suffix"})
+		send(runtime.Event{Kind: runtime.EventAssistantMessageDelta, Text: " plus " + baseSecret})
+		return runtime.TurnSummary{FinalContent: "final " + proxySecret + " and " + baseSecret}, nil
+	}}
+	m := &SidecarManager{opener: sidecar285dOpenFunc(func(context.Context, LiveSessionRecord) (SidecarSessionHandle, error) { return fork, nil })}
+	sidecar285dRegister(m, ctx, sidecar285dTask, 71, sidecar285dRoles(t), wrapped)
+	t.Cleanup(func() { m.UnregisterTask(sidecar285dTask) })
+	req := sidecar285dAsk(SidecarRoleWork)
+	req.Question = "operator question with " + proxySecret + " and " + baseSecret
+	req.LLMQuestion = "model prompt with " + proxySecret + " and " + baseSecret
+	var deltas strings.Builder
+	_, err := m.AskStream(ctx, sidecar285dTask, req, func(ev SidecarEvent) error {
+		if ev.Kind == SidecarEventDelta {
+			deltas.WriteString(ev.Text)
+			assert.NotContains(t, ev.Text, proxySecret)
+			assert.NotContains(t, ev.Text, baseSecret)
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "unrelated prefix [REDACTED] unrelated suffix plus [REDACTED]", deltas.String())
+	status, err := m.Get(ctx, sidecar285dTask)
+	require.NoError(t, err)
+	require.Len(t, status.Turns, 1)
+	turn := status.Turns[0]
+	assert.NotContains(t, turn.Question, proxySecret)
+	assert.NotContains(t, turn.Question, baseSecret)
+	assert.NotContains(t, turn.Answer, proxySecret)
+	assert.NotContains(t, turn.Answer, baseSecret)
+	assert.Equal(t, "final [REDACTED] and [REDACTED]", turn.Answer)
+	assert.Contains(t, turn.Question, "operator question with [REDACTED] and [REDACTED]")
+}
+
+func testQC004OpenerDiagnostic(t *testing.T) {
+	ctx := sidecar285dContext(t)
+	const proxySecret = "synthetic-diagnostic-proxy-qc004"
+	base := secrets.NewEmpty()
+	t.Cleanup(base.Clear)
+	wrapped := wrapSecretAccessWithProxy(base, &llmProxyInfo{virtualToken: proxySecret})
+	opener := sidecar285dOpenFunc(func(context.Context, LiveSessionRecord) (SidecarSessionHandle, error) {
+		return nil, NewSidecarError(SidecarErrorUnsupported, ErrSidecarUnsupported, "fork diagnostic leaked %s", proxySecret)
+	})
+	e := &SofaWorkerExecutor{SidecarOpener: opener}
+	m := sidecar285dExecutorManager(t, e)
+	sidecar285dRegister(m, ctx, sidecar285dTask, 71, sidecar285dRoles(t), wrapped)
+	t.Cleanup(func() { m.UnregisterTask(sidecar285dTask) })
+	events := sidecar285dInteract(t, e, sidecar285dTask, "ask", sidecar285dJSON(t, sidecar285dAsk(SidecarRoleWork)))
+	require.Len(t, events, 1)
+	assert.Equal(t, "rejected", events[0].EventType)
+	assert.Equal(t, SidecarErrorUnsupported, events[0].ErrorCode)
+	assert.Contains(t, events[0].ErrorMessage, "[REDACTED]")
+	assert.NotContains(t, events[0].ErrorMessage, proxySecret)
+}
+
+func TestSidecar285dQC005ConcurrentOpenerAndPoll(t *testing.T) {
+	ctx := sidecar285dContext(t)
+	var opens atomic.Int32
+	opener := sidecar285dOpenFunc(func(_ context.Context, rec LiveSessionRecord) (SidecarSessionHandle, error) {
+		opens.Add(1)
+		return &sidecar285dSession{id: "fork-" + rec.SessionID}, nil
+	})
+	e := &SofaWorkerExecutor{SidecarOpener: opener}
+	m := sidecar285dExecutorManager(t, e)
+	require.NotNil(t, m)
+	regA := sidecar285dRegistry(t, LiveSessionRecord{Role: SidecarRoleWork, SessionID: "source-a", SupportsSessionFork: true})
+	regB := sidecar285dRegistry(t, LiveSessionRecord{Role: SidecarRoleWork, SessionID: "source-b", SupportsSessionFork: true})
+	sidecar285dRegister(m, ctx, "task-a", 71, regA, secrets.NewEmpty())
+	sidecar285dRegister(m, ctx, "task-b", 71, regB, secrets.NewEmpty())
+	t.Cleanup(func() {
+		m.UnregisterTask("task-a")
+		m.UnregisterTask("task-b")
+	})
+	payload := sidecar285dJSON(t, sidecar285dAsk(SidecarRoleWork))
+	start := make(chan struct{})
+	errCh := make(chan error, 10)
+	var wg sync.WaitGroup
+	for _, task := range []struct{ id, fork string }{{"task-a", "fork-source-a"}, {"task-b", "fork-source-b"}} {
+		wg.Add(1)
+		go func(taskID, wantFork string) {
+			defer wg.Done()
+			<-start
+			var events []nibexecutor.InteractEvent
+			err := e.Interact(ctx, nibexecutor.InteractRequest{TaskID: taskID, Method: "ask", InteractionID: "ask-" + taskID, PayloadJSON: payload}, func(ev nibexecutor.InteractEvent) error {
+				events = append(events, ev)
+				return nil
+			})
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if len(events) == 0 || events[0].EventType != "turn_started" {
+				errCh <- fmt.Errorf("%s: expected turn_started, got %+v", taskID, events)
+				return
+			}
+			var started SidecarTurnStartedPayload
+			if err := json.Unmarshal(events[0].PayloadJSON, &started); err != nil {
+				errCh <- err
+				return
+			}
+			if started.Response.SidecarSessionID != wantFork {
+				errCh <- fmt.Errorf("%s: session = %q, want %q", taskID, started.Response.SidecarSessionID, wantFork)
+			}
+		}(task.id, task.fork)
+		for range 4 {
+			wg.Add(1)
+			go func(taskID, wantFork string) {
+				defer wg.Done()
+				<-start
+				for {
+					var events []nibexecutor.InteractEvent
+					err := e.Interact(ctx, nibexecutor.InteractRequest{TaskID: taskID, Method: "get", InteractionID: "get-" + taskID}, func(ev nibexecutor.InteractEvent) error {
+						events = append(events, ev)
+						return nil
+					})
+					if err != nil {
+						errCh <- err
+						return
+					}
+					if len(events) == 0 {
+						continue
+					}
+					var status SidecarGetResponse
+					if err := json.Unmarshal(events[0].PayloadJSON, &status); err != nil {
+						errCh <- err
+						return
+					}
+					if status.Running && status.SessionID == wantFork {
+						return
+					}
+					select {
+					case <-ctx.Done():
+						errCh <- fmt.Errorf("%s: poll never observed %q", taskID, wantFork)
+						return
+					default:
+					}
+				}
+			}(task.id, task.fork)
+		}
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		require.NoError(t, err)
+	}
+	statusA, err := m.Get(ctx, "task-a")
+	require.NoError(t, err)
+	assert.Equal(t, "fork-source-a", statusA.SessionID)
+	statusB, err := m.Get(ctx, "task-b")
+	require.NoError(t, err)
+	assert.Equal(t, "fork-source-b", statusB.SessionID)
+	assert.EqualValues(t, 2, opens.Load())
+}
+
+func TestSidecar285dQC006SnapshotSettledFork(t *testing.T) {
+	t.Run("settled_before_cleanup", testQC006SettledBeforeCleanup)
+	t.Run("reset_refork_before_cleanup", testQC006ResetReforkBeforeCleanup)
+	t.Run("newer_turn_reuses_fork", testQC006NewerTurnReusesFork)
+}
+
+func testQC006SettledBeforeCleanup(t *testing.T) {
+	ctx := sidecar285dContext(t)
+	turnEntered := make(chan struct{})
+	releaseTurn := make(chan struct{})
+	fork := &sidecar285dSession{id: "qc006-settled", turn: func(turnCtx context.Context, _ string, _ func(runtime.Event)) (runtime.TurnSummary, error) {
+		close(turnEntered)
+		select {
+		case <-releaseTurn:
+			return runtime.TurnSummary{FinalContent: "settled answer"}, nil
+		case <-turnCtx.Done():
+			return runtime.TurnSummary{}, turnCtx.Err()
+		}
+	}}
+	m := &SidecarManager{opener: sidecar285dOpenFunc(func(context.Context, LiveSessionRecord) (SidecarSessionHandle, error) { return fork, nil })}
+	sidecar285dRegister(m, ctx, sidecar285dTask, 71, sidecar285dRoles(t), secrets.NewEmpty())
+	t.Cleanup(func() { m.UnregisterTask(sidecar285dTask) })
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.AskStream(ctx, sidecar285dTask, sidecar285dAsk(SidecarRoleWork), func(SidecarEvent) error { return nil })
+		done <- err
+	}()
+	sidecar285dReceive(t, ctx, turnEntered)
+	cleanup := m.SnapshotCleanup()
+	require.NotNil(t, cleanup)
+	close(releaseTurn)
+	require.NoError(t, sidecar285dReceive(t, ctx, done))
+	status, err := m.Get(ctx, sidecar285dTask)
+	require.NoError(t, err)
+	assert.True(t, status.Running)
+	assert.Equal(t, fork.ID(), status.SessionID)
+	assert.Zero(t, fork.closes.Load())
+	assert.Equal(t, 1, cleanup(ctx), "a captured turn that settled to idle must still be closed")
+	assert.EqualValues(t, 1, fork.closes.Load())
+	status, err = m.Get(ctx, sidecar285dTask)
+	require.NoError(t, err)
+	assert.False(t, status.Running)
+	assert.Empty(t, status.SessionID)
+	assert.Zero(t, cleanup(ctx), "replaying cleanup must be idempotent")
+	assert.EqualValues(t, 1, fork.closes.Load())
+}
+
+func testQC006ResetReforkBeforeCleanup(t *testing.T) {
+	ctx := sidecar285dContext(t)
+	turnEntered := make(chan struct{})
+	turnCanceled := make(chan error, 1)
+	oldFork := &sidecar285dSession{id: "qc006-old", turn: func(turnCtx context.Context, _ string, _ func(runtime.Event)) (runtime.TurnSummary, error) {
+		close(turnEntered)
+		<-turnCtx.Done()
+		turnCanceled <- turnCtx.Err()
+		return runtime.TurnSummary{}, turnCtx.Err()
+	}}
+	freshFork := &sidecar285dSession{id: "qc006-fresh"}
+	var opens atomic.Int32
+	m := &SidecarManager{opener: sidecar285dOpenFunc(func(context.Context, LiveSessionRecord) (SidecarSessionHandle, error) {
+		if opens.Add(1) == 1 {
+			return oldFork, nil
+		}
+		return freshFork, nil
+	})}
+	sidecar285dRegister(m, ctx, sidecar285dTask, 71, sidecar285dRoles(t), secrets.NewEmpty())
+	t.Cleanup(func() { m.UnregisterTask(sidecar285dTask) })
+	oldDone := make(chan error, 1)
+	go func() {
+		_, err := m.AskStream(ctx, sidecar285dTask, sidecar285dAsk(SidecarRoleWork), func(SidecarEvent) error { return nil })
+		oldDone <- err
+	}()
+	sidecar285dReceive(t, ctx, turnEntered)
+	cleanup := m.SnapshotCleanup()
+	require.NotNil(t, cleanup)
+	resetResp, _, err := m.ResetWithEvent(ctx, sidecar285dTask)
+	require.NoError(t, err)
+	assert.True(t, resetResp.Closed)
+	require.ErrorIs(t, sidecar285dReceive(t, ctx, turnCanceled), context.Canceled)
+	_ = sidecar285dReceive(t, ctx, oldDone)
+	_, err = m.AskStream(ctx, sidecar285dTask, sidecar285dAsk(SidecarRoleWork), func(SidecarEvent) error { return nil })
+	require.NoError(t, err)
+	status, err := m.Get(ctx, sidecar285dTask)
+	require.NoError(t, err)
+	assert.True(t, status.Running)
+	assert.Equal(t, freshFork.ID(), status.SessionID)
+	assert.Zero(t, cleanup(ctx), "a newer fork must not be closed by an older snapshot")
+	assert.Zero(t, freshFork.closes.Load())
+	status, err = m.Get(ctx, sidecar285dTask)
+	require.NoError(t, err)
+	assert.True(t, status.Running)
+	assert.Equal(t, freshFork.ID(), status.SessionID)
+}
+
+func testQC006NewerTurnReusesFork(t *testing.T) {
+	ctx := sidecar285dContext(t)
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	secondEntered := make(chan struct{})
+	releaseSecond := make(chan struct{})
+	var turns atomic.Int32
+	fork := &sidecar285dSession{id: "qc006-reuse", turn: func(turnCtx context.Context, _ string, _ func(runtime.Event)) (runtime.TurnSummary, error) {
+		if turns.Add(1) == 1 {
+			close(firstEntered)
+			select {
+			case <-releaseFirst:
+				return runtime.TurnSummary{FinalContent: "first"}, nil
+			case <-turnCtx.Done():
+				return runtime.TurnSummary{}, turnCtx.Err()
+			}
+		}
+		close(secondEntered)
+		select {
+		case <-releaseSecond:
+			return runtime.TurnSummary{FinalContent: "second"}, nil
+		case <-turnCtx.Done():
+			return runtime.TurnSummary{}, turnCtx.Err()
+		}
+	}}
+	m := &SidecarManager{opener: sidecar285dOpenFunc(func(context.Context, LiveSessionRecord) (SidecarSessionHandle, error) { return fork, nil })}
+	sidecar285dRegister(m, ctx, sidecar285dTask, 71, sidecar285dRoles(t), secrets.NewEmpty())
+	t.Cleanup(func() { m.UnregisterTask(sidecar285dTask) })
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := m.AskStream(ctx, sidecar285dTask, sidecar285dAsk(SidecarRoleWork), func(SidecarEvent) error { return nil })
+		firstDone <- err
+	}()
+	sidecar285dReceive(t, ctx, firstEntered)
+	cleanup := m.SnapshotCleanup()
+	require.NotNil(t, cleanup)
+	close(releaseFirst)
+	require.NoError(t, sidecar285dReceive(t, ctx, firstDone))
+	secondDone := make(chan error, 1)
+	go func() {
+		_, err := m.AskStream(ctx, sidecar285dTask, sidecar285dAsk(SidecarRoleWork), func(SidecarEvent) error { return nil })
+		secondDone <- err
+	}()
+	sidecar285dReceive(t, ctx, secondEntered)
+	assert.Zero(t, cleanup(ctx), "a newer active turn on the same fork must be protected")
+	assert.Zero(t, fork.closes.Load())
+	close(releaseSecond)
+	require.NoError(t, sidecar285dReceive(t, ctx, secondDone))
+	assert.Zero(t, fork.closes.Load())
+}
+
+func TestSidecar285dQC007IdleCloseEvent(t *testing.T) {
+	ctx := sidecar285dContext(t)
+	sink := &sidecar285dEventSink{}
+	fork := &sidecar285dSession{id: "qc007-fork"}
+	m := &SidecarManager{
+		opener:    sidecar285dOpenFunc(func(context.Context, LiveSessionRecord) (SidecarSessionHandle, error) { return fork, nil }),
+		eventSink: sink,
+	}
+	fire := make(chan func(), 1)
+	m.idleAfterFunc = func(_ time.Duration, fn func()) *time.Timer {
+		fire <- fn
+		return time.NewTimer(time.Hour)
+	}
+	sidecar285dRegister(m, ctx, sidecar285dTask, 71, sidecar285dRoles(t), secrets.NewEmpty())
+	t.Cleanup(func() { m.UnregisterTask(sidecar285dTask) })
+	var frames []SidecarEvent
+	_, err := m.AskStream(ctx, sidecar285dTask, sidecar285dAsk(SidecarRoleWork), func(ev SidecarEvent) error {
+		frames = append(frames, ev)
+		return nil
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, frames)
+	assert.Equal(t, SidecarEventTurnCompleted, frames[len(frames)-1].Kind)
+	assert.Empty(t, sink.snapshot(), "stream completion must not publish session_closed")
+	reclaim := sidecar285dReceive(t, ctx, fire)
+	status, err := m.Get(ctx, sidecar285dTask)
+	require.NoError(t, err)
+	assert.True(t, status.Running)
+	assert.Equal(t, fork.ID(), status.SessionID)
+	reclaim()
+	assert.EqualValues(t, 1, fork.closes.Load())
+	status, err = m.Get(ctx, sidecar285dTask)
+	require.NoError(t, err)
+	assert.False(t, status.Running)
+	assert.Empty(t, status.SessionID)
+	events := sink.snapshot()
+	require.Len(t, events, 1)
+	closed := events[0]
+	assert.Equal(t, SidecarEventSessionClosed, closed.Kind)
+	assert.Equal(t, "run-285d", closed.RunID)
+	assert.Equal(t, "worker.test", closed.NodeAddr)
+	assert.EqualValues(t, 71, closed.Epoch)
+	assert.Equal(t, fork.ID(), closed.SidecarSessionID)
+	assert.Equal(t, SidecarRoleWork, closed.SourceRole)
+	assert.Equal(t, "source-work", closed.SourceSessionID)
+	m.UnregisterTask(sidecar285dTask)
+	assert.Len(t, sink.snapshot(), 1, "unregister after reclamation must not duplicate session_closed")
+	sidecar285dRegister(m, ctx, sidecar285dTask, 71, sidecar285dRoles(t), secrets.NewEmpty())
+	_, err = m.AskStream(ctx, sidecar285dTask, sidecar285dAsk(SidecarRoleWork), func(SidecarEvent) error { return nil })
+	require.NoError(t, err)
+	resetResp, closedEvent, err := m.ResetWithEvent(ctx, sidecar285dTask)
+	require.NoError(t, err)
+	assert.True(t, resetResp.Closed)
+	require.NotNil(t, closedEvent)
+	assert.Len(t, sink.snapshot(), 1, "explicit reset returns its event to the caller without automatic republication")
+}
+
+type sidecar285dCancelOnAttachScrubber struct {
+	*secrets.ResolvedSecrets
+	beforeAttach func()
+}
+
+func (s sidecar285dCancelOnAttachScrubber) ScrubStrict(text string) string {
+	if text == "cancel this ask" {
+		s.beforeAttach()
+	}
+	return s.ResolvedSecrets.ScrubStrict(text)
+}
+
+func TestSidecar285dQC011CancelledReuseRestoresIdleReclamation(t *testing.T) {
+	ctx := sidecar285dContext(t)
+	askCtx, cancelAsk := context.WithCancel(ctx)
+	defer cancelAsk()
+	fork := &sidecar285dSession{id: "qc011-idle-fork"}
+	sink := &sidecar285dEventSink{}
+	timers := make(chan func(), 4)
+	m := &SidecarManager{
+		opener:        sidecar285dOpenFunc(func(context.Context, LiveSessionRecord) (SidecarSessionHandle, error) { return fork, nil }),
+		eventSink:     sink,
+		idleAfterFunc: func(_ time.Duration, fire func()) *time.Timer { timers <- fire; return time.NewTimer(time.Hour) },
+	}
+	scrubber := sidecar285dCancelOnAttachScrubber{ResolvedSecrets: secrets.NewEmpty(), beforeAttach: func() {
+		task := m.lookupTask(sidecar285dTask)
+		task.mu.Lock()
+		claim := task.claim
+		task.mu.Unlock()
+		cancelAsk()
+		if claim != nil {
+			sidecar285dReceive(t, ctx, claim.ctx.Done())
+		}
+	}}
+	sidecar285dRegister(m, ctx, sidecar285dTask, 71, sidecar285dRoles(t), scrubber)
+	t.Cleanup(func() { m.UnregisterTask(sidecar285dTask) })
+	_, err := m.AskStream(ctx, sidecar285dTask, sidecar285dAsk(SidecarRoleWork), nil)
+	require.NoError(t, err)
+	initialTimer := sidecar285dReceive(t, ctx, timers)
+	req := sidecar285dAsk(SidecarRoleWork)
+	req.Question = "cancel this ask"
+	var frames []SidecarEvent
+	_, err = m.AskStream(askCtx, sidecar285dTask, req, func(ev SidecarEvent) error { frames = append(frames, ev); return nil })
+	require.Error(t, err)
+	require.Empty(t, frames)
+	require.NoError(t, ctx.Err(), "task context must remain live")
+	initialTimer()
+	select {
+	case rearmed := <-timers:
+		rearmed()
+	default:
+	}
+	require.EqualValues(t, 1, fork.closes.Load(), "a cancelled reuse must restore idle reclamation")
+	status, err := m.Get(ctx, sidecar285dTask)
+	require.NoError(t, err)
+	require.False(t, status.Running)
+	require.Empty(t, status.SessionID)
+	events := sink.snapshot()
+	require.Len(t, events, 1)
+	assert.Equal(t, SidecarEventSessionClosed, events[0].Kind)
+	assert.Equal(t, fork.ID(), events[0].SidecarSessionID)
 }

@@ -616,7 +616,13 @@ func newTaskWorkerFromRuntimeOptions(opts workerRuntimeOptions) (*nibworker.Task
 	executors := opts.Executors
 	if executors == nil {
 		var err error
-		executors, err = buildSofaRuntimeExecutors(opts.SandboxEngine, opts.PluginDir, opts.TempDir, opts.ToolCacheDir)
+		executors, err = buildSofaRuntimeExecutors(
+			opts.SandboxEngine,
+			opts.PluginDir,
+			opts.TempDir,
+			opts.ToolCacheDir,
+			runner.NibSidecarEventSink{Sink: opts.SidecarEventSink},
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -679,9 +685,13 @@ func newTaskWorkerFromRuntimeOptions(opts workerRuntimeOptions) (*nibworker.Task
 func buildSofaRuntimeExecutors(
 	engine sandboxruntime.Engine,
 	pluginDir, tempRoot, toolCacheDir string,
+	eventSinks ...runner.SidecarEventSink,
 ) (*nibexecutor.BuiltinExecutor, error) {
 	registry := nibexecutor.NewBuiltinExecutor()
 	workerExecutor := &runner.SofaWorkerExecutor{SandboxEngine: engine}
+	if len(eventSinks) > 0 && eventSinks[0] != nil {
+		workerExecutor.SidecarEventSink = eventSinks[0]
+	}
 	if cacheDir := strings.TrimSpace(toolCacheDir); cacheDir != "" {
 		workerExecutor.SessionLauncher = newWorkerSessionLauncher(cacheDir, 2*time.Minute)
 	}
@@ -693,6 +703,7 @@ func buildSofaRuntimeExecutors(
 			return "", false
 		}
 	}
+	workerExecutor.SidecarOpener = newSofaSidecarOpener(workerExecutor.SessionLauncher)
 	var worker nibexecutor.TaskExecutor = workerExecutor
 	if root := strings.TrimSpace(tempRoot); root != "" {
 		worker = &embeddedTempRootExecutor{inner: workerExecutor, tempRoot: root}
@@ -705,6 +716,22 @@ func buildSofaRuntimeExecutors(
 		return nil, err
 	}
 	return registry, nil
+}
+
+// newSofaSidecarOpener builds the active sidecar opener shared by the embedded dev server and the
+// standalone worker. When the worker already owns a session launcher it is reused for container
+// sidecars; HostLauncher stays unset so SidecarExecutor.hostLauncher() keeps its
+// GIT_OPTIONAL_LOCKS=0 isolation. A nil launcher (for example `sofa server --dev` or a worker
+// without --state-dir) still yields a live opener instead of ClosedSidecarOpener.
+func newSofaSidecarOpener(sessionLauncher runner.SessionLauncher) *runner.SofaSidecarOpener {
+	executor := &runner.SidecarExecutor{
+		Installer:    harnessinstaller.NewInstaller(),
+		StartTimeout: 2 * time.Minute,
+	}
+	if sessionLauncher != nil {
+		executor.ContainerLauncher = sessionLauncher
+	}
+	return &runner.SofaSidecarOpener{Executor: executor}
 }
 
 func newWorkerSessionLauncher(toolCacheDir string, startTimeout time.Duration) runner.SessionLauncher {

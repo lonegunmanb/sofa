@@ -43,6 +43,7 @@ import (
 	corespec "github.com/lonegunmanb/sofa/nib/spec"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
 	nibworker "github.com/lonegunmanb/sofa/nib/worker/executor"
+	"github.com/lonegunmanb/sofa/nib/worker/secrets"
 	githosthelper "github.com/lonegunmanb/sofa/pkg/hosthelper/git"
 )
 
@@ -1053,6 +1054,7 @@ type proxyScrubbingSecrets struct {
 	base                nibworker.SecretAccess
 	proxyRedactor       *redact.Redactor
 	proxyStrictRedactor *redact.Redactor
+	proxyValues         []string
 }
 
 func wrapSecretAccessWithProxy(base nibworker.SecretAccess, proxy *llmProxyInfo) nibworker.SecretAccess {
@@ -1068,6 +1070,7 @@ func wrapSecretAccessWithProxy(base nibworker.SecretAccess, proxy *llmProxyInfo)
 		base:                base,
 		proxyRedactor:       proxyRedactor,
 		proxyStrictRedactor: redact.NewStrict([]string{token}),
+		proxyValues:         []string{token},
 	}
 }
 
@@ -1079,14 +1082,31 @@ func (s *proxyScrubbingSecrets) ValuesForScope(scope string) map[string]string {
 }
 
 func (s *proxyScrubbingSecrets) RedactionValues() []string {
-	if s == nil || s.base == nil {
+	if s == nil {
 		return nil
 	}
-	source, ok := s.base.(nibworker.SecretRedactionSource)
-	if !ok {
-		return nil
+	values := append([]string(nil), s.proxyValues...)
+	if s.base != nil {
+		if source, ok := s.base.(nibworker.SecretRedactionSource); ok {
+			values = append(values, source.RedactionValues()...)
+		}
 	}
-	return source.RedactionValues()
+	return values
+}
+
+// StrictStream returns a stateful strict stream scrubber covering the base secrets, inline
+// secrets, and the executor-local proxy token as one effective set.
+func (s *proxyScrubbingSecrets) StrictStream() *secrets.StreamScrubber {
+	if s == nil {
+		return secrets.NewEmpty().StrictStream()
+	}
+	values := uniqueNonEmptyValues(collectSecretValues(s, nil))
+	if len(values) == 0 {
+		return secrets.NewEmpty().StrictStream()
+	}
+	combined := secrets.NewEmpty()
+	combined.AddRedactionValues(values)
+	return combined.StrictStream()
 }
 
 func (s *proxyScrubbingSecrets) Scrub(value string) string {
@@ -1984,12 +2004,50 @@ func renderDecisionValue(raw json.RawMessage) string {
 
 // SofaWorkerExecutor implements sofa.worker.v1 on the TaskExecutor SPI.
 type SofaWorkerExecutor struct {
-	GitAdapter      git.Adapter
-	SandboxEngine   sandboxruntime.Engine
-	SessionLauncher SessionLauncher
-	ControlPlane    NodeControlPlane
-	BlobStore       blob.Store
-	LookupEnv       func(string) (string, bool)
+	GitAdapter       git.Adapter
+	SandboxEngine    sandboxruntime.Engine
+	SessionLauncher  SessionLauncher
+	ControlPlane     NodeControlPlane
+	BlobStore        blob.Store
+	LookupEnv        func(string) (string, bool)
+	SidecarOpener    SidecarOpener
+	SidecarEventSink SidecarEventSink
+
+	sidecarMu  sync.Mutex
+	sidecarMgr *SidecarManager
+}
+
+func (e *SofaWorkerExecutor) ensureSidecarManager() *SidecarManager {
+	if e == nil {
+		return nil
+	}
+	e.sidecarMu.Lock()
+	defer e.sidecarMu.Unlock()
+	if e.sidecarMgr == nil {
+		e.sidecarMgr = &SidecarManager{opener: e.SidecarOpener, eventSink: e.SidecarEventSink}
+	}
+	return e.sidecarMgr
+}
+
+// PlanSidecarEmergencyCleanup snapshots the in-flight sidecar sessions for E-Stop cleanup.
+func (e *SofaWorkerExecutor) PlanSidecarEmergencyCleanup() func(context.Context) int {
+	if e == nil {
+		return nil
+	}
+	return e.ensureSidecarManager().SnapshotCleanup()
+}
+
+func (e *SofaWorkerExecutor) closeAllSidecars(ctx context.Context) int {
+	if e == nil {
+		return 0
+	}
+	e.sidecarMu.Lock()
+	m := e.sidecarMgr
+	e.sidecarMu.Unlock()
+	if m == nil {
+		return 0
+	}
+	return m.CloseAll(ctx)
 }
 
 type workerRunBundle struct {
@@ -2006,15 +2064,19 @@ type workerRunBundle struct {
 
 // EmergencyCleanup force-removes containers owned by the executor's sandbox engine during E-Stop.
 func (e *SofaWorkerExecutor) EmergencyCleanup(ctx context.Context) int {
-	if e == nil || e.SandboxEngine == nil {
+	if e == nil {
 		return 0
+	}
+	closed := e.closeAllSidecars(ctx)
+	if e.SandboxEngine == nil {
+		return closed
 	}
 	if cleaner, ok := e.SandboxEngine.(interface {
 		ForceCleanupContainers(context.Context) int
 	}); ok {
-		return cleaner.ForceCleanupContainers(ctx)
+		closed += cleaner.ForceCleanupContainers(ctx)
 	}
-	return 0
+	return closed
 }
 
 // Execute runs one sofa.worker.v1 assignment.
@@ -2033,6 +2095,9 @@ func (e *SofaWorkerExecutor) Execute(ctx context.Context, task nibworker.Assigne
 		return failedExecutorOutcome("sofa worker runtime", errors.New("runtime is required"))
 	}
 	scope := newAttemptScope(task.Generation, task.Attempt).withOwnership(payload.RunID, payload.NodeAddr)
+	if payload.Epoch == 0 && task.Generation > 0 {
+		payload.Epoch = task.Generation
+	}
 	bundle, err := e.prepareRun(ctx, task, payload, rt, scope)
 	if err != nil {
 		return failedExecutorOutcome("sofa worker prepare", err)
@@ -2040,6 +2105,12 @@ func (e *SofaWorkerExecutor) Execute(ctx context.Context, task nibworker.Assigne
 	if bundle.cleanup != nil {
 		defer bundle.cleanup()
 	}
+	sidecarEpoch := sidecarEpochForRun(bundle.payload.Epoch, task.Generation)
+	e.ensureSidecarManager().RegisterTask(
+		task.TaskID, bundle.payload.RunID, bundle.payload.NodeAddr, sidecarEpoch,
+		ctx, bundle.request.LiveSessions, bundle.secrets,
+	)
+	defer e.ensureSidecarManager().UnregisterTask(task.TaskID)
 	workerRunner, err := NewWorkerRunner(bundle.deps)
 	if err != nil {
 		return failedExecutorOutcome("sofa worker runner", err)
@@ -2048,6 +2119,17 @@ func (e *SofaWorkerExecutor) Execute(ctx context.Context, task nibworker.Assigne
 	outcome, runErr := workerRunner.Run(runCtx, bundle.request)
 	bundle.flushEventStream()
 	return e.settleRun(ctx, task, rt, bundle, outcome, runErr)
+}
+
+func sidecarEpochForRun(payloadEpoch, generation uint64) int64 {
+	value := payloadEpoch
+	if value == 0 {
+		value = generation
+	}
+	if value > uint64(^uint64(0)>>1) {
+		return int64(^uint64(0) >> 1)
+	}
+	return int64(value)
 }
 
 func (b *workerRunBundle) flushEventStream() {

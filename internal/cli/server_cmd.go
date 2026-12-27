@@ -32,8 +32,8 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
-	"github.com/lonegunmanb/sofa/internal/server"
 	"github.com/lonegunmanb/sofa/internal/sandbox"
+	"github.com/lonegunmanb/sofa/internal/server"
 	"github.com/lonegunmanb/sofa/internal/webui"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	genregistry "github.com/lonegunmanb/sofa/nib/actor/gen/registry"
@@ -1096,7 +1096,11 @@ func newEmbeddedNibWorkerWithPublisher(
 	publisher nibworker.WorkerShutdownPublisher,
 	nibClients ...*nibclient.Client,
 ) (*nibworker.TaskWorker, *workerOneShotRoutes, error) {
-	executors, err := newEmbeddedSofaExecutors(cfg, env)
+	executors, err := newEmbeddedSofaExecutors(
+		cfg,
+		env,
+		runner.NibSidecarEventSink{Sink: nibworker.DaprSidecarEventSink{ClientProvider: cpClientProvider}},
+	)
 	if err != nil {
 		return nil, nil, fmt.Errorf("build co-located nib executors: %w", err)
 	}
@@ -1158,7 +1162,13 @@ func newEmbeddedTaskWorkerWithShutdownPublisher(
 	executors := opts.Executors
 	if executors == nil {
 		var err error
-		executors, err = buildSofaRuntimeExecutors(opts.SandboxEngine, opts.PluginDir, opts.TempDir, opts.ToolCacheDir)
+		executors, err = buildSofaRuntimeExecutors(
+			opts.SandboxEngine,
+			opts.PluginDir,
+			opts.TempDir,
+			opts.ToolCacheDir,
+			runner.NibSidecarEventSink{Sink: opts.SidecarEventSink},
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -1219,9 +1229,13 @@ func newEmbeddedTaskWorkerWithShutdownPublisher(
 	return worker, nil
 }
 
-func newEmbeddedSofaExecutors(cfg devServerConfig, env *devEnvironment) (*nibexecutor.BuiltinExecutor, error) {
+func newEmbeddedSofaExecutors(
+	cfg devServerConfig,
+	env *devEnvironment,
+	eventSinks ...runner.SidecarEventSink,
+) (*nibexecutor.BuiltinExecutor, error) {
 	registry := nibexecutor.NewBuiltinExecutor()
-	workerExecutor := newEmbeddedSofaWorkerExecutor(cfg, env)
+	workerExecutor := newEmbeddedSofaWorkerExecutor(cfg, env, eventSinks...)
 	var worker nibexecutor.TaskExecutor = workerExecutor
 	tempRoot := ""
 	if env != nil {
@@ -1243,8 +1257,15 @@ func newEmbeddedSofaExecutors(cfg devServerConfig, env *devEnvironment) (*nibexe
 	return registry, nil
 }
 
-func newEmbeddedSofaWorkerExecutor(cfg devServerConfig, env *devEnvironment) *runner.SofaWorkerExecutor {
+func newEmbeddedSofaWorkerExecutor(
+	cfg devServerConfig,
+	env *devEnvironment,
+	eventSinks ...runner.SidecarEventSink,
+) *runner.SofaWorkerExecutor {
 	workerExecutor := &runner.SofaWorkerExecutor{}
+	if len(eventSinks) > 0 && eventSinks[0] != nil {
+		workerExecutor.SidecarEventSink = eventSinks[0]
+	}
 	if env != nil {
 		workerExecutor.SandboxEngine = env.eng
 	}
@@ -1256,6 +1277,7 @@ func newEmbeddedSofaWorkerExecutor(cfg devServerConfig, env *devEnvironment) *ru
 			return "", false
 		}
 	}
+	workerExecutor.SidecarOpener = newSofaSidecarOpener(workerExecutor.SessionLauncher)
 	return workerExecutor
 }
 
@@ -1263,6 +1285,11 @@ type embeddedTempRootExecutor struct {
 	inner    nibexecutor.TaskExecutor
 	tempRoot string
 }
+
+var (
+	_ nibexecutor.InteractiveExecutor = (*embeddedTempRootExecutor)(nil)
+	_ nibexecutor.EmergencyCleaner    = (*embeddedTempRootExecutor)(nil)
+)
 
 func (e *embeddedTempRootExecutor) Execute(
 	ctx context.Context,
@@ -1290,6 +1317,48 @@ func (e *embeddedTempRootExecutor) Execute(
 	}
 	task.Spec.Payload = encoded
 	return e.inner.Execute(ctx, task, rt)
+}
+
+// Interact forwards the generic side-channel SPI to the wrapped sofa worker executor.
+func (e *embeddedTempRootExecutor) Interact(
+	ctx context.Context,
+	req nibexecutor.InteractRequest,
+	emit func(nibexecutor.InteractEvent) error,
+) error {
+	if e == nil || e.inner == nil {
+		return errors.New("embedded sofa worker executor is not configured")
+	}
+	interactive, ok := e.inner.(nibexecutor.InteractiveExecutor)
+	if !ok {
+		return nibexecutor.ErrUnsupportedCapability
+	}
+	return interactive.Interact(ctx, req, emit)
+}
+
+// EmergencyCleanup forwards E-Stop cleanup to the wrapped executor when it implements the cleaner.
+func (e *embeddedTempRootExecutor) EmergencyCleanup(ctx context.Context) int {
+	if e == nil || e.inner == nil {
+		return 0
+	}
+	cleaner, ok := e.inner.(nibexecutor.EmergencyCleaner)
+	if !ok {
+		return 0
+	}
+	return cleaner.EmergencyCleanup(ctx)
+}
+
+// PlanSidecarEmergencyCleanup forwards the generation-safe in-flight sidecar snapshot planner.
+func (e *embeddedTempRootExecutor) PlanSidecarEmergencyCleanup() func(context.Context) int {
+	if e == nil || e.inner == nil {
+		return nil
+	}
+	planner, ok := e.inner.(interface {
+		PlanSidecarEmergencyCleanup() func(context.Context) int
+	})
+	if !ok {
+		return nil
+	}
+	return planner.PlanSidecarEmergencyCleanup()
 }
 
 type workerStartupSignal struct {

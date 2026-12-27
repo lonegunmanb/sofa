@@ -267,6 +267,45 @@ func (p *nibProxy) invalidateTask(taskID string) {
 	}
 }
 
+func (p *nibProxy) supportsInteract() bool {
+	if p == nil || p.client == nil {
+		return false
+	}
+	_, ok := p.client.(NibInteractClient)
+	return ok
+}
+
+func (p *nibProxy) interactTask(
+	ctx context.Context,
+	taskID string,
+	req *nibclient.InteractTaskRequest,
+) (*nibclient.InteractTaskResponse, error) {
+	if p == nil || p.client == nil {
+		return nil, errors.New("nib client is not configured")
+	}
+	client, ok := p.client.(NibInteractClient)
+	if !ok {
+		return nil, errors.New("nib client does not support interact")
+	}
+	return client.InteractTask(ctx, taskID, req)
+}
+
+func (p *nibProxy) interactTaskStream(
+	ctx context.Context,
+	taskID string,
+	req *nibclient.InteractTaskRequest,
+	onEvent func(nibclient.InteractEvent) error,
+) error {
+	if p == nil || p.client == nil {
+		return errors.New("nib client is not configured")
+	}
+	client, ok := p.client.(NibInteractClient)
+	if !ok {
+		return errors.New("nib client does not support interact")
+	}
+	return client.InteractTaskStream(ctx, taskID, req, onEvent)
+}
+
 // nibTaskStatusToNodeStatus projects nib's closed task lifecycle onto the legacy node status
 // enum so REST run and node reads stay JSON-compatible during the Stage 13 cutover.
 func nibTaskStatusToNodeStatus(status model.TaskStatus) (runpkg.NodeStatus, bool) {
