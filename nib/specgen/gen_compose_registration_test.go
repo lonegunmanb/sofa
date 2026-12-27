@@ -1,7 +1,6 @@
 package specgen_test
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,31 +13,10 @@ import (
 	"github.com/lonegunmanb/sofa/nib/specgen"
 )
 
-// Replace this pre-implementation binding with aliases for specgen.ComposeEdge
-// and specgen.ComposePatternSpec, and bind stage282Register to
-// specgen.RegisterComposePattern when the public declarations are available.
-// No test registry or fake registration behavior is provided here.
-type stage282Edge struct{ From, To string }
-type stage282PatternSpec struct {
-	Template                     string
-	ParticipantCount             int
-	RequiredOps, AllowedOps      []string
-	RequiredDirections           map[string]stage282Edge
-	TransientPolicy              map[string]bool
-	RequiredReplies              map[string][]string
-	RequiredSets, RequiredBounds []string
-	ExactSets                    map[string][]string
-	RequiredOutbox               *specgen.ComposeOutbox
-	ExactOutbox                  bool
-	ClockPolicy                  int
-	Invariants, Properties       []string
-}
+type stage282Edge = specgen.ComposeEdge
+type stage282PatternSpec = specgen.ComposePatternSpec
 
-var errStage282NoRegistry = errors.New("RegisterComposePattern is not implemented")
-
-func stage282Register(specgen.ComposePattern, stage282PatternSpec) error {
-	return errStage282NoRegistry
-}
+var stage282Register = specgen.RegisterComposePattern
 
 var stage282Patterns atomic.Uint64
 
@@ -55,11 +33,7 @@ func TestRegisterComposePattern_Stage282ParallelThreeActorIsolation(t *testing.T
 			path := stage282ThreeActorFile(t, pattern, true, "")
 			stage282CheckUnregistered(t, path, pattern)
 			spec := stage282TriadSpec(label)
-			err := stage282Register(pattern, spec)
-			if errors.Is(err, errStage282NoRegistry) {
-				t.Skip("PENDING_IMPL: RegisterComposePattern registers isolated three-participant templates and deep-copies the caller's slices, maps, and outbox")
-			}
-			if err != nil {
+			if err := stage282Register(pattern, spec); err != nil {
 				t.Fatalf("RegisterComposePattern(%s): %v", pattern, err)
 			}
 			stage282MutateSpec(spec)
@@ -170,9 +144,6 @@ func TestRegisterComposePattern_Stage282RejectsInvalidRegistration(t *testing.T)
 			validPattern := pattern
 			tc.edit(&spec, &pattern)
 			err := stage282Register(pattern, spec)
-			if errors.Is(err, errStage282NoRegistry) {
-				t.Skip("PENDING_IMPL: RegisterComposePattern rejects registration when " + tc.reason)
-			}
 			if err == nil {
 				t.Fatalf("RegisterComposePattern(%q) accepted %s", pattern, tc.name)
 			}
@@ -225,12 +196,8 @@ func TestRegisterComposePattern_Stage282OwnerResolution(t *testing.T) {
 			}
 			regErr := stage282Register(pattern, spec)
 			unit, tla, cfg, resolveErr := stage282GenerateFile(path)
-			if errors.Is(regErr, errStage282NoRegistry) {
-				stage282RejectCompose(t, tla, cfg, resolveErr, `pattern="`+string(pattern)+`" is not supported`)
-				t.Skip("PENDING_IMPL: " + tc.reason)
-			}
 			if regErr != nil {
-				t.Fatalf("register pattern with owner role: %v", regErr)
+				t.Fatalf("register pattern with owner role (%s): %v", tc.reason, regErr)
 			}
 			if tc.errContext != "" {
 				stage282RejectCompose(t, tla, cfg, resolveErr, tc.errContext)
@@ -240,7 +207,7 @@ func TestRegisterComposePattern_Stage282OwnerResolution(t *testing.T) {
 				return
 			}
 			if resolveErr != nil {
-				t.Fatalf("generate with AuditActor as explicit owner: %v", resolveErr)
+				t.Fatalf("generate with AuditActor as explicit owner (%s): %v", tc.reason, resolveErr)
 			}
 			topo := stage282AssertTriad(t, unit, tla, cfg, pattern, label)
 			want := []specgen.ComposeChannel{
@@ -312,9 +279,6 @@ func TestRegisterComposePattern_Stage282ConcurrentDuplicate(t *testing.T) {
 	}
 	close(start)
 	first, second := <-results, <-results
-	if errors.Is(first.err, errStage282NoRegistry) && errors.Is(second.err, errStage282NoRegistry) {
-		t.Skip("PENDING_IMPL: concurrent registration of the same name admits exactly one template without allowing replacement")
-	}
 	if (first.err == nil) == (second.err == nil) {
 		t.Fatalf("expected exactly one registration to win: %v, %v", first.err, second.err)
 	}
@@ -323,4 +287,285 @@ func TestRegisterComposePattern_Stage282ConcurrentDuplicate(t *testing.T) {
 		winner = second
 	}
 	stage282CheckTriad(t, path, pattern, winner.label)
+}
+
+func stage282MinimalUnit(pattern specgen.ComposePattern, name string) *specgen.ComposeUnit {
+	return &specgen.ComposeUnit{
+		Name:         name,
+		Pattern:      string(pattern),
+		Participants: []specgen.ComposeParticipant{{Actor: "OrdersActor"}, {Actor: "IndexActor"}},
+	}
+}
+
+func TestRegisterComposePattern_Stage282VariableDeclarationShadows(t *testing.T) {
+	t.Parallel()
+	const variableTemplate = "---- MODULE %MODULE% ----\nVARIABLE %OWNER_OUTBOX%\n%DIRECTIVES%\nInit == %OWNER_OUTBOX% = <<>>\nSpec == Init\n====\n"
+	t.Run("projection bound", func(t *testing.T) {
+		t.Parallel()
+		pattern := stage282Pattern()
+		spec := stage282PatternSpec{Template: variableTemplate, OwnerOutbox: "orders_outbox"}
+		if err := stage282Register(pattern, spec); err != nil {
+			t.Fatalf("register variable template: %v", err)
+		}
+		unit := stage282MinimalUnit(pattern, "Orders")
+		unit.ModelBounds = []specgen.ModelBoundIR{{Name: "orders_outbox", Value: 1}}
+		tla, cfg, err := specgen.GenerateCompose(unit)
+		stage282RejectCompose(t, tla, cfg, err, "orders_outbox")
+	})
+	t.Run("projection model set", func(t *testing.T) {
+		t.Parallel()
+		pattern := stage282Pattern()
+		spec := stage282PatternSpec{Template: variableTemplate, OwnerOutbox: "orders_outbox"}
+		if err := stage282Register(pattern, spec); err != nil {
+			t.Fatalf("register variable template: %v", err)
+		}
+		unit := stage282MinimalUnit(pattern, "Orders")
+		unit.ModelSets = []specgen.ModelSetIR{{Name: "orders_outbox", Values: []string{"a"}}}
+		tla, cfg, err := specgen.GenerateCompose(unit)
+		stage282RejectCompose(t, tla, cfg, err, "orders_outbox")
+	})
+	t.Run("clock collision and distinct name", func(t *testing.T) {
+		t.Parallel()
+		pattern := stage282Pattern()
+		spec := stage282PatternSpec{
+			Template:    "---- MODULE %MODULE% ----\nVARIABLES %OWNER_OUTBOX%, %CLOCK_NAME%\nInit == %OWNER_OUTBOX% = <<>> /\\ %CLOCK_NAME% = 0\nSpec == Init\n====\n",
+			OwnerOutbox: "orders_outbox",
+			ClockPolicy: specgen.ComposeClockRequired,
+		}
+		if err := stage282Register(pattern, spec); err != nil {
+			t.Fatalf("register clock template: %v", err)
+		}
+		unit := stage282MinimalUnit(pattern, "Orders")
+		unit.Clock = &specgen.ComposeClock{Name: "orders_outbox", Max: "1"}
+		tla, cfg, err := specgen.GenerateCompose(unit)
+		stage282RejectCompose(t, tla, cfg, err, "orders_outbox")
+		unit.Clock = &specgen.ComposeClock{Name: "logical_clock", Max: "1"}
+		tla, cfg, err = specgen.GenerateCompose(unit)
+		if err != nil {
+			t.Fatalf("distinct clock name: %v", err)
+		}
+		if !strings.Contains(string(tla), "VARIABLES orders_outbox, logical_clock") || len(cfg) == 0 {
+			t.Errorf("distinct clock name rendered unexpected module: %s", tla)
+		}
+	})
+}
+
+func TestRegisterComposePattern_Stage282CommentedVariableDoesNotShadow(t *testing.T) {
+	t.Parallel()
+	const commentedTemplate = `---- MODULE %MODULE% ----
+(* Before moving the retry limit into a projection bound:
+VARIABLE RetryLimit
+*)
+%DIRECTIVES%
+Init == RetryLimit = 3
+Spec == Init
+====
+`
+	const activeTemplate = `---- MODULE %MODULE% ----
+VARIABLE RetryLimit
+%DIRECTIVES%
+Init == RetryLimit = 3
+Spec == Init
+====
+`
+	t.Run("commented declaration", func(t *testing.T) {
+		t.Parallel()
+		pattern := stage282Pattern()
+		if err := stage282Register(pattern, stage282PatternSpec{Template: commentedTemplate}); err != nil {
+			t.Fatalf("register commented variable template: %v", err)
+		}
+		unit := stage282MinimalUnit(pattern, "RetryCluster")
+		unit.ModelBounds = []specgen.ModelBoundIR{{Name: "RetryLimit", Value: 3}}
+		tla, cfg, err := specgen.GenerateCompose(unit)
+		if err != nil {
+			t.Fatalf("generate commented variable template: %v", err)
+		}
+		if !strings.Contains(string(tla), "RetryLimit == 3") || len(cfg) == 0 {
+			t.Errorf("commented variable shadowed bound: tla=%s cfg=%d", tla, len(cfg))
+		}
+	})
+	t.Run("active declaration", func(t *testing.T) {
+		t.Parallel()
+		pattern := stage282Pattern()
+		if err := stage282Register(pattern, stage282PatternSpec{Template: activeTemplate}); err != nil {
+			t.Fatalf("register active variable template: %v", err)
+		}
+		unit := stage282MinimalUnit(pattern, "RetryCluster")
+		unit.ModelBounds = []specgen.ModelBoundIR{{Name: "RetryLimit", Value: 3}}
+		tla, cfg, err := specgen.GenerateCompose(unit)
+		stage282RejectCompose(t, tla, cfg, err, "RetryLimit")
+	})
+	t.Run("nested and line comments", func(t *testing.T) {
+		t.Parallel()
+		const template = `---- MODULE %MODULE% ----
+\* VARIABLE RetryLimit
+(* outer
+   (* inner
+   VARIABLE RetryLimit
+   *)
+   VARIABLE RetryLimit
+*)
+%DIRECTIVES%
+Init == RetryLimit = 3
+Spec == Init
+====
+`
+		pattern := stage282Pattern()
+		if err := stage282Register(pattern, stage282PatternSpec{Template: template}); err != nil {
+			t.Fatalf("register nested comment template: %v", err)
+		}
+		unit := stage282MinimalUnit(pattern, "RetryCluster")
+		unit.ModelBounds = []specgen.ModelBoundIR{{Name: "RetryLimit", Value: 3}}
+		tla, cfg, err := specgen.GenerateCompose(unit)
+		if err != nil {
+			t.Fatalf("generate nested comment template: %v", err)
+		}
+		if !strings.Contains(string(tla), "RetryLimit == 3") || len(cfg) == 0 {
+			t.Errorf("nested/line comments shadowed bound: tla=%s cfg=%d", tla, len(cfg))
+		}
+	})
+	t.Run("quoted comment delimiters do not hide active declaration", func(t *testing.T) {
+		t.Parallel()
+		const template = `---- MODULE %MODULE% ----
+Marker == "(*"
+VARIABLE RetryLimit
+Marker2 == "*)"
+%DIRECTIVES%
+Init == RetryLimit = 3
+Spec == Init
+====
+`
+		pattern := stage282Pattern()
+		if err := stage282Register(pattern, stage282PatternSpec{Template: template}); err != nil {
+			t.Fatalf("register quoted delimiter template: %v", err)
+		}
+		unit := stage282MinimalUnit(pattern, "RetryCluster")
+		unit.ModelBounds = []specgen.ModelBoundIR{{Name: "RetryLimit", Value: 3}}
+		tla, cfg, err := specgen.GenerateCompose(unit)
+		stage282RejectCompose(t, tla, cfg, err, "RetryLimit")
+	})
+}
+
+func TestRegisterComposePattern_Stage282RejectsUnsupportedPlaceholder(t *testing.T) {
+	t.Parallel()
+	pattern := stage282Pattern()
+	spec := stage282PatternSpec{
+		Template: "---- MODULE %MODULE% ----\nInit == %OWNER_PRFIX%Ready\nSpec == Init\n====\n",
+	}
+	err := stage282Register(pattern, spec)
+	if err == nil || !strings.Contains(err.Error(), "%OWNER_PRFIX%") {
+		t.Fatalf("unsupported placeholder registration error = %v, want %%OWNER_PRFIX%%", err)
+	}
+	unit := stage282MinimalUnit(pattern, "Orders")
+	tla, cfg, genErr := specgen.GenerateCompose(unit)
+	if genErr == nil {
+		t.Fatal("generation succeeded for an unregistered placeholder pattern")
+	}
+	if len(tla) != 0 || len(cfg) != 0 {
+		t.Errorf("rejected placeholder emitted %d TLA and %d CFG bytes", len(tla), len(cfg))
+	}
+}
+
+func TestRegisterComposePattern_Stage282RendersKnownPlaceholders(t *testing.T) {
+	t.Parallel()
+	pattern := stage282Pattern()
+	spec := stage282PatternSpec{
+		Template: "---- MODULE %MODULE% ----\n%DIRECTIVES%\nMarker == TRUE\nInit == TRUE\nSpec == Init\n====\n",
+	}
+	if err := stage282Register(pattern, spec); err != nil {
+		t.Fatalf("register known placeholder template: %v", err)
+	}
+	unit := stage282MinimalUnit(pattern, "KnownPlaceholder")
+	unit.ModelBounds = []specgen.ModelBoundIR{{Name: "MaxSteps", Value: 3}}
+	tla, cfg, err := specgen.GenerateCompose(unit)
+	if err != nil {
+		t.Fatalf("generate known placeholders: %v", err)
+	}
+	if !strings.Contains(string(tla), "---- MODULE KnownPlaceholder ----") || !strings.Contains(string(tla), "MaxSteps == 3") {
+		t.Errorf("known placeholders did not render: %s", tla)
+	}
+	if strings.ContainsRune(string(tla), '%') || len(cfg) == 0 {
+		t.Errorf("rendered module kept a placeholder or lost its cfg: %s", tla)
+	}
+}
+
+func TestRegisterComposePattern_Stage282OwnerActorMembership(t *testing.T) {
+	t.Parallel()
+	const ownerTemplate = "---- MODULE %MODULE% ----\n\\* Protocol owner: %OWNER_ACTOR%\nInit == TRUE\nSpec == Init\n====\n"
+	pattern := stage282Pattern()
+	spec := stage282PatternSpec{Template: ownerTemplate, OwnerActorDefault: "OrdersActor"}
+	if err := stage282Register(pattern, spec); err != nil {
+		t.Fatalf("register owner actor template: %v", err)
+	}
+	for _, tc := range []struct{ name, owner string }{
+		{"omitted uses default", ""},
+		{"explicit declared participant", "OrdersActor"},
+	} {
+		unit := stage282MinimalUnit(pattern, "Orders")
+		unit.Owner = tc.owner
+		tla, cfg, err := specgen.GenerateCompose(unit)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if !strings.Contains(string(tla), "OrdersActor") || len(cfg) == 0 {
+			t.Errorf("%s: module did not name OrdersActor: %s", tc.name, tla)
+		}
+	}
+	unit := stage282MinimalUnit(pattern, "Orders")
+	unit.Owner = "UnknownActor"
+	tla, cfg, err := specgen.GenerateCompose(unit)
+	stage282RejectCompose(t, tla, cfg, err, "UnknownActor")
+
+	badDefaultPattern := stage282Pattern()
+	badDefaultSpec := stage282PatternSpec{Template: ownerTemplate, OwnerActorDefault: "UnknownActor"}
+	if err := stage282Register(badDefaultPattern, badDefaultSpec); err != nil {
+		t.Fatalf("register bad default template: %v", err)
+	}
+	unit = stage282MinimalUnit(badDefaultPattern, "Orders")
+	tla, cfg, err = specgen.GenerateCompose(unit)
+	stage282RejectCompose(t, tla, cfg, err, "UnknownActor")
+}
+
+func TestRegisterComposePattern_Stage282OptionalReplyDomain(t *testing.T) {
+	t.Parallel()
+	pattern := stage282Pattern()
+	spec := stage282PatternSpec{
+		Template:   "---- MODULE %MODULE% ----\n%DIRECTIVES%\nReplies == %REPLY_VALUES%\nInit == TRUE\nSpec == Init\n====\n",
+		AllowedOps: []string{"Refresh"},
+		RequiredDirections: map[string]stage282Edge{
+			"Refresh": {From: "OrdersActor", To: "IndexActor"},
+		},
+		TransientPolicy: map[string]bool{"Refresh": false},
+		RequiredReplies: map[string][]string{"Refresh": {"Applied"}},
+	}
+	if err := stage282Register(pattern, spec); err != nil {
+		t.Fatalf("register optional reply pattern: %v", err)
+	}
+	unit := stage282MinimalUnit(pattern, "Orders")
+	tla, cfg, err := specgen.GenerateCompose(unit)
+	if err != nil {
+		t.Fatalf("unwired optional RPC: %v", err)
+	}
+	if !strings.Contains(string(tla), `Replies == {"none"}`) || len(cfg) == 0 {
+		t.Errorf("unwired optional RPC rendered unexpected replies: %s", tla)
+	}
+	unit = stage282MinimalUnit(pattern, "Orders")
+	unit.Wires = []specgen.ComposeWire{{Op: "Refresh", CallerParticipant: "OrdersActor", CalleeParticipant: "IndexActor"}}
+	tla, cfg, err = specgen.GenerateCompose(unit)
+	stage282RejectCompose(t, tla, cfg, err, "Refresh")
+	unit = stage282MinimalUnit(pattern, "Orders")
+	unit.Wires = []specgen.ComposeWire{{Op: "Refresh", CallerParticipant: "OrdersActor", CalleeParticipant: "IndexActor"}}
+	unit.ReplyDomains = map[string][]string{"Refresh": {"Other"}}
+	tla, cfg, err = specgen.GenerateCompose(unit)
+	stage282RejectCompose(t, tla, cfg, err, "Applied")
+	unit = stage282MinimalUnit(pattern, "Orders")
+	unit.Wires = []specgen.ComposeWire{{Op: "Refresh", CallerParticipant: "OrdersActor", CalleeParticipant: "IndexActor"}}
+	unit.ReplyDomains = map[string][]string{"Refresh": {"Applied"}}
+	tla, cfg, err = specgen.GenerateCompose(unit)
+	if err != nil {
+		t.Fatalf("wired optional RPC with Applied: %v", err)
+	}
+	if !strings.Contains(string(tla), `Replies == {"Applied", "none"}`) || len(cfg) == 0 {
+		t.Errorf("wired optional RPC did not render Applied: %s", tla)
+	}
 }

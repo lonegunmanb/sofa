@@ -7,13 +7,14 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 )
 
-// ComposeUnit is one parsed `//sofa:compose` cluster declaration: the actors it
-// composes, the finite model projection it declares, and the typed interaction
-// graph recorded by the wiring function.
+// ComposeUnit is one parsed `//nib:compose` (or legacy `//sofa:compose`) cluster
+// declaration: the actors it composes, the finite model projection it declares,
+// and the typed interaction graph recorded by the wiring function.
 //
 // Everything the renderer emits is derived from this value, so a cluster can
 // never describe an edge or a reply domain that the Go source does not declare.
@@ -43,9 +44,16 @@ type ComposeUnit struct {
 	// dispatched ticket to the claim it leases.
 	TicketClaims []TicketClaimPair `json:"ticket_claims,omitempty"`
 	// Pattern selects the interaction skeleton. It is optional: a declaration
-	// without pattern= falls back to the module-name mapping so the original
-	// MergeRegistryCluster file keeps rendering unchanged.
+	// without pattern= falls back to the module-name mapping of the built-in
+	// clusters.
 	Pattern string `json:"pattern,omitempty"`
+	// Owner selects the participant that fills the pattern's `$owner` role.
+	Owner string `json:"owner,omitempty"`
+	// OwnerOutbox, ResultOp and OwnerPrefix override the selected pattern's
+	// neutral owner-role defaults when its template parameterizes them.
+	OwnerOutbox string `json:"owner_outbox,omitempty"`
+	ResultOp    string `json:"result_op,omitempty"`
+	OwnerPrefix string `json:"owner_prefix,omitempty"`
 	// Clock is the optional discrete logical clock the pattern advances.
 	Clock *ComposeClock `json:"clock,omitempty"`
 	// Invariants and Properties are the cfg obligations. Empty means the
@@ -94,6 +102,16 @@ type TicketClaimPair struct {
 	Claim  string `json:"claim"`
 }
 
+// composeRoleOwner is the sentinel participant role resolved to the owning
+// actor of a composition pattern.
+const composeRoleOwner = "$owner"
+
+// composeDirectiveKeys is the closed set of //nib:compose / //sofa:compose keys.
+var composeDirectiveKeys = map[string]bool{
+	"name": true, "pattern": true, "specs": true, "owner": true,
+	"owner_outbox": true, "result_op": true, "owner_prefix": true,
+}
+
 // Compose actors and RPC methods the frozen cluster model requires. The model is
 // hand-verified against these exact names, so a declaration that drifts from
 // them must fail closed instead of generating a subtly different model.
@@ -107,15 +125,15 @@ var (
 	composeRequiredOutbox = ComposeOutbox{
 		From:     "ProcessRegistryActor",
 		Boundary: "REGISTRY_TO_OWNER",
-		To:       "MergeActor",
+		To:       composeRoleOwner,
 		Handler:  "OnWorkerDead",
 	}
 )
 
-// ParseComposeFile loads one `//sofa:compose` declaration. It is a purely
-// syntactic reader: the cluster's typed wiring lives in the same package as the
-// actor specs, so `go build ./contracts/...` is what guarantees the edges still
-// name real methods.
+// ParseComposeFile loads one `//nib:compose` (or legacy `//sofa:compose`)
+// declaration. It is a purely syntactic reader: the cluster's typed wiring lives
+// in the same package as the actor specs, so `go build ./contracts/...` is what
+// guarantees the edges still name real methods.
 func ParseComposeFile(path string) (*ComposeUnit, error) {
 	//nolint:gosec // G304: path is the operator-supplied spec/compose input path
 	src, err := os.ReadFile(path)
@@ -129,16 +147,22 @@ func ParseComposeFile(path string) (*ComposeUnit, error) {
 	}
 	p := &parsedSpec{fset: fset, file: file, path: path}
 	unit := &ComposeUnit{File: path, ReplyDomains: map[string][]string{}}
-	var declared bool
+	var composeDirectives int
 	for _, comment := range p.comments() {
-		wasDeclared, err := applyComposeDirective(p, comment, unit)
+		wasCompose, err := applyComposeDirective(p, comment, unit)
 		if err != nil {
 			return nil, err
 		}
-		declared = declared || wasDeclared
+		if !wasCompose {
+			continue
+		}
+		composeDirectives++
+		if composeDirectives > 1 {
+			return nil, p.errorf(comment.List[0], "specgen: duplicate compose directive: a file may declare only one //nib:compose or //sofa:compose")
+		}
 	}
-	if !declared {
-		return nil, fmt.Errorf("specgen: %s: no //sofa:compose directive found", path)
+	if composeDirectives == 0 {
+		return nil, fmt.Errorf("specgen: %s: no //sofa:compose directive (or //nib:compose) found", path)
 	}
 	if err := resolveComposeParticipants(unit); err != nil {
 		return nil, fmt.Errorf("specgen: %s: %w", path, err)
@@ -153,8 +177,11 @@ func ParseComposeFile(path string) (*ComposeUnit, error) {
 }
 
 // applyComposeDirective parses one annotation comment into the compose unit.
-// It reports whether the comment was the //sofa:compose declaration itself.
+// It reports whether the comment was the compose declaration itself.
 func applyComposeDirective(p *parsedSpec, comment *ast.CommentGroup, unit *ComposeUnit) (bool, error) {
+	if raw, ok := directive(comment, "nib:compose"); ok {
+		return true, parseComposeDecl(p, comment, unit, raw)
+	}
 	if raw, ok := directive(comment, "sofa:compose"); ok {
 		return true, parseComposeDecl(p, comment, unit, raw)
 	}
@@ -184,8 +211,27 @@ func parseComposeDecl(p *parsedSpec, comment *ast.CommentGroup, unit *ComposeUni
 	if err != nil {
 		return p.errorf(comment.List[0], "specgen: malformed //sofa:compose directive: %v", err)
 	}
+	keys := make([]string, 0, len(kv))
+	for key := range kv {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if !composeDirectiveKeys[key] {
+			return p.errorf(comment.List[0], "specgen: //sofa:compose does not support key %q", key)
+		}
+	}
+	for _, key := range []string{"owner_outbox", "result_op", "owner_prefix"} {
+		if value, ok := kv[key]; ok && strings.TrimSpace(value) == "" {
+			return p.errorf(comment.List[0], "specgen: //sofa:compose %s must not be empty", key)
+		}
+	}
 	unit.Name = strings.TrimSpace(kv["name"])
 	unit.Pattern = strings.TrimSpace(kv["pattern"])
+	unit.Owner = strings.TrimSpace(kv["owner"])
+	unit.OwnerOutbox = strings.TrimSpace(kv["owner_outbox"])
+	unit.ResultOp = strings.TrimSpace(kv["result_op"])
+	unit.OwnerPrefix = strings.TrimSpace(kv["owner_prefix"])
 	for _, spec := range strings.Split(kv["specs"], ",") {
 		if spec = strings.TrimSpace(spec); spec != "" {
 			unit.Specs = append(unit.Specs, spec)

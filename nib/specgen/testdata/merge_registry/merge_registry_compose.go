@@ -17,7 +17,7 @@ import (
 // compile time, so the interaction graph can never silently drift from the
 // actors it describes.
 
-//sofa:compose name=MergeRegistryCluster specs=merge_spec.go,registry_spec.go
+//sofa:compose name=MergeRegistryCluster pattern=owner_registry owner_outbox=merge_outbox result_op=MergeResult owner_prefix=Merge specs=merge_spec.go,registry_spec.go
 //tla:model_set Workers = {w1}
 //tla:model_set Tickets = {t1, t2}
 //tla:model_set Claims = {c1, c2}

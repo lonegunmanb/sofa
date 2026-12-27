@@ -107,8 +107,8 @@ func goMachineFileName(actorType string) string {
 	return snakeCase(base) + "_machine.gen.go"
 }
 
-// goActorFileName maps an actor type to its generated filename: MergeActor
-// becomes merge_actor.gen.go.
+// goActorFileName maps an actor type to its generated filename: OrderActor
+// becomes order_actor.gen.go.
 func goActorFileName(actorType string) string {
 	base := strings.TrimSuffix(actorType, "Actor")
 	if base == "" {

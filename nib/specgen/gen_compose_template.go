@@ -8,8 +8,8 @@ package specgen
 // The model deliberately shrinks each actor to the projection the cluster
 // question needs:
 //
-//   - MergeActor keeps queue / in_flight / in_flight_claim / pending_releases
-//     and a consuming merge-result outbox.
+//   - %OWNER_ACTOR% keeps queue / in_flight / in_flight_claim / pending_releases
+//     and a consuming %RESULT_OP% outbox.
 //   - ProcessRegistryActor keeps worker_status / claim_held / claim_worker and
 //     a head-ordered REGISTRY_TO_OWNER notice outbox.
 //   - The RPC boundary is a single packet set with a phase discriminator, so a
@@ -23,7 +23,7 @@ package specgen
 //     at most one claim handshake -- request *or* unconsumed reply -- is ever
 //     outstanding; the reply is what promotes the ticket to in-flight.
 //  2. Consuming OnWorkerDead outbox. The registry publishes notices about
-//     claims that died with a worker, and MergeActor drains them head-of-line,
+//     claims that died with a worker, and %OWNER_ACTOR% drains them head-of-line,
 //     releasing the claim and requeueing the interrupted ticket.
 //
 // A transient registry failure is modelled as a bounded fault budget rather
@@ -176,11 +176,11 @@ RegistryEnqueueNotice(c) ==
                    worker_status, claim_held, claim_worker, rpc_inflight, fault_budget, quiet>>
 
 \* ---------------------------------------------------------------------------
-\* MergeActor: dispatches under the single-flight claim gate, launches, completes
+\* %OWNER_ACTOR%: dispatches under the single-flight claim gate, launches, completes
 \* and compensates, and drains the registry notice outbox head-of-line.
 \* ---------------------------------------------------------------------------
 
-MergeTryDispatch(t, w) ==
+%OWNER_PREFIX%TryDispatch(t, w) ==
     /\ Len(queue) > 0
     /\ Head(queue) = t
     /\ in_flight = NONE
@@ -189,7 +189,7 @@ MergeTryDispatch(t, w) ==
     /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, %OWNER_OUTBOX%,
                    %REGISTRY_OUTBOX%, worker_status, claim_held, claim_worker, fault_budget, quiet>>
 
-MergeLaunchAccepted(t, w) ==
+%OWNER_PREFIX%LaunchAccepted(t, w) ==
     /\ Len(queue) > 0
     /\ Head(queue) = t
     /\ in_flight = NONE
@@ -203,7 +203,7 @@ MergeLaunchAccepted(t, w) ==
     /\ UNCHANGED <<pending_releases, %OWNER_OUTBOX%, %REGISTRY_OUTBOX%, worker_status,
                    claim_held, claim_worker, fault_budget, quiet>>
 
-MergeLaunchRejected(t, w) ==
+%OWNER_PREFIX%LaunchRejected(t, w) ==
     /\ Len(queue) > 0
     /\ Head(queue) = t
     /\ in_flight = NONE
@@ -216,7 +216,7 @@ MergeLaunchRejected(t, w) ==
     /\ UNCHANGED <<queue, in_flight, in_flight_claim, %OWNER_OUTBOX%, %REGISTRY_OUTBOX%,
                    worker_status, claim_held, claim_worker, fault_budget, quiet>>
 
-MergeClaimSaturated(t, w) ==
+%OWNER_PREFIX%ClaimSaturated(t, w) ==
     /\ Len(queue) > 0
     /\ Head(queue) = t
     /\ in_flight = NONE
@@ -225,7 +225,7 @@ MergeClaimSaturated(t, w) ==
     /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, %OWNER_OUTBOX%,
                    %REGISTRY_OUTBOX%, worker_status, claim_held, claim_worker, fault_budget, quiet>>
 
-MergeCompleteCandidate(t) ==
+%OWNER_PREFIX%CompleteCandidate(t) ==
     /\ in_flight = t
     /\ in_flight_claim # NONE
     /\ claim_held[in_flight_claim]
@@ -239,33 +239,33 @@ MergeCompleteCandidate(t) ==
     /\ rpc_inflight' = rpc_inflight \cup {RPCRequest("ReleaseSlot", in_flight_claim, claim_worker[in_flight_claim])}
     /\ UNCHANGED <<queue, %REGISTRY_OUTBOX%, worker_status, claim_held, claim_worker, fault_budget, quiet>>
 
-MergeReleaseResponse(c, w) ==
+%OWNER_PREFIX%ReleaseResponse(c, w) ==
     /\ RPCReply("ReleaseSlot", c, w, "Freed") \in rpc_inflight
     /\ rpc_inflight' = rpc_inflight \ {RPCReply("ReleaseSlot", c, w, "Freed")}
     /\ pending_releases' = pending_releases \ {c}
     /\ UNCHANGED <<queue, in_flight, in_flight_claim, %OWNER_OUTBOX%, %REGISTRY_OUTBOX%,
                    worker_status, claim_held, claim_worker, fault_budget, quiet>>
 
-MergeReleaseFailed(c, w) ==
+%OWNER_PREFIX%ReleaseFailed(c, w) ==
     /\ RPCReply("ReleaseSlot", c, w, "Failed") \in rpc_inflight
     /\ rpc_inflight' = rpc_inflight \ {RPCReply("ReleaseSlot", c, w, "Failed")}
     /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, %OWNER_OUTBOX%,
                    %REGISTRY_OUTBOX%, worker_status, claim_held, claim_worker, fault_budget, quiet>>
 
-MergeRetryPendingReleases(c, w) ==
+%OWNER_PREFIX%RetryPendingReleases(c, w) ==
     /\ c \in pending_releases
     /\ ReleasePackets(c) = {}
     /\ rpc_inflight' = rpc_inflight \cup {RPCRequest("ReleaseSlot", c, w)}
     /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, %OWNER_OUTBOX%,
                    %REGISTRY_OUTBOX%, worker_status, claim_held, claim_worker, fault_budget, quiet>>
 
-MergeSuspectResponse(c, w) ==
+%OWNER_PREFIX%SuspectResponse(c, w) ==
     /\ RPCReply("ReportSuspect", c, w, "Marked") \in rpc_inflight
     /\ rpc_inflight' = rpc_inflight \ {RPCReply("ReportSuspect", c, w, "Marked")}
     /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, %OWNER_OUTBOX%,
                    %REGISTRY_OUTBOX%, worker_status, claim_held, claim_worker, fault_budget, quiet>>
 
-MergeConsumeNotice(c) ==
+%OWNER_PREFIX%ConsumeNotice(c) ==
     /\ Len(%REGISTRY_OUTBOX%) > 0
     /\ Head(%REGISTRY_OUTBOX%) = [op |-> "%NOTICE_OP%", claim |-> c]
     /\ in_flight_claim # c
@@ -274,7 +274,7 @@ MergeConsumeNotice(c) ==
     /\ UNCHANGED <<queue, in_flight, in_flight_claim, %OWNER_OUTBOX%, worker_status,
                    claim_held, claim_worker, rpc_inflight, fault_budget, quiet>>
 
-MergeConsumeNoticeInFlight(c) ==
+%OWNER_PREFIX%ConsumeNoticeInFlight(c) ==
     /\ Len(%REGISTRY_OUTBOX%) > 0
     /\ Head(%REGISTRY_OUTBOX%) = [op |-> "%NOTICE_OP%", claim |-> c]
     /\ in_flight_claim = c
@@ -287,7 +287,7 @@ MergeConsumeNoticeInFlight(c) ==
     /\ pending_releases' = IF claim_held[c] THEN pending_releases \cup {c} ELSE pending_releases
     /\ UNCHANGED <<%OWNER_OUTBOX%, worker_status, claim_held, claim_worker, rpc_inflight, fault_budget, quiet>>
 
-MergeSettleAckOutbox ==
+%OWNER_PREFIX%SettleAckOutbox ==
     /\ Len(%OWNER_OUTBOX%) > 0
     /\ %OWNER_OUTBOX%' = Tail(%OWNER_OUTBOX%)
     /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, %REGISTRY_OUTBOX%,
@@ -311,18 +311,18 @@ Next ==
     \/ \E c \in Claims, w \in Workers : RegistryAckSuspect(c, w)
     \/ \E w \in Workers : RegistryRetireWorker(w)
     \/ \E c \in Claims : RegistryEnqueueNotice(c)
-    \/ \E t \in Tickets, w \in Workers : MergeTryDispatch(t, w)
-    \/ \E t \in Tickets, w \in Workers : MergeLaunchAccepted(t, w)
-    \/ \E t \in Tickets, w \in Workers : MergeLaunchRejected(t, w)
-    \/ \E t \in Tickets, w \in Workers : MergeClaimSaturated(t, w)
-    \/ \E t \in Tickets : MergeCompleteCandidate(t)
-    \/ \E c \in Claims, w \in Workers : MergeReleaseResponse(c, w)
-    \/ \E c \in Claims, w \in Workers : MergeReleaseFailed(c, w)
-    \/ \E c \in Claims, w \in Workers : MergeRetryPendingReleases(c, w)
-    \/ \E c \in Claims, w \in Workers : MergeSuspectResponse(c, w)
-    \/ \E c \in Claims : MergeConsumeNotice(c)
-    \/ \E c \in Claims : MergeConsumeNoticeInFlight(c)
-    \/ MergeSettleAckOutbox
+    \/ \E t \in Tickets, w \in Workers : %OWNER_PREFIX%TryDispatch(t, w)
+    \/ \E t \in Tickets, w \in Workers : %OWNER_PREFIX%LaunchAccepted(t, w)
+    \/ \E t \in Tickets, w \in Workers : %OWNER_PREFIX%LaunchRejected(t, w)
+    \/ \E t \in Tickets, w \in Workers : %OWNER_PREFIX%ClaimSaturated(t, w)
+    \/ \E t \in Tickets : %OWNER_PREFIX%CompleteCandidate(t)
+    \/ \E c \in Claims, w \in Workers : %OWNER_PREFIX%ReleaseResponse(c, w)
+    \/ \E c \in Claims, w \in Workers : %OWNER_PREFIX%ReleaseFailed(c, w)
+    \/ \E c \in Claims, w \in Workers : %OWNER_PREFIX%RetryPendingReleases(c, w)
+    \/ \E c \in Claims, w \in Workers : %OWNER_PREFIX%SuspectResponse(c, w)
+    \/ \E c \in Claims : %OWNER_PREFIX%ConsumeNotice(c)
+    \/ \E c \in Claims : %OWNER_PREFIX%ConsumeNoticeInFlight(c)
+    \/ %OWNER_PREFIX%SettleAckOutbox
     \/ Quiesce
 
 Spec == Init
@@ -335,18 +335,18 @@ Spec == Init
     /\ WF_vars(\E c \in Claims, w \in Workers : RegistryAckSuspect(c, w))
     /\ WF_vars(\E w \in Workers : RegistryRetireWorker(w))
     /\ WF_vars(\E c \in Claims : RegistryEnqueueNotice(c))
-    /\ WF_vars(\E t \in Tickets, w \in Workers : MergeTryDispatch(t, w))
-    /\ WF_vars(\E t \in Tickets, w \in Workers : MergeLaunchAccepted(t, w))
-    /\ WF_vars(\E t \in Tickets, w \in Workers : MergeLaunchRejected(t, w))
-    /\ WF_vars(\E t \in Tickets, w \in Workers : MergeClaimSaturated(t, w))
-    /\ WF_vars(\E t \in Tickets : MergeCompleteCandidate(t))
-    /\ WF_vars(\E c \in Claims, w \in Workers : MergeReleaseResponse(c, w))
-    /\ WF_vars(\E c \in Claims, w \in Workers : MergeReleaseFailed(c, w))
-    /\ WF_vars(\E c \in Claims, w \in Workers : MergeRetryPendingReleases(c, w))
-    /\ WF_vars(\E c \in Claims, w \in Workers : MergeSuspectResponse(c, w))
-    /\ WF_vars(\E c \in Claims : MergeConsumeNotice(c))
-    /\ WF_vars(\E c \in Claims : MergeConsumeNoticeInFlight(c))
-    /\ WF_vars(MergeSettleAckOutbox)
+    /\ WF_vars(\E t \in Tickets, w \in Workers : %OWNER_PREFIX%TryDispatch(t, w))
+    /\ WF_vars(\E t \in Tickets, w \in Workers : %OWNER_PREFIX%LaunchAccepted(t, w))
+    /\ WF_vars(\E t \in Tickets, w \in Workers : %OWNER_PREFIX%LaunchRejected(t, w))
+    /\ WF_vars(\E t \in Tickets, w \in Workers : %OWNER_PREFIX%ClaimSaturated(t, w))
+    /\ WF_vars(\E t \in Tickets : %OWNER_PREFIX%CompleteCandidate(t))
+    /\ WF_vars(\E c \in Claims, w \in Workers : %OWNER_PREFIX%ReleaseResponse(c, w))
+    /\ WF_vars(\E c \in Claims, w \in Workers : %OWNER_PREFIX%ReleaseFailed(c, w))
+    /\ WF_vars(\E c \in Claims, w \in Workers : %OWNER_PREFIX%RetryPendingReleases(c, w))
+    /\ WF_vars(\E c \in Claims, w \in Workers : %OWNER_PREFIX%SuspectResponse(c, w))
+    /\ WF_vars(\E c \in Claims : %OWNER_PREFIX%ConsumeNotice(c))
+    /\ WF_vars(\E c \in Claims : %OWNER_PREFIX%ConsumeNoticeInFlight(c))
+    /\ WF_vars(%OWNER_PREFIX%SettleAckOutbox)
     /\ WF_vars(Quiesce)
 
 \* The owner never runs a ticket on a claim that is neither held nor awaiting

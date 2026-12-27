@@ -17,13 +17,6 @@ func TestGenerateCompose_Stage282OrderOwner(t *testing.T) {
 	t.Parallel()
 	path := stage282OwnerFile(t, "//nib:compose "+stage282OwnerHeader)
 	unit, tla, cfg, err := stage282GenerateFile(path)
-	if err != nil && strings.Contains(err.Error(), "no //sofa:compose directive found") {
-		// Distinguish the pre-slice parser from a prefix regression after the pattern lands.
-		_, _, _, control := stage282GenerateFile(stage282OwnerFile(t, "//sofa:compose "+stage282OwnerHeader))
-		if stage282OwnerUnavailable(control) {
-			t.Skip("PENDING_IMPL: //nib:compose accepts OrderOwnerActor with owner_registry's neutral defaults")
-		}
-	}
 	if err != nil {
 		t.Fatalf("parse and generate neutral OrderOwnerActor: %v", err)
 	}
@@ -37,9 +30,6 @@ func TestGenerateCompose_Stage282ExplicitOwner(t *testing.T) {
 	const overrides = " owner=OrderOwnerActor owner_outbox=orders_outbox result_op=OrderResult owner_prefix=Order"
 	path := stage282OwnerFile(t, "//sofa:compose "+stage282OwnerHeader+overrides)
 	unit, tla, _, err := stage282GenerateFile(path)
-	if stage282OwnerUnavailable(err) {
-		t.Skip("PENDING_IMPL: owner_registry accepts explicit owner, owner_outbox, result_op, and owner_prefix on //sofa:compose")
-	}
 	if err != nil {
 		t.Fatalf("parse and generate explicit OrderOwnerActor: %v", err)
 	}
@@ -63,6 +53,20 @@ func TestGenerateCompose_Stage282ExplicitOwner(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestGenerateCompose_Stage282OwnerPrefixFAIR(t *testing.T) {
+	t.Parallel()
+	path := stage282OwnerFile(t, "//sofa:compose "+stage282OwnerHeader+" owner_prefix=FAIR")
+	unit, tla, cfg, err := stage282GenerateFile(path)
+	if err != nil {
+		t.Fatalf("parse and generate FAIR owner prefix: %v", err)
+	}
+	if len(cfg) == 0 || !strings.Contains(string(tla), "FAIRTryDispatch") {
+		t.Fatalf("FAIR owner prefix did not emit both artifacts and FAIRTryDispatch")
+	}
+	stage282CheckOwnerModule(t, string(tla), "owner_outbox", "OwnerResult", "FAIR")
+	assertByteStable(t, unit, tla, cfg)
 }
 
 func stage282CheckOwnerModule(t *testing.T, module, outbox, result, prefix string) {
@@ -145,10 +149,13 @@ func TestGenerateCompose_Stage282AdversarialOwnerInputs(t *testing.T) {
 	cases := []struct{ name, suffix, projection, want, reason string }{
 		{"outbox punctuation", " owner_outbox=bad-name", "", "owner_outbox", "owner_outbox must be a TLA+ identifier"},
 		{"outbox keyword", " owner_outbox=VARIABLES", "", "owner_outbox", "owner_outbox must reject TLA+ keywords"},
+		{"outbox singular keyword", " owner_outbox=VARIABLE", "", "owner_outbox", "owner_outbox must reject TLA+ keywords"},
+		{"outbox shadows template variable", " owner_outbox=queue", "", "owner_outbox", "owner_outbox must not reuse a generated variable"},
 		{"outbox shadows module", " owner_outbox=OrderRegistryCluster", "", "owner_outbox", "owner_outbox must differ from the module name"},
 		{"outbox shadows registry lane", " owner_outbox=registry_outbox", "", "owner_outbox", "owner_outbox must differ from registry_outbox"},
 		{"prefix punctuation", " owner_prefix=bad-name", "", "owner_prefix", "owner_prefix must be a TLA+ identifier"},
 		{"prefix keyword", " owner_prefix=LET", "", "owner_prefix", "owner_prefix must reject TLA+ keywords"},
+		{"prefix singular keyword", " owner_prefix=VARIABLE", "", "owner_prefix", "owner_prefix must reject TLA+ keywords"},
 		{"result quote", ` result_op=Bad"Name`, "", "result_op", "result_op must reject quotes"},
 		{"bound shadows default owner lane", "", "//tla:bound owner_outbox = 1", "owner_outbox", "bound names cannot shadow resolved owner outbox symbols"},
 		{"bound shadows registry lane", "", "//tla:bound registry_outbox = 1", "registry_outbox", "bound names cannot shadow resolved registry outbox symbols"},
@@ -162,8 +169,8 @@ func TestGenerateCompose_Stage282AdversarialOwnerInputs(t *testing.T) {
 			t.Parallel()
 			path := stage282OwnerFile(t, "//sofa:compose "+stage282OwnerHeader+tc.suffix+"\n"+tc.projection)
 			_, tla, cfg, err := stage282GenerateFile(path)
-			if stage282OwnerUnavailable(err) {
-				t.Skip("PENDING_IMPL: " + tc.reason)
+			if err == nil {
+				t.Fatalf("%s: %s", tc.name, tc.reason)
 			}
 			stage282RejectCompose(t, tla, cfg, err, tc.want)
 		})
@@ -180,15 +187,11 @@ func TestGenerateCompose_Stage282RejectsResultLineBreak(t *testing.T) {
 		t.Fatalf("decode result op: %v", err)
 	}
 	tla, cfg, err := specgen.GenerateCompose(unit)
-	if stage282OwnerUnavailable(err) {
-		t.Skip("PENDING_IMPL: result_op must reject line breaks at GenerateCompose's public IR boundary")
-	}
 	stage282RejectCompose(t, tla, cfg, err, "result_op")
 }
 
 func TestGenerateCompose_Stage282DirectiveMultiplicity(t *testing.T) {
 	t.Parallel()
-	baseline := parseFixtureCompose(t, taskRegistryFixtureDir, taskRegistryCompose)
 	const key = "//sofa:compose name=TaskRegistryCluster pattern=task_registry specs=task_spec.go,registry_spec.go"
 	for _, tc := range []struct{ name, replacement string }{
 		{"mixed prefixes", key + "\n//nib:compose name=Shadow pattern=task_registry specs=task_spec.go,registry_spec.go"},
@@ -197,15 +200,7 @@ func TestGenerateCompose_Stage282DirectiveMultiplicity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			path := mutateFixture(t, taskRegistryFixtureDir, taskRegistryCompose, key, tc.replacement)
-			unit, tla, cfg, err := stage282GenerateFile(path)
-			legacyAccepted := err == nil && unit.Name == baseline.Name
-			legacyDuplicateParticipant := err != nil && strings.Contains(err.Error(), "names TaskActor more than once")
-			if legacyAccepted || legacyDuplicateParticipant {
-				_, _, _, control := stage282GenerateFile(stage282OwnerFile(t, "//sofa:compose "+stage282OwnerHeader))
-				if stage282OwnerUnavailable(control) {
-					t.Skip("PENDING_IMPL: reject multiple compose directives in one file, including mixed //sofa:compose and //nib:compose")
-				}
-			}
+			_, tla, cfg, err := stage282GenerateFile(path)
 			stage282RejectCompose(t, tla, cfg, err, "compose")
 			message := strings.ToLower(err.Error())
 			if !strings.Contains(message, "directive") || (!strings.Contains(message, "duplicate") && !strings.Contains(message, "multiple") && !strings.Contains(message, "more than one")) {
@@ -223,15 +218,53 @@ func TestGenerateCompose_Stage282RejectsUnusedOverrides(t *testing.T) {
 			t.Parallel()
 			path := mutateFixture(t, taskRegistryFixtureDir, taskRegistryCompose, key, key+" "+field+"="+value)
 			_, tla, cfg, err := stage282GenerateFile(path)
-			if err == nil && len(tla) != 0 {
-				_, _, _, control := stage282GenerateFile(stage282OwnerFile(t, "//sofa:compose "+stage282OwnerHeader))
-				if stage282OwnerUnavailable(control) {
-					t.Skip("PENDING_IMPL: reject " + field + " when the selected template has no corresponding placeholder")
-				}
-			}
 			stage282RejectCompose(t, tla, cfg, err, field)
 		})
 	}
+}
+
+func TestGenerateCompose_Stage282RejectsEmptyOwnerOverrides(t *testing.T) {
+	t.Parallel()
+	overrides := []string{
+		`owner_outbox=""`, `result_op=""`, `owner_prefix=""`,
+		`owner_outbox="   "`, `result_op="   "`, `owner_prefix="   "`,
+	}
+	for _, override := range overrides {
+		field, _, _ := strings.Cut(override, "=")
+		t.Run("task_registry/"+override, func(t *testing.T) {
+			t.Parallel()
+			const key = "pattern=task_registry"
+			path := mutateFixture(t, taskRegistryFixtureDir, taskRegistryCompose, key, key+" "+override)
+			_, tla, cfg, err := stage282GenerateFile(path)
+			stage282RejectCompose(t, tla, cfg, err, field)
+		})
+		t.Run("owner_registry/"+override, func(t *testing.T) {
+			t.Parallel()
+			path := stage282OwnerFile(t, "//sofa:compose "+stage282OwnerHeader+" "+override)
+			_, tla, cfg, err := stage282GenerateFile(path)
+			stage282RejectCompose(t, tla, cfg, err, field)
+		})
+	}
+	t.Run("omitted fields keep defaults", func(t *testing.T) {
+		t.Parallel()
+		unit := parseFixtureCompose(t, taskRegistryFixtureDir, taskRegistryCompose)
+		tla, cfg, err := specgen.GenerateCompose(unit)
+		if err != nil {
+			t.Fatalf("task_registry defaults: %v", err)
+		}
+		if len(tla) == 0 || len(cfg) == 0 {
+			t.Fatal("task_registry defaults emitted empty artifacts")
+		}
+		ownerPath := stage282OwnerFile(t, "//sofa:compose "+stage282OwnerHeader)
+		_, ownerTLA, ownerCFG, err := stage282GenerateFile(ownerPath)
+		if err != nil {
+			t.Fatalf("owner_registry defaults: %v", err)
+		}
+		stage282CheckOwnerModule(t, string(ownerTLA), "owner_outbox", "OwnerResult", "Owner")
+		if len(ownerCFG) == 0 {
+			t.Fatal("owner_registry defaults emitted empty CFG")
+		}
+	})
 }
 
 func stage282OwnerFile(t *testing.T, directive string) string {
@@ -274,11 +307,6 @@ func stage282GenerateFile(path string) (*specgen.ComposeUnit, []byte, []byte, er
 	}
 	tla, cfg, err := specgen.GenerateCompose(unit)
 	return unit, tla, cfg, err
-}
-
-func stage282OwnerUnavailable(err error) bool {
-	return err != nil && strings.Contains(err.Error(), `pattern="owner_registry" is not supported`) &&
-		strings.Contains(err.Error(), "want merge_registry,")
 }
 
 func stage282RejectCompose(t *testing.T, tla, cfg []byte, err error, want string) {
