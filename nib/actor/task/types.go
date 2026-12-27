@@ -520,3 +520,35 @@ const (
 	PauseSourceEvacuation PauseSource = "evacuation"
 	PauseSourceEstop      PauseSource = "estop"
 )
+
+// DependenciesSatisfiedReq releases a task after all upstream conditions hold.
+type DependenciesSatisfiedReq struct {
+	TaskID      string    `json:"task_id"`
+	Generation  uint64    `json:"generation"`
+	SatisfiedAt time.Time `json:"satisfied_at,omitzero"`
+}
+
+// DependenciesSatisfiedResp reports the release or its replay.
+type DependenciesSatisfiedResp struct {
+	Accepted        bool             `json:"accepted"`
+	AlreadyReleased bool             `json:"already_released,omitempty"`
+	Status          model.TaskStatus `json:"status,omitempty"`
+	Reason          string           `json:"reason,omitempty"`
+}
+
+// DependencyFailedReq settles a task whose upstream condition cannot be met.
+type DependencyFailedReq struct {
+	TaskID     string                      `json:"task_id"`
+	Generation uint64                      `json:"generation"`
+	Policy     model.UpstreamFailurePolicy `json:"policy,omitempty"`
+	Reason     string                      `json:"reason,omitempty"`
+	FailedAt   time.Time                   `json:"failed_at,omitzero"`
+}
+
+// DependencyFailedResp reports the settlement or its replay.
+type DependencyFailedResp struct {
+	Accepted  bool             `json:"accepted"`
+	Duplicate bool             `json:"duplicate,omitempty"`
+	Status    model.TaskStatus `json:"status,omitempty"`
+	Reason    string           `json:"reason,omitempty"`
+}

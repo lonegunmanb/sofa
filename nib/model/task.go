@@ -297,24 +297,53 @@ func isASCIIAlpha(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
+// TaskDependencyCondition is the upstream state that satisfies a dependency.
+type TaskDependencyCondition string
+
+const (
+	DepOnSucceeded TaskDependencyCondition = "on_succeeded"
+	DepOnReady     TaskDependencyCondition = "on_ready"
+	DepOnCompleted TaskDependencyCondition = "on_completed"
+)
+
+// UpstreamFailurePolicy determines how an unsatisfied dependency settles a task.
+type UpstreamFailurePolicy string
+
+const (
+	UpstreamFailCancel UpstreamFailurePolicy = "cancel"
+	UpstreamFailFail   UpstreamFailurePolicy = "fail"
+)
+
+// TaskDependency describes one upstream task and its release condition.
+type TaskDependency struct {
+	TaskID         string                  `json:"task_id"`
+	Condition      TaskDependencyCondition `json:"condition"`
+	OnUpstreamFail UpstreamFailurePolicy   `json:"on_upstream_fail,omitempty"`
+}
+
+// EffectiveOnUpstreamFail is a compile-only stub for Slice 290a.
+func (d TaskDependency) EffectiveOnUpstreamFail() UpstreamFailurePolicy { return d.OnUpstreamFail }
+
 // TaskSpec is the opaque, secret-reference-only task submitted to nib.
 type TaskSpec struct {
-	TaskID              string          `json:"task_id"`
-	Owner               OwnerRef        `json:"owner"`
-	Executor            string          `json:"executor"`
-	Generation          uint64          `json:"generation"`
-	Priority            int32           `json:"priority"`
-	Resources           ResourceRequest `json:"resources"`
-	Payload             json.RawMessage `json:"payload"`
-	Inputs              []ArtifactRef   `json:"inputs,omitempty"`
-	SecretRefs          []SecretRef     `json:"secret_refs,omitempty"`
-	RequeueOnWorkerLoss *bool           `json:"requeue_on_worker_loss,omitempty"`
+	TaskID              string           `json:"task_id"`
+	Owner               OwnerRef         `json:"owner"`
+	Executor            string           `json:"executor"`
+	Generation          uint64           `json:"generation"`
+	Priority            int32            `json:"priority"`
+	Resources           ResourceRequest  `json:"resources"`
+	Payload             json.RawMessage  `json:"payload"`
+	Inputs              []ArtifactRef    `json:"inputs,omitempty"`
+	SecretRefs          []SecretRef      `json:"secret_refs,omitempty"`
+	DependsOn           []TaskDependency `json:"depends_on,omitempty"`
+	RequeueOnWorkerLoss *bool            `json:"requeue_on_worker_loss,omitempty"`
 }
 
 const (
-	TerminationReasonWorkerLost = "WORKER_LOST"
-	AttemptReasonWorkerLost     = "WORKER_LOST"
-	AttemptReasonEvacuated      = "EVACUATED"
+	TerminationReasonDependencyFailed = "DEPENDENCY_FAILED"
+	TerminationReasonWorkerLost       = "WORKER_LOST"
+	AttemptReasonWorkerLost           = "WORKER_LOST"
+	AttemptReasonEvacuated            = "EVACUATED"
 )
 
 // EffectiveRequeueOnWorkerLoss reports whether a started attempt can be replayed.
@@ -361,6 +390,7 @@ type TaskStatus string
 
 // The closed set of task statuses. Waiting and paused states hold zero leases.
 const (
+	TaskStatusWaitingDeps      TaskStatus = "WAITING_DEPS"
 	TaskStatusQueued           TaskStatus = "QUEUED"
 	TaskStatusClaiming         TaskStatus = "CLAIMING"
 	TaskStatusLaunching        TaskStatus = "LAUNCHING"
