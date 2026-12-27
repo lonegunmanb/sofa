@@ -1416,6 +1416,21 @@ func decodeSingleJSON(r io.Reader, dst any) error {
 	return nil
 }
 
+func decodeStrictSingleJSON(r io.Reader, dst any) error {
+	dec := json.NewDecoder(r)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return err
+		}
+		return errors.New("trailing JSON data")
+	}
+	return nil
+}
+
 func decodeOptionalSingleJSON(r io.Reader, dst any) error {
 	dec := json.NewDecoder(r)
 	if err := dec.Decode(dst); err != nil {
@@ -3747,7 +3762,7 @@ func (s *Server) handleRespondDecision(w http.ResponseWriter, r *http.Request) {
 		Answers            map[string]run.DecisionAnswer `json:"answers,omitempty"`
 		GrantWritablePaths []string                      `json:"grant_writable_paths,omitempty"`
 	}
-	if err := decodeSingleJSON(r.Body, &body); err != nil {
+	if err := decodeStrictSingleJSON(r.Body, &body); err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json body: %v", err))
 		return
 	}
