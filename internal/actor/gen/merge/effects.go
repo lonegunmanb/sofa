@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -58,9 +59,12 @@ func (e *mergeEffects) beforeSave(ctx context.Context, env *actorrt.PersistedEnv
 	}
 	required := mergeRequiredReminders(env.Control, env.Domain, len(env.Outbox) > 0, e.retryInterval())
 	for _, item := range required {
-		if err := e.reminderScheduler.RegisterSlotRetryReminder(
-			ctx, ActorType, actorID, item.name, item.ttl, item.ttl,
-		); err != nil {
+		callCtx, cancel := mergeReminderContext(ctx)
+		err := e.reminderScheduler.RegisterSlotRetryReminder(
+			callCtx, ActorType, actorID, item.name, item.ttl, item.ttl,
+		)
+		cancel()
+		if err != nil {
 			return err
 		}
 	}
@@ -772,4 +776,206 @@ func cancelReason(resp *task.CancelTaskResp) string {
 		return ""
 	}
 	return resp.Reason
+}
+
+type stagedAdmit struct {
+	candidate     mergetypes.CandidateTicket
+	preRegistered bool
+}
+
+type stagedSubmit struct {
+	outcome    MergeSubmitOutcome
+	taskStatus model.TaskStatus
+	errMsg     string
+}
+
+type stagedPoll struct {
+	outcome           MergePollOutcome
+	taskStatus        model.TaskStatus
+	checkpointBlobKey string
+	errMsg            string
+}
+
+type stagedAdopt struct {
+	outcome  MergeAdoptOutcome
+	adoption mergedomain.Adoption
+	errMsg   string
+}
+
+type stagedAck struct {
+	ticketID string
+	outcome  MergeAckOutcome
+	errMsg   string
+}
+
+type stagedCancel struct {
+	outcome        MergeCancelTaskOutcome
+	controlVersion uint64
+	reason         string
+	errMsg         string
+}
+
+// staging carries the rich values the frozen request DTOs cannot: their fields
+// are part of the TLA+ model, so a candidate or a terminal receipt is staged by
+// the facade/effects and consumed inside the very same turn. Entries are keyed
+// by ticket id so a slow effect for one ticket can never clobber another.
+type staging struct {
+	mu      sync.Mutex
+	admits  map[string]stagedAdmit
+	submits map[string]stagedSubmit
+	polls   map[string]stagedPoll
+	adopts  map[string]stagedAdopt
+	acks    map[string]stagedAck
+	cancels map[string]stagedCancel
+}
+
+func newStaging() *staging {
+	return &staging{
+		admits:  make(map[string]stagedAdmit),
+		submits: make(map[string]stagedSubmit),
+		polls:   make(map[string]stagedPoll),
+		adopts:  make(map[string]stagedAdopt),
+		acks:    make(map[string]stagedAck),
+		cancels: make(map[string]stagedCancel),
+	}
+}
+
+func (s *staging) stageAdmit(ticketID string, candidate mergetypes.CandidateTicket, preRegistered bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.admits[ticketID] = stagedAdmit{candidate: candidate, preRegistered: preRegistered}
+}
+
+func (s *staging) takeAdmit(ticketID string) (stagedAdmit, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.admits[ticketID]
+	delete(s.admits, ticketID)
+	return v, ok
+}
+
+func (s *staging) stageSubmit(ticketID string, value stagedSubmit) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.submits[ticketID] = value
+}
+
+func (s *staging) takeSubmit(ticketID string) stagedSubmit {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v := s.submits[ticketID]
+	delete(s.submits, ticketID)
+	return v
+}
+
+func (s *staging) stagePoll(ticketID string, value stagedPoll) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.polls[ticketID] = value
+}
+
+func (s *staging) takePoll(ticketID string) stagedPoll {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v := s.polls[ticketID]
+	delete(s.polls, ticketID)
+	return v
+}
+
+func (s *staging) stageAdopt(ticketID string, value stagedAdopt) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.adopts[ticketID] = value
+}
+
+func (s *staging) takeAdopt(ticketID string) stagedAdopt {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v := s.adopts[ticketID]
+	delete(s.adopts, ticketID)
+	return v
+}
+
+func (s *staging) stageAck(ticketID string, value stagedAck) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	value.ticketID = ticketID
+	s.acks[ticketID] = value
+}
+
+func (s *staging) takeAnyAck() (stagedAck, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.acks) == 0 {
+		return stagedAck{}, false
+	}
+	for _, ticketID := range slices.Sorted(maps.Keys(s.acks)) {
+		value := s.acks[ticketID]
+		delete(s.acks, ticketID)
+		return value, true
+	}
+	return stagedAck{}, false
+}
+
+// clearAcks drops any leftover ACK outcome from a previous aborted turn so the
+// next AckTaskTerminal effect can only ever consume its own pinned ticket.
+func (s *staging) clearAcks() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	clear(s.acks)
+}
+
+func (s *staging) takeAckIn(ctrl MergeCtrl) (stagedAck, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, ticketID := range slices.Sorted(maps.Keys(s.acks)) {
+		if actorrt.SetHas(ctrl.PendingAcks, ticketID) {
+			value := s.acks[ticketID]
+			delete(s.acks, ticketID)
+			return value, true
+		}
+	}
+	return stagedAck{}, false
+}
+
+func (s *staging) stageCancel(ticketID string, value stagedCancel) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cancels[ticketID] = value
+}
+
+func (s *staging) takeCancel(ticketID string) stagedCancel {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v := s.cancels[ticketID]
+	delete(s.cancels, ticketID)
+	return v
+}
+
+// MergeLogic is the hand-written decision boundary of the generated actor. Every
+// mutation delegates the real bookkeeping to the pure domain package and then
+// maps the domain verdict onto the generated outcome enum, which is what makes
+// the TLA+ model and production share one semantics.
+type MergeLogic struct {
+	now  func() int64
+	held *staging
+}
+
+// NewMergeLogicWithClock returns logic with an injected clock so tests stay
+// deterministic.
+func NewMergeLogicWithClock(st *staging, now func() int64) *MergeLogic {
+	if st == nil {
+		st = newStaging()
+	}
+	if now == nil {
+		now = func() int64 { return time.Now().UnixNano() }
+	}
+	return &MergeLogic{now: now, held: st}
+}
+
+func (l *MergeLogic) clock() int64 {
+	if l == nil || l.now == nil {
+		return 0
+	}
+	return l.now()
 }

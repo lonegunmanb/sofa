@@ -72,6 +72,9 @@ type Options struct {
 	WorkerEventsTopic string
 }
 
+// Config is the runtime configuration specialised to this actor's states.
+type Config = actorrt.Config[RegistryCtrl, RegistryDomain]
+
 // NewProcessRegistryActor constructs the generated ProcessRegistryActor state
 // machine with the same defaults and optional boundary overrides the legacy
 // actor accepted.
