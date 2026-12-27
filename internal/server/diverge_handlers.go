@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -37,6 +38,10 @@ const (
 	planArchiveCacheCapacity = 64
 	// divergeCopyConcurrency bounds the blob fan-out of a self-contained clone.
 	divergeCopyConcurrency = 8
+	// divergeCommitTimeout bounds the detached commit phase (blob copy, branch anchoring, secret
+	// staging and StartRun) so a client disconnect can never abandon a half-started clone while a
+	// genuinely stuck backend still releases its resources.
+	divergeCommitTimeout = 5 * time.Minute
 )
 
 // BranchAnchorer is the narrow git boundary the diverge handler needs to materialize the branch
@@ -532,7 +537,15 @@ func (s *Server) DivergeNode(ctx context.Context, in DivergeInput) (*run.Diverge
 	}
 
 	sensitiveValues := append(sortedMapValues(body.Envs), sortedMapValues(body.Secrets)...)
-	clone, cloneErr := s.cloneDivergeRun(ctx, divergeCloneInput{
+	if err := ctx.Err(); err != nil {
+		return nil, &apiError{Status: http.StatusRequestTimeout, Payload: errorPayload("diverge request canceled before commit"), Cause: err}
+	}
+	// The request is now committed to creating the Run: detach from the caller's context so a
+	// client disconnect or HTTP timeout mid-flight cannot cancel blob copies, branch anchoring or
+	// StartRun and strand a RUNNING Run with undispatched nodes.
+	commitCtx, cancelCommit := context.WithTimeout(context.WithoutCancel(ctx), divergeCommitTimeout)
+	defer cancelCommit()
+	clone, cloneErr := s.cloneDivergeRun(commitCtx, divergeCloneInput{
 		source:       target.state,
 		newRunID:     newRunID,
 		namespace:    targetNS,

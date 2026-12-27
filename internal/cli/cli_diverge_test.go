@@ -1,4 +1,4 @@
-package cli_test
+package cli
 
 import (
 	"bytes"
@@ -8,9 +8,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/cli"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -98,7 +98,7 @@ func TestCLIDiverge_PrintHCLAndInlineOverride(t *testing.T) {
 	ts := httptest.NewServer(stub.handler(t))
 	defer ts.Close()
 
-	opts := cli.Options{
+	opts := Options{
 		LookupEnv: mapLookupEnv(map[string]string{
 			"SOFA_SERVER_ADDR":       ts.URL,
 			"SOFA_API_TOKEN":         "cli-token",
@@ -109,10 +109,10 @@ func TestCLIDiverge_PrintHCLAndInlineOverride(t *testing.T) {
 
 	// --- --print-hcl must be pure HCL on stdout ----------------------------------------------
 	var outBuf, errBuf bytes.Buffer
-	code := cli.Run(t.Context(), []string{
+	code := Run(t.Context(), []string{
 		"diverge", "run-1", "worker.impl", "--print-hcl",
 	}, strings.NewReader(""), &outBuf, &errBuf, opts)
-	require.Equal(t, cli.ExitSuccess, code, errBuf.String())
+	require.Equal(t, ExitSuccess, code, errBuf.String())
 	assert.Equal(t, cliDivergeHCL, outBuf.String(), "print-hcl must emit the HCL verbatim with one trailing newline")
 	assert.Empty(t, strings.TrimSpace(errBuf.String()), "print-hcl must not log anything")
 	assert.Equal(t, 1, stub.hclGets)
@@ -121,7 +121,7 @@ func TestCLIDiverge_PrintHCLAndInlineOverride(t *testing.T) {
 	// --- inline override + --from-head must POST the expected payload ------------------------
 	outBuf.Reset()
 	errBuf.Reset()
-	code = cli.Run(t.Context(), []string{
+	code = Run(t.Context(), []string{
 		"diverge", "run-1", "worker.impl",
 		"--from-head", "--replace",
 		"--hcl", `worker "impl" { model = "gpt-5" }`,
@@ -130,7 +130,7 @@ func TestCLIDiverge_PrintHCLAndInlineOverride(t *testing.T) {
 		"--secret-env", "API_TOKEN=SOFA_DIVERGE_TOKEN_SRC",
 		"-n", "prod",
 	}, strings.NewReader(""), &outBuf, &errBuf, opts)
-	require.Equal(t, cli.ExitSuccess, code, errBuf.String())
+	require.Equal(t, ExitSuccess, code, errBuf.String())
 	assert.Equal(t, 1, stub.posts)
 
 	var sent run.DivergeRunRequest
@@ -156,10 +156,10 @@ func TestCLIDiverge_PrintHCLAndInlineOverride(t *testing.T) {
 	// An unset --secret-env reference is a usage error, not a silent empty value.
 	outBuf.Reset()
 	errBuf.Reset()
-	code = cli.Run(t.Context(), []string{
+	code = Run(t.Context(), []string{
 		"diverge", "run-1", "worker.impl", "--secret-env", "NOT_SET_ANYWHERE",
 	}, strings.NewReader(""), &outBuf, &errBuf, opts)
-	assert.Equal(t, cli.ExitFailure, code)
+	assert.Equal(t, ExitFailure, code)
 	assert.Contains(t, errBuf.String(), "NOT_SET_ANYWHERE")
 
 	// 422 diagnostics must render with line:column.
@@ -184,15 +184,15 @@ func TestCLIDiverge_PrintHCLAndInlineOverride(t *testing.T) {
 
 	outBuf.Reset()
 	errBuf.Reset()
-	code = cli.Run(t.Context(), []string{
+	code = Run(t.Context(), []string{
 		"diverge", "run-1", "worker.impl", "--hcl", `terminate_tool_id = "x"`,
-	}, strings.NewReader(""), &outBuf, &errBuf, cli.Options{
+	}, strings.NewReader(""), &outBuf, &errBuf, Options{
 		LookupEnv: mapLookupEnv(map[string]string{
 			"SOFA_SERVER_ADDR": diagSrv.URL,
 			"SOFA_API_TOKEN":   "cli-token",
 		}),
 	})
-	assert.Equal(t, cli.ExitFailure, code)
+	assert.Equal(t, ExitFailure, code)
 	rendered := errBuf.String() + outBuf.String()
 	assert.Contains(t, rendered, "2:3", "diagnostics must render a line:column position")
 	assert.Contains(t, rendered, "terminate_tool_id is read-only")
@@ -210,7 +210,7 @@ func TestCLIDiverge_SecretEnvMalformedForms(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	opts := cli.Options{LookupEnv: mapLookupEnv(map[string]string{
+	opts := Options{LookupEnv: mapLookupEnv(map[string]string{
 		"SOFA_SERVER_ADDR": ts.URL,
 		"SOFA_API_TOKEN":   "cli-token",
 	})}
@@ -218,12 +218,43 @@ func TestCLIDiverge_SecretEnvMalformedForms(t *testing.T) {
 	for _, value := range []string{"=SOFA_API_TOKEN", "API_TOKEN="} {
 		t.Run(value, func(t *testing.T) {
 			var outBuf, errBuf bytes.Buffer
-			code := cli.Run(t.Context(), []string{
+			code := Run(t.Context(), []string{
 				"diverge", "run-1", "worker.impl", "--secret-env", value,
 			}, strings.NewReader(""), &outBuf, &errBuf, opts)
-			assert.Equal(t, cli.ExitUsage, code, "a malformed --secret-env value is flag misuse")
+			assert.Equal(t, ExitUsage, code, "a malformed --secret-env value is flag misuse")
 			assert.Contains(t, errBuf.String(), "--secret-env", "the error must name the flag")
 			assert.Zero(t, posts, "a malformed value must never reach the server")
 		})
 	}
+}
+
+// TestCLIDiverge_HTTPClientTimeoutAtLeastFiveMinutes pins the extended HTTP budget: remote Git
+// branch anchoring and self-contained cloning can outlive the 30s default over a proxy, so the
+// command must configure at least five minutes on its API client.
+func TestCLIDiverge_HTTPClientTimeoutAtLeastFiveMinutes(t *testing.T) {
+	stub := &divergeCLIStub{}
+	ts := httptest.NewServer(stub.handler(t))
+	defer ts.Close()
+
+	original := newDivergeAPIClient
+	t.Cleanup(func() { newDivergeAPIClient = original })
+	var gotTimeout time.Duration
+	newDivergeAPIClient = func(cf clientFlags, opts Options) (*apiClient, error) {
+		gotTimeout = cf.Timeout
+		return original(cf, opts)
+	}
+
+	var outBuf, errBuf bytes.Buffer
+	code := Run(t.Context(), []string{
+		"diverge", "run-1", "worker.impl", "--hcl", `model = "gpt-5"`,
+	}, strings.NewReader(""), &outBuf, &errBuf, Options{
+		LookupEnv: mapLookupEnv(map[string]string{
+			"SOFA_SERVER_ADDR": ts.URL,
+			"SOFA_API_TOKEN":   "cli-token",
+		}),
+	})
+	require.Equal(t, ExitSuccess, code, errBuf.String())
+	assert.GreaterOrEqual(t, gotTimeout, 5*time.Minute,
+		"sofa diverge must configure at least a five-minute HTTP client timeout")
+	assert.GreaterOrEqual(t, DivergeHTTPTimeout, 5*time.Minute)
 }
