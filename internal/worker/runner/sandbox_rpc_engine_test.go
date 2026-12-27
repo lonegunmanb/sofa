@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -22,6 +23,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/blob"
+	nibharness "github.com/lonegunmanb/sofa/nib/harness"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	"github.com/lonegunmanb/sofa/nib/model"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
@@ -30,19 +32,11 @@ import (
 	sb "github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 
-// Keep one switch for a test-author red run; the implementation removes this gate.
-var sandboxRPCImplementationPending = true
-
-func pendingSandboxRPC(t *testing.T) {
-	t.Helper()
-	if sandboxRPCImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
-}
-
 type rpcEngineCall struct {
-	method, id string
-	ctxErr     error
+	method, id  string
+	ctxErr      error
+	hasDeadline bool
+	deadline    time.Time
 }
 
 type recordingSandboxRPC struct {
@@ -71,7 +65,10 @@ func (s *recordingSandboxRPC) Capabilities() sb.SandboxCapabilities { return s.c
 // record is called with the mutex held. The error state is sampled during the RPC,
 // not after cleanup cancels its own context.
 func (s *recordingSandboxRPC) record(ctx context.Context, method, id string) error {
-	s.calls = append(s.calls, rpcEngineCall{method, id, ctx.Err()})
+	deadline, hasDeadline := ctx.Deadline()
+	s.calls = append(s.calls, rpcEngineCall{
+		method: method, id: id, ctxErr: ctx.Err(), hasDeadline: hasDeadline, deadline: deadline,
+	})
 	if s.fault != nil {
 		if err := s.fault(method); err != nil {
 			return err
@@ -194,8 +191,6 @@ func TestSandboxRPCEngineManagedMountsAndForwardedPorts(t *testing.T) {
 	engine := newSandboxRPCEngine(host, nil, true, sandboxRPCEngineOptions{NamedMountPaths: map[string]string{pathAlias: "cache"}})
 	require.Empty(t, host.calls)
 	handle, err := engine.StartManagedContainer(t.Context(), spec)
-	// PENDING_IMPL: Translate every mount source and backfill ports from StartContainer.
-	pendingSandboxRPC(t)
 	require.NoError(t, err)
 	requireRPCCalls(t, host, "sandbox:", "container:sandbox-1", "start:container-1")
 	require.Equal(t, "work-node", handle.ContainerName)
@@ -242,8 +237,6 @@ func TestSandboxRPCEngineManagedCreateOptions(t *testing.T) {
 			engine := newSandboxRPCEngine(host, nil, false, sandboxRPCEngineOptions{})
 			require.Empty(t, host.calls)
 			_, err := engine.StartManagedContainer(t.Context(), spec)
-			// PENDING_IMPL: Send managed runtime, network, driver and nesting to the host.
-			pendingSandboxRPC(t)
 			require.NoError(t, err)
 			requireRPCCalls(t, host, "sandbox:", "container:sandbox-1", "start:container-1")
 			req := host.sandboxes[0]
@@ -265,8 +258,6 @@ func TestSandboxRPCEngineManagedSocketMount(t *testing.T) {
 	spec.WorkingDir, spec.Entrypoint = "/workspace/sub", "/bin/ash"
 	engine := newSandboxRPCEngine(host, nil, false, sandboxRPCEngineOptions{})
 	_, err := engine.StartManagedContainer(t.Context(), spec)
-	// PENDING_IMPL: Mount the socket directory only on the UDS path.
-	pendingSandboxRPC(t)
 	require.NoError(t, err)
 	require.Len(t, host.containers, 1)
 	req := host.containers[0]
@@ -307,8 +298,6 @@ func testRPCMountPolicy(t *testing.T) {
 			engine := newSandboxRPCEngine(host, nil, false, opts)
 			require.DirExists(t, outside)
 			_, err := engine.StartManagedContainer(t.Context(), spec)
-			// PENDING_IMPL: An unauthorized source never reaches CreateContainer.
-			pendingSandboxRPC(t)
 			require.Error(t, err)
 			require.Empty(t, host.containers)
 			if len(host.sandboxes) != 0 {
@@ -342,8 +331,6 @@ func testRPCStartupRollback(t *testing.T) {
 			}
 			require.NoError(t, ctx.Err())
 			_, err := engine.StartManagedContainer(ctx, spec)
-			// PENDING_IMPL: Roll back only acquired handles, even when Start is canceled.
-			pendingSandboxRPC(t)
 			require.ErrorIs(t, err, context.Canceled)
 			require.ErrorIs(t, ctx.Err(), context.Canceled)
 			requireRPCCalls(t, host, tc.calls...)
@@ -377,8 +364,6 @@ func testRPCHostHandleIsolation(t *testing.T) {
 	}
 	wg.Wait()
 	_, startErr := engine.StartManagedContainer(t.Context(), managed)
-	// PENDING_IMPL: Both concurrent host entry points share one handle, distinct from the managed name.
-	pendingSandboxRPC(t)
 	require.NoError(t, startErr)
 	for _, err := range results {
 		require.NoError(t, err)
@@ -420,8 +405,6 @@ func TestSandboxRPCEngineHostExecStream(t *testing.T) {
 	rootResult, rootErr := engine.Exec(t.Context(), "", host.caps.ScratchDir, []string{"root"}, nil, nil)
 	_, outsideErr := engine.Exec(t.Context(), "", outside, []string{"not-dispatched"}, nil, nil)
 	closeErr := engine.Close(t.Context())
-	// PENDING_IMPL: Use relative work directories, preserve the two output streams, and close the logical host.
-	pendingSandboxRPC(t)
 	require.NoError(t, err)
 	require.NoError(t, rootErr)
 	require.Error(t, outsideErr)
@@ -456,8 +439,6 @@ func TestSandboxRPCEnginePlatformAndVolumes(t *testing.T) {
 			platform, detectErr := engine.DetectPlatform(t.Context())
 			createErr := engine.CreateVolume(t.Context(), cfg, "fixture")
 			removeErr := engine.RemoveVolume(t.Context(), cfg, "fixture")
-			// PENDING_IMPL: Detect from capabilities; volume lifecycle is a no-op.
-			pendingSandboxRPC(t)
 			require.NoError(t, detectErr)
 			require.NoError(t, createErr)
 			require.NoError(t, removeErr)
@@ -502,7 +483,8 @@ func TestSandboxRPCEngineRunCommandsLongLived(t *testing.T) {
 	managed := rpcManagedSpec(t, host)
 	bundle := rpcTestDir(t, host.caps.ScratchDir, "plan")
 	rpcTestDir(t, managed.HostWorkspaceDir, "sub")
-	require.NoError(t, os.WriteFile(filepath.Join(bundle, "check.sh"), []byte("exit 0"), 0o600))
+	rpcTestDir(t, bundle, "config")
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, "config", "check.sh"), []byte("exit 0"), 0o600))
 	var results []sandboxruntime.CommandRunResult
 	ga := &rpcWorktreeGit{}
 	host.onExec = func(_ context.Context, req sb.ExecStreamRequest, send func(sb.ExecStreamChunk) error) (sb.ExecStreamResult, error) {
@@ -519,14 +501,12 @@ func TestSandboxRPCEngineRunCommandsLongLived(t *testing.T) {
 	batch := sandboxruntime.CommandBatchSpec{Sandbox: managed.Sandbox, ContainerName: managed.ContainerName,
 		HostWorkspaceDir: managed.HostWorkspaceDir, BundleDir: bundle, ContainerBundleRoot: "/.sofa/bundle", Results: &results,
 		Commands: []sandboxruntime.CommandSpec{
-			{Name: "expected-nonzero", Timeout: "10s", Command: []string{"sh", "check.sh"}, WorkingDir: "sub", ExpectExitCode: 7, RequireCleanWorktree: true},
+			{Name: "expected-nonzero", Timeout: "10s", Command: []string{"sh", "config/check.sh"}, WorkingDir: "sub", ExpectExitCode: 7, RequireCleanWorktree: true},
 			{Name: "wrong-exit", Timeout: "10s", Command: []string{"wrong"}, ExpectExitCode: 3},
 			{Name: "must-not-run", Timeout: "10s", Command: []string{"later"}},
 		},
 	}
 	failure, err := engine.RunCommands(t.Context(), batch)
-	// PENDING_IMPL: Reuse the running container, skip Git, and append only the bounded passing output.
-	pendingSandboxRPC(t)
 	require.NoError(t, startErr)
 	require.NoError(t, err)
 	require.NotNil(t, failure)
@@ -537,7 +517,7 @@ func TestSandboxRPCEngineRunCommandsLongLived(t *testing.T) {
 	require.False(t, failure.TimedOut)
 	require.Empty(t, ga.calls)
 	requireRPCCalls(t, host, "sandbox:", "container:sandbox-1", "start:container-1", "exec:container-1", "exec:container-1")
-	require.Equal(t, []string{"sh", "/.sofa/bundle/check.sh"}, host.execs[0].Command)
+	require.Equal(t, []string{"sh", "/.sofa/bundle/config/check.sh"}, host.execs[0].Command)
 	require.Equal(t, "/workspace/sub", host.execs[0].WorkingDir)
 	require.Equal(t, []string{"wrong"}, host.execs[1].Command)
 	tail := "tail\n�"
@@ -566,7 +546,7 @@ func testRPCRunCommandsRestoresWorktree(t *testing.T, mode string) {
 		Sandbox: sandboxspec.SandboxConfig{Runtime: mode, Network: "host"}, HostWorkspaceDir: workspace,
 		BundleDir: rpcTestDir(t, scratch, "plan"), ImportsDir: rpcTestDir(t, scratch, "imports"), ArtifactsDir: rpcTestDir(t, scratch, "artifacts"),
 		ContainerRoot: "/.sofa", ContainerBundleRoot: "/.sofa/bundle", Results: &results,
-		Commands: []sandboxruntime.CommandSpec{{Name: "dirty", Timeout: "10s", Command: []string{"sh", "check.sh"}, WorkingDir: "sub", RequireCleanWorktree: true}},
+		Commands: []sandboxruntime.CommandSpec{{Name: "dirty", Timeout: "10s", Command: []string{"sh", "config/check.sh"}, WorkingDir: "sub", RequireCleanWorktree: true}},
 	}
 	extra := rpcTestDir(t, scratch, "extra")
 	if mode == "docker" {
@@ -576,7 +556,8 @@ func testRPCRunCommandsRestoresWorktree(t *testing.T, mode string) {
 			Mounts:           []sandboxspec.MountSpec{{Source: extra, Target: "/extra", ReadOnly: true}},
 		}
 	}
-	require.NoError(t, os.WriteFile(filepath.Join(batch.BundleDir, "check.sh"), []byte("exit 0"), 0o600))
+	rpcTestDir(t, batch.BundleDir, "config")
+	require.NoError(t, os.WriteFile(filepath.Join(batch.BundleDir, "config", "check.sh"), []byte("exit 0"), 0o600))
 	ga := &rpcWorktreeGit{}
 	host.onExec = func(_ context.Context, _ sb.ExecStreamRequest, _ func(sb.ExecStreamChunk) error) (sb.ExecStreamResult, error) {
 		ga.calls = append(ga.calls, "exec")
@@ -587,8 +568,6 @@ func testRPCRunCommandsRestoresWorktree(t *testing.T, mode string) {
 	}
 	engine := newSandboxRPCEngine(host, ga, false, sandboxRPCEngineOptions{})
 	failure, err := engine.RunCommands(t.Context(), batch)
-	// PENDING_IMPL: The zero exit still fails; both the pre-existing edit and new file are restored.
-	pendingSandboxRPC(t)
 	require.NoError(t, err)
 	require.NotNil(t, failure)
 	require.Equal(t, "dirty", failure.CommandName)
@@ -604,12 +583,12 @@ func testRPCRunCommandsRestoresWorktree(t *testing.T, mode string) {
 	require.Len(t, host.execs, 1)
 	if mode == "host" {
 		require.Equal(t, "workspace/sub", host.execs[0].WorkingDir)
-		require.Equal(t, []string{"sh", filepath.Join(batch.BundleDir, "check.sh")}, host.execs[0].Command)
+		require.Equal(t, []string{"sh", filepath.Join(batch.BundleDir, "config", "check.sh")}, host.execs[0].Command)
 		requireRPCCalls(t, host, "sandbox:", "container:sandbox-1", "start:container-1", "exec:container-1")
 		require.NoError(t, engine.Close(t.Context()))
 	} else {
 		require.Equal(t, "/workspace/sub", host.execs[0].WorkingDir)
-		require.Equal(t, []string{"sh", "/.sofa/bundle/check.sh"}, host.execs[0].Command)
+		require.Equal(t, []string{"sh", "/.sofa/bundle/config/check.sh"}, host.execs[0].Command)
 		requireRPCEphemeralMounts(t, host)
 	}
 }
@@ -621,7 +600,7 @@ func requireRPCEphemeralMounts(t *testing.T, host *recordingSandboxRPC) {
 	require.ElementsMatch(t, []sb.ContainerMount{
 		{HostSubpath: "workspace", ContainerPath: "/workspace"},
 		{HostSubpath: "workspace/.git", ContainerPath: "/workspace/.git", ReadOnly: true},
-		{HostSubpath: "plan", ContainerPath: "/.sofa/bundle"},
+		{HostSubpath: "plan", ContainerPath: "/.sofa/bundle", ReadOnly: true},
 		{HostSubpath: "imports", ContainerPath: "/.sofa/imports", ReadOnly: true},
 		{HostSubpath: "artifacts", ContainerPath: "/.sofa/artifacts", ReadOnly: true},
 		{HostSubpath: "extra", ContainerPath: "/extra", ReadOnly: true},
@@ -643,9 +622,15 @@ func TestSandboxRPCEngineRunCommandsTimeoutAndCancellation(t *testing.T) {
 			if parentCanceled {
 				timeout = "1h"
 			}
-			host.onExec = func(execCtx context.Context, _ sb.ExecStreamRequest, _ func(sb.ExecStreamChunk) error) (sb.ExecStreamResult, error) {
+			host.onExec = func(execCtx context.Context, _ sb.ExecStreamRequest, send func(sb.ExecStreamChunk) error) (sb.ExecStreamResult, error) {
 				if parentCanceled {
 					cancel()
+				}
+				if err := errors.Join(
+					send(sb.ExecStreamChunk{Stream: "stdout", Data: []byte("partial")}),
+					send(sb.ExecStreamChunk{Stream: "stderr", Data: []byte("diagnostic")}),
+				); err != nil {
+					return sb.ExecStreamResult{}, err
 				}
 				select {
 				case <-execCtx.Done():
@@ -660,8 +645,6 @@ func TestSandboxRPCEngineRunCommandsTimeoutAndCancellation(t *testing.T) {
 				Sandbox: spec.Sandbox, HostWorkspaceDir: spec.HostWorkspaceDir, Results: &results,
 				Commands: []sandboxruntime.CommandSpec{{Name: "limited", Command: []string{"fixture"}, Timeout: timeout}},
 			})
-			// PENDING_IMPL: Separate command timeout from task cancellation and clean up with a live context.
-			pendingSandboxRPC(t)
 			if parentCanceled {
 				require.ErrorIs(t, err, context.Canceled)
 				require.Nil(t, failure)
@@ -671,6 +654,8 @@ func TestSandboxRPCEngineRunCommandsTimeoutAndCancellation(t *testing.T) {
 				require.NotNil(t, failure)
 				require.Equal(t, "limited", failure.CommandName)
 				require.True(t, failure.TimedOut)
+				require.Equal(t, "partial", failure.Stdout)
+				require.Equal(t, "diagnostic", failure.Stderr)
 			}
 			require.Empty(t, results)
 			requireRPCCalls(t, host, "sandbox:", "container:sandbox-1", "start:container-1", "exec:container-1", "remove:container-1", "destroy:sandbox-1")
@@ -797,8 +782,6 @@ func TestSandboxRPCSofaMergeExecutorCutover(t *testing.T) {
 		require.FileExists(t, cliLog, "legacy merge path must reach the CLI canary")
 		require.Zero(t, ga.pushes)
 	}
-	// PENDING_IMPL: Run the external merge through sandbox RPC without invoking a local CLI.
-	pendingSandboxRPC(t)
 	require.NoError(t, executeErr)
 	require.Equal(t, model.TaskStatusSucceeded, outcome.Status)
 	require.Equal(t, 1, ga.pushes)
@@ -833,8 +816,6 @@ func TestSandboxRPCSofaMergeExecutorClosesHostSandbox(t *testing.T) {
 			require.Empty(t, host.calls)
 			outcome, executeErr := executor.Execute(t.Context(), task, rpcCutoverRuntime{host: host})
 			require.NotEmpty(t, ga.workspace, "must integrate the candidate before the gate: %v", executeErr)
-			// PENDING_IMPL: The merge executor closes its logical host handle on both gate outcomes.
-			pendingSandboxRPC(t)
 			require.NoError(t, executeErr)
 			require.Equal(t, tc.status, outcome.Status)
 			require.Equal(t, tc.pushes, ga.pushes)
@@ -945,12 +926,20 @@ func prepareRPCWorker(t *testing.T, e *SofaWorkerExecutor, rt rpcCutoverRuntime,
 	return bundle
 }
 
+func installRPCHarnessDispatcher(t *testing.T) {
+	t.Helper()
+	original := prepareNodeHarnessDir
+	prepareNodeHarnessDir = dispatchRPCPrepareNodeHarnessDir
+	t.Cleanup(func() { prepareNodeHarnessDir = original })
+}
+
 func rpcWorkerRef(address string) cty.Value {
 	return cty.ObjectVal(map[string]cty.Value{"address": cty.StringVal(address)})
 }
 
 func TestSandboxRPCSofaWorkerExecutorCutover(t *testing.T) {
 	host := newRecordingSandboxRPC(t)
+	installRPCHarnessDispatcher(t)
 	scratch := host.caps.ScratchDir
 	cliLog := rpcContainerCLICanary(t)
 	host.forwarded = map[uint32]uint32{19500: 42100}
@@ -971,7 +960,7 @@ func TestSandboxRPCSofaWorkerExecutorCutover(t *testing.T) {
 	require.NoError(t, err)
 	st, cleanup := prepareRPCWorkerEpoch(t, runner, bundle.request)
 	require.Empty(t, host.calls)
-	startErr := runner.prepareRunWorkspace(t.Context(), bundle.request, st, cleanup)
+	startErr := runner.prepareRunWorkspace(withRPCHarnessScratch(t.Context(), scratch), bundle.request, st, cleanup)
 	require.FileExists(t, filepath.Join(st.roots.sofaRORoot, "bundle", "config", "check.sh"))
 	if len(host.calls) == 0 {
 		require.ErrorContains(t, startErr, "start shared node container")
@@ -979,8 +968,6 @@ func TestSandboxRPCSofaWorkerExecutorCutover(t *testing.T) {
 			require.FileExists(t, cliLog, "legacy worker must reach the CLI canary: %v", startErr)
 		}
 	}
-	// PENDING_IMPL: Start the staged epoch through RPC and stream tools into its managed handle.
-	pendingSandboxRPC(t)
 	require.NoError(t, startErr)
 	require.NoFileExists(t, cliLog)
 	requireRPCCalls(t, host, "sandbox:", "container:sandbox-1", "start:container-1")
@@ -1146,8 +1133,6 @@ func TestSandboxRPCEngineExecBoundsCaptureWithoutTruncatingLiveOutput(t *testing
 	var liveStdout, liveStderr bytes.Buffer
 	require.Empty(t, host.calls)
 	result, err := engine.ExecStream(t.Context(), "", host.caps.ScratchDir, []string{"fixture"}, nil, nil, &liveStdout, &liveStderr)
-	// PENDING_IMPL: Capture is bounded per stream and does not affect the live writers.
-	pendingSandboxRPC(t)
 	require.NoError(t, err)
 	require.NoError(t, engine.Close(t.Context()))
 	require.Len(t, result.Stdout, capBytes)
@@ -1155,4 +1140,609 @@ func TestSandboxRPCEngineExecBoundsCaptureWithoutTruncatingLiveOutput(t *testing
 	require.True(t, bytes.Equal(data, liveStdout.Bytes()))
 	require.Equal(t, "diagnostic", result.Stderr)
 	require.Equal(t, result.Stderr, liveStderr.String())
+}
+
+type rpcTrackedFile struct {
+	content string
+	mode    os.FileMode
+}
+
+type rpcTrackedWorktreeGit struct {
+	base     map[string]rpcTrackedFile
+	calls    []string
+	reverted []string
+}
+
+func (g *rpcTrackedWorktreeGit) StatusPaths(_ context.Context, dir string) ([]corespec.ChangedPath, error) {
+	g.calls = append(g.calls, "status")
+	rels := make([]string, 0, len(g.base))
+	for rel := range g.base {
+		rels = append(rels, rel)
+	}
+	sort.Strings(rels)
+	var changed []corespec.ChangedPath
+	for _, rel := range rels {
+		head := g.base[rel]
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		info, err := os.Lstat(full)
+		if errors.Is(err, os.ErrNotExist) {
+			changed = append(changed, corespec.ChangedPath{Path: rel})
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		data, err := os.ReadFile(full)
+		if err != nil {
+			return nil, err
+		}
+		if string(data) != head.content || info.Mode().Perm() != head.mode {
+			changed = append(changed, corespec.ChangedPath{Path: rel})
+		}
+	}
+	return changed, nil
+}
+
+func (g *rpcTrackedWorktreeGit) RevertPaths(_ context.Context, dir string, paths []string) error {
+	g.calls = append(g.calls, "revert")
+	g.reverted = append(g.reverted, paths...)
+	for _, rel := range paths {
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		head, ok := g.base[rel]
+		if !ok {
+			_ = os.Remove(full)
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			return err
+		}
+		if err := os.WriteFile(full, []byte(head.content), head.mode); err != nil {
+			return err
+		}
+		if err := os.Chmod(full, head.mode); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type rpcScriptedWorktreeGit struct {
+	statuses [][]corespec.ChangedPath
+	calls    []string
+	reverted []string
+}
+
+func (g *rpcScriptedWorktreeGit) StatusPaths(context.Context, string) ([]corespec.ChangedPath, error) {
+	g.calls = append(g.calls, "status")
+	if len(g.statuses) == 0 {
+		return nil, nil
+	}
+	next := g.statuses[0]
+	g.statuses = g.statuses[1:]
+	return next, nil
+}
+
+func (g *rpcScriptedWorktreeGit) RevertPaths(_ context.Context, _ string, paths []string) error {
+	g.calls = append(g.calls, "revert")
+	g.reverted = append(g.reverted, paths...)
+	return nil
+}
+
+func TestSandboxRPCEngineRequireCleanWorktreeDelta(t *testing.T) {
+	cases := []struct {
+		name      string
+		mutate    func(string) error
+		wantDirty bool
+	}{
+		{name: "no-op", mutate: func(string) error { return nil }},
+		{name: "write-head-content", mutate: func(path string) error {
+			return os.WriteFile(path, []byte("base\n"), 0o640)
+		}, wantDirty: true},
+		{name: "mode-only", mutate: func(path string) error {
+			info, err := os.Stat(path)
+			if err != nil {
+				return err
+			}
+			mode := info.Mode().Perm()
+			if runtime.GOOS == "windows" {
+				if mode&0o200 != 0 {
+					return os.Chmod(path, 0o444)
+				}
+				return os.Chmod(path, 0o666)
+			}
+			return os.Chmod(path, 0o755)
+		}, wantDirty: true},
+	}
+	for _, mode := range []string{"host", "docker"} {
+		for _, tc := range cases {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				testRPCRunTrackedWorktreeDelta(t, mode, tc.mutate, tc.wantDirty)
+			})
+		}
+	}
+}
+
+func testRPCRunTrackedWorktreeDelta(t *testing.T, mode string, mutate func(string) error, wantDirty bool) {
+	t.Helper()
+	host := newRecordingSandboxRPC(t)
+	scratch := host.caps.ScratchDir
+	workspace := rpcTestDir(t, scratch, "workspace")
+	rpcTestDir(t, workspace, "sub")
+	rpcTestDir(t, workspace, ".git")
+	tracked := filepath.Join(workspace, "tracked.txt")
+	require.NoError(t, os.WriteFile(tracked, []byte("edit\n"), 0o640))
+	require.NoError(t, os.Chmod(tracked, 0o640))
+	before, err := os.Stat(tracked)
+	require.NoError(t, err)
+	baselinePerm := before.Mode().Perm()
+	ga := &rpcTrackedWorktreeGit{base: map[string]rpcTrackedFile{
+		"tracked.txt": {content: "base\n", mode: baselinePerm},
+	}}
+	batch := rpcWorktreeBatch(t, host, mode, workspace)
+	host.onExec = func(context.Context, sb.ExecStreamRequest, func(sb.ExecStreamChunk) error) (sb.ExecStreamResult, error) {
+		return sb.ExecStreamResult{}, mutate(tracked)
+	}
+	engine := newSandboxRPCEngine(host, ga, false, sandboxRPCEngineOptions{})
+	failure, err := engine.RunCommands(t.Context(), batch)
+	require.NoError(t, err)
+	if wantDirty {
+		require.NotNil(t, failure)
+		require.Equal(t, []string{"tracked.txt"}, failure.DirtyPaths)
+	} else {
+		require.Nil(t, failure)
+		after, statErr := os.Stat(tracked)
+		require.NoError(t, statErr)
+		require.True(t, after.ModTime().Equal(before.ModTime()), "no-op guard must not touch the file")
+	}
+	data, readErr := os.ReadFile(tracked)
+	require.NoError(t, readErr)
+	require.Equal(t, "edit\n", string(data))
+	info, statErr := os.Stat(tracked)
+	require.NoError(t, statErr)
+	require.Equal(t, baselinePerm, info.Mode().Perm())
+	require.Empty(t, ga.reverted)
+	if mode == "host" {
+		require.NoError(t, engine.Close(t.Context()))
+	}
+}
+
+func rpcWorktreeBatch(t *testing.T, host *recordingSandboxRPC, mode, workspace string) sandboxruntime.CommandBatchSpec {
+	t.Helper()
+	scratch := host.caps.ScratchDir
+	sandboxCfg := sandboxspec.SandboxConfig{Runtime: mode, Network: "host"}
+	if mode == "docker" {
+		sandboxCfg = sandboxspec.SandboxConfig{Runtime: "docker", Image: "alpine:3", Network: "bridge"}
+	}
+	return sandboxruntime.CommandBatchSpec{
+		Sandbox:          sandboxCfg,
+		HostWorkspaceDir: workspace,
+		BundleDir:        rpcTestDir(t, scratch, "plan"),
+		ImportsDir:       rpcTestDir(t, scratch, "imports"),
+		ArtifactsDir:     rpcTestDir(t, scratch, "artifacts"),
+		ContainerRoot:    "/.sofa",
+		Commands: []sandboxruntime.CommandSpec{{
+			Name: "guard", Timeout: "10s", Command: []string{"true"}, WorkingDir: "sub", RequireCleanWorktree: true,
+		}},
+	}
+}
+
+func TestSandboxRPCEngineRequireCleanWorktreeRenameCounterpart(t *testing.T) {
+	host := newRecordingSandboxRPC(t)
+	scratch := host.caps.ScratchDir
+	workspace := rpcTestDir(t, scratch, "workspace")
+	rpcTestDir(t, workspace, "sub")
+	rpcTestDir(t, workspace, ".git")
+	require.NoError(t, os.WriteFile(filepath.Join(workspace, "tracked.txt"), []byte("edit"), 0o600))
+	ga := &rpcScriptedWorktreeGit{statuses: [][]corespec.ChangedPath{
+		{{Path: "tracked.txt"}},
+		{{Path: "moved.txt", OldPath: "clean.txt"}},
+	}}
+	batch := rpcWorktreeBatch(t, host, "host", workspace)
+	engine := newSandboxRPCEngine(host, ga, false, sandboxRPCEngineOptions{})
+	failure, err := engine.RunCommands(t.Context(), batch)
+	require.NoError(t, err)
+	require.NotNil(t, failure)
+	require.Equal(t, []string{"clean.txt", "moved.txt"}, failure.DirtyPaths)
+	require.Equal(t, []string{"clean.txt", "moved.txt"}, ga.reverted)
+	require.NoError(t, engine.Close(t.Context()))
+}
+
+func TestSandboxRPCEngineRequireCleanWorktreeLiteralPath(t *testing.T) {
+	for _, mode := range []string{"host", "docker"} {
+		t.Run(mode+"/rewrite-spaced-file", func(t *testing.T) {
+			testRPCLiteralPathRewrite(t, mode)
+		})
+		t.Run(mode+"/restore-preexisting-spaced-edit", func(t *testing.T) {
+			testRPCLiteralPathRestorePreEdit(t, mode)
+		})
+	}
+}
+
+const (
+	rpcSpacedWorktreeRel  = " report.txt"
+	rpcSiblingWorktreeRel = "report.txt"
+)
+
+type rpcLiteralWorktreeFixture struct {
+	host      *recordingSandboxRPC
+	engine    *sandboxRPCEngine
+	git       *rpcTrackedWorktreeGit
+	workspace string
+	spaced    string
+	sibling   string
+}
+
+func newRPCLiteralWorktreeFixture(t *testing.T) rpcLiteralWorktreeFixture {
+	t.Helper()
+	host := newRecordingSandboxRPC(t)
+	workspace := rpcTestDir(t, host.caps.ScratchDir, "workspace")
+	rpcTestDir(t, workspace, "sub")
+	rpcTestDir(t, workspace, ".git")
+	spaced := filepath.Join(workspace, rpcSpacedWorktreeRel)
+	sibling := filepath.Join(workspace, rpcSiblingWorktreeRel)
+	require.NoError(t, os.WriteFile(spaced, []byte("base"), 0o600))
+	require.NoError(t, os.Chmod(spaced, 0o600))
+	require.NoError(t, os.WriteFile(sibling, []byte("sibling"), 0o600))
+	require.NoError(t, os.Chmod(sibling, 0o600))
+	gitAdapter := &rpcTrackedWorktreeGit{base: map[string]rpcTrackedFile{
+		rpcSpacedWorktreeRel:  {content: "base", mode: 0o600},
+		rpcSiblingWorktreeRel: {content: "sibling", mode: 0o600},
+	}}
+	engine := newSandboxRPCEngine(host, gitAdapter, false, sandboxRPCEngineOptions{})
+	t.Cleanup(func() { _ = engine.Close(context.Background()) })
+	return rpcLiteralWorktreeFixture{
+		host: host, engine: engine, git: gitAdapter, workspace: workspace, spaced: spaced, sibling: sibling,
+	}
+}
+
+func testRPCLiteralPathRewrite(t *testing.T, mode string) {
+	t.Helper()
+	fixture := newRPCLiteralWorktreeFixture(t)
+	fixture.host.onExec = func(context.Context, sb.ExecStreamRequest, func(sb.ExecStreamChunk) error) (sb.ExecStreamResult, error) {
+		return sb.ExecStreamResult{}, os.WriteFile(fixture.spaced, []byte("formatter output"), 0o600)
+	}
+	batch := rpcWorktreeBatch(t, fixture.host, mode, fixture.workspace)
+	failure, err := fixture.engine.RunCommands(t.Context(), batch)
+	require.NoError(t, err)
+	require.NotNil(t, failure)
+	require.Equal(t, []string{rpcSpacedWorktreeRel}, failure.DirtyPaths)
+	requireRPCFileContent(t, fixture.spaced, "base")
+	requireRPCFileContent(t, fixture.sibling, "sibling")
+	require.Equal(t, []string{rpcSpacedWorktreeRel}, fixture.git.reverted)
+}
+
+func testRPCLiteralPathRestorePreEdit(t *testing.T, mode string) {
+	t.Helper()
+	fixture := newRPCLiteralWorktreeFixture(t)
+	require.NoError(t, os.WriteFile(fixture.spaced, []byte("preexisting edit"), 0o600))
+	require.NoError(t, os.Chmod(fixture.spaced, 0o600))
+	fixture.host.onExec = func(context.Context, sb.ExecStreamRequest, func(sb.ExecStreamChunk) error) (sb.ExecStreamResult, error) {
+		return sb.ExecStreamResult{}, os.WriteFile(fixture.spaced, []byte("base"), 0o600)
+	}
+	batch := rpcWorktreeBatch(t, fixture.host, mode, fixture.workspace)
+	failure, err := fixture.engine.RunCommands(t.Context(), batch)
+	require.NoError(t, err)
+	require.NotNil(t, failure)
+	require.Equal(t, []string{rpcSpacedWorktreeRel}, failure.DirtyPaths)
+	requireRPCFileContent(t, fixture.spaced, "preexisting edit")
+	requireRPCFileContent(t, fixture.sibling, "sibling")
+	require.Empty(t, fixture.git.reverted)
+}
+
+func requireRPCFileContent(t *testing.T, fullPath, want string) {
+	t.Helper()
+	data, err := os.ReadFile(fullPath)
+	require.NoError(t, err)
+	require.Equal(t, want, string(data))
+}
+
+func TestRPCWorktreeRelPreservesLiteralPaths(t *testing.T) {
+	for _, raw := range []string{rpcSpacedWorktreeRel, "report.txt ", "dir /file ", " report.txt ", " "} {
+		rel, err := rpcWorktreeRel(raw)
+		require.NoError(t, err, "raw=%q", raw)
+		require.Equal(t, raw, rel, "raw=%q", raw)
+	}
+	rel, err := rpcWorktreeRel("dir/")
+	require.NoError(t, err)
+	require.Equal(t, "dir", rel)
+	if runtime.GOOS == "windows" {
+		_, err = rpcWorktreeRel(`dir\file`)
+		require.Error(t, err)
+	} else {
+		rel, err = rpcWorktreeRel(`dir\file`)
+		require.NoError(t, err)
+		require.Equal(t, `dir\file`, rel)
+	}
+	for _, raw := range []string{
+		"", "/abs", "C:/drive", "C:relative", "../escape", "a/../b", "./a",
+		"a//b", ".git", ".git/config", "sub/.git/x", "a/b//",
+	} {
+		_, err := rpcWorktreeRel(raw)
+		require.Error(t, err, "raw=%q", raw)
+	}
+}
+
+type rpcArgParityEnv struct {
+	host                                  *recordingSandboxRPC
+	workspace, bundle, imports, artifacts string
+}
+
+func newRPCArgParityEnv(t *testing.T) rpcArgParityEnv {
+	t.Helper()
+	host := newRecordingSandboxRPC(t)
+	scratch := host.caps.ScratchDir
+	workspace := rpcTestDir(t, scratch, "workspace")
+	rpcTestDir(t, workspace, ".git")
+	bundle := rpcTestDir(t, scratch, "plan")
+	rpcTestDir(t, bundle, "config")
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, "config", "check.sh"), []byte("exit 0\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, "ready"), []byte("ready\n"), 0o600))
+	imports := rpcTestDir(t, scratch, "imports")
+	require.NoError(t, os.WriteFile(filepath.Join(imports, "item.txt"), []byte("import\n"), 0o600))
+	artifacts := rpcTestDir(t, scratch, "artifacts")
+	require.NoError(t, os.WriteFile(filepath.Join(artifacts, "out.txt"), []byte("artifact\n"), 0o600))
+	return rpcArgParityEnv{host: host, workspace: workspace, bundle: bundle, imports: imports, artifacts: artifacts}
+}
+
+func TestSandboxRPCEngineRunCommandsArgParity(t *testing.T) {
+	t.Run("long-lived-dual-root", testRPCLongLivedArgParity)
+	t.Run("ephemeral-canonical", testRPCEphemeralArgParity)
+	t.Run("host", testRPCHostArgParity)
+}
+
+func testRPCLongLivedArgParity(t *testing.T) {
+	env := newRPCArgParityEnv(t)
+	managed := rpcManagedSpec(t, env.host)
+	managed.HostWorkspaceDir = env.workspace
+	engine := newSandboxRPCEngine(env.host, nil, false, sandboxRPCEngineOptions{})
+	_, err := engine.StartManagedContainer(t.Context(), managed)
+	require.NoError(t, err)
+	batch := sandboxruntime.CommandBatchSpec{
+		Sandbox: managed.Sandbox, ContainerName: managed.ContainerName,
+		HostWorkspaceDir: env.workspace, BundleDir: env.bundle, ImportsDir: env.imports, ArtifactsDir: env.artifacts,
+		ContainerRoot: "/.sofa", ContainerBundleRoot: sandboxruntime.ContainerROBundleDir,
+		Commands: []sandboxruntime.CommandSpec{{Name: "args", Timeout: "10s", Command: []string{
+			"sh", "config/check.sh", "ready", "/.sofa/imports/item.txt", "/.sofa/artifacts/out.txt",
+		}}},
+	}
+	_, err = engine.RunCommands(t.Context(), batch)
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		"sh", "/.sofa/ro/bundle/config/check.sh", "ready", "/.sofa/ro/imports/item.txt", "/.sofa/rw/artifacts/out.txt",
+	}, env.host.execs[0].Command)
+}
+
+func testRPCEphemeralArgParity(t *testing.T) {
+	env := newRPCArgParityEnv(t)
+	engine := newSandboxRPCEngine(env.host, nil, false, sandboxRPCEngineOptions{})
+	_, err := engine.RunCommands(t.Context(), sandboxruntime.CommandBatchSpec{
+		Sandbox:          sandboxspec.SandboxConfig{Runtime: "docker", Image: "alpine:3", Network: "bridge"},
+		HostWorkspaceDir: env.workspace, BundleDir: env.bundle, ImportsDir: env.imports, ArtifactsDir: env.artifacts,
+		ContainerRoot: "/.sofa",
+		Commands: []sandboxruntime.CommandSpec{{Name: "args", Timeout: "10s", Command: []string{
+			"sh", "config/check.sh", "ready", "/.sofa/ro/imports/item.txt", "/.sofa/rw/artifacts/out.txt",
+		}}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		"sh", "/.sofa/bundle/config/check.sh", "ready", "/.sofa/imports/item.txt", "/.sofa/artifacts/out.txt",
+	}, env.host.execs[0].Command)
+}
+
+func testRPCHostArgParity(t *testing.T) {
+	env := newRPCArgParityEnv(t)
+	engine := newSandboxRPCEngine(env.host, nil, false, sandboxRPCEngineOptions{})
+	_, err := engine.RunCommands(t.Context(), sandboxruntime.CommandBatchSpec{
+		Sandbox:          sandboxspec.SandboxConfig{Runtime: "host", Network: "host"},
+		HostWorkspaceDir: env.workspace, BundleDir: env.bundle, ImportsDir: env.imports, ArtifactsDir: env.artifacts,
+		ContainerRoot: "/.sofa",
+		Commands: []sandboxruntime.CommandSpec{{Name: "args", Timeout: "10s", Command: []string{
+			"sh", "config/check.sh", "ready", "/.sofa/imports/item.txt", "/.sofa/artifacts/out.txt",
+		}}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		"sh", filepath.Join(env.bundle, "config", "check.sh"), "ready",
+		filepath.Join(env.imports, "item.txt"), filepath.Join(env.artifacts, "out.txt"),
+	}, env.host.execs[0].Command)
+	require.NoError(t, engine.Close(t.Context()))
+}
+
+func TestSandboxRPCEngineScratchRelativeWorkDir(t *testing.T) {
+	host := newRecordingSandboxRPC(t)
+	scratch := host.caps.ScratchDir
+	workspace := rpcTestDir(t, scratch, "workspace")
+	rpcTestDir(t, workspace, "sub")
+	subAbs, err := sandboxruntime.ResolveHostWorkingDir(workspace, "sub")
+	require.NoError(t, err)
+	engine := newSandboxRPCEngine(host, nil, false, sandboxRPCEngineOptions{})
+	_, err = engine.ExecStream(t.Context(), "", subAbs, []string{"fixture"}, nil, nil, nil, nil)
+	require.NoError(t, err)
+	_, err = engine.Exec(t.Context(), "", scratch, []string{"root"}, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, "workspace/sub", host.execs[0].WorkingDir)
+	require.Equal(t, ".", host.execs[1].WorkingDir)
+	sibling := rpcTestDir(t, filepath.Dir(scratch), "sibling")
+	_, err = engine.Exec(t.Context(), "", sibling, []string{"no"}, nil, nil)
+	require.Error(t, err)
+	_, err = engine.Exec(t.Context(), "", "C:relative", []string{"no"}, nil, nil)
+	require.Error(t, err)
+	if runtime.GOOS == "windows" {
+		other := "D:" + string(filepath.Separator) + "other"
+		if strings.HasPrefix(strings.ToUpper(scratch), "D:") {
+			other = "E:" + string(filepath.Separator) + "other"
+		}
+		_, err = engine.Exec(t.Context(), "", other, []string{"no"}, nil, nil)
+		require.Error(t, err)
+	}
+	require.Len(t, host.execs, 2)
+	require.NoError(t, engine.Close(t.Context()))
+}
+
+func rpcMountByTarget(t *testing.T, mounts []sb.ContainerMount, target string) sb.ContainerMount {
+	t.Helper()
+	for _, mount := range mounts {
+		if mount.ContainerPath == target {
+			return mount
+		}
+	}
+	require.FailNowf(t, "missing mount", "target %q", target)
+	return sb.ContainerMount{}
+}
+
+func TestSandboxRPCEngineEphemeralMountIsolation(t *testing.T) {
+	host := newRecordingSandboxRPC(t)
+	scratch := host.caps.ScratchDir
+	workspace := rpcTestDir(t, scratch, "workspace")
+	rpcTestDir(t, workspace, ".git")
+	bundle := rpcTestDir(t, scratch, "bundle")
+	imports := rpcTestDir(t, scratch, "imports")
+	artifacts := rpcTestDir(t, scratch, "artifacts")
+	engine := newSandboxRPCEngine(host, nil, false, sandboxRPCEngineOptions{})
+	_, err := engine.RunCommands(t.Context(), sandboxruntime.CommandBatchSpec{
+		Sandbox:          sandboxspec.SandboxConfig{Runtime: "docker", Image: "alpine:3", Network: "bridge"},
+		HostWorkspaceDir: workspace, BundleDir: bundle, ImportsDir: imports, ArtifactsDir: artifacts,
+		ContainerRoot: "/.sofa", ContainerBundleRoot: "/.sofa/plan-bundle",
+		Commands: []sandboxruntime.CommandSpec{{Name: "mounts", Timeout: "10s", Command: []string{"true"}}},
+	})
+	require.NoError(t, err)
+	mounts := host.containers[0].Mounts
+	require.Equal(t, sb.ContainerMount{
+		HostSubpath: "bundle", ContainerPath: "/.sofa/plan-bundle", ReadOnly: true,
+	}, rpcMountByTarget(t, mounts, "/.sofa/plan-bundle"))
+	require.True(t, rpcMountByTarget(t, mounts, "/.sofa/imports").ReadOnly)
+	require.True(t, rpcMountByTarget(t, mounts, "/.sofa/artifacts").ReadOnly)
+	require.False(t, rpcMountByTarget(t, mounts, "/workspace").ReadOnly)
+}
+
+func TestSandboxRPCEngineCleanupDeadlines(t *testing.T) {
+	t.Run("managed-stop-retains-live-deadline", testRPCManagedStopDeadline)
+	t.Run("rollback-after-canceled-start", testRPCRollbackCleanupDeadline)
+	t.Run("close-gets-detached-deadline", testRPCCloseDeadline)
+}
+
+func testRPCManagedStopDeadline(t *testing.T) {
+	host := newRecordingSandboxRPC(t)
+	engine := newSandboxRPCEngine(host, nil, false, sandboxRPCEngineOptions{})
+	spec := rpcManagedSpec(t, host)
+	_, err := engine.StartManagedContainer(t.Context(), spec)
+	require.NoError(t, err)
+	start := len(host.calls)
+	stopCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	stopDeadline, ok := stopCtx.Deadline()
+	require.True(t, ok)
+	require.NoError(t, engine.StopManagedContainer(stopCtx, spec.ContainerName))
+	calls := host.calls[start:]
+	require.Len(t, calls, 2)
+	require.Equal(t, "remove", calls[0].method)
+	require.Equal(t, "destroy", calls[1].method)
+	for _, call := range calls {
+		require.NoError(t, call.ctxErr)
+		require.True(t, call.hasDeadline)
+		require.WithinDuration(t, stopDeadline, call.deadline, time.Millisecond)
+	}
+}
+
+func testRPCRollbackCleanupDeadline(t *testing.T) {
+	host := newRecordingSandboxRPC(t)
+	spec := rpcManagedSpec(t, host)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	host.fault = func(method string) error {
+		switch method {
+		case "start":
+			cancel()
+			return context.Canceled
+		case "remove":
+			return errors.New("simulated remove failure")
+		default:
+			return nil
+		}
+	}
+	engine := newSandboxRPCEngine(host, nil, false, sandboxRPCEngineOptions{})
+	_, err := engine.StartManagedContainer(ctx, spec)
+	require.ErrorIs(t, err, context.Canceled)
+	methods := make([]string, len(host.calls))
+	for i, call := range host.calls {
+		methods[i] = call.method
+	}
+	require.Equal(t, []string{"sandbox", "container", "start", "remove", "destroy"}, methods)
+	now := time.Now()
+	for _, call := range host.calls[3:] {
+		require.NoError(t, call.ctxErr)
+		require.True(t, call.hasDeadline)
+		require.True(t, call.deadline.After(now))
+		require.WithinDuration(t, now.Add(rpcCleanupTimeout), call.deadline, 2*time.Second)
+	}
+}
+
+func testRPCCloseDeadline(t *testing.T) {
+	host := newRecordingSandboxRPC(t)
+	engine := newSandboxRPCEngine(host, nil, false, sandboxRPCEngineOptions{})
+	_, err := engine.Exec(t.Context(), "", host.caps.ScratchDir, []string{"fixture"}, nil, nil)
+	require.NoError(t, err)
+	start := len(host.calls)
+	require.NoError(t, engine.Close(context.Background()))
+	calls := host.calls[start:]
+	require.Len(t, calls, 2)
+	require.Equal(t, "remove", calls[0].method)
+	require.Equal(t, "destroy", calls[1].method)
+	for _, call := range calls {
+		require.NoError(t, call.ctxErr)
+		require.True(t, call.hasDeadline)
+	}
+}
+
+func writeRPCCachedReleaseHarness(t *testing.T, cacheRoot string) nibharness.PluginLockFile {
+	t.Helper()
+	const sum = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	cacheDir := filepath.Join(cacheRoot, "github.com", "acme", "fixture", "1.2.3", "linux_amd64")
+	rpcTestDir(t, cacheDir)
+	binary := filepath.Join(cacheDir, "sofa-harness-fixture")
+	require.NoError(t, os.WriteFile(binary, []byte("cached release fixture"), 0o700))
+	require.NoError(t, os.Chmod(binary, 0o700))
+	marker := filepath.Join(cacheDir, ".verified.sha256")
+	require.NoError(t, os.WriteFile(marker, []byte(sum+"\n"), 0o600))
+	require.NoError(t, os.Chmod(marker, 0o600))
+	return nibharness.PluginLockFile{
+		FormatVersion: nibharness.LockFormatVersion,
+		Plugins: []nibharness.PluginLockEntry{{
+			Name: "fixture", Source: "github.com/acme/fixture", Version: "1.2.3",
+			VerifiedSignature: "none",
+			Assets: map[string]nibharness.PluginAsset{
+				"linux_amd64": {Filename: "sofa-harness-fixture_linux_amd64.zip", SHA256: sum},
+			},
+		}},
+	}
+}
+
+func TestSandboxRPCSofaWorkerExecutorStagesCachedReleaseHarness(t *testing.T) {
+	host := newRecordingSandboxRPC(t)
+	installRPCHarnessDispatcher(t)
+	externalCache := t.TempDir()
+	lockFile := writeRPCCachedReleaseHarness(t, externalCache)
+	bundle := prepareRPCWorker(t, &SofaWorkerExecutor{}, rpcCutoverRuntime{host: host}, SofaWorkerTaskPayload{
+		RepoURL: "https://repo.example.invalid", BasedSource: "main", SystemPrompt: "fixture prompt",
+		Worker:    workerspec.Config{Sandbox: rpcWorkerRef("sandbox.rpc"), Harness: rpcWorkerRef("harness.fixture")},
+		Sandboxes: map[string]sandboxspec.SandboxConfig{"sandbox.rpc": {Runtime: "docker", Network: "bridge", Image: "alpine:3"}},
+		Harnesses: map[string]harnessspec.HarnessConfig{"harness.fixture": {
+			Name: "fixture", Source: "github.com/acme/fixture", Version: "1.2.3", Signature: harnessspec.SignatureModeNone,
+		}},
+		TargetPlatform: &harnessinstaller.Platform{OS: "linux", Arch: "amd64"},
+		PluginResolve:  SofaPluginResolvePayload{CacheRoot: externalCache, LockFile: lockFile},
+	})
+	require.Equal(t, externalCache, bundle.request.PluginResolveOpts.CacheRoot)
+	runner, err := NewWorkerRunner(bundle.deps)
+	require.NoError(t, err)
+	st, cleanup := prepareRPCWorkerEpoch(t, runner, bundle.request)
+	startErr := runner.prepareRunWorkspace(withRPCHarnessScratch(t.Context(), host.caps.ScratchDir), bundle.request, st, cleanup)
+	require.NoError(t, startErr)
+	mount := rpcMountByTarget(t, host.containers[0].Mounts, "/.sofa/harness/h0")
+	source := filepath.Join(host.caps.ScratchDir, filepath.FromSlash(mount.HostSubpath))
+	requireRPCUnderScratch(t, host.caps.ScratchDir, source)
+	require.True(t, mount.ReadOnly)
+	data, err := os.ReadFile(filepath.Join(source, "sofa-harness-fixture"))
+	require.NoError(t, err)
+	require.Equal(t, "cached release fixture", string(data))
 }
