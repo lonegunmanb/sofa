@@ -19,10 +19,6 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// Remove this test gate when the journal backends are implemented. Keep it a
-// variable so static analysis can check the assertions behind each pending skip.
-var journalStoreImplementationPending = true
-
 // TestEventJournalAdversarial covers the five probes across the real store entrypoints.
 // Probe 1: Memory subscription saturation and close; File append after replacement.
 // Probe 2: EventID release after eviction and Dapr payload quota.
@@ -138,10 +134,6 @@ func testJournalGapBoundaries(t *testing.T) {
 				now = now.Add(2 * time.Hour)
 			}
 			page := ring.listAfter(EventJournalQuery{Filter: client.EventFilter{AfterCursor: tc.after}})
-			// PENDING_IMPL: reads must prune expired seeds and report the exact watermarks.
-			if journalStoreImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			for i, seed := range seeds {
 				requireJournalInsert(t, seed, uint64(i+1), fmt.Sprintf("seed-%d", i+1))
 			}
@@ -155,10 +147,6 @@ func testJournalRestore(t *testing.T) {
 	persisted := journalNumberedEvent("restored", 7)
 	ring.restore(persisted)
 	page := ring.listAfter(EventJournalQuery{})
-	// PENDING_IMPL: restoration preserves cursors and rebuilds the dedup index.
-	if journalStoreImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	requireJournalPage(t, page, 7, 7, false, 7)
 	require.Equal(t, persisted, page.Events[0])
 	ev, inserted, err := ring.append(journalTestEvent("restored"))
@@ -175,10 +163,6 @@ func testJournalAppendContract(t *testing.T) {
 	ev.Type, ev.Namespace = " task.status_changed ", " ops "
 	ev.Timestamp = now.Add(-2 * time.Hour)
 	first := journalAppend(t.Context(), store, ev)
-	// PENDING_IMPL: normalize the append and deduplicate before pruning.
-	if journalStoreImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	requireJournalInsert(t, first, 1, "same")
 	require.Equal(t, "task.status_changed", first.event.Type)
 	require.Equal(t, "ops", first.event.Namespace)
@@ -222,10 +206,6 @@ func testJournalFilters(t *testing.T) {
 			return ev.EventID == "visible" || ev.EventID == "wrong-filter"
 		}}
 		page, err := store.ListAfter(t.Context(), query)
-		// PENDING_IMPL: both filters apply before counting and empty pages advance.
-		if journalStoreImplementationPending {
-			t.Skip("pending implementation in next worker")
-		}
 		for i, seed := range seeds {
 			requireJournalInsert(t, seed, uint64(i+1), rows[i].EventID)
 		}
@@ -262,10 +242,6 @@ func testJournalFilterDimensions(t *testing.T, match client.JournalEvent) {
 			rejected := journalAppend(t.Context(), store, nonmatch)
 			accepted := journalAppend(t.Context(), store, match)
 			page, err := store.ListAfter(t.Context(), EventJournalQuery{Filter: filter})
-			// PENDING_IMPL: changing only this dimension must exclude the row.
-			if journalStoreImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			requireJournalInsert(t, rejected, 1, nonmatch.EventID)
 			requireJournalInsert(t, accepted, 2, match.EventID)
 			require.NoError(t, err)
@@ -284,10 +260,6 @@ func testJournalPageLimits(t *testing.T) {
 	}
 	defaults, defaultErr := store.ListAfter(t.Context(), EventJournalQuery{})
 	capped, cappedErr := store.ListAfter(t.Context(), EventJournalQuery{Filter: client.EventFilter{Limit: 501}})
-	// PENDING_IMPL: 501 retained rows must exercise both page limits and continuation.
-	if journalStoreImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	for i, seed := range seeds {
 		requireJournalInsert(t, seed, uint64(i+1), fmt.Sprintf("seed-%d", i+1))
 	}
@@ -368,10 +340,6 @@ func testMemoryJournalSubscription(t *testing.T) {
 	a, unsubscribeA := store.Subscribe()
 	b, _ := store.Subscribe()
 	first := journalBoundedAppend(t, store, journalTestEvent("first"))
-	// PENDING_IMPL: verify two live wakes, unread saturation and teardown.
-	if journalStoreImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	requireJournalInsert(t, first, 1, "first")
 	requireJournalWake(t, a)
 	requireJournalWake(t, b)
@@ -446,10 +414,6 @@ func testFileJournalRestart(t *testing.T) {
 	store := journalOpenFile(t, path, cfg)
 	wake, _ := store.Subscribe()
 	one := journalAppend(t.Context(), store, journalTestEvent("one"))
-	// PENDING_IMPL: verify committed JSONL bytes, lifecycle and retained cursors.
-	if journalStoreImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	requireJournalInsert(t, one, 1, "one")
 	two := journalAppend(t.Context(), store, journalTestEvent("two"))
 	requireJournalInsert(t, two, 2, "two")
@@ -521,10 +485,6 @@ func testFileJournalCompaction(t *testing.T) {
 		return os.Rename(from, to)
 	}
 	below := journalAppend(t.Context(), store, journalTestEvent("below"))
-	// PENDING_IMPL: observe each replacement attempt and the live post-replace append.
-	if journalStoreImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	requireJournalInsert(t, below, 1000, "below")
 	require.Zero(t, attempts)
 	require.Equal(t, 999, store.droppedLines)
@@ -594,10 +554,6 @@ func testFileJournalTornTail(t *testing.T, good, tail []byte) {
 	if recovered != nil {
 		t.Cleanup(func() { require.NoError(t, recovered.Close()) })
 	}
-	// PENDING_IMPL: trim exactly to the prior newline, then resume durable appends.
-	if journalStoreImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	require.NoError(t, err)
 	require.NotNil(t, recovered)
 	require.Equal(t, good, journalReadFile(t, path))
@@ -620,10 +576,6 @@ func testFileJournalRejectedFile(t *testing.T, fixture []byte) {
 	store, err := NewFileEventJournalStore(path, journalTestConfig())
 	if store != nil {
 		t.Cleanup(func() { require.NoError(t, store.Close()) })
-	}
-	// PENDING_IMPL: reject a terminated bad record and preserve the original bytes.
-	if journalStoreImplementationPending {
-		t.Skip("pending implementation in next worker")
 	}
 	require.Error(t, err)
 	require.Equal(t, fixture, journalReadFile(t, path))
@@ -728,10 +680,6 @@ func testDaprJournalProvider(t *testing.T) {
 	fake := &journalStateFake{state: &journalVersionedState{}}
 	ready = &journalSDKSpy{state: fake}
 	first := journalAppend(t.Context(), store, journalTestEvent("first"))
-	// PENDING_IMPL: resolve on demand and distinguish absent ETag from an empty tag object.
-	if journalStoreImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	require.Positive(t, calls)
 	requireJournalInsert(t, first, 1, "first")
 	require.Equal(t, []string{""}, fake.reads)
@@ -784,10 +732,6 @@ func testDaprJournalRetryBudget(t *testing.T) {
 				}
 			}
 			outcome := journalAppend(ctx, store, journalTestEvent("retry"))
-			// PENDING_IMPL: force stale writes against existing state and count the exact retry budget.
-			if journalStoreImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			requireJournalInsert(t, seed, 1, "existing")
 			require.Len(t, competingAppends, tc.conflicts)
 			for i, appendResult := range competingAppends {
@@ -844,10 +788,6 @@ func testDaprJournalInterleaving(t *testing.T) {
 				won = journalAppend(t.Context(), winner, journalTestEvent("winner"))
 			}
 			got := journalAppend(t.Context(), first, journalTestEvent(tc.id))
-			// PENDING_IMPL: interleave real store writes and check the persisted rows from a fresh replica.
-			if journalStoreImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			requireJournalInsert(t, seed, 1, "existing")
 			requireJournalInsert(t, won, 2, "winner")
 			require.Equal(t, 1, firstFake.conflicts)
@@ -886,10 +826,6 @@ func testDaprJournalVisibility(t *testing.T) {
 	first, firstErr := reader.ListAfter(t.Context(), EventJournalQuery{})
 	getsAfterFirst, decodesAfterFirst := len(readerFake.reads), decodes
 	second, secondErr := reader.ListAfter(t.Context(), EventJournalQuery{})
-	// PENDING_IMPL: GetState on every list, decode only when the snapshot version changes.
-	if journalStoreImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	requireJournalInsert(t, local, 1, "local")
 	require.NotEmpty(t, initialTag)
 	require.NoError(t, firstErr)
@@ -937,10 +873,6 @@ func testDaprJournalDefaultPayloadLimit(t *testing.T) {
 	require.Greater(t, len(large.Payload), 3<<20)
 	require.True(t, json.Valid(large.Payload))
 	empty := journalBoundedAppend(t, store, large)
-	// PENDING_IMPL: reject an oversized singleton without saving or consuming a cursor.
-	if journalStoreImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	require.ErrorIs(t, empty.err, ErrEventPayloadTooLarge)
 	require.False(t, empty.inserted)
 	require.Empty(t, fake.writes)
@@ -969,10 +901,6 @@ func testDaprJournalPayloadPruning(t *testing.T) {
 	old.Payload, newEvent.Payload = journalStringPayload(640), journalStringPayload(640)
 	require.Greater(t, len(old.Payload)+len(newEvent.Payload), cfg.MaxPayloadBytes)
 	first := journalBoundedAppend(t, store, old)
-	// PENDING_IMPL: each event fits alone, so only the older row should be evicted.
-	if journalStoreImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	requireJournalInsert(t, first, 1, "old")
 	require.Len(t, fake.writes, 1)
 	require.LessOrEqual(t, len(state.item.Value), cfg.MaxPayloadBytes)
@@ -986,4 +914,358 @@ func testDaprJournalPayloadPruning(t *testing.T) {
 	requireJournalRecord(t, page.Events[0], 2, "new")
 	require.Equal(t, newEvent.Payload, page.Events[0].Payload)
 	require.NoError(t, store.Close())
+}
+
+func TestEventJournalRegressionFileRestartRetention(t *testing.T) {
+	t.Run("reaccepted event id", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "events.jsonl")
+		cfg := journalTestConfig()
+		cfg.MaxEvents = 1
+		store := journalOpenFile(t, path, cfg)
+		for i, id := range []string{"A", "B", "A"} {
+			requireJournalInsert(t, journalAppend(t.Context(), store, journalTestEvent(id)), uint64(i+1), id)
+		}
+		expected := journalList(t, store, EventJournalQuery{}).Events[0]
+		require.Equal(t, uint64(3), expected.Cursor)
+		require.NoError(t, store.Close())
+		reopened := journalOpenFile(t, path, cfg)
+		requireJournalPage(t, journalList(t, reopened, EventJournalQuery{}), 3, 3, false, 3)
+		requireJournalReplay(t, journalAppend(t.Context(), reopened, journalTestEvent("A")), expected)
+	})
+	t.Run("no resurrection and monotonic gap", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "events.jsonl")
+		now := journalTestNow()
+		cfg := EventJournalConfig{MaxEvents: 2, MaxAge: time.Hour, Clock: func() time.Time { return now }}
+		store := journalOpenFile(t, path, cfg)
+		delayed := journalTestEvent("B")
+		delayed.Timestamp = now.Add(-30 * time.Minute)
+		for i, ev := range []client.JournalEvent{journalTestEvent("A"), delayed, journalTestEvent("C")} {
+			requireJournalInsert(t, journalAppend(t.Context(), store, ev), uint64(i+1), ev.EventID)
+		}
+		now = now.Add(45 * time.Minute)
+		query := EventJournalQuery{Filter: client.EventFilter{AfterCursor: 1}}
+		requireJournalPage(t, journalList(t, store, query), 3, 3, true, 3)
+		require.NoError(t, store.Close())
+		reopened := journalOpenFile(t, path, cfg)
+		requireJournalPage(t, journalList(t, reopened, query), 3, 3, true, 3)
+		requireJournalPage(t, journalList(t, reopened, EventJournalQuery{}), 3, 3, false, 3)
+	})
+}
+
+func TestEventJournalRegressionFileFailedAppendAtomicity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	cfg := journalTestConfig()
+	cfg.MaxEvents = 1
+	store := journalOpenFile(t, path, cfg)
+	wake, _ := store.Subscribe()
+	requireJournalInsert(t, journalAppend(t.Context(), store, journalTestEvent("A")), 1, "A")
+	drainJournalWakeups(wake)
+	invalid := journalTestEvent("B")
+	invalid.Payload = json.RawMessage(`{`)
+	failed := journalAppend(t.Context(), store, invalid)
+	require.Error(t, failed.err)
+	require.False(t, failed.inserted)
+	requireJournalPage(t, journalList(t, store, EventJournalQuery{}), 1, 1, false, 1)
+	requireNoJournalWake(t, wake)
+	before := journalReadFile(t, path)
+	store.writeRecord = func(file *os.File, line []byte) (int, error) {
+		written, err := file.Write(line[:len(line)/2])
+		if err != nil {
+			return written, err
+		}
+		return written, fmt.Errorf("injected partial write")
+	}
+	partial := journalAppend(t.Context(), store, journalTestEvent("B"))
+	require.Error(t, partial.err)
+	require.False(t, partial.inserted)
+	store.writeRecord = nil
+	require.Equal(t, before, journalReadFile(t, path))
+	requireJournalPage(t, journalList(t, store, EventJournalQuery{}), 1, 1, false, 1)
+	requireNoJournalWake(t, wake)
+	requireJournalInsert(t, journalAppend(t.Context(), store, journalTestEvent("B")), 2, "B")
+	requireJournalWake(t, wake)
+	require.NoError(t, store.Close())
+	reopened := journalOpenFile(t, path, cfg)
+	requireJournalPage(t, journalList(t, reopened, EventJournalQuery{}), 2, 2, false, 2)
+}
+
+func requireNoJournalWake(t *testing.T, wake <-chan struct{}) {
+	t.Helper()
+	select {
+	case _, open := <-wake:
+		require.False(t, open, "unexpected subscription close")
+		t.Fatal("unexpected subscription wakeup")
+	default:
+	}
+}
+
+func journalSizedEvent(t *testing.T, id string, lineBytes int) (client.JournalEvent, []byte) {
+	t.Helper()
+	ev := journalTestEvent(id)
+	ev.Payload = json.RawMessage(`""`)
+	base := journalEventLine(t, ev)
+	require.GreaterOrEqual(t, lineBytes, len(base))
+	ev.Payload = journalStringPayload(lineBytes - len(base))
+	line := journalEventLine(t, ev)
+	require.Len(t, line, lineBytes)
+	return ev, line
+}
+
+func TestEventJournalRegressionFileRecordBoundary(t *testing.T) {
+	t.Run("exact limit appends and reopens", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "events.jsonl")
+		cfg := journalTestConfig()
+		store := journalOpenFile(t, path, cfg)
+		exact, exactLine := journalSizedEvent(t, "exact", maxJournalFileLineBytes)
+		require.Len(t, exactLine, maxJournalFileLineBytes)
+		requireJournalInsert(t, journalAppend(t.Context(), store, exact), 1, "exact")
+		require.NoError(t, store.Close())
+		reopened := journalOpenFile(t, path, cfg)
+		page := journalList(t, reopened, EventJournalQuery{})
+		requireJournalPage(t, page, 1, 1, false, 1)
+		require.Equal(t, exact.Payload, page.Events[0].Payload)
+	})
+	t.Run("over limit rejected without mutation", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "events.jsonl")
+		cfg := journalTestConfig()
+		store := journalOpenFile(t, path, cfg)
+		requireJournalInsert(t, journalAppend(t.Context(), store, journalTestEvent("seed")), 1, "seed")
+		before := journalReadFile(t, path)
+		over, overLine := journalSizedEvent(t, "over", maxJournalFileLineBytes+1)
+		require.Len(t, overLine, maxJournalFileLineBytes+1)
+		got := journalAppend(t.Context(), store, over)
+		require.Error(t, got.err)
+		require.False(t, got.inserted)
+		require.Equal(t, before, journalReadFile(t, path))
+		requireJournalPage(t, journalList(t, store, EventJournalQuery{}), 1, 1, false, 1)
+		requireJournalInsert(t, journalAppend(t.Context(), store, journalTestEvent("next")), 2, "next")
+	})
+	t.Run("preexisting overlong terminated row rejected", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "events.jsonl")
+		_, overLine := journalSizedEvent(t, "over", maxJournalFileLineBytes+1)
+		_, nextLine := journalSizedEvent(t, "next", 1024)
+		fixture := append(append([]byte{}, overLine...), nextLine...)
+		require.NoError(t, os.WriteFile(path, fixture, 0o600))
+		store, err := NewFileEventJournalStore(path, journalTestConfig())
+		if store != nil {
+			t.Cleanup(func() { _ = store.Close() })
+		}
+		require.Error(t, err)
+		require.Equal(t, fixture, journalReadFile(t, path))
+	})
+}
+
+func TestEventJournalRegressionDaprReplayDedupBeforePrune(t *testing.T) {
+	now := journalTestNow()
+	cfg := EventJournalConfig{MaxAge: time.Hour, Clock: func() time.Time { return now }}
+	state := &journalVersionedState{}
+	first := NewDaprEventJournalStore(&journalStateFake{state: state}, cfg)
+	ev := journalTestEvent("outbox")
+	original := journalAppend(t.Context(), first, ev)
+	requireJournalInsert(t, original, 1, "outbox")
+	require.NoError(t, first.Close())
+	now = now.Add(2 * time.Hour)
+	fake := &journalStateFake{state: state}
+	replica := NewDaprEventJournalStore(fake, cfg)
+	t.Cleanup(func() { require.NoError(t, replica.Close()) })
+	requireJournalReplay(t, journalAppend(t.Context(), replica, ev), original.event)
+	require.Empty(t, fake.writes)
+	requireJournalInsert(t, journalAppend(t.Context(), replica, journalTestEvent("distinct")), 2, "distinct")
+	require.Len(t, fake.writes, 1)
+	requireJournalInsert(t, journalAppend(t.Context(), replica, ev), 3, "outbox")
+	require.Len(t, fake.writes, 2)
+}
+
+func TestEventJournalRegressionPayloadOwnership(t *testing.T) {
+	t.Run("memory clones input and all outputs", func(t *testing.T) {
+		store := NewMemoryEventJournalStore(journalTestConfig())
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		input := journalTestEvent("first")
+		input.Payload = json.RawMessage(`"A"`)
+		first := journalAppend(t.Context(), store, input)
+		requireJournalInsert(t, first, 1, "first")
+		input.Payload[1] = 'B'
+		first.event.Payload[1] = 'B'
+		require.JSONEq(t, `"A"`, string(journalList(t, store, EventJournalQuery{}).Events[0].Payload))
+		duplicate := journalAppend(t.Context(), store, journalTestEvent("first"))
+		require.False(t, duplicate.inserted)
+		duplicate.event.Payload[1] = 'B'
+		page := journalList(t, store, EventJournalQuery{})
+		page.Events[0].Payload[1] = 'B'
+		require.JSONEq(t, `"A"`, string(journalList(t, store, EventJournalQuery{}).Events[0].Payload))
+	})
+	t.Run("dapr page mutation does not alter persisted event", func(t *testing.T) {
+		state := &journalVersionedState{}
+		store := NewDaprEventJournalStore(&journalStateFake{state: state}, journalTestConfig())
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		ev := journalTestEvent("first")
+		ev.Payload = json.RawMessage(`"A"`)
+		requireJournalInsert(t, journalAppend(t.Context(), store, ev), 1, "first")
+		page := journalList(t, store, EventJournalQuery{})
+		page.Events[0].Payload[1] = 'B'
+		requireJournalInsert(t, journalAppend(t.Context(), store, journalTestEvent("second")), 2, "second")
+		fresh := NewDaprEventJournalStore(&journalStateFake{state: state}, journalTestConfig())
+		t.Cleanup(func() { require.NoError(t, fresh.Close()) })
+		require.JSONEq(t, `"A"`, string(journalList(t, fresh, EventJournalQuery{}).Events[0].Payload))
+	})
+}
+
+type journalRedisBootstrapState struct {
+	*journalStateFake
+	firstWriteConflicts int
+}
+
+func (s *journalRedisBootstrapState) SaveBulkState(ctx context.Context, store string, items ...*daprclient.SetStateItem) error {
+	if s.state.item.Etag == "" && len(items) == 1 && items[0] != nil && items[0].Etag == nil && s.beforeSave != nil {
+		s.beforeSave()
+		s.beforeSave = nil
+		if s.state.item.Etag != "" {
+			s.firstWriteConflicts++
+			return status.Error(codes.Internal, "failed to set key nib:event-journal:v1")
+		}
+	}
+	return s.journalStateFake.SaveBulkState(ctx, store, items...)
+}
+
+type journalFailingFirstWriteState struct {
+	*journalStateFake
+	attempts int
+}
+
+func (s *journalFailingFirstWriteState) SaveBulkState(context.Context, string, ...*daprclient.SetStateItem) error {
+	s.attempts++
+	return status.Error(codes.Internal, "backend unavailable")
+}
+
+func TestEventJournalRegressionDaprRedisBootstrapConflict(t *testing.T) {
+	t.Run("redis first write conflict rereads and retries", func(t *testing.T) {
+		state := &journalVersionedState{}
+		seed := NewDaprEventJournalStore(&journalStateFake{state: state}, journalTestConfig())
+		t.Cleanup(func() { require.NoError(t, seed.Close()) })
+		losingFake := &journalRedisBootstrapState{journalStateFake: &journalStateFake{state: state}}
+		loser := NewDaprEventJournalStore(losingFake, journalTestConfig())
+		t.Cleanup(func() { require.NoError(t, loser.Close()) })
+		losingFake.beforeSave = func() {
+			requireJournalInsert(t, journalAppend(t.Context(), seed, journalTestEvent("first")), 1, "first")
+		}
+		got := journalAppend(t.Context(), loser, journalTestEvent("second"))
+		require.Equal(t, 1, losingFake.firstWriteConflicts)
+		requireJournalInsert(t, got, 2, "second")
+		requireJournalPage(t, journalList(t, seed, EventJournalQuery{}), 1, 2, false, 1, 2)
+	})
+	t.Run("unrelated first write failure surfaces", func(t *testing.T) {
+		state := &journalVersionedState{}
+		fake := &journalFailingFirstWriteState{journalStateFake: &journalStateFake{state: state}}
+		store := NewDaprEventJournalStore(fake, journalTestConfig())
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		got := journalAppend(t.Context(), store, journalTestEvent("first"))
+		require.Error(t, got.err)
+		require.False(t, got.inserted)
+		require.Equal(t, 1, fake.attempts)
+		require.Empty(t, state.item.Etag)
+	})
+}
+
+func TestEventJournalRegressionPageEndWatermark(t *testing.T) {
+	t.Run("expired tail advances to end of log", func(t *testing.T) {
+		now := journalTestNow()
+		store := NewMemoryEventJournalStore(EventJournalConfig{MaxAge: time.Hour, Clock: func() time.Time { return now }})
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		requireJournalInsert(t, journalAppend(t.Context(), store, journalTestEvent("current")), 1, "current")
+		delayed := journalTestEvent("delayed")
+		delayed.Timestamp = now.Add(-30 * time.Minute)
+		requireJournalInsert(t, journalAppend(t.Context(), store, delayed), 2, "delayed")
+		now = now.Add(45 * time.Minute)
+		page := journalList(t, store, EventJournalQuery{Filter: client.EventFilter{Limit: 1}})
+		requireJournalPage(t, page, 1, 2, false, 1)
+	})
+	t.Run("limit before live rows returns matched cursor", func(t *testing.T) {
+		store := NewMemoryEventJournalStore(journalTestConfig())
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		for i, id := range []string{"one", "two", "three"} {
+			requireJournalInsert(t, journalAppend(t.Context(), store, journalTestEvent(id)), uint64(i+1), id)
+		}
+		page := journalList(t, store, EventJournalQuery{Filter: client.EventFilter{Limit: 1}})
+		requireJournalPage(t, page, 1, 1, false, 1)
+	})
+}
+
+func TestEventJournalRegressionFileAgeCompaction(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	now := journalTestNow()
+	cfg := EventJournalConfig{MaxAge: time.Hour, Clock: func() time.Time { return now }}
+	cfg.MaxEvents = 4
+	store := journalOpenFile(t, path, cfg)
+	requireJournalInsert(t, journalAppend(t.Context(), store, journalTestEvent("old")), 1, "old")
+	store.droppedLines = 999
+	now = now.Add(2 * time.Hour)
+	requireJournalPage(t, journalList(t, store, EventJournalQuery{}), 2, 1, false)
+	requireJournalPage(t, journalList(t, store, EventJournalQuery{}), 2, 1, false)
+	require.Equal(t, 1000, store.droppedLines)
+	requireJournalInsert(t, journalAppend(t.Context(), store, journalTestEvent("new")), 2, "new")
+	lines := journalJSONLLines(t, journalReadFile(t, path))
+	require.Len(t, lines, 2)
+	requireJournalFileMeta(t, lines[0], 2, 2)
+	var persisted client.JournalEvent
+	require.NoError(t, json.Unmarshal(lines[1], &persisted))
+	requireJournalRecord(t, persisted, 2, "new")
+	require.Equal(t, now.UTC(), persisted.Timestamp)
+	require.Zero(t, store.droppedLines)
+	require.NoError(t, store.Close())
+	reopened := journalOpenFile(t, path, cfg)
+	requireJournalPage(t, journalList(t, reopened, EventJournalQuery{}), 2, 2, false, 2)
+	require.Zero(t, reopened.droppedLines)
+}
+
+func TestEventJournalRegressionDaprReadWatermarkMonotonic(t *testing.T) {
+	now := journalTestNow()
+	state := &journalVersionedState{}
+	fake := &journalStateFake{state: state}
+	store := NewDaprEventJournalStore(fake, EventJournalConfig{
+		MaxAge: time.Hour,
+		Clock:  func() time.Time { return now },
+	})
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	for i, id := range []string{"a", "b", "c"} {
+		ev := journalTestEvent(id)
+		ev.Timestamp = now
+		requireJournalInsert(t, journalAppend(t.Context(), store, ev), uint64(i+1), id)
+	}
+	writes := len(fake.writes)
+	query := EventJournalQuery{Filter: client.EventFilter{AfterCursor: 1}}
+	now = now.Add(time.Hour + time.Second)
+	requireJournalPage(t, journalList(t, store, query), 4, 3, true)
+	now = now.Add(-2 * time.Second)
+	requireJournalPage(t, journalList(t, store, query), 4, 3, true)
+	require.Len(t, fake.writes, writes)
+}
+
+func TestEventJournalRegressionFileSnapshotRestoresBeforeStartupPrune(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	now := journalTestNow()
+	cfg := EventJournalConfig{MaxEvents: 3, MaxAge: time.Hour, Clock: func() time.Time { return now }}
+	store := journalOpenFile(t, path, cfg)
+	for i := range 1000 {
+		id := fmt.Sprintf("seed-%d", i)
+		requireJournalInsert(t, journalAppend(t.Context(), store, journalTestEvent(id)), uint64(i+1), id)
+	}
+	requireJournalInsert(t, journalAppend(t.Context(), store, journalTestEvent("A")), 1001, "A")
+	requireJournalInsert(t, journalAppend(t.Context(), store, journalTestEvent("B")), 1002, "B")
+	delayed := journalTestEvent("C")
+	delayed.Timestamp = now.Add(-30 * time.Minute)
+	requireJournalInsert(t, journalAppend(t.Context(), store, delayed), 1003, "C")
+	require.NoError(t, store.Close())
+	lines := journalJSONLLines(t, journalReadFile(t, path))
+	require.Len(t, lines, 4)
+	requireJournalFileMeta(t, lines[0], 1001, 1003)
+	now = now.Add(45 * time.Minute)
+	cfg.MaxEvents = 2
+	reopened := journalOpenFile(t, path, cfg)
+	page := journalList(t, reopened, EventJournalQuery{})
+	requireJournalPage(t, page, 1001, 1003, false, 1001, 1002)
+	requireJournalRecord(t, page.Events[0], 1001, "A")
+	requireJournalRecord(t, page.Events[1], 1002, "B")
+	require.NoError(t, reopened.Close())
+	again := journalOpenFile(t, path, cfg)
+	requireJournalPage(t, journalList(t, again, EventJournalQuery{}), 1001, 1003, false, 1001, 1002)
 }
