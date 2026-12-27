@@ -40,6 +40,42 @@ var _ StreamingEngine = (*DispatchEngine)(nil)
 var _ StreamingEngine = (*HostEngine)(nil)
 var _ StreamingEngine = (*PodmanEngine)(nil)
 var _ VolumeManager = (*DispatchEngine)(nil)
+var _ GenericSandboxEngine = (*DispatchEngine)(nil)
+
+// CreateSandboxNetwork forwards sandbox network creation to the container sub-engine.
+func (d *DispatchEngine) CreateSandboxNetwork(ctx context.Context, backend ContainerBackend, name string) error {
+	return d.container.CreateSandboxNetwork(ctx, backend, name)
+}
+
+// RemoveSandboxNetwork forwards sandbox network removal to the container sub-engine.
+func (d *DispatchEngine) RemoveSandboxNetwork(ctx context.Context, backend ContainerBackend, name string) error {
+	return d.container.RemoveSandboxNetwork(ctx, backend, name)
+}
+
+// StartSandboxDinDSidecar forwards sandbox DinD sidecar startup to the container sub-engine.
+func (d *DispatchEngine) StartSandboxDinDSidecar(ctx context.Context, spec GenericDinDSpec) (GenericDinDHandle, error) {
+	return d.container.StartSandboxDinDSidecar(ctx, spec)
+}
+
+// StopSandboxDinDSidecar forwards sandbox DinD sidecar teardown to the container sub-engine.
+func (d *DispatchEngine) StopSandboxDinDSidecar(ctx context.Context, handle GenericDinDHandle) error {
+	return d.container.StopSandboxDinDSidecar(ctx, handle)
+}
+
+// StartGenericContainer forwards generic container startup to the container sub-engine.
+func (d *DispatchEngine) StartGenericContainer(ctx context.Context, spec GenericContainerSpec) (GenericContainerResult, error) {
+	return d.container.StartGenericContainer(ctx, spec)
+}
+
+// ExecStreamRaw forwards raw streaming execution to the container sub-engine.
+func (d *DispatchEngine) ExecStreamRaw(ctx context.Context, containerName, workDir string, command []string, env map[string]string, stdin io.Reader, stdout, stderr io.Writer) (ExecResult, error) {
+	return d.container.ExecStreamRaw(ctx, containerName, workDir, command, env, stdin, stdout, stderr)
+}
+
+// RemoveContainer forwards exact container removal to the container sub-engine.
+func (d *DispatchEngine) RemoveContainer(ctx context.Context, containerName string) error {
+	return d.container.RemoveContainer(ctx, containerName)
+}
 
 // CreateVolume creates a named volume on the container sub-engine. Named volumes are a container
 // concept, so a dispatch engine always forwards to its container engine; a host-only deployment
