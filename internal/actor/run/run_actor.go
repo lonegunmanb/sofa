@@ -542,7 +542,11 @@ type trapTimerReminderRecord struct {
 type RunActor struct {
 	actor.ServerImplBaseCtx
 
-	mu            sync.Mutex
+	mu sync.Mutex
+	// mirrorMu serializes after-steps read-model mirror writes (record vs clear) so a stale
+	// settle can never overwrite a rerun clear. Lock order is always mirrorMu before mu: callers
+	// acquire mirrorMu outside mu and never hold mu while taking mirrorMu.
+	mirrorMu      sync.Mutex
 	opts          RunOptions
 	cachedArchive *plan.LoadedArchive
 	reconciling   bool
