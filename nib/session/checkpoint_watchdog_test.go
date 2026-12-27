@@ -30,7 +30,13 @@ func (h *watchdogResultHooks) OnCheckpointRequestedWithResult(context.Context, D
 	return h.results[idx], nil
 }
 
-func newWatchdogCheckpointHandler(t *testing.T, cfg GateControllerConfig, opts WorkProtocolOptions) runtime.ToolHandler {
+type watchdogCheckpointOptions struct {
+	HasCustomTerminate bool
+	SessionRole        string
+	WritablePaths      []string
+}
+
+func newWatchdogCheckpointHandler(t *testing.T, cfg GateControllerConfig, opts watchdogCheckpointOptions) runtime.ToolHandler {
 	t.Helper()
 	gates := newTestGateController(cfg)
 	if strings.TrimSpace(opts.SessionRole) != "" {
@@ -84,7 +90,7 @@ func TestCheckpointWatchdogBelowSoftThresholdHasNoWarning(t *testing.T) {
 	hooks := &watchdogResultHooks{results: []CheckpointResult{{NoChanges: true}}}
 	handler := newWatchdogCheckpointHandler(t,
 		GateControllerConfig{Hooks: hooks},
-		WorkProtocolOptions{HasCustomTerminate: true},
+		watchdogCheckpointOptions{HasCustomTerminate: true},
 	)
 
 	for i := 1; i <= 3; i++ {
@@ -98,7 +104,7 @@ func TestCheckpointWatchdogSoftGuidanceAtFour(t *testing.T) {
 	hooks := &watchdogResultHooks{results: []CheckpointResult{{NoChanges: true}}}
 	handler := newWatchdogCheckpointHandler(t,
 		GateControllerConfig{Hooks: hooks},
-		WorkProtocolOptions{HasCustomTerminate: true},
+		watchdogCheckpointOptions{HasCustomTerminate: true},
 	)
 
 	for i := 1; i <= 3; i++ {
@@ -122,7 +128,7 @@ func TestCheckpointWatchdogHardEscalationAtEight(t *testing.T) {
 	hooks := &watchdogResultHooks{results: []CheckpointResult{{NoChanges: true}}}
 	handler := newWatchdogCheckpointHandler(t,
 		GateControllerConfig{Hooks: hooks},
-		WorkProtocolOptions{HasCustomTerminate: true},
+		watchdogCheckpointOptions{HasCustomTerminate: true},
 	)
 
 	for i := 1; i <= 7; i++ {
@@ -156,7 +162,7 @@ func TestCheckpointWatchdogResetsWhenCheckpointHasChanges(t *testing.T) {
 	}}
 	handler := newWatchdogCheckpointHandler(t,
 		GateControllerConfig{Hooks: hooks},
-		WorkProtocolOptions{HasCustomTerminate: true},
+		watchdogCheckpointOptions{HasCustomTerminate: true},
 	)
 
 	for i := 1; i <= 4; i++ {
@@ -183,7 +189,7 @@ func TestCheckpointWatchdogResetsWhenNoChangesReportsAdvancedCommit(t *testing.T
 	}}
 	handler := newWatchdogCheckpointHandler(t,
 		GateControllerConfig{Hooks: hooks},
-		WorkProtocolOptions{HasCustomTerminate: true},
+		watchdogCheckpointOptions{HasCustomTerminate: true},
 	)
 
 	for i := 1; i <= 3; i++ {
@@ -211,7 +217,7 @@ func TestCheckpointWatchdogBackwardCompatibleCommitSHA(t *testing.T) {
 	}}
 	handler := newWatchdogCheckpointHandler(t,
 		GateControllerConfig{Hooks: hooks},
-		WorkProtocolOptions{HasCustomTerminate: true},
+		watchdogCheckpointOptions{HasCustomTerminate: true},
 	)
 
 	first := invokeWatchdogCheckpoint(t, handler, "ckpt-1")
@@ -231,7 +237,7 @@ func TestCheckpointWatchdogBackwardCompatibleCommitSHA(t *testing.T) {
 func TestCheckpointWatchdogLegacyHooksNeverWarn(t *testing.T) {
 	handler := newWatchdogCheckpointHandler(t,
 		GateControllerConfig{Hooks: NoopControlHooks{}},
-		WorkProtocolOptions{HasCustomTerminate: true},
+		watchdogCheckpointOptions{HasCustomTerminate: true},
 	)
 
 	for i := 1; i <= 10; i++ {
@@ -249,7 +255,7 @@ func TestCheckpointWatchdogExemptsReadOnlyRoles(t *testing.T) {
 			hooks := &watchdogResultHooks{results: []CheckpointResult{{NoChanges: true}}}
 			handler := newWatchdogCheckpointHandler(t,
 				GateControllerConfig{Hooks: hooks, SessionRole: role, Policy: testReadOnlyPolicy(role)},
-				WorkProtocolOptions{HasCustomTerminate: true},
+				watchdogCheckpointOptions{HasCustomTerminate: true},
 			)
 			for i := 1; i <= 9; i++ {
 				payload := invokeWatchdogCheckpoint(t, handler, fmt.Sprintf("readonly-%d", i))
@@ -264,7 +270,7 @@ func TestCheckpointWatchdogExemptsReadOnlyRoles(t *testing.T) {
 		hooks := &watchdogResultHooks{results: []CheckpointResult{{NoChanges: true}}}
 		handler := newWatchdogCheckpointHandler(t,
 			GateControllerConfig{Hooks: hooks, Policy: testReadOnlyPolicy("expert2")},
-			WorkProtocolOptions{HasCustomTerminate: true, SessionRole: "expert2"},
+			watchdogCheckpointOptions{HasCustomTerminate: true, SessionRole: "expert2"},
 		)
 		for i := 1; i <= 9; i++ {
 			payload := invokeWatchdogCheckpoint(t, handler, fmt.Sprintf("readonly-option-%d", i))
@@ -281,7 +287,7 @@ func TestCheckpointWatchdogHonorsConfiguredThresholds(t *testing.T) {
 		Hooks:                           hooks,
 		NoChangeCheckpointSoftThreshold: 2,
 		NoChangeCheckpointHardThreshold: 3,
-	}, WorkProtocolOptions{HasCustomTerminate: true})
+	}, watchdogCheckpointOptions{HasCustomTerminate: true})
 
 	first := invokeWatchdogCheckpoint(t, handler, "custom-1")
 	assertNoWatchdogWarning(t, first)

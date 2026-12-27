@@ -90,7 +90,7 @@ func (sofaPreviousEpochWorkProtocolExtension) ContributeWorkProtocolTools(
 }
 
 func init() {
-	nibsession.RegisterWorkProtocolExtension(sofaPreviousEpochWorkProtocolExtension{})
+	RegisterWorkProtocolExtension(sofaPreviousEpochWorkProtocolExtension{})
 }
 
 func previousChangedFilesHandler(ref *PreviousEpochReference) runtime.ToolHandler {

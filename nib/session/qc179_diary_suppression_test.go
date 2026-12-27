@@ -15,8 +15,8 @@ const (
 	qc179FallbackDiaryMarker   = "QC179_SUPPRESSED_FALLBACK_DIARY"
 )
 
-func qc179SuppressedWorkConfig(opener runtime.Opener) WorkSessionConfig {
-	return WorkSessionConfig{
+func qc179SuppressedWorkConfig(opener runtime.Opener) GenericPhaseConfig {
+	return GenericPhaseConfig{
 		Opener:       opener,
 		BaseSession:  runtime.SessionConfig{ResumeSessionID: "expired-session", SystemPrompt: "BASE_SYSTEM_PROMPT"},
 		Prompt:       "continue work",
@@ -39,7 +39,7 @@ func TestSuppressDiarySummaryOnSessionNotFoundFallback(t *testing.T) {
 	})
 	opener := &recentDiaryFallbackOpener{sessions: []*issue82Session{fresh}}
 
-	res, err := RunWorkPhase(context.Background(), qc179SuppressedWorkConfig(opener))
+	res, err := runGenericWorkPhase(context.Background(), qc179SuppressedWorkConfig(opener))
 	require.NoError(t, err)
 	assert.Equal(t, OutcomeSucceeded, res.Outcome.Status)
 	require.Len(t, opener.configs, 2)
@@ -75,7 +75,7 @@ func TestSuppressDiarySummaryOnCorruptedHistoryRecovery(t *testing.T) {
 		SystemPrompt:    "BASE_SYSTEM_PROMPT",
 	}
 
-	res, err := RunWorkPhase(context.Background(), cfg)
+	res, err := runGenericWorkPhase(context.Background(), cfg)
 	require.NoError(t, err)
 	assert.Equal(t, OutcomeSucceeded, res.Outcome.Status)
 	assert.Equal(t, "fresh-after-corruption", res.SessionID)
@@ -160,7 +160,7 @@ func TestSuppressDiarySummaryOnContextHandoffCompaction(t *testing.T) {
 		caps:     withV2TestCapabilities(runtime.Capabilities{HarnessName: "qc179-handoff", SupportsPostToolContext: true}),
 		sessions: []*handoffTestSession{sess1, sess2},
 	}
-	res, err := RunWorkPhase(context.Background(), WorkSessionConfig{
+	res, err := runGenericWorkPhase(context.Background(), GenericPhaseConfig{
 		Opener:               opener,
 		BaseSession:          runtime.SessionConfig{SystemPrompt: "BASE_SYSTEM_PROMPT"},
 		Prompt:               "Original task goal",

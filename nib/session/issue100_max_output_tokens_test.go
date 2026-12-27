@@ -569,7 +569,7 @@ func TestIssue100_TurnZeroTruncationThenIssue82RecoveryPreservesBoardMessage(t *
 	opener := &issue100Opener{sessions: []*issue100Session{poisoned, fresh}}
 	var events []runtime.Event
 
-	res, err := RunWorkPhase(ctx, WorkSessionConfig{
+	res, err := runGenericWorkPhase(ctx, GenericPhaseConfig{
 		Opener: opener,
 		BaseSession: runtime.SessionConfig{
 			SessionID:       "stale-session-id",
@@ -666,7 +666,7 @@ func TestIssue100_TurnPreemptContextHandoffRotatesBeforeNudge(t *testing.T) {
 		sessions: []*handoffTestSession{sess1, sess2},
 	}
 
-	res, err := RunWorkPhase(ctx, WorkSessionConfig{
+	res, err := runGenericWorkPhase(ctx, GenericPhaseConfig{
 		Opener:         opener,
 		Prompt:         "handoff original goal",
 		Hooks:          hooks,

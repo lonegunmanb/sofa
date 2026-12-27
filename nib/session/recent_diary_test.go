@@ -305,7 +305,7 @@ func TestWorkSessionContinuationReinjectsLatestTwoDiaries(t *testing.T) {
 	}
 	opener := &issue82Opener{sessions: []*issue82Session{sess}}
 
-	res, err := RunWorkPhase(ctx, WorkSessionConfig{
+	res, err := runGenericWorkPhase(ctx, GenericPhaseConfig{
 		Opener:                opener,
 		Prompt:                "start work",
 		Hooks:                 hooks,
@@ -348,7 +348,7 @@ func TestWorkCorruptedHistoryRecoveryReinjectsBoundedLatestTwoDiaries(t *testing
 	})
 	opener := &issue82Opener{sessions: []*issue82Session{poisoned, replacement}}
 
-	_, err := RunWorkPhase(ctx, WorkSessionConfig{
+	_, err := runGenericWorkPhase(ctx, GenericPhaseConfig{
 		Opener:       opener,
 		BaseSession:  runtime.SessionConfig{SessionID: "stale", ResumeSessionID: "resumed-history", SystemPrompt: "BASE_SYSTEM_PROMPT"},
 		Prompt:       "finish the task",
@@ -407,7 +407,7 @@ func TestWorkSessionNotFoundFallbackInjectsRecentDiarySummary(t *testing.T) {
 	})
 	opener := &recentDiaryFallbackOpener{sessions: []*issue82Session{sess}}
 
-	res, err := RunWorkPhase(ctx, WorkSessionConfig{
+	res, err := runGenericWorkPhase(ctx, GenericPhaseConfig{
 		Opener:       opener,
 		BaseSession:  runtime.SessionConfig{ResumeSessionID: "missing-session", SystemPrompt: "BASE_SYSTEM_PROMPT"},
 		Prompt:       "continue work",
@@ -511,7 +511,7 @@ func TestReadOnlyRolesNeverReceiveRecentDiarySummaries(t *testing.T) {
 					},
 				}},
 			})
-			recovery := newSessionRecovery(nil, runtime.SessionConfig{}, "READONLY_FALLBACK_SECRET", nil, gates, false, nil, nil)
+			recovery := newSessionRecovery(nil, runtime.SessionConfig{}, func() string { return "READONLY_FALLBACK_SECRET" }, nil, gates, false, nil, nil)
 			recovery.sessionRole = role
 			prompt := recovery.recoveryPrompt()
 			assert.NotContains(t, prompt, "READONLY_SECRET_COMPLETED")
@@ -536,7 +536,7 @@ func TestReadOnlyRolesNeverReceiveRecentDiarySummaries(t *testing.T) {
 				},
 			}
 			opener := &issue82Opener{sessions: []*issue82Session{sess}}
-			_, err := RunWorkPhase(context.Background(), WorkSessionConfig{
+			_, err := runGenericWorkPhase(context.Background(), GenericPhaseConfig{
 				Opener:       opener,
 				Prompt:       "start",
 				DiarySummary: "READONLY_FALLBACK_SECRET",

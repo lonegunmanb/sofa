@@ -377,22 +377,6 @@ func requireNoPreemptSignal(t *testing.T, gates *GateController) {
 	}
 }
 
-func runWorkPhaseWithGates(ctx context.Context, cfg WorkSessionConfig) (WorkResult, *GateController, error) {
-	holder := &sessionHolder{}
-	setup, err := prepareWorkPhase(cfg, holder)
-	if err != nil {
-		return WorkResult{}, nil, err
-	}
-	opened, err := openWorkPhaseSession(ctx, cfg, setup, holder)
-	if err != nil {
-		return WorkResult{}, setup.gates, err
-	}
-	defer func() { opened.closeCurrent(holder.current()) }()
-	outcome, err := driveWorkPhase(ctx, cfg, setup, opened)
-	res, resErr := workPhaseResult(holder, setup, outcome, err)
-	return res, setup.gates, resErr
-}
-
 func TestWatermarkHandoff_80PercentDrainsToCheckpointAndOpensFreshSession(t *testing.T) {
 	ctx := context.Background()
 	hooks := &handoffTestHooks{checkpointResult: CheckpointResult{NoChanges: true}}
@@ -483,7 +467,7 @@ func TestWatermarkHandoff_80PercentDrainsToCheckpointAndOpensFreshSession(t *tes
 		}),
 		sessions: []*handoffTestSession{sess1, sess2},
 	}
-	res, err := RunWorkPhase(ctx, WorkSessionConfig{
+	res, err := runGenericWorkPhase(ctx, GenericPhaseConfig{
 		Opener:              opener,
 		Prompt:              "Original task goal: fix internal/foo/bar.go",
 		WorkspaceProbe:      probe,
@@ -576,7 +560,7 @@ func TestWatermarkHandoff_CleanWorktreeCheckpointSucceedsWithoutNoChangePenalty(
 	})
 	sessions = append(sessions, final)
 
-	result, gates, err := runWorkPhaseWithGates(ctx, WorkSessionConfig{
+	result, gates, err := runGenericPhaseWithGates(ctx, GenericPhaseConfig{
 		Opener: &handoffTestOpener{
 			caps:     withV2TestCapabilities(runtime.Capabilities{SupportsPostToolContext: true}),
 			sessions: sessions,
@@ -620,7 +604,7 @@ func TestWatermarkHandoff_CompleteWorkDuringDrainingExitsWithoutExtraSession(t *
 		caps:     withV2TestCapabilities(runtime.Capabilities{SupportsPostToolContext: true}),
 		sessions: []*handoffTestSession{sess},
 	}
-	result, err := RunWorkPhase(ctx, WorkSessionConfig{
+	result, err := runGenericWorkPhase(ctx, GenericPhaseConfig{
 		Opener:      opener,
 		Prompt:      "complete during drain",
 		SessionRole: "worker",
@@ -692,7 +676,7 @@ func TestWatermarkHandoff_StaleGenerationHighWatermarkIgnoredAfterRotation(t *te
 		caps:     withV2TestCapabilities(runtime.Capabilities{SupportsPostToolContext: true}),
 		sessions: []*handoffTestSession{sess1, sess2},
 	}
-	result, gates, err := runWorkPhaseWithGates(ctx, WorkSessionConfig{
+	result, gates, err := runGenericPhaseWithGates(ctx, GenericPhaseConfig{
 		Opener:              opener,
 		Prompt:              "Ignore stale generation pressure",
 		WorkspaceProbe:      probe,
@@ -799,7 +783,7 @@ func TestBlindDenyFeedback_TwoStrikesPreemptsTurnAndDeliversDeduplicatedPrompt(t
 		}),
 		sessions: []*handoffTestSession{sess},
 	}
-	result, err := RunWorkPhase(ctx, WorkSessionConfig{
+	result, err := runGenericWorkPhase(ctx, GenericPhaseConfig{
 		Opener:          opener,
 		Prompt:          "blind deny test",
 		ReadOnlyCallCap: 1,
@@ -899,7 +883,7 @@ func TestContextHandoff_ForcedGracePrefersCurrentLedgerOverOlderDiary(t *testing
 		}),
 		sessions: []*handoffTestSession{sess1, sess2},
 	}
-	result, err := RunWorkPhase(ctx, WorkSessionConfig{
+	result, err := runGenericWorkPhase(ctx, GenericPhaseConfig{
 		Opener:         opener,
 		Prompt:         "finish without checkpointing",
 		WorkspaceProbe: probe,
@@ -978,7 +962,7 @@ func TestContextHandoff_FastCheckpointRotatesBeforeNextOldTurn(t *testing.T) {
 		}),
 		sessions: []*handoffTestSession{sess1, sess2},
 	}
-	result, err := RunWorkPhase(ctx, WorkSessionConfig{
+	result, err := runGenericWorkPhase(ctx, GenericPhaseConfig{
 		Opener:              opener,
 		Prompt:              "fast checkpoint race",
 		Hooks:               hooks,
@@ -1059,7 +1043,7 @@ func TestContextHandoff_Issue97IncidentAFlushReclaimImmediatePreempt(t *testing.
 		}),
 		sessions: []*handoffTestSession{sess1, sess2},
 	}
-	result, gates, err := runWorkPhaseWithGates(ctx, WorkSessionConfig{
+	result, gates, err := runGenericPhaseWithGates(ctx, GenericPhaseConfig{
 		Opener:              opener,
 		Prompt:              "issue 97 incident A",
 		Hooks:               hooks,
@@ -1136,7 +1120,7 @@ func TestContextHandoff_BlindDenyAfterCheckpointPrefersReadyHandoff(t *testing.T
 		}),
 		sessions: []*handoffTestSession{sess1, sess2},
 	}
-	result, err := RunWorkPhase(ctx, WorkSessionConfig{
+	result, err := runGenericWorkPhase(ctx, GenericPhaseConfig{
 		Opener:              opener,
 		Prompt:              "blind denial after draining checkpoint",
 		Hooks:               hooks,

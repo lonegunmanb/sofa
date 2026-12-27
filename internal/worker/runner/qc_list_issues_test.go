@@ -580,7 +580,7 @@ func TestWorkQCListIssuesToolOmitsSnippetOnlySecret(t *testing.T) {
 	require.Len(t, opened, 1)
 
 	gates := nibsession.NewGateController(nibsession.GateControllerConfig{})
-	_, handlers := nibsession.WorkProtocolTools(gates, nibsession.WorkProtocolOptions{
+	_, handlers := session.WorkProtocolTools(gates, session.WorkProtocolOptions{
 		HasCustomTerminate: true,
 		ExtraTools:         session.QCListIssuesWorkExtraTools(ledger, false),
 	})

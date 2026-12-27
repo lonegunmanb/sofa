@@ -246,16 +246,16 @@ func newWiringOpener(sess *handoffTestSession) *handoffTestOpener {
 func openWiredWorkPhase(t *testing.T, ctx context.Context, namespace string) wiredPhase {
 	t.Helper()
 	sess := newWiringSession("work-wired")
-	cfg := WorkSessionConfig{
+	cfg := genericWorkPhaseConfig(GenericPhaseConfig{
 		Opener:              newWiringOpener(sess),
 		BaseSession:         runtime.SessionConfig{HostToolNamespace: namespace},
 		SessionRole:         "worker",
 		SessionCloseTimeout: time.Second,
-	}
+	})
 	holder := &sessionHolder{}
-	setup, err := prepareWorkPhase(cfg, holder)
+	setup, err := prepareGenericPhase(cfg, holder)
 	require.NoError(t, err)
-	opened, err := openWorkPhaseSession(ctx, cfg, setup, holder)
+	opened, err := openGenericPhaseSession(ctx, cfg, setup, holder)
 	require.NoError(t, err)
 	t.Cleanup(func() { opened.closeCurrent(opened.session) })
 	return wiredPhase{opened: opened, gates: setup.gates, session: sess}

@@ -581,7 +581,7 @@ func TestTurnGateRegression_97PrecheckBrokenChainCrossPipelineAndHandoff(t *test
 			}),
 			sessions: []*handoffTestSession{sess1, sess2},
 		}
-		result, gates, err := runWorkPhaseWithGates(ctx, WorkSessionConfig{
+		result, gates, err := runGenericPhaseWithGates(ctx, GenericPhaseConfig{
 			Opener:              opener,
 			Prompt:              "turn gate issue 97 handoff",
 			Hooks:               hooks,

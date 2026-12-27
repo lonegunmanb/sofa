@@ -125,7 +125,7 @@ func TestRunWorkPhaseReturnsResultWhenCloseBlocks(t *testing.T) {
 
 	rec := &closeEventRecorder{}
 	start := time.Now()
-	res, err := RunWorkPhase(context.Background(), WorkSessionConfig{
+	res, err := runGenericWorkPhase(context.Background(), GenericPhaseConfig{
 		Opener:              &closeTestOpener{sess: sess},
 		Prompt:              "implement feature",
 		SessionCloseTimeout: 50 * time.Millisecond,
@@ -218,7 +218,7 @@ func TestRunWorkPhaseDefaultCloseTimeoutIsTenSeconds(t *testing.T) {
 
 	rec := &closeEventRecorder{}
 	start := time.Now()
-	res, err := RunWorkPhase(context.Background(), WorkSessionConfig{
+	res, err := runGenericWorkPhase(context.Background(), GenericPhaseConfig{
 		Opener:              &closeTestOpener{sess: sess},
 		Prompt:              "quick work",
 		SessionCloseTimeout: 0, // must fall back to the 10s default, not "unbounded"
@@ -247,7 +247,7 @@ func TestRunWorkPhaseNilOnEventIsSafeWithBlockedClose(t *testing.T) {
 	}
 
 	start := time.Now()
-	res, err := RunWorkPhase(context.Background(), WorkSessionConfig{
+	res, err := runGenericWorkPhase(context.Background(), GenericPhaseConfig{
 		Opener:              &closeTestOpener{sess: sess},
 		Prompt:              "work",
 		SessionCloseTimeout: 30 * time.Millisecond,
@@ -367,7 +367,7 @@ func TestRunWorkPhaseCloseErrorEmitsSingleWarningAndKeepsResult(t *testing.T) {
 	}
 
 	rec := &closeEventRecorder{}
-	res, err := RunWorkPhase(context.Background(), WorkSessionConfig{
+	res, err := runGenericWorkPhase(context.Background(), GenericPhaseConfig{
 		Opener:      &closeTestOpener{sess: sess},
 		Prompt:      "work",
 		OnEvent:     rec.onEvent,

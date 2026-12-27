@@ -494,11 +494,11 @@ func TestSessionReopenerUsesLatestIDAndNotifiesOnlyOnChange(t *testing.T) {
 			opener := &transportTestOpener{next: fresh, caps: withV2TestCapabilities(runtime.Capabilities{HarnessName: "test"})}
 			var active runtime.Session
 			var opened string
-			reopen := newSessionReopener(
+			reopen := newSessionReopenerWithSummary(
 				exec,
 				opener,
 				runtime.SessionConfig{SessionID: "stale", ResumeSessionID: "stale-resume"},
-				"",
+				func() string { return "" },
 				func(sessionID string, _ runtime.Capabilities) { opened = sessionID },
 				func(s runtime.Session) error { active = s; return nil },
 			)

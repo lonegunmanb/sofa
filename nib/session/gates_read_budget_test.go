@@ -411,11 +411,11 @@ func runtimePrecedencePostHook(
 }
 
 func TestWorkSessionAssembledConfigBindsPostToolUseContextHook(t *testing.T) {
-	setup, err := prepareWorkPhase(WorkSessionConfig{
+	setup, err := prepareGenericPhase(genericWorkPhaseConfig(GenericPhaseConfig{
 		BaseSession:     runtime.SessionConfig{},
 		ReadOnlyCallCap: 2,
 		SessionRole:     "worker",
-	}, &sessionHolder{})
+	}), &sessionHolder{})
 	require.NoError(t, err)
 	require.NotNil(t, setup.sessionCfg.PostToolUseHook)
 	require.NotNil(t, setup.sessionCfg.PostToolUseContextHook)
@@ -1822,7 +1822,7 @@ func TestRunWorkPhaseBaselineProbeWarningReachesOnEvent(t *testing.T) {
 		return issue82CompleteWork(t, tctx, s)
 	})
 	var recorder closeEventRecorder
-	res, err := RunWorkPhase(ctx, WorkSessionConfig{
+	res, err := runGenericWorkPhase(ctx, GenericPhaseConfig{
 		Opener:         &workTestOpener{sess: sess},
 		Prompt:         "finish work",
 		WorkspaceProbe: probe,

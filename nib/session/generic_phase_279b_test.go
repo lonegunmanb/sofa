@@ -2,7 +2,6 @@ package session
 
 import (
 	"context"
-	"reflect"
 	"testing"
 
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
@@ -45,13 +44,7 @@ func TestGenericPhase279bCheckpointBeforeTurnError(t *testing.T) {
 	require.Equal(t, 2, s.promptCount())
 	require.Contains(t, continuation, saved.NextSteps[0])
 
-	// Use the public result shape without requiring a production stub in the test-author slice.
-	diaries := reflect.ValueOf(res).FieldByName("Diaries")
-	if !diaries.IsValid() {
-		require.Contains(t, continuation, "sofa_complete_work", "the old runner uses the Work-specific default")
-		t.Skip("PENDING_IMPL: Generic returns checkpoint diaries on turn errors and gives a neutral fallback prompt")
-	}
-	assert.Equal(t, []DiaryInput{saved}, diaries.Interface())
+	assert.Equal(t, []DiaryInput{saved}, res.Diaries)
 	assert.NotContains(t, continuation, "sofa_")
 }
 

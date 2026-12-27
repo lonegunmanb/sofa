@@ -161,7 +161,7 @@ func TestRunWorkPhaseRejectsUnvalidatedV2Capabilities(t *testing.T) {
 				capsErr: tt.capsErr,
 			}
 
-			_, err := RunWorkPhase(context.Background(), WorkSessionConfig{
+			_, err := runGenericWorkPhase(context.Background(), GenericPhaseConfig{
 				Opener: opener,
 				Prompt: "first turn",
 			})

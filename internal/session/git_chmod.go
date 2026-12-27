@@ -17,15 +17,18 @@ import (
 
 const ToolSofaGitChmod = "sofa_git_chmod"
 
-// GitExecutableModeSetter flips executable bits in a host Git workspace.
-//
-// Deprecated: use nib/session.GitExecutableModeSetter instead.
-type GitExecutableModeSetter = nibsession.GitExecutableModeSetter
+// GitExecutableModeSetter records a Git executable bit without touching `.git`
+// from the Agent side. *git.CLIAdapter implements it; tests inject a fake.
+type GitExecutableModeSetter interface {
+	SetExecutableMode(ctx context.Context, workspaceDir string, paths []string, executable bool) error
+}
 
-// GitignoreHost inspects host .gitignore files for the git-chmod tool.
-//
-// Deprecated: use nib/session.GitignoreHost instead.
-type GitignoreHost = nibsession.GitignoreHost
+// GitignoreHost reads and edits the workspace `.gitignore` on the host side.
+// *git.CLIAdapter implements it; tests inject a fake.
+type GitignoreHost interface {
+	ReadGitignore(ctx context.Context, workspaceDir string) (git.GitignoreReadResult, error)
+	UpdateGitignore(ctx context.Context, workspaceDir, action string, patterns []string) (git.GitignoreUpdateResult, error)
+}
 
 // gitChmodHostOS resolves the injected host-platform check, defaulting to runtime.GOOS.
 func gitChmodHostOS(opts WorkProtocolOptions) string {
@@ -285,6 +288,6 @@ func (sofaGitWorkProtocolExtension) ContributeWorkProtocolTools(
 }
 
 func init() {
-	nibsession.RegisterWorkProtocolExtension(sofaGitWorkProtocolExtension{})
+	RegisterWorkProtocolExtension(sofaGitWorkProtocolExtension{})
 	nibsession.IgnoreRuleToolName = ToolSofaGitignore
 }

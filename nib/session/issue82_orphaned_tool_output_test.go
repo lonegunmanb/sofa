@@ -298,7 +298,7 @@ func TestIssue82_MidFlightInterjectionDeferredAndRecoveredWithFreshSession(t *te
 	})
 	opener := &issue82Opener{sessions: []*issue82Session{poisoned, replacement}}
 
-	res, err := RunWorkPhase(ctx, WorkSessionConfig{
+	res, err := runGenericWorkPhase(ctx, GenericPhaseConfig{
 		Opener: opener,
 		BaseSession: runtime.SessionConfig{
 			SessionID:             "stale-session-id",
@@ -595,7 +595,7 @@ func TestIssue82_RepeatedFreshSessionRecoveryPreservesPendingInterjections(t *te
 	})
 	opener := &issue82Opener{sessions: []*issue82Session{poisoned, freshFirst, freshSecond}}
 
-	res, err := RunWorkPhase(context.Background(), WorkSessionConfig{
+	res, err := runGenericWorkPhase(context.Background(), GenericPhaseConfig{
 		Opener: opener,
 		Hooks:  hooks,
 		Prompt: "retry until fresh",

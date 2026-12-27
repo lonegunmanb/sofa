@@ -9,10 +9,8 @@ import (
 	"io"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
-	nibspec "github.com/lonegunmanb/sofa/nib/spec"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
 )
 
@@ -25,72 +23,6 @@ const (
 	ToolSofaEscalate        = "sofa_escalate"
 	ToolSofaPostMessage     = "sofa_post_message"
 )
-
-// WorkProtocolOptions configures which Work protocol tools are mounted and how they validate.
-type WorkProtocolOptions struct {
-	HasCustomTerminate      bool
-	AgentEscalatedFallbacks []string
-	WritablePaths           []string
-	// HostWorkspaceDir is the host-side Git workspace root. It is non-empty only for host-mode
-	// sessions, where the Windows-only sofa_git_chmod tool can stage index modes.
-	HostWorkspaceDir string
-	// SessionRole is the phase role. Policy ReadOnlyRoles control which roles are read-only.
-	SessionRole string
-	// HostOS overrides runtime.GOOS so host-platform gating is deterministic in unit tests.
-	HostOS func() string
-	// GitExecutableMode records executable bits in the host Git index. Nil disables sofa_git_chmod.
-	GitExecutableMode GitExecutableModeSetter
-	// GitignoreHost edits the workspace .gitignore on the host side. Nil disables sofa_gitignore.
-	GitignoreHost GitignoreHost
-	// GitignoreWorkspaceDir is the host-side workspace whose .gitignore the tool may read or edit.
-	GitignoreWorkspaceDir string
-	// PreviousEpoch is the read-only previous-baseline descriptor. The sofa host extension mounts
-	// the inspection tools when it is non-nil; the substrate itself stays Git-agnostic.
-	PreviousEpoch *PreviousEpochReference
-	// ExtraTools optionally mounts domain-specific host tools into the Work session.
-	ExtraTools func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler)
-}
-
-// GitExecutableModeSetter records a Git executable bit without touching `.git`
-// from the Agent side. *git.CLIAdapter implements it; tests inject a fake.
-type GitExecutableModeSetter interface {
-	SetExecutableMode(ctx context.Context, workspaceDir string, paths []string, executable bool) error
-}
-
-// GitignoreHost reads and edits the workspace `.gitignore` on the host side.
-// *git.CLIAdapter implements it; tests inject a fake.
-type GitignoreHost interface {
-	ReadGitignore(ctx context.Context, workspaceDir string) (nibspec.GitignoreReadResult, error)
-	UpdateGitignore(ctx context.Context, workspaceDir, action string, patterns []string) (nibspec.GitignoreUpdateResult, error)
-}
-
-// WorkProtocolExtension contributes domain-specific host tools to Work sessions.
-// sofa registers git_chmod and gitignore; r42 can register its own tools.
-type WorkProtocolExtension interface {
-	ContributeWorkProtocolTools(gates *GateController, opts WorkProtocolOptions) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler)
-}
-
-var (
-	workProtocolExtensionMu sync.RWMutex
-	workProtocolExtensions  []WorkProtocolExtension
-)
-
-// RegisterWorkProtocolExtension appends ext to the Work-session tool extensions.
-// Registration is intended for init-time wiring; it is safe for concurrent use.
-func RegisterWorkProtocolExtension(ext WorkProtocolExtension) {
-	if ext == nil {
-		return
-	}
-	workProtocolExtensionMu.Lock()
-	workProtocolExtensions = append(workProtocolExtensions, ext)
-	workProtocolExtensionMu.Unlock()
-}
-
-func registeredWorkProtocolExtensions() []WorkProtocolExtension {
-	workProtocolExtensionMu.RLock()
-	defer workProtocolExtensionMu.RUnlock()
-	return append([]WorkProtocolExtension(nil), workProtocolExtensions...)
-}
 
 // DecodeStrictJSONObject forwards to the protocol decoder for domain extensions.
 func DecodeStrictJSONObject(raw []byte, dst any) error { return decodeStrictJSONObject(raw, dst) }
@@ -112,69 +44,6 @@ func isRemediableWorkspaceFailure(err error) bool {
 		return false
 	}
 	return remediable.RemediableWorkspaceFailure()
-}
-
-// WorkProtocolTools builds HostToolSpecs and gated ToolHandlers for a Work session.
-func WorkProtocolTools(gates *GateController, opts WorkProtocolOptions) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
-	if gates != nil && strings.TrimSpace(opts.SessionRole) != "" {
-		gates.SetSessionRole(opts.SessionRole)
-	}
-	specs, handlers := baseWorkProtocolTools(gates, opts)
-
-	if len(opts.AgentEscalatedFallbacks) > 0 {
-		spec, handler := NewEscalateTool(ToolSofaEscalate, "", gates, opts.AgentEscalatedFallbacks)
-		specs = append(specs, spec)
-		handlers[spec.Name] = handler
-	}
-
-	for _, ext := range registeredWorkProtocolExtensions() {
-		extSpecs, extHandlers := ext.ContributeWorkProtocolTools(gates, opts)
-		specs = append(specs, extSpecs...)
-		for name, handler := range extHandlers {
-			handlers[name] = handler
-		}
-	}
-
-	if opts.ExtraTools != nil {
-		extraSpecs, extraHandlers := opts.ExtraTools(gates)
-		specs = append(specs, extraSpecs...)
-		for name, handler := range extraHandlers {
-			handlers[name] = handler
-		}
-	}
-	if gates != nil {
-		gates.RegisterHostToolSpecs(specs)
-	}
-
-	return specs, handlers
-}
-
-func baseWorkProtocolTools(gates *GateController, opts WorkProtocolOptions) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
-	specs := make([]runtime.HostToolSpec, 0, 10)
-	handlers := make(map[string]runtime.ToolHandler, 10)
-	add := func(spec runtime.HostToolSpec, handler runtime.ToolHandler) {
-		specs = append(specs, spec)
-		handlers[spec.Name] = handler
-	}
-
-	spec, handler := NewCheckpointTool(ToolSofaCheckpoint, "", gates, opts.WritablePaths)
-	add(spec, handler)
-	spec, handler = NewPauseTool(ToolSofaPause, "", gates, opts.WritablePaths)
-	add(spec, handler)
-
-	if !opts.HasCustomTerminate {
-		spec, handler = NewCompleteTool(ToolSofaCompleteWork, "", gates, opts.WritablePaths)
-		add(spec, handler)
-	}
-
-	spec, handler = NewRequestDecisionTool(ToolSofaRequestDecision, "", gates)
-	add(spec, handler)
-	spec, handler = NewPauseForHumanTool(ToolSofaPauseForHuman, "", gates)
-	add(spec, handler)
-	spec, handler = NewPostMessageTool(ToolSofaPostMessage, "", gates)
-	add(spec, handler)
-
-	return specs, handlers
 }
 
 func protocolToolDescription(description, fallback string) string {
