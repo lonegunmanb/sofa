@@ -22,7 +22,7 @@ const (
 )
 
 // CheckpointDiary is a prompt-only projection of a persisted checkpoint diary. It does not replace
-// DiaryInput or checkpoint.CheckpointRecord and adds sequence identity for recent-window prompts.
+// DiaryInput or checkpoint.CheckpointEnvelope and adds sequence identity for recent-window prompts.
 type CheckpointDiary struct {
 	Seq       uint64
 	Completed []string
@@ -53,8 +53,8 @@ func CheckpointDiaryFromTimeline(checkpoint TimelineCheckpoint) CheckpointDiary 
 	return CheckpointDiaryFromInput(checkpoint.Seq, checkpoint.Diary)
 }
 
-// CheckpointDiaryFromRecord converts a persisted checkpoint record.
-func CheckpointDiaryFromRecord(record nibcheckpoint.CheckpointRecord) CheckpointDiary {
+// CheckpointDiaryFromRecord converts a persisted checkpoint envelope.
+func CheckpointDiaryFromRecord(record nibcheckpoint.CheckpointEnvelope) CheckpointDiary {
 	return CheckpointDiaryFromInput(record.Seq, record.Diary)
 }
 

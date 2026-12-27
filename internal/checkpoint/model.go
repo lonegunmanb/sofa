@@ -3,6 +3,8 @@ package checkpoint
 
 import (
 	"context"
+	"regexp"
+	"strings"
 
 	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/nib/blob"
@@ -28,15 +30,94 @@ var (
 	ErrNoAlignedCheckpoint = nibcheckpoint.ErrNoAlignedCheckpoint
 )
 
-// CheckpointRecord is a deprecated alias for nibcheckpoint.CheckpointRecord.
-//
-// Deprecated: use nib/checkpoint.CheckpointRecord instead.
-type CheckpointRecord = nibcheckpoint.CheckpointRecord
+// DiaryInput is an alias for nibcheckpoint.DiaryInput.
+type DiaryInput = nibcheckpoint.DiaryInput
+
+// CheckpointRecord stores sofa-specific metadata and structured diary context for a single
+// two-phase checkpoint. Field names and JSON tags are frozen for Dapr State deserialization
+// compatibility.
+type CheckpointRecord struct {
+	Seq uint64 `json:"seq"`
+	// TimelineSeq is a node-wide monotonic position shared by checkpoints and node board
+	// conversation entries, so a replayed timeline is strictly ordered. It is unrelated to Seq,
+	// which stays the 1-based per-node checkpoint ordinal.
+	TimelineSeq uint64 `json:"timeline_seq,omitempty"`
+	Epoch       uint64 `json:"epoch"`
+	Branch      string `json:"branch"`
+	// BaseSHA is the pinned base of the checkpoint branch this record belongs to. Unlike InitialSHA,
+	// which advances with every checkpoint, BaseSHA stays stable across the epoch branch.
+	BaseSHA           string           `json:"base_sha,omitempty"`
+	InitialSHA        string           `json:"initial_sha"`
+	FinalSHA          string           `json:"final_sha"`
+	CommitSHA         string           `json:"commit_sha,omitempty"`
+	ArtifactsSnapshot *blob.ObjectMeta `json:"artifacts_snapshot,omitempty"`
+	QCReprosSnapshot  *blob.ObjectMeta `json:"qc_repros_snapshot,omitempty"`
+	Diary             DiaryInput       `json:"diary"`
+	Status            Status           `json:"status"`
+	// ConsecutivePedanticRounds carries the QC circuit-breaker streak earned in this epoch so a
+	// same-epoch replacement worker can resume it without a shared control plane.
+	ConsecutivePedanticRounds int `json:"consecutive_pedantic_rounds,omitempty"`
+	// QCCircuitBroken carries the tripped QC circuit-breaker flag across same-epoch recovery.
+	QCCircuitBroken bool `json:"qc_circuit_broken,omitempty"`
+	// QCLedgerSnapshot carries the consumed QC round and ledger state so a checkpoint-preserving
+	// resume can continue the existing round budget when reset_qc_rounds=false.
+	QCLedgerSnapshot []byte `json:"qc_ledger_snapshot,omitempty"`
+}
 
 // CheckpointEnvelope is a deprecated alias for nibcheckpoint.CheckpointEnvelope.
 //
 // Deprecated: use nib/checkpoint.CheckpointEnvelope instead.
 type CheckpointEnvelope = nibcheckpoint.CheckpointEnvelope
+
+var commitSHALowerPattern = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
+
+// IsValidCommitSHA reports whether sha is an exact 40-character (SHA-1) or 64-character
+// (SHA-256) lowercase hex Git commit hash.
+func IsValidCommitSHA(sha string) bool {
+	return commitSHALowerPattern.MatchString(strings.TrimSpace(sha))
+}
+
+// Clone returns a deep copy of r so callers cannot mutate store-owned slices or pointers.
+func (r CheckpointRecord) Clone() CheckpointRecord {
+	out := r
+	out.ArtifactsSnapshot = nibcheckpoint.CloneObjectMeta(r.ArtifactsSnapshot)
+	out.QCReprosSnapshot = nibcheckpoint.CloneObjectMeta(r.QCReprosSnapshot)
+	out.Diary = nibcheckpoint.CloneDiaryInput(r.Diary)
+	out.QCLedgerSnapshot = append([]byte(nil), r.QCLedgerSnapshot...)
+	return out
+}
+
+// CloneRecords deep-copies a checkpoint record slice.
+func CloneRecords(records []CheckpointRecord) []CheckpointRecord {
+	if len(records) == 0 {
+		return nil
+	}
+	out := make([]CheckpointRecord, len(records))
+	for i, r := range records {
+		out[i] = r.Clone()
+	}
+	return out
+}
+
+// ValidatePromotableRecord checks that record is a completed checkpoint with a valid commit SHA
+// and returns that SHA. It is the single promotion validation shared by the RunActor mutation
+// and the server projection.
+func ValidatePromotableRecord(record CheckpointRecord) (commitSHA, cause string, ok bool) {
+	if record.Seq == 0 {
+		return "", "checkpoint record has no sequence", false
+	}
+	if record.Status != StatusComplete {
+		return "", "checkpoint record is not a completed checkpoint", false
+	}
+	sha := strings.TrimSpace(record.CommitSHA)
+	if sha == "" {
+		sha = strings.TrimSpace(record.FinalSHA)
+	}
+	if !IsValidCommitSHA(sha) {
+		return "", "checkpoint record has no valid commit sha", false
+	}
+	return sha, "", true
+}
 
 // NodeStateStore abstracts control-plane persistence and epoch fencing for node checkpoints. The
 // Git branch registration method keeps this contract in the sofa Git checkpoint extension.

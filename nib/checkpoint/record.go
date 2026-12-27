@@ -3,6 +3,7 @@
 package checkpoint
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -72,46 +73,31 @@ func validateStringSlice(field string, items []string) error {
 	return nil
 }
 
-// CheckpointRecord stores metadata and structured diary context for a single two-phase checkpoint.
-// Field names and JSON tags are frozen for Dapr State deserialization compatibility.
-type CheckpointRecord struct {
-	Seq uint64 `json:"seq"`
-	// TimelineSeq is a node-wide monotonic position shared by checkpoints and node board
-	// conversation entries, so a replayed timeline is strictly ordered. It is unrelated to Seq,
-	// which stays the 1-based per-node checkpoint ordinal.
-	TimelineSeq uint64 `json:"timeline_seq,omitempty"`
-	Epoch       uint64 `json:"epoch"`
-	Branch      string `json:"branch"`
-	// BaseSHA is the pinned base of the checkpoint branch this record belongs to. Unlike InitialSHA,
-	// which advances with every checkpoint, BaseSHA stays stable across the epoch branch.
-	BaseSHA           string           `json:"base_sha,omitempty"`
-	InitialSHA        string           `json:"initial_sha"`
-	FinalSHA          string           `json:"final_sha"`
-	CommitSHA         string           `json:"commit_sha,omitempty"`
+// CheckpointEnvelope stores domain-neutral metadata and structured diary context for a single
+// two-phase checkpoint. Domain-specific state belongs in DomainMeta.
+type CheckpointEnvelope struct {
+	Seq               uint64           `json:"seq"`
+	TimelineSeq       uint64           `json:"timeline_seq,omitempty"`
+	Epoch             uint64           `json:"epoch"`
 	ArtifactsSnapshot *blob.ObjectMeta `json:"artifacts_snapshot,omitempty"`
-	QCReprosSnapshot  *blob.ObjectMeta `json:"qc_repros_snapshot,omitempty"`
 	Diary             DiaryInput       `json:"diary"`
 	Status            Status           `json:"status"`
-	// ConsecutivePedanticRounds carries the QC circuit-breaker streak earned in this epoch so a
-	// same-epoch replacement worker can resume it without a shared control plane.
-	ConsecutivePedanticRounds int `json:"consecutive_pedantic_rounds,omitempty"`
-	// QCCircuitBroken carries the tripped QC circuit-breaker flag across same-epoch recovery.
-	QCCircuitBroken bool `json:"qc_circuit_broken,omitempty"`
-	// QCLedgerSnapshot carries the consumed QC round and ledger state so a checkpoint-preserving
-	// resume can continue the existing round budget when reset_qc_rounds=false.
-	QCLedgerSnapshot []byte `json:"qc_ledger_snapshot,omitempty"`
+	DomainMeta        json.RawMessage  `json:"domain_meta,omitempty"`
 }
 
-// CheckpointEnvelope is the domain-neutral spelling of CheckpointRecord.
-type CheckpointEnvelope = CheckpointRecord
-
-// Clone returns a deep copy of r so callers cannot mutate store-owned slices or pointers.
-func (r CheckpointRecord) Clone() CheckpointRecord {
-	out := r
-	out.ArtifactsSnapshot = CloneObjectMeta(r.ArtifactsSnapshot)
-	out.QCReprosSnapshot = CloneObjectMeta(r.QCReprosSnapshot)
-	out.Diary = CloneDiaryInput(r.Diary)
-	out.QCLedgerSnapshot = append([]byte(nil), r.QCLedgerSnapshot...)
+// Clone returns a deep copy of e so callers cannot mutate store-owned slices or pointers.
+func (e CheckpointEnvelope) Clone() CheckpointEnvelope {
+	out := CheckpointEnvelope{
+		Seq:         e.Seq,
+		TimelineSeq: e.TimelineSeq,
+		Epoch:       e.Epoch,
+		Status:      e.Status,
+	}
+	out.ArtifactsSnapshot = CloneObjectMeta(e.ArtifactsSnapshot)
+	out.Diary = CloneDiaryInput(e.Diary)
+	if e.DomainMeta != nil {
+		out.DomainMeta = append(json.RawMessage(nil), e.DomainMeta...)
+	}
 	return out
 }
 
@@ -134,16 +120,4 @@ func CloneDiaryInput(d DiaryInput) DiaryInput {
 		OpenQuestions: append([]string(nil), d.OpenQuestions...),
 		NextSteps:     append([]string(nil), d.NextSteps...),
 	}
-}
-
-// CloneRecords deep-copies a checkpoint record slice.
-func CloneRecords(records []CheckpointRecord) []CheckpointRecord {
-	if len(records) == 0 {
-		return nil
-	}
-	out := make([]CheckpointRecord, len(records))
-	for i, r := range records {
-		out[i] = r.Clone()
-	}
-	return out
 }

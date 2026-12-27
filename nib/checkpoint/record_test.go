@@ -14,15 +14,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestCheckpointRecordJSONShapeAndTimelineSeq(t *testing.T) {
-	rec := nibcheckpoint.CheckpointRecord{
+func TestCheckpointEnvelopeJSONRoundTripAndDomainMeta(t *testing.T) {
+	rec := nibcheckpoint.CheckpointEnvelope{
 		Seq:         2,
 		TimelineSeq: 17,
 		Epoch:       3,
-		Branch:      "sofa/e3",
-		BaseSHA:     "base",
-		InitialSHA:  "initial",
-		FinalSHA:    "final",
 		ArtifactsSnapshot: &blob.ObjectMeta{
 			Key:       "runs/r/checkpoints/seq.zip",
 			SHA256:    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -33,7 +29,8 @@ func TestCheckpointRecordJSONShapeAndTimelineSeq(t *testing.T) {
 			TestEvidence: []string{"go test ./..."},
 			NextSteps:    []string{"next"},
 		},
-		Status: nibcheckpoint.StatusComplete,
+		Status:     nibcheckpoint.StatusComplete,
+		DomainMeta: json.RawMessage(`{"branch":"sofa/e3","commit_sha":"deadbeef"}`),
 	}
 
 	data, err := json.Marshal(rec)
@@ -44,26 +41,27 @@ func TestCheckpointRecordJSONShapeAndTimelineSeq(t *testing.T) {
 	assert.Equal(t, float64(17), wire["timeline_seq"])
 	assert.Equal(t, "COMPLETE", wire["status"])
 	assert.Equal(t, "done", wire["diary"].(map[string]any)["completed"].([]any)[0])
+	assert.Equal(t, map[string]any{"branch": "sofa/e3", "commit_sha": "deadbeef"}, wire["domain_meta"])
 
-	var decoded nibcheckpoint.CheckpointRecord
+	var decoded nibcheckpoint.CheckpointEnvelope
 	require.NoError(t, json.Unmarshal(data, &decoded))
 	assert.Equal(t, rec, decoded)
 }
 
-func TestCheckpointRecordCloneIsDeep(t *testing.T) {
-	rec := nibcheckpoint.CheckpointRecord{
+func TestCheckpointEnvelopeCloneIsDeep(t *testing.T) {
+	rec := nibcheckpoint.CheckpointEnvelope{
 		Diary:             nibcheckpoint.DiaryInput{Completed: []string{"done"}, NextSteps: []string{"next"}},
 		ArtifactsSnapshot: &blob.ObjectMeta{Key: "k", SHA256: "sha"},
+		DomainMeta:        json.RawMessage(`{"branch":"sofa/e3"}`),
 	}
 	got := rec.Clone()
 	got.Diary.Completed[0] = "tampered"
 	got.ArtifactsSnapshot.Key = "changed"
+	got.DomainMeta[0] = 'X'
 	assert.Equal(t, "done", rec.Diary.Completed[0])
 	assert.Equal(t, "k", rec.ArtifactsSnapshot.Key)
-
-	records := nibcheckpoint.CloneRecords([]nibcheckpoint.CheckpointRecord{rec})
-	records[0].Diary.NextSteps[0] = "tampered"
-	assert.Equal(t, "next", rec.Diary.NextSteps[0])
+	assert.Equal(t, byte('{'), rec.DomainMeta[0])
+	assert.NotSame(t, &rec.DomainMeta[0], &got.DomainMeta[0])
 }
 
 func TestSnapshotStoreSaveAndRestore(t *testing.T) {

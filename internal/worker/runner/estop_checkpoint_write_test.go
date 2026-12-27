@@ -9,11 +9,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	gentask "github.com/lonegunmanb/sofa/nib/actor/gen/task"
 	tasktypes "github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/actorrt"
 	"github.com/lonegunmanb/sofa/nib/blob"
-	"github.com/lonegunmanb/sofa/nib/checkpoint"
 	"github.com/lonegunmanb/sofa/nib/model"
 	nibworker "github.com/lonegunmanb/sofa/nib/worker/executor"
 )

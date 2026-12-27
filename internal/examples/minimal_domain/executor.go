@@ -12,12 +12,12 @@ import (
 	"time"
 
 	runpkg "github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	gitx "github.com/lonegunmanb/sofa/internal/git/substrate"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/brand"
-	nibcheckpoint "github.com/lonegunmanb/sofa/nib/checkpoint"
 	"github.com/lonegunmanb/sofa/nib/session"
 )
 
@@ -142,7 +142,7 @@ func (x *miniExecutor) finish(
 	}
 	branch := fmt.Sprintf("sofa/ckpt/%s/%s/e%d", req.RunID, gitx.NodeKey(req.NodeAddr), req.Epoch)
 
-	diary := nibcheckpoint.DiaryInput{
+	diary := checkpoint.DiaryInput{
 		Completed: []string{"research brief synthesized"},
 		Decisions: []string{"checkpoint persisted only in blob storage"},
 		NextSteps: []string{"publish the research report artifact"},
@@ -253,7 +253,7 @@ func (c miniControlPlane) RegisterCheckpointBranch(ctx context.Context, epoch ui
 	return nil
 }
 
-func (c miniControlPlane) BeginCheckpoint(ctx context.Context, epoch uint64, branch, initialSHA string, diary nibcheckpoint.DiaryInput) (uint64, error) {
+func (c miniControlPlane) BeginCheckpoint(ctx context.Context, epoch uint64, branch, initialSHA string, diary checkpoint.DiaryInput) (uint64, error) {
 	resp, err := c.actor.BeginCheckpoint(ctx, &runpkg.BeginCheckpointReq{
 		Epoch: epoch, Branch: branch, InitialSHA: initialSHA, Diary: diary,
 	})
@@ -290,7 +290,7 @@ func (c miniControlPlane) CompleteCheckpoint(ctx context.Context, epoch, seq uin
 	return nil
 }
 
-func (c miniControlPlane) ListCheckpoints(ctx context.Context) ([]nibcheckpoint.CheckpointRecord, error) {
+func (c miniControlPlane) ListCheckpoints(ctx context.Context) ([]checkpoint.CheckpointRecord, error) {
 	resp, err := c.actor.ListCheckpoints(ctx, &runpkg.ListCheckpointsReq{})
 	if err != nil {
 		return nil, err

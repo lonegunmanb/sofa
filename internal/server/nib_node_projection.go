@@ -16,9 +16,10 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/blob"
-	"github.com/lonegunmanb/sofa/nib/checkpoint"
+	nibcheckpoint "github.com/lonegunmanb/sofa/nib/checkpoint"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/session"
 )
@@ -585,27 +586,27 @@ func (s *Server) nibNodeForceSucceedProjection(
 	default:
 		return false, "", nil
 	}
-	watermark := checkpoint.Candidate{}
-	var history []checkpoint.Candidate
+	watermark := nibcheckpoint.Candidate{}
+	var history []nibcheckpoint.Candidate
 	if resp != nil && resp.Found {
-		watermark = checkpoint.Candidate{
+		watermark = nibcheckpoint.Candidate{
 			Seq: resp.CheckpointSeq, Digest: resp.CheckpointDigest, BlobKey: resp.CheckpointBlobKey,
 		}
-		history = make([]checkpoint.Candidate, 0, len(resp.CheckpointHistory))
+		history = make([]nibcheckpoint.Candidate, 0, len(resp.CheckpointHistory))
 		for _, ref := range resp.CheckpointHistory {
-			history = append(history, checkpoint.Candidate{Seq: ref.Seq, Digest: ref.OutcomeDigest, BlobKey: ref.BlobKey})
+			history = append(history, nibcheckpoint.Candidate{Seq: ref.Seq, Digest: ref.OutcomeDigest, BlobKey: ref.BlobKey})
 		}
 	}
-	extras := make([]checkpoint.Candidate, 0, len(sum.LineageCheckpoints)+1)
+	extras := make([]nibcheckpoint.Candidate, 0, len(sum.LineageCheckpoints)+1)
 	if sum.InheritedCheckpointSeq != 0 || strings.TrimSpace(sum.InheritedCheckpointBlobKey) != "" {
-		extras = append(extras, checkpoint.Candidate{
+		extras = append(extras, nibcheckpoint.Candidate{
 			Seq: sum.InheritedCheckpointSeq, Digest: sum.InheritedCheckpointDigest, BlobKey: sum.InheritedCheckpointBlobKey,
 		})
 	}
 	for _, ref := range sum.LineageCheckpoints {
-		extras = append(extras, checkpoint.Candidate{Seq: ref.Seq, Digest: ref.OutcomeDigest, BlobKey: ref.BlobKey})
+		extras = append(extras, nibcheckpoint.Candidate{Seq: ref.Seq, Digest: ref.OutcomeDigest, BlobKey: ref.BlobKey})
 	}
-	for _, item := range checkpoint.OrderedCandidates(watermark, history, extras...) {
+	for _, item := range nibcheckpoint.OrderedCandidates(watermark, history, extras...) {
 		record, ok := s.readNibCheckpointBlob(ctx, item.BlobKey, item.Digest)
 		if !ok {
 			continue
@@ -629,7 +630,7 @@ func (s *Server) nibGatekeeperMarkerVerified(
 	if s == nil || s.cfg.BlobStore == nil || strings.TrimSpace(checkpointBlobKey) == "" {
 		return false
 	}
-	reader, _, err := s.cfg.BlobStore.Get(ctx, checkpoint.GatekeeperMarkerKey(checkpointBlobKey), "")
+	reader, _, err := s.cfg.BlobStore.Get(ctx, nibcheckpoint.GatekeeperMarkerKey(checkpointBlobKey), "")
 	if err != nil || reader == nil {
 		return false
 	}
@@ -638,7 +639,7 @@ func (s *Server) nibGatekeeperMarkerVerified(
 	if err != nil {
 		return false
 	}
-	return checkpoint.GatekeeperVerificationMatches(raw, seq, sha)
+	return nibcheckpoint.GatekeeperVerificationMatches(raw, seq, sha)
 }
 
 func publicCheckpointRecords(in []checkpoint.CheckpointRecord) []checkpoint.CheckpointRecord {

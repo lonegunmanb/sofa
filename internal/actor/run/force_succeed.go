@@ -10,12 +10,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	gitx "github.com/lonegunmanb/sofa/internal/git/substrate"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/artifact"
-	"github.com/lonegunmanb/sofa/nib/checkpoint"
+	nibcheckpoint "github.com/lonegunmanb/sofa/nib/checkpoint"
 	"github.com/lonegunmanb/sofa/nib/protocol"
 	"github.com/lonegunmanb/sofa/nib/session"
 )
@@ -490,7 +491,7 @@ func (a *RunActor) forceSucceedGatekeeperVerified(ctx context.Context, blobKey s
 	if a.opts.BlobStore == nil || strings.TrimSpace(blobKey) == "" || seq == 0 || sha == "" {
 		return false
 	}
-	reader, _, err := a.opts.BlobStore.Get(ctx, checkpoint.GatekeeperMarkerKey(blobKey), "")
+	reader, _, err := a.opts.BlobStore.Get(ctx, nibcheckpoint.GatekeeperMarkerKey(blobKey), "")
 	if err != nil {
 		return false
 	}
@@ -499,7 +500,7 @@ func (a *RunActor) forceSucceedGatekeeperVerified(ctx context.Context, blobKey s
 	if readErr != nil {
 		return false
 	}
-	return checkpoint.GatekeeperVerificationMatches(data, seq, sha)
+	return nibcheckpoint.GatekeeperVerificationMatches(data, seq, sha)
 }
 
 func (a *RunActor) prepareForceSucceedNode(
@@ -559,7 +560,7 @@ func (a *RunActor) prepareForceSucceedNode(
 	convergeNodeLeftWaitingHumanLocked(&cur, rec, a.opts.Clock(), false)
 	applyForceSucceedRecordLocked(rec, cp, reason, source, shared, candidate, a.opts.Clock().UTC().Format(time.RFC3339))
 	rec.ForceAcceptPending = true
-	rec.ForceAcceptArtifactsSnapshot = checkpoint.CloneObjectMeta(cp.Record.ArtifactsSnapshot)
+	rec.ForceAcceptArtifactsSnapshot = nibcheckpoint.CloneObjectMeta(cp.Record.ArtifactsSnapshot)
 	rec.ForceAcceptPendingArtifacts = slices.Clone(cp.Artifacts)
 	promotionRequired := strings.TrimSpace(rec.RepoURL) != ""
 	awakened := []string{}
