@@ -68,15 +68,15 @@ func newExecResult(stdout, stderr string, exitCode int) ExecResult {
 	}
 }
 
-// newGatekeeperFailure normalizes every free-text field of a gatekeeper failure so its evidence can
-// be embedded in a rework prompt and marshaled to the harness without a UTF-8 marshal failure.
-func newGatekeeperFailure(failure GatekeeperFailure) *GatekeeperFailure {
-	failure.Name = SanitizeProcessOutput(failure.Name)
+// newCommandFailure normalizes every free-text field of a command failure so its evidence can be
+// embedded in a rework prompt and marshaled to the harness without a UTF-8 marshal failure.
+func newCommandFailure(failure CommandFailure) *CommandFailure {
+	failure.CommandName = SanitizeProcessOutput(failure.CommandName)
 	for i := range failure.Command {
 		failure.Command[i] = SanitizeProcessOutput(failure.Command[i])
 	}
-	for i := range failure.DirtyFiles {
-		failure.DirtyFiles[i] = SanitizeProcessOutput(failure.DirtyFiles[i])
+	for i := range failure.DirtyPaths {
+		failure.DirtyPaths[i] = SanitizeProcessOutput(failure.DirtyPaths[i])
 	}
 	failure.Stdout = SanitizeProcessOutput(failure.Stdout)
 	failure.Stderr = SanitizeProcessOutput(failure.Stderr)

@@ -22,7 +22,6 @@ import (
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
-	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 )
 
 // duoPhaseScript builds the opener for the nth launch of a phase. Expert launches happen
@@ -374,7 +373,7 @@ func TestWorkerRunnerDuoReviewGatekeeperVetoSkipsExperts(t *testing.T) {
 		"work": workScript(&workPrompts, "done"),
 		"qc":   qcReviseScript(nil),
 	})
-	engine := &mockSandboxEngine{failures: []*sandboxruntime.GatekeeperFailure{
+	engine := &mockSandboxEngine{failures: []*runner.GatekeeperFailure{
 		nil,
 		{Name: "unit", Command: []string{"go", "test"}, ExitCode: 1, ExpectedExitCode: 0, Stderr: "FAIL"},
 		{Name: "unit", Command: []string{"go", "test"}, ExitCode: 1, ExpectedExitCode: 0, Stderr: "FAIL"},

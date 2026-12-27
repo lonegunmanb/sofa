@@ -18,7 +18,7 @@ import (
 func TestContainerLaunchersPropagateHarnessHandshakeCookie(t *testing.T) {
 	t.Parallel()
 
-	v1Cookie := "SOFA_HARNESS_PLUGIN=sofa-harness-v1"
+	v1Cookie := "NIB_HARNESS_PLUGIN=legacy-cookie"
 	v2Cookie := sdk.Handshake.MagicCookieKey + "=" + sdk.Handshake.MagicCookieValue
 
 	for _, cookie := range []struct {

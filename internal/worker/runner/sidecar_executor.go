@@ -13,6 +13,7 @@ import (
 
 	"github.com/hashicorp/go-hclog"
 
+	"github.com/lonegunmanb/sofa/internal/sandbox"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
@@ -235,7 +236,7 @@ func (e *SidecarExecutor) hostBaseEnv() []string {
 	if e.HostBaseEnv != nil {
 		return e.HostBaseEnv()
 	}
-	return sandboxruntime.SanitizeHostBaseEnv(os.Environ())
+	return sandbox.SanitizeSofaHostBaseEnv(os.Environ())
 }
 
 // launchRequest assembles the launcher request of one sidecar. The launch is deliberately

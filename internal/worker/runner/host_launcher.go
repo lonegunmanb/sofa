@@ -7,6 +7,7 @@ import (
 	goruntime "runtime"
 	"time"
 
+	"github.com/lonegunmanb/sofa/internal/sandbox"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
@@ -31,7 +32,7 @@ func (l *HostSessionLauncher) baseEnv() []string {
 	if l.BaseEnv != nil {
 		return l.BaseEnv()
 	}
-	return sandboxruntime.SanitizeHostBaseEnv(os.Environ())
+	return sandbox.SanitizeSofaHostBaseEnv(os.Environ())
 }
 
 // Launch prepares the harness plugin for the host platform, compiles go_tools natively, and starts

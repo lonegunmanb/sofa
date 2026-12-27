@@ -19,7 +19,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/plan"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
 	"github.com/stretchr/testify/require"
@@ -178,11 +177,10 @@ func (e *probeTestHostEngine) Exec(
 	return sandboxruntime.ExecResult{Stdout: `{"accepted":true,"output":{"count":1}}`}, nil
 }
 
-func (e *probeTestHostEngine) RunGatekeepers(
-	ctx context.Context,
-	spec sandboxruntime.GatekeeperRunSpec,
-	gatekeepers []workerspec.GatekeeperConfig,
-) (*sandboxruntime.GatekeeperFailure, error) {
+func (e *probeTestHostEngine) RunCommands(
+	_ context.Context,
+	_ sandboxruntime.CommandBatchSpec,
+) (*sandboxruntime.CommandFailure, error) {
 	return nil, nil
 }
 
@@ -1815,9 +1813,9 @@ func (e *probeMalformedOutputEngine) Exec(
 	return sandboxruntime.ExecResult{Stdout: e.stdout}, nil
 }
 
-func (e *probeMalformedOutputEngine) RunGatekeepers(
-	context.Context, sandboxruntime.GatekeeperRunSpec, []workerspec.GatekeeperConfig,
-) (*sandboxruntime.GatekeeperFailure, error) {
+func (e *probeMalformedOutputEngine) RunCommands(
+	context.Context, sandboxruntime.CommandBatchSpec,
+) (*sandboxruntime.CommandFailure, error) {
 	return nil, nil
 }
 
@@ -2040,9 +2038,9 @@ func (e *probeScriptedEngine) Exec(
 	return e.result, e.err
 }
 
-func (e *probeScriptedEngine) RunGatekeepers(
-	context.Context, sandboxruntime.GatekeeperRunSpec, []workerspec.GatekeeperConfig,
-) (*sandboxruntime.GatekeeperFailure, error) {
+func (e *probeScriptedEngine) RunCommands(
+	context.Context, sandboxruntime.CommandBatchSpec,
+) (*sandboxruntime.CommandFailure, error) {
 	return nil, nil
 }
 

@@ -26,6 +26,7 @@ import (
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/provider"
+	"github.com/lonegunmanb/sofa/internal/sandbox"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
@@ -2439,7 +2440,7 @@ func (e *SofaWorkerExecutor) baseSandboxEngine(gitAdapter git.Adapter) sandboxru
 		return e.SandboxEngine
 	}
 	container := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{GitAdapter: gitAdapter})
-	host := sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter})
+	host := sandboxruntime.NewHostEngine(sandbox.ApplySofaHostEnvPolicy(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}))
 	return sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{Host: host, Container: container})
 }
 

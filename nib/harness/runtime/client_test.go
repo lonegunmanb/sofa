@@ -29,8 +29,7 @@ func TestSanitizeHostBaseEnvTable(t *testing.T) {
 			"PATH=/usr/local/bin:/usr/bin",
 			"APP_API_TOKEN=app-secret",
 			"SOFA_KEEP=1",
-			"SOFA_API_TOKEN=sofa-secret",
-			"SOFA_HARNESS_PLUGIN=copilot",
+			"NIB_API_TOKEN=nib-secret",
 			"NIB_HARNESS_PLUGIN=nib-harness-v2",
 			"PLUGIN_X=plugin-secret",
 			"PLUGIN_=empty-suffix",
@@ -57,7 +56,7 @@ func TestSanitizeHostBaseEnvTable(t *testing.T) {
 		in := []string{
 			"path=/bin",
 			"App_Api_Token=x",
-			"sofa_api_token=y",
+			"nib_api_token=y",
 			"nib_harness_plugin=v2",
 			"plugin_lower=z",
 			"git_dir=d",
@@ -103,7 +102,7 @@ func TestNewHostSubprocessOpenerHandshakeAndCapabilities(t *testing.T) {
 	baseEnv := []string{
 		"PATH=" + os.Getenv("PATH"),
 		"SOFA_KEEP=visible",
-		"SOFA_API_TOKEN=must-be-stripped",
+		"NIB_API_TOKEN=must-be-stripped",
 		"PLUGIN_COPILOT=must-be-stripped",
 	}
 	opener, err := runtime.NewHostSubprocessOpener(pluginBin, workDir, baseEnv, runtime.OpenerOptions{})
@@ -132,7 +131,7 @@ func TestNewHostSubprocessOpenerHandshakeAndCapabilities(t *testing.T) {
 	}
 	assert.Equal(t, "visible", envKeys["SOFA_KEEP"])
 	assert.NotEmpty(t, envKeys["PATH"], "plugin must inherit PATH")
-	for _, stripped := range []string{"SOFA_API_TOKEN", "PLUGIN_COPILOT"} {
+	for _, stripped := range []string{"NIB_API_TOKEN", "PLUGIN_COPILOT"} {
 		_, present := envKeys[stripped]
 		assert.False(t, present, "%s must be stripped from the host plugin environment", stripped)
 	}

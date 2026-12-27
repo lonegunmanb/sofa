@@ -16,7 +16,6 @@ import (
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
-	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	nibsession "github.com/lonegunmanb/sofa/nib/session"
 )
 
@@ -302,7 +301,7 @@ func TestWorkerRunnerPostArbitrationGatekeeperRetryKeepsRepairHintsStripped(t *t
 
 	worker := duoWorkerConfig(2, 3, true, false, true)
 	worker.QC.MaxGatekeeperReworks = 1
-	engine := &mockSandboxEngine{failures: []*sandboxruntime.GatekeeperFailure{{
+	engine := &mockSandboxEngine{failures: []*runner.GatekeeperFailure{{
 		Name:     "unit",
 		Command:  []string{"go", "test", "./..."},
 		ExitCode: 1,

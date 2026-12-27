@@ -1503,7 +1503,7 @@ func formatArtifactIssuesPromptWithRoot(issues []artifact.Issue, artifactsRoot s
 	return strings.TrimSpace(b.String())
 }
 
-func formatGatekeeperFailurePrompt(f *sandboxruntime.GatekeeperFailure) string {
+func formatGatekeeperFailurePrompt(f *GatekeeperFailure) string {
 	if f == nil {
 		return ""
 	}

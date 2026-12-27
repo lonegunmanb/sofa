@@ -449,17 +449,17 @@ func (f *fakeGitAdapter) RebaseCandidate(_ context.Context, _, _, _, workDir str
 type mockSandboxEngine struct {
 	mu       sync.Mutex
 	timeline *[]string
-	failures []*sandboxruntime.GatekeeperFailure
-	// errs, when non-empty, makes RunGatekeepers return the next error instead of a failure record,
+	failures []*runner.GatekeeperFailure
+	// errs, when non-empty, makes RunCommands return the next error instead of a failure record,
 	// so tests can cover the gatekeeper error exit.
 	errs  []error
-	calls []sandboxruntime.GatekeeperRunSpec
-	// batches records the gatekeeper configs of every RunGatekeepers dispatch, so tests can prove
+	calls []runner.GatekeeperRunSpec
+	// batches records the gatekeeper configs of every RunCommands dispatch, so tests can prove
 	// container mode drives one command per call and therefore one guard boundary per command.
 	batches [][]workerspec.GatekeeperConfig
 	// onRun, when set, runs while the gatekeeper phase executes so tests can simulate a
 	// gatekeeper that mutates the workspace.
-	onRun func(sandboxruntime.GatekeeperRunSpec)
+	onRun func(runner.GatekeeperRunSpec)
 	// Volume lifecycle recorders (044). createVolumeErrs, when non-empty, fails the next create.
 	createdVolumes        []string
 	createVolumeSandboxes []sandboxspec.SandboxConfig
@@ -550,9 +550,10 @@ func (e *mockSandboxEngine) StopManagedContainer(ctx context.Context, containerN
 	return nil
 }
 
-func (e *mockSandboxEngine) RunGatekeepers(_ context.Context, spec sandboxruntime.GatekeeperRunSpec, gatekeepers []workerspec.GatekeeperConfig) (*sandboxruntime.GatekeeperFailure, error) {
+func (e *mockSandboxEngine) RunCommands(_ context.Context, batch sandboxruntime.CommandBatchSpec) (*sandboxruntime.CommandFailure, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	spec, gatekeepers := mockGatekeeperBatch(batch)
 	e.calls = append(e.calls, spec)
 	e.batches = append(e.batches, append([]workerspec.GatekeeperConfig(nil), gatekeepers...))
 	if e.timeline != nil {
@@ -578,7 +579,46 @@ func (e *mockSandboxEngine) RunGatekeepers(_ context.Context, spec sandboxruntim
 	if onRun != nil {
 		onRun(spec)
 	}
-	return f, nil
+	if f == nil {
+		return nil, nil
+	}
+	return &sandboxruntime.CommandFailure{
+		CommandName: f.Name,
+		Command:     slices.Clone(f.Command),
+		ExitCode:    f.ExitCode,
+		Expected:    f.ExpectedExitCode,
+		Stdout:      f.Stdout,
+		Stderr:      f.Stderr,
+		DirtyPaths:  slices.Clone(f.DirtyFiles),
+		TimedOut:    f.TimedOut,
+		Message:     f.Message,
+	}, nil
+}
+
+func mockGatekeeperBatch(batch sandboxruntime.CommandBatchSpec) (runner.GatekeeperRunSpec, []workerspec.GatekeeperConfig) {
+	gatekeepers := make([]workerspec.GatekeeperConfig, 0, len(batch.Commands))
+	for _, command := range batch.Commands {
+		gatekeepers = append(gatekeepers, workerspec.GatekeeperConfig{
+			Name:             command.Name,
+			Command:          slices.Clone(command.Command),
+			WorkingDir:       command.WorkingDir,
+			Timeout:          command.Timeout,
+			ExpectExitCode:   command.ExpectExitCode,
+			RequireCleanTree: command.RequireCleanWorktree,
+		})
+	}
+	return runner.GatekeeperRunSpec{
+		Sandbox:               batch.Sandbox,
+		HostWorkspaceDir:      batch.HostWorkspaceDir,
+		BundleDir:             batch.BundleDir,
+		ImportsDir:            batch.ImportsDir,
+		ArtifactsDir:          batch.ArtifactsDir,
+		HostOS:                batch.HostOS,
+		NestingStorageVolume:  batch.NestingStorageVolume,
+		NestingEnv:            batch.NestingEnv,
+		ExistingContainerName: batch.ContainerName,
+		AllocatedDevices:      batch.AllocatedDevices,
+	}, gatekeepers
 }
 
 func (e *mockSandboxEngine) CreateVolume(_ context.Context, sandbox sandboxspec.SandboxConfig, name string) error {
@@ -620,7 +660,7 @@ func (engineWithoutVolumes) Exec(_ context.Context, _, _ string, _ []string, _ m
 	return sandboxruntime.ExecResult{}, nil
 }
 
-func (engineWithoutVolumes) RunGatekeepers(_ context.Context, _ sandboxruntime.GatekeeperRunSpec, _ []workerspec.GatekeeperConfig) (*sandboxruntime.GatekeeperFailure, error) {
+func (engineWithoutVolumes) RunCommands(_ context.Context, _ sandboxruntime.CommandBatchSpec) (*sandboxruntime.CommandFailure, error) {
 	return nil, nil
 }
 
@@ -806,7 +846,7 @@ func TestWorkerRunnerReworkLoopFreezeAndQCOverrides(t *testing.T) {
 	var timeline []string
 	gkEngine := &mockSandboxEngine{
 		timeline: &timeline,
-		failures: []*sandboxruntime.GatekeeperFailure{
+		failures: []*runner.GatekeeperFailure{
 			{
 				Name:             "unit",
 				Command:          []string{"go", "test", "./..."},
@@ -1863,8 +1903,8 @@ func TestWorkerRunnerGatekeeperExhaustedFallback(t *testing.T) {
 		require.NoError(t, err)
 		fakeGit := newFakeGitAdapter(shaBase)
 
-		fail := &sandboxruntime.GatekeeperFailure{Name: "unit", Command: []string{"go", "test"}, ExitCode: 1, Stderr: "test failed"}
-		gkEngine := &mockSandboxEngine{failures: []*sandboxruntime.GatekeeperFailure{fail, fail}}
+		fail := &runner.GatekeeperFailure{Name: "unit", Command: []string{"go", "test"}, ExitCode: 1, Stderr: "test failed"}
+		gkEngine := &mockSandboxEngine{failures: []*runner.GatekeeperFailure{fail, fail}}
 		makeOpener := func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
 			return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
 				return &scriptedSession{id: "w-gk", cfg: cfg, onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
@@ -2304,7 +2344,7 @@ func TestExecuteMergeCandidateTier1(t *testing.T) {
 			TargetSHA:  shaBase,
 			RebasedSHA: shaRebase,
 		}}
-		gkEngine := &mockSandboxEngine{failures: []*sandboxruntime.GatekeeperFailure{nil}}
+		gkEngine := &mockSandboxEngine{failures: []*runner.GatekeeperFailure{nil}}
 
 		res, err := runner.ExecuteMergeCandidate(ctx, runner.MergeCandidateRequest{
 			RunID:           "run-m1",
@@ -2373,7 +2413,7 @@ func TestWorkerRunnerQCNestedGatekeeperBehavior(t *testing.T) {
 		var timeline []string
 		gkEngine := &mockSandboxEngine{
 			timeline: &timeline,
-			failures: []*sandboxruntime.GatekeeperFailure{
+			failures: []*runner.GatekeeperFailure{
 				{Name: "unit", Command: []string{"go", "test"}, ExitCode: 1, Stderr: "fail-1"},
 				nil, // Work iteration 1 passes gatekeeper -> QC Round 1 (revise)
 				nil, // Work iteration 2 (after QC revise) reruns gatekeeper and passes -> QC Round 2 (pass)
@@ -2466,7 +2506,7 @@ func TestWorkerRunnerQCNestedGatekeeperBehavior(t *testing.T) {
 		fakeGit.nextCommitSHAs = []string{shaCkpt1}
 
 		var timeline []string
-		gkEngine := &mockSandboxEngine{timeline: &timeline, failures: []*sandboxruntime.GatekeeperFailure{nil}}
+		gkEngine := &mockSandboxEngine{timeline: &timeline, failures: []*runner.GatekeeperFailure{nil}}
 		launcher := &scriptedSessionLauncher{
 			timeline: &timeline,
 			openers: []func(string, runner.SessionLaunchRequest) harnessruntime.Opener{
@@ -2515,8 +2555,8 @@ func TestWorkerRunnerQCNestedGatekeeperBehavior(t *testing.T) {
 		require.NoError(t, err)
 		fakeGit := newFakeGitAdapter(shaBase)
 
-		fail := &sandboxruntime.GatekeeperFailure{Name: "unit", Command: []string{"go", "test"}, ExitCode: 1, Stderr: "broken"}
-		gkEngine := &mockSandboxEngine{failures: []*sandboxruntime.GatekeeperFailure{fail}}
+		fail := &runner.GatekeeperFailure{Name: "unit", Command: []string{"go", "test"}, ExitCode: 1, Stderr: "broken"}
+		gkEngine := &mockSandboxEngine{failures: []*runner.GatekeeperFailure{fail}}
 		launcher := &scriptedSessionLauncher{
 			openers: []func(string, runner.SessionLaunchRequest) harnessruntime.Opener{
 				func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
@@ -4206,7 +4246,7 @@ func TestExecuteMergeCandidateStrategyPassthrough(t *testing.T) {
 				pushesAtGatekeeper = -1
 			)
 			gkEngine := &mockSandboxEngine{}
-			gkEngine.onRun = func(spec sandboxruntime.GatekeeperRunSpec) {
+			gkEngine.onRun = func(spec runner.GatekeeperRunSpec) {
 				gatekeeperDir = spec.HostWorkspaceDir
 				pushesAtGatekeeper = len(fakeGit.pushedCommits)
 				if _, statErr := os.Stat(filepath.Join(spec.HostWorkspaceDir, "integrated.marker")); statErr == nil {
@@ -4297,12 +4337,12 @@ func TestExecuteMergeCandidateStrategyPassthrough(t *testing.T) {
 				TargetSHA:  shaBase,
 				RebasedSHA: shaRebase,
 			}}
-			gkFailure := &sandboxruntime.GatekeeperFailure{
+			gkFailure := &runner.GatekeeperFailure{
 				Name: "reg", Command: []string{"true"}, ExitCode: 1, Stderr: "boom",
 			}
-			gkEngine := &mockSandboxEngine{failures: []*sandboxruntime.GatekeeperFailure{gkFailure}}
+			gkEngine := &mockSandboxEngine{failures: []*runner.GatekeeperFailure{gkFailure}}
 			var gatekeeperDir string
-			gkEngine.onRun = func(spec sandboxruntime.GatekeeperRunSpec) { gatekeeperDir = spec.HostWorkspaceDir }
+			gkEngine.onRun = func(spec runner.GatekeeperRunSpec) { gatekeeperDir = spec.HostWorkspaceDir }
 
 			res, err := runner.ExecuteMergeCandidate(ctx, runner.MergeCandidateRequest{
 				RunID:           runID,

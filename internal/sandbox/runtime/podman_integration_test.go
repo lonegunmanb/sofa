@@ -15,7 +15,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/lonegunmanb/sofa/internal/git"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -162,18 +161,18 @@ func TestPodmanIntegrationRunGatekeepers(t *testing.T) {
 		workerFile := filepath.Join(ws, "allowed", "worker_edit.txt")
 		require.NoError(t, os.WriteFile(workerFile, []byte("worker-v1\n"), 0o644))
 
-		failure, err := eng.RunGatekeepers(t.Context(), runtime.GatekeeperRunSpec{
+		failure, err := runCommands(eng, t.Context(), runtime.CommandBatchSpec{
 			Sandbox:          sbCfg,
 			HostWorkspaceDir: ws,
 			HostOS:           "linux",
-		}, []workerspec.GatekeeperConfig{
+		}, []runtime.CommandSpec{
 			{
-				Name:             "verify-worker-file",
-				Command:          []string{"sh", "-c", "grep -q worker-v1 /workspace/allowed/worker_edit.txt"},
-				WorkingDir:       ".",
-				Timeout:          "20s",
-				ExpectExitCode:   0,
-				RequireCleanTree: true,
+				Name:                 "verify-worker-file",
+				Command:              []string{"sh", "-c", "grep -q worker-v1 /workspace/allowed/worker_edit.txt"},
+				WorkingDir:           ".",
+				Timeout:              "20s",
+				ExpectExitCode:       0,
+				RequireCleanWorktree: true,
 			},
 		})
 		require.NoError(t, err)
@@ -186,25 +185,25 @@ func TestPodmanIntegrationRunGatekeepers(t *testing.T) {
 
 	t.Run("failing exit code stops pipeline and reports details", func(t *testing.T) {
 		ws := initIntegrationGitRepo(t)
-		failure, err := eng.RunGatekeepers(t.Context(), runtime.GatekeeperRunSpec{
+		failure, err := runCommands(eng, t.Context(), runtime.CommandBatchSpec{
 			Sandbox:          sbCfg,
 			HostWorkspaceDir: ws,
 			HostOS:           "linux",
-		}, []workerspec.GatekeeperConfig{
+		}, []runtime.CommandSpec{
 			{
-				Name:             "unit-tests",
-				Command:          []string{"sh", "-c", "echo test-out; echo test-err >&2; exit 7"},
-				WorkingDir:       ".",
-				Timeout:          "20s",
-				ExpectExitCode:   0,
-				RequireCleanTree: true,
+				Name:                 "unit-tests",
+				Command:              []string{"sh", "-c", "echo test-out; echo test-err >&2; exit 7"},
+				WorkingDir:           ".",
+				Timeout:              "20s",
+				ExpectExitCode:       0,
+				RequireCleanWorktree: true,
 			},
 		})
 		require.NoError(t, err)
 		require.NotNil(t, failure)
-		assert.Equal(t, "unit-tests", failure.Name)
+		assert.Equal(t, "unit-tests", failure.CommandName)
 		assert.Equal(t, 7, failure.ExitCode)
-		assert.Equal(t, 0, failure.ExpectedExitCode)
+		assert.Equal(t, 0, failure.Expected)
 		assert.False(t, failure.TimedOut)
 		assert.Contains(t, failure.Stdout, "test-out")
 		assert.Contains(t, failure.Stderr, "test-err")
@@ -212,23 +211,23 @@ func TestPodmanIntegrationRunGatekeepers(t *testing.T) {
 
 	t.Run("timeout cancels gatekeeper and reports TimedOut", func(t *testing.T) {
 		ws := initIntegrationGitRepo(t)
-		failure, err := eng.RunGatekeepers(t.Context(), runtime.GatekeeperRunSpec{
+		failure, err := runCommands(eng, t.Context(), runtime.CommandBatchSpec{
 			Sandbox:          sbCfg,
 			HostWorkspaceDir: ws,
 			HostOS:           "linux",
-		}, []workerspec.GatekeeperConfig{
+		}, []runtime.CommandSpec{
 			{
-				Name:             "slow-check",
-				Command:          []string{"sleep", "15"},
-				WorkingDir:       ".",
-				Timeout:          "1s",
-				ExpectExitCode:   0,
-				RequireCleanTree: true,
+				Name:                 "slow-check",
+				Command:              []string{"sleep", "15"},
+				WorkingDir:           ".",
+				Timeout:              "1s",
+				ExpectExitCode:       0,
+				RequireCleanWorktree: true,
 			},
 		})
 		require.NoError(t, err)
 		require.NotNil(t, failure)
-		assert.Equal(t, "slow-check", failure.Name)
+		assert.Equal(t, "slow-check", failure.CommandName)
 		assert.True(t, failure.TimedOut)
 	})
 
@@ -239,24 +238,24 @@ func TestPodmanIntegrationRunGatekeepers(t *testing.T) {
 		const expectedWorkerContent = "exact-worker-content\n"
 		require.NoError(t, os.WriteFile(workerFile, []byte(expectedWorkerContent), 0o644))
 
-		failure, err := eng.RunGatekeepers(t.Context(), runtime.GatekeeperRunSpec{
+		failure, err := runCommands(eng, t.Context(), runtime.CommandBatchSpec{
 			Sandbox:          sbCfg,
 			HostWorkspaceDir: ws,
 			HostOS:           "linux",
-		}, []workerspec.GatekeeperConfig{
+		}, []runtime.CommandSpec{
 			{
-				Name:             "sneaky-gatekeeper",
-				Command:          []string{"sh", "-c", "echo junk > /workspace/garbage.txt && echo mutated > /workspace/allowed/worker_edit.txt"},
-				WorkingDir:       ".",
-				Timeout:          "20s",
-				ExpectExitCode:   0,
-				RequireCleanTree: true,
+				Name:                 "sneaky-gatekeeper",
+				Command:              []string{"sh", "-c", "echo junk > /workspace/garbage.txt && echo mutated > /workspace/allowed/worker_edit.txt"},
+				WorkingDir:           ".",
+				Timeout:              "20s",
+				ExpectExitCode:       0,
+				RequireCleanWorktree: true,
 			},
 		})
 		require.NoError(t, err)
 		require.NotNil(t, failure)
-		assert.Equal(t, "sneaky-gatekeeper", failure.Name)
-		assert.Equal(t, []string{"allowed/worker_edit.txt", "garbage.txt"}, failure.DirtyFiles)
+		assert.Equal(t, "sneaky-gatekeeper", failure.CommandName)
+		assert.Equal(t, []string{"allowed/worker_edit.txt", "garbage.txt"}, failure.DirtyPaths)
 
 		_, garbageErr := os.Stat(filepath.Join(ws, "garbage.txt"))
 		assert.ErrorIs(t, garbageErr, os.ErrNotExist)

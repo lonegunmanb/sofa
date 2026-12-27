@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
-	corespec "github.com/lonegunmanb/sofa/nib/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -311,7 +310,7 @@ func TestOutputHasGoTestNoTestsWarning(t *testing.T) {
 	assert.False(t, outputHasGoTestNoTestsWarning(`{"Action":"output","Package":"example.com/qc","Output":"    sample_test.go:3: child stderr contained: testing: warning: no tests to run\n"}`+"\n", ""))
 }
 
-func TestGatekeeperGoTestMatchedZeroTests(t *testing.T) {
+func TestCommandGoTestMatchedZeroTests(t *testing.T) {
 	t.Parallel()
 
 	const warning = "testing: warning: no tests to run\n"
@@ -510,31 +509,31 @@ func TestGatekeeperGoTestMatchedZeroTests(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			gk := corespec.GatekeeperConfig{Name: "unit", Command: tc.cmd, ExpectExitCode: 0}
-			assert.Equal(t, tc.want, gatekeeperGoTestMatchedZeroTests(gk, tc.stdout, tc.stderr))
+			cmd := CommandSpec{Name: "unit", Command: tc.cmd, ExpectExitCode: 0}
+			assert.Equal(t, tc.want, commandGoTestMatchedZeroTests(cmd, tc.stdout, tc.stderr))
 		})
 	}
 }
 
-func TestHostEngineRunGatekeepersInterceptsGoTestRunZeroMatch(t *testing.T) {
+func TestHostEngineRunCommandsInterceptsGoTestRunZeroMatch(t *testing.T) {
 	fixture := newGoTestFixture(t)
 	eng := newGuardTestHostEngine(t, "")
 
 	t.Run("direct go test -run", func(t *testing.T) {
 		command := []string{fixture.goExe, "test", "-v", "-run", "^TestRenamed$", "."}
-		failure, err := eng.RunGatekeepers(context.Background(), guardTestHostSpec(fixture.dir), []corespec.GatekeeperConfig{{
+		failure, err := eng.RunCommands(context.Background(), guardTestHostSpec(fixture.dir, CommandSpec{
 			Name:           "unit",
 			Command:        command,
 			WorkingDir:     ".",
 			Timeout:        "60s",
 			ExpectExitCode: 0,
-		}})
+		}))
 		require.NoError(t, err)
 		require.NotNil(t, failure)
-		assert.Equal(t, "unit", failure.Name)
+		assert.Equal(t, "unit", failure.CommandName)
 		assert.Equal(t, command, failure.Command)
 		assert.Equal(t, 0, failure.ExitCode)
-		assert.Equal(t, 0, failure.ExpectedExitCode)
+		assert.Equal(t, 0, failure.Expected)
 		assert.False(t, failure.TimedOut)
 		assert.Contains(t, failure.Stdout+failure.Stderr, goTestNoTestsWarning)
 		assert.Contains(t, failure.Stdout, "[no tests to run]")
@@ -544,30 +543,30 @@ func TestHostEngineRunGatekeepersInterceptsGoTestRunZeroMatch(t *testing.T) {
 	})
 }
 
-func TestHostEngineRunGatekeepersDoesNotTriggerGoTestGuard(t *testing.T) {
+func TestHostEngineRunCommandsDoesNotTriggerGoTestGuard(t *testing.T) {
 	fixture := newGoTestFixture(t)
 	eng := newGuardTestHostEngine(t, "")
 
 	t.Run("go test without -run ignores warning", func(t *testing.T) {
-		failure, err := eng.RunGatekeepers(context.Background(), guardTestHostSpec(fixture.dir), []corespec.GatekeeperConfig{{
+		failure, err := eng.RunCommands(context.Background(), guardTestHostSpec(fixture.dir, CommandSpec{
 			Name:           "full-suite",
 			Command:        []string{fixture.goExe, "test", "."},
 			WorkingDir:     ".",
 			Timeout:        "60s",
 			ExpectExitCode: 0,
-		}})
+		}))
 		require.NoError(t, err)
 		assert.Nil(t, failure)
 	})
 
 	t.Run("go test -run that ran tests passes", func(t *testing.T) {
-		failure, err := eng.RunGatekeepers(context.Background(), guardTestHostSpec(fixture.dir), []corespec.GatekeeperConfig{{
+		failure, err := eng.RunCommands(context.Background(), guardTestHostSpec(fixture.dir, CommandSpec{
 			Name:           "selected-tests",
 			Command:        []string{fixture.goExe, "test", "-run", "^TestExisting$", "."},
 			WorkingDir:     ".",
 			Timeout:        "60s",
 			ExpectExitCode: 0,
-		}})
+		}))
 		require.NoError(t, err)
 		assert.Nil(t, failure)
 	})
@@ -581,13 +580,13 @@ func TestHostEngineGoTestPackageSummaryZeroMatch(t *testing.T) {
 	eng := newGuardTestHostEngine(t, "")
 
 	t.Run("all packages no match fails with original summaries", func(t *testing.T) {
-		failure, err := eng.RunGatekeepers(context.Background(), guardTestHostSpec(fixture.dir), []corespec.GatekeeperConfig{{
+		failure, err := eng.RunCommands(context.Background(), guardTestHostSpec(fixture.dir, CommandSpec{
 			Name:           "focused",
 			Command:        []string{fixture.goExe, "test", "-run", "^TestRenamed$", "./..."},
 			WorkingDir:     ".",
 			Timeout:        "60s",
 			ExpectExitCode: 0,
-		}})
+		}))
 		require.NoError(t, err)
 		require.NotNil(t, failure)
 		assert.Equal(t, 0, failure.ExitCode)
@@ -598,25 +597,25 @@ func TestHostEngineGoTestPackageSummaryZeroMatch(t *testing.T) {
 	})
 
 	t.Run("one matching package passes despite sibling no-match summary", func(t *testing.T) {
-		failure, err := eng.RunGatekeepers(context.Background(), guardTestHostSpec(fixture.dir), []corespec.GatekeeperConfig{{
+		failure, err := eng.RunCommands(context.Background(), guardTestHostSpec(fixture.dir, CommandSpec{
 			Name:           "focused",
 			Command:        []string{fixture.goExe, "test", "-run", "^TestExisting$", "./..."},
 			WorkingDir:     ".",
 			Timeout:        "60s",
 			ExpectExitCode: 0,
-		}})
+		}))
 		require.NoError(t, err)
 		assert.Nil(t, failure)
 	})
 
 	t.Run("json all packages no match fails", func(t *testing.T) {
-		failure, err := eng.RunGatekeepers(context.Background(), guardTestHostSpec(fixture.dir), []corespec.GatekeeperConfig{{
+		failure, err := eng.RunCommands(context.Background(), guardTestHostSpec(fixture.dir, CommandSpec{
 			Name:           "focused-json",
 			Command:        []string{fixture.goExe, "test", "-json", "-run", "^TestRenamed$", "./..."},
 			WorkingDir:     ".",
 			Timeout:        "60s",
 			ExpectExitCode: 0,
-		}})
+		}))
 		require.NoError(t, err)
 		require.NotNil(t, failure)
 		assert.Contains(t, failure.Stdout, `"Action":"output"`)
@@ -625,25 +624,25 @@ func TestHostEngineGoTestPackageSummaryZeroMatch(t *testing.T) {
 	})
 
 	t.Run("json one matching package passes", func(t *testing.T) {
-		failure, err := eng.RunGatekeepers(context.Background(), guardTestHostSpec(fixture.dir), []corespec.GatekeeperConfig{{
+		failure, err := eng.RunCommands(context.Background(), guardTestHostSpec(fixture.dir, CommandSpec{
 			Name:           "focused-json",
 			Command:        []string{fixture.goExe, "test", "-json", "-run", "^TestExisting$", "./..."},
 			WorkingDir:     ".",
 			Timeout:        "60s",
 			ExpectExitCode: 0,
-		}})
+		}))
 		require.NoError(t, err)
 		assert.Nil(t, failure)
 	})
 
 	t.Run("no test files package does not trigger", func(t *testing.T) {
-		failure, err := eng.RunGatekeepers(context.Background(), guardTestHostSpec(fixture.dir), []corespec.GatekeeperConfig{{
+		failure, err := eng.RunCommands(context.Background(), guardTestHostSpec(fixture.dir, CommandSpec{
 			Name:           "empty",
 			Command:        []string{fixture.goExe, "test", "-run", "^TestRenamed$", "./empty"},
 			WorkingDir:     ".",
 			Timeout:        "60s",
 			ExpectExitCode: 0,
-		}})
+		}))
 		require.NoError(t, err)
 		assert.Nil(t, failure)
 	})
@@ -655,25 +654,25 @@ func TestHostEngineGoTestWarningProvenance(t *testing.T) {
 
 	for _, flag := range []string{"-v", "-json"} {
 		t.Run(flag+" passing test logging warning passes", func(t *testing.T) {
-			failure, err := eng.RunGatekeepers(context.Background(), guardTestHostSpec(fixture.dir), []corespec.GatekeeperConfig{{
+			failure, err := eng.RunCommands(context.Background(), guardTestHostSpec(fixture.dir, CommandSpec{
 				Name:           "test-output",
 				Command:        []string{fixture.goExe, "test", flag, "-run", "^TestReportsCapturedOutput$", "."},
 				WorkingDir:     ".",
 				Timeout:        "60s",
 				ExpectExitCode: 0,
-			}})
+			}))
 			require.NoError(t, err)
 			assert.Nil(t, failure)
 		})
 
 		t.Run(flag+" genuine no-match warning fails", func(t *testing.T) {
-			failure, err := eng.RunGatekeepers(context.Background(), guardTestHostSpec(fixture.dir), []corespec.GatekeeperConfig{{
+			failure, err := eng.RunCommands(context.Background(), guardTestHostSpec(fixture.dir, CommandSpec{
 				Name:           "test-output",
 				Command:        []string{fixture.goExe, "test", flag, "-run", "^TestRenamed$", "."},
 				WorkingDir:     ".",
 				Timeout:        "60s",
 				ExpectExitCode: 0,
-			}})
+			}))
 			require.NoError(t, err)
 			require.NotNil(t, failure)
 			assert.Contains(t, failure.Stdout+failure.Stderr, goTestNoTestsWarning)
@@ -682,18 +681,19 @@ func TestHostEngineGoTestWarningProvenance(t *testing.T) {
 	}
 }
 
-func TestPodmanEngineRunGatekeepersInterceptsGoTestRunZeroMatch(t *testing.T) {
+func TestPodmanEngineRunCommandsInterceptsGoTestRunZeroMatch(t *testing.T) {
 	t.Parallel()
 
 	ws := t.TempDir()
-	baseSpec := func() GatekeeperRunSpec {
-		return GatekeeperRunSpec{
+	baseSpec := func(commands ...CommandSpec) CommandBatchSpec {
+		return CommandBatchSpec{
 			Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.PodmanRuntime, Image: "alpine:latest", Network: "bridge"},
 			HostWorkspaceDir: ws,
 			HostOS:           "linux",
+			Commands:         commands,
 		}
 	}
-	gk := corespec.GatekeeperConfig{
+	gk := CommandSpec{
 		Name:           "unit",
 		Command:        []string{"go", "test", "-run", "TestFoo", "./..."},
 		WorkingDir:     ".",
@@ -708,10 +708,10 @@ func TestPodmanEngineRunGatekeepersInterceptsGoTestRunZeroMatch(t *testing.T) {
 		t.Parallel()
 		runner := &guardTestCommandRunner{stdout: "PASS\n", stderr: warning}
 		eng := NewPodmanEngine(PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
-		failure, err := eng.RunGatekeepers(context.Background(), baseSpec(), []corespec.GatekeeperConfig{gk})
+		failure, err := eng.RunCommands(context.Background(), baseSpec(gk))
 		require.NoError(t, err)
 		require.NotNil(t, failure)
-		assert.Equal(t, "unit", failure.Name)
+		assert.Equal(t, "unit", failure.CommandName)
 		assert.Equal(t, 0, failure.ExitCode)
 		assert.Equal(t, "PASS\n", failure.Stdout)
 		assert.Contains(t, failure.Stderr, warning)
@@ -724,11 +724,12 @@ func TestPodmanEngineRunGatekeepersInterceptsGoTestRunZeroMatch(t *testing.T) {
 		runner := &guardTestCommandRunner{stdout: "PASS\n", stderr: warning}
 		eng := NewPodmanEngine(PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
 		spec := baseSpec()
-		spec.ExistingContainerName = "sofa-node-1-abcdef"
-		failure, err := eng.RunGatekeepers(context.Background(), spec, []corespec.GatekeeperConfig{gk})
+		spec.ContainerName = "sofa-node-1-abcdef"
+		spec.Commands = []CommandSpec{gk}
+		failure, err := eng.RunCommands(context.Background(), spec)
 		require.NoError(t, err)
 		require.NotNil(t, failure)
-		assert.Equal(t, "unit", failure.Name)
+		assert.Equal(t, "unit", failure.CommandName)
 		assert.Equal(t, 0, failure.ExitCode)
 		assert.Contains(t, failure.Stderr, warning)
 		assert.Contains(t, failure.Message, "go test -run")
@@ -739,7 +740,7 @@ func TestPodmanEngineRunGatekeepersInterceptsGoTestRunZeroMatch(t *testing.T) {
 		t.Parallel()
 		runner := &guardTestCommandRunner{stdout: packageListAllNoMatch}
 		eng := NewPodmanEngine(PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
-		failure, err := eng.RunGatekeepers(context.Background(), baseSpec(), []corespec.GatekeeperConfig{gk})
+		failure, err := eng.RunCommands(context.Background(), baseSpec(gk))
 		require.NoError(t, err)
 		require.NotNil(t, failure)
 		assert.Equal(t, packageListAllNoMatch, failure.Stdout)
@@ -753,8 +754,9 @@ func TestPodmanEngineRunGatekeepersInterceptsGoTestRunZeroMatch(t *testing.T) {
 		runner := &guardTestCommandRunner{stdout: packageListAllNoMatch}
 		eng := NewPodmanEngine(PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
 		spec := baseSpec()
-		spec.ExistingContainerName = "sofa-node-1-abcdef"
-		failure, err := eng.RunGatekeepers(context.Background(), spec, []corespec.GatekeeperConfig{gk})
+		spec.ContainerName = "sofa-node-1-abcdef"
+		spec.Commands = []CommandSpec{gk}
+		failure, err := eng.RunCommands(context.Background(), spec)
 		require.NoError(t, err)
 		require.NotNil(t, failure)
 		assert.Equal(t, packageListAllNoMatch, failure.Stdout)
@@ -766,7 +768,7 @@ func TestPodmanEngineRunGatekeepersInterceptsGoTestRunZeroMatch(t *testing.T) {
 		t.Parallel()
 		runner := &guardTestCommandRunner{stdout: packageListPartial}
 		eng := NewPodmanEngine(PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
-		failure, err := eng.RunGatekeepers(context.Background(), baseSpec(), []corespec.GatekeeperConfig{gk})
+		failure, err := eng.RunCommands(context.Background(), baseSpec(gk))
 		require.NoError(t, err)
 		assert.Nil(t, failure)
 		assert.Equal(t, 1, runner.calls)
@@ -777,8 +779,9 @@ func TestPodmanEngineRunGatekeepersInterceptsGoTestRunZeroMatch(t *testing.T) {
 		runner := &guardTestCommandRunner{stdout: packageListPartial}
 		eng := NewPodmanEngine(PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
 		spec := baseSpec()
-		spec.ExistingContainerName = "sofa-node-1-abcdef"
-		failure, err := eng.RunGatekeepers(context.Background(), spec, []corespec.GatekeeperConfig{gk})
+		spec.ContainerName = "sofa-node-1-abcdef"
+		spec.Commands = []CommandSpec{gk}
+		failure, err := eng.RunCommands(context.Background(), spec)
 		require.NoError(t, err)
 		assert.Nil(t, failure)
 		assert.Equal(t, 1, runner.calls)
@@ -790,7 +793,7 @@ func TestPodmanEngineRunGatekeepersInterceptsGoTestRunZeroMatch(t *testing.T) {
 		eng := NewPodmanEngine(PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
 		noRun := gk
 		noRun.Command = []string{"go", "test", "./..."}
-		failure, err := eng.RunGatekeepers(context.Background(), baseSpec(), []corespec.GatekeeperConfig{noRun})
+		failure, err := eng.RunCommands(context.Background(), baseSpec(noRun))
 		require.NoError(t, err)
 		assert.Nil(t, failure)
 		assert.Equal(t, 1, runner.calls)
@@ -902,9 +905,10 @@ func guardTestEnv(binDir string) []string {
 	return append(out, "PATH="+pathValue)
 }
 
-func guardTestHostSpec(ws string) GatekeeperRunSpec {
-	return GatekeeperRunSpec{
+func guardTestHostSpec(ws string, commands ...CommandSpec) CommandBatchSpec {
+	return CommandBatchSpec{
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"},
 		HostWorkspaceDir: ws,
+		Commands:         commands,
 	}
 }

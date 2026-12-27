@@ -19,7 +19,6 @@ import (
 	"github.com/lonegunmanb/sofa/nib/harness/installer"
 	"github.com/lonegunmanb/sofa/nib/model"
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
-	corespec "github.com/lonegunmanb/sofa/nib/spec"
 )
 
 const (
@@ -76,8 +75,8 @@ const (
 	// ContainerPreviousEpochDir is the read-only previous-baseline reference root mounted into a
 	// shared node container. It contains workspace/ and artifacts/ for the rework's prior attempt.
 	ContainerPreviousEpochDir = "/.sofa/ro/prev_epoch"
-	// GatekeeperResultOutputLimit bounds the trailing output captured for a passed gatekeeper.
-	GatekeeperResultOutputLimit = 8 << 10
+	// CommandResultOutputLimit bounds the trailing output captured for a passed command.
+	CommandResultOutputLimit = 8 << 10
 )
 
 // ContainerHarnessSlotDir returns the deduplicated read-only harness mount path for slot index.
@@ -496,10 +495,32 @@ type ExecResult struct {
 	ExitCode int
 }
 
-// GatekeeperRunSpec configures the container environment and mounts for RunGatekeepers.
-type GatekeeperRunSpec struct {
-	Sandbox              sandboxspec.SandboxConfig
-	HostWorkspaceDir     string
+// CommandSpec describes one deterministic command executed by RunCommands.
+type CommandSpec struct {
+	Name                 string
+	Command              []string
+	WorkingDir           string
+	Timeout              string
+	ExpectExitCode       int
+	RequireCleanWorktree bool
+}
+
+// CommandBatchSpec configures the container environment and mounts for RunCommands.
+type CommandBatchSpec struct {
+	Sandbox          sandboxspec.SandboxConfig
+	Commands         []CommandSpec
+	HostWorkspaceDir string
+	// ContainerName, when non-empty, makes RunCommands execute every command inside the
+	// already-running node container instead of starting one short-lived container per command.
+	ContainerName string
+	// ContainerPrefix names short-lived containers. Empty defaults to "nib-cmd-"; only
+	// [a-z0-9-] is allowed and path separators or whitespace are rejected.
+	ContainerPrefix string
+	// ContainerRoot is the in-container root. Empty defaults to DefaultContainerRoot ("/.nib").
+	ContainerRoot string
+	// ContainerBundleRoot is the in-container bundle mount. Empty defaults to
+	// NormalizeContainerRoot(ContainerRoot) + "/bundle".
+	ContainerBundleRoot  string
 	BundleDir            string
 	ImportsDir           string
 	ArtifactsDir         string
@@ -508,48 +529,63 @@ type GatekeeperRunSpec struct {
 	// NestingEnv carries the dispatch-resolved container_nesting env_refs values that are
 	// forwarded exclusively to a short-lived nesting Sidecar container.
 	NestingEnv map[string]string
-	// ExistingContainerName, when non-empty, makes RunGatekeepers execute every gatekeeper
-	// command inside the already-running node container instead of starting one short-lived
-	// container per gatekeeper.
-	ExistingContainerName string
 	// AllocatedDevices drives both the container CDI flags and the host CUDA_VISIBLE_DEVICES
-	// overlay, so a gatekeeper can never see a card the worker was not leased.
+	// overlay, so a command can never see a card the worker was not leased.
 	AllocatedDevices []model.AllocatedDevice
-	// Results, when non-nil, receives one entry per gatekeeper that passed, carrying its trailing
-	// output. It is a pointer so the frozen RunGatekeepers signature stays unchanged.
-	Results *[]GatekeeperRunResult
+	// Results, when non-nil, receives one entry per command that passed, carrying its trailing
+	// output.
+	Results *[]CommandRunResult
 }
 
-// GatekeeperRunResult captures the trailing output of one passed gatekeeper so a review round can
-// report what the gate actually printed without re-running it.
-type GatekeeperRunResult struct {
+// DefaultCommandContainerPrefix is the container-name prefix used when CommandBatchSpec leaves
+// ContainerPrefix empty.
+const DefaultCommandContainerPrefix = "nib-cmd-"
+
+// ResolveCommandContainerPrefix validates a command container prefix. Empty selects
+// DefaultCommandContainerPrefix; non-empty values may contain only [a-z0-9-].
+func ResolveCommandContainerPrefix(prefix string) (string, error) {
+	if prefix == "" {
+		return DefaultCommandContainerPrefix, nil
+	}
+	for _, r := range prefix {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			continue
+		}
+		return "", fmt.Errorf("command container prefix %q must contain only [a-z0-9-]", prefix)
+	}
+	return prefix, nil
+}
+
+// CommandRunResult captures the trailing output of one passed command so a caller can report
+// what the command printed without re-running it.
+type CommandRunResult struct {
 	Name       string
 	ExitCode   int
 	OutputTail string
 }
 
-// GatekeeperFailure captures deterministic evidence when a gatekeeper command fails, times out,
-// or leaves workspace modifications under require_clean_worktree = true.
-type GatekeeperFailure struct {
-	Name             string
-	Command          []string
-	ExitCode         int
-	ExpectedExitCode int
-	TimedOut         bool
-	DirtyFiles       []string
-	Stdout           string
-	Stderr           string
+// CommandFailure captures deterministic evidence when a command fails, times out, or leaves
+// workspace modifications under require_clean_worktree = true.
+type CommandFailure struct {
+	CommandName string
+	Command     []string
+	ExitCode    int
+	Expected    int
+	Stdout      string
+	Stderr      string
+	DirtyPaths  []string
+	TimedOut    bool
 	// Message carries an actionable explanation for synthetic failures that exit as expected
 	// (for example, `go test -run` matching zero tests). It is empty for ordinary exit-code,
 	// timeout, and clean-tree failures.
 	Message string
 }
 
-// Engine abstracts container platform detection, in-container exec, and deterministic gatekeepers.
+// Engine abstracts container platform detection, in-container exec, and deterministic commands.
 type Engine interface {
 	DetectPlatform(ctx context.Context) (Platform, error)
 	Exec(ctx context.Context, containerName, workDir string, command []string, env map[string]string, stdin io.Reader) (ExecResult, error)
-	RunGatekeepers(ctx context.Context, spec GatekeeperRunSpec, gatekeepers []corespec.GatekeeperConfig) (*GatekeeperFailure, error)
+	RunCommands(ctx context.Context, spec CommandBatchSpec) (*CommandFailure, error)
 	// StartManagedContainer starts a single long-lived managed container. It is called at most
 	// once per execution and never for host-runtime workers.
 	StartManagedContainer(ctx context.Context, spec ManagedContainerSpec) (ManagedContainerHandle, error)
@@ -991,7 +1027,7 @@ func appendRunModeArgs(
 
 	// Podman defaults to --http-proxy=true, forwarding host proxy variables rewritten to
 	// http://_gateway:<port>. That address is unreachable inside Linux containers, so implicit
-	// injection would break harness plugins and gatekeepers. Explicit Env entries still apply.
+	// injection would break harness plugins and commands. Explicit Env entries still apply.
 	// Docker and nerdctl do not inject proxies, so the flag is podman-only.
 	if backend.DisablePodmanHTTPProxy {
 		args = append(args, "--http-proxy=false")
@@ -1379,8 +1415,8 @@ func validateHandshakeEnvEntry(entry string) error {
 	if !ok || key == "" {
 		return fmt.Errorf("handshake env entry %q must be in KEY=VALUE format", entry)
 	}
-	if key != "SOFA_HARNESS_PLUGIN" && key != "NIB_HARNESS_PLUGIN" && !strings.HasPrefix(key, "PLUGIN_") {
-		return fmt.Errorf("handshake env key %q is forbidden: only SOFA_HARNESS_PLUGIN, NIB_HARNESS_PLUGIN and PLUGIN_* are permitted", key)
+	if key != "NIB_HARNESS_PLUGIN" && !strings.HasPrefix(key, "PLUGIN_") {
+		return fmt.Errorf("handshake env key %q is forbidden: only NIB_HARNESS_PLUGIN and PLUGIN_* are permitted", key)
 	}
 	return nil
 }
@@ -1544,12 +1580,7 @@ func RelocateContainerCommandArgsWithTargets(
 	hostWorkspaceDir string,
 ) []string {
 	bundleRoot := targetOrCanonical(targets.BundleRoot, ContainerROBundleDir)
-	var out []string
-	if bundleRoot == "/.sofa/bundle" {
-		out = RelocateBundleCommandArgs(args, dirs.BundleDir, hostWorkspaceDir)
-	} else {
-		out = RelocateBundleCommandArgsWithRoot(args, dirs.BundleDir, hostWorkspaceDir, bundleRoot)
-	}
+	out := RelocateBundleCommandArgsWithRoot(args, dirs.BundleDir, hostWorkspaceDir, bundleRoot)
 	extraRoots := containerCommandRootsWithTargets(ContainerCommandDirs{
 		ImportsDir:   dirs.ImportsDir,
 		ArtifactsDir: dirs.ArtifactsDir,
@@ -1561,13 +1592,6 @@ func RelocateContainerCommandArgsWithTargets(
 		return out
 	}
 	return relocateLegacyCommandArgs(out, extraRoots, containerRootRewrite)
-}
-
-// RelocateBundleCommandArgs rewrites bundle paths for the legacy sofa container layout. It
-// delegates to RelocateBundleCommandArgsWithRoot with the transitional "/.sofa/bundle" root until
-// gatekeeper relocation is retired.
-func RelocateBundleCommandArgs(args []string, bundleDir, hostWorkspaceDir string) []string {
-	return RelocateBundleCommandArgsWithRoot(args, bundleDir, hostWorkspaceDir, "/.sofa/bundle")
 }
 
 // RelocateBundleCommandArgsWithRoot rewrites backed legacy bundle paths and clean bundle-relative
@@ -1799,9 +1823,9 @@ func parseHostPort(raw string) (int, error) {
 	return port, err
 }
 
-// gatekeeperOutputTail joins the stdout and stderr of a passed gatekeeper and keeps only its last
-// GatekeeperResultOutputLimit bytes, so a chatty command cannot inflate a run checkpoint.
-func gatekeeperOutputTail(stdout, stderr string) string {
+// commandOutputTail joins the stdout and stderr of a passed command and keeps only its last
+// CommandResultOutputLimit bytes, so a chatty command cannot inflate a run checkpoint.
+func commandOutputTail(stdout, stderr string) string {
 	combined := stdout
 	if stderr != "" {
 		if combined != "" && !strings.HasSuffix(combined, "\n") {
@@ -1809,21 +1833,21 @@ func gatekeeperOutputTail(stdout, stderr string) string {
 		}
 		combined += stderr
 	}
-	if len(combined) <= GatekeeperResultOutputLimit {
+	if len(combined) <= CommandResultOutputLimit {
 		return combined
 	}
-	return combined[len(combined)-GatekeeperResultOutputLimit:]
+	return combined[len(combined)-CommandResultOutputLimit:]
 }
 
-// appendGatekeeperResult records the trailing output of one passed gatekeeper. A nil Results slice
-// keeps RunGatekeepers a pure pass/fail check.
-func appendGatekeeperResult(spec GatekeeperRunSpec, name string, exitCode int, stdout, stderr string) {
+// appendCommandResult records the trailing output of one passed command. A nil Results slice
+// keeps RunCommands a pure pass/fail check.
+func appendCommandResult(spec CommandBatchSpec, name string, exitCode int, stdout, stderr string) {
 	if spec.Results == nil {
 		return
 	}
-	*spec.Results = append(*spec.Results, GatekeeperRunResult{
+	*spec.Results = append(*spec.Results, CommandRunResult{
 		Name:       SanitizeProcessOutput(name),
 		ExitCode:   exitCode,
-		OutputTail: SanitizeProcessOutput(gatekeeperOutputTail(stdout, stderr)),
+		OutputTail: SanitizeProcessOutput(commandOutputTail(stdout, stderr)),
 	})
 }

@@ -65,7 +65,7 @@ func TestWorkerRunnerSharedEpochContainerLifecycle(t *testing.T) {
 
 	// One gatekeeper failure forces a second Work round plus a second gatekeeper and QC round.
 	h := newNestingHarness(t, nestingOptions{
-		gatekeeperFailures: []*sandboxruntime.GatekeeperFailure{{
+		gatekeeperFailures: []*runner.GatekeeperFailure{{
 			Name:             "unit",
 			Command:          []string{"go", "test", "./..."},
 			ExitCode:         1,
@@ -80,7 +80,7 @@ func TestWorkerRunnerSharedEpochContainerLifecycle(t *testing.T) {
 	h.engine.onStartNode = func(spec sandboxruntime.ManagedContainerSpec) {
 		containerName = spec.ContainerName
 	}
-	h.engine.onRun = func(spec sandboxruntime.GatekeeperRunSpec) {
+	h.engine.onRun = func(spec runner.GatekeeperRunSpec) {
 		gatekeeperRounds++
 		require.Equal(t, containerName, spec.ExistingContainerName,
 			"gatekeeper round %d must exec into the epoch container instead of starting its own", gatekeeperRounds)
@@ -402,7 +402,7 @@ func TestWorkerRunnerContainerGatekeeperWorkspaceWritesAreRestored(t *testing.T)
 	var warnings []string
 	h := newNestingHarness(t, nestingOptions{maxGatekeeperReworks: 1})
 	var forgedPath string
-	h.engine.onRun = func(spec sandboxruntime.GatekeeperRunSpec) {
+	h.engine.onRun = func(spec runner.GatekeeperRunSpec) {
 		forgedPath = filepath.Join(spec.HostWorkspaceDir, "allowed", "forged.txt")
 		require.NoError(t, os.MkdirAll(filepath.Dir(forgedPath), 0o755))
 		require.NoError(t, os.WriteFile(forgedPath, []byte("forged"), 0o644))

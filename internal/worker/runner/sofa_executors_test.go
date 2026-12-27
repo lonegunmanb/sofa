@@ -29,7 +29,6 @@ import (
 	mcppkg "github.com/lonegunmanb/sofa/nib/mcp"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/redact"
-	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	nibworker "github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 
@@ -921,7 +920,7 @@ func TestSofaWorkerExecutorGatekeeperReworkLoop(t *testing.T) {
 		}),
 	}}
 	rig := newSofaExecRig(t, launcher)
-	rig.sandbox.failures = []*sandboxruntime.GatekeeperFailure{
+	rig.sandbox.failures = []*runner.GatekeeperFailure{
 		{Name: "unit", Command: []string{"go", "test", "./..."}, ExitCode: 1, ExpectedExitCode: 0, Stderr: "FAIL: TestFeature"},
 		nil,
 	}
@@ -1837,7 +1836,7 @@ func TestSofaMergeTaskExecutorConflictAndGatekeeperFailures(t *testing.T) {
 		rig := newSofaExecMergeRig(t)
 		sofaExecSeedBranch(rig.git.fakeGitAdapter, candidate, shaCkpt1)
 		rig.git.rebaseOutcomes = []git.RebaseOutcome{{TargetSHA: shaBase, RebasedSHA: shaRebase}}
-		rig.sandbox.failures = []*sandboxruntime.GatekeeperFailure{{
+		rig.sandbox.failures = []*runner.GatekeeperFailure{{
 			Name: "reg", Command: []string{"true"}, ExitCode: 1, ExpectedExitCode: 0, Stderr: "gatekeeper boom",
 		}}
 		task := newSofaExecMergeTask(t, req, "task-gatekeeper-merge", 1, 1, "lease-gatekeeper-merge")

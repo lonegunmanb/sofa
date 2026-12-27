@@ -13,7 +13,6 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/git"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	"github.com/stretchr/testify/assert"
@@ -43,13 +42,13 @@ func TestHostEngineExecStdinStdoutEnvMerge(t *testing.T) {
 		"PATH=" + os.Getenv("PATH"),
 		"BASE_ONLY=base",
 		"OVERLAY=base",
-		"SOFA_API_TOKEN=must-be-stripped",
+		"NIB_API_TOKEN=must-be-stripped",
 	})
 	res, err := eng.Exec(
 		t.Context(),
 		"ignored-container-name",
 		t.TempDir(),
-		[]string{"sh", "-c", `cat; printf '|%s|%s|%s' "$OVERLAY" "$BASE_ONLY" "${SOFA_API_TOKEN:-absent}"; exit 3`},
+		[]string{"sh", "-c", `cat; printf '|%s|%s|%s' "$OVERLAY" "$BASE_ONLY" "${NIB_API_TOKEN:-absent}"; exit 3`},
 		map[string]string{"OVERLAY": "overlay"},
 		strings.NewReader("hello-stdin"),
 	)
@@ -74,7 +73,7 @@ func TestHostEngineExecNilContextAndEmptyCommand(t *testing.T) {
 	assert.Contains(t, err.Error(), "command")
 }
 
-func TestHostEngineRunGatekeepersExitCodeAndExpectation(t *testing.T) {
+func TestHostEngineRunCommandsExitCodeAndExpectation(t *testing.T) {
 	t.Parallel()
 	requireHostShell(t)
 
@@ -82,10 +81,10 @@ func TestHostEngineRunGatekeepersExitCodeAndExpectation(t *testing.T) {
 	ws := t.TempDir()
 
 	okCommand := []string{"sh", "-c", "echo gk-out; echo gk-err >&2; exit 0"}
-	failure, err := eng.RunGatekeepers(t.Context(), runtime.GatekeeperRunSpec{
+	failure, err := runCommands(eng, t.Context(), runtime.CommandBatchSpec{
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"},
 		HostWorkspaceDir: ws,
-	}, []workerspec.GatekeeperConfig{{
+	}, []runtime.CommandSpec{{
 		Name:           "ok",
 		Command:        okCommand,
 		WorkingDir:     ".",
@@ -96,10 +95,10 @@ func TestHostEngineRunGatekeepersExitCodeAndExpectation(t *testing.T) {
 	assert.Nil(t, failure)
 
 	mismatchCommand := []string{"sh", "-c", "echo bad-out; echo bad-err >&2; exit 5"}
-	failure, err = eng.RunGatekeepers(t.Context(), runtime.GatekeeperRunSpec{
+	failure, err = runCommands(eng, t.Context(), runtime.CommandBatchSpec{
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"},
 		HostWorkspaceDir: ws,
-	}, []workerspec.GatekeeperConfig{{
+	}, []runtime.CommandSpec{{
 		Name:           "mismatch",
 		Command:        mismatchCommand,
 		WorkingDir:     ".",
@@ -108,19 +107,19 @@ func TestHostEngineRunGatekeepersExitCodeAndExpectation(t *testing.T) {
 	}})
 	require.NoError(t, err)
 	require.NotNil(t, failure)
-	assert.Equal(t, "mismatch", failure.Name)
+	assert.Equal(t, "mismatch", failure.CommandName)
 	assert.Equal(t, 5, failure.ExitCode)
-	assert.Equal(t, 0, failure.ExpectedExitCode)
+	assert.Equal(t, 0, failure.Expected)
 	assert.False(t, failure.TimedOut)
 	assert.Equal(t, mismatchCommand, failure.Command)
 	assert.Equal(t, "bad-out\n", failure.Stdout)
 	assert.Equal(t, "bad-err\n", failure.Stderr)
 
 	// ExpectExitCode is honored rather than hardcoded to zero.
-	failure, err = eng.RunGatekeepers(t.Context(), runtime.GatekeeperRunSpec{
+	failure, err = runCommands(eng, t.Context(), runtime.CommandBatchSpec{
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"},
 		HostWorkspaceDir: ws,
-	}, []workerspec.GatekeeperConfig{{
+	}, []runtime.CommandSpec{{
 		Name:           "expect-one",
 		Command:        []string{"sh", "-c", "exit 1"},
 		WorkingDir:     ".",
@@ -131,15 +130,15 @@ func TestHostEngineRunGatekeepersExitCodeAndExpectation(t *testing.T) {
 	assert.Nil(t, failure)
 }
 
-func TestHostEngineRunGatekeepersTimeoutSetsTimedOut(t *testing.T) {
+func TestHostEngineRunCommandsTimeoutSetsTimedOut(t *testing.T) {
 	t.Parallel()
 	requireHostShell(t)
 
 	eng := hostTestEngine([]string{"PATH=" + os.Getenv("PATH")})
-	failure, err := eng.RunGatekeepers(t.Context(), runtime.GatekeeperRunSpec{
+	failure, err := runCommands(eng, t.Context(), runtime.CommandBatchSpec{
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"},
 		HostWorkspaceDir: t.TempDir(),
-	}, []workerspec.GatekeeperConfig{{
+	}, []runtime.CommandSpec{{
 		Name:       "sleepy",
 		Command:    []string{"sh", "-c", "sleep 5"},
 		WorkingDir: ".",
@@ -148,10 +147,10 @@ func TestHostEngineRunGatekeepersTimeoutSetsTimedOut(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, failure)
 	assert.True(t, failure.TimedOut)
-	assert.Equal(t, "sleepy", failure.Name)
+	assert.Equal(t, "sleepy", failure.CommandName)
 }
 
-func TestHostEngineRunGatekeepersRequireCleanTreeRestoresDirtyFiles(t *testing.T) {
+func TestHostEngineRunCommandsRequireCleanWorktreeRestoresDirtyFiles(t *testing.T) {
 	requireHostShell(t)
 
 	ws := t.TempDir()
@@ -168,19 +167,19 @@ func TestHostEngineRunGatekeepersRequireCleanTreeRestoresDirtyFiles(t *testing.T
 	t.Setenv("TMPDIR", snapRoot)
 
 	eng := hostTestEngine([]string{"PATH=" + os.Getenv("PATH")})
-	failure, err := eng.RunGatekeepers(t.Context(), runtime.GatekeeperRunSpec{
+	failure, err := runCommands(eng, t.Context(), runtime.CommandBatchSpec{
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"},
 		HostWorkspaceDir: ws,
-	}, []workerspec.GatekeeperConfig{{
-		Name:             "mutating",
-		Command:          []string{"sh", "-c", "printf 'dirty' > clean.txt"},
-		WorkingDir:       ".",
-		Timeout:          "20s",
-		RequireCleanTree: true,
+	}, []runtime.CommandSpec{{
+		Name:                 "mutating",
+		Command:              []string{"sh", "-c", "printf 'dirty' > clean.txt"},
+		WorkingDir:           ".",
+		Timeout:              "20s",
+		RequireCleanWorktree: true,
 	}})
 	require.NoError(t, err)
 	require.NotNil(t, failure)
-	assert.Equal(t, []string{"clean.txt"}, failure.DirtyFiles)
+	assert.Equal(t, []string{"clean.txt"}, failure.DirtyPaths)
 	assert.False(t, failure.TimedOut)
 
 	restored, err := os.ReadFile(filepath.Join(ws, "clean.txt"))
@@ -191,11 +190,11 @@ func TestHostEngineRunGatekeepersRequireCleanTreeRestoresDirtyFiles(t *testing.T
 	entries, err := os.ReadDir(snapRoot)
 	require.NoError(t, err)
 	for _, entry := range entries {
-		assert.False(t, strings.HasPrefix(entry.Name(), "sofa-gk-snap-"), "snapshot backup %q must be cleaned up", entry.Name())
+		assert.False(t, strings.HasPrefix(entry.Name(), "nib-cmd-snap-"), "snapshot backup %q must be cleaned up", entry.Name())
 	}
 }
 
-func TestHostEngineRunGatekeepersRelocatesBundleArgs(t *testing.T) {
+func TestHostEngineRunCommandsRelocatesBundleArgs(t *testing.T) {
 	t.Parallel()
 	requireHostShell(t)
 
@@ -210,13 +209,13 @@ func TestHostEngineRunGatekeepersRelocatesBundleArgs(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(ws, "config", "probe.sh"), []byte("echo workspace-hit\n"), 0o644))
 
 	eng := hostTestEngine([]string{"PATH=" + os.Getenv("PATH")})
-	spec := runtime.GatekeeperRunSpec{
+	spec := runtime.CommandBatchSpec{
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"},
 		HostWorkspaceDir: ws,
 		BundleDir:        bundleDir,
 	}
 
-	failure, err := eng.RunGatekeepers(t.Context(), spec, []workerspec.GatekeeperConfig{
+	failure, err := runCommands(eng, t.Context(), spec, []runtime.CommandSpec{
 		{
 			Name:       "bundle_config",
 			Command:    []string{"sh", "config/probe.sh"},
@@ -229,7 +228,7 @@ func TestHostEngineRunGatekeepersRelocatesBundleArgs(t *testing.T) {
 
 	// Remove the workspace copy so the bundle copy for modules/ is used.
 	require.NoError(t, os.Remove(filepath.Join(ws, "config", "probe.sh")))
-	failure, err = eng.RunGatekeepers(t.Context(), spec, []workerspec.GatekeeperConfig{
+	failure, err = runCommands(eng, t.Context(), spec, []runtime.CommandSpec{
 		{
 			Name:       "bundle_modules",
 			Command:    []string{"sh", "modules/sub/probe.sh"},
@@ -241,7 +240,7 @@ func TestHostEngineRunGatekeepersRelocatesBundleArgs(t *testing.T) {
 	assert.Nil(t, failure)
 }
 
-func TestHostEngineRunGatekeepersRelocationPassesHostPath(t *testing.T) {
+func TestHostEngineRunCommandsRelocationPassesHostPath(t *testing.T) {
 	t.Parallel()
 	requireHostShell(t)
 
@@ -255,11 +254,11 @@ func TestHostEngineRunGatekeepersRelocationPassesHostPath(t *testing.T) {
 
 	eng := hostTestEngine([]string{"PATH=" + os.Getenv("PATH")})
 	outFile := filepath.Join(t.TempDir(), "recorded.txt")
-	failure, err := eng.RunGatekeepers(t.Context(), runtime.GatekeeperRunSpec{
+	failure, err := runCommands(eng, t.Context(), runtime.CommandBatchSpec{
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"},
 		HostWorkspaceDir: ws,
 		BundleDir:        bundleDir,
-	}, []workerspec.GatekeeperConfig{{
+	}, []runtime.CommandSpec{{
 		Name:       "record",
 		Command:    []string{"sh", "config/record.sh", outFile},
 		WorkingDir: ".",
@@ -273,7 +272,7 @@ func TestHostEngineRunGatekeepersRelocationPassesHostPath(t *testing.T) {
 	assert.NotContains(t, string(recorded), "/.sofa/bundle/")
 }
 
-func TestHostEngineRunGatekeepersRejectsWorkingDirEscape(t *testing.T) {
+func TestHostEngineRunCommandsRejectsWorkingDirEscape(t *testing.T) {
 	t.Parallel()
 	requireHostShell(t)
 
@@ -282,10 +281,10 @@ func TestHostEngineRunGatekeepersRejectsWorkingDirEscape(t *testing.T) {
 	marker := filepath.Join(ws, "ran.marker")
 
 	for _, bad := range []string{"..", "../outside", "/tmp/absolute", "C:/windows", `sub\dir`} {
-		_, err := eng.RunGatekeepers(t.Context(), runtime.GatekeeperRunSpec{
+		_, err := runCommands(eng, t.Context(), runtime.CommandBatchSpec{
 			Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"},
 			HostWorkspaceDir: ws,
-		}, []workerspec.GatekeeperConfig{{
+		}, []runtime.CommandSpec{{
 			Name:       "escape",
 			Command:    []string{"sh", "-c", "touch ran.marker"},
 			WorkingDir: bad,
@@ -388,7 +387,7 @@ func TestDispatchEngineRouting(t *testing.T) {
 		assert.Contains(t, runner.recorded[0].args, "ctr-1")
 	})
 
-	t.Run("run gatekeepers routes on sandbox runtime", func(t *testing.T) {
+	t.Run("run commands routes on sandbox runtime", func(t *testing.T) {
 		t.Parallel()
 		runner := &scriptedCmdRunner{handler: func(_ context.Context, _ string, args []string, _ io.Reader) (string, string, int, error) {
 			if len(args) > 0 && args[0] == "run" {
@@ -401,10 +400,10 @@ func TestDispatchEngineRouting(t *testing.T) {
 			Container: runtime.NewPodmanEngine(runtime.PodmanEngineOptions{Runner: runner}),
 		})
 
-		_, err := dispatch.RunGatekeepers(t.Context(), runtime.GatekeeperRunSpec{
+		_, err := runCommands(dispatch, t.Context(), runtime.CommandBatchSpec{
 			Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"},
 			HostWorkspaceDir: t.TempDir(),
-		}, []workerspec.GatekeeperConfig{{
+		}, []runtime.CommandSpec{{
 			Name:       "host-gk",
 			Command:    []string{"sh", "-c", "printf host-gk"},
 			WorkingDir: ".",
@@ -413,11 +412,11 @@ func TestDispatchEngineRouting(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, runner.recorded, "host runtime must not invoke the container engine")
 
-		_, err = dispatch.RunGatekeepers(t.Context(), runtime.GatekeeperRunSpec{
+		_, err = runCommands(dispatch, t.Context(), runtime.CommandBatchSpec{
 			Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
 			HostWorkspaceDir: t.TempDir(),
 			HostOS:           "linux",
-		}, []workerspec.GatekeeperConfig{{
+		}, []runtime.CommandSpec{{
 			Name:       "container-gk",
 			Command:    []string{"sh", "-c", "exit 0"},
 			WorkingDir: ".",
@@ -445,7 +444,9 @@ func TestSanitizeHostBaseEnvParityBetweenPackages(t *testing.T) {
 		"APP_API_TOKEN=a",
 		"SOFA_API_TOKEN=b",
 		"SOFA_HARNESS_PLUGIN=c",
+		"SOFA_TOOL_X=sofa-tool",
 		"NIB_HARNESS_PLUGIN=n",
+		"NIB_TOOL_X=nib-tool",
 		"PLUGIN_X=d",
 		"GIT_DIR=e",
 		"GIT_WORK_TREE=f",
@@ -457,6 +458,56 @@ func TestSanitizeHostBaseEnvParityBetweenPackages(t *testing.T) {
 	want := harnessruntime.SanitizeHostBaseEnv(in)
 	got := runtime.SanitizeHostBaseEnv(in)
 	assert.True(t, slices.Equal(want, got), "sanitizer implementations must agree: want %v got %v", want, got)
+	assert.Contains(t, got, "SOFA_API_TOKEN=b")
+	assert.Contains(t, got, "SOFA_HARNESS_PLUGIN=c")
+	assert.Contains(t, got, "SOFA_TOOL_X=sofa-tool")
+	assert.NotContains(t, got, "APP_API_TOKEN=a")
+	assert.NotContains(t, got, "NIB_HARNESS_PLUGIN=n")
+	assert.NotContains(t, got, "NIB_TOOL_X=nib-tool")
+	assert.NotContains(t, got, "PLUGIN_X=d")
+
+	extended := runtime.SanitizeHostBaseEnvWithPolicy(in, []string{"SOFA_API_TOKEN"}, []string{"SOFA_TOOL_"})
+	assert.NotContains(t, extended, "SOFA_API_TOKEN=b")
+	assert.NotContains(t, extended, "SOFA_TOOL_X=sofa-tool")
+	assert.Contains(t, extended, "SOFA_HARNESS_PLUGIN=c")
+}
+
+func TestHostEngineExtraStripEnvPolicyAppliesToExecAndRunCommands(t *testing.T) {
+	t.Parallel()
+	requireHostShell(t)
+
+	base := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"SOFA_API_TOKEN=secret-token",
+		"SOFA_TOOL_X=secret-tool",
+		"KEEP=visible",
+	}
+	eng := runtime.NewHostEngine(runtime.HostEngineOptions{
+		BaseEnv:               func() []string { return base },
+		ExtraStripEnvKeys:     []string{"SOFA_API_TOKEN"},
+		ExtraStripEnvPrefixes: []string{"SOFA_TOOL_"},
+	})
+	probe := `printf '%s|%s|%s' "${SOFA_API_TOKEN:-absent}" "${SOFA_TOOL_X:-absent}" "$KEEP"`
+	res, err := eng.Exec(t.Context(), "", t.TempDir(), []string{"sh", "-c", probe}, nil, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "absent|absent|visible", res.Stdout)
+
+	scoped := eng.WithAllocatedDevices(nil)
+	results := []runtime.CommandRunResult{}
+	failure, err := runCommands(scoped, t.Context(), runtime.CommandBatchSpec{
+		Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"},
+		HostWorkspaceDir: t.TempDir(),
+		Results:          &results,
+	}, []runtime.CommandSpec{{
+		Name:       "env",
+		Command:    []string{"sh", "-c", probe},
+		WorkingDir: ".",
+		Timeout:    "20s",
+	}})
+	require.NoError(t, err)
+	require.Nil(t, failure)
+	require.Len(t, results, 1)
+	assert.Equal(t, "absent|absent|visible", results[0].OutputTail)
 }
 
 // TestHostEngineStopNodeContainerBlankIsANoOp pins the frozen Engine precondition split (QC-009):
@@ -602,12 +653,12 @@ func TestHostEngineGatekeeperChildSeesLeaseDeviceEnv(t *testing.T) {
 			ws := t.TempDir()
 			dump := filepath.Join(t.TempDir(), "gatekeeper-devices.txt")
 
-			failure, err := eng.RunGatekeepers(t.Context(), runtime.GatekeeperRunSpec{
+			failure, err := runCommands(eng, t.Context(), runtime.CommandBatchSpec{
 				Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"},
 				HostWorkspaceDir: ws,
 				HostOS:           "linux",
 				AllocatedDevices: tc.devices,
-			}, []workerspec.GatekeeperConfig{{
+			}, []runtime.CommandSpec{{
 				Name:           "dump-devices",
 				Command:        []string{"sh", "-c", `printf '%s' "$CUDA_VISIBLE_DEVICES" > ` + dump},
 				WorkingDir:     ".",
@@ -624,25 +675,25 @@ func TestHostEngineGatekeeperChildSeesLeaseDeviceEnv(t *testing.T) {
 	}
 }
 
-// TestHostEngineRunGatekeepersCapturesPassOutputTails pins slice 155's optional pass-state output
-// capture on the host engine: a passed gatekeeper records its trailing stdout+stderr, capped at
-// 8 KiB, and a failed one only reports through GatekeeperFailure.
-func TestHostEngineRunGatekeepersCapturesPassOutputTails(t *testing.T) {
+// TestHostEngineRunCommandsCapturesPassOutputTails pins slice 155's optional pass-state output
+// capture on the host engine: a passed command records its trailing stdout+stderr, capped at
+// 8 KiB, and a failed one only reports through CommandFailure.
+func TestHostEngineRunCommandsCapturesPassOutputTails(t *testing.T) {
 	t.Parallel()
 	requireHostShell(t)
 
 	eng := hostTestEngine([]string{"PATH=" + os.Getenv("PATH")})
 	ws := t.TempDir()
-	hostSpec := func(results *[]runtime.GatekeeperRunResult) runtime.GatekeeperRunSpec {
-		return runtime.GatekeeperRunSpec{
+	hostSpec := func(results *[]runtime.CommandRunResult) runtime.CommandBatchSpec {
+		return runtime.CommandBatchSpec{
 			Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"},
 			HostWorkspaceDir: ws,
 			Results:          results,
 		}
 	}
 
-	results := []runtime.GatekeeperRunResult{}
-	failure, err := eng.RunGatekeepers(t.Context(), hostSpec(&results), []workerspec.GatekeeperConfig{{
+	results := []runtime.CommandRunResult{}
+	failure, err := runCommands(eng, t.Context(), hostSpec(&results), []runtime.CommandSpec{{
 		Name:           "unit",
 		Command:        []string{"sh", "-c", "echo host-out; echo host-err >&2; exit 0"},
 		WorkingDir:     ".",
@@ -657,8 +708,8 @@ func TestHostEngineRunGatekeepersCapturesPassOutputTails(t *testing.T) {
 	assert.Equal(t, "host-out\nhost-err\n", results[0].OutputTail)
 
 	// The tail is bounded so a chatty gatekeeper cannot inflate a run checkpoint.
-	results = []runtime.GatekeeperRunResult{}
-	failure, err = eng.RunGatekeepers(t.Context(), hostSpec(&results), []workerspec.GatekeeperConfig{{
+	results = []runtime.CommandRunResult{}
+	failure, err = runCommands(eng, t.Context(), hostSpec(&results), []runtime.CommandSpec{{
 		Name:           "chatty",
 		Command:        []string{"sh", "-c", "i=0; while [ $i -lt 300 ]; do echo 0123456789012345678901234567890123456789; i=$((i+1)); done"},
 		WorkingDir:     ".",
@@ -671,9 +722,9 @@ func TestHostEngineRunGatekeepersCapturesPassOutputTails(t *testing.T) {
 	assert.LessOrEqual(t, len(results[0].OutputTail), 8<<10)
 	assert.True(t, strings.HasSuffix(results[0].OutputTail, "0123456789\n"))
 
-	// A failing gatekeeper is reported through GatekeeperFailure only.
-	results = []runtime.GatekeeperRunResult{}
-	failure, err = eng.RunGatekeepers(t.Context(), hostSpec(&results), []workerspec.GatekeeperConfig{{
+	// A failing command is reported through CommandFailure only.
+	results = []runtime.CommandRunResult{}
+	failure, err = runCommands(eng, t.Context(), hostSpec(&results), []runtime.CommandSpec{{
 		Name:           "broken",
 		Command:        []string{"sh", "-c", "exit 4"},
 		WorkingDir:     ".",

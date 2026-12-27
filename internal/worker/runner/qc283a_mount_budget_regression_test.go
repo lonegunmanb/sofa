@@ -12,12 +12,12 @@ import (
 	"testing"
 
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
+	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
-	corespec "github.com/lonegunmanb/sofa/nib/spec"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -182,11 +182,11 @@ func qc283aExecCommand(t *testing.T, args []string, container string) []string {
 	return slices.Clone(args[index+1:])
 }
 
-func qc283aSharedGatekeeperCommand(t *testing.T, runner *qc283aRecordingRunner, spec sandboxruntime.GatekeeperRunSpec, command []string) []string {
+func qc283aSharedGatekeeperCommand(t *testing.T, runner *qc283aRecordingRunner, spec GatekeeperRunSpec, command []string) []string {
 	t.Helper()
 	runner.runs = nil
 	engine := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{Runner: runner})
-	failure, err := engine.RunGatekeepers(context.Background(), spec, []corespec.GatekeeperConfig{{
+	failure, err := RunGatekeepers(context.Background(), engine, spec, []corespec.GatekeeperConfig{{
 		Name: "qc283a-shared", Command: command, Timeout: "3s",
 	}})
 	require.NoError(t, err)
@@ -250,7 +250,7 @@ func TestQC283ASharedGatekeeperAndToolBundleResolution(t *testing.T) {
 	}
 	require.NoError(t, os.WriteFile(filepath.Join(bundle, "config", "check.sh"), []byte("exit 0\n"), 0o644))
 
-	gatekeeperSpec := sandboxruntime.GatekeeperRunSpec{
+	gatekeeperSpec := GatekeeperRunSpec{
 		Sandbox:               sandboxspec.SandboxConfig{Runtime: "docker", Image: qc283aNonRootImage, Network: "bridge"},
 		HostOS:                "linux",
 		HostWorkspaceDir:      ws,

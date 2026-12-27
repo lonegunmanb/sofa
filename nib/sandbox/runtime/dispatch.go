@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"context"
-	corespec "github.com/lonegunmanb/sofa/nib/spec"
 	"io"
 	"strings"
 
@@ -73,12 +72,12 @@ func (d *DispatchEngine) ExecStream(ctx context.Context, containerName, workDir 
 	return d.container.ExecStream(ctx, containerName, workDir, command, env, stdin, stdoutStream, stderrStream)
 }
 
-// RunGatekeepers selects host execution exactly when the sandbox runtime is host.
-func (d *DispatchEngine) RunGatekeepers(ctx context.Context, spec GatekeeperRunSpec, gatekeepers []corespec.GatekeeperConfig) (*GatekeeperFailure, error) {
+// RunCommands selects host execution exactly when the sandbox runtime is host.
+func (d *DispatchEngine) RunCommands(ctx context.Context, spec CommandBatchSpec) (*CommandFailure, error) {
 	if spec.Sandbox.Runtime == sandboxspec.HostRuntime {
-		return d.host.RunGatekeepers(ctx, spec, gatekeepers)
+		return d.host.RunCommands(ctx, spec)
 	}
-	return d.container.RunGatekeepers(ctx, spec, gatekeepers)
+	return d.container.RunCommands(ctx, spec)
 }
 
 // StartManagedContainer always routes to the container engine: a shared long-lived managed

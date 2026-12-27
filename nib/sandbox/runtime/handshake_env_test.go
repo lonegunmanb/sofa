@@ -16,7 +16,7 @@ import (
 func TestBuildRunArgsAcceptsV1AndV2HarnessHandshakeCookies(t *testing.T) {
 	t.Parallel()
 
-	v1Cookie := "SOFA_HARNESS_PLUGIN=sofa-harness-v1"
+	v1Cookie := "NIB_HARNESS_PLUGIN=sofa-harness-v1"
 	v2Cookie := sdk.Handshake.MagicCookieKey + "=" + sdk.Handshake.MagicCookieValue
 	for _, cookie := range []string{v1Cookie, v2Cookie} {
 		layout := runtime.SessionMountLayout{

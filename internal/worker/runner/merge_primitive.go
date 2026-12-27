@@ -264,7 +264,7 @@ func runMergeGatekeepers(
 	if err != nil {
 		return nil, err
 	}
-	gkFailure, err := engine.RunGatekeepers(ctx, sandboxruntime.GatekeeperRunSpec{
+	gkFailure, err := RunGatekeepers(ctx, engine, GatekeeperRunSpec{
 		Sandbox:          req.Sandbox,
 		HostWorkspaceDir: tempWorkDir,
 		BundleDir:        req.BundleDir,

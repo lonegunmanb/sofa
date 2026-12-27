@@ -1445,31 +1445,34 @@ func (e *PodmanEngine) Port(ctx context.Context, containerName string, container
 	return "", fmt.Errorf("inspect port %d on container %q: retry loop exhausted", containerPort, target)
 }
 
-// RunGatekeepers sequentially executes each gatekeeper in an isolated short-lived container.
-// When RequireCleanTree is true, it snapshots pre-gatekeeper workspace state (preserving
+// RunCommands sequentially executes each command in an isolated short-lived container.
+// When RequireCleanWorktree is true, it snapshots pre-command workspace state (preserving
 // pre-existing uncommitted Worker edits) and rejects + restores any additions, deletions,
-// or mutations introduced by the gatekeeper.
+// or mutations introduced by the command.
 //
-// When ExistingContainerName is set every gatekeeper execs into the shared epoch container instead;
+// When ContainerName is set every command execs into the shared epoch container instead;
 // that path never judges the workspace, because the runner anchors and restores the epoch workspace
 // around each command itself.
-func (e *PodmanEngine) RunGatekeepers(ctx context.Context, spec GatekeeperRunSpec, gatekeepers []corespec.GatekeeperConfig) (*GatekeeperFailure, error) {
+func (e *PodmanEngine) RunCommands(ctx context.Context, spec CommandBatchSpec) (*CommandFailure, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if len(gatekeepers) == 0 {
+	if len(spec.Commands) == 0 {
 		return nil, nil
 	}
 	if err := spec.Sandbox.Validate(); err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(spec.HostWorkspaceDir) == "" {
-		return nil, errors.New("gatekeeper host workspace directory is required")
+		return nil, errors.New("command host workspace directory is required")
+	}
+	if _, err := ResolveCommandContainerPrefix(spec.ContainerPrefix); err != nil {
+		return nil, err
 	}
 
-	if existing := strings.TrimSpace(spec.ExistingContainerName); existing != "" {
-		for _, gk := range gatekeepers {
-			failure, err := e.execGatekeeper(ctx, spec, existing, gk)
+	if existing := strings.TrimSpace(spec.ContainerName); existing != "" {
+		for _, command := range spec.Commands {
+			failure, err := e.execCommand(ctx, spec, existing, command)
 			if err != nil {
 				if failure != nil {
 					return failure, err
@@ -1483,8 +1486,8 @@ func (e *PodmanEngine) RunGatekeepers(ctx context.Context, spec GatekeeperRunSpe
 		return nil, nil
 	}
 
-	for _, gk := range gatekeepers {
-		failure, err := e.runGatekeeper(ctx, spec, gk)
+	for _, command := range spec.Commands {
+		failure, err := e.runCommand(ctx, spec, command)
 		if err != nil {
 			if failure != nil {
 				return failure, err
@@ -1499,11 +1502,11 @@ func (e *PodmanEngine) RunGatekeepers(ctx context.Context, spec GatekeeperRunSpe
 	return nil, nil
 }
 
-// runGatekeeper executes one gatekeeper in a short-lived isolated container. When container
+// runCommand executes one command in a short-lived isolated container. When container
 // nesting is enabled a fresh sidecar (never reusing an image store) is started before the command
 // and the sidecar plus its temporary volumes are destroyed on every return path.
-func (e *PodmanEngine) runGatekeeper(ctx context.Context, spec GatekeeperRunSpec, gk corespec.GatekeeperConfig) (failure *GatekeeperFailure, err error) {
-	timeout, ga, cmd, containerName, backend, layout, err := e.preparePodmanGatekeeper(spec, gk)
+func (e *PodmanEngine) runCommand(ctx context.Context, spec CommandBatchSpec, command CommandSpec) (failure *CommandFailure, err error) {
+	timeout, ga, cmd, containerName, backend, layout, err := e.preparePodmanCommand(spec, command)
 	if err != nil {
 		return nil, err
 	}
@@ -1512,48 +1515,72 @@ func (e *PodmanEngine) runGatekeeper(ctx context.Context, spec GatekeeperRunSpec
 		return nil, err
 	}
 	defer func() {
-		err = joinGatekeeperCleanupErr(err, cleanup(), gk.Name)
+		err = joinCommandCleanupErr(err, cleanup(), command.Name)
 	}()
 
-	snap, err := capturePodmanGatekeeperSnapshot(ctx, ga, spec, gk)
+	snap, err := capturePodmanCommandSnapshot(ctx, ga, spec, command)
 	if err != nil {
 		return nil, err
 	}
-	stdout, stderr, exitCode, runErr, timedOut := e.runPodmanGatekeeperCommand(ctx, backend, runArgs, containerName, timeout)
-	return e.finishPodmanGatekeeper(ctx, spec, gk, ga, snap, cmd, stdout, stderr, exitCode, runErr, timedOut)
+	stdout, stderr, exitCode, runErr, timedOut := e.runPodmanCommand(ctx, backend, runArgs, containerName, timeout)
+	return e.finishPodmanCommand(ctx, spec, command, ga, snap, cmd, stdout, stderr, exitCode, runErr, timedOut)
 }
 
-func (e *PodmanEngine) preparePodmanGatekeeper(
-	spec GatekeeperRunSpec,
-	gk corespec.GatekeeperConfig,
+func (e *PodmanEngine) preparePodmanCommand(
+	spec CommandBatchSpec,
+	command CommandSpec,
 ) (time.Duration, GitAdapter, []string, string, ContainerBackend, SessionMountLayout, error) {
-	if len(gk.Command) == 0 || strings.TrimSpace(gk.Command[0]) == "" {
-		return 0, nil, nil, "", ContainerBackend{}, SessionMountLayout{}, fmt.Errorf("gatekeeper %q command must not be empty", gk.Name)
+	if len(command.Command) == 0 || strings.TrimSpace(command.Command[0]) == "" {
+		return 0, nil, nil, "", ContainerBackend{}, SessionMountLayout{}, fmt.Errorf("command %q command must not be empty", command.Name)
 	}
-	timeout, err := time.ParseDuration(gk.Timeout)
+	timeout, err := time.ParseDuration(command.Timeout)
 	if err != nil || timeout <= 0 {
-		return 0, nil, nil, "", ContainerBackend{}, SessionMountLayout{}, fmt.Errorf("gatekeeper %q timeout %q must be a positive duration", gk.Name, gk.Timeout)
+		return 0, nil, nil, "", ContainerBackend{}, SessionMountLayout{}, fmt.Errorf("command %q timeout %q must be a positive duration", command.Name, command.Timeout)
+	}
+	containerRoot, err := NormalizeContainerRoot(spec.ContainerRoot)
+	if err != nil {
+		return 0, nil, nil, "", ContainerBackend{}, SessionMountLayout{}, err
+	}
+	prefix, err := ResolveCommandContainerPrefix(spec.ContainerPrefix)
+	if err != nil {
+		return 0, nil, nil, "", ContainerBackend{}, SessionMountLayout{}, err
 	}
 	ga := e.gitAdapter()
-	cmd := RelocateContainerCommandArgsWithTargets(gk.Command, ContainerCommandDirs{
-		BundleDir:    spec.BundleDir,
-		ImportsDir:   spec.ImportsDir,
-		ArtifactsDir: spec.ArtifactsDir,
-	}, containerCommandTargetsForRoot("/.sofa"), spec.HostWorkspaceDir)
-	containerName := "sofa-gk-" + uuid.NewString()[:12]
+	cmd := relocatePodmanCommandArgs(command.Command, spec, containerRoot)
+	containerName := prefix + uuid.NewString()[:12]
 	backend, err := e.backendForSandbox(spec.Sandbox)
 	if err != nil {
 		return 0, nil, nil, "", ContainerBackend{}, SessionMountLayout{}, err
 	}
-	layout := podmanGatekeeperLayout(spec, gk, containerName, cmd)
+	layout := podmanCommandLayout(spec, command, containerName, cmd, containerRoot)
 	return timeout, ga, cmd, containerName, backend, layout, nil
 }
 
-func podmanGatekeeperLayout(
-	spec GatekeeperRunSpec,
-	gk corespec.GatekeeperConfig,
+func relocatePodmanCommandArgs(command []string, spec CommandBatchSpec, containerRoot string) []string {
+	bundleRoot := strings.TrimSpace(spec.ContainerBundleRoot)
+	if bundleRoot == "" {
+		bundleRoot = path.Join(containerRoot, "bundle")
+	}
+	out := RelocateBundleCommandArgsWithRoot(command, spec.BundleDir, spec.HostWorkspaceDir, bundleRoot)
+	targets := containerCommandTargetsForRoot(containerRoot)
+	if strings.TrimSpace(spec.ContainerName) != "" {
+		targets = ContainerCommandTargets{}
+	}
+	return RelocateContainerCommandArgsWithTargets(out, ContainerCommandDirs{
+		ImportsDir:   spec.ImportsDir,
+		ArtifactsDir: spec.ArtifactsDir,
+	}, ContainerCommandTargets{
+		ImportsRoot:   targets.ImportsRoot,
+		ArtifactsRoot: targets.ArtifactsRoot,
+	}, spec.HostWorkspaceDir)
+}
+
+func podmanCommandLayout(
+	spec CommandBatchSpec,
+	command CommandSpec,
 	containerName string,
 	cmd []string,
+	containerRoot string,
 ) SessionMountLayout {
 	layout := SessionMountLayout{
 		Sandbox:           spec.Sandbox,
@@ -1561,8 +1588,8 @@ func podmanGatekeeperLayout(
 		ContainerName:     containerName,
 		Detached:          false,
 		ForAgentSession:   false,
-		ContainerRoot:     "/.sofa",
-		WorkingDir:        gk.WorkingDir,
+		ContainerRoot:     containerRoot,
+		WorkingDir:        command.WorkingDir,
 		HostWorkspaceDir:  spec.HostWorkspaceDir,
 		ReadOnlyWorkspace: false,
 		WritablePaths:     nil,
@@ -1570,7 +1597,7 @@ func podmanGatekeeperLayout(
 		ImportsDir:        spec.ImportsDir,
 		ArtifactsDir:      spec.ArtifactsDir,
 		ReadOnlyArtifacts: true,
-		// A gatekeeper always runs against a fresh engine: a persistent Work image store supplied
+		// A command always runs against a fresh engine: a persistent Work image store supplied
 		// by the caller must never influence the gate.
 		NestingStorageVolume: "",
 		NestingEnv:           spec.NestingEnv,
@@ -1581,34 +1608,34 @@ func podmanGatekeeperLayout(
 	return layout
 }
 
-func joinGatekeeperCleanupErr(err, cleanupErr error, name string) error {
+func joinCommandCleanupErr(err, cleanupErr error, name string) error {
 	if cleanupErr == nil {
 		return err
 	}
-	cleanupErr = fmt.Errorf("clean up nested sidecar for gatekeeper %q: %w", name, cleanupErr)
+	cleanupErr = fmt.Errorf("clean up nested sidecar for command %q: %w", name, cleanupErr)
 	if err == nil {
 		return cleanupErr
 	}
 	return errors.Join(err, cleanupErr)
 }
 
-func capturePodmanGatekeeperSnapshot(
+func capturePodmanCommandSnapshot(
 	ctx context.Context,
 	ga GitAdapter,
-	spec GatekeeperRunSpec,
-	gk corespec.GatekeeperConfig,
+	spec CommandBatchSpec,
+	command CommandSpec,
 ) (*workspaceSnapshot, error) {
-	if !gk.RequireCleanTree {
+	if !command.RequireCleanWorktree {
 		return nil, nil
 	}
 	snap, err := captureWorkspaceSnapshot(ctx, ga, spec.HostWorkspaceDir)
 	if err != nil {
-		return nil, fmt.Errorf("snapshot pre-gatekeeper workspace for %q: %w", gk.Name, err)
+		return nil, fmt.Errorf("snapshot pre-command workspace for %q: %w", command.Name, err)
 	}
 	return snap, nil
 }
 
-func (e *PodmanEngine) runPodmanGatekeeperCommand(
+func (e *PodmanEngine) runPodmanCommand(
 	ctx context.Context,
 	backend ContainerBackend,
 	runArgs []string,
@@ -1627,10 +1654,10 @@ func (e *PodmanEngine) runPodmanGatekeeperCommand(
 	return stdout, stderr, exitCode, runErr, timedOut
 }
 
-func (e *PodmanEngine) finishPodmanGatekeeper(
+func (e *PodmanEngine) finishPodmanCommand(
 	ctx context.Context,
-	spec GatekeeperRunSpec,
-	gk corespec.GatekeeperConfig,
+	spec CommandBatchSpec,
+	command CommandSpec,
 	ga GitAdapter,
 	snap *workspaceSnapshot,
 	cmd []string,
@@ -1638,23 +1665,23 @@ func (e *PodmanEngine) finishPodmanGatekeeper(
 	exitCode int,
 	runErr error,
 	timedOut bool,
-) (*GatekeeperFailure, error) {
+) (*CommandFailure, error) {
 	if ctx.Err() != nil {
-		discardHostGatekeeperSnapshot(context.Background(), snap, ga)
+		discardHostCommandSnapshot(context.Background(), snap, ga)
 		return nil, ctx.Err()
 	}
 	if isNonExitCommandFailure(runErr, timedOut, exitCode) {
-		discardHostGatekeeperSnapshot(ctx, snap, ga)
-		return nil, fmt.Errorf("run gatekeeper %q: %w", gk.Name, runErr)
+		discardHostCommandSnapshot(ctx, snap, ga)
+		return nil, fmt.Errorf("run command %q: %w", command.Name, runErr)
 	}
-	dirtyFiles, err := reconcileHostGatekeeperSnapshot(ctx, snap, ga)
+	dirtyFiles, err := reconcileHostCommandSnapshot(ctx, snap, ga)
 	if err != nil {
-		return nil, fmt.Errorf("verify/restore clean worktree after gatekeeper %q: %w", gk.Name, err)
+		return nil, fmt.Errorf("verify/restore clean worktree after command %q: %w", command.Name, err)
 	}
-	return hostGatekeeperOutcome(spec, gk, cmd, stdout, stderr, exitCode, timedOut, dirtyFiles), nil
+	return hostCommandOutcome(spec, command, cmd, stdout, stderr, exitCode, timedOut, dirtyFiles), nil
 }
 
-// execGatekeeper executes one gatekeeper inside the already-running shared node container, so the
+// execCommand executes one command inside the already-running shared node container, so the
 // gate reuses the epoch toolchain cache instead of paying for a fresh container. Container
 // nesting, when enabled, is inherited from the node container's sidecar.
 //
@@ -1662,51 +1689,50 @@ func (e *PodmanEngine) finishPodmanGatekeeper(
 // one writable workspace mount that healthy toolchains fill with caches and build output, so the
 // runner - not the engine - owns container-mode workspace hygiene: it anchors the pre-command
 // worktree, restores it host-side after every command and reports the reverted paths as a warning.
-// Enforcing RequireCleanTree here would consume a gatekeeper rework budget for a node that only wrote
+// Enforcing RequireCleanWorktree here would consume a command rework budget for a node that only wrote
 // its own workspace. Exit-code, timeout and execution failures stay fatal.
-func (e *PodmanEngine) execGatekeeper(ctx context.Context, spec GatekeeperRunSpec, containerName string, gk corespec.GatekeeperConfig) (failure *GatekeeperFailure, err error) {
-	if len(gk.Command) == 0 || strings.TrimSpace(gk.Command[0]) == "" {
-		return nil, fmt.Errorf("gatekeeper %q command must not be empty", gk.Name)
+func (e *PodmanEngine) execCommand(ctx context.Context, spec CommandBatchSpec, containerName string, command CommandSpec) (failure *CommandFailure, err error) {
+	if len(command.Command) == 0 || strings.TrimSpace(command.Command[0]) == "" {
+		return nil, fmt.Errorf("command %q command must not be empty", command.Name)
 	}
-	timeout, err := time.ParseDuration(gk.Timeout)
+	timeout, err := time.ParseDuration(command.Timeout)
 	if err != nil || timeout <= 0 {
-		return nil, fmt.Errorf("gatekeeper %q timeout %q must be a positive duration", gk.Name, gk.Timeout)
+		return nil, fmt.Errorf("command %q timeout %q must be a positive duration", command.Name, command.Timeout)
 	}
+	containerRoot, err := NormalizeContainerRoot(spec.ContainerRoot)
+	if err != nil {
+		return nil, err
+	}
+	cmd := relocatePodmanCommandArgs(command.Command, spec, containerRoot)
 
-	cmd := RelocateContainerCommandArgs(gk.Command, ContainerCommandDirs{
-		BundleDir:    spec.BundleDir,
-		ImportsDir:   spec.ImportsDir,
-		ArtifactsDir: spec.ArtifactsDir,
-	}, spec.HostWorkspaceDir)
-
-	gkCtx, cancel := context.WithTimeout(ctx, timeout)
-	result, execErr := e.Exec(gkCtx, containerName, gk.WorkingDir, cmd, nil, nil)
-	timedOut := errors.Is(gkCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+	commandCtx, cancel := context.WithTimeout(ctx, timeout)
+	result, execErr := e.Exec(commandCtx, containerName, command.WorkingDir, cmd, nil, nil)
+	timedOut := errors.Is(commandCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 	cancel()
 
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	if execErr != nil && !timedOut {
-		return nil, fmt.Errorf("run gatekeeper %q: %w", gk.Name, execErr)
+		return nil, fmt.Errorf("run command %q: %w", command.Name, execErr)
 	}
 
-	if timedOut || result.ExitCode != gk.ExpectExitCode {
-		return newGatekeeperFailure(GatekeeperFailure{
-			Name:             gk.Name,
-			Command:          slices.Clone(cmd),
-			ExitCode:         result.ExitCode,
-			ExpectedExitCode: gk.ExpectExitCode,
-			TimedOut:         timedOut,
-			Stdout:           result.Stdout,
-			Stderr:           result.Stderr,
+	if timedOut || result.ExitCode != command.ExpectExitCode {
+		return newCommandFailure(CommandFailure{
+			CommandName: command.Name,
+			Command:     slices.Clone(cmd),
+			ExitCode:    result.ExitCode,
+			Expected:    command.ExpectExitCode,
+			TimedOut:    timedOut,
+			Stdout:      result.Stdout,
+			Stderr:      result.Stderr,
 		}), nil
 	}
-	if gatekeeperGoTestMatchedZeroTests(gk, result.Stdout, result.Stderr) {
-		return newGoTestRunZeroMatchFailure(gk, cmd, result.ExitCode, result.Stdout, result.Stderr, nil), nil
+	if commandGoTestMatchedZeroTests(command, result.Stdout, result.Stderr) {
+		return newGoTestRunZeroMatchFailure(command, cmd, result.ExitCode, result.Stdout, result.Stderr, nil), nil
 	}
 
-	appendGatekeeperResult(spec, gk.Name, result.ExitCode, result.Stdout, result.Stderr)
+	appendCommandResult(spec, command.Name, result.ExitCode, result.Stdout, result.Stderr)
 	return nil, nil
 }
 
@@ -1730,9 +1756,9 @@ func captureWorkspaceSnapshot(ctx context.Context, ga GitAdapter, workspaceDir s
 		return nil, err
 	}
 
-	backupDir, err := os.MkdirTemp("", "sofa-gk-snap-*")
+	backupDir, err := os.MkdirTemp("", "nib-cmd-snap-*")
 	if err != nil {
-		return nil, fmt.Errorf("create gatekeeper snapshot directory: %w", err)
+		return nil, fmt.Errorf("create command snapshot directory: %w", err)
 	}
 
 	snap := &workspaceSnapshot{
@@ -1763,7 +1789,7 @@ func captureWorkspaceSnapshot(ctx context.Context, ga GitAdapter, workspaceDir s
 				snap.entries[cleanRel] = capturedEntry{exists: false}
 				return nil
 			}
-			return fmt.Errorf("stat pre-gatekeeper path %q: %w", cleanRel, lerr)
+			return fmt.Errorf("stat pre-command path %q: %w", cleanRel, lerr)
 		}
 
 		entry := capturedEntry{
@@ -1844,7 +1870,7 @@ func captureChangedSnapshotPaths(
 ) (map[string]struct{}, []string, error) {
 	dirtySet := make(map[string]struct{})
 	var preRestore []string
-	// 1. Check all pre-existing dirty/untracked/deleted paths against post-gatekeeper disk state.
+	// 1. Check all pre-existing dirty/untracked/deleted paths against post-command disk state.
 	rels := make([]string, 0, len(entries))
 	for rel := range entries {
 		rels = append(rels, rel)
@@ -1931,7 +1957,7 @@ func hasPathStateChanged(root *os.Root, rel string, pre capturedEntry) (bool, er
 		if errors.Is(err, fs.ErrNotExist) {
 			return pre.exists, nil
 		}
-		return false, fmt.Errorf("inspect post-gatekeeper path %q: %w", rel, err)
+		return false, fmt.Errorf("inspect post-command path %q: %w", rel, err)
 	}
 	if !pre.exists {
 		return true, nil
@@ -1953,7 +1979,7 @@ func hasPathStateChanged(root *os.Root, rel string, pre capturedEntry) (bool, er
 func restoreCapturedEntry(root *os.Root, rel string, pre capturedEntry) error {
 	if !pre.exists {
 		if err := removePathInRoot(root, rel); err != nil {
-			return fmt.Errorf("remove gatekeeper-recreated path %q: %w", rel, err)
+			return fmt.Errorf("remove command-recreated path %q: %w", rel, err)
 		}
 		pruneEmptyParentsInRoot(root, path.Dir(rel))
 		return nil
@@ -1983,12 +2009,12 @@ func restoreCapturedEntry(root *os.Root, rel string, pre capturedEntry) error {
 	}
 	dst, err := root.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
 	if err != nil {
-		return fmt.Errorf("recreate pre-gatekeeper file %q: %w", rel, err)
+		return fmt.Errorf("recreate pre-command file %q: %w", rel, err)
 	}
 	_, copyErr := io.Copy(dst, src)
 	closeErr := dst.Close()
 	if err := errors.Join(copyErr, closeErr); err != nil {
-		return fmt.Errorf("restore pre-gatekeeper file %q: %w", rel, err)
+		return fmt.Errorf("restore pre-command file %q: %w", rel, err)
 	}
 	_ = root.Chmod(rel, mode)
 	return nil
@@ -1997,7 +2023,7 @@ func restoreCapturedEntry(root *os.Root, rel string, pre capturedEntry) error {
 func backupRootFile(root *os.Root, rel, backupDir string) (string, string, error) {
 	src, err := root.Open(rel)
 	if err != nil {
-		return "", "", fmt.Errorf("open pre-gatekeeper file %q: %w", rel, err)
+		return "", "", fmt.Errorf("open pre-command file %q: %w", rel, err)
 	}
 	defer func() { _ = src.Close() }()
 
@@ -2012,7 +2038,7 @@ func backupRootFile(root *os.Root, rel, backupDir string) (string, string, error
 	closeErr := dstFile.Close()
 	if err := errors.Join(copyErr, closeErr); err != nil {
 		_ = os.Remove(backupPath)
-		return "", "", fmt.Errorf("backup pre-gatekeeper file %q: %w", rel, err)
+		return "", "", fmt.Errorf("backup pre-command file %q: %w", rel, err)
 	}
 	return hex.EncodeToString(h.Sum(nil)), backupPath, nil
 }
@@ -2020,13 +2046,13 @@ func backupRootFile(root *os.Root, rel, backupDir string) (string, string, error
 func sha256RootFile(root *os.Root, rel string) (string, error) {
 	f, err := root.Open(rel)
 	if err != nil {
-		return "", fmt.Errorf("open post-gatekeeper file %q: %w", rel, err)
+		return "", fmt.Errorf("open post-command file %q: %w", rel, err)
 	}
 	defer func() { _ = f.Close() }()
 
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
-		return "", fmt.Errorf("hash post-gatekeeper file %q: %w", rel, err)
+		return "", fmt.Errorf("hash post-command file %q: %w", rel, err)
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }

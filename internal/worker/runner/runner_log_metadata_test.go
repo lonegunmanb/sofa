@@ -15,7 +15,6 @@ import (
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
-	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
@@ -295,7 +294,7 @@ func TestWorkerRunnerAttributesReworkRoundsAndExplicitQCModel(t *testing.T) {
 		GitAdapter:      fakeGit,
 		BlobStore:       blobStore,
 		ArtifactSvc:     artSvc,
-		SandboxEngine:   &mockSandboxEngine{failures: []*sandboxruntime.GatekeeperFailure{nil, nil}},
+		SandboxEngine:   &mockSandboxEngine{failures: []*runner.GatekeeperFailure{nil, nil}},
 		SessionLauncher: launcher,
 	})
 	require.NoError(t, err)
@@ -485,7 +484,7 @@ func TestWorkerRunnerEmitsGatekeeperFailureLifecycle(t *testing.T) {
 	}
 
 	t.Run("gatekeeper failure", func(t *testing.T) {
-		engine := &mockSandboxEngine{failures: []*sandboxruntime.GatekeeperFailure{{
+		engine := &mockSandboxEngine{failures: []*runner.GatekeeperFailure{{
 			Name:             "unit",
 			Command:          []string{"go", "test", "./..."},
 			ExitCode:         1,

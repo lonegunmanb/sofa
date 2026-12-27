@@ -18,7 +18,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/provider"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	specpkg "github.com/lonegunmanb/sofa/internal/spec"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
 	"github.com/stretchr/testify/require"
@@ -130,11 +129,10 @@ func (e *toolActionTestHostEngine) Exec(
 	return sandboxruntime.ExecResult{Stdout: `{"accepted":true,"output":{"count":1}}`}, nil
 }
 
-func (e *toolActionTestHostEngine) RunGatekeepers(
-	ctx context.Context,
-	spec sandboxruntime.GatekeeperRunSpec,
-	gatekeepers []workerspec.GatekeeperConfig,
-) (*sandboxruntime.GatekeeperFailure, error) {
+func (e *toolActionTestHostEngine) RunCommands(
+	_ context.Context,
+	_ sandboxruntime.CommandBatchSpec,
+) (*sandboxruntime.CommandFailure, error) {
 	return nil, nil
 }
 

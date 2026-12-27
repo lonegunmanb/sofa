@@ -7,7 +7,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
-	"github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -23,7 +22,7 @@ func utf16LEStringForPromptTest(s string) string {
 func TestFormatGatekeeperFailurePromptSanitizesEvidence(t *testing.T) {
 	t.Parallel()
 
-	prompt := runner.FormatGatekeeperFailurePromptForTest(&runtime.GatekeeperFailure{
+	prompt := runner.FormatGatekeeperFailurePromptForTest(&runner.GatekeeperFailure{
 		Name:             "lint\xff",
 		Command:          []string{"sh", "-c", "printf '\xff'"},
 		ExitCode:         2,
@@ -44,7 +43,7 @@ func TestFormatGatekeeperFailurePromptSanitizesEvidence(t *testing.T) {
 func TestFormatGatekeeperFailurePromptPreservesValidText(t *testing.T) {
 	t.Parallel()
 
-	failure := &runtime.GatekeeperFailure{
+	failure := &runner.GatekeeperFailure{
 		Name:             "unit",
 		Command:          []string{"sh", "-c", "false"},
 		ExitCode:         1,

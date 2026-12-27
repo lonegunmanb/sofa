@@ -467,7 +467,7 @@ func TestContainerRunnerLinuxUDSAndWindowsTCPConfig(t *testing.T) {
 	)
 	linuxCmd := exec.Command("ignored")
 	linuxCmd.Env = []string{
-		"SOFA_HARNESS_PLUGIN=sofa-harness-v1",
+		"NIB_HARNESS_PLUGIN=nib-harness-v2",
 		"PLUGIN_UNIX_SOCKET_DIR=" + tmpDir,
 		"PLUGIN_CLIENT_CERT=cert-pem",
 		"HOST_SECRET=must-be-dropped",

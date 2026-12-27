@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
-	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	"github.com/stretchr/testify/require"
 )
 
@@ -17,7 +16,7 @@ func TestStateCloneDeepCopiesNotices(t *testing.T) {
 				RequestID: "req-1",
 				Result: runner.MergeCandidateResult{
 					ConflictFiles: []string{"a.go"},
-					GatekeeperFailure: &sandboxruntime.GatekeeperFailure{
+					GatekeeperFailure: &runner.GatekeeperFailure{
 						Name:       "lint",
 						Command:    []string{"golangci-lint", "run"},
 						DirtyFiles: []string{"dirty.go"},

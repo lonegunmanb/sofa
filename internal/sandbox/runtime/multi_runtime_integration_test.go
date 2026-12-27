@@ -13,7 +13,6 @@ import (
 	"time"
 
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	"github.com/stretchr/testify/assert"
@@ -239,12 +238,12 @@ func TestMultiRuntimeNodeContainerLifecycle(t *testing.T) {
 			assert.Equal(t, handle.HostPluginPort, port,
 				"Port must resolve the harness plugin port published by the primary container, never the sidecar")
 
-			failure, err := eng.RunGatekeepers(t.Context(), sandboxruntime.GatekeeperRunSpec{
-				Sandbox:               spec.Sandbox,
-				HostWorkspaceDir:      spec.HostWorkspaceDir,
-				HostOS:                "linux",
-				ExistingContainerName: handle.ContainerName,
-			}, []workerspec.GatekeeperConfig{{
+			failure, err := runCommands(eng, t.Context(), sandboxruntime.CommandBatchSpec{
+				Sandbox:          spec.Sandbox,
+				HostWorkspaceDir: spec.HostWorkspaceDir,
+				HostOS:           "linux",
+				ContainerName:    handle.ContainerName,
+			}, []sandboxruntime.CommandSpec{{
 				Name:           "isolated-kernel-gatekeeper",
 				Command:        []string{"sh", "-c", "test -d /workspace/.git && echo gatekeeper-ok"},
 				WorkingDir:     "/workspace",

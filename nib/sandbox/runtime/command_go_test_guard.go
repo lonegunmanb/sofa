@@ -7,15 +7,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-
-	corespec "github.com/lonegunmanb/sofa/nib/spec"
 )
 
 const (
 	goTestNoTestsWarning        = "testing: warning: no tests to run"
 	goTestNoTestsSummarySuffix  = "[no tests to run]"
 	goTestNoTestFilesSuffix     = "[no test files]"
-	goTestRunGuardMessageFormat = "gatekeeper %q: `go test -run` matched zero tests (`testing: warning: no tests to run` / `[no tests to run]`), so the gatekeeper exited %d without running any tests; update or remove the -run selector so the gatekeeper executes real tests"
+	goTestRunGuardMessageFormat = "command %q: `go test -run` matched zero tests (`testing: warning: no tests to run` / `[no tests to run]`), so the command exited %d without running any tests; update or remove the -run selector so the command executes real tests"
 	maxShellGuardDepth          = 4
 )
 
@@ -60,20 +58,20 @@ type goTestJSONEvent struct {
 	Output  string `json:"Output"`
 }
 
-// gatekeeperGoTestMatchedZeroTests reports whether gk invokes `go test` with a `-run` selector and
+// commandGoTestMatchedZeroTests reports whether spec invokes `go test` with a `-run` selector and
 // the captured output shows a zero-test match. A single invocation suppresses a sibling package's
 // no-match summary when another package ran tests. Mixed invocations with a sole JSON run
 // invocation attribute evidence to that invocation; ambiguous mixed output honors any no-match.
-func gatekeeperGoTestMatchedZeroTests(gk corespec.GatekeeperConfig, stdout, stderr string) bool {
-	command := analyzeGoTestCommand(gk.Command)
-	if !command.hasRunSelector {
+func commandGoTestMatchedZeroTests(spec CommandSpec, stdout, stderr string) bool {
+	analysis := analyzeGoTestCommand(spec.Command)
+	if !analysis.hasRunSelector {
 		return false
 	}
-	if command.hasMixedInvocations() {
-		return mixedGoTestMatchedZeroTests(command, stdout, stderr)
+	if analysis.hasMixedInvocations() {
+		return mixedGoTestMatchedZeroTests(analysis, stdout, stderr)
 	}
-	analysis := analyzeGoTestOutput(stdout, stderr)
-	return analysis.hasNoMatch && !analysis.hasRanTest
+	output := analyzeGoTestOutput(stdout, stderr)
+	return output.hasNoMatch && !output.hasRanTest
 }
 
 func mixedGoTestMatchedZeroTests(command goTestCommandAnalysis, stdout, stderr string) bool {
@@ -236,22 +234,22 @@ func eachGoTestJSONEvent(output string, fn func(goTestJSONEvent)) {
 }
 
 func newGoTestRunZeroMatchFailure(
-	gk corespec.GatekeeperConfig,
+	spec CommandSpec,
 	cmd []string,
 	exitCode int,
 	stdout, stderr string,
 	dirtyFiles []string,
-) *GatekeeperFailure {
-	message := fmt.Sprintf(goTestRunGuardMessageFormat, gk.Name, exitCode)
-	return newGatekeeperFailure(GatekeeperFailure{
-		Name:             gk.Name,
-		Command:          slices.Clone(cmd),
-		ExitCode:         exitCode,
-		ExpectedExitCode: gk.ExpectExitCode,
-		DirtyFiles:       slices.Clone(dirtyFiles),
-		Stdout:           stdout,
-		Stderr:           appendGoTestGuardMessage(stderr, message),
-		Message:          message,
+) *CommandFailure {
+	message := fmt.Sprintf(goTestRunGuardMessageFormat, spec.Name, exitCode)
+	return newCommandFailure(CommandFailure{
+		CommandName: spec.Name,
+		Command:     slices.Clone(cmd),
+		ExitCode:    exitCode,
+		Expected:    spec.ExpectExitCode,
+		DirtyPaths:  slices.Clone(dirtyFiles),
+		Stdout:      stdout,
+		Stderr:      appendGoTestGuardMessage(stderr, message),
+		Message:     message,
 	})
 }
 

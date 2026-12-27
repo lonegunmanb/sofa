@@ -17,6 +17,7 @@ import (
 
 	actionruntime "github.com/lonegunmanb/sofa/internal/action/runtime"
 	gitpkg "github.com/lonegunmanb/sofa/internal/git"
+	"github.com/lonegunmanb/sofa/internal/sandbox"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/blob"
@@ -254,7 +255,7 @@ func (r *workerOneShotRoutes) hostEngineFor(
 	if r != nil && r.hostEngine != nil {
 		return r.hostEngine.WithAllocatedDevices(devices)
 	}
-	return sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}).
+	return sandboxruntime.NewHostEngine(sandbox.ApplySofaHostEnvPolicy(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter})).
 		WithAllocatedDevices(devices)
 }
 

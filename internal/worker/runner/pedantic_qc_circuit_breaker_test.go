@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -16,12 +17,36 @@ import (
 type stubGatekeeperEngine struct {
 	sandboxruntime.Engine
 	batches [][]workerspec.GatekeeperConfig
-	failure *sandboxruntime.GatekeeperFailure
+	failure *GatekeeperFailure
 }
 
-func (e *stubGatekeeperEngine) RunGatekeepers(_ context.Context, _ sandboxruntime.GatekeeperRunSpec, gatekeepers []workerspec.GatekeeperConfig) (*sandboxruntime.GatekeeperFailure, error) {
+func (e *stubGatekeeperEngine) RunCommands(_ context.Context, batch sandboxruntime.CommandBatchSpec) (*sandboxruntime.CommandFailure, error) {
+	gatekeepers := make([]workerspec.GatekeeperConfig, 0, len(batch.Commands))
+	for _, command := range batch.Commands {
+		gatekeepers = append(gatekeepers, workerspec.GatekeeperConfig{
+			Name:             command.Name,
+			Command:          slices.Clone(command.Command),
+			WorkingDir:       command.WorkingDir,
+			Timeout:          command.Timeout,
+			ExpectExitCode:   command.ExpectExitCode,
+			RequireCleanTree: command.RequireCleanWorktree,
+		})
+	}
 	e.batches = append(e.batches, append([]workerspec.GatekeeperConfig(nil), gatekeepers...))
-	return e.failure, nil
+	if e.failure == nil {
+		return nil, nil
+	}
+	return &sandboxruntime.CommandFailure{
+		CommandName: e.failure.Name,
+		Command:     slices.Clone(e.failure.Command),
+		ExitCode:    e.failure.ExitCode,
+		Expected:    e.failure.ExpectedExitCode,
+		Stdout:      e.failure.Stdout,
+		Stderr:      e.failure.Stderr,
+		DirtyPaths:  slices.Clone(e.failure.DirtyFiles),
+		TimedOut:    e.failure.TimedOut,
+		Message:     e.failure.Message,
+	}, nil
 }
 
 func pedanticThresholdWorker(value int, set bool) workerspec.Config {
@@ -379,7 +404,7 @@ func TestIssue136_GatekeeperFailureStillBlocksWhenCircuitBroken(t *testing.T) {
 			st.maxGKReworks = tc.maxReworks
 			st.refreshBoard = func() {}
 
-			engine := &stubGatekeeperEngine{failure: &sandboxruntime.GatekeeperFailure{
+			engine := &stubGatekeeperEngine{failure: &GatekeeperFailure{
 				Name:     "quality",
 				Command:  []string{"go", "test", "./..."},
 				ExitCode: 1,

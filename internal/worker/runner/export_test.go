@@ -6,7 +6,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/session"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
-	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 )
 
 // FormatSquashCommitMessageForTest exposes the deterministic publication message helper to the
@@ -114,7 +113,7 @@ func MergePendingInterjectionsForTest(entries []session.ConversationEntry, pendi
 // FormatGatekeeperFailurePromptForTest exposes the deterministic gatekeeper rework prompt so the
 // external test package can assert it only ever contains valid UTF-8. Test-only: this file is not
 // part of the production API.
-func FormatGatekeeperFailurePromptForTest(f *sandboxruntime.GatekeeperFailure) string {
+func FormatGatekeeperFailurePromptForTest(f *GatekeeperFailure) string {
 	return formatGatekeeperFailurePrompt(f)
 }
 
