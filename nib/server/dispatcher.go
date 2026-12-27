@@ -1463,6 +1463,7 @@ func buildStartTaskReq(
 		CheckpointDigest:  taskResp.CheckpointDigest,
 		CheckpointBlobKey: taskResp.CheckpointBlobKey,
 		DecisionAnswer:    append(json.RawMessage(nil), taskResp.DecisionAnswer...),
+		AllocatedDevices:  append([]model.AllocatedDevice(nil), claimResp.AllocatedDevices...),
 	}
 }
 

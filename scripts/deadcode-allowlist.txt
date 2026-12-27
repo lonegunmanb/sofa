@@ -496,37 +496,7 @@ nib/turnrt/tx.go TxSetRemove # codegen target for memory-machine transactional s
 nib/worker/daemon/logarchive.go FinalizeNodeOutcome # public nib daemon archive-finalization helper used by daemon archive tests
 nib/worker/daemon/logarchive.go NodeLogArchive.Finalize # public nib daemon archive-finalization helper used by daemon archive tests
 nib/worker/events.go newScrubbingEventSink # compatibility wrapper retained for worker event-sink tests; production uses newScrubbingEventSinkWithOptions
-nib/worker/sandbox_cleanup.go scratchExecRunner.Run # Stage-17 286c scratch cleanup runner seam used by worker sandbox tests
-nib/worker/sandbox_cleanup.go CleanupScratchDir # Stage-17 286c public scratch cleanup API consumed by the following 286d worker wiring slice
-nib/worker/sandbox_cleanup.go cleanupScratchDirWithRunner # Stage-17 286c injectable scratch cleanup seam used by worker sandbox tests and 286d wiring
-nib/worker/sandbox_cleanup.go cleanupScratchDirWithFS # helper for Stage-17 286c injectable scratch cleanup filesystem seam retained for sandbox tests
-nib/worker/sandbox_cleanup.go canonicalScratchCleanupPath # helper for Stage-17 286c scratch cleanup canonical path fence retained for sandbox tests
 nib/worker/sandbox_cleanup.go validateScratchCleanupPath # helper for Stage-17 286c scratch cleanup entry fence retained for sandbox tests
-nib/worker/sandbox_cleanup.go recheckScratchCleanupDir # helper for Stage-17 286c scratch cleanup external-tier directory recheck retained for sandbox tests
-nib/worker/sandbox_cleanup.go removeScratchWithPermissionRepair # helper for Stage-17 286c permission-repair cleanup retained for sandbox tests
-nib/worker/sandbox_cleanup.go repairScratchPermissions # helper for Stage-17 286c Windows read-only cleanup repair retained for sandbox tests
-nib/worker/sandbox_cleanup.go scratchCleanupContainerArgs # helper for Stage-17 286c fallback cleanup container arguments retained for sandbox tests
-nib/worker/sandbox_cleanup.go containerCLIName # helper for Stage-17 286c cleanup CLI local-only pull policy retained for sandbox tests
-nib/worker/sandbox_cleanup.go isPodmanBin # helper for Stage-17 286c podman unshare fallback retained for sandbox tests
-nib/worker/sandbox_jail.go AllocateScratchDir # Stage-17 286c public scratch allocation API consumed by the following 286d worker wiring slice
-nib/worker/sandbox_jail.go verifyScratchRoot # helper for Stage-17 286c scratch allocation retained for sandbox tests
-nib/worker/sandbox_jail.go ensureScratchComponent # helper for Stage-17 286c scratch allocation retained for sandbox tests
-nib/worker/sandbox_jail.go validateScratchComponent # helper for Stage-17 286c scratch allocation retained for sandbox tests
-nib/worker/sandbox_jail.go mapScratchRootError # helper for Stage-17 286c scratch root error mapping retained for sandbox tests
-nib/worker/sandbox_jail.go scratchSlug # helper for Stage-17 286c scratch allocation slugging retained for sandbox tests
-nib/worker/sandbox_jail.go isScratchSlugByte # helper for Stage-17 286c scratch allocation slugging retained for sandbox tests
-nib/worker/sandbox_jail.go ResolveScratchSubpath # Stage-17 286c public cross-platform scratch jail API consumed by 286d wiring and tests
-nib/worker/sandbox_jail.go verifyScratchDir # helper for Stage-17 286c scratch jail retained for sandbox tests
-nib/worker/sandbox_jail.go cleanScratchRelPath # helper for Stage-17 286c scratch jail retained for sandbox tests
-nib/worker/sandbox_jail.go walkScratchSubpath # helper for Stage-17 286c os.OpenRoot scratch jail retained for sandbox tests
-nib/worker/sandbox_jail.go validateScratchSubpathEntry # helper for Stage-17 286c scratch jail entry validation retained for sandbox tests
-nib/worker/sandbox_jail.go mapScratchSubpathError # helper for Stage-17 286c scratch jail error mapping retained for sandbox tests
-nib/worker/sandbox_jail.go ValidateContainerMounts # Stage-17 286c public container mount validation API consumed by 286d wiring and tests
-nib/worker/sandbox_jail.go resolveContainerMount # helper for Stage-17 286c container mount validation retained for sandbox tests
-nib/worker/sandbox_jail.go resolveNamedHostMount # helper for Stage-17 286c named host mount validation retained for sandbox tests
-nib/worker/sandbox_jail.go validateContainerTarget # helper for Stage-17 286c container target validation retained for sandbox tests
-nib/worker/sandbox_jail.go validateReservedContainerTarget # helper for Stage-17 286c reserved container target validation retained for sandbox tests
-nib/worker/sandbox_policy.go ExtractWorkerRuntimes # Stage-17 286c public worker runtime extraction API consumed by 286d wiring and tests
 nib/actor/registry/domain/scheduler.go OwnerScopeKey # legacy owner scope key kept for generated-registry tests and full-scope compatibility
 nib/actor/registry/domain/scheduler.go OwnerGenerationSnapshot # legacy owner snapshot helper kept for generated-registry tests and full-scope compatibility
 nib/actor/registry/domain/logic.go Suspect # legacy outcome-only domain API retained for domain tests and downstream callers; production uses SuspectWithProjection

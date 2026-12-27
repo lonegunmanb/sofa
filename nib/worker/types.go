@@ -211,17 +211,18 @@ type TaskEventArchiver interface {
 
 // StartTaskReq is the dispatch payload sent to a worker's start_task endpoint.
 type StartTaskReq struct {
-	TaskID            string          `json:"task_id"`
-	Spec              model.TaskSpec  `json:"spec"`
-	Generation        uint64          `json:"generation"`
-	Attempt           uint64          `json:"attempt"`
-	LeaseID           string          `json:"lease_id"`
-	LeaseKey          string          `json:"lease_key"`
-	ProcessID         string          `json:"process_id"`
-	CheckpointSeq     uint64          `json:"checkpoint_seq,omitempty"`
-	CheckpointDigest  string          `json:"checkpoint_digest,omitempty"`
-	CheckpointBlobKey string          `json:"checkpoint_blob_key,omitempty"`
-	DecisionAnswer    json.RawMessage `json:"decision_answer,omitempty"`
+	TaskID            string                  `json:"task_id"`
+	Spec              model.TaskSpec          `json:"spec"`
+	Generation        uint64                  `json:"generation"`
+	Attempt           uint64                  `json:"attempt"`
+	LeaseID           string                  `json:"lease_id"`
+	LeaseKey          string                  `json:"lease_key"`
+	ProcessID         string                  `json:"process_id"`
+	CheckpointSeq     uint64                  `json:"checkpoint_seq,omitempty"`
+	CheckpointDigest  string                  `json:"checkpoint_digest,omitempty"`
+	CheckpointBlobKey string                  `json:"checkpoint_blob_key,omitempty"`
+	DecisionAnswer    json.RawMessage         `json:"decision_answer,omitempty"`
+	AllocatedDevices  []model.AllocatedDevice `json:"allocated_devices,omitempty"`
 }
 
 // StartTaskResp reports whether the worker accepted the dispatch.
@@ -311,6 +312,8 @@ type activeTask struct {
 	suppressCompletion bool
 	secrets            *secrets.ResolvedSecrets
 	proxy              *llmproxy.Attempt
+	allocatedDevices   []model.AllocatedDevice
+	sandboxes          *taskSandboxManager
 	exec               executor.TaskExecutor
 
 	interactWG  sync.WaitGroup
@@ -375,9 +378,10 @@ func (a *activeTask) closeDone() {
 // handleStopSnapshot captures protected activeTask fields under w.mu so
 // later I/O and cancellation run strictly outside the control lock.
 type handleStopSnapshot struct {
-	act       *activeTask
-	proxy     *llmproxy.Attempt
-	reserving bool
+	act            *activeTask
+	proxy          *llmproxy.Attempt
+	reserving      bool
+	sandboxCleanup func(context.Context) int
 }
 
 // emergencyStopAckCache retains the first acknowledgement for an active E-Stop

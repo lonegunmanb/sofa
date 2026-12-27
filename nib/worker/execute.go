@@ -32,6 +32,7 @@ const (
 func (w *TaskWorker) runTask(act *activeTask) {
 	defer act.closeDone()
 	defer act.clearSecrets()
+	defer act.closeSandbox()
 	defer act.cancelAndWaitInteracts()
 	defer w.settleActive(act)
 	defer act.closeProxy()
@@ -521,7 +522,12 @@ func newTaskRuntime(w *TaskWorker, act *activeTask) *taskRuntime {
 	return rt
 }
 
-func (r *taskRuntime) Sandboxes() executor.SandboxManager { return nil }
+func (r *taskRuntime) Sandboxes() executor.SandboxManager {
+	if r == nil || r.active == nil || r.active.sandboxes == nil {
+		return nil
+	}
+	return r.active.sandboxes
+}
 
 func (r *taskRuntime) LLMProxy() executor.LLMProxyManager {
 	if r.proxy == nil {
