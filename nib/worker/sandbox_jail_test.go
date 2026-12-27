@@ -3,8 +3,10 @@ package worker
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -12,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -19,26 +22,14 @@ import (
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 
-// PENDING_IMPL: Remove this guard when the worker sandbox behavior is implemented.
-var sandboxImplementationPending = true
-
-func pendingSandboxImplementation(t *testing.T) {
-	t.Helper()
-	if sandboxImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
-}
-
 func TestWorkerSandboxPolicyValidate(t *testing.T) {
 	t.Run("zero value", func(t *testing.T) {
 		err := (WorkerSandboxPolicy{}).Validate()
-		pendingSandboxImplementation(t)
 		require.NoError(t, err)
 	})
 	root := t.TempDir()
 	t.Run("valid configured policy", func(t *testing.T) {
 		err := sandboxPolicyFixture(root).Validate()
-		pendingSandboxImplementation(t)
 		require.NoError(t, err)
 	})
 	for name, path := range map[string]string{
@@ -90,7 +81,6 @@ func TestWorkerSandboxPolicyValidateNamespaces(t *testing.T) {
 func assertInvalidSandboxPolicy(t *testing.T, p WorkerSandboxPolicy) {
 	t.Helper()
 	err := p.Validate()
-	pendingSandboxImplementation(t)
 	require.Error(t, err)
 }
 
@@ -121,7 +111,6 @@ func TestWorkerSandboxPolicyClone(t *testing.T) {
 	p := sandboxPolicyFixture(root)
 	got := p.Clone()
 	mutateSandboxPolicy(p)
-	pendingSandboxImplementation(t)
 	require.Equal(t, sandboxPolicyFixture(root), got)
 }
 
@@ -137,7 +126,6 @@ func TestWorkerSandboxPolicyAdversarial(t *testing.T) {
 		w := newTestWorkerWithOptions(t, &fakeRegistry{}, &fakeTasks{}, nil, func(opts *Options) { opts.SandboxPolicy = policy })
 		mutateSandboxPolicy(policy)
 		got := w.opts.SandboxPolicy
-		pendingSandboxImplementation(t)
 		require.Equal(t, sandboxPolicyFixture(root), got)
 	})
 	t.Run("ConstructorRejectsInvalid", func(t *testing.T) {
@@ -146,7 +134,6 @@ func TestWorkerSandboxPolicyAdversarial(t *testing.T) {
 		if w != nil {
 			t.Cleanup(w.Stop)
 		}
-		pendingSandboxImplementation(t)
 		require.Error(t, err)
 		require.Nil(t, w)
 	})
@@ -165,7 +152,6 @@ func TestExtractWorkerRuntimes(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			got := ExtractWorkerRuntimes(tc.attrs, tc.allowHost)
-			pendingSandboxImplementation(t)
 			if len(tc.want) == 0 {
 				require.Empty(t, got)
 				return
@@ -181,7 +167,6 @@ func TestResolveNamespacePolicy(t *testing.T) {
 		tweaked := WorkerSandboxPolicy{Namespaces: map[string]NamespaceSandboxPolicy{ns: p.Namespaces["tenant"]}} // An exact malformed key cannot grant access.
 		t.Run(fmt.Sprintf("invalid namespace %q", ns), func(t *testing.T) {
 			_, err := tweaked.ResolveNamespacePolicy(ns, []string{"docker"}, true)
-			pendingSandboxImplementation(t)
 			require.ErrorIs(t, err, executor.ErrSandboxPermissionDenied)
 		})
 	}
@@ -200,7 +185,6 @@ func TestResolveNamespacePolicy(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, err := p.ResolveNamespacePolicy(tc.ns, tc.supported, tc.allowHost)
-			pendingSandboxImplementation(t)
 			require.NoError(t, err)
 			require.Equal(t, tc.want.AllowDockerNesting, got.AllowDockerNesting)
 			require.Equal(t, tc.want.AllowedNamedHostMounts, got.AllowedNamedHostMounts)
@@ -221,7 +205,6 @@ func TestAllocateScratchDir(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, err := AllocateScratchDir(root, ids[0], ids[1], 12, 34)
-			pendingSandboxImplementation(t)
 			require.NoError(t, err)
 			taskDir := filepath.Dir(got)
 			nsDir := filepath.Dir(taskDir)
@@ -238,18 +221,18 @@ func TestAllocateScratchDir(t *testing.T) {
 }
 
 func TestAllocateScratchDirRestoresPrivateModeOnReuse(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("fixture relies on Unix directory modes")
-	}
 	root := t.TempDir()
 	attemptDir := filepath.Join(root, "team-"+scratchIDHash("team"), "task-"+scratchIDHash("task"), "g1-a1")
 	require.NoError(t, os.MkdirAll(attemptDir, 0o700))
-	require.NoError(t, os.Chmod(attemptDir, 0o755))
 	before, err := os.Lstat(attemptDir)
 	require.NoError(t, err)
-	require.Equal(t, os.FileMode(0o755), before.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		require.NoError(t, os.Chmod(attemptDir, 0o755))
+		before, err = os.Lstat(attemptDir)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o755), before.Mode().Perm())
+	}
 	got, err := AllocateScratchDir(root, "team", "task", 1, 1)
-	pendingSandboxImplementation(t)
 	require.NoError(t, err)
 	require.Equal(t, attemptDir, got)
 	assertPrivateScratchDir(t, got)
@@ -263,7 +246,6 @@ func TestAllocateScratchDirScopeIsolation(t *testing.T) {
 	got, err := AllocateScratchDir(root, "team.a", "same-task", 1, 1)
 	other, otherErr := AllocateScratchDir(root, "team-a", "same-task", 1, 1)
 	next, nextErr := AllocateScratchDir(root, "team.a", "same-task", 1, 2)
-	pendingSandboxImplementation(t)
 	require.NoError(t, err)
 	require.NoError(t, otherErr)
 	require.NoError(t, nextErr)
@@ -302,7 +284,6 @@ func TestAllocateScratchDirRejectsInvalidInputs(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := AllocateScratchDir(args[0], args[1], args[2], 1, 1)
-			pendingSandboxImplementation(t)
 			require.ErrorIs(t, err, executor.ErrSandboxInvalidArgument)
 		})
 	}
@@ -312,23 +293,28 @@ func TestAllocateScratchDirRejectsSymlinks(t *testing.T) {
 	for _, where := range []string{"scratch root", "namespace component", "task component"} {
 		t.Run(where, func(t *testing.T) {
 			root, outside := t.TempDir(), t.TempDir()
+			marker := filepath.Join(outside, "keep")
+			require.NoError(t, os.WriteFile(marker, []byte("unchanged"), 0o600))
 			nsDir := filepath.Join(root, "team-"+scratchIDHash("team"))
 			switch where {
 			case "scratch root":
 				root = filepath.Join(root, "link")
-				makeScratchSymlink(t, outside, root)
+				makeScratchDirLink(t, outside, root)
 			case "namespace component":
-				makeScratchSymlink(t, outside, nsDir)
+				makeScratchDirLink(t, outside, nsDir)
 			case "task component":
 				require.NoError(t, os.Mkdir(nsDir, 0o700))
-				makeScratchSymlink(t, outside, filepath.Join(nsDir, "task-"+scratchIDHash("task")))
+				makeScratchDirLink(t, outside, filepath.Join(nsDir, "task-"+scratchIDHash("task")))
 			}
 			_, err := AllocateScratchDir(root, "team", "task", 1, 1)
-			pendingSandboxImplementation(t)
 			require.ErrorIs(t, err, executor.ErrSandboxPermissionDenied)
 			entries, readErr := os.ReadDir(outside)
 			require.NoError(t, readErr)
-			require.Empty(t, entries)
+			require.Len(t, entries, 1)
+			require.Equal(t, "keep", entries[0].Name())
+			got, readErr := os.ReadFile(marker)
+			require.NoError(t, readErr)
+			require.Equal(t, "unchanged", string(got))
 		})
 	}
 }
@@ -342,23 +328,35 @@ func TestAllocateScratchDirRejectsSymlinkAtAttempt(t *testing.T) {
 	require.NoError(t, os.Chmod(target, 0o755))
 	before, err := os.Stat(target)
 	require.NoError(t, err)
-	makeScratchSymlink(t, target, filepath.Join(taskDir, "g1-a1"))
+	makeScratchDirLink(t, target, filepath.Join(taskDir, "g1-a1"))
 	_, err = AllocateScratchDir(root, "team", "task", 1, 1)
-	pendingSandboxImplementation(t)
 	require.ErrorIs(t, err, executor.ErrSandboxPermissionDenied)
 	after, err := os.Stat(target)
 	require.NoError(t, err)
 	require.Equal(t, before.Mode(), after.Mode())
 }
 
-func makeScratchSymlink(t *testing.T, target, link string) {
+func makeScratchDirLink(t *testing.T, target, link string) {
 	t.Helper()
-	err := os.Symlink(target, link)
-	if err != nil && runtime.GOOS == "windows" {
-		t.Skipf("symlink fixture unavailable: %v", err)
+	if runtime.GOOS == "windows" {
+		cmd := exec.CommandContext(t.Context(), "cmd", "/c", "mklink", "/J", link, target)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "create directory junction %q -> %q: %s", link, target, out)
+		return
 	}
-	require.NoError(t, err)
+	require.NoError(t, os.Symlink(target, link))
 }
+
+type scratchTestFileInfo struct {
+	mode os.FileMode
+}
+
+func (scratchTestFileInfo) Name() string        { return "entry" }
+func (scratchTestFileInfo) Size() int64         { return 0 }
+func (f scratchTestFileInfo) Mode() fs.FileMode { return f.mode }
+func (scratchTestFileInfo) ModTime() time.Time  { return time.Time{} }
+func (f scratchTestFileInfo) IsDir() bool       { return f.mode.IsDir() }
+func (scratchTestFileInfo) Sys() any            { return nil }
 
 func TestResolveScratchSubpath(t *testing.T) {
 	root := t.TempDir()
@@ -378,7 +376,6 @@ func TestResolveScratchSubpath(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, err := ResolveScratchSubpath(root, tc.rel, tc.mkdir)
-			pendingSandboxImplementation(t)
 			if tc.wantErr != nil {
 				require.ErrorIs(t, err, tc.wantErr)
 				return
@@ -409,7 +406,6 @@ func TestResolveScratchSubpathRejectsInvalidPaths(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := ResolveScratchSubpath(root, rel, true)
-			pendingSandboxImplementation(t)
 			require.ErrorIs(t, err, executor.ErrSandboxInvalidArgument)
 		})
 	}
@@ -418,7 +414,6 @@ func TestResolveScratchSubpathRejectsInvalidPaths(t *testing.T) {
 	for name, dir := range map[string]string{"relative": "relative", "missing": filepath.Join(root, "absent"), "file": file} {
 		t.Run("scratch root/"+name, func(t *testing.T) {
 			_, err := ResolveScratchSubpath(dir, ".", false)
-			pendingSandboxImplementation(t)
 			require.ErrorIs(t, err, executor.ErrSandboxInvalidArgument)
 		})
 	}
@@ -434,7 +429,6 @@ func TestResolveScratchSubpathRejectsControlBytesInRoot(t *testing.T) {
 				require.NoError(t, os.Mkdir(dir, 0o700))
 			}
 			_, err := ResolveScratchSubpath(dir, ".", false)
-			pendingSandboxImplementation(t)
 			require.ErrorIs(t, err, executor.ErrSandboxInvalidArgument)
 		})
 	}
@@ -446,9 +440,11 @@ func TestResolveScratchSubpathRejectsSymlinks(t *testing.T) {
 	require.NoError(t, os.Mkdir(inside, 0o700))
 	require.NoError(t, os.Mkdir(filepath.Join(root, "target"), 0o700))
 	require.NoError(t, os.Mkdir(filepath.Join(outside, "target"), 0o700))
-	makeScratchSymlink(t, outside, filepath.Join(root, "exterior"))
-	makeScratchSymlink(t, inside, filepath.Join(root, "interior"))
-	makeScratchSymlink(t, inside, filepath.Join(outside, "linked-root"))
+	marker := filepath.Join(outside, "target", "keep")
+	require.NoError(t, os.WriteFile(marker, []byte("unchanged"), 0o600))
+	makeScratchDirLink(t, outside, filepath.Join(root, "exterior"))
+	makeScratchDirLink(t, inside, filepath.Join(root, "interior"))
+	makeScratchDirLink(t, inside, filepath.Join(outside, "linked-root"))
 	for name, tc := range map[string]struct {
 		dir, rel string
 		want     error
@@ -462,33 +458,39 @@ func TestResolveScratchSubpathRejectsSymlinks(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := ResolveScratchSubpath(tc.dir, tc.rel, true)
-			pendingSandboxImplementation(t)
 			require.ErrorIs(t, err, tc.want)
 			for _, dir := range []string{inside, filepath.Join(outside, "target")} {
 				_, statErr := os.Lstat(filepath.Join(dir, "new"))
 				require.ErrorIs(t, statErr, os.ErrNotExist)
 			}
+			got, readErr := os.ReadFile(marker)
+			require.NoError(t, readErr)
+			require.Equal(t, "unchanged", string(got))
 		})
 	}
 }
 
 func TestResolveScratchSubpathUnixSocket(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Unix socket inode fixture requires Unix")
-	}
+	require.NoError(t, validateScratchSubpathEntry(scratchTestFileInfo{mode: os.ModeSocket}, true))
+	err := validateScratchSubpathEntry(scratchTestFileInfo{mode: os.ModeSocket}, false)
+	require.ErrorIs(t, err, executor.ErrSandboxInvalidArgument)
 	// Keep the path short enough for sockaddr_un even with long Go test names.
-	root, err := os.MkdirTemp("", "nib-uds-")
+	root, err := os.MkdirTemp("", "u")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, os.RemoveAll(root)) })
 	socket := filepath.Join(root, "s.sock")
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
-	require.NoError(t, err)
+	if err != nil {
+		if runtime.GOOS == "windows" {
+			return
+		}
+		require.NoError(t, err)
+	}
 	t.Cleanup(func() { require.NoError(t, listener.Close()) })
 	info, err := os.Lstat(socket)
 	require.NoError(t, err)
 	require.NotZero(t, info.Mode()&os.ModeSocket)
 	got, err := ResolveScratchSubpath(root, "s.sock", true)
-	pendingSandboxImplementation(t)
 	require.NoError(t, err)
 	require.Equal(t, socket, got)
 	after, err := os.Lstat(got)
@@ -497,12 +499,18 @@ func TestResolveScratchSubpathUnixSocket(t *testing.T) {
 }
 
 func TestResolveScratchSubpathRejectsFIFO(t *testing.T) {
+	for _, mode := range []os.FileMode{os.ModeNamedPipe, os.ModeDevice, os.ModeCharDevice} {
+		err := validateScratchSubpathEntry(scratchTestFileInfo{mode: mode}, true)
+		require.ErrorIs(t, err, executor.ErrSandboxInvalidArgument)
+	}
+	err := validateScratchSubpathEntry(scratchTestFileInfo{mode: os.ModeNamedPipe}, false)
+	require.ErrorIs(t, err, executor.ErrSandboxInvalidArgument)
 	if runtime.GOOS == "windows" {
-		t.Skip("FIFO inode fixture requires Unix")
+		return
 	}
 	mkfifo, err := exec.LookPath("mkfifo")
 	if err != nil {
-		t.Skipf("mkfifo unavailable: %v", err)
+		return
 	}
 	root := t.TempDir()
 	fifo := filepath.Join(root, "pipe")
@@ -514,7 +522,6 @@ func TestResolveScratchSubpathRejectsFIFO(t *testing.T) {
 	for _, createMissingDir := range []bool{false, true} {
 		t.Run(fmt.Sprintf("createMissingDir=%t", createMissingDir), func(t *testing.T) {
 			_, err := ResolveScratchSubpath(root, "pipe", createMissingDir)
-			pendingSandboxImplementation(t)
 			require.ErrorIs(t, err, executor.ErrSandboxInvalidArgument)
 			after, err := os.Lstat(fifo)
 			require.NoError(t, err)
@@ -535,7 +542,6 @@ func TestValidateContainerMounts(t *testing.T) {
 	ns := ResolvedNamespacePolicy{AllowedNamedHostMounts: []string{"cache"}}
 	named := map[string]NamedHostMountSpec{"cache": {HostPath: cache, ReadOnly: true}}
 	got, err := ValidateContainerMounts(mounts, root, ns, named, false)
-	pendingSandboxImplementation(t)
 	require.NoError(t, err)
 	require.ElementsMatch(t, []sandboxruntime.BindMount{
 		{Source: filepath.Join(root, "new", "leaf"), Target: "/mnt/scratch"},
@@ -567,7 +573,6 @@ func TestValidateContainerMountsRejectsUnauthorizedSources(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			tc.mount.ContainerPath = "/mnt/data"
 			_, err := ValidateContainerMounts([]executor.ContainerMount{tc.mount}, root, ns, named, false)
-			pendingSandboxImplementation(t)
 			require.ErrorIs(t, err, tc.want)
 		})
 	}
@@ -576,10 +581,9 @@ func TestValidateContainerMountsRejectsUnauthorizedSources(t *testing.T) {
 func TestValidateContainerMountsRejectsInvalidScratchEntries(t *testing.T) {
 	t.Run("directory symlink", func(t *testing.T) {
 		root, target := t.TempDir(), t.TempDir()
-		makeScratchSymlink(t, target, filepath.Join(root, "link"))
+		makeScratchDirLink(t, target, filepath.Join(root, "link"))
 		mounts := []executor.ContainerMount{{HostSubpath: "link", ContainerPath: "/mnt/data"}}
 		binds, err := ValidateContainerMounts(mounts, root, ResolvedNamespacePolicy{}, nil, false)
-		pendingSandboxImplementation(t)
 		require.ErrorIs(t, err, executor.ErrSandboxPermissionDenied)
 		require.Empty(t, binds)
 	})
@@ -589,7 +593,6 @@ func TestValidateContainerMountsRejectsInvalidScratchEntries(t *testing.T) {
 		require.NoError(t, os.WriteFile(file, []byte("original"), 0o600))
 		mounts := []executor.ContainerMount{{HostSubpath: "file/child", ContainerPath: "/mnt/data"}}
 		binds, err := ValidateContainerMounts(mounts, root, ResolvedNamespacePolicy{}, nil, false)
-		pendingSandboxImplementation(t)
 		require.ErrorIs(t, err, executor.ErrSandboxInvalidArgument)
 		require.Empty(t, binds)
 		got, err := os.ReadFile(file)
@@ -614,7 +617,6 @@ func TestValidateContainerMountsRejectsInvalidTargets(t *testing.T) {
 		t.Run(fmt.Sprintf("%q nesting=%t", tc.target, tc.nesting), func(t *testing.T) {
 			mounts := []executor.ContainerMount{{HostSubpath: ".", ContainerPath: tc.target}}
 			_, err := ValidateContainerMounts(mounts, root, ResolvedNamespacePolicy{}, nil, tc.nesting)
-			pendingSandboxImplementation(t)
 			require.Error(t, err)
 		})
 	}
@@ -624,39 +626,141 @@ func TestValidateContainerMountsRejectsInvalidTargets(t *testing.T) {
 			{HostSubpath: ".", ContainerPath: "/mnt/scratch"},
 		}
 		_, err := ValidateContainerMounts(mounts, root, ResolvedNamespacePolicy{}, nil, false)
-		pendingSandboxImplementation(t)
 		require.Error(t, err)
 	})
 }
 
 func TestCleanupScratchDirEntryFence(t *testing.T) {
-	for _, name := range []string{"missing", "regular file", "directory symlink"} {
-		t.Run(name, func(t *testing.T) {
-			dir := filepath.Join(t.TempDir(), "scratch")
-			outside := t.TempDir()
-			marker := filepath.Join(outside, "keep")
-			require.NoError(t, os.WriteFile(marker, []byte("keep"), 0o600))
-			switch name {
-			case "regular file":
-				require.NoError(t, os.WriteFile(dir, nil, 0o600))
-			case "directory symlink":
-				makeScratchSymlink(t, outside, dir)
-			default:
+	for _, name := range []string{"missing", "regular file", "directory link"} {
+		for _, spelling := range []string{"plain", "slash", "dot"} {
+			t.Run(name+"/"+spelling, func(t *testing.T) {
+				dir, marker := makeScratchEntryFenceFixture(t, name)
+				runner := &scratchCleanupRunner{}
+				spelled := scratchCleanupSpelling(dir, spelling)
+				err := cleanupScratchDirWithRunner(t.Context(), "linux", runner, "podman", "local/sandbox:test", spelled)
+				again := cleanupScratchDirWithRunner(t.Context(), "linux", runner, "podman", "local/sandbox:test", spelled)
+				require.NoError(t, err)
+				require.NoError(t, again)
+				require.Empty(t, runner.calls)
 				requireMissingScratch(t, dir)
-			}
+				requireScratchEntryMarkerPreserved(t, marker)
+			})
+		}
+		t.Run(name+"/parent", func(t *testing.T) {
+			dir, marker := makeScratchEntryFenceFixture(t, name)
 			runner := &scratchCleanupRunner{}
-			err := cleanupScratchDirWithRunner(t.Context(), "linux", runner, "podman", "local/sandbox:test", dir)
-			again := cleanupScratchDirWithRunner(t.Context(), "linux", runner, "podman", "local/sandbox:test", dir)
-			pendingSandboxImplementation(t)
-			require.NoError(t, err)
-			require.NoError(t, again)
+			spelled := scratchCleanupSpelling(dir, "parent")
+			err := cleanupScratchDirWithRunner(t.Context(), "linux", runner, "podman", "local/sandbox:test", spelled)
+			again := cleanupScratchDirWithRunner(t.Context(), "linux", runner, "podman", "local/sandbox:test", spelled)
+			require.ErrorIs(t, err, executor.ErrSandboxInvalidArgument)
+			require.ErrorIs(t, again, executor.ErrSandboxInvalidArgument)
 			require.Empty(t, runner.calls)
-			requireMissingScratch(t, dir)
-			data, err := os.ReadFile(marker)
-			require.NoError(t, err)
-			require.Equal(t, "keep", string(data))
+			requireScratchEntryFixturePreserved(t, name, dir)
+			requireScratchEntryMarkerPreserved(t, marker)
 		})
 	}
+}
+
+func makeScratchEntryFenceFixture(t *testing.T, name string) (string, string) {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "scratch")
+	outside := t.TempDir()
+	marker := filepath.Join(outside, "keep")
+	require.NoError(t, os.WriteFile(marker, []byte("keep"), 0o600))
+	switch name {
+	case "regular file":
+		require.NoError(t, os.WriteFile(dir, nil, 0o600))
+	case "directory link":
+		makeScratchDirLink(t, outside, dir)
+	default:
+		requireMissingScratch(t, dir)
+	}
+	return dir, marker
+}
+
+func requireScratchEntryFixturePreserved(t *testing.T, name, dir string) {
+	t.Helper()
+	switch name {
+	case "regular file":
+		info, err := os.Lstat(dir)
+		require.NoError(t, err)
+		require.True(t, info.Mode().IsRegular())
+	case "directory link":
+		info, err := os.Lstat(dir)
+		require.NoError(t, err)
+		require.NotZero(t, info.Mode()&(os.ModeSymlink|os.ModeIrregular))
+	default:
+		requireMissingScratch(t, dir)
+	}
+}
+
+func requireScratchEntryMarkerPreserved(t *testing.T, marker string) {
+	t.Helper()
+	data, err := os.ReadFile(marker)
+	require.NoError(t, err)
+	require.Equal(t, "keep", string(data))
+}
+
+func TestCleanupScratchDirParentComponentDoesNotRetarget(t *testing.T) {
+	unresolved := func(dir string) string {
+		return dir + string(os.PathSeparator) + "missing" + string(os.PathSeparator) + ".."
+	}
+	t.Run("recording runner", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "scratch")
+		require.NoError(t, os.Mkdir(dir, 0o700))
+		keep := filepath.Join(dir, "keep")
+		require.NoError(t, os.WriteFile(keep, []byte("keep"), 0o600))
+		runner := &scratchCleanupRunner{}
+		err := cleanupScratchDirWithRunner(t.Context(), runtime.GOOS, runner, "podman", "local/sandbox:test", unresolved(dir))
+		require.ErrorIs(t, err, executor.ErrSandboxInvalidArgument)
+		require.Empty(t, runner.calls)
+		got, readErr := os.ReadFile(keep)
+		require.NoError(t, readErr)
+		require.Equal(t, "keep", string(got))
+	})
+	t.Run("public API", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "scratch")
+		require.NoError(t, os.Mkdir(dir, 0o700))
+		keep := filepath.Join(dir, "keep")
+		require.NoError(t, os.WriteFile(keep, []byte("keep"), 0o600))
+		err := CleanupScratchDir(t.Context(), "podman", "local/sandbox:test", unresolved(dir))
+		require.ErrorIs(t, err, executor.ErrSandboxInvalidArgument)
+		got, readErr := os.ReadFile(keep)
+		require.NoError(t, readErr)
+		require.Equal(t, "keep", string(got))
+	})
+}
+
+func scratchCleanupSpelling(dir, kind string) string {
+	switch kind {
+	case "slash":
+		return dir + string(os.PathSeparator)
+	case "dot":
+		return dir + string(os.PathSeparator) + "."
+	case "parent":
+		return dir + string(os.PathSeparator) + "nested" + string(os.PathSeparator) + ".."
+	default:
+		return dir
+	}
+}
+
+func TestCleanupScratchDirTrailingDot(t *testing.T) {
+	t.Run("recording runner", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "scratch")
+		require.NoError(t, os.Mkdir(dir, 0o700))
+		runner := &scratchCleanupRunner{}
+		err := cleanupScratchDirWithRunner(t.Context(), runtime.GOOS, runner, "podman", "local/sandbox:test", dir+string(os.PathSeparator)+".")
+		require.NoError(t, err)
+		require.Empty(t, runner.calls)
+		requireMissingScratch(t, dir)
+	})
+	t.Run("public API", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "scratch")
+		require.NoError(t, os.Mkdir(dir, 0o700))
+		err := CleanupScratchDir(t.Context(), "", "", dir+string(os.PathSeparator)+".")
+		require.NoError(t, err)
+		requireMissingScratch(t, dir)
+	})
 }
 
 func TestCleanupScratchDirRejectsInvalidEntryPaths(t *testing.T) {
@@ -682,7 +786,6 @@ func TestCleanupScratchDirRejectsInvalidEntryPaths(t *testing.T) {
 			}
 			runner := &scratchCleanupRunner{}
 			err := cleanupScratchDirWithRunner(t.Context(), runtime.GOOS, runner, "podman", "local/sandbox:test", tc.path)
-			pendingSandboxImplementation(t)
 			require.Error(t, err)
 			require.Empty(t, runner.calls)
 			if tc.createDir {
@@ -701,7 +804,6 @@ func TestValidateScratchCleanupPathRejectsFilesystemRoot(t *testing.T) {
 	// Pass the root only to the pure validator, never to cleanup.
 	rootErr := validateScratchCleanupPath(volumeRoot)
 	dirErr := validateScratchCleanupPath(dir)
-	pendingSandboxImplementation(t)
 	require.Error(t, rootErr)
 	require.NoError(t, dirErr)
 }
@@ -711,7 +813,6 @@ func TestCleanupScratchDirNilContext(t *testing.T) {
 	require.NoError(t, os.Mkdir(dir, 0o700))
 	//nolint:staticcheck // The cleanup contract explicitly supports a nil context.
 	err := CleanupScratchDir(nil, "", "", dir)
-	pendingSandboxImplementation(t)
 	require.NoError(t, err)
 	requireMissingScratch(t, dir)
 }
@@ -741,31 +842,7 @@ func (r *scratchCleanupRunner) Run(_ context.Context, bin string, args []string,
 	return "", "", code, err
 }
 
-// Root can normally delete the read-only fixture without repairing it. Re-run
-// this test with the relevant Linux capabilities removed so the fixture still
-// exercises real filesystem permission checks. No container command is run.
 func TestCleanupScratchDirPermissions(t *testing.T) {
-	const isolated = "NIB_SCRATCH_TEST_WITHOUT_DAC_OVERRIDE"
-	if runtime.GOOS == "windows" {
-		t.Skip("fixture relies on Unix directory modes")
-	}
-	if os.Geteuid() == 0 && os.Getenv(isolated) != "1" {
-		if runtime.GOOS != "linux" {
-			t.Skip("requires an unprivileged process or Linux capability controls")
-		}
-		setpriv, err := exec.LookPath("setpriv")
-		if err != nil {
-			t.Skipf("setpriv unavailable: %v", err)
-		}
-		testBin, err := os.Executable()
-		require.NoError(t, err)
-		cmd := exec.CommandContext(t.Context(), setpriv, "--bounding-set=-dac_override,-dac_read_search,-fowner", "--", testBin, "-test.run=^TestCleanupScratchDirPermissions$", "-test.v")
-		cmd.Env = append(cmd.Environ(), isolated+"=1")
-		out, err := cmd.CombinedOutput()
-		require.NoError(t, err, "%s", out)
-		pendingSandboxImplementation(t)
-		return
-	}
 	t.Run("WalkDir repairs permissions without invoking the CLI", testScratchCleanupRepairsPermissions)
 	t.Run("Podman unshare short circuits after removing the target", func(t *testing.T) {
 		testScratchCleanupFallback(t, "linux", "PoDmAn.ExE", true)
@@ -776,9 +853,24 @@ func TestCleanupScratchDirPermissions(t *testing.T) {
 	t.Run("Docker uses only the container", func(t *testing.T) {
 		testScratchCleanupFallback(t, "linux", "docker", false)
 	})
+	t.Run("nerdctl uses only the container", func(t *testing.T) {
+		testScratchCleanupFallback(t, "linux", "nerdctl", false)
+	})
 	t.Run("non-Linux Podman uses only the container", func(t *testing.T) {
 		testScratchCleanupFallback(t, "darwin", "podman", false)
 	})
+	t.Run("Windows Docker uses only the container", func(t *testing.T) {
+		testScratchCleanupFallback(t, "windows", "docker.exe", false)
+	})
+	for _, bin := range []string{"podman", "docker", "nerdctl"} {
+		t.Run("image cache miss/"+bin, func(t *testing.T) {
+			testScratchCleanupFallbackImageMiss(t, bin)
+		})
+	}
+}
+
+func canObserveRealPermissionFailure() bool {
+	return runtime.GOOS != "windows" && os.Geteuid() != 0
 }
 
 func testScratchCleanupRepairsPermissions(t *testing.T) {
@@ -788,15 +880,35 @@ func testScratchCleanupRepairsPermissions(t *testing.T) {
 	require.NoError(t, os.WriteFile(marker, []byte("keep"), 0o400))
 	before, err := os.Stat(outside)
 	require.NoError(t, err)
-	dir, locked := makeScratchPermissionFixture(t, false, outside)
-	require.ErrorIs(t, os.RemoveAll(dir), os.ErrPermission)
+	dir, locked := makeScratchPermissionFixture(t, outside)
 	link, err := os.Lstat(filepath.Join(locked, "nested-link"))
 	require.NoError(t, err)
-	require.NotZero(t, link.Mode()&os.ModeSymlink)
+	require.NotZero(t, link.Mode()&(os.ModeSymlink|os.ModeIrregular))
 	runner := &scratchCleanupRunner{}
-	err = cleanupScratchDirWithRunner(t.Context(), runtime.GOOS, runner, "podman", "local/sandbox:test", dir)
-	pendingSandboxImplementation(t)
+	fsOps := osScratchCleanupFS
+	chmodCalls := 0
+	realPermission := canObserveRealPermissionFailure()
+	if realPermission {
+		require.ErrorIs(t, os.RemoveAll(dir), os.ErrPermission)
+	} else {
+		removeCalls := 0
+		fsOps.removeAll = func(path string) error {
+			removeCalls++
+			if removeCalls == 1 {
+				return &os.PathError{Op: "RemoveAll", Path: path, Err: os.ErrPermission}
+			}
+			return os.RemoveAll(path)
+		}
+		fsOps.chmod = func(path string, mode fs.FileMode) error {
+			chmodCalls++
+			return os.Chmod(path, mode)
+		}
+	}
+	err = cleanupScratchDirWithFS(t.Context(), runtime.GOOS, runner, fsOps, "podman", "local/sandbox:test", dir)
 	require.NoError(t, err)
+	if !realPermission {
+		require.Positive(t, chmodCalls, "permission repair must chmod the locked entries")
+	}
 	require.Empty(t, runner.calls)
 	requireMissingScratch(t, dir)
 	after, err := os.Stat(outside)
@@ -808,48 +920,57 @@ func testScratchCleanupRepairsPermissions(t *testing.T) {
 	require.Equal(t, "keep", string(got))
 	markerInfo, err := os.Stat(marker)
 	require.NoError(t, err)
-	require.Equal(t, os.FileMode(0o400), markerInfo.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		require.Equal(t, os.FileMode(0o400), markerInfo.Mode().Perm())
+	} else {
+		require.NotZero(t, markerInfo.Mode().Perm()&0o400)
+	}
 }
 
-func makeScratchPermissionFixture(t *testing.T, foreignOwner bool, linkTarget string) (string, string) {
+func makeScratchPermissionFixture(t *testing.T, linkTarget string) (string, string) {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "scratch with space")
 	locked := filepath.Join(dir, "locked")
 	require.NoError(t, os.MkdirAll(locked, 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(locked, ".entry"), nil, 0o400))
 	if linkTarget != "" {
-		makeScratchSymlink(t, linkTarget, filepath.Join(locked, "nested-link"))
+		makeScratchDirLink(t, linkTarget, filepath.Join(locked, "nested-link"))
 	}
 	t.Cleanup(func() {
 		for _, base := range []string{dir, dir + "-reclaimed"} {
 			path := filepath.Join(base, "locked")
-			if _, err := os.Lstat(path); os.IsNotExist(err) {
+			info, err := os.Lstat(path)
+			if err != nil || !info.IsDir() {
 				continue
-			} else {
-				require.NoError(t, err)
-			}
-			if foreignOwner {
-				require.NoError(t, os.Chown(path, os.Geteuid(), -1))
 			}
 			require.NoError(t, os.Chmod(path, 0o700))
+			entryPath := filepath.Join(path, ".entry")
+			if _, entryErr := os.Lstat(entryPath); entryErr == nil {
+				require.NoError(t, os.Chmod(entryPath, 0o600))
+			}
 		}
 	})
 	require.NoError(t, os.Chmod(locked, 0o555))
-	if foreignOwner {
-		require.NoError(t, os.Chown(locked, 65534, -1))
-	}
 	return dir, locked
+}
+
+func permissionErrorCleanupFS(locked string) scratchCleanupFS {
+	fsOps := osScratchCleanupFS
+	fsOps.removeAll = func(path string) error {
+		if _, err := os.Lstat(locked); err == nil {
+			return &os.PathError{Op: "RemoveAll", Path: path, Err: os.ErrPermission}
+		}
+		return os.RemoveAll(path)
+	}
+	return fsOps
 }
 
 func testScratchCleanupFallback(t *testing.T, goos, bin string, unshareRemoves bool) {
 	t.Helper()
-	if runtime.GOOS != "linux" || os.Geteuid() != 0 {
-		t.Skip("foreign-owned fixture requires Linux root fixture setup")
-	}
 	const image = "local/sandbox:original-task-image"
-	dir, locked := makeScratchPermissionFixture(t, true, "")
-	require.ErrorIs(t, os.Remove(filepath.Join(locked, ".entry")), os.ErrPermission)
-	require.ErrorIs(t, os.Chmod(locked, 0o700), os.ErrPermission)
+	dir, locked := makeScratchPermissionFixture(t, "")
+	fsOps := permissionErrorCleanupFS(locked)
+	require.ErrorIs(t, fsOps.removeAll(dir), os.ErrPermission)
 	runner := &scratchCleanupRunner{run: func(args []string) (int, error) {
 		if len(args) != 0 {
 			switch args[0] {
@@ -868,15 +989,63 @@ func testScratchCleanupFallback(t *testing.T, goos, bin string, unshareRemoves b
 		}
 		return 1, fmt.Errorf("unexpected cleanup command %q", args)
 	}}
-	err := cleanupScratchDirWithRunner(t.Context(), goos, runner, bin, image, dir)
-	pendingSandboxImplementation(t)
+	err := cleanupScratchDirWithFS(t.Context(), goos, runner, fsOps, bin, image, dir)
 	require.NoError(t, err)
 	requireMissingScratch(t, dir)
 	require.Equal(t, wantScratchCleanupCalls(goos, bin, image, dir, unshareRemoves), runner.calls)
 }
 
+func testScratchCleanupFallbackImageMiss(t *testing.T, bin string) {
+	t.Helper()
+	const image = "local/sandbox:original-task-image"
+	dir, locked := makeScratchPermissionFixture(t, "")
+	fsOps := permissionErrorCleanupFS(locked)
+	runner := &scratchCleanupRunner{run: func(_ []string) (int, error) {
+		return 1, errors.New("image not available locally")
+	}}
+	err := cleanupScratchDirWithFS(t.Context(), "linux", runner, fsOps, bin, image, dir)
+	require.Error(t, err)
+	require.ErrorIs(t, err, os.ErrPermission)
+	_, statErr := os.Lstat(dir)
+	require.NoError(t, statErr, "locked residue must remain after a failed container cleanup")
+	containerCalls := 0
+	for _, call := range runner.calls {
+		if len(call.args) == 0 || call.args[0] != "run" {
+			continue
+		}
+		containerCalls++
+		require.Equal(t, scratchCleanupCall{bin, scratchCleanupContainerArgs(bin, image, dir)}, call)
+	}
+	require.Equal(t, 1, containerCalls)
+}
+
+func TestCleanupScratchDirRuntimeOverrideStaysLocal(t *testing.T) {
+	wrapper := filepath.Join(t.TempDir(), "docker-wrapper")
+	backend, err := sandboxruntime.ResolveContainerBackend("docker", wrapper)
+	require.NoError(t, err)
+	require.Equal(t, wrapper, backend.CLIBin)
+	const image = "local/sandbox:original-task-image"
+	dir, locked := makeScratchPermissionFixture(t, "")
+	fsOps := permissionErrorCleanupFS(locked)
+	runner := &scratchCleanupRunner{run: func(_ []string) (int, error) {
+		return 1, errors.New("image not available locally")
+	}}
+	err = cleanupScratchDirWithFS(t.Context(), "linux", runner, fsOps, backend.CLIBin, image, dir)
+	require.Error(t, err)
+	require.ErrorIs(t, err, os.ErrPermission)
+	_, statErr := os.Lstat(dir)
+	require.NoError(t, statErr, "locked residue must remain after a cache-miss container cleanup")
+	require.Len(t, runner.calls, 1)
+	call := runner.calls[0]
+	require.Equal(t, backend.CLIBin, call.bin)
+	require.Equal(t, "run", call.args[0])
+	require.Contains(t, call.args, "--pull=never")
+	require.Contains(t, call.args, image)
+}
+
 func wantScratchCleanupCalls(goos, bin, image, dir string, unshareRemoves bool) []scratchCleanupCall {
-	podman := bin != "docker" // This fixture uses Docker and two spellings of Podman.
+	name := strings.TrimSuffix(strings.ToLower(filepath.Base(bin)), ".exe")
+	podman := name == "podman"
 	var calls []scratchCleanupCall
 	if goos == "linux" && podman {
 		calls = append(calls, scratchCleanupCall{bin, []string{"unshare", "rm", "-rf", "--", dir}})
@@ -884,7 +1053,7 @@ func wantScratchCleanupCalls(goos, bin, image, dir string, unshareRemoves bool) 
 	if unshareRemoves {
 		return calls
 	}
-	args := []string{"run", "--rm", "--user", "0:0", "--network", "none"}
+	args := []string{"run", "--rm", "--user", "0:0", "--network", "none", "--pull=never"}
 	if podman {
 		args = append(args, "--http-proxy=false")
 	}

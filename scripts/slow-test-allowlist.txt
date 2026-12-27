@@ -3,6 +3,7 @@
 #
 # Only genuinely heavy external-process/build tests belong here.
 # Format: <pkg-rel-path> <TestName> # reason
+examples TestInstallLocalPluginsHostCopilotAcceptedByInstaller # compiles local plugin installer and builds real copilot host bundle
 internal/specgen TestGenTLA_FairnessStaysOffExternalRPCs # full go/packages AST load and TLA generation under parallel load
 internal/specgen TestGenTLA_IdleStageZeroTransitionResetsStageZeroArgs # full go/packages AST load and TLA generation under parallel load
 internal/specgen TestGenTLA_MaxOutboxDefaultsAndHonoursBound # full go/packages AST load and TLA generation under parallel load
