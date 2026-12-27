@@ -1096,10 +1096,11 @@ func newEmbeddedNibWorkerWithPublisher(
 	publisher nibworker.WorkerShutdownPublisher,
 	nibClients ...*nibclient.Client,
 ) (*nibworker.TaskWorker, *workerOneShotRoutes, error) {
+	sidecarEvents := runner.NewDaprSidecarEventSink(cpClientProvider)
 	executors, err := newEmbeddedSofaExecutors(
 		cfg,
 		env,
-		runner.NibSidecarEventSink{Sink: nibworker.DaprSidecarEventSink{ClientProvider: cpClientProvider}},
+		sidecarEvents,
 	)
 	if err != nil {
 		return nil, nil, fmt.Errorf("build co-located nib executors: %w", err)
@@ -1125,6 +1126,7 @@ func newEmbeddedNibWorkerWithPublisher(
 		BlobStore:              env.blobStore,
 		TaskBlobStore:          taskBlobStore,
 		SandboxEngine:          env.eng,
+		SidecarEventSink:       sidecarEvents,
 		TempDir:                env.tempDir,
 		PluginDir:              strings.TrimSpace(cfg.PluginDir),
 		Executors:              executors,
@@ -1132,8 +1134,7 @@ func newEmbeddedNibWorkerWithPublisher(
 			inner:  nibworker.DaprRegistryClient{ClientProvider: cpClientProvider},
 			signal: registration,
 		},
-		Tasks:            nibworker.DaprTaskClient{ClientProvider: cpClientProvider},
-		SidecarEventSink: nibworker.DaprSidecarEventSink{ClientProvider: cpClientProvider},
+		Tasks: nibworker.DaprTaskClient{ClientProvider: cpClientProvider},
 		SecretResolver: configBackedSecretResolver{
 			clientProvider: cpClientProvider,
 			lookupEnv:      os.LookupEnv,
@@ -1167,15 +1168,11 @@ func newEmbeddedTaskWorkerWithShutdownPublisher(
 			opts.PluginDir,
 			opts.TempDir,
 			opts.ToolCacheDir,
-			runner.NibSidecarEventSink{Sink: opts.SidecarEventSink},
+			opts.SidecarEventSink,
 		)
 		if err != nil {
 			return nil, err
 		}
-	}
-	sidecarOpener := opts.SidecarOpener
-	if sidecarOpener == nil {
-		sidecarOpener = buildWorkerSidecarOpener(executors, opts.ToolCacheDir)
 	}
 	processID := strings.TrimSpace(opts.ProcessID)
 	if processID == "" {
@@ -1190,11 +1187,9 @@ func newEmbeddedTaskWorkerWithShutdownPublisher(
 		taskBlobStore = newEnvTaskBlobStoreResolver(os.LookupEnv)
 	}
 	workerOpts := nibworker.Options{
-		ProcessID:        processID,
-		AppID:            appID,
-		Executors:        executors,
-		SidecarOpener:    sidecarOpener,
-		SidecarEventSink: opts.SidecarEventSink,
+		ProcessID: processID,
+		AppID:     appID,
+		Executors: executors,
 		Capacity: nibworker.Capacity{
 			MaxConcurrency:         opts.MaxConcurrency,
 			Arch:                   opts.Arch,
@@ -1646,7 +1641,7 @@ func mountNibWorkerHandlers(srv *server.Server, w *nibworker.TaskWorker, oneShot
 	handler := w.Mux()
 	for _, route := range []string{
 		"/ping", "/start_task", "/abort_task", "/pause_task", "/emergency_stop",
-		"/interact_task", "/sidecar_ask", "/sidecar_get", "/sidecar_reset",
+		"/interact_task",
 	} {
 		mux.Handle(route, handler)
 	}

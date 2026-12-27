@@ -586,13 +586,6 @@ func (r *grpcRuntime) LLMProxy() sofaexecutor.LLMProxyManager {
 	return &grpcLLMProxy{capability: capability}
 }
 
-func (r *grpcRuntime) Sessions() sofaexecutor.SessionManager {
-	if !r.capabilities.GetSessions().GetAvailable() {
-		return nil
-	}
-	return grpcSessionManager{client: r.client}
-}
-
 func (r *grpcRuntime) Artifacts() sofaexecutor.ArtifactStore {
 	if !r.capabilities.GetArtifacts() {
 		return nil
@@ -848,28 +841,6 @@ func (c grpcDecisionClient) DrainDecisions(ctx context.Context) ([]sofaexecutor.
 		})
 	}
 	return out, nil
-}
-
-type grpcSessionManager struct {
-	client nibexecutorv1.RuntimeServiceClient
-}
-
-func (m grpcSessionManager) RegisterSession(ctx context.Context, registration sofaexecutor.SessionRegistration) error {
-	req := &nibexecutorv1.RegisterSessionRequest{Session: &nibexecutorv1.SessionRecord{
-		Role:                registration.Role,
-		SessionId:           registration.SessionID,
-		SupportsSessionFork: registration.SupportsSessionFork,
-		HarnessName:         registration.HarnessName,
-		RecordJson:          append([]byte(nil), registration.RecordJSON...),
-	}}
-	resp, err := m.client.RegisterSession(ctx, req)
-	if err != nil {
-		return fmt.Errorf("register session %q: %w", registration.Role, err)
-	}
-	if resp != nil && !resp.GetAccepted() {
-		return fmt.Errorf("register session %q rejected: %s", registration.Role, resp.GetReason())
-	}
-	return nil
 }
 
 type grpcArtifactStore struct {

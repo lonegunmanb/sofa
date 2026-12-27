@@ -338,7 +338,6 @@ type fakeRuntime struct {
 
 func (r *fakeRuntime) Sandboxes() executor.SandboxManager    { return nil }
 func (r *fakeRuntime) LLMProxy() executor.LLMProxyManager    { return nil }
-func (r *fakeRuntime) Sessions() executor.SessionManager     { return nil }
 func (r *fakeRuntime) Artifacts() executor.ArtifactStore     { return r.artifacts }
 func (r *fakeRuntime) Checkpoints() executor.CheckpointStore { return r.checkpoints }
 func (r *fakeRuntime) Events() executor.EventSink            { return nil }

@@ -130,12 +130,6 @@ type Options struct {
 	DeviceHealthInterval time.Duration
 	// Warnf receives non-fatal degradation warnings such as partial GPU probes.
 	Warnf func(format string, args ...any)
-	// SidecarManager overrides the worker's read-only sidecar manager (tests and embedded hosts).
-	SidecarManager *SidecarManager
-	// SidecarOpener forks live harness sessions for read-only sidecar asks.
-	SidecarOpener SidecarOpener
-	// SidecarEventSink publishes sidecar streaming events to sofa.node.sidecar.
-	SidecarEventSink SidecarEventSink
 	// LedgerLimit overrides the completion dedup ledger retention limit.
 	// Zero falls back to the pure-domain default.
 	LedgerLimit int
@@ -143,7 +137,7 @@ type Options struct {
 	// active Agent Harness process trees. Nil uses the process-wide harness registry.
 	EmergencyHarnessKiller func(ctx context.Context) int
 	// EmergencyWorkloadCleanup is the Priority #2 E-Stop hook that kills lingering
-	// sandbox containers and helpers after harness termination. Nil uses executors and sidecar.
+	// sandbox containers and helpers after harness termination. Nil uses executors.
 	EmergencyWorkloadCleanup func(ctx context.Context) int
 	// EmergencyWorkloadCleanupPlan captures exact generation-scoped resource handles
 	// synchronously at E-Stop time and returns the Priority #2 cleanup that removes only
@@ -287,7 +281,6 @@ type activeTask struct {
 	suppressCompletion bool
 	secrets            *secrets.ResolvedSecrets
 	proxy              *llmproxy.Attempt
-	sessions           *executor.SessionRegistry
 	exec               executor.TaskExecutor
 
 	interactWG  sync.WaitGroup
@@ -393,7 +386,6 @@ type TaskWorker struct {
 	llmProxy            *llmproxy.Manager
 	devices             []sched.NodeDeviceGroup
 	registered          chan struct{}
-	sidecar             *SidecarManager
 	routeHooks          []workerRouteHook
 	estopActive         bool
 	estopGeneration     uint64

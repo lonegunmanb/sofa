@@ -113,8 +113,8 @@ type ResourcesSpec struct {
 }
 
 // ContainerNestingSpec is the resolved nested container engine contract for a
-// sandbox. Only the isolation sidecar may be privileged; the Worker, Gatekeeper
-// and QC main containers always stay unprivileged.
+// sandbox. Only the isolation sidecar may be privileged; the Worker and main
+// workload containers always stay unprivileged.
 type ContainerNestingSpec struct {
 	Runtime        string            `json:"runtime"`
 	Image          string            `json:"image"`

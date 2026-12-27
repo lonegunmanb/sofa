@@ -214,47 +214,6 @@ func startTaskRequest(pid, taskID, leaseID string) StartTaskReq {
 	}
 }
 
-func TestWorkerExposesLiveSessionRegistryWhileExecuting(t *testing.T) {
-	registered := make(chan struct{})
-	release := make(chan struct{})
-	exec := testExec(func(ctx context.Context, _ executor.AssignedTask, rt executor.Runtime) (executor.Outcome, error) {
-		registrar, ok := rt.Sessions().(executor.SessionRegistrar)
-		if !ok {
-			return executor.Outcome{Status: model.TaskStatusFailed}, errors.New("runtime does not expose a session registrar")
-		}
-		if err := registrar.RegisterSession(ctx, executor.SessionRegistration{
-			Role: "work", SessionID: "real-work-session", SupportsSessionFork: true, HarnessName: "codex",
-		}); err != nil {
-			return executor.Outcome{Status: model.TaskStatusFailed}, err
-		}
-		close(registered)
-		select {
-		case <-release:
-			return executor.Outcome{Status: model.TaskStatusSucceeded}, nil
-		case <-ctx.Done():
-			return executor.Outcome{Status: model.TaskStatusCanceled}, ctx.Err()
-		}
-	})
-	w := newTestWorker(t, &fakeRegistry{}, &fakeTasks{}, exec)
-	defer w.Stop()
-	rec := postJSON(t, w.Handler(), "/start_task", startTaskRequest("proc-1", "task-live", "lease-live"))
-	require.Equal(t, http.StatusOK, rec.Code)
-	select {
-	case <-registered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("executor did not register its live session")
-	}
-
-	sessions := w.SessionsForTask("task-live")
-	require.NotNil(t, sessions, "the host must be able to resolve the task's live session registry")
-	record, err := sessions.Resolve("work")
-	require.NoError(t, err)
-	assert.Equal(t, "real-work-session", record.SessionID)
-	assert.Equal(t, "codex", record.HarnessName)
-	assert.True(t, record.SupportsSessionFork)
-	close(release)
-}
-
 func TestWorkerRegistersOnlyRealBuiltinExecutorsAndAdoptsHeartbeatInterval(t *testing.T) {
 	reg := &fakeRegistry{regCh: make(chan *registry.RegisterProcessReq, 2)}
 	builtin := executor.NewBuiltinExecutor()

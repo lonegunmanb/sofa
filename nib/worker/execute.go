@@ -9,8 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -37,14 +35,12 @@ func (w *TaskWorker) runTask(act *activeTask) {
 	defer act.cancelAndWaitInteracts()
 	defer w.settleActive(act)
 	defer act.closeProxy()
-	defer w.cleanupSidecarNode(act)
 	rt := newTaskRuntime(w, act)
 	defer rt.closeHostHelper()
 	defer rt.finalizeEvents()
 	if !w.beginExecution(act) {
 		return
 	}
-	w.registerSidecarNode(act)
 	w.emitTaskStarted(act)
 	outcome, execErr := executeAssigned(w, act, rt)
 	rt.finalizeEvents()
@@ -216,26 +212,6 @@ func (w *TaskWorker) logTaskFailure(act *activeTask, message string) {
 
 func isTerminal(status model.TaskStatus) bool {
 	return status == model.TaskStatusSucceeded || status == model.TaskStatusFailed || status == model.TaskStatusCanceled
-}
-
-// SessionsForTask returns the live session registry of an actively executing task so a host-side
-// Sidecar Ask handler can resolve Work/QC sessions from outside the executor.
-func (w *TaskWorker) SessionsForTask(taskID string) *executor.SessionRegistry {
-	if w == nil || strings.TrimSpace(taskID) == "" {
-		return nil
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	for _, key := range slices.Sorted(maps.Keys(w.active)) {
-		act := w.active[key]
-		if act == nil || act.phase != domain.PhaseRunning || act.fenced {
-			continue
-		}
-		if act.assign.TaskID == taskID {
-			return act.sessions
-		}
-	}
-	return nil
 }
 
 func (w *TaskWorker) stopRequested(act *activeTask) bool {
@@ -493,7 +469,6 @@ type taskRuntime struct {
 	events     *scrubbingEventSink
 	archive    TaskEventArchiver
 	proxy      *llmproxy.Attempt
-	sessions   *executor.SessionRegistry
 	hostHelper *hostHelperState
 	blobStore  blob.Store
 }
@@ -532,7 +507,6 @@ func newTaskRuntime(w *TaskWorker, act *activeTask) *taskRuntime {
 		),
 		archive:    archive,
 		proxy:      act.proxy,
-		sessions:   act.sessions,
 		hostHelper: newHostHelperState(),
 		blobStore:  store,
 	}
@@ -556,12 +530,6 @@ func (r *taskRuntime) LLMProxy() executor.LLMProxyManager {
 	return r.proxy
 }
 
-func (r *taskRuntime) Sessions() executor.SessionManager {
-	if r == nil {
-		return nil
-	}
-	return r.sessions
-}
 func (r *taskRuntime) Decisions() executor.DecisionClient {
 	if r == nil || r.worker == nil {
 		return nil

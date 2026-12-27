@@ -47,7 +47,6 @@ var (
 type sofaExecRuntime struct {
 	sandboxes   nibworker.SandboxManager
 	proxy       nibworker.LLMProxyManager
-	sessions    nibworker.SessionManager
 	artifacts   nibworker.ArtifactStore
 	checkpoints nibworker.CheckpointStore
 	events      nibworker.EventSink
@@ -67,13 +66,6 @@ func (r *sofaExecRuntime) LLMProxy() nibworker.LLMProxyManager {
 		return nil
 	}
 	return r.proxy
-}
-
-func (r *sofaExecRuntime) Sessions() nibworker.SessionManager {
-	if r == nil {
-		return nil
-	}
-	return r.sessions
 }
 
 func (r *sofaExecRuntime) Artifacts() nibworker.ArtifactStore {
@@ -339,15 +331,14 @@ func sofaExecScopedBranch(branch, segment string) string {
 }
 
 type sofaExecRig struct {
-	artifacts    *sofaExecArtifactStore
-	checkpoints  *sofaExecCheckpointStore
-	events       *sofaExecEventSink
-	decisions    *sofaExecDecisionClient
-	liveSessions *runner.LiveSessionRegistry
-	fakeGit      *fakeGitAdapter
-	sandbox      *mockSandboxEngine
-	runtime      *sofaExecSecretRuntime
-	executor     *runner.SofaWorkerExecutor
+	artifacts   *sofaExecArtifactStore
+	checkpoints *sofaExecCheckpointStore
+	events      *sofaExecEventSink
+	decisions   *sofaExecDecisionClient
+	fakeGit     *fakeGitAdapter
+	sandbox     *mockSandboxEngine
+	runtime     *sofaExecSecretRuntime
+	executor    *runner.SofaWorkerExecutor
 }
 
 func newSofaExecRig(t *testing.T, launcher runner.SessionLauncher) *sofaExecRig {
@@ -361,9 +352,7 @@ func newSofaExecRig(t *testing.T, launcher runner.SessionLauncher) *sofaExecRig 
 	checkpoints := &sofaExecCheckpointStore{}
 	events := &sofaExecEventSink{}
 	decisions := &sofaExecDecisionClient{}
-	live := runner.NewLiveSessionRegistry()
 	rt := &sofaExecSecretRuntime{sofaExecRuntime: &sofaExecRuntime{
-		sessions:    live,
 		artifacts:   artifacts,
 		checkpoints: checkpoints,
 		events:      events,
@@ -375,15 +364,14 @@ func newSofaExecRig(t *testing.T, launcher runner.SessionLauncher) *sofaExecRig 
 		SessionLauncher: launcher,
 	}
 	return &sofaExecRig{
-		artifacts:    artifacts,
-		checkpoints:  checkpoints,
-		events:       events,
-		decisions:    decisions,
-		liveSessions: live,
-		fakeGit:      fakeGit,
-		sandbox:      sandbox,
-		runtime:      rt,
-		executor:     executor,
+		artifacts:   artifacts,
+		checkpoints: checkpoints,
+		events:      events,
+		decisions:   decisions,
+		fakeGit:     fakeGit,
+		sandbox:     sandbox,
+		runtime:     rt,
+		executor:    executor,
 	}
 }
 
@@ -546,32 +534,6 @@ func TestSofaBuiltinExecutorsRegisterAndDispatch(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, model.TaskStatusSucceeded, outcome.Status)
 	require.NoError(t, nibworker.ValidateOutcome(outcome))
-
-	sessionRecord, err := rig.liveSessions.Resolve("work")
-	require.NoError(t, err)
-	assert.Equal(t, "work-builtin", sessionRecord.SessionID, "Sessions() capability must register the live work session")
-}
-
-func TestSofaWorkerExecutorRegistersLiveSessionsInRuntimeManager(t *testing.T) {
-	ctx := context.Background()
-	req := newSofaExecWorkerRequest(t, "run-runtime-sessions", "worker.sessions")
-	launcher := sofaExecSingleWorkLauncher("work-runtime-sessions", func(_ runner.SessionLaunchRequest, _ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
-		invokeToolMustOK(t, cfg, session.ToolSofaCompleteWork, map[string]any{"summary": "done"})
-		return harnessruntime.TurnSummary{FinalContent: "done"}, nil
-	})
-	rig := newSofaExecRig(t, launcher)
-	runtimeSessions := nibworker.NewSessionRegistry()
-	rig.runtime.sessions = runtimeSessions
-	task := newSofaExecWorkerTask(t, req, "task-runtime-sessions", 1, 1, "lease-runtime-sessions")
-
-	outcome, err := rig.executor.Execute(ctx, task, rig.runtime)
-	require.NoError(t, err)
-	assert.Equal(t, model.TaskStatusSucceeded, outcome.Status)
-
-	record, err := runtimeSessions.Resolve("work")
-	require.NoError(t, err, "the executor must register live sessions with the runtime-supplied manager")
-	assert.Equal(t, "work-runtime-sessions", record.SessionID)
-	assert.NotEmpty(t, record.RecordJSON, "the registration must carry the host-reconstructable session snapshot")
 }
 
 func TestSofaWorkerExecutorRejectsMalformedPayloadAndFenceBeforeSideEffects(t *testing.T) {

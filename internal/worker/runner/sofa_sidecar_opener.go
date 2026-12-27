@@ -11,6 +11,14 @@ type SofaSidecarOpener struct {
 	Executor *SidecarExecutor
 }
 
+// ClosedSidecarOpener is the fail-closed default when no sidecar opener is configured.
+type ClosedSidecarOpener struct{}
+
+// Open rejects every fork request with ErrSidecarUnsupported.
+func (ClosedSidecarOpener) Open(context.Context, LiveSessionRecord) (SidecarSessionHandle, error) {
+	return nil, ErrSidecarUnsupported
+}
+
 // NewSofaSidecarOpener returns the sofa sidecar opener adapter.
 func NewSofaSidecarOpener() *SofaSidecarOpener {
 	return &SofaSidecarOpener{Executor: &SidecarExecutor{}}

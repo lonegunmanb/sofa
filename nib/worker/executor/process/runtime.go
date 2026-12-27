@@ -89,7 +89,6 @@ func (h *runtimeHandler) capabilities() *nibexecutorv1.RuntimeCapabilities {
 	caps := &nibexecutorv1.RuntimeCapabilities{
 		Sandboxes: &nibexecutorv1.SandboxCapability{},
 		LlmProxy:  &nibexecutorv1.LLMProxyCapability{},
-		Sessions:  &nibexecutorv1.SessionCapability{},
 	}
 	if h.rt == nil {
 		return caps
@@ -100,10 +99,6 @@ func (h *runtimeHandler) capabilities() *nibexecutorv1.RuntimeCapabilities {
 	}
 	if proxy := h.rt.LLMProxy(); proxy != nil {
 		caps.LlmProxy = describeLLMProxy(proxy)
-	}
-	if sessions := h.rt.Sessions(); sessions != nil {
-		caps.Sessions.Available = true
-		caps.Sessions.Endpoint = capabilityEndpoint(sessions)
 	}
 	caps.Artifacts = h.rt.Artifacts() != nil
 	caps.Checkpoints = h.rt.Checkpoints() != nil
@@ -358,31 +353,6 @@ func (h *runtimeHandler) DrainDecisions(ctx context.Context, _ *nibexecutorv1.Dr
 		})
 	}
 	return &nibexecutorv1.DrainDecisionsResponse{Decisions: out}, nil
-}
-
-func (h *runtimeHandler) RegisterSession(ctx context.Context, req *nibexecutorv1.RegisterSessionRequest) (*nibexecutorv1.RegisterSessionResponse, error) {
-	if h.rt == nil || h.rt.Sessions() == nil {
-		return nil, unavailable("session manager")
-	}
-	registrar, ok := h.rt.Sessions().(executor.SessionRegistrar)
-	if !ok {
-		return &nibexecutorv1.RegisterSessionResponse{
-			Accepted: false,
-			Reason:   strings.ToValidUTF8("runtime session manager does not accept registrations", "\uFFFD"),
-		}, nil
-	}
-	session := req.GetSession()
-	registration := executor.SessionRegistration{
-		Role:                session.GetRole(),
-		SessionID:           session.GetSessionId(),
-		SupportsSessionFork: session.GetSupportsSessionFork(),
-		HarnessName:         session.GetHarnessName(),
-		RecordJSON:          append([]byte(nil), session.GetRecordJson()...),
-	}
-	if err := registrar.RegisterSession(ctx, registration); err != nil {
-		return nil, status.Errorf(codes.Internal, "register session: %v", err)
-	}
-	return &nibexecutorv1.RegisterSessionResponse{Accepted: true}, nil
 }
 
 func (h *runtimeHandler) PrepareHostHelper(

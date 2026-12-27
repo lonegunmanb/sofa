@@ -319,7 +319,6 @@ const (
 	RuntimeService_GetArtifact_FullMethodName       = "/nib.executor.v1.RuntimeService/GetArtifact"
 	RuntimeService_AnswerDecision_FullMethodName    = "/nib.executor.v1.RuntimeService/AnswerDecision"
 	RuntimeService_DrainDecisions_FullMethodName    = "/nib.executor.v1.RuntimeService/DrainDecisions"
-	RuntimeService_RegisterSession_FullMethodName   = "/nib.executor.v1.RuntimeService/RegisterSession"
 	RuntimeService_PrepareHostHelper_FullMethodName = "/nib.executor.v1.RuntimeService/PrepareHostHelper"
 	RuntimeService_WatchPause_FullMethodName        = "/nib.executor.v1.RuntimeService/WatchPause"
 )
@@ -354,10 +353,6 @@ type RuntimeServiceClient interface {
 	// executing session. The executor drains this between turns so messages that
 	// arrive after setup reach the next session prompt.
 	DrainDecisions(ctx context.Context, in *DrainDecisionsRequest, opts ...grpc.CallOption) (*DrainDecisionsResponse, error)
-	// RegisterSession publishes a live Work/QC harness session record through the
-	// host so Sidecar Ask can discover and natively fork it from outside the
-	// executing plugin.
-	RegisterSession(ctx context.Context, in *RegisterSessionRequest, opts ...grpc.CallOption) (*RegisterSessionResponse, error)
 	// PrepareHostHelper asks the host runtime to invoke an operator-configured
 	// helper for an authorized logical SecretRef. The request is opaque to nib,
 	// and only non-secret helper configuration crosses this gRPC boundary.
@@ -457,16 +452,6 @@ func (c *runtimeServiceClient) DrainDecisions(ctx context.Context, in *DrainDeci
 	return out, nil
 }
 
-func (c *runtimeServiceClient) RegisterSession(ctx context.Context, in *RegisterSessionRequest, opts ...grpc.CallOption) (*RegisterSessionResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(RegisterSessionResponse)
-	err := c.cc.Invoke(ctx, RuntimeService_RegisterSession_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 func (c *runtimeServiceClient) PrepareHostHelper(ctx context.Context, in *PrepareHostHelperRequest, opts ...grpc.CallOption) (*PrepareHostHelperResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(PrepareHostHelperResponse)
@@ -526,10 +511,6 @@ type RuntimeServiceServer interface {
 	// executing session. The executor drains this between turns so messages that
 	// arrive after setup reach the next session prompt.
 	DrainDecisions(context.Context, *DrainDecisionsRequest) (*DrainDecisionsResponse, error)
-	// RegisterSession publishes a live Work/QC harness session record through the
-	// host so Sidecar Ask can discover and natively fork it from outside the
-	// executing plugin.
-	RegisterSession(context.Context, *RegisterSessionRequest) (*RegisterSessionResponse, error)
 	// PrepareHostHelper asks the host runtime to invoke an operator-configured
 	// helper for an authorized logical SecretRef. The request is opaque to nib,
 	// and only non-secret helper configuration crosses this gRPC boundary.
@@ -567,9 +548,6 @@ func (UnimplementedRuntimeServiceServer) AnswerDecision(context.Context, *Answer
 }
 func (UnimplementedRuntimeServiceServer) DrainDecisions(context.Context, *DrainDecisionsRequest) (*DrainDecisionsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method DrainDecisions not implemented")
-}
-func (UnimplementedRuntimeServiceServer) RegisterSession(context.Context, *RegisterSessionRequest) (*RegisterSessionResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method RegisterSession not implemented")
 }
 func (UnimplementedRuntimeServiceServer) PrepareHostHelper(context.Context, *PrepareHostHelperRequest) (*PrepareHostHelperResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method PrepareHostHelper not implemented")
@@ -706,24 +684,6 @@ func _RuntimeService_DrainDecisions_Handler(srv interface{}, ctx context.Context
 	return interceptor(ctx, in, info, handler)
 }
 
-func _RuntimeService_RegisterSession_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(RegisterSessionRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(RuntimeServiceServer).RegisterSession(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: RuntimeService_RegisterSession_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(RuntimeServiceServer).RegisterSession(ctx, req.(*RegisterSessionRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
 func _RuntimeService_PrepareHostHelper_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(PrepareHostHelperRequest)
 	if err := dec(in); err != nil {
@@ -779,10 +739,6 @@ var RuntimeService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DrainDecisions",
 			Handler:    _RuntimeService_DrainDecisions_Handler,
-		},
-		{
-			MethodName: "RegisterSession",
-			Handler:    _RuntimeService_RegisterSession_Handler,
 		},
 		{
 			MethodName: "PrepareHostHelper",

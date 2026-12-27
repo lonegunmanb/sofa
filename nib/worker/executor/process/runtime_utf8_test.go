@@ -22,7 +22,7 @@ func TestRuntimeHandlerSanitizesFreeFormFieldsAtSource(t *testing.T) {
 		Prompt: "prompt \xff",
 		Target: "qc",
 	}}}
-	rt := &fakeRuntime{decisions: decisions, sessions: struct{}{}}
+	rt := &fakeRuntime{decisions: decisions}
 	handler := &runtimeHandler{task: runtimeTestTask(), rt: rt, stopCh: make(chan struct{})}
 
 	_, err := handler.AnswerDecision(context.Background(), &nibexecutorv1.AnswerDecisionRequest{
@@ -45,12 +45,6 @@ func TestRuntimeHandlerSanitizesFreeFormFieldsAtSource(t *testing.T) {
 	assert.True(t, utf8.ValidString(drained.GetDecisions()[0].GetPrompt()))
 	assert.Equal(t, "prompt \uFFFD", drained.GetDecisions()[0].GetPrompt())
 
-	registered, err := handler.RegisterSession(context.Background(), &nibexecutorv1.RegisterSessionRequest{
-		Session: &nibexecutorv1.SessionRecord{Role: "work", SessionId: "sess-1"},
-	})
-	require.NoError(t, err)
-	assert.False(t, registered.GetAccepted())
-	assert.True(t, utf8.ValidString(registered.GetReason()))
 }
 
 func TestRuntimeServerAndDialPluginRejectControlBeforeSanitization(t *testing.T) {

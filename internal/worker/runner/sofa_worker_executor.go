@@ -1161,32 +1161,6 @@ func pauseFlag(channel <-chan struct{}) func() bool {
 	}
 }
 
-func runtimeLiveSessions(ctx context.Context, manager nibworker.SessionManager) *LiveSessionRegistry {
-	if manager == nil {
-		return NewLiveSessionRegistry()
-	}
-	if registry, ok := manager.(*LiveSessionRegistry); ok && registry != nil {
-		return registry
-	}
-	if provider, ok := manager.(interface{ LiveSessions() *LiveSessionRegistry }); ok {
-		if registry := provider.LiveSessions(); registry != nil {
-			return registry
-		}
-	}
-	if provider, ok := manager.(interface{ Registry() *LiveSessionRegistry }); ok {
-		if registry := provider.Registry(); registry != nil {
-			return registry
-		}
-	}
-	local := NewLiveSessionRegistry()
-	if registrar, ok := manager.(nibworker.SessionRegistrar); ok {
-		local.SetObserver(func(record LiveSessionRecord) {
-			_ = registrar.RegisterSession(ctx, sessionRegistrationFor(record))
-		})
-	}
-	return local
-}
-
 // attemptScopedGitAdapter rewrites every managed branch to the current attempt scope.
 type attemptScopedGitAdapter struct {
 	inner git.Adapter
@@ -2012,9 +1986,17 @@ type SofaWorkerExecutor struct {
 	LookupEnv        func(string) (string, bool)
 	SidecarOpener    SidecarOpener
 	SidecarEventSink SidecarEventSink
+	// SidecarIdleAfter overrides the idle reclamation timer scheduler of the lazy sidecar manager.
+	// Nil keeps the default time.AfterFunc behavior; tests inject a deterministic trigger.
+	SidecarIdleAfter func(time.Duration, func()) *time.Timer
 
 	sidecarMu  sync.Mutex
 	sidecarMgr *SidecarManager
+}
+
+// SidecarManager returns the executor's lazy sidecar session manager.
+func (e *SofaWorkerExecutor) SidecarManager() *SidecarManager {
+	return e.ensureSidecarManager()
 }
 
 func (e *SofaWorkerExecutor) ensureSidecarManager() *SidecarManager {
@@ -2024,7 +2006,11 @@ func (e *SofaWorkerExecutor) ensureSidecarManager() *SidecarManager {
 	e.sidecarMu.Lock()
 	defer e.sidecarMu.Unlock()
 	if e.sidecarMgr == nil {
-		e.sidecarMgr = &SidecarManager{opener: e.SidecarOpener, eventSink: e.SidecarEventSink}
+		e.sidecarMgr = &SidecarManager{
+			opener:        e.SidecarOpener,
+			eventSink:     e.SidecarEventSink,
+			idleAfterFunc: e.SidecarIdleAfter,
+		}
 	}
 	return e.sidecarMgr
 }
@@ -2771,7 +2757,7 @@ func buildNodeExecutionRequest(
 		StallTimeout:                payload.StallTimeout,
 		WatchdogCheckInterval:       payload.WatchdogCheckInterval,
 		PauseRequested:              pauseFlag(rt.PauseRequested()),
-		LiveSessions:                runtimeLiveSessions(ctx, rt.Sessions()),
+		LiveSessions:                NewLiveSessionRegistry(),
 		AllocatedDevices:            payload.AllocatedDevices,
 		ArbitrationDirective:        payload.ArbitrationDirective,
 		ArbitrationCompleted:        payload.ArbitrationCompleted,

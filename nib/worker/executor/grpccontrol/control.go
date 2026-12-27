@@ -17,17 +17,16 @@ import (
 
 // freeTextFields lists the only nib.executor.v1 fields that may be repaired by grpcutf8.
 var freeTextFields = map[protoreflect.FullName]map[protoreflect.FieldNumber]bool{
-	"nib.executor.v1.Heartbeat":               {4: true},
-	"nib.executor.v1.Progress":                {3: true},
-	"nib.executor.v1.CancelRequest":           {3: true},
-	"nib.executor.v1.CancelResponse":          {2: true},
-	"nib.executor.v1.PauseRequest":            {3: true},
-	"nib.executor.v1.PauseResponse":           {2: true},
-	"nib.executor.v1.InteractEvent":           {6: true},
-	"nib.executor.v1.PauseEvent":              {2: true},
-	"nib.executor.v1.RegisterSessionResponse": {2: true},
-	"nib.executor.v1.Decision":                {2: true},
-	"nib.executor.v1.AnswerDecisionRequest":   {2: true},
+	"nib.executor.v1.Heartbeat":             {4: true},
+	"nib.executor.v1.Progress":              {3: true},
+	"nib.executor.v1.CancelRequest":         {3: true},
+	"nib.executor.v1.CancelResponse":        {2: true},
+	"nib.executor.v1.PauseRequest":          {3: true},
+	"nib.executor.v1.PauseResponse":         {2: true},
+	"nib.executor.v1.InteractEvent":         {6: true},
+	"nib.executor.v1.PauseEvent":            {2: true},
+	"nib.executor.v1.Decision":              {2: true},
+	"nib.executor.v1.AnswerDecisionRequest": {2: true},
 }
 
 // ValidateMessage rejects invalid UTF-8 in every string control field reachable from msg.

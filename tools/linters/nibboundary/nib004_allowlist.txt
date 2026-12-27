@@ -103,4 +103,3 @@ nib/tool/runtime/executor.go|string|/.sofa/
 nib/tool/runtime/ipc.go|string|SOFA_TOOL_
 nib/tool/runtime/ipc.go|string|SOFA_TOOL_RESULT_PATH
 nib/turnrt/trace_tla.go|string|SOFA_TLA_TRACE_FILE
-nib/worker/sidecar.go|string|sofa.node.sidecar

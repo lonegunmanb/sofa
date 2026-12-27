@@ -853,11 +853,9 @@ const (
 
 type sidecar285dExecuteRuntime struct {
 	outcomeEventRuntime
-	sessions *nibexecutor.SessionRegistry
 }
 
-func (r *sidecar285dExecuteRuntime) Sessions() nibexecutor.SessionManager { return r.sessions }
-func (*sidecar285dExecuteRuntime) Events() nibexecutor.EventSink          { return nil }
+func (*sidecar285dExecuteRuntime) Events() nibexecutor.EventSink { return nil }
 
 func sidecar285dExecuteFixture(t *testing.T, entered chan<- struct{}) *SofaWorkerExecutor {
 	t.Helper()
@@ -918,9 +916,7 @@ func testSidecar285dExecuteInteract(t *testing.T, epoch uint64, eventEpoch int64
 	ctx := sidecar285dContext(t)
 	entered := make(chan struct{})
 	e := sidecar285dExecuteFixture(t, entered)
-	rt := &sidecar285dExecuteRuntime{sessions: nibexecutor.NewSessionRegistry()}
-	_, err := rt.sessions.Resolve(SidecarRoleWork)
-	require.ErrorIs(t, err, nibexecutor.ErrSessionNotFound)
+	rt := &sidecar285dExecuteRuntime{}
 	fork := &sidecar285dSession{id: "execute-sidecar-fork"}
 	opened := make(chan LiveSessionRecord, 1)
 	opener := sidecar285dOpenFunc(func(_ context.Context, source LiveSessionRecord) (SidecarSessionHandle, error) {
@@ -961,10 +957,6 @@ func testSidecar285dExecuteInteract(t *testing.T, epoch uint64, eventEpoch int64
 	case <-ctx.Done():
 		t.Fatal("Execute never reached the work harness")
 	}
-	registered, err := rt.sessions.Resolve(SidecarRoleWork)
-	require.NoError(t, err)
-	require.Equal(t, sidecar285dMainSession, registered.SessionID)
-	require.True(t, registered.SupportsSessionFork)
 	events := sidecar285dInteract(t, e, task.TaskID, "ask", payload)
 	require.True(t, field.IsValid(), "the production executor must expose its opener injection")
 	sidecar285dAssertExecuteEvents(t, ctx, events, opened, fork.ID(), eventEpoch)

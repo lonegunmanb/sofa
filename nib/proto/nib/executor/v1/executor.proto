@@ -64,11 +64,6 @@ service RuntimeService {
   // arrive after setup reach the next session prompt.
   rpc DrainDecisions(DrainDecisionsRequest) returns (DrainDecisionsResponse);
 
-  // RegisterSession publishes a live Work/QC harness session record through the
-  // host so Sidecar Ask can discover and natively fork it from outside the
-  // executing plugin.
-  rpc RegisterSession(RegisterSessionRequest) returns (RegisterSessionResponse);
-
   // PrepareHostHelper asks the host runtime to invoke an operator-configured
   // helper for an authorized logical SecretRef. The request is opaque to nib,
   // and only non-secret helper configuration crosses this gRPC boundary.
@@ -207,32 +202,12 @@ message LLMProxyCapability {
   repeated string env = 6;
 }
 
-message SessionCapability {
-  bool available = 1;
-  string endpoint = 2;
-}
-
-message SessionRecord {
-  string role = 1;
-  string session_id = 2;
-  bool supports_session_fork = 3;
-  string harness_name = 4;
-  bytes record_json = 5;
-}
-
-message RegisterSessionRequest {
-  SessionRecord session = 1;
-}
-
-message RegisterSessionResponse {
-  bool accepted = 1;
-  string reason = 2;
-}
-
 message RuntimeCapabilities {
+  reserved 3;
+  reserved "sessions";
+
   SandboxCapability sandboxes = 1;
   LLMProxyCapability llm_proxy = 2;
-  SessionCapability sessions = 3;
   bool artifacts = 4;
   bool checkpoints = 5;
   bool events = 6;
