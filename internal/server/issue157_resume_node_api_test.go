@@ -15,10 +15,10 @@ import (
 	"testing"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/server"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/blob"
-	"github.com/lonegunmanb/sofa/nib/checkpoint"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/session"

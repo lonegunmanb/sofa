@@ -13,10 +13,10 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
-	"github.com/lonegunmanb/sofa/nib/checkpoint"
 	"github.com/lonegunmanb/sofa/nib/model"
 	nibworker "github.com/lonegunmanb/sofa/nib/worker"
 	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"

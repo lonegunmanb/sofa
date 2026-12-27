@@ -5,7 +5,6 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/nib/blob"
-	nibcheckpoint "github.com/lonegunmanb/sofa/nib/checkpoint"
 	"github.com/lonegunmanb/sofa/nib/redact"
 	"github.com/lonegunmanb/sofa/nib/session"
 )
@@ -27,7 +26,7 @@ type NodeStateStore interface {
 	// marks the record StatusComplete.
 	CompleteCheckpoint(ctx context.Context, reqEpoch, seq uint64, finalSHA string, artifactsSnap *blob.ObjectMeta) error
 	// ListCheckpoints returns all checkpoint records ordered newest-to-oldest (Seq descending).
-	ListCheckpoints(ctx context.Context) ([]nibcheckpoint.CheckpointRecord, error)
+	ListCheckpoints(ctx context.Context) ([]checkpoint.CheckpointRecord, error)
 }
 
 // NodeControlPlane abstracts epoch-fenced control-plane state for a single worker execution.
@@ -65,7 +64,7 @@ type MigrationStartBinder interface {
 // independent reads, because the pending interjections it carries are drained atomically.
 type SessionBootstrap struct {
 	CurrentEpoch          uint64
-	Checkpoints           []nibcheckpoint.CheckpointRecord
+	Checkpoints           []checkpoint.CheckpointRecord
 	Conversation          []session.ConversationEntry
 	UnrepliedHumanCount   int
 	RestoredCheckpointSeq uint64

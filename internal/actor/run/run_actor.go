@@ -33,6 +33,7 @@ import (
 	"github.com/lonegunmanb/golden"
 	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/mergeapi"
+	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/git/substrate"
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
 	mergespec "github.com/lonegunmanb/sofa/internal/merge/spec"
@@ -46,7 +47,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
-	"github.com/lonegunmanb/sofa/nib/checkpoint"
+	nibcheckpoint "github.com/lonegunmanb/sofa/nib/checkpoint"
 	"github.com/lonegunmanb/sofa/nib/daprhost"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	mcppkg "github.com/lonegunmanb/sofa/nib/mcp"
@@ -10759,14 +10760,14 @@ func (a *RunActor) validateResumeCheckpoint(ctx context.Context, prior resumeFai
 }
 
 func resumeCheckpointCandidates(snapshot *task.GetTaskResp, prior resumeFailedNodePrior) []resumeCheckpointCandidate {
-	watermark := checkpoint.Candidate{
+	watermark := nibcheckpoint.Candidate{
 		Seq: snapshot.CheckpointSeq, Digest: snapshot.CheckpointDigest, BlobKey: snapshot.CheckpointBlobKey,
 	}
-	history := make([]checkpoint.Candidate, 0, len(snapshot.CheckpointHistory))
+	history := make([]nibcheckpoint.Candidate, 0, len(snapshot.CheckpointHistory))
 	for _, ref := range snapshot.CheckpointHistory {
-		history = append(history, checkpoint.Candidate{Seq: ref.Seq, Digest: ref.OutcomeDigest, BlobKey: ref.BlobKey})
+		history = append(history, nibcheckpoint.Candidate{Seq: ref.Seq, Digest: ref.OutcomeDigest, BlobKey: ref.BlobKey})
 	}
-	ordered := checkpoint.OrderedCandidates(watermark, history, checkpoint.Candidate{
+	ordered := nibcheckpoint.OrderedCandidates(watermark, history, nibcheckpoint.Candidate{
 		Seq: prior.inheritedSeq, Digest: prior.inheritedDigest, BlobKey: prior.inheritedBlobKey,
 	})
 	out := make([]resumeCheckpointCandidate, 0, len(ordered))
@@ -10809,7 +10810,7 @@ func decodeResumeCheckpointCandidate(ctx context.Context, store blob.Store, cand
 	if len(data) > maxResumeCheckpointBlobBytes {
 		return resumeCheckpointRef{}, checkpoint.CheckpointRecord{}, false, "checkpoint blob exceeds size limit", nil
 	}
-	if checkpoint.IsLifecycleMarker(data) {
+	if nibcheckpoint.IsLifecycleMarker(data) {
 		return resumeCheckpointRef{}, checkpoint.CheckpointRecord{}, false, "latest checkpoint reference is a worker lifecycle marker", nil
 	}
 	var record checkpoint.CheckpointRecord

@@ -154,7 +154,7 @@ func TestCheckpointDiaryConversionsMapExistingDiaryFields(t *testing.T) {
 	assert.Equal(t, uint64(3), fromTimeline.Seq)
 	assert.Equal(t, got.Completed, fromTimeline.Completed)
 
-	fromRecord := CheckpointDiaryFromRecord(nibcheckpoint.CheckpointRecord{Seq: 4, Diary: input})
+	fromRecord := CheckpointDiaryFromRecord(nibcheckpoint.CheckpointEnvelope{Seq: 4, Diary: input})
 	assert.Equal(t, uint64(4), fromRecord.Seq)
 	assert.Equal(t, got.NextSteps, fromRecord.NextSteps)
 }

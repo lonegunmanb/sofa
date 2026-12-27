@@ -2,12 +2,9 @@ package checkpoint
 
 import (
 	"encoding/json"
-	"regexp"
 	"sort"
 	"strings"
 )
-
-var commitSHALowerPattern = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
 
 // Candidate is one lineage-scoped checkpoint blob reference considered for resume or
 // force-succeed promotion. It is shared by the RunActor mutation and the server projection so
@@ -16,12 +13,6 @@ type Candidate struct {
 	Seq     uint64
 	Digest  string
 	BlobKey string
-}
-
-// IsValidCommitSHA reports whether sha is an exact 40-character (SHA-1) or 64-character
-// (SHA-256) lowercase hex Git commit hash.
-func IsValidCommitSHA(sha string) bool {
-	return commitSHALowerPattern.MatchString(strings.TrimSpace(sha))
 }
 
 // IsLifecycleMarker reports whether raw carries a top-level `kind` value. Structured checkpoint
@@ -68,24 +59,4 @@ func OrderedCandidates(watermark Candidate, history []Candidate, extra ...Candid
 		add(c)
 	}
 	return out
-}
-
-// ValidatePromotableRecord checks that record is a completed checkpoint with a valid commit SHA
-// and returns that SHA. It is the single promotion validation shared by the RunActor mutation
-// and the server projection.
-func ValidatePromotableRecord(record CheckpointRecord) (commitSHA, cause string, ok bool) {
-	if record.Seq == 0 {
-		return "", "checkpoint record has no sequence", false
-	}
-	if record.Status != StatusComplete {
-		return "", "checkpoint record is not a completed checkpoint", false
-	}
-	sha := strings.TrimSpace(record.CommitSHA)
-	if sha == "" {
-		sha = strings.TrimSpace(record.FinalSHA)
-	}
-	if !IsValidCommitSHA(sha) {
-		return "", "checkpoint record has no valid commit sha", false
-	}
-	return sha, "", true
 }

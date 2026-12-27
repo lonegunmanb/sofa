@@ -43,10 +43,26 @@ func DecodeGatekeeperVerification(raw []byte) (GatekeeperVerification, bool) {
 	if v.Version != 1 || !v.Verified || v.CheckpointSeq == 0 {
 		return GatekeeperVerification{}, false
 	}
-	if !IsValidCommitSHA(v.TreeSHA) {
+	if !isValidLowerHexSHA(v.TreeSHA) {
 		return GatekeeperVerification{}, false
 	}
 	return v, true
+}
+
+// isValidLowerHexSHA reports whether sha is an exact 40-character (SHA-1) or 64-character
+// (SHA-256) lowercase hex Git object hash.
+func isValidLowerHexSHA(sha string) bool {
+	trimmed := strings.TrimSpace(sha)
+	if len(trimmed) != 40 && len(trimmed) != 64 {
+		return false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // GatekeeperVerificationMatches reports whether raw is a verified marker for (seq, sha) that also

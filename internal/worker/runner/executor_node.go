@@ -5,13 +5,13 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	gitpkg "github.com/lonegunmanb/sofa/internal/git"
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/provider"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/nib/artifact"
-	nibcheckpoint "github.com/lonegunmanb/sofa/nib/checkpoint"
 	"github.com/lonegunmanb/sofa/nib/harness"
 	"github.com/lonegunmanb/sofa/nib/harness/installer"
 	mcppkg "github.com/lonegunmanb/sofa/nib/mcp"
@@ -92,7 +92,7 @@ type ExecuteNodeRequest struct {
 	ArbitrationCompleted bool `json:"arbitration_completed,omitempty"`
 	// PreviousBaselineCheckpoints carries the read-only baseline a rework replaced, so the worker
 	// can expose its workspace, diff and staged artifacts without resuming them.
-	PreviousBaselineCheckpoints []nibcheckpoint.CheckpointRecord `json:"previous_baseline_checkpoints,omitempty"`
+	PreviousBaselineCheckpoints []checkpoint.CheckpointRecord `json:"previous_baseline_checkpoints,omitempty"`
 }
 
 // ExecuteNodeResult is the outcome of one node execution.
