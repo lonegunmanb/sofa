@@ -2029,12 +2029,36 @@ func restoreSeededLedger(st *persistedRunState, entries []gitx.BranchEntry) erro
 		if err := validateSeededLedgerEntryRun(st.RunID, entry); err != nil {
 			return err
 		}
+		entry = normalizeSeededMergeBranchKind(st, entry)
 		if err := ledger.Register(entry.RepoURL, entry.Branch, entry.BaseSHA, entry.Kind, entry.OwnerNode, entry.Epoch); err != nil {
 			return fmt.Errorf("restore seeded ledger entry %q: %w", entry.Branch, err)
 		}
 	}
 	st.Ledger = ledger.Snapshot()
 	return nil
+}
+
+// normalizeSeededMergeBranchKind corrects a seeded merge node's work ref to its authoritative
+// merge_branch ownership kind. Older diverge callers seeded every node's work ref as work_branch,
+// which later collided with the merge node's own merge_branch pre-registration. Workers and
+// mismatched owners keep their seeded kind so ownership conflicts stay enforced.
+func normalizeSeededMergeBranchKind(st *persistedRunState, entry gitx.BranchEntry) gitx.BranchEntry {
+	if st == nil || entry.Kind != gitx.KindWorkBranch {
+		return entry
+	}
+	owner := strings.TrimSpace(entry.OwnerNode)
+	if owner == "" {
+		return entry
+	}
+	rec := st.Nodes[owner]
+	if rec == nil || rec.Kind != "merge" {
+		return entry
+	}
+	if entry.Branch != git.WorkBranchName(st.RunID, owner) {
+		return entry
+	}
+	entry.Kind = gitx.KindMergeBranch
+	return entry
 }
 
 func applySeededNodes(st *persistedRunState, seeded map[string]SeededNodeSpec) error {
@@ -3721,6 +3745,9 @@ type reconcilePassState struct {
 
 // publishReconcilePromotions publishes the shared work refs before any gated consumer dispatches.
 func (a *RunActor) publishReconcilePromotions(ctx context.Context, p *reconcilePassState) (*ReconcileResp, error) {
+	if pauseFencesGitWork(&p.st) {
+		return nil, nil
+	}
 	// The shared work ref is the promotion barrier: publish (or reconcile) it before any
 	// after-chain trap/action or downstream consumer can observe the epoch's commit.
 	if aErr := a.publishWorkCandidateResolves(ctx, p.plan.workCandidateResolves); aErr != nil {
@@ -3870,7 +3897,10 @@ func (a *RunActor) recoverMergeTargets(ctx context.Context, req *ReconcileReq, s
 func (a *RunActor) dispatchReconcileSideEffects(ctx context.Context, st persistedRunState, plan reconcilePlanResult) {
 	// The pending Git operations are durable now: hand them to the dispatcher so the slow
 	// remote work happens outside this turn and the callback resumes the node.
-	a.dispatchGitTasks(ctx, plan.gitTasks)
+	// A pause that committed in this turn fences every promotion token, so discard its handoff.
+	if !pauseFencesGitWork(&st) {
+		a.dispatchGitTasks(ctx, plan.gitTasks)
+	}
 	if len(plan.trapCards) > 0 || len(plan.nibDecisions) > 0 || len(plan.trapReminders) > 0 ||
 		len(plan.trapPolls) > 0 || len(plan.trapPollReminders) > 0 {
 		a.applyTrapSuspensionActions(ctx, st, plan)
@@ -4866,6 +4896,13 @@ func (a *RunActor) planReconcileActionsLocked(
 		res.mutated = true
 	}
 	a.reconcileDivergeGroupsLocked(st, &res)
+
+	// Check for PAUSING -> PAUSED before planning promotion Git work or any new work. A
+	// forced-pause reminder must never re-arm a promotion that its own settle fences.
+	if pauseFencesGitWork(st) {
+		return a.planPausedReconcileLocked(ctx, st, loaded, rootPlan, res)
+	}
+
 	if err := a.planWorkPromotionsLocked(st, &res); err != nil {
 		return res, err
 	}
@@ -4876,11 +4913,6 @@ func (a *RunActor) planReconcileActionsLocked(
 		return res, err
 	}
 	a.planNibTerminalChecksLocked(st, &res)
-
-	// Check for PAUSING -> PAUSED before scheduling any new work.
-	if st.ManualPaused || st.Status == RunStatusPausing {
-		return a.planPausedReconcileLocked(ctx, st, loaded, rootPlan, res)
-	}
 
 	if err := a.reconcilePlanScopeLocked(ctx, st, loaded, rootPlan, nil, "", nil, &res); err != nil {
 		return res, err
@@ -4920,6 +4952,13 @@ func (a *RunActor) planPausedReconcileLocked(
 	rootPlan *plan.Plan,
 	res reconcilePlanResult,
 ) (reconcilePlanResult, error) {
+	// Discard any promotion plan that an earlier pass segment may have queued before the pause
+	// state was observed: the settle fences those tokens in this same turn.
+	res.workCandidateResolves = nil
+	res.promotions = nil
+	res.promotionReconciles = nil
+	res.afterChainCandidatePins = nil
+	res.gitTasks = nil
 	if finalizeMergedTracksLocked(st) {
 		res.mutated = true
 	}
@@ -4947,6 +4986,7 @@ func (a *RunActor) planPausedReconcileLocked(
 		st.Status = RunStatusPaused
 		st.PauseGraceDeadline = time.Time{}
 		st.ForcePause = false
+		clearPendingGitOps(st)
 		markPausedProjectionPending(st)
 		res.mutated = true
 		res.statusChanged = true
@@ -8890,6 +8930,13 @@ func (a *RunActor) convergePauseSettle(ctx context.Context, st persistedRunState
 		}
 	} else {
 		a.syncOperatorAndEvents(ctx, st)
+		// Delivering the projection can clear the pending marker in a follow-up write, so reload
+		// the authoritative revision before reporting it back to the caller.
+		a.mu.Lock()
+		if latest, latestOK, latestErr := a.loadStateLocked(ctx); latestErr == nil && latestOK {
+			st = latest
+		}
+		a.mu.Unlock()
 	}
 	return st, nil
 }
@@ -9084,7 +9131,21 @@ func (a *RunActor) applyPauseIntentLocked(st *persistedRunState, req *PauseRunRe
 	}
 	sort.Strings(toPause)
 
-	if hasInFlightExecution(st) {
+	needsPausing := hasInFlightExecution(st)
+	if force {
+		// A forced pause only waits for workers that still need cancellation. Merge tickets and
+		// Git suspensions are canceled/fenced in this same turn, so they must not park the run
+		// in PAUSING with zero running workers.
+		needsPausing = len(toPause) > 0
+	}
+	if force || !needsPausing {
+		// A forced pause and a pause that parks immediately fence every outstanding Git
+		// suspension: the callback becomes stale and the planner re-queues the operation with a
+		// fresh token after an explicit resume. A cooperative pause that still waits for running
+		// workers leaves in-flight Git work alone until it settles.
+		clearPendingGitOps(st)
+	}
+	if needsPausing {
 		st.Status = RunStatusPausing
 		return toPause, toCancel
 	}
@@ -9121,6 +9182,7 @@ func (a *RunActor) settlePausedRunLocked(st *persistedRunState) bool {
 		st.Status = RunStatusPaused
 		st.PauseGraceDeadline = time.Time{}
 		st.ForcePause = false
+		clearPendingGitOps(st)
 		markPausedProjectionPending(st)
 		if st.ResumeQueued {
 			a.reconcileWake = true
@@ -9137,6 +9199,26 @@ func markPausedProjectionPending(st *persistedRunState) {
 		Upsert:  true,
 		Publish: true,
 	}
+}
+
+// clearPendingGitOps fences every outstanding Git suspension so a callback for a paused or
+// parked run is acknowledged as stale. The planner re-queues the durable intent on resume.
+func clearPendingGitOps(st *persistedRunState) {
+	if st == nil {
+		return
+	}
+	for _, rec := range st.Nodes {
+		if rec != nil {
+			rec.PendingGitOp = nil
+		}
+	}
+}
+
+// pauseFencesGitWork reports whether the run is in a pause state that must not plan or dispatch
+// promotion Git work. In-flight work is fenced by the pause transition itself; new promotion
+// planning and dispatch resume only after an explicit resume.
+func pauseFencesGitWork(st *persistedRunState) bool {
+	return st != nil && (st.ManualPaused || st.Status == RunStatusPausing || st.Status == RunStatusPaused)
 }
 
 // pauseSettled reports whether a pause can converge without leaving runnable nib work behind.
@@ -13573,12 +13655,12 @@ func hasInFlightExecution(st *persistedRunState) bool {
 			}
 		case "serialized_worker":
 			// The coordinator is a pure record that never executes, so its aggregate RUNNING
-			// status must not be read as execution: measure the slices. A chain whose current
-			// slice is PAUSED/SUCCEEDED while its successors are still PENDING is quiescent,
-			// which lets a planned pause settle into PAUSED instead of wedging in PAUSING.
+			// status must not be read as execution: measure the slices with the same worker
+			// predicate as ordinary nodes. A terminal-adopted slice awaiting Git promotion
+			// holds no running task and must not delay a pause.
 			for _, k := range rec.DynamicKeys {
 				inst := st.Nodes[dynamicInstanceCanon(rec.CanonicalAddress, k)]
-				if inst != nil && isNodeSlotActive(inst.Status) {
+				if inst != nil && nibWorkerNeedsStop(inst) {
 					return true
 				}
 			}
@@ -13632,7 +13714,22 @@ func nibWorkerNeedsStop(rec *nodeStateRecord) bool {
 	if rec == nil || rec.Kind != "worker" || hasIncompleteAfterChain(rec) {
 		return false
 	}
+	if nibWorkerAwaitingGitPromotion(rec) {
+		return false
+	}
 	return isNodeSlotActive(rec.Status) || rec.SubmitUnconfirmed || rec.ResumeInFlight
+}
+
+// nibWorkerAwaitingGitPromotion reports whether the worker's terminal outcome is already adopted
+// for its current generation and the node is only projected RUNNING while its Git promotion
+// resolves. Such a node holds no running task and must not delay a pause.
+func nibWorkerAwaitingGitPromotion(rec *nodeStateRecord) bool {
+	if rec == nil || rec.Kind != "worker" || !rec.WorkPromotionPending ||
+		rec.SubmitUnconfirmed || rec.ResumeInFlight || rec.ResultUnknown {
+		return false
+	}
+	gen := nibNodeGeneration(rec)
+	return gen != 0 && rec.TerminalAdoptedGen == gen
 }
 
 // isDynamicSiblingActive counts expanded dynamic_worker instances occupying a
@@ -13758,7 +13855,8 @@ func updateDynamicAggregateStatus(st *persistedRunState, dynRec *nodeStateRecord
 // serializedChainQuiescent reports whether no slice of a rolling chain is actually executing.
 func serializedChainQuiescent(st *persistedRunState, rec *nodeStateRecord) bool {
 	for _, k := range rec.DynamicKeys {
-		if inst := st.Nodes[dynamicInstanceCanon(rec.CanonicalAddress, k)]; inst != nil && isNodeSlotActive(inst.Status) {
+		if inst := st.Nodes[dynamicInstanceCanon(rec.CanonicalAddress, k)]; inst != nil &&
+			(nibWorkerNeedsStop(inst) || hasActiveAfterStep(inst)) {
 			return false
 		}
 	}

@@ -7,11 +7,14 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/applyeval"
+	"github.com/lonegunmanb/sofa/internal/diverge"
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/provider"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	runnerpkg "github.com/lonegunmanb/sofa/internal/worker/runner"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/redact"
 	"github.com/zclconf/go-cty/cty"
 )
@@ -39,11 +42,11 @@ func (s *Server) resolveStaticWorkerConfig(
 	if err != nil || loaded == nil || loaded.Plan == nil {
 		return nil, nil, nil
 	}
-	planNode, scope, parents, _, ok := locatePlanNode(loaded.Plan, canon)
+	planNode, scope, parents, prefix, ok := locatePlanNode(loaded.Plan, canon)
 	if !ok {
 		return nil, nil, nil
 	}
-	workerCfg, ok := staticWorkerConfig(planNode, scope, parents, canon)
+	workerCfg, ok := staticEffectiveWorkerConfig(runState, summary, planNode, scope, parents, canon, prefix)
 	if !ok {
 		return nil, nil, nil
 	}
@@ -52,6 +55,123 @@ func (s *Server) resolveStaticWorkerConfig(
 	redactWorkerConfigSummary(projected, planSensitiveRedactor(loaded.Plan))
 	workerSession, qcSession := staticSessionDetails(workerCfg)
 	return projected, workerSession, qcSession
+}
+
+// staticEffectiveWorkerConfig materializes the worker config of an undispatched node, applying
+// the persisted diverge overlay when one exists so the Config tab reflects the effective HCL.
+func staticEffectiveWorkerConfig(
+	runState *run.GetRunStateResp,
+	summary *run.NodeRunSummary,
+	planNode plan.NodeSpec,
+	scope *plan.Plan,
+	parents []*plan.Plan,
+	canon, prefix string,
+) (workerspec.Config, bool) {
+	if override, ok := staticNodeOverride(runState, summary, canon); ok {
+		if cfg, applied := overrideStaticWorkerConfig(planNode, scope, parents, canon, prefix, summary, override); applied {
+			return cfg, true
+		}
+	}
+	return staticWorkerConfig(planNode, scope, parents, canon)
+}
+
+// staticNodeOverride resolves the persisted overlay that governs a canonical node address. A
+// dynamic instance address wins over its parent declaration, matching RunActor's dispatch lookup.
+func staticNodeOverride(
+	runState *run.GetRunStateResp,
+	summary *run.NodeRunSummary,
+	canon string,
+) (run.PersistedNodeOverride, bool) {
+	if runState == nil || len(runState.NodeOverrides) == 0 {
+		return run.PersistedNodeOverride{}, false
+	}
+	candidates := []string{strings.TrimSpace(canon), planBlockAddr(canon)}
+	if summary != nil {
+		candidates = append(candidates, strings.TrimSpace(summary.ParentDynamicAddr))
+	}
+	for _, addr := range candidates {
+		if addr == "" {
+			continue
+		}
+		override, ok := runState.NodeOverrides[addr]
+		if ok && strings.TrimSpace(override.OverlayHCL) != "" {
+			return override, true
+		}
+	}
+	return run.PersistedNodeOverride{}, false
+}
+
+// overrideStaticWorkerConfig runs the frozen diverge merger over the planned origin source and
+// returns the effective worker configuration for a pending diverged node.
+func overrideStaticWorkerConfig(
+	planNode plan.NodeSpec,
+	scope *plan.Plan,
+	parents []*plan.Plan,
+	canon, prefix string,
+	summary *run.NodeRunSummary,
+	override run.PersistedNodeOverride,
+) (workerspec.Config, bool) {
+	kind := planEditableKind(planNode.Kind, canon)
+	shortName := planShortName(canon)
+	if summary != nil && strings.TrimSpace(summary.ParentDynamicAddr) != "" {
+		kind = "dynamic_worker"
+		shortName = planShortName(summary.ParentDynamicAddr)
+	}
+	if kind != "worker" && kind != "dynamic_worker" {
+		return workerspec.Config{}, false
+	}
+	evalCtx, err := scopeEvalContext(scope, parents)
+	if err != nil || evalCtx == nil {
+		return workerspec.Config{}, false
+	}
+	applied := diverge.ApplyHCLOverride(diverge.ApplyHCLOverrideRequest{
+		NodeAddr:     canon,
+		Kind:         kind,
+		ShortName:    shortName,
+		ModulePrefix: prefix,
+		OriginalHCL:  planNode.Origin.Source,
+		Override:     override.OverlayHCL,
+		Mode:         override.Mode,
+		EvalCtx:      evalCtx,
+		Self:         cty.NilVal,
+		Inherited:    workerspec.ResolveInheritedWorkerDefaults(evalCtx),
+	})
+	if len(applied.Diagnostics) > 0 {
+		return workerspec.Config{}, false
+	}
+	if applied.Worker != nil {
+		return *applied.Worker, true
+	}
+	key := dynamicInstanceKey(canon)
+	for i := range applied.DynamicWorkers {
+		if applied.DynamicWorkers[i].Name == key {
+			return applied.DynamicWorkers[i].Config, true
+		}
+	}
+	return workerspec.Config{}, false
+}
+
+// dispatchedWorkerConfigFromTask projects the worker config carried by a retained nib task. It is
+// the live dispatch projection when no legacy NodeActor DispatchSpec is available.
+func dispatchedWorkerConfigFromTask(resp *task.GetTaskResp) *run.WorkerConfigSummary {
+	if resp == nil || !resp.Found || len(resp.Spec.Payload) == 0 {
+		return nil
+	}
+	payload, err := runnerpkg.DecodeSofaWorkerTaskPayload(resp.Spec.Payload)
+	if err != nil {
+		return nil
+	}
+	summary := sofahooks.BuildWorkerConfigSummary(
+		"dispatch",
+		payload.Worker,
+		payload.Sandboxes,
+		payload.Harnesses,
+		payload.ModelProviders,
+	)
+	if payload.GrantedWritablePaths != nil {
+		summary.GrantedWritablePaths = append([]string{}, payload.GrantedWritablePaths...)
+	}
+	return summary
 }
 
 // staticWorkerConfig materializes the worker config declared by one plan node. Only the three

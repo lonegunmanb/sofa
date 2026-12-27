@@ -1802,11 +1802,11 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 		EffectiveWritablePaths: session.ComputeEffectiveWritablePaths(summary.InitialWritablePaths, summary.GrantedWritablePaths),
 	}
 	s.applyNodeActorState(r.Context(), runID, canonical, boardOnly, &summary, &detail)
-	s.applyStaticWorkerConfig(r.Context(), runState, &summary, canonical, boardOnly, &detail)
 	if err := s.applyTaskStateToNodeDetail(r.Context(), runID, canonical, &summary, &detail, fresh); err != nil {
 		writeNibProxyOrInternalError(w, err)
 		return
 	}
+	s.applyStaticWorkerConfig(r.Context(), runState, &summary, canonical, boardOnly, &detail)
 	if s.isNibBackedNode(&summary) {
 		if err := s.applyNibBoardStateToDetail(r.Context(), runID, canonical, &detail); err != nil {
 			writeJSONError(w, http.StatusServiceUnavailable, fmt.Sprintf("resume guidance board unavailable: %v", err))
@@ -1981,6 +1981,9 @@ func (s *Server) applyRetainedNibTaskStateToDetail(
 	detail.WorkerProcessID = strings.TrimSpace(resp.ProcessID)
 	detail.WorkerAppID = strings.TrimSpace(resp.AppID)
 	detail.ManualPaused = resp.ManualPaused || resp.Status == nibmodel.TaskStatusPaused
+	if detail.WorkerConfig == nil && (sum.Kind == "worker" || strings.TrimSpace(sum.ParentDynamicAddr) != "") {
+		detail.WorkerConfig = dispatchedWorkerConfigFromTask(resp)
+	}
 	for _, rec := range s.loadNibCheckpointHistory(ctx, runID, canonical, sum.TaskID, resp) {
 		publicRec := publicCheckpointRecord(rec)
 		detail.Checkpoints = mergeCheckpointRecords(detail.Checkpoints, publicRec)
