@@ -188,7 +188,10 @@ func (g *GateController) preToolReadDenyLocked(reason, additionalCtx string) *ru
 }
 
 func (g *GateController) preToolLockedPhaseDenial() runtime.PreToolUseOutput {
-	return g.denyPreToolUse(g.lockedPhaseDenyReason(), "")
+	g.mu.Lock()
+	reason := g.lockedPhaseToolLockDenialReasonLocked()
+	g.mu.Unlock()
+	return g.denyPreToolUse(reason, "")
 }
 
 // PostToolUseContext releases post-tool reservations, settles the read-only budget against a
@@ -764,7 +767,7 @@ func (g *GateController) removePendingAdvisoryLocked(advisory string) {
 }
 
 func (g *GateController) removePendingHandoffAdvisoryLocked() {
-	advisories := []string{handoffDrainingAdvisory, g.policy.HandoffFor(g.sessionRole).DrainingAdvisory}
+	advisories := []string{handoffDrainingAdvisory, g.handoffDrainingAdvisoryLocked()}
 	for _, advisory := range advisories {
 		if strings.TrimSpace(advisory) == "" {
 			continue

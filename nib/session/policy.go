@@ -1,20 +1,29 @@
 package session
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
 
-const defaultLockedPhaseDenyReason = "phase tool lock active: workspace and shell tools are locked"
+const (
+	defaultLockedPhaseDenyReason         = "phase tool lock active: workspace and shell tools are locked"
+	defaultLockedPhaseHostToolDenyReason = "negotiation phase active: host tool is locked"
+)
 
 // LockedPhasePolicy configures a strict tool-lock phase in which non-host tools and
-// any host tool not listed in AllowedHostTools are denied.
+// host tools not explicitly allowed are denied.
 type LockedPhasePolicy struct {
-	// AllowedHostTools lists the host tool names that remain callable while the phase
-	// is locked. An empty list denies every host tool.
+	// ToolLockDenialReason is returned to non-host tool calls while the phase is
+	// locked. Empty uses a neutral default.
+	ToolLockDenialReason string
+	// HostToolLockDenialReason is the WrapHostTool denial template or prefix. A
+	// template containing %q or %s receives the tool name; otherwise it is used as
+	// a prefix. Empty uses a neutral default containing "negotiation phase active".
+	HostToolLockDenialReason string
+	// AllowedHostTools lists host tool names allowed while the phase is locked.
+	// When empty, only HostToolLockedPhase (the negotiation tool kind) is allowed;
+	// HostToolHandoff is never implicitly allowed.
 	AllowedHostTools []string
-	// DenialReason is returned to non-host tool calls while the phase is locked.
-	DenialReason string
-	// HostToolDenialReason optionally formats the denial message for a locked host
-	// tool. When nil, a generic message is synthesized.
-	HostToolDenialReason func(toolName string) string
 }
 
 // Clone returns a defensive copy of the policy.
@@ -34,116 +43,139 @@ func (p LockedPhasePolicy) Resolve() LockedPhasePolicy {
 	return resolved
 }
 
-// AllowsHostTool reports whether toolName is allowed while the phase is locked.
+// AllowsHostTool reports whether toolName is explicitly listed in AllowedHostTools.
 func (p LockedPhasePolicy) AllowsHostTool(toolName string) bool {
+	trimmed := strings.TrimSpace(toolName)
 	for _, allowed := range p.AllowedHostTools {
-		if strings.TrimSpace(allowed) == strings.TrimSpace(toolName) {
+		if strings.TrimSpace(allowed) == trimmed {
 			return true
 		}
 	}
 	return false
 }
 
-// DenyReason returns the non-host denial reason, falling back to a generic message.
+// AllowsHostToolKind applies the locked-phase safety rule. When AllowedHostTools
+// is non-empty, its name membership is the complete admission decision. When no
+// names are configured, only the locked-phase tool kind is permitted; HostToolHandoff
+// (pause_for_human / pause / escalate) is never implicitly allowed.
+func (p LockedPhasePolicy) AllowsHostToolKind(toolName string, kind HostToolKind) bool {
+	if p.hasAllowedHostTools() {
+		return p.AllowsHostTool(toolName)
+	}
+	return kind == HostToolLockedPhase
+}
+
+func (p LockedPhasePolicy) hasAllowedHostTools() bool {
+	for _, allowed := range p.AllowedHostTools {
+		if strings.TrimSpace(allowed) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// DenyReason returns the non-host denial reason, falling back to a neutral message.
 func (p LockedPhasePolicy) DenyReason() string {
-	if strings.TrimSpace(p.DenialReason) != "" {
-		return p.DenialReason
+	if strings.TrimSpace(p.ToolLockDenialReason) != "" {
+		return p.ToolLockDenialReason
 	}
 	return defaultLockedPhaseDenyReason
 }
 
 // HostDenyReason formats the denial for a locked host tool.
 func (p LockedPhasePolicy) HostDenyReason(toolName string) string {
-	if p.HostToolDenialReason != nil {
-		return p.HostToolDenialReason(toolName)
+	reason := strings.TrimSpace(p.HostToolLockDenialReason)
+	if reason == "" {
+		reason = defaultLockedPhaseHostToolDenyReason
 	}
-	return "phase tool lock active: host tool " + `"` + toolName + `"` + " is locked"
+	if strings.Contains(reason, "%q") || strings.Contains(reason, "%s") {
+		return fmt.Sprintf(reason, toolName)
+	}
+	return reason + ": host tool " + `"` + toolName + `"` + " is locked"
 }
 
 // HandoffPolicy configures domain-specific context-watermark handoff behavior.
 type HandoffPolicy struct {
-	// MaxRotations caps active watermark rotations per attempt. Values <= 0 use
+	// StructuredHandoffOnly marks a role that completes 80%-watermark handoff via a
+	// dedicated structured handoff tool. When true it overrides read-only exemption
+	// so the governor still enters draining, and forced ledger rotation is disabled.
+	StructuredHandoffOnly bool
+	// MaxRotations overrides the maximum handoff rotation count. Values <= 0 use
 	// DefaultMaxHandoffRotations.
 	MaxRotations int
-	// ExemptReadOnlyRoles keeps read-only roles exempt from handoff draining. When
-	// false, read-only roles still participate in handoff draining.
-	ExemptReadOnlyRoles bool
-	// ModelInitiatedOnly disables forced ledger-based rotation so the model must
-	// initiate the handoff itself.
-	ModelInitiatedOnly bool
-	// DenyReadOnlyWhileDraining denies read-only tool calls during the grace window
-	// instead of only consuming grace.
-	DenyReadOnlyWhileDraining bool
-	// DrainingAdvisory is queued as a pending advisory when handoff draining begins.
-	DrainingAdvisory string
-	// PromptGuidance is appended to turn prompts while draining and not
-	// checkpoint-ready. Empty disables per-turn prompt guidance.
-	PromptGuidance string
-	// GraceExhaustedReason is returned when the draining grace window is exhausted.
-	GraceExhaustedReason string
-	// CheckpointReadyReason is returned once the handoff checkpoint is recorded.
-	CheckpointReadyReason string
-	// ReadOnlyDenyReason is returned for read-only tools while draining when
-	// DenyReadOnlyWhileDraining is true.
-	ReadOnlyDenyReason string
-	// RetainPromptOnRetry keeps the fresh handoff prompt so a transport retry before
-	// delivery replays the full handoff seed rather than a generic continuation.
-	RetainPromptOnRetry bool
+	// The following five messages fall back to domain-neutral defaults when empty.
+	// Domain-injected values may include domain-specific terms.
+	DrainingAdvisory          string
+	TurnPromptGuidance        string
+	ReadOnlyDenyReason        string
+	GraceExhaustedDenyReason  string
+	CheckpointReadyDenyReason string
+	// ExemptTools lists tool names that remain callable while draining.
+	ExemptTools []string
 }
 
-// DefaultHandoffPolicy returns the generic work-phase handoff policy.
+// DeniesReadOnlyWhileDraining reports whether read-only exploration is locked during
+// the grace window. Structured-handoff-only roles keep their audit tools available.
+func (p HandoffPolicy) DeniesReadOnlyWhileDraining() bool {
+	return !p.StructuredHandoffOnly
+}
+
+// ExemptsReadOnlyRoles reports whether read-only roles are exempt from entering
+// watermark handoff draining. Structured-handoff-only roles override the exemption.
+func (p HandoffPolicy) ExemptsReadOnlyRoles() bool {
+	return !p.StructuredHandoffOnly
+}
+
+// ExemptTool reports whether toolName is listed in ExemptTools.
+func (p HandoffPolicy) ExemptTool(toolName string) bool {
+	return toolInSet(toolName, normalizeToolSet(p.ExemptTools))
+}
+
+// DefaultHandoffPolicy returns the generic neutrally-worded handoff policy.
 func DefaultHandoffPolicy() HandoffPolicy {
 	return HandoffPolicy{
 		MaxRotations:              DefaultMaxHandoffRotations,
-		ExemptReadOnlyRoles:       true,
-		ModelInitiatedOnly:        false,
-		DenyReadOnlyWhileDraining: true,
 		DrainingAdvisory:          handoffDrainingAdvisory,
-		GraceExhaustedReason:      handoffGraceExhaustedDenyReason,
-		CheckpointReadyReason:     handoffCheckpointReadyDenyReason,
+		TurnPromptGuidance:        handoffDrainingAdvisory,
 		ReadOnlyDenyReason:        handoffReadOnlyDenyReason,
+		GraceExhaustedDenyReason:  handoffGraceExhaustedDenyReason,
+		CheckpointReadyDenyReason: handoffCheckpointReadyDenyReason,
 	}
 }
 
-// SessionPolicy bundles the domain-injected policies that keep nib/session
+// SessionPolicy bundles domain-injected policies that keep nib/session
 // domain-agnostic. Zero values preserve the generic defaults.
 type SessionPolicy struct {
-	// ReadOnlyRoles lists session roles treated as read-only (exempt from the read
-	// budget and the no-change checkpoint watchdog).
+	// ReadOnlyRoles lists roles treated as read-only for budget and checkpoint watchdog.
 	ReadOnlyRoles []string
-	// ReadBudgetExemptRoles lists additional session roles treated as read-only for
-	// budget, turn-gate, and handoff exemptions without being treated as read-only
-	// checkpoint roles.
+	// ReadBudgetExemptRoles lists additional roles exempt from the read-only budget
+	// without being treated as read-only checkpoint roles.
 	ReadBudgetExemptRoles []string
-	// ExemptProtocolTools lists domain-specific protocol tool names exempt from the
-	// read-only budget, handoff draining, and non-host tool caps.
+	// ExemptProtocolTools lists domain protocol tool names exempt from read-only
+	// budgets, handoff draining, and non-host tool caps.
 	ExemptProtocolTools []string
 	// Handoff configures context-watermark handoff behavior. Nil uses
 	// DefaultHandoffPolicy.
 	Handoff *HandoffPolicy
-	// HandoffForRole optionally selects a handoff policy per session role. When nil,
-	// Handoff is used for every role.
+	// HandoffForRole optionally selects handoff policy per session role.
 	HandoffForRole func(role string) HandoffPolicy
 	// LockedPhase configures a strict tool-lock phase. Nil disables the lock.
 	LockedPhase *LockedPhasePolicy
-	// NoChangeExtraGuidance is appended verbatim to no-change checkpoint guidance
-	// when non-empty.
+	// NoChangeGuidanceNote is appended verbatim to no-change checkpoint guidance.
+	NoChangeGuidanceNote string
+	// NoChangeExtraGuidance is a deprecated alias for NoChangeGuidanceNote.
 	NoChangeExtraGuidance string
-	// ReviewOnly marks a read-only review/audit session. It suppresses board reply
-	// instructions and uses ReviewOnlyBoardGuidance when board messages are merged.
+	// ReviewOnly marks a read-only review session and suppresses board reply guidance.
 	ReviewOnly bool
-	// ReviewOnlyBoardGuidance is appended to merged board messages for a review-only
-	// session when non-empty.
+	// ReviewOnlyBoardGuidance is appended to merged board messages when ReviewOnly is true.
 	ReviewOnlyBoardGuidance string
-	// SuppressDiarySummary prevents recent diary summaries from being injected into
-	// turn prompts, recovery handoffs, compaction advisories, and checkpoint guidance.
+	// SuppressDiarySummary withholds recent diary summaries from prompts and recovery.
 	SuppressDiarySummary bool
-	// OutputTruncationGuidance optionally overrides the default continuation guidance
-	// after a per-turn output token truncation.
+	// OutputTruncationGuidance overrides truncation continuation guidance for legacy callers.
 	OutputTruncationGuidance func(terminalTool string) string
 }
 
-// Resolve returns a defensive copy with cloned slices and resolved handoff defaults.
+// Resolve returns a defensive copy with cloned slices and resolved defaults.
 func (p SessionPolicy) Resolve() SessionPolicy {
 	resolved := p
 	resolved.ReadOnlyRoles = append([]string(nil), p.ReadOnlyRoles...)
@@ -165,9 +197,7 @@ func (p SessionPolicy) IsReadOnlyRole(role string) bool {
 	return roleInSet(role, normalizeRoleSet(p.ReadOnlyRoles))
 }
 
-// IsReadBudgetExemptRole reports whether role is exempt from the read-only exploration
-// budget, either because it is a read-only role, listed in ReadBudgetExemptRoles, or
-// because permissionMode is read_only.
+// IsReadBudgetExemptRole reports whether role is exempt from the read-only budget.
 func (p SessionPolicy) IsReadBudgetExemptRole(role, permissionMode string) bool {
 	if p.IsReadOnlyRole(role) {
 		return true
@@ -178,14 +208,12 @@ func (p SessionPolicy) IsReadBudgetExemptRole(role, permissionMode string) bool 
 	return IsExemptSession(role, permissionMode)
 }
 
-// IsReadOnlySessionRole reports whether role is exempt from read-only session gates
-// (budget, turn gate, and handoff) either by role or by read_only permission mode.
+// IsReadOnlySessionRole reports whether role is exempt from read-only session gates.
 func (p SessionPolicy) IsReadOnlySessionRole(role, permissionMode string) bool {
 	return p.IsReadBudgetExemptRole(role, permissionMode)
 }
 
-// IsExemptProtocolTool reports whether toolName is a generic protocol tool or one of
-// the domain-injected ExemptProtocolTools.
+// IsExemptProtocolTool reports whether toolName is a generic or injected protocol tool.
 func (p SessionPolicy) IsExemptProtocolTool(toolName string) bool {
 	if isExemptProtocolTool(toolName) {
 		return true
@@ -196,6 +224,14 @@ func (p SessionPolicy) IsExemptProtocolTool(toolName string) bool {
 // HandoffFor returns the resolved handoff policy for role.
 func (p SessionPolicy) HandoffFor(role string) HandoffPolicy {
 	return resolveSessionHandoffPolicy(p, role)
+}
+
+// NoChangeNote returns the effective no-change guidance note.
+func (p SessionPolicy) NoChangeNote() string {
+	if note := strings.TrimSpace(p.NoChangeGuidanceNote); note != "" {
+		return note
+	}
+	return strings.TrimSpace(p.NoChangeExtraGuidance)
 }
 
 // LockedPhaseEnabled reports whether a locked-phase policy is configured.
@@ -214,20 +250,24 @@ func resolveHandoffPolicy(p *HandoffPolicy) HandoffPolicy {
 		return defaults
 	}
 	resolved := *p
+	resolved.ExemptTools = append([]string(nil), p.ExemptTools...)
 	if resolved.MaxRotations <= 0 {
 		resolved.MaxRotations = defaults.MaxRotations
 	}
-	if resolved.DrainingAdvisory == "" {
+	if strings.TrimSpace(resolved.DrainingAdvisory) == "" {
 		resolved.DrainingAdvisory = defaults.DrainingAdvisory
 	}
-	if resolved.GraceExhaustedReason == "" {
-		resolved.GraceExhaustedReason = defaults.GraceExhaustedReason
+	if strings.TrimSpace(resolved.TurnPromptGuidance) == "" {
+		resolved.TurnPromptGuidance = resolved.DrainingAdvisory
 	}
-	if resolved.CheckpointReadyReason == "" {
-		resolved.CheckpointReadyReason = defaults.CheckpointReadyReason
-	}
-	if resolved.ReadOnlyDenyReason == "" {
+	if strings.TrimSpace(resolved.ReadOnlyDenyReason) == "" {
 		resolved.ReadOnlyDenyReason = defaults.ReadOnlyDenyReason
+	}
+	if strings.TrimSpace(resolved.GraceExhaustedDenyReason) == "" {
+		resolved.GraceExhaustedDenyReason = defaults.GraceExhaustedDenyReason
+	}
+	if strings.TrimSpace(resolved.CheckpointReadyDenyReason) == "" {
+		resolved.CheckpointReadyDenyReason = defaults.CheckpointReadyDenyReason
 	}
 	return resolved
 }

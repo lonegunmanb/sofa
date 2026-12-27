@@ -91,11 +91,28 @@ type GenericPhaseConfig struct {
 	Now                 func() time.Time
 	SessionCloseTimeout time.Duration
 	// Policy injects domain-specific roles, protocol tools, handoff, and locked-phase behavior.
-	Policy                 SessionPolicy
-	InterjectionPolicy     InterjectionPolicy
-	SuppressHumanBoardGate bool
-	ReadOnly               bool
-	ReadOnlyExecMode       turngatedomain.ReadOnlyExecMode
+	Policy SessionPolicy
+	// HandoffPolicy injects context-watermark handoff behavior for this phase. A non-zero
+	// policy overrides Policy.Handoff/HandoffForRole for every role.
+	HandoffPolicy HandoffPolicy
+	// LockedPhasePolicy injects strict locked-phase tool locking for this phase.
+	LockedPhasePolicy *LockedPhasePolicy
+	// ReadOnlyCheckpointRole marks this phase as a read-only checkpoint role.
+	ReadOnlyCheckpointRole bool
+	// NoChangeGuidanceNote is appended to no-change checkpoint watchdog guidance.
+	NoChangeGuidanceNote string
+	// PreTurnPrompt optionally transforms each turn prompt before it is sent (for example
+	// to append context-watermark handoff guidance). The runner handles seedPrompt replay
+	// before consulting this hook.
+	PreTurnPrompt func(gates *GateController, prompt string) string
+	// OutputTruncationGuidance overrides the continuation guidance after a per-turn
+	// output token truncation. Empty falls back to Policy.OutputTruncationGuidance and
+	// then the domain-neutral default.
+	OutputTruncationGuidance string
+	InterjectionPolicy       InterjectionPolicy
+	SuppressHumanBoardGate   bool
+	ReadOnly                 bool
+	ReadOnlyExecMode         turngatedomain.ReadOnlyExecMode
 	// EnableRecovery enables corrupted-history fresh-session recovery.
 	EnableRecovery                  bool
 	RecoveryRole                    string
@@ -360,6 +377,8 @@ func buildGenericTurnLoopParams(
 		AllowHumanPause:            cfg.AllowHumanPause,
 		HasCustomTerminate:         setup.hasTerminate,
 		Policy:                     cfg.Policy.Resolve(),
+		PreTurnPrompt:              cfg.PreTurnPrompt,
+		OutputTruncationGuidance:   cfg.OutputTruncationGuidance,
 		ProtocolReminder:           cfg.ProtocolReminder,
 		NativeTerminalTool:         opened.terminalTool,
 		DiarySummaryInSystemPrompt: opened.diarySummaryInSystemPrompt,
@@ -407,10 +426,54 @@ func prepareGenericPhase(cfg GenericPhaseConfig, holder *sessionHolder) (*generi
 		gatePolicy.SuppressDiarySummary = true
 	}
 	initialRecentDiaries := cfg.InitialRecentDiaries
-	if gatePolicy.SuppressDiarySummary || gatePolicy.IsReadOnlyRole(cfg.SessionRole) {
+	if gatePolicy.SuppressDiarySummary || gatePolicy.IsReadOnlyRole(cfg.SessionRole) || cfg.ReadOnlyCheckpointRole {
 		initialRecentDiaries = nil
 	}
 	relay := &eventRelay{}
+	gateCfg := genericGateControllerConfig(cfg, quota, relay, gatePolicy, initialRecentDiaries)
+	gates := NewGateController(gateCfg)
+	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
+	if err != nil {
+		return nil, err
+	}
+	lockedPhaseEnabled := cfg.Policy.LockedPhaseEnabled() || cfg.LockedPhasePolicy != nil
+	var customSpecs []runtime.HostToolSpec
+	var customHandlers map[string]runtime.ToolHandler
+	var hasTerminate bool
+	if !lockedPhaseEnabled {
+		hasTerminate, customSpecs, customHandlers, err = buildCustomAndMCPTools(
+			gates, cfg.ToolExecutor, cfg.ToolBindings, cfg.MCPResources, cfg.ToolCallQuota, cfg.WritablePaths, holder.readMCP,
+		)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var protoSpecs []runtime.HostToolSpec
+	var protoHandlers map[string]runtime.ToolHandler
+	if cfg.BuildProtocolToolsWithContext != nil {
+		protoSpecs, protoHandlers = cfg.BuildProtocolToolsWithContext(gates, ProtocolToolsContext{HasCustomTerminate: hasTerminate})
+	} else if cfg.BuildProtocolTools != nil {
+		protoSpecs, protoHandlers = cfg.BuildProtocolTools(gates)
+	}
+	var sessionCfg runtime.SessionConfig
+	if lockedPhaseEnabled {
+		sessionCfg = assembleLockedPhaseSessionConfig(cfg.BaseSession, gates, protoSpecs, protoHandlers)
+	} else {
+		sessionCfg = assembleSessionConfig(cfg.BaseSession, gates, protoSpecs, protoHandlers, customSpecs, customHandlers)
+	}
+	return &genericPhaseSetup{
+		quota: quota, gates: gates, retryExec: retryExec, sessionCfg: sessionCfg,
+		hasTerminate: hasTerminate, relay: relay,
+	}, nil
+}
+
+func genericGateControllerConfig(
+	cfg GenericPhaseConfig,
+	quota *QuotaTracker,
+	relay *eventRelay,
+	gatePolicy SessionPolicy,
+	initialRecentDiaries []TimelineCheckpoint,
+) GateControllerConfig {
 	gateCfg := GateControllerConfig{
 		Hooks:                           cfg.Hooks,
 		Quota:                           quota,
@@ -423,6 +486,10 @@ func prepareGenericPhase(cfg GenericPhaseConfig, holder *sessionHolder) (*generi
 		WritablePaths:                   cfg.WritablePaths,
 		OnEvent:                         relay.forward,
 		Policy:                          gatePolicy,
+		HandoffPolicy:                   cfg.HandoffPolicy,
+		LockedPhasePolicy:               cfg.LockedPhasePolicy,
+		ReadOnlyCheckpointRole:          cfg.ReadOnlyCheckpointRole,
+		NoChangeGuidanceNote:            cfg.NoChangeGuidanceNote,
 		SuppressHumanBoardGate:          cfg.SuppressHumanBoardGate,
 		SessionRole:                     cfg.SessionRole,
 		WorkspaceProbe:                  cfg.WorkspaceProbe,
@@ -442,39 +509,7 @@ func prepareGenericPhase(cfg GenericPhaseConfig, holder *sessionHolder) (*generi
 	} else {
 		gateCfg.PermissionMode = cfg.BaseSession.PermissionMode
 	}
-	gates := NewGateController(gateCfg)
-	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
-	if err != nil {
-		return nil, err
-	}
-	var customSpecs []runtime.HostToolSpec
-	var customHandlers map[string]runtime.ToolHandler
-	var hasTerminate bool
-	if !cfg.Policy.LockedPhaseEnabled() {
-		hasTerminate, customSpecs, customHandlers, err = buildCustomAndMCPTools(
-			gates, cfg.ToolExecutor, cfg.ToolBindings, cfg.MCPResources, cfg.ToolCallQuota, cfg.WritablePaths, holder.readMCP,
-		)
-		if err != nil {
-			return nil, err
-		}
-	}
-	var protoSpecs []runtime.HostToolSpec
-	var protoHandlers map[string]runtime.ToolHandler
-	if cfg.BuildProtocolToolsWithContext != nil {
-		protoSpecs, protoHandlers = cfg.BuildProtocolToolsWithContext(gates, ProtocolToolsContext{HasCustomTerminate: hasTerminate})
-	} else if cfg.BuildProtocolTools != nil {
-		protoSpecs, protoHandlers = cfg.BuildProtocolTools(gates)
-	}
-	var sessionCfg runtime.SessionConfig
-	if cfg.Policy.LockedPhaseEnabled() {
-		sessionCfg = assembleLockedPhaseSessionConfig(cfg.BaseSession, gates, protoSpecs, protoHandlers)
-	} else {
-		sessionCfg = assembleSessionConfig(cfg.BaseSession, gates, protoSpecs, protoHandlers, customSpecs, customHandlers)
-	}
-	return &genericPhaseSetup{
-		quota: quota, gates: gates, retryExec: retryExec, sessionCfg: sessionCfg,
-		hasTerminate: hasTerminate, relay: relay,
-	}, nil
+	return gateCfg
 }
 
 func openGenericPhaseSession(
@@ -629,7 +664,12 @@ type turnLoopParams struct {
 	HasCustomTerminate  bool
 	Policy              SessionPolicy
 	InterjectionPolicy  InterjectionPolicy
-	ProtocolReminder    string
+	// PreTurnPrompt optionally transforms each turn prompt before it is sent.
+	PreTurnPrompt func(gates *GateController, prompt string) string
+	// OutputTruncationGuidance overrides the continuation guidance after a per-turn
+	// output token truncation.
+	OutputTruncationGuidance string
+	ProtocolReminder         string
 	// DiarySummaryInSystemPrompt records that the first opened session already received the recent
 	// diary summary in its SystemPrompt (SESSION_NOT_FOUND fallback), so the first turn must not
 	// append it again.
@@ -843,6 +883,9 @@ func outputTruncationContinuationPrompt(p turnLoopParams, consecutive int, cause
 }
 
 func outputTruncationPhaseGuidance(p turnLoopParams) string {
+	if p.OutputTruncationGuidance != "" {
+		return p.OutputTruncationGuidance
+	}
 	switch {
 	case (p.Gates != nil && p.Gates.LockedPhaseActive()) || p.ProtocolReminder != "":
 		tool := p.NativeTerminalTool
@@ -943,9 +986,7 @@ func handleTurnPreemption(
 		}
 		p.Session = fresh
 		p.OnEvent = freshEmit
-		if p.Gates.RetainHandoffPromptOnRetry() {
-			p.seedPrompt = prompt
-		}
+		p.seedPrompt = prompt
 		return true, prompt, nil
 	case TurnPreemptBlindGateDeny:
 		reasons := p.Gates.DrainBlindDenyReasons()
@@ -1058,7 +1099,8 @@ func defaultContinuationPromptForTurn(p turnLoopParams, acc TurnAccounting) stri
 }
 
 func (p turnLoopParams) diarySummarySuppressed() bool {
-	return p.SuppressDiarySummary || p.Policy.SuppressDiarySummary
+	return p.SuppressDiarySummary || p.Policy.SuppressDiarySummary ||
+		(p.Gates != nil && p.Gates.IsReadOnlyCheckpointRole())
 }
 
 func genericContinuationPrompt(hasCustomTerminate, rejectedHandoff bool) string {
@@ -1259,6 +1301,9 @@ func runOneTurn(
 func turnPromptWithHandoffGuidance(p *turnLoopParams, nextPrompt string) string {
 	if p.seedPrompt != "" {
 		return p.seedPrompt
+	}
+	if p.PreTurnPrompt != nil {
+		return p.PreTurnPrompt(p.Gates, nextPrompt)
 	}
 	if p.Gates == nil {
 		return nextPrompt
@@ -1548,7 +1593,7 @@ func effectiveDiarySummary(gates *GateController, role, fallback string) string 
 // diarySummarySuppressed reports whether a generic phase must withhold recent checkpoint diaries
 // and fallback diary summaries. Read-only phases and explicitly suppressed phases are both covered.
 func diarySummarySuppressed(cfg GenericPhaseConfig, gates *GateController) bool {
-	if cfg.ReadOnly || cfg.Policy.SuppressDiarySummary || cfg.Policy.IsReadOnlyRole(cfg.SessionRole) ||
+	if cfg.ReadOnly || cfg.ReadOnlyCheckpointRole || cfg.Policy.SuppressDiarySummary || cfg.Policy.IsReadOnlyRole(cfg.SessionRole) ||
 		IsExemptSession(cfg.SessionRole, cfg.BaseSession.PermissionMode) {
 		return true
 	}
@@ -1562,8 +1607,8 @@ func diarySummarySuppressedRole(gates *GateController, role string) bool {
 		return false
 	}
 	return gates.policy.SuppressDiarySummary ||
+		gates.IsReadOnlyCheckpointRole() ||
 		gates.policy.IsReadOnlyRole(role) ||
-		gates.isReadOnlyRole() ||
 		IsExemptSession(role, gates.permissionMode)
 }
 

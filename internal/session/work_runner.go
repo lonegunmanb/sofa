@@ -159,6 +159,7 @@ func buildWorkGenericPhaseConfig(cfg WorkSessionConfig) nibsession.GenericPhaseC
 		OnSessionOpened:                 cfg.OnSessionOpened,
 		SessionRole:                     cfg.SessionRole,
 		Policy:                          cfg.Policy,
+		HandoffPolicy:                   resolveWorkHandoffPolicy(cfg.Policy, cfg.SessionRole),
 		Round:                           cfg.Round,
 		Model:                           cfg.Model,
 		Sleep:                           cfg.Sleep,
@@ -194,6 +195,13 @@ func buildWorkGenericPhaseConfig(cfg WorkSessionConfig) nibsession.GenericPhaseC
 			return nibsession.BuildWatermarkHandoffPrompt(cfg.Prompt, gates, snap, forcedLedgerHandoff)
 		},
 	}
+}
+
+func resolveWorkHandoffPolicy(policy nibsession.SessionPolicy, role string) nibsession.HandoffPolicy {
+	if policy.Handoff != nil || policy.HandoffForRole != nil {
+		return policy.HandoffFor(role)
+	}
+	return SofaWorkHandoffPolicy()
 }
 
 func collectAgentEscalatedFallbacks(fallbacks []nibspec.FallbackConfig) []string {

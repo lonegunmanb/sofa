@@ -415,6 +415,9 @@ func TestWatermarkHandoff_80PercentDrainsToCheckpointAndOpensFreshSession(t *tes
 		if pre.Allow {
 			return runtime.TurnSummary{}, handoffTestFailure("read-only call must be denied during handoff draining")
 		}
+		if !strings.Contains(pre.DenyReason, "custom read deny") {
+			return runtime.TurnSummary{}, handoffTestFailure("deny reason must use injected HandoffPolicy: %q", pre.DenyReason)
+		}
 		if !strings.Contains(strings.ToLower(pre.DenyReason), "checkpoint") {
 			return runtime.TurnSummary{}, handoffTestFailure("deny reason must instruct sofa_checkpoint: %q", pre.DenyReason)
 		}
@@ -475,6 +478,13 @@ func TestWatermarkHandoff_80PercentDrainsToCheckpointAndOpensFreshSession(t *tes
 		SessionRole:         "worker",
 		OnSessionOpened:     onOpened,
 		SessionCloseTimeout: time.Second,
+		HandoffPolicy: HandoffPolicy{
+			MaxRotations:              DefaultMaxHandoffRotations,
+			DrainingAdvisory:          "custom drain advisory: record a checkpoint now",
+			ReadOnlyDenyReason:        "custom read deny: record a checkpoint now",
+			GraceExhaustedDenyReason:  "custom grace exhausted: record a checkpoint now",
+			CheckpointReadyDenyReason: "custom checkpoint ready",
+		},
 	})
 	require.NoError(t, err)
 	assert.Equal(t, OutcomeSucceeded, res.Outcome.Status)
@@ -497,6 +507,116 @@ func TestWatermarkHandoff_80PercentDrainsToCheckpointAndOpensFreshSession(t *tes
 	assert.Contains(t, handoffPrompt, probe.snapshot.RecentCommits)
 	assert.Contains(t, handoffPrompt, "M internal/foo/bar.go")
 	assert.Contains(t, handoffPrompt, "Keep the public API stable")
+}
+
+func TestWatermarkHandoff_InjectedStructuredPolicyAllowsReadOnlyAndUsesPromptGuidance(t *testing.T) {
+	ctx := context.Background()
+	hooks := &handoffTestHooks{checkpointResult: CheckpointResult{NoChanges: true}}
+	probe := &handoffWorkspaceProbe{snapshot: WorkspaceSnapshot{
+		Digest:        "structured-handoff-snapshot",
+		DiffStat:      "internal/foo/bar.go | 4 ++--",
+		RecentCommits: "def5678 structured handoff",
+		StatusShort:   " M internal/foo/bar.go",
+	}}
+	const (
+		turnGuidance = "structured turn guidance"
+		graceReason  = "structured grace exhausted"
+	)
+	policy := HandoffPolicy{
+		StructuredHandoffOnly:     true,
+		MaxRotations:              1,
+		DrainingAdvisory:          "structured drain advisory",
+		TurnPromptGuidance:        turnGuidance,
+		ReadOnlyDenyReason:        "structured read deny",
+		GraceExhaustedDenyReason:  graceReason,
+		CheckpointReadyDenyReason: "structured checkpoint ready",
+	}
+	turns := 0
+	sess1 := newHandoffTestSession("structured-1", func(
+		tctx context.Context,
+		s *handoffTestSession,
+		cfg runtime.SessionConfig,
+		prompt string,
+		onEvent func(runtime.Event),
+	) (runtime.TurnSummary, error) {
+		turns++
+		if turns == 1 {
+			onEvent(handoffPressureEvent(164000, 200000, 0.82))
+			pre, err := handoffInvokePreTool(tctx, cfg, "structured-read", "read_file", runtime.ToolCategoryRead, "foo.go")
+			if err != nil {
+				return runtime.TurnSummary{}, err
+			}
+			if !pre.Allow {
+				return runtime.TurnSummary{}, handoffTestFailure("structured handoff must keep read-only tools allowed: %s", pre.DenyReason)
+			}
+			if _, err := handoffInvokePostTool(tctx, cfg, "structured-read", "read_file", true, "foo.go"); err != nil {
+				return runtime.TurnSummary{}, err
+			}
+			return runtime.TurnSummary{TurnID: "structured-turn-1", FinalContent: "draining"}, nil
+		}
+		if !strings.Contains(prompt, turnGuidance) {
+			return runtime.TurnSummary{}, handoffTestFailure("structured turn prompt missing guidance: %q", prompt)
+		}
+		if strings.Contains(prompt, graceReason) {
+			return runtime.TurnSummary{}, handoffTestFailure("structured prompt must not report exhausted grace before the checkpoint: %q", prompt)
+		}
+		out, err := handoffInvokeHost(tctx, cfg, "structured-ckpt", ToolSofaCheckpoint, map[string]any{
+			"completed":  []string{"structured handoff checkpoint"},
+			"next_steps": []string{"continue after structured handoff"},
+		})
+		if err != nil {
+			return runtime.TurnSummary{}, err
+		}
+		if out.ResultType != runtime.HostToolResultSuccess {
+			return runtime.TurnSummary{}, handoffTestFailure("checkpoint failed: %s", out.TextResultForLLM)
+		}
+		return s.waitAborted(tctx)
+	})
+	sess2 := newHandoffTestSession("structured-2", func(
+		tctx context.Context,
+		_ *handoffTestSession,
+		cfg runtime.SessionConfig,
+		_ string,
+		_ func(runtime.Event),
+	) (runtime.TurnSummary, error) {
+		out, err := handoffInvokeHost(tctx, cfg, "structured-complete", ToolSofaCompleteWork, map[string]any{
+			"summary": "done after structured handoff",
+		})
+		if err != nil {
+			return runtime.TurnSummary{}, err
+		}
+		if out.ResultType != runtime.HostToolResultSuccess {
+			return runtime.TurnSummary{}, handoffTestFailure("complete work failed: %s", out.TextResultForLLM)
+		}
+		return runtime.TurnSummary{TurnID: "structured-turn-2", FinalContent: "done"}, nil
+	})
+	opener := &handoffTestOpener{
+		caps: withV2TestCapabilities(runtime.Capabilities{
+			HarnessName:             "structured-handoff-test",
+			DenyFeedbackMode:        runtime.DenyFeedbackInline,
+			SupportsPostToolContext: true,
+		}),
+		sessions: []*handoffTestSession{sess1, sess2},
+	}
+	res, gates, err := runGenericPhaseWithGates(ctx, GenericPhaseConfig{
+		Opener:                 opener,
+		BaseSession:            runtime.SessionConfig{PermissionMode: readOnlyPermissionMode},
+		Prompt:                 "Structured handoff task",
+		WorkspaceProbe:         probe,
+		Hooks:                  hooks,
+		SessionRole:            "reviewer",
+		ReadOnlyCheckpointRole: true,
+		HandoffPolicy:          policy,
+		SessionCloseTimeout:    time.Second,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, OutcomeSucceeded, res.Outcome.Status)
+	assert.Equal(t, 2, opener.openCount())
+	assert.True(t, gates.StructuredHandoffOnly())
+	assert.Equal(t, 1, gates.HandoffRotations())
+	assert.Equal(t, 1, gates.governor.MaxHandoffRotations())
+	assert.True(t, probe.sawHandoffDetails())
+	assert.Contains(t, sess1.promptAt(1), turnGuidance)
 }
 
 func TestWatermarkHandoff_CleanWorktreeCheckpointSucceedsWithoutNoChangePenalty(t *testing.T) {

@@ -7,11 +7,7 @@ import (
 	nibsession "github.com/lonegunmanb/sofa/nib/session"
 )
 
-const DefaultMaxQCHandoffRotations = 2
-
 const ToolSofaQCReportIssue = "sofa_qc_report_issue"
-
-const NegotiationToolLockDenialReason = "Denied by preToolUse hook: negotiation phase active — all workspace/shell tools are locked; call sofa_qc_respond_review to accept or dispute each open blocker, or sofa_request_decision to request operator scope approval."
 
 const (
 	qcHandoffDrainingAdvisory      = "[QC HANDOFF 80%] QC context window reached 80% of auto-compaction threshold. Within 5 tool calls, call sofa_qc_handoff with audited_files, verified_findings, open_issue_ids, overlay_test_design, overlay_test_status, and remaining_checks. Do not submit a verdict unless the audit is complete. A fresh 0%-load QC session will immediately continue in the same QC round from your handoff summary and the retained QC ledger."
@@ -50,25 +46,11 @@ func sofaExemptProtocolTools() []string {
 	}
 }
 
-func sofaQCHandoffPolicy() nibsession.HandoffPolicy {
-	return nibsession.HandoffPolicy{
-		MaxRotations:              DefaultMaxQCHandoffRotations,
-		ExemptReadOnlyRoles:       false,
-		ModelInitiatedOnly:        true,
-		DenyReadOnlyWhileDraining: false,
-		DrainingAdvisory:          qcHandoffDrainingAdvisory,
-		PromptGuidance:            qcHandoffDrainingAdvisory,
-		GraceExhaustedReason:      qcHandoffGraceExhaustedReason,
-		CheckpointReadyReason:     qcHandoffCheckpointReadyReason,
-		RetainPromptOnRetry:       true,
-	}
-}
-
 func sofaHandoffPolicyForRole(role string) nibsession.HandoffPolicy {
-	if isReadOnlyQCSessionRole(role) {
-		return sofaQCHandoffPolicy()
+	if IsReadOnlyQCSessionRole(role) {
+		return SofaQCHandoffPolicy()
 	}
-	return nibsession.DefaultHandoffPolicy()
+	return SofaWorkHandoffPolicy()
 }
 
 func sofaQCSessionPolicy() nibsession.SessionPolicy {
@@ -76,30 +58,7 @@ func sofaQCSessionPolicy() nibsession.SessionPolicy {
 	policy.ReviewOnly = true
 	policy.ReviewOnlyBoardGuidance = qcReviewOnlyBoardGuidance
 	policy.SuppressDiarySummary = true
-	policy.OutputTruncationGuidance = qcOutputTruncationGuidance
 	return policy
-}
-
-func sofaWorkNegotiationPolicy() nibsession.SessionPolicy {
-	policy := sofaBaseSessionPolicy()
-	policy.LockedPhase = &nibsession.LockedPhasePolicy{
-		AllowedHostTools: []string{ToolSofaQCRespondReview, ToolSofaRequestDecision},
-		DenialReason:     NegotiationToolLockDenialReason,
-		HostToolDenialReason: func(toolName string) string {
-			return fmt.Sprintf(
-				"negotiation phase active: host tool %q is locked; call %s to accept or dispute each open blocker or %s to request operator scope approval",
-				toolName,
-				ToolSofaQCRespondReview,
-				ToolSofaRequestDecision,
-			)
-		},
-	}
-	return policy
-}
-
-// SofaWorkNegotiationPolicy returns the sofa Work negotiation locked-phase policy.
-func SofaWorkNegotiationPolicy() nibsession.SessionPolicy {
-	return sofaWorkNegotiationPolicy()
 }
 
 func sofaQCNegotiationPolicy() nibsession.SessionPolicy {
@@ -121,10 +80,6 @@ func qcOutputTruncationGuidance(terminalTool string) string {
 	)
 }
 
-func isReadOnlyQCSessionRole(role string) bool {
-	return strings.EqualFold(strings.TrimSpace(role), "qc")
-}
-
 func isZeroSessionPolicy(policy nibsession.SessionPolicy) bool {
 	return len(policy.ReadOnlyRoles) == 0 &&
 		len(policy.ReadBudgetExemptRoles) == 0 &&
@@ -132,7 +87,7 @@ func isZeroSessionPolicy(policy nibsession.SessionPolicy) bool {
 		policy.Handoff == nil &&
 		policy.HandoffForRole == nil &&
 		policy.LockedPhase == nil &&
-		policy.NoChangeExtraGuidance == "" &&
+		policy.NoChangeNote() == "" &&
 		!policy.ReviewOnly &&
 		policy.ReviewOnlyBoardGuidance == "" &&
 		!policy.SuppressDiarySummary &&

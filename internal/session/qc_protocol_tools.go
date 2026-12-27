@@ -112,9 +112,9 @@ func QCListIssuesWorkExtraTools(ledger QCLedgerStore, stripRepairHints bool) fun
 	return func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
 		if gates != nil {
 			if ledger != nil {
-				gates.SetNoChangeExtraGuidance(qcNoChangeExtraGuidance)
+				gates.SetNoChangeGuidanceNote(qcNoChangeExtraGuidance)
 			} else {
-				gates.SetNoChangeExtraGuidance("")
+				gates.SetNoChangeGuidanceNote("")
 			}
 		}
 		if ledger == nil {

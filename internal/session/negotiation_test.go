@@ -14,7 +14,7 @@ import (
 
 func TestNegotiationOnlyGateLocksWorkspaceShellAndNonNegotiationHostTools(t *testing.T) {
 	ctx := context.Background()
-	gates := newTestGateController(session.GateControllerConfig{Policy: session.SofaWorkNegotiationPolicy()})
+	gates := newTestGateController(session.GateControllerConfig{LockedPhasePolicy: session.SofaWorkNegotiationPolicy()})
 
 	for _, toolName := range []string{"bash", "powershell", "edit", "create", "view", "grep", "glob", "mcp__repo__search"} {
 		out, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
@@ -81,7 +81,7 @@ func TestNegotiationOnlyGateLocksWorkspaceShellAndNonNegotiationHostTools(t *tes
 
 func TestWorkNegotiationProtocolRequiresExactPendingBlockerSetAndCompletes(t *testing.T) {
 	ledger := newNegotiationLedger(t, 2)
-	gates := newTestGateController(session.GateControllerConfig{Policy: session.SofaWorkNegotiationPolicy()})
+	gates := newTestGateController(session.GateControllerConfig{LockedPhasePolicy: session.SofaWorkNegotiationPolicy()})
 	specs, handlers, state := session.WorkNegotiationProtocolTools(
 		gates,
 		ledger,
@@ -156,7 +156,7 @@ func TestWorkNegotiationProtocolAssembledDecisionHandlerCompletes(t *testing.T) 
 	ctx := context.Background()
 	flushes := 0
 	gates := newTestGateController(session.GateControllerConfig{
-		Policy: session.SofaWorkNegotiationPolicy(),
+		LockedPhasePolicy: session.SofaWorkNegotiationPolicy(),
 		FlushHook: func(context.Context) error {
 			flushes++
 			return nil

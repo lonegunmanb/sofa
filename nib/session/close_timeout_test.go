@@ -170,16 +170,17 @@ func TestRunGenericPhaseReturnsOutcomeWhenCloseBlocks(t *testing.T) {
 	rec := &closeEventRecorder{}
 	start := time.Now()
 	res, err := RunGenericPhase(context.Background(), GenericPhaseConfig{
-		Opener:              &closeTestOpener{sess: sess},
-		Prompt:              "audit the change",
-		SessionCloseTimeout: 50 * time.Millisecond,
-		OnEvent:             rec.onEvent,
-		SessionRole:         "qc",
-		Round:               2,
-		Model:               "qc-model",
-		ReadOnly:            true,
-		Policy:              SessionPolicy{ReviewOnly: true, SuppressDiarySummary: true},
-		NativeTerminalTool:  "test_submit_verdict",
+		Opener:                 &closeTestOpener{sess: sess},
+		Prompt:                 "audit the change",
+		SessionCloseTimeout:    50 * time.Millisecond,
+		OnEvent:                rec.onEvent,
+		SessionRole:            "qc",
+		Round:                  2,
+		Model:                  "qc-model",
+		ReadOnly:               true,
+		ReadOnlyCheckpointRole: true,
+		Policy:                 SessionPolicy{ReviewOnly: true, SuppressDiarySummary: true},
+		NativeTerminalTool:     "test_submit_verdict",
 		BuildProtocolTools: func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
 			specs := []runtime.HostToolSpec{{Name: "test_submit_verdict", RequiresNonHostDrain: true}}
 			handlers := map[string]runtime.ToolHandler{
@@ -402,12 +403,13 @@ func TestRunGenericPhaseCloseErrorKeepsOutcome(t *testing.T) {
 
 	rec := &closeEventRecorder{}
 	res, err := RunGenericPhase(context.Background(), GenericPhaseConfig{
-		Opener:             &closeTestOpener{sess: sess},
-		Prompt:             "audit",
-		OnEvent:            rec.onEvent,
-		ReadOnly:           true,
-		Policy:             SessionPolicy{ReviewOnly: true, SuppressDiarySummary: true},
-		NativeTerminalTool: "test_submit_verdict",
+		Opener:                 &closeTestOpener{sess: sess},
+		Prompt:                 "audit",
+		OnEvent:                rec.onEvent,
+		ReadOnly:               true,
+		ReadOnlyCheckpointRole: true,
+		Policy:                 SessionPolicy{ReviewOnly: true, SuppressDiarySummary: true},
+		NativeTerminalTool:     "test_submit_verdict",
 		BuildProtocolTools: func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
 			specs := []runtime.HostToolSpec{{Name: "test_submit_verdict", RequiresNonHostDrain: true}}
 			handlers := map[string]runtime.ToolHandler{

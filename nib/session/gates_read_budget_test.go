@@ -1169,6 +1169,25 @@ func TestQCNegotiationAssembledHooksExemptReadCapButKeepDedup(t *testing.T) {
 	}
 }
 
+func TestPolicy280aLockedPhaseDenialAndHandoffAdvisoryUseInjectedConfig(t *testing.T) {
+	gates := newTestGateController(GateControllerConfig{
+		LockedPhasePolicy: &LockedPhasePolicy{ToolLockDenialReason: "custom lock denial"},
+		HandoffPolicy:     HandoffPolicy{DrainingAdvisory: "custom draining advisory"},
+	})
+	out, err := invokeGatePreTool(context.Background(), gates, "locked-custom", "shell", runtime.ToolCategoryExec, "echo hi")
+	require.NoError(t, err)
+	assert.False(t, out.Allow)
+	assert.Equal(t, "custom lock denial", out.DenyReason)
+
+	gates.mu.Lock()
+	gates.queuePendingAdvisoryLocked("custom draining advisory")
+	gates.queuePendingAdvisoryLocked(handoffDrainingAdvisory)
+	gates.removePendingHandoffAdvisoryLocked()
+	assert.NotContains(t, gates.pendingAdvisoryContext, "custom draining advisory")
+	assert.NotContains(t, gates.pendingAdvisoryContext, handoffDrainingAdvisory)
+	gates.mu.Unlock()
+}
+
 type failingDrainHooks struct {
 	NoopControlHooks
 	err error

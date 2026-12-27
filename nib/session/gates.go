@@ -55,8 +55,8 @@ const unansweredHumanBoardMessageRejection = "unanswered human board message(s) 
 	ToolSofaPostMessage + " to reply to the human operator on the node board before completing work"
 
 const (
-	handoffReadOnlyDenyReason        = "HANDOFF_DRAINING: read-only exploration is locked at the 80% context watermark; save pending edits and call sofa_checkpoint now with exact file:line:function coordinates, verified hypotheses, and the next edit."
-	handoffGraceExhaustedDenyReason  = "HANDOFF_DRAINING: the non-read tool grace window is exhausted; call sofa_checkpoint now with exact file:line:function coordinates, verified hypotheses, and the next edit."
+	handoffReadOnlyDenyReason        = "HANDOFF_DRAINING: read-only exploration is locked at the 80% context watermark; save pending edits and record a handoff checkpoint now with exact file:line:function coordinates, verified hypotheses, and the next edit."
+	handoffGraceExhaustedDenyReason  = "HANDOFF_DRAINING: the non-read tool grace window is exhausted; record a handoff checkpoint now with exact file:line:function coordinates, verified hypotheses, and the next edit."
 	handoffCheckpointReadyDenyReason = "HANDOFF_DRAINING: handoff checkpoint is already saved; stop calling tools and finish the current response immediately to switch to a new context."
 )
 
@@ -82,6 +82,16 @@ type GateControllerConfig struct {
 	OnActivity            func()
 	// Policy injects domain-specific roles, protocol tools, handoff, and locked-phase behavior.
 	Policy SessionPolicy
+	// HandoffPolicy injects context-watermark handoff behavior. A non-zero policy overrides
+	// Policy.Handoff/HandoffForRole for every role.
+	HandoffPolicy HandoffPolicy
+	// LockedPhasePolicy injects strict locked-phase tool locking. When non-nil it takes
+	// precedence over Policy.LockedPhase.
+	LockedPhasePolicy *LockedPhasePolicy
+	// ReadOnlyCheckpointRole marks this session as a read-only checkpoint role.
+	ReadOnlyCheckpointRole bool
+	// NoChangeGuidanceNote is appended to no-change checkpoint watchdog guidance when non-empty.
+	NoChangeGuidanceNote string
 	// SessionRole identifies the session phase role (for example "worker" or "reviewer").
 	// Read-only roles are exempt from the no-change checkpoint watchdog.
 	SessionRole string
@@ -142,32 +152,37 @@ type GateControllerConfig struct {
 
 // GateController enforces the four host safety gates across PreToolUse, PostToolUse, and InvokeHostTool.
 type GateController struct {
-	hooks                  ControlHooks
-	quota                  *QuotaTracker
-	checkpointEveryRounds  int
-	checkpointToolCalls    int
-	checkpointInterval     time.Duration
-	now                    func() time.Time
-	writablePaths          []string
-	onActivity             func()
-	lockedPhaseActive      bool
-	policy                 SessionPolicy
-	noChangeExtraGuidance  string
-	onEvent                func(runtime.Event)
-	boardHooks             BoardMessageHooks
-	suppressHumanBoardGate bool
-	pauseRequested         func() bool
-	sessionRole            string
-	permissionMode         string
-	noChangeSoftThreshold  int
-	noChangeHardThreshold  int
-	workspaceProbe         WorkspaceProbe
-	readBucket             *CappedReadOnlyBucket
-	readDedup              *SnapshotReadDedup
-	governor               *ContextGovernor
-	factLedger             *ExecutionFactLedger
-	preemptCh              chan TurnPreemptReason
-	turnGate               *turnGateAdapter
+	hooks                          ControlHooks
+	quota                          *QuotaTracker
+	checkpointEveryRounds          int
+	checkpointToolCalls            int
+	checkpointInterval             time.Duration
+	now                            func() time.Time
+	writablePaths                  []string
+	onActivity                     func()
+	lockedPhaseActive              bool
+	policy                         SessionPolicy
+	handoffPolicy                  HandoffPolicy
+	handoffPolicyExplicit          bool
+	lockedPhasePolicy              *LockedPhasePolicy
+	readOnlyCheckpointRoleOverride bool
+	readOnlyCheckpointRole         bool
+	noChangeGuidanceNote           string
+	onEvent                        func(runtime.Event)
+	boardHooks                     BoardMessageHooks
+	suppressHumanBoardGate         bool
+	pauseRequested                 func() bool
+	sessionRole                    string
+	permissionMode                 string
+	noChangeSoftThreshold          int
+	noChangeHardThreshold          int
+	workspaceProbe                 WorkspaceProbe
+	readBucket                     *CappedReadOnlyBucket
+	readDedup                      *SnapshotReadDedup
+	governor                       *ContextGovernor
+	factLedger                     *ExecutionFactLedger
+	preemptCh                      chan TurnPreemptReason
+	turnGate                       *turnGateAdapter
 
 	mu                             sync.Mutex
 	activeHostTools                int
@@ -278,46 +293,61 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 	hooks, boardHooks, now := resolveGateDefaults(cfg)
 	initialNow := now()
 	policy := cfg.Policy.Resolve()
+	handoffPolicy := policy.HandoffFor(cfg.SessionRole)
+	handoffExplicit := handoffPolicyIsExplicit(cfg.HandoffPolicy)
+	if handoffExplicit {
+		handoffPolicy = resolveHandoffPolicy(&cfg.HandoffPolicy)
+	}
+	lockedPhasePolicy := cfg.LockedPhasePolicy.Clone()
+	if lockedPhasePolicy == nil {
+		lockedPhasePolicy = policy.LockedPhasePolicy()
+	}
+	readOnlyCheckpointRole := cfg.ReadOnlyCheckpointRole || policy.IsReadOnlyRole(cfg.SessionRole)
 	softThreshold, hardThreshold := resolveNoChangeThresholds(cfg.NoChangeCheckpointSoftThreshold, cfg.NoChangeCheckpointHardThreshold)
 	postCommitSoft, postCommitHard := resolvePostCommitStallThresholds(cfg.PostCommitStallSoftThreshold, cfg.PostCommitStallHardThreshold)
 	controller := &GateController{
-		scrub:                  cfg.Scrub,
-		hooks:                  hooks,
-		quota:                  cfg.Quota,
-		checkpointEveryRounds:  cfg.CheckpointEveryRounds,
-		checkpointToolCalls:    cfg.CheckpointToolCalls,
-		checkpointInterval:     cfg.CheckpointInterval,
-		now:                    now,
-		writablePaths:          slices.Clone(cfg.WritablePaths),
-		onActivity:             cfg.OnActivity,
-		lockedPhaseActive:      policy.LockedPhaseEnabled(),
-		policy:                 policy,
-		noChangeExtraGuidance:  policy.NoChangeExtraGuidance,
-		onEvent:                cfg.OnEvent,
-		boardHooks:             boardHooks,
-		hostIdleCh:             newClosedSignalChan(),
-		toolsIdleCh:            newClosedSignalChan(),
-		toolsIdle:              true,
-		lastActivityUnixNano:   initialNow.UnixNano(),
-		lastCheckpointAt:       initialNow,
-		unrepliedHumanMessages: cfg.InitialUnrepliedHumanCount,
-		suppressHumanBoardGate: cfg.SuppressHumanBoardGate,
-		pauseRequested:         cfg.PauseRequested,
-		sessionRole:            cfg.SessionRole,
-		permissionMode:         cfg.PermissionMode,
-		maxNonHostToolCalls:    cfg.MaxNonHostToolCalls,
-		noChangeSoftThreshold:  softThreshold,
-		noChangeHardThreshold:  hardThreshold,
-		workspaceProbe:         cfg.WorkspaceProbe,
-		readBucket:             NewCappedReadOnlyBucketWithPolicy(cfg.ReadOnlyCallCap, policy, cfg.SessionRole, cfg.PermissionMode),
-		readDedup:              &SnapshotReadDedup{},
-		governor:               newGateContextGovernor(cfg.SessionRole, cfg.PermissionMode, policy),
-		factLedger:             NewExecutionFactLedger(),
-		preemptCh:              make(chan TurnPreemptReason, 4),
+		scrub:                          cfg.Scrub,
+		hooks:                          hooks,
+		quota:                          cfg.Quota,
+		checkpointEveryRounds:          cfg.CheckpointEveryRounds,
+		checkpointToolCalls:            cfg.CheckpointToolCalls,
+		checkpointInterval:             cfg.CheckpointInterval,
+		now:                            now,
+		writablePaths:                  slices.Clone(cfg.WritablePaths),
+		onActivity:                     cfg.OnActivity,
+		lockedPhaseActive:              lockedPhasePolicy != nil,
+		policy:                         policy,
+		handoffPolicy:                  handoffPolicy,
+		handoffPolicyExplicit:          handoffExplicit,
+		lockedPhasePolicy:              lockedPhasePolicy,
+		readOnlyCheckpointRoleOverride: cfg.ReadOnlyCheckpointRole,
+		readOnlyCheckpointRole:         readOnlyCheckpointRole,
+		noChangeGuidanceNote:           resolveNoChangeGuidanceNote(cfg.NoChangeGuidanceNote, policy),
+		onEvent:                        cfg.OnEvent,
+		boardHooks:                     boardHooks,
+		hostIdleCh:                     newClosedSignalChan(),
+		toolsIdleCh:                    newClosedSignalChan(),
+		toolsIdle:                      true,
+		lastActivityUnixNano:           initialNow.UnixNano(),
+		lastCheckpointAt:               initialNow,
+		unrepliedHumanMessages:         cfg.InitialUnrepliedHumanCount,
+		suppressHumanBoardGate:         cfg.SuppressHumanBoardGate,
+		pauseRequested:                 cfg.PauseRequested,
+		sessionRole:                    cfg.SessionRole,
+		permissionMode:                 cfg.PermissionMode,
+		maxNonHostToolCalls:            cfg.MaxNonHostToolCalls,
+		noChangeSoftThreshold:          softThreshold,
+		noChangeHardThreshold:          hardThreshold,
+		workspaceProbe:                 cfg.WorkspaceProbe,
+		readBucket:                     NewCappedReadOnlyBucketWithPolicy(cfg.ReadOnlyCallCap, policy, cfg.SessionRole, cfg.PermissionMode),
+		readDedup:                      &SnapshotReadDedup{},
+		governor:                       newGateContextGovernor(cfg.SessionRole, cfg.PermissionMode, policy, handoffPolicy, readOnlyCheckpointRole),
+		factLedger:                     NewExecutionFactLedger(),
+		preemptCh:                      make(chan TurnPreemptReason, 4),
 		turnGate: newTurnGateAdapter(turnGateAdapterConfig{
 			BuiltinTools:     cfg.BuiltinTools,
 			ProtocolVersion:  cfg.ProtocolVersion,
-			ReadOnly:         policy.IsReadBudgetExemptRole(cfg.SessionRole, cfg.PermissionMode),
+			ReadOnly:         policy.IsReadBudgetExemptRole(cfg.SessionRole, cfg.PermissionMode) || readOnlyCheckpointRole,
 			ReadOnlyExecMode: cfg.ReadOnlyExecMode,
 			Policy:           policy,
 			FlushHook:        cfg.FlushHook,
@@ -330,7 +360,7 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 		postCommitStallSoftThreshold: postCommitSoft,
 		postCommitStallHardThreshold: postCommitHard,
 	}
-	if !policy.IsReadOnlyRole(cfg.SessionRole) {
+	if !readOnlyCheckpointRole {
 		controller.recentDiaries, controller.recentDiarySeq = seedRecentDiaryWindow(cfg.InitialRecentDiaries)
 	}
 	return controller
@@ -360,31 +390,101 @@ func (g *GateController) SetSessionRole(role string) {
 	if g.readBucket != nil {
 		g.readBucket.SetSessionContext(role, g.permissionMode)
 	}
-	readOnly := g.policy.IsReadBudgetExemptRole(role, g.permissionMode)
-	if g.governor != nil {
-		handoff := g.policy.HandoffFor(role)
-		g.governor.SetExemptReadOnly(handoff.ExemptReadOnlyRoles && readOnly)
-		g.governor.SetMaxHandoffRotations(handoff.MaxRotations)
-	}
-	if g.turnGate != nil {
-		g.turnGate.setReadOnly(readOnly)
-	}
-	if g.policy.IsReadOnlyRole(role) {
-		g.recentDiaries = nil
-	}
+	g.syncReadOnlyCheckpointRoleLocked()
 	g.mu.Unlock()
 }
 
-func newGateContextGovernor(role, permissionMode string, policy SessionPolicy) *ContextGovernor {
+// IsReadOnlyCheckpointRole reports whether this controller is a read-only checkpoint role.
+func (g *GateController) IsReadOnlyCheckpointRole() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.readOnlyCheckpointRole
+}
+
+// SetReadOnlyCheckpointRole switches read-only checkpoint-role behavior, clearing
+// recent checkpoint diaries and updating governor and turn-gate read-only policy.
+func (g *GateController) SetReadOnlyCheckpointRole(readOnly bool) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.readOnlyCheckpointRoleOverride = readOnly
+	g.syncReadOnlyCheckpointRoleLocked()
+	g.mu.Unlock()
+}
+
+func (g *GateController) syncReadOnlyCheckpointRoleLocked() {
+	readOnly := g.readOnlyCheckpointRoleOverride || g.policy.IsReadOnlyRole(g.sessionRole)
+	g.readOnlyCheckpointRole = readOnly
+	if readOnly {
+		g.recentDiaries = nil
+	}
+	readOnlySession := readOnly || g.policy.IsReadBudgetExemptRole(g.sessionRole, g.permissionMode)
+	if g.governor != nil {
+		handoff := g.resolvedHandoffPolicyLocked()
+		g.governor.SetExemptReadOnly(handoff.ExemptsReadOnlyRoles() && readOnlySession)
+		g.governor.SetMaxHandoffRotations(handoff.MaxRotations)
+	}
+	if g.turnGate != nil {
+		g.turnGate.setReadOnly(readOnlySession)
+	}
+}
+
+// StructuredHandoffOnly reports whether the active handoff policy uses a dedicated
+// structured handoff tool instead of generic model-initiated checkpoints.
+func (g *GateController) StructuredHandoffOnly() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.resolvedHandoffPolicyLocked().StructuredHandoffOnly
+}
+
+func handoffPolicyIsExplicit(policy HandoffPolicy) bool {
+	return policy.StructuredHandoffOnly || policy.MaxRotations != 0 ||
+		strings.TrimSpace(policy.DrainingAdvisory) != "" ||
+		strings.TrimSpace(policy.TurnPromptGuidance) != "" ||
+		strings.TrimSpace(policy.ReadOnlyDenyReason) != "" ||
+		strings.TrimSpace(policy.GraceExhaustedDenyReason) != "" ||
+		strings.TrimSpace(policy.CheckpointReadyDenyReason) != "" ||
+		len(policy.ExemptTools) != 0
+}
+
+func resolveNoChangeGuidanceNote(note string, policy SessionPolicy) string {
+	if trimmed := strings.TrimSpace(note); trimmed != "" {
+		return trimmed
+	}
+	return policy.NoChangeNote()
+}
+
+func newGateContextGovernor(
+	role, permissionMode string,
+	policy SessionPolicy,
+	handoff HandoffPolicy,
+	readOnlyCheckpointRole bool,
+) *ContextGovernor {
 	governor := NewContextGovernor()
-	handoff := policy.HandoffFor(role)
 	governor.SetMaxHandoffRotations(handoff.MaxRotations)
-	governor.SetExemptReadOnly(handoff.ExemptReadOnlyRoles && policy.IsReadBudgetExemptRole(role, permissionMode))
+	governor.SetExemptReadOnly(
+		handoff.ExemptsReadOnlyRoles() &&
+			(readOnlyCheckpointRole || policy.IsReadBudgetExemptRole(role, permissionMode)),
+	)
 	return governor
 }
 
+func (g *GateController) resolvedHandoffPolicyLocked() HandoffPolicy {
+	if g.handoffPolicyExplicit {
+		return g.handoffPolicy
+	}
+	return g.policy.HandoffFor(g.sessionRole)
+}
+
 func (g *GateController) handoffDrainingAdvisoryLocked() string {
-	return g.policy.HandoffFor(g.sessionRole).DrainingAdvisory
+	return g.resolvedHandoffPolicyLocked().DrainingAdvisory
 }
 
 // RecordHandoffPayload stores an opaque domain handoff payload until the next rotation.
@@ -427,14 +527,19 @@ func (g *GateController) ScrubText(text string) string {
 	return scrub(text)
 }
 
-// SetNoChangeExtraGuidance sets domain-specific guidance appended to no-change watchdog prompts.
-func (g *GateController) SetNoChangeExtraGuidance(extra string) {
+// SetNoChangeGuidanceNote sets guidance appended to no-change watchdog prompts.
+func (g *GateController) SetNoChangeGuidanceNote(note string) {
 	if g == nil {
 		return
 	}
 	g.mu.Lock()
-	g.noChangeExtraGuidance = strings.TrimSpace(extra)
+	g.noChangeGuidanceNote = strings.TrimSpace(note)
 	g.mu.Unlock()
+}
+
+// SetNoChangeExtraGuidance is a deprecated alias for SetNoChangeGuidanceNote.
+func (g *GateController) SetNoChangeExtraGuidance(extra string) {
+	g.SetNoChangeGuidanceNote(extra)
 }
 
 // ConsecutiveNoChangeCheckpoints returns the current consecutive no-change checkpoint count.
@@ -1066,7 +1171,7 @@ func (g *GateController) finishHandoffAfterToolLocked(currentIsHost bool) bool {
 		g.handoffPreemptSignaled = true
 		return true
 	}
-	if g.policy.HandoffFor(g.sessionRole).ModelInitiatedOnly {
+	if g.resolvedHandoffPolicyLocked().StructuredHandoffOnly {
 		// Model-initiated rotation never rotates ledger-only before the model has a visible
 		// opportunity to call its handoff tool. Grace exhaustion denies ordinary tools, and the
 		// next turn prompt repeats the handoff instruction.
@@ -1094,7 +1199,7 @@ func (g *GateController) PendingTurnPreempt() TurnPreemptReason {
 	if g.roundComplete || g.hasOutcome {
 		return TurnPreemptNone
 	}
-	forcedLedger := g.governor.ForcedLedgerHandoff() && !g.policy.HandoffFor(g.sessionRole).ModelInitiatedOnly
+	forcedLedger := g.governor.ForcedLedgerHandoff() && !g.resolvedHandoffPolicyLocked().StructuredHandoffOnly
 	if g.governor.HandoffDraining() &&
 		(g.governor.HandoffCheckpointReady() || forcedLedger) {
 		return TurnPreemptContextHandoff
@@ -1122,25 +1227,21 @@ func (g *GateController) HandoffPromptGuidance() string {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	handoff := g.policy.HandoffFor(g.sessionRole)
-	if strings.TrimSpace(handoff.PromptGuidance) == "" || !g.handoffDrainingLocked() || g.governor.HandoffCheckpointReady() {
+	handoff := g.resolvedHandoffPolicyLocked()
+	if !handoff.StructuredHandoffOnly || !g.handoffDrainingLocked() || g.governor.HandoffCheckpointReady() {
+		return ""
+	}
+	guidance := strings.TrimSpace(handoff.TurnPromptGuidance)
+	if guidance == "" {
+		guidance = strings.TrimSpace(handoff.DrainingAdvisory)
+	}
+	if guidance == "" {
 		return ""
 	}
 	if g.governor.HandoffGraceRemaining() <= 0 {
-		return handoff.PromptGuidance + "\n" + handoff.GraceExhaustedReason
+		return guidance + "\n" + handoff.GraceExhaustedDenyReason
 	}
-	return handoff.PromptGuidance
-}
-
-// RetainHandoffPromptOnRetry reports whether a transport retry should replay the fresh handoff
-// prompt rather than falling back to the generic continuation prompt.
-func (g *GateController) RetainHandoffPromptOnRetry() bool {
-	if g == nil {
-		return false
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.policy.HandoffFor(g.sessionRole).RetainPromptOnRetry
+	return guidance
 }
 
 func (g *GateController) signalPreempt(reason TurnPreemptReason) {
@@ -1226,19 +1327,10 @@ func (g *GateController) RecentDiarySummary() string {
 }
 
 func (g *GateController) recentDiaryEntriesLocked() []CheckpointDiary {
-	if g == nil || g.policy.SuppressDiarySummary || g.policy.IsReadOnlyRole(g.sessionRole) {
+	if g == nil || g.policy.SuppressDiarySummary || g.readOnlyCheckpointRole {
 		return nil
 	}
 	return cloneCheckpointDiaries(g.recentDiaries)
-}
-
-func (g *GateController) isReadOnlyRole() bool {
-	if g == nil {
-		return false
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.policy.IsReadOnlyRole(g.sessionRole)
 }
 
 // PendingTurnInterjections returns every mid-turn interjection drained during
@@ -1581,7 +1673,7 @@ func (g *GateController) preToolHandoffGateLocked(
 	input runtime.PreToolUseInput,
 	additionalCtx string,
 ) (*runtime.PreToolUseOutput, string, bool) {
-	if !g.handoffDrainingLocked() || g.isExemptProtocolTool(input.ToolName) {
+	if !g.handoffDrainingLocked() || g.handoffExemptToolLocked(input.ToolName) {
 		return nil, additionalCtx, false
 	}
 	if g.scratchpadExemptAvailableLocked(input.ToolName) {
@@ -1590,15 +1682,15 @@ func (g *GateController) preToolHandoffGateLocked(
 	if g.governor == nil {
 		return nil, additionalCtx, false
 	}
-	handoff := g.policy.HandoffFor(g.sessionRole)
+	handoff := g.resolvedHandoffPolicyLocked()
 	if g.governor.HandoffCheckpointReady() {
-		return g.preToolReadDenyLocked(handoff.CheckpointReadyReason, additionalCtx), additionalCtx, false
+		return g.preToolReadDenyLocked(handoff.CheckpointReadyDenyReason, additionalCtx), additionalCtx, false
 	}
-	if handoff.DenyReadOnlyWhileDraining && isHandoffReadOnlyInput(input) {
+	if handoff.DeniesReadOnlyWhileDraining() && isHandoffReadOnlyInput(input) {
 		return g.preToolReadDenyLocked(handoff.ReadOnlyDenyReason, additionalCtx), additionalCtx, false
 	}
 	if g.governor.HandoffGraceRemaining() <= 0 {
-		return g.preToolReadDenyLocked(handoff.GraceExhaustedReason, additionalCtx), additionalCtx, false
+		return g.preToolReadDenyLocked(handoff.GraceExhaustedDenyReason, additionalCtx), additionalCtx, false
 	}
 	return nil, additionalCtx, true
 }
@@ -1980,19 +2072,24 @@ func (g *GateController) hostRequiresDrain(toolName string, kind HostToolKind) b
 	return isHandoffKind(kind)
 }
 
-func (g *GateController) lockedPhaseDenyReason() string {
+func (g *GateController) lockedPhasePolicyLocked() *LockedPhasePolicy {
 	if g == nil {
-		return defaultLockedPhaseDenyReason
+		return nil
 	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if policy := g.policy.LockedPhasePolicy(); policy != nil {
+	if g.lockedPhasePolicy != nil {
+		return g.lockedPhasePolicy
+	}
+	return g.policy.LockedPhasePolicy()
+}
+
+func (g *GateController) lockedPhaseToolLockDenialReasonLocked() string {
+	if policy := g.lockedPhasePolicyLocked(); policy != nil {
 		return policy.DenyReason()
 	}
 	return defaultLockedPhaseDenyReason
 }
 
-func (g *GateController) lockedPhaseHostToolDenial(toolName string) (string, bool) {
+func (g *GateController) lockedPhaseHostToolDenial(toolName string, kind HostToolKind) (string, bool) {
 	if g == nil {
 		return "", false
 	}
@@ -2001,12 +2098,15 @@ func (g *GateController) lockedPhaseHostToolDenial(toolName string) (string, boo
 	if !g.lockedPhaseActive {
 		return "", false
 	}
-	policy := g.policy.LockedPhasePolicy()
+	policy := g.lockedPhasePolicyLocked()
 	if policy == nil {
 		generic := LockedPhasePolicy{}
+		if generic.AllowsHostToolKind(toolName, kind) {
+			return "", false
+		}
 		return generic.HostDenyReason(toolName), true
 	}
-	if policy.AllowsHostTool(toolName) {
+	if policy.AllowsHostToolKind(toolName, kind) {
 		return "", false
 	}
 	return policy.HostDenyReason(toolName), true
@@ -2023,7 +2123,7 @@ func (g *GateController) isExemptProtocolTool(toolName string) bool {
 // with active tool accounting and Gates 1-4.
 func (g *GateController) WrapHostTool(toolName string, kind HostToolKind, quotaKey string, handler runtime.ToolHandler) runtime.ToolHandler {
 	return func(ctx context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
-		if reason, denied := g.lockedPhaseHostToolDenial(toolName); denied {
+		if reason, denied := g.lockedPhaseHostToolDenial(toolName, kind); denied {
 			return gateDenyFailure(reason), nil
 		}
 
@@ -2161,30 +2261,34 @@ func (g *GateController) hostToolHandoffGateLocked(
 	kind HostToolKind,
 	interjectionCtx string,
 ) (*runtime.ToolOutput, string, bool) {
-	if !g.handoffDrainingLocked() || g.isHostToolExemptFromHandoff(toolName, kind) {
+	if !g.handoffDrainingLocked() || g.isHostToolExemptFromHandoffLocked(toolName, kind) {
 		return nil, interjectionCtx, false
 	}
 	if g.governor == nil {
 		return nil, interjectionCtx, false
 	}
-	handoff := g.policy.HandoffFor(g.sessionRole)
+	handoff := g.resolvedHandoffPolicyLocked()
 	if g.governor.HandoffCheckpointReady() {
-		out := gateDenyFailure(appendContext(handoff.CheckpointReadyReason, interjectionCtx))
+		out := gateDenyFailure(appendContext(handoff.CheckpointReadyDenyReason, interjectionCtx))
 		return &out, interjectionCtx, false
 	}
-	if handoff.DenyReadOnlyWhileDraining && kind == HostToolReadOnly {
+	if handoff.DeniesReadOnlyWhileDraining() && kind == HostToolReadOnly {
 		out := gateDenyFailure(appendContext(handoff.ReadOnlyDenyReason, interjectionCtx))
 		return &out, interjectionCtx, false
 	}
 	if g.governor.HandoffGraceRemaining() <= 0 {
-		out := gateDenyFailure(appendContext(handoff.GraceExhaustedReason, interjectionCtx))
+		out := gateDenyFailure(appendContext(handoff.GraceExhaustedDenyReason, interjectionCtx))
 		return &out, interjectionCtx, false
 	}
 	return nil, interjectionCtx, true
 }
 
-func (g *GateController) isHostToolExemptFromHandoff(toolName string, kind HostToolKind) bool {
-	if g.isExemptProtocolTool(toolName) {
+func (g *GateController) handoffExemptToolLocked(toolName string) bool {
+	return g.resolvedHandoffPolicyLocked().ExemptTool(toolName) || g.isExemptProtocolTool(toolName)
+}
+
+func (g *GateController) isHostToolExemptFromHandoffLocked(toolName string, kind HostToolKind) bool {
+	if g.handoffExemptToolLocked(toolName) {
 		return true
 	}
 	switch kind {
@@ -2387,7 +2491,7 @@ func (g *GateController) resetCheckpointCountersLocked(diary DiaryInput) {
 	g.turnBusinessTools = 0
 	g.turnCheckpointCalls++
 	g.diaries = append(g.diaries, diary)
-	if g.policy.IsReadOnlyRole(g.sessionRole) {
+	if g.readOnlyCheckpointRole {
 		return
 	}
 	g.recentDiarySeq++

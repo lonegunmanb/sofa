@@ -20,7 +20,7 @@ const (
 	blindDenyPreemptStrikeThreshold = 2
 )
 
-const handoffDrainingAdvisory = "[HARNESS HANDOFF 80%] Context window reached 80% of auto-compaction threshold. Read-only exploration is now locked. Within 5 tool calls, save any pending edits and call sofa_checkpoint with exact (1) file:line:function coordinates, (2) verified/ruled-out hypotheses & latest test result, and (3) exact next edit command. A fresh 0%-load session will immediately continue from your checkpoint."
+const handoffDrainingAdvisory = "[HARNESS HANDOFF 80%] Context window reached 80% of auto-compaction threshold. Read-only exploration is now locked. Within 5 tool calls, save any pending edits and record a handoff checkpoint with exact (1) file:line:function coordinates, (2) verified/ruled-out hypotheses & latest test result, and (3) exact next edit command. A fresh 0%-load session will immediately continue from your checkpoint."
 
 type blindDenyReason struct {
 	key    string

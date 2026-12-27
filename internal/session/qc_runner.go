@@ -170,7 +170,7 @@ func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
 
 func buildQCGenericPhaseConfig(cfg QCSessionConfig, ledger QCLedgerStore) nibsession.GenericPhaseConfig {
 	gateRole := cfg.SessionRole
-	if !isReadOnlyQCSessionRole(gateRole) {
+	if !IsReadOnlyQCSessionRole(gateRole) {
 		gateRole = "qc"
 	}
 	baseSession := cfg.BaseSession
@@ -180,39 +180,44 @@ func buildQCGenericPhaseConfig(cfg QCSessionConfig, ledger QCLedgerStore) nibses
 		initialPrompt = cfg.Prompt + qcSeverityAndRealisticTriggerPrompt
 	}
 	return nibsession.GenericPhaseConfig{
-		Opener:                 cfg.Opener,
-		BaseSession:            baseSession,
-		Prompt:                 initialPrompt,
-		ToolExecutor:           cfg.ToolExecutor,
-		ToolBindings:           cfg.ToolBindings,
-		MCPResources:           cfg.MCPResources,
-		WorkspaceProbe:         cfg.WorkspaceProbe,
-		Scrub:                  cfg.Scrub,
-		MaxProtocolAttempts:    cfg.MaxProtocolAttempts,
-		MaxTurns:               cfg.MaxTurns,
-		MaxNonHostToolCalls:    cfg.MaxNonHostToolCalls,
-		ToolCallQuota:          cfg.ToolCallQuota,
-		RetryPolicy:            cfg.RetryPolicy,
-		StallTimeout:           cfg.StallTimeout,
-		WatchdogCheckInterval:  cfg.WatchdogCheckInterval,
-		Hooks:                  cfg.Hooks,
-		OnEvent:                cfg.OnEvent,
-		OnSessionOpened:        cfg.OnSessionOpened,
-		SessionRole:            gateRole,
-		Round:                  cfg.Round,
-		Model:                  cfg.Model,
-		Sleep:                  cfg.Sleep,
-		Jitter:                 cfg.Jitter,
-		Now:                    cfg.Now,
-		SessionCloseTimeout:    cfg.SessionCloseTimeout,
-		SuppressHumanBoardGate: true,
-		ReadOnly:               true,
-		ReadOnlyExecMode:       turngatedomain.ReadOnlyExecAllow,
-		EnableRecovery:         true,
-		RecoveryRole:           "qc",
-		Policy:                 sofaQCSessionPolicy(),
-		ProtocolReminder:       qcProtocolReminderPrompt(cfg.Frozen),
-		NativeTerminalTool:     ToolSofaQCSubmitVerdict,
+		Opener:                   cfg.Opener,
+		BaseSession:              baseSession,
+		Prompt:                   initialPrompt,
+		ToolExecutor:             cfg.ToolExecutor,
+		ToolBindings:             cfg.ToolBindings,
+		MCPResources:             cfg.MCPResources,
+		WorkspaceProbe:           cfg.WorkspaceProbe,
+		Scrub:                    cfg.Scrub,
+		MaxProtocolAttempts:      cfg.MaxProtocolAttempts,
+		MaxTurns:                 cfg.MaxTurns,
+		MaxNonHostToolCalls:      cfg.MaxNonHostToolCalls,
+		ToolCallQuota:            cfg.ToolCallQuota,
+		RetryPolicy:              cfg.RetryPolicy,
+		StallTimeout:             cfg.StallTimeout,
+		WatchdogCheckInterval:    cfg.WatchdogCheckInterval,
+		Hooks:                    cfg.Hooks,
+		OnEvent:                  cfg.OnEvent,
+		OnSessionOpened:          cfg.OnSessionOpened,
+		SessionRole:              gateRole,
+		Round:                    cfg.Round,
+		Model:                    cfg.Model,
+		Sleep:                    cfg.Sleep,
+		Jitter:                   cfg.Jitter,
+		Now:                      cfg.Now,
+		SessionCloseTimeout:      cfg.SessionCloseTimeout,
+		SuppressHumanBoardGate:   true,
+		ReadOnly:                 true,
+		ReadOnlyExecMode:         turngatedomain.ReadOnlyExecAllow,
+		EnableRecovery:           true,
+		RecoveryRole:             "qc",
+		Policy:                   sofaQCSessionPolicy(),
+		HandoffPolicy:            SofaQCHandoffPolicy(),
+		ReadOnlyCheckpointRole:   true,
+		InterjectionPolicy:       nibsession.InterjectionPolicy{SuppressWaitForConfirmation: true, ScopeGuidance: qcReviewOnlyBoardGuidance},
+		PreTurnPrompt:            qcPreTurnPrompt,
+		OutputTruncationGuidance: qcOutputTruncationGuidance(ToolSofaQCSubmitVerdict),
+		ProtocolReminder:         qcProtocolReminderPrompt(cfg.Frozen),
+		NativeTerminalTool:       ToolSofaQCSubmitVerdict,
 		BuildProtocolTools: func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
 			return QCProtocolToolsWithOptions(gates, ledger, QCProtocolOptions{
 				WritablePaths: cfg.WritablePaths,
@@ -235,6 +240,20 @@ func buildQCGenericPhaseConfig(cfg QCSessionConfig, ledger QCLedgerStore) nibses
 			return buildQCHandoffPrompt(prompt, summary, hasSummary, forcedLedgerHandoff, ledger.AllIssues(), gates.ScrubText)
 		},
 	}
+}
+
+func qcPreTurnPrompt(gates *GateController, prompt string) string {
+	if gates == nil {
+		return prompt
+	}
+	guidance := gates.HandoffPromptGuidance()
+	if strings.TrimSpace(guidance) == "" {
+		return prompt
+	}
+	if strings.TrimSpace(prompt) == "" {
+		return guidance
+	}
+	return prompt + "\n\n" + guidance
 }
 
 // RunWorkNegotiationTurn resumes a Worker session inside the strict negotiation-only
@@ -271,7 +290,8 @@ func RunWorkNegotiationTurn(ctx context.Context, cfg WorkNegotiationConfig) (Neg
 		Sleep:                 cfg.Sleep,
 		Jitter:                cfg.Jitter,
 		SessionCloseTimeout:   cfg.SessionCloseTimeout,
-		Policy:                SofaWorkNegotiationPolicy(),
+		Policy:                SofaSessionPolicy(),
+		LockedPhasePolicy:     SofaWorkNegotiationPolicy(),
 		ProtocolReminder:      workNegotiationReminderPrompt(),
 		NativeTerminalTool:    ToolSofaQCRespondReview,
 		BuildProtocolTools: func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
@@ -312,27 +332,29 @@ func RunQCNegotiationTurn(ctx context.Context, cfg QCNegotiationConfig) (Negotia
 	}
 	var state *NegotiationTurnState
 	res, err := nibsession.RunGenericPhase(ctx, nibsession.GenericPhaseConfig{
-		Opener:                cfg.Opener,
-		BaseSession:           cfg.BaseSession,
-		Prompt:                cfg.Prompt,
-		MaxProtocolAttempts:   cfg.MaxProtocolAttempts,
-		MaxTurns:              cfg.MaxTurns,
-		RetryPolicy:           cfg.RetryPolicy,
-		StallTimeout:          cfg.StallTimeout,
-		WatchdogCheckInterval: cfg.WatchdogCheckInterval,
-		Hooks:                 cfg.Hooks,
-		OnEvent:               cfg.OnEvent,
-		SessionRole:           role,
-		Round:                 cfg.NegotiationRound,
-		Model:                 cfg.Model,
-		Sleep:                 cfg.Sleep,
-		Jitter:                cfg.Jitter,
-		SessionCloseTimeout:   cfg.SessionCloseTimeout,
-		ReadOnly:              true,
-		ReadOnlyExecMode:      turngatedomain.ReadOnlyExecAllow,
-		Policy:                sofaQCNegotiationPolicy(),
-		ProtocolReminder:      qcNegotiationReminderPrompt(cfg.DisputedIssueIDs),
-		NativeTerminalTool:    ToolSofaQCResolveDisputes,
+		Opener:                 cfg.Opener,
+		BaseSession:            cfg.BaseSession,
+		Prompt:                 cfg.Prompt,
+		MaxProtocolAttempts:    cfg.MaxProtocolAttempts,
+		MaxTurns:               cfg.MaxTurns,
+		RetryPolicy:            cfg.RetryPolicy,
+		StallTimeout:           cfg.StallTimeout,
+		WatchdogCheckInterval:  cfg.WatchdogCheckInterval,
+		Hooks:                  cfg.Hooks,
+		OnEvent:                cfg.OnEvent,
+		SessionRole:            role,
+		Round:                  cfg.NegotiationRound,
+		Model:                  cfg.Model,
+		Sleep:                  cfg.Sleep,
+		Jitter:                 cfg.Jitter,
+		SessionCloseTimeout:    cfg.SessionCloseTimeout,
+		ReadOnly:               true,
+		ReadOnlyExecMode:       turngatedomain.ReadOnlyExecAllow,
+		Policy:                 sofaQCNegotiationPolicy(),
+		ReadOnlyCheckpointRole: true,
+		InterjectionPolicy:     nibsession.InterjectionPolicy{SuppressWaitForConfirmation: true},
+		ProtocolReminder:       qcNegotiationReminderPrompt(cfg.DisputedIssueIDs),
+		NativeTerminalTool:     ToolSofaQCResolveDisputes,
 		BuildProtocolTools: func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
 			var specs []runtime.HostToolSpec
 			var handlers map[string]runtime.ToolHandler

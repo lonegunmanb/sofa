@@ -265,11 +265,16 @@ func openWiredQCPhase(t *testing.T, ctx context.Context, namespace string) wired
 	t.Helper()
 	sess := newWiringSession("qc-wired")
 	cfg := GenericPhaseConfig{
-		Opener:              newWiringOpener(sess),
-		BaseSession:         runtime.SessionConfig{PermissionMode: readOnlyPermissionMode, HostToolNamespace: namespace},
-		SessionRole:         "qc",
-		ReadOnly:            true,
-		ReadOnlyExecMode:    turngatedomain.ReadOnlyExecAllow,
+		Opener:                 newWiringOpener(sess),
+		BaseSession:            runtime.SessionConfig{PermissionMode: readOnlyPermissionMode, HostToolNamespace: namespace},
+		SessionRole:            "qc",
+		ReadOnly:               true,
+		ReadOnlyCheckpointRole: true,
+		ReadOnlyExecMode:       turngatedomain.ReadOnlyExecAllow,
+		HandoffPolicy: HandoffPolicy{
+			StructuredHandoffOnly: true,
+			MaxRotations:          2,
+		},
 		Policy:              SessionPolicy{ReviewOnly: true, SuppressDiarySummary: true},
 		SessionCloseTimeout: time.Second,
 	}

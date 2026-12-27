@@ -98,7 +98,7 @@ func (g *GateController) updateNoChangeWatchdogLocked(result CheckpointResult) {
 	if g.handoffDraining {
 		return
 	}
-	if g.policy.IsReadOnlyRole(g.sessionRole) {
+	if g.readOnlyCheckpointRole {
 		g.consecutiveNoChangeCheckpoints = 0
 		return
 	}
@@ -166,11 +166,11 @@ func (g *GateController) resolvedPostCommitStallThresholdsLocked() (int, int) {
 }
 
 func (g *GateController) noChangeGuidance(base string) string {
-	extra := strings.TrimSpace(g.noChangeExtraGuidance)
-	if extra == "" {
+	note := strings.TrimSpace(g.noChangeGuidanceNote)
+	if note == "" {
 		return base
 	}
-	return base + " " + extra
+	return base + " " + note
 }
 
 func noChangeSoftWarning(count int) string {

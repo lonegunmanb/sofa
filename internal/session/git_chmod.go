@@ -47,7 +47,7 @@ func gitChmodMountable(opts WorkProtocolOptions) bool {
 	if opts.GitExecutableMode == nil || strings.TrimSpace(opts.HostWorkspaceDir) == "" {
 		return false
 	}
-	if isReadOnlyQCSessionRole(opts.SessionRole) {
+	if IsReadOnlyQCSessionRole(opts.SessionRole) {
 		return false
 	}
 	return gitChmodHostOS(opts) == "windows"
@@ -78,7 +78,7 @@ func gitChmodSchemaJSON() []byte {
 // boundary, so the Agent never has to read or write `.git` itself.
 func gitChmodHandler(opts WorkProtocolOptions) runtime.ToolHandler {
 	return func(ctx context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
-		if isReadOnlyQCSessionRole(opts.SessionRole) {
+		if IsReadOnlyQCSessionRole(opts.SessionRole) {
 			return nibsession.ModelProtocolRejection(fmt.Sprintf("%s is forbidden in read-only QC sessions", ToolSofaGitChmod)), nil
 		}
 		if gitChmodHostOS(opts) != "windows" {
