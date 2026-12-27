@@ -33,8 +33,9 @@ const (
 
 func (w *TaskWorker) runTask(act *activeTask) {
 	defer act.closeDone()
-	defer w.settleActive(act)
 	defer act.clearSecrets()
+	defer act.cancelAndWaitInteracts()
+	defer w.settleActive(act)
 	defer act.closeProxy()
 	defer w.cleanupSidecarNode(act)
 	rt := newTaskRuntime(w, act)
@@ -45,7 +46,7 @@ func (w *TaskWorker) runTask(act *activeTask) {
 	}
 	w.registerSidecarNode(act)
 	w.emitTaskStarted(act)
-	outcome, execErr := w.executors.Execute(act.ctx, act.assign, rt)
+	outcome, execErr := executeAssigned(w, act, rt)
 	rt.finalizeEvents()
 	outcome = normalizeOutcome(outcome, execErr, w.opts.Clock(), act.secrets)
 	if execErr != nil || (outcome.Status == model.TaskStatusFailed && outcome.ErrorMessage != "") {
@@ -64,6 +65,13 @@ func (w *TaskWorker) runTask(act *activeTask) {
 		return
 	}
 	w.settleTask(act, outcome)
+}
+
+func executeAssigned(w *TaskWorker, act *activeTask, rt executor.Runtime) (executor.Outcome, error) {
+	if act != nil && act.exec != nil {
+		return act.exec.Execute(act.ctx, act.assign, rt)
+	}
+	return w.executors.Execute(act.ctx, act.assign, rt)
 }
 
 func (w *TaskWorker) beginExecution(act *activeTask) bool {

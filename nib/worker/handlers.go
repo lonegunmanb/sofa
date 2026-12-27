@@ -70,6 +70,7 @@ func (w *TaskWorker) MuxWithAppToken(appToken string) *chi.Mux {
 	mux.Post("/emergency_stop", w.handleEmergencyStop)
 	mux.Post("/pause_task", w.handlePauseTask)
 	mux.Post("/enqueue_decision", w.handleEnqueueDecision)
+	mux.Post("/interact_task", w.handleInteractTask)
 	mux.Post("/sidecar_ask", w.handleSidecarAsk)
 	mux.Post("/sidecar_get", w.handleSidecarGet)
 	mux.Post("/sidecar_reset", w.handleSidecarReset)
@@ -234,7 +235,7 @@ func (w *TaskWorker) beginStartReserve(req StartTaskReq) (*activeTask, *StartTas
 	if w.draining {
 		return nil, nil, ErrWorkerDraining
 	}
-	_, execOK := w.executors.Lookup(req.Spec.Executor)
+	resolvedExec, execOK := w.executors.Lookup(req.Spec.Executor)
 	resp, err := w.stateMachine.OnBeginReserve(context.Background(), &domain.BeginReserveReq{ //nolint:tmgocheck // in-memory actor serialized atomically with w.active under w.mu
 		ProcessID:         req.ProcessID,
 		LeaseID:           req.LeaseID,
@@ -261,6 +262,7 @@ func (w *TaskWorker) beginStartReserve(req StartTaskReq) (*activeTask, *StartTas
 			done:     make(chan struct{}),
 			pauseCh:  make(chan struct{}),
 			sessions: executor.NewSessionRegistry(),
+			exec:     resolvedExec,
 		}
 		w.active[resp.Key] = handle
 		return handle, nil, nil
@@ -470,6 +472,9 @@ func (w *TaskWorker) handleAbortTask(wr http.ResponseWriter, r *http.Request) {
 	}
 	if act != nil && act.cancel != nil {
 		act.cancel()
+	}
+	if act != nil {
+		act.cancelInteracts()
 	}
 	writeJSON(wr, http.StatusOK, ControlTaskResp{Accepted: true, Found: true, ProcessID: processID})
 }

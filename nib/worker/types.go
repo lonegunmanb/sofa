@@ -247,6 +247,29 @@ type ControlTaskResp struct {
 	Reason    string `json:"reason,omitempty"`
 }
 
+// InteractTaskReq addresses one real-time side-channel interaction on the
+// worker /interact_task endpoint. Generation, Attempt, and LeaseID fence the
+// request to one active execution.
+type InteractTaskReq struct {
+	TaskID        string          `json:"task_id"`
+	Generation    uint64          `json:"generation,omitempty"`
+	Attempt       uint64          `json:"attempt,omitempty"`
+	LeaseID       string          `json:"lease_id,omitempty"`
+	ProcessID     string          `json:"process_id,omitempty"`
+	InteractionID string          `json:"interaction_id,omitempty"`
+	Channel       string          `json:"channel,omitempty"`
+	Method        string          `json:"method"`
+	Payload       json.RawMessage `json:"payload,omitempty"`
+	Stream        bool            `json:"stream,omitempty"`
+}
+
+// InteractTaskResp is the synchronous envelope returned when Stream is false.
+type InteractTaskResp struct {
+	InteractionID string                   `json:"interaction_id"`
+	Events        []executor.InteractEvent `json:"events"`
+	Terminal      *executor.InteractEvent  `json:"terminal,omitempty"`
+}
+
 type activeTask struct {
 	key                string
 	phase              domain.EntryPhase
@@ -265,6 +288,12 @@ type activeTask struct {
 	secrets            *secrets.ResolvedSecrets
 	proxy              *llmproxy.Attempt
 	sessions           *executor.SessionRegistry
+	exec               executor.TaskExecutor
+
+	interactWG  sync.WaitGroup
+	interactMu  sync.Mutex
+	interacts   map[uint64]*interactEntry
+	interactSeq uint64
 
 	decisionsMu sync.Mutex
 	decisions   []executor.Decision

@@ -251,7 +251,7 @@ func (w *TaskWorker) cancelStoppedWork(snaps []handleStopSnapshot, oneShotCancel
 		if snap.act.cancel != nil {
 			snap.act.cancel()
 		}
-		snap.act.clearSecrets()
+		snap.act.cancelInteracts()
 		if snap.reserving {
 			snap.act.closeDone()
 		}

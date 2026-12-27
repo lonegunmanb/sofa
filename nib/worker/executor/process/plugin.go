@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
@@ -28,13 +29,15 @@ import (
 )
 
 // ProtocolVersion is the executor plugin protocol version spoken by this host.
-const ProtocolVersion uint32 = 1
+const ProtocolVersion uint32 = 2
 
 const (
 	controlRPCTimeout   = 2 * time.Second
 	forceKillReapPeriod = 2 * time.Second
 	pauseRetryInitial   = 10 * time.Millisecond
 	pauseRetryMax       = 250 * time.Millisecond
+	connectBackoffBase  = 25 * time.Millisecond
+	connectBackoffMax   = 200 * time.Millisecond
 )
 
 var inheritedEnvAllowlist = []string{
@@ -57,24 +60,25 @@ type handshakeResult struct {
 }
 
 type pluginInstance struct {
-	cfg             PluginConfig
-	opts            pluginOptions
-	pluginName      string
-	pluginVersion   string
-	executors       []string
-	pctx            context.Context
-	pcancel         context.CancelFunc
-	cmd             *exec.Cmd
-	conn            *grpc.ClientConn
-	client          nibexecutorv1.ExecutorPluginClient
-	endpoint        *allocatedEndpoint
-	done            chan struct{}
-	exited          atomic.Bool
-	mu              sync.Mutex
-	waitErr         error
-	cleanupOnce     sync.Once
-	onDead          func(*pluginInstance)
-	shutdownTimeout time.Duration
+	cfg                       PluginConfig
+	opts                      pluginOptions
+	pluginName                string
+	pluginVersion             string
+	negotiatedProtocolVersion uint32
+	executors                 []string
+	pctx                      context.Context
+	pcancel                   context.CancelFunc
+	cmd                       *exec.Cmd
+	conn                      *grpc.ClientConn
+	client                    nibexecutorv1.ExecutorPluginClient
+	endpoint                  *allocatedEndpoint
+	done                      chan struct{}
+	exited                    atomic.Bool
+	mu                        sync.Mutex
+	waitErr                   error
+	cleanupOnce               sync.Once
+	onDead                    func(*pluginInstance)
+	shutdownTimeout           time.Duration
 }
 
 func startPlugin(startCtx context.Context, cfg PluginConfig, opts pluginOptions) (*pluginInstance, error) {
@@ -164,6 +168,14 @@ func dialPlugin(network, address string) (*grpc.ClientConn, error) {
 		"passthrough:///nib-executor",
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithContextDialer(dialer),
+		grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff: backoff.Config{
+				BaseDelay:  connectBackoffBase,
+				Multiplier: 1.6,
+				Jitter:     0.2,
+				MaxDelay:   connectBackoffMax,
+			},
+		}),
 		grpc.WithChainUnaryInterceptor(
 			grpccontrol.UnaryClientInterceptor(),
 			grpcutf8.UnaryClientInterceptor(),
@@ -242,10 +254,27 @@ func (p *pluginInstance) handshake(ctx context.Context, timeout time.Duration) (
 	}
 	hsCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	resp, err := p.handshakeOnce(hsCtx, ProtocolVersion)
+	if err != nil && status.Code(err) == codes.FailedPrecondition && hsCtx.Err() == nil {
+		resp, err = p.handshakeOnce(hsCtx, 1)
+	}
+	if err != nil {
+		if hsCtx.Err() != nil {
+			return nil, hsCtx.Err()
+		}
+		if status.Code(err) == codes.DeadlineExceeded {
+			return nil, context.DeadlineExceeded
+		}
+		return nil, p.classifyHandshakeError(err)
+	}
+	return resp, nil
+}
+
+func (p *pluginInstance) handshakeOnce(ctx context.Context, version uint32) (*nibexecutorv1.HandshakeResponse, error) {
 	results := make(chan handshakeResult, 1)
 	go func() {
-		resp, err := p.client.Handshake(hsCtx, &nibexecutorv1.HandshakeRequest{
-			ProtocolVersion: ProtocolVersion,
+		resp, err := p.client.Handshake(ctx, &nibexecutorv1.HandshakeRequest{
+			ProtocolVersion: version,
 			HostName:        p.opts.hostName,
 			HostVersion:     p.opts.hostVersion,
 		}, grpc.WaitForReady(true))
@@ -253,17 +282,11 @@ func (p *pluginInstance) handshake(ctx context.Context, timeout time.Duration) (
 	}()
 	select {
 	case result := <-results:
-		if result.err == nil {
-			return result.response, nil
-		}
-		if hsCtx.Err() != nil {
-			return nil, hsCtx.Err()
-		}
-		return nil, p.classifyHandshakeError(result.err)
+		return result.response, result.err
 	case <-p.done:
 		return nil, p.exitError()
-	case <-hsCtx.Done():
-		return nil, hsCtx.Err()
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 
@@ -305,8 +328,8 @@ func (p *pluginInstance) applyHandshake(resp *nibexecutorv1.HandshakeResponse) e
 	if resp == nil {
 		return errors.New("empty handshake response")
 	}
-	if resp.ProtocolVersion != ProtocolVersion {
-		return fmt.Errorf("unsupported protocol version %d (want %d)", resp.ProtocolVersion, ProtocolVersion)
+	if resp.ProtocolVersion != 1 && resp.ProtocolVersion != 2 {
+		return fmt.Errorf("unsupported protocol version %d (want 1 or 2)", resp.ProtocolVersion)
 	}
 	executors := normalizeExecutors(resp.SupportedExecutors)
 	if len(executors) == 0 {
@@ -314,6 +337,7 @@ func (p *pluginInstance) applyHandshake(resp *nibexecutorv1.HandshakeResponse) e
 	}
 	p.pluginName = strings.TrimSpace(resp.PluginName)
 	p.pluginVersion = strings.TrimSpace(resp.PluginVersion)
+	p.negotiatedProtocolVersion = resp.ProtocolVersion
 	p.executors = executors
 	return nil
 }
@@ -446,6 +470,60 @@ func (p *pluginInstance) Execute(ctx context.Context, task executor.AssignedTask
 		pause = rt.PauseRequested()
 	}
 	return p.collectExecution(ctx, task, stream, cancelStream, pause)
+}
+
+// Interact forwards one side-channel interaction over the v2 streaming RPC.
+// A plugin that negotiated protocol v1 cannot dispatch Interact and reports
+// ErrUnsupportedCapability without touching the wire.
+func (p *pluginInstance) Interact(ctx context.Context, req executor.InteractRequest, emit func(executor.InteractEvent) error) error {
+	if p.negotiatedProtocolVersion < 2 || p.client == nil {
+		return executor.ErrUnsupportedCapability
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	streamCtx, cancelStream := context.WithCancel(ctx)
+	defer cancelStream()
+	stream, err := p.client.Interact(streamCtx, &nibexecutorv1.InteractRequest{
+		TaskId:        req.TaskID,
+		LeaseId:       req.LeaseID,
+		InteractionId: req.InteractionID,
+		Channel:       req.Channel,
+		Method:        req.Method,
+		PayloadJson:   req.PayloadJSON,
+	})
+	if err != nil {
+		return p.mapInteractError(err)
+	}
+	for {
+		event, recvErr := stream.Recv()
+		if recvErr != nil {
+			if errors.Is(recvErr, io.EOF) {
+				return nil
+			}
+			return p.mapInteractError(recvErr)
+		}
+		if emit == nil {
+			continue
+		}
+		if emitErr := emit(executor.InteractEvent{
+			InteractionID: event.GetInteractionId(),
+			EventType:     event.GetEventType(),
+			PayloadJSON:   append([]byte(nil), event.GetPayloadJson()...),
+			Terminal:      event.GetTerminal(),
+			ErrorCode:     event.GetErrorCode(),
+			ErrorMessage:  event.GetErrorMessage(),
+		}); emitErr != nil {
+			return emitErr
+		}
+	}
+}
+
+func (p *pluginInstance) mapInteractError(err error) error {
+	if status.Code(err) == codes.Unimplemented {
+		return executor.ErrUnsupportedCapability
+	}
+	return fmt.Errorf("process executor: interact %q: %w", p.name(), err)
 }
 
 type executeEventResult struct {

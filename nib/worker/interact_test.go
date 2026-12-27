@@ -33,21 +33,9 @@ const (
 	interactSecretRef = "TEST_INTERACT_CANARY"
 )
 
-// Bind these two types to executor.InteractRequest and executor.InteractEvent
-// when the optional SPI lands. Keeping the adapter here preserves the frozen build.
-type interactFixtureRequest struct {
-	TaskID, LeaseID, InteractionID, Channel, Method string
-	PayloadJSON                                     json.RawMessage
-}
+type interactFixtureRequest = executor.InteractRequest
 
-type interactFixtureEvent struct {
-	InteractionID string          `json:"interaction_id"`
-	EventType     string          `json:"event_type"`
-	PayloadJSON   json.RawMessage `json:"payload"`
-	Terminal      bool            `json:"terminal"`
-	ErrorCode     string          `json:"error_code"`
-	ErrorMessage  string          `json:"error_message"`
-}
+type interactFixtureEvent = executor.InteractEvent
 
 type interactScript func(context.Context, interactFixtureRequest, func(interactFixtureEvent) error) error
 
@@ -180,15 +168,9 @@ func interactClosed(ch <-chan struct{}) bool {
 	}
 }
 
-func pendingInteractRoute(t *testing.T, f *interactWorkerFixture, rec *httptest.ResponseRecorder, requirement string) {
+func pendingInteractRoute(t *testing.T, f *interactWorkerFixture, _ *httptest.ResponseRecorder, requirement string) {
 	t.Helper()
-	if !f.mux.Match(chi.NewRouteContext(), http.MethodPost, interactPath) {
-		require.Equal(t, http.StatusNotFound, rec.Code)
-		if f.exec != nil {
-			require.Zero(t, f.exec.calls.Load(), "the absent route cannot invoke the executor")
-		}
-		t.Skip("PENDING_IMPL: " + requirement)
-	}
+	require.True(t, f.mux.Match(chi.NewRouteContext(), http.MethodPost, interactPath), requirement)
 }
 
 func requireInteractMediaType(t *testing.T, h http.Header, want string) {
@@ -322,11 +304,9 @@ func (f *interactWorkerFixture) postAsync(t *testing.T, path string, body any) <
 	return result
 }
 
-func checkInteractRoute(t *testing.T, f *interactWorkerFixture, req map[string]any, requirement string) {
+func checkInteractRoute(t *testing.T, f *interactWorkerFixture, _ map[string]any, requirement string) {
 	t.Helper()
-	if !f.mux.Match(chi.NewRouteContext(), http.MethodPost, interactPath) {
-		pendingInteractRoute(t, f, postJSON(t, f.mux, interactPath, req), requirement)
-	}
+	require.True(t, f.mux.Match(chi.NewRouteContext(), http.MethodPost, interactPath), requirement)
 }
 
 func interactFrame(req interactFixtureRequest, event string, payload json.RawMessage, terminal bool) interactFixtureEvent {
@@ -441,8 +421,7 @@ func resetHeldAsks(t *testing.T, f *interactWorkerFixture, resets chan<- interac
 	}
 }
 
-// Replace with executor.ErrUnsupportedCapability when the optional SPI lands.
-var errInteractFixtureUnsupported = errors.New("nib worker: executor does not support capability")
+var errInteractFixtureUnsupported = executor.ErrUnsupportedCapability
 
 func TestInteractTaskErrorBeforeHeaders(t *testing.T) {
 	cases := []struct {
@@ -708,6 +687,190 @@ func assertInteractRedactionDeltas(t *testing.T, frames []interactFixtureEvent, 
 	require.Equal(t, "lead "+redact.Placeholder+" end "+interactHeldSuffix, delta.String())
 	require.Equal(t, "safe reasoning", reasoning.String())
 	require.Equal(t, "safe content", content.String())
+}
+
+func TestInteractTaskNestedStreamRedaction(t *testing.T) {
+	const (
+		nestedSecretPrefix = "TEST_INTERACT_"
+		nestedSecretSuffix = "CANARY"
+		nestedSecret       = nestedSecretPrefix + nestedSecretSuffix
+		id                 = "nested-redaction-stream-id"
+	)
+	script := func(_ context.Context, req interactFixtureRequest, emit func(interactFixtureEvent) error) error {
+		frames := []interactFixtureEvent{
+			interactFrame(req, "delta", json.RawMessage(fmt.Sprintf(
+				`{"content":{"text":%q,"sibling":%q,"safe":"unchanged"},"meta":{"note":%q}}`,
+				nestedSecretPrefix, nestedSecret, nestedSecret,
+			)), false),
+			interactFrame(req, "delta", json.RawMessage(fmt.Sprintf(
+				`{"content":{"text":%q,"sibling":%q,"safe":"unchanged"},"meta":{"note":%q}}`,
+				nestedSecretSuffix, "still "+nestedSecret, "still "+nestedSecret,
+			)), false),
+		}
+		for _, frame := range frames {
+			if err := emit(frame); err != nil {
+				return err
+			}
+		}
+		return emit(interactFrame(req, "completed", json.RawMessage(fmt.Sprintf(`{"summary":%q,"ok":true}`, nestedSecret)), true))
+	}
+	f := newInteractWorkerFixture(t, script, func(opts *Options) {
+		opts.SecretResolver = secrets.NewHostResolver(secrets.HostResolverOptions{LookupEnv: func(key string) (string, bool) {
+			if key != interactSecretRef {
+				return "", false
+			}
+			return nestedSecret, true
+		}})
+	})
+	access := f.start(t)
+	require.Equal(t, redact.Placeholder, access.Scrub(nestedSecret), "TEST_INTERACT_CANARY must be configured for redaction")
+	body := f.body("ask", "work", true)
+	body["interaction_id"] = id
+	frames := openInteractStream(t, f, body).remaining(t)
+	require.Len(t, frames, 3, "two nested delta frames and a terminal are expected")
+	assertNestedContentTextRedaction(t, frames[:2], nestedSecret, nestedSecretPrefix, nestedSecretSuffix)
+	requireInteractTerminal(t, frames[2], id, "completed", "")
+	require.JSONEq(t, fmt.Sprintf(`{"summary":%q,"ok":true}`, redact.Placeholder), string(frames[2].PayloadJSON))
+}
+
+func assertNestedContentTextRedaction(
+	t *testing.T,
+	frames []interactFixtureEvent,
+	secret, prefix, suffix string,
+) {
+	t.Helper()
+	var joined strings.Builder
+	for index, frame := range frames {
+		require.True(t, json.Valid(frame.PayloadJSON), "frame %d must remain valid JSON: %s", index, frame.PayloadJSON)
+		require.NotContains(t, string(frame.PayloadJSON), secret)
+		var payload struct {
+			Content struct {
+				Text    string `json:"text"`
+				Sibling string `json:"sibling"`
+				Safe    string `json:"safe"`
+			} `json:"content"`
+			Meta struct {
+				Note string `json:"note"`
+			} `json:"meta"`
+		}
+		require.NoError(t, json.Unmarshal(frame.PayloadJSON, &payload))
+		require.NotContains(t, payload.Content.Text, prefix)
+		require.NotContains(t, payload.Content.Text, suffix)
+		require.NotContains(t, payload.Content.Sibling, secret)
+		require.Contains(t, payload.Content.Sibling, redact.Placeholder)
+		require.NotContains(t, payload.Meta.Note, secret)
+		require.Contains(t, payload.Meta.Note, redact.Placeholder)
+		require.Equal(t, "unchanged", payload.Content.Safe)
+		joined.WriteString(payload.Content.Text)
+	}
+	require.NotContains(t, joined.String(), secret)
+	require.Equal(t, redact.Placeholder, joined.String())
+}
+
+func TestInteractTaskNestedArrayStreamPaths(t *testing.T) {
+	split := len(interactHeldSuffix)
+	firstHalf, secondHalf := interactCanary[:split], interactCanary[split:]
+	script := func(_ context.Context, req interactFixtureRequest, emit func(interactFixtureEvent) error) error {
+		frames := []interactFixtureEvent{
+			interactFrame(req, "delta", json.RawMessage(fmt.Sprintf(
+				`{"choices":[{"delta":{"content":%q}},{"delta":{"content":%q}}]}`,
+				"lead "+firstHalf, "other "+interactCanary,
+			)), false),
+			interactFrame(req, "delta", json.RawMessage(fmt.Sprintf(
+				`{"choices":[{"delta":{"content":%q}},{"delta":{"content":"done"}}]}`,
+				secondHalf,
+			)), false),
+		}
+		for _, frame := range frames {
+			if err := emit(frame); err != nil {
+				return err
+			}
+		}
+		return emit(interactFrame(req, "completed", json.RawMessage(`{"ok":true}`), true))
+	}
+	f := newInteractWorkerFixture(t, script, nil)
+	f.start(t)
+	body := f.body("ask", "work", true)
+	const id = "nested-array-redaction-id"
+	body["interaction_id"] = id
+	frames := openInteractStream(t, f, body).remaining(t)
+	require.GreaterOrEqual(t, len(frames), 3)
+	nonTerminal := frames[:len(frames)-1]
+	var choiceZero, choiceOne strings.Builder
+	for _, frame := range nonTerminal {
+		require.Equal(t, "delta", frame.EventType)
+		require.False(t, frame.Terminal)
+		require.True(t, json.Valid(frame.PayloadJSON), "nested array frame must remain valid JSON: %s", frame.PayloadJSON)
+		var payload struct {
+			Choices []*struct {
+				Delta struct {
+					Content string `json:"content"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		require.NoError(t, json.Unmarshal(frame.PayloadJSON, &payload))
+		if len(payload.Choices) > 0 && payload.Choices[0] != nil {
+			choiceZero.WriteString(payload.Choices[0].Delta.Content)
+		}
+		if len(payload.Choices) > 1 && payload.Choices[1] != nil {
+			choiceOne.WriteString(payload.Choices[1].Delta.Content)
+		}
+	}
+	var first struct {
+		Choices []struct {
+			Delta struct {
+				Content string `json:"content"`
+			} `json:"delta"`
+		} `json:"choices"`
+	}
+	require.NoError(t, json.Unmarshal(nonTerminal[0].PayloadJSON, &first))
+	require.Len(t, first.Choices, 2)
+	require.Equal(t, "lead ", first.Choices[0].Delta.Content)
+	require.Equal(t, "other "+redact.Placeholder, first.Choices[1].Delta.Content)
+	require.NotContains(t, choiceZero.String(), interactCanary)
+	require.Equal(t, "lead "+redact.Placeholder, choiceZero.String())
+	require.NotContains(t, choiceOne.String(), interactCanary)
+	require.Equal(t, "other "+redact.Placeholder+"done", choiceOne.String())
+	requireInteractTerminal(t, frames[len(frames)-1], id, "completed", "")
+}
+
+func TestInteractTaskNestedTailFlush(t *testing.T) {
+	script := func(_ context.Context, req interactFixtureRequest, emit func(interactFixtureEvent) error) error {
+		payload := json.RawMessage(fmt.Sprintf(
+			`{"choices":[{"delta":{"content":%q}}]}`,
+			"prefix "+interactHeldSuffix,
+		))
+		if err := emit(interactFrame(req, "delta", payload, false)); err != nil {
+			return err
+		}
+		return emit(interactFrame(req, "completed", json.RawMessage(`{"ok":true}`), true))
+	}
+	f := newInteractWorkerFixture(t, script, nil)
+	f.start(t)
+	body := f.body("ask", "work", true)
+	const id = "nested-tail-flush-id"
+	body["interaction_id"] = id
+	frames := openInteractStream(t, f, body).remaining(t)
+	require.Len(t, frames, 3, "the held nested tail must flush before the sole terminal")
+	require.True(t, json.Valid(frames[0].PayloadJSON))
+	require.True(t, json.Valid(frames[1].PayloadJSON))
+	var first, tail struct {
+		Choices []struct {
+			Delta struct {
+				Content string `json:"content"`
+			} `json:"delta"`
+		} `json:"choices"`
+	}
+	require.NoError(t, json.Unmarshal(frames[0].PayloadJSON, &first))
+	require.NoError(t, json.Unmarshal(frames[1].PayloadJSON, &tail))
+	require.Len(t, first.Choices, 1)
+	require.Len(t, tail.Choices, 1)
+	require.Equal(t, "prefix ", first.Choices[0].Delta.Content)
+	require.Equal(t, interactHeldSuffix, tail.Choices[0].Delta.Content)
+	require.Equal(t, "delta", frames[0].EventType)
+	require.Equal(t, "delta", frames[1].EventType)
+	require.False(t, frames[1].Terminal)
+	requireInteractTerminal(t, frames[2], id, "completed", "")
 }
 
 func TestInteractTaskExitOrdering(t *testing.T) {

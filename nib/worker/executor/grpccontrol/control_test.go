@@ -686,11 +686,6 @@ func TestInteractEventErrorMessageUTF8(t *testing.T) {
 	event.Set(id, protoreflect.ValueOfString("interaction-1"))
 	event.Set(message, protoreflect.ValueOfString("before \xff after 雪"))
 	err := send(event)
-	if !isFreeText(message) && nibexecutorv1.File_nib_executor_v1_executor_proto.Messages().ByName("InteractEvent") == nil {
-		requireInvalidArgument(t, err)
-		require.Empty(t, wire)
-		t.Skip("PENDING_IMPL: InteractEvent field 6 error_message is free text and repairs invalid UTF-8 before gRPC serialization")
-	}
 	require.NoError(t, err)
 	decoded := dynamicpb.NewMessage(md)
 	require.NoError(t, proto.Unmarshal(wire, decoded))

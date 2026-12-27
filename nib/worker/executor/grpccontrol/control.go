@@ -23,6 +23,7 @@ var freeTextFields = map[protoreflect.FullName]map[protoreflect.FieldNumber]bool
 	"nib.executor.v1.CancelResponse":          {2: true},
 	"nib.executor.v1.PauseRequest":            {3: true},
 	"nib.executor.v1.PauseResponse":           {2: true},
+	"nib.executor.v1.InteractEvent":           {6: true},
 	"nib.executor.v1.PauseEvent":              {2: true},
 	"nib.executor.v1.RegisterSessionResponse": {2: true},
 	"nib.executor.v1.Decision":                {2: true},

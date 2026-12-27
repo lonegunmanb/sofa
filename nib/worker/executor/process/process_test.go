@@ -566,10 +566,6 @@ func TestProcessExecutorV2NegotiationAndInteractCompatibility(t *testing.T) {
 			} else {
 				require.Error(t, err)
 			}
-			if ProtocolVersion == 1 && !reflect.ValueOf(&pluginInstance{}).MethodByName("Interact").IsValid() {
-				require.Equal(t, []uint32{1}, versions)
-				t.Skip("PENDING_IMPL: send protocol 2 first, retry protocol 1 exactly once only on FailedPrecondition, reject versions 0 and 3, and short-circuit v1 Interact")
-			}
 			require.Equal(t, tc.versions, versions)
 			if tc.routed {
 				frames, err := callPluginInteract(t, impl, pluginInteractInput())
@@ -609,7 +605,7 @@ func readHelperRPCs(t *testing.T, file string) ([]uint32, []helperInteractReques
 	t.Helper()
 	f, err := os.Open(file)
 	require.NoError(t, err)
-	defer f.Close()
+	defer func() { require.NoError(t, f.Close()) }()
 	decoder := json.NewDecoder(f)
 	var versions []uint32
 	var dispatches []helperInteractRequest
@@ -642,23 +638,6 @@ func verifyPluginInteractStream(t *testing.T, mode string) {
 		{req.InteractionID, "delta", []byte(`{"text":"chunk α"}`), false},
 		{req.InteractionID, "completed", []byte(`{"count":1}`), true},
 	}
-	if !reflect.ValueOf(impl).MethodByName("Interact").IsValid() && ProtocolVersion == 1 {
-		versions, dispatches := readHelperRPCs(t, log)
-		require.Equal(t, []uint32{1}, versions)
-		require.Empty(t, dispatches)
-		frames, err := callRawHelperInteract(t, impl, req)
-		if mode == "stream" {
-			require.NoError(t, err)
-			require.Equal(t, want, frames)
-		} else {
-			require.Equal(t, codes.Unimplemented, status.Code(err))
-			require.Empty(t, frames)
-		}
-		versions, dispatches = readHelperRPCs(t, log)
-		require.Equal(t, []uint32{1, 2}, versions)
-		require.Equal(t, []helperInteractRequest{req}, dispatches)
-		t.Skip("PENDING_IMPL: negotiate v2 and forward ordered Interact frames or return ErrUnsupportedCapability for an explicit Unimplemented reply")
-	}
 	frames, err := callPluginInteract(t, impl, req)
 	versions, dispatches := readHelperRPCs(t, log)
 	require.Equal(t, []uint32{2}, versions)
@@ -666,10 +645,24 @@ func verifyPluginInteractStream(t *testing.T, mode string) {
 	if mode == "unimplemented" {
 		require.Empty(t, frames)
 		require.ErrorIs(t, err, unsupportedInteractReference(t))
+		verifyRawHelperInteract(t, impl, req, mode, want)
 		return
 	}
 	require.NoError(t, err)
 	require.Equal(t, want, frames)
+	verifyRawHelperInteract(t, impl, req, mode, want)
+}
+
+func verifyRawHelperInteract(t *testing.T, impl *pluginInstance, req helperInteractRequest, mode string, want []helperInteractEvent) {
+	t.Helper()
+	frames, err := callRawHelperInteract(t, impl, req)
+	if mode == "stream" {
+		require.NoError(t, err)
+		require.Equal(t, want, frames)
+		return
+	}
+	require.Equal(t, codes.Unimplemented, status.Code(err))
+	require.Empty(t, frames)
 }
 
 func callRawHelperInteract(t *testing.T, impl *pluginInstance, req helperInteractRequest) ([]helperInteractEvent, error) {
@@ -692,7 +685,7 @@ func callRawHelperInteract(t *testing.T, impl *pluginInstance, req helperInterac
 	for {
 		frame := helperInteractMessage(true)
 		if err := stream.RecvMsg(frame); err != nil {
-			if err == io.EOF {
+			if errors.Is(err, io.EOF) {
 				return frames, nil
 			}
 			return frames, err
@@ -738,12 +731,10 @@ func interactPayload(value reflect.Value) reflect.Value {
 	return value.FieldByName("Payload")
 }
 
-// Replace this reference with executor.ErrUnsupportedCapability when the SPI lands.
-// Independent calls must share error identity, not merely return identical text.
 func unsupportedInteractReference(t *testing.T) error {
 	t.Helper()
 	events, err := callPluginInteract(t, &pluginInstance{}, pluginInteractInput())
 	require.Empty(t, events)
-	require.EqualError(t, err, "nib worker: executor does not support capability")
-	return err
+	require.ErrorIs(t, err, executor.ErrUnsupportedCapability)
+	return executor.ErrUnsupportedCapability
 }
