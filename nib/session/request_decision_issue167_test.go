@@ -86,7 +86,7 @@ func TestIssue167_RequestDecisionPrefill_Adversarial(t *testing.T) {
 		{name: "null entry", args: field + `[null]`, wantIssue: "requested_writable_paths"},
 		{name: "invalid entry invalidates whole request", args: field + `["docs/","/outside"]`, wantIssue: "not absolute"},
 		{name: "traversal rejected in negotiation", negotiation: true, args: field + `["docs/../other"]`, wantIssue: "traversal"},
-		{name: "control directory", args: field + `["nested/.Sofa/state"]`, wantIssue: "control paths"},
+		{name: "control directory", args: field + `["nested/.NIB/state"]`, wantIssue: "control paths"},
 		{name: "control character", args: field + `["docs/\u0000draft"]`, wantIssue: "control characters"},
 		{name: "agent cannot self grant", args: `,"granted_writable_paths":["docs/"]`, wantIssue: "granted_writable_paths"},
 	}

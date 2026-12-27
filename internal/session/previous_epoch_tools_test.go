@@ -214,9 +214,6 @@ func TestPreviousEpoch280bReferenceParity(t *testing.T) {
 		require.Len(t, specs, 4)
 		require.Len(t, handlers, 4)
 		owner := reflect.TypeFor[session.PreviousEpochReference]().PkgPath()
-		if owner == "github.com/lonegunmanb/sofa/nib/session" {
-			t.Skip("PENDING_IMPL: previous-epoch reference is defined by the sofa session package")
-		}
 		assert.Equal(t, "github.com/lonegunmanb/sofa/internal/session", owner)
 	})
 }

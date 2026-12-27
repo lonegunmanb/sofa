@@ -1023,8 +1023,9 @@ func TestPolicyExemptPhaseDefaultsExemptReadCap(t *testing.T) {
 			setup: func(t *testing.T) *GateController {
 				t.Helper()
 				setup, err := prepareGenericPhase(GenericPhaseConfig{
-					SessionRole: "reviewer",
-					Policy:      testReadOnlyPolicy("reviewer"),
+					SessionRole:          "reviewer",
+					Policy:               testReadOnlyPolicy("reviewer"),
+					ReadOnlyBudgetExempt: true,
 				}, &sessionHolder{})
 				require.NoError(t, err)
 				require.NotNil(t, setup.sessionCfg.PostToolUseContextHook)
@@ -1036,8 +1037,9 @@ func TestPolicyExemptPhaseDefaultsExemptReadCap(t *testing.T) {
 			setup: func(t *testing.T) *GateController {
 				t.Helper()
 				setup, err := prepareGenericPhase(GenericPhaseConfig{
-					SessionRole: "auditor",
-					Policy:      SessionPolicy{ReadBudgetExemptRoles: []string{"auditor"}},
+					SessionRole:          "auditor",
+					Policy:               SessionPolicy{ReadBudgetExemptRoles: []string{"auditor"}},
+					ReadOnlyBudgetExempt: true,
 				}, &sessionHolder{})
 				require.NoError(t, err)
 				require.NotNil(t, setup.sessionCfg.PostToolUseContextHook)
@@ -1245,13 +1247,14 @@ func TestGateController_PendingAdvisoryConsumedOnEarlyPreToolReturns(t *testing.
 func TestGateController_AnonymousReadDedup(t *testing.T) {
 	ctx := context.Background()
 	cases := []struct {
-		name   string
-		role   string
-		mode   string
-		policy SessionPolicy
+		name                 string
+		role                 string
+		mode                 string
+		policy               SessionPolicy
+		readOnlyBudgetExempt bool
 	}{
 		{name: "writable"},
-		{name: "read-only-role-exempt", role: "reviewer", policy: testReadOnlyPolicy("reviewer")},
+		{name: "read-only-role-exempt", role: "reviewer", policy: testReadOnlyPolicy("reviewer"), readOnlyBudgetExempt: true},
 		{name: "read-only-permission-exempt", mode: "read_only"},
 	}
 	for _, tc := range cases {
@@ -1260,6 +1263,7 @@ func TestGateController_AnonymousReadDedup(t *testing.T) {
 				SessionRole:             tc.role,
 				PermissionMode:          tc.mode,
 				Policy:                  tc.policy,
+				ReadOnlyBudgetExempt:    tc.readOnlyBudgetExempt,
 				ReadOnlyCallCap:         10,
 				SupportsPostToolContext: true,
 			})
@@ -2214,7 +2218,10 @@ func TestGateController_DualChannelSingleChargeAndEscalationRollback(t *testing.
 	t.Run("permission escalation rolls back once", func(t *testing.T) {
 		quota, err := NewQuotaTracker(map[string]int{"Read": 3})
 		require.NoError(t, err)
-		gates := newSlice238Gate(GateControllerConfig{SessionRole: "qc", Policy: testReadOnlyPolicy("qc"), Quota: quota, BuiltinTools: tools})
+		gates := newSlice238Gate(GateControllerConfig{
+			SessionRole: "qc", Policy: testReadOnlyPolicy("qc"), ReadOnlyCheckpointRole: true,
+			Quota: quota, BuiltinTools: tools,
+		})
 		first, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
 			ToolCallID:    "dual-1",
 			ToolName:      "Read",
@@ -2269,9 +2276,10 @@ func runAnonymousEscalationCase(t *testing.T, hookID, permissionID string, limit
 	quota, err := NewQuotaTracker(map[string]int{"file_tool": limit})
 	require.NoError(t, err)
 	gates := newSlice238Gate(GateControllerConfig{
-		SessionRole: "qc",
-		Policy:      testReadOnlyPolicy("qc"),
-		Quota:       quota,
+		SessionRole:            "qc",
+		Policy:                 testReadOnlyPolicy("qc"),
+		ReadOnlyCheckpointRole: true,
+		Quota:                  quota,
 		BuiltinTools: []runtime.BuiltinToolSpec{
 			{Name: "file_tool", Category: runtime.ToolCategoryRead, PathArgKeys: []string{"path"}},
 		},
@@ -2306,9 +2314,10 @@ func TestGateController_AnonymousPermissionEscalationAmbiguityFailsClosed(t *tes
 	quota, err := NewQuotaTracker(map[string]int{"file_tool": 3})
 	require.NoError(t, err)
 	gates := newSlice238Gate(GateControllerConfig{
-		SessionRole: "qc",
-		Policy:      testReadOnlyPolicy("qc"),
-		Quota:       quota,
+		SessionRole:            "qc",
+		Policy:                 testReadOnlyPolicy("qc"),
+		ReadOnlyCheckpointRole: true,
+		Quota:                  quota,
 		BuiltinTools: []runtime.BuiltinToolSpec{
 			{Name: "file_tool", Category: runtime.ToolCategoryRead, PathArgKeys: []string{"path"}},
 		},

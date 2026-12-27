@@ -7,10 +7,10 @@ import (
 	"strings"
 
 	daprclient "github.com/dapr/go-sdk/client"
+	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/checkpoint"
-	"github.com/lonegunmanb/sofa/nib/session"
 )
 
 const (

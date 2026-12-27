@@ -67,6 +67,23 @@ func SofaQCHandoffPolicy() nibsession.HandoffPolicy {
 	}
 }
 
+// SofaQCExemptProtocolTools returns the sofa QC and arbitrator protocol tool names exempt from
+// the read-only exploration budget.
+func SofaQCExemptProtocolTools() []string {
+	return []string{
+		ToolSofaQCOpenIssues,
+		ToolSofaQCListIssues,
+		ToolSofaQCUpdateIssueHint,
+		ToolSofaQCResolveIssues,
+		ToolSofaQCSubmitVerdict,
+		ToolSofaQCHandoff,
+		ToolSofaQCRespondReview,
+		ToolSofaQCResolveDisputes,
+		ToolSofaQCReportIssue,
+		ArbitratorOpinionToolName,
+	}
+}
+
 // SofaWorkNegotiationPolicy returns the sofa Work negotiation locked-phase policy.
 func SofaWorkNegotiationPolicy() *nibsession.LockedPhasePolicy {
 	return &nibsession.LockedPhasePolicy{

@@ -96,6 +96,8 @@ func RunArbitratorPhase(ctx context.Context, cfg ArbitratorSessionConfig) (Arbit
 		SessionCloseTimeout:    cfg.SessionCloseTimeout,
 		Policy:                 sofaArbitratorSessionPolicy(),
 		ReadOnlyCheckpointRole: true,
+		ReadOnlyBudgetExempt:   true,
+		ExemptProtocolTools:    []string{ArbitratorOpinionToolName},
 		InterjectionPolicy:     nibsession.InterjectionPolicy{SuppressWaitForConfirmation: true},
 		SuppressHumanBoardGate: true,
 		ReadOnly:               true,

@@ -79,9 +79,10 @@ func TestTurnGateRegression_92ToolDriftAndSubagentLeak(t *testing.T) {
 
 	t.Run("drift_denied_in_read_only", func(t *testing.T) {
 		gate := newTurnGateRegressionController(t, GateControllerConfig{
-			SessionRole:      "qc",
-			Policy:           testReadOnlyPolicy("qc"),
-			ReadOnlyExecMode: turngatedomain.ReadOnlyExecDeny,
+			SessionRole:            "qc",
+			Policy:                 testReadOnlyPolicy("qc"),
+			ReadOnlyCheckpointRole: true,
+			ReadOnlyExecMode:       turngatedomain.ReadOnlyExecDeny,
 		})
 		unknown, err := gate.PreToolUse(ctx, runtime.PreToolUseInput{
 			ToolCallID: "drift-unknown", ToolName: "mystery_probe",
@@ -244,10 +245,11 @@ func TestTurnGateRegression_94DualObserverOrderAndReadOnlyPoisoning(t *testing.T
 	quota, err := NewQuotaTracker(map[string]int{"read_probe": 3})
 	require.NoError(t, err)
 	gate := newTurnGateRegressionController(t, GateControllerConfig{
-		SessionRole:      "qc",
-		Policy:           testReadOnlyPolicy("qc"),
-		Quota:            quota,
-		ReadOnlyExecMode: turngatedomain.ReadOnlyExecDeny,
+		SessionRole:            "qc",
+		Policy:                 testReadOnlyPolicy("qc"),
+		ReadOnlyCheckpointRole: true,
+		Quota:                  quota,
+		ReadOnlyExecMode:       turngatedomain.ReadOnlyExecDeny,
 	})
 	remainingAfter := func(t *testing.T, want int) {
 		t.Helper()
@@ -327,9 +329,10 @@ func TestTurnGateRegression_94DeniedCallLifecycleScopedToTurn(t *testing.T) {
 	newGate := func(t *testing.T) *GateController {
 		t.Helper()
 		return newTurnGateRegressionController(t, GateControllerConfig{
-			SessionRole:      "qc",
-			Policy:           testReadOnlyPolicy("qc"),
-			ReadOnlyExecMode: turngatedomain.ReadOnlyExecDeny,
+			SessionRole:            "qc",
+			Policy:                 testReadOnlyPolicy("qc"),
+			ReadOnlyCheckpointRole: true,
+			ReadOnlyExecMode:       turngatedomain.ReadOnlyExecDeny,
 		})
 	}
 	denyWrite := func(t *testing.T, gate *GateController, callID string) {

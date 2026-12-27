@@ -24,11 +24,6 @@ var PathWithinWritablePaths = nibsession.PathWithinWritablePaths
 const MaxWritablePathGrants = nibsession.MaxWritablePathGrants
 const MaxWritablePathEntryBytes = nibsession.MaxWritablePathEntryBytes
 
-var ValidateWritablePathGrant = nibsession.ValidateWritablePathGrant
 var ComputeEffectiveWritablePaths = nibsession.ComputeEffectiveWritablePaths
 
-type PathScopeRoots = nibsession.PathScopeRoots
-
-var ResolveQCPathScope = nibsession.ResolvePathScope
-var CanonicalQCPath = nibsession.CanonicalPath
 var WrapCustomTerminateHandler = nibsession.WrapCustomTerminateHandler

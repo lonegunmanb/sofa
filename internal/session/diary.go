@@ -7,7 +7,10 @@ package session
 // removed once the import rewrite lands.
 
 import (
+	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	nibsession "github.com/lonegunmanb/sofa/nib/session"
 )
@@ -27,9 +30,12 @@ const DecisionCategorySchemaAPI = nibsession.DecisionCategorySchemaAPI
 const DecisionCategorySecurity = nibsession.DecisionCategorySecurity
 const DecisionQuestionIDPattern = nibsession.DecisionQuestionIDPattern
 const DecisionTagPattern = nibsession.DecisionTagPattern
-const InterjectionTargetBoth = nibsession.InterjectionTargetBoth
-const InterjectionTargetQC = "qc"
-const InterjectionTargetWorker = nibsession.InterjectionTargetWorker
+// Interjection target roles select which session of a node consumes an operator message.
+const (
+	InterjectionTargetWorker = "worker"
+	InterjectionTargetQC     = "qc"
+	InterjectionTargetBoth   = "both"
+)
 const MaxDecisionAnswerTextBytes = nibsession.MaxDecisionAnswerTextBytes
 const MaxDecisionContextBytes = nibsession.MaxDecisionContextBytes
 const MaxDecisionOptionBytes = nibsession.MaxDecisionOptionBytes
@@ -59,8 +65,8 @@ type NoopControlHooks = nibsession.NoopControlHooks
 type TimelineCheckpoint = nibsession.TimelineCheckpoint
 
 var DecisionModelCategories = nibsession.DecisionModelCategories
-var ErrInvalidInterjectionTarget = nibsession.ErrInvalidInterjectionTarget
-var FilterConversationForRole = nibsession.FilterConversationForRole
+// ErrInvalidInterjectionTarget reports an unsupported interjection target role.
+var ErrInvalidInterjectionTarget = errors.New("invalid interjection target role")
 var FormatDiarySummary = nibsession.FormatDiarySummary
 var FormatInterjectionForLLM = nibsession.FormatInterjectionForLLM
 var FormatInterleavedTimeline = nibsession.FormatInterleavedTimeline
@@ -68,25 +74,30 @@ var FormatSidecarQuestionForLLM = nibsession.FormatSidecarQuestionForLLM
 var NormalizeDecisionTags = nibsession.NormalizeDecisionTags
 var SanitizeClientName = nibsession.SanitizeClientName
 
-// NormalizeInterjectionTarget restricts generic role targets to the sofa session roles.
+// NormalizeInterjectionTarget canonicalizes an interjection target role. An empty value means the
+// primary worker role, because that is the historical behaviour for operators.
 func NormalizeInterjectionTarget(raw string) (string, error) {
-	target, err := nibsession.NormalizeInterjectionTarget(raw)
-	if err == nil {
-		switch target {
-		case InterjectionTargetWorker, InterjectionTargetQC, InterjectionTargetBoth:
-			return target, nil
-		}
+	target := strings.ToLower(strings.TrimSpace(raw))
+	if target == "" {
+		return InterjectionTargetWorker, nil
+	}
+	switch target {
+	case InterjectionTargetWorker, InterjectionTargetQC, InterjectionTargetBoth:
+		return target, nil
 	}
 	return "", fmt.Errorf("%w: %q (want worker, qc, or both)", ErrInvalidInterjectionTarget, raw)
 }
 
 // InterjectionDeliveryRoles reports the sofa roles reached by target; "both" reaches worker and qc.
-var InterjectionDeliveryRoles = func(target string) []string {
+func InterjectionDeliveryRoles(target string) []string {
 	normalized, err := NormalizeInterjectionTarget(target)
 	if err != nil {
 		normalized = InterjectionTargetWorker
 	}
-	return nibsession.InterjectionDeliveryRoles(normalized, InterjectionTargetQC)
+	if normalized == InterjectionTargetBoth {
+		return []string{InterjectionTargetWorker, InterjectionTargetQC}
+	}
+	return []string{normalized}
 }
 
 // InterjectionTargetIncludesRole reports whether target delivers to role.
@@ -104,9 +115,28 @@ func InterjectionTargetIncludesRole(target, role string) bool {
 
 // InterjectionTargetsFullyDelivered reports whether delivered covers every role the target reaches.
 func InterjectionTargetsFullyDelivered(target string, delivered []string) bool {
-	normalized, err := NormalizeInterjectionTarget(target)
-	if err != nil {
-		normalized = InterjectionTargetWorker
+	for _, role := range InterjectionDeliveryRoles(target) {
+		if !slices.Contains(delivered, role) {
+			return false
+		}
 	}
-	return nibsession.InterjectionTargetsFullyDelivered(normalized, delivered, InterjectionTargetQC)
+	return true
+}
+
+// FilterConversationForRole drops human messages that were addressed to another session role. The
+// roles consume the same timeline, so each session must only see the guidance meant for it.
+func FilterConversationForRole(entries []ConversationEntry, role string) []ConversationEntry {
+	if len(entries) == 0 {
+		return entries
+	}
+	filtered := make([]ConversationEntry, 0, len(entries))
+	for _, entry := range entries {
+		// An entry written before target routing existed has no target, and the default target has
+		// always been the Worker session, so it stays hidden from the review session.
+		if entry.Kind == ConversationKindHumanMessage && !InterjectionTargetIncludesRole(entry.Target, role) {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered
 }

@@ -90,6 +90,13 @@ type GateControllerConfig struct {
 	LockedPhasePolicy *LockedPhasePolicy
 	// ReadOnlyCheckpointRole marks this session as a read-only checkpoint role.
 	ReadOnlyCheckpointRole bool
+	// ReadOnlyBudgetExempt exempts this session from the read-only exploration budget.
+	ReadOnlyBudgetExempt bool
+	// ExemptProtocolTools lists explicit protocol tool names that never consume the read budget.
+	ExemptProtocolTools []string
+	// ForbiddenControlDirs lists workspace-relative control directories rejected by decision
+	// writable-path grants. Empty falls back to .git and .nib.
+	ForbiddenControlDirs []string
 	// NoChangeGuidanceNote is appended to no-change checkpoint watchdog guidance when non-empty.
 	NoChangeGuidanceNote string
 	// SessionRole identifies the session phase role (for example "worker" or "reviewer").
@@ -174,6 +181,9 @@ type GateController struct {
 	pauseRequested                 func() bool
 	sessionRole                    string
 	permissionMode                 string
+	readOnlyBudgetExempt           bool
+	exemptProtocolTools            map[string]struct{}
+	forbiddenControlDirs           []string
 	noChangeSoftThreshold          int
 	noChangeHardThreshold          int
 	workspaceProbe                 WorkspaceProbe
@@ -293,6 +303,9 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 	hooks, boardHooks, now := resolveGateDefaults(cfg)
 	initialNow := now()
 	policy := cfg.Policy.Resolve()
+	if len(cfg.ExemptProtocolTools) > 0 {
+		policy.ExemptProtocolTools = append(append([]string(nil), policy.ExemptProtocolTools...), cfg.ExemptProtocolTools...)
+	}
 	handoffPolicy := policy.HandoffFor(cfg.SessionRole)
 	handoffExplicit := handoffPolicyIsExplicit(cfg.HandoffPolicy)
 	if handoffExplicit {
@@ -302,7 +315,7 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 	if lockedPhasePolicy == nil {
 		lockedPhasePolicy = policy.LockedPhasePolicy()
 	}
-	readOnlyCheckpointRole := cfg.ReadOnlyCheckpointRole || policy.IsReadOnlyRole(cfg.SessionRole)
+	readOnlyCheckpointRole, readOnlyBudgetExempt, readOnlySession, readBucket := newGateReadOnlyState(cfg, policy)
 	softThreshold, hardThreshold := resolveNoChangeThresholds(cfg.NoChangeCheckpointSoftThreshold, cfg.NoChangeCheckpointHardThreshold)
 	postCommitSoft, postCommitHard := resolvePostCommitStallThresholds(cfg.PostCommitStallSoftThreshold, cfg.PostCommitStallHardThreshold)
 	controller := &GateController{
@@ -335,19 +348,22 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 		pauseRequested:                 cfg.PauseRequested,
 		sessionRole:                    cfg.SessionRole,
 		permissionMode:                 cfg.PermissionMode,
+		readOnlyBudgetExempt:           readOnlyBudgetExempt,
+		exemptProtocolTools:            normalizeToolSet(policy.ExemptProtocolTools),
+		forbiddenControlDirs:           normalizeForbiddenControlDirs(cfg.ForbiddenControlDirs),
 		maxNonHostToolCalls:            cfg.MaxNonHostToolCalls,
 		noChangeSoftThreshold:          softThreshold,
 		noChangeHardThreshold:          hardThreshold,
 		workspaceProbe:                 cfg.WorkspaceProbe,
-		readBucket:                     NewCappedReadOnlyBucketWithPolicy(cfg.ReadOnlyCallCap, policy, cfg.SessionRole, cfg.PermissionMode),
+		readBucket:                     readBucket,
 		readDedup:                      &SnapshotReadDedup{},
-		governor:                       newGateContextGovernor(cfg.SessionRole, cfg.PermissionMode, policy, handoffPolicy, readOnlyCheckpointRole),
+		governor:                       newGateContextGovernor(handoffPolicy, readOnlySession),
 		factLedger:                     NewExecutionFactLedger(),
 		preemptCh:                      make(chan TurnPreemptReason, 4),
 		turnGate: newTurnGateAdapter(turnGateAdapterConfig{
 			BuiltinTools:     cfg.BuiltinTools,
 			ProtocolVersion:  cfg.ProtocolVersion,
-			ReadOnly:         policy.IsReadBudgetExemptRole(cfg.SessionRole, cfg.PermissionMode) || readOnlyCheckpointRole,
+			ReadOnly:         readOnlySession,
 			ReadOnlyExecMode: cfg.ReadOnlyExecMode,
 			Policy:           policy,
 			FlushHook:        cfg.FlushHook,
@@ -364,6 +380,19 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 		controller.recentDiaries, controller.recentDiarySeq = seedRecentDiaryWindow(cfg.InitialRecentDiaries)
 	}
 	return controller
+}
+
+func newGateReadOnlyState(
+	cfg GateControllerConfig,
+	policy SessionPolicy,
+) (readOnlyCheckpointRole, readOnlyBudgetExempt, readOnlySession bool, readBucket *CappedReadOnlyBucket) {
+	readOnlyCheckpointRole = cfg.ReadOnlyCheckpointRole || policy.IsReadOnlyRole(cfg.SessionRole)
+	readOnlyBudgetExempt = cfg.ReadOnlyBudgetExempt
+	readOnlySession = cfg.ReadOnlyCheckpointRole || IsExemptSession(cfg.PermissionMode, readOnlyBudgetExempt)
+	readBucket = NewCappedReadOnlyBucketWithPolicy(cfg.ReadOnlyCallCap, policy, cfg.SessionRole, cfg.PermissionMode)
+	readBucket.SetExemptSession(readOnlySession)
+	readBucket.SetExemptProtocolTools(policy.ExemptProtocolTools)
+	return readOnlyCheckpointRole, readOnlyBudgetExempt, readOnlySession, readBucket
 }
 
 // SetLockedPhaseActive enables or disables the strict locked-phase tool lock.
@@ -411,7 +440,11 @@ func (g *GateController) SetReadOnlyCheckpointRole(readOnly bool) {
 		return
 	}
 	g.mu.Lock()
+	changed := g.readOnlyCheckpointRoleOverride != readOnly
 	g.readOnlyCheckpointRoleOverride = readOnly
+	if changed && g.readDedup != nil {
+		g.readDedup.Reset()
+	}
 	g.syncReadOnlyCheckpointRoleLocked()
 	g.mu.Unlock()
 }
@@ -422,7 +455,10 @@ func (g *GateController) syncReadOnlyCheckpointRoleLocked() {
 	if readOnly {
 		g.recentDiaries = nil
 	}
-	readOnlySession := readOnly || g.policy.IsReadBudgetExemptRole(g.sessionRole, g.permissionMode)
+	readOnlySession := g.readOnlyCheckpointRoleOverride || IsExemptSession(g.permissionMode, g.readOnlyBudgetExempt)
+	if g.readBucket != nil {
+		g.readBucket.SetExemptSession(readOnlySession)
+	}
 	if g.governor != nil {
 		handoff := g.resolvedHandoffPolicyLocked()
 		g.governor.SetExemptReadOnly(handoff.ExemptsReadOnlyRoles() && readOnlySession)
@@ -431,6 +467,17 @@ func (g *GateController) syncReadOnlyCheckpointRoleLocked() {
 	if g.turnGate != nil {
 		g.turnGate.setReadOnly(readOnlySession)
 	}
+}
+
+// ForbiddenControlDirs returns the workspace-relative control directories rejected in decision
+// writable-path grants.
+func (g *GateController) ForbiddenControlDirs() []string {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([]string(nil), g.forbiddenControlDirs...)
 }
 
 // StructuredHandoffOnly reports whether the active handoff policy uses a dedicated
@@ -461,18 +508,10 @@ func resolveNoChangeGuidanceNote(note string, policy SessionPolicy) string {
 	return policy.NoChangeNote()
 }
 
-func newGateContextGovernor(
-	role, permissionMode string,
-	policy SessionPolicy,
-	handoff HandoffPolicy,
-	readOnlyCheckpointRole bool,
-) *ContextGovernor {
+func newGateContextGovernor(handoff HandoffPolicy, readOnlySession bool) *ContextGovernor {
 	governor := NewContextGovernor()
 	governor.SetMaxHandoffRotations(handoff.MaxRotations)
-	governor.SetExemptReadOnly(
-		handoff.ExemptsReadOnlyRoles() &&
-			(readOnlyCheckpointRole || policy.IsReadBudgetExemptRole(role, permissionMode)),
-	)
+	governor.SetExemptReadOnly(handoff.ExemptsReadOnlyRoles() && readOnlySession)
 	return governor
 }
 
@@ -2119,6 +2158,13 @@ func (g *GateController) isExemptProtocolTool(toolName string) bool {
 	return g.policy.IsExemptProtocolTool(toolName)
 }
 
+func (g *GateController) isExemptProtocolToolLocked(toolName string) bool {
+	if g == nil {
+		return isExemptProtocolTool(toolName)
+	}
+	return isExemptProtocolTool(toolName) || toolInSet(toolName, g.exemptProtocolTools)
+}
+
 // WrapHostTool wraps any host-managed tool (protocol, typed tool, or MCP resource reader)
 // with active tool accounting and Gates 1-4.
 func (g *GateController) WrapHostTool(toolName string, kind HostToolKind, quotaKey string, handler runtime.ToolHandler) runtime.ToolHandler {
@@ -2284,7 +2330,7 @@ func (g *GateController) hostToolHandoffGateLocked(
 }
 
 func (g *GateController) handoffExemptToolLocked(toolName string) bool {
-	return g.resolvedHandoffPolicyLocked().ExemptTool(toolName) || g.isExemptProtocolTool(toolName)
+	return g.resolvedHandoffPolicyLocked().ExemptTool(toolName) || g.isExemptProtocolToolLocked(toolName)
 }
 
 func (g *GateController) isHostToolExemptFromHandoffLocked(toolName string, kind HostToolKind) bool {
@@ -2413,6 +2459,9 @@ func (g *GateController) finishHostToolCall(
 ) {
 	succeeded := callErr == nil && out.HandlerError == ""
 	_, nonProtocol := hostToolReadCategory(kind)
+	if nonProtocol && g.isExemptProtocolToolLocked(toolName) {
+		nonProtocol = false
+	}
 	var sampled sampledWorkspaceSnapshot
 	if nonProtocol {
 		sampled = g.sampleWorkspaceSnapshot(ctx)

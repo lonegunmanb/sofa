@@ -22,19 +22,11 @@ func TestReadBudget280bToolExemptionsAdversarial(t *testing.T) {
 
 func test280bInjectedExemption(t *testing.T) {
 	const exempt = "report_control_status"
-	cfg := GateControllerConfig{ReadOnlyCallCap: 1}
-	configured := set280bConfigField(&cfg, "ExemptProtocolTools", []string{exempt})
+	cfg := GateControllerConfig{ReadOnlyCallCap: 1, ExemptProtocolTools: []string{exempt}}
 	gates := NewGateController(cfg)
 	first := pre280bRead(t, gates, exempt, "before-cap")
 	require.True(t, first.Allow, first.DenyReason)
 	settle280bRead(t, gates, exempt, "before-cap")
-	if !configured {
-		require.Zero(t, gates.readBucket.Tokens(), "pre-slice an uninjected read spends the token")
-		denied := pre280bRead(t, gates, exempt, "at-cap")
-		require.False(t, denied.Allow)
-		require.Contains(t, denied.DenyReason, "Read-only exploration quota exhausted")
-		t.Skip("PENDING_IMPL: the configured protocol name is exempt in both pre and post tool hooks")
-	}
 	assert.Equal(t, 1, gates.readBucket.Tokens())
 	ordinary := pre280bRead(t, gates, exempt+"_detail", "consume")
 	require.True(t, ordinary.Allow, ordinary.DenyReason)
@@ -97,11 +89,6 @@ func TestReadBudget280bCheckpointRoleSwitch(t *testing.T) {
 	require.True(t, gates.IsReadOnlyCheckpointRole())
 	require.True(t, gates.turnGate.readOnlyEnabled())
 	exempt := pre280bRead(t, gates, tool, "explicit")
-	if _, configured := any(IsExemptSession).(func(string, bool) bool); !configured {
-		require.False(t, exempt.Allow, "pre-slice the checkpoint flag did not change the read bucket")
-		require.Contains(t, exempt.DenyReason, "Read-only exploration quota exhausted")
-		t.Skip("PENDING_IMPL: the explicit checkpoint-role switch updates both the turn gate and the read bucket")
-	}
 	require.True(t, exempt.Allow, exempt.DenyReason)
 	settle280bRead(t, gates, tool, "explicit")
 	assert.Equal(t, 1, gates.readBucket.CallsSinceLastMutation())
@@ -123,15 +110,11 @@ func TestReadBudget280bExplicitSessionConfig(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := read280bSessionConfig(tc.mode)
-			hasField := set280bConfigField(&cfg, "ReadOnlyBudgetExempt", tc.explicit)
+			cfg.ReadOnlyBudgetExempt = tc.explicit
 			gates := NewGateController(cfg)
 			pre := pre280bRead(t, gates, "Read", "first")
 			require.True(t, pre.Allow, pre.DenyReason)
 			settle280bRead(t, gates, "Read", "first")
-			if tc.explicit && !hasField {
-				require.Zero(t, gates.readBucket.Tokens(), "pre-slice the config could not exempt this session")
-				t.Skip("PENDING_IMPL: explicit budget exemption initializes both read-only mechanisms")
-			}
 			assert.Equal(t, 1, gates.readBucket.Tokens())
 			assert.True(t, gates.turnGate.readOnlyEnabled())
 			assert.False(t, gates.IsReadOnlyCheckpointRole())
@@ -179,16 +162,20 @@ func settle280bRead(t *testing.T, gates *GateController, name, id string) {
 func TestReadBudget280bGenericPhaseConfig(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		field string
-		value any
+		field     string
+		configure func(*GenericPhaseConfig)
 	}{
-		{"ExemptProtocolTools", []string{"report_control_status"}},
-		{"ReadOnlyBudgetExempt", true},
+		{"ExemptProtocolTools", func(cfg *GenericPhaseConfig) {
+			cfg.ExemptProtocolTools = []string{"report_control_status"}
+		}},
+		{"ReadOnlyBudgetExempt", func(cfg *GenericPhaseConfig) {
+			cfg.ReadOnlyBudgetExempt = true
+		}},
 	} {
 		t.Run(tc.field, func(t *testing.T) {
 			const tool = "report_control_status"
 			cfg := GenericPhaseConfig{ReadOnlyCallCap: 1}
-			configured := set280bConfigField(&cfg, tc.field, tc.value)
+			tc.configure(&cfg)
 			setup, err := prepareGenericPhase(cfg, &sessionHolder{})
 			require.NoError(t, err)
 			if tc.field == "ExemptProtocolTools" {
@@ -201,10 +188,6 @@ func TestReadBudget280bGenericPhaseConfig(t *testing.T) {
 				out := read("first")
 				require.Equal(t, runtime.HostToolResultSuccess, out.ResultType, out.TextResultForLLM)
 				require.Equal(t, 1, calls["lookup_entry"])
-			}
-			if !configured {
-				require.Zero(t, setup.gates.readBucket.Tokens(), "pre-slice the generic phase config could not exempt this read")
-				t.Skip("PENDING_IMPL: generic phase passes the configured exemption into its production gate")
 			}
 			assert.Equal(t, 1, setup.gates.readBucket.Tokens())
 			assert.Equal(t, tc.field == "ReadOnlyBudgetExempt", setup.gates.turnGate.readOnlyEnabled())

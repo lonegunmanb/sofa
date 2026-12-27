@@ -33,7 +33,8 @@ type CappedReadOnlyBucket struct {
 	scratchpadExemptionCount int
 	sessionRole              string
 	permissionMode           string
-	policy                   SessionPolicy
+	readOnlyBudgetExempt     bool
+	exemptProtocolTools      map[string]struct{}
 }
 
 // NewCappedReadOnlyBucket creates a bucket with the given cap and optional session role
@@ -56,7 +57,7 @@ func NewCappedReadOnlyBucket(cap int, session ...string) *CappedReadOnlyBucket {
 // come from policy. A non-positive cap uses DefaultReadOnlyCallCap.
 func NewCappedReadOnlyBucketWithPolicy(cap int, policy SessionPolicy, session ...string) *CappedReadOnlyBucket {
 	bucket := NewCappedReadOnlyBucket(cap, session...)
-	bucket.policy = policy.Resolve()
+	bucket.exemptProtocolTools = normalizeToolSet(policy.Resolve().ExemptProtocolTools)
 	return bucket
 }
 
@@ -66,6 +67,21 @@ func (b *CappedReadOnlyBucket) SetSessionContext(role, permissionMode string) {
 	defer b.mu.Unlock()
 	b.sessionRole = role
 	b.permissionMode = permissionMode
+}
+
+// SetExemptSession configures whether this session is exempt from the read-only budget.
+func (b *CappedReadOnlyBucket) SetExemptSession(exempt bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.readOnlyBudgetExempt = exempt
+}
+
+// SetExemptProtocolTools configures the explicit protocol tool names that never consume the
+// read-only budget.
+func (b *CappedReadOnlyBucket) SetExemptProtocolTools(names []string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.exemptProtocolTools = normalizeToolSet(names)
 }
 
 // SeedInitialDigest establishes the initial workspace fingerprint baseline.
@@ -84,20 +100,18 @@ func (b *CappedReadOnlyBucket) SeedInitialDigest(digest string) {
 	}
 }
 
-// IsExemptSession reports whether permissionMode denotes a read-only session. Domain-specific
-// exempt roles are supplied through SessionPolicy.
-func IsExemptSession(role, permissionMode string) bool {
-	_ = role
-	return isExemptSessionRole(permissionMode)
+// IsExemptSession reports whether a session is exempt from the read-only budget.
+func IsExemptSession(permissionMode string, readOnlyBudgetExempt bool) bool {
+	return readOnlyBudgetExempt || strings.EqualFold(strings.TrimSpace(permissionMode), readOnlyPermissionMode)
 }
 
 // IsExemptSession mirrors the package helper for callers holding a bucket.
-func (b *CappedReadOnlyBucket) IsExemptSession(role, permissionMode string) bool {
-	return b.policy.IsReadBudgetExemptRole(role, permissionMode)
+func (b *CappedReadOnlyBucket) IsExemptSession(permissionMode string, readOnlyBudgetExempt bool) bool {
+	return IsExemptSession(permissionMode, readOnlyBudgetExempt)
 }
 
-func isExemptSessionRole(permissionMode string) bool {
-	return strings.EqualFold(strings.TrimSpace(permissionMode), readOnlyPermissionMode)
+func (b *CappedReadOnlyBucket) isExemptSessionLocked() bool {
+	return IsExemptSession(b.permissionMode, b.readOnlyBudgetExempt)
 }
 
 // IsExemptProtocolTool reports whether toolName is a protocol control tool that must never
@@ -108,7 +122,13 @@ func IsExemptProtocolTool(toolName string) bool {
 
 // IsExemptProtocolTool mirrors the package helper for callers holding a bucket.
 func (b *CappedReadOnlyBucket) IsExemptProtocolTool(toolName string) bool {
-	return b.policy.IsExemptProtocolTool(toolName)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.isExemptProtocolToolLocked(toolName)
+}
+
+func (b *CappedReadOnlyBucket) isExemptProtocolToolLocked(toolName string) bool {
+	return isExemptProtocolTool(toolName) || toolInSet(toolName, b.exemptProtocolTools)
 }
 
 func isExemptProtocolTool(toolName string) bool {
@@ -136,7 +156,7 @@ func (b *CappedReadOnlyBucket) AdmitWithScratchpad(
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.ensureDefaultsLocked()
-	if b.policy.IsReadBudgetExemptRole(b.sessionRole, b.permissionMode) || b.policy.IsExemptProtocolTool(toolName) {
+	if b.isExemptSessionLocked() || b.isExemptProtocolToolLocked(toolName) {
 		return true, "", false, false
 	}
 	if b.scratchpadExemptionAllowedLocked(toolName) {
@@ -161,7 +181,7 @@ func (b *CappedReadOnlyBucket) scratchpadExemptAvailable(toolName string) bool {
 }
 
 func (b *CappedReadOnlyBucket) scratchpadExemptionAllowedLocked(toolName string) bool {
-	if b.policy.IsReadBudgetExemptRole(b.sessionRole, b.permissionMode) || b.policy.IsExemptProtocolTool(toolName) {
+	if b.isExemptSessionLocked() || b.isExemptProtocolToolLocked(toolName) {
 		return false
 	}
 	return isScratchpadExemptTool(toolName) && b.scratchpadExemptionCount < scratchpadExemptionCap
@@ -251,7 +271,7 @@ func (b *CappedReadOnlyBucket) SettleWithExitCode(
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.ensureDefaultsLocked()
-	if isProtocol || b.policy.IsReadBudgetExemptRole(b.sessionRole, b.permissionMode) {
+	if isProtocol || b.isExemptSessionLocked() {
 		return "", false
 	}
 	if b.applyDigestMutationLocked(newDigest) {
@@ -483,6 +503,16 @@ func (d *SnapshotReadDedup) OnDigestChanged(newDigest string) {
 	}
 	d.digest = newDigest
 	d.counts = make(map[string]int)
+}
+
+// Reset clears duplicate-read counts while preserving the observed snapshot digest.
+func (d *SnapshotReadDedup) Reset() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.counts = nil
 }
 
 // CheckBefore allows the first two identical reads and blocks the third at the same snapshot.

@@ -11,23 +11,16 @@ import (
 
 func TestDecisionScope280bGenericGrantDefaults(t *testing.T) {
 	t.Parallel()
-	_, hasConfig := any(new(DecisionRequest)).(interface {
-		NormalizeAndValidateWithControlDirs(bool, bool, []string) error
-	})
 	for _, tc := range []struct {
-		path              string
-		forbidden, legacy bool
+		path      string
+		forbidden bool
 	}{
-		{"nested/.GIT/state", true, true}, {"nested/.NIB/state", true, false},
-		{"nested/.sofa/state", false, true}, {"nested/.nib-notes/state", false, false},
+		{"nested/.GIT/state", true}, {"nested/.NIB/state", true},
+		{"nested/.sofa/state", false}, {"nested/.nib-notes/state", false},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			paths := []string{"docs/", tc.path}
 			got, err := ValidateWritablePathGrant(paths)
-			if !hasConfig && tc.forbidden != tc.legacy {
-				require.Equal(t, tc.legacy, err != nil, "pre-slice control directory policy")
-				t.Skip("PENDING_IMPL: default grants reserve .git and .nib instead of .git and .sofa")
-			}
 			if tc.forbidden {
 				require.ErrorContains(t, err, "control paths")
 				assert.Nil(t, got)
@@ -54,16 +47,9 @@ func TestDecisionScope280bDecisionToolAdversarial(t *testing.T) {
 		{"configured", "  docs//.PRODUCT/state  ", []string{".git", ".product"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			gates, spec, call, configured := mount280bDecisionTool(t, tc.dirs)
+			gates, spec, call := mount280bDecisionTool(t, tc.dirs)
 			reply := invoke280bDecision(t, spec, call, "blocked", []string{"docs/", tc.path})
 			outcome, complete := gates.Outcome()
-			if !configured {
-				require.True(t, *reply.Accepted && complete, "pre-slice tool accepts this control path")
-				require.Equal(t, OutcomeWaitingHuman, outcome.Status)
-				require.NotNil(t, outcome.DecisionRequest)
-				require.Len(t, outcome.DecisionRequest.RequestedWritablePaths, 2)
-				t.Skip("PENDING_IMPL: mounted decision tool enforces the generic phase control directory policy")
-			}
 			assert.False(t, *reply.Accepted)
 			require.NotEmpty(t, reply.Issues)
 			assert.Contains(t, reply.Issues[0], "control paths")
@@ -80,15 +66,15 @@ func TestDecisionScope280bDecisionToolAdversarial(t *testing.T) {
 	}
 }
 
-func mount280bDecisionTool(t *testing.T, dirs []string) (*GateController, runtime.HostToolSpec, runtime.ToolHandler, bool) {
+func mount280bDecisionTool(t *testing.T, dirs []string) (*GateController, runtime.HostToolSpec, runtime.ToolHandler) {
 	t.Helper()
 	cfg := GenericPhaseConfig{
+		ForbiddenControlDirs: dirs,
 		BuildProtocolTools: func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
 			spec, call := NewRequestDecisionTool(ToolSofaRequestDecision, "", gates)
 			return []runtime.HostToolSpec{spec}, map[string]runtime.ToolHandler{spec.Name: call}
 		},
 	}
-	configured := set280bConfigField(&cfg, "ForbiddenControlDirs", dirs)
 	setup, err := prepareGenericPhase(cfg, &sessionHolder{})
 	require.NoError(t, err)
 	setup.gates.BindSession(newCloseTestSession("decision-scope"), withV2TestCapabilities(runtime.Capabilities{}), "")
@@ -97,7 +83,7 @@ func mount280bDecisionTool(t *testing.T, dirs []string) (*GateController, runtim
 	require.Equal(t, ToolSofaRequestDecision, spec.Name)
 	call := setup.sessionCfg.ToolHandlers[spec.Name]
 	require.NotNil(t, call)
-	return setup.gates, spec, call, configured
+	return setup.gates, spec, call
 }
 
 type decisionScope280bReply struct {

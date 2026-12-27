@@ -18,20 +18,12 @@ func TestSessionExtraction280bProductionOwnership(t *testing.T) {
 	t.Parallel()
 	decls := session280bDeclarations(t)
 	t.Run("previous epoch", func(t *testing.T) {
-		if decls["PreviousEpochReference"] == "previous_epoch.go" && decls["CanonicalScopedPath"] == "" {
-			require.FileExists(t, "previous_epoch.go")
-			t.Skip("PENDING_IMPL: previous-epoch tools and DTO leave nib/session")
-		}
 		assert.NoFileExists(t, "previous_epoch.go")
 		for _, name := range []string{"ToolSofaPreviousChangedFiles", "ToolSofaPreviousFile", "ToolSofaPreviousDiff", "ToolSofaPreviousArtifact", "commitSHALowerPattern", "isValidCommitSHA", "PreviousEpochReference"} {
 			assert.NotContains(t, decls, name)
 		}
 	})
 	t.Run("sofa target routing", func(t *testing.T) {
-		if decls["NormalizeInterjectionTarget"] == "diary.go" && decls["CanonicalScopedPath"] == "" {
-			require.Equal(t, "diary.go", decls["FilterConversationForRole"])
-			t.Skip("PENDING_IMPL: sofa target routing leaves nib/session")
-		}
 		for _, name := range []string{"InterjectionTargetWorker", "InterjectionTargetQC", "InterjectionTargetBoth", "ErrInvalidInterjectionTarget", "NormalizeInterjectionTarget", "InterjectionDeliveryRoles", "InterjectionTargetIncludesRole", "InterjectionTargetsFullyDelivered", "FilterConversationForRole"} {
 			assert.NotContains(t, decls, name)
 		}
@@ -40,9 +32,6 @@ func TestSessionExtraction280bProductionOwnership(t *testing.T) {
 		require.Contains(t, decls, "ResolvePathScope")
 		for _, name := range []string{"ResolveQCPathScope", "CanonicalQCPath", "QCCanonicalArtifactsTarget", "isReadOnlyCheckpointRole"} {
 			assert.NotContains(t, decls, name)
-		}
-		if decls["CanonicalScopedPath"] == "" && decls["CanonicalPath"] == "path_scope.go" {
-			t.Skip("PENDING_IMPL: canonical path and configurable writable grant APIs are exported")
 		}
 		assert.Contains(t, decls, "CanonicalScopedPath")
 		assert.Contains(t, decls, "ValidateWritablePathGrantWithControlDirs")

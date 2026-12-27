@@ -832,9 +832,10 @@ func TestSlice238ReadOnlyExecModes(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			gates := newSlice238Gate(GateControllerConfig{
-				SessionRole:      "qc",
-				Policy:           testReadOnlyPolicy("qc"),
-				ReadOnlyExecMode: tc.mode,
+				SessionRole:            "qc",
+				Policy:                 testReadOnlyPolicy("qc"),
+				ReadOnlyCheckpointRole: true,
+				ReadOnlyExecMode:       tc.mode,
 			})
 			ctx := context.Background()
 			pre, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
@@ -861,9 +862,10 @@ func TestSlice238ReadOnlyExecModes(t *testing.T) {
 func TestSlice238V2UnregisteredToolDeniedInReadOnly(t *testing.T) {
 	ctx := context.Background()
 	gates := newSlice238Gate(GateControllerConfig{
-		SessionRole:      "qc",
-		Policy:           testReadOnlyPolicy("qc"),
-		ReadOnlyExecMode: turngatedomain.ReadOnlyExecAllow,
+		SessionRole:            "qc",
+		Policy:                 testReadOnlyPolicy("qc"),
+		ReadOnlyCheckpointRole: true,
+		ReadOnlyExecMode:       turngatedomain.ReadOnlyExecAllow,
 	})
 	pre, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
 		ToolCallID: "unknown-1",
@@ -897,9 +899,10 @@ func TestSlice238DualObserverEscalationFlip(t *testing.T) {
 	quota, err := NewQuotaTracker(map[string]int{"read_probe": 3})
 	require.NoError(t, err)
 	gates := newSlice238Gate(GateControllerConfig{
-		SessionRole: "qc",
-		Policy:      testReadOnlyPolicy("qc"),
-		Quota:       quota,
+		SessionRole:            "qc",
+		Policy:                 testReadOnlyPolicy("qc"),
+		ReadOnlyCheckpointRole: true,
+		Quota:                  quota,
 	})
 	first, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
 		ToolCallID:    "dual-1",

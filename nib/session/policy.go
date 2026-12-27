@@ -205,7 +205,7 @@ func (p SessionPolicy) IsReadBudgetExemptRole(role, permissionMode string) bool 
 	if roleInSet(role, normalizeRoleSet(p.ReadBudgetExemptRoles)) {
 		return true
 	}
-	return IsExemptSession(role, permissionMode)
+	return IsExemptSession(permissionMode, false)
 }
 
 // IsReadOnlySessionRole reports whether role is exempt from read-only session gates.

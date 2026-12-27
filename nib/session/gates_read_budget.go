@@ -150,7 +150,7 @@ func (g *GateController) preToolReadGuardLocked(
 	if deny := g.readOnlyPreToolDenyLocked(input, existingReservation, additionalCtx); deny != nil {
 		return false, deny
 	}
-	if existingReservation || g.isExemptProtocolTool(input.ToolName) {
+	if existingReservation || g.isExemptProtocolToolLocked(input.ToolName) {
 		return false, nil
 	}
 	readKey, isPureRead := BuildCanonicalReadKey(
@@ -441,7 +441,7 @@ func (g *GateController) settleNonHostReadBudgetLocked(
 	sampled sampledWorkspaceSnapshot,
 	provisional bool,
 ) (string, string, *provisionalVerifierRefill, *pendingFactRead, uint64) {
-	isProtocol := g.isExemptProtocolTool(input.ToolName)
+	isProtocol := g.isExemptProtocolToolLocked(input.ToolName)
 	digest, obsolete := g.resolveWorkspaceSnapshotLocked(sampled)
 	if obsolete {
 		return "", "", nil, nil, 0
@@ -538,7 +538,7 @@ func (g *GateController) recordFactActionLocked(
 	meta inFlightReadRecord,
 	provisional bool,
 ) uint64 {
-	if g.isExemptProtocolTool(input.ToolName) || g.factLedger == nil {
+	if g.isExemptProtocolToolLocked(input.ToolName) || g.factLedger == nil {
 		return 0
 	}
 	commandPreview := meta.commandPreview
@@ -585,7 +585,7 @@ func (b *CappedReadOnlyBucket) settleTracked(
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.ensureDefaultsLocked()
-	if isProtocol || b.policy.IsReadBudgetExemptRole(b.sessionRole, b.permissionMode) {
+	if isProtocol || b.isExemptSessionLocked() {
 		return "", nil
 	}
 	if b.applyDigestMutationLocked(newDigest) {
@@ -664,7 +664,7 @@ func (g *GateController) hostToolReadGuardLocked(
 	interjectionCtx string,
 ) *runtime.ToolOutput {
 	cat, ok := hostToolReadCategory(kind)
-	if !ok {
+	if !ok || g.isExemptProtocolToolLocked(toolName) {
 		return nil
 	}
 	readKey, isPureRead := BuildCanonicalReadKey(cat, toolName, argsJSON, "")
@@ -702,7 +702,7 @@ func (g *GateController) settleHostReadBudgetLocked(
 	sampled sampledWorkspaceSnapshot,
 ) string {
 	cat, nonProtocol := hostToolReadCategory(kind)
-	if !nonProtocol {
+	if !nonProtocol || g.isExemptProtocolToolLocked(toolName) {
 		return ""
 	}
 	readKey, _ := BuildCanonicalReadKey(cat, toolName, argsJSON, "")

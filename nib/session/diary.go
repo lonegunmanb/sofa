@@ -2,10 +2,8 @@ package session
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"regexp"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -92,112 +90,6 @@ type HumanInterjection struct {
 	// Idempotent marks a replayable message whose delivery must be deduplicated per message ID and
 	// target role. Board retries set it from the worker decision's PreserveID flag.
 	Idempotent bool `json:"idempotent,omitempty"`
-}
-
-// Interjection target roles select which session of a node consumes an operator message. A domain
-// may name its own session roles; "both" targets the primary worker role and every configured
-// secondary role.
-const (
-	InterjectionTargetWorker = "worker"
-	InterjectionTargetBoth   = "both"
-)
-
-// ErrInvalidInterjectionTarget reports an unsupported interjection target role.
-var ErrInvalidInterjectionTarget = errors.New("invalid interjection target role")
-
-// NormalizeInterjectionTarget canonicalizes an interjection target role. An empty value means the
-// primary worker role, because that is the historical behaviour for operators.
-func NormalizeInterjectionTarget(raw string) (string, error) {
-	target := strings.ToLower(strings.TrimSpace(raw))
-	if target == "" {
-		return InterjectionTargetWorker, nil
-	}
-	if isValidInterjectionTarget(target) {
-		return target, nil
-	}
-	return "", fmt.Errorf("%w: %q", ErrInvalidInterjectionTarget, raw)
-}
-
-func isValidInterjectionTarget(target string) bool {
-	if target == "" {
-		return false
-	}
-	if target == InterjectionTargetWorker || target == InterjectionTargetBoth {
-		return true
-	}
-	for _, r := range target {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
-			continue
-		}
-		return false
-	}
-	return true
-}
-
-// InterjectionDeliveryRoles lists the session roles an interjection must reach before it can leave
-// the pending queue. Secondary roles expand the "both" target; when none are provided, "both"
-// reaches only the primary worker role.
-func InterjectionDeliveryRoles(target string, secondaryRoles ...string) []string {
-	normalized, err := NormalizeInterjectionTarget(target)
-	if err != nil {
-		normalized = InterjectionTargetWorker
-	}
-	if normalized == InterjectionTargetBoth {
-		roles := []string{InterjectionTargetWorker}
-		for _, secondary := range secondaryRoles {
-			secondary = strings.ToLower(strings.TrimSpace(secondary))
-			if secondary == "" || secondary == InterjectionTargetWorker || secondary == InterjectionTargetBoth {
-				continue
-			}
-			if !slices.Contains(roles, secondary) {
-				roles = append(roles, secondary)
-			}
-		}
-		return roles
-	}
-	return []string{normalized}
-}
-
-// InterjectionTargetIncludesRole reports whether target delivers to role.
-func InterjectionTargetIncludesRole(target, role string) bool {
-	normalizedTarget, err := NormalizeInterjectionTarget(target)
-	if err != nil {
-		normalizedTarget = InterjectionTargetWorker
-	}
-	normalizedRole, err := NormalizeInterjectionTarget(role)
-	if err != nil || normalizedRole == InterjectionTargetBoth {
-		// "both" is not a session: the concrete Worker session is the safe default.
-		normalizedRole = InterjectionTargetWorker
-	}
-	return normalizedTarget == InterjectionTargetBoth || normalizedTarget == normalizedRole
-}
-
-// InterjectionTargetsFullyDelivered reports whether delivered covers every role the target reaches.
-func InterjectionTargetsFullyDelivered(target string, delivered []string, secondaryRoles ...string) bool {
-	for _, role := range InterjectionDeliveryRoles(target, secondaryRoles...) {
-		if !slices.Contains(delivered, role) {
-			return false
-		}
-	}
-	return true
-}
-
-// FilterConversationForRole drops human messages that were addressed to another session role. The
-// roles consume the same timeline, so each session must only see the guidance meant for it.
-func FilterConversationForRole(entries []ConversationEntry, role string) []ConversationEntry {
-	if len(entries) == 0 {
-		return entries
-	}
-	filtered := make([]ConversationEntry, 0, len(entries))
-	for _, entry := range entries {
-		// An entry written before target routing existed has no target, and the default target has
-		// always been the Worker session, so it stays hidden from the review session.
-		if entry.Kind == ConversationKindHumanMessage && !InterjectionTargetIncludesRole(entry.Target, role) {
-			continue
-		}
-		filtered = append(filtered, entry)
-	}
-	return filtered
 }
 
 // FormatInterjectionForLLM returns the prompt body for one interjection. MCP-authored guidance is
@@ -351,6 +243,13 @@ func NormalizeDecisionTags(tags []string) []string {
 // requireContext is set by the Agent-facing tool; forTrap is set only by host `trap "human"` cards,
 // which are the single place allowed to declare the release-gate category.
 func (r *DecisionRequest) NormalizeAndValidate(requireContext bool, forTrap bool) error {
+	return r.NormalizeAndValidateWithControlDirs(forTrap, !requireContext, []string{".git", ".nib"})
+}
+
+// NormalizeAndValidateWithControlDirs normalizes the request in place and rejects any
+// requested_writable_paths entry that grants access to one of forbiddenControlDirs. When
+// allowEmptyContext is false the context field must be present and substantive.
+func (r *DecisionRequest) NormalizeAndValidateWithControlDirs(forTrap, allowEmptyContext bool, forbiddenControlDirs []string) error {
 	if err := r.normalizeCategory(forTrap); err != nil {
 		return err
 	}
@@ -360,7 +259,7 @@ func (r *DecisionRequest) NormalizeAndValidate(requireContext bool, forTrap bool
 	if err := checkDecisionTextBytes("decision question", r.Question, MaxDecisionQuestionBytes); err != nil {
 		return err
 	}
-	if err := checkDecisionContext(r.Context, requireContext); err != nil {
+	if err := checkDecisionContext(r.Context, !allowEmptyContext); err != nil {
 		return err
 	}
 	if err := checkDecisionTextBytes("decision recommended", r.Recommended, MaxDecisionReasonBytes); err != nil {
@@ -381,7 +280,7 @@ func (r *DecisionRequest) NormalizeAndValidate(requireContext bool, forTrap bool
 	if err := validateDecisionOptionHints("decision option_hints", r.OptionHints, r.Options); err != nil {
 		return err
 	}
-	normalizedPaths, err := ValidateWritablePathGrant(r.RequestedWritablePaths)
+	normalizedPaths, err := ValidateWritablePathGrantWithControlDirs(r.RequestedWritablePaths, forbiddenControlDirs)
 	if err != nil {
 		return fmt.Errorf("decision requested_writable_paths: %w", err)
 	}

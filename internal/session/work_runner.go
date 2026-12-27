@@ -160,6 +160,7 @@ func buildWorkGenericPhaseConfig(cfg WorkSessionConfig) nibsession.GenericPhaseC
 		SessionRole:                     cfg.SessionRole,
 		Policy:                          cfg.Policy,
 		HandoffPolicy:                   resolveWorkHandoffPolicy(cfg.Policy, cfg.SessionRole),
+		ForbiddenControlDirs:            SofaForbiddenControlDirs,
 		Round:                           cfg.Round,
 		Model:                           cfg.Model,
 		Sleep:                           cfg.Sleep,

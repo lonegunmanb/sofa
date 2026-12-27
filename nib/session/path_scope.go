@@ -9,17 +9,13 @@ import (
 )
 
 const (
-	defaultWorkspaceRoot              = "/workspace"
-	defaultArtifactsRoot              = "/.sofa/artifacts"
-	canonicalArtifactsRoot            = "/.sofa/rw/artifacts"
-	relativeArtifactsPrefix           = ".sofa/artifacts/"
-	relativeArtifactsDirName          = ".sofa/artifacts"
-	relativeCanonicalArtifactsPrefix  = ".sofa/rw/artifacts/"
-	relativeCanonicalArtifactsDirName = ".sofa/rw/artifacts"
+	defaultWorkspaceRoot           = "/workspace"
+	defaultArtifactsRoot           = "/.nib/artifacts"
+	defaultRelativeArtifactsPrefix = ".nib/artifacts/"
 
 	// CanonicalArtifactsTarget is the root-independent canonical repair target recorded for
 	// issues whose reported path resolves under the declared artifacts root.
-	CanonicalArtifactsTarget = relativeArtifactsDirName
+	CanonicalArtifactsTarget = ".nib/artifacts"
 
 	// MaxWritablePathGrants is the maximum number of temporary writable path grants accepted for
 	// a single node execution (Issue #167).
@@ -29,45 +25,50 @@ const (
 )
 
 var (
-	pathLineSuffixPattern   = regexp.MustCompile(`:\d+(?::\d+)?(?:-\d+)?$`)
-	windowsAbsPathPattern   = regexp.MustCompile(`^[A-Za-z]:/`)
-	windowsDrivePathPattern = regexp.MustCompile(`^[A-Za-z]:`)
+	scopedPathLineSuffixPattern = regexp.MustCompile(`:\d+(?::\d+)?(?:-\d+)?$`)
+	windowsAbsPathPattern       = regexp.MustCompile(`^[A-Za-z]:/`)
+	windowsDrivePathPattern     = regexp.MustCompile(`^[A-Za-z]:`)
 )
 
 // PathScopeRoots identifies the absolute workspace and artifacts roots scoped paths may
 // reference. Empty fields fall back to the standard container mount roots (/workspace and
-// /.sofa/artifacts); the canonical dual-root artifacts root (/.sofa/rw/artifacts) is always
-// recognized.
+// /.nib/artifacts).
 type PathScopeRoots struct {
 	WorkspaceRoot string
 	ArtifactsRoot string
+	// ArtifactsRoots lists additional absolute artifacts roots recognized in addition to
+	// ArtifactsRoot.
+	ArtifactsRoots []string
+	// RelativeArtifactsPrefixes lists workspace-relative artifact directory prefixes. Empty
+	// falls back to the neutral default (.nib/artifacts/).
+	RelativeArtifactsPrefixes []string
+	// CanonicalArtifactsTarget overrides the root-independent canonical repair target for
+	// artifact paths. Empty falls back to CanonicalArtifactsTarget (.nib/artifacts).
+	CanonicalArtifactsTarget string
 }
 
 // ResolvePathScope maps a reported path (optionally carrying a :line suffix) into a
-// workspace-relative path or an artifact indicator. Relative artifact paths under
-// `.sofa/artifacts/` or `.sofa/rw/artifacts/` and absolute paths under the configured or standard
-// workspace/artifact roots (including the canonical `/.sofa/rw/artifacts` root) are accepted.
-// Explicit absolute workspace paths under `.sofa/rw/artifacts` remain workspace paths; only the
-// legacy `.sofa/artifacts` spelling keeps its historical compatibility classification under a
-// workspace root. Absolute paths outside those roots report ok=false so they stay out of scope.
+// workspace-relative path or an artifact indicator. Relative artifact paths under the
+// configured (or default) relative prefixes and absolute paths under the configured or
+// standard workspace/artifact roots are accepted. Absolute paths outside those roots report
+// ok=false so they stay out of scope.
 func ResolvePathScope(rawPath string, roots PathScopeRoots) (relPath string, artifact bool, ok bool) {
 	trimmed := TrimPathLineSuffix(rawPath)
 	if trimmed == "" {
 		return "", false, true
 	}
 	normalized := strings.ReplaceAll(trimmed, "\\", "/")
-	if isAbsoluteScopePath(normalized) {
+	if scopedPathIsAbsolute(normalized) {
 		cleaned := path.Clean(normalized)
-		if isAbsoluteUnderAnyRoot(cleaned, roots.ArtifactsRoot, defaultArtifactsRoot) ||
-			isAbsoluteUnderAnyRoot(cleaned, "", canonicalArtifactsRoot) {
+		if scopedPathIsAbsoluteUnderAnyRoots(cleaned, roots.absoluteArtifactsRoots()) {
 			return "", true, true
 		}
-		for _, root := range rootCandidates(roots.WorkspaceRoot, defaultWorkspaceRoot) {
-			rel, matched := relativeUnderRoot(cleaned, root)
+		for _, root := range roots.workspaceRootCandidates() {
+			rel, matched := scopedPathRelativeUnderRoot(cleaned, root)
 			if !matched {
 				continue
 			}
-			if isRelativeLegacyArtifactPath(rel) {
+			if scopedPathIsRelativeArtifact(rel, roots) {
 				return "", true, true
 			}
 			return rel, false, true
@@ -81,34 +82,96 @@ func ResolvePathScope(rawPath string, roots PathScopeRoots) (relPath string, art
 	if cleaned == ".." || strings.HasPrefix(cleaned, "../") {
 		return "", false, false
 	}
-	if isRelativeArtifactPath(cleaned) {
+	if scopedPathIsRelativeArtifact(cleaned, roots) {
 		return "", true, true
 	}
 	return cleaned, false, true
 }
 
-func isAbsoluteScopePath(p string) bool {
-	return strings.HasPrefix(p, "/") || windowsAbsPathPattern.MatchString(p)
-}
-
-// CanonicalPath maps an accepted scoped path into a root-independent repair target that remains
-// valid when a host workspace rotates to a new execution round. Workspace paths become
-// workspace-relative paths; artifact paths become CanonicalArtifactsTarget; pathless targets
-// return an empty target. Unresolvable paths report ok=false.
-func CanonicalPath(rawPath string, roots PathScopeRoots) (string, bool) {
+// CanonicalScopedPath maps an accepted scoped path into a root-independent repair target that
+// remains valid when a host workspace rotates to a new execution round. Workspace paths become
+// workspace-relative paths; artifact paths become the configured canonical artifacts target;
+// pathless targets return an empty target. Unresolvable paths report ok=false.
+func CanonicalScopedPath(rawPath string, roots PathScopeRoots) (string, bool) {
 	relPath, artifact, ok := ResolvePathScope(rawPath, roots)
 	if !ok {
 		return "", false
 	}
 	if artifact {
-		return CanonicalArtifactsTarget, true
+		return roots.canonicalArtifactsTarget(), true
 	}
 	return relPath, true
 }
 
-func rootCandidates(configured, fallback string) []string {
-	cleanedFallback := path.Clean(strings.ReplaceAll(strings.TrimSpace(fallback), "\\", "/"))
-	cleanedConfigured := path.Clean(strings.ReplaceAll(strings.TrimSpace(configured), "\\", "/"))
+func (r PathScopeRoots) workspaceRootCandidates() []string {
+	return scopedPathRootCandidates(r.WorkspaceRoot, defaultWorkspaceRoot)
+}
+
+func (r PathScopeRoots) absoluteArtifactsRoots() []string {
+	primary := cleanScopeRoot(r.ArtifactsRoot)
+	if strings.TrimSpace(r.ArtifactsRoot) == "" || primary == "." {
+		primary = defaultArtifactsRoot
+	}
+	roots := make([]string, 0, 1+len(r.ArtifactsRoots))
+	roots = append(roots, primary)
+	for _, raw := range r.ArtifactsRoots {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			roots = append(roots, cleanScopeRoot(trimmed))
+		}
+	}
+	return dedupeScopeRoots(roots)
+}
+
+func (r PathScopeRoots) relativeArtifactPrefixes() []string {
+	if len(r.RelativeArtifactsPrefixes) == 0 {
+		return []string{cleanRelPath(defaultRelativeArtifactsPrefix)}
+	}
+	out := make([]string, 0, len(r.RelativeArtifactsPrefixes))
+	for _, raw := range r.RelativeArtifactsPrefixes {
+		if cleaned := cleanRelPath(raw); cleaned != "" {
+			out = append(out, cleaned)
+		}
+	}
+	if len(out) == 0 {
+		return []string{cleanRelPath(defaultRelativeArtifactsPrefix)}
+	}
+	return out
+}
+
+func (r PathScopeRoots) canonicalArtifactsTarget() string {
+	if cleaned := cleanRelPath(r.CanonicalArtifactsTarget); cleaned != "" {
+		return cleaned
+	}
+	return CanonicalArtifactsTarget
+}
+
+func cleanScopeRoot(raw string) string {
+	return path.Clean(strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/"))
+}
+
+func dedupeScopeRoots(roots []string) []string {
+	out := make([]string, 0, len(roots))
+	seen := make(map[string]struct{}, len(roots))
+	for _, root := range roots {
+		if root == "" || root == "." {
+			continue
+		}
+		if _, ok := seen[root]; ok {
+			continue
+		}
+		seen[root] = struct{}{}
+		out = append(out, root)
+	}
+	return out
+}
+
+func scopedPathIsAbsolute(p string) bool {
+	return strings.HasPrefix(p, "/") || windowsAbsPathPattern.MatchString(p)
+}
+
+func scopedPathRootCandidates(configured, fallback string) []string {
+	cleanedFallback := cleanScopeRoot(fallback)
+	cleanedConfigured := cleanScopeRoot(configured)
 	if strings.TrimSpace(configured) == "" || cleanedConfigured == "." {
 		return []string{cleanedFallback}
 	}
@@ -118,8 +181,8 @@ func rootCandidates(configured, fallback string) []string {
 	return []string{cleanedConfigured, cleanedFallback}
 }
 
-func isAbsoluteUnderAnyRoot(p, configured, fallback string) bool {
-	for _, root := range rootCandidates(configured, fallback) {
+func scopedPathIsAbsoluteUnderAnyRoots(p string, roots []string) bool {
+	for _, root := range roots {
 		if root == "" || root == "." {
 			continue
 		}
@@ -130,7 +193,7 @@ func isAbsoluteUnderAnyRoot(p, configured, fallback string) bool {
 	return false
 }
 
-func relativeUnderRoot(p, root string) (string, bool) {
+func scopedPathRelativeUnderRoot(p, root string) (string, bool) {
 	if root == "" || root == "." {
 		return "", false
 	}
@@ -143,20 +206,17 @@ func relativeUnderRoot(p, root string) (string, bool) {
 	return "", false
 }
 
-func isRelativeArtifactPath(rel string) bool {
-	return isRelativeLegacyArtifactPath(rel) || isRelativeCanonicalArtifactPath(rel)
-}
-
-func isRelativeLegacyArtifactPath(rel string) bool {
+func scopedPathIsRelativeArtifact(rel string, roots PathScopeRoots) bool {
 	cleaned := cleanRelPath(rel)
-	return cleaned == relativeArtifactsDirName ||
-		strings.HasPrefix(cleaned, relativeArtifactsPrefix)
-}
-
-func isRelativeCanonicalArtifactPath(rel string) bool {
-	cleaned := cleanRelPath(rel)
-	return cleaned == relativeCanonicalArtifactsDirName ||
-		strings.HasPrefix(cleaned, relativeCanonicalArtifactsPrefix)
+	if cleaned == "" {
+		return false
+	}
+	for _, dir := range roots.relativeArtifactPrefixes() {
+		if cleaned == dir || strings.HasPrefix(cleaned, dir+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // WritablePathsUnrestricted reports whether the configured writable_paths allowlist
@@ -193,9 +253,25 @@ func CompactWritablePaths(writablePaths []string) []string {
 
 // ValidateWritablePathGrant trims, normalizes, and strictly validates a batch of dynamic temporary
 // writable_paths grants (Issue #167). It rejects blank entries, backslashes, absolute paths, `..`
-// traversal segments, `.git`/`.sofa` control paths, NUL/control characters, oversized entries, and
-// batches larger than MaxWritablePathGrants. Duplicates are removed preserving input order.
+// traversal segments, reserved control paths (.git/.nib), NUL/control characters, oversized
+// entries, and batches larger than MaxWritablePathGrants. Duplicates are removed preserving input
+// order.
 func ValidateWritablePathGrant(paths []string) ([]string, error) {
+	return validateWritablePathGrantWithForbiddenDirs(paths, []string{".git", ".nib"})
+}
+
+// ValidateWritablePathGrantWithControlDirs validates writable_paths grants while rejecting any
+// segment matching one of forbiddenControlDirs case-insensitively. An empty list falls back to the
+// neutral default (.git and .nib).
+func ValidateWritablePathGrantWithControlDirs(paths []string, forbiddenControlDirs []string) ([]string, error) {
+	forbidden := trimForbiddenControlDirs(forbiddenControlDirs)
+	if len(forbidden) == 0 {
+		return ValidateWritablePathGrant(paths)
+	}
+	return validateWritablePathGrantWithForbiddenDirs(paths, forbidden)
+}
+
+func validateWritablePathGrantWithForbiddenDirs(paths []string, forbiddenControlDirs []string) ([]string, error) {
 	if len(paths) == 0 {
 		return nil, nil
 	}
@@ -205,7 +281,7 @@ func ValidateWritablePathGrant(paths []string) ([]string, error) {
 	out := make([]string, 0, len(paths))
 	seen := make(map[string]struct{}, len(paths))
 	for i, raw := range paths {
-		normalized, err := validateWritablePathGrantEntry(raw)
+		normalized, err := validateWritablePathGrantEntry(raw, forbiddenControlDirs)
 		if err != nil {
 			return nil, fmt.Errorf("writable_paths grant[%d]: %w", i, err)
 		}
@@ -218,7 +294,24 @@ func ValidateWritablePathGrant(paths []string) ([]string, error) {
 	return out, nil
 }
 
-func validateWritablePathGrantEntry(raw string) (string, error) {
+func normalizeForbiddenControlDirs(dirs []string) []string {
+	if out := trimForbiddenControlDirs(dirs); len(out) > 0 {
+		return out
+	}
+	return []string{".git", ".nib"}
+}
+
+func trimForbiddenControlDirs(dirs []string) []string {
+	out := make([]string, 0, len(dirs))
+	for _, raw := range dirs {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func validateWritablePathGrantEntry(raw string, forbiddenControlDirs []string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", fmt.Errorf("entry must not be empty")
@@ -259,11 +352,20 @@ func validateWritablePathGrantEntry(raw string) (string, error) {
 		if seg == ".." {
 			return "", fmt.Errorf("entry %q must not contain '..' traversal segments", trimmed)
 		}
-		if strings.EqualFold(seg, ".git") || strings.EqualFold(seg, ".sofa") {
-			return "", fmt.Errorf("entry %q must not grant access to .git or .sofa control paths", trimmed)
+		if matchesForbiddenControlDir(seg, forbiddenControlDirs) {
+			return "", fmt.Errorf("entry %q must not grant access to %s control paths", trimmed, strings.Join(forbiddenControlDirs, " or "))
 		}
 	}
 	return normalized, nil
+}
+
+func matchesForbiddenControlDir(segment string, forbiddenControlDirs []string) bool {
+	for _, dir := range forbiddenControlDirs {
+		if strings.EqualFold(segment, dir) {
+			return true
+		}
+	}
+	return false
 }
 
 func rejectAbsoluteWritablePathGrant(value string) error {
@@ -317,7 +419,7 @@ func TrimPathLineSuffix(rawPath string) string {
 	if trimmed == "" {
 		return ""
 	}
-	return pathLineSuffixPattern.ReplaceAllString(trimmed, "")
+	return scopedPathLineSuffixPattern.ReplaceAllString(trimmed, "")
 }
 
 // PathWithinWritablePaths reports whether relPath matches at least one configured

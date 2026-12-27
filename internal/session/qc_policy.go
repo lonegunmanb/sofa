@@ -32,18 +32,7 @@ func sofaBaseSessionPolicy() nibsession.SessionPolicy {
 }
 
 func sofaExemptProtocolTools() []string {
-	return []string{
-		ToolSofaQCOpenIssues,
-		ToolSofaQCListIssues,
-		ToolSofaQCUpdateIssueHint,
-		ToolSofaQCResolveIssues,
-		ToolSofaQCSubmitVerdict,
-		ToolSofaQCHandoff,
-		ToolSofaQCRespondReview,
-		ToolSofaQCResolveDisputes,
-		ToolSofaQCReportIssue,
-		ArbitratorOpinionToolName,
-	}
+	return SofaQCExemptProtocolTools()
 }
 
 func sofaHandoffPolicyForRole(role string) nibsession.HandoffPolicy {

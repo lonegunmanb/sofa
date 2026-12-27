@@ -217,12 +217,17 @@ func TestCappedReadOnlyBucket_ReadOnlyRolesAndProtocolToolsExempt(t *testing.T) 
 		{role: "worker", permissionMode: "READ_ONLY"},
 	}
 	for _, tc := range sessions {
-		bucket := NewCappedReadOnlyBucketWithPolicy(DefaultReadOnlyCallCap, tc.policy, tc.role, tc.permissionMode)
-		if !bucket.IsExemptSession(tc.role, tc.permissionMode) {
-			t.Fatalf("bucket method must report exemption for role=%q permissionMode=%q", tc.role, tc.permissionMode)
+		policyExempt := tc.policy.IsReadBudgetExemptRole(tc.role, tc.permissionMode)
+		if !policyExempt {
+			t.Fatalf("policy must report exemption for role=%q permissionMode=%q", tc.role, tc.permissionMode)
 		}
-		if tc.permissionMode != "" && !IsExemptSession(tc.role, tc.permissionMode) {
+		if tc.permissionMode != "" && !IsExemptSession(tc.permissionMode, false) {
 			t.Fatalf("permission mode %q must be exempt without a policy", tc.permissionMode)
+		}
+		bucket := NewCappedReadOnlyBucketWithPolicy(DefaultReadOnlyCallCap, tc.policy, tc.role, tc.permissionMode)
+		bucket.SetExemptSession(IsExemptSession(tc.permissionMode, policyExempt))
+		if !bucket.IsExemptSession(tc.permissionMode, policyExempt) {
+			t.Fatalf("bucket method must report exemption for role=%q permissionMode=%q", tc.role, tc.permissionMode)
 		}
 		for i := 0; i < 200; i++ {
 			allow, deny, consumed := bucket.Admit(runtime.ToolCategoryRead, "Read", "")
@@ -238,10 +243,13 @@ func TestCappedReadOnlyBucket_ReadOnlyRolesAndProtocolToolsExempt(t *testing.T) 
 			t.Fatalf("exempt session role=%q mode=%q changed tokens to %d", tc.role, tc.permissionMode, got)
 		}
 	}
-	if IsExemptSession("worker", "") {
+	if IsExemptSession("", false) {
 		t.Fatal("writable worker session must not be exempt")
 	}
-	if IsExemptSession("reviewer", "") {
+	if !IsExemptSession("", true) {
+		t.Fatal("explicit read-only budget exemption must exempt the session")
+	}
+	if IsExemptSession("reviewer", false) {
 		t.Fatal("domain roles must only be exempt through SessionPolicy")
 	}
 
@@ -407,7 +415,7 @@ func TestSnapshotReadDedup_WarnsOnSecondBlocksOnThirdResetsOnMutation(t *testing
 	if notice := dedup.RecordAfter(keyA); !strings.Contains(notice, "[HARNESS NOTICE]") {
 		t.Fatalf("second read must emit notice, got %q", notice)
 	}
-	if !IsExemptSession("worker", readOnlyPermissionMode) {
+	if !IsExemptSession(readOnlyPermissionMode, false) {
 		t.Fatal("read-only permission mode must be exempt for the bucket cap")
 	}
 	if allow, deny := dedup.CheckBefore(keyA); allow || !strings.Contains(deny, "BLOCKED: Duplicate read of unchanged workspace state") {

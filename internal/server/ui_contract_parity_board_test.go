@@ -17,17 +17,16 @@ import (
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/model"
-	"github.com/lonegunmanb/sofa/nib/session"
 	nibworker "github.com/lonegunmanb/sofa/nib/worker"
 	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 
 type uiPersistedBoard struct {
-	Interjections         []session.HumanInterjection `json:"interjections"`
-	Conversation          []session.ConversationEntry `json:"conversation"`
-	NextTimelineSeq       uint64                      `json:"next_timeline_seq"`
-	PendingUnrepliedCount int                         `json:"pending_unreplied_count"`
-	InterjectionLog       []run.InterjectionRecord    `json:"interjection_log"`
+	Interjections         []sofasession.HumanInterjection `json:"interjections"`
+	Conversation          []sofasession.ConversationEntry `json:"conversation"`
+	NextTimelineSeq       uint64                          `json:"next_timeline_seq"`
+	PendingUnrepliedCount int                             `json:"pending_unreplied_count"`
+	InterjectionLog       []run.InterjectionRecord        `json:"interjection_log"`
 }
 
 type uiBoardExecutor struct {
@@ -35,7 +34,7 @@ type uiBoardExecutor struct {
 	attempt      uint64
 	started      chan struct{}
 	roleRequests chan string
-	deliveries   chan []session.HumanInterjection
+	deliveries   chan []sofasession.HumanInterjection
 	errCh        chan error
 }
 
@@ -76,9 +75,9 @@ func TestUIContractParity_BoardPersistenceDeliveryAndProjection(t *testing.T) {
 	uiAssertBoardPostResp(t, first, "worker", true, 1, 5)
 	firstID := uiStringField(t, first, "id")
 	require.NotEmpty(t, firstID)
-	delivered := uiDrainBoardRole(t, exec, session.InterjectionTargetWorker)
+	delivered := uiDrainBoardRole(t, exec, sofasession.InterjectionTargetWorker)
 	uiAssertSingleDelivery(t, delivered, firstID, "worker", "please inspect artifacts", true)
-	require.Empty(t, uiDrainBoardRole(t, exec, session.InterjectionTargetWorker),
+	require.Empty(t, uiDrainBoardRole(t, exec, sofasession.InterjectionTargetWorker),
 		"same role must not consume a message twice")
 
 	_, board := uiReadPersistedBoard(t, h)
@@ -99,9 +98,9 @@ func TestUIContractParity_BoardPersistenceDeliveryAndProjection(t *testing.T) {
 	uiAssertBoardPostResp(t, both, "both", true, 3, 5)
 	bothID := uiStringField(t, both, "id")
 	require.NotEmpty(t, bothID)
-	uiAssertSingleDelivery(t, uiDrainBoardRole(t, exec, session.InterjectionTargetWorker),
+	uiAssertSingleDelivery(t, uiDrainBoardRole(t, exec, sofasession.InterjectionTargetWorker),
 		bothID, "both", "both sessions note", true)
-	require.Empty(t, uiDrainBoardRole(t, exec, session.InterjectionTargetWorker))
+	require.Empty(t, uiDrainBoardRole(t, exec, sofasession.InterjectionTargetWorker))
 	uiAssertSingleDelivery(t, uiDrainBoardRole(t, exec, sofasession.InterjectionTargetQC),
 		bothID, "both", "both sessions note", true)
 	require.Empty(t, uiDrainBoardRole(t, exec, sofasession.InterjectionTargetQC))
@@ -149,7 +148,7 @@ func uiStartBoardWorkerAttempt(t *testing.T, h *uiContractHarness, spec uiBoardW
 		attempt:      spec.attempt,
 		started:      make(chan struct{}),
 		roleRequests: make(chan string),
-		deliveries:   make(chan []session.HumanInterjection),
+		deliveries:   make(chan []sofasession.HumanInterjection),
 		errCh:        make(chan error, 1),
 	}
 	builtin := nibexecutor.NewBuiltinExecutor()
@@ -190,7 +189,7 @@ func uiStartBoardWorkerAttempt(t *testing.T, h *uiContractHarness, spec uiBoardW
 	return exec
 }
 
-func uiDrainBoardRole(t *testing.T, exec *uiBoardExecutor, role string) []session.HumanInterjection {
+func uiDrainBoardRole(t *testing.T, exec *uiBoardExecutor, role string) []sofasession.HumanInterjection {
 	t.Helper()
 	select {
 	case exec.roleRequests <- role:
@@ -209,7 +208,7 @@ func uiDrainBoardRole(t *testing.T, exec *uiBoardExecutor, role string) []sessio
 	}
 }
 
-func uiAssertSingleDelivery(t *testing.T, delivered []session.HumanInterjection, id, target, message string, wait bool) {
+func uiAssertSingleDelivery(t *testing.T, delivered []sofasession.HumanInterjection, id, target, message string, wait bool) {
 	t.Helper()
 	require.Len(t, delivered, 1)
 	require.Equal(t, id, delivered[0].ID)
@@ -260,7 +259,7 @@ func uiAssertPersistedWorkerMessage(t *testing.T, board uiPersistedBoard, wantID
 	require.Equal(t, wantID, entry.ID)
 	require.Equal(t, uint64(11), entry.TimelineSeq)
 	require.Equal(t, uint64(5), entry.Epoch)
-	require.Equal(t, session.ConversationKindHumanMessage, entry.Kind)
+	require.Equal(t, sofasession.ConversationKindHumanMessage, entry.Kind)
 	require.Equal(t, "please inspect artifacts", entry.Text)
 	require.Equal(t, "worker", entry.Target)
 	require.True(t, entry.WaitForConfirmation)
@@ -281,7 +280,7 @@ func uiAssertPersistedTargets(t *testing.T, board uiPersistedBoard, firstID stri
 	require.Equal(t, firstID, board.Interjections[0].ID)
 	require.Len(t, board.Conversation, 3)
 	require.Equal(t, uint64(13), board.Conversation[2].TimelineSeq)
-	require.Equal(t, session.ConversationKindHumanMessage, board.Conversation[2].Kind)
+	require.Equal(t, sofasession.ConversationKindHumanMessage, board.Conversation[2].Kind)
 	require.Equal(t, "both sessions note", board.Conversation[2].Text)
 	require.True(t, board.Conversation[2].WaitForConfirmation)
 	require.True(t, board.Conversation[2].CreatedAt.Equal(fixed))
@@ -354,9 +353,9 @@ func TestUIContractParity_BoardBrowserPostRecoversFromTransientDeliveryFailure(t
 
 	uiWaitBoardEnqueueAccepted(t, h, 1)
 	uiAssertBoardEnqueueRecovered(t, h)
-	uiAssertSingleDelivery(t, uiDrainBoardRole(t, exec, session.InterjectionTargetWorker),
+	uiAssertSingleDelivery(t, uiDrainBoardRole(t, exec, sofasession.InterjectionTargetWorker),
 		id, "worker", "retry me", true)
-	require.Empty(t, uiDrainBoardRole(t, exec, session.InterjectionTargetWorker))
+	require.Empty(t, uiDrainBoardRole(t, exec, sofasession.InterjectionTargetWorker))
 	uiAssertSinglePersistedInterjection(t, h, id, "retry me", "worker")
 }
 
@@ -395,9 +394,9 @@ func TestUIContractParity_BoardBrowserPostRecoversAfterWorkerFailover(t *testing
 	replacement := <-replacementCh
 	uiWaitBoardEnqueueAccepted(t, h, 1)
 	uiAssertBoardEnqueueRecovered(t, h)
-	uiAssertSingleDelivery(t, uiDrainBoardRole(t, replacement, session.InterjectionTargetWorker),
+	uiAssertSingleDelivery(t, uiDrainBoardRole(t, replacement, sofasession.InterjectionTargetWorker),
 		id, "worker", "survive worker failover", true)
-	require.Empty(t, uiDrainBoardRole(t, replacement, session.InterjectionTargetWorker))
+	require.Empty(t, uiDrainBoardRole(t, replacement, sofasession.InterjectionTargetWorker))
 	uiAssertSinglePersistedInterjection(t, h, id, "survive worker failover", "worker")
 }
 
@@ -458,13 +457,13 @@ func TestUIContractParity_BoardPostRetryAndIdempotentDelivery(t *testing.T) {
 
 	uiWaitBoardEnqueueAccepted(t, h, 1)
 	uiAssertBoardEnqueueRecovered(t, h)
-	uiAssertSingleDelivery(t, uiDrainBoardRole(t, exec, session.InterjectionTargetWorker),
+	uiAssertSingleDelivery(t, uiDrainBoardRole(t, exec, sofasession.InterjectionTargetWorker),
 		"msg-retry-1", "worker", "retry me", true)
-	require.Empty(t, uiDrainBoardRole(t, exec, session.InterjectionTargetWorker))
+	require.Empty(t, uiDrainBoardRole(t, exec, sofasession.InterjectionTargetWorker))
 
 	replay := uiPostBoardMessage(t, h, payload)
 	uiAssertBoardPostResp(t, replay, "worker", true, 1, 5)
-	require.Empty(t, uiDrainBoardRole(t, exec, session.InterjectionTargetWorker),
+	require.Empty(t, uiDrainBoardRole(t, exec, sofasession.InterjectionTargetWorker),
 		"same-ID replay after delivery must not deliver twice")
 	require.Empty(t, uiDrainBoardRole(t, exec, sofasession.InterjectionTargetQC))
 	uiAssertSinglePersistedInterjection(t, h, "msg-retry-1", "retry me", "worker")
@@ -497,13 +496,13 @@ func TestUIContractParity_BoardBothReplayIsPerRoleIdempotent(t *testing.T) {
 	}
 	first := uiPostBoardMessage(t, h, payload)
 	uiAssertBoardPostResp(t, first, "both", true, 1, 5)
-	uiAssertSingleDelivery(t, uiDrainBoardRole(t, exec, session.InterjectionTargetWorker),
+	uiAssertSingleDelivery(t, uiDrainBoardRole(t, exec, sofasession.InterjectionTargetWorker),
 		"msg-both-1", "both", "both retry", true)
-	require.Empty(t, uiDrainBoardRole(t, exec, session.InterjectionTargetWorker))
+	require.Empty(t, uiDrainBoardRole(t, exec, sofasession.InterjectionTargetWorker))
 
 	replayBeforeQC := uiPostBoardMessage(t, h, payload)
 	uiAssertBoardPostResp(t, replayBeforeQC, "both", true, 1, 5)
-	require.Empty(t, uiDrainBoardRole(t, exec, session.InterjectionTargetWorker),
+	require.Empty(t, uiDrainBoardRole(t, exec, sofasession.InterjectionTargetWorker),
 		"worker role must not receive the replayed message twice")
 	uiAssertSingleDelivery(t, uiDrainBoardRole(t, exec, sofasession.InterjectionTargetQC),
 		"msg-both-1", "both", "both retry", true)
@@ -511,7 +510,7 @@ func TestUIContractParity_BoardBothReplayIsPerRoleIdempotent(t *testing.T) {
 
 	replayAfterBoth := uiPostBoardMessage(t, h, payload)
 	uiAssertBoardPostResp(t, replayAfterBoth, "both", true, 1, 5)
-	require.Empty(t, uiDrainBoardRole(t, exec, session.InterjectionTargetWorker))
+	require.Empty(t, uiDrainBoardRole(t, exec, sofasession.InterjectionTargetWorker))
 	require.Empty(t, uiDrainBoardRole(t, exec, sofasession.InterjectionTargetQC))
 	uiAssertSinglePersistedInterjection(t, h, "msg-both-1", "both retry", "both")
 }

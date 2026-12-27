@@ -2060,7 +2060,7 @@ func (b *workerRunBundle) flushEventStream() {
 // them into the worker's static allowlist before the runner starts. Requested prefill paths on a
 // decision answer are never treated as grants.
 func effectiveWritablePathsForRun(task nibworker.AssignedTask, payload SofaWorkerTaskPayload) ([]string, error) {
-	payloadGrants, err := nibsession.ValidateWritablePathGrant(payload.GrantedWritablePaths)
+	payloadGrants, err := session.ValidateWritablePathGrant(payload.GrantedWritablePaths)
 	if err != nil {
 		return nil, fmt.Errorf("sofa executor: invalid granted_writable_paths in worker payload: %w", err)
 	}
@@ -2121,7 +2121,7 @@ func decisionAnswerWritablePathGrants(raw json.RawMessage) ([]string, error) {
 	if err := json.Unmarshal(rawGrants, &grants); err != nil {
 		return nil, fmt.Errorf("granted_writable_paths must be an array of workspace-relative paths: %w", err)
 	}
-	return nibsession.ValidateWritablePathGrant(grants)
+	return session.ValidateWritablePathGrant(grants)
 }
 
 // validateEffectiveWritablePathMountBudget rejects grant expansions that would push a

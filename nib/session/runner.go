@@ -99,6 +99,13 @@ type GenericPhaseConfig struct {
 	LockedPhasePolicy *LockedPhasePolicy
 	// ReadOnlyCheckpointRole marks this phase as a read-only checkpoint role.
 	ReadOnlyCheckpointRole bool
+	// ReadOnlyBudgetExempt exempts this phase from the read-only exploration budget.
+	ReadOnlyBudgetExempt bool
+	// ExemptProtocolTools lists explicit protocol tool names that never consume the read budget.
+	ExemptProtocolTools []string
+	// ForbiddenControlDirs lists workspace-relative control directories rejected by decision
+	// writable-path grants. Empty falls back to .git and .nib.
+	ForbiddenControlDirs []string
 	// NoChangeGuidanceNote is appended to no-change checkpoint watchdog guidance.
 	NoChangeGuidanceNote string
 	// PreTurnPrompt optionally transforms each turn prompt before it is sent (for example
@@ -489,6 +496,9 @@ func genericGateControllerConfig(
 		HandoffPolicy:                   cfg.HandoffPolicy,
 		LockedPhasePolicy:               cfg.LockedPhasePolicy,
 		ReadOnlyCheckpointRole:          cfg.ReadOnlyCheckpointRole,
+		ReadOnlyBudgetExempt:            cfg.ReadOnlyBudgetExempt,
+		ExemptProtocolTools:             cfg.ExemptProtocolTools,
+		ForbiddenControlDirs:            cfg.ForbiddenControlDirs,
 		NoChangeGuidanceNote:            cfg.NoChangeGuidanceNote,
 		SuppressHumanBoardGate:          cfg.SuppressHumanBoardGate,
 		SessionRole:                     cfg.SessionRole,
@@ -1579,7 +1589,7 @@ func humanPauseReminderPrompt() string {
 // effectiveDiarySummary resolves the recent-diary summary injected into prompts and recovery
 // handoffs. Read-only roles and suppressed sessions never receive a fallback summary.
 func effectiveDiarySummary(gates *GateController, role, fallback string) string {
-	if diarySummarySuppressedRole(gates, role) {
+	if gates != nil && gates.IsReadOnlyCheckpointRole() {
 		return ""
 	}
 	if gates != nil {
@@ -1594,7 +1604,7 @@ func effectiveDiarySummary(gates *GateController, role, fallback string) string 
 // and fallback diary summaries. Read-only phases and explicitly suppressed phases are both covered.
 func diarySummarySuppressed(cfg GenericPhaseConfig, gates *GateController) bool {
 	if cfg.ReadOnly || cfg.ReadOnlyCheckpointRole || cfg.Policy.SuppressDiarySummary || cfg.Policy.IsReadOnlyRole(cfg.SessionRole) ||
-		IsExemptSession(cfg.SessionRole, cfg.BaseSession.PermissionMode) {
+		IsExemptSession(cfg.BaseSession.PermissionMode, cfg.ReadOnlyBudgetExempt) {
 		return true
 	}
 	return diarySummarySuppressedRole(gates, cfg.SessionRole)
@@ -1609,7 +1619,7 @@ func diarySummarySuppressedRole(gates *GateController, role string) bool {
 	return gates.policy.SuppressDiarySummary ||
 		gates.IsReadOnlyCheckpointRole() ||
 		gates.policy.IsReadOnlyRole(role) ||
-		IsExemptSession(role, gates.permissionMode)
+		IsExemptSession(gates.permissionMode, gates.readOnlyBudgetExempt)
 }
 
 func recentDiariesForPrompt(gates *GateController) []CheckpointDiary {

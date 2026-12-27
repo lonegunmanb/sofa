@@ -770,7 +770,7 @@ func writablePathGrantInput(value any, field string, required bool) ([]string, e
 		}
 		return nil, nil
 	}
-	if _, err := session.ValidateWritablePathGrant(raw); err != nil {
+	if _, err := sofasession.ValidateWritablePathGrant(raw); err != nil {
 		return nil, invalidParams("%v", err)
 	}
 	return raw, nil

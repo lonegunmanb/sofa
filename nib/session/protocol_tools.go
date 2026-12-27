@@ -387,7 +387,11 @@ func requestDecisionHandler(gates *GateController, name string) runtime.ToolHand
 			recordProtocolRejection(gates)
 			return modelProtocolRejection(fmt.Sprintf("invalid %s arguments: %v", name, err)), nil
 		}
-		if err := req.NormalizeAndValidate(true, false); err != nil {
+		forbiddenControlDirs := []string(nil)
+		if gates != nil {
+			forbiddenControlDirs = gates.ForbiddenControlDirs()
+		}
+		if err := req.NormalizeAndValidateWithControlDirs(false, false, forbiddenControlDirs); err != nil {
 			recordProtocolRejection(gates)
 			return namedProtocolRejection(name, err.Error()), nil
 		}
