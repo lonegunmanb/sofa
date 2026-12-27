@@ -1839,6 +1839,8 @@ func runSpoolUnavailableBacklog(t *testing.T, blockFallback bool) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "spool")
 	t.Setenv("TMPDIR", dir)
+	t.Setenv("TMP", dir)
+	t.Setenv("TEMP", dir)
 	if blockFallback {
 		blocked := filepath.Join(root, "blocked")
 		require.NoError(t, os.WriteFile(blocked, []byte("x"), 0o600))
@@ -1924,6 +1926,8 @@ func TestSlice290cQCSpoolWriteFailureKeepsBoundAndReplays(t *testing.T) {
 	spoolDir := filepath.Join(t.TempDir(), "spool")
 	require.NoError(t, os.Mkdir(spoolDir, 0o700))
 	t.Setenv("TMPDIR", spoolDir)
+	t.Setenv("TMP", spoolDir)
+	t.Setenv("TEMP", spoolDir)
 	tasks, gate := batchActors()
 	upA := batchSpec(batchNamespace, "s290c-r3-write-a")
 	childA := batchChild("s290c-r3-child-a", batchDep(upA, model.DepOnCompleted))
