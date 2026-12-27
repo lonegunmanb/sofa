@@ -321,6 +321,13 @@ const (
 	RuntimeService_DrainDecisions_FullMethodName    = "/nib.executor.v1.RuntimeService/DrainDecisions"
 	RuntimeService_PrepareHostHelper_FullMethodName = "/nib.executor.v1.RuntimeService/PrepareHostHelper"
 	RuntimeService_WatchPause_FullMethodName        = "/nib.executor.v1.RuntimeService/WatchPause"
+	RuntimeService_CreateSandbox_FullMethodName     = "/nib.executor.v1.RuntimeService/CreateSandbox"
+	RuntimeService_CreateContainer_FullMethodName   = "/nib.executor.v1.RuntimeService/CreateContainer"
+	RuntimeService_StartContainer_FullMethodName    = "/nib.executor.v1.RuntimeService/StartContainer"
+	RuntimeService_ExecStream_FullMethodName        = "/nib.executor.v1.RuntimeService/ExecStream"
+	RuntimeService_ForwardEndpoint_FullMethodName   = "/nib.executor.v1.RuntimeService/ForwardEndpoint"
+	RuntimeService_RemoveContainer_FullMethodName   = "/nib.executor.v1.RuntimeService/RemoveContainer"
+	RuntimeService_DestroySandbox_FullMethodName    = "/nib.executor.v1.RuntimeService/DestroySandbox"
 )
 
 // RuntimeServiceClient is the client API for RuntimeService service.
@@ -360,6 +367,25 @@ type RuntimeServiceClient interface {
 	// WatchPause streams a pause notification when the host requests a
 	// cooperative pause for this execution.
 	WatchPause(ctx context.Context, in *WatchPauseRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[PauseEvent], error)
+	// CreateSandbox allocates a task-owned sandbox (network, optional Docker
+	// nesting sidecar and scratch directory) under host policy enforcement.
+	CreateSandbox(ctx context.Context, in *CreateSandboxRequest, opts ...grpc.CallOption) (*CreateSandboxResponse, error)
+	// CreateContainer creates one container inside an existing sandbox.
+	CreateContainer(ctx context.Context, in *CreateContainerRequest, opts ...grpc.CallOption) (*CreateContainerResponse, error)
+	// StartContainer starts a created container and returns forwarded loopback
+	// ports and the container IP address.
+	StartContainer(ctx context.Context, in *StartContainerRequest, opts ...grpc.CallOption) (*StartContainerResponse, error)
+	// ExecStream runs one command inside a container and streams stdout/stderr
+	// chunks followed by a single terminal frame.
+	ExecStream(ctx context.Context, in *ExecStreamRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ExecStreamChunk], error)
+	// ForwardEndpoint resolves a reachable host endpoint for a container port or
+	// a scratch Unix domain socket.
+	ForwardEndpoint(ctx context.Context, in *ForwardEndpointRequest, opts ...grpc.CallOption) (*ForwardEndpointResponse, error)
+	// RemoveContainer removes one container from its sandbox.
+	RemoveContainer(ctx context.Context, in *RemoveContainerRequest, opts ...grpc.CallOption) (*RemoveContainerResponse, error)
+	// DestroySandbox tears down a sandbox, its containers, network and scratch
+	// directory.
+	DestroySandbox(ctx context.Context, in *DestroySandboxRequest, opts ...grpc.CallOption) (*DestroySandboxResponse, error)
 }
 
 type runtimeServiceClient struct {
@@ -481,6 +507,85 @@ func (c *runtimeServiceClient) WatchPause(ctx context.Context, in *WatchPauseReq
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type RuntimeService_WatchPauseClient = grpc.ServerStreamingClient[PauseEvent]
 
+func (c *runtimeServiceClient) CreateSandbox(ctx context.Context, in *CreateSandboxRequest, opts ...grpc.CallOption) (*CreateSandboxResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CreateSandboxResponse)
+	err := c.cc.Invoke(ctx, RuntimeService_CreateSandbox_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *runtimeServiceClient) CreateContainer(ctx context.Context, in *CreateContainerRequest, opts ...grpc.CallOption) (*CreateContainerResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CreateContainerResponse)
+	err := c.cc.Invoke(ctx, RuntimeService_CreateContainer_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *runtimeServiceClient) StartContainer(ctx context.Context, in *StartContainerRequest, opts ...grpc.CallOption) (*StartContainerResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(StartContainerResponse)
+	err := c.cc.Invoke(ctx, RuntimeService_StartContainer_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *runtimeServiceClient) ExecStream(ctx context.Context, in *ExecStreamRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ExecStreamChunk], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &RuntimeService_ServiceDesc.Streams[3], RuntimeService_ExecStream_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[ExecStreamRequest, ExecStreamChunk]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type RuntimeService_ExecStreamClient = grpc.ServerStreamingClient[ExecStreamChunk]
+
+func (c *runtimeServiceClient) ForwardEndpoint(ctx context.Context, in *ForwardEndpointRequest, opts ...grpc.CallOption) (*ForwardEndpointResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ForwardEndpointResponse)
+	err := c.cc.Invoke(ctx, RuntimeService_ForwardEndpoint_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *runtimeServiceClient) RemoveContainer(ctx context.Context, in *RemoveContainerRequest, opts ...grpc.CallOption) (*RemoveContainerResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RemoveContainerResponse)
+	err := c.cc.Invoke(ctx, RuntimeService_RemoveContainer_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *runtimeServiceClient) DestroySandbox(ctx context.Context, in *DestroySandboxRequest, opts ...grpc.CallOption) (*DestroySandboxResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DestroySandboxResponse)
+	err := c.cc.Invoke(ctx, RuntimeService_DestroySandbox_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // RuntimeServiceServer is the server API for RuntimeService service.
 // All implementations must embed UnimplementedRuntimeServiceServer
 // for forward compatibility.
@@ -518,6 +623,25 @@ type RuntimeServiceServer interface {
 	// WatchPause streams a pause notification when the host requests a
 	// cooperative pause for this execution.
 	WatchPause(*WatchPauseRequest, grpc.ServerStreamingServer[PauseEvent]) error
+	// CreateSandbox allocates a task-owned sandbox (network, optional Docker
+	// nesting sidecar and scratch directory) under host policy enforcement.
+	CreateSandbox(context.Context, *CreateSandboxRequest) (*CreateSandboxResponse, error)
+	// CreateContainer creates one container inside an existing sandbox.
+	CreateContainer(context.Context, *CreateContainerRequest) (*CreateContainerResponse, error)
+	// StartContainer starts a created container and returns forwarded loopback
+	// ports and the container IP address.
+	StartContainer(context.Context, *StartContainerRequest) (*StartContainerResponse, error)
+	// ExecStream runs one command inside a container and streams stdout/stderr
+	// chunks followed by a single terminal frame.
+	ExecStream(*ExecStreamRequest, grpc.ServerStreamingServer[ExecStreamChunk]) error
+	// ForwardEndpoint resolves a reachable host endpoint for a container port or
+	// a scratch Unix domain socket.
+	ForwardEndpoint(context.Context, *ForwardEndpointRequest) (*ForwardEndpointResponse, error)
+	// RemoveContainer removes one container from its sandbox.
+	RemoveContainer(context.Context, *RemoveContainerRequest) (*RemoveContainerResponse, error)
+	// DestroySandbox tears down a sandbox, its containers, network and scratch
+	// directory.
+	DestroySandbox(context.Context, *DestroySandboxRequest) (*DestroySandboxResponse, error)
 	mustEmbedUnimplementedRuntimeServiceServer()
 }
 
@@ -554,6 +678,27 @@ func (UnimplementedRuntimeServiceServer) PrepareHostHelper(context.Context, *Pre
 }
 func (UnimplementedRuntimeServiceServer) WatchPause(*WatchPauseRequest, grpc.ServerStreamingServer[PauseEvent]) error {
 	return status.Error(codes.Unimplemented, "method WatchPause not implemented")
+}
+func (UnimplementedRuntimeServiceServer) CreateSandbox(context.Context, *CreateSandboxRequest) (*CreateSandboxResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CreateSandbox not implemented")
+}
+func (UnimplementedRuntimeServiceServer) CreateContainer(context.Context, *CreateContainerRequest) (*CreateContainerResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CreateContainer not implemented")
+}
+func (UnimplementedRuntimeServiceServer) StartContainer(context.Context, *StartContainerRequest) (*StartContainerResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method StartContainer not implemented")
+}
+func (UnimplementedRuntimeServiceServer) ExecStream(*ExecStreamRequest, grpc.ServerStreamingServer[ExecStreamChunk]) error {
+	return status.Error(codes.Unimplemented, "method ExecStream not implemented")
+}
+func (UnimplementedRuntimeServiceServer) ForwardEndpoint(context.Context, *ForwardEndpointRequest) (*ForwardEndpointResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ForwardEndpoint not implemented")
+}
+func (UnimplementedRuntimeServiceServer) RemoveContainer(context.Context, *RemoveContainerRequest) (*RemoveContainerResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method RemoveContainer not implemented")
+}
+func (UnimplementedRuntimeServiceServer) DestroySandbox(context.Context, *DestroySandboxRequest) (*DestroySandboxResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method DestroySandbox not implemented")
 }
 func (UnimplementedRuntimeServiceServer) mustEmbedUnimplementedRuntimeServiceServer() {}
 func (UnimplementedRuntimeServiceServer) testEmbeddedByValue()                        {}
@@ -713,6 +858,125 @@ func _RuntimeService_WatchPause_Handler(srv interface{}, stream grpc.ServerStrea
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type RuntimeService_WatchPauseServer = grpc.ServerStreamingServer[PauseEvent]
 
+func _RuntimeService_CreateSandbox_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CreateSandboxRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RuntimeServiceServer).CreateSandbox(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RuntimeService_CreateSandbox_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RuntimeServiceServer).CreateSandbox(ctx, req.(*CreateSandboxRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RuntimeService_CreateContainer_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CreateContainerRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RuntimeServiceServer).CreateContainer(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RuntimeService_CreateContainer_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RuntimeServiceServer).CreateContainer(ctx, req.(*CreateContainerRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RuntimeService_StartContainer_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StartContainerRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RuntimeServiceServer).StartContainer(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RuntimeService_StartContainer_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RuntimeServiceServer).StartContainer(ctx, req.(*StartContainerRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RuntimeService_ExecStream_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(ExecStreamRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(RuntimeServiceServer).ExecStream(m, &grpc.GenericServerStream[ExecStreamRequest, ExecStreamChunk]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type RuntimeService_ExecStreamServer = grpc.ServerStreamingServer[ExecStreamChunk]
+
+func _RuntimeService_ForwardEndpoint_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ForwardEndpointRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RuntimeServiceServer).ForwardEndpoint(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RuntimeService_ForwardEndpoint_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RuntimeServiceServer).ForwardEndpoint(ctx, req.(*ForwardEndpointRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RuntimeService_RemoveContainer_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RemoveContainerRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RuntimeServiceServer).RemoveContainer(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RuntimeService_RemoveContainer_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RuntimeServiceServer).RemoveContainer(ctx, req.(*RemoveContainerRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RuntimeService_DestroySandbox_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DestroySandboxRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RuntimeServiceServer).DestroySandbox(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RuntimeService_DestroySandbox_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RuntimeServiceServer).DestroySandbox(ctx, req.(*DestroySandboxRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // RuntimeService_ServiceDesc is the grpc.ServiceDesc for RuntimeService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -744,6 +1008,30 @@ var RuntimeService_ServiceDesc = grpc.ServiceDesc{
 			MethodName: "PrepareHostHelper",
 			Handler:    _RuntimeService_PrepareHostHelper_Handler,
 		},
+		{
+			MethodName: "CreateSandbox",
+			Handler:    _RuntimeService_CreateSandbox_Handler,
+		},
+		{
+			MethodName: "CreateContainer",
+			Handler:    _RuntimeService_CreateContainer_Handler,
+		},
+		{
+			MethodName: "StartContainer",
+			Handler:    _RuntimeService_StartContainer_Handler,
+		},
+		{
+			MethodName: "ForwardEndpoint",
+			Handler:    _RuntimeService_ForwardEndpoint_Handler,
+		},
+		{
+			MethodName: "RemoveContainer",
+			Handler:    _RuntimeService_RemoveContainer_Handler,
+		},
+		{
+			MethodName: "DestroySandbox",
+			Handler:    _RuntimeService_DestroySandbox_Handler,
+		},
 	},
 	Streams: []grpc.StreamDesc{
 		{
@@ -759,6 +1047,11 @@ var RuntimeService_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "WatchPause",
 			Handler:       _RuntimeService_WatchPause_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "ExecStream",
+			Handler:       _RuntimeService_ExecStream_Handler,
 			ServerStreams: true,
 		},
 	},

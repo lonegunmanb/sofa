@@ -1127,11 +1127,15 @@ func (*DescribeRuntimeRequest) Descriptor() ([]byte, []int) {
 }
 
 type SandboxCapability struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Available     bool                   `protobuf:"varint,1,opt,name=available,proto3" json:"available,omitempty"`
-	Endpoint      string                 `protobuf:"bytes,2,opt,name=endpoint,proto3" json:"endpoint,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state                protoimpl.MessageState `protogen:"open.v1"`
+	Available            bool                   `protobuf:"varint,1,opt,name=available,proto3" json:"available,omitempty"`
+	Endpoint             string                 `protobuf:"bytes,2,opt,name=endpoint,proto3" json:"endpoint,omitempty"`
+	ScratchDir           string                 `protobuf:"bytes,3,opt,name=scratch_dir,json=scratchDir,proto3" json:"scratch_dir,omitempty"`
+	SupportedRuntimes    []string               `protobuf:"bytes,4,rep,name=supported_runtimes,json=supportedRuntimes,proto3" json:"supported_runtimes,omitempty"`
+	DockerNestingAllowed bool                   `protobuf:"varint,5,opt,name=docker_nesting_allowed,json=dockerNestingAllowed,proto3" json:"docker_nesting_allowed,omitempty"`
+	NamedHostMounts      []string               `protobuf:"bytes,6,rep,name=named_host_mounts,json=namedHostMounts,proto3" json:"named_host_mounts,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *SandboxCapability) Reset() {
@@ -1176,6 +1180,34 @@ func (x *SandboxCapability) GetEndpoint() string {
 		return x.Endpoint
 	}
 	return ""
+}
+
+func (x *SandboxCapability) GetScratchDir() string {
+	if x != nil {
+		return x.ScratchDir
+	}
+	return ""
+}
+
+func (x *SandboxCapability) GetSupportedRuntimes() []string {
+	if x != nil {
+		return x.SupportedRuntimes
+	}
+	return nil
+}
+
+func (x *SandboxCapability) GetDockerNestingAllowed() bool {
+	if x != nil {
+		return x.DockerNestingAllowed
+	}
+	return false
+}
+
+func (x *SandboxCapability) GetNamedHostMounts() []string {
+	if x != nil {
+		return x.NamedHostMounts
+	}
+	return nil
 }
 
 type LLMProxyCapability struct {
@@ -2437,6 +2469,1014 @@ func (x *PrepareHostHelperResponse) GetEnv() []string {
 	return nil
 }
 
+type SandboxResources struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	MilliCpu      int64                  `protobuf:"varint,1,opt,name=milli_cpu,json=milliCpu,proto3" json:"milli_cpu,omitempty"`
+	MemoryBytes   uint64                 `protobuf:"varint,2,opt,name=memory_bytes,json=memoryBytes,proto3" json:"memory_bytes,omitempty"`
+	Devices       []string               `protobuf:"bytes,3,rep,name=devices,proto3" json:"devices,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SandboxResources) Reset() {
+	*x = SandboxResources{}
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[38]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SandboxResources) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SandboxResources) ProtoMessage() {}
+
+func (x *SandboxResources) ProtoReflect() protoreflect.Message {
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[38]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SandboxResources.ProtoReflect.Descriptor instead.
+func (*SandboxResources) Descriptor() ([]byte, []int) {
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{38}
+}
+
+func (x *SandboxResources) GetMilliCpu() int64 {
+	if x != nil {
+		return x.MilliCpu
+	}
+	return 0
+}
+
+func (x *SandboxResources) GetMemoryBytes() uint64 {
+	if x != nil {
+		return x.MemoryBytes
+	}
+	return 0
+}
+
+func (x *SandboxResources) GetDevices() []string {
+	if x != nil {
+		return x.Devices
+	}
+	return nil
+}
+
+type CreateSandboxRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Runtime       string                 `protobuf:"bytes,1,opt,name=runtime,proto3" json:"runtime,omitempty"`                                   // "podman"|"docker"|"nerdctl"|"katacontainer"|"host"
+	Driver        string                 `protobuf:"bytes,2,opt,name=driver,proto3" json:"driver,omitempty"`                                     // optional (e.g. katacontainer's "nerdctl"|"docker")
+	Network       string                 `protobuf:"bytes,3,opt,name=network,proto3" json:"network,omitempty"`                                   // "none" (default) | "bridge"
+	DockerNesting bool                   `protobuf:"varint,4,opt,name=docker_nesting,json=dockerNesting,proto3" json:"docker_nesting,omitempty"` // must match the host WorkerSandboxPolicy allowlist
+	Resources     *SandboxResources      `protobuf:"bytes,5,opt,name=resources,proto3" json:"resources,omitempty"`
+	Labels        map[string]string      `protobuf:"bytes,6,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CreateSandboxRequest) Reset() {
+	*x = CreateSandboxRequest{}
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[39]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CreateSandboxRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CreateSandboxRequest) ProtoMessage() {}
+
+func (x *CreateSandboxRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[39]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CreateSandboxRequest.ProtoReflect.Descriptor instead.
+func (*CreateSandboxRequest) Descriptor() ([]byte, []int) {
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{39}
+}
+
+func (x *CreateSandboxRequest) GetRuntime() string {
+	if x != nil {
+		return x.Runtime
+	}
+	return ""
+}
+
+func (x *CreateSandboxRequest) GetDriver() string {
+	if x != nil {
+		return x.Driver
+	}
+	return ""
+}
+
+func (x *CreateSandboxRequest) GetNetwork() string {
+	if x != nil {
+		return x.Network
+	}
+	return ""
+}
+
+func (x *CreateSandboxRequest) GetDockerNesting() bool {
+	if x != nil {
+		return x.DockerNesting
+	}
+	return false
+}
+
+func (x *CreateSandboxRequest) GetResources() *SandboxResources {
+	if x != nil {
+		return x.Resources
+	}
+	return nil
+}
+
+func (x *CreateSandboxRequest) GetLabels() map[string]string {
+	if x != nil {
+		return x.Labels
+	}
+	return nil
+}
+
+type CreateSandboxResponse struct {
+	state                protoimpl.MessageState `protogen:"open.v1"`
+	SandboxId            string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
+	NetworkName          string                 `protobuf:"bytes,2,opt,name=network_name,json=networkName,proto3" json:"network_name,omitempty"`
+	DockerHost           string                 `protobuf:"bytes,3,opt,name=docker_host,json=dockerHost,proto3" json:"docker_host,omitempty"`
+	DockerTlsCertSubpath string                 `protobuf:"bytes,4,opt,name=docker_tls_cert_subpath,json=dockerTlsCertSubpath,proto3" json:"docker_tls_cert_subpath,omitempty"` // read-only client cert subpath relative to scratch_dir
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
+}
+
+func (x *CreateSandboxResponse) Reset() {
+	*x = CreateSandboxResponse{}
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[40]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CreateSandboxResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CreateSandboxResponse) ProtoMessage() {}
+
+func (x *CreateSandboxResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[40]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CreateSandboxResponse.ProtoReflect.Descriptor instead.
+func (*CreateSandboxResponse) Descriptor() ([]byte, []int) {
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{40}
+}
+
+func (x *CreateSandboxResponse) GetSandboxId() string {
+	if x != nil {
+		return x.SandboxId
+	}
+	return ""
+}
+
+func (x *CreateSandboxResponse) GetNetworkName() string {
+	if x != nil {
+		return x.NetworkName
+	}
+	return ""
+}
+
+func (x *CreateSandboxResponse) GetDockerHost() string {
+	if x != nil {
+		return x.DockerHost
+	}
+	return ""
+}
+
+func (x *CreateSandboxResponse) GetDockerTlsCertSubpath() string {
+	if x != nil {
+		return x.DockerTlsCertSubpath
+	}
+	return ""
+}
+
+type ContainerMount struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	HostSubpath   string                 `protobuf:"bytes,1,opt,name=host_subpath,json=hostSubpath,proto3" json:"host_subpath,omitempty"`       // mutually exclusive with named_mount (relative to scratch_dir)
+	NamedMount    string                 `protobuf:"bytes,2,opt,name=named_mount,json=namedMount,proto3" json:"named_mount,omitempty"`          // mutually exclusive with host_subpath (host allowlisted read-only named mount)
+	ContainerPath string                 `protobuf:"bytes,3,opt,name=container_path,json=containerPath,proto3" json:"container_path,omitempty"` // valid POSIX absolute path inside the container
+	ReadOnly      bool                   `protobuf:"varint,4,opt,name=read_only,json=readOnly,proto3" json:"read_only,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ContainerMount) Reset() {
+	*x = ContainerMount{}
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[41]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ContainerMount) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ContainerMount) ProtoMessage() {}
+
+func (x *ContainerMount) ProtoReflect() protoreflect.Message {
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[41]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ContainerMount.ProtoReflect.Descriptor instead.
+func (*ContainerMount) Descriptor() ([]byte, []int) {
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{41}
+}
+
+func (x *ContainerMount) GetHostSubpath() string {
+	if x != nil {
+		return x.HostSubpath
+	}
+	return ""
+}
+
+func (x *ContainerMount) GetNamedMount() string {
+	if x != nil {
+		return x.NamedMount
+	}
+	return ""
+}
+
+func (x *ContainerMount) GetContainerPath() string {
+	if x != nil {
+		return x.ContainerPath
+	}
+	return ""
+}
+
+func (x *ContainerMount) GetReadOnly() bool {
+	if x != nil {
+		return x.ReadOnly
+	}
+	return false
+}
+
+type CreateContainerRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
+	RoleName      string                 `protobuf:"bytes,2,opt,name=role_name,json=roleName,proto3" json:"role_name,omitempty"`
+	Image         string                 `protobuf:"bytes,3,opt,name=image,proto3" json:"image,omitempty"`
+	Command       []string               `protobuf:"bytes,4,rep,name=command,proto3" json:"command,omitempty"`
+	Args          []string               `protobuf:"bytes,5,rep,name=args,proto3" json:"args,omitempty"`
+	WorkingDir    string                 `protobuf:"bytes,6,opt,name=working_dir,json=workingDir,proto3" json:"working_dir,omitempty"`
+	Env           map[string]string      `protobuf:"bytes,7,rep,name=env,proto3" json:"env,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Mounts        []*ContainerMount      `protobuf:"bytes,8,rep,name=mounts,proto3" json:"mounts,omitempty"`
+	ExposePorts   []uint32               `protobuf:"varint,9,rep,packed,name=expose_ports,json=exposePorts,proto3" json:"expose_ports,omitempty"`
+	UseLlmProxy   bool                   `protobuf:"varint,10,opt,name=use_llm_proxy,json=useLlmProxy,proto3" json:"use_llm_proxy,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CreateContainerRequest) Reset() {
+	*x = CreateContainerRequest{}
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[42]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CreateContainerRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CreateContainerRequest) ProtoMessage() {}
+
+func (x *CreateContainerRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[42]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CreateContainerRequest.ProtoReflect.Descriptor instead.
+func (*CreateContainerRequest) Descriptor() ([]byte, []int) {
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{42}
+}
+
+func (x *CreateContainerRequest) GetSandboxId() string {
+	if x != nil {
+		return x.SandboxId
+	}
+	return ""
+}
+
+func (x *CreateContainerRequest) GetRoleName() string {
+	if x != nil {
+		return x.RoleName
+	}
+	return ""
+}
+
+func (x *CreateContainerRequest) GetImage() string {
+	if x != nil {
+		return x.Image
+	}
+	return ""
+}
+
+func (x *CreateContainerRequest) GetCommand() []string {
+	if x != nil {
+		return x.Command
+	}
+	return nil
+}
+
+func (x *CreateContainerRequest) GetArgs() []string {
+	if x != nil {
+		return x.Args
+	}
+	return nil
+}
+
+func (x *CreateContainerRequest) GetWorkingDir() string {
+	if x != nil {
+		return x.WorkingDir
+	}
+	return ""
+}
+
+func (x *CreateContainerRequest) GetEnv() map[string]string {
+	if x != nil {
+		return x.Env
+	}
+	return nil
+}
+
+func (x *CreateContainerRequest) GetMounts() []*ContainerMount {
+	if x != nil {
+		return x.Mounts
+	}
+	return nil
+}
+
+func (x *CreateContainerRequest) GetExposePorts() []uint32 {
+	if x != nil {
+		return x.ExposePorts
+	}
+	return nil
+}
+
+func (x *CreateContainerRequest) GetUseLlmProxy() bool {
+	if x != nil {
+		return x.UseLlmProxy
+	}
+	return false
+}
+
+type CreateContainerResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ContainerId   string                 `protobuf:"bytes,1,opt,name=container_id,json=containerId,proto3" json:"container_id,omitempty"`
+	ContainerName string                 `protobuf:"bytes,2,opt,name=container_name,json=containerName,proto3" json:"container_name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CreateContainerResponse) Reset() {
+	*x = CreateContainerResponse{}
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[43]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CreateContainerResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CreateContainerResponse) ProtoMessage() {}
+
+func (x *CreateContainerResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[43]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CreateContainerResponse.ProtoReflect.Descriptor instead.
+func (*CreateContainerResponse) Descriptor() ([]byte, []int) {
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{43}
+}
+
+func (x *CreateContainerResponse) GetContainerId() string {
+	if x != nil {
+		return x.ContainerId
+	}
+	return ""
+}
+
+func (x *CreateContainerResponse) GetContainerName() string {
+	if x != nil {
+		return x.ContainerName
+	}
+	return ""
+}
+
+type StartContainerRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ContainerId   string                 `protobuf:"bytes,1,opt,name=container_id,json=containerId,proto3" json:"container_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StartContainerRequest) Reset() {
+	*x = StartContainerRequest{}
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[44]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StartContainerRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StartContainerRequest) ProtoMessage() {}
+
+func (x *StartContainerRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[44]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StartContainerRequest.ProtoReflect.Descriptor instead.
+func (*StartContainerRequest) Descriptor() ([]byte, []int) {
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{44}
+}
+
+func (x *StartContainerRequest) GetContainerId() string {
+	if x != nil {
+		return x.ContainerId
+	}
+	return ""
+}
+
+type StartContainerResponse struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	ContainerId    string                 `protobuf:"bytes,1,opt,name=container_id,json=containerId,proto3" json:"container_id,omitempty"`
+	ForwardedPorts map[uint32]uint32      `protobuf:"bytes,2,rep,name=forwarded_ports,json=forwardedPorts,proto3" json:"forwarded_ports,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"` // container_port -> loopback host_port
+	ContainerIp    string                 `protobuf:"bytes,3,opt,name=container_ip,json=containerIp,proto3" json:"container_ip,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *StartContainerResponse) Reset() {
+	*x = StartContainerResponse{}
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[45]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StartContainerResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StartContainerResponse) ProtoMessage() {}
+
+func (x *StartContainerResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[45]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StartContainerResponse.ProtoReflect.Descriptor instead.
+func (*StartContainerResponse) Descriptor() ([]byte, []int) {
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{45}
+}
+
+func (x *StartContainerResponse) GetContainerId() string {
+	if x != nil {
+		return x.ContainerId
+	}
+	return ""
+}
+
+func (x *StartContainerResponse) GetForwardedPorts() map[uint32]uint32 {
+	if x != nil {
+		return x.ForwardedPorts
+	}
+	return nil
+}
+
+func (x *StartContainerResponse) GetContainerIp() string {
+	if x != nil {
+		return x.ContainerIp
+	}
+	return ""
+}
+
+type ExecStreamRequest struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	ContainerId    string                 `protobuf:"bytes,1,opt,name=container_id,json=containerId,proto3" json:"container_id,omitempty"`
+	WorkingDir     string                 `protobuf:"bytes,2,opt,name=working_dir,json=workingDir,proto3" json:"working_dir,omitempty"`
+	Command        []string               `protobuf:"bytes,3,rep,name=command,proto3" json:"command,omitempty"`
+	Env            map[string]string      `protobuf:"bytes,4,rep,name=env,proto3" json:"env,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Stdin          []byte                 `protobuf:"bytes,5,opt,name=stdin,proto3" json:"stdin,omitempty"`
+	TimeoutSeconds int32                  `protobuf:"varint,6,opt,name=timeout_seconds,json=timeoutSeconds,proto3" json:"timeout_seconds,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *ExecStreamRequest) Reset() {
+	*x = ExecStreamRequest{}
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[46]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ExecStreamRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ExecStreamRequest) ProtoMessage() {}
+
+func (x *ExecStreamRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[46]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ExecStreamRequest.ProtoReflect.Descriptor instead.
+func (*ExecStreamRequest) Descriptor() ([]byte, []int) {
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{46}
+}
+
+func (x *ExecStreamRequest) GetContainerId() string {
+	if x != nil {
+		return x.ContainerId
+	}
+	return ""
+}
+
+func (x *ExecStreamRequest) GetWorkingDir() string {
+	if x != nil {
+		return x.WorkingDir
+	}
+	return ""
+}
+
+func (x *ExecStreamRequest) GetCommand() []string {
+	if x != nil {
+		return x.Command
+	}
+	return nil
+}
+
+func (x *ExecStreamRequest) GetEnv() map[string]string {
+	if x != nil {
+		return x.Env
+	}
+	return nil
+}
+
+func (x *ExecStreamRequest) GetStdin() []byte {
+	if x != nil {
+		return x.Stdin
+	}
+	return nil
+}
+
+func (x *ExecStreamRequest) GetTimeoutSeconds() int32 {
+	if x != nil {
+		return x.TimeoutSeconds
+	}
+	return 0
+}
+
+type ExecStreamChunk struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Stream        string                 `protobuf:"bytes,1,opt,name=stream,proto3" json:"stream,omitempty"` // "stdout" | "stderr"
+	Data          []byte                 `protobuf:"bytes,2,opt,name=data,proto3" json:"data,omitempty"`
+	Terminal      bool                   `protobuf:"varint,3,opt,name=terminal,proto3" json:"terminal,omitempty"`
+	ExitCode      int32                  `protobuf:"varint,4,opt,name=exit_code,json=exitCode,proto3" json:"exit_code,omitempty"`
+	ErrorMessage  string                 `protobuf:"bytes,5,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"` // matches grpccontrol freeTextFields field 5
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ExecStreamChunk) Reset() {
+	*x = ExecStreamChunk{}
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[47]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ExecStreamChunk) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ExecStreamChunk) ProtoMessage() {}
+
+func (x *ExecStreamChunk) ProtoReflect() protoreflect.Message {
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[47]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ExecStreamChunk.ProtoReflect.Descriptor instead.
+func (*ExecStreamChunk) Descriptor() ([]byte, []int) {
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{47}
+}
+
+func (x *ExecStreamChunk) GetStream() string {
+	if x != nil {
+		return x.Stream
+	}
+	return ""
+}
+
+func (x *ExecStreamChunk) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *ExecStreamChunk) GetTerminal() bool {
+	if x != nil {
+		return x.Terminal
+	}
+	return false
+}
+
+func (x *ExecStreamChunk) GetExitCode() int32 {
+	if x != nil {
+		return x.ExitCode
+	}
+	return 0
+}
+
+func (x *ExecStreamChunk) GetErrorMessage() string {
+	if x != nil {
+		return x.ErrorMessage
+	}
+	return ""
+}
+
+type ForwardEndpointRequest struct {
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	SandboxId         string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
+	ContainerId       string                 `protobuf:"bytes,2,opt,name=container_id,json=containerId,proto3" json:"container_id,omitempty"`                     // mutually exclusive with scratch_uds_subpath
+	ContainerPort     uint32                 `protobuf:"varint,3,opt,name=container_port,json=containerPort,proto3" json:"container_port,omitempty"`              // must be positive and exposed when container_id is set
+	ScratchUdsSubpath string                 `protobuf:"bytes,4,opt,name=scratch_uds_subpath,json=scratchUdsSubpath,proto3" json:"scratch_uds_subpath,omitempty"` // mutually exclusive with container_id (relative to scratch_dir)
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *ForwardEndpointRequest) Reset() {
+	*x = ForwardEndpointRequest{}
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[48]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ForwardEndpointRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ForwardEndpointRequest) ProtoMessage() {}
+
+func (x *ForwardEndpointRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[48]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ForwardEndpointRequest.ProtoReflect.Descriptor instead.
+func (*ForwardEndpointRequest) Descriptor() ([]byte, []int) {
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{48}
+}
+
+func (x *ForwardEndpointRequest) GetSandboxId() string {
+	if x != nil {
+		return x.SandboxId
+	}
+	return ""
+}
+
+func (x *ForwardEndpointRequest) GetContainerId() string {
+	if x != nil {
+		return x.ContainerId
+	}
+	return ""
+}
+
+func (x *ForwardEndpointRequest) GetContainerPort() uint32 {
+	if x != nil {
+		return x.ContainerPort
+	}
+	return 0
+}
+
+func (x *ForwardEndpointRequest) GetScratchUdsSubpath() string {
+	if x != nil {
+		return x.ScratchUdsSubpath
+	}
+	return ""
+}
+
+type ForwardEndpointResponse struct {
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	HostEndpoint      string                 `protobuf:"bytes,1,opt,name=host_endpoint,json=hostEndpoint,proto3" json:"host_endpoint,omitempty"`
+	ContainerEndpoint string                 `protobuf:"bytes,2,opt,name=container_endpoint,json=containerEndpoint,proto3" json:"container_endpoint,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *ForwardEndpointResponse) Reset() {
+	*x = ForwardEndpointResponse{}
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[49]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ForwardEndpointResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ForwardEndpointResponse) ProtoMessage() {}
+
+func (x *ForwardEndpointResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[49]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ForwardEndpointResponse.ProtoReflect.Descriptor instead.
+func (*ForwardEndpointResponse) Descriptor() ([]byte, []int) {
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{49}
+}
+
+func (x *ForwardEndpointResponse) GetHostEndpoint() string {
+	if x != nil {
+		return x.HostEndpoint
+	}
+	return ""
+}
+
+func (x *ForwardEndpointResponse) GetContainerEndpoint() string {
+	if x != nil {
+		return x.ContainerEndpoint
+	}
+	return ""
+}
+
+type RemoveContainerRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ContainerId   string                 `protobuf:"bytes,1,opt,name=container_id,json=containerId,proto3" json:"container_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RemoveContainerRequest) Reset() {
+	*x = RemoveContainerRequest{}
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[50]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RemoveContainerRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RemoveContainerRequest) ProtoMessage() {}
+
+func (x *RemoveContainerRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[50]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RemoveContainerRequest.ProtoReflect.Descriptor instead.
+func (*RemoveContainerRequest) Descriptor() ([]byte, []int) {
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{50}
+}
+
+func (x *RemoveContainerRequest) GetContainerId() string {
+	if x != nil {
+		return x.ContainerId
+	}
+	return ""
+}
+
+type RemoveContainerResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Removed       bool                   `protobuf:"varint,1,opt,name=removed,proto3" json:"removed,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RemoveContainerResponse) Reset() {
+	*x = RemoveContainerResponse{}
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[51]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RemoveContainerResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RemoveContainerResponse) ProtoMessage() {}
+
+func (x *RemoveContainerResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[51]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RemoveContainerResponse.ProtoReflect.Descriptor instead.
+func (*RemoveContainerResponse) Descriptor() ([]byte, []int) {
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{51}
+}
+
+func (x *RemoveContainerResponse) GetRemoved() bool {
+	if x != nil {
+		return x.Removed
+	}
+	return false
+}
+
+type DestroySandboxRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DestroySandboxRequest) Reset() {
+	*x = DestroySandboxRequest{}
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[52]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DestroySandboxRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DestroySandboxRequest) ProtoMessage() {}
+
+func (x *DestroySandboxRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[52]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DestroySandboxRequest.ProtoReflect.Descriptor instead.
+func (*DestroySandboxRequest) Descriptor() ([]byte, []int) {
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{52}
+}
+
+func (x *DestroySandboxRequest) GetSandboxId() string {
+	if x != nil {
+		return x.SandboxId
+	}
+	return ""
+}
+
+type DestroySandboxResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Destroyed     bool                   `protobuf:"varint,1,opt,name=destroyed,proto3" json:"destroyed,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DestroySandboxResponse) Reset() {
+	*x = DestroySandboxResponse{}
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[53]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DestroySandboxResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DestroySandboxResponse) ProtoMessage() {}
+
+func (x *DestroySandboxResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nib_executor_v1_executor_proto_msgTypes[53]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DestroySandboxResponse.ProtoReflect.Descriptor instead.
+func (*DestroySandboxResponse) Descriptor() ([]byte, []int) {
+	return file_nib_executor_v1_executor_proto_rawDescGZIP(), []int{53}
+}
+
+func (x *DestroySandboxResponse) GetDestroyed() bool {
+	if x != nil {
+		return x.Destroyed
+	}
+	return false
+}
+
 var File_nib_executor_v1_executor_proto protoreflect.FileDescriptor
 
 const file_nib_executor_v1_executor_proto_rawDesc = "" +
@@ -2529,10 +3569,15 @@ const file_nib_executor_v1_executor_proto_rawDesc = "" +
 	"\n" +
 	"error_code\x18\x05 \x01(\tR\terrorCode\x12#\n" +
 	"\rerror_message\x18\x06 \x01(\tR\ferrorMessage\"\x18\n" +
-	"\x16DescribeRuntimeRequest\"M\n" +
+	"\x16DescribeRuntimeRequest\"\xff\x01\n" +
 	"\x11SandboxCapability\x12\x1c\n" +
 	"\tavailable\x18\x01 \x01(\bR\tavailable\x12\x1a\n" +
-	"\bendpoint\x18\x02 \x01(\tR\bendpoint\"\xf2\x01\n" +
+	"\bendpoint\x18\x02 \x01(\tR\bendpoint\x12\x1f\n" +
+	"\vscratch_dir\x18\x03 \x01(\tR\n" +
+	"scratchDir\x12-\n" +
+	"\x12supported_runtimes\x18\x04 \x03(\tR\x11supportedRuntimes\x124\n" +
+	"\x16docker_nesting_allowed\x18\x05 \x01(\bR\x14dockerNestingAllowed\x12*\n" +
+	"\x11named_host_mounts\x18\x06 \x03(\tR\x0fnamedHostMounts\"\xf2\x01\n" +
 	"\x12LLMProxyCapability\x12\x1c\n" +
 	"\tavailable\x18\x01 \x01(\bR\tavailable\x12\x1f\n" +
 	"\vsocket_path\x18\x02 \x01(\tR\n" +
@@ -2628,13 +3673,104 @@ const file_nib_executor_v1_executor_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"-\n" +
 	"\x19PrepareHostHelperResponse\x12\x10\n" +
-	"\x03env\x18\x01 \x03(\tR\x03env2\x94\x03\n" +
+	"\x03env\x18\x01 \x03(\tR\x03env\"l\n" +
+	"\x10SandboxResources\x12\x1b\n" +
+	"\tmilli_cpu\x18\x01 \x01(\x03R\bmilliCpu\x12!\n" +
+	"\fmemory_bytes\x18\x02 \x01(\x04R\vmemoryBytes\x12\x18\n" +
+	"\adevices\x18\x03 \x03(\tR\adevices\"\xd0\x02\n" +
+	"\x14CreateSandboxRequest\x12\x18\n" +
+	"\aruntime\x18\x01 \x01(\tR\aruntime\x12\x16\n" +
+	"\x06driver\x18\x02 \x01(\tR\x06driver\x12\x18\n" +
+	"\anetwork\x18\x03 \x01(\tR\anetwork\x12%\n" +
+	"\x0edocker_nesting\x18\x04 \x01(\bR\rdockerNesting\x12?\n" +
+	"\tresources\x18\x05 \x01(\v2!.nib.executor.v1.SandboxResourcesR\tresources\x12I\n" +
+	"\x06labels\x18\x06 \x03(\v21.nib.executor.v1.CreateSandboxRequest.LabelsEntryR\x06labels\x1a9\n" +
+	"\vLabelsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xb1\x01\n" +
+	"\x15CreateSandboxResponse\x12\x1d\n" +
+	"\n" +
+	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12!\n" +
+	"\fnetwork_name\x18\x02 \x01(\tR\vnetworkName\x12\x1f\n" +
+	"\vdocker_host\x18\x03 \x01(\tR\n" +
+	"dockerHost\x125\n" +
+	"\x17docker_tls_cert_subpath\x18\x04 \x01(\tR\x14dockerTlsCertSubpath\"\x98\x01\n" +
+	"\x0eContainerMount\x12!\n" +
+	"\fhost_subpath\x18\x01 \x01(\tR\vhostSubpath\x12\x1f\n" +
+	"\vnamed_mount\x18\x02 \x01(\tR\n" +
+	"namedMount\x12%\n" +
+	"\x0econtainer_path\x18\x03 \x01(\tR\rcontainerPath\x12\x1b\n" +
+	"\tread_only\x18\x04 \x01(\bR\breadOnly\"\xb5\x03\n" +
+	"\x16CreateContainerRequest\x12\x1d\n" +
+	"\n" +
+	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x1b\n" +
+	"\trole_name\x18\x02 \x01(\tR\broleName\x12\x14\n" +
+	"\x05image\x18\x03 \x01(\tR\x05image\x12\x18\n" +
+	"\acommand\x18\x04 \x03(\tR\acommand\x12\x12\n" +
+	"\x04args\x18\x05 \x03(\tR\x04args\x12\x1f\n" +
+	"\vworking_dir\x18\x06 \x01(\tR\n" +
+	"workingDir\x12B\n" +
+	"\x03env\x18\a \x03(\v20.nib.executor.v1.CreateContainerRequest.EnvEntryR\x03env\x127\n" +
+	"\x06mounts\x18\b \x03(\v2\x1f.nib.executor.v1.ContainerMountR\x06mounts\x12!\n" +
+	"\fexpose_ports\x18\t \x03(\rR\vexposePorts\x12\"\n" +
+	"\ruse_llm_proxy\x18\n" +
+	" \x01(\bR\vuseLlmProxy\x1a6\n" +
+	"\bEnvEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"c\n" +
+	"\x17CreateContainerResponse\x12!\n" +
+	"\fcontainer_id\x18\x01 \x01(\tR\vcontainerId\x12%\n" +
+	"\x0econtainer_name\x18\x02 \x01(\tR\rcontainerName\":\n" +
+	"\x15StartContainerRequest\x12!\n" +
+	"\fcontainer_id\x18\x01 \x01(\tR\vcontainerId\"\x87\x02\n" +
+	"\x16StartContainerResponse\x12!\n" +
+	"\fcontainer_id\x18\x01 \x01(\tR\vcontainerId\x12d\n" +
+	"\x0fforwarded_ports\x18\x02 \x03(\v2;.nib.executor.v1.StartContainerResponse.ForwardedPortsEntryR\x0eforwardedPorts\x12!\n" +
+	"\fcontainer_ip\x18\x03 \x01(\tR\vcontainerIp\x1aA\n" +
+	"\x13ForwardedPortsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\rR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\rR\x05value:\x028\x01\"\xa7\x02\n" +
+	"\x11ExecStreamRequest\x12!\n" +
+	"\fcontainer_id\x18\x01 \x01(\tR\vcontainerId\x12\x1f\n" +
+	"\vworking_dir\x18\x02 \x01(\tR\n" +
+	"workingDir\x12\x18\n" +
+	"\acommand\x18\x03 \x03(\tR\acommand\x12=\n" +
+	"\x03env\x18\x04 \x03(\v2+.nib.executor.v1.ExecStreamRequest.EnvEntryR\x03env\x12\x14\n" +
+	"\x05stdin\x18\x05 \x01(\fR\x05stdin\x12'\n" +
+	"\x0ftimeout_seconds\x18\x06 \x01(\x05R\x0etimeoutSeconds\x1a6\n" +
+	"\bEnvEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9b\x01\n" +
+	"\x0fExecStreamChunk\x12\x16\n" +
+	"\x06stream\x18\x01 \x01(\tR\x06stream\x12\x12\n" +
+	"\x04data\x18\x02 \x01(\fR\x04data\x12\x1a\n" +
+	"\bterminal\x18\x03 \x01(\bR\bterminal\x12\x1b\n" +
+	"\texit_code\x18\x04 \x01(\x05R\bexitCode\x12#\n" +
+	"\rerror_message\x18\x05 \x01(\tR\ferrorMessage\"\xb1\x01\n" +
+	"\x16ForwardEndpointRequest\x12\x1d\n" +
+	"\n" +
+	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12!\n" +
+	"\fcontainer_id\x18\x02 \x01(\tR\vcontainerId\x12%\n" +
+	"\x0econtainer_port\x18\x03 \x01(\rR\rcontainerPort\x12.\n" +
+	"\x13scratch_uds_subpath\x18\x04 \x01(\tR\x11scratchUdsSubpath\"m\n" +
+	"\x17ForwardEndpointResponse\x12#\n" +
+	"\rhost_endpoint\x18\x01 \x01(\tR\fhostEndpoint\x12-\n" +
+	"\x12container_endpoint\x18\x02 \x01(\tR\x11containerEndpoint\";\n" +
+	"\x16RemoveContainerRequest\x12!\n" +
+	"\fcontainer_id\x18\x01 \x01(\tR\vcontainerId\"3\n" +
+	"\x17RemoveContainerResponse\x12\x18\n" +
+	"\aremoved\x18\x01 \x01(\bR\aremoved\"6\n" +
+	"\x15DestroySandboxRequest\x12\x1d\n" +
+	"\n" +
+	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\"6\n" +
+	"\x16DestroySandboxResponse\x12\x1c\n" +
+	"\tdestroyed\x18\x01 \x01(\bR\tdestroyed2\x94\x03\n" +
 	"\x0eExecutorPlugin\x12R\n" +
 	"\tHandshake\x12!.nib.executor.v1.HandshakeRequest\x1a\".nib.executor.v1.HandshakeResponse\x12K\n" +
 	"\aExecute\x12\x1f.nib.executor.v1.ExecuteRequest\x1a\x1d.nib.executor.v1.ExecuteEvent0\x01\x12I\n" +
 	"\x06Cancel\x12\x1e.nib.executor.v1.CancelRequest\x1a\x1f.nib.executor.v1.CancelResponse\x12F\n" +
 	"\x05Pause\x12\x1d.nib.executor.v1.PauseRequest\x1a\x1e.nib.executor.v1.PauseResponse\x12N\n" +
-	"\bInteract\x12 .nib.executor.v1.InteractRequest\x1a\x1e.nib.executor.v1.InteractEvent0\x012\xe1\x06\n" +
+	"\bInteract\x12 .nib.executor.v1.InteractRequest\x1a\x1e.nib.executor.v1.InteractEvent0\x012\x8f\f\n" +
 	"\x0eRuntimeService\x12]\n" +
 	"\bDescribe\x12'.nib.executor.v1.DescribeRuntimeRequest\x1a(.nib.executor.v1.DescribeRuntimeResponse\x12a\n" +
 	"\x0eSaveCheckpoint\x12&.nib.executor.v1.SaveCheckpointRequest\x1a'.nib.executor.v1.SaveCheckpointResponse\x12R\n" +
@@ -2645,7 +3781,15 @@ const file_nib_executor_v1_executor_proto_rawDesc = "" +
 	"\x0eDrainDecisions\x12&.nib.executor.v1.DrainDecisionsRequest\x1a'.nib.executor.v1.DrainDecisionsResponse\x12j\n" +
 	"\x11PrepareHostHelper\x12).nib.executor.v1.PrepareHostHelperRequest\x1a*.nib.executor.v1.PrepareHostHelperResponse\x12O\n" +
 	"\n" +
-	"WatchPause\x12\".nib.executor.v1.WatchPauseRequest\x1a\x1b.nib.executor.v1.PauseEvent0\x01BBZ@github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1;nibexecutorv1b\x06proto3"
+	"WatchPause\x12\".nib.executor.v1.WatchPauseRequest\x1a\x1b.nib.executor.v1.PauseEvent0\x01\x12^\n" +
+	"\rCreateSandbox\x12%.nib.executor.v1.CreateSandboxRequest\x1a&.nib.executor.v1.CreateSandboxResponse\x12d\n" +
+	"\x0fCreateContainer\x12'.nib.executor.v1.CreateContainerRequest\x1a(.nib.executor.v1.CreateContainerResponse\x12a\n" +
+	"\x0eStartContainer\x12&.nib.executor.v1.StartContainerRequest\x1a'.nib.executor.v1.StartContainerResponse\x12T\n" +
+	"\n" +
+	"ExecStream\x12\".nib.executor.v1.ExecStreamRequest\x1a .nib.executor.v1.ExecStreamChunk0\x01\x12d\n" +
+	"\x0fForwardEndpoint\x12'.nib.executor.v1.ForwardEndpointRequest\x1a(.nib.executor.v1.ForwardEndpointResponse\x12d\n" +
+	"\x0fRemoveContainer\x12'.nib.executor.v1.RemoveContainerRequest\x1a(.nib.executor.v1.RemoveContainerResponse\x12a\n" +
+	"\x0eDestroySandbox\x12&.nib.executor.v1.DestroySandboxRequest\x1a'.nib.executor.v1.DestroySandboxResponseBBZ@github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1;nibexecutorv1b\x06proto3"
 
 var (
 	file_nib_executor_v1_executor_proto_rawDescOnce sync.Once
@@ -2659,7 +3803,7 @@ func file_nib_executor_v1_executor_proto_rawDescGZIP() []byte {
 	return file_nib_executor_v1_executor_proto_rawDescData
 }
 
-var file_nib_executor_v1_executor_proto_msgTypes = make([]protoimpl.MessageInfo, 39)
+var file_nib_executor_v1_executor_proto_msgTypes = make([]protoimpl.MessageInfo, 59)
 var file_nib_executor_v1_executor_proto_goTypes = []any{
 	(*HandshakeRequest)(nil),          // 0: nib.executor.v1.HandshakeRequest
 	(*HandshakeResponse)(nil),         // 1: nib.executor.v1.HandshakeResponse
@@ -2699,7 +3843,27 @@ var file_nib_executor_v1_executor_proto_goTypes = []any{
 	(*PauseEvent)(nil),                // 35: nib.executor.v1.PauseEvent
 	(*PrepareHostHelperRequest)(nil),  // 36: nib.executor.v1.PrepareHostHelperRequest
 	(*PrepareHostHelperResponse)(nil), // 37: nib.executor.v1.PrepareHostHelperResponse
-	nil,                               // 38: nib.executor.v1.PrepareHostHelperRequest.ParametersEntry
+	(*SandboxResources)(nil),          // 38: nib.executor.v1.SandboxResources
+	(*CreateSandboxRequest)(nil),      // 39: nib.executor.v1.CreateSandboxRequest
+	(*CreateSandboxResponse)(nil),     // 40: nib.executor.v1.CreateSandboxResponse
+	(*ContainerMount)(nil),            // 41: nib.executor.v1.ContainerMount
+	(*CreateContainerRequest)(nil),    // 42: nib.executor.v1.CreateContainerRequest
+	(*CreateContainerResponse)(nil),   // 43: nib.executor.v1.CreateContainerResponse
+	(*StartContainerRequest)(nil),     // 44: nib.executor.v1.StartContainerRequest
+	(*StartContainerResponse)(nil),    // 45: nib.executor.v1.StartContainerResponse
+	(*ExecStreamRequest)(nil),         // 46: nib.executor.v1.ExecStreamRequest
+	(*ExecStreamChunk)(nil),           // 47: nib.executor.v1.ExecStreamChunk
+	(*ForwardEndpointRequest)(nil),    // 48: nib.executor.v1.ForwardEndpointRequest
+	(*ForwardEndpointResponse)(nil),   // 49: nib.executor.v1.ForwardEndpointResponse
+	(*RemoveContainerRequest)(nil),    // 50: nib.executor.v1.RemoveContainerRequest
+	(*RemoveContainerResponse)(nil),   // 51: nib.executor.v1.RemoveContainerResponse
+	(*DestroySandboxRequest)(nil),     // 52: nib.executor.v1.DestroySandboxRequest
+	(*DestroySandboxResponse)(nil),    // 53: nib.executor.v1.DestroySandboxResponse
+	nil,                               // 54: nib.executor.v1.PrepareHostHelperRequest.ParametersEntry
+	nil,                               // 55: nib.executor.v1.CreateSandboxRequest.LabelsEntry
+	nil,                               // 56: nib.executor.v1.CreateContainerRequest.EnvEntry
+	nil,                               // 57: nib.executor.v1.StartContainerResponse.ForwardedPortsEntry
+	nil,                               // 58: nib.executor.v1.ExecStreamRequest.EnvEntry
 }
 var file_nib_executor_v1_executor_proto_depIdxs = []int32{
 	2,  // 0: nib.executor.v1.ExecuteRequest.task:type_name -> nib.executor.v1.AssignedTask
@@ -2712,40 +3876,60 @@ var file_nib_executor_v1_executor_proto_depIdxs = []int32{
 	18, // 7: nib.executor.v1.DescribeRuntimeResponse.capabilities:type_name -> nib.executor.v1.RuntimeCapabilities
 	27, // 8: nib.executor.v1.GetArtifactResponse.meta:type_name -> nib.executor.v1.ArtifactMeta
 	31, // 9: nib.executor.v1.DrainDecisionsResponse.decisions:type_name -> nib.executor.v1.Decision
-	38, // 10: nib.executor.v1.PrepareHostHelperRequest.parameters:type_name -> nib.executor.v1.PrepareHostHelperRequest.ParametersEntry
-	0,  // 11: nib.executor.v1.ExecutorPlugin.Handshake:input_type -> nib.executor.v1.HandshakeRequest
-	3,  // 12: nib.executor.v1.ExecutorPlugin.Execute:input_type -> nib.executor.v1.ExecuteRequest
-	9,  // 13: nib.executor.v1.ExecutorPlugin.Cancel:input_type -> nib.executor.v1.CancelRequest
-	11, // 14: nib.executor.v1.ExecutorPlugin.Pause:input_type -> nib.executor.v1.PauseRequest
-	13, // 15: nib.executor.v1.ExecutorPlugin.Interact:input_type -> nib.executor.v1.InteractRequest
-	15, // 16: nib.executor.v1.RuntimeService.Describe:input_type -> nib.executor.v1.DescribeRuntimeRequest
-	20, // 17: nib.executor.v1.RuntimeService.SaveCheckpoint:input_type -> nib.executor.v1.SaveCheckpointRequest
-	22, // 18: nib.executor.v1.RuntimeService.EmitEvent:input_type -> nib.executor.v1.EmitEventRequest
-	24, // 19: nib.executor.v1.RuntimeService.PutArtifact:input_type -> nib.executor.v1.PutArtifactRequest
-	26, // 20: nib.executor.v1.RuntimeService.GetArtifact:input_type -> nib.executor.v1.GetArtifactRequest
-	29, // 21: nib.executor.v1.RuntimeService.AnswerDecision:input_type -> nib.executor.v1.AnswerDecisionRequest
-	32, // 22: nib.executor.v1.RuntimeService.DrainDecisions:input_type -> nib.executor.v1.DrainDecisionsRequest
-	36, // 23: nib.executor.v1.RuntimeService.PrepareHostHelper:input_type -> nib.executor.v1.PrepareHostHelperRequest
-	34, // 24: nib.executor.v1.RuntimeService.WatchPause:input_type -> nib.executor.v1.WatchPauseRequest
-	1,  // 25: nib.executor.v1.ExecutorPlugin.Handshake:output_type -> nib.executor.v1.HandshakeResponse
-	8,  // 26: nib.executor.v1.ExecutorPlugin.Execute:output_type -> nib.executor.v1.ExecuteEvent
-	10, // 27: nib.executor.v1.ExecutorPlugin.Cancel:output_type -> nib.executor.v1.CancelResponse
-	12, // 28: nib.executor.v1.ExecutorPlugin.Pause:output_type -> nib.executor.v1.PauseResponse
-	14, // 29: nib.executor.v1.ExecutorPlugin.Interact:output_type -> nib.executor.v1.InteractEvent
-	19, // 30: nib.executor.v1.RuntimeService.Describe:output_type -> nib.executor.v1.DescribeRuntimeResponse
-	21, // 31: nib.executor.v1.RuntimeService.SaveCheckpoint:output_type -> nib.executor.v1.SaveCheckpointResponse
-	23, // 32: nib.executor.v1.RuntimeService.EmitEvent:output_type -> nib.executor.v1.EmitEventResponse
-	25, // 33: nib.executor.v1.RuntimeService.PutArtifact:output_type -> nib.executor.v1.PutArtifactResponse
-	28, // 34: nib.executor.v1.RuntimeService.GetArtifact:output_type -> nib.executor.v1.GetArtifactResponse
-	30, // 35: nib.executor.v1.RuntimeService.AnswerDecision:output_type -> nib.executor.v1.AnswerDecisionResponse
-	33, // 36: nib.executor.v1.RuntimeService.DrainDecisions:output_type -> nib.executor.v1.DrainDecisionsResponse
-	37, // 37: nib.executor.v1.RuntimeService.PrepareHostHelper:output_type -> nib.executor.v1.PrepareHostHelperResponse
-	35, // 38: nib.executor.v1.RuntimeService.WatchPause:output_type -> nib.executor.v1.PauseEvent
-	25, // [25:39] is the sub-list for method output_type
-	11, // [11:25] is the sub-list for method input_type
-	11, // [11:11] is the sub-list for extension type_name
-	11, // [11:11] is the sub-list for extension extendee
-	0,  // [0:11] is the sub-list for field type_name
+	54, // 10: nib.executor.v1.PrepareHostHelperRequest.parameters:type_name -> nib.executor.v1.PrepareHostHelperRequest.ParametersEntry
+	38, // 11: nib.executor.v1.CreateSandboxRequest.resources:type_name -> nib.executor.v1.SandboxResources
+	55, // 12: nib.executor.v1.CreateSandboxRequest.labels:type_name -> nib.executor.v1.CreateSandboxRequest.LabelsEntry
+	56, // 13: nib.executor.v1.CreateContainerRequest.env:type_name -> nib.executor.v1.CreateContainerRequest.EnvEntry
+	41, // 14: nib.executor.v1.CreateContainerRequest.mounts:type_name -> nib.executor.v1.ContainerMount
+	57, // 15: nib.executor.v1.StartContainerResponse.forwarded_ports:type_name -> nib.executor.v1.StartContainerResponse.ForwardedPortsEntry
+	58, // 16: nib.executor.v1.ExecStreamRequest.env:type_name -> nib.executor.v1.ExecStreamRequest.EnvEntry
+	0,  // 17: nib.executor.v1.ExecutorPlugin.Handshake:input_type -> nib.executor.v1.HandshakeRequest
+	3,  // 18: nib.executor.v1.ExecutorPlugin.Execute:input_type -> nib.executor.v1.ExecuteRequest
+	9,  // 19: nib.executor.v1.ExecutorPlugin.Cancel:input_type -> nib.executor.v1.CancelRequest
+	11, // 20: nib.executor.v1.ExecutorPlugin.Pause:input_type -> nib.executor.v1.PauseRequest
+	13, // 21: nib.executor.v1.ExecutorPlugin.Interact:input_type -> nib.executor.v1.InteractRequest
+	15, // 22: nib.executor.v1.RuntimeService.Describe:input_type -> nib.executor.v1.DescribeRuntimeRequest
+	20, // 23: nib.executor.v1.RuntimeService.SaveCheckpoint:input_type -> nib.executor.v1.SaveCheckpointRequest
+	22, // 24: nib.executor.v1.RuntimeService.EmitEvent:input_type -> nib.executor.v1.EmitEventRequest
+	24, // 25: nib.executor.v1.RuntimeService.PutArtifact:input_type -> nib.executor.v1.PutArtifactRequest
+	26, // 26: nib.executor.v1.RuntimeService.GetArtifact:input_type -> nib.executor.v1.GetArtifactRequest
+	29, // 27: nib.executor.v1.RuntimeService.AnswerDecision:input_type -> nib.executor.v1.AnswerDecisionRequest
+	32, // 28: nib.executor.v1.RuntimeService.DrainDecisions:input_type -> nib.executor.v1.DrainDecisionsRequest
+	36, // 29: nib.executor.v1.RuntimeService.PrepareHostHelper:input_type -> nib.executor.v1.PrepareHostHelperRequest
+	34, // 30: nib.executor.v1.RuntimeService.WatchPause:input_type -> nib.executor.v1.WatchPauseRequest
+	39, // 31: nib.executor.v1.RuntimeService.CreateSandbox:input_type -> nib.executor.v1.CreateSandboxRequest
+	42, // 32: nib.executor.v1.RuntimeService.CreateContainer:input_type -> nib.executor.v1.CreateContainerRequest
+	44, // 33: nib.executor.v1.RuntimeService.StartContainer:input_type -> nib.executor.v1.StartContainerRequest
+	46, // 34: nib.executor.v1.RuntimeService.ExecStream:input_type -> nib.executor.v1.ExecStreamRequest
+	48, // 35: nib.executor.v1.RuntimeService.ForwardEndpoint:input_type -> nib.executor.v1.ForwardEndpointRequest
+	50, // 36: nib.executor.v1.RuntimeService.RemoveContainer:input_type -> nib.executor.v1.RemoveContainerRequest
+	52, // 37: nib.executor.v1.RuntimeService.DestroySandbox:input_type -> nib.executor.v1.DestroySandboxRequest
+	1,  // 38: nib.executor.v1.ExecutorPlugin.Handshake:output_type -> nib.executor.v1.HandshakeResponse
+	8,  // 39: nib.executor.v1.ExecutorPlugin.Execute:output_type -> nib.executor.v1.ExecuteEvent
+	10, // 40: nib.executor.v1.ExecutorPlugin.Cancel:output_type -> nib.executor.v1.CancelResponse
+	12, // 41: nib.executor.v1.ExecutorPlugin.Pause:output_type -> nib.executor.v1.PauseResponse
+	14, // 42: nib.executor.v1.ExecutorPlugin.Interact:output_type -> nib.executor.v1.InteractEvent
+	19, // 43: nib.executor.v1.RuntimeService.Describe:output_type -> nib.executor.v1.DescribeRuntimeResponse
+	21, // 44: nib.executor.v1.RuntimeService.SaveCheckpoint:output_type -> nib.executor.v1.SaveCheckpointResponse
+	23, // 45: nib.executor.v1.RuntimeService.EmitEvent:output_type -> nib.executor.v1.EmitEventResponse
+	25, // 46: nib.executor.v1.RuntimeService.PutArtifact:output_type -> nib.executor.v1.PutArtifactResponse
+	28, // 47: nib.executor.v1.RuntimeService.GetArtifact:output_type -> nib.executor.v1.GetArtifactResponse
+	30, // 48: nib.executor.v1.RuntimeService.AnswerDecision:output_type -> nib.executor.v1.AnswerDecisionResponse
+	33, // 49: nib.executor.v1.RuntimeService.DrainDecisions:output_type -> nib.executor.v1.DrainDecisionsResponse
+	37, // 50: nib.executor.v1.RuntimeService.PrepareHostHelper:output_type -> nib.executor.v1.PrepareHostHelperResponse
+	35, // 51: nib.executor.v1.RuntimeService.WatchPause:output_type -> nib.executor.v1.PauseEvent
+	40, // 52: nib.executor.v1.RuntimeService.CreateSandbox:output_type -> nib.executor.v1.CreateSandboxResponse
+	43, // 53: nib.executor.v1.RuntimeService.CreateContainer:output_type -> nib.executor.v1.CreateContainerResponse
+	45, // 54: nib.executor.v1.RuntimeService.StartContainer:output_type -> nib.executor.v1.StartContainerResponse
+	47, // 55: nib.executor.v1.RuntimeService.ExecStream:output_type -> nib.executor.v1.ExecStreamChunk
+	49, // 56: nib.executor.v1.RuntimeService.ForwardEndpoint:output_type -> nib.executor.v1.ForwardEndpointResponse
+	51, // 57: nib.executor.v1.RuntimeService.RemoveContainer:output_type -> nib.executor.v1.RemoveContainerResponse
+	53, // 58: nib.executor.v1.RuntimeService.DestroySandbox:output_type -> nib.executor.v1.DestroySandboxResponse
+	38, // [38:59] is the sub-list for method output_type
+	17, // [17:38] is the sub-list for method input_type
+	17, // [17:17] is the sub-list for extension type_name
+	17, // [17:17] is the sub-list for extension extendee
+	0,  // [0:17] is the sub-list for field type_name
 }
 
 func init() { file_nib_executor_v1_executor_proto_init() }
@@ -2768,7 +3952,7 @@ func file_nib_executor_v1_executor_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_nib_executor_v1_executor_proto_rawDesc), len(file_nib_executor_v1_executor_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   39,
+			NumMessages:   59,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

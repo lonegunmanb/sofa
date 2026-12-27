@@ -90,28 +90,30 @@ func (h *runtimeHandler) capabilities() *nibexecutorv1.RuntimeCapabilities {
 		Sandboxes: &nibexecutorv1.SandboxCapability{},
 		LlmProxy:  &nibexecutorv1.LLMProxyCapability{},
 	}
-	if h.rt == nil {
+	if executor.IsNilCapability(h.rt) {
 		return caps
 	}
-	if sandbox := h.rt.Sandboxes(); sandbox != nil {
-		caps.Sandboxes.Available = true
-		caps.Sandboxes.Endpoint = capabilityEndpoint(sandbox)
+	if sandbox := h.rt.Sandboxes(); !executor.IsNilCapability(sandbox) {
+		describeSandbox(sandbox, caps.Sandboxes)
 	}
-	if proxy := h.rt.LLMProxy(); proxy != nil {
+	if proxy := h.rt.LLMProxy(); !executor.IsNilCapability(proxy) {
 		caps.LlmProxy = describeLLMProxy(proxy)
 	}
-	caps.Artifacts = h.rt.Artifacts() != nil
-	caps.Checkpoints = h.rt.Checkpoints() != nil
-	caps.Events = h.rt.Events() != nil
-	caps.Decisions = h.rt.Decisions() != nil
-	caps.Pause = h.rt.PauseRequested() != nil
-	if _, ok := h.rt.(executor.HostHelperRuntime); ok {
+	caps.Artifacts = !executor.IsNilCapability(h.rt.Artifacts())
+	caps.Checkpoints = !executor.IsNilCapability(h.rt.Checkpoints())
+	caps.Events = !executor.IsNilCapability(h.rt.Events())
+	caps.Decisions = !executor.IsNilCapability(h.rt.Decisions())
+	caps.Pause = !executor.IsNilCapability(h.rt.PauseRequested())
+	if helperRuntime, ok := h.rt.(executor.HostHelperRuntime); ok && !executor.IsNilCapability(helperRuntime) {
 		caps.HostHelper = true
 	}
 	return caps
 }
 
 func capabilityEndpoint(capability any) string {
+	if executor.IsNilCapability(capability) {
+		return ""
+	}
 	switch value := capability.(type) {
 	case interface{ Endpoint() string }:
 		return value.Endpoint()
@@ -120,6 +122,22 @@ func capabilityEndpoint(capability any) string {
 	default:
 		return ""
 	}
+}
+
+func describeSandbox(sandbox executor.SandboxManager, target *nibexecutorv1.SandboxCapability) {
+	if executor.IsNilCapability(sandbox) {
+		return
+	}
+	capabilities := sandbox.Capabilities()
+	target.Available = true
+	target.Endpoint = capabilities.Endpoint
+	if target.Endpoint == "" {
+		target.Endpoint = capabilityEndpoint(sandbox)
+	}
+	target.ScratchDir = capabilities.ScratchDir
+	target.SupportedRuntimes = append([]string(nil), capabilities.SupportedRuntimes...)
+	target.DockerNestingAllowed = capabilities.DockerNestingAllowed
+	target.NamedHostMounts = append([]string(nil), capabilities.NamedHostMounts...)
 }
 
 type llmProxyDescriptor interface {
@@ -144,8 +162,243 @@ func describeLLMProxy(proxy executor.LLMProxyManager) *nibexecutorv1.LLMProxyCap
 	return capability
 }
 
+func (h *runtimeHandler) sandboxManager() (executor.SandboxManager, error) {
+	if executor.IsNilCapability(h.rt) {
+		return nil, unavailable("sandbox manager")
+	}
+	manager := h.rt.Sandboxes()
+	if executor.IsNilCapability(manager) {
+		return nil, unavailable("sandbox manager")
+	}
+	return manager, nil
+}
+
+func mapSandboxError(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, executor.ErrSandboxPermissionDenied):
+		return status.Error(codes.PermissionDenied, err.Error())
+	case errors.Is(err, executor.ErrSandboxInvalidArgument):
+		return status.Error(codes.InvalidArgument, err.Error())
+	case errors.Is(err, executor.ErrSandboxNotFound):
+		return status.Error(codes.NotFound, err.Error())
+	case errors.Is(err, context.Canceled):
+		return status.Error(codes.Canceled, err.Error())
+	case errors.Is(err, context.DeadlineExceeded):
+		return status.Error(codes.DeadlineExceeded, err.Error())
+	}
+	if _, ok := status.FromError(err); ok {
+		return err
+	}
+	return status.Error(codes.Internal, err.Error())
+}
+
+func (h *runtimeHandler) CreateSandbox(
+	ctx context.Context,
+	req *nibexecutorv1.CreateSandboxRequest,
+) (*nibexecutorv1.CreateSandboxResponse, error) {
+	manager, err := h.sandboxManager()
+	if err != nil {
+		return nil, err
+	}
+	handle, err := manager.CreateSandbox(ctx, sandboxCreateRequestFromProto(req))
+	if err != nil {
+		return nil, mapSandboxError(err)
+	}
+	return &nibexecutorv1.CreateSandboxResponse{
+		SandboxId:            handle.SandboxID,
+		NetworkName:          handle.NetworkName,
+		DockerHost:           handle.DockerHost,
+		DockerTlsCertSubpath: handle.DockerTLSCertSubpath,
+	}, nil
+}
+
+func sandboxCreateRequestFromProto(req *nibexecutorv1.CreateSandboxRequest) executor.SandboxCreateRequest {
+	resources := req.GetResources()
+	return executor.SandboxCreateRequest{
+		Runtime:       req.GetRuntime(),
+		Driver:        req.GetDriver(),
+		Network:       req.GetNetwork(),
+		DockerNesting: req.GetDockerNesting(),
+		Resources: executor.SandboxResources{
+			MilliCPU:    resources.GetMilliCpu(),
+			MemoryBytes: resources.GetMemoryBytes(),
+			Devices:     append([]string(nil), resources.GetDevices()...),
+		},
+		Labels: cloneStringMap(req.GetLabels()),
+	}
+}
+
+func (h *runtimeHandler) CreateContainer(
+	ctx context.Context,
+	req *nibexecutorv1.CreateContainerRequest,
+) (*nibexecutorv1.CreateContainerResponse, error) {
+	manager, err := h.sandboxManager()
+	if err != nil {
+		return nil, err
+	}
+	handle, err := manager.CreateContainer(ctx, containerCreateRequestFromProto(req))
+	if err != nil {
+		return nil, mapSandboxError(err)
+	}
+	return &nibexecutorv1.CreateContainerResponse{
+		ContainerId:   handle.ContainerID,
+		ContainerName: handle.ContainerName,
+	}, nil
+}
+
+func containerCreateRequestFromProto(req *nibexecutorv1.CreateContainerRequest) executor.ContainerCreateRequest {
+	var mounts []executor.ContainerMount
+	for _, mount := range req.GetMounts() {
+		mounts = append(mounts, executor.ContainerMount{
+			HostSubpath:   mount.GetHostSubpath(),
+			NamedMount:    mount.GetNamedMount(),
+			ContainerPath: mount.GetContainerPath(),
+			ReadOnly:      mount.GetReadOnly(),
+		})
+	}
+	return executor.ContainerCreateRequest{
+		SandboxID:   req.GetSandboxId(),
+		RoleName:    req.GetRoleName(),
+		Image:       req.GetImage(),
+		Command:     append([]string(nil), req.GetCommand()...),
+		Args:        append([]string(nil), req.GetArgs()...),
+		WorkingDir:  req.GetWorkingDir(),
+		Env:         cloneStringMap(req.GetEnv()),
+		Mounts:      mounts,
+		ExposePorts: append([]uint32(nil), req.GetExposePorts()...),
+		UseLLMProxy: req.GetUseLlmProxy(),
+	}
+}
+
+func (h *runtimeHandler) StartContainer(
+	ctx context.Context,
+	req *nibexecutorv1.StartContainerRequest,
+) (*nibexecutorv1.StartContainerResponse, error) {
+	manager, err := h.sandboxManager()
+	if err != nil {
+		return nil, err
+	}
+	result, err := manager.StartContainer(ctx, req.GetContainerId())
+	if err != nil {
+		return nil, mapSandboxError(err)
+	}
+	return &nibexecutorv1.StartContainerResponse{
+		ContainerId:    result.ContainerID,
+		ForwardedPorts: clonePortMap(result.ForwardedPorts),
+		ContainerIp:    result.ContainerIP,
+	}, nil
+}
+
+func clonePortMap(input map[uint32]uint32) map[uint32]uint32 {
+	if len(input) == 0 {
+		return nil
+	}
+	out := make(map[uint32]uint32, len(input))
+	for key, value := range input {
+		out[key] = value
+	}
+	return out
+}
+
+func (h *runtimeHandler) ExecStream(
+	req *nibexecutorv1.ExecStreamRequest,
+	stream nibexecutorv1.RuntimeService_ExecStreamServer,
+) error {
+	manager, err := h.sandboxManager()
+	if err != nil {
+		return err
+	}
+	var sendMu sync.Mutex
+	onChunk := func(chunk executor.ExecStreamChunk) error {
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		return stream.Send(&nibexecutorv1.ExecStreamChunk{
+			Stream: chunk.Stream,
+			Data:   append([]byte(nil), chunk.Data...),
+		})
+	}
+	result, err := manager.ExecStream(stream.Context(), executor.ExecStreamRequest{
+		ContainerID:    req.GetContainerId(),
+		WorkingDir:     req.GetWorkingDir(),
+		Command:        append([]string(nil), req.GetCommand()...),
+		Env:            cloneStringMap(req.GetEnv()),
+		Stdin:          append([]byte(nil), req.GetStdin()...),
+		TimeoutSeconds: req.GetTimeoutSeconds(),
+	}, onChunk)
+	if err != nil {
+		return mapSandboxError(err)
+	}
+	sendMu.Lock()
+	defer sendMu.Unlock()
+	return stream.Send(&nibexecutorv1.ExecStreamChunk{
+		Terminal:     true,
+		ExitCode:     result.ExitCode,
+		ErrorMessage: strings.ToValidUTF8(result.ErrorMessage, "\uFFFD"),
+	})
+}
+
+func (h *runtimeHandler) ForwardEndpoint(
+	ctx context.Context,
+	req *nibexecutorv1.ForwardEndpointRequest,
+) (*nibexecutorv1.ForwardEndpointResponse, error) {
+	manager, err := h.sandboxManager()
+	if err != nil {
+		return nil, err
+	}
+	result, err := manager.ForwardEndpoint(ctx, executor.ForwardEndpointRequest{
+		SandboxID:         req.GetSandboxId(),
+		ContainerID:       req.GetContainerId(),
+		ContainerPort:     req.GetContainerPort(),
+		ScratchUDSSubpath: req.GetScratchUdsSubpath(),
+	})
+	if err != nil {
+		return nil, mapSandboxError(err)
+	}
+	return &nibexecutorv1.ForwardEndpointResponse{
+		HostEndpoint:      result.HostEndpoint,
+		ContainerEndpoint: result.ContainerEndpoint,
+	}, nil
+}
+
+func (h *runtimeHandler) RemoveContainer(
+	ctx context.Context,
+	req *nibexecutorv1.RemoveContainerRequest,
+) (*nibexecutorv1.RemoveContainerResponse, error) {
+	manager, err := h.sandboxManager()
+	if err != nil {
+		return nil, err
+	}
+	removed, err := manager.RemoveContainer(ctx, req.GetContainerId())
+	if err != nil {
+		return nil, mapSandboxError(err)
+	}
+	return &nibexecutorv1.RemoveContainerResponse{Removed: removed}, nil
+}
+
+func (h *runtimeHandler) DestroySandbox(
+	ctx context.Context,
+	req *nibexecutorv1.DestroySandboxRequest,
+) (*nibexecutorv1.DestroySandboxResponse, error) {
+	manager, err := h.sandboxManager()
+	if err != nil {
+		return nil, err
+	}
+	destroyed, err := manager.DestroySandbox(ctx, req.GetSandboxId())
+	if err != nil {
+		return nil, mapSandboxError(err)
+	}
+	return &nibexecutorv1.DestroySandboxResponse{Destroyed: destroyed}, nil
+}
+
 func (h *runtimeHandler) SaveCheckpoint(ctx context.Context, req *nibexecutorv1.SaveCheckpointRequest) (*nibexecutorv1.SaveCheckpointResponse, error) {
-	if h.rt == nil || h.rt.Checkpoints() == nil {
+	if executor.IsNilCapability(h.rt) {
+		return nil, unavailable("checkpoint store")
+	}
+	store := h.rt.Checkpoints()
+	if executor.IsNilCapability(store) {
 		return nil, unavailable("checkpoint store")
 	}
 	checkpoint := executor.Checkpoint{
@@ -157,7 +410,7 @@ func (h *runtimeHandler) SaveCheckpoint(ctx context.Context, req *nibexecutorv1.
 	if req.GetSavedAtUnixNano() != 0 {
 		checkpoint.SavedAt = time.Unix(0, req.GetSavedAtUnixNano()).UTC()
 	}
-	seq, err := h.rt.Checkpoints().Save(ctx, checkpoint)
+	seq, err := store.Save(ctx, checkpoint)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "save checkpoint: %v", err)
 	}
@@ -165,7 +418,11 @@ func (h *runtimeHandler) SaveCheckpoint(ctx context.Context, req *nibexecutorv1.
 }
 
 func (h *runtimeHandler) EmitEvent(ctx context.Context, req *nibexecutorv1.EmitEventRequest) (*nibexecutorv1.EmitEventResponse, error) {
-	if h.rt == nil || h.rt.Events() == nil {
+	if executor.IsNilCapability(h.rt) {
+		return nil, unavailable("event sink")
+	}
+	sink := h.rt.Events()
+	if executor.IsNilCapability(sink) {
 		return nil, unavailable("event sink")
 	}
 	event := executor.Event{Type: req.GetType()}
@@ -175,14 +432,18 @@ func (h *runtimeHandler) EmitEvent(ctx context.Context, req *nibexecutorv1.EmitE
 	if req.GetCreatedAtUnixNano() != 0 {
 		event.CreatedAt = time.Unix(0, req.GetCreatedAtUnixNano()).UTC()
 	}
-	if err := h.rt.Events().Emit(ctx, event); err != nil {
+	if err := sink.Emit(ctx, event); err != nil {
 		return nil, status.Errorf(codes.Internal, "emit event: %v", err)
 	}
 	return &nibexecutorv1.EmitEventResponse{}, nil
 }
 
 func (h *runtimeHandler) PutArtifact(stream nibexecutorv1.RuntimeService_PutArtifactServer) error {
-	if h.rt == nil || h.rt.Artifacts() == nil {
+	if executor.IsNilCapability(h.rt) {
+		return unavailable("artifact store")
+	}
+	artifacts := h.rt.Artifacts()
+	if executor.IsNilCapability(artifacts) {
 		return unavailable("artifact store")
 	}
 	first, err := stream.Recv()
@@ -205,7 +466,7 @@ func (h *runtimeHandler) PutArtifact(stream nibexecutorv1.RuntimeService_PutArti
 		declared: first.GetSizeBytes(),
 		buf:      first.GetChunk(),
 	}
-	meta, err := h.rt.Artifacts().Put(stream.Context(), first.GetKey(), reader, first.GetExpectedSha256())
+	meta, err := artifacts.Put(stream.Context(), first.GetKey(), reader, first.GetExpectedSha256())
 	if err != nil {
 		return status.Errorf(codes.Internal, "put artifact: %v", err)
 	}
@@ -277,10 +538,14 @@ func (r *artifactUploadReader) validateDeclaredSize() error {
 }
 
 func (h *runtimeHandler) GetArtifact(req *nibexecutorv1.GetArtifactRequest, stream nibexecutorv1.RuntimeService_GetArtifactServer) error {
-	if h.rt == nil || h.rt.Artifacts() == nil {
+	if executor.IsNilCapability(h.rt) {
 		return unavailable("artifact store")
 	}
-	reader, meta, err := h.rt.Artifacts().Get(stream.Context(), req.GetKey(), req.GetExpectedSha256())
+	artifacts := h.rt.Artifacts()
+	if executor.IsNilCapability(artifacts) {
+		return unavailable("artifact store")
+	}
+	reader, meta, err := artifacts.Get(stream.Context(), req.GetKey(), req.GetExpectedSha256())
 	if err != nil {
 		return status.Errorf(codes.Internal, "get artifact: %v", err)
 	}
@@ -313,7 +578,11 @@ func streamArtifactChunks(reader io.Reader, stream nibexecutorv1.RuntimeService_
 }
 
 func (h *runtimeHandler) AnswerDecision(ctx context.Context, req *nibexecutorv1.AnswerDecisionRequest) (*nibexecutorv1.AnswerDecisionResponse, error) {
-	if h.rt == nil || h.rt.Decisions() == nil {
+	if executor.IsNilCapability(h.rt) {
+		return nil, unavailable("decision client")
+	}
+	decisions := h.rt.Decisions()
+	if executor.IsNilCapability(decisions) {
 		return nil, unavailable("decision client")
 	}
 	decision := executor.Decision{
@@ -323,18 +592,22 @@ func (h *runtimeHandler) AnswerDecision(ctx context.Context, req *nibexecutorv1.
 	if len(req.GetAnswerJson()) > 0 {
 		decision.Answer = append(json.RawMessage(nil), req.GetAnswerJson()...)
 	}
-	if err := h.rt.Decisions().Answer(ctx, decision); err != nil {
+	if err := decisions.Answer(ctx, decision); err != nil {
 		return nil, status.Errorf(codes.Internal, "answer decision: %v", err)
 	}
 	return &nibexecutorv1.AnswerDecisionResponse{}, nil
 }
 
 func (h *runtimeHandler) DrainDecisions(ctx context.Context, _ *nibexecutorv1.DrainDecisionsRequest) (*nibexecutorv1.DrainDecisionsResponse, error) {
-	if h.rt == nil || h.rt.Decisions() == nil {
+	if executor.IsNilCapability(h.rt) {
 		return nil, unavailable("decision client")
 	}
-	drainer, ok := h.rt.Decisions().(executor.DecisionDrainer)
-	if !ok {
+	client := h.rt.Decisions()
+	if executor.IsNilCapability(client) {
+		return nil, unavailable("decision client")
+	}
+	drainer, ok := client.(executor.DecisionDrainer)
+	if !ok || executor.IsNilCapability(drainer) {
 		return &nibexecutorv1.DrainDecisionsResponse{}, nil
 	}
 	decisions, err := drainer.DrainDecisions(ctx)
@@ -359,11 +632,11 @@ func (h *runtimeHandler) PrepareHostHelper(
 	ctx context.Context,
 	req *nibexecutorv1.PrepareHostHelperRequest,
 ) (*nibexecutorv1.PrepareHostHelperResponse, error) {
-	if h.rt == nil {
+	if executor.IsNilCapability(h.rt) {
 		return nil, unavailable("host helper runtime")
 	}
 	helperRuntime, ok := h.rt.(executor.HostHelperRuntime)
-	if !ok {
+	if !ok || executor.IsNilCapability(helperRuntime) {
 		return nil, unavailable("host helper runtime")
 	}
 	result, err := helperRuntime.PrepareHostHelper(ctx, executor.HostHelperRequest{
@@ -390,11 +663,11 @@ func cloneStringMap(input map[string]string) map[string]string {
 }
 
 func (h *runtimeHandler) WatchPause(_ *nibexecutorv1.WatchPauseRequest, stream nibexecutorv1.RuntimeService_WatchPauseServer) error {
-	if h.rt == nil {
+	if executor.IsNilCapability(h.rt) {
 		return unavailable("pause signal")
 	}
 	pause := h.rt.PauseRequested()
-	if pause == nil {
+	if executor.IsNilCapability(pause) {
 		return unavailable("pause signal")
 	}
 	select {

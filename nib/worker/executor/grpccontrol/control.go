@@ -27,6 +27,7 @@ var freeTextFields = map[protoreflect.FullName]map[protoreflect.FieldNumber]bool
 	"nib.executor.v1.PauseEvent":            {2: true},
 	"nib.executor.v1.Decision":              {2: true},
 	"nib.executor.v1.AnswerDecisionRequest": {2: true},
+	"nib.executor.v1.ExecStreamChunk":       {5: true},
 }
 
 // ValidateMessage rejects invalid UTF-8 in every string control field reachable from msg.

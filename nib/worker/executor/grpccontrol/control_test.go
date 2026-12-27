@@ -779,10 +779,6 @@ func requireServerRejectsExecRequest(t *testing.T, req *dynamicpb.Message) {
 func execStreamTestMessage(t *testing.T, name protoreflect.Name) protoreflect.MessageDescriptor {
 	t.Helper()
 	messages := nibexecutorv1.File_nib_executor_v1_executor_proto.Messages()
-	// PENDING_IMPL: once generated, use the real ExecStream message descriptors.
-	if messages.ByName("ExecStreamRequest") == nil && messages.ByName("ExecStreamChunk") == nil {
-		t.Skip("pending implementation in next worker")
-	}
 	desc := messages.ByName(name)
 	require.NotNil(t, desc, "missing executor message %s", name)
 	return desc

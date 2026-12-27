@@ -133,10 +133,6 @@ func sandboxRuntimeMethod(t *testing.T, name string) protoreflect.MethodDescript
 	t.Helper()
 	service := nibexecutorv1.File_nib_executor_v1_executor_proto.Services().ByName("RuntimeService")
 	require.NotNil(t, service)
-	// PENDING_IMPL: once the sandbox descriptors are generated, exercise the actual wire methods.
-	if service.Methods().ByName("CreateSandbox") == nil && service.Methods().ByName("ExecStream") == nil {
-		t.Skip("pending implementation in next worker")
-	}
 	method := service.Methods().ByName(protoreflect.Name(name))
 	require.NotNil(t, method, "missing RuntimeService.%s", name)
 	return method
@@ -186,10 +182,6 @@ func testSandboxWireSchema(t *testing.T) {
 	require.Equal(t, protoreflect.FullName(sandboxProtoPackage+".RuntimeService"), service.FullName())
 	caps := file.Messages().ByName("SandboxCapability")
 	require.NoError(t, checkSandboxWireFields(caps, "available=1:bool endpoint=2:string", false))
-	// PENDING_IMPL: skip only the legacy descriptor baseline. Partial schemas fail below.
-	if sandboxSchemaPending(file, service, caps) {
-		t.Skip("pending implementation in next worker")
-	}
 	for name, expected := range sandboxWireSchema {
 		require.NoError(t, checkSandboxWireFields(file.Messages().ByName(name), expected, true), string(name))
 	}
@@ -206,23 +198,6 @@ func testSandboxWireSchema(t *testing.T) {
 		require.False(t, method.IsStreamingClient(), string(name))
 		require.Equal(t, exec, method.IsStreamingServer(), string(name))
 	}
-}
-
-func sandboxSchemaPending(file protoreflect.FileDescriptor, service protoreflect.ServiceDescriptor, caps protoreflect.MessageDescriptor) bool {
-	if caps.Fields().Len() != 2 {
-		return false
-	}
-	for name := range sandboxWireSchema {
-		if name != caps.Name() && file.Messages().ByName(name) != nil {
-			return false
-		}
-	}
-	for _, name := range sandboxRPCNames {
-		if service.Methods().ByName(name) != nil {
-			return false
-		}
-	}
-	return true
 }
 
 func checkSandboxWireFields(msg protoreflect.MessageDescriptor, expected string, exact bool) error {
@@ -604,8 +579,16 @@ func testSandboxStatusCodes(t *testing.T) {
 	t.Run("managerMissing", func(t *testing.T) {
 		requireSandboxStatuses(t, &fakeRuntime{}, nil, codes.Unavailable)
 	})
+	t.Run("typedNilManager", func(t *testing.T) {
+		var typedNil *sandboxRPCSpy
+		requireSandboxStatuses(t, &fakeRuntime{sandboxes: typedNil}, nil, codes.Unavailable)
+	})
 	t.Run("runtimeMissing", func(t *testing.T) {
 		requireSandboxStatuses(t, nil, nil, codes.Unavailable)
+	})
+	t.Run("typedNilRuntime", func(t *testing.T) {
+		var typedNil *fakeRuntime
+		requireSandboxStatuses(t, typedNil, nil, codes.Unavailable)
 	})
 	for _, tc := range []struct {
 		name  string
