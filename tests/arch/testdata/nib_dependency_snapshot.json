@@ -341,6 +341,7 @@
         "github.com/lonegunmanb/sofa/nib/llmproxy",
         "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/protocol",
+        "github.com/lonegunmanb/sofa/nib/sandbox/runtime",
         "github.com/lonegunmanb/sofa/nib/sched",
         "github.com/lonegunmanb/sofa/nib/turnrt",
         "github.com/lonegunmanb/sofa/nib/worker/executor",

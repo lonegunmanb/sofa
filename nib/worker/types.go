@@ -16,6 +16,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/llmproxy"
 	"github.com/lonegunmanb/sofa/nib/model"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	"github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/lonegunmanb/sofa/nib/worker/gen/workerstate"
@@ -77,6 +78,33 @@ type Capacity struct {
 	AllowHostSandbox       bool
 }
 
+// NamedHostMountSpec declares a configured read-only host mount.
+type NamedHostMountSpec struct {
+	HostPath string
+	ReadOnly bool
+}
+
+// NamespaceSandboxPolicy grants sandbox capabilities to a task namespace.
+type NamespaceSandboxPolicy struct {
+	AllowDockerNesting     bool
+	AllowedNamedHostMounts []string
+	AllowedRuntimes        []string // Empty inherits the supported worker runtimes.
+}
+
+// ResolvedNamespacePolicy is the effective policy for a task namespace.
+type ResolvedNamespacePolicy struct {
+	AllowDockerNesting     bool
+	AllowedNamedHostMounts []string // Sorted whitelist.
+	AllowedRuntimes        []string // Sorted intersection; empty means no available runtimes.
+}
+
+// WorkerSandboxPolicy holds the worker's static sandbox configuration.
+type WorkerSandboxPolicy struct {
+	ScratchRoot     string
+	NamedHostMounts map[string]NamedHostMountSpec
+	Namespaces      map[string]NamespaceSandboxPolicy
+}
+
 // Options configures a TaskWorker.
 type Options struct {
 	ProcessID         string
@@ -88,6 +116,8 @@ type Options struct {
 	Registry          RegistryClient
 	Tasks             TaskClient
 	BlobStore         blob.Store
+	SandboxEngine     sandboxruntime.GenericSandboxEngine
+	SandboxPolicy     WorkerSandboxPolicy
 	// TaskBlobStoreForTask resolves an authorized per-task blob store when no
 	// global BlobStore is configured. The resolver receives the active task
 	// assignment (with TaskAssignmentScope attached to ctx) and must return a

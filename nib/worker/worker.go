@@ -82,6 +82,10 @@ func normalizeWorkerOptions(opts *Options) ([]string, string, string, error) {
 	if opts.SecretResolver == nil {
 		opts.SecretResolver = secrets.NewHostResolver(secrets.HostResolverOptions{})
 	}
+	if err := opts.SandboxPolicy.Validate(); err != nil {
+		return nil, "", "", err
+	}
+	opts.SandboxPolicy = opts.SandboxPolicy.Clone()
 	taints, err := model.NormalizeTaints(opts.Taints)
 	if err != nil {
 		return nil, "", "", err
