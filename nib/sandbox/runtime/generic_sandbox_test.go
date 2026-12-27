@@ -23,9 +23,6 @@ import (
 
 const genericTestImage = "example.invalid/task:test"
 
-// Keep the contract assertions visible to static analysis while the runtime methods are stubs.
-var genericSandboxImplementationPending = true
-
 type genericCLICall struct {
 	bin    string
 	args   []string
@@ -66,6 +63,38 @@ func (s *genericCLISpy) RunStream(ctx context.Context, bin string, args []string
 		return -1, errors.New("unexpected streaming command")
 	}
 	return s.stream(stdin, stdout, stderr)
+}
+
+type genericRawRunner func(context.Context, string, []string) (string, string, int, error)
+
+func (f genericRawRunner) Run(ctx context.Context, bin string, args []string, _ io.Reader) (string, string, int, error) {
+	return f(ctx, bin, args)
+}
+
+func createGenericExportLink(t *testing.T, link, target string) {
+	t.Helper()
+	if goruntime.GOOS == "windows" {
+		cmd := exec.Command("cmd", "/c", "mklink", "/J", link, target)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "create directory junction %q -> %q: %s", link, target, out)
+		return
+	}
+	require.NoError(t, os.Symlink(target, link))
+}
+
+func requireGenericExportLinkPointsTo(t *testing.T, link, target string) {
+	t.Helper()
+	if goruntime.GOOS == "windows" {
+		linkInfo, linkErr := os.Stat(link)
+		require.NoError(t, linkErr)
+		targetInfo, targetErr := os.Stat(target)
+		require.NoError(t, targetErr)
+		require.True(t, os.SameFile(targetInfo, linkInfo), "junction %q must still resolve to %q", link, target)
+		return
+	}
+	gotTarget, err := os.Readlink(link)
+	require.NoError(t, err)
+	require.Equal(t, target, gotTarget)
 }
 
 func newGenericFixture(t *testing.T, runtimeName string) (*PodmanEngine, *genericCLISpy, GenericContainerSpec) {
@@ -147,10 +176,6 @@ func TestStartGenericContainerEntrypoint(t *testing.T) {
 			require.False(t, owned, "fixture must start without container ownership")
 			spec.Command, spec.Args, spec.KeepAlive = tc.command, tc.args, tc.keepAlive
 			result, err := engine.StartGenericContainer(t.Context(), spec)
-			// PENDING_IMPL: preserve the image defaults unless the caller supplies an override.
-			if genericSandboxImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			require.NoError(t, err)
 			require.Equal(t, spec.ContainerName, result.ContainerName)
 			require.Len(t, spy.calls, 1)
@@ -182,10 +207,6 @@ func TestStartGenericContainerKataRunWiring(t *testing.T) {
 			if tc.generated && result.ContainerName != "" {
 				t.Cleanup(func() { engine.forgetContainer(result.ContainerName) })
 			}
-			// PENDING_IMPL: apply the returned name, Kata selector, bind, and CDI device to nerdctl.
-			if genericSandboxImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			require.NoError(t, err)
 			if tc.generated {
 				requireGenericGeneratedName(t, "nib-ctr-", result.ContainerName)
@@ -209,10 +230,6 @@ func TestStartGenericContainerSortedOptions(t *testing.T) {
 	spec.Labels = map[string]string{"z.owner": "test", "a.mode": "batch=once"}
 	spec.MilliCPU, spec.MemoryBytes = 1500, 1048576
 	_, err := engine.StartGenericContainer(t.Context(), spec)
-	// PENDING_IMPL: render clean arbitrary paths, sorted maps, and resource limits on the CLI.
-	if genericSandboxImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	require.NoError(t, err)
 	require.Len(t, spy.calls, 1)
 	flags, _ := requireGenericRun(t, spy.calls[0], "docker", spec.Image)
@@ -249,10 +266,6 @@ func TestStartGenericContainerRejectsInvalidOptions(t *testing.T) {
 			engine, spy, spec := newGenericFixture(t, "docker")
 			mutate(&spec)
 			_, err := engine.StartGenericContainer(t.Context(), spec)
-			// PENDING_IMPL: reject invalid options before any runtime call or ownership change.
-			if genericSandboxImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			require.Error(t, err)
 			require.Empty(t, spy.calls)
 			_, owned := engine.lookupContainerBackend(spec.ContainerName)
@@ -304,10 +317,6 @@ func TestStartGenericContainerNerdctlPortLock(t *testing.T) {
 			if released {
 				nerdctlPortAllocMu.Unlock()
 			}
-			// PENDING_IMPL: hold the process-wide lock during run and every nerdctl port query.
-			if genericSandboxImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			require.NoError(t, err)
 			require.True(t, registeredWhenRun, "owning backend must be registered before run")
 			require.True(t, released, "port lock held after StartGenericContainer returned")
@@ -350,10 +359,6 @@ func TestStartGenericContainerNetworkIP(t *testing.T) {
 				return "", nil
 			}
 			result, err := engine.StartGenericContainer(t.Context(), spec)
-			// PENDING_IMPL: inspect only bridge/custom networks; a successful empty probe is valid.
-			if genericSandboxImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			require.NoError(t, err)
 			require.Equal(t, tc.wantIP, result.ContainerIP)
 			if tc.inspect {
@@ -407,10 +412,6 @@ func TestGenericSandboxAdversarialRollback(t *testing.T) {
 				return "", call.ctxErr
 			}
 			_, err := engine.StartGenericContainer(ctx, spec)
-			// PENDING_IMPL: roll back exactly the container just started, with a fresh context.
-			if genericSandboxImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			if tc.probe == "port" {
 				released := nerdctlPortAllocMu.TryLock()
 				if released {
@@ -466,10 +467,6 @@ func TestExecStreamRawWorkDirAndExitCode(t *testing.T) {
 			}
 			env := map[string]string{"MODE": "two words"}
 			got, err := engine.ExecStreamRaw(t.Context(), spec.ContainerName, workDir, command, env, strings.NewReader("input\n"), &stdout, &stderr)
-			// PENDING_IMPL: use the owning backend, deliver both streams live, and return the exit code as data.
-			if genericSandboxImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			require.NoError(t, err)
 			require.Equal(t, ExecResult{ExitCode: 23, Stdout: "stdout\n", Stderr: "stderr\n"}, got)
 			require.Len(t, spy.calls, 1)
@@ -523,10 +520,6 @@ func TestExecStreamRawRejectsInvalidWorkDir(t *testing.T) {
 			_, cleanErr := engine.ExecStreamRaw(t.Context(), spec.ContainerName, "/opt/task", command, nil, nil, nil, nil)
 			cleanCalls := len(spy.calls)
 			_, err := engine.ExecStreamRaw(t.Context(), spec.ContainerName, workDir, command, nil, nil, nil, nil)
-			// PENDING_IMPL: reject invalid container paths before invoking either runner seam.
-			if genericSandboxImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			require.NoError(t, cleanErr, "only the workdir should differ between calls")
 			require.Equal(t, 1, cleanCalls, "clean non-workspace path must reach the runner")
 			call := spy.calls[0]
@@ -577,10 +570,6 @@ func TestStartSandboxDinDSidecarRuntimeArgs(t *testing.T) {
 			observed := observeGenericDinDStartup(t, engine, spy, spec, image)
 			startedAt := time.Now()
 			got, err := engine.StartSandboxDinDSidecar(t.Context(), spec)
-			// PENDING_IMPL: use backend-specific flags and activate TLS before probing readiness.
-			if genericSandboxImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			require.NoError(t, err)
 			if spec.SidecarName == "" {
 				requireGenericGeneratedName(t, "nib-dind-", got.SidecarName)
@@ -711,6 +700,7 @@ func requireGenericDinDSecurityFlags(t *testing.T, backend string, flags []strin
 		require.Equal(t, []string{KataOCIRuntime}, genericFlagValues(flags, "--runtime"))
 		require.Equal(t, []string{"all"}, genericFlagValues(flags, "--cap-add"))
 		require.Equal(t, []string{"seccomp=unconfined"}, genericFlagValues(flags, "--security-opt"))
+		require.Equal(t, []string{"/var/lib/docker:exec"}, genericFlagValues(flags, "--tmpfs"))
 	} else {
 		require.Contains(t, flags, "--privileged")
 		require.Contains(t, genericFlagValues(flags, "--tmpfs"), "/var/lib/docker:exec")
@@ -772,10 +762,6 @@ func TestStartSandboxDinDSidecarRejectsEmptyNetwork(t *testing.T) {
 	engine, spy, spec, _ := newGenericDinDFixture(t, "podman")
 	spec.NetworkName = ""
 	_, err := engine.StartSandboxDinDSidecar(t.Context(), spec)
-	// PENDING_IMPL: reject a missing network before launching.
-	if genericSandboxImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	require.Error(t, err)
 	require.Empty(t, spy.calls)
 	requireGenericDinDNoResources(t, engine, spy, spec)
@@ -819,10 +805,6 @@ func TestStartSandboxDinDSidecarReadinessRollback(t *testing.T) {
 				return reply(call)
 			}
 			_, err := engine.StartSandboxDinDSidecar(ctx, spec)
-			// PENDING_IMPL: roll back at any failed readiness phase, using a live cleanup context.
-			if genericSandboxImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			require.Error(t, err)
 			if tc.cancel {
 				require.ErrorIs(t, ctx.Err(), context.Canceled)
@@ -875,35 +857,36 @@ func requireGenericEmptyDir(t *testing.T, path string) {
 }
 
 func TestStartSandboxDinDSidecarRejectsSymlinkExport(t *testing.T) {
-	engine, spy, spec, scratch := newGenericDinDFixture(t, "docker")
-	target := filepath.Join(scratch, "export-target")
-	require.NoError(t, os.Mkdir(target, 0o700))
-	require.NoError(t, os.Remove(spec.ClientExportHostDir))
-	if err := os.Symlink(target, spec.ClientExportHostDir); err != nil {
-		if goruntime.GOOS == "windows" {
-			t.Skipf("cannot create a directory symlink on this Windows host: %v", err)
-		}
-		require.NoError(t, err)
+	for _, tc := range []struct {
+		name   string
+		suffix string
+	}{
+		{name: "plain"},
+		{name: "trailing separator", suffix: string(filepath.Separator)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, spy, spec, scratch := newGenericDinDFixture(t, "docker")
+			target := filepath.Join(scratch, "export-target")
+			require.NoError(t, os.Mkdir(target, 0o700))
+			const sentinel = "leave this file unchanged"
+			require.NoError(t, os.WriteFile(filepath.Join(target, "sentinel.txt"), []byte(sentinel), 0o600))
+			require.NoError(t, os.Remove(spec.ClientExportHostDir))
+			link := filepath.Join(scratch, "export-link")
+			createGenericExportLink(t, link, target)
+			spec.ClientExportHostDir = link + tc.suffix
+			_, err := engine.StartSandboxDinDSidecar(t.Context(), spec)
+			require.Error(t, err)
+			require.Empty(t, spy.calls, "link validation must reject before runtime I/O")
+			requireGenericExportLinkPointsTo(t, link, target)
+			got, readErr := os.ReadFile(filepath.Join(target, "sentinel.txt"))
+			require.NoError(t, readErr)
+			require.Equal(t, sentinel, string(got))
+			require.NoFileExists(t, filepath.Join(target, "ca.pem"))
+			require.NoFileExists(t, filepath.Join(target, "cert.pem"))
+			require.NoFileExists(t, filepath.Join(target, "key.pem"))
+			requireGenericDinDNoResources(t, engine, spy, spec)
+		})
 	}
-	requireGenericEmptyDir(t, target)
-	_, err := engine.StartSandboxDinDSidecar(t.Context(), spec)
-	// PENDING_IMPL: reject the export symlink without writing through it or leaking a sidecar.
-	if genericSandboxImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
-	require.Error(t, err)
-	gotTarget, readErr := os.Readlink(spec.ClientExportHostDir)
-	require.NoError(t, readErr)
-	require.Equal(t, target, gotTarget)
-	requireGenericEmptyDir(t, target)
-	// Validation is allowed before launch. If the sidecar started, require exact removal.
-	if len(spy.calls) != 0 {
-		require.GreaterOrEqual(t, len(spy.calls), 2)
-		require.LessOrEqual(t, len(spy.calls), 4)
-		phases := []string{"inspect", "exec"}
-		requireGenericDinDRollback(t, spy, spec, phases[:len(spy.calls)-2]...)
-	}
-	requireGenericDinDNoResources(t, engine, spy, spec)
 }
 
 func TestStartSandboxDinDSidecarRollsBackFailedExport(t *testing.T) {
@@ -921,10 +904,6 @@ func TestStartSandboxDinDSidecarRollsBackFailedExport(t *testing.T) {
 		return reply(call)
 	}
 	_, err := engine.StartSandboxDinDSidecar(t.Context(), spec)
-	// PENDING_IMPL: clean up the ready sidecar when export hits a regular file.
-	if genericSandboxImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	require.Error(t, err)
 	requireGenericDinDRollback(t, spy, spec, "inspect", "exec")
 	info, statErr := os.Lstat(spec.ClientExportHostDir)
@@ -954,10 +933,6 @@ func TestGenericDinDSidecarExactCleanup(t *testing.T) {
 				require.NoError(t, err)
 			}
 			handle, err := engine.StartSandboxDinDSidecar(t.Context(), spec)
-			// PENDING_IMPL: register a standalone sidecar and remove it exactly once via its owner.
-			if genericSandboxImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			require.NoError(t, err)
 			res, ok := engine.lookupSidecar(spec.SidecarName)
 			require.True(t, ok)
@@ -990,10 +965,6 @@ func TestStopSandboxDinDSidecarColdLedgerClearsTLS(t *testing.T) {
 	_, recorded := engine.lookupSidecar(handle.SidecarName)
 	require.False(t, recorded, "fixture must start with a cold ledger")
 	err := engine.StopSandboxDinDSidecar(t.Context(), handle)
-	// PENDING_IMPL: use the handle to remove private TLS material when the ledger is cold.
-	if genericSandboxImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	require.NoError(t, err)
 	require.NoDirExists(t, outer)
 	require.NoError(t, engine.StopSandboxDinDSidecar(t.Context(), handle))
@@ -1009,10 +980,6 @@ func TestGenericSandboxNetworkLifecycle(t *testing.T) {
 	const network = "sandbox-owned-test-net"
 	createErr := engine.CreateSandboxNetwork(t.Context(), spec.Backend, network)
 	removeErr := engine.RemoveSandboxNetwork(t.Context(), spec.Backend, network)
-	// PENDING_IMPL: route network operations through the supplied backend.
-	if genericSandboxImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	require.NoError(t, createErr)
 	require.NoError(t, removeErr)
 	require.Equal(t, []genericCLICall{
@@ -1024,9 +991,550 @@ func TestGenericSandboxNetworkLifecycle(t *testing.T) {
 func TestDispatchEngineGenericSandboxCapability(t *testing.T) {
 	dispatch := NewDispatchEngine(DispatchEngineOptions{})
 	_, ok := any(dispatch).(GenericSandboxEngine)
-	// PENDING_IMPL: use a runtime assertion until DispatchEngine has its forwarding methods.
-	if genericSandboxImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	require.True(t, ok, "*DispatchEngine must expose GenericSandboxEngine")
+}
+
+func newGenericContainerSpec(t *testing.T, name string) GenericContainerSpec {
+	t.Helper()
+	backend, err := ResolveContainerBackend("docker", "")
+	require.NoError(t, err)
+	return GenericContainerSpec{ContainerName: name, Backend: backend, Image: "alpine"}
+}
+
+func requireGenericDirEntries(t *testing.T, path string, want ...string) {
+	t.Helper()
+	entries, err := os.ReadDir(path)
+	require.NoError(t, err)
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	require.ElementsMatch(t, want, names)
+}
+
+func TestStartGenericContainerPreservesWorkingDirVerbatim(t *testing.T) {
+	for _, tc := range []struct {
+		name, workDir string
+		want          []string
+	}{
+		{name: "trailing space preserved", workDir: "/opt/task ", want: []string{"/opt/task "}},
+		{name: "empty omitted", workDir: "", want: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, spy, spec := newGenericFixture(t, "docker")
+			spec.WorkingDir = tc.workDir
+			_, err := engine.StartGenericContainer(t.Context(), spec)
+			require.NoError(t, err)
+			require.Len(t, spy.calls, 1)
+			flags, _ := requireGenericRun(t, spy.calls[0], "docker", spec.Image)
+			require.Equal(t, tc.want, genericFlagValues(flags, "-w", "--workdir"))
+		})
+	}
+}
+
+func TestStartGenericContainerCanceledRunRollback(t *testing.T) {
+	t.Run("canceled run reconciles owned launch", func(t *testing.T) {
+		spec := newGenericContainerSpec(t, "cancel-reconcile-"+t.Name())
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var exists bool
+		var rmCalls int
+		var rmCtxErr error
+		runner := genericRawRunner(func(runCtx context.Context, _ string, args []string) (string, string, int, error) {
+			switch args[0] {
+			case "run":
+				exists = true
+				cancel()
+				return "", "", -1, context.Canceled
+			case "rm":
+				rmCalls++
+				rmCtxErr = runCtx.Err()
+				if rmCtxErr != nil {
+					return "", "cleanup context canceled", -1, rmCtxErr
+				}
+				exists = false
+				return "", "", 0, nil
+			}
+			return "", "", 0, nil
+		})
+		engine := NewPodmanEngine(PodmanEngineOptions{Runner: runner})
+		t.Cleanup(func() { engine.forgetContainer(spec.ContainerName) })
+		_, err := engine.StartGenericContainer(ctx, spec)
+		require.ErrorIs(t, err, context.Canceled)
+		require.False(t, exists, "daemon-side creation must be removed")
+		require.Equal(t, 1, rmCalls)
+		require.NoError(t, rmCtxErr, "cleanup must run on a fresh live context")
+		_, owned := engine.lookupContainerBackend(spec.ContainerName)
+		require.False(t, owned, "ledger entry must be cleared after cleanup")
+	})
+
+	t.Run("cleanup failure keeps handle retryable", func(t *testing.T) {
+		spec := newGenericContainerSpec(t, "cancel-retry-"+t.Name())
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var exists bool
+		var rmCalls int
+		runner := genericRawRunner(func(_ context.Context, _ string, args []string) (string, string, int, error) {
+			switch args[0] {
+			case "run":
+				exists = true
+				cancel()
+				return "", "", -1, context.Canceled
+			case "rm":
+				rmCalls++
+				if rmCalls == 1 {
+					return "", "runtime busy", 1, errors.New("runtime busy")
+				}
+				exists = false
+				return "", "", 0, nil
+			}
+			return "", "", 0, nil
+		})
+		engine := NewPodmanEngine(PodmanEngineOptions{Runner: runner})
+		t.Cleanup(func() { engine.forgetContainer(spec.ContainerName) })
+		_, err := engine.StartGenericContainer(ctx, spec)
+		require.ErrorIs(t, err, context.Canceled)
+		require.True(t, exists, "failed cleanup must leave the container observable")
+		_, owned := engine.lookupContainerBackend(spec.ContainerName)
+		require.True(t, owned, "failed cleanup must retain ownership for retry")
+		require.Equal(t, 1, rmCalls)
+		require.NoError(t, engine.RemoveContainer(t.Context(), spec.ContainerName))
+		require.Equal(t, 2, rmCalls)
+		require.False(t, exists)
+		_, owned = engine.lookupContainerBackend(spec.ContainerName)
+		require.False(t, owned)
+	})
+
+	t.Run("name conflict does not remove preexisting container", func(t *testing.T) {
+		spec := newGenericContainerSpec(t, "conflict-preserve-"+t.Name())
+		var rmCalls int
+		runner := genericRawRunner(func(_ context.Context, _ string, args []string) (string, string, int, error) {
+			switch args[0] {
+			case "run":
+				return "", "Conflict: The container name is already in use", 125, errors.New("exit status 125")
+			case "rm":
+				rmCalls++
+			}
+			return "", "", 0, nil
+		})
+		engine := NewPodmanEngine(PodmanEngineOptions{Runner: runner})
+		_, err := engine.StartGenericContainer(t.Context(), spec)
+		require.Error(t, err)
+		require.Zero(t, rmCalls, "a name conflict must never remove the preexisting container")
+		_, owned := engine.lookupContainerBackend(spec.ContainerName)
+		require.False(t, owned, "failed reservation must be released")
+		require.Zero(t, engine.PlanForceCleanupContainers()(t.Context()))
+		require.Zero(t, rmCalls)
+	})
+}
+
+func TestStopSandboxDinDSidecarColdLedgerUsesHandleBackend(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	for _, bin := range []string{"podman", "docker", "nerdctl"} {
+		executable := bin
+		if goruntime.GOOS == "windows" {
+			executable += ".exe"
+		}
+		require.NoError(t, os.WriteFile(filepath.Join(dir, executable), []byte("CLI discovery fixture"), 0o700))
+		_, err := exec.LookPath(bin)
+		require.NoError(t, err)
+	}
+	var calls []genericCLICall
+	engine := NewPodmanEngine(PodmanEngineOptions{
+		RuntimeBin: "podman",
+		Runner: genericRawRunner(func(_ context.Context, bin string, args []string) (string, string, int, error) {
+			calls = append(calls, genericCLICall{bin: bin, args: slices.Clone(args)})
+			return "", "", 0, nil
+		}),
+	})
+	outer := filepath.Join(t.TempDir(), "private-tls")
+	require.NoError(t, os.Mkdir(outer, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(outer, "fixture"), []byte("staged"), 0o600))
+	handle := GenericDinDHandle{
+		SidecarName:     "cold-docker-sidecar",
+		NetworkName:     "caller-network",
+		Backend:         ContainerBackend{CLIBin: "docker"},
+		OuterTLSHostDir: outer,
+	}
+	require.NoError(t, engine.StopSandboxDinDSidecar(t.Context(), handle))
+	require.Equal(t, []genericCLICall{{bin: "docker", args: []string{"rm", "-f", "-v", handle.SidecarName}}}, calls)
+	require.NoDirExists(t, outer)
+	_, owned := engine.lookupContainerBackend(handle.SidecarName)
+	require.False(t, owned)
+	_, recorded := engine.lookupSidecar(handle.SidecarName)
+	require.False(t, recorded)
+}
+
+func TestDuplicateNamedSidecarStartPreservesOwnershipAndTLS(t *testing.T) {
+	engine, spy, spec, _ := newGenericDinDFixture(t, "docker")
+	handle, err := engine.StartSandboxDinDSidecar(t.Context(), spec)
+	require.NoError(t, err)
+	owner, hasOwner := engine.lookupContainerBackend(spec.SidecarName)
+	require.True(t, hasOwner)
+	res, hasRes := engine.lookupSidecar(spec.SidecarName)
+	require.True(t, hasRes)
+	require.Equal(t, handle.OuterTLSHostDir, res.tlsOuterDir)
+	require.FileExists(t, filepath.Join(handle.OuterTLSHostDir, "server", "ca.pem"))
+	callsBefore := len(spy.calls)
+	_, err = engine.StartSandboxDinDSidecar(t.Context(), spec)
+	require.Error(t, err)
+	require.Len(t, spy.calls, callsBefore, "duplicate start must not invoke the runtime")
+	gotOwner, hasOwner := engine.lookupContainerBackend(spec.SidecarName)
+	require.True(t, hasOwner)
+	require.Equal(t, owner, gotOwner)
+	gotRes, hasRes := engine.lookupSidecar(spec.SidecarName)
+	require.True(t, hasRes)
+	require.Equal(t, res, gotRes)
+	require.DirExists(t, handle.OuterTLSHostDir)
+	spy.calls = nil
+	plan := engine.PlanForceCleanupContainers()
+	require.Equal(t, 1, plan(t.Context()))
+	require.Equal(t, []genericCLICall{{bin: "docker", args: []string{"rm", "-f", "-v", spec.SidecarName}}}, spy.calls)
+	require.Equal(t, 0, plan(t.Context()))
+	require.NoDirExists(t, handle.OuterTLSHostDir)
+	_, hasOwner = engine.lookupContainerBackend(spec.SidecarName)
+	require.False(t, hasOwner)
+	_, hasRes = engine.lookupSidecar(spec.SidecarName)
+	require.False(t, hasRes)
+}
+
+func TestDuplicateNamedGenericContainerStartPreservesOwnership(t *testing.T) {
+	engine, spy, spec := newGenericFixture(t, "docker")
+	_, err := engine.StartGenericContainer(t.Context(), spec)
+	require.NoError(t, err)
+	owner, hasOwner := engine.lookupContainerBackend(spec.ContainerName)
+	require.True(t, hasOwner)
+	callsBefore := len(spy.calls)
+	_, err = engine.StartGenericContainer(t.Context(), spec)
+	require.Error(t, err)
+	require.Len(t, spy.calls, callsBefore, "duplicate start must not invoke the runtime")
+	gotOwner, hasOwner := engine.lookupContainerBackend(spec.ContainerName)
+	require.True(t, hasOwner)
+	require.Equal(t, owner, gotOwner)
+	spy.calls = nil
+	plan := engine.PlanForceCleanupContainers()
+	require.Equal(t, 1, plan(t.Context()))
+	require.Equal(t, []genericCLICall{{bin: "docker", args: []string{"rm", "-f", "-v", spec.ContainerName}}}, spy.calls)
+	require.Equal(t, 0, plan(t.Context()))
+	_, hasOwner = engine.lookupContainerBackend(spec.ContainerName)
+	require.False(t, hasOwner)
+}
+
+func TestStartSandboxDinDSidecarKataGuestStorage(t *testing.T) {
+	engine, spy, spec, _ := newGenericDinDFixture(t, "katacontainer")
+	handle, err := engine.StartSandboxDinDSidecar(t.Context(), spec)
+	require.NoError(t, err)
+	require.Equal(t, "tcp://172.22.0.7:2376", handle.DockerHost)
+	require.Len(t, spy.calls, 3)
+	flags, _ := requireGenericRun(t, spy.calls[0], "nerdctl", "docker:27-dind")
+	require.Equal(t, []string{"/var/lib/docker:exec"}, genericFlagValues(flags, "--tmpfs"))
+	require.Equal(t, []string{"all"}, genericFlagValues(flags, "--cap-add"))
+	require.Equal(t, []string{"seccomp=unconfined"}, genericFlagValues(flags, "--security-opt"))
+	require.NotContains(t, flags, "--privileged")
+	require.Empty(t, genericFlagValues(flags, "--privileged"))
+}
+
+func TestStartSandboxDinDSidecarRejectsTLSRootOverlap(t *testing.T) {
+	t.Run("equal to export dir", func(t *testing.T) {
+		engine, spy, spec, _ := newGenericDinDFixture(t, "docker")
+		spec.TLSTempRoot = spec.ClientExportHostDir
+		_, err := engine.StartSandboxDinDSidecar(t.Context(), spec)
+		require.Error(t, err)
+		require.Empty(t, spy.calls)
+		requireGenericEmptyDir(t, spec.ClientExportHostDir)
+		requireGenericDinDNoResources(t, engine, spy, spec)
+	})
+	t.Run("nested beneath export dir", func(t *testing.T) {
+		engine, spy, spec, _ := newGenericDinDFixture(t, "docker")
+		child := filepath.Join(spec.ClientExportHostDir, "child")
+		require.NoError(t, os.Mkdir(child, 0o700))
+		spec.TLSTempRoot = child
+		_, err := engine.StartSandboxDinDSidecar(t.Context(), spec)
+		require.Error(t, err)
+		require.Empty(t, spy.calls)
+		requireGenericEmptyDir(t, child)
+		requireGenericDirEntries(t, spec.ClientExportHostDir, "child")
+		requireGenericDinDNoResources(t, engine, spy, spec)
+	})
+	t.Run("symlink alias to export dir", func(t *testing.T) {
+		engine, spy, spec, scratch := newGenericDinDFixture(t, "docker")
+		alias := filepath.Join(scratch, "tls-alias")
+		createGenericExportLink(t, alias, spec.ClientExportHostDir)
+		spec.TLSTempRoot = alias
+		_, err := engine.StartSandboxDinDSidecar(t.Context(), spec)
+		require.Error(t, err)
+		require.Empty(t, spy.calls)
+		requireGenericEmptyDir(t, spec.ClientExportHostDir)
+		requireGenericDinDNoResources(t, engine, spy, spec)
+	})
+	t.Run("disjoint root succeeds", func(t *testing.T) {
+		engine, spy, spec, _ := newGenericDinDFixture(t, "docker")
+		spec.TLSTempRoot = t.TempDir()
+		handle, err := engine.StartSandboxDinDSidecar(t.Context(), spec)
+		require.NoError(t, err)
+		require.Equal(t, spec.ClientExportHostDir, handle.ClientCertHostDir)
+		require.Len(t, spy.calls, 3)
+	})
+}
+
+func TestStartSandboxDinDSidecarExportPathIdentity(t *testing.T) {
+	t.Run("trailing whitespace sibling rejected", func(t *testing.T) {
+		engine, spy, spec, scratch := newGenericDinDFixture(t, "docker")
+		plain := filepath.Join(scratch, "export")
+		withSpace := filepath.Join(scratch, "export ")
+		require.NoError(t, os.Mkdir(plain, 0o700))
+		require.NoError(t, os.Mkdir(withSpace, 0o700))
+		spec.ClientExportHostDir = withSpace
+		_, err := engine.StartSandboxDinDSidecar(t.Context(), spec)
+		require.Error(t, err)
+		require.Empty(t, spy.calls)
+		requireGenericEmptyDir(t, plain)
+		requireGenericEmptyDir(t, withSpace)
+		requireGenericDinDNoResources(t, engine, spy, spec)
+	})
+	t.Run("trailing whitespace with separator rejected", func(t *testing.T) {
+		engine, spy, spec, scratch := newGenericDinDFixture(t, "docker")
+		plain := filepath.Join(scratch, "export")
+		withSpace := filepath.Join(scratch, "export ")
+		require.NoError(t, os.Mkdir(plain, 0o700))
+		require.NoError(t, os.Mkdir(withSpace, 0o700))
+		spec.ClientExportHostDir = withSpace + string(filepath.Separator)
+		_, err := engine.StartSandboxDinDSidecar(t.Context(), spec)
+		require.Error(t, err)
+		require.Empty(t, spy.calls)
+		requireGenericEmptyDir(t, plain)
+		requireGenericEmptyDir(t, withSpace)
+		requireGenericDinDNoResources(t, engine, spy, spec)
+	})
+	t.Run("clean sibling publishes exact path", func(t *testing.T) {
+		engine, spy, spec, scratch := newGenericDinDFixture(t, "docker")
+		plain := filepath.Join(scratch, "export")
+		withSpace := filepath.Join(scratch, "export ")
+		require.NoError(t, os.Mkdir(plain, 0o700))
+		require.NoError(t, os.Mkdir(withSpace, 0o700))
+		spec.ClientExportHostDir = plain
+		handle, err := engine.StartSandboxDinDSidecar(t.Context(), spec)
+		require.NoError(t, err)
+		require.Equal(t, plain, handle.ClientCertHostDir)
+		requireGenericTLSExport(t, plain)
+		requireGenericEmptyDir(t, withSpace)
+		require.Len(t, spy.calls, 3)
+	})
+	t.Run("trailing separator publishes cleaned path", func(t *testing.T) {
+		engine, spy, spec, scratch := newGenericDinDFixture(t, "docker")
+		dir := filepath.Join(scratch, "export-clean")
+		require.NoError(t, os.Mkdir(dir, 0o700))
+		spec.ClientExportHostDir = dir + string(filepath.Separator)
+		handle, err := engine.StartSandboxDinDSidecar(t.Context(), spec)
+		require.NoError(t, err)
+		require.Equal(t, dir, handle.ClientCertHostDir)
+		requireGenericTLSExport(t, dir)
+		require.Len(t, spy.calls, 3)
+	})
+}
+
+func TestStartGenericContainerRejectsOptionShapedImage(t *testing.T) {
+	for _, image := range []string{
+		"--privileged", "-v", "--name=evil", "-", " alpine", "alpine ", "alpine\n",
+		"registry/", "registry//img", "@sha256:" + strings.Repeat("a", 64),
+		"img@sha256:short", "img:", "img:bad tag",
+	} {
+		t.Run("reject "+image, func(t *testing.T) {
+			engine, spy, spec := newGenericFixture(t, "docker")
+			spec.Image = image
+			_, err := engine.StartGenericContainer(t.Context(), spec)
+			require.Error(t, err)
+			require.Empty(t, spy.calls, "malformed image must fail before runtime I/O")
+			_, owned := engine.lookupContainerBackend(spec.ContainerName)
+			require.False(t, owned)
+			require.Zero(t, engine.PlanForceCleanupContainers()(t.Context()))
+			require.Empty(t, spy.calls)
+		})
+	}
+	for _, image := range []string{
+		"alpine",
+		"docker:27-dind",
+		"registry.example.com:5000/team/tool:v1.2.3",
+		"registry.example.com:5000/team/tool@sha256:" + strings.Repeat("a", 64),
+		"sha256:" + strings.Repeat("a", 64),
+		strings.Repeat("a", 64),
+	} {
+		t.Run("accept "+image, func(t *testing.T) {
+			engine, spy, spec := newGenericFixture(t, "docker")
+			spec.Image = image
+			result, err := engine.StartGenericContainer(t.Context(), spec)
+			require.NoError(t, err)
+			require.Equal(t, spec.ContainerName, result.ContainerName)
+			require.Len(t, spy.calls, 1)
+			_, tail := requireGenericRun(t, spy.calls[0], "docker", image)
+			require.Empty(t, tail)
+		})
+	}
+}
+
+func TestEmergencyCleanupFencesPendingGenericStart(t *testing.T) {
+	t.Run("late launch is removed", func(t *testing.T) {
+		spec := newGenericContainerSpec(t, "estop-generic-"+t.Name())
+		var engine *PodmanEngine
+		var exists bool
+		var rmCalls int
+		runner := genericRawRunner(func(ctx context.Context, _ string, args []string) (string, string, int, error) {
+			switch args[0] {
+			case "run":
+				_ = engine.PlanForceCleanupContainers()(ctx)
+				exists = true
+				return "", "", 0, nil
+			case "rm":
+				rmCalls++
+				exists = false
+			}
+			return "", "", 0, nil
+		})
+		engine = NewPodmanEngine(PodmanEngineOptions{Runner: runner})
+		t.Cleanup(func() { engine.forgetContainer(spec.ContainerName) })
+		_, err := engine.StartGenericContainer(t.Context(), spec)
+		require.Error(t, err)
+		require.False(t, exists, "fenced late launch must be removed")
+		require.Equal(t, 2, rmCalls, "E-Stop and post-run reconciliation each remove the exact name")
+		_, owned := engine.lookupContainerBackend(spec.ContainerName)
+		require.False(t, owned)
+	})
+	t.Run("newer start is preserved", func(t *testing.T) {
+		spec := newGenericContainerSpec(t, "estop-newer-"+t.Name())
+		var engine *PodmanEngine
+		var firstRun bool
+		var newerOwned bool
+		var rmAfterNewer int
+		runner := genericRawRunner(func(ctx context.Context, _ string, args []string) (string, string, int, error) {
+			switch args[0] {
+			case "run":
+				if !firstRun {
+					firstRun = true
+					_ = engine.PlanForceCleanupContainers()(ctx)
+					if _, err := engine.StartGenericContainer(ctx, spec); err != nil {
+						return "", err.Error(), 1, err
+					}
+					newerOwned = true
+					return "", "", 0, nil
+				}
+				return "", "", 0, nil
+			case "rm":
+				if newerOwned {
+					rmAfterNewer++
+				}
+			}
+			return "", "", 0, nil
+		})
+		engine = NewPodmanEngine(PodmanEngineOptions{Runner: runner})
+		t.Cleanup(func() { engine.forgetContainer(spec.ContainerName) })
+		_, err := engine.StartGenericContainer(t.Context(), spec)
+		require.Error(t, err)
+		require.True(t, newerOwned)
+		require.Zero(t, rmAfterNewer, "fenced attempt must not remove a newer start")
+		_, owned := engine.lookupContainerBackend(spec.ContainerName)
+		require.True(t, owned, "newer start must remain owned")
+		plan := engine.PlanForceCleanupContainers()
+		require.Equal(t, 1, plan(t.Context()))
+		require.Equal(t, 0, plan(t.Context()))
+	})
+	t.Run("newer start on another engine is preserved", func(t *testing.T) {
+		spec := newGenericContainerSpec(t, "estop-cross-engine-"+t.Name())
+		var firstEngine *PodmanEngine
+		var newerEngine *PodmanEngine
+		var firstRun bool
+		var newerOwned bool
+		var rmAfterNewer int
+		firstEngine = NewPodmanEngine(PodmanEngineOptions{Runner: genericRawRunner(func(ctx context.Context, _ string, args []string) (string, string, int, error) {
+			switch args[0] {
+			case "run":
+				if !firstRun {
+					firstRun = true
+					_ = firstEngine.PlanForceCleanupContainers()(ctx)
+					if _, err := newerEngine.StartGenericContainer(ctx, spec); err != nil {
+						return "", err.Error(), 1, err
+					}
+					newerOwned = true
+					return "", "", 0, nil
+				}
+				return "", "", 0, nil
+			case "rm":
+				if newerOwned {
+					rmAfterNewer++
+				}
+			}
+			return "", "", 0, nil
+		})})
+		newerEngine = NewPodmanEngine(PodmanEngineOptions{Runner: genericRawRunner(func(_ context.Context, _ string, _ []string) (string, string, int, error) {
+			return "", "", 0, nil
+		})})
+		t.Cleanup(func() {
+			firstEngine.forgetContainer(spec.ContainerName)
+			newerEngine.forgetContainer(spec.ContainerName)
+		})
+		_, err := firstEngine.StartGenericContainer(t.Context(), spec)
+		require.Error(t, err)
+		require.True(t, newerOwned)
+		require.Zero(t, rmAfterNewer, "fenced attempt must not remove a newer container on another engine")
+		firstEngine.mu.Lock()
+		_, firstOwned := firstEngine.containers[spec.ContainerName]
+		firstEngine.mu.Unlock()
+		require.False(t, firstOwned)
+		_, secondOwned := newerEngine.lookupContainerBackend(spec.ContainerName)
+		require.True(t, secondOwned, "newer engine's container must remain owned")
+	})
+}
+
+func TestEmergencyCleanupFencesPendingSidecarStart(t *testing.T) {
+	backend, err := ResolveContainerBackend("docker", "")
+	require.NoError(t, err)
+	scratch := t.TempDir()
+	exportDir := filepath.Join(scratch, "client-tls")
+	require.NoError(t, os.Mkdir(exportDir, 0o700))
+	spec := GenericDinDSpec{
+		SidecarName:         "estop-sidecar-" + strings.ReplaceAll(t.Name(), "/", "-"),
+		Backend:             backend,
+		NetworkName:         "caller-network",
+		TLSTempRoot:         t.TempDir(),
+		ClientExportHostDir: exportDir,
+	}
+	var engine *PodmanEngine
+	var exists bool
+	var rmCalls int
+	var networkRemoved bool
+	runner := genericRawRunner(func(ctx context.Context, _ string, args []string) (string, string, int, error) {
+		switch args[0] {
+		case "run":
+			_ = engine.PlanForceCleanupContainers()(ctx)
+			exists = true
+			return "", "", 0, nil
+		case "rm":
+			rmCalls++
+			exists = false
+			return "", "", 0, nil
+		case "network":
+			if len(args) > 1 && args[1] == "rm" {
+				networkRemoved = true
+			}
+		case "inspect":
+			return genericDinDIP + " " + genericDinDIP + "\n", "", 0, nil
+		case "exec":
+			return "", "", 0, nil
+		}
+		return "", "", 0, nil
+	})
+	engine = NewPodmanEngine(PodmanEngineOptions{Runner: runner})
+	t.Cleanup(func() {
+		engine.forgetContainer(spec.SidecarName)
+		engine.forgetSidecar(spec.SidecarName)
+	})
+	_, err = engine.StartSandboxDinDSidecar(t.Context(), spec)
+	require.Error(t, err)
+	require.False(t, exists, "fenced late sidecar launch must be removed")
+	require.Equal(t, 2, rmCalls)
+	require.False(t, networkRemoved, "E-Stop must never remove the caller's network")
+	_, owned := engine.lookupContainerBackend(spec.SidecarName)
+	require.False(t, owned)
+	_, recorded := engine.lookupSidecar(spec.SidecarName)
+	require.False(t, recorded)
 }
