@@ -42,7 +42,17 @@ type WorkerDeadVerdict string
 
 const (
 	WorkerDeadRequeued WorkerDeadVerdict = "requeued"
+	WorkerDeadFailed   WorkerDeadVerdict = "failed"
 	WorkerDeadIgnored  WorkerDeadVerdict = "ignored"
+)
+
+// ReportReadinessVerdict is the readiness report verdict.
+type ReportReadinessVerdict string
+
+const (
+	ReadinessAccepted ReportReadinessVerdict = "accepted"
+	ReadinessStale    ReportReadinessVerdict = "stale"
+	ReadinessRejected ReportReadinessVerdict = "rejected"
 )
 
 // DecisionVerdict is the human-answer verdict.

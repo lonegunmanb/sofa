@@ -148,8 +148,8 @@
       ],
       "tla_file": "verification/tla/generated/Task.tla",
       "cfg_file": "verification/tla/generated/Task.cfg",
-      "artifact_sha256": "a116b5f2435bd0b1e41282a3e451d86ccba375b96cd5af200a2b9555ec7cd2f5",
-      "distinct_states": 1174
+      "artifact_sha256": "80043c5b91a03121a8be1467ccd439c4227cc6c0dff79fa1fd9a385f69929c07",
+      "distinct_states": 2427
     },
     "TaskRegistryCluster": {
       "kind": "compose",

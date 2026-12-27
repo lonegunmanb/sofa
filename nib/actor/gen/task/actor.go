@@ -541,6 +541,8 @@ func projectClosedRelease(ctrl *TaskCtrl, task *taskdomain.TaskRecord, verdict t
 		ctrl.WaitForHumanAfterRelease = false
 		if ctrl.Status == "PAUSING" {
 			ctrl.Status = status
+			ctrl.Ready = false
+			ctrl.AttemptStarted = false
 		}
 		if task != nil {
 			syncControlDecision(ctrl, task)
@@ -557,6 +559,8 @@ func projectClosedRelease(ctrl *TaskCtrl, task *taskdomain.TaskRecord, verdict t
 		ctrl.Status = string(task.Status)
 		ctrl.RequeueAfterRelease = false
 		ctrl.WaitForHumanAfterRelease = false
+		ctrl.Ready = false
+		ctrl.AttemptStarted = false
 		syncControlDecision(ctrl, task)
 	}
 }
@@ -570,10 +574,15 @@ func normalizeTaskEnvelopeOnLoad(ctrl *TaskCtrl, dom *TaskDomain) error {
 		return nil
 	}
 	if dom.Task == nil {
+		ctrl.Ready = false
+		ctrl.AttemptStarted = false
 		clearControlDecision(ctrl)
 		return nil
 	}
 	rec := dom.Task
+	ctrl.RequeueOnWorkerLoss = rec.Spec.EffectiveRequeueOnWorkerLoss()
+	ctrl.Ready = rec.Ready
+	ctrl.AttemptStarted = rec.AttemptStarted || rec.Status == model.TaskStatusRunning
 	switch rec.Status {
 	case model.TaskStatusDecisionAnswered:
 		normalizeAnsweredOnLoad(ctrl, rec)
@@ -755,13 +764,7 @@ func (a *TaskActor) ReminderCall(reminderName string, raw []byte, _, _ string) {
 func (d *taskDeps) materializeOutbox(env *actorrt.PersistedEnvelope[TaskCtrl, TaskDomain]) error {
 	events := env.Domain.PendingEvents
 	if d.suppressNonDaprOutbox && len(events) > 0 {
-		filtered := make([]tasktypes.PendingEvent, 0, len(events))
-		for _, event := range events {
-			if !strings.Contains(event.TargetActorType, ".") {
-				filtered = append(filtered, event)
-			}
-		}
-		events = filtered
+		events = filterHostedOutboxEvents(events)
 	}
 	if len(env.Outbox)+len(events) > tasktypes.MaxPendingOutboxEvents {
 		return tasktypes.ErrOutboxBackpressure
@@ -794,6 +797,24 @@ func (d *taskDeps) materializeOutbox(env *actorrt.PersistedEnvelope[TaskCtrl, Ta
 	}
 	env.Domain.PendingEvents = nil
 	return nil
+}
+
+// filterHostedOutboxEvents suppresses logical dotted owners that Dapr cannot
+// invoke while retaining the exact readiness event-journal route, which
+// RelayBus settles durably without a Dapr actor invocation.
+func filterHostedOutboxEvents(events []tasktypes.PendingEvent) []tasktypes.PendingEvent {
+	filtered := make([]tasktypes.PendingEvent, 0, len(events))
+	for _, event := range events {
+		if !strings.Contains(event.TargetActorType, ".") || isReadinessJournalEvent(event) {
+			filtered = append(filtered, event)
+		}
+	}
+	return filtered
+}
+
+func isReadinessJournalEvent(event tasktypes.PendingEvent) bool {
+	return event.TargetActorType == taskdomain.EventJournalTargetActorType &&
+		event.TargetMethod == taskdomain.ReadinessChangedEventMethod
 }
 
 // MirrorTerminalPin mirrors the durable terminal pin into an external blob

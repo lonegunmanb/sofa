@@ -22,7 +22,7 @@ func TestStage15Domain_PauseOverridesWorkerDeadPausingAndReplayConverges(t *test
 	require.Equal(t, BindAccepted, bindVerdict, "%+v", bindResp)
 	st.Task.AppliedControlVersion = 1
 
-	deadVerdict, deadResp := WorkerDead(&st, &tasktypes.WorkerDeadReq{
+	deadVerdict, deadResp, _ := WorkerDead(&st, &tasktypes.WorkerDeadReq{
 		LeaseID: "lease-1", LeaseKey: "key-1", ProcessID: "proc-1",
 	}, now)
 	require.Equal(t, WorkerDeadRequeued, deadVerdict, "%+v", deadResp)
@@ -62,7 +62,7 @@ func TestStage15Domain_WorkerDeadMatchesExactProcessIDAndProjectReportsMismatchG
 	}, now)
 	require.Equal(t, BindAccepted, bindVerdict, "%+v", bindResp)
 
-	deadVerdict, deadResp := WorkerDead(&st, &tasktypes.WorkerDeadReq{
+	deadVerdict, deadResp, _ := WorkerDead(&st, &tasktypes.WorkerDeadReq{
 		LeaseID: "lease-1", LeaseKey: "key-1", ProcessID: "proc-1",
 	}, now)
 	require.Equal(t, WorkerDeadRequeued, deadVerdict, "%+v", deadResp)
@@ -90,7 +90,7 @@ func TestStage15Domain_StalePauseRejectedDuringWorkerDeadAndWaitForHumanPausing(
 			name: "worker_dead_pausing",
 			enter: func(t *testing.T, st *State, taskID string) {
 				t.Helper()
-				verdict, resp := WorkerDead(st, &tasktypes.WorkerDeadReq{
+				verdict, resp, _ := WorkerDead(st, &tasktypes.WorkerDeadReq{
 					LeaseID: st.Task.LeaseID, LeaseKey: st.Task.LeaseKey, ProcessID: st.Task.ProcessID,
 				}, now)
 				require.Equal(t, WorkerDeadRequeued, verdict, "%+v", resp)
@@ -351,7 +351,7 @@ func TestStage15Domain_ForgedProcessIDWorkerDeadIgnored(t *testing.T) {
 	require.Equal(t, BindAccepted, bindVerdict, "%+v", bindResp)
 	require.Equal(t, model.TaskStatusLaunching, st.Task.Status)
 
-	deadVerdict, deadResp := WorkerDead(&st, &tasktypes.WorkerDeadReq{
+	deadVerdict, deadResp, _ := WorkerDead(&st, &tasktypes.WorkerDeadReq{
 		LeaseID: "lease-1", LeaseKey: "key-1", ProcessID: "proc-forged",
 	}, now)
 	assert.Equal(t, WorkerDeadIgnored, deadVerdict, "%+v", deadResp)

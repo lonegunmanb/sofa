@@ -27,9 +27,10 @@ import (
 type SubmitOutcome string
 
 const (
-	SubmitAccepted  SubmitOutcome = "accepted"
-	SubmitDuplicate SubmitOutcome = "duplicate"
-	SubmitRejected  SubmitOutcome = "rejected"
+	SubmitAccepted          SubmitOutcome = "accepted"
+	SubmitAcceptedNoRequeue SubmitOutcome = "accepted_no_requeue"
+	SubmitDuplicate         SubmitOutcome = "duplicate"
+	SubmitRejected          SubmitOutcome = "rejected"
 )
 
 // CheckpointOutcome is the total checkpoint fence verdict.
@@ -90,7 +91,17 @@ type WorkerDeadOutcome string
 
 const (
 	WorkerDeadRequeued WorkerDeadOutcome = "requeued"
+	WorkerDeadFailed   WorkerDeadOutcome = "failed"
 	WorkerDeadIgnored  WorkerDeadOutcome = "ignored"
+)
+
+// ReportReadinessOutcome is the readiness report verdict.
+type ReportReadinessOutcome string
+
+const (
+	ReportReadinessAccepted ReportReadinessOutcome = "accepted"
+	ReportReadinessStale    ReportReadinessOutcome = "stale"
+	ReportReadinessRejected ReportReadinessOutcome = "rejected"
 )
 
 // DecisionOutcome is the human-answer verdict.
@@ -184,6 +195,9 @@ type TaskCtrl struct {
 	PendingReleases          []string `tla:"kind=Set, elem=Leases, desc=Lease releases awaiting ClosedClaims confirmation" json:"pending_releases,omitempty"`
 	RequeueAfterRelease      bool     `tla:"kind=Scalar, desc=Whether a dead-worker release requeues the task" json:"requeue_after_release,omitempty"`
 	WaitForHumanAfterRelease bool     `tla:"kind=Scalar, desc=Whether a confirmed release parks the task in WAITING_HUMAN" json:"wait_for_human_after_release,omitempty"`
+	RequeueOnWorkerLoss      bool     `tla:"kind=Scalar, desc=Whether a started attempt may be replayed after worker loss" json:"requeue_on_worker_loss,omitempty"`
+	AttemptStarted           bool     `tla:"kind=Scalar, desc=Whether the current attempt started execution" json:"attempt_started,omitempty"`
+	Ready                    bool     `tla:"kind=Scalar, desc=Whether the active running attempt reports ready" json:"ready,omitempty"`
 }
 
 // TaskDomain is the pure decision core owned by nib/actor/task/domain.
@@ -196,6 +210,7 @@ type TaskDomain interface {
 	RecordPendingClaim(req *tasktypes.RecordPendingClaimReq) RecordPendingClaimOutcome
 	ClearPendingClaim(req *tasktypes.ClearPendingClaimReq) ClearPendingClaimOutcome
 	WorkerDead(req *tasktypes.WorkerDeadReq) WorkerDeadOutcome
+	ReportReadiness(req *tasktypes.ReportReadinessReq) ReportReadinessOutcome
 	CompleteTask(req *tasktypes.CompleteTaskReq) CompleteOutcome
 	SubmitDecision(req *tasktypes.SubmitDecisionReq) DecisionOutcome
 	ResumeTask(req *tasktypes.ResumeTaskReq) ResumeOutcome
@@ -230,6 +245,29 @@ func OnSubmitTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktyp
 		ctrl.ArtifactPinned = false
 		ctrl.RequeueAfterRelease = false
 		ctrl.WaitForHumanAfterRelease = false
+		ctrl.RequeueOnWorkerLoss = true
+		ctrl.AttemptStarted = false
+		ctrl.Ready = false
+		actorspec.SetDel(&ctrl.PendingReleases, "l1")
+		actorspec.SetDel(&ctrl.PendingReleases, "l2")
+	case SubmitAcceptedNoRequeue:
+		ctrl.Status = "QUEUED"
+		ctrl.Attempt = 0
+		ctrl.LeaseHeld = false
+		ctrl.ClaimPending = false
+		ctrl.CheckpointSeq = 0
+		ctrl.ControlVersion = 0
+		ctrl.DecisionID = "none"
+		ctrl.DecisionPresent = false
+		ctrl.DecisionAnswered = false
+		ctrl.TerminalStatus = "none"
+		ctrl.TerminalAcked = false
+		ctrl.ArtifactPinned = false
+		ctrl.RequeueAfterRelease = false
+		ctrl.WaitForHumanAfterRelease = false
+		ctrl.RequeueOnWorkerLoss = false
+		ctrl.AttemptStarted = false
+		ctrl.Ready = false
 		actorspec.SetDel(&ctrl.PendingReleases, "l1")
 		actorspec.SetDel(&ctrl.PendingReleases, "l2")
 	case SubmitDuplicate:
@@ -250,6 +288,7 @@ func OnCheckpoint(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktyp
 			ctrl.Status = "RUNNING"
 			ctrl.LeaseHeld = true
 			ctrl.CheckpointSeq = ctrl.CheckpointSeq + 1
+			ctrl.AttemptStarted = true
 		}
 	case CheckpointStale:
 	case CheckpointRejected:
@@ -268,6 +307,7 @@ func OnStartExecution(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tas
 			(ctrl.Status == "LAUNCHING" || ctrl.Status == "RUNNING") {
 			ctrl.Status = "RUNNING"
 			ctrl.LeaseHeld = true
+			ctrl.AttemptStarted = true
 		}
 	case StartExecutionStale:
 	case StartExecutionRejected:
@@ -291,6 +331,8 @@ func OnBindLease(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktype
 			}
 			ctrl.RequeueAfterRelease = false
 			ctrl.WaitForHumanAfterRelease = false
+			ctrl.AttemptStarted = false
+			ctrl.Ready = false
 		}
 	case BindDuplicate:
 	case BindRejected:
@@ -339,7 +381,8 @@ func HandleWorkerDead(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tas
 	outcome := actorspec.Eval[WorkerDeadOutcome](dom.WorkerDead(req))
 	switch outcome {
 	case WorkerDeadRequeued:
-		if ctrl.TerminalStatus == "none" && ctrl.LeaseHeld {
+		if ctrl.TerminalStatus == "none" && ctrl.LeaseHeld &&
+			(ctrl.RequeueOnWorkerLoss || ctrl.Status != "RUNNING") {
 			ctrl.Status = "PAUSING"
 			ctrl.LeaseHeld = false
 			ctrl.ClaimPending = false
@@ -347,13 +390,45 @@ func HandleWorkerDead(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tas
 			actorspec.SetAdd(&ctrl.PendingReleases, "l1")
 			ctrl.RequeueAfterRelease = true
 			ctrl.WaitForHumanAfterRelease = false
+			ctrl.Ready = false
 			ctrl.DecisionID = "none"
 			ctrl.DecisionPresent = false
 			ctrl.DecisionAnswered = false
 		}
+	case WorkerDeadFailed:
+		if ctrl.TerminalStatus == "none" && ctrl.LeaseHeld &&
+			ctrl.Status == "RUNNING" && !ctrl.RequeueOnWorkerLoss {
+			ctrl.Status = "FAILED"
+			ctrl.TerminalStatus = "FAILED"
+			ctrl.TerminalAcked = false
+			ctrl.LeaseHeld = false
+			ctrl.ClaimPending = false
+			ctrl.Ready = false
+			ctrl.AttemptStarted = false
+			ctrl.ArtifactPinned = true
+			ctrl.RequeueAfterRelease = false
+			ctrl.WaitForHumanAfterRelease = false
+			actorspec.SetAdd(&ctrl.PendingReleases, "l1")
+		}
 	case WorkerDeadIgnored:
 	}
 	return actorspec.DomainResp[*tasktypes.WorkerDeadResp]()
+}
+
+// OnReportReadiness records a fenced readiness update for the active attempt.
+//
+//sofa:rpc method=ReportReadiness req=*tasktypes.ReportReadinessReq resp=*tasktypes.ReportReadinessResp
+func OnReportReadiness(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktypes.ReportReadinessReq) *tasktypes.ReportReadinessResp {
+	outcome := actorspec.Eval[ReportReadinessOutcome](dom.ReportReadiness(req))
+	switch outcome {
+	case ReportReadinessAccepted:
+		if ctrl.Status == "RUNNING" && ctrl.LeaseHeld && ctrl.TerminalStatus == "none" {
+			ctrl.Ready = req.Ready
+		}
+	case ReportReadinessStale:
+	case ReportReadinessRejected:
+	}
+	return actorspec.DomainResp[*tasktypes.ReportReadinessResp]()
 }
 
 // OnCompleteTask settles one active attempt into a terminal receipt.
@@ -370,6 +445,8 @@ func OnCompleteTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *taskt
 			ctrl.ArtifactPinned = true
 			ctrl.LeaseHeld = false
 			ctrl.ClaimPending = false
+			ctrl.Ready = false
+			ctrl.AttemptStarted = false
 			ctrl.RequeueAfterRelease = false
 			ctrl.WaitForHumanAfterRelease = false
 			actorspec.SetAdd(&ctrl.PendingReleases, "l1")
@@ -380,6 +457,8 @@ func OnCompleteTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *taskt
 		ctrl.ArtifactPinned = true
 		ctrl.LeaseHeld = false
 		ctrl.ClaimPending = false
+		ctrl.Ready = false
+		ctrl.AttemptStarted = false
 	case CompleteStale:
 	case CompleteRejected:
 	}
@@ -405,6 +484,8 @@ func OnSubmitDecision(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tas
 			ctrl.LeaseHeld = false
 			ctrl.WaitForHumanAfterRelease = false
 			ctrl.RequeueAfterRelease = false
+			ctrl.Ready = false
+			ctrl.AttemptStarted = false
 		}
 	case DecisionRejected:
 	}
@@ -437,6 +518,8 @@ func OnResumeTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktyp
 			ctrl.LeaseHeld = false
 			ctrl.ClaimPending = false
 			ctrl.WaitForHumanAfterRelease = false
+			ctrl.Ready = false
+			ctrl.AttemptStarted = false
 		}
 	case ResumeStale:
 	case ResumeRejected:
@@ -459,6 +542,8 @@ func OnWaitForHuman(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *taskt
 			ctrl.ClaimPending = false
 			ctrl.WaitForHumanAfterRelease = true
 			ctrl.RequeueAfterRelease = false
+			ctrl.Ready = false
+			ctrl.AttemptStarted = false
 			ctrl.DecisionID = "none"
 			ctrl.DecisionPresent = false
 			ctrl.DecisionAnswered = false
@@ -495,6 +580,8 @@ func OnWaitHuman(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktype
 			ctrl.LeaseHeld = false
 			ctrl.ClaimPending = false
 			ctrl.RequeueAfterRelease = false
+			ctrl.Ready = false
+			ctrl.AttemptStarted = false
 		}
 	case WaitHumanDuplicate:
 	case WaitHumanRejected:
@@ -524,6 +611,8 @@ func OnPauseTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktype
 			}
 			ctrl.RequeueAfterRelease = false
 			ctrl.WaitForHumanAfterRelease = false
+			ctrl.Ready = false
+			ctrl.AttemptStarted = false
 			ctrl.DecisionID = "none"
 			ctrl.DecisionPresent = false
 			ctrl.DecisionAnswered = false
@@ -534,6 +623,8 @@ func OnPauseTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktype
 			ctrl.ClaimPending = false
 			ctrl.RequeueAfterRelease = false
 			ctrl.WaitForHumanAfterRelease = false
+			ctrl.Ready = false
+			ctrl.AttemptStarted = false
 			ctrl.DecisionID = "none"
 			ctrl.DecisionPresent = false
 			ctrl.DecisionAnswered = false
@@ -565,6 +656,8 @@ func OnCancelTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktyp
 			ctrl.ClaimPending = false
 			ctrl.RequeueAfterRelease = false
 			ctrl.WaitForHumanAfterRelease = false
+			ctrl.Ready = false
+			ctrl.AttemptStarted = false
 			ctrl.DecisionID = "none"
 			ctrl.DecisionPresent = false
 			ctrl.DecisionAnswered = false
@@ -580,6 +673,8 @@ func OnCancelTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktyp
 		ctrl.ClaimPending = false
 		ctrl.RequeueAfterRelease = false
 		ctrl.WaitForHumanAfterRelease = false
+		ctrl.Ready = false
+		ctrl.AttemptStarted = false
 		ctrl.DecisionID = "none"
 		ctrl.DecisionPresent = false
 		ctrl.DecisionAnswered = false
@@ -598,11 +693,13 @@ func OnAckTaskTerminal(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *ta
 		if ctrl.TerminalStatus != "none" {
 			ctrl.TerminalAcked = true
 			ctrl.ArtifactPinned = false
+			ctrl.Ready = false
 		}
 	case TaskAckDeduped:
 		if ctrl.TerminalStatus != "none" {
 			ctrl.TerminalAcked = true
 			ctrl.ArtifactPinned = false
+			ctrl.Ready = false
 		}
 	case TaskAckRejected:
 	}
@@ -638,6 +735,8 @@ func OnConfirmRelease(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tas
 				ctrl.WaitForHumanAfterRelease = false
 				ctrl.LeaseHeld = false
 				ctrl.ClaimPending = false
+				ctrl.Ready = false
+				ctrl.AttemptStarted = false
 			}
 		} else {
 			actorspec.SetDel(&ctrl.PendingReleases, "l1")
@@ -651,6 +750,8 @@ func OnConfirmRelease(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tas
 		ctrl.WaitForHumanAfterRelease = false
 		ctrl.RequeueAfterRelease = false
 		ctrl.DecisionAnswered = false
+		ctrl.Ready = false
+		ctrl.AttemptStarted = false
 	case TaskReleasePaused:
 		s.BranchRequire(ctrl.Status == "PAUSING" && !ctrl.RequeueAfterRelease && !ctrl.WaitForHumanAfterRelease && !ctrl.DecisionAnswered && actorspec.SetLen(ctrl.PendingReleases) == 1 && actorspec.SetHas(ctrl.PendingReleases, "l1"))
 		actorspec.SetDel(&ctrl.PendingReleases, "l1")
@@ -662,6 +763,8 @@ func OnConfirmRelease(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tas
 		ctrl.DecisionID = "none"
 		ctrl.DecisionPresent = false
 		ctrl.DecisionAnswered = false
+		ctrl.Ready = false
+		ctrl.AttemptStarted = false
 	case TaskReleaseRequeued:
 		s.BranchRequire(ctrl.Status == "PAUSING" && ctrl.RequeueAfterRelease && !ctrl.WaitForHumanAfterRelease && !ctrl.DecisionAnswered && actorspec.SetLen(ctrl.PendingReleases) == 1 && actorspec.SetHas(ctrl.PendingReleases, "l1"))
 		actorspec.SetDel(&ctrl.PendingReleases, "l1")
@@ -671,6 +774,8 @@ func OnConfirmRelease(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tas
 		ctrl.DecisionID = "none"
 		ctrl.DecisionPresent = false
 		ctrl.DecisionAnswered = false
+		ctrl.Ready = false
+		ctrl.AttemptStarted = false
 	case TaskReleaseUnknown:
 	case TaskReleaseRejected:
 	}
@@ -745,4 +850,16 @@ func Inv_PausedNoUnansweredDecision(ctrl *TaskCtrl) bool {
 // decision binding (independent of the raw caller id, including "none").
 func Inv_DecisionAnsweredRequiresID(ctrl *TaskCtrl) bool {
 	return actorspec.Implies(ctrl.Status == "DECISION_ANSWERED", ctrl.DecisionPresent && ctrl.DecisionAnswered)
+}
+
+// Inv_ReadyOnlyWhileRunning asserts readiness is only ever set on the active
+// RUNNING lease of a non-terminal task.
+func Inv_ReadyOnlyWhileRunning(ctrl *TaskCtrl) bool {
+	return actorspec.Implies(ctrl.Ready, ctrl.Status == "RUNNING" && ctrl.LeaseHeld && ctrl.TerminalStatus == "none")
+}
+
+// Inv_NonReplayableNeverRequeuesAfterStart asserts a non-replayable task that
+// already started execution is never requeued through a release obligation.
+func Inv_NonReplayableNeverRequeuesAfterStart(ctrl *TaskCtrl) bool {
+	return actorspec.Implies(!ctrl.RequeueOnWorkerLoss && ctrl.RequeueAfterRelease, !ctrl.AttemptStarted)
 }

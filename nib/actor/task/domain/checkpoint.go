@@ -40,6 +40,7 @@ func Checkpoint(st *State, req *tasktypes.CheckpointReq, now time.Time) (Checkpo
 		SavedAt:       req.SavedAt,
 	})
 	rec.Status = model.TaskStatusRunning
+	rec.AttemptStarted = true
 	rec.UpdatedAt = now.UTC()
 	return CheckpointAccepted, &tasktypes.CheckpointResp{Accepted: true}
 }

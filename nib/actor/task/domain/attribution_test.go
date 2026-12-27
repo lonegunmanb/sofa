@@ -70,7 +70,7 @@ func TestIssue110_TaskAttributionClearedOnReleasePaths(t *testing.T) {
 		{
 			name: "worker dead requeues and clears attribution",
 			apply: func(st *State) {
-				WorkerDead(st, &tasktypes.WorkerDeadReq{
+				_, _, _ = WorkerDead(st, &tasktypes.WorkerDeadReq{
 					LeaseID: "lease-1", LeaseKey: "lease-key-1", ProcessID: "proc-1", AppID: "app-1",
 				}, now)
 			},

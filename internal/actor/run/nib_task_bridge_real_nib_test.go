@@ -256,7 +256,7 @@ func (s *domainTaskStore) WorkerDead(_ context.Context, taskID string, req *task
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	state := s.states[taskID]
-	_, resp := taskdomain.WorkerDead(&state, req, s.now())
+	_, resp, _ := taskdomain.WorkerDead(&state, req, s.now())
 	s.states[taskID] = state
 	return resp, nil
 }

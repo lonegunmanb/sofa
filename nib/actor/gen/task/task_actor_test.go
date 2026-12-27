@@ -1001,3 +1001,304 @@ func TestTaskActor_HumanResumeBeforeClosedReleaseRetryClearsPausing(t *testing.T
 	require.NotNil(t, claimResp)
 	assert.True(t, claimResp.Accepted, "normal dispatch must resume once the release marker clears")
 }
+
+// Generated in the implementation slice. Keep the test wired to the actual
+// actor method without changing generated files during test authoring.
+type reportReadinessActor289a interface {
+	ReportReadiness(context.Context, *tasktypes.ReportReadinessReq) (*tasktypes.ReportReadinessResp, error)
+}
+
+func TestTaskActor_ReportReadinessPersistsAcrossReload(t *testing.T) {
+	ctx := t.Context()
+	sm := actorrt.NewMemStateManager()
+	a := newTaskActor(t, sm, recordingScheduler{sink: &logSink{}})
+	taskID, attempt, dead := startTaskActor289a(t, a, nil)
+	var req tasktypes.ReportReadinessReq
+	wire, err := json.Marshal(tasktypes.ReportReadinessReq{
+		TaskID: taskID, Generation: 1, Attempt: attempt, LeaseID: dead.LeaseID,
+		Ready: true, Message: "warm", Annotations: map[string]string{"probe": "ok"}, ReportedAt: testNow,
+	})
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(wire, &req))
+	rpc, implemented := any(a).(reportReadinessActor289a)
+	var response *tasktypes.ReportReadinessResp
+	if implemented {
+		response, err = rpc.ReportReadiness(ctx, &req)
+	}
+	require.True(t, implemented, "the generated actor must expose ReportReadiness")
+	require.NoError(t, err)
+	require.NotNil(t, response)
+	require.True(t, response.Accepted && response.Changed && response.Ready)
+	env, err := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, sm)
+	require.NoError(t, err)
+	require.Len(t, env.Outbox, 1)
+	require.Equal(t, "nib.event_journal", env.Outbox[0].TargetActorType)
+	require.Equal(t, taskID, env.Outbox[0].TargetActorID)
+	require.Equal(t, "task.readiness_changed", env.Outbox[0].TargetMethod)
+	require.NotEmpty(t, env.Outbox[0].CorrelationID)
+	var payload tasktypes.ReadinessChangedPayload
+	require.NoError(t, json.Unmarshal(env.Outbox[0].Payload, &payload))
+	require.Equal(t, taskID, payload.TaskID)
+	require.True(t, payload.Ready)
+	require.Equal(t, req.Annotations, payload.StatusAnnotations)
+	require.JSONEq(t, "true", string(taskEnvelopeControl289a(t, sm)["ready"]))
+
+	restarted := newTaskActor(t, sm, recordingScheduler{sink: &logSink{}})
+	query := &tasktypes.GetTaskReq{TaskID: taskID, Generation: 1}
+	got, err := restarted.GetTask(ctx, query)
+	require.NoError(t, err)
+	require.True(t, got.Found && got.Ready)
+	require.Equal(t, "warm", got.ReadinessMessage)
+	require.Equal(t, req.Annotations, got.StatusAnnotations)
+
+	settled, err := restarted.CompleteTask(ctx, &tasktypes.CompleteTaskReq{
+		TaskID: taskID, Generation: 1, Attempt: attempt, LeaseID: dead.LeaseID,
+		Status: model.TaskStatusSucceeded, OutcomeDigest: "result", FinishedAt: testNow,
+	})
+	require.NoError(t, err)
+	require.True(t, settled.Accepted)
+	got, err = restarted.GetTask(ctx, query)
+	require.NoError(t, err)
+	require.Equal(t, model.TaskStatusSucceeded, got.Status)
+	require.False(t, got.Ready)
+	require.Empty(t, got.ReadinessMessage)
+	require.Equal(t, req.Annotations, got.StatusAnnotations)
+}
+
+func TestTaskActor_ReportReadinessSaveFailureRollsBack(t *testing.T) {
+	ctx := t.Context()
+	sm := actorrt.NewMemStateManager()
+	sched := recordingScheduler{sink: &logSink{}}
+	a := newTaskActor(t, sm, sched)
+	taskID, attempt, dead := startTaskActor289a(t, a, nil)
+	old := tasktypes.ReportReadinessReq{
+		TaskID: taskID, Generation: 1, Attempt: attempt, LeaseID: dead.LeaseID,
+		Message: "warming", Annotations: map[string]string{"probe": "pending", "old-only": "keep"}, ReportedAt: testNow,
+	}
+	seedTaskReadinessMetadata289a(t, sm, old)
+	before := readTaskEnvelope289a(t, sm)
+	flip := old
+	flip.Ready, flip.Message = true, "serving"
+	flip.Annotations = map[string]string{"probe": "ok"}
+	saveErr := errors.New("readiness envelope save failed")
+	a.SetStateManager(failingSaveStateManager{MemStateManager: sm, err: saveErr})
+	rpc, implemented := any(a).(reportReadinessActor289a)
+	var err error
+	if implemented {
+		_, err = rpc.ReportReadiness(ctx, &flip)
+	}
+	require.True(t, implemented, "the generated actor must expose ReportReadiness")
+	require.ErrorIs(t, err, saveErr)
+	require.Equal(t, before, readTaskEnvelope289a(t, sm), "failed save must discard staged envelope bytes")
+	freshStore := sm.SimulateDeactivate()
+	require.Equal(t, before, readTaskEnvelope289a(t, freshStore), "committed outbox, sequences, and metadata must be unchanged")
+	assertTaskReadiness289a(t, a, old)
+	assertTaskReadiness289a(t, newTaskActor(t, freshStore, sched), old)
+
+	a.SetStateManager(sm)
+	resp, err := rpc.ReportReadiness(ctx, &flip)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.True(t, resp.Accepted && resp.Changed && resp.Ready)
+	var baseline actorrt.PersistedEnvelope[gentask.TaskCtrl, gentask.TaskDomain]
+	require.NoError(t, json.Unmarshal(before, &baseline))
+	// Reload through an independent store view so a staged-only retry cannot pass.
+	env, err := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, freshStore)
+	require.NoError(t, err)
+	require.Equal(t, baseline.NextOutboxSeq+1, env.NextOutboxSeq)
+	require.Equal(t, baseline.Domain.NextEventSeq+1, env.Domain.NextEventSeq)
+	require.Empty(t, env.Domain.PendingEvents)
+	require.Len(t, env.Outbox, 1)
+	require.Equal(t, "task.readiness_changed", env.Outbox[0].TargetMethod)
+	var payload tasktypes.ReadinessChangedPayload
+	require.NoError(t, json.Unmarshal(env.Outbox[0].Payload, &payload))
+	require.True(t, payload.Ready)
+	require.Equal(t, flip.Message, payload.ReadinessMessage)
+	require.Equal(t, flip.Annotations, payload.StatusAnnotations)
+	assertTaskReadiness289a(t, newTaskActor(t, freshStore, sched), flip)
+}
+
+func seedTaskReadinessMetadata289a(t *testing.T, sm *actorrt.MemStateManager, report tasktypes.ReportReadinessReq) {
+	t.Helper()
+	ctx := t.Context()
+	// Commit the baseline wire shape without depending on the RPC under test.
+	var envelope actorrt.PersistedEnvelope[json.RawMessage, map[string]json.RawMessage]
+	require.NoError(t, json.Unmarshal(readTaskEnvelope289a(t, sm), &envelope))
+	require.Empty(t, envelope.Outbox, "fixture starts with no readiness events")
+	var rec map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(envelope.Domain["task"], &rec))
+	rec["ready"] = taskJSON289a(t, report.Ready)
+	rec["readiness_message"] = taskJSON289a(t, report.Message)
+	rec["status_annotations"] = taskJSON289a(t, report.Annotations)
+	envelope.Domain["task"] = taskJSON289a(t, rec)
+	require.NoError(t, sm.Set(ctx, actorrt.KeyActorEnvelope, envelope))
+	require.NoError(t, sm.Save(ctx))
+}
+
+func assertTaskReadiness289a(t *testing.T, a *gentask.TaskActor, want tasktypes.ReportReadinessReq) {
+	t.Helper()
+	got, err := a.GetTask(t.Context(), &tasktypes.GetTaskReq{TaskID: want.TaskID, Generation: want.Generation})
+	require.NoError(t, err)
+	require.True(t, got.Found)
+	require.Equal(t, model.TaskStatusRunning, got.Status)
+	require.Equal(t, want.LeaseID, got.LeaseID)
+	require.Equal(t, want.Ready, got.Ready)
+	require.Equal(t, want.Message, got.ReadinessMessage)
+	require.Equal(t, want.Annotations, got.StatusAnnotations)
+}
+
+func TestTaskActor_WorkerDeadFailed(t *testing.T) {
+	ctx := t.Context()
+	sm := actorrt.NewMemStateManager()
+	pinner := &recordingPinner{}
+	a := newTaskActorWithPinHooks(t, sm, recordingScheduler{sink: &logSink{}}, nil, pinner, nil)
+	taskID, attempt, dead := startTaskActor289a(t, a, new(false))
+	response, err := a.OnWorkerDead(ctx, &dead)
+	require.NoError(t, err)
+	require.NotNil(t, response)
+	require.True(t, response.Accepted && response.Failed)
+	require.False(t, response.Requeued)
+	require.Equal(t, "WORKER_LOST", response.TerminationReason)
+	env, err := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, sm)
+	require.NoError(t, err)
+	require.NoError(t, gentask.CheckInvariants(env.Control))
+	require.Equal(t, "FAILED", env.Control.Status)
+	require.Equal(t, "FAILED", env.Control.TerminalStatus)
+	require.False(t, env.Control.LeaseHeld)
+	require.False(t, env.Control.RequeueAfterRelease)
+	require.True(t, env.Control.ArtifactPinned)
+	require.Len(t, env.Control.PendingReleases, 1)
+	require.Equal(t, []tasktypes.PendingRelease{{LeaseID: dead.LeaseID, LeaseKey: dead.LeaseKey, RequestedAt: testNow}}, env.Domain.PendingReleases)
+	pins, unpins := pinner.snapshot()
+	require.Len(t, pins, 1)
+	require.Equal(t, tasktypes.TerminalPinHolder(taskID), pins[0].Holder)
+	require.Empty(t, unpins)
+	require.Len(t, env.Outbox, 1)
+	require.Equal(t, "OnTaskTerminal", env.Outbox[0].TargetMethod)
+	var payload tasktypes.TerminalReceipt
+	require.NoError(t, json.Unmarshal(env.Outbox[0].Payload, &payload))
+	require.Equal(t, taskID, payload.TaskID)
+	require.Equal(t, model.TaskStatusFailed, payload.Status)
+	require.Equal(t, "WORKER_LOST", payload.TerminationReason)
+
+	restarted := newTaskActor(t, sm, recordingScheduler{sink: &logSink{}})
+	late, err := restarted.CompleteTask(ctx, &tasktypes.CompleteTaskReq{
+		TaskID: taskID, Generation: 1, Attempt: attempt, LeaseID: dead.LeaseID,
+		Status: model.TaskStatusFailed, FinishedAt: testNow,
+	})
+	require.NoError(t, err)
+	require.False(t, late.Accepted, "matching FAILED status and empty digest do not make the zombie a duplicate")
+	got, err := restarted.GetTask(ctx, &tasktypes.GetTaskReq{TaskID: taskID, Generation: 1})
+	require.NoError(t, err)
+	require.Equal(t, model.TaskStatusFailed, got.Status)
+	require.NotNil(t, got.Terminal)
+	require.Equal(t, payload, *got.Terminal)
+}
+
+func TestTaskActor_LegacyEnvelopeWorkerLossDefaultsToRequeue(t *testing.T) {
+	ctx := t.Context()
+	sm := actorrt.NewMemStateManager()
+	a := newTaskActor(t, sm, recordingScheduler{sink: &logSink{}})
+	taskID, attempt, dead := startTaskActor289a(t, a, nil)
+	var raw map[string]json.RawMessage
+	require.NoError(t, sm.Get(ctx, actorrt.KeyActorEnvelope, &raw))
+	control := taskEnvelopeControl289a(t, sm)
+	for _, field := range []string{"requeue_on_worker_loss", "attempt_started", "ready"} {
+		delete(control, field)
+	}
+	var dom, rec, spec map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(raw["domain"], &dom))
+	require.NoError(t, json.Unmarshal(dom["task"], &rec))
+	require.NoError(t, json.Unmarshal(rec["spec"], &spec))
+	require.NotContains(t, spec, "requeue_on_worker_loss")
+	delete(rec, "attempt_started")
+	delete(rec, "ready")
+	dom["task"] = taskJSON289a(t, rec)
+	raw["control"], raw["domain"] = taskJSON289a(t, control), taskJSON289a(t, dom)
+	require.NoError(t, sm.Set(ctx, actorrt.KeyActorEnvelope, raw))
+	require.NoError(t, sm.Save(ctx))
+	require.NotContains(t, taskEnvelopeControl289a(t, sm), "requeue_on_worker_loss")
+
+	releaser := &closedClaimsReleaser{unconfirmed: 1}
+	restarted := newTaskActorWithReleaser(t, sm, recordingScheduler{sink: &logSink{}}, releaser)
+	response, err := restarted.OnWorkerDead(ctx, &dead)
+	require.NoError(t, err)
+	require.NotNil(t, response)
+	require.True(t, response.Accepted && response.Requeued)
+	require.False(t, response.Failed)
+	release := tasktypes.ReleaseClaimReq{LeaseID: dead.LeaseID, LeaseKey: dead.LeaseKey}
+	require.Equal(t, []tasktypes.ReleaseClaimReq{release}, releaser.snapshot())
+	env, err := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, sm)
+	require.NoError(t, err)
+	require.Equal(t, "PAUSING", env.Control.Status)
+	require.Len(t, env.Domain.PendingReleases, 1)
+	pausing := taskEnvelopeControl289a(t, sm)
+	require.JSONEq(t, "true", string(pausing["attempt_started"]))
+	require.JSONEq(t, "true", string(pausing["requeue_on_worker_loss"]))
+
+	handled, err := restarted.DispatchReminder(ctx, tasktypes.RetryReminderName, []byte("{}"))
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.Equal(t, []tasktypes.ReleaseClaimReq{release, release}, releaser.snapshot())
+	env, err = actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, sm)
+	require.NoError(t, err)
+	require.Equal(t, "QUEUED", env.Control.Status)
+	require.Nil(t, env.Domain.Terminal)
+	require.Empty(t, env.Domain.PendingReleases)
+	queued := taskEnvelopeControl289a(t, sm)
+	require.JSONEq(t, "true", string(queued["requeue_on_worker_loss"]))
+	require.Contains(t, []string{"", "false"}, string(queued["attempt_started"]))
+	got, err := restarted.GetTask(ctx, &tasktypes.GetTaskReq{TaskID: taskID, Generation: 1})
+	require.NoError(t, err)
+	require.Equal(t, model.TaskStatusQueued, got.Status)
+	require.Equal(t, attempt+1, got.Attempt)
+	require.Nil(t, got.Spec.RequeueOnWorkerLoss)
+	require.True(t, got.Spec.EffectiveRequeueOnWorkerLoss())
+}
+
+func readTaskEnvelope289a(t *testing.T, sm *actorrt.MemStateManager) json.RawMessage {
+	t.Helper()
+	var raw json.RawMessage
+	require.NoError(t, sm.Get(t.Context(), actorrt.KeyActorEnvelope, &raw))
+	return raw
+}
+
+func startTaskActor289a(t *testing.T, a *gentask.TaskActor, policy *bool) (string, uint64, tasktypes.WorkerDeadReq) {
+	t.Helper()
+	ctx := t.Context()
+	req := submitReq(1)
+	req.Spec.RequeueOnWorkerLoss = policy
+	submitted, err := a.SubmitTask(ctx, req)
+	require.NoError(t, err)
+	require.True(t, submitted.Accepted)
+	dead := tasktypes.WorkerDeadReq{LeaseID: "lease-289a", LeaseKey: "claim-289a", ProcessID: "worker-289a"}
+	bound, err := a.BindLease(ctx, &tasktypes.BindLeaseReq{
+		TaskID: req.Spec.TaskID, Generation: 1, LeaseID: dead.LeaseID, LeaseKey: dead.LeaseKey, ProcessID: dead.ProcessID,
+	})
+	require.NoError(t, err)
+	require.True(t, bound.Accepted)
+	started, err := a.StartExecution(ctx, &tasktypes.StartExecutionReq{
+		TaskID: req.Spec.TaskID, Generation: 1, Attempt: bound.Attempt, LeaseID: dead.LeaseID,
+	})
+	require.NoError(t, err)
+	require.True(t, started.Accepted)
+	require.Equal(t, model.TaskStatusRunning, started.Status)
+	return req.Spec.TaskID, bound.Attempt, dead
+}
+
+func taskEnvelopeControl289a(t *testing.T, sm *actorrt.MemStateManager) map[string]json.RawMessage {
+	t.Helper()
+	var raw struct {
+		Control map[string]json.RawMessage `json:"control"`
+	}
+	require.NoError(t, sm.Get(t.Context(), actorrt.KeyActorEnvelope, &raw))
+	require.NotNil(t, raw.Control)
+	return raw.Control
+}
+
+func taskJSON289a(t *testing.T, value any) json.RawMessage {
+	t.Helper()
+	data, err := json.Marshal(value)
+	require.NoError(t, err)
+	return data
+}

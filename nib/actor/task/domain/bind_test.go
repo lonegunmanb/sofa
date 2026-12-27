@@ -51,7 +51,7 @@ func TestWorkerDeadRequeuesOnlyAfterClosedClaimsConfirmation(t *testing.T) {
 		TaskID: testSpec(1).TaskID, Generation: 1, Attempt: 1, LeaseID: "lease-1", LeaseKey: "claim-1",
 	}, now)
 
-	verdict, deadResp := WorkerDead(&st, &tasktypes.WorkerDeadReq{
+	verdict, deadResp, _ := WorkerDead(&st, &tasktypes.WorkerDeadReq{
 		LeaseID: "lease-1", LeaseKey: "claim-1", ProcessID: "w1",
 	}, now)
 	assert.Equal(t, WorkerDeadRequeued, verdict)
@@ -78,13 +78,13 @@ func TestStaleWorkerDeadAndExplicitPauseWinOverRequeue(t *testing.T) {
 	_, _ = Submit(&st, &tasktypes.SubmitTaskReq{
 		Spec: testSpec(1), IssuedAt: now.Add(-time.Minute), SubmitDeadline: now.Add(10 * time.Minute),
 	}, now)
-	verdict, _ := WorkerDead(&st, &tasktypes.WorkerDeadReq{LeaseID: "missing"}, now)
+	verdict, _, _ := WorkerDead(&st, &tasktypes.WorkerDeadReq{LeaseID: "missing"}, now)
 	assert.Equal(t, WorkerDeadIgnored, verdict)
 
 	_, _ = BindLease(&st, &tasktypes.BindLeaseReq{
 		TaskID: testSpec(1).TaskID, Generation: 1, Attempt: 1, LeaseID: "lease-1", LeaseKey: "claim-1",
 	}, now)
-	_, _ = WorkerDead(&st, &tasktypes.WorkerDeadReq{LeaseID: "lease-1", LeaseKey: "claim-1"}, now)
+	_, _, _ = WorkerDead(&st, &tasktypes.WorkerDeadReq{LeaseID: "lease-1", LeaseKey: "claim-1"}, now)
 	pauseVerdict, _ := Pause(&st, &tasktypes.PauseTaskReq{
 		TaskID: testSpec(1).TaskID, Generation: 1, ControlVersion: 1,
 	}, now.Add(time.Second))

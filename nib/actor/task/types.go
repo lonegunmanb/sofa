@@ -136,8 +136,9 @@ type BindLeaseResp struct {
 }
 
 // WorkerDeadReq is delivered by ProcessRegistryActor when the worker holding
-// a lease transitions to DEAD. Matching the active lease requeues the task;
-// stale or unrelated notices are accepted and ignored.
+// a lease transitions to DEAD. A matching LAUNCHING or replayable notice
+// requeues the task, while a matching RUNNING non-replayable notice fails it
+// with WORKER_LOST; stale or unrelated notices are accepted and ignored.
 type WorkerDeadReq struct {
 	LeaseID   string `json:"lease_id"`
 	LeaseKey  string `json:"lease_key"`
@@ -146,11 +147,45 @@ type WorkerDeadReq struct {
 	Reason    string `json:"reason,omitempty"`
 }
 
-// WorkerDeadResp reports whether the dead-worker notice requeued the task.
+// WorkerDeadResp reports the outcome of a dead-worker notice.
 type WorkerDeadResp struct {
+	Accepted          bool   `json:"accepted"`
+	Requeued          bool   `json:"requeued"`
+	Failed            bool   `json:"failed,omitempty"`
+	TerminationReason string `json:"termination_reason,omitempty"`
+	Reason            string `json:"reason,omitempty"`
+}
+
+// ReportReadinessReq reports readiness for the active task attempt.
+type ReportReadinessReq struct {
+	TaskID      string            `json:"task_id"`
+	Generation  uint64            `json:"generation"`
+	Attempt     uint64            `json:"attempt"`
+	LeaseID     string            `json:"lease_id"`
+	Ready       bool              `json:"ready"`
+	Message     string            `json:"message,omitempty"`
+	Annotations map[string]string `json:"annotations,omitempty"`
+	ReportedAt  time.Time         `json:"reported_at,omitempty,omitzero"`
+}
+
+// ReportReadinessResp distinguishes accepted updates from readiness flips.
+type ReportReadinessResp struct {
 	Accepted bool   `json:"accepted"`
-	Requeued bool   `json:"requeued"`
+	Changed  bool   `json:"changed"`
+	Ready    bool   `json:"ready"`
 	Reason   string `json:"reason,omitempty"`
+}
+
+// ReadinessChangedPayload is the event journal payload for a readiness flip.
+type ReadinessChangedPayload struct {
+	TaskID            string            `json:"task_id"`
+	Generation        uint64            `json:"generation"`
+	Attempt           uint64            `json:"attempt"`
+	Owner             model.OwnerRef    `json:"owner"`
+	Ready             bool              `json:"ready"`
+	ReadinessMessage  string            `json:"readiness_message,omitempty"`
+	StatusAnnotations map[string]string `json:"status_annotations,omitempty"` //nolint:tmgocheck // optional diagnostics map omitted when empty by contract
+	ChangedAt         time.Time         `json:"changed_at"`
 }
 
 // CompleteTaskReq settles one task attempt. Only the current
@@ -352,43 +387,48 @@ type GetTaskReq struct {
 
 // GetTaskResp reports the durable task snapshot.
 type GetTaskResp struct {
-	Found               bool             `json:"found"`
-	Spec                model.TaskSpec   `json:"spec,omitempty"`
-	Status              model.TaskStatus `json:"status,omitempty"`
-	Generation          uint64           `json:"generation,omitempty"`
-	Attempt             uint64           `json:"attempt,omitempty"`
-	LeaseID             string           `json:"lease_id,omitempty"`
-	LeaseKey            string           `json:"lease_key,omitempty"`
-	PendingClaimKey     string           `json:"pending_claim_key,omitempty"`
-	ProcessID           string           `json:"process_id,omitempty"`
-	AppID               string           `json:"app_id,omitempty"`
-	ManualPaused        bool             `json:"manual_paused,omitempty"`
-	EstopGeneration     uint64           `json:"estop_generation,omitempty"`
-	PauseSource         PauseSource      `json:"pause_source,omitempty"`
-	EvacuationProcessID string           `json:"evacuation_process_id,omitempty"`
-	CheckpointSeq       uint64           `json:"checkpoint_seq,omitempty"`
-	CheckpointDigest    string           `json:"checkpoint_digest,omitempty"`
-	CheckpointBlobKey   string           `json:"checkpoint_blob_key,omitempty"`
-	CheckpointHistory   []CheckpointRef  `json:"checkpoint_history,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	ControlVersion      uint64           `json:"control_version,omitempty"`
-	PendingDecisionID   string           `json:"pending_decision_id,omitempty"`
-	DecisionAnswer      json.RawMessage  `json:"decision_answer,omitempty"`
-	Terminal            *TerminalReceipt `json:"terminal,omitempty"`
-	Reason              string           `json:"reason,omitempty"`
+	Found               bool              `json:"found"`
+	Spec                model.TaskSpec    `json:"spec,omitempty"`
+	Status              model.TaskStatus  `json:"status,omitempty"`
+	Generation          uint64            `json:"generation,omitempty"`
+	Attempt             uint64            `json:"attempt,omitempty"`
+	LeaseID             string            `json:"lease_id,omitempty"`
+	LeaseKey            string            `json:"lease_key,omitempty"`
+	PendingClaimKey     string            `json:"pending_claim_key,omitempty"`
+	ProcessID           string            `json:"process_id,omitempty"`
+	AppID               string            `json:"app_id,omitempty"`
+	ManualPaused        bool              `json:"manual_paused,omitempty"`
+	EstopGeneration     uint64            `json:"estop_generation,omitempty"`
+	PauseSource         PauseSource       `json:"pause_source,omitempty"`
+	EvacuationProcessID string            `json:"evacuation_process_id,omitempty"`
+	CheckpointSeq       uint64            `json:"checkpoint_seq,omitempty"`
+	CheckpointDigest    string            `json:"checkpoint_digest,omitempty"`
+	CheckpointBlobKey   string            `json:"checkpoint_blob_key,omitempty"`
+	CheckpointHistory   []CheckpointRef   `json:"checkpoint_history,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	ControlVersion      uint64            `json:"control_version,omitempty"`
+	PendingDecisionID   string            `json:"pending_decision_id,omitempty"`
+	DecisionAnswer      json.RawMessage   `json:"decision_answer,omitempty"`
+	LastAttemptReason   string            `json:"last_attempt_reason,omitempty"`
+	Ready               bool              `json:"ready,omitempty"`
+	ReadinessMessage    string            `json:"readiness_message,omitempty"`
+	StatusAnnotations   map[string]string `json:"status_annotations,omitempty"` //nolint:tmgocheck // optional diagnostics map omitted when empty by contract
+	Terminal            *TerminalReceipt  `json:"terminal,omitempty"`
+	Reason              string            `json:"reason,omitempty"`
 }
 
 // TerminalReceipt is the hundred-byte terminal adoption record. It survives
 // SubmitDeadline expiry and is deleted only after the ACK tail or the 7-day
 // unacked retention bound.
 type TerminalReceipt struct {
-	TaskID        string              `json:"task_id"`
-	Generation    uint64              `json:"generation"`
-	Status        model.TaskStatus    `json:"status"`
-	OutcomeDigest string              `json:"outcome_digest,omitempty"`
-	ErrorMessage  string              `json:"error_message,omitempty"`
-	ArtifactRefs  []model.ArtifactRef `json:"artifact_refs,omitempty"`
-	FinishedAt    time.Time           `json:"finished_at"`
-	AckedAt       *time.Time          `json:"acked_at,omitempty"`
+	TaskID            string              `json:"task_id"`
+	Generation        uint64              `json:"generation"`
+	Status            model.TaskStatus    `json:"status"`
+	TerminationReason string              `json:"termination_reason,omitempty"`
+	OutcomeDigest     string              `json:"outcome_digest,omitempty"`
+	ErrorMessage      string              `json:"error_message,omitempty"`
+	ArtifactRefs      []model.ArtifactRef `json:"artifact_refs,omitempty"`
+	FinishedAt        time.Time           `json:"finished_at"`
+	AckedAt           *time.Time          `json:"acked_at,omitempty"`
 }
 
 // AckedTerminal is the short dedupe tail written after AckTaskTerminal.

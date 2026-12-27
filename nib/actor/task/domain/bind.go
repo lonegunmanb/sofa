@@ -40,6 +40,10 @@ func BindLease(st *State, req *tasktypes.BindLeaseReq, now time.Time) (BindVerdi
 	rec.RequeueAfterRelease = false
 	rec.WaitForHumanAfterRelease = false
 	rec.ManualPaused = false
+	rec.AttemptStarted = false
+	rec.Ready = false
+	rec.ReadinessMessage = ""
+	rec.StatusAnnotations = nil
 	rec.UpdatedAt = now.UTC()
 	return BindAccepted, &tasktypes.BindLeaseResp{Accepted: true, Attempt: expected}
 }
@@ -65,20 +69,24 @@ func nextAttempt(rec *TaskRecord) uint64 {
 	return rec.Attempt
 }
 
-// WorkerDead requeues a task whose active worker lease was declared DEAD. It
-// records a durable PendingRelease before the task can be re-claimed, so the
-// attempt only returns to QUEUED after ProcessRegistryActor confirms
-// ClosedClaims. Stale or unrelated notices are accepted and ignored.
-func WorkerDead(st *State, req *tasktypes.WorkerDeadReq, now time.Time) (WorkerDeadVerdict, *tasktypes.WorkerDeadResp) {
+// WorkerDead handles a dead-worker notice for the active lease. A LAUNCHING
+// task (executor not yet started) or any task whose spec permits replay is
+// requeued through a durable PendingRelease. A RUNNING non-replayable task is
+// terminalized as FAILED(WORKER_LOST) while preserving the artifact pin and
+// terminal outbox. Stale or unrelated notices are accepted and ignored.
+func WorkerDead(st *State, req *tasktypes.WorkerDeadReq, now time.Time) (WorkerDeadVerdict, *tasktypes.WorkerDeadResp, error) {
 	if st == nil || req == nil || st.Task == nil {
-		return WorkerDeadIgnored, &tasktypes.WorkerDeadResp{Accepted: true, Reason: "task does not exist"}
+		return WorkerDeadIgnored, &tasktypes.WorkerDeadResp{Accepted: true, Reason: "task does not exist"}, nil
 	}
 	rec := st.Task
 	if rec.Status.IsTerminal() || (rec.LeaseID == "" && rec.LeaseKey == "") {
-		return WorkerDeadIgnored, &tasktypes.WorkerDeadResp{Accepted: true, Reason: "task holds no active lease"}
+		return WorkerDeadIgnored, &tasktypes.WorkerDeadResp{Accepted: true, Reason: "task holds no active lease"}, nil
 	}
 	if !deadNoticeMatches(rec, req) {
-		return WorkerDeadIgnored, &tasktypes.WorkerDeadResp{Accepted: true, Reason: "dead notice does not match the active lease"}
+		return WorkerDeadIgnored, &tasktypes.WorkerDeadResp{Accepted: true, Reason: "dead notice does not match the active lease"}, nil
+	}
+	if rec.Status == model.TaskStatusRunning && !rec.Spec.EffectiveRequeueOnWorkerLoss() {
+		return failWorkerDead(st, rec, req, now)
 	}
 	releaseActiveClaim(st, rec, now)
 	rec.Status = model.TaskStatusPausing
@@ -86,8 +94,31 @@ func WorkerDead(st *State, req *tasktypes.WorkerDeadReq, now time.Time) (WorkerD
 	rec.RequeueAfterRelease = true
 	rec.WaitForHumanAfterRelease = false
 	rec.ManualPaused = false
+	rec.LastAttemptReason = workerLossAttemptReason(req.Reason)
 	rec.UpdatedAt = now.UTC()
-	return WorkerDeadRequeued, &tasktypes.WorkerDeadResp{Accepted: true, Requeued: true, Reason: req.Reason}
+	return WorkerDeadRequeued, &tasktypes.WorkerDeadResp{Accepted: true, Requeued: true, Reason: req.Reason}, nil
+}
+
+func workerLossAttemptReason(reason string) string {
+	if reason == model.AttemptReasonEvacuated {
+		return model.AttemptReasonEvacuated
+	}
+	return model.AttemptReasonWorkerLost
+}
+
+func failWorkerDead(st *State, rec *TaskRecord, req *tasktypes.WorkerDeadReq, now time.Time) (WorkerDeadVerdict, *tasktypes.WorkerDeadResp, error) {
+	snapshot := st.Clone()
+	if _, err := finalizeTerminal(st, model.TaskStatusFailed, "", nil,
+		"worker lost (requeue_on_worker_loss=false)", model.TerminationReasonWorkerLost, now, now); err != nil {
+		*st = snapshot
+		return WorkerDeadIgnored, &tasktypes.WorkerDeadResp{Reason: err.Error()}, err
+	}
+	return WorkerDeadFailed, &tasktypes.WorkerDeadResp{
+		Accepted:          true,
+		Failed:            true,
+		TerminationReason: model.TerminationReasonWorkerLost,
+		Reason:            req.Reason,
+	}, nil
 }
 
 func deadNoticeMatches(rec *TaskRecord, req *tasktypes.WorkerDeadReq) bool {
