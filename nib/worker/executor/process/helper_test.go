@@ -22,6 +22,11 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/dynamicpb"
 
 	"github.com/lonegunmanb/sofa/nib/model"
 	nibexecutorv1 "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1"
@@ -34,6 +39,8 @@ const (
 	helperHandshakeEnv   = "NIB_HELPER_HANDSHAKE"
 	helperCrashDelayEnv  = "NIB_HELPER_CRASH_DELAY"
 	helperStartDelayEnv  = "NIB_HELPER_START_DELAY"
+	helperRPCLogEnv      = "NIB_HELPER_RPC_LOG"
+	helperInteractEnv    = "NIB_HELPER_INTERACT"
 	helperPIDFileEnv     = "NIB_HELPER_PIDFILE"
 	helperWorkerExecutor = "sofa.worker.v1"
 )
@@ -80,9 +87,11 @@ func runHelperProcess() int {
 	if raw, ok := os.LookupEnv(helperExecutorsEnv); ok {
 		executors = splitHelperCSV(raw)
 	}
-	nibexecutorv1.RegisterExecutorPluginServer(server, &helperPluginServer{
+	registerHelperPlugin(server, &helperPluginServer{
 		executors:     executors,
 		handshakeMode: os.Getenv(helperHandshakeEnv),
+		rpcLog:        os.Getenv(helperRPCLogEnv),
+		interactMode:  os.Getenv(helperInteractEnv),
 		crashDelay:    parseHelperDuration(helperCrashDelayEnv),
 	})
 	serveErr := make(chan error, 1)
@@ -201,28 +210,36 @@ type helperPluginServer struct {
 	nibexecutorv1.UnimplementedExecutorPluginServer
 	executors     []string
 	handshakeMode string
+	rpcLog        string
+	interactMode  string
 	crashDelay    time.Duration
 	mu            sync.Mutex
 	active        []*helperExecution
 }
 
-func (s *helperPluginServer) Handshake(ctx context.Context, _ *nibexecutorv1.HandshakeRequest) (*nibexecutorv1.HandshakeResponse, error) {
+func (s *helperPluginServer) Handshake(ctx context.Context, req *nibexecutorv1.HandshakeRequest) (*nibexecutorv1.HandshakeResponse, error) {
+	if err := s.recordRPC(helperRPC{Version: req.GetProtocolVersion()}); err != nil {
+		return nil, err
+	}
 	switch s.handshakeMode {
+	case "non-retryable":
+		return nil, status.Error(codes.PermissionDenied, "handshake denied")
+	case "zero", "version", "mirror":
+		version := map[string]uint32{"zero": 0, "version": 3, "mirror": req.GetProtocolVersion()}[s.handshakeMode]
+		return &nibexecutorv1.HandshakeResponse{PluginName: "helper-plugin", PluginVersion: "test", ProtocolVersion: version, SupportedExecutors: s.executors}, nil
 	case "error":
 		return nil, status.Error(codes.FailedPrecondition, "simulated handshake failure")
+	case "v1-only":
+		if req.GetProtocolVersion() != 1 {
+			return nil, status.Error(codes.FailedPrecondition, "protocol v1 only")
+		}
+		return &nibexecutorv1.HandshakeResponse{PluginName: "helper-plugin", PluginVersion: "test", ProtocolVersion: 1, SupportedExecutors: append([]string(nil), s.executors...)}, nil
 	case "crash":
 		os.Exit(3)
 		return nil, nil
 	case "hang":
 		<-ctx.Done()
 		return nil, ctx.Err()
-	case "version":
-		return &nibexecutorv1.HandshakeResponse{
-			PluginName:         "helper-plugin",
-			PluginVersion:      "test",
-			ProtocolVersion:    ProtocolVersion + 1,
-			SupportedExecutors: append([]string(nil), s.executors...),
-		}, nil
 	}
 	if s.crashDelay > 0 {
 		go func() {
@@ -665,4 +682,110 @@ func readPIDFile(t *testing.T, path string) int {
 	}
 	t.Fatalf("pid file %s was not populated", path)
 	return 0
+}
+
+const helperInteractMethod = "/nib.executor.v1.ExecutorPlugin/Interact"
+
+type helperInteractRequest struct {
+	TaskID, LeaseID, InteractionID, Channel, Method string
+	PayloadJSON                                     []byte
+}
+
+type helperInteractEvent struct {
+	InteractionID, EventType string
+	PayloadJSON              []byte
+	Terminal                 bool
+}
+
+type helperRPC struct {
+	Version  uint32
+	Interact *helperInteractRequest
+}
+
+func (s *helperPluginServer) recordRPC(entry helperRPC) error {
+	if s.rpcLog == "" {
+		return nil
+	}
+	f, err := os.OpenFile(s.rpcLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return status.Error(codes.Internal, err.Error())
+	}
+	return errors.Join(json.NewEncoder(f).Encode(entry), f.Close())
+}
+
+func registerHelperPlugin(server *grpc.Server, helper *helperPluginServer) {
+	desc := nibexecutorv1.ExecutorPlugin_ServiceDesc
+	streams := []grpc.StreamDesc{{StreamName: "Interact", ServerStreams: true, Handler: helper.serveInteract}}
+	for _, stream := range desc.Streams {
+		if stream.StreamName != "Interact" {
+			streams = append(streams, stream)
+		}
+	}
+	desc.Streams = streams
+	server.RegisterService(&desc, helper)
+}
+
+// The fixture speaks the blueprint's wire schema before the generated types exist.
+func helperInteractMessage(event bool) *dynamicpb.Message {
+	name := "InteractRequest"
+	fields := []string{"task_id", "lease_id", "interaction_id", "channel", "method", "payload_json"}
+	if event {
+		name = "InteractEvent"
+		fields = []string{"interaction_id", "event_type", "payload_json", "terminal", "error_code", "error_message"}
+	}
+	msg := &descriptorpb.DescriptorProto{Name: proto.String(name)}
+	for i, field := range fields {
+		typ := descriptorpb.FieldDescriptorProto_TYPE_STRING
+		switch field {
+		case "payload_json":
+			typ = descriptorpb.FieldDescriptorProto_TYPE_BYTES
+		case "terminal":
+			typ = descriptorpb.FieldDescriptorProto_TYPE_BOOL
+		}
+		msg.Field = append(msg.Field, &descriptorpb.FieldDescriptorProto{Name: proto.String(field), Number: proto.Int32(int32(i + 1)), Type: typ.Enum()})
+	}
+	file, err := protodesc.NewFile(&descriptorpb.FileDescriptorProto{
+		Name: proto.String("helper_interact.proto"), Package: proto.String("nib.executor.v1"), Syntax: proto.String("proto3"),
+		MessageType: []*descriptorpb.DescriptorProto{msg},
+	}, nil)
+	if err != nil {
+		panic(err)
+	}
+	return dynamicpb.NewMessage(file.Messages().Get(0))
+}
+
+func helperField(m *dynamicpb.Message, n protoreflect.FieldNumber) protoreflect.FieldDescriptor {
+	return m.Descriptor().Fields().ByNumber(n)
+}
+
+func (s *helperPluginServer) serveInteract(_ any, stream grpc.ServerStream) error {
+	msg := helperInteractMessage(false)
+	if err := stream.RecvMsg(msg); err != nil {
+		return err
+	}
+	req := helperInteractRequest{
+		TaskID: msg.Get(helperField(msg, 1)).String(), LeaseID: msg.Get(helperField(msg, 2)).String(),
+		InteractionID: msg.Get(helperField(msg, 3)).String(), Channel: msg.Get(helperField(msg, 4)).String(),
+		Method: msg.Get(helperField(msg, 5)).String(), PayloadJSON: msg.Get(helperField(msg, 6)).Bytes(),
+	}
+	if err := s.recordRPC(helperRPC{Interact: &req}); err != nil {
+		return err
+	}
+	if s.interactMode != "stream" {
+		return status.Error(codes.Unimplemented, "helper does not implement Interact")
+	}
+	for _, event := range []helperInteractEvent{
+		{EventType: "delta", PayloadJSON: []byte(`{"text":"chunk α"}`)},
+		{EventType: "completed", PayloadJSON: []byte(`{"count":1}`), Terminal: true},
+	} {
+		frame := helperInteractMessage(true)
+		frame.Set(helperField(frame, 1), protoreflect.ValueOfString(req.InteractionID))
+		frame.Set(helperField(frame, 2), protoreflect.ValueOfString(event.EventType))
+		frame.Set(helperField(frame, 3), protoreflect.ValueOfBytes(event.PayloadJSON))
+		frame.Set(helperField(frame, 4), protoreflect.ValueOfBool(event.Terminal))
+		if err := stream.SendMsg(frame); err != nil {
+			return err
+		}
+	}
+	return nil
 }
