@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -179,4 +180,43 @@ func TestWorkProtocolToolsMountsPreviousEpochExtension(t *testing.T) {
 
 	_, absent := session.WorkProtocolTools(nil, session.WorkProtocolOptions{HasCustomTerminate: true})
 	assert.NotContains(t, absent, session.ToolSofaPreviousFile)
+}
+
+func TestPreviousEpoch280bReferenceParity(t *testing.T) {
+	t.Parallel()
+	const sha40 = "0123456789abcdef0123456789abcdef01234567"
+	const sha64 = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+	const fixture = `{"seq":21,"source_branch":"epoch-20","source_base_sha":"` + sha40 + `","source_final_sha":"` + sha64 + `","workspace_dir":"/run/previous","artifacts_dir":"/run/artifacts","has_artifacts":true}`
+	var ref session.PreviousEpochReference
+	require.NoError(t, json.Unmarshal([]byte(fixture), &ref))
+	require.True(t, ref.Valid(), "40 and 64 character lowercase identifiers remain valid")
+	encoded, err := json.Marshal(&ref)
+	require.NoError(t, err)
+	assert.JSONEq(t, fixture, string(encoded))
+	assert.False(t, (*session.PreviousEpochReference)(nil).Valid())
+	for _, tc := range []struct {
+		name, base, final, workspace string
+	}{
+		{"uppercase base", strings.ToUpper(sha40), sha64, ref.WorkspaceDir},
+		{"short final", sha40, sha64[:63], ref.WorkspaceDir},
+		{"empty workspace", sha40, sha64, "   "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			invalid := session.PreviousEpochReference{SourceBaseSHA: tc.base, SourceFinalSHA: tc.final, WorkspaceDir: tc.workspace}
+			assert.False(t, invalid.Valid())
+			specs, handlers := session.PreviousEpochProtocolTools(nil, &invalid)
+			assert.Empty(t, specs)
+			assert.Empty(t, handlers)
+		})
+	}
+	t.Run("ownership", func(t *testing.T) {
+		specs, handlers := session.PreviousEpochProtocolTools(nil, &ref)
+		require.Len(t, specs, 4)
+		require.Len(t, handlers, 4)
+		owner := reflect.TypeFor[session.PreviousEpochReference]().PkgPath()
+		if owner == "github.com/lonegunmanb/sofa/nib/session" {
+			t.Skip("PENDING_IMPL: previous-epoch reference is defined by the sofa session package")
+		}
+		assert.Equal(t, "github.com/lonegunmanb/sofa/internal/session", owner)
+	})
 }

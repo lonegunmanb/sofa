@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -26,39 +27,33 @@ func unavailableSession() *transportTestSession {
 func TestReopenHangingSessionTimesOutPerAttempt(t *testing.T) {
 	t.Parallel()
 
-	exec, _ := newTransportRetryExecutor(t, 10, 5)
-	release := make(chan struct{})
-	defer close(release)
-
-	var calls atomic.Int32
-	var started sync.Once
-	startedCh := make(chan struct{})
-
-	start := time.Now()
-	_, err := exec.RunTurnWithRetryAndWatchdog(context.Background(), unavailableSession(), "start", WatchdogTurnOptions{
-		ReopenAttemptTimeout: 25 * time.Millisecond,
-		MaxReopenAttempts:    1,
-		Reopen: func(context.Context, string) (runtime.Session, error) {
-			calls.Add(1)
-			started.Do(func() { close(startedCh) })
-			<-release // deliberately ignores context cancellation
-			return &transportTestSession{id: "late"}, nil
-		},
+	// The test clock cannot advance until the reopen callback has parked.
+	synctest.Test(t, func(t *testing.T) {
+		const attemptTimeout = 25 * time.Millisecond
+		exec, _ := newTransportRetryExecutor(t, 10, 5)
+		release := make(chan struct{})
+		defer close(release)
+		var calls atomic.Int32
+		start := time.Now()
+		_, err := exec.RunTurnWithRetryAndWatchdog(t.Context(), unavailableSession(), "start", WatchdogTurnOptions{
+			ReopenAttemptTimeout: attemptTimeout,
+			MaxReopenAttempts:    1,
+			Reopen: func(context.Context, string) (runtime.Session, error) {
+				calls.Add(1)
+				<-release // deliberately ignores context cancellation
+				return &transportTestSession{id: "late"}, nil
+			},
+		})
+		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "reopen session") {
+			t.Fatalf("error = %v, want deadline exceeded while reopening session", err)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("reopen calls = %d, want 1 (MaxReopenAttempts)", got)
+		}
+		if elapsed := time.Since(start); elapsed != attemptTimeout {
+			t.Fatalf("elapsed test time = %s, want %s", elapsed, attemptTimeout)
+		}
 	})
-	elapsed := time.Since(start)
-
-	if err == nil {
-		t.Fatal("expected reopen timeout error")
-	}
-	if !strings.Contains(err.Error(), "reopen session") {
-		t.Fatalf("error = %v, want reopen context", err)
-	}
-	if calls.Load() != 1 {
-		t.Fatalf("reopen calls = %d, want 1 (MaxReopenAttempts)", calls.Load())
-	}
-	if elapsed > 2*time.Second {
-		t.Fatalf("elapsed = %s, want bounded reopen timeout", elapsed)
-	}
 }
 
 func TestReopenContextCancellationReturnsPromptly(t *testing.T) {
