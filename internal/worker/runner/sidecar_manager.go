@@ -63,6 +63,7 @@ type sidecarTask struct {
 	ctx      context.Context
 	sessions *LiveSessionRegistry
 	secrets  nibexecutor.SecretAccess
+	opener   SidecarOpener
 
 	opMu chan struct{}
 
@@ -103,6 +104,13 @@ func (m *SidecarManager) openerOrDefault() SidecarOpener {
 		return m.opener
 	}
 	return ClosedSidecarOpener{}
+}
+
+func (m *SidecarManager) openerForTask(task *sidecarTask) SidecarOpener {
+	if task != nil && task.opener != nil {
+		return task.opener
+	}
+	return m.openerOrDefault()
 }
 
 func (m *SidecarManager) turnTimeout() time.Duration {
@@ -148,6 +156,19 @@ func (m *SidecarManager) RegisterTask(
 	sessions *LiveSessionRegistry,
 	secretAccess nibexecutor.SecretAccess,
 ) {
+	m.RegisterTaskWithOpener(taskID, runID, nodeAddr, epoch, taskCtx, sessions, secretAccess, nil)
+}
+
+// RegisterTaskWithOpener binds a running task and an optional per-task sidecar opener. A non-nil
+// opener takes precedence over the manager-wide opener for this task only.
+func (m *SidecarManager) RegisterTaskWithOpener(
+	taskID, runID, nodeAddr string,
+	epoch int64,
+	taskCtx context.Context,
+	sessions *LiveSessionRegistry,
+	secretAccess nibexecutor.SecretAccess,
+	opener SidecarOpener,
+) {
 	if m == nil || strings.TrimSpace(taskID) == "" {
 		return
 	}
@@ -162,6 +183,7 @@ func (m *SidecarManager) RegisterTask(
 		ctx:      taskCtx,
 		sessions: sessions,
 		secrets:  secretAccess,
+		opener:   opener,
 		opMu:     make(chan struct{}, 1),
 	}
 	m.mu.Lock()
@@ -575,7 +597,7 @@ func (m *SidecarManager) openSession(task *sidecarTask, rec LiveSessionRecord, c
 	}
 	ctx, cancel := context.WithTimeout(claimCtx, m.lifecycleTimeout())
 	defer cancel()
-	session, err := m.openerOrDefault().Open(ctx, rec)
+	session, err := m.openerForTask(task).Open(ctx, rec)
 	if err != nil {
 		return nil, scrubSidecarError(task, mapSidecarManagerOpenError(err))
 	}

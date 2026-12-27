@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -52,6 +53,9 @@ func TestSandboxSessionLauncherAdversarial(t *testing.T) {
 	t.Run("shared_launch", test288cShared)
 	t.Run("sidecar_create_and_close", test288cOwned)
 	t.Run("sidecar_rollback", test288cRollback)
+	t.Run("graceful_relaunch_reclaims", test288cRelaunchReclaims)
+	t.Run("provision_cancellation", test288cProvisionCancellation)
+	t.Run("sidecar_staged_harness", test288cStagedHarness)
 	t.Run("plugin_config_and_relaunch", test288cOpener)
 	t.Run("external_execute_and_ask", test288cExternal)
 	t.Run("override_parity", test288cOverrides)
@@ -70,9 +74,24 @@ func runner288c(host sb.SandboxManager) *sandboxPluginRunner {
 		useTCP: true, containerPort: 19501, hostPort: 42001, containerPluginDir: "/.sofa/plugin"}
 }
 
+func lastExec288c(t *testing.T, host *recordingSandboxRPC) sb.ExecStreamRequest {
+	t.Helper()
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	require.NotEmpty(t, host.execs)
+	return host.execs[len(host.execs)-1]
+}
+
+func hostCounts288c(host *recordingSandboxRPC) (int, int) {
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	return len(host.sandboxes), len(host.containers)
+}
+
 func test288cEnvironment(t *testing.T) {
 	for _, tcp := range []bool{true, false} {
 		t.Run(fmt.Sprintf("tcp=%t", tcp), func(t *testing.T) {
+			t.Parallel()
 			ctx, host := context288c(t), newRecordingSandboxRPC(t)
 			r := runner288c(host)
 			r.useTCP = tcp
@@ -80,7 +99,6 @@ func test288cEnvironment(t *testing.T) {
 				"PLUGIN_OTHER=kept", "PLUGIN_UNIX_SOCKET_DIR=/old-dir", "PLUGIN_MIN_PORT=1", "PLUGIN_MAX_PORT=2",
 				"HOME=/home/inherited", "SOFA_LLM_PROXY_TOKEN=fixture", "NIB_LLM_PROXY_SOCKET=/old-proxy"}
 			err := r.Start(ctx)
-			t.Skip("pending implementation in next worker")
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = r.ForceStop(ctx) })
 			require.NoError(t, r.Wait(ctx))
@@ -99,6 +117,7 @@ func test288cEnvironment(t *testing.T) {
 }
 
 func test288cStartWait(t *testing.T) {
+	t.Parallel()
 	ctx, host := context288c(t), newRecordingSandboxRPC(t)
 	entered := make(chan context.Context, 2)
 	emit, exit := make(chan struct{}), make(chan struct{})
@@ -127,7 +146,6 @@ func test288cStartWait(t *testing.T) {
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
 	err := runner288c(host).Start(canceled)
-	t.Skip("pending implementation in next worker")
 	require.ErrorIs(t, err, context.Canceled)
 	host.mu.Lock()
 	before := len(host.execs)
@@ -187,6 +205,7 @@ func test288cStop(t *testing.T) {
 		{"force stderr", "stderr", (*sandboxPluginRunner).ForceStop, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			ctx, host := context288c(t), newRecordingSandboxRPC(t)
 			finished := make(chan struct{})
 			host.onExec = func(_ context.Context, req sb.ExecStreamRequest, send func(sb.ExecStreamChunk) error) (sb.ExecStreamResult, error) {
@@ -199,7 +218,6 @@ func test288cStop(t *testing.T) {
 			}
 			r := runner288c(host)
 			err := r.Start(ctx)
-			t.Skip("pending implementation in next worker")
 			require.NoError(t, err)
 			out, diag := r.Stdout(), r.Stderr()
 			t.Cleanup(func() { _ = out.Close(); _ = diag.Close() })
@@ -261,10 +279,10 @@ func test288cTCP(t *testing.T) {
 		{":19500", "127.0.0.1:42000", 19500, 42000},
 	} {
 		t.Run(tc.in, func(t *testing.T) {
+			t.Parallel()
 			r := runner288c(nil)
 			r.containerPort, r.hostPort = tc.port, tc.published
 			network, addr, err := r.PluginToHost("tcp", tc.in)
-			t.Skip("pending implementation in next worker")
 			require.NoError(t, err)
 			require.Equal(t, "tcp", network)
 			require.Equal(t, tc.out, addr)
@@ -289,32 +307,19 @@ func test288cTCP(t *testing.T) {
 }
 
 func test288cUDS(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("Linux unix socket pathname budget")
-	}
+	t.Parallel()
 	ctx := context288c(t)
 	dir := rpcTestDir(t, t.TempDir(), strings.Repeat("nested", 20))
 	const name = "plugin123"
 	require.Greater(t, len(filepath.Join(dir, name)), 108)
-	alias, err := shortNodePluginSocketDir(dir)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.Remove(alias) })
 	r := runner288c(nil)
-	r.useTCP, r.dialSocketDir = false, alias
+	r.useTCP, r.dialSocketDir = false, dir
 	address := path.Join(r.containerPluginDir, name)
 	network, dial, err := r.PluginToHost("unix", address)
-	t.Skip("pending implementation in next worker")
 	require.NoError(t, err)
 	require.Equal(t, "unix", network)
-	require.Equal(t, filepath.Join(alias, name), dial)
+	require.Equal(t, filepath.Join(dir, name), dial)
 	require.NotContains(t, dial, "unix://")
-	require.LessOrEqual(t, len(dial)+1, 108)
-	server, err := net.Listen("unix", filepath.Join(alias, name))
-	require.NoError(t, err)
-	defer server.Close()
-	conn, err := (&net.Dialer{}).DialContext(ctx, network, dial)
-	require.NoError(t, err)
-	require.NoError(t, conn.Close())
 	network, reverse, err := r.HostToPlugin("unix", dial)
 	require.NoError(t, err)
 	require.Equal(t, "unix", network)
@@ -325,6 +330,28 @@ func test288cUDS(t *testing.T) {
 			require.Equal(t, bad, got, "invalid listener must not be rewritten")
 		}
 	}
+	if runtime.GOOS != "linux" {
+		return
+	}
+	alias, err := shortNodePluginSocketDir(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.Remove(alias) })
+	r.dialSocketDir = alias
+	network, dial, err = r.PluginToHost("unix", address)
+	require.NoError(t, err)
+	require.Equal(t, "unix", network)
+	require.Equal(t, filepath.Join(alias, name), dial)
+	require.LessOrEqual(t, len(dial)+1, 108)
+	server, err := net.Listen("unix", filepath.Join(alias, name))
+	require.NoError(t, err)
+	defer func() { _ = server.Close() }()
+	conn, err := (&net.Dialer{}).DialContext(ctx, network, dial)
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+	network, reverse, err = r.HostToPlugin("unix", dial)
+	require.NoError(t, err)
+	require.Equal(t, "unix", network)
+	require.Equal(t, address, reverse)
 }
 
 func require288cCleanupContext(t *testing.T, call rpcEngineCall) {
@@ -342,8 +369,8 @@ func request288c(t *testing.T, host *recordingSandboxRPC, tcp bool) (SessionLaun
 	host.caps.NamedHostMounts = []string{"fixture-cache"}
 	cfg := sandboxspec.SandboxConfig{Runtime: "docker", Image: "alpine:3", Network: "bridge"}
 	if tcp {
-		cfg.Runtime = "gvisor"
-		host.caps.SupportedRuntimes = append(host.caps.SupportedRuntimes, "gvisor")
+		cfg.Runtime = sandboxspec.KataRuntime
+		host.caps.SupportedRuntimes = append(host.caps.SupportedRuntimes, sandboxspec.KataRuntime)
 	}
 	req := SessionLaunchRequest{Phase: "sidecar", Sandbox: cfg, Harness: harnessspec.HarnessConfig{Name: "claude"},
 		Platform:    harnessinstaller.Platform{OS: runtime.GOOS, Arch: runtime.GOARCH},
@@ -358,63 +385,130 @@ func request288c(t *testing.T, host *recordingSandboxRPC, tcp bool) (SessionLaun
 }
 
 func test288cShared(t *testing.T) {
+	t.Parallel()
 	ctx, host := context288c(t), newRecordingSandboxRPC(t)
 	req, l := request288c(t, host, true)
-	host.forwarded = map[uint32]uint32{19500: 42000, 19501: 42001, 19502: 42002}
+	workPort, expert1Port, expert2Port := port288c(t), port288c(t), port288c(t)
+	host.forwarded = map[uint32]uint32{19500: workPort, 19501: expert1Port, 19502: expert2Port}
 	host.onExec = loopback288c(t, host, "")
 	spec := rpcManagedSpec(t, host)
 	spec.PublishPluginPort, spec.ExtraPluginPorts = true, []int{19501, 19502}
 	managed, err := l.engine.StartManagedContainer(ctx, spec)
 	require.NoError(t, err)
 	require.Equal(t, "work-node", managed.ContainerName)
-	req.NodeContainer = &NodeContainerTarget{ContainerName: managed.ContainerName, HostOS: "linux", UseTCPPlugin: true, HostPluginPort: 42000, ExtraHostPluginPorts: map[int]int{19501: 42001, 19502: 42002}}
-	req.Phase = "work"
-	first, err := l.Launch(ctx, req)
-	t.Skip("pending implementation in next worker")
-	require.NoError(t, err)
-	require.NotNil(t, first)
-	for _, row := range []struct{ role, port string }{{"work", "19500"}, {"qc", "19500"}, {NodeExpert1Role, "19501"}, {NodeExpert2Role, "19502"}} {
-		h := first
-		if row.role != "work" {
-			req.Phase = row.role
-			h, err = l.Launch(ctx, req)
-			require.NoError(t, err)
-			require.NotNil(t, h)
-		}
-		require.Equal(t, managed.ContainerName, h.ContainerID())
-		host.mu.Lock()
-		pluginExec := host.execs[len(host.execs)-1]
-		host.mu.Unlock()
-		require.Equal(t, "container-1", pluginExec.ContainerID)
-		require.Equal(t, row.port, pluginExec.Env["PLUGIN_MIN_PORT"])
-		require.Equal(t, row.port, pluginExec.Env["PLUGIN_MAX_PORT"])
-		require.Contains(t, strings.Join(pluginExec.Command, " "), req.NodeContainer.HarnessDirForRole(row.role))
-		tool := toolExecFactoryFor(l.engine, l.engine)(h.ContainerID())
-		out, _, code, err := tool(ctx, ".", []string{"fixture-tool"}, nil, nil)
-		require.NoError(t, err)
-		require.Zero(t, code)
-		require.Equal(t, "tool routed", out)
-		host.mu.Lock()
-		toolExec := host.execs[len(host.execs)-1]
-		host.mu.Unlock()
-		require.Equal(t, "container-1", toolExec.ContainerID)
-		require.NoError(t, h.Close())
+	req.NodeContainer = &NodeContainerTarget{ContainerName: managed.ContainerName, HostOS: "linux", UseTCPPlugin: true, HostPluginPort: int(workPort), ExtraHostPluginPorts: map[int]int{19501: int(expert1Port), 19502: int(expert2Port)}}
+	firstGroup := []struct{ role, port string }{{"work", "19500"}, {NodeExpert1Role, "19501"}, {NodeExpert2Role, "19502"}}
+	exerciseSharedRoles288c(t, ctx, l, req, firstGroup)
+	qcGroup := []struct{ role, port string }{{"qc", "19500"}}
+	exerciseSharedRoles288c(t, ctx, l, req, qcGroup)
+	sandboxCount, containerCount := hostCounts288c(host)
+	require.Equal(t, 1, sandboxCount)
+	require.Equal(t, 1, containerCount)
+	allRoles := append(append([]struct{ role, port string }{}, firstGroup...), qcGroup...)
+	pluginExecs := snapshotPluginExecs288c(host)
+	require.Len(t, pluginExecs, len(allRoles))
+	for _, row := range allRoles {
+		requireSharedPluginExec288c(t, pluginExecs, req, row.role, row.port)
 	}
-	host.mu.Lock()
-	defer host.mu.Unlock()
-	require.Len(t, host.sandboxes, 1)
-	require.Len(t, host.containers, 1)
+	require.Len(t, snapshotToolExecs288c(t, host), len(allRoles))
 	for _, call := range host.calls {
 		require.NotContains(t, []string{"remove", "destroy"}, call.method)
 	}
 }
 
+func exerciseSharedRoles288c(t *testing.T, ctx context.Context, launcher *sandboxRPCSessionLauncher, req SessionLaunchRequest, roles []struct{ role, port string }) {
+	t.Helper()
+	handles := launchSharedRoles288c(t, ctx, launcher, req, roles)
+	for i := range roles {
+		require.Equal(t, req.NodeContainer.ContainerName, handles[i].ContainerID())
+		tool := toolExecFactoryFor(launcher.engine, launcher.engine)(handles[i].ContainerID())
+		out, _, code, err := tool(ctx, ".", []string{"fixture-tool"}, nil, nil)
+		require.NoError(t, err)
+		require.Zero(t, code)
+		require.Equal(t, "tool routed", out)
+		require.NoError(t, handles[i].Close())
+	}
+}
+
+func launchSharedRoles288c(t *testing.T, ctx context.Context, launcher *sandboxRPCSessionLauncher, req SessionLaunchRequest, roles []struct{ role, port string }) []SessionHandle {
+	t.Helper()
+	handles := make([]SessionHandle, len(roles))
+	errs := make([]error, len(roles))
+	var wg sync.WaitGroup
+	for i, row := range roles {
+		i, row := i, row
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			roleReq := req
+			roleReq.Phase = row.role
+			handles[i], errs[i] = launcher.Launch(ctx, roleReq)
+		}()
+	}
+	wg.Wait()
+	for i := range roles {
+		require.NoError(t, errs[i])
+		require.NotNil(t, handles[i])
+	}
+	return handles
+}
+
+func snapshotPluginExecs288c(host *recordingSandboxRPC) []sb.ExecStreamRequest {
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	var out []sb.ExecStreamRequest
+	for _, exec := range host.execs {
+		if exec.Env["PLUGIN_MIN_PORT"] != "" {
+			out = append(out, exec)
+		}
+	}
+	return out
+}
+
+func hostExecCount288c(host *recordingSandboxRPC) int {
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	return len(host.execs)
+}
+
+func requireSharedPluginExec288c(t *testing.T, execs []sb.ExecStreamRequest, req SessionLaunchRequest, role, port string) {
+	t.Helper()
+	matches := 0
+	for _, exec := range execs {
+		if exec.Env["PLUGIN_MIN_PORT"] != port || exec.Env["PLUGIN_MAX_PORT"] != port {
+			continue
+		}
+		if !strings.Contains(strings.Join(exec.Command, " "), req.NodeContainer.HarnessDirForRole(role)) {
+			continue
+		}
+		require.Equal(t, "container-1", exec.ContainerID)
+		matches++
+	}
+	require.Equal(t, 1, matches)
+}
+
+func snapshotToolExecs288c(t *testing.T, host *recordingSandboxRPC) []sb.ExecStreamRequest {
+	t.Helper()
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	var out []sb.ExecStreamRequest
+	for _, exec := range host.execs {
+		if len(exec.Command) == 1 && exec.Command[0] == "fixture-tool" {
+			require.Equal(t, "container-1", exec.ContainerID)
+			out = append(out, exec)
+		}
+	}
+	return out
+}
+
 func test288cOwned(t *testing.T) {
-	for _, tcp := range []bool{true, false} {
+	modes := []bool{true}
+	if runtime.GOOS == "linux" {
+		modes = append(modes, false)
+	}
+	for _, tcp := range modes {
 		t.Run(fmt.Sprintf("tcp=%t", tcp), func(t *testing.T) {
-			if !tcp && runtime.GOOS != "linux" {
-				t.Skip("Linux UDS transport")
-			}
+			t.Parallel()
 			ctx, host := context288c(t), newRecordingSandboxRPC(t)
 			req, l := request288c(t, host, tcp)
 			aliases := watch288cAliases(t)
@@ -422,10 +516,9 @@ func test288cOwned(t *testing.T) {
 			host.onExec = loopback288c(t, host, "")
 			if tcp {
 				req.MountLayout.ToolsDir = rpcTestDir(t, host.caps.ScratchDir, "tools")
-				req.GoTools = []plan.ToolSpec{{ID: "fixture-tool", Name: "fixture-tool", Kind: "go", Source: "package main; func main() {}"}}
+				req.GoTools = []plan.ToolSpec{{ID: "fixture-tool", Name: "fixture-tool", Kind: "go", Source: "type Input struct{}\nfunc Invoke(_ _sofacontext.Context, _ Input) (ToolResponse[any], error) { var out any; return ToolResponse[any]{Accepted: true, Output: &out}, nil }"}}
 			}
 			h, err := l.Launch(ctx, req)
-			t.Skip("pending implementation in next worker")
 			require.NoError(t, err)
 			require.NotNil(t, h)
 			t.Cleanup(func() { _ = h.Close() })
@@ -529,6 +622,7 @@ func test288cRollback(t *testing.T) {
 		{"missing forwarded port", "", true, false, []string{"sandbox:", "container:sandbox-1", "start:container-1", "remove:container-1", "destroy:sandbox-1"}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
+			t.Parallel()
 			ctx, cancel := context.WithCancel(context288c(t))
 			defer cancel()
 			host := newRecordingSandboxRPC(t)
@@ -548,7 +642,6 @@ func test288cRollback(t *testing.T) {
 				return nil
 			}
 			h, err := l.Launch(ctx, req)
-			t.Skip("pending implementation in next worker")
 			require.Nil(t, h)
 			if row.fail != "" {
 				require.ErrorContains(t, err, failure.Error())
@@ -576,6 +669,313 @@ func test288cRollback(t *testing.T) {
 	}
 }
 
+func test288cRelaunchReclaims(t *testing.T) {
+	t.Parallel()
+	ctx, host := context288c(t), newRecordingSandboxRPC(t)
+	req, launcher := request288c(t, host, true)
+	host.forwarded = map[uint32]uint32{19500: port288c(t)}
+	host.onExec = loopback288c(t, host, "")
+	handle, err := launcher.Launch(ctx, req)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = handle.Close() })
+	relauncher, ok := handle.Opener().(harnessruntime.Relauncher)
+	require.True(t, ok)
+	require.NoError(t, relauncher.Relaunch(ctx))
+	require.Equal(t, []string{"remove:container-1", "destroy:sandbox-1"}, rpcOwnedCleanupCalls288c(host))
+	host.mu.Lock()
+	require.Len(t, host.containers, 2)
+	require.Len(t, host.sandboxes, 2)
+	host.mu.Unlock()
+	require.NoError(t, handle.Close())
+	require.Equal(t, []string{"remove:container-1", "destroy:sandbox-1", "remove:container-2", "destroy:sandbox-2"}, rpcOwnedCleanupCalls288c(host))
+}
+
+func rpcOwnedCleanupCalls288c(host *recordingSandboxRPC) []string {
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	var calls []string
+	for _, call := range host.calls {
+		if call.method == "remove" || call.method == "destroy" {
+			calls = append(calls, call.method+":"+call.id)
+		}
+	}
+	return calls
+}
+
+type stalledStart288c struct {
+	*recordingSandboxRPC
+	entered chan context.Context
+}
+
+func (m *stalledStart288c) StartContainer(ctx context.Context, id string) (sb.ContainerStartResult, error) {
+	m.mu.Lock()
+	err := m.record(ctx, "start", id)
+	m.mu.Unlock()
+	if err != nil {
+		return sb.ContainerStartResult{}, err
+	}
+	m.entered <- ctx
+	<-ctx.Done()
+	return sb.ContainerStartResult{}, ctx.Err()
+}
+
+func test288cProvisionCancellation(t *testing.T) {
+	t.Run("start", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(context288c(t))
+		defer cancel()
+		waitCtx, waitCancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer waitCancel()
+		host := newRecordingSandboxRPC(t)
+		manager := &stalledStart288c{recordingSandboxRPC: host, entered: make(chan context.Context, 1)}
+		r := &sandboxPluginRunner{manager: manager, sidecar: &sandboxSidecarPlan{useTCP: true}, startBudget: time.Minute}
+		done := make(chan error, 1)
+		go func() { done <- r.Start(ctx) }()
+		provisionCtx := sidecar285dReceive(t, waitCtx, manager.entered)
+		cancel()
+		require.ErrorIs(t, provisionCtx.Err(), context.Canceled)
+		require.ErrorIs(t, sidecar285dReceive(t, waitCtx, done), context.Canceled)
+		requireRPCCalls(t, host, "sandbox:", "container:sandbox-1", "start:container-1", "remove:container-1", "destroy:sandbox-1")
+		require288cLiveCleanupCalls(t, host)
+	})
+	t.Run("launch", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(context288c(t))
+		defer cancel()
+		waitCtx, waitCancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer waitCancel()
+		host := newRecordingSandboxRPC(t)
+		req, _ := request288c(t, host, true)
+		manager := &stalledStart288c{recordingSandboxRPC: host, entered: make(chan context.Context, 1)}
+		launcher := &sandboxRPCSessionLauncher{
+			engine:      newSandboxRPCEngine(manager, nil, true, sandboxRPCEngineOptions{}),
+			useLLMProxy: true,
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := launcher.Launch(ctx, req)
+			done <- err
+		}()
+		provisionCtx := sidecar285dReceive(t, waitCtx, manager.entered)
+		cancel()
+		require.ErrorIs(t, provisionCtx.Err(), context.Canceled)
+		require.ErrorIs(t, sidecar285dReceive(t, waitCtx, done), context.Canceled)
+		requireRPCCalls(t, host, "sandbox:", "container:sandbox-1", "start:container-1", "remove:container-1", "destroy:sandbox-1")
+		require288cLiveCleanupCalls(t, host)
+	})
+}
+
+func require288cLiveCleanupCalls(t *testing.T, host *recordingSandboxRPC) {
+	t.Helper()
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	seen := 0
+	for _, call := range host.calls {
+		if call.method != "remove" && call.method != "destroy" {
+			continue
+		}
+		seen++
+		require288cCleanupContext(t, call)
+	}
+	require.Positive(t, seen)
+}
+
+func test288cStagedHarness(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		external bool
+	}{{name: "default_home"}, {name: "external_plugin_dir", external: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, host := context288c(t), newRecordingSandboxRPC(t)
+			req, launcher := request288c(t, host, true)
+			home := t.TempDir()
+			plugins := filepath.Join(home, ".sofa", "plugins")
+			if tc.external {
+				plugins = filepath.Join(t.TempDir(), "external-plugins")
+			}
+			entry := stage288cHarness(t, plugins, "claude", "")
+			entryName := filepath.Base(entry)
+			req.ResolveOpts.PluginDir = ""
+			req.ResolveOpts.UserHomeDir = home
+			if tc.external {
+				req.ResolveOpts.PluginDir = plugins
+			}
+			req.ResolveOpts.LookupEnv = func(string) (string, bool) { return "", false }
+			req.MountLayout.ReadOnlyWorkspace = false
+			host.forwarded = map[uint32]uint32{19500: port288c(t)}
+			host.onExec = loopback288c(t, host, "")
+			handle, err := launcher.Launch(ctx, req)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = handle.Close() })
+			host.mu.Lock()
+			container := host.containers[0]
+			host.mu.Unlock()
+			mounts := make(map[string]sb.ContainerMount, len(container.Mounts))
+			for _, mount := range container.Mounts {
+				mounts[mount.ContainerPath] = mount
+			}
+			harnessMount, ok := mounts["/.sofa/harness"]
+			require.True(t, ok)
+			require.True(t, harnessMount.ReadOnly)
+			require.True(t, filepath.IsLocal(harnessMount.HostSubpath))
+			stagedDir := filepath.Join(host.caps.ScratchDir, harnessMount.HostSubpath)
+			require.FileExists(t, filepath.Join(stagedDir, entryName))
+			require.NotEqual(t, filepath.Join(plugins, "sofa-harness-claude"), stagedDir)
+			workspace, ok := mounts["/workspace"]
+			require.True(t, ok)
+			require.True(t, workspace.ReadOnly)
+			exec := lastExec288c(t, host)
+			require.Contains(t, strings.Join(exec.Command, " "), "/.sofa/harness/"+entryName)
+		})
+	}
+	t.Run("reuse_across_restarts", test288cStagedHarnessReuse)
+	t.Run("provision_failure_reuses_stage", test288cStagedHarnessProvisionFailure)
+	t.Run("reinstall_replaces_stage", test288cStagedHarnessReinstall)
+}
+
+func stagedDefaultHome288c(t *testing.T, host *recordingSandboxRPC) (SessionLaunchRequest, *sandboxRPCSessionLauncher, string, string) {
+	t.Helper()
+	req, launcher := request288c(t, host, true)
+	home := t.TempDir()
+	entry := stage288cHarness(t, filepath.Join(home, ".sofa", "plugins"), "claude", "")
+	req.ResolveOpts.PluginDir = ""
+	req.ResolveOpts.UserHomeDir = home
+	req.ResolveOpts.LookupEnv = func(string) (string, bool) { return "", false }
+	host.forwarded = map[uint32]uint32{19500: port288c(t)}
+	host.onExec = loopback288c(t, host, "")
+	return req, launcher, entry, filepath.Base(entry)
+}
+
+func sidecarHarnessMount288c(t *testing.T, host *recordingSandboxRPC, index int) sb.ContainerMount {
+	t.Helper()
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	require.Greater(t, len(host.containers), index)
+	for _, mount := range host.containers[index].Mounts {
+		if mount.ContainerPath == "/.sofa/harness" {
+			return mount
+		}
+	}
+	t.Fatalf("container %d has no /.sofa/harness mount", index)
+	return sb.ContainerMount{}
+}
+
+func test288cStagedHarnessReuse(t *testing.T) {
+	t.Parallel()
+	ctx, host := context288c(t), newRecordingSandboxRPC(t)
+	req, launcher, entry, entryName := stagedDefaultHome288c(t, host)
+	staged := map[string]struct{}{}
+	for i := 0; i < 3; i++ {
+		handle, err := launcher.Launch(ctx, req)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = handle.Close() })
+		mount := sidecarHarnessMount288c(t, host, i)
+		require.True(t, mount.ReadOnly)
+		require.True(t, filepath.IsLocal(mount.HostSubpath))
+		stagedDir := filepath.Join(host.caps.ScratchDir, filepath.FromSlash(mount.HostSubpath))
+		require.FileExists(t, filepath.Join(stagedDir, entryName))
+		staged[stagedDir] = struct{}{}
+		require.NoError(t, handle.Close())
+	}
+	require.Len(t, staged, 1, "sidecar restarts must reuse one staged harness tree")
+	for stagedDir := range staged {
+		require.FileExists(t, filepath.Join(stagedDir, entryName))
+	}
+	require.FileExists(t, entry, "the source harness install must remain intact")
+	require.Len(t, rpcOwnedCleanupCalls288c(host), 6)
+	tmp, err := filepath.Glob(filepath.Join(host.caps.ScratchDir, "harness", "sidecar", "*-tmp-*"))
+	require.NoError(t, err)
+	require.Empty(t, tmp)
+}
+
+func test288cStagedHarnessProvisionFailure(t *testing.T) {
+	t.Parallel()
+	ctx, host := context288c(t), newRecordingSandboxRPC(t)
+	req, launcher, entry, entryName := stagedDefaultHome288c(t, host)
+	failure := errors.New("stage 288c provisioning failure")
+	host.fault = func(method string) error {
+		if method == "start" {
+			return failure
+		}
+		return nil
+	}
+	for i := 0; i < 2; i++ {
+		handle, err := launcher.Launch(ctx, req)
+		require.Nil(t, handle)
+		require.ErrorContains(t, err, failure.Error())
+	}
+	entries, err := os.ReadDir(filepath.Join(host.caps.ScratchDir, "harness", "sidecar"))
+	require.NoError(t, err)
+	var stagedDirs []string
+	for _, entry := range entries {
+		require.NotContains(t, entry.Name(), "-tmp-")
+		stagedDirs = append(stagedDirs, entry.Name())
+	}
+	require.Len(t, stagedDirs, 1, "failed provisioning must not accumulate staged harness copies")
+	require.FileExists(t, filepath.Join(host.caps.ScratchDir, "harness", "sidecar", stagedDirs[0], entryName))
+	require.FileExists(t, entry, "the source harness install must remain intact")
+	require.Len(t, rpcOwnedCleanupCalls288c(host), 4)
+}
+
+func test288cStagedHarnessReinstall(t *testing.T) {
+	t.Parallel()
+	ctx, host := context288c(t), newRecordingSandboxRPC(t)
+	req, launcher := request288c(t, host, true)
+	home := t.TempDir()
+	plugins := filepath.Join(home, ".sofa", "plugins")
+	initial := stage288cHarness(t, plugins, "claude", "")
+	bundle := filepath.Dir(initial)
+	const payload = "runtime-version.txt"
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, payload), []byte("v1"), 0o600))
+	req.ResolveOpts.PluginDir = ""
+	req.ResolveOpts.UserHomeDir = home
+	req.ResolveOpts.LookupEnv = func(string) (string, bool) { return "", false }
+	host.forwarded = map[uint32]uint32{19500: port288c(t)}
+	host.onExec = loopback288c(t, host, "")
+	require.Equal(t, "v1", launchAndReadPayload288c(t, ctx, host, launcher, req, 0, payload))
+
+	// Reinstall into the same local discovery path, as install-local-plugins does.
+	replacement := stage288cHarness(t, filepath.Join(plugins, ".install-stage"), "claude", "")
+	require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(replacement), payload), []byte("v2"), 0o600))
+	require.NoError(t, os.Rename(bundle, filepath.Join(plugins, ".previous-bundle")))
+	require.NoError(t, os.Rename(filepath.Dir(replacement), bundle))
+	require.FileExists(t, initial)
+	require.Equal(t, "v2", launchAndReadPayload288c(t, ctx, host, launcher, req, 1, payload),
+		"a new sidecar must mount the reinstalled bundle")
+
+	entries, err := os.ReadDir(filepath.Join(host.caps.ScratchDir, "harness", "sidecar"))
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "reinstall must keep one bounded staged harness tree")
+	staged := filepath.Join(host.caps.ScratchDir, "harness", "sidecar", entries[0].Name())
+	require.FileExists(t, filepath.Join(staged, payload))
+	body, err := os.ReadFile(filepath.Join(staged, payload))
+	require.NoError(t, err)
+	require.Equal(t, "v2", string(body))
+	require.FileExists(t, filepath.Join(bundle, payload), "the reinstalled source harness must remain intact")
+}
+
+func launchAndReadPayload288c(
+	t *testing.T,
+	ctx context.Context,
+	host *recordingSandboxRPC,
+	launcher *sandboxRPCSessionLauncher,
+	req SessionLaunchRequest,
+	index int,
+	payload string,
+) string {
+	t.Helper()
+	handle, err := launcher.Launch(ctx, req)
+	require.NoError(t, err)
+	mount := sidecarHarnessMount288c(t, host, index)
+	require.True(t, mount.ReadOnly)
+	require.True(t, filepath.IsLocal(mount.HostSubpath))
+	body, err := os.ReadFile(filepath.Join(host.caps.ScratchDir, filepath.FromSlash(mount.HostSubpath), payload))
+	require.NoError(t, err)
+	require.NoError(t, handle.Close())
+	return string(body)
+}
+
 func test288cOpener(t *testing.T) {
 	ctx, host := context288c(t), newRecordingSandboxRPC(t)
 	req, l := request288c(t, host, true)
@@ -585,7 +985,6 @@ func test288cOpener(t *testing.T) {
 	host.forwarded = map[uint32]uint32{19500: port288c(t)}
 	host.onExec = loopback288c(t, host, "")
 	cfg, err := l.clientConfig(req, harnessruntime.OpenerOptions{StartTimeout: req.StartTimeout})
-	t.Skip("pending implementation in next worker")
 	require.NoError(t, err)
 	require.NotNil(t, cfg)
 	require.True(t, cfg.AutoMTLS)
@@ -645,13 +1044,26 @@ func stage288cHarness(t *testing.T, plugins, name, report string) string {
 	return entry
 }
 
+var (
+	port288cMu   sync.Mutex
+	port288cUsed = map[uint32]struct{}{}
+)
+
 func port288c(t *testing.T) uint32 {
 	t.Helper()
-	l, err := net.Listen("tcp4", "127.0.0.1:0")
-	require.NoError(t, err)
-	port := l.Addr().(*net.TCPAddr).Port
-	require.NoError(t, l.Close())
-	return uint32(port)
+	port288cMu.Lock()
+	defer port288cMu.Unlock()
+	for {
+		l, err := net.Listen("tcp4", "127.0.0.1:0")
+		require.NoError(t, err)
+		port := uint32(l.Addr().(*net.TCPAddr).Port)
+		require.NoError(t, l.Close())
+		if _, used := port288cUsed[port]; used {
+			continue
+		}
+		port288cUsed[port] = struct{}{}
+		return port
+	}
 }
 
 type wire288c struct {
@@ -672,7 +1084,11 @@ func TestSandbox288cSDKProcess(t *testing.T) {
 }
 
 func (sdkHarness288c) GetCapabilities(context.Context, *v2.GetCapabilitiesRequest) (*v2.GetCapabilitiesResponse, error) {
-	return &v2.GetCapabilitiesResponse{HarnessName: "claude", HarnessVersion: "test", ProtocolVersion: 2, SupportsSessionFork: true, SupportedProviderTypes: []string{"openai"}}, nil
+	return &v2.GetCapabilitiesResponse{
+		HarnessName: "claude", HarnessVersion: "test", ProtocolVersion: 2, SupportsSessionFork: true,
+		SupportedProviderTypes: []string{"openai"},
+		BuiltinTools:           []*v2.BuiltinToolSpec{{Name: "Read", Category: v2.ToolCategory_TOOL_CATEGORY_READ}},
+	}, nil
 }
 
 func report288c(ctx context.Context, event wire288c) error {
@@ -686,7 +1102,7 @@ func report288c(ctx context.Context, event wire288c) error {
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	deadline, _ := ctx.Deadline()
 	if err := conn.SetWriteDeadline(deadline); err != nil {
 		return err
@@ -887,10 +1303,13 @@ func wireReceiver288c(t *testing.T) (string, <-chan wire288c) {
 
 func test288cExternal(t *testing.T) {
 	ctx, host := context288c(t), newRecordingSandboxRPC(t)
+	origPrepareNodeHarnessDir := prepareNodeHarnessDir
+	prepareNodeHarnessDir = dispatchRPCPrepareNodeHarnessDir
+	t.Cleanup(func() { prepareNodeHarnessDir = origPrepareNodeHarnessDir })
 	report, events := wireReceiver288c(t)
 	plugins := rpcTestDir(t, host.caps.ScratchDir, "external-plugins")
 	_ = stage288cHarness(t, plugins, "claude", report)
-	host.forwarded = map[uint32]uint32{19500: 42000}
+	host.forwarded = map[uint32]uint32{19500: port288c(t)}
 	host.onExec = loopback288c(t, host, report)
 	store, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
 	require.NoError(t, err)
@@ -898,21 +1317,35 @@ func test288cExternal(t *testing.T) {
 	runtime := rpcCutoverRuntime{host: host, proxy: rpcCutoverProxy{socket: filepath.Join(t.TempDir(), "host-proxy.sock")}}
 	req := worker288cRequest(t)
 	req.RunID, req.NodeAddr = "288c-external", "worker.288c"
-	req.Sandboxes["sandbox.work"] = sandboxspec.SandboxConfig{Runtime: "gvisor", Image: "alpine:3", Network: "bridge"}
+	req.TempRoot = host.caps.ScratchDir
+	req.Sandboxes["sandbox.work"] = sandboxspec.SandboxConfig{Runtime: sandboxspec.KataRuntime, Image: "alpine:3", Network: "bridge"}
 	req.Harnesses["harness.claude"] = harnessspec.HarnessConfig{Name: "claude"}
 	req.Worker.Sandbox = cty.ObjectVal(map[string]cty.Value{"address": cty.StringVal("sandbox.work")})
 	req.Worker.Harness = cty.ObjectVal(map[string]cty.Value{"address": cty.StringVal("harness.claude")})
 	providerName := "model_provider.openai"
 	req.Worker.ModelProvider = cty.ObjectVal(map[string]cty.Value{"address": cty.StringVal(providerName)})
 	req.ModelProviders = map[string]provider.Config{providerName: {Type: provider.TypeOpenAI, Endpoint: "https://api.openai.com/v1", APIKey: func() *string { v := (rpcCutoverProxy{}).VirtualToken(); return &v }()}}
+	req.PluginResolveOpts.PluginDir = plugins
+	canaryLog := rpcContainerCLICanary(t)
 	task := worker288cTask(t, req, "288c-external")
-	_ = task
-	_ = runtime
-	_ = ctx
-	_ = executor
-	t.Skip("pending implementation in next worker")
-	require.Eventually(t, func() bool { return len(host.execs) > 0 }, time.Second, 10*time.Millisecond)
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_, _ = executor.Execute(runCtx, task, runtime)
+	}()
+	t.Cleanup(func() {
+		cancelRun()
+		select {
+		case <-runDone:
+		case <-time.After(5 * time.Second):
+		}
+	})
+	require.Eventually(t, func() bool { return hostExecCount288c(host) > 0 }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return len(events) > 0 }, 5*time.Second, 10*time.Millisecond)
 	require.NotEmpty(t, events)
+	require.NoFileExists(t, canaryLog)
 	require.NotEmpty(t, rpcContainerCLICanary(t))
 }
 
@@ -923,24 +1356,27 @@ func test288cOverrides(t *testing.T) {
 		launcher bool
 	}{{"engine", true, false}, {"launcher", false, true}} {
 		t.Run(row.name, func(t *testing.T) {
-			ctx, host := context288c(t), newRecordingSandboxRPC(t)
-			store, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
-			require.NoError(t, err)
-			executor := &SofaWorkerExecutor{GitAdapter: &roundDisciplineGitAdapter{}, BlobStore: store}
+			t.Parallel()
+			_, host := context288c(t), newRecordingSandboxRPC(t)
+			executor := &SofaWorkerExecutor{}
+			explicit := &sandboxRPCSessionLauncher{engine: newSandboxRPCEngine(host, nil, false, sandboxRPCEngineOptions{})}
 			if row.engine {
 				executor.SandboxEngine = &rpcCutoverEmbeddedEngine{}
 			}
 			if row.launcher {
-				executor.SessionLauncher = &sandboxRPCSessionLauncher{engine: newSandboxRPCEngine(host, nil, false, sandboxRPCEngineOptions{})}
+				executor.SessionLauncher = explicit
 			}
-			runtime := rpcCutoverRuntime{host: host}
-			_ = executor.resolveSessionLauncher(nil)
-			task := worker288cTask(t, worker288cRequest(t), "288c-override")
-			_ = task
-			_ = runtime
-			_ = ctx
-			t.Skip("pending implementation in next worker")
-			require.NotNil(t, executor.SessionLauncher)
+			launcher, _ := executor.resolveRunLaunchers(nil, rpcRunPreparation{}, nil)
+			wrapped, ok := launcher.(*llmProxySessionLauncher)
+			require.True(t, ok)
+			if row.engine {
+				dispatch, ok := wrapped.inner.(*DispatchSessionLauncher)
+				require.True(t, ok)
+				require.IsType(t, &ContainerSessionLauncher{}, dispatch.Container)
+				require.Nil(t, executor.SessionLauncher)
+				return
+			}
+			require.Same(t, explicit, wrapped.inner)
 		})
 	}
 }
@@ -948,7 +1384,7 @@ func test288cOverrides(t *testing.T) {
 func worker288cRequest(t *testing.T) NodeExecutionRequest {
 	t.Helper()
 	return NodeExecutionRequest{RunID: "288c", NodeAddr: "worker.288c", Epoch: 1, RepoURL: "https://example.invalid/repo.git", BasedSource: "main", BaseSHA: strings.Repeat("a", 40), TempRoot: t.TempDir(),
-		Sandboxes:      map[string]sandboxspec.SandboxConfig{"sandbox.work": {Runtime: "gvisor", Image: "alpine:3", Network: "bridge"}},
+		Sandboxes:      map[string]sandboxspec.SandboxConfig{"sandbox.work": {Runtime: sandboxspec.KataRuntime, Image: "alpine:3", Network: "bridge"}},
 		Harnesses:      map[string]harnessspec.HarnessConfig{"harness.claude": {Name: "claude"}},
 		ModelProviders: map[string]provider.Config{"model_provider.openai": {Type: provider.TypeOpenAI, Endpoint: "https://api.openai.com/v1"}},
 		Worker:         workerspec.Config{Sandbox: cty.ObjectVal(map[string]cty.Value{"address": cty.StringVal("sandbox.work")}), Harness: cty.ObjectVal(map[string]cty.Value{"address": cty.StringVal("harness.claude")}), ModelProvider: cty.ObjectVal(map[string]cty.Value{"address": cty.StringVal("model_provider.openai")}), Model: "gpt-test", SystemPrompt: cty.StringVal("system"), Prompt: cty.StringVal("work")}}

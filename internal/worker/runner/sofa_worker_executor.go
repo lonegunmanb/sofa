@@ -1992,6 +1992,7 @@ type SofaWorkerExecutor struct {
 
 	sidecarMu  sync.Mutex
 	sidecarMgr *SidecarManager
+	launcherMu sync.Mutex
 }
 
 // SidecarManager returns the executor's lazy sidecar session manager.
@@ -2037,16 +2038,17 @@ func (e *SofaWorkerExecutor) closeAllSidecars(ctx context.Context) int {
 }
 
 type workerRunBundle struct {
-	payload      SofaWorkerTaskPayload
-	scope        attemptScope
-	deps         WorkerRunnerDeps
-	request      NodeExecutionRequest
-	controlPlane *attemptScopedControlPlane
-	secrets      nibworker.SecretAccess
-	proxy        *llmProxyInfo
-	flushEvents  func()
-	rpcScratch   string
-	cleanup      func()
+	payload       SofaWorkerTaskPayload
+	scope         attemptScope
+	deps          WorkerRunnerDeps
+	request       NodeExecutionRequest
+	controlPlane  *attemptScopedControlPlane
+	secrets       nibworker.SecretAccess
+	proxy         *llmProxyInfo
+	flushEvents   func()
+	rpcScratch    string
+	cleanup       func()
+	sidecarOpener SidecarOpener
 }
 
 // EmergencyCleanup force-removes containers owned by the executor's sandbox engine during E-Stop.
@@ -2093,9 +2095,9 @@ func (e *SofaWorkerExecutor) Execute(ctx context.Context, task nibworker.Assigne
 		defer bundle.cleanup()
 	}
 	sidecarEpoch := sidecarEpochForRun(bundle.payload.Epoch, task.Generation)
-	e.ensureSidecarManager().RegisterTask(
+	e.ensureSidecarManager().RegisterTaskWithOpener(
 		task.TaskID, bundle.payload.RunID, bundle.payload.NodeAddr, sidecarEpoch,
-		ctx, bundle.request.LiveSessions, bundle.secrets,
+		ctx, bundle.request.LiveSessions, bundle.secrets, bundle.sidecarOpener,
 	)
 	defer e.ensureSidecarManager().UnregisterTask(task.TaskID)
 	workerRunner, err := NewWorkerRunner(bundle.deps)
@@ -2274,7 +2276,6 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 		override:     e.LookupEnv,
 	}
 	gitAdapter := e.resolveGitAdapter(lookup.gitLookup, scope, runtimePrepareGitAuth(rt))
-	launcher := e.resolveSessionLauncher(proxy)
 	if directive := extractArbitrationDirective(task.DecisionAnswer); directive != nil {
 		payload.ArbitrationDirective = directive
 		payload.ArbitrationCompleted = true
@@ -2300,17 +2301,19 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 	emitEvent, flushEvents := forwardHarnessEvents(ctx, rt.Events(), secretAccess)
 	request.OnEvent = emitEvent
 	baseEngine, sandboxEngine, rpcEngine := e.resolveRunSandboxEngines(gitAdapter, rpcPrep, proxy)
+	launcher, sidecarOpener := e.resolveRunLaunchers(proxy, rpcPrep, rpcEngine)
 	cleanup = rpcPrep.finishCleanup(cleanup, rpcEngine, ctx)
 	return &workerRunBundle{
-		payload:      payload,
-		scope:        scope,
-		request:      request,
-		secrets:      secretAccess,
-		proxy:        proxy,
-		flushEvents:  flushEvents,
-		rpcScratch:   rpcPrep.scratchDir,
-		cleanup:      cleanup,
-		controlPlane: controlPlane,
+		payload:       payload,
+		scope:         scope,
+		request:       request,
+		secrets:       secretAccess,
+		proxy:         proxy,
+		flushEvents:   flushEvents,
+		rpcScratch:    rpcPrep.scratchDir,
+		cleanup:       cleanup,
+		sidecarOpener: sidecarOpener,
+		controlPlane:  controlPlane,
 		deps: WorkerRunnerDeps{
 			ControlPlane:    controlPlane,
 			GitAdapter:      gitAdapter,
@@ -2795,6 +2798,7 @@ func toolExecFactoryFor(base, resolved sandboxruntime.Engine) func(string) toolr
 }
 
 func (e *SofaWorkerExecutor) resolveSessionLauncher(proxy *llmProxyInfo) SessionLauncher {
+	e.launcherMu.Lock()
 	launcher := e.SessionLauncher
 	if launcher == nil {
 		installer := harnessinstaller.NewInstaller()
@@ -2803,7 +2807,56 @@ func (e *SofaWorkerExecutor) resolveSessionLauncher(proxy *llmProxyInfo) Session
 			Container: &ContainerSessionLauncher{Installer: installer},
 		}
 	}
+	e.launcherMu.Unlock()
 	return &llmProxySessionLauncher{inner: launcher, proxy: proxy}
+}
+
+// resolveRunLaunchers selects the session launcher and per-task sidecar opener for one run.
+// External cmd/sofa-executor mode routes every container operation through the host SandboxManager;
+// embedded --dev mode and explicit overrides keep their existing behavior.
+func (e *SofaWorkerExecutor) resolveRunLaunchers(
+	proxy *llmProxyInfo,
+	rpcPrep rpcRunPreparation,
+	rpcEngine *sandboxRPCEngine,
+) (SessionLauncher, SidecarOpener) {
+	externalRPC := e.SandboxEngine == nil && e.SessionLauncher == nil && rpcPrep.manager != nil && rpcEngine != nil
+	if !externalRPC {
+		return e.resolveSessionLauncher(proxy), nil
+	}
+	return e.resolveRPCSessionLauncher(proxy, rpcEngine), e.resolveTaskSidecarOpener(proxy, rpcEngine)
+}
+
+func (e *SofaWorkerExecutor) resolveRPCSessionLauncher(proxy *llmProxyInfo, rpcEngine *sandboxRPCEngine) SessionLauncher {
+	installer := harnessinstaller.NewInstaller()
+	launcher := &DispatchSessionLauncher{
+		Host:      &HostSessionLauncher{Installer: installer},
+		Container: &sandboxRPCSessionLauncher{engine: rpcEngine, useLLMProxy: proxy != nil},
+	}
+	if proxy != nil {
+		return &llmProxySessionLauncher{inner: launcher, proxy: proxy}
+	}
+	return launcher
+}
+
+func (e *SofaWorkerExecutor) resolveTaskSidecarOpener(proxy *llmProxyInfo, rpcEngine *sandboxRPCEngine) SidecarOpener {
+	if rpcEngine == nil {
+		return nil
+	}
+	installer := harnessinstaller.NewInstaller()
+	container := SessionLauncher(&sandboxRPCSessionLauncher{engine: rpcEngine, useLLMProxy: proxy != nil})
+	host := SessionLauncher(&HostSessionLauncher{
+		Installer: installer,
+		BaseEnv:   func() []string { return withSidecarGitOptionalLocks(sandbox.SanitizeSofaHostBaseEnv(os.Environ())) },
+	})
+	if proxy != nil {
+		container = &llmProxySessionLauncher{inner: container, proxy: proxy}
+		host = &llmProxySessionLauncher{inner: host, proxy: proxy}
+	}
+	return &SofaSidecarOpener{Executor: &SidecarExecutor{
+		ContainerLauncher: container,
+		HostLauncher:      host,
+		Installer:         installer,
+	}}
 }
 
 func (e *SofaWorkerExecutor) resolveControlPlane(ctx context.Context, task nibworker.AssignedTask, payload SofaWorkerTaskPayload, rt nibworker.Runtime, scope attemptScope, secrets nibworker.SecretAccess) (*attemptScopedControlPlane, uint64, error) {

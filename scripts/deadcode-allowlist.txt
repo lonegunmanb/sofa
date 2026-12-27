@@ -146,6 +146,7 @@ internal/worker/runner/executor_control.go scrubbingNodeControlPlane.PostBoardMe
 internal/worker/runner/executor_control.go scrubbingNodeControlPlane.CompleteCheckpointWithQCRepros # forwards optional checkpoint marker through the redaction wrapper via runtime interface assertion
 internal/worker/runner/executor_ctx.go TaskBlobStoreFromContext # Stage-2 sofa runtime/API surface retained for tests and embedded callers
 internal/worker/runner/executor_ctx.go WithTaskBlobStore # Stage-2 sofa runtime/API surface retained for tests and embedded callers
+internal/worker/runner/sandbox_session_launcher.go sandboxRPCSessionLauncher.clientConfig # test seam exposing the go-plugin client config builder for 288c launcher contract tests
 internal/worker/runner/sofa_merge_executor.go NewSofaMergeExecutor # Stage-2 sofa runtime/API surface retained for tests and embedded callers
 internal/worker/runner/sofa_merge_executor.go SofaMergeExecutor.ExecuteMergeCandidate # Stage-2 sofa runtime/API surface retained for tests and embedded callers
 internal/worker/runner/sofa_node_executor.go SofaNodeExecutor.ExecuteNode # Stage-2 sofa runtime/API surface retained for tests and embedded callers
@@ -337,12 +338,10 @@ nib/harness/lock.go canReuseCachedEntry # private default-prefix helper backing 
 nib/harness/lock.go parseChecksums # default-prefix checksum parser compatibility/test seam; production uses parseChecksumsWithPrefixes
 nib/harness/runtime/client.go IsSessionNotFound # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/client.go IsUnsupportedCapability # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
-nib/harness/runtime/client.go NewClientConfig # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/client.go NewGRPCClientOpener # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/client.go NewGRPCClientOpenerV2 # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/client.go NewLocalSubprocessOpener # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/client.go NewLocalSubprocessOpenerWithOptions # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
-nib/harness/runtime/client.go NewOpenerFromClientConfig # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/client.go hasErrorCategory # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/llm_proxy.go MaterializeProviderConfigForLLMProxy # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/llm_proxy.go NewLLMProxyHTTPClient # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products

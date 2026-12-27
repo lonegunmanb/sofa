@@ -45,7 +45,7 @@ type sandboxRPCEngine struct {
 	useLLMProxy bool
 	opts        sandboxRPCEngineOptions
 
-	mu         sync.Mutex
+	mu         sync.RWMutex
 	containers map[string]rpcContainerHandle
 	host       *rpcContainerHandle
 }
@@ -265,7 +265,22 @@ func (e *sandboxRPCEngine) ensureHostHandle(ctx context.Context) (rpcContainerHa
 	return handle, nil
 }
 
-func (e *sandboxRPCEngine) lookupContainer(name string) (rpcContainerHandle, error) {
+// lookupContainer returns the sandbox and container identifiers of a running managed container.
+// It is concurrency-safe and nil-safe for callers that only need the opaque identifiers.
+func (e *sandboxRPCEngine) lookupContainer(containerName string) (sandboxID, containerID string, ok bool) {
+	if e == nil || strings.TrimSpace(containerName) == "" {
+		return "", "", false
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	handle, found := e.containers[containerName]
+	if !found {
+		return "", "", false
+	}
+	return handle.sandboxID, handle.containerID, true
+}
+
+func (e *sandboxRPCEngine) lookupContainerHandle(name string) (rpcContainerHandle, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	handle, ok := e.containers[name]
@@ -279,7 +294,7 @@ func (e *sandboxRPCEngine) resolveExecHandle(ctx context.Context, containerName 
 	if containerName == "" {
 		return e.ensureHostHandle(ctx)
 	}
-	return e.lookupContainer(containerName)
+	return e.lookupContainerHandle(containerName)
 }
 
 func (e *sandboxRPCEngine) Exec(
@@ -464,7 +479,7 @@ func (e *sandboxRPCEngine) runCommandsLongLived(
 	ctx context.Context,
 	spec sandboxruntime.CommandBatchSpec,
 ) (*sandboxruntime.CommandFailure, error) {
-	handle, err := e.lookupContainer(spec.ContainerName)
+	handle, err := e.lookupContainerHandle(spec.ContainerName)
 	if err != nil {
 		return nil, err
 	}
