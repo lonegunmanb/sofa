@@ -31,6 +31,19 @@
       "artifact_sha256": "41fe3c5317760a88115f30b642b859d163b15dc6030ac9f52000c6a83aa45bbe",
       "distinct_states": 13970
     },
+    "DependencyGate": {
+      "kind": "single",
+      "actors": [
+        "DependencyGateActor"
+      ],
+      "source_specs": [
+        "nib/contracts/depgate/dependency_gate_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/DependencyGate.tla",
+      "cfg_file": "verification/tla/generated/DependencyGate.cfg",
+      "artifact_sha256": "1af189ab870a680dc18fed5b23be751c3b95e9b6fd2843ecfba33f25dd14e773",
+      "distinct_states": 154
+    },
     "DispatcherRegistry": {
       "kind": "single",
       "actors": [
