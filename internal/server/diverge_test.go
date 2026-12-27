@@ -11,8 +11,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
@@ -147,6 +149,56 @@ func (f *fakeBranchAnchorer) snapshot() []anchorCall {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]anchorCall(nil), f.calls...)
+}
+
+// divergeCommitSpyBackend wraps memBackend to cancel the HTTP request context at the exact moment
+// the diverge handler commits to creating the clone (the run-scoped secret write), before the
+// pause gate and StartRun. It records the context StartRun receives so a test can prove the commit
+// phase is detached from the client request.
+type divergeCommitSpyBackend struct {
+	*memBackend
+
+	mu             sync.Mutex
+	cancel         context.CancelFunc
+	upsertCalls    int
+	pauseCtxErrs   []error
+	observedStarts int
+	startCtxErr    error
+	startDeadline  time.Time
+	startHasDL     bool
+}
+
+func (b *divergeCommitSpyBackend) UpsertConfig(ctx context.Context, req *config.UpsertEntriesReq) (*config.UpsertEntriesResp, error) {
+	resp, err := b.memBackend.UpsertConfig(ctx, req)
+	b.mu.Lock()
+	b.upsertCalls++
+	cancel := b.cancel
+	b.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return resp, err
+}
+
+func (b *divergeCommitSpyBackend) GetSystemPauseStatus(ctx context.Context) (*run.SystemPauseResp, error) {
+	b.mu.Lock()
+	b.pauseCtxErrs = append(b.pauseCtxErrs, ctx.Err())
+	b.mu.Unlock()
+	return b.memBackend.GetSystemPauseStatus(ctx)
+}
+
+func (b *divergeCommitSpyBackend) StartRun(ctx context.Context, req *run.StartRunReq) (*run.StartRunResp, error) {
+	deadline, hasDeadline := ctx.Deadline()
+	b.mu.Lock()
+	b.observedStarts++
+	b.startCtxErr = ctx.Err()
+	b.startDeadline = deadline
+	b.startHasDL = hasDeadline
+	b.mu.Unlock()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return b.memBackend.StartRun(ctx, req)
 }
 
 // newDivergeTestServer builds a server whose BlobStore is wrapped by countingBlobStore and whose
@@ -543,4 +595,125 @@ func TestDivergeEndpoint_NilAnchorerPreservesExistenceAndUpstreamGuards(t *testi
 	assert.Empty(t, backend.startCalls, "StartRun must never be called when the anchorer is unconfigured")
 	assert.Empty(t, anchorer.snapshot())
 	assert.Equal(t, putsBefore, store.putCount(), "no blob may be written before the anchorer precondition passes")
+}
+
+// TestDivergeEndpoint_CommitPhaseDetachedFromRequestContext proves that once the server commits to
+// creating the diverged Run, a client disconnect (canceled request context) mid-flight cannot abort
+// the remaining commit+start work and strand a RUNNING Run with undispatched nodes.
+func TestDivergeEndpoint_CommitPhaseDetachedFromRequestContext(t *testing.T) {
+	reqCtx, cancelRequest := context.WithCancel(context.Background())
+	defer cancelRequest()
+
+	var spy *divergeCommitSpyBackend
+	srv, backend, store, _ := newDivergeTestServer(t, func(cfg *server.Config) {
+		spy = &divergeCommitSpyBackend{
+			memBackend: cfg.Backend.(*memBackend),
+			cancel:     cancelRequest,
+		}
+		cfg.Backend = spy
+	})
+
+	archive := buildTestSofaplanBytes(t, divergeServerPlan)
+	seedDivergeSourceRun(t, store, backend, archive)
+
+	// GEMINI_API_KEY comes from namespace scope; COPILOT_TOKEN is supplied as a request secret so
+	// the commit-phase secret write triggers the simulated client disconnect.
+	backend.mu.Lock()
+	backend.envs[cfgKey(config.ScopeNamespace, "default", "", "GEMINI_API_KEY")] = config.EnvEntry{
+		Name: "GEMINI_API_KEY", Scope: config.ScopeNamespace, Namespace: "default", Value: "namespace-key",
+	}
+	backend.mu.Unlock()
+
+	body := `{"base_mode":"base","secrets":{"COPILOT_TOKEN":"diverged-token"}}`
+	req := httptest.NewRequest(http.MethodPost,
+		"/api/v1/runs/"+divergeSourceRunID+"/nodes/worker.impl/diverge",
+		strings.NewReader(body)).WithContext(reqCtx)
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	srv.PublicHandler().ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	assert.ErrorIs(t, reqCtx.Err(), context.Canceled,
+		"the spy must have canceled the HTTP request context mid-flight")
+
+	spy.mu.Lock()
+	upsertCalls := spy.upsertCalls
+	observedStarts := spy.observedStarts
+	startCtxErr := spy.startCtxErr
+	startDeadline := spy.startDeadline
+	startHasDL := spy.startHasDL
+	pauseCtxErrs := append([]error(nil), spy.pauseCtxErrs...)
+	spy.mu.Unlock()
+
+	require.Equal(t, 1, upsertCalls, "the commit phase must have staged the run-scoped secret")
+	require.Equal(t, 1, observedStarts, "StartRun must have been reached after the client disconnected")
+	assert.NoError(t, startCtxErr, "StartRun must receive a non-canceled context")
+	require.True(t, startHasDL, "StartRun must receive a bounded context with a deadline")
+	remaining := time.Until(startDeadline)
+	assert.Greater(t, remaining, 4*time.Minute, "the commit deadline must be generous (5m budget)")
+	assert.LessOrEqual(t, remaining, 5*time.Minute)
+
+	// The first GetSystemPauseStatus is the pre-creation validation call; the second is the commit
+	// phase re-check after the request context was canceled, so it must also be detached.
+	require.Len(t, pauseCtxErrs, 2)
+	assert.NoError(t, pauseCtxErrs[0], "pre-creation validation must honor the request context")
+	assert.NoError(t, pauseCtxErrs[1], "the commit-phase pause gate must use the detached context")
+
+	require.Len(t, backend.startCalls, 1)
+	assert.Equal(t, run.RunStatusRunning, backend.runSummaries[backend.startCalls[0].RunID].Status)
+}
+
+type preCommitCancelNodeRead struct {
+	*memBackend
+	mu          sync.Mutex
+	cancel      context.CancelFunc
+	upsertCalls int
+}
+
+func (b *preCommitCancelNodeRead) GetNodeState(ctx context.Context, _, _ string) (*run.GetNodeStateResp, error) {
+	b.cancel()
+	return nil, ctx.Err()
+}
+
+func (b *preCommitCancelNodeRead) UpsertConfig(ctx context.Context, req *config.UpsertEntriesReq) (*config.UpsertEntriesResp, error) {
+	b.mu.Lock()
+	b.upsertCalls++
+	b.mu.Unlock()
+	return b.memBackend.UpsertConfig(ctx, req)
+}
+
+func (b *preCommitCancelNodeRead) upsertCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.upsertCalls
+}
+
+func TestDivergeEndpoint_PreCommitCancellationDoesNotClone(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	var spy *preCommitCancelNodeRead
+	srv, backend, store, anchorer := newDivergeTestServer(t, func(cfg *server.Config) {
+		spy = &preCommitCancelNodeRead{memBackend: cfg.Backend.(*memBackend), cancel: cancel}
+		cfg.Backend = spy
+	})
+	seedDivergeSourceRun(t, store, backend, buildTestSofaplanBytes(t, divergeServerPlan))
+	puts := store.putCount()
+	body := `{"base_mode":"base","envs":{"GEMINI_API_KEY":"fixture","COPILOT_TOKEN":"fixture"}}`
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost,
+		"/api/v1/runs/"+divergeSourceRunID+"/nodes/worker.impl/diverge", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	srv.PublicHandler().ServeHTTP(rec, req)
+
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	require.NotEqual(t, http.StatusCreated, rec.Code, rec.Body.String())
+	require.Equal(t, puts, store.putCount())
+	require.Empty(t, anchorer.snapshot())
+	require.Zero(t, spy.upsertCount(), "no run-scoped secret may be staged before commit")
+	require.Empty(t, backend.startCalls)
 }

@@ -6,11 +6,20 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/diverge"
 	"github.com/spf13/cobra"
 )
+
+// DivergeHTTPTimeout is the HTTP client timeout for `sofa diverge`. Remote Git branch anchoring
+// and self-contained cloning can exceed the 30s default when running through a proxy.
+const DivergeHTTPTimeout = 5 * time.Minute
+
+// newDivergeAPIClient is a test seam so the command's configured timeout can be asserted without
+// waiting out the real five-minute budget.
+var newDivergeAPIClient = newAPIClient
 
 type divergeFlags struct {
 	printHCL     bool
@@ -24,7 +33,7 @@ type divergeFlags struct {
 }
 
 func newDivergeCommand(opts Options) *cobra.Command {
-	var cf clientFlags
+	cf := clientFlags{Timeout: DivergeHTTPTimeout}
 	var fl divergeFlags
 	cmd := &cobra.Command{
 		Use:   "diverge <run_id> <node_addr>",
@@ -37,7 +46,7 @@ the clone keeps working even after the source Run is deleted) and re-runs the
 target plus its downstream from the effective HCL you supply.`,
 		Args: usageArgs(cobra.ExactArgs(2)),
 		RunE: func(command *cobra.Command, args []string) error {
-			client, err := newAPIClient(cf, opts)
+			client, err := newDivergeAPIClient(cf, opts)
 			if err != nil {
 				return err
 			}
