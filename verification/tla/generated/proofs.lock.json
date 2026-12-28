@@ -177,6 +177,19 @@
       "artifact_sha256": "333ea500c6fca1702b24b7608dc136a4e1d413a857ecf15e1f19faedfab301cf",
       "distinct_states": 61
     },
+    "RunPauseGitMerge": {
+      "kind": "single",
+      "actors": [
+        "RunPauseGitMergeActor"
+      ],
+      "source_specs": [
+        "contracts/actors/run_pause_git_merge_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/RunPauseGitMerge.tla",
+      "cfg_file": "verification/tla/generated/RunPauseGitMerge.cfg",
+      "artifact_sha256": "bc6f87ceebe6efe6ded66f5a88ef47447b6c2da9a57688a8deb664109e0b3811",
+      "distinct_states": 326813
+    },
     "Task": {
       "kind": "single",
       "actors": [

@@ -962,6 +962,7 @@ func (a *RunActor) settleAfterStepResult(ctx context.Context, st persistedRunSta
 	if (st.ManualPaused || st.Status == RunStatusPausing) && !hasInFlightExecution(&st) {
 		if st.Status != RunStatusPaused {
 			st.Status = RunStatusPaused
+			clearPendingGitOps(&st)
 			markPausedProjectionPending(&st)
 		}
 	}

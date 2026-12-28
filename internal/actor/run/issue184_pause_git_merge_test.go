@@ -3,6 +3,7 @@ package run
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -30,6 +31,11 @@ const (
 	issue184Source = "worker.source"
 	issue184Merge  = "merge.publish"
 	issue184Target = "release/issue184"
+
+	issue184Module           = "module.sub"
+	issue184ModuleSource     = "module.sub.worker.source"
+	issue184ModuleMerge      = "module.sub.merge.publish"
+	issue184ModuleDownstream = "module.sub.worker.downstream"
 )
 
 func TestIssue184PauseGitMergeAdversarial(t *testing.T) {
@@ -47,6 +53,12 @@ func TestIssue184PauseGitMergeAdversarial(t *testing.T) {
 	t.Run("stale_git_does_not_consume_fresh_anchor", issue184GitPreservesFreshAnchor)
 	t.Run("immediate_cancels_merge_ticket", issue184ImmediateCancelsMerge)
 	t.Run("queued_resume_deduplicates_merge_rework", issue184QueuedResumeMergeRework)
+	t.Run("orphaned_enqueue_before_delivery", func(t *testing.T) { issue184OrphanEnqueueRecovery(t, false) })
+	t.Run("orphaned_enqueue_after_acceptance", func(t *testing.T) { issue184OrphanEnqueueRecovery(t, true) })
+	t.Run("module_orphaned_enqueue_before_delivery", func(t *testing.T) { issue184ModuleOrphanEnqueueRecovery(t, false) })
+	t.Run("module_orphaned_enqueue_after_acceptance_lost_reply", func(t *testing.T) { issue184ModuleOrphanEnqueueRecovery(t, true) })
+	t.Run("forced_pause_keeps_rework_dedup", issue184ForcedPauseReworkReplay)
+	t.Run("after_step_revokes_sibling_git_anchor", issue184AfterStepRevokesGitAnchor)
 }
 
 type issue184TaskClient struct {
@@ -83,6 +95,7 @@ type issue184Fixture struct {
 	archive    *plan.LoadedArchive
 	git        GitTaskResultReq
 	merge      mergeapi.MergeCandidateNotification
+	hooks      RunHooks
 }
 
 func newIssue184Fixture(t *testing.T, withLive, withMerge bool) *issue184Fixture {
@@ -127,7 +140,7 @@ func newIssue184Fixture(t *testing.T, withLive, withMerge bool) *issue184Fixture
 
 func (f *issue184Fixture) actor(t *testing.T) *RunActor {
 	t.Helper()
-	a := newProbeRunActor(t, issue184Run, f.store, RunOptions{Clock: issue178FixedClock, Hooks: substrateHooks{},
+	a := newProbeRunActor(t, issue184Run, f.store, RunOptions{Clock: issue178FixedClock, Hooks: f.effectiveHooks(),
 		NibClient: f.client, TaskDispatcher: f.dispatcher, RelayPublisher: f.relay})
 	a.cachedArchive = f.archive
 	return a
@@ -159,6 +172,7 @@ func issue184GitStale(t *testing.T, a *RunActor, f *issue184Fixture, before pers
 
 func issue184QueuedResume(t *testing.T, handInFirst bool) {
 	f := newIssue184Fixture(t, true, true)
+	f.hooks = issue184MergeSourcesHooks{}
 	a := f.actor(t)
 	grace := 30
 	paused, err := a.PauseRun(t.Context(), &PauseRunReq{GraceSeconds: &grace})
@@ -519,8 +533,6 @@ func issue184GitAcrossResume(t *testing.T, f *issue184Fixture, handedIn *nodeSta
 		require.Equal(t, f.git.Token, before.Nodes[issue184Git].PendingGitOp.Token)
 		require.False(t, before.Nodes[issue184Git].BaseAnchorPublished)
 		require.True(t, after.Nodes[issue184Git].BaseAnchorPublished, "reproduce the old token publishing into the resumed node")
-		// PENDING_IMPL: the pause hand-in must fence the Git token before queued resume commits RUNNING.
-		t.Skip("pending implementation in next worker")
 	}
 	require.True(t, outcome.resp.IgnoredStale)
 	require.False(t, outcome.resp.Accepted)
@@ -562,6 +574,7 @@ func withIssue184MergeEpoch(notice mergeapi.MergeCandidateNotification, mergeEpo
 
 func issue184QueuedResumeMergeRework(t *testing.T) {
 	f := newIssue184Fixture(t, true, true)
+	f.hooks = issue184MergeSourcesHooks{}
 	a := f.actor(t)
 	paused, err := a.PauseRun(t.Context(), &PauseRunReq{})
 	require.NoError(t, err)
@@ -604,4 +617,429 @@ func issue184QueuedResumeMergeRework(t *testing.T) {
 	require.Equal(t, protocol.AckStaleOrDeleted, wire.acks[0].Verdict)
 	require.Equal(t, resumed, probeLoadState(t, f.store), "replaying the rework must not advance the resumed source again")
 	issue184GitStale(t, reopened, f, resumed)
+}
+
+const issue184Downstream = "worker.downstream"
+
+// newIssue184EnqueueFixture seeds a run whose merge candidate was persisted as ENQUEUING
+// before the enqueue reply could be folded, plus a downstream node so a completed merge
+// settles through PAUSED and consumes the queued resume instead of finishing the run.
+func newIssue184EnqueueFixture(t *testing.T) *issue184Fixture {
+	t.Helper()
+	f := &issue184Fixture{store: newProbeStateManager(), dispatcher: &probeDispatcher{}, relay: &issue184Relay{}, client: &issue184TaskClient{}}
+	st := substrateState(issue184Run)
+	st.SeedsApplied = true
+	sourceBranch := "sofa/work/" + issue184Run + "/" + issue184Source
+	st.Nodes[issue184Source] = &nodeStateRecord{Address: issue184Source, CanonicalAddress: issue184Source,
+		Kind: "worker", Status: StatusSucceeded, CurrentEpoch: 2, Generation: 2,
+		WorkBranch: sourceBranch, CandidateBranch: sourceBranch, CommitSHA: substrateTestSHA}
+	m := &nodeStateRecord{Address: issue184Merge, CanonicalAddress: issue184Merge, Kind: "merge", Status: StatusRunning,
+		CurrentEpoch: 2, MergeEpoch: 2, RepoURL: issue178Repo, TargetBranch: issue184Target,
+		BaseSHA: substrateTestSHA, SourcesKnown: true, ExpectedSources: []string{issue184Source}}
+	setMergeCandidateState(m, issue184Source, MergeCandidateTrack{SourceEpoch: 2, State: protocol.MergeTrackEnqueuing})
+	st.Nodes[issue184Merge] = m
+	st.Nodes[issue184Downstream] = &nodeStateRecord{Address: issue184Downstream, CanonicalAddress: issue184Downstream,
+		Kind: "worker", Status: StatusPending}
+	nodes := []plan.NodeSpec{
+		substrateWorkerNode(issue184Source),
+		{Address: issue184Merge, Kind: "merge", Dependencies: []string{issue184Source}},
+		substrateWorkerNode(issue184Downstream, issue184Merge),
+	}
+	f.store.seed(t, runStateKey, st)
+	f.archive = &plan.LoadedArchive{Plan: substratePlan(t, nodes...)}
+	return f
+}
+
+// issue184MergeHost adapts a real generated MergeActor to the RunActor MergeController
+// surface so idempotent admission and ticket identity are exercised end to end.
+type issue184MergeHost struct {
+	actor       *genmerge.MergeActor
+	store       *probeStateManager
+	calls       int
+	admitted    int
+	lostReplies int
+}
+
+func newIssue184MergeHost(t *testing.T) *issue184MergeHost {
+	t.Helper()
+	h := &issue184MergeHost{store: newProbeStateManager()}
+	h.actor = genmerge.NewMergeActor(genmerge.Options{Clock: issue178FixedClock, RelayPublisher: &probeRelayPublisher{}})
+	h.actor.SetID("issue184-merge-host")
+	h.actor.SetStateManager(h.store)
+	require.NoError(t, actorrt.SaveAtomic(t.Context(), h.store, genmerge.ActorType, h.actor.ID(),
+		actorrt.PersistedEnvelope[genmerge.MergeCtrl, genmerge.MergeDomain]{
+			Control: genmerge.MergeCtrl{DispatchPhase: "IDLE", InFlight: "none"},
+		}))
+	return h
+}
+
+func (h *issue184MergeHost) EnqueueCandidate(ctx context.Context, _, _ string, req *mergeapi.EnqueueCandidateReq) (*mergeapi.EnqueueCandidateResp, error) {
+	h.calls++
+	resp, err := h.actor.EnqueueCandidate(ctx, req)
+	if err == nil && resp != nil && resp.Accepted && !resp.Deduplicated {
+		h.admitted++
+	}
+	if err == nil && h.lostReplies > 0 {
+		h.lostReplies--
+		return nil, errors.New("issue184: lost recovery reply")
+	}
+	return resp, err
+}
+
+func (*issue184MergeHost) CancelByRun(context.Context, string, string, *mergeapi.CancelByRunReq) (*mergeapi.CancelByRunResp, error) {
+	return &mergeapi.CancelByRunResp{}, nil
+}
+
+func (*issue184MergeHost) GetMergeState(context.Context, string, string) (*mergeapi.GetMergeStateResp, error) {
+	return &mergeapi.GetMergeStateResp{}, nil
+}
+
+func (*issue184MergeHost) Recover(context.Context, string, string, *mergeapi.RecoverReq) (*mergeapi.RecoverResp, error) {
+	return &mergeapi.RecoverResp{}, nil
+}
+
+func issue184OrphanEnqueueRecovery(t *testing.T, preAdmitted bool) {
+	f := newIssue184EnqueueFixture(t)
+	host := newIssue184MergeHost(t)
+	var preTicket mergeapi.CandidateTicket
+	if preAdmitted {
+		// MergeActor accepted the enqueue before RunActor persisted or folded the reply.
+		resp, err := host.actor.EnqueueCandidate(t.Context(), &mergeapi.EnqueueCandidateReq{
+			RunID: issue184Run, MergeNodeAddr: issue184Merge, MergeEpoch: 2,
+			SourceNodeAddr: issue184Source, SourceEpoch: 2, RepoURL: issue178Repo,
+			BaseSHA: substrateTestSHA, BranchPreRegistered: true,
+			CandidateBranch:    "sofa/work/" + issue184Run + "/" + issue184Source,
+			CandidateCommitSHA: substrateTestSHA,
+		})
+		require.NoError(t, err)
+		require.True(t, resp.Accepted)
+		require.False(t, resp.Deduplicated)
+		preTicket = resp.Ticket
+	}
+
+	a := f.actor(t)
+	a.opts.MergeController = host
+	paused, err := a.PauseRun(t.Context(), &PauseRunReq{})
+	require.NoError(t, err)
+	require.Equal(t, RunStatusPausing, paused.Status, "ENQUEUING counts as an in-flight merge obligation")
+	queued, err := a.ResumeRun(t.Context(), &ResumeRunReq{})
+	require.NoError(t, err)
+	require.True(t, queued.Queued)
+
+	// Restart before any sender reply is folded; recovery must re-issue the persisted identity.
+	reopened := f.actor(t)
+	reopened.opts.MergeController = host
+	blocked := issue178Reminder(t, reopened, f.store)
+	require.Equal(t, RunStatusPausing, blocked.Status, "the admitted merge ticket still owns pause settlement")
+	track := blocked.Nodes[issue184Merge].MergeCandidates[issue184Source]
+	require.Equal(t, protocol.MergeTrackEnqueued, track.State)
+	require.NotEmpty(t, track.RequestID)
+	if preAdmitted {
+		require.Equal(t, preTicket.RequestID, track.RequestID, "recovery must resume the accepted ticket idempotently")
+		require.Equal(t, 0, host.admitted, "recovery must not admit a duplicate ticket")
+	} else {
+		require.Equal(t, 1, host.admitted)
+	}
+	require.Equal(t, 1, host.calls)
+
+	// Deliver the admitted ticket's real result; the run must settle PAUSED and consume the queued resume.
+	notice := mergeapi.MergeCandidateNotification{
+		RunID: issue184Run, RequestID: track.RequestID, MergeNodeAddr: issue184Merge, MergeEpoch: 2,
+		SourceNodeAddr: issue184Source, SourceEpoch: 2,
+		Result: runner.MergeCandidateResult{Status: runner.MergeStatusSucceeded, TargetBranch: issue184Target,
+			LatestTargetSHA: substrateTestSHA},
+		OccurredAt: issue178FixedClock(),
+	}
+	res, err := reopened.OnMergeCandidateResult(t.Context(), &notice)
+	require.NoError(t, err)
+	require.True(t, res.Accepted)
+	require.False(t, res.Duplicate)
+	resumed := issue178Reminder(t, reopened, f.store)
+	require.Equal(t, RunStatusRunning, resumed.Status)
+	require.False(t, resumed.ResumeQueued)
+	require.False(t, resumed.ManualPaused)
+	require.Equal(t, protocol.MergeTrackMerged, resumed.Nodes[issue184Merge].MergeCandidates[issue184Source].State)
+	require.Equal(t, substrateTestSHA, resumed.Nodes[issue184Merge].LatestTargetSHA, "the admitted ticket's real result is consumed")
+	require.Equal(t, 1, host.calls, "no duplicate admission RPC after the result")
+}
+
+// newIssue184ModuleEnqueueFixture places source, merge, and downstream inside a child module so
+// cooperative-pause recovery must descend through module scopes rather than only rootPlan.Nodes().
+func newIssue184ModuleEnqueueFixture(t *testing.T) *issue184Fixture {
+	t.Helper()
+	f := &issue184Fixture{store: newProbeStateManager(), dispatcher: &probeDispatcher{}, relay: &issue184Relay{}, client: &issue184TaskClient{}}
+	f.hooks = issue184ModuleHooks{}
+	st := substrateState(issue184Run)
+	st.SeedsApplied = true
+	sourceBranch := "sofa/work/" + issue184Run + "/" + issue184ModuleSource
+	st.Nodes[issue184Module] = &nodeStateRecord{Address: issue184Module, CanonicalAddress: issue184Module,
+		Kind: "module", Status: StatusRunning}
+	st.Nodes[issue184ModuleSource] = &nodeStateRecord{Address: issue184ModuleSource, CanonicalAddress: issue184ModuleSource,
+		Kind: "worker", Status: StatusSucceeded, CurrentEpoch: 2, Generation: 2,
+		WorkBranch: sourceBranch, CandidateBranch: sourceBranch, CommitSHA: substrateTestSHA}
+	mergeRec := &nodeStateRecord{Address: issue184ModuleMerge, CanonicalAddress: issue184ModuleMerge,
+		Kind: "merge", Status: StatusRunning, CurrentEpoch: 2, MergeEpoch: 2,
+		RepoURL: issue178Repo, TargetBranch: issue184Target, BaseSHA: substrateTestSHA,
+		SourcesKnown: true, ExpectedSources: []string{issue184ModuleSource}}
+	setMergeCandidateState(mergeRec, issue184ModuleSource, MergeCandidateTrack{SourceEpoch: 2, State: protocol.MergeTrackEnqueuing})
+	st.Nodes[issue184ModuleMerge] = mergeRec
+	st.Nodes[issue184ModuleDownstream] = &nodeStateRecord{Address: issue184ModuleDownstream, CanonicalAddress: issue184ModuleDownstream,
+		Kind: "worker", Status: StatusPending}
+	childPlan := substratePlan(t,
+		substrateWorkerNode("worker.source"),
+		plan.NodeSpec{Address: "merge.publish", Kind: "merge", Dependencies: []string{"worker.source"}},
+		substrateWorkerNode("worker.downstream", "merge.publish"),
+	)
+	rootPlan := substratePlan(t, plan.NodeSpec{
+		Address: issue184Module,
+		Kind:    "module",
+		Module:  &plan.ModuleSpec{Plan: childPlan, CanonicalAddress: issue184Module},
+	})
+	f.store.seed(t, runStateKey, st)
+	f.archive = &plan.LoadedArchive{Plan: rootPlan}
+	return f
+}
+
+type issue184ModuleHooks struct{ substrateHooks }
+
+func (issue184ModuleHooks) EvalModuleInputs(_ context.Context, req EvalModuleRequest) (BoundModule, error) {
+	return BoundModule{Plan: req.Node.Module.Plan}, nil
+}
+
+func issue184ModuleOrphanEnqueueRecovery(t *testing.T, preAdmitted bool) {
+	f := newIssue184ModuleEnqueueFixture(t)
+	host := newIssue184MergeHost(t)
+	var preTicket mergeapi.CandidateTicket
+	if preAdmitted {
+		resp, err := host.actor.EnqueueCandidate(t.Context(), &mergeapi.EnqueueCandidateReq{
+			RunID: issue184Run, MergeNodeAddr: issue184ModuleMerge, MergeEpoch: 2,
+			SourceNodeAddr: issue184ModuleSource, SourceEpoch: 2, RepoURL: issue178Repo,
+			BaseSHA: substrateTestSHA, BranchPreRegistered: true,
+			CandidateBranch:    "sofa/work/" + issue184Run + "/" + issue184ModuleSource,
+			CandidateCommitSHA: substrateTestSHA,
+		})
+		require.NoError(t, err)
+		require.True(t, resp.Accepted)
+		require.False(t, resp.Deduplicated)
+		preTicket = resp.Ticket
+		host.lostReplies = 1
+	}
+
+	a := f.actor(t)
+	a.opts.MergeController = host
+	paused, err := a.PauseRun(t.Context(), &PauseRunReq{})
+	require.NoError(t, err)
+	require.Equal(t, RunStatusPausing, paused.Status, "a nested ENQUEUING merge counts as a pause blocker")
+	queued, err := a.ResumeRun(t.Context(), &ResumeRunReq{})
+	require.NoError(t, err)
+	require.True(t, queued.Queued)
+
+	// Restart before any sender reply is folded. Recovery must walk the child module scope.
+	reopened := f.actor(t)
+	reopened.opts.MergeController = host
+	blocked := issue178Reminder(t, reopened, f.store)
+	require.Equal(t, RunStatusPausing, blocked.Status, "recovery must not settle the paused run prematurely")
+	if preAdmitted {
+		track := blocked.Nodes[issue184ModuleMerge].MergeCandidates[issue184ModuleSource]
+		require.Equal(t, protocol.MergeTrackEnqueuing, track.State,
+			"an ambiguous recovery reply must retain the durable ENQUEUING blocker")
+		require.Equal(t, 1, host.calls)
+		require.Equal(t, 0, host.admitted, "a lost reply must not cause duplicate admission")
+
+		blocked = issue178Reminder(t, reopened, f.store)
+		require.Equal(t, RunStatusPausing, blocked.Status, "the accepted nested ticket still owns pause settlement")
+		track = blocked.Nodes[issue184ModuleMerge].MergeCandidates[issue184ModuleSource]
+		require.Equal(t, protocol.MergeTrackEnqueued, track.State)
+		require.Equal(t, preTicket.RequestID, track.RequestID, "recovery must reuse the accepted ticket id")
+		require.Equal(t, 2, host.calls)
+		require.Equal(t, 0, host.admitted, "idempotent recovery must not admit a duplicate ticket")
+	} else {
+		track := blocked.Nodes[issue184ModuleMerge].MergeCandidates[issue184ModuleSource]
+		require.Equal(t, protocol.MergeTrackEnqueued, track.State)
+		require.NotEmpty(t, track.RequestID)
+		require.Equal(t, 1, host.calls)
+		require.Equal(t, 1, host.admitted)
+	}
+
+	track := blocked.Nodes[issue184ModuleMerge].MergeCandidates[issue184ModuleSource]
+	notice := mergeapi.MergeCandidateNotification{
+		RunID: issue184Run, RequestID: track.RequestID, MergeNodeAddr: issue184ModuleMerge, MergeEpoch: 2,
+		SourceNodeAddr: issue184ModuleSource, SourceEpoch: 2,
+		Result: runner.MergeCandidateResult{Status: runner.MergeStatusSucceeded, TargetBranch: issue184Target,
+			LatestTargetSHA: substrateTestSHA},
+		OccurredAt: issue178FixedClock(),
+	}
+	res, err := reopened.OnMergeCandidateResult(t.Context(), &notice)
+	require.NoError(t, err)
+	require.True(t, res.Accepted)
+	require.False(t, res.Duplicate)
+	resumed := issue178Reminder(t, reopened, f.store)
+	require.Equal(t, RunStatusRunning, resumed.Status)
+	require.False(t, resumed.ResumeQueued)
+	require.False(t, resumed.ManualPaused)
+	require.Equal(t, protocol.MergeTrackMerged, resumed.Nodes[issue184ModuleMerge].MergeCandidates[issue184ModuleSource].State)
+	require.Equal(t, substrateTestSHA, resumed.Nodes[issue184ModuleMerge].LatestTargetSHA,
+		"the nested admitted ticket's real result is consumed")
+	require.Equal(t, uint64(2), resumed.Nodes[issue184ModuleMerge].MergeCandidates[issue184ModuleSource].SourceEpoch)
+}
+
+func issue184ForcedPauseReworkReplay(t *testing.T) {
+	f := newIssue184Fixture(t, true, true)
+	f.hooks = issue184MergeSourcesHooks{}
+	st := probeLoadState(t, f.store)
+	st.Nodes[issue184Merge].MergeMaxReworks = 1
+	st.Nodes[issue184Merge].MergeMaxReworksSet = true
+	st.Nodes[issue184Merge].MergeMaxReworksExplicit = true
+	st.Nodes[issue184Merge].BaseSHA = substrateTestSHA
+	st.Nodes[issue184Merge].BaseAnchorPublished = true
+	st.Nodes[issue184Merge].BaseAnchorRef = gitx.BaseBranchName(runBranchNamespaces, issue184Run, issue184Merge)
+	st.Nodes[issue184Merge].BaseAnchorSHA = substrateTestSHA
+	f.store.seed(t, runStateKey, st)
+
+	a := f.actor(t)
+	ctrl := &issue178MergeController{store: f.store}
+	a.opts.MergeController = ctrl
+	paused, err := a.PauseRun(t.Context(), &PauseRunReq{})
+	require.NoError(t, err)
+	require.Equal(t, RunStatusPausing, paused.Status)
+	queued, err := a.ResumeRun(t.Context(), &ResumeRunReq{})
+	require.NoError(t, err)
+	require.True(t, queued.Queued)
+
+	rework := f.merge
+	rework.Result.Status = runner.MergeStatusReworkSource
+	wire := newIssue184Outbox(t, a, rework)
+	accepted, err := a.OnMergeCandidateResult(t.Context(), &rework)
+	require.NoError(t, err)
+	require.True(t, accepted.Accepted)
+	require.False(t, accepted.Duplicate)
+	issue184HandIn(t, a)
+	pausing := probeLoadState(t, f.store)
+	require.Equal(t, RunStatusPausing, pausing.Status)
+	require.Equal(t, 1, pausing.Nodes[issue184Merge].ReworkCounts[issue184Source])
+	require.Equal(t, protocol.MergeTrackReworkAdvancing, pausing.Nodes[issue184Merge].MergeCandidates[issue184Source].State)
+
+	// Escalate to an immediate pause before the source epoch advances. The accepted rework
+	// identity must survive the forced cancellation so replay cannot charge the budget twice.
+	forced, err := a.PauseRun(t.Context(), &PauseRunReq{Immediate: true})
+	require.NoError(t, err)
+	require.Equal(t, RunStatusPaused, forced.Status)
+	require.Len(t, ctrl.calls, 1)
+	afterForce := probeLoadState(t, f.store)
+	require.Equal(t, RunStatusPaused, afterForce.Status)
+	require.Equal(t, uint64(2), afterForce.Nodes[issue184Source].CurrentEpoch, "forced pause must not advance the source")
+	require.Equal(t, 1, afterForce.Nodes[issue184Merge].ReworkCounts[issue184Source])
+	require.Equal(t, protocol.MergeTrackReworkAdvancing, afterForce.Nodes[issue184Merge].MergeCandidates[issue184Source].State,
+		"forced pause must retain the accepted rework dedup identity")
+
+	// Reload and replay the same durable outbox head before the source increments.
+	reopened := f.actor(t)
+	reopened.opts.MergeController = ctrl
+	beforeAdvance, err := reopened.OnMergeCandidateResult(t.Context(), &rework)
+	require.NoError(t, err)
+	require.True(t, beforeAdvance.Accepted)
+	require.True(t, beforeAdvance.Duplicate)
+	beforeState := probeLoadState(t, f.store)
+	require.Equal(t, RunStatusPaused, beforeState.Status, "replay must not exhaust max_reworks")
+	require.Equal(t, 1, beforeState.Nodes[issue184Merge].ReworkCounts[issue184Source])
+	require.Equal(t, protocol.MergeTrackReworkAdvancing, beforeState.Nodes[issue184Merge].MergeCandidates[issue184Source].State)
+
+	// Resume advances the source exactly once and retires the rework track.
+	resumedResp, err := reopened.ResumeRun(t.Context(), &ResumeRunReq{})
+	require.NoError(t, err)
+	require.True(t, resumedResp.Resumed)
+	resumed := probeLoadState(t, f.store)
+	require.Equal(t, RunStatusRunning, resumed.Status)
+	require.Equal(t, uint64(3), resumed.Nodes[issue184Source].CurrentEpoch)
+	require.Equal(t, 1, resumed.Nodes[issue184Merge].ReworkCounts[issue184Source])
+
+	// Replaying the same head after the source advanced must ack successfully without advancing again.
+	afterAdvance, err := reopened.OnMergeCandidateResult(t.Context(), &rework)
+	require.NoError(t, err)
+	require.True(t, afterAdvance.Accepted)
+	require.True(t, afterAdvance.IgnoredStale)
+	require.Equal(t, resumed, probeLoadState(t, f.store))
+
+	wire.run = reopened
+	wire.deliverHead(t)
+	require.True(t, wire.acks[0].Verdict == protocol.AckAccepted || wire.acks[0].Verdict == protocol.AckStaleOrDeleted)
+	require.Empty(t, wire.load(t).Outbox, "the replayed head must be acknowledged and retired")
+	require.Equal(t, resumed, probeLoadState(t, f.store), "replay must not advance the source again or fail the budget")
+
+	again := issue178Reminder(t, reopened, f.store)
+	require.Equal(t, RunStatusRunning, again.Status)
+	require.Equal(t, uint64(3), again.Nodes[issue184Source].CurrentEpoch, "source advances at most once")
+	require.Equal(t, 1, again.Nodes[issue184Merge].ReworkCounts[issue184Source])
+}
+
+func issue184AfterStepRevokesGitAnchor(t *testing.T) {
+	f := &issue184Fixture{store: newProbeStateManager(), dispatcher: &probeDispatcher{}, relay: &issue184Relay{}, client: &issue184TaskClient{}}
+	st := substrateState(issue184Run)
+	st.SeedsApplied = true
+	st.Status = RunStatusPausing
+	st.ManualPaused = true
+	st.ResumeQueued = true
+	st.PauseSource = PauseSourceManual
+	anchorRef := gitx.BaseBranchName(runBranchNamespaces, issue184Run, issue184Git)
+	st.Nodes[issue184Git] = &nodeStateRecord{Address: issue184Git, CanonicalAddress: issue184Git,
+		Kind: "worker", Status: StatusPending, CurrentEpoch: 2, Generation: 2, RepoURL: issue178Repo,
+		BaseSHA: substrateTestSHA, BaseAnchorRef: anchorRef, BaseAnchorSHA: substrateTestSHA,
+		PendingGitOp: &PendingGitOpRecord{Kind: GitOpPublishAnchor, Token: "issue184-after-step-old-anchor", NodeEpoch: 2,
+			RepoURL: issue178Repo, Ref: anchorRef, BaseSHA: substrateTestSHA, StartedAt: issue178FixedClock()},
+	}
+	st.Nodes[issue184Live] = &nodeStateRecord{Address: issue184Live, CanonicalAddress: issue184Live,
+		Kind: "worker", Status: StatusRunning, CurrentEpoch: 1, Generation: 1,
+		AfterSteps: []AfterStepRecord{{Address: "after.publish", Status: StatusRunning, DispatchInFlight: true}}}
+	nodes := []plan.NodeSpec{substrateWorkerNode(issue184Git), substrateWorkerNode(issue184Live)}
+	f.store.seed(t, runStateKey, st)
+	f.archive = &plan.LoadedArchive{Plan: substratePlan(t, nodes...)}
+	f.git = GitTaskResultReq{RunID: issue184Run, NodeAddr: issue184Git, Kind: GitOpPublishAnchor,
+		Token: "issue184-after-step-old-anchor", Ref: anchorRef, BaseSHA: substrateTestSHA}
+
+	a := f.actor(t)
+	resp, err := a.OnAfterStepResult(t.Context(), &AfterStepResultNotification{
+		RunID: issue184Run, HostNodeAddr: issue184Live, Epoch: 1, StepIndex: 0, Succeeded: true,
+	})
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+	require.Equal(t, RunStatusPaused, resp.RunStatus)
+
+	// Reload: the revocation must be durable, not an in-memory pause flag.
+	reloaded := probeLoadState(t, f.store)
+	require.Equal(t, RunStatusPaused, reloaded.Status)
+	require.True(t, reloaded.ResumeQueued)
+	require.Nil(t, reloaded.Nodes[issue184Git].PendingGitOp, "after-step pause settlement must revoke the sibling Git anchor")
+
+	// The queued resume completes on the replacement actor.
+	resumed := issue178Reminder(t, f.actor(t), f.store)
+	require.Equal(t, RunStatusRunning, resumed.Status)
+	require.False(t, resumed.ResumeQueued)
+
+	// Delivering the old token after resume must be stale with no state write or extra wake.
+	wakes := f.relay.wakeReasons()
+	before := probeLoadState(t, f.store)
+	stale, err := f.actor(t).OnGitTaskResult(t.Context(), &f.git)
+	require.NoError(t, err)
+	require.True(t, stale.IgnoredStale)
+	require.False(t, stale.Accepted)
+	require.Equal(t, before, probeLoadState(t, f.store))
+	require.Equal(t, wakes, f.relay.wakeReasons())
+}
+
+func (f *issue184Fixture) effectiveHooks() RunHooks {
+	if f.hooks != nil {
+		return f.hooks
+	}
+	return substrateHooks{}
+}
+
+// issue184MergeSourcesHooks reports the seeded merge source and a bounded max_reworks
+// so the normal RUNNING reconcile path plans the source rework advance.
+type issue184MergeSourcesHooks struct{ substrateHooks }
+
+func (issue184MergeSourcesHooks) EvalMergeBase(_ context.Context, req EvalMergeRequest) (MergePolicy, error) {
+	return MergePolicy{
+		Name: req.Node.Address, SourceURL: issue178Repo, SourcesKnown: true,
+		Sources: []string{issue184Source}, MaxReworks: 1, MaxReworksSet: true,
+	}, nil
 }

@@ -3363,6 +3363,7 @@ type enqueueMergeAction struct {
 	repoURL        string
 	targetBranch   string
 	sharedTarget   bool
+	recovery       bool
 	req            *mergeapi.EnqueueCandidateReq
 }
 
@@ -5006,7 +5007,19 @@ func (a *RunActor) foldMergeEnqueueLocked(cur *persistedRunState, enq enqueueMer
 	priorErr := mRec.ErrorMessage
 	ensureMergeCandidateTracking(mRec)
 	enqueued, failed := 0, false
-	if eErr != nil || resp == nil || !resp.Accepted {
+	ambiguousRecovery := enq.recovery && (eErr != nil || resp == nil)
+	switch {
+	case ambiguousRecovery:
+		// A recovery reply can be lost after MergeActor accepted the ticket. Keep the
+		// durable ENQUEUING identity as a pause blocker until a later recovery pass learns
+		// the accepted request id; folding it to UNTRACKED here would settle PAUSING with
+		// the merge still outstanding.
+		if eErr != nil {
+			mRec.ErrorMessage = eErr.Error()
+		} else {
+			mRec.ErrorMessage = "merge enqueue recovery returned no response"
+		}
+	case eErr != nil || resp == nil || !resp.Accepted:
 		applyMergeTrackTransition(
 			mRec,
 			enq.sourceCanon,
@@ -5020,7 +5033,7 @@ func (a *RunActor) foldMergeEnqueueLocked(cur *persistedRunState, enq enqueueMer
 		} else if resp != nil && resp.Ticket.ErrorMessage != "" {
 			mRec.ErrorMessage = resp.Ticket.ErrorMessage
 		}
-	} else {
+	default:
 		enqueued, failed = a.applyMergeEnqueueTicketLocked(cur, mRec, enq, resp.Ticket, latestTip, loaded, plan)
 	}
 	if finalizeMergedTracksLocked(cur) {
@@ -5645,6 +5658,20 @@ func (a *RunActor) planPausedReconcileLocked(
 	if len(res.reworkAdvances) > 0 {
 		res.mutated = true
 	}
+	// A persisted ENQUEUING track may have lost its sender ticket if the actor restarted
+	// before the enqueue RPC reached MergeActor, or before its reply was folded. Re-issuing
+	// the same persisted identity is idempotent at MergeActor: it either admits the missing
+	// ticket or returns the accepted one without duplicate admission. Do this only while the
+	// pause is still cooperative; a forced pause cancels and retires in-flight tracks below.
+	if st.Status == RunStatusPausing && !st.ForcePause && !pauseGraceExpired(a, st) {
+		recovered, err := a.planPausedMergeEnqueueRecoveryLocked(ctx, st, loaded, rootPlan, &res)
+		if err != nil {
+			return res, err
+		}
+		if recovered {
+			res.mutated = true
+		}
+	}
 	if allDAGNodesSucceeded(st) {
 		evalCtx, err := a.buildScopeEvalContext(st, rootPlan, nil, "")
 		if err != nil {
@@ -5680,6 +5707,255 @@ func (a *RunActor) planPausedReconcileLocked(
 		a.reconcileWake = true
 	}
 	return res, nil
+}
+
+// planPausedMergeEnqueueRecoveryLocked re-plans persisted ENQUEUING merge tracks while a
+// cooperative pause is waiting for their intake. Fresh candidates are never started here;
+// only identities already durably recorded as ENQUEUING are re-issued so a lost pre-RPC or
+// pre-reply sender ticket cannot strand PAUSING indefinitely. The traversal walks child
+// module scopes as well as the root so a paused run cannot be stranded by a merge nested in
+// a module.
+func (a *RunActor) planPausedMergeEnqueueRecoveryLocked(
+	ctx context.Context,
+	st *persistedRunState,
+	loaded *plan.LoadedArchive,
+	rootPlan *plan.Plan,
+	res *reconcilePlanResult,
+) (bool, error) {
+	if a.opts.MergeController == nil || rootPlan == nil {
+		return false, nil
+	}
+	return a.planPausedMergeEnqueueRecoveryScopeLocked(ctx, st, loaded, rootPlan, nil, "", res)
+}
+
+func (a *RunActor) planPausedMergeEnqueueRecoveryScopeLocked(
+	ctx context.Context,
+	st *persistedRunState,
+	loaded *plan.LoadedArchive,
+	currentPlan *plan.Plan,
+	parentPlans []*plan.Plan,
+	modulePrefix string,
+	res *reconcilePlanResult,
+) (bool, error) {
+	if currentPlan == nil || !scopeHasEnqueuingMerge(st, currentPlan, modulePrefix) {
+		return false, nil
+	}
+	evalCtx, err := a.buildScopeEvalContext(st, currentPlan, parentPlans, modulePrefix)
+	if err != nil {
+		return false, err
+	}
+	evalScope := &EvalScope{
+		Plan:        currentPlan,
+		ParentPlans: parentPlans,
+		BaseDir:     bundleDirForPlan(loaded, currentPlan),
+	}
+	recovered := false
+	for _, n := range currentPlan.Nodes() {
+		canon := canonicalForNode(n, modulePrefix)
+		switch n.Kind {
+		case "merge":
+			rec := st.Nodes[canon]
+			if rec == nil || rec.Kind != "merge" || !mergeRecordHasEnqueuing(rec) {
+				continue
+			}
+			changed, err := a.planPausedMergeEnqueueRecoveryNodeLocked(
+				ctx, st, loaded, currentPlan, parentPlans, modulePrefix, n, rec, evalCtx, evalScope, res,
+			)
+			if err != nil {
+				return recovered, err
+			}
+			recovered = recovered || changed
+		case "module":
+			if n.Module == nil || n.Module.Plan == nil || !scopeHasEnqueuingMerge(st, n.Module.Plan, canon) {
+				continue
+			}
+			bound, err := a.runHooks().EvalModuleInputs(ctx, EvalModuleRequest{
+				EvalCtx: evalCtx,
+				Scope:   evalScope,
+				Node:    n,
+			})
+			if err != nil {
+				return recovered, err
+			}
+			childPlan := bound.Plan
+			if childPlan == nil {
+				childPlan = n.Module.Plan
+			}
+			childParents := append(slices.Clone(parentPlans), currentPlan)
+			changed, err := a.planPausedMergeEnqueueRecoveryScopeLocked(
+				ctx, st, loaded, childPlan, childParents, canon, res,
+			)
+			if err != nil {
+				return recovered, err
+			}
+			recovered = recovered || changed
+		}
+	}
+	return recovered, nil
+}
+
+// mergeRecordHasEnqueuing reports whether a merge record still owns a durable ENQUEUING
+// identity that cooperative pause recovery must resolve.
+func mergeRecordHasEnqueuing(rec *nodeStateRecord) bool {
+	if rec == nil || rec.Kind != "merge" {
+		return false
+	}
+	ensureMergeCandidateTracking(rec)
+	for _, track := range rec.MergeCandidates {
+		if track.State == protocol.MergeTrackEnqueuing {
+			return true
+		}
+	}
+	return false
+}
+
+// scopeHasEnqueuingMerge walks the static plan tree (including nested modules) so pause
+// recovery can skip scopes that hold no persisted ENQUEUING merge identity without
+// evaluating module inputs that may not be bound yet.
+func scopeHasEnqueuingMerge(st *persistedRunState, p *plan.Plan, modulePrefix string) bool {
+	if st == nil || p == nil {
+		return false
+	}
+	for _, n := range p.Nodes() {
+		canon := canonicalForNode(n, modulePrefix)
+		switch n.Kind {
+		case "merge":
+			if mergeRecordHasEnqueuing(st.Nodes[canon]) {
+				return true
+			}
+		case "module":
+			if n.Module != nil && n.Module.Plan != nil && scopeHasEnqueuingMerge(st, n.Module.Plan, canon) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (a *RunActor) planPausedMergeEnqueueRecoveryNodeLocked(
+	ctx context.Context,
+	st *persistedRunState,
+	loaded *plan.LoadedArchive,
+	currentPlan *plan.Plan,
+	parentPlans []*plan.Plan,
+	modulePrefix string,
+	n plan.NodeSpec,
+	rec *nodeStateRecord,
+	evalCtx *hcl.EvalContext,
+	evalScope *EvalScope,
+	res *reconcilePlanResult,
+) (bool, error) {
+	if !mergeRecordHasEnqueuing(rec) {
+		return false, nil
+	}
+	mat, err := a.runHooks().EvalMergeBase(ctx, EvalMergeRequest{
+		EvalCtx: evalCtx,
+		Scope:   evalScope,
+		Node:    n,
+	})
+	if err != nil {
+		return false, err
+	}
+	mat, err = a.applyMergeNodeOverride(st, n, rec, evalCtx, mat, res)
+	if err != nil {
+		return false, err
+	}
+	repoURL := resolveMergeRepoURL(st, currentPlan, rec, mat)
+	if strings.TrimSpace(rec.RepoURL) != "" {
+		repoURL = rec.RepoURL
+	}
+	targetBranch := strings.TrimSpace(rec.TargetBranch)
+	if repoURL == "" || targetBranch == "" {
+		return false, nil
+	}
+	sandboxCfg, err := extractMergeSandboxConfig(mat.Sandbox, evalCtx, currentPlan, parentPlans)
+	if err != nil {
+		return false, err
+	}
+	envKeys, _ := actorcfg.ExtractNodeEnvRefs(loaded.Plan, rec.CanonicalAddress)
+	tokenRef, sshKeyRef := findSourceCredentialRefs(st, repoURL)
+	candidates := prepareMergeCandidates(st, currentPlan, modulePrefix, n, rec)
+	return planPausedMergeEnqueueRecoveryTracksLocked(
+		st, currentPlan, rec, mat, repoURL, targetBranch, sandboxCfg, envKeys, tokenRef, sshKeyRef, candidates, res,
+	), nil
+}
+
+// planPausedMergeEnqueueRecoveryTracksLocked re-issues every persisted ENQUEUING identity
+// whose candidate still matches, and retires identities whose source epoch has moved on.
+func planPausedMergeEnqueueRecoveryTracksLocked(
+	st *persistedRunState,
+	currentPlan *plan.Plan,
+	rec *nodeStateRecord,
+	mat MergePolicy,
+	repoURL, targetBranch string,
+	sandboxCfg sandboxspec.SandboxConfig,
+	envKeys []string,
+	tokenRef, sshKeyRef *string,
+	candidates []mergeCandidateSource,
+	res *reconcilePlanResult,
+) bool {
+	bySource := make(map[string]mergeCandidateSource, len(candidates))
+	for _, cand := range candidates {
+		bySource[cand.canonAddr] = cand
+	}
+	recovered := false
+	for source, track := range rec.MergeCandidates {
+		if track.State != protocol.MergeTrackEnqueuing {
+			continue
+		}
+		srcRec := st.Nodes[source]
+		cand, ok := bySource[source]
+		if srcRec == nil || !ok || cand.epoch != track.SourceEpoch || cand.workBranch == "" {
+			// The identity can no longer match any live candidate (for example after a
+			// rework advanced the source epoch). Retire it so PAUSING is not stranded.
+			setMergeCandidateState(rec, source, MergeCandidateTrack{})
+			recovered = true
+			continue
+		}
+		ensureMergeEpoch(rec)
+		res.enqueues = append(res.enqueues, enqueueMergeAction{
+			mergeCanonAddr: rec.CanonicalAddress,
+			sourceCanon:    source,
+			sourceEpoch:    track.SourceEpoch,
+			mergeEpoch:     rec.MergeEpoch,
+			repoURL:        repoURL,
+			targetBranch:   targetBranch,
+			recovery:       true,
+			req: &mergeapi.EnqueueCandidateReq{
+				RunID:               st.RunID,
+				MergeNodeAddr:       rec.CanonicalAddress,
+				MergeEpoch:          rec.MergeEpoch,
+				SourceNodeAddr:      source,
+				SourceEpoch:         track.SourceEpoch,
+				RepoURL:             repoURL,
+				BasedSource:         resolveMergeBaseSource(rec, ""),
+				BaseSHA:             rec.BaseSHA,
+				BranchPreRegistered: rec.BaseSHA != "" && repoURL != "",
+				CandidateBranch:     cand.candidateBranch,
+				CandidateCommitSHA:  cand.commitSHA,
+				Strategy:            string(git.NormalizeMergeStrategy(mat.Strategy)),
+				Namespace:           st.Namespace,
+				RunOverrides:        maps.Clone(st.RunOverrides),
+				RequiredEnvKeys:     envKeys,
+				TokenRef:            tokenRef,
+				SSHKeyRef:           sshKeyRef,
+				Auth:                git.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef},
+				RequiredArch:        st.RequiredArch,
+				Sandbox:             sandboxCfg,
+				Gatekeepers:         slices.Clone(mat.Gatekeepers),
+				Tolerations:         slices.Clone(mat.Tolerations),
+				PlanBlobKey:         st.PlanBlobKey,
+				PlanSHA256:          st.PlanSHA256,
+				BundlePath:          currentPlan.BundlePath(),
+			},
+		})
+		recovered = true
+	}
+	return recovered
+}
+
+func pauseGraceExpired(a *RunActor, st *persistedRunState) bool {
+	return st != nil && !st.PauseGraceDeadline.IsZero() && !a.opts.Clock().Before(st.PauseGraceDeadline)
 }
 
 // completeRunIfSucceeded evaluates outputs and latches SUCCEEDED once every DAG node is done.
@@ -8461,6 +8737,7 @@ func (a *RunActor) applyNodeStatusEventLocked(st *persistedRunState, loaded *pla
 			if st.Status != RunStatusPaused {
 				st.Status = RunStatusPaused
 				markPausedProjectionPending(st)
+				clearPendingGitOps(st)
 			}
 		}
 		// A queued resume makes the settle reactive again: the reconcile turn must observe the
@@ -10267,11 +10544,19 @@ func (a *RunActor) forcePauseMerges(ctx context.Context, toCancel []cancelMergeA
 		cur, ok, lErr := a.loadStateLocked(ctx)
 		if lErr == nil && ok {
 			if mRec := cur.Nodes[cm.req.MergeNodeAddr]; mRec != nil {
+				ensureMergeCandidateTracking(mRec)
 				for src, status := range mRec.EnqueuedSources {
-					if status != "MERGED" {
-						delete(mRec.EnqueuedSources, src)
-						delete(mRec.MergeCandidates, src)
+					// REWORK_ADVANCING records an already-accepted rework result whose source
+					// advancement has not retired yet. Dropping it here would erase the durable
+					// dedup identity, so a replayed outbox head would charge the rework budget a
+					// second time and could advance the source twice. Keep the track until the
+					// pending advancement retires it.
+					if status == string(protocol.MergeTrackMerged) ||
+						status == string(protocol.MergeTrackReworkAdvancing) {
+						continue
 					}
+					delete(mRec.EnqueuedSources, src)
+					delete(mRec.MergeCandidates, src)
 				}
 				_ = a.saveStateLocked(ctx, cur)
 			}
